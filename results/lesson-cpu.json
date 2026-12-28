@@ -1,0 +1,112 @@
+{
+  "kind": "nano-gguf-text",
+  "model": "NemoChonk-Nano-95B-A7B-Preview-UD-IQ2_XXS.gguf",
+  "bytes": 26760020512,
+  "requestedMode": "cpu",
+  "mode": "cpu",
+  "devices": [],
+  "precision": "GGUF artifact, separate from native MXFP4",
+  "ctx": 1024,
+  "maxNewTokens": 128,
+  "layers": 0,
+  "cpuMoe": 0,
+  "threads": 8,
+  "loadMs": 3870.8544,
+  "prompt": "clouds-lesson-sized-v1",
+  "targetPromptTokens": 512,
+  "promptLengthMatched": true,
+  "reasoningEffort": "low",
+  "reasoningBudget": 0,
+  "cachedPrompt": false,
+  "mtp": false,
+  "engine": "version: 1.2.0-dev (build 13735, commit fd36a77cf)",
+  "batchSize": 128,
+  "microBatchSize": 64,
+  "loadMode": "mmap",
+  "repack": false,
+  "warm": {
+    "n": 1,
+    "generatedTokens": 128,
+    "totalGeneratedTPS": 4.918493530294304,
+    "firstGeneratedChunkMs": {
+      "n": 1,
+      "p50": 10025.728499999997,
+      "p95": 10025.728499999997,
+      "p99": 10025.728499999997
+    },
+    "firstVisibleTextMs": {
+      "n": 1,
+      "p50": 10025.728499999997,
+      "p95": 10025.728499999997,
+      "p99": 10025.728499999997
+    },
+    "maxChunkGapMs": {
+      "n": 1,
+      "p50": 182.72209999999905,
+      "p95": 182.72209999999905,
+      "p99": 182.72209999999905
+    },
+    "wallMs": {
+      "n": 1,
+      "p50": 26024.228600000002,
+      "p95": 26024.228600000002,
+      "p99": 26024.228600000002
+    }
+  },
+  "runs": [
+    {
+      "index": 1,
+      "phase": "cold-server",
+      "promptTokens": 512,
+      "generatedTokens": 128,
+      "finishReason": "length",
+      "wallMs": 27925.0586,
+      "firstGeneratedChunkMs": 11677.413700000001,
+      "firstVisibleTextMs": 11677.413700000001,
+      "chunks": 126,
+      "maxChunkGapMs": 157.41170000000056,
+      "prefillMs": 11396.034,
+      "serverDecodeMs": 16511.483,
+      "serverPrefillTPS": 44.92791088548876,
+      "serverDecodeTPS": 7.691616797836995,
+      "totalGeneratedTPS": 4.583696737524483,
+      "text": "Clouds form when water changes into tiny droplets. This lesson explains how clouds and rain happen.\n\n**Step 1: Evaporation**\nThe sun heats water in oceans, lakes, and rivers. Water turns into vapor. Vapor is water in the air. This is called evaporation.\n\n**Step 2: Rising air**\nAir rises over a hill. The air moves upward. Rising air can carry water vapor.\n\n**Step 3: Cooling**\nAs air rises, it cools. Cool air cannot hold as much water vapor. The vapor changes into tiny water droplets. These droplets form near the ridge.\n\n",
+      "startupInclusiveFirstChunkMs": 15548.268100000001,
+      "placement": {
+        "trunkLayerCounts": {
+          "CPU": 40
+        },
+        "gpuOrder": [],
+        "mixedGraphScheduled": false,
+        "evidence": "llama.cpp layer placement and scheduler logs, no per-kernel timing or exact parity proof"
+      }
+    },
+    {
+      "index": 2,
+      "phase": "warm-server",
+      "promptTokens": 512,
+      "generatedTokens": 128,
+      "finishReason": "length",
+      "wallMs": 26024.228600000002,
+      "firstGeneratedChunkMs": 10025.728499999997,
+      "firstVisibleTextMs": 10025.728499999997,
+      "chunks": 126,
+      "maxChunkGapMs": 182.72209999999905,
+      "prefillMs": 9758.044,
+      "serverDecodeMs": 16261.257,
+      "serverPrefillTPS": 52.46953180370984,
+      "serverDecodeTPS": 7.809974345771671,
+      "totalGeneratedTPS": 4.918493530294304,
+      "text": "Clouds form when water changes into tiny droplets. This lesson explains how clouds and rain happen.\n\n**Step 1: Evaporation**\nThe sun heats water in oceans, lakes, and rivers. Water turns into vapor. Vapor is water in the air. This is called evaporation.\n\n**Step 2: Rising air**\nAir rises over a hill. The air moves upward. Rising air can carry water vapor.\n\n**Step 3: Cooling**\nAs air rises, it cools. Cool air cannot hold as much water vapor. The vapor changes into tiny water droplets. These droplets form near the ridge.\n\n",
+      "startupInclusiveFirstChunkMs": null,
+      "placement": {
+        "trunkLayerCounts": {
+          "CPU": 40
+        },
+        "gpuOrder": [],
+        "mixedGraphScheduled": false,
+        "evidence": "llama.cpp layer placement and scheduler logs, no per-kernel timing or exact parity proof"
+      }
+    }
+  ]
+}

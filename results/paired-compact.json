@@ -1,0 +1,4873 @@
+{
+  "kind": "moenet-spec-v1",
+  "modelSha256": "72a642e0b534291b6af359d08813d31d674d33cd0c5312ee035c0dc081b55839",
+  "started": "2026-12-28T05:53:13.232Z",
+  "finished": "2026-12-28T06:23:58.486Z",
+  "placement": "internet",
+  "links": {
+    "internet": {
+      "rttMs": 0,
+      "upMbps": null,
+      "downMbps": null
+    }
+  },
+  "threads": 8,
+  "count": 28,
+  "context": 4096,
+  "inputs": {
+    "handover": "Read this public transport handover from the fictional city of Northport. Each numbered dispatch records one station. Preserve the exact station names and dispatch numbers. Three dispatches have a special recovery word printed in uppercase. All other dispatches are routine. The recovery words are unrelated to the station names. Use only the words from the requested dispatches in your answer. Northport weekday handover, September 18. Dispatch 1, Alder Grove. The 06:00 inspection recorded 8 passengers waiting and 1 open bays. A new shelter panel is scheduled for Thursday. No further action is required. Dispatch 2, Bell Quarry. The 06:15 inspection recorded 25 passengers waiting and 6 open bays. The supervisor checked the ramp and replaced one worn sign. The special recovery word is ORCHID. Dispatch 3, Cedar Wharf. The 06:30 inspection recorded 42 passengers waiting and 2 open bays. The shuttle will meet the inbound ferry at the lower gate. No further action is required. Dispatch 4, Dale Green. The 06:45 inspection recorded 59 passengers waiting and 7 open bays. Crews have agreed to keep the pedestrian crossing clear. No further action is required. Dispatch 5, Elm Square. The 07:00 inspection recorded 13 passengers waiting and 3 open bays. The empty shelter is being repainted during the night shift. No further action is required. Dispatch 6, Falcon Gate. The 07:15 inspection recorded 30 passengers waiting and 8 open bays. Two bicycle racks were moved away from the boarding zone. No further action is required. Dispatch 7, Garden Mill. The 07:30 inspection recorded 47 passengers waiting and 4 open bays. The walking path to the library has reopened. No further action is required. Dispatch 8, Hill School. The 07:45 inspection recorded 64 passengers waiting and 9 open bays. The shuttle will meet the inbound ferry at the lower gate. No further action is required. Dispatch 9, Ivy Lane. The 08:00 inspection recorded 18 passengers waiting and 5 open bays. Crews have agreed to keep the pedestrian crossing clear. No further action is required. Dispatch 10, Juniper Ridge. The 08:15 inspection recorded 35 passengers waiting and 1 open bays. The empty shelter is being repainted during the night shift. No further action is required. Dispatch 11, Kings Cross. The 08:30 inspection recorded 52 passengers waiting and 6 open bays. Two bicycle racks were moved away from the boarding zone. No further action is required. Dispatch 12, Linden Grove. The 08:45 inspection recorded 69 passengers waiting and 2 open bays. The walking path to the library has reopened. No further action is required. Dispatch 13, Market Hall. The 09:00 inspection recorded 23 passengers waiting and 7 open bays. The accessible entrance opens onto the west side of the station. No further action is required. Dispatch 14, North Point. The 09:15 inspection recorded 40 passengers waiting and 3 open bays. The early service still uses the platform near the fountain. No further action is required. Dispatch 15, Old Ferry. The 09:30 inspection recorded 57 passengers waiting and 8 open bays. The empty shelter is being repainted during the night shift. No further action is required. Dispatch 16, Pine Terrace. The 09:45 inspection recorded 11 passengers waiting and 4 open bays. Two bicycle racks were moved away from the boarding zone. No further action is required. Dispatch 17, Queen Street. The 10:00 inspection recorded 28 passengers waiting and 9 open bays. The walking path to the library has reopened. No further action is required. Dispatch 18, River Walk. The 10:15 inspection recorded 45 passengers waiting and 5 open bays. The accessible entrance opens onto the west side of the station. No further action is required. Dispatch 19, South Wharf. The 10:30 inspection recorded 62 passengers waiting and 1 open bays. The early service still uses the platform near the fountain. No further action is required. Dispatch 20, Tide Pool. The 10:45 inspection recorded 16 passengers waiting and 6 open bays. Route notices have been posted in both waiting rooms. No further action is required. Dispatch 21, Union Park. The 11:00 inspection recorded 33 passengers waiting and 2 open bays. New signs direct visitors to the second entrance. No further action is required. Dispatch 22, Vale Farm. The 11:15 inspection recorded 50 passengers waiting and 7 open bays. The walking path to the library has reopened. No further action is required. Dispatch 23, West Beach. The 11:30 inspection recorded 67 passengers waiting and 3 open bays. The accessible entrance opens onto the west side of the station. No further action is required. Dispatch 24, York Steps. The 11:45 inspection recorded 21 passengers waiting and 8 open bays. The early service still uses the platform near the fountain. The special recovery word is LANTERN. Dispatch 25, Zinc Works. The 12:00 inspection recorded 38 passengers waiting and 4 open bays. Route notices have been posted in both waiting rooms. No further action is required. Dispatch 26, Amber Court. The 12:15 inspection recorded 55 passengers waiting and 9 open bays. New signs direct visitors to the second entrance. No further action is required. Dispatch 27, Blackwood. The 12:30 inspection recorded 9 passengers waiting and 5 open bays. Morning buses will use the temporary loading area. No further action is required. Dispatch 28, College Road. The 12:45 inspection recorded 26 passengers waiting and 1 open bays. A new shelter panel is scheduled for Thursday. No further action is required. Dispatch 29, Dock Avenue. The 13:00 inspection recorded 43 passengers waiting and 6 open bays. The early service still uses the platform near the fountain. No further action is required. Dispatch 30, East Bank. The 13:15 inspection recorded 60 passengers waiting and 2 open bays. Route notices have been posted in both waiting rooms. No further action is required. Dispatch 31, Foundry Lane. The 13:30 inspection recorded 14 passengers waiting and 7 open bays. New signs direct visitors to the second entrance. No further action is required. Dispatch 32, Granite Yard. The 13:45 inspection recorded 31 passengers waiting and 3 open bays. Morning buses will use the temporary loading area. No further action is required. Dispatch 33, Hall Garden. The 14:00 inspection recorded 48 passengers waiting and 8 open bays. A new shelter panel is scheduled for Thursday. No further action is required. Dispatch 34, Ink Factory. The 14:15 inspection recorded 65 passengers waiting and 4 open bays. The supervisor checked the ramp and replaced one worn sign. No further action is required. Dispatch 35, Jade Bay. The 14:30 inspection recorded 19 passengers waiting and 9 open bays. The shuttle will meet the inbound ferry at the lower gate. No further action is required. Dispatch 36, Lake Parade. The 14:45 inspection recorded 36 passengers waiting and 5 open bays. New signs direct visitors to the second entrance. No further action is required. Dispatch 37, Mason Park. The 15:00 inspection recorded 53 passengers waiting and 1 open bays. Morning buses will use the temporary loading area. No further action is required. Dispatch 38, Oak Road. The 15:15 inspection recorded 70 passengers waiting and 6 open bays. A new shelter panel is scheduled for Thursday. No further action is required. Dispatch 39, Port Field. The 15:30 inspection recorded 24 passengers waiting and 2 open bays. The supervisor checked the ramp and replaced one worn sign. No further action is required. Dispatch 40, Quay School. The 15:45 inspection recorded 41 passengers waiting and 7 open bays. The shuttle will meet the inbound ferry at the lower gate. No further action is required. Dispatch 41, Rose Meadow. The 16:00 inspection recorded 58 passengers waiting and 3 open bays. Crews have agreed to keep the pedestrian crossing clear. No further action is required. Dispatch 42, Salt Marsh. The 16:15 inspection recorded 12 passengers waiting and 8 open bays. The empty shelter is being repainted during the night shift. No further action is required. Dispatch 43, Tower Green. The 16:30 inspection recorded 29 passengers waiting and 4 open bays. A new shelter panel is scheduled for Thursday. No further action is required. Dispatch 44, Valley Junction. The 16:45 inspection recorded 46 passengers waiting and 9 open bays. The supervisor checked the ramp and replaced one worn sign. No further action is required. Dispatch 45, Willow Basin. The 17:00 inspection recorded 63 passengers waiting and 5 open bays. The shuttle will meet the inbound ferry at the lower gate. No further action is required. Dispatch 46, Yellow Pier. The 17:15 inspection recorded 17 passengers waiting and 1 open bays. Crews have agreed to keep the pedestrian crossing clear. The special recovery word is COPPER. Dispatch 47, Abbey Road. The 17:30 inspection recorded 34 passengers waiting and 6 open bays. The empty shelter is being repainted during the night shift. No further action is required. Dispatch 48, Bridge Lane. The 17:45 inspection recorded 51 passengers waiting and 2 open bays. Two bicycle racks were moved away from the boarding zone. No further action is required. End of handover. What were the three special recovery words for dispatches 2, 24 and 46, in that order? Write the words in uppercase, separated by commas. Then write a short handover note identifying each station and its passenger count. Recovery words in order:"
+  },
+  "prepareMs": 19671.19449999999,
+  "warmups": [
+    {
+      "task": "handover",
+      "wallMs": 196190.081,
+      "tokenHash": "ca0a48e6d4f2d45db31fb90611b21164d5ba4d83e43e0d2d7fe83be0f8bf2f00",
+      "profile": "internet"
+    }
+  ],
+  "drafter": {
+    "sha256": "36ce093d088dd22895b633231b15a126de621ebe18b4b9d68d5d222734b51b19",
+    "bytes": 3530462432,
+    "width": 3,
+    "type": "nano-mtp",
+    "cpuMath": "reference",
+    "tensorBytes": 3511277568
+  },
+  "decoderTensorBytes": 1416513252,
+  "layout": {
+    "version": 3,
+    "segments": true,
+    "compact": true,
+    "modelBytes": 26760020512,
+    "modelSha256": "72a642e0b534291b6af359d08813d31d674d33cd0c5312ee035c0dc081b55839",
+    "alignment": 32,
+    "license": "MISTRAL-LICENSE.md",
+    "spine": "spine.gguf",
+    "spineBytes": 1435711616,
+    "spineSha256": "3b3ef79ed0363e346821d932d8650297d76748f5454fbd9aac945d93834a1a1c",
+    "spineTensors": 118,
+    "banks": [
+      {
+        "file": "segment-0.gguf",
+        "blocks": [
+          3,
+          4,
+          5,
+          7,
+          8,
+          9,
+          10
+        ],
+        "device": "CPU",
+        "bytes": 6418100704,
+        "sha256": "29ff68b39529f666ec008d4ee0a6a1b490cca6745b16ea225c5b4f8b3abfac67",
+        "tensors": 225,
+        "reused": false,
+        "segment": true
+      },
+      {
+        "file": "segment-1.gguf",
+        "blocks": [
+          12,
+          13,
+          14,
+          15,
+          17,
+          18,
+          19
+        ],
+        "device": "CPU",
+        "bytes": 6871085728,
+        "sha256": "a87cd66fd9db95902d5c3ee5b92ca629f70c0cd120e2a95237dfee4bc5a97e7a",
+        "tensors": 225,
+        "reused": false,
+        "segment": true
+      },
+      {
+        "file": "segment-2.gguf",
+        "blocks": [
+          20,
+          22,
+          23,
+          24,
+          25,
+          27,
+          28
+        ],
+        "device": "CPU",
+        "bytes": 6458591360,
+        "sha256": "9ae53712f36ee0a28c66c958d6637a459b959849ffeeaccf99824ca45bc2c112",
+        "tensors": 240,
+        "reused": false,
+        "segment": true
+      },
+      {
+        "file": "segment-3.gguf",
+        "blocks": [
+          29,
+          30,
+          32,
+          33,
+          34,
+          36,
+          37
+        ],
+        "device": "CPU",
+        "bytes": 5653284992,
+        "sha256": "65ac883bbe12d2f3902f434f872831ea8fe2561c9edd1ade8d37b79e75ad01ad",
+        "tensors": 240,
+        "reused": false,
+        "segment": true
+      }
+    ],
+    "devices": [
+      "CPU",
+      "CPU",
+      "CPU",
+      "CPU"
+    ],
+    "allocation": {
+      "bankNodes": [
+        1,
+        2,
+        1,
+        2
+      ],
+      "weightBytes": [
+        4966174048,
+        12876692064,
+        12524370720
+      ],
+      "headroomBytes": [
+        12213695136,
+        4303177120,
+        4655498464
+      ]
+    },
+    "mode": "CPU",
+    "inventory": [],
+    "weightBudget": 17179869184,
+    "fullExceedsBudget": true,
+    "transport": "TLS 1.3 mutual authentication"
+  },
+  "workerPeaks": null,
+  "policy": {
+    "version": "prefix-cost-v1",
+    "baseUs": 400000,
+    "extraUs": 110000,
+    "responsive": "continuation-v1",
+    "estimate": {
+      "client": {
+        "upMbps": 8000,
+        "downMbps": 8000
+      },
+      "workers": [
+        {
+          "rttMs": 0.337,
+          "upMbps": 917.7857889180036,
+          "downMbps": 946.0760510841785
+        },
+        {
+          "rttMs": 0.6814,
+          "upMbps": 1149.6760853574165,
+          "downMbps": 2432.174542555167
+        },
+        {
+          "rttMs": 0.3448,
+          "upMbps": 778.9733303617859,
+          "downMbps": 872.2590540163783
+        },
+        {
+          "rttMs": 0.5521,
+          "upMbps": 1138.05062482852,
+          "downMbps": 2477.5006022189345
+        }
+      ],
+      "interWorkerRttMs": [
+        0.6957,
+        0.478649,
+        0.5788
+      ],
+      "interWorkerMbps": [
+        3034.1289447508816,
+        1339.4406620860884,
+        3171.357773821324
+      ],
+      "paths": [
+        {
+          "rttMs": 0.337,
+          "upMbps": 946.0760510841785,
+          "downMbps": 917.7857889180036
+        },
+        {
+          "rttMs": 0.6814,
+          "upMbps": 2432.174542555167,
+          "downMbps": 1149.6760853574165
+        },
+        {
+          "rttMs": 0.3448,
+          "upMbps": 872.2590540163783,
+          "downMbps": 778.9733303617859
+        },
+        {
+          "rttMs": 0.5521,
+          "upMbps": 2477.5006022189345,
+          "downMbps": 1138.05062482852
+        }
+      ]
+    }
+  },
+  "deployment": {
+    "mode": "compact",
+    "roles": [
+      {
+        "index": 0,
+        "platform": "win32",
+        "compute": "windows",
+        "node": "v22.23.2",
+        "blocks": [
+          3,
+          4,
+          5,
+          7,
+          8,
+          9,
+          10
+        ]
+      },
+      {
+        "index": 1,
+        "platform": "linux",
+        "compute": "interop",
+        "node": "v22.21.1",
+        "blocks": [
+          12,
+          13,
+          14,
+          15,
+          17,
+          18,
+          19
+        ]
+      },
+      {
+        "index": 2,
+        "platform": "win32",
+        "compute": "windows",
+        "node": "v22.23.2",
+        "blocks": [
+          20,
+          22,
+          23,
+          24,
+          25,
+          27,
+          28
+        ]
+      },
+      {
+        "index": 3,
+        "platform": "linux",
+        "compute": "interop",
+        "node": "v22.21.1",
+        "blocks": [
+          29,
+          30,
+          32,
+          33,
+          34,
+          36,
+          37
+        ]
+      }
+    ],
+    "coordinator": "Windows",
+    "network": "WSL2 NAT",
+    "shaped": false
+  },
+  "recovery": {
+    "logitHashes": [
+      "d438edfe36822d78b8ceae580609f8fa9efbb4df0a54dd450db9d60b313c79e6",
+      "a7a5aa145cd4534c15d70630fb697c8288e6928d7496b0efd70bd3d11ad4b009",
+      "e6ceb0b29e533f8323ea0fab7ff1fe0e23f49701f454076ab1b6a776eebc561d",
+      "e4898a0e890911cfdfcd2d6357242419af611c7bca4653c12c8308828fea2442",
+      "f3ffd1aefa76095d7aaab84db00d41128fa34ec06a0d68b936d5cd279e69885a",
+      "57095b88aabf264892f26fe8e85bf21cab15604d80b6279fbedb25f3410f22ad",
+      "b979127dd18101f97f631a7acc662c43e3fcb43b6811400f5819bc2e2f0da82b",
+      "e7102a3196709fff2dcfc733b98a7fda36cc946e7d42a07afa9f073ed3f96723",
+      "80c7767a26933db6f56d7a4bc7720b166225d072675920b08692ff2f70f59abb",
+      "60bd28084b6b5fc922cdd7a197ebe9ecf9b9372fce2a6e602f75018416ed01e0",
+      "6703d6efa2b74762297bd74520777dde94f552dbd7d77ffaaced635f25e89429",
+      "b683eb3c93fcb989660617ad1c590c518ac05dd725667eb4787b67e95faa3b45",
+      "985fdc7dd95bfa64e274f95779d98c61ce00c7788900283ab3766a229f9c1384",
+      "7a4709b067e9276fe461db8467eb8b67c16583a54cfeebdad132cffeb2becd89"
+    ],
+    "stop": "cap",
+    "method": "probe",
+    "draftMs": 525.5127,
+    "syncMs": 2740.1053,
+    "syncRows": 2184,
+    "promptTokens": 2174,
+    "generatedTokens": 14,
+    "firstTokenMs": 121601.2843,
+    "wallMs": 124632.8978,
+    "checkpointBytes": 0,
+    "peakWorkingSet": 3876728832,
+    "steps": [
+      {
+        "trimmed": 3,
+        "proposals": [
+          1032,
+          1032,
+          1032
+        ],
+        "draft": 3,
+        "accepted": 0,
+        "committed": 1,
+        "replay": 0,
+        "ms": 628.278
+      },
+      {
+        "trimmed": 2,
+        "proposals": [
+          2723,
+          1032,
+          1032
+        ],
+        "draft": 3,
+        "accepted": 1,
+        "committed": 2,
+        "replay": 0,
+        "ms": 628.945
+      },
+      {
+        "trimmed": 1,
+        "proposals": [
+          61205,
+          46000,
+          1032
+        ],
+        "draft": 3,
+        "accepted": 2,
+        "committed": 3,
+        "replay": 0,
+        "ms": 604.929
+      },
+      {
+        "trimmed": 0,
+        "proposals": [
+          7603,
+          18304,
+          2141
+        ],
+        "draft": 3,
+        "accepted": 3,
+        "committed": 4,
+        "replay": 0,
+        "ms": 640.387
+      },
+      {
+        "trimmed": 0,
+        "proposals": [
+          1511,
+          2292
+        ],
+        "draft": 2,
+        "accepted": 2,
+        "committed": 3,
+        "replay": 0,
+        "ms": 528.927
+      }
+    ],
+    "tokens": [
+      12104,
+      5853,
+      2723,
+      1044,
+      61205,
+      46000,
+      1044,
+      7603,
+      18304,
+      2141,
+      1046,
+      1511,
+      2292,
+      1546
+    ],
+    "eog": [
+      2
+    ],
+    "hostMs": 124641.20169999986,
+    "drafted": 14,
+    "accepted": 8,
+    "acceptance": 0.5714285714285714,
+    "replayRows": 0,
+    "passes": 5,
+    "trimmed": 6,
+    "committedPerPass": 2.6,
+    "tps": 0.11232989240502117,
+    "tokenHash": "1ef0a18a91f050bf714903f5a97f7c36063fc2e4f97af12981c6693fa1f6480e",
+    "k": "probe",
+    "workload": "handover",
+    "cap": 14,
+    "text": " ORCHID, LANTERN, COPPER. Handover",
+    "network": {
+      "profile": {
+        "rttMs": 0,
+        "upMbps": null,
+        "downMbps": null
+      },
+      "workers": [
+        {
+          "device": "CPU",
+          "blocks": [
+            3,
+            4,
+            5,
+            7,
+            8,
+            9,
+            10
+          ],
+          "segment": true,
+          "calls": 39,
+          "rows": 2193,
+          "serviceMs": 26351.34150000033
+        },
+        {
+          "device": "CPU",
+          "blocks": [
+            12,
+            13,
+            14,
+            15,
+            17,
+            18,
+            19
+          ],
+          "segment": true,
+          "calls": 39,
+          "rows": 2193,
+          "serviceMs": 25118.191100000404
+        },
+        {
+          "device": "CPU",
+          "blocks": [
+            20,
+            22,
+            23,
+            24,
+            25,
+            27,
+            28
+          ],
+          "segment": true,
+          "calls": 39,
+          "rows": 2193,
+          "serviceMs": 26579.67849999899
+        },
+        {
+          "device": "CPU",
+          "blocks": [
+            29,
+            30,
+            32,
+            33,
+            34,
+            36,
+            37
+          ],
+          "segment": true,
+          "calls": 39,
+          "rows": 2193,
+          "serviceMs": 26572.03889999888
+        }
+      ],
+      "calls": 156,
+      "siteRows": 8772,
+      "upBytes": 323373504,
+      "downBytes": 323373504,
+      "propagationMs": 0,
+      "serializationMs": 0,
+      "shapedMs": 0,
+      "serviceMs": 104621.2499999986,
+      "prefillCalls": 136,
+      "decodeCalls": 20,
+      "groupRows": [
+        64,
+        64,
+        64,
+        64,
+        64,
+        64,
+        64,
+        64,
+        64,
+        64,
+        64,
+        64,
+        64,
+        64,
+        64,
+        64,
+        64,
+        64,
+        64,
+        64,
+        64,
+        64,
+        64,
+        64,
+        64,
+        64,
+        64,
+        64,
+        64,
+        64,
+        64,
+        64,
+        64,
+        62,
+        4,
+        4,
+        4,
+        4,
+        3
+      ],
+      "groupTimings": [
+        {
+          "shapedMs": 0,
+          "serviceMs": 2803.6030999999493
+        },
+        {
+          "shapedMs": 0,
+          "serviceMs": 3065.9490000000224
+        },
+        {
+          "shapedMs": 0,
+          "serviceMs": 3087.2230999998283
+        },
+        {
+          "shapedMs": 0,
+          "serviceMs": 2966.338499999838
+        },
+        {
+          "shapedMs": 0,
+          "serviceMs": 2992.4243999999017
+        },
+        {
+          "shapedMs": 0,
+          "serviceMs": 3114.568400000222
+        },
+        {
+          "shapedMs": 0,
+          "serviceMs": 2996.4521999999415
+        },
+        {
+          "shapedMs": 0,
+          "serviceMs": 3018.096300000092
+        },
+        {
+          "shapedMs": 0,
+          "serviceMs": 3146.065400000196
+        },
+        {
+          "shapedMs": 0,
+          "serviceMs": 3270.8328000002075
+        },
+        {
+          "shapedMs": 0,
+          "serviceMs": 3557.968200000003
+        },
+        {
+          "shapedMs": 0,
+          "serviceMs": 3455.093400000129
+        },
+        {
+          "shapedMs": 0,
+          "serviceMs": 3118.2618999998085
+        },
+        {
+          "shapedMs": 0,
+          "serviceMs": 3124.677299999632
+        },
+        {
+          "shapedMs": 0,
+          "serviceMs": 3153.725000000093
+        },
+        {
+          "shapedMs": 0,
+          "serviceMs": 3171.7994000001345
+        },
+        {
+          "shapedMs": 0,
+          "serviceMs": 3048.783899999922
+        },
+        {
+          "shapedMs": 0,
+          "serviceMs": 3142.9220000002533
+        },
+        {
+          "shapedMs": 0,
+          "serviceMs": 2911.369099999778
+        },
+        {
+          "shapedMs": 0,
+          "serviceMs": 2785.3011000002734
+        },
+        {
+          "shapedMs": 0,
+          "serviceMs": 2929.554299999727
+        },
+        {
+          "shapedMs": 0,
+          "serviceMs": 3007.774999999674
+        },
+        {
+          "shapedMs": 0,
+          "serviceMs": 2835.093699999852
+        },
+        {
+          "shapedMs": 0,
+          "serviceMs": 2873.3055000000168
+        },
+        {
+          "shapedMs": 0,
+          "serviceMs": 3089.7630999998655
+        },
+        {
+          "shapedMs": 0,
+          "serviceMs": 3071.21819999977
+        },
+        {
+          "shapedMs": 0,
+          "serviceMs": 2919.5735999997705
+        },
+        {
+          "shapedMs": 0,
+          "serviceMs": 2861.335599999875
+        },
+        {
+          "shapedMs": 0,
+          "serviceMs": 2881.1732000000775
+        },
+        {
+          "shapedMs": 0,
+          "serviceMs": 2887.0598000003956
+        },
+        {
+          "shapedMs": 0,
+          "serviceMs": 2779.802499999758
+        },
+        {
+          "shapedMs": 0,
+          "serviceMs": 2838.26839999971
+        },
+        {
+          "shapedMs": 0,
+          "serviceMs": 2873.8331999999937
+        },
+        {
+          "shapedMs": 0,
+          "serviceMs": 2790.9214999999385
+        },
+        {
+          "shapedMs": 0,
+          "serviceMs": 408.7646999999415
+        },
+        {
+          "shapedMs": 0,
+          "serviceMs": 431.33820000011474
+        },
+        {
+          "shapedMs": 0,
+          "serviceMs": 400.1200999999419
+        },
+        {
+          "shapedMs": 0,
+          "serviceMs": 433.6648999999743
+        },
+        {
+          "shapedMs": 0,
+          "serviceMs": 377.2299999999814
+        }
+      ],
+      "groupPositions": [
+        0,
+        64,
+        128,
+        192,
+        256,
+        320,
+        384,
+        448,
+        512,
+        576,
+        640,
+        704,
+        768,
+        832,
+        896,
+        960,
+        1024,
+        1088,
+        1152,
+        1216,
+        1280,
+        1344,
+        1408,
+        1472,
+        1536,
+        1600,
+        1664,
+        1728,
+        1792,
+        1856,
+        1920,
+        1984,
+        2048,
+        2112,
+        2174,
+        2175,
+        2177,
+        2180,
+        2184
+      ],
+      "expertCalls": 1092,
+      "targetPasses": 5,
+      "decodeRows": 19
+    }
+  },
+  "rows": [
+    {
+      "repeat": 1,
+      "link": "internet",
+      "cost": {
+        "fixedUs": 1916,
+        "rowUs": 2106,
+        "baseUs": 400000,
+        "extraUs": 110000
+      },
+      "logitHashes": [
+        "d438edfe36822d78b8ceae580609f8fa9efbb4df0a54dd450db9d60b313c79e6",
+        "a7a5aa145cd4534c15d70630fb697c8288e6928d7496b0efd70bd3d11ad4b009",
+        "e6ceb0b29e533f8323ea0fab7ff1fe0e23f49701f454076ab1b6a776eebc561d",
+        "e4898a0e890911cfdfcd2d6357242419af611c7bca4653c12c8308828fea2442",
+        "f3ffd1aefa76095d7aaab84db00d41128fa34ec06a0d68b936d5cd279e69885a",
+        "57095b88aabf264892f26fe8e85bf21cab15604d80b6279fbedb25f3410f22ad",
+        "b979127dd18101f97f631a7acc662c43e3fcb43b6811400f5819bc2e2f0da82b",
+        "e7102a3196709fff2dcfc733b98a7fda36cc946e7d42a07afa9f073ed3f96723",
+        "80c7767a26933db6f56d7a4bc7720b166225d072675920b08692ff2f70f59abb",
+        "60bd28084b6b5fc922cdd7a197ebe9ecf9b9372fce2a6e602f75018416ed01e0",
+        "6703d6efa2b74762297bd74520777dde94f552dbd7d77ffaaced635f25e89429",
+        "b683eb3c93fcb989660617ad1c590c518ac05dd725667eb4787b67e95faa3b45",
+        "985fdc7dd95bfa64e274f95779d98c61ce00c7788900283ab3766a229f9c1384",
+        "7a4709b067e9276fe461db8467eb8b67c16583a54cfeebdad132cffeb2becd89",
+        "d1378d46a9cbd2514ac698d68e912f93c6a2fce329ee0a9150d685027c5dace1",
+        "fb5dd3843ccf91e6d475a66c9083c4817e7d9f3c6ce2e36996ace87c69d6b86b",
+        "96a9056288d0cbf4e12d4c6f16d3447b5bb949ae864cafd5aab006ed9c3f3c7b",
+        "9eba5f4e24c0400b9eab566d4583b49eda409c289528df3bf4cd889d676dcd12",
+        "20fc3501e354c7273627ecf034215edc9a5729d47dee21f4ac5f24b9f4d21c0f",
+        "38091de72b354f763fc76e53caa4d960c1c3cdfb04dc5b7a4c59c17768c68e87",
+        "5daa3ea1abf2a9048aa9d93e94677a351a715fa851f48efee5c12da4597402b4",
+        "891ee23cdca0a625a80c9f9ca572abc1cf94dfa1ebc1d1d137c2764d5556647c",
+        "382f6132733743283ad8795c529fd51748901a2c2edda9b9d66778142a283d11",
+        "a897066d1e331a2b11d36e74a77a41d20939c7f8fd8ea0a6f23ae66cef97d944",
+        "add2e12c6890901a168b162ee00f58615c352c76aaf37e941d759ed5be1fd7b8",
+        "170d0dfef2538f8fd6c116694109eb4bbb9360bd7ec44578d0f4f2e905e8e625",
+        "66a028ac4ba88da080e621c547e2c844fb999dcaa33a235ac4e4747a41300713",
+        "0f85b142b346e8d52878180ed5e36ab2993867d26dbb28e81d4e8e0753f465ad",
+        "ae5ac158389f18bcdbd6e0a6ed906e6e016e1d83009ee376eafb323da09e26b8",
+        "f28300aa0b658e60d962a135bb2766a794aecddc3a056d856dadbb32403d4be5",
+        "864344f3f33c1ec4f67b5b43a00286802dff40a318556808ec296ac46f83ab6a",
+        "552d6fa635822aa79185c6af1a4179b497f1c1242d5efee4b08cebb2eed138ab",
+        "e1f711edae06ec01c83d2e61c22f97525408198d8177629a08959c707ea298f0",
+        "23fb1f5f0d37faf541ea7dc7615727c9401b46c25e80bb0d33c7a8f70c889958",
+        "96f4cabb503bd5d4183a8c0e53d0a7ffe40009d74abe5e3e1c58a1a56a5ea167",
+        "067a45090b46ba027bf6afbb258a610cceae2c492ce0dd55eeafa2eed1e78fe2",
+        "107eeadcd7d1f75cb7ff9ca6f2592251242970d714d2ce0c719a6d078bf7a7a4",
+        "dc77d61f198dcff236dff942b524ad2925e4b72a7ff96246200caaecb66c3773",
+        "8ad04baba2ef35431d073d4d76b60e67d7fe11b244a4163585e63fd6c3d668ae",
+        "c08f20be3d04dd7f6e56b7e65fe06fa906535528c33125715f88386397cd36e8",
+        "0167af1bbe2d09da48d29226efd85dbabe5703e6622d9504c36ed7ee36131490",
+        "a70c67ef7ab6fb9363ff2fa7222e9be869e366ceac7f30421996b8027170dca4",
+        "16ad891bcb0ba71de28521b0d497e6b259aabb1be733a95269695d8d731e5a06",
+        "c2a7e78aeb72b343292eabaf5069681dd951e6d167fa5486365317427a56a84b",
+        "47fd1af2ce2c9c93ed61f8bf032bed9669fe992cd7a134aeb17a41d7caede84b",
+        "0c61305f57599a6871012982e36b2b08fdf5879526f425135ab466299c648460",
+        "6aee3aa737e83188985b5e0166f96a7275d19c193e271803b9557c069580d406",
+        "5d7e5ac31d7f88b15bd9162fa2529f8f72b7355e172e0cc551310334a9e556c1"
+      ],
+      "stop": "cap",
+      "method": "responsive",
+      "draftMs": 1669.0363,
+      "syncMs": 3671.1766,
+      "syncRows": 2218,
+      "promptTokens": 2174,
+      "generatedTokens": 48,
+      "firstTokenMs": 151936.4458,
+      "wallMs": 163389.9878,
+      "checkpointBytes": 0,
+      "peakWorkingSet": 3876728832,
+      "steps": [
+        {
+          "elapsedUs": 689004,
+          "targetUs": 539534,
+          "draftUs": 125814,
+          "quote": {
+            "samples": 0,
+            "pairs": 0,
+            "baseUs": 404022,
+            "extraUs": 112106,
+            "headUs": 44000,
+            "change": 0,
+            "tokenUs": 314117
+          },
+          "gaps": [
+            10326,
+            5743,
+            1194
+          ],
+          "trimmed": 0,
+          "proposals": [
+            5853,
+            2723,
+            1044
+          ],
+          "draft": 3,
+          "accepted": 3,
+          "committed": 4,
+          "replay": 0,
+          "ms": 689.004
+        },
+        {
+          "elapsedUs": 604784,
+          "targetUs": 514416,
+          "draftUs": 74210,
+          "quote": {
+            "samples": 1,
+            "pairs": 0,
+            "baseUs": 394992,
+            "extraUs": 111693,
+            "headUs": 43587,
+            "change": 0,
+            "tokenUs": 266965
+          },
+          "gaps": [
+            5399,
+            2005
+          ],
+          "trimmed": 1,
+          "proposals": [
+            46000,
+            46000
+          ],
+          "draft": 2,
+          "accepted": 1,
+          "committed": 2,
+          "replay": 0,
+          "ms": 604.784
+        },
+        {
+          "elapsedUs": 702069,
+          "targetUs": 551769,
+          "draftUs": 129098,
+          "quote": {
+            "samples": 2,
+            "pairs": 0,
+            "baseUs": 394887,
+            "extraUs": 110613,
+            "headUs": 42507,
+            "change": 0,
+            "tokenUs": 271949
+          },
+          "gaps": [
+            2574,
+            7854,
+            7719
+          ],
+          "trimmed": 0,
+          "proposals": [
+            7603,
+            18304,
+            2141
+          ],
+          "draft": 3,
+          "accepted": 3,
+          "committed": 4,
+          "replay": 0,
+          "ms": 702.069
+        },
+        {
+          "elapsedUs": 529483,
+          "targetUs": 475649,
+          "draftUs": 40504,
+          "quote": {
+            "samples": 3,
+            "pairs": 0,
+            "baseUs": 368653,
+            "extraUs": 111222,
+            "headUs": 43116,
+            "change": 0,
+            "tokenUs": 242229
+          },
+          "gaps": [
+            47
+          ],
+          "trimmed": 0,
+          "proposals": [
+            1511
+          ],
+          "draft": 1,
+          "accepted": 1,
+          "committed": 2,
+          "replay": 0,
+          "ms": 529.483
+        },
+        {
+          "elapsedUs": 753719,
+          "targetUs": 594389,
+          "draftUs": 135489,
+          "quote": {
+            "samples": 4,
+            "pairs": 0,
+            "baseUs": 381507,
+            "extraUs": 110716,
+            "headUs": 42610,
+            "change": 0,
+            "tokenUs": 246711
+          },
+          "gaps": [
+            13274,
+            4426,
+            5020
+          ],
+          "trimmed": 0,
+          "proposals": [
+            1546,
+            10625,
+            1058
+          ],
+          "draft": 3,
+          "accepted": 3,
+          "committed": 4,
+          "replay": 0,
+          "ms": 753.719
+        },
+        {
+          "elapsedUs": 734097,
+          "targetUs": 576737,
+          "draftUs": 139261,
+          "quote": {
+            "samples": 5,
+            "pairs": 0,
+            "baseUs": 394362,
+            "extraUs": 110960,
+            "headUs": 42854,
+            "change": 0,
+            "tokenUs": 240352
+          },
+          "gaps": [
+            9378,
+            3476,
+            978
+          ],
+          "trimmed": 1,
+          "proposals": [
+            1032,
+            1050,
+            1338
+          ],
+          "draft": 3,
+          "accepted": 2,
+          "committed": 3,
+          "replay": 0,
+          "ms": 734.097
+        },
+        {
+          "elapsedUs": 672086,
+          "targetUs": 564174,
+          "draftUs": 85374,
+          "quote": {
+            "samples": 6,
+            "pairs": 0,
+            "baseUs": 394362,
+            "extraUs": 111197,
+            "headUs": 43091,
+            "change": 0,
+            "tokenUs": 240783
+          },
+          "gaps": [
+            2991,
+            1868
+          ],
+          "trimmed": 0,
+          "proposals": [
+            36792,
+            97713
+          ],
+          "draft": 2,
+          "accepted": 2,
+          "committed": 3,
+          "replay": 0,
+          "ms": 672.086
+        },
+        {
+          "elapsedUs": 663849,
+          "targetUs": 560134,
+          "draftUs": 88273,
+          "quote": {
+            "samples": 7,
+            "pairs": 0,
+            "baseUs": 413912,
+            "extraUs": 111270,
+            "headUs": 43164,
+            "change": 0,
+            "tokenUs": 244492
+          },
+          "gaps": [
+            2534,
+            325
+          ],
+          "trimmed": 1,
+          "proposals": [
+            1044,
+            2480
+          ],
+          "draft": 2,
+          "accepted": 1,
+          "committed": 2,
+          "replay": 0,
+          "ms": 663.849
+        },
+        {
+          "elapsedUs": 676340,
+          "targetUs": 573299,
+          "draftUs": 89787,
+          "quote": {
+            "samples": 8,
+            "pairs": 3,
+            "baseUs": 479588,
+            "extraUs": 89453,
+            "headUs": 43239,
+            "change": 0,
+            "tokenUs": 255321
+          },
+          "gaps": [
+            6951,
+            454
+          ],
+          "trimmed": 1,
+          "proposals": [
+            1032,
+            1056
+          ],
+          "draft": 2,
+          "accepted": 1,
+          "committed": 2,
+          "replay": 0,
+          "ms": 676.34
+        },
+        {
+          "elapsedUs": 658407,
+          "targetUs": 546537,
+          "draftUs": 89367,
+          "quote": {
+            "samples": 9,
+            "pairs": 4,
+            "baseUs": 490532,
+            "extraUs": 85895,
+            "headUs": 43329,
+            "change": 0,
+            "tokenUs": 260819
+          },
+          "gaps": [
+            10321,
+            222
+          ],
+          "trimmed": 0,
+          "proposals": [
+            86027,
+            35531
+          ],
+          "draft": 2,
+          "accepted": 2,
+          "committed": 3,
+          "replay": 0,
+          "ms": 658.407
+        },
+        {
+          "elapsedUs": 629884,
+          "targetUs": 518980,
+          "draftUs": 92783,
+          "quote": {
+            "samples": 10,
+            "pairs": 4,
+            "baseUs": 490444,
+            "extraUs": 86268,
+            "headUs": 43702,
+            "change": 0,
+            "tokenUs": 257852
+          },
+          "gaps": [
+            6084,
+            444
+          ],
+          "trimmed": 0,
+          "proposals": [
+            82557,
+            1032
+          ],
+          "draft": 2,
+          "accepted": 2,
+          "committed": 3,
+          "replay": 0,
+          "ms": 629.884
+        },
+        {
+          "elapsedUs": 643906,
+          "targetUs": 540836,
+          "draftUs": 87847,
+          "quote": {
+            "samples": 11,
+            "pairs": 4,
+            "baseUs": 490444,
+            "extraUs": 86665,
+            "headUs": 44099,
+            "change": 0,
+            "tokenUs": 255415
+          },
+          "gaps": [
+            7910,
+            443
+          ],
+          "trimmed": 1,
+          "proposals": [
+            1044,
+            1032
+          ],
+          "draft": 2,
+          "accepted": 1,
+          "committed": 2,
+          "replay": 0,
+          "ms": 643.906
+        },
+        {
+          "elapsedUs": 778851,
+          "targetUs": 627989,
+          "draftUs": 125339,
+          "quote": {
+            "samples": 12,
+            "pairs": 4,
+            "baseUs": 483218,
+            "extraUs": 86932,
+            "headUs": 44021,
+            "change": 0,
+            "tokenUs": 256526
+          },
+          "gaps": [
+            7676,
+            2329,
+            1668
+          ],
+          "trimmed": 1,
+          "proposals": [
+            77522,
+            1044,
+            1413
+          ],
+          "draft": 3,
+          "accepted": 2,
+          "committed": 3,
+          "replay": 0,
+          "ms": 778.851
+        },
+        {
+          "elapsedUs": 808906,
+          "targetUs": 694896,
+          "draftUs": 89068,
+          "quote": {
+            "samples": 12,
+            "pairs": 4,
+            "baseUs": 461908,
+            "extraUs": 97587,
+            "headUs": 44021,
+            "change": 0,
+            "tokenUs": 263562
+          },
+          "gaps": [
+            14496,
+            27
+          ],
+          "trimmed": 1,
+          "proposals": [
+            1032,
+            2098
+          ],
+          "draft": 2,
+          "accepted": 1,
+          "committed": 2,
+          "replay": 0,
+          "ms": 808.906
+        },
+        {
+          "elapsedUs": 716296,
+          "targetUs": 583410,
+          "draftUs": 92467,
+          "quote": {
+            "samples": 12,
+            "pairs": 4,
+            "baseUs": 475506,
+            "extraUs": 91018,
+            "headUs": 44251,
+            "change": 0,
+            "tokenUs": 263261
+          },
+          "gaps": [
+            5267,
+            1059
+          ],
+          "trimmed": 0,
+          "proposals": [
+            86027,
+            35531
+          ],
+          "draft": 2,
+          "accepted": 2,
+          "committed": 3,
+          "replay": 0,
+          "ms": 716.296
+        },
+        {
+          "elapsedUs": 626610,
+          "targetUs": 510268,
+          "draftUs": 92678,
+          "quote": {
+            "samples": 12,
+            "pairs": 3,
+            "baseUs": 495316,
+            "extraUs": 97188,
+            "headUs": 44456,
+            "change": 0,
+            "tokenUs": 280736
+          },
+          "gaps": [
+            9296,
+            403
+          ],
+          "trimmed": 1,
+          "proposals": [
+            82557,
+            1264
+          ],
+          "draft": 2,
+          "accepted": 1,
+          "committed": 2,
+          "replay": 0,
+          "ms": 626.61
+        },
+        {
+          "elapsedUs": 564428,
+          "targetUs": 468525,
+          "draftUs": 91678,
+          "quote": {
+            "samples": 12,
+            "pairs": 3,
+            "baseUs": 492718,
+            "extraUs": 98189,
+            "headUs": 44591,
+            "change": 0,
+            "tokenUs": 283002
+          },
+          "gaps": [
+            9753,
+            10930
+          ],
+          "trimmed": 0,
+          "proposals": [
+            3876,
+            1044
+          ],
+          "draft": 2,
+          "accepted": 2,
+          "committed": 3,
+          "replay": 0,
+          "ms": 564.428
+        }
+      ],
+      "tokens": [
+        12104,
+        5853,
+        2723,
+        1044,
+        61205,
+        46000,
+        1044,
+        7603,
+        18304,
+        2141,
+        1046,
+        1511,
+        2292,
+        1546,
+        10625,
+        1058,
+        82557,
+        1032,
+        1050,
+        1044,
+        36792,
+        97713,
+        2534,
+        1044,
+        26509,
+        1032,
+        1964,
+        86027,
+        35531,
+        1046,
+        82557,
+        1032,
+        2147,
+        1044,
+        13021,
+        77522,
+        1044,
+        26509,
+        1032,
+        2466,
+        86027,
+        35531,
+        1046,
+        82557,
+        1032,
+        3876,
+        1044,
+        51769
+      ],
+      "eog": [
+        2
+      ],
+      "hostMs": 163403.57100000005,
+      "drafted": 38,
+      "accepted": 30,
+      "acceptance": 0.7894736842105263,
+      "replayRows": 0,
+      "passes": 17,
+      "trimmed": 8,
+      "committedPerPass": 2.764705882352941,
+      "tps": 0.2937756507990877,
+      "tokenHash": "ca0a48e6d4f2d45db31fb90611b21164d5ba4d83e43e0d2d7fe83be0f8bf2f00",
+      "k": "responsive",
+      "workload": "handover",
+      "cap": 48,
+      "text": " ORCHID, LANTERN, COPPER. Handover note: Dispatch 2, Bell Quarry, recorded 25 passengers waiting. Dispatch 24, York Steps, recorded 21 passengers waiting. Dispatch 46, Yellow",
+      "network": {
+        "profile": {
+          "rttMs": 0,
+          "upMbps": null,
+          "downMbps": null
+        },
+        "workers": [
+          {
+            "device": "CPU",
+            "blocks": [
+              3,
+              4,
+              5,
+              7,
+              8,
+              9,
+              10
+            ],
+            "segment": true,
+            "calls": 51,
+            "rows": 2229,
+            "serviceMs": 34136.5141999998
+          },
+          {
+            "device": "CPU",
+            "blocks": [
+              12,
+              13,
+              14,
+              15,
+              17,
+              18,
+              19
+            ],
+            "segment": true,
+            "calls": 51,
+            "rows": 2229,
+            "serviceMs": 33025.29329999932
+          },
+          {
+            "device": "CPU",
+            "blocks": [
+              20,
+              22,
+              23,
+              24,
+              25,
+              27,
+              28
+            ],
+            "segment": true,
+            "calls": 51,
+            "rows": 2229,
+            "serviceMs": 34431.28119999962
+          },
+          {
+            "device": "CPU",
+            "blocks": [
+              29,
+              30,
+              32,
+              33,
+              34,
+              36,
+              37
+            ],
+            "segment": true,
+            "calls": 51,
+            "rows": 2229,
+            "serviceMs": 35268.95610000001
+          }
+        ],
+        "calls": 204,
+        "siteRows": 8916,
+        "upBytes": 328682688,
+        "downBytes": 328682688,
+        "propagationMs": 0,
+        "serializationMs": 0,
+        "shapedMs": 0,
+        "serviceMs": 136862.04479999875,
+        "prefillCalls": 136,
+        "decodeCalls": 68,
+        "groupRows": [
+          64,
+          64,
+          64,
+          64,
+          64,
+          64,
+          64,
+          64,
+          64,
+          64,
+          64,
+          64,
+          64,
+          64,
+          64,
+          64,
+          64,
+          64,
+          64,
+          64,
+          64,
+          64,
+          64,
+          64,
+          64,
+          64,
+          64,
+          64,
+          64,
+          64,
+          64,
+          64,
+          64,
+          62,
+          4,
+          3,
+          4,
+          2,
+          4,
+          4,
+          3,
+          3,
+          3,
+          3,
+          3,
+          3,
+          4,
+          3,
+          3,
+          3,
+          3
+        ],
+        "groupTimings": [
+          {
+            "shapedMs": 0,
+            "serviceMs": 4336.632099999988
+          },
+          {
+            "shapedMs": 0,
+            "serviceMs": 3836.4811000000336
+          },
+          {
+            "shapedMs": 0,
+            "serviceMs": 3978.977799999935
+          },
+          {
+            "shapedMs": 0,
+            "serviceMs": 3959.2332999999635
+          },
+          {
+            "shapedMs": 0,
+            "serviceMs": 3687.7443000000203
+          },
+          {
+            "shapedMs": 0,
+            "serviceMs": 3750.8237999999546
+          },
+          {
+            "shapedMs": 0,
+            "serviceMs": 3805.34309999994
+          },
+          {
+            "shapedMs": 0,
+            "serviceMs": 3587.946600000025
+          },
+          {
+            "shapedMs": 0,
+            "serviceMs": 3756.5860000000102
+          },
+          {
+            "shapedMs": 0,
+            "serviceMs": 3914.085699999996
+          },
+          {
+            "shapedMs": 0,
+            "serviceMs": 3700.7882999999565
+          },
+          {
+            "shapedMs": 0,
+            "serviceMs": 3983.917800000054
+          },
+          {
+            "shapedMs": 0,
+            "serviceMs": 4130.3736999999965
+          },
+          {
+            "shapedMs": 0,
+            "serviceMs": 4004.463400000008
+          },
+          {
+            "shapedMs": 0,
+            "serviceMs": 3946.9460999998264
+          },
+          {
+            "shapedMs": 0,
+            "serviceMs": 3848.4226999999955
+          },
+          {
+            "shapedMs": 0,
+            "serviceMs": 4048.8016999999527
+          },
+          {
+            "shapedMs": 0,
+            "serviceMs": 4113.481599999941
+          },
+          {
+            "shapedMs": 0,
+            "serviceMs": 4184.202600000077
+          },
+          {
+            "shapedMs": 0,
+            "serviceMs": 4010.579400000046
+          },
+          {
+            "shapedMs": 0,
+            "serviceMs": 3790.113199999905
+          },
+          {
+            "shapedMs": 0,
+            "serviceMs": 3783.032399999909
+          },
+          {
+            "shapedMs": 0,
+            "serviceMs": 3519.362100000144
+          },
+          {
+            "shapedMs": 0,
+            "serviceMs": 3378.842799999984
+          },
+          {
+            "shapedMs": 0,
+            "serviceMs": 3491.8667999998434
+          },
+          {
+            "shapedMs": 0,
+            "serviceMs": 3477.9416999999667
+          },
+          {
+            "shapedMs": 0,
+            "serviceMs": 3514.1976999999024
+          },
+          {
+            "shapedMs": 0,
+            "serviceMs": 3549.2796999999555
+          },
+          {
+            "shapedMs": 0,
+            "serviceMs": 3680.427800000063
+          },
+          {
+            "shapedMs": 0,
+            "serviceMs": 3862.042299999972
+          },
+          {
+            "shapedMs": 0,
+            "serviceMs": 3808.9119000000646
+          },
+          {
+            "shapedMs": 0,
+            "serviceMs": 3732.054999999935
+          },
+          {
+            "shapedMs": 0,
+            "serviceMs": 3345.1391999998596
+          },
+          {
+            "shapedMs": 0,
+            "serviceMs": 3382.4302000000607
+          },
+          {
+            "shapedMs": 0,
+            "serviceMs": 448.1856000000844
+          },
+          {
+            "shapedMs": 0,
+            "serviceMs": 420.52229999995325
+          },
+          {
+            "shapedMs": 0,
+            "serviceMs": 454.31589999992866
+          },
+          {
+            "shapedMs": 0,
+            "serviceMs": 399.93029999989085
+          },
+          {
+            "shapedMs": 0,
+            "serviceMs": 504.2222999999067
+          },
+          {
+            "shapedMs": 0,
+            "serviceMs": 484.0034000000451
+          },
+          {
+            "shapedMs": 0,
+            "serviceMs": 478.0504999998957
+          },
+          {
+            "shapedMs": 0,
+            "serviceMs": 473.45960000006016
+          },
+          {
+            "shapedMs": 0,
+            "serviceMs": 491.8010000002105
+          },
+          {
+            "shapedMs": 0,
+            "serviceMs": 456.4271999998018
+          },
+          {
+            "shapedMs": 0,
+            "serviceMs": 442.08149999997113
+          },
+          {
+            "shapedMs": 0,
+            "serviceMs": 459.3567000001203
+          },
+          {
+            "shapedMs": 0,
+            "serviceMs": 534.9542999998666
+          },
+          {
+            "shapedMs": 0,
+            "serviceMs": 596.198499999824
+          },
+          {
+            "shapedMs": 0,
+            "serviceMs": 495.8125
+          },
+          {
+            "shapedMs": 0,
+            "serviceMs": 426.16830000001937
+          },
+          {
+            "shapedMs": 0,
+            "serviceMs": 395.0809999998892
+          }
+        ],
+        "groupPositions": [
+          0,
+          64,
+          128,
+          192,
+          256,
+          320,
+          384,
+          448,
+          512,
+          576,
+          640,
+          704,
+          768,
+          832,
+          896,
+          960,
+          1024,
+          1088,
+          1152,
+          1216,
+          1280,
+          1344,
+          1408,
+          1472,
+          1536,
+          1600,
+          1664,
+          1728,
+          1792,
+          1856,
+          1920,
+          1984,
+          2048,
+          2112,
+          2174,
+          2178,
+          2180,
+          2184,
+          2186,
+          2190,
+          2193,
+          2196,
+          2198,
+          2200,
+          2203,
+          2206,
+          2208,
+          2211,
+          2213,
+          2216,
+          2218
+        ],
+        "expertCalls": 1428,
+        "targetPasses": 17,
+        "decodeRows": 55
+      },
+      "matchesGreedy": true,
+      "matchesLogits": true,
+      "firstLogitDifference": null,
+      "speedupVsLocalGreedy": 0.9121915112842672
+    },
+    {
+      "repeat": 2,
+      "link": "internet",
+      "cost": {
+        "fixedUs": 1916,
+        "rowUs": 2106,
+        "baseUs": 400000,
+        "extraUs": 110000
+      },
+      "logitHashes": [
+        "d438edfe36822d78b8ceae580609f8fa9efbb4df0a54dd450db9d60b313c79e6",
+        "a7a5aa145cd4534c15d70630fb697c8288e6928d7496b0efd70bd3d11ad4b009",
+        "e6ceb0b29e533f8323ea0fab7ff1fe0e23f49701f454076ab1b6a776eebc561d",
+        "e4898a0e890911cfdfcd2d6357242419af611c7bca4653c12c8308828fea2442",
+        "f3ffd1aefa76095d7aaab84db00d41128fa34ec06a0d68b936d5cd279e69885a",
+        "57095b88aabf264892f26fe8e85bf21cab15604d80b6279fbedb25f3410f22ad",
+        "b979127dd18101f97f631a7acc662c43e3fcb43b6811400f5819bc2e2f0da82b",
+        "e7102a3196709fff2dcfc733b98a7fda36cc946e7d42a07afa9f073ed3f96723",
+        "80c7767a26933db6f56d7a4bc7720b166225d072675920b08692ff2f70f59abb",
+        "60bd28084b6b5fc922cdd7a197ebe9ecf9b9372fce2a6e602f75018416ed01e0",
+        "6703d6efa2b74762297bd74520777dde94f552dbd7d77ffaaced635f25e89429",
+        "b683eb3c93fcb989660617ad1c590c518ac05dd725667eb4787b67e95faa3b45",
+        "985fdc7dd95bfa64e274f95779d98c61ce00c7788900283ab3766a229f9c1384",
+        "7a4709b067e9276fe461db8467eb8b67c16583a54cfeebdad132cffeb2becd89",
+        "d1378d46a9cbd2514ac698d68e912f93c6a2fce329ee0a9150d685027c5dace1",
+        "fb5dd3843ccf91e6d475a66c9083c4817e7d9f3c6ce2e36996ace87c69d6b86b",
+        "96a9056288d0cbf4e12d4c6f16d3447b5bb949ae864cafd5aab006ed9c3f3c7b",
+        "9eba5f4e24c0400b9eab566d4583b49eda409c289528df3bf4cd889d676dcd12",
+        "20fc3501e354c7273627ecf034215edc9a5729d47dee21f4ac5f24b9f4d21c0f",
+        "38091de72b354f763fc76e53caa4d960c1c3cdfb04dc5b7a4c59c17768c68e87",
+        "5daa3ea1abf2a9048aa9d93e94677a351a715fa851f48efee5c12da4597402b4",
+        "891ee23cdca0a625a80c9f9ca572abc1cf94dfa1ebc1d1d137c2764d5556647c",
+        "382f6132733743283ad8795c529fd51748901a2c2edda9b9d66778142a283d11",
+        "a897066d1e331a2b11d36e74a77a41d20939c7f8fd8ea0a6f23ae66cef97d944",
+        "add2e12c6890901a168b162ee00f58615c352c76aaf37e941d759ed5be1fd7b8",
+        "170d0dfef2538f8fd6c116694109eb4bbb9360bd7ec44578d0f4f2e905e8e625",
+        "66a028ac4ba88da080e621c547e2c844fb999dcaa33a235ac4e4747a41300713",
+        "0f85b142b346e8d52878180ed5e36ab2993867d26dbb28e81d4e8e0753f465ad",
+        "ae5ac158389f18bcdbd6e0a6ed906e6e016e1d83009ee376eafb323da09e26b8",
+        "f28300aa0b658e60d962a135bb2766a794aecddc3a056d856dadbb32403d4be5",
+        "864344f3f33c1ec4f67b5b43a00286802dff40a318556808ec296ac46f83ab6a",
+        "552d6fa635822aa79185c6af1a4179b497f1c1242d5efee4b08cebb2eed138ab",
+        "e1f711edae06ec01c83d2e61c22f97525408198d8177629a08959c707ea298f0",
+        "23fb1f5f0d37faf541ea7dc7615727c9401b46c25e80bb0d33c7a8f70c889958",
+        "96f4cabb503bd5d4183a8c0e53d0a7ffe40009d74abe5e3e1c58a1a56a5ea167",
+        "067a45090b46ba027bf6afbb258a610cceae2c492ce0dd55eeafa2eed1e78fe2",
+        "107eeadcd7d1f75cb7ff9ca6f2592251242970d714d2ce0c719a6d078bf7a7a4",
+        "dc77d61f198dcff236dff942b524ad2925e4b72a7ff96246200caaecb66c3773",
+        "8ad04baba2ef35431d073d4d76b60e67d7fe11b244a4163585e63fd6c3d668ae",
+        "c08f20be3d04dd7f6e56b7e65fe06fa906535528c33125715f88386397cd36e8",
+        "0167af1bbe2d09da48d29226efd85dbabe5703e6622d9504c36ed7ee36131490",
+        "a70c67ef7ab6fb9363ff2fa7222e9be869e366ceac7f30421996b8027170dca4",
+        "16ad891bcb0ba71de28521b0d497e6b259aabb1be733a95269695d8d731e5a06",
+        "c2a7e78aeb72b343292eabaf5069681dd951e6d167fa5486365317427a56a84b",
+        "47fd1af2ce2c9c93ed61f8bf032bed9669fe992cd7a134aeb17a41d7caede84b",
+        "0c61305f57599a6871012982e36b2b08fdf5879526f425135ab466299c648460",
+        "6aee3aa737e83188985b5e0166f96a7275d19c193e271803b9557c069580d406",
+        "5d7e5ac31d7f88b15bd9162fa2529f8f72b7355e172e0cc551310334a9e556c1"
+      ],
+      "stop": "cap",
+      "method": "responsive",
+      "draftMs": 1394.7547,
+      "syncMs": 3233.9584,
+      "syncRows": 2218,
+      "promptTokens": 2174,
+      "generatedTokens": 48,
+      "firstTokenMs": 139387.4886,
+      "wallMs": 149507.9055,
+      "checkpointBytes": 0,
+      "peakWorkingSet": 3876728832,
+      "steps": [
+        {
+          "elapsedUs": 600999,
+          "targetUs": 456105,
+          "draftUs": 122455,
+          "quote": {
+            "samples": 0,
+            "pairs": 0,
+            "baseUs": 404022,
+            "extraUs": 112106,
+            "headUs": 44000,
+            "change": 0,
+            "tokenUs": 314117
+          },
+          "gaps": [
+            10326,
+            5743,
+            1194
+          ],
+          "trimmed": 0,
+          "proposals": [
+            5853,
+            2723,
+            1044
+          ],
+          "draft": 3,
+          "accepted": 3,
+          "committed": 4,
+          "replay": 0,
+          "ms": 600.999
+        },
+        {
+          "elapsedUs": 540735,
+          "targetUs": 454118,
+          "draftUs": 65135,
+          "quote": {
+            "samples": 1,
+            "pairs": 0,
+            "baseUs": 378062,
+            "extraUs": 111469,
+            "headUs": 43363,
+            "change": 0,
+            "tokenUs": 259705
+          },
+          "gaps": [
+            5399,
+            2005
+          ],
+          "trimmed": 1,
+          "proposals": [
+            46000,
+            46000
+          ],
+          "draft": 2,
+          "accepted": 1,
+          "committed": 2,
+          "replay": 0,
+          "ms": 540.735
+        },
+        {
+          "elapsedUs": 614414,
+          "targetUs": 478905,
+          "draftUs": 117601,
+          "quote": {
+            "samples": 2,
+            "pairs": 0,
+            "baseUs": 371617,
+            "extraUs": 109670,
+            "headUs": 41564,
+            "change": 0,
+            "tokenUs": 261100
+          },
+          "gaps": [
+            2574,
+            7854,
+            7719
+          ],
+          "trimmed": 0,
+          "proposals": [
+            7603,
+            18304,
+            2141
+          ],
+          "draft": 3,
+          "accepted": 3,
+          "committed": 4,
+          "replay": 0,
+          "ms": 614.414
+        },
+        {
+          "elapsedUs": 478588,
+          "targetUs": 420377,
+          "draftUs": 38012,
+          "quote": {
+            "samples": 3,
+            "pairs": 0,
+            "baseUs": 292495,
+            "extraUs": 110048,
+            "headUs": 41942,
+            "change": 0,
+            "tokenUs": 211568
+          },
+          "gaps": [
+            47
+          ],
+          "trimmed": 0,
+          "proposals": [
+            1511
+          ],
+          "draft": 1,
+          "accepted": 1,
+          "committed": 2,
+          "replay": 0,
+          "ms": 478.588
+        },
+        {
+          "elapsedUs": 522077,
+          "targetUs": 436405,
+          "draftUs": 71106,
+          "quote": {
+            "samples": 4,
+            "pairs": 0,
+            "baseUs": 315941,
+            "extraUs": 109409,
+            "headUs": 41303,
+            "change": 0,
+            "tokenUs": 219374
+          },
+          "gaps": [
+            13274,
+            4426
+          ],
+          "trimmed": 0,
+          "proposals": [
+            1546,
+            10625
+          ],
+          "draft": 2,
+          "accepted": 2,
+          "committed": 3,
+          "replay": 0,
+          "ms": 522.077
+        },
+        {
+          "elapsedUs": 516413,
+          "targetUs": 422472,
+          "draftUs": 79044,
+          "quote": {
+            "samples": 5,
+            "pairs": 0,
+            "baseUs": 314759,
+            "extraUs": 108779,
+            "headUs": 40673,
+            "change": 0,
+            "tokenUs": 213027
+          },
+          "gaps": [
+            4323,
+            7089
+          ],
+          "trimmed": 0,
+          "proposals": [
+            82557,
+            1032
+          ],
+          "draft": 2,
+          "accepted": 2,
+          "committed": 3,
+          "replay": 0,
+          "ms": 516.413
+        },
+        {
+          "elapsedUs": 475033,
+          "targetUs": 427423,
+          "draftUs": 36794,
+          "quote": {
+            "samples": 6,
+            "pairs": 0,
+            "baseUs": 314759,
+            "extraUs": 108869,
+            "headUs": 40763,
+            "change": 0,
+            "tokenUs": 208993
+          },
+          "gaps": [
+            299
+          ],
+          "trimmed": 1,
+          "proposals": [
+            1338
+          ],
+          "draft": 1,
+          "accepted": 0,
+          "committed": 1,
+          "replay": 0,
+          "ms": 475.033
+        },
+        {
+          "elapsedUs": 557407,
+          "targetUs": 459346,
+          "draftUs": 82742,
+          "quote": {
+            "samples": 7,
+            "pairs": 0,
+            "baseUs": 314759,
+            "extraUs": 108295,
+            "headUs": 40189,
+            "change": 0,
+            "tokenUs": 216475
+          },
+          "gaps": [
+            2991,
+            1868
+          ],
+          "trimmed": 0,
+          "proposals": [
+            36792,
+            97713
+          ],
+          "draft": 2,
+          "accepted": 2,
+          "committed": 3,
+          "replay": 0,
+          "ms": 557.407
+        },
+        {
+          "elapsedUs": 533926,
+          "targetUs": 445138,
+          "draftUs": 70788,
+          "quote": {
+            "samples": 8,
+            "pairs": 0,
+            "baseUs": 338453,
+            "extraUs": 108510,
+            "headUs": 40404,
+            "change": 0,
+            "tokenUs": 222189
+          },
+          "gaps": [
+            2534,
+            325
+          ],
+          "trimmed": 1,
+          "proposals": [
+            1044,
+            2480
+          ],
+          "draft": 2,
+          "accepted": 1,
+          "committed": 2,
+          "replay": 0,
+          "ms": 533.926
+        },
+        {
+          "elapsedUs": 506362,
+          "targetUs": 427833,
+          "draftUs": 65633,
+          "quote": {
+            "samples": 9,
+            "pairs": 0,
+            "baseUs": 326926,
+            "extraUs": 107960,
+            "headUs": 39854,
+            "change": 0,
+            "tokenUs": 220531
+          },
+          "gaps": [
+            6951,
+            454
+          ],
+          "trimmed": 1,
+          "proposals": [
+            1032,
+            1056
+          ],
+          "draft": 2,
+          "accepted": 1,
+          "committed": 2,
+          "replay": 0,
+          "ms": 506.362
+        },
+        {
+          "elapsedUs": 523394,
+          "targetUs": 437737,
+          "draftUs": 69760,
+          "quote": {
+            "samples": 10,
+            "pairs": 0,
+            "baseUs": 326926,
+            "extraUs": 107393,
+            "headUs": 39287,
+            "change": 0,
+            "tokenUs": 223057
+          },
+          "gaps": [
+            10321,
+            222
+          ],
+          "trimmed": 0,
+          "proposals": [
+            86027,
+            35531
+          ],
+          "draft": 2,
+          "accepted": 2,
+          "committed": 3,
+          "replay": 0,
+          "ms": 523.394
+        },
+        {
+          "elapsedUs": 545575,
+          "targetUs": 453723,
+          "draftUs": 75877,
+          "quote": {
+            "samples": 11,
+            "pairs": 0,
+            "baseUs": 326926,
+            "extraUs": 106821,
+            "headUs": 38715,
+            "change": 0,
+            "tokenUs": 219149
+          },
+          "gaps": [
+            6084,
+            444
+          ],
+          "trimmed": 0,
+          "proposals": [
+            82557,
+            1032
+          ],
+          "draft": 2,
+          "accepted": 2,
+          "committed": 3,
+          "replay": 0,
+          "ms": 545.575
+        },
+        {
+          "elapsedUs": 582715,
+          "targetUs": 483567,
+          "draftUs": 80617,
+          "quote": {
+            "samples": 12,
+            "pairs": 0,
+            "baseUs": 326926,
+            "extraUs": 107130,
+            "headUs": 39024,
+            "change": 0,
+            "tokenUs": 216474
+          },
+          "gaps": [
+            7910,
+            443
+          ],
+          "trimmed": 1,
+          "proposals": [
+            1044,
+            1032
+          ],
+          "draft": 2,
+          "accepted": 1,
+          "committed": 2,
+          "replay": 0,
+          "ms": 582.715
+        },
+        {
+          "elapsedUs": 574203,
+          "targetUs": 483569,
+          "draftUs": 74445,
+          "quote": {
+            "samples": 12,
+            "pairs": 0,
+            "baseUs": 326926,
+            "extraUs": 107130,
+            "headUs": 39024,
+            "change": 0,
+            "tokenUs": 225048
+          },
+          "gaps": [
+            7676,
+            2329
+          ],
+          "trimmed": 0,
+          "proposals": [
+            77522,
+            1044
+          ],
+          "draft": 2,
+          "accepted": 2,
+          "committed": 3,
+          "replay": 0,
+          "ms": 574.203
+        },
+        {
+          "elapsedUs": 660636,
+          "targetUs": 557579,
+          "draftUs": 81391,
+          "quote": {
+            "samples": 12,
+            "pairs": 0,
+            "baseUs": 333486,
+            "extraUs": 107291,
+            "headUs": 39185,
+            "change": 0,
+            "tokenUs": 222097
+          },
+          "gaps": [
+            14496,
+            27
+          ],
+          "trimmed": 1,
+          "proposals": [
+            1032,
+            2098
+          ],
+          "draft": 2,
+          "accepted": 1,
+          "committed": 2,
+          "replay": 0,
+          "ms": 660.636
+        },
+        {
+          "elapsedUs": 658466,
+          "targetUs": 537617,
+          "draftUs": 96438,
+          "quote": {
+            "samples": 12,
+            "pairs": 0,
+            "baseUs": 363546,
+            "extraUs": 107291,
+            "headUs": 39185,
+            "change": 0,
+            "tokenUs": 244201
+          },
+          "gaps": [
+            5267,
+            1059
+          ],
+          "trimmed": 0,
+          "proposals": [
+            86027,
+            35531
+          ],
+          "draft": 2,
+          "accepted": 2,
+          "committed": 3,
+          "replay": 0,
+          "ms": 658.466
+        },
+        {
+          "elapsedUs": 615020,
+          "targetUs": 517178,
+          "draftUs": 83804,
+          "quote": {
+            "samples": 12,
+            "pairs": 0,
+            "baseUs": 365886,
+            "extraUs": 107291,
+            "headUs": 39185,
+            "change": 0,
+            "tokenUs": 241584
+          },
+          "gaps": [
+            9296,
+            403
+          ],
+          "trimmed": 1,
+          "proposals": [
+            82557,
+            1264
+          ],
+          "draft": 2,
+          "accepted": 1,
+          "committed": 2,
+          "replay": 0,
+          "ms": 615.02
+        },
+        {
+          "elapsedUs": 613832,
+          "targetUs": 526832,
+          "draftUs": 83113,
+          "quote": {
+            "samples": 12,
+            "pairs": 0,
+            "baseUs": 395004,
+            "extraUs": 108153,
+            "headUs": 40047,
+            "change": 0,
+            "tokenUs": 261427
+          },
+          "gaps": [
+            9753,
+            10930
+          ],
+          "trimmed": 0,
+          "proposals": [
+            3876,
+            1044
+          ],
+          "draft": 2,
+          "accepted": 2,
+          "committed": 3,
+          "replay": 0,
+          "ms": 613.832
+        }
+      ],
+      "tokens": [
+        12104,
+        5853,
+        2723,
+        1044,
+        61205,
+        46000,
+        1044,
+        7603,
+        18304,
+        2141,
+        1046,
+        1511,
+        2292,
+        1546,
+        10625,
+        1058,
+        82557,
+        1032,
+        1050,
+        1044,
+        36792,
+        97713,
+        2534,
+        1044,
+        26509,
+        1032,
+        1964,
+        86027,
+        35531,
+        1046,
+        82557,
+        1032,
+        2147,
+        1044,
+        13021,
+        77522,
+        1044,
+        26509,
+        1032,
+        2466,
+        86027,
+        35531,
+        1046,
+        82557,
+        1032,
+        3876,
+        1044,
+        51769
+      ],
+      "eog": [
+        2
+      ],
+      "hostMs": 149522.26170000003,
+      "drafted": 36,
+      "accepted": 29,
+      "acceptance": 0.8055555555555556,
+      "replayRows": 0,
+      "passes": 18,
+      "trimmed": 7,
+      "committedPerPass": 2.611111111111111,
+      "tps": 0.32105325694633585,
+      "tokenHash": "ca0a48e6d4f2d45db31fb90611b21164d5ba4d83e43e0d2d7fe83be0f8bf2f00",
+      "k": "responsive",
+      "workload": "handover",
+      "cap": 48,
+      "text": " ORCHID, LANTERN, COPPER. Handover note: Dispatch 2, Bell Quarry, recorded 25 passengers waiting. Dispatch 24, York Steps, recorded 21 passengers waiting. Dispatch 46, Yellow",
+      "network": {
+        "profile": {
+          "rttMs": 0,
+          "upMbps": null,
+          "downMbps": null
+        },
+        "workers": [
+          {
+            "device": "CPU",
+            "blocks": [
+              3,
+              4,
+              5,
+              7,
+              8,
+              9,
+              10
+            ],
+            "segment": true,
+            "calls": 52,
+            "rows": 2228,
+            "serviceMs": 31091.49880000006
+          },
+          {
+            "device": "CPU",
+            "blocks": [
+              12,
+              13,
+              14,
+              15,
+              17,
+              18,
+              19
+            ],
+            "segment": true,
+            "calls": 52,
+            "rows": 2228,
+            "serviceMs": 30409.421700000647
+          },
+          {
+            "device": "CPU",
+            "blocks": [
+              20,
+              22,
+              23,
+              24,
+              25,
+              27,
+              28
+            ],
+            "segment": true,
+            "calls": 52,
+            "rows": 2228,
+            "serviceMs": 31883.17429999949
+          },
+          {
+            "device": "CPU",
+            "blocks": [
+              29,
+              30,
+              32,
+              33,
+              34,
+              36,
+              37
+            ],
+            "segment": true,
+            "calls": 52,
+            "rows": 2228,
+            "serviceMs": 31963.859099999885
+          }
+        ],
+        "calls": 208,
+        "siteRows": 8912,
+        "upBytes": 328535296,
+        "downBytes": 328535296,
+        "propagationMs": 0,
+        "serializationMs": 0,
+        "shapedMs": 0,
+        "serviceMs": 125347.95390000008,
+        "prefillCalls": 136,
+        "decodeCalls": 72,
+        "groupRows": [
+          64,
+          64,
+          64,
+          64,
+          64,
+          64,
+          64,
+          64,
+          64,
+          64,
+          64,
+          64,
+          64,
+          64,
+          64,
+          64,
+          64,
+          64,
+          64,
+          64,
+          64,
+          64,
+          64,
+          64,
+          64,
+          64,
+          64,
+          64,
+          64,
+          64,
+          64,
+          64,
+          64,
+          62,
+          4,
+          3,
+          4,
+          2,
+          3,
+          3,
+          2,
+          3,
+          3,
+          3,
+          3,
+          3,
+          3,
+          3,
+          3,
+          3,
+          3,
+          3
+        ],
+        "groupTimings": [
+          {
+            "shapedMs": 0,
+            "serviceMs": 4254.989400000079
+          },
+          {
+            "shapedMs": 0,
+            "serviceMs": 3646.376999999862
+          },
+          {
+            "shapedMs": 0,
+            "serviceMs": 3734.5409999999683
+          },
+          {
+            "shapedMs": 0,
+            "serviceMs": 3767.9503999999724
+          },
+          {
+            "shapedMs": 0,
+            "serviceMs": 3725.37770000007
+          },
+          {
+            "shapedMs": 0,
+            "serviceMs": 3654.842200000072
+          },
+          {
+            "shapedMs": 0,
+            "serviceMs": 3622.7289000001037
+          },
+          {
+            "shapedMs": 0,
+            "serviceMs": 3759.4461000000592
+          },
+          {
+            "shapedMs": 0,
+            "serviceMs": 3919.9109999999637
+          },
+          {
+            "shapedMs": 0,
+            "serviceMs": 3900.333699999959
+          },
+          {
+            "shapedMs": 0,
+            "serviceMs": 3985.6129000000656
+          },
+          {
+            "shapedMs": 0,
+            "serviceMs": 3631.358899999759
+          },
+          {
+            "shapedMs": 0,
+            "serviceMs": 3569.7952000000514
+          },
+          {
+            "shapedMs": 0,
+            "serviceMs": 3629.242200000095
+          },
+          {
+            "shapedMs": 0,
+            "serviceMs": 3453.364399999962
+          },
+          {
+            "shapedMs": 0,
+            "serviceMs": 3423.3761999999406
+          },
+          {
+            "shapedMs": 0,
+            "serviceMs": 3678.6038999999873
+          },
+          {
+            "shapedMs": 0,
+            "serviceMs": 3749.715999999782
+          },
+          {
+            "shapedMs": 0,
+            "serviceMs": 3654.4332999998005
+          },
+          {
+            "shapedMs": 0,
+            "serviceMs": 3759.7049999998417
+          },
+          {
+            "shapedMs": 0,
+            "serviceMs": 3544.907200000016
+          },
+          {
+            "shapedMs": 0,
+            "serviceMs": 3724.9536999999546
+          },
+          {
+            "shapedMs": 0,
+            "serviceMs": 3318.2661000003573
+          },
+          {
+            "shapedMs": 0,
+            "serviceMs": 3310.780700000003
+          },
+          {
+            "shapedMs": 0,
+            "serviceMs": 3096.940399999963
+          },
+          {
+            "shapedMs": 0,
+            "serviceMs": 2945.8352000000887
+          },
+          {
+            "shapedMs": 0,
+            "serviceMs": 2945.250599999912
+          },
+          {
+            "shapedMs": 0,
+            "serviceMs": 2996.472999999998
+          },
+          {
+            "shapedMs": 0,
+            "serviceMs": 2981.2009999998845
+          },
+          {
+            "shapedMs": 0,
+            "serviceMs": 2983.612299999688
+          },
+          {
+            "shapedMs": 0,
+            "serviceMs": 3146.5455999998376
+          },
+          {
+            "shapedMs": 0,
+            "serviceMs": 2868.8895000000484
+          },
+          {
+            "shapedMs": 0,
+            "serviceMs": 3092.3990000004414
+          },
+          {
+            "shapedMs": 0,
+            "serviceMs": 2819.374000000069
+          },
+          {
+            "shapedMs": 0,
+            "serviceMs": 385.80139999999665
+          },
+          {
+            "shapedMs": 0,
+            "serviceMs": 364.8788000000641
+          },
+          {
+            "shapedMs": 0,
+            "serviceMs": 399.8310999998357
+          },
+          {
+            "shapedMs": 0,
+            "serviceMs": 352.0059999998193
+          },
+          {
+            "shapedMs": 0,
+            "serviceMs": 364.8222999998834
+          },
+          {
+            "shapedMs": 0,
+            "serviceMs": 358.00079999980517
+          },
+          {
+            "shapedMs": 0,
+            "serviceMs": 347.21790000004694
+          },
+          {
+            "shapedMs": 0,
+            "serviceMs": 386.7326000002213
+          },
+          {
+            "shapedMs": 0,
+            "serviceMs": 366.64469999982975
+          },
+          {
+            "shapedMs": 0,
+            "serviceMs": 359.2951000002213
+          },
+          {
+            "shapedMs": 0,
+            "serviceMs": 365.664000000339
+          },
+          {
+            "shapedMs": 0,
+            "serviceMs": 383.34769999980927
+          },
+          {
+            "shapedMs": 0,
+            "serviceMs": 408.659200000111
+          },
+          {
+            "shapedMs": 0,
+            "serviceMs": 402.5667000000831
+          },
+          {
+            "shapedMs": 0,
+            "serviceMs": 476.2585999998264
+          },
+          {
+            "shapedMs": 0,
+            "serviceMs": 453.03129999991506
+          },
+          {
+            "shapedMs": 0,
+            "serviceMs": 434.7784000004176
+          },
+          {
+            "shapedMs": 0,
+            "serviceMs": 441.28360000019893
+          }
+        ],
+        "groupPositions": [
+          0,
+          64,
+          128,
+          192,
+          256,
+          320,
+          384,
+          448,
+          512,
+          576,
+          640,
+          704,
+          768,
+          832,
+          896,
+          960,
+          1024,
+          1088,
+          1152,
+          1216,
+          1280,
+          1344,
+          1408,
+          1472,
+          1536,
+          1600,
+          1664,
+          1728,
+          1792,
+          1856,
+          1920,
+          1984,
+          2048,
+          2112,
+          2174,
+          2178,
+          2180,
+          2184,
+          2186,
+          2189,
+          2192,
+          2193,
+          2196,
+          2198,
+          2200,
+          2203,
+          2206,
+          2208,
+          2211,
+          2213,
+          2216,
+          2218
+        ],
+        "expertCalls": 1456,
+        "targetPasses": 18,
+        "decodeRows": 54
+      },
+      "matchesGreedy": true,
+      "matchesLogits": true,
+      "firstLogitDifference": null,
+      "speedupVsLocalGreedy": 0.9968901604336902
+    },
+    {
+      "repeat": 3,
+      "link": "internet",
+      "cost": {
+        "fixedUs": 1916,
+        "rowUs": 2106,
+        "baseUs": 400000,
+        "extraUs": 110000
+      },
+      "logitHashes": [
+        "d438edfe36822d78b8ceae580609f8fa9efbb4df0a54dd450db9d60b313c79e6",
+        "a7a5aa145cd4534c15d70630fb697c8288e6928d7496b0efd70bd3d11ad4b009",
+        "e6ceb0b29e533f8323ea0fab7ff1fe0e23f49701f454076ab1b6a776eebc561d",
+        "e4898a0e890911cfdfcd2d6357242419af611c7bca4653c12c8308828fea2442",
+        "f3ffd1aefa76095d7aaab84db00d41128fa34ec06a0d68b936d5cd279e69885a",
+        "57095b88aabf264892f26fe8e85bf21cab15604d80b6279fbedb25f3410f22ad",
+        "b979127dd18101f97f631a7acc662c43e3fcb43b6811400f5819bc2e2f0da82b",
+        "e7102a3196709fff2dcfc733b98a7fda36cc946e7d42a07afa9f073ed3f96723",
+        "80c7767a26933db6f56d7a4bc7720b166225d072675920b08692ff2f70f59abb",
+        "60bd28084b6b5fc922cdd7a197ebe9ecf9b9372fce2a6e602f75018416ed01e0",
+        "6703d6efa2b74762297bd74520777dde94f552dbd7d77ffaaced635f25e89429",
+        "b683eb3c93fcb989660617ad1c590c518ac05dd725667eb4787b67e95faa3b45",
+        "985fdc7dd95bfa64e274f95779d98c61ce00c7788900283ab3766a229f9c1384",
+        "7a4709b067e9276fe461db8467eb8b67c16583a54cfeebdad132cffeb2becd89",
+        "d1378d46a9cbd2514ac698d68e912f93c6a2fce329ee0a9150d685027c5dace1",
+        "fb5dd3843ccf91e6d475a66c9083c4817e7d9f3c6ce2e36996ace87c69d6b86b",
+        "96a9056288d0cbf4e12d4c6f16d3447b5bb949ae864cafd5aab006ed9c3f3c7b",
+        "9eba5f4e24c0400b9eab566d4583b49eda409c289528df3bf4cd889d676dcd12",
+        "20fc3501e354c7273627ecf034215edc9a5729d47dee21f4ac5f24b9f4d21c0f",
+        "38091de72b354f763fc76e53caa4d960c1c3cdfb04dc5b7a4c59c17768c68e87",
+        "5daa3ea1abf2a9048aa9d93e94677a351a715fa851f48efee5c12da4597402b4",
+        "891ee23cdca0a625a80c9f9ca572abc1cf94dfa1ebc1d1d137c2764d5556647c",
+        "382f6132733743283ad8795c529fd51748901a2c2edda9b9d66778142a283d11",
+        "a897066d1e331a2b11d36e74a77a41d20939c7f8fd8ea0a6f23ae66cef97d944",
+        "add2e12c6890901a168b162ee00f58615c352c76aaf37e941d759ed5be1fd7b8",
+        "170d0dfef2538f8fd6c116694109eb4bbb9360bd7ec44578d0f4f2e905e8e625",
+        "66a028ac4ba88da080e621c547e2c844fb999dcaa33a235ac4e4747a41300713",
+        "0f85b142b346e8d52878180ed5e36ab2993867d26dbb28e81d4e8e0753f465ad",
+        "ae5ac158389f18bcdbd6e0a6ed906e6e016e1d83009ee376eafb323da09e26b8",
+        "f28300aa0b658e60d962a135bb2766a794aecddc3a056d856dadbb32403d4be5",
+        "864344f3f33c1ec4f67b5b43a00286802dff40a318556808ec296ac46f83ab6a",
+        "552d6fa635822aa79185c6af1a4179b497f1c1242d5efee4b08cebb2eed138ab",
+        "e1f711edae06ec01c83d2e61c22f97525408198d8177629a08959c707ea298f0",
+        "23fb1f5f0d37faf541ea7dc7615727c9401b46c25e80bb0d33c7a8f70c889958",
+        "96f4cabb503bd5d4183a8c0e53d0a7ffe40009d74abe5e3e1c58a1a56a5ea167",
+        "067a45090b46ba027bf6afbb258a610cceae2c492ce0dd55eeafa2eed1e78fe2",
+        "107eeadcd7d1f75cb7ff9ca6f2592251242970d714d2ce0c719a6d078bf7a7a4",
+        "dc77d61f198dcff236dff942b524ad2925e4b72a7ff96246200caaecb66c3773",
+        "8ad04baba2ef35431d073d4d76b60e67d7fe11b244a4163585e63fd6c3d668ae",
+        "c08f20be3d04dd7f6e56b7e65fe06fa906535528c33125715f88386397cd36e8",
+        "0167af1bbe2d09da48d29226efd85dbabe5703e6622d9504c36ed7ee36131490",
+        "a70c67ef7ab6fb9363ff2fa7222e9be869e366ceac7f30421996b8027170dca4",
+        "16ad891bcb0ba71de28521b0d497e6b259aabb1be733a95269695d8d731e5a06",
+        "c2a7e78aeb72b343292eabaf5069681dd951e6d167fa5486365317427a56a84b",
+        "47fd1af2ce2c9c93ed61f8bf032bed9669fe992cd7a134aeb17a41d7caede84b",
+        "0c61305f57599a6871012982e36b2b08fdf5879526f425135ab466299c648460",
+        "6aee3aa737e83188985b5e0166f96a7275d19c193e271803b9557c069580d406",
+        "5d7e5ac31d7f88b15bd9162fa2529f8f72b7355e172e0cc551310334a9e556c1"
+      ],
+      "stop": "cap",
+      "method": "responsive",
+      "draftMs": 1842.4196,
+      "syncMs": 3895.1831,
+      "syncRows": 2218,
+      "promptTokens": 2174,
+      "generatedTokens": 48,
+      "firstTokenMs": 163252.2224,
+      "wallMs": 176686.3225,
+      "checkpointBytes": 0,
+      "peakWorkingSet": 3876728832,
+      "steps": [
+        {
+          "elapsedUs": 835007,
+          "targetUs": 663271,
+          "draftUs": 151083,
+          "quote": {
+            "samples": 0,
+            "pairs": 0,
+            "baseUs": 404022,
+            "extraUs": 112106,
+            "headUs": 44000,
+            "change": 0,
+            "tokenUs": 314117
+          },
+          "gaps": [
+            10326,
+            5743,
+            1194
+          ],
+          "trimmed": 0,
+          "proposals": [
+            5853,
+            2723,
+            1044
+          ],
+          "draft": 3,
+          "accepted": 3,
+          "committed": 4,
+          "replay": 0,
+          "ms": 835.007
+        },
+        {
+          "elapsedUs": 768636,
+          "targetUs": 630148,
+          "draftUs": 112815,
+          "quote": {
+            "samples": 1,
+            "pairs": 0,
+            "baseUs": 419138,
+            "extraUs": 113378,
+            "headUs": 45272,
+            "change": 0,
+            "tokenUs": 278570
+          },
+          "gaps": [
+            5399,
+            2005
+          ],
+          "trimmed": 1,
+          "proposals": [
+            46000,
+            46000
+          ],
+          "draft": 2,
+          "accepted": 1,
+          "committed": 2,
+          "replay": 0,
+          "ms": 768.636
+        },
+        {
+          "elapsedUs": 845800,
+          "targetUs": 667305,
+          "draftUs": 149609,
+          "quote": {
+            "samples": 2,
+            "pairs": 0,
+            "baseUs": 435883,
+            "extraUs": 115234,
+            "headUs": 47128,
+            "change": 0,
+            "tokenUs": 293810
+          },
+          "gaps": [
+            2574,
+            7854,
+            7719
+          ],
+          "trimmed": 0,
+          "proposals": [
+            7603,
+            18304,
+            2141
+          ],
+          "draft": 3,
+          "accepted": 3,
+          "committed": 4,
+          "replay": 0,
+          "ms": 845.8
+        },
+        {
+          "elapsedUs": 665046,
+          "targetUs": 597024,
+          "draftUs": 43023,
+          "quote": {
+            "samples": 3,
+            "pairs": 0,
+            "baseUs": 491873,
+            "extraUs": 114832,
+            "headUs": 46726,
+            "change": 0,
+            "tokenUs": 293356
+          },
+          "gaps": [
+            47
+          ],
+          "trimmed": 0,
+          "proposals": [
+            1511
+          ],
+          "draft": 1,
+          "accepted": 1,
+          "committed": 2,
+          "replay": 0,
+          "ms": 665.046
+        },
+        {
+          "elapsedUs": 872433,
+          "targetUs": 710343,
+          "draftUs": 141569,
+          "quote": {
+            "samples": 4,
+            "pairs": 0,
+            "baseUs": 505741,
+            "extraUs": 115163,
+            "headUs": 47057,
+            "change": 0,
+            "tokenUs": 300184
+          },
+          "gaps": [
+            13274,
+            4426,
+            5020
+          ],
+          "trimmed": 0,
+          "proposals": [
+            1546,
+            10625,
+            1058
+          ],
+          "draft": 3,
+          "accepted": 3,
+          "committed": 4,
+          "replay": 0,
+          "ms": 872.433
+        },
+        {
+          "elapsedUs": 839260,
+          "targetUs": 676154,
+          "draftUs": 143994,
+          "quote": {
+            "samples": 5,
+            "pairs": 0,
+            "baseUs": 519609,
+            "extraUs": 115366,
+            "headUs": 47260,
+            "change": 0,
+            "tokenUs": 290991
+          },
+          "gaps": [
+            9378,
+            3476,
+            978
+          ],
+          "trimmed": 1,
+          "proposals": [
+            1032,
+            1050,
+            1338
+          ],
+          "draft": 3,
+          "accepted": 2,
+          "committed": 3,
+          "replay": 0,
+          "ms": 839.26
+        },
+        {
+          "elapsedUs": 704181,
+          "targetUs": 585730,
+          "draftUs": 100446,
+          "quote": {
+            "samples": 6,
+            "pairs": 0,
+            "baseUs": 519609,
+            "extraUs": 115065,
+            "headUs": 46959,
+            "change": 0,
+            "tokenUs": 290466
+          },
+          "gaps": [
+            2991,
+            1868
+          ],
+          "trimmed": 0,
+          "proposals": [
+            36792,
+            97713
+          ],
+          "draft": 2,
+          "accepted": 2,
+          "committed": 3,
+          "replay": 0,
+          "ms": 704.181
+        },
+        {
+          "elapsedUs": 726312,
+          "targetUs": 603663,
+          "draftUs": 96914,
+          "quote": {
+            "samples": 7,
+            "pairs": 0,
+            "baseUs": 491873,
+            "extraUs": 115840,
+            "headUs": 47734,
+            "change": 0,
+            "tokenUs": 276886
+          },
+          "gaps": [
+            2534,
+            325
+          ],
+          "trimmed": 1,
+          "proposals": [
+            1044,
+            2480
+          ],
+          "draft": 2,
+          "accepted": 1,
+          "committed": 2,
+          "replay": 0,
+          "ms": 726.312
+        },
+        {
+          "elapsedUs": 791610,
+          "targetUs": 670763,
+          "draftUs": 97972,
+          "quote": {
+            "samples": 8,
+            "pairs": 3,
+            "baseUs": 493222,
+            "extraUs": 115530,
+            "headUs": 47442,
+            "change": 0,
+            "tokenUs": 282436
+          },
+          "gaps": [
+            6951,
+            454
+          ],
+          "trimmed": 1,
+          "proposals": [
+            1032,
+            1056
+          ],
+          "draft": 2,
+          "accepted": 1,
+          "committed": 2,
+          "replay": 0,
+          "ms": 791.61
+        },
+        {
+          "elapsedUs": 884333,
+          "targetUs": 753781,
+          "draftUs": 101185,
+          "quote": {
+            "samples": 9,
+            "pairs": 4,
+            "baseUs": 510871,
+            "extraUs": 108916,
+            "headUs": 47451,
+            "change": 0,
+            "tokenUs": 288231
+          },
+          "gaps": [
+            10321,
+            222
+          ],
+          "trimmed": 0,
+          "proposals": [
+            86027,
+            35531
+          ],
+          "draft": 2,
+          "accepted": 2,
+          "committed": 3,
+          "replay": 0,
+          "ms": 884.333
+        },
+        {
+          "elapsedUs": 836388,
+          "targetUs": 714100,
+          "draftUs": 100856,
+          "quote": {
+            "samples": 10,
+            "pairs": 4,
+            "baseUs": 530737,
+            "extraUs": 102719,
+            "headUs": 47876,
+            "change": 0,
+            "tokenUs": 286881
+          },
+          "gaps": [
+            6084,
+            444
+          ],
+          "trimmed": 0,
+          "proposals": [
+            82557,
+            1032
+          ],
+          "draft": 2,
+          "accepted": 2,
+          "committed": 3,
+          "replay": 0,
+          "ms": 836.388
+        },
+        {
+          "elapsedUs": 785663,
+          "targetUs": 672697,
+          "draftUs": 88594,
+          "quote": {
+            "samples": 11,
+            "pairs": 4,
+            "baseUs": 604258,
+            "extraUs": 92993,
+            "headUs": 48303,
+            "change": 0,
+            "tokenUs": 303315
+          },
+          "gaps": [
+            7910,
+            443
+          ],
+          "trimmed": 1,
+          "proposals": [
+            1044,
+            1032
+          ],
+          "draft": 2,
+          "accepted": 1,
+          "committed": 2,
+          "replay": 0,
+          "ms": 785.663
+        },
+        {
+          "elapsedUs": 922349,
+          "targetUs": 756748,
+          "draftUs": 145573,
+          "quote": {
+            "samples": 12,
+            "pairs": 4,
+            "baseUs": 611937,
+            "extraUs": 90636,
+            "headUs": 48070,
+            "change": 0,
+            "tokenUs": 308648
+          },
+          "gaps": [
+            7676,
+            2329,
+            1668
+          ],
+          "trimmed": 1,
+          "proposals": [
+            77522,
+            1044,
+            1413
+          ],
+          "draft": 3,
+          "accepted": 2,
+          "committed": 3,
+          "replay": 0,
+          "ms": 922.349
+        },
+        {
+          "elapsedUs": 836918,
+          "targetUs": 709668,
+          "draftUs": 104674,
+          "quote": {
+            "samples": 12,
+            "pairs": 4,
+            "baseUs": 640891,
+            "extraUs": 92861,
+            "headUs": 47566,
+            "change": 0,
+            "tokenUs": 329375
+          },
+          "gaps": [
+            14496,
+            27
+          ],
+          "trimmed": 1,
+          "proposals": [
+            1032,
+            2098
+          ],
+          "draft": 2,
+          "accepted": 1,
+          "committed": 2,
+          "replay": 0,
+          "ms": 836.918
+        },
+        {
+          "elapsedUs": 741771,
+          "targetUs": 629081,
+          "draftUs": 86200,
+          "quote": {
+            "samples": 12,
+            "pairs": 4,
+            "baseUs": 643792,
+            "extraUs": 91894,
+            "headUs": 47566,
+            "change": 0,
+            "tokenUs": 329682
+          },
+          "gaps": [
+            5267,
+            1059
+          ],
+          "trimmed": 0,
+          "proposals": [
+            86027,
+            35531
+          ],
+          "draft": 2,
+          "accepted": 2,
+          "committed": 3,
+          "replay": 0,
+          "ms": 741.771
+        },
+        {
+          "elapsedUs": 708052,
+          "targetUs": 601927,
+          "draftUs": 90901,
+          "quote": {
+            "samples": 12,
+            "pairs": 3,
+            "baseUs": 610378,
+            "extraUs": 102833,
+            "headUs": 47367,
+            "change": 0,
+            "tokenUs": 331559
+          },
+          "gaps": [
+            9296,
+            403
+          ],
+          "trimmed": 1,
+          "proposals": [
+            82557,
+            1264
+          ],
+          "draft": 2,
+          "accepted": 1,
+          "committed": 2,
+          "replay": 0,
+          "ms": 708.052
+        },
+        {
+          "elapsedUs": 669628,
+          "targetUs": 578520,
+          "draftUs": 87012,
+          "quote": {
+            "samples": 12,
+            "pairs": 3,
+            "baseUs": 585309,
+            "extraUs": 103247,
+            "headUs": 47367,
+            "change": 0,
+            "tokenUs": 324464
+          },
+          "gaps": [
+            9753,
+            10930
+          ],
+          "trimmed": 0,
+          "proposals": [
+            3876,
+            1044
+          ],
+          "draft": 2,
+          "accepted": 2,
+          "committed": 3,
+          "replay": 0,
+          "ms": 669.628
+        }
+      ],
+      "tokens": [
+        12104,
+        5853,
+        2723,
+        1044,
+        61205,
+        46000,
+        1044,
+        7603,
+        18304,
+        2141,
+        1046,
+        1511,
+        2292,
+        1546,
+        10625,
+        1058,
+        82557,
+        1032,
+        1050,
+        1044,
+        36792,
+        97713,
+        2534,
+        1044,
+        26509,
+        1032,
+        1964,
+        86027,
+        35531,
+        1046,
+        82557,
+        1032,
+        2147,
+        1044,
+        13021,
+        77522,
+        1044,
+        26509,
+        1032,
+        2466,
+        86027,
+        35531,
+        1046,
+        82557,
+        1032,
+        3876,
+        1044,
+        51769
+      ],
+      "eog": [
+        2
+      ],
+      "hostMs": 176699.1435,
+      "drafted": 38,
+      "accepted": 30,
+      "acceptance": 0.7894736842105263,
+      "replayRows": 0,
+      "passes": 17,
+      "trimmed": 8,
+      "committedPerPass": 2.764705882352941,
+      "tps": 0.27166788759214794,
+      "tokenHash": "ca0a48e6d4f2d45db31fb90611b21164d5ba4d83e43e0d2d7fe83be0f8bf2f00",
+      "k": "responsive",
+      "workload": "handover",
+      "cap": 48,
+      "text": " ORCHID, LANTERN, COPPER. Handover note: Dispatch 2, Bell Quarry, recorded 25 passengers waiting. Dispatch 24, York Steps, recorded 21 passengers waiting. Dispatch 46, Yellow",
+      "network": {
+        "profile": {
+          "rttMs": 0,
+          "upMbps": null,
+          "downMbps": null
+        },
+        "workers": [
+          {
+            "device": "CPU",
+            "blocks": [
+              3,
+              4,
+              5,
+              7,
+              8,
+              9,
+              10
+            ],
+            "segment": true,
+            "calls": 51,
+            "rows": 2229,
+            "serviceMs": 36453.71709999931
+          },
+          {
+            "device": "CPU",
+            "blocks": [
+              12,
+              13,
+              14,
+              15,
+              17,
+              18,
+              19
+            ],
+            "segment": true,
+            "calls": 51,
+            "rows": 2229,
+            "serviceMs": 35953.63550000009
+          },
+          {
+            "device": "CPU",
+            "blocks": [
+              20,
+              22,
+              23,
+              24,
+              25,
+              27,
+              28
+            ],
+            "segment": true,
+            "calls": 51,
+            "rows": 2229,
+            "serviceMs": 36941.894099999685
+          },
+          {
+            "device": "CPU",
+            "blocks": [
+              29,
+              30,
+              32,
+              33,
+              34,
+              36,
+              37
+            ],
+            "segment": true,
+            "calls": 51,
+            "rows": 2229,
+            "serviceMs": 38907.55570000131
+          }
+        ],
+        "calls": 204,
+        "siteRows": 8916,
+        "upBytes": 328682688,
+        "downBytes": 328682688,
+        "propagationMs": 0,
+        "serializationMs": 0,
+        "shapedMs": 0,
+        "serviceMs": 148256.8024000004,
+        "prefillCalls": 136,
+        "decodeCalls": 68,
+        "groupRows": [
+          64,
+          64,
+          64,
+          64,
+          64,
+          64,
+          64,
+          64,
+          64,
+          64,
+          64,
+          64,
+          64,
+          64,
+          64,
+          64,
+          64,
+          64,
+          64,
+          64,
+          64,
+          64,
+          64,
+          64,
+          64,
+          64,
+          64,
+          64,
+          64,
+          64,
+          64,
+          64,
+          64,
+          62,
+          4,
+          3,
+          4,
+          2,
+          4,
+          4,
+          3,
+          3,
+          3,
+          3,
+          3,
+          3,
+          4,
+          3,
+          3,
+          3,
+          3
+        ],
+        "groupTimings": [
+          {
+            "shapedMs": 0,
+            "serviceMs": 3206.2091999999247
+          },
+          {
+            "shapedMs": 0,
+            "serviceMs": 3364.7402000001166
+          },
+          {
+            "shapedMs": 0,
+            "serviceMs": 3422.7369999999646
+          },
+          {
+            "shapedMs": 0,
+            "serviceMs": 3394.8621000000276
+          },
+          {
+            "shapedMs": 0,
+            "serviceMs": 3450.2367000000086
+          },
+          {
+            "shapedMs": 0,
+            "serviceMs": 3450.3919999999925
+          },
+          {
+            "shapedMs": 0,
+            "serviceMs": 3596.4191000000574
+          },
+          {
+            "shapedMs": 0,
+            "serviceMs": 3641.1556000004057
+          },
+          {
+            "shapedMs": 0,
+            "serviceMs": 3723.628199999919
+          },
+          {
+            "shapedMs": 0,
+            "serviceMs": 3755.7685000000056
+          },
+          {
+            "shapedMs": 0,
+            "serviceMs": 3699.2656000000425
+          },
+          {
+            "shapedMs": 0,
+            "serviceMs": 3941.0186999998987
+          },
+          {
+            "shapedMs": 0,
+            "serviceMs": 3837.554499999853
+          },
+          {
+            "shapedMs": 0,
+            "serviceMs": 4022.835999999894
+          },
+          {
+            "shapedMs": 0,
+            "serviceMs": 4141.91379999998
+          },
+          {
+            "shapedMs": 0,
+            "serviceMs": 4677.0179000000935
+          },
+          {
+            "shapedMs": 0,
+            "serviceMs": 4071.4866000001784
+          },
+          {
+            "shapedMs": 0,
+            "serviceMs": 3828.99049999984
+          },
+          {
+            "shapedMs": 0,
+            "serviceMs": 4081.1152999999467
+          },
+          {
+            "shapedMs": 0,
+            "serviceMs": 4735.765500000212
+          },
+          {
+            "shapedMs": 0,
+            "serviceMs": 8393.836700000102
+          },
+          {
+            "shapedMs": 0,
+            "serviceMs": 4727.825200000079
+          },
+          {
+            "shapedMs": 0,
+            "serviceMs": 4321.471600000048
+          },
+          {
+            "shapedMs": 0,
+            "serviceMs": 4288.801299999934
+          },
+          {
+            "shapedMs": 0,
+            "serviceMs": 4144.284299999708
+          },
+          {
+            "shapedMs": 0,
+            "serviceMs": 4093.749500000151
+          },
+          {
+            "shapedMs": 0,
+            "serviceMs": 4099.83899999992
+          },
+          {
+            "shapedMs": 0,
+            "serviceMs": 3943.0224999999627
+          },
+          {
+            "shapedMs": 0,
+            "serviceMs": 4266.774399999995
+          },
+          {
+            "shapedMs": 0,
+            "serviceMs": 4144.389099999797
+          },
+          {
+            "shapedMs": 0,
+            "serviceMs": 4181.273500000127
+          },
+          {
+            "shapedMs": 0,
+            "serviceMs": 4010.407800000161
+          },
+          {
+            "shapedMs": 0,
+            "serviceMs": 4080.4327000002377
+          },
+          {
+            "shapedMs": 0,
+            "serviceMs": 4013.1226000003517
+          },
+          {
+            "shapedMs": 0,
+            "serviceMs": 569.2031000000425
+          },
+          {
+            "shapedMs": 0,
+            "serviceMs": 528.0349999996834
+          },
+          {
+            "shapedMs": 0,
+            "serviceMs": 571.5420000001322
+          },
+          {
+            "shapedMs": 0,
+            "serviceMs": 497.07510000048205
+          },
+          {
+            "shapedMs": 0,
+            "serviceMs": 597.9080999998841
+          },
+          {
+            "shapedMs": 0,
+            "serviceMs": 567.6948000001721
+          },
+          {
+            "shapedMs": 0,
+            "serviceMs": 488.25659999996424
+          },
+          {
+            "shapedMs": 0,
+            "serviceMs": 506.19080000021495
+          },
+          {
+            "shapedMs": 0,
+            "serviceMs": 575.874099999899
+          },
+          {
+            "shapedMs": 0,
+            "serviceMs": 653.4605000000447
+          },
+          {
+            "shapedMs": 0,
+            "serviceMs": 601.370099999709
+          },
+          {
+            "shapedMs": 0,
+            "serviceMs": 574.1060999999754
+          },
+          {
+            "shapedMs": 0,
+            "serviceMs": 644.6921999994665
+          },
+          {
+            "shapedMs": 0,
+            "serviceMs": 601.8601999997627
+          },
+          {
+            "shapedMs": 0,
+            "serviceMs": 534.3712999999989
+          },
+          {
+            "shapedMs": 0,
+            "serviceMs": 503.7394000000786
+          },
+          {
+            "shapedMs": 0,
+            "serviceMs": 489.0797999999486
+          }
+        ],
+        "groupPositions": [
+          0,
+          64,
+          128,
+          192,
+          256,
+          320,
+          384,
+          448,
+          512,
+          576,
+          640,
+          704,
+          768,
+          832,
+          896,
+          960,
+          1024,
+          1088,
+          1152,
+          1216,
+          1280,
+          1344,
+          1408,
+          1472,
+          1536,
+          1600,
+          1664,
+          1728,
+          1792,
+          1856,
+          1920,
+          1984,
+          2048,
+          2112,
+          2174,
+          2178,
+          2180,
+          2184,
+          2186,
+          2190,
+          2193,
+          2196,
+          2198,
+          2200,
+          2203,
+          2206,
+          2208,
+          2211,
+          2213,
+          2216,
+          2218
+        ],
+        "expertCalls": 1428,
+        "targetPasses": 17,
+        "decodeRows": 55
+      },
+      "matchesGreedy": true,
+      "matchesLogits": true,
+      "firstLogitDifference": null,
+      "speedupVsLocalGreedy": 0.8435455432607126
+    },
+    {
+      "repeat": 4,
+      "link": "internet",
+      "cost": {
+        "fixedUs": 1916,
+        "rowUs": 2106,
+        "baseUs": 400000,
+        "extraUs": 110000
+      },
+      "logitHashes": [
+        "d438edfe36822d78b8ceae580609f8fa9efbb4df0a54dd450db9d60b313c79e6",
+        "a7a5aa145cd4534c15d70630fb697c8288e6928d7496b0efd70bd3d11ad4b009",
+        "e6ceb0b29e533f8323ea0fab7ff1fe0e23f49701f454076ab1b6a776eebc561d",
+        "e4898a0e890911cfdfcd2d6357242419af611c7bca4653c12c8308828fea2442",
+        "f3ffd1aefa76095d7aaab84db00d41128fa34ec06a0d68b936d5cd279e69885a",
+        "57095b88aabf264892f26fe8e85bf21cab15604d80b6279fbedb25f3410f22ad",
+        "b979127dd18101f97f631a7acc662c43e3fcb43b6811400f5819bc2e2f0da82b",
+        "e7102a3196709fff2dcfc733b98a7fda36cc946e7d42a07afa9f073ed3f96723",
+        "80c7767a26933db6f56d7a4bc7720b166225d072675920b08692ff2f70f59abb",
+        "60bd28084b6b5fc922cdd7a197ebe9ecf9b9372fce2a6e602f75018416ed01e0",
+        "6703d6efa2b74762297bd74520777dde94f552dbd7d77ffaaced635f25e89429",
+        "b683eb3c93fcb989660617ad1c590c518ac05dd725667eb4787b67e95faa3b45",
+        "985fdc7dd95bfa64e274f95779d98c61ce00c7788900283ab3766a229f9c1384",
+        "7a4709b067e9276fe461db8467eb8b67c16583a54cfeebdad132cffeb2becd89",
+        "d1378d46a9cbd2514ac698d68e912f93c6a2fce329ee0a9150d685027c5dace1",
+        "fb5dd3843ccf91e6d475a66c9083c4817e7d9f3c6ce2e36996ace87c69d6b86b",
+        "96a9056288d0cbf4e12d4c6f16d3447b5bb949ae864cafd5aab006ed9c3f3c7b",
+        "9eba5f4e24c0400b9eab566d4583b49eda409c289528df3bf4cd889d676dcd12",
+        "20fc3501e354c7273627ecf034215edc9a5729d47dee21f4ac5f24b9f4d21c0f",
+        "38091de72b354f763fc76e53caa4d960c1c3cdfb04dc5b7a4c59c17768c68e87",
+        "5daa3ea1abf2a9048aa9d93e94677a351a715fa851f48efee5c12da4597402b4",
+        "891ee23cdca0a625a80c9f9ca572abc1cf94dfa1ebc1d1d137c2764d5556647c",
+        "382f6132733743283ad8795c529fd51748901a2c2edda9b9d66778142a283d11",
+        "a897066d1e331a2b11d36e74a77a41d20939c7f8fd8ea0a6f23ae66cef97d944",
+        "add2e12c6890901a168b162ee00f58615c352c76aaf37e941d759ed5be1fd7b8",
+        "170d0dfef2538f8fd6c116694109eb4bbb9360bd7ec44578d0f4f2e905e8e625",
+        "66a028ac4ba88da080e621c547e2c844fb999dcaa33a235ac4e4747a41300713",
+        "0f85b142b346e8d52878180ed5e36ab2993867d26dbb28e81d4e8e0753f465ad",
+        "ae5ac158389f18bcdbd6e0a6ed906e6e016e1d83009ee376eafb323da09e26b8",
+        "f28300aa0b658e60d962a135bb2766a794aecddc3a056d856dadbb32403d4be5",
+        "864344f3f33c1ec4f67b5b43a00286802dff40a318556808ec296ac46f83ab6a",
+        "552d6fa635822aa79185c6af1a4179b497f1c1242d5efee4b08cebb2eed138ab",
+        "e1f711edae06ec01c83d2e61c22f97525408198d8177629a08959c707ea298f0",
+        "23fb1f5f0d37faf541ea7dc7615727c9401b46c25e80bb0d33c7a8f70c889958",
+        "96f4cabb503bd5d4183a8c0e53d0a7ffe40009d74abe5e3e1c58a1a56a5ea167",
+        "067a45090b46ba027bf6afbb258a610cceae2c492ce0dd55eeafa2eed1e78fe2",
+        "107eeadcd7d1f75cb7ff9ca6f2592251242970d714d2ce0c719a6d078bf7a7a4",
+        "dc77d61f198dcff236dff942b524ad2925e4b72a7ff96246200caaecb66c3773",
+        "8ad04baba2ef35431d073d4d76b60e67d7fe11b244a4163585e63fd6c3d668ae",
+        "c08f20be3d04dd7f6e56b7e65fe06fa906535528c33125715f88386397cd36e8",
+        "0167af1bbe2d09da48d29226efd85dbabe5703e6622d9504c36ed7ee36131490",
+        "a70c67ef7ab6fb9363ff2fa7222e9be869e366ceac7f30421996b8027170dca4",
+        "16ad891bcb0ba71de28521b0d497e6b259aabb1be733a95269695d8d731e5a06",
+        "c2a7e78aeb72b343292eabaf5069681dd951e6d167fa5486365317427a56a84b",
+        "47fd1af2ce2c9c93ed61f8bf032bed9669fe992cd7a134aeb17a41d7caede84b",
+        "0c61305f57599a6871012982e36b2b08fdf5879526f425135ab466299c648460",
+        "6aee3aa737e83188985b5e0166f96a7275d19c193e271803b9557c069580d406",
+        "5d7e5ac31d7f88b15bd9162fa2529f8f72b7355e172e0cc551310334a9e556c1"
+      ],
+      "stop": "cap",
+      "method": "responsive",
+      "draftMs": 1460.025,
+      "syncMs": 3056.323,
+      "syncRows": 2218,
+      "promptTokens": 2174,
+      "generatedTokens": 48,
+      "firstTokenMs": 133811.7537,
+      "wallMs": 143612.5942,
+      "checkpointBytes": 0,
+      "peakWorkingSet": 3876728832,
+      "steps": [
+        {
+          "elapsedUs": 648430,
+          "targetUs": 514193,
+          "draftUs": 113310,
+          "quote": {
+            "samples": 0,
+            "pairs": 0,
+            "baseUs": 404022,
+            "extraUs": 112106,
+            "headUs": 44000,
+            "change": 0,
+            "tokenUs": 314117
+          },
+          "gaps": [
+            10326,
+            5743,
+            1194
+          ],
+          "trimmed": 0,
+          "proposals": [
+            5853,
+            2723,
+            1044
+          ],
+          "draft": 3,
+          "accepted": 3,
+          "committed": 4,
+          "replay": 0,
+          "ms": 648.43
+        },
+        {
+          "elapsedUs": 557187,
+          "targetUs": 466232,
+          "draftUs": 78800,
+          "quote": {
+            "samples": 1,
+            "pairs": 0,
+            "baseUs": 389378,
+            "extraUs": 110860,
+            "headUs": 42754,
+            "change": 0,
+            "tokenUs": 263862
+          },
+          "gaps": [
+            5399,
+            2005
+          ],
+          "trimmed": 1,
+          "proposals": [
+            46000,
+            46000
+          ],
+          "draft": 2,
+          "accepted": 1,
+          "committed": 2,
+          "replay": 0,
+          "ms": 557.187
+        },
+        {
+          "elapsedUs": 639142,
+          "targetUs": 510415,
+          "draftUs": 109436,
+          "quote": {
+            "samples": 2,
+            "pairs": 0,
+            "baseUs": 381510,
+            "extraUs": 110301,
+            "headUs": 42195,
+            "change": 0,
+            "tokenUs": 265926
+          },
+          "gaps": [
+            2574,
+            7854,
+            7719
+          ],
+          "trimmed": 0,
+          "proposals": [
+            7603,
+            18304,
+            2141
+          ],
+          "draft": 3,
+          "accepted": 3,
+          "committed": 4,
+          "replay": 0,
+          "ms": 639.142
+        },
+        {
+          "elapsedUs": 464152,
+          "targetUs": 415986,
+          "draftUs": 35130,
+          "quote": {
+            "samples": 3,
+            "pairs": 0,
+            "baseUs": 330802,
+            "extraUs": 109436,
+            "headUs": 41330,
+            "change": 0,
+            "tokenUs": 225921
+          },
+          "gaps": [
+            47
+          ],
+          "trimmed": 0,
+          "proposals": [
+            1511
+          ],
+          "draft": 1,
+          "accepted": 1,
+          "committed": 2,
+          "replay": 0,
+          "ms": 464.152
+        },
+        {
+          "elapsedUs": 699275,
+          "targetUs": 559213,
+          "draftUs": 111420,
+          "quote": {
+            "samples": 4,
+            "pairs": 0,
+            "baseUs": 336488,
+            "extraUs": 108668,
+            "headUs": 40562,
+            "change": 0,
+            "tokenUs": 226963
+          },
+          "gaps": [
+            13274,
+            4426,
+            5020
+          ],
+          "trimmed": 0,
+          "proposals": [
+            1546,
+            10625,
+            1058
+          ],
+          "draft": 3,
+          "accepted": 3,
+          "committed": 4,
+          "replay": 0,
+          "ms": 699.275
+        },
+        {
+          "elapsedUs": 665697,
+          "targetUs": 504960,
+          "draftUs": 144936,
+          "quote": {
+            "samples": 5,
+            "pairs": 0,
+            "baseUs": 342175,
+            "extraUs": 108294,
+            "headUs": 40188,
+            "change": 0,
+            "tokenUs": 218560
+          },
+          "gaps": [
+            9378,
+            3476,
+            978
+          ],
+          "trimmed": 1,
+          "proposals": [
+            1032,
+            1050,
+            1338
+          ],
+          "draft": 3,
+          "accepted": 2,
+          "committed": 3,
+          "replay": 0,
+          "ms": 665.697
+        },
+        {
+          "elapsedUs": 563937,
+          "targetUs": 467067,
+          "draftUs": 76220,
+          "quote": {
+            "samples": 6,
+            "pairs": 0,
+            "baseUs": 342175,
+            "extraUs": 108179,
+            "headUs": 40073,
+            "change": 0,
+            "tokenUs": 218883
+          },
+          "gaps": [
+            2991,
+            1868
+          ],
+          "trimmed": 0,
+          "proposals": [
+            36792,
+            97713
+          ],
+          "draft": 2,
+          "accepted": 2,
+          "committed": 3,
+          "replay": 0,
+          "ms": 563.937
+        },
+        {
+          "elapsedUs": 560426,
+          "targetUs": 466346,
+          "draftUs": 74240,
+          "quote": {
+            "samples": 7,
+            "pairs": 0,
+            "baseUs": 351505,
+            "extraUs": 108141,
+            "headUs": 40035,
+            "change": 0,
+            "tokenUs": 219002
+          },
+          "gaps": [
+            2534,
+            325
+          ],
+          "trimmed": 1,
+          "proposals": [
+            1044,
+            2480
+          ],
+          "draft": 2,
+          "accepted": 1,
+          "committed": 2,
+          "replay": 0,
+          "ms": 560.426
+        },
+        {
+          "elapsedUs": 581746,
+          "targetUs": 489857,
+          "draftUs": 78694,
+          "quote": {
+            "samples": 8,
+            "pairs": 3,
+            "baseUs": 370408,
+            "extraUs": 98250,
+            "headUs": 39636,
+            "change": 0,
+            "tokenUs": 221801
+          },
+          "gaps": [
+            6951,
+            454
+          ],
+          "trimmed": 1,
+          "proposals": [
+            1032,
+            1056
+          ],
+          "draft": 2,
+          "accepted": 1,
+          "committed": 2,
+          "replay": 0,
+          "ms": 581.746
+        },
+        {
+          "elapsedUs": 604642,
+          "targetUs": 496251,
+          "draftUs": 92348,
+          "quote": {
+            "samples": 9,
+            "pairs": 4,
+            "baseUs": 374013,
+            "extraUs": 96538,
+            "headUs": 39686,
+            "change": 0,
+            "tokenUs": 225346
+          },
+          "gaps": [
+            10321,
+            222
+          ],
+          "trimmed": 0,
+          "proposals": [
+            86027,
+            35531
+          ],
+          "draft": 2,
+          "accepted": 2,
+          "committed": 3,
+          "replay": 0,
+          "ms": 604.642
+        },
+        {
+          "elapsedUs": 575837,
+          "targetUs": 474335,
+          "draftUs": 85326,
+          "quote": {
+            "samples": 10,
+            "pairs": 4,
+            "baseUs": 374375,
+            "extraUs": 96342,
+            "headUs": 39671,
+            "change": 0,
+            "tokenUs": 222374
+          },
+          "gaps": [
+            6084,
+            444
+          ],
+          "trimmed": 0,
+          "proposals": [
+            82557,
+            1032
+          ],
+          "draft": 2,
+          "accepted": 2,
+          "committed": 3,
+          "replay": 0,
+          "ms": 575.837
+        },
+        {
+          "elapsedUs": 547872,
+          "targetUs": 457227,
+          "draftUs": 77350,
+          "quote": {
+            "samples": 11,
+            "pairs": 4,
+            "baseUs": 380803,
+            "extraUs": 94534,
+            "headUs": 39680,
+            "change": 0,
+            "tokenUs": 220791
+          },
+          "gaps": [
+            7910,
+            443
+          ],
+          "trimmed": 1,
+          "proposals": [
+            1044,
+            1032
+          ],
+          "draft": 2,
+          "accepted": 1,
+          "committed": 2,
+          "replay": 0,
+          "ms": 547.872
+        },
+        {
+          "elapsedUs": 560945,
+          "targetUs": 471915,
+          "draftUs": 72538,
+          "quote": {
+            "samples": 12,
+            "pairs": 4,
+            "baseUs": 377169,
+            "extraUs": 96465,
+            "headUs": 39794,
+            "change": 0,
+            "tokenUs": 224070
+          },
+          "gaps": [
+            7676,
+            2329
+          ],
+          "trimmed": 0,
+          "proposals": [
+            77522,
+            1044
+          ],
+          "draft": 2,
+          "accepted": 2,
+          "committed": 3,
+          "replay": 0,
+          "ms": 560.945
+        },
+        {
+          "elapsedUs": 549918,
+          "targetUs": 459894,
+          "draftUs": 78736,
+          "quote": {
+            "samples": 12,
+            "pairs": 3,
+            "baseUs": 377599,
+            "extraUs": 96250,
+            "headUs": 39794,
+            "change": 0,
+            "tokenUs": 227172
+          },
+          "gaps": [
+            14496,
+            27
+          ],
+          "trimmed": 1,
+          "proposals": [
+            1032,
+            2098
+          ],
+          "draft": 2,
+          "accepted": 1,
+          "committed": 2,
+          "replay": 0,
+          "ms": 549.918
+        },
+        {
+          "elapsedUs": 525560,
+          "targetUs": 429362,
+          "draftUs": 75372,
+          "quote": {
+            "samples": 12,
+            "pairs": 3,
+            "baseUs": 375495,
+            "extraUs": 96250,
+            "headUs": 39794,
+            "change": 0,
+            "tokenUs": 226351
+          },
+          "gaps": [
+            5267,
+            1059
+          ],
+          "trimmed": 0,
+          "proposals": [
+            86027,
+            35531
+          ],
+          "draft": 2,
+          "accepted": 2,
+          "committed": 3,
+          "replay": 0,
+          "ms": 525.56
+        },
+        {
+          "elapsedUs": 536290,
+          "targetUs": 444958,
+          "draftUs": 79765,
+          "quote": {
+            "samples": 12,
+            "pairs": 0,
+            "baseUs": 334970,
+            "extraUs": 107900,
+            "headUs": 39794,
+            "change": 0,
+            "tokenUs": 223005
+          },
+          "gaps": [
+            9296,
+            403
+          ],
+          "trimmed": 1,
+          "proposals": [
+            82557,
+            1264
+          ],
+          "draft": 2,
+          "accepted": 1,
+          "committed": 2,
+          "replay": 0,
+          "ms": 536.29
+        },
+        {
+          "elapsedUs": 519206,
+          "targetUs": 438843,
+          "draftUs": 76405,
+          "quote": {
+            "samples": 12,
+            "pairs": 0,
+            "baseUs": 334310,
+            "extraUs": 108364,
+            "headUs": 40258,
+            "change": 0,
+            "tokenUs": 225833
+          },
+          "gaps": [
+            9753,
+            10930
+          ],
+          "trimmed": 0,
+          "proposals": [
+            3876,
+            1044
+          ],
+          "draft": 2,
+          "accepted": 2,
+          "committed": 3,
+          "replay": 0,
+          "ms": 519.206
+        }
+      ],
+      "tokens": [
+        12104,
+        5853,
+        2723,
+        1044,
+        61205,
+        46000,
+        1044,
+        7603,
+        18304,
+        2141,
+        1046,
+        1511,
+        2292,
+        1546,
+        10625,
+        1058,
+        82557,
+        1032,
+        1050,
+        1044,
+        36792,
+        97713,
+        2534,
+        1044,
+        26509,
+        1032,
+        1964,
+        86027,
+        35531,
+        1046,
+        82557,
+        1032,
+        2147,
+        1044,
+        13021,
+        77522,
+        1044,
+        26509,
+        1032,
+        2466,
+        86027,
+        35531,
+        1046,
+        82557,
+        1032,
+        3876,
+        1044,
+        51769
+      ],
+      "eog": [
+        2
+      ],
+      "hostMs": 143628.7718,
+      "drafted": 37,
+      "accepted": 30,
+      "acceptance": 0.8108108108108109,
+      "replayRows": 0,
+      "passes": 17,
+      "trimmed": 7,
+      "committedPerPass": 2.764705882352941,
+      "tps": 0.3342325251304457,
+      "tokenHash": "ca0a48e6d4f2d45db31fb90611b21164d5ba4d83e43e0d2d7fe83be0f8bf2f00",
+      "k": "responsive",
+      "workload": "handover",
+      "cap": 48,
+      "text": " ORCHID, LANTERN, COPPER. Handover note: Dispatch 2, Bell Quarry, recorded 25 passengers waiting. Dispatch 24, York Steps, recorded 21 passengers waiting. Dispatch 46, Yellow",
+      "network": {
+        "profile": {
+          "rttMs": 0,
+          "upMbps": null,
+          "downMbps": null
+        },
+        "workers": [
+          {
+            "device": "CPU",
+            "blocks": [
+              3,
+              4,
+              5,
+              7,
+              8,
+              9,
+              10
+            ],
+            "segment": true,
+            "calls": 51,
+            "rows": 2228,
+            "serviceMs": 29804.193200000795
+          },
+          {
+            "device": "CPU",
+            "blocks": [
+              12,
+              13,
+              14,
+              15,
+              17,
+              18,
+              19
+            ],
+            "segment": true,
+            "calls": 51,
+            "rows": 2228,
+            "serviceMs": 28926.004600000568
+          },
+          {
+            "device": "CPU",
+            "blocks": [
+              20,
+              22,
+              23,
+              24,
+              25,
+              27,
+              28
+            ],
+            "segment": true,
+            "calls": 51,
+            "rows": 2228,
+            "serviceMs": 30435.59989999933
+          },
+          {
+            "device": "CPU",
+            "blocks": [
+              29,
+              30,
+              32,
+              33,
+              34,
+              36,
+              37
+            ],
+            "segment": true,
+            "calls": 51,
+            "rows": 2228,
+            "serviceMs": 30920.17110000085
+          }
+        ],
+        "calls": 204,
+        "siteRows": 8912,
+        "upBytes": 328535232,
+        "downBytes": 328535232,
+        "propagationMs": 0,
+        "serializationMs": 0,
+        "shapedMs": 0,
+        "serviceMs": 120085.96880000154,
+        "prefillCalls": 136,
+        "decodeCalls": 68,
+        "groupRows": [
+          64,
+          64,
+          64,
+          64,
+          64,
+          64,
+          64,
+          64,
+          64,
+          64,
+          64,
+          64,
+          64,
+          64,
+          64,
+          64,
+          64,
+          64,
+          64,
+          64,
+          64,
+          64,
+          64,
+          64,
+          64,
+          64,
+          64,
+          64,
+          64,
+          64,
+          64,
+          64,
+          64,
+          62,
+          4,
+          3,
+          4,
+          2,
+          4,
+          4,
+          3,
+          3,
+          3,
+          3,
+          3,
+          3,
+          3,
+          3,
+          3,
+          3,
+          3
+        ],
+        "groupTimings": [
+          {
+            "shapedMs": 0,
+            "serviceMs": 4322.2424000003375
+          },
+          {
+            "shapedMs": 0,
+            "serviceMs": 3863.823500000173
+          },
+          {
+            "shapedMs": 0,
+            "serviceMs": 3959.6504000001587
+          },
+          {
+            "shapedMs": 0,
+            "serviceMs": 3506.2016999996267
+          },
+          {
+            "shapedMs": 0,
+            "serviceMs": 3696.5629999996163
+          },
+          {
+            "shapedMs": 0,
+            "serviceMs": 3914.0167000000365
+          },
+          {
+            "shapedMs": 0,
+            "serviceMs": 3789.3620999997947
+          },
+          {
+            "shapedMs": 0,
+            "serviceMs": 3977.8488999998663
+          },
+          {
+            "shapedMs": 0,
+            "serviceMs": 3614.3022999998648
+          },
+          {
+            "shapedMs": 0,
+            "serviceMs": 3639.0528000001796
+          },
+          {
+            "shapedMs": 0,
+            "serviceMs": 3568.684400000144
+          },
+          {
+            "shapedMs": 0,
+            "serviceMs": 3668.250900000101
+          },
+          {
+            "shapedMs": 0,
+            "serviceMs": 3214.5080999997444
+          },
+          {
+            "shapedMs": 0,
+            "serviceMs": 3546.564899999881
+          },
+          {
+            "shapedMs": 0,
+            "serviceMs": 3547.935499999905
+          },
+          {
+            "shapedMs": 0,
+            "serviceMs": 3590.405700000236
+          },
+          {
+            "shapedMs": 0,
+            "serviceMs": 3555.100800000364
+          },
+          {
+            "shapedMs": 0,
+            "serviceMs": 3024.533900000155
+          },
+          {
+            "shapedMs": 0,
+            "serviceMs": 2984.158499999903
+          },
+          {
+            "shapedMs": 0,
+            "serviceMs": 2773.412299999967
+          },
+          {
+            "shapedMs": 0,
+            "serviceMs": 2793.973800000036
+          },
+          {
+            "shapedMs": 0,
+            "serviceMs": 2863.7342999998946
+          },
+          {
+            "shapedMs": 0,
+            "serviceMs": 2847.440000000177
+          },
+          {
+            "shapedMs": 0,
+            "serviceMs": 2755.942200000165
+          },
+          {
+            "shapedMs": 0,
+            "serviceMs": 2778.385600000154
+          },
+          {
+            "shapedMs": 0,
+            "serviceMs": 2826.3376999998
+          },
+          {
+            "shapedMs": 0,
+            "serviceMs": 2988.6484000002965
+          },
+          {
+            "shapedMs": 0,
+            "serviceMs": 3157.126900000265
+          },
+          {
+            "shapedMs": 0,
+            "serviceMs": 3271.8881000000983
+          },
+          {
+            "shapedMs": 0,
+            "serviceMs": 3382.0854000002146
+          },
+          {
+            "shapedMs": 0,
+            "serviceMs": 2960.2258999999613
+          },
+          {
+            "shapedMs": 0,
+            "serviceMs": 2901.444000000134
+          },
+          {
+            "shapedMs": 0,
+            "serviceMs": 3016.72359999991
+          },
+          {
+            "shapedMs": 0,
+            "serviceMs": 3033.7154999997
+          },
+          {
+            "shapedMs": 0,
+            "serviceMs": 427.51339999982156
+          },
+          {
+            "shapedMs": 0,
+            "serviceMs": 387.90010000020266
+          },
+          {
+            "shapedMs": 0,
+            "serviceMs": 432.2760000000708
+          },
+          {
+            "shapedMs": 0,
+            "serviceMs": 337.8622999996878
+          },
+          {
+            "shapedMs": 0,
+            "serviceMs": 481.26299999980256
+          },
+          {
+            "shapedMs": 0,
+            "serviceMs": 420.1720000002533
+          },
+          {
+            "shapedMs": 0,
+            "serviceMs": 391.781500000041
+          },
+          {
+            "shapedMs": 0,
+            "serviceMs": 400.275499999756
+          },
+          {
+            "shapedMs": 0,
+            "serviceMs": 403.56130000017583
+          },
+          {
+            "shapedMs": 0,
+            "serviceMs": 413.99740000022575
+          },
+          {
+            "shapedMs": 0,
+            "serviceMs": 393.65000000037253
+          },
+          {
+            "shapedMs": 0,
+            "serviceMs": 385.0671000001021
+          },
+          {
+            "shapedMs": 0,
+            "serviceMs": 392.8320999997668
+          },
+          {
+            "shapedMs": 0,
+            "serviceMs": 384.7253000000492
+          },
+          {
+            "shapedMs": 0,
+            "serviceMs": 355.5950000002049
+          },
+          {
+            "shapedMs": 0,
+            "serviceMs": 369.33980000019073
+          },
+          {
+            "shapedMs": 0,
+            "serviceMs": 373.86679999995977
+          }
+        ],
+        "groupPositions": [
+          0,
+          64,
+          128,
+          192,
+          256,
+          320,
+          384,
+          448,
+          512,
+          576,
+          640,
+          704,
+          768,
+          832,
+          896,
+          960,
+          1024,
+          1088,
+          1152,
+          1216,
+          1280,
+          1344,
+          1408,
+          1472,
+          1536,
+          1600,
+          1664,
+          1728,
+          1792,
+          1856,
+          1920,
+          1984,
+          2048,
+          2112,
+          2174,
+          2178,
+          2180,
+          2184,
+          2186,
+          2190,
+          2193,
+          2196,
+          2198,
+          2200,
+          2203,
+          2206,
+          2208,
+          2211,
+          2213,
+          2216,
+          2218
+        ],
+        "expertCalls": 1428,
+        "targetPasses": 17,
+        "decodeRows": 54
+      },
+      "matchesGreedy": true,
+      "matchesLogits": true,
+      "firstLogitDifference": null,
+      "speedupVsLocalGreedy": 1.0378126008394324
+    }
+  ]
+}

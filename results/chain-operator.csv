@@ -1,0 +1,4 @@
+blocks,logical_nodes,prompt,link,k,repeat,seconds,first_s,tps,accepted,passes,calls,upload_B,download_B,rtt_s,serial_s,vs_local_greedy,vs_local_same_k,vs_same_link_greedy,method,drafted_n,accepted_n,trimmed_n,draft_ms,sync_ms
+0,1,transit,local,0,1,10.559,3.574,3.031,0/0,31,0,0,0,0.000,0.000,1.000,1.000,1.000,greedy,0,0,0,0.000,0.000
+0,1,transit,local,responsive,1,7.993,3.679,4.003,18/19,13,0,0,0,0.000,0.000,1.321,1.000,1.321,responsive,19,18,1,555.802,198.685
+28,2,transit,internet,responsive,1,14.500,7.152,2.207,21/24,10,12,5271744,5271744,0.000,0.000,0.728,0.551,,responsive,24,21,3,1090.372,304.296

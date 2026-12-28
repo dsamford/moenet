@@ -1,0 +1,79 @@
+{
+  "kind": "nano-gguf-text",
+  "model": "NemoChonk-Nano-95B-A7B-Preview-UD-IQ2_XXS.gguf",
+  "bytes": 26760020512,
+  "mode": "cpu",
+  "devices": [],
+  "precision": "GGUF artifact, separate from native MXFP4",
+  "ctx": 1024,
+  "maxNewTokens": 32,
+  "layers": 0,
+  "cpuMoe": 0,
+  "threads": 8,
+  "loadMs": 4811.8186000000005,
+  "prompt": "clouds-v1",
+  "reasoningEffort": "low",
+  "cachedPrompt": false,
+  "mtp": false,
+  "engine": "version: 1.2.0-dev (build 13735, commit fd36a77cf)",
+  "batchSize": 128,
+  "microBatchSize": 64,
+  "loadMode": "mmap",
+  "repack": false,
+  "runs": [
+    {
+      "index": 1,
+      "phase": "cold-server",
+      "promptTokens": 28,
+      "generatedTokens": 32,
+      "finishReason": "length",
+      "wallMs": 8823.6476,
+      "firstGeneratedChunkMs": 2133.3605,
+      "firstVisibleTextMs": null,
+      "chunks": 31,
+      "maxChunkGapMs": 394.187899999999,
+      "prefillMs": 1946.28,
+      "serverDecodeMs": 6861.81,
+      "serverPrefillTPS": 14.386419220256077,
+      "serverDecodeTPS": 4.517758433999192,
+      "totalGeneratedTPS": 3.6266180893262328,
+      "text": "",
+      "startupInclusiveFirstChunkMs": 6945.1791,
+      "placement": {
+        "trunkLayerCounts": {
+          "CPU": 40
+        },
+        "gpuOrder": [],
+        "mixedGraphScheduled": false,
+        "evidence": "llama.cpp layer placement and scheduler logs, no per-kernel timing or exact parity proof"
+      }
+    },
+    {
+      "index": 2,
+      "phase": "warm-server",
+      "promptTokens": 28,
+      "generatedTokens": 32,
+      "finishReason": "length",
+      "wallMs": 8017.279199999999,
+      "firstGeneratedChunkMs": 1282.099400000001,
+      "firstVisibleTextMs": null,
+      "chunks": 31,
+      "maxChunkGapMs": 444.1427999999978,
+      "prefillMs": 1074.055,
+      "serverDecodeMs": 6936.939,
+      "serverPrefillTPS": 26.06942847433325,
+      "serverDecodeTPS": 4.468829839789567,
+      "totalGeneratedTPS": 3.9913790204537225,
+      "text": "",
+      "startupInclusiveFirstChunkMs": null,
+      "placement": {
+        "trunkLayerCounts": {
+          "CPU": 40
+        },
+        "gpuOrder": [],
+        "mixedGraphScheduled": false,
+        "evidence": "llama.cpp layer placement and scheduler logs, no per-kernel timing or exact parity proof"
+      }
+    }
+  ]
+}

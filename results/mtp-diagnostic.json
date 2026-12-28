@@ -1,0 +1,1360 @@
+{
+  "kind": "moenet-spec-v1",
+  "modelSha256": "72a642e0b534291b6af359d08813d31d674d33cd0c5312ee035c0dc081b55839",
+  "started": "2026-12-27T23:28:10.415Z",
+  "finished": "2026-12-27T23:30:28.779Z",
+  "placement": "local",
+  "links": {
+    "local": {
+      "rttMs": 0,
+      "upMbps": null,
+      "downMbps": null
+    }
+  },
+  "threads": 6,
+  "count": 0,
+  "inputs": {
+    "prose": "A simple explanation of how clouds form is that",
+    "code": "Write a Python function that returns the squares of even numbers in a list. Code: def even_squares(numbers):",
+    "arithmetic": "A library had 120 books, lent out 35, then received 18 more. To find the number now on the shelf,",
+    "summary": "Summarize in one sentence. The city added two bus routes in April. Ridership rose 15 percent while fares stayed unchanged. Summary:"
+  },
+  "prepareMs": 37521.6636,
+  "warmups": [
+    {
+      "task": "prose",
+      "wallMs": 12503.7159,
+      "tokenHash": "fce60813c77d0999ece2c4e19299367225394ee8e4af1ec543b7ae4a25133ad2",
+      "profile": "unshaped"
+    },
+    {
+      "task": "code",
+      "wallMs": 9921.8066,
+      "tokenHash": "ddaec932d7072295d85163229d3b991c5d092be46b3333be17ceef94e5558fa3",
+      "profile": "unshaped"
+    },
+    {
+      "task": "arithmetic",
+      "wallMs": 11665.0815,
+      "tokenHash": "12ef8090704e080b6632e10c281a0f80f8401a7567d181320a670a0d0d44c0bf",
+      "profile": "unshaped"
+    },
+    {
+      "task": "summary",
+      "wallMs": 8805.0787,
+      "tokenHash": "101fffa5701a7b4318018ded831819b39609298efda3b28f1c5be9fb814efa59",
+      "profile": "unshaped"
+    }
+  ],
+  "drafter": {
+    "sha256": "36ce093d088dd22895b633231b15a126de621ebe18b4b9d68d5d222734b51b19",
+    "bytes": 3530462432,
+    "width": 3,
+    "type": "nano-mtp",
+    "tensorBytes": 3511277568
+  },
+  "decoderTensorBytes": 26740742716,
+  "rows": [
+    {
+      "repeat": 1,
+      "link": "local",
+      "method": "greedy",
+      "draftMs": 0,
+      "syncMs": 0,
+      "syncRows": 0,
+      "promptTokens": 10,
+      "generatedTokens": 16,
+      "firstTokenMs": 1180.7586,
+      "wallMs": 10174.076,
+      "checkpointBytes": 0,
+      "peakWorkingSet": 19387711488,
+      "steps": [
+        {
+          "trimmed": 0,
+          "proposals": [],
+          "draft": 0,
+          "accepted": 0,
+          "committed": 1,
+          "replay": 0,
+          "ms": 549.842
+        },
+        {
+          "trimmed": 0,
+          "proposals": [],
+          "draft": 0,
+          "accepted": 0,
+          "committed": 1,
+          "replay": 0,
+          "ms": 531.202
+        },
+        {
+          "trimmed": 0,
+          "proposals": [],
+          "draft": 0,
+          "accepted": 0,
+          "committed": 1,
+          "replay": 0,
+          "ms": 572.658
+        },
+        {
+          "trimmed": 0,
+          "proposals": [],
+          "draft": 0,
+          "accepted": 0,
+          "committed": 1,
+          "replay": 0,
+          "ms": 497.382
+        },
+        {
+          "trimmed": 0,
+          "proposals": [],
+          "draft": 0,
+          "accepted": 0,
+          "committed": 1,
+          "replay": 0,
+          "ms": 513.307
+        },
+        {
+          "trimmed": 0,
+          "proposals": [],
+          "draft": 0,
+          "accepted": 0,
+          "committed": 1,
+          "replay": 0,
+          "ms": 518.299
+        },
+        {
+          "trimmed": 0,
+          "proposals": [],
+          "draft": 0,
+          "accepted": 0,
+          "committed": 1,
+          "replay": 0,
+          "ms": 548.063
+        },
+        {
+          "trimmed": 0,
+          "proposals": [],
+          "draft": 0,
+          "accepted": 0,
+          "committed": 1,
+          "replay": 0,
+          "ms": 549.962
+        },
+        {
+          "trimmed": 0,
+          "proposals": [],
+          "draft": 0,
+          "accepted": 0,
+          "committed": 1,
+          "replay": 0,
+          "ms": 568.255
+        },
+        {
+          "trimmed": 0,
+          "proposals": [],
+          "draft": 0,
+          "accepted": 0,
+          "committed": 1,
+          "replay": 0,
+          "ms": 575.432
+        },
+        {
+          "trimmed": 0,
+          "proposals": [],
+          "draft": 0,
+          "accepted": 0,
+          "committed": 1,
+          "replay": 0,
+          "ms": 559.732
+        },
+        {
+          "trimmed": 0,
+          "proposals": [],
+          "draft": 0,
+          "accepted": 0,
+          "committed": 1,
+          "replay": 0,
+          "ms": 600.216
+        },
+        {
+          "trimmed": 0,
+          "proposals": [],
+          "draft": 0,
+          "accepted": 0,
+          "committed": 1,
+          "replay": 0,
+          "ms": 775.369
+        },
+        {
+          "trimmed": 0,
+          "proposals": [],
+          "draft": 0,
+          "accepted": 0,
+          "committed": 1,
+          "replay": 0,
+          "ms": 869.135
+        },
+        {
+          "trimmed": 0,
+          "proposals": [],
+          "draft": 0,
+          "accepted": 0,
+          "committed": 1,
+          "replay": 0,
+          "ms": 764.203
+        }
+      ],
+      "tokens": [
+        5984,
+        58504,
+        1320,
+        1327,
+        8887,
+        5270,
+        10328,
+        3794,
+        5984,
+        7567,
+        208174,
+        3575,
+        1732,
+        56892,
+        23755,
+        8887
+      ],
+      "hostMs": 10178.560400000002,
+      "drafted": 0,
+      "accepted": 0,
+      "acceptance": null,
+      "replayRows": 0,
+      "passes": 15,
+      "trimmed": 0,
+      "committedPerPass": 1,
+      "tps": 1.5726243837769642,
+      "tokenHash": "fce60813c77d0999ece2c4e19299367225394ee8e4af1ec543b7ae4a25133ad2",
+      "k": 0,
+      "workload": "prose",
+      "cap": 16,
+      "text": " water vapor in the air condenses into water droplets when it meets cool air",
+      "matchesGreedy": true,
+      "speedupVsLocalGreedy": 1
+    },
+    {
+      "repeat": 1,
+      "link": "local",
+      "method": "mtp",
+      "draftMs": 1311.6451,
+      "syncMs": 180.851,
+      "syncRows": 24,
+      "promptTokens": 10,
+      "generatedTokens": 16,
+      "firstTokenMs": 1450.128,
+      "wallMs": 9660.9663,
+      "checkpointBytes": 0,
+      "peakWorkingSet": 19387711488,
+      "steps": [
+        {
+          "trimmed": 2,
+          "proposals": [
+            58504,
+            17996,
+            1517
+          ],
+          "draft": 3,
+          "accepted": 1,
+          "committed": 2,
+          "replay": 0,
+          "ms": 925.122
+        },
+        {
+          "trimmed": 1,
+          "proposals": [
+            1327,
+            8887,
+            1044
+          ],
+          "draft": 3,
+          "accepted": 2,
+          "committed": 3,
+          "replay": 0,
+          "ms": 945.925
+        },
+        {
+          "trimmed": 2,
+          "proposals": [
+            10328,
+            1046,
+            16688
+          ],
+          "draft": 3,
+          "accepted": 1,
+          "committed": 2,
+          "replay": 0,
+          "ms": 972.053
+        },
+        {
+          "trimmed": 3,
+          "proposals": [
+            1327,
+            8887,
+            1046
+          ],
+          "draft": 3,
+          "accepted": 0,
+          "committed": 1,
+          "replay": 0,
+          "ms": 918.71
+        },
+        {
+          "trimmed": 3,
+          "proposals": [
+            58504,
+            1044,
+            1413
+          ],
+          "draft": 3,
+          "accepted": 0,
+          "committed": 1,
+          "replay": 0,
+          "ms": 826.735
+        },
+        {
+          "trimmed": 2,
+          "proposals": [
+            208174,
+            1044,
+            1413
+          ],
+          "draft": 3,
+          "accepted": 1,
+          "committed": 2,
+          "replay": 0,
+          "ms": 859.837
+        },
+        {
+          "trimmed": 3,
+          "proposals": [
+            1327,
+            8887,
+            1460
+          ],
+          "draft": 3,
+          "accepted": 0,
+          "committed": 1,
+          "replay": 0,
+          "ms": 938.553
+        },
+        {
+          "trimmed": 2,
+          "proposals": [
+            8860,
+            5000
+          ],
+          "draft": 2,
+          "accepted": 0,
+          "committed": 1,
+          "replay": 0,
+          "ms": 796.308
+        },
+        {
+          "trimmed": 1,
+          "proposals": [
+            1327
+          ],
+          "draft": 1,
+          "accepted": 0,
+          "committed": 1,
+          "replay": 0,
+          "ms": 618.218
+        },
+        {
+          "trimmed": 0,
+          "proposals": [],
+          "draft": 0,
+          "accepted": 0,
+          "committed": 1,
+          "replay": 0,
+          "ms": 409.17
+        }
+      ],
+      "tokens": [
+        5984,
+        58504,
+        1320,
+        1327,
+        8887,
+        5270,
+        10328,
+        3794,
+        5984,
+        7567,
+        208174,
+        3575,
+        1732,
+        56892,
+        23755,
+        8887
+      ],
+      "hostMs": 9664.67700000001,
+      "drafted": 24,
+      "accepted": 5,
+      "acceptance": 0.20833333333333334,
+      "replayRows": 0,
+      "passes": 10,
+      "trimmed": 19,
+      "committedPerPass": 1.5,
+      "tps": 1.6561490334564153,
+      "tokenHash": "fce60813c77d0999ece2c4e19299367225394ee8e4af1ec543b7ae4a25133ad2",
+      "k": 3,
+      "workload": "prose",
+      "cap": 16,
+      "text": " water vapor in the air condenses into water droplets when it meets cool air",
+      "matchesGreedy": true,
+      "speedupVsLocalGreedy": 1.0531116333570067
+    },
+    {
+      "repeat": 1,
+      "link": "local",
+      "method": "greedy",
+      "draftMs": 0,
+      "syncMs": 0,
+      "syncRows": 0,
+      "promptTokens": 24,
+      "generatedTokens": 16,
+      "firstTokenMs": 1622.5086,
+      "wallMs": 6773.9463,
+      "checkpointBytes": 0,
+      "peakWorkingSet": 19403657216,
+      "steps": [
+        {
+          "trimmed": 0,
+          "proposals": [],
+          "draft": 0,
+          "accepted": 0,
+          "committed": 1,
+          "replay": 0,
+          "ms": 354.314
+        },
+        {
+          "trimmed": 0,
+          "proposals": [],
+          "draft": 0,
+          "accepted": 0,
+          "committed": 1,
+          "replay": 0,
+          "ms": 335.907
+        },
+        {
+          "trimmed": 0,
+          "proposals": [],
+          "draft": 0,
+          "accepted": 0,
+          "committed": 1,
+          "replay": 0,
+          "ms": 326.046
+        },
+        {
+          "trimmed": 0,
+          "proposals": [],
+          "draft": 0,
+          "accepted": 0,
+          "committed": 1,
+          "replay": 0,
+          "ms": 349.37
+        },
+        {
+          "trimmed": 0,
+          "proposals": [],
+          "draft": 0,
+          "accepted": 0,
+          "committed": 1,
+          "replay": 0,
+          "ms": 338.898
+        },
+        {
+          "trimmed": 0,
+          "proposals": [],
+          "draft": 0,
+          "accepted": 0,
+          "committed": 1,
+          "replay": 0,
+          "ms": 336.381
+        },
+        {
+          "trimmed": 0,
+          "proposals": [],
+          "draft": 0,
+          "accepted": 0,
+          "committed": 1,
+          "replay": 0,
+          "ms": 335.336
+        },
+        {
+          "trimmed": 0,
+          "proposals": [],
+          "draft": 0,
+          "accepted": 0,
+          "committed": 1,
+          "replay": 0,
+          "ms": 304.551
+        },
+        {
+          "trimmed": 0,
+          "proposals": [],
+          "draft": 0,
+          "accepted": 0,
+          "committed": 1,
+          "replay": 0,
+          "ms": 331.788
+        },
+        {
+          "trimmed": 0,
+          "proposals": [],
+          "draft": 0,
+          "accepted": 0,
+          "committed": 1,
+          "replay": 0,
+          "ms": 342.153
+        },
+        {
+          "trimmed": 0,
+          "proposals": [],
+          "draft": 0,
+          "accepted": 0,
+          "committed": 1,
+          "replay": 0,
+          "ms": 367.357
+        },
+        {
+          "trimmed": 0,
+          "proposals": [],
+          "draft": 0,
+          "accepted": 0,
+          "committed": 1,
+          "replay": 0,
+          "ms": 368.744
+        },
+        {
+          "trimmed": 0,
+          "proposals": [],
+          "draft": 0,
+          "accepted": 0,
+          "committed": 1,
+          "replay": 0,
+          "ms": 362.996
+        },
+        {
+          "trimmed": 0,
+          "proposals": [],
+          "draft": 0,
+          "accepted": 0,
+          "committed": 1,
+          "replay": 0,
+          "ms": 360.534
+        },
+        {
+          "trimmed": 0,
+          "proposals": [],
+          "draft": 0,
+          "accepted": 0,
+          "committed": 1,
+          "replay": 0,
+          "ms": 336.877
+        }
+      ],
+      "tokens": [
+        1919,
+        1638,
+        7412,
+        2142,
+        1032,
+        1050,
+        1476,
+        2527,
+        1320,
+        10329,
+        1784,
+        2527,
+        3005,
+        1032,
+        1050,
+        2576
+      ],
+      "hostMs": 6778.041400000002,
+      "drafted": 0,
+      "accepted": 0,
+      "acceptance": null,
+      "replayRows": 0,
+      "passes": 15,
+      "trimmed": 0,
+      "committedPerPass": 1,
+      "tps": 2.361990971200938,
+      "tokenHash": "ddaec932d7072295d85163229d3b991c5d092be46b3333be17ceef94e5558fa3",
+      "k": 0,
+      "workload": "code",
+      "cap": 16,
+      "text": " return [num ** 2 for num in numbers if num % 2 ==",
+      "matchesGreedy": true,
+      "speedupVsLocalGreedy": 1
+    },
+    {
+      "repeat": 1,
+      "link": "local",
+      "method": "mtp",
+      "draftMs": 743.0442,
+      "syncMs": 141.3273,
+      "syncRows": 37,
+      "promptTokens": 24,
+      "generatedTokens": 16,
+      "firstTokenMs": 1590.1091,
+      "wallMs": 5797.1244,
+      "checkpointBytes": 0,
+      "peakWorkingSet": 19403862016,
+      "steps": [
+        {
+          "trimmed": 2,
+          "proposals": [
+            1638,
+            1120,
+            1476
+          ],
+          "draft": 3,
+          "accepted": 1,
+          "committed": 2,
+          "replay": 0,
+          "ms": 788.946
+        },
+        {
+          "trimmed": 3,
+          "proposals": [
+            1468,
+            1050,
+            1476
+          ],
+          "draft": 3,
+          "accepted": 0,
+          "committed": 1,
+          "replay": 0,
+          "ms": 769.466
+        },
+        {
+          "trimmed": 0,
+          "proposals": [
+            1032,
+            1050,
+            1476
+          ],
+          "draft": 3,
+          "accepted": 3,
+          "committed": 4,
+          "replay": 0,
+          "ms": 743.798
+        },
+        {
+          "trimmed": 2,
+          "proposals": [
+            1320,
+            1638,
+            7412
+          ],
+          "draft": 3,
+          "accepted": 1,
+          "committed": 2,
+          "replay": 0,
+          "ms": 709.544
+        },
+        {
+          "trimmed": 0,
+          "proposals": [
+            1784,
+            2527,
+            3005
+          ],
+          "draft": 3,
+          "accepted": 3,
+          "committed": 4,
+          "replay": 0,
+          "ms": 748.213
+        },
+        {
+          "trimmed": 0,
+          "proposals": [
+            1050
+          ],
+          "draft": 1,
+          "accepted": 1,
+          "committed": 2,
+          "replay": 0,
+          "ms": 446.912
+        }
+      ],
+      "tokens": [
+        1919,
+        1638,
+        7412,
+        2142,
+        1032,
+        1050,
+        1476,
+        2527,
+        1320,
+        10329,
+        1784,
+        2527,
+        3005,
+        1032,
+        1050,
+        2576
+      ],
+      "hostMs": 5803.055099999998,
+      "drafted": 16,
+      "accepted": 9,
+      "acceptance": 0.5625,
+      "replayRows": 0,
+      "passes": 6,
+      "trimmed": 7,
+      "committedPerPass": 2.5,
+      "tps": 2.7599890732032595,
+      "tokenHash": "ddaec932d7072295d85163229d3b991c5d092be46b3333be17ceef94e5558fa3",
+      "k": 3,
+      "workload": "code",
+      "cap": 16,
+      "text": " return [num ** 2 for num in numbers if num % 2 ==",
+      "matchesGreedy": true,
+      "speedupVsLocalGreedy": 1.168501110654103
+    },
+    {
+      "repeat": 1,
+      "link": "local",
+      "method": "greedy",
+      "draftMs": 0,
+      "syncMs": 0,
+      "syncRows": 0,
+      "promptTokens": 28,
+      "generatedTokens": 16,
+      "firstTokenMs": 1531.8481,
+      "wallMs": 6584.0148,
+      "checkpointBytes": 0,
+      "peakWorkingSet": 19450691584,
+      "steps": [
+        {
+          "trimmed": 0,
+          "proposals": [],
+          "draft": 0,
+          "accepted": 0,
+          "committed": 1,
+          "replay": 0,
+          "ms": 306.581
+        },
+        {
+          "trimmed": 0,
+          "proposals": [],
+          "draft": 0,
+          "accepted": 0,
+          "committed": 1,
+          "replay": 0,
+          "ms": 340.74
+        },
+        {
+          "trimmed": 0,
+          "proposals": [],
+          "draft": 0,
+          "accepted": 0,
+          "committed": 1,
+          "replay": 0,
+          "ms": 331.009
+        },
+        {
+          "trimmed": 0,
+          "proposals": [],
+          "draft": 0,
+          "accepted": 0,
+          "committed": 1,
+          "replay": 0,
+          "ms": 347.362
+        },
+        {
+          "trimmed": 0,
+          "proposals": [],
+          "draft": 0,
+          "accepted": 0,
+          "committed": 1,
+          "replay": 0,
+          "ms": 351.206
+        },
+        {
+          "trimmed": 0,
+          "proposals": [],
+          "draft": 0,
+          "accepted": 0,
+          "committed": 1,
+          "replay": 0,
+          "ms": 340.677
+        },
+        {
+          "trimmed": 0,
+          "proposals": [],
+          "draft": 0,
+          "accepted": 0,
+          "committed": 1,
+          "replay": 0,
+          "ms": 317.784
+        },
+        {
+          "trimmed": 0,
+          "proposals": [],
+          "draft": 0,
+          "accepted": 0,
+          "committed": 1,
+          "replay": 0,
+          "ms": 337.366
+        },
+        {
+          "trimmed": 0,
+          "proposals": [],
+          "draft": 0,
+          "accepted": 0,
+          "committed": 1,
+          "replay": 0,
+          "ms": 313.368
+        },
+        {
+          "trimmed": 0,
+          "proposals": [],
+          "draft": 0,
+          "accepted": 0,
+          "committed": 1,
+          "replay": 0,
+          "ms": 321.199
+        },
+        {
+          "trimmed": 0,
+          "proposals": [],
+          "draft": 0,
+          "accepted": 0,
+          "committed": 1,
+          "replay": 0,
+          "ms": 343.963
+        },
+        {
+          "trimmed": 0,
+          "proposals": [],
+          "draft": 0,
+          "accepted": 0,
+          "committed": 1,
+          "replay": 0,
+          "ms": 352.962
+        },
+        {
+          "trimmed": 0,
+          "proposals": [],
+          "draft": 0,
+          "accepted": 0,
+          "committed": 1,
+          "replay": 0,
+          "ms": 347.163
+        },
+        {
+          "trimmed": 0,
+          "proposals": [],
+          "draft": 0,
+          "accepted": 0,
+          "committed": 1,
+          "replay": 0,
+          "ms": 329.819
+        },
+        {
+          "trimmed": 0,
+          "proposals": [],
+          "draft": 0,
+          "accepted": 0,
+          "committed": 1,
+          "replay": 0,
+          "ms": 370.693
+        }
+      ],
+      "tokens": [
+        74332,
+        1327,
+        48113,
+        18410,
+        1848,
+        1327,
+        4232,
+        1413,
+        2867,
+        1327,
+        2092,
+        18264,
+        1058,
+        1032,
+        6103,
+        1389
+      ],
+      "hostMs": 6588.958700000003,
+      "drafted": 0,
+      "accepted": 0,
+      "acceptance": null,
+      "replayRows": 0,
+      "passes": 15,
+      "trimmed": 0,
+      "committedPerPass": 1,
+      "tps": 2.4301281947300604,
+      "tokenHash": "277cfa16ddb72b9f480d35a12b840317fddae87f4cf3d7bfc3abc183cff758c9",
+      "k": 0,
+      "workload": "arithmetic",
+      "cap": 16,
+      "text": " subtract the lent books from the total and add the new ones: 120 -",
+      "matchesGreedy": true,
+      "speedupVsLocalGreedy": 1
+    },
+    {
+      "repeat": 1,
+      "link": "local",
+      "method": "mtp",
+      "draftMs": 891.6458,
+      "syncMs": 145.513,
+      "syncRows": 41,
+      "promptTokens": 28,
+      "generatedTokens": 16,
+      "firstTokenMs": 1519.4064,
+      "wallMs": 6559.7149,
+      "checkpointBytes": 0,
+      "peakWorkingSet": 19450884096,
+      "steps": [
+        {
+          "trimmed": 3,
+          "proposals": [
+            1032,
+            2697,
+            1848
+          ],
+          "draft": 3,
+          "accepted": 0,
+          "committed": 1,
+          "replay": 0,
+          "ms": 654.118
+        },
+        {
+          "trimmed": 2,
+          "proposals": [
+            48113,
+            3824,
+            1044
+          ],
+          "draft": 3,
+          "accepted": 1,
+          "committed": 2,
+          "replay": 0,
+          "ms": 649.289
+        },
+        {
+          "trimmed": 3,
+          "proposals": [
+            1413,
+            1327,
+            3824
+          ],
+          "draft": 3,
+          "accepted": 0,
+          "committed": 1,
+          "replay": 0,
+          "ms": 632.45
+        },
+        {
+          "trimmed": 2,
+          "proposals": [
+            1327,
+            1032,
+            6103
+          ],
+          "draft": 3,
+          "accepted": 1,
+          "committed": 2,
+          "replay": 0,
+          "ms": 655.486
+        },
+        {
+          "trimmed": 2,
+          "proposals": [
+            1044,
+            74332,
+            1327
+          ],
+          "draft": 3,
+          "accepted": 1,
+          "committed": 2,
+          "replay": 0,
+          "ms": 649.722
+        },
+        {
+          "trimmed": 1,
+          "proposals": [
+            2867,
+            1327,
+            1032
+          ],
+          "draft": 3,
+          "accepted": 2,
+          "committed": 3,
+          "replay": 0,
+          "ms": 659.614
+        },
+        {
+          "trimmed": 2,
+          "proposals": [
+            18264,
+            1046,
+            1032
+          ],
+          "draft": 3,
+          "accepted": 1,
+          "committed": 2,
+          "replay": 0,
+          "ms": 660.121
+        },
+        {
+          "trimmed": 0,
+          "proposals": [
+            1032
+          ],
+          "draft": 1,
+          "accepted": 1,
+          "committed": 2,
+          "replay": 0,
+          "ms": 479.385
+        }
+      ],
+      "tokens": [
+        74332,
+        1327,
+        48113,
+        18410,
+        1848,
+        1327,
+        4232,
+        1044,
+        3351,
+        2867,
+        1327,
+        2092,
+        18264,
+        1058,
+        1032,
+        6103
+      ],
+      "hostMs": 6563.498999999996,
+      "drafted": 22,
+      "accepted": 7,
+      "acceptance": 0.3181818181818182,
+      "replayRows": 0,
+      "passes": 8,
+      "trimmed": 15,
+      "committedPerPass": 1.875,
+      "tps": 2.439130395743266,
+      "tokenHash": "12ef8090704e080b6632e10c281a0f80f8401a7567d181320a670a0d0d44c0bf",
+      "k": 3,
+      "workload": "arithmetic",
+      "cap": 16,
+      "text": " subtract the lent books from the total, then add the new ones: 120",
+      "matchesGreedy": false,
+      "speedupVsLocalGreedy": null
+    },
+    {
+      "repeat": 1,
+      "link": "local",
+      "method": "greedy",
+      "draftMs": 0,
+      "syncMs": 0,
+      "syncRows": 0,
+      "promptTokens": 30,
+      "generatedTokens": 16,
+      "firstTokenMs": 1533.7171,
+      "wallMs": 7270.2377,
+      "checkpointBytes": 0,
+      "peakWorkingSet": 19519205376,
+      "steps": [
+        {
+          "trimmed": 0,
+          "proposals": [],
+          "draft": 0,
+          "accepted": 0,
+          "committed": 1,
+          "replay": 0,
+          "ms": 335.753
+        },
+        {
+          "trimmed": 0,
+          "proposals": [],
+          "draft": 0,
+          "accepted": 0,
+          "committed": 1,
+          "replay": 0,
+          "ms": 345.625
+        },
+        {
+          "trimmed": 0,
+          "proposals": [],
+          "draft": 0,
+          "accepted": 0,
+          "committed": 1,
+          "replay": 0,
+          "ms": 351.046
+        },
+        {
+          "trimmed": 0,
+          "proposals": [],
+          "draft": 0,
+          "accepted": 0,
+          "committed": 1,
+          "replay": 0,
+          "ms": 345.833
+        },
+        {
+          "trimmed": 0,
+          "proposals": [],
+          "draft": 0,
+          "accepted": 0,
+          "committed": 1,
+          "replay": 0,
+          "ms": 356.129
+        },
+        {
+          "trimmed": 0,
+          "proposals": [],
+          "draft": 0,
+          "accepted": 0,
+          "committed": 1,
+          "replay": 0,
+          "ms": 335.134
+        },
+        {
+          "trimmed": 0,
+          "proposals": [],
+          "draft": 0,
+          "accepted": 0,
+          "committed": 1,
+          "replay": 0,
+          "ms": 373.283
+        },
+        {
+          "trimmed": 0,
+          "proposals": [],
+          "draft": 0,
+          "accepted": 0,
+          "committed": 1,
+          "replay": 0,
+          "ms": 386.725
+        },
+        {
+          "trimmed": 0,
+          "proposals": [],
+          "draft": 0,
+          "accepted": 0,
+          "committed": 1,
+          "replay": 0,
+          "ms": 432.956
+        },
+        {
+          "trimmed": 0,
+          "proposals": [],
+          "draft": 0,
+          "accepted": 0,
+          "committed": 1,
+          "replay": 0,
+          "ms": 443.659
+        },
+        {
+          "trimmed": 0,
+          "proposals": [],
+          "draft": 0,
+          "accepted": 0,
+          "committed": 1,
+          "replay": 0,
+          "ms": 496.39
+        },
+        {
+          "trimmed": 0,
+          "proposals": [],
+          "draft": 0,
+          "accepted": 0,
+          "committed": 1,
+          "replay": 0,
+          "ms": 409.174
+        },
+        {
+          "trimmed": 0,
+          "proposals": [],
+          "draft": 0,
+          "accepted": 0,
+          "committed": 1,
+          "replay": 0,
+          "ms": 383.305
+        },
+        {
+          "trimmed": 0,
+          "proposals": [],
+          "draft": 0,
+          "accepted": 0,
+          "committed": 1,
+          "replay": 0,
+          "ms": 378.649
+        },
+        {
+          "trimmed": 0,
+          "proposals": [],
+          "draft": 0,
+          "accepted": 0,
+          "committed": 1,
+          "replay": 0,
+          "ms": 362.658
+        }
+      ],
+      "tokens": [
+        95245,
+        12073,
+        38728,
+        1032,
+        1821,
+        10528,
+        4750,
+        1327,
+        11205,
+        11949,
+        4195,
+        4941,
+        27318,
+        1320,
+        13824,
+        1044
+      ],
+      "hostMs": 7274.555399999983,
+      "drafted": 0,
+      "accepted": 0,
+      "acceptance": null,
+      "replayRows": 0,
+      "passes": 15,
+      "trimmed": 0,
+      "committedPerPass": 1,
+      "tps": 2.2007533536351915,
+      "tokenHash": "6acbed26b3b7584c9725e62e4d0594219ac1e753c3b249607e487f9b6c42a9f9",
+      "k": 0,
+      "workload": "summary",
+      "cap": 16,
+      "text": " Ridership rose 15 percent after the city added two bus routes in April,",
+      "matchesGreedy": true,
+      "speedupVsLocalGreedy": 1
+    },
+    {
+      "repeat": 1,
+      "link": "local",
+      "method": "mtp",
+      "draftMs": 502.8256,
+      "syncMs": 136.3494,
+      "syncRows": 44,
+      "promptTokens": 30,
+      "generatedTokens": 16,
+      "firstTokenMs": 1453.9246,
+      "wallMs": 5054.2954,
+      "checkpointBytes": 0,
+      "peakWorkingSet": 19519234048,
+      "steps": [
+        {
+          "trimmed": 0,
+          "proposals": [
+            12073,
+            38728,
+            1032
+          ],
+          "draft": 3,
+          "accepted": 3,
+          "committed": 4,
+          "replay": 0,
+          "ms": 630.665
+        },
+        {
+          "trimmed": 0,
+          "proposals": [
+            10528,
+            4750,
+            4195
+          ],
+          "draft": 3,
+          "accepted": 3,
+          "committed": 4,
+          "replay": 0,
+          "ms": 797.41
+        },
+        {
+          "trimmed": 0,
+          "proposals": [
+            27318,
+            3417,
+            11949
+          ],
+          "draft": 3,
+          "accepted": 3,
+          "committed": 4,
+          "replay": 0,
+          "ms": 954.415
+        },
+        {
+          "trimmed": 1,
+          "proposals": [
+            13824,
+            1046
+          ],
+          "draft": 2,
+          "accepted": 1,
+          "committed": 2,
+          "replay": 0,
+          "ms": 746.473
+        },
+        {
+          "trimmed": 0,
+          "proposals": [],
+          "draft": 0,
+          "accepted": 0,
+          "committed": 1,
+          "replay": 0,
+          "ms": 471.302
+        }
+      ],
+      "tokens": [
+        95245,
+        12073,
+        38728,
+        1032,
+        1821,
+        10528,
+        4750,
+        4195,
+        4941,
+        27318,
+        3417,
+        11949,
+        1320,
+        13824,
+        1044,
+        1724
+      ],
+      "hostMs": 5059.331199999986,
+      "drafted": 11,
+      "accepted": 10,
+      "acceptance": 0.9090909090909091,
+      "replayRows": 0,
+      "passes": 5,
+      "trimmed": 1,
+      "committedPerPass": 3,
+      "tps": 3.165624233201724,
+      "tokenHash": "101fffa5701a7b4318018ded831819b39609298efda3b28f1c5be9fb814efa59",
+      "k": 3,
+      "workload": "summary",
+      "cap": 16,
+      "text": " Ridership rose 15 percent after two bus routes were added in April, with",
+      "matchesGreedy": false,
+      "speedupVsLocalGreedy": null
+    }
+  ]
+}

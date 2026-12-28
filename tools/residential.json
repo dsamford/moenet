@@ -1,0 +1,9 @@
+{
+  "client": {"upMbps": 1000, "downMbps": 1000},
+  "workers": [
+    {"rttMs": 30, "upMbps": 25, "downMbps": 300},
+    {"rttMs": 45, "upMbps": 100, "downMbps": 500},
+    {"rttMs": 12, "upMbps": 1000, "downMbps": 1000},
+    {"rttMs": 60, "upMbps": 8000, "downMbps": 8000}
+  ]
+}

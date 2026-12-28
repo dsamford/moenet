@@ -1,0 +1,1418 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="color-scheme" content="light dark">
+<title>Moenet · CipherSwarm engineering review</title>
+<style>
+:root{--paper:#fffcf5;--ink:#152b32;--muted:#46616a;--line:#ccd7d4;--tone:#edf4f0;--brand:#006961;--accent:#85450d;--cover:#102e34;--white:#f5f8ea;--mint:#91e2c1}
+@media(prefers-color-scheme:dark){:root{--paper:#112126;--ink:#ecf4f2;--muted:#b4c7c7;--line:#345058;--tone:#1b3337;--brand:#8ce5c3;--accent:#ffc688;--cover:#0b191e}}
+*{box-sizing:border-box}
+body{margin:0;color:var(--ink);background:var(--paper);font:17px/1.59 'Segoe UI',system-ui,sans-serif;overflow-wrap:anywhere}
+a{color:var(--brand);text-underline-offset:.18em}
+a:hover{color:var(--accent)}
+header{background:var(--cover);color:var(--white)}
+.wrap,article{width:min(1050px,90%);margin:auto}
+header .wrap{padding:56px 0 50px;display:grid;grid-template-columns:3fr 1fr;align-items:center;gap:32px}
+header svg{max-width:100%;width:215px;color:var(--mint);justify-self:end}
+.kicker,aside,b.num{letter-spacing:.13em;text-transform:uppercase;font:600 .78rem/1.4 'Consolas',monospace;letter-spacing:.1em}
+.kicker{color:var(--mint)}
+.display,h1,h2{font-family:Georgia,serif;font-weight:400;letter-spacing:-.03em;line-height:1.12;text-wrap:balance}
+.display{font-size:clamp(40px,5.2vw,72px);margin:.35em 0}
+header p{font-size:1.1rem;max-width:59ch;margin:0;color:var(--white)}
+nav{position:sticky;top:0;background:var(--paper);border-bottom:1px solid var(--line);z-index:2}
+nav div{display:flex;gap:8px 20px;flex-wrap:wrap;padding:14px 0}
+nav a{font-weight:600;font-size:14px;text-decoration:none}
+.num,aside{color:var(--accent)}
+article{padding:56px 0 30px;scroll-margin-top:70px}
+article+article{border-top:2px solid var(--brand)}
+h1{font-size:clamp(32px,4.5vw,58px);margin:12px 0 22px}
+h2{font-size:clamp(25px,3vw,35px);margin:1.6em 0 .6em;scroll-margin-top:72px}
+article p,li{max-width:83ch}
+article:first-child>p:nth-of-type(1),article:not(:first-child) h1+p{font-size:14px;color:var(--muted)}
+article:first-child>p:nth-of-type(2){font:400 clamp(21px,2.5vw,27px)/1.5 Georgia,serif;letter-spacing:-.012em;max-width:69ch}
+li{margin:.65em 0;padding-left:.26em}
+ul,ol{padding-left:1.35em}
+li::marker{color:var(--brand);font-weight:700}
+pre{padding:1.3em;background:var(--tone);border-left:3px solid var(--brand);white-space:pre-wrap;font-size:14px}
+.scroll{overflow-x:auto;margin:20px 0 28px}
+table{border-collapse:collapse;width:100%;font-size:15px;line-height:1.5;font-variant-numeric:tabular-nums}
+td,th{vertical-align:top;border-bottom:1px solid var(--line);padding:13px 14px;text-align:left;min-width:116px}
+th{background:var(--tone);color:var(--brand);font-size:14px;border-top:1px solid var(--brand)}
+td:first-child{font-weight:600;min-width:150px}
+tbody tr:hover{background:var(--tone)}
+.flow{display:grid;grid-template-columns:1fr 1fr 2fr;gap:10px;align-items:stretch;background:var(--tone);padding:22px;margin:25px 0}
+.flow>div{display:flex;align-items:center;padding:.7em .85em;background:var(--paper);font-size:15px;border-left:3px solid var(--brand)}
+.flow>.label{font-weight:600;background:none;border:none;color:var(--muted)}
+.flow>div:last-child,.flow>.lab{border-color:var(--accent)}
+.flow small{display:block;color:var(--muted);line-height:1.4}
+.flow p{margin:0}
+.flow strong{color:var(--brand)}
+footer{padding:2em 0;border-top:1px solid var(--line);font-size:14px}
+@media(max-width:760px){header .wrap{grid-template-columns:1fr;padding:34px 0}header svg{display:none}nav{position:static}article{padding-top:32px}nav div{gap:8px 12px}.flow{grid-template-columns:1fr}.flow>.label{display:none}.flow>div:nth-child(3n+1){margin-top:12px;border-top:1px solid var(--line)}body{font-size:16px}td,th{padding:9px}table{min-width:600px}}
+@media print{@page{margin:16mm}body{--paper:white;--ink:#14272a;--brand:#035356;--line:#bcc8c4;--tone:#eff3f2;--muted:#425156;--accent:#74420b;font-size:10pt}header,.wrap,article{width:100%;background:transparent;color:var(--ink)}nav,header svg,footer{display:none}header p,.kicker{color:var(--ink)}header .wrap{display:block;padding:0}article{padding:1em 0}article+article{break-before:page}h1{font-size:25pt}h2{font-size:18pt}h1,h2,th{break-after:avoid}.display{font-size:32pt}.scroll{overflow:visible}table{min-width:0;font-size:9pt}td,th,td:first-child{padding:5px;min-width:0}tr,.flow{break-inside:avoid}thead{display:table-header-group}a{text-decoration:none}p,li{orphans:3;widows:3}}
+</style>
+</head>
+<body id="top"><header><div class="wrap">
+<div><div class="kicker">Moenet &nbsp; / &nbsp; Research and engineering &nbsp; / &nbsp; 27 Dec 2026</div>
+<div class="display">Where should inference run?</div>
+<p>CipherSwarm with Mistral 5 Nano across AMD and NVIDIA GPUs. A design for private requests, volunteer capacity and regional inference.</p></div>
+<svg viewBox="0 0 220 180" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.6">
+<path d="M22 90L80 22M22 90L80 90M22 90L80 158M80 22L140 56M80 90L140 56M80 90L140 124M80 158L140 124M140 56L198 90M140 124L198 90" opacity=".47"/>
+<path d="M22 90L80 90L140 56L198 90" stroke-width="3.5"/>
+<g fill="var(--cover)"><circle cx="22" cy="90" r="11"/><circle cx="80" cy="22" r="9"/><circle cx="80" cy="90" r="13"/><circle cx="80" cy="158" r="9"/><circle cx="140" cy="56" r="13"/><circle cx="140" cy="124" r="10"/><circle cx="198" cy="90" r="11"/></g><g fill="currentColor"><circle cx="80" cy="90" r="6"/><circle cx="140" cy="56" r="6"/></g></svg>
+</div></header><nav aria-label="Chapters"><div class="wrap"><a href="#part0"><b class="num">00</b> Decision</a><a href="#part1"><b class="num">01</b> Nano on AMD + NVIDIA</a><a href="#part2"><b class="num">02</b> Evidence</a><a href="#part3"><b class="num">03</b> Feasibility</a><a href="#part4"><b class="num">04</b> Architecture</a><a href="#part5"><b class="num">05</b> Assurance</a><a href="#part6"><b class="num">06</b> Delivery</a></div></nav><main><article id="part0"><aside>00 &nbsp; / &nbsp; Decision</aside><h1 id="moenet-cipherswarm-design-review">Moenet | CipherSwarm design review</h1>
+<p>Engineering decision record • 27 December 2026 • Proposed architecture, no measured Moenet deployment</p>
+<p><strong>Fund a federated inference pilot and a bounded encrypted-expert experiment. Hold the open, credit-bearing encrypted chat swarm.</strong> The internet is a good place to choose <em>which machine serves a session</em>. In the proposed bank the internet also sits between two computations inside every expert layer. That second use is the constraint. Preserve the ability to recruit small contributors without making the slowest residential machine part of every private answer.</p>
+<p>This evaluates the supplied <strong>Stateless Encrypted MoE Expert Bank</strong> proposal, including the three tiers, speculative verification, Module-LWE projection workers, CPU TEE bridge, routing profiles, deterministic kernels and credits. It is a systems review and implementation plan. No independent cryptographic certification, hardware timings, security audit or WAN trial is claimed. All newly proposed targets are engineering hypotheses.</p>
+<h2 id="start-with-mistral-5-nano-on-amd-and-nvidia">Start with Mistral 5 Nano on AMD and NVIDIA</h2>
+<p><strong>The base experiment is Mistral 5 Nano Preview. Both GPU vendors are required from the first milestone.</strong> Run the same checkpoint on AMD and NVIDIA, then have both execute parts of one request in both directions. Assign by verified capabilities and measured costs. The scheduler should never silently exclude one vendor. Mixed inference is a release requirement, with compatibility still to be demonstrated.</p>
+<p>Nano has <strong>28 routed blocks</strong> among 72 sublayers. Each selects 10 of 512 routed experts plus a shared path. Its latent experts use clamped squared ReLU, so the proposal's SwiGLU kernel cannot implement this model as written. With the built-in three-token drafter, 80% illustrative acceptance and 12 ms RTT, 56 sequential rounds impose a 672 ms floor and a 4.39 token/s ceiling. Test an AMD–NVIDIA contiguous split before attempting remote projections. <a href="https://huggingface.co/mistralai/NemoChonk-Nano-95B-A7B-Preview">Model card</a> · <a href="https://huggingface.co/mistralai/NemoChonk-Nano-95B-A7B-Preview/blob/main/params.json">Configuration</a> · <a href="#part1">Experiment specification</a></p>
+<p>Keep the first Nano benchmark internal. Review the <a href="https://huggingface.co/mistralai/NemoChonk-Nano-95B-A7B-Preview/blob/main/LICENSE.md">weight license</a> before giving outside volunteers access or offering hosted inference. Mixtral and Qwen remain comparison models.</p>
+<h2 id="decisions-to-make-now">Decisions to make now</h2>
+<div class="scroll"><table>
+<thead>
+<tr>
+<th>Question</th>
+<th>Decision</th>
+<th>What would change it</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>Can a distributed inference network provide useful capacity?</td>
+<td><strong>Yes, pilot.</strong> Route whole sessions to warm regional replicas. Give volunteers independent public batch jobs, signed artifact distribution and optional complete replicas.</td>
+<td>Compare quality, cost per successful job, tail latency and utilization against one managed pool. Stop adding regions that do not improve availability, cost or locality.</td>
+</tr>
+<tr>
+<td>Can small GPUs pool memory for a model that fits nowhere individually?</td>
+<td><strong>Conditional.</strong> First try local quantization and CPU/expert offload. Then use one contiguous cut within one authorized pool. Keep expert parallelism inside a measured fast fabric.</td>
+<td>Require a real capacity gain or a measured win over the best local alternative under the same privacy contract.</td>
+</tr>
+<tr>
+<td>Should strangers compute encrypted expert projections?</td>
+<td><strong>Research only.</strong> Test one public model, one traffic trace and one metro. Prioritize asynchronous scoring. Keep the local spine as a separate protocol.</td>
+<td>Require measured bytes in both directions, client memory fit, verified numerical behavior, a defensible privacy and integrity contract, and a repeatable economic win.</td>
+</tr>
+<tr>
+<td>Can users keep a request private?</td>
+<td><strong>Local first.</strong> Offer a separate, client-verified confidential endpoint when users explicitly accept CPU <strong>and</strong> GPU hardware trust. Named operators require explicit trust. Untrusted volunteers receive only explicitly public jobs.</td>
+<td>If the requirement is secrecy from all providers with no hardware trust, provide local execution or decline. Encrypted research does not inherit the confidential service label.</td>
+</tr>
+<tr>
+<td>Should the team build a DHT, escrow or slashing now?</td>
+<td><strong>Defer.</strong> Use a signed regional directory, quotas and private usage accounting.</td>
+<td>Revisit decentralized discovery only after measured scaling or governance needs. Require independent adjudication and a sustainable unit cost before economic incentives.</td>
+</tr>
+</tbody>
+</table></div>
+<h2 id="findings-that-change-the-plan">Findings that change the plan</h2>
+<ol>
+<li><strong>Correct the traffic baseline.</strong> The authors withdrew CipherGenome pending institutional IP review. Its archived version describes a 1,024-token forward window on two H100s in one host. The 6.8× figure compares <strong>31.34 to 4.59 MB/token</strong> across configurations. The 8.94 MB/token hint result already incorporates the largest change. There is also a separate 23 GB hint. Results do not establish autoregressive text generation, home WAN speed, mobile feasibility or malicious-worker correctness. <a href="https://arxiv.org/abs/2609.35883">Status</a> · <a href="https://arxiv.org/html/2609.35883v1">Historical §§3–5 and Tables 8–10</a></li>
+<li><strong>Measure committed tokens and pauses.</strong> Nano's proposed split at 30 ms has a 1.68 s propagation floor per sweep. With three proposals and optimistic independent 80% conditional acceptance, the ceiling is 1.76 committed tokens/s before all other work. Delivering several tokens together still leaves long pauses. <a href="#part3">Model and calculations</a></li>
+<li><strong>Protect the routing decision.</strong> Expert identity, count, order and timing are prompt-derived. Neither two relays nor a small decoy multiplier substantiates general privacy. The design keeps sensitive routing inside the chosen boundary. <a href="https://arxiv.org/pdf/2508.15036#page=10">MoEcho, Table 3</a> · <a href="https://arxiv.org/html/2612.10721v1">Route privacy preprint, Table X</a></li>
+<li><strong>Keep the hardware trust choice explicit.</strong> A CPU-only trusted gateway driving encrypted projections and a complete confidential CPU+GPU replica have different guarantees. The former remains a research track. In Bifrost+ even Qwen3 0.6B took 26.585 s to first token at 64 input tokens and 22.250 s per subsequent token on its testbed. <a href="https://arxiv.org/html/2606.17421v1">Bifrost Table 5</a></li>
+<li><strong>Treat parallel capacity as earned.</strong> At 100 nodes, 16 distinct layer-specific experts per node provide 1,600 placements. Nano needs 14,336 routed placements for a single complete trunk copy. A regional backbone, larger bundles or fewer supported profiles must close the gap. <a href="https://huggingface.co/mistralai/NemoChonk-Nano-95B-A7B-Preview/blob/main/params.json">Nano configuration</a></li>
+</ol>
+<h2 id="reading-order">Reading order</h2>
+<div class="scroll"><table>
+<thead>
+<tr>
+<th>Deliverable</th>
+<th>Use it to decide</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><a href="#part1">Base experiment · Nano on AMD and NVIDIA</a></td>
+<td>Pin the released checkpoint, plan the mixed GPU run and qualify both execution orders</td>
+</tr>
+<tr>
+<td><a href="#part2">1 · Evidence and claim audit</a></td>
+<td>Which results transfer to this system, how to compare compression methods, which claims to withdraw</td>
+</tr>
+<tr>
+<td><a href="#part3">2 · Feasibility and economics</a></td>
+<td>Latency, bytes, client fit, useful capacity, failure amplification and local crossover</td>
+</tr>
+<tr>
+<td><a href="#part4">3 · Architecture and protocols</a></td>
+<td>Components, trust boundaries, execution, placement, typed contracts, failure handling and operations</td>
+</tr>
+<tr>
+<td><a href="#part5">4 · Privacy and correctness</a></td>
+<td>What can be promised, attestation policy, kernel reproducibility, verification and abuse controls</td>
+</tr>
+<tr>
+<td><a href="#part6">5 · Build and validation plan</a></td>
+<td>Owners, milestones, experiments, data collection, release gates and explicit stop conditions</td>
+</tr>
+<tr>
+<td><a href="tools/feasibility.mjs">Planning calculator</a> · <a href="tools/feasibility.test.mjs">Tests</a></td>
+<td>Reproduce the budgets or summarize non-overlapping decode cycles with no network access</td>
+</tr>
+</tbody>
+</table></div>
+<p>Run from this directory with Node.js 22. No packages, credentials, models or GPU are required.</p>
+<pre><code class="language-sh">node tools/nano.mjs
+node tools/feasibility.mjs
+node tools/feasibility.test.mjs
+node tools/feasibility.mjs tools/example-cycles.json
+</code></pre>
+<p><a href="tools/nano.mjs">nano.mjs</a> calculates the base checkpoint footprint and split budgets from the <a href="tools/nano-profile.json">experiment profile</a>. The example cycle trace is synthetic. It shows how to charge failed work to delivered tokens. Keep measurement files outside version control. Source links sit beside the claims they support. Treat research preprints as leads to reproduce. The proposed first purchase is a <strong>four-week measurement effort</strong>, with a decision at the end of week one on whether even the most favorable network and memory budgets justify integrating the encrypted path.</p>
+</article><article id="part1"><aside>01 &nbsp; / &nbsp; Nano on AMD + NVIDIA</aside><h1 id="base-experiment-mistral-5-nano-across-amd-and-nvidia">Base experiment · Mistral 5 Nano across AMD and NVIDIA</h1>
+<p><a href="#part0">Decision record</a> / Required experiment and acceptance contract</p>
+<p><strong>Use both vendors by default.</strong> Automatically discover all eligible HIP and CUDA devices, place work by capability and verify that at least one supported AMD and NVIDIA pair can execute the <em>same</em> Nano request in either order. A load balancer that sends entire requests to different brands satisfies only the replica control. Release the mixed path only with measured execution evidence. This document sets the requirement. No local GPU result is claimed.</p>
+<h2 id="a-freeze-the-model-and-rights">A · Freeze the model and rights</h2>
+<div class="scroll"><table>
+<thead>
+<tr>
+<th>Item</th>
+<th>Baseline</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>Model</td>
+<td><a href="https://huggingface.co/mistralai/NemoChonk-Nano-95B-A7B-Preview">mistralai/NemoChonk-Nano-95B-A7B-Preview</a>, Mistral 5 Nano Preview. Pin <a href="https://huggingface.co/mistralai/NemoChonk-Nano-95B-A7B-Preview/commit/001e8a39c5a0559a4da5683056bcc5547f0a2a18">001e8a39c5a0559a4da5683056bcc5547f0a2a18</a> and verify all files against operator-approved digests. Never silently follow a moving branch or API alias.</td>
+</tr>
+<tr>
+<td>Source of truth</td>
+<td><a href="https://docs.mistral.ai/models/model-cards/mistral-5-nano">Mistral model card</a>, <a href="https://huggingface.co/mistralai/NemoChonk-Nano-95B-A7B-Preview/blob/main/params.json">checkpoint configuration</a>, <a href="https://github.com/mistral/Mistral5-NemoChonk-Preview">reference runtime</a> and its <a href="https://github.com/mistral/Mistral5-NemoChonk-Preview/blob/16916ca8d880553d3fa46e40715654c1b6d2f2c3/vllm/models/mistral/common/layer_pattern.py">layer parser</a>. Record backend commit, device, compiler and driver for each run.</td>
+</tr>
+<tr>
+<td>Task</td>
+<td>Text first, n4-v6 tokenizer and pinned template, low reasoning effort explicitly selected, deterministic greedy control, then seeded sampling. No tools or external retrieval. 512 input, 128 generated tokens, cap at 8,192 total positions for the first trial. Track internal reasoning separately from text delivered. High and max effort, vision and 1M context require separate runs.</td>
+</tr>
+<tr>
+<td>Artifact</td>
+<td>95.2B total, 6.7B active per model card. Native MXFP4 routed experts, MXFP8 trunk, reference FP8 cache. Baseline runs with multi-token prediction (MTP) off, then native three-token MTP on. A requantized GGUF or an HE-compatible integer version gets its own ID and quality test.</td>
+</tr>
+<tr>
+<td>Limits</td>
+<td>Begin with temporary internal testing, organization-controlled machines and public prompts. External volunteer use and hosted access require a rights decision. The calculator makes no network requests.</td>
+</tr>
+</tbody>
+</table></div>
+<p>The <a href="https://huggingface.co/mistralai/NemoChonk-Nano-95B-A7B-Preview/blob/main/LICENSE.md">Mistral 5 Ecosystem Open-Weight License, §§1–3</a> requires notices on copies and substantial portions. Retain them with each shard and derivative. It requires a separate license when the licensee or an affiliate operates a Model-as-a-Service business or aggregate affiliate revenue exceeds US$1 billion in any consecutive 12 months, subject to specified exceptions. One exception covers temporary internal testing, evaluation or benchmarking without making the model or derivatives available to third parties. A general API giving third parties meaningful input control raises the service issue. Evaluate each participant's role with counsel and Mistral before external deployment. Do not assume a relay exception covers running inference or that using public prompts makes the trial internal.</p>
+<h2 id="b-rebuild-the-expert-boundary-for-nano">B · Rebuild the expert boundary for Nano</h2>
+<p>The configuration's 72 sublayer symbols include 32 Gated DeltaProduct (GDP) mixers, eight sparse multi-query attention mixers, 28 routed expert sites and four dense feed-forwards. That gives 40 mixer blocks. The extra MTP path is separate. Counting all 72 as serial remote MoE layers would overstate the bank latency. <a href="https://huggingface.co/mistralai/NemoChonk-Nano-95B-A7B-Preview/blob/main/params.json">Configuration</a> · <a href="https://github.com/mistral/Mistral5-NemoChonk-Preview/blob/16916ca8d880553d3fa46e40715654c1b6d2f2c3/vllm/models/mistral/mistral_large5/nvidia/model.py">Model implementation</a></p>
+<ol>
+<li>Keep all three 3,072-wide residual streams, normalizations, router, shared path, GDP and sparse attention state with their owner. The routed shortcut reads the normalized pre-mixer state. Start independent work early and join before the block commits. Benchmark actual overlap with the mixer.</li>
+<li>Preserve top-10 of 512 routed experts, selection bias, normalized sigmoid weighting, scale 3.16 and the shared expert. Keep the projection into width 768 and the final latent normalization and projection in the spine. Do not rotate routes to save bandwidth. <a href="https://github.com/mistral/Mistral5-NemoChonk-Preview/blob/16916ca8d880553d3fa46e40715654c1b6d2f2c3/vllm/models/mistral/mistral_large5/nvidia/moe.py">Reference routing</a></li>
+<li>Each routed expert expands <strong>768 → 4,096</strong>, applies the reference tanh-clamped squared ReLU with clamp scale 16 and contracts <strong>4,096 → 768</strong>. Preserve the reference cast and accumulation order. There is no separate SwiGLU gate projection here. The proposed protected path still has two dependent linear calls if the nonlinearity runs at the spine.</li>
+<li>Keep MTP local to the trusted engine when measuring the bank. It contains its own MoE work. Charge its state, communication if remote and full draft cost. On rejection restore GDP recurrence and convolution history, sparse KV, index entries, position, draft and sampler state together. Compare resumed generation to a fresh run over the same committed prefix. <a href="https://github.com/mistral/Mistral5-NemoChonk-Preview/blob/16916ca8d880553d3fa46e40715654c1b6d2f2c3/vllm/models/mistral/mistral_large5/nvidia/mtp.py">MTP implementation</a></li>
+<li>MXFP4 has block scales and floating-point semantics. Reinterpreting packed nibbles as signed INT4 changes the model. Implement a portable decode/reference operator first. Only claim deterministic encrypted operation for a separately reviewed compatible profile. Evaluate any conversion against native Nano on rare routes and end-to-end tasks.</li>
+</ol>
+<p><strong>Two mixed execution designs.</strong> On one authorized machine, let one vendor run the spine and some experts while the other runs complete routed experts. Across hosts, use one contiguous cut after a complete block. Test a cross-host expert variant only on a measured fast network. Sending the full hidden activation to an ordinary volunteer would disclose sensitive derivatives. Both mixed-machine designs require both participating devices to be authorized.</p>
+<h2 id="c-what-must-fit">C · What must fit</h2>
+<p>An inspection of tensor payload offsets in the <a href="https://huggingface.co/mistralai/NemoChonk-Nano-95B-A7B-Preview/tree/001e8a39c5a0559a4da5683056bcc5547f0a2a18">four published safetensors shards</a> gives the following inventory. These are tensor bytes, excluding headers, allocator overhead, kernels and backend repacking. Reproduce against a provisioned local directory with <a href="tools/weight-inventory.mjs">weight-inventory.mjs</a>. Verify artifact provenance independently.</p>
+<div class="scroll"><table>
+<thead>
+<tr>
+<th>Group</th>
+<th style="text-align: right;">Bytes</th>
+<th style="text-align: right;">GiB</th>
+<th>Placement</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>Routed trunk experts</td>
+<td style="text-align: right;">47,915,728,896</td>
+<td style="text-align: right;">44.625</td>
+<td>14,336 individually addressable layer-experts</td>
+</tr>
+<tr>
+<td>Other text weights</td>
+<td style="text-align: right;">10,150,420,926</td>
+<td style="text-align: right;">9.453</td>
+<td>Include shared experts, routers, dense blocks, embeddings and output head</td>
+</tr>
+<tr>
+<td>MTP</td>
+<td style="text-align: right;">1,878,470,656</td>
+<td style="text-align: right;">1.749</td>
+<td>Prefer co-location with its required inputs and shared weights</td>
+</tr>
+<tr>
+<td>Vision and bridge</td>
+<td style="text-align: right;">3,339,231,232</td>
+<td style="text-align: right;">3.110</td>
+<td>Omit only for a validated text-only loader</td>
+</tr>
+<tr>
+<td>All tensor payloads</td>
+<td style="text-align: right;">63,283,851,710</td>
+<td style="text-align: right;">58.938</td>
+<td>Full artifact</td>
+</tr>
+</tbody>
+</table></div>
+<p>The thick spine with MTP needs about <strong>11.20 GiB for weights alone</strong> if it can omit routed trunk and vision tensors without extra copies. On a 16 GB decimal memory limit (14.90 GiB), only about 3.70 GiB remains for the OS, caches, staging, workspace and any precomputation. Do not assume the historical 23 GB hint applies to Nano. Measure a Nano-specific provider's full memory and I/O. Two 24 GiB cards cannot hold even the native text trunk in VRAM alone. Start with sufficient memory or explicitly model host offload.</p>
+<ul>
+<li><strong>Expert storage.</strong> Each expert has two 768 × 4,096 matrices. Four-bit values plus one scale byte per 32 values give 3.1875 MiB per routed expert. Sixteen occupy only 51 MiB. One full routed set needs 896 workers at that limit, three replicas need 2,688. With 100 hosts, one copy instead averages 143.36 experts or about 457 MiB per host before runtime overhead. <a href="https://github.com/mistral/Mistral5-NemoChonk-Preview/blob/16916ca8d880553d3fa46e40715654c1b6d2f2c3/vllm/models/mistral/mistral_large5/nvidia/mxfp4_routed_experts.py">Packed layout</a></li>
+<li><strong>State.</strong> Under the cited FP8 reference layout, a 528-byte K/V row and a 132-byte index row at eight sites imply 5,280 bytes per position, 41.25 MiB at 8K, 165 MiB at 32K or 5.156 GiB at 1,048,576. A single FP32 GDP state copy across 32 × 24 × 64 × 128 elements adds 24 MiB. One BF16 convolution history with 32 × 16,896 × 3 values adds 3.094 MiB before speculation. Verify actual block padding, index sharing, checkpoints, MTP, allocator and per-backend layout. <a href="https://github.com/mistral/Mistral5-NemoChonk-Preview/blob/16916ca8d880553d3fa46e40715654c1b6d2f2c3/vllm/models/mistral/mistral_large5/nvidia/sparse_mqa_fp8_cache.py">FP8 cache</a> · <a href="https://github.com/mistral/Mistral5-NemoChonk-Preview/blob/16916ca8d880553d3fa46e40715654c1b6d2f2c3/vllm/models/mistral/mistral_large5/nvidia/indexer.py">Indexer</a> · <a href="https://github.com/mistral/Mistral5-NemoChonk-Preview/blob/16916ca8d880553d3fa46e40715654c1b6d2f2c3/vllm/models/mistral/mistral_large5/nvidia/gdp.py">GDP state</a></li>
+<li><strong>Local offload.</strong> A completely cold ordinary decode row selects 280 routed experts, up to 892.5 MiB of packed expert reads. At 7 GiB/s effective throughput that is 124.5 ms before compute with no hits. Replay real 10-way read groups across 28 stages and measure queue depth, layout, prefetch, PCIe and CPU execution. Nano's smaller experts make this a much stronger competitor than Mixtral's cold-weight estimate.</li>
+</ul>
+<h2 id="d-what-crosses-the-link">D · What crosses the link</h2>
+<div class="scroll"><table>
+<thead>
+<tr>
+<th>Candidate boundary</th>
+<th style="text-align: right;">One ordinary row, no framing</th>
+<th>Interpretation</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>Regional whole replica</td>
+<td style="text-align: right;">Request and response stream only</td>
+<td>No token-by-token round trip required</td>
+</tr>
+<tr>
+<td>One block cut carrying three live streams</td>
+<td style="text-align: right;">36 KiB FP32 or 18 KiB BF16</td>
+<td>Preserve reference precision first. Add positions, masks, token feedback and any extra live tensors. At 512 input rows this is 18 or 9 MiB forward.</td>
+</tr>
+<tr>
+<td>Complete routed experts at distinct destinations</td>
+<td style="text-align: right;">840 KiB BF16</td>
+<td>28 × 10 × 2 directions × 768 elements × 2 bytes. One dispatch/return per routed site, no deduplication.</td>
+</tr>
+<tr>
+<td>Split projection bank, <strong>plain shape proxy only</strong></td>
+<td style="text-align: right;">5.195 MiB BF16</td>
+<td>28 × 10 × 2 × (768 + 4,096) × 2 bytes. The expanded vector crosses twice. Measure encrypted representation independently.</td>
+</tr>
+<tr>
+<td>Route hiding via all-expert execution</td>
+<td style="text-align: right;">51.2× nominal routed calls</td>
+<td>512/10 per position. Wire bytes and timing require their own experiment.</td>
+</tr>
+</tbody>
+</table></div>
+<p>For the proposed split with all routed sites remote and MTP fully local, 56 serial round trips per verification sweep remain even with shortcut overlap. One required request per expert per stage implies 560 calls per ordinary row before grouping. Independent 99.9% call success gives approximately 57.1% first-pass success, so co-location and retry cost matter.</p>
+<div class="scroll"><table>
+<thead>
+<tr>
+<th style="text-align: right;">RTT</th>
+<th style="text-align: right;">Propagation floor</th>
+<th style="text-align: right;">Ordinary ceiling</th>
+<th style="text-align: right;">K=3 ceiling, a=0.8</th>
+<th style="text-align: right;">Remaining at 5 tokens/s</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td style="text-align: right;">0.5 ms</td>
+<td style="text-align: right;">28 ms</td>
+<td style="text-align: right;">35.71</td>
+<td style="text-align: right;">105.43</td>
+<td style="text-align: right;">562.4 ms</td>
+</tr>
+<tr>
+<td style="text-align: right;">2 ms</td>
+<td style="text-align: right;">112 ms</td>
+<td style="text-align: right;">8.93</td>
+<td style="text-align: right;">26.36</td>
+<td style="text-align: right;">478.4 ms</td>
+</tr>
+<tr>
+<td style="text-align: right;">5 ms</td>
+<td style="text-align: right;">280 ms</td>
+<td style="text-align: right;">3.57</td>
+<td style="text-align: right;">10.54</td>
+<td style="text-align: right;">310.4 ms</td>
+</tr>
+<tr>
+<td style="text-align: right;">12 ms</td>
+<td style="text-align: right;">672 ms</td>
+<td style="text-align: right;">1.49</td>
+<td style="text-align: right;">4.39</td>
+<td style="text-align: right;">−81.6 ms</td>
+</tr>
+<tr>
+<td style="text-align: right;">30 ms</td>
+<td style="text-align: right;">1,680 ms</td>
+<td style="text-align: right;">0.60</td>
+<td style="text-align: right;">1.76</td>
+<td style="text-align: right;">−1,089.6 ms</td>
+</tr>
+<tr>
+<td style="text-align: right;">60 ms</td>
+<td style="text-align: right;">3,360 ms</td>
+<td style="text-align: right;">0.30</td>
+<td style="text-align: right;">0.88</td>
+<td style="text-align: right;">−2,769.6 ms</td>
+</tr>
+</tbody>
+</table></div>
+<p>The analytical K=3 chain with 80% independent conditional acceptance commits 2.952 tokens on average, including a bonus or correction. Neither the acceptance nor the speed is measured. The 5-token/s budget needs <strong>under 10.54 ms RTT</strong> before any other cost. A 500 ms burst-gap target needs under 8.93 ms even with perfect acceptance. Full coverage, slow uploads, unfilled slots and remote drafting make this harder. <a href="tools/nano.mjs">Planning code</a> · <a href="#part3">General equations</a></p>
+<p>As an economic comparison, Mistral's <a href="https://mistral.ai/news/mistral-5/">preview launch prices</a> imply $0.00009216 for 512 uncached input and 128 billable output tokens, excluding extras. Use updated actual pricing and billed reasoning in procurement. A self-hosted fixed cost of $1.50/hour would require about 4.52 such completions/s to match that price before any traffic, failures or operating costs. A hosted API has a different trust boundary. The case for Moenet may be local control, access or resilience even if it cannot win on price.</p>
+<h2 id="e-hardware-agnostic-implementation">E · Hardware-agnostic implementation</h2>
+<p><strong>Current evidence.</strong> Mistral's <a href="https://github.com/mistral/Mistral5-NemoChonk-Preview#known-limitations">reference engine</a> documents Hopper and Blackwell with tensor parallelism. Native expert parallelism is unvalidated there. <a href="https://github.com/vllm-project/vllm/pull/75326">Upstream NVIDIA support</a> merged. The inspected <a href="https://github.com/vllm-project/vllm/pull/75856">MI300X</a> and <a href="https://github.com/vllm-project/vllm/pull/75400">MI355X</a> ROCm changes were open at review. The latter rejects pipeline parallelism. Treat these as test candidates. A common runtime name does not imply a mixed collective works.</p>
+<p><a href="https://github.com/mw00/project-maya/releases/tag/v1.2.34">Project Maya v1.2.34</a> and <a href="https://github.com/mw00/project-maya/pull/1868">its implementation report</a> describe a Linux CUDA/HIP two-process expert helper in both directions using shared memory. This is a useful same-machine comparator with different quantization and host memory. It provides no WAN or native-profile parity evidence. Evaluate <a href="https://github.com/ggml-org/llama.cpp/pull/35028">llama.cpp Nano support</a> and <a href="https://github.com/ggml-org/llama.cpp/pull/35052">MTP</a> as local controls, checking feature coverage. Review engine and weight terms separately.</p>
+<p><strong>Default backend contract</strong></p>
+<ol>
+<li>Start a vendor-neutral coordinator. Enumerate isolated HIP and CUDA processes and a CPU oracle. Probe device architecture, driver, supported operations, dtypes, native or emulated MXFP4/FP8, memory, available bandwidth, latency, maximum rows, context, MTP rollback and confidentiality evidence. Never require a CUDA installation on AMD-only hosts. Enable both GPU families without feature flags.</li>
+<li>Expose a versioned adapter interface for probe, load and verify shard, reserve, run block range, run grouped experts, snapshot, restore, cancel, release and health. Each runtime owns local packing, streams and allocator. Use portable unpacking and a high-precision accumulator reference to validate both implementations. Enable optimized kernels only after parity tests.</li>
+<li>Keep tensor-parallel collective groups homogeneous and local. Connect AMD and NVIDIA processes using bounded host buffers and synchronized completion events on one host, or authenticated point-to-point framing on a private LAN. Never require CUDA pointers, vendor IPC handles, peer-to-peer DMA, shared driver ABI or a mixed NCCL/RCCL communicator across this boundary. Avoid shared host memory outside an authorized trust domain.</li>
+<li>Encode a mixed stage handoff in canonical little-endian, contiguous [rows, 3072, 3] residual order with dtype, row positions, mask descriptor, last completed block, profile, epoch and sequence metadata. Validate all live tensors against an unsplit trace. Keep recurrent and KV data stage-local. Send sampled token IDs back to the first stage. Begin with native precision and K=0. For K=3, account for any duplicated embedding/head, draft feedback and rollback protocol.</li>
+<li>For co-resident mixed expert execution, send [rows, 768] latent inputs with assignment indices, preserve router decisions at the spine and return one contribution per assignment in canonical order. Partition actual selected experts across devices. A grouped dispatch may reuse an input locally. Float profiles use agreed tolerances, exact integer profiles require byte equality. A heterogeneous step should never recompute a route differently on the helper.</li>
+<li>Rank all compatible devices by measured service cost, capacity, queue and path. Use both by default when a split is required and the combination qualifies. Do not force a second hop when a whole replica best meets policy. In mandatory mixed tests refuse to pass on silent single-vendor or CPU fallback. In service return a declared replan or an explicit unavailable status.</li>
+</ol>
+<h2 id="f-release-matrix">F · Release matrix</h2>
+<div class="scroll"><table>
+<thead>
+<tr>
+<th>Run</th>
+<th>Configuration</th>
+<th>Required evidence</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>N, A</td>
+<td>Native NVIDIA and native AMD separately on sufficient memory</td>
+<td>Same approved checkpoint, pinned template and prompts, real kernels, backend-specific cache use and numerical deltas. Record a gap if native support is missing.</td>
+</tr>
+<tr>
+<td>AN, NA</td>
+<td>One complete-block cut AMD → NVIDIA and reversed</td>
+<td>Count work from both devices on one request and step. Record actual device times, consumed tensors and cross-link bytes. Compare each cut with unsplit logits and task quality.</td>
+</tr>
+<tr>
+<td>E-AN, E-NA</td>
+<td>One trusted host, each vendor leads in turn, both execute selected experts in a common block</td>
+<td>Verify identical assignments, gathered contributions and absence of silent CPU fallback. Compare with local host offload.</td>
+</tr>
+<tr>
+<td>Failure and privacy</td>
+<td>Stop either backend, reject wrong revision, exhaust memory, interrupt draft verification, expire evidence</td>
+<td>Correct cancellation, restoration, no duplicate output, no policy downgrade. An unverified device cannot enter a confidential route.</td>
+</tr>
+<tr>
+<td>Cross-host</td>
+<td>Same matrix on isolated 10/25 GbE, then shaped asymmetric links and actual authorized residential sites</td>
+<td>Verified useful throughput, p95 pauses, prefill, resource and privacy budgets by direction. Do not expose development RPCs on the public internet.</td>
+</tr>
+</tbody>
+</table></div>
+<p>Require both vendors in the same CI release cycle. Include at least one datacenter and one consumer pair over time. Linux first is a planning choice based on demonstrated mixed runtime support. Add Windows, Vulkan and Metal through the same capability and qualification contract. Hardware agnosticism means portable semantics and scheduling across qualified devices. It cannot guarantee that every GPU fits every workload or that ordinary AMD or NVIDIA cards satisfy confidential execution.</p>
+<p><a href="tools/nano-profile.json">Experiment settings</a> · <a href="tools/nano.mjs">Trace bookkeeping check</a> · <a href="#part6">Release plan</a></p>
+</article><article id="part2"><aside>02 &nbsp; / &nbsp; Evidence</aside><h1 id="evidence-and-claim-audit">1 · Evidence and claim audit</h1>
+<p><a href="#part0">Decision record</a> / Research snapshot, 27 December 2026</p>
+<p>The central question is whether a volunteer's compute saves more time, memory or money than the user spends on communication, verification and lost locality. We distinguish published results, preprints, historical results from a withdrawn paper, analytical bounds and new design choices. The numbers below come from the cited studies. They are not directly comparable benchmarks.</p>
+<p><strong>Model-specific priority.</strong> Use <a href="#part1">Mistral 5 Nano and the mixed AMD/NVIDIA procedure</a> for decisions. Establish its released MXFP4 experts and MXFP8 trunk as the unmodified reference. The generic compression comparisons below are controlled alternatives for compatible checkpoints. Neither the older Mixtral result nor a Qwen KV formula predicts Nano performance.</p>
+<h2 id="the-proposed-systems-evidence-chain">1.1 The proposed system's evidence chain</h2>
+<p><strong>CipherGenome.</strong> The current <a href="https://arxiv.org/abs/2609.35883">arXiv record</a> lists a 1 October withdrawal pending institutional intellectual property review. This status says nothing conclusive about technical validity. I could not verify the proposed peer-review claim or a specific reviewer's quoted WAN finding. The <a href="https://arxiv.org/html/2609.35883v1">historical manuscript</a> itself identifies token generation and malicious-server integrity as future work. Its domain, workload, hardware and trust assumptions all differ from consumer text chat. Treat it as a lead for independent reproduction.</p>
+<div class="scroll"><table>
+<thead>
+<tr>
+<th>Historical measurement</th>
+<th>What it establishes</th>
+<th>Why it matters</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>§4.2, Appendix C, Table 8</td>
+<td>Two 80 GB H100s in <strong>one</strong> host over TCP. One client GPU, four server containers sharing the second. Batch one, medians over 12 windows per arm, 1,024 tokens per window. Plain expert parallelism 1.33 s, compact 24.28 s, hint 6.85 s, hint plus layermax 8.23 s.</td>
+<td>The workload consumed already-known inputs. Dividing 1,024 by 6.85 gives a scoring rate, never a generation rate. No residential network, modest laptop or volunteer churn in the measurement.</td>
+</tr>
+<tr>
+<td>Appendix H, Table 8</td>
+<td>Online traffic 31.32, 8.94 and 12.09 MB/token for compact, hint and padded hint. A reusable 23 GB hint is additional.</td>
+<td>Record one-time bytes, storage, working set, refresh and amortization horizon. The full hint alone exceeds 16 GB. A deterministic seed for public randomness does not eliminate all derived data.</td>
+</tr>
+<tr>
+<td>§4.3, Table 9</td>
+<td>From 31.34 MB/token compact to 4.59 hint INT4 involves multiple changes. Within the table 8.92 → 4.59 in hint mode is about 1.94×. The row labeled 6.85 MB/token is a separate batched compact configuration.</td>
+<td>Do not multiply gains or combine timings and sizes from distinct rows. Online traffic is a total. Directional bytes must be measured. Do not transplant the best row onto the proposed fixed profile.</td>
+</tr>
+<tr>
+<td>§§4.4–4.5</td>
+<td>A 16-class count-only result changes from 54.9% to 8.9% at 1.38× compact slots. A finer granularity gave 25.0%. Quantized fidelity was evaluated against corresponding quantized plaintext.</td>
+<td>Neither a chat privacy guarantee nor a bound on loss from the original unquantized model. Test the two losses separately.</td>
+</tr>
+<tr>
+<td>§§3.1, 5</td>
+<td>Public weights, trusted client, passive colluding servers and orchestrator, declared metadata leakage.</td>
+<td>No basis for guaranteeing secrecy of the full request under observable routing or correctness against active workers. The proposed bank changes the threat model.</td>
+</tr>
+</tbody>
+</table></div>
+<p><strong>MoEcho.</strong> The 116-condition example is real. Direct expert-load observations for DeepSeek-V2-Lite achieved 99.9% top-1 on short templated inputs and 56.5% on short unstructured ones, with 0.86% random guess. This is a controlled classification task. It cannot predict what a single partial worker learns from arbitrary prose. <a href="https://arxiv.org/pdf/2508.15036#page=10">MoEcho, Table 3</a> · <a href="https://doi.org/10.1145/3719027.3765174">ACM publication</a></p>
+<p>Two independent preprints strengthen the case for minimizing metadata. Full routing traces on one 32-token evaluation supported 91.2% top-1 token recovery. In a separate OLMoE decode experiment, the sensitive-content score was 80% without decoys, 81% with 2.5× calls and 50% with full coverage for the evaluated observer. The work needed for full coverage scales as experts divided by selected experts when counted per position. The latency, bytes and residual timing leakage depend on implementation. <a href="https://arxiv.org/abs/2602.04105">Expert selections and text</a> · <a href="https://arxiv.org/html/2612.10721v1">The Price of Hiding the Route, Table X</a></p>
+<p><strong>ODSI.</strong> The <a href="https://datatracker.ietf.org/doc/draft-wang-cats-odsi/">IETF datatracker</a> describes an individual Internet-Draft. <a href="https://datatracker.ietf.org/doc/html/draft-wang-cats-odsi-01">Revision 01</a> presents a useful separation between artifact custody, execution, verification and settlement. It does not specify an interoperable Moenet wire protocol or provide IETF endorsement. Adopt the separation. Version and test our own contracts.</p>
+<h2 id="what-the-internet-can-distribute">1.2 What the internet can distribute</h2>
+<div class="scroll"><table>
+<thead>
+<tr>
+<th>Evidence</th>
+<th>Result and transfer limit</th>
+<th>Design consequence</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><a href="https://arxiv.org/pdf/2312.08361#page=9">Petals, NeurIPS 2023, Tables 2–3</a></td>
+<td>Contiguous block pipelines on real heterogeneous hosts. The 14-server BLOOM-176B experiment reported 0.83 steps/s at 128 tokens. Comparisons were against then-current offload.</td>
+<td>Pool memory when access is the product. Keep stage-local cache and minimize traversals. Retest modern local engines.</td>
+</tr>
+<tr>
+<td><a href="https://arxiv.org/abs/2509.26182">Parallax</a></td>
+<td>Two timescales for heterogeneous volunteer placement and request-time pipeline selection.</td>
+<td>Rebalance resident replicas slowly. Select a reserved chain at admission.</td>
+</tr>
+<tr>
+<td><a href="https://arxiv.org/html/2604.21072v1">BloomBee §§8.5–8.6</a></td>
+<td>In one batched LLaMA-30B experiment, lossless compression reduced payload per hop from 416.4 to 312.6 KB. At 250 Mbps, pruned speculation gave 75 vs 95 aggregate tokens/s for the baseline.</td>
+<td>Run phase-specific ablations. Microbatching can improve service throughput while delaying one user.</td>
+</tr>
+<tr>
+<td><a href="https://arxiv.org/abs/2508.12851">DanceMoE</a> and <a href="https://docs.vllm.ai/en/stable/serving/expert_parallel_deployment/">vLLM expert load balancing</a></td>
+<td>Activation-aware placement and redundant experts help with skew. These approaches presume managed groups or coordinated ranks.</td>
+<td>Optimize co-location and hot replicas inside the pool. Avoid moving weights on a decode miss.</td>
+</tr>
+<tr>
+<td><a href="https://github.com/deepseek-ai/DeepEP">DeepEP</a> and <a href="https://arxiv.org/pdf/2611.22215#page=48">EchoMoE, Table 34</a></td>
+<td>Optimized dispatch/combine and lower precision are real. EchoMoE reports 58% lower inter-node traffic after retrofitting the model, within 3.8 points on average across 18 benchmarks. Its slow Ethernet test still used roughly 23 Gb/s per node.</td>
+<td>Use existing kernels on validated fabrics. A learned compressed representation changes the model version and still has synchronous dependencies.</td>
+</tr>
+<tr>
+<td><a href="https://arxiv.org/abs/2605.06206">Federation of Experts</a></td>
+<td>Changes the block architecture to localize expert collectives. Residual synchronization remains.</td>
+<td>Worth investigating for a future trained model. No assumption of compatibility with current checkpoints.</td>
+</tr>
+<tr>
+<td><a href="https://arxiv.org/abs/2610.22172">EdgeFlow</a></td>
+<td>Evaluates combining KV migration with recomputation under bandwidth constraints.</td>
+<td>Begin with client replay. Evaluate migration only within an equivalent approved boundary when copies plus transfer beat replay.</td>
+</tr>
+</tbody>
+</table></div>
+<p>Internet-parallel tasks should be independent wherever possible. A batch of public prompts can be split across replicas without sharing activations. A single prompt can use parallel independent samples only if the application values those samples and budgets aggregation. A single causal stream cannot advance its next ordinary token before the current token is known. Splitting one user's private document across strangers still discloses each assigned portion.</p>
+<h2 id="compression-portfolio">1.3 Compression portfolio</h2>
+<div class="scroll"><table>
+<thead>
+<tr>
+<th>Object</th>
+<th>First comparison</th>
+<th>Research follow-up</th>
+<th>Gate</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>Weights at rest and on device</td>
+<td>Signed BF16 reference, per-engine Q8, tested Q4. Measure file size, resident bytes, conversion and kernel availability.</td>
+<td><a href="https://proceedings.mlr.press/v267/chen25aa.html">MoEQuant, ICML 2025</a> balances expert calibration. <a href="https://proceedings.mlr.press/v306/deng26t.html">GEMQ, ICML 2026</a> allocates mixed precision and adapts routing. <a href="https://arxiv.org/pdf/2401.06118#page=8">AQLM Table 3</a> shows a cost to extreme compression on Mixtral.</td>
+<td>Preserve rare-expert and task quality. Distinct artifacts and evaluation for any changed routing. A local GGUF layout may have scales incompatible with an encrypted worker.</td>
+</tr>
+<tr>
+<td>In-memory KV</td>
+<td>Keep caches where attention executes. Compare BF16 and supported 8-bit KV at long context, including scales and residual windows.</td>
+<td><a href="https://proceedings.mlr.press/v235/liu24bz.html">KIVI</a> uses asymmetric 2-bit keys and values and reported 2.6× less total peak memory on tested setups. <a href="https://arxiv.org/abs/2504.19874">TurboQuant</a> reports quality neutrality at 3.5 bits/channel on its evaluations.</td>
+<td>Require a measured concurrency or client-fit gain, long-context retrieval quality and actual decode speed.</td>
+</tr>
+<tr>
+<td>KV in transit</td>
+<td>Prefer no transfer. Compare same-domain, encrypted migration to re-prefill.</td>
+<td><a href="https://arxiv.org/abs/2310.07240">CacheGen</a> reports 3.5–4.3× smaller reusable context KV.</td>
+<td>No off-policy migration, shared customer prefixes or persistent public cache directory. Include encoding, recovery and cold setup.</td>
+</tr>
+<tr>
+<td>Plain activations inside one authorized pool</td>
+<td>BF16 raw → lossless byte-plane coding for long prefill → block INT8 with scales.</td>
+<td><a href="https://arxiv.org/abs/2608.04991">RAC</a> uses synchronized references across split boundaries. <a href="https://arxiv.org/abs/2611.22215">EchoMoE</a> learns residual coding.</td>
+<td>Charge both codecs, copies, synchronization, reset and fallback. Reference-dependent codecs add session state. Compression offers no secrecy.</td>
+</tr>
+<tr>
+<td>Ciphertext and precomputation</td>
+<td>Versioned provider serialization and packing. Measure exact bytes separately for requests, replies, hints and routing protection.</td>
+<td>Reproduce only reviewed complete profiles with independent conformance fixtures.</td>
+<td>No presumed entropy-coder savings on ciphertext. Avoid data-dependent lengths in a protected profile. A change to rounding, packing or secret handling needs renewed correctness and privacy review.</td>
+</tr>
+<tr>
+<td>Number of passes</td>
+<td>Start with no draft. Sweep chain lengths and only then evaluate small trees.</td>
+<td><a href="https://proceedings.mlr.press/v202/leviathan23a.html">Speculative decoding, ICML 2023</a>, <a href="https://arxiv.org/html/2401.15077v3">EAGLE Table 3</a> and <a href="https://arxiv.org/abs/2610.15417">SpecFit</a>. EAGLE reported average acceptance length 3.25 and 1.50× speedup for greedy MT-Bench Mixtral.</td>
+<td>Optimize verified output per wall second. Respect the target sampler. Price all draft rows, expert unions and rejected branches.</td>
+</tr>
+</tbody>
+</table></div>
+<p><strong>Local competition matters.</strong> <a href="https://arxiv.org/html/2312.17238v1">Fast MoE Offloading, Table 2</a> measured roughly 2.48–2.66 tokens/s on Mixtral with 2- or 3-bit experts and a 16 GB mobile GPU plus host memory. <a href="https://arxiv.org/abs/2402.07033">Fiddler</a> computes cold experts on CPU. <a href="https://arxiv.org/html/2609.18110v1">SSD-LLaMA</a> uses asynchronous storage on a 32 GB GPU with 16 GB host DRAM. <a href="https://arxiv.org/html/2611.20119v1">CECAR Table 3</a> illustrates the cost of changing expert selection on Qwen3-A3B. Its baseline used 8 experts at 2.8 tokens/s, while one alternative averaged 7.13 at 12.5 tokens/s with MBPP falling from 64.4 to 61.1. Compare exact and approximate alternatives separately. A smaller local model meeting task quality is also a real competitor.</p>
+<h2 id="private-inference-alternatives">1.4 Private inference alternatives</h2>
+<div class="scroll"><table>
+<thead>
+<tr>
+<th>Approach</th>
+<th>Evidence</th>
+<th>Interpretation</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>Local or named operator</td>
+<td><a href="https://arxiv.org/abs/2605.23158">Split inference privacy study</a> reports disclosure from intermediate states despite perturbation or sparsification.</td>
+<td>Local execution with offline weights is the clearest content boundary. A private link to a named operator requires trusting the operator.</td>
+</tr>
+<tr>
+<td>CPU and GPU confidential serving</td>
+<td>A <a href="https://arxiv.org/html/2607.19353v1">single-H100 study, Table 2</a> reports 50.20 → 43.85 per-request tokens/s for Qwen3-30B-A3B at 5 requests/s. <a href="https://docs.nvidia.com/reference-architectures/deploying-proprietary-models-confidential-compute-self-hosted-vms/attestation-and-key-release-flow">NVIDIA attestation flow</a> describes combined evidence.</td>
+<td>Most promising remote interactive lane if the user accepts the hardware, verifier and measured software. Test exact deployment and residual observables.</td>
+</tr>
+<tr>
+<td>Oblivious routing in trusted hardware</td>
+<td><a href="https://arxiv.org/abs/2612.25731">O-MoE</a> reports 0.22–0.75 s per decode forward on 80–400B models using protected CPU memory and a confidential H100.</td>
+<td>Potential stronger local access-pattern protection. No WAN or universal side-channel claim.</td>
+</tr>
+<tr>
+<td>Trusted CPU with untrusted accelerator</td>
+<td><a href="https://arxiv.org/html/2606.17421v1">Bifrost, Table 5</a> measures a single TDX/H20 host. Bifrost+ reported 3.880 s/token on GPT-2 124M and 22.250 on Qwen3 0.6B for 64-token prompts. Large-model gains include projections.</td>
+<td>Useful precedent for the trust split. Cannot price CipherSwarm's different protocol or prove a sub-two-second mobile experience.</td>
+</tr>
+<tr>
+<td>Two-party private MoE</td>
+<td><a href="https://arxiv.org/html/2511.01197v3">CryptoMoE, NeurIPS 2025, §§5.1–5.3</a> reports amortized latency of 2.81 min/token for OLMoE and 4.81 for DeepSeekMoE in one batch-16 configuration. The 400 Mbps, 40 ms WAN setting was simulated on one machine.</td>
+<td>Different participation, routing and trust model. Evaluate asynchronous narrow workloads.</td>
+</tr>
+<tr>
+<td>Fully homomorphic dense serving</td>
+<td><a href="https://arxiv.org/html/2512.11269v2">Cerium v2, Table 1 and §6.5.4</a> reports a 7.5 ms bootstrap on eight B200s, 5,890 bootstraps in a 128-token Llama3-8B prefill and 43 s TTFT. The 112 TB → 982 GB reduction is encoded plaintext weight storage. <a href="https://arxiv.org/pdf/2611.04488#page=1">Perseus Table 1</a> reports 7.8 s per encrypted Llama-3-8B decode token in another setup.</td>
+<td>Strong research progress, different units of work. No basis for assigning these numbers to MoE projection RPCs or residential GPUs.</td>
+</tr>
+</tbody>
+</table></div>
+<p><strong>Practical conclusion.</strong> First remove unnecessary remote dependencies, then reduce how often the remaining ones occur, then compress the data that must cross them. Compare end-to-end results against both a local device and a regional provider under the same declared privacy and quality constraints.</p>
+<p><a href="#part3">Next · Feasibility</a></p>
+</article><article id="part3"><aside>03 &nbsp; / &nbsp; Feasibility</aside><h1 id="feasibility-and-economics">2 · Feasibility and economics</h1>
+<p><a href="#part0">Decision record</a> / <a href="#part2">Evidence</a></p>
+<p>All calculations here are analytical scenarios. MB and GB are decimal, MiB and GiB are binary. Mbps is megabits per second of <strong>usable</strong> throughput. Use actual path measurements, including the slower worker upload. A workload that passes a lower bound may still miss the service target. Failure of a necessary bound is enough to reject the configuration.</p>
+<h2 id="count-synchronizations-first">2.1 Count synchronizations first</h2>
+<p>A token cannot enter the next block until its residual has been updated with every required expert contribution. On <a href="#part1">Mistral 5 Nano</a> the spine can start the routed path from the pre-mixer shortcut. The proposed split sends a latent input for expansion, receives the expanded vector, applies clamped squared ReLU locally, then sends the result for contraction and receives the latent contribution. On a SwiGLU control, gate and up are paired in the first round instead. Count <strong>two dependent round trips per remote layer</strong> for a single routed path. Different experts in a layer can run concurrently. Top-k therefore increases fan-out and tail latency without necessarily multiplying the number of serial rounds.</p>
+<div class="scroll"><table>
+<thead>
+<tr>
+<th>Boundary</th>
+<th>Critical-path network work for one ordinary decode step</th>
+<th>State and exposure</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>Whole remote replica</td>
+<td>Prompt admission, then continuous result stream. No application response from the user needed for each token.</td>
+<td>Replica owns KV, routing, logits and sampler. Its trust boundary must be authorized.</td>
+</tr>
+<tr>
+<td>Two contiguous stages</td>
+<td>One activation crosses the cut. Last stage samples and feeds token ID back to first. Roughly one inter-stage RTT per step on symmetric paths.</td>
+<td>Each stage retains KV for its own blocks. Both see sensitive values. A client-mediated star can cost more.</td>
+</tr>
+<tr>
+<td>Whole FFN experts, trusted</td>
+<td>Typically one dispatch/return barrier per layer with a remote selection.</td>
+<td>Worker sees hidden state and route. Only within one approved pool.</td>
+</tr>
+<tr>
+<td>Split linear projections, encrypted</td>
+<td>Two barriers per remote layer for the proposed dependency graph. Layer time follows the slowest required path, including retries.</td>
+<td>Client retains attention, gate logic, nonlinearity, cache and keys. Workers observe transport and job metadata.</td>
+</tr>
+</tbody>
+</table></div>
+<p>For uniform RTT r and L remote layers, the bank's floor is 2Lr. At 30 ms, 24, 32, 48 and 60 layers consume <strong>1.44, 1.92, 2.88 and 3.60 seconds</strong> respectively. Real traces should sum per-layer completion on the dependency graph, including overlap of independent experts. A regional gateway substitutes its worker path for the residential path. Moving only the relay changes neither the computation boundary nor the number of dependencies.</p>
+<h2 id="speculation-is-a-measured-optimization">2.2 Speculation is a measured optimization</h2>
+<p>For a chain of K proposals with independent constant conditional acceptance a and one bonus or correction token, expected committed output C is the sum of a^i for i from 0 through K. More generally, sum the probabilities of accepting each prefix, including the empty prefix. Stop at EOS. Measure total committed output divided by total time over many cycles. <a href="https://proceedings.mlr.press/v202/leviathan23a.html">Speculative decoding, Eq. 1</a></p>
+<p><strong>Base experiment · 28 Nano routed blocks, two rounds, a = 0.8.</strong> With native three-token drafts under the chain assumption C=2.952. At 12 ms the 672 ms propagation cost already exceeds the 590.4 ms budget for five tokens/s. At 2 ms the remaining budget is 478.4 ms. These exclude any remote MTP operations. See the <a href="#part1">Nano budget</a> for payloads, shortcut overlap and memory.</p>
+<p><strong>Mixtral comparison · 32 remote layers, two rounds, a = 0.8.</strong> These ceilings assume no computation, queue, serialization, loss or rejected service requests. The right column is the entire remaining cycle budget for K=8 at 5 committed tokens/s.</p>
+<div class="scroll"><table>
+<thead>
+<tr>
+<th style="text-align: right;">RTT</th>
+<th style="text-align: right;">Propagation per cycle</th>
+<th style="text-align: right;">K=0 ceiling</th>
+<th style="text-align: right;">K=8 ceiling</th>
+<th style="text-align: right;">K=16 ceiling</th>
+<th style="text-align: right;">Time left at K=8</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td style="text-align: right;">0.5 ms</td>
+<td style="text-align: right;">32 ms</td>
+<td style="text-align: right;">31.25</td>
+<td style="text-align: right;">135.28</td>
+<td style="text-align: right;">152.73</td>
+<td style="text-align: right;">834 ms</td>
+</tr>
+<tr>
+<td style="text-align: right;">2 ms</td>
+<td style="text-align: right;">128 ms</td>
+<td style="text-align: right;">7.81</td>
+<td style="text-align: right;">33.82</td>
+<td style="text-align: right;">38.18</td>
+<td style="text-align: right;">738 ms</td>
+</tr>
+<tr>
+<td style="text-align: right;">12 ms</td>
+<td style="text-align: right;">768 ms</td>
+<td style="text-align: right;">1.30</td>
+<td style="text-align: right;">5.64</td>
+<td style="text-align: right;">6.36</td>
+<td style="text-align: right;">98 ms</td>
+</tr>
+<tr>
+<td style="text-align: right;">30 ms</td>
+<td style="text-align: right;">1,920 ms</td>
+<td style="text-align: right;">0.52</td>
+<td style="text-align: right;">2.25</td>
+<td style="text-align: right;">2.55</td>
+<td style="text-align: right;">−1,054 ms</td>
+</tr>
+<tr>
+<td style="text-align: right;">60 ms</td>
+<td style="text-align: right;">3,840 ms</td>
+<td style="text-align: right;">0.26</td>
+<td style="text-align: right;">1.13</td>
+<td style="text-align: right;">1.27</td>
+<td style="text-align: right;">−2,974 ms</td>
+</tr>
+</tbody>
+</table></div>
+<p>K=8 gives C=4.329. K=16 gives 4.887, only 12.9% more output under the assumption. At 12 ms and K=8 a 1 Gbps sender can transmit at most about 12.2 MB in 98 ms <strong>if all serialization is additional to propagation and there is no other cost</strong>. Do not substitute a prefill MB/token value to price this cycle.</p>
+<p>Three effects determine whether the optimization survives.</p>
+<ul>
+<li><strong>Batch fill.</strong> Steady-state verification may process the previous committed root plus K draft rows. With nine independently uniform top-2 rows over eight experts, expected distinct experts per layer are 8 × (1 − 0.75^9) = 7.40. A fixed block of 256 positions per contacted expert would use about 18 / (7.40 × 256) ≈ 0.95% of those slots if each routed row consumes one slot and there is no other packing. This is a toy packing model. Use the provider's actual block layout, padding and count of ciphertexts. Multiple users cannot automatically share a block across unrelated keys and policies.</li>
+<li><strong>User-visible pauses.</strong> Even perfect acceptance at 12 ms still delivers bursts separated by at least 768 ms on this path. A 500 ms maximum-gap target for typical cycles demands RTT below 7.81 ms before all other costs. Count time between verified chunks as well as per-token averages. Streaming guesses would change product semantics.</li>
+<li><strong>Expert locality.</strong> With independent probability h that an individual selection is local, expected remote layers in an ordinary step are L × (1 − h<sup>k), using k for experts chosen per token. At 99% hits, 48 layers and k=8 still imply 3.71 remote layers. Extending the independence assumption to nine rows gives 48 × (1 − 0.99</sup>72) = 24.72 remote layers per sweep. Real placement and sequences correlate. Measure the fraction of layers where <em>all</em> selected experts are local, conditional on phase and domain.</li>
+</ul>
+<p>With local reference speed S tokens/s, the proposed 2× target needs mean cycle time below C/(2S) seconds at equal quality. For S=2.5 and K=8 this leaves 866 ms total or just 13.53 ms uniform RTT with everything else free. To evaluate a full request, include prefill, first token, retries, verification and last-token delivery. The crossover is a surface over workload, hardware, privacy and network, not a universal fiber threshold.</p>
+<h2 id="directional-transfer-budgets">2.3 Directional transfer budgets</h2>
+<p>For one cycle let U and D be measured MB up and down, u and d effective Mbps, and R the dependency-chain propagation time in seconds. Independent lower bounds are R, 8U/u and 8D/d. Their maximum allows ideal overlap. R + 8U/u + 8D/d represents a no-overlap schedule before computation. Real dependency constraints, queuing, client work, congestion and the slowest worker can make either estimate optimistic. Include the slowest per-worker link, shared gateway bottleneck and relay legs in measured admission. Do not double count a measured RPC duration by adding serialization again.</p>
+<p><strong>Historical volume sensitivity only.</strong> Applying the withdrawn paper's 4.59 MB to its own 1,024-row workload yields 4,700.16 MB total. At 8.94 it is 9,154.56 MB. The direction split is unknown. The following is a what-if using the smaller total, excluding the 23 GB hint, RTT and compute. <a href="https://arxiv.org/html/2609.35883v1">Historical Tables 8–9</a></p>
+<div class="scroll"><table>
+<thead>
+<tr>
+<th>Uplink / downlink</th>
+<th style="text-align: right;">Assumed upload share</th>
+<th style="text-align: right;">Directional floor</th>
+<th style="text-align: right;">No-overlap transfer</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>50 / 500 Mbps</td>
+<td style="text-align: right;">25%</td>
+<td style="text-align: right;">188.0 s</td>
+<td style="text-align: right;">244.4 s</td>
+</tr>
+<tr>
+<td>50 / 500 Mbps</td>
+<td style="text-align: right;">50%</td>
+<td style="text-align: right;">376.0 s</td>
+<td style="text-align: right;">413.6 s</td>
+</tr>
+<tr>
+<td>50 / 500 Mbps</td>
+<td style="text-align: right;">75%</td>
+<td style="text-align: right;">564.0 s</td>
+<td style="text-align: right;">582.8 s</td>
+</tr>
+<tr>
+<td>1 / 1 Gbps</td>
+<td style="text-align: right;">50%</td>
+<td style="text-align: right;">18.8 s</td>
+<td style="text-align: right;">37.6 s</td>
+</tr>
+<tr>
+<td>10 / 10 Gbps</td>
+<td style="text-align: right;">50%</td>
+<td style="text-align: right;">1.88 s</td>
+<td style="text-align: right;">3.76 s</td>
+</tr>
+</tbody>
+</table></div>
+<p>Even with a perfect split, 1 Gbps symmetrical cannot move that volume in 2 s. At equal halves each direction would require 9.4 Gbps before overhead. The 23 GB initial download alone takes at least 184 s on 1 Gbps. Count its cached disk usage, random reads, RAM residency and replacement per model version. An input-dependent hint fetch can disclose the route.</p>
+<p><strong>Plaintext comparison.</strong> For hidden width H, bytes per element b, L layers and f distinct remote destinations each returning one vector, dispatch plus combine is 2LHbf bytes per token. Qwen3 with f=8 and BF16 gives 3 MiB/token or 6 GiB per 2,048-token prefill. A single block cut moves 4 KiB/token forward, 8 MiB for the same prompt, plus control and token feedback. This 768× difference comes from changing the boundary. Grouping destinations may save bytes if the group is allowed to combine. These counts exclude headers and cannot price the encrypted path.</p>
+<p>A 2,048-element INT8 vector with one 2-byte scale per 128 entries occupies 2,080 bytes. Relative to 4,096 bytes, a 100 Mbps link saves 161 microseconds per vector, or 16 microseconds at 1 Gbps. If the extra encode, copies, scale and decode cost exceed that benefit on the critical path, keep the raw vector. Benchmark prefill independently.</p>
+<h2 id="client-and-worker-capacity">2.4 Client and worker capacity</h2>
+<p><a href="#part1">Nano sizing</a> uses the hybrid architecture. The two controls below use different formulas. Use the model configuration and checkpoint digest for admission. Assumptions are dense SwiGLU experts with three matrices, BF16 KV, no sharing, one sequence, no speculative scratch or allocator overhead. <a href="https://huggingface.co/mistralai/Mixtral-8x7B-Instruct-v0.1/blob/main/config.json">Mixtral configuration</a> · <a href="https://huggingface.co/Qwen/Qwen3-30B-A3B/blob/main/config.json">Qwen3 configuration</a></p>
+<div class="scroll"><table>
+<thead>
+<tr>
+<th>Quantity</th>
+<th style="text-align: right;">Mixtral 8×7B Instruct v0.1</th>
+<th style="text-align: right;">Qwen3-30B-A3B</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>Layers × experts, top-k</td>
+<td style="text-align: right;">32 × 8, 2</td>
+<td style="text-align: right;">48 × 128, 8</td>
+</tr>
+<tr>
+<td>Hidden × expert intermediate</td>
+<td style="text-align: right;">4,096 × 14,336</td>
+<td style="text-align: right;">2,048 × 768</td>
+</tr>
+<tr>
+<td>Ideal INT4 expert, 3HI/2 bytes</td>
+<td style="text-align: right;">84 MiB</td>
+<td style="text-align: right;">2.25 MiB</td>
+</tr>
+<tr>
+<td>Ideal all routed INT4 weights</td>
+<td style="text-align: right;">21 GiB</td>
+<td style="text-align: right;">13.5 GiB</td>
+</tr>
+<tr>
+<td>Example Q4_K_M full artifact</td>
+<td style="text-align: right;"><a href="https://huggingface.co/TheBloke/Mixtral-8x7B-Instruct-v0.1-GGUF">26.44 GB</a></td>
+<td style="text-align: right;"><a href="https://huggingface.co/Qwen/Qwen3-30B-A3B-GGUF/tree/main">18.6 GB</a></td>
+</tr>
+<tr>
+<td>KV per token, 2 × layers × KV heads × head width × 2 B</td>
+<td style="text-align: right;">128 KiB</td>
+<td style="text-align: right;">96 KiB</td>
+</tr>
+<tr>
+<td>KV at 8,192 / 32,768 total positions</td>
+<td style="text-align: right;">1 / 4 GiB</td>
+<td style="text-align: right;">0.75 / 3 GiB</td>
+</tr>
+<tr>
+<td>Minimum hosts at 16 layer-experts each, one / three copies</td>
+<td style="text-align: right;">16 / 48</td>
+<td style="text-align: right;">384 / 1,152</td>
+</tr>
+</tbody>
+</table></div>
+<p>A 16-expert limit uses just 36 MiB of ideal Qwen INT4 weights or 1.31 GiB for Mixtral. Bundle by <strong>usable resident bytes and service rate</strong>, including scales, precomputed material, unpacked weights and scratch. A single Qwen expert takes 189 ms to fetch at 100 Mbps before RTT. Preload and warm all required weights before marking a route ready.</p>
+<p>For Mixtral the non-expert portion is approximately 1.61B parameters, about 3 GiB at BF16. Add 1 GiB KV at 8K, a 1–3B draft model (about 0.47–1.40 GiB ideal INT4 plus its own KV), system reserve, buffers, hints and runtime. Estimate host RAM, VRAM and unified memory separately. Test peak allocation during speculative rollback and failover. Reject a placement that relies on swapping. Do not copy a 4–10% spine assumption across architectures with shared experts or different attention.</p>
+<p>For local Mixtral one decode step can touch 64 experts. Ideal cold INT4 reads are 5.25 GiB × (1 − local byte hit rate) per step. At 50% hits and 7 GiB/s of effective storage that alone is 375 ms. A warm page cache, CPU execution, overlapping prefetch and approximate routing yield different crossovers. Benchmark actual reads and stalls, never just advertised sequential bandwidth.</p>
+<h2 id="aggregate-capacity-tails-and-economics">2.5 Aggregate capacity, tails and economics</h2>
+<p>For each metro, model and policy, estimate completed work per second as the minimum of demand, coordinator capacity, spine throughput, regional ingress and egress divided by bytes per work unit, and <strong>each expert's</strong> available service rate divided by expected calls to that expert per unit. Use work units such as committed tokens at a fixed input/output mix. Charge rejections, padding, retries and checks to that mix. If a hot expert serves 1,000 calls/s and receives 0.4 calls/output token, it caps the pool at 2,500 output tokens/s even with spare capacity everywhere else.</p>
+<div class="scroll"><table>
+<thead>
+<tr>
+<th>Scale</th>
+<th>What to build</th>
+<th>Evidence required to expand</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>100 peers</td>
+<td>One directory, one metro with complete backbone coverage, public batch queue, warm admission and coordinator fallback.</td>
+<td>Per-profile coverage under churn, load distribution, queue tails, actual fraction of bytes served by volunteers.</td>
+</tr>
+<tr>
+<td>10,000 peers</td>
+<td>Regional schedulers, partitioned inventory, signed snapshots, local decision caches. Optional replicated provider records.</td>
+<td>Directory failover, observed independent capacity growth, relay costs, placement and traffic locality.</td>
+</tr>
+<tr>
+<td>100,000+ peers</td>
+<td>Federate regions and operators, delegate quotas and signed policy roots. Keep exact queues local.</td>
+<td>Replay real traces at scale, including correlated ISP loss and multi-region failures. Avoid inferring a global SLO from a metro pilot.</td>
+</tr>
+</tbody>
+</table></div>
+<p>A 60 s lease refreshed every 20 s at 100,000 peers produces 5,000 refreshes/s before replicas. At 1 KiB each this is 5.12 MB/s raw, quite different from one DHT write per expert. Stale membership is a hint, never a reservation.</p>
+<ul>
+<li>Independent 99.9% success per RPC gives only 0.999^128 ≈ 88.0% first-pass success for one Mixtral two-stage step with two destinations per layer. At 384 calls it is 68.1%. Real failures correlate. Avoid treating these illustrations as service availability.</li>
+<li>At 128 independent calls there is a 99.86% chance at least one exceeds its own p95. Hedging all calls at p95 tends toward 5% extra attempts before cancellation costs. Budget hedges by spare capacity and remaining deadline.</li>
+<li>Losing 30% of the starting peers in one hour under a constant hazard corresponds to a per-minute loss probability of about 0.59%. Also inject burst failures, correlated residential sleep, network partitions and reconnect storms.</li>
+</ul>
+<p><strong>Unit cost.</strong> Divide all allocated spend by successful requests meeting quality and service objectives. Include paid and idle GPU/CPU time, donor energy, storage, downloads, traffic by billed direction, relay, verification, duplicate work, failure reserve, support and abuse response. Show both operator cash cost and total resource cost. For a fixed prompt mix also report cost per million committed output tokens and goodput per reserved GPU-hour.</p>
+<p>Illustrative prices only. At $0.05 per billed GB, billing all 4.70016 GB once would cost $0.235 per historical window. A $1.50/hour regional server delivering 100 useful output tokens/s while busy at 50% utilization costs $8.33 per million output tokens before other items. They represent different workloads. For a <strong>matched</strong> comparison, if the alternative saves $0.02 of compute per request and traffic costs $0.05/GB, the budget is 0.4 additional billed GB per request before any other cost. Use actual quotes and successful work for each lane.</p>
+<h2 id="reproducing-the-screen">Reproducing the screen</h2>
+<p><a href="tools/nano.mjs">nano.mjs</a> prints the base case. <a href="tools/feasibility.mjs">feasibility.mjs</a> prints the two control scenario tables. Its exported functions accept other values. With a JSON array argument it summarizes one stream of non-overlapping measured decode cycles. Use whole client wall intervals, sum bytes across concurrent attempts once and include failed intervals with zero commits. Exclude prefill and report it separately. Never sum durations of simultaneous branches. <a href="tools/example-cycles.json">Example</a> · <a href="tools/feasibility.test.mjs">Tests</a></p>
+<p><a href="#part4">Next · Architecture</a></p>
+</article><article id="part4"><aside>04 &nbsp; / &nbsp; Architecture</aside><h1 id="architecture-and-protocols">3 · Architecture and protocols</h1>
+<p><a href="#part0">Decision record</a> / <a href="#part3">Feasibility</a></p>
+<h2 id="one-network-separate-permissions">3.1 One network, separate permissions</h2>
+<p><a href="#part1">Mistral 5 Nano on AMD and NVIDIA</a> is the required initial deployment profile. Detect both ROCm/HIP and CUDA by default, with per-device executors and a common tensor contract. Require a mixed run within a single request for qualification. Keep GPU brands out of privacy policy and compare hardware capabilities, placement cost and evidence.</p>
+<p>Retain the proposal's three physical tiers. Give <strong>every request</strong> an execution policy independent of tier, location, stake and reputation. A fast workstation can participate in several pools, but its ordinary process cannot be substituted for a verified confidential process. The regional executor is a complete serving unit, either a single device or a tightly connected group under one approved trust boundary.</p>
+<div class="flow" role="group" aria-label="Authorized execution paths">
+<div class="label">Client policy</div><div class="label">Connection</div><div class="label">Where the model runs</div>
+<div><strong>Local only</strong></div><div>Offline</div><div><p>Tier 0 · User's device<small>All model state stays local after prefetch.</small></p></div>
+<div><strong>Named or confidential</strong></div><div>Sealed session →</div><div><p>Tier 1 · Approved regional replica<small>Keep KV, routing and sampling inside. Verify CPU and GPU evidence for confidential sessions.</small></p></div>
+<div><strong>Public work</strong></div><div>Leased item →</div><div><p>Tier 2 · Volunteer replicas<small>Public batch or approved public stages only.</small></p></div>
+<div class="lab">Research only</div><div class="lab">Tier 0 or 1 spine ⇄</div><div><p>Tier 2 · Projection workers<small>Encrypted jobs on public fixtures. Two round trips per remote layer.</small></p></div>
+</div>
+<p>Solid lines show permitted data paths by mode. Artifact downloads precede private execution. The directory issues offers and capacity reservations. It never needs prompts, activations, generated tokens, expert traces, prefix hashes or tool results. The relay transports a session protected to its selected endpoint. Public and experimental queues have separate credentials, quotas, deployment flags and storage. The two research spines are alternatives. Neither is a fallback from an interactive confidential session.</p>
+<div class="scroll"><table>
+<thead>
+<tr>
+<th>Tier</th>
+<th>Minimum useful role</th>
+<th>Stateful material</th>
+<th>Exit behavior</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>0 · thick or thin device</td>
+<td>Verify releases, enforce local policy, authorize admission, stream and cancel. Thick devices may run local inference or an experimental spine.</td>
+<td>Local request, approved endpoint, last committed output and optional KV/draft state.</td>
+<td>Cancel, erase working data, or explicitly resume inside the same policy.</td>
+</tr>
+<tr>
+<td>1 · regional backbone</td>
+<td>Directory, admission, warm complete replicas, relay, release cache, accounting and optional verifier. Reserve independent capacity for recovery.</td>
+<td>Durable public releases and coarse capacity. Ephemeral request data only at the authorized executor.</td>
+<td>Drain before updating. Stop new work if policy, capacity or evidence expires.</td>
+</tr>
+<tr>
+<td>2 · desktop contributors</td>
+<td>Distribute signed artifacts, process independent public jobs, optionally host public stages or experimental projections.</td>
+<td>Immutable weights, runtime profile, bounded in-flight buffers and short-lived duplicate suppression. No session KV on projection workers.</td>
+<td>Stop accepting on user activity, cap power and bandwidth, cancel or finish to deadline, release memory.</td>
+</tr>
+</tbody>
+</table></div>
+<p>A public stage worker <strong>does</strong> retain its layer KV. A whole replica retains a session's state. Only the projection worker is stateless across jobs with respect to model execution.</p>
+<h2 id="execution-paths">3.2 Execution paths</h2>
+<p><strong>Local.</strong> Acquire and verify the complete bundle, tokenizer, chat template and runtime in advance. Disable discovery and telemetry during offline inference. Reserve context, output and optional draft memory. Perform all sampling, retrieval and tools locally. If it cannot fit, report the missing memory and offer a user-authorized smaller profile.</p>
+<p><strong>Named or confidential replica.</strong> Client obtains signed bulk inventory, filters locally, makes a short-lived reservation and verifies endpoint identity. Confidential mode additionally validates fresh platform and software evidence before releasing content. Send the prompt once over the inner session. The executor tokenizes, batches within policy, runs continuous decode, samples and streams monotonically numbered committed chunks. It can continue without one ACK per token. The client controls cancellation, tool execution and billing caps. No remote call to a public expert, draft provider, moderation endpoint or telemetry processor is implicit.</p>
+<p><strong>Public volunteer batch.</strong> Client explicitly authorizes public content, including output and context, and assigns independent items with bounded input and output. Prefer a complete replica. A regional queue leases each item with an expiry and a logical ID. Accept at most one terminal result. Mark unverified content as untrusted and forbid automatic tool actions. Redistribute independent items on failure. Batch by model, numerical profile and authorization domain. Never mix unrelated users' secrets to fill a batch.</p>
+<p><strong>Contiguous pipeline.</strong> Start with one cut and two stages only where an entire replica cannot fit and both stages are authorized. Choose cut by measured prefill, decode, memory and link costs. Keep embeddings at stage one and final norm, head and sampler at stage two, duplicating tied weights when required. Transfer all live boundary tensors including Nano's wide residuals, positions, mask metadata and sequence handles on a persistent channel. Return a sampled token ID to stage one and stream the committed output to the client. Pipeline independent sequences and chunk prefill, respecting causal order. Do not sell a distributed confidential pipeline until every stage, channel and cache is independently within policy.</p>
+<p><strong>Expert parallelism inside a pool.</strong> Route on the original checkpoint, group token assignments by device and expert, send each input once per destination where supported, run grouped expert GEMMs, return weighted contributions and combine in the model's specified order. Replicate hot experts using reference copies with identical digest. Keep shared experts, normalization, residual and router local when appropriate. No dropping, rerouting to a similar expert, capacity clipping or precision change to meet a deadline. Benchmark existing <a href="https://docs.vllm.ai/en/stable/serving/expert_parallel_deployment/">vLLM EP</a> and <a href="https://github.com/deepseek-ai/DeepEP">DeepEP</a> on the intended fabric against tensor, pipeline, local CPU and replica baselines.</p>
+<p><strong>Experimental bank.</strong> The trusted thick device or separately approved CPU gateway owns private inputs, attention, KV, routing, nonlinearities, sampling, draft and verification. Workers receive provider-defined encrypted linear-operation jobs only. For each Nano routed block reserve all required destinations, run the latent expansion, evaluate the clamped squared ReLU within the trusted spine, then run the contraction and combine. Only SwiGLU controls use paired gate/up projections. Require both stages to pass the configured checks before dependent work is committed. Keep deterministic reference implementations outside the hot path except when the integrity policy requires synchronous validation. Incomplete or unreviewed profiles admit public synthetic data only.</p>
+<h2 id="scheduling-and-data-placement">3.3 Scheduling and data placement</h2>
+<p><strong>Slow loop, initially every five minutes and after a topology change</strong></p>
+<ol>
+<li>Build eligible inventories by region, operator, independent failure domain, trust capability, model revision, numerical profile, runtime, capacity, supported context and egress constraints. Use measured rates for representative tensor shapes. Treat self-reported TOPS and queue depth as hints.</li>
+<li>Reserve a complete warm route before optimizing hot replicas. For production pools require enough independent capacity to survive loss of one declared domain at the admitted load. For experimental banks count coverage per layer, expert and operation, including the largest legal batch and independent reserve. Refuse partial model coverage.</li>
+<li>Use a greedy initial placement that meets minimum coverage, then add the replica with greatest estimated reduction in queue delay and cross-device traffic per resident byte. Use co-activation statistics from public calibration or approved coarse aggregates. Limit movement per period, require hysteresis, warm and validate a replacement before retiring its predecessor. Never publish a user-specific expert histogram.</li>
+<li>Pin placement epochs for in-flight work. Express rebalancing as a new epoch with a bounded drain window. Keep fallback within the exact model and privacy contract.</li>
+</ol>
+<p><strong>Fast loop, once per session or public item</strong></p>
+<pre><code class="language-text">eligible = inventory intersect client policy intersect supported model profiles
+reject expired offers, incompatible evidence, memory deficits and incomplete chains
+for each eligible route
+    estimate queue, prefill, verified chunk gaps, completion, cost and failure risk
+    use measured joint workload distributions for p95 estimates
+    discard routes exceeding the user's caps or service budget
+rank interactive routes by probability of meeting TTFT and gap targets, then cost
+rank batch routes by expected cost per completed item before deadline
+reserve capacity with a short expiry, verify endpoint, then transmit content
+on failure reapply the same constraints or return an explicit unavailable status
+</code></pre>
+<p>Reserve KV for prompt plus maximum output, workspace, verifier scratch, branch rollback and safety margin. Bound outstanding prefill tokens, per-tenant tokens, egress and concurrent sessions. Use chunked prefill with a decode budget and fair queues to prevent one long job from stalling existing streams. Reject excess demand with retry-after advice before upload. Never sum component p95s and call that an end-to-end p95.</p>
+<p><strong>Speculation.</strong> Begin with K=0. Qualify Nano's native three-step MTP with recurrent state rollback first. Compare K in {1, 2, 3, 4, 8, 16} where supported and a small bounded tree on public validation traffic. For greedy decoding compare to reference greedy tokens. For sampling use the accepted target-preserving algorithm with the actual post-filter target and draft distributions. Keep speculative KV separate, commit the validated prefix plus correction or bonus, roll back rejected positions, synchronize the draft, respect EOS and remaining budget. Choose K from measured committed tokens divided by total cycle time subject to byte, pause and memory caps. Prefer a fixed schedule where adaptation would reveal sensitive information. Reject approximate verifier pruning from the exact profile. <a href="https://proceedings.mlr.press/v202/leviathan23a.html">Speculative decoding</a></p>
+<h2 id="transport-discovery-and-versioned-contracts">3.4 Transport, discovery and versioned contracts</h2>
+<p>Use Rust and Tokio for the agent, a small stable binary protocol and a separate process per inference backend. Start with outbound authenticated connections to a known regional service. Use QUIC streams for multiplexing and flow control, TLS over TCP when UDP is unavailable. Reserve capacity for control and cancellation. Isolate bulk artifact transfers from latency-sensitive sessions. QUIC streams still share congestion and bandwidth. Disable early data for sessions, prompts, jobs, reservations, receipts and cancellation because of replay concerns. <a href="https://www.rfc-editor.org/rfc/rfc9000.html">QUIC</a> · <a href="https://www.rfc-editor.org/rfc/rfc8446.html#section-8">TLS 1.3 §8</a></p>
+<p>Add rust-libp2p for optional public artifact discovery and direct public worker paths after a measured benefit. NAT traversal is best effort. Use relay reservations, direct upgrade where exposure of peer IPs is allowed, and a measured relay fallback. Never bypass a required privacy relay with direct upgrade. <a href="https://github.com/libp2p/specs/blob/master/relay/DCUtR.md">DCUtR specification</a></p>
+<p>Start with a signed regional directory and monotonically increasing 60-second leases refreshed every 20 seconds with jitter. Validate liveness on reservation. Use a short independent in-session progress deadline. Do not wait for lease expiry to detect a failed job. A future DHT indexes public bundles or regional directories by model and coarse region. Fetch complete plans in advance. Per-token lookups by expert would create both latency and a disclosure channel.</p>
+<p>Use deterministic <a href="https://www.rfc-editor.org/rfc/rfc8949.html#section-4.2">CBOR</a> and <a href="https://www.rfc-editor.org/rfc/rfc9052.html">COSE</a> for signed control objects. Adopt SHA-256 for content IDs over defined canonical bytes. If BLAKE3 is used for an internal cache, keep it outside protocol identity. Use length-delimited binary bodies, negotiated bounds and a fixed schema. Reject duplicate keys, unknown critical fields, stale epochs and oversized shapes before allocating. No untrusted object deserialization, remote plugins or executable model code.</p>
+<div class="scroll"><table>
+<thead>
+<tr>
+<th>Object</th>
+<th>Required fields and behavior</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>Release manifest</td>
+<td>Version, issuer, expiry, model and tokenizer identifiers, chat template, architecture dimensions, tensor names, layer/expert ranges, quantization and scale layout, runtime/ABI, numerical profile, optional reviewed provider profile, byte lengths, chunk digests, artifact root, license and test-vector digest. Bind all fields by signature.</td>
+</tr>
+<tr>
+<td>Capacity offer</td>
+<td>Ephemeral peer ID, issuer, sequence, epoch, expiry, coarse region, role, bundle IDs, context and shape caps, service buckets, connection modes, failure domain and evidence reference. No precise address in public inventory.</td>
+</tr>
+<tr>
+<td>Reservation</td>
+<td>Random handle, endpoint key, policy and release digest, epoch, resource limits, permitted retries, expiry, cost limit, single-use authorization. Revalidate upon redemption.</td>
+</tr>
+<tr>
+<td>Private session</td>
+<td>Inside protected channel only. Request handle, exact profile, sampling parameters, output limit, prompt and optional authorized context. Responses carry chunk sequence, committed token range, terminal status and coarse usage.</td>
+</tr>
+<tr>
+<td>Stage or projection job</td>
+<td>Pool-scoped opaque work ID, attempt ID, epoch, operation, shard and profile digests, allowed shape bucket, provider framing, deadline, maximum result bytes. Body is sensitive. Only a research worker gets the projection envelope.</td>
+</tr>
+<tr>
+<td>Result and control</td>
+<td>Echo work/attempt ID, epoch, status, output length, profile and integrity binding. Cancel, drain and release are idempotent. Use opaque error codes. Late results never advance a committed stream.</td>
+</tr>
+<tr>
+<td>Accounting record</td>
+<td>Private random charge handle, work class, authorized units, accepted amount, evidence class, issuer and expiry. Keep tensor and route digests out of public records. Separate disputes from usage analytics.</td>
+</tr>
+</tbody>
+</table></div>
+<p opaque-id=""><strong>Suggested application API.</strong> Local SDK exposes list profiles, estimate, reserve, start, cancel and resume. Map the public directory to GET /v1/offers and reservations to POST /v1/reservations. Put POST /v1/sessions, GET /v1/sessions//events and cancellation inside the authenticated execution channel. Return explicit codes such as POLICY_UNAVAILABLE, NO_CAPACITY, PROFILE_MISMATCH, EVIDENCE_EXPIRED, DEADLINE_EXCEEDED or RESULT_CONFLICT. A compatible chat façade is optional and must preserve policy enforcement. Never terminate a confidential prompt at an ordinary compatibility proxy.</p>
+<h2 id="recovery-and-operations">3.5 Recovery and operations</h2>
+<ul>
+<li><strong>Projection loss.</strong> Keep logical work IDs at the coordinator. Use one budgeted retry at an eligible warm replica. Reissue only as permitted by the selected provider. Freshly randomized ciphertexts can differ in bytes, so never compare their raw digests as identical jobs. Explicitly price any linkability of exact duplicates. Discard late attempts and charge once.</li>
+<li><strong>Stragglers.</strong> Hedge only when predicted completion will miss the remaining deadline, capacity is available and privacy permits another recipient. Cap extra attempts by pool and client. Stop hedging under overload. Compare to no hedges under identical traces.</li>
+<li><strong>Stateful loss.</strong> Pause, fence the old epoch and reserve a same-policy replacement. The client holds committed token IDs, authorized context, sampler settings and continuation state transiently. Re-prefill from the committed prefix or use an authorized compatible checkpoint. Do not resend tool side effects. If deterministic replay cannot be guaranteed, disclose continuation or restart and require opt-in. For unavailable evidence, fail closed.</li>
+<li><strong>Desktop owner priority.</strong> Explicit schedules, pause button, GPU memory reserve, power and network caps, thermal and battery limits, drain on interactive use. Avoid recording keystrokes or screens. Support immediate stop. Account for gaming-related correlation in regional capacity.</li>
+<li><strong>Operations.</strong> Split deployment rings by runtime and device. Canary on public fixtures, drain old epochs, roll back to a still-authorized signed release. Track utilization, service times, verified goodput, queue depth, retries, cancellations, relay fraction, policy rejects, error class and energy with bounded labels. Keep production dashboards free of user traces. Escalate policy violations to stop and isolate the affected pool.</li>
+</ul>
+<h2 id="proposed-implementation-layout">3.6 Proposed implementation layout</h2>
+<div class="scroll"><table>
+<thead>
+<tr>
+<th>Module</th>
+<th>Responsibility</th>
+<th>First implementation</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>sdk / policy</td>
+<td>Local runtime, selection, evidence, stream, cancel and replay</td>
+<td>Rust library and CLI, embedding API later</td>
+</tr>
+<tr>
+<td>directory / scheduler</td>
+<td>Signed inventory, admission, quotas and placements</td>
+<td>Stateless regional service plus transactional database, in-memory expiring leases</td>
+</tr>
+<tr>
+<td>agent / transport</td>
+<td>Resource governor, artifact cache, secure channels and job lifecycle</td>
+<td>Rust, Tokio, maintained QUIC/TLS, optional libp2p adapter</td>
+</tr>
+<tr>
+<td>runtimes</td>
+<td>Whole-model baselines, stage adapter, expert adapter, CPU oracle</td>
+<td>Pinned Nano CUDA and ROCm adapters in separate processes, scalar/portable oracle and compatible local offload controls</td>
+</tr>
+<tr>
+<td>confidential</td>
+<td>Workload image, verifier, evidence policy and attested session</td>
+<td>One supported CPU+GPU configuration, vendor verification libraries</td>
+</tr>
+<tr>
+<td>experiments / bank</td>
+<td>Offline fixtures, encrypted-provider interface and vendor kernels</td>
+<td>Reference CPU plus CUDA and ROCm together. Vulkan, Metal and WebGPU require separate conformance.</td>
+</tr>
+<tr>
+<td>metering / audit</td>
+<td>Idempotent usage reconciliation, disputes and aggregate metrics</td>
+<td>Private append-only events, no transferable credits</td>
+</tr>
+<tr>
+<td>bench</td>
+<td>Replay, scenario manifests, trace analysis and release tests</td>
+<td>Start from the <a href="tools/feasibility.mjs">analytical calculator</a>, add measured HTTP/QUIC and engine adapters</td>
+</tr>
+</tbody>
+</table></div>
+<p>These are future module boundaries. The delivered executable is a planning tool only.</p>
+<p><a href="#part5">Next · Privacy and correctness</a></p>
+</article><article id="part5"><aside>05 &nbsp; / &nbsp; Assurance</aside><h1 id="privacy-correctness-and-participation">4 · Privacy, correctness and participation</h1>
+<p><a href="#part0">Decision record</a> / <a href="#part4">Architecture</a></p>
+<h2 id="define-the-promise-before-choosing-hardware">4.1 Define the promise before choosing hardware</h2>
+<p>The protected request includes the user's words, system and developer instructions, retrieval context, uploaded material, conversation history, draft candidates, output, tool arguments and results. Treat token IDs, activations, embeddings, attention KV, logits, routes, prompt hashes and ordered timing as sensitive derivatives. Workload anonymity, content confidentiality, result integrity, availability and weight secrecy are separate properties. Assume an uncompromised client. Verify permitted weight use for each pool, with the <a href="#part1">Nano license gate</a> before any outside deployment.</p>
+<div class="scroll"><table>
+<thead>
+<tr>
+<th>Client choice</th>
+<th>Where plaintext may exist</th>
+<th>Unavoidable trust or visibility</th>
+<th>Production posture</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>Local only</td>
+<td>User's device</td>
+<td>Local OS, runtime, dependencies and any enabled local tools. A prior download may disclose interest in a model.</td>
+<td>Default when privacy is requested and no additional trust is authorized. Offline after prefetch.</td>
+</tr>
+<tr>
+<td>Named private pool</td>
+<td>Client and explicitly named pool</td>
+<td>Pool operators can inspect data. Transport protects the channel.</td>
+<td>Allowed by express operator policy. Label operator access clearly.</td>
+</tr>
+<tr>
+<td>Confidential replica</td>
+<td>Client and approved measured CPU/GPU workload</td>
+<td>CPU and GPU vendors, firmware, attestation roots, verifier policy, image and application. Host can observe some timing, traffic and resource use.</td>
+<td>Disabled until the attestation, isolation and review gates pass. Client must opt into this trust model.</td>
+</tr>
+<tr>
+<td>Public contribution</td>
+<td>Authorized community machines</td>
+<td>Workers may read, retain or alter content.</td>
+<td>Explicitly public jobs only. Separate public credentials. Never inferred from automatic sensitivity detection.</td>
+</tr>
+<tr>
+<td>Experimental encrypted spine</td>
+<td>Thick client, or client plus approved CPU TEE for the bridge</td>
+<td>Provider assumptions, metadata and access patterns remain. CPU bridge sees sensitive data internally. Worker honesty for results is unresolved.</td>
+<td>Public fixtures only. No private fallback from any other choice.</td>
+</tr>
+<tr>
+<td>No remote trust accepted and local cannot fit</td>
+<td>Nowhere further</td>
+<td>No qualifying provider</td>
+<td>Return an explanation and stop. Offer a smaller local model only by explicit choice.</td>
+</tr>
+</tbody>
+</table></div>
+<p>The permission set is a lattice of explicit capabilities. A user who accepts a CPU TEE with untrusted accelerators may refuse a CPU+GPU TEE. A user accepting a named operator may reject a different one even if it is closer. A short deadline cannot alter either choice.</p>
+<h2 id="observer-and-control-matrix">4.2 Observer and control matrix</h2>
+<div class="scroll"><table>
+<thead>
+<tr>
+<th>Observer</th>
+<th>Potential exposure or failure</th>
+<th>Design response and residual risk</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>Directory, bootstrap service, model mirrors</td>
+<td>IP or account, selected release, coarse region and capacity needs, targeted inventory</td>
+<td>Fetch signed regional catalogs and bundles ahead of inference. Keep authorization separate from routing. No prompts in control plane. A biased directory may deny service.</td>
+</tr>
+<tr>
+<td>Network and relay</td>
+<td>Timing, sizes, first-hop IP, destination and stream duration</td>
+<td>Inner session terminates only at approved executor. Optional independent relay, bounded padding and coarse timing classes. Correlated observers can still link traffic.</td>
+</tr>
+<tr>
+<td>Individual or colluding workers</td>
+<td>Shard identity, counts, stage, timing, retries and partial or complete route. Plain workers may see text or recoverable hidden states.</td>
+<td>Keep private routing in an approved boundary. Treat physical worker diversity as unproven. Geographic scatter and randomized peer rotation do not contain collusion.</td>
+</tr>
+<tr>
+<td>Operator, co-tenant, host or device administrator</td>
+<td>Plaintext outside protected boundary, residual memory and resource side channels</td>
+<td>Isolate workloads and verify approved execution. Disable sharing, swap, debug, snapshots and content logs. Confidential computing leaves implementation and side-channel risk.</td>
+</tr>
+<tr>
+<td>Malfunctioning or dishonest worker</td>
+<td>Wrong arithmetic, skipped jobs, stale output, omission and false claims</td>
+<td>Deadline and profile checks, reference fixtures, duplicate suppression and independent adjudication. Sampling cannot prove each answer.</td>
+</tr>
+<tr>
+<td>Compromised publisher or update path</td>
+<td>Wrong weights, runtime or policy</td>
+<td>Threshold-controlled releases, separately pinned policy roots, expiration, rollback protection, measured workload and model verification. Compromise of every accepted authority remains outside the guarantee.</td>
+</tr>
+<tr>
+<td>Billing service and tools</td>
+<td>Account linkage, prompt-derived receipts or external actions</td>
+<td>Separate coarse usage from request handles. Require new authorization for tools. Never execute unverified community output automatically.</td>
+</tr>
+</tbody>
+</table></div>
+<p>The network threat model includes colluding relays and workers when evaluating content. Identity separation assumes at least one independent hop and no end-to-end correlation. The client should display a separate identity-protection flag, never an unconditional anonymity claim. <a href="https://www.rfc-editor.org/rfc/rfc9458.html#section-6.2.3">RFC 9458 §6.2.3</a> discusses traffic analysis. A bidirectional stream needs its own reviewed transport design.</p>
+<h2 id="confidential-session-handshake">4.3 Confidential session handshake</h2>
+<p>Validate one measured stack at a time under a common policy. Qualify AMD and NVIDIA execution together, but keep confidential eligibility separate for every device and channel. Use <a href="https://www.rfc-editor.org/rfc/rfc9334.html#section-10">IETF RATS</a> roles for evidence, appraisal and relying-party policy, with <a href="https://docs.nvidia.com/reference-architectures/deploying-proprietary-models-confidential-compute-self-hosted-vms/attestation-and-key-release-flow">combined CPU and GPU attestation</a>. The following steps are a proposed application protocol.</p>
+<ol>
+<li>The client loads signed, unexpired local policy containing minimum platform versions, trust roots, allowed operators and jurisdictions, approved runtime and model digests, evidence freshness and permitted egress. The directory cannot rewrite that policy.</li>
+<li>The selected production-mode workload creates an ephemeral session endpoint internally. A fresh client challenge must bind the endpoint public key, intended policy, workload identity and session context through supported evidence and measured application logic. Authenticate the client separately as required. Ordinary client TLS does not amount to client hardware attestation.</li>
+<li>Independently verify evidence authenticity, freshness, device identity, revocation and trusted computing base versions, debug state, CPU confidential VM measurements, GPU confidential mode and their association with this workload. Verify protected CPU–GPU transport and absence of unapproved accelerators or plaintext paths. A CPU quote alone is insufficient for a plaintext GPU backend.</li>
+<li>The measured loader verifies signed weights, tokenizer, execution profile and permitted adapters from immutable storage before accepting input. Bind that validated release to the session. Hardware evidence by itself need not describe dynamic weights. Use a signed release chain with expiry and rollback controls, drawing on <a href="https://theupdateframework.github.io/specification/latest/">TUF</a>.</li>
+<li>Only after successful verification establish the inner channel to the bound key and release content. Disable prompt-visible gateways and model egress. Use session-scoped keys, destroy state at termination, set bounded session duration and revalidate on renewal. Reject stale, mismatched, revoked or unavailable evidence. Never retry outside the authorized set.</li>
+<li>On evidence revocation stop admissions, invalidate affected reservations, terminate affected sessions according to policy, clear state, notify affected clients without prompt content and roll back only to an approved build. Maintain tested key rotation and a signed kill switch.</li>
+</ol>
+<p>For the <strong>CPU-only bridge</strong>, the confidential guest owns all plaintext buffers, encrypted provider calls and secrets. An ordinary GPU receives only approved encrypted bodies. If a runtime would stage plaintext into an ordinary driver, fail admission. This mode requires independent review and profiling. Moving the spine removes the user's bulk uplink but retains region-to-worker latency and metadata.</p>
+<h2 id="data-handling-and-routing-privacy">4.4 Data handling and routing privacy</h2>
+<p><strong>Proposed pilot retention.</strong> Keep request material in volatile memory only, including retries. Erase on completion, cancellation and disconnect timeout, with a 60-second orphan upper target and a hard session cap. Clear CPU/GPU buffers before reuse and verify runtime allocator behavior on process failure. If reset or eviction cannot be confirmed, take the worker out of rotation. Disable core dumps, prompt tracing, request-body logging, shared prefix caches and unsolicited external calls. The client decides its own history policy. None of these operator promises apply to public peers.</p>
+<p>Allow only pool-level counters and latency histograms at first. For a pilot retain aggregates for 14 days and private pseudonymous dispute records for up to seven days, subject to operator obligations and a separately approved billing policy. No public transaction should encode session time plus worker identity plus expert. Keep raw diagnostics off in production. Public fixture traces use a separate environment and expiry.</p>
+<p><strong>Retire the names “Standard private” and “Hardened private.”</strong> In the research harness label observables concretely.</p>
+<div class="scroll"><table>
+<thead>
+<tr>
+<th>Profile</th>
+<th>What changes</th>
+<th>What can still be observed</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>A · encrypted payload, visible route</td>
+<td>No special cover traffic. Same approved provider.</td>
+<td>Identity or network association, expert selection, lengths, positions where encoded, timings, retries and cross-layer linkage.</td>
+</tr>
+<tr>
+<td>B · bucketed counts and relay</td>
+<td>Fixed size classes, independent relay, tested dummy or grouped jobs</td>
+<td>Which groups are contacted, class transitions, timing, cancellations, correlation across hops and repeated queries.</td>
+</tr>
+<tr>
+<td>C · full route coverage experiment</td>
+<td>Every expert receives a position-independent scheduled envelope within a declared fixed workload class. Equal treatment must include failures and replies.</td>
+<td>Workload class, overall activity, implementation side channels and any deviation in timing. High cost.</td>
+</tr>
+<tr>
+<td>D · routing inside an approved endpoint</td>
+<td>No expert-level network messages to outsiders</td>
+<td>Endpoint sees the route internally. External timing or shared resource leakage can remain.</td>
+</tr>
+</tbody>
+</table></div>
+<p>Layermax can obscure counts within a window while leaving a maximum visible. Hiding contacted experts requires sending cover work to unselected destinations too. Full per-position coverage multiplies nominal routed calls by 512/10 = 51.2 for Nano, 8/2 = 4 for Mixtral or 128/8 = 16 for Qwen3. These are <strong>work ratios</strong>, not universal traffic or privacy multipliers. Verify schedules for prefill, decode and errors. Assess disclosure under single-worker, joint-worker, relay and combined views using independent evaluation on consented public fixtures. For a restricted claim require an explicit observable contract and stated statistical confidence against the best prior. A low score on a finite test can reject a bad design, but cannot certify secrecy. <a href="https://arxiv.org/abs/2508.15036">MoEcho</a> · <a href="https://arxiv.org/abs/2612.10721">Route privacy study</a></p>
+<h2 id="encrypted-engine-acceptance-contract">4.5 Encrypted engine acceptance contract</h2>
+<p>The supplied public-seed, reusable-hint and fixed parameter proposal is <strong>a candidate profile only</strong>. No inference here about parameter security or the hardness of its underlying assumptions. Use a maintained, independently reviewed provider or keep the bank disabled. Record the provider version, supported operations, exact statement of confidentiality, allowed leakage, key lifecycle, allowable composition, failure semantics and evidence of numerical correctness. Validate that the complete deployed protocol falls within those conditions. Do not build production secret handling by translating a paper's arithmetic into a new kernel.</p>
+<p>The provider must own fresh randomness, key separation, hint generation and validation, serialization, encryption, decryption, decryption-error handling and compatible weight preparation. Keep key material inside the authorized spine. The coordinator receives opaque jobs and bounded public descriptors. Bind the public model, profile and operation to the session. No automatic changes to rounding, modulus, compression or secret reuse in response to load. Do not expose detailed decryption outcomes. For the first benchmark use byte-accurate public fixtures where available, mark placeholders as such and never represent a transport replay as a functioning private service.</p>
+<p><strong>Four separate checks.</strong></p>
+<ol>
+<li>A numerical oracle checks the exact public operator on declared input bytes.</li>
+<li>A provider conformance suite checks complete encoding, execution, reconstruction and error behavior against reviewed vectors.</li>
+<li>A model suite compares the quantized model to its source, then the protected implementation to that quantized model.</li>
+<li>An independent review assesses whether the deployed process and metadata satisfy the intended confidentiality and integrity statement.</li>
+</ol>
+<p>Passing any one check does not imply the other three. The historical manuscript describes passive servers and leaves active integrity open. <a href="https://arxiv.org/html/2609.35883v1">CipherGenome v1 §§3.1 and 5</a></p>
+<h2 id="deterministic-computation">4.6 Deterministic computation</h2>
+<p>Exact integer arithmetic can enable reproducible worker outputs for <strong>identical canonical input and profile</strong>. Merely requesting INT8 GEMM does not specify the operator. A multi-byte ciphertext product and its reconstruction may require several distinct pieces of arithmetic. A final shift is lossy and cannot generally be moved into partial sums. Float64 FFT execution also needs its own error and conformance tests. <a href="https://docs.nvidia.com/cuda/cublas/index.html#results-reproducibility">cuBLAS reproducibility limits</a></p>
+<ul>
+<li>Freeze shape, stride, order, signedness, byte order, nibble packing, padding, alignment, scales, reduction behavior, widening, overflow handling, rounding of negative values and ties, shift order and output bytes. Require explicit build and device compatibility. Disallow silent floating-point or saturating fallback.</li>
+<li>For an ordinary signed INT8 dot product, 16,384 is a conservative absolute term bound. A length of 14,336 has bound 234,881,024 before any extra accumulation. This checks only the ordinary dot product. Independently specify all other intermediate widths for the supported provider. Keep a scalar wide-integer oracle.</li>
+<li>Certify AMD and NVIDIA in the same release matrix using fixed public fixtures, edge shapes, extreme values, mixed signs, partial tiles, unaligned tails, randomized shapes, concurrency and device/driver upgrades. Require zero byte mismatches for admitted deterministic profiles. Use separate tolerance and quality tests for floating-point inference.</li>
+<li>A digest of a canonical result attributes bytes to an attempt. Different fresh encryptions need not yield identical output bytes. Compare identical jobs only when permitted, or validate within the trusted boundary. Never assume exact worker bytes imply identical final text across tokenizer, sampler or floating-point backends.</li>
+</ul>
+<h2 id="verification-credits-and-abuse">4.7 Verification, credits and abuse</h2>
+<p><strong>Canaries provide monitoring.</strong> One canary per batch adds at least 1/T extra rows for T useful rows if appended, or displaces capacity if using a fixed slot. At T=8 this is 12.5% before padding. Spare slots may change the marginal cost. A known answer must cover the actual operation and packing. It cannot attest untouched positions. Measure monitoring overhead separately from required synchronous verification.</p>
+<p><strong>Shadowing is probabilistic.</strong> At 2% independent sampling and a perfect independent checker, the chance of detecting at least one of m erroneous jobs is 1 − 0.98^m. It is 2% for a single error and about 95% only after 149 errors. Two extra copies on 2% of work consume 4% extra worker work at equal size, before canaries. If two total copies are intended, the increment is 2%. Tail overhead and resource overhead differ. Correlated workers weaken these assumptions.</p>
+<p><strong>Commit policy.</strong> Public community outputs are unverified unless independently checked. High-integrity requests require an authorized trusted execution route, independent synchronous verification appropriate to the task or local execution. An asynchronous disagreement can trigger an incident but cannot undo a delivered result. A signed receipt proves who made a statement. It cannot prove computation. Never grant the experimental worker automatic authority to trigger tools or access private context.</p>
+<p><strong>Disputes and incentives.</strong> On mismatch preserve bounded non-content evidence, suspend the suspect profile, check provider version and re-evaluate a public fixture on an independent reference. Two conflicting outputs do not identify the dishonest party. Quarantine confirmed faulty <em>configurations</em>, allow repair and appeal, and avoid automatic confiscation. Start with invitation, rate limits, probation, contribution caps, independent operator quotas and no real-money bonds. Limit public worker runtimes to signed code and safe tensor inputs. Keep new clients usable without accumulated credits. Restrict duplicate rewards by logical work ID, prevent a requester from self-certifying rewards and settle only adjudicated units. Require separate economic, privacy and governance review before transferable credits.</p>
+<p><a href="#part6">Next · Build and validation</a></p>
+</article><article id="part6"><aside>06 &nbsp; / &nbsp; Delivery</aside><h1 id="build-and-validation-plan">5 · Build and validation plan</h1>
+<p><a href="#part0">Decision record</a> / <a href="#part5">Privacy and correctness</a></p>
+<p><strong>Authorize four weeks of measurement first.</strong> The original ten-month sequence is plausible as a research envelope. Dates below assume staffing and access to the listed hardware. They are planning estimates, not delivery commitments. A failed encrypted-path gate must not prevent shipping a useful local, public or approved regional service.</p>
+<h2 id="targets-and-boundaries">5.1 Targets and boundaries</h2>
+<p>These are proposed thresholds for a pilot. Fix the workload, comparison set, exclusion rules and budgets before collecting results. Report per cohort without averaging a failed residential group into a successful datacenter group.</p>
+<div class="scroll"><table>
+<thead>
+<tr>
+<th>Workload</th>
+<th>Primary success test</th>
+<th>Secondary or blocking checks</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>Interactive, warm</td>
+<td>On 512 input and 128 generated tokens at declared load, p95 time to first committed token ≤2 s, at least 5 useful tokens/s on ≥95% of sessions and p95 of each session's longest verified chunk gap ≤500 ms.</td>
+<td>≥99% completion within a declared 45 s deadline over admitted work. Report offered load and rejects. Count every hidden reasoning token in cost. Benchmark 2K and 8K separately.</td>
+</tr>
+<tr>
+<td>Interactive, cold</td>
+<td>Report first-install, cold-model, fresh attestation and reconnect times independently.</td>
+<td>Warm SLO cannot be advertised for a cold route. Show download size and expected delay before proceeding.</td>
+</tr>
+<tr>
+<td>Asynchronous scoring</td>
+<td>Compare throughput of completed 1,024- and 8,192-token public scoring jobs at equal quality.</td>
+<td>Require ≥20% lower full cost per on-time job at a predeclared deadline or a documented capability unavailable locally. No chat claim.</td>
+</tr>
+<tr>
+<td>Encrypted bank</td>
+<td>For each proposed performance cohort retain the original <strong>2×</strong> requirement against the fastest valid same-model local baseline, measured on matched end-to-end tasks.</td>
+<td>Separately pass absolute interactive targets to claim chat. If local cannot fit, record an access win only, compare a smaller quality-matched model, then compare to a regional executor.</td>
+</tr>
+<tr>
+<td>Confidential serving</td>
+<td>Same performance goals within its own authorized hardware cohort.</td>
+<td>Every negative policy and evidence case must withhold the prompt. Independent review and operating runbook required before private pilot.</td>
+</tr>
+<tr>
+<td>Public volunteer batch</td>
+<td>Compare to the regional-only cost and deadline at a fixed completion rate.</td>
+<td>Include donor cost, fraud reserve, audits and all relays. Separate affordability, availability and decentralization value.</td>
+</tr>
+</tbody>
+</table></div>
+<p><strong>Quality contract.</strong> Pin model, tokenizer, chat template, task set, input length, context, stop rules, reasoning mode, precision and sampler. Keep test data out of quantizer calibration. Evaluate the original model, each quantized variant, then protected execution of that same variant. For an illustrative non-inferiority budget use a paired 95% lower confidence bound of at least −1 percentage point on the primary accuracy metric and −2 points per critical slice. If confidence intervals are too wide, collect more data or mark inconclusive. Report teacher-forced negative log likelihood, top-k overlap, expert coverage and logit drift as diagnostics. Also measure free-running accuracy, code tests in isolation, structured output validity, multilingual and long-context retrieval. For exact workers, zero byte mismatches is a separate requirement.</p>
+<h2 id="phase-0-weeks-14">5.2 Phase 0 · Weeks 1–4</h2>
+<div class="scroll"><table>
+<thead>
+<tr>
+<th>Time</th>
+<th>Owner and experiment</th>
+<th>Deliverable and exit</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>Days 1–3</td>
+<td>Systems lead + ML engineer. Freeze the <a href="#part1">Nano release, license scope and mixed AMD/NVIDIA matrix</a>. Add top-2 Mixtral and top-8 Qwen controls where useful. Pin public tasks, machine inventory and baseline flags. Request an appropriately licensed reviewed provider and fixtures.</td>
+<td>Versioned experiment plan. Document whether actual encrypted execution is available. Missing provider means cost bounds and public replay only.</td>
+</tr>
+<tr>
+<td>Days 4–7</td>
+<td>Performance engineer. Run the calculator and local baselines, measure directional goodput, jitter, direct and relayed paths, available RAM and warm/cold storage. Capture public routing summaries.</td>
+<td>Stop any topology whose best case misses its target. Record first point of failure. Confirm whether the 16 GB machine can fit the full spine and working set without swap.</td>
+</tr>
+<tr>
+<td>Week 2</td>
+<td>Networking + runtime. Build a two-host persistent transport harness with public size traces, sequence IDs, deadlines and cancellation. Build the CPU oracle, HIP and CUDA adapters together. Use public numerical fixtures while waiting for provider fixtures.</td>
+<td>Separate transport-only, kernel-only, client-only and integrated results. Validate accurate byte counters against interface totals. Do not label random payload replay as encrypted inference.</td>
+</tr>
+<tr>
+<td>Week 3</td>
+<td>ML + runtime. Test Nano on each vendor and split the same request AMD → NVIDIA and NVIDIA → AMD through the real sampler. Measure real speculative acceptance, union of experts, KV rollback, packing, codec, precompute and failed work. Compare local, remote replica, two-stage and bank modes.</td>
+<td>A complete measured path for any performance claim. Repeat on NVIDIA and AMD for each proposed identical numerical profile. Unsupported backends remain disabled.</td>
+</tr>
+<tr>
+<td>Week 4</td>
+<td>Performance + privacy lead. Repeat promising points on actual asymmetric broadband and symmetric fiber, same metro and a distant control. Include no-padding, policy-required traffic and one failed worker.</td>
+<td>Decision report with uncertainty, directional byte ledger, memory peaks, quality, cost and claim matrix. Missing end-to-end evidence means no production bank approval.</td>
+</tr>
+</tbody>
+</table></div>
+<p><strong>Equipment.</strong> One CPU-only machine with 16 GB system RAM and NVMe, one 16 GB system RAM machine with a separately budgeted discrete GPU, one 16 GB VRAM machine with ample host RAM and a larger-memory control. Record exact OS-visible bytes, unified memory and CPU instructions. Use independently controlled NVIDIA and AMD hosts within the license scope, with at least one memory-qualified device or group per vendor, a regional reference GPU with adequate memory, an optional confidential CPU+GPU host and at least two separate residential networks. Rent regional capacity initially. No fleet purchase depends on simulated speedups.</p>
+<p><strong>Minimum baseline order.</strong></p>
+<ol>
+<li>Reference the released Nano MXFP4/MXFP8 profile on each vendor, plus high-precision operator fixtures. Use a BF16 reference on controls when available. Compare both latency and task quality.</li>
+<li>Local optimized CPU/GPU inference, memory-mapped NVMe cold and warm, DRAM cache, CPU cold-expert compute, pinned hot experts, asynchronous prefetch and draft on/off. Enforce a real memory limit including page cache. Report OOM, swap and resource caps explicitly.</li>
+<li>Smaller local model that meets the predefined quality requirement, plus the best named regional whole replica and separately the approved confidential alternative. Compare identical policies where possible. Flag alternatives that require changed trust or quality.</li>
+<li>One contiguous cut, local expert parallelism and a public-only remote FFN control. Compare two-stage encrypted transport replay and, if qualified, the actual bank. At least one worker must be remote over the real internet. A single remote host cannot establish multi-peer tail or privacy behavior.</li>
+</ol>
+<h2 id="test-matrix-and-measurement-contract">5.3 Test matrix and measurement contract</h2>
+<p>Run a fractional sweep first. Vary one factor at a time near crossover, then combine winning configurations and remeasure. Avoid an unbounded Cartesian product.</p>
+<div class="scroll"><table>
+<thead>
+<tr>
+<th>Factor</th>
+<th>Levels and controls</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>Model and workload</td>
+<td>Mistral 5 Nano Preview first. Mixtral 8×7B Instruct v0.1 and Qwen3-30B-A3B are optional controls. Public chat, code, extraction, long document and independent scoring. 128, 512, 1,024, 2,048 and 8,192 input tokens, 32/128/512 outputs where applicable.</td>
+</tr>
+<tr>
+<td>Placement</td>
+<td>Single device, CPU+GPU, single-site replica, two contiguous stages, local expert pool, bank with one worker then 2/4/8 destinations. Include a worker with slow egress.</td>
+</tr>
+<tr>
+<td>Network</td>
+<td>RTT 0.5/2/5/12/30/60/100 ms. Up/down 25/250, 50/500, 100/100, 1,000/1,000 and 10,000/10,000 Mbps where available. Inject 0/0.1/1% loss, jitter, upload contention and relay fallback. Label emulation.</td>
+</tr>
+<tr>
+<td>Batching</td>
+<td>Batch 1, 4, 16, 32. Separate independent requests from multiple branches. K=0 and native K=3 first. K=1, 2, 4, 8, 16 only when supported by the chosen draft path. Record measured conditional acceptance by depth and task.</td>
+</tr>
+<tr>
+<td>Representation</td>
+<td>Nano's released weights and FP8 KV first. Then supported BF16, Q8, Q4 weights, per-profile KV, raw/lossless/INT8 activations in trusted paths, reviewed provider encodings in the bank. Use a fixed model line per comparison.</td>
+</tr>
+<tr>
+<td>Privacy and integrity</td>
+<td>Offline, named, attested, public, research A/B/C. No monitoring vs canaries, one duplicate or two additional replicas. Measure bytes, useful slots and synchronous latency separately.</td>
+</tr>
+<tr>
+<td>Reliability</td>
+<td>Warm vs cold, idle desktop reclaim, stale offers, slow node, cancellation, duplicate reply, backend restart, lost relay, coordinator failover and correlated regional loss.</td>
+</tr>
+<tr>
+<td>Load</td>
+<td>Single user, open-loop increasing arrivals through saturation, burst after idle, sustained mixed prefill and decode. Match offered load across systems.</td>
+</tr>
+</tbody>
+</table></div>
+<p><strong>Counters.</strong> Record a client monotonic timeline from submit, inventory, reservation, connect, attestation, upload, prefill, first verified token, each committed chunk, final token and close. Instrument processing spans for draft, attention, provider, serialization, queue, copies, kernel, verification, rollback and retry. Avoid adding overlapping spans. Measure client and worker TX/RX independently at application and interface level. Record setup bytes separately from in-service headers, retries, padding, relay and cancellations. Capture host peak RSS, pinned bytes, GPU high-water mark, page faults, actual disk reads, power and thermals. Distinguish user-visible tokens, internal reasoning, speculative proposals and verified commits.</p>
+<p><strong>Trace format.</strong> For controlled public fixtures store scenario ID, immutable build/release, hardware, time block, trust profile, path, offered load, run outcome and phase measurements. For the <a href="tools/feasibility.mjs">calculator</a>, project each single-stream decode trace to an ordered JSON array of objects with committed, elapsedMs, upBytes and downBytes. Include failed intervals. Parallel attempts contribute bytes to one client interval. An all-failure trace has zero useful throughput and undefined bytes per delivered token. Never record private messages, ordered routes, response content, token identifiers, keys or real user identifiers in performance telemetry.</p>
+<p><strong>Statistics.</strong> Randomize paired order within device and network time block, separate cold runs from warmed ones and repeat on at least three days. Begin with 30 paired screens per selected cohort. Use at least 1,000 offered sessions per release-critical cohort for tail estimates and extend when confidence is inadequate. Bootstrap by independent prompt, host and time block rather than treating correlated tokens as independent. Publish median, p95, p99 with uncertainty, failure and rejection fractions, SLO-compliant output per wall second, energy and bytes per committed token. Report p99 as exploratory when samples are thin. For the 2× gate require the paired 95% lower bound on the chosen local-time / candidate-time ratio to reach 2, with failure and quality gates also met. Timeouts count against completion. Show deadline-capped times and sensitivity to censoring.</p>
+<h2 id="implementation-sequence-after-phase-0">5.4 Implementation sequence after Phase 0</h2>
+<div class="scroll"><table>
+<thead>
+<tr>
+<th>Phase</th>
+<th>Deliverable</th>
+<th>Exit and fallback</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>Weeks 5–8 · serving foundation</td>
+<td>SDK, signed catalog and manifests, local runtime, one named whole-model endpoint, stream/cancel, dashboard and public workload queue.</td>
+<td>Release verification, memory admission, policy, timeout, idempotency and recovery tests pass. Stay local or invite-only on failure.</td>
+</tr>
+<tr>
+<td>Weeks 9–12 · regional pilot</td>
+<td>Two independent regional hosts, scheduler, worker enrollment, resource governor, metering, real relay, optional single contiguous cut. Confidential image and verifier prototype in parallel.</td>
+<td>Compare with regional-only baseline. A stage split must unlock an otherwise unavailable model or provide measurable benefit. Disable direct links when relay policy requires it.</td>
+</tr>
+<tr>
+<td>Months 4–6 · scale and assurance</td>
+<td>Use only license-cleared profiles outside the internal trial. Run 10 → 50 → 100 real opt-in peers, then a 500-peer mixed test. Include emulator runs at 10K and 100K separately. Commission independent policy, implementation and privacy review.</td>
+<td>Advance only if coverage, goodput, cost and failure tests pass. Publish physical vs simulated counts. Add decentralized inventory only for a demonstrated need.</td>
+</tr>
+<tr>
+<td>Months 7–10 · conditional release</td>
+<td>Attested whole-replica pilot after review, limited public batch network, independent operators, signed rollback and incident drills. Only qualifying bank experiments add metro redundancy and a CPU bridge. Both GPU backends are required from Phase 0.</td>
+<td>Require explicit production approval for each privacy profile. If the bank misses performance, retain only viable asynchronous experiments. If privacy fails, keep it public-only. No financial escrow at launch.</td>
+</tr>
+</tbody>
+</table></div>
+<p><strong>Resourcing assumption.</strong> For Phase 0 allocate one systems/network engineer, one inference engineer, one performance engineer, and a part-time security lead with independent reviewer access. Four weeks at 3.5 full-time equivalents is about 14 person-weeks plus hardware and external review. After the gate, plan 5–7 engineers across runtime, networking, client, infrastructure, privacy and test. Procurement should separately price GPU-hours including idle reserve, residential reimbursements, network traffic, telemetry, maintenance and external review. Do not book volunteer capacity as guaranteed or free.</p>
+<h2 id="acceptance-tests-and-stop-rules">5.5 Acceptance tests and stop rules</h2>
+<div class="scroll"><table>
+<thead>
+<tr>
+<th>Proposed promise</th>
+<th>Acceptance test</th>
+<th>Decision on failure</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>Mixed-vendor availability</td>
+<td>Require both single-vendor controls plus AMD → NVIDIA and NVIDIA → AMD processing actual stages of the same Nano request. Include one same-block heterogeneous expert run for the expert lane. Require kernel execution evidence and the <a href="#part1">parity suite</a>.</td>
+<td>No mixed release if either direction silently uses CPU, excludes one vendor, changes the model or fails quality.</td>
+</tr>
+<tr>
+<td>Bit-identical vendor outputs</td>
+<td>CPU oracle plus NVIDIA and AMD compare canonical public vectors over every supported layout and installed driver set. Zero exact mismatches. Full pipeline separately meets quality tolerances.</td>
+<td>Disable the affected profile, narrow vendor support or correct the implementation.</td>
+</tr>
+<tr>
+<td>Under 2% verification overhead</td>
+<td>Separately measure incremental p95 wall latency, total GPU work and bytes against identical no-check runs. Monitoring can move off-path, required checks cannot.</td>
+<td>Publish true costs. Two extra copies at 2% sampling already exceed a 2% work budget.</td>
+</tr>
+<tr>
+<td>Sub-50 ms failover</td>
+<td>Measure from loss injection through detection to first valid replacement result, including retries. Evaluate p95 only on prewarmed eligible metro projection replicas. Test stateful replay separately.</td>
+<td>If transport and work exceed the budget, remove the promise. Show recovery time by route.</td>
+</tr>
+<tr>
+<td>500 nodes at 30% hourly churn</td>
+<td>Run 24 h at 60% of measured sustainable offered load. Replace 30% of starting participants per hour in expectation. Repeat with a whole provider offline, a stale directory and a reconnect surge.</td>
+<td>Require ≥99% admitted completion by deadline for the stated workload, ≤5% eligible demand rejected at test load, zero off-policy admissions and zero duplicate charges. Scale down or reserve more backbone.</td>
+</tr>
+<tr>
+<td>Privacy and attestation</td>
+<td>Public fixture tests for expired evidence, wrong key binding, debug images, unapproved model, missing GPU evidence, cancellation, cache reuse, disallowed egress and interrupted upgrades. Independent review of claims and retention.</td>
+<td>Zero prompt releases before verification or to an unauthorized endpoint. Revoke the route on failure. No blanket “MoEcho-proof” label.</td>
+</tr>
+<tr>
+<td>Cost and scalability</td>
+<td>Compare 1×, 2× and 4× worker counts at fixed per-node offered demand, then fixed demand. Include relay share, hot replicas, controller utilization, standby and failure costs.</td>
+<td>If adding peers worsens goodput per dollar or reliability, constrain placement and stop expansion. Report measured elasticity by region.</td>
+</tr>
+</tbody>
+</table></div>
+<h2 id="decision-at-the-end-of-the-pilot">5.6 Decision at the end of the pilot</h2>
+<ul>
+<li><strong>Interactive bank passes</strong> only when a real integrated cohort clears quality, private execution review, the local crossover, absolute pause and TTFT budgets and the economic gate. Advertise only the measured hardware and geography.</li>
+<li><strong>Only scoring passes.</strong> Offer queued, deadline-bounded scoring for the approved privacy class. Do not infer that iterative agents, private documents or long prefill are automatically suitable.</li>
+<li><strong>Only replicas pass.</strong> Ship local and policy-selected regional execution. Keep volunteers useful through opt-in public jobs and signed model distribution.</li>
+<li><strong>No remote route passes the user's privacy policy.</strong> Return local-only or unavailable. Preserve the trust promise even when the requested model cannot be served.</li>
+</ul>
+<p>The first deliverable for engineering is a reproducible comparison with a credible local baseline. The long-term advantage, if measured, will come from matching work to available trusted capacity while keeping frequent dependencies close together.</p>
+<p><a href="#part0">Return to the decision record</a></p>
+</article></main><footer><div class="wrap"><a href="#top">Back to top</a> &nbsp; · &nbsp; Moenet engineering review &nbsp; · &nbsp; 27 December 2026</div></footer></body></html>

@@ -1,0 +1,352 @@
+// Greedy inference with prompt-lookup or learned MTP speculation, using llama.cpp's
+// public C ABI. A request never uses another request's tokens or KV state.
+#define WIN32_LEAN_AND_MEAN
+#define NOMINMAX
+#include <windows.h>
+#include <bcrypt.h>
+#pragma comment(lib, "bcrypt.lib")
+#include <psapi.h>
+#include "llama.h"
+#include "ggml-backend.h"
+#include "segment-context.hpp"
+#include "native-backend.hpp"
+extern "C" __declspec(dllimport) size_t moenet_cache_bytes(const llama_context *);
+#include <algorithm>
+#include <chrono>
+#include <cmath>
+#include <cstring>
+#include <iostream>
+#include <sstream>
+#include <iomanip>
+#include <vector>
+#include <stdexcept>
+#include <memory>
+
+extern "C" __declspec(dllimport) void moenet_segments(int);
+extern "C" __declspec(dllimport) void moenet_batch(int,int,float *,float *);
+
+namespace {
+using tokens=std::vector<llama_token>;
+using Clock=std::chrono::steady_clock;
+double ms(Clock::time_point t) {return std::chrono::duration<double,std::milli>(Clock::now()-t).count();}
+void require(bool ok, const char *msg) {if(!ok) throw std::runtime_error(msg);}
+
+// Find the most recent earlier occurrence of the last 3 tokens. Runs may overlap.
+// Read only prompt tokens and already committed model output.
+tokens propose(const tokens &history,int k) {
+    constexpr int n=3;
+    if(!k) return {};
+    int end=int(history.size());
+    for(int i=end-n-1;i>=0;--i) {
+        if(std::equal(history.begin()+i,history.begin()+i+n,history.end()-n))
+            return {history.begin()+i+n,history.begin()+std::min(end,i+n+k)};
+    }
+    return {};
+}
+
+#include "mtp.hpp"
+
+struct Engine {
+    llama_context *ctx;
+    const llama_vocab *vocab;
+    int n_vocab;
+    Mtp *head;
+    std::ostringstream hashes;
+    bool audit=false;
+    void decode(tokens &xs,bool all,int position) {
+        require(!xs.empty() && xs.size()<=64,"invalid target batch");
+        std::vector<int8_t> logits(xs.size(),all?1:0);
+        logits.back()=1;
+        llama_batch batch{};
+        batch.n_tokens=int(xs.size());
+        batch.token=xs.data();
+        batch.logits=logits.data();
+        if(std::getenv("MOENET_SEGMENTS")) moenet_batch(position,batch.n_tokens,nullptr,nullptr);
+        require(llama_decode(ctx,batch)==0,"target decode failed");
+        llama_synchronize(ctx);
+    }
+    llama_token best(int i,std::ostringstream *prefix=nullptr) {
+        const float *scores=llama_get_logits_ith(ctx,i);
+        require(scores!=nullptr,"target logits unavailable");
+        int pick=0;
+        for(int i=0;i<n_vocab;i++){
+            require(std::isfinite(scores[i]),"non-finite target logit");
+            if(scores[i]>scores[pick]) pick=i;
+        }
+        // One full FP32 digest per committed output, including the correction
+        // and the next pass after a rollback. Never hash the untrusted tail.
+        if(audit) {
+            unsigned char digest[32];
+            auto data=reinterpret_cast<PUCHAR>(const_cast<float *>(scores));
+            require(BCryptHash(BCRYPT_SHA256_ALG_HANDLE,nullptr,0,data,ULONG(n_vocab*sizeof(float)),
+                               digest,sizeof(digest))>=0,"target logit hash failed");
+            auto &stream=prefix?*prefix:hashes;
+            if(!prefix && hashes.tellp()>0) hashes<<',';
+            stream<<'"'<<std::hex<<std::setfill('0');
+            for(auto v:digest) stream<<std::setw(2)<<unsigned(v);
+            stream<<'"'<<std::dec;
+        }
+        return pick;
+    }
+    void run(int k,int cap,const std::string &str,const tokens &oracle,const DraftCost &cost) {
+        const bool adaptive=k==-1,probe=k==-2,responsive=k==-5,online=k==-4||responsive,net=k==-3||online;
+        OnlineCost estimator;
+        if(adaptive||probe||net) {
+            require(head!=nullptr,"adaptive and recovery modes require MTP");
+            k=3;
+        }
+        require(probe?(int(oracle.size())==cap && cap==14):oracle.empty(),"invalid recovery fixture");
+        audit=head!=nullptr;
+        hashes.str("");
+        hashes.clear();
+        require(k>=0 && k<=16 && cap>=2 && cap<=256 && !str.empty() &&
+                str.size()<=moenet_native::max_prompt_bytes && str.find_first_of("\r\n")==std::string::npos,
+                "invalid input");
+        const bool learned=head && k>0;
+        if(head) {
+            require(k<=3 && llama_n_rs_seq(ctx)>=unsigned(k),"MTP width exceeds rollback window");
+            llama_set_embeddings_nextn(ctx,learned,false);
+            head->reset();
+        }
+        tokens history(llama_n_ctx(ctx));
+        const int n=llama_tokenize(vocab,str.data(),int(str.size()),history.data(),int(history.size()),true,false);
+        require(n>0 && n<=int(llama_n_ctx(ctx))-cap,"prompt plus output cap exceeds context or tokenization failed");
+        history.resize(n);
+        const char *stage=std::getenv("MOENET_PREFIX_CHECK");
+        if(stage) require(audit && n==std::stoi(stage),"unexpected prefix-check token count");
+        std::ostringstream prefixes;
+        llama_memory_t memory=llama_get_memory(ctx);
+        llama_memory_clear(memory,true);
+        const auto start=Clock::now();
+        const int tile=std::getenv("MOENET_STRICT_GPU")?moenet_native::gpu_rows:64;
+        for(int i=0;i<n;i+=tile) {
+            tokens p(history.begin()+i,history.begin()+std::min(i+tile,n));
+            decode(p,false,i);
+            if(learned) head->commit(ctx,p,i,int(p.size()));
+            const int completed=i+int(p.size());
+            // The final row of each prefill batch already has logits. Audit
+            // that next-token decision without decoding or appending it.
+            if(stage && (completed%64==0 || completed==n)) {
+                if(i) prefixes<<',';
+                prefixes<<'['<<completed<<',';
+                std::ostringstream digest;
+                const int next=best(-1,&digest);
+                prefixes<<next<<','<<digest.str()<<']';
+            }
+            if(std::getenv("MOENET_LONG_CHECK") && (completed%512==0 || completed==n))
+                std::fprintf(stderr,"MOENET_PREFILL %d/%d\n",completed,n);
+        }
+        tokens out;
+        auto emit=[&](llama_token t){out.push_back(t);history.push_back(t);};
+        emit(best(-1));
+        const double first=ms(start);
+        auto done=[&](){return int(out.size())>=cap || llama_vocab_is_eog(vocab,out.back());};
+        std::ostringstream steps;
+        size_t maxCheckpoint=0;
+        int step=0;
+        while(!done()) {
+            auto begin=Clock::now();
+            const int remaining=cap-int(out.size());
+            const int pos=int(history.size())-1;
+            const int width=std::min(k,remaining-1);
+            const auto quote=responsive?estimator.responsive(cost):online?estimator.quote(cost):OnlineCost::Quote{};
+            const auto *price=online?&quote.price:net?&cost:nullptr;
+            const double prior_drafts=learned?head->draft_ms:0;
+            tokens guess=learned?head->predict(out.back(),pos,width,adaptive,price,remaining):propose(history,width);
+            // Dedicated, untimed recovery challenge only. Supply a valid
+            // prefix of length 0,1,2,3 then a deliberately incorrect suffix.
+            // The target still decides all emissions and the next position.
+            if(probe && step<4) {
+                require(width==3,"short recovery prefix");
+                guess.resize(3);
+                for(int j=0;j<3;j++) {
+                    auto t=oracle[out.size()+j];
+                    guess[j]=j<step?t:(t==1032?1033:1032);
+                }
+            }
+            tokens xs{out.back()};
+            xs.insert(xs.end(),guess.begin(),guess.end());
+            std::vector<uint8_t> saved;
+            require(llama_memory_seq_pos_max(memory,0)==pos-1,"stale recurrent context");
+            if(!learned && !guess.empty()){
+                saved.resize(llama_state_seq_get_size(ctx,0));
+                require(saved.size() && llama_state_seq_get_data(ctx,saved.data(),saved.size(),0)==saved.size(),
+                    "failed to checkpoint KV or recurrent state");
+                maxCheckpoint=std::max(maxCheckpoint,saved.size());
+            }
+            // One target pass scores [last committed token, draft ...]. The
+            // final row yields a bonus iff every proposed token was accepted.
+            const auto target_start=Clock::now();
+            decode(xs,true,pos);
+            const auto target_us=std::chrono::duration_cast<std::chrono::microseconds>(Clock::now()-target_start).count();
+            int accepted=0,committed=0,replay=0;
+            for(int j=0;j<int(xs.size());j++){
+                auto next=best(j);
+                const bool hit=j<int(guess.size()) && next==guess[j];
+                emit(next); ++committed;
+                if(hit) ++accepted;
+                if(!hit || done()) break;
+            }
+            int trimmed=0;
+            if(learned && !done()) {
+                head->commit(ctx,xs,pos,committed);
+                trimmed=int(xs.size())-committed;
+                if(trimmed) {
+                    // Roll back attention, indexer and recurrent state within
+                    // this target batch. No second sweep of the remote banks.
+                    require(llama_memory_seq_rm(memory,0,pos+committed,-1) &&
+                        llama_memory_seq_pos_max(memory,0)==pos+committed-1,"target rollback failed");
+                }
+            } else if(!done() && committed<int(xs.size())){
+                // Nano has recurrent layers. Retain no state from the rejected
+                // tail. Replay the prior input and accepted prefix, leaving
+                // the target's correction pending as the next input.
+                llama_memory_clear(memory,true);
+                require(llama_state_seq_set_data(ctx,saved.data(),saved.size(),0)==saved.size(),
+                    "failed to restore KV or recurrent state");
+                xs.resize(committed);
+                decode(xs,false,pos);
+                replay=committed;
+            }
+            if(adaptive||net) head->observe(accepted,int(guess.size()));
+            const auto elapsed_us=std::chrono::duration_cast<std::chrono::microseconds>(Clock::now()-begin).count();
+            if(steps.tellp()>0) steps<<',';
+            steps<<"{";
+            if(online) {
+                const auto draft_us=std::llround(1000*(head->draft_ms-prior_drafts));
+                steps<<"\"elapsedUs\":"<<elapsed_us<<",\"targetUs\":"<<target_us<<",\"draftUs\":"<<draft_us
+                     <<",\"quote\":{\"samples\":"<<estimator.recent.size()<<",\"pairs\":"<<quote.pairs
+                     <<",\"baseUs\":"<<price->base_us<<",\"extraUs\":"<<price->extra_us
+                     <<",\"headUs\":"<<quote.draft_row_us;
+                if(responsive) steps<<",\"change\":"<<quote.change<<",\"tokenUs\":"<<price->token_us;
+                steps<<"},";
+                if(!done() && !guess.empty())
+                    estimator.observe({int(guess.size()),elapsed_us,draft_us,target_us,committed});
+            }
+            if(head) {
+                if(learned && !probe) {
+                    steps<<"\"gaps\":[";
+                    for(size_t i=0;i<head->gaps.size();i++) steps<<(i?",":"")<<head->gaps[i];
+                    steps<<"],";
+                }
+                steps<<"\"trimmed\":"<<trimmed<<",\"proposals\":[";
+                for(size_t i=0;i<guess.size();i++) steps<<(i?",":"")<<guess[i];
+                steps<<"],";
+            }
+            steps<<"\"draft\":"<<guess.size()<<",\"accepted\":"<<accepted
+                 <<",\"committed\":"<<committed<<",\"replay\":"<<replay<<",\"ms\":"
+                 <<std::setprecision(12)<<(elapsed_us/1000.0)<<"}";
+            ++step;
+        }
+        const double elapsed=ms(start);
+        std::vector<char> text(32768);
+        const int length=llama_detokenize(vocab,out.data(),int(out.size()),text.data(),int(text.size()),true,false);
+        require(length>=0,"detokenization failed");
+        PROCESS_MEMORY_COUNTERS stats{};
+        require(GetProcessMemoryInfo(GetCurrentProcess(),&stats,sizeof(stats))!=0,"memory accounting failed");
+        std::cout<<std::setprecision(10)<<"{";
+        if(stage) std::cout<<"\"prefixes\":["<<prefixes.str()<<"],";
+        if(net) std::cout<<"\"cost\":{\"fixedUs\":"<<cost.fixed_us<<",\"rowUs\":"<<cost.row_us
+                        <<",\"baseUs\":"<<cost.base_us<<",\"extraUs\":"<<cost.extra_us<<"},";
+        if(head) std::cout<<"\"logitHashes\":["<<hashes.str()<<"],\"stop\":\""
+            <<(llama_vocab_is_eog(vocab,out.back())?"eog":"cap")<<"\","
+            <<"\"method\":\""<<(probe?"probe":responsive?"responsive":online?"online":net?"network":adaptive?"adaptive":learned?"mtp":"greedy")<<"\",\"draftMs\":"<<head->draft_ms
+            <<",\"syncMs\":"<<head->sync_ms<<",\"syncRows\":"<<head->sync_rows<<",";
+        std::cout<<"\"promptTokens\":"<<n<<",\"generatedTokens\":"<<out.size()
+                 <<",\"firstTokenMs\":"<<first<<",\"wallMs\":"<<elapsed<<",\"checkpointBytes\":"<<maxCheckpoint
+                 <<",\"peakWorkingSet\":"<<stats.PeakWorkingSetSize<<",\"steps\":["<<steps.str()
+                 <<"],\"tokens\":[";
+        for(size_t i=0;i<out.size();++i) std::cout<<(i?",":"")<<out[i];
+        std::cout<<"],\"hex\":\""<<std::hex<<std::setfill('0');
+        for(int i=0;i<length;i++) std::cout<<std::setw(2)<<int((unsigned char)text[i]);
+        std::cout<<std::dec<<"\"}"<<std::endl;
+    }
+};
+}
+
+int main(int argc,char **argv) {
+    try {
+        require(argc==3 || argc==4,"usage: moenet-decode MODEL THREADS [MTP.gguf]");
+        const int context=moenet_native::context_size();
+        const int threads=std::stoi(argv[2]);
+        require(threads>0 && threads<=128,"bad thread count");
+        if(std::getenv("MOENET_SEGMENTS")) {
+            require(argc==4 && std::getenv("MOENET_THIN"),"segments require compact spine and MTP");
+            moenet_segments(0);
+        }
+        require(_putenv_s("MOENET_MTP_REF",argc==4?"1":"")==0,"cannot configure CPU reference mode");
+        const char *strict=std::getenv("MOENET_STRICT_GPU");
+        require(!strict || (argc==4 && std::getenv("MOENET_CHAIN")),"strict GPU requires the MTP chain");
+        const auto profile=moenet_native::init_backend(argc==4 && !strict);
+        auto mp=llama_model_default_params();
+        ggml_backend_dev_t devices[]={strict?moenet_native::strict_device(strict):nullptr,nullptr};
+        mp.devices=devices;
+        mp.n_gpu_layers=strict?-1:0;
+        if(strict) {mp.split_mode=LLAMA_SPLIT_MODE_NONE; mp.main_gpu=0;}
+        mp.use_extra_bufts=false;
+        mp.load_mode=LLAMA_LOAD_MODE_MMAP;
+        std::unique_ptr<llama_model,decltype(&llama_model_free)> model(
+            llama_model_load_from_file(argv[1],mp),llama_model_free);
+        require(model!=nullptr,"cannot load Nano");
+        require(llama_model_n_layer(model.get())==40 && llama_model_n_embd(model.get())==3072,"expected Nano");
+        auto cp=llama_context_default_params();
+        cp.n_ctx=context;
+        cp.n_batch=cp.n_ubatch=strict?moenet_native::gpu_rows:64;
+        cp.n_threads=cp.n_threads_batch=threads;
+        cp.offload_kqv=cp.op_offload=strict!=nullptr;
+        if(argc==4) {
+            cp.n_rs_seq=3;
+            // Keep greedy and multi-row verification on the same attention
+            // computation path instead of switching fused CPU kernels.
+            cp.flash_attn_type=LLAMA_FLASH_ATTN_TYPE_DISABLED;
+        }
+        std::unique_ptr<llama_context,decltype(&llama_free)> ctx(llama_init_from_model(model.get(),cp),llama_free);
+        require(ctx!=nullptr,"cannot initialize context");
+        require(llama_n_ctx(ctx.get())==cp.n_ctx,"unexpected decoder context capacity");
+        auto vocab=llama_model_get_vocab(model.get());
+        std::unique_ptr<Mtp> head;
+        if(argc==4) head=std::make_unique<Mtp>(argv[3],ctx.get(),mp,cp);
+        Engine engine{ctx.get(),vocab,llama_vocab_n_tokens(vocab),head.get()};
+        std::cout<<"{\"eog\":[";
+        bool first=true;
+        for(int i=0;i<engine.n_vocab;i++) if(llama_vocab_is_eog(vocab,i)){
+            std::cout<<(first?"":",")<<i; first=false;
+        }
+        std::cout<<"],\"weightBytes\":"<<llama_model_size(model.get())
+                 <<",\"context\":"<<llama_n_ctx(ctx.get())
+                 <<",\"cacheBytes\":"<<moenet_cache_bytes(ctx.get())
+                 <<",\"headCacheBytes\":"<<(head?moenet_cache_bytes(head->ctx.get()):0)
+                 <<",\"cpuProfile\":\""<<profile<<"\""
+                 <<",\"headBytes\":"<<(head?llama_model_size(head->model.get()):0)
+                 <<",\"rollbackWindow\":"<<llama_n_rs_seq(ctx.get())
+                 <<",\"gpuGuard\":"<<(strict?1:0)
+                 <<",\"reference\":"<<(head && !strict?"true":"false")<<"}"<<std::endl;
+        std::string line;
+        while(std::getline(std::cin,line)){
+            std::istringstream in(line);
+            int k,cap;
+            require(bool(in>>k>>cap),"expected K cap prompt");
+            DraftCost cost;
+            if(k==-3||k==-4||k==-5) require(bool(in>>cost.fixed_us>>cost.row_us>>cost.base_us>>cost.extra_us) &&
+                              cost.valid(),"invalid sweep or row cost");
+            tokens oracle;
+            if(k==-2) {
+                require(cap==14,"probe requires 14 positions");
+                oracle.resize(cap);
+                for(auto &t:oracle) require(bool(in>>t) && t>=0 && t<engine.n_vocab && !llama_vocab_is_eog(vocab,t),"invalid probe token");
+            }
+            std::string prompt;
+            std::getline(in,prompt);
+            require(prompt.size()>1,"missing prompt");
+            engine.run(k,cap,prompt.substr(1),oracle,cost);
+        }
+        head.reset();
+        ctx.reset();
+        model.reset();
+        llama_backend_free();
+        return 0;
+    } catch(const std::exception &e) {
+        std::cerr<<"moenet-decode: "<<e.what()<<std::endl;
+        return 1;
+    }
+}

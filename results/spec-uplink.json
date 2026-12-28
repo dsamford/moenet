@@ -1,0 +1,914 @@
+{
+  "kind": "moenet-spec-v1",
+  "modelSha256": "72a642e0b534291b6af359d08813d31d674d33cd0c5312ee035c0dc081b55839",
+  "started": "2026-12-27T23:09:44.444Z",
+  "finished": "2026-12-27T23:11:24.334Z",
+  "placement": "simulated",
+  "links": {
+    "up5": {
+      "rttMs": 30,
+      "upMbps": 5,
+      "downMbps": 300
+    },
+    "up25": {
+      "rttMs": 30,
+      "upMbps": 25,
+      "downMbps": 300
+    },
+    "up100": {
+      "rttMs": 30,
+      "upMbps": 100,
+      "downMbps": 300
+    },
+    "up1000": {
+      "rttMs": 30,
+      "upMbps": 1000,
+      "downMbps": 300
+    },
+    "up8000": {
+      "rttMs": 30,
+      "upMbps": 8000,
+      "downMbps": 300
+    }
+  },
+  "threads": 4,
+  "count": 28,
+  "inputs": {
+    "copy": "Copy the following record exactly. Record: north south east west frost mist rain sleet sun moon stars silver gold bronze red green blue black white. Copy: north south east"
+  },
+  "prepareMs": 33077.341,
+  "warmups": [
+    {
+      "task": "copy",
+      "wallMs": 14108.4751,
+      "tokenHash": "4ca8a19f06e62b149d30139a905202660aaeee46a71d3fc06ce45af7cbcf9b55",
+      "profile": "unshaped"
+    }
+  ],
+  "decoderTensorBytes": 3437189692,
+  "layout": {
+    "version": 1,
+    "modelBytes": 26760020512,
+    "modelSha256": "72a642e0b534291b6af359d08813d31d674d33cd0c5312ee035c0dc081b55839",
+    "alignment": 32,
+    "license": "MISTRAL-LICENSE.md",
+    "spine": "spine.gguf",
+    "spineBytes": 3456462880,
+    "spineSha256": "cab81c0a006e9e11b5e131c1987debe67148a4194a835b0609341b704a78bfaf",
+    "spineTensors": 992,
+    "banks": [
+      {
+        "file": "bank-0.gguf",
+        "blocks": [
+          3,
+          8,
+          13,
+          18,
+          23,
+          28,
+          33
+        ],
+        "device": "CPU",
+        "bytes": 5882826592,
+        "sha256": "d5995d37be2973c225830622275c8231a32775a78bc17043f21c0c99aa4bd942",
+        "tensors": 14,
+        "reused": false
+      },
+      {
+        "file": "bank-1.gguf",
+        "blocks": [
+          4,
+          9,
+          14,
+          19,
+          24,
+          29,
+          34
+        ],
+        "device": "CPU",
+        "bytes": 5832494944,
+        "sha256": "72436a4ff4813f98267020d4d39ba043790f0044cadfe7779dfcb6e5ca71596f",
+        "tensors": 14,
+        "reused": false
+      },
+      {
+        "file": "bank-2.gguf",
+        "blocks": [
+          5,
+          10,
+          15,
+          20,
+          25,
+          30,
+          36
+        ],
+        "device": "CPU",
+        "bytes": 5933158240,
+        "sha256": "3446ab66da2b35796136b3d1025346f96378b46a9d1deb0809bfb17ecc9fc89f",
+        "tensors": 14,
+        "reused": false
+      },
+      {
+        "file": "bank-3.gguf",
+        "blocks": [
+          7,
+          12,
+          17,
+          22,
+          27,
+          32,
+          37
+        ],
+        "device": "CPU",
+        "bytes": 5731831648,
+        "sha256": "0364262c84f062c176e7b42835b7306c1f7133c737cbdbd1308425c802b428db",
+        "tensors": 14,
+        "reused": false
+      }
+    ],
+    "devices": [
+      "CPU",
+      "CPU",
+      "CPU",
+      "CPU"
+    ],
+    "allocation": {
+      "bankNodes": [
+        1,
+        2,
+        3,
+        4
+      ],
+      "weightBytes": [
+        3456462880,
+        5882826592,
+        5832494944,
+        5933158240,
+        5731831648
+      ],
+      "headroomBytes": [
+        13723406304,
+        11297042592,
+        11347374240,
+        11246710944,
+        11448037536
+      ]
+    },
+    "mode": "auto",
+    "inventory": [
+      {
+        "id": "Vulkan0",
+        "name": "NVIDIA GeForce RTX 5090",
+        "totalMiB": 32187,
+        "freeMiB": 24186,
+        "vendor": "nvidia"
+      }
+    ],
+    "weightBudget": 17179869184,
+    "fullExceedsBudget": true,
+    "transport": "TLS 1.3 mutual authentication"
+  },
+  "workerPeaks": [
+    1606483968,
+    1441345536,
+    1390743552,
+    1179688960
+  ],
+  "rows": [
+    {
+      "repeat": 1,
+      "link": "up5",
+      "promptTokens": 35,
+      "generatedTokens": 18,
+      "firstTokenMs": 8854.5621,
+      "wallMs": 15868.7129,
+      "checkpointBytes": 57272460,
+      "peakWorkingSet": 3358683136,
+      "steps": [
+        {
+          "draft": 8,
+          "accepted": 8,
+          "committed": 9,
+          "replay": 0,
+          "ms": 3677.83
+        },
+        {
+          "draft": 7,
+          "accepted": 7,
+          "committed": 8,
+          "replay": 0,
+          "ms": 3330.27
+        }
+      ],
+      "tokens": [
+        19773,
+        147381,
+        16249,
+        36864,
+        10890,
+        1312,
+        14792,
+        57646,
+        27895,
+        43395,
+        23577,
+        70691,
+        6309,
+        16080,
+        18677,
+        11720,
+        13925,
+        1046
+      ],
+      "hostMs": 15871.957199999997,
+      "drafted": 15,
+      "accepted": 15,
+      "acceptance": 1,
+      "replayRows": 0,
+      "passes": 2,
+      "committedPerPass": 8.5,
+      "tps": 1.134307496356557,
+      "tokenHash": "4ca8a19f06e62b149d30139a905202660aaeee46a71d3fc06ce45af7cbcf9b55",
+      "k": 8,
+      "workload": "copy",
+      "cap": 18,
+      "text": " west frost mist rain sleet sun moon stars silver gold bronze red green blue black white.",
+      "network": {
+        "profile": {
+          "rttMs": 30,
+          "upMbps": 5,
+          "downMbps": 300
+        },
+        "workers": [
+          {
+            "device": "CPU",
+            "blocks": [
+              3,
+              8,
+              13,
+              18,
+              23,
+              28,
+              33
+            ],
+            "calls": 21,
+            "rows": 364,
+            "serviceMs": 705.3947000000117
+          },
+          {
+            "device": "CPU",
+            "blocks": [
+              4,
+              9,
+              14,
+              19,
+              24,
+              29,
+              34
+            ],
+            "calls": 21,
+            "rows": 364,
+            "serviceMs": 658.1640000000261
+          },
+          {
+            "device": "CPU",
+            "blocks": [
+              5,
+              10,
+              15,
+              20,
+              25,
+              30,
+              36
+            ],
+            "calls": 21,
+            "rows": 364,
+            "serviceMs": 680.1972999999998
+          },
+          {
+            "device": "CPU",
+            "blocks": [
+              7,
+              12,
+              17,
+              22,
+              27,
+              32,
+              37
+            ],
+            "calls": 21,
+            "rows": 364,
+            "serviceMs": 647.7806999999884
+          }
+        ],
+        "calls": 84,
+        "siteRows": 1456,
+        "upBytes": 4590656,
+        "downBytes": 4474176,
+        "propagationMs": 2520,
+        "serializationMs": 7464.360959999997,
+        "shapedMs": 9987.798399999963,
+        "serviceMs": 2691.536700000026,
+        "prefillCalls": 28,
+        "decodeCalls": 56,
+        "groupRows": [
+          35,
+          9,
+          8
+        ],
+        "targetPasses": 2,
+        "decodeRows": 17
+      },
+      "matchesGreedy": true,
+      "speedupVsLocalGreedy": 0.43808440821939626
+    },
+    {
+      "repeat": 1,
+      "link": "up25",
+      "promptTokens": 35,
+      "generatedTokens": 18,
+      "firstTokenMs": 5474.2315,
+      "wallMs": 10375.551,
+      "checkpointBytes": 57272460,
+      "peakWorkingSet": 3358683136,
+      "steps": [
+        {
+          "draft": 8,
+          "accepted": 8,
+          "committed": 9,
+          "replay": 0,
+          "ms": 2543.33
+        },
+        {
+          "draft": 7,
+          "accepted": 7,
+          "committed": 8,
+          "replay": 0,
+          "ms": 2352.39
+        }
+      ],
+      "tokens": [
+        19773,
+        147381,
+        16249,
+        36864,
+        10890,
+        1312,
+        14792,
+        57646,
+        27895,
+        43395,
+        23577,
+        70691,
+        6309,
+        16080,
+        18677,
+        11720,
+        13925,
+        1046
+      ],
+      "hostMs": 10381.418199999993,
+      "drafted": 15,
+      "accepted": 15,
+      "acceptance": 1,
+      "replayRows": 0,
+      "passes": 2,
+      "committedPerPass": 8.5,
+      "tps": 1.7348476239960655,
+      "tokenHash": "4ca8a19f06e62b149d30139a905202660aaeee46a71d3fc06ce45af7cbcf9b55",
+      "k": 8,
+      "workload": "copy",
+      "cap": 18,
+      "text": " west frost mist rain sleet sun moon stars silver gold bronze red green blue black white.",
+      "network": {
+        "profile": {
+          "rttMs": 30,
+          "upMbps": 25,
+          "downMbps": 300
+        },
+        "workers": [
+          {
+            "device": "CPU",
+            "blocks": [
+              3,
+              8,
+              13,
+              18,
+              23,
+              28,
+              33
+            ],
+            "calls": 21,
+            "rows": 364,
+            "serviceMs": 796.8092999999717
+          },
+          {
+            "device": "CPU",
+            "blocks": [
+              4,
+              9,
+              14,
+              19,
+              24,
+              29,
+              34
+            ],
+            "calls": 21,
+            "rows": 364,
+            "serviceMs": 694.7078999999867
+          },
+          {
+            "device": "CPU",
+            "blocks": [
+              5,
+              10,
+              15,
+              20,
+              25,
+              30,
+              36
+            ],
+            "calls": 21,
+            "rows": 364,
+            "serviceMs": 734.218300000015
+          },
+          {
+            "device": "CPU",
+            "blocks": [
+              7,
+              12,
+              17,
+              22,
+              27,
+              32,
+              37
+            ],
+            "calls": 21,
+            "rows": 364,
+            "serviceMs": 688.952400000002
+          }
+        ],
+        "calls": 84,
+        "siteRows": 1456,
+        "upBytes": 4590656,
+        "downBytes": 4474176,
+        "propagationMs": 2520,
+        "serializationMs": 1588.3212800000003,
+        "shapedMs": 4109.971899999946,
+        "serviceMs": 2914.6878999999753,
+        "prefillCalls": 28,
+        "decodeCalls": 56,
+        "groupRows": [
+          35,
+          9,
+          8
+        ],
+        "targetPasses": 2,
+        "decodeRows": 17
+      },
+      "matchesGreedy": true,
+      "speedupVsLocalGreedy": 0.6700208692531124
+    },
+    {
+      "repeat": 1,
+      "link": "up100",
+      "promptTokens": 35,
+      "generatedTokens": 18,
+      "firstTokenMs": 4498.8584,
+      "wallMs": 8833.1191,
+      "checkpointBytes": 57272460,
+      "peakWorkingSet": 3358683136,
+      "steps": [
+        {
+          "draft": 8,
+          "accepted": 8,
+          "committed": 9,
+          "replay": 0,
+          "ms": 2300.88
+        },
+        {
+          "draft": 7,
+          "accepted": 7,
+          "committed": 8,
+          "replay": 0,
+          "ms": 2028.18
+        }
+      ],
+      "tokens": [
+        19773,
+        147381,
+        16249,
+        36864,
+        10890,
+        1312,
+        14792,
+        57646,
+        27895,
+        43395,
+        23577,
+        70691,
+        6309,
+        16080,
+        18677,
+        11720,
+        13925,
+        1046
+      ],
+      "hostMs": 8836.362399999998,
+      "drafted": 15,
+      "accepted": 15,
+      "acceptance": 1,
+      "replayRows": 0,
+      "passes": 2,
+      "committedPerPass": 8.5,
+      "tps": 2.037785271116745,
+      "tokenHash": "4ca8a19f06e62b149d30139a905202660aaeee46a71d3fc06ce45af7cbcf9b55",
+      "k": 8,
+      "workload": "copy",
+      "cap": 18,
+      "text": " west frost mist rain sleet sun moon stars silver gold bronze red green blue black white.",
+      "network": {
+        "profile": {
+          "rttMs": 30,
+          "upMbps": 100,
+          "downMbps": 300
+        },
+        "workers": [
+          {
+            "device": "CPU",
+            "blocks": [
+              3,
+              8,
+              13,
+              18,
+              23,
+              28,
+              33
+            ],
+            "calls": 21,
+            "rows": 364,
+            "serviceMs": 738.6922999999952
+          },
+          {
+            "device": "CPU",
+            "blocks": [
+              4,
+              9,
+              14,
+              19,
+              24,
+              29,
+              34
+            ],
+            "calls": 21,
+            "rows": 364,
+            "serviceMs": 660.6080000000075
+          },
+          {
+            "device": "CPU",
+            "blocks": [
+              5,
+              10,
+              15,
+              20,
+              25,
+              30,
+              36
+            ],
+            "calls": 21,
+            "rows": 364,
+            "serviceMs": 688.1311000000132
+          },
+          {
+            "device": "CPU",
+            "blocks": [
+              7,
+              12,
+              17,
+              22,
+              27,
+              32,
+              37
+            ],
+            "calls": 21,
+            "rows": 364,
+            "serviceMs": 648.7118000000191
+          }
+        ],
+        "calls": 84,
+        "siteRows": 1456,
+        "upBytes": 4590656,
+        "downBytes": 4474176,
+        "propagationMs": 2520,
+        "serializationMs": 486.56383999999974,
+        "shapedMs": 3012.2407999999705,
+        "serviceMs": 2736.143200000035,
+        "prefillCalls": 28,
+        "decodeCalls": 56,
+        "groupRows": [
+          35,
+          9,
+          8
+        ],
+        "targetPasses": 2,
+        "decodeRows": 17
+      },
+      "matchesGreedy": true,
+      "speedupVsLocalGreedy": 0.7870193553713093
+    },
+    {
+      "repeat": 1,
+      "link": "up1000",
+      "promptTokens": 35,
+      "generatedTokens": 18,
+      "firstTokenMs": 3788.6493,
+      "wallMs": 8395.3472,
+      "checkpointBytes": 57272460,
+      "peakWorkingSet": 3358683136,
+      "steps": [
+        {
+          "draft": 8,
+          "accepted": 8,
+          "committed": 9,
+          "replay": 0,
+          "ms": 2320.13
+        },
+        {
+          "draft": 7,
+          "accepted": 7,
+          "committed": 8,
+          "replay": 0,
+          "ms": 2280.38
+        }
+      ],
+      "tokens": [
+        19773,
+        147381,
+        16249,
+        36864,
+        10890,
+        1312,
+        14792,
+        57646,
+        27895,
+        43395,
+        23577,
+        70691,
+        6309,
+        16080,
+        18677,
+        11720,
+        13925,
+        1046
+      ],
+      "hostMs": 8399.9332,
+      "drafted": 15,
+      "accepted": 15,
+      "acceptance": 1,
+      "replayRows": 0,
+      "passes": 2,
+      "committedPerPass": 8.5,
+      "tps": 2.1440447394480597,
+      "tokenHash": "4ca8a19f06e62b149d30139a905202660aaeee46a71d3fc06ce45af7cbcf9b55",
+      "k": 8,
+      "workload": "copy",
+      "cap": 18,
+      "text": " west frost mist rain sleet sun moon stars silver gold bronze red green blue black white.",
+      "network": {
+        "profile": {
+          "rttMs": 30,
+          "upMbps": 1000,
+          "downMbps": 300
+        },
+        "workers": [
+          {
+            "device": "CPU",
+            "blocks": [
+              3,
+              8,
+              13,
+              18,
+              23,
+              28,
+              33
+            ],
+            "calls": 21,
+            "rows": 364,
+            "serviceMs": 669.7752000000037
+          },
+          {
+            "device": "CPU",
+            "blocks": [
+              4,
+              9,
+              14,
+              19,
+              24,
+              29,
+              34
+            ],
+            "calls": 21,
+            "rows": 364,
+            "serviceMs": 646.0421999999671
+          },
+          {
+            "device": "CPU",
+            "blocks": [
+              5,
+              10,
+              15,
+              20,
+              25,
+              30,
+              36
+            ],
+            "calls": 21,
+            "rows": 364,
+            "serviceMs": 678.6105000000098
+          },
+          {
+            "device": "CPU",
+            "blocks": [
+              7,
+              12,
+              17,
+              22,
+              27,
+              32,
+              37
+            ],
+            "calls": 21,
+            "rows": 364,
+            "serviceMs": 629.7639999999519
+          }
+        ],
+        "calls": 84,
+        "siteRows": 1456,
+        "upBytes": 4590656,
+        "downBytes": 4474176,
+        "propagationMs": 2520,
+        "serializationMs": 156.03660799999977,
+        "shapedMs": 2677.073399999892,
+        "serviceMs": 2624.1918999999325,
+        "prefillCalls": 28,
+        "decodeCalls": 56,
+        "groupRows": [
+          35,
+          9,
+          8
+        ],
+        "targetPasses": 2,
+        "decodeRows": 17
+      },
+      "matchesGreedy": true,
+      "speedupVsLocalGreedy": 0.8280581534495678
+    },
+    {
+      "repeat": 1,
+      "link": "up8000",
+      "promptTokens": 35,
+      "generatedTokens": 18,
+      "firstTokenMs": 4313.1558,
+      "wallMs": 9196.6036,
+      "checkpointBytes": 57272460,
+      "peakWorkingSet": 3358683136,
+      "steps": [
+        {
+          "draft": 8,
+          "accepted": 8,
+          "committed": 9,
+          "replay": 0,
+          "ms": 2394.51
+        },
+        {
+          "draft": 7,
+          "accepted": 7,
+          "committed": 8,
+          "replay": 0,
+          "ms": 2483.3
+        }
+      ],
+      "tokens": [
+        19773,
+        147381,
+        16249,
+        36864,
+        10890,
+        1312,
+        14792,
+        57646,
+        27895,
+        43395,
+        23577,
+        70691,
+        6309,
+        16080,
+        18677,
+        11720,
+        13925,
+        1046
+      ],
+      "hostMs": 9201.07269999999,
+      "drafted": 15,
+      "accepted": 15,
+      "acceptance": 1,
+      "replayRows": 0,
+      "passes": 2,
+      "committedPerPass": 8.5,
+      "tps": 1.957244302668433,
+      "tokenHash": "4ca8a19f06e62b149d30139a905202660aaeee46a71d3fc06ce45af7cbcf9b55",
+      "k": 8,
+      "workload": "copy",
+      "cap": 18,
+      "text": " west frost mist rain sleet sun moon stars silver gold bronze red green blue black white.",
+      "network": {
+        "profile": {
+          "rttMs": 30,
+          "upMbps": 8000,
+          "downMbps": 300
+        },
+        "workers": [
+          {
+            "device": "CPU",
+            "blocks": [
+              3,
+              8,
+              13,
+              18,
+              23,
+              28,
+              33
+            ],
+            "calls": 21,
+            "rows": 364,
+            "serviceMs": 740.0739000000322
+          },
+          {
+            "device": "CPU",
+            "blocks": [
+              4,
+              9,
+              14,
+              19,
+              24,
+              29,
+              34
+            ],
+            "calls": 21,
+            "rows": 364,
+            "serviceMs": 692.3325999999652
+          },
+          {
+            "device": "CPU",
+            "blocks": [
+              5,
+              10,
+              15,
+              20,
+              25,
+              30,
+              36
+            ],
+            "calls": 21,
+            "rows": 364,
+            "serviceMs": 702.1247000000003
+          },
+          {
+            "device": "CPU",
+            "blocks": [
+              7,
+              12,
+              17,
+              22,
+              27,
+              32,
+              37
+            ],
+            "calls": 21,
+            "rows": 364,
+            "serviceMs": 735.4384999999893
+          }
+        ],
+        "calls": 84,
+        "siteRows": 1456,
+        "upBytes": 4590656,
+        "downBytes": 4474176,
+        "propagationMs": 2520,
+        "serializationMs": 123.90201599999997,
+        "shapedMs": 2649.6371000000217,
+        "serviceMs": 2869.969699999987,
+        "prefillCalls": 28,
+        "decodeCalls": 56,
+        "groupRows": [
+          35,
+          9,
+          8
+        ],
+        "targetPasses": 2,
+        "decodeRows": 17
+      },
+      "matchesGreedy": true,
+      "speedupVsLocalGreedy": 0.7559133787173342
+    }
+  ]
+}

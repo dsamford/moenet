@@ -1,0 +1,42 @@
+{
+  "checkpoint": "mistralai/NemoChonk-Nano-95B-A7B-Preview",
+  "revision": "001e8a39c5a0559a4da5683056bcc5547f0a2a18",
+  "modality": "text",
+  "inputTokens": 512,
+  "maxNewTokens": 128,
+  "contextCap": 8192,
+  "effort": "low",
+  "hybridLayerPattern": "M-M-M*EMEMEM*EMEMEMEM*EMEMEMEM*EMEMEMEM*EMEMEMEM*EMEMEMEM*EMEMEM*EMEM-M-",
+  "width": 3072,
+  "residualStreams": 3,
+  "latent": 768,
+  "expertHidden": 4096,
+  "experts": 512,
+  "topK": 10,
+  "shared": 1,
+  "expertWeightFormat": "MXFP4",
+  "scaleBlock": 32,
+  "mtpProposals": 3,
+  "trial": {
+    "defaultBackends": [
+      "hip",
+      "cuda"
+    ],
+    "qualificationOrders": [
+      [
+        "hip",
+        "cuda"
+      ],
+      [
+        "cuda",
+        "hip"
+      ]
+    ],
+    "requireBothForMixedRun": true,
+    "allowSilentFallback": false,
+    "allowExternalPeers": false,
+    "scope": "internal-evaluation",
+    "exampleConditionalAcceptance": 0.8,
+    "targetTPS": 5
+  }
+}

@@ -1,0 +1,82 @@
+{
+  "kind": "moenet-stage-vocabulary-v1",
+  "contextAllocated": false,
+  "generatedTokens": 0,
+  "modelSha256": "72a642e0b534291b6af359d08813d31d674d33cd0c5312ee035c0dc081b55839",
+  "verifiedPrefixSha256": "6f38da824141aff9f8ced4368e9941dde8d796103862d20332fcabc2c687309e",
+  "tokenizerDllSha256": "b28a6a66e1e74a627f893fdd5b16004671eab9635dabd88ce64855b365ab679b",
+  "cases": [
+    {
+      "context": 8192,
+      "target": 4096,
+      "outputCap": 16,
+      "inputBytes": 18855,
+      "promptSha256": "ef92b9cc15177e2327904f65febad38b1c09821b41e2aaafb27e5663c7f7f2d3",
+      "promptTokens": 4096
+    },
+    {
+      "context": 16384,
+      "target": 8192,
+      "outputCap": 16,
+      "inputBytes": 38967,
+      "promptSha256": "aa03fd082e38789c867ac56d0db29e2ad2529f9f63c722ad133b87fe73fa1d06",
+      "promptTokens": 8192
+    },
+    {
+      "context": 32768,
+      "target": 16384,
+      "outputCap": 16,
+      "inputBytes": 79191,
+      "promptSha256": "c0252eccd3e083b786dc5eaf58acb7fc2ff0379bb3da295f37d6fac2e3284fb9",
+      "promptTokens": 16384
+    },
+    {
+      "context": 65536,
+      "target": 32768,
+      "outputCap": 16,
+      "inputBytes": 159615,
+      "promptSha256": "e495a179e9b3dd93f1c50421cb47a0272da0200c327f13921edf72efe3af48a7",
+      "promptTokens": 32768
+    },
+    {
+      "context": 131072,
+      "target": 65536,
+      "outputCap": 16,
+      "inputBytes": 320463,
+      "promptSha256": "bc68ec8de78c1233c75ac81428f306a423b4020eba1cdb61b1e3eab55f1c39b0",
+      "promptTokens": 65536
+    },
+    {
+      "context": 262144,
+      "target": 131072,
+      "outputCap": 16,
+      "inputBytes": 642183,
+      "promptSha256": "6773357610966d162dae485ddab2aebba7244500769df922e54fc45f037754ff",
+      "promptTokens": 131072
+    },
+    {
+      "context": 524288,
+      "target": 262144,
+      "outputCap": 16,
+      "inputBytes": 1285647,
+      "promptSha256": "32ddf16f5c3d6ad1f789697d26521657d771d217567c753c735e52be23c2b6e9",
+      "promptTokens": 262144
+    },
+    {
+      "context": 1048576,
+      "target": 524288,
+      "outputCap": 16,
+      "inputBytes": 2572527,
+      "promptSha256": "bb1a60477a10539430713a6dfc64c77367049d05b66856efc54c5d43c17771f9",
+      "promptTokens": 524288
+    },
+    {
+      "context": 1048576,
+      "target": 1048560,
+      "outputCap": 16,
+      "inputBytes": 5146215,
+      "promptSha256": "38fb54e1a3f2956faa43dbaeaa310688cfbcee56455f4a58f1a5f5cd9ce1ca10",
+      "promptTokens": 1048560
+    }
+  ]
+}

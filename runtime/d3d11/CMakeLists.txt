@@ -1,0 +1,11 @@
+cmake_minimum_required(VERSION 3.20)
+project(nano_d3d11 LANGUAGES CXX)
+add_executable(nano-d3d11 worker.cpp)
+target_compile_features(nano-d3d11 PRIVATE cxx_std_17)
+target_compile_definitions(nano-d3d11 PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN)
+target_link_libraries(nano-d3d11 PRIVATE d3d11 dxgi d3dcompiler)
+set_target_properties(nano-d3d11 PROPERTIES
+    RUNTIME_OUTPUT_DIRECTORY_RELEASE "${CMAKE_BINARY_DIR}")
+if(MSVC)
+    target_compile_options(nano-d3d11 PRIVATE /W4 /permissive- /EHsc)
+endif()

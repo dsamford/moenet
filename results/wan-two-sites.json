@@ -1,0 +1,598 @@
+{
+  "kind": "moenet-full-nano-wan-v1",
+  "started": "2026-12-27T22:34:16.243Z",
+  "finished": "2026-12-27T22:36:50.653Z",
+  "node": "v22.23.2",
+  "build": "b13735 + Moenet native GGUF bank",
+  "threads": 4,
+  "owners": [
+    {
+      "device": "CPU",
+      "blocks": [
+        3
+      ]
+    },
+    {
+      "device": "CPU",
+      "blocks": [
+        4
+      ]
+    }
+  ],
+  "links": {
+    "loopback": {
+      "rttMs": 0,
+      "upMbps": null,
+      "downMbps": null
+    },
+    "cable": {
+      "rttMs": 30,
+      "upMbps": 25,
+      "downMbps": 300
+    }
+  },
+  "order": [
+    "loopback",
+    "loopback",
+    "cable"
+  ],
+  "workerMode": "CPU,CPU",
+  "inventory": [],
+  "openMPWait": "passive",
+  "prepareMs": 2553.104800000001,
+  "startupSiteCalls": 2,
+  "local": {
+    "kind": "nano-gguf-text",
+    "model": "NemoChonk-Nano-95B-A7B-Preview-UD-IQ2_XXS.gguf",
+    "bytes": 26760020512,
+    "requestedMode": "cpu",
+    "mode": "cpu",
+    "devices": [],
+    "precision": "GGUF artifact, separate from native MXFP4",
+    "ctx": 1024,
+    "maxNewTokens": 64,
+    "layers": 0,
+    "cpuMoe": 0,
+    "threads": 4,
+    "loadMs": 9600.3143,
+    "prompt": "clouds-v1",
+    "targetPromptTokens": null,
+    "promptLengthMatched": null,
+    "reasoningEffort": "low",
+    "reasoningBudget": 0,
+    "cachedPrompt": false,
+    "mtp": false,
+    "engine": "version: 1.2.0-dev (build 13735, commit fd36a77cf)",
+    "batchSize": 128,
+    "microBatchSize": 64,
+    "loadMode": "mmap",
+    "repack": false,
+    "warm": {
+      "n": 1,
+      "generatedTokens": 42,
+      "totalGeneratedTPS": 1.2613494761800321,
+      "firstGeneratedChunkMs": {
+        "n": 1,
+        "p50": 5693.377800000002,
+        "p95": 5693.377800000002,
+        "p99": 5693.377800000002
+      },
+      "firstVisibleTextMs": {
+        "n": 1,
+        "p50": 5693.377800000002,
+        "p95": 5693.377800000002,
+        "p99": 5693.377800000002
+      },
+      "maxChunkGapMs": {
+        "n": 1,
+        "p50": 761.9182999999975,
+        "p95": 761.9182999999975,
+        "p99": 761.9182999999975
+      },
+      "wallMs": {
+        "n": 1,
+        "p50": 33297.67110000001,
+        "p95": 33297.67110000001,
+        "p99": 33297.67110000001
+      }
+    },
+    "runs": [
+      {
+        "index": 1,
+        "phase": "cold-server",
+        "promptTokens": 28,
+        "generatedTokens": 42,
+        "finishReason": "stop",
+        "wallMs": 35336.4347,
+        "firstGeneratedChunkMs": 7775.9064,
+        "firstVisibleTextMs": 7775.9064,
+        "chunks": 39,
+        "maxChunkGapMs": 769.5733999999975,
+        "prefillMs": 6305.423,
+        "serverDecodeMs": 29005.938,
+        "serverPrefillTPS": 4.44062198523398,
+        "serverDecodeTPS": 1.4135036763851596,
+        "totalGeneratedTPS": 1.1885749186801804,
+        "text": "Clouds form when water vapor in the air turns into tiny drops of water or ice. This happens when warm air rises and cools down. The tiny drops gather together and make a cloud.",
+        "startupInclusiveFirstChunkMs": 17376.220699999998,
+        "placement": {
+          "trunkLayerCounts": {
+            "CPU": 40
+          },
+          "gpuOrder": [],
+          "mixedGraphScheduled": false,
+          "evidence": "llama.cpp layer placement and scheduler logs, no per-kernel timing or exact parity proof"
+        },
+        "visibleSHA256": "6c9401437980a6226a96bed1e4810fb2e170db4556369d6fc592a0fa4d776fcc"
+      },
+      {
+        "index": 2,
+        "phase": "warm-server",
+        "promptTokens": 28,
+        "generatedTokens": 42,
+        "finishReason": "stop",
+        "wallMs": 33297.67110000001,
+        "firstGeneratedChunkMs": 5693.377800000002,
+        "firstVisibleTextMs": 5693.377800000002,
+        "chunks": 39,
+        "maxChunkGapMs": 761.9182999999975,
+        "prefillMs": 4276.053,
+        "serverDecodeMs": 29003.608,
+        "serverPrefillTPS": 6.548094703222809,
+        "serverDecodeTPS": 1.4136172299666994,
+        "totalGeneratedTPS": 1.2613494761800321,
+        "text": "Clouds form when water vapor in the air turns into tiny drops of water or ice. This happens when warm air rises and cools down. The tiny drops gather together and make a cloud.",
+        "startupInclusiveFirstChunkMs": null,
+        "placement": {
+          "trunkLayerCounts": {
+            "CPU": 40
+          },
+          "gpuOrder": [],
+          "mixedGraphScheduled": false,
+          "evidence": "llama.cpp layer placement and scheduler logs, no per-kernel timing or exact parity proof"
+        },
+        "visibleSHA256": "6c9401437980a6226a96bed1e4810fb2e170db4556369d6fc592a0fa4d776fcc"
+      }
+    ]
+  },
+  "distributed": {
+    "kind": "nano-gguf-text",
+    "model": "NemoChonk-Nano-95B-A7B-Preview-UD-IQ2_XXS.gguf",
+    "bytes": 26760020512,
+    "requestedMode": "cpu",
+    "mode": "cpu",
+    "devices": [],
+    "precision": "GGUF artifact, separate from native MXFP4",
+    "ctx": 1024,
+    "maxNewTokens": 64,
+    "layers": 0,
+    "cpuMoe": 0,
+    "threads": 4,
+    "loadMs": 10209.0585,
+    "prompt": "clouds-v1",
+    "targetPromptTokens": null,
+    "promptLengthMatched": null,
+    "reasoningEffort": "low",
+    "reasoningBudget": 0,
+    "cachedPrompt": false,
+    "mtp": false,
+    "engine": "version: 1.2.0-dev (build 13735, commit fd36a77cf)",
+    "batchSize": 128,
+    "microBatchSize": 64,
+    "loadMode": "mmap",
+    "repack": false,
+    "runs": [
+      {
+        "index": 1,
+        "phase": "cold-server",
+        "promptTokens": 28,
+        "generatedTokens": 42,
+        "finishReason": "stop",
+        "wallMs": 19463.966799999995,
+        "firstGeneratedChunkMs": 3718.949600000007,
+        "firstVisibleTextMs": 3718.949600000007,
+        "chunks": 39,
+        "maxChunkGapMs": 466.27720000001136,
+        "prefillMs": 3014.457,
+        "serverDecodeMs": 16444.148,
+        "serverPrefillTPS": 9.288571706280766,
+        "serverDecodeTPS": 2.493288189816827,
+        "totalGeneratedTPS": 2.1578335203489973,
+        "text": "Clouds form when water vapor in the air turns into tiny drops of water or ice. This happens when warm air rises and cools down. The tiny drops gather together and make a cloud.",
+        "startupInclusiveFirstChunkMs": 13928.008100000006,
+        "placement": {
+          "trunkLayerCounts": {
+            "CPU": 40
+          },
+          "gpuOrder": [],
+          "mixedGraphScheduled": false,
+          "evidence": "llama.cpp layer placement and scheduler logs, no per-kernel timing or exact parity proof"
+        },
+        "profileName": "loopback",
+        "network": {
+          "profile": {
+            "rttMs": 0,
+            "upMbps": null,
+            "downMbps": null
+          },
+          "workers": [
+            {
+              "device": "CPU",
+              "blocks": [
+                3
+              ],
+              "calls": 43,
+              "rows": 69,
+              "serviceMs": 267.09950000005483
+            },
+            {
+              "device": "CPU",
+              "blocks": [
+                4
+              ],
+              "calls": 43,
+              "rows": 69,
+              "serviceMs": 299.74259999999776
+            }
+          ],
+          "calls": 86,
+          "siteRows": 138,
+          "upBytes": 436352,
+          "downBytes": 425312,
+          "propagationMs": 0,
+          "serializationMs": 0,
+          "shapedMs": 0,
+          "serviceMs": 566.8421000000526,
+          "prefillCalls": 4,
+          "decodeCalls": 82,
+          "groupRows": [
+            24,
+            4,
+            1,
+            1,
+            1,
+            1,
+            1,
+            1,
+            1,
+            1,
+            1,
+            1,
+            1,
+            1,
+            1,
+            1,
+            1,
+            1,
+            1,
+            1,
+            1,
+            1,
+            1,
+            1,
+            1,
+            1,
+            1,
+            1,
+            1,
+            1,
+            1,
+            1,
+            1,
+            1,
+            1,
+            1,
+            1,
+            1,
+            1,
+            1,
+            1,
+            1,
+            1
+          ]
+        },
+        "visibleSHA256": "6c9401437980a6226a96bed1e4810fb2e170db4556369d6fc592a0fa4d776fcc"
+      },
+      {
+        "index": 2,
+        "phase": "warm-server",
+        "promptTokens": 28,
+        "generatedTokens": 42,
+        "finishReason": "stop",
+        "wallMs": 17670.831999999995,
+        "firstGeneratedChunkMs": 3315.7311999999947,
+        "firstVisibleTextMs": 3315.7311999999947,
+        "chunks": 39,
+        "maxChunkGapMs": 411.63769999999204,
+        "prefillMs": 2603.698,
+        "serverDecodeMs": 15059.439,
+        "serverPrefillTPS": 10.753935364239632,
+        "serverDecodeTPS": 2.722544976609022,
+        "totalGeneratedTPS": 2.3767981043563773,
+        "text": "Clouds form when water vapor in the air turns into tiny drops of water or ice. This happens when warm air rises and cools down. The tiny drops gather together and make a cloud.",
+        "startupInclusiveFirstChunkMs": null,
+        "placement": {
+          "trunkLayerCounts": {
+            "CPU": 40
+          },
+          "gpuOrder": [],
+          "mixedGraphScheduled": false,
+          "evidence": "llama.cpp layer placement and scheduler logs, no per-kernel timing or exact parity proof"
+        },
+        "profileName": "loopback",
+        "network": {
+          "profile": {
+            "rttMs": 0,
+            "upMbps": null,
+            "downMbps": null
+          },
+          "workers": [
+            {
+              "device": "CPU",
+              "blocks": [
+                3
+              ],
+              "calls": 43,
+              "rows": 69,
+              "serviceMs": 176.04400000002352
+            },
+            {
+              "device": "CPU",
+              "blocks": [
+                4
+              ],
+              "calls": 43,
+              "rows": 69,
+              "serviceMs": 180.61139999997977
+            }
+          ],
+          "calls": 86,
+          "siteRows": 138,
+          "upBytes": 436352,
+          "downBytes": 425312,
+          "propagationMs": 0,
+          "serializationMs": 0,
+          "shapedMs": 0,
+          "serviceMs": 356.6554000000033,
+          "prefillCalls": 4,
+          "decodeCalls": 82,
+          "groupRows": [
+            24,
+            4,
+            1,
+            1,
+            1,
+            1,
+            1,
+            1,
+            1,
+            1,
+            1,
+            1,
+            1,
+            1,
+            1,
+            1,
+            1,
+            1,
+            1,
+            1,
+            1,
+            1,
+            1,
+            1,
+            1,
+            1,
+            1,
+            1,
+            1,
+            1,
+            1,
+            1,
+            1,
+            1,
+            1,
+            1,
+            1,
+            1,
+            1,
+            1,
+            1,
+            1,
+            1
+          ]
+        },
+        "visibleSHA256": "6c9401437980a6226a96bed1e4810fb2e170db4556369d6fc592a0fa4d776fcc"
+      },
+      {
+        "index": 3,
+        "phase": "warm-server",
+        "promptTokens": 28,
+        "generatedTokens": 42,
+        "finishReason": "stop",
+        "wallMs": 20549.567699999985,
+        "firstGeneratedChunkMs": 3700.4373999999953,
+        "firstVisibleTextMs": 3700.4373999999953,
+        "chunks": 39,
+        "maxChunkGapMs": 472.17009999998845,
+        "prefillMs": 2795.773,
+        "serverDecodeMs": 17746.739,
+        "serverPrefillTPS": 10.015119253244093,
+        "serverDecodeTPS": 2.31028359632719,
+        "totalGeneratedTPS": 2.0438386156415365,
+        "text": "Clouds form when water vapor in the air turns into tiny drops of water or ice. This happens when warm air rises and cools down. The tiny drops gather together and make a cloud.",
+        "startupInclusiveFirstChunkMs": null,
+        "placement": {
+          "trunkLayerCounts": {
+            "CPU": 40
+          },
+          "gpuOrder": [],
+          "mixedGraphScheduled": false,
+          "evidence": "llama.cpp layer placement and scheduler logs, no per-kernel timing or exact parity proof"
+        },
+        "profileName": "cable",
+        "network": {
+          "profile": {
+            "rttMs": 30,
+            "upMbps": 25,
+            "downMbps": 300
+          },
+          "workers": [
+            {
+              "device": "CPU",
+              "blocks": [
+                3
+              ],
+              "calls": 43,
+              "rows": 69,
+              "serviceMs": 222.33129999999073
+            },
+            {
+              "device": "CPU",
+              "blocks": [
+                4
+              ],
+              "calls": 43,
+              "rows": 69,
+              "serviceMs": 244.84910000002128
+            }
+          ],
+          "calls": 86,
+          "siteRows": 138,
+          "upBytes": 436352,
+          "downBytes": 425312,
+          "propagationMs": 2580,
+          "serializationMs": 150.97429333333338,
+          "shapedMs": 2741.6916000001365,
+          "serviceMs": 467.180400000012,
+          "prefillCalls": 4,
+          "decodeCalls": 82,
+          "groupRows": [
+            24,
+            4,
+            1,
+            1,
+            1,
+            1,
+            1,
+            1,
+            1,
+            1,
+            1,
+            1,
+            1,
+            1,
+            1,
+            1,
+            1,
+            1,
+            1,
+            1,
+            1,
+            1,
+            1,
+            1,
+            1,
+            1,
+            1,
+            1,
+            1,
+            1,
+            1,
+            1,
+            1,
+            1,
+            1,
+            1,
+            1,
+            1,
+            1,
+            1,
+            1,
+            1,
+            1
+          ]
+        },
+        "visibleSHA256": "6c9401437980a6226a96bed1e4810fb2e170db4556369d6fc592a0fa4d776fcc"
+      }
+    ]
+  },
+  "groups": {
+    "loopback": {
+      "n": 1,
+      "generatedTPS": 2.3767981043563773,
+      "p50FirstVisibleMs": 3315.7311999999947,
+      "p50WallMs": 17670.831999999995,
+      "meanCalls": 86,
+      "meanUpBytes": 436352,
+      "meanDownBytes": 425312,
+      "meanPropagationMs": 0,
+      "meanSerializationMs": 0,
+      "meanShapedMs": 0,
+      "meanWorkerRoundTripMs": 356.6554000000033,
+      "comparison": {
+        "promptTokens": 28,
+        "generatedTokens": 42,
+        "finishReason": "stop",
+        "sameVisibleText": true,
+        "control": {
+          "mode": "cpu",
+          "layers": 0,
+          "n": 1,
+          "meanFirstVisibleMs": 5693.377800000002,
+          "meanWallMs": 33297.67110000001,
+          "generatedTPS": 1.2613494761800321,
+          "decodeTPS": 1.4136172299666994
+        },
+        "trial": {
+          "mode": "cpu",
+          "layers": 0,
+          "n": 1,
+          "meanFirstVisibleMs": 3315.7311999999947,
+          "meanWallMs": 17670.831999999995,
+          "generatedTPS": 2.3767981043563773,
+          "decodeTPS": 2.722544976609022
+        },
+        "warmThroughputRatio": 1.8843295607133843
+      }
+    },
+    "cable": {
+      "n": 1,
+      "generatedTPS": 2.0438386156415365,
+      "p50FirstVisibleMs": 3700.4373999999953,
+      "p50WallMs": 20549.567699999985,
+      "meanCalls": 86,
+      "meanUpBytes": 436352,
+      "meanDownBytes": 425312,
+      "meanPropagationMs": 2580,
+      "meanSerializationMs": 150.97429333333338,
+      "meanShapedMs": 2741.6916000001365,
+      "meanWorkerRoundTripMs": 467.180400000012,
+      "comparison": {
+        "promptTokens": 28,
+        "generatedTokens": 42,
+        "finishReason": "stop",
+        "sameVisibleText": true,
+        "control": {
+          "mode": "cpu",
+          "layers": 0,
+          "n": 1,
+          "meanFirstVisibleMs": 5693.377800000002,
+          "meanWallMs": 33297.67110000001,
+          "generatedTPS": 1.2613494761800321,
+          "decodeTPS": 1.4136172299666994
+        },
+        "trial": {
+          "mode": "cpu",
+          "layers": 0,
+          "n": 1,
+          "meanFirstVisibleMs": 3700.4373999999953,
+          "meanWallMs": 20549.567699999985,
+          "generatedTPS": 2.0438386156415365,
+          "decodeTPS": 2.31028359632719
+        },
+        "warmThroughputRatio": 1.6203587144074096
+      }
+    }
+  }
+}

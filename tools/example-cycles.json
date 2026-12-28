@@ -1,0 +1,5 @@
+[
+  {"committed": 4, "elapsedMs": 820, "upBytes": 2000000, "downBytes": 3000000},
+  {"committed": 0, "elapsedMs": 120, "upBytes": 100000, "downBytes": 0},
+  {"committed": 2, "elapsedMs": 860, "upBytes": 2000000, "downBytes": 3000000}
+]

@@ -1,0 +1,126 @@
+{
+  "kind": "nano-gguf-text",
+  "model": "NemoChonk-Nano-95B-A7B-Preview-UD-IQ2_XXS.gguf",
+  "bytes": 26760020512,
+  "requestedMode": "nvidia",
+  "mode": "nvidia",
+  "devices": [
+    {
+      "id": "Vulkan0",
+      "name": "NVIDIA GeForce RTX 5090",
+      "totalMiB": 32187,
+      "freeMiB": 31419,
+      "vendor": "nvidia"
+    }
+  ],
+  "precision": "GGUF artifact, separate from native MXFP4",
+  "ctx": 1024,
+  "maxNewTokens": 128,
+  "layers": 26,
+  "cpuMoe": 0,
+  "threads": 8,
+  "loadMs": 19331.6655,
+  "prompt": "clouds-lesson-sized-v1",
+  "targetPromptTokens": 512,
+  "promptLengthMatched": true,
+  "reasoningEffort": "low",
+  "reasoningBudget": 0,
+  "cachedPrompt": false,
+  "mtp": false,
+  "engine": "version: 1.2.0-dev (build 13735, commit fd36a77cf)",
+  "batchSize": 128,
+  "microBatchSize": 64,
+  "loadMode": "mmap",
+  "repack": false,
+  "warm": {
+    "n": 1,
+    "generatedTokens": 128,
+    "totalGeneratedTPS": 4.236513690007693,
+    "firstGeneratedChunkMs": {
+      "n": 1,
+      "p50": 15779.835300000006,
+      "p95": 15779.835300000006,
+      "p99": 15779.835300000006
+    },
+    "firstVisibleTextMs": {
+      "n": 1,
+      "p50": 15779.835300000006,
+      "p95": 15779.835300000006,
+      "p99": 15779.835300000006
+    },
+    "maxChunkGapMs": {
+      "n": 1,
+      "p50": 182.99550000000454,
+      "p95": 182.99550000000454,
+      "p99": 182.99550000000454
+    },
+    "wallMs": {
+      "n": 1,
+      "p50": 30213.522100000002,
+      "p95": 30213.522100000002,
+      "p99": 30213.522100000002
+    }
+  },
+  "runs": [
+    {
+      "index": 1,
+      "phase": "cold-server",
+      "promptTokens": 512,
+      "generatedTokens": 128,
+      "finishReason": "length",
+      "wallMs": 50608.278699999995,
+      "firstGeneratedChunkMs": 34141.9344,
+      "firstVisibleTextMs": 34141.9344,
+      "chunks": 126,
+      "maxChunkGapMs": 218.8631999999925,
+      "prefillMs": 31353.97,
+      "serverDecodeMs": 19239.573,
+      "serverPrefillTPS": 16.329670532950054,
+      "serverDecodeTPS": 6.6009780986303594,
+      "totalGeneratedTPS": 2.5292304596797126,
+      "text": "Clouds form when water changes into tiny droplets. This lesson explains how clouds make rain.\n\n**Step 1: Evaporation**\nThe sun heats water in oceans, lakes, and rivers. The water turns into gas. This gas is called water vapor. It rises into the air.\n\n**Step 2: Rising air**\nAir can rise over a hill. As air moves upward, it cools. Cooling air cannot hold as much water vapor. The vapor turns into tiny water droplets. These droplets form a cloud near the ridge.\n\n**Step 3: Cloud growth**\nMore droplets join together.",
+      "startupInclusiveFirstChunkMs": 53473.5999,
+      "placement": {
+        "trunkLayerCounts": {
+          "CPU": 15,
+          "Vulkan0": 25
+        },
+        "gpuOrder": [
+          "Vulkan0"
+        ],
+        "mixedGraphScheduled": false,
+        "evidence": "llama.cpp layer placement and scheduler logs, no per-kernel timing or exact parity proof"
+      }
+    },
+    {
+      "index": 2,
+      "phase": "warm-server",
+      "promptTokens": 512,
+      "generatedTokens": 128,
+      "finishReason": "length",
+      "wallMs": 30213.522100000002,
+      "firstGeneratedChunkMs": 15779.835300000006,
+      "firstVisibleTextMs": 15779.835300000006,
+      "chunks": 126,
+      "maxChunkGapMs": 182.99550000000454,
+      "prefillMs": 15547.491,
+      "serverDecodeMs": 14661.38,
+      "serverPrefillTPS": 32.93135850665551,
+      "serverDecodeTPS": 8.662213243228129,
+      "totalGeneratedTPS": 4.236513690007693,
+      "text": "Clouds form when water changes into tiny droplets. This lesson explains how clouds make rain.\n\n**Step 1: Evaporation**\nThe sun heats water in oceans, lakes, and rivers. The water turns into gas. This gas is called water vapor. It rises into the air.\n\n**Step 2: Rising air**\nAir can rise over a hill. As air moves upward, it cools. Cooling air cannot hold as much water vapor. The vapor turns into tiny water droplets. These droplets form a cloud near the ridge.\n\n**Step 3: Cloud growth**\nMore droplets join together.",
+      "startupInclusiveFirstChunkMs": null,
+      "placement": {
+        "trunkLayerCounts": {
+          "CPU": 15,
+          "Vulkan0": 25
+        },
+        "gpuOrder": [
+          "Vulkan0"
+        ],
+        "mixedGraphScheduled": false,
+        "evidence": "llama.cpp layer placement and scheduler logs, no per-kernel timing or exact parity proof"
+      }
+    }
+  ]
+}

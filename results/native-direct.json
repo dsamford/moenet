@@ -1,0 +1,268 @@
+{
+  "kind": "moenet-native-parity-v1",
+  "weights": "Trusted local files, manifest and size checks only",
+  "layout": "direct",
+  "transport": "Serial process pipes via Windows and WSL2",
+  "device": "CPU",
+  "context": 4096,
+  "threads": 1,
+  "inputs": {
+    "check": "Count to twenty: one, two, three,"
+  },
+  "cap": 14,
+  "local": {
+    "k": 0,
+    "promptTokens": 11,
+    "tokens": [
+      8815,
+      1044,
+      14331,
+      1044,
+      15065,
+      1044,
+      29366,
+      1044,
+      28559,
+      1044,
+      44327,
+      1044,
+      4763,
+      1044
+    ],
+    "text": " four, five, six, seven, eight, nine, ten,",
+    "logitHashes": [
+      "909aaa752b56b8cf5c1b3e3ae02c32b05c30a36b22ab40727979a34259786f09",
+      "ce8eda2893d9a1f315a76222c16bd889dc798aa0ab2d767144c29f48d1a727b5",
+      "f75148c76efbeb810425070649043d84814c33bf590f816d5405a9239c558482",
+      "6be32554be23e0593e960dccfbaa54f628f82f538597a89e38398a34f52e32b0",
+      "daaa3062371982d0fb1d2aa6bb0b65072671e5216166f32904866e78691d3275",
+      "437f4d1ba96f38f79dce5bbefc33413cef8c5dc9f01e5fca5985a9d6ba5c9068",
+      "c01c4ed054fb6132bcb970cbdcb6b4dfcd3229b14eaf1a47a91d6f051c37d405",
+      "e2b89beb2aaab24cebf74b0a7ec266534b0560782c8eb87d6669eb9206300aa9",
+      "104182b1d577a1fb19a387b71efb07f6efb97042a53fee8b495b3439c719d398",
+      "91dff85b68b03f58dbd4ec01b4d52e20c8e919ad929f6455f27e5238c4c24e46",
+      "9023532d9fbbc4d3aa242f1d00edade64cac6656483e3849ddf8655a147f2d1c",
+      "10d5a0a9d322abce7d942ad3fdcca310763d41ec202d99cd3bb6835a8223bcd2",
+      "cc085dd89e2656484a647b9f070970d59609b4c79ed0f5dae10c205f17416aab",
+      "7459ef283bfa1df3ae42829ea1f461bc9db719dad1cfacdae11af96789b3be84"
+    ],
+    "stop": "cap",
+    "drafted": 0,
+    "accepted": 0,
+    "trimmed": 0,
+    "cacheBytes": 116924416,
+    "headCacheBytes": 5242880,
+    "cpuProfile": "nano-avx2-v1"
+  },
+  "mixed": {
+    "k": 3,
+    "promptTokens": 11,
+    "tokens": [
+      8815,
+      1044,
+      14331,
+      1044,
+      15065,
+      1044,
+      29366,
+      1044,
+      28559,
+      1044,
+      44327,
+      1044,
+      4763,
+      1044
+    ],
+    "text": " four, five, six, seven, eight, nine, ten,",
+    "logitHashes": [
+      "909aaa752b56b8cf5c1b3e3ae02c32b05c30a36b22ab40727979a34259786f09",
+      "ce8eda2893d9a1f315a76222c16bd889dc798aa0ab2d767144c29f48d1a727b5",
+      "f75148c76efbeb810425070649043d84814c33bf590f816d5405a9239c558482",
+      "6be32554be23e0593e960dccfbaa54f628f82f538597a89e38398a34f52e32b0",
+      "daaa3062371982d0fb1d2aa6bb0b65072671e5216166f32904866e78691d3275",
+      "437f4d1ba96f38f79dce5bbefc33413cef8c5dc9f01e5fca5985a9d6ba5c9068",
+      "c01c4ed054fb6132bcb970cbdcb6b4dfcd3229b14eaf1a47a91d6f051c37d405",
+      "e2b89beb2aaab24cebf74b0a7ec266534b0560782c8eb87d6669eb9206300aa9",
+      "104182b1d577a1fb19a387b71efb07f6efb97042a53fee8b495b3439c719d398",
+      "91dff85b68b03f58dbd4ec01b4d52e20c8e919ad929f6455f27e5238c4c24e46",
+      "9023532d9fbbc4d3aa242f1d00edade64cac6656483e3849ddf8655a147f2d1c",
+      "10d5a0a9d322abce7d942ad3fdcca310763d41ec202d99cd3bb6835a8223bcd2",
+      "cc085dd89e2656484a647b9f070970d59609b4c79ed0f5dae10c205f17416aab",
+      "7459ef283bfa1df3ae42829ea1f461bc9db719dad1cfacdae11af96789b3be84"
+    ],
+    "stop": "cap",
+    "drafted": 9,
+    "accepted": 9,
+    "trimmed": 0,
+    "batches": [
+      [
+        0,
+        11
+      ],
+      [
+        11,
+        4
+      ],
+      [
+        15,
+        4
+      ],
+      [
+        19,
+        4
+      ],
+      [
+        23,
+        1
+      ]
+    ],
+    "cacheBytes": 11715840,
+    "headCacheBytes": 5242880,
+    "cpuProfile": "nano-avx2-v1",
+    "equal": true,
+    "firstTokenDifference": null,
+    "firstLogitDifference": null
+  },
+  "passed": true,
+  "recovery": {
+    "k": "probe",
+    "promptTokens": 11,
+    "tokens": [
+      8815,
+      1044,
+      14331,
+      1044,
+      15065,
+      1044,
+      29366,
+      1044,
+      28559,
+      1044,
+      44327,
+      1044,
+      4763,
+      1044
+    ],
+    "text": " four, five, six, seven, eight, nine, ten,",
+    "logitHashes": [
+      "909aaa752b56b8cf5c1b3e3ae02c32b05c30a36b22ab40727979a34259786f09",
+      "ce8eda2893d9a1f315a76222c16bd889dc798aa0ab2d767144c29f48d1a727b5",
+      "f75148c76efbeb810425070649043d84814c33bf590f816d5405a9239c558482",
+      "6be32554be23e0593e960dccfbaa54f628f82f538597a89e38398a34f52e32b0",
+      "daaa3062371982d0fb1d2aa6bb0b65072671e5216166f32904866e78691d3275",
+      "437f4d1ba96f38f79dce5bbefc33413cef8c5dc9f01e5fca5985a9d6ba5c9068",
+      "c01c4ed054fb6132bcb970cbdcb6b4dfcd3229b14eaf1a47a91d6f051c37d405",
+      "e2b89beb2aaab24cebf74b0a7ec266534b0560782c8eb87d6669eb9206300aa9",
+      "104182b1d577a1fb19a387b71efb07f6efb97042a53fee8b495b3439c719d398",
+      "91dff85b68b03f58dbd4ec01b4d52e20c8e919ad929f6455f27e5238c4c24e46",
+      "9023532d9fbbc4d3aa242f1d00edade64cac6656483e3849ddf8655a147f2d1c",
+      "10d5a0a9d322abce7d942ad3fdcca310763d41ec202d99cd3bb6835a8223bcd2",
+      "cc085dd89e2656484a647b9f070970d59609b4c79ed0f5dae10c205f17416aab",
+      "7459ef283bfa1df3ae42829ea1f461bc9db719dad1cfacdae11af96789b3be84"
+    ],
+    "stop": "cap",
+    "drafted": 14,
+    "accepted": 8,
+    "trimmed": 6,
+    "batches": [
+      [
+        0,
+        11
+      ],
+      [
+        11,
+        4
+      ],
+      [
+        12,
+        4
+      ],
+      [
+        14,
+        4
+      ],
+      [
+        17,
+        4
+      ],
+      [
+        21,
+        3
+      ]
+    ],
+    "cacheBytes": 11715840,
+    "headCacheBytes": 5242880,
+    "cpuProfile": "nano-avx2-v1",
+    "equal": true,
+    "firstTokenDifference": null,
+    "firstLogitDifference": null
+  },
+  "workers": [
+    {
+      "index": 0,
+      "platform": "win32",
+      "blocks": [
+        3,
+        4,
+        5,
+        7,
+        8,
+        9,
+        10
+      ],
+      "cacheBytes": 26887936,
+      "cpuProfile": "nano-avx2-v1"
+    },
+    {
+      "index": 1,
+      "platform": "linux",
+      "blocks": [
+        12,
+        13,
+        14,
+        15,
+        17,
+        18,
+        19
+      ],
+      "cacheBytes": 24544768,
+      "cpuProfile": "nano-avx2-v1"
+    },
+    {
+      "index": 2,
+      "platform": "win32",
+      "blocks": [
+        20,
+        22,
+        23,
+        24,
+        25,
+        27,
+        28
+      ],
+      "cacheBytes": 26887936,
+      "cpuProfile": "nano-avx2-v1"
+    },
+    {
+      "index": 3,
+      "platform": "linux",
+      "blocks": [
+        29,
+        30,
+        32,
+        33,
+        34,
+        36,
+        37
+      ],
+      "cacheBytes": 26887936,
+      "cpuProfile": "nano-avx2-v1"
+    }
+  ],
+  "state": {
+    "local": 116924416,
+    "distributed": 116924416,
+    "sameProfile": true,
+    "sameHead": true
+  }
+}

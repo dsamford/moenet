@@ -1,0 +1,151 @@
+{
+  "kind": "moenet-native-parity-v1",
+  "weights": "Trusted local files, manifest and size checks only",
+  "layout": "compact",
+  "transport": "Serial process pipes via Windows and WSL2",
+  "device": "CPU",
+  "context": 4096,
+  "threads": 1,
+  "inputs": {
+    "check": "One plus one equals"
+  },
+  "cap": 4,
+  "local": {
+    "k": 0,
+    "promptTokens": 5,
+    "tokens": [
+      4195,
+      1046,
+      3055,
+      1460
+    ],
+    "text": " two. This is",
+    "logitHashes": [
+      "0490d354786f352879511d3096286d75ccca6674811fdd557f57f3f57b62f6ae",
+      "34d084913044d7f42135732d5ecedad6d562c0d662bbda6dffebb3b216ef3253",
+      "e0cf6718d4e22060389af250a3c0cab413f728797421caa5192599d378a73df2",
+      "6e8be48945314f645b44ba4f9b5c2c7c3173cf295d67c65b1879b49cb62f4c3e"
+    ],
+    "stop": "cap",
+    "drafted": 0,
+    "accepted": 0,
+    "trimmed": 0,
+    "cacheBytes": 116924416,
+    "headCacheBytes": 5242880,
+    "cpuProfile": "nano-avx2-v1"
+  },
+  "mixed": {
+    "k": 3,
+    "promptTokens": 5,
+    "tokens": [
+      4195,
+      1046,
+      3055,
+      1460
+    ],
+    "text": " two. This is",
+    "logitHashes": [
+      "0490d354786f352879511d3096286d75ccca6674811fdd557f57f3f57b62f6ae",
+      "34d084913044d7f42135732d5ecedad6d562c0d662bbda6dffebb3b216ef3253",
+      "e0cf6718d4e22060389af250a3c0cab413f728797421caa5192599d378a73df2",
+      "6e8be48945314f645b44ba4f9b5c2c7c3173cf295d67c65b1879b49cb62f4c3e"
+    ],
+    "stop": "cap",
+    "drafted": 3,
+    "accepted": 0,
+    "trimmed": 3,
+    "batches": [
+      [
+        0,
+        5
+      ],
+      [
+        5,
+        3
+      ],
+      [
+        6,
+        2
+      ],
+      [
+        7,
+        1
+      ]
+    ],
+    "cacheBytes": 14059008,
+    "headCacheBytes": 5242880,
+    "cpuProfile": "nano-avx2-v1",
+    "equal": true,
+    "firstTokenDifference": null,
+    "firstLogitDifference": null
+  },
+  "passed": true,
+  "workers": [
+    {
+      "index": 0,
+      "platform": "win32",
+      "blocks": [
+        3,
+        4,
+        5,
+        7,
+        8,
+        9,
+        10
+      ],
+      "cacheBytes": 24544768,
+      "cpuProfile": "nano-avx2-v1"
+    },
+    {
+      "index": 1,
+      "platform": "linux",
+      "blocks": [
+        12,
+        13,
+        14,
+        15,
+        17,
+        18,
+        19
+      ],
+      "cacheBytes": 24544768,
+      "cpuProfile": "nano-avx2-v1"
+    },
+    {
+      "index": 2,
+      "platform": "win32",
+      "blocks": [
+        20,
+        22,
+        23,
+        24,
+        25,
+        27,
+        28
+      ],
+      "cacheBytes": 26887936,
+      "cpuProfile": "nano-avx2-v1"
+    },
+    {
+      "index": 3,
+      "platform": "linux",
+      "blocks": [
+        29,
+        30,
+        32,
+        33,
+        34,
+        36,
+        37
+      ],
+      "cacheBytes": 26887936,
+      "cpuProfile": "nano-avx2-v1"
+    }
+  ],
+  "state": {
+    "local": 116924416,
+    "distributed": 116924416,
+    "sameProfile": true,
+    "sameHead": true
+  }
+}

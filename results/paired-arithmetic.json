@@ -1,0 +1,25 @@
+{
+  "kind": "moenet-native-arithmetic-v1",
+  "device": "CPU",
+  "threads": 8,
+  "context": 4096,
+  "blocks": [
+    12,
+    13,
+    14,
+    15,
+    17,
+    18,
+    19
+  ],
+  "sha256": "a87cd66fd9db95902d5c3ee5b92ca629f70c0cd120e2a95237dfee4bc5a97e7a",
+  "rows": 3,
+  "words": 27648,
+  "mismatch": 27648,
+  "maxAbs": 1.3901643753051758,
+  "rmse": 0.09518511951843092,
+  "relativeL2": 0.10309753790040703,
+  "input": "4d0dc325ac1fec83bf2e5559e54e8d7859038ec526eb17cbb4ebea295d2ceefa",
+  "windows": "ef2d6b550f5fc45670e863744a5ac55817b4987b8a3feea142f3210d30fcdebb",
+  "linux": "28708198c977e95b5d17f181a9c951a1fa36d8ebd322cbadd2a4487bb6e77fcf"
+}

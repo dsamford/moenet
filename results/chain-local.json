@@ -1,0 +1,5920 @@
+{
+  "kind": "moenet-spec-v1",
+  "modelSha256": "72a642e0b534291b6af359d08813d31d674d33cd0c5312ee035c0dc081b55839",
+  "started": "2026-12-28T04:37:29.661Z",
+  "finished": "2026-12-28T04:42:21.799Z",
+  "placement": "local",
+  "links": {
+    "local": {
+      "rttMs": 0,
+      "upMbps": null,
+      "downMbps": null
+    }
+  },
+  "threads": 8,
+  "count": 0,
+  "inputs": {
+    "physics": "Explain for a curious student why a metal spoon feels colder to the touch than a wooden spoon kept in the same kitchen. Explain what heat is doing. Both spoons",
+    "sorting": "Write a Python function to return the unique integers from a list in order of first appearance. Use a set and a loop. Include a short example. Code: def unique_in_order(values):",
+    "inventory": "A bakery makes 9 trays of 16 rolls. It sells 57 rolls in the morning and then bakes 24 more. How many rolls are available? Show each calculation. First,",
+    "notice": "Turn these notes into a concise notice for library visitors. The reading room is closed on May 8 and 9 for painting. The book return slot remains open. Study desks are available upstairs. The reading room reopens May 10. Notice: The reading room"
+  },
+  "prepareMs": 30501.4286,
+  "warmups": [
+    {
+      "task": "physics",
+      "wallMs": 27242.8972,
+      "tokenHash": "17ef973f922086cee84b65b55f7cc97f60fbac3910c7a088ef5c8ad761e5c2b3",
+      "profile": "unshaped"
+    },
+    {
+      "task": "sorting",
+      "wallMs": 20839.8101,
+      "tokenHash": "ab7171d983827ec4ce3dc9de26463d5c5b08713c104c0d7bedc40633d8c8c823",
+      "profile": "unshaped"
+    },
+    {
+      "task": "inventory",
+      "wallMs": 10027.605,
+      "tokenHash": "0ad23d03a9a1085b5d3a2a03db24ef93c8f32f86ac4c743c125150bf9e5e8b3d",
+      "profile": "unshaped"
+    },
+    {
+      "task": "notice",
+      "wallMs": 19533.8411,
+      "tokenHash": "d902a559926b768b602a503548994931cd4d4c983c703724538419327043ab8a",
+      "profile": "unshaped"
+    }
+  ],
+  "drafter": {
+    "sha256": "36ce093d088dd22895b633231b15a126de621ebe18b4b9d68d5d222734b51b19",
+    "bytes": 3530462432,
+    "width": 3,
+    "type": "nano-mtp",
+    "cpuMath": "reference",
+    "tensorBytes": 3511277568
+  },
+  "decoderTensorBytes": 26740742716,
+  "policy": {
+    "version": "prefix-cost-v1",
+    "baseUs": 400000,
+    "extraUs": 110000,
+    "responsive": "continuation-v1"
+  },
+  "recovery": {
+    "logitHashes": [
+      "663d6c8b8a5291111a167c8c3a1d5b19da7df2e7a05e329c9860730b5e9e8421",
+      "383b1bf5731be9f4a147a5b59a8c3faeb781d919961fd628c5682ba3e76b2c5a",
+      "f16ab4390d87444334d3cdbeaa1cbea856d9c6724baaeb04a2040f4576fe5689",
+      "3f723d176efeec757f333053e54e2c65e6f69213cdbbc61ce8595d11e4732f8b",
+      "dc818187809d1ac76261cd423526bef69aa8ff3bb5c6202ce2f78b2177ac8e7a",
+      "c6dbdd5028019bb9e01735df9ca070bc2db815d5c73cce1bd753eccc72aad395",
+      "7f2b8303aee4fa8dd4a7c054dea70e408346700be1e845e83ffc2d4895f5f2d4",
+      "a6f906266d7ae7c0cd6cd1fa8715bb777e4ea064234a05a405a63e238186d75c",
+      "0804e9e4c86bc06783164af5a11c9f7accb901ad28635de5a0aba12686020bdf",
+      "8b2bcd25ae15b3c66cf0e86206e0fd3406ba101e248bf65d490bbd0fc318ba76",
+      "6d7d947a572a91b69d6bfa119cd3b14744437aeeeebc1b24518dd0fcbd4d0c90",
+      "5ed6991f621ce2cff28988b128a086e12a9e53411a00887b6d0234f901656462",
+      "27e93f1b81530f63bd953fb97f188a6ecfdaddc8d885f44bd7fd739068de8d4d",
+      "310bfe860989efa46403bd1de12f851c328e6d38c1277dbc965c2ff85d21248a"
+    ],
+    "stop": "cap",
+    "method": "probe",
+    "draftMs": 630.9417,
+    "syncMs": 136.0277,
+    "syncRows": 45,
+    "promptTokens": 35,
+    "generatedTokens": 14,
+    "firstTokenMs": 2532.1373,
+    "wallMs": 6546.6588,
+    "checkpointBytes": 0,
+    "peakWorkingSet": 23049093120,
+    "steps": [
+      {
+        "trimmed": 3,
+        "proposals": [
+          1032,
+          1032,
+          1032
+        ],
+        "draft": 3,
+        "accepted": 0,
+        "committed": 1,
+        "replay": 0,
+        "ms": 850.108
+      },
+      {
+        "trimmed": 2,
+        "proposals": [
+          8940,
+          1032,
+          1032
+        ],
+        "draft": 3,
+        "accepted": 1,
+        "committed": 2,
+        "replay": 0,
+        "ms": 936.98
+      },
+      {
+        "trimmed": 1,
+        "proposals": [
+          1046,
+          1879,
+          1032
+        ],
+        "draft": 3,
+        "accepted": 2,
+        "committed": 3,
+        "replay": 0,
+        "ms": 767.305
+      },
+      {
+        "trimmed": 0,
+        "proposals": [
+          210662,
+          57143,
+          2199
+        ],
+        "draft": 3,
+        "accepted": 3,
+        "committed": 4,
+        "replay": 0,
+        "ms": 784.285
+      },
+      {
+        "trimmed": 0,
+        "proposals": [
+          5484,
+          1732
+        ],
+        "draft": 2,
+        "accepted": 2,
+        "committed": 3,
+        "replay": 0,
+        "ms": 675.666
+      }
+    ],
+    "tokens": [
+      1907,
+      1722,
+      8940,
+      14747,
+      1046,
+      1879,
+      16936,
+      210662,
+      57143,
+      2199,
+      1785,
+      5484,
+      1732,
+      1460
+    ],
+    "eog": [
+      2
+    ],
+    "hostMs": 6551.404299999995,
+    "drafted": 14,
+    "accepted": 8,
+    "acceptance": 0.5714285714285714,
+    "replayRows": 0,
+    "passes": 5,
+    "trimmed": 6,
+    "committedPerPass": 2.6,
+    "tps": 2.1384954413692676,
+    "tokenHash": "aa9b6f8d6b83d5514cd5eb394c438610c44e87185e0631c89fc7deb0009c74a4",
+    "k": "probe",
+    "workload": "physics",
+    "cap": 14,
+    "text": " are at room temperature. The metal spoon feels colder because it is"
+  },
+  "rows": [
+    {
+      "repeat": 1,
+      "link": "local",
+      "logitHashes": [
+        "663d6c8b8a5291111a167c8c3a1d5b19da7df2e7a05e329c9860730b5e9e8421",
+        "383b1bf5731be9f4a147a5b59a8c3faeb781d919961fd628c5682ba3e76b2c5a",
+        "f16ab4390d87444334d3cdbeaa1cbea856d9c6724baaeb04a2040f4576fe5689",
+        "3f723d176efeec757f333053e54e2c65e6f69213cdbbc61ce8595d11e4732f8b",
+        "dc818187809d1ac76261cd423526bef69aa8ff3bb5c6202ce2f78b2177ac8e7a",
+        "c6dbdd5028019bb9e01735df9ca070bc2db815d5c73cce1bd753eccc72aad395",
+        "7f2b8303aee4fa8dd4a7c054dea70e408346700be1e845e83ffc2d4895f5f2d4",
+        "a6f906266d7ae7c0cd6cd1fa8715bb777e4ea064234a05a405a63e238186d75c",
+        "0804e9e4c86bc06783164af5a11c9f7accb901ad28635de5a0aba12686020bdf",
+        "8b2bcd25ae15b3c66cf0e86206e0fd3406ba101e248bf65d490bbd0fc318ba76",
+        "6d7d947a572a91b69d6bfa119cd3b14744437aeeeebc1b24518dd0fcbd4d0c90",
+        "5ed6991f621ce2cff28988b128a086e12a9e53411a00887b6d0234f901656462",
+        "27e93f1b81530f63bd953fb97f188a6ecfdaddc8d885f44bd7fd739068de8d4d",
+        "310bfe860989efa46403bd1de12f851c328e6d38c1277dbc965c2ff85d21248a",
+        "d25ffe0775d491293f4c56517f896d2be7403e3f61d804097bbcc1c45deff56b",
+        "5a8ffd417e5943b723a7df6ff23ddcdd931eadc49f04d5083cd5f09bdc7dba6f",
+        "e94fc6c012563a80eaa2f20fc5a0b0041e3b0cfce006e1b2e41a5dc3a1913663",
+        "419c7bf534bfb5b76ffff907bf6397d93b6edf4b04042ba5181668cbd08a53bb",
+        "849209c569f78bbaa341c9ae0b06f3ad1ccc9e9acd7fa5457b9642348e27d82a",
+        "b6ea3a0df5e272f7bf93fd8c8e788176ed063cdef43c2d47eec1babfe4e04a91",
+        "948e9a1702a9402b518e2a42f7169a8c1557bbf908ba167fdc2c0704e8cce09a",
+        "694399f422d00e3d1330da0cf38bce1ffb514fad7243218a88f0323130036995",
+        "d1a2032c8090568ece38d13a42ac06777fabf2c38f593787cf01aff00f28a3c5",
+        "9557e9d1c6a979b9a9b9709bcd9004c6da2bde2ea2ce41d2769de32bb50b039d",
+        "3928a5b15741badc683f2c13b046b1dd3ebe8551a70c3ed19ae94ae499557c02",
+        "b755ef446fc9bbd45b98ad868f69caf1961bd5fea33f2636266813488ebcb7bc",
+        "aa980ae4dc4d43612bd9986d0d43243fc3532b6c3daab00016559ff7226b901f",
+        "5ea5fc0e76fb4e6682a872a246e47e9c9de2155afccb95fb91514df7576c9bca",
+        "a214fb6499c9d46d116dcd5c61a5c37d41bb4354d12ca57d8acca303efabc2d5",
+        "db15df95195516dee1fce63f55282840ab18cf077138e3152bc25b772356bbd3",
+        "9f34fd8ebe430ec19d06ad0bc79b0bef1511553c46b07ab7a573cc3f8234489b",
+        "3db1fed0b23bfe5dc48ffecc9625c985ea08b1799b68956f719513cc1e7704ba",
+        "b31d113af5e49cde3d63e08607a04efd7dad7af4aeab62485e49765564f6f5e1",
+        "1082b03bce8b37ae5fdac8e4c4e9ff04c7f3e939ae7f96754f990116da56fdd7",
+        "6c3ac09f2093f7c83d739215df8573356641db45e14d3d8230562ac0829223fa",
+        "9646b5a5f6e6cf1a4ef89490cead3e9b8412a042c90d242422bc9a089d9562b6",
+        "94f397faec0ab7e3ac7386aefd9b4460b60f55c92e8025f9cd01b5a9cff0d875",
+        "3927bb65d0bbe06febe1db3b59bf761572fb1945966018107a1c4059b97af313",
+        "2454f851e348cf4dc063eab10eee6662ca136b66002b7903ea092cc65b6e0d3f",
+        "faf9df21682edbe524041e43305974cf5b94bccfb1dc3d3ea16f50f4fdaa3c60",
+        "df8e088e879cd1a0adb47c84633da61213ecbbb34da7f658501e0608e1b9c53f",
+        "8fee405c11738c1cadc99a6b5107b900b9a649933453ad7cb36e3e46a1dafdf9",
+        "02ea6c38d3bc1c5a0acfcae411fd489bfdcc49a14aac740cc660c6124259aae1",
+        "c0695b067a437dfc561ee8f344a008214668a43c2eede9f9941ea27cf8ac8d2c",
+        "fad2df7ea43341e78c22409d8dcf4e6e50df5bd989cb0a555ce20a88b0b237a4",
+        "183be0925aba7298a659d18ecab2e79f87b5c70c77141919d2dac393da5c3e5c",
+        "10799a9a1fe18ed0b7a96bb980b2c57d643321e38b658c2334a37de5aa1e5d10",
+        "66cb981724c26d0f726d8c6dd85f8dcface02aacf82743a77b1fa075d76dc24b",
+        "52b38659a607e4a2bce9465bb2c6a88e391f401817c1e6e6efd5cc64189909f0",
+        "f870ff45eefe4ccd715feb168fd8139a58c0425336626d2b4019cf79282fc5d0",
+        "405ab41730d295f76a8408a89d4c73e7396f21b5f284fb1197e10c4437fee7fd",
+        "94d1b497515b05a8a30bafce8fa7a325aaf26dbd5c9a8151db6233397c82c46e",
+        "a30fc5b63ba14c9d5be14008acc405335955393be0a10ba0aab425bc8be54e5c",
+        "5c0899ce0f34acafcde7005d06a716ffc00f69ba7603c72b74d124e7c0d9fb3a",
+        "61a2da4df07ec8c787346e64cb0cd3b9345ed779733bbd97887c7786a196014d",
+        "dcce8e08f717ee4ac05cf48a5ce99eebffcf5229d656dcf430526b8024bd9095",
+        "974f2d33cd758a36d06286329732510e3e4be3fe15485dbe3bfa0bf5b31b614a",
+        "d274240b4aa50c49d8154d92ba55ec37f7b76ba92333b2c443bc2a5966a0ad8d",
+        "f023801ac7a33cc7227a1e09179f16c1138a73f4020431d67ff96681155d4d11",
+        "5c87faa1a63b257bd6fa1c3cccecfbe347ddfe616d14c75741a0830704e6b861",
+        "9ccf87768633f5e269ade7e10489d6f6444cd06115c5e3ce5fe7c2642b66190f",
+        "f4a012855ae8f6729645752ed2086588ce31a889d44805fa70285796fc338cad",
+        "826ea8eb960b5fb11ee01505726de64eecedf06f59c891d655dabeef27728831",
+        "e4884205f9005868451c33fe3bf07cac2a1e3a16925c81d17252dff681187774"
+      ],
+      "stop": "cap",
+      "method": "greedy",
+      "draftMs": 0,
+      "syncMs": 0,
+      "syncRows": 0,
+      "promptTokens": 35,
+      "generatedTokens": 64,
+      "firstTokenMs": 2216.4457,
+      "wallMs": 28362.3281,
+      "checkpointBytes": 0,
+      "peakWorkingSet": 22983540736,
+      "steps": [
+        {
+          "trimmed": 0,
+          "proposals": [],
+          "draft": 0,
+          "accepted": 0,
+          "committed": 1,
+          "replay": 0,
+          "ms": 447.508
+        },
+        {
+          "trimmed": 0,
+          "proposals": [],
+          "draft": 0,
+          "accepted": 0,
+          "committed": 1,
+          "replay": 0,
+          "ms": 479.382
+        },
+        {
+          "trimmed": 0,
+          "proposals": [],
+          "draft": 0,
+          "accepted": 0,
+          "committed": 1,
+          "replay": 0,
+          "ms": 391.637
+        },
+        {
+          "trimmed": 0,
+          "proposals": [],
+          "draft": 0,
+          "accepted": 0,
+          "committed": 1,
+          "replay": 0,
+          "ms": 431.45
+        },
+        {
+          "trimmed": 0,
+          "proposals": [],
+          "draft": 0,
+          "accepted": 0,
+          "committed": 1,
+          "replay": 0,
+          "ms": 404.36
+        },
+        {
+          "trimmed": 0,
+          "proposals": [],
+          "draft": 0,
+          "accepted": 0,
+          "committed": 1,
+          "replay": 0,
+          "ms": 402.51
+        },
+        {
+          "trimmed": 0,
+          "proposals": [],
+          "draft": 0,
+          "accepted": 0,
+          "committed": 1,
+          "replay": 0,
+          "ms": 424.294
+        },
+        {
+          "trimmed": 0,
+          "proposals": [],
+          "draft": 0,
+          "accepted": 0,
+          "committed": 1,
+          "replay": 0,
+          "ms": 367.245
+        },
+        {
+          "trimmed": 0,
+          "proposals": [],
+          "draft": 0,
+          "accepted": 0,
+          "committed": 1,
+          "replay": 0,
+          "ms": 382.77
+        },
+        {
+          "trimmed": 0,
+          "proposals": [],
+          "draft": 0,
+          "accepted": 0,
+          "committed": 1,
+          "replay": 0,
+          "ms": 423.521
+        },
+        {
+          "trimmed": 0,
+          "proposals": [],
+          "draft": 0,
+          "accepted": 0,
+          "committed": 1,
+          "replay": 0,
+          "ms": 401.123
+        },
+        {
+          "trimmed": 0,
+          "proposals": [],
+          "draft": 0,
+          "accepted": 0,
+          "committed": 1,
+          "replay": 0,
+          "ms": 428.082
+        },
+        {
+          "trimmed": 0,
+          "proposals": [],
+          "draft": 0,
+          "accepted": 0,
+          "committed": 1,
+          "replay": 0,
+          "ms": 394.555
+        },
+        {
+          "trimmed": 0,
+          "proposals": [],
+          "draft": 0,
+          "accepted": 0,
+          "committed": 1,
+          "replay": 0,
+          "ms": 418.23
+        },
+        {
+          "trimmed": 0,
+          "proposals": [],
+          "draft": 0,
+          "accepted": 0,
+          "committed": 1,
+          "replay": 0,
+          "ms": 397.687
+        },
+        {
+          "trimmed": 0,
+          "proposals": [],
+          "draft": 0,
+          "accepted": 0,
+          "committed": 1,
+          "replay": 0,
+          "ms": 390.635
+        },
+        {
+          "trimmed": 0,
+          "proposals": [],
+          "draft": 0,
+          "accepted": 0,
+          "committed": 1,
+          "replay": 0,
+          "ms": 377.815
+        },
+        {
+          "trimmed": 0,
+          "proposals": [],
+          "draft": 0,
+          "accepted": 0,
+          "committed": 1,
+          "replay": 0,
+          "ms": 402.635
+        },
+        {
+          "trimmed": 0,
+          "proposals": [],
+          "draft": 0,
+          "accepted": 0,
+          "committed": 1,
+          "replay": 0,
+          "ms": 392.436
+        },
+        {
+          "trimmed": 0,
+          "proposals": [],
+          "draft": 0,
+          "accepted": 0,
+          "committed": 1,
+          "replay": 0,
+          "ms": 436.984
+        },
+        {
+          "trimmed": 0,
+          "proposals": [],
+          "draft": 0,
+          "accepted": 0,
+          "committed": 1,
+          "replay": 0,
+          "ms": 399.512
+        },
+        {
+          "trimmed": 0,
+          "proposals": [],
+          "draft": 0,
+          "accepted": 0,
+          "committed": 1,
+          "replay": 0,
+          "ms": 442.971
+        },
+        {
+          "trimmed": 0,
+          "proposals": [],
+          "draft": 0,
+          "accepted": 0,
+          "committed": 1,
+          "replay": 0,
+          "ms": 400.924
+        },
+        {
+          "trimmed": 0,
+          "proposals": [],
+          "draft": 0,
+          "accepted": 0,
+          "committed": 1,
+          "replay": 0,
+          "ms": 415.241
+        },
+        {
+          "trimmed": 0,
+          "proposals": [],
+          "draft": 0,
+          "accepted": 0,
+          "committed": 1,
+          "replay": 0,
+          "ms": 403.604
+        },
+        {
+          "trimmed": 0,
+          "proposals": [],
+          "draft": 0,
+          "accepted": 0,
+          "committed": 1,
+          "replay": 0,
+          "ms": 435.287
+        },
+        {
+          "trimmed": 0,
+          "proposals": [],
+          "draft": 0,
+          "accepted": 0,
+          "committed": 1,
+          "replay": 0,
+          "ms": 427.816
+        },
+        {
+          "trimmed": 0,
+          "proposals": [],
+          "draft": 0,
+          "accepted": 0,
+          "committed": 1,
+          "replay": 0,
+          "ms": 409.895
+        },
+        {
+          "trimmed": 0,
+          "proposals": [],
+          "draft": 0,
+          "accepted": 0,
+          "committed": 1,
+          "replay": 0,
+          "ms": 396.92
+        },
+        {
+          "trimmed": 0,
+          "proposals": [],
+          "draft": 0,
+          "accepted": 0,
+          "committed": 1,
+          "replay": 0,
+          "ms": 369.594
+        },
+        {
+          "trimmed": 0,
+          "proposals": [],
+          "draft": 0,
+          "accepted": 0,
+          "committed": 1,
+          "replay": 0,
+          "ms": 425.372
+        },
+        {
+          "trimmed": 0,
+          "proposals": [],
+          "draft": 0,
+          "accepted": 0,
+          "committed": 1,
+          "replay": 0,
+          "ms": 406.222
+        },
+        {
+          "trimmed": 0,
+          "proposals": [],
+          "draft": 0,
+          "accepted": 0,
+          "committed": 1,
+          "replay": 0,
+          "ms": 406.206
+        },
+        {
+          "trimmed": 0,
+          "proposals": [],
+          "draft": 0,
+          "accepted": 0,
+          "committed": 1,
+          "replay": 0,
+          "ms": 411.42
+        },
+        {
+          "trimmed": 0,
+          "proposals": [],
+          "draft": 0,
+          "accepted": 0,
+          "committed": 1,
+          "replay": 0,
+          "ms": 406.182
+        },
+        {
+          "trimmed": 0,
+          "proposals": [],
+          "draft": 0,
+          "accepted": 0,
+          "committed": 1,
+          "replay": 0,
+          "ms": 424.647
+        },
+        {
+          "trimmed": 0,
+          "proposals": [],
+          "draft": 0,
+          "accepted": 0,
+          "committed": 1,
+          "replay": 0,
+          "ms": 418.569
+        },
+        {
+          "trimmed": 0,
+          "proposals": [],
+          "draft": 0,
+          "accepted": 0,
+          "committed": 1,
+          "replay": 0,
+          "ms": 396.123
+        },
+        {
+          "trimmed": 0,
+          "proposals": [],
+          "draft": 0,
+          "accepted": 0,
+          "committed": 1,
+          "replay": 0,
+          "ms": 425.137
+        },
+        {
+          "trimmed": 0,
+          "proposals": [],
+          "draft": 0,
+          "accepted": 0,
+          "committed": 1,
+          "replay": 0,
+          "ms": 414.446
+        },
+        {
+          "trimmed": 0,
+          "proposals": [],
+          "draft": 0,
+          "accepted": 0,
+          "committed": 1,
+          "replay": 0,
+          "ms": 421.828
+        },
+        {
+          "trimmed": 0,
+          "proposals": [],
+          "draft": 0,
+          "accepted": 0,
+          "committed": 1,
+          "replay": 0,
+          "ms": 398.813
+        },
+        {
+          "trimmed": 0,
+          "proposals": [],
+          "draft": 0,
+          "accepted": 0,
+          "committed": 1,
+          "replay": 0,
+          "ms": 420.243
+        },
+        {
+          "trimmed": 0,
+          "proposals": [],
+          "draft": 0,
+          "accepted": 0,
+          "committed": 1,
+          "replay": 0,
+          "ms": 426.583
+        },
+        {
+          "trimmed": 0,
+          "proposals": [],
+          "draft": 0,
+          "accepted": 0,
+          "committed": 1,
+          "replay": 0,
+          "ms": 441.725
+        },
+        {
+          "trimmed": 0,
+          "proposals": [],
+          "draft": 0,
+          "accepted": 0,
+          "committed": 1,
+          "replay": 0,
+          "ms": 439.031
+        },
+        {
+          "trimmed": 0,
+          "proposals": [],
+          "draft": 0,
+          "accepted": 0,
+          "committed": 1,
+          "replay": 0,
+          "ms": 396.539
+        },
+        {
+          "trimmed": 0,
+          "proposals": [],
+          "draft": 0,
+          "accepted": 0,
+          "committed": 1,
+          "replay": 0,
+          "ms": 414.113
+        },
+        {
+          "trimmed": 0,
+          "proposals": [],
+          "draft": 0,
+          "accepted": 0,
+          "committed": 1,
+          "replay": 0,
+          "ms": 402.037
+        },
+        {
+          "trimmed": 0,
+          "proposals": [],
+          "draft": 0,
+          "accepted": 0,
+          "committed": 1,
+          "replay": 0,
+          "ms": 411.069
+        },
+        {
+          "trimmed": 0,
+          "proposals": [],
+          "draft": 0,
+          "accepted": 0,
+          "committed": 1,
+          "replay": 0,
+          "ms": 407.11
+        },
+        {
+          "trimmed": 0,
+          "proposals": [],
+          "draft": 0,
+          "accepted": 0,
+          "committed": 1,
+          "replay": 0,
+          "ms": 374.976
+        },
+        {
+          "trimmed": 0,
+          "proposals": [],
+          "draft": 0,
+          "accepted": 0,
+          "committed": 1,
+          "replay": 0,
+          "ms": 398.509
+        },
+        {
+          "trimmed": 0,
+          "proposals": [],
+          "draft": 0,
+          "accepted": 0,
+          "committed": 1,
+          "replay": 0,
+          "ms": 419.023
+        },
+        {
+          "trimmed": 0,
+          "proposals": [],
+          "draft": 0,
+          "accepted": 0,
+          "committed": 1,
+          "replay": 0,
+          "ms": 415.833
+        },
+        {
+          "trimmed": 0,
+          "proposals": [],
+          "draft": 0,
+          "accepted": 0,
+          "committed": 1,
+          "replay": 0,
+          "ms": 430.011
+        },
+        {
+          "trimmed": 0,
+          "proposals": [],
+          "draft": 0,
+          "accepted": 0,
+          "committed": 1,
+          "replay": 0,
+          "ms": 386.049
+        },
+        {
+          "trimmed": 0,
+          "proposals": [],
+          "draft": 0,
+          "accepted": 0,
+          "committed": 1,
+          "replay": 0,
+          "ms": 451.715
+        },
+        {
+          "trimmed": 0,
+          "proposals": [],
+          "draft": 0,
+          "accepted": 0,
+          "committed": 1,
+          "replay": 0,
+          "ms": 508.174
+        },
+        {
+          "trimmed": 0,
+          "proposals": [],
+          "draft": 0,
+          "accepted": 0,
+          "committed": 1,
+          "replay": 0,
+          "ms": 421.908
+        },
+        {
+          "trimmed": 0,
+          "proposals": [],
+          "draft": 0,
+          "accepted": 0,
+          "committed": 1,
+          "replay": 0,
+          "ms": 424.789
+        },
+        {
+          "trimmed": 0,
+          "proposals": [],
+          "draft": 0,
+          "accepted": 0,
+          "committed": 1,
+          "replay": 0,
+          "ms": 451.509
+        },
+        {
+          "trimmed": 0,
+          "proposals": [],
+          "draft": 0,
+          "accepted": 0,
+          "committed": 1,
+          "replay": 0,
+          "ms": 452.217
+        }
+      ],
+      "tokens": [
+        1907,
+        1722,
+        8940,
+        14747,
+        1046,
+        1879,
+        16936,
+        210662,
+        57143,
+        2199,
+        1785,
+        5484,
+        1732,
+        1460,
+        1263,
+        9673,
+        80950,
+        1398,
+        20393,
+        3974,
+        1327,
+        68427,
+        210662,
+        1046,
+        1879,
+        16936,
+        210662,
+        202072,
+        20393,
+        12179,
+        1848,
+        2615,
+        3719,
+        2952,
+        23385,
+        1044,
+        10544,
+        1732,
+        13485,
+        2199,
+        1785,
+        1046,
+        1879,
+        68427,
+        210662,
+        1460,
+        1263,
+        24397,
+        80950,
+        1398,
+        20393,
+        1044,
+        1761,
+        1732,
+        4609,
+        1913,
+        10902,
+        20393,
+        12179,
+        1848,
+        2615,
+        3719,
+        1569,
+        23385
+      ],
+      "eog": [
+        2
+      ],
+      "hostMs": 28366.2736,
+      "drafted": 0,
+      "accepted": 0,
+      "acceptance": null,
+      "replayRows": 0,
+      "passes": 63,
+      "trimmed": 0,
+      "committedPerPass": 1,
+      "tps": 2.256514337410828,
+      "tokenHash": "17ef973f922086cee84b65b55f7cc97f60fbac3910c7a088ef5c8ad761e5c2b3",
+      "k": 0,
+      "workload": "physics",
+      "cap": 64,
+      "text": " are at room temperature. The metal spoon feels colder because it is a better conductor of heat than the wooden spoon. The metal spoon conducts heat away from your hand more quickly, making it feel colder. The wooden spoon is a poor conductor of heat, so it does not conduct heat away from your hand as quickly",
+      "matchesGreedy": true,
+      "matchesLogits": true,
+      "firstLogitDifference": null,
+      "speedupVsLocalGreedy": 1
+    },
+    {
+      "repeat": 1,
+      "link": "local",
+      "cost": {
+        "fixedUs": 0,
+        "rowUs": 0,
+        "baseUs": 400000,
+        "extraUs": 110000
+      },
+      "logitHashes": [
+        "663d6c8b8a5291111a167c8c3a1d5b19da7df2e7a05e329c9860730b5e9e8421",
+        "383b1bf5731be9f4a147a5b59a8c3faeb781d919961fd628c5682ba3e76b2c5a",
+        "f16ab4390d87444334d3cdbeaa1cbea856d9c6724baaeb04a2040f4576fe5689",
+        "3f723d176efeec757f333053e54e2c65e6f69213cdbbc61ce8595d11e4732f8b",
+        "dc818187809d1ac76261cd423526bef69aa8ff3bb5c6202ce2f78b2177ac8e7a",
+        "c6dbdd5028019bb9e01735df9ca070bc2db815d5c73cce1bd753eccc72aad395",
+        "7f2b8303aee4fa8dd4a7c054dea70e408346700be1e845e83ffc2d4895f5f2d4",
+        "a6f906266d7ae7c0cd6cd1fa8715bb777e4ea064234a05a405a63e238186d75c",
+        "0804e9e4c86bc06783164af5a11c9f7accb901ad28635de5a0aba12686020bdf",
+        "8b2bcd25ae15b3c66cf0e86206e0fd3406ba101e248bf65d490bbd0fc318ba76",
+        "6d7d947a572a91b69d6bfa119cd3b14744437aeeeebc1b24518dd0fcbd4d0c90",
+        "5ed6991f621ce2cff28988b128a086e12a9e53411a00887b6d0234f901656462",
+        "27e93f1b81530f63bd953fb97f188a6ecfdaddc8d885f44bd7fd739068de8d4d",
+        "310bfe860989efa46403bd1de12f851c328e6d38c1277dbc965c2ff85d21248a",
+        "d25ffe0775d491293f4c56517f896d2be7403e3f61d804097bbcc1c45deff56b",
+        "5a8ffd417e5943b723a7df6ff23ddcdd931eadc49f04d5083cd5f09bdc7dba6f",
+        "e94fc6c012563a80eaa2f20fc5a0b0041e3b0cfce006e1b2e41a5dc3a1913663",
+        "419c7bf534bfb5b76ffff907bf6397d93b6edf4b04042ba5181668cbd08a53bb",
+        "849209c569f78bbaa341c9ae0b06f3ad1ccc9e9acd7fa5457b9642348e27d82a",
+        "b6ea3a0df5e272f7bf93fd8c8e788176ed063cdef43c2d47eec1babfe4e04a91",
+        "948e9a1702a9402b518e2a42f7169a8c1557bbf908ba167fdc2c0704e8cce09a",
+        "694399f422d00e3d1330da0cf38bce1ffb514fad7243218a88f0323130036995",
+        "d1a2032c8090568ece38d13a42ac06777fabf2c38f593787cf01aff00f28a3c5",
+        "9557e9d1c6a979b9a9b9709bcd9004c6da2bde2ea2ce41d2769de32bb50b039d",
+        "3928a5b15741badc683f2c13b046b1dd3ebe8551a70c3ed19ae94ae499557c02",
+        "b755ef446fc9bbd45b98ad868f69caf1961bd5fea33f2636266813488ebcb7bc",
+        "aa980ae4dc4d43612bd9986d0d43243fc3532b6c3daab00016559ff7226b901f",
+        "5ea5fc0e76fb4e6682a872a246e47e9c9de2155afccb95fb91514df7576c9bca",
+        "a214fb6499c9d46d116dcd5c61a5c37d41bb4354d12ca57d8acca303efabc2d5",
+        "db15df95195516dee1fce63f55282840ab18cf077138e3152bc25b772356bbd3",
+        "9f34fd8ebe430ec19d06ad0bc79b0bef1511553c46b07ab7a573cc3f8234489b",
+        "3db1fed0b23bfe5dc48ffecc9625c985ea08b1799b68956f719513cc1e7704ba",
+        "b31d113af5e49cde3d63e08607a04efd7dad7af4aeab62485e49765564f6f5e1",
+        "1082b03bce8b37ae5fdac8e4c4e9ff04c7f3e939ae7f96754f990116da56fdd7",
+        "6c3ac09f2093f7c83d739215df8573356641db45e14d3d8230562ac0829223fa",
+        "9646b5a5f6e6cf1a4ef89490cead3e9b8412a042c90d242422bc9a089d9562b6",
+        "94f397faec0ab7e3ac7386aefd9b4460b60f55c92e8025f9cd01b5a9cff0d875",
+        "3927bb65d0bbe06febe1db3b59bf761572fb1945966018107a1c4059b97af313",
+        "2454f851e348cf4dc063eab10eee6662ca136b66002b7903ea092cc65b6e0d3f",
+        "faf9df21682edbe524041e43305974cf5b94bccfb1dc3d3ea16f50f4fdaa3c60",
+        "df8e088e879cd1a0adb47c84633da61213ecbbb34da7f658501e0608e1b9c53f",
+        "8fee405c11738c1cadc99a6b5107b900b9a649933453ad7cb36e3e46a1dafdf9",
+        "02ea6c38d3bc1c5a0acfcae411fd489bfdcc49a14aac740cc660c6124259aae1",
+        "c0695b067a437dfc561ee8f344a008214668a43c2eede9f9941ea27cf8ac8d2c",
+        "fad2df7ea43341e78c22409d8dcf4e6e50df5bd989cb0a555ce20a88b0b237a4",
+        "183be0925aba7298a659d18ecab2e79f87b5c70c77141919d2dac393da5c3e5c",
+        "10799a9a1fe18ed0b7a96bb980b2c57d643321e38b658c2334a37de5aa1e5d10",
+        "66cb981724c26d0f726d8c6dd85f8dcface02aacf82743a77b1fa075d76dc24b",
+        "52b38659a607e4a2bce9465bb2c6a88e391f401817c1e6e6efd5cc64189909f0",
+        "f870ff45eefe4ccd715feb168fd8139a58c0425336626d2b4019cf79282fc5d0",
+        "405ab41730d295f76a8408a89d4c73e7396f21b5f284fb1197e10c4437fee7fd",
+        "94d1b497515b05a8a30bafce8fa7a325aaf26dbd5c9a8151db6233397c82c46e",
+        "a30fc5b63ba14c9d5be14008acc405335955393be0a10ba0aab425bc8be54e5c",
+        "5c0899ce0f34acafcde7005d06a716ffc00f69ba7603c72b74d124e7c0d9fb3a",
+        "61a2da4df07ec8c787346e64cb0cd3b9345ed779733bbd97887c7786a196014d",
+        "dcce8e08f717ee4ac05cf48a5ce99eebffcf5229d656dcf430526b8024bd9095",
+        "974f2d33cd758a36d06286329732510e3e4be3fe15485dbe3bfa0bf5b31b614a",
+        "d274240b4aa50c49d8154d92ba55ec37f7b76ba92333b2c443bc2a5966a0ad8d",
+        "f023801ac7a33cc7227a1e09179f16c1138a73f4020431d67ff96681155d4d11",
+        "5c87faa1a63b257bd6fa1c3cccecfbe347ddfe616d14c75741a0830704e6b861",
+        "9ccf87768633f5e269ade7e10489d6f6444cd06115c5e3ce5fe7c2642b66190f",
+        "f4a012855ae8f6729645752ed2086588ce31a889d44805fa70285796fc338cad",
+        "826ea8eb960b5fb11ee01505726de64eecedf06f59c891d655dabeef27728831",
+        "e4884205f9005868451c33fe3bf07cac2a1e3a16925c81d17252dff681187774"
+      ],
+      "stop": "cap",
+      "method": "responsive",
+      "draftMs": 2434.2948,
+      "syncMs": 439.0773,
+      "syncRows": 97,
+      "promptTokens": 35,
+      "generatedTokens": 64,
+      "firstTokenMs": 2127.3501,
+      "wallMs": 21050.1901,
+      "checkpointBytes": 0,
+      "peakWorkingSet": 22995816448,
+      "steps": [
+        {
+          "elapsedUs": 680661,
+          "targetUs": 530944,
+          "draftUs": 139011,
+          "quote": {
+            "samples": 0,
+            "pairs": 0,
+            "baseUs": 400000,
+            "extraUs": 110000,
+            "headUs": 44000,
+            "change": 0,
+            "tokenUs": 310000
+          },
+          "gaps": [
+            2759,
+            3625,
+            5207
+          ],
+          "trimmed": 3,
+          "proposals": [
+            1320,
+            1327,
+            5303
+          ],
+          "draft": 3,
+          "accepted": 0,
+          "committed": 1,
+          "replay": 0,
+          "ms": 680.661
+        },
+        {
+          "elapsedUs": 512189,
+          "targetUs": 449432,
+          "draftUs": 46865,
+          "quote": {
+            "samples": 1,
+            "pairs": 0,
+            "baseUs": 388730,
+            "extraUs": 110467,
+            "headUs": 44467,
+            "change": 0,
+            "tokenUs": 350976
+          },
+          "gaps": [
+            1751
+          ],
+          "trimmed": 1,
+          "proposals": [
+            1327
+          ],
+          "draft": 1,
+          "accepted": 0,
+          "committed": 1,
+          "replay": 0,
+          "ms": 512.189
+        },
+        {
+          "elapsedUs": 480981,
+          "targetUs": 422695,
+          "draftUs": 41028,
+          "quote": {
+            "samples": 2,
+            "pairs": 0,
+            "baseUs": 390495,
+            "extraUs": 110867,
+            "headUs": 44867,
+            "change": 0,
+            "tokenUs": 367337
+          },
+          "gaps": [
+            1628
+          ],
+          "trimmed": 0,
+          "proposals": [
+            14747
+          ],
+          "draft": 1,
+          "accepted": 1,
+          "committed": 2,
+          "replay": 0,
+          "ms": 480.981
+        },
+        {
+          "elapsedUs": 540879,
+          "targetUs": 483943,
+          "draftUs": 42560,
+          "quote": {
+            "samples": 3,
+            "pairs": 0,
+            "baseUs": 373953,
+            "extraUs": 111001,
+            "headUs": 45001,
+            "change": 0,
+            "tokenUs": 338390
+          },
+          "gaps": [
+            61
+          ],
+          "trimmed": 0,
+          "proposals": [
+            1879
+          ],
+          "draft": 1,
+          "accepted": 1,
+          "committed": 2,
+          "replay": 0,
+          "ms": 540.879
+        },
+        {
+          "elapsedUs": 605935,
+          "targetUs": 509277,
+          "draftUs": 85148,
+          "quote": {
+            "samples": 4,
+            "pairs": 0,
+            "baseUs": 386638,
+            "extraUs": 110224,
+            "headUs": 44224,
+            "change": 0,
+            "tokenUs": 331160
+          },
+          "gaps": [
+            2985,
+            1512
+          ],
+          "trimmed": 1,
+          "proposals": [
+            210662,
+            1460
+          ],
+          "draft": 2,
+          "accepted": 1,
+          "committed": 2,
+          "replay": 0,
+          "ms": 605.935
+        },
+        {
+          "elapsedUs": 691344,
+          "targetUs": 548204,
+          "draftUs": 124071,
+          "quote": {
+            "samples": 5,
+            "pairs": 0,
+            "baseUs": 388787,
+            "extraUs": 109207,
+            "headUs": 43207,
+            "change": 0,
+            "tokenUs": 327899
+          },
+          "gaps": [
+            3052,
+            14319,
+            876
+          ],
+          "trimmed": 1,
+          "proposals": [
+            2199,
+            1785,
+            1376
+          ],
+          "draft": 3,
+          "accepted": 2,
+          "committed": 3,
+          "replay": 0,
+          "ms": 691.344
+        },
+        {
+          "elapsedUs": 535909,
+          "targetUs": 483387,
+          "draftUs": 41990,
+          "quote": {
+            "samples": 6,
+            "pairs": 0,
+            "baseUs": 388787,
+            "extraUs": 109140,
+            "headUs": 43140,
+            "change": 0,
+            "tokenUs": 313764
+          },
+          "gaps": [
+            719
+          ],
+          "trimmed": 1,
+          "proposals": [
+            1327
+          ],
+          "draft": 1,
+          "accepted": 0,
+          "committed": 1,
+          "replay": 0,
+          "ms": 535.909
+        },
+        {
+          "elapsedUs": 495252,
+          "targetUs": 441912,
+          "draftUs": 35886,
+          "quote": {
+            "samples": 7,
+            "pairs": 0,
+            "baseUs": 388787,
+            "extraUs": 109083,
+            "headUs": 43083,
+            "change": 0,
+            "tokenUs": 322915
+          },
+          "gaps": [
+            1324
+          ],
+          "trimmed": 0,
+          "proposals": [
+            1460
+          ],
+          "draft": 1,
+          "accepted": 1,
+          "committed": 2,
+          "replay": 0,
+          "ms": 495.252
+        },
+        {
+          "elapsedUs": 467581,
+          "targetUs": 421262,
+          "draftUs": 33953,
+          "quote": {
+            "samples": 8,
+            "pairs": 0,
+            "baseUs": 393366,
+            "extraUs": 108850,
+            "headUs": 42850,
+            "change": 0,
+            "tokenUs": 318465
+          },
+          "gaps": [
+            471
+          ],
+          "trimmed": 0,
+          "proposals": [
+            9673
+          ],
+          "draft": 1,
+          "accepted": 1,
+          "committed": 2,
+          "replay": 0,
+          "ms": 467.581
+        },
+        {
+          "elapsedUs": 486470,
+          "targetUs": 425968,
+          "draftUs": 40999,
+          "quote": {
+            "samples": 9,
+            "pairs": 0,
+            "baseUs": 388787,
+            "extraUs": 108608,
+            "headUs": 42608,
+            "change": 0,
+            "tokenUs": 310150
+          },
+          "gaps": [
+            603
+          ],
+          "trimmed": 0,
+          "proposals": [
+            1398
+          ],
+          "draft": 1,
+          "accepted": 1,
+          "committed": 2,
+          "replay": 0,
+          "ms": 486.47
+        },
+        {
+          "elapsedUs": 511518,
+          "targetUs": 456086,
+          "draftUs": 44072,
+          "quote": {
+            "samples": 10,
+            "pairs": 0,
+            "baseUs": 379471,
+            "extraUs": 108337,
+            "headUs": 42337,
+            "change": 0,
+            "tokenUs": 300167
+          },
+          "gaps": [
+            32
+          ],
+          "trimmed": 1,
+          "proposals": [
+            1044
+          ],
+          "draft": 1,
+          "accepted": 0,
+          "committed": 1,
+          "replay": 0,
+          "ms": 511.518
+        },
+        {
+          "elapsedUs": 629358,
+          "targetUs": 525672,
+          "draftUs": 82868,
+          "quote": {
+            "samples": 11,
+            "pairs": 0,
+            "baseUs": 393366,
+            "extraUs": 108526,
+            "headUs": 42526,
+            "change": 0,
+            "tokenUs": 315004
+          },
+          "gaps": [
+            2299,
+            2884
+          ],
+          "trimmed": 1,
+          "proposals": [
+            1327,
+            16936
+          ],
+          "draft": 2,
+          "accepted": 1,
+          "committed": 2,
+          "replay": 0,
+          "ms": 629.358
+        },
+        {
+          "elapsedUs": 643659,
+          "targetUs": 541574,
+          "draftUs": 83791,
+          "quote": {
+            "samples": 12,
+            "pairs": 0,
+            "baseUs": 393366,
+            "extraUs": 108284,
+            "headUs": 42284,
+            "change": 0,
+            "tokenUs": 314111
+          },
+          "gaps": [
+            2278,
+            2463
+          ],
+          "trimmed": 0,
+          "proposals": [
+            210662,
+            1046
+          ],
+          "draft": 2,
+          "accepted": 2,
+          "committed": 3,
+          "replay": 0,
+          "ms": 643.659
+        },
+        {
+          "elapsedUs": 624958,
+          "targetUs": 515974,
+          "draftUs": 95761,
+          "quote": {
+            "samples": 12,
+            "pairs": 3,
+            "baseUs": 395446,
+            "extraUs": 114248,
+            "headUs": 42248,
+            "change": 0,
+            "tokenUs": 296236
+          },
+          "gaps": [
+            5512,
+            779
+          ],
+          "trimmed": 1,
+          "proposals": [
+            16936,
+            1460
+          ],
+          "draft": 2,
+          "accepted": 1,
+          "committed": 2,
+          "replay": 0,
+          "ms": 624.958
+        },
+        {
+          "elapsedUs": 540323,
+          "targetUs": 484147,
+          "draftUs": 44292,
+          "quote": {
+            "samples": 12,
+            "pairs": 4,
+            "baseUs": 394991,
+            "extraUs": 114703,
+            "headUs": 42248,
+            "change": 0,
+            "tokenUs": 290691
+          },
+          "gaps": [
+            1925
+          ],
+          "trimmed": 1,
+          "proposals": [
+            1460
+          ],
+          "draft": 1,
+          "accepted": 0,
+          "committed": 1,
+          "replay": 0,
+          "ms": 540.323
+        },
+        {
+          "elapsedUs": 634720,
+          "targetUs": 530150,
+          "draftUs": 91365,
+          "quote": {
+            "samples": 12,
+            "pairs": 4,
+            "baseUs": 415754,
+            "extraUs": 107824,
+            "headUs": 42456,
+            "change": 0,
+            "tokenUs": 305015
+          },
+          "gaps": [
+            6614,
+            1783
+          ],
+          "trimmed": 1,
+          "proposals": [
+            20393,
+            1848
+          ],
+          "draft": 2,
+          "accepted": 1,
+          "committed": 2,
+          "replay": 0,
+          "ms": 634.72
+        },
+        {
+          "elapsedUs": 666011,
+          "targetUs": 555856,
+          "draftUs": 95884,
+          "quote": {
+            "samples": 12,
+            "pairs": 5,
+            "baseUs": 402632,
+            "extraUs": 114385,
+            "headUs": 42456,
+            "change": 0,
+            "tokenUs": 307435
+          },
+          "gaps": [
+            6951,
+            6718
+          ],
+          "trimmed": 1,
+          "proposals": [
+            1848,
+            1327
+          ],
+          "draft": 2,
+          "accepted": 1,
+          "committed": 2,
+          "replay": 0,
+          "ms": 666.011
+        },
+        {
+          "elapsedUs": 659668,
+          "targetUs": 558923,
+          "draftUs": 86099,
+          "quote": {
+            "samples": 12,
+            "pairs": 5,
+            "baseUs": 411034,
+            "extraUs": 116873,
+            "headUs": 42456,
+            "change": 0,
+            "tokenUs": 313939
+          },
+          "gaps": [
+            3901,
+            233
+          ],
+          "trimmed": 1,
+          "proposals": [
+            3719,
+            1046
+          ],
+          "draft": 2,
+          "accepted": 1,
+          "committed": 2,
+          "replay": 0,
+          "ms": 659.668
+        },
+        {
+          "elapsedUs": 563203,
+          "targetUs": 503418,
+          "draftUs": 46196,
+          "quote": {
+            "samples": 12,
+            "pairs": 6,
+            "baseUs": 413093,
+            "extraUs": 121406,
+            "headUs": 42889,
+            "change": 0,
+            "tokenUs": 325534
+          },
+          "gaps": [
+            415
+          ],
+          "trimmed": 0,
+          "proposals": [
+            23385
+          ],
+          "draft": 1,
+          "accepted": 1,
+          "committed": 2,
+          "replay": 0,
+          "ms": 563.203
+        },
+        {
+          "elapsedUs": 591400,
+          "targetUs": 534714,
+          "draftUs": 44740,
+          "quote": {
+            "samples": 12,
+            "pairs": 6,
+            "baseUs": 416535,
+            "extraUs": 122187,
+            "headUs": 43670,
+            "change": 0,
+            "tokenUs": 317465
+          },
+          "gaps": [
+            1379
+          ],
+          "trimmed": 1,
+          "proposals": [
+            1761
+          ],
+          "draft": 1,
+          "accepted": 0,
+          "committed": 1,
+          "replay": 0,
+          "ms": 591.4
+        },
+        {
+          "elapsedUs": 605185,
+          "targetUs": 548225,
+          "draftUs": 42129,
+          "quote": {
+            "samples": 12,
+            "pairs": 6,
+            "baseUs": 441875,
+            "extraUs": 109983,
+            "headUs": 44136,
+            "change": 0,
+            "tokenUs": 330985
+          },
+          "gaps": [
+            252
+          ],
+          "trimmed": 1,
+          "proposals": [
+            2615
+          ],
+          "draft": 1,
+          "accepted": 0,
+          "committed": 1,
+          "replay": 0,
+          "ms": 605.185
+        },
+        {
+          "elapsedUs": 845047,
+          "targetUs": 677813,
+          "draftUs": 147131,
+          "quote": {
+            "samples": 12,
+            "pairs": 6,
+            "baseUs": 470273,
+            "extraUs": 95784,
+            "headUs": 44136,
+            "change": 0,
+            "tokenUs": 345336
+          },
+          "gaps": [
+            4848,
+            7652,
+            13115
+          ],
+          "trimmed": 0,
+          "proposals": [
+            13485,
+            2199,
+            1785
+          ],
+          "draft": 3,
+          "accepted": 3,
+          "committed": 4,
+          "replay": 0,
+          "ms": 845.047
+        },
+        {
+          "elapsedUs": 768687,
+          "targetUs": 610229,
+          "draftUs": 145702,
+          "quote": {
+            "samples": 12,
+            "pairs": 5,
+            "baseUs": 499303,
+            "extraUs": 91744,
+            "headUs": 44387,
+            "change": 0,
+            "tokenUs": 340570
+          },
+          "gaps": [
+            3115,
+            4002,
+            2524
+          ],
+          "trimmed": 2,
+          "proposals": [
+            1879,
+            16936,
+            210662
+          ],
+          "draft": 3,
+          "accepted": 1,
+          "committed": 2,
+          "replay": 0,
+          "ms": 768.687
+        },
+        {
+          "elapsedUs": 633951,
+          "targetUs": 524191,
+          "draftUs": 93931,
+          "quote": {
+            "samples": 12,
+            "pairs": 4,
+            "baseUs": 505262,
+            "extraUs": 86306,
+            "headUs": 44908,
+            "change": 0,
+            "tokenUs": 333542
+          },
+          "gaps": [
+            8799,
+            1970
+          ],
+          "trimmed": 1,
+          "proposals": [
+            210662,
+            57143
+          ],
+          "draft": 2,
+          "accepted": 1,
+          "committed": 2,
+          "replay": 0,
+          "ms": 633.951
+        },
+        {
+          "elapsedUs": 561894,
+          "targetUs": 502504,
+          "draftUs": 45257,
+          "quote": {
+            "samples": 12,
+            "pairs": 4,
+            "baseUs": 505262,
+            "extraUs": 86852,
+            "headUs": 45454,
+            "change": 0,
+            "tokenUs": 334054
+          },
+          "gaps": [
+            918
+          ],
+          "trimmed": 0,
+          "proposals": [
+            1263
+          ],
+          "draft": 1,
+          "accepted": 1,
+          "committed": 2,
+          "replay": 0,
+          "ms": 561.894
+        },
+        {
+          "elapsedUs": 771626,
+          "targetUs": 588819,
+          "draftUs": 159640,
+          "quote": {
+            "samples": 12,
+            "pairs": 5,
+            "baseUs": 490433,
+            "extraUs": 89638,
+            "headUs": 45454,
+            "change": 0,
+            "tokenUs": 336981
+          },
+          "gaps": [
+            8505,
+            2444,
+            6170
+          ],
+          "trimmed": 0,
+          "proposals": [
+            80950,
+            1398,
+            20393
+          ],
+          "draft": 3,
+          "accepted": 3,
+          "committed": 4,
+          "replay": 0,
+          "ms": 771.626
+        },
+        {
+          "elapsedUs": 691033,
+          "targetUs": 542781,
+          "draftUs": 129161,
+          "quote": {
+            "samples": 12,
+            "pairs": 3,
+            "baseUs": 441179,
+            "extraUs": 106056,
+            "headUs": 45454,
+            "change": 0,
+            "tokenUs": 310319
+          },
+          "gaps": [
+            3871,
+            4600,
+            1042
+          ],
+          "trimmed": 1,
+          "proposals": [
+            1761,
+            1732,
+            8499
+          ],
+          "draft": 3,
+          "accepted": 2,
+          "committed": 3,
+          "replay": 0,
+          "ms": 691.033
+        },
+        {
+          "elapsedUs": 638935,
+          "targetUs": 528236,
+          "draftUs": 97435,
+          "quote": {
+            "samples": 12,
+            "pairs": 4,
+            "baseUs": 452644,
+            "extraUs": 98568,
+            "headUs": 45454,
+            "change": 0,
+            "tokenUs": 297042
+          },
+          "gaps": [
+            8161,
+            1003
+          ],
+          "trimmed": 1,
+          "proposals": [
+            1913,
+            10938
+          ],
+          "draft": 2,
+          "accepted": 1,
+          "committed": 2,
+          "replay": 0,
+          "ms": 638.935
+        },
+        {
+          "elapsedUs": 624527,
+          "targetUs": 509211,
+          "draftUs": 95642,
+          "quote": {
+            "samples": 12,
+            "pairs": 4,
+            "baseUs": 435272,
+            "extraUs": 99049,
+            "headUs": 45935,
+            "change": 0,
+            "tokenUs": 289540
+          },
+          "gaps": [
+            5011,
+            381
+          ],
+          "trimmed": 0,
+          "proposals": [
+            20393,
+            12179
+          ],
+          "draft": 2,
+          "accepted": 2,
+          "committed": 3,
+          "replay": 0,
+          "ms": 624.527
+        },
+        {
+          "elapsedUs": 768699,
+          "targetUs": 617977,
+          "draftUs": 131687,
+          "quote": {
+            "samples": 12,
+            "pairs": 4,
+            "baseUs": 435272,
+            "extraUs": 99049,
+            "headUs": 45935,
+            "change": 0,
+            "tokenUs": 281497
+          },
+          "gaps": [
+            9081,
+            4195,
+            393
+          ],
+          "trimmed": 1,
+          "proposals": [
+            2615,
+            3719,
+            1044
+          ],
+          "draft": 3,
+          "accepted": 2,
+          "committed": 3,
+          "replay": 0,
+          "ms": 768.699
+        },
+        {
+          "elapsedUs": 450023,
+          "targetUs": 448726,
+          "draftUs": 0,
+          "quote": {
+            "samples": 12,
+            "pairs": 4,
+            "baseUs": 429920,
+            "extraUs": 101725,
+            "headUs": 45935,
+            "change": 0,
+            "tokenUs": 276639
+          },
+          "gaps": [],
+          "trimmed": 0,
+          "proposals": [],
+          "draft": 0,
+          "accepted": 0,
+          "committed": 1,
+          "replay": 0,
+          "ms": 450.023
+        }
+      ],
+      "tokens": [
+        1907,
+        1722,
+        8940,
+        14747,
+        1046,
+        1879,
+        16936,
+        210662,
+        57143,
+        2199,
+        1785,
+        5484,
+        1732,
+        1460,
+        1263,
+        9673,
+        80950,
+        1398,
+        20393,
+        3974,
+        1327,
+        68427,
+        210662,
+        1046,
+        1879,
+        16936,
+        210662,
+        202072,
+        20393,
+        12179,
+        1848,
+        2615,
+        3719,
+        2952,
+        23385,
+        1044,
+        10544,
+        1732,
+        13485,
+        2199,
+        1785,
+        1046,
+        1879,
+        68427,
+        210662,
+        1460,
+        1263,
+        24397,
+        80950,
+        1398,
+        20393,
+        1044,
+        1761,
+        1732,
+        4609,
+        1913,
+        10902,
+        20393,
+        12179,
+        1848,
+        2615,
+        3719,
+        1569,
+        23385
+      ],
+      "eog": [
+        2
+      ],
+      "hostMs": 21053.9295,
+      "drafted": 54,
+      "accepted": 32,
+      "acceptance": 0.5925925925925926,
+      "replayRows": 0,
+      "passes": 31,
+      "trimmed": 22,
+      "committedPerPass": 2.032258064516129,
+      "tps": 3.0403525904500026,
+      "tokenHash": "17ef973f922086cee84b65b55f7cc97f60fbac3910c7a088ef5c8ad761e5c2b3",
+      "k": "responsive",
+      "workload": "physics",
+      "cap": 64,
+      "text": " are at room temperature. The metal spoon feels colder because it is a better conductor of heat than the wooden spoon. The metal spoon conducts heat away from your hand more quickly, making it feel colder. The wooden spoon is a poor conductor of heat, so it does not conduct heat away from your hand as quickly",
+      "matchesGreedy": true,
+      "matchesLogits": true,
+      "firstLogitDifference": null,
+      "speedupVsLocalGreedy": 1.347366839219186
+    },
+    {
+      "repeat": 1,
+      "link": "local",
+      "cost": {
+        "fixedUs": 0,
+        "rowUs": 0,
+        "baseUs": 400000,
+        "extraUs": 110000
+      },
+      "logitHashes": [
+        "ab605972ceed48ad123394ee148fb786e503a7cba2732c40fa94cec3d4703c17",
+        "a85e30f41518bf2fffb56f3c3732321b4ef1ecf2bb3c27a14bb9481a334ef03d",
+        "384a0e66644740068eb1ed6166b813f777185488107dd9c722a712a821e2d82b",
+        "def0b0d79a453fc964027231890d1564bd8eaec78e35f4c61a73526c59cfc8ed",
+        "58a8a1b14a681b5e6e6fa3f4d155827c88c07ab7293d5705d6a31e4d09698969",
+        "239c6df217fd9a80700dc4a159c28825b9d4d53e00681447dd45b37530444f56",
+        "bb8a96deb5a58530461aa25b8bc730db4428764092a18756319776e0d9fe0bef",
+        "35660c3299054c08dbd40df07362bd3eeaf26f7d7a339cceaabe2b37d6f01ac0",
+        "f84e2a5b0f5d9b2f41cbf2e06914276d5d010f2c6561451a2f580436b1e6dcfc",
+        "897ab173eb465eaacdd840bf5a28d760f69881ab69d5217fe097169e2bc84667",
+        "a8c348dedb31004f46674a221b5fb6e370959081d69c9e08d856f7ca2dc14d22",
+        "f99e46375a127cd5702a9052da66cb813d43a1db4f19bf1dddb8bd3bee41d612",
+        "412da5e2f9c7ecb9aeb656ba691931d4251a6d560ed92c55ca35037154877ac6",
+        "894f34eb7354731786fe275ea2fd16d8465a579471003c154d205bbbded1d57e",
+        "d598596af900249807d4877eb671841d767597fdc8f9484566e32502489f4a67",
+        "6db82f6f1e1c56071c781f273388b4535b3bad2d7bfa43ea576337dab8785223",
+        "b23398a55dcf80fa87116fef3815fac8c2b6642c92706e5866dedc7d61587e63",
+        "baea71b44d7e830ddbba934e950736e3bbe45287e316bd56f838b97905e52f89",
+        "a3a01b9ed1a306d3c247d3cd70c1e451cf9d216a5bbcb4fc6f5f3907c4feff3a",
+        "51dea51e6dc2d114854a7e0434acdee4679444a0a2754c19c8710b154c048b24",
+        "701f312c9afc319f740f8d2f2ce3746ba759525d6c411b5429083ed799b77936",
+        "bf2e2fc310d91b37983a9609cf4e4dcf3e7756fe89801683f37b2fe93bb23802",
+        "bf8716877695ee165daabb433d79666f4fa6651212895cb214c6927e51780c84",
+        "0ba68427885cc4ca910ddf7ad7fda4c52dc86ce1fd9f0b4f1bca09dff349cf70",
+        "a74c7bbe3b1374210be374439050df68f0c3ca00fc4501ddc6b107c583a22fb9",
+        "8ee1946b4bdfff2f5158582e6f7f9490b74c2f8ed3a1bd638f820de6764ed87b",
+        "d705956121f0c103787c8071ab1ff6162d7f4a34909dc2443fe96d8d4dee6b8f",
+        "d7093afcc8d40c479c0a9aefff496d4632be3a51643b8013460aa735c2353104",
+        "84c9a03e7aecafd9cec9c810dd9ccbb7553325399fa5e23cd294bc002eb4f907",
+        "5b274b35f5e2735be67a96629400dcb0d2cb7cf78f6ac2e1a7509cf2d781071c",
+        "0881d040b174bb4d636ff7e887697368cc7a95e8d1aa82fc65218252b8ee8602",
+        "0c027f65e3ca1881f82f5763f0932b9924801e020b53d930e6f5e7010429b374",
+        "aeeaca3ee19dea768ff9ffb1cc5a8c538340614d8b9cad0974089fa2fab7c069",
+        "ab4480445070b7886d837506b581c89915ce1d4bf1883d2df4eb749a0d663a07",
+        "9c7ed6c1269391bf540465d354bf69bd31d9de580b4c3fb2e841dacd5acc81f1",
+        "13bf68ad8f000c281b8dbfc0933f29b6134b0e9fb08b086dc5bafcdbacab6d4a",
+        "70ffc1e5b95ddeac7e348f83c43bed01642c8c2ba1474b3871a44437b3bf6f74",
+        "4e0466a842ba1042957733ce0991fa39ed57b5b7bdef98895617291fdc99a782",
+        "4edf5b4a120d8bd4693aa5f88810fb7cbc4a993d7e627399d9bfe31b541db4d0",
+        "e9a8e90a987b00e25ff243f049f44f3c4e23d666bd4b7013f3eb732c5f961ced",
+        "b1c41dc8f49af3ea7d992c6d567872e616a96c5305b8ef9eb28ce34f5da5ada4",
+        "d0c31928a471b648810166d0fd90ada1f34e64fa962d63c152f2e08943352c65",
+        "9baa13f57566ace3f674246bf84b9c7fdbc35f3e50cc63489b97ea2341d53961",
+        "6d36b0f9c6fe917297e0ac717e1d4df6922b4638b58d5e4afd9e088854021c3b",
+        "9b4c5eb6ce6293cd86d82a12eeb7b5eec1f7a2a3e1df301094f9eab7e1e5671f",
+        "a4a2b6c09c654d037811d6f9ae1c82e6ddd3a9cb76a736474c382a270910c353",
+        "2a6a2136ae3a94161b9b36d522b1f84d323807406d8109128b2f44430fb5df6b",
+        "d9674ce3241b26bd9ee0741887a92091a9be832afc58d0881b8068fc159a2229",
+        "9e7a4cd8e3096683f452317d5522a1c11ce23d84dee8e42e36cb3f419387467f",
+        "5b927ef22dcf8b5074e1d683e62ab2a471b6df551d69aa38c69f28852d2f8f87",
+        "cfec0a2df1c77c49df512fc80f0324f6aaea9efea9c3c7fef81a6c6a3b89d99a",
+        "7803d0a33a48019637403875cc927cd478b3c53a01cd4b7264da0d980747afe5",
+        "3a6d2ca3001f3eb20aacbdba939d461fc5d093037a64b1f17d00fa7c7cc7d049",
+        "ef3b7ef35d06c9ea672d9d28d0be8091260fd3fbac5285c3f49b4c53a9558013",
+        "bbdd2ff2bb2c651b2509aec2d7b62458acf21664cff41de20ef6562e5f58a35a",
+        "5bd5e8926b298337fcaf473c263814260aecf6b16d69963b1338aa2d94208057",
+        "445cec39bb1be1ff18263079e958b236ef639faddbcfb97400c024edc4a8b19d",
+        "9f7b6ff622f28e12a3e48536e0d083fba73c7ddb60fbae6810e08c9c908acf09",
+        "5f0def3088e6ba8cedfe4834723223f503a0cf09eead0c0f73fe82e344b29649",
+        "d333bf73c24c1e38686edc05162eab59f27128748197167f6f84fc9a72ad9398",
+        "cae82063c104c64eb1598ceb64ba9383140fc85801a9ef549f80816d6a11728a",
+        "8def704f1da00fdddd4e6ed8964c326c162d9d1a4e843620e466c7a4d60c8afa",
+        "7649aed8352dccbcc1bf68283311c17ae711944bde5a276188b30168b3cc2a37",
+        "13757c70c44c04535bd799625dc88256c3e888c2919262b6241329d8a722bb52"
+      ],
+      "stop": "cap",
+      "method": "responsive",
+      "draftMs": 2636.9061,
+      "syncMs": 464.7875,
+      "syncRows": 100,
+      "promptTokens": 39,
+      "generatedTokens": 64,
+      "firstTokenMs": 2693.0398,
+      "wallMs": 21809.7874,
+      "checkpointBytes": 0,
+      "peakWorkingSet": 23002566656,
+      "steps": [
+        {
+          "elapsedUs": 617188,
+          "targetUs": 549802,
+          "draftUs": 47230,
+          "quote": {
+            "samples": 0,
+            "pairs": 0,
+            "baseUs": 400000,
+            "extraUs": 110000,
+            "headUs": 44000,
+            "change": 0,
+            "tokenUs": 310000
+          },
+          "gaps": [
+            378
+          ],
+          "trimmed": 1,
+          "proposals": [
+            31024
+          ],
+          "draft": 1,
+          "accepted": 0,
+          "committed": 1,
+          "replay": 0,
+          "ms": 617.188
+        },
+        {
+          "elapsedUs": 702074,
+          "targetUs": 595962,
+          "draftUs": 94136,
+          "quote": {
+            "samples": 1,
+            "pairs": 0,
+            "baseUs": 420791,
+            "extraUs": 110646,
+            "headUs": 44646,
+            "change": 0,
+            "tokenUs": 344418
+          },
+          "gaps": [
+            2278,
+            1054
+          ],
+          "trimmed": 2,
+          "proposals": [
+            11189,
+            2258
+          ],
+          "draft": 2,
+          "accepted": 0,
+          "committed": 1,
+          "replay": 0,
+          "ms": 702.074
+        },
+        {
+          "elapsedUs": 610924,
+          "targetUs": 550096,
+          "draftUs": 48243,
+          "quote": {
+            "samples": 2,
+            "pairs": 0,
+            "baseUs": 429982,
+            "extraUs": 111049,
+            "headUs": 45049,
+            "change": 0,
+            "tokenUs": 380143
+          },
+          "gaps": [
+            1927
+          ],
+          "trimmed": 1,
+          "proposals": [
+            10886
+          ],
+          "draft": 1,
+          "accepted": 0,
+          "committed": 1,
+          "replay": 0,
+          "ms": 610.924
+        },
+        {
+          "elapsedUs": 602407,
+          "targetUs": 544200,
+          "draftUs": 45838,
+          "quote": {
+            "samples": 3,
+            "pairs": 0,
+            "baseUs": 496681,
+            "extraUs": 111384,
+            "headUs": 45384,
+            "change": 0,
+            "tokenUs": 437579
+          },
+          "gaps": [
+            1150
+          ],
+          "trimmed": 1,
+          "proposals": [
+            10886
+          ],
+          "draft": 1,
+          "accepted": 0,
+          "committed": 1,
+          "replay": 0,
+          "ms": 602.407
+        },
+        {
+          "elapsedUs": 779737,
+          "targetUs": 623018,
+          "draftUs": 134076,
+          "quote": {
+            "samples": 4,
+            "pairs": 0,
+            "baseUs": 493625,
+            "extraUs": 111574,
+            "headUs": 45574,
+            "change": 0,
+            "tokenUs": 449955
+          },
+          "gaps": [
+            3886,
+            2610,
+            426
+          ],
+          "trimmed": 1,
+          "proposals": [
+            1354,
+            11189,
+            10886
+          ],
+          "draft": 3,
+          "accepted": 2,
+          "committed": 3,
+          "replay": 0,
+          "ms": 779.737
+        },
+        {
+          "elapsedUs": 609804,
+          "targetUs": 554838,
+          "draftUs": 44249,
+          "quote": {
+            "samples": 5,
+            "pairs": 0,
+            "baseUs": 490569,
+            "extraUs": 111704,
+            "headUs": 45704,
+            "change": 0,
+            "tokenUs": 413492
+          },
+          "gaps": [
+            608
+          ],
+          "trimmed": 1,
+          "proposals": [
+            2818
+          ],
+          "draft": 1,
+          "accepted": 0,
+          "committed": 1,
+          "replay": 0,
+          "ms": 609.804
+        },
+        {
+          "elapsedUs": 790976,
+          "targetUs": 627393,
+          "draftUs": 134767,
+          "quote": {
+            "samples": 6,
+            "pairs": 0,
+            "baseUs": 490569,
+            "extraUs": 111471,
+            "headUs": 45471,
+            "change": 0,
+            "tokenUs": 425043
+          },
+          "gaps": [
+            9677,
+            7903,
+            6937
+          ],
+          "trimmed": 0,
+          "proposals": [
+            1320,
+            6231,
+            1058
+          ],
+          "draft": 3,
+          "accepted": 3,
+          "committed": 4,
+          "replay": 0,
+          "ms": 790.976
+        },
+        {
+          "elapsedUs": 858909,
+          "targetUs": 681220,
+          "draftUs": 150905,
+          "quote": {
+            "samples": 7,
+            "pairs": 0,
+            "baseUs": 490569,
+            "extraUs": 111169,
+            "headUs": 45169,
+            "change": 0,
+            "tokenUs": 380981
+          },
+          "gaps": [
+            8510,
+            3694,
+            11980
+          ],
+          "trimmed": 0,
+          "proposals": [
+            2978,
+            1913,
+            1320
+          ],
+          "draft": 3,
+          "accepted": 3,
+          "committed": 4,
+          "replay": 0,
+          "ms": 858.909
+        },
+        {
+          "elapsedUs": 753248,
+          "targetUs": 643036,
+          "draftUs": 94095,
+          "quote": {
+            "samples": 8,
+            "pairs": 3,
+            "baseUs": 502260,
+            "extraUs": 99944,
+            "headUs": 45635,
+            "change": 0,
+            "tokenUs": 346909
+          },
+          "gaps": [
+            7396,
+            657
+          ],
+          "trimmed": 1,
+          "proposals": [
+            1058,
+            2818
+          ],
+          "draft": 2,
+          "accepted": 1,
+          "committed": 2,
+          "replay": 0,
+          "ms": 753.248
+        },
+        {
+          "elapsedUs": 807595,
+          "targetUs": 645798,
+          "draftUs": 150248,
+          "quote": {
+            "samples": 9,
+            "pairs": 3,
+            "baseUs": 511246,
+            "extraUs": 100418,
+            "headUs": 46109,
+            "change": 0,
+            "tokenUs": 352178
+          },
+          "gaps": [
+            3310,
+            4582,
+            999
+          ],
+          "trimmed": 3,
+          "proposals": [
+            7337,
+            12992,
+            3161
+          ],
+          "draft": 3,
+          "accepted": 0,
+          "committed": 1,
+          "replay": 0,
+          "ms": 807.595
+        },
+        {
+          "elapsedUs": 790134,
+          "targetUs": 628672,
+          "draftUs": 132088,
+          "quote": {
+            "samples": 10,
+            "pairs": 4,
+            "baseUs": 510894,
+            "extraUs": 100844,
+            "headUs": 46183,
+            "change": 0,
+            "tokenUs": 369486
+          },
+          "gaps": [
+            6549,
+            4247,
+            356
+          ],
+          "trimmed": 0,
+          "proposals": [
+            12992,
+            1041,
+            2818
+          ],
+          "draft": 3,
+          "accepted": 3,
+          "committed": 4,
+          "replay": 0,
+          "ms": 790.134
+        },
+        {
+          "elapsedUs": 793390,
+          "targetUs": 624169,
+          "draftUs": 143104,
+          "quote": {
+            "samples": 11,
+            "pairs": 4,
+            "baseUs": 500006,
+            "extraUs": 98914,
+            "headUs": 46234,
+            "change": 0,
+            "tokenUs": 340852
+          },
+          "gaps": [
+            10868,
+            2996,
+            284
+          ],
+          "trimmed": 1,
+          "proposals": [
+            12992,
+            1041,
+            10886
+          ],
+          "draft": 3,
+          "accepted": 2,
+          "committed": 3,
+          "replay": 0,
+          "ms": 793.39
+        },
+        {
+          "elapsedUs": 698860,
+          "targetUs": 579306,
+          "draftUs": 96261,
+          "quote": {
+            "samples": 12,
+            "pairs": 4,
+            "baseUs": 500486,
+            "extraUs": 98812,
+            "headUs": 46292,
+            "change": 0,
+            "tokenUs": 334334
+          },
+          "gaps": [
+            5601,
+            488
+          ],
+          "trimmed": 1,
+          "proposals": [
+            2818,
+            1046
+          ],
+          "draft": 2,
+          "accepted": 1,
+          "committed": 2,
+          "replay": 0,
+          "ms": 698.86
+        },
+        {
+          "elapsedUs": 671103,
+          "targetUs": 563752,
+          "draftUs": 92753,
+          "quote": {
+            "samples": 12,
+            "pairs": 3,
+            "baseUs": 494105,
+            "extraUs": 100706,
+            "headUs": 46292,
+            "change": 0,
+            "tokenUs": 326582
+          },
+          "gaps": [
+            2572,
+            171
+          ],
+          "trimmed": 1,
+          "proposals": [
+            1058,
+            10886
+          ],
+          "draft": 2,
+          "accepted": 1,
+          "committed": 2,
+          "replay": 0,
+          "ms": 671.103
+        },
+        {
+          "elapsedUs": 704246,
+          "targetUs": 602581,
+          "draftUs": 88857,
+          "quote": {
+            "samples": 12,
+            "pairs": 3,
+            "baseUs": 493771,
+            "extraUs": 100447,
+            "headUs": 46033,
+            "change": 0,
+            "tokenUs": 317110
+          },
+          "gaps": [
+            3925,
+            1833
+          ],
+          "trimmed": 2,
+          "proposals": [
+            9113,
+            1049
+          ],
+          "draft": 2,
+          "accepted": 0,
+          "committed": 1,
+          "replay": 0,
+          "ms": 704.246
+        },
+        {
+          "elapsedUs": 867468,
+          "targetUs": 690702,
+          "draftUs": 148043,
+          "quote": {
+            "samples": 12,
+            "pairs": 4,
+            "baseUs": 499511,
+            "extraUs": 97124,
+            "headUs": 45580,
+            "change": 0,
+            "tokenUs": 319128
+          },
+          "gaps": [
+            3796,
+            3196,
+            2937
+          ],
+          "trimmed": 0,
+          "proposals": [
+            8326,
+            27579,
+            9113
+          ],
+          "draft": 3,
+          "accepted": 3,
+          "committed": 4,
+          "replay": 0,
+          "ms": 867.468
+        },
+        {
+          "elapsedUs": 827359,
+          "targetUs": 653389,
+          "draftUs": 153324,
+          "quote": {
+            "samples": 12,
+            "pairs": 4,
+            "baseUs": 498871,
+            "extraUs": 97897,
+            "headUs": 46033,
+            "change": 0,
+            "tokenUs": 300051
+          },
+          "gaps": [
+            8939,
+            6533,
+            2058
+          ],
+          "trimmed": 0,
+          "proposals": [
+            1044,
+            1032,
+            1050
+          ],
+          "draft": 3,
+          "accepted": 3,
+          "committed": 4,
+          "replay": 0,
+          "ms": 827.359
+        },
+        {
+          "elapsedUs": 709442,
+          "targetUs": 597936,
+          "draftUs": 92459,
+          "quote": {
+            "samples": 12,
+            "pairs": 4,
+            "baseUs": 492754,
+            "extraUs": 106957,
+            "headUs": 46530,
+            "change": 0,
+            "tokenUs": 298710
+          },
+          "gaps": [
+            9131,
+            180
+          ],
+          "trimmed": 0,
+          "proposals": [
+            1032,
+            1051
+          ],
+          "draft": 2,
+          "accepted": 2,
+          "committed": 3,
+          "replay": 0,
+          "ms": 709.442
+        },
+        {
+          "elapsedUs": 1004663,
+          "targetUs": 891619,
+          "draftUs": 93591,
+          "quote": {
+            "samples": 12,
+            "pairs": 5,
+            "baseUs": 505137,
+            "extraUs": 102453,
+            "headUs": 46530,
+            "change": 0,
+            "tokenUs": 287568
+          },
+          "gaps": [
+            8590,
+            1981
+          ],
+          "trimmed": 0,
+          "proposals": [
+            1032,
+            1050
+          ],
+          "draft": 2,
+          "accepted": 2,
+          "committed": 3,
+          "replay": 0,
+          "ms": 1004.663
+        },
+        {
+          "elapsedUs": 706978,
+          "targetUs": 591849,
+          "draftUs": 95780,
+          "quote": {
+            "samples": 12,
+            "pairs": 6,
+            "baseUs": 506032,
+            "extraUs": 102531,
+            "headUs": 46530,
+            "change": 0,
+            "tokenUs": 292504
+          },
+          "gaps": [
+            8762,
+            1833
+          ],
+          "trimmed": 1,
+          "proposals": [
+            1032,
+            1052
+          ],
+          "draft": 2,
+          "accepted": 1,
+          "committed": 2,
+          "replay": 0,
+          "ms": 706.978
+        },
+        {
+          "elapsedUs": 781982,
+          "targetUs": 620062,
+          "draftUs": 144998,
+          "quote": {
+            "samples": 12,
+            "pairs": 5,
+            "baseUs": 506266,
+            "extraUs": 102453,
+            "headUs": 46530,
+            "change": 0,
+            "tokenUs": 304897
+          },
+          "gaps": [
+            2858,
+            6070,
+            2069
+          ],
+          "trimmed": 1,
+          "proposals": [
+            1044,
+            1032,
+            1051
+          ],
+          "draft": 3,
+          "accepted": 2,
+          "committed": 3,
+          "replay": 0,
+          "ms": 781.982
+        },
+        {
+          "elapsedUs": 559407,
+          "targetUs": 506350,
+          "draftUs": 41663,
+          "quote": {
+            "samples": 12,
+            "pairs": 6,
+            "baseUs": 513373,
+            "extraUs": 98651,
+            "headUs": 46846,
+            "change": 0,
+            "tokenUs": 299067
+          },
+          "gaps": [
+            115
+          ],
+          "trimmed": 1,
+          "proposals": [
+            8177
+          ],
+          "draft": 1,
+          "accepted": 0,
+          "committed": 1,
+          "replay": 0,
+          "ms": 559.407
+        },
+        {
+          "elapsedUs": 585665,
+          "targetUs": 528405,
+          "draftUs": 41014,
+          "quote": {
+            "samples": 12,
+            "pairs": 5,
+            "baseUs": 514998,
+            "extraUs": 94536,
+            "headUs": 46436,
+            "change": 0,
+            "tokenUs": 291081
+          },
+          "gaps": [
+            358
+          ],
+          "trimmed": 0,
+          "proposals": [
+            2391
+          ],
+          "draft": 1,
+          "accepted": 1,
+          "committed": 2,
+          "replay": 0,
+          "ms": 585.665
+        },
+        {
+          "elapsedUs": 835291,
+          "targetUs": 667116,
+          "draftUs": 138893,
+          "quote": {
+            "samples": 12,
+            "pairs": 4,
+            "baseUs": 489708,
+            "extraUs": 101379,
+            "headUs": 46436,
+            "change": 0,
+            "tokenUs": 296900
+          },
+          "gaps": [
+            8722,
+            2432,
+            5923
+          ],
+          "trimmed": 0,
+          "proposals": [
+            1058,
+            1638,
+            1049
+          ],
+          "draft": 3,
+          "accepted": 3,
+          "committed": 4,
+          "replay": 0,
+          "ms": 835.291
+        },
+        {
+          "elapsedUs": 836557,
+          "targetUs": 669888,
+          "draftUs": 146442,
+          "quote": {
+            "samples": 12,
+            "pairs": 4,
+            "baseUs": 478971,
+            "extraUs": 111618,
+            "headUs": 45938,
+            "change": 0,
+            "tokenUs": 293808
+          },
+          "gaps": [
+            9191,
+            7124,
+            8143
+          ],
+          "trimmed": 0,
+          "proposals": [
+            1032,
+            1050,
+            1044
+          ],
+          "draft": 3,
+          "accepted": 3,
+          "committed": 4,
+          "replay": 0,
+          "ms": 836.557
+        },
+        {
+          "elapsedUs": 610111,
+          "targetUs": 563439,
+          "draftUs": 43850,
+          "quote": {
+            "samples": 12,
+            "pairs": 5,
+            "baseUs": 476885,
+            "extraUs": 113704,
+            "headUs": 45938,
+            "change": 0,
+            "tokenUs": 283165
+          },
+          "gaps": [
+            11814
+          ],
+          "trimmed": 0,
+          "proposals": [
+            1051
+          ],
+          "draft": 1,
+          "accepted": 1,
+          "committed": 2,
+          "replay": 0,
+          "ms": 610.111
+        }
+      ],
+      "tokens": [
+        10886,
+        1354,
+        2258,
+        1622,
+        2818,
+        1354,
+        11189,
+        1476,
+        2978,
+        1320,
+        6231,
+        1058,
+        1784,
+        2978,
+        1913,
+        1320,
+        10886,
+        1058,
+        10886,
+        4369,
+        12992,
+        1041,
+        2818,
+        7337,
+        12992,
+        1041,
+        1919,
+        2818,
+        25417,
+        1058,
+        4123,
+        167912,
+        8326,
+        27579,
+        9113,
+        1049,
+        1044,
+        1032,
+        1050,
+        1044,
+        1032,
+        1051,
+        1044,
+        1032,
+        1050,
+        1044,
+        1032,
+        1049,
+        1044,
+        1032,
+        1052,
+        44756,
+        2391,
+        24952,
+        1058,
+        1638,
+        1049,
+        1044,
+        1032,
+        1050,
+        1044,
+        1032,
+        1051,
+        1044
+      ],
+      "eog": [
+        2
+      ],
+      "hostMs": 21815.894,
+      "drafted": 56,
+      "accepted": 37,
+      "acceptance": 0.6607142857142857,
+      "replayRows": 0,
+      "passes": 26,
+      "trimmed": 19,
+      "committedPerPass": 2.423076923076923,
+      "tps": 2.9344623506050316,
+      "tokenHash": "ab7171d983827ec4ce3dc9de26463d5c5b08713c104c0d7bedc40633d8c8c823",
+      "k": "responsive",
+      "workload": "sorting",
+      "cap": 64,
+      "text": " unique = set() result = [] for value in values: if value not in unique: unique.add(value) result.append(value) return result Example: print(unique_in_order([1, 2, 3, 2, 1, 4])) # Output: [1, 2, 3,",
+      "matchesGreedy": true,
+      "matchesLogits": true,
+      "firstLogitDifference": null,
+      "speedupVsLocalGreedy": 1.426376370821478
+    },
+    {
+      "repeat": 1,
+      "link": "local",
+      "logitHashes": [
+        "ab605972ceed48ad123394ee148fb786e503a7cba2732c40fa94cec3d4703c17",
+        "a85e30f41518bf2fffb56f3c3732321b4ef1ecf2bb3c27a14bb9481a334ef03d",
+        "384a0e66644740068eb1ed6166b813f777185488107dd9c722a712a821e2d82b",
+        "def0b0d79a453fc964027231890d1564bd8eaec78e35f4c61a73526c59cfc8ed",
+        "58a8a1b14a681b5e6e6fa3f4d155827c88c07ab7293d5705d6a31e4d09698969",
+        "239c6df217fd9a80700dc4a159c28825b9d4d53e00681447dd45b37530444f56",
+        "bb8a96deb5a58530461aa25b8bc730db4428764092a18756319776e0d9fe0bef",
+        "35660c3299054c08dbd40df07362bd3eeaf26f7d7a339cceaabe2b37d6f01ac0",
+        "f84e2a5b0f5d9b2f41cbf2e06914276d5d010f2c6561451a2f580436b1e6dcfc",
+        "897ab173eb465eaacdd840bf5a28d760f69881ab69d5217fe097169e2bc84667",
+        "a8c348dedb31004f46674a221b5fb6e370959081d69c9e08d856f7ca2dc14d22",
+        "f99e46375a127cd5702a9052da66cb813d43a1db4f19bf1dddb8bd3bee41d612",
+        "412da5e2f9c7ecb9aeb656ba691931d4251a6d560ed92c55ca35037154877ac6",
+        "894f34eb7354731786fe275ea2fd16d8465a579471003c154d205bbbded1d57e",
+        "d598596af900249807d4877eb671841d767597fdc8f9484566e32502489f4a67",
+        "6db82f6f1e1c56071c781f273388b4535b3bad2d7bfa43ea576337dab8785223",
+        "b23398a55dcf80fa87116fef3815fac8c2b6642c92706e5866dedc7d61587e63",
+        "baea71b44d7e830ddbba934e950736e3bbe45287e316bd56f838b97905e52f89",
+        "a3a01b9ed1a306d3c247d3cd70c1e451cf9d216a5bbcb4fc6f5f3907c4feff3a",
+        "51dea51e6dc2d114854a7e0434acdee4679444a0a2754c19c8710b154c048b24",
+        "701f312c9afc319f740f8d2f2ce3746ba759525d6c411b5429083ed799b77936",
+        "bf2e2fc310d91b37983a9609cf4e4dcf3e7756fe89801683f37b2fe93bb23802",
+        "bf8716877695ee165daabb433d79666f4fa6651212895cb214c6927e51780c84",
+        "0ba68427885cc4ca910ddf7ad7fda4c52dc86ce1fd9f0b4f1bca09dff349cf70",
+        "a74c7bbe3b1374210be374439050df68f0c3ca00fc4501ddc6b107c583a22fb9",
+        "8ee1946b4bdfff2f5158582e6f7f9490b74c2f8ed3a1bd638f820de6764ed87b",
+        "d705956121f0c103787c8071ab1ff6162d7f4a34909dc2443fe96d8d4dee6b8f",
+        "d7093afcc8d40c479c0a9aefff496d4632be3a51643b8013460aa735c2353104",
+        "84c9a03e7aecafd9cec9c810dd9ccbb7553325399fa5e23cd294bc002eb4f907",
+        "5b274b35f5e2735be67a96629400dcb0d2cb7cf78f6ac2e1a7509cf2d781071c",
+        "0881d040b174bb4d636ff7e887697368cc7a95e8d1aa82fc65218252b8ee8602",
+        "0c027f65e3ca1881f82f5763f0932b9924801e020b53d930e6f5e7010429b374",
+        "aeeaca3ee19dea768ff9ffb1cc5a8c538340614d8b9cad0974089fa2fab7c069",
+        "ab4480445070b7886d837506b581c89915ce1d4bf1883d2df4eb749a0d663a07",
+        "9c7ed6c1269391bf540465d354bf69bd31d9de580b4c3fb2e841dacd5acc81f1",
+        "13bf68ad8f000c281b8dbfc0933f29b6134b0e9fb08b086dc5bafcdbacab6d4a",
+        "70ffc1e5b95ddeac7e348f83c43bed01642c8c2ba1474b3871a44437b3bf6f74",
+        "4e0466a842ba1042957733ce0991fa39ed57b5b7bdef98895617291fdc99a782",
+        "4edf5b4a120d8bd4693aa5f88810fb7cbc4a993d7e627399d9bfe31b541db4d0",
+        "e9a8e90a987b00e25ff243f049f44f3c4e23d666bd4b7013f3eb732c5f961ced",
+        "b1c41dc8f49af3ea7d992c6d567872e616a96c5305b8ef9eb28ce34f5da5ada4",
+        "d0c31928a471b648810166d0fd90ada1f34e64fa962d63c152f2e08943352c65",
+        "9baa13f57566ace3f674246bf84b9c7fdbc35f3e50cc63489b97ea2341d53961",
+        "6d36b0f9c6fe917297e0ac717e1d4df6922b4638b58d5e4afd9e088854021c3b",
+        "9b4c5eb6ce6293cd86d82a12eeb7b5eec1f7a2a3e1df301094f9eab7e1e5671f",
+        "a4a2b6c09c654d037811d6f9ae1c82e6ddd3a9cb76a736474c382a270910c353",
+        "2a6a2136ae3a94161b9b36d522b1f84d323807406d8109128b2f44430fb5df6b",
+        "d9674ce3241b26bd9ee0741887a92091a9be832afc58d0881b8068fc159a2229",
+        "9e7a4cd8e3096683f452317d5522a1c11ce23d84dee8e42e36cb3f419387467f",
+        "5b927ef22dcf8b5074e1d683e62ab2a471b6df551d69aa38c69f28852d2f8f87",
+        "cfec0a2df1c77c49df512fc80f0324f6aaea9efea9c3c7fef81a6c6a3b89d99a",
+        "7803d0a33a48019637403875cc927cd478b3c53a01cd4b7264da0d980747afe5",
+        "3a6d2ca3001f3eb20aacbdba939d461fc5d093037a64b1f17d00fa7c7cc7d049",
+        "ef3b7ef35d06c9ea672d9d28d0be8091260fd3fbac5285c3f49b4c53a9558013",
+        "bbdd2ff2bb2c651b2509aec2d7b62458acf21664cff41de20ef6562e5f58a35a",
+        "5bd5e8926b298337fcaf473c263814260aecf6b16d69963b1338aa2d94208057",
+        "445cec39bb1be1ff18263079e958b236ef639faddbcfb97400c024edc4a8b19d",
+        "9f7b6ff622f28e12a3e48536e0d083fba73c7ddb60fbae6810e08c9c908acf09",
+        "5f0def3088e6ba8cedfe4834723223f503a0cf09eead0c0f73fe82e344b29649",
+        "d333bf73c24c1e38686edc05162eab59f27128748197167f6f84fc9a72ad9398",
+        "cae82063c104c64eb1598ceb64ba9383140fc85801a9ef549f80816d6a11728a",
+        "8def704f1da00fdddd4e6ed8964c326c162d9d1a4e843620e466c7a4d60c8afa",
+        "7649aed8352dccbcc1bf68283311c17ae711944bde5a276188b30168b3cc2a37",
+        "13757c70c44c04535bd799625dc88256c3e888c2919262b6241329d8a722bb52"
+      ],
+      "stop": "cap",
+      "method": "greedy",
+      "draftMs": 0,
+      "syncMs": 0,
+      "syncRows": 0,
+      "promptTokens": 39,
+      "generatedTokens": 64,
+      "firstTokenMs": 2686.4828,
+      "wallMs": 31108.9654,
+      "checkpointBytes": 0,
+      "peakWorkingSet": 23002566656,
+      "steps": [
+        {
+          "trimmed": 0,
+          "proposals": [],
+          "draft": 0,
+          "accepted": 0,
+          "committed": 1,
+          "replay": 0,
+          "ms": 476.7
+        },
+        {
+          "trimmed": 0,
+          "proposals": [],
+          "draft": 0,
+          "accepted": 0,
+          "committed": 1,
+          "replay": 0,
+          "ms": 506.616
+        },
+        {
+          "trimmed": 0,
+          "proposals": [],
+          "draft": 0,
+          "accepted": 0,
+          "committed": 1,
+          "replay": 0,
+          "ms": 487.329
+        },
+        {
+          "trimmed": 0,
+          "proposals": [],
+          "draft": 0,
+          "accepted": 0,
+          "committed": 1,
+          "replay": 0,
+          "ms": 468.594
+        },
+        {
+          "trimmed": 0,
+          "proposals": [],
+          "draft": 0,
+          "accepted": 0,
+          "committed": 1,
+          "replay": 0,
+          "ms": 464.766
+        },
+        {
+          "trimmed": 0,
+          "proposals": [],
+          "draft": 0,
+          "accepted": 0,
+          "committed": 1,
+          "replay": 0,
+          "ms": 435.705
+        },
+        {
+          "trimmed": 0,
+          "proposals": [],
+          "draft": 0,
+          "accepted": 0,
+          "committed": 1,
+          "replay": 0,
+          "ms": 472.869
+        },
+        {
+          "trimmed": 0,
+          "proposals": [],
+          "draft": 0,
+          "accepted": 0,
+          "committed": 1,
+          "replay": 0,
+          "ms": 476.916
+        },
+        {
+          "trimmed": 0,
+          "proposals": [],
+          "draft": 0,
+          "accepted": 0,
+          "committed": 1,
+          "replay": 0,
+          "ms": 454.553
+        },
+        {
+          "trimmed": 0,
+          "proposals": [],
+          "draft": 0,
+          "accepted": 0,
+          "committed": 1,
+          "replay": 0,
+          "ms": 468.702
+        },
+        {
+          "trimmed": 0,
+          "proposals": [],
+          "draft": 0,
+          "accepted": 0,
+          "committed": 1,
+          "replay": 0,
+          "ms": 473.218
+        },
+        {
+          "trimmed": 0,
+          "proposals": [],
+          "draft": 0,
+          "accepted": 0,
+          "committed": 1,
+          "replay": 0,
+          "ms": 456.854
+        },
+        {
+          "trimmed": 0,
+          "proposals": [],
+          "draft": 0,
+          "accepted": 0,
+          "committed": 1,
+          "replay": 0,
+          "ms": 478.147
+        },
+        {
+          "trimmed": 0,
+          "proposals": [],
+          "draft": 0,
+          "accepted": 0,
+          "committed": 1,
+          "replay": 0,
+          "ms": 423.539
+        },
+        {
+          "trimmed": 0,
+          "proposals": [],
+          "draft": 0,
+          "accepted": 0,
+          "committed": 1,
+          "replay": 0,
+          "ms": 441.198
+        },
+        {
+          "trimmed": 0,
+          "proposals": [],
+          "draft": 0,
+          "accepted": 0,
+          "committed": 1,
+          "replay": 0,
+          "ms": 480.518
+        },
+        {
+          "trimmed": 0,
+          "proposals": [],
+          "draft": 0,
+          "accepted": 0,
+          "committed": 1,
+          "replay": 0,
+          "ms": 482.194
+        },
+        {
+          "trimmed": 0,
+          "proposals": [],
+          "draft": 0,
+          "accepted": 0,
+          "committed": 1,
+          "replay": 0,
+          "ms": 452.585
+        },
+        {
+          "trimmed": 0,
+          "proposals": [],
+          "draft": 0,
+          "accepted": 0,
+          "committed": 1,
+          "replay": 0,
+          "ms": 462.29
+        },
+        {
+          "trimmed": 0,
+          "proposals": [],
+          "draft": 0,
+          "accepted": 0,
+          "committed": 1,
+          "replay": 0,
+          "ms": 458.036
+        },
+        {
+          "trimmed": 0,
+          "proposals": [],
+          "draft": 0,
+          "accepted": 0,
+          "committed": 1,
+          "replay": 0,
+          "ms": 457.704
+        },
+        {
+          "trimmed": 0,
+          "proposals": [],
+          "draft": 0,
+          "accepted": 0,
+          "committed": 1,
+          "replay": 0,
+          "ms": 487.853
+        },
+        {
+          "trimmed": 0,
+          "proposals": [],
+          "draft": 0,
+          "accepted": 0,
+          "committed": 1,
+          "replay": 0,
+          "ms": 468.572
+        },
+        {
+          "trimmed": 0,
+          "proposals": [],
+          "draft": 0,
+          "accepted": 0,
+          "committed": 1,
+          "replay": 0,
+          "ms": 474.432
+        },
+        {
+          "trimmed": 0,
+          "proposals": [],
+          "draft": 0,
+          "accepted": 0,
+          "committed": 1,
+          "replay": 0,
+          "ms": 453.576
+        },
+        {
+          "trimmed": 0,
+          "proposals": [],
+          "draft": 0,
+          "accepted": 0,
+          "committed": 1,
+          "replay": 0,
+          "ms": 450.103
+        },
+        {
+          "trimmed": 0,
+          "proposals": [],
+          "draft": 0,
+          "accepted": 0,
+          "committed": 1,
+          "replay": 0,
+          "ms": 458.756
+        },
+        {
+          "trimmed": 0,
+          "proposals": [],
+          "draft": 0,
+          "accepted": 0,
+          "committed": 1,
+          "replay": 0,
+          "ms": 429.185
+        },
+        {
+          "trimmed": 0,
+          "proposals": [],
+          "draft": 0,
+          "accepted": 0,
+          "committed": 1,
+          "replay": 0,
+          "ms": 432.734
+        },
+        {
+          "trimmed": 0,
+          "proposals": [],
+          "draft": 0,
+          "accepted": 0,
+          "committed": 1,
+          "replay": 0,
+          "ms": 437.577
+        },
+        {
+          "trimmed": 0,
+          "proposals": [],
+          "draft": 0,
+          "accepted": 0,
+          "committed": 1,
+          "replay": 0,
+          "ms": 428.081
+        },
+        {
+          "trimmed": 0,
+          "proposals": [],
+          "draft": 0,
+          "accepted": 0,
+          "committed": 1,
+          "replay": 0,
+          "ms": 402.101
+        },
+        {
+          "trimmed": 0,
+          "proposals": [],
+          "draft": 0,
+          "accepted": 0,
+          "committed": 1,
+          "replay": 0,
+          "ms": 419.029
+        },
+        {
+          "trimmed": 0,
+          "proposals": [],
+          "draft": 0,
+          "accepted": 0,
+          "committed": 1,
+          "replay": 0,
+          "ms": 402.621
+        },
+        {
+          "trimmed": 0,
+          "proposals": [],
+          "draft": 0,
+          "accepted": 0,
+          "committed": 1,
+          "replay": 0,
+          "ms": 438.321
+        },
+        {
+          "trimmed": 0,
+          "proposals": [],
+          "draft": 0,
+          "accepted": 0,
+          "committed": 1,
+          "replay": 0,
+          "ms": 402.603
+        },
+        {
+          "trimmed": 0,
+          "proposals": [],
+          "draft": 0,
+          "accepted": 0,
+          "committed": 1,
+          "replay": 0,
+          "ms": 390.544
+        },
+        {
+          "trimmed": 0,
+          "proposals": [],
+          "draft": 0,
+          "accepted": 0,
+          "committed": 1,
+          "replay": 0,
+          "ms": 451.283
+        },
+        {
+          "trimmed": 0,
+          "proposals": [],
+          "draft": 0,
+          "accepted": 0,
+          "committed": 1,
+          "replay": 0,
+          "ms": 476.427
+        },
+        {
+          "trimmed": 0,
+          "proposals": [],
+          "draft": 0,
+          "accepted": 0,
+          "committed": 1,
+          "replay": 0,
+          "ms": 462.231
+        },
+        {
+          "trimmed": 0,
+          "proposals": [],
+          "draft": 0,
+          "accepted": 0,
+          "committed": 1,
+          "replay": 0,
+          "ms": 492.326
+        },
+        {
+          "trimmed": 0,
+          "proposals": [],
+          "draft": 0,
+          "accepted": 0,
+          "committed": 1,
+          "replay": 0,
+          "ms": 502.19
+        },
+        {
+          "trimmed": 0,
+          "proposals": [],
+          "draft": 0,
+          "accepted": 0,
+          "committed": 1,
+          "replay": 0,
+          "ms": 428.837
+        },
+        {
+          "trimmed": 0,
+          "proposals": [],
+          "draft": 0,
+          "accepted": 0,
+          "committed": 1,
+          "replay": 0,
+          "ms": 495.882
+        },
+        {
+          "trimmed": 0,
+          "proposals": [],
+          "draft": 0,
+          "accepted": 0,
+          "committed": 1,
+          "replay": 0,
+          "ms": 458.118
+        },
+        {
+          "trimmed": 0,
+          "proposals": [],
+          "draft": 0,
+          "accepted": 0,
+          "committed": 1,
+          "replay": 0,
+          "ms": 415.101
+        },
+        {
+          "trimmed": 0,
+          "proposals": [],
+          "draft": 0,
+          "accepted": 0,
+          "committed": 1,
+          "replay": 0,
+          "ms": 426.459
+        },
+        {
+          "trimmed": 0,
+          "proposals": [],
+          "draft": 0,
+          "accepted": 0,
+          "committed": 1,
+          "replay": 0,
+          "ms": 446.775
+        },
+        {
+          "trimmed": 0,
+          "proposals": [],
+          "draft": 0,
+          "accepted": 0,
+          "committed": 1,
+          "replay": 0,
+          "ms": 409.198
+        },
+        {
+          "trimmed": 0,
+          "proposals": [],
+          "draft": 0,
+          "accepted": 0,
+          "committed": 1,
+          "replay": 0,
+          "ms": 435.363
+        },
+        {
+          "trimmed": 0,
+          "proposals": [],
+          "draft": 0,
+          "accepted": 0,
+          "committed": 1,
+          "replay": 0,
+          "ms": 409.813
+        },
+        {
+          "trimmed": 0,
+          "proposals": [],
+          "draft": 0,
+          "accepted": 0,
+          "committed": 1,
+          "replay": 0,
+          "ms": 404.641
+        },
+        {
+          "trimmed": 0,
+          "proposals": [],
+          "draft": 0,
+          "accepted": 0,
+          "committed": 1,
+          "replay": 0,
+          "ms": 429.297
+        },
+        {
+          "trimmed": 0,
+          "proposals": [],
+          "draft": 0,
+          "accepted": 0,
+          "committed": 1,
+          "replay": 0,
+          "ms": 409.761
+        },
+        {
+          "trimmed": 0,
+          "proposals": [],
+          "draft": 0,
+          "accepted": 0,
+          "committed": 1,
+          "replay": 0,
+          "ms": 430.747
+        },
+        {
+          "trimmed": 0,
+          "proposals": [],
+          "draft": 0,
+          "accepted": 0,
+          "committed": 1,
+          "replay": 0,
+          "ms": 555.621
+        },
+        {
+          "trimmed": 0,
+          "proposals": [],
+          "draft": 0,
+          "accepted": 0,
+          "committed": 1,
+          "replay": 0,
+          "ms": 446.741
+        },
+        {
+          "trimmed": 0,
+          "proposals": [],
+          "draft": 0,
+          "accepted": 0,
+          "committed": 1,
+          "replay": 0,
+          "ms": 454.005
+        },
+        {
+          "trimmed": 0,
+          "proposals": [],
+          "draft": 0,
+          "accepted": 0,
+          "committed": 1,
+          "replay": 0,
+          "ms": 431.045
+        },
+        {
+          "trimmed": 0,
+          "proposals": [],
+          "draft": 0,
+          "accepted": 0,
+          "committed": 1,
+          "replay": 0,
+          "ms": 431.266
+        },
+        {
+          "trimmed": 0,
+          "proposals": [],
+          "draft": 0,
+          "accepted": 0,
+          "committed": 1,
+          "replay": 0,
+          "ms": 409.494
+        },
+        {
+          "trimmed": 0,
+          "proposals": [],
+          "draft": 0,
+          "accepted": 0,
+          "committed": 1,
+          "replay": 0,
+          "ms": 486.875
+        },
+        {
+          "trimmed": 0,
+          "proposals": [],
+          "draft": 0,
+          "accepted": 0,
+          "committed": 1,
+          "replay": 0,
+          "ms": 466.453
+        }
+      ],
+      "tokens": [
+        10886,
+        1354,
+        2258,
+        1622,
+        2818,
+        1354,
+        11189,
+        1476,
+        2978,
+        1320,
+        6231,
+        1058,
+        1784,
+        2978,
+        1913,
+        1320,
+        10886,
+        1058,
+        10886,
+        4369,
+        12992,
+        1041,
+        2818,
+        7337,
+        12992,
+        1041,
+        1919,
+        2818,
+        25417,
+        1058,
+        4123,
+        167912,
+        8326,
+        27579,
+        9113,
+        1049,
+        1044,
+        1032,
+        1050,
+        1044,
+        1032,
+        1051,
+        1044,
+        1032,
+        1050,
+        1044,
+        1032,
+        1049,
+        1044,
+        1032,
+        1052,
+        44756,
+        2391,
+        24952,
+        1058,
+        1638,
+        1049,
+        1044,
+        1032,
+        1050,
+        1044,
+        1032,
+        1051,
+        1044
+      ],
+      "eog": [
+        2
+      ],
+      "hostMs": 31114.41010000001,
+      "drafted": 0,
+      "accepted": 0,
+      "acceptance": null,
+      "replayRows": 0,
+      "passes": 63,
+      "trimmed": 0,
+      "committedPerPass": 1,
+      "tps": 2.057284746602341,
+      "tokenHash": "ab7171d983827ec4ce3dc9de26463d5c5b08713c104c0d7bedc40633d8c8c823",
+      "k": 0,
+      "workload": "sorting",
+      "cap": 64,
+      "text": " unique = set() result = [] for value in values: if value not in unique: unique.add(value) result.append(value) return result Example: print(unique_in_order([1, 2, 3, 2, 1, 4])) # Output: [1, 2, 3,",
+      "matchesGreedy": true,
+      "matchesLogits": true,
+      "firstLogitDifference": null,
+      "speedupVsLocalGreedy": 1
+    },
+    {
+      "repeat": 1,
+      "link": "local",
+      "logitHashes": [
+        "7c537df257505d2a7dea995aaab564c0a7910960ec63d41179419312f77c23a4",
+        "348ca33c5d29740076a560745d203832145c117e9ef1ed2ae9b88b48d42d5781",
+        "e3acb3a78f22a0d199761aba7c0d47e9e944009bf4086a40175f0670a74d2f53",
+        "30c29ca36f9e5c68b3ff984018063deb8db7d7e1e2140c244df69eadbd4af03a",
+        "6e03be95132721a7f2c942c63d42f492fcfbad33f1b5822b1903ab44b19deec7",
+        "fee9961c892916aa4ec10f8dcdac430203d6687d93ffe97824018f597c5eeaf5",
+        "bd1e42cdb58a62b7f33a63822d7b7ae0f10a84cf24a9cc6507a9ef7f252ff8c8",
+        "f8846f88b567f64d9f202acc785a55f2f6a5e0f1826f80656e2bf44c954023af",
+        "fa7960bdea491b5b850562f3499378d5cd0265a3ddeca6f97e9ef97cf0fe08a5",
+        "e6cd23a3ee8290d1486ff2e343ea10fb16a4dba5408fdacb54e9a808899bf5b0",
+        "422f03e7eb17a47969e2b13fcec6b28bc3c53d7f9e639f9def5c38194d5f427c",
+        "a7ff09820183574b18dea65c3360fd12fc6d0f4695c4fd7ef12ecdf2a6d36ec9",
+        "e3943133d41842c8aa5214c67e38ff477995d0a4b7f4f0dfceb62d37984b26a4",
+        "d81143ab47aca80712a88cfd8bdefdb056cf74d10f2d52ec5d2273370a9f940c",
+        "1b3d174a7bc799aafdb96bfa3a10e55317b56b5fa6ea9e893fd303f5942c137f",
+        "07297519dad95a912a71c11842e86d8b49957de1d8f9f154ac87f414c4bbca0c",
+        "d90ed08282140c64d2da2dd9ab6fc72b4fa29f9ad51afa1d40c803a0390ebcc5",
+        "ff5ccef30fafcc2cdff88400fb1ed9eff86dfe355c7cccd4456a240988b72582",
+        "5526983bcef1d091741c73bcc5f0c62c2fbce1f87ccd855fb4f0bfe5d6b161fb",
+        "48d26f1c7798e01c78d6b73698a9941b5660d7ccd74b3ad9acd020c561cd565e",
+        "1cfe359b86a0d2b560247f226a5f5eda2a3c5c1f94cdb55d77c0edc463f353fb",
+        "e0d1de1f202f3252b5673ff90ad06a912c8377fa6a52d506b419715228b1c663",
+        "2b05e9c6f1f297c643f11ed1e4e53123b5df00e77a87eacbcf7f93e7abfcb9e6",
+        "d4a850fe112ed43dbd5979da59fe48c14ff4d15451c780f69a5cc479fc138763",
+        "c687c667e023d5e293f529309dfe9f9200cab7d6fd42edd2500a2579e52dd436",
+        "d749dc7a3d0c486dc045a855d81536d8187146ddb486748d41ef37f0c12797b0",
+        "6b0cabe1c5c9ee3f05170a75df03cfebc8dec0f2d69f60dfb0ec4fbcf90d2c4a",
+        "7a54727542274d87b92afbf24fc76a143607c34717fc61a39d39a0431412d275"
+      ],
+      "stop": "eog",
+      "method": "greedy",
+      "draftMs": 0,
+      "syncMs": 0,
+      "syncRows": 0,
+      "promptTokens": 42,
+      "generatedTokens": 28,
+      "firstTokenMs": 2675.4159,
+      "wallMs": 15338.2211,
+      "checkpointBytes": 0,
+      "peakWorkingSet": 23002656768,
+      "steps": [
+        {
+          "trimmed": 0,
+          "proposals": [],
+          "draft": 0,
+          "accepted": 0,
+          "committed": 1,
+          "replay": 0,
+          "ms": 472.918
+        },
+        {
+          "trimmed": 0,
+          "proposals": [],
+          "draft": 0,
+          "accepted": 0,
+          "committed": 1,
+          "replay": 0,
+          "ms": 504.147
+        },
+        {
+          "trimmed": 0,
+          "proposals": [],
+          "draft": 0,
+          "accepted": 0,
+          "committed": 1,
+          "replay": 0,
+          "ms": 483.517
+        },
+        {
+          "trimmed": 0,
+          "proposals": [],
+          "draft": 0,
+          "accepted": 0,
+          "committed": 1,
+          "replay": 0,
+          "ms": 441.957
+        },
+        {
+          "trimmed": 0,
+          "proposals": [],
+          "draft": 0,
+          "accepted": 0,
+          "committed": 1,
+          "replay": 0,
+          "ms": 455.632
+        },
+        {
+          "trimmed": 0,
+          "proposals": [],
+          "draft": 0,
+          "accepted": 0,
+          "committed": 1,
+          "replay": 0,
+          "ms": 436.775
+        },
+        {
+          "trimmed": 0,
+          "proposals": [],
+          "draft": 0,
+          "accepted": 0,
+          "committed": 1,
+          "replay": 0,
+          "ms": 442.185
+        },
+        {
+          "trimmed": 0,
+          "proposals": [],
+          "draft": 0,
+          "accepted": 0,
+          "committed": 1,
+          "replay": 0,
+          "ms": 475.888
+        },
+        {
+          "trimmed": 0,
+          "proposals": [],
+          "draft": 0,
+          "accepted": 0,
+          "committed": 1,
+          "replay": 0,
+          "ms": 504.828
+        },
+        {
+          "trimmed": 0,
+          "proposals": [],
+          "draft": 0,
+          "accepted": 0,
+          "committed": 1,
+          "replay": 0,
+          "ms": 493.066
+        },
+        {
+          "trimmed": 0,
+          "proposals": [],
+          "draft": 0,
+          "accepted": 0,
+          "committed": 1,
+          "replay": 0,
+          "ms": 484.822
+        },
+        {
+          "trimmed": 0,
+          "proposals": [],
+          "draft": 0,
+          "accepted": 0,
+          "committed": 1,
+          "replay": 0,
+          "ms": 487.275
+        },
+        {
+          "trimmed": 0,
+          "proposals": [],
+          "draft": 0,
+          "accepted": 0,
+          "committed": 1,
+          "replay": 0,
+          "ms": 512.664
+        },
+        {
+          "trimmed": 0,
+          "proposals": [],
+          "draft": 0,
+          "accepted": 0,
+          "committed": 1,
+          "replay": 0,
+          "ms": 486.416
+        },
+        {
+          "trimmed": 0,
+          "proposals": [],
+          "draft": 0,
+          "accepted": 0,
+          "committed": 1,
+          "replay": 0,
+          "ms": 457.987
+        },
+        {
+          "trimmed": 0,
+          "proposals": [],
+          "draft": 0,
+          "accepted": 0,
+          "committed": 1,
+          "replay": 0,
+          "ms": 444.335
+        },
+        {
+          "trimmed": 0,
+          "proposals": [],
+          "draft": 0,
+          "accepted": 0,
+          "committed": 1,
+          "replay": 0,
+          "ms": 472.105
+        },
+        {
+          "trimmed": 0,
+          "proposals": [],
+          "draft": 0,
+          "accepted": 0,
+          "committed": 1,
+          "replay": 0,
+          "ms": 425.636
+        },
+        {
+          "trimmed": 0,
+          "proposals": [],
+          "draft": 0,
+          "accepted": 0,
+          "committed": 1,
+          "replay": 0,
+          "ms": 472.576
+        },
+        {
+          "trimmed": 0,
+          "proposals": [],
+          "draft": 0,
+          "accepted": 0,
+          "committed": 1,
+          "replay": 0,
+          "ms": 442.489
+        },
+        {
+          "trimmed": 0,
+          "proposals": [],
+          "draft": 0,
+          "accepted": 0,
+          "committed": 1,
+          "replay": 0,
+          "ms": 486.721
+        },
+        {
+          "trimmed": 0,
+          "proposals": [],
+          "draft": 0,
+          "accepted": 0,
+          "committed": 1,
+          "replay": 0,
+          "ms": 464.603
+        },
+        {
+          "trimmed": 0,
+          "proposals": [],
+          "draft": 0,
+          "accepted": 0,
+          "committed": 1,
+          "replay": 0,
+          "ms": 413.519
+        },
+        {
+          "trimmed": 0,
+          "proposals": [],
+          "draft": 0,
+          "accepted": 0,
+          "committed": 1,
+          "replay": 0,
+          "ms": 445.354
+        },
+        {
+          "trimmed": 0,
+          "proposals": [],
+          "draft": 0,
+          "accepted": 0,
+          "committed": 1,
+          "replay": 0,
+          "ms": 461.137
+        },
+        {
+          "trimmed": 0,
+          "proposals": [],
+          "draft": 0,
+          "accepted": 0,
+          "committed": 1,
+          "replay": 0,
+          "ms": 488.578
+        },
+        {
+          "trimmed": 0,
+          "proposals": [],
+          "draft": 0,
+          "accepted": 0,
+          "committed": 1,
+          "replay": 0,
+          "ms": 505.057
+        }
+      ],
+      "tokens": [
+        3882,
+        1327,
+        4232,
+        3824,
+        1398,
+        126188,
+        208530,
+        1046,
+        8951,
+        1044,
+        74332,
+        1327,
+        3824,
+        1398,
+        126188,
+        19862,
+        1046,
+        39575,
+        1044,
+        2867,
+        1327,
+        3824,
+        1398,
+        126188,
+        208530,
+        7872,
+        1046,
+        2
+      ],
+      "eog": [
+        2
+      ],
+      "hostMs": 15343.738400000002,
+      "drafted": 0,
+      "accepted": 0,
+      "acceptance": null,
+      "replayRows": 0,
+      "passes": 27,
+      "trimmed": 0,
+      "committedPerPass": 1,
+      "tps": 1.8255050450407184,
+      "tokenHash": "0ad23d03a9a1085b5d3a2a03db24ef93c8f32f86ac4c743c125150bf9e5e8b3d",
+      "k": 0,
+      "workload": "inventory",
+      "cap": 64,
+      "text": " find the total number of rolls baked. Then, subtract the number of rolls sold. Finally, add the number of rolls baked again.",
+      "matchesGreedy": true,
+      "matchesLogits": true,
+      "firstLogitDifference": null,
+      "speedupVsLocalGreedy": 1
+    },
+    {
+      "repeat": 1,
+      "link": "local",
+      "cost": {
+        "fixedUs": 0,
+        "rowUs": 0,
+        "baseUs": 400000,
+        "extraUs": 110000
+      },
+      "logitHashes": [
+        "7c537df257505d2a7dea995aaab564c0a7910960ec63d41179419312f77c23a4",
+        "348ca33c5d29740076a560745d203832145c117e9ef1ed2ae9b88b48d42d5781",
+        "e3acb3a78f22a0d199761aba7c0d47e9e944009bf4086a40175f0670a74d2f53",
+        "30c29ca36f9e5c68b3ff984018063deb8db7d7e1e2140c244df69eadbd4af03a",
+        "6e03be95132721a7f2c942c63d42f492fcfbad33f1b5822b1903ab44b19deec7",
+        "fee9961c892916aa4ec10f8dcdac430203d6687d93ffe97824018f597c5eeaf5",
+        "bd1e42cdb58a62b7f33a63822d7b7ae0f10a84cf24a9cc6507a9ef7f252ff8c8",
+        "f8846f88b567f64d9f202acc785a55f2f6a5e0f1826f80656e2bf44c954023af",
+        "fa7960bdea491b5b850562f3499378d5cd0265a3ddeca6f97e9ef97cf0fe08a5",
+        "e6cd23a3ee8290d1486ff2e343ea10fb16a4dba5408fdacb54e9a808899bf5b0",
+        "422f03e7eb17a47969e2b13fcec6b28bc3c53d7f9e639f9def5c38194d5f427c",
+        "a7ff09820183574b18dea65c3360fd12fc6d0f4695c4fd7ef12ecdf2a6d36ec9",
+        "e3943133d41842c8aa5214c67e38ff477995d0a4b7f4f0dfceb62d37984b26a4",
+        "d81143ab47aca80712a88cfd8bdefdb056cf74d10f2d52ec5d2273370a9f940c",
+        "1b3d174a7bc799aafdb96bfa3a10e55317b56b5fa6ea9e893fd303f5942c137f",
+        "07297519dad95a912a71c11842e86d8b49957de1d8f9f154ac87f414c4bbca0c",
+        "d90ed08282140c64d2da2dd9ab6fc72b4fa29f9ad51afa1d40c803a0390ebcc5",
+        "ff5ccef30fafcc2cdff88400fb1ed9eff86dfe355c7cccd4456a240988b72582",
+        "5526983bcef1d091741c73bcc5f0c62c2fbce1f87ccd855fb4f0bfe5d6b161fb",
+        "48d26f1c7798e01c78d6b73698a9941b5660d7ccd74b3ad9acd020c561cd565e",
+        "1cfe359b86a0d2b560247f226a5f5eda2a3c5c1f94cdb55d77c0edc463f353fb",
+        "e0d1de1f202f3252b5673ff90ad06a912c8377fa6a52d506b419715228b1c663",
+        "2b05e9c6f1f297c643f11ed1e4e53123b5df00e77a87eacbcf7f93e7abfcb9e6",
+        "d4a850fe112ed43dbd5979da59fe48c14ff4d15451c780f69a5cc479fc138763",
+        "c687c667e023d5e293f529309dfe9f9200cab7d6fd42edd2500a2579e52dd436",
+        "d749dc7a3d0c486dc045a855d81536d8187146ddb486748d41ef37f0c12797b0",
+        "6b0cabe1c5c9ee3f05170a75df03cfebc8dec0f2d69f60dfb0ec4fbcf90d2c4a",
+        "7a54727542274d87b92afbf24fc76a143607c34717fc61a39d39a0431412d275"
+      ],
+      "stop": "eog",
+      "method": "responsive",
+      "draftMs": 958.2807,
+      "syncMs": 246.4067,
+      "syncRows": 67,
+      "promptTokens": 42,
+      "generatedTokens": 28,
+      "firstTokenMs": 2969.6851,
+      "wallMs": 11394.1767,
+      "checkpointBytes": 0,
+      "peakWorkingSet": 23002804224,
+      "steps": [
+        {
+          "elapsedUs": 570028,
+          "targetUs": 504679,
+          "draftUs": 48848,
+          "quote": {
+            "samples": 0,
+            "pairs": 0,
+            "baseUs": 400000,
+            "extraUs": 110000,
+            "headUs": 44000,
+            "change": 0,
+            "tokenUs": 310000
+          },
+          "gaps": [
+            1658
+          ],
+          "trimmed": 0,
+          "proposals": [
+            1327
+          ],
+          "draft": 1,
+          "accepted": 1,
+          "committed": 2,
+          "replay": 0,
+          "ms": 570.028
+        },
+        {
+          "elapsedUs": 542815,
+          "targetUs": 480958,
+          "draftUs": 46059,
+          "quote": {
+            "samples": 1,
+            "pairs": 0,
+            "baseUs": 411036,
+            "extraUs": 110969,
+            "headUs": 44969,
+            "change": 0,
+            "tokenUs": 305390
+          },
+          "gaps": [
+            274
+          ],
+          "trimmed": 1,
+          "proposals": [
+            126188
+          ],
+          "draft": 1,
+          "accepted": 0,
+          "committed": 1,
+          "replay": 0,
+          "ms": 542.815
+        },
+        {
+          "elapsedUs": 814530,
+          "targetUs": 641289,
+          "draftUs": 145667,
+          "quote": {
+            "samples": 2,
+            "pairs": 0,
+            "baseUs": 414322,
+            "extraUs": 111151,
+            "headUs": 45151,
+            "change": 0,
+            "tokenUs": 327040
+          },
+          "gaps": [
+            6652,
+            5210,
+            540
+          ],
+          "trimmed": 1,
+          "proposals": [
+            1398,
+            126188,
+            1398
+          ],
+          "draft": 3,
+          "accepted": 2,
+          "committed": 3,
+          "replay": 0,
+          "ms": 814.53
+        },
+        {
+          "elapsedUs": 707920,
+          "targetUs": 645819,
+          "draftUs": 43770,
+          "quote": {
+            "samples": 3,
+            "pairs": 0,
+            "baseUs": 455180,
+            "extraUs": 111952,
+            "headUs": 45952,
+            "change": 0,
+            "tokenUs": 331545
+          },
+          "gaps": [
+            1395
+          ],
+          "trimmed": 0,
+          "proposals": [
+            1046
+          ],
+          "draft": 1,
+          "accepted": 1,
+          "committed": 2,
+          "replay": 0,
+          "ms": 707.92
+        },
+        {
+          "elapsedUs": 670642,
+          "targetUs": 606133,
+          "draftUs": 48453,
+          "quote": {
+            "samples": 4,
+            "pairs": 0,
+            "baseUs": 463021,
+            "extraUs": 111653,
+            "headUs": 45653,
+            "change": 0,
+            "tokenUs": 329206
+          },
+          "gaps": [
+            1769
+          ],
+          "trimmed": 0,
+          "proposals": [
+            1044
+          ],
+          "draft": 1,
+          "accepted": 1,
+          "committed": 2,
+          "replay": 0,
+          "ms": 670.642
+        },
+        {
+          "elapsedUs": 737820,
+          "targetUs": 621328,
+          "draftUs": 98388,
+          "quote": {
+            "samples": 5,
+            "pairs": 0,
+            "baseUs": 470863,
+            "extraUs": 112473,
+            "headUs": 46473,
+            "change": 0,
+            "tokenUs": 329159
+          },
+          "gaps": [
+            5100,
+            631
+          ],
+          "trimmed": 0,
+          "proposals": [
+            1327,
+            3824
+          ],
+          "draft": 2,
+          "accepted": 2,
+          "committed": 3,
+          "replay": 0,
+          "ms": 737.82
+        },
+        {
+          "elapsedUs": 701150,
+          "targetUs": 590024,
+          "draftUs": 93355,
+          "quote": {
+            "samples": 6,
+            "pairs": 0,
+            "baseUs": 507432,
+            "extraUs": 112702,
+            "headUs": 46702,
+            "change": 0,
+            "tokenUs": 332869
+          },
+          "gaps": [
+            5920,
+            555
+          ],
+          "trimmed": 0,
+          "proposals": [
+            126188,
+            19862
+          ],
+          "draft": 2,
+          "accepted": 2,
+          "committed": 3,
+          "replay": 0,
+          "ms": 701.15
+        },
+        {
+          "elapsedUs": 624320,
+          "targetUs": 549134,
+          "draftUs": 48053,
+          "quote": {
+            "samples": 7,
+            "pairs": 0,
+            "baseUs": 507432,
+            "extraUs": 112833,
+            "headUs": 46833,
+            "change": 0,
+            "tokenUs": 321899
+          },
+          "gaps": [
+            549
+          ],
+          "trimmed": 1,
+          "proposals": [
+            1032
+          ],
+          "draft": 1,
+          "accepted": 0,
+          "committed": 1,
+          "replay": 0,
+          "ms": 624.32
+        },
+        {
+          "elapsedUs": 773023,
+          "targetUs": 663589,
+          "draftUs": 93799,
+          "quote": {
+            "samples": 8,
+            "pairs": 0,
+            "baseUs": 510267,
+            "extraUs": 112835,
+            "headUs": 46835,
+            "change": 0,
+            "tokenUs": 335196
+          },
+          "gaps": [
+            11879,
+            112
+          ],
+          "trimmed": 1,
+          "proposals": [
+            1044,
+            19254
+          ],
+          "draft": 2,
+          "accepted": 1,
+          "committed": 2,
+          "replay": 0,
+          "ms": 773.023
+        },
+        {
+          "elapsedUs": 794869,
+          "targetUs": 676396,
+          "draftUs": 98337,
+          "quote": {
+            "samples": 9,
+            "pairs": 3,
+            "baseUs": 507613,
+            "extraUs": 115459,
+            "headUs": 46805,
+            "change": 0,
+            "tokenUs": 338483
+          },
+          "gaps": [
+            5358,
+            1547
+          ],
+          "trimmed": 0,
+          "proposals": [
+            1327,
+            3824
+          ],
+          "draft": 2,
+          "accepted": 2,
+          "committed": 3,
+          "replay": 0,
+          "ms": 794.869
+        },
+        {
+          "elapsedUs": 743778,
+          "targetUs": 634952,
+          "draftUs": 90396,
+          "quote": {
+            "samples": 10,
+            "pairs": 4,
+            "baseUs": 496605,
+            "extraUs": 126699,
+            "headUs": 47037,
+            "change": 0,
+            "tokenUs": 333108
+          },
+          "gaps": [
+            2246,
+            4824
+          ],
+          "trimmed": 0,
+          "proposals": [
+            126188,
+            208530
+          ],
+          "draft": 2,
+          "accepted": 2,
+          "committed": 3,
+          "replay": 0,
+          "ms": 743.778
+        },
+        {
+          "elapsedUs": 743041,
+          "targetUs": 636888,
+          "draftUs": 103154,
+          "quote": {
+            "samples": 11,
+            "pairs": 5,
+            "baseUs": 499362,
+            "extraUs": 123982,
+            "headUs": 46972,
+            "change": 0,
+            "tokenUs": 324665
+          },
+          "gaps": [
+            2358,
+            1046
+          ],
+          "trimmed": 0,
+          "proposals": [
+            1046,
+            1338
+          ],
+          "draft": 2,
+          "accepted": 1,
+          "committed": 2,
+          "replay": 0,
+          "ms": 743.041
+        }
+      ],
+      "tokens": [
+        3882,
+        1327,
+        4232,
+        3824,
+        1398,
+        126188,
+        208530,
+        1046,
+        8951,
+        1044,
+        74332,
+        1327,
+        3824,
+        1398,
+        126188,
+        19862,
+        1046,
+        39575,
+        1044,
+        2867,
+        1327,
+        3824,
+        1398,
+        126188,
+        208530,
+        7872,
+        1046,
+        2
+      ],
+      "eog": [
+        2
+      ],
+      "hostMs": 11398.001000000018,
+      "drafted": 20,
+      "accepted": 15,
+      "acceptance": 0.75,
+      "replayRows": 0,
+      "passes": 12,
+      "trimmed": 4,
+      "committedPerPass": 2.25,
+      "tps": 2.4573956273646345,
+      "tokenHash": "0ad23d03a9a1085b5d3a2a03db24ef93c8f32f86ac4c743c125150bf9e5e8b3d",
+      "k": "responsive",
+      "workload": "inventory",
+      "cap": 64,
+      "text": " find the total number of rolls baked. Then, subtract the number of rolls sold. Finally, add the number of rolls baked again.",
+      "matchesGreedy": true,
+      "matchesLogits": true,
+      "firstLogitDifference": null,
+      "speedupVsLocalGreedy": 1.3461456236675706
+    },
+    {
+      "repeat": 1,
+      "link": "local",
+      "cost": {
+        "fixedUs": 0,
+        "rowUs": 0,
+        "baseUs": 400000,
+        "extraUs": 110000
+      },
+      "logitHashes": [
+        "091c0a2b117b16393201ed8d56929cc62eedced587a20aab6e2f0feed7788ee9",
+        "db357558db30801b212a447c8b57d031f9767002e5435d716f49b1b6cf61d1f4",
+        "b263259eea521a9ca708da3c3b242ed62480597b85b900b703ff854b952135d0",
+        "88d3f16eb63e47d511753a9c07f631553541f95975503e5572dcadfb4a281d67",
+        "acca478efdb0fb47731c15245bebfb9da2d4420fbb5966d9d48fdd165ec7a061",
+        "4f79ae1e6be29185461879455fb9c3a06ae421a612669a19cc7c63dfa883d68b",
+        "69b6c9eafa01723405cc6cceb97d8c10f89fdbef275de5f46489be526ed4b525",
+        "17f84fa9ac16734c7bf6d10b2bed0f64791048d3f619851af3e6bec5eb073250",
+        "f44fdc61a664bbf0a54f4adda02ae52a7ddf6e05d19e1416332fb2f1491e50eb",
+        "66fb4dc7ef532902a81ac9bf39c8488cc1499536e1b39b51e506cbb147225ef9",
+        "4996ecfe62a65057bee0221cf2a302f9fb8af626a6c192585bef0379d0d34c15",
+        "f0043d7c3ef644d5a0d2809cf0d5226632e45a2d7b4bdfc6f885d9547f49beff",
+        "05a3a8c7584592a5ddbb4a892eb0df6e27bee84769eb329f1c5896251a2af217",
+        "0e600a2be67f3321551024f5c5fa13752532333e407212dc45b3aadb60d05bcd",
+        "ec907e3ad66b396ee7c4d5aeaf987ead82ed9450e807ce55eb5163b2e3e010fd",
+        "af1b935284b092f8a58f8c325ff061f3e3d46d161dab714520fb9c898dea7644",
+        "d50b174c22ca0d6420627a7bdbecc3c27cd8abcfb69d1d4b4ffc71f20233de90",
+        "685d884aee0184b9fe5fab6a64c49adbf60abfb08d1b77781017496616046065",
+        "44c7ace0da17d67e4ebc7761f4eb17bdfac03307d8a03607e7957524658d5d84",
+        "d76c8098728baf96acc7e407a4acd5a25d10a93e4102fb2a26fe6e2160dca1a7",
+        "b37aeb0d869b162ac00cd05886ce6acfe6a9b35b7d0923e7601c10cbc5786e3e",
+        "0c0d1757b0a67f23b0a4f9573b0b0b242d9e9ff5318fed0f62d997dbb39c5651",
+        "4e3495ff155cce708dd0e59a515b656fd62dc5bf06d39d96b88e7d1209f03587",
+        "92c40cdb9d470e02210ee1e8300c6c01b916b137c526e57e33fb240288ada460",
+        "758f87ff1d59895f7d37eb09d837ab99fd36cd9795f584b246d7875cc1fe157c",
+        "cc8a8c349626196730177c5aa98d7d6535119a8db6e92c299d5cdfbfc7197027",
+        "32525218f1a8a21bd0f3427f587ebf0e58a8648edeaa6712a43d34d9d28d46bb",
+        "71b5d60e6fa4707e310e0a649a7e0db6b139f6baadd7371960e55f6a180f2f0a",
+        "b6aa40d98f87f60b766a586f239bb06fcbccc465a1138d4cfe322b4b3295bf71",
+        "b971fb27e32ee37fb30af7424f05d3eacf382da5d3667603889a5fa13d510e30",
+        "0af4dd5a960d374d63fc89fc3f6d855eafb016f0bd4f0bf9caf3a6c069e2367b",
+        "056e439e14308f6695fb1f4e945290af3ba99490e60db6a912845e69487a43ab",
+        "3d8a803918bf559e85b2aacfa1cf7cf86e10e2f72c32b8c80f2a0049c1a25239",
+        "38bd7a3408217b3a6a3d638f57124367bbb59a51780b9ac5c3c2ee013c5eff01",
+        "e645e51649701c69e85c714ca3ee0c270d9e3daa7465229916951502c33c146d",
+        "24ab205037ad452d68458a2ecda61da2f3d9ac69034532888e81cee3a5691335",
+        "e0dbbe0b6dcd4ef1b37ce82c2b41237d561f8439c5c54963b6f7ebc6549476c2",
+        "69ca8aabd4fb9b94cd58fd60f1b8897996d712ea376244fe04e19147b1e1ef2e",
+        "af48f2a982cb9ce3c3a1fd70c0cd12a346cbcea555dc2be9db699dd1b258070c",
+        "e162b2843d28519bb6ceed63b613f3e5d854f1228c3c04a1e95b28b8ad68f4c2",
+        "06111d028eff0117ab82aa0edddb568670337f84cb18079df714da59b59d85f3",
+        "a9de1351eaf0347ac9ac560fc65c9dd8dce5be15205838d59ebc43485df5c93b",
+        "3af6fe89a0914da4eed5d38ec229b12baca648ad786fa7172e80a56f7e2156d2",
+        "ad318945ddd313e451c8303129abbd79217ee9dc1a24bd438c3e6073b684fe2a",
+        "f6df250f20033007d73bf616b159cb0c4ae32b08c5783cf91da51c824033ce66",
+        "f64e03cb4c13fe22e303dceaa065e12a0823cef855a977aa631efbb5748da207",
+        "d55e166e34d3778d7e3ace363497bd983d9f5d0f80d6a9c45664af7a6627e75e",
+        "a87b9c1ecc674701d75e1ee1a8473b20150e08eaf91b9b488b5ac756c2a27c14",
+        "c0e6bcbd51221ad44d4a4506041b396a887c6504f757aac5810a1bd80d9e16de",
+        "84cbe619e7c535bbde36259690dd492be8fff6fea2bf7e46d32e95394967e73f",
+        "29c3e7add43e6f79a952d56d8f664dc2d882a02238b44f28bc79716750358ee6",
+        "f9c7589daeade1fddd0c32a9f497f85f7b3b897e763d2daf62c5b87e9f2936fc",
+        "af508e9aa192f6b1bd67d216fdcebe8915f2b529e33f2cffc0dc26055cc4dec8",
+        "ed5bd121ffbaf4387e85c242e1d7591f1c93b964efba9c314d696a6db7c0f431",
+        "290393ba369dc5a2915b0bde2b15745416237475cb279bc4aa3474ad2183deb6",
+        "2514858817c1cb8bd94e77bfbb12bf633d2c991f841e0c2adbdc639d122a1961",
+        "8af57ca26a8b3675fbf7d73f95fea8e73f4c22083803bbda632da73a1c3a716e",
+        "ec5b4fbda7e1e526685a3c009560187fd5aee8a528f071319f911f2f0f29053e",
+        "985eb9f11952f6ec6316d309baeea0ffad25dccbd5e4e7cdaf08153f2fe8c55b",
+        "2a3ebf6e9a99eb40c529b8d02f537604a550906fb7a55b26390611c185de0322",
+        "54029de8d5c6acff3eff96217ca1757115a33b491f9d12b61c0944abfd157f8d",
+        "78dfad123d012d93d02a3a9d3cb43e9ae2f83fccd2c78483ad99deca33244479",
+        "b9691a636ab449fa58b3889cd3824ce4412b7bd7ee2df0d18803aff88dacf086",
+        "81e591bee0dfe18a3f4701d5e37bc693b91748c1d24a62a2250b6c4c9e28ef6e"
+      ],
+      "stop": "cap",
+      "method": "responsive",
+      "draftMs": 2193.9691,
+      "syncMs": 372.9955,
+      "syncRows": 116,
+      "promptTokens": 56,
+      "generatedTokens": 64,
+      "firstTokenMs": 3846.1121,
+      "wallMs": 18515.9614,
+      "checkpointBytes": 0,
+      "peakWorkingSet": 23002894336,
+      "steps": [
+        {
+          "elapsedUs": 803269,
+          "targetUs": 655813,
+          "draftUs": 125276,
+          "quote": {
+            "samples": 0,
+            "pairs": 0,
+            "baseUs": 400000,
+            "extraUs": 110000,
+            "headUs": 44000,
+            "change": 0,
+            "tokenUs": 310000
+          },
+          "gaps": [
+            6854,
+            3088,
+            1839
+          ],
+          "trimmed": 0,
+          "proposals": [
+            24142,
+            1517,
+            6084
+          ],
+          "draft": 3,
+          "accepted": 3,
+          "committed": 4,
+          "replay": 0,
+          "ms": 803.269
+        },
+        {
+          "elapsedUs": 805035,
+          "targetUs": 658004,
+          "draftUs": 127156,
+          "quote": {
+            "samples": 1,
+            "pairs": 0,
+            "baseUs": 415998,
+            "extraUs": 109551,
+            "headUs": 43551,
+            "change": 0,
+            "tokenUs": 273754
+          },
+          "gaps": [
+            7685,
+            5958,
+            5176
+          ],
+          "trimmed": 0,
+          "proposals": [
+            1056,
+            1413,
+            1032
+          ],
+          "draft": 3,
+          "accepted": 3,
+          "committed": 4,
+          "replay": 0,
+          "ms": 805.035
+        },
+        {
+          "elapsedUs": 594806,
+          "targetUs": 535276,
+          "draftUs": 48138,
+          "quote": {
+            "samples": 2,
+            "pairs": 0,
+            "baseUs": 426645,
+            "extraUs": 109357,
+            "headUs": 43357,
+            "change": 0,
+            "tokenUs": 255679
+          },
+          "gaps": [
+            386
+          ],
+          "trimmed": 1,
+          "proposals": [
+            6084
+          ],
+          "draft": 1,
+          "accepted": 0,
+          "committed": 1,
+          "replay": 0,
+          "ms": 594.806
+        },
+        {
+          "elapsedUs": 799111,
+          "targetUs": 637989,
+          "draftUs": 137501,
+          "quote": {
+            "samples": 3,
+            "pairs": 0,
+            "baseUs": 479993,
+            "extraUs": 109307,
+            "headUs": 43307,
+            "change": 0,
+            "tokenUs": 294091
+          },
+          "gaps": [
+            4444,
+            2829,
+            2485
+          ],
+          "trimmed": 0,
+          "proposals": [
+            47883,
+            1046,
+            1879
+          ],
+          "draft": 3,
+          "accepted": 3,
+          "committed": 4,
+          "replay": 0,
+          "ms": 799.111
+        },
+        {
+          "elapsedUs": 758660,
+          "targetUs": 600602,
+          "draftUs": 140437,
+          "quote": {
+            "samples": 4,
+            "pairs": 0,
+            "baseUs": 479936,
+            "extraUs": 110054,
+            "headUs": 44054,
+            "change": 0,
+            "tokenUs": 277164
+          },
+          "gaps": [
+            3819,
+            7110,
+            3280
+          ],
+          "trimmed": 0,
+          "proposals": [
+            1919,
+            12230,
+            22394
+          ],
+          "draft": 3,
+          "accepted": 3,
+          "committed": 4,
+          "replay": 0,
+          "ms": 758.66
+        },
+        {
+          "elapsedUs": 608057,
+          "targetUs": 514485,
+          "draftUs": 79967,
+          "quote": {
+            "samples": 5,
+            "pairs": 0,
+            "baseUs": 479879,
+            "extraUs": 111018,
+            "headUs": 45018,
+            "change": 0,
+            "tokenUs": 266011
+          },
+          "gaps": [
+            3215,
+            1900
+          ],
+          "trimmed": 1,
+          "proposals": [
+            1046,
+            1879
+          ],
+          "draft": 2,
+          "accepted": 1,
+          "committed": 2,
+          "replay": 0,
+          "ms": 608.057
+        },
+        {
+          "elapsedUs": 724219,
+          "targetUs": 569030,
+          "draftUs": 130202,
+          "quote": {
+            "samples": 6,
+            "pairs": 0,
+            "baseUs": 463610,
+            "extraUs": 110065,
+            "headUs": 44065,
+            "change": 0,
+            "tokenUs": 265466
+          },
+          "gaps": [
+            6710,
+            12397,
+            3743
+          ],
+          "trimmed": 0,
+          "proposals": [
+            1612,
+            2050,
+            1907
+          ],
+          "draft": 3,
+          "accepted": 3,
+          "committed": 4,
+          "replay": 0,
+          "ms": 724.219
+        },
+        {
+          "elapsedUs": 727347,
+          "targetUs": 571762,
+          "draftUs": 135734,
+          "quote": {
+            "samples": 7,
+            "pairs": 0,
+            "baseUs": 420223,
+            "extraUs": 109618,
+            "headUs": 43618,
+            "change": 0,
+            "tokenUs": 241049
+          },
+          "gaps": [
+            3105,
+            9813,
+            2835
+          ],
+          "trimmed": 0,
+          "proposals": [
+            2546,
+            128911,
+            1046
+          ],
+          "draft": 3,
+          "accepted": 3,
+          "committed": 4,
+          "replay": 0,
+          "ms": 727.347
+        },
+        {
+          "elapsedUs": 723164,
+          "targetUs": 570769,
+          "draftUs": 126862,
+          "quote": {
+            "samples": 8,
+            "pairs": 0,
+            "baseUs": 396090,
+            "extraUs": 110214,
+            "headUs": 44214,
+            "change": 0,
+            "tokenUs": 227122
+          },
+          "gaps": [
+            2808,
+            7349,
+            2113
+          ],
+          "trimmed": 0,
+          "proposals": [
+            15942,
+            8940,
+            1370
+          ],
+          "draft": 3,
+          "accepted": 3,
+          "committed": 4,
+          "replay": 0,
+          "ms": 723.164
+        },
+        {
+          "elapsedUs": 711057,
+          "targetUs": 556490,
+          "draftUs": 136375,
+          "quote": {
+            "samples": 9,
+            "pairs": 0,
+            "baseUs": 396090,
+            "extraUs": 109584,
+            "headUs": 43584,
+            "change": 0,
+            "tokenUs": 221945
+          },
+          "gaps": [
+            6560,
+            13209,
+            3188
+          ],
+          "trimmed": 0,
+          "proposals": [
+            6084,
+            1032,
+            1585
+          ],
+          "draft": 3,
+          "accepted": 3,
+          "committed": 4,
+          "replay": 0,
+          "ms": 711.057
+        },
+        {
+          "elapsedUs": 493975,
+          "targetUs": 440251,
+          "draftUs": 42233,
+          "quote": {
+            "samples": 10,
+            "pairs": 0,
+            "baseUs": 396017,
+            "extraUs": 110230,
+            "headUs": 44230,
+            "change": 0,
+            "tokenUs": 218657
+          },
+          "gaps": [
+            1322
+          ],
+          "trimmed": 1,
+          "proposals": [
+            50056
+          ],
+          "draft": 1,
+          "accepted": 0,
+          "committed": 1,
+          "replay": 0,
+          "ms": 493.975
+        },
+        {
+          "elapsedUs": 522145,
+          "targetUs": 464345,
+          "draftUs": 43926,
+          "quote": {
+            "samples": 11,
+            "pairs": 0,
+            "baseUs": 393613,
+            "extraUs": 109560,
+            "headUs": 43560,
+            "change": 0,
+            "tokenUs": 223826
+          },
+          "gaps": [
+            733
+          ],
+          "trimmed": 0,
+          "proposals": [
+            1032
+          ],
+          "draft": 1,
+          "accepted": 1,
+          "committed": 2,
+          "replay": 0,
+          "ms": 522.145
+        },
+        {
+          "elapsedUs": 666710,
+          "targetUs": 552530,
+          "draftUs": 94418,
+          "quote": {
+            "samples": 12,
+            "pairs": 3,
+            "baseUs": 400147,
+            "extraUs": 107569,
+            "headUs": 43747,
+            "change": 0,
+            "tokenUs": 225704
+          },
+          "gaps": [
+            7179,
+            535
+          ],
+          "trimmed": 1,
+          "proposals": [
+            1046,
+            1879
+          ],
+          "draft": 2,
+          "accepted": 1,
+          "committed": 2,
+          "replay": 0,
+          "ms": 666.71
+        },
+        {
+          "elapsedUs": 552693,
+          "targetUs": 496780,
+          "draftUs": 44372,
+          "quote": {
+            "samples": 12,
+            "pairs": 3,
+            "baseUs": 414106,
+            "extraUs": 105170,
+            "headUs": 44438,
+            "change": 0,
+            "tokenUs": 236632
+          },
+          "gaps": [
+            194
+          ],
+          "trimmed": 1,
+          "proposals": [
+            8940
+          ],
+          "draft": 1,
+          "accepted": 0,
+          "committed": 1,
+          "replay": 0,
+          "ms": 552.693
+        },
+        {
+          "elapsedUs": 530774,
+          "targetUs": 481308,
+          "draftUs": 39022,
+          "quote": {
+            "samples": 12,
+            "pairs": 4,
+            "baseUs": 422544,
+            "extraUs": 100281,
+            "headUs": 44606,
+            "change": 0,
+            "tokenUs": 248055
+          },
+          "gaps": [
+            375
+          ],
+          "trimmed": 1,
+          "proposals": [
+            1968
+          ],
+          "draft": 1,
+          "accepted": 0,
+          "committed": 1,
+          "replay": 0,
+          "ms": 530.774
+        },
+        {
+          "elapsedUs": 527371,
+          "targetUs": 473605,
+          "draftUs": 43131,
+          "quote": {
+            "samples": 12,
+            "pairs": 4,
+            "baseUs": 434143,
+            "extraUs": 101720,
+            "headUs": 44111,
+            "change": 0,
+            "tokenUs": 253774
+          },
+          "gaps": [
+            372
+          ],
+          "trimmed": 1,
+          "proposals": [
+            63746
+          ],
+          "draft": 1,
+          "accepted": 0,
+          "committed": 1,
+          "replay": 0,
+          "ms": 527.371
+        },
+        {
+          "elapsedUs": 731464,
+          "targetUs": 575101,
+          "draftUs": 139835,
+          "quote": {
+            "samples": 12,
+            "pairs": 5,
+            "baseUs": 435429,
+            "extraUs": 100070,
+            "headUs": 43747,
+            "change": 0,
+            "tokenUs": 267608
+          },
+          "gaps": [
+            3538,
+            4535,
+            218
+          ],
+          "trimmed": 1,
+          "proposals": [
+            119328,
+            1266,
+            63398
+          ],
+          "draft": 3,
+          "accepted": 2,
+          "committed": 3,
+          "replay": 0,
+          "ms": 731.464
+        },
+        {
+          "elapsedUs": 677867,
+          "targetUs": 529139,
+          "draftUs": 131745,
+          "quote": {
+            "samples": 12,
+            "pairs": 5,
+            "baseUs": 435429,
+            "extraUs": 100070,
+            "headUs": 43747,
+            "change": 0,
+            "tokenUs": 274840
+          },
+          "gaps": [
+            2359,
+            5702,
+            2133
+          ],
+          "trimmed": 1,
+          "proposals": [
+            15942,
+            8940,
+            1460
+          ],
+          "draft": 3,
+          "accepted": 2,
+          "committed": 3,
+          "replay": 0,
+          "ms": 677.867
+        },
+        {
+          "elapsedUs": 681094,
+          "targetUs": 530839,
+          "draftUs": 124137,
+          "quote": {
+            "samples": 12,
+            "pairs": 5,
+            "baseUs": 428159,
+            "extraUs": 100021,
+            "headUs": 43940,
+            "change": 0,
+            "tokenUs": 267137
+          },
+          "gaps": [
+            3778,
+            5508,
+            3617
+          ],
+          "trimmed": 0,
+          "proposals": [
+            1527,
+            24142,
+            1517
+          ],
+          "draft": 3,
+          "accepted": 3,
+          "committed": 4,
+          "replay": 0,
+          "ms": 681.094
+        },
+        {
+          "elapsedUs": 715210,
+          "targetUs": 565330,
+          "draftUs": 125079,
+          "quote": {
+            "samples": 12,
+            "pairs": 5,
+            "baseUs": 428609,
+            "extraUs": 98280,
+            "headUs": 43940,
+            "change": 0,
+            "tokenUs": 265815
+          },
+          "gaps": [
+            9514,
+            4579,
+            3011
+          ],
+          "trimmed": 0,
+          "proposals": [
+            1032,
+            1056,
+            1413
+          ],
+          "draft": 3,
+          "accepted": 3,
+          "committed": 4,
+          "replay": 0,
+          "ms": 715.21
+        },
+        {
+          "elapsedUs": 668321,
+          "targetUs": 564434,
+          "draftUs": 87603,
+          "quote": {
+            "samples": 12,
+            "pairs": 5,
+            "baseUs": 429379,
+            "extraUs": 97226,
+            "headUs": 43642,
+            "change": 0,
+            "tokenUs": 265224
+          },
+          "gaps": [
+            11291,
+            726
+          ],
+          "trimmed": 0,
+          "proposals": [
+            1057,
+            1476
+          ],
+          "draft": 2,
+          "accepted": 2,
+          "committed": 3,
+          "replay": 0,
+          "ms": 668.321
+        },
+        {
+          "elapsedUs": 646593,
+          "targetUs": 551883,
+          "draftUs": 90822,
+          "quote": {
+            "samples": 12,
+            "pairs": 5,
+            "baseUs": 433063,
+            "extraUs": 96249,
+            "headUs": 43893,
+            "change": 0,
+            "tokenUs": 270512
+          },
+          "gaps": [
+            2483,
+            4790
+          ],
+          "trimmed": 0,
+          "proposals": [
+            1046,
+            1879
+          ],
+          "draft": 2,
+          "accepted": 2,
+          "committed": 3,
+          "replay": 0,
+          "ms": 646.593
+        }
+      ],
+      "tokens": [
+        1460,
+        24142,
+        1517,
+        6084,
+        1032,
+        1056,
+        1413,
+        1032,
+        1057,
+        1476,
+        47883,
+        1046,
+        1879,
+        6562,
+        1919,
+        12230,
+        22394,
+        2938,
+        1046,
+        28612,
+        1612,
+        2050,
+        1907,
+        6540,
+        2546,
+        128911,
+        1046,
+        1879,
+        15942,
+        8940,
+        1370,
+        148688,
+        6084,
+        1032,
+        1585,
+        1369,
+        1377,
+        1032,
+        1049,
+        1046,
+        40190,
+        23985,
+        201721,
+        1476,
+        119328,
+        1266,
+        2599,
+        15942,
+        8940,
+        2587,
+        1527,
+        24142,
+        1517,
+        6084,
+        1032,
+        1056,
+        1413,
+        1032,
+        1057,
+        1476,
+        47883,
+        1046,
+        1879,
+        6562
+      ],
+      "eog": [
+        2
+      ],
+      "hostMs": 18520.767699999997,
+      "drafted": 50,
+      "accepted": 41,
+      "acceptance": 0.82,
+      "replayRows": 0,
+      "passes": 22,
+      "trimmed": 9,
+      "committedPerPass": 2.8636363636363638,
+      "tps": 3.4564772855920944,
+      "tokenHash": "d902a559926b768b602a503548994931cd4d4c983c703724538419327043ab8a",
+      "k": "responsive",
+      "workload": "notice",
+      "cap": 64,
+      "text": " is closed on May 8 and 9 for painting. The book return slot remains open. Study desks are available upstairs. The reading room reopens May 10.\n\n## 1. Reading Room Closure for Painting\n\nThe reading room will be closed on May 8 and 9 for painting. The book",
+      "matchesGreedy": true,
+      "matchesLogits": true,
+      "firstLogitDifference": null,
+      "speedupVsLocalGreedy": 1.6082687880306341
+    },
+    {
+      "repeat": 1,
+      "link": "local",
+      "logitHashes": [
+        "091c0a2b117b16393201ed8d56929cc62eedced587a20aab6e2f0feed7788ee9",
+        "db357558db30801b212a447c8b57d031f9767002e5435d716f49b1b6cf61d1f4",
+        "b263259eea521a9ca708da3c3b242ed62480597b85b900b703ff854b952135d0",
+        "88d3f16eb63e47d511753a9c07f631553541f95975503e5572dcadfb4a281d67",
+        "acca478efdb0fb47731c15245bebfb9da2d4420fbb5966d9d48fdd165ec7a061",
+        "4f79ae1e6be29185461879455fb9c3a06ae421a612669a19cc7c63dfa883d68b",
+        "69b6c9eafa01723405cc6cceb97d8c10f89fdbef275de5f46489be526ed4b525",
+        "17f84fa9ac16734c7bf6d10b2bed0f64791048d3f619851af3e6bec5eb073250",
+        "f44fdc61a664bbf0a54f4adda02ae52a7ddf6e05d19e1416332fb2f1491e50eb",
+        "66fb4dc7ef532902a81ac9bf39c8488cc1499536e1b39b51e506cbb147225ef9",
+        "4996ecfe62a65057bee0221cf2a302f9fb8af626a6c192585bef0379d0d34c15",
+        "f0043d7c3ef644d5a0d2809cf0d5226632e45a2d7b4bdfc6f885d9547f49beff",
+        "05a3a8c7584592a5ddbb4a892eb0df6e27bee84769eb329f1c5896251a2af217",
+        "0e600a2be67f3321551024f5c5fa13752532333e407212dc45b3aadb60d05bcd",
+        "ec907e3ad66b396ee7c4d5aeaf987ead82ed9450e807ce55eb5163b2e3e010fd",
+        "af1b935284b092f8a58f8c325ff061f3e3d46d161dab714520fb9c898dea7644",
+        "d50b174c22ca0d6420627a7bdbecc3c27cd8abcfb69d1d4b4ffc71f20233de90",
+        "685d884aee0184b9fe5fab6a64c49adbf60abfb08d1b77781017496616046065",
+        "44c7ace0da17d67e4ebc7761f4eb17bdfac03307d8a03607e7957524658d5d84",
+        "d76c8098728baf96acc7e407a4acd5a25d10a93e4102fb2a26fe6e2160dca1a7",
+        "b37aeb0d869b162ac00cd05886ce6acfe6a9b35b7d0923e7601c10cbc5786e3e",
+        "0c0d1757b0a67f23b0a4f9573b0b0b242d9e9ff5318fed0f62d997dbb39c5651",
+        "4e3495ff155cce708dd0e59a515b656fd62dc5bf06d39d96b88e7d1209f03587",
+        "92c40cdb9d470e02210ee1e8300c6c01b916b137c526e57e33fb240288ada460",
+        "758f87ff1d59895f7d37eb09d837ab99fd36cd9795f584b246d7875cc1fe157c",
+        "cc8a8c349626196730177c5aa98d7d6535119a8db6e92c299d5cdfbfc7197027",
+        "32525218f1a8a21bd0f3427f587ebf0e58a8648edeaa6712a43d34d9d28d46bb",
+        "71b5d60e6fa4707e310e0a649a7e0db6b139f6baadd7371960e55f6a180f2f0a",
+        "b6aa40d98f87f60b766a586f239bb06fcbccc465a1138d4cfe322b4b3295bf71",
+        "b971fb27e32ee37fb30af7424f05d3eacf382da5d3667603889a5fa13d510e30",
+        "0af4dd5a960d374d63fc89fc3f6d855eafb016f0bd4f0bf9caf3a6c069e2367b",
+        "056e439e14308f6695fb1f4e945290af3ba99490e60db6a912845e69487a43ab",
+        "3d8a803918bf559e85b2aacfa1cf7cf86e10e2f72c32b8c80f2a0049c1a25239",
+        "38bd7a3408217b3a6a3d638f57124367bbb59a51780b9ac5c3c2ee013c5eff01",
+        "e645e51649701c69e85c714ca3ee0c270d9e3daa7465229916951502c33c146d",
+        "24ab205037ad452d68458a2ecda61da2f3d9ac69034532888e81cee3a5691335",
+        "e0dbbe0b6dcd4ef1b37ce82c2b41237d561f8439c5c54963b6f7ebc6549476c2",
+        "69ca8aabd4fb9b94cd58fd60f1b8897996d712ea376244fe04e19147b1e1ef2e",
+        "af48f2a982cb9ce3c3a1fd70c0cd12a346cbcea555dc2be9db699dd1b258070c",
+        "e162b2843d28519bb6ceed63b613f3e5d854f1228c3c04a1e95b28b8ad68f4c2",
+        "06111d028eff0117ab82aa0edddb568670337f84cb18079df714da59b59d85f3",
+        "a9de1351eaf0347ac9ac560fc65c9dd8dce5be15205838d59ebc43485df5c93b",
+        "3af6fe89a0914da4eed5d38ec229b12baca648ad786fa7172e80a56f7e2156d2",
+        "ad318945ddd313e451c8303129abbd79217ee9dc1a24bd438c3e6073b684fe2a",
+        "f6df250f20033007d73bf616b159cb0c4ae32b08c5783cf91da51c824033ce66",
+        "f64e03cb4c13fe22e303dceaa065e12a0823cef855a977aa631efbb5748da207",
+        "d55e166e34d3778d7e3ace363497bd983d9f5d0f80d6a9c45664af7a6627e75e",
+        "a87b9c1ecc674701d75e1ee1a8473b20150e08eaf91b9b488b5ac756c2a27c14",
+        "c0e6bcbd51221ad44d4a4506041b396a887c6504f757aac5810a1bd80d9e16de",
+        "84cbe619e7c535bbde36259690dd492be8fff6fea2bf7e46d32e95394967e73f",
+        "29c3e7add43e6f79a952d56d8f664dc2d882a02238b44f28bc79716750358ee6",
+        "f9c7589daeade1fddd0c32a9f497f85f7b3b897e763d2daf62c5b87e9f2936fc",
+        "af508e9aa192f6b1bd67d216fdcebe8915f2b529e33f2cffc0dc26055cc4dec8",
+        "ed5bd121ffbaf4387e85c242e1d7591f1c93b964efba9c314d696a6db7c0f431",
+        "290393ba369dc5a2915b0bde2b15745416237475cb279bc4aa3474ad2183deb6",
+        "2514858817c1cb8bd94e77bfbb12bf633d2c991f841e0c2adbdc639d122a1961",
+        "8af57ca26a8b3675fbf7d73f95fea8e73f4c22083803bbda632da73a1c3a716e",
+        "ec5b4fbda7e1e526685a3c009560187fd5aee8a528f071319f911f2f0f29053e",
+        "985eb9f11952f6ec6316d309baeea0ffad25dccbd5e4e7cdaf08153f2fe8c55b",
+        "2a3ebf6e9a99eb40c529b8d02f537604a550906fb7a55b26390611c185de0322",
+        "54029de8d5c6acff3eff96217ca1757115a33b491f9d12b61c0944abfd157f8d",
+        "78dfad123d012d93d02a3a9d3cb43e9ae2f83fccd2c78483ad99deca33244479",
+        "b9691a636ab449fa58b3889cd3824ce4412b7bd7ee2df0d18803aff88dacf086",
+        "81e591bee0dfe18a3f4701d5e37bc693b91748c1d24a62a2250b6c4c9e28ef6e"
+      ],
+      "stop": "cap",
+      "method": "greedy",
+      "draftMs": 0,
+      "syncMs": 0,
+      "syncRows": 0,
+      "promptTokens": 56,
+      "generatedTokens": 64,
+      "firstTokenMs": 3227.2402,
+      "wallMs": 29778.6428,
+      "checkpointBytes": 0,
+      "peakWorkingSet": 23002894336,
+      "steps": [
+        {
+          "trimmed": 0,
+          "proposals": [],
+          "draft": 0,
+          "accepted": 0,
+          "committed": 1,
+          "replay": 0,
+          "ms": 412.976
+        },
+        {
+          "trimmed": 0,
+          "proposals": [],
+          "draft": 0,
+          "accepted": 0,
+          "committed": 1,
+          "replay": 0,
+          "ms": 423.391
+        },
+        {
+          "trimmed": 0,
+          "proposals": [],
+          "draft": 0,
+          "accepted": 0,
+          "committed": 1,
+          "replay": 0,
+          "ms": 429.455
+        },
+        {
+          "trimmed": 0,
+          "proposals": [],
+          "draft": 0,
+          "accepted": 0,
+          "committed": 1,
+          "replay": 0,
+          "ms": 426.33
+        },
+        {
+          "trimmed": 0,
+          "proposals": [],
+          "draft": 0,
+          "accepted": 0,
+          "committed": 1,
+          "replay": 0,
+          "ms": 430.504
+        },
+        {
+          "trimmed": 0,
+          "proposals": [],
+          "draft": 0,
+          "accepted": 0,
+          "committed": 1,
+          "replay": 0,
+          "ms": 422.434
+        },
+        {
+          "trimmed": 0,
+          "proposals": [],
+          "draft": 0,
+          "accepted": 0,
+          "committed": 1,
+          "replay": 0,
+          "ms": 414.421
+        },
+        {
+          "trimmed": 0,
+          "proposals": [],
+          "draft": 0,
+          "accepted": 0,
+          "committed": 1,
+          "replay": 0,
+          "ms": 433.114
+        },
+        {
+          "trimmed": 0,
+          "proposals": [],
+          "draft": 0,
+          "accepted": 0,
+          "committed": 1,
+          "replay": 0,
+          "ms": 409.084
+        },
+        {
+          "trimmed": 0,
+          "proposals": [],
+          "draft": 0,
+          "accepted": 0,
+          "committed": 1,
+          "replay": 0,
+          "ms": 410.53
+        },
+        {
+          "trimmed": 0,
+          "proposals": [],
+          "draft": 0,
+          "accepted": 0,
+          "committed": 1,
+          "replay": 0,
+          "ms": 400.315
+        },
+        {
+          "trimmed": 0,
+          "proposals": [],
+          "draft": 0,
+          "accepted": 0,
+          "committed": 1,
+          "replay": 0,
+          "ms": 394.56
+        },
+        {
+          "trimmed": 0,
+          "proposals": [],
+          "draft": 0,
+          "accepted": 0,
+          "committed": 1,
+          "replay": 0,
+          "ms": 430.038
+        },
+        {
+          "trimmed": 0,
+          "proposals": [],
+          "draft": 0,
+          "accepted": 0,
+          "committed": 1,
+          "replay": 0,
+          "ms": 413.87
+        },
+        {
+          "trimmed": 0,
+          "proposals": [],
+          "draft": 0,
+          "accepted": 0,
+          "committed": 1,
+          "replay": 0,
+          "ms": 413.602
+        },
+        {
+          "trimmed": 0,
+          "proposals": [],
+          "draft": 0,
+          "accepted": 0,
+          "committed": 1,
+          "replay": 0,
+          "ms": 386.316
+        },
+        {
+          "trimmed": 0,
+          "proposals": [],
+          "draft": 0,
+          "accepted": 0,
+          "committed": 1,
+          "replay": 0,
+          "ms": 384.085
+        },
+        {
+          "trimmed": 0,
+          "proposals": [],
+          "draft": 0,
+          "accepted": 0,
+          "committed": 1,
+          "replay": 0,
+          "ms": 388.319
+        },
+        {
+          "trimmed": 0,
+          "proposals": [],
+          "draft": 0,
+          "accepted": 0,
+          "committed": 1,
+          "replay": 0,
+          "ms": 404.444
+        },
+        {
+          "trimmed": 0,
+          "proposals": [],
+          "draft": 0,
+          "accepted": 0,
+          "committed": 1,
+          "replay": 0,
+          "ms": 437.488
+        },
+        {
+          "trimmed": 0,
+          "proposals": [],
+          "draft": 0,
+          "accepted": 0,
+          "committed": 1,
+          "replay": 0,
+          "ms": 451.8
+        },
+        {
+          "trimmed": 0,
+          "proposals": [],
+          "draft": 0,
+          "accepted": 0,
+          "committed": 1,
+          "replay": 0,
+          "ms": 415.883
+        },
+        {
+          "trimmed": 0,
+          "proposals": [],
+          "draft": 0,
+          "accepted": 0,
+          "committed": 1,
+          "replay": 0,
+          "ms": 410.641
+        },
+        {
+          "trimmed": 0,
+          "proposals": [],
+          "draft": 0,
+          "accepted": 0,
+          "committed": 1,
+          "replay": 0,
+          "ms": 397.098
+        },
+        {
+          "trimmed": 0,
+          "proposals": [],
+          "draft": 0,
+          "accepted": 0,
+          "committed": 1,
+          "replay": 0,
+          "ms": 398.756
+        },
+        {
+          "trimmed": 0,
+          "proposals": [],
+          "draft": 0,
+          "accepted": 0,
+          "committed": 1,
+          "replay": 0,
+          "ms": 383.416
+        },
+        {
+          "trimmed": 0,
+          "proposals": [],
+          "draft": 0,
+          "accepted": 0,
+          "committed": 1,
+          "replay": 0,
+          "ms": 403.71
+        },
+        {
+          "trimmed": 0,
+          "proposals": [],
+          "draft": 0,
+          "accepted": 0,
+          "committed": 1,
+          "replay": 0,
+          "ms": 424.11
+        },
+        {
+          "trimmed": 0,
+          "proposals": [],
+          "draft": 0,
+          "accepted": 0,
+          "committed": 1,
+          "replay": 0,
+          "ms": 394.348
+        },
+        {
+          "trimmed": 0,
+          "proposals": [],
+          "draft": 0,
+          "accepted": 0,
+          "committed": 1,
+          "replay": 0,
+          "ms": 411.354
+        },
+        {
+          "trimmed": 0,
+          "proposals": [],
+          "draft": 0,
+          "accepted": 0,
+          "committed": 1,
+          "replay": 0,
+          "ms": 398.285
+        },
+        {
+          "trimmed": 0,
+          "proposals": [],
+          "draft": 0,
+          "accepted": 0,
+          "committed": 1,
+          "replay": 0,
+          "ms": 381.327
+        },
+        {
+          "trimmed": 0,
+          "proposals": [],
+          "draft": 0,
+          "accepted": 0,
+          "committed": 1,
+          "replay": 0,
+          "ms": 395.465
+        },
+        {
+          "trimmed": 0,
+          "proposals": [],
+          "draft": 0,
+          "accepted": 0,
+          "committed": 1,
+          "replay": 0,
+          "ms": 404.754
+        },
+        {
+          "trimmed": 0,
+          "proposals": [],
+          "draft": 0,
+          "accepted": 0,
+          "committed": 1,
+          "replay": 0,
+          "ms": 415.992
+        },
+        {
+          "trimmed": 0,
+          "proposals": [],
+          "draft": 0,
+          "accepted": 0,
+          "committed": 1,
+          "replay": 0,
+          "ms": 405.941
+        },
+        {
+          "trimmed": 0,
+          "proposals": [],
+          "draft": 0,
+          "accepted": 0,
+          "committed": 1,
+          "replay": 0,
+          "ms": 404.314
+        },
+        {
+          "trimmed": 0,
+          "proposals": [],
+          "draft": 0,
+          "accepted": 0,
+          "committed": 1,
+          "replay": 0,
+          "ms": 389.981
+        },
+        {
+          "trimmed": 0,
+          "proposals": [],
+          "draft": 0,
+          "accepted": 0,
+          "committed": 1,
+          "replay": 0,
+          "ms": 435.01
+        },
+        {
+          "trimmed": 0,
+          "proposals": [],
+          "draft": 0,
+          "accepted": 0,
+          "committed": 1,
+          "replay": 0,
+          "ms": 417.055
+        },
+        {
+          "trimmed": 0,
+          "proposals": [],
+          "draft": 0,
+          "accepted": 0,
+          "committed": 1,
+          "replay": 0,
+          "ms": 420.622
+        },
+        {
+          "trimmed": 0,
+          "proposals": [],
+          "draft": 0,
+          "accepted": 0,
+          "committed": 1,
+          "replay": 0,
+          "ms": 432.457
+        },
+        {
+          "trimmed": 0,
+          "proposals": [],
+          "draft": 0,
+          "accepted": 0,
+          "committed": 1,
+          "replay": 0,
+          "ms": 419.726
+        },
+        {
+          "trimmed": 0,
+          "proposals": [],
+          "draft": 0,
+          "accepted": 0,
+          "committed": 1,
+          "replay": 0,
+          "ms": 458.627
+        },
+        {
+          "trimmed": 0,
+          "proposals": [],
+          "draft": 0,
+          "accepted": 0,
+          "committed": 1,
+          "replay": 0,
+          "ms": 427.602
+        },
+        {
+          "trimmed": 0,
+          "proposals": [],
+          "draft": 0,
+          "accepted": 0,
+          "committed": 1,
+          "replay": 0,
+          "ms": 413.599
+        },
+        {
+          "trimmed": 0,
+          "proposals": [],
+          "draft": 0,
+          "accepted": 0,
+          "committed": 1,
+          "replay": 0,
+          "ms": 414.812
+        },
+        {
+          "trimmed": 0,
+          "proposals": [],
+          "draft": 0,
+          "accepted": 0,
+          "committed": 1,
+          "replay": 0,
+          "ms": 401.709
+        },
+        {
+          "trimmed": 0,
+          "proposals": [],
+          "draft": 0,
+          "accepted": 0,
+          "committed": 1,
+          "replay": 0,
+          "ms": 407.986
+        },
+        {
+          "trimmed": 0,
+          "proposals": [],
+          "draft": 0,
+          "accepted": 0,
+          "committed": 1,
+          "replay": 0,
+          "ms": 425.013
+        },
+        {
+          "trimmed": 0,
+          "proposals": [],
+          "draft": 0,
+          "accepted": 0,
+          "committed": 1,
+          "replay": 0,
+          "ms": 423.096
+        },
+        {
+          "trimmed": 0,
+          "proposals": [],
+          "draft": 0,
+          "accepted": 0,
+          "committed": 1,
+          "replay": 0,
+          "ms": 509.197
+        },
+        {
+          "trimmed": 0,
+          "proposals": [],
+          "draft": 0,
+          "accepted": 0,
+          "committed": 1,
+          "replay": 0,
+          "ms": 494.169
+        },
+        {
+          "trimmed": 0,
+          "proposals": [],
+          "draft": 0,
+          "accepted": 0,
+          "committed": 1,
+          "replay": 0,
+          "ms": 438.048
+        },
+        {
+          "trimmed": 0,
+          "proposals": [],
+          "draft": 0,
+          "accepted": 0,
+          "committed": 1,
+          "replay": 0,
+          "ms": 427.964
+        },
+        {
+          "trimmed": 0,
+          "proposals": [],
+          "draft": 0,
+          "accepted": 0,
+          "committed": 1,
+          "replay": 0,
+          "ms": 456.289
+        },
+        {
+          "trimmed": 0,
+          "proposals": [],
+          "draft": 0,
+          "accepted": 0,
+          "committed": 1,
+          "replay": 0,
+          "ms": 469.186
+        },
+        {
+          "trimmed": 0,
+          "proposals": [],
+          "draft": 0,
+          "accepted": 0,
+          "committed": 1,
+          "replay": 0,
+          "ms": 460.811
+        },
+        {
+          "trimmed": 0,
+          "proposals": [],
+          "draft": 0,
+          "accepted": 0,
+          "committed": 1,
+          "replay": 0,
+          "ms": 441.799
+        },
+        {
+          "trimmed": 0,
+          "proposals": [],
+          "draft": 0,
+          "accepted": 0,
+          "committed": 1,
+          "replay": 0,
+          "ms": 431.485
+        },
+        {
+          "trimmed": 0,
+          "proposals": [],
+          "draft": 0,
+          "accepted": 0,
+          "committed": 1,
+          "replay": 0,
+          "ms": 432.631
+        },
+        {
+          "trimmed": 0,
+          "proposals": [],
+          "draft": 0,
+          "accepted": 0,
+          "committed": 1,
+          "replay": 0,
+          "ms": 464.386
+        },
+        {
+          "trimmed": 0,
+          "proposals": [],
+          "draft": 0,
+          "accepted": 0,
+          "committed": 1,
+          "replay": 0,
+          "ms": 474.386
+        }
+      ],
+      "tokens": [
+        1460,
+        24142,
+        1517,
+        6084,
+        1032,
+        1056,
+        1413,
+        1032,
+        1057,
+        1476,
+        47883,
+        1046,
+        1879,
+        6562,
+        1919,
+        12230,
+        22394,
+        2938,
+        1046,
+        28612,
+        1612,
+        2050,
+        1907,
+        6540,
+        2546,
+        128911,
+        1046,
+        1879,
+        15942,
+        8940,
+        1370,
+        148688,
+        6084,
+        1032,
+        1585,
+        1369,
+        1377,
+        1032,
+        1049,
+        1046,
+        40190,
+        23985,
+        201721,
+        1476,
+        119328,
+        1266,
+        2599,
+        15942,
+        8940,
+        2587,
+        1527,
+        24142,
+        1517,
+        6084,
+        1032,
+        1056,
+        1413,
+        1032,
+        1057,
+        1476,
+        47883,
+        1046,
+        1879,
+        6562
+      ],
+      "eog": [
+        2
+      ],
+      "hostMs": 29783.011299999984,
+      "drafted": 0,
+      "accepted": 0,
+      "acceptance": null,
+      "replayRows": 0,
+      "passes": 63,
+      "trimmed": 0,
+      "committedPerPass": 1,
+      "tps": 2.1491912989399236,
+      "tokenHash": "d902a559926b768b602a503548994931cd4d4c983c703724538419327043ab8a",
+      "k": 0,
+      "workload": "notice",
+      "cap": 64,
+      "text": " is closed on May 8 and 9 for painting. The book return slot remains open. Study desks are available upstairs. The reading room reopens May 10.\n\n## 1. Reading Room Closure for Painting\n\nThe reading room will be closed on May 8 and 9 for painting. The book",
+      "matchesGreedy": true,
+      "matchesLogits": true,
+      "firstLogitDifference": null,
+      "speedupVsLocalGreedy": 1
+    }
+  ]
+}

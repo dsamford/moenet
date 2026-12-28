@@ -1,0 +1,695 @@
+{
+  "kind": "moenet-native-parity-v1",
+  "weights": "Trusted local files, manifest and size checks only",
+  "layout": "direct",
+  "transport": "Serial process pipes via Windows and WSL2",
+  "device": "CPU",
+  "context": 4096,
+  "threads": 2,
+  "inputs": {
+    "check": "Read this public transport handover from the fictional city of Northport. Each numbered dispatch records one station. Preserve the exact station names and dispatch numbers. Three dispatches have a special recovery word printed in uppercase. All other dispatches are routine. The recovery words are unrelated to the station names. Use only the words from the requested dispatches in your answer. Northport weekday handover, September 18. Dispatch 1, Alder Grove. The 06:00 inspection recorded 8 passengers waiting and 1 open bays. A new shelter panel is scheduled for Thursday. No further action is required. Dispatch 2, Bell Quarry. The 06:15 inspection recorded 25 passengers waiting and 6 open bays. The supervisor checked the ramp and replaced one worn sign. The special recovery word is ORCHID. Dispatch 3, Cedar Wharf. The 06:30 inspection recorded 42 passengers waiting and 2 open bays. The shuttle will meet the inbound ferry at the lower gate. No further action is required. Dispatch 4, Dale Green. The 06:45 inspection recorded 59 passengers waiting and 7 open bays. Crews have agreed to keep the pedestrian crossing clear. No further action is required. Dispatch 5, Elm Square. The 07:00 inspection recorded 13 passengers waiting and 3 open bays. The empty shelter is being repainted during the night shift. No further action is required. Dispatch 6, Falcon Gate. The 07:15 inspection recorded 30 passengers waiting and 8 open bays. Two bicycle racks were moved away from the boarding zone. No further action is required. Dispatch 7, Garden Mill. The 07:30 inspection recorded 47 passengers waiting and 4 open bays. The walking path to the library has reopened. No further action is required. Dispatch 8, Hill School. The 07:45 inspection recorded 64 passengers waiting and 9 open bays. The shuttle will meet the inbound ferry at the lower gate. No further action is required. Dispatch 9, Ivy Lane. The 08:00 inspection recorded 18 passengers waiting and 5 open bays. Crews have agreed to keep the pedestrian crossing clear. No further action is required. Dispatch 10, Juniper Ridge. The 08:15 inspection recorded 35 passengers waiting and 1 open bays. The empty shelter is being repainted during the night shift. No further action is required. Dispatch 11, Kings Cross. The 08:30 inspection recorded 52 passengers waiting and 6 open bays. Two bicycle racks were moved away from the boarding zone. No further action is required. Dispatch 12, Linden Grove. The 08:45 inspection recorded 69 passengers waiting and 2 open bays. The walking path to the library has reopened. No further action is required. Dispatch 13, Market Hall. The 09:00 inspection recorded 23 passengers waiting and 7 open bays. The accessible entrance opens onto the west side of the station. No further action is required. Dispatch 14, North Point. The 09:15 inspection recorded 40 passengers waiting and 3 open bays. The early service still uses the platform near the fountain. No further action is required. Dispatch 15, Old Ferry. The 09:30 inspection recorded 57 passengers waiting and 8 open bays. The empty shelter is being repainted during the night shift. No further action is required. Dispatch 16, Pine Terrace. The 09:45 inspection recorded 11 passengers waiting and 4 open bays. Two bicycle racks were moved away from the boarding zone. No further action is required. Dispatch 17, Queen Street. The 10:00 inspection recorded 28 passengers waiting and 9 open bays. The walking path to the library has reopened. No further action is required. Dispatch 18, River Walk. The 10:15 inspection recorded 45 passengers waiting and 5 open bays. The accessible entrance opens onto the west side of the station. No further action is required. Dispatch 19, South Wharf. The 10:30 inspection recorded 62 passengers waiting and 1 open bays. The early service still uses the platform near the fountain. No further action is required. Dispatch 20, Tide Pool. The 10:45 inspection recorded 16 passengers waiting and 6 open bays. Route notices have been posted in both waiting rooms. No further action is required. Dispatch 21, Union Park. The 11:00 inspection recorded 33 passengers waiting and 2 open bays. New signs direct visitors to the second entrance. No further action is required. Dispatch 22, Vale Farm. The 11:15 inspection recorded 50 passengers waiting and 7 open bays. The walking path to the library has reopened. No further action is required. Dispatch 23, West Beach. The 11:30 inspection recorded 67 passengers waiting and 3 open bays. The accessible entrance opens onto the west side of the station. No further action is required. Dispatch 24, York Steps. The 11:45 inspection recorded 21 passengers waiting and 8 open bays. The early service still uses the platform near the fountain. The special recovery word is LANTERN. Dispatch 25, Zinc Works. The 12:00 inspection recorded 38 passengers waiting and 4 open bays. Route notices have been posted in both waiting rooms. No further action is required. Dispatch 26, Amber Court. The 12:15 inspection recorded 55 passengers waiting and 9 open bays. New signs direct visitors to the second entrance. No further action is required. Dispatch 27, Blackwood. The 12:30 inspection recorded 9 passengers waiting and 5 open bays. Morning buses will use the temporary loading area. No further action is required. Dispatch 28, College Road. The 12:45 inspection recorded 26 passengers waiting and 1 open bays. A new shelter panel is scheduled for Thursday. No further action is required. Dispatch 29, Dock Avenue. The 13:00 inspection recorded 43 passengers waiting and 6 open bays. The early service still uses the platform near the fountain. No further action is required. Dispatch 30, East Bank. The 13:15 inspection recorded 60 passengers waiting and 2 open bays. Route notices have been posted in both waiting rooms. No further action is required. Dispatch 31, Foundry Lane. The 13:30 inspection recorded 14 passengers waiting and 7 open bays. New signs direct visitors to the second entrance. No further action is required. Dispatch 32, Granite Yard. The 13:45 inspection recorded 31 passengers waiting and 3 open bays. Morning buses will use the temporary loading area. No further action is required. Dispatch 33, Hall Garden. The 14:00 inspection recorded 48 passengers waiting and 8 open bays. A new shelter panel is scheduled for Thursday. No further action is required. Dispatch 34, Ink Factory. The 14:15 inspection recorded 65 passengers waiting and 4 open bays. The supervisor checked the ramp and replaced one worn sign. No further action is required. Dispatch 35, Jade Bay. The 14:30 inspection recorded 19 passengers waiting and 9 open bays. The shuttle will meet the inbound ferry at the lower gate. No further action is required. Dispatch 36, Lake Parade. The 14:45 inspection recorded 36 passengers waiting and 5 open bays. New signs direct visitors to the second entrance. No further action is required. Dispatch 37, Mason Park. The 15:00 inspection recorded 53 passengers waiting and 1 open bays. Morning buses will use the temporary loading area. No further action is required. Dispatch 38, Oak Road. The 15:15 inspection recorded 70 passengers waiting and 6 open bays. A new shelter panel is scheduled for Thursday. No further action is required. Dispatch 39, Port Field. The 15:30 inspection recorded 24 passengers waiting and 2 open bays. The supervisor checked the ramp and replaced one worn sign. No further action is required. Dispatch 40, Quay School. The 15:45 inspection recorded 41 passengers waiting and 7 open bays. The shuttle will meet the inbound ferry at the lower gate. No further action is required. Dispatch 41, Rose Meadow. The 16:00 inspection recorded 58 passengers waiting and 3 open bays. Crews have agreed to keep the pedestrian crossing clear. No further action is required. Dispatch 42, Salt Marsh. The 16:15 inspection recorded 12 passengers waiting and 8 open bays. The empty shelter is being repainted during the night shift. No further action is required. Dispatch 43, Tower Green. The 16:30 inspection recorded 29 passengers waiting and 4 open bays. A new shelter panel is scheduled for Thursday. No further action is required. Dispatch 44, Valley Junction. The 16:45 inspection recorded 46 passengers waiting and 9 open bays. The supervisor checked the ramp and replaced one worn sign. No further action is required. Dispatch 45, Willow Basin. The 17:00 inspection recorded 63 passengers waiting and 5 open bays. The shuttle will meet the inbound ferry at the lower gate. No further action is required. Dispatch 46, Yellow Pier. The 17:15 inspection recorded 17 passengers waiting and 1 open bays. Crews have agreed to keep the pedestrian crossing clear. The special recovery word is COPPER. Dispatch 47, Abbey Road. The 17:30 inspection recorded 34 passengers waiting and 6 open bays. The empty shelter is being repainted during the night shift. No further action is required. Dispatch 48, Bridge Lane. The 17:45 inspection recorded 51 passengers waiting and 2 open bays. Two bicycle racks were moved away from the boarding zone. No further action is required. End of handover. What were the three special recovery words for dispatches 2, 24 and 46, in that order? Write the words in uppercase, separated by commas. Then write a short handover note identifying each station and its passenger count. Recovery words in order:"
+  },
+  "cap": 48,
+  "identity": {
+    "kind": "moenet-long-control-v1",
+    "promptSha256": "19358f60d9de99ef05024f8cdac76e30cff59d82107fa6143567b25891e2f82f",
+    "modelSha256": "72a642e0b534291b6af359d08813d31d674d33cd0c5312ee035c0dc081b55839",
+    "mtpSha256": "36ce093d088dd22895b633231b15a126de621ebe18b4b9d68d5d222734b51b19",
+    "threads": 2,
+    "context": 4096,
+    "cap": 48,
+    "cpuProfile": "nano-avx2-v1",
+    "engine": {
+      "moenet-decode.exe": "38f6d74857ee99a5d900829e56e60297a8563e8a1b1eebaa99d5c5ac1f14c158",
+      "llama.dll": "b28a6a66e1e74a627f893fdd5b16004671eab9635dabd88ce64855b365ab679b",
+      "moenet-cpu.dll": "b7f33200c1d75d4c1e54feefd9cf7b18dc5d15458e4a201d9c271d956ad2e26b",
+      "ggml.dll": "276b7b5d81ed48c56bd4d50faa963419ab3481bbb7d96aa14153805cea3588a6",
+      "ggml-base.dll": "494d3e4d3c3b600a86b5aa0a8ad534b49c6c56a2168de3b44e96098eefbcab9a"
+    }
+  },
+  "local": {
+    "k": 0,
+    "promptTokens": 2174,
+    "tokens": [
+      12104,
+      5853,
+      2723,
+      1044,
+      61205,
+      46000,
+      1044,
+      7603,
+      18304,
+      2141,
+      1046,
+      1511,
+      2292,
+      1546,
+      10625,
+      1058,
+      82557,
+      1032,
+      1050,
+      1044,
+      36792,
+      97713,
+      2534,
+      1044,
+      26509,
+      1032,
+      1964,
+      86027,
+      35531,
+      1046,
+      82557,
+      1032,
+      2147,
+      1044,
+      13021,
+      77522,
+      1044,
+      26509,
+      1032,
+      2466,
+      86027,
+      35531,
+      1046,
+      82557,
+      1032,
+      3876,
+      1044,
+      51769
+    ],
+    "text": " ORCHID, LANTERN, COPPER. Handover note: Dispatch 2, Bell Quarry, recorded 25 passengers waiting. Dispatch 24, York Steps, recorded 21 passengers waiting. Dispatch 46, Yellow",
+    "logitHashes": [
+      "ac3719ce657c793a6cd3b98e0753af59336977169a31be3764aee5358051f703",
+      "d1f2cc8fef79d0fbd82b1283a5fc25201fb4dd39e6825e21d84e0db57a63e21b",
+      "d0db5472ef199fc791b1beab181cc553aff9f779963fa5c21f65815de876d641",
+      "0c764f7dc6c41b207f31aba2667b937e2742df4b0965107d57d6b0ff68af4653",
+      "63d1bbe93b54a39d85f55f9ddd9e003afa63e30f6f94edcde7dda5d30dc69134",
+      "20f3267a7adc435b7630ddbe7b55d2b04d813e7bee3a44a11dd838a3347b8927",
+      "ff4fa2c0aa14e14f6d4b64238ae1287230fdb1c03067459d68f513c4defeeda8",
+      "61aead5f465ba8a4e6997a09def8fb0bf3eb56e358ab26eafedcca4fa06604f1",
+      "6b4a7fef00e2c371d001aff5b847d908c059189be99dd8afe2e58673b1a4fdf0",
+      "2bb7622ed616603405ffa8058381f2f6bf1f631c8f3d4711a5d7d980eef18b47",
+      "264f28098dce1fe4ca32dfc1facf963c8a0947c555e26f0233ebffa57d6eed5f",
+      "d46ea4b7fbc63773bbb7957446290b9327b4f5c66c3f15fadcc8222074246d01",
+      "cc26853d34a609c60d3d653f3e5fb8f4805cdecdf311d142c14c114ea0bfbf9f",
+      "f548a07745590bf43e162615ef581e97c35b761c35935675136ad1588883a383",
+      "8ce33596e8da2aac3fbeee5f514d0d848e3dcadd2e22bedc0cef599ad49a823c",
+      "8daa728e47aced334f11d18cc3a0bdd113fb19e25e6ca24f8296e7ef16265a5d",
+      "824b34cff4364335764c0745b05e03033c63a7c13d420a1548ec4b3e8ff76124",
+      "4e76a2a28481d3513ab108c845c18d6b6a6890a8987685e25628b7f2813211ac",
+      "43a1df883ee6152aa8d05635b6eb35f484d97432cb83fce2e90d747de38b2cb6",
+      "9b905f00f07a54bb280b4724b9060fa12019df5118eb0b39984ca1bf6e884dad",
+      "c5ddc2463a78ded5f0c1bbd21b789bfde35c3b8fa5769c26115e446a33ce4d49",
+      "206ae5fb21aabe954ffda6852d258109e22c7e76270c876405529d5c0e741c64",
+      "cff94410d5b185fd1a94dfb17661d2da714f7537649bcb673426ed1d339be431",
+      "ea231e0da732dc5f6bddf54e8c91426dcaa2ad6461b04ecf55198f470e4d36d6",
+      "d68e8bc0801e02b26844c0e413d06f2b5328f08a64d8ad1b56b2c0967f2b677e",
+      "ac0d4402766c96ae7257ba31eec30eba450bc9a6c574322c5d85c8a72cd96067",
+      "8fd98e6cce983ee67745b5eabacd4eea143550415ac0df282a49fe516c395870",
+      "adf86749ab1cfd8c7c08074fc6bfea110b5a38588bb387dd81a70b780502263a",
+      "3fc633279a78619dae4bc75b8572df71526ef76d52912dab2ccf7304073883b7",
+      "0de5aa27f34c3c7cb89c0d8e6e38d0254c8efcdf89d90630b219fc925af74159",
+      "213b4e38c1e34272edeb937b5138661c95492cf7d21d126d360489d1b8028579",
+      "c6fa6f6d6b04c2c5ef04e4767da96754440a099ca0e7fdb0ff403710cab791b9",
+      "396a44ed3762c62fe36ae919d2ed43fe0f7843c77016288ea9fb13ad6ff21c87",
+      "78e132dd7a4591aff0813c08e92751e49e750bedfe6f1b13ddf3dc0b5010ab02",
+      "4b9e17da8212b432ca51b207f9c384dd24c6d6731af672155386fb0f69891bec",
+      "cfc55c4b78618e31c42ec880badd171e4559d739abb9d2ab09d9ca6d3427f148",
+      "bd5d7d4a2d3b62cd49fa277e3fcdbf75205ea0a56753c54c49c387f41f3c9e40",
+      "10e30bbb1546a83a925ac45f14ffe06a0e53b773fcae7b3e42fe2fdffe47ec61",
+      "861c4e665b4e8b47512934caf071835d7b99a373565e6c78f9fdd4661b5b37f2",
+      "63803e7d59b9dbb8a618e9c7b290901745d2ea11cb5c5c5af78e4ef73a6f674a",
+      "f357120e3782f0862117af6a4f29e8154b765df04a5099ca97517554f1fee116",
+      "94bcddae0069314a48b5316c9fe3c06195d29d9ff581669b5eea8fdb402ee37c",
+      "3c28015ec728cf2fe54545898e06415baa9985550749fdb37b7bc27f10b10fa1",
+      "fa13e0afa07d59db7d8c6f1dfedc233db2de34dcedc7bd0373bbab24a8ce8879",
+      "51721e370ae8002461a1139284b5b923d2fcd1e149ebc69efeb7a1a7e2048ade",
+      "006c8d78c4bedcaa93bec664b48a5482b82bf0138acaf206e8167adb917c919a",
+      "2a2d5563a4e3e46e36d3e95db677bf898c598f74779683a3afc67f053a1025d5",
+      "fbaf735c7c372885bde2c3ae94c3ed5537a1bf077e3d2a77ce6c7447ffc1b86a"
+    ],
+    "stop": "cap",
+    "drafted": 0,
+    "accepted": 0,
+    "trimmed": 0,
+    "cacheBytes": 116924416,
+    "headCacheBytes": 5242880,
+    "cpuProfile": "nano-avx2-v1"
+  },
+  "mixed": {
+    "k": 3,
+    "promptTokens": 2174,
+    "tokens": [
+      12104,
+      5853,
+      2723,
+      1044,
+      61205,
+      46000,
+      1044,
+      7603,
+      18304,
+      2141,
+      1046,
+      1511,
+      2292,
+      1546,
+      10625,
+      1058,
+      82557,
+      1032,
+      1050,
+      1044,
+      36792,
+      97713,
+      2534,
+      1044,
+      26509,
+      1032,
+      1964,
+      86027,
+      35531,
+      1046,
+      82557,
+      1032,
+      2147,
+      1044,
+      13021,
+      77522,
+      1044,
+      26509,
+      1032,
+      2466,
+      86027,
+      35531,
+      1046,
+      82557,
+      1032,
+      3876,
+      1044,
+      51769
+    ],
+    "text": " ORCHID, LANTERN, COPPER. Handover note: Dispatch 2, Bell Quarry, recorded 25 passengers waiting. Dispatch 24, York Steps, recorded 21 passengers waiting. Dispatch 46, Yellow",
+    "logitHashes": [
+      "ac3719ce657c793a6cd3b98e0753af59336977169a31be3764aee5358051f703",
+      "d1f2cc8fef79d0fbd82b1283a5fc25201fb4dd39e6825e21d84e0db57a63e21b",
+      "d0db5472ef199fc791b1beab181cc553aff9f779963fa5c21f65815de876d641",
+      "0c764f7dc6c41b207f31aba2667b937e2742df4b0965107d57d6b0ff68af4653",
+      "63d1bbe93b54a39d85f55f9ddd9e003afa63e30f6f94edcde7dda5d30dc69134",
+      "20f3267a7adc435b7630ddbe7b55d2b04d813e7bee3a44a11dd838a3347b8927",
+      "ff4fa2c0aa14e14f6d4b64238ae1287230fdb1c03067459d68f513c4defeeda8",
+      "61aead5f465ba8a4e6997a09def8fb0bf3eb56e358ab26eafedcca4fa06604f1",
+      "6b4a7fef00e2c371d001aff5b847d908c059189be99dd8afe2e58673b1a4fdf0",
+      "2bb7622ed616603405ffa8058381f2f6bf1f631c8f3d4711a5d7d980eef18b47",
+      "264f28098dce1fe4ca32dfc1facf963c8a0947c555e26f0233ebffa57d6eed5f",
+      "d46ea4b7fbc63773bbb7957446290b9327b4f5c66c3f15fadcc8222074246d01",
+      "cc26853d34a609c60d3d653f3e5fb8f4805cdecdf311d142c14c114ea0bfbf9f",
+      "f548a07745590bf43e162615ef581e97c35b761c35935675136ad1588883a383",
+      "8ce33596e8da2aac3fbeee5f514d0d848e3dcadd2e22bedc0cef599ad49a823c",
+      "8daa728e47aced334f11d18cc3a0bdd113fb19e25e6ca24f8296e7ef16265a5d",
+      "824b34cff4364335764c0745b05e03033c63a7c13d420a1548ec4b3e8ff76124",
+      "4e76a2a28481d3513ab108c845c18d6b6a6890a8987685e25628b7f2813211ac",
+      "43a1df883ee6152aa8d05635b6eb35f484d97432cb83fce2e90d747de38b2cb6",
+      "9b905f00f07a54bb280b4724b9060fa12019df5118eb0b39984ca1bf6e884dad",
+      "c5ddc2463a78ded5f0c1bbd21b789bfde35c3b8fa5769c26115e446a33ce4d49",
+      "206ae5fb21aabe954ffda6852d258109e22c7e76270c876405529d5c0e741c64",
+      "cff94410d5b185fd1a94dfb17661d2da714f7537649bcb673426ed1d339be431",
+      "ea231e0da732dc5f6bddf54e8c91426dcaa2ad6461b04ecf55198f470e4d36d6",
+      "d68e8bc0801e02b26844c0e413d06f2b5328f08a64d8ad1b56b2c0967f2b677e",
+      "ac0d4402766c96ae7257ba31eec30eba450bc9a6c574322c5d85c8a72cd96067",
+      "8fd98e6cce983ee67745b5eabacd4eea143550415ac0df282a49fe516c395870",
+      "adf86749ab1cfd8c7c08074fc6bfea110b5a38588bb387dd81a70b780502263a",
+      "3fc633279a78619dae4bc75b8572df71526ef76d52912dab2ccf7304073883b7",
+      "0de5aa27f34c3c7cb89c0d8e6e38d0254c8efcdf89d90630b219fc925af74159",
+      "213b4e38c1e34272edeb937b5138661c95492cf7d21d126d360489d1b8028579",
+      "c6fa6f6d6b04c2c5ef04e4767da96754440a099ca0e7fdb0ff403710cab791b9",
+      "396a44ed3762c62fe36ae919d2ed43fe0f7843c77016288ea9fb13ad6ff21c87",
+      "78e132dd7a4591aff0813c08e92751e49e750bedfe6f1b13ddf3dc0b5010ab02",
+      "4b9e17da8212b432ca51b207f9c384dd24c6d6731af672155386fb0f69891bec",
+      "cfc55c4b78618e31c42ec880badd171e4559d739abb9d2ab09d9ca6d3427f148",
+      "bd5d7d4a2d3b62cd49fa277e3fcdbf75205ea0a56753c54c49c387f41f3c9e40",
+      "10e30bbb1546a83a925ac45f14ffe06a0e53b773fcae7b3e42fe2fdffe47ec61",
+      "861c4e665b4e8b47512934caf071835d7b99a373565e6c78f9fdd4661b5b37f2",
+      "63803e7d59b9dbb8a618e9c7b290901745d2ea11cb5c5c5af78e4ef73a6f674a",
+      "f357120e3782f0862117af6a4f29e8154b765df04a5099ca97517554f1fee116",
+      "94bcddae0069314a48b5316c9fe3c06195d29d9ff581669b5eea8fdb402ee37c",
+      "3c28015ec728cf2fe54545898e06415baa9985550749fdb37b7bc27f10b10fa1",
+      "fa13e0afa07d59db7d8c6f1dfedc233db2de34dcedc7bd0373bbab24a8ce8879",
+      "51721e370ae8002461a1139284b5b923d2fcd1e149ebc69efeb7a1a7e2048ade",
+      "006c8d78c4bedcaa93bec664b48a5482b82bf0138acaf206e8167adb917c919a",
+      "2a2d5563a4e3e46e36d3e95db677bf898c598f74779683a3afc67f053a1025d5",
+      "fbaf735c7c372885bde2c3ae94c3ed5537a1bf077e3d2a77ce6c7447ffc1b86a"
+    ],
+    "stop": "cap",
+    "drafted": 43,
+    "accepted": 32,
+    "trimmed": 11,
+    "batches": [
+      [
+        0,
+        64
+      ],
+      [
+        64,
+        64
+      ],
+      [
+        128,
+        64
+      ],
+      [
+        192,
+        64
+      ],
+      [
+        256,
+        64
+      ],
+      [
+        320,
+        64
+      ],
+      [
+        384,
+        64
+      ],
+      [
+        448,
+        64
+      ],
+      [
+        512,
+        64
+      ],
+      [
+        576,
+        64
+      ],
+      [
+        640,
+        64
+      ],
+      [
+        704,
+        64
+      ],
+      [
+        768,
+        64
+      ],
+      [
+        832,
+        64
+      ],
+      [
+        896,
+        64
+      ],
+      [
+        960,
+        64
+      ],
+      [
+        1024,
+        64
+      ],
+      [
+        1088,
+        64
+      ],
+      [
+        1152,
+        64
+      ],
+      [
+        1216,
+        64
+      ],
+      [
+        1280,
+        64
+      ],
+      [
+        1344,
+        64
+      ],
+      [
+        1408,
+        64
+      ],
+      [
+        1472,
+        64
+      ],
+      [
+        1536,
+        64
+      ],
+      [
+        1600,
+        64
+      ],
+      [
+        1664,
+        64
+      ],
+      [
+        1728,
+        64
+      ],
+      [
+        1792,
+        64
+      ],
+      [
+        1856,
+        64
+      ],
+      [
+        1920,
+        64
+      ],
+      [
+        1984,
+        64
+      ],
+      [
+        2048,
+        64
+      ],
+      [
+        2112,
+        62
+      ],
+      [
+        2174,
+        4
+      ],
+      [
+        2178,
+        4
+      ],
+      [
+        2180,
+        4
+      ],
+      [
+        2184,
+        4
+      ],
+      [
+        2188,
+        4
+      ],
+      [
+        2192,
+        4
+      ],
+      [
+        2196,
+        4
+      ],
+      [
+        2198,
+        4
+      ],
+      [
+        2200,
+        4
+      ],
+      [
+        2204,
+        4
+      ],
+      [
+        2208,
+        4
+      ],
+      [
+        2211,
+        4
+      ],
+      [
+        2213,
+        4
+      ],
+      [
+        2216,
+        4
+      ],
+      [
+        2219,
+        2
+      ]
+    ],
+    "cacheBytes": 11715840,
+    "headCacheBytes": 5242880,
+    "cpuProfile": "nano-avx2-v1",
+    "equal": true,
+    "firstTokenDifference": null,
+    "firstLogitDifference": null,
+    "visits": [
+      49,
+      49,
+      49,
+      49
+    ],
+    "steps": [
+      {
+        "draft": 3,
+        "accepted": 3,
+        "committed": 4,
+        "trimmed": 0,
+        "proposals": [
+          5853,
+          2723,
+          1044
+        ]
+      },
+      {
+        "draft": 3,
+        "accepted": 1,
+        "committed": 2,
+        "trimmed": 2,
+        "proposals": [
+          46000,
+          46000,
+          1044
+        ]
+      },
+      {
+        "draft": 3,
+        "accepted": 3,
+        "committed": 4,
+        "trimmed": 0,
+        "proposals": [
+          7603,
+          18304,
+          2141
+        ]
+      },
+      {
+        "draft": 3,
+        "accepted": 3,
+        "committed": 4,
+        "trimmed": 0,
+        "proposals": [
+          1511,
+          2292,
+          1546
+        ]
+      },
+      {
+        "draft": 3,
+        "accepted": 3,
+        "committed": 4,
+        "trimmed": 0,
+        "proposals": [
+          1058,
+          82557,
+          1032
+        ]
+      },
+      {
+        "draft": 3,
+        "accepted": 3,
+        "committed": 4,
+        "trimmed": 0,
+        "proposals": [
+          1044,
+          36792,
+          97713
+        ]
+      },
+      {
+        "draft": 3,
+        "accepted": 1,
+        "committed": 2,
+        "trimmed": 2,
+        "proposals": [
+          1044,
+          2480,
+          1032
+        ]
+      },
+      {
+        "draft": 3,
+        "accepted": 1,
+        "committed": 2,
+        "trimmed": 2,
+        "proposals": [
+          1032,
+          1056,
+          86027
+        ]
+      },
+      {
+        "draft": 3,
+        "accepted": 3,
+        "committed": 4,
+        "trimmed": 0,
+        "proposals": [
+          86027,
+          35531,
+          1046
+        ]
+      },
+      {
+        "draft": 3,
+        "accepted": 3,
+        "committed": 4,
+        "trimmed": 0,
+        "proposals": [
+          1032,
+          2147,
+          1044
+        ]
+      },
+      {
+        "draft": 3,
+        "accepted": 2,
+        "committed": 3,
+        "trimmed": 1,
+        "proposals": [
+          77522,
+          1044,
+          1413
+        ]
+      },
+      {
+        "draft": 3,
+        "accepted": 1,
+        "committed": 2,
+        "trimmed": 2,
+        "proposals": [
+          1032,
+          2098,
+          86027
+        ]
+      },
+      {
+        "draft": 3,
+        "accepted": 2,
+        "committed": 3,
+        "trimmed": 1,
+        "proposals": [
+          86027,
+          35531,
+          1044
+        ]
+      },
+      {
+        "draft": 3,
+        "accepted": 2,
+        "committed": 3,
+        "trimmed": 1,
+        "proposals": [
+          82557,
+          1032,
+          1054
+        ]
+      },
+      {
+        "draft": 1,
+        "accepted": 1,
+        "committed": 2,
+        "trimmed": 0,
+        "proposals": [
+          1044
+        ]
+      }
+    ]
+  },
+  "passed": true,
+  "workers": [
+    {
+      "index": 0,
+      "platform": "win32",
+      "blocks": [
+        3,
+        4,
+        5,
+        7,
+        8,
+        9,
+        10
+      ],
+      "cacheBytes": 26887936,
+      "cpuProfile": "nano-avx2-v1"
+    },
+    {
+      "index": 1,
+      "platform": "linux",
+      "blocks": [
+        12,
+        13,
+        14,
+        15,
+        17,
+        18,
+        19
+      ],
+      "cacheBytes": 24544768,
+      "cpuProfile": "nano-avx2-v1"
+    },
+    {
+      "index": 2,
+      "platform": "win32",
+      "blocks": [
+        20,
+        22,
+        23,
+        24,
+        25,
+        27,
+        28
+      ],
+      "cacheBytes": 26887936,
+      "cpuProfile": "nano-avx2-v1"
+    },
+    {
+      "index": 3,
+      "platform": "linux",
+      "blocks": [
+        29,
+        30,
+        32,
+        33,
+        34,
+        36,
+        37
+      ],
+      "cacheBytes": 26887936,
+      "cpuProfile": "nano-avx2-v1"
+    }
+  ],
+  "state": {
+    "local": 116924416,
+    "distributed": 116924416,
+    "sameProfile": true,
+    "sameHead": true
+  }
+}

@@ -1,0 +1,112 @@
+{
+  "kind": "nano-gguf-text",
+  "model": "NemoChonk-Nano-95B-A7B-Preview-UD-IQ2_XXS.gguf",
+  "bytes": 26760020512,
+  "requestedMode": "cpu",
+  "mode": "cpu",
+  "devices": [],
+  "precision": "GGUF artifact, separate from native MXFP4",
+  "ctx": 1024,
+  "maxNewTokens": 128,
+  "layers": 0,
+  "cpuMoe": 0,
+  "threads": 8,
+  "loadMs": 8917.972,
+  "prompt": "clouds-sized-v1",
+  "targetPromptTokens": 512,
+  "promptLengthMatched": true,
+  "reasoningEffort": "low",
+  "reasoningBudget": 0,
+  "cachedPrompt": false,
+  "mtp": false,
+  "engine": "version: 1.2.0-dev (build 13735, commit fd36a77cf)",
+  "batchSize": 128,
+  "microBatchSize": 64,
+  "loadMode": "mmap",
+  "repack": false,
+  "warm": {
+    "n": 1,
+    "generatedTokens": 35,
+    "totalGeneratedTPS": 1.3711070451475778,
+    "firstGeneratedChunkMs": {
+      "n": 1,
+      "p50": 19182.3295,
+      "p95": 19182.3295,
+      "p99": 19182.3295
+    },
+    "firstVisibleTextMs": {
+      "n": 1,
+      "p50": 19182.3295,
+      "p95": 19182.3295,
+      "p99": 19182.3295
+    },
+    "maxChunkGapMs": {
+      "n": 1,
+      "p50": 277.9097000000038,
+      "p95": 277.9097000000038,
+      "p99": 277.9097000000038
+    },
+    "wallMs": {
+      "n": 1,
+      "p50": 25526.818,
+      "p95": 25526.818,
+      "p99": 25526.818
+    }
+  },
+  "runs": [
+    {
+      "index": 1,
+      "phase": "cold-server",
+      "promptTokens": 512,
+      "generatedTokens": 35,
+      "finishReason": "stop",
+      "wallMs": 30698.5815,
+      "firstGeneratedChunkMs": 22072.6769,
+      "firstVisibleTextMs": 22072.6769,
+      "chunks": 32,
+      "maxChunkGapMs": 406.1498999999967,
+      "prefillMs": 21519.566,
+      "serverDecodeMs": 9161.553,
+      "serverPrefillTPS": 23.79230138749081,
+      "serverDecodeTPS": 3.7111611972337006,
+      "totalGeneratedTPS": 1.1401178259653464,
+      "text": "Clouds form when air rises and cools. As the air cools, tiny water droplets appear. These droplets gather together and make a cloud.",
+      "startupInclusiveFirstChunkMs": 30990.6489,
+      "placement": {
+        "trunkLayerCounts": {
+          "CPU": 40
+        },
+        "gpuOrder": [],
+        "mixedGraphScheduled": false,
+        "evidence": "llama.cpp layer placement and scheduler logs, no per-kernel timing or exact parity proof"
+      }
+    },
+    {
+      "index": 2,
+      "phase": "warm-server",
+      "promptTokens": 512,
+      "generatedTokens": 35,
+      "finishReason": "stop",
+      "wallMs": 25526.818,
+      "firstGeneratedChunkMs": 19182.3295,
+      "firstVisibleTextMs": 19182.3295,
+      "chunks": 32,
+      "maxChunkGapMs": 277.9097000000038,
+      "prefillMs": 18753.442,
+      "serverDecodeMs": 6766.587,
+      "serverPrefillTPS": 27.301654810887516,
+      "serverDecodeTPS": 5.024689699548679,
+      "totalGeneratedTPS": 1.3711070451475778,
+      "text": "Clouds form when air rises and cools. As the air cools, tiny water droplets appear. These droplets gather together and make a cloud.",
+      "startupInclusiveFirstChunkMs": null,
+      "placement": {
+        "trunkLayerCounts": {
+          "CPU": 40
+        },
+        "gpuOrder": [],
+        "mixedGraphScheduled": false,
+        "evidence": "llama.cpp layer placement and scheduler logs, no per-kernel timing or exact parity proof"
+      }
+    }
+  ]
+}

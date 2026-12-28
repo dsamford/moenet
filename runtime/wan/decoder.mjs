@@ -1,0 +1,259 @@
+import {spawn} from 'node:child_process';
+import {contextSize,requestDeadline} from './context.mjs';
+import {cpuProfile} from './native-profile.mjs';
+import {createInterface} from 'node:readline';
+import {fileURLToPath} from 'node:url';
+import {readFile} from 'node:fs/promises';
+import {createHash} from 'node:crypto';
+import {once} from 'node:events';
+import {extend,validateCost} from './net-cost.mjs';
+import {replayPrice,responsiveExtend} from './online-cost.mjs';
+
+export const prompts={
+  copy:'Copy the following record exactly. Record: north south east west frost mist rain sleet sun moon stars silver gold bronze red green blue black white. Copy: north south east',
+  rejection:'A cat is a cat and a cat is a',
+  prose:'A simple explanation of how clouds form is that',
+  code:'Write a Python function that returns the squares of even numbers in a list. Code: def even_squares(numbers):',
+  arithmetic:'A library had 120 books, lent out 35, then received 18 more. To find the number now on the shelf,',
+  summary:'Summarize in one sentence. The city added two bus routes in April. Ridership rose 15 percent while fares stayed unchanged. Summary:'
+};
+export const general=['prose','code','arithmetic','summary'];
+// Native stdin is line delimited. The report deliberately contains these public
+// prompts and completions so arbitrary suites can be replayed and compared.
+export function publicPrompts(inputs) {
+  if(!inputs||typeof inputs!=='object'||Array.isArray(inputs)||
+     !Object.keys(inputs).length||Object.keys(inputs).length>64) throw Error('Expected 1..64 named prompts');
+  for(const [id,value] of Object.entries(inputs)) {
+    if(!/^[a-z][a-z0-9_-]{0,47}$/.test(id)||Object.hasOwn(Object.prototype,id)||
+       typeof value!=='string'||!value.trim()||/[\x00-\x1f\x7f]/.test(value)||
+       Buffer.byteLength(value)>16*1024*1024||value!==Buffer.from(value).toString('utf8'))
+      throw Error('Invalid public prompt name or single-line text');
+    if(Object.hasOwn(prompts,id)&&value!==prompts[id]) throw Error('Cannot redefine built-in prompt '+id);
+  }
+  return inputs;
+}
+export const mtp={sha256:'36ce093d088dd22895b633231b15a126de621ebe18b4b9d68d5d222734b51b19',bytes:3530462432,width:3};
+export const calibrated=k=>k==='online'||k==='responsive';
+export const usesCost=k=>k==='net'||calibrated(k);
+export const methodFor=k=>calibrated(k)?k:k==='net'?'network':k==='auto'?'adaptive':k==='probe'?'probe':k?'mtp':'greedy';
+export const maxDepth=k=>calibrated(k)||['net','auto','probe'].includes(k)?mtp.width:k;
+
+export function validate(row,k,cap) {
+  const {steps,tokens,generatedTokens:n}=row;
+  const mode=methodFor(k);
+  k=maxDepth(k);
+  if(!Number.isInteger(k)||k<0||k>16||!Number.isInteger(cap)||cap<2||cap>256||
+     !Number.isInteger(row.promptTokens)||row.promptTokens<1||!Array.isArray(steps)||
+     !Number.isInteger(n)||n<1||n>cap||!Array.isArray(tokens)||tokens.length!==n||
+     !tokens.every(x=>Number.isInteger(x)&&x>=0&&x<262144)||!Number.isFinite(row.wallMs)||
+     !Number.isFinite(row.firstTokenMs)||!(row.wallMs>=row.firstTokenMs && row.firstTokenMs>0))
+    throw Error('Incomplete target result');
+  const native=row.method!==undefined;
+  if(native && (k>mtp.width||row.method!==mode||row.checkpointBytes!==0||
+      ![row.draftMs,row.syncMs].every(t=>Number.isFinite(t)&&t>=0) ||
+      row.draftMs+row.syncMs>row.wallMs+.01)) throw Error('Invalid learned decoder evidence');
+  const audited=Boolean(row.logitHashes);
+  const online=calibrated(mode),responsive=mode==='responsive';
+  if((online||['adaptive','probe','network'].includes(mode))&&(!native||!audited)) throw Error('Missing target evidence');
+  if(mode==='network'||online) validateCost(row.cost);
+  else if(row.cost!==undefined) throw Error('Unexpected network policy evidence');
+  if(audited && (!Array.isArray(row.logitHashes)||row.logitHashes.length!==n||
+      !row.logitHashes.every(h=>typeof h==='string'&&/^[a-f0-9]{64}$/.test(h))||
+      !Array.isArray(row.eog)||!row.eog.length||
+      row.eog.some((t,i)=>!Number.isInteger(t)||t<0||t>=262144||i>0&&t<=row.eog[i-1])||
+      tokens.slice(0,-1).some(t=>row.eog.includes(t))||
+      row.stop!==(row.eog.includes(tokens.at(-1))?'eog':'cap')||row.stop==='cap'&&n!==cap))
+    throw Error('Invalid target logit or stop evidence');
+  const trust=[2,2,2];
+  const history=[];
+  let emitted=1,drafted=0,accepted=0,passes=0,replayRows=0,trimmed=0;
+  for(const [i,s] of steps.entries()){
+    const continuing=i<steps.length-1;
+    if(![s.draft,s.accepted,s.committed,s.replay].every(x=>Number.isInteger(x)&&x>=0)||
+       s.draft>Math.min(k,cap-emitted-1)||s.accepted>s.draft||s.committed<1||
+       (s.committed!==s.accepted+1 && !(i===steps.length-1 && s.committed===s.accepted))||
+       s.replay!==(!native && continuing && s.accepted<s.draft?s.committed:0))
+      throw Error('Invalid acceptance or rollback accounting');
+    if(native) {
+      const price=online?replayPrice(row.cost,history,s,responsive):row.cost;
+      if(responsive&&price.change) history.splice(0,history.length-2);
+      if(!online&&s.quote!==undefined) throw Error('Unexpected online quote');
+      const guesses=s.proposals;
+      if(!Array.isArray(guesses)||guesses.length!==s.draft||
+         !guesses.every(x=>Number.isInteger(x)&&x>=0&&x<262144)||
+         s.trimmed!==(continuing?s.draft-s.accepted:0)||
+         (k>0 && cap-emitted>1 && s.draft===0)||
+         guesses.slice(0,s.accepted).some((t,j)=>t!==tokens[emitted+j])||
+         (s.accepted<s.draft && s.committed>s.accepted && guesses[s.accepted]===tokens[emitted+s.accepted]))
+        throw Error('Invalid MTP proposals or retained prefix');
+      if(audited) {
+        if(!Number.isFinite(s.ms)||s.ms<0||guesses.slice(0,-1).some(t=>row.eog.includes(t))||
+            (s.accepted>0&&row.eog.includes(guesses[s.accepted-1])&&s.committed!==s.accepted)||
+            (s.committed===s.accepted&&(row.stop!=='eog'||s.accepted!==s.draft)))
+          throw Error('Invalid end of generation');
+        if(k && mode!=='probe') {
+          const limit=Math.min(k,cap-emitted-1);
+          if(!Array.isArray(s.gaps)||s.gaps.length!==s.draft||
+              s.gaps.some(g=>!Number.isInteger(g)||g<0||g>100000)) throw Error('Invalid confidence gaps');
+          for(const [j,g] of s.gaps.entries()) {
+            const stop=j+1===limit||row.eog.includes(guesses[j])||
+              (mode==='adaptive' && g<1500+300*j-250*trust[j])||
+              (price && !(responsive?responsiveExtend(price,s.gaps.slice(0,j+1),trust,cap-emitted):
+                extend(price,s.gaps.slice(0,j+1),trust)));
+            if(Boolean(stop)!==(j+1===s.draft)) throw Error('Draft depth inconsistent with policy');
+          }
+          for(let j=0;j<s.accepted;j++) trust[j]=Math.min(4,trust[j]+1);
+          if(s.accepted<s.draft) trust[s.accepted]=Math.max(0,trust[s.accepted]-1);
+        }
+      }
+      trimmed+=s.trimmed;
+      if(online&&continuing&&s.draft) history.push(s);
+    }
+    emitted+=s.committed; drafted+=s.draft; accepted+=s.accepted;
+    passes+=1+Number(s.replay>0); replayRows+=s.replay;
+  }
+  if(emitted!==n) throw Error('Token count mismatch');
+  if(online&&Math.abs(steps.reduce((sum,s)=>sum+s.draftUs,0)-1000*row.draftMs)>steps.length*.5+1)
+    throw Error('Online draft clock does not reconcile');
+  if(online&&row.firstTokenMs+steps.reduce((sum,s)=>sum+s.elapsedUs,0)/1000>row.wallMs+.01)
+    throw Error('Online step clocks exceed request time');
+  if(online&&row.draftMs+row.syncMs+steps.reduce((sum,s)=>sum+s.targetUs,0)/1000>row.wallMs+.01)
+    throw Error('Online head and target clocks exceed request time');
+  if(native && (row.syncRows!==(k?row.promptTokens+n-1-(steps.at(-1)?.committed??0):0) ||
+      (drafted>0)!==(row.draftMs>0) || (k>0)!==(row.syncMs>0))) throw Error('Missing MTP work');
+  return {drafted,accepted,acceptance:drafted?accepted/drafted:null,replayRows,passes,...(native?{trimmed}:{}),
+    committedPerPass:passes?(n-1)/passes:null,tps:1000*n/row.wallMs,
+    tokenHash:createHash('sha256').update(JSON.stringify(tokens)).digest('hex')};
+}
+
+export function validateRecovery(ref,row) {
+  if(!ref||ref.k!==0||row.workload!==ref.workload||row.promptTokens!==ref.promptTokens||
+      row.k!=='probe'||row.cap!==14||row.generatedTokens!==14||row.stop!=='cap'||
+      JSON.stringify(row.eog)!==JSON.stringify(ref.eog)||
+      row.steps.length<5||[0,1,2,3].some(i=>{
+        const s=row.steps[i];
+        const offset=1+i*(i+1)/2;
+        return s.draft!==3||s.accepted!==i||s.trimmed!==3-i||s.committed!==i+1||
+          s.proposals.some((t,j)=>{
+            const expected=ref.tokens[offset+j];
+            return t!==(j<i?expected:expected===1032?1033:1032);
+          });
+      })||row.tokens.some((t,i)=>ref.tokens[i]!==t||ref.logitHashes?.[i]!==row.logitHashes[i]))
+    throw Error('Forced recovery did not reproduce local greedy decisions');
+}
+
+export async function openDecoder(file,threads,cluster,head,inputs=prompts,context=4096,{demand=false,longCheck=false,prefixCheck,strictDevice}={}) {
+  contextSize(context);
+  const exe=fileURLToPath(new URL('../../.cache/wan-engine/moenet-decode.exe',import.meta.url));
+  if(head) {
+    // A stale patched DLL can load the head but lack the reference-mode
+    // switch. Check that this engine contains the CPU hook before timing it.
+    const dll=await readFile(new URL('../../.cache/wan-engine/llama.dll',import.meta.url));
+    if(!dll.includes('MOENET_MTP_REF')||!dll.includes('ggml_backend_cpu_set_use_ref'))
+      throw Error('Rebuild runtime/wan/build.ps1 for reference CPU arithmetic');
+  }
+  const env={...process.env};
+  for(const key of Object.keys(env)) if(/^(MOENET_|LLAMA_|GGML_RPC_|GGML_SCHED_DEBUG)/i.test(key)) delete env[key];
+  Object.assign(env,{GGML_VK_VISIBLE_DEVICES:'',OMP_WAIT_POLICY:'PASSIVE',KMP_BLOCKTIME:'0'});
+  if(strictDevice!==undefined) {
+    if(!head||!cluster?.bridge?.chain||!/^Vulkan(0|[1-9]\d*)$/.test(strictDevice))
+      throw Error('Strict decoder needs a Vulkan device, a chain and MTP');
+    delete env.GGML_VK_VISIBLE_DEVICES;
+    env.MOENET_STRICT_GPU=strictDevice;
+  }
+  if(cluster) {
+    const {port,key,mask}=cluster.bridge;
+    if(cluster.bridge.segments) env.MOENET_SEGMENTS='1';
+    if(cluster.bridge.compact) env.MOENET_COMPACT='1';
+    if(cluster.bridge.chain) env.MOENET_CHAIN='1';
+    Object.assign(env,{MOENET_PORT:String(port),MOENET_KEY:key,MOENET_MASK:mask,MOENET_THIN:'1'});
+  }
+  if(demand) env.MOENET_DEMAND_MMAP='1';
+  if(longCheck) env.MOENET_LONG_CHECK='1';
+  if(prefixCheck!==undefined) env.MOENET_PREFIX_CHECK=String(prefixCheck);
+  env.MOENET_CONTEXT=String(context);
+  const child=spawn(exe,[file,String(threads),...(head?[head]:[])],{env,stdio:'pipe',windowsHide:true});
+  let diag='',busy=false;
+  const closed=new Promise(res=>child.once('close',res));
+  child.on('error',e=>{diag+=e.message;});
+  child.stderr.on('data',b=>{diag=(diag+b).slice(-2000);});
+  let pendingDeadline,completed=0;
+  if(longCheck) createInterface({input:child.stderr,crlfDelay:Infinity}).on('line',line=>{
+    if(strictDevice&&/^MOENET_GPU_/.test(line)) console.error('Coordinator',line);
+    const match=/^MOENET_PREFILL (\d+)\/(\d+)$/.exec(line);
+    if(!match) return;
+    const pos=Number(match[1]),total=Number(match[2]);
+    if(prefixCheck===total&&pos===Math.min(total,completed+512)&&pos>completed) {
+      // Extend only a live staged request making forward progress.
+      completed=pos;
+      pendingDeadline?.refresh();
+    }
+    console.error(cluster?'Mixed':'Local',line);
+  });
+  child.stdin.on('error',e=>{diag+=e.message;});
+  const lines=createInterface({input:child.stdout,crlfDelay:Infinity})[Symbol.asyncIterator]();
+  async function read(){
+    let timeout;
+    const deadline=longCheck?Math.max(7200000,requestDeadline(context)):requestDeadline(context);
+    try{
+      const line=await Promise.race([lines.next(),new Promise((_,reject)=>{
+        pendingDeadline=timeout=setTimeout(()=>reject(Error('Decoder deadline exceeded')),deadline);
+      })]);
+      if(line.done) throw cluster?.error??Error('Decoder exited: '+diag);
+      return JSON.parse(line.value);
+    } finally {clearTimeout(timeout);pendingDeadline=undefined;}
+  }
+  async function close(){
+    child.stdin.end();
+    const t=setTimeout(()=>child.kill(),3000);
+    try{await closed;}finally{clearTimeout(t);}
+  }
+  try {
+    const ready=await read();
+    if(ready.context!==context) throw Error('Rebuild the decoder for the requested context');
+    if(strictDevice&&(ready.gpuGuard!==1||ready.cpuProfile!=='automatic'||ready.reference!==false))
+      throw Error('Strict GPU decoder required. Rebuild the native engine.');
+    if(head&&!strictDevice&&ready.cpuProfile!==cpuProfile) throw Error('Rebuild decoder for matched CPU arithmetic');
+    if(!Number.isSafeInteger(ready.weightBytes)||ready.weightBytes<=0) throw Error('Bad model evidence');
+    if(head && (!Number.isSafeInteger(ready.headBytes)||ready.headBytes<=0||ready.headBytes>mtp.bytes||
+        ready.rollbackWindow!==mtp.width||ready.reference!==(!strictDevice))) throw Error('Missing MTP sidecar or rollback support');
+    return {weightBytes:ready.weightBytes,headBytes:ready.headBytes,cacheBytes:ready.cacheBytes,
+      headCacheBytes:ready.headCacheBytes,cpuProfile:ready.cpuProfile,close,
+      async run(workload,cap,k,profile,oracle,price) {
+      const depth=maxDepth(k);
+      if(busy||!Object.hasOwn(inputs,workload)||!Number.isInteger(depth)||depth<0||depth>(head?3:16)||
+         (!head&&typeof k!=='number')||
+         !Number.isInteger(cap)||cap<2||cap>256) throw Error('Invalid decoder request');
+      busy=true;
+      completed=0;
+      try{
+        cluster?.begin(profile);
+        const start=performance.now();
+        if(k==='probe' && (cap!==14||!Array.isArray(oracle)||oracle.length!==cap||
+           !oracle.every(t=>Number.isInteger(t)&&t>=0&&t<262144&&!ready.eog.includes(t))))
+          throw Error('Invalid recovery oracle');
+        const command=k==='responsive'?'-5':k==='online'?'-4':k==='net'?'-3':k==='auto'?'-1':k==='probe'?'-2':String(k);
+        let args='';
+        if(usesCost(k)) {
+          const {fixedUs,rowUs,baseUs,extraUs}=validateCost(price);
+          args=[fixedUs,rowUs,baseUs,extraUs].join(' ')+' ';
+        } else if(k==='probe') args=oracle.join(' ')+' ';
+        const line=command+' '+cap+' '+args+inputs[workload]+'\n';
+        if(!child.stdin.write(line)) await once(child.stdin,'drain');
+        const row=await read();
+        if(usesCost(k)&&Object.keys(price).some(key=>price[key]!==row.cost?.[key]))
+          throw Error('Native cost input mismatch');
+        if(Boolean(head)!==(row.method!==undefined)) throw Error('Decoder mode mismatch');
+        if(head) {
+          if(!row.logitHashes) throw Error('Rebuild decoder for target logit evidence');
+          row.eog=ready.eog;
+        }
+        row.hostMs=performance.now()-start;
+        const stats=validate(row,k,cap);
+        const network=cluster?.end(row);
+        const {hex,...metrics}=row;
+        return {...metrics,...stats,k,workload,cap,text:Buffer.from(hex,'hex').toString('utf8'),network};
+      } finally {busy=false;}
+    }};
+  } catch(e) {await close();throw e;}
+}

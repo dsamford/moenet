@@ -1,0 +1,36 @@
+// Package only the tagged Git tree. Never walk a working model/cache directory.
+import {execFileSync} from 'node:child_process';
+import {createHash} from 'node:crypto';
+import {createReadStream} from 'node:fs';
+import {mkdir,writeFile} from 'node:fs/promises';
+import {join} from 'node:path';
+const git=(...args)=>execFileSync('git',args,{encoding:'utf8',windowsHide:true}).trim();
+const tag=process.argv[2];
+if(!/^v\d+\.\d+\.\d+(?:-[a-z]+\.\d+)?$/.test(tag)) throw Error('Pass a release tag such as v0.1.0-alpha.1');
+const ref='refs/tags/'+tag;
+const oid=git('rev-parse','--verify',ref+'^{commit}');
+if(git('rev-parse','HEAD')!==oid) throw Error('Check out the tag to package');
+if(JSON.parse(git('show',oid+':package.json')).version!==tag.slice(1)) throw Error('Release version mismatch');
+const paths=git('ls-tree','--name-only','-r',oid).split('\n');
+for(const name of ['LICENSE','THIRD_PARTY_NOTICES.md','README.md','docs/gpu-sites.md',
+  'tools/gpu-sites.mjs','examples/gpu-linux.json','examples/gpu-windows.json']) {
+  if(!paths.includes(name)) throw Error('Missing release file '+name);
+}
+for(const name of paths) {
+  if(/(^|\/)(?:\.cache|build(?:-[^/]+)?(?=\/)|\.env[^/]*|node_modules|deploy|dist|results\/local)(\/|$)|\.(?:gguf|safetensors|pem|pfx|p12|crt|cer|key|csr|srl|exe|so|lib|bin|dll|pdb|obj|log|local\.json)$/i.test(name))
+    throw Error('Non-source release file '+name);
+}
+const dir=join('dist',tag);
+await mkdir('dist',{recursive:true});
+await mkdir(dir);
+const lines=[];
+for(const format of ['zip','tar.gz']) {
+  const file='moenet-'+tag+'-source.'+format;
+  const target=join(dir,file);
+  git('archive','--format='+format,'--prefix=moenet-'+tag+'/','--output='+target,oid);
+  const hash=createHash('sha256');
+  for await (const block of createReadStream(target)) hash.update(block);
+  lines.push(hash.digest('hex')+'  '+file);
+}
+await writeFile(join(dir,'SHA256SUMS'),lines.join('\n')+'\n',{flag:'wx'});
+console.log(oid,dir,lines);

@@ -1,0 +1,74 @@
+{
+  "kind": "moenet-context-segment-v1",
+  "context": 1048576,
+  "platform": "linux",
+  "device": "CPU",
+  "sha256": "a87cd66fd9db95902d5c3ee5b92ca629f70c0cd120e2a95237dfee4bc5a97e7a",
+  "blocks": [
+    12,
+    13,
+    14,
+    15,
+    17,
+    18,
+    19
+  ],
+  "generatedTokens": 0,
+  "initMs": 42569.318422,
+  "readyBytes": {
+    "VmSize": 22941847552,
+    "VmHWM": 17923739648,
+    "VmRSS": 17923739648,
+    "RssAnon": 11063242752,
+    "RssFile": 8613888,
+    "RssShmem": 6851883008
+  },
+  "afterBytes": {
+    "VmSize": 23010439168,
+    "VmHWM": 17952997376,
+    "VmRSS": 17952997376,
+    "RssAnon": 11091484672,
+    "RssFile": 9629696,
+    "RssShmem": 6851883008
+  },
+  "steps": [
+    {
+      "position": 0,
+      "rows": 64,
+      "serviceMs": 3078.9576549999983,
+      "residualSha256": "c462b8287b4caf9920c614778dd4675d1fd95a17485edfc975c7622db8db75d5"
+    },
+    {
+      "position": 64,
+      "rows": 4,
+      "serviceMs": 238.7660939999987,
+      "residualSha256": "e18c54d26e391389df3c4551a9c74f4d66fbe0dd5bc92851f234eeff060a7194"
+    },
+    {
+      "position": 65,
+      "rows": 1,
+      "serviceMs": 201.8032600000006,
+      "residualSha256": "b8684a72698add0bbf3e96671f79b0b84becbc5d10421e486201ba41f2c0b0b3"
+    },
+    {
+      "position": 0,
+      "rows": 64,
+      "serviceMs": 1702.465538000004,
+      "residualSha256": "c462b8287b4caf9920c614778dd4675d1fd95a17485edfc975c7622db8db75d5"
+    },
+    {
+      "position": 64,
+      "rows": 1,
+      "serviceMs": 212.9702529999995,
+      "residualSha256": "e675c63a7d2ad8d7b3c453b344d07bc5e71c3187f045a54a9bf82ebe5d1ec852"
+    },
+    {
+      "position": 65,
+      "rows": 1,
+      "serviceMs": 201.32136299999547,
+      "residualSha256": "b8684a72698add0bbf3e96671f79b0b84becbc5d10421e486201ba41f2c0b0b3"
+    }
+  ],
+  "resetMatches": true,
+  "rollbackMatches": true
+}

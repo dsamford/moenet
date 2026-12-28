@@ -1,0 +1,914 @@
+{
+  "kind": "nano-graph-audit-v1",
+  "created": "2026-12-27T22:33:57.991Z",
+  "model": "NemoChonk-Nano-95B-A7B-Preview-UD-IQ2_XXS.gguf",
+  "engine": "version: 1.2.0-dev (build 13735, commit fd36a77cf)",
+  "atol": 0.0001,
+  "rtol": 0.001,
+  "vectorWidth": 768,
+  "devices": [
+    {
+      "id": "Vulkan0",
+      "name": "NVIDIA GeForce RTX 5090",
+      "totalMiB": 32187,
+      "freeMiB": 31419,
+      "vendor": "nvidia"
+    }
+  ],
+  "prompt": "clouds-v1",
+  "promptTokens": 28,
+  "generatedTokens": 4,
+  "summary": {
+    "calls": 140,
+    "vectors": 868,
+    "stats": [
+      {
+        "blocks": [
+          3,
+          5,
+          8,
+          10,
+          13,
+          15,
+          18,
+          20,
+          23,
+          25,
+          28,
+          30,
+          33,
+          36
+        ],
+        "device": "CPU",
+        "vectors": 434,
+        "badValues": 0,
+        "maxAbs": 0
+      },
+      {
+        "blocks": [
+          4,
+          7,
+          9,
+          12,
+          14,
+          17,
+          19,
+          22,
+          24,
+          27,
+          29,
+          32,
+          34,
+          37
+        ],
+        "device": "Vulkan0",
+        "vectors": 434,
+        "badValues": 282376,
+        "maxAbs": 0.2892379761
+      }
+    ],
+    "passed": false
+  },
+  "checks": [
+    {
+      "block": 3,
+      "rows": 24,
+      "bad": 0,
+      "maxAbs": 0
+    },
+    {
+      "block": 4,
+      "rows": 24,
+      "bad": 16072,
+      "maxAbs": 0.05522489548
+    },
+    {
+      "block": 5,
+      "rows": 24,
+      "bad": 0,
+      "maxAbs": 0
+    },
+    {
+      "block": 7,
+      "rows": 24,
+      "bad": 14723,
+      "maxAbs": 0.008883699775
+    },
+    {
+      "block": 8,
+      "rows": 24,
+      "bad": 0,
+      "maxAbs": 0
+    },
+    {
+      "block": 9,
+      "rows": 24,
+      "bad": 15714,
+      "maxAbs": 0.04783630371
+    },
+    {
+      "block": 10,
+      "rows": 24,
+      "bad": 0,
+      "maxAbs": 0
+    },
+    {
+      "block": 12,
+      "rows": 24,
+      "bad": 12680,
+      "maxAbs": 0.005286931992
+    },
+    {
+      "block": 13,
+      "rows": 24,
+      "bad": 0,
+      "maxAbs": 0
+    },
+    {
+      "block": 14,
+      "rows": 24,
+      "bad": 14230,
+      "maxAbs": 0.01007008553
+    },
+    {
+      "block": 15,
+      "rows": 24,
+      "bad": 0,
+      "maxAbs": 0
+    },
+    {
+      "block": 17,
+      "rows": 24,
+      "bad": 14318,
+      "maxAbs": 0.004774138331
+    },
+    {
+      "block": 18,
+      "rows": 24,
+      "bad": 0,
+      "maxAbs": 0
+    },
+    {
+      "block": 19,
+      "rows": 24,
+      "bad": 15044,
+      "maxAbs": 0.01357269287
+    },
+    {
+      "block": 20,
+      "rows": 24,
+      "bad": 0,
+      "maxAbs": 0
+    },
+    {
+      "block": 22,
+      "rows": 24,
+      "bad": 12724,
+      "maxAbs": 0.006325036287
+    },
+    {
+      "block": 23,
+      "rows": 24,
+      "bad": 0,
+      "maxAbs": 0
+    },
+    {
+      "block": 24,
+      "rows": 24,
+      "bad": 15526,
+      "maxAbs": 0.2119255066
+    },
+    {
+      "block": 25,
+      "rows": 24,
+      "bad": 0,
+      "maxAbs": 0
+    },
+    {
+      "block": 27,
+      "rows": 24,
+      "bad": 15903,
+      "maxAbs": 0.08276462555
+    },
+    {
+      "block": 28,
+      "rows": 24,
+      "bad": 0,
+      "maxAbs": 0
+    },
+    {
+      "block": 29,
+      "rows": 24,
+      "bad": 16951,
+      "maxAbs": 0.1594085693
+    },
+    {
+      "block": 30,
+      "rows": 24,
+      "bad": 0,
+      "maxAbs": 0
+    },
+    {
+      "block": 32,
+      "rows": 24,
+      "bad": 16749,
+      "maxAbs": 0.2404060364
+    },
+    {
+      "block": 33,
+      "rows": 24,
+      "bad": 0,
+      "maxAbs": 0
+    },
+    {
+      "block": 34,
+      "rows": 24,
+      "bad": 16911,
+      "maxAbs": 0.2892379761
+    },
+    {
+      "block": 36,
+      "rows": 24,
+      "bad": 0,
+      "maxAbs": 0
+    },
+    {
+      "block": 37,
+      "rows": 24,
+      "bad": 16784,
+      "maxAbs": 0.2598876953
+    },
+    {
+      "block": 3,
+      "rows": 4,
+      "bad": 0,
+      "maxAbs": 0
+    },
+    {
+      "block": 4,
+      "rows": 4,
+      "bad": 2766,
+      "maxAbs": 0.04930186272
+    },
+    {
+      "block": 5,
+      "rows": 4,
+      "bad": 0,
+      "maxAbs": 0
+    },
+    {
+      "block": 7,
+      "rows": 4,
+      "bad": 2796,
+      "maxAbs": 0.0128289368
+    },
+    {
+      "block": 8,
+      "rows": 4,
+      "bad": 0,
+      "maxAbs": 0
+    },
+    {
+      "block": 9,
+      "rows": 4,
+      "bad": 2747,
+      "maxAbs": 0.01582527161
+    },
+    {
+      "block": 10,
+      "rows": 4,
+      "bad": 0,
+      "maxAbs": 0
+    },
+    {
+      "block": 12,
+      "rows": 4,
+      "bad": 2694,
+      "maxAbs": 0.005276501179
+    },
+    {
+      "block": 13,
+      "rows": 4,
+      "bad": 0,
+      "maxAbs": 0
+    },
+    {
+      "block": 14,
+      "rows": 4,
+      "bad": 2664,
+      "maxAbs": 0.006595939398
+    },
+    {
+      "block": 15,
+      "rows": 4,
+      "bad": 0,
+      "maxAbs": 0
+    },
+    {
+      "block": 17,
+      "rows": 4,
+      "bad": 2661,
+      "maxAbs": 0.005105617456
+    },
+    {
+      "block": 18,
+      "rows": 4,
+      "bad": 0,
+      "maxAbs": 0
+    },
+    {
+      "block": 19,
+      "rows": 4,
+      "bad": 2743,
+      "maxAbs": 0.01070964336
+    },
+    {
+      "block": 20,
+      "rows": 4,
+      "bad": 0,
+      "maxAbs": 0
+    },
+    {
+      "block": 22,
+      "rows": 4,
+      "bad": 2641,
+      "maxAbs": 0.005581788719
+    },
+    {
+      "block": 23,
+      "rows": 4,
+      "bad": 0,
+      "maxAbs": 0
+    },
+    {
+      "block": 24,
+      "rows": 4,
+      "bad": 2779,
+      "maxAbs": 0.02214181423
+    },
+    {
+      "block": 25,
+      "rows": 4,
+      "bad": 0,
+      "maxAbs": 0
+    },
+    {
+      "block": 27,
+      "rows": 4,
+      "bad": 2876,
+      "maxAbs": 0.0318274498
+    },
+    {
+      "block": 28,
+      "rows": 4,
+      "bad": 0,
+      "maxAbs": 0
+    },
+    {
+      "block": 29,
+      "rows": 4,
+      "bad": 2895,
+      "maxAbs": 0.2468032837
+    },
+    {
+      "block": 30,
+      "rows": 4,
+      "bad": 0,
+      "maxAbs": 0
+    },
+    {
+      "block": 32,
+      "rows": 4,
+      "bad": 2919,
+      "maxAbs": 0.1972045898
+    },
+    {
+      "block": 33,
+      "rows": 4,
+      "bad": 0,
+      "maxAbs": 0
+    },
+    {
+      "block": 34,
+      "rows": 4,
+      "bad": 2881,
+      "maxAbs": 0.08638763428
+    },
+    {
+      "block": 36,
+      "rows": 4,
+      "bad": 0,
+      "maxAbs": 0
+    },
+    {
+      "block": 37,
+      "rows": 4,
+      "bad": 2876,
+      "maxAbs": 0.1242790222
+    },
+    {
+      "block": 3,
+      "rows": 1,
+      "bad": 0,
+      "maxAbs": 0
+    },
+    {
+      "block": 4,
+      "rows": 1,
+      "bad": 680,
+      "maxAbs": 0.007969968021
+    },
+    {
+      "block": 5,
+      "rows": 1,
+      "bad": 0,
+      "maxAbs": 0
+    },
+    {
+      "block": 7,
+      "rows": 1,
+      "bad": 671,
+      "maxAbs": 0.006411746144
+    },
+    {
+      "block": 8,
+      "rows": 1,
+      "bad": 0,
+      "maxAbs": 0
+    },
+    {
+      "block": 9,
+      "rows": 1,
+      "bad": 662,
+      "maxAbs": 0.006711866707
+    },
+    {
+      "block": 10,
+      "rows": 1,
+      "bad": 0,
+      "maxAbs": 0
+    },
+    {
+      "block": 12,
+      "rows": 1,
+      "bad": 680,
+      "maxAbs": 0.006802558899
+    },
+    {
+      "block": 13,
+      "rows": 1,
+      "bad": 0,
+      "maxAbs": 0
+    },
+    {
+      "block": 14,
+      "rows": 1,
+      "bad": 662,
+      "maxAbs": 0.003525335342
+    },
+    {
+      "block": 15,
+      "rows": 1,
+      "bad": 0,
+      "maxAbs": 0
+    },
+    {
+      "block": 17,
+      "rows": 1,
+      "bad": 678,
+      "maxAbs": 0.00365559943
+    },
+    {
+      "block": 18,
+      "rows": 1,
+      "bad": 0,
+      "maxAbs": 0
+    },
+    {
+      "block": 19,
+      "rows": 1,
+      "bad": 696,
+      "maxAbs": 0.006645333022
+    },
+    {
+      "block": 20,
+      "rows": 1,
+      "bad": 0,
+      "maxAbs": 0
+    },
+    {
+      "block": 22,
+      "rows": 1,
+      "bad": 654,
+      "maxAbs": 0.004715234041
+    },
+    {
+      "block": 23,
+      "rows": 1,
+      "bad": 0,
+      "maxAbs": 0
+    },
+    {
+      "block": 24,
+      "rows": 1,
+      "bad": 697,
+      "maxAbs": 0.03417420387
+    },
+    {
+      "block": 25,
+      "rows": 1,
+      "bad": 0,
+      "maxAbs": 0
+    },
+    {
+      "block": 27,
+      "rows": 1,
+      "bad": 720,
+      "maxAbs": 0.01307296753
+    },
+    {
+      "block": 28,
+      "rows": 1,
+      "bad": 0,
+      "maxAbs": 0
+    },
+    {
+      "block": 29,
+      "rows": 1,
+      "bad": 714,
+      "maxAbs": 0.08050346375
+    },
+    {
+      "block": 30,
+      "rows": 1,
+      "bad": 0,
+      "maxAbs": 0
+    },
+    {
+      "block": 32,
+      "rows": 1,
+      "bad": 735,
+      "maxAbs": 0.02796062827
+    },
+    {
+      "block": 33,
+      "rows": 1,
+      "bad": 0,
+      "maxAbs": 0
+    },
+    {
+      "block": 34,
+      "rows": 1,
+      "bad": 738,
+      "maxAbs": 0.04593658447
+    },
+    {
+      "block": 36,
+      "rows": 1,
+      "bad": 0,
+      "maxAbs": 0
+    },
+    {
+      "block": 37,
+      "rows": 1,
+      "bad": 727,
+      "maxAbs": 0.1261501312
+    },
+    {
+      "block": 3,
+      "rows": 1,
+      "bad": 0,
+      "maxAbs": 0
+    },
+    {
+      "block": 4,
+      "rows": 1,
+      "bad": 713,
+      "maxAbs": 0.009397923946
+    },
+    {
+      "block": 5,
+      "rows": 1,
+      "bad": 0,
+      "maxAbs": 0
+    },
+    {
+      "block": 7,
+      "rows": 1,
+      "bad": 700,
+      "maxAbs": 0.005704369396
+    },
+    {
+      "block": 8,
+      "rows": 1,
+      "bad": 0,
+      "maxAbs": 0
+    },
+    {
+      "block": 9,
+      "rows": 1,
+      "bad": 676,
+      "maxAbs": 0.005997642875
+    },
+    {
+      "block": 10,
+      "rows": 1,
+      "bad": 0,
+      "maxAbs": 0
+    },
+    {
+      "block": 12,
+      "rows": 1,
+      "bad": 682,
+      "maxAbs": 0.003398871049
+    },
+    {
+      "block": 13,
+      "rows": 1,
+      "bad": 0,
+      "maxAbs": 0
+    },
+    {
+      "block": 14,
+      "rows": 1,
+      "bad": 676,
+      "maxAbs": 0.003581687808
+    },
+    {
+      "block": 15,
+      "rows": 1,
+      "bad": 0,
+      "maxAbs": 0
+    },
+    {
+      "block": 17,
+      "rows": 1,
+      "bad": 687,
+      "maxAbs": 0.004080566578
+    },
+    {
+      "block": 18,
+      "rows": 1,
+      "bad": 0,
+      "maxAbs": 0
+    },
+    {
+      "block": 19,
+      "rows": 1,
+      "bad": 693,
+      "maxAbs": 0.00582276471
+    },
+    {
+      "block": 20,
+      "rows": 1,
+      "bad": 0,
+      "maxAbs": 0
+    },
+    {
+      "block": 22,
+      "rows": 1,
+      "bad": 665,
+      "maxAbs": 0.004353197291
+    },
+    {
+      "block": 23,
+      "rows": 1,
+      "bad": 0,
+      "maxAbs": 0
+    },
+    {
+      "block": 24,
+      "rows": 1,
+      "bad": 687,
+      "maxAbs": 0.01063251495
+    },
+    {
+      "block": 25,
+      "rows": 1,
+      "bad": 0,
+      "maxAbs": 0
+    },
+    {
+      "block": 27,
+      "rows": 1,
+      "bad": 729,
+      "maxAbs": 0.01899600029
+    },
+    {
+      "block": 28,
+      "rows": 1,
+      "bad": 0,
+      "maxAbs": 0
+    },
+    {
+      "block": 29,
+      "rows": 1,
+      "bad": 721,
+      "maxAbs": 0.08045387268
+    },
+    {
+      "block": 30,
+      "rows": 1,
+      "bad": 0,
+      "maxAbs": 0
+    },
+    {
+      "block": 32,
+      "rows": 1,
+      "bad": 739,
+      "maxAbs": 0.0181260407
+    },
+    {
+      "block": 33,
+      "rows": 1,
+      "bad": 0,
+      "maxAbs": 0
+    },
+    {
+      "block": 34,
+      "rows": 1,
+      "bad": 718,
+      "maxAbs": 0.08535194397
+    },
+    {
+      "block": 36,
+      "rows": 1,
+      "bad": 0,
+      "maxAbs": 0
+    },
+    {
+      "block": 37,
+      "rows": 1,
+      "bad": 726,
+      "maxAbs": 0.04054260254
+    },
+    {
+      "block": 3,
+      "rows": 1,
+      "bad": 0,
+      "maxAbs": 0
+    },
+    {
+      "block": 4,
+      "rows": 1,
+      "bad": 675,
+      "maxAbs": 0.008885458112
+    },
+    {
+      "block": 5,
+      "rows": 1,
+      "bad": 0,
+      "maxAbs": 0
+    },
+    {
+      "block": 7,
+      "rows": 1,
+      "bad": 646,
+      "maxAbs": 0.003158695996
+    },
+    {
+      "block": 8,
+      "rows": 1,
+      "bad": 0,
+      "maxAbs": 0
+    },
+    {
+      "block": 9,
+      "rows": 1,
+      "bad": 678,
+      "maxAbs": 0.01574611664
+    },
+    {
+      "block": 10,
+      "rows": 1,
+      "bad": 0,
+      "maxAbs": 0
+    },
+    {
+      "block": 12,
+      "rows": 1,
+      "bad": 650,
+      "maxAbs": 0.002413153648
+    },
+    {
+      "block": 13,
+      "rows": 1,
+      "bad": 0,
+      "maxAbs": 0
+    },
+    {
+      "block": 14,
+      "rows": 1,
+      "bad": 582,
+      "maxAbs": 0.004334151745
+    },
+    {
+      "block": 15,
+      "rows": 1,
+      "bad": 0,
+      "maxAbs": 0
+    },
+    {
+      "block": 17,
+      "rows": 1,
+      "bad": 687,
+      "maxAbs": 0.004349049181
+    },
+    {
+      "block": 18,
+      "rows": 1,
+      "bad": 0,
+      "maxAbs": 0
+    },
+    {
+      "block": 19,
+      "rows": 1,
+      "bad": 690,
+      "maxAbs": 0.0070284307
+    },
+    {
+      "block": 20,
+      "rows": 1,
+      "bad": 0,
+      "maxAbs": 0
+    },
+    {
+      "block": 22,
+      "rows": 1,
+      "bad": 685,
+      "maxAbs": 0.00589428097
+    },
+    {
+      "block": 23,
+      "rows": 1,
+      "bad": 0,
+      "maxAbs": 0
+    },
+    {
+      "block": 24,
+      "rows": 1,
+      "bad": 705,
+      "maxAbs": 0.01187837124
+    },
+    {
+      "block": 25,
+      "rows": 1,
+      "bad": 0,
+      "maxAbs": 0
+    },
+    {
+      "block": 27,
+      "rows": 1,
+      "bad": 722,
+      "maxAbs": 0.06240177155
+    },
+    {
+      "block": 28,
+      "rows": 1,
+      "bad": 0,
+      "maxAbs": 0
+    },
+    {
+      "block": 29,
+      "rows": 1,
+      "bad": 709,
+      "maxAbs": 0.01772496291
+    },
+    {
+      "block": 30,
+      "rows": 1,
+      "bad": 0,
+      "maxAbs": 0
+    },
+    {
+      "block": 32,
+      "rows": 1,
+      "bad": 722,
+      "maxAbs": 0.08541870117
+    },
+    {
+      "block": 33,
+      "rows": 1,
+      "bad": 0,
+      "maxAbs": 0
+    },
+    {
+      "block": 34,
+      "rows": 1,
+      "bad": 720,
+      "maxAbs": 0.05161094666
+    },
+    {
+      "block": 36,
+      "rows": 1,
+      "bad": 0,
+      "maxAbs": 0
+    },
+    {
+      "block": 37,
+      "rows": 1,
+      "bad": 712,
+      "maxAbs": 0.03304833174
+    }
+  ]
+}

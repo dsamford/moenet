@@ -1,0 +1,98 @@
+[
+  {
+    "mode": "compact",
+    "step": "warmup",
+    "started": "2026-12-28T05:53:32.904Z",
+    "finished": "2026-12-28T05:56:49.105Z",
+    "wallMs": 196190.081,
+    "tokenHash": "ca0a48e6d4f2d45db31fb90611b21164d5ba4d83e43e0d2d7fe83be0f8bf2f00"
+  },
+  {
+    "mode": "direct",
+    "step": "warmup",
+    "started": "2026-12-28T05:56:49.105Z",
+    "finished": "2026-12-28T06:00:07.640Z",
+    "wallMs": 198520.8426,
+    "tokenHash": "ca0a48e6d4f2d45db31fb90611b21164d5ba4d83e43e0d2d7fe83be0f8bf2f00"
+  },
+  {
+    "mode": "compact",
+    "step": 1,
+    "started": "2026-12-28T06:00:07.640Z",
+    "finished": "2026-12-28T06:02:51.050Z",
+    "wallMs": 163389.9878,
+    "tokenHash": "ca0a48e6d4f2d45db31fb90611b21164d5ba4d83e43e0d2d7fe83be0f8bf2f00"
+  },
+  {
+    "mode": "direct",
+    "step": 1,
+    "started": "2026-12-28T06:02:51.050Z",
+    "finished": "2026-12-28T06:05:20.176Z",
+    "wallMs": 149113.3841,
+    "tokenHash": "ca0a48e6d4f2d45db31fb90611b21164d5ba4d83e43e0d2d7fe83be0f8bf2f00"
+  },
+  {
+    "mode": "direct",
+    "step": 2,
+    "started": "2026-12-28T06:05:20.177Z",
+    "finished": "2026-12-28T06:08:24.538Z",
+    "wallMs": 184344.9141,
+    "tokenHash": "ca0a48e6d4f2d45db31fb90611b21164d5ba4d83e43e0d2d7fe83be0f8bf2f00"
+  },
+  {
+    "mode": "compact",
+    "step": 2,
+    "started": "2026-12-28T06:08:24.538Z",
+    "finished": "2026-12-28T06:10:54.062Z",
+    "wallMs": 149507.9055,
+    "tokenHash": "ca0a48e6d4f2d45db31fb90611b21164d5ba4d83e43e0d2d7fe83be0f8bf2f00"
+  },
+  {
+    "mode": "compact",
+    "step": 3,
+    "started": "2026-12-28T06:10:54.062Z",
+    "finished": "2026-12-28T06:13:50.763Z",
+    "wallMs": 176686.3225,
+    "tokenHash": "ca0a48e6d4f2d45db31fb90611b21164d5ba4d83e43e0d2d7fe83be0f8bf2f00"
+  },
+  {
+    "mode": "direct",
+    "step": 3,
+    "started": "2026-12-28T06:13:50.763Z",
+    "finished": "2026-12-28T06:16:45.857Z",
+    "wallMs": 175069.2873,
+    "tokenHash": "ca0a48e6d4f2d45db31fb90611b21164d5ba4d83e43e0d2d7fe83be0f8bf2f00"
+  },
+  {
+    "mode": "direct",
+    "step": 4,
+    "started": "2026-12-28T06:16:45.857Z",
+    "finished": "2026-12-28T06:19:30.207Z",
+    "wallMs": 164330.8896,
+    "tokenHash": "ca0a48e6d4f2d45db31fb90611b21164d5ba4d83e43e0d2d7fe83be0f8bf2f00"
+  },
+  {
+    "mode": "compact",
+    "step": 4,
+    "started": "2026-12-28T06:19:30.207Z",
+    "finished": "2026-12-28T06:21:53.839Z",
+    "wallMs": 143612.5942,
+    "tokenHash": "ca0a48e6d4f2d45db31fb90611b21164d5ba4d83e43e0d2d7fe83be0f8bf2f00"
+  },
+  {
+    "mode": "compact",
+    "step": "probe",
+    "started": "2026-12-28T06:21:53.839Z",
+    "finished": "2026-12-28T06:23:58.482Z",
+    "wallMs": 124632.8978,
+    "tokenHash": "1ef0a18a91f050bf714903f5a97f7c36063fc2e4f97af12981c6693fa1f6480e"
+  },
+  {
+    "mode": "direct",
+    "step": "probe",
+    "started": "2026-12-28T06:23:58.482Z",
+    "finished": "2026-12-28T06:26:21.903Z",
+    "wallMs": 143408.9796,
+    "tokenHash": "1ef0a18a91f050bf714903f5a97f7c36063fc2e4f97af12981c6693fa1f6480e"
+  }
+]

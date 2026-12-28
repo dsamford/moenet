@@ -1,0 +1,6 @@
+{
+  "science": "Explain in clear language for a high school student why the Moon has phases and why a lunar eclipse does not happen every month. Start with the geometry. Explanation: The Sun",
+  "python": "Write a short Python function that takes a list of words, ignores empty strings and returns counts of the remaining words in lowercase. Use a dictionary and no imports. Code: def count_words(words):",
+  "planning": "A warehouse has 144 mugs. It ships 5 boxes with 12 mugs each, then receives 3 boxes with 8 mugs each. How many mugs are now in the warehouse? Show the calculation and check the result. First,",
+  "brief": "Turn these meeting notes into a short update for residents. The east footbridge closes on June 3 for repairs. Pedestrians can use the west crossing. The bike path will stay open. The planned reopening date is June 17, subject to a safety inspection. Update: The east footbridge"
+}

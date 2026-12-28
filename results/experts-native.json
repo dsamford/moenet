@@ -1,0 +1,1108 @@
+{
+  "kind": "nano-moe-site",
+  "created": "2026-12-27T22:02:59.791Z",
+  "node": "v22.23.2",
+  "model": "mistralai/NemoChonk-Nano-95B-A7B-Preview",
+  "revision": "001e8a39c5a0559a4da5683056bcc5547f0a2a18",
+  "layer": 5,
+  "source": "range-fixture",
+  "input": "public deterministic residuals, one row",
+  "precision": "MXFP4 and BF16 weights expanded to FP32, host shared branch",
+  "probes": [],
+  "cases": [
+    {
+      "mode": "cpu",
+      "prepareMs": 952.3729999999998,
+      "warmup": 3,
+      "runs": 30,
+      "oracleWallMs": 108.7464,
+      "contributions": [
+        {
+          "vendor": "cpu",
+          "backend": "cpu",
+          "adapter": "FP32 reference",
+          "index": 0,
+          "consumedExperts": 10,
+          "gpuTimeMs": null
+        }
+      ],
+      "timings": {
+        "wallMs": {
+          "n": 30,
+          "mean": 104.29873333333335,
+          "p50": 104.51449999999977,
+          "p95": 114.83210000000008,
+          "p99": 119.5003999999999
+        },
+        "routerMs": {
+          "n": 30,
+          "mean": 4.971496666666675,
+          "p50": 5.016399999999976,
+          "p95": 6.286399999999958,
+          "p99": 6.804299999999785
+        },
+        "expertWallMs": {
+          "n": 30,
+          "mean": 65.77878666666662,
+          "p50": 65.07960000000003,
+          "p95": 75.17829999999958,
+          "p99": 76.2226999999998
+        },
+        "combineAndSharedMs": {
+          "n": 30,
+          "mean": 33.548450000000045,
+          "p50": 34.06150000000025,
+          "p95": 40.83339999999998,
+          "p99": 42.07810000000018
+        }
+      },
+      "parity": {
+        "checkedVectors": 363,
+        "maxAbs": 0,
+        "badValues": 0,
+        "atol": 0.0001,
+        "rtol": 0.001
+      },
+      "mixedVerified": false,
+      "passed": true,
+      "samples": [
+        {
+          "contributions": [
+            {
+              "vendor": "cpu",
+              "backend": "cpu",
+              "adapter": "FP32 reference",
+              "index": 0,
+              "consumedExperts": 10,
+              "measuredGpuMs": null
+            }
+          ],
+          "wallMs": 97.67010000000028,
+          "routerMs": 3.0679000000000087,
+          "expertWallMs": 60.540700000000015,
+          "combineAndSharedMs": 34.06150000000025
+        },
+        {
+          "contributions": [
+            {
+              "vendor": "cpu",
+              "backend": "cpu",
+              "adapter": "FP32 reference",
+              "index": 0,
+              "consumedExperts": 10,
+              "measuredGpuMs": null
+            }
+          ],
+          "wallMs": 111.66769999999997,
+          "routerMs": 3.863499999999931,
+          "expertWallMs": 72.01960000000008,
+          "combineAndSharedMs": 35.784599999999955
+        },
+        {
+          "contributions": [
+            {
+              "vendor": "cpu",
+              "backend": "cpu",
+              "adapter": "FP32 reference",
+              "index": 0,
+              "consumedExperts": 10,
+              "measuredGpuMs": null
+            }
+          ],
+          "wallMs": 110.6848,
+          "routerMs": 5.01339999999982,
+          "expertWallMs": 69.38290000000006,
+          "combineAndSharedMs": 36.28850000000011
+        },
+        {
+          "contributions": [
+            {
+              "vendor": "cpu",
+              "backend": "cpu",
+              "adapter": "FP32 reference",
+              "index": 0,
+              "consumedExperts": 10,
+              "measuredGpuMs": null
+            }
+          ],
+          "wallMs": 101.51270000000022,
+          "routerMs": 6.157000000000153,
+          "expertWallMs": 58.49429999999984,
+          "combineAndSharedMs": 36.86140000000023
+        },
+        {
+          "contributions": [
+            {
+              "vendor": "cpu",
+              "backend": "cpu",
+              "adapter": "FP32 reference",
+              "index": 0,
+              "consumedExperts": 10,
+              "measuredGpuMs": null
+            }
+          ],
+          "wallMs": 119.5003999999999,
+          "routerMs": 5.3617999999996755,
+          "expertWallMs": 73.30520000000024,
+          "combineAndSharedMs": 40.83339999999998
+        },
+        {
+          "contributions": [
+            {
+              "vendor": "cpu",
+              "backend": "cpu",
+              "adapter": "FP32 reference",
+              "index": 0,
+              "consumedExperts": 10,
+              "measuredGpuMs": null
+            }
+          ],
+          "wallMs": 91.69950000000017,
+          "routerMs": 5.590400000000045,
+          "expertWallMs": 56.127300000000105,
+          "combineAndSharedMs": 29.98180000000002
+        },
+        {
+          "contributions": [
+            {
+              "vendor": "cpu",
+              "backend": "cpu",
+              "adapter": "FP32 reference",
+              "index": 0,
+              "consumedExperts": 10,
+              "measuredGpuMs": null
+            }
+          ],
+          "wallMs": 105.45060000000012,
+          "routerMs": 5.159800000000359,
+          "expertWallMs": 59.84909999999991,
+          "combineAndSharedMs": 40.441699999999855
+        },
+        {
+          "contributions": [
+            {
+              "vendor": "cpu",
+              "backend": "cpu",
+              "adapter": "FP32 reference",
+              "index": 0,
+              "consumedExperts": 10,
+              "measuredGpuMs": null
+            }
+          ],
+          "wallMs": 109.87350000000015,
+          "routerMs": 5.581700000000183,
+          "expertWallMs": 62.21369999999979,
+          "combineAndSharedMs": 42.07810000000018
+        },
+        {
+          "contributions": [
+            {
+              "vendor": "cpu",
+              "backend": "cpu",
+              "adapter": "FP32 reference",
+              "index": 0,
+              "consumedExperts": 10,
+              "measuredGpuMs": null
+            }
+          ],
+          "wallMs": 114.83210000000008,
+          "routerMs": 4.72840000000042,
+          "expertWallMs": 75.17829999999958,
+          "combineAndSharedMs": 34.92540000000008
+        },
+        {
+          "contributions": [
+            {
+              "vendor": "cpu",
+              "backend": "cpu",
+              "adapter": "FP32 reference",
+              "index": 0,
+              "consumedExperts": 10,
+              "measuredGpuMs": null
+            }
+          ],
+          "wallMs": 110.85649999999987,
+          "routerMs": 4.113200000000234,
+          "expertWallMs": 76.2226999999998,
+          "combineAndSharedMs": 30.52059999999983
+        },
+        {
+          "contributions": [
+            {
+              "vendor": "cpu",
+              "backend": "cpu",
+              "adapter": "FP32 reference",
+              "index": 0,
+              "consumedExperts": 10,
+              "measuredGpuMs": null
+            }
+          ],
+          "wallMs": 104.51449999999977,
+          "routerMs": 5.016399999999976,
+          "expertWallMs": 73.76290000000017,
+          "combineAndSharedMs": 25.735199999999622
+        },
+        {
+          "contributions": [
+            {
+              "vendor": "cpu",
+              "backend": "cpu",
+              "adapter": "FP32 reference",
+              "index": 0,
+              "consumedExperts": 10,
+              "measuredGpuMs": null
+            }
+          ],
+          "wallMs": 92.51830000000018,
+          "routerMs": 4.812600000000202,
+          "expertWallMs": 62.91100000000006,
+          "combineAndSharedMs": 24.79469999999992
+        },
+        {
+          "contributions": [
+            {
+              "vendor": "cpu",
+              "backend": "cpu",
+              "adapter": "FP32 reference",
+              "index": 0,
+              "consumedExperts": 10,
+              "measuredGpuMs": null
+            }
+          ],
+          "wallMs": 106.38799999999992,
+          "routerMs": 6.024899999999889,
+          "expertWallMs": 64.78830000000016,
+          "combineAndSharedMs": 35.57479999999987
+        },
+        {
+          "contributions": [
+            {
+              "vendor": "cpu",
+              "backend": "cpu",
+              "adapter": "FP32 reference",
+              "index": 0,
+              "consumedExperts": 10,
+              "measuredGpuMs": null
+            }
+          ],
+          "wallMs": 108.4088999999999,
+          "routerMs": 4.9551000000001295,
+          "expertWallMs": 70.50070000000005,
+          "combineAndSharedMs": 32.95309999999972
+        },
+        {
+          "contributions": [
+            {
+              "vendor": "cpu",
+              "backend": "cpu",
+              "adapter": "FP32 reference",
+              "index": 0,
+              "consumedExperts": 10,
+              "measuredGpuMs": null
+            }
+          ],
+          "wallMs": 101.85980000000018,
+          "routerMs": 5.106200000000172,
+          "expertWallMs": 66.2467999999999,
+          "combineAndSharedMs": 30.506800000000112
+        },
+        {
+          "contributions": [
+            {
+              "vendor": "cpu",
+              "backend": "cpu",
+              "adapter": "FP32 reference",
+              "index": 0,
+              "consumedExperts": 10,
+              "measuredGpuMs": null
+            }
+          ],
+          "wallMs": 111.39339999999993,
+          "routerMs": 5.26299999999992,
+          "expertWallMs": 67.60739999999987,
+          "combineAndSharedMs": 38.52300000000014
+        },
+        {
+          "contributions": [
+            {
+              "vendor": "cpu",
+              "backend": "cpu",
+              "adapter": "FP32 reference",
+              "index": 0,
+              "consumedExperts": 10,
+              "measuredGpuMs": null
+            }
+          ],
+          "wallMs": 106.46640000000025,
+          "routerMs": 3.943699999999808,
+          "expertWallMs": 65.07960000000003,
+          "combineAndSharedMs": 37.44310000000041
+        },
+        {
+          "contributions": [
+            {
+              "vendor": "cpu",
+              "backend": "cpu",
+              "adapter": "FP32 reference",
+              "index": 0,
+              "consumedExperts": 10,
+              "measuredGpuMs": null
+            }
+          ],
+          "wallMs": 102.14379999999983,
+          "routerMs": 4.099799999999959,
+          "expertWallMs": 69.57929999999942,
+          "combineAndSharedMs": 28.464700000000448
+        },
+        {
+          "contributions": [
+            {
+              "vendor": "cpu",
+              "backend": "cpu",
+              "adapter": "FP32 reference",
+              "index": 0,
+              "consumedExperts": 10,
+              "measuredGpuMs": null
+            }
+          ],
+          "wallMs": 95.02379999999994,
+          "routerMs": 4.713900000000649,
+          "expertWallMs": 59.55059999999958,
+          "combineAndSharedMs": 30.759299999999712
+        },
+        {
+          "contributions": [
+            {
+              "vendor": "cpu",
+              "backend": "cpu",
+              "adapter": "FP32 reference",
+              "index": 0,
+              "consumedExperts": 10,
+              "measuredGpuMs": null
+            }
+          ],
+          "wallMs": 100.36069999999927,
+          "routerMs": 3.3354999999992287,
+          "expertWallMs": 57.97850000000017,
+          "combineAndSharedMs": 39.04669999999987
+        },
+        {
+          "contributions": [
+            {
+              "vendor": "cpu",
+              "backend": "cpu",
+              "adapter": "FP32 reference",
+              "index": 0,
+              "consumedExperts": 10,
+              "measuredGpuMs": null
+            }
+          ],
+          "wallMs": 102.08880000000045,
+          "routerMs": 5.308600000000297,
+          "expertWallMs": 67.11639999999989,
+          "combineAndSharedMs": 29.663800000000265
+        },
+        {
+          "contributions": [
+            {
+              "vendor": "cpu",
+              "backend": "cpu",
+              "adapter": "FP32 reference",
+              "index": 0,
+              "consumedExperts": 10,
+              "measuredGpuMs": null
+            }
+          ],
+          "wallMs": 104.20629999999983,
+          "routerMs": 5.834199999999328,
+          "expertWallMs": 63.02170000000024,
+          "combineAndSharedMs": 35.35040000000026
+        },
+        {
+          "contributions": [
+            {
+              "vendor": "cpu",
+              "backend": "cpu",
+              "adapter": "FP32 reference",
+              "index": 0,
+              "consumedExperts": 10,
+              "measuredGpuMs": null
+            }
+          ],
+          "wallMs": 97.43239999999969,
+          "routerMs": 4.717200000000048,
+          "expertWallMs": 61.617699999999786,
+          "combineAndSharedMs": 31.097499999999854
+        },
+        {
+          "contributions": [
+            {
+              "vendor": "cpu",
+              "backend": "cpu",
+              "adapter": "FP32 reference",
+              "index": 0,
+              "consumedExperts": 10,
+              "measuredGpuMs": null
+            }
+          ],
+          "wallMs": 107.31980000000021,
+          "routerMs": 5.582900000000336,
+          "expertWallMs": 67.10009999999966,
+          "combineAndSharedMs": 34.63680000000022
+        },
+        {
+          "contributions": [
+            {
+              "vendor": "cpu",
+              "backend": "cpu",
+              "adapter": "FP32 reference",
+              "index": 0,
+              "consumedExperts": 10,
+              "measuredGpuMs": null
+            }
+          ],
+          "wallMs": 104.5614000000005,
+          "routerMs": 4.451000000000022,
+          "expertWallMs": 68.65570000000025,
+          "combineAndSharedMs": 31.45470000000023
+        },
+        {
+          "contributions": [
+            {
+              "vendor": "cpu",
+              "backend": "cpu",
+              "adapter": "FP32 reference",
+              "index": 0,
+              "consumedExperts": 10,
+              "measuredGpuMs": null
+            }
+          ],
+          "wallMs": 96.69880000000012,
+          "routerMs": 5.156200000000354,
+          "expertWallMs": 64.52559999999994,
+          "combineAndSharedMs": 27.016999999999825
+        },
+        {
+          "contributions": [
+            {
+              "vendor": "cpu",
+              "backend": "cpu",
+              "adapter": "FP32 reference",
+              "index": 0,
+              "consumedExperts": 10,
+              "measuredGpuMs": null
+            }
+          ],
+          "wallMs": 90.9349000000002,
+          "routerMs": 3.8420999999998457,
+          "expertWallMs": 59.350000000000364,
+          "combineAndSharedMs": 27.74279999999999
+        },
+        {
+          "contributions": [
+            {
+              "vendor": "cpu",
+              "backend": "cpu",
+              "adapter": "FP32 reference",
+              "index": 0,
+              "consumedExperts": 10,
+              "measuredGpuMs": null
+            }
+          ],
+          "wallMs": 101.32210000000032,
+          "routerMs": 5.253799999999501,
+          "expertWallMs": 63.802200000000084,
+          "combineAndSharedMs": 32.26610000000073
+        },
+        {
+          "contributions": [
+            {
+              "vendor": "cpu",
+              "backend": "cpu",
+              "adapter": "FP32 reference",
+              "index": 0,
+              "consumedExperts": 10,
+              "measuredGpuMs": null
+            }
+          ],
+          "wallMs": 107.79349999999977,
+          "routerMs": 6.804299999999785,
+          "expertWallMs": 65.61470000000008,
+          "combineAndSharedMs": 35.3744999999999
+        },
+        {
+          "contributions": [
+            {
+              "vendor": "cpu",
+              "backend": "cpu",
+              "adapter": "FP32 reference",
+              "index": 0,
+              "consumedExperts": 10,
+              "measuredGpuMs": null
+            }
+          ],
+          "wallMs": 113.77849999999944,
+          "routerMs": 6.286399999999958,
+          "expertWallMs": 71.22059999999965,
+          "combineAndSharedMs": 36.27149999999983
+        }
+      ]
+    },
+    {
+      "mode": "nvidia",
+      "prepareMs": 1480.9638999999997,
+      "warmup": 3,
+      "runs": 30,
+      "oracleWallMs": 106.29849999999988,
+      "contributions": [
+        {
+          "vendor": "nvidia",
+          "backend": "cuda",
+          "adapter": "NVIDIA GeForce RTX 5090",
+          "index": 0,
+          "consumedExperts": 10,
+          "gpuTimeMs": {
+            "n": 30,
+            "mean": 0.6240778639291723,
+            "p50": 0.4359680041670799,
+            "p95": 0.9399039968848228,
+            "p99": 4.17852789349854
+          }
+        }
+      ],
+      "timings": {
+        "wallMs": {
+          "n": 30,
+          "mean": 44.55359666666657,
+          "p50": 43.65139999999974,
+          "p95": 51.511499999998705,
+          "p99": 54.61300000000119
+        },
+        "routerMs": {
+          "n": 30,
+          "mean": 4.562443333333189,
+          "p50": 4.405000000000655,
+          "p95": 5.877899999999499,
+          "p99": 6.072599999999511
+        },
+        "expertWallMs": {
+          "n": 30,
+          "mean": 5.605853333333349,
+          "p50": 4.878899999999703,
+          "p95": 8.986399999999776,
+          "p99": 9.540299999998751
+        },
+        "combineAndSharedMs": {
+          "n": 30,
+          "mean": 34.385300000000036,
+          "p50": 34.105899999999565,
+          "p95": 40.19520000000011,
+          "p99": 40.696600000001126
+        }
+      },
+      "parity": {
+        "checkedVectors": 363,
+        "maxAbs": 3.725290298461914e-7,
+        "badValues": 0,
+        "atol": 0.0001,
+        "rtol": 0.001
+      },
+      "mixedVerified": false,
+      "passed": true,
+      "samples": [
+        {
+          "contributions": [
+            {
+              "vendor": "nvidia",
+              "backend": "cuda",
+              "adapter": "NVIDIA GeForce RTX 5090",
+              "index": 0,
+              "consumedExperts": 10,
+              "measuredGpuMs": 0.3454399984329939
+            }
+          ],
+          "wallMs": 42.225399999999354,
+          "routerMs": 4.102899999999863,
+          "expertWallMs": 5.172099999999773,
+          "combineAndSharedMs": 32.95039999999972
+        },
+        {
+          "contributions": [
+            {
+              "vendor": "nvidia",
+              "backend": "cuda",
+              "adapter": "NVIDIA GeForce RTX 5090",
+              "index": 0,
+              "consumedExperts": 10,
+              "measuredGpuMs": 0.4386240020394325
+            }
+          ],
+          "wallMs": 42.47450000000026,
+          "routerMs": 3.042099999999664,
+          "expertWallMs": 4.787900000000263,
+          "combineAndSharedMs": 34.644500000000335
+        },
+        {
+          "contributions": [
+            {
+              "vendor": "nvidia",
+              "backend": "cuda",
+              "adapter": "NVIDIA GeForce RTX 5090",
+              "index": 0,
+              "consumedExperts": 10,
+              "measuredGpuMs": 0.4136640001088381
+            }
+          ],
+          "wallMs": 39.24000000000069,
+          "routerMs": 5.199200000000019,
+          "expertWallMs": 4.808200000000397,
+          "combineAndSharedMs": 29.232600000000275
+        },
+        {
+          "contributions": [
+            {
+              "vendor": "nvidia",
+              "backend": "cuda",
+              "adapter": "NVIDIA GeForce RTX 5090",
+              "index": 0,
+              "consumedExperts": 10,
+              "measuredGpuMs": 0.45254400186240673
+            }
+          ],
+          "wallMs": 42.53200000000015,
+          "routerMs": 3.9513000000006286,
+          "expertWallMs": 8.296400000000176,
+          "combineAndSharedMs": 30.284299999999348
+        },
+        {
+          "contributions": [
+            {
+              "vendor": "nvidia",
+              "backend": "cuda",
+              "adapter": "NVIDIA GeForce RTX 5090",
+              "index": 0,
+              "consumedExperts": 10,
+              "measuredGpuMs": 0.2799680009484291
+            }
+          ],
+          "wallMs": 39.59130000000005,
+          "routerMs": 3.905999999999949,
+          "expertWallMs": 3.978700000000572,
+          "combineAndSharedMs": 31.706599999999526
+        },
+        {
+          "contributions": [
+            {
+              "vendor": "nvidia",
+              "backend": "cuda",
+              "adapter": "NVIDIA GeForce RTX 5090",
+              "index": 0,
+              "consumedExperts": 10,
+              "measuredGpuMs": 0.328447999432683
+            }
+          ],
+          "wallMs": 43.65139999999974,
+          "routerMs": 5.405099999999948,
+          "expertWallMs": 4.140400000000227,
+          "combineAndSharedMs": 34.105899999999565
+        },
+        {
+          "contributions": [
+            {
+              "vendor": "nvidia",
+              "backend": "cuda",
+              "adapter": "NVIDIA GeForce RTX 5090",
+              "index": 0,
+              "consumedExperts": 10,
+              "measuredGpuMs": 0.3598400056362152
+            }
+          ],
+          "wallMs": 46.482200000000375,
+          "routerMs": 3.7557999999999083,
+          "expertWallMs": 8.526100000000042,
+          "combineAndSharedMs": 34.200300000000425
+        },
+        {
+          "contributions": [
+            {
+              "vendor": "nvidia",
+              "backend": "cuda",
+              "adapter": "NVIDIA GeForce RTX 5090",
+              "index": 0,
+              "consumedExperts": 10,
+              "measuredGpuMs": 0.863520011305809
+            }
+          ],
+          "wallMs": 45.97650000000067,
+          "routerMs": 4.405000000000655,
+          "expertWallMs": 5.55869999999959,
+          "combineAndSharedMs": 36.012800000000425
+        },
+        {
+          "contributions": [
+            {
+              "vendor": "nvidia",
+              "backend": "cuda",
+              "adapter": "NVIDIA GeForce RTX 5090",
+              "index": 0,
+              "consumedExperts": 10,
+              "measuredGpuMs": 0.9399039968848228
+            }
+          ],
+          "wallMs": 44.13000000000011,
+          "routerMs": 3.5851000000002387,
+          "expertWallMs": 4.798899999999776,
+          "combineAndSharedMs": 35.746000000000095
+        },
+        {
+          "contributions": [
+            {
+              "vendor": "nvidia",
+              "backend": "cuda",
+              "adapter": "NVIDIA GeForce RTX 5090",
+              "index": 0,
+              "consumedExperts": 10,
+              "measuredGpuMs": 0.35283200070261955
+            }
+          ],
+          "wallMs": 48.40059999999994,
+          "routerMs": 4.598399999999856,
+          "expertWallMs": 7.1129000000000815,
+          "combineAndSharedMs": 36.6893
+        },
+        {
+          "contributions": [
+            {
+              "vendor": "nvidia",
+              "backend": "cuda",
+              "adapter": "NVIDIA GeForce RTX 5090",
+              "index": 0,
+              "consumedExperts": 10,
+              "measuredGpuMs": 0.42985600233078003
+            }
+          ],
+          "wallMs": 42.523299999999836,
+          "routerMs": 5.611200000000281,
+          "expertWallMs": 4.463299999999435,
+          "combineAndSharedMs": 32.44880000000012
+        },
+        {
+          "contributions": [
+            {
+              "vendor": "nvidia",
+              "backend": "cuda",
+              "adapter": "NVIDIA GeForce RTX 5090",
+              "index": 0,
+              "consumedExperts": 10,
+              "measuredGpuMs": 0.3920000046491623
+            }
+          ],
+          "wallMs": 41.18089999999938,
+          "routerMs": 4.996999999999389,
+          "expertWallMs": 4.1469999999999345,
+          "combineAndSharedMs": 32.03690000000006
+        },
+        {
+          "contributions": [
+            {
+              "vendor": "nvidia",
+              "backend": "cuda",
+              "adapter": "NVIDIA GeForce RTX 5090",
+              "index": 0,
+              "consumedExperts": 10,
+              "measuredGpuMs": 0.6681279931217432
+            }
+          ],
+          "wallMs": 42.49080000000049,
+          "routerMs": 5.029000000000451,
+          "expertWallMs": 8.986399999999776,
+          "combineAndSharedMs": 28.475400000000263
+        },
+        {
+          "contributions": [
+            {
+              "vendor": "nvidia",
+              "backend": "cuda",
+              "adapter": "NVIDIA GeForce RTX 5090",
+              "index": 0,
+              "consumedExperts": 10,
+              "measuredGpuMs": 0.40947199799120426
+            }
+          ],
+          "wallMs": 44.35109999999986,
+          "routerMs": 4.269400000000132,
+          "expertWallMs": 7.062799999999697,
+          "combineAndSharedMs": 33.01890000000003
+        },
+        {
+          "contributions": [
+            {
+              "vendor": "nvidia",
+              "backend": "cuda",
+              "adapter": "NVIDIA GeForce RTX 5090",
+              "index": 0,
+              "consumedExperts": 10,
+              "measuredGpuMs": 0.6142080016434193
+            }
+          ],
+          "wallMs": 40.90490000000045,
+          "routerMs": 4.444999999999709,
+          "expertWallMs": 4.311800000000403,
+          "combineAndSharedMs": 32.14810000000034
+        },
+        {
+          "contributions": [
+            {
+              "vendor": "nvidia",
+              "backend": "cuda",
+              "adapter": "NVIDIA GeForce RTX 5090",
+              "index": 0,
+              "consumedExperts": 10,
+              "measuredGpuMs": 0.6660800036042929
+            }
+          ],
+          "wallMs": 42.063499999999294,
+          "routerMs": 4.457599999999729,
+          "expertWallMs": 4.947599999999511,
+          "combineAndSharedMs": 32.658300000000054
+        },
+        {
+          "contributions": [
+            {
+              "vendor": "nvidia",
+              "backend": "cuda",
+              "adapter": "NVIDIA GeForce RTX 5090",
+              "index": 0,
+              "consumedExperts": 10,
+              "measuredGpuMs": 0.6506240125745535
+            }
+          ],
+          "wallMs": 45.112599999999475,
+          "routerMs": 4.697699999999713,
+          "expertWallMs": 4.653699999999844,
+          "combineAndSharedMs": 35.76119999999992
+        },
+        {
+          "contributions": [
+            {
+              "vendor": "nvidia",
+              "backend": "cuda",
+              "adapter": "NVIDIA GeForce RTX 5090",
+              "index": 0,
+              "consumedExperts": 10,
+              "measuredGpuMs": 0.33625600300729275
+            }
+          ],
+          "wallMs": 47.39810000000034,
+          "routerMs": 6.072599999999511,
+          "expertWallMs": 5.982700000000477,
+          "combineAndSharedMs": 35.34280000000035
+        },
+        {
+          "contributions": [
+            {
+              "vendor": "nvidia",
+              "backend": "cuda",
+              "adapter": "NVIDIA GeForce RTX 5090",
+              "index": 0,
+              "consumedExperts": 10,
+              "measuredGpuMs": 0.3774720001965761
+            }
+          ],
+          "wallMs": 44.483400000000984,
+          "routerMs": 4.5922000000009575,
+          "expertWallMs": 3.8832000000002154,
+          "combineAndSharedMs": 36.00799999999981
+        },
+        {
+          "contributions": [
+            {
+              "vendor": "nvidia",
+              "backend": "cuda",
+              "adapter": "NVIDIA GeForce RTX 5090",
+              "index": 0,
+              "consumedExperts": 10,
+              "measuredGpuMs": 0.4196160063147545
+            }
+          ],
+          "wallMs": 47.085399999999936,
+          "routerMs": 4.593299999998635,
+          "expertWallMs": 5.4232000000010885,
+          "combineAndSharedMs": 37.06890000000021
+        },
+        {
+          "contributions": [
+            {
+              "vendor": "nvidia",
+              "backend": "cuda",
+              "adapter": "NVIDIA GeForce RTX 5090",
+              "index": 0,
+              "consumedExperts": 10,
+              "measuredGpuMs": 0.4359680041670799
+            }
+          ],
+          "wallMs": 40.269899999999325,
+          "routerMs": 4.3967999999986205,
+          "expertWallMs": 4.644400000001042,
+          "combineAndSharedMs": 31.228699999999662
+        },
+        {
+          "contributions": [
+            {
+              "vendor": "nvidia",
+              "backend": "cuda",
+              "adapter": "NVIDIA GeForce RTX 5090",
+              "index": 0,
+              "consumedExperts": 10,
+              "measuredGpuMs": 0.36118400655686855
+            }
+          ],
+          "wallMs": 51.511499999998705,
+          "routerMs": 4.1181999999989785,
+          "expertWallMs": 7.198099999999613,
+          "combineAndSharedMs": 40.19520000000011
+        },
+        {
+          "contributions": [
+            {
+              "vendor": "nvidia",
+              "backend": "cuda",
+              "adapter": "NVIDIA GeForce RTX 5090",
+              "index": 0,
+              "consumedExperts": 10,
+              "measuredGpuMs": 0.6975039839744568
+            }
+          ],
+          "wallMs": 44.8208999999988,
+          "routerMs": 5.312599999999293,
+          "expertWallMs": 5.480799999999363,
+          "combineAndSharedMs": 34.027500000000146
+        },
+        {
+          "contributions": [
+            {
+              "vendor": "nvidia",
+              "backend": "cuda",
+              "adapter": "NVIDIA GeForce RTX 5090",
+              "index": 0,
+              "consumedExperts": 10,
+              "measuredGpuMs": 4.17852789349854
+            }
+          ],
+          "wallMs": 54.61300000000119,
+          "routerMs": 4.3761000000013155,
+          "expertWallMs": 9.540299999998751,
+          "combineAndSharedMs": 40.696600000001126
+        },
+        {
+          "contributions": [
+            {
+              "vendor": "nvidia",
+              "backend": "cuda",
+              "adapter": "NVIDIA GeForce RTX 5090",
+              "index": 0,
+              "consumedExperts": 10,
+              "measuredGpuMs": 0.49417599849402905
+            }
+          ],
+          "wallMs": 46.66809999999896,
+          "routerMs": 5.877899999999499,
+          "expertWallMs": 3.8294000000005326,
+          "combineAndSharedMs": 36.960799999998926
+        },
+        {
+          "contributions": [
+            {
+              "vendor": "nvidia",
+              "backend": "cuda",
+              "adapter": "NVIDIA GeForce RTX 5090",
+              "index": 0,
+              "consumedExperts": 10,
+              "measuredGpuMs": 0.640991996973753
+            }
+          ],
+          "wallMs": 43.47849999999926,
+          "routerMs": 5.725000000000364,
+          "expertWallMs": 4.20889999999963,
+          "combineAndSharedMs": 33.544599999999264
+        },
+        {
+          "contributions": [
+            {
+              "vendor": "nvidia",
+              "backend": "cuda",
+              "adapter": "NVIDIA GeForce RTX 5090",
+              "index": 0,
+              "consumedExperts": 10,
+              "measuredGpuMs": 0.43187199905514717
+            }
+          ],
+          "wallMs": 47.879800000000614,
+          "routerMs": 4.2806000000000495,
+          "expertWallMs": 3.7181000000000495,
+          "combineAndSharedMs": 39.881100000000515
+        },
+        {
+          "contributions": [
+            {
+              "vendor": "nvidia",
+              "backend": "cuda",
+              "adapter": "NVIDIA GeForce RTX 5090",
+              "index": 0,
+              "consumedExperts": 10,
+              "measuredGpuMs": 0.6515199914574623
+            }
+          ],
+          "wallMs": 41.759000000000015,
+          "routerMs": 3.9015999999992346,
+          "expertWallMs": 7.182800000000498,
+          "combineAndSharedMs": 30.674600000000282
+        },
+        {
+          "contributions": [
+            {
+              "vendor": "nvidia",
+              "backend": "cuda",
+              "adapter": "NVIDIA GeForce RTX 5090",
+              "index": 0,
+              "consumedExperts": 10,
+              "measuredGpuMs": 0.651487996801734
+            }
+          ],
+          "wallMs": 49.96719999999914,
+          "routerMs": 4.157499999999345,
+          "expertWallMs": 6.451900000000023,
+          "combineAndSharedMs": 39.35779999999977
+        },
+        {
+          "contributions": [
+            {
+              "vendor": "nvidia",
+              "backend": "cuda",
+              "adapter": "NVIDIA GeForce RTX 5090",
+              "index": 0,
+              "consumedExperts": 10,
+              "measuredGpuMs": 0.4406080041080713
+            }
+          ],
+          "wallMs": 43.342099999999846,
+          "routerMs": 4.011099999999715,
+          "expertWallMs": 4.878899999999703,
+          "combineAndSharedMs": 34.45210000000043
+        }
+      ]
+    },
+    {
+      "mode": "amd",
+      "skipped": "No eligible devices for amd (auto). Build the workers or choose an explicit available control."
+    },
+    {
+      "mode": "mixed",
+      "skipped": "No eligible devices for mixed (auto). Build the workers or choose an explicit available control."
+    },
+    {
+      "mode": "mixed-reverse",
+      "skipped": "No eligible devices for mixed-reverse (auto). Build the workers or choose an explicit available control."
+    }
+  ]
+}

@@ -1,0 +1,52 @@
+#pragma once
+
+#include <charconv>
+#include <cstdint>
+#include <cstdlib>
+#include <stdexcept>
+#include <string_view>
+
+namespace moenet_native {
+constexpr int min_context = 4096;
+constexpr int max_context = 1 << 20;
+constexpr int max_prompt_bytes = 16 << 20;
+
+inline int context_size() {
+    const char *value = std::getenv("MOENET_CONTEXT");
+    if (!value) return min_context;
+    const std::string_view digits(value);
+    int n = 0;
+    const char *end = value + digits.size();
+    auto parsed = std::from_chars(value, end, n, 10);
+    if (parsed.ec != std::errc{} || parsed.ptr != end || value[0] == '0' ||
+        n < min_context || n > max_context || (n & (n - 1)))
+        throw std::runtime_error("MOENET_CONTEXT must be a power of two from 4096 to 1048576");
+    return n;
+}
+
+// Keep the little-endian 16-byte ABI. MSG2 has a 26-bit position and
+// six bits for rows minus one. MSG1 is mandatory below position 65536.
+constexpr uint32_t msg1 = 0x3147534d;
+constexpr uint32_t msg2 = 0x3247534d;
+constexpr int wide_position = 1 << 16;
+
+constexpr bool valid_window(int pos, int rows, int capacity) {
+    return rows >= 1 && rows <= 64 && pos >= 0 && pos <= capacity - rows;
+}
+constexpr uint32_t magic(int pos) {
+    return pos < wide_position ? msg1 : msg2;
+}
+constexpr uint32_t encode_window(int pos, int rows) {
+    return pos < wide_position ? (uint32_t(pos) << 16) | uint32_t(rows)
+                               : (uint32_t(pos) << 6) | uint32_t(rows - 1);
+}
+constexpr bool decode_window(uint32_t type, uint32_t packed, int capacity, int &pos, int &rows) {
+    pos = int(packed >> (type == msg1 ? 16 : 6));
+    rows = type == msg1 ? int(packed & 0xffffu) : int(packed & 63u) + 1;
+    return magic(pos) == type && valid_window(pos, rows, capacity);
+}
+
+static_assert(encode_window(65535, 64) == 0xffff0040u);
+static_assert(encode_window(65536, 1) == 0x00400000u);
+static_assert(encode_window(max_context - 1, 1) == 0x03ffffc0u);
+} // namespace moenet_native

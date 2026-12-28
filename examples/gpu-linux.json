@@ -1,0 +1,8 @@
+{
+  "site": "linux",
+  "dir": "/srv/moenet/models/chain4",
+  "tls": "/srv/moenet/tls",
+  "linuxHost": "10.42.0.2",
+  "windowsDevice": "Vulkan0",
+  "linuxDevice": "Vulkan0"
+}

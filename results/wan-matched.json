@@ -1,0 +1,1032 @@
+{
+  "kind": "moenet-full-nano-wan-v1",
+  "started": "2026-12-27T22:39:37.457Z",
+  "finished": "2026-12-27T22:42:06.818Z",
+  "node": "v22.23.2",
+  "build": "b13735 + Moenet native GGUF bank",
+  "threads": 4,
+  "owners": [
+    {
+      "device": "CPU",
+      "blocks": [
+        3,
+        5,
+        8,
+        10,
+        13,
+        15,
+        18,
+        20,
+        23,
+        25,
+        28,
+        30,
+        33,
+        36
+      ]
+    },
+    {
+      "device": "Vulkan0",
+      "blocks": [
+        4,
+        7,
+        9,
+        12,
+        14,
+        17,
+        19,
+        22,
+        24,
+        27,
+        29,
+        32,
+        34,
+        37
+      ]
+    }
+  ],
+  "links": {
+    "loopback": {
+      "rttMs": 0,
+      "upMbps": null,
+      "downMbps": null
+    },
+    "fiber": {
+      "rttMs": 12,
+      "upMbps": 1000,
+      "downMbps": 1000
+    },
+    "cable": {
+      "rttMs": 30,
+      "upMbps": 25,
+      "downMbps": 300
+    }
+  },
+  "order": [
+    "loopback",
+    "loopback",
+    "fiber",
+    "cable"
+  ],
+  "workerMode": "CPU,Vulkan0",
+  "inventory": [
+    {
+      "id": "Vulkan0",
+      "name": "NVIDIA GeForce RTX 5090",
+      "totalMiB": 32187,
+      "freeMiB": 31419,
+      "vendor": "nvidia"
+    }
+  ],
+  "openMPWait": "passive",
+  "reference": [
+    {
+      "device": "Vulkan0",
+      "blocks": [
+        4,
+        7,
+        9,
+        12,
+        14,
+        17,
+        19,
+        22,
+        24,
+        27,
+        29,
+        32,
+        34,
+        37
+      ]
+    }
+  ],
+  "prepareMs": 10475.18,
+  "startupSiteCalls": 28,
+  "local": {
+    "kind": "nano-gguf-text",
+    "model": "NemoChonk-Nano-95B-A7B-Preview-UD-IQ2_XXS.gguf",
+    "bytes": 26760020512,
+    "requestedMode": "cpu",
+    "mode": "cpu",
+    "devices": [],
+    "precision": "GGUF artifact, separate from native MXFP4",
+    "ctx": 1024,
+    "maxNewTokens": 12,
+    "layers": 0,
+    "cpuMoe": 0,
+    "threads": 4,
+    "loadMs": 27057.679099999998,
+    "prompt": "clouds-v1",
+    "targetPromptTokens": null,
+    "promptLengthMatched": null,
+    "reasoningEffort": "low",
+    "reasoningBudget": 0,
+    "cachedPrompt": false,
+    "mtp": false,
+    "engine": "version: 1.2.0-dev (build 13735, commit fd36a77cf)",
+    "batchSize": 128,
+    "microBatchSize": 64,
+    "loadMode": "mmap",
+    "repack": false,
+    "warm": {
+      "n": 1,
+      "generatedTokens": 12,
+      "totalGeneratedTPS": 1.9156719912343958,
+      "firstGeneratedChunkMs": {
+        "n": 1,
+        "p50": 2717.9948000000004,
+        "p95": 2717.9948000000004,
+        "p99": 2717.9948000000004
+      },
+      "firstVisibleTextMs": {
+        "n": 1,
+        "p50": 2717.9948000000004,
+        "p95": 2717.9948000000004,
+        "p99": 2717.9948000000004
+      },
+      "maxChunkGapMs": {
+        "n": 1,
+        "p50": 444.69550000000163,
+        "p95": 444.69550000000163,
+        "p99": 444.69550000000163
+      },
+      "wallMs": {
+        "n": 1,
+        "p50": 6264.1204,
+        "p95": 6264.1204,
+        "p99": 6264.1204
+      }
+    },
+    "runs": [
+      {
+        "index": 1,
+        "phase": "cold-server",
+        "promptTokens": 28,
+        "generatedTokens": 12,
+        "finishReason": "length",
+        "wallMs": 8997.150199999996,
+        "firstGeneratedChunkMs": 5358.1734,
+        "firstVisibleTextMs": 5358.1734,
+        "chunks": 10,
+        "maxChunkGapMs": 436.55420000000595,
+        "prefillMs": 3922.125,
+        "serverDecodeMs": 5065.977,
+        "serverPrefillTPS": 7.138987156197215,
+        "serverDecodeTPS": 2.171348192066407,
+        "totalGeneratedTPS": 1.3337556596532094,
+        "text": "Clouds form when water vapor in the air turns",
+        "startupInclusiveFirstChunkMs": 32415.852499999997,
+        "placement": {
+          "trunkLayerCounts": {
+            "CPU": 40
+          },
+          "gpuOrder": [],
+          "mixedGraphScheduled": false,
+          "referenceTensors": {
+            "blk.4.ffn_up_exps.weight": "Vulkan0",
+            "blk.4.ffn_down_exps.weight": "Vulkan0",
+            "blk.7.ffn_up_exps.weight": "Vulkan0",
+            "blk.7.ffn_down_exps.weight": "Vulkan0",
+            "blk.9.ffn_up_exps.weight": "Vulkan0",
+            "blk.9.ffn_down_exps.weight": "Vulkan0",
+            "blk.12.ffn_up_exps.weight": "Vulkan0",
+            "blk.12.ffn_down_exps.weight": "Vulkan0",
+            "blk.14.ffn_up_exps.weight": "Vulkan0",
+            "blk.14.ffn_down_exps.weight": "Vulkan0",
+            "blk.17.ffn_up_exps.weight": "Vulkan0",
+            "blk.17.ffn_down_exps.weight": "Vulkan0",
+            "blk.19.ffn_up_exps.weight": "Vulkan0",
+            "blk.19.ffn_down_exps.weight": "Vulkan0",
+            "blk.22.ffn_up_exps.weight": "Vulkan0",
+            "blk.22.ffn_down_exps.weight": "Vulkan0",
+            "blk.24.ffn_up_exps.weight": "Vulkan0",
+            "blk.24.ffn_down_exps.weight": "Vulkan0",
+            "blk.27.ffn_up_exps.weight": "Vulkan0",
+            "blk.27.ffn_down_exps.weight": "Vulkan0",
+            "blk.29.ffn_up_exps.weight": "Vulkan0",
+            "blk.29.ffn_down_exps.weight": "Vulkan0",
+            "blk.32.ffn_up_exps.weight": "Vulkan0",
+            "blk.32.ffn_down_exps.weight": "Vulkan0",
+            "blk.34.ffn_up_exps.weight": "Vulkan0",
+            "blk.34.ffn_down_exps.weight": "Vulkan0",
+            "blk.37.ffn_up_exps.weight": "Vulkan0",
+            "blk.37.ffn_down_exps.weight": "Vulkan0"
+          },
+          "evidence": "llama.cpp layer placement and scheduler logs, no per-kernel timing or exact parity proof"
+        },
+        "visibleSHA256": "44fd6ebbbfad079cabdd9b4e50dea9fa2cece8db19e28c6efd236944e4b5853a"
+      },
+      {
+        "index": 2,
+        "phase": "warm-server",
+        "promptTokens": 28,
+        "generatedTokens": 12,
+        "finishReason": "length",
+        "wallMs": 6264.1204,
+        "firstGeneratedChunkMs": 2717.9948000000004,
+        "firstVisibleTextMs": 2717.9948000000004,
+        "chunks": 10,
+        "maxChunkGapMs": 444.69550000000163,
+        "prefillMs": 2048.376,
+        "serverDecodeMs": 4207.742,
+        "serverPrefillTPS": 13.669365389947938,
+        "serverDecodeTPS": 2.6142287240995286,
+        "totalGeneratedTPS": 1.9156719912343958,
+        "text": "Clouds form when water vapor in the air turns",
+        "startupInclusiveFirstChunkMs": null,
+        "placement": {
+          "trunkLayerCounts": {
+            "CPU": 40
+          },
+          "gpuOrder": [],
+          "mixedGraphScheduled": false,
+          "referenceTensors": {
+            "blk.4.ffn_up_exps.weight": "Vulkan0",
+            "blk.4.ffn_down_exps.weight": "Vulkan0",
+            "blk.7.ffn_up_exps.weight": "Vulkan0",
+            "blk.7.ffn_down_exps.weight": "Vulkan0",
+            "blk.9.ffn_up_exps.weight": "Vulkan0",
+            "blk.9.ffn_down_exps.weight": "Vulkan0",
+            "blk.12.ffn_up_exps.weight": "Vulkan0",
+            "blk.12.ffn_down_exps.weight": "Vulkan0",
+            "blk.14.ffn_up_exps.weight": "Vulkan0",
+            "blk.14.ffn_down_exps.weight": "Vulkan0",
+            "blk.17.ffn_up_exps.weight": "Vulkan0",
+            "blk.17.ffn_down_exps.weight": "Vulkan0",
+            "blk.19.ffn_up_exps.weight": "Vulkan0",
+            "blk.19.ffn_down_exps.weight": "Vulkan0",
+            "blk.22.ffn_up_exps.weight": "Vulkan0",
+            "blk.22.ffn_down_exps.weight": "Vulkan0",
+            "blk.24.ffn_up_exps.weight": "Vulkan0",
+            "blk.24.ffn_down_exps.weight": "Vulkan0",
+            "blk.27.ffn_up_exps.weight": "Vulkan0",
+            "blk.27.ffn_down_exps.weight": "Vulkan0",
+            "blk.29.ffn_up_exps.weight": "Vulkan0",
+            "blk.29.ffn_down_exps.weight": "Vulkan0",
+            "blk.32.ffn_up_exps.weight": "Vulkan0",
+            "blk.32.ffn_down_exps.weight": "Vulkan0",
+            "blk.34.ffn_up_exps.weight": "Vulkan0",
+            "blk.34.ffn_down_exps.weight": "Vulkan0",
+            "blk.37.ffn_up_exps.weight": "Vulkan0",
+            "blk.37.ffn_down_exps.weight": "Vulkan0"
+          },
+          "evidence": "llama.cpp layer placement and scheduler logs, no per-kernel timing or exact parity proof"
+        },
+        "visibleSHA256": "44fd6ebbbfad079cabdd9b4e50dea9fa2cece8db19e28c6efd236944e4b5853a"
+      }
+    ]
+  },
+  "localAfter": {
+    "kind": "nano-gguf-text",
+    "model": "NemoChonk-Nano-95B-A7B-Preview-UD-IQ2_XXS.gguf",
+    "bytes": 26760020512,
+    "requestedMode": "cpu",
+    "mode": "cpu",
+    "devices": [],
+    "precision": "GGUF artifact, separate from native MXFP4",
+    "ctx": 1024,
+    "maxNewTokens": 12,
+    "layers": 0,
+    "cpuMoe": 0,
+    "threads": 4,
+    "loadMs": 20659.335000000006,
+    "prompt": "clouds-v1",
+    "targetPromptTokens": null,
+    "promptLengthMatched": null,
+    "reasoningEffort": "low",
+    "reasoningBudget": 0,
+    "cachedPrompt": false,
+    "mtp": false,
+    "engine": "version: 1.2.0-dev (build 13735, commit fd36a77cf)",
+    "batchSize": 128,
+    "microBatchSize": 64,
+    "loadMode": "mmap",
+    "repack": false,
+    "warm": {
+      "n": 1,
+      "generatedTokens": 12,
+      "totalGeneratedTPS": 2.8340638605277757,
+      "firstGeneratedChunkMs": {
+        "n": 1,
+        "p50": 2004.1773000000103,
+        "p95": 2004.1773000000103,
+        "p99": 2004.1773000000103
+      },
+      "firstVisibleTextMs": {
+        "n": 1,
+        "p50": 2004.1773000000103,
+        "p95": 2004.1773000000103,
+        "p99": 2004.1773000000103
+      },
+      "maxChunkGapMs": {
+        "n": 1,
+        "p50": 262.44469999999274,
+        "p95": 262.44469999999274,
+        "p99": 262.44469999999274
+      },
+      "wallMs": {
+        "n": 1,
+        "p50": 4234.202400000009,
+        "p95": 4234.202400000009,
+        "p99": 4234.202400000009
+      }
+    },
+    "runs": [
+      {
+        "index": 1,
+        "phase": "cold-server",
+        "promptTokens": 28,
+        "generatedTokens": 12,
+        "finishReason": "length",
+        "wallMs": 6290.003900000011,
+        "firstGeneratedChunkMs": 3807.854800000001,
+        "firstVisibleTextMs": 3807.854800000001,
+        "chunks": 10,
+        "maxChunkGapMs": 293.19450000001234,
+        "prefillMs": 2803.815,
+        "serverDecodeMs": 3480.681,
+        "serverPrefillTPS": 9.98639353880338,
+        "serverDecodeTPS": 3.1603011019969944,
+        "totalGeneratedTPS": 1.907788960194441,
+        "text": "Clouds form when water vapor in the air turns",
+        "startupInclusiveFirstChunkMs": 24467.189800000007,
+        "placement": {
+          "trunkLayerCounts": {
+            "CPU": 40
+          },
+          "gpuOrder": [],
+          "mixedGraphScheduled": false,
+          "referenceTensors": {
+            "blk.4.ffn_up_exps.weight": "Vulkan0",
+            "blk.4.ffn_down_exps.weight": "Vulkan0",
+            "blk.7.ffn_up_exps.weight": "Vulkan0",
+            "blk.7.ffn_down_exps.weight": "Vulkan0",
+            "blk.9.ffn_up_exps.weight": "Vulkan0",
+            "blk.9.ffn_down_exps.weight": "Vulkan0",
+            "blk.12.ffn_up_exps.weight": "Vulkan0",
+            "blk.12.ffn_down_exps.weight": "Vulkan0",
+            "blk.14.ffn_up_exps.weight": "Vulkan0",
+            "blk.14.ffn_down_exps.weight": "Vulkan0",
+            "blk.17.ffn_up_exps.weight": "Vulkan0",
+            "blk.17.ffn_down_exps.weight": "Vulkan0",
+            "blk.19.ffn_up_exps.weight": "Vulkan0",
+            "blk.19.ffn_down_exps.weight": "Vulkan0",
+            "blk.22.ffn_up_exps.weight": "Vulkan0",
+            "blk.22.ffn_down_exps.weight": "Vulkan0",
+            "blk.24.ffn_up_exps.weight": "Vulkan0",
+            "blk.24.ffn_down_exps.weight": "Vulkan0",
+            "blk.27.ffn_up_exps.weight": "Vulkan0",
+            "blk.27.ffn_down_exps.weight": "Vulkan0",
+            "blk.29.ffn_up_exps.weight": "Vulkan0",
+            "blk.29.ffn_down_exps.weight": "Vulkan0",
+            "blk.32.ffn_up_exps.weight": "Vulkan0",
+            "blk.32.ffn_down_exps.weight": "Vulkan0",
+            "blk.34.ffn_up_exps.weight": "Vulkan0",
+            "blk.34.ffn_down_exps.weight": "Vulkan0",
+            "blk.37.ffn_up_exps.weight": "Vulkan0",
+            "blk.37.ffn_down_exps.weight": "Vulkan0"
+          },
+          "evidence": "llama.cpp layer placement and scheduler logs, no per-kernel timing or exact parity proof"
+        },
+        "visibleSHA256": "44fd6ebbbfad079cabdd9b4e50dea9fa2cece8db19e28c6efd236944e4b5853a"
+      },
+      {
+        "index": 2,
+        "phase": "warm-server",
+        "promptTokens": 28,
+        "generatedTokens": 12,
+        "finishReason": "length",
+        "wallMs": 4234.202400000009,
+        "firstGeneratedChunkMs": 2004.1773000000103,
+        "firstVisibleTextMs": 2004.1773000000103,
+        "chunks": 10,
+        "maxChunkGapMs": 262.44469999999274,
+        "prefillMs": 1492.769,
+        "serverDecodeMs": 2737.047,
+        "serverPrefillTPS": 18.75708833717742,
+        "serverDecodeTPS": 4.018929890498774,
+        "totalGeneratedTPS": 2.8340638605277757,
+        "text": "Clouds form when water vapor in the air turns",
+        "startupInclusiveFirstChunkMs": null,
+        "placement": {
+          "trunkLayerCounts": {
+            "CPU": 40
+          },
+          "gpuOrder": [],
+          "mixedGraphScheduled": false,
+          "referenceTensors": {
+            "blk.4.ffn_up_exps.weight": "Vulkan0",
+            "blk.4.ffn_down_exps.weight": "Vulkan0",
+            "blk.7.ffn_up_exps.weight": "Vulkan0",
+            "blk.7.ffn_down_exps.weight": "Vulkan0",
+            "blk.9.ffn_up_exps.weight": "Vulkan0",
+            "blk.9.ffn_down_exps.weight": "Vulkan0",
+            "blk.12.ffn_up_exps.weight": "Vulkan0",
+            "blk.12.ffn_down_exps.weight": "Vulkan0",
+            "blk.14.ffn_up_exps.weight": "Vulkan0",
+            "blk.14.ffn_down_exps.weight": "Vulkan0",
+            "blk.17.ffn_up_exps.weight": "Vulkan0",
+            "blk.17.ffn_down_exps.weight": "Vulkan0",
+            "blk.19.ffn_up_exps.weight": "Vulkan0",
+            "blk.19.ffn_down_exps.weight": "Vulkan0",
+            "blk.22.ffn_up_exps.weight": "Vulkan0",
+            "blk.22.ffn_down_exps.weight": "Vulkan0",
+            "blk.24.ffn_up_exps.weight": "Vulkan0",
+            "blk.24.ffn_down_exps.weight": "Vulkan0",
+            "blk.27.ffn_up_exps.weight": "Vulkan0",
+            "blk.27.ffn_down_exps.weight": "Vulkan0",
+            "blk.29.ffn_up_exps.weight": "Vulkan0",
+            "blk.29.ffn_down_exps.weight": "Vulkan0",
+            "blk.32.ffn_up_exps.weight": "Vulkan0",
+            "blk.32.ffn_down_exps.weight": "Vulkan0",
+            "blk.34.ffn_up_exps.weight": "Vulkan0",
+            "blk.34.ffn_down_exps.weight": "Vulkan0",
+            "blk.37.ffn_up_exps.weight": "Vulkan0",
+            "blk.37.ffn_down_exps.weight": "Vulkan0"
+          },
+          "evidence": "llama.cpp layer placement and scheduler logs, no per-kernel timing or exact parity proof"
+        },
+        "visibleSHA256": "44fd6ebbbfad079cabdd9b4e50dea9fa2cece8db19e28c6efd236944e4b5853a"
+      }
+    ]
+  },
+  "pooledLocal": {
+    "n": 2,
+    "generatedTPS": 2.286079448804906,
+    "p50FirstVisibleMs": 2004.1773000000103,
+    "p50WallMs": 4234.202400000009
+  },
+  "distributed": {
+    "kind": "nano-gguf-text",
+    "model": "NemoChonk-Nano-95B-A7B-Preview-UD-IQ2_XXS.gguf",
+    "bytes": 26760020512,
+    "requestedMode": "cpu",
+    "mode": "cpu",
+    "devices": [],
+    "precision": "GGUF artifact, separate from native MXFP4",
+    "ctx": 1024,
+    "maxNewTokens": 12,
+    "layers": 0,
+    "cpuMoe": 0,
+    "threads": 4,
+    "loadMs": 14375.25710000001,
+    "prompt": "clouds-v1",
+    "targetPromptTokens": null,
+    "promptLengthMatched": null,
+    "reasoningEffort": "low",
+    "reasoningBudget": 0,
+    "cachedPrompt": false,
+    "mtp": false,
+    "engine": "version: 1.2.0-dev (build 13735, commit fd36a77cf)",
+    "batchSize": 128,
+    "microBatchSize": 64,
+    "loadMode": "mmap",
+    "repack": false,
+    "runs": [
+      {
+        "index": 1,
+        "phase": "cold-server",
+        "promptTokens": 28,
+        "generatedTokens": 12,
+        "finishReason": "length",
+        "wallMs": 8404.9519,
+        "firstGeneratedChunkMs": 4810.258000000002,
+        "firstVisibleTextMs": 4810.258000000002,
+        "chunks": 10,
+        "maxChunkGapMs": 496.4707999999955,
+        "prefillMs": 3741.571,
+        "serverDecodeMs": 4659.062,
+        "serverPrefillTPS": 7.483487551084825,
+        "serverDecodeTPS": 2.3609902594127314,
+        "totalGeneratedTPS": 1.4277297648782499,
+        "text": "Clouds form when water vapor in the air turns",
+        "startupInclusiveFirstChunkMs": 19185.51510000001,
+        "placement": {
+          "trunkLayerCounts": {
+            "CPU": 40
+          },
+          "gpuOrder": [],
+          "mixedGraphScheduled": false,
+          "evidence": "llama.cpp layer placement and scheduler logs, no per-kernel timing or exact parity proof"
+        },
+        "profileName": "loopback",
+        "network": {
+          "profile": {
+            "rttMs": 0,
+            "upMbps": null,
+            "downMbps": null
+          },
+          "workers": [
+            {
+              "device": "CPU",
+              "blocks": [
+                3,
+                5,
+                8,
+                10,
+                13,
+                15,
+                18,
+                20,
+                23,
+                25,
+                28,
+                30,
+                33,
+                36
+              ],
+              "calls": 182,
+              "rows": 546,
+              "serviceMs": 2405.4406999999483
+            },
+            {
+              "device": "Vulkan0",
+              "blocks": [
+                4,
+                7,
+                9,
+                12,
+                14,
+                17,
+                19,
+                22,
+                24,
+                27,
+                29,
+                32,
+                34,
+                37
+              ],
+              "calls": 182,
+              "rows": 546,
+              "serviceMs": 2147.4901999999274
+            }
+          ],
+          "calls": 364,
+          "siteRows": 1092,
+          "upBytes": 3447808,
+          "downBytes": 3360448,
+          "propagationMs": 0,
+          "serializationMs": 0,
+          "shapedMs": 0,
+          "serviceMs": 4552.930899999876,
+          "prefillCalls": 56,
+          "decodeCalls": 308,
+          "groupRows": [
+            24,
+            4,
+            1,
+            1,
+            1,
+            1,
+            1,
+            1,
+            1,
+            1,
+            1,
+            1,
+            1
+          ]
+        },
+        "visibleSHA256": "44fd6ebbbfad079cabdd9b4e50dea9fa2cece8db19e28c6efd236944e4b5853a"
+      },
+      {
+        "index": 2,
+        "phase": "warm-server",
+        "promptTokens": 28,
+        "generatedTokens": 12,
+        "finishReason": "length",
+        "wallMs": 4800.003800000006,
+        "firstGeneratedChunkMs": 2238.9575999999943,
+        "firstVisibleTextMs": 2238.9575999999943,
+        "chunks": 10,
+        "maxChunkGapMs": 304.9728000000032,
+        "prefillMs": 1650.902,
+        "serverDecodeMs": 3143.917,
+        "serverPrefillTPS": 16.960425270549067,
+        "serverDecodeTPS": 3.4988201024390913,
+        "totalGeneratedTPS": 2.499998020834897,
+        "text": "Clouds form when water vapor in the air turns",
+        "startupInclusiveFirstChunkMs": null,
+        "placement": {
+          "trunkLayerCounts": {
+            "CPU": 40
+          },
+          "gpuOrder": [],
+          "mixedGraphScheduled": false,
+          "evidence": "llama.cpp layer placement and scheduler logs, no per-kernel timing or exact parity proof"
+        },
+        "profileName": "loopback",
+        "network": {
+          "profile": {
+            "rttMs": 0,
+            "upMbps": null,
+            "downMbps": null
+          },
+          "workers": [
+            {
+              "device": "CPU",
+              "blocks": [
+                3,
+                5,
+                8,
+                10,
+                13,
+                15,
+                18,
+                20,
+                23,
+                25,
+                28,
+                30,
+                33,
+                36
+              ],
+              "calls": 182,
+              "rows": 546,
+              "serviceMs": 869.456800000029
+            },
+            {
+              "device": "Vulkan0",
+              "blocks": [
+                4,
+                7,
+                9,
+                12,
+                14,
+                17,
+                19,
+                22,
+                24,
+                27,
+                29,
+                32,
+                34,
+                37
+              ],
+              "calls": 182,
+              "rows": 546,
+              "serviceMs": 193.8602000000974
+            }
+          ],
+          "calls": 364,
+          "siteRows": 1092,
+          "upBytes": 3447808,
+          "downBytes": 3360448,
+          "propagationMs": 0,
+          "serializationMs": 0,
+          "shapedMs": 0,
+          "serviceMs": 1063.3170000001264,
+          "prefillCalls": 56,
+          "decodeCalls": 308,
+          "groupRows": [
+            24,
+            4,
+            1,
+            1,
+            1,
+            1,
+            1,
+            1,
+            1,
+            1,
+            1,
+            1,
+            1
+          ]
+        },
+        "visibleSHA256": "44fd6ebbbfad079cabdd9b4e50dea9fa2cece8db19e28c6efd236944e4b5853a"
+      },
+      {
+        "index": 3,
+        "phase": "warm-server",
+        "promptTokens": 28,
+        "generatedTokens": 12,
+        "finishReason": "length",
+        "wallMs": 9675.397799999992,
+        "firstGeneratedChunkMs": 3805.041799999992,
+        "firstVisibleTextMs": 3805.041799999992,
+        "chunks": 10,
+        "maxChunkGapMs": 668.2271000000037,
+        "prefillMs": 2495.053,
+        "serverDecodeMs": 7174.768,
+        "serverPrefillTPS": 11.222206502226607,
+        "serverDecodeTPS": 1.5331506189468425,
+        "totalGeneratedTPS": 1.2402590826808186,
+        "text": "Clouds form when water vapor in the air turns",
+        "startupInclusiveFirstChunkMs": null,
+        "placement": {
+          "trunkLayerCounts": {
+            "CPU": 40
+          },
+          "gpuOrder": [],
+          "mixedGraphScheduled": false,
+          "evidence": "llama.cpp layer placement and scheduler logs, no per-kernel timing or exact parity proof"
+        },
+        "profileName": "fiber",
+        "network": {
+          "profile": {
+            "rttMs": 12,
+            "upMbps": 1000,
+            "downMbps": 1000
+          },
+          "workers": [
+            {
+              "device": "CPU",
+              "blocks": [
+                3,
+                5,
+                8,
+                10,
+                13,
+                15,
+                18,
+                20,
+                23,
+                25,
+                28,
+                30,
+                33,
+                36
+              ],
+              "calls": 182,
+              "rows": 546,
+              "serviceMs": 1005.4731000000902
+            },
+            {
+              "device": "Vulkan0",
+              "blocks": [
+                4,
+                7,
+                9,
+                12,
+                14,
+                17,
+                19,
+                22,
+                24,
+                27,
+                29,
+                32,
+                34,
+                37
+              ],
+              "calls": 182,
+              "rows": 546,
+              "serviceMs": 204.89969999996538
+            }
+          ],
+          "calls": 364,
+          "siteRows": 1092,
+          "upBytes": 3447808,
+          "downBytes": 3360448,
+          "propagationMs": 4368,
+          "serializationMs": 54.466047999999034,
+          "shapedMs": 4488.98449999986,
+          "serviceMs": 1210.3728000000556,
+          "prefillCalls": 56,
+          "decodeCalls": 308,
+          "groupRows": [
+            24,
+            4,
+            1,
+            1,
+            1,
+            1,
+            1,
+            1,
+            1,
+            1,
+            1,
+            1,
+            1
+          ]
+        },
+        "visibleSHA256": "44fd6ebbbfad079cabdd9b4e50dea9fa2cece8db19e28c6efd236944e4b5853a"
+      },
+      {
+        "index": 4,
+        "phase": "warm-server",
+        "promptTokens": 28,
+        "generatedTokens": 12,
+        "finishReason": "length",
+        "wallMs": 17314.386899999998,
+        "firstGeneratedChunkMs": 6768.372799999997,
+        "firstVisibleTextMs": 6768.372799999997,
+        "chunks": 10,
+        "maxChunkGapMs": 1190.5023000000074,
+        "prefillMs": 4430.282,
+        "serverDecodeMs": 12878.317,
+        "serverPrefillTPS": 6.320139440333595,
+        "serverDecodeTPS": 0.8541488767515196,
+        "totalGeneratedTPS": 0.6930652566161613,
+        "text": "Clouds form when water vapor in the air turns",
+        "startupInclusiveFirstChunkMs": null,
+        "placement": {
+          "trunkLayerCounts": {
+            "CPU": 40
+          },
+          "gpuOrder": [],
+          "mixedGraphScheduled": false,
+          "evidence": "llama.cpp layer placement and scheduler logs, no per-kernel timing or exact parity proof"
+        },
+        "profileName": "cable",
+        "network": {
+          "profile": {
+            "rttMs": 30,
+            "upMbps": 25,
+            "downMbps": 300
+          },
+          "workers": [
+            {
+              "device": "CPU",
+              "blocks": [
+                3,
+                5,
+                8,
+                10,
+                13,
+                15,
+                18,
+                20,
+                23,
+                25,
+                28,
+                30,
+                33,
+                36
+              ],
+              "calls": 182,
+              "rows": 546,
+              "serviceMs": 876.5536999999895
+            },
+            {
+              "device": "Vulkan0",
+              "blocks": [
+                4,
+                7,
+                9,
+                12,
+                14,
+                17,
+                19,
+                22,
+                24,
+                27,
+                29,
+                32,
+                34,
+                37
+              ],
+              "calls": 182,
+              "rows": 546,
+              "serviceMs": 185.0195999998541
+            }
+          ],
+          "calls": 364,
+          "siteRows": 1092,
+          "upBytes": 3447808,
+          "downBytes": 3360448,
+          "propagationMs": 10920,
+          "serializationMs": 1192.9105066666557,
+          "shapedMs": 12176.224600000089,
+          "serviceMs": 1061.5732999998436,
+          "prefillCalls": 56,
+          "decodeCalls": 308,
+          "groupRows": [
+            24,
+            4,
+            1,
+            1,
+            1,
+            1,
+            1,
+            1,
+            1,
+            1,
+            1,
+            1,
+            1
+          ]
+        },
+        "visibleSHA256": "44fd6ebbbfad079cabdd9b4e50dea9fa2cece8db19e28c6efd236944e4b5853a"
+      }
+    ]
+  },
+  "groups": {
+    "loopback": {
+      "n": 1,
+      "generatedTPS": 2.499998020834897,
+      "p50FirstVisibleMs": 2238.9575999999943,
+      "p50WallMs": 4800.003800000006,
+      "meanCalls": 364,
+      "meanUpBytes": 3447808,
+      "meanDownBytes": 3360448,
+      "meanPropagationMs": 0,
+      "meanSerializationMs": 0,
+      "meanShapedMs": 0,
+      "meanWorkerRoundTripMs": 1063.3170000001264,
+      "comparison": {
+        "promptTokens": 28,
+        "generatedTokens": 12,
+        "finishReason": "length",
+        "sameVisibleText": true,
+        "control": {
+          "mode": "cpu",
+          "layers": 0,
+          "n": 2,
+          "meanFirstVisibleMs": 2361.0860500000053,
+          "meanWallMs": 5249.1614000000045,
+          "generatedTPS": 2.286079448804906,
+          "decodeTPS": 3.167842824310428
+        },
+        "trial": {
+          "mode": "cpu",
+          "layers": 0,
+          "n": 1,
+          "meanFirstVisibleMs": 2238.9575999999943,
+          "meanWallMs": 4800.003800000006,
+          "generatedTPS": 2.499998020834897,
+          "decodeTPS": 3.4988201024390913
+        },
+        "warmThroughputRatio": 1.0935744259202458
+      }
+    },
+    "fiber": {
+      "n": 1,
+      "generatedTPS": 1.2402590826808186,
+      "p50FirstVisibleMs": 3805.041799999992,
+      "p50WallMs": 9675.397799999992,
+      "meanCalls": 364,
+      "meanUpBytes": 3447808,
+      "meanDownBytes": 3360448,
+      "meanPropagationMs": 4368,
+      "meanSerializationMs": 54.466047999999034,
+      "meanShapedMs": 4488.98449999986,
+      "meanWorkerRoundTripMs": 1210.3728000000556,
+      "comparison": {
+        "promptTokens": 28,
+        "generatedTokens": 12,
+        "finishReason": "length",
+        "sameVisibleText": true,
+        "control": {
+          "mode": "cpu",
+          "layers": 0,
+          "n": 2,
+          "meanFirstVisibleMs": 2361.0860500000053,
+          "meanWallMs": 5249.1614000000045,
+          "generatedTPS": 2.286079448804906,
+          "decodeTPS": 3.167842824310428
+        },
+        "trial": {
+          "mode": "cpu",
+          "layers": 0,
+          "n": 1,
+          "meanFirstVisibleMs": 3805.041799999992,
+          "meanWallMs": 9675.397799999992,
+          "generatedTPS": 1.2402590826808186,
+          "decodeTPS": 1.5331506189468422
+        },
+        "warmThroughputRatio": 0.5425266752339639
+      }
+    },
+    "cable": {
+      "n": 1,
+      "generatedTPS": 0.6930652566161613,
+      "p50FirstVisibleMs": 6768.372799999997,
+      "p50WallMs": 17314.386899999998,
+      "meanCalls": 364,
+      "meanUpBytes": 3447808,
+      "meanDownBytes": 3360448,
+      "meanPropagationMs": 10920,
+      "meanSerializationMs": 1192.9105066666557,
+      "meanShapedMs": 12176.224600000089,
+      "meanWorkerRoundTripMs": 1061.5732999998436,
+      "comparison": {
+        "promptTokens": 28,
+        "generatedTokens": 12,
+        "finishReason": "length",
+        "sameVisibleText": true,
+        "control": {
+          "mode": "cpu",
+          "layers": 0,
+          "n": 2,
+          "meanFirstVisibleMs": 2361.0860500000053,
+          "meanWallMs": 5249.1614000000045,
+          "generatedTPS": 2.286079448804906,
+          "decodeTPS": 3.167842824310428
+        },
+        "trial": {
+          "mode": "cpu",
+          "layers": 0,
+          "n": 1,
+          "meanFirstVisibleMs": 6768.372799999997,
+          "meanWallMs": 17314.386899999998,
+          "generatedTPS": 0.6930652566161613,
+          "decodeTPS": 0.8541488767515197
+        },
+        "warmThroughputRatio": 0.30316761605922093
+      }
+    }
+  }
+}

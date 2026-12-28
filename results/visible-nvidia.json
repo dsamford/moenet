@@ -1,0 +1,153 @@
+{
+  "kind": "nano-gguf-text",
+  "model": "NemoChonk-Nano-95B-A7B-Preview-UD-IQ2_XXS.gguf",
+  "bytes": 26760020512,
+  "mode": "nvidia",
+  "devices": [
+    {
+      "id": "Vulkan0",
+      "name": "NVIDIA GeForce RTX 5090",
+      "totalMiB": 32187,
+      "freeMiB": 25205,
+      "vendor": "nvidia"
+    }
+  ],
+  "precision": "GGUF artifact, separate from native MXFP4",
+  "ctx": 1024,
+  "maxNewTokens": 128,
+  "layers": 4,
+  "cpuMoe": 0,
+  "threads": 8,
+  "loadMs": 4331.7053,
+  "prompt": "clouds-v1",
+  "reasoningEffort": "low",
+  "reasoningBudget": 0,
+  "cachedPrompt": false,
+  "mtp": false,
+  "engine": "version: 1.2.0-dev (build 13735, commit fd36a77cf)",
+  "batchSize": 128,
+  "microBatchSize": 64,
+  "loadMode": "mmap",
+  "repack": false,
+  "warm": {
+    "n": 2,
+    "generatedTokens": 84,
+    "totalGeneratedTPS": 2.5413354872886154,
+    "firstGeneratedChunkMs": {
+      "n": 2,
+      "p50": 2160.604800000001,
+      "p95": 2505.914700000001,
+      "p99": 2505.914700000001
+    },
+    "firstVisibleTextMs": {
+      "n": 2,
+      "p50": 2160.604800000001,
+      "p95": 2505.914700000001,
+      "p99": 2505.914700000001
+    },
+    "maxChunkGapMs": {
+      "n": 2,
+      "p50": 429.6877999999997,
+      "p95": 676.8077000000048,
+      "p99": 676.8077000000048
+    },
+    "wallMs": {
+      "n": 2,
+      "p50": 14932.4928,
+      "p95": 18120.994399999996,
+      "p99": 18120.994399999996
+    }
+  },
+  "runs": [
+    {
+      "index": 1,
+      "phase": "cold-server",
+      "promptTokens": 28,
+      "generatedTokens": 42,
+      "finishReason": "stop",
+      "wallMs": 30891.547199999997,
+      "firstGeneratedChunkMs": 15722.579999999998,
+      "firstVisibleTextMs": 15722.579999999998,
+      "chunks": 39,
+      "maxChunkGapMs": 495.1977999999981,
+      "prefillMs": 11396.529,
+      "serverDecodeMs": 19484.937,
+      "serverPrefillTPS": 2.4568884087426968,
+      "serverDecodeTPS": 2.1041895080286888,
+      "totalGeneratedTPS": 1.3595952228640722,
+      "text": "Clouds form when water vapor in the air turns into tiny drops of water or ice. This happens when warm air rises and cools down. The tiny drops gather together and make a cloud.",
+      "startupInclusiveFirstChunkMs": 20054.285299999996,
+      "placement": {
+        "trunkLayerCounts": {
+          "CPU": 37,
+          "Vulkan0": 3
+        },
+        "gpuOrder": [
+          "Vulkan0"
+        ],
+        "mixedGraphScheduled": false,
+        "evidence": "llama.cpp layer placement and scheduler logs, no per-kernel timing or exact parity proof"
+      }
+    },
+    {
+      "index": 2,
+      "phase": "warm-server",
+      "promptTokens": 28,
+      "generatedTokens": 42,
+      "finishReason": "stop",
+      "wallMs": 14932.4928,
+      "firstGeneratedChunkMs": 2160.604800000001,
+      "firstVisibleTextMs": 2160.604800000001,
+      "chunks": 39,
+      "maxChunkGapMs": 429.6877999999997,
+      "prefillMs": 1471.762,
+      "serverDecodeMs": 13455.184,
+      "serverPrefillTPS": 19.024815153537055,
+      "serverDecodeTPS": 3.047152681078163,
+      "totalGeneratedTPS": 2.8126583124821596,
+      "text": "Clouds form when water vapor in the air turns into tiny drops of water or ice. This happens when warm air rises and cools down. The tiny drops gather together and make a cloud.",
+      "startupInclusiveFirstChunkMs": null,
+      "placement": {
+        "trunkLayerCounts": {
+          "CPU": 37,
+          "Vulkan0": 3
+        },
+        "gpuOrder": [
+          "Vulkan0"
+        ],
+        "mixedGraphScheduled": false,
+        "evidence": "llama.cpp layer placement and scheduler logs, no per-kernel timing or exact parity proof"
+      }
+    },
+    {
+      "index": 3,
+      "phase": "warm-server",
+      "promptTokens": 28,
+      "generatedTokens": 42,
+      "finishReason": "stop",
+      "wallMs": 18120.994399999996,
+      "firstGeneratedChunkMs": 2505.914700000001,
+      "firstVisibleTextMs": 2505.914700000001,
+      "chunks": 39,
+      "maxChunkGapMs": 676.8077000000048,
+      "prefillMs": 1578.919,
+      "serverDecodeMs": 16534.695,
+      "serverPrefillTPS": 17.733651947946665,
+      "serverDecodeTPS": 2.4796344897804286,
+      "totalGeneratedTPS": 2.3177535996589684,
+      "text": "Clouds form when water vapor in the air turns into tiny drops of water or ice. This happens when warm air rises and cools down. The tiny drops gather together and make a cloud.",
+      "startupInclusiveFirstChunkMs": null,
+      "placement": {
+        "trunkLayerCounts": {
+          "CPU": 37,
+          "Vulkan0": 3
+        },
+        "gpuOrder": [
+          "Vulkan0"
+        ],
+        "mixedGraphScheduled": false,
+        "evidence": "llama.cpp layer placement and scheduler logs, no per-kernel timing or exact parity proof"
+      }
+    }
+  ]
+}

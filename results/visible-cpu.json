@@ -1,0 +1,136 @@
+{
+  "kind": "nano-gguf-text",
+  "model": "NemoChonk-Nano-95B-A7B-Preview-UD-IQ2_XXS.gguf",
+  "bytes": 26760020512,
+  "mode": "cpu",
+  "devices": [],
+  "precision": "GGUF artifact, separate from native MXFP4",
+  "ctx": 1024,
+  "maxNewTokens": 128,
+  "layers": 0,
+  "cpuMoe": 0,
+  "threads": 8,
+  "loadMs": 5193.0146,
+  "prompt": "clouds-v1",
+  "reasoningEffort": "low",
+  "reasoningBudget": 0,
+  "cachedPrompt": false,
+  "mtp": false,
+  "engine": "version: 1.2.0-dev (build 13735, commit fd36a77cf)",
+  "batchSize": 128,
+  "microBatchSize": 64,
+  "loadMode": "mmap",
+  "repack": false,
+  "warm": {
+    "n": 2,
+    "generatedTokens": 84,
+    "totalGeneratedTPS": 4.270196869597979,
+    "firstGeneratedChunkMs": {
+      "n": 2,
+      "p50": 1675.1178,
+      "p95": 1921.9091000000008,
+      "p99": 1921.9091000000008
+    },
+    "firstVisibleTextMs": {
+      "n": 2,
+      "p50": 1675.1178,
+      "p95": 1921.9091000000008,
+      "p99": 1921.9091000000008
+    },
+    "maxChunkGapMs": {
+      "n": 2,
+      "p50": 279.4892,
+      "p95": 305.1833000000006,
+      "p99": 305.1833000000006
+    },
+    "wallMs": {
+      "n": 2,
+      "p50": 9768.661099999998,
+      "p95": 9902.5631,
+      "p99": 9902.5631
+    }
+  },
+  "runs": [
+    {
+      "index": 1,
+      "phase": "cold-server",
+      "promptTokens": 28,
+      "generatedTokens": 42,
+      "finishReason": "stop",
+      "wallMs": 12489.1145,
+      "firstGeneratedChunkMs": 2991.8064999999997,
+      "firstVisibleTextMs": 2991.8064999999997,
+      "chunks": 39,
+      "maxChunkGapMs": 454.9446000000007,
+      "prefillMs": 2474.037,
+      "serverDecodeMs": 10006.393,
+      "serverPrefillTPS": 11.31753486305985,
+      "serverDecodeTPS": 4.097380544617826,
+      "totalGeneratedTPS": 3.362928572718266,
+      "text": "Clouds form when water vapor in the air turns into tiny drops of water or ice. This happens when warm air rises and cools down. The tiny drops gather together and make a cloud.",
+      "startupInclusiveFirstChunkMs": 8184.8211,
+      "placement": {
+        "trunkLayerCounts": {
+          "CPU": 40
+        },
+        "gpuOrder": [],
+        "mixedGraphScheduled": false,
+        "evidence": "llama.cpp layer placement and scheduler logs, no per-kernel timing or exact parity proof"
+      }
+    },
+    {
+      "index": 2,
+      "phase": "warm-server",
+      "promptTokens": 28,
+      "generatedTokens": 42,
+      "finishReason": "stop",
+      "wallMs": 9768.661099999998,
+      "firstGeneratedChunkMs": 1675.1178,
+      "firstVisibleTextMs": 1675.1178,
+      "chunks": 39,
+      "maxChunkGapMs": 305.1833000000006,
+      "prefillMs": 1249.722,
+      "serverDecodeMs": 8510.003,
+      "serverPrefillTPS": 22.404982868189887,
+      "serverDecodeTPS": 4.817859641177565,
+      "totalGeneratedTPS": 4.299463311302714,
+      "text": "Clouds form when water vapor in the air turns into tiny drops of water or ice. This happens when warm air rises and cools down. The tiny drops gather together and make a cloud.",
+      "startupInclusiveFirstChunkMs": null,
+      "placement": {
+        "trunkLayerCounts": {
+          "CPU": 40
+        },
+        "gpuOrder": [],
+        "mixedGraphScheduled": false,
+        "evidence": "llama.cpp layer placement and scheduler logs, no per-kernel timing or exact parity proof"
+      }
+    },
+    {
+      "index": 3,
+      "phase": "warm-server",
+      "promptTokens": 28,
+      "generatedTokens": 42,
+      "finishReason": "stop",
+      "wallMs": 9902.5631,
+      "firstGeneratedChunkMs": 1921.9091000000008,
+      "firstVisibleTextMs": 1921.9091000000008,
+      "chunks": 39,
+      "maxChunkGapMs": 279.4892,
+      "prefillMs": 1463.55,
+      "serverDecodeMs": 8430.624,
+      "serverPrefillTPS": 19.131563663694443,
+      "serverDecodeTPS": 4.863222461350429,
+      "totalGeneratedTPS": 4.24132616736368,
+      "text": "Clouds form when water vapor in the air turns into tiny drops of water or ice. This happens when warm air rises and cools down. The tiny drops gather together and make a cloud.",
+      "startupInclusiveFirstChunkMs": null,
+      "placement": {
+        "trunkLayerCounts": {
+          "CPU": 40
+        },
+        "gpuOrder": [],
+        "mixedGraphScheduled": false,
+        "evidence": "llama.cpp layer placement and scheduler logs, no per-kernel timing or exact parity proof"
+      }
+    }
+  ]
+}

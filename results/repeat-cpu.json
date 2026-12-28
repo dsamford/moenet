@@ -1,0 +1,139 @@
+{
+  "kind": "nano-gguf-text",
+  "model": "NemoChonk-Nano-95B-A7B-Preview-UD-IQ2_XXS.gguf",
+  "bytes": 26760020512,
+  "requestedMode": "cpu",
+  "mode": "cpu",
+  "devices": [],
+  "precision": "GGUF artifact, separate from native MXFP4",
+  "ctx": 1024,
+  "maxNewTokens": 128,
+  "layers": 0,
+  "cpuMoe": 0,
+  "threads": 8,
+  "loadMs": 5015.9151,
+  "prompt": "clouds-lesson-sized-v1",
+  "targetPromptTokens": 512,
+  "promptLengthMatched": true,
+  "reasoningEffort": "low",
+  "reasoningBudget": 0,
+  "cachedPrompt": false,
+  "mtp": false,
+  "engine": "version: 1.2.0-dev (build 13735, commit fd36a77cf)",
+  "batchSize": 128,
+  "microBatchSize": 64,
+  "loadMode": "mmap",
+  "repack": false,
+  "warm": {
+    "n": 2,
+    "generatedTokens": 256,
+    "totalGeneratedTPS": 3.697590215459881,
+    "firstGeneratedChunkMs": {
+      "n": 2,
+      "p50": 12258.687399999995,
+      "p95": 14700.926800000001,
+      "p99": 14700.926800000001
+    },
+    "firstVisibleTextMs": {
+      "n": 2,
+      "p50": 12258.687399999995,
+      "p95": 14700.926800000001,
+      "p99": 14700.926800000001
+    },
+    "maxChunkGapMs": {
+      "n": 2,
+      "p50": 273.9551000000065,
+      "p95": 338.67499999999563,
+      "p99": 338.67499999999563
+    },
+    "wallMs": {
+      "n": 2,
+      "p50": 33313.246600000006,
+      "p95": 35921.034400000004,
+      "p99": 35921.034400000004
+    }
+  },
+  "runs": [
+    {
+      "index": 1,
+      "phase": "cold-server",
+      "promptTokens": 512,
+      "generatedTokens": 128,
+      "finishReason": "length",
+      "wallMs": 35640.77710000001,
+      "firstGeneratedChunkMs": 16052.274699999998,
+      "firstVisibleTextMs": 16052.274699999998,
+      "chunks": 126,
+      "maxChunkGapMs": 234.87450000000172,
+      "prefillMs": 15749.755,
+      "serverDecodeMs": 19879.214,
+      "serverPrefillTPS": 32.508442194815096,
+      "serverDecodeTPS": 6.3885825666950415,
+      "totalGeneratedTPS": 3.5913919508786463,
+      "text": "Clouds form when water changes into tiny droplets. This lesson explains how clouds and rain happen.\n\n**Step 1: Evaporation**\nThe sun heats water in oceans, lakes, and rivers. Water turns into vapor. Vapor is water in the air. This is called evaporation.\n\n**Step 2: Rising air**\nAir rises over a hill. The air moves upward. Rising air can carry water vapor.\n\n**Step 3: Cooling**\nAs air rises, it cools. Cool air cannot hold as much water vapor. The vapor changes into tiny water droplets. These droplets form near the ridge.\n\n",
+      "startupInclusiveFirstChunkMs": 21068.1898,
+      "placement": {
+        "trunkLayerCounts": {
+          "CPU": 40
+        },
+        "gpuOrder": [],
+        "mixedGraphScheduled": false,
+        "evidence": "llama.cpp layer placement and scheduler logs, no per-kernel timing or exact parity proof"
+      }
+    },
+    {
+      "index": 2,
+      "phase": "warm-server",
+      "promptTokens": 512,
+      "generatedTokens": 128,
+      "finishReason": "length",
+      "wallMs": 33313.246600000006,
+      "firstGeneratedChunkMs": 12258.687399999995,
+      "firstVisibleTextMs": 12258.687399999995,
+      "chunks": 126,
+      "maxChunkGapMs": 338.67499999999563,
+      "prefillMs": 11914.077,
+      "serverDecodeMs": 21391.531,
+      "serverPrefillTPS": 42.97437392758164,
+      "serverDecodeTPS": 5.936928965018914,
+      "totalGeneratedTPS": 3.8423153869367983,
+      "text": "Clouds form when water changes into tiny droplets. This lesson explains how clouds and rain happen.\n\n**Step 1: Evaporation**\nThe sun heats water in oceans, lakes, and rivers. Water turns into vapor. Vapor is water in the air. This is called evaporation.\n\n**Step 2: Rising air**\nAir rises over a hill. The air moves upward. Rising air can carry water vapor.\n\n**Step 3: Cooling**\nAs air rises, it cools. Cool air cannot hold as much water vapor. The vapor changes into tiny water droplets. These droplets form near the ridge.\n\n",
+      "startupInclusiveFirstChunkMs": null,
+      "placement": {
+        "trunkLayerCounts": {
+          "CPU": 40
+        },
+        "gpuOrder": [],
+        "mixedGraphScheduled": false,
+        "evidence": "llama.cpp layer placement and scheduler logs, no per-kernel timing or exact parity proof"
+      }
+    },
+    {
+      "index": 3,
+      "phase": "warm-server",
+      "promptTokens": 512,
+      "generatedTokens": 128,
+      "finishReason": "length",
+      "wallMs": 35921.034400000004,
+      "firstGeneratedChunkMs": 14700.926800000001,
+      "firstVisibleTextMs": 14700.926800000001,
+      "chunks": 126,
+      "maxChunkGapMs": 273.9551000000065,
+      "prefillMs": 14378.527,
+      "serverDecodeMs": 21537.061,
+      "serverPrefillTPS": 35.60865448873866,
+      "serverDecodeTPS": 5.896812011629628,
+      "totalGeneratedTPS": 3.563371771944295,
+      "text": "Clouds form when water changes into tiny droplets. This lesson explains how clouds and rain happen.\n\n**Step 1: Evaporation**\nThe sun heats water in oceans, lakes, and rivers. Water turns into vapor. Vapor is water in the air. This is called evaporation.\n\n**Step 2: Rising air**\nAir rises over a hill. The air moves upward. Rising air can carry water vapor.\n\n**Step 3: Cooling**\nAs air rises, it cools. Cool air cannot hold as much water vapor. The vapor changes into tiny water droplets. These droplets form near the ridge.\n\n",
+      "startupInclusiveFirstChunkMs": null,
+      "placement": {
+        "trunkLayerCounts": {
+          "CPU": 40
+        },
+        "gpuOrder": [],
+        "mixedGraphScheduled": false,
+        "evidence": "llama.cpp layer placement and scheduler logs, no per-kernel timing or exact parity proof"
+      }
+    }
+  ]
+}

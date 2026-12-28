@@ -1,0 +1,117 @@
+{
+  "kind": "nano-gguf-text",
+  "model": "NemoChonk-Nano-95B-A7B-Preview-UD-IQ2_XXS.gguf",
+  "bytes": 26760020512,
+  "mode": "nvidia",
+  "devices": [
+    {
+      "id": "Vulkan0",
+      "name": "NVIDIA GeForce RTX 5090",
+      "totalMiB": 32187,
+      "freeMiB": 25114,
+      "vendor": "nvidia"
+    }
+  ],
+  "precision": "GGUF artifact, separate from native MXFP4",
+  "ctx": 1024,
+  "maxNewTokens": 32,
+  "layers": 4,
+  "cpuMoe": 0,
+  "threads": 8,
+  "loadMs": 19339.934699999998,
+  "prompt": "clouds-v1",
+  "reasoningEffort": "low",
+  "cachedPrompt": false,
+  "mtp": false,
+  "engine": "version: 1.2.0-dev (build 13735, commit fd36a77cf)",
+  "batchSize": 128,
+  "microBatchSize": 64,
+  "loadMode": "mmap",
+  "repack": false,
+  "warm": {
+    "n": 1,
+    "generatedTokens": 32,
+    "totalGeneratedTPS": 1.4395311317546067,
+    "firstGeneratedChunkMs": {
+      "n": 1,
+      "p50": 2727.904999999999,
+      "p95": 2727.904999999999,
+      "p99": 2727.904999999999
+    },
+    "firstVisibleTextMs": null,
+    "maxChunkGapMs": {
+      "n": 1,
+      "p50": 1145.2432000000044,
+      "p95": 1145.2432000000044,
+      "p99": 1145.2432000000044
+    },
+    "wallMs": {
+      "n": 1,
+      "p50": 22229.46020000001,
+      "p95": 22229.46020000001,
+      "p99": 22229.46020000001
+    }
+  },
+  "runs": [
+    {
+      "index": 1,
+      "phase": "cold-server",
+      "promptTokens": 28,
+      "generatedTokens": 32,
+      "finishReason": "length",
+      "wallMs": 36543.833199999994,
+      "firstGeneratedChunkMs": 23668.337199999998,
+      "firstVisibleTextMs": null,
+      "chunks": 31,
+      "maxChunkGapMs": 1066.6024000000034,
+      "prefillMs": 18729.936,
+      "serverDecodeMs": 17803.109,
+      "serverPrefillTPS": 1.4949330312714362,
+      "serverDecodeTPS": 1.7412688985951834,
+      "totalGeneratedTPS": 0.875660739388445,
+      "text": "",
+      "startupInclusiveFirstChunkMs": 43008.27189999999,
+      "placement": {
+        "trunkLayerCounts": {
+          "CPU": 37,
+          "Vulkan0": 3
+        },
+        "gpuOrder": [
+          "Vulkan0"
+        ],
+        "mixedGraphScheduled": false,
+        "evidence": "llama.cpp layer placement and scheduler logs, no per-kernel timing or exact parity proof"
+      }
+    },
+    {
+      "index": 2,
+      "phase": "warm-server",
+      "promptTokens": 28,
+      "generatedTokens": 32,
+      "finishReason": "length",
+      "wallMs": 22229.46020000001,
+      "firstGeneratedChunkMs": 2727.904999999999,
+      "firstVisibleTextMs": null,
+      "chunks": 31,
+      "maxChunkGapMs": 1145.2432000000044,
+      "prefillMs": 2263.056,
+      "serverDecodeMs": 19958.217,
+      "serverPrefillTPS": 12.372650080245473,
+      "serverDecodeTPS": 1.55324496171176,
+      "totalGeneratedTPS": 1.4395311317546067,
+      "text": "",
+      "startupInclusiveFirstChunkMs": null,
+      "placement": {
+        "trunkLayerCounts": {
+          "CPU": 37,
+          "Vulkan0": 3
+        },
+        "gpuOrder": [
+          "Vulkan0"
+        ],
+        "mixedGraphScheduled": false,
+        "evidence": "llama.cpp layer placement and scheduler logs, no per-kernel timing or exact parity proof"
+      }
+    }
+  ]
+}

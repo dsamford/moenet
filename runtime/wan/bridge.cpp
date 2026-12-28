@@ -1,0 +1,152 @@
+// Inference-side endpoint. Only the benchmark harness opens a local listener.
+// Failure terminates this private server process: never continue with stale values.
+#define WIN32_LEAN_AND_MEAN
+#define NOMINMAX
+#include <winsock2.h>
+#include <ws2tcpip.h>
+#include "ggml.h"
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <cmath>
+#include <cstring>
+#include <vector>
+#include <mutex>
+
+namespace {
+[[noreturn]] void fail(const char *msg) {
+    std::fprintf(stderr, "moenet: %s\n", msg);
+    std::fflush(stderr);
+    std::_Exit(74);
+}
+
+struct Link {
+    SOCKET sock;
+    uint32_t seq = 0;
+    std::mutex mutex;
+
+    void transfer(void *data, int length, bool writing) {
+        char *p = static_cast<char *>(data);
+        while (length > 0) {
+            int n = writing ? send(sock,p,length,0) : recv(sock,p,length,0);
+            if (n <= 0) fail("expert channel closed or timed out");
+            p += n;
+            length -= n;
+        }
+    }
+
+    Link() {
+        WSADATA wsa;
+        if (WSAStartup(MAKEWORD(2,2), &wsa)) fail("Winsock startup");
+        sock = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+        if (sock == INVALID_SOCKET) fail("socket");
+        // One low-priority check can page in four entire cold segments
+        // before the first reply. Keep the normal request timeout intact.
+        DWORD timeout = std::getenv("MOENET_LONG_CHECK") ? 600000 : 90000;
+        BOOL yes = TRUE;
+        if (setsockopt(sock,SOL_SOCKET,SO_RCVTIMEO,(const char *)&timeout,sizeof(timeout)) ||
+            setsockopt(sock,SOL_SOCKET,SO_SNDTIMEO,(const char *)&timeout,sizeof(timeout)) ||
+            setsockopt(sock,IPPROTO_TCP,TCP_NODELAY,(const char *)&yes,sizeof(yes))) fail("socket options");
+
+        auto port = std::getenv("MOENET_PORT");
+        auto key = std::getenv("MOENET_KEY");
+        if (!port || !key || std::strlen(key)!=32 || std::atoi(port)<1 || std::atoi(port)>65535) fail("bad configuration");
+        sockaddr_in address{};
+        address.sin_family = AF_INET;
+        address.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+        address.sin_port = htons((unsigned short)std::atoi(port));
+        if (connect(sock, (sockaddr *)&address, sizeof(address))) fail("coordinator unavailable");
+        transfer(key,32,true);
+    }
+};
+
+void forward(ggml_tensor *dst, int ith, int, void *tag) {
+    if (ith != 0) return;
+    static Link link;
+    std::lock_guard<std::mutex> lock(link.mutex);
+    const uint32_t layer = (uint32_t)reinterpret_cast<uintptr_t>(tag);
+    const auto rows = dst->ne[1];
+    if (rows<1 || rows>64 || !ggml_is_contiguous(dst)) fail("unsupported microbatch");
+    const uint32_t header[4] = {0x31454f4d, ++link.seq, layer, uint32_t(rows)};
+    const int bytes = int(sizeof(header) + rows*(768+10+10)*4);
+    std::vector<char> frame(bytes);
+    std::memcpy(frame.data(),header,sizeof(header));
+    size_t off=sizeof(header);
+    for (int i=0;i<3;i++) {
+        auto *s=dst->src[i];
+        size_t size=4*(i==0 ? 768 : 10)*rows;
+        if (s->type!=(i==1?GGML_TYPE_I32:GGML_TYPE_F32) || !ggml_is_contiguous(s) ||
+            ggml_nbytes(s)!=size || !s->data) fail("source tensor format");
+        std::memcpy(frame.data()+off,s->data,size);
+        off+=size;
+    }
+    link.transfer(frame.data(),bytes,true);
+    uint32_t reply[4];
+    link.transfer(reply,sizeof(reply),false);
+    if (std::memcmp(header,reply,sizeof(header))) fail("unmatched reply");
+    link.transfer(dst->data,int(rows*768*4),false);
+    for (int i=0;i<rows*768;i++) {
+        if (!std::isfinite(static_cast<float *>(dst->data)[i])) fail("invalid expert output");
+    }
+}
+} // namespace
+
+#include "segment-bridge.inc"
+
+bool moenet_enabled(int layer) {
+    // Nano's separate MTP block follows the 40 trunk blocks. It belongs to
+    // the local drafter even while all routed trunk blocks are offloaded.
+    if (layer==40) return false;
+    auto mask=std::getenv("MOENET_MASK");
+    if (!mask) return false;
+    if (std::strlen(mask)!=40 || layer<0 || layer>=40) fail("unsupported model");
+    return mask[layer]=='1';
+}
+
+bool moenet_verifying() {
+    return std::getenv("MOENET_VERIFY")!=nullptr;
+}
+
+bool moenet_omitted(int layer) {
+    if(moenet_worker()) return moenet_outside(layer);
+    if (!std::getenv("MOENET_THIN")) return false;
+    if (moenet_verifying()) fail("shadow audit requires a complete reference");
+    return moenet_enabled(layer);
+}
+
+// Diagnostic builds of the graph keep the unmodified llama.cpp branch alive.
+// Compare it to the worker on the exact same live inputs, then consume the
+// worker result. Only numeric aggregates are logged. Never time these runs.
+ggml_tensor *moenet_verify(ggml_context *ctx,int layer,ggml_tensor *remote,ggml_tensor *local) {
+    ggml_tensor *args[]={remote,local};
+    auto check=[](ggml_tensor *dst,int ith,int,void *tag) {
+        if(ith) return;
+        const float *a=static_cast<const float *>(dst->src[0]->data);
+        const float *b=static_cast<const float *>(dst->src[1]->data);
+        if (!ggml_is_contiguous(dst->src[1]) || dst->src[1]->type!=GGML_TYPE_F32 ||
+            ggml_nelements(dst->src[0])!=ggml_nelements(dst->src[1])) fail("verification tensor layout");
+        double worst=0;
+        int bad=0;
+        for(int64_t i=0;i<ggml_nelements(dst);i++) {
+            const double diff=std::fabs(double(a[i])-b[i]);
+            if (!std::isfinite(diff)) fail("non-finite verification comparison");
+            if(diff>worst) worst=diff;
+            if(diff>1e-4+1e-3*std::fabs(b[i])) ++bad;
+        }
+        std::memcpy(dst->data,a,ggml_nbytes(dst));
+        std::fprintf(stderr,"moenet_verify %u %d %d %.10g\n",unsigned(reinterpret_cast<uintptr_t>(tag)),int(dst->ne[1]),bad,worst);
+        std::fflush(stderr);
+    };
+    return ggml_custom_4d(ctx,GGML_TYPE_F32,768,remote->ne[1],1,1,args,2,check,1,
+                          reinterpret_cast<void *>(uintptr_t(layer)));
+}
+
+ggml_tensor *moenet_build(ggml_context *ctx, int layer, ggml_tensor *x, ggml_tensor *ids, ggml_tensor *weights) {
+    auto input=[&](ggml_tensor *t) {
+        if (t->type!=GGML_TYPE_F32) t=ggml_cast(ctx,t,GGML_TYPE_F32);
+        return ggml_is_contiguous(t)?t:ggml_cont(ctx,t);
+    };
+    ggml_tensor *args[]={input(x),ggml_is_contiguous(ids)?ids:ggml_cont(ctx,ids),input(weights)};
+    return ggml_custom_4d(ctx,GGML_TYPE_F32,768,ids->ne[1],1,1,args,3,forward,1,
+                          reinterpret_cast<void *>(uintptr_t(layer)));
+}

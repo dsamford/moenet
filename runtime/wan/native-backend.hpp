@@ -1,0 +1,65 @@
+#pragma once
+#include "llama.h"
+#include "ggml-backend.h"
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <string_view>
+#include <stdexcept>
+#ifdef _WIN32
+#include <windows.h>
+#include <filesystem>
+#endif
+
+// Loading the CPU module before llama_backend_init prevents CPU auto-dispatch
+// from substituting a release DLL with a different reduction tree.
+#ifdef _WIN32
+extern "C" __declspec(dllimport) int moenet_gpu_guard_version();
+#else
+extern "C" int moenet_gpu_guard_version();
+#endif
+
+namespace moenet_native {
+// Bound graph scratch as well as prefill. With 16 heads at 1M keys,
+// a single 64-row FP32 attention score tensor would be 4 GiB.
+constexpr int gpu_rows=8;
+inline ggml_backend_dev_t strict_device(const char *name) {
+    const std::string_view id(name);
+    if (moenet_gpu_guard_version()!=1 || id.substr(0,6)!="Vulkan" || id.size()<=6 ||
+        id.find_first_not_of("0123456789",6)!=std::string_view::npos)
+        throw std::runtime_error("invalid strict GPU runtime or device identifier");
+    auto dev=ggml_backend_dev_by_name(name);
+    if (!dev || ggml_backend_dev_type(dev)!=GGML_BACKEND_DEVICE_TYPE_GPU)
+        throw std::runtime_error("requested discrete Vulkan device unavailable");
+    const char *description=ggml_backend_dev_description(dev);
+#ifdef _WIN32
+    const char *required="RTX 5090";
+#else
+    const char *required="R9700";
+#endif
+    if (!description || !std::strstr(description,required) || std::strstr(description,"Laptop"))
+        throw std::runtime_error("strict GPU device model does not match the site");
+    std::fprintf(stderr,"MOENET_GPU_DEVICE %s %s\n",name,description);
+    return dev;
+}
+inline const char *init_backend(bool reference_cpu) {
+    const char *profile = "automatic";
+#ifdef _WIN32
+    if (reference_cpu) {
+        wchar_t exe[32768];
+        const auto n = GetModuleFileNameW(nullptr, exe, 32768);
+        if (!n || n >= 32768) throw std::runtime_error("cannot locate CPU module");
+        auto file = std::filesystem::path(exe).parent_path() / L"moenet-cpu.dll";
+        if (!ggml_backend_load(file.u8string().c_str()))
+            throw std::runtime_error("missing or unsupported Moenet AVX2 CPU module");
+        profile = "nano-avx2-v1";
+    }
+#else
+    // The WSL binary links the pinned GGML CPU backend statically.
+    if (reference_cpu) profile = "nano-avx2-v1";
+#endif
+    llama_backend_init();
+    if (!reference_cpu) ggml_backend_load_all();
+    return profile;
+}
+}

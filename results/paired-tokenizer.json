@@ -1,0 +1,43 @@
+{
+  "kind": "moenet-token-window-v1",
+  "scope": "Vocabulary tokenization and mirrored decoder budget check only",
+  "control": "paired-local.json",
+  "controlModelSha256": "72a642e0b534291b6af359d08813d31d674d33cd0c5312ee035c0dc081b55839",
+  "verifiedPrefixBytes": 19277796,
+  "verifiedPrefixSha256": "6f38da824141aff9f8ced4368e9941dde8d796103862d20332fcabc2c687309e",
+  "model": "NemoChonk-Nano-95B-A7B-Preview-UD-IQ2_XXS.gguf",
+  "tokenizerDllSha256": "df3f68f97f908588057ddde9c1acdc922413a9335f65b84d8f7b854fd92feeeb",
+  "contextAllocated": false,
+  "generatedTokens": 0,
+  "tokenizer": {
+    "context": 1048576,
+    "outputCap": 48,
+    "vocabularySize": 262144,
+    "repeatedText": " x",
+    "addSpecial": true,
+    "parseSpecial": false,
+    "cases": [
+      {
+        "repeats": 1048527,
+        "inputBytes": 2097054,
+        "promptTokens": 1048528,
+        "reservedTotal": 1048576,
+        "budgetAccepted": true
+      },
+      {
+        "repeats": 1048528,
+        "inputBytes": 2097056,
+        "promptTokens": 1048529,
+        "reservedTotal": 1048577,
+        "budgetAccepted": false
+      },
+      {
+        "repeats": 1048575,
+        "inputBytes": 2097150,
+        "promptTokens": 1048576,
+        "reservedTotal": 1048624,
+        "budgetAccepted": false
+      }
+    ]
+  }
+}

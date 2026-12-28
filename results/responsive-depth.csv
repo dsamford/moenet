@@ -1,0 +1,9 @@
+link,k,requests,steps,meanDepth,resetsUp,resetsDown,forecastMaeMs,otherOnSameStepsMaeMs,deeperVsStaticPrice,shallowerVsStaticPrice,deeperVsOldRule,shallowerVsOldRule,deeperVsNoSurge,shallowerVsNoSurge
+local,online,4,101,1.475248,0,0,24.037366,23.865594,0,1,,,0,0
+local,responsive,4,93,1.935484,0,0,34.614839,38.362258,2,3,34,2,0,0
+residential,online,4,87,2.517241,0,0,46.287897,39.11592,3,0,,,0,0
+residential,responsive,4,87,2.37931,0,0,39.478345,49.583598,1,0,4,13,0,0
+gig8,online,4,89,2.224719,0,0,48.632315,35.478517,8,0,,,0,0
+gig8,responsive,4,89,2.168539,0,0,32.684685,40.298674,2,1,9,12,0,0
+surge,online,4,89,2.258427,0,0,255.177281,109.661607,13,3,,,9,3
+surge,responsive,4,88,2.215909,4,3,120.717102,258.660784,5,2,10,14,4,3

@@ -1,0 +1,1053 @@
+{
+  "kind": "moenet-spec-v1",
+  "modelSha256": "72a642e0b534291b6af359d08813d31d674d33cd0c5312ee035c0dc081b55839",
+  "started": "2026-12-28T03:50:12.296Z",
+  "finished": "2026-12-28T03:51:09.860Z",
+  "placement": "simulated",
+  "links": {
+    "surge": {
+      "rttMs": 12,
+      "upMbps": 8000,
+      "downMbps": 8000,
+      "surge": true
+    }
+  },
+  "threads": 8,
+  "count": 28,
+  "inputs": {
+    "transit": "Explain a public transport change to residents who use buses to reach work or school. The red route will run every 15 minutes on weekday mornings and afternoons. The blue route will move its first departure from 7:15 to 6:45. Both routes will stop at the new clinic. There will be no change to weekend service, and tickets bought before the change will still be accepted. The changes start on September 16. Write one paragraph explaining what changes and what stays the same. Beginning September 16,"
+  },
+  "prepareMs": 29196.9689,
+  "warmups": [
+    {
+      "task": "transit",
+      "wallMs": 11315.9998,
+      "tokenHash": "1c31bea8c1465151f3627ca2a0067e5a17787baef4b522fe9ed8047a6a24a6dc",
+      "profile": "unshaped"
+    }
+  ],
+  "drafter": {
+    "sha256": "36ce093d088dd22895b633231b15a126de621ebe18b4b9d68d5d222734b51b19",
+    "bytes": 3530462432,
+    "width": 3,
+    "type": "nano-mtp",
+    "cpuMath": "reference",
+    "tensorBytes": 3511277568
+  },
+  "decoderTensorBytes": 3437189692,
+  "layout": {
+    "version": 2,
+    "segments": true,
+    "modelBytes": 26760020512,
+    "modelSha256": "72a642e0b534291b6af359d08813d31d674d33cd0c5312ee035c0dc081b55839",
+    "alignment": 32,
+    "license": "MISTRAL-LICENSE.md",
+    "spine": "spine.gguf",
+    "spineBytes": 3456462880,
+    "spineSha256": "cab81c0a006e9e11b5e131c1987debe67148a4194a835b0609341b704a78bfaf",
+    "spineTensors": 992,
+    "banks": [
+      {
+        "file": "segment-0.gguf",
+        "blocks": [
+          3,
+          4,
+          5,
+          7,
+          8,
+          9,
+          10
+        ],
+        "device": "CPU",
+        "bytes": 9370432672,
+        "sha256": "08ca4602ffad48c4231088877cc11bd517d85c537873bdd52b4038ecdcd358a6",
+        "tensors": 1006,
+        "reused": false,
+        "segment": true
+      },
+      {
+        "file": "segment-1.gguf",
+        "blocks": [
+          12,
+          13,
+          14,
+          15,
+          17,
+          18,
+          19
+        ],
+        "device": "CPU",
+        "bytes": 9823417504,
+        "sha256": "aadcc46e38e219cedd949572fe40ed9127f7c5d43935daf6549436ed6763b51d",
+        "tensors": 1006,
+        "reused": false,
+        "segment": true
+      },
+      {
+        "file": "segment-2.gguf",
+        "blocks": [
+          20,
+          22,
+          23,
+          24,
+          25,
+          27,
+          28
+        ],
+        "device": "CPU",
+        "bytes": 9370432672,
+        "sha256": "2d26559b3853a0958ba7ea5c581665d9f91174837726366a793d6558a5714b21",
+        "tensors": 1006,
+        "reused": false,
+        "segment": true
+      },
+      {
+        "file": "segment-3.gguf",
+        "blocks": [
+          29,
+          30,
+          32,
+          33,
+          34,
+          36,
+          37
+        ],
+        "device": "CPU",
+        "bytes": 8565126304,
+        "sha256": "ac28c9f43e13f08e791296c0fd5ba84dd2d66f02dc7324c2bbcc20810a7a41b0",
+        "tensors": 1006,
+        "reused": false,
+        "segment": true
+      }
+    ],
+    "devices": [
+      "CPU",
+      "CPU",
+      "CPU",
+      "CPU"
+    ],
+    "allocation": {
+      "bankNodes": [
+        1,
+        2,
+        3,
+        4
+      ],
+      "weightBytes": [
+        6986925312,
+        9370432672,
+        9823417504,
+        9370432672,
+        8565126304
+      ],
+      "headroomBytes": [
+        10192943872,
+        7809436512,
+        7356451680,
+        7809436512,
+        8614742880
+      ]
+    },
+    "mode": "CPU",
+    "inventory": [],
+    "weightBudget": 17179869184,
+    "fullExceedsBudget": true,
+    "transport": "TLS 1.3 mutual authentication"
+  },
+  "workerPeaks": [
+    4535037952,
+    3263000576,
+    3212005376,
+    2665349120
+  ],
+  "policy": {
+    "version": "prefix-cost-v1",
+    "baseUs": 400000,
+    "extraUs": 110000,
+    "responsive": "continuation-v1"
+  },
+  "recovery": {
+    "logitHashes": [
+      "3bf40bc878ec0b31110995d6c8f951aa16ad44b788db9abe1e184802f43c5f7c",
+      "51c34179f87b3293495cce8631b3f54d4f81ec242beea001cdc63c37835bec97",
+      "abde8a2506ab66a70be2bedc35f91cec1ce954e23acebe95ee29fcbd0753d276",
+      "cfd33da81bb365629c4a23af04894b2f16ca10154abb122b54ce39f734b5724f",
+      "00632f82ac30be6d54c701411da31a641ea4c84e6210b3876a1dd3930ffc750e",
+      "db139954bbacdbc1bc677a4de163fd395552b4309d450414b026d4ec2f3ed216",
+      "59400b0db62aef872f18904840da98c509b5e22b6150360233cd4a7f8d55b713",
+      "62c87532b2c16111c104ec02cd0ee4f4d8a5e4c0ec347c91422cda654d50e926",
+      "d9ac9b44ed727a959849a4b68ac55cabac6b366612af2c558f5918aa7bafaa16",
+      "d5eff7a40c2f0549fc53e0d4189d0396ed87e8f8554a34c4efc135bc85b80d2a",
+      "c3f5574085830c7b4620ddb8f50b208e31d2fffeef659790de99bddd7f6069da",
+      "6553a919113a81691c06a9244db9eab1d0c2bb35190d661db94d034e2b98e77e",
+      "b88dc3617140d6e8f737d28995dd8e859f57504601c8ed28042e9fd441e913d7",
+      "d8d95c5d4ccd3a9a7140276cf25ff3a198428087d2ac29b45ae8b79528f87d2b"
+    ],
+    "stop": "cap",
+    "method": "probe",
+    "draftMs": 464.2316,
+    "syncMs": 154.1711,
+    "syncRows": 119,
+    "promptTokens": 109,
+    "generatedTokens": 14,
+    "firstTokenMs": 4461.1682,
+    "wallMs": 7005.623,
+    "checkpointBytes": 0,
+    "peakWorkingSet": 3526168576,
+    "steps": [
+      {
+        "trimmed": 3,
+        "proposals": [
+          1032,
+          1032,
+          1032
+        ],
+        "draft": 3,
+        "accepted": 0,
+        "committed": 1,
+        "replay": 0,
+        "ms": 598.076
+      },
+      {
+        "trimmed": 2,
+        "proposals": [
+          14280,
+          1032,
+          1032
+        ],
+        "draft": 3,
+        "accepted": 1,
+        "committed": 2,
+        "replay": 0,
+        "ms": 511.232
+      },
+      {
+        "trimmed": 1,
+        "proposals": [
+          5198,
+          5904,
+          1033
+        ],
+        "draft": 3,
+        "accepted": 2,
+        "committed": 3,
+        "replay": 0,
+        "ms": 532.042
+      },
+      {
+        "trimmed": 0,
+        "proposals": [
+          1821,
+          11685,
+          1517
+        ],
+        "draft": 3,
+        "accepted": 3,
+        "committed": 4,
+        "replay": 0,
+        "ms": 493.874
+      },
+      {
+        "trimmed": 0,
+        "proposals": [
+          1289,
+          4439
+        ],
+        "draft": 2,
+        "accepted": 2,
+        "committed": 3,
+        "replay": 0,
+        "ms": 409.097
+      }
+    ],
+    "tokens": [
+      1327,
+      6309,
+      14280,
+      2587,
+      5198,
+      5904,
+      1032,
+      1821,
+      11685,
+      1517,
+      204567,
+      1289,
+      4439,
+      2544
+    ],
+    "eog": [
+      2
+    ],
+    "hostMs": 7008.793900000004,
+    "drafted": 14,
+    "accepted": 8,
+    "acceptance": 0.5714285714285714,
+    "replayRows": 0,
+    "passes": 5,
+    "trimmed": 6,
+    "committedPerPass": 2.6,
+    "tps": 1.9983947180714692,
+    "tokenHash": "a56464bbd80961f6d2e767ff0b5941a11fb6c23dda047393987a387524f840e7",
+    "k": "probe",
+    "workload": "transit",
+    "cap": 14,
+    "text": " the red route will run every 15 minutes on weekday mornings",
+    "network": {
+      "profile": {
+        "rttMs": 0,
+        "upMbps": null,
+        "downMbps": null
+      },
+      "workers": [
+        {
+          "device": "CPU",
+          "blocks": [
+            3,
+            4,
+            5,
+            7,
+            8,
+            9,
+            10
+          ],
+          "segment": true,
+          "calls": 7,
+          "rows": 128,
+          "serviceMs": 1459.6013999999923
+        },
+        {
+          "device": "CPU",
+          "blocks": [
+            12,
+            13,
+            14,
+            15,
+            17,
+            18,
+            19
+          ],
+          "segment": true,
+          "calls": 7,
+          "rows": 128,
+          "serviceMs": 1289.6665999999968
+        },
+        {
+          "device": "CPU",
+          "blocks": [
+            20,
+            22,
+            23,
+            24,
+            25,
+            27,
+            28
+          ],
+          "segment": true,
+          "calls": 7,
+          "rows": 128,
+          "serviceMs": 1366.8865000000005
+        },
+        {
+          "device": "CPU",
+          "blocks": [
+            29,
+            30,
+            32,
+            33,
+            34,
+            36,
+            37
+          ],
+          "segment": true,
+          "calls": 7,
+          "rows": 128,
+          "serviceMs": 1383.6458999999886
+        }
+      ],
+      "calls": 28,
+      "siteRows": 512,
+      "upBytes": 18874816,
+      "downBytes": 18874816,
+      "propagationMs": 0,
+      "serializationMs": 0,
+      "shapedMs": 0,
+      "serviceMs": 5499.800399999978,
+      "prefillCalls": 8,
+      "decodeCalls": 20,
+      "groupRows": [
+        64,
+        45,
+        4,
+        4,
+        4,
+        4,
+        3
+      ],
+      "groupTimings": [
+        {
+          "shapedMs": 0,
+          "serviceMs": 2129.1564999999973
+        },
+        {
+          "shapedMs": 0,
+          "serviceMs": 1644.0672999999952
+        },
+        {
+          "shapedMs": 0,
+          "serviceMs": 430.061099999999
+        },
+        {
+          "shapedMs": 0,
+          "serviceMs": 339.42669999998907
+        },
+        {
+          "shapedMs": 0,
+          "serviceMs": 359.96680000000197
+        },
+        {
+          "shapedMs": 0,
+          "serviceMs": 315.8388999999952
+        },
+        {
+          "shapedMs": 0,
+          "serviceMs": 281.28310000000056
+        }
+      ],
+      "groupPositions": [
+        0,
+        64,
+        109,
+        110,
+        112,
+        115,
+        119
+      ],
+      "expertCalls": 196,
+      "targetPasses": 5,
+      "decodeRows": 19
+    }
+  },
+  "rows": [
+    {
+      "repeat": 1,
+      "link": "surge",
+      "cost": {
+        "fixedUs": 48000,
+        "rowUs": 295,
+        "baseUs": 400000,
+        "extraUs": 110000
+      },
+      "logitHashes": [
+        "3bf40bc878ec0b31110995d6c8f951aa16ad44b788db9abe1e184802f43c5f7c",
+        "51c34179f87b3293495cce8631b3f54d4f81ec242beea001cdc63c37835bec97",
+        "abde8a2506ab66a70be2bedc35f91cec1ce954e23acebe95ee29fcbd0753d276",
+        "cfd33da81bb365629c4a23af04894b2f16ca10154abb122b54ce39f734b5724f",
+        "00632f82ac30be6d54c701411da31a641ea4c84e6210b3876a1dd3930ffc750e",
+        "db139954bbacdbc1bc677a4de163fd395552b4309d450414b026d4ec2f3ed216",
+        "59400b0db62aef872f18904840da98c509b5e22b6150360233cd4a7f8d55b713",
+        "62c87532b2c16111c104ec02cd0ee4f4d8a5e4c0ec347c91422cda654d50e926",
+        "d9ac9b44ed727a959849a4b68ac55cabac6b366612af2c558f5918aa7bafaa16",
+        "d5eff7a40c2f0549fc53e0d4189d0396ed87e8f8554a34c4efc135bc85b80d2a",
+        "c3f5574085830c7b4620ddb8f50b208e31d2fffeef659790de99bddd7f6069da",
+        "6553a919113a81691c06a9244db9eab1d0c2bb35190d661db94d034e2b98e77e",
+        "b88dc3617140d6e8f737d28995dd8e859f57504601c8ed28042e9fd441e913d7",
+        "d8d95c5d4ccd3a9a7140276cf25ff3a198428087d2ac29b45ae8b79528f87d2b",
+        "c80f9b7d936c1ee259d4d3d26c7ff37ce70c02663c99363aad5650dee540fa35",
+        "0785295afd2ccdf4d713b8cac83a8cae4da42313683a083aefd88955cd3c28f2",
+        "9c321011a5bc0e787667f121bb719e978f388694b9d8a9ae0add99bf572274fd",
+        "74689fa0731af1995742f041a0fdea2cdf0202a111967ea9f55b5b00a2bc6c86",
+        "4cc39c843b8a0e3b2f107c21efc123e55095fa13028550c71146db0cd13b5830",
+        "9ae434632a88e05b33061c3e1ebed3463d17badbdfea93ebc1f19f76e462fdde",
+        "3ef92e661227e32c3fa935ae3cb1eb061644c466e0fce3e5ebe2e7fa0ddb86ed",
+        "440e13697011c534ee44b6fda56d10cad8639ddeb8e223e83df3c8ea4401050f",
+        "36ae15419b16d659d070059fb438bbaa9030aaa75aaa329146a1ff71fd5bdcaa",
+        "6a9a6cc5708c33ba9d4636a4f5e441079abd5c1f9e9deb19da50d4a81d54eb9b",
+        "00d539f6a00638929d921b99a8c11fba4d5305c94bdc32b8a6d5ee2829b0786a",
+        "d6780f338ad9307463d614db6a384b0ad13d71f6aaa392d2c03b2a656361714f",
+        "326073f8dc24f24e6a28016985d10ae79798ae89baf820eccab7383faf8d54aa",
+        "89bfc458247f5bfe291a5ce24bf24b0d649b4553172edef7d64b7e95f66587c5",
+        "f98365665b7ad88b14df7be524bbacbdd915cb33d4afbd3969629282bc6db870",
+        "66cb11115779059122ef70a49ec297b002103d8eb5f52f0d2f5127a368ade515",
+        "d73f89e9aab5a72fc04b86c275cc3113f1fb3ec08811d40bf63a846789303925",
+        "ffda987d3fb2124b485c691ec0434b669022797db7f39e690dc1ab2901980065"
+      ],
+      "stop": "cap",
+      "method": "responsive",
+      "draftMs": 651.8765,
+      "syncMs": 202.9438,
+      "syncRows": 138,
+      "promptTokens": 109,
+      "generatedTokens": 32,
+      "firstTokenMs": 4403.8169,
+      "wallMs": 10030.4588,
+      "checkpointBytes": 0,
+      "peakWorkingSet": 3519455232,
+      "steps": [
+        {
+          "elapsedUs": 407213,
+          "targetUs": 361957,
+          "draftUs": 34488,
+          "quote": {
+            "samples": 0,
+            "pairs": 0,
+            "baseUs": 448295,
+            "extraUs": 110295,
+            "headUs": 44000,
+            "change": 0,
+            "tokenUs": 334442
+          },
+          "gaps": [
+            1335
+          ],
+          "trimmed": 0,
+          "proposals": [
+            6309
+          ],
+          "draft": 1,
+          "accepted": 1,
+          "committed": 2,
+          "replay": 0,
+          "ms": 407.213
+        },
+        {
+          "elapsedUs": 451570,
+          "targetUs": 378536,
+          "draftUs": 62389,
+          "quote": {
+            "samples": 1,
+            "pairs": 0,
+            "baseUs": 419922,
+            "extraUs": 108392,
+            "headUs": 42097,
+            "change": 0,
+            "tokenUs": 307513
+          },
+          "gaps": [
+            4933,
+            823
+          ],
+          "trimmed": 1,
+          "proposals": [
+            2587,
+            13054
+          ],
+          "draft": 2,
+          "accepted": 1,
+          "committed": 2,
+          "replay": 0,
+          "ms": 451.57
+        },
+        {
+          "elapsedUs": 384533,
+          "targetUs": 344408,
+          "draftUs": 29605,
+          "quote": {
+            "samples": 2,
+            "pairs": 0,
+            "baseUs": 392700,
+            "extraUs": 106575,
+            "headUs": 40280,
+            "change": 0,
+            "tokenUs": 294043
+          },
+          "gaps": [
+            1938
+          ],
+          "trimmed": 0,
+          "proposals": [
+            5904
+          ],
+          "draft": 1,
+          "accepted": 1,
+          "committed": 2,
+          "replay": 0,
+          "ms": 384.533
+        },
+        {
+          "elapsedUs": 447796,
+          "targetUs": 373119,
+          "draftUs": 61246,
+          "quote": {
+            "samples": 3,
+            "pairs": 0,
+            "baseUs": 288633,
+            "extraUs": 104806,
+            "headUs": 38511,
+            "change": 0,
+            "tokenUs": 234150
+          },
+          "gaps": [
+            9112,
+            7235
+          ],
+          "trimmed": 0,
+          "proposals": [
+            1821,
+            11685
+          ],
+          "draft": 2,
+          "accepted": 2,
+          "committed": 3,
+          "replay": 0,
+          "ms": 447.796
+        },
+        {
+          "elapsedUs": 451470,
+          "targetUs": 371555,
+          "draftUs": 67099,
+          "quote": {
+            "samples": 4,
+            "pairs": 0,
+            "baseUs": 272612,
+            "extraUs": 103749,
+            "headUs": 37454,
+            "change": 0,
+            "tokenUs": 213728
+          },
+          "gaps": [
+            4938,
+            5177
+          ],
+          "trimmed": 0,
+          "proposals": [
+            204567,
+            1289
+          ],
+          "draft": 2,
+          "accepted": 2,
+          "committed": 3,
+          "replay": 0,
+          "ms": 451.47
+        },
+        {
+          "elapsedUs": 447019,
+          "targetUs": 375692,
+          "draftUs": 60490,
+          "quote": {
+            "samples": 5,
+            "pairs": 0,
+            "baseUs": 256591,
+            "extraUs": 103180,
+            "headUs": 36885,
+            "change": 0,
+            "tokenUs": 198009
+          },
+          "gaps": [
+            13808,
+            216
+          ],
+          "trimmed": 1,
+          "proposals": [
+            2544,
+            1044
+          ],
+          "draft": 2,
+          "accepted": 1,
+          "committed": 2,
+          "replay": 0,
+          "ms": 447.019
+        },
+        {
+          "elapsedUs": 519773,
+          "targetUs": 441337,
+          "draftUs": 64950,
+          "quote": {
+            "samples": 6,
+            "pairs": 0,
+            "baseUs": 253960,
+            "extraUs": 102439,
+            "headUs": 36144,
+            "change": 0,
+            "tokenUs": 199250
+          },
+          "gaps": [
+            4367,
+            9536
+          ],
+          "trimmed": 0,
+          "proposals": [
+            4750,
+            2283
+          ],
+          "draft": 2,
+          "accepted": 2,
+          "committed": 3,
+          "replay": 0,
+          "ms": 519.773
+        },
+        {
+          "elapsedUs": 513059,
+          "targetUs": 437692,
+          "draftUs": 62196,
+          "quote": {
+            "samples": 7,
+            "pairs": 0,
+            "baseUs": 253960,
+            "extraUs": 102145,
+            "headUs": 35850,
+            "change": 0,
+            "tokenUs": 193458
+          },
+          "gaps": [
+            4099,
+            2836
+          ],
+          "trimmed": 0,
+          "proposals": [
+            1044,
+            1413
+          ],
+          "draft": 2,
+          "accepted": 2,
+          "committed": 3,
+          "replay": 0,
+          "ms": 513.059
+        },
+        {
+          "elapsedUs": 532278,
+          "targetUs": 455435,
+          "draftUs": 64227,
+          "quote": {
+            "samples": 8,
+            "pairs": 0,
+            "baseUs": 253960,
+            "extraUs": 101725,
+            "headUs": 35430,
+            "change": 0,
+            "tokenUs": 188766
+          },
+          "gaps": [
+            7637,
+            3652
+          ],
+          "trimmed": 0,
+          "proposals": [
+            18677,
+            14280
+          ],
+          "draft": 2,
+          "accepted": 2,
+          "committed": 3,
+          "replay": 0,
+          "ms": 532.278
+        },
+        {
+          "elapsedUs": 456913,
+          "targetUs": 416520,
+          "draftUs": 30631,
+          "quote": {
+            "samples": 9,
+            "pairs": 0,
+            "baseUs": 318273,
+            "extraUs": 101429,
+            "headUs": 35134,
+            "change": 0,
+            "tokenUs": 211995
+          },
+          "gaps": [
+            1365
+          ],
+          "trimmed": 0,
+          "proposals": [
+            11985
+          ],
+          "draft": 1,
+          "accepted": 1,
+          "committed": 2,
+          "replay": 0,
+          "ms": 456.913
+        },
+        {
+          "elapsedUs": 573933,
+          "targetUs": 474309,
+          "draftUs": 85247,
+          "quote": {
+            "samples": 10,
+            "pairs": 3,
+            "baseUs": 364847,
+            "extraUs": 79806,
+            "headUs": 34818,
+            "change": 0,
+            "tokenUs": 215242
+          },
+          "gaps": [
+            6373,
+            8400,
+            4007
+          ],
+          "trimmed": 0,
+          "proposals": [
+            3682,
+            64226,
+            1848
+          ],
+          "draft": 3,
+          "accepted": 3,
+          "committed": 4,
+          "replay": 0,
+          "ms": 573.933
+        },
+        {
+          "elapsedUs": 440696,
+          "targetUs": 408888,
+          "draftUs": 29308,
+          "quote": {
+            "samples": 11,
+            "pairs": 3,
+            "baseUs": 364847,
+            "extraUs": 79526,
+            "headUs": 34538,
+            "change": 0,
+            "tokenUs": 208092
+          },
+          "gaps": [
+            5080
+          ],
+          "trimmed": 0,
+          "proposals": [
+            1055
+          ],
+          "draft": 1,
+          "accepted": 1,
+          "committed": 2,
+          "replay": 0,
+          "ms": 440.696
+        }
+      ],
+      "tokens": [
+        1327,
+        6309,
+        14280,
+        2587,
+        5198,
+        5904,
+        1032,
+        1821,
+        11685,
+        1517,
+        204567,
+        1289,
+        4439,
+        2544,
+        1413,
+        4750,
+        2283,
+        3001,
+        1044,
+        1413,
+        1327,
+        18677,
+        14280,
+        2587,
+        11985,
+        3644,
+        3682,
+        64226,
+        1848,
+        1032,
+        1055,
+        1058
+      ],
+      "eog": [
+        2
+      ],
+      "hostMs": 10033.543000000005,
+      "drafted": 21,
+      "accepted": 19,
+      "acceptance": 0.9047619047619048,
+      "replayRows": 0,
+      "passes": 12,
+      "trimmed": 2,
+      "committedPerPass": 2.5833333333333335,
+      "tps": 3.190282781481541,
+      "tokenHash": "1c31bea8c1465151f3627ca2a0067e5a17787baef4b522fe9ed8047a6a24a6dc",
+      "k": "responsive",
+      "workload": "transit",
+      "cap": 32,
+      "text": " the red route will run every 15 minutes on weekday mornings and afternoons, and the blue route will move its first departure from 7:",
+      "network": {
+        "profile": {
+          "rttMs": 12,
+          "upMbps": 8000,
+          "downMbps": 8000,
+          "surge": true,
+          "prefillGroups": 2
+        },
+        "workers": [
+          {
+            "device": "CPU",
+            "blocks": [
+              3,
+              4,
+              5,
+              7,
+              8,
+              9,
+              10
+            ],
+            "segment": true,
+            "calls": 14,
+            "rows": 142,
+            "serviceMs": 1669.297400000003
+          },
+          {
+            "device": "CPU",
+            "blocks": [
+              12,
+              13,
+              14,
+              15,
+              17,
+              18,
+              19
+            ],
+            "segment": true,
+            "calls": 14,
+            "rows": 142,
+            "serviceMs": 1631.6781000000046
+          },
+          {
+            "device": "CPU",
+            "blocks": [
+              20,
+              22,
+              23,
+              24,
+              25,
+              27,
+              28
+            ],
+            "segment": true,
+            "calls": 14,
+            "rows": 142,
+            "serviceMs": 1708.5063999999984
+          },
+          {
+            "device": "CPU",
+            "blocks": [
+              29,
+              30,
+              32,
+              33,
+              34,
+              36,
+              37
+            ],
+            "segment": true,
+            "calls": 14,
+            "rows": 142,
+            "serviceMs": 1703.5631999999969
+          }
+        ],
+        "calls": 56,
+        "siteRows": 568,
+        "upBytes": 20939648,
+        "downBytes": 20939648,
+        "propagationMs": 1152,
+        "serializationMs": 41.879296000000004,
+        "shapedMs": 1194.1405999999697,
+        "serviceMs": 6713.045100000003,
+        "prefillCalls": 8,
+        "decodeCalls": 48,
+        "groupRows": [
+          64,
+          45,
+          2,
+          3,
+          2,
+          3,
+          3,
+          3,
+          3,
+          3,
+          3,
+          2,
+          4,
+          2
+        ],
+        "groupTimings": [
+          {
+            "shapedMs": 66.89040000000386,
+            "serviceMs": 2090.3872000000047
+          },
+          {
+            "shapedMs": 61.281599999994796,
+            "serviceMs": 1509.4781999999977
+          },
+          {
+            "shapedMs": 48.599899999993795,
+            "serviceMs": 254.93309999999474
+          },
+          {
+            "shapedMs": 48.94050000000425,
+            "serviceMs": 273.78040000001056
+          },
+          {
+            "shapedMs": 48.6022999999841,
+            "serviceMs": 242.29440000000614
+          },
+          {
+            "shapedMs": 48.89549999999144,
+            "serviceMs": 268.24289999999746
+          },
+          {
+            "shapedMs": 48.902599999986705,
+            "serviceMs": 265.31679999999324
+          },
+          {
+            "shapedMs": 48.894899999999325,
+            "serviceMs": 271.17579999999725
+          },
+          {
+            "shapedMs": 128.9010999999955,
+            "serviceMs": 258.0931999999957
+          },
+          {
+            "shapedMs": 128.89740000000893,
+            "serviceMs": 256.9441000000079
+          },
+          {
+            "shapedMs": 128.8949000000066,
+            "serviceMs": 268.51630000000296
+          },
+          {
+            "shapedMs": 128.6039000000019,
+            "serviceMs": 237.9756999999954
+          },
+          {
+            "shapedMs": 129.23380000000907,
+            "serviceMs": 287.0457000000024
+          },
+          {
+            "shapedMs": 128.60179999998945,
+            "serviceMs": 228.86129999999685
+          }
+        ],
+        "groupPositions": [
+          0,
+          64,
+          109,
+          111,
+          113,
+          115,
+          118,
+          121,
+          123,
+          126,
+          129,
+          132,
+          134,
+          138
+        ],
+        "expertCalls": 392,
+        "targetPasses": 12,
+        "decodeRows": 33
+      },
+      "matchesGreedy": true,
+      "matchesLogits": true,
+      "firstLogitDifference": null,
+      "speedupVsLocalGreedy": 1.0526670823870987
+    }
+  ]
+}

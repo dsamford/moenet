@@ -1,0 +1,156 @@
+{
+  "kind": "nano-gguf-text",
+  "model": "NemoChonk-Nano-95B-A7B-Preview-UD-IQ2_XXS.gguf",
+  "bytes": 26760020512,
+  "requestedMode": "nvidia",
+  "mode": "nvidia",
+  "devices": [
+    {
+      "id": "Vulkan0",
+      "name": "NVIDIA GeForce RTX 5090",
+      "totalMiB": 32187,
+      "freeMiB": 31419,
+      "vendor": "nvidia"
+    }
+  ],
+  "precision": "GGUF artifact, separate from native MXFP4",
+  "ctx": 1024,
+  "maxNewTokens": 128,
+  "layers": 26,
+  "cpuMoe": 0,
+  "threads": 8,
+  "loadMs": 8682.7529,
+  "prompt": "clouds-lesson-sized-v1",
+  "targetPromptTokens": 512,
+  "promptLengthMatched": true,
+  "reasoningEffort": "low",
+  "reasoningBudget": 0,
+  "cachedPrompt": false,
+  "mtp": false,
+  "engine": "version: 1.2.0-dev (build 13735, commit fd36a77cf)",
+  "batchSize": 128,
+  "microBatchSize": 64,
+  "loadMode": "mmap",
+  "repack": false,
+  "warm": {
+    "n": 2,
+    "generatedTokens": 256,
+    "totalGeneratedTPS": 4.386699283078138,
+    "firstGeneratedChunkMs": {
+      "n": 2,
+      "p50": 14579.962599999999,
+      "p95": 16264.625099999997,
+      "p99": 16264.625099999997
+    },
+    "firstVisibleTextMs": {
+      "n": 2,
+      "p50": 14579.962599999999,
+      "p95": 16264.625099999997,
+      "p99": 16264.625099999997
+    },
+    "maxChunkGapMs": {
+      "n": 2,
+      "p50": 173.16220000000612,
+      "p95": 178.66289999999572,
+      "p99": 178.66289999999572
+    },
+    "wallMs": {
+      "n": 2,
+      "p50": 27941.224199999997,
+      "p95": 30417.004500000003,
+      "p99": 30417.004500000003
+    }
+  },
+  "runs": [
+    {
+      "index": 1,
+      "phase": "cold-server",
+      "promptTokens": 512,
+      "generatedTokens": 128,
+      "finishReason": "length",
+      "wallMs": 44643.2865,
+      "firstGeneratedChunkMs": 29498.071600000003,
+      "firstVisibleTextMs": 29498.071600000003,
+      "chunks": 126,
+      "maxChunkGapMs": 173.8787999999986,
+      "prefillMs": 27152.639,
+      "serverDecodeMs": 17473.552,
+      "serverPrefillTPS": 18.856362359474524,
+      "serverDecodeTPS": 7.268127281734132,
+      "totalGeneratedTPS": 2.8671724246824883,
+      "text": "Clouds form when water changes into tiny droplets. This lesson explains how clouds make rain.\n\n**Step 1: Evaporation**\nThe sun heats water in oceans, lakes, and rivers. The water turns into gas. This gas is called water vapor. It rises into the air.\n\n**Step 2: Rising air**\nAir can rise over a hill. As air moves upward, it cools. Cooling air cannot hold as much water vapor. The vapor turns into tiny water droplets. These droplets form a cloud near the ridge.\n\n**Step 3: Cloud growth**\nMore droplets join together.",
+      "startupInclusiveFirstChunkMs": 38180.8245,
+      "placement": {
+        "trunkLayerCounts": {
+          "CPU": 15,
+          "Vulkan0": 25
+        },
+        "gpuOrder": [
+          "Vulkan0"
+        ],
+        "mixedGraphScheduled": false,
+        "evidence": "llama.cpp layer placement and scheduler logs, no per-kernel timing or exact parity proof"
+      }
+    },
+    {
+      "index": 2,
+      "phase": "warm-server",
+      "promptTokens": 512,
+      "generatedTokens": 128,
+      "finishReason": "length",
+      "wallMs": 30417.004500000003,
+      "firstGeneratedChunkMs": 16264.625099999997,
+      "firstVisibleTextMs": 16264.625099999997,
+      "chunks": 126,
+      "maxChunkGapMs": 178.66289999999572,
+      "prefillMs": 15993.109,
+      "serverDecodeMs": 14418.968,
+      "serverPrefillTPS": 32.01378793829267,
+      "serverDecodeTPS": 8.807842558496557,
+      "totalGeneratedTPS": 4.2081724385450245,
+      "text": "Clouds form when water changes into tiny droplets. This lesson explains how clouds make rain.\n\n**Step 1: Evaporation**\nThe sun heats water in oceans, lakes, and rivers. The water turns into gas. This gas is called water vapor. It rises into the air.\n\n**Step 2: Rising air**\nAir can rise over a hill. As air moves upward, it cools. Cooling air cannot hold as much water vapor. The vapor turns into tiny water droplets. These droplets form a cloud near the ridge.\n\n**Step 3: Cloud growth**\nMore droplets join together.",
+      "startupInclusiveFirstChunkMs": null,
+      "placement": {
+        "trunkLayerCounts": {
+          "CPU": 15,
+          "Vulkan0": 25
+        },
+        "gpuOrder": [
+          "Vulkan0"
+        ],
+        "mixedGraphScheduled": false,
+        "evidence": "llama.cpp layer placement and scheduler logs, no per-kernel timing or exact parity proof"
+      }
+    },
+    {
+      "index": 3,
+      "phase": "warm-server",
+      "promptTokens": 512,
+      "generatedTokens": 128,
+      "finishReason": "length",
+      "wallMs": 27941.224199999997,
+      "firstGeneratedChunkMs": 14579.962599999999,
+      "firstVisibleTextMs": 14579.962599999999,
+      "chunks": 126,
+      "maxChunkGapMs": 173.16220000000612,
+      "prefillMs": 14342.19,
+      "serverDecodeMs": 13594.695,
+      "serverPrefillTPS": 35.698871650703275,
+      "serverDecodeTPS": 9.34187931395298,
+      "totalGeneratedTPS": 4.581044806189988,
+      "text": "Clouds form when water changes into tiny droplets. This lesson explains how clouds make rain.\n\n**Step 1: Evaporation**\nThe sun heats water in oceans, lakes, and rivers. The water turns into gas. This gas is called water vapor. It rises into the air.\n\n**Step 2: Rising air**\nAir can rise over a hill. As air moves upward, it cools. Cooling air cannot hold as much water vapor. The vapor turns into tiny water droplets. These droplets form a cloud near the ridge.\n\n**Step 3: Cloud growth**\nMore droplets join together.",
+      "startupInclusiveFirstChunkMs": null,
+      "placement": {
+        "trunkLayerCounts": {
+          "CPU": 15,
+          "Vulkan0": 25
+        },
+        "gpuOrder": [
+          "Vulkan0"
+        ],
+        "mixedGraphScheduled": false,
+        "evidence": "llama.cpp layer placement and scheduler logs, no per-kernel timing or exact parity proof"
+      }
+    }
+  ]
+}

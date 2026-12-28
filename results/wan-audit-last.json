@@ -1,0 +1,510 @@
+{
+  "kind": "nano-graph-audit-v1",
+  "created": "2026-12-27T22:39:35.951Z",
+  "model": "NemoChonk-Nano-95B-A7B-Preview-UD-IQ2_XXS.gguf",
+  "engine": "version: 1.2.0-dev (build 13735, commit fd36a77cf)",
+  "atol": 0.0001,
+  "rtol": 0.001,
+  "vectorWidth": 768,
+  "devices": [
+    {
+      "id": "Vulkan0",
+      "name": "NVIDIA GeForce RTX 5090",
+      "totalMiB": 32187,
+      "freeMiB": 31419,
+      "vendor": "nvidia"
+    }
+  ],
+  "prompt": "clouds-v1",
+  "reference": [
+    {
+      "device": "Vulkan0",
+      "blocks": [
+        22,
+        24,
+        27,
+        29,
+        32,
+        34,
+        37
+      ]
+    }
+  ],
+  "referenceTensors": {
+    "blk.22.ffn_up_exps.weight": "Vulkan0",
+    "blk.22.ffn_down_exps.weight": "Vulkan0",
+    "blk.24.ffn_up_exps.weight": "Vulkan0",
+    "blk.24.ffn_down_exps.weight": "Vulkan0",
+    "blk.27.ffn_up_exps.weight": "Vulkan0",
+    "blk.27.ffn_down_exps.weight": "Vulkan0",
+    "blk.29.ffn_up_exps.weight": "Vulkan0",
+    "blk.29.ffn_down_exps.weight": "Vulkan0",
+    "blk.32.ffn_up_exps.weight": "Vulkan0",
+    "blk.32.ffn_down_exps.weight": "Vulkan0",
+    "blk.34.ffn_up_exps.weight": "Vulkan0",
+    "blk.34.ffn_down_exps.weight": "Vulkan0",
+    "blk.37.ffn_up_exps.weight": "Vulkan0",
+    "blk.37.ffn_down_exps.weight": "Vulkan0"
+  },
+  "promptTokens": 28,
+  "generatedTokens": 4,
+  "summary": {
+    "calls": 70,
+    "vectors": 434,
+    "stats": [
+      {
+        "blocks": [
+          20,
+          23,
+          25,
+          28,
+          30,
+          33,
+          36
+        ],
+        "device": "CPU",
+        "vectors": 217,
+        "badValues": 0,
+        "maxAbs": 0
+      },
+      {
+        "blocks": [
+          22,
+          24,
+          27,
+          29,
+          32,
+          34,
+          37
+        ],
+        "device": "Vulkan0",
+        "vectors": 217,
+        "badValues": 0,
+        "maxAbs": 0
+      }
+    ],
+    "passed": true
+  },
+  "checks": [
+    {
+      "block": 20,
+      "rows": 24,
+      "bad": 0,
+      "maxAbs": 0
+    },
+    {
+      "block": 22,
+      "rows": 24,
+      "bad": 0,
+      "maxAbs": 0
+    },
+    {
+      "block": 23,
+      "rows": 24,
+      "bad": 0,
+      "maxAbs": 0
+    },
+    {
+      "block": 24,
+      "rows": 24,
+      "bad": 0,
+      "maxAbs": 0
+    },
+    {
+      "block": 25,
+      "rows": 24,
+      "bad": 0,
+      "maxAbs": 0
+    },
+    {
+      "block": 27,
+      "rows": 24,
+      "bad": 0,
+      "maxAbs": 0
+    },
+    {
+      "block": 28,
+      "rows": 24,
+      "bad": 0,
+      "maxAbs": 0
+    },
+    {
+      "block": 29,
+      "rows": 24,
+      "bad": 0,
+      "maxAbs": 0
+    },
+    {
+      "block": 30,
+      "rows": 24,
+      "bad": 0,
+      "maxAbs": 0
+    },
+    {
+      "block": 32,
+      "rows": 24,
+      "bad": 0,
+      "maxAbs": 0
+    },
+    {
+      "block": 33,
+      "rows": 24,
+      "bad": 0,
+      "maxAbs": 0
+    },
+    {
+      "block": 34,
+      "rows": 24,
+      "bad": 0,
+      "maxAbs": 0
+    },
+    {
+      "block": 36,
+      "rows": 24,
+      "bad": 0,
+      "maxAbs": 0
+    },
+    {
+      "block": 37,
+      "rows": 24,
+      "bad": 0,
+      "maxAbs": 0
+    },
+    {
+      "block": 20,
+      "rows": 4,
+      "bad": 0,
+      "maxAbs": 0
+    },
+    {
+      "block": 22,
+      "rows": 4,
+      "bad": 0,
+      "maxAbs": 0
+    },
+    {
+      "block": 23,
+      "rows": 4,
+      "bad": 0,
+      "maxAbs": 0
+    },
+    {
+      "block": 24,
+      "rows": 4,
+      "bad": 0,
+      "maxAbs": 0
+    },
+    {
+      "block": 25,
+      "rows": 4,
+      "bad": 0,
+      "maxAbs": 0
+    },
+    {
+      "block": 27,
+      "rows": 4,
+      "bad": 0,
+      "maxAbs": 0
+    },
+    {
+      "block": 28,
+      "rows": 4,
+      "bad": 0,
+      "maxAbs": 0
+    },
+    {
+      "block": 29,
+      "rows": 4,
+      "bad": 0,
+      "maxAbs": 0
+    },
+    {
+      "block": 30,
+      "rows": 4,
+      "bad": 0,
+      "maxAbs": 0
+    },
+    {
+      "block": 32,
+      "rows": 4,
+      "bad": 0,
+      "maxAbs": 0
+    },
+    {
+      "block": 33,
+      "rows": 4,
+      "bad": 0,
+      "maxAbs": 0
+    },
+    {
+      "block": 34,
+      "rows": 4,
+      "bad": 0,
+      "maxAbs": 0
+    },
+    {
+      "block": 36,
+      "rows": 4,
+      "bad": 0,
+      "maxAbs": 0
+    },
+    {
+      "block": 37,
+      "rows": 4,
+      "bad": 0,
+      "maxAbs": 0
+    },
+    {
+      "block": 20,
+      "rows": 1,
+      "bad": 0,
+      "maxAbs": 0
+    },
+    {
+      "block": 22,
+      "rows": 1,
+      "bad": 0,
+      "maxAbs": 0
+    },
+    {
+      "block": 23,
+      "rows": 1,
+      "bad": 0,
+      "maxAbs": 0
+    },
+    {
+      "block": 24,
+      "rows": 1,
+      "bad": 0,
+      "maxAbs": 0
+    },
+    {
+      "block": 25,
+      "rows": 1,
+      "bad": 0,
+      "maxAbs": 0
+    },
+    {
+      "block": 27,
+      "rows": 1,
+      "bad": 0,
+      "maxAbs": 0
+    },
+    {
+      "block": 28,
+      "rows": 1,
+      "bad": 0,
+      "maxAbs": 0
+    },
+    {
+      "block": 29,
+      "rows": 1,
+      "bad": 0,
+      "maxAbs": 0
+    },
+    {
+      "block": 30,
+      "rows": 1,
+      "bad": 0,
+      "maxAbs": 0
+    },
+    {
+      "block": 32,
+      "rows": 1,
+      "bad": 0,
+      "maxAbs": 0
+    },
+    {
+      "block": 33,
+      "rows": 1,
+      "bad": 0,
+      "maxAbs": 0
+    },
+    {
+      "block": 34,
+      "rows": 1,
+      "bad": 0,
+      "maxAbs": 0
+    },
+    {
+      "block": 36,
+      "rows": 1,
+      "bad": 0,
+      "maxAbs": 0
+    },
+    {
+      "block": 37,
+      "rows": 1,
+      "bad": 0,
+      "maxAbs": 0
+    },
+    {
+      "block": 20,
+      "rows": 1,
+      "bad": 0,
+      "maxAbs": 0
+    },
+    {
+      "block": 22,
+      "rows": 1,
+      "bad": 0,
+      "maxAbs": 0
+    },
+    {
+      "block": 23,
+      "rows": 1,
+      "bad": 0,
+      "maxAbs": 0
+    },
+    {
+      "block": 24,
+      "rows": 1,
+      "bad": 0,
+      "maxAbs": 0
+    },
+    {
+      "block": 25,
+      "rows": 1,
+      "bad": 0,
+      "maxAbs": 0
+    },
+    {
+      "block": 27,
+      "rows": 1,
+      "bad": 0,
+      "maxAbs": 0
+    },
+    {
+      "block": 28,
+      "rows": 1,
+      "bad": 0,
+      "maxAbs": 0
+    },
+    {
+      "block": 29,
+      "rows": 1,
+      "bad": 0,
+      "maxAbs": 0
+    },
+    {
+      "block": 30,
+      "rows": 1,
+      "bad": 0,
+      "maxAbs": 0
+    },
+    {
+      "block": 32,
+      "rows": 1,
+      "bad": 0,
+      "maxAbs": 0
+    },
+    {
+      "block": 33,
+      "rows": 1,
+      "bad": 0,
+      "maxAbs": 0
+    },
+    {
+      "block": 34,
+      "rows": 1,
+      "bad": 0,
+      "maxAbs": 0
+    },
+    {
+      "block": 36,
+      "rows": 1,
+      "bad": 0,
+      "maxAbs": 0
+    },
+    {
+      "block": 37,
+      "rows": 1,
+      "bad": 0,
+      "maxAbs": 0
+    },
+    {
+      "block": 20,
+      "rows": 1,
+      "bad": 0,
+      "maxAbs": 0
+    },
+    {
+      "block": 22,
+      "rows": 1,
+      "bad": 0,
+      "maxAbs": 0
+    },
+    {
+      "block": 23,
+      "rows": 1,
+      "bad": 0,
+      "maxAbs": 0
+    },
+    {
+      "block": 24,
+      "rows": 1,
+      "bad": 0,
+      "maxAbs": 0
+    },
+    {
+      "block": 25,
+      "rows": 1,
+      "bad": 0,
+      "maxAbs": 0
+    },
+    {
+      "block": 27,
+      "rows": 1,
+      "bad": 0,
+      "maxAbs": 0
+    },
+    {
+      "block": 28,
+      "rows": 1,
+      "bad": 0,
+      "maxAbs": 0
+    },
+    {
+      "block": 29,
+      "rows": 1,
+      "bad": 0,
+      "maxAbs": 0
+    },
+    {
+      "block": 30,
+      "rows": 1,
+      "bad": 0,
+      "maxAbs": 0
+    },
+    {
+      "block": 32,
+      "rows": 1,
+      "bad": 0,
+      "maxAbs": 0
+    },
+    {
+      "block": 33,
+      "rows": 1,
+      "bad": 0,
+      "maxAbs": 0
+    },
+    {
+      "block": 34,
+      "rows": 1,
+      "bad": 0,
+      "maxAbs": 0
+    },
+    {
+      "block": 36,
+      "rows": 1,
+      "bad": 0,
+      "maxAbs": 0
+    },
+    {
+      "block": 37,
+      "rows": 1,
+      "bad": 0,
+      "maxAbs": 0
+    }
+  ]
+}

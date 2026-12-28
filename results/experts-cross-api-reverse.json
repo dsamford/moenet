@@ -1,0 +1,812 @@
+{
+  "kind": "nano-moe-site",
+  "created": "2026-12-27T22:03:56.790Z",
+  "node": "v22.23.2",
+  "model": "mistralai/NemoChonk-Nano-95B-A7B-Preview",
+  "revision": "001e8a39c5a0559a4da5683056bcc5547f0a2a18",
+  "layer": 5,
+  "source": "range-fixture",
+  "input": "public deterministic residuals, one row",
+  "precision": "MXFP4 and BF16 weights expanded to FP32, host shared branch",
+  "probes": [],
+  "cases": [
+    {
+      "mode": "cross-api-reverse",
+      "prepareMs": 2113.3947,
+      "warmup": 3,
+      "runs": 30,
+      "oracleWallMs": 143.7455,
+      "contributions": [
+        {
+          "vendor": "nvidia",
+          "backend": "d3d11",
+          "adapter": "NVIDIA GeForce RTX 5090",
+          "index": 0,
+          "consumedExperts": 5,
+          "gpuTimeMs": {
+            "n": 30,
+            "mean": 0.11374826666666667,
+            "p50": 0.11296,
+            "p95": 0.11894400000000002,
+            "p99": 0.120448
+          }
+        },
+        {
+          "vendor": "nvidia",
+          "backend": "cuda",
+          "adapter": "NVIDIA GeForce RTX 5090",
+          "index": 0,
+          "consumedExperts": 5,
+          "gpuTimeMs": {
+            "n": 30,
+            "mean": 0.32294186813135944,
+            "p50": 0.18531199730932713,
+            "p95": 1.0921600069850683,
+            "p99": 1.2307520546019077
+          }
+        }
+      ],
+      "timings": {
+        "wallMs": {
+          "n": 30,
+          "mean": 48.9390033333334,
+          "p50": 48.99250000000029,
+          "p95": 55.28520000000026,
+          "p99": 57.23370000000068
+        },
+        "routerMs": {
+          "n": 30,
+          "mean": 5.068960000000046,
+          "p50": 4.733599999999569,
+          "p95": 7.921200000000226,
+          "p99": 9.06710000000021
+        },
+        "expertWallMs": {
+          "n": 30,
+          "mean": 4.4119100000000495,
+          "p50": 3.9005999999999403,
+          "p95": 7.366300000000592,
+          "p99": 10.141300000000228
+        },
+        "combineAndSharedMs": {
+          "n": 30,
+          "mean": 39.45813333333331,
+          "p50": 39.56450000000041,
+          "p95": 45.691899999999805,
+          "p99": 47.17880000000059
+        }
+      },
+      "parity": {
+        "checkedVectors": 363,
+        "maxAbs": 0.0000019073486328125,
+        "badValues": 0,
+        "atol": 0.0001,
+        "rtol": 0.001
+      },
+      "mixedVerified": false,
+      "passed": true,
+      "samples": [
+        {
+          "contributions": [
+            {
+              "vendor": "nvidia",
+              "backend": "d3d11",
+              "adapter": "NVIDIA GeForce RTX 5090",
+              "index": 0,
+              "consumedExperts": 5,
+              "measuredGpuMs": 0.111584
+            },
+            {
+              "vendor": "nvidia",
+              "backend": "cuda",
+              "adapter": "NVIDIA GeForce RTX 5090",
+              "index": 0,
+              "consumedExperts": 5,
+              "measuredGpuMs": 0.17110399715602398
+            }
+          ],
+          "wallMs": 55.28520000000026,
+          "routerMs": 4.690000000000055,
+          "expertWallMs": 10.141300000000228,
+          "combineAndSharedMs": 40.453899999999976
+        },
+        {
+          "contributions": [
+            {
+              "vendor": "nvidia",
+              "backend": "d3d11",
+              "adapter": "NVIDIA GeForce RTX 5090",
+              "index": 0,
+              "consumedExperts": 5,
+              "measuredGpuMs": 0.11894400000000002
+            },
+            {
+              "vendor": "nvidia",
+              "backend": "cuda",
+              "adapter": "NVIDIA GeForce RTX 5090",
+              "index": 0,
+              "consumedExperts": 5,
+              "measuredGpuMs": 0.6114559751003981
+            }
+          ],
+          "wallMs": 49.165100000000166,
+          "routerMs": 4.532000000000153,
+          "expertWallMs": 4.340599999999995,
+          "combineAndSharedMs": 40.29250000000002
+        },
+        {
+          "contributions": [
+            {
+              "vendor": "nvidia",
+              "backend": "d3d11",
+              "adapter": "NVIDIA GeForce RTX 5090",
+              "index": 0,
+              "consumedExperts": 5,
+              "measuredGpuMs": 0.110432
+            },
+            {
+              "vendor": "nvidia",
+              "backend": "cuda",
+              "adapter": "NVIDIA GeForce RTX 5090",
+              "index": 0,
+              "consumedExperts": 5,
+              "measuredGpuMs": 0.2978880014270544
+            }
+          ],
+          "wallMs": 45.66869999999972,
+          "routerMs": 4.278099999999995,
+          "expertWallMs": 4.639499999999771,
+          "combineAndSharedMs": 36.75109999999995
+        },
+        {
+          "contributions": [
+            {
+              "vendor": "nvidia",
+              "backend": "d3d11",
+              "adapter": "NVIDIA GeForce RTX 5090",
+              "index": 0,
+              "consumedExperts": 5,
+              "measuredGpuMs": 0.11260799999999999
+            },
+            {
+              "vendor": "nvidia",
+              "backend": "cuda",
+              "adapter": "NVIDIA GeForce RTX 5090",
+              "index": 0,
+              "consumedExperts": 5,
+              "measuredGpuMs": 0.12467199936509132
+            }
+          ],
+          "wallMs": 54.35259999999971,
+          "routerMs": 4.760099999999966,
+          "expertWallMs": 3.9005999999999403,
+          "combineAndSharedMs": 45.691899999999805
+        },
+        {
+          "contributions": [
+            {
+              "vendor": "nvidia",
+              "backend": "d3d11",
+              "adapter": "NVIDIA GeForce RTX 5090",
+              "index": 0,
+              "consumedExperts": 5,
+              "measuredGpuMs": 0.11232
+            },
+            {
+              "vendor": "nvidia",
+              "backend": "cuda",
+              "adapter": "NVIDIA GeForce RTX 5090",
+              "index": 0,
+              "consumedExperts": 5,
+              "measuredGpuMs": 0.5395840033888817
+            }
+          ],
+          "wallMs": 51.458000000000084,
+          "routerMs": 9.06710000000021,
+          "expertWallMs": 5.382399999999961,
+          "combineAndSharedMs": 37.00849999999991
+        },
+        {
+          "contributions": [
+            {
+              "vendor": "nvidia",
+              "backend": "d3d11",
+              "adapter": "NVIDIA GeForce RTX 5090",
+              "index": 0,
+              "consumedExperts": 5,
+              "measuredGpuMs": 0.11305599999999999
+            },
+            {
+              "vendor": "nvidia",
+              "backend": "cuda",
+              "adapter": "NVIDIA GeForce RTX 5090",
+              "index": 0,
+              "consumedExperts": 5,
+              "measuredGpuMs": 0.12787199951708317
+            }
+          ],
+          "wallMs": 46.154999999999745,
+          "routerMs": 4.566899999999805,
+          "expertWallMs": 4.51720000000023,
+          "combineAndSharedMs": 37.07089999999971
+        },
+        {
+          "contributions": [
+            {
+              "vendor": "nvidia",
+              "backend": "d3d11",
+              "adapter": "NVIDIA GeForce RTX 5090",
+              "index": 0,
+              "consumedExperts": 5,
+              "measuredGpuMs": 0.115232
+            },
+            {
+              "vendor": "nvidia",
+              "backend": "cuda",
+              "adapter": "NVIDIA GeForce RTX 5090",
+              "index": 0,
+              "consumedExperts": 5,
+              "measuredGpuMs": 0.12428800016641617
+            }
+          ],
+          "wallMs": 44.38630000000012,
+          "routerMs": 4.32990000000018,
+          "expertWallMs": 5.7029999999999745,
+          "combineAndSharedMs": 34.353399999999965
+        },
+        {
+          "contributions": [
+            {
+              "vendor": "nvidia",
+              "backend": "d3d11",
+              "adapter": "NVIDIA GeForce RTX 5090",
+              "index": 0,
+              "consumedExperts": 5,
+              "measuredGpuMs": 0.11510400000000001
+            },
+            {
+              "vendor": "nvidia",
+              "backend": "cuda",
+              "adapter": "NVIDIA GeForce RTX 5090",
+              "index": 0,
+              "consumedExperts": 5,
+              "measuredGpuMs": 0.12697600200772285
+            }
+          ],
+          "wallMs": 42.4699999999998,
+          "routerMs": 3.708900000000085,
+          "expertWallMs": 5.300099999999929,
+          "combineAndSharedMs": 33.460999999999785
+        },
+        {
+          "contributions": [
+            {
+              "vendor": "nvidia",
+              "backend": "d3d11",
+              "adapter": "NVIDIA GeForce RTX 5090",
+              "index": 0,
+              "consumedExperts": 5,
+              "measuredGpuMs": 0.11296
+            },
+            {
+              "vendor": "nvidia",
+              "backend": "cuda",
+              "adapter": "NVIDIA GeForce RTX 5090",
+              "index": 0,
+              "consumedExperts": 5,
+              "measuredGpuMs": 0.48608000949025154
+            }
+          ],
+          "wallMs": 45.55069999999978,
+          "routerMs": 4.7091999999997824,
+          "expertWallMs": 3.18730000000005,
+          "combineAndSharedMs": 37.654199999999946
+        },
+        {
+          "contributions": [
+            {
+              "vendor": "nvidia",
+              "backend": "d3d11",
+              "adapter": "NVIDIA GeForce RTX 5090",
+              "index": 0,
+              "consumedExperts": 5,
+              "measuredGpuMs": 0.11273599999999999
+            },
+            {
+              "vendor": "nvidia",
+              "backend": "cuda",
+              "adapter": "NVIDIA GeForce RTX 5090",
+              "index": 0,
+              "consumedExperts": 5,
+              "measuredGpuMs": 0.18531199730932713
+            }
+          ],
+          "wallMs": 45.809299999999894,
+          "routerMs": 4.022300000000087,
+          "expertWallMs": 3.437199999999848,
+          "combineAndSharedMs": 38.34979999999996
+        },
+        {
+          "contributions": [
+            {
+              "vendor": "nvidia",
+              "backend": "d3d11",
+              "adapter": "NVIDIA GeForce RTX 5090",
+              "index": 0,
+              "consumedExperts": 5,
+              "measuredGpuMs": 0.114432
+            },
+            {
+              "vendor": "nvidia",
+              "backend": "cuda",
+              "adapter": "NVIDIA GeForce RTX 5090",
+              "index": 0,
+              "consumedExperts": 5,
+              "measuredGpuMs": 0.16076799854636192
+            }
+          ],
+          "wallMs": 53.33629999999994,
+          "routerMs": 7.921200000000226,
+          "expertWallMs": 3.6309000000001106,
+          "combineAndSharedMs": 41.7841999999996
+        },
+        {
+          "contributions": [
+            {
+              "vendor": "nvidia",
+              "backend": "d3d11",
+              "adapter": "NVIDIA GeForce RTX 5090",
+              "index": 0,
+              "consumedExperts": 5,
+              "measuredGpuMs": 0.116448
+            },
+            {
+              "vendor": "nvidia",
+              "backend": "cuda",
+              "adapter": "NVIDIA GeForce RTX 5090",
+              "index": 0,
+              "consumedExperts": 5,
+              "measuredGpuMs": 0.12175999768078327
+            }
+          ],
+          "wallMs": 44.093299999999545,
+          "routerMs": 5.595100000000002,
+          "expertWallMs": 5.49310000000014,
+          "combineAndSharedMs": 33.0050999999994
+        },
+        {
+          "contributions": [
+            {
+              "vendor": "nvidia",
+              "backend": "d3d11",
+              "adapter": "NVIDIA GeForce RTX 5090",
+              "index": 0,
+              "consumedExperts": 5,
+              "measuredGpuMs": 0.114912
+            },
+            {
+              "vendor": "nvidia",
+              "backend": "cuda",
+              "adapter": "NVIDIA GeForce RTX 5090",
+              "index": 0,
+              "consumedExperts": 5,
+              "measuredGpuMs": 0.4159359969198704
+            }
+          ],
+          "wallMs": 53.7516999999998,
+          "routerMs": 5.8288000000002285,
+          "expertWallMs": 4.149099999999635,
+          "combineAndSharedMs": 43.77379999999994
+        },
+        {
+          "contributions": [
+            {
+              "vendor": "nvidia",
+              "backend": "d3d11",
+              "adapter": "NVIDIA GeForce RTX 5090",
+              "index": 0,
+              "consumedExperts": 5,
+              "measuredGpuMs": 0.1176
+            },
+            {
+              "vendor": "nvidia",
+              "backend": "cuda",
+              "adapter": "NVIDIA GeForce RTX 5090",
+              "index": 0,
+              "consumedExperts": 5,
+              "measuredGpuMs": 0.23164799623191357
+            }
+          ],
+          "wallMs": 50.12800000000061,
+          "routerMs": 4.592100000000755,
+          "expertWallMs": 5.7739999999994325,
+          "combineAndSharedMs": 39.76190000000042
+        },
+        {
+          "contributions": [
+            {
+              "vendor": "nvidia",
+              "backend": "d3d11",
+              "adapter": "NVIDIA GeForce RTX 5090",
+              "index": 0,
+              "consumedExperts": 5,
+              "measuredGpuMs": 0.110304
+            },
+            {
+              "vendor": "nvidia",
+              "backend": "cuda",
+              "adapter": "NVIDIA GeForce RTX 5090",
+              "index": 0,
+              "consumedExperts": 5,
+              "measuredGpuMs": 0.2006720006465912
+            }
+          ],
+          "wallMs": 52.93459999999959,
+          "routerMs": 4.716800000000148,
+          "expertWallMs": 3.0769000000000233,
+          "combineAndSharedMs": 45.14089999999942
+        },
+        {
+          "contributions": [
+            {
+              "vendor": "nvidia",
+              "backend": "d3d11",
+              "adapter": "NVIDIA GeForce RTX 5090",
+              "index": 0,
+              "consumedExperts": 5,
+              "measuredGpuMs": 0.114944
+            },
+            {
+              "vendor": "nvidia",
+              "backend": "cuda",
+              "adapter": "NVIDIA GeForce RTX 5090",
+              "index": 0,
+              "consumedExperts": 5,
+              "measuredGpuMs": 0.2457599975168705
+            }
+          ],
+          "wallMs": 57.23370000000068,
+          "routerMs": 5.347400000000562,
+          "expertWallMs": 4.707499999999527,
+          "combineAndSharedMs": 47.17880000000059
+        },
+        {
+          "contributions": [
+            {
+              "vendor": "nvidia",
+              "backend": "d3d11",
+              "adapter": "NVIDIA GeForce RTX 5090",
+              "index": 0,
+              "consumedExperts": 5,
+              "measuredGpuMs": 0.113088
+            },
+            {
+              "vendor": "nvidia",
+              "backend": "cuda",
+              "adapter": "NVIDIA GeForce RTX 5090",
+              "index": 0,
+              "consumedExperts": 5,
+              "measuredGpuMs": 0.14790399745106697
+            }
+          ],
+          "wallMs": 53.098399999999856,
+          "routerMs": 4.733599999999569,
+          "expertWallMs": 4.45890000000054,
+          "combineAndSharedMs": 43.90589999999975
+        },
+        {
+          "contributions": [
+            {
+              "vendor": "nvidia",
+              "backend": "d3d11",
+              "adapter": "NVIDIA GeForce RTX 5090",
+              "index": 0,
+              "consumedExperts": 5,
+              "measuredGpuMs": 0.109984
+            },
+            {
+              "vendor": "nvidia",
+              "backend": "cuda",
+              "adapter": "NVIDIA GeForce RTX 5090",
+              "index": 0,
+              "consumedExperts": 5,
+              "measuredGpuMs": 0.17110400274395943
+            }
+          ],
+          "wallMs": 48.99250000000029,
+          "routerMs": 4.369300000000294,
+          "expertWallMs": 3.0585000000000946,
+          "combineAndSharedMs": 41.5646999999999
+        },
+        {
+          "contributions": [
+            {
+              "vendor": "nvidia",
+              "backend": "d3d11",
+              "adapter": "NVIDIA GeForce RTX 5090",
+              "index": 0,
+              "consumedExperts": 5,
+              "measuredGpuMs": 0.118752
+            },
+            {
+              "vendor": "nvidia",
+              "backend": "cuda",
+              "adapter": "NVIDIA GeForce RTX 5090",
+              "index": 0,
+              "consumedExperts": 5,
+              "measuredGpuMs": 0.38998399302363396
+            }
+          ],
+          "wallMs": 46.08100000000013,
+          "routerMs": 3.7047999999995227,
+          "expertWallMs": 3.589100000000144,
+          "combineAndSharedMs": 38.787100000000464
+        },
+        {
+          "contributions": [
+            {
+              "vendor": "nvidia",
+              "backend": "d3d11",
+              "adapter": "NVIDIA GeForce RTX 5090",
+              "index": 0,
+              "consumedExperts": 5,
+              "measuredGpuMs": 0.115104
+            },
+            {
+              "vendor": "nvidia",
+              "backend": "cuda",
+              "adapter": "NVIDIA GeForce RTX 5090",
+              "index": 0,
+              "consumedExperts": 5,
+              "measuredGpuMs": 0.8852800149470568
+            }
+          ],
+          "wallMs": 51.79410000000007,
+          "routerMs": 5.426099999999678,
+          "expertWallMs": 3.866800000000694,
+          "combineAndSharedMs": 42.5011999999997
+        },
+        {
+          "contributions": [
+            {
+              "vendor": "nvidia",
+              "backend": "d3d11",
+              "adapter": "NVIDIA GeForce RTX 5090",
+              "index": 0,
+              "consumedExperts": 5,
+              "measuredGpuMs": 0.112896
+            },
+            {
+              "vendor": "nvidia",
+              "backend": "cuda",
+              "adapter": "NVIDIA GeForce RTX 5090",
+              "index": 0,
+              "consumedExperts": 5,
+              "measuredGpuMs": 0.3211520053446293
+            }
+          ],
+          "wallMs": 50.54820000000018,
+          "routerMs": 5.824800000000323,
+          "expertWallMs": 2.813799999999901,
+          "combineAndSharedMs": 41.909599999999955
+        },
+        {
+          "contributions": [
+            {
+              "vendor": "nvidia",
+              "backend": "d3d11",
+              "adapter": "NVIDIA GeForce RTX 5090",
+              "index": 0,
+              "consumedExperts": 5,
+              "measuredGpuMs": 0.120448
+            },
+            {
+              "vendor": "nvidia",
+              "backend": "cuda",
+              "adapter": "NVIDIA GeForce RTX 5090",
+              "index": 0,
+              "consumedExperts": 5,
+              "measuredGpuMs": 1.2307520546019077
+            }
+          ],
+          "wallMs": 45.44620000000032,
+          "routerMs": 4.919499999999971,
+          "expertWallMs": 5.183399999999892,
+          "combineAndSharedMs": 35.343300000000454
+        },
+        {
+          "contributions": [
+            {
+              "vendor": "nvidia",
+              "backend": "d3d11",
+              "adapter": "NVIDIA GeForce RTX 5090",
+              "index": 0,
+              "consumedExperts": 5,
+              "measuredGpuMs": 0.11235200000000001
+            },
+            {
+              "vendor": "nvidia",
+              "backend": "cuda",
+              "adapter": "NVIDIA GeForce RTX 5090",
+              "index": 0,
+              "consumedExperts": 5,
+              "measuredGpuMs": 0.35529600456357
+            }
+          ],
+          "wallMs": 51.15890000000036,
+          "routerMs": 5.165799999999763,
+          "expertWallMs": 3.2497000000003027,
+          "combineAndSharedMs": 42.74340000000029
+        },
+        {
+          "contributions": [
+            {
+              "vendor": "nvidia",
+              "backend": "d3d11",
+              "adapter": "NVIDIA GeForce RTX 5090",
+              "index": 0,
+              "consumedExperts": 5,
+              "measuredGpuMs": 0.10988799999999999
+            },
+            {
+              "vendor": "nvidia",
+              "backend": "cuda",
+              "adapter": "NVIDIA GeForce RTX 5090",
+              "index": 0,
+              "consumedExperts": 5,
+              "measuredGpuMs": 0.16304000094532967
+            }
+          ],
+          "wallMs": 48.97599999999966,
+          "routerMs": 5.778299999999945,
+          "expertWallMs": 3.566399999999703,
+          "combineAndSharedMs": 39.63130000000001
+        },
+        {
+          "contributions": [
+            {
+              "vendor": "nvidia",
+              "backend": "d3d11",
+              "adapter": "NVIDIA GeForce RTX 5090",
+              "index": 0,
+              "consumedExperts": 5,
+              "measuredGpuMs": 0.114048
+            },
+            {
+              "vendor": "nvidia",
+              "backend": "cuda",
+              "adapter": "NVIDIA GeForce RTX 5090",
+              "index": 0,
+              "consumedExperts": 5,
+              "measuredGpuMs": 0.1231359988451004
+            }
+          ],
+          "wallMs": 51.19769999999971,
+          "routerMs": 4.546699999999873,
+          "expertWallMs": 4.735400000000482,
+          "combineAndSharedMs": 41.91559999999936
+        },
+        {
+          "contributions": [
+            {
+              "vendor": "nvidia",
+              "backend": "d3d11",
+              "adapter": "NVIDIA GeForce RTX 5090",
+              "index": 0,
+              "consumedExperts": 5,
+              "measuredGpuMs": 0.11110400000000001
+            },
+            {
+              "vendor": "nvidia",
+              "backend": "cuda",
+              "adapter": "NVIDIA GeForce RTX 5090",
+              "index": 0,
+              "consumedExperts": 5,
+              "measuredGpuMs": 0.19916799664497375
+            }
+          ],
+          "wallMs": 42.27090000000044,
+          "routerMs": 3.6971000000003187,
+          "expertWallMs": 3.2465000000001965,
+          "combineAndSharedMs": 35.32729999999992
+        },
+        {
+          "contributions": [
+            {
+              "vendor": "nvidia",
+              "backend": "d3d11",
+              "adapter": "NVIDIA GeForce RTX 5090",
+              "index": 0,
+              "consumedExperts": 5,
+              "measuredGpuMs": 0.11248
+            },
+            {
+              "vendor": "nvidia",
+              "backend": "cuda",
+              "adapter": "NVIDIA GeForce RTX 5090",
+              "index": 0,
+              "consumedExperts": 5,
+              "measuredGpuMs": 0.12806399911642075
+            }
+          ],
+          "wallMs": 48.290100000000166,
+          "routerMs": 5.831999999999425,
+          "expertWallMs": 2.8936000000003332,
+          "combineAndSharedMs": 39.56450000000041
+        },
+        {
+          "contributions": [
+            {
+              "vendor": "nvidia",
+              "backend": "d3d11",
+              "adapter": "NVIDIA GeForce RTX 5090",
+              "index": 0,
+              "consumedExperts": 5,
+              "measuredGpuMs": 0.112
+            },
+            {
+              "vendor": "nvidia",
+              "backend": "cuda",
+              "adapter": "NVIDIA GeForce RTX 5090",
+              "index": 0,
+              "consumedExperts": 5,
+              "measuredGpuMs": 0.13023999892175198
+            }
+          ],
+          "wallMs": 43.954900000000634,
+          "routerMs": 4.893600000000333,
+          "expertWallMs": 3.3099999999994907,
+          "combineAndSharedMs": 35.75130000000081
+        },
+        {
+          "contributions": [
+            {
+              "vendor": "nvidia",
+              "backend": "d3d11",
+              "adapter": "NVIDIA GeForce RTX 5090",
+              "index": 0,
+              "consumedExperts": 5,
+              "measuredGpuMs": 0.1096
+            },
+            {
+              "vendor": "nvidia",
+              "backend": "cuda",
+              "adapter": "NVIDIA GeForce RTX 5090",
+              "index": 0,
+              "consumedExperts": 5,
+              "measuredGpuMs": 1.0921600069850683
+            }
+          ],
+          "wallMs": 50.980900000000474,
+          "routerMs": 5.3858000000000175,
+          "expertWallMs": 7.366300000000592,
+          "combineAndSharedMs": 38.228799999999865
+        },
+        {
+          "contributions": [
+            {
+              "vendor": "nvidia",
+              "backend": "d3d11",
+              "adapter": "NVIDIA GeForce RTX 5090",
+              "index": 0,
+              "consumedExperts": 5,
+              "measuredGpuMs": 0.117088
+            },
+            {
+              "vendor": "nvidia",
+              "backend": "cuda",
+              "adapter": "NVIDIA GeForce RTX 5090",
+              "index": 0,
+              "consumedExperts": 5,
+              "measuredGpuMs": 0.17919999733567238
+            }
+          ],
+          "wallMs": 43.60180000000037,
+          "routerMs": 5.125500000000102,
+          "expertWallMs": 3.6382000000003245,
+          "combineAndSharedMs": 34.83809999999994
+        }
+      ]
+    }
+  ]
+}

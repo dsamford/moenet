@@ -1,0 +1,3 @@
+mode,engine,runs,meanSeconds,medianSeconds,first,decode,tps,residualMB,coordinatorMB,crossOsMB,diagnosticBytes,transfers,calls,accepted,drafted,trimmed,tokens,matchedTokens,matchedLogits
+compact,native,2,206.586248,206.586248,188.367444,18.218804,0.232348,657.070208,657.070208,328.535104,0,392,196,64,78,14,96,92,0
+direct,native,2,197.917635,197.917635,181.734362,16.183273,0.242525,410.48456,164.193824,328.387648,7840,245,49,64,76,12,96,92,0

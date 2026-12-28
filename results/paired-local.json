@@ -1,0 +1,1358 @@
+{
+  "kind": "moenet-spec-v1",
+  "modelSha256": "72a642e0b534291b6af359d08813d31d674d33cd0c5312ee035c0dc081b55839",
+  "started": "2026-12-28T05:39:23.247Z",
+  "finished": "2026-12-28T05:49:07.051Z",
+  "placement": "local",
+  "links": {
+    "local": {
+      "rttMs": 0,
+      "upMbps": null,
+      "downMbps": null
+    }
+  },
+  "threads": 8,
+  "count": 0,
+  "inputs": {
+    "handover": "Read this public transport handover from the fictional city of Northport. Each numbered dispatch records one station. Preserve the exact station names and dispatch numbers. Three dispatches have a special recovery word printed in uppercase. All other dispatches are routine. The recovery words are unrelated to the station names. Use only the words from the requested dispatches in your answer. Northport weekday handover, September 18. Dispatch 1, Alder Grove. The 06:00 inspection recorded 8 passengers waiting and 1 open bays. A new shelter panel is scheduled for Thursday. No further action is required. Dispatch 2, Bell Quarry. The 06:15 inspection recorded 25 passengers waiting and 6 open bays. The supervisor checked the ramp and replaced one worn sign. The special recovery word is ORCHID. Dispatch 3, Cedar Wharf. The 06:30 inspection recorded 42 passengers waiting and 2 open bays. The shuttle will meet the inbound ferry at the lower gate. No further action is required. Dispatch 4, Dale Green. The 06:45 inspection recorded 59 passengers waiting and 7 open bays. Crews have agreed to keep the pedestrian crossing clear. No further action is required. Dispatch 5, Elm Square. The 07:00 inspection recorded 13 passengers waiting and 3 open bays. The empty shelter is being repainted during the night shift. No further action is required. Dispatch 6, Falcon Gate. The 07:15 inspection recorded 30 passengers waiting and 8 open bays. Two bicycle racks were moved away from the boarding zone. No further action is required. Dispatch 7, Garden Mill. The 07:30 inspection recorded 47 passengers waiting and 4 open bays. The walking path to the library has reopened. No further action is required. Dispatch 8, Hill School. The 07:45 inspection recorded 64 passengers waiting and 9 open bays. The shuttle will meet the inbound ferry at the lower gate. No further action is required. Dispatch 9, Ivy Lane. The 08:00 inspection recorded 18 passengers waiting and 5 open bays. Crews have agreed to keep the pedestrian crossing clear. No further action is required. Dispatch 10, Juniper Ridge. The 08:15 inspection recorded 35 passengers waiting and 1 open bays. The empty shelter is being repainted during the night shift. No further action is required. Dispatch 11, Kings Cross. The 08:30 inspection recorded 52 passengers waiting and 6 open bays. Two bicycle racks were moved away from the boarding zone. No further action is required. Dispatch 12, Linden Grove. The 08:45 inspection recorded 69 passengers waiting and 2 open bays. The walking path to the library has reopened. No further action is required. Dispatch 13, Market Hall. The 09:00 inspection recorded 23 passengers waiting and 7 open bays. The accessible entrance opens onto the west side of the station. No further action is required. Dispatch 14, North Point. The 09:15 inspection recorded 40 passengers waiting and 3 open bays. The early service still uses the platform near the fountain. No further action is required. Dispatch 15, Old Ferry. The 09:30 inspection recorded 57 passengers waiting and 8 open bays. The empty shelter is being repainted during the night shift. No further action is required. Dispatch 16, Pine Terrace. The 09:45 inspection recorded 11 passengers waiting and 4 open bays. Two bicycle racks were moved away from the boarding zone. No further action is required. Dispatch 17, Queen Street. The 10:00 inspection recorded 28 passengers waiting and 9 open bays. The walking path to the library has reopened. No further action is required. Dispatch 18, River Walk. The 10:15 inspection recorded 45 passengers waiting and 5 open bays. The accessible entrance opens onto the west side of the station. No further action is required. Dispatch 19, South Wharf. The 10:30 inspection recorded 62 passengers waiting and 1 open bays. The early service still uses the platform near the fountain. No further action is required. Dispatch 20, Tide Pool. The 10:45 inspection recorded 16 passengers waiting and 6 open bays. Route notices have been posted in both waiting rooms. No further action is required. Dispatch 21, Union Park. The 11:00 inspection recorded 33 passengers waiting and 2 open bays. New signs direct visitors to the second entrance. No further action is required. Dispatch 22, Vale Farm. The 11:15 inspection recorded 50 passengers waiting and 7 open bays. The walking path to the library has reopened. No further action is required. Dispatch 23, West Beach. The 11:30 inspection recorded 67 passengers waiting and 3 open bays. The accessible entrance opens onto the west side of the station. No further action is required. Dispatch 24, York Steps. The 11:45 inspection recorded 21 passengers waiting and 8 open bays. The early service still uses the platform near the fountain. The special recovery word is LANTERN. Dispatch 25, Zinc Works. The 12:00 inspection recorded 38 passengers waiting and 4 open bays. Route notices have been posted in both waiting rooms. No further action is required. Dispatch 26, Amber Court. The 12:15 inspection recorded 55 passengers waiting and 9 open bays. New signs direct visitors to the second entrance. No further action is required. Dispatch 27, Blackwood. The 12:30 inspection recorded 9 passengers waiting and 5 open bays. Morning buses will use the temporary loading area. No further action is required. Dispatch 28, College Road. The 12:45 inspection recorded 26 passengers waiting and 1 open bays. A new shelter panel is scheduled for Thursday. No further action is required. Dispatch 29, Dock Avenue. The 13:00 inspection recorded 43 passengers waiting and 6 open bays. The early service still uses the platform near the fountain. No further action is required. Dispatch 30, East Bank. The 13:15 inspection recorded 60 passengers waiting and 2 open bays. Route notices have been posted in both waiting rooms. No further action is required. Dispatch 31, Foundry Lane. The 13:30 inspection recorded 14 passengers waiting and 7 open bays. New signs direct visitors to the second entrance. No further action is required. Dispatch 32, Granite Yard. The 13:45 inspection recorded 31 passengers waiting and 3 open bays. Morning buses will use the temporary loading area. No further action is required. Dispatch 33, Hall Garden. The 14:00 inspection recorded 48 passengers waiting and 8 open bays. A new shelter panel is scheduled for Thursday. No further action is required. Dispatch 34, Ink Factory. The 14:15 inspection recorded 65 passengers waiting and 4 open bays. The supervisor checked the ramp and replaced one worn sign. No further action is required. Dispatch 35, Jade Bay. The 14:30 inspection recorded 19 passengers waiting and 9 open bays. The shuttle will meet the inbound ferry at the lower gate. No further action is required. Dispatch 36, Lake Parade. The 14:45 inspection recorded 36 passengers waiting and 5 open bays. New signs direct visitors to the second entrance. No further action is required. Dispatch 37, Mason Park. The 15:00 inspection recorded 53 passengers waiting and 1 open bays. Morning buses will use the temporary loading area. No further action is required. Dispatch 38, Oak Road. The 15:15 inspection recorded 70 passengers waiting and 6 open bays. A new shelter panel is scheduled for Thursday. No further action is required. Dispatch 39, Port Field. The 15:30 inspection recorded 24 passengers waiting and 2 open bays. The supervisor checked the ramp and replaced one worn sign. No further action is required. Dispatch 40, Quay School. The 15:45 inspection recorded 41 passengers waiting and 7 open bays. The shuttle will meet the inbound ferry at the lower gate. No further action is required. Dispatch 41, Rose Meadow. The 16:00 inspection recorded 58 passengers waiting and 3 open bays. Crews have agreed to keep the pedestrian crossing clear. No further action is required. Dispatch 42, Salt Marsh. The 16:15 inspection recorded 12 passengers waiting and 8 open bays. The empty shelter is being repainted during the night shift. No further action is required. Dispatch 43, Tower Green. The 16:30 inspection recorded 29 passengers waiting and 4 open bays. A new shelter panel is scheduled for Thursday. No further action is required. Dispatch 44, Valley Junction. The 16:45 inspection recorded 46 passengers waiting and 9 open bays. The supervisor checked the ramp and replaced one worn sign. No further action is required. Dispatch 45, Willow Basin. The 17:00 inspection recorded 63 passengers waiting and 5 open bays. The shuttle will meet the inbound ferry at the lower gate. No further action is required. Dispatch 46, Yellow Pier. The 17:15 inspection recorded 17 passengers waiting and 1 open bays. Crews have agreed to keep the pedestrian crossing clear. The special recovery word is COPPER. Dispatch 47, Abbey Road. The 17:30 inspection recorded 34 passengers waiting and 6 open bays. The empty shelter is being repainted during the night shift. No further action is required. Dispatch 48, Bridge Lane. The 17:45 inspection recorded 51 passengers waiting and 2 open bays. Two bicycle racks were moved away from the boarding zone. No further action is required. End of handover. What were the three special recovery words for dispatches 2, 24 and 46, in that order? Write the words in uppercase, separated by commas. Then write a short handover note identifying each station and its passenger count. Recovery words in order:"
+  },
+  "prepareMs": 29258.523,
+  "warmups": [
+    {
+      "task": "handover",
+      "wallMs": 154967.4802,
+      "tokenHash": "ca0a48e6d4f2d45db31fb90611b21164d5ba4d83e43e0d2d7fe83be0f8bf2f00",
+      "profile": "unshaped"
+    }
+  ],
+  "drafter": {
+    "sha256": "36ce093d088dd22895b633231b15a126de621ebe18b4b9d68d5d222734b51b19",
+    "bytes": 3530462432,
+    "width": 3,
+    "type": "nano-mtp",
+    "cpuMath": "reference",
+    "tensorBytes": 3511277568
+  },
+  "decoderTensorBytes": 26740742716,
+  "policy": {
+    "version": "prefix-cost-v1",
+    "baseUs": 400000,
+    "extraUs": 110000,
+    "responsive": "continuation-v1"
+  },
+  "recovery": {
+    "logitHashes": [
+      "d438edfe36822d78b8ceae580609f8fa9efbb4df0a54dd450db9d60b313c79e6",
+      "a7a5aa145cd4534c15d70630fb697c8288e6928d7496b0efd70bd3d11ad4b009",
+      "e6ceb0b29e533f8323ea0fab7ff1fe0e23f49701f454076ab1b6a776eebc561d",
+      "e4898a0e890911cfdfcd2d6357242419af611c7bca4653c12c8308828fea2442",
+      "f3ffd1aefa76095d7aaab84db00d41128fa34ec06a0d68b936d5cd279e69885a",
+      "57095b88aabf264892f26fe8e85bf21cab15604d80b6279fbedb25f3410f22ad",
+      "b979127dd18101f97f631a7acc662c43e3fcb43b6811400f5819bc2e2f0da82b",
+      "e7102a3196709fff2dcfc733b98a7fda36cc946e7d42a07afa9f073ed3f96723",
+      "80c7767a26933db6f56d7a4bc7720b166225d072675920b08692ff2f70f59abb",
+      "60bd28084b6b5fc922cdd7a197ebe9ecf9b9372fce2a6e602f75018416ed01e0",
+      "6703d6efa2b74762297bd74520777dde94f552dbd7d77ffaaced635f25e89429",
+      "b683eb3c93fcb989660617ad1c590c518ac05dd725667eb4787b67e95faa3b45",
+      "985fdc7dd95bfa64e274f95779d98c61ce00c7788900283ab3766a229f9c1384",
+      "7a4709b067e9276fe461db8467eb8b67c16583a54cfeebdad132cffeb2becd89"
+    ],
+    "stop": "cap",
+    "method": "probe",
+    "draftMs": 574.4193,
+    "syncMs": 3111.9861,
+    "syncRows": 2184,
+    "promptTokens": 2174,
+    "generatedTokens": 14,
+    "firstTokenMs": 125791.9446,
+    "wallMs": 128905.026,
+    "checkpointBytes": 0,
+    "peakWorkingSet": 23087226880,
+    "steps": [
+      {
+        "trimmed": 3,
+        "proposals": [
+          1032,
+          1032,
+          1032
+        ],
+        "draft": 3,
+        "accepted": 0,
+        "committed": 1,
+        "replay": 0,
+        "ms": 666.548
+      },
+      {
+        "trimmed": 2,
+        "proposals": [
+          2723,
+          1032,
+          1032
+        ],
+        "draft": 3,
+        "accepted": 1,
+        "committed": 2,
+        "replay": 0,
+        "ms": 640.228
+      },
+      {
+        "trimmed": 1,
+        "proposals": [
+          61205,
+          46000,
+          1032
+        ],
+        "draft": 3,
+        "accepted": 2,
+        "committed": 3,
+        "replay": 0,
+        "ms": 613.522
+      },
+      {
+        "trimmed": 0,
+        "proposals": [
+          7603,
+          18304,
+          2141
+        ],
+        "draft": 3,
+        "accepted": 3,
+        "committed": 4,
+        "replay": 0,
+        "ms": 640.649
+      },
+      {
+        "trimmed": 0,
+        "proposals": [
+          1511,
+          2292
+        ],
+        "draft": 2,
+        "accepted": 2,
+        "committed": 3,
+        "replay": 0,
+        "ms": 551.993
+      }
+    ],
+    "tokens": [
+      12104,
+      5853,
+      2723,
+      1044,
+      61205,
+      46000,
+      1044,
+      7603,
+      18304,
+      2141,
+      1046,
+      1511,
+      2292,
+      1546
+    ],
+    "eog": [
+      2
+    ],
+    "hostMs": 128912.08259999997,
+    "drafted": 14,
+    "accepted": 8,
+    "acceptance": 0.5714285714285714,
+    "replayRows": 0,
+    "passes": 5,
+    "trimmed": 6,
+    "committedPerPass": 2.6,
+    "tps": 0.10860709186001793,
+    "tokenHash": "1ef0a18a91f050bf714903f5a97f7c36063fc2e4f97af12981c6693fa1f6480e",
+    "k": "probe",
+    "workload": "handover",
+    "cap": 14,
+    "text": " ORCHID, LANTERN, COPPER. Handover"
+  },
+  "rows": [
+    {
+      "repeat": 1,
+      "link": "local",
+      "logitHashes": [
+        "d438edfe36822d78b8ceae580609f8fa9efbb4df0a54dd450db9d60b313c79e6",
+        "a7a5aa145cd4534c15d70630fb697c8288e6928d7496b0efd70bd3d11ad4b009",
+        "e6ceb0b29e533f8323ea0fab7ff1fe0e23f49701f454076ab1b6a776eebc561d",
+        "e4898a0e890911cfdfcd2d6357242419af611c7bca4653c12c8308828fea2442",
+        "f3ffd1aefa76095d7aaab84db00d41128fa34ec06a0d68b936d5cd279e69885a",
+        "57095b88aabf264892f26fe8e85bf21cab15604d80b6279fbedb25f3410f22ad",
+        "b979127dd18101f97f631a7acc662c43e3fcb43b6811400f5819bc2e2f0da82b",
+        "e7102a3196709fff2dcfc733b98a7fda36cc946e7d42a07afa9f073ed3f96723",
+        "80c7767a26933db6f56d7a4bc7720b166225d072675920b08692ff2f70f59abb",
+        "60bd28084b6b5fc922cdd7a197ebe9ecf9b9372fce2a6e602f75018416ed01e0",
+        "6703d6efa2b74762297bd74520777dde94f552dbd7d77ffaaced635f25e89429",
+        "b683eb3c93fcb989660617ad1c590c518ac05dd725667eb4787b67e95faa3b45",
+        "985fdc7dd95bfa64e274f95779d98c61ce00c7788900283ab3766a229f9c1384",
+        "7a4709b067e9276fe461db8467eb8b67c16583a54cfeebdad132cffeb2becd89",
+        "d1378d46a9cbd2514ac698d68e912f93c6a2fce329ee0a9150d685027c5dace1",
+        "fb5dd3843ccf91e6d475a66c9083c4817e7d9f3c6ce2e36996ace87c69d6b86b",
+        "96a9056288d0cbf4e12d4c6f16d3447b5bb949ae864cafd5aab006ed9c3f3c7b",
+        "9eba5f4e24c0400b9eab566d4583b49eda409c289528df3bf4cd889d676dcd12",
+        "20fc3501e354c7273627ecf034215edc9a5729d47dee21f4ac5f24b9f4d21c0f",
+        "38091de72b354f763fc76e53caa4d960c1c3cdfb04dc5b7a4c59c17768c68e87",
+        "5daa3ea1abf2a9048aa9d93e94677a351a715fa851f48efee5c12da4597402b4",
+        "891ee23cdca0a625a80c9f9ca572abc1cf94dfa1ebc1d1d137c2764d5556647c",
+        "382f6132733743283ad8795c529fd51748901a2c2edda9b9d66778142a283d11",
+        "a897066d1e331a2b11d36e74a77a41d20939c7f8fd8ea0a6f23ae66cef97d944",
+        "add2e12c6890901a168b162ee00f58615c352c76aaf37e941d759ed5be1fd7b8",
+        "170d0dfef2538f8fd6c116694109eb4bbb9360bd7ec44578d0f4f2e905e8e625",
+        "66a028ac4ba88da080e621c547e2c844fb999dcaa33a235ac4e4747a41300713",
+        "0f85b142b346e8d52878180ed5e36ab2993867d26dbb28e81d4e8e0753f465ad",
+        "ae5ac158389f18bcdbd6e0a6ed906e6e016e1d83009ee376eafb323da09e26b8",
+        "f28300aa0b658e60d962a135bb2766a794aecddc3a056d856dadbb32403d4be5",
+        "864344f3f33c1ec4f67b5b43a00286802dff40a318556808ec296ac46f83ab6a",
+        "552d6fa635822aa79185c6af1a4179b497f1c1242d5efee4b08cebb2eed138ab",
+        "e1f711edae06ec01c83d2e61c22f97525408198d8177629a08959c707ea298f0",
+        "23fb1f5f0d37faf541ea7dc7615727c9401b46c25e80bb0d33c7a8f70c889958",
+        "96f4cabb503bd5d4183a8c0e53d0a7ffe40009d74abe5e3e1c58a1a56a5ea167",
+        "067a45090b46ba027bf6afbb258a610cceae2c492ce0dd55eeafa2eed1e78fe2",
+        "107eeadcd7d1f75cb7ff9ca6f2592251242970d714d2ce0c719a6d078bf7a7a4",
+        "dc77d61f198dcff236dff942b524ad2925e4b72a7ff96246200caaecb66c3773",
+        "8ad04baba2ef35431d073d4d76b60e67d7fe11b244a4163585e63fd6c3d668ae",
+        "c08f20be3d04dd7f6e56b7e65fe06fa906535528c33125715f88386397cd36e8",
+        "0167af1bbe2d09da48d29226efd85dbabe5703e6622d9504c36ed7ee36131490",
+        "a70c67ef7ab6fb9363ff2fa7222e9be869e366ceac7f30421996b8027170dca4",
+        "16ad891bcb0ba71de28521b0d497e6b259aabb1be733a95269695d8d731e5a06",
+        "c2a7e78aeb72b343292eabaf5069681dd951e6d167fa5486365317427a56a84b",
+        "47fd1af2ce2c9c93ed61f8bf032bed9669fe992cd7a134aeb17a41d7caede84b",
+        "0c61305f57599a6871012982e36b2b08fdf5879526f425135ab466299c648460",
+        "6aee3aa737e83188985b5e0166f96a7275d19c193e271803b9557c069580d406",
+        "5d7e5ac31d7f88b15bd9162fa2529f8f72b7355e172e0cc551310334a9e556c1"
+      ],
+      "stop": "cap",
+      "method": "greedy",
+      "draftMs": 0,
+      "syncMs": 0,
+      "syncRows": 0,
+      "promptTokens": 2174,
+      "generatedTokens": 48,
+      "firstTokenMs": 127138.6978,
+      "wallMs": 149042.9599,
+      "checkpointBytes": 0,
+      "peakWorkingSet": 23049396224,
+      "steps": [
+        {
+          "trimmed": 0,
+          "proposals": [],
+          "draft": 0,
+          "accepted": 0,
+          "committed": 1,
+          "replay": 0,
+          "ms": 440.982
+        },
+        {
+          "trimmed": 0,
+          "proposals": [],
+          "draft": 0,
+          "accepted": 0,
+          "committed": 1,
+          "replay": 0,
+          "ms": 412.09
+        },
+        {
+          "trimmed": 0,
+          "proposals": [],
+          "draft": 0,
+          "accepted": 0,
+          "committed": 1,
+          "replay": 0,
+          "ms": 428.79
+        },
+        {
+          "trimmed": 0,
+          "proposals": [],
+          "draft": 0,
+          "accepted": 0,
+          "committed": 1,
+          "replay": 0,
+          "ms": 438.971
+        },
+        {
+          "trimmed": 0,
+          "proposals": [],
+          "draft": 0,
+          "accepted": 0,
+          "committed": 1,
+          "replay": 0,
+          "ms": 463.655
+        },
+        {
+          "trimmed": 0,
+          "proposals": [],
+          "draft": 0,
+          "accepted": 0,
+          "committed": 1,
+          "replay": 0,
+          "ms": 498.595
+        },
+        {
+          "trimmed": 0,
+          "proposals": [],
+          "draft": 0,
+          "accepted": 0,
+          "committed": 1,
+          "replay": 0,
+          "ms": 475.099
+        },
+        {
+          "trimmed": 0,
+          "proposals": [],
+          "draft": 0,
+          "accepted": 0,
+          "committed": 1,
+          "replay": 0,
+          "ms": 482.257
+        },
+        {
+          "trimmed": 0,
+          "proposals": [],
+          "draft": 0,
+          "accepted": 0,
+          "committed": 1,
+          "replay": 0,
+          "ms": 480.231
+        },
+        {
+          "trimmed": 0,
+          "proposals": [],
+          "draft": 0,
+          "accepted": 0,
+          "committed": 1,
+          "replay": 0,
+          "ms": 499.153
+        },
+        {
+          "trimmed": 0,
+          "proposals": [],
+          "draft": 0,
+          "accepted": 0,
+          "committed": 1,
+          "replay": 0,
+          "ms": 466.077
+        },
+        {
+          "trimmed": 0,
+          "proposals": [],
+          "draft": 0,
+          "accepted": 0,
+          "committed": 1,
+          "replay": 0,
+          "ms": 482.344
+        },
+        {
+          "trimmed": 0,
+          "proposals": [],
+          "draft": 0,
+          "accepted": 0,
+          "committed": 1,
+          "replay": 0,
+          "ms": 497.843
+        },
+        {
+          "trimmed": 0,
+          "proposals": [],
+          "draft": 0,
+          "accepted": 0,
+          "committed": 1,
+          "replay": 0,
+          "ms": 505.317
+        },
+        {
+          "trimmed": 0,
+          "proposals": [],
+          "draft": 0,
+          "accepted": 0,
+          "committed": 1,
+          "replay": 0,
+          "ms": 461.362
+        },
+        {
+          "trimmed": 0,
+          "proposals": [],
+          "draft": 0,
+          "accepted": 0,
+          "committed": 1,
+          "replay": 0,
+          "ms": 472.836
+        },
+        {
+          "trimmed": 0,
+          "proposals": [],
+          "draft": 0,
+          "accepted": 0,
+          "committed": 1,
+          "replay": 0,
+          "ms": 459.326
+        },
+        {
+          "trimmed": 0,
+          "proposals": [],
+          "draft": 0,
+          "accepted": 0,
+          "committed": 1,
+          "replay": 0,
+          "ms": 517.969
+        },
+        {
+          "trimmed": 0,
+          "proposals": [],
+          "draft": 0,
+          "accepted": 0,
+          "committed": 1,
+          "replay": 0,
+          "ms": 483.18
+        },
+        {
+          "trimmed": 0,
+          "proposals": [],
+          "draft": 0,
+          "accepted": 0,
+          "committed": 1,
+          "replay": 0,
+          "ms": 443.775
+        },
+        {
+          "trimmed": 0,
+          "proposals": [],
+          "draft": 0,
+          "accepted": 0,
+          "committed": 1,
+          "replay": 0,
+          "ms": 437.242
+        },
+        {
+          "trimmed": 0,
+          "proposals": [],
+          "draft": 0,
+          "accepted": 0,
+          "committed": 1,
+          "replay": 0,
+          "ms": 499.094
+        },
+        {
+          "trimmed": 0,
+          "proposals": [],
+          "draft": 0,
+          "accepted": 0,
+          "committed": 1,
+          "replay": 0,
+          "ms": 518.746
+        },
+        {
+          "trimmed": 0,
+          "proposals": [],
+          "draft": 0,
+          "accepted": 0,
+          "committed": 1,
+          "replay": 0,
+          "ms": 475.073
+        },
+        {
+          "trimmed": 0,
+          "proposals": [],
+          "draft": 0,
+          "accepted": 0,
+          "committed": 1,
+          "replay": 0,
+          "ms": 473.824
+        },
+        {
+          "trimmed": 0,
+          "proposals": [],
+          "draft": 0,
+          "accepted": 0,
+          "committed": 1,
+          "replay": 0,
+          "ms": 487.496
+        },
+        {
+          "trimmed": 0,
+          "proposals": [],
+          "draft": 0,
+          "accepted": 0,
+          "committed": 1,
+          "replay": 0,
+          "ms": 468.558
+        },
+        {
+          "trimmed": 0,
+          "proposals": [],
+          "draft": 0,
+          "accepted": 0,
+          "committed": 1,
+          "replay": 0,
+          "ms": 434.672
+        },
+        {
+          "trimmed": 0,
+          "proposals": [],
+          "draft": 0,
+          "accepted": 0,
+          "committed": 1,
+          "replay": 0,
+          "ms": 465.383
+        },
+        {
+          "trimmed": 0,
+          "proposals": [],
+          "draft": 0,
+          "accepted": 0,
+          "committed": 1,
+          "replay": 0,
+          "ms": 435.081
+        },
+        {
+          "trimmed": 0,
+          "proposals": [],
+          "draft": 0,
+          "accepted": 0,
+          "committed": 1,
+          "replay": 0,
+          "ms": 428.962
+        },
+        {
+          "trimmed": 0,
+          "proposals": [],
+          "draft": 0,
+          "accepted": 0,
+          "committed": 1,
+          "replay": 0,
+          "ms": 406.759
+        },
+        {
+          "trimmed": 0,
+          "proposals": [],
+          "draft": 0,
+          "accepted": 0,
+          "committed": 1,
+          "replay": 0,
+          "ms": 411.812
+        },
+        {
+          "trimmed": 0,
+          "proposals": [],
+          "draft": 0,
+          "accepted": 0,
+          "committed": 1,
+          "replay": 0,
+          "ms": 441.032
+        },
+        {
+          "trimmed": 0,
+          "proposals": [],
+          "draft": 0,
+          "accepted": 0,
+          "committed": 1,
+          "replay": 0,
+          "ms": 453.581
+        },
+        {
+          "trimmed": 0,
+          "proposals": [],
+          "draft": 0,
+          "accepted": 0,
+          "committed": 1,
+          "replay": 0,
+          "ms": 501.14
+        },
+        {
+          "trimmed": 0,
+          "proposals": [],
+          "draft": 0,
+          "accepted": 0,
+          "committed": 1,
+          "replay": 0,
+          "ms": 535.77
+        },
+        {
+          "trimmed": 0,
+          "proposals": [],
+          "draft": 0,
+          "accepted": 0,
+          "committed": 1,
+          "replay": 0,
+          "ms": 517.464
+        },
+        {
+          "trimmed": 0,
+          "proposals": [],
+          "draft": 0,
+          "accepted": 0,
+          "committed": 1,
+          "replay": 0,
+          "ms": 506.121
+        },
+        {
+          "trimmed": 0,
+          "proposals": [],
+          "draft": 0,
+          "accepted": 0,
+          "committed": 1,
+          "replay": 0,
+          "ms": 458.133
+        },
+        {
+          "trimmed": 0,
+          "proposals": [],
+          "draft": 0,
+          "accepted": 0,
+          "committed": 1,
+          "replay": 0,
+          "ms": 436.143
+        },
+        {
+          "trimmed": 0,
+          "proposals": [],
+          "draft": 0,
+          "accepted": 0,
+          "committed": 1,
+          "replay": 0,
+          "ms": 453.982
+        },
+        {
+          "trimmed": 0,
+          "proposals": [],
+          "draft": 0,
+          "accepted": 0,
+          "committed": 1,
+          "replay": 0,
+          "ms": 456.712
+        },
+        {
+          "trimmed": 0,
+          "proposals": [],
+          "draft": 0,
+          "accepted": 0,
+          "committed": 1,
+          "replay": 0,
+          "ms": 451.607
+        },
+        {
+          "trimmed": 0,
+          "proposals": [],
+          "draft": 0,
+          "accepted": 0,
+          "committed": 1,
+          "replay": 0,
+          "ms": 456.914
+        },
+        {
+          "trimmed": 0,
+          "proposals": [],
+          "draft": 0,
+          "accepted": 0,
+          "committed": 1,
+          "replay": 0,
+          "ms": 442.237
+        },
+        {
+          "trimmed": 0,
+          "proposals": [],
+          "draft": 0,
+          "accepted": 0,
+          "committed": 1,
+          "replay": 0,
+          "ms": 439.782
+        }
+      ],
+      "tokens": [
+        12104,
+        5853,
+        2723,
+        1044,
+        61205,
+        46000,
+        1044,
+        7603,
+        18304,
+        2141,
+        1046,
+        1511,
+        2292,
+        1546,
+        10625,
+        1058,
+        82557,
+        1032,
+        1050,
+        1044,
+        36792,
+        97713,
+        2534,
+        1044,
+        26509,
+        1032,
+        1964,
+        86027,
+        35531,
+        1046,
+        82557,
+        1032,
+        2147,
+        1044,
+        13021,
+        77522,
+        1044,
+        26509,
+        1032,
+        2466,
+        86027,
+        35531,
+        1046,
+        82557,
+        1032,
+        3876,
+        1044,
+        51769
+      ],
+      "eog": [
+        2
+      ],
+      "hostMs": 149051.12249999997,
+      "drafted": 0,
+      "accepted": 0,
+      "acceptance": null,
+      "replayRows": 0,
+      "passes": 47,
+      "trimmed": 0,
+      "committedPerPass": 1,
+      "tps": 0.32205479569250023,
+      "tokenHash": "ca0a48e6d4f2d45db31fb90611b21164d5ba4d83e43e0d2d7fe83be0f8bf2f00",
+      "k": 0,
+      "workload": "handover",
+      "cap": 48,
+      "text": " ORCHID, LANTERN, COPPER. Handover note: Dispatch 2, Bell Quarry, recorded 25 passengers waiting. Dispatch 24, York Steps, recorded 21 passengers waiting. Dispatch 46, Yellow",
+      "matchesGreedy": true,
+      "matchesLogits": true,
+      "firstLogitDifference": null,
+      "speedupVsLocalGreedy": 1
+    },
+    {
+      "repeat": 1,
+      "link": "local",
+      "cost": {
+        "fixedUs": 0,
+        "rowUs": 0,
+        "baseUs": 400000,
+        "extraUs": 110000
+      },
+      "logitHashes": [
+        "d438edfe36822d78b8ceae580609f8fa9efbb4df0a54dd450db9d60b313c79e6",
+        "a7a5aa145cd4534c15d70630fb697c8288e6928d7496b0efd70bd3d11ad4b009",
+        "e6ceb0b29e533f8323ea0fab7ff1fe0e23f49701f454076ab1b6a776eebc561d",
+        "e4898a0e890911cfdfcd2d6357242419af611c7bca4653c12c8308828fea2442",
+        "f3ffd1aefa76095d7aaab84db00d41128fa34ec06a0d68b936d5cd279e69885a",
+        "57095b88aabf264892f26fe8e85bf21cab15604d80b6279fbedb25f3410f22ad",
+        "b979127dd18101f97f631a7acc662c43e3fcb43b6811400f5819bc2e2f0da82b",
+        "e7102a3196709fff2dcfc733b98a7fda36cc946e7d42a07afa9f073ed3f96723",
+        "80c7767a26933db6f56d7a4bc7720b166225d072675920b08692ff2f70f59abb",
+        "60bd28084b6b5fc922cdd7a197ebe9ecf9b9372fce2a6e602f75018416ed01e0",
+        "6703d6efa2b74762297bd74520777dde94f552dbd7d77ffaaced635f25e89429",
+        "b683eb3c93fcb989660617ad1c590c518ac05dd725667eb4787b67e95faa3b45",
+        "985fdc7dd95bfa64e274f95779d98c61ce00c7788900283ab3766a229f9c1384",
+        "7a4709b067e9276fe461db8467eb8b67c16583a54cfeebdad132cffeb2becd89",
+        "d1378d46a9cbd2514ac698d68e912f93c6a2fce329ee0a9150d685027c5dace1",
+        "fb5dd3843ccf91e6d475a66c9083c4817e7d9f3c6ce2e36996ace87c69d6b86b",
+        "96a9056288d0cbf4e12d4c6f16d3447b5bb949ae864cafd5aab006ed9c3f3c7b",
+        "9eba5f4e24c0400b9eab566d4583b49eda409c289528df3bf4cd889d676dcd12",
+        "20fc3501e354c7273627ecf034215edc9a5729d47dee21f4ac5f24b9f4d21c0f",
+        "38091de72b354f763fc76e53caa4d960c1c3cdfb04dc5b7a4c59c17768c68e87",
+        "5daa3ea1abf2a9048aa9d93e94677a351a715fa851f48efee5c12da4597402b4",
+        "891ee23cdca0a625a80c9f9ca572abc1cf94dfa1ebc1d1d137c2764d5556647c",
+        "382f6132733743283ad8795c529fd51748901a2c2edda9b9d66778142a283d11",
+        "a897066d1e331a2b11d36e74a77a41d20939c7f8fd8ea0a6f23ae66cef97d944",
+        "add2e12c6890901a168b162ee00f58615c352c76aaf37e941d759ed5be1fd7b8",
+        "170d0dfef2538f8fd6c116694109eb4bbb9360bd7ec44578d0f4f2e905e8e625",
+        "66a028ac4ba88da080e621c547e2c844fb999dcaa33a235ac4e4747a41300713",
+        "0f85b142b346e8d52878180ed5e36ab2993867d26dbb28e81d4e8e0753f465ad",
+        "ae5ac158389f18bcdbd6e0a6ed906e6e016e1d83009ee376eafb323da09e26b8",
+        "f28300aa0b658e60d962a135bb2766a794aecddc3a056d856dadbb32403d4be5",
+        "864344f3f33c1ec4f67b5b43a00286802dff40a318556808ec296ac46f83ab6a",
+        "552d6fa635822aa79185c6af1a4179b497f1c1242d5efee4b08cebb2eed138ab",
+        "e1f711edae06ec01c83d2e61c22f97525408198d8177629a08959c707ea298f0",
+        "23fb1f5f0d37faf541ea7dc7615727c9401b46c25e80bb0d33c7a8f70c889958",
+        "96f4cabb503bd5d4183a8c0e53d0a7ffe40009d74abe5e3e1c58a1a56a5ea167",
+        "067a45090b46ba027bf6afbb258a610cceae2c492ce0dd55eeafa2eed1e78fe2",
+        "107eeadcd7d1f75cb7ff9ca6f2592251242970d714d2ce0c719a6d078bf7a7a4",
+        "dc77d61f198dcff236dff942b524ad2925e4b72a7ff96246200caaecb66c3773",
+        "8ad04baba2ef35431d073d4d76b60e67d7fe11b244a4163585e63fd6c3d668ae",
+        "c08f20be3d04dd7f6e56b7e65fe06fa906535528c33125715f88386397cd36e8",
+        "0167af1bbe2d09da48d29226efd85dbabe5703e6622d9504c36ed7ee36131490",
+        "a70c67ef7ab6fb9363ff2fa7222e9be869e366ceac7f30421996b8027170dca4",
+        "16ad891bcb0ba71de28521b0d497e6b259aabb1be733a95269695d8d731e5a06",
+        "c2a7e78aeb72b343292eabaf5069681dd951e6d167fa5486365317427a56a84b",
+        "47fd1af2ce2c9c93ed61f8bf032bed9669fe992cd7a134aeb17a41d7caede84b",
+        "0c61305f57599a6871012982e36b2b08fdf5879526f425135ab466299c648460",
+        "6aee3aa737e83188985b5e0166f96a7275d19c193e271803b9557c069580d406",
+        "5d7e5ac31d7f88b15bd9162fa2529f8f72b7355e172e0cc551310334a9e556c1"
+      ],
+      "stop": "cap",
+      "method": "responsive",
+      "draftMs": 1499.6094,
+      "syncMs": 3096.2597,
+      "syncRows": 2218,
+      "promptTokens": 2174,
+      "generatedTokens": 48,
+      "firstTokenMs": 111885.9033,
+      "wallMs": 121583.0988,
+      "checkpointBytes": 0,
+      "peakWorkingSet": 23055966208,
+      "steps": [
+        {
+          "elapsedUs": 649136,
+          "targetUs": 490877,
+          "draftUs": 134771,
+          "quote": {
+            "samples": 0,
+            "pairs": 0,
+            "baseUs": 400000,
+            "extraUs": 110000,
+            "headUs": 44000,
+            "change": 0,
+            "tokenUs": 310000
+          },
+          "gaps": [
+            10326,
+            5743,
+            1194
+          ],
+          "trimmed": 0,
+          "proposals": [
+            5853,
+            2723,
+            1044
+          ],
+          "draft": 3,
+          "accepted": 3,
+          "committed": 4,
+          "replay": 0,
+          "ms": 649.136
+        },
+        {
+          "elapsedUs": 563367,
+          "targetUs": 472132,
+          "draftUs": 77967,
+          "quote": {
+            "samples": 1,
+            "pairs": 0,
+            "baseUs": 383273,
+            "extraUs": 110184,
+            "headUs": 44184,
+            "change": 0,
+            "tokenUs": 260699
+          },
+          "gaps": [
+            5399,
+            2005
+          ],
+          "trimmed": 1,
+          "proposals": [
+            46000,
+            46000
+          ],
+          "draft": 2,
+          "accepted": 1,
+          "committed": 2,
+          "replay": 0,
+          "ms": 563.367
+        },
+        {
+          "elapsedUs": 632018,
+          "targetUs": 493653,
+          "draftUs": 118788,
+          "quote": {
+            "samples": 2,
+            "pairs": 0,
+            "baseUs": 378294,
+            "extraUs": 109317,
+            "headUs": 43317,
+            "change": 0,
+            "tokenUs": 263634
+          },
+          "gaps": [
+            2574,
+            7854,
+            7719
+          ],
+          "trimmed": 0,
+          "proposals": [
+            7603,
+            18304,
+            2141
+          ],
+          "draft": 3,
+          "accepted": 3,
+          "committed": 4,
+          "replay": 0,
+          "ms": 632.018
+        },
+        {
+          "elapsedUs": 472985,
+          "targetUs": 422876,
+          "draftUs": 36213,
+          "quote": {
+            "samples": 3,
+            "pairs": 0,
+            "baseUs": 316365,
+            "extraUs": 108112,
+            "headUs": 42112,
+            "change": 0,
+            "tokenUs": 219130
+          },
+          "gaps": [
+            47
+          ],
+          "trimmed": 0,
+          "proposals": [
+            1511
+          ],
+          "draft": 1,
+          "accepted": 1,
+          "committed": 2,
+          "replay": 0,
+          "ms": 472.985
+        },
+        {
+          "elapsedUs": 632566,
+          "targetUs": 492495,
+          "draftUs": 115894,
+          "quote": {
+            "samples": 4,
+            "pairs": 0,
+            "baseUs": 334882,
+            "extraUs": 107644,
+            "headUs": 41644,
+            "change": 0,
+            "tokenUs": 225450
+          },
+          "gaps": [
+            13274,
+            4426,
+            5020
+          ],
+          "trimmed": 0,
+          "proposals": [
+            1546,
+            10625,
+            1058
+          ],
+          "draft": 3,
+          "accepted": 3,
+          "committed": 4,
+          "replay": 0,
+          "ms": 632.566
+        },
+        {
+          "elapsedUs": 571678,
+          "targetUs": 472745,
+          "draftUs": 82487,
+          "quote": {
+            "samples": 5,
+            "pairs": 0,
+            "baseUs": 318672,
+            "extraUs": 107212,
+            "headUs": 41212,
+            "change": 0,
+            "tokenUs": 208845
+          },
+          "gaps": [
+            9378,
+            3476
+          ],
+          "trimmed": 0,
+          "proposals": [
+            1032,
+            1050
+          ],
+          "draft": 2,
+          "accepted": 2,
+          "committed": 3,
+          "replay": 0,
+          "ms": 571.678
+        },
+        {
+          "elapsedUs": 562234,
+          "targetUs": 461075,
+          "draftUs": 84174,
+          "quote": {
+            "samples": 6,
+            "pairs": 0,
+            "baseUs": 353400,
+            "extraUs": 107173,
+            "headUs": 41173,
+            "change": 0,
+            "tokenUs": 218215
+          },
+          "gaps": [
+            2991,
+            1868
+          ],
+          "trimmed": 0,
+          "proposals": [
+            36792,
+            97713
+          ],
+          "draft": 2,
+          "accepted": 2,
+          "committed": 3,
+          "replay": 0,
+          "ms": 562.234
+        },
+        {
+          "elapsedUs": 556022,
+          "targetUs": 449835,
+          "draftUs": 87031,
+          "quote": {
+            "samples": 7,
+            "pairs": 3,
+            "baseUs": 385178,
+            "extraUs": 87638,
+            "headUs": 41197,
+            "change": 0,
+            "tokenUs": 211342
+          },
+          "gaps": [
+            2534,
+            325
+          ],
+          "trimmed": 1,
+          "proposals": [
+            1044,
+            2480
+          ],
+          "draft": 2,
+          "accepted": 1,
+          "committed": 2,
+          "replay": 0,
+          "ms": 556.022
+        },
+        {
+          "elapsedUs": 538205,
+          "targetUs": 441751,
+          "draftUs": 82591,
+          "quote": {
+            "samples": 8,
+            "pairs": 3,
+            "baseUs": 380440,
+            "extraUs": 90422,
+            "headUs": 41612,
+            "change": 0,
+            "tokenUs": 216132
+          },
+          "gaps": [
+            6951,
+            454
+          ],
+          "trimmed": 1,
+          "proposals": [
+            1032,
+            1056
+          ],
+          "draft": 2,
+          "accepted": 1,
+          "committed": 2,
+          "replay": 0,
+          "ms": 538.205
+        },
+        {
+          "elapsedUs": 572624,
+          "targetUs": 470935,
+          "draftUs": 85531,
+          "quote": {
+            "samples": 9,
+            "pairs": 3,
+            "baseUs": 366631,
+            "extraUs": 93271,
+            "headUs": 42091,
+            "change": 0,
+            "tokenUs": 216993
+          },
+          "gaps": [
+            10321,
+            222
+          ],
+          "trimmed": 0,
+          "proposals": [
+            86027,
+            35531
+          ],
+          "draft": 2,
+          "accepted": 2,
+          "committed": 3,
+          "replay": 0,
+          "ms": 572.624
+        },
+        {
+          "elapsedUs": 554538,
+          "targetUs": 453142,
+          "draftUs": 86419,
+          "quote": {
+            "samples": 10,
+            "pairs": 3,
+            "baseUs": 379926,
+            "extraUs": 91116,
+            "headUs": 42049,
+            "change": 0,
+            "tokenUs": 217633
+          },
+          "gaps": [
+            6084,
+            444
+          ],
+          "trimmed": 0,
+          "proposals": [
+            82557,
+            1032
+          ],
+          "draft": 2,
+          "accepted": 2,
+          "committed": 3,
+          "replay": 0,
+          "ms": 554.538
+        },
+        {
+          "elapsedUs": 551433,
+          "targetUs": 463397,
+          "draftUs": 74624,
+          "quote": {
+            "samples": 11,
+            "pairs": 3,
+            "baseUs": 366631,
+            "extraUs": 93196,
+            "headUs": 42016,
+            "change": 0,
+            "tokenUs": 212043
+          },
+          "gaps": [
+            7910,
+            443
+          ],
+          "trimmed": 1,
+          "proposals": [
+            1044,
+            1032
+          ],
+          "draft": 2,
+          "accepted": 1,
+          "committed": 2,
+          "replay": 0,
+          "ms": 551.433
+        },
+        {
+          "elapsedUs": 526824,
+          "targetUs": 436330,
+          "draftUs": 74822,
+          "quote": {
+            "samples": 12,
+            "pairs": 3,
+            "baseUs": 367627,
+            "extraUs": 92633,
+            "headUs": 41951,
+            "change": 0,
+            "tokenUs": 215037
+          },
+          "gaps": [
+            7676,
+            2329
+          ],
+          "trimmed": 0,
+          "proposals": [
+            77522,
+            1044
+          ],
+          "draft": 2,
+          "accepted": 2,
+          "committed": 3,
+          "replay": 0,
+          "ms": 526.824
+        },
+        {
+          "elapsedUs": 544277,
+          "targetUs": 439237,
+          "draftUs": 89968,
+          "quote": {
+            "samples": 12,
+            "pairs": 0,
+            "baseUs": 336119,
+            "extraUs": 107314,
+            "headUs": 41314,
+            "change": 0,
+            "tokenUs": 217543
+          },
+          "gaps": [
+            14496,
+            27
+          ],
+          "trimmed": 1,
+          "proposals": [
+            1032,
+            2098
+          ],
+          "draft": 2,
+          "accepted": 1,
+          "committed": 2,
+          "replay": 0,
+          "ms": 544.277
+        },
+        {
+          "elapsedUs": 586519,
+          "targetUs": 485307,
+          "draftUs": 83908,
+          "quote": {
+            "samples": 12,
+            "pairs": 0,
+            "baseUs": 336119,
+            "extraUs": 107951,
+            "headUs": 41951,
+            "change": 0,
+            "tokenUs": 218055
+          },
+          "gaps": [
+            5267,
+            1059
+          ],
+          "trimmed": 0,
+          "proposals": [
+            86027,
+            35531
+          ],
+          "draft": 2,
+          "accepted": 2,
+          "committed": 3,
+          "replay": 0,
+          "ms": 586.519
+        },
+        {
+          "elapsedUs": 600536,
+          "targetUs": 495361,
+          "draftUs": 90138,
+          "quote": {
+            "samples": 12,
+            "pairs": 0,
+            "baseUs": 336119,
+            "extraUs": 108218,
+            "headUs": 42218,
+            "change": 0,
+            "tokenUs": 221022
+          },
+          "gaps": [
+            9296,
+            403
+          ],
+          "trimmed": 1,
+          "proposals": [
+            82557,
+            1264
+          ],
+          "draft": 2,
+          "accepted": 1,
+          "committed": 2,
+          "replay": 0,
+          "ms": 600.536
+        },
+        {
+          "elapsedUs": 581620,
+          "targetUs": 483193,
+          "draftUs": 94282,
+          "quote": {
+            "samples": 12,
+            "pairs": 0,
+            "baseUs": 344809,
+            "extraUs": 108515,
+            "headUs": 42515,
+            "change": 0,
+            "tokenUs": 227448
+          },
+          "gaps": [
+            9753,
+            10930
+          ],
+          "trimmed": 0,
+          "proposals": [
+            3876,
+            1044
+          ],
+          "draft": 2,
+          "accepted": 2,
+          "committed": 3,
+          "replay": 0,
+          "ms": 581.62
+        }
+      ],
+      "tokens": [
+        12104,
+        5853,
+        2723,
+        1044,
+        61205,
+        46000,
+        1044,
+        7603,
+        18304,
+        2141,
+        1046,
+        1511,
+        2292,
+        1546,
+        10625,
+        1058,
+        82557,
+        1032,
+        1050,
+        1044,
+        36792,
+        97713,
+        2534,
+        1044,
+        26509,
+        1032,
+        1964,
+        86027,
+        35531,
+        1046,
+        82557,
+        1032,
+        2147,
+        1044,
+        13021,
+        77522,
+        1044,
+        26509,
+        1032,
+        2466,
+        86027,
+        35531,
+        1046,
+        82557,
+        1032,
+        3876,
+        1044,
+        51769
+      ],
+      "eog": [
+        2
+      ],
+      "hostMs": 121591.48460000003,
+      "drafted": 36,
+      "accepted": 30,
+      "acceptance": 0.8333333333333334,
+      "replayRows": 0,
+      "passes": 17,
+      "trimmed": 6,
+      "committedPerPass": 2.764705882352941,
+      "tps": 0.3947917142575741,
+      "tokenHash": "ca0a48e6d4f2d45db31fb90611b21164d5ba4d83e43e0d2d7fe83be0f8bf2f00",
+      "k": "responsive",
+      "workload": "handover",
+      "cap": 48,
+      "text": " ORCHID, LANTERN, COPPER. Handover note: Dispatch 2, Bell Quarry, recorded 25 passengers waiting. Dispatch 24, York Steps, recorded 21 passengers waiting. Dispatch 46, Yellow",
+      "matchesGreedy": true,
+      "matchesLogits": true,
+      "firstLogitDifference": null,
+      "speedupVsLocalGreedy": 1.2258526174363304
+    }
+  ]
+}

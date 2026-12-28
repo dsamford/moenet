@@ -1,0 +1,1222 @@
+{
+  "kind": "moenet-spec-v1",
+  "modelSha256": "72a642e0b534291b6af359d08813d31d674d33cd0c5312ee035c0dc081b55839",
+  "started": "2026-12-27T23:11:28.130Z",
+  "finished": "2026-12-27T23:14:26.948Z",
+  "placement": "simulated",
+  "links": {
+    "cable": {
+      "rttMs": 30,
+      "upMbps": 25,
+      "downMbps": 300
+    }
+  },
+  "threads": 4,
+  "count": 28,
+  "inputs": {
+    "rejection": "A cat is a cat and a cat is a",
+    "prose": "A simple explanation of how clouds form is that"
+  },
+  "prepareMs": 30804.0438,
+  "warmups": [
+    {
+      "task": "rejection",
+      "wallMs": 20431.5149,
+      "tokenHash": "9947adf1ea9c4ce337b4cba422eb82c5b7edda1055aa9785eaf65c65b6422a03",
+      "profile": "unshaped"
+    },
+    {
+      "task": "prose",
+      "wallMs": 14650.1277,
+      "tokenHash": "b47d78b6022679cc8e2792cca612cf90fd4fba4f7528aefb870473231e8cb1a3",
+      "profile": "unshaped"
+    }
+  ],
+  "decoderTensorBytes": 3437189692,
+  "layout": {
+    "version": 1,
+    "modelBytes": 26760020512,
+    "modelSha256": "72a642e0b534291b6af359d08813d31d674d33cd0c5312ee035c0dc081b55839",
+    "alignment": 32,
+    "license": "MISTRAL-LICENSE.md",
+    "spine": "spine.gguf",
+    "spineBytes": 3456462880,
+    "spineSha256": "cab81c0a006e9e11b5e131c1987debe67148a4194a835b0609341b704a78bfaf",
+    "spineTensors": 992,
+    "banks": [
+      {
+        "file": "bank-0.gguf",
+        "blocks": [
+          3,
+          8,
+          13,
+          18,
+          23,
+          28,
+          33
+        ],
+        "device": "CPU",
+        "bytes": 5882826592,
+        "sha256": "d5995d37be2973c225830622275c8231a32775a78bc17043f21c0c99aa4bd942",
+        "tensors": 14,
+        "reused": false
+      },
+      {
+        "file": "bank-1.gguf",
+        "blocks": [
+          4,
+          9,
+          14,
+          19,
+          24,
+          29,
+          34
+        ],
+        "device": "CPU",
+        "bytes": 5832494944,
+        "sha256": "72436a4ff4813f98267020d4d39ba043790f0044cadfe7779dfcb6e5ca71596f",
+        "tensors": 14,
+        "reused": false
+      },
+      {
+        "file": "bank-2.gguf",
+        "blocks": [
+          5,
+          10,
+          15,
+          20,
+          25,
+          30,
+          36
+        ],
+        "device": "CPU",
+        "bytes": 5933158240,
+        "sha256": "3446ab66da2b35796136b3d1025346f96378b46a9d1deb0809bfb17ecc9fc89f",
+        "tensors": 14,
+        "reused": false
+      },
+      {
+        "file": "bank-3.gguf",
+        "blocks": [
+          7,
+          12,
+          17,
+          22,
+          27,
+          32,
+          37
+        ],
+        "device": "CPU",
+        "bytes": 5731831648,
+        "sha256": "0364262c84f062c176e7b42835b7306c1f7133c737cbdbd1308425c802b428db",
+        "tensors": 14,
+        "reused": false
+      }
+    ],
+    "devices": [
+      "CPU",
+      "CPU",
+      "CPU",
+      "CPU"
+    ],
+    "allocation": {
+      "bankNodes": [
+        1,
+        2,
+        3,
+        4
+      ],
+      "weightBytes": [
+        3456462880,
+        5882826592,
+        5832494944,
+        5933158240,
+        5731831648
+      ],
+      "headroomBytes": [
+        13723406304,
+        11297042592,
+        11347374240,
+        11246710944,
+        11448037536
+      ]
+    },
+    "mode": "auto",
+    "inventory": [
+      {
+        "id": "Vulkan0",
+        "name": "NVIDIA GeForce RTX 5090",
+        "totalMiB": 32187,
+        "freeMiB": 23966,
+        "vendor": "nvidia"
+      }
+    ],
+    "weightBudget": 17179869184,
+    "fullExceedsBudget": true,
+    "transport": "TLS 1.3 mutual authentication"
+  },
+  "workerPeaks": [
+    1949544448,
+    1649590272,
+    1751810048,
+    1558601728
+  ],
+  "rows": [
+    {
+      "repeat": 1,
+      "link": "cable",
+      "promptTokens": 11,
+      "generatedTokens": 18,
+      "firstTokenMs": 2563.173,
+      "wallMs": 26216.1058,
+      "checkpointBytes": 0,
+      "peakWorkingSet": 3356000256,
+      "steps": [
+        {
+          "draft": 0,
+          "accepted": 0,
+          "committed": 1,
+          "replay": 0,
+          "ms": 1435.78
+        },
+        {
+          "draft": 0,
+          "accepted": 0,
+          "committed": 1,
+          "replay": 0,
+          "ms": 1419.22
+        },
+        {
+          "draft": 0,
+          "accepted": 0,
+          "committed": 1,
+          "replay": 0,
+          "ms": 1407.12
+        },
+        {
+          "draft": 0,
+          "accepted": 0,
+          "committed": 1,
+          "replay": 0,
+          "ms": 1396.5
+        },
+        {
+          "draft": 0,
+          "accepted": 0,
+          "committed": 1,
+          "replay": 0,
+          "ms": 1414.52
+        },
+        {
+          "draft": 0,
+          "accepted": 0,
+          "committed": 1,
+          "replay": 0,
+          "ms": 1428.28
+        },
+        {
+          "draft": 0,
+          "accepted": 0,
+          "committed": 1,
+          "replay": 0,
+          "ms": 1393.63
+        },
+        {
+          "draft": 0,
+          "accepted": 0,
+          "committed": 1,
+          "replay": 0,
+          "ms": 1380.11
+        },
+        {
+          "draft": 0,
+          "accepted": 0,
+          "committed": 1,
+          "replay": 0,
+          "ms": 1368.3
+        },
+        {
+          "draft": 0,
+          "accepted": 0,
+          "committed": 1,
+          "replay": 0,
+          "ms": 1360.27
+        },
+        {
+          "draft": 0,
+          "accepted": 0,
+          "committed": 1,
+          "replay": 0,
+          "ms": 1329.81
+        },
+        {
+          "draft": 0,
+          "accepted": 0,
+          "committed": 1,
+          "replay": 0,
+          "ms": 1406.74
+        },
+        {
+          "draft": 0,
+          "accepted": 0,
+          "committed": 1,
+          "replay": 0,
+          "ms": 1400.53
+        },
+        {
+          "draft": 0,
+          "accepted": 0,
+          "committed": 1,
+          "replay": 0,
+          "ms": 1403.88
+        },
+        {
+          "draft": 0,
+          "accepted": 0,
+          "committed": 1,
+          "replay": 0,
+          "ms": 1424.79
+        },
+        {
+          "draft": 0,
+          "accepted": 0,
+          "committed": 1,
+          "replay": 0,
+          "ms": 1379.68
+        },
+        {
+          "draft": 0,
+          "accepted": 0,
+          "committed": 1,
+          "replay": 0,
+          "ms": 1303.5
+        }
+      ],
+      "tokens": [
+        11218,
+        1046,
+        3825,
+        1263,
+        11218,
+        1460,
+        1913,
+        1263,
+        11218,
+        1046,
+        1360,
+        11218,
+        1460,
+        1263,
+        11218,
+        1413,
+        1263,
+        11218
+      ],
+      "hostMs": 26219.79479999999,
+      "drafted": 0,
+      "accepted": 0,
+      "acceptance": null,
+      "replayRows": 0,
+      "passes": 17,
+      "committedPerPass": 1,
+      "tps": 0.686600829937145,
+      "tokenHash": "9947adf1ea9c4ce337b4cba422eb82c5b7edda1055aa9785eaf65c65b6422a03",
+      "k": 0,
+      "workload": "rejection",
+      "cap": 18,
+      "text": " cat. But a cat is not a cat. A cat is a cat and a cat",
+      "network": {
+        "profile": {
+          "rttMs": 30,
+          "upMbps": 25,
+          "downMbps": 300
+        },
+        "workers": [
+          {
+            "device": "CPU",
+            "blocks": [
+              3,
+              8,
+              13,
+              18,
+              23,
+              28,
+              33
+            ],
+            "calls": 126,
+            "rows": 196,
+            "serviceMs": 770.5020999999979
+          },
+          {
+            "device": "CPU",
+            "blocks": [
+              4,
+              9,
+              14,
+              19,
+              24,
+              29,
+              34
+            ],
+            "calls": 126,
+            "rows": 196,
+            "serviceMs": 778.5207000000082
+          },
+          {
+            "device": "CPU",
+            "blocks": [
+              5,
+              10,
+              15,
+              20,
+              25,
+              30,
+              36
+            ],
+            "calls": 126,
+            "rows": 196,
+            "serviceMs": 803.9818999999698
+          },
+          {
+            "device": "CPU",
+            "blocks": [
+              7,
+              12,
+              17,
+              22,
+              27,
+              32,
+              37
+            ],
+            "calls": 126,
+            "rows": 196,
+            "serviceMs": 732.093800000046
+          }
+        ],
+        "calls": 504,
+        "siteRows": 784,
+        "upBytes": 2479232,
+        "downBytes": 2416512,
+        "propagationMs": 15120,
+        "serializationMs": 857.7945599999911,
+        "shapedMs": 16002.066300000282,
+        "serviceMs": 3085.098500000022,
+        "prefillCalls": 28,
+        "decodeCalls": 476,
+        "groupRows": [
+          11,
+          1,
+          1,
+          1,
+          1,
+          1,
+          1,
+          1,
+          1,
+          1,
+          1,
+          1,
+          1,
+          1,
+          1,
+          1,
+          1,
+          1
+        ],
+        "targetPasses": 17,
+        "decodeRows": 17
+      },
+      "matchesGreedy": true,
+      "speedupVsLocalGreedy": 0.24375697705644747
+    },
+    {
+      "repeat": 1,
+      "link": "cable",
+      "promptTokens": 11,
+      "generatedTokens": 18,
+      "firstTokenMs": 2491.3119,
+      "wallMs": 33225.0416,
+      "checkpointBytes": 57087708,
+      "peakWorkingSet": 3356069888,
+      "steps": [
+        {
+          "draft": 6,
+          "accepted": 0,
+          "committed": 1,
+          "replay": 1,
+          "ms": 3885.55
+        },
+        {
+          "draft": 0,
+          "accepted": 0,
+          "committed": 1,
+          "replay": 0,
+          "ms": 1385.96
+        },
+        {
+          "draft": 0,
+          "accepted": 0,
+          "committed": 1,
+          "replay": 0,
+          "ms": 1461.74
+        },
+        {
+          "draft": 0,
+          "accepted": 0,
+          "committed": 1,
+          "replay": 0,
+          "ms": 1455.46
+        },
+        {
+          "draft": 0,
+          "accepted": 0,
+          "committed": 1,
+          "replay": 0,
+          "ms": 1402.76
+        },
+        {
+          "draft": 7,
+          "accepted": 0,
+          "committed": 1,
+          "replay": 1,
+          "ms": 3941.64
+        },
+        {
+          "draft": 0,
+          "accepted": 0,
+          "committed": 1,
+          "replay": 0,
+          "ms": 1431.37
+        },
+        {
+          "draft": 0,
+          "accepted": 0,
+          "committed": 1,
+          "replay": 0,
+          "ms": 1426.53
+        },
+        {
+          "draft": 0,
+          "accepted": 0,
+          "committed": 1,
+          "replay": 0,
+          "ms": 1362.88
+        },
+        {
+          "draft": 7,
+          "accepted": 0,
+          "committed": 1,
+          "replay": 1,
+          "ms": 3825.19
+        },
+        {
+          "draft": 0,
+          "accepted": 0,
+          "committed": 1,
+          "replay": 0,
+          "ms": 1371.42
+        },
+        {
+          "draft": 0,
+          "accepted": 0,
+          "committed": 1,
+          "replay": 0,
+          "ms": 1371.73
+        },
+        {
+          "draft": 0,
+          "accepted": 0,
+          "committed": 1,
+          "replay": 0,
+          "ms": 1351.04
+        },
+        {
+          "draft": 3,
+          "accepted": 1,
+          "committed": 2,
+          "replay": 2,
+          "ms": 3362.67
+        },
+        {
+          "draft": 1,
+          "accepted": 1,
+          "committed": 2,
+          "replay": 0,
+          "ms": 1674.18
+        }
+      ],
+      "tokens": [
+        11218,
+        1046,
+        3825,
+        1263,
+        11218,
+        1460,
+        1913,
+        1263,
+        11218,
+        1046,
+        1360,
+        11218,
+        1460,
+        1263,
+        11218,
+        1413,
+        1263,
+        11218
+      ],
+      "hostMs": 33228.72889999999,
+      "drafted": 24,
+      "accepted": 2,
+      "acceptance": 0.08333333333333333,
+      "replayRows": 5,
+      "passes": 19,
+      "committedPerPass": 0.8947368421052632,
+      "tps": 0.5417600440265514,
+      "tokenHash": "9947adf1ea9c4ce337b4cba422eb82c5b7edda1055aa9785eaf65c65b6422a03",
+      "k": 8,
+      "workload": "rejection",
+      "cap": 18,
+      "text": " cat. But a cat is not a cat. A cat is a cat and a cat",
+      "network": {
+        "profile": {
+          "rttMs": 30,
+          "upMbps": 25,
+          "downMbps": 300
+        },
+        "workers": [
+          {
+            "device": "CPU",
+            "blocks": [
+              3,
+              8,
+              13,
+              18,
+              23,
+              28,
+              33
+            ],
+            "calls": 140,
+            "rows": 385,
+            "serviceMs": 1270.4945999999763
+          },
+          {
+            "device": "CPU",
+            "blocks": [
+              4,
+              9,
+              14,
+              19,
+              24,
+              29,
+              34
+            ],
+            "calls": 140,
+            "rows": 385,
+            "serviceMs": 1289.0852999999915
+          },
+          {
+            "device": "CPU",
+            "blocks": [
+              5,
+              10,
+              15,
+              20,
+              25,
+              30,
+              36
+            ],
+            "calls": 140,
+            "rows": 385,
+            "serviceMs": 1206.8316999999079
+          },
+          {
+            "device": "CPU",
+            "blocks": [
+              7,
+              12,
+              17,
+              22,
+              27,
+              32,
+              37
+            ],
+            "calls": 140,
+            "rows": 385,
+            "serviceMs": 1128.31519999991
+          }
+        ],
+        "calls": 560,
+        "siteRows": 1540,
+        "upBytes": 4863040,
+        "downBytes": 4739840,
+        "propagationMs": 16800,
+        "serializationMs": 1682.568533333321,
+        "shapedMs": 18501.147499999934,
+        "serviceMs": 4894.726799999786,
+        "prefillCalls": 28,
+        "decodeCalls": 532,
+        "groupRows": [
+          11,
+          7,
+          1,
+          1,
+          1,
+          1,
+          1,
+          8,
+          1,
+          1,
+          1,
+          1,
+          8,
+          1,
+          1,
+          1,
+          1,
+          4,
+          2,
+          2
+        ],
+        "targetPasses": 19,
+        "decodeRows": 44
+      },
+      "matchesGreedy": true,
+      "speedupVsLocalGreedy": 0.19233561170319197
+    },
+    {
+      "repeat": 1,
+      "link": "cable",
+      "promptTokens": 10,
+      "generatedTokens": 18,
+      "firstTokenMs": 2640.6171,
+      "wallMs": 26659.3289,
+      "checkpointBytes": 0,
+      "peakWorkingSet": 3356069888,
+      "steps": [
+        {
+          "draft": 0,
+          "accepted": 0,
+          "committed": 1,
+          "replay": 0,
+          "ms": 1478.9
+        },
+        {
+          "draft": 0,
+          "accepted": 0,
+          "committed": 1,
+          "replay": 0,
+          "ms": 1416.29
+        },
+        {
+          "draft": 0,
+          "accepted": 0,
+          "committed": 1,
+          "replay": 0,
+          "ms": 1432.51
+        },
+        {
+          "draft": 0,
+          "accepted": 0,
+          "committed": 1,
+          "replay": 0,
+          "ms": 1379.18
+        },
+        {
+          "draft": 0,
+          "accepted": 0,
+          "committed": 1,
+          "replay": 0,
+          "ms": 1404.15
+        },
+        {
+          "draft": 0,
+          "accepted": 0,
+          "committed": 1,
+          "replay": 0,
+          "ms": 1421.46
+        },
+        {
+          "draft": 0,
+          "accepted": 0,
+          "committed": 1,
+          "replay": 0,
+          "ms": 1392.65
+        },
+        {
+          "draft": 0,
+          "accepted": 0,
+          "committed": 1,
+          "replay": 0,
+          "ms": 1441.79
+        },
+        {
+          "draft": 0,
+          "accepted": 0,
+          "committed": 1,
+          "replay": 0,
+          "ms": 1451.11
+        },
+        {
+          "draft": 0,
+          "accepted": 0,
+          "committed": 1,
+          "replay": 0,
+          "ms": 1465.07
+        },
+        {
+          "draft": 0,
+          "accepted": 0,
+          "committed": 1,
+          "replay": 0,
+          "ms": 1432.99
+        },
+        {
+          "draft": 0,
+          "accepted": 0,
+          "committed": 1,
+          "replay": 0,
+          "ms": 1479.48
+        },
+        {
+          "draft": 0,
+          "accepted": 0,
+          "committed": 1,
+          "replay": 0,
+          "ms": 1446.63
+        },
+        {
+          "draft": 0,
+          "accepted": 0,
+          "committed": 1,
+          "replay": 0,
+          "ms": 1356.66
+        },
+        {
+          "draft": 0,
+          "accepted": 0,
+          "committed": 1,
+          "replay": 0,
+          "ms": 1344.89
+        },
+        {
+          "draft": 0,
+          "accepted": 0,
+          "committed": 1,
+          "replay": 0,
+          "ms": 1341.39
+        },
+        {
+          "draft": 0,
+          "accepted": 0,
+          "committed": 1,
+          "replay": 0,
+          "ms": 1333.2
+        }
+      ],
+      "tokens": [
+        5984,
+        58504,
+        1320,
+        1327,
+        8887,
+        5270,
+        10328,
+        3794,
+        5984,
+        7567,
+        208174,
+        3575,
+        1732,
+        56892,
+        27879,
+        8887,
+        1046,
+        1879
+      ],
+      "hostMs": 26666.247199999983,
+      "drafted": 0,
+      "accepted": 0,
+      "acceptance": null,
+      "replayRows": 0,
+      "passes": 17,
+      "committedPerPass": 1,
+      "tps": 0.6751857883414312,
+      "tokenHash": "b47d78b6022679cc8e2792cca612cf90fd4fba4f7528aefb870473231e8cb1a3",
+      "k": 0,
+      "workload": "prose",
+      "cap": 18,
+      "text": " water vapor in the air condenses into water droplets when it meets cold air. The",
+      "network": {
+        "profile": {
+          "rttMs": 30,
+          "upMbps": 25,
+          "downMbps": 300
+        },
+        "workers": [
+          {
+            "device": "CPU",
+            "blocks": [
+              3,
+              8,
+              13,
+              18,
+              23,
+              28,
+              33
+            ],
+            "calls": 126,
+            "rows": 189,
+            "serviceMs": 895.2229999999836
+          },
+          {
+            "device": "CPU",
+            "blocks": [
+              4,
+              9,
+              14,
+              19,
+              24,
+              29,
+              34
+            ],
+            "calls": 126,
+            "rows": 189,
+            "serviceMs": 818.8451000000205
+          },
+          {
+            "device": "CPU",
+            "blocks": [
+              5,
+              10,
+              15,
+              20,
+              25,
+              30,
+              36
+            ],
+            "calls": 126,
+            "rows": 189,
+            "serviceMs": 868.197699999946
+          },
+          {
+            "device": "CPU",
+            "blocks": [
+              7,
+              12,
+              17,
+              22,
+              27,
+              32,
+              37
+            ],
+            "calls": 126,
+            "rows": 189,
+            "serviceMs": 790.9676000001491
+          }
+        ],
+        "calls": 504,
+        "siteRows": 756,
+        "upBytes": 2390976,
+        "downBytes": 2330496,
+        "propagationMs": 15120,
+        "serializationMs": 827.2588799999924,
+        "shapedMs": 15963.82230000032,
+        "serviceMs": 3373.233400000099,
+        "prefillCalls": 28,
+        "decodeCalls": 476,
+        "groupRows": [
+          10,
+          1,
+          1,
+          1,
+          1,
+          1,
+          1,
+          1,
+          1,
+          1,
+          1,
+          1,
+          1,
+          1,
+          1,
+          1,
+          1,
+          1
+        ],
+        "targetPasses": 17,
+        "decodeRows": 17
+      },
+      "matchesGreedy": true,
+      "speedupVsLocalGreedy": 0.21559941443237154
+    },
+    {
+      "repeat": 1,
+      "link": "cable",
+      "promptTokens": 10,
+      "generatedTokens": 18,
+      "firstTokenMs": 2476.8666,
+      "wallMs": 26793.6137,
+      "checkpointBytes": 0,
+      "peakWorkingSet": 3356069888,
+      "steps": [
+        {
+          "draft": 0,
+          "accepted": 0,
+          "committed": 1,
+          "replay": 0,
+          "ms": 1319.7
+        },
+        {
+          "draft": 0,
+          "accepted": 0,
+          "committed": 1,
+          "replay": 0,
+          "ms": 1309.06
+        },
+        {
+          "draft": 0,
+          "accepted": 0,
+          "committed": 1,
+          "replay": 0,
+          "ms": 1284.51
+        },
+        {
+          "draft": 0,
+          "accepted": 0,
+          "committed": 1,
+          "replay": 0,
+          "ms": 1324.52
+        },
+        {
+          "draft": 0,
+          "accepted": 0,
+          "committed": 1,
+          "replay": 0,
+          "ms": 1393.21
+        },
+        {
+          "draft": 0,
+          "accepted": 0,
+          "committed": 1,
+          "replay": 0,
+          "ms": 1361.57
+        },
+        {
+          "draft": 0,
+          "accepted": 0,
+          "committed": 1,
+          "replay": 0,
+          "ms": 1419.97
+        },
+        {
+          "draft": 0,
+          "accepted": 0,
+          "committed": 1,
+          "replay": 0,
+          "ms": 1450.93
+        },
+        {
+          "draft": 0,
+          "accepted": 0,
+          "committed": 1,
+          "replay": 0,
+          "ms": 1477.95
+        },
+        {
+          "draft": 0,
+          "accepted": 0,
+          "committed": 1,
+          "replay": 0,
+          "ms": 1511.7
+        },
+        {
+          "draft": 0,
+          "accepted": 0,
+          "committed": 1,
+          "replay": 0,
+          "ms": 1472.09
+        },
+        {
+          "draft": 0,
+          "accepted": 0,
+          "committed": 1,
+          "replay": 0,
+          "ms": 1508.9
+        },
+        {
+          "draft": 0,
+          "accepted": 0,
+          "committed": 1,
+          "replay": 0,
+          "ms": 1510.44
+        },
+        {
+          "draft": 0,
+          "accepted": 0,
+          "committed": 1,
+          "replay": 0,
+          "ms": 1528.08
+        },
+        {
+          "draft": 0,
+          "accepted": 0,
+          "committed": 1,
+          "replay": 0,
+          "ms": 1471.97
+        },
+        {
+          "draft": 0,
+          "accepted": 0,
+          "committed": 1,
+          "replay": 0,
+          "ms": 1478.72
+        },
+        {
+          "draft": 0,
+          "accepted": 0,
+          "committed": 1,
+          "replay": 0,
+          "ms": 1493.15
+        }
+      ],
+      "tokens": [
+        5984,
+        58504,
+        1320,
+        1327,
+        8887,
+        5270,
+        10328,
+        3794,
+        5984,
+        7567,
+        208174,
+        3575,
+        1732,
+        56892,
+        27879,
+        8887,
+        1046,
+        1879
+      ],
+      "hostMs": 26797.172499999986,
+      "drafted": 0,
+      "accepted": 0,
+      "acceptance": null,
+      "replayRows": 0,
+      "passes": 17,
+      "committedPerPass": 1,
+      "tps": 0.6718018779228723,
+      "tokenHash": "b47d78b6022679cc8e2792cca612cf90fd4fba4f7528aefb870473231e8cb1a3",
+      "k": 8,
+      "workload": "prose",
+      "cap": 18,
+      "text": " water vapor in the air condenses into water droplets when it meets cold air. The",
+      "network": {
+        "profile": {
+          "rttMs": 30,
+          "upMbps": 25,
+          "downMbps": 300
+        },
+        "workers": [
+          {
+            "device": "CPU",
+            "blocks": [
+              3,
+              8,
+              13,
+              18,
+              23,
+              28,
+              33
+            ],
+            "calls": 126,
+            "rows": 189,
+            "serviceMs": 803.1196999999811
+          },
+          {
+            "device": "CPU",
+            "blocks": [
+              4,
+              9,
+              14,
+              19,
+              24,
+              29,
+              34
+            ],
+            "calls": 126,
+            "rows": 189,
+            "serviceMs": 905.4600999997056
+          },
+          {
+            "device": "CPU",
+            "blocks": [
+              5,
+              10,
+              15,
+              20,
+              25,
+              30,
+              36
+            ],
+            "calls": 126,
+            "rows": 189,
+            "serviceMs": 766.5953000000154
+          },
+          {
+            "device": "CPU",
+            "blocks": [
+              7,
+              12,
+              17,
+              22,
+              27,
+              32,
+              37
+            ],
+            "calls": 126,
+            "rows": 189,
+            "serviceMs": 760.7925000001851
+          }
+        ],
+        "calls": 504,
+        "siteRows": 756,
+        "upBytes": 2390976,
+        "downBytes": 2330496,
+        "propagationMs": 15120,
+        "serializationMs": 827.2588799999924,
+        "shapedMs": 15985.54490000027,
+        "serviceMs": 3235.967599999887,
+        "prefillCalls": 28,
+        "decodeCalls": 476,
+        "groupRows": [
+          10,
+          1,
+          1,
+          1,
+          1,
+          1,
+          1,
+          1,
+          1,
+          1,
+          1,
+          1,
+          1,
+          1,
+          1,
+          1,
+          1,
+          1
+        ],
+        "targetPasses": 17,
+        "decodeRows": 17
+      },
+      "matchesGreedy": true,
+      "speedupVsLocalGreedy": 0.2145188687257964
+    }
+  ]
+}

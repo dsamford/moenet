@@ -1,0 +1,126 @@
+{
+  "kind": "nano-gguf-text",
+  "model": "NemoChonk-Nano-95B-A7B-Preview-UD-IQ2_XXS.gguf",
+  "bytes": 26760020512,
+  "requestedMode": "nvidia",
+  "mode": "nvidia",
+  "devices": [
+    {
+      "id": "Vulkan0",
+      "name": "NVIDIA GeForce RTX 5090",
+      "totalMiB": 32187,
+      "freeMiB": 31419,
+      "vendor": "nvidia"
+    }
+  ],
+  "precision": "GGUF artifact, separate from native MXFP4",
+  "ctx": 1024,
+  "maxNewTokens": 128,
+  "layers": 4,
+  "cpuMoe": 0,
+  "threads": 8,
+  "loadMs": 5001.843800000001,
+  "prompt": "clouds-sized-v1",
+  "targetPromptTokens": 512,
+  "promptLengthMatched": true,
+  "reasoningEffort": "low",
+  "reasoningBudget": 0,
+  "cachedPrompt": false,
+  "mtp": false,
+  "engine": "version: 1.2.0-dev (build 13735, commit fd36a77cf)",
+  "batchSize": 128,
+  "microBatchSize": 64,
+  "loadMode": "mmap",
+  "repack": false,
+  "warm": {
+    "n": 1,
+    "generatedTokens": 54,
+    "totalGeneratedTPS": 1.9728032702239162,
+    "firstGeneratedChunkMs": {
+      "n": 1,
+      "p50": 15603.21130000001,
+      "p95": 15603.21130000001,
+      "p99": 15603.21130000001
+    },
+    "firstVisibleTextMs": {
+      "n": 1,
+      "p50": 15603.21130000001,
+      "p95": 15603.21130000001,
+      "p99": 15603.21130000001
+    },
+    "maxChunkGapMs": {
+      "n": 1,
+      "p50": 333.7262999999948,
+      "p95": 333.7262999999948,
+      "p99": 333.7262999999948
+    },
+    "wallMs": {
+      "n": 1,
+      "p50": 27372.21740000001,
+      "p95": 27372.21740000001,
+      "p99": 27372.21740000001
+    }
+  },
+  "runs": [
+    {
+      "index": 1,
+      "phase": "cold-server",
+      "promptTokens": 512,
+      "generatedTokens": 54,
+      "finishReason": "stop",
+      "wallMs": 45639.7046,
+      "firstGeneratedChunkMs": 35727.9996,
+      "firstVisibleTextMs": 35727.9996,
+      "chunks": 51,
+      "maxChunkGapMs": 250.19140000000334,
+      "prefillMs": 32464.196,
+      "serverDecodeMs": 13158.526,
+      "serverPrefillTPS": 15.771220701107152,
+      "serverDecodeTPS": 4.027806761942789,
+      "totalGeneratedTPS": 1.1831803135728447,
+      "text": "Clouds form when air rises over a hill or mountain. As the air rises, it cools down. Cooling air cannot hold all its water vapor, so tiny water droplets form near the ridge. These droplets gather together and make a cloud.",
+      "startupInclusiveFirstChunkMs": 40729.843400000005,
+      "placement": {
+        "trunkLayerCounts": {
+          "CPU": 37,
+          "Vulkan0": 3
+        },
+        "gpuOrder": [
+          "Vulkan0"
+        ],
+        "mixedGraphScheduled": false,
+        "evidence": "llama.cpp layer placement and scheduler logs, no per-kernel timing or exact parity proof"
+      }
+    },
+    {
+      "index": 2,
+      "phase": "warm-server",
+      "promptTokens": 512,
+      "generatedTokens": 54,
+      "finishReason": "stop",
+      "wallMs": 27372.21740000001,
+      "firstGeneratedChunkMs": 15603.21130000001,
+      "firstVisibleTextMs": 15603.21130000001,
+      "chunks": 51,
+      "maxChunkGapMs": 333.7262999999948,
+      "prefillMs": 15114.283,
+      "serverDecodeMs": 12250.806,
+      "serverPrefillTPS": 33.87524237835166,
+      "serverDecodeTPS": 4.3262459629186845,
+      "totalGeneratedTPS": 1.9728032702239162,
+      "text": "Clouds form when air rises over a hill or mountain. As the air rises, it cools down. Cooling air cannot hold all its water vapor, so tiny water droplets form near the ridge. These droplets gather together and make a cloud.",
+      "startupInclusiveFirstChunkMs": null,
+      "placement": {
+        "trunkLayerCounts": {
+          "CPU": 37,
+          "Vulkan0": 3
+        },
+        "gpuOrder": [
+          "Vulkan0"
+        ],
+        "mixedGraphScheduled": false,
+        "evidence": "llama.cpp layer placement and scheduler logs, no per-kernel timing or exact parity proof"
+      }
+    }
+  ]
+}

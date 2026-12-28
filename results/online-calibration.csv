@@ -1,0 +1,4 @@
+link,requests,observations,targetSlopeFits,deeper,shallower,initialBaseMs,initialMarginalMs,meanBaseMs,meanMarginalMs,priorMaeMs,onlineMaeMs
+local,4,109,18,1,8,400,110,416.30205,110.21758,68.87805,52.54659
+residential,4,93,54,4,0,1439.293,120.24,1485.29467,111.3508,117.74231,95.04202
+gig8,4,96,49,8,3,736.175,110.174,767.00259,108.20751,115.35294,57.93707

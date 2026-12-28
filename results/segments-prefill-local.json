@@ -1,0 +1,1020 @@
+{
+  "kind": "moenet-spec-v1",
+  "modelSha256": "72a642e0b534291b6af359d08813d31d674d33cd0c5312ee035c0dc081b55839",
+  "started": "2026-12-28T03:49:15.694Z",
+  "finished": "2026-12-28T03:50:07.109Z",
+  "placement": "local",
+  "links": {
+    "local": {
+      "rttMs": 0,
+      "upMbps": null,
+      "downMbps": null
+    }
+  },
+  "threads": 8,
+  "count": 0,
+  "inputs": {
+    "transit": "Explain a public transport change to residents who use buses to reach work or school. The red route will run every 15 minutes on weekday mornings and afternoons. The blue route will move its first departure from 7:15 to 6:45. Both routes will stop at the new clinic. There will be no change to weekend service, and tickets bought before the change will still be accepted. The changes start on September 16. Write one paragraph explaining what changes and what stays the same. Beginning September 16,"
+  },
+  "prepareMs": 17555.2001,
+  "warmups": [
+    {
+      "task": "transit",
+      "wallMs": 9455.4795,
+      "tokenHash": "1c31bea8c1465151f3627ca2a0067e5a17787baef4b522fe9ed8047a6a24a6dc",
+      "profile": "unshaped"
+    }
+  ],
+  "drafter": {
+    "sha256": "36ce093d088dd22895b633231b15a126de621ebe18b4b9d68d5d222734b51b19",
+    "bytes": 3530462432,
+    "width": 3,
+    "type": "nano-mtp",
+    "cpuMath": "reference",
+    "tensorBytes": 3511277568
+  },
+  "decoderTensorBytes": 26740742716,
+  "policy": {
+    "version": "prefix-cost-v1",
+    "baseUs": 400000,
+    "extraUs": 110000,
+    "responsive": "continuation-v1"
+  },
+  "recovery": {
+    "logitHashes": [
+      "3bf40bc878ec0b31110995d6c8f951aa16ad44b788db9abe1e184802f43c5f7c",
+      "51c34179f87b3293495cce8631b3f54d4f81ec242beea001cdc63c37835bec97",
+      "abde8a2506ab66a70be2bedc35f91cec1ce954e23acebe95ee29fcbd0753d276",
+      "cfd33da81bb365629c4a23af04894b2f16ca10154abb122b54ce39f734b5724f",
+      "00632f82ac30be6d54c701411da31a641ea4c84e6210b3876a1dd3930ffc750e",
+      "db139954bbacdbc1bc677a4de163fd395552b4309d450414b026d4ec2f3ed216",
+      "59400b0db62aef872f18904840da98c509b5e22b6150360233cd4a7f8d55b713",
+      "62c87532b2c16111c104ec02cd0ee4f4d8a5e4c0ec347c91422cda654d50e926",
+      "d9ac9b44ed727a959849a4b68ac55cabac6b366612af2c558f5918aa7bafaa16",
+      "d5eff7a40c2f0549fc53e0d4189d0396ed87e8f8554a34c4efc135bc85b80d2a",
+      "c3f5574085830c7b4620ddb8f50b208e31d2fffeef659790de99bddd7f6069da",
+      "6553a919113a81691c06a9244db9eab1d0c2bb35190d661db94d034e2b98e77e",
+      "b88dc3617140d6e8f737d28995dd8e859f57504601c8ed28042e9fd441e913d7",
+      "d8d95c5d4ccd3a9a7140276cf25ff3a198428087d2ac29b45ae8b79528f87d2b"
+    ],
+    "stop": "cap",
+    "method": "probe",
+    "draftMs": 403.9339,
+    "syncMs": 137.3258,
+    "syncRows": 119,
+    "promptTokens": 109,
+    "generatedTokens": 14,
+    "firstTokenMs": 3770.0497,
+    "wallMs": 5835.0165,
+    "checkpointBytes": 0,
+    "peakWorkingSet": 15836688384,
+    "steps": [
+      {
+        "trimmed": 3,
+        "proposals": [
+          1032,
+          1032,
+          1032
+        ],
+        "draft": 3,
+        "accepted": 0,
+        "committed": 1,
+        "replay": 0,
+        "ms": 436.95
+      },
+      {
+        "trimmed": 2,
+        "proposals": [
+          14280,
+          1032,
+          1032
+        ],
+        "draft": 3,
+        "accepted": 1,
+        "committed": 2,
+        "replay": 0,
+        "ms": 427.918
+      },
+      {
+        "trimmed": 1,
+        "proposals": [
+          5198,
+          5904,
+          1033
+        ],
+        "draft": 3,
+        "accepted": 2,
+        "committed": 3,
+        "replay": 0,
+        "ms": 416.541
+      },
+      {
+        "trimmed": 0,
+        "proposals": [
+          1821,
+          11685,
+          1517
+        ],
+        "draft": 3,
+        "accepted": 3,
+        "committed": 4,
+        "replay": 0,
+        "ms": 418.114
+      },
+      {
+        "trimmed": 0,
+        "proposals": [
+          1289,
+          4439
+        ],
+        "draft": 2,
+        "accepted": 2,
+        "committed": 3,
+        "replay": 0,
+        "ms": 365.32
+      }
+    ],
+    "tokens": [
+      1327,
+      6309,
+      14280,
+      2587,
+      5198,
+      5904,
+      1032,
+      1821,
+      11685,
+      1517,
+      204567,
+      1289,
+      4439,
+      2544
+    ],
+    "eog": [
+      2
+    ],
+    "hostMs": 5838.169699999999,
+    "drafted": 14,
+    "accepted": 8,
+    "acceptance": 0.5714285714285714,
+    "replayRows": 0,
+    "passes": 5,
+    "trimmed": 6,
+    "committedPerPass": 2.6,
+    "tps": 2.399307696901971,
+    "tokenHash": "a56464bbd80961f6d2e767ff0b5941a11fb6c23dda047393987a387524f840e7",
+    "k": "probe",
+    "workload": "transit",
+    "cap": 14,
+    "text": " the red route will run every 15 minutes on weekday mornings"
+  },
+  "rows": [
+    {
+      "repeat": 1,
+      "link": "local",
+      "logitHashes": [
+        "3bf40bc878ec0b31110995d6c8f951aa16ad44b788db9abe1e184802f43c5f7c",
+        "51c34179f87b3293495cce8631b3f54d4f81ec242beea001cdc63c37835bec97",
+        "abde8a2506ab66a70be2bedc35f91cec1ce954e23acebe95ee29fcbd0753d276",
+        "cfd33da81bb365629c4a23af04894b2f16ca10154abb122b54ce39f734b5724f",
+        "00632f82ac30be6d54c701411da31a641ea4c84e6210b3876a1dd3930ffc750e",
+        "db139954bbacdbc1bc677a4de163fd395552b4309d450414b026d4ec2f3ed216",
+        "59400b0db62aef872f18904840da98c509b5e22b6150360233cd4a7f8d55b713",
+        "62c87532b2c16111c104ec02cd0ee4f4d8a5e4c0ec347c91422cda654d50e926",
+        "d9ac9b44ed727a959849a4b68ac55cabac6b366612af2c558f5918aa7bafaa16",
+        "d5eff7a40c2f0549fc53e0d4189d0396ed87e8f8554a34c4efc135bc85b80d2a",
+        "c3f5574085830c7b4620ddb8f50b208e31d2fffeef659790de99bddd7f6069da",
+        "6553a919113a81691c06a9244db9eab1d0c2bb35190d661db94d034e2b98e77e",
+        "b88dc3617140d6e8f737d28995dd8e859f57504601c8ed28042e9fd441e913d7",
+        "d8d95c5d4ccd3a9a7140276cf25ff3a198428087d2ac29b45ae8b79528f87d2b",
+        "c80f9b7d936c1ee259d4d3d26c7ff37ce70c02663c99363aad5650dee540fa35",
+        "0785295afd2ccdf4d713b8cac83a8cae4da42313683a083aefd88955cd3c28f2",
+        "9c321011a5bc0e787667f121bb719e978f388694b9d8a9ae0add99bf572274fd",
+        "74689fa0731af1995742f041a0fdea2cdf0202a111967ea9f55b5b00a2bc6c86",
+        "4cc39c843b8a0e3b2f107c21efc123e55095fa13028550c71146db0cd13b5830",
+        "9ae434632a88e05b33061c3e1ebed3463d17badbdfea93ebc1f19f76e462fdde",
+        "3ef92e661227e32c3fa935ae3cb1eb061644c466e0fce3e5ebe2e7fa0ddb86ed",
+        "440e13697011c534ee44b6fda56d10cad8639ddeb8e223e83df3c8ea4401050f",
+        "36ae15419b16d659d070059fb438bbaa9030aaa75aaa329146a1ff71fd5bdcaa",
+        "6a9a6cc5708c33ba9d4636a4f5e441079abd5c1f9e9deb19da50d4a81d54eb9b",
+        "00d539f6a00638929d921b99a8c11fba4d5305c94bdc32b8a6d5ee2829b0786a",
+        "d6780f338ad9307463d614db6a384b0ad13d71f6aaa392d2c03b2a656361714f",
+        "326073f8dc24f24e6a28016985d10ae79798ae89baf820eccab7383faf8d54aa",
+        "89bfc458247f5bfe291a5ce24bf24b0d649b4553172edef7d64b7e95f66587c5",
+        "f98365665b7ad88b14df7be524bbacbdd915cb33d4afbd3969629282bc6db870",
+        "66cb11115779059122ef70a49ec297b002103d8eb5f52f0d2f5127a368ade515",
+        "d73f89e9aab5a72fc04b86c275cc3113f1fb3ec08811d40bf63a846789303925",
+        "ffda987d3fb2124b485c691ec0434b669022797db7f39e690dc1ab2901980065"
+      ],
+      "stop": "cap",
+      "method": "greedy",
+      "draftMs": 0,
+      "syncMs": 0,
+      "syncRows": 0,
+      "promptTokens": 109,
+      "generatedTokens": 32,
+      "firstTokenMs": 3573.8126,
+      "wallMs": 10558.7338,
+      "checkpointBytes": 0,
+      "peakWorkingSet": 15491637248,
+      "steps": [
+        {
+          "trimmed": 0,
+          "proposals": [],
+          "draft": 0,
+          "accepted": 0,
+          "committed": 1,
+          "replay": 0,
+          "ms": 236.011
+        },
+        {
+          "trimmed": 0,
+          "proposals": [],
+          "draft": 0,
+          "accepted": 0,
+          "committed": 1,
+          "replay": 0,
+          "ms": 228.772
+        },
+        {
+          "trimmed": 0,
+          "proposals": [],
+          "draft": 0,
+          "accepted": 0,
+          "committed": 1,
+          "replay": 0,
+          "ms": 218.05
+        },
+        {
+          "trimmed": 0,
+          "proposals": [],
+          "draft": 0,
+          "accepted": 0,
+          "committed": 1,
+          "replay": 0,
+          "ms": 221.082
+        },
+        {
+          "trimmed": 0,
+          "proposals": [],
+          "draft": 0,
+          "accepted": 0,
+          "committed": 1,
+          "replay": 0,
+          "ms": 227.26
+        },
+        {
+          "trimmed": 0,
+          "proposals": [],
+          "draft": 0,
+          "accepted": 0,
+          "committed": 1,
+          "replay": 0,
+          "ms": 219.304
+        },
+        {
+          "trimmed": 0,
+          "proposals": [],
+          "draft": 0,
+          "accepted": 0,
+          "committed": 1,
+          "replay": 0,
+          "ms": 222.036
+        },
+        {
+          "trimmed": 0,
+          "proposals": [],
+          "draft": 0,
+          "accepted": 0,
+          "committed": 1,
+          "replay": 0,
+          "ms": 217.171
+        },
+        {
+          "trimmed": 0,
+          "proposals": [],
+          "draft": 0,
+          "accepted": 0,
+          "committed": 1,
+          "replay": 0,
+          "ms": 228.589
+        },
+        {
+          "trimmed": 0,
+          "proposals": [],
+          "draft": 0,
+          "accepted": 0,
+          "committed": 1,
+          "replay": 0,
+          "ms": 228.438
+        },
+        {
+          "trimmed": 0,
+          "proposals": [],
+          "draft": 0,
+          "accepted": 0,
+          "committed": 1,
+          "replay": 0,
+          "ms": 237.214
+        },
+        {
+          "trimmed": 0,
+          "proposals": [],
+          "draft": 0,
+          "accepted": 0,
+          "committed": 1,
+          "replay": 0,
+          "ms": 229.474
+        },
+        {
+          "trimmed": 0,
+          "proposals": [],
+          "draft": 0,
+          "accepted": 0,
+          "committed": 1,
+          "replay": 0,
+          "ms": 216.818
+        },
+        {
+          "trimmed": 0,
+          "proposals": [],
+          "draft": 0,
+          "accepted": 0,
+          "committed": 1,
+          "replay": 0,
+          "ms": 228.758
+        },
+        {
+          "trimmed": 0,
+          "proposals": [],
+          "draft": 0,
+          "accepted": 0,
+          "committed": 1,
+          "replay": 0,
+          "ms": 218.471
+        },
+        {
+          "trimmed": 0,
+          "proposals": [],
+          "draft": 0,
+          "accepted": 0,
+          "committed": 1,
+          "replay": 0,
+          "ms": 227.676
+        },
+        {
+          "trimmed": 0,
+          "proposals": [],
+          "draft": 0,
+          "accepted": 0,
+          "committed": 1,
+          "replay": 0,
+          "ms": 226.222
+        },
+        {
+          "trimmed": 0,
+          "proposals": [],
+          "draft": 0,
+          "accepted": 0,
+          "committed": 1,
+          "replay": 0,
+          "ms": 228.127
+        },
+        {
+          "trimmed": 0,
+          "proposals": [],
+          "draft": 0,
+          "accepted": 0,
+          "committed": 1,
+          "replay": 0,
+          "ms": 232.157
+        },
+        {
+          "trimmed": 0,
+          "proposals": [],
+          "draft": 0,
+          "accepted": 0,
+          "committed": 1,
+          "replay": 0,
+          "ms": 220.98
+        },
+        {
+          "trimmed": 0,
+          "proposals": [],
+          "draft": 0,
+          "accepted": 0,
+          "committed": 1,
+          "replay": 0,
+          "ms": 228.845
+        },
+        {
+          "trimmed": 0,
+          "proposals": [],
+          "draft": 0,
+          "accepted": 0,
+          "committed": 1,
+          "replay": 0,
+          "ms": 219.479
+        },
+        {
+          "trimmed": 0,
+          "proposals": [],
+          "draft": 0,
+          "accepted": 0,
+          "committed": 1,
+          "replay": 0,
+          "ms": 216.686
+        },
+        {
+          "trimmed": 0,
+          "proposals": [],
+          "draft": 0,
+          "accepted": 0,
+          "committed": 1,
+          "replay": 0,
+          "ms": 224.254
+        },
+        {
+          "trimmed": 0,
+          "proposals": [],
+          "draft": 0,
+          "accepted": 0,
+          "committed": 1,
+          "replay": 0,
+          "ms": 227.891
+        },
+        {
+          "trimmed": 0,
+          "proposals": [],
+          "draft": 0,
+          "accepted": 0,
+          "committed": 1,
+          "replay": 0,
+          "ms": 222.378
+        },
+        {
+          "trimmed": 0,
+          "proposals": [],
+          "draft": 0,
+          "accepted": 0,
+          "committed": 1,
+          "replay": 0,
+          "ms": 230.346
+        },
+        {
+          "trimmed": 0,
+          "proposals": [],
+          "draft": 0,
+          "accepted": 0,
+          "committed": 1,
+          "replay": 0,
+          "ms": 225.821
+        },
+        {
+          "trimmed": 0,
+          "proposals": [],
+          "draft": 0,
+          "accepted": 0,
+          "committed": 1,
+          "replay": 0,
+          "ms": 215.651
+        },
+        {
+          "trimmed": 0,
+          "proposals": [],
+          "draft": 0,
+          "accepted": 0,
+          "committed": 1,
+          "replay": 0,
+          "ms": 223.623
+        },
+        {
+          "trimmed": 0,
+          "proposals": [],
+          "draft": 0,
+          "accepted": 0,
+          "committed": 1,
+          "replay": 0,
+          "ms": 236.898
+        }
+      ],
+      "tokens": [
+        1327,
+        6309,
+        14280,
+        2587,
+        5198,
+        5904,
+        1032,
+        1821,
+        11685,
+        1517,
+        204567,
+        1289,
+        4439,
+        2544,
+        1413,
+        4750,
+        2283,
+        3001,
+        1044,
+        1413,
+        1327,
+        18677,
+        14280,
+        2587,
+        11985,
+        3644,
+        3682,
+        64226,
+        1848,
+        1032,
+        1055,
+        1058
+      ],
+      "eog": [
+        2
+      ],
+      "hostMs": 10561.8017,
+      "drafted": 0,
+      "accepted": 0,
+      "acceptance": null,
+      "replayRows": 0,
+      "passes": 31,
+      "trimmed": 0,
+      "committedPerPass": 1,
+      "tps": 3.0306664232788973,
+      "tokenHash": "1c31bea8c1465151f3627ca2a0067e5a17787baef4b522fe9ed8047a6a24a6dc",
+      "k": 0,
+      "workload": "transit",
+      "cap": 32,
+      "text": " the red route will run every 15 minutes on weekday mornings and afternoons, and the blue route will move its first departure from 7:",
+      "matchesGreedy": true,
+      "matchesLogits": true,
+      "firstLogitDifference": null,
+      "speedupVsLocalGreedy": 1
+    },
+    {
+      "repeat": 1,
+      "link": "local",
+      "cost": {
+        "fixedUs": 0,
+        "rowUs": 0,
+        "baseUs": 400000,
+        "extraUs": 110000
+      },
+      "logitHashes": [
+        "3bf40bc878ec0b31110995d6c8f951aa16ad44b788db9abe1e184802f43c5f7c",
+        "51c34179f87b3293495cce8631b3f54d4f81ec242beea001cdc63c37835bec97",
+        "abde8a2506ab66a70be2bedc35f91cec1ce954e23acebe95ee29fcbd0753d276",
+        "cfd33da81bb365629c4a23af04894b2f16ca10154abb122b54ce39f734b5724f",
+        "00632f82ac30be6d54c701411da31a641ea4c84e6210b3876a1dd3930ffc750e",
+        "db139954bbacdbc1bc677a4de163fd395552b4309d450414b026d4ec2f3ed216",
+        "59400b0db62aef872f18904840da98c509b5e22b6150360233cd4a7f8d55b713",
+        "62c87532b2c16111c104ec02cd0ee4f4d8a5e4c0ec347c91422cda654d50e926",
+        "d9ac9b44ed727a959849a4b68ac55cabac6b366612af2c558f5918aa7bafaa16",
+        "d5eff7a40c2f0549fc53e0d4189d0396ed87e8f8554a34c4efc135bc85b80d2a",
+        "c3f5574085830c7b4620ddb8f50b208e31d2fffeef659790de99bddd7f6069da",
+        "6553a919113a81691c06a9244db9eab1d0c2bb35190d661db94d034e2b98e77e",
+        "b88dc3617140d6e8f737d28995dd8e859f57504601c8ed28042e9fd441e913d7",
+        "d8d95c5d4ccd3a9a7140276cf25ff3a198428087d2ac29b45ae8b79528f87d2b",
+        "c80f9b7d936c1ee259d4d3d26c7ff37ce70c02663c99363aad5650dee540fa35",
+        "0785295afd2ccdf4d713b8cac83a8cae4da42313683a083aefd88955cd3c28f2",
+        "9c321011a5bc0e787667f121bb719e978f388694b9d8a9ae0add99bf572274fd",
+        "74689fa0731af1995742f041a0fdea2cdf0202a111967ea9f55b5b00a2bc6c86",
+        "4cc39c843b8a0e3b2f107c21efc123e55095fa13028550c71146db0cd13b5830",
+        "9ae434632a88e05b33061c3e1ebed3463d17badbdfea93ebc1f19f76e462fdde",
+        "3ef92e661227e32c3fa935ae3cb1eb061644c466e0fce3e5ebe2e7fa0ddb86ed",
+        "440e13697011c534ee44b6fda56d10cad8639ddeb8e223e83df3c8ea4401050f",
+        "36ae15419b16d659d070059fb438bbaa9030aaa75aaa329146a1ff71fd5bdcaa",
+        "6a9a6cc5708c33ba9d4636a4f5e441079abd5c1f9e9deb19da50d4a81d54eb9b",
+        "00d539f6a00638929d921b99a8c11fba4d5305c94bdc32b8a6d5ee2829b0786a",
+        "d6780f338ad9307463d614db6a384b0ad13d71f6aaa392d2c03b2a656361714f",
+        "326073f8dc24f24e6a28016985d10ae79798ae89baf820eccab7383faf8d54aa",
+        "89bfc458247f5bfe291a5ce24bf24b0d649b4553172edef7d64b7e95f66587c5",
+        "f98365665b7ad88b14df7be524bbacbdd915cb33d4afbd3969629282bc6db870",
+        "66cb11115779059122ef70a49ec297b002103d8eb5f52f0d2f5127a368ade515",
+        "d73f89e9aab5a72fc04b86c275cc3113f1fb3ec08811d40bf63a846789303925",
+        "ffda987d3fb2124b485c691ec0434b669022797db7f39e690dc1ab2901980065"
+      ],
+      "stop": "cap",
+      "method": "responsive",
+      "draftMs": 555.8017,
+      "syncMs": 198.685,
+      "syncRows": 138,
+      "promptTokens": 109,
+      "generatedTokens": 32,
+      "firstTokenMs": 3679.2879,
+      "wallMs": 7993.2725,
+      "checkpointBytes": 0,
+      "peakWorkingSet": 15503699968,
+      "steps": [
+        {
+          "elapsedUs": 294861,
+          "targetUs": 255501,
+          "draftUs": 28494,
+          "quote": {
+            "samples": 0,
+            "pairs": 0,
+            "baseUs": 400000,
+            "extraUs": 110000,
+            "headUs": 44000,
+            "change": 0,
+            "tokenUs": 310000
+          },
+          "gaps": [
+            1335
+          ],
+          "trimmed": 0,
+          "proposals": [
+            6309
+          ],
+          "draft": 1,
+          "accepted": 1,
+          "committed": 2,
+          "replay": 0,
+          "ms": 294.861
+        },
+        {
+          "elapsedUs": 366506,
+          "targetUs": 294561,
+          "draftUs": 61311,
+          "quote": {
+            "samples": 1,
+            "pairs": 0,
+            "baseUs": 360073,
+            "extraUs": 106898,
+            "headUs": 40898,
+            "change": 0,
+            "tokenUs": 276244
+          },
+          "gaps": [
+            4933,
+            823
+          ],
+          "trimmed": 1,
+          "proposals": [
+            2587,
+            13054
+          ],
+          "draft": 2,
+          "accepted": 1,
+          "committed": 2,
+          "replay": 0,
+          "ms": 366.506
+        },
+        {
+          "elapsedUs": 325592,
+          "targetUs": 287442,
+          "draftUs": 28294,
+          "quote": {
+            "samples": 2,
+            "pairs": 0,
+            "baseUs": 328927,
+            "extraUs": 105191,
+            "headUs": 39191,
+            "change": 0,
+            "tokenUs": 260888
+          },
+          "gaps": [
+            1938
+          ],
+          "trimmed": 0,
+          "proposals": [
+            5904
+          ],
+          "draft": 1,
+          "accepted": 1,
+          "committed": 2,
+          "replay": 0,
+          "ms": 325.592
+        },
+        {
+          "elapsedUs": 312893,
+          "targetUs": 274212,
+          "draftUs": 27859,
+          "quote": {
+            "samples": 3,
+            "pairs": 0,
+            "baseUs": 200367,
+            "extraUs": 103354,
+            "headUs": 37354,
+            "change": 0,
+            "tokenUs": 188772
+          },
+          "gaps": [
+            9112
+          ],
+          "trimmed": 0,
+          "proposals": [
+            1821
+          ],
+          "draft": 1,
+          "accepted": 1,
+          "committed": 2,
+          "replay": 0,
+          "ms": 312.893
+        },
+        {
+          "elapsedUs": 319496,
+          "targetUs": 280246,
+          "draftUs": 29032,
+          "quote": {
+            "samples": 4,
+            "pairs": 0,
+            "baseUs": 209700,
+            "extraUs": 102197,
+            "headUs": 36197,
+            "change": 0,
+            "tokenUs": 187885
+          },
+          "gaps": [
+            2474
+          ],
+          "trimmed": 0,
+          "proposals": [
+            1517
+          ],
+          "draft": 1,
+          "accepted": 1,
+          "committed": 2,
+          "replay": 0,
+          "ms": 319.496
+        },
+        {
+          "elapsedUs": 351096,
+          "targetUs": 279375,
+          "draftUs": 59776,
+          "quote": {
+            "samples": 5,
+            "pairs": 0,
+            "baseUs": 219034,
+            "extraUs": 101385,
+            "headUs": 35385,
+            "change": 0,
+            "tokenUs": 188372
+          },
+          "gaps": [
+            3062,
+            14461
+          ],
+          "trimmed": 0,
+          "proposals": [
+            1289,
+            4439
+          ],
+          "draft": 2,
+          "accepted": 2,
+          "committed": 3,
+          "replay": 0,
+          "ms": 351.096
+        },
+        {
+          "elapsedUs": 290394,
+          "targetUs": 251952,
+          "draftUs": 28775,
+          "quote": {
+            "samples": 6,
+            "pairs": 0,
+            "baseUs": 219034,
+            "extraUs": 100857,
+            "headUs": 34857,
+            "change": 0,
+            "tokenUs": 181145
+          },
+          "gaps": [
+            1330
+          ],
+          "trimmed": 0,
+          "proposals": [
+            1413
+          ],
+          "draft": 1,
+          "accepted": 1,
+          "committed": 2,
+          "replay": 0,
+          "ms": 290.394
+        },
+        {
+          "elapsedUs": 358710,
+          "targetUs": 288235,
+          "draftUs": 57448,
+          "quote": {
+            "samples": 7,
+            "pairs": 0,
+            "baseUs": 219034,
+            "extraUs": 100311,
+            "headUs": 34311,
+            "change": 0,
+            "tokenUs": 178898
+          },
+          "gaps": [
+            9995,
+            13777
+          ],
+          "trimmed": 0,
+          "proposals": [
+            2283,
+            3001
+          ],
+          "draft": 2,
+          "accepted": 2,
+          "committed": 3,
+          "replay": 0,
+          "ms": 358.71
+        },
+        {
+          "elapsedUs": 360238,
+          "targetUs": 290674,
+          "draftUs": 56828,
+          "quote": {
+            "samples": 8,
+            "pairs": 3,
+            "baseUs": 216834,
+            "extraUs": 78617,
+            "headUs": 33832,
+            "change": 0,
+            "tokenUs": 157528
+          },
+          "gaps": [
+            4875,
+            3899
+          ],
+          "trimmed": 0,
+          "proposals": [
+            1413,
+            1327
+          ],
+          "draft": 2,
+          "accepted": 2,
+          "committed": 3,
+          "replay": 0,
+          "ms": 360.238
+        },
+        {
+          "elapsedUs": 378293,
+          "targetUs": 308374,
+          "draftUs": 57692,
+          "quote": {
+            "samples": 9,
+            "pairs": 4,
+            "baseUs": 220369,
+            "extraUs": 74674,
+            "headUs": 33424,
+            "change": 0,
+            "tokenUs": 152860
+          },
+          "gaps": [
+            2107,
+            10561
+          ],
+          "trimmed": 0,
+          "proposals": [
+            14280,
+            2587
+          ],
+          "draft": 2,
+          "accepted": 2,
+          "committed": 3,
+          "replay": 0,
+          "ms": 378.293
+        },
+        {
+          "elapsedUs": 373616,
+          "targetUs": 299619,
+          "draftUs": 61344,
+          "quote": {
+            "samples": 10,
+            "pairs": 5,
+            "baseUs": 224262,
+            "extraUs": 71606,
+            "headUs": 33106,
+            "change": 0,
+            "tokenUs": 149581
+          },
+          "gaps": [
+            8470,
+            6032
+          ],
+          "trimmed": 0,
+          "proposals": [
+            3644,
+            3682
+          ],
+          "draft": 2,
+          "accepted": 2,
+          "committed": 3,
+          "replay": 0,
+          "ms": 373.616
+        },
+        {
+          "elapsedUs": 303862,
+          "targetUs": 264826,
+          "draftUs": 29402,
+          "quote": {
+            "samples": 11,
+            "pairs": 5,
+            "baseUs": 224294,
+            "extraUs": 72393,
+            "headUs": 32835,
+            "change": 0,
+            "tokenUs": 147835
+          },
+          "gaps": [
+            1439
+          ],
+          "trimmed": 0,
+          "proposals": [
+            1848
+          ],
+          "draft": 1,
+          "accepted": 1,
+          "committed": 2,
+          "replay": 0,
+          "ms": 303.862
+        },
+        {
+          "elapsedUs": 278034,
+          "targetUs": 245957,
+          "draftUs": 29547,
+          "quote": {
+            "samples": 12,
+            "pairs": 6,
+            "baseUs": 231756,
+            "extraUs": 72865,
+            "headUs": 32607,
+            "change": 0,
+            "tokenUs": 151421
+          },
+          "gaps": [
+            5080
+          ],
+          "trimmed": 0,
+          "proposals": [
+            1055
+          ],
+          "draft": 1,
+          "accepted": 1,
+          "committed": 2,
+          "replay": 0,
+          "ms": 278.034
+        }
+      ],
+      "tokens": [
+        1327,
+        6309,
+        14280,
+        2587,
+        5198,
+        5904,
+        1032,
+        1821,
+        11685,
+        1517,
+        204567,
+        1289,
+        4439,
+        2544,
+        1413,
+        4750,
+        2283,
+        3001,
+        1044,
+        1413,
+        1327,
+        18677,
+        14280,
+        2587,
+        11985,
+        3644,
+        3682,
+        64226,
+        1848,
+        1032,
+        1055,
+        1058
+      ],
+      "eog": [
+        2
+      ],
+      "hostMs": 7996.502399999998,
+      "drafted": 19,
+      "accepted": 18,
+      "acceptance": 0.9473684210526315,
+      "replayRows": 0,
+      "passes": 13,
+      "trimmed": 1,
+      "committedPerPass": 2.3846153846153846,
+      "tps": 4.003366581084281,
+      "tokenHash": "1c31bea8c1465151f3627ca2a0067e5a17787baef4b522fe9ed8047a6a24a6dc",
+      "k": "responsive",
+      "workload": "transit",
+      "cap": 32,
+      "text": " the red route will run every 15 minutes on weekday mornings and afternoons, and the blue route will move its first departure from 7:",
+      "matchesGreedy": true,
+      "matchesLogits": true,
+      "firstLogitDifference": null,
+      "speedupVsLocalGreedy": 1.3209525635464072
+    }
+  ]
+}

@@ -1,0 +1,120 @@
+{
+  "kind": "nano-graph-audit-v1",
+  "created": "2026-12-27T22:37:25.280Z",
+  "model": "NemoChonk-Nano-95B-A7B-Preview-UD-IQ2_XXS.gguf",
+  "engine": "version: 1.2.0-dev (build 13735, commit fd36a77cf)",
+  "atol": 0.0001,
+  "rtol": 0.001,
+  "vectorWidth": 768,
+  "devices": [
+    {
+      "id": "Vulkan0",
+      "name": "NVIDIA GeForce RTX 5090",
+      "totalMiB": 32187,
+      "freeMiB": 31419,
+      "vendor": "nvidia"
+    }
+  ],
+  "prompt": "clouds-v1",
+  "reference": [
+    {
+      "device": "Vulkan0",
+      "blocks": [
+        4
+      ]
+    }
+  ],
+  "referenceTensors": {
+    "blk.4.ffn_up_exps.weight": "Vulkan0",
+    "blk.4.ffn_down_exps.weight": "Vulkan0"
+  },
+  "promptTokens": 28,
+  "generatedTokens": 4,
+  "summary": {
+    "calls": 10,
+    "vectors": 62,
+    "stats": [
+      {
+        "blocks": [
+          3
+        ],
+        "device": "CPU",
+        "vectors": 31,
+        "badValues": 0,
+        "maxAbs": 0
+      },
+      {
+        "blocks": [
+          4
+        ],
+        "device": "Vulkan0",
+        "vectors": 31,
+        "badValues": 0,
+        "maxAbs": 0
+      }
+    ],
+    "passed": true
+  },
+  "checks": [
+    {
+      "block": 3,
+      "rows": 24,
+      "bad": 0,
+      "maxAbs": 0
+    },
+    {
+      "block": 4,
+      "rows": 24,
+      "bad": 0,
+      "maxAbs": 0
+    },
+    {
+      "block": 3,
+      "rows": 4,
+      "bad": 0,
+      "maxAbs": 0
+    },
+    {
+      "block": 4,
+      "rows": 4,
+      "bad": 0,
+      "maxAbs": 0
+    },
+    {
+      "block": 3,
+      "rows": 1,
+      "bad": 0,
+      "maxAbs": 0
+    },
+    {
+      "block": 4,
+      "rows": 1,
+      "bad": 0,
+      "maxAbs": 0
+    },
+    {
+      "block": 3,
+      "rows": 1,
+      "bad": 0,
+      "maxAbs": 0
+    },
+    {
+      "block": 4,
+      "rows": 1,
+      "bad": 0,
+      "maxAbs": 0
+    },
+    {
+      "block": 3,
+      "rows": 1,
+      "bad": 0,
+      "maxAbs": 0
+    },
+    {
+      "block": 4,
+      "rows": 1,
+      "bad": 0,
+      "maxAbs": 0
+    }
+  ]
+}
