@@ -104,6 +104,8 @@ npm run native:stage:check
 
 These commands load no model and open no listeners. Use the same source tag at both sites. The release contains no weights, drivers or credentials. Use Node.js 22.21.1 or a newer compatible 22.x release and OpenSSL 3.
 
+See [GPU placement](gpu-placement.md) to compare other layer splits, cards and networks before trying them.
+
 ## Execution boundary
 
 The strict [coordinator and worker](../tools/gpu-sites.mjs) request exactly one discrete Vulkan device per process. The [guard](../runtime/wan/gpu-guard.hpp) inspects the backend assigned to active model operations before each scheduled graph. A CPU math operation, another adapter, an unassigned operation, or an incompatible worker stops the run. A strict handshake cannot join the old automatic GPU or CPU mode. A driver may label the card differently. Validate its identity with the inventory utility before changing the name checks.
