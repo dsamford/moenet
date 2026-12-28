@@ -1,0 +1,100 @@
+{
+  "kind": "moenet-placement-input-v1",
+  "note": "What-if: MXFP4 experts on one RTX 5090 and two R9700s. The speed of MXFP4 is not measured on either card.",
+  "model": {
+    "layers": 28,
+    "experts": 512,
+    "expertsPerToken": 10,
+    "batchTokens": 8,
+    "wireBytes": 294912,
+    "expertWireBytes": { "assumed": 24576, "note": "768 FP32 values for each of 8 tokens. Sharing a layer is not implemented" },
+    "expertTimeFraction": { "assumed": 0.6, "note": "never profiled" },
+    "overheadBytes": { "assumed": 1073741824, "note": "driver, scratch and alignment, never measured" },
+    "stateBytes": [58720256,2343168,4686336,41943040,2343168,2343168,4686336,58720256,2343168,2343168,4686336,41943040,2343168,2343168,21463552,41943040,2343168,2343168,4686336,41943040,2343168,19120384,4686336,41943040,2343168,4686336,41943040,2343168],
+    "formats": {
+      "MXFP4": {
+        "layerBytes": {
+          "assumed": [1760680224,1780401632,1820890912,1760680224,1780401632,1780401632,1820890912,1760680224,1780401632,1780401632,1820890912,1760680224,1780401632,1780401632,1820890912,1760680224,1780401632,1780401632,1820890912,1760680224,1780401632,1780401632,1820890912,1760680224,1780401632,1820890912,1760680224,1780401632],
+          "note": "MXFP4 experts plus the other tensors of the 2-bit file"
+        },
+        "expertBytes": 1711276032
+      }
+    }
+  },
+  "coordinator": {
+    "card": "rtx5090",
+    "fixedMs": { "assumed": 120, "note": "145 ms was measured for coordinator, MTP and 14 layers together. This is the rest at 1.786 ms per layer" },
+    "bytes": 4967626624
+  },
+  "pool": {
+    "maxRttMs": 1
+  },
+  "cards": [
+    {
+      "id": "rtx5090",
+      "name": "GeForce RTX 5090",
+      "site": "windows",
+      "system": "windows",
+      "freeBytes": { "assumed": 32212254720, "note": "nominal 32 GiB less 2 GiB for the desktop" },
+      "formats": {
+        "MXFP4": {
+          "layerMs": { "assumed": 1.786, "note": "the 2-bit time, MXFP4 not measured" }
+        }
+      }
+    },
+    {
+      "id": "r9700-a",
+      "name": "Radeon AI PRO R9700",
+      "site": "linux",
+      "system": "linux",
+      "freeBytes": { "measured": 33664352256, "note": "alpha.3 preflight" },
+      "formats": {
+        "MXFP4": {
+          "layerMs": { "assumed": 1.786, "note": "the 2-bit time, MXFP4 not measured" }
+        }
+      }
+    },
+    {
+      "id": "r9700-b",
+      "name": "Radeon AI PRO R9700",
+      "site": "linux",
+      "system": "linux",
+      "freeBytes": { "assumed": 33664352256, "note": "same card model as r9700-a" },
+      "formats": {
+        "MXFP4": {
+          "layerMs": { "assumed": 1.786, "note": "the 2-bit time, MXFP4 not measured" }
+        }
+      }
+    }
+  ],
+  "links": [
+    {
+      "a": "rtx5090",
+      "b": "r9700-a",
+      "rttMs": 42,
+      "jitterMs": { "assumed": 0, "note": "not measured" },
+      "transferMs": {
+        "ab": { "measured": 9, "note": "receive" },
+        "ba": { "measured": 20, "note": "send with BBR. 86 in run 1" }
+      }
+    },
+    {
+      "a": "rtx5090",
+      "b": "r9700-b",
+      "rttMs": { "assumed": 42, "note": "same line as r9700-a" },
+      "jitterMs": { "assumed": 0, "note": "not measured" },
+      "transferMs": {
+        "ab": { "assumed": 9, "note": "same line as r9700-a" },
+        "ba": { "assumed": 20, "note": "same line as r9700-a" }
+      }
+    },
+    {
+      "a": "r9700-a",
+      "b": "r9700-b",
+      "rttMs": { "assumed": 0.1, "note": "local pipes, not measured" },
+      "jitterMs": { "assumed": 0, "note": "not measured" },
+      "loss": 0,
+      "mbps": { "assumed": 8000, "note": "host-staged copy, not measured" }
+    }
+  ]
+}

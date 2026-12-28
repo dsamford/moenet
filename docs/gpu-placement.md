@@ -1,0 +1,44 @@
+# GPU placement
+
+The placement planner reads a JSON description of cards and links. It prints which card should run which routed layers, the predicted speed and the reasons. It opens no sockets and loads no weights.
+
+~~~sh
+npm run gpu:place -- examples/placement-1r9700.json
+npm run gpu:place -- examples/placement-2r9700.json --counts /path/to/expert-counts
+npm run gpu:place -- examples/placement-1r9700.json --splits rtx5090,r9700-a
+npm run gpu:place -- examples/placement-2r9700.json --layers rtx5090=14,r9700-a+r9700-b=14
+npm run gpu:place -- examples/placement-1r9700.json --set coordinator.fixedMs=60
+~~~
+
+`--help` lists the options. `--json` also gives the card of every shared expert. The exit code is 1 when nothing fits.
+
+## Input
+
+Write each number bare, as `{ "measured": 25, "note": "..." }` or as `{ "assumed": 25, "note": "..." }`. A bare number counts as measured. The planner lists every assumed input under its predictions.
+
+| Field | Meaning |
+|---|---|
+| `model.layers`, `experts`, `expertsPerToken`, `batchTokens` | Shape of the routed model and of one batch |
+| `model.wireBytes` | Bytes per batch, each way, between two stages |
+| `model.formats.F.layerBytes`, `expertBytes` | Bytes per layer, and the part that is experts. One number, or one per layer |
+| `model.stateBytes` | Cache per layer for the planned window. It grows with the window, so set it for the longest one |
+| `model.overheadBytes` | Driver, scratch and alignment on every card. `cards.reserveBytes` adds to it for one card |
+| `model.expertTimeFraction`, `expertWireBytes` | For shared layers: the part of a layer's time spent in experts, and the bytes per batch each way for each helping card |
+| `model.cutEvery` | Allow cuts only at multiples of this many layers |
+| `coordinator` | The card that starts and ends each batch, its fixed time per batch and its own memory |
+| `cards` | `freeBytes`, `site` (cards behind one internet line), `system` (cards in one machine) and the measured `layerMs` per batch for each format the card can run |
+| `links` | `rttMs`, `jitterMs`, `loss` and `mbps`, or a measured `transferMs` for one batch. Use `{ "ab": .., "ba": .. }` when the directions differ. Cards without a link cannot be neighbors |
+| `pool.acrossSystems` | Default `false`: a layer stays on one system, though it may use several of its cards. A card with no `system` never shares. `true` or `--across-systems` overrides this |
+| `pool.maxRttMs` | Cards share a layer only if RTT plus jitter between every pair is at most this. Default 1 |
+
+## Model
+
+* **One batch at a time:** the cycle is the coordinator time, all stages, and latency plus transfer for every hop.
+* **Pipeline:** the busiest card or site line sets the speed. The output says how many batches must be in flight. This helps prompt processing or several sequences, where the next tokens are known. It does not speed up one sequence that generates one token after another.
+* **Shared layer:** one lead card does the work outside the experts. The time is the mean of the slowest card over random batches, including the exchange. Popular experts go to faster cards and rare ones to slower cards. Spare memory takes second copies of the hottest experts. The prediction leaves out the gain from copies.
+* **Expert counts:** older files decide the placement and newer files judge it.
+* **Search:** it tries all orders, pools and cuts, and says so if it had to stop early.
+
+The search compares predictions, and a wrong input gives a wrong placement. Measure `layerMs` and `coordinator.fixedMs` separately on each card before relying on a split.
+
+**v0.1.0-alpha.3 runs only 14 / 14 and 14 / 7 / 7, one batch at a time.** Other cuts, shared layers and pipelining need runtime changes.
