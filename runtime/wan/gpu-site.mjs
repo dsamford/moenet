@@ -11,6 +11,7 @@ import {header,finishLedger} from './network.mjs';
 import {limit,send} from './peer.mjs';
 import {pinned} from './suite.mjs';
 import {launch,reader,validateReply} from './transport.mjs';
+import {gpuTimingEnabled} from './gpu-env.mjs';
 
 async function localWorkers(manifest,site,dir,windows,open) {
   validateGroups(site.owners);
@@ -142,23 +143,49 @@ export async function connectGpuSite(manifest,site,dir,open=launch,channel) {
     if(!ack.equals(hello)) throw Error('Wrong GPU deployment or session');
   } catch(e) {await close();throw e;}
 
+  // Local application timestamps. A TLS write callback does not mean the
+  // peer received a packet, and a chunk can contain multiple TLS records.
+  const timing=gpuTimingEnabled();
+  let previous;
   async function exchange(frame) {
+    const started=timing?performance.now():0;
     const raw=frame.subarray(0,16);
     const info=inspect(raw,++seq,owners[0]);
     if(frame.length!==info.upBytes) throw Error('Wrong GPU frame length');
     // Keep the decoder's original header for response verification.
     const request=await pool.compute(Buffer.from(frame));
     request.writeUInt32LE(owners[1].blocks[0],8);
+    const dispatched=timing?performance.now():0;
     await send(socket,request);
-    const reply=await read(info.downBytes);
+    const flushed=timing?performance.now():0;
+    let first,last,maxGap=0;
+    const reply=await read(info.downBytes,false,timing?()=>{
+      const now=performance.now();
+      first??=now;
+      if(last!==undefined) maxGap=Math.max(maxGap,now-last);
+      last=now;
+    }:undefined);
+    const received=timing?performance.now():0;
     validateReply(raw,reply,info.downBytes);
     recorder.reply(info);
+    if(timing) {
+      const end=performance.now();
+      const ms=n=>Number(n.toFixed(3));
+      console.error('MOENET_GPU_EXCHANGE',JSON.stringify({
+        seq,pos:info.position,rows:info.rows,bytes:request.length,replyBytes:reply.length,
+        gapMs:previous===undefined?null:ms(started-previous),workerMs:ms(dispatched-started),
+        writeMs:ms(flushed-dispatched),replyMs:ms(received-flushed),
+        tailMs:first===undefined?null:ms(received-first),maxGapMs:ms(maxGap),checkMs:ms(end-received)
+      }));
+      previous=end;
+    }
     return reply;
   }
   return {
     localPipe:true,
     begin(profile) {
       if(busy) throw Error('GPU request still active');
+      previous=undefined;
       recorder=record(owners,profile);
       return recorder;
     },

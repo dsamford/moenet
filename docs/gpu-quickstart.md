@@ -15,6 +15,8 @@ Use x86-64 CPUs with AVX2, FMA, F16C and BMI2. Both packages include the same re
 
 ## 2. Start the coordinator once
 
+Current Windows builds prefer dedicated VRAM for the decoder and local GPU worker. The server writes timing diagnostics to standard error. No extra launcher is needed. To keep your own Vulkan settings, set `$env:MOENET_GPU_VRAM='0'` before starting the server. To turn off timing separately, set `$env:MOENET_GPU_TIMING='0'` before startup. These defaults and the checkpoint JSON fix require a newer Windows build than the published alpha.3 archive.
+
 If the registration server is already running, skip straight to `list`. The registration default is **TCP 18442**. For an internet trial forward just that TCP port to the Windows machine's LAN address. Prefer a private route or restrict the port to the expected peer. No inbound port is needed on Linux. Moenet does not modify the router or firewall.
 
 ~~~powershell
@@ -65,7 +67,7 @@ On Windows, wait for `ready` with `allowInference` set to true, then choose one 
 
 The control command schedules one trial. Use `list` to see its last status, then inspect the saved report for the outcome. The session closes at completion. Reconnect before the next trial. Either site can abort by stopping its process. Only one trial runs on the coordinator at a time.
 
-The 16,384-token reference covers the original native CPU route. Mixed-GPU parity and full-window inference remain unverified. No matching million-token CPU reference ships with this release. See the [memory estimates and stage gates](https://github.com/dsamford/moenet/blob/v0.1.0-alpha.3/docs/gpu-sites.md#target-and-acceptance) before attempting a larger stage.
+The 16,384-token reference covers the original native CPU route. One two-site RTX 5090 and R9700 trial matched all 256 checkpoint choices and 16 generated tokens. Its FP32 logit hashes differed, so the report recorded `localParity: false`. Full-window GPU inference remains unverified. No matching million-token CPU reference ships with this release. See the [memory estimates and stage gates](https://github.com/dsamford/moenet/blob/v0.1.0-alpha.3/docs/gpu-sites.md#target-and-acceptance) before attempting a larger stage.
 
 ## Operations
 

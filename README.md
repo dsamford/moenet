@@ -32,7 +32,11 @@ npm run gpu:plan -- 1048560 2
 npm run native:stage:check
 ~~~
 
-Strict mode rejects CPU scheduling of model arithmetic. Hosts handle transport, orchestration and token decisions. Both operators see plaintext residuals. Use only trusted sites and public test prompts. Live mixed-GPU execution and million-token inference remain unverified.
+Strict mode rejects CPU scheduling of model arithmetic. Hosts handle transport, orchestration and token decisions. Both operators see plaintext residuals. Use only trusted sites and public test prompts.
+
+**Two-site GPU result** · A Windows RTX 5090 and one Linux R9700 split all 28 routed layers and completed a 16,384-token prompt. All 256 checkpoint choices and 16 generated tokens matched the CPU reference. The FP32 logit hashes differed, so `localParity` remained `false`. Million-token GPU inference remains unverified.
+
+Current source builds [prefer dedicated VRAM and log timings on Windows](docs/gpu-sites.md#windows-gpu-defaults). Rebuild the Windows runtime for those defaults and the GPU checkpoint JSON fix. The published alpha.3 binaries predate these changes.
 
 **Native CPU context checks** · [Results through 16,384 tokens](results/native-stages.md) · [Reproduce](docs/native.md#progressive-context-checks) · [Vocabulary checks](results/native-stage-vocab.json)
 

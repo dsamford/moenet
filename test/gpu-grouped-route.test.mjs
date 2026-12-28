@@ -89,6 +89,20 @@ for(const count of [2,3]) {
   test('28 blocks over one duplex mTLS connection with 1 Windows GPU and '+(count-1)+' Linux GPU(s)',async t=>{
     const {dirs,manifest,windows,linux}=await deployment(t,count);
     const groups=windows.owners;
+    // Exercise the coordinator's default telemetry and its opt-out on real frames.
+    const prior=process.env.MOENET_GPU_TIMING;
+    t.after(()=>{
+      if(prior===undefined) delete process.env.MOENET_GPU_TIMING;
+      else process.env.MOENET_GPU_TIMING=prior;
+    });
+    if(count===2) delete process.env.MOENET_GPU_TIMING;
+    else process.env.MOENET_GPU_TIMING='0';
+    const exchanges=[];
+    const error=console.error;
+    t.mock.method(console,'error',(tag,data,...rest)=>{
+      if(tag==='MOENET_GPU_EXCHANGE') exchanges.push(JSON.parse(data));
+      else error(tag,data,...rest);
+    });
     assert.deepEqual(groups.map(g=>g.segments),count===2?[[0,1],[2,3]]:[[0,1],[2],[3]]);
     const opened=[],closed=[],visits=[];
     const open=site=>(owner,path,threads,{secondModel}={})=>{
@@ -166,6 +180,17 @@ for(const count of [2,3]) {
       }
       assert.equal(ledger.upBytes,total);
       assert.equal(ledger.downBytes,total);
+      assert.equal(exchanges.length,count===2?batches.length:0);
+      for(const [i,entry] of exchanges.entries()) {
+        assert.equal(entry.seq,i+1);
+        assert.deepEqual([entry.pos,entry.rows],batches[i]);
+        assert.equal(entry.bytes,16+entry.rows*segmentRowBytes);
+        assert.equal(entry.replyBytes,entry.bytes);
+        if(i===0) assert.equal(entry.gapMs,null);
+        else assert.ok(Number.isFinite(entry.gapMs)&&entry.gapMs>=0);
+        for(const key of ['workerMs','writeMs','replyMs','tailMs','maxGapMs','checkMs'])
+          assert.ok(Number.isFinite(entry[key])&&entry[key]>=0,key);
+      }
     } finally {
       decoder?.destroy();
       await hub?.close();

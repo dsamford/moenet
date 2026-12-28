@@ -10,6 +10,7 @@ import {fileURLToPath} from 'node:url';
 import {header,ledger,shape,profiles,segmentRowBytes} from './network.mjs';
 import {encodeResidual,decodeResidual} from './residual.mjs';
 import {gpuBin} from './gpu-bin.mjs';
+import {nativeEnvironment} from './gpu-env.mjs';
 const segmentBinary=join(gpuBin('win32'),'moenet-segment.exe');
 
 export const binary=fileURLToPath(new URL('../../.cache/wan-engine/moenet-bank.exe',import.meta.url));
@@ -18,7 +19,7 @@ export const engine=fileURLToPath(new URL('../../.cache/wan-engine/llama-server.
 export function reader(stream,segment=false) {
   const it=stream[Symbol.asyncIterator]();
   let buf=Buffer.alloc(0);
-  return async (size,allowEnd=false)=>{
+  return async (size,allowEnd=false,onChunk)=>{
     if(!Number.isInteger(size)||size<1||size>(segment?16+64*segmentRowBytes:256*1024))
       throw Error('Invalid frame length');
     const result=Buffer.allocUnsafe(size);
@@ -32,6 +33,7 @@ export function reader(stream,segment=false) {
         }
         buf=next.value;
       }
+      onChunk?.();
       const n=buf.copy(result,offset,0,Math.min(size-offset,buf.length));
       offset+=n;
       buf=buf.subarray(n);
@@ -64,15 +66,11 @@ export function launch({index,device,blocks,segment=false,compact=false,chain=fa
        typeof secondModel!=='string'||!secondModel||secondModel===model)
       throw Error('Expected two distinct grouped GPU shards');
   }
-  const env={...process.env};
-  env.OMP_WAIT_POLICY='PASSIVE';
-  env.KMP_BLOCKTIME='0';
-  for(const key of Object.keys(env)) if(/^(LLAMA_|MOENET_|GGML_RPC_|GGML_SCHED_DEBUG)/i.test(key)) delete env[key];
   if(strictGpu) {
     if(interop||!segment||!compact||!chain||!/^Vulkan(0|[1-9]\d*)$/.test(device))
       throw Error('Expected a native Vulkan chain worker');
-    env.MOENET_STRICT_GPU=device;
   }
+  const env=nativeEnvironment(strictGpu?device:undefined);
   if(device==='CPU') env.GGML_VK_VISIBLE_DEVICES='';
   if(demand) env.MOENET_DEMAND_MMAP='1';
   if(trace) env.MOENET_TRACE_OPS='1';

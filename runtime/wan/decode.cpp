@@ -127,7 +127,8 @@ struct Engine {
             // The final row of each prefill batch already has logits. Audit
             // that next-token decision without decoding or appending it.
             if(stage && (completed%64==0 || completed==n)) {
-                if(i) prefixes<<',';
+                // GPU tiles before the first checkpoint have written no entries yet.
+                if(prefixes.tellp()>0) prefixes<<',';
                 prefixes<<'['<<completed<<',';
                 std::ostringstream digest;
                 const int next=best(-1,&digest);
@@ -140,6 +141,8 @@ struct Engine {
         auto emit=[&](llama_token t){out.push_back(t);history.push_back(t);};
         emit(best(-1));
         const double first=ms(start);
+        const bool timing=stage && head && std::getenv("MOENET_GPU_TIMING");
+        if(timing) std::fprintf(stderr,"MOENET_GPU_PREFILL_MS %.3f MTP_SYNC_MS %.3f\n",first,head->sync_ms);
         auto done=[&](){return int(out.size())>=cap || llama_vocab_is_eog(vocab,out.back());};
         std::ostringstream steps;
         size_t maxCheckpoint=0;
@@ -239,6 +242,8 @@ struct Engine {
             ++step;
         }
         const double elapsed=ms(start);
+        if(timing) std::fprintf(stderr,"MOENET_GPU_GENERATED %zu WALL_MS %.3f DRAFT_MS %.3f SYNC_MS %.3f\n",
+            out.size(),elapsed,head->draft_ms,head->sync_ms);
         std::vector<char> text(32768);
         const int length=llama_detokenize(vocab,out.data(),int(out.size()),text.data(),int(text.size()),true,false);
         require(length>=0,"detokenization failed");

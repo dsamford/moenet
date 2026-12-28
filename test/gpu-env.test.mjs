@@ -1,0 +1,47 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import {nativeEnvironment} from '../runtime/wan/gpu-env.mjs';
+
+const inherited=Object.freeze({
+  Path:'tools',MOENET_KEY:'private',LLAMA_ARG_THREADS:'2',GGML_RPC_PORT:'1000',
+  GGML_SCHED_DEBUG:'1',GGML_VK_VISIBLE_DEVICES:'1,0',OMP_WAIT_POLICY:'ACTIVE',KMP_BLOCKTIME:'99',
+  ggml_vk_enable_memory_priority:'0',GGML_VK_DISABLE_HOST_VISIBLE_VIDMEM:'0',
+  GGML_VK_ALLOW_SYSMEM_FALLBACK:'0',Ggml_Vk_Prefer_Host_Memory:'1'
+});
+
+test('strict Windows GPU children default to the trial VRAM settings and timing',()=>{
+  for(const device of ['Vulkan0','Vulkan1']) {
+    assert.deepEqual(nativeEnvironment(device,inherited,'win32'),{
+      Path:'tools',GGML_VK_VISIBLE_DEVICES:'1,0',OMP_WAIT_POLICY:'PASSIVE',KMP_BLOCKTIME:'0',
+      MOENET_STRICT_GPU:device,MOENET_GPU_TIMING:'1',
+      GGML_VK_ENABLE_MEMORY_PRIORITY:'1',GGML_VK_DISABLE_HOST_VISIBLE_VIDMEM:'1'
+    });
+  }
+  const clean=nativeEnvironment('Vulkan0',{},'win32');
+  assert.equal(clean.GGML_VK_ENABLE_MEMORY_PRIORITY,'1');
+  assert.equal(clean.GGML_VK_DISABLE_HOST_VISIBLE_VIDMEM,'1');
+});
+
+test('timing and Windows Vulkan policy can be disabled independently',()=>{
+  const quiet=nativeEnvironment('Vulkan0',{MOENET_GPU_TIMING:'0'},'win32');
+  assert.ok(!('MOENET_GPU_TIMING' in quiet)); // The native reader uses getenv.
+  assert.equal(quiet.GGML_VK_ENABLE_MEMORY_PRIORITY,'1');
+  const manual=nativeEnvironment('Vulkan0',{...inherited,MOENET_GPU_VRAM:'0'},'win32');
+  assert.equal(manual.MOENET_GPU_TIMING,'1');
+  assert.equal(manual.GGML_VK_ALLOW_SYSMEM_FALLBACK,'0');
+  assert.equal(manual.Ggml_Vk_Prefer_Host_Memory,'1');
+  assert.equal(manual.ggml_vk_enable_memory_priority,'0');
+  assert.ok(!('MOENET_GPU_VRAM' in manual));
+});
+
+test('non-strict and Linux launches retain their inherited Vulkan policy',()=>{
+  for(const [platform,device] of [['win32',undefined],['linux',undefined],['linux','Vulkan1']]) {
+    const env=nativeEnvironment(device,{...inherited,MOENET_GPU_TIMING:'1'},platform);
+    assert.equal(env.MOENET_STRICT_GPU,device);
+    assert.ok(!('MOENET_GPU_TIMING' in env));
+    assert.ok(!('GGML_VK_ENABLE_MEMORY_PRIORITY' in env));
+    assert.equal(env.GGML_VK_ALLOW_SYSMEM_FALLBACK,'0');
+    assert.equal(env.GGML_VK_DISABLE_HOST_VISIBLE_VIDMEM,'0');
+    assert.equal(env.GGML_VK_VISIBLE_DEVICES,'1,0');
+  }
+});

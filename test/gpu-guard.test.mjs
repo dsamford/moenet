@@ -39,6 +39,14 @@ test('strict input placement and weight buffers exclude a mixed or partial devic
   assert.match(patched,/int moenet_model_guard_version\(\) \{ return 1; \}/);
 });
 
+test('the first GPU checkpoint has no leading comma even after multiple prefill tiles',()=>{
+  // At position 64 the first checkpoint starts with i=56 on the GPU, i=0 on
+  // the CPU. Only an already written entry should trigger a separator.
+  const decoder=source('decode.cpp');
+  assert.match(decoder,/if\(stage && \(completed%64==0 \|\| completed==n\)\)/);
+  assert.match(decoder,/if\(prefixes\.tellp\(\)>0\) prefixes<<',';\s+prefixes<<'\['<<completed<<',';/);
+});
+
 test('the scheduler guard inspects every graph before dispatch and binds both patches to the bridge',()=>{
   const patched=gpuContext(scheduler.join('\n'));
   assert.match(patched,/moenet_gpu::check_graph\(sched\.get\(\), gf\);\s+auto status = ggml_backend_sched_graph_compute_async/);

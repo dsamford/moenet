@@ -2,7 +2,17 @@
 
 **Start with the [prebuilt registration flow](gpu-quickstart.md) for a Windows listener on TCP 18442.** It issues certificates and sends layers after approval. The manual route below keeps the original Linux listener for operators who manage the files themselves. Use one mode per session.
 
-This is an experimental release. The mixed native CPU route has [exact parity at 16,384 tokens](../results/native-stages.md). The Windows build detected an RTX 5090. A native Windows pipe client and a Linux listener in WSL exchanged three eight-row frames per layout with simulated worker outputs. This checked IPC and the single duplex connection on one physical machine. The remote Radeon build, full GPU graph and mixed-GPU parity still need live validation.
+The mixed native CPU route has [exact parity at 16,384 tokens](../results/native-stages.md). A live registration trial split all 28 routed layers evenly across a Windows RTX 5090 and one Linux Radeon AI PRO R9700. All 256 checkpoint predictions and 16 generated tokens matched the CPU reference. FP32 logit hashes differed and the exact parity check reported `false`. This result covers one prompt and the 14/14 layout.
+
+## Windows GPU defaults
+
+Current builds apply the same policy to the strict Vulkan decoder and the local segment worker, in registration and manual modes. There is no system-wide environment change. Linux workers and CPU runs keep their existing memory settings. Rebuild the Windows binaries from this checkout to pick up the native timing and checkpoint JSON changes after alpha.3.
+
+* Both Windows GPU processes set `GGML_VK_ENABLE_MEMORY_PRIORITY=1` and `GGML_VK_DISABLE_HOST_VISIBLE_VIDMEM=1`. They remove `GGML_VK_ALLOW_SYSMEM_FALLBACK` and `GGML_VK_PREFER_HOST_MEMORY` because the pinned Vulkan backend checks for presence, even when the value is `0`. Windows can still page allocations under memory pressure. Leave headroom and monitor both dedicated and shared GPU memory.
+* Set `$env:MOENET_GPU_VRAM='0'` to inherit your own Vulkan settings instead. This option leaves strict GPU execution checks in place.
+* Timings go to the Windows coordinator's standard error. In registration mode, capture that stream on the `--server` command with `2> trial.log`. The separate `run` command schedules the trial. Set `$env:MOENET_GPU_TIMING='0'` to suppress per-batch and summary timings for long runs. Set either override in the launching shell **before** starting the server or manual coordinator.
+
+`MOENET_GPU_SEGMENT` measures local segment processing. `MOENET_GPU_EXCHANGE` reports frame sizes and elapsed milliseconds for the local worker, socket write, reply read and validation. The reply interval includes remote computation, network transit and local buffering. Chunk timings describe application reads. `MOENET_GPU_PREFILL_MS` and `MOENET_GPU_GENERATED` summarize prefill and the complete request, including MTP timings. The JSON report retains its original parity checks and schema.
 
 ## Manual mode with a Linux listener
 

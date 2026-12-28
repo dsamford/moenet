@@ -9,6 +9,7 @@
 extern "C" __declspec(dllimport) size_t moenet_cache_bytes(const llama_context *);
 #include <algorithm>
 #include <charconv>
+#include <chrono>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
@@ -129,6 +130,8 @@ void serve(const std::vector<Span> &spans,bool cpu,bool strict) {
 
     uint32_t last=0;
     int previous_end=0,previous_rows=0;
+    const bool timing=strict && std::getenv("MOENET_GPU_TIMING");
+    using clock_type=std::chrono::steady_clock;
     for(;;) {
         uint32_t h[4];
         const size_t n=std::fread(h,1,sizeof(h),stdin);
@@ -143,6 +146,7 @@ void serve(const std::vector<Span> &spans,bool cpu,bool strict) {
                 "segment position skips or exceeds retained history");
         const size_t count=size_t(rows)*row_width;
         require(std::fread(input.data(),sizeof(float),count,stdin)==count,"truncated segment payload");
+        const auto start=timing?clock_type::now():clock_type::time_point{};
         for(size_t i=0;i<count;i++) require(std::isfinite(input[i]),"nonfinite segment input");
         for(const auto &span:spans) {
             std::fill_n(output.data(),count,std::numeric_limits<float>::quiet_NaN());
@@ -151,6 +155,10 @@ void serve(const std::vector<Span> &spans,bool cpu,bool strict) {
             input.swap(output);
         }
 
+        if(timing) {
+            const double elapsed=std::chrono::duration<double,std::milli>(clock_type::now()-start).count();
+            std::fprintf(stderr,"MOENET_GPU_SEGMENT %u %d %d %.3f\n",h[1],pos,rows,elapsed);
+        }
         send_all(h,sizeof(h));
         send_all(input.data(),count*sizeof(float));
         require(!std::fflush(stdout),"reply failed");

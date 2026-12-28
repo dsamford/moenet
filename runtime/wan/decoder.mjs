@@ -4,6 +4,7 @@ import {cpuProfile} from './native-profile.mjs';
 import {createInterface} from 'node:readline';
 import {join} from 'node:path';
 import {gpuBin} from './gpu-bin.mjs';
+import {nativeEnvironment} from './gpu-env.mjs';
 import {readFile} from 'node:fs/promises';
 import {createHash} from 'node:crypto';
 import {once} from 'node:events';
@@ -164,12 +165,9 @@ export async function openDecoder(file,threads,cluster,head,inputs=prompts,conte
     if(strict&&!dll.includes('MOENET_PIPE'))
       throw Error('Rebuild runtime/wan/build.ps1 for the local GPU coordinator pipe');
   }
-  const env={...process.env};
-  for(const key of Object.keys(env)) if(/^(MOENET_|LLAMA_|GGML_RPC_|GGML_SCHED_DEBUG)/i.test(key)) delete env[key];
-  Object.assign(env,{OMP_WAIT_POLICY:'PASSIVE',KMP_BLOCKTIME:'0'});
+  const env=nativeEnvironment(strictDevice);
   // Preserve the same Vulkan enumeration used by preflight and the worker.
-  if(strict) env.MOENET_STRICT_GPU=strictDevice;
-  else env.GGML_VK_VISIBLE_DEVICES='';
+  if(!strict) env.GGML_VK_VISIBLE_DEVICES='';
   if(cluster) {
     const {port,pipe,key,mask}=cluster.bridge;
     if(cluster.bridge.segments) env.MOENET_SEGMENTS='1';
