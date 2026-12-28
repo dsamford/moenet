@@ -44,6 +44,11 @@ function check({weight,scale},rows) {
      weight.length!==scale.length*16||!Number.isInteger(rows)||rows<1||scale.length%rows)
     throw Error('Bad MXFP4 matrix');
   if(scale.includes(255)) throw Error('Invalid E8M0 scale');
+  // Reject the same out-of-range source values as decodeMXFP4, without
+  // allocating a decoded copy. Only the top two exponents can overflow.
+  for(let i=0;i<scale.length;i++) if(scale[i]>=253&&
+      top[magnitudes(weight,i*16,16)]*2**(scale[i]-128)>=2**128)
+    throw Error('Nonfinite MXFP4 tensor');
 }
 const magnitudes=(weight,at,n)=>{let s=0;for(let i=at;i<at+n;i++) s|=magMask[weight[i]];return s;};
 
@@ -52,7 +57,7 @@ export function toInt8(matrix,rows) {
   check(matrix,rows);
   const {weight,scale}=matrix,blocks=scale.length/rows;
   const out=new Uint16Array(weight.length),steps=new Float32Array(rows),sets=new Uint8Array(blocks);
-  let badRows=0;
+  const badRowIds=[];
   for(let r=0;r<rows;r++) {
     let step=Infinity,peak=0;
     for(let b=0,i=r*blocks;b<blocks;b++,i++) {
@@ -63,14 +68,15 @@ export function toInt8(matrix,rows) {
     }
     steps[r]=step===Infinity?1:2**(step-128);
     if(step===Infinity) continue;
-    if(peak>127*2**step) {badRows++;continue;}
+    if(peak>127*2**step) {badRowIds.push(r);continue;}
     for(let b=0,i=r*blocks;b<blocks;b++,i++) {
       if(!sets[b]) continue;
       const table=int8Pairs[scale[i]-step+3];
       for(let j=i*16;j<i*16+16;j++) out[j]=table[weight[j]];
     }
   }
-  if(badRows) throw Object.assign(new InexactError(`int8 cannot hold ${badRows} of ${rows} rows exactly`),{badRows});
+  const badRows=badRowIds.length;
+  if(badRows) throw Object.assign(new InexactError(`int8 cannot hold ${badRows} of ${rows} rows exactly`),{badRows,badRowIds});
   return {format:'int8',weight:new Int8Array(out.buffer),scale:steps};
 }
 
@@ -93,7 +99,9 @@ export function nvfp4Plan({weight,scale}) {
     needLow=Math.min(needLow,e+down[s]);needHigh=Math.max(needHigh,e-up[s]);
   }
   const empty=most===-Infinity,keep=most-least<=17;
-  const t=empty?127:keep?most-8:needHigh-8;
+  // Keep the tensor scale normal, even for matrices made up entirely of
+  // tiny values. E4M3 still covers exponent zero with a biased t of one.
+  const t=empty?127:Math.max(1,(keep?most:needHigh)-8);
   return {sets,t,empty,keep,span:empty?0:most-least,need:empty?0:needHigh-needLow,exact:empty||needHigh-needLow<=17};
 }
 
@@ -105,7 +113,7 @@ export function toNVFP4(matrix,rows) {
   if(!plan.exact) throw Object.assign(
     new InexactError(`NVFP4 needs a scale range of 2^${plan.need}; E4M3 has 2^17`),{need:plan.need});
   if(t<1||t>254) throw new InexactError('NVFP4 tensor scale leaves the normal float32 range');
-  const codes=plan.keep?weight.slice():new Uint8Array(weight.length);
+  const codes=plan.keep?Uint8Array.from(weight):new Uint8Array(weight.length);
   const scales=new Uint8Array(sets.length).fill(e4m3Power(0));
   let recoded=0;
   for(let g=0;g<sets.length;g++) {

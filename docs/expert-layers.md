@@ -69,19 +69,19 @@ The reader refuses the whole index otherwise, also for formats it does not know.
 node tools/expert-layers.mjs split --model CKPT --sums SHA256SUMS.txt --out DIR --license LICENSE.md \
   --checkpoint NAME --revision REV [--layers 5,32] [--workers 4]
 
-# Re-read everything; with --model, also compare every byte with the checkpoint.
+# Verify the license and full layer files. Add --model to compare every expert with the checkpoint.
 node tools/expert-layers.mjs verify --dir DIR [--model CKPT] [--pin SHA256]
 
 # Download experts 0-99 and 200 of layer 5 and all of layer 7, from a directory or an HTTP server with range support.
 node tools/expert-layers.mjs fetch --from https://host/path/ --dir DEST --select "5:0-99,200 7" --pin SHA256
 
 # Measure which matrices convert exactly; --decode also compares every converted value with the source.
-node tools/expert-layers.mjs scan --dir DIR [--layers 5] [--decode] [--out rows.json]
+node tools/expert-layers.mjs scan --dir DIR [--pin SHA256] [--layers 5] [--decode] [--out rows.json]
 ~~~
 
 `--select-file` takes the same choice as JSON: `{"5":[0,1,2],"7":"all"}`.
 
-`fetch` stores each expert as `experts/<sha256>.mxfp4`. A partial download keeps the suffix `.partial` and continues from its last byte on the next run. The destination is itself a valid `--from`, though only for the experts it holds.
+`fetch` stores each expert as `experts/<sha256>.mxfp4`. A partial download keeps the suffix `.partial` and continues from its last byte on the next run. You can use this local directory as `--from` to copy the experts it holds. HTTP sources and `verify` require the original layer files. To recheck a partial cache, repeat `fetch` with the same selection and pin. Already cached experts are checked against the index without downloading them again.
 
 ~~~js
 import {openExperts} from '../runtime/expert-store.mjs';
@@ -98,16 +98,16 @@ Weights are never changed without calibration, so conversion only repacks. A mat
 
 | Target | Layout | Exact when |
 |---|---|---|
-| `int8` | codes −127…127, one power-of-two float32 step per row; value = code × step | largest ÷ smallest step in each row ≤ 127 |
-| `nvfp4` | same code packing, one E4M3 byte per 16 values, one float32 per matrix; value = code × scale × tensorScale | the scales needed span at most 2^17 |
+| `int8` | codes −127…127, one power-of-two float32 step per row, value = code × step | peak magnitude divided by the largest common power-of-two step in each nonzero row ≤ 127 |
+| `nvfp4` | same code packing, one E4M3 byte per 16 values, one float32 per matrix, value = code × scale × tensorScale | the required power-of-two scales span at most 2^17 |
 
-The NVFP4 test allows for moving codes and scale together (1 × 2 = 2 × 1), so a refused matrix has no exact NVFP4 form with a single tensor scale. Before connecting a kernel, check that it takes the low nibble first and multiplies by the tensor scale; some tools store its inverse.
+The NVFP4 test allows for moving codes and scale together (1 × 2 = 2 × 1). It searches power-of-two scales only. Before connecting a kernel, check that it takes the low nibble first and multiplies by the tensor scale. Some tools store its inverse. Both converters reject inputs that would decode to a nonfinite float32 value.
 
 The converters are references for correctness, not for speed.
 
 ### Measured on all 28 × 512 experts
 
-Checkpoint `synthetic0x/NemoChonk-Nano-95B-A7B-Heretic`, revision `10de1c68`. Every exact conversion was decoded and compared with the source value by value.
+The contributor reported these results on `synthetic0x/NemoChonk-Nano-95B-A7B-Heretic`, revision `10de1c68`, comparing every decoded value with the source. Run `scan --decode` on the intended checkpoint before using the counts for capacity planning.
 
 | Matrices held exactly | `w1` of 14,336 | `w2` of 14,336 | All 28,672 |
 |---|---:|---:|---:|
@@ -117,7 +117,7 @@ Checkpoint `synthetic0x/NemoChonk-Nano-95B-A7B-Heretic`, revision `10de1c68`. Ev
 
 An expert whose two matrices are both exact: int8 11,450, NVFP4 7,402. The one matrix that fits neither is layer 5, expert 74, `w2`.
 
-**Why int8 fails.** Some `w2` rows span more than 127:1. It is 6,571 rows, about 0.06% of all `w2` rows, and usually one row in a matrix. Rounding them would have changed a matrix by up to 0.74% (relative Frobenius error).
+**Why int8 fails.** In 6,571 `w2` rows, about 0.06% of all `w2` rows, the largest common power-of-two step requires a code above 127 in magnitude. The original scan estimated up to 0.74% relative Frobenius error if rounded. Recheck that estimate with the current scanner, which includes failures even when the ratio of largest to smallest nonzero magnitude is below 127.
 
 **Why NVFP4 fails.** Some `w1` rows are almost zero, down to about 2^-60 of the largest scale in the matrix, and NVFP4 cannot span that with one tensor scale. No `w1` in layers 5–14 fits. Rounding would have changed a matrix by at most 9.4 × 10^-7 (same measure), but would have set 525 million tiny values to zero. That counts as changing weights without calibration, so it is refused.
 
@@ -125,4 +125,4 @@ An expert whose two matrices are both exact: int8 11,450, NVFP4 7,402. The one m
 
 ## License
 
-The weights are under the Mistral 5 Ecosystem Open-Weight License, a modified MIT license. It allows copying, modifying and redistributing if the copyright and permission notice goes with every copy; `split` and `fetch` therefore always include it. Section 2 requires a separate Mistral agreement before any use by companies that run a Model-as-a-Service business or have more than 1 billion US dollars in revenue over 12 months. This is a summary, not legal advice.
+Provide the license distributed with the checkpoint to `split --license`. Both `split` and `fetch` copy it as `MISTRAL-LICENSE.md`. Check that file and any additional checkpoint terms before using or distributing weights. The SHA-256 check confirms that the license matches the pinned index. It cannot establish that a particular license applies to a checkpoint.

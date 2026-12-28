@@ -1,9 +1,12 @@
 import assert from 'node:assert/strict';
+import { execFile } from 'node:child_process';
 import { createServer } from 'node:http';
 import { mkdir, mkdtemp, open, readFile, readdir, rm, truncate, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { after, before, test } from 'node:test';
+import { fileURLToPath } from 'node:url';
+import { promisify } from 'node:util';
 import { decodeMXFP4, digest } from '../runtime/weights.mjs';
 import { alignment, fileName, layers, licenseName, mxfp4, openExperts, parseSelection } from '../runtime/expert-store.mjs';
 import { InexactError, convertExpert, decodeE4M3, decodeMatrix, toInt8, toNVFP4 } from '../runtime/expert-convert.mjs';
@@ -91,6 +94,39 @@ test('a fetched subset is itself a source, and a second fetch transfers nothing'
   const local=await openExperts(dir);
   assert.ok((await local.readExpert(5,2)).equals(data[2]));
   await assert.rejects(local.readExpert(5,1),/ENOENT/);
+  const next=await scratch();
+  assert.deepEqual(await local.fetch(parseSelection('5:2',local),next),{experts:1,reused:0,transferred:size});
+  assert.ok((await (await openExperts(next)).readExpert(5,2)).equals(data[2]));
+  await writeFile(join(dir,blob(0)),data[1]);
+  await assert.rejects(local.fetch(selection,next),/Checksum mismatch/);
+  await assert.rejects(readFile(join(next,blob(0))),/ENOENT/);
+});
+
+test('CLI verifies the license and measures the actual rows that fail int8',async()=>{
+  const cli=fileURLToPath(new URL('../tools/expert-layers.mjs',import.meta.url));
+  const run=(...args)=>promisify(execFile)(process.execPath,[cli,...args]);
+  // This row has a 64:1.5 ratio, but its largest common step of 0.5
+  // still requires a code of 128. It must contribute to the error estimate.
+  const expert=Buffer.alloc(size),scales=mxfp4.tensors[1].offset;
+  expert.fill(0x33,0,16);expert.fill(0x22,16,32);
+  expert[scales]=127;expert[scales+1]=133;
+  const header=layerHeader(5,3,{checkpoint:'test',revision:'r'},1),file=Buffer.concat([header,expert]);
+  const dir=await save(await scratch(),f=>{
+    f.header={bytes:header.length,sha256:digest(header)};
+    f.bytes=file.length;f.sha256=digest(file);
+    const [e]=f.experts;
+    e.offset=header.length;e.sha256=digest(expert);e.exact.w1=['mxfp4','nvfp4'];
+    f.experts=[e];
+  });
+  await writeFile(join(dir,index.files[0].file),file);
+  const pin=digest(await readFile(join(dir,'index.json')));
+  assert.equal(JSON.parse((await run('verify','--dir',dir,'--pin',pin)).stdout).experts,1);
+  const scan=JSON.parse((await run('scan','--dir',dir,'--pin',pin,'--decode')).stdout);
+  assert.equal(scan.int8Inexact.rows,1);
+  assert.ok(scan.int8Inexact.relativeErrorIfRoundedMax>0);
+  await assert.rejects(run('scan','--dir',dir,'--layers','5,7'),/Unknown or repeated layer/);
+  await writeFile(join(dir,licenseName),'changed');
+  await assert.rejects(run('verify','--dir',dir),/Unexpected license text/);
 });
 
 test('an interrupted fetch resumes from the bytes already on disk',async()=>{
@@ -233,7 +269,7 @@ test('both conversions reproduce every decoded value of ordinary experts',async(
   }
 });
 
-test('int8 is exact up to a 127:1 row and refuses beyond it',()=>{
+test('int8 is exact when the largest code fits in 127 steps',()=>{
   // 6*2^3 over .5 = 96 steps fits; 6*2^4 = 192 steps does not; coarser codes regain room.
   const exact=m=>{const c=toInt8(m,1);assert.deepEqual([...decodeMatrix(c)].map(v=>v+0),[...decodeMXFP4(m.weight,m.scale)].map(v=>v+0));return c;};
   assert.equal(exact(pack([...every,...every],120,123)).scale[0],2**-8);
@@ -242,6 +278,22 @@ test('int8 is exact up to a 127:1 row and refuses beyond it',()=>{
   assert.deepEqual([...exact(pack(fill(0,8),0)).scale],[1]);
   assert.throws(()=>toInt8(pack(every,255),1),/E8M0/);
   assert.throws(()=>toInt8(pack(every,120),3),/Bad MXFP4/);
+});
+
+test('conversions preserve tiny values and reject MXFP4 values outside float32',()=>{
+  for(const convert of [toInt8,toNVFP4]) {
+    for(const m of [pack(every,0),pack(fill(1,2,3),254)]) {
+      const converted=convert(m,1);
+      assert.deepEqual(decodeMatrix(converted).map(v=>v+0),decodeMXFP4(m.weight,m.scale).map(v=>v+0));
+    }
+    for(const m of [pack(fill(4),254),pack(fill(6),253)])
+      assert.throws(()=>convert(m,1),/Nonfinite MXFP4/);
+  }
+  const m=pack(every,127);
+  m.weight=Buffer.from(m.weight);
+  const first=m.weight[0];
+  toNVFP4(m,1).weight[0]^=1;
+  assert.equal(m.weight[0],first);
 });
 
 test('NVFP4 is exact over 18 powers of two, more by moving codes, never by rounding',()=>{

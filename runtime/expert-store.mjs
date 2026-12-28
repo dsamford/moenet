@@ -187,7 +187,7 @@ async function publish(path,data) {
   try {await link(temp,path);}
   finally {await unlink(temp);}
 }
-async function publishSame(path,data) {
+export async function publishSame(path,data) {
   try {await publish(path,data);}
   catch(e) {
     if(e.code!=='EEXIST') throw e;
@@ -246,9 +246,15 @@ export async function openExperts(source,{pin,attempts=5,backoffMs=500,idleMs=30
     return buffer;
   };
   const cached=async(dir,expert)=>{
-    try {return await readFile(join(dir,cacheDir,expert.sha256+'.mxfp4'));}
+    try {return await localSource(dir).small(join(cacheDir,expert.sha256+'.mxfp4'),expert.length);}
     catch(e) {if(e.code!=='ENOENT') throw e;}
   };
+
+  async function readLicense() {
+    const license=await retry(()=>io.small(index.license,2**20));
+    if(digest(license)!==index.licenseSha256) throw Error('Unexpected license text');
+    return license;
+  }
 
   async function readExpert(layer,id) {
     const {file,expert}=locate(layer,id);
@@ -267,11 +273,19 @@ export async function openExperts(source,{pin,attempts=5,backoffMs=500,idleMs=30
     const path=join(dir,cacheDir,expert.sha256+'.mxfp4'),partial=path+'.partial';
     const hit=await cached(dir,expert);
     if(hit) {verified(hit,layer,expert);return {reused:expert.length,transferred:0};}
+    // A previously fetched subset has content-addressed blobs only. Check
+    // their bytes before copying, without requiring the original layer file.
+    const local=remote?undefined:await cached(source,expert);
+    if(local) {
+      await publishSame(path,verified(local,layer,expert));
+      return {reused:0,transferred:expert.length};
+    }
     await headerOf(file);
     const handle=await open(partial,fs.O_RDWR|fs.O_CREAT|(fs.O_NOFOLLOW??0),0o644);
     try {
       const buffer=Buffer.allocUnsafe(expert.length),state={done:0};
-      const {size}=await handle.stat();
+      const info=await handle.stat(),{size}=info;
+      if(!info.isFile()||info.nlink!==1) throw Error('Expected a private partial file: '+partial);
       if(size<=expert.length) while(state.done<size) {
         const {bytesRead}=await handle.read(buffer,state.done,size-state.done,state.done);
         if(!bytesRead) break;
@@ -292,7 +306,10 @@ export async function openExperts(source,{pin,attempts=5,backoffMs=500,idleMs=30
       }
       await handle.sync();
       verified(await readFile(partial),layer,expert);
-      try {await link(partial,path);} catch(e) {if(e.code!=='EEXIST') throw e;}
+      try {await link(partial,path);} catch(e) {
+        if(e.code!=='EEXIST') throw e;
+        verified(await readFile(path),layer,expert);
+      }
       await unlink(partial);
       return {reused:resumed,transferred};
     } finally {await handle.close();}
@@ -302,7 +319,7 @@ export async function openExperts(source,{pin,attempts=5,backoffMs=500,idleMs=30
     index,sha256:digest(raw),
     layers:index.files.filter(f=>f.format==='mxfp4').map(f=>f.layer),
     ids:layer=>index.files.find(f=>f.format==='mxfp4'&&f.layer===layer)?.experts.map(e=>e.id)??[],
-    readExpert,
+    readExpert,readLicense,
     async load(layer,id) {
       const data=await readExpert(layer,id);
       const {exact,calibration}=locate(layer,id).expert;
@@ -316,8 +333,7 @@ export async function openExperts(source,{pin,attempts=5,backoffMs=500,idleMs=30
       if(!Number.isInteger(concurrency)||concurrency<1||concurrency>32) throw Error('Invalid concurrency');
       const jobs=new Map();
       for(const {layer,ids} of selection) for(const id of ids) jobs.set(locate(layer,id).expert.sha256,{layer,id});
-      const license=await retry(()=>io.small(index.license,2**20));
-      if(digest(license)!==index.licenseSha256) throw Error('Unexpected license text');
+      const license=await readLicense();
       await mkdir(join(dir,cacheDir),{recursive:true});
       await publishSame(join(dir,licenseName),license);
       await publishSame(join(dir,indexName),raw);

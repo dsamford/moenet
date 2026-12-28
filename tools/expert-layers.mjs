@@ -1,16 +1,15 @@
 #!/usr/bin/env node
 // Per-layer expert files: split a checkpoint, verify, fetch a subset, and
 // measure exact conversions. See docs/expert-layers.md.
-import { createHash } from 'node:crypto';
-import { constants as fs } from 'node:fs';
-import { link, mkdir, open, readFile, statfs, unlink, writeFile } from 'node:fs/promises';
+import { createHash, randomUUID } from 'node:crypto';
+import { link, mkdir, open, readFile, stat, statfs, unlink, writeFile } from 'node:fs/promises';
 import { join, resolve } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { parseArgs } from 'node:util';
 import { Worker, isMainThread, parentPort, workerData } from 'node:worker_threads';
 import { nano } from './nano.mjs';
 import { checkedRange, decodeMXFP4, digest, expertSpec } from '../runtime/weights.mjs';
-import { alignment, checkHeader, fileName, indexName, layers, licenseName, mxfp4, openExperts, parseSelection, repacks } from '../runtime/expert-store.mjs';
+import { alignment, checkHeader, fileName, indexName, layers, licenseName, mxfp4, openExperts, parseSelection, publishSame, repacks } from '../runtime/expert-store.mjs';
 import { InexactError, converters, decodeMatrix, groupFall, groupRise, nvfp4Plan, toInt8, toNVFP4 } from '../runtime/expert-convert.mjs';
 
 // Formats that hold each matrix of an expert exactly, found by converting it.
@@ -99,9 +98,9 @@ const jobs={
 
   // Writes one layer file, or compares an existing one byte for byte.
   async split({model,out,identity,layer,block}) {
-    const source=await openLayer(model,layer),file=fileName(layer,'mxfp4'),path=join(out,file),partial=path+'.partial';
-    let existing=await open(path,'r').catch(e=>{if(e.code!=='ENOENT') throw e;});
-    const target=existing??await open(partial,fs.O_RDWR|fs.O_CREAT|fs.O_TRUNC,0o644);
+    const source=await openLayer(model,layer),file=fileName(layer,'mxfp4'),path=join(out,file),partial=path+'.'+randomUUID()+'.partial';
+    const existing=await open(path,'r').catch(e=>{if(e.code!=='ENOENT') throw e;});
+    const target=existing??await open(partial,'wx');
     try {
       const header=layerHeader(layer,block,identity),total=sha(),experts=[];
       let at=0;
@@ -119,10 +118,14 @@ const jobs={
         await emit(buf);
       }
       if((await target.stat()).size!==at) throw Error('Wrong output length: '+path);
-      if(!existing) {await target.sync();await link(partial,path);await unlink(partial);}
+      if(!existing) {await target.sync();await link(partial,path);}
       return {layer,block,format:'mxfp4',file,bytes:at,sha256:total.digest('hex'),
         header:{bytes:header.length,sha256:digest(header)},experts};
-    } finally {await target.close();await source.close();}
+    } finally {
+      await target.close();
+      if(!existing) await unlink(partial);
+      await source.close();
+    }
   },
 
   // Re-reads the published file. With a checkpoint, compares each tensor byte.
@@ -145,8 +148,8 @@ const jobs={
     } finally {await handle.close();await source?.close();}
   },
 
-  async scan({dir,layer,ids,decode}) {
-    const store=await openExperts(dir),rows=[];
+  async scan({dir,layer,ids,decode,pin}) {
+    const store=await openExperts(dir,{pin}),rows=[];
     for(const id of ids) {
       const expert=await store.load(layer,id);
       for(const [name,n] of [['w1',4096],['w2',768]]) {
@@ -165,6 +168,7 @@ const jobs={
 const unit=[0,1,2,3,4,6,8,12];
 function measure(m,rows,decode) {
   const reference=decode?decodeMXFP4(m.weight,m.scale):null,result={};
+  let int8BadRows;
   const attempt=(name,f)=>{
     try {
       const c=f(m,rows);
@@ -175,6 +179,7 @@ function measure(m,rows,decode) {
       result[name]={exact:true,recoded:c.recoded};
     } catch(e) {
       if(!(e instanceof InexactError)) throw e;
+      if(name==='int8') int8BadRows=e.badRowIds;
       result[name]={exact:false,badRows:e.badRows};
     }
   };
@@ -196,10 +201,10 @@ function measure(m,rows,decode) {
   if(!result.int8.exact) {
     const n=values.length/rows;
     Object.assign(result.int8,errors(note=>{
-      for(let r=0;r<rows;r++) {
-        let top=0,least=Infinity;
-        for(let i=r*n;i<r*n+n;i++) {const v=Math.abs(values[i]);if(v) {top=Math.max(top,v);least=Math.min(least,v);}}
-        if(top/least<=127) continue;     // rows this narrow were converted exactly
+      // A ratio of magnitudes <=127 does not guarantee a common int8 step.
+      for(const r of int8BadRows) {
+        let top=0;
+        for(let i=r*n;i<r*n+n;i++) top=Math.max(top,Math.abs(values[i]));
         for(let i=r*n;i<r*n+n;i++) {const v=Math.abs(values[i]);note(v,Math.round(v/top*127)*top/127);}
       }
     }));
@@ -255,24 +260,29 @@ async function split(o) {
   const chosen=layers.filter(l=>!o.layers||o.layers.split(',').map(Number).includes(l.layer));
   if(!chosen.length||(o.layers&&chosen.length!==o.layers.split(',').length)) throw Error('Not a routed layer in '+o.layers);
   const files=[...new Set(Object.values(weight_map))].sort();
+  if(files.some(f=>!shardName.test(f))) throw Error('Unexpected checkpoint shard name');
   const license=await readFile(o.license);
+  if(!license.length||license.length>2**20) throw Error('Invalid license size');
   console.error('Checking checkpoint shards');
   const hashes=await pool(files.map(f=>({kind:'hash',path:join(model,f)})),o.workers);
-  files.forEach((f,i)=>{if(!shardName.test(f)||sums.get(f)!==hashes[i]) throw Error('Checkpoint checksum mismatch: '+f);});
+  files.forEach((f,i)=>{if(sums.get(f)!==hashes[i]) throw Error('Checkpoint checksum mismatch: '+f);});
   const identity={checkpoint:o.checkpoint,revision:o.revision};
   await mkdir(out,{recursive:true});
   const {bsize,bavail}=await statfs(out);
-  if(bsize*bavail<chosen.length*mxfp4.expertBytes*nano.experts*1.05) throw Error('Insufficient disk space');
+  let missing=0;
+  for(const {layer} of chosen) {
+    try {await stat(join(out,fileName(layer,'mxfp4')));}
+    catch(e) {if(e.code!=='ENOENT') throw e;missing++;}
+  }
+  if(bsize*bavail<missing*mxfp4.expertBytes*nano.experts*1.05) throw Error('Insufficient disk space');
+  await publishSame(join(out,licenseName),license);
   const entries=await pool(chosen.map(l=>({kind:'split',model,out,identity,...l})),o.workers,r=>console.error('Wrote or matched',r.file));
   const index={kind:'moenet-expert-index',version:1,
     model:{...identity,experts:nano.experts,topK:nano.topK,shards:Object.fromEntries(files.map((f,i)=>[f,hashes[i]]))},
     license:licenseName,licenseSha256:digest(license),formats:{mxfp4},repacks,calibrations:{},files:entries};
   // One expert per line keeps the index readable and diffs small.
   const text=JSON.stringify(index).replaceAll('{"id":','\n{"id":').replaceAll('{"layer":','\n{"layer":')+'\n';
-  for(const [name,data] of [[licenseName,license],[indexName,Buffer.from(text)]]) {
-    try {await writeFile(join(out,name),data,{flag:'wx'});}
-    catch(e) {if(e.code!=='EEXIST'||!(await readFile(join(out,name))).equals(data)) throw Error('Existing file differs: '+name);}
-  }
+  await publishSame(join(out,indexName),Buffer.from(text));
   console.log(JSON.stringify({layers:entries.length,bytes:entries.reduce((n,e)=>n+e.bytes,0),indexSha256:digest(Buffer.from(text))}));
 }
 
@@ -293,7 +303,8 @@ async function main() {
   if(command==='split') {need('model','out','license','checkpoint','revision');return split(o);}
   if(command==='verify') {
     need('dir');
-    const {index,sha256}=await openExperts(o.dir,{pin:o.pin}),list=index.files.filter(f=>f.format==='mxfp4');
+    const {index,sha256,readLicense}=await openExperts(o.dir,{pin:o.pin}),list=index.files.filter(f=>f.format==='mxfp4');
+    await readLicense();
     const done=await pool(list.map(file=>({kind:'verify',dir:o.dir,model:o.model,file})),o.workers);
     console.log(JSON.stringify({layers:done.length,experts:done.reduce((n,d)=>n+d.experts,0),
       comparedWithSource:done.every(d=>d.comparedWithSource),indexSha256:sha256}));
@@ -314,9 +325,11 @@ async function main() {
   if(command==='scan') {
     need('dir');
     const store=await openExperts(o.dir,{pin:o.pin}),wanted=o.layers?.split(',').map(Number)??store.layers;
+    if(new Set(wanted).size!==wanted.length||wanted.some(layer=>!store.layers.includes(layer)))
+      throw Error('Unknown or repeated layer in '+o.layers);
     // Sixteen experts per job keeps all workers busy to the end.
     const list=wanted.flatMap(layer=>{const ids=store.ids(layer);return Array.from({length:Math.ceil(ids.length/16)},(_,i)=>
-      ({kind:'scan',dir:o.dir,layer,ids:ids.slice(i*16,i*16+16),decode:o.decode}));});
+      ({kind:'scan',dir:o.dir,layer,ids:ids.slice(i*16,i*16+16),decode:o.decode,pin:store.sha256}));});
     const rows=(await pool(list,o.workers)).flat();
     if(o.out) await writeFile(o.out,JSON.stringify(rows).replaceAll('{"layer":','\n{"layer":'));
     console.log(JSON.stringify(summarize(rows,o.decode),null,2));
