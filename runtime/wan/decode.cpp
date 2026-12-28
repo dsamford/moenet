@@ -447,7 +447,10 @@ int main(int argc,char **argv) {
         if(depth>1) split=std::make_unique<Split>(model.get(),cp,depth);
         Engine engine{ctx.get(),vocab,llama_vocab_n_tokens(vocab),head.get()};
         engine.split=split.get();
-        if(std::getenv("MOENET_WARMUP")) engine.warm(int(llama_n_batch(ctx.get())));
+        const bool warmup=std::getenv("MOENET_WARMUP")!=nullptr;
+        if(warmup) engine.warm(int(llama_n_batch(ctx.get())));
+        // Both coordinator contexts own target state. The MTP sidecar is separate.
+        const auto target_cache=moenet_cache_bytes(ctx.get())+(split?moenet_cache_bytes(split->ctx.get()):0);
         std::cout<<"{\"eog\":[";
         bool first=true;
         for(int i=0;i<engine.n_vocab;i++) if(llama_vocab_is_eog(vocab,i)){
@@ -455,13 +458,14 @@ int main(int argc,char **argv) {
         }
         std::cout<<"],\"weightBytes\":"<<llama_model_size(model.get())
                  <<",\"context\":"<<llama_n_ctx(ctx.get())
-                 <<",\"cacheBytes\":"<<moenet_cache_bytes(ctx.get())
+                 <<",\"cacheBytes\":"<<target_cache
                  <<",\"headCacheBytes\":"<<(head?moenet_cache_bytes(head->ctx.get()):0)
                  <<",\"cpuProfile\":\""<<profile<<"\""
                  <<",\"headBytes\":"<<(head?llama_model_size(head->model.get()):0)
                  <<",\"rollbackWindow\":"<<llama_n_rs_seq(ctx.get())
                  <<",\"gpuGuard\":"<<(strict?1:0)
                  <<",\"pipeline\":"<<depth
+                 <<",\"warmup\":"<<(warmup?"true":"false")
                  <<",\"reference\":"<<(head && !strict?"true":"false")<<"}"<<std::endl;
         std::string line;
         while(std::getline(std::cin,line)){

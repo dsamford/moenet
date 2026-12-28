@@ -61,7 +61,7 @@ async function limited(promise,ms) {
   } finally {clearTimeout(timeout);}
 }
 
-export function launch({index,device,blocks,segment=false,compact=false,chain=false,context,strictGpu=false},model,threads,{interop=false,demand=false,trace=false,longCheck=false,secondModel}={}) {
+export function launch({index,device,blocks,segment=false,compact=false,chain=false,context,strictGpu=false},model,threads,{interop=false,demand=false,trace=false,longCheck=false,secondModel,lab=false}={}) {
   if((segment&&blocks.length===14)||secondModel!==undefined) {
     if(!strictGpu||!chain||!compact||!segment||blocks.length!==14||
        typeof secondModel!=='string'||!secondModel||secondModel===model)
@@ -78,6 +78,7 @@ export function launch({index,device,blocks,segment=false,compact=false,chain=fa
   if(compact) env.MOENET_COMPACT='1';
   if(chain) env.MOENET_CHAIN='1';
   env.MOENET_CONTEXT=String(contextSize(context));
+  if(lab&&(!segment||interop||process.platform!=='linux')) throw Error('Pipeline lab requires a native Linux segment');
   let exe=segment?segmentBinary:binary;
   if(segment&&process.platform==='linux') {
     if(interop) {
@@ -86,7 +87,8 @@ export function launch({index,device,blocks,segment=false,compact=false,chain=fa
       env.WSLENV=[env.WSLENV,'MOENET_CONTEXT','MOENET_COMPACT','MOENET_CHAIN','OMP_WAIT_POLICY','KMP_BLOCKTIME']
         .filter(Boolean).join(':');
     } else {
-      const bin=device==='CPU'?join(homedir(),'.cache','moenet-phase0','build','bin'):gpuBin();
+      const bin=lab?join(homedir(),'.cache',device==='CPU'?'moenet-pipeline-lab':'moenet-pipeline-lab-vulkan','build','bin'):
+        device==='CPU'?join(homedir(),'.cache','moenet-phase0','build','bin'):gpuBin();
       exe=join(bin,'moenet-segment');
     }
   }

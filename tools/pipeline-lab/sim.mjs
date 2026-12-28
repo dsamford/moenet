@@ -28,7 +28,8 @@ const {labTls}=await from(null,'runtime/wan/lab-tls.mjs');
 const {profiles,routed,segmentRowBytes}=await from(null,'runtime/wan/network.mjs');
 const {siteConfig}=await from(null,'tools/gpu-plan.mjs');
 const {pinned}=await from(null,'runtime/wan/suite.mjs');
-const rows=Number(v.rows??8),count=Number(v.batches??60),port=Number(v.port??18442);
+const rows=Number(v.rows??8),count=Number(v.batches??60),port=Number(v.port??process.env.MOENET_LAB_PORT??0);
+if(!Number.isInteger(port)||port<0||port>65535) throw Error('Invalid lab port');
 const cost={decoder:Number(v.decoder),local:Number(v.local),remote:Number(v.remote)};
 const sha=b=>createHash('sha256').update(b).digest('hex');
 
@@ -68,6 +69,7 @@ async function trial(depth) {
     return b;
   }});
   const listener=await startGpuListener(manifest,linux,dir,stand(remote[0],cost.remote));
+  windows.endpoint.port=listener.port;
   const route=await connectGpuSite(manifest,windows,dir,stand(card,cost.local),undefined,depth);
   const hub=await startCluster(windows.owners,null,null,null,null,route);
   hub.begin(profiles.loopback);

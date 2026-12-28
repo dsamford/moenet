@@ -2,43 +2,49 @@
 export function segmentGraph(source,undo=false) {
   // A worker or the tail of a split coordinator takes residuals, never an
   // embedding input. The head of a split coordinator ends at the first span.
-  // Building the unused
-  // embedding would still register a setter for an unallocated token tensor.
+  // An unused embedding would register a setter for an unallocated tensor.
   const embedding='auto * x = build_inp_embd(model.tok_embd);';
   const repeat='auto * streams = ggml_repeat_4d(';
+  // Existing build trees may still carry the worker-only graph. Undo its
+  // exact insertions before patch.mjs verifies the original b13735 hash.
+  const legacy=undo&&source.includes('auto * x = moenet_worker() ? nullptr : build_inp_embd(model.tok_embd);');
+  const fed=legacy?'moenet_worker()':'moenet_fed()';
+  const cut=legacy?'moenet_worker()':'moenet_cut()';
   for(const original of [embedding,repeat]) {
-    const guarded=original.replace(' = ',' = moenet_fed() ? nullptr : ');
+    const guarded=original.replace(' = ',` = ${fed} ? nullptr : `);
     source=undo?source.replace(guarded,original):source.replace(original,guarded);
   }
-  const declarations=`
-bool moenet_worker();
-bool moenet_fed();
+  const phases=legacy?'':`bool moenet_fed();
 bool moenet_cut();
 bool moenet_head();
 bool moenet_tail();
-bool moenet_outside(int);
+`;
+  const declarations=`
+bool moenet_worker();
+${phases}bool moenet_outside(int);
 int moenet_span_end(int);
 ggml_tensor *moenet_segment_input(ggml_context *,int,ggml_tensor **,int);
 ggml_tensor *moenet_segment_output(ggml_context *,ggml_tensor *);
 ggml_tensor *moenet_remote_span(ggml_context *,int,ggml_tensor *);
 `;
-  const early=`    if (!draft && moenet_cut()) {
+  const early=`    if (!draft && ${cut}) {
         res->t_embd = moenet_segment_output(ctx0, build_trunk(inp));
         return;
     }
 `;
-  const entry=`    if (moenet_fed()) {
+  const entry=`    if (${fed}) {
         auto * rs = inp->get_recr();
         auto * att = inp->get_attn();
         ggml_tensor * args[] = {rs->s_copy, att->get_k_idxs(), att->get_v_idxs(), rs->rep_n, rs->rep_cols};
         streams = moenet_segment_input(ctx0, n_tokens, args, rs->has_rep ? 5 : 3);
     }
 `;
+  const dispatch=legacy?'streams = moenet_remote_span(ctx0, il, streams);':`if (moenet_head()) return streams;
+            if (!moenet_tail()) streams = moenet_remote_span(ctx0, il, streams);`;
   const skip=`        if (moenet_outside(il)) continue;
         const int remote_end = moenet_span_end(il);
         if (remote_end >= 0) {
-            if (moenet_head()) return streams;
-            if (!moenet_tail()) streams = moenet_remote_span(ctx0, il, streams);
+            ${dispatch}
             il = remote_end;
             continue;
         }

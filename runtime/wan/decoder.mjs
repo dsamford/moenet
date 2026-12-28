@@ -145,6 +145,11 @@ export function validateRecovery(ref,row) {
     throw Error('Forced recovery did not reproduce local greedy decisions');
 }
 
+export function checkPrefill(ready,pipeline,warmup) {
+  if((ready.pipeline??1)!==pipeline) throw Error('Rebuild the native decoder for pipelined prefill');
+  if((ready.warmup??false)!==warmup) throw Error('Native decoder did not confirm the requested warm-up setting');
+}
+
 export async function openDecoder(file,threads,cluster,head,inputs=prompts,context=4096,{demand=false,longCheck=false,prefixCheck,strictDevice,pipeline=1,warmup=false}={}) {
   contextSize(context);
   const strict=strictDevice!==undefined;
@@ -226,14 +231,14 @@ export async function openDecoder(file,threads,cluster,head,inputs=prompts,conte
   try {
     const ready=await read();
     if(ready.context!==context) throw Error('Rebuild the decoder for the requested context');
-    if((ready.pipeline??1)!==pipeline) throw Error('Rebuild the native decoder for pipelined prefill');
+    checkPrefill(ready,pipeline,warmup);
     if(strictDevice&&(ready.gpuGuard!==1||ready.cpuProfile!=='automatic'||ready.reference!==false))
       throw Error('Strict GPU decoder required. Rebuild the native engine.');
     if(head&&!strictDevice&&ready.cpuProfile!==cpuProfile) throw Error('Rebuild decoder for matched CPU arithmetic');
     if(!Number.isSafeInteger(ready.weightBytes)||ready.weightBytes<=0) throw Error('Bad model evidence');
     if(head && (!Number.isSafeInteger(ready.headBytes)||ready.headBytes<=0||ready.headBytes>mtp.bytes||
         ready.rollbackWindow!==mtp.width||ready.reference!==(!strictDevice))) throw Error('Missing MTP sidecar or rollback support');
-    return {weightBytes:ready.weightBytes,headBytes:ready.headBytes,cacheBytes:ready.cacheBytes,
+    return {pipeline:ready.pipeline??1,warmup:ready.warmup??false,weightBytes:ready.weightBytes,headBytes:ready.headBytes,cacheBytes:ready.cacheBytes,
       headCacheBytes:ready.headCacheBytes,cpuProfile:ready.cpuProfile,close,
       async run(workload,cap,k,profile,oracle,price) {
       const depth=maxDepth(k);

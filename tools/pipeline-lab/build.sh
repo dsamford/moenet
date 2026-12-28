@@ -2,9 +2,10 @@
 # Lab only: build the coordinator and worker for Linux from this checkout, with
 # the shim in place of Win32. Usage: build.sh [--vulkan]. JOBS defaults to 4.
 set -euo pipefail
+umask 077
 src=$(cd -- "$(dirname -- "$0")/../.." && pwd)
-vulkan=OFF root="$HOME/.cache/moenet-phase0"
-[[ "${1:-}" == --vulkan ]] && { vulkan=ON; root="$HOME/.cache/moenet-phase0-vulkan"; }
+vulkan=OFF root="$HOME/.cache/moenet-pipeline-lab"
+[[ "${1:-}" == --vulkan ]] && { vulkan=ON; root="$HOME/.cache/moenet-pipeline-lab-vulkan"; }
 archive=${ARCHIVE:-$src/.cache/llama-src-b13735.tar.gz} jobs=${JOBS:-4}
 export CMAKE_BUILD_PARALLEL_LEVEL=$jobs
 echo "cd90709e82c94df2d7499e7fd6fec15b5f4e5025eda783f79bbd0e739aa78430  $archive" | sha256sum -c -

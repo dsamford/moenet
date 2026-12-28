@@ -11,6 +11,7 @@ import {gpuHello,helloBytes,verifyGpuHello} from '../runtime/wan/chain-protocol.
 import {dialChain,listenChain} from '../runtime/wan/chain-tls.mjs';
 import {connectGpuSite,startGpuListener} from '../runtime/wan/gpu-site.mjs';
 import {labTls} from '../runtime/wan/lab-tls.mjs';
+import {checkPrefill} from '../runtime/wan/decoder.mjs';
 import {lanes,maxPipeline,pipelineDepth} from '../runtime/wan/lanes.mjs';
 import {profiles,routed,segmentRowBytes} from '../runtime/wan/network.mjs';
 import {limit,send} from '../runtime/wan/peer.mjs';
@@ -101,6 +102,14 @@ const answer=b=>{
   return out;
 };
 const settle=jobs=>limit(Promise.allSettled(jobs),5000);
+
+test('native coordinator confirms depth and warm-up before accepting a trial',()=>{
+  checkPrefill({},1,false);
+  checkPrefill({pipeline:5,warmup:true},5,true);
+  assert.throws(()=>checkPrefill({},1,true),/warm-up/);
+  assert.throws(()=>checkPrefill({pipeline:5,warmup:false},5,true),/warm-up/);
+  assert.throws(()=>checkPrefill({pipeline:1,warmup:true},5,true),/pipelined/);
+});
 
 test('pipeline depth is an integer from 1 through 8',()=>{
   assert.equal(pipelineDepth(),1);

@@ -197,7 +197,7 @@ Check that the expected adapters appear in `MOENET_GPU_DEVICE` messages and that
 
 Windows execution accepts `--pipeline N`, from 1 through 8, also on the registered `run` command. The default of 1 waits for each reply before sending the next batch. With 2 or more, the coordinator sends later prompt batches while earlier ones are on the link or being computed. Each batch keeps the same rows, positions and wire format, and every stage handles batches in order. Any gap, repeat, wrong position or lost peer ends the session, including all batches in flight. Generated tokens and draft verification still run one batch at a time.
 
-Only the Windows site must be upgraded, with both native targets rebuilt from a fresh source extraction. An alpha.3 Linux site serves the frames in order from its TCP stream. A newer Linux site also overlaps receiving, computing and replying. The gain is limited by the slowest stage, so compare depths 1, 2 and 4 on the actual machines.
+Rebuild the Windows decoder and worker together if building from source. The patcher accepts the previous pinned source cache. An alpha.3 Linux site using IQ2 serves the frames in order from its TCP stream. A newer Linux site also overlaps receiving, computing and replying. The gain is limited by the slowest stage, so compare depths 1, 2 and 4 on the actual machines.
 
 `MOENET_GPU_EXCHANGE` keeps its fields and their definitions at every depth. Without pipelining the intervals follow one another. With `--pipeline 2` or more they overlap between batches, so do not add them up:
 
@@ -210,7 +210,9 @@ The line then has four more fields. `depth` is the configured limit. `inFlight` 
 
 `MOENET_GPU_PIPELINE`, printed once after the prompt, sums the coordinator's own time in the first blocks, submitting, waiting for replies and the last blocks. `MOENET_GPU_TIMING=0` turns off these lines too.
 
-Vulkan compiles shaders when an operation first needs them, so the first draft and verification batches after a prompt can stall. `--warm-up` on the same Windows commands runs a prefill batch, a draft and 4-row to 1-row batches with rollbacks through both sites before the request, then clears that state. It does not reach shapes used only beyond 2,048 cached positions.
+Vulkan compiles shaders when an operation first needs them, so the first draft and verification batches after a prompt can stall. `--warm-up` on the same Windows commands runs a prefill batch, a draft and 4-row to 1-row batches with rollbacks through both sites before the request, then clears that state. It does not reach shapes used only beyond 2,048 cached positions. The JSON report records the native decoder's confirmed `pipeline` and `warmup` settings.
+
+The optional Linux tools under `tools/pipeline-lab` use separate `~/.cache/moenet-pipeline-lab` and `~/.cache/moenet-pipeline-lab-vulkan` builds. The simulator uses an ephemeral loopback port by default. For traffic shaping in an isolated container, set `MOENET_LAB_PORT` for both the shaping script and simulator.
 
 When the smaller stage is verified, progress through 32,768, 65,536, 131,072, 262,144 and 524,288. The frame format switches at position 65,536. Use 1,000,000 for the exact million prompt or 1,048,560 for the full window. Restart both sites and repeat preflight for every stage. Nothing advances automatically.
 

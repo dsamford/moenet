@@ -18,7 +18,7 @@ import {connectGpuSite,startGpuListener} from '../../runtime/wan/gpu-site.mjs';
 import {labTls} from '../../runtime/wan/lab-tls.mjs';
 import {profiles,routed} from '../../runtime/wan/network.mjs';
 import {lanes} from '../../runtime/wan/lanes.mjs';
-import {launch,startCluster} from '../../runtime/wan/transport.mjs';
+import {launch as launchNative,startCluster} from '../../runtime/wan/transport.mjs';
 import {siteConfig} from '../gpu-plan.mjs';
 import {stageFixture} from '../native-long.mjs';
 
@@ -26,7 +26,10 @@ const {values:v}=parseArgs({options:Object.fromEntries(['dir','head','depths','d
   'context','threads','rows'].map(k=>[k,{type:'string'}]).concat([['greedy-only',{type:'boolean'}],['top',{type:'boolean'}],['warm-up',{type:'boolean'}]]))});
 process.env.MOENET_GPU_TIMING??='0'; // Set it to 1 for one line per batch.
 const device=v.device??'CPU',strict=device!=='CPU',threads=v.threads??'6',context=Number(v.context??4096);
-const root=join(homedir(),'.cache',strict?'moenet-phase0-vulkan':'moenet-phase0');
+const root=join(homedir(),'.cache',strict?'moenet-pipeline-lab-vulkan':'moenet-pipeline-lab');
+function launch(owner,path,n,options={}) {
+  return launchNative(owner,path,n,{...options,lab:true});
+}
 const manifest=JSON.parse(await readFile(join(v.dir,'manifest.json'),'utf8'));
 const tls=await labTls(1,true);
 
@@ -86,10 +89,11 @@ async function direct(owners,depth) {
   };
 }
 
+let cacheBytes;
 async function session(depth,requests) {
   const windows=await site('windows'),linux=await site('linux');
   Object.assign(linux.endpoint,tls.workers[0],{clientName:tls.clientName,port:0});
-  const open=strict?undefined:openCpu;
+  const open=strict?launch:openCpu;
   let listener,route;
   if(v.rows) {
     process.env.LAB_ROWS=v.rows;
@@ -123,7 +127,10 @@ async function session(depth,requests) {
   const rows=[];
   try {
     const ready=await line();
-    assert.equal(ready.pipeline??1,depth); // alpha.3 has no field
+    assert.equal(ready.pipeline,depth);
+    cacheBytes??=ready.cacheBytes;
+    assert.equal(ready.cacheBytes,cacheBytes,'coordinator cache changed with pipeline depth');
+    assert.equal(ready.warmup,Boolean(v['warm-up']));
     for(const request of requests) {
       hub.begin(profiles.loopback);
       const start=performance.now();

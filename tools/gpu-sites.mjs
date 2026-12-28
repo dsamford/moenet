@@ -1,4 +1,4 @@
-// Two-site correctness trial. No shaping, warmups or published timing data.
+// Two-site correctness trial. No shaping or published timing data.
 import assert from 'node:assert/strict';
 import {createHash,createPrivateKey,X509Certificate} from 'node:crypto';
 import {execFile} from 'node:child_process';
@@ -217,14 +217,14 @@ export async function runSite(values,channel) {
     decoder=await openDecoder(join(config.dir,manifest.spine),2,hub,config.head,fixture.inputs,site.context,
       {demand:true,longCheck:true,prefixCheck:tokens,strictDevice:config.windowsDevice,pipeline,warmup:Boolean(values['warm-up'])});
     const row=await decoder.run('check',fixture.cap,mtp.width,profiles.loopback);
-    const report=evidence(row,fixture,plan,owners,ref);
+    const report={...evidence(row,fixture,plan,owners,ref),pipeline:decoder.pipeline,warmup:decoder.warmup};
     await decoder.close();
     decoder=null;
     await hub.close();
     hub=null;
     await route.close();
     await writeFile(out,JSON.stringify(report)+'\n',{flag:'wx'});
-    console.log({promptTokens:tokens,generated:report.tokens.length,checkpoints:report.prefixes.length,
+    console.log({pipeline:report.pipeline,warmup:report.warmup,promptTokens:tokens,generated:report.tokens.length,checkpoints:report.prefixes.length,
       localParity:report.localParity,comparison:report.comparison});
     if(report.localParity===false) process.exitCode=2;
   } finally {
