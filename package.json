@@ -20,6 +20,7 @@
     "spec": "node runtime/wan/suite.mjs",
     "native:parity": "node tools/native-parity.mjs",
     "gpu:plan": "node tools/gpu-plan.mjs",
+    "gpu:place": "node tools/placement.mjs",
     "gpu:sites": "node tools/gpu-sites.mjs",
     "native:long:check": "node tools/check-native-long.mjs",
     "native:stage:check": "node tools/check-native-long.mjs results/native-stage-4096.json results/native-stage-8192.json results/native-stage-16384.json",

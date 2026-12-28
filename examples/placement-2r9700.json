@@ -1,0 +1,97 @@
+{
+  "kind": "moenet-placement-input-v1",
+  "note": "Two-site alpha.3 trial, run 2, 32768-position window. Byte sizes come from the GGUF headers.",
+  "model": {
+    "layers": 28,
+    "experts": 512,
+    "expertsPerToken": 10,
+    "batchTokens": 8,
+    "wireBytes": 294912,
+    "expertWireBytes": { "assumed": 24576, "note": "768 FP32 values for each of 8 tokens. Sharing a layer is not implemented" },
+    "expertTimeFraction": { "assumed": 0.6, "note": "never profiled" },
+    "overheadBytes": { "assumed": 1073741824, "note": "driver, scratch and alignment, never measured" },
+    "stateBytes": [58720256,2343168,4686336,41943040,2343168,2343168,4686336,58720256,2343168,2343168,4686336,41943040,2343168,2343168,21463552,41943040,2343168,2343168,4686336,41943040,2343168,19120384,4686336,41943040,2343168,4686336,41943040,2343168],
+    "formats": {
+      "UD-IQ2_XXS": {
+        "layerBytes": [829544736,798934496,1091082016,829544736,949929440,949929440,990418720,930208032,949929440,949929440,1040750368,980539680,1000261088,1000261088,1040750368,980539680,1000261088,1000261088,839423776,779213088,798934496,798934496,839423776,779213088,798934496,839423776,779213088,798934496],
+        "expertBytes": [780140544,729808896,981467136,780140544,880803840,880803840,880803840,880803840,880803840,880803840,931135488,931135488,931135488,931135488,931135488,931135488,931135488,931135488,729808896,729808896,729808896,729808896,729808896,729808896,729808896,729808896,729808896,729808896]
+      }
+    }
+  },
+  "coordinator": {
+    "card": "rtx5090",
+    "fixedMs": { "assumed": 120, "note": "145 ms was measured for coordinator, MTP and 14 layers together. This is the rest at 1.786 ms per layer" },
+    "bytes": 4967626624
+  },
+  "pool": {
+    "maxRttMs": 1
+  },
+  "cards": [
+    {
+      "id": "rtx5090",
+      "name": "GeForce RTX 5090",
+      "site": "windows",
+      "system": "windows",
+      "freeBytes": { "assumed": 32212254720, "note": "nominal 32 GiB less 2 GiB for the desktop" },
+      "formats": {
+        "UD-IQ2_XXS": {
+          "layerMs": { "assumed": 1.786, "note": "taken equal to the R9700. See coordinator.fixedMs" }
+        }
+      }
+    },
+    {
+      "id": "r9700-a",
+      "name": "Radeon AI PRO R9700",
+      "site": "linux",
+      "system": "linux",
+      "freeBytes": { "measured": 33664352256, "note": "alpha.3 preflight" },
+      "formats": {
+        "UD-IQ2_XXS": {
+          "layerMs": { "measured": 1.786, "note": "25 ms for 14 layers" }
+        }
+      }
+    },
+    {
+      "id": "r9700-b",
+      "name": "Radeon AI PRO R9700",
+      "site": "linux",
+      "system": "linux",
+      "freeBytes": { "assumed": 33664352256, "note": "same card model as r9700-a" },
+      "formats": {
+        "UD-IQ2_XXS": {
+          "layerMs": { "assumed": 1.786, "note": "same card model as r9700-a" }
+        }
+      }
+    }
+  ],
+  "links": [
+    {
+      "a": "rtx5090",
+      "b": "r9700-a",
+      "rttMs": 42,
+      "jitterMs": { "assumed": 0, "note": "not measured" },
+      "transferMs": {
+        "ab": { "measured": 9, "note": "receive" },
+        "ba": { "measured": 20, "note": "send with BBR. 86 in run 1" }
+      }
+    },
+    {
+      "a": "rtx5090",
+      "b": "r9700-b",
+      "rttMs": { "assumed": 42, "note": "same line as r9700-a" },
+      "jitterMs": { "assumed": 0, "note": "not measured" },
+      "transferMs": {
+        "ab": { "assumed": 9, "note": "same line as r9700-a" },
+        "ba": { "assumed": 20, "note": "same line as r9700-a" }
+      }
+    },
+    {
+      "a": "r9700-a",
+      "b": "r9700-b",
+      "rttMs": { "assumed": 0.1, "note": "local pipes, not measured" },
+      "jitterMs": { "assumed": 0, "note": "not measured" },
+      "loss": 0,
+      "mbps": { "assumed": 8000, "note": "host-staged copy, not measured" }
+    }
+  ]
+}
