@@ -8,6 +8,7 @@ import {helloBytes} from '../runtime/wan/chain-protocol.mjs';
 
 const example=async site=>JSON.parse(await readFile(new URL('../examples/gpu-'+site+'.json',import.meta.url),'utf8'));
 const windows=await example('windows'),linux=await example('linux');
+const windows2=await example('windows-2gpu'),linux2=await example('linux-2gpu');
 
 test('the full-window plan splits all routed weights and budgets each cache once',()=>{
   const plan=gpuPlan();
@@ -20,90 +21,138 @@ test('the full-window plan splits all routed weights and budgets each cache once
   assert.equal(plan.prefillRows,8);
   assert.equal(plan.prefillBatches,131070);
   assert.deepEqual([...w.routedBlocks,...l.routedBlocks],routed);
-  assert.deepEqual(w.workers,[0,1]);
-  assert.deepEqual(l.workers,[2,3]);
+  assert.deepEqual(w.workers,[0]);
+  assert.deepEqual(l.workers,[1]);
   assert.equal(w.weightFileBytes,1395221152+6458591168+6871085728+3530462432);
   assert.equal(l.weightFileBytes,6458591360+5653284992);
   assert.equal(w.targetStateBytes+l.targetStateBytes,10*2**30+32*2343168);
   assert.equal(w.headStateBytes,1.25*2**30);
   assert.equal(l.headStateBytes,0);
   for(const site of [w,l]) {
+    assert.equal(site.gpus.length,1);
     assert.equal(site.estimatedWeightAndStateBytes,site.weightFileBytes+site.targetStateBytes+site.headStateBytes);
     assert.equal(site.remainingBeforeScratchBytes,32*2**30-site.estimatedWeightAndStateBytes);
+    assert.equal(site.gpus[0].estimatedWeightAndStateBytes,site.estimatedWeightAndStateBytes);
   }
   assert.equal(w.oneScoreMatrixPerGraphBytes,3*2**29);
   assert.equal(l.oneScoreMatrixPerGraphBytes,2*2**29);
 });
 
-test('raw WAN estimates count the crossing frames and distinct telemetry tails, not loopback links',()=>{
+test('the second Linux GPU splits the two shard budgets without duplicating state',()=>{
+  const base=gpuPlan().sites,dual=gpuPlan(1048560,2).sites;
+  assert.deepEqual(dual.windows,base.windows);
+  assert.deepEqual(dual.linux.workers,[1,2]);
+  assert.equal(dual.linux.nominalVramBytes,64*2**30);
+  assert.deepEqual(dual.linux.files,base.linux.files);
+  for(const key of ['targetStateBytes','headStateBytes','weightFileBytes','oneScoreMatrixPerGraphBytes'])
+    assert.equal(dual.linux[key],base.linux[key]);
+  assert.deepEqual(dual.linux.gpus.map(g=>g.weightFileBytes),[6458591360,5653284992]);
+  for(const g of dual.linux.gpus) {
+    assert.deepEqual(g.segments,[g.index+1]);
+    assert.equal(g.oneScoreMatrixPerGraphBytes,2**29);
+    assert.equal(g.remainingBeforeScratchBytes,32*2**30-g.weightFileBytes-2.5*2**30-7*2343168);
+  }
+  for(const n of [0,3,1.5,'2']) assert.throws(()=>gpuPlan(4096,n),/one or two/);
+});
+
+test('one duplex WAN link carries one raw frame per direction independent of local GPU count',()=>{
   const p=gpuPlan(1000000);
   assert.equal(p.context,1048576);
   assert.equal(p.checkpoints,15625);
   assert.equal(p.prefillBatches,125000);
-  assert.equal(p.wan.helloBytes,3*helloBytes);
+  assert.deepEqual(p.wan,gpuPlan(1000000,2).wan);
+  assert.equal(p.wan.helloBytes,2*helloBytes);
+  assert.equal(p.wan.crossingsPerSweep,2);
+  assert.deepEqual(p.wan.links,['Windows -> Linux','Linux -> Windows']);
   const {prefill,decodeAllAccepted,decodeAllRejected}=p.wan;
-  const raw=segmentRowBytes*1000000;
-  assert.equal(prefill.windowsToLinuxBytes,raw+125000*(16+2*16));
-  assert.equal(prefill.linuxToWindowsBytes,raw+125000*(16+4*16));
-  assert.equal(prefill.totalBytes,2*raw+125000*128);
+  assert.equal(segmentRowBytes,36864);
+  assert.deepEqual([prefill.rows,prefill.sweeps],[1000000,125000]);
   assert.deepEqual([decodeAllAccepted.rows,decodeAllAccepted.sweeps],[15,4]);
   assert.deepEqual([decodeAllRejected.rows,decodeAllRejected.sweeps],[54,15]);
+  for(const frame of [prefill,decodeAllAccepted,decodeAllRejected]) {
+    const bytes=frame.rows*segmentRowBytes+frame.sweeps*16;
+    assert.equal(frame.windowsToLinuxBytes,bytes);
+    assert.equal(frame.linuxToWindowsBytes,bytes);
+    assert.equal(frame.totalBytes,2*bytes);
+  }
   assert.equal(gpuPlan(4096).context,8192);
   assert.equal(gpuPlan(16384).context,32768);
   for(const n of [0,4097,'8192',1048561,1048576]) assert.throws(()=>gpuPlan(n),/prompt length/);
 });
 
-test('both examples bind the same site-local device indices, route, TLS identities and window',()=>{
-  const win=siteConfig(windows),lin=siteConfig(linux);
-  const workers=[...win.workers,...lin.workers];
-  assert.deepEqual(win.devices,lin.devices);
-  assert.deepEqual(win.devices,['Vulkan0','Vulkan0','Vulkan0','Vulkan0']);
-  assert.equal(win.context,lin.context);
-  assert.equal(win.context,1048576);
-  assert.deepEqual(workers.map(w=>w.host),['127.0.0.1','127.0.0.1',linux.linuxHost,'127.0.0.1']);
-  for(const [i,w] of workers.entries()) {
-    const tls=i<2?windows.tls:linux.tls;
-    assert.equal(w.index,i);
-    assert.equal(w.port,18440+i);
-    assert.equal(w.context,win.context);
-    assert.equal(w.threads,2);
-    assert.equal(w.codec,'raw');
-    assert.equal(w.timeoutMs,600000);
-    assert.equal(w.strictGpu,true);
-    assert.equal(w.device,win.devices[i]);
-    assert.equal(w.ca,join(tls,'ca.crt'));
-    assert.equal(w.cert,join(tls,'w'+i+'.crt'));
-    assert.equal(w.key,join(tls,'w'+i+'.key'));
-    assert.equal(w.clientName,(i?'w'+(i-1):'coordinator')+'.moenet.test');
-    const incoming=i?workers[i-1].next:win.peers[0];
-    assert.equal(incoming.host,w.host);
-    assert.equal(incoming.port,w.port);
-    assert.equal(incoming.servername,'w'+i+'.moenet.test');
+test('each site has one TLS endpoint and its local workers have no networking or credentials',()=>{
+  for(const [wConfig,lConfig] of [[windows,linux],[windows2,linux2]]) {
+    const win=siteConfig(wConfig),lin=siteConfig(lConfig);
+    const workers=[...win.workers,...lin.workers];
+    const count=lConfig.linuxDevices.length;
+    const plan=gpuPlan(1048560,count);
+    assert.deepEqual(wConfig.network,lConfig.network);
+    assert.equal(win.workers.length,1);
+    assert.equal(lin.workers.length,count);
+    assert.deepEqual(win.owners,lin.owners);
+    assert.deepEqual(workers,win.owners);
+    assert.deepEqual(win.devices,['Vulkan0',...lConfig.linuxDevices]);
+    assert.deepEqual(win.owners.map(o=>o.segments),count===1?[[0,1],[2,3]]:[[0,1],[2],[3]]);
+    assert.deepEqual(win.owners.flatMap(o=>o.blocks),routed);
+    const cards=[...plan.sites.windows.gpus,...plan.sites.linux.gpus];
+    for(const [i,w] of workers.entries()) {
+      assert.deepEqual(w,{index:i,segments:cards[i].segments,blocks:cards[i].routedBlocks,
+        device:win.devices[i],chain:true,compact:true,segment:true,strictGpu:true,context:1048576,promptTokens:1048560});
+    }
+    const credentials=(tls,role)=>({ca:join(tls,'ca.crt'),key:join(tls,role+'.key'),cert:join(tls,role+'.crt')});
+    assert.deepEqual(lin.endpoint,{...lConfig.network.linux.bind,...credentials(lConfig.tls,'linux'),
+      timeoutMs:600000,clientName:'coordinator.moenet.test'});
+    assert.deepEqual(win.endpoint,{...wConfig.network.linux.advertise,...credentials(wConfig.tls,'coordinator'),
+      timeoutMs:600000,servername:'linux.moenet.test',...(count===2?{localAddress:'0.0.0.0',localPort:0}:{})});
   }
-  assert.equal(workers[3].returnHost,linux.linuxHost);
-  assert.equal(workers[3].returnPort,18444);
-  assert.equal(workers[3].returnClientName,'coordinator.moenet.test');
-  assert.equal(win.peers[3].returnPort,workers[3].returnPort);
-  assert.equal(win.peers[3].host,workers[3].returnHost);
-  assert.equal(win.peers[3].servername,'w3.moenet.test');
-  for(const i of [0,3]) {
-    assert.equal(win.peers[i].key,join(windows.tls,'coordinator.key'));
-    assert.equal(win.peers[i].cert,join(windows.tls,'coordinator.crt'));
-  }
-  const custom=siteConfig({...linux,linuxDevice:'Vulkan2',windowsDevice:'Vulkan1'},4096);
-  assert.deepEqual(custom.devices,['Vulkan1','Vulkan1','Vulkan2','Vulkan2']);
-  assert.equal(custom.context,8192);
-  assert.ok(custom.workers.every(w=>w.device==='Vulkan2'&&w.context===8192));
 });
 
-test('invalid site configurations cannot substitute a CPU, public endpoint or plaintext path',()=>{
-  for(const linuxHost of ['127.0.0.1','::1','::','fc::2','0.0.0.0','linux.example','203.0.113.9','172.32.1.2','100.128.1.1'])
-    assert.throws(()=>siteConfig({...windows,linuxHost}),/private/);
-  for(const linuxHost of ['172.17.5.10','192.168.1.4','100.72.0.2','fd10::2'])
-    assert.equal(siteConfig({...linux,linuxHost}).workers[0].host,linuxHost);
-  for(const linuxDevice of ['CPU','auto','Vulkan01','Vulkan4294967295',null])
-    assert.throws(()=>siteConfig({...windows,linuxDevice}),/Vulkan/);
-  for(const patch of [{site:'android'},{dir:null},{tls:''},{head:' '},{plaintextLoopback:true},{strictGpu:false}])
+test('Windows source, Linux bind, advertised dial address and TLS identity are independent',()=>{
+  const network={
+    windows:{bind:{host:'2001:db8::1',port:2501}},
+    linux:{bind:{host:'::',port:2502},advertise:{host:'offsite.example.org',port:3502}}
+  };
+  const opts={network,windowsDevice:'Vulkan2',linuxDevices:['Vulkan1','Vulkan3']};
+  const win=siteConfig({...windows2,...opts},4096),lin=siteConfig({...linux2,...opts},4096);
+  assert.deepEqual(win.devices,['Vulkan2','Vulkan1','Vulkan3']);
+  assert.deepEqual([...win.workers,...lin.workers].map(w=>w.device),win.devices);
+  assert.ok(win.owners.every(o=>o.promptTokens===4096&&o.context===8192));
+  assert.equal(lin.endpoint.host,'::');
+  assert.equal(lin.endpoint.port,2502);
+  assert.equal(win.endpoint.host,'offsite.example.org');
+  assert.equal(win.endpoint.port,3502);
+  assert.equal(win.endpoint.localAddress,'2001:db8::1');
+  assert.equal(win.endpoint.localPort,2501);
+  assert.equal(win.endpoint.servername,'linux.moenet.test');
+  delete network.windows;
+  for(const host of ['2001:db8::2','203.0.113.2','gpu-lab','gpu.example.org.']) {
+    network.linux.advertise.host=host;
+    assert.equal(siteConfig({...windows2,network}).endpoint.host,host);
+  }
+  assert.equal(siteConfig({...windows2,network}).endpoint.localPort,undefined);
+});
+
+test('invalid GPU site options and extra listeners fail before startup',()=>{
+  for(const linuxDevices of ['Vulkan1',[],['CPU'],['auto'],['Vulkan01'],['Vulkan4294967295'],[null],
+    ['Vulkan1','Vulkan1'],['Vulkan1','Vulkan2','Vulkan3']])
+    assert.throws(()=>siteConfig({...windows,linuxDevices}));
+  for(const patch of [{site:'android'},{dir:null},{tls:''},{head:' '},{plaintextLoopback:true},{strictGpu:false},
+    {windowsDevice:'CPU'},{linuxHost:'10.0.0.1'},{linuxDevice:'Vulkan1'},{network:null},{network:{}}])
     assert.throws(()=>siteConfig({...windows,...patch}));
   assert.throws(()=>siteConfig({...linux,head:windows.head}));
+  const invalid=patch=>assert.throws(()=>siteConfig({...windows,network:{...windows.network,...patch}}));
+  invalid({return:windows.network.linux});
+  invalid({linuxNext:windows.network.linux});
+  invalid({windows:windows.network.linux});
+  invalid({windows:{bind:{host:'localhost',port:0}}});
+  for(const port of [-1,65536,0.5,'0',null,undefined]) invalid({windows:{bind:{host:'0.0.0.0',port}}});
+  const invalidLinux=patch=>invalid({linux:{...windows.network.linux,...patch}});
+  for(const host of ['::','0:0:0:0:0:0:0:0','0.0.0.0','::ffff:0.0.0.0','*','fe80::1%eth0',
+    'host/path','https://linux.example','host:9000','[::1]','linux@home','bad..name','-bad','bad-.org',
+    'a'.repeat(64),'999.10.10.10','0x0','host name',null])
+    invalidLinux({advertise:{host,port:9000}});
+  invalidLinux({bind:{host:'localhost',port:9000}});
+  invalidLinux({extra:true});
+  for(const key of ['bind','advertise']) for(const port of [0,65536,0.5,'9000',null,undefined])
+    invalidLinux({[key]:{host:'127.0.0.1',port}});
 });

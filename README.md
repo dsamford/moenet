@@ -2,11 +2,26 @@
 
 Moenet is a Phase 0 research runtime for splitting mixture-of-experts inference across trusted operators. The project is [MIT licensed](LICENSE). Model weights, external runtimes and drivers are separate. See [third-party notices](THIRD_PARTY_NOTICES.md).
 
-**Two-site GPU prerelease** · [Deployment and full-window plan](docs/gpu-sites.md) · [Windows configuration](examples/gpu-windows.json) · [Linux configuration](examples/gpu-linux.json)
+**Two-site GPU prerelease** · [Deployment and full-window plan](docs/gpu-sites.md) · [Port and hostname settings](docs/gpu-sites.md#set-the-remote-hostname-and-local-port)
 
-The experimental route pairs a Windows RTX 5090 with a Linux Radeon AI PRO R9700. Each GPU owns 14 routed layers. Strict mode rejects CPU scheduling of model arithmetic. Hosts handle transport, orchestration and token decisions. Both sites can see residuals. Use only trusted operators and public test prompts. The two-card run and million-token inference remain unverified.
+Windows opens **one bidirectional mTLS connection** to Linux. Each GPU runs one native worker. A Windows RTX 5090 worker handles the first 14 routed layers and shares its GPU with the coordinator. Start Linux with one Radeon AI PRO R9700 for the remaining 14 layers or split them between two R9700s. Local processes use pipes. Both layouts use the original four V4 files.
 
-From the source root with Node 22.21.1 or a newer compatible 22.x release, run `npm run gpu:plan` for the full-window estimates or `npm run native:stage:check` for offline verification. Neither command requires weights, a GPU or network access. No dependencies need to be installed for these two commands.
+| Linux GPUs | Windows config | Linux config |
+|---|---|---|
+| 1 | [gpu-windows.json](examples/gpu-windows.json) | [gpu-linux.json](examples/gpu-linux.json) |
+| 2 | [gpu-windows-2gpu.json](examples/gpu-windows-2gpu.json) | [gpu-linux-2gpu.json](examples/gpu-linux-2gpu.json) |
+
+Set `network.linux.bind` to the Linux listener IP and port. Set `network.linux.advertise` to the hostname or IP and port that Windows dials. Windows needs no inbound port. An optional `network.windows.bind` selects its outbound source address and port. When upgrading from alpha.1, rebuild both hosts and switch to [site certificates](docs/gpu-sites.md#private-network-and-certificates).
+
+Preview the layout from the source root with Node 22.21.1 or a newer compatible 22.x. These commands run offline without installing dependencies or loading model weights.
+
+~~~sh
+node tools/gpu-sites.mjs --describe --config examples/gpu-windows.json --tokens 16384
+npm run gpu:plan -- 1048560 2
+npm run native:stage:check
+~~~
+
+Strict mode rejects CPU scheduling of model arithmetic. Hosts handle transport, orchestration and token decisions. Both operators see plaintext residuals. Use only trusted sites and public test prompts. Live mixed-GPU execution and million-token inference remain unverified.
 
 **Native CPU context checks** · [Results through 16,384 tokens](results/native-stages.md) · [Reproduce](docs/native.md#progressive-context-checks) · [Vocabulary checks](results/native-stage-vocab.json)
 

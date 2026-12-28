@@ -3,7 +3,12 @@
   "dir": "C:/moenet/models/chain4",
   "head": "C:/moenet/models/mtp-NemoChonk-Nano-95B-A7B-Preview-MXFP4.gguf",
   "tls": "C:/moenet/tls",
-  "linuxHost": "10.42.0.2",
   "windowsDevice": "Vulkan0",
-  "linuxDevice": "Vulkan0"
+  "linuxDevices": ["Vulkan0"],
+  "network": {
+    "linux": {
+      "bind": { "host": "10.42.0.2", "port": 18442 },
+      "advertise": { "host": "gpu-linux.example.net", "port": 18442 }
+    }
+  }
 }

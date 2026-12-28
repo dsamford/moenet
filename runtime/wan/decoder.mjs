@@ -144,6 +144,15 @@ export function validateRecovery(ref,row) {
 
 export async function openDecoder(file,threads,cluster,head,inputs=prompts,context=4096,{demand=false,longCheck=false,prefixCheck,strictDevice}={}) {
   contextSize(context);
+  const strict=strictDevice!==undefined;
+  if(strict) {
+    const bridge=cluster?.bridge;
+    if(!head||!bridge?.chain||!/^Vulkan(0|[1-9]\d*)$/.test(strictDevice))
+      throw Error('Strict decoder needs a Vulkan device, a chain and MTP');
+    if(typeof bridge.pipe!=='string'||!/^\\\\\.\\pipe\\moenet-[0-9a-f]{32}$/.test(bridge.pipe)||
+       typeof bridge.key!=='string'||!/^[0-9a-f]{32}$/.test(bridge.key))
+      throw Error('Strict decoder needs an authenticated local coordinator pipe');
+  }
   const exe=fileURLToPath(new URL('../../.cache/wan-engine/moenet-decode.exe',import.meta.url));
   if(head) {
     // A stale patched DLL can load the head but lack the reference-mode
@@ -151,22 +160,23 @@ export async function openDecoder(file,threads,cluster,head,inputs=prompts,conte
     const dll=await readFile(new URL('../../.cache/wan-engine/llama.dll',import.meta.url));
     if(!dll.includes('MOENET_MTP_REF')||!dll.includes('ggml_backend_cpu_set_use_ref'))
       throw Error('Rebuild runtime/wan/build.ps1 for reference CPU arithmetic');
+    if(strict&&!dll.includes('MOENET_PIPE'))
+      throw Error('Rebuild runtime/wan/build.ps1 for the local GPU coordinator pipe');
   }
   const env={...process.env};
   for(const key of Object.keys(env)) if(/^(MOENET_|LLAMA_|GGML_RPC_|GGML_SCHED_DEBUG)/i.test(key)) delete env[key];
-  Object.assign(env,{GGML_VK_VISIBLE_DEVICES:'',OMP_WAIT_POLICY:'PASSIVE',KMP_BLOCKTIME:'0'});
-  if(strictDevice!==undefined) {
-    if(!head||!cluster?.bridge?.chain||!/^Vulkan(0|[1-9]\d*)$/.test(strictDevice))
-      throw Error('Strict decoder needs a Vulkan device, a chain and MTP');
-    delete env.GGML_VK_VISIBLE_DEVICES;
-    env.MOENET_STRICT_GPU=strictDevice;
-  }
+  Object.assign(env,{OMP_WAIT_POLICY:'PASSIVE',KMP_BLOCKTIME:'0'});
+  // Preserve the same Vulkan enumeration used by preflight and the worker.
+  if(strict) env.MOENET_STRICT_GPU=strictDevice;
+  else env.GGML_VK_VISIBLE_DEVICES='';
   if(cluster) {
-    const {port,key,mask}=cluster.bridge;
+    const {port,pipe,key,mask}=cluster.bridge;
     if(cluster.bridge.segments) env.MOENET_SEGMENTS='1';
     if(cluster.bridge.compact) env.MOENET_COMPACT='1';
     if(cluster.bridge.chain) env.MOENET_CHAIN='1';
-    Object.assign(env,{MOENET_PORT:String(port),MOENET_KEY:key,MOENET_MASK:mask,MOENET_THIN:'1'});
+    if(strict) env.MOENET_PIPE=pipe;
+    else env.MOENET_PORT=String(port);
+    Object.assign(env,{MOENET_KEY:key,MOENET_MASK:mask,MOENET_THIN:'1'});
   }
   if(demand) env.MOENET_DEMAND_MMAP='1';
   if(longCheck) env.MOENET_LONG_CHECK='1';

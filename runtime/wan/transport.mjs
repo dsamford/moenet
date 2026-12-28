@@ -1,6 +1,6 @@
 import {spawn} from 'node:child_process';
 import {createInterface} from 'node:readline';
-import {homedir} from 'node:os';
+import {homedir,tmpdir} from 'node:os';
 import {join} from 'node:path';
 import {contextSize} from './context.mjs';
 import {segmentReady} from './native-profile.mjs';
@@ -57,7 +57,12 @@ async function limited(promise,ms) {
   } finally {clearTimeout(timeout);}
 }
 
-export function launch({device,blocks,segment=false,compact=false,chain=false,context,strictGpu=false},model,threads,{interop=false,demand=false,trace=false,longCheck=false}={}) {
+export function launch({index,device,blocks,segment=false,compact=false,chain=false,context,strictGpu=false},model,threads,{interop=false,demand=false,trace=false,longCheck=false,secondModel}={}) {
+  if((segment&&blocks.length===14)||secondModel!==undefined) {
+    if(!strictGpu||!chain||!compact||!segment||blocks.length!==14||
+       typeof secondModel!=='string'||!secondModel||secondModel===model)
+      throw Error('Expected two distinct grouped GPU shards');
+  }
   const env={...process.env};
   env.OMP_WAIT_POLICY='PASSIVE';
   env.KMP_BLOCKTIME='0';
@@ -85,9 +90,9 @@ export function launch({device,blocks,segment=false,compact=false,chain=false,co
       exe=join(homedir(),'.cache',build,'build','bin','moenet-segment');
     }
   }
-  const child=spawn(exe,[model,device,String(threads),blocks.join(',')],{env,windowsHide:true,stdio:'pipe'});
+  const child=spawn(exe,[model,device,String(threads),blocks.join(','),...(secondModel?[secondModel]:[])],{env,windowsHide:true,stdio:'pipe'});
   if(strictGpu) createInterface({input:child.stderr}).on('line',line=>{
-    if(/^MOENET_GPU_/.test(line)) console.error('W'+[3,12,20,29].indexOf(blocks[0]),line);
+    if(/^MOENET_GPU_/.test(line)) console.error('W'+(index??[3,12,20,29].indexOf(blocks[0])),line);
   });
   let diag='',metadata,traceLog='';
   const closed=new Promise(resolve=>child.once('close',resolve));
@@ -105,7 +110,7 @@ export function launch({device,blocks,segment=false,compact=false,chain=false,co
     get cpuProfile() {return metadata?.cpuProfile;},
     get ops() {return traceLog.split(/\r?\n/).filter(s=>s.startsWith('MOENET_OP '));},
     async ready() {
-      const b=await safe(read(8),180000);
+      const b=await safe(read(8),strictGpu?600000:180000);
       if(segment) {
         if(b.toString('latin1',0,4)!==(strictGpu?'RDG3':'RDY2')) throw Error('Rebuild the native segment worker');
         const extra=await safe(read(16),10000);
@@ -137,6 +142,10 @@ export async function startCluster(owners,model,threads,connect=null,peerClock=n
   if((compact&&owners.some(o=>!o.compact||!o.segment))||(compressed&&!connect))
     throw Error('Compact or compressed segments require compatible peers');
   const key=randomBytes(16).toString('hex');
+  // Strict GPU sites use local IPC, including the native decoder bridge.
+  // Keep the authentication token independent of the visible pipe name.
+  const pipe=route?.localPipe?join(process.platform==='win32'?'\\\\.\\pipe':tmpdir(),
+    'moenet-'+randomBytes(16).toString('hex')):undefined;
   // llama.cpp may run backend probes before the health endpoint becomes ready.
   // Service those with the actual workers and account for them outside timing.
   let metrics=makeMetrics(profiles.loopback),err=null,claimed=false,seq=0,closing=false;
@@ -179,7 +188,7 @@ export async function startCluster(owners,model,threads,connect=null,peerClock=n
   }
   const hub=createServer(socket=>{
     sockets.add(socket);
-    socket.setNoDelay(true);
+    if(!pipe) socket.setNoDelay(true);
     socket.on('error',()=>{});
     socket.on('close',()=>sockets.delete(socket));
     handle(socket).catch(e=>{if(!closing) err??=e;}).finally(()=>socket.destroy());
@@ -198,11 +207,12 @@ export async function startCluster(owners,model,threads,connect=null,peerClock=n
     }
     await new Promise((resolve,reject)=>{
       hub.once('error',reject);
-      hub.listen(0,'127.0.0.1',resolve);
+      if(pipe) hub.listen(pipe,resolve);
+      else hub.listen(0,'127.0.0.1',resolve);
     });
     const mask=Array.from({length:40},(_,i)=>owners.some(w=>w.blocks.includes(i))?'1':'0').join('');
     return {
-      bridge:{port:hub.address().port,key,mask,...(segments?{segments:true}:{}),...(compact?{compact:true}:{}),
+      bridge:{...(pipe?{pipe}:{port:hub.address().port}),key,mask,...(segments?{segments:true}:{}),...(compact?{compact:true}:{}),
         ...(owners[0]?.chain?{chain:true}:{})},
       get startupCalls(){return startupCalls;},
       begin(profile) {

@@ -4,6 +4,7 @@
 #define NOMINMAX
 #include <winsock2.h>
 #include <ws2tcpip.h>
+#include <windows.h>
 #include "ggml.h"
 #include <cstdint>
 #include <cstdio>
@@ -21,14 +22,33 @@ namespace {
 }
 
 struct Link {
-    SOCKET sock;
+    SOCKET sock = INVALID_SOCKET;
+    HANDLE pipe = INVALID_HANDLE_VALUE;
+    HANDLE event = nullptr;
+    // A long check can page in four cold segments before the first reply.
+    const DWORD timeout = std::getenv("MOENET_LONG_CHECK") ? 600000 : 90000;
     uint32_t seq = 0;
     std::mutex mutex;
+
+    int pipe_chunk(char *p, int length, bool writing) {
+        // The link mutex permits one outstanding operation. Wait on a manual
+        // reset event so a stalled coordinator cannot hang a graph forever.
+        OVERLAPPED op{};
+        op.hEvent = event;
+        const BOOL done = writing ? WriteFile(pipe,p,DWORD(length),nullptr,&op)
+                                  : ReadFile(pipe,p,DWORD(length),nullptr,&op);
+        if (!done && (GetLastError()!=ERROR_IO_PENDING || WaitForSingleObject(event,timeout)!=WAIT_OBJECT_0))
+            fail("coordinator pipe closed or timed out");
+        DWORD transferred = 0;
+        if (!GetOverlappedResult(pipe,&op,&transferred,FALSE)) fail("coordinator pipe I/O failed");
+        return int(transferred);
+    }
 
     void transfer(void *data, int length, bool writing) {
         char *p = static_cast<char *>(data);
         while (length > 0) {
-            int n = writing ? send(sock,p,length,0) : recv(sock,p,length,0);
+            int n = pipe!=INVALID_HANDLE_VALUE ? pipe_chunk(p,length,writing)
+                                               : (writing ? send(sock,p,length,0) : recv(sock,p,length,0));
             if (n <= 0) fail("expert channel closed or timed out");
             p += n;
             length -= n;
@@ -36,27 +56,48 @@ struct Link {
     }
 
     Link() {
+        auto key = std::getenv("MOENET_KEY");
+        auto port = std::getenv("MOENET_PORT");
+        auto path = std::getenv("MOENET_PIPE");
+        if (!key || std::strlen(key)!=32) fail("bad coordinator key");
+        if (std::getenv("MOENET_STRICT_GPU")) {
+            constexpr char prefix[] = R"(\\.\pipe\moenet-)";
+            constexpr size_t len = sizeof(prefix)-1;
+            if (port || !path || std::strlen(path)!=len+32 || std::memcmp(path,prefix,len) ||
+                std::strspn(path+len,"0123456789abcdef")!=32)
+                fail("strict GPU requires a local coordinator pipe");
+            pipe = CreateFileA(path,GENERIC_READ|GENERIC_WRITE,0,nullptr,OPEN_EXISTING,
+                               FILE_FLAG_OVERLAPPED|SECURITY_SQOS_PRESENT|SECURITY_ANONYMOUS,nullptr);
+            if (pipe==INVALID_HANDLE_VALUE) fail("coordinator pipe unavailable");
+            event = CreateEventW(nullptr,TRUE,FALSE,nullptr);
+            if (!event) fail("cannot create pipe event");
+        } else {
+            if (path || !port || std::atoi(port)<1 || std::atoi(port)>65535) fail("bad configuration");
+            connect_loopback(std::atoi(port));
+        }
+        transfer(key,32,true);
+    }
+
+    ~Link() {
+        if (event) CloseHandle(event);
+        if (pipe!=INVALID_HANDLE_VALUE) CloseHandle(pipe);
+    }
+
+    void connect_loopback(int port) {
         WSADATA wsa;
         if (WSAStartup(MAKEWORD(2,2), &wsa)) fail("Winsock startup");
         sock = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
         if (sock == INVALID_SOCKET) fail("socket");
-        // One low-priority check can page in four entire cold segments
-        // before the first reply. Keep the normal request timeout intact.
-        DWORD timeout = std::getenv("MOENET_LONG_CHECK") ? 600000 : 90000;
         BOOL yes = TRUE;
         if (setsockopt(sock,SOL_SOCKET,SO_RCVTIMEO,(const char *)&timeout,sizeof(timeout)) ||
             setsockopt(sock,SOL_SOCKET,SO_SNDTIMEO,(const char *)&timeout,sizeof(timeout)) ||
             setsockopt(sock,IPPROTO_TCP,TCP_NODELAY,(const char *)&yes,sizeof(yes))) fail("socket options");
 
-        auto port = std::getenv("MOENET_PORT");
-        auto key = std::getenv("MOENET_KEY");
-        if (!port || !key || std::strlen(key)!=32 || std::atoi(port)<1 || std::atoi(port)>65535) fail("bad configuration");
         sockaddr_in address{};
         address.sin_family = AF_INET;
         address.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
-        address.sin_port = htons((unsigned short)std::atoi(port));
+        address.sin_port = htons((unsigned short)port);
         if (connect(sock, (sockaddr *)&address, sizeof(address))) fail("coordinator unavailable");
-        transfer(key,32,true);
     }
 };
 

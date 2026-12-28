@@ -9,8 +9,7 @@ import {maxContext,routed,segmentRowBytes} from '../runtime/wan/network.mjs';
 import {stageCap,stages} from './native-long.mjs';
 
 const full=maxContext-stageCap;
-const prefillRows=8,checkpointRows=64;
-const loopback='127.0.0.1',timeoutMs=600000;
+const prefillRows=8,checkpointRows=64,timeoutMs=600000;
 // Pinned V4 files, including each shard's GGUF header. File sizes are
 // estimates for placement. An allocator or driver may use a different amount.
 const spine=1395221152,banks=[6458591168,6871085728,6458591360,5653284992];
@@ -20,64 +19,82 @@ function windowFor(tokens) {
   return contextSize(2**Math.ceil(Math.log2(tokens+stageCap)));
 }
 
-function siteBudget(windows,context) {
-  const workers=windows?[0,1]:[2,3];
-  const workerWeightBytes=workers.reduce((sum,i)=>sum+banks[i],0);
-  const weightFileBytes=workerWeightBytes+(windows?spine+mtp.bytes:0);
-  // Each side owns four attention layers. The coordinator contributes five
-  // additional recurrent layers. The Windows MTP head has its own KV state.
+// Each array represents one physical worker, with one context per V4 shard.
+// The Windows GPU also runs the coordinator and prediction head.
+function groups(linuxCount) {
+  if(linuxCount!==1&&linuxCount!==2) throw Error('Expected one or two Linux GPUs');
+  return linuxCount===1?[[0,1],[2,3]]:[[0,1],[2],[3]];
+}
+const blocksFor=segments=>segments.flatMap(i=>routed.slice(7*i,7*i+7));
+
+function gpuBudget(index,segments,context) {
+  const windows=index===0;
+  const weightFileBytes=segments.reduce((sum,i)=>sum+banks[i],0)+(windows?spine+mtp.bytes:0);
+  // V4 has two attention layers per shard, 7/6/7/7 recurrent layers,
+  // five more on the spine and a separate attention cache on the head.
   const kv=1280*context;
-  const targetStateBytes=4*kv+(windows?18:14)*2343168;
+  const recurrence=segments.reduce((n,i)=>n+[7,6,7,7][i],windows?5:0);
+  const targetStateBytes=segments.length*2*kv+recurrence*2343168;
   const headStateBytes=windows?kv:0;
   const estimatedWeightAndStateBytes=weightFileBytes+targetStateBytes+headStateBytes;
   const nominalVramBytes=32*2**30;
   return {
-    gpu:windows?'NVIDIA GeForce RTX 5090':'AMD Radeon AI PRO R9700',
-    coordinator:windows,mtp:windows,workers,
-    routedBlocks:workers.flatMap(i=>routed.slice(7*i,7*i+7)),
-    files:['manifest.json',...workers.map(i=>'segment-'+i+'.gguf'),
-      ...(windows?['spine.gguf','mtp-NemoChonk-Nano-95B-A7B-Preview-MXFP4.gguf']:[])],
-    nominalVramBytes,weightFileBytes,targetStateBytes,headStateBytes,
-    estimatedWeightAndStateBytes,
+    index,segments,routedBlocks:blocksFor(segments),
+    nominalVramBytes,weightFileBytes,targetStateBytes,headStateBytes,estimatedWeightAndStateBytes,
     remainingBeforeScratchBytes:nominalVramBytes-estimatedWeightAndStateBytes,
-    // An illustration, not a prediction of peak live buffers. Two worker
-    // graphs per site, plus one prediction head on Windows.
-    oneScoreMatrixPerGraphBytes:(windows?3:2)*context*prefillRows*16*4
+    // Each attention graph can reserve its own score matrix even when its
+    // worker executes multiple contexts sequentially on a shared device.
+    oneScoreMatrixPerGraphBytes:(segments.length+Number(windows))*context*prefillRows*16*4
   };
 }
 
-// Every raw WAN frame has a 16-byte header. The telemetry suffix grows
-// by 16 bytes per worker. W1 sends two records and W3 sends four.
-function wanTraffic(rows,sweeps) {
-  const frameBytes=rows*segmentRowBytes+16*sweeps;
-  const windowsToLinuxBytes=frameBytes+32*sweeps;
-  const linuxToWindowsBytes=frameBytes+64*sweeps;
-  return {rows,sweeps,windowsToLinuxBytes,linuxToWindowsBytes,totalBytes:windowsToLinuxBytes+linuxToWindowsBytes};
+function siteBudget(windows,gpus) {
+  const segments=gpus.flatMap(g=>g.segments);
+  const sum=key=>gpus.reduce((n,g)=>n+g[key],0);
+  return {
+    gpu:windows?'NVIDIA GeForce RTX 5090':'AMD Radeon AI PRO R9700',
+    coordinator:windows,mtp:windows,workers:gpus.map(g=>g.index),gpus,
+    routedBlocks:blocksFor(segments),
+    files:['manifest.json',...segments.map(i=>'segment-'+i+'.gguf'),
+      ...(windows?['spine.gguf','mtp-NemoChonk-Nano-95B-A7B-Preview-MXFP4.gguf']:[])],
+    nominalVramBytes:sum('nominalVramBytes'),weightFileBytes:sum('weightFileBytes'),
+    targetStateBytes:sum('targetStateBytes'),headStateBytes:sum('headStateBytes'),
+    estimatedWeightAndStateBytes:sum('estimatedWeightAndStateBytes'),
+    remainingBeforeScratchBytes:sum('remainingBeforeScratchBytes'),
+    oneScoreMatrixPerGraphBytes:sum('oneScoreMatrixPerGraphBytes')
+  };
 }
 
-export function gpuPlan(tokens=full) {
+// A single duplex site link carries one raw frame each way per sweep.
+// Local workers use IPC. Their number does not change the WAN payload.
+function wanTraffic(rows,sweeps) {
+  const frameBytes=rows*segmentRowBytes+16*sweeps;
+  return {rows,sweeps,windowsToLinuxBytes:frameBytes,linuxToWindowsBytes:frameBytes,totalBytes:2*frameBytes};
+}
+
+export function gpuPlan(tokens=full,linuxCount=1) {
   const context=windowFor(tokens);
+  const gpus=groups(linuxCount).map((segments,i)=>gpuBudget(i,segments,context));
   const prefillBatches=Math.ceil(tokens/prefillRows);
-  // The first generated token comes from prefill. Remaining passes commit
-  // at least one row and at most the entire width-three verification batch.
+  // Prefill generates token one. Each subsequent sweep commits one to four.
   const remaining=stageCap-1;
   const worstRows=Array.from({length:remaining},(_,i)=>Math.min(mtp.width+1,remaining-i)).reduce((a,b)=>a+b,0);
   return {
-    kind:'moenet-gpu-plan-v1',strictGpu:true,layout:'direct-v4',codec:'raw',
+    kind:'moenet-gpu-plan-v2',strictGpu:true,layout:'direct-v4',codec:'raw',
     promptTokens:tokens,outputCap:stageCap,context,reservedPositions:tokens+stageCap,
     prefillRows,prefillBatches,checkpointRows,checkpoints:Math.ceil(tokens/checkpointRows),
     routedLayers:routed.length,
-    sites:{windows:siteBudget(true,context),linux:siteBudget(false,context)},
+    sites:{windows:siteBudget(true,gpus.slice(0,1)),linux:siteBudget(false,gpus.slice(1))},
     wan:{
-      crossingsPerSweep:2,links:['w1 -> w2','w3 -> coordinator'],
-      helloBytes:3*helloBytes,
+      crossingsPerSweep:2,links:['Windows -> Linux','Linux -> Windows'],
+      helloBytes:2*helloBytes,
       prefill:wanTraffic(tokens,prefillBatches),
       decodeAllAccepted:wanTraffic(remaining,Math.ceil(remaining/(mtp.width+1))),
       decodeAllRejected:wanTraffic(worstRows,remaining)
     },
     caveats:[
       'Planning estimates only. Full-window allocation, GPU operation coverage and parity require live validation.',
-      'VRAM uses file bytes and logical state. Scratch, driver reservations, repacking and alignment require extra space.',
+      'Check free memory separately on each GPU. Scratch, driver reservations, repacking and alignment require extra space.',
       'Score illustration assumes one dense FP32 matrix per attention graph, 16 heads and an eight-row batch.',
       'WAN counts are raw application bytes. Session hello is separate. TLS, packet overhead and retries are excluded.',
       'GPU-only model compute still uses host orchestration, staging and mutual TLS. Both sites see plaintext activations.'
@@ -85,52 +102,85 @@ export function gpuPlan(tokens=full) {
   };
 }
 
-function privateAddress(host) {
-  if(typeof host!=='string') return false;
-  if(isIP(host)===6) return /^f[cd][0-9a-f]{2}:/i.test(host)&&!host.includes('%');
-  if(isIP(host)!==4) return false;
-  const [a,b]=host.split('.').map(Number);
-  return a===10||(a===172&&b>=16&&b<=31)||(a===192&&b===168)||(a===100&&b>=64&&b<=127);
+function checkKeys(value,keys,name) {
+  if(!value||typeof value!=='object'||Array.isArray(value)) throw Error('Expected '+name+' object');
+  for(const key of Object.keys(value)) {
+    if(!keys.includes(key)) throw Error('Unexpected '+name+' option: '+key);
+  }
+}
+
+function dnsName(host) {
+  const name=host.endsWith('.')?host.slice(0,-1):host;
+  if(name.length>253) return false;
+  const labels=name.split('.');
+  return labels.every(label=>/^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/i.test(label))&&
+    !labels.every(label=>/^(?:0x[0-9a-f]+|[0-9]+)$/i.test(label));
+}
+
+function checkEndpoint(endpoint,name,{bind=false,ephemeral=false}={}) {
+  checkKeys(endpoint,['host','port'],name);
+  const {host,port}=endpoint;
+  if(!Number.isInteger(port)||port<(ephemeral?0:1)||port>65535) throw Error('Invalid '+name+'.port');
+  if(typeof host!=='string'||host.includes('%')||(!isIP(host)&&(bind||!dnsName(host))))
+    throw Error('Expected '+name+'.host to be '+(bind?'a bind IP address':'an IP address or DNS hostname'));
+  // Normalize IPv6 only for this check, including IPv4-mapped 0.0.0.0.
+  const canonical=isIP(host)===6?new URL('http://['+host+']').hostname:host;
+  if(!bind&&['[::]','[::ffff:0:0]','0.0.0.0'].includes(canonical))
+    throw Error('Cannot advertise an unspecified address at '+name);
+}
+
+function checkNetwork(network) {
+  checkKeys(network,['windows','linux'],'network');
+  checkKeys(network.linux,['bind','advertise'],'network.linux');
+  checkEndpoint(network.linux.bind,'network.linux.bind',{bind:true});
+  checkEndpoint(network.linux.advertise,'network.linux.advertise');
+  if(network.windows!==undefined) {
+    checkKeys(network.windows,['bind'],'network.windows');
+    checkEndpoint(network.windows.bind,'network.windows.bind',{bind:true,ephemeral:true});
+  }
 }
 
 export function siteConfig(config,tokens=full) {
   const context=windowFor(tokens);
   if(!config||!['windows','linux'].includes(config.site)) throw Error('Expected a windows or linux site');
-  const {site,dir,tls,linuxHost,windowsDevice,linuxDevice}=config;
+  const {site,tls,windowsDevice,linuxDevices,network}=config;
   const windows=site==='windows';
   const paths=windows?['dir','tls','head']:['dir','tls'];
-  const fields=new Set(['site','linuxHost','windowsDevice','linuxDevice',...paths]);
-  if(Object.keys(config).some(k=>!fields.has(k))) throw Error('Unexpected GPU site option');
+  if('linuxHost' in config||'linuxDevice' in config) throw Error('Replace linuxHost and linuxDevice with network and linuxDevices');
+  checkKeys(config,['site','network','windowsDevice','linuxDevices',...paths],'GPU site');
   for(const name of paths) {
     const value=config[name];
     if(typeof value!=='string'||!value.trim()||/[\x00-\x1f]/.test(value)) throw Error('Missing or invalid '+name+' path');
   }
-  if(!privateAddress(linuxHost)) throw Error('Expected a private Linux IP or overlay address');
-  const devices=[windowsDevice,windowsDevice,linuxDevice,linuxDevice];
+  if(!Array.isArray(linuxDevices)) throw Error('Expected linuxDevices array');
+  const layout=groups(linuxDevices.length);
+  const devices=[windowsDevice,...linuxDevices];
   for(const id of devices) {
     if(typeof id!=='string'||!/^Vulkan(0|[1-9]\d*)$/.test(id)||Number(id.slice(6))>=0xffffffff)
-      throw Error('Expected an explicit Vulkan device per site');
+      throw Error('Expected an explicit Vulkan device per worker');
   }
+  if(new Set(linuxDevices).size!==linuxDevices.length) throw Error('Linux workers require distinct GPUs');
+  checkNetwork(network);
+  const owners=layout.map((segments,index)=>({
+    index,segments,blocks:blocksFor(segments),device:devices[index],
+    strictGpu:true,chain:true,compact:true,segment:true,context,promptTokens:tokens
+  }));
 
-  const name=role=>role+'.moenet.test';
-  const credentials=role=>({
-    ca:join(tls,'ca.crt'),cert:join(tls,role+'.crt'),key:join(tls,role+'.key')
-  });
-  const endpoint=i=>({host:i===2?linuxHost:loopback,port:18440+i,servername:name('w'+i)});
-  const coordinator={...credentials('coordinator'),timeoutMs};
-  const peers=[{...endpoint(0),...coordinator},{host:loopback},{host:linuxHost},
-    {host:linuxHost,returnPort:18444,servername:name('w3'),...coordinator}];
-  const workers=(windows?[0,1]:[2,3]).map(index=>{
-    const {host,port}=endpoint(index);
-    return {dir,index,host,port,device:devices[index],threads:2,codec:'raw',strictGpu:true,context,timeoutMs,
-      ...credentials('w'+index),clientName:name(index===0?'coordinator':'w'+(index-1)),
-      ...(index===3?{returnHost:linuxHost,returnPort:18444,returnClientName:name('coordinator')}:
-        {next:endpoint(index+1)})};
-  });
-  return {workers,peers,devices,context};
+  const workers=windows?[owners[0]]:owners.slice(1);
+  const role=windows?'coordinator':'linux';
+  const source=network.windows?.bind;
+  const endpoint={
+    ca:join(tls,'ca.crt'),cert:join(tls,role+'.crt'),key:join(tls,role+'.key'),timeoutMs,
+    ...(windows?{...network.linux.advertise,servername:'linux.moenet.test'}:
+      {...network.linux.bind,clientName:'coordinator.moenet.test'}),
+    ...(windows&&source?{localAddress:source.host,localPort:source.port}:{})
+  };
+  return {workers,endpoint,owners,devices,context};
 }
 
 if(process.argv[1]&&pathToFileURL(process.argv[1]).href===import.meta.url) {
-  if(process.argv.length>3) throw Error('Usage: node tools/gpu-plan.mjs [prompt-tokens]');
-  console.log(JSON.stringify(gpuPlan(process.argv[2]===undefined?full:Number(process.argv[2])),null,2));
+  if(process.argv.length>4) throw Error('Usage: node tools/gpu-plan.mjs [prompt-tokens] [linux-gpu-count]');
+  const tokens=process.argv[2]===undefined?full:Number(process.argv[2]);
+  const count=process.argv[3]===undefined?1:Number(process.argv[3]);
+  console.log(JSON.stringify(gpuPlan(tokens,count),null,2));
 }

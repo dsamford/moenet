@@ -2,14 +2,16 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import {readFile} from 'node:fs/promises';
 import {createHash} from 'node:crypto';
-import {gpuPlan} from '../tools/gpu-plan.mjs';
-import {checkInventory,checkLayout,evidence,referenceFor} from '../tools/gpu-sites.mjs';
+import {gpuPlan,siteConfig} from '../tools/gpu-plan.mjs';
+import {describeSite,checkInventory,checkLayout,evidence,referenceFor} from '../tools/gpu-sites.mjs';
 import {stageFixture} from '../tools/native-long.mjs';
-import {chainHello,verifyHello} from '../runtime/wan/chain-protocol.mjs';
+import {chainHello,verifyHello,gpuHello,verifyGpuHello} from '../runtime/wan/chain-protocol.mjs';
 import {segmentReady} from '../runtime/wan/native-profile.mjs';
 import {launch} from '../runtime/wan/transport.mjs';
 
 const data=async name=>JSON.parse(await readFile(new URL('../results/'+name+'.json',import.meta.url)));
+const example=async name=>JSON.parse(await readFile(new URL('../examples/gpu-'+name+'.json',import.meta.url)));
+const single=await example('windows'),dual=await example('linux-2gpu');
 const {layout}=await data('paired-direct');
 const owners=layout.banks.map((b,i)=>({blocks:b.blocks,chain:true,compact:true,segment:true,context:1048576,
   strictGpu:true,device:i<2?'Vulkan0':'Vulkan1'}));
@@ -50,17 +52,74 @@ test('strict chain does not accept an old worker, CPU, different adapter, or an 
 test('preflight rejects device substitutions and insufficient available memory',()=>{
   const plan=gpuPlan();
   for(const site of ['windows','linux']) {
-    const cfg={site,windowsDevice:'Vulkan0',linuxDevice:'Vulkan0'};
+    const cfg={site,windowsDevice:'Vulkan0',linuxDevices:['Vulkan0']};
     const entry={id:'Vulkan0',name:plan.sites[site].gpu,type:'GPU',freeBytes:30*2**30,totalBytes:32*2**30};
     const check=patch=>checkInventory({kind:'moenet-vulkan-info-v1',devices:[{...entry,...patch}]},cfg,plan);
-    assert.equal(check({}).id,'Vulkan0');
+    assert.equal(check({})[0].id,'Vulkan0');
     for(const patch of [{name:'software'},{type:'IGPU'},{freeBytes:1024},{id:'Vulkan3'}])
       assert.throws(()=>check(patch));
   }
 });
 
-test('offline route audit with synthetic eight-row accounting keeps execution separate from parity',async()=>{
-  const record=await data('native-stage-16384'),fixture=await stageFixture(16384),plan=gpuPlan(16384);
+test('two Linux GPUs need separate physical IDs and enough memory on each device',()=>{
+  const plan=gpuPlan(1048560,2);
+  const devices=plan.sites.linux.gpus.map((budget,i)=>({
+    id:'Vulkan'+i,name:'AMD Radeon AI PRO R9700',deviceId:'0000:0'+(i+1)+':00.0',type:'GPU',
+    freeBytes:budget.estimatedWeightAndStateBytes+budget.oneScoreMatrixPerGraphBytes,totalBytes:32*2**30
+  }));
+  const check=entries=>checkInventory({kind:'moenet-vulkan-info-v1',devices:entries},dual,plan);
+  assert.deepEqual(check(devices.toReversed()).map(g=>g.worker),[1,2]);
+  assert.throws(()=>check(devices.slice(0,1)));
+  for(const patch of [{deviceId:devices[0].deviceId},{deviceId:null},{freeBytes:devices[1].freeBytes-1},
+    {name:'software'},{id:'Vulkan0'}]) assert.throws(()=>check([devices[0],{...devices[1],...patch}]));
+});
+
+test('grouped handshake verifies the stage, all device roles and all 28 ordered blocks',()=>{
+  const one=siteConfig(single,1000000).owners,two=siteConfig(dual,1000000).owners;
+  const full=siteConfig(single,1048560).owners;
+  const hello=gpuHello(layout,one);
+  assert.equal(hello.toString('ascii',0,4),'MNG1');
+  verifyGpuHello(hello,layout,one);
+  for(const group of [full,two,one.map(o=>({...o,context:32768})),
+    one.with(1,{...one[1],device:'Vulkan2'})])
+    assert.throws(()=>verifyGpuHello(hello,layout,group));
+  for(const patch of [{device:'CPU'},{strictGpu:false},{index:1},{blocks:one[0].blocks.toReversed()},
+    {segments:[1,0]},{codec:'adaptive'},{promptTokens:16384}])
+    assert.throws(()=>gpuHello(layout,one.with(0,{...one[0],...patch})));
+  assert.throws(()=>gpuHello(layout,two.with(2,{...two[2],device:two[1].device})));
+  assert.throws(()=>verifyGpuHello(hello,{...layout,modelSha256:'0'.repeat(64)},one));
+  assert.throws(()=>verifyHello(hello,layout,0,owners[0]));
+  for(const i of [0,4,5,6,7,24,56,111]) {
+    const bad=Buffer.from(hello);
+    bad[i]^=1;
+    assert.throws(()=>verifyGpuHello(bad,layout,one));
+  }
+  assert.throws(()=>launch(one[0],'a.gguf',2));
+  assert.throws(()=>launch(one[0],'a.gguf',2,{secondModel:'a.gguf'}));
+  assert.throws(()=>launch(two[1],'a.gguf',2,{secondModel:'b.gguf'}));
+  const ready=Buffer.alloc(24);
+  ready.write('RDG3');
+  ready.writeUInt32LE(14,4);
+  ready.writeUInt32LE(1048576,8);
+  ready.writeBigUInt64LE(5400000000n,16);
+  assert.equal(segmentReady(ready,one[0]).cacheBytes,5400000000);
+  assert.throws(()=>segmentReady(ready,two[1]));
+});
+
+test('offline site descriptions show effective settings without exposing credential paths',()=>{
+  for(const config of [single,dual]) {
+    const summary=describeSite(config,16384);
+    assert.deepEqual(summary.network,config.network);
+    assert.equal(summary.roles.length,1+config.linuxDevices.length);
+    assert.deepEqual(summary.roles.flatMap(r=>r.segments),[0,1,2,3]);
+    assert.equal(JSON.stringify(summary).includes(config.tls),false);
+    assert.equal(summary.context,32768);
+  }
+});
+
+for(const config of [single,dual]) test('offline audit separates parity from coverage with '+config.linuxDevices.length+' Linux GPUs',async()=>{
+  const {owners}=siteConfig(config,16384);
+  const record=await data('native-stage-16384'),fixture=await stageFixture(16384),plan=gpuPlan(16384,config.linuxDevices.length);
   const ref=referenceFor(record,fixture);
   assert.throws(()=>referenceFor(record,{...fixture,promptTokens:1000000}));
   const m=structuredClone(layout);
@@ -75,7 +134,13 @@ test('offline route audit with synthetic eight-row accounting keeps execution se
   row.network={groupPositions:batches.map(b=>b[0]),groupRows:batches.map(b=>b[1]),
     workers:owners.map(o=>({...o,calls:batches.length}))};
   const check=control=>evidence(row,fixture,plan,owners,control);
-  assert.equal(check().localParity,null);
+  const report=check();
+  assert.equal(report.localParity,null);
+  assert.deepEqual(report.coverage.flatMap(w=>w.segments),[0,1,2,3]);
+  assert.equal(report.coverage.filter(w=>w.site==='windows').length,1);
+  const last=row.network.workers.pop();
+  assert.throws(()=>check(ref));
+  row.network.workers.push(last);
   assert.equal(check(ref).localParity,true);
   row.prefixes[190][2]='b'.repeat(64);
   assert.equal(check(ref).localParity,false);

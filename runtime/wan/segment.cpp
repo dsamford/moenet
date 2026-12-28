@@ -1,5 +1,5 @@
-// One persistent Nano trunk span. The coordinator serializes requests on this
-// pipe. Position zero resets both attention and recurrent state.
+// One worker, one pipe, and one or two adjacent persistent Nano trunk spans.
+// Position zero resets both attention and recurrent state on every span.
 #define WIN32_LEAN_AND_MEAN
 #define NOMINMAX
 #include "llama.h"
@@ -33,11 +33,16 @@ void require(bool ok,const char *message) {
     if(!ok) throw std::runtime_error(message);
 }
 
-int first_block(std::string_view list) {
-    if(list=="3,4,5,7,8,9,10") return 3;
-    if(list=="12,13,14,15,17,18,19") return 12;
-    if(list=="20,22,23,24,25,27,28") return 20;
-    if(list=="29,30,32,33,34,36,37") return 29;
+std::vector<int> span_starts(std::string_view list,bool paired) {
+    if(paired) {
+        if(list=="3,4,5,7,8,9,10,12,13,14,15,17,18,19") return {3,12};
+        if(list=="20,22,23,24,25,27,28,29,30,32,33,34,36,37") return {20,29};
+        throw std::runtime_error("expected ordered V4 segment pair 0+1 or 2+3");
+    }
+    if(list=="3,4,5,7,8,9,10") return {3};
+    if(list=="12,13,14,15,17,18,19") return {12};
+    if(list=="20,22,23,24,25,27,28") return {20};
+    if(list=="29,30,32,33,34,36,37") return {29};
     throw std::runtime_error("expected one complete seven-block segment");
 }
 
@@ -59,16 +64,66 @@ bool trace_op(ggml_tensor *t,bool ask,void *) {
     return true;
 }
 
-void serve(llama_context *ctx,int first,bool cpu,bool strict) {
-    const int capacity=int(llama_n_ctx(ctx));
-    const auto memory=llama_get_memory(ctx);
-    require(memory && llama_n_rs_seq(ctx)==rollback_limit,"missing segment memory or rollback support");
-    std::vector<float> input(batch_limit*row_width),output(batch_limit*row_width);
-    llama_token tokens[batch_limit]={};
-    int8_t logits[batch_limit]={};
-    const uint64_t bytes=moenet_cache_bytes(ctx);
-    const uint32_t ready[]={strict?0x33474452u:0x32594452u,7,uint32_t(capacity),uint32_t(cpu),
-                            uint32_t(bytes),uint32_t(bytes>>32)}; // RDY2
+struct Span {
+    int first;
+    std::unique_ptr<llama_model,decltype(&llama_model_free)> model{nullptr,llama_model_free};
+    std::unique_ptr<llama_context,decltype(&llama_free)> ctx{nullptr,llama_free};
+
+    Span(int start,const char *path,llama_model_params mp,llama_context_params cp):first(start) {
+        // The loader and graph use the selected span's global layer IDs.
+        moenet_segments(first);
+        model.reset(llama_model_load_from_file(path,mp));
+        require(model && llama_model_n_layer(model.get())==40 && llama_model_n_embd(model.get())==3072,
+                "expected Nano segment");
+        ctx.reset(llama_init_from_model(model.get(),cp));
+        require(ctx!=nullptr,"cannot initialize segment context");
+        require(llama_n_ctx(ctx.get())==cp.n_ctx,"unexpected worker context capacity");
+        require(llama_get_memory(ctx.get()) && llama_n_rs_seq(ctx.get())==rollback_limit,
+                "missing segment memory or rollback support");
+    }
+
+    void decode(int pos,int rows,int previous_end,float *input,float *output) const {
+        // The selector and residual callbacks are process-global. Always finish
+        // the previous context before switching the selector or reusing buffers.
+        moenet_segments(first);
+        const auto memory=llama_get_memory(ctx.get());
+        if(pos==0) {
+            llama_memory_clear(memory,true);
+        } else {
+            require(llama_memory_seq_pos_max(memory,0)==previous_end-1,"stale segment state");
+            if(pos<previous_end) require(llama_memory_seq_rm(memory,0,pos,-1),"segment rollback failed");
+        }
+        require(llama_memory_seq_pos_max(memory,0)==pos-1,"incorrect segment start");
+
+        // Dummy IDs and no logits. The patched graph consumes and returns
+        // three residual streams for every token through the DLL hooks.
+        llama_token tokens[batch_limit]={};
+        int8_t logits[batch_limit]={};
+        llama_batch batch{};
+        batch.n_tokens=rows;
+        batch.token=tokens;
+        batch.logits=logits;
+        moenet_batch(pos,rows,input,output);
+        require(llama_decode(ctx.get(),batch)==0,"segment decode failed");
+        llama_synchronize(ctx.get());
+        require(moenet_captured(),"segment output was not captured");
+        require(llama_memory_seq_pos_max(memory,0)==pos+rows-1,"incorrect segment end");
+    }
+};
+
+void serve(const std::vector<Span> &spans,bool cpu,bool strict) {
+    const int first=spans.front().first;
+    const int capacity=int(llama_n_ctx(spans.front().ctx.get()));
+    const int limit=strict?moenet_native::gpu_rows:batch_limit;
+    std::vector<float> input(limit*row_width),output(limit*row_width);
+    uint64_t bytes=0;
+    for(const auto &span:spans) {
+        const auto allocated=moenet_cache_bytes(span.ctx.get());
+        require(allocated && allocated<=std::numeric_limits<uint64_t>::max()-bytes,"invalid segment cache size");
+        bytes+=allocated;
+    }
+    const uint32_t ready[]={strict?0x33474452u:0x32594452u,uint32_t(7*spans.size()),uint32_t(capacity),
+                            uint32_t(cpu),uint32_t(bytes),uint32_t(bytes>>32)}; // RDG3 or RDY2
     send_all(ready,sizeof(ready));
     require(!std::fflush(stdout),"ready failed");
 
@@ -82,38 +137,22 @@ void serve(llama_context *ctx,int first,bool cpu,bool strict) {
         require(n==sizeof(h) && h[1]>last && h[2]==uint32_t(first) &&
                 moenet_native::decode_window(h[0],h[3],capacity,pos,rows),
                 "invalid segment header, sequence, position or batch size");
-        require(!strict || rows<=moenet_native::gpu_rows,"strict GPU tile exceeded");
+        require(rows<=limit,"strict GPU tile exceeded");
         const int rollback=previous_end-pos;
         require(pos==0 || (previous_rows>0 && rollback>=0 && rollback<=rollback_limit && rollback<previous_rows),
                 "segment position skips or exceeds retained history");
         const size_t count=size_t(rows)*row_width;
         require(std::fread(input.data(),sizeof(float),count,stdin)==count,"truncated segment payload");
         for(size_t i=0;i<count;i++) require(std::isfinite(input[i]),"nonfinite segment input");
-        std::fill_n(output.data(),count,std::numeric_limits<float>::quiet_NaN());
-
-        if(pos==0) {
-            llama_memory_clear(memory,true);
-        } else {
-            require(llama_memory_seq_pos_max(memory,0)==previous_end-1,"stale segment state");
-            if(rollback) require(llama_memory_seq_rm(memory,0,pos,-1),"segment rollback failed");
+        for(const auto &span:spans) {
+            std::fill_n(output.data(),count,std::numeric_limits<float>::quiet_NaN());
+            span.decode(pos,rows,previous_end,input.data(),output.data());
+            for(size_t i=0;i<count;i++) require(std::isfinite(output[i]),"invalid segment output");
+            input.swap(output);
         }
-        require(llama_memory_seq_pos_max(memory,0)==pos-1,"incorrect segment start");
-
-        // Dummy IDs and no logits. The patched graph consumes and returns
-        // three residual streams for every token through the DLL hooks.
-        llama_batch batch{};
-        batch.n_tokens=rows;
-        batch.token=tokens;
-        batch.logits=logits;
-        moenet_batch(pos,rows,input.data(),output.data());
-        require(llama_decode(ctx,batch)==0,"segment decode failed");
-        llama_synchronize(ctx);
-        require(moenet_captured(),"segment output was not captured");
-        require(llama_memory_seq_pos_max(memory,0)==pos+rows-1,"incorrect segment end");
-        for(size_t i=0;i<count;i++) require(std::isfinite(output[i]),"invalid segment output");
 
         send_all(h,sizeof(h));
-        send_all(output.data(),count*sizeof(float));
+        send_all(input.data(),count*sizeof(float));
         require(!std::fflush(stdout),"reply failed");
         previous_end=pos+rows;
         previous_rows=rows;
@@ -124,13 +163,19 @@ void serve(llama_context *ctx,int first,bool cpu,bool strict) {
 
 int main(int argc,char **argv) {
     try {
-        require(argc==5,"usage: moenet-segment GGUF device threads blockList");
+        require(argc==5 || argc==6,"usage: moenet-segment GGUF device threads blockList [secondGGUF]");
         const int capacity=moenet_native::context_size();
-        const int first=first_block(argv[4]);
+        const auto starts=span_starts(argv[4],argc==6);
         const std::string_view device(argv[2]),threads_arg(argv[3]);
         const bool cpu=device=="CPU";
         const char *strict=std::getenv("MOENET_STRICT_GPU");
         require(!strict || (!cpu && device==strict),"strict worker device mismatch");
+        if(argc==6) {
+            const char *compact=std::getenv("MOENET_COMPACT"),*chain=std::getenv("MOENET_CHAIN");
+            require(strict && compact && std::string_view(compact)=="1" && chain && std::string_view(chain)=="1",
+                    "paired segments require a strict GPU V4 chain");
+            require(*argv[1] && *argv[5] && std::string_view(argv[1])!=argv[5],"expected two distinct GGUF files");
+        }
         require(cpu || (device.size()>6 && device.substr(0,6)=="Vulkan" &&
                 device.find_first_not_of("0123456789",6)==std::string_view::npos),"expected CPU or Vulkan device");
         int threads=0;
@@ -142,7 +187,6 @@ int main(int argc,char **argv) {
                 "cannot configure binary transport");
         require(_putenv_s("MOENET_MTP_REF","1")==0,"cannot configure CPU reference mode");
         moenet_native::init_backend(cpu);
-        moenet_segments(first);
         ggml_backend_dev_t devices[]={nullptr,nullptr};
         auto mp=llama_model_default_params();
         if(!cpu) {
@@ -159,10 +203,6 @@ int main(int argc,char **argv) {
         mp.n_gpu_layers=strict?-1:(cpu?0:40);
         mp.use_extra_bufts=false;
         mp.load_mode=LLAMA_LOAD_MODE_MMAP;
-        std::unique_ptr<llama_model,decltype(&llama_model_free)> model(
-            llama_model_load_from_file(argv[1],mp),llama_model_free);
-        require(model && llama_model_n_layer(model.get())==40 && llama_model_n_embd(model.get())==3072,
-                "expected Nano segment");
         auto cp=llama_context_default_params();
         if(cpu && std::getenv("MOENET_TRACE_OPS")) cp.cb_eval=trace_op;
         cp.n_ctx=capacity;
@@ -171,12 +211,11 @@ int main(int argc,char **argv) {
         cp.n_rs_seq=rollback_limit;
         cp.offload_kqv=cp.op_offload=!cpu;
         cp.flash_attn_type=LLAMA_FLASH_ATTN_TYPE_DISABLED;
-        std::unique_ptr<llama_context,decltype(&llama_free)> ctx(llama_init_from_model(model.get(),cp),llama_free);
-        require(ctx!=nullptr,"cannot initialize segment context");
-        require(llama_n_ctx(ctx.get())==cp.n_ctx,"unexpected worker context capacity");
-        serve(ctx.get(),first,cpu,strict!=nullptr);
-        ctx.reset();
-        model.reset();
+        std::vector<Span> spans;
+        spans.reserve(starts.size());
+        for(size_t i=0;i<starts.size();++i) spans.emplace_back(starts[i],argv[i==0?1:5],mp,cp);
+        serve(spans,cpu,strict!=nullptr);
+        spans.clear();
         llama_backend_free();
         return 0;
     } catch(const std::exception &e) {

@@ -44,6 +44,56 @@ function rate(mbps) {
   return mbps;
 }
 
+// MNG1 keeps the 112-byte envelope with a deployment fingerprint
+// instead of four device IDs and five codec hints. GPU sites use raw frames.
+// Addresses are local routing choices, independent of TLS identities.
+export function validateGroups(owners) {
+  const layout=owners?.length===2?[[0,1],[2,3]]:[[0,1],[2],[3]];
+  if(!Array.isArray(owners)||owners.length!==layout.length)
+    throw Error('Expected two or three GPU workers');
+  for(const [i,parts] of layout.entries()) {
+    const owner=owners[i];
+    if(owner?.index!==i||owner.strictGpu!==true||owner.codec!==undefined||
+       !Array.isArray(owner.segments)||owner.segments.length!==parts.length||
+       !Array.isArray(owner.blocks)||owner.blocks.length!==7*parts.length||
+       !Number.isSafeInteger(owner.promptTokens)||owner.promptTokens<1||owner.promptTokens>owner.context||
+       owner.context!==owners[0].context||owner.promptTokens!==owners[0].promptTokens)
+      throw Error('Invalid GPU worker group or stage');
+    for(const [j,part] of parts.entries()) {
+      if(owner.segments[j]!==part) throw Error('Invalid GPU segment assignment');
+      deviceId({...owner,blocks:owner.blocks.slice(j*7,j*7+7)},part);
+    }
+  }
+  if(owners.length===3&&owners[1].device===owners[2].device)
+    throw Error('Linux GPU workers must use distinct devices');
+}
+
+function groupedHello(manifest,owners,nonce) {
+  validateGroups(owners);
+  const b=Buffer.alloc(helloBytes);
+  b.write('MNG1');
+  b[4]=segmentVersion;
+  b[5]=owners.length;
+  b[6]=contextCode(owners[0].context);
+  b[7]=1;
+  nonce.copy(b,8);
+  identity(manifest).copy(b,24);
+  const roles=owners.map(o=>[o.index,o.segments,o.blocks,o.device,o.promptTokens]);
+  createHash('sha256').update(JSON.stringify(roles)).digest().copy(b,56);
+  return b;
+}
+
+export function gpuHello(manifest,owners) {
+  return groupedHello(manifest,owners,randomBytes(16));
+}
+
+export function verifyGpuHello(b,manifest,owners) {
+  if(!Buffer.isBuffer(b)||b.length!==helloBytes||b.subarray(8,24).every(v=>v===0))
+    throw Error('Malformed GPU site hello');
+  if(!b.equals(groupedHello(manifest,owners,b.subarray(8,24))))
+    throw Error('GPU site deployment or stage mismatch');
+}
+
 export function chainHello(manifest,owners,mbps) {
   if(!Array.isArray(owners)||owners.length!==4||!Array.isArray(mbps)||mbps.length!==5)
     throw Error('Expected four workers and five chain link rates');

@@ -1,6 +1,7 @@
 // A single directed chain link. Each host supplies its own keys and the
 // expected DNS SAN of the adjacent host. TLS terminates at each hop.
 import {once} from 'node:events';
+import {isIP} from 'node:net';
 import {connect,createServer} from 'node:tls';
 import {authorize,endpoint,limit} from './peer.mjs';
 
@@ -13,7 +14,9 @@ function chainEndpoint(options,server) {
 
 export async function dialChain(options) {
   const ep=chainEndpoint(options,false);
-  const socket=connect({...ep.credentials,host:ep.host,port:ep.port,servername:ep.name});
+  const {localAddress,localPort}=options;
+  const socket=connect({...ep.credentials,host:ep.host,port:ep.port,servername:ep.name,
+    localAddress,localPort,family:localAddress?isIP(localAddress):undefined});
   // Keep errors handled between secureConnect and the caller's first read.
   socket.on('error',()=>{});
   try {

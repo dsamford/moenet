@@ -10,8 +10,9 @@ import {pathToFileURL} from 'node:url';
 import {gpuPlan,siteConfig} from './gpu-plan.mjs';
 import {stageFixture,validatePrefixes,controlIdentity,validateControl,firstPrefixDifference} from './native-long.mjs';
 import {chainFiles,parity} from './native-parity.mjs';
-import {startChainWorker} from '../runtime/wan/chain-worker.mjs';
-import {remoteCluster} from '../runtime/wan/remote-route.mjs';
+import {validateGroups} from '../runtime/wan/chain-protocol.mjs';
+import {startGpuListener,connectGpuSite} from '../runtime/wan/gpu-site.mjs';
+import {startCluster} from '../runtime/wan/transport.mjs';
 import {openDecoder,mtp} from '../runtime/wan/decoder.mjs';
 import {digest,validateLayout} from '../runtime/wan/layout.mjs';
 import {pinned} from '../runtime/wan/suite.mjs';
@@ -22,18 +23,47 @@ const sha=text=>createHash('sha256').update(text).digest('hex');
 
 export function checkInventory(inventory,config,plan) {
   const win=config.site==='windows';
-  const device=win?config.windowsDevice:config.linuxDevice;
+  const devices=win?[config.windowsDevice]:config.linuxDevices;
   const pattern=win?/RTX 5090(?!\d)/:/R9700(?!\d)/;
-  const gpu=inventory.devices?.find(d=>d.id===device);
-  if(inventory.kind!=='moenet-vulkan-info-v1'||gpu?.type!=='GPU'||!pattern.test(gpu.name)||/Laptop/.test(gpu.name))
-    throw Error('Expected the correct discrete GPU at '+device);
-  const budget=plan.sites[config.site];
-  const minimum=budget.estimatedWeightAndStateBytes+budget.oneScoreMatrixPerGraphBytes;
-  if(!Number.isSafeInteger(gpu.freeBytes)||!Number.isSafeInteger(gpu.totalBytes)||
-     gpu.totalBytes<gpu.freeBytes||gpu.freeBytes<minimum)
-    throw Error('Insufficient reported free GPU memory for weights, state and one score buffer per attention graph');
-  return {id:gpu.id,name:gpu.name,freeBytes:gpu.freeBytes,totalBytes:gpu.totalBytes,
-    remainingAfterEstimate:gpu.freeBytes-minimum};
+  const budgets=plan.sites[config.site].gpus;
+  if(inventory.kind!=='moenet-vulkan-info-v1'||!Array.isArray(inventory.devices)||
+     devices.length!==budgets.length||new Set(devices).size!==devices.length)
+    throw Error('GPU inventory or device count does not match the site plan');
+  const physical=new Set();
+  return devices.map((device,i)=>{
+    const matches=inventory.devices.filter(d=>d.id===device);
+    const gpu=matches[0];
+    if(matches.length!==1||gpu.type!=='GPU'||!pattern.test(gpu.name)||/Laptop/.test(gpu.name))
+      throw Error('Expected the correct discrete GPU at '+device);
+    if(devices.length>1) {
+      const id=gpu.deviceId?.trim().toLowerCase();
+      if(!id||physical.has(id)) throw Error('Two Linux GPUs require distinct physical device IDs');
+      physical.add(id);
+    }
+    const budget=budgets[i];
+    const minimum=budget.estimatedWeightAndStateBytes+budget.oneScoreMatrixPerGraphBytes;
+    if(!Number.isSafeInteger(gpu.freeBytes)||!Number.isSafeInteger(gpu.totalBytes)||
+       gpu.totalBytes<gpu.freeBytes||gpu.freeBytes<minimum)
+      throw Error('Insufficient reported free GPU memory on '+device+' for weights, state and score buffers');
+    return {worker:budget.index,id:device,name:gpu.name,deviceId:gpu.deviceId,
+      freeBytes:gpu.freeBytes,totalBytes:gpu.totalBytes,remainingAfterEstimate:gpu.freeBytes-minimum};
+  });
+}
+
+// Validate routing without loading weights, reading credentials, resolving
+// DNS, probing hardware or opening listeners.
+export function describeSite(config,tokens) {
+  const {owners,context}=siteConfig(config,tokens);
+  validateGroups(owners);
+  const plan=gpuPlan(tokens,config.linuxDevices.length);
+  const roles=owners.map(({index,device,segments,blocks})=>{
+    const site=index===0?'windows':'linux';
+    const budget=plan.sites[site].gpus.find(g=>g.index===index);
+    return {worker:'w'+index,site,device,segments,blocks,
+      estimatedWeightAndStateBytes:budget.estimatedWeightAndStateBytes,
+      oneScoreMatrixPerGraphBytes:budget.oneScoreMatrixPerGraphBytes};
+  });
+  return {site:config.site,promptTokens:tokens,context,roles,network:config.network};
 }
 
 export function checkLayout(manifest) {
@@ -63,7 +93,8 @@ async function checkCert(paths,role) {
 }
 
 export async function preflight(config,tokens,checkingOnly) {
-  const plan=gpuPlan(tokens),site=siteConfig(config,tokens);
+  const site=siteConfig(config,tokens),plan=gpuPlan(tokens,config.linuxDevices.length);
+  validateGroups(site.owners);
   const windows=config.site==='windows';
   if(process.platform!==(windows?'win32':'linux')||process.arch!=='x64')
     throw Error('Run each config on the matching x64 site');
@@ -74,17 +105,16 @@ export async function preflight(config,tokens,checkingOnly) {
   const manifest=await json(join(config.dir,'manifest.json'));
   checkLayout(manifest);
   await stat(join(bin,'moenet-segment'+ext));
-  for(const worker of site.workers) {
-    await checkCert(worker,'w'+worker.index);
-    // Live worker startup already verifies its shard before listening.
-    if(checkingOnly) {
-      const bank=manifest.banks[worker.index];
+  await checkCert(site.endpoint,windows?'coordinator':'linux');
+  // The live supervisor verifies all local shards before opening the session.
+  if(checkingOnly) for(const worker of site.workers) {
+    for(const part of worker.segments) {
+      const bank=manifest.banks[part];
       await checkFile(join(config.dir,bank.file),bank.bytes,bank.sha256);
     }
   }
   if(windows) {
     await stat(join(bin,'moenet-decode.exe'));
-    await checkCert(site.peers[0],'coordinator');
     await checkFile(join(config.dir,manifest.spine),manifest.spineBytes,manifest.spineSha256);
     await checkFile(config.head,mtp.bytes,mtp.sha256);
   }
@@ -126,16 +156,20 @@ export function evidence(row,fixture,plan,owners,reference) {
     p+=step.committed;
   }
   assert.equal(p,promptTokens+tokens.length-1);
-  assert.equal(workers.length,4);
+  validateGroups(owners);
+  assert.equal(owners[0].promptTokens,plan.promptTokens);
+  assert.equal(owners[0].context,plan.context);
+  assert.equal(workers.length,owners.length);
+  assert.equal(owners.length,1+plan.sites.linux.gpus.length);
   const coverage=workers.map(({blocks,device,calls},i)=>{
     assert.equal(calls,groupRows.length);
     assert.equal(device,owners[i].device);
     assert.deepEqual(blocks,owners[i].blocks);
-    return {site:i<2?'windows':'linux',index:i,blocks,device,calls};
+    return {site:i===0?'windows':'linux',index:i,segments:owners[i].segments,blocks,device,calls};
   });
   const comparison=reference?{...parity(reference,row),firstPrefixDifference:
     firstPrefixDifference(reference,row,promptTokens)}:null;
-  return {kind:'moenet-strict-gpu-v1',context:plan.context,strictGpu:true,modelSha256:pinned,
+  return {kind:'moenet-strict-gpu-v2',context:plan.context,strictGpu:true,modelSha256:pinned,
     headSha256:mtp.sha256,promptSha256:sha(fixture.inputs.check),promptTokens,
     prefillRows:plan.prefillRows,coverage,prefixes,tokens,logitHashes,text,stop,
     steps:steps.map(({proposals,accepted,committed,trimmed},i)=>({
@@ -144,13 +178,18 @@ export function evidence(row,fixture,plan,owners,reference) {
 }
 
 async function run(values) {
-  const {config:path,check,reference,out}=values;
-  if(!path||!values.tokens) throw Error('Supply --config FILE --tokens N and --check or --execute');
+  const {config:path,check,describe,execute,reference,out}=values;
+  if(!path||!values.tokens||[check,describe,execute].filter(Boolean).length!==1)
+    throw Error('Supply --config FILE --tokens N and one of --describe, --check or --execute');
   const config=await json(path);
   const tokens=Number(values.tokens);
   const windows=config.site==='windows';
-  if(Boolean(check)===Boolean(values.execute)||((check||!windows)&&(out||reference))||
-     (!check&&windows&&!out)) throw Error('Choose --check or --execute. Only Windows execution requires --out and accepts --reference');
+  if(((!execute||!windows)&&(out||reference))||(execute&&windows&&!out))
+    throw Error('Only Windows execution requires --out and accepts --reference');
+  if(describe) {
+    console.log(JSON.stringify(describeSite(config,tokens),null,2));
+    return;
+  }
   if(out&&await lstat(out).catch(e=>{if(e.code!=='ENOENT') throw e;})) throw Error('Choose a new report filename');
   const fixture=await stageFixture(tokens);
   const ref=reference?referenceFor(await json(reference),fixture):null;
@@ -158,25 +197,26 @@ async function run(values) {
   console.error(JSON.stringify({site:config.site,gpu,promptTokens:tokens,context:site.context,preflight:'passed'}));
   if(check) return;
 
-  const workers=[];
-  let hub,decoder;
-  const stop=async()=>{await Promise.allSettled(workers.map(w=>w.close()));};
-  const interrupt=()=>{process.exitCode=130;void stop();};
+  let listener,route,hub,decoder;
+  const interrupt=()=>{
+    process.exitCode=130;
+    void listener?.close();
+    void route?.close();
+  };
   for(const signal of ['SIGINT','SIGTERM']) process.once(signal,interrupt);
   try {
-    for(const worker of site.workers) workers.push(await startChainWorker(worker));
-    const done=Promise.all(workers.map(w=>w.done));
-    done.catch(()=>void stop());
     if(!windows) {
-      console.error('Linux workers listening. Start the Windows site.');
-      await done;
+      listener=await startGpuListener(manifest,site,config.dir);
+      console.error(JSON.stringify({bind:config.network.linux.bind,workers:site.workers.length}));
+      console.error('Linux site listening. Start the Windows site.');
+      if(process.exitCode===130) return;
+      await listener.done;
       return;
     }
-    const owners=manifest.banks.map((b,i)=>({device:site.devices[i],blocks:b.blocks,strictGpu:true,
-      segment:true,chain:true,compact:true,context:site.context}));
-    // Protocol requires a finite rate hint. Raw mode never uses it to
-    // compress or pace a frame. Only the live private path is exercised.
-    hub=await remoteCluster(manifest,owners,site.peers,{rttMs:0,upMbps:1000,downMbps:1000});
+    const {owners}=site;
+    route=await connectGpuSite(manifest,site,config.dir);
+    if(process.exitCode===130) return;
+    hub=await startCluster(owners,null,null,null,null,route);
     decoder=await openDecoder(join(config.dir,manifest.spine),2,hub,config.head,fixture.inputs,site.context,
       {demand:true,longCheck:true,prefixCheck:tokens,strictDevice:config.windowsDevice});
     const row=await decoder.run('check',fixture.cap,mtp.width,profiles.loopback);
@@ -185,7 +225,7 @@ async function run(values) {
     decoder=null;
     await hub.close();
     hub=null;
-    await done;
+    await route.close();
     await writeFile(out,JSON.stringify(report)+'\n',{flag:'wx'});
     console.log({promptTokens:tokens,generated:report.tokens.length,checkpoints:report.prefixes.length,
       localParity:report.localParity,comparison:report.comparison});
@@ -194,15 +234,13 @@ async function run(values) {
     for(const signal of ['SIGINT','SIGTERM']) process.removeListener(signal,interrupt);
     await decoder?.close();
     await hub?.close();
-    await stop();
-    for(const result of await Promise.allSettled(workers.map(w=>w.done))) {
-      if(result.status==='rejected') console.error(result.reason.message);
-    }
+    await route?.close();
+    await listener?.close();
   }
 }
 
 if(process.argv[1]&&pathToFileURL(process.argv[1]).href===import.meta.url) {
   const {values}=parseArgs({options:{config:{type:'string'},tokens:{type:'string'},out:{type:'string'},
-    reference:{type:'string'},check:{type:'boolean'},execute:{type:'boolean'}}});
+    reference:{type:'string'},describe:{type:'boolean'},check:{type:'boolean'},execute:{type:'boolean'}}});
   await run(values);
 }

@@ -1,6 +1,69 @@
 # Two-site GPU trial for Mistral 5 Nano
 
-This is an experimental source release. The mixed native CPU route has [exact parity at 16,384 tokens](../results/native-stages.md). The Windows GPU binaries compiled and the inventory tool identified an RTX 5090. The Linux Vulkan build configured in Ubuntu. Linking the Radeon build, running the full two-site graph and verifying GPU parity remain open.
+This is an experimental source release. The mixed native CPU route has [exact parity at 16,384 tokens](../results/native-stages.md). The Windows build detected an RTX 5090. A native Windows pipe client and a Linux listener in WSL exchanged three eight-row frames per layout with simulated worker outputs. This checked IPC and the single duplex connection on one physical machine. The remote Radeon build, full GPU graph and mixed-GPU parity still need live validation.
+
+## One Linux listener, one connection
+
+Windows opens one bidirectional TLS 1.3 connection to Linux. It carries requests and results for the whole session. Linux needs one reachable address and one inbound TCP port for either GPU layout. Windows needs no inbound firewall rule. Restrict the Linux port to the Windows peer on a trusted private network or overlay.
+
+~~~
+Windows RTX 5090                                  Linux R9700 or pair of R9700s
+
+decoder + MTP
+      | named pipe
+site process  <====== one duplex mTLS session =====>  site process
+      | local pipes                                      | local pipes
+      +-- W0 (segments 0 and 1)                          +-- W1 (segments 2 and 3)
+                                                         or
+                                                         +-- W1 (segment 2)
+                                                         +-- W2 (segment 3)
+~~~
+
+Each host runs one site command. Each GPU worker is a separate native process that loads its own assigned layers. The site process sends residuals to its workers in order through their standard input and output pipes. A worker with two segments passes residuals between its contexts in memory. In the two-GPU Linux layout the site process forwards W1's result to W2 through local pipes. There are no worker sockets, local TCP hops or per-worker certificates in the GPU route.
+
+## Choose a configuration pair
+
+| Linux cards | Windows config | Linux config | Routed layers on W0 / W1 / W2 |
+|---|---|---|---|
+| One, start here | [gpu-windows.json](../examples/gpu-windows.json) | [gpu-linux.json](../examples/gpu-linux.json) | 14 / 14 |
+| Two | [gpu-windows-2gpu.json](../examples/gpu-windows-2gpu.json) | [gpu-linux-2gpu.json](../examples/gpu-linux-2gpu.json) | 14 / 7 / 7 |
+
+Copy the matching pair to private files named `site.local.json`, one per host. Set `dir`, `tls` and the Windows-only `head` to absolute local paths. Use the same `windowsDevice` and ordered `linuxDevices` list on both hosts. Indices are local to each host, so both can use `Vulkan0`.
+
+To add a second Linux GPU, change `linuxDevices` in both configs from `["Vulkan0"]` to the two enumerated IDs, for example `["Vulkan0", "Vulkan1"]`. Restart both sites. The model files, site certificates and firewall rule stay the same. This trial checks for two discrete R9700 cards with different physical PCI IDs. The Linux Vulkan driver must expose `VK_EXT_pci_bus_info` for the dual-card check.
+
+**Upgrading from alpha.1** requires rebuilding both native targets. Replace `linuxHost` and `linuxDevice` with `network` and `linuxDevices`. Retire the worker credentials and use the [two site identities](#private-network-and-certificates). The four V4 segment files can be reused. The legacy four-worker CPU experiments keep their original network protocol.
+
+## Set the remote hostname and local port
+
+The example below is the `network` value in each config. Replace the private IP and example hostname with your own settings. The application takes all site ports from configuration.
+
+~~~json
+{
+  "linux": {
+    "bind": { "host": "10.42.0.2", "port": 18442 },
+    "advertise": { "host": "gpu-linux.example.net", "port": 18442 }
+  }
+}
+~~~
+
+| Setting | Purpose |
+|---|---|
+| `network.linux.bind` | Linux listens on this local IP and TCP port. Use its private interface address when available. |
+| `network.linux.advertise` | Windows dials this DNS hostname or IP and port. For direct routing, use the same Linux IP and port as the bind endpoint. |
+| `network.windows.bind` | Optional local source IP and port for the **outbound** connection. Omit this object to let Windows choose both. |
+
+Use integer ports from 1 through 65535. Windows also accepts source port 0 to request an ephemeral port. To select a specific Windows interface, add a sibling of `linux` such as `"windows": { "bind": { "host": "10.42.0.1", "port": 0 } }`. The optional source IP must match the destination address family. The two-GPU examples show an IPv4 source binding, which is optional for either layout.
+
+Use literal IPv4 or IPv6 addresses for binding. Write IPv6 without brackets or zone identifiers. Wildcards such as `0.0.0.0` and `::` bind all interfaces of the corresponding family and cannot be advertised. The advertised hostname must resolve on Windows. It does not need to match the certificate's role name.
+
+For private forwarding, set `advertise.port` to the reachable port, for example 28442, and `bind.port` to its destination, for example 18442. Configure the forward separately. Moenet does not change DNS or firewall rules. No return port is required.
+
+Preview the configuration on either machine without a GPU, weights, keys or network access. This checks syntax, worker assignments and estimated memory. DNS resolution and connectivity are checked only during execution.
+
+~~~sh
+node tools/gpu-sites.mjs --describe --config site.local.json --tokens 16384
+~~~
 
 ## Target and acceptance
 
@@ -8,16 +71,22 @@ The target is a 1,048,576-position window with a **1,048,560-token prompt and 16
 
 | Site | Roles | Routed layers | Estimated weights and state at full capacity |
 |---|---|---:|---:|
-| Windows x64, [GeForce RTX 5090](https://www.nvidia.com/en-us/geforce/graphics-cards/50-series/rtx-5090/) | Coordinator, MTP, W0 and W1 | 14 | 23.29 GiB |
-| Linux x64, [Radeon AI PRO R9700](https://www.amd.com/en/products/graphics/workstations/radeon-ai-pro/ai-9000-series/amd-radeon-ai-pro-r9700.html) | W2 and W3 | 14 | 16.31 GiB |
+| Windows x64, [GeForce RTX 5090](https://www.nvidia.com/en-us/geforce/graphics-cards/50-series/rtx-5090/) | Coordinator, MTP, W0 | 14 | 23.29 GiB |
+| Linux x64, one [Radeon AI PRO R9700](https://www.amd.com/en/products/graphics/workstations/radeon-ai-pro/ai-9000-series/amd-radeon-ai-pro-r9700.html) | W1 | 14 | 16.31 GiB |
+| Linux x64, two R9700s | W1, W2 | 7 each | 8.53 GiB and 7.78 GiB |
 
-Both budgets assume nominal 32 GiB cards. They include GGUF file sizes and logical cache state. Free VRAM, driver reservations, buffer alignment, scratch, repacking and the Vulkan allocator determine whether the model fits. The planner illustrates one attention score matrix per active attention graph. Each dense 16-head FP32 score buffer at full length would occupy 4 GiB for a 64-row batch. Strict mode limits prefill and native graph allocation to eight rows, reducing a single score buffer to 512 MiB. The sparse indexer's mask still leaves dense score computations in the pinned graph. Verify that the actual driver accepts the required operator shapes and buffer sizes.
+A worker with two segments holds one model context per file. Both contexts use the same GPU in sequence. They exchange residuals in process and roll back to the same retained token position after a draft rejection. Each segment still needs its own state and graph buffers.
 
-The [plan](../tools/gpu-plan.mjs) uses raw FP32 transport. The full prefill has 131,070 sweeps. There are two WAN crossings per sweep, W1 to W2 and W3 back to the coordinator. Estimated application traffic is 38,660,407,200 bytes outbound from Windows and 38,664,601,440 bytes back, approximately **72.01 GiB total** excluding setup, TLS, retransmissions and generation. A disconnected session loses its cache and needs fresh prefill. Check available data allowance and free VRAM on both systems before launching.
+The estimates assume nominal 32 GiB cards and include GGUF file sizes and logical cache state. Free VRAM, driver reservations, buffer alignment, scratch, repacking and the Vulkan allocator determine whether the model fits. The planner illustrates one attention score matrix per active attention graph. Each dense 16-head FP32 score buffer at full length would occupy 4 GiB for a 64-row batch. Strict mode limits prefill and native graph allocation to eight rows, reducing a single score buffer to 512 MiB. The sparse indexer's mask still leaves dense score computations in the pinned graph. Verify that the actual driver accepts the required operator shapes and buffer sizes.
+
+The [planner](../tools/gpu-plan.mjs) counts one request and one reply per sweep. Raw FP32 prefill at full capacity takes 131,070 sweeps. Each direction carries an estimated 38,656,212,960 bytes, about **72.00 GiB total** across both directions. This excludes the 224-byte application handshake, TLS, retries and generation. Adding a second Linux GPU leaves WAN traffic unchanged. A disconnected session needs fresh prefill. Check data allowances and free VRAM before launching.
+
+The optional second planner argument selects the Linux GPU count. The site runner takes that count from `linuxDevices`.
 
 ~~~sh
 npm run gpu:plan
-npm run gpu:plan -- 1000000
+npm run gpu:plan -- 1000000 1
+npm run gpu:plan -- 1048560 2
 npm run native:stage:check
 ~~~
 
@@ -25,9 +94,9 @@ These commands load no model and open no listeners. Use the same source tag at b
 
 ## Execution boundary
 
-The strict [coordinator and worker](../tools/gpu-sites.mjs) request one discrete Vulkan device at each site. The [guard](../runtime/wan/gpu-guard.hpp) inspects the backend assigned to active model operations before each scheduled graph. A CPU math operation, another adapter, an unassigned operation, or an incompatible worker stops the run. A strict handshake cannot join the old automatic GPU or CPU mode. A driver may label the card differently. Validate its identity with the inventory utility before changing the name checks.
+The strict [coordinator and worker](../tools/gpu-sites.mjs) request exactly one discrete Vulkan device per process. The [guard](../runtime/wan/gpu-guard.hpp) inspects the backend assigned to active model operations before each scheduled graph. A CPU math operation, another adapter, an unassigned operation, or an incompatible worker stops the run. A strict handshake cannot join the old automatic GPU or CPU mode. A driver may label the card differently. Validate its identity with the inventory utility before changing the name checks.
 
-Host processes tokenize, move residuals, run TLS, manage cache positions and choose tokens from returned scores. The three explicitly identified transport callbacks use host buffers. **This is GPU model execution with host-staged transport.** No direct VRAM-to-VRAM WAN DMA or hardware attestation is claimed. Both trusted operators see plaintext intermediate activations. Do not run private prompts or expose these listeners directly to the public internet.
+Host processes tokenize, move residuals, run TLS, manage cache positions and choose tokens from returned scores. The three explicitly identified transport callbacks use host buffers. **This is GPU model execution with host-staged transport.** No direct VRAM-to-VRAM WAN DMA or hardware attestation is claimed. Both trusted operators see plaintext intermediate activations. Do not run private prompts or expose this listener directly to the public internet.
 
 ## Build and stage files
 
@@ -38,7 +107,7 @@ Host processes tokenize, move residuals, run TLS, manage cache positions and cho
 & ./.cache/wan-engine/moenet-vulkan-info.exe
 ~~~
 
-2. On Linux build with `JOBS=1 bash runtime/wan/build-wsl.sh --vulkan` using the [pinned source archive](linux-vulkan.md). Run `"$HOME/.cache/moenet-phase0-vulkan/build/bin/moenet-vulkan-info"`. Confirm a discrete R9700 and its exact GGML device ID. Each site can use a different Vulkan index.
+2. On Linux build with `JOBS=1 bash runtime/wan/build-wsl.sh --vulkan` using the [pinned source archive](linux-vulkan.md). Run `"$HOME/.cache/moenet-phase0-vulkan/build/bin/moenet-vulkan-info"`. Confirm every selected R9700 and its exact GGML device ID. Each site can use a different Vulkan index.
 
 3. Use the [V4 direct split](chain.md#reproduction) and the [pinned MXFP4 prediction head](learned-drafting.md#reproduce). Preserve the original undeployed `manifest.json`. Keep model artifacts and their notices outside the source tree. Review the [model terms](00-nano.md) before transferring any shard.
 
@@ -47,39 +116,42 @@ Host processes tokenize, move residuals, run TLS, manage cache positions and cho
 | Windows | `manifest.json`, `spine.gguf`, `segment-0.gguf`, `segment-1.gguf` | MTP GGUF at `head` |
 | Linux | `manifest.json`, `segment-2.gguf`, `segment-3.gguf` | No full model or MTP file |
 
-4. Copy [the Windows example](../examples/gpu-windows.json) and [the Linux example](../examples/gpu-linux.json) to private config paths on their respective hosts. Set the same `linuxHost`, `windowsDevice` and `linuxDevice` on both. Replace the example address with the Linux private network or overlay address. Use absolute local paths for the model and TLS directories. Keep configs, outputs and keys outside version control.
-
 ## Private network and certificates
 
-Only the Windows host initiates inter-site TCP connections. Limit inbound TCP 18442 and 18444 on Linux to the Windows peer's private address. W0 and W1 listen on Windows loopback ports 18440 and 18441. W3 listens on Linux loopback port 18443 for W2 and on the private return port for the coordinator.
+The advertised hostname selects the TCP destination. Mutual TLS authenticates the configured sites using fixed DNS SANs. The role names do not need DNS records. Use a dedicated trial CA. Place these PEM files in the local `tls` directory on each machine.
 
-Use a dedicated trial CA and one endpoint identity per role. TLS 1.3 checks each peer's exact DNS SAN against its expected role. In each site's `tls` directory put the CA certificate `ca.crt` and the local roles' matching PEM certificate and private key files. Use `coordinator.crt`, `coordinator.key`, `w0.crt`, `w0.key`, `w1.crt`, `w1.key` on Windows and the corresponding W2 and W3 files on Linux. Use lowercase file names. The CA signing key stays offline.
+| Host | Files | Required SAN |
+|---|---|---|
+| Windows | `ca.crt`, `coordinator.crt`, `coordinator.key` | `coordinator.moenet.test` |
+| Linux | `ca.crt`, `linux.crt`, `linux.key` | `linux.moenet.test` |
 
-For a lab CA, generate each role's key and CSR in its own protected directory on the owning host. The following uses Bash or Git Bash with OpenSSL 3. Repeat with the appropriate role name. Do not overwrite existing identities.
+Keep private keys on their owning machine, the CA signing key offline and private configs and reports out of Git. The session handshake checks artifact hashes, worker order, devices, context and token stage. Use matching source revisions. A mismatch ends the session.
+
+For a lab CA, generate each role's key and CSR in its own protected directory on the owning host. The following uses Bash or Git Bash with OpenSSL 3. Run the example for `linux` on Linux, then repeat with `role=coordinator` on Windows. Use the same role when signing each CSR. Do not overwrite existing identities.
 
 ~~~bash
 umask 077
-role=w2
-openssl req -new -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes -subj "/CN=$role.moenet.test" -keyout "$role.key" -out "$role.csr"
+role=linux
+MSYS2_ARG_CONV_EXCL='/CN=' openssl req -new -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes -subj "/CN=$role.moenet.test" -keyout "$role.key" -out "$role.csr"
 ~~~
 
 Send only the CSR to the CA operator. After checking its origin and requested role, the operator can issue the leaf directly under the dedicated CA. Use a new serial for each certificate. Return the public certificate and CA certificate to the role's host.
 
 ~~~bash
-role=w2
+role=linux
 printf '%s\n' 'basicConstraints=critical,CA:FALSE' 'keyUsage=critical,digitalSignature' 'extendedKeyUsage=serverAuth,clientAuth' "subjectAltName=DNS:$role.moenet.test" > "$role.ext"
 openssl x509 -req -in "$role.csr" -CA ca.crt -CAkey ca.key -CAcreateserial -days 30 -sha256 -extfile "$role.ext" -out "$role.crt"
 ~~~
 
 ## Run one explicit stage
 
-Use the same token count on both sites. Start with the archived 16,384-token fixture for a local comparison. The check command inspects the configured GPU, its reported memory, model file hashes and role credentials locally. It does not establish operator support or measure network performance. On each host use its own config path.
+Use the same token count on both sites. Start with the archived 16,384-token fixture for a local comparison. The check command inspects each configured local GPU, its reported memory, model file hashes and role credentials locally. It does not establish operator support or measure network performance. On each host use its own config path.
 
 ~~~sh
 node tools/gpu-sites.mjs --check --config site.local.json --tokens 16384
 ~~~
 
-Then start Linux. Wait for the message that its workers are listening.
+Start Linux once, even if it has two cards. Wait for `Linux site listening. Start the Windows site.`
 
 ~~~sh
 node tools/gpu-sites.mjs --execute --config site.local.json --tokens 16384
@@ -97,7 +169,7 @@ When the smaller stage is verified, progress through 32,768, 65,536, 131,072, 26
 
 ## Evidence and release gates
 
-* A completed run requires all 28 routed layers on every sweep, contiguous prefill, recovery at each retained position and 16 generated tokens. The full window requires 16,384 prefix checks and 131,070 prefill batches per worker. The runner saves no timing summary.
+* The `moenet-strict-gpu-v2` report records segment IDs and block coverage per physical worker. A completed run requires all 28 routed layers on every sweep, contiguous prefill, recovery at each retained position and 16 generated tokens. The full window requires 16,384 prefix checks and 131,070 prefill batches per worker. The runner saves no timing summary.
 * `--reference` accepts a saved native stage report with the same prompt, model IDs, window and output cap. Exact parity requires all prefix predictions, all generated token IDs, full FP32 logit hashes, text and stop reason to match. The last prompt checkpoint repeats the first output decision. A mismatch writes the report and exits with code 2. Differences between GPU kernels, batch shapes and the CPU reference are possible.
 * Without an equivalent local reference, omit `--reference` and choose a new `--out`. The report marks `localParity` as `null`. A completed run alone cannot claim parity. No million-token local control is bundled. That comparison requires an independently prepared matching reference on a capable host.
-* To qualify the release, validate the Linux binary and device inventory, guarded model operations on both actual GPUs, rollback under the mixed route, increasing context sizes, full input completion and matched reference evidence. The current prerelease is preparation for these checks.
+* To qualify the release, validate the Linux binary and device inventory, guarded model operations on every selected GPU, rollback under the mixed route, increasing context sizes, full input completion and matched reference evidence. The current prerelease is preparation for these checks.
