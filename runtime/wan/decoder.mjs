@@ -145,9 +145,10 @@ export function validateRecovery(ref,row) {
     throw Error('Forced recovery did not reproduce local greedy decisions');
 }
 
-export async function openDecoder(file,threads,cluster,head,inputs=prompts,context=4096,{demand=false,longCheck=false,prefixCheck,strictDevice,pipeline=1}={}) {
+export async function openDecoder(file,threads,cluster,head,inputs=prompts,context=4096,{demand=false,longCheck=false,prefixCheck,strictDevice,pipeline=1,warmup=false}={}) {
   contextSize(context);
   const strict=strictDevice!==undefined;
+  if(warmup&&(!head||!cluster)) throw Error('Warm-up needs MTP and a segment route');
   if(pipelineDepth(pipeline)>1&&(!head||!cluster?.bridge.chain||cluster.depth!==pipeline))
     throw Error('Pipelining needs MTP and a chain route of the same depth');
   if(strict) {
@@ -184,6 +185,7 @@ export async function openDecoder(file,threads,cluster,head,inputs=prompts,conte
   if(longCheck) env.MOENET_LONG_CHECK='1';
   if(prefixCheck!==undefined) env.MOENET_PREFIX_CHECK=String(prefixCheck);
   env.MOENET_CONTEXT=String(context);
+  if(warmup) env.MOENET_WARMUP='1';
   if(pipeline>1) env.MOENET_PIPELINE=String(pipeline);
   const child=spawn(exe,[file,String(threads),...(head?[head]:[])],{env,stdio:'pipe',windowsHide:true});
   let diag='',busy=false;
@@ -192,7 +194,7 @@ export async function openDecoder(file,threads,cluster,head,inputs=prompts,conte
   child.stderr.on('data',b=>{diag=(diag+b).slice(-2000);});
   let pendingDeadline,completed=0;
   if(longCheck) createInterface({input:child.stderr,crlfDelay:Infinity}).on('line',line=>{
-    if(strictDevice&&/^MOENET_GPU_/.test(line)) console.error('Coordinator',line);
+    if(strictDevice&&/^MOENET_(GPU_|WARMUP )/.test(line)) console.error('Coordinator',line);
     const match=/^MOENET_PREFILL (\d+)\/(\d+)$/.exec(line);
     if(!match) return;
     const pos=Number(match[1]),total=Number(match[2]);

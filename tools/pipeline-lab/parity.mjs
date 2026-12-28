@@ -23,7 +23,7 @@ import {siteConfig} from '../gpu-plan.mjs';
 import {stageFixture} from '../native-long.mjs';
 
 const {values:v}=parseArgs({options:Object.fromEntries(['dir','head','depths','device','chars','stage','prefix',
-  'context','threads','rows'].map(k=>[k,{type:'string'}]).concat([['greedy-only',{type:'boolean'}],['top',{type:'boolean'}]]))});
+  'context','threads','rows'].map(k=>[k,{type:'string'}]).concat([['greedy-only',{type:'boolean'}],['top',{type:'boolean'}],['warm-up',{type:'boolean'}]]))});
 process.env.MOENET_GPU_TIMING??='0'; // Set it to 1 for one line per batch.
 const device=v.device??'CPU',strict=device!=='CPU',threads=v.threads??'6',context=Number(v.context??4096);
 const root=join(homedir(),'.cache',strict?'moenet-phase0-vulkan':'moenet-phase0');
@@ -103,7 +103,7 @@ async function session(depth,requests) {
   const {port,pipe,key,mask}=hub.bridge;
   const env={...process.env,OMP_WAIT_POLICY:'PASSIVE',KMP_BLOCKTIME:'0',MOENET_SEGMENTS:'1',MOENET_COMPACT:'1',
     MOENET_CHAIN:'1',MOENET_THIN:'1',MOENET_KEY:key,MOENET_MASK:mask,MOENET_CONTEXT:String(context),
-    MOENET_LONG_CHECK:'1',MOENET_GPU_TIMING:'1',...(v.top?{LAB_TOP:'1'}:{}),...(v.rows?{LAB_ROWS:v.rows}:{}),MOENET_PIPELINE:String(depth),...(v.prefix?{MOENET_PREFIX_CHECK:v.prefix}:{}),
+    MOENET_LONG_CHECK:'1',MOENET_GPU_TIMING:'1',...(v.top?{LAB_TOP:'1'}:{}),...(v['warm-up']?{MOENET_WARMUP:'1'}:{}),...(v.rows?{LAB_ROWS:v.rows}:{}),MOENET_PIPELINE:String(depth),...(v.prefix?{MOENET_PREFIX_CHECK:v.prefix}:{}),
     ...(strict?{MOENET_STRICT_GPU:device,MOENET_PIPE:'\\\\.\\pipe\\'+pipe.split('/').at(-1)}:
       {MOENET_PORT:String(port),GGML_VK_VISIBLE_DEVICES:''})};
   const child=spawn(join(root,'build/bin/moenet-decode'),[join(v.dir,manifest.spine),strict?'2':threads,v.head],{env});
@@ -112,7 +112,7 @@ async function session(depth,requests) {
   let top=[];
   createInterface({input:child.stderr}).on('line',l=>{
     if(l.startsWith('LAB_TOP token')) top.push(l.split(' ').slice(2).map(Number));
-    if(/^MOENET_GPU_/.test(l)) console.error('depth',depth,l);
+    if(/^MOENET_(GPU_|WARMUP )/.test(l)) console.error('depth',depth,l);
   });
   const lines=createInterface({input:child.stdout})[Symbol.asyncIterator]();
   async function line() {

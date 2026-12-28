@@ -420,7 +420,8 @@ test('the pipeline option is limited to Windows execution and its valid range',a
     const config=JSON.parse(await readFile(new URL('../examples/gpu-'+site+'.json',import.meta.url),'utf8'));
     await writeFile(file,JSON.stringify(config));
     const base={config:file,tokens:'16384',execute:true,...(site==='windows'?{out:join(dir,'x.json')}:{})};
-    if(site==='linux') await assert.rejects(runSite({...base,pipeline:'2'}),/Only Windows/);
+    if(site==='linux') for(const extra of [{pipeline:'2'},{'warm-up':true}])
+      await assert.rejects(runSite({...base,...extra}),/Only Windows/);
     else for(const bad of ['0','9','two']) await assert.rejects(runSite({...base,pipeline:bad}),/depth/);
   }
 });

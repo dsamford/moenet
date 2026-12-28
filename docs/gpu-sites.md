@@ -210,6 +210,8 @@ The line then has four more fields. `depth` is the configured limit. `inFlight` 
 
 `MOENET_GPU_PIPELINE`, printed once after the prompt, sums the coordinator's own time in the first blocks, submitting, waiting for replies and the last blocks. `MOENET_GPU_TIMING=0` turns off these lines too.
 
+Vulkan compiles shaders when an operation first needs them, so the first draft and verification batches after a prompt can stall. `--warm-up` on the same Windows commands runs a prefill batch, a draft and 4-row to 1-row batches with rollbacks through both sites before the request, then clears that state. It does not reach shapes used only beyond 2,048 cached positions.
+
 When the smaller stage is verified, progress through 32,768, 65,536, 131,072, 262,144 and 524,288. The frame format switches at position 65,536. Use 1,000,000 for the exact million prompt or 1,048,560 for the full window. Restart both sites and repeat preflight for every stage. Nothing advances automatically.
 
 ## Evidence and release gates

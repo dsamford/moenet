@@ -129,7 +129,7 @@ export async function startServer(opts,{sendFiles=sendLayers,run=runSite,log=con
         allowInference:live.get(id)?.allowInference??false,progress:live.get(id)?.progress,last:last.get(id)}))};
   }
 
-  async function command({command,id,tokens,out,reference,pipeline}) {
+  async function command({command,id,tokens,out,reference,pipeline,warmup}) {
     if(command==='list') return status();
     if(command==='stop') return 'Stopping registration server';
     if(!/^[a-f0-9]{16}$/.test(id)) throw Error('Use the complete 16-character worker code');
@@ -171,7 +171,7 @@ export async function startServer(opts,{sendFiles=sendLayers,run=runSite,log=con
     if(!out||existsSync(out)) throw Error('Specify a new report path with --out');
     running=id;
     current.status='starting';
-    current.start({tokens,out,reference,...(pipeline===undefined?{}:{pipeline})});
+    current.start({tokens,out,reference,...(pipeline===undefined?{}:{pipeline}),...(warmup?{'warm-up':true}:{})});
     return 'Starting '+id+' with '+tokens+' input tokens';
   }
 

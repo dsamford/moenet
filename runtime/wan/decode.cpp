@@ -142,6 +142,36 @@ struct Engine {
             split->tail_ms+=ms(start);
         }
     }
+    // Vulkan compiles a pipeline when an operation first needs it. Run each
+    // batch shape of a request once, on every worker of the chain: a prefill
+    // tile, a 1-row draft with logits, 4 to 1 row verification, and a rollback.
+    // The next request starts at position zero, which clears all of this state.
+    void warm(int tile) {
+        require(head!=nullptr && tile>=8,"warm-up requires MTP");
+        const auto start=Clock::now();
+        const auto memory=llama_get_memory(ctx);
+        llama_set_embeddings_nextn(ctx,true,false);
+        llama_memory_clear(memory,true);
+        if(split) split->reset();
+        head->reset();
+        const llama_token token=1;
+        tokens xs(tile,token);
+        decode(xs,false,0);
+        head->commit(ctx,xs,0,tile);
+        int pos=tile;
+        for(int rows=4;rows;--rows) {
+            head->predict(token,pos,std::min(rows,3),false,nullptr,rows);
+            xs.assign(rows,token);
+            decode(xs,true,pos);
+            head->commit(ctx,xs,pos,1);
+            ++pos;
+            if(rows>1) {
+                require(llama_memory_seq_rm(memory,0,pos,-1),"warm-up rollback failed");
+                if(split) require(llama_memory_seq_rm(split->memory(),0,pos,-1),"warm-up head rollback failed");
+            }
+        }
+        std::fprintf(stderr,"MOENET_WARMUP %.0f ms\n",ms(start));
+    }
     llama_token best(int i,std::ostringstream *prefix=nullptr) {
         const float *scores=llama_get_logits_ith(ctx,i);
         require(scores!=nullptr,"target logits unavailable");
@@ -417,6 +447,7 @@ int main(int argc,char **argv) {
         if(depth>1) split=std::make_unique<Split>(model.get(),cp,depth);
         Engine engine{ctx.get(),vocab,llama_vocab_n_tokens(vocab),head.get()};
         engine.split=split.get();
+        if(std::getenv("MOENET_WARMUP")) engine.warm(int(llama_n_batch(ctx.get())));
         std::cout<<"{\"eog\":[";
         bool first=true;
         for(int i=0;i<engine.n_vocab;i++) if(llama_vocab_is_eog(vocab,i)){

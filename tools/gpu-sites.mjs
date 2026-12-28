@@ -180,7 +180,8 @@ export async function runSite(values,channel) {
   const tokens=Number(values.tokens);
   const windows=config.site==='windows';
   const pipeline=pipelineDepth(Number(values.pipeline??1));
-  if(values.pipeline!==undefined&&(!execute||!windows)) throw Error('Only Windows execution accepts --pipeline');
+  if((values.pipeline!==undefined||values['warm-up'])&&(!execute||!windows))
+    throw Error('Only Windows execution accepts --pipeline or --warm-up');
   if(((!execute||!windows)&&(out||reference))||(execute&&windows&&!out))
     throw Error('Only Windows execution requires --out and accepts --reference');
   if(describe) {
@@ -214,7 +215,7 @@ export async function runSite(values,channel) {
     if(process.exitCode===130) return;
     hub=await startCluster(owners,null,null,null,null,route);
     decoder=await openDecoder(join(config.dir,manifest.spine),2,hub,config.head,fixture.inputs,site.context,
-      {demand:true,longCheck:true,prefixCheck:tokens,strictDevice:config.windowsDevice,pipeline});
+      {demand:true,longCheck:true,prefixCheck:tokens,strictDevice:config.windowsDevice,pipeline,warmup:Boolean(values['warm-up'])});
     const row=await decoder.run('check',fixture.cap,mtp.width,profiles.loopback);
     const report=evidence(row,fixture,plan,owners,ref);
     await decoder.close();
@@ -237,6 +238,6 @@ export async function runSite(values,channel) {
 
 if(process.argv[1]&&pathToFileURL(process.argv[1]).href===import.meta.url) {
   const {values}=parseArgs({options:{config:{type:'string'},tokens:{type:'string'},out:{type:'string'},
-    reference:{type:'string'},describe:{type:'boolean'},check:{type:'boolean'},execute:{type:'boolean'},pipeline:{type:'string'}}});
+    reference:{type:'string'},describe:{type:'boolean'},check:{type:'boolean'},execute:{type:'boolean'},pipeline:{type:'string'},'warm-up':{type:'boolean'}}});
   await runSite(values);
 }
