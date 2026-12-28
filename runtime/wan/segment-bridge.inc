@@ -1,6 +1,8 @@
-// One Nano session per process, one synchronous batch in flight.
+// One Nano session per process. A worker or a whole coordinator graph has one
+// synchronous batch in flight. A split coordinator may have several, in order.
 #include "segment-context.hpp"
 #include "llama-ext.h"
+#include <deque>
 
 extern "C" __declspec(dllexport) size_t moenet_cache_bytes(const llama_context *ctx) {
     size_t bytes=0;
@@ -13,6 +15,10 @@ bool coordinator=false,chain=false;
 int position=0,batch_rows=0,segment_capacity=0;
 float *source_rows=nullptr,*result_rows=nullptr;
 int feeds=0,captures=0;
+// 0 is the complete coordinator graph with the blocking remote call. A split
+// coordinator runs blocks 0-2 (1) and 38-39 with the output head (2) in two
+// contexts, so later batches can enter the chain before a reply arrives.
+int phase=0;
 int span_end(int first) {
     switch(first) {
         // In a chain the first worker also owns the dense block between
@@ -36,14 +42,25 @@ void feed_streams(ggml_tensor *dst,int ith,int,void *) {
 }
 void capture_streams(ggml_tensor *dst,int ith,int,void *) {
     if(ith) return;
-    if(!result_rows||captures++||feeds!=1) fail("invalid segment exit");
+    if(!result_rows||captures++||feeds!=(phase==1?0:1)) fail("invalid segment exit");
     std::memcpy(result_rows,dst->src[0]->data,stream_bytes(dst->src[0]));
     static_cast<float *>(dst->data)[0]=0.f;
 }
+Link &coordinator_link() {
+    static Link link;
+    return link;
+}
+struct Sent {uint32_t header[4];};
+std::deque<Sent> sent;
+size_t window_bytes(int pos,int rows) {
+    if(!coordinator||!chain||!moenet_native::valid_window(pos,rows,segment_capacity)) fail("invalid split batch");
+    return size_t(36864)*rows;
+}
 void span_forward(ggml_tensor *dst,int ith,int,void *tag) {
     if(ith) return;
-    static Link link;
+    Link &link=coordinator_link();
     std::lock_guard<std::mutex> lock(link.mutex);
+    if(!sent.empty()) fail("blocking segment call during a pipelined batch");
     const auto first=uint32_t(reinterpret_cast<uintptr_t>(tag));
     const auto n=stream_bytes(dst);
     if(n!=stream_bytes(dst->src[0]) || span_end(first)<0 || (chain&&first!=3) || batch_rows<1)
@@ -81,6 +98,7 @@ bool moenet_is_transport(const ggml_tensor *node) {
 
 extern "C" __declspec(dllexport) void moenet_segments(int first) {
     segment_capacity=moenet_native::context_size();
+    phase=0;
     const auto enabled=[](const char *name) {
         const char *value=std::getenv(name);
         return value&&std::strcmp(value,"1")==0;
@@ -103,11 +121,48 @@ extern "C" __declspec(dllexport) void moenet_batch(int pos,int rows,float *input
 }
 extern "C" __declspec(dllexport) bool moenet_captured() {
     source_rows=result_rows=nullptr;
-    return feeds==1&&captures==1;
+    return feeds==(phase==1?0:1)&&captures==(phase==2?0:1);
+}
+// Select the graph that the next context build or decode uses. The selector is
+// process-global, so finish one context before switching to the other.
+extern "C" __declspec(dllexport) void moenet_phase(int next) {
+    if(!coordinator||!chain||next<0||next>2) fail("invalid coordinator phase");
+    phase=next;
+}
+// Submit one batch to the chain without waiting for its result. The frame is
+// identical to the one sent by the blocking graph.
+extern "C" __declspec(dllexport) void moenet_submit(int pos,int rows,const float *streams) {
+    const auto n=window_bytes(pos,rows);
+    Link &link=coordinator_link();
+    std::lock_guard<std::mutex> lock(link.mutex);
+    Sent s{{moenet_native::magic(pos),++link.seq,3,moenet_native::encode_window(pos,rows)}};
+    link.transfer(s.header,sizeof(s.header),true);
+    link.transfer(const_cast<float *>(streams),int(n),true);
+    sent.push_back(s);
+}
+// Replies must arrive in submission order. Any other header ends the process.
+extern "C" __declspec(dllexport) void moenet_collect(int pos,int rows,float *streams) {
+    const auto n=window_bytes(pos,rows);
+    Link &link=coordinator_link();
+    std::lock_guard<std::mutex> lock(link.mutex);
+    if(sent.empty()||sent.front().header[3]!=moenet_native::encode_window(pos,rows)) fail("unexpected segment reply");
+    uint32_t reply[4];
+    link.transfer(reply,sizeof(reply),false);
+    if(std::memcmp(sent.front().header,reply,sizeof(reply))) fail("unmatched segment reply");
+    link.transfer(streams,int(n),false);
+    for(size_t i=0;i<n/4;i++) if(!std::isfinite(streams[i])) fail("invalid segment result");
+    sent.pop_front();
 }
 bool moenet_worker() { return worker_first>0; }
 bool moenet_compact() { return (coordinator||moenet_worker()) && std::getenv("MOENET_COMPACT")!=nullptr; }
-bool moenet_outside(int layer) { return moenet_worker()&&(layer<worker_first||layer>worker_last); }
+bool moenet_head() { return phase==1; }
+bool moenet_tail() { return phase==2; }
+bool moenet_fed() { return moenet_worker()||moenet_tail(); }
+bool moenet_cut() { return moenet_worker()||moenet_head(); }
+bool moenet_outside(int layer) {
+    if(moenet_tail()) return layer<3;
+    return moenet_worker()&&(layer<worker_first||layer>worker_last);
+}
 int moenet_span_end(int layer) {
     if(!coordinator) return -1;
     // The loader and the graph skip the same interval. The coordinator

@@ -11,6 +11,7 @@ import {header,ledger,shape,profiles,segmentRowBytes} from './network.mjs';
 import {encodeResidual,decodeResidual} from './residual.mjs';
 import {gpuBin} from './gpu-bin.mjs';
 import {nativeEnvironment} from './gpu-env.mjs';
+import {lanes} from './lanes.mjs';
 const segmentBinary=join(gpuBin('win32'),'moenet-segment.exe');
 
 export const binary=fileURLToPath(new URL('../../.cache/wan-engine/moenet-bank.exe',import.meta.url));
@@ -155,6 +156,7 @@ export async function startCluster(owners,model,threads,connect=null,peerClock=n
     const hello=await limited(read(32),5000);
     if(claimed || !timingSafeEqual(hello,Buffer.from(key))) return;
     claimed=true;
+    if(route?.depth>1) return pipelined(socket,read);
     for (;;) {
       const raw=await read(16,true);
       if(!raw) return;
@@ -185,6 +187,33 @@ export async function startCluster(owners,model,threads,connect=null,peerClock=n
       await write(socket,reply);
     }
   }
+  // The decoder may submit up to route.depth batches before it reads a reply.
+  // Keep reading while earlier replies are pending, and return them in order.
+  async function pipelined(socket,read) {
+    const flow=lanes(),reply=flow.lane();
+    let active=0;
+    for(;;) {
+      const raw=await flow.guard(read(16,true));
+      if(!raw) {
+        if(active) throw Error('Decoder left with batches in flight');
+        return;
+      }
+      const info=header(raw,++seq);
+      if(!metrics) throw Error('Unexpected expert call outside the request');
+      if(startup) startupCalls++;
+      if(++active>route.depth) throw Error('Decoder exceeded the pipeline depth');
+      const request=Buffer.concat([raw,await flow.guard(read(info.upBytes-16))]);
+      const result=route.compute(request,info);
+      result.catch(flow.fail);
+      reply(async()=>{
+        const frame=await result;
+        validateReply(raw,frame,info.downBytes);
+        // The decoder may submit its next batch as soon as this arrives.
+        active--;
+        await write(socket,frame);
+      });
+    }
+  }
   const hub=createServer(socket=>{
     sockets.add(socket);
     if(!pipe) socket.setNoDelay(true);
@@ -213,6 +242,7 @@ export async function startCluster(owners,model,threads,connect=null,peerClock=n
     return {
       bridge:{...(pipe?{pipe}:{port:hub.address().port}),key,mask,...(segments?{segments:true}:{}),...(compact?{compact:true}:{}),
         ...(owners[0]?.chain?{chain:true}:{})},
+      ...(route?.depth?{depth:route.depth}:{}),
       get startupCalls(){return startupCalls;},
       begin(profile) {
         if(err) throw err;

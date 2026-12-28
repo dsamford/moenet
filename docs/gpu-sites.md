@@ -193,6 +193,23 @@ node tools/gpu-sites.mjs --execute --config site.local.json --tokens 16384 --ref
 
 Check that the expected adapters appear in `MOENET_GPU_DEVICE` messages and that each process reports `MOENET_GPU_GUARD` for its graphs. Preserve both sites' diagnostics privately. If a placement check fails, record the offending operator, shape and driver. Add a compatible device implementation or revise the graph before retrying. Never substitute a CPU worker to pass the trial.
 
+### Pipelined prompt processing
+
+Windows execution accepts `--pipeline N`, from 1 through 8, also on the registered `run` command. The default of 1 waits for each reply before sending the next batch. With 2 or more, the coordinator sends later prompt batches while earlier ones are on the link or being computed. Each batch keeps the same rows, positions and wire format, and every stage handles batches in order. Any gap, repeat, wrong position or lost peer ends the session, including all batches in flight. Generated tokens and draft verification still run one batch at a time.
+
+Only the Windows site must be upgraded, with both native targets rebuilt from a fresh source extraction. An alpha.3 Linux site serves the frames in order from its TCP stream. A newer Linux site also overlaps receiving, computing and replying. The gain is limited by the slowest stage, so compare depths 1, 2 and 4 on the actual machines.
+
+`MOENET_GPU_EXCHANGE` keeps its fields and their definitions at every depth. Without pipelining the intervals follow one another. With `--pipeline 2` or more they overlap between batches, so do not add them up:
+
+* `gapMs` runs from the end of the previous batch to the arrival of this one. It is negative when this batch arrived before the previous one finished.
+* `workerMs` runs from arrival to the local result, including any wait for earlier batches on the local GPU.
+* `writeMs` runs from the local result to the completed socket write, including any wait for earlier writes.
+* `replyMs` runs from the completed write to the complete reply, including the replies of earlier batches. `tailMs`, `maxGapMs` and `checkMs` cover only this batch's own reply.
+
+The line then has four more fields. `depth` is the configured limit. `inFlight` counts the batches in the route when this one arrived, including itself. `queueMs` is the part of `workerMs` spent waiting before the first local GPU started. `cycleMs` runs from the end of the previous batch to the end of this one. Its mean over the prompt is the real time per batch. After the prompt, `cycleMs` also includes drafting and other coordinator work.
+
+`MOENET_GPU_PIPELINE`, printed once after the prompt, sums the coordinator's own time in the first blocks, submitting, waiting for replies and the last blocks. `MOENET_GPU_TIMING=0` turns off these lines too.
+
 When the smaller stage is verified, progress through 32,768, 65,536, 131,072, 262,144 and 524,288. The frame format switches at position 65,536. Use 1,000,000 for the exact million prompt or 1,048,560 for the full window. Restart both sites and repeat preflight for every stage. Nothing advances automatically.
 
 ## Evidence and release gates

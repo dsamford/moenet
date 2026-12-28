@@ -21,9 +21,14 @@ extern "C" __declspec(dllimport) size_t moenet_cache_bytes(const llama_context *
 #include <vector>
 #include <stdexcept>
 #include <memory>
+#include <deque>
 
 extern "C" __declspec(dllimport) void moenet_segments(int);
 extern "C" __declspec(dllimport) void moenet_batch(int,int,float *,float *);
+extern "C" __declspec(dllimport) bool moenet_captured();
+extern "C" __declspec(dllimport) void moenet_phase(int);
+extern "C" __declspec(dllimport) void moenet_submit(int,int,const float *);
+extern "C" __declspec(dllimport) void moenet_collect(int,int,float *);
 
 namespace {
 using tokens=std::vector<llama_token>;
@@ -46,14 +51,80 @@ tokens propose(const tokens &history,int k) {
 
 #include "mtp.hpp"
 
+// Coordinator blocks before the chain, in their own context. Blocks after the
+// chain use the main context. Both advance through the same positions in order,
+// the head up to depth batches earlier. Depth 1 never constructs this.
+struct Split {
+    struct Pending {int pos,rows;};
+    std::unique_ptr<llama_context,decltype(&llama_free)> ctx{nullptr,llama_free};
+    int depth;
+    std::deque<Pending> pending;
+    std::vector<float> streams=std::vector<float>(64*3072*3);
+    // Prefill only. Where the coordinator's own time goes.
+    double head_ms=0,submit_ms=0,wait_ms=0,tail_ms=0;
+    int batches=0;
+
+    Split(llama_model *model,const llama_context_params &cp,int n):depth(n) {
+        moenet_phase(1);
+        ctx.reset(llama_init_from_model(model,cp));
+        require(ctx && llama_n_ctx(ctx.get())==cp.n_ctx && llama_n_rs_seq(ctx.get())==cp.n_rs_seq,
+                "cannot initialize split coordinator context");
+    }
+    llama_memory_t memory() const {return llama_get_memory(ctx.get());}
+    void reset() {
+        require(pending.empty(),"pipelined batches left from a previous request");
+        llama_memory_clear(memory(),true);
+        head_ms=submit_ms=wait_ms=tail_ms=0;
+        batches=0;
+    }
+    void submit(tokens &xs,int pos) {
+        require(int(pending.size())<depth,"pipeline depth exceeded");
+        const int rows=int(xs.size());
+        auto start=Clock::now();
+        require(llama_memory_seq_pos_max(memory(),0)==pos-1,"stale coordinator head state");
+        std::vector<int8_t> logits(xs.size(),0);
+        llama_batch batch{};
+        batch.n_tokens=rows;
+        batch.token=xs.data();
+        batch.logits=logits.data();
+        moenet_phase(1);
+        moenet_batch(pos,rows,nullptr,streams.data());
+        require(llama_decode(ctx.get(),batch)==0,"target head decode failed");
+        llama_synchronize(ctx.get());
+        require(moenet_captured() && llama_memory_seq_pos_max(memory(),0)==pos+rows-1,"target head incomplete");
+        head_ms+=ms(start);
+        start=Clock::now();
+        moenet_submit(pos,rows,streams.data());
+        submit_ms+=ms(start);
+        pending.push_back({pos,rows});
+    }
+    // Leaves the tail phase selected for the caller's decode.
+    void collect(int pos,int rows) {
+        require(!pending.empty() && pending.front().pos==pos && pending.front().rows==rows,"pipeline order lost");
+        const auto start=Clock::now();
+        moenet_collect(pos,rows,streams.data());
+        pending.pop_front();
+        wait_ms+=ms(start);
+        moenet_phase(2);
+        moenet_batch(pos,rows,streams.data(),nullptr);
+        ++batches;
+    }
+};
+
 struct Engine {
     llama_context *ctx;
     const llama_vocab *vocab;
     int n_vocab;
     Mtp *head;
     std::ostringstream hashes;
+    Split *split=nullptr;
     bool audit=false;
     void decode(tokens &xs,bool all,int position) {
+        if(split) split->submit(xs,position);
+        finish(xs,all,position);
+    }
+    // With a split coordinator this takes the oldest submitted batch.
+    void finish(tokens &xs,bool all,int position) {
         require(!xs.empty() && xs.size()<=64,"invalid target batch");
         std::vector<int8_t> logits(xs.size(),all?1:0);
         logits.back()=1;
@@ -61,9 +132,15 @@ struct Engine {
         batch.n_tokens=int(xs.size());
         batch.token=xs.data();
         batch.logits=logits.data();
-        if(std::getenv("MOENET_SEGMENTS")) moenet_batch(position,batch.n_tokens,nullptr,nullptr);
+        if(split) split->collect(position,batch.n_tokens);
+        else if(std::getenv("MOENET_SEGMENTS")) moenet_batch(position,batch.n_tokens,nullptr,nullptr);
+        const auto start=Clock::now();
         require(llama_decode(ctx,batch)==0,"target decode failed");
         llama_synchronize(ctx);
+        if(split) {
+            require(moenet_captured(),"target tail incomplete");
+            split->tail_ms+=ms(start);
+        }
     }
     llama_token best(int i,std::ostringstream *prefix=nullptr) {
         const float *scores=llama_get_logits_ith(ctx,i);
@@ -117,11 +194,23 @@ struct Engine {
         std::ostringstream prefixes;
         llama_memory_t memory=llama_get_memory(ctx);
         llama_memory_clear(memory,true);
+        if(split) split->reset();
         const auto start=Clock::now();
         const int tile=std::getenv("MOENET_STRICT_GPU")?moenet_native::gpu_rows:64;
+        // The first batches enter the chain ahead of their predecessors' replies.
+        // The tail, prediction head and checkpoints still run strictly in order.
+        int submitted=0;
+        const auto tokens_at=[&](int i){return tokens(history.begin()+i,history.begin()+std::min(i+tile,n));};
         for(int i=0;i<n;i+=tile) {
-            tokens p(history.begin()+i,history.begin()+std::min(i+tile,n));
-            decode(p,false,i);
+            tokens p=tokens_at(i);
+            if(split) {
+                while(submitted<n && int(split->pending.size())<split->depth) {
+                    tokens q=tokens_at(submitted);
+                    split->submit(q,submitted);
+                    submitted+=int(q.size());
+                }
+                finish(p,false,i);
+            } else decode(p,false,i);
             if(learned) head->commit(ctx,p,i,int(p.size()));
             const int completed=i+int(p.size());
             // The final row of each prefill batch already has logits. Audit
@@ -137,12 +226,15 @@ struct Engine {
             if(std::getenv("MOENET_LONG_CHECK") && (completed%512==0 || completed==n))
                 std::fprintf(stderr,"MOENET_PREFILL %d/%d\n",completed,n);
         }
+        if(split) require(split->pending.empty() && submitted==n,"incomplete pipelined prefill");
         tokens out;
         auto emit=[&](llama_token t){out.push_back(t);history.push_back(t);};
         emit(best(-1));
         const double first=ms(start);
         const bool timing=stage && head && std::getenv("MOENET_GPU_TIMING");
         if(timing) std::fprintf(stderr,"MOENET_GPU_PREFILL_MS %.3f MTP_SYNC_MS %.3f\n",first,head->sync_ms);
+        if(timing && split) std::fprintf(stderr,"MOENET_GPU_PIPELINE DEPTH %d BATCHES %d HEAD_MS %.3f SUBMIT_MS %.3f WAIT_MS %.3f TAIL_MS %.3f\n",
+            split->depth,split->batches,split->head_ms,split->submit_ms,split->wait_ms,split->tail_ms);
         auto done=[&](){return int(out.size())>=cap || llama_vocab_is_eog(vocab,out.back());};
         std::ostringstream steps;
         size_t maxCheckpoint=0;
@@ -199,6 +291,8 @@ struct Engine {
                     // this target batch. No second sweep of the remote banks.
                     require(llama_memory_seq_rm(memory,0,pos+committed,-1) &&
                         llama_memory_seq_pos_max(memory,0)==pos+committed-1,"target rollback failed");
+                    if(split) require(split->pending.empty() && llama_memory_seq_rm(split->memory(),0,pos+committed,-1) &&
+                        llama_memory_seq_pos_max(split->memory(),0)==pos+committed-1,"coordinator head rollback failed");
                 }
             } else if(!done() && committed<int(xs.size())){
                 // Nano has recurrent layers. Retain no state from the rejected
@@ -305,13 +399,24 @@ int main(int argc,char **argv) {
             // computation path instead of switching fused CPU kernels.
             cp.flash_attn_type=LLAMA_FLASH_ATTN_TYPE_DISABLED;
         }
+        int depth=1;
+        if(const char *value=std::getenv("MOENET_PIPELINE")) {
+            require(value[0]>='1' && value[0]<='8' && !value[1],"MOENET_PIPELINE must be 1 to 8");
+            depth=value[0]-'0';
+        }
+        require(depth==1 || (argc==4 && std::getenv("MOENET_SEGMENTS") && std::getenv("MOENET_CHAIN")),
+                "pipelining requires the MTP chain");
+        if(depth>1) moenet_phase(2);
         std::unique_ptr<llama_context,decltype(&llama_free)> ctx(llama_init_from_model(model.get(),cp),llama_free);
         require(ctx!=nullptr,"cannot initialize context");
         require(llama_n_ctx(ctx.get())==cp.n_ctx,"unexpected decoder context capacity");
         auto vocab=llama_model_get_vocab(model.get());
         std::unique_ptr<Mtp> head;
         if(argc==4) head=std::make_unique<Mtp>(argv[3],ctx.get(),mp,cp);
+        std::unique_ptr<Split> split;
+        if(depth>1) split=std::make_unique<Split>(model.get(),cp,depth);
         Engine engine{ctx.get(),vocab,llama_vocab_n_tokens(vocab),head.get()};
+        engine.split=split.get();
         std::cout<<"{\"eog\":[";
         bool first=true;
         for(int i=0;i<engine.n_vocab;i++) if(llama_vocab_is_eog(vocab,i)){
@@ -325,6 +430,7 @@ int main(int argc,char **argv) {
                  <<",\"headBytes\":"<<(head?llama_model_size(head->model.get()):0)
                  <<",\"rollbackWindow\":"<<llama_n_rs_seq(ctx.get())
                  <<",\"gpuGuard\":"<<(strict?1:0)
+                 <<",\"pipeline\":"<<depth
                  <<",\"reference\":"<<(head && !strict?"true":"false")<<"}"<<std::endl;
         std::string line;
         while(std::getline(std::cin,line)){
@@ -345,6 +451,7 @@ int main(int argc,char **argv) {
             require(prompt.size()>1,"missing prompt");
             engine.run(k,cap,prompt.substr(1),oracle,cost);
         }
+        split.reset();
         head.reset();
         ctx.reset();
         model.reset();

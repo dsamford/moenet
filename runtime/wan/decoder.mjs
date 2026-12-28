@@ -10,6 +10,7 @@ import {createHash} from 'node:crypto';
 import {once} from 'node:events';
 import {extend,validateCost} from './net-cost.mjs';
 import {replayPrice,responsiveExtend} from './online-cost.mjs';
+import {pipelineDepth} from './lanes.mjs';
 
 export const prompts={
   copy:'Copy the following record exactly. Record: north south east west frost mist rain sleet sun moon stars silver gold bronze red green blue black white. Copy: north south east',
@@ -144,9 +145,11 @@ export function validateRecovery(ref,row) {
     throw Error('Forced recovery did not reproduce local greedy decisions');
 }
 
-export async function openDecoder(file,threads,cluster,head,inputs=prompts,context=4096,{demand=false,longCheck=false,prefixCheck,strictDevice}={}) {
+export async function openDecoder(file,threads,cluster,head,inputs=prompts,context=4096,{demand=false,longCheck=false,prefixCheck,strictDevice,pipeline=1}={}) {
   contextSize(context);
   const strict=strictDevice!==undefined;
+  if(pipelineDepth(pipeline)>1&&(!head||!cluster?.bridge.chain||cluster.depth!==pipeline))
+    throw Error('Pipelining needs MTP and a chain route of the same depth');
   if(strict) {
     const bridge=cluster?.bridge;
     if(!head||!bridge?.chain||!/^Vulkan(0|[1-9]\d*)$/.test(strictDevice))
@@ -181,6 +184,7 @@ export async function openDecoder(file,threads,cluster,head,inputs=prompts,conte
   if(longCheck) env.MOENET_LONG_CHECK='1';
   if(prefixCheck!==undefined) env.MOENET_PREFIX_CHECK=String(prefixCheck);
   env.MOENET_CONTEXT=String(context);
+  if(pipeline>1) env.MOENET_PIPELINE=String(pipeline);
   const child=spawn(exe,[file,String(threads),...(head?[head]:[])],{env,stdio:'pipe',windowsHide:true});
   let diag='',busy=false;
   const closed=new Promise(res=>child.once('close',res));
@@ -220,6 +224,7 @@ export async function openDecoder(file,threads,cluster,head,inputs=prompts,conte
   try {
     const ready=await read();
     if(ready.context!==context) throw Error('Rebuild the decoder for the requested context');
+    if((ready.pipeline??1)!==pipeline) throw Error('Rebuild the native decoder for pipelined prefill');
     if(strictDevice&&(ready.gpuGuard!==1||ready.cpuProfile!=='automatic'||ready.reference!==false))
       throw Error('Strict GPU decoder required. Rebuild the native engine.');
     if(head&&!strictDevice&&ready.cpuProfile!==cpuProfile) throw Error('Rebuild decoder for matched CPU arithmetic');
