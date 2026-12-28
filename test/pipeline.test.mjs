@@ -94,7 +94,7 @@ async function scripted(t,{manifest,windows,linux},serve) {
   })();
   done.catch(()=>{});
   t.after(()=>listener.close());
-  return done;
+  return {done};
 }
 const answer=b=>{
   const out=Buffer.from(b);
@@ -227,7 +227,7 @@ test('one frame beyond the depth fails the session',async t=>{
 test('depth 1 sends nothing until the previous reply arrives',async t=>{
   const lab=await deployment(t);
   const early=[];
-  const done=scripted(t,lab,async({socket,next})=>{
+  const {done}=await scripted(t,lab,async({socket,next})=>{
     const first=await next();
     socket.once('data',()=>early.push('data'));
     const waiting=next();
@@ -237,7 +237,6 @@ test('depth 1 sends nothing until the previous reply arrives',async t=>{
     await send(socket,answer(await waiting));
   });
   await delay(0);
-  while(!lab.windows.endpoint.port||lab.windows.endpoint.port===18442) await delay(1);
   const route=await connectGpuSite(lab.manifest,lab.windows,lab.dir,stage({}));
   t.after(()=>route.close());
   assert.equal(route.depth,1);
@@ -250,6 +249,9 @@ test('depth 1 sends nothing until the previous reply arrives',async t=>{
 // Each fault hits the oldest of four frames in flight. All four must reject,
 // the local GPU must be released, and later frames must not be accepted.
 const faults={
+  'an echoed remote block header':async({socket,next})=>{
+    await send(socket,await next());
+  },
   'swapped replies':async({socket,next})=>{
     const a=await next(),b=await next();
     await send(socket,answer(b));
@@ -278,13 +280,13 @@ const faults={
 for(const [name,serve] of Object.entries(faults)) {
   test('fails closed on '+name,async t=>{
     const lab=await deployment(t),local={};
-    scripted(t,lab,serve);
-    while(lab.windows.endpoint.port===18442) await delay(1);
+    await scripted(t,lab,serve);
     const route=await connectGpuSite(lab.manifest,lab.windows,lab.dir,stage(local),undefined,4);
     t.after(()=>route.close());
     route.begin(profiles.loopback);
     const results=await settle([1,2,3,4].map(i=>route.compute(frame(i))));
     assert.ok(results.every(r=>r.status==='rejected'),JSON.stringify(results.map(r=>r.status)));
+    if(name==='an echoed remote block header') assert.match(results[0].reason.message,/Wrong expert reply or sequence/);
     assert.equal(local.closed,true);
     await assert.rejects(route.compute(frame(5)));
   });
@@ -292,12 +294,11 @@ for(const [name,serve] of Object.entries(faults)) {
 
 test('a duplicate reply is delivered once and then ends the session',async t=>{
   const lab=await deployment(t);
-  scripted(t,lab,async({socket,next})=>{
+  await scripted(t,lab,async({socket,next})=>{
     const a=answer(await next());
     await send(socket,a);
     await send(socket,a);
   });
-  while(lab.windows.endpoint.port===18442) await delay(1);
   const route=await connectGpuSite(lab.manifest,lab.windows,lab.dir,stage({}),undefined,4);
   t.after(()=>route.close());
   route.begin(profiles.loopback);
