@@ -29,7 +29,7 @@ PINNED = {
     DEPS / f"{NODE}-linux-x64.tar.xz": "d60acfe00a2932254bb0ad20e01b0d74397a0875595de719654b214f4b03f307",
     DEPS / OPENSSL: "1359ca71bb15cabd8104a0421eaf88af72e3fbaec56c8789fcb28678908e9a12",
     CACHE / "llama/ggml-vulkan.dll": "ddc60c5606c6018e32703955d93fe917952d634b434ca2e53d364125042e34a3",
-    CACHE / "linux-bundle/moenet-segment": "29de09422328d6d54d2a31ab98ad4d880efa0449233973b890bcc0da83a1b139",
+    CACHE / "linux-bundle/moenet-segment": "ee3bfff9338e2b9e0ebd5ed4427c0ce61f79fc3ea9ae9fefb93dc9751efc114d",
     CACHE / "linux-bundle/moenet-vulkan-info": "197d05d3343850c2fe78b95219b0045267276bda01169138db8dbd90ee499359",
     LLAMA / "LICENSE": "94f29bbed6a22c35b992c5c6ebf0e7c92f13b836b90f36f461c9cf2f0f1d010d",
     LLAMA / "licenses/LICENSE-jsonhpp": "c0d068392ea65358b798b8c165103560f06e9e3b38c4ab4e2d8810a7b931af86",
@@ -47,7 +47,8 @@ REQUIRED = {
     "tools/paired-long.json", "tools/residential.json", "results/native-stage-16384.json",
     "tools/gpu-plan.mjs", "tools/gpu-sites.mjs", "tools/gpu-setup.mjs",
     "tools/gpu-cli.mjs", "tools/gpu-registration.mjs", "runtime/wan/gpu-transfer.mjs",
-    "runtime/wan/gpu-site.mjs", "runtime/wan/gpu-bin.mjs", "runtime/wan/gpu-env.mjs", "runtime/wan/split.mjs",
+    "runtime/wan/gpu-site.mjs", "runtime/wan/gpu-bin.mjs", "runtime/wan/gpu-env.mjs",
+    "runtime/wan/lanes.mjs", "runtime/wan/split.mjs",
     "examples/gpu-windows.json", "examples/gpu-linux.json",
     "examples/gpu-windows-2gpu.json", "examples/gpu-linux-2gpu.json",
 }
@@ -90,6 +91,10 @@ def windows(files):
         offset = int.from_bytes(data[60:64], "little")
         if not data.startswith(b"MZ") or data[offset:offset + 6] != b"PE\0\0\x64\x86":
             raise SystemExit(f"Expected x64 PE file: {name}")
+        if name == "moenet-decode.exe" and not all(s in data for s in (b"MOENET_WARMUP", b"MOENET_PIPELINE", b"warmup")):
+            raise SystemExit("Rebuild the Windows decoder with pipeline and warm-up support")
+        if name == "llama.dll" and not all(s in data for s in (b"moenet_submit", b"moenet_collect", b"moenet_phase")):
+            raise SystemExit("Rebuild the Windows library with the pipeline bridge")
         files["bin/" + name] = data
     files["bin/ggml-vulkan.dll"] = (CACHE / "llama/ggml-vulkan.dll").read_bytes()
     with zipfile.ZipFile(DEPS / f"{NODE}-win-x64.zip") as z:

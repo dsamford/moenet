@@ -94,7 +94,7 @@ test('the pinned graph edits are fully reversible, including omitted worker embe
   ].join('\n');
   const patched=segmentGraph(source);
   assert.match(patched,/moenet_remote_span\(ctx0, il, streams\)/);
-  assert.match(patched,/moenet_worker\(\) \? nullptr : build_inp_embd/);
+  assert.match(patched,/moenet_fed\(\) \? nullptr : build_inp_embd/);
   assert.equal(segmentGraph(patched,true),source);
   assert.throws(()=>segmentGraph('unsupported graph'),/anchor/);
 });

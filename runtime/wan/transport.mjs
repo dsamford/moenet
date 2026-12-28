@@ -11,6 +11,7 @@ import {header,ledger,shape,profiles,segmentRowBytes} from './network.mjs';
 import {encodeResidual,decodeResidual} from './residual.mjs';
 import {gpuBin} from './gpu-bin.mjs';
 import {nativeEnvironment} from './gpu-env.mjs';
+import {lanes} from './lanes.mjs';
 const segmentBinary=join(gpuBin('win32'),'moenet-segment.exe');
 
 export const binary=fileURLToPath(new URL('../../.cache/wan-engine/moenet-bank.exe',import.meta.url));
@@ -60,7 +61,7 @@ async function limited(promise,ms) {
   } finally {clearTimeout(timeout);}
 }
 
-export function launch({index,device,blocks,segment=false,compact=false,chain=false,context,strictGpu=false},model,threads,{interop=false,demand=false,trace=false,longCheck=false,secondModel}={}) {
+export function launch({index,device,blocks,segment=false,compact=false,chain=false,context,strictGpu=false},model,threads,{interop=false,demand=false,trace=false,longCheck=false,secondModel,lab=false}={}) {
   if((segment&&blocks.length===14)||secondModel!==undefined) {
     if(!strictGpu||!chain||!compact||!segment||blocks.length!==14||
        typeof secondModel!=='string'||!secondModel||secondModel===model)
@@ -77,6 +78,7 @@ export function launch({index,device,blocks,segment=false,compact=false,chain=fa
   if(compact) env.MOENET_COMPACT='1';
   if(chain) env.MOENET_CHAIN='1';
   env.MOENET_CONTEXT=String(contextSize(context));
+  if(lab&&(!segment||interop||process.platform!=='linux')) throw Error('Pipeline lab requires a native Linux segment');
   let exe=segment?segmentBinary:binary;
   if(segment&&process.platform==='linux') {
     if(interop) {
@@ -85,7 +87,8 @@ export function launch({index,device,blocks,segment=false,compact=false,chain=fa
       env.WSLENV=[env.WSLENV,'MOENET_CONTEXT','MOENET_COMPACT','MOENET_CHAIN','OMP_WAIT_POLICY','KMP_BLOCKTIME']
         .filter(Boolean).join(':');
     } else {
-      const bin=device==='CPU'?join(homedir(),'.cache','moenet-phase0','build','bin'):gpuBin();
+      const bin=lab?join(homedir(),'.cache',device==='CPU'?'moenet-pipeline-lab':'moenet-pipeline-lab-vulkan','build','bin'):
+        device==='CPU'?join(homedir(),'.cache','moenet-phase0','build','bin'):gpuBin();
       exe=join(bin,'moenet-segment');
     }
   }
@@ -155,6 +158,7 @@ export async function startCluster(owners,model,threads,connect=null,peerClock=n
     const hello=await limited(read(32),5000);
     if(claimed || !timingSafeEqual(hello,Buffer.from(key))) return;
     claimed=true;
+    if(route?.depth>1) return pipelined(socket,read);
     for (;;) {
       const raw=await read(16,true);
       if(!raw) return;
@@ -185,6 +189,33 @@ export async function startCluster(owners,model,threads,connect=null,peerClock=n
       await write(socket,reply);
     }
   }
+  // The decoder may submit up to route.depth batches before it reads a reply.
+  // Keep reading while earlier replies are pending, and return them in order.
+  async function pipelined(socket,read) {
+    const flow=lanes(),reply=flow.lane();
+    let active=0;
+    for(;;) {
+      const raw=await flow.guard(read(16,true));
+      if(!raw) {
+        if(active) throw Error('Decoder left with batches in flight');
+        return;
+      }
+      const info=header(raw,++seq);
+      if(!metrics) throw Error('Unexpected expert call outside the request');
+      if(startup) startupCalls++;
+      if(++active>route.depth) throw Error('Decoder exceeded the pipeline depth');
+      const request=Buffer.concat([raw,await flow.guard(read(info.upBytes-16))]);
+      const result=route.compute(request,info);
+      result.catch(flow.fail);
+      reply(async()=>{
+        const frame=await result;
+        validateReply(raw,frame,info.downBytes);
+        // The decoder may submit its next batch as soon as this arrives.
+        active--;
+        await write(socket,frame);
+      });
+    }
+  }
   const hub=createServer(socket=>{
     sockets.add(socket);
     if(!pipe) socket.setNoDelay(true);
@@ -213,6 +244,7 @@ export async function startCluster(owners,model,threads,connect=null,peerClock=n
     return {
       bridge:{...(pipe?{pipe}:{port:hub.address().port}),key,mask,...(segments?{segments:true}:{}),...(compact?{compact:true}:{}),
         ...(owners[0]?.chain?{chain:true}:{})},
+      ...(route?.depth?{depth:route.depth}:{}),
       get startupCalls(){return startupCalls;},
       begin(profile) {
         if(err) throw err;

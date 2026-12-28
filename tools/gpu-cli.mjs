@@ -17,7 +17,7 @@ const help=[
   '              [--model-dir DIR] [--sync-only | --allow-inference]',
   '  --worker [--sync-only | --allow-inference]  Reconnect with existing credentials',
   '  watch | list | approve CODE | deny CODE | revoke CODE | stop',
-  '  run CODE --tokens 16384 --out FILE [--reference FILE]',
+  '  run CODE --tokens 16384 --out FILE [--reference FILE] [--pipeline 1-8] [--warm-up]',
   '  inventory | verify | setup --help',
   '  describe | check | execute  --config FILE --tokens N [--reference FILE --out FILE]',
   '  Registration defaults to TCP '+defaultPort+' and state directory '+defaultState+'.',
@@ -55,13 +55,13 @@ async function main([command,...args]) {
     '--server':['bind','port','model-dir','head','windows-device','state'],
     '--join':['port','hostname','pin','linux-devices','model-dir','state','sync-only','allow-inference'],
     '--worker':['state','sync-only','allow-inference'],
-    run:['tokens','out','reference','state'],watch:['state'],list:['state'],stop:['state'],
+    run:['tokens','out','reference','pipeline','warm-up','state'],watch:['state'],list:['state'],stop:['state'],
     approve:['state'],deny:['state'],revoke:['state'],
-    check:['config','tokens'],describe:['config','tokens'],execute:['config','tokens','out','reference']
+    check:['config','tokens'],describe:['config','tokens'],execute:['config','tokens','out','reference','pipeline','warm-up']
   };
   if(!Object.hasOwn(commands,command)) throw Error('Unknown command. Run --help');
   const positional=['--join','approve','deny','revoke','run'].includes(command);
-  const options=Object.fromEntries(commands[command].map(k=>[k,{type:['sync-only','allow-inference'].includes(k)?'boolean':'string'}]));
+  const options=Object.fromEntries(commands[command].map(k=>[k,{type:['sync-only','allow-inference','warm-up'].includes(k)?'boolean':'string'}]));
   const {values:v,positionals}=parseArgs({args,options,allowPositionals:positional});
   if(positionals.length!==Number(positional)) throw Error('Expected a single '+(command==='--join'?'hostname':'worker code'));
   if(command==='--server') {
@@ -83,7 +83,7 @@ async function main([command,...args]) {
     }
   }
   const id=positionals[0]?.toLowerCase();
-  const result=await control(state,{command,id,tokens:v.tokens&&Number(v.tokens),
+  const result=await control(state,{command,id,tokens:v.tokens&&Number(v.tokens),pipeline:v.pipeline,warmup:v['warm-up'],
     out:v.out&&resolve(v.out),reference:v.reference&&resolve(v.reference)});
   console.log(typeof result==='string'?result:JSON.stringify(result,null,2));
 }

@@ -8,6 +8,7 @@ import {gpuHello,verifyGpuHello,helloBytes,validateGroups} from './chain-protoco
 import {listenChain,dialChain} from './chain-tls.mjs';
 import {digest,validateLayout} from './layout.mjs';
 import {header,finishLedger} from './network.mjs';
+import {lanes,maxPipeline,pipelineDepth} from './lanes.mjs';
 import {limit,send} from './peer.mjs';
 import {pinned} from './suite.mjs';
 import {launch,reader,validateReply} from './transport.mjs';
@@ -43,12 +44,23 @@ async function localWorkers(manifest,site,dir,windows,open) {
         await worker.ready();
       }
     },
-    async compute(frame) {
-      for(const [i,worker] of workers.entries()) {
-        frame.writeUInt32LE(local[i].blocks[0],8);
-        frame=await worker.compute(frame,frame.length);
-      }
-      return frame;
+    // One queue per GPU, so a second local GPU can serve the previous frame
+    // while the first computes the next one. Order is the same on each.
+    pipeline(flow) {
+      const queues=workers.map(()=>flow.lane());
+      return (frame,onStart)=>{
+        let result=Promise.resolve(frame);
+        for(const [i,worker] of workers.entries()) {
+          const input=result;
+          result=queues[i](async()=>{
+            const request=await input;
+            if(i===0) onStart?.();
+            request.writeUInt32LE(local[i].blocks[0],8);
+            return worker.compute(request,request.length);
+          });
+        }
+        return result;
+      };
     },
     close() {
       return closing??=Promise.allSettled(workers.map(w=>w.close()));
@@ -84,14 +96,27 @@ export async function startGpuListener(manifest,site,dir,open=launch,channel) {
       verifyGpuHello(hello,manifest,owners);
       await limit(pool.start(),timeout);
       await limit(send(socket,hello),timeout);
+      // Receive, compute and reply overlap, each strictly in frame order. The
+      // coordinator chooses how many frames are in flight. Reading stops at
+      // maxPipeline, which leaves any excess to TCP flow control.
+      const flow=lanes(),compute=pool.pipeline(flow),reply=flow.lane();
+      const pending=[];
+      const next=job=>limit(flow.guard(job),timeout);
       for(let seq=1;;seq++) {
-        const raw=await limit(read(16,true),timeout);
-        if(!raw) return;
+        const header=read(16,true);
+        // The idle deadline starts once every earlier reply has been sent.
+        await flow.guard(Promise.race([header,Promise.all(pending)]));
+        const raw=await next(header);
+        if(!raw) return await next(Promise.all(pending));
         const info=inspect(raw,seq,owners[1]);
-        const frame=Buffer.concat([raw,await limit(read(info.upBytes-16),timeout)]);
-        const result=await limit(pool.compute(frame),timeout);
-        result.writeUInt32LE(owners[0].blocks[0],8);
-        await limit(send(socket,result),timeout);
+        const frame=Buffer.concat([raw,await next(read(info.upBytes-16))]);
+        const result=compute(frame);
+        pending.push(reply(async()=>{
+          const response=await limit(result,timeout);
+          response.writeUInt32LE(owners[0].blocks[0],8);
+          await limit(send(socket,response),timeout);
+        }));
+        if(pending.length===maxPipeline) await next(pending.shift());
       }
     } finally {await close();}
   }
@@ -125,13 +150,19 @@ function record(owners,profile) {
   };
 }
 
-export async function connectGpuSite(manifest,site,dir,open=launch,channel) {
+// With depth 1 each frame finishes before the next is admitted. A larger depth
+// overlaps the local GPU, both directions of the link and the remote site. The
+// wire format and frame order are the same, so the peer needs no agreement.
+export async function connectGpuSite(manifest,site,dir,open=launch,channel,depth=1) {
+  pipelineDepth(depth);
   const pool=await localWorkers(manifest,site,dir,true,open);
   const {endpoint,owners}=site;
   const timeout=endpoint.timeoutMs;
   const hello=gpuHello(manifest,owners);
-  let socket,read,recorder,busy=false,seq=0;
+  let socket,read,recorder,active=0,seq=0;
+  const flow=lanes();
   async function close() {
+    flow.fail(Error('GPU site connection closed'));
     socket?.destroy();
     await pool.close();
   }
@@ -142,6 +173,7 @@ export async function connectGpuSite(manifest,site,dir,open=launch,channel) {
     const [ack]=await limit(Promise.all([read(helloBytes),pool.start()]),timeout);
     if(!ack.equals(hello)) throw Error('Wrong GPU deployment or session');
   } catch(e) {await close();throw e;}
+  const local=pool.pipeline(flow),uplink=flow.lane(),downlink=flow.lane();
 
   // Local application timestamps. A TLS write callback does not mean the
   // peer received a packet, and a chunk can contain multiple TLS records.
@@ -149,52 +181,72 @@ export async function connectGpuSite(manifest,site,dir,open=launch,channel) {
   let previous;
   async function exchange(frame) {
     const started=timing?performance.now():0;
-    const raw=frame.subarray(0,16);
+    const raw=Buffer.from(frame.subarray(0,16));
     const info=inspect(raw,++seq,owners[0]);
     if(frame.length!==info.upBytes) throw Error('Wrong GPU frame length');
-    // Keep the decoder's original header for response verification.
-    const request=await pool.compute(Buffer.from(frame));
-    request.writeUInt32LE(owners[1].blocks[0],8);
-    const dispatched=timing?performance.now():0;
-    await send(socket,request);
-    const flushed=timing?performance.now():0;
-    let first,last,maxGap=0;
-    const reply=await read(info.downBytes,false,timing?()=>{
-      const now=performance.now();
-      first??=now;
-      if(last!==undefined) maxGap=Math.max(maxGap,now-last);
-      last=now;
-    }:undefined);
-    const received=timing?performance.now():0;
-    validateReply(raw,reply,info.downBytes);
-    recorder.reply(info);
-    if(timing) {
-      const end=performance.now();
-      const ms=n=>Number(n.toFixed(3));
-      console.error('MOENET_GPU_EXCHANGE',JSON.stringify({
-        seq,pos:info.position,rows:info.rows,bytes:request.length,replyBytes:reply.length,
-        gapMs:previous===undefined?null:ms(started-previous),workerMs:ms(dispatched-started),
-        writeMs:ms(flushed-dispatched),replyMs:ms(received-flushed),
-        tailMs:first===undefined?null:ms(received-first),maxGapMs:ms(maxGap),checkMs:ms(end-received)
-      }));
-      previous=end;
-    }
-    return reply;
+    const number=seq,inFlight=active;
+    // Enter every stage now, before the first await, so that all of them see
+    // the frames in the same order. Keep the decoder's header for the reply.
+    let begun=started,dispatched=0,flushed=0;
+    const computed=local(Buffer.from(frame),timing?()=>{begun=performance.now();}:undefined);
+    if(timing) computed.then(()=>{dispatched=performance.now();},()=>{});
+    const sent=uplink(async()=>{
+      const request=await computed;
+      request.writeUInt32LE(owners[1].blocks[0],8);
+      await send(socket,request);
+      if(timing) flushed=performance.now();
+      return request.length;
+    });
+    return downlink(async()=>{
+      // A reply can overtake the local write callback, never the request.
+      const bytes=await sent;
+      let first,last,maxGap=0;
+      const reply=await read(info.downBytes,false,timing?()=>{
+        const now=performance.now();
+        first??=now;
+        if(last!==undefined) maxGap=Math.max(maxGap,now-last);
+        last=now;
+      }:undefined);
+      const received=timing?performance.now():0;
+      validateReply(raw,reply,info.downBytes);
+      recorder.reply(info);
+      if(timing) {
+        const end=performance.now();
+        const ms=n=>Number(n.toFixed(3));
+        // Each interval has one definition at every depth. Batches in flight
+        // overlap, so only cycleMs adds up to the elapsed time.
+        console.error('MOENET_GPU_EXCHANGE',JSON.stringify({
+          seq:number,pos:info.position,rows:info.rows,bytes,replyBytes:reply.length,
+          gapMs:previous===undefined?null:ms(started-previous),workerMs:ms(dispatched-started),
+          writeMs:ms(flushed-dispatched),replyMs:ms(received-flushed),
+          tailMs:first===undefined?null:ms(received-first),maxGapMs:ms(maxGap),checkMs:ms(end-received),
+          ...(depth>1?{depth,inFlight,queueMs:ms(begun-started),
+            cycleMs:previous===undefined?null:ms(end-previous)}:{})
+        }));
+        previous=end;
+      }
+      return reply;
+    });
   }
   return {
     localPipe:true,
+    depth,
     begin(profile) {
-      if(busy) throw Error('GPU request still active');
+      if(active) throw Error('GPU request still active');
       previous=undefined;
       recorder=record(owners,profile);
       return recorder;
     },
     async compute(frame) {
-      if(!recorder||busy) throw Error('Unexpected concurrent GPU frame');
-      busy=true;
+      if(!recorder||active>=depth) throw Error('Unexpected concurrent GPU frame');
+      active++;
       try {return await limit(exchange(frame),timeout);}
-      catch(e) {await close();throw e;}
-      finally {busy=false;}
+      catch(e) {
+        const error=flow.fail(e);
+        await close();
+        throw error;
+      }
+      finally {active--;}
     },
     close
   };

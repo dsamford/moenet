@@ -10,6 +10,7 @@ import {createHash} from 'node:crypto';
 import {once} from 'node:events';
 import {extend,validateCost} from './net-cost.mjs';
 import {replayPrice,responsiveExtend} from './online-cost.mjs';
+import {pipelineDepth} from './lanes.mjs';
 
 export const prompts={
   copy:'Copy the following record exactly. Record: north south east west frost mist rain sleet sun moon stars silver gold bronze red green blue black white. Copy: north south east',
@@ -144,9 +145,17 @@ export function validateRecovery(ref,row) {
     throw Error('Forced recovery did not reproduce local greedy decisions');
 }
 
-export async function openDecoder(file,threads,cluster,head,inputs=prompts,context=4096,{demand=false,longCheck=false,prefixCheck,strictDevice}={}) {
+export function checkPrefill(ready,pipeline,warmup) {
+  if((ready.pipeline??1)!==pipeline) throw Error('Rebuild the native decoder for pipelined prefill');
+  if((ready.warmup??false)!==warmup) throw Error('Native decoder did not confirm the requested warm-up setting');
+}
+
+export async function openDecoder(file,threads,cluster,head,inputs=prompts,context=4096,{demand=false,longCheck=false,prefixCheck,strictDevice,pipeline=1,warmup=false}={}) {
   contextSize(context);
   const strict=strictDevice!==undefined;
+  if(warmup&&(!head||!cluster)) throw Error('Warm-up needs MTP and a segment route');
+  if(pipelineDepth(pipeline)>1&&(!head||!cluster?.bridge.chain||cluster.depth!==pipeline))
+    throw Error('Pipelining needs MTP and a chain route of the same depth');
   if(strict) {
     const bridge=cluster?.bridge;
     if(!head||!bridge?.chain||!/^Vulkan(0|[1-9]\d*)$/.test(strictDevice))
@@ -181,6 +190,8 @@ export async function openDecoder(file,threads,cluster,head,inputs=prompts,conte
   if(longCheck) env.MOENET_LONG_CHECK='1';
   if(prefixCheck!==undefined) env.MOENET_PREFIX_CHECK=String(prefixCheck);
   env.MOENET_CONTEXT=String(context);
+  if(warmup) env.MOENET_WARMUP='1';
+  if(pipeline>1) env.MOENET_PIPELINE=String(pipeline);
   const child=spawn(exe,[file,String(threads),...(head?[head]:[])],{env,stdio:'pipe',windowsHide:true});
   let diag='',busy=false;
   const closed=new Promise(res=>child.once('close',res));
@@ -188,7 +199,7 @@ export async function openDecoder(file,threads,cluster,head,inputs=prompts,conte
   child.stderr.on('data',b=>{diag=(diag+b).slice(-2000);});
   let pendingDeadline,completed=0;
   if(longCheck) createInterface({input:child.stderr,crlfDelay:Infinity}).on('line',line=>{
-    if(strictDevice&&/^MOENET_GPU_/.test(line)) console.error('Coordinator',line);
+    if(strictDevice&&/^MOENET_(GPU_|WARMUP )/.test(line)) console.error('Coordinator',line);
     const match=/^MOENET_PREFILL (\d+)\/(\d+)$/.exec(line);
     if(!match) return;
     const pos=Number(match[1]),total=Number(match[2]);
@@ -220,13 +231,14 @@ export async function openDecoder(file,threads,cluster,head,inputs=prompts,conte
   try {
     const ready=await read();
     if(ready.context!==context) throw Error('Rebuild the decoder for the requested context');
+    checkPrefill(ready,pipeline,warmup);
     if(strictDevice&&(ready.gpuGuard!==1||ready.cpuProfile!=='automatic'||ready.reference!==false))
       throw Error('Strict GPU decoder required. Rebuild the native engine.');
     if(head&&!strictDevice&&ready.cpuProfile!==cpuProfile) throw Error('Rebuild decoder for matched CPU arithmetic');
     if(!Number.isSafeInteger(ready.weightBytes)||ready.weightBytes<=0) throw Error('Bad model evidence');
     if(head && (!Number.isSafeInteger(ready.headBytes)||ready.headBytes<=0||ready.headBytes>mtp.bytes||
         ready.rollbackWindow!==mtp.width||ready.reference!==(!strictDevice))) throw Error('Missing MTP sidecar or rollback support');
-    return {weightBytes:ready.weightBytes,headBytes:ready.headBytes,cacheBytes:ready.cacheBytes,
+    return {pipeline:ready.pipeline??1,warmup:ready.warmup??false,weightBytes:ready.weightBytes,headBytes:ready.headBytes,cacheBytes:ready.cacheBytes,
       headCacheBytes:ready.headCacheBytes,cpuProfile:ready.cpuProfile,close,
       async run(workload,cap,k,profile,oracle,price) {
       const depth=maxDepth(k);
