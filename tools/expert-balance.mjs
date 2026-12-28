@@ -19,16 +19,16 @@ export function random(seed) {
 }
 
 // Sum the trunk layers in order. The draft head is outside the routed chain.
-export function readCounts(files,{layers,experts}) {
+// The holdout must use the same routed layer IDs as the training files.
+export function readCounts(files,{layers,experts},layout={}) {
   const total=Array.from({length:layers},()=>new Float64Array(experts));
-  let routed;
   for(const d of files) {
     if(d?.format!=='radiance-expert-stats/1') throw Error('Unknown expert count format');
     if(d.n_experts!==experts) throw Error('Expert counts do not match the model');
     const ids=[];
     for(let l=0;l<(d.n_trunk_layers??d.n_layers);l++) if(d.layer_experts[l]) ids.push(l);
-    if(ids.length!==layers||(routed&&ids.some((id,i)=>id!==routed[i]))) throw Error('Expert counts have different routed layers');
-    routed=ids;
+    layout.routed??=ids;
+    if(ids.length!==layers||ids.some((id,i)=>id!==layout.routed[i])) throw Error('Expert counts have different routed layers');
     for(const kind of kinds) for(const [i,l] of ids.entries()) {
       const row=d.counts?.[kind]?.[l]??[];
       if(row.length&&row.length!==experts) throw Error('Invalid expert count row');
@@ -51,8 +51,9 @@ export async function loadCounts(dir,model,holdout=.5) {
   const names=(await readdir(dir)).filter(n=>n.endsWith('.json')).sort();
   const cut=Math.round(names.length*(1-holdout));
   if(cut<1||cut>=names.length) throw Error('Expected count files on both sides of the holdout');
+  const layout={};
   const part=async list=>{
-    const rows=readCounts(await Promise.all(list.map(async n=>JSON.parse(await readFile(join(dir,n),'utf8')))),model);
+    const rows=readCounts(await Promise.all(list.map(async n=>JSON.parse(await readFile(join(dir,n),'utf8')))),model,layout);
     const selections=rows[0].reduce((a,b)=>a+b,0);
     if(!selections) throw Error('Expert counts are empty');
     return {files:list.length,tokens:selections/model.expertsPerToken,shares:shares(rows)};

@@ -1,6 +1,6 @@
 {
   "kind": "moenet-placement-input-v1",
-  "note": "What-if: MXFP4 experts on one RTX 5090 and two R9700s. The speed of MXFP4 is not measured on either card.",
+  "note": "What-if: MXFP4 on one RTX 5090 and two R9700s, 32768-position window. The speed of MXFP4 is not measured on either card.",
   "model": {
     "layers": 28,
     "experts": 512,
@@ -10,12 +10,12 @@
     "expertWireBytes": { "assumed": 24576, "note": "768 FP32 values for each of 8 tokens. Sharing a layer is not implemented" },
     "expertTimeFraction": { "assumed": 0.6, "note": "never profiled" },
     "overheadBytes": { "assumed": 1073741824, "note": "driver, scratch and alignment, never measured" },
-    "stateBytes": [58720256,2343168,4686336,41943040,2343168,2343168,4686336,58720256,2343168,2343168,4686336,41943040,2343168,2343168,21463552,41943040,2343168,2343168,4686336,41943040,2343168,19120384,4686336,41943040,2343168,4686336,41943040,2343168],
+    "stateBytes": [41943040,2343168,4686336,41943040,2343168,2343168,4686336,41943040,2343168,2343168,4686336,41943040,2343168,2343168,4686336,41943040,2343168,2343168,4686336,41943040,2343168,2343168,4686336,41943040,2343168,4686336,41943040,2343168],
     "formats": {
       "MXFP4": {
         "layerBytes": {
-          "assumed": [1760680224,1780401632,1820890912,1760680224,1780401632,1780401632,1820890912,1760680224,1780401632,1780401632,1820890912,1760680224,1780401632,1780401632,1820890912,1760680224,1780401632,1780401632,1820890912,1760680224,1780401632,1780401632,1820890912,1760680224,1780401632,1820890912,1760680224,1780401632],
-          "note": "MXFP4 experts plus the other tensors of the 2-bit file"
+          "assumed": [1800947328,1820668672,1861157952,1800947264,1820668672,1820668672,1861157952,1797334464,1817055872,1817055872,1857545152,1797334464,1817055872,1817055872,1861158016,1800947296,1820668704,1820668704,1861157984,1800947296,1820668704,1820668736,1861157984,1800947296,1820668704,1861157984,1800947296,1820668704],
+          "note": "Estimates normalized to each seven-layer MXFP4 segment file, including its GGUF header. Differences from the IQ2 non-expert weights are spread over each segment."
         },
         "expertBytes": 1711276032
       }
@@ -24,7 +24,7 @@
   "coordinator": {
     "card": "rtx5090",
     "fixedMs": { "assumed": 120, "note": "145 ms was measured for coordinator, MTP and 14 layers together. This is the rest at 1.786 ms per layer" },
-    "bytes": 4967626624
+    "bytes": { "assumed": 5964403680, "note": "MXFP4 spine and MTP files plus five recurrent states and one head KV cache at 32768 positions" }
   },
   "pool": {
     "maxRttMs": 1

@@ -30,6 +30,7 @@ function perLayer(value,layers,name,num,assumed) {
   let list=value;
   if(value&&typeof value==='object'&&!Array.isArray(value)&&Array.isArray(value.assumed??value.measured)) {
     keys(value,['measured','assumed','note'],name);
+    if('measured' in value&&'assumed' in value) throw Error('Expected measured or assumed at '+name);
     list=value.assumed??value.measured;
     if(value.assumed) assumed.push({name,value:'per layer',note:value.note??''});
   }
@@ -46,20 +47,20 @@ export function readInput(input) {
   keys(m,['layers','experts','expertsPerToken','batchTokens','wireBytes','expertWireBytes','expertTimeFraction',
     'stateBytes','overheadBytes','cutEvery','formats'],'model');
   const whole=(key,max,fallback)=>{
-    const n=m[key]??fallback;
+    const n=num(m[key]??fallback,'model.'+key);
     if(!Number.isInteger(n)||n<1||n>max) throw Error('Invalid model.'+key);
     return n;
   };
   const model={layers:whole('layers',1024),experts:whole('experts',16384),expertsPerToken:whole('expertsPerToken',16384),
     batchTokens:whole('batchTokens',65536),cutEvery:whole('cutEvery',1024,1)};
   if(model.expertsPerToken>model.experts) throw Error('Invalid model.expertsPerToken');
-  model.wireBytes=num(m.wireBytes,'model.wireBytes');
+  model.wireBytes=num(m.wireBytes,'model.wireBytes',{open:true});
   model.expertWireBytes=num(m.expertWireBytes,'model.expertWireBytes',{fallback:0});
   model.expertTimeFraction=num(m.expertTimeFraction,'model.expertTimeFraction',{max:1,fallback:1});
   model.stateBytes=perLayer(m.stateBytes,model.layers,'model.stateBytes',num,assumed);
   model.overheadBytes=num(m.overheadBytes,'model.overheadBytes');
   keys(m.formats,Object.keys(m.formats??{}),'model.formats');
-  model.formats={};
+  model.formats=Object.create(null);
   for(const [name,f] of Object.entries(m.formats)) {
     keys(f,['layerBytes','expertBytes'],'format '+name);
     const at='model.formats.'+name;
@@ -216,7 +217,8 @@ export function prepare(input,{expertShares,sharing=true}={}) {
   p.shares=expertShares??Array.from({length:p.model.layers},()=>new Float64Array(p.model.experts).fill(1/p.model.experts));
   if(p.shares.length!==p.model.layers||p.shares.some(s=>s.length!==p.model.experts)) throw Error('Expert shares do not match the model');
   p.uniform=!expertShares;
-  p.stages=cliques(p).filter(g=>sharing||g.length===1).flatMap(g=>{
+  const groups=sharing?cliques(p):p.cards.map((_,i)=>[i]);
+  p.stages=groups.flatMap(g=>{
     if(g.some(i=>!p.cards[i].formats.length||available(p,i)<=0)) return [];
     return g.map(lead=>stageTable(p,[lead,...g.filter(i=>i!==lead)],lead)).filter(t=>t.most);
   });
@@ -285,7 +287,7 @@ function walk(p,{minimax,limit=Infinity,must=[],budget}) {
         if(line<=limit+eps&&(value<best.value-eps||(value<best.value+eps&&taken.size<best.cards)))
           best={value,cards:taken.size,order};
       }
-      if(minimax&&next.every(v=>v>best.value+eps)) continue;
+      if(!next.some((v,i)=>i<L&&v<Infinity&&(!minimax||v<=best.value+eps))) continue;
       visit(order,taken,t.lead,ms,load,next);
       if(!complete) return;
     }
@@ -307,12 +309,14 @@ function walk(p,{minimax,limit=Infinity,must=[],budget}) {
 // equal plans take the shortest cycle.
 export function search(p,mode,{must=[],budget=3e6}={}) {
   if(mode!=='serial'&&mode!=='pipeline') throw Error('Expected serial or pipeline mode');
-  if(mode==='serial') {
-    const r=walk(p,{minimax:false,must,budget});
-    return r.plan?{...evaluate(p,r.plan),complete:r.complete}:null;
+  // The coordinator still runs when every routed layer is remote.
+  if(available(p,p.coordinator.card)<0) return null;
+  const first=walk(p,{minimax:mode==='pipeline',must,budget});
+  if(!first.plan) {
+    if(!first.complete) throw Error('Search limit reached before finding a placement. Feasibility is unknown.');
+    return null;
   }
-  const first=walk(p,{minimax:true,must,budget});
-  if(!first.plan) return null;
+  if(mode==='serial') return {...evaluate(p,first.plan),complete:first.complete};
   const r=walk(p,{minimax:false,limit:first.value,must,budget});
   const complete=first.complete&&r.complete;
   return {...evaluate(p,r.plan??first.plan),complete};
@@ -322,6 +326,7 @@ export function search(p,mode,{must=[],budget=3e6}={}) {
 // unless given, and a layer range.
 export function evaluate(p,plan) {
   const {model,cards,coordinator:{card:home,fixedMs}}=p,L=model.layers;
+  if(available(p,home)<0) throw Error('The coordinator and overhead do not fit on '+cards[home].id);
   let at=home,next=0,cycleMs=fixedMs;
   const lines={},stages=[],hops=[],used=new Set();
   const travel=to=>{

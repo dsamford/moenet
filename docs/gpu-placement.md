@@ -8,9 +8,12 @@ npm run gpu:place -- examples/placement-2r9700.json --counts /path/to/expert-cou
 npm run gpu:place -- examples/placement-1r9700.json --splits rtx5090,r9700-a
 npm run gpu:place -- examples/placement-2r9700.json --layers rtx5090=14,r9700-a+r9700-b=14
 npm run gpu:place -- examples/placement-1r9700.json --set coordinator.fixedMs=60
+npm run gpu:place -- examples/placement-mxfp4.json --no-sharing --set model.cutEvery=7 --layers rtx5090=7,r9700-a=7,r9700-b=14
 ~~~
 
-`--help` lists the options. `--json` also gives the card of every shared expert. The exit code is 1 when nothing fits.
+`--help` lists the options. `--json` also gives the card of every shared expert. The exit code is 1 when nothing fits, including when every row of `--splits` fails. If search stops before it finds a plan, the planner reports that feasibility is unknown.
+
+The MXFP4 example budgets a 32,768-position window. It distributes the estimated file sizes across each group of seven layers. The coordinator still needs its spine, prediction head and caches when all routed layers run remotely. Recalculate both `model.stateBytes` and `coordinator.bytes` for longer windows. MXFP4 timing inputs are assumptions.
 
 ## Input
 

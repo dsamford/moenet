@@ -4,7 +4,7 @@ import {readFile} from 'node:fs/promises';
 import {parseArgs} from 'node:util';
 import {pathToFileURL} from 'node:url';
 import {addCopies,assignExperts,loadCounts,replay} from './expert-balance.mjs';
-import {capacity,evaluate,pools,prepare,search} from './placement-search.mjs';
+import {capacity,evaluate,pools,prepare,readInput,search} from './placement-search.mjs';
 
 const usage=`Usage: node tools/placement.mjs INPUT.json [options]
   --mode serial|pipeline|both   One batch at a time, many in flight, or both (default)
@@ -36,15 +36,18 @@ export function override(input,path,value,kind='assumed') {
   let at=input;
   while(parts.length>1) {
     if(Array.isArray(at)) {
-      const i=at.findIndex(x=>parts.some((_,n)=>{
-        const id=parts.slice(0,n+1).join('.');
-        return (x.id===id||x.a+'-'+x.b===id)&&(parts.splice(0,n+1),true);
-      }));
-      at=at[i];
+      // IDs may include dots. Match the longest complete ID first.
+      let match;
+      for(let n=parts.length-1;n>0;n--) {
+        const id=parts.slice(0,n).join('.');
+        match=at.find(x=>x?.id===id||(x?.a!==undefined&&x.a+'-'+x.b===id));
+        if(match) { parts.splice(0,n); break; }
+      }
+      at=match;
     } else at=Object.hasOwn(at,parts[0])?at[parts.shift()]:undefined;
     if(!at||typeof at!=='object') throw Error('Unknown input path: '+path);
   }
-  if(!parts.length||Array.isArray(at)||!Object.hasOwn(at,parts[0])) throw Error('Unknown input path: '+path);
+  if(!parts.length||Array.isArray(at)||(!Object.hasOwn(at,parts[0])&&path!=='model.cutEvery')) throw Error('Unknown input path: '+path);
   at[parts[0]]={[kind]:value,note:'set on the command line'};
 }
 
@@ -158,20 +161,26 @@ async function main(argv) {
   if(v['across-systems']) input.pool={...input.pool,acrossSystems:true};
   const holdout=Number(v.holdout);
   if(!(holdout>0&&holdout<1)) throw Error('Expected --holdout between 0 and 1');
-  const counts=v.counts&&await loadCounts(v.counts,input.model,holdout);
+  const counts=v.counts&&await loadCounts(v.counts,readInput(input).model,holdout);
   const p=prepare(input,{expertShares:counts?.train.shares,sharing:!v['no-sharing']});
   const test=counts?.test.shares;
 
   if(v.splits) {
     const ids=v.splits.split(','),L=p.model.layers,rows=[['split','cycle','serial tok/s','slowest step','pipelined tok/s','limited by']];
     if(ids.length!==2) throw Error('Expected two cards or pools after --splits');
-    for(let n=0;n<=L;n+=p.model.cutEvery) {
+    const cards=ids.flatMap(group=>group.split('+').map(p.find));
+    if(new Set(cards).size!==cards.length) throw Error('Each card must appear once in --splits');
+    let fits=false;
+    for(let n=0;n<=L;n++) {
+      if(n<L&&n%p.model.cutEvery) continue;
       const text=[[ids[0],n],[ids[1],L-n]].filter(x=>x[1]).map(x=>x.join('=')).join(',');
       try {
         const e=evaluate(p,parseStages(p,text));
+        fits=true;
         rows.push([n+'/'+(L-n),ms(e.cycleMs),e.serialTokensPerSecond.toFixed(1),ms(e.bottleneck.ms),e.pipelineTokensPerSecond.toFixed(1),e.bottleneck.name]);
       } catch(error) { rows.push([n+'/'+(L-n),error.message,'','','','']); }
     }
+    if(!fits) process.exitCode=1;
     if(v.json) return console.log(JSON.stringify({assumed:p.assumed,rows},null,2));
     console.log(ids.join(' / ')+'\n'+table(rows));
   } else {

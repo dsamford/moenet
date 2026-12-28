@@ -57,6 +57,25 @@ test('a card without a usable format holds nothing and says so',()=>{
   assert.throws(()=>evaluate(p,[{cards:[1],start:0,end:4}]),/do not fit/);
 });
 
+test('the coordinator must fit even when all layers run remotely',()=>{
+  const input=problem({cards:[card('home',1,9),card('b',1,48)],links:[link('home','b',10)],bytes:6,overheadBytes:4});
+  const p=prepare(input);
+  for(const mode of ['serial','pipeline']) assert.equal(search(p,mode),null);
+  assert.match(noFit(p),/coordinator and overhead need/);
+  assert.throws(()=>evaluate(p,[{cards:[1],start:0,end:4}]),/coordinator and overhead do not fit/);
+  input.cards[0].freeBytes++;
+  for(const mode of ['serial','pipeline']) assert.equal(layout(null,search(prepare(input),mode)),'b=4');
+});
+
+test('exhausting the search budget does not prove infeasibility',()=>{
+  const p=prepare(problem({cards:[card('a',1,22),card('b',1,22)],links:[link('a','b',10)]}));
+  for(const mode of ['serial','pipeline']) {
+    assert.throws(()=>search(p,mode,{budget:1}),/Feasibility is unknown/);
+    assert.equal(search(p,mode,{budget:2}).complete,false);
+    assert.equal(search(p,mode).complete,true);
+  }
+});
+
 test('between equal cards the better network wins in both modes',()=>{
   for(const [worse,better] of [[{rttMs:40},{rttMs:20}],[{jitterMs:5},{jitterMs:1}],[{loss:.02},{loss:0}],[{mbps:10},{mbps:20}]]) {
     const cards=[card('home',9,0),card('b',1,44),card('c',1,44)];
@@ -160,6 +179,7 @@ function brute(input,p,sharing) {
     return l&&{ms:l.rttMs/2+l.jitterMs,serial:8*input.model.wireBytes/l.mbps/1000};
   };
   const whole=stages=>{
+    if(input.cards[0].freeBytes<input.coordinator.bytes) return null;
     let cycle=input.coordinator.fixedMs,at=0;
     const busy=[cycle],out=Array(n).fill(0),into=Array(n).fill(0);
     const go=to=>{
@@ -294,6 +314,13 @@ test('expert counts skip the draft head and keep later files for the check',asyn
     assert.equal(c.train.shares[1][2]+c.train.shares[1][3],0);
     assert.equal(c.test.shares[1][0]+c.test.shares[1][1],0);
     await assert.rejects(loadCounts(dir,model,.01),/holdout/);
+    for(const i of [2,3]) {
+      const shifted=counts(1,[[1,2,3,4],[4,3,2,1]]);
+      shifted.layer_experts=[4,0,4,4];
+      shifted.counts.prefill[0]=[1,2,3,4];
+      await writeFile(join(dir,'a-'+i+'.json'),JSON.stringify(shifted));
+    }
+    await assert.rejects(loadCounts(dir,model,.5),/different routed layers/);
   } finally { await rm(dir,{recursive:true,force:true}); }
 });
 
@@ -314,6 +341,18 @@ test('the examples are consistent with both live runs',async()=>{
   near(run1.serialTokensPerSecond,26,.1);
 });
 
+test('MXFP4 7/7/14 includes every shard, coordinator and cache at 32768 positions',async()=>{
+  const input=await example('mxfp4');
+  override(input,'model.cutEvery',7);
+  const p=prepare(input,{sharing:false});
+  const plan=evaluate(p,[{cards:[0],start:0,end:7},{cards:[1],start:7,end:14},{cards:[2],start:14,end:28}]);
+  const cards=plan.stages.map(s=>s.cards[0]),kv=1280*32768,recurrent=2343168;
+  assert.deepEqual(cards.map(c=>c.weightBytes),[12786216512,12720437568,12786216704*2]);
+  assert.deepEqual(cards.map(c=>c.stateBytes),[2*kv+7*recurrent,2*kv+6*recurrent,4*kv+14*recurrent]);
+  assert.equal(cards[0].keptBytes,p.model.overheadBytes+2380282368+3530462432+kv+5*recurrent);
+  assert.ok(cards.every(c=>c.spareBytes>0));
+});
+
 test('assumed inputs are listed and malformed inputs are rejected',async()=>{
   const input=await example('2r9700'),p=prepare(input);
   assert.ok(p.assumed.some(a=>a.name==='coordinator.fixedMs'));
@@ -324,7 +363,14 @@ test('assumed inputs are listed and malformed inputs are rejected',async()=>{
   const good=()=>problem({cards:[card('a',1,99),card('b',1,99)],links:[link('a','b',5)]});
   const bare=good(); delete bare.links[0].loss;
   assert.deepEqual(prepare(bare).assumed.map(a=>a.name),['a-b.loss']);
+  const dotted=good();
+  dotted.cards[1].id=dotted.links[0].b='a.extra';
+  override(dotted,'cards.a.extra.freeBytes',11);
+  override(dotted,'model.batchTokens',8);
+  assert.equal(prepare(dotted).cards[1].freeBytes,11);
+  assert.equal(prepare(dotted).model.batchTokens,8);
   for(const change of [x=>{ x.cards[0].formats.q.layerMs=0; },x=>{ x.cards[1].id='a'; },x=>{ x.links[0].b='z'; },
+    x=>{ x.model.stateBytes={assumed:[0,0,0,0],measured:[1,1,1,1]}; },x=>{ x.model.wireBytes=0; },
     x=>{ x.cpu=true; },x=>{ x.links[0].transferMs=1; },x=>{ x.model.formats.q.expertBytes=11; },x=>{ x.coordinator.card='z'; },
     x=>{ x.cards[0].freeBytes={measured:1,assumed:2}; },x=>{ x.links.push(link('b','a',5)); }]) {
     const x=good(); change(x);
@@ -340,6 +386,11 @@ test('the command prints its reasoning, JSON and a failing exit code when nothin
   const json=JSON.parse(execFileSync(process.execPath,[tool,file,'--json','--layers','rtx5090=14,r9700-a=14'],{encoding:'utf8'}));
   near(json.plans.given.cycleMs,241,.1);
   assert.match(execFileSync(process.execPath,[tool,file,'--splits','rtx5090,r9700-a'],{encoding:'utf8'}),/14\/14/);
+  const splits=[tool,file,'--splits','rtx5090,r9700-a','--json','--set','model.cutEvery=10'];
+  const rows=JSON.parse(execFileSync(process.execPath,splits,{encoding:'utf8'})).rows;
+  assert.deepEqual(rows.slice(1).map(r=>r[0]),['0/28','10/18','20/8','28/0']);
+  assert.equal(spawnSync(process.execPath,[...splits,'--set','cards.rtx5090.freeBytes=1']).status,1);
+  assert.equal(spawnSync(process.execPath,[tool,file,'--splits','rtx5090,unknown']).status,1);
   const none=spawnSync(process.execPath,[tool,file,'--set','cards.r9700-a.freeBytes=2e9','--set','cards.rtx5090.freeBytes=2e10'],{encoding:'utf8'});
   assert.equal(none.status,1);
   assert.match(none.stdout,/Nothing fits/);
