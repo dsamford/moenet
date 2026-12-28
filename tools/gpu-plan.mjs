@@ -130,6 +130,13 @@ function checkEndpoint(endpoint,name,{bind=false,ephemeral=false}={}) {
 }
 
 function checkNetwork(network) {
+  if(network?.server!==undefined) {
+    checkKeys(network,['server'],'network');
+    checkKeys(network.server,['bind','advertise'],'network.server');
+    checkEndpoint(network.server.bind,'network.server.bind',{bind:true});
+    checkEndpoint(network.server.advertise,'network.server.advertise');
+    return;
+  }
   checkKeys(network,['windows','linux'],'network');
   checkKeys(network.linux,['bind','advertise'],'network.linux');
   checkEndpoint(network.linux.bind,'network.linux.bind',{bind:true});
@@ -171,7 +178,9 @@ export function siteConfig(config,tokens=full) {
   const source=network.windows?.bind;
   const endpoint={
     ca:join(tls,'ca.crt'),cert:join(tls,role+'.crt'),key:join(tls,role+'.key'),timeoutMs,
-    ...(windows?{...network.linux.advertise,servername:'linux.moenet.test'}:
+    ...(network.server?(windows?{...network.server.bind,clientName:'linux.moenet.test'}:
+      {...network.server.advertise,servername:'coordinator.moenet.test'}):
+      windows?{...network.linux.advertise,servername:'linux.moenet.test'}:
       {...network.linux.bind,clientName:'coordinator.moenet.test'}),
     ...(windows&&source?{localAddress:source.host,localPort:source.port}:{})
   };

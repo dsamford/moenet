@@ -11,3 +11,5 @@
 *.py text eol=lf
 *.cu text eol=lf
 *.hip text eol=lf
+packaging/moenet text eol=lf
+*.cmd text eol=crlf

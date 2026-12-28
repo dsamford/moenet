@@ -1,5 +1,9 @@
 # Linux workers for one or two Radeon AI PRO R9700 GPUs
 
+For a prebuilt Linux worker use the [registration quickstart](gpu-quickstart.md). No build toolchain is required. The Linux package also supports `--server` for enrollment and layer distribution.
+
+## Building from source
+
 Use this on the remote Linux host with the same Moenet source revision as the Windows RTX 5090 coordinator. The segment worker uses the GGML Vulkan backend. No model weights or TLS credentials are bundled with the source. This procedure builds the Linux worker only.
 
 ## Host prerequisites

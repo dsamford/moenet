@@ -63,22 +63,22 @@ function inspect(raw,sequence,owner) {
   return info;
 }
 
-// Linux accepts exactly one authenticated coordinator. A reply is sent
+// A registered worker reuses the authenticated site stream. A reply is sent
 // only after all local workers complete the same position and sequence.
-export async function startGpuListener(manifest,site,dir,open=launch) {
+export async function startGpuListener(manifest,site,dir,open=launch,channel) {
   const pool=await localWorkers(manifest,site,dir,false,open);
   const {endpoint,owners}=site;
   const timeout=endpoint.timeoutMs;
-  const listener=await listenChain(endpoint);
+  const listener=channel?null:await listenChain(endpoint);
   let socket;
   async function close() {
     socket?.destroy();
-    await Promise.all([listener.close(),pool.close()]);
+    await Promise.all([listener?.close(),pool.close()]);
   }
   async function session() {
     try {
-      socket=await listener.accept();
-      const read=reader(socket,true);
+      socket=channel?.socket??await listener.accept();
+      const read=channel?.read??reader(socket,true);
       const hello=await limit(read(helloBytes),timeout);
       verifyGpuHello(hello,manifest,owners);
       await limit(pool.start(),timeout);
@@ -96,7 +96,7 @@ export async function startGpuListener(manifest,site,dir,open=launch) {
   }
   const done=session();
   done.catch(()=>{});
-  return {port:listener.port,done,close};
+  return {port:listener?.port,done,close};
 }
 
 // Delivery counts are diagnostics from trusted hosts. No per-GPU
@@ -124,7 +124,7 @@ function record(owners,profile) {
   };
 }
 
-export async function connectGpuSite(manifest,site,dir,open=launch) {
+export async function connectGpuSite(manifest,site,dir,open=launch,channel) {
   const pool=await localWorkers(manifest,site,dir,true,open);
   const {endpoint,owners}=site;
   const timeout=endpoint.timeoutMs;
@@ -135,8 +135,8 @@ export async function connectGpuSite(manifest,site,dir,open=launch) {
     await pool.close();
   }
   try {
-    socket=await dialChain(endpoint);
-    read=reader(socket,true);
+    socket=channel?.socket??await dialChain(endpoint);
+    read=channel?.read??reader(socket,true);
     await limit(send(socket,hello),timeout);
     const [ack]=await limit(Promise.all([read(helloBytes),pool.start()]),timeout);
     if(!ack.equals(hello)) throw Error('Wrong GPU deployment or session');

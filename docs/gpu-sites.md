@@ -1,8 +1,10 @@
 # Two-site GPU trial for Mistral 5 Nano
 
-This is an experimental source release. The mixed native CPU route has [exact parity at 16,384 tokens](../results/native-stages.md). The Windows build detected an RTX 5090. A native Windows pipe client and a Linux listener in WSL exchanged three eight-row frames per layout with simulated worker outputs. This checked IPC and the single duplex connection on one physical machine. The remote Radeon build, full GPU graph and mixed-GPU parity still need live validation.
+**Start with the [prebuilt registration flow](gpu-quickstart.md) for a Windows listener on TCP 18442.** It issues certificates and sends layers after approval. The manual route below keeps the original Linux listener for operators who manage the files themselves. Use one mode per session.
 
-## One Linux listener, one connection
+This is an experimental release. The mixed native CPU route has [exact parity at 16,384 tokens](../results/native-stages.md). The Windows build detected an RTX 5090. A native Windows pipe client and a Linux listener in WSL exchanged three eight-row frames per layout with simulated worker outputs. This checked IPC and the single duplex connection on one physical machine. The remote Radeon build, full GPU graph and mixed-GPU parity still need live validation.
+
+## Manual mode with a Linux listener
 
 Windows opens one bidirectional TLS 1.3 connection to Linux. It carries requests and results for the whole session. Linux needs one reachable address and one inbound TCP port for either GPU layout. Windows needs no inbound firewall rule. Restrict the Linux port to the Windows peer on a trusted private network or overlay.
 
@@ -117,6 +119,22 @@ Host processes tokenize, move residuals, run TLS, manage cache positions and cho
 | Linux | `manifest.json`, `segment-2.gguf`, `segment-3.gguf` | No full model or MTP file |
 
 ## Private network and certificates
+
+For a script-assisted **manual** setup, run the following commands from the extracted packages. Use new private output directories. Send only `request.json` to Windows and `response.json` back to Linux over an authenticated channel. Compare the printed file hashes or use `--sha256 HEX` when importing. Replace the addresses and paths with yours.
+
+~~~sh
+./moenet setup linux --out "$HOME/moenet-site" --model-dir /srv/moenet/models/chain4 --bind 10.42.0.2 --host gpu-linux.example.net --port 18442
+~~~
+
+~~~powershell
+.\moenet.cmd setup windows --out "$env:LOCALAPPDATA\Moenet\manual" --request request.json --model-dir C:\Moenet\chain4 --head C:\Moenet\mtp-NemoChonk-Nano-95B-A7B-Preview-MXFP4.gguf
+~~~
+
+~~~sh
+./moenet setup finish --out "$HOME/moenet-site" --response response.json
+~~~
+
+Use each generated `site.local.json` for the stage commands. In a prebuilt package, substitute `./moenet check` or `.\moenet.cmd check` for `node tools/gpu-sites.mjs --check`, and similarly use `execute` for `--execute`. The remaining certificate instructions are an alternative for operators with an existing CA.
 
 The advertised hostname selects the TCP destination. Mutual TLS authenticates the configured sites using fixed DNS SANs. The role names do not need DNS records. Use a dedicated trial CA. Place these PEM files in the local `tls` directory on each machine.
 

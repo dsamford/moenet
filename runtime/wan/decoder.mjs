@@ -2,7 +2,8 @@ import {spawn} from 'node:child_process';
 import {contextSize,requestDeadline} from './context.mjs';
 import {cpuProfile} from './native-profile.mjs';
 import {createInterface} from 'node:readline';
-import {fileURLToPath} from 'node:url';
+import {join} from 'node:path';
+import {gpuBin} from './gpu-bin.mjs';
 import {readFile} from 'node:fs/promises';
 import {createHash} from 'node:crypto';
 import {once} from 'node:events';
@@ -153,11 +154,11 @@ export async function openDecoder(file,threads,cluster,head,inputs=prompts,conte
        typeof bridge.key!=='string'||!/^[0-9a-f]{32}$/.test(bridge.key))
       throw Error('Strict decoder needs an authenticated local coordinator pipe');
   }
-  const exe=fileURLToPath(new URL('../../.cache/wan-engine/moenet-decode.exe',import.meta.url));
+  const exe=join(gpuBin('win32'),'moenet-decode.exe');
   if(head) {
     // A stale patched DLL can load the head but lack the reference-mode
     // switch. Check that this engine contains the CPU hook before timing it.
-    const dll=await readFile(new URL('../../.cache/wan-engine/llama.dll',import.meta.url));
+    const dll=await readFile(join(gpuBin('win32'),'llama.dll'));
     if(!dll.includes('MOENET_MTP_REF')||!dll.includes('ggml_backend_cpu_set_use_ref'))
       throw Error('Rebuild runtime/wan/build.ps1 for reference CPU arithmetic');
     if(strict&&!dll.includes('MOENET_PIPE'))

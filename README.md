@@ -1,19 +1,30 @@
 # Moenet | Mistral 5 Nano
 
-Moenet is a Phase 0 research runtime for splitting mixture-of-experts inference across trusted operators. The project is [MIT licensed](LICENSE). Model weights, external runtimes and drivers are separate. See [third-party notices](THIRD_PARTY_NOTICES.md).
+Moenet is a Phase 0 research runtime for splitting mixture-of-experts inference across trusted operators. The project is [MIT licensed](LICENSE). Model files and drivers are provided separately. See [third-party notices](THIRD_PARTY_NOTICES.md).
 
-**Two-site GPU prerelease** · [Deployment and full-window plan](docs/gpu-sites.md) · [Port and hostname settings](docs/gpu-sites.md#set-the-remote-hostname-and-local-port)
+**Prebuilt GPU trial** · [Windows and Linux downloads](https://github.com/dsamford/moenet/releases/tag/v0.1.0-alpha.3) · [Registration and layer transfer](docs/gpu-quickstart.md) · [Full-window plan](docs/gpu-sites.md#target-and-acceptance)
 
-Windows opens **one bidirectional mTLS connection** to Linux. Each GPU runs one native worker. A Windows RTX 5090 worker handles the first 14 routed layers and shares its GPU with the coordinator. Start Linux with one Radeon AI PRO R9700 for the remaining 14 layers or split them between two R9700s. Local processes use pipes. Both layouts use the original four V4 files.
+Use **one inbound TCP port on the server**, normally Windows port **18442**. Start a registration server, have the Linux worker join with its certificate pin, then approve the matching hostname and code from a second terminal. Both packages include the server, worker setup and Node.js. The Windows bundle includes OpenSSL. Neither includes credentials or model weights.
 
-| Linux GPUs | Windows config | Linux config |
-|---|---|---|
-| 1 | [gpu-windows.json](examples/gpu-windows.json) | [gpu-linux.json](examples/gpu-linux.json) |
-| 2 | [gpu-windows-2gpu.json](examples/gpu-windows-2gpu.json) | [gpu-linux-2gpu.json](examples/gpu-linux-2gpu.json) |
+~~~powershell
+.\moenet.cmd --server --bind 0.0.0.0 --port 18442
+~~~
 
-Set `network.linux.bind` to the Linux listener IP and port. Set `network.linux.advertise` to the hostname or IP and port that Windows dials. Windows needs no inbound port. An optional `network.windows.bind` selects its outbound source address and port. When upgrading from alpha.1, rebuild both hosts and switch to [site certificates](docs/gpu-sites.md#private-network-and-certificates).
+~~~sh
+./moenet --join gpu.example.net --port 18442 --pin SERVER_PIN --hostname r9700-lab --sync-only
+~~~
 
-Preview the layout from the source root with Node 22.21.1 or a newer compatible 22.x. These commands run offline without installing dependencies or loading model weights.
+~~~powershell
+.\moenet.cmd watch
+# After comparing the full worker code directly with the other operator
+.\moenet.cmd approve CODE
+~~~
+
+Approval issues a certificate and authorizes delivery of the manifest, model notice and segments 2 and 3. The Linux worker can sync all 12.11 GB while its GPUs are busy. It reconnects with `./moenet --worker --allow-inference` when ready. Private keys stay on their own hosts. Use `--linux-devices Vulkan0,Vulkan1` at enrollment for a second R9700. Local workers use pipes.
+
+The Windows RTX 5090 owns the first 14 routed layers. One R9700 handles the last 14 or two handle seven each. For the original manually configured Linux listener and offline certificate setup, see the [manual runbook](docs/gpu-sites.md). The connection direction differs between the two deployment modes.
+
+From a source checkout with Node 22.21.1 or a newer compatible 22.x, run `node tools/gpu-cli.mjs --help`. These checks need no weights or GPU.
 
 ~~~sh
 node tools/gpu-sites.mjs --describe --config examples/gpu-windows.json --tokens 16384

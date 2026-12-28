@@ -28,6 +28,12 @@ LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 
+## Prebuilt runtime packages
+
+The Windows and Linux downloads contain modified llama.cpp and GGML binaries built for this trial, the [Node.js v22.23.2 distribution](https://nodejs.org/dist/v22.23.2/) and a copy of each upstream notice. The Windows download uses the GGML Vulkan backend from [llama.cpp b13735](https://github.com/ggml-org/llama.cpp/releases/tag/b13735) and includes the [MSYS2 UCRT64 OpenSSL package](https://repo.msys2.org/mingw/ucrt64/), version 4.1.1-3. The Linux server uses the host OpenSSL CLI to issue certificates.
+
+See `notices/LICENSE-llama.cpp`, `notices/LICENSE-jsonhpp`, `notices/LICENSE-shaderc` and `notices/LICENSE-node` inside the binary archives. Windows additionally includes `notices/LICENSE-openssl`. Node's notices cover its bundled dependencies. GPU drivers and system runtime libraries are provided by the host.
+
 ## Models and runtimes
 
-This source distribution contains no model weights, expert shards, native dependencies or GPU drivers. Model artifacts and separately downloaded packages retain their own terms. Consult the [model's license](https://huggingface.co/mistralai/NemoChonk-Nano-95B-A7B-Preview/blob/main/LICENSE.md) and the [artifact notes](docs/00-nano.md) before obtaining or transferring model files.
+Neither source nor prebuilt distributions include weights, shards or GPU drivers. Model artifacts and separately downloaded packages retain their own terms. Consult the [model's license](https://huggingface.co/mistralai/NemoChonk-Nano-95B-A7B-Preview/blob/main/LICENSE.md) and the [artifact notes](https://github.com/dsamford/moenet/blob/v0.1.0-alpha.3/docs/00-nano.md) before obtaining or transferring model files.

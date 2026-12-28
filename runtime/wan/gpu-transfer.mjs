@@ -1,0 +1,279 @@
+// Called only after the two site supervisors authenticate and register.
+// One ordered exchange, with no network-selected paths, on their existing
+// duplex stream. The caller owns the socket and closes it on any failure.
+import assert from 'node:assert/strict';
+import {createHash,randomBytes} from 'node:crypto';
+import {constants as fs} from 'node:fs';
+import {link,lstat,mkdir,open,statfs,unlink} from 'node:fs/promises';
+import {join,parse,relative,resolve,sep} from 'node:path';
+import {isDeepStrictEqual} from 'node:util';
+import {chainFiles} from '../../tools/native-parity.mjs';
+import {validateLayout} from './layout.mjs';
+import {limit,send} from './peer.mjs';
+import {pinned} from './suite.mjs';
+
+const names=['segment-2.gguf','segment-3.gguf'];
+const manifestName='manifest.json',licenseName='MISTRAL-LICENSE.md';
+const licenseHash='6fe2ba6703c7530629e338d7e6cbb5e31a3bce8140872798fd75f21f2f70d38b';
+const chunkBytes=1024*1024,maxMetadata=256*1024,idleMs=600000;
+const hash=()=>createHash('sha256');
+const digest=b=>hash().update(b).digest();
+const ack=Buffer.from('MGA1');
+
+export function checkLayout(manifest,license) {
+  assert.equal(validateLayout(manifest,Number.MAX_SAFE_INTEGER,pinned),28);
+  assert.equal(manifest.version,4);
+  assert.deepEqual([[manifest.spineBytes,manifest.spineSha256],
+    ...manifest.banks.map(b=>[b.bytes,b.sha256])],chainFiles,'Unexpected V4 shard identities');
+  if(manifest.banks.some(b=>b.codec!==undefined)||manifest.devices!==undefined)
+    throw Error('Use a pristine direct V4 split manifest');
+  if(license!==undefined&&digest(license).toString('hex')!==licenseHash)
+    throw Error('Unexpected Mistral license checksum');
+}
+
+function decodeManifest(raw,license,verify) {
+  if(!raw||!license) throw Error('Missing mandatory V4 manifest or Mistral license');
+  const m=JSON.parse(new TextDecoder('utf-8',{fatal:true}).decode(raw));
+  verify(m,license);
+  if(m.version!==4||m.license!==licenseName||
+     names.some((name,i)=>{
+       const bank=m.banks?.[i+2];
+       return bank?.file!==name||!Number.isSafeInteger(bank.bytes)||bank.bytes<1||
+         bank.bytes>8*2**30||!/^[a-f0-9]{64}$/.test(bank.sha256);
+     })) throw Error('Invalid layer transfer manifest');
+  return m;
+}
+
+// Use private, operator-controlled directories. Reject symlinks/junctions in
+// every component, including a pre-existing partial file or final destination.
+async function inspect(path) {
+  try {return await lstat(path);}
+  catch(e) {if(e.code!=='ENOENT') throw e;}
+}
+
+async function directory(dir,create) {
+  const full=resolve(dir);
+  let path=parse(full).root;
+  for(const part of relative(path,full).split(sep)) {
+    path=join(path,part);
+    const st=await inspect(path);
+    if(!st&&create) await mkdir(path,{mode:0o700});
+    else if(!st?.isDirectory()) throw Error('Expected a real model directory: '+path);
+  }
+  return full;
+}
+
+async function regular(path,write=false) {
+  const before=await inspect(path);
+  if(!before&&!write) return null;
+  if(before&&!before.isFile()) throw Error('Expected a regular file: '+path);
+  const flags=write?fs.O_RDWR|(before?0:fs.O_CREAT|fs.O_EXCL):fs.O_RDONLY;
+  const handle=await open(path,flags|(fs.O_NOFOLLOW??0),0o600);
+  try {
+    const st=await handle.stat();
+    if(!st.isFile()||(write&&st.nlink!==1)||
+       (before&&(before.dev!==st.dev||before.ino!==st.ino))) throw Error('Unsafe transfer file: '+path);
+    return {handle,size:st.size};
+  } catch(e) {await handle.close();throw e;}
+}
+
+async function fill(handle,buffer,position) {
+  for(let i=0;i<buffer.length;) {
+    const {bytesRead}=await handle.read(buffer,i,buffer.length-i,position+i);
+    if(!bytesRead) throw Error('Layer transfer source truncated');
+    i+=bytesRead;
+  }
+}
+
+async function small(path) {
+  const file=await regular(path);
+  if(!file) return null;
+  try {
+    if(!file.size||file.size>maxMetadata) throw Error('Invalid metadata size: '+path);
+    const buf=Buffer.allocUnsafe(file.size);
+    await fill(file.handle,buf,0);
+    return buf;
+  } finally {await file.handle.close();}
+}
+
+// Hard links provide no-replace publication on both supported filesystems.
+// A concurrent creator wins without its file ever being overwritten.
+async function publishSmall(path,data) {
+  const temp=path+'.'+randomBytes(16).toString('hex')+'.partial';
+  const file=await open(temp,'wx',0o600);
+  try {
+    try {await file.writeFile(data);await file.sync();}
+    finally {await file.close();}
+    await link(temp,path);
+  } finally {await unlink(temp);}
+}
+
+function channel(socket,read) {
+  return {
+    read:n=>limit(read(n),idleMs),
+    write:b=>limit(send(socket,b),idleMs)
+  };
+}
+
+// Offsets are 64-bit because each Linux shard exceeds 4 GiB.
+function offset(n) {
+  const buf=Buffer.alloc(8);
+  buf.writeBigUInt64LE(BigInt(n));
+  return buf;
+}
+
+async function prefix(handle,length) {
+  const state=hash();
+  const buf=Buffer.allocUnsafe(Math.min(chunkBytes,length));
+  for(let i=0;i<length;i+=chunkBytes) {
+    const b=buf.subarray(0,length-i);
+    await fill(handle,b,i);
+    state.update(b);
+  }
+  return state;
+}
+
+function reporter({file,bytes:total},onProgress) {
+  let previous=-Infinity;
+  return received=>{
+    if(received-previous>=64*chunkBytes||received===total) {
+      onProgress?.({file,received,total});
+      previous=received;
+    }
+  };
+}
+
+async function sendBank(io,root,bank,progress) {
+  const {bytes,sha256,file}=bank;
+  const request=await io.read(40);
+  const proposed=Number(request.readBigUInt64LE());
+  if(proposed>bytes) throw Error('Invalid layer offset');
+  if(proposed===bytes&&request.toString('hex',8)===sha256) {
+    await io.write(offset(bytes));
+    progress(bytes);
+    return bytes;
+  }
+
+  const source=await regular(join(root,file));
+  if(!source) throw Error('Missing transfer source '+file);
+  const {handle}=source;
+  try {
+    if(source.size!==bytes) throw Error('Wrong source length for '+file);
+    let state=await prefix(handle,proposed);
+    const start=state.copy().digest().equals(request.subarray(8))?proposed:0;
+    if(!start) state=hash();
+    await io.write(offset(start));
+    progress(start);
+    const buf=Buffer.allocUnsafe(chunkBytes+32);
+    for(let pos=start;pos<bytes;pos+=chunkBytes) {
+      const chunk=buf.subarray(32,32+bytes-pos);
+      await fill(handle,chunk,pos);
+      state.update(chunk);
+      digest(chunk).copy(buf);
+      await io.write(buf.subarray(0,32+chunk.length));
+      progress(pos+chunk.length);
+    }
+    if(state.digest('hex')!==sha256) throw Error('Wrong source checksum for '+file);
+    return start;
+  } finally {await handle.close();}
+}
+
+async function receiveBank(io,root,bank,progress) {
+  const {file,bytes,sha256}=bank;
+  const path=join(root,file),partial=path+'.partial';
+  const existing=await regular(path);
+  const {handle,size}=existing??await regular(partial,true);
+  try {
+    if(size>bytes||(existing&&size!==bytes)) throw Error('Wrong existing length for '+file);
+    let state=await prefix(handle,size);
+    const check=state.copy().digest();
+    if(existing&&check.toString('hex')!==sha256) throw Error('Wrong existing checksum for '+file);
+    await io.write(Buffer.concat([offset(size),check]));
+    const start=Number((await io.read(8)).readBigUInt64LE());
+    if(start!==size&&(existing||start!==0)) throw Error('Invalid layer resume response');
+    if(existing) {
+      progress(bytes);
+      return bytes;
+    }
+    if(start!==size) {
+      await handle.truncate(0);
+      state=hash();
+    }
+    const fsInfo=await statfs(root);
+    if(fsInfo.bsize*fsInfo.bavail<bytes-start) throw Error('Insufficient disk space for '+file);
+    progress(start);
+    for(let pos=start;pos<bytes;pos+=chunkBytes) {
+      const packet=await io.read(32+Math.min(chunkBytes,bytes-pos));
+      const chunk=packet.subarray(32);
+      if(!digest(chunk).equals(packet.subarray(0,32))) throw Error('Corrupt chunk for '+file);
+      for(let i=0;i<chunk.length;) {
+        const {bytesWritten}=await handle.write(chunk,i,chunk.length-i,pos+i);
+        if(!bytesWritten) throw Error('Short write for '+file);
+        i+=bytesWritten;
+      }
+      state.update(chunk);
+      if(pos+chunk.length<bytes) progress(pos+chunk.length);
+    }
+    if(state.digest('hex')!==sha256) throw Error('Layer checksum mismatch for '+file);
+    await handle.sync();
+    const current=await handle.stat(),pending=await lstat(partial);
+    if(!pending.isFile()||current.nlink!==1||current.size!==bytes||
+       current.dev!==pending.dev||current.ino!==pending.ino||
+       (await prefix(handle,bytes)).digest('hex')!==sha256) throw Error('Stored shard verification failed: '+file);
+    await link(partial,path);
+    await unlink(partial);
+    if(start<bytes) progress(bytes);
+    return start;
+  } finally {await handle.close();}
+}
+
+// The next prefix request acknowledges the preceding verified shard. The
+// final ack follows publication of the manifest, so inference may start on
+// the very next byte of this stream. Transfer counts exclude framing.
+async function transfer(io,root,manifest,bankFn,onProgress) {
+  let transferredBytes=0,reusedBytes=0;
+  for(const bank of manifest.banks.slice(2,4)) {
+    const reused=await bankFn(io,root,bank,reporter(bank,onProgress));
+    reusedBytes+=reused;
+    transferredBytes+=bank.bytes-reused;
+  }
+  return {manifest,transferredBytes,reusedBytes};
+}
+
+export async function sendLayers(socket,read,dir,verify=checkLayout,onProgress) {
+  const io=channel(socket,read);
+  const root=await directory(dir,false);
+  const raw=await small(join(root,manifestName));
+  const license=await small(join(root,licenseName));
+  const manifest=decodeManifest(raw,license,verify);
+  const header=Buffer.alloc(12);
+  header.write('MGL1');
+  header.writeUInt32LE(raw.length,4);
+  header.writeUInt32LE(license.length,8);
+  await io.write(Buffer.concat([header,raw,license]));
+  const result=await transfer(io,root,manifest,sendBank,onProgress);
+  if(!(await io.read(ack.length)).equals(ack)) throw Error('Missing layer transfer acknowledgement');
+  return result;
+}
+
+export async function receiveLayers(socket,read,dir,verify=checkLayout,onProgress) {
+  const io=channel(socket,read);
+  const header=await io.read(12);
+  const n=header.readUInt32LE(4),k=header.readUInt32LE(8);
+  if(header.toString('latin1',0,4)!=='MGL1'||!n||!k||n>maxMetadata||k>maxMetadata)
+    throw Error('Invalid layer transfer header');
+  const raw=await io.read(n),license=await io.read(k);
+  const manifest=decodeManifest(raw,license,verify);
+  const root=await directory(dir,true);
+  const manifestPath=join(root,manifestName),licensePath=join(root,licenseName);
+  const previous=await small(manifestPath);
+  if(previous&&!isDeepStrictEqual(JSON.parse(previous),manifest))
+    throw Error('Existing V4 manifest differs from coordinator');
+  const notice=await small(licensePath);
+  if(notice&&!notice.equals(license)) throw Error('Existing Mistral license differs from coordinator');
+  if(!notice) await publishSmall(licensePath,license);
+  const result=await transfer(io,root,manifest,receiveBank,onProgress);
+  if(!previous) await publishSmall(manifestPath,raw);
+  await io.write(ack);
+  return result;
+}

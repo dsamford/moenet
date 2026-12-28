@@ -1,0 +1,382 @@
+// One Windows or Linux server accepts pinned enrollment and authenticated
+// worker sessions. The control interface uses only a local IPC endpoint.
+import {createServer as createTls,connect as tlsConnect} from 'node:tls';
+import {createServer as createPipe,createConnection,isIP} from 'node:net';
+import {createHash,randomBytes,X509Certificate} from 'node:crypto';
+import {readFile,writeFile,mkdir,readdir,lstat,rename,unlink} from 'node:fs/promises';
+import {existsSync} from 'node:fs';
+import {execFileSync} from 'node:child_process';
+import {once} from 'node:events';
+import {homedir,hostname,tmpdir} from 'node:os';
+import {join,resolve} from 'node:path';
+import {createAuthority,createWorkerRequest,verifyWorkerRequest,approveWorker,installWorker} from './gpu-setup.mjs';
+import {siteConfig,gpuPlan} from './gpu-plan.mjs';
+import {runSite} from './gpu-sites.mjs';
+import {reader} from '../runtime/wan/transport.mjs';
+import {send,limit} from '../runtime/wan/peer.mjs';
+import {sendLayers,receiveLayers} from '../runtime/wan/gpu-transfer.mjs';
+import {installRoot} from '../runtime/wan/gpu-bin.mjs';
+
+const enroll='moenet-enroll/1',work='moenet-worker/1';
+const fresh=()=>randomBytes(16).toString('hex');
+const sha=buf=>createHash('sha256').update(buf).digest('hex');
+const workerId=r=>sha(Buffer.from(r.publicKey,'base64')).slice(0,16);
+const json=async file=>JSON.parse(await readFile(file,'utf8'));
+const pkg=await json(join(installRoot,'package.json'));
+const windows=process.platform==='win32';
+const home=windows?join(process.env.LOCALAPPDATA??homedir(),'Moenet'):join(homedir(),'.local','share','moenet');
+export const defaultState=join(home,'trial');
+export const defaultPort=pkg.moenet.registrationPort;
+const serverName='coordinator.moenet.test',clientName='linux.moenet.test';
+const pipeName=()=>join(windows?'\\\\.\\pipe':tmpdir(),'moenet-admin-'+fresh());
+const tlsSettings={minVersion:'TLSv1.3',maxVersion:'TLSv1.3'};
+const ttl=300000;
+
+async function privateDir(dir) {
+  if(!existsSync(dir)) {
+    await mkdir(dir,{recursive:true,mode:0o700});
+    if(windows) {
+      const sys=join(process.env.SystemRoot,'System32');
+      const opts={encoding:'utf8',windowsHide:true};
+      const sid=execFileSync(join(sys,'whoami.exe'),['/user','/fo','csv','/nh'],opts).match(/S-1-[0-9-]+/)?.[0];
+      if(!sid) throw Error('Cannot identify private directory owner');
+      execFileSync(join(sys,'icacls.exe'),[dir,'/inheritance:r','/grant:r','*'+sid+':(OI)(CI)F'],opts);
+    }
+  }
+  const stat=await lstat(dir);
+  if(!stat.isDirectory()||(!windows&&(stat.uid!==process.getuid()||(stat.mode&0o077))))
+    throw Error('Use a private, user-owned state directory (0700)');
+}
+
+async function save(file,value) {
+  const temp=file+'.'+fresh()+'.tmp';
+  await writeFile(temp,JSON.stringify(value,null,2)+'\n',{mode:0o600,flag:'wx'});
+  await rename(temp,file);
+}
+
+async function put(socket,msg) {
+  const body=Buffer.from(JSON.stringify(msg));
+  if(body.length>65536) throw Error('Registration message too large');
+  const len=Buffer.alloc(4);
+  len.writeUInt32BE(body.length);
+  await limit(send(socket,Buffer.concat([len,body])),15000);
+}
+async function get(read,timeout=15000) {
+  const length=(await limit(read(4),timeout)).readUInt32BE();
+  if(length<2||length>65536) throw Error('Invalid registration frame');
+  return JSON.parse(await limit(read(length),15000));
+}
+function socketOptions(socket) {
+  socket.on('error',()=>{});
+  socket.setNoDelay(true);
+  socket.setKeepAlive(true,20000);
+}
+function describe(r) {
+  return {id:workerId(r),hostname:r.hostname,devices:r.linuxDevices};
+}
+const format=e=>String(e.message??e).replace(/[\x00-\x1f\x7f-\x9f]/g,' ').slice(0,300);
+async function credentials(dir,role) {
+  const [key,cert,ca]=await Promise.all([role+'.key',role+'.crt','ca.crt'].map(f=>readFile(join(dir,f))));
+  return {key,cert,ca};
+}
+
+export async function control(state,message) {
+  const {pipe,token}=await json(join(state,'control.json')).catch(()=>{throw Error('No running server in '+state);});
+  const socket=createConnection(pipe);
+  socket.on('error',()=>{});
+  try {
+    await limit(once(socket,'connect'),4000);
+    await put(socket,{...message,token});
+    const result=await get(reader(socket),45000);
+    if(result.error) throw Error(result.error);
+    return result.value;
+  } finally {socket.destroy();}
+}
+
+export async function startServer(opts,{sendFiles=sendLayers,run=runSite,log=console.log}={}) {
+  const state=resolve(opts.state??defaultState);
+  await privateDir(state);
+  const bind={host:opts.bind??'127.0.0.1',port:Number(opts.port??defaultPort)};
+  if(!isIP(bind.host)||!Number.isInteger(bind.port)||bind.port<1||bind.port>65535) throw Error('Invalid bind IP or port');
+  const windowsDevice=opts['windows-device']??'Vulkan0';
+  if(!/^Vulkan(0|[1-9]\d*)$/.test(windowsDevice)) throw Error('Invalid coordinator GPU');
+  const dir=resolve(opts['model-dir']??join(home,'models','phase0','chain4'));
+  const head=resolve(opts.head??join(home,'models','mtp-NemoChonk-Nano-95B-A7B-Preview-MXFP4.gguf'));
+  const tls=join(state,'authority');
+  const store=join(state,'workers');
+  const ctl=join(state,'control.json');
+  if(existsSync(ctl)&&await control(state,{command:'list'}).catch(()=>null))
+    throw Error('This server state is already in use');
+  if(!existsSync(tls)) await createAuthority(tls);
+  const keys=await credentials(tls,'coordinator');
+  const pin=sha(new X509Certificate(keys.cert).raw);
+  await mkdir(store,{recursive:true,mode:0o700});
+  const members=new Map(),pending=new Map(),live=new Map(),clients=new Set(),last=new Map();
+  let running,stopped=false;
+  for(const file of await readdir(store)) {
+    if(!/^[0-9a-f]{16}\.json$/.test(file)) continue;
+    const m=await json(join(store,file));
+    const id=workerId(m.request);
+    if(file!==id+'.json') throw Error('Wrong registration record');
+    if(!m.revoked) members.set(id,m);
+  }
+  const config=r=>({site:'windows',dir,head,tls,windowsDevice,linuxDevices:r.linuxDevices,
+    network:{server:{bind,advertise:r.linux.advertise}}});
+  function status() {
+    return {bind,pin,dir,pending:Array.from(pending.values(),p=>({...describe(p.request),ip:p.ip,expires:p.expires})),
+      workers:Array.from(members,([id,m])=>({...describe(m.request),status:live.get(id)?.status??'offline',
+        allowInference:live.get(id)?.allowInference??false,progress:live.get(id)?.progress,last:last.get(id)}))};
+  }
+
+  async function command({command,id,tokens,out,reference}) {
+    if(command==='list') return status();
+    if(command==='stop') return 'Stopping registration server';
+    if(!/^[a-f0-9]{16}$/.test(id)) throw Error('Use the complete 16-character worker code');
+    const file=join(store,id+'.json');
+    if(command==='approve'||command==='deny') {
+      const entry=pending.get(id);
+      if(!entry||entry.expires<=Date.now()) throw Error('No pending request with that code');
+      pending.delete(id);
+      if(command==='deny') {
+        entry.resolve(null);
+        return 'Denied '+id;
+      }
+      try {
+        const request=entry.request;
+        const response=await approveWorker(tls,request);
+        const member={request,response,fingerprint:sha(new X509Certificate(response.linux).raw)};
+        await save(file,member);
+        members.set(id,member);
+        entry.resolve(member);
+        log('Approved '+id+' '+request.hostname);
+        return 'Approved '+id;
+      } catch(error) {entry.resolve(null);throw error;}
+    }
+    const m=members.get(id);
+    if(!m) throw Error('Unknown worker');
+    if(command==='revoke') {
+      members.delete(id);
+      live.get(id)?.socket.destroy();
+      await save(file,{request:m.request,revoked:true});
+      return 'Revoked '+id;
+    }
+    if(command!=='run') throw Error('Unknown control command');
+    if(!windows&&run===runSite) throw Error('This trial uses a Windows RTX 5090 for the decoder');
+    const current=live.get(id);
+    if(!current?.allowInference||current.status!=='ready'||running)
+      throw Error('Need an idle worker started with --allow-inference and an idle coordinator');
+    gpuPlan(tokens);
+    if(!out||existsSync(out)) throw Error('Specify a new report path with --out');
+    running=id;
+    current.status='starting';
+    current.start({tokens,out,reference});
+    return 'Starting '+id+' with '+tokens+' input tokens';
+  }
+
+  async function registration(socket,read) {
+    const request=await get(read);
+    verifyWorkerRequest(request);
+    if(!request.hostname) throw Error('Expected signed worker hostname');
+    const id=workerId(request);
+    const existing=members.get(id);
+    async function reply(member) {
+      await put(socket,member?{response:member.response,windowsDevice,bind}:{denied:true});
+    }
+    if(existing&&existing.request.signature===request.signature) return reply(existing);
+    if(existing||pending.has(id)||existsSync(join(store,id+'.json'))||pending.size>=16||members.size>=64)
+      return reply(null);
+    const {promise,resolve}=Promise.withResolvers();
+    const expires=Date.now()+ttl;
+    pending.set(id,{request,resolve,ip:socket.remoteAddress,expires});
+    log('PENDING '+id+' '+request.hostname+' from '+socket.remoteAddress+' '+request.linuxDevices.join(','));
+    log('Compare the code on the worker. Use approve '+id+' or deny '+id+' within five minutes.');
+    const timer=setTimeout(()=>resolve(null),ttl);
+    socket.once('close',()=>resolve(null));
+    socket.once('end',()=>resolve(null));
+    try {await reply(await promise);}
+    finally {clearTimeout(timer);pending.delete(id);}
+  }
+
+  async function worker(socket,read) {
+    if(!socket.authorized) throw Error('Worker certificate required');
+    const peer=socket.getPeerX509Certificate();
+    if(!peer?.checkHost(clientName,{subject:'never',wildcards:false})) throw Error('Wrong worker role');
+    const proof=sha(peer.raw);
+    const {id,allowInference,syncOnly}=await get(read);
+    const member=members.get(id);
+    if(!member||member.fingerprint!==proof||live.has(id)) throw Error('Unregistered or already connected worker');
+    const {promise,resolve:start}=Promise.withResolvers();
+    const current={socket,status:'syncing',allowInference:allowInference===true&&!syncOnly,start};
+    live.set(id,current);
+    socket.once('close',()=>start(null));
+    socket.once('end',()=>start(null));
+    try {
+      const cfg=config(member.request);
+      siteConfig(cfg);
+      const file=join(store,id+'.local.json');
+      await save(file,cfg);
+      await put(socket,{accepted:true,windowsDevice});
+      log('Sending assigned layers to '+id);
+      const result=await sendFiles(socket,read,dir,undefined,p=>{current.progress=p;});
+      delete current.progress;
+      await put(socket,{ready:true});
+      last.set(id,'Synchronized. Sent '+result.transferredBytes+' bytes');
+      log('Synchronized '+id+' bytes sent '+result.transferredBytes);
+      if(syncOnly) return;
+      current.status='ready';
+      const task=await promise;
+      if(!task||socket.destroyed) return;
+      current.status='running';
+      await put(socket,{tokens:task.tokens});
+      await run({...task,config:file,execute:true},{socket,read});
+      last.set(id,'Report written to '+task.out);
+      log('Finished '+id+' report '+task.out);
+    } catch(error) {
+      last.set(id,format(error));
+      throw error;
+    } finally {
+      if(running===id) running=undefined;
+      live.delete(id);
+    }
+  }
+
+  // The enrollment protocol accepts no certificates as authority. It can
+  // request approval only. All model bytes require a fresh authenticated
+  // session AND an exact match in the locally approved certificate list.
+  const server=createTls({...tlsSettings,...keys,requestCert:true,rejectUnauthorized:false,
+    ALPNProtocols:[enroll,work],handshakeTimeout:10000},socket=>{
+    socketOptions(socket);
+    const read=reader(socket,true);
+    const session=socket.alpnProtocol===enroll?registration:socket.alpnProtocol===work?worker:null;
+    if(!session) return socket.destroy();
+    session(socket,read).then(()=>socket.end(),e=>{
+      log('Session closed '+socket.remoteAddress+' '+format(e));
+      socket.destroy();
+    });
+  });
+  server.maxConnections=48;
+  server.on('connection',s=>{
+    clients.add(s);
+    s.once('close',()=>clients.delete(s));
+    s.on('error',()=>{});
+  });
+
+  const pipe=pipeName(),token=fresh();
+  const admin=createPipe(s=>{
+    s.on('error',()=>{});
+    (async()=>{
+      const msg=await get(reader(s),5000);
+      if(msg.token!==token) throw Error('Invalid local control token');
+      const value=await command(msg);
+      await put(s,{value});
+      if(msg.command==='stop') void close();
+    })().catch(e=>put(s,{error:format(e)}).catch(()=>{})).finally(()=>s.end());
+  });
+  async function close() {
+    if(stopped) return;
+    stopped=true;
+    for(const p of pending.values()) p.resolve(null);
+    for(const s of clients) s.destroy();
+    for(const s of [server,admin]) if(s.listening) s.close();
+    if((await json(ctl).catch(()=>null))?.token===token) await unlink(ctl);
+  }
+  try {
+    server.listen({...bind,exclusive:true});
+    await once(server,'listening');
+    admin.listen(pipe);
+    await once(admin,'listening');
+    await save(ctl,{pipe,token});
+  } catch(e) {await close();throw e;}
+  log('Moenet listening on '+bind.host+':'+bind.port+' using '+dir);
+  log('Server certificate SHA-256 pin '+pin);
+  return {pin,close,status};
+}
+
+async function dial(target,pin,keys) {
+  const protocol=keys?work:enroll;
+  // Bootstrap trust uses a mandatory out-of-band leaf fingerprint.
+  // Before sending any request, check the pin, role, ALPN and lifetime.
+  const socket=tlsConnect({...tlsSettings,...keys,...target,servername:serverName,
+    ALPNProtocols:[protocol],rejectUnauthorized:Boolean(keys)});
+  socketOptions(socket);
+  try {
+    await limit(once(socket,'secureConnect'),15000);
+    const cert=socket.getPeerX509Certificate();
+    if(socket.alpnProtocol!==protocol||!cert||sha(cert.raw)!==pin||
+       !cert.checkHost(serverName,{subject:'never',wildcards:false})||
+       Date.parse(cert.validFrom)>Date.now()||Date.parse(cert.validTo)<Date.now())
+      throw Error('Server pin, certificate lifetime or role mismatch');
+    return {socket,read:reader(socket,true)};
+  } catch(e) {socket.destroy();throw e;}
+}
+
+export async function joinServer(opts,{receiveFiles=receiveLayers,run=runSite,log=console.log}={}) {
+  const state=resolve(opts.state??defaultState);
+  await privateDir(state);
+  const tls=join(state,'worker-tls'),enrollment=join(state,'enrollment.json');
+  const file=join(state,'site.local.json');
+  if(opts['allow-inference']&&opts['sync-only']) throw Error('Choose sync only or allow inference');
+  let saved;
+  if(existsSync(enrollment)) {
+    saved=await json(enrollment);
+    // A typo in the initial pin must be correctable before enrollment.
+    // Once installed, changing trust requires a new private state directory.
+    if(opts.pin&&!existsSync(file)&&/^[0-9a-f]{64}$/i.test(opts.pin)) saved.pin=opts.pin.toLowerCase();
+    if((opts.join&&saved.host!==opts.join)||(opts.pin&&saved.pin!==opts.pin.toLowerCase())||
+        (opts.port&&saved.port!==Number(opts.port))||
+        (opts.hostname&&saved.request.hostname!==opts.hostname)||
+        (opts['model-dir']&&resolve(opts['model-dir'])!==saved.dir)||
+        (opts['linux-devices']&&saved.request.linuxDevices.join(',')!==opts['linux-devices']))
+      throw Error('Enrollment settings changed. Use a fresh --state directory to register again');
+  } else {
+    if(!opts.join||!/^[0-9a-f]{64}$/i.test(opts.pin??'')) throw Error('First join requires --join HOST --pin SHA256');
+    const advertise={host:opts.join,port:Number(opts.port??defaultPort)};
+    const linux={bind:{host:'0.0.0.0',port:advertise.port},advertise};
+    const request=await createWorkerRequest(tls,{hostname:opts.hostname??hostname(),
+      linux,linuxDevices:(opts['linux-devices']??'Vulkan0').split(',')});
+    saved={...advertise,pin:opts.pin.toLowerCase(),request,dir:resolve(opts['model-dir']??join(state,'chain4'))};
+    await save(enrollment,saved);
+  }
+  const {request,host,port,pin,dir}=saved;
+  const id=workerId(request),target={host,port};
+  if(!existsSync(file)) {
+    const {socket,read}=await dial(target,pin);
+    try {
+      log('Registration code '+id+' for '+request.hostname+'. Compare on the server before approval.');
+      await put(socket,request);
+      const {response,denied,windowsDevice,bind}=await get(read,ttl+15000);
+      if(denied) throw Error('Registration denied or expired');
+      const cfg={site:'linux',tls,dir,windowsDevice,linuxDevices:request.linuxDevices,
+        network:{server:{bind,advertise:target}}};
+      siteConfig(cfg);
+      await save(enrollment,saved);
+      await installWorker(tls,request,response);
+      await save(file,cfg);
+    } finally {socket.destroy();}
+  }
+
+  const {socket,read}=await dial(target,pin,await credentials(tls,'linux'));
+  try {
+    const allowInference=Boolean(opts['allow-inference']);
+    await put(socket,{id,allowInference,syncOnly:Boolean(opts['sync-only'])});
+    const accepted=await get(read);
+    if(!accepted.accepted||accepted.windowsDevice!==(await json(file)).windowsDevice)
+      throw Error('Unexpected coordinator or GPU assignment');
+    log('Approved worker '+id+'. Checking the local model files.');
+    let last='';
+    const result=await receiveFiles(socket,read,dir,undefined,({file,received,total})=>{
+      const pct=Math.floor(received*100/total);
+      const step=file+' '+Math.floor(pct/5);
+      if(step!==last) log(file+' '+pct+'%');
+      last=step;
+    });
+    if(!(await get(read,600000)).ready) throw Error('Missing layer confirmation');
+    log('Synchronized '+id+'. Received '+result.transferredBytes+' bytes. Reused '+result.reusedBytes+'.');
+    if(opts['sync-only']) return result;
+    log(allowInference?'Ready for one inference trial':'Connected with GPU execution disabled');
+    const task=await get(read,24*60*60*1000);
+    if(!allowInference) throw Error('Inference requires local --allow-inference');
+    gpuPlan(task.tokens);
+    await run({config:file,execute:true,tokens:task.tokens},{socket,read});
+  } finally {socket.destroy();}
+}

@@ -9,7 +9,8 @@ import {createServer} from 'node:net';
 import {fileURLToPath} from 'node:url';
 import {header,ledger,shape,profiles,segmentRowBytes} from './network.mjs';
 import {encodeResidual,decodeResidual} from './residual.mjs';
-const segmentBinary=fileURLToPath(new URL('../../.cache/wan-engine/moenet-segment.exe',import.meta.url));
+import {gpuBin} from './gpu-bin.mjs';
+const segmentBinary=join(gpuBin('win32'),'moenet-segment.exe');
 
 export const binary=fileURLToPath(new URL('../../.cache/wan-engine/moenet-bank.exe',import.meta.url));
 export const engine=fileURLToPath(new URL('../../.cache/wan-engine/llama-server.exe',import.meta.url));
@@ -86,8 +87,8 @@ export function launch({index,device,blocks,segment=false,compact=false,chain=fa
       env.WSLENV=[env.WSLENV,'MOENET_CONTEXT','MOENET_COMPACT','MOENET_CHAIN','OMP_WAIT_POLICY','KMP_BLOCKTIME']
         .filter(Boolean).join(':');
     } else {
-      const build=device==='CPU'?'moenet-phase0':'moenet-phase0-vulkan';
-      exe=join(homedir(),'.cache',build,'build','bin','moenet-segment');
+      const bin=device==='CPU'?join(homedir(),'.cache','moenet-phase0','build','bin'):gpuBin();
+      exe=join(bin,'moenet-segment');
     }
   }
   const child=spawn(exe,[model,device,String(threads),blocks.join(','),...(secondModel?[secondModel]:[])],{env,windowsHide:true,stdio:'pipe'});

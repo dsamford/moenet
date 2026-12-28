@@ -8,6 +8,12 @@ results/local/
 dist/
 deploy/
 *.local.json
+control.json
+enrollment.json
+request.json
+response.json
+**/worker-tls/
+**/authority/
 *.key
 *.crt
 *.pem

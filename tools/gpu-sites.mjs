@@ -4,17 +4,19 @@ import {createHash,createPrivateKey,X509Certificate} from 'node:crypto';
 import {execFile} from 'node:child_process';
 import {promisify,parseArgs} from 'node:util';
 import {readFile,writeFile,stat,lstat} from 'node:fs/promises';
-import {join,resolve} from 'node:path';
-import {homedir} from 'node:os';
+import {join} from 'node:path';
+import {gpuBin} from '../runtime/wan/gpu-bin.mjs';
+import {checkLayout} from '../runtime/wan/gpu-transfer.mjs';
+export {checkLayout};
 import {pathToFileURL} from 'node:url';
 import {gpuPlan,siteConfig} from './gpu-plan.mjs';
 import {stageFixture,validatePrefixes,controlIdentity,validateControl,firstPrefixDifference} from './native-long.mjs';
-import {chainFiles,parity} from './native-parity.mjs';
+import {parity} from './native-parity.mjs';
 import {validateGroups} from '../runtime/wan/chain-protocol.mjs';
 import {startGpuListener,connectGpuSite} from '../runtime/wan/gpu-site.mjs';
 import {startCluster} from '../runtime/wan/transport.mjs';
 import {openDecoder,mtp} from '../runtime/wan/decoder.mjs';
-import {digest,validateLayout} from '../runtime/wan/layout.mjs';
+import {digest} from '../runtime/wan/layout.mjs';
 import {pinned} from '../runtime/wan/suite.mjs';
 import {profiles} from '../runtime/wan/network.mjs';
 
@@ -66,15 +68,6 @@ export function describeSite(config,tokens) {
   return {site:config.site,promptTokens:tokens,context,roles,network:config.network};
 }
 
-export function checkLayout(manifest) {
-  assert.equal(validateLayout(manifest,Number.MAX_SAFE_INTEGER,pinned),28);
-  assert.equal(manifest.version,4);
-  assert.deepEqual([[manifest.spineBytes,manifest.spineSha256],
-    ...manifest.banks.map(b=>[b.bytes,b.sha256])],chainFiles,'Unexpected V4 shard identities');
-  if(manifest.banks.some(b=>b.codec!==undefined)||manifest.devices!==undefined)
-    throw Error('Use a pristine direct V4 split manifest');
-}
-
 async function checkFile(path,bytes,hash) {
   const info=await stat(path);
   if(!info.isFile()||info.size!==bytes||await digest(path)!==hash) throw Error('Wrong model artifact '+path);
@@ -98,7 +91,7 @@ export async function preflight(config,tokens,checkingOnly) {
   const windows=config.site==='windows';
   if(process.platform!==(windows?'win32':'linux')||process.arch!=='x64')
     throw Error('Run each config on the matching x64 site');
-  const bin=windows?resolve('.cache/wan-engine'):join(homedir(),'.cache','moenet-phase0-vulkan','build','bin');
+  const bin=gpuBin();
   const ext=windows?'.exe':'';
   const info=await promisify(execFile)(join(bin,'moenet-vulkan-info'+ext),[],{windowsHide:true,timeout:60000});
   const gpu=checkInventory(JSON.parse(info.stdout),config,plan);
@@ -177,11 +170,12 @@ export function evidence(row,fixture,plan,owners,reference) {
     localParity:comparison?comparison.equal&&comparison.firstPrefixDifference===null:null,comparison};
 }
 
-async function run(values) {
+export async function runSite(values,channel) {
   const {config:path,check,describe,execute,reference,out}=values;
   if(!path||!values.tokens||[check,describe,execute].filter(Boolean).length!==1)
     throw Error('Supply --config FILE --tokens N and one of --describe, --check or --execute');
   const config=await json(path);
+  if(execute&&Boolean(config.network?.server)!==Boolean(channel)) throw Error('Registered trials execute through the server run command');
   const tokens=Number(values.tokens);
   const windows=config.site==='windows';
   if(((!execute||!windows)&&(out||reference))||(execute&&windows&&!out))
@@ -206,15 +200,14 @@ async function run(values) {
   for(const signal of ['SIGINT','SIGTERM']) process.once(signal,interrupt);
   try {
     if(!windows) {
-      listener=await startGpuListener(manifest,site,config.dir);
-      console.error(JSON.stringify({bind:config.network.linux.bind,workers:site.workers.length}));
-      console.error('Linux site listening. Start the Windows site.');
+      listener=await startGpuListener(manifest,site,config.dir,undefined,channel);
+      if(!channel) console.error('Linux site listening. Start the Windows site.');
       if(process.exitCode===130) return;
       await listener.done;
       return;
     }
     const {owners}=site;
-    route=await connectGpuSite(manifest,site,config.dir);
+    route=await connectGpuSite(manifest,site,config.dir,undefined,channel);
     if(process.exitCode===130) return;
     hub=await startCluster(owners,null,null,null,null,route);
     decoder=await openDecoder(join(config.dir,manifest.spine),2,hub,config.head,fixture.inputs,site.context,
@@ -242,5 +235,5 @@ async function run(values) {
 if(process.argv[1]&&pathToFileURL(process.argv[1]).href===import.meta.url) {
   const {values}=parseArgs({options:{config:{type:'string'},tokens:{type:'string'},out:{type:'string'},
     reference:{type:'string'},describe:{type:'boolean'},check:{type:'boolean'},execute:{type:'boolean'}}});
-  await run(values);
+  await runSite(values);
 }

@@ -1,0 +1,94 @@
+import {parseArgs} from 'node:util';
+import {spawnSync} from 'node:child_process';
+import {createHash} from 'node:crypto';
+import {createReadStream} from 'node:fs';
+import {readFile} from 'node:fs/promises';
+import {join,resolve} from 'node:path';
+import {setTimeout as delay} from 'node:timers/promises';
+import {gpuBin,installRoot,bundleFile} from '../runtime/wan/gpu-bin.mjs';
+import {startServer,joinServer,control,defaultState,defaultPort} from './gpu-registration.mjs';
+import {setupMain} from './gpu-setup.mjs';
+import {runSite} from './gpu-sites.mjs';
+
+const help=[
+  'Moenet GPU trial. Use moenet.cmd on Windows or ./moenet on Linux.',
+  '  --server --bind IP [--port N] [--model-dir DIR] [--head FILE] [--windows-device Vulkan0]',
+  '  --join HOST --pin SHA256 [--port N] [--hostname NAME] [--linux-devices Vulkan0,Vulkan1]',
+  '              [--model-dir DIR] [--sync-only | --allow-inference]',
+  '  --worker [--sync-only | --allow-inference]  Reconnect with existing credentials',
+  '  watch | list | approve CODE | deny CODE | revoke CODE | stop',
+  '  run CODE --tokens 16384 --out FILE [--reference FILE]',
+  '  inventory | verify | setup --help',
+  '  describe | check | execute  --config FILE --tokens N [--reference FILE --out FILE]',
+  '  Registration defaults to TCP '+defaultPort+' and state directory '+defaultState+'.',
+  '  Use --state DIR for separate identities. Confirm worker codes over a trusted channel.',
+  '  Approval authorizes transfer of the assigned model layers. No GPU runs at registration.'
+].join('\n');
+
+async function verify() {
+  const info=JSON.parse(await readFile(bundleFile,'utf8'));
+  if(info.platform!==process.platform||info.arch!==process.arch) throw Error('Wrong platform bundle');
+  const files=Object.entries(info.sha256);
+  if(!files.length) throw Error('Empty bundle manifest');
+  for(const [name,expected] of files) {
+    if(!/^[a-zA-Z0-9._/-]+$/.test(name)||name.includes('..')||name.startsWith('/')) throw Error('Bad manifest path');
+    const hash=createHash('sha256');
+    for await(const b of createReadStream(join(installRoot,name))) hash.update(b);
+    if(hash.digest('hex')!==expected) throw Error('File checksum mismatch '+name);
+  }
+  console.log('Verified '+files.length+' files in '+info.version+' '+info.platform+' '+info.arch);
+}
+
+async function main([command,...args]) {
+  if(['--watch','--list','--approve','--deny','--revoke','--stop'].includes(command)) command=command.slice(2);
+  if(!command||command==='--help'||command==='help') return console.log(help);
+  if(command==='verify') return verify();
+  if(command==='setup') return setupMain(args);
+  if(command==='inventory') {
+    const bin=join(gpuBin(),'moenet-vulkan-info'+(process.platform==='win32'?'.exe':''));
+    const result=spawnSync(bin,[],{windowsHide:true,stdio:'inherit'});
+    if(result.error) throw result.error;
+    process.exitCode=result.status??1;
+    return;
+  }
+  const commands={
+    '--server':['bind','port','model-dir','head','windows-device','state'],
+    '--join':['port','hostname','pin','linux-devices','model-dir','state','sync-only','allow-inference'],
+    '--worker':['state','sync-only','allow-inference'],
+    run:['tokens','out','reference','state'],watch:['state'],list:['state'],stop:['state'],
+    approve:['state'],deny:['state'],revoke:['state'],
+    check:['config','tokens'],describe:['config','tokens'],execute:['config','tokens','out','reference']
+  };
+  if(!Object.hasOwn(commands,command)) throw Error('Unknown command. Run --help');
+  const positional=['--join','approve','deny','revoke','run'].includes(command);
+  const options=Object.fromEntries(commands[command].map(k=>[k,{type:['sync-only','allow-inference'].includes(k)?'boolean':'string'}]));
+  const {values:v,positionals}=parseArgs({args,options,allowPositionals:positional});
+  if(positionals.length!==Number(positional)) throw Error('Expected a single '+(command==='--join'?'hostname':'worker code'));
+  if(command==='--server') {
+    const server=await startServer(v);
+    for(const sig of ['SIGINT','SIGTERM']) process.once(sig,()=>void server.close());
+    return;
+  }
+  if(command==='--join'||command==='--worker') return joinServer({...v,join:positionals[0]});
+  if(['describe','check','execute'].includes(command)) return runSite({...v,[command]:true});
+  const state=resolve(v.state??defaultState);
+  if(command==='watch') {
+    let prev='';
+    for(;;) {
+      const status=await control(state,{command:'list'});
+      const text=JSON.stringify(status,null,2);
+      if(text!==prev) console.log(new Date().toISOString(),text);
+      prev=text;
+      await delay(1500);
+    }
+  }
+  const id=positionals[0]?.toLowerCase();
+  const result=await control(state,{command,id,tokens:v.tokens&&Number(v.tokens),
+    out:v.out&&resolve(v.out),reference:v.reference&&resolve(v.reference)});
+  console.log(typeof result==='string'?result:JSON.stringify(result,null,2));
+}
+
+main(process.argv.slice(2)).catch(e=>{
+  console.error('Moenet error. '+e.message);
+  process.exitCode=1;
+});
