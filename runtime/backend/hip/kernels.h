@@ -466,27 +466,66 @@ __global__ __launch_bounds__(256) void group_kernel(const int32_t *__restrict__ 
 __global__ __launch_bounds__(256) void cache_kernel(const float *__restrict__ x,uint16_t *__restrict__ cache,uint32_t pos,uint32_t rows,uint32_t n) {
     for(uint64_t i=blockIdx.x*256ull+threadIdx.x;i<uint64_t(rows)*n;i+=gridDim.x*256ull) cache[uint64_t(pos)*n+i]=to_half(x[i]);
 }
-// score[t][c] for c <= end + t, minus infinity after it
+// Dot products of one cached vector of D halves with DOTS vectors q in shared memory. The
+// vector is loaded once, 32 halves at a time, so that the loads wait together. D is a
+// multiple of 32, at most KEY.
+constexpr uint32_t DOTS=16,KEY=256;
+__device__ __forceinline__ void dots(const float4 *q,const uint16_t *k,uint32_t D,float (&out)[DOTS]) {
+    float4 acc[DOTS];
+#pragma unroll
+    for(uint32_t j=0;j<DOTS;j++) acc[j]=make_float4(0,0,0,0);
+    const auto low=[](uint32_t u) {return half(uint16_t(u));};
+    const auto high=[](uint32_t u) {return half(uint16_t(u>>16));};
+    for(uint32_t e=0;e<D;e+=32) {
+        uint4 a[4];
+#pragma unroll
+        for(uint32_t i=0;i<4;i++) a[i]=reinterpret_cast<const uint4 *>(k+e)[i];
+#pragma unroll
+        for(uint32_t i=0;i<4;i++) {
+            const float4 v=make_float4(low(a[i].x),high(a[i].x),low(a[i].y),high(a[i].y)),w=make_float4(low(a[i].z),high(a[i].z),low(a[i].w),high(a[i].w));
+#pragma unroll
+            for(uint32_t j=0;j<DOTS;j++) {
+                const float4 b=q[(j*D+e)/4+2*i],c=q[(j*D+e)/4+2*i+1];
+                acc[j].x=fmaf(b.x,v.x,acc[j].x); acc[j].y=fmaf(b.y,v.y,acc[j].y); acc[j].z=fmaf(b.z,v.z,acc[j].z); acc[j].w=fmaf(b.w,v.w,acc[j].w);
+                acc[j].x=fmaf(c.x,w.x,acc[j].x); acc[j].y=fmaf(c.y,w.y,acc[j].y); acc[j].z=fmaf(c.z,w.z,acc[j].z); acc[j].w=fmaf(c.w,w.w,acc[j].w);
+            }
+        }
+    }
+#pragma unroll
+    for(uint32_t j=0;j<DOTS;j++) out[j]=(acc[j].x+acc[j].y)+(acc[j].z+acc[j].w);
+}
+// score[t][c] for c < end+rows. A block does 256 positions for 4 rows of up to 4 heads.
 __global__ __launch_bounds__(256) void score_kernel(const uint16_t *__restrict__ index,const float *__restrict__ iq,const float *__restrict__ iw,float *__restrict__ score,
         uint32_t end,uint32_t rows,uint32_t G,uint32_t I) {
-    const uint32_t held=end+rows;
+    __shared__ float4 q[DOTS*KEY/4];
+    __shared__ float weight[DOTS];
+    const uint32_t held=end+rows,me=threadIdx.x,c=blockIdx.x*256+me,t0=blockIdx.y*4;
+    for(uint32_t i=me;i<DOTS*I/4;i+=256) {
+        const uint32_t j=i/(I/4),t=t0+j/4,g=j%4;
+        q[i]=t<rows && g<G?reinterpret_cast<const float4 *>(iq+(uint64_t(t)*G+g)*I)[i%(I/4)]:make_float4(0,0,0,0);
+    }
+    if(me<DOTS) weight[me]=t0+me/4<rows && me%4<G?iw[uint64_t(t0+me/4)*G+me%4]:0.f;
+    __syncthreads();
+    if(c>=held) return;
     const float scale=1.f/sqrtf(float(G*I));
-    for(uint64_t i=blockIdx.x*256ull+threadIdx.x;i<uint64_t(rows)*held;i+=gridDim.x*256ull) {
-        const uint32_t t=uint32_t(i/held),c=uint32_t(i%held);
-        if(c>end+t) {score[i]=-INFINITY; continue;}
+    float z[DOTS];
+    dots(q,index+uint64_t(c)*I,I,z);
+#pragma unroll
+    for(uint32_t r=0;r<4;r++) {
+        const uint32_t t=t0+r;
+        if(t>=rows) break;
         float s=0;
-        for(uint32_t g=0;g<G;g++) {
-            float part[4]={0,0,0,0};
-            for(uint32_t e=0;e<I;e++) part[e&3]=fmaf(iq[(uint64_t(t)*G+g)*I+e],half(index[uint64_t(c)*I+e]),part[e&3]);
-            s=fmaf(fmaxf((part[0]+part[1])+(part[2]+part[3]),0.f),iw[t*G+g],s);
-        }
-        score[i]=s*scale;
+#pragma unroll
+        for(uint32_t g=0;g<4;g++) s=fmaf(fmaxf(z[r*4+g],0.f),weight[r*4+g],s);
+        score[uint64_t(t)*held+c]=c>end+t?-INFINITY:s*scale;
     }
 }
-// The `topk` largest scores of a row, ties to the lowest position, as ascending
-// positions. A radix search for the cut, then one ordered pass. One block per row.
+// chosen[t]: the topk largest scores in ascending order of position, ties to the lowest
+// position. One block per row. The 4 passes find the smallest score that is still taken.
+// `score` needs 4 more values after its end: the loads take 4 at a time.
+struct __attribute__((packed,aligned(4))) Four {float v[4];};
 __global__ __launch_bounds__(256) void select_kernel(const float *__restrict__ score,int32_t *__restrict__ chosen,int32_t *__restrict__ counts,uint32_t end,uint32_t rows,uint32_t topk) {
-    __shared__ uint32_t bins[256],above[8],equal[8];
+    __shared__ uint32_t bins[256],count[256],total[8];
     const uint32_t t=blockIdx.x,me=threadIdx.x,n=end+t+1,held=end+rows,most=min(held,topk);
     int32_t *out=chosen+uint64_t(t)*most;
     if(n<=topk) {
@@ -499,13 +538,28 @@ __global__ __launch_bounds__(256) void select_kernel(const float *__restrict__ s
         const uint32_t u=__float_as_uint(v+0.f); // -0 counts as 0
         return u>>31?~u:u|0x80000000u;
     };
+    // This thread holds positions base + 1024 b + 4 me + 0..3, for b = 0..3.
+    const auto load=[&](uint32_t base,Four (&f)[4]) {
+#pragma unroll
+        for(uint32_t b=0;b<4;b++) {
+            const uint32_t i=base+1024*b+4*me;
+            if(i<n) f[b]=*reinterpret_cast<const Four *>(s+i);
+        }
+    };
     uint32_t cut=0,left=topk; // still to be taken among the keys that share the prefix
     for(int shift=24;shift>=0;shift-=8) {
         bins[me]=0;
         __syncthreads();
-        for(uint32_t i=me;i<n;i+=256) {
-            const uint32_t k=key(s[i]);
-            if(shift==24 || k>>(shift+8)==cut>>(shift+8)) atomicAdd(&bins[(k>>shift)&255],1u);
+        for(uint32_t base=0;base<n;base+=4096) {
+            Four f[4]={};
+            load(base,f);
+#pragma unroll
+            for(uint32_t b=0;b<4;b++)
+#pragma unroll
+                for(uint32_t e=0;e<4;e++) if(base+1024*b+4*me+e<n) {
+                    const uint32_t k=key(f[b].v[e]);
+                    if(shift==24 || k>>(shift+8)==cut>>(shift+8)) atomicAdd(&bins[(k>>shift)&255],1u);
+                }
         }
         __syncthreads();
         uint32_t b=255,taken=0; // every thread finds the same bin
@@ -514,35 +568,57 @@ __global__ __launch_bounds__(256) void select_kernel(const float *__restrict__ s
         left-=taken;
         __syncthreads();
     }
+    // Counts of 1,024 positions. Low half: larger than the cut. High half: equal to it.
     uint32_t before=0,same=0;
-    const uint32_t wave=me/warpSize;
-    const uint64_t lower=(1ull<<__lane_id())-1;
-    for(uint32_t base=0;base<n;base+=256) {
-        const uint32_t i=base+me,k=i<n?key(s[i]):0;
-        const bool a=i<n && k>cut,e=i<n && k==cut;
-        const uint64_t ab=__ballot(a),eb=__ballot(e);
-        if(__lane_id()==0) {above[wave]=__popcll(ab); equal[wave]=__popcll(eb);}
-        __syncthreads();
-        uint32_t A=before+__popcll(ab&lower),Q=same+__popcll(eb&lower);
-        for(uint32_t w=0;w<256u/warpSize;w++) {
-            if(w<wave) {A+=above[w]; Q+=equal[w];}
-            before+=above[w]; same+=equal[w];
+    const uint32_t team=me/32;
+    for(uint32_t base=0;base<n;base+=4096) {
+        Four f[4]={};
+        load(base,f);
+        for(uint32_t b=0;b<4;b++) {
+            uint32_t mine=0,kind[4];
+#pragma unroll
+            for(uint32_t e=0;e<4;e++) {
+                const uint32_t i=base+1024*b+4*me+e,k=key(f[b].v[e]);
+                kind[e]=i>=n?0u:k>cut?1u:k==cut?1u<<16:0u;
+                mine+=kind[e];
+            }
+            count[me]=mine;
+            __syncthreads();
+            uint32_t at=0;
+            for(uint32_t i=team*32;i<me;i++) at+=count[i];
+            if(me%32==31) total[team]=at+mine;
+            __syncthreads();
+            uint32_t all=0;
+#pragma unroll
+            for(uint32_t i=0;i<8;i++) {if(i==team) at+=all; all+=total[i];}
+            uint32_t A=before+(at&0xffff),Q=same+(at>>16);
+#pragma unroll
+            for(uint32_t e=0;e<4;e++) {
+                if(kind[e]==1 || (kind[e] && Q<left)) out[A+min(Q,left)]=int32_t(base+1024*b+4*me+e);
+                A+=kind[e]&0xffff; Q+=kind[e]>>16;
+            }
+            before+=all&0xffff; same+=all>>16;
+            __syncthreads();
         }
-        if(a || (e && Q<left)) out[A+min(Q,left)]=int32_t(i);
-        __syncthreads();
     }
     if(me==0) counts[t]=int32_t(topk);
 }
-// logit[t][h][i] = Q . K[chosen i] / sqrt(D). 256 threads: 16 heads x 16 positions.
+// logit[t][h][i] = Q . K[chosen i] / sqrt(D). A block does 256 positions for 16 heads.
 __global__ __launch_bounds__(256) void logit_kernel(const float *__restrict__ q,const uint16_t *__restrict__ key,const int32_t *__restrict__ chosen,const int32_t *__restrict__ counts,
         float *__restrict__ logit,uint32_t H,uint32_t D,uint32_t most) {
-    const uint32_t t=blockIdx.y,i=blockIdx.x*16+(threadIdx.x>>4),h=blockIdx.z*16+(threadIdx.x&15);
-    if(h>=H || i>=uint32_t(counts[t])) return;
-    const float *u=q+(uint64_t(t)*H+h)*D;
-    const uint16_t *k=key+uint64_t(chosen[uint64_t(t)*most+i])*D;
-    float part[4]={0,0,0,0};
-    for(uint32_t e=0;e<D;e++) part[e&3]=fmaf(u[e],half(k[e]),part[e&3]);
-    logit[(uint64_t(t)*H+h)*most+i]=((part[0]+part[1])+(part[2]+part[3]))/sqrtf(float(D));
+    __shared__ float4 v[DOTS*KEY/4];
+    const uint32_t me=threadIdx.x,t=blockIdx.y,i=blockIdx.x*256+me,h0=blockIdx.z*DOTS;
+    for(uint32_t j=me;j<DOTS*D/4;j+=256) {
+        const uint32_t h=h0+j/(D/4);
+        v[j]=h<H?reinterpret_cast<const float4 *>(q+(uint64_t(t)*H+h)*D)[j%(D/4)]:make_float4(0,0,0,0);
+    }
+    __syncthreads();
+    if(i>=uint32_t(counts[t])) return;
+    float z[DOTS];
+    dots(v,key+uint64_t(chosen[uint64_t(t)*most+i])*D,D,z);
+    const float scale=1.f/sqrtf(float(D));
+#pragma unroll
+    for(uint32_t j=0;j<DOTS;j++) if(h0+j<H) logit[(uint64_t(t)*H+h0+j)*most+i]=z[j]*scale;
 }
 // Softmax over the chosen positions. One block per row and head. share [t][i][heads
 // rounded up to 8]: all heads of a position side by side, as sums_kernel reads them.
