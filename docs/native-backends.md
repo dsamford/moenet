@@ -148,11 +148,12 @@ States: **tested** on that card, **path tested** (the same path ran correctly on
 | Target | Matrix unit for int8 | int8 dot product | Vendor support | Planned paths | State |
 |---|---|---|---|---|---|
 | CPU | - | - | - | reference | tested, see above |
-| RDNA4 gfx1200, gfx1201 | WMMA | yes (`sudot4`) | ROCm | matrix, dot, baseline | compiled only |
-| RDNA3 gfx1100-1103, 1150, 1151 | WMMA, gfx11 operand form | yes (`sudot4`) | ROCm, most | dot, baseline | compiled only |
-| RDNA2 gfx1030-1032, 1034 | none | yes (`sdot4`) | ROCm: gfx1030 only | dot, baseline | compiled only |
-| RDNA1 gfx1011, gfx1012 | none | yes (`sdot4`) | not listed | dot, baseline | compiled only |
-| RDNA1 gfx1010 | none | **none** | not listed | baseline | compiled only |
+| RDNA4 gfx1201 | WMMA | yes (`sudot4`) | ROCm | matrix, dot, baseline | **tested**, all three paths (R9700) |
+| RDNA4 gfx1200 | WMMA | yes (`sudot4`) | ROCm | matrix, dot, baseline | path tested |
+| RDNA3 gfx1100-1103, 1150, 1151 | WMMA, gfx11 operand form | yes (`sudot4`) | ROCm, most | dot, baseline | path tested |
+| RDNA2 gfx1030-1032, 1034 | none | yes (`sdot4`) | ROCm: gfx1030 only | dot, baseline | baseline path tested, dot compiled only |
+| RDNA1 gfx1011, gfx1012 | none | yes (`sdot4`) | not listed | dot, baseline | baseline path tested, dot compiled only |
+| RDNA1 gfx1010 | none | **none** | not listed | baseline | path tested |
 | Vega 20 gfx906 | none | yes (`sdot4`) | not listed | dot, baseline | compiled only |
 | CDNA gfx908, 90a, 942, 950 | MFMA | yes (`sdot4`) | ROCm | dot, baseline | compiled only |
 | CUDA Ampere sm_80, sm_86 | tensor cores, int8 | see below | CUDA | matrix, baseline | not built |
@@ -162,6 +163,10 @@ States: **tested** on that card, **path tested** (the same path ran correctly on
 | SYCL Xe1 Arc Alchemist (dg2) | XMX | see below | oneAPI | matrix, baseline | not built |
 | SYCL Xe2 Battlemage (bmg) | XMX | see below | oneAPI | matrix, baseline | not built |
 | SYCL Xe-LP (tgl, dg1, rkl, adl) | none | see below | - | baseline | not built |
+
+The AMD paths ran only on an R9700, with 32 lanes per wave. Targets whose dot product is another instruction (`sdot4`)
+count as compiled only for that path, and so do Vega 20 and CDNA altogether, because they have only 64-lane waves.
+Please run `moenet-native-check` on any card that is not marked **tested**.
 
 Where this comes from:
 - AMD instructions: each builtin was compiled for each target with the ROCm 10.1 clang. Dot product support is not
