@@ -166,7 +166,7 @@ struct mnb_segment {
             const uint64_t most=std::min(d.index_top_k,d.capacity),A=uint64_t(d.heads)*d.head_dim;
             keys=Memory(T*d.head_dim*4); values=Memory(T*d.head_dim*4); index_keys=Memory(T*d.index_dim*4);
             iq=Memory(T*d.index_heads*d.index_dim*4); iw=Memory(T*d.index_heads*4);
-            if(d.capacity>d.index_top_k) score=Memory(T*d.capacity*4);
+            if(d.capacity>d.index_top_k) score=Memory(T*d.capacity*4+16);
             chosen=Memory(T*most*4); counts=Memory(T*4); logit=Memory(T*d.heads*most*4); share=Memory(T*most*((d.heads+7)/8*8)*4);
             if(o.bytes<T*A*4) o=Memory(T*A*4);
         }
@@ -257,7 +257,7 @@ struct mnb_segment {
         put(keys,l.key,d.head_dim); put(values,l.value,d.head_dim); put(index_keys,l.index,d.index_dim);
     }
     void scores(const Layer &l,uint32_t pos,uint32_t rows) const {
-        launch(mk::score_kernel,blocks(uint64_t(rows)*(pos+rows)),256,l.index.as<uint16_t>(),iq.f(),iw.f(),score.f(),pos,rows,d.index_heads,d.index_dim);
+        launch(mk::score_kernel,dim3((pos+rows+255)/256,(rows+3)/4),256,l.index.as<uint16_t>(),iq.f(),iw.f(),score.f(),pos,rows,d.index_heads,d.index_dim);
     }
     void select(const Layer &l,uint32_t pos,uint32_t rows) const {
         if(pos+rows>d.index_top_k) scores(l,pos,rows);
@@ -266,7 +266,7 @@ struct mnb_segment {
     // a holds Q; the value sums go to `to`
     void attend(const Layer &l,const float *Q,float *to,uint32_t pos,uint32_t rows) const {
         const uint32_t most=std::min(pos+rows,d.index_top_k);
-        launch(mk::logit_kernel,dim3((most+15)/16,rows,(d.heads+15)/16),256,Q,l.key.as<uint16_t>(),chosen.as<int32_t>(),counts.as<int32_t>(),logit.f(),d.heads,d.head_dim,most);
+        launch(mk::logit_kernel,dim3((most+255)/256,rows,(d.heads+mk::DOTS-1)/mk::DOTS),256,Q,l.key.as<uint16_t>(),chosen.as<int32_t>(),counts.as<int32_t>(),logit.f(),d.heads,d.head_dim,most);
         launch(mk::softmax_kernel,dim3(d.heads,rows),256,logit.f(),counts.as<int32_t>(),share.f(),d.heads,most);
         launch(mk::sums_kernel,dim3((d.head_dim+31)/32,(d.heads+7)/8,rows),256,share.f(),l.value.as<uint16_t>(),chosen.as<int32_t>(),counts.as<int32_t>(),to,d.heads,d.head_dim,most);
     }
@@ -591,6 +591,8 @@ int mnb_segment_create(mnb_device *dev,const mnb_segment_desc *desc,mnb_segment 
         bool recurrent=false;
         for(uint32_t i=0;i<d.n_layers;i++) {
             recurrent|=d.layers[i].mixer==MNB_MIXER_RECURRENT;
+            if(d.layers[i].mixer==MNB_MIXER_ATTENTION)
+                need(d.head_dim%32==0 && d.head_dim<=mk::KEY && d.index_dim%32==0 && d.index_dim<=mk::KEY && d.index_heads<=4,"unsupported attention sizes");
             if(d.layers[i].ffn==MNB_FFN_ROUTED) {
                 need(d.experts<=mk::MAX_EXPERTS && uint64_t(d.experts_used)*d.max_rows<=mk::MAX_JOBS,"too many experts or rows");
                 need(d.latent%32==0 && d.latent<=mk::MAX_ROW,"unsupported latent width");
