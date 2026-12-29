@@ -111,7 +111,7 @@ struct mnb_segment {
 
     // Scratch. Named by what they hold in a decode.
     Memory X,a,q,f,y,h,z,part,jobs_h,codes,scales,ids,weights,groups,order,given; // see allocate()
-    Memory u,m,gate,alpha,beta,o,keys,values,index_keys,iq,iw,score,chosen,counts,logit;
+    Memory u,m,gate,alpha,beta,o,keys,values,index_keys,iq,iw,score,chosen,counts,logit,share;
     std::unique_ptr<Pinned> host;
 
     Layer &layer(int32_t block) {
@@ -120,7 +120,7 @@ struct mnb_segment {
     }
     std::vector<Memory *> scratch() {
         return {&X,&a,&q,&f,&y,&h,&z,&part,&jobs_h,&codes,&scales,&ids,&weights,&groups,&order,&given,
-                &u,&m,&gate,&alpha,&beta,&o,&keys,&values,&index_keys,&iq,&iw,&score,&chosen,&counts,&logit};
+                &u,&m,&gate,&alpha,&beta,&o,&keys,&values,&index_keys,&iq,&iw,&score,&chosen,&counts,&logit,&share};
     }
 
     static uint64_t groups_bytes(uint64_t n) {return 16+n*sizeof(mk::Group);}
@@ -164,7 +164,7 @@ struct mnb_segment {
             keys=Memory(T*d.head_dim*4); values=Memory(T*d.head_dim*4); index_keys=Memory(T*d.index_dim*4);
             iq=Memory(T*d.index_heads*d.index_dim*4); iw=Memory(T*d.index_heads*4);
             if(d.capacity>d.index_top_k) score=Memory(T*d.capacity*4);
-            chosen=Memory(T*most*4); counts=Memory(T*4); logit=Memory(T*d.heads*most*4);
+            chosen=Memory(T*most*4); counts=Memory(T*4); logit=Memory(T*d.heads*most*4); share=Memory(T*most*((d.heads+7)/8*8)*4);
             if(o.bytes<T*A*4) o=Memory(T*A*4);
         }
         host=std::make_unique<Pinned>(T*E*d.streams*4);
@@ -194,6 +194,7 @@ struct mnb_segment {
         else q8?launch(mk::product_kernel<mk::BASELINE,8>,grid,256,p):launch(mk::product_kernel<mk::BASELINE,4>,grid,256,p);
     }
     void floats(const Weight &w,const float *x,float *to,uint64_t ld,uint32_t rows) const {
+        need(w.k%16==0,"this width of a float product is not supported");
         const dim3 grid(uint32_t((w.n+15)/16),(rows+15)/16);
         const uint32_t K=uint32_t(w.k),N=uint32_t(w.n),l=uint32_t(ld);
         const void *p=w.data.p;
@@ -245,7 +246,8 @@ struct mnb_segment {
     void attend(const Layer &l,const float *Q,float *to,uint32_t pos,uint32_t rows) const {
         const uint32_t most=std::min(pos+rows,d.index_top_k);
         launch(mk::logit_kernel,dim3((most+15)/16,rows,(d.heads+15)/16),256,Q,l.key.as<uint16_t>(),chosen.as<int32_t>(),counts.as<int32_t>(),logit.f(),d.heads,d.head_dim,most);
-        launch(mk::value_kernel,dim3(d.heads,rows),256,logit.f(),l.value.as<uint16_t>(),chosen.as<int32_t>(),counts.as<int32_t>(),to,d.heads,d.head_dim,most);
+        launch(mk::softmax_kernel,dim3(d.heads,rows),256,logit.f(),counts.as<int32_t>(),share.f(),d.heads,most);
+        launch(mk::sums_kernel,dim3((d.head_dim+31)/32,(d.heads+7)/8,rows),256,share.f(),l.value.as<uint16_t>(),chosen.as<int32_t>(),counts.as<int32_t>(),to,d.heads,d.head_dim,most);
     }
     void attention(const Layer &l,const float *x,float *to,uint32_t pos,uint32_t rows) const {
         const auto &Q=l.at("attn_q.weight"),&K=l.at("attn_k.weight"),&V=l.at("attn_v.weight"),&W=l.at("indexer.proj.weight"),
@@ -267,7 +269,7 @@ struct mnb_segment {
         launch(mk::conv_kernel,blocks(n),256,u.f(),l.ring.f(),l.f("ssm_conv1d.weight"),m.f(),r);
         launch(mk::ring_kernel,blocks(n),256,u.f(),l.ring.f(),r);
         launch(mk::unit_kernel,blocks(uint64_t(rows)*r.H*(1+r.R)),256,m.f(),r);
-        launch(mk::state_kernel,dim3((r.H*r.V+mk::STATE_ROWS-1)/mk::STATE_ROWS),mk::STATE_ROWS,m.f(),gate.f(),alpha.f(),beta.f(),
+        launch(mk::state_kernel,dim3((r.H*r.V*(r.D/mk::PART)+mk::STATE_THREADS-1)/mk::STATE_THREADS),mk::STATE_THREADS,m.f(),gate.f(),alpha.f(),beta.f(),
                l.f("ssm_a.weight"),l.f("ssm_dt.bias"),l.state.f(),o.f(),r,d.decay_min);
         launch(mk::head_norm_kernel,blocks(uint64_t(rows)*r.H),256,o.f(),l.f("ssm_norm.weight"),rows,r.H,r.V,d.rms_eps);
     }
@@ -539,7 +541,7 @@ int mnb_segment_create(mnb_device *dev,const mnb_segment_desc *desc,mnb_segment 
             if(d.layers[i].ffn==MNB_FFN_ROUTED)
                 need(d.experts<=mk::MAX_EXPERTS && uint64_t(d.experts_used)*d.max_rows<=mk::MAX_JOBS,"too many experts or rows");
         }
-        if(recurrent) need(d.rnn_key<=mk::MAX_KEY,"recurrent keys are too wide");
+        if(recurrent) need(mk::state_fits(d.rnn_key),"this width of recurrent keys is not supported");
         auto s=std::make_unique<mnb_segment>();
         s->dev=dev;
         s->d=d;

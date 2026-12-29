@@ -249,26 +249,54 @@ template<int BITS> __global__ __launch_bounds__(256) void matrix_kernel(Product 
 }
 
 // ---- products of floats ---------------------------------------------------
-// w [N][K] of F32, F16 or BF16. 256 threads: 16 outputs times 16 shares of K.
+// w [N][K] of F32, F16 or BF16. A block does 16 outputs of up to 16 rows: a thread takes
+// one row, 8 outputs and an eighth of K, four values at a time.
+__device__ __forceinline__ float4 four(const float *w) {return *reinterpret_cast<const float4 *>(w);}
+template<int TYPE> __device__ __forceinline__ float4 four(const void *w,uint64_t i) {
+    if constexpr(TYPE==0) return four(static_cast<const float *>(w)+i);
+    else {
+        const uint16_t *v=static_cast<const uint16_t *>(w)+i;
+        const uint2 b=*reinterpret_cast<const uint2 *>(v);
+        const uint16_t x=uint16_t(b.x),y=uint16_t(b.x>>16),z=uint16_t(b.y),u=uint16_t(b.y>>16);
+        return TYPE==1?make_float4(half(x),half(y),half(z),half(u)):make_float4(bf16(x),bf16(y),bf16(z),bf16(u));
+    }
+}
 template<int TYPE> __global__ __launch_bounds__(256) void float_kernel(const void *__restrict__ w,const float *__restrict__ x,float *__restrict__ y,
         uint32_t K,uint32_t N,uint32_t rows,uint32_t ld) {
-    __shared__ float part[16][16][16];
-    const uint32_t c=threadIdx.x&15,share=threadIdx.x>>4,n=blockIdx.x*16+c,t0=blockIdx.y*16;
-    const uint32_t T=min(16u,rows-t0),from=uint32_t(uint64_t(K)*share/16),to=uint32_t(uint64_t(K)*(share+1)/16);
-    float acc[16];
-    for(uint32_t t=0;t<T;t++) acc[t]=0;
-    if(n<N) for(uint32_t k=from;k<to;k++) {
-        const uint64_t i=uint64_t(n)*K+k;
-        const float v=TYPE==0?static_cast<const float *>(w)[i]:TYPE==1?half(static_cast<const uint16_t *>(w)[i]):bf16(static_cast<const uint16_t *>(w)[i]);
-        for(uint32_t t=0;t<T;t++) acc[t]=fmaf(v,x[uint64_t(t0+t)*K+k],acc[t]);
+    __shared__ float part[8][16][16];
+    const uint32_t r=threadIdx.x&15,side=(threadIdx.x>>4&1)*8,eighth=threadIdx.x>>5,n0=blockIdx.x*16,t0=blockIdx.y*16,T=min(16u,rows-t0);
+    const uint32_t from=uint32_t(uint64_t(K/16)*eighth/8)*16,to=uint32_t(uint64_t(K/16)*(eighth+1)/8)*16; // K is a multiple of 32
+    const uint32_t t=r<T?r:0;
+    float4 acc[8];
+#pragma unroll
+    for(int j=0;j<8;j++) acc[j]=make_float4(0,0,0,0);
+    const uint32_t many=n0+side<N?min(8u,N-n0-side):0;
+    const float *in=x+uint64_t(t0+t)*K;
+    if(many) for(uint32_t k=from;k<to;k+=16) { // all loads of 16 values first, so that they wait together
+        float4 a[4],v[8][4];
+#pragma unroll
+        for(uint32_t i=0;i<4;i++) a[i]=four(in+k+4*i);
+#pragma unroll
+        for(uint32_t j=0;j<8;j++)
+#pragma unroll
+            for(uint32_t i=0;i<4;i++) v[j][i]=four<TYPE>(w,uint64_t(n0+side+(j<many?j:0))*K+k+4*i);
+#pragma unroll
+        for(uint32_t j=0;j<8;j++)
+#pragma unroll
+            for(uint32_t i=0;i<4;i++) {
+                acc[j].x=fmaf(v[j][i].x,a[i].x,acc[j].x); acc[j].y=fmaf(v[j][i].y,a[i].y,acc[j].y);
+                acc[j].z=fmaf(v[j][i].z,a[i].z,acc[j].z); acc[j].w=fmaf(v[j][i].w,a[i].w,acc[j].w);
+            }
     }
-    for(uint32_t t=0;t<T;t++) part[share][t][c]=acc[t];
+#pragma unroll
+    for(int j=0;j<8;j++) part[eighth][side+j][r]=(acc[j].x+acc[j].y)+(acc[j].z+acc[j].w);
     __syncthreads();
-    if(share<T && n<N) {
+    const uint32_t c=threadIdx.x>>4,n=n0+c;
+    if(r<T && n<N) {
         float s=0;
 #pragma unroll
-        for(int i=0;i<16;i++) s+=part[i][share][c];
-        y[uint64_t(t0+share)*ld+n]=s;
+        for(int i=0;i<8;i++) s+=part[i][c][r];
+        y[uint64_t(t0+r)*ld+n]=s;
     }
 }
 
@@ -479,12 +507,12 @@ __global__ __launch_bounds__(256) void logit_kernel(const float *__restrict__ q,
     for(uint32_t e=0;e<D;e++) part[e&3]=fmaf(u[e],half(k[e]),part[e&3]);
     logit[(uint64_t(t)*H+h)*most+i]=((part[0]+part[1])+(part[2]+part[3]))/sqrtf(float(D));
 }
-// Softmax and the value sums. One block per row and head.
-__global__ __launch_bounds__(256) void value_kernel(float *__restrict__ logit,const uint16_t *__restrict__ value,const int32_t *__restrict__ chosen,const int32_t *__restrict__ counts,
-        float *__restrict__ out,uint32_t H,uint32_t D,uint32_t most) {
+// Softmax over the chosen positions. One block per row and head. share [t][i][heads
+// rounded up to 8]: all heads of a position side by side, as sums_kernel reads them.
+__global__ __launch_bounds__(256) void softmax_kernel(const float *__restrict__ logit,const int32_t *__restrict__ counts,float *__restrict__ share,uint32_t H,uint32_t most) {
     __shared__ float v[256];
-    const uint32_t h=blockIdx.x,t=blockIdx.y,me=threadIdx.x,n=uint32_t(counts[t]);
-    float *l=logit+(uint64_t(t)*H+h)*most;
+    const uint32_t h=blockIdx.x,t=blockIdx.y,me=threadIdx.x,n=uint32_t(counts[t]),stride=(H+7)/8*8;
+    const float *l=logit+(uint64_t(t)*H+h)*most;
     float top=-INFINITY;
     for(uint32_t i=me;i<n;i+=256) top=fmaxf(top,l[i]);
     v[me]=top;
@@ -492,13 +520,45 @@ __global__ __launch_bounds__(256) void value_kernel(float *__restrict__ logit,co
     for(int i=0;i<256;i++) top=fmaxf(top,v[i]);
     __syncthreads();
     float s=0;
-    for(uint32_t i=me;i<n;i+=256) {const float e=expf(l[i]-top); l[i]=e; s+=e;}
-    s=1.f/sum256(v,s); // its barriers also order the writes to l
+    for(uint32_t i=me;i<n;i+=256) s+=expf(l[i]-top);
+    s=1.f/sum256(v,s);
+    float *to=share+uint64_t(t)*most*stride+h;
+    for(uint32_t i=me;i<n;i+=256) to[uint64_t(i)*stride]=expf(l[i]-top)*s;
+}
+// The value sums. A block does 32 values of 8 heads for one row; each eighth of its
+// threads takes an eighth of the positions.
+__global__ __launch_bounds__(256) void sums_kernel(const float *__restrict__ share,const uint16_t *__restrict__ value,const int32_t *__restrict__ chosen,const int32_t *__restrict__ counts,
+        float *__restrict__ out,uint32_t H,uint32_t D,uint32_t most) {
+    __shared__ float part[8][8][32];
+    const uint32_t lane=threadIdx.x&31,eighth=threadIdx.x>>5,e=blockIdx.x*32+lane,h0=blockIdx.y*8,t=blockIdx.z,n=uint32_t(counts[t]);
     const int32_t *c=chosen+uint64_t(t)*most;
-    for(uint32_t e=me;e<D;e+=256) {
-        float part[4]={0,0,0,0};
-        for(uint32_t i=0;i<n;i++) part[i&3]=fmaf(l[i],half(value[uint64_t(c[i])*D+e]),part[i&3]);
-        out[(uint64_t(t)*H+h)*D+e]=((part[0]+part[1])+(part[2]+part[3]))*s;
+    const float4 *s=reinterpret_cast<const float4 *>(share+uint64_t(t)*most*((H+7)/8*8)+h0);
+    const uint32_t step=(H+7)/8*2,end=n*(eighth+1)/8; // step: float4 per position
+    float acc[8]={0,0,0,0,0,0,0,0};
+    const auto add=[&](float v,float4 a,float4 b) {
+        acc[0]=fmaf(v,a.x,acc[0]); acc[1]=fmaf(v,a.y,acc[1]); acc[2]=fmaf(v,a.z,acc[2]); acc[3]=fmaf(v,a.w,acc[3]);
+        acc[4]=fmaf(v,b.x,acc[4]); acc[5]=fmaf(v,b.y,acc[5]); acc[6]=fmaf(v,b.z,acc[6]); acc[7]=fmaf(v,b.w,acc[7]);
+    };
+    if(e<D) {
+        uint32_t i=n*eighth/8;
+        for(;i+8<=end;i+=8) { // all loads of 8 positions first, so that they wait together
+            uint16_t v[8]; float4 a[8],b[8];
+#pragma unroll
+            for(uint32_t j=0;j<8;j++) {v[j]=value[uint64_t(c[i+j])*D+e]; a[j]=s[uint64_t(i+j)*step]; b[j]=s[uint64_t(i+j)*step+1];}
+#pragma unroll
+            for(uint32_t j=0;j<8;j++) add(half(v[j]),a[j],b[j]);
+        }
+        for(;i<end;i++) add(half(value[uint64_t(c[i])*D+e]),s[uint64_t(i)*step],s[uint64_t(i)*step+1]);
+    }
+#pragma unroll
+    for(int j=0;j<8;j++) part[eighth][j][lane]=acc[j];
+    __syncthreads();
+    const uint32_t h=h0+eighth;
+    if(h<H && e<D) {
+        float r=0;
+#pragma unroll
+        for(int i=0;i<8;i++) r+=part[i][eighth][lane];
+        out[(uint64_t(t)*H+h)*D+e]=r;
     }
 }
 
@@ -533,39 +593,56 @@ __global__ __launch_bounds__(256) void unit_kernel(float *m,Rnn r) {
         for(uint32_t e=0;e<r.D;e++) v[e]*=s;
     }
 }
-constexpr uint32_t STATE_ROWS=32,MAX_KEY=128;
-// One thread per row of M, all rows of the batch in order. o[t][h*V+i] is the
-// read-out before the per-head norm.
-__global__ __launch_bounds__(STATE_ROWS) void state_kernel(const float *__restrict__ m,const float *__restrict__ gate,const float *__restrict__ alpha,const float *__restrict__ beta,
+// All rows of the batch in order. M stays in registers: a thread holds PART values of
+// a row of M, and the D/PART threads of that row add up their parts. o[t][h*V+i] is
+// the read-out before the per-head norm.
+constexpr uint32_t STATE_THREADS=32,PART=32;
+__host__ __device__ inline bool state_fits(uint32_t D) {return D%PART==0 && D/PART<=STATE_THREADS && ((D/PART)&(D/PART-1))==0;}
+__global__ __launch_bounds__(STATE_THREADS) void state_kernel(const float *__restrict__ m,const float *__restrict__ gate,const float *__restrict__ alpha,const float *__restrict__ beta,
         const float *__restrict__ a,const float *__restrict__ bias,float *state,float *__restrict__ o,Rnn r,float decay_min) {
-    __shared__ float M[STATE_ROWS][MAX_KEY];
-    const uint32_t row=blockIdx.x*STATE_ROWS+threadIdx.x,h=row/r.V,i=row%r.V,me=threadIdx.x;
-    if(row>=r.H*r.V) return;
-    const uint64_t size=uint64_t(r.H)*r.V*r.D,at=uint64_t(row)*r.D;
-    const float *in=state+(r.pos%r.slots)*size+at;
-    for(uint32_t e=0;e<r.D;e++) M[me][e]=in[e];
+    const uint32_t D=r.D,P=D/PART,me=blockIdx.x*STATE_THREADS+threadIdx.x,row=me/P,off=me%P*PART,h=row/r.V,i=row%r.V;
+    if(row>=r.H*r.V) return; // whole rows only, so the sums below stay complete
+    float M[PART];
+    const auto load=[&](const float *from,float (&to)[PART]) {
+#pragma unroll
+        for(uint32_t e=0;e<PART;e+=4) {
+            const float4 v=*reinterpret_cast<const float4 *>(from+off+e);
+            to[e]=v.x; to[e+1]=v.y; to[e+2]=v.z; to[e+3]=v.w;
+        }
+    };
+    const auto dot=[&](const float (&k)[PART]) {
+        float part[4]={0,0,0,0};
+#pragma unroll
+        for(uint32_t e=0;e<PART;e++) part[e&3]=fmaf(M[e],k[e],part[e&3]);
+        float s=(part[0]+part[1])+(part[2]+part[3]);
+        for(uint32_t x=1;x<P;x*=2) s+=__shfl_xor(s,int(x));
+        return s;
+    };
+    const uint64_t size=uint64_t(r.H)*r.V*D,at=uint64_t(row)*D;
+    float k[PART];
+    load(state+(r.pos%r.slots)*size+at,M);
     for(uint32_t t=0;t<r.rows;t++) {
         const float *mt=m+uint64_t(t)*r.U;
         const float z=alpha[t*r.H+h]+bias[h];
         float g=(z>20.f?z:log1pf(expf(z)))*a[h];
         if(decay_min<0) g=fminf(fmaxf(g,decay_min),0.f);
         const float decay=expf(g);
-        for(uint32_t e=0;e<r.D;e++) M[me][e]*=decay;
+#pragma unroll
+        for(uint32_t e=0;e<PART;e++) M[e]*=decay;
         for(uint32_t s=0;s<r.R;s++) {
-            const float *k=mt+r.H*r.D*(1+s)+h*r.D;
-            float part[4]={0,0,0,0};
-            for(uint32_t e=0;e<r.D;e++) part[e&3]=fmaf(M[me][e],k[e],part[e&3]);
-            const float v=mt[r.H*r.D*(1+r.R)+s*r.H*r.V+row],b=sigmoid(beta[(t*r.R+s)*r.H+h]);
-            const float delta=b*(v-((part[0]+part[1])+(part[2]+part[3])));
-            for(uint32_t e=0;e<r.D;e++) M[me][e]=fmaf(delta,k[e],M[me][e]);
+            load(mt+r.H*D*(1+s)+h*D,k);
+            const float v=mt[r.H*D*(1+r.R)+s*r.H*r.V+row],b=sigmoid(beta[(t*r.R+s)*r.H+h]);
+            const float delta=b*(v-dot(k));
+#pragma unroll
+            for(uint32_t e=0;e<PART;e++) M[e]=fmaf(delta,k[e],M[e]);
         }
-        const float *q=mt+h*r.D;
-        float part[4]={0,0,0,0};
-        for(uint32_t e=0;e<r.D;e++) part[e&3]=fmaf(M[me][e],q[e],part[e&3]);
-        o[(uint64_t(t)*r.H+h)*r.V+i]=((part[0]+part[1])+(part[2]+part[3]))/sqrtf(float(r.D))*silu(gate[(uint64_t(t)*r.H+h)*r.V+i]);
+        load(mt+h*D,k);
+        const float out=dot(k)/sqrtf(float(D))*silu(gate[(uint64_t(t)*r.H+h)*r.V+i]);
+        if(off==0) o[(uint64_t(t)*r.H+h)*r.V+i]=out;
         if(r.rows-1-t<=r.keep) { // only states a rollback can still reach
-            float *to=state+uint64_t((r.pos+t+1)%r.slots)*size+at;
-            for(uint32_t e=0;e<r.D;e++) to[e]=M[me][e];
+            float *to=state+uint64_t((r.pos+t+1)%r.slots)*size+at+off;
+#pragma unroll
+            for(uint32_t e=0;e<PART;e+=4) *reinterpret_cast<float4 *>(to+e)=make_float4(M[e],M[e+1],M[e+2],M[e+3]);
         }
     }
 }

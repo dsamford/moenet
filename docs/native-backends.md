@@ -115,6 +115,9 @@ scales, ties, norms and stale states, and eight mistakes in the wiring of a bloc
 wiring mistakes change a block by less than 1e-2, and for those only the proof tells them from flipped codes. Errors of
 kinds that nobody planted may still slip through. Five more, for whole segments, are listed below.
 
+One such gap is known and closed: with 16 or 24 experts, a tie between two groups of 32 experts never occurred, and a CUDA
+router with that error passed. The small model has 96 experts since then.
+
 **Second correction, 2026-12-29: the median limit of 1e-2 for whole segments was wrong as well.** Correct code failed
 it: 1.4e-2 on blocks 20 to 28 and 3.4e-2 on blocks 12 to 19 (SYCL), with every block and step passing. How far a last-bit
 difference grows depends on the blocks and their number, so no fixed figure fits. The rule since then:
@@ -144,6 +147,10 @@ Errors planted for this check, in copies of the reference. No single-block check
 So where the spread is wide, a rare error can hide below 1.5 times the spread. Only the cosine limit found it there, and
 correct code came close to that limit too (8.6e-3). The comparison of one-row and larger batches also finds this error,
 in the small model, because it depends on the batch. A rare error that doesn't would be hard to see.
+
+One trap for 32-bit kernels: the binary32 copy missed the 1e-5 limit for steps in the indexed attention of block 17, with
+1.9e-5. The cause is a single running total of the softmax weights over up to 2,048 keys. With only that total in binary64
+the error is 2.9e-6. Add the weights in several parts instead.
 
 An intermediate idea, a limit of 3 times the reference's own spread under last-bit changes, was dropped: it failed a
 CUDA result whose cause was proven, and a mistake in the self-test once made that limit so wide that it checked nothing.

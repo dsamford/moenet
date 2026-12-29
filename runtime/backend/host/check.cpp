@@ -90,7 +90,7 @@ mnb_segment_desc generated_model(bool full,std::vector<mnb_layer> &layers) {
     d.width=full?3072:512; d.heads=full?16:4; d.head_dim=full?256:64; d.index_dim=full?128:32;
     d.index_top_k=full?2048:24; d.capacity=full?4096:256;
     d.rnn_heads=full?24:4; d.rnn_key=full?128:64; d.rnn_value=full?64:32;
-    d.dense_width=full?12288:1024; d.experts=full?24:16; d.experts_used=full?10:4;
+    d.dense_width=full?12288:1024; d.experts=full?24:96; d.experts_used=full?10:4;
     d.expert_width=full?4096:512; d.latent=full?768:128;
     d.rms_eps=1e-5f; d.norm_eps=1e-6f; d.expert_scale=3.16f; d.relu_clamp=16; d.decay_min=0;
     return d;
