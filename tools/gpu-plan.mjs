@@ -39,8 +39,8 @@ function layerWeights(model) {
 }
 
 // Memory of the GPU runtime around a native worker's own buffers. Measured with
-// HIP on an R9700: up to 656 MiB above the rest of this estimate. The CUDA library
-// used about 450 MiB on an RTX 4090 under Linux. Unmeasured on Windows.
+// HIP on an R9700: up to 656 MiB above the rest of this estimate. With CUDA on an
+// RTX 4090 under Linux up to 516 MiB above its own buffers. Unmeasured on Windows.
 const nativeRuntimeBytes=768*2**20;
 
 function gpuBudget(index,{segments,blocks},context,model,weights,prefillRows,maxDraft,returnHead,native) {

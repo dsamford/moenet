@@ -63,9 +63,9 @@ an older worker is reported as `unreported`.
 `786,432 * (rollback + 2) + 67,584 * (rollback + rows + 4)` bytes, which is 8,902,656 with 7 positions and 16 rows. The
 formula is the HIP backend's allocation, and two R9700s in one session matched it to the byte. `MOENET_GPU_MEMORY` prints what
 a worker's backend allocated. The GPU runtime needs more around it. On an R9700 with 16 routed layers the total was up to
-656 MiB above the rest of the estimate, so the planner adds 768 MiB per native worker. The CUDA
-library used about 450 MiB beyond its own buffers on an RTX 4090 under Linux (7 layers, path `matrix`). On Windows and on an
-RTX 5090 this is unmeasured.
+656 MiB above the rest of the estimate, so the planner adds 768 MiB per native worker. With CUDA
+the worker used up to 516 MiB beyond its own buffers on an RTX 4090 under Linux (7 layers). On Windows and on an RTX 5090
+this is unmeasured.
 
 ## Release files
 
