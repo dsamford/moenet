@@ -16,7 +16,7 @@ MOENET_GPU_SHADERS {"request":2,"phase":"commit","pos":3840,"rows":8,"count":1,"
 - `phase` is `segment` for a worker. The coordinator uses `head` and `tail` for its first and last blocks, `draft` for one MTP prediction and `commit` for an MTP cache update.
 - Each entry in `pipelines` has the name, the Shaderc time and the driver time, in milliseconds. Pipelines built while loading count toward the first batch. Timings exclude failed Shaderc variants that fell back without creating a pipeline. Concurrent compilation times can overlap.
 
-The option needs a Linux Vulkan build of this source. The default Windows build has no shader events because `build.ps1` copies the prebuilt `ggml-vulkan.dll`, which lacks this patch. The coordinator lines appear only where the decoder is built with the patched backend, as in the Linux lab build used for the measurements below. It changes no computation, and prints nothing when unset.
+The alpha.8 Linux x64 package includes the instrumented Vulkan backend. Worker startup lines identify each GPU and its blocks. Only the value `1` enables shader logging. The default Windows build has no shader events because `build.ps1` copies the prebuilt `ggml-vulkan.dll`, which lacks this patch. The coordinator lines appear only where the decoder is built with the patched backend, as in the Linux lab build used for the measurements below. It changes no computation, and prints nothing when unset.
 
 ## What depends on position and rows
 

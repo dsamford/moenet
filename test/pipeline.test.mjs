@@ -449,6 +449,7 @@ test('the binary package contains every module that the packaged commands import
   const source=await readFile(new URL('tools/package-binaries.py',root),'utf8');
   const strings=name=>[...new RegExp('^'+name+' = \\{([^}]*)\\}','m').exec(source)[1].matchAll(/"([^"]+)"/g)].map(m=>m[1]);
   const required=new Set(strings('REQUIRED')),patches=new Set(strings('PATCHES'));
+  assert.ok(required.has('docs/late-shaders.md'));
   assert.ok(required.has('runtime/wan/lanes.mjs')&&required.has('runtime/wan/gpu-env.mjs'));
   const pattern=new RegExp('^'+/^RUNTIME = re\.compile\(r"([^"]+)"\)/m.exec(source)[1]+'$');
   const packaged=p=>required.has(p)||(pattern.test(p)&&!patches.has(p.split('/').at(-1).replace(/\.mjs$/,'')));

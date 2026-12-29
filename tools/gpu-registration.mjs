@@ -547,7 +547,7 @@ export async function joinServer(opts,{receiveFiles=receiveLayers,run=runSite,pr
     const accepted=await get(read);
     if((accepted.profile??'iq2')!==profile)
       throw Error('Profile mismatch. Start both server and worker with the same --profile');
-    if((accepted.fullSync??false)!==fullSync) throw Error('Full-cache sync needs alpha.7 at both sites');
+    if((accepted.fullSync??false)!==fullSync) throw Error('Full-cache sync needs alpha.7 or newer at both sites');
     let cfg=await json(file);
     if(resident&&(!accepted.resident||accepted.sessionVersion!==2)) throw Error('Upgrade server to alpha.6 for residency');
     if(cacheOnly&&(!accepted.cacheOnly||accepted.routing!==1)) throw Error('Server requires an upgrade for cache-only');

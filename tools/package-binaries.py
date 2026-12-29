@@ -1,6 +1,6 @@
 """Package portable GPU trial runtimes from a Git snapshot and pinned binary inputs.
 
-Run python tools/package-binaries.py v0.1.0-alpha.7 after package-release.mjs.
+Run python tools/package-binaries.py v0.1.0-alpha.8 after package-release.mjs.
 For a local smoke test, add --preview to package the current staged Git tree.
 Requires Python 3.13 and Windows tar.exe with Zstandard support.
 """
@@ -29,8 +29,8 @@ PINNED = {
     DEPS / f"{NODE}-linux-x64.tar.xz": "d60acfe00a2932254bb0ad20e01b0d74397a0875595de719654b214f4b03f307",
     DEPS / OPENSSL: "1359ca71bb15cabd8104a0421eaf88af72e3fbaec56c8789fcb28678908e9a12",
     CACHE / "llama/ggml-vulkan.dll": "ddc60c5606c6018e32703955d93fe917952d634b434ca2e53d364125042e34a3",
-    CACHE / "linux-bundle/moenet-segment": "68a242a28d5af147203e25644ccdce6009d8cc14537b886f2cb0f2a1769fb0f0",
-    CACHE / "linux-bundle/moenet-vulkan-info": "197d05d3343850c2fe78b95219b0045267276bda01169138db8dbd90ee499359",
+    CACHE / "linux-bundle-alpha8/moenet-segment": "3ce0aa4d82b48c7d2d65992487a867286c8d41e10dd3b0ca77ab52d7b7b3dee2",
+    CACHE / "linux-bundle-alpha8/moenet-vulkan-info": "2fa3f50b96a4db97c5fb16634c498da0467bbbd305ce32f52d888c1c4839ceb7",
     LLAMA / "LICENSE": "94f29bbed6a22c35b992c5c6ebf0e7c92f13b836b90f36f461c9cf2f0f1d010d",
     LLAMA / "licenses/LICENSE-jsonhpp": "c0d068392ea65358b798b8c165103560f06e9e3b38c4ab4e2d8810a7b931af86",
     LLAMA / "licenses/LICENSE-shaderc": "41441f1c0fbb0da00f21c706a4a7ef1bc1e83327161520d59f7ae75eaef3b256",
@@ -41,7 +41,7 @@ WINDOWS_BUILD = (
 )
 # Never copy the working tree, caches or local configurations wholesale.
 REQUIRED = {
-    "LICENSE", "THIRD_PARTY_NOTICES.md", "package.json", "docs/gpu-quickstart.md",
+    "LICENSE", "THIRD_PARTY_NOTICES.md", "package.json", "docs/gpu-quickstart.md", "docs/late-shaders.md",
     "packaging/moenet.cmd", "packaging/moenet", "runtime/text.mjs", "runtime/wan.mjs",
     "tools/compare-text.mjs", "tools/native-long.mjs", "tools/native-parity.mjs",
     "tools/paired-long.json", "tools/residential.json", "results/native-stage-16384.json",
@@ -109,7 +109,9 @@ def windows(files):
 
 def linux(files):
     for name in ("moenet-segment", "moenet-vulkan-info"):
-        files["bin/" + name] = (CACHE / "linux-bundle" / name).read_bytes()
+        files["bin/" + name] = (CACHE / "linux-bundle-alpha8" / name).read_bytes()
+    if b"MOENET_GPU_SHADERS" not in files["bin/moenet-segment"]:
+        raise SystemExit("Build the Linux segment with the shader tracing patch")
     # Stream past npm, headers and all other entries. Never extract a tarball onto disk.
     wanted = {f"{NODE}-linux-x64/bin/node": "bin/node", f"{NODE}-linux-x64/LICENSE": "notices/LICENSE-node"}
     with tarfile.open(DEPS / f"{NODE}-linux-x64.tar.xz", mode="r|xz") as archive:
@@ -170,7 +172,7 @@ def package(folder, root, files, platform):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("tag", nargs="?", help="Release tag, e.g. v0.1.0-alpha.7")
+    parser.add_argument("tag", nargs="?", help="Release tag, e.g. v0.1.0-alpha.8")
     parser.add_argument("--preview", action="store_true", help="Use the staged tree and a fresh cache directory")
     args = parser.parse_args()
     tag = args.tag

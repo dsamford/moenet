@@ -36,4 +36,4 @@ See `notices/LICENSE-llama.cpp`, `notices/LICENSE-jsonhpp`, `notices/LICENSE-sha
 
 ## Models and runtimes
 
-Neither source nor prebuilt distributions include weights, shards or GPU drivers. Model artifacts and separately downloaded packages retain their own terms. Consult the [model's license](https://huggingface.co/mistralai/NemoChonk-Nano-95B-A7B-Preview/blob/main/LICENSE.md) and the [artifact notes](https://github.com/dsamford/moenet/blob/v0.1.0-alpha.7/docs/00-nano.md) before obtaining or transferring model files.
+Neither source nor prebuilt distributions include weights, shards or GPU drivers. Model artifacts and separately downloaded packages retain their own terms. Consult the [model's license](https://huggingface.co/mistralai/NemoChonk-Nano-95B-A7B-Preview/blob/main/LICENSE.md) and the [artifact notes](https://github.com/dsamford/moenet/blob/v0.1.0-alpha.8/docs/00-nano.md) before obtaining or transferring model files.
