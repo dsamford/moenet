@@ -433,3 +433,97 @@ test('resident worker reuses one authenticated route for 256 and 1024 and releas
   assert.deepEqual(opens.sort(),['linux','windows']);
   assert.deepEqual(checks.sort(),['linux','windows']);
 });
+
+test('residency rechecks memory between requests, moves the split twice and keeps an unchanged cut',async t=>{
+  const root=await mkdtemp(join(tmpdir(),'moenet-rebalance-')),state=join(root,'server'),client=join(root,'worker');
+  const port=await freePort(),log=()=>{},profile='mxfp4',trials=[],loads=[],seen=[],checks=[],transfers=[];
+  const prepare=async (cfg,head,flexible)=>{
+    assert.equal(flexible,true);
+    const fullCache=cfg.site==='linux';
+    return {fullCache,reusedBytes:38292870976+(fullCache?12786216512:0),verifyMs:3,
+      async recheck(){checks.push(cfg.site);}};
+  };
+  const transfer=async(socket,read,dir,verify,progress,options)=>{
+    transfers.push(options);
+    return {transferredBytes:options.fullCache?12786216512:0,reusedBytes:38292870976};
+  };
+  // Fresh -> low headroom -> raw unloaded -> stable -> free again -> raw.
+  const available=[25e9,100e6,16e9,700e6,10e9,25e9];
+  const measure=async cfg=>{
+    const freeBytes=available.shift();
+    assert.ok(freeBytes);
+    return [{id:cfg.windowsDevice,freeBytes,totalBytes:32e9}];
+  };
+  const server=await startServer({state,bind:host,port,profile},{log,prepare,probe:measure,sendFiles:transfer,
+    async run(args,c){
+      loads.push([c.completed,c.layerCounts,c.transfer?.transferredBytes]);
+      for(let task=args;task;){
+        trials.push(c.layerCounts);
+        await send(c.socket,Buffer.from('ok'));
+        assert.equal(String(await c.read(2)),'ok');
+        task=await c.nextRequest(task.out);
+        if(!task) break;
+        await send(c.socket,Buffer.from('re'));
+        if(await c.rebalance()) return {reload:true,next:task};
+      }
+    }});
+  t.after(async()=>{await server.close();await rm(root,{recursive:true,maxRetries:3});});
+  const hooks={log,prepare,probe,receiveFiles:transfer,async run(args,c){
+    seen.push(c.layerCounts);
+    for(;;) {
+      const msg=await c.read(2,true);
+      if(!msg) return;
+      if(String(msg)==='re') {
+        if(await c.rebalance()) return {reload:true};
+      } else {
+        assert.equal(String(msg),'ok');
+        await send(c.socket,Buffer.from('ok'));
+      }
+    }
+  }};
+  const signup=joinServer({state:client,profile,join:host,port,pin:server.pin,hostname:'movable-lab',
+    'linux-devices':'Vulkan0,Vulkan1','sync-only':true},hooks);
+  const {id}=await pending(state,signup,'movable-lab');
+  await control(state,{command:'approve',id});
+  await limit(signup,deadline);
+  const waitFor=async(status,n)=>{
+    for(let i=0;i<200;i++){
+      const m=(await control(state,{command:'list'})).workers[0];
+      if(m.status===status&&(n===undefined||m.requests===n)) return m;
+      if(m.status==='offline'&&m.last&&!m.last.startsWith('Synchronized')&&status!=='offline')
+        assert.fail(m.last);
+      await pause(20);
+    }
+    assert.fail('Did not reach '+status);
+  };
+  await waitFor('offline');
+  const sync={state:client,profile,'sync-only':true,'full-cache':true};
+  for(const patch of [{'sync-only':false},{profile:'iq2'},{'cache-only':true},{join:host},{resident:true}])
+    await assert.rejects(joinServer({...sync,...patch},hooks),/full-cache/);
+  await limit(joinServer(sync,hooks),deadline);
+  await waitFor('offline');
+  assert.equal(transfers.length,4);
+  assert.ok(transfers.slice(0,2).every(opt=>!opt.fullCache));
+  assert.ok(transfers.slice(2).every(opt=>opt.fullCache===true&&opt.linuxCount===2&&opt.profile===profile));
+  const job=joinServer({state:client,profile,resident:true,'allow-inference':true,'cache-only':true},hooks);
+  const ready=await waitFor('ready');
+  assert.equal(ready.transfer.fullCache,true);
+  assert.equal(ready.transfer.transferredBytes,0);
+  const high=[9,9,10],low=[5,11,12];
+  const expected=[high,low,low,high];
+  for(const [i,counts] of expected.entries()) {
+    await control(state,{command:'run',tokens:16384,id,outputTokens:256,pipeline:8,out:join(root,i+'.json')});
+    const live=await waitFor('resident',i+1);
+    assert.deepEqual(live.layerCounts,counts);
+    if(i>0) assert.equal(live.rebalance.reload,i!==2);
+  }
+  await control(state,{command:'release',id});
+  await limit(job,deadline);
+  await waitFor('offline');
+  assert.equal(transfers.length,4);
+  assert.deepEqual(available,[]);
+  assert.deepEqual(trials,expected);
+  assert.deepEqual(loads,[[0,high,0],[1,low,undefined],[3,high,undefined]]);
+  assert.deepEqual(seen,[high,low,high]);
+  assert.equal(checks.length,6);
+});

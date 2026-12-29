@@ -105,6 +105,23 @@ function inspect(raw,sequence,owner) {
   return info;
 }
 
+// A negotiated boundary marker occupies one header, never a native frame.
+// Bind it to the last completed sequence so ordinary MSG1/MSG2 sequence
+// numbers continue unchanged when the current placement is retained.
+const rebalanceTag=Buffer.from('MNR1').readUInt32LE();
+function boundary(sequence) {
+  const b=Buffer.alloc(16);
+  b.writeUInt32LE(rebalanceTag);
+  b.writeUInt32LE(sequence,4);
+  return b;
+}
+
+async function decide(channel,timeout) {
+  const reload=await limit(channel.rebalance(),timeout);
+  if(typeof reload!=='boolean') throw Error('Invalid GPU rebalance decision');
+  return reload;
+}
+
 // A registered worker reuses the authenticated site stream. A reply is sent
 // only after all local workers complete the same position and sequence.
 export async function startGpuListener(manifest,site,dir,open=launch,channel) {
@@ -112,9 +129,9 @@ export async function startGpuListener(manifest,site,dir,open=launch,channel) {
   const {endpoint,owners}=site;
   const timeout=endpoint.timeoutMs;
   const listener=channel?null:await listenChain(endpoint);
-  let socket;
+  let socket,reload=false;
   async function close() {
-    socket?.destroy();
+    if(!reload) socket?.destroy();
     await Promise.all([listener?.close(),pool.close()]);
   }
   async function session() {
@@ -131,13 +148,25 @@ export async function startGpuListener(manifest,site,dir,open=launch,channel) {
       const flow=lanes(),compute=pool.pipeline(flow),reply=flow.lane();
       const pending=[];
       const next=job=>limit(flow.guard(job),timeout);
-      for(let seq=1;;seq++) {
+      let seq=0,checked=0;
+      for(;;) {
         const header=read(16,true);
         // The idle deadline starts once every earlier reply has been sent.
         await flow.guard(Promise.race([header,Promise.all(pending)]));
         const raw=await next(header);
         if(!raw) return await next(Promise.all(pending));
-        const info=inspect(raw,seq,owners[1]);
+        if(raw.readUInt32LE()===rebalanceTag) {
+          if(typeof channel?.rebalance!=='function'||seq===checked||!raw.equals(boundary(seq)))
+            throw Error('Unexpected GPU rebalance marker');
+          await next(Promise.all(pending));
+          pending.length=0;
+          checked=seq;
+          reload=await decide(channel,timeout);
+          if(reload) return {reload:true};
+          continue;
+        }
+        const info=inspect(raw,++seq,owners[1]);
+        if(checked&&seq===checked+1&&info.position!==0) throw Error('GPU request must restart at zero');
         const frame=Buffer.concat([raw,await next(read(info.upBytes-16))]);
         const result=compute(frame);
         pending.push(reply(async()=>{
@@ -162,7 +191,9 @@ function record(owners,profile) {
   const workers=owners.map(({device,blocks})=>({device,blocks,calls:0,rows:0}));
   const report={profile,workers,groupPositions:[],groupRows:[],calls:0,expertCalls:0,
     upBytes:0,downBytes:0,prefillCalls:0,decodeCalls:0};
+  let finished=false;
   return {
+    get finished(){return finished;},
     reply({rows,position,upBytes,downBytes}) {
       report.groupRows.push(rows);
       report.groupPositions.push(position);
@@ -175,7 +206,11 @@ function record(owners,profile) {
         report.expertCalls+=w.blocks.length;
       }
     },
-    finish(row) {return finishLedger(report,row,1,true);}
+    finish(row) {
+      const result=finishLedger(report,row,1,true);
+      finished=true;
+      return result;
+    }
   };
 }
 
@@ -188,11 +223,11 @@ export async function connectGpuSite(manifest,site,dir,open=launch,channel,depth
   const {endpoint,owners}=site;
   const timeout=endpoint.timeoutMs;
   const hello=gpuHello(manifest,owners);
-  let socket,read,recorder,active=0,seq=0;
+  let socket,read,recorder,active=0,seq=0,checking=false,reload=false;
   const flow=lanes();
   async function close() {
     flow.fail(Error('GPU site connection closed'));
-    socket?.destroy();
+    if(!reload) socket?.destroy();
     await pool.close();
   }
   try {
@@ -260,14 +295,30 @@ export async function connectGpuSite(manifest,site,dir,open=launch,channel,depth
   return {
     localPipe:true,
     depth,
+    async rebalance() {
+      if(typeof channel?.rebalance!=='function') throw Error('GPU rebalancing was not negotiated');
+      if(checking||reload||flow.error||active||!recorder?.finished)
+        throw Error('GPU rebalancing requires a completed request');
+      checking=true;
+      try {
+        await limit(send(socket,boundary(seq)),timeout);
+        reload=await decide(channel,timeout);
+        recorder=undefined;
+        return reload;
+      } catch(e) {
+        await close();
+        throw e;
+      } finally {checking=false;}
+    },
     begin(profile) {
-      if(active) throw Error('GPU request still active');
+      if(checking||reload||flow.error||active) throw Error('GPU request still active or route unavailable');
       previous=undefined;
       recorder=record(owners,profile);
       return recorder;
     },
     async compute(frame) {
-      if(!recorder||active>=depth) throw Error('Unexpected concurrent GPU frame');
+      if(checking||reload||flow.error||!recorder||recorder.finished||active>=depth)
+        throw Error('Unexpected concurrent GPU frame');
       active++;
       try {return await limit(exchange(frame),timeout);}
       catch(e) {

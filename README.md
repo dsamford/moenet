@@ -2,7 +2,7 @@
 
 Moenet is a Phase 0 research runtime for splitting mixture-of-experts inference across trusted operators. The project is [MIT licensed](LICENSE). Model files and drivers are provided separately. See [third-party notices](THIRD_PARTY_NOTICES.md).
 
-**Prebuilt GPU trial** · [Windows and Linux downloads](https://github.com/dsamford/moenet/releases/tag/v0.1.0-alpha.6) · [Registration and layer transfer](docs/gpu-quickstart.md) · [Full-window plan](docs/gpu-sites.md#target-and-acceptance)
+**Prebuilt GPU trial** · [Windows and Linux downloads](https://github.com/dsamford/moenet/releases/tag/v0.1.0-alpha.7) · [Registration and layer transfer](docs/gpu-quickstart.md) · [Full-window plan](docs/gpu-sites.md#target-and-acceptance)
 
 GPU trials use the current free VRAM on each card and pipeline five prompt batches by default. See [per-device limits and overrides](docs/gpu-quickstart.md#gpu-memory-and-prompt-settings), the [offline planner](docs/gpu-placement.md), [expert storage](docs/expert-layers.md), and the [mixed-GPU placement design](docs/mixed-gpu-placement.md).
 
@@ -26,7 +26,7 @@ Use **one inbound TCP port on the server**, normally Windows port **18442**. Sta
 
 Approval issues a certificate and authorizes delivery of the manifest, model notice and segments 2 and 3. The Linux worker can sync all 12.11 GB while its GPUs are busy. It reconnects with `./moenet --worker --allow-inference` when ready. Private keys stay on their own hosts. Use `--linux-devices Vulkan0,Vulkan1` at enrollment for a second R9700. Local workers use pipes.
 
-Alpha.6 can keep the decoder and workers resident between independent trials. See [resident inference](docs/gpu-quickstart.md#resident-inference) for a 256-token run and a 1,024-token follow-up. Long runs score the completion against the handover facts. With enough VRAM, automatic MXFP4 placement balances the 28 routed layers as **9/9/10** across the Windows RTX 5090 and both Linux R9700s. A smaller Windows budget moves the boundary back toward 7/10/11. Both sites reuse the existing model files. One R9700 uses 14/14. For the original manually configured Linux listener and offline certificate setup, see the [manual runbook](docs/gpu-sites.md). The connection direction differs between the two deployment modes.
+Alpha.7 keeps the decoder and workers resident when the current split still fits and reviews placement between independent prompts. See [resident inference](docs/gpu-quickstart.md#resident-inference) for a 256-token run and a 1,024-token follow-up. Long runs score the completion against the handover facts. With enough VRAM, automatic MXFP4 placement balances the 28 routed layers as **9/9/10** across the Windows RTX 5090 and both Linux R9700s. A smaller Windows budget moves the boundary back toward 7/10/11. An optional [one-time Linux cache upgrade](docs/gpu-quickstart.md#expand-the-linux-cache) opens 90 more splits, including 5/11/12 for a busy Windows desktop. One R9700 uses 14/14. For the original manually configured Linux listener and offline certificate setup, see the [manual runbook](docs/gpu-sites.md). The connection direction differs between the two deployment modes.
 
 From a source checkout with Node 22.21.1 or a newer compatible 22.x, run `node tools/gpu-cli.mjs --help`. These checks need no weights or GPU.
 

@@ -2,7 +2,7 @@
 
 ## What can run today
 
-Alpha.6 supports the Windows RTX 5090 and one or two Linux Radeon AI PRO R9700s. A registered trial chooses a split before loading the model. The first count is always Windows. One Linux card uses 14/14 for both models. With two Linux cards and both sites upgraded, the MXFP4 planner can move both boundaries one routed layer at a time. IQ2 keeps 14 layers on Windows and can move the Linux boundary. Alpha.5 routing keeps seven Windows layers for dual-GPU MXFP4. Earlier workers and manual site configurations without `layerCounts` keep the fixed alpha.4 splits of 7/7/14 for MXFP4 and 14/7/7 for IQ2.
+Alpha.7 supports the Windows RTX 5090 and one or two Linux Radeon AI PRO R9700s. A registered trial chooses a split before loading the model. The first count is always Windows. One Linux card uses 14/14 for both models. With two Linux cards and both sites upgraded, the MXFP4 planner can move both boundaries one routed layer at a time. IQ2 keeps 14 layers on Windows and can move the Linux boundary. Alpha.5 routing keeps seven Windows layers for dual-GPU MXFP4. Earlier workers and manual site configurations without `layerCounts` keep the fixed alpha.4 splits of 7/7/14 for MXFP4 and 14/7/7 for IQ2.
 
 One duplex connection carries the intermediate state between sites. Local GPUs use IPC. Prompt processing defaults to five batches in flight with up to eight rows each. Decoding and draft verification remain sequential. The [offline planner](gpu-placement.md) can model additional devices and shared experts. The [per-layer store](expert-layers.md) can verify and fetch expert data. These tools do not change the trial's device requirements.
 
@@ -16,13 +16,26 @@ For an approved two-GPU Linux worker with an existing verified MXFP4 cache, use 
 
 Each value is milliseconds per routed layer for one eight-row prompt batch on that GPU under its expected load. Estimate it from steady local segment time divided by routed layers. Exclude initialization and WAN traffic.
 
-The two-card MXFP4 cache covers segments 1–3 on Linux. Windows has segments 0 and 1, the spine and the MTP head. Segment 1 is available on both sides, so Windows can take 7–14 routed layers without another transfer. For example, in a 9/9/10 split Windows takes segment 0 and two layers of segment 1. Linux A takes the remaining five layers of segment 1 and four layers of segment 2. Linux B takes the final three layers of segment 2 and all of segment 3. Dense blocks follow the preceding routed layer. Each GPU loads just its assigned spans, with a separate context for each span.
+The standard two-card MXFP4 cache covers segments 1–3 on Linux. Windows has segments 0 and 1, the spine and the MTP head. Segment 1 is available on both sides, so Windows can take 7–14 routed layers without another transfer. For example, in a 9/9/10 split Windows takes segment 0 and two layers of segment 1. Linux A takes the remaining five layers of segment 1 and four layers of segment 2. Linux B takes the final three layers of segment 2 and all of segment 3. Dense blocks follow the preceding routed layer. Each GPU loads just its assigned spans, with a separate context for each span.
 
-The planner checks all 132 contiguous splits that use both Linux cards. It rejects any split exceeding a card's budget. If none fits, admission fails. Among feasible splits it minimizes the slowest estimated stage, then total stage time, then the difference between fastest and slowest. Remaining ties favor the most spare bytes on the tightest card, then earlier cuts. Without both Linux timings it balances layer counts. With only Linux timings it estimates the Windows per-layer cost from their midpoint and leaves the overall `bottleneckMs` unset. The placement report records this assumption in `policy`. The estimate excludes the decoder, link and synchronization. Compare end-to-end prefill and generation rates and check output parity before treating a new placement as faster.
+The standard planner checks 132 contiguous splits. After a [one-time cache upgrade](gpu-quickstart.md#expand-the-linux-cache), an alpha.7 resident session checks 222 splits. Windows can then host 1 through 14 routed layers. Each GPU can span at most three files. It rejects any split exceeding a card's budget. If none fits, admission fails. Among feasible splits it minimizes the slowest estimated stage, then total stage time, then the difference between fastest and slowest. Remaining ties favor the most spare bytes on the tightest card, then earlier cuts. Without both Linux timings it balances layer counts. With only Linux timings it estimates the Windows per-layer cost from their midpoint and leaves the overall `bottleneckMs` unset. The placement report records this assumption in `policy`. The estimate excludes the decoder, link and synchronization. Compare end-to-end prefill and generation rates and check factual quality and coverage before treating a new placement as faster.
 
 The sites agree on exact block lists before loading. For cache-only execution they verify the required files before readiness and check for file changes around launch. Both Linux processes load concurrently after admission. Each local `MOENET_GPU_LOAD` line gives the device, routed layer count, elapsed launch time and host free bytes before and after loading. Overlapping launch times should not be summed. The host readings measure system RAM. Use the VRAM probe and driver counters to check GPU residency.
 
-For repeated trials, append `--resident` to the worker command. Placement stays fixed while resident. Use the same prompt length, pipeline depth and warm-up setting. Output length may change within the original context and the 4,096-token output limit. The server releases the session after five idle minutes. Use `moenet.cmd release CODE` on Windows and reconnect the worker to replan sooner.
+For repeated trials, append `--resident` to the cache-only worker command. Preserve prompt length, depth and warm-up policy. The output cap may change up to 4,096 tokens within the same context. The first selection uses actual free bytes limited by each operator's cap. A 512 MiB allowance per GPU is preferred when a valid split still fits. At a request boundary, the free counters exclude resident allocations, so the planner adds the estimated resident bytes back only for deciding whether to reload. It retains a balanced split on a tie, moves work away from a card short on free space when possible, and can restore balance when space returns. The same authenticated connection stays open.
+
+After unloading, the planner samples all cards again and checks the chosen layout before launch. Failure to fit ends the session. Both sites must support the boundary check. The model remains stationary during a request. An idle session expires after five minutes.
+
+Estimated examples for 16,384 input tokens, a 32,768-position allocation, equal speed and 32 GB free on each Linux card follow. GB is decimal. Each row assumes a verified four-shard Linux cache.
+
+| Windows free GB | Routed layers on Windows / Linux A / Linux B | Windows estimated GB |
+|---:|---|---:|
+| 15 | 4 / 12 / 12 | 13.36 |
+| 16 | 5 / 11 / 12 | 15.18 |
+| 22 | 8 / 10 / 10 | 20.74 |
+| 24 | 9 / 9 / 10 | 22.56 |
+
+The policy uses available memory and supplied costs. An unrelated GPU workload can still slow execution. A placement estimate cannot predict that contention.
 
 ## Start with capacity
 

@@ -2,7 +2,7 @@
 
 One TCP port connects a Windows RTX 5090 coordinator to one Linux host with one or two Radeon AI PRO R9700 GPUs. The worker initiates both enrollment and its subsequent authenticated connection. Approval authorizes the worker to download the Linux layers. GPU execution requires a separate opt-in and a local run command.
 
-**Upgrading a two-GPU worker to MXFP4?** Extract alpha.6 on both sites. Keep the existing enrollment and go to [Native MXFP4 experts](#native-mxfp4-experts). Sections 2–4 below use IQ2, the default profile.
+**Upgrading a two-GPU worker to MXFP4?** Extract alpha.7 on both sites. Keep the existing enrollment and go to [Native MXFP4 experts](#native-mxfp4-experts). Sections 2–4 below use IQ2, the default profile.
 
 ## 1. Extract the matching packages
 
@@ -29,7 +29,7 @@ The process runs in the foreground. In a second PowerShell window, use `.\moenet
 
 The server uses the original split under `%LOCALAPPDATA%\Moenet\models\phase0\chain4` and the matching `mtp-NemoChonk-Nano-95B-A7B-Preview-MXFP4.gguf` under `%LOCALAPPDATA%\Moenet\models`. Override those paths with `--model-dir DIR --head FILE`. Set `--windows-device VulkanN` if the 5090 is not Vulkan0.
 
-Only the server needs the original V4 split. Keep `manifest.json`, `MISTRAL-LICENSE.md`, `spine.gguf` and `segment-0.gguf` through `segment-3.gguf` together. If the split is missing, follow the [V4 preparation instructions](https://github.com/dsamford/moenet/blob/v0.1.0-alpha.6/docs/chain.md#reproduction). The included splitter runs with `.\bin\node.exe runtime/wan/split.mjs --model FULL.gguf --dir NEW_DIR --workers 4 --count 28 --chain`. Here four is the number of files. The trial runs only one process per participating GPU plus the coordinator.
+Only the server needs the original V4 split. Keep `manifest.json`, `MISTRAL-LICENSE.md`, `spine.gguf` and `segment-0.gguf` through `segment-3.gguf` together. If the split is missing, follow the [V4 preparation instructions](https://github.com/dsamford/moenet/blob/v0.1.0-alpha.7/docs/chain.md#reproduction). The included splitter runs with `.\bin\node.exe runtime/wan/split.mjs --model FULL.gguf --dir NEW_DIR --workers 4 --count 28 --chain`. Here four is the number of files. The trial runs only one process per participating GPU plus the coordinator.
 
 ## 3. Register the Linux host
 
@@ -50,7 +50,7 @@ Use `.\moenet.cmd deny CODE` to reject a pending request. On approval, the worke
 
 The worker receives only the matching manifest, required model license and segments 2 and 3. The two GGUFs total **12,111,876,352 bytes**, about 11.28 GiB. Reserve at least 13 GiB on a local filesystem supporting hard links. Use `--model-dir DIR` at first join to choose the destination. Each chunk is checked in transit and both files must match their pinned hashes. The manifest is installed last. Keep partial files after an interruption. Run `./moenet --worker --sync-only` to resume or check an existing installation. A mismatched completed file is never overwritten.
 
-`--sync-only` exits after transfer. Without that flag the worker remains connected with GPU execution disabled unless `--allow-inference` is present. Enrollment and syncing require no idle GPU. Review the [model terms](https://github.com/dsamford/moenet/blob/v0.1.0-alpha.6/docs/00-nano.md) before approving transfers. The public packages contain no model files.
+`--sync-only` exits after transfer. Without that flag the worker remains connected with GPU execution disabled unless `--allow-inference` is present. Enrollment and syncing require no idle GPU. Review the [model terms](https://github.com/dsamford/moenet/blob/v0.1.0-alpha.7/docs/00-nano.md) before approving transfers. The public packages contain no model files.
 
 ## 4. Run one explicit trial when both sites are ready
 
@@ -69,7 +69,7 @@ On Windows, wait for `ready` with `allowInference` set to true, then choose one 
 
 The control command schedules one trial. Use `list` to see its last status, then inspect the saved report for the outcome. By default the session closes at completion. Reconnect before the next trial or use resident mode below. Either site can abort by stopping its process. Only one trial runs on the coordinator at a time.
 
-The 16,384-token reference covers the original native CPU route. One two-site RTX 5090 and R9700 trial matched all 256 checkpoint choices and 16 generated tokens. Its FP32 logit hashes differed, so the report recorded `localParity: false`. Full-window GPU inference remains unverified. No matching million-token CPU reference ships with this release. See the [memory estimates and stage gates](https://github.com/dsamford/moenet/blob/v0.1.0-alpha.6/docs/gpu-sites.md#target-and-acceptance) before attempting a larger stage.
+The 16,384-token reference covers the original native CPU route. One two-site RTX 5090 and R9700 trial matched all 256 checkpoint choices and 16 generated tokens. Its FP32 logit hashes differed, so the report recorded `localParity: false`. Full-window GPU inference remains unverified. No matching million-token CPU reference ships with this release. See the [memory estimates and stage gates](https://github.com/dsamford/moenet/blob/v0.1.0-alpha.7/docs/gpu-sites.md#target-and-acceptance) before attempting a larger stage.
 
 ## GPU memory and prompt settings
 
@@ -107,7 +107,7 @@ node runtime/wan/split.mjs --model $model --dir "$models\phase0\chain4-mxfp4" --
 node tools/gpu-plan.mjs 16384 2 mxfp4
 ~~~
 
-With two enrolled Linux GPUs the RTX 5090 runs the spine, MTP head, segment 0 and optionally part or all of segment 1. The R9700s share segments 1 through 3 on disk. Alpha.5 can split a file between cards without duplicating its weights in VRAM. The three shards total **38,292,870,976 bytes**. Allow at least 40 GB free on a Linux filesystem that supports hard links. One Linux GPU uses the original 14/14 placement, which leaves very little Windows headroom at 16K. Use the two-GPU Linux enrollment for the full window. The planner estimates allocations and the real device limits still apply.
+With the standard cache and two enrolled Linux GPUs the RTX 5090 runs the spine, MTP head, segment 0 and optionally part or all of segment 1. The R9700s share segments 1 through 3 on disk. Alpha.5 can split a file between cards without duplicating its weights in VRAM. The three shards total **38,292,870,976 bytes**. Allow at least 40 GB free on a Linux filesystem that supports hard links. One Linux GPU uses the original 14/14 placement, which leaves very little Windows headroom at 16K. Use the two-GPU Linux enrollment for the full window. The planner estimates allocations and the real device limits still apply.
 
 Stop an idle older server with `.\moenet.cmd stop` before starting the updated Windows package with the same state, bind and port. Keep the original credentials. Start the new server from the extracted Windows package.
 
@@ -127,27 +127,31 @@ From the updated Linux package, reuse the two-GPU enrollment and its original st
 
 With `--cache-only` the two sites negotiate a dedicated TLS protocol on the same port. No manifest or model data is sent. A missing, changed or invalid cache stops the session. Run a normal sync separately if needed. The worker requires an existing enrollment and `--allow-inference`. Keep the model directories private and unchanged. Both hosts hash their local weights once before readiness and check file identity again before launch. These checks are local to one connection. Local disk reads and GPU loading still take time.
 
-After Windows requests a trial, the worker reports the free byte count and optional local cap for each enrolled GPU. When both hosts run alpha.6 the server searches contiguous cuts across all three cards and freezes the selection for the session. The default assumes equal GPU speed. Optionally append `--layer-ms Vulkan0=1.38,Vulkan1=1.38` on Linux using your own measured milliseconds per routed layer for loaded eight-row batches. The server minimizes the estimated time of the slowest stage subject to memory constraints. Without Windows timings it estimates the Windows per-layer cost from the midpoint of the supplied pair. Both hosts recheck local admission. The one pre-existing TLS connection carries all WAN traffic. Both Linux workers can read disjoint spans from one cached file and use local IPC.
+After Windows requests a trial, the worker reports the free byte count and optional local cap for each enrolled GPU. With alpha.7 on both hosts the server searches contiguous cuts across all three cards. The resident route checks placement again when the next request arrives. The default assumes equal GPU speed. Optionally append `--layer-ms Vulkan0=1.38,Vulkan1=1.38` on Linux using your own measured milliseconds per routed layer for loaded eight-row batches. The server minimizes the estimated time of the slowest stage subject to memory constraints. Without Windows timings it estimates the Windows per-layer cost from the midpoint of the supplied pair. Both hosts recheck local admission. The one pre-existing TLS connection carries all WAN traffic. Both Linux workers can read disjoint spans from one cached file and use local IPC.
 
 The generated site file shows the fallback assignment. The live assignment appears in the server log and the report's `placement.layerCounts` and `coverage`. Older binaries use the fixed layout on a regular sync connection. Cache-only needs both sites updated.
 
 The `transfer` object records model bytes and pre-ready preparation time. `timings.routeStartupMs` includes segment launch on both hosts and the handshake. `timings.decoderReadyMs` includes `warmupMs`. `timings.inferenceMs` starts after warm-up, while `requestMs` covers planning through the result. Exclude the first `startupBatches` exchanges from throughput. Warm-up still uses the WAN. Each ordinary worker connection runs one trial. Resident mode extends this lifetime.
 
-After the worker is ready, use a new output name. The shipped CPU reference belongs to IQ2. Omit `--reference` for a coverage check with `localParity` set to `null`.
+After the worker is ready, use a new output name. Long-output tests score facts against the source prompt. No reference is needed.
 
 ~~~powershell
-.\moenet.cmd run CODE --tokens 16384 --out gpu-mxfp4-16384.json
+.\moenet.cmd run CODE --tokens 16384 --output-tokens 256 --out gpu-mxfp4-16384.json
 ~~~
 
-For parity, first generate a fresh CPU control in the Windows source checkout with the native CPU build available. Supply the resulting absolute path to `run` with `--reference`. Preserve the same model, token count and head. The control loads the full target locally and can take substantial time.
+## Expand the Linux cache
 
-~~~powershell
-node tools/mxfp4-reference.mjs --model $model --head "$models\mtp-NemoChonk-Nano-95B-A7B-Preview-MXFP4.gguf" --tokens 16384 --out mxfp4-cpu-16384.json
+A standard two-card MXFP4 Linux cache holds segments 1, 2 and 3. Windows must then handle at least seven routed layers. When Windows has limited free VRAM, upgrade both sites to alpha.7 and use the existing enrollment to add segment 0. Reserve **12,786,216,512 additional bytes** on Linux plus filesystem overhead. The four shards total 51,079,087,488 bytes. Keep the same state and model directories. This is a separate operation before inference.
+
+~~~sh
+./moenet --worker --profile mxfp4 --sync-only --full-cache
 ~~~
+
+This command verifies the original three files first. It resumes an incomplete segment 0 and skips a complete, verified copy. A repeat sends zero model bytes. For an empty cache, run the standard sync first. The expanded cache can store all 28 routed layers on Linux. Each GPU loads only its assigned span into VRAM. Inference never initiates a sync on a cache-only connection.
 
 ## Resident inference
 
-Upgrade both hosts to alpha.6. Reuse the two-card enrollment and its MXFP4 cache. Use the original state and model directory options if needed. Start the worker once from Linux.
+Upgrade both hosts to alpha.7. Reuse the two-card enrollment and its MXFP4 cache. Use the original state and model directory options if needed. Start the worker once from Linux.
 
 ~~~sh
 ./moenet --worker --profile mxfp4 --allow-inference --cache-only --resident 2>resident-linux.log
@@ -164,7 +168,9 @@ Run the following commands from Windows. Wait for `ready` before the first reque
 .\moenet.cmd release CODE
 ~~~
 
-The first run selects the placement and context, loads all cards and primes the kernels. The session reserves the existing context's spare positions up to a 4,096-token output limit. Prompt length, pipeline depth, placement and warm-up policy stay fixed while resident. The decoder clears attention, recurrent and draft state for every request. Each GPU starts the real prompt at position zero. The second run repeats the full prompt on the same loaded models. A compatible run inherits the initial pipeline and warm-up settings. The worker releases VRAM on explicit release, a failed route, disconnect or five minutes of inactivity between requests. One session owns the coordinator while resident.
+The first run selects the placement and context, loads all cards and primes the kernels. The session reserves the existing context's spare positions up to a 4,096-token output limit. Prompt length, pipeline depth and warm-up policy stay fixed while resident. Each placement is fixed for one complete prompt and generation. The decoder clears attention, recurrent and draft state for every request. Each GPU starts the real prompt at position zero. The second run repeats the full prompt. Both sites retain their loaded models unless the planner triggers a reload. A compatible run inherits the initial pipeline and warm-up settings. The worker releases VRAM on explicit release, a failed route, disconnect or five minutes of inactivity between requests. One session owns the coordinator while resident.
+
+With alpha.7 resident peers the next request triggers new free-memory probes on both hosts. The coordinator considers the verified cache, per-card limits and loaded weights. A stable placement keeps the native processes and uses no new warm-up. A move drains the route, frees both GPU pools, measures actual free bytes again, reloads a valid split and warms the fresh contexts on the same connection. It cannot move a running generation. Inspect the report's `rebalance`, `placement.layerCounts`, `residency.reused` and `timings.startupBatches` fields. An incompatible or older peer retains its original placement.
 
 For updated registered peers, warm-up is enabled by default. The coordinator and workers use cleared cache storage and synthetic positions near the requested prompt length to exercise long-context attention and every MTP commit width. No answer or real prompt state transfers into the measured request. Use `--no-warm-up` on the first run for a cold session. Manual long-output trials require matching output caps and warm-up settings on both sites.
 
@@ -178,4 +184,4 @@ Reports give prompt throughput, throughput after the first token and a sustained
 * Private state defaults to `%LOCALAPPDATA%\Moenet\trial` on Windows and `~/.local/share/moenet/trial` on Linux. Set `--state DIR` consistently on every command if overriding it. Protect the entire directory, including the server's retained CA signing key and local control token. Never send this folder or include it in an archive.
 * The coordinator keeps a generated configuration for each worker under `workers/CODE.local.json`. The Linux config is `site.local.json` in its private state. Use `describe --config FILE --tokens 16384` for a preview or `check --config FILE --tokens 16384` for local GPU, artifact and credential checks.
 * The server remembers approvals across restarts with the same state. Use the same model and device arguments on restart. To change identity, device count or hostname, revoke the old registration and join with fresh worker state. Reuse the old files with `--model-dir`. Certificates last up to 30 days. For a new server identity or certificate rotation use a fresh server state directory, distribute its new pin and enroll each worker again.
-* Use `setup --help` for the optional offline certificate exchange and original Windows-to-Linux connection direction. That mode is independent of the registration server. The [manual deployment guide](https://github.com/dsamford/moenet/blob/v0.1.0-alpha.6/docs/gpu-sites.md) describes its settings.
+* Use `setup --help` for the optional offline certificate exchange and original Windows-to-Linux connection direction. That mode is independent of the registration server. The [manual deployment guide](https://github.com/dsamford/moenet/blob/v0.1.0-alpha.7/docs/gpu-sites.md) describes its settings.

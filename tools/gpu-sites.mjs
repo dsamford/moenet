@@ -54,7 +54,7 @@ function inspectDevices(inventory,config,plan) {
       'Reported free VRAM equals total VRAM. The driver may be reporting capacity instead of available memory.':null;
     const vramLimitBytes=limits[device]??null;
     const budgetBytes=Math.min(gpu.freeBytes,vramLimitBytes??gpu.freeBytes);
-    if(!budgets) return {id:device,freeBytes:gpu.freeBytes,...(vramLimitBytes!==null&&{vramLimitBytes})};
+    if(!budgets) return {id:device,freeBytes:gpu.freeBytes,totalBytes:gpu.totalBytes,...(vramLimitBytes!==null&&{vramLimitBytes})};
     const {index,estimatedVramBytes}=budgets[i];
     if(!Number.isSafeInteger(estimatedVramBytes)||estimatedVramBytes<1)
       throw Error('Invalid VRAM estimate on '+device);
@@ -271,8 +271,7 @@ export async function runSite(values,channel) {
       listener=await startGpuListener(manifest,site,config.dir,undefined,channel);
       if(!channel) console.error('Linux site listening. Start the Windows site.');
       if(process.exitCode===130) return;
-      await listener.done;
-      return;
+      return await listener.done;
     }
     const {owners}=site;
     const preflightDone=performance.now();
@@ -286,7 +285,7 @@ export async function runSite(values,channel) {
     const ready=performance.now();
     if(decoder.warmupBatches!==undefined&&decoder.warmupBatches!==hub.startupCalls)
       throw Error('Incomplete native GPU warm-up');
-    let number=0,task={out,fixture,ref,requestedAt:channel?.requestedAt??started};
+    let number=0,review=channel?.review,task={out,fixture,ref,requestedAt:channel?.requestedAt??started};
     while(task) {
       const reused=number>0;
       const stage=task.fixture;
@@ -301,7 +300,8 @@ export async function runSite(values,channel) {
         requestMs:performance.now()-task.requestedAt};
       const report={...evidence(row,stage,effective,owners,task.ref),localGpuAtLaunch,
         pipeline:decoder.pipeline,warmup:decoder.warmup,warmupPrefix:decoder.warmupPrefix,
-        residency:{enabled:Boolean(channel?.resident),request:++number,reused,decoderPid:decoder.pid,capacity},
+        residency:{enabled:Boolean(channel?.resident),request:(channel?.completed??0)+(++number),reused,decoderPid:decoder.pid,capacity},
+        ...(review&&{rebalance:review}),
         placement:channel?.placement??null,transfer:reused?null:channel?.transfer??null,timings,rates:gpuRates(row),
         quality:stage.cap>stageCap?scoreHandover(stage,row):null};
       await writeFile(task.out,JSON.stringify(report)+'\n',{flag:'wx'});
@@ -315,6 +315,12 @@ export async function runSite(values,channel) {
       // first frame at position zero clears the remote workers' state too.
       const next=await channel?.nextRequest?.(task.out);
       if(!next) break;
+      // Only the gap between two complete, independent prompts can change
+      // the cut. A fresh native route must restart all layer state together.
+      if(channel.rebalance) {
+        if(await route.rebalance()) return {reload:true,next};
+        review=channel.review;
+      }
       const nextStage=await stageFixture(tokens,next['output-tokens']);
       const nextRef=next.reference?referenceFor(await json(next.reference),nextStage,config.profile):null;
       task={out:next.out,fixture:nextStage,ref:nextRef,requestedAt:next.requestedAt};

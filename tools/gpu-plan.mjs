@@ -2,7 +2,7 @@
 import {isIP} from 'node:net';
 import {join} from 'node:path';
 import {pathToFileURL} from 'node:url';
-import {gpuLayout,gpuModel,windowsRange} from '../runtime/wan/gpu-model.mjs';
+import {fitsGpuFileLimit,gpuLayout,gpuModel,windowsRange} from '../runtime/wan/gpu-model.mjs';
 import {helloBytes} from '../runtime/wan/chain-protocol.mjs';
 import {mtp} from '../runtime/wan/decoder.mjs';
 import {maxContext,routed,segmentRowBytes} from '../runtime/wan/network.mjs';
@@ -128,7 +128,10 @@ function* candidateSplits(linuxCount,first,last) {
   for(let w=first;w<=last;w++) {
     const linux=routed.length-w;
     if(linuxCount===1) yield [w,linux];
-    else for(let n=1;n<linux;n++) yield [w,n,linux-n];
+    else for(let n=1;n<linux;n++) {
+      const counts=[w,n,linux-n];
+      if(fitsGpuFileLimit(counts)) yield counts;
+    }
   }
 }
 
@@ -140,12 +143,12 @@ function better(score,previous) {
 
 // A single WAN request and response carries the same residual for every
 // cut. Search the overlap of the two caches only after both peers opt in.
-export function chooseGpuLayout({tokens=full,profile='iq2',devices,outputCap=stageCap,flexible=false}) {
+export function chooseGpuLayout({tokens=full,profile='iq2',devices,outputCap=stageCap,flexible=false,fullCache=false}) {
   if(!Array.isArray(devices)||![2,3].includes(devices.length))
     throw Error('Expected one Windows GPU followed by one or two Linux GPUs');
   const linuxCount=devices.length-1;
-  if(typeof flexible!=='boolean') throw Error('Invalid flexible GPU placement mode');
-  const [first,last]=windowsRange(linuxCount,profile,flexible);
+  if(typeof flexible!=='boolean'||typeof fullCache!=='boolean') throw Error('Invalid flexible GPU placement mode');
+  const [first,last]=windowsRange(linuxCount,profile,flexible,fullCache);
   const shared=first!==last;
   const cards=Array.from(devices,(d,i)=>{
     if(typeof d?.id!=='string'||!d.id.trim()) throw Error('Missing GPU id at '+i);

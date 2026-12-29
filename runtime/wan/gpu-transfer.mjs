@@ -30,18 +30,29 @@ export function checkLayout(manifest,license,profile) {
     throw Error('Unexpected Mistral license checksum');
 }
 
-function decodeManifest(raw,license,verify,{profile,linuxCount=1}={}) {
+// The full-cache sync has a distinct preamble. Both sites must agree before
+// exchanging offsets, since each prefix request is positional on the stream.
+function transferTag({profile,linuxCount,fullCache=false}={}) {
+  if(typeof fullCache!=='boolean'||(fullCache&&(profile!=='mxfp4'||linuxCount!==2)))
+    throw Error('Full cache sync requires MXFP4 and two Linux GPUs');
+  return fullCache?'MGL2':'MGL1';
+}
+
+function decodeManifest(raw,license,verify,{profile,linuxCount=1,fullCache=false}={}) {
   if(!raw||!license) throw Error('Missing mandatory V4 manifest or Mistral license');
   const m=JSON.parse(new TextDecoder('utf-8',{fatal:true}).decode(raw));
   verify(m,license,profile);
   const parts=gpuGroups(linuxCount,profile).slice(1).flat();
+  // Validate the three required shards first. Upgrade mode permits a
+  // payload for shard 0 only, including when resuming a partial file.
+  if(fullCache) parts.push(0);
   if(m.version!==4||m.license!==licenseName||
      parts.some(i=>{
        const bank=m.banks?.[i];
        return bank?.file!=='segment-'+i+'.gguf'||!Number.isSafeInteger(bank.bytes)||bank.bytes<1||
          bank.bytes>gpuModel(profile).files[i+1][0]||!/^[a-f0-9]{64}$/.test(bank.sha256);
      })) throw Error('Invalid layer transfer manifest');
-  return {manifest:m,banks:parts.map(i=>m.banks[i])};
+  return {manifest:m,banks:parts.map(i=>({...m.banks[i],existingOnly:fullCache&&i!==0}))};
 }
 
 // Use private, operator-controlled directories. Reject symlinks/junctions in
@@ -142,15 +153,17 @@ export async function prepareCache(config,head,flexible=false) {
   const linuxCount=config.linuxDevices.length,profile=config.profile;
   const {manifest,banks}=decodeManifest(raw,license,checkLayout,{linuxCount,profile});
   const windows=config.site==='windows';
-  // Before placement, verify the union of candidate Windows shards. The
-  // Linux cache and the number of reused Linux bytes remain unchanged.
+  // For cache-only trials an existing, verified first shard can lower the
+  // site boundary. Never fetch it here. Missing means the original range.
   const [,max]=windowsRange(linuxCount,profile,flexible);
-  const local=windows?manifest.banks.slice(0,max/7):banks;
+  const fullCache=!windows&&flexible&&profile==='mxfp4'&&linuxCount===2&&
+    Boolean(await inspect(join(root,'segment-0.gguf')));
+  const local=windows?manifest.banks.slice(0,max/7):fullCache?manifest.banks:banks;
   const files=local.map(b=>[join(root,b.file),b.bytes,b.sha256]);
   if(windows) files.push([join(root,manifest.spine),manifest.spineBytes,manifest.spineSha256],
     [config.head,head.bytes,head.sha256]);
   const receipt=await cacheReceipt(files);
-  return {...receipt,reusedBytes:banks.reduce((n,b)=>n+b.bytes,0),verifyMs:performance.now()-start};
+  return {...receipt,fullCache,reusedBytes:(fullCache?local:banks).reduce((n,b)=>n+b.bytes,0),verifyMs:performance.now()-start};
 }
 
 function channel(socket,read) {
@@ -198,6 +211,7 @@ async function sendBank(io,root,bank,progress) {
     progress(bytes);
     return bytes;
   }
+  if(bank.existingOnly) throw Error('Full cache sync requires a verified Linux copy of '+file);
 
   const source=await regular(join(root,file));
   if(!source) throw Error('Missing transfer source '+file);
@@ -227,9 +241,12 @@ async function receiveBank(io,root,bank,progress) {
   const {file,bytes,sha256}=bank;
   const path=join(root,file),partial=path+'.partial';
   const existing=await regular(path);
+  if(!existing&&bank.existingOnly)
+    throw Error('Full cache sync needs existing '+file+'. Run the normal MXFP4 sync first.');
   const {handle,size}=existing??await regular(partial,true);
   try {
-    if(size>bytes||(existing&&size!==bytes)) throw Error('Wrong existing length for '+file);
+    if(size>bytes||(existing&&size!==bytes))
+      throw Error('Wrong existing length for '+file+'. Expected '+bytes+' bytes, found '+size+'.');
     let state=await prefix(handle,size);
     const check=state.copy().digest();
     if(existing&&check.toString('hex')!==sha256) throw Error('Wrong existing checksum for '+file);
@@ -286,13 +303,14 @@ async function transfer(io,root,manifest,banks,bankFn,onProgress) {
 }
 
 export async function sendLayers(socket,read,dir,verify=checkLayout,onProgress,options) {
+  const tag=transferTag(options);
   const io=channel(socket,read);
   const root=await directory(dir,false);
   const raw=await small(join(root,manifestName));
   const license=await small(join(root,licenseName));
   const {manifest,banks}=decodeManifest(raw,license,verify,options);
   const header=Buffer.alloc(12);
-  header.write('MGL1');
+  header.write(tag);
   header.writeUInt32LE(raw.length,4);
   header.writeUInt32LE(license.length,8);
   await io.write(Buffer.concat([header,raw,license]));
@@ -302,10 +320,11 @@ export async function sendLayers(socket,read,dir,verify=checkLayout,onProgress,o
 }
 
 export async function receiveLayers(socket,read,dir,verify=checkLayout,onProgress,options) {
+  const tag=transferTag(options);
   const io=channel(socket,read);
   const header=await io.read(12);
   const n=header.readUInt32LE(4),k=header.readUInt32LE(8);
-  if(header.toString('latin1',0,4)!=='MGL1'||!n||!k||n>maxMetadata||k>maxMetadata)
+  if(header.toString('latin1',0,4)!==tag||!n||!k||n>maxMetadata||k>maxMetadata)
     throw Error('Invalid layer transfer header');
   const raw=await io.read(n),license=await io.read(k);
   const {manifest,banks}=decodeManifest(raw,license,verify,options);

@@ -10,6 +10,7 @@ import {gpuModel} from '../runtime/wan/gpu-model.mjs';
 import {connectGpuSite,startGpuListener} from '../runtime/wan/gpu-site.mjs';
 import {segmentReady} from '../runtime/wan/native-profile.mjs';
 import {header,profiles,routed,segmentRowBytes} from '../runtime/wan/network.mjs';
+import {send} from '../runtime/wan/peer.mjs';
 import {reader,workerArguments} from '../runtime/wan/transport.mjs';
 import {siteConfig} from '../tools/gpu-plan.mjs';
 
@@ -222,8 +223,116 @@ for(const counts of [[7,10,11],[7,5,16],[7,16,5],[9,9,10],[14,7,7]]) test('order
   }
   assert.deepEqual(launched.sort(),[0,1,2]);
   assert.deepEqual(verified,counts[0]===14?[2,3]:[1,2,3]);
+  await assert.rejects(route.rebalance(),/not negotiated/);
   await route.close();
   await listener.done;
+});
+
+test('resident GPU rebalancing retains sequence or reopens a changed placement on the same stream',async t=>{
+  const dir=await artifacts(t),up=new PassThrough(),down=new PassThrough();
+  const coordinator=channel(down,up),peer=channel(up,down),events=[];
+  const open=owner=>({
+    async ready(){events.push('open'+owner.index);},
+    async close(){events.push('close'+owner.index);},
+    async compute(frame){
+      frame.writeFloatLE(frame.readFloatLE(16)+owner.blocks.length,16);
+      return frame;
+    }
+  });
+  let reload=false;
+  peer.rebalance=async()=>{
+    await send(peer.socket,Buffer.from('ready'));
+    return (await peer.read(1))[0]===1;
+  };
+  coordinator.rebalance=async()=>{
+    assert.equal(String(await coordinator.read(5)),'ready');
+    await send(coordinator.socket,Buffer.from([Number(reload)]));
+    return reload;
+  };
+  const start=async counts=>{
+    const listener=await startGpuListener(manifest,site(linux,counts),dir,open,peer);
+    t.after(()=>listener.close());
+    const route=await connectGpuSite(manifest,site(windows,counts),dir,open,coordinator,3);
+    t.after(()=>route.close());
+    const request=async seq=>{
+      const ledger=route.begin(profiles.loopback);
+      const frames=[0,1,2].map(i=>{
+        const frame=Buffer.alloc(16+segmentRowBytes);
+        frame.write('MSG1');frame.writeUInt32LE(seq+i,4);frame.writeUInt32LE(routed[0],8);
+        frame.writeUInt32LE(i*65536+1,12);
+        return route.compute(frame);
+      });
+      await assert.rejects(route.rebalance(),/completed request/);
+      for(const reply of await Promise.all(frames)) assert.equal(reply.readFloatLE(16),28);
+      await assert.rejects(route.rebalance(),/completed request/);
+      const report=ledger.finish({promptTokens:3,generatedTokens:1});
+      assert.deepEqual(report.workers.map(w=>w.blocks.length),counts);
+      assert.equal(report.upBytes,3*(16+segmentRowBytes));
+    };
+    return {listener,route,request};
+  };
+  const first=await start([5,11,12]);
+  await first.request(1);
+  const check=first.route.rebalance();
+  await assert.rejects(first.route.rebalance(),/completed request/);
+  assert.throws(()=>first.route.begin(profiles.loopback),/unavailable/);
+  await assert.rejects(first.route.compute(Buffer.alloc(16)),/concurrent/);
+  assert.equal(await check,false);
+  await first.request(4);
+  assert.equal(events.length,3);
+  reload=true;
+  assert.equal(await first.route.rebalance(),true);
+  assert.deepEqual(await first.listener.done,{reload:true});
+  assert.throws(()=>first.route.begin(profiles.loopback),/unavailable/);
+  await first.route.close();
+  await first.listener.close();
+  assert.deepEqual(events.slice(3).sort(),['close0','close1','close2']);
+  assert.ok(!up.writableEnded&&!down.writableEnded);
+  const second=await start([9,9,10]);
+  await second.request(1);
+  await second.route.close();
+  await second.listener.done;
+  assert.equal(events.length,12);
+  assert.ok(up.writableEnded&&down.writableEnded);
+});
+
+test('a stale rebalancing marker cannot start a GPU placement check',async t=>{
+  const dir=await artifacts(t),lin=site(linux,[7,10,11]);
+  const open=()=>({ready(){},close(){}});
+  const stream=launchSession(lin,()=>{});
+  const hello=stream.read;
+  stream.read=async n=>{
+    if(n!==16) return hello(n);
+    const stale=Buffer.alloc(16);
+    stale.write('MNR1');stale.writeUInt32LE(1,4);
+    return stale;
+  };
+  stream.rebalance=()=>assert.fail('No request has completed');
+  const listener=await startGpuListener(manifest,lin,dir,open,stream);
+  await assert.rejects(listener.done,/Unexpected GPU rebalance marker/);
+});
+
+test('an invalid placement decision closes both stages without attempting another prompt',async t=>{
+  const dir=await artifacts(t),up=new PassThrough(),down=new PassThrough();
+  const coordinator=channel(down,up),peer=channel(up,down),closed=[];
+  const open=owner=>({ready(){},async compute(frame){return frame;},close(){closed.push(owner.index);}});
+  peer.rebalance=async()=>false;
+  coordinator.rebalance=async()=>undefined;
+  const counts=[7,10,11];
+  const listener=await startGpuListener(manifest,site(linux,counts),dir,open,peer);
+  t.after(()=>listener.close());
+  const route=await connectGpuSite(manifest,site(windows,counts),dir,open,coordinator);
+  t.after(()=>route.close());
+  const ledger=route.begin(profiles.loopback);
+  const frame=Buffer.alloc(16+segmentRowBytes);
+  frame.write('MSG1');frame.writeUInt32LE(1,4);frame.writeUInt32LE(routed[0],8);frame.writeUInt32LE(1,12);
+  await route.compute(frame);
+  ledger.finish({promptTokens:1,generatedTokens:1});
+  await assert.rejects(route.rebalance(),/Invalid GPU rebalance decision/);
+  await listener.done;
+  assert.ok(up.writableEnded&&down.writableEnded);
+  assert.deepEqual(closed.sort(),[0,1,2]);
+  assert.throws(()=>route.begin(profiles.loopback),/unavailable/);
 });
 
 test('a corrupt common shard or a failed local verifier stops launch',async t=>{

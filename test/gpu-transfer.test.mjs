@@ -166,11 +166,14 @@ test('bounded metadata, pinned shard identities and mandatory notice fail closed
   assert.throws(()=>checkLayout(layout),/shard identities/);
 });
 
-test('two MXFP4 Radeon workers receive segments 1-3 only and can resume',async t=>{
+async function dualCache(t) {
   const d=await dirs(t);
   const m=structuredClone(fixture);
+  const firstShard=Buffer.alloc(chunk+37,19);
   const extra=Buffer.from('remote MXFP4 shard');
+  m.banks[0]={file:'segment-0.gguf',bytes:firstShard.length,sha256:sha(firstShard)};
   m.banks[1]={file:'segment-1.gguf',bytes:extra.length,sha256:sha(extra)};
+  await writeFile(join(d.from,m.banks[0].file),firstShard);
   await writeFile(join(d.from,m.banks[1].file),extra);
   await writeFile(join(d.from,manifest),JSON.stringify(m));
   const check=(input,l,profile)=>{
@@ -179,6 +182,11 @@ test('two MXFP4 Radeon workers receive segments 1-3 only and can resume',async t
     assert.deepEqual(l,license);
   };
   const options={profile:'mxfp4',linuxCount:2};
+  return {d,check,options,firstShard,extra};
+}
+
+test('two MXFP4 Radeon workers receive segments 1-3 only and can resume',async t=>{
+  const {d,check,options,extra}=await dualCache(t);
   const first=await run(d,undefined,check,options);
   assert.equal(first.transferredBytes,extra.length+files[0].length+files[1].length);
   assert.deepEqual((await readdir(d.to)).sort(),[manifest,notice,'segment-1.gguf',...names].sort());
@@ -186,6 +194,82 @@ test('two MXFP4 Radeon workers receive segments 1-3 only and can resume',async t
   const second=await run(d,undefined,check,options);
   assert.equal(second.transferredBytes,0);
   assert.equal(second.reusedBytes,first.transferredBytes);
+});
+
+test('one-time full MXFP4 sync adds only shard 0 and subsequent syncs reuse every byte',async t=>{
+  const {d,check,options,firstShard}=await dualCache(t);
+  const full={...options,fullCache:true};
+  const original=await run(d,undefined,check,options);
+  const upgrade=await run(d,undefined,check,full);
+  assert.equal(upgrade.transferredBytes,firstShard.length);
+  assert.equal(upgrade.reusedBytes,original.transferredBytes);
+  assert.deepEqual(await readFile(join(d.to,'segment-0.gguf')),firstShard);
+  assert.deepEqual((await readdir(d.to)).sort(),[manifest,notice,'segment-0.gguf','segment-1.gguf',...names].sort());
+  const repeat=await run(d,undefined,check,full);
+  assert.equal(repeat.transferredBytes,0);
+  assert.equal(repeat.reusedBytes,firstShard.length+original.transferredBytes);
+  const normal=await run(d,undefined,check,{...options,fullCache:false});
+  assert.equal(normal.transferredBytes,0);
+  assert.equal(normal.reusedBytes,original.transferredBytes);
+});
+
+test('a missing, truncated or corrupt prior shard stops cache expansion before shard 0',async t=>{
+  const {d,check,options}=await dualCache(t);
+  await run(d,undefined,check,options);
+  const full={...options,fullCache:true},last=join(d.to,'segment-3.gguf');
+  await unlink(last);
+  await assert.rejects(run(d,undefined,check,full),/needs existing segment-3.gguf/);
+  assert.deepEqual((await readdir(d.to)).sort(),[manifest,notice,'segment-1.gguf',names[0]].sort());
+  for(const [data,error] of [[Buffer.alloc(1),/Expected 251 bytes, found 1/],
+      [Buffer.alloc(files[1].length),/Wrong existing checksum/]]) {
+    await writeFile(last,data);
+    await assert.rejects(run(d,undefined,check,full),error);
+    assert.deepEqual(await readFile(last),data);
+    assert.deepEqual((await readdir(d.to)).sort(),[manifest,notice,'segment-1.gguf',...names].sort());
+  }
+});
+
+test('full cache sender refuses a request to download any prior segment',async t=>{
+  const {d,check,options}=await dualCache(t);
+  const sent=[],socket={write(data,done){sent.push(data);done();}};
+  const read=async n=>{assert.equal(n,40);return Buffer.alloc(n);};
+  await assert.rejects(sendLayers(socket,read,d.from,check,undefined,{...options,fullCache:true}),
+    /requires a verified Linux copy of segment-1.gguf/);
+  assert.equal(sent.length,1);
+  assert.equal(sent[0].toString('latin1',0,4),'MGL2');
+});
+
+test('interrupted cache expansion resumes shard 0 without re-sending the other three shards',async t=>{
+  const {d,check,options,firstShard}=await dualCache(t);
+  const original=await run(d,undefined,check,options);
+  const full={...options,fullCache:true};
+  await assert.rejects(run(d,read=>async n=>{
+    if(n===firstShard.length-chunk+32) throw Error('synthetic disconnect');
+    return read(n);
+  },check,full),/synthetic disconnect/);
+  assert.deepEqual(await readFile(join(d.to,'segment-0.gguf.partial')),firstShard.subarray(0,chunk));
+  const resumed=await run(d,undefined,check,full);
+  assert.equal(resumed.reusedBytes,original.transferredBytes+chunk);
+  assert.equal(resumed.transferredBytes,firstShard.length-chunk);
+  assert.deepEqual(await readFile(join(d.to,'segment-0.gguf')),firstShard);
+});
+
+test('full cache sync requires dual MXFP4 and mismatched modes reject the header',async t=>{
+  const {d,check,options}=await dualCache(t);
+  for(const patch of [{profile:'iq2'},{linuxCount:1},{linuxCount:3},{fullCache:'true'}]) {
+    const bad={...options,fullCache:true,...patch};
+    await assert.rejects(sendLayers(null,null,d.from,check,undefined,bad),/Full cache sync/);
+    await assert.rejects(receiveLayers(null,null,d.to,check,undefined,bad),/Full cache sync/);
+  }
+  for(const fullCache of [true,false]) {
+    const header=Buffer.alloc(12);
+    header.write(fullCache?'MGL1':'MGL2');
+    header.writeUInt32LE(1,4);
+    header.writeUInt32LE(1,8);
+    const read=async n=>{assert.equal(n,12);return header;};
+    await assert.rejects(receiveLayers(null,read,d.to,check,undefined,{...options,fullCache}),/header/);
+  }
+  assert.deepEqual(await readdir(d.root),['source']);
 });
 
 test('local receipts reject missing, corrupt or replaced files and unverified paths',async t=>{

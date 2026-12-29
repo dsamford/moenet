@@ -52,12 +52,24 @@ export function gpuGroups(linuxCount,profile) {
   return model===mxfp4?[[0],[1],[2,3]]:[[0,1],[2],[3]];
 }
 
-// Only the dual MXFP4 profile caches shard 1 on Linux while the coordinator
-// can also read it from its original split. Search that overlap without
-// requiring a file outside either site's cache. All other profiles stay fixed.
-export function windowsRange(linuxCount,profile,flexible) {
+// The regular dual MXFP4 cache on Linux starts at shard 1. When shard 0 is
+// also verified, the coordinator can keep as few as one routed layer.
+export function windowsRange(linuxCount,profile,flexible,fullCache=false) {
   const first=gpuGroups(linuxCount,profile)[0].length*7;
-  return [first,flexible&&first===7?14:first];
+  if(flexible&&first===7) return [fullCache?1:7,14];
+  return [first,first];
+}
+
+// The GPU worker launcher accepts at most three GGUF paths. Count touched
+// files, including partial intersections at both ends of a worker's span.
+export function fitsGpuFileLimit(counts) {
+  let start=0;
+  for(const count of counts) {
+    const end=start+count;
+    if(Math.ceil(end/7)-Math.floor(start/7)>3) return false;
+    start=end;
+  }
+  return true;
 }
 
 // Two adjacent GPUs can reference the same file, each loading a disjoint span.
@@ -68,9 +80,12 @@ export function gpuLayout(linuxCount,profile,counts) {
      Array.from(counts).some(n=>!Number.isSafeInteger(n)||n<1||n>routed.length)||
      counts.reduce((a,b)=>a+b,0)!==routed.length)
     throw Error('Expected positive layerCounts per GPU covering all 28 routed layers');
-  const [min,max]=windowsRange(linuxCount,profile,true);
+  // Explicit assignments describe a physical cut. Automatic negotiation
+  // separately restricts the search to the files verified by both sites.
+  const [min,max]=windowsRange(linuxCount,profile,true,true);
   if(counts[0]<min||counts[0]>max)
     throw Error('layerCounts exceed the cached Windows and Linux shard assignments');
+  if(!fitsGpuFileLimit(counts)) throw Error('layerCounts require more than three GGUF files on one GPU');
   let start=0;
   return counts.map(count=>{
     const end=start+count,blocks=routed.slice(start,end),segments=[];

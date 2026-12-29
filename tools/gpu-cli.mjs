@@ -18,8 +18,9 @@ const help=[
   '  --join HOST --pin SHA256 [--port N] [--profile iq2|mxfp4] [--hostname NAME] [--linux-devices Vulkan0,Vulkan1]',
   '              [--model-dir DIR] [--sync-only | --allow-inference]',
   '  --worker [--profile iq2|mxfp4] [--model-dir DIR] [--sync-only | --allow-inference [--cache-only [--resident]]]',
+  '  --worker --profile mxfp4 --sync-only --full-cache adds shard 0 for flexible two-GPU Linux placement.',
   '  --cache-only requires a verified existing cache on both sites. No model transfer or automatic fallback.',
-  '  --resident keeps both sites loaded for compatible runs. Use release CODE or wait 5 minutes idle.',
+  '  --resident checks both sites between runs and reloads if the layer split needs to change. Use release CODE or wait 5 minutes idle.',
   '  --worker accepts --layer-ms Vulkan0=1.38,Vulkan1=1.38 for loaded batch costs per routed layer.',
   '  --server, --join, --worker accept --vram-limit Vulkan0=23GB,Vulkan1=24GiB',
   '  Local caps persist per --state. Use --vram-limit auto to return to current free memory.',
@@ -65,14 +66,14 @@ async function main([command,...args]) {
   const commands={
     '--server':['bind','port','profile','vram-limit','model-dir','head','windows-device','state'],
     '--join':['port','hostname','pin','linux-devices','profile','vram-limit','model-dir','state','sync-only','allow-inference'],
-    '--worker':['resident','cache-only','layer-ms','profile','vram-limit','model-dir','state','sync-only','allow-inference'],
+    '--worker':['full-cache','resident','cache-only','layer-ms','profile','vram-limit','model-dir','state','sync-only','allow-inference'],
     run:['tokens','output-tokens','out','reference','pipeline','warm-up','no-warm-up','state'],watch:['state'],list:['state'],stop:['state'],
     release:['state'],approve:['state'],deny:['state'],revoke:['state'],
     check:['config','tokens','output-tokens'],describe:['config','tokens','output-tokens'],execute:['config','tokens','output-tokens','out','reference','pipeline','warm-up','no-warm-up']
   };
   if(!Object.hasOwn(commands,command)) throw Error('Unknown command. Run --help');
   const positional=['--join','release','approve','deny','revoke','run'].includes(command);
-  const options=Object.fromEntries(commands[command].map(k=>[k,{type:['sync-only','allow-inference','warm-up','no-warm-up','cache-only','resident'].includes(k)?'boolean':'string'}]));
+  const options=Object.fromEntries(commands[command].map(k=>[k,{type:['full-cache','sync-only','allow-inference','warm-up','no-warm-up','cache-only','resident'].includes(k)?'boolean':'string'}]));
   const {values:v,positionals}=parseArgs({args,options,allowPositionals:positional});
   if(positionals.length!==Number(positional)) throw Error('Expected a single '+(command==='--join'?'hostname':'worker code'));
   if(v['warm-up']&&v['no-warm-up']) throw Error('Choose one warm-up setting');

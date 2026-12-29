@@ -1,14 +1,15 @@
-# Moenet v0.1.0-alpha.6
+# Moenet v0.1.0-alpha.7
 
-This release adds GPU residency across requests, long-context warm-up, placement based on available VRAM across both sites and longer generation trials with factual checks.
+Alpha.7 rechecks VRAM on all three GPUs between independent prompts. A one-time cache upgrade lets the Windows coordinator run as few as one routed layer. Both Linux cards can take more work when the Windows desktop is busy.
 
-Download [Windows x64](https://github.com/dsamford/moenet/releases/download/v0.1.0-alpha.6/moenet-v0.1.0-alpha.6-windows-x64.zip) or [Linux x64](https://github.com/dsamford/moenet/releases/download/v0.1.0-alpha.6/moenet-v0.1.0-alpha.6-linux-x64.tar.gz). Verify the archive against [SHA256SUMS](https://github.com/dsamford/moenet/releases/download/v0.1.0-alpha.6/SHA256SUMS) and extract into a fresh folder. Both packages include Node.js. The [quickstart](https://github.com/dsamford/moenet/blob/v0.1.0-alpha.6/docs/gpu-quickstart.md#resident-inference) covers model preparation and first-time registration.
+Download [Windows x64](https://github.com/dsamford/moenet/releases/download/v0.1.0-alpha.7/moenet-v0.1.0-alpha.7-windows-x64.zip) or [Linux x64](https://github.com/dsamford/moenet/releases/download/v0.1.0-alpha.7/moenet-v0.1.0-alpha.7-linux-x64.tar.gz). Verify the archive against [SHA256SUMS](https://github.com/dsamford/moenet/releases/download/v0.1.0-alpha.7/SHA256SUMS) and extract into a fresh folder. Both packages include Node.js. The [quickstart](https://github.com/dsamford/moenet/blob/v0.1.0-alpha.7/docs/gpu-quickstart.md#resident-inference) covers model preparation and first-time registration.
 
 ## Existing two-GPU Linux enrollment
 
-Upgrade both packages. Keep the same credentials, private state and model cache. Start the Windows server with the existing bind address, port and MXFP4 profile. Verify both packages and check inventory.
+Upgrade both packages and reuse the enrollment, state directory and model cache. Start Windows with the original port, address and MXFP4 profile. Verify the bundles and run inventory. To expand a standard three-shard Linux cache, reserve another 12.79 GB on Linux and run the first command once. The second command starts a resident worker with no model transfers during inference. Keep any custom state and model directory arguments on both commands.
 
 ~~~sh
+./moenet --worker --profile mxfp4 --sync-only --full-cache
 ./moenet --worker --profile mxfp4 --cache-only --allow-inference --resident
 ~~~
 
@@ -22,9 +23,9 @@ On Windows, start a trial after the worker is ready. Wait for resident status af
 .\moenet.cmd release CODE
 ~~~
 
-* The worker stays loaded for compatible requests, with an automatic five-minute idle timeout between runs. Each prompt starts with clean state. Ordinary one-shot workers remain supported.
-* The three-card MXFP4 route can use 9/9/10 layers when memory permits. Smaller budgets shift more work to Linux. No new weights are needed for cached trials.
-* Warm-up includes synthetic positions near the requested prompt length and all draft commit widths. Startup and steady inference are timed separately.
-* Output caps above 16 request a detailed handover. Reports measure source-grounded factual accuracy, missing fields, repetitions and throughput. Natural early termination is preserved. The maximum output is 4,096 tokens subject to available context.
+* Free VRAM on each GPU is the default. Local limits remain hard ceilings. Use `--vram-limit auto` to clear previously saved limits.
+* The planner checks 132 splits with the standard cache or 222 with an expanded cache. At 16 GB free on Windows it can choose 5/11/12 with the expanded cache. At 24 GB it can return to 9/9/10. These examples assume equal speed, a 16K prompt and 32 GB free per Linux card.
+* A compatible split keeps the model warm. A change drains both sites and reloads the new assignment before the next prompt. The session automatically releases after five minutes idle.
+* Long-output reports include source-grounded quality, coverage, recovery words, speculative verification timings and sustained speed. Inspect the text for omissions and paraphrases.
 
-Use trusted operators and public trial inputs. Both sites see intermediate activations. The MIT-licensed code and binary bundles exclude model weights, credentials and drivers. See the [third-party notices](https://github.com/dsamford/moenet/blob/v0.1.0-alpha.6/THIRD_PARTY_NOTICES.md).
+Use trusted operators and public trial inputs. Both sites see intermediate activations. The MIT-licensed code and binary bundles exclude model weights, credentials and drivers. See the [third-party notices](https://github.com/dsamford/moenet/blob/v0.1.0-alpha.7/THIRD_PARTY_NOTICES.md).

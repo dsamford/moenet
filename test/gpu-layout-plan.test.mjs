@@ -92,7 +92,7 @@ test('cross-site placement adapts to per-device budgets, context, timings and ne
   assert.equal(choose().bottleneckMs,12);
 });
 
-test('all 132 dual MXFP4 cuts preserve the full weights, state, coverage and WAN frame counts',()=>{
+test('all 132 dual MXFP4 cuts with the regular cache preserve weights, state, coverage and WAN frame counts',()=>{
   const reference=gpuPlan(16384,2,'mxfp4',undefined,1024);
   const sum=(p,k)=>p.sites.windows[k]+p.sites.linux[k];
   let n=0;
@@ -189,7 +189,7 @@ test('limits constrain each local card independently and a one-byte shortfall pr
 });
 
 test('malformed layer counts, device memory and timing evidence fail closed',()=>{
-  for(const counts of [null,{},[7,21],[7,10,10],[7,0,21],[7,10.5,10.5],[7,'10',11],[7,,11],[15,6,7],[6,11,11]])
+  for(const counts of [null,{},[7,21],[7,10,10],[7,0,21],[7,10.5,10.5],[7,'10',11],[7,,11],[15,6,7],[6,16,6]])
     assert.throws(()=>gpuLayout(2,'mxfp4',counts),/layerCounts/);
   assert.throws(()=>gpuLayout(1,'iq2',[7,21]),/layerCounts/);
   for(const patch of [{freeBytes:-1},{freeBytes:2**53},{vramLimitBytes:0},{vramLimitBytes:null},
