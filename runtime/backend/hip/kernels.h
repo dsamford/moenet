@@ -479,12 +479,12 @@ __global__ __launch_bounds__(256) void logit_kernel(const float *__restrict__ q,
     for(uint32_t e=0;e<D;e++) part[e&3]=fmaf(u[e],half(k[e]),part[e&3]);
     logit[(uint64_t(t)*H+h)*most+i]=((part[0]+part[1])+(part[2]+part[3]))/sqrtf(float(D));
 }
-// Softmax and the value sums. One block per row and head.
-__global__ __launch_bounds__(256) void value_kernel(float *__restrict__ logit,const uint16_t *__restrict__ value,const int32_t *__restrict__ chosen,const int32_t *__restrict__ counts,
-        float *__restrict__ out,uint32_t H,uint32_t D,uint32_t most) {
+// Softmax over the chosen positions. One block per row and head. share [t][i][heads
+// rounded up to 8]: all heads of a position side by side, as sums_kernel reads them.
+__global__ __launch_bounds__(256) void softmax_kernel(const float *__restrict__ logit,const int32_t *__restrict__ counts,float *__restrict__ share,uint32_t H,uint32_t most) {
     __shared__ float v[256];
-    const uint32_t h=blockIdx.x,t=blockIdx.y,me=threadIdx.x,n=uint32_t(counts[t]);
-    float *l=logit+(uint64_t(t)*H+h)*most;
+    const uint32_t h=blockIdx.x,t=blockIdx.y,me=threadIdx.x,n=uint32_t(counts[t]),stride=(H+7)/8*8;
+    const float *l=logit+(uint64_t(t)*H+h)*most;
     float top=-INFINITY;
     for(uint32_t i=me;i<n;i+=256) top=fmaxf(top,l[i]);
     v[me]=top;
@@ -492,13 +492,45 @@ __global__ __launch_bounds__(256) void value_kernel(float *__restrict__ logit,co
     for(int i=0;i<256;i++) top=fmaxf(top,v[i]);
     __syncthreads();
     float s=0;
-    for(uint32_t i=me;i<n;i+=256) {const float e=expf(l[i]-top); l[i]=e; s+=e;}
-    s=1.f/sum256(v,s); // its barriers also order the writes to l
+    for(uint32_t i=me;i<n;i+=256) s+=expf(l[i]-top);
+    s=1.f/sum256(v,s);
+    float *to=share+uint64_t(t)*most*stride+h;
+    for(uint32_t i=me;i<n;i+=256) to[uint64_t(i)*stride]=expf(l[i]-top)*s;
+}
+// The value sums. A block does 32 values of 8 heads for one row; each eighth of its
+// threads takes an eighth of the positions.
+__global__ __launch_bounds__(256) void sums_kernel(const float *__restrict__ share,const uint16_t *__restrict__ value,const int32_t *__restrict__ chosen,const int32_t *__restrict__ counts,
+        float *__restrict__ out,uint32_t H,uint32_t D,uint32_t most) {
+    __shared__ float part[8][8][32];
+    const uint32_t lane=threadIdx.x&31,eighth=threadIdx.x>>5,e=blockIdx.x*32+lane,h0=blockIdx.y*8,t=blockIdx.z,n=uint32_t(counts[t]);
     const int32_t *c=chosen+uint64_t(t)*most;
-    for(uint32_t e=me;e<D;e+=256) {
-        float part[4]={0,0,0,0};
-        for(uint32_t i=0;i<n;i++) part[i&3]=fmaf(l[i],half(value[uint64_t(c[i])*D+e]),part[i&3]);
-        out[(uint64_t(t)*H+h)*D+e]=((part[0]+part[1])+(part[2]+part[3]))*s;
+    const float4 *s=reinterpret_cast<const float4 *>(share+uint64_t(t)*most*((H+7)/8*8)+h0);
+    const uint32_t step=(H+7)/8*2,end=n*(eighth+1)/8; // step: float4 per position
+    float acc[8]={0,0,0,0,0,0,0,0};
+    const auto add=[&](float v,float4 a,float4 b) {
+        acc[0]=fmaf(v,a.x,acc[0]); acc[1]=fmaf(v,a.y,acc[1]); acc[2]=fmaf(v,a.z,acc[2]); acc[3]=fmaf(v,a.w,acc[3]);
+        acc[4]=fmaf(v,b.x,acc[4]); acc[5]=fmaf(v,b.y,acc[5]); acc[6]=fmaf(v,b.z,acc[6]); acc[7]=fmaf(v,b.w,acc[7]);
+    };
+    if(e<D) {
+        uint32_t i=n*eighth/8;
+        for(;i+8<=end;i+=8) { // all loads of 8 positions first, so that they wait together
+            uint16_t v[8]; float4 a[8],b[8];
+#pragma unroll
+            for(uint32_t j=0;j<8;j++) {v[j]=value[uint64_t(c[i+j])*D+e]; a[j]=s[uint64_t(i+j)*step]; b[j]=s[uint64_t(i+j)*step+1];}
+#pragma unroll
+            for(uint32_t j=0;j<8;j++) add(half(v[j]),a[j],b[j]);
+        }
+        for(;i<end;i++) add(half(value[uint64_t(c[i])*D+e]),s[uint64_t(i)*step],s[uint64_t(i)*step+1]);
+    }
+#pragma unroll
+    for(int j=0;j<8;j++) part[eighth][j][lane]=acc[j];
+    __syncthreads();
+    const uint32_t h=h0+eighth;
+    if(h<H && e<D) {
+        float r=0;
+#pragma unroll
+        for(int i=0;i<8;i++) r+=part[i][eighth][lane];
+        out[(uint64_t(t)*H+h)*D+e]=r;
     }
 }
 
