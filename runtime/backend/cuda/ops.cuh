@@ -1,0 +1,437 @@
+// Everything of the CUDA backend except the matrix products. All arithmetic is
+// binary32. A row's arithmetic never depends on the other rows of its batch,
+// so a rollback leaves exactly the state that shorter batches would have left.
+#pragma once
+#include "linear.cuh"
+
+namespace mnc {
+__device__ __forceinline__ float sigmoid(float x) { return 1.0f / (1.0f + expf(-x)); }
+__device__ __forceinline__ float silu(float x) { return x * sigmoid(x); }
+
+// The sum of one value per thread over the whole block, in a fixed order.
+__device__ __forceinline__ float block_sum(float v, float *shared) {
+    v = warp_sum(v);
+    if ((threadIdx.x & 31) == 0) shared[threadIdx.x >> 5] = v;
+    __syncthreads();
+    float s = 0.0f;
+    for (int i = 0; i < (int)(blockDim.x >> 5); i++) s += shared[i];
+    __syncthreads();
+    return s;
+}
+
+struct vec { float *x; int8_t *a; float *d; }; // [rows, k], and the same quantized
+__device__ __forceinline__ void put(const vec &o, int64_t row, int k, int e, float v) {
+    o.x[row * k + e] = v;
+    if (o.a) { // all 32 lanes hold one block
+        float d;
+        const int c = quantize32(v, d);
+        o.a[row * k + e] = (int8_t)c;
+        if ((e & 31) == 0) o.d[row * (k >> 5) + (e >> 5)] = d;
+    }
+}
+
+__device__ __forceinline__ float stream_read(const float *x, const float *w, int S) {
+    float v = 0.0f;
+    for (int s = 0; s < S; s++) v = __fmaf_rn(x[s], w[s], v);
+    return v;
+}
+
+// X = mix X + write (y + y2), then out[i] = rms(X read[i], norm[i]). Either part may be absent. A block a row.
+struct resid_args {
+    const float *from;          // [rows, E*S]
+    float *X;
+    const float *mix, *write, *y, *y2;
+    int64_t ld, ld2;
+    int reads;
+    const float *read[2], *norm[2];
+    vec out[2];
+    int E, S;
+    float eps;
+};
+__global__ void resid_kernel(const resid_args p) {
+    __shared__ float part[32];
+    const int64_t row = blockIdx.x;
+    const float *from = p.from + row * p.E * p.S;
+    float *X = p.X + row * p.E * p.S;
+    if (p.y) for (int e = threadIdx.x; e < p.E; e += blockDim.x) {
+        const float y = p.y2 ? p.y[row * p.ld + e] + p.y2[row * p.ld2 + e] : p.y[row * p.ld + e];
+        float n[8];
+        for (int s = 0; s < p.S; s++) {
+            n[s] = p.write[s] * y;
+            for (int i = 0; i < p.S; i++) n[s] = __fmaf_rn(p.mix[s * p.S + i], from[e * p.S + i], n[s]);
+        }
+        for (int s = 0; s < p.S; s++) X[e * p.S + s] = n[s];
+    }
+    if (p.y) from = X;
+    for (int i = 0; i < p.reads; i++) {
+        const auto value = [&](int e) { return stream_read(from + e * p.S, p.read[i], p.S); };
+        float ss = 0.0f;
+        for (int e = threadIdx.x; e < p.E; e += blockDim.x) { const float v = value(e); ss = __fmaf_rn(v, v, ss); }
+        ss = block_sum(ss, part);
+        const float r = 1.0f / sqrtf(ss / (float)p.E + p.eps);
+        for (int e = threadIdx.x; e < p.E; e += blockDim.x)
+            put(p.out[i], row, p.E, e, value(e) * r * p.norm[i][e]); // E is a multiple of 32: whole warps
+    }
+}
+
+// out = norm(x, w, b), and its quantized form. A block a row.
+struct layernorm_args { const float *x; int64_t ld; const float *w, *b; vec out; __half *half; int n; float eps; };
+__global__ void layernorm_kernel(const layernorm_args p) {
+    __shared__ float part[32];
+    const int64_t row = blockIdx.x;
+    const float *x = p.x + row * p.ld;
+    float s = 0.0f;
+    for (int e = threadIdx.x; e < p.n; e += blockDim.x) s += x[e];
+    const float mean = block_sum(s, part) / (float)p.n;
+    s = 0.0f;
+    for (int e = threadIdx.x; e < p.n; e += blockDim.x) { const float v = x[e] - mean; s = __fmaf_rn(v, v, s); }
+    const float r = 1.0f / sqrtf(block_sum(s, part) / (float)p.n + p.eps);
+    for (int e = threadIdx.x; e < p.n; e += blockDim.x) {
+        const float v = (x[e] - mean) * r * p.w[e] + p.b[e];
+        if (p.half) p.half[row * p.n + e] = __float2half_rn(v);
+        else put(p.out, row, p.n, e, v);
+    }
+}
+
+// ---- Recurrent mixer ------------------------------------------------------
+struct rnn_args {
+    const float *y;              // [rows, ld]: u = q | k | v, then gate, alpha, beta
+    int64_t ld;
+    int gate, alpha, beta;       // columns of y
+    float *ring;                 // [columns, U] the inputs of the last rows
+    float *m;                    // [rows, U]
+    float *o;                    // [rows, H*V]
+    float *state;                // [slots, H, V, D] after e rows in slot e % slots
+    const float *conv, *a, *bias, *norm;
+    vec out;
+    int H, D, V, R, C, U, slots, columns, rows;
+    uint32_t pos, base;          // rows below base count as zero
+    float decay_min, eps;
+};
+__global__ void conv_kernel(const rnn_args p) {
+    const int64_t i = (int64_t)blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= (int64_t)p.rows * p.U) return;
+    const int t = (int)(i / p.U), c = (int)(i % p.U);
+    const int64_t at = (int64_t)p.pos + t;
+    float s = 0.0f;
+    for (int j = 0; j < p.C; j++) {
+        const int64_t from = at - p.C + 1 + j;
+        if (from < (int64_t)p.base) continue;
+        const float u = from >= (int64_t)p.pos ? p.y[(from - p.pos) * p.ld + c] : p.ring[(from % p.columns) * p.U + c];
+        s = __fmaf_rn(p.conv[(int64_t)c * p.C + j], u, s);
+    }
+    p.ring[(at % p.columns) * p.U + c] = p.y[t * p.ld + c];
+    p.m[i] = silu(s);
+}
+
+// A warp carries one of the V rows of one head's state in registers, L values
+// a lane, through all rows of the batch. After every row it is stored once more.
+template <int L> __global__ void recur_kernel(const rnn_args p) {
+    const int64_t unit = (int64_t)blockIdx.x * (blockDim.x >> 5) + (threadIdx.x >> 5);
+    if (unit >= (int64_t)p.H * p.V) return;
+    const int h = (int)(unit / p.V), i = (int)(unit % p.V), lane = threadIdx.x & 31;
+    const auto slot = [&](uint32_t end) { return p.state + ((int64_t)(end % p.slots) * p.H * p.V + unit) * p.D + lane; };
+    float M[L], z[L];
+    const float *in = slot(p.pos);
+#pragma unroll
+    for (int j = 0; j < L; j++) M[j] = lane + 32 * j < p.D ? in[32 * j] : 0.0f;
+    const auto unit_vector = [&](const float *v) {
+        float s = 0.0f;
+#pragma unroll
+        for (int j = 0; j < L; j++) { z[j] = lane + 32 * j < p.D ? v[lane + 32 * j] : 0.0f; s = __fmaf_rn(z[j], z[j], s); }
+        const float r = 1.0f / sqrtf(warp_sum(s) + 1e-6f);
+#pragma unroll
+        for (int j = 0; j < L; j++) z[j] *= r;
+    };
+    const auto product = [&] {
+        float s = 0.0f;
+#pragma unroll
+        for (int j = 0; j < L; j++) s = __fmaf_rn(M[j], z[j], s);
+        return warp_sum(s);
+    };
+    for (int t = 0; t < p.rows; t++) {
+        const float *y = p.y + t * p.ld, *m = p.m + (int64_t)t * p.U;
+        const float x = y[p.alpha + h] + p.bias[h];
+        float g = (x > 20.0f ? x : log1pf(expf(x))) * p.a[h];
+        if (p.decay_min < 0.0f) g = fminf(fmaxf(g, p.decay_min), 0.0f);
+        const float decay = expf(g);
+#pragma unroll
+        for (int j = 0; j < L; j++) M[j] *= decay;
+        for (int r = 0; r < p.R; r++) {
+            unit_vector(m + (int64_t)p.H * p.D * (1 + r) + h * p.D);
+            const float v = m[(int64_t)p.H * p.D * (1 + p.R) + (int64_t)r * p.H * p.V + h * p.V + i];
+            const float delta = sigmoid(y[p.beta + r * p.H + h]) * (v - product());
+#pragma unroll
+            for (int j = 0; j < L; j++) M[j] = __fmaf_rn(delta, z[j], M[j]);
+        }
+        unit_vector(m + h * p.D);
+        const float o = product() / sqrtf((float)p.D);
+        if (lane == 0) p.o[(int64_t)t * p.H * p.V + unit] = o * silu(y[p.gate + unit]);
+        if (t + p.slots >= p.rows) {
+            float *to = slot(p.pos + t + 1);
+#pragma unroll
+            for (int j = 0; j < L; j++) if (lane + 32 * j < p.D) to[32 * j] = M[j];
+        }
+    }
+}
+// rms over each head's V values. A warp a head and row.
+__global__ void headnorm_kernel(const rnn_args p) {
+    const int64_t unit = (int64_t)blockIdx.x * (blockDim.x >> 5) + (threadIdx.x >> 5);
+    if (unit >= (int64_t)p.rows * p.H) return;
+    const float *o = p.o + unit * p.V, *w = p.norm + (unit % p.H) * p.V;
+    float s = 0.0f;
+    for (int i = threadIdx.x & 31; i < p.V; i += 32) s = __fmaf_rn(o[i], o[i], s);
+    const float r = 1.0f / sqrtf(warp_sum(s) / (float)p.V + p.eps);
+    for (int i = threadIdx.x & 31; i < p.V; i += 32) p.out.x[unit * p.V + i] = o[i] * r * w[i];
+}
+
+// ---- Attention -------------------------------------------------------------
+struct attn_args {
+    const float *y;              // [rows, ld]: q | k | v | index key
+    int64_t ld;
+    int k, v;                    // columns of y
+    const float *iq, *iw;        // [rows, G*I], [rows, G]
+    __half *key, *value, *index; // [capacity, D], [capacity, D], [capacity, I]
+    float *found;                // [tile rows, capacity] index scores
+    int *pick;                   // [rows, top] positions, ascending, where a row has more than `top`
+    float *w;                    // [rows, H, top] scores, then softmax weights
+    float *part;                 // [rows, chunks, H, D]
+    float *out;                  // [rows, H*D]
+    int H, D, G, I, top, rows, row0, chunks;
+    uint32_t pos;
+    const int *counts;           // null, or for a check: keys of each row, all taken from `pick`
+};
+constexpr int CHUNK = 256;       // keys of one partial sum of values
+constexpr int MAX_HEADS = 32;
+
+__global__ void cache_kernel(const attn_args p) {
+    const int64_t i = (int64_t)blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= (int64_t)p.rows * p.D) return;
+    const int64_t t = i / p.D, e = i % p.D, at = (p.pos + t) * p.D + e;
+    p.key[at] = __float2half_rn(p.y[t * p.ld + p.k + e]);
+    p.value[at] = __float2half_rn(p.y[t * p.ld + p.v + e]);
+}
+
+// score[c] = sum_h iw[h] max(0, iq[h] . I[c]) / sqrt(G I). A warp a row and position.
+__global__ void find_kernel(const attn_args p) {
+    const int64_t n = (int64_t)p.pos + p.row0 + p.rows, unit = (int64_t)blockIdx.x * (blockDim.x >> 5) + (threadIdx.x >> 5);
+    const int64_t c = unit / p.rows, t = p.row0 + unit % p.rows;
+    if (c >= n || c > (int64_t)p.pos + t) return;
+    const __half *key = p.index + c * p.I;
+    const float *q = p.iq + t * p.G * p.I;
+    float z[MAX_HEADS], s = 0.0f;
+    for (int g = 0; g < p.G; g++) z[g] = 0.0f;
+    for (int e = threadIdx.x & 31; e < p.I; e += 32) {
+        const float v = __half2float(key[e]);
+        for (int g = 0; g < p.G; g++) z[g] = __fmaf_rn(q[g * p.I + e], v, z[g]);
+    }
+    for (int g = 0; g < p.G; g++) s = __fmaf_rn(p.iw[t * p.G + g], fmaxf(0.0f, warp_sum(z[g])), s);
+    if ((threadIdx.x & 31) == 0) p.found[(t - p.row0) * n + c] = s / sqrtf((float)(p.G * p.I)) + 0.0f; // + 0: no negative zero
+}
+
+// The `top` largest scores of a row, ties to the lowest position, in ascending
+// order of position. One block a row: four radix passes find the smallest
+// score that is kept, then every thread writes the picks of its own stretch.
+__device__ __forceinline__ unsigned ordered(float v) { const unsigned u = __float_as_uint(v); return u >> 31 ? ~u : u | 0x80000000u; }
+__global__ void pick_kernel(const attn_args p) {
+    __shared__ int bins[256];
+    __shared__ int above[1025], equal[1025];
+    const int t = p.row0 + blockIdx.x, tid = threadIdx.x, threads = blockDim.x;
+    const int64_t n = (int64_t)p.pos + t + 1, stride = (int64_t)p.pos + p.row0 + p.rows;
+    if (n <= p.top) return;
+    const float *s = p.found + (int64_t)blockIdx.x * stride;
+    const int64_t step = (n + threads - 1) / threads, from = min(n, tid * step), to = min(n, from + step);
+    unsigned prefix = 0;
+    int need = p.top;            // still to take among the scores that share the prefix
+    for (int shift = 24; shift >= 0; shift -= 8) {
+        if (tid < 256) bins[tid] = 0;
+        __syncthreads();
+        for (int64_t c = from; c < to; c++) {
+            const unsigned u = ordered(s[c]);
+            if (shift == 24 || u >> (shift + 8) == prefix) atomicAdd(&bins[u >> shift & 255], 1);
+        }
+        __syncthreads();
+        int b = 255, left = need;
+        while (b > 0 && bins[b] < left) left -= bins[b--];
+        need = left;
+        prefix = prefix << 8 | (unsigned)b;
+        __syncthreads();
+    }
+    int a = 0, q = 0;
+    for (int64_t c = from; c < to; c++) { const unsigned u = ordered(s[c]); a += u > prefix; q += u == prefix; }
+    above[tid] = a; equal[tid] = q;
+    __syncthreads();
+    if (tid == 0) {
+        int x = 0, y = 0;
+        for (int i = 0; i < threads; i++) {
+            const int c = above[i], d = equal[i];
+            above[i] = x; equal[i] = y;
+            x += c; y += d;
+        }
+    }
+    __syncthreads();
+    // Picks before position c: all larger scores, and equal ones up to `need`.
+    int larger = above[tid], same = equal[tid];
+    int *out = p.pick + (int64_t)t * p.top;
+    for (int64_t c = from; c < to; c++) {
+        const unsigned u = ordered(s[c]);
+        const bool take = u > prefix || (u == prefix && same < need);
+        if (take) out[larger + min(same, need)] = (int)c;
+        larger += u > prefix;
+        same += u == prefix;
+    }
+}
+
+__device__ __forceinline__ int64_t key_at(const attn_args &p, int t, int c) {
+    return !p.counts && (int64_t)p.pos + t < p.top ? c : p.pick[(int64_t)t * p.top + c];
+}
+__device__ __forceinline__ int key_count(const attn_args &p, int t) {
+    return p.counts ? p.counts[t] : (int)min((int64_t)p.top, (int64_t)p.pos + t + 1);
+}
+
+// Q[h] . K[c] / sqrt(D). A warp a row and key, for all heads.
+__global__ void score_kernel(const attn_args p) {
+    const int unit = blockIdx.x * (blockDim.x >> 5) + (threadIdx.x >> 5), t = unit / p.top, c = unit % p.top, lane = threadIdx.x & 31;
+    if (t >= p.rows || c >= key_count(p, t)) return;
+    const __half *key = p.key + key_at(p, t, c) * p.D;
+    const float *q = p.y + t * p.ld;
+    float z[MAX_HEADS];
+    for (int h = 0; h < p.H; h++) z[h] = 0.0f;
+    for (int e = lane; e < p.D; e += 32) {
+        const float v = __half2float(key[e]);
+        for (int h = 0; h < p.H; h++) z[h] = __fmaf_rn(q[h * p.D + e], v, z[h]);
+    }
+    const float r = 1.0f / sqrtf((float)p.D);
+    for (int h = 0; h < p.H; h++) {
+        const float s = warp_sum(z[h]) * r;
+        if (lane == 0) p.w[((int64_t)t * p.H + h) * p.top + c] = s;
+    }
+}
+__global__ void softmax_kernel(const attn_args p) {
+    __shared__ float part[32];
+    const int t = blockIdx.x / p.H, n = key_count(p, t);
+    float *w = p.w + (int64_t)blockIdx.x * p.top;
+    float top = -INFINITY, s = 0.0f;
+    for (int c = threadIdx.x; c < n; c += blockDim.x) top = fmaxf(top, w[c]);
+    top = warp_max(top);
+    if ((threadIdx.x & 31) == 0) part[threadIdx.x >> 5] = top;
+    __syncthreads();
+    for (int i = 0; i < (int)(blockDim.x >> 5); i++) top = fmaxf(top, part[i]);
+    __syncthreads();
+    for (int c = threadIdx.x; c < n; c += blockDim.x) { w[c] = expf(w[c] - top); s += w[c]; }
+    s = 1.0f / block_sum(s, part);
+    for (int c = threadIdx.x; c < n; c += blockDim.x) w[c] *= s;
+}
+// The weighted values of CHUNK keys: a thread takes one of the D columns for all heads.
+__global__ void value_kernel(const attn_args p) {
+    const int t = blockIdx.x / p.chunks, chunk = blockIdx.x % p.chunks, n = min(key_count(p, t), (chunk + 1) * CHUNK);
+    const float *w = p.w + (int64_t)t * p.H * p.top;
+    float *out = p.part + ((int64_t)t * p.chunks + chunk) * p.H * p.D;
+    for (int e = threadIdx.x; e < p.D; e += blockDim.x) {
+        float o[MAX_HEADS];
+        for (int h = 0; h < p.H; h++) o[h] = 0.0f;
+        for (int c = chunk * CHUNK; c < n; c++) {
+            const float v = __half2float(p.value[key_at(p, t, c) * p.D + e]);
+            for (int h = 0; h < p.H; h++) o[h] = __fmaf_rn(w[h * p.top + c], v, o[h]);
+        }
+        for (int h = 0; h < p.H; h++) out[h * p.D + e] = o[h];
+    }
+}
+__global__ void gather_kernel(const attn_args p) {
+    const int64_t i = (int64_t)blockIdx.x * blockDim.x + threadIdx.x, width = (int64_t)p.H * p.D;
+    if (i >= p.rows * width) return;
+    const int64_t t = i / width, e = i % width;
+    float s = 0.0f;
+    for (int c = 0; c < p.chunks; c++) s += p.part[(t * p.chunks + c) * width + e];
+    p.out[i] = s;
+}
+
+// ---- Routing ----------------------------------------------------------------
+struct route_args {
+    const float *z;              // [rows, N] router outputs
+    const float *bias;
+    int *ids;                    // [rows, used] ascending
+    float *w;                    // [rows, used]
+    int *order;                  // [rows*used] jobs sorted by expert; job = row*used + i
+    expert_group *groups;
+    int *n_groups;
+    float *part;                 // [jobs, L] expert outputs
+    const float *norm;
+    vec out;
+    int N, used, L, rows, width; // width: most jobs in a group
+    float scale, eps;
+};
+// The `used` largest p + bias of a row, ties to the lowest id. A block a row.
+__global__ void route_kernel(const route_args p) {
+    extern __shared__ float s[];
+    const int t = blockIdx.x, tid = threadIdx.x;
+    const float *z = p.z + (int64_t)t * p.N;
+    for (int e = tid; e < p.N; e += blockDim.x) s[e] = sigmoid(z[e]) + p.bias[e];
+    __syncthreads();
+    int *ids = p.ids + (int64_t)t * p.used;
+    float *w = p.w + (int64_t)t * p.used, *kept = s + p.N; // kept[e]: 1 when expert e is used
+    for (int e = tid; e < p.N; e += blockDim.x) {
+        int before = 0;
+        for (int i = 0; i < p.N; i++) before += s[i] > s[e] || (s[i] == s[e] && i < e);
+        kept[e] = before < p.used ? 1.0f : 0.0f;
+    }
+    __syncthreads();
+    if (tid) return;
+    float sum = 0.0f;
+    int n = 0;
+    for (int e = 0; e < p.N && n < p.used; e++) if (kept[e] != 0.0f) { const float v = sigmoid(z[e]); ids[n] = e; w[n++] = v; sum += v; }
+    const float r = p.scale / fmaxf(sum, 6.103515625e-5f);
+    for (int i = 0; i < p.used; i++) w[i] *= r;
+}
+// Jobs of the same expert become groups of at most `width`, so that a weight is read once for all of them.
+__global__ void group_kernel(const route_args p) {
+    const int jobs = p.rows * p.used;
+    extern __shared__ int rank[];    // [jobs] place in the order, then [jobs] first of a group
+    int *head = rank + jobs;
+    for (int j = threadIdx.x; j < jobs; j += blockDim.x) {
+        const int e = p.ids[j];
+        int before = 0, same = 0;
+        for (int i = 0; i < jobs; i++) { const int f = p.ids[i]; before += f < e; same += f == e && i < j; }
+        rank[j] = before + same;
+        p.order[before + same] = j;
+        head[before + same] = same % p.width == 0;
+    }
+    __syncthreads();
+    if (threadIdx.x) return;
+    int n = 0;
+    for (int i = 0; i < jobs; i++) {
+        if (head[i]) { p.groups[n].expert = p.ids[p.order[i]]; p.groups[n].first = i; p.groups[n++].count = 0; }
+        p.groups[n - 1].count++;
+    }
+    *p.n_groups = n;
+}
+// z = sum_i w[i] part[i], then rms(z, norm). A block a row.
+__global__ void combine_kernel(const route_args p) {
+    __shared__ float sum[32];
+    const int64_t t = blockIdx.x;
+    const float *part = p.part + t * p.used * p.L, *w = p.w + t * p.used;
+    const auto value = [&](int e) {
+        float v = 0.0f;
+        for (int i = 0; i < p.used; i++) v = __fmaf_rn(w[i], part[(int64_t)i * p.L + e], v);
+        return v;
+    };
+    float s = 0.0f;
+    for (int e = threadIdx.x; e < p.L; e += blockDim.x) { const float v = value(e); s = __fmaf_rn(v, v, s); }
+    const float r = 1.0f / sqrtf(block_sum(s, sum) / (float)p.L + p.eps);
+    for (int e = threadIdx.x; e < p.L; e += blockDim.x) put(p.out, t, p.L, e, value(e) * r * p.norm[e]);
+}
+
+// ---- Only for mnb_segment_check: steps that decoding fuses into larger kernels ----
+__global__ void act_kernel(const float *x, float *y, int64_t n, float clamp) {
+    const int64_t i = (int64_t)blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n) y[i] = act(x[i], clamp);
+}
+__global__ void read_kernel(const float *x, const float *w, float *y, int64_t n, int S) {
+    const int64_t i = (int64_t)blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n) y[i] = stream_read(x + i * S, w, S);
+}
+__global__ void half_kernel(const float *x, __half *y, int64_t n) {
+    const int64_t i = (int64_t)blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n) y[i] = __float2half_rn(x[i]);
+}
+} // namespace mnc

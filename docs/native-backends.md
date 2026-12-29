@@ -98,10 +98,10 @@ States: **tested** on that card, **path tested** (the same path ran correctly on
 | RDNA1 gfx1010, gfx1013 | none | **none** | not listed | baseline | not built |
 | Vega 20 gfx906 | none | yes (`sdot4`) | not listed | dot, baseline | not built |
 | CDNA gfx908, 90a, 942, 950 | MFMA | yes (`sdot4`) | ROCm | dot, baseline | not built |
-| CUDA Ampere sm_80, sm_86 | tensor cores, int8 | see below | CUDA | matrix, baseline | not built |
-| CUDA Ada sm_89 | tensor cores, int8 | see below | CUDA | matrix, baseline | not built |
-| CUDA Hopper sm_90 | tensor cores, int8 | see below | CUDA | matrix, baseline | not built |
-| CUDA Blackwell sm_100, sm_120 | tensor cores, int8 | see below | CUDA | matrix, baseline | not built |
+| CUDA Ampere sm_80, sm_86 | tensor cores, int8 (`mma` 16x8x32) | yes (`dp4a`) | CUDA | matrix, dot, baseline | path tested: its code and the PTX ran on an RTX 4090. No Ampere card |
+| CUDA Ada sm_89 | tensor cores, int8 (`mma` 16x8x32) | yes (`dp4a`) | CUDA | matrix, dot, baseline | tested on an RTX 4090; some composite results fail the original limit, see "CUDA backend" |
+| CUDA Hopper sm_90 | tensor cores, int8 (`mma` 16x8x32) | yes (`dp4a`) | CUDA | matrix, dot, baseline | compiled only |
+| CUDA Blackwell sm_100, sm_120 | tensor cores, int8 (`mma` 16x8x32) | yes (`dp4a`) | CUDA | matrix, dot, baseline | compiled only |
 | SYCL Xe1 Arc Alchemist (dg2) | XMX | see below | oneAPI | matrix, baseline | not built |
 | SYCL Xe2 Battlemage (bmg) | XMX | see below | oneAPI | matrix, baseline | not built |
 | SYCL Xe-LP (tgl, dg1, rkl, adl) | none | see below | - | baseline | not built |
@@ -118,7 +118,33 @@ Where this comes from:
   buffer sizes come from the device query.
 - Intel: the matrix extension lists int8 for dg2 and bmg (N 16, K 32, M up to 8). Devices without XMX are not in its
   tables and using it there throws, so Xe-LP must never reach that code. Kernels ask `matrix_combinations` first.
-- Dot products on CUDA and Intel cards were not looked up. Their authors fill in those cells from vendor documents.
+- CUDA, read on 2026-12-29. NVIDIA's CUDA Programming Guide, section 5.1, "Input Data Types Supported by Tensor Core
+  Acceleration", lists INT8 for 8.0, 8.6, 8.9, 9.0, 10.0 and 12.x. INT4 ends with 8.9, FP8 starts with 8.9 and FP4 with
+  10.0. PTX ISA 9.5: the int8 form of `mma` with shape m16n8k32 requires sm_80 or higher, `dp4a` sm_61 or higher. Both were
+  also compiled for sm_80, 86, 89, 90, 100, 103, 120 and 121 with toolkit 13.2: `dp4a` becomes one instruction
+  (`IDP.4A.S8.S8`) on each.
+- Dot products on Intel cards were not looked up. Their author fills in those cells from vendor documents.
+
+## CUDA backend
+
+`runtime/backend/cuda/build.sh OUTPUT_DIR` builds one library with code for sm_80, 86, 89, 90, 100 and 120, and PTX that the
+driver compiles for other cards. It needs CUDA toolkit 13.x in a container, and no card. `build.ps1` is meant for Windows
+(MSVC and nvcc) and **has never been run**.
+
+Paths: `matrix` (int8 `mma`, the default), `dot` (`dp4a`) and `baseline` (plain integer arithmetic). They share one weight
+layout and differ only in how the integer sums are formed. No path uses FP8 or FP4.
+
+Self-test on an RTX 4090, 2026-12-29, generated model at full size and blocks 12-13 with recorded inputs, for the public and
+the calibrated Q8_0 weights:
+- All single products and all step checks pass on every path; input codes are bit-identical. The three paths print the
+  same errors. A repeated run, single rows and rollbacks are bit-identical.
+- **Failed the original 1e-3 limit:** 5 of 123 checks with the generated model (one feed-forward and four whole blocks, up to
+  3.8e-3), 2 of 83 with the public and 1 of 83 with the calibrated weights (up to 1.5e-3).
+- Cause, shown for the feed-forward part only: with the device's input codes and scales, the CPU reference agrees with the
+  device to 4e-7 or better in all five blocks tried. In that replay at most 3 of 843,776 codes differ per block, each within
+  3e-5 of a rounding boundary.
+- 16 errors planted one at a time in the CUDA kernels were all found.
+- Agreement with the CPU reference says nothing about llama.cpp; that comparison is still open for the reference itself.
 
 ## What can break a card we have not seen
 
