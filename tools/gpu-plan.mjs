@@ -38,6 +38,10 @@ function layerWeights(model) {
   return sizes;
 }
 
+// Memory of the GPU runtime around a native worker's own buffers. Measured with
+// HIP on an R9700: up to 656 MiB above the rest of this estimate. Assumed for CUDA.
+const nativeRuntimeBytes=768*2**20;
+
 function gpuBudget(index,{segments,blocks},context,model,weights,prefillRows,maxDraft,returnHead,native) {
   const windows=index===0;
   const first=routed.indexOf(blocks[0]),end=first+blocks.length;
@@ -63,12 +67,13 @@ function gpuBudget(index,{segments,blocks},context,model,weights,prefillRows,max
   // Each attention graph can reserve score scratch even when its worker
   // executes multiple contexts sequentially on a shared device.
   const oneScoreMatrixPerGraphBytes=(segments.length+Number(windows)+Number(tail))*context*prefillRows*16*4;
+  const runtimeBytes=native?nativeRuntimeBytes:0;
   const nominalVramBytes=32*2**30;
   return {
     index,segments,routedBlocks:blocks,
     nominalVramBytes,weightFileBytes,targetStateBytes,headStateBytes,estimatedWeightAndStateBytes,
     remainingBeforeScratchBytes:nominalVramBytes-estimatedWeightAndStateBytes,
-    oneScoreMatrixPerGraphBytes,estimatedVramBytes:estimatedWeightAndStateBytes+oneScoreMatrixPerGraphBytes
+    oneScoreMatrixPerGraphBytes,...(native&&{runtimeBytes}),estimatedVramBytes:estimatedWeightAndStateBytes+oneScoreMatrixPerGraphBytes+runtimeBytes
   };
 }
 

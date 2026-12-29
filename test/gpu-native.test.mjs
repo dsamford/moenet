@@ -190,6 +190,7 @@ test('the planner reserves the larger native state on exactly the native cards',
   };
   const base=plan();
   assert.deepEqual(plan([false,false,false]),base);
+  assert.ok(base.every(g=>!('runtimeBytes' in g)));
   // 7 rollback positions and 16 rows: 8,902,656 instead of 2,910,720 bytes per recurrent block.
   const extra=8902656-2910720;
   const attention=new Set([3,7,12,17,22,27,32,36]);
@@ -198,6 +199,9 @@ test('the planner reserves the larger native state on exactly the native cards',
     const recurrent=end-first-g.routedBlocks.filter(b=>attention.has(b)).length;
     assert.equal(g.targetStateBytes-base[i].targetStateBytes,recurrent*extra);
     assert.equal(g.weightFileBytes,base[i].weightFileBytes);
+    // The runtime reserve counts toward the card's need, not toward the weights.
+    assert.equal(g.runtimeBytes,805306368);
+    assert.equal(g.estimatedVramBytes-base[i].estimatedVramBytes,recurrent*extra+805306368);
   }
   assert.equal(plan([false,true,false]).filter((g,i)=>g.targetStateBytes===base[i].targetStateBytes).length,2);
   const tail=plan(undefined,true),nativeTail=plan([false,false,true],true);
