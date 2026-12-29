@@ -91,25 +91,54 @@ the CPU reference, per row.
 | Against llama.cpp's CPU output | median err not above 1.1 times that of today's Vulkan worker |
 
 The second quantization inside FFN can turn a tiny difference into a different code, hence 1e-3 there. If a limit
-fails, it is reported as failed. It is not widened to fit.
+fails, it is reported as failed.
 
-**Correction, 2026-12-29: the 1e-3 limits for MIXER, FFN and whole blocks are too strict for correct code.** A copy of
-the CPU reference that computes in binary32 instead of binary64 failed them (up to 4.1e-3), and so did the first CUDA and
-SYCL kernels, whose single products agree to about 1e-7. The suspected cause: a last-bit difference flips an 8-bit input
-code, and one flip costs nearly 1e-3 of a row. Proposed new rule, **not in force until the points below are shown**:
+**Correction, 2026-12-29: correct code failed the 1e-3 limits for MIXER, FFN and whole blocks.** A copy of the CPU
+reference that computes in binary32 instead of binary64 failed them, by up to 4.1e-3, and so did the first CUDA and SYCL
+kernels, whose single products agree to about 1e-7. The cause: a last-bit difference flips an 8-bit input code of a
+later product, and one flip costs nearly 1e-3 of a row. Shown on blocks 20 to 28 with real inputs: the binary32 copy
+differs by up to 7.2e-3 in single rows, and by at most 2.2e-7 once every product gets identical inputs.
+
+The rule since then:
 
 - Every step between the products is checked on its own from identical inputs (`MNB_CHECK_CODES` to `MNB_CHECK_UPDATE`)
-  at 1e-5, input codes bit for bit. A composite result counts only if all its steps and products pass.
-- Composite limit = the larger of 1e-3 and 3 times the reference's own spread when each input value is moved by one
-  binary32 step (3 fixed seeds), but never above 1e-2. The factor 3 was chosen after seeing the results above. The cap
-  was added after a mistake in the self-test had made one of these limits so wide that the check could not fail.
-- To be shown first: that flipped codes are the cause, by feeding identical inputs to each product, and that about ten
-  planted errors are all found under the new rule.
+  at 1e-5, input codes bit for bit.
+- MIXER, FFN and whole blocks keep the 1e-3 limit. Above it they pass only with **proof by steps**: the self-test does
+  the same operation step by step on the device, in the order that the header prescribes, each step fed with the result
+  of the one before. Every step must agree with the reference on those inputs to 1e-5, and the last step must give the
+  device's own result to 1e-5.
+- Even with proof, never above 1e-2. **This cap was chosen after seeing the results above.**
+- The proof is checked below 1e-3 too, because a small mistake in the wiring shows up only there.
 
-The second point is half shown: on 2026-12-29 the self-test, with these wider limits, found all 18 errors planted one
-at a time in copies of the CPU reference. That tests the self-test, not any device kernel.
+The self-test was itself tested with 26 errors planted one at a time in copies of the CPU reference: wrong experts,
+scales, ties, norms and stale states, and eight mistakes in the wiring of a block. It found all of them. Two of the
+wiring mistakes change a block by less than 1e-2, and for those only the proof tells them from flipped codes. Errors of
+kinds that nobody planted may still slip through.
 
-Until then, results between the two limits are recorded as "failed the original limit".
+An intermediate idea, a limit of 3 times the reference's own spread under last-bit changes, was dropped: it failed a
+CUDA result whose cause was proven, and a mistake in the self-test once made that limit so wide that it checked nothing.
+
+## The reference against llama.cpp
+
+Public files, recorded inputs, llama.cpp's CPU backend. Errors are per row, as above.
+
+| Comparison | Median | 90% of rows |
+|---|---|---|
+| Block 20 (recurrent), 16 rows | 4.9e-3 | 5.4e-3 |
+| Block 22 (attention), 16 rows | 3.4e-3 | 3.6e-3 |
+| Block 20, with llama.cpp's two extra roundings added to the reference | 1.5e-7 | 1.4e-3 |
+| Block 22, the same | 5.6e-8 | 4.8e-5 |
+| Blocks 20 to 28, 256 rows | 1.7e-2 | 4.4e-2 |
+| Blocks 20 to 37, 512 rows | 2.9e-2 | 8.6e-2 |
+| Blocks 20 to 37, 512 rows, the Vulkan worker instead of the reference | 3.1e-2 | 7.8e-2 |
+
+The two roundings are llama.cpp's: it rounds the scale of every input block to binary16, and inputs to BF16 before
+products with BF16 weights. The backends here do neither. The rows that still differ with both added are flipped codes:
+with llama.cpp's own input for each recorded product, the worst row differs by 4.8e-5.
+
+**A difference of 1 to 2% over nine blocks is not a bug by itself.** The model amplifies the smallest change: moving
+every input value by its last bit changes llama.cpp's own output after nine blocks by 1.5% (median), and the
+reference's by 1.5% as well. Compare single steps and single blocks to find errors, not whole segments.
 
 ## Support table
 
@@ -118,7 +147,7 @@ States: **tested** on that card, **path tested** (the same path ran correctly on
 
 | Target | Matrix unit for int8 | int8 dot product | Vendor support | Planned paths | State |
 |---|---|---|---|---|---|
-| CPU | - | - | - | reference | built, self-test passes; not yet validated against llama.cpp |
+| CPU | - | - | - | reference | tested, see above |
 | RDNA4 gfx1200, gfx1201 | WMMA | yes (`sudot4`) | ROCm | matrix, dot, baseline | compiled only |
 | RDNA3 gfx1100-1103, 1150, 1151 | WMMA, gfx11 operand form | yes (`sudot4`) | ROCm, most | dot, baseline | compiled only |
 | RDNA2 gfx1030-1032, 1034 | none | yes (`sdot4`) | ROCm: gfx1030 only | dot, baseline | compiled only |

@@ -120,7 +120,7 @@ struct Options {
     std::string backend="cpu",path,input,dump;
     std::vector<std::string> gguf;
     int device=0,first=-1,last=-1,rows=16,total=256,threads=0;
-    bool full=true,speed=true,spread=false;
+    bool full=true,speed=true;
 };
 
 struct Check {
@@ -140,23 +140,21 @@ struct Check {
         failures+=bad;
         std::printf("  %-34s error %.2e  limit %.0e  %s\n",what.c_str(),worst,limit,bad?"FAIL":"ok");
     }
-    // Composite results: one flipped 8-bit input code already costs about 1e-3, so with
-    // --spread the limit also follows the reference's own reaction to inputs that differ
-    // by one binary32 rounding. Seeds, count and factor are fixed here.
-    static constexpr int samples=3;
-    static constexpr double factor=3,highest=1e-2;
-    template<class F> void composite(const std::string &what,double error,const Row &in,F reference) {
-        if(!o.spread) return report(what,error,1e-3);
-        double widest=0;
-        for(int i=0;i<samples;i++) {
-            Random r{0xc0d0+uint64_t(i)};
-            Row x=in;
-            for(float &v: x) v=std::nextafter(v,r.next()&1?INFINITY:-INFINITY);
-            widest=std::max(widest,reference(x));
-        }
-        // A wide spread would switch the check off, so the limit itself has a limit.
-        report(what,error,std::min(highest,std::max(1e-3,factor*widest)));
-        std::printf("    reference spread %.2e%s\n",widest,error>1e-3?", above the original limit 1e-3":"");
+    // Composite results. Correct code can exceed 1e-3: a last-bit difference may flip an
+    // 8-bit input code of a later product, and one flip costs nearly 1e-3 of a row. Above
+    // 1e-3 the result therefore passes only with proof from `chain`: the same operation,
+    // done step by step on the device, where every step agrees with the reference on the
+    // inputs that really occurred, and the last step gives the device's own result. The
+    // proof is checked below 1e-3 too: small mistakes in the wiring show up only there.
+    static constexpr double plain=1e-3,highest=1e-2;
+    struct Proof {double step=INFINITY,end=INFINITY;};
+    template<class F> void composite(const std::string &what,double error,F chain) {
+        const Proof p=chain();
+        const bool proven=p.step<=1e-5 && p.end<=1e-5;
+        report(what,error,error>plain && proven?highest:plain);
+        std::printf("    its steps: worst error %.2e, together against the result %.2e, %s\n",p.step,p.end,proven?"ok":"FAIL");
+        checks++;
+        failures+=!proven;
     }
     void same(const std::string &what,const Row &a,const Row &b) {
         const bool bad=a.size()!=b.size() || std::memcmp(a.data(),b.data(),a.size()*4);
@@ -315,8 +313,14 @@ struct Check {
                 if(at) s.ok(s.lib.segment_seek(s.seg,at));
                 return check(s,op,l.block,nullptr,0,n,q,n*E);
             };
-            const Row b=from(ref,in);
-            composite(what,rows_error(from(dev,in),b,n),in,[&](const Row &q) {return rows_error(from(ref,q),b,n);});
+            const Row a=from(dev,in);
+            composite(what,rows_error(a,from(ref,in),n),[&] {
+                for(const auto *s: {&ref,&dev}) {
+                    s->ok(s->lib.segment_reset(s->seg));
+                    if(at) s->ok(s->lib.segment_seek(s->seg,at));
+                }
+                return op==MNB_CHECK_MIXER?mixer_chain(ref,dev,l,n,in,at,a):ffn_chain(ref,dev,l,n,in,a);
+            });
         };
         both("mixer, from the start",MNB_CHECK_MIXER,rows,x);
         if(l.mixer==MNB_MIXER_ATTENTION && d.index_top_k+3+rows<=d.capacity) {
@@ -335,14 +339,171 @@ struct Check {
         }
         const uint32_t total=std::min<uint32_t>(64,d.capacity);
         const Row in=residuals(0,total),a=run(dev,in,rows),b=run(ref,in,rows);
-        const auto errors=[&](const Row &y) {
-            std::vector<double> e;
-            for(uint32_t t=0;t<total;t++) e.push_back(error(&y[t*width()],&b[t*width()],width()));
-            return e;
-        };
-        const auto e=errors(a);
-        composite("whole block, 99% of rows",quantile(e,0.99),in,[&](const Row &q) {return quantile(errors(run(ref,q,rows)),0.99);});
+        std::vector<double> e;
+        for(uint32_t t=0;t<total;t++) e.push_back(error(&a[t*width()],&b[t*width()],width()));
+        composite("whole block, 99% of rows",quantile(e,0.99),[&] {return block_chain(ref,dev,l,in,a);});
         std::printf("    median %.2e, worst row %.2e\n",quantile(e,0.5),quantile(e,1));
+    }
+
+    // Runs one step on the device, compares it with the reference on the same input and
+    // returns the device's result, which is the input of the next step.
+    struct Steps {
+        const Check &c;
+        const mnb::Session &ref,&dev;
+        int32_t block;
+        double worst=0;
+        Row operator()(uint32_t op,const char *name,uint32_t index,uint32_t rows,const Row &in,size_t out) {
+            const Row a=c.check(dev,op,block,name,index,rows,in,rows*out),b=c.check(ref,op,block,name,index,rows,in,rows*out);
+            worst=std::max(worst,op==MNB_CHECK_SELECT || op==MNB_CHECK_CACHE?(a==b?0:INFINITY):rows_error(a,b,rows));
+            return a;
+        }
+        Row linear(const char *name,uint32_t rows,const Row &in,size_t out) {return (*this)(MNB_CHECK_LINEAR,name,0,rows,in,out);}
+        // Any number of vectors, in calls of at most max_rows.
+        Row act(const Row &x,size_t n) {
+            Row y;
+            for(size_t at=0;at<x.size();at+=n*c.d.max_rows) {
+                const uint32_t rows=uint32_t(std::min<size_t>(c.d.max_rows,(x.size()-at)/n));
+                const Row z=(*this)(MNB_CHECK_ACT,nullptr,uint32_t(n),rows,slice(x,at,rows*n),n);
+                y.insert(y.end(),z.begin(),z.end());
+            }
+            return y;
+        }
+    };
+
+    // A block put together from the device's own steps in the order the header prescribes.
+    // First the first batch, every step against the reference. Then the last batch, which
+    // starts from the state that earlier batches left, on the device only.
+    Proof block_chain(const mnb::Session &ref,const mnb::Session &dev,const mnb_layer &l,const Row &in,const Row &result) const {
+        const uint32_t rows=d.max_rows,total=uint32_t(in.size()/width());
+        const size_t E=d.width,S=d.streams;
+        Proof p{0,0};
+        for(const uint32_t at: {0u,total-rows}) {
+            Steps s{*this,ref,dev,l.block};
+            const Row X=slice(in,at*width(),rows*width());
+            const auto begin=[&] {
+                for(const auto *q: {&ref,&dev}) {
+                    q->ok(q->lib.segment_reset(q->seg));
+                    Row y(rows*width());
+                    if(q==&dev) for(uint32_t b=0;b<at;b+=rows) q->decode(b,rows,&in[b*width()],y.data());
+                }
+            };
+            const auto read=[&](const char *w,const char *norm,const Row &x) {
+                return s(MNB_CHECK_NORM,norm,0,rows,s(MNB_CHECK_READ,w,0,rows,x,E),E);
+            };
+            const auto write=[&](const char *mix,const Row &x,const Row &update) {
+                Row y;
+                for(uint32_t t=0;t<rows;t++) {
+                    y.insert(y.end(),&x[t*E*S],&x[t*E*S]+E*S);
+                    y.insert(y.end(),&update[t*E],&update[t*E]+E);
+                }
+                return s(MNB_CHECK_WRITE,mix,0,rows,y,E*S);
+            };
+            const auto add=[&](const Proof &q) {p.step=std::max({p.step,q.step,q.end});};
+            const Row a=read("hc_attn_read.weight","attn_norm.weight",X);
+            begin();
+            const Row m=check(dev,MNB_CHECK_MIXER,l.block,nullptr,0,rows,a,rows*E);
+            if(!at) {begin(); add(mixer_chain(ref,dev,l,rows,a,0,m));}
+            Row Y=write("hc_attn_mix.weight",X,m);
+            if(l.ffn!=MNB_FFN_NONE) {
+                Row f=read("hc_ffn_read.weight","ffn_norm.weight",Y);
+                if(l.ffn==MNB_FFN_ROUTED) {
+                    const Row q=read("hc_moe_read.weight","ffn_pre_exp_norm.weight",X);
+                    Row both;
+                    for(uint32_t t=0;t<rows;t++) {
+                        both.insert(both.end(),&f[t*E],&f[t*E]+E);
+                        both.insert(both.end(),&q[t*E],&q[t*E]+E);
+                    }
+                    f=both;
+                }
+                const Row y=check(dev,MNB_CHECK_FFN,l.block,nullptr,0,rows,f,rows*E);
+                if(!at) add(ffn_chain(ref,dev,l,rows,f,y));
+                Y=write("hc_ffn_mix.weight",Y,y);
+            }
+            p.step=std::max(p.step,s.worst);
+            p.end=std::max(p.end,rows_error(Y,slice(result,at*width(),rows*width()),rows));
+        }
+        return p;
+    }
+
+    Proof mixer_chain(const mnb::Session &ref,const mnb::Session &dev,const mnb_layer &l,uint32_t rows,const Row &x,uint32_t at,const Row &result) const {
+        Steps s{*this,ref,dev,l.block};
+        const auto join=[&](std::initializer_list<std::pair<const Row *,size_t>> parts) {
+            Row y;
+            for(uint32_t t=0;t<rows;t++) for(const auto &p: parts)
+                y.insert(y.end(),p.first->begin()+ptrdiff_t(t*p.second),p.first->begin()+ptrdiff_t((t+1)*p.second));
+            return y;
+        };
+        const size_t E=d.width;
+        Row out;
+        if(l.mixer==MNB_MIXER_ATTENTION) {
+            const size_t A=size_t(d.heads)*d.head_dim,D=d.head_dim,G=d.index_heads,I=d.index_dim;
+            const size_t most=std::min(at+rows,d.index_top_k);
+            const Row q=s.linear("attn_q.weight",rows,x,A),k=s.linear("attn_k.weight",rows,x,D),v=s.linear("attn_v.weight",rows,x,D),
+                iw=s.linear("indexer.proj.weight",rows,x,G),
+                ik=s(MNB_CHECK_NORM,"indexer.k_norm.weight",0,rows,s.linear("indexer.attn_k.weight",rows,x,I),I),
+                iq=s.linear("indexer.attn_q_b.weight",rows,s(MNB_CHECK_NORM,"indexer.q_norm.weight",0,rows,x,E),G*I);
+            s(MNB_CHECK_CACHE,nullptr,at,rows,join({{&k,D},{&v,D},{&ik,I}}),2*D+I);
+            const Row chosen=s(MNB_CHECK_SELECT,nullptr,0,rows,join({{&iq,G*I},{&iw,G}}),most);
+            out=s(MNB_CHECK_ATTEND,nullptr,0,rows,join({{&q,A},{&chosen,most}}),A);
+        } else {
+            const size_t H=d.rnn_heads,V=d.rnn_value,D=d.rnn_key,R=d.rnn_steps;
+            const Row q=s.linear("attn_q.weight",rows,x,H*D),k=s.linear("attn_k.weight",rows,x,H*D*R),v=s.linear("attn_v.weight",rows,x,H*V*R),
+                gate=s.linear("attn_gate.weight",rows,x,H*V),alpha=s.linear("ssm_alpha.weight",rows,x,H),beta=s.linear("ssm_beta.weight",rows,x,H*R),
+                in=join({{&q,H*D},{&k,H*D*R},{&v,H*V*R},{&gate,H*V},{&alpha,H},{&beta,H*R}});
+            const size_t n=H*V,all=rows*n+H*V*D;
+            const Row a=check(dev,MNB_CHECK_UPDATE,l.block,nullptr,0,rows,in,all),b=check(ref,MNB_CHECK_UPDATE,l.block,nullptr,0,rows,in,all);
+            out=slice(a,0,rows*n);
+            s.worst=std::max({s.worst,rows_error(out,slice(b,0,rows*n),rows),error(&a[rows*n],&b[rows*n],H*V*D)});
+        }
+        const Row y=s.linear("attn_output.weight",rows,out,E);
+        return {s.worst,rows_error(y,result,rows)};
+    }
+
+    Proof ffn_chain(const mnb::Session &ref,const mnb::Session &dev,const mnb_layer &l,uint32_t rows,const Row &in,const Row &result) const {
+        Steps s{*this,ref,dev,l.block};
+        const size_t E=d.width,U=d.experts_used,Z=d.latent,F=d.expert_width;
+        if(l.ffn==MNB_FFN_DENSE) {
+            const Row y=s.linear("ffn_down.weight",rows,s.act(s.linear("ffn_up.weight",rows,in,d.dense_width),d.dense_width),E);
+            return {s.worst,rows_error(y,result,rows)};
+        }
+        Row f,q;
+        for(uint32_t t=0;t<rows;t++) {
+            const float *p=&in[t*2*E];
+            f.insert(f.end(),p,p+E);
+            q.insert(q.end(),p+E,p+2*E);
+        }
+        const Row pick=s(MNB_CHECK_ROUTER,nullptr,0,rows,q,2*U),latent=s.linear("ffn_latent_down.weight",rows,q,Z);
+        Row up,part;
+        for(size_t j=0;j<rows*U;j++) {
+            const Row y=s(MNB_CHECK_LINEAR,"ffn_up_exps.weight",uint32_t(pick[j/U*2*U+j%U]),1,slice(latent,j/U*Z,Z),F);
+            up.insert(up.end(),y.begin(),y.end());
+        }
+        up=s.act(up,F);
+        for(size_t j=0;j<rows*U;j++) {
+            const Row y=s(MNB_CHECK_LINEAR,"ffn_down_exps.weight",uint32_t(pick[j/U*2*U+j%U]),1,slice(up,j*F,F),Z);
+            part.insert(part.end(),y.begin(),y.end());
+        }
+        const Row shared=s.linear("ffn_down_shexp.weight",rows,s.act(s.linear("ffn_up_shexp.weight",rows,f,F),F),E);
+        // The weighted sum over the experts is no step of its own. Devices may fuse it in
+        // binary32 or use a wider type, and the last bit matters for the next product.
+        double best=INFINITY;
+        for(const int wide: {0,1,2}) {
+            Row z(rows*Z);
+            for(uint32_t t=0;t<rows;t++) for(size_t n=0;n<Z;n++) {
+                double w=0;
+                float a=0;
+                for(size_t i=0;i<U;i++) {
+                    const float g=pick[t*2*U+U+i],p=part[(t*U+i)*Z+n];
+                    w+=double(g)*p;
+                    a=wide==1?std::fma(g,p,a):a+g*p;
+                }
+                z[t*Z+n]=wide==2?float(w):a;
+            }
+            Row y=s.linear("ffn_latent_up.weight",rows,s(MNB_CHECK_NORM,"ffn_routed_norm.weight",0,rows,z,Z),E);
+            for(size_t i=0;i<y.size();i++) y[i]+=shared[i];
+            best=std::min(best,rows_error(y,result,rows));
+        }
+        return {s.worst,best};
     }
 
     // One operation between the products at a time, from the same inputs.
@@ -671,7 +832,6 @@ int main(int argc,char **argv) {
             else if(a=="--device") o.device=std::stoi(next());
             else if(a=="--small") o.full=false;
             else if(a=="--no-speed") o.speed=false;
-            else if(a=="--spread") o.spread=true;
             else if(a=="--gguf") o.gguf.push_back(next());
             else if(a=="--blocks") {const auto v=next(); o.first=std::stoi(v); o.last=std::stoi(v.substr(v.find('-')+1));}
             else if(a=="--input") o.input=next();
@@ -680,7 +840,7 @@ int main(int argc,char **argv) {
             else if(a=="--threads") o.threads=std::stoi(next());
             else if(a=="--dump") o.dump=next();
             else {
-                std::puts("moenet-native-check --backend cpu|hip|cuda|sycl [--path NAME] [--device N] [--small] [--no-speed] [--spread] [--threads N]\n"
+                std::puts("moenet-native-check --backend cpu|hip|cuda|sycl [--path NAME] [--device N] [--small] [--no-speed] [--threads N]\n"
                           "  with a model: --gguf FILE (repeatable) --blocks A-B [--input ROWS.bin] [--total N] [--rows N] [--dump PREFIX]");
                 return a=="--help"?0:1;
             }
