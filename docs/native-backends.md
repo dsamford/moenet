@@ -149,7 +149,7 @@ That change followed a failure too. Two emulated 4-bit input formats failed the 
 (1.29e-2, limit 7.5e-3) with every product and every block passing. There a run agrees to about 2e-7 until its first input
 code flips and is near 1e-2 afterwards, so the median of one run mostly says when that happened: over 24 runs of the
 reference itself it ranged from 1.7e-7 to 1.6e-2. The old figure is still printed, but not judged. All 31 errors planted
-in the reference are found with the changed rule, and so are 18 planted in the HIP kernels.
+in the reference are found with the changed rule. The 18 planted in the HIP kernels were found with the rule before it.
 
 | Whole segment, 128 rows, calibrated file | Median | 90% of rows |
 |---|---|---|
