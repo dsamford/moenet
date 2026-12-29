@@ -221,8 +221,8 @@ Where this comes from:
 ## CUDA backend
 
 `runtime/backend/cuda/build.sh OUTPUT_DIR` builds one library with code for sm_80, 86, 89, 90, 100 and 120, and PTX that the
-driver compiles for other cards. It needs CUDA toolkit 13.x in a container, and no card. `build.ps1` is meant for Windows
-(MSVC and nvcc) and **has never been run**.
+driver compiles for other cards. It needs CUDA toolkit 13.x in a container, and no card. `build.ps1` does the same on Windows
+and also builds the self-test. **It has not been run on Windows yet**: see [native-windows.md](native-windows.md).
 
 Paths: `matrix` (int8 `mma`, the default), `dot` (`dp4a`) and `baseline` (plain integer arithmetic). They share one weight
 layout and differ only in how the integer sums are formed. No path uses FP8 or FP4.
