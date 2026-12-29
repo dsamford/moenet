@@ -81,15 +81,11 @@ float dot_row(const Weight &w,uint64_t matrix,uint64_t n,const float *x,const Co
     return float(y);
 }
 
-// ---- FP4 inputs, for checking the "fp4" paths of a device -------------------
-// MXFP4 weights with inputs rounded to E2M1 (0 .5 1 1.5 2 3 4 6). Written from the
-// definition of the formats and with values, not codes, unlike the device kernels:
-//   Nv16  an E4M3 scale for 16 inputs and one binary32 step for the row
-//   Mx16, Mx32  a power of two for 16 or 32 inputs
-// The product adds the sums of 16 inputs, each exact, one after another in binary32.
-enum Fp4 {Off=0,Nv16,Mx16,Mx32};
-constexpr const char *fp4_paths[]={"baseline","fp4-decoded","fp4-mx16-decoded","fp4-mx32-decoded"};
-
+// ---- NVFP4 inputs, for checking the "fp4" path of a device -------------------
+// MXFP4 weights with inputs rounded to E2M1 (0 .5 1 1.5 2 3 4 6), an E4M3 scale for 16
+// inputs and one binary32 step for the row. Written from the definition of the formats
+// and with values, not codes, unlike the device kernels. The product adds the sums of 16
+// inputs, each exact, one after another in binary32.
 double nearest(double x,const std::vector<double> &grid) { // ties to the even index; above the last: the last
     const auto i=std::lower_bound(grid.begin(),grid.end(),x);
     if(i==grid.end()) return grid.back();
@@ -100,8 +96,8 @@ double nearest(double x,const std::vector<double> &grid) { // ties to the even i
 }
 struct Rounded { // one input row: value of input j = v[j]*step
     std::vector<double> v;
-    float step=1;
-    Rounded(const float *x,uint64_t k,Fp4 form):v(k) {
+    float step=0;
+    Rounded(const float *x,uint64_t k):v(k) {
         static const std::vector<double> e2m1={0,.5,1,1.5,2,3,4,6},e4m3=[] {
             std::vector<double> g;
             for(int i=0;i<127;i++) g.push_back(i<8?i*0x1p-9:(1+(i%8)/8.)*std::ldexp(1.,i/8-7));
@@ -109,32 +105,21 @@ struct Rounded { // one input row: value of input j = v[j]*step
         }();
         float row=0;
         for(uint64_t i=0;i<k;i++) row=std::max(row,std::fabs(x[i]));
-        if(!(row>=0x1p-100f)) {if(form==Nv16) step=0; return;}
-        const float clip=form==Nv16?6.f:7.f;
-        if(form==Nv16) step=row/(clip*448.f);
-        const uint64_t B=form==Mx32?32:16;
-        for(uint64_t b=0;b<k;b+=B) {
+        if(!(row>=0x1p-100f)) return;
+        step=row/(6.f*448.f);
+        for(uint64_t b=0;b<k;b+=16) {
             float top=0;
-            for(uint64_t i=b;i<b+B;i++) top=std::max(top,std::fabs(x[i]));
+            for(uint64_t i=b;i<b+16;i++) top=std::max(top,std::fabs(x[i]));
             if(top==0) continue;
-            double scale;
-            float inverse;
-            if(form==Nv16) {
-                scale=std::max(nearest(double(top/(clip*step)),e4m3),0x1p-9);
-                inverse=1.f/(float(scale)*step);
-            } else {
-                int e=-127;
-                while(e<127 && double(top)>clip*std::ldexp(1.,e)) e++;
-                scale=std::ldexp(1.,e);
-                inverse=std::ldexp(1.f,-e);
-            }
-            for(uint64_t i=b;i<b+B;i++) v[i]=std::copysign(nearest(double(std::fabs(x[i])*inverse),e2m1),double(x[i]))*scale;
+            const double scale=std::max(nearest(double(top/(6.f*step)),e4m3),0x1p-9);
+            const float inverse=1.f/(float(scale)*step);
+            for(uint64_t i=b;i<b+16;i++) v[i]=std::copysign(nearest(double(std::fabs(x[i])*inverse),e2m1),double(x[i]))*scale;
         }
     }
 };
 // NVFP4 weights have E4M3 scales, powers of two from 2^-9 to 2^8 here, and one factor an
 // output row. A matrix with a wider row stays with the int8 product.
-bool fits_nv16(const Weight &w,uint64_t matrix) {
+bool fits_nvfp4(const Weight &w,uint64_t matrix) {
     for(uint64_t n=0;n<w.n;n++) {
         int low=999,top=-1;
         const uint8_t *p=w.at(matrix,n);
@@ -192,7 +177,7 @@ void layer_norm(float *x,uint64_t n,const float *w,const float *b,double eps) {
 void need(bool ok,const char *why) {if(!ok) throw std::runtime_error(why);}
 }
 
-struct mnb_device {std::string error; int threads=1; Fp4 fp4=Off;};
+struct mnb_device {std::string error; int threads=1; bool fp4=false;};
 
 struct mnb_segment {
     struct Layer {
@@ -453,13 +438,13 @@ struct mnb_segment {
 
     // Whether products of this matrix take 4-bit inputs
     bool fp4(const Weight &w,uint64_t matrix) const {
-        return dev->fp4 && w.type==MNB_MXFP4 && (dev->fp4!=Nv16 || fits_nv16(w,matrix));
+        return dev->fp4 && w.type==MNB_MXFP4 && fits_nvfp4(w,matrix);
     }
     Row expert(const Weight &w,uint64_t matrix,const float *x) const {
         Row y(w.n);
         const bool four=fp4(w,matrix);
         const Codes c(x,w.codes() && !four?w.k:0);
-        const Rounded r(x,four?w.k:0,dev->fp4);
+        const Rounded r(x,four?w.k:0);
         #pragma omp parallel for schedule(static)
         for(int64_t n=0;n<int64_t(w.n);n++) y[n]=four?dot_row(w,matrix,n,r):dot_row(w,matrix,n,x,&c);
         return y;
@@ -670,16 +655,14 @@ int mnb_open(const mnb_open_options *o,mnb_device **device) {
         *device=nullptr;
         auto d=std::make_unique<mnb_device>();
         const std::string path=o->path && *o->path?o->path:"baseline";
-        int form=0;
-        while(form<4 && path!=fp4_paths[form]) form++;
-        need(form<4,"the CPU backend has only the baseline path, and \"fp4\" references for checking");
-        d->fp4=Fp4(form);
+        d->fp4=path=="fp4-decoded";
+        need(d->fp4 || path=="baseline","the CPU backend has only the paths baseline and, for checking, fp4-decoded");
         d->threads=o->threads>0?o->threads:int(std::max(1u,std::thread::hardware_concurrency()/2));
         *device=d.release();
     });
 }
 void mnb_close(mnb_device *device) {delete device;}
-const char *mnb_path(mnb_device *d) {return d?fp4_paths[d->fp4]:"";}
+const char *mnb_path(mnb_device *d) {return !d?"":d->fp4?"fp4-decoded":"baseline";}
 const char *mnb_last_error(mnb_device *device) {return (device?device->error:global_error).c_str();}
 
 int mnb_segment_create(mnb_device *dev,const mnb_segment_desc *desc,mnb_segment **segment) {

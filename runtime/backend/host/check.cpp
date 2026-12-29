@@ -319,8 +319,8 @@ struct Check {
                 Row h(rows*t.k);
                 const float tie[]={.25f,-.75f,1.25f,-1.75f,2.5f,-3.5f,5,-6,7,0,-.25f,.75f,-1.25f,1.75f,-2.5f,3.5f};
                 for(size_t i=0;i<h.size();i++) h[i]=tie[i%t.k%16]*std::ldexp(1.f,int(i%t.k/32%5)-2*int(i/t.k%4))*(i%t.k/16%7==3?0.f:1.f);
-                // Those are exact ties with power-of-two scales only. With NVFP4 the largest value of a row
-                // decides: 6*448 makes its step a power of two. 6.375/6 is a tie between two E4M3 scales.
+                // They are exact ties only if the row's step is a power of two. Its largest value decides
+                // that: 6*448 in the odd rows. 6.375/6 is a tie between two E4M3 scales.
                 for(uint64_t r=1;r<rows;r+=2) for(uint64_t i=0;i<t.k;i++) {
                     float &v=h[r*t.k+i];
                     const float unit=std::ldexp(1.f,int(i/32%5)-2*int(r%4));

@@ -207,7 +207,7 @@ States: **tested** on that card, **path tested** (the same path ran correctly on
 | CUDA Ada sm_89 | tensor cores, int8 (`mma` 16x8x32) | yes (`dp4a`) | CUDA | matrix, dot, baseline | tested on an RTX 4090, see "CUDA backend" |
 | CUDA Hopper sm_90 | tensor cores, int8 (`mma` 16x8x32) | yes (`dp4a`) | CUDA | matrix, dot, baseline | compiled only |
 | CUDA Blackwell sm_100 | tensor cores, int8 (`mma` 16x8x32) | yes (`dp4a`) | CUDA | matrix, dot, baseline | compiled only |
-| CUDA Blackwell sm_120 (RTX 50) | tensor cores, int8 and FP4 | yes (`dp4a`) | CUDA | matrix, dot, baseline; by name: fp4, fp4-mx16, fp4-mx32 | compiled only |
+| CUDA Blackwell sm_120 (RTX 50) | tensor cores, int8 and FP4 | yes (`dp4a`) | CUDA | matrix, dot, baseline; by name: fp4 | compiled only |
 | SYCL Xe1 Arc Alchemist (dg2) | XMX | see below | oneAPI | matrix, baseline | not built |
 | SYCL Xe2 Battlemage (bmg) | XMX | see below | oneAPI | matrix, baseline | not built |
 | SYCL Xe-LP (tgl, dg1, rkl, adl) | none | see below | - | baseline | not built |
@@ -247,25 +247,24 @@ layout and differ only in how the integer sums are formed. No path uses FP8.
 
 ### FP4 experts on Blackwell
 
-Three more paths give the experts 4-bit float inputs and multiply on the FP4 tensor cores. Everything else in the model runs
-as in `matrix`. They change the model's results, so they are **never chosen automatically**: `MNB_PATH` or `--path` names one.
+The path `fp4` gives the experts NVFP4 inputs and multiplies on the FP4 tensor cores. Everything else in the model runs as in
+`matrix`. It changes the model's results, so it is **never chosen automatically**: `MNB_PATH` or `--path` names it.
 
-| Path | Expert weights | Expert inputs, rounded at run time |
-|---|---|---|
-| `fp4` | NVFP4 (E4M3 scale for 16 values, one binary32 factor an output row) | NVFP4: E4M3 scale for 16 values, one step a row |
-| `fp4-mx16` | MXFP4 as stored | E2M1, power-of-two scale for 16 values |
-| `fp4-mx32` | MXFP4 as stored | E2M1, power-of-two scale for 32 values |
-
-- **No weight value changes.** `fp4` converts the scales at load. A row whose scales span more than 2^17 does not fit, and its
+- Expert weights: NVFP4, an E4M3 scale for 16 values and one binary32 factor an output row. Inputs, rounded at run time: E2M1
+  with an E4M3 scale for 16 values and one binary32 step a row. Power-of-two input scales were tried and dropped: they
+  cost more accuracy.
+- **No weight value changes.** The scales are converted at load. A row whose scales span more than 2^17 does not fit, and its
   matrix then takes the int8 product. Among all 28,672 expert matrices of the model that is one: block 3, expert 74, `ffn_down`.
 - Instruction: `mma.sync.aligned.m16n8k64...mxf4nvf4.block_scale.scale_vec::4X`, 64 inputs at a time. It needs the target
-  **sm_120a**; code built for plain sm_120 refuses these paths. sm_100 has another instruction (`tcgen05`) and is not covered.
+  **sm_120a**; code built for plain sm_120 refuses this path. sm_100 has another instruction (`tcgen05`) and is not covered.
 - NVIDIA leaves the order and rounding of the sums open, and a figure in its documentation does not say clearly which lane gives
   the scales of which rows. So opening a path first tries every pair of codes with every pair of scales on the card, exactly,
   finds the lane order from that, and refuses the path if neither order fits.
-- `fp4-decoded`, `fp4-mx16-decoded` and `fp4-mx32-decoded` compute the same in software. They are **emulated, for checking only**:
-  slow, not listed, not tuned. The CPU reference has the same three names, written separately from the CUDA code. The self-test
-  compares an FP4 path with that reference and says so, and always runs `matrix` against the int8 reference as a control.
+- `fp4-decoded` computes the same in software. It is **emulated, for checking only**: slow, not listed, not tuned. The CPU
+  reference has a path of the same name, written separately from the CUDA code. The self-test compares `fp4` with that
+  reference and says so, and always runs `matrix` against the int8 reference as a control.
+- Loading seven routed layers (12.8 GB) from the file cache took 5.3-5.6 s, and 4.7-5.0 s for `matrix`. The weights take 0.6%
+  more memory, and the conversion needs none beyond that. On an RTX 4090, with the emulated path.
 - A pass says that the kernels compute what is specified, not that the model stays accurate with 4-bit inputs.
 
 Self-test on an RTX 4090, 2026-12-29, **passed on all three int8 paths**: 423 checks with the generated model at small and at
@@ -277,22 +276,18 @@ block 17. In detail:
 - The sm_80 and sm_86 code and the PTX, compiled by the driver, also pass the 423 checks on this card.
 - 26 errors planted one at a time in the CUDA kernels were all found, three of them only at full size or with 96 experts.
 
-FP4 paths, **emulated on the RTX 4090**, against their own reference:
+Path `fp4`, **emulated on the RTX 4090**, against its own reference: passed with the generated model at small and at full size and
+with public and calibrated blocks 12-13 (recorded inputs). It also ran in `moenet-segment-native` over its pipe with
+seven layers: batches of 4 and of 16 rows gave the same bytes, also after a rollback of 7 rows.
 
-| Check | fp4 | fp4-mx16 | fp4-mx32 |
-|---|---|---|---|
-| Generated model, full size | passed | passed | passed |
-| Public blocks 12-13, recorded inputs | passed | passed | passed |
-| Calibrated blocks 12-13, recorded inputs | passed | passed | passed |
-| Generated model, small | passed | **1 failure** | **1 failure** |
+**Open:** the limits for a whole segment. Calibrated blocks 12-19 with int8 miss the cosine limit on all three paths (1.2e-2 at 99%
+of rows, limit 1e-2), while every step and every single block passes and the median and 90% errors equal the reference's own
+spread. With other generated inputs `fp4` has missed segment limits too. Whether the reference alone does so is being measured.
+Until then these count as failures.
 
-The failure is the median of the whole segment: 1.29e-2 and 1.31e-2, limits 7.5e-3 and 7.6e-3. Every product, step and single
-block passes there. That check compares one device run with three reference runs, and in this model a run's median jumps from
-2e-7 to 1.6e-2 depending on when the first input code flips. With the device given the same changed inputs, its spread is 0.58
-to 1.31 times the reference's. The rule has not been changed, so it counts as failed.
-
-Ten errors planted in the FP4 kernels were all found. One, a wrong rounding of ties, was missed at first; the self-test now has
-inputs for it. A copy that takes the scale rows from exchanged lanes, as a card might, was recognised and passed.
+Errors planted in the FP4 kernels were all found: wrong scales, a wrong clip divisor, wrong ties, a dropped output row, a skipped
+expert, wrong row factors and steps, and an instruction that reads its scales in another order. Wrong ties were missed at first;
+the self-test now has inputs for them. A copy that takes the scale rows from exchanged lanes, as a card might, was recognised.
 
 Speed on that card, **limited to 150 W (its default is 450 W)**, recorded inputs after a 2,048-row prompt, host copies included,
 back to back, median ms per batch. Other jobs were using the CPU, and a benchmark may have been running on another card behind
