@@ -68,47 +68,69 @@ __device__ __forceinline__ uint32_t widen4(uint32_t x) {
 }
 
 // ---- input codes ----------------------------------------------------------
+// 32 values to codes; returns the scale.
+__device__ __forceinline__ float codes_of(const float (&v)[32],int8_t *a) {
+    float amax=0;
+#pragma unroll
+    for(int j=0;j<32;j++) amax=fmaxf(amax,fabsf(v[j]));
+    float s=amax/127.f;
+    if(s<0x1p-126f) s=0;
+    const float r=s!=0?1.f/s:0.f;
+    uint32_t *o=reinterpret_cast<uint32_t *>(a);
+#pragma unroll
+    for(int j=0;j<8;j++) {
+        uint32_t w=0;
+#pragma unroll
+        for(int b=0;b<4;b++) w|=(uint32_t(int32_t(rintf(v[j*4+b]*r)))&255u)<<(8*b);
+        o[j]=w;
+    }
+    return s;
+}
+__device__ __forceinline__ float activation(float x,float clamp) {
+    const float v=fmaxf(0.f,clamp*tanhf(x/clamp));
+    return v*v;
+}
 // x [rows][K] -> a [rows][K] int8, d [rows][K/32]. One thread per block of 32.
-__global__ __launch_bounds__(256) void codes_kernel(const float *__restrict__ x,int8_t *__restrict__ a,float *__restrict__ d,uint32_t rows,uint32_t K) {
+// ACT: codes of the activation of x.
+template<bool ACT> __global__ __launch_bounds__(256) void codes_kernel(const float *__restrict__ x,int8_t *__restrict__ a,float *__restrict__ d,uint32_t rows,uint32_t K,float clamp) {
     const uint32_t kb=K/32;
     for(uint64_t i=blockIdx.x*256ull+threadIdx.x;i<uint64_t(rows)*kb;i+=gridDim.x*256ull) {
         const float *p=x+i*32;
-        float v[32],amax=0;
+        float v[32];
 #pragma unroll
-        for(int j=0;j<32;j++) {v[j]=p[j]; amax=fmaxf(amax,fabsf(v[j]));}
-        float s=amax/127.f;
-        if(s<0x1p-126f) s=0;
-        const float r=s!=0?1.f/s:0.f;
-        uint32_t *o=reinterpret_cast<uint32_t *>(a+i*32);
-#pragma unroll
-        for(int j=0;j<8;j++) {
-            uint32_t w=0;
-#pragma unroll
-            for(int b=0;b<4;b++) w|=(uint32_t(int32_t(rintf(v[j*4+b]*r)))&255u)<<(8*b);
-            o[j]=w;
-        }
-        d[i]=s;
+        for(int j=0;j<32;j++) v[j]=ACT?activation(p[j],clamp):p[j];
+        d[i]=codes_of(v,a+i*32);
     }
 }
 
 // ---- products of codes ----------------------------------------------------
-struct Product {
+// One launch does up to MAX_PARTS weights of one type, all for the same groups of rows.
+constexpr uint32_t MAX_PARTS=8;
+struct Part {
     const uint8_t *codes;  // [matrices][tiles][K/32][512 or 256]
     const void *scale;     // [matrices][tiles][K/32][16], binary16 or exponent bits
     const int8_t *a;       // input codes [row][K]
     const float *d;        // input scales [row][K/32]
-    const Groups *groups;
-    const int32_t *order;  // rows of the groups; NULL: consecutive
     float *y;              // [row][ld]
     uint32_t kb,tiles,n,ld;
-    uint32_t divide;       // input row = order / divide
+    uint32_t first;        // tiles of the parts before
 };
-struct Work {uint64_t unit; int32_t start,rows; uint32_t n0;};
+struct Product {
+    const Groups *groups;
+    const int32_t *order;  // rows of the groups; NULL: consecutive
+    uint32_t divide;       // input row = order / divide
+    uint32_t tiles,parts;  // tiles of all parts
+    Part part[MAX_PARTS];
+};
+struct Work {const uint8_t *codes; const void *scale; const int8_t *a; const float *d; float *y; uint64_t unit; int32_t start,rows; uint32_t n0,n,ld,kb;};
 __device__ __forceinline__ bool next_work(const Product &p,uint32_t item,uint32_t total,Work &w) {
     if(item>=total) return false;
     const Group g=p.groups->g[item/p.tiles];
-    const uint32_t tile=item%p.tiles;
-    w={(uint64_t(g.matrix)*p.tiles+tile)*p.kb,g.start,g.rows,tile*TILE};
+    uint32_t tile=item%p.tiles,i=0;
+    while(i+1<p.parts && tile>=p.part[i+1].first) i++;
+    const Part &q=p.part[i];
+    tile-=q.first;
+    w={q.codes,q.scale,q.a,q.d,q.y,(uint64_t(g.matrix)*q.tiles+tile)*q.kb,g.start,g.rows,tile*TILE,q.n,q.ld,q.kb};
     return true;
 }
 __device__ __forceinline__ int32_t row_of(const Product &p,int32_t i) {return p.order?p.order[i]:i;}
@@ -144,33 +166,33 @@ template<int PATH,int BITS> __global__ __launch_bounds__(256) void product_kerne
         float acc[16];
         int32_t in[16];
         for(int t=0;t<w.rows;t++) {acc[t]=0; in[t]=row_of(p,w.start+t)/int32_t(p.divide);}
-        for(uint32_t b=share;b<p.kb;b+=16) {
+        for(uint32_t b=share;b<w.kb;b+=16) {
             uint32_t v[8];
             if(BITS==8) {
-                const uint32_t *q=reinterpret_cast<const uint32_t *>(p.codes+(w.unit+b)*512+c*16),*r=q+64;
+                const uint32_t *q=reinterpret_cast<const uint32_t *>(w.codes+(w.unit+b)*512+c*16),*r=q+64;
                 v[0]=q[0]; v[1]=q[1]; v[2]=r[0]; v[3]=r[1]; v[4]=q[2]; v[5]=q[3]; v[6]=r[2]; v[7]=r[3];
             } else {
-                const uint32_t *q=reinterpret_cast<const uint32_t *>(p.codes+(w.unit+b)*256+c*8),*r=q+32;
+                const uint32_t *q=reinterpret_cast<const uint32_t *>(w.codes+(w.unit+b)*256+c*8),*r=q+32;
                 const uint32_t x[4]={q[0],q[1],r[0],r[1]};
 #pragma unroll
                 for(int j=0;j<4;j++) {v[j]=widen4(x[j]&0x0f0f0f0fu); v[4+j]=widen4((x[j]>>4)&0x0f0f0f0fu);}
             }
-            const float s=scale_of<BITS>(p.scale,(w.unit+b)*16+c);
+            const float s=scale_of<BITS>(w.scale,(w.unit+b)*16+c);
             for(int t=0;t<w.rows;t++) {
-                const uint32_t *q=reinterpret_cast<const uint32_t *>(p.a+(uint64_t(in[t])*p.kb+b)*32);
+                const uint32_t *q=reinterpret_cast<const uint32_t *>(w.a+(uint64_t(in[t])*w.kb+b)*32);
                 uint32_t u[8];
 #pragma unroll
                 for(int j=0;j<8;j++) u[j]=q[j];
-                acc[t]=fmaf(float(dot32<PATH>(v,u)),s*p.d[uint64_t(in[t])*p.kb+b],acc[t]);
+                acc[t]=fmaf(float(dot32<PATH>(v,u)),s*w.d[uint64_t(in[t])*w.kb+b],acc[t]);
             }
         }
         for(int t=0;t<w.rows;t++) part[share][t][c]=acc[t];
         __syncthreads();
-        if(int32_t(share)<w.rows && w.n0+c<p.n) {
+        if(int32_t(share)<w.rows && w.n0+c<w.n) {
             float s=0;
 #pragma unroll
             for(int i=0;i<16;i++) s+=part[i][share][c];
-            p.y[uint64_t(row_of(p,w.start+int32_t(share)))*p.ld+w.n0+c]=s;
+            w.y[uint64_t(row_of(p,w.start+int32_t(share)))*w.ld+w.n0+c]=s;
         }
         __syncthreads();
     }
@@ -192,30 +214,30 @@ template<int BITS> __global__ __launch_bounds__(256) void matrix_kernel(Product 
     uint32_t turn=0;
     for(uint32_t item=blockIdx.x;next_work(p,item,total,w);item+=gridDim.x,turn^=1) {
         const bool live=int32_t(c)<w.rows;
-        const uint64_t in=uint64_t(row_of(p,w.start+(live?int32_t(c):0))/int32_t(p.divide))*p.kb;
+        const uint64_t in=uint64_t(row_of(p,w.start+(live?int32_t(c):0))/int32_t(p.divide))*w.kb;
         float acc[8]={0,0,0,0,0,0,0,0};
         uint4 wv,sc,na;
         float nd=0;
         const auto load=[&](uint32_t b) {
             if(BITS==8) {
-                wv=*reinterpret_cast<const uint4 *>(p.codes+(w.unit+b)*512+lane*16);
-                sc=*reinterpret_cast<const uint4 *>(static_cast<const uint8_t *>(p.scale)+((w.unit+b)*16+h*8)*2);
+                wv=*reinterpret_cast<const uint4 *>(w.codes+(w.unit+b)*512+lane*16);
+                sc=*reinterpret_cast<const uint4 *>(static_cast<const uint8_t *>(w.scale)+((w.unit+b)*16+h*8)*2);
             } else {
-                const uint2 q=*reinterpret_cast<const uint2 *>(p.codes+(w.unit+b)*256+lane*8);
-                const uint2 e=*reinterpret_cast<const uint2 *>(static_cast<const uint8_t *>(p.scale)+(w.unit+b)*16+h*8);
+                const uint2 q=*reinterpret_cast<const uint2 *>(w.codes+(w.unit+b)*256+lane*8);
+                const uint2 e=*reinterpret_cast<const uint2 *>(static_cast<const uint8_t *>(w.scale)+(w.unit+b)*16+h*8);
                 wv=make_uint4(q.x,q.y,0,0);
                 sc=make_uint4(e.x,e.y,0,0);
             }
-            const uint8_t *a=reinterpret_cast<const uint8_t *>(p.a)+(in+b)*32+h*8;
+            const uint8_t *a=reinterpret_cast<const uint8_t *>(w.a)+(in+b)*32+h*8;
             const uint2 a0=*reinterpret_cast<const uint2 *>(a),a1=*reinterpret_cast<const uint2 *>(a+16);
             na=make_uint4(a0.x,a0.y,a1.x,a1.y);
-            nd=p.d[in+b];
+            nd=w.d[in+b];
         };
-        if(wave<p.kb) load(wave);
-        for(uint32_t b=wave;b<p.kb;b+=8) {
+        if(wave<w.kb) load(wave);
+        for(uint32_t b=wave;b<w.kb;b+=8) {
             const uint4 cw=wv,cs=sc,ca=na;
             const float cd=nd;
-            if(b+8<p.kb) load(b+8); // the next block travels while this one is computed
+            if(b+8<w.kb) load(b+8); // the next block travels while this one is computed
             i2 w0,w1;
             if(BITS==8) {w0={int32_t(cw.x),int32_t(cw.y)}; w1={int32_t(cw.z),int32_t(cw.w)};}
             else {
@@ -238,37 +260,65 @@ template<int BITS> __global__ __launch_bounds__(256) void matrix_kernel(Product 
         for(int j=0;j<8;j++) part[turn][wave][c][h*8+j]=acc[j];
         __syncthreads();
         const int32_t t=int32_t(threadIdx.x>>4);
-        if(t<w.rows && w.n0+c<p.n) {
+        if(t<w.rows && w.n0+c<w.n) {
             float s=0;
 #pragma unroll
             for(int i=0;i<8;i++) s+=part[turn][i][t][c];
-            p.y[uint64_t(row_of(p,w.start+t))*p.ld+w.n0+c]=s;
+            w.y[uint64_t(row_of(p,w.start+t))*w.ld+w.n0+c]=s;
         }
     }
 #endif
 }
 
 // ---- products of floats ---------------------------------------------------
-// w [N][K] of F32, F16 or BF16. 256 threads: 16 outputs times 16 shares of K.
+// w [N][K] of F32, F16 or BF16. A block does 16 outputs of up to 16 rows: a thread takes
+// one row, 8 outputs and an eighth of K, four values at a time.
+__device__ __forceinline__ float4 four(const float *w) {return *reinterpret_cast<const float4 *>(w);}
+template<int TYPE> __device__ __forceinline__ float4 four(const void *w,uint64_t i) {
+    if constexpr(TYPE==0) return four(static_cast<const float *>(w)+i);
+    else {
+        const uint16_t *v=static_cast<const uint16_t *>(w)+i;
+        const uint2 b=*reinterpret_cast<const uint2 *>(v);
+        const uint16_t x=uint16_t(b.x),y=uint16_t(b.x>>16),z=uint16_t(b.y),u=uint16_t(b.y>>16);
+        return TYPE==1?make_float4(half(x),half(y),half(z),half(u)):make_float4(bf16(x),bf16(y),bf16(z),bf16(u));
+    }
+}
 template<int TYPE> __global__ __launch_bounds__(256) void float_kernel(const void *__restrict__ w,const float *__restrict__ x,float *__restrict__ y,
         uint32_t K,uint32_t N,uint32_t rows,uint32_t ld) {
-    __shared__ float part[16][16][16];
-    const uint32_t c=threadIdx.x&15,share=threadIdx.x>>4,n=blockIdx.x*16+c,t0=blockIdx.y*16;
-    const uint32_t T=min(16u,rows-t0),from=uint32_t(uint64_t(K)*share/16),to=uint32_t(uint64_t(K)*(share+1)/16);
-    float acc[16];
-    for(uint32_t t=0;t<T;t++) acc[t]=0;
-    if(n<N) for(uint32_t k=from;k<to;k++) {
-        const uint64_t i=uint64_t(n)*K+k;
-        const float v=TYPE==0?static_cast<const float *>(w)[i]:TYPE==1?half(static_cast<const uint16_t *>(w)[i]):bf16(static_cast<const uint16_t *>(w)[i]);
-        for(uint32_t t=0;t<T;t++) acc[t]=fmaf(v,x[uint64_t(t0+t)*K+k],acc[t]);
+    __shared__ float part[8][16][16];
+    const uint32_t r=threadIdx.x&15,side=(threadIdx.x>>4&1)*8,eighth=threadIdx.x>>5,n0=blockIdx.x*16,t0=blockIdx.y*16,T=min(16u,rows-t0);
+    const uint32_t from=uint32_t(uint64_t(K/16)*eighth/8)*16,to=uint32_t(uint64_t(K/16)*(eighth+1)/8)*16; // K is a multiple of 32
+    const uint32_t t=r<T?r:0;
+    float4 acc[8];
+#pragma unroll
+    for(int j=0;j<8;j++) acc[j]=make_float4(0,0,0,0);
+    const uint32_t many=n0+side<N?min(8u,N-n0-side):0;
+    const float *in=x+uint64_t(t0+t)*K;
+    if(many) for(uint32_t k=from;k<to;k+=16) { // all loads of 16 values first, so that they wait together
+        float4 a[4],v[8][4];
+#pragma unroll
+        for(uint32_t i=0;i<4;i++) a[i]=four(in+k+4*i);
+#pragma unroll
+        for(uint32_t j=0;j<8;j++)
+#pragma unroll
+            for(uint32_t i=0;i<4;i++) v[j][i]=four<TYPE>(w,uint64_t(n0+side+(j<many?j:0))*K+k+4*i);
+#pragma unroll
+        for(uint32_t j=0;j<8;j++)
+#pragma unroll
+            for(uint32_t i=0;i<4;i++) {
+                acc[j].x=fmaf(v[j][i].x,a[i].x,acc[j].x); acc[j].y=fmaf(v[j][i].y,a[i].y,acc[j].y);
+                acc[j].z=fmaf(v[j][i].z,a[i].z,acc[j].z); acc[j].w=fmaf(v[j][i].w,a[i].w,acc[j].w);
+            }
     }
-    for(uint32_t t=0;t<T;t++) part[share][t][c]=acc[t];
+#pragma unroll
+    for(int j=0;j<8;j++) part[eighth][side+j][r]=(acc[j].x+acc[j].y)+(acc[j].z+acc[j].w);
     __syncthreads();
-    if(share<T && n<N) {
+    const uint32_t c=threadIdx.x>>4,n=n0+c;
+    if(r<T && n<N) {
         float s=0;
 #pragma unroll
-        for(int i=0;i<16;i++) s+=part[i][share][c];
-        y[uint64_t(t0+share)*ld+n]=s;
+        for(int i=0;i<8;i++) s+=part[i][c][r];
+        y[uint64_t(t0+r)*ld+n]=s;
     }
 }
 
@@ -300,16 +350,44 @@ __global__ __launch_bounds__(256) void read_kernel(const float *__restrict__ X,c
     }
 }
 constexpr uint32_t MAX_STREAMS=8;
-// WRITE: X[e][s] = sum_t mix[s][t] X[e][t] + w[s] u[e]
-__global__ __launch_bounds__(256) void write_kernel(float *__restrict__ X,const float *__restrict__ mix,const float *__restrict__ w,const float *__restrict__ u,uint64_t values,uint32_t S) {
+// WRITE: X[e][s] = sum_t mix[s][t] X[e][t] + w[s] (u[e] + more[e])
+__global__ __launch_bounds__(256) void write_kernel(float *__restrict__ X,const float *__restrict__ mix,const float *__restrict__ w,const float *__restrict__ u,const float *__restrict__ more,uint64_t values,uint32_t S) {
     for(uint64_t i=blockIdx.x*256ull+threadIdx.x;i<values;i+=gridDim.x*256ull) {
         float old[MAX_STREAMS];
         for(uint32_t k=0;k<S;k++) old[k]=X[i*S+k];
+        const float in=more?u[i]+more[i]:u[i];
         for(uint32_t s=0;s<S;s++) {
-            float v=w[s]*u[i];
+            float v=w[s]*in;
             for(uint32_t k=0;k<S;k++) v=fmaf(mix[s*S+k],old[k],v);
             X[i*S+s]=v;
         }
+    }
+}
+// One row per block: a weighted sum, its rms norm times w, and the codes of that.
+// GATHER false: READ, x [rows][n][S], v [S]. true: x [rows][S][n], v [rows][S], the
+// weighted sum over the experts. Same arithmetic as the single steps.
+constexpr uint32_t MAX_ROW=4096;
+template<bool GATHER> __global__ __launch_bounds__(256) void row_kernel(const float *__restrict__ x,const float *__restrict__ v,const float *__restrict__ w,float *__restrict__ y,
+        int8_t *__restrict__ a,float *__restrict__ d,uint32_t n,uint32_t S,float eps) {
+    __shared__ float value[MAX_ROW],part[256];
+    const uint32_t t=blockIdx.x;
+    x+=uint64_t(t)*n*S; y+=uint64_t(t)*n; a+=uint64_t(t)*n; d+=uint64_t(t)*(n/32);
+    if(GATHER) v+=uint64_t(t)*S;
+    float s=0;
+    for(uint32_t i=threadIdx.x;i<n;i+=256) {
+        float u=0;
+        for(uint32_t k=0;k<S;k++) u=GATHER?fmaf(v[k],x[uint64_t(k)*n+i],u):fmaf(x[uint64_t(i)*S+k],v[k],u);
+        value[i]=u;
+        s=fmaf(u,u,s);
+    }
+    s=1.f/sqrtf(sum256(part,s)/float(n)+eps); // its barriers also order the writes to value
+    for(uint32_t i=threadIdx.x;i<n;i+=256) y[i]=value[i]=value[i]*s*w[i];
+    __syncthreads();
+    for(uint32_t b=threadIdx.x;b<n/32;b+=256) {
+        float u[32];
+#pragma unroll
+        for(int j=0;j<32;j++) u[j]=value[b*32+j];
+        d[b]=codes_of(u,a+b*32);
     }
 }
 // rms norm (bias == NULL) or norm of each row, one block per row. y may be x.
@@ -328,10 +406,7 @@ __global__ __launch_bounds__(256) void norm_kernel(const float *x,const float *w
     for(uint32_t i=threadIdx.x;i<n;i+=256) y[i]=(x[i]-mean)*s*w[i]+(bias?bias[i]:0.f);
 }
 __global__ __launch_bounds__(256) void act_kernel(const float *x,float *y,uint64_t values,float clamp) {
-    for(uint64_t i=blockIdx.x*256ull+threadIdx.x;i<values;i+=gridDim.x*256ull) {
-        const float v=fmaxf(0.f,clamp*tanhf(x[i]/clamp));
-        y[i]=v*v;
-    }
+    for(uint64_t i=blockIdx.x*256ull+threadIdx.x;i<values;i+=gridDim.x*256ull) y[i]=activation(x[i],clamp);
 }
 __global__ __launch_bounds__(256) void add_kernel(float *__restrict__ y,const float *__restrict__ x,uint64_t values) {
     for(uint64_t i=blockIdx.x*256ull+threadIdx.x;i<values;i+=gridDim.x*256ull) y[i]+=x[i];
@@ -386,16 +461,6 @@ __global__ __launch_bounds__(256) void group_kernel(const int32_t *__restrict__ 
         groups->count=count;
     }
 }
-// z[t][n] = sum_i weights[t][i] part[t*U+i][n]
-__global__ __launch_bounds__(256) void gather_kernel(const float *__restrict__ part,const float *__restrict__ weights,float *__restrict__ z,uint32_t rows,uint32_t U,uint32_t n) {
-    for(uint64_t i=blockIdx.x*256ull+threadIdx.x;i<uint64_t(rows)*n;i+=gridDim.x*256ull) {
-        const uint64_t t=i/n,e=i%n;
-        float s=0;
-        for(uint32_t k=0;k<U;k++) s=fmaf(weights[t*U+k],part[(t*U+k)*n+e],s);
-        z[i]=s;
-    }
-}
-
 // ---- attention ------------------------------------------------------------
 // Rows [rows][n] to binary16 at position pos.. of a cache.
 __global__ __launch_bounds__(256) void cache_kernel(const float *__restrict__ x,uint16_t *__restrict__ cache,uint32_t pos,uint32_t rows,uint32_t n) {
@@ -479,12 +544,12 @@ __global__ __launch_bounds__(256) void logit_kernel(const float *__restrict__ q,
     for(uint32_t e=0;e<D;e++) part[e&3]=fmaf(u[e],half(k[e]),part[e&3]);
     logit[(uint64_t(t)*H+h)*most+i]=((part[0]+part[1])+(part[2]+part[3]))/sqrtf(float(D));
 }
-// Softmax and the value sums. One block per row and head.
-__global__ __launch_bounds__(256) void value_kernel(float *__restrict__ logit,const uint16_t *__restrict__ value,const int32_t *__restrict__ chosen,const int32_t *__restrict__ counts,
-        float *__restrict__ out,uint32_t H,uint32_t D,uint32_t most) {
+// Softmax over the chosen positions. One block per row and head. share [t][i][heads
+// rounded up to 8]: all heads of a position side by side, as sums_kernel reads them.
+__global__ __launch_bounds__(256) void softmax_kernel(const float *__restrict__ logit,const int32_t *__restrict__ counts,float *__restrict__ share,uint32_t H,uint32_t most) {
     __shared__ float v[256];
-    const uint32_t h=blockIdx.x,t=blockIdx.y,me=threadIdx.x,n=uint32_t(counts[t]);
-    float *l=logit+(uint64_t(t)*H+h)*most;
+    const uint32_t h=blockIdx.x,t=blockIdx.y,me=threadIdx.x,n=uint32_t(counts[t]),stride=(H+7)/8*8;
+    const float *l=logit+(uint64_t(t)*H+h)*most;
     float top=-INFINITY;
     for(uint32_t i=me;i<n;i+=256) top=fmaxf(top,l[i]);
     v[me]=top;
@@ -492,20 +557,53 @@ __global__ __launch_bounds__(256) void value_kernel(float *__restrict__ logit,co
     for(int i=0;i<256;i++) top=fmaxf(top,v[i]);
     __syncthreads();
     float s=0;
-    for(uint32_t i=me;i<n;i+=256) {const float e=expf(l[i]-top); l[i]=e; s+=e;}
-    s=1.f/sum256(v,s); // its barriers also order the writes to l
+    for(uint32_t i=me;i<n;i+=256) s+=expf(l[i]-top);
+    s=1.f/sum256(v,s);
+    float *to=share+uint64_t(t)*most*stride+h;
+    for(uint32_t i=me;i<n;i+=256) to[uint64_t(i)*stride]=expf(l[i]-top)*s;
+}
+// The value sums. A block does 32 values of 8 heads for one row; each eighth of its
+// threads takes an eighth of the positions.
+__global__ __launch_bounds__(256) void sums_kernel(const float *__restrict__ share,const uint16_t *__restrict__ value,const int32_t *__restrict__ chosen,const int32_t *__restrict__ counts,
+        float *__restrict__ out,uint32_t H,uint32_t D,uint32_t most) {
+    __shared__ float part[8][8][32];
+    const uint32_t lane=threadIdx.x&31,eighth=threadIdx.x>>5,e=blockIdx.x*32+lane,h0=blockIdx.y*8,t=blockIdx.z,n=uint32_t(counts[t]);
     const int32_t *c=chosen+uint64_t(t)*most;
-    for(uint32_t e=me;e<D;e+=256) {
-        float part[4]={0,0,0,0};
-        for(uint32_t i=0;i<n;i++) part[i&3]=fmaf(l[i],half(value[uint64_t(c[i])*D+e]),part[i&3]);
-        out[(uint64_t(t)*H+h)*D+e]=((part[0]+part[1])+(part[2]+part[3]))*s;
+    const float4 *s=reinterpret_cast<const float4 *>(share+uint64_t(t)*most*((H+7)/8*8)+h0);
+    const uint32_t step=(H+7)/8*2,end=n*(eighth+1)/8; // step: float4 per position
+    float acc[8]={0,0,0,0,0,0,0,0};
+    const auto add=[&](float v,float4 a,float4 b) {
+        acc[0]=fmaf(v,a.x,acc[0]); acc[1]=fmaf(v,a.y,acc[1]); acc[2]=fmaf(v,a.z,acc[2]); acc[3]=fmaf(v,a.w,acc[3]);
+        acc[4]=fmaf(v,b.x,acc[4]); acc[5]=fmaf(v,b.y,acc[5]); acc[6]=fmaf(v,b.z,acc[6]); acc[7]=fmaf(v,b.w,acc[7]);
+    };
+    if(e<D) {
+        uint32_t i=n*eighth/8;
+        for(;i+8<=end;i+=8) { // all loads of 8 positions first, so that they wait together
+            uint16_t v[8]; float4 a[8],b[8];
+#pragma unroll
+            for(uint32_t j=0;j<8;j++) {v[j]=value[uint64_t(c[i+j])*D+e]; a[j]=s[uint64_t(i+j)*step]; b[j]=s[uint64_t(i+j)*step+1];}
+#pragma unroll
+            for(uint32_t j=0;j<8;j++) add(half(v[j]),a[j],b[j]);
+        }
+        for(;i<end;i++) add(half(value[uint64_t(c[i])*D+e]),s[uint64_t(i)*step],s[uint64_t(i)*step+1]);
+    }
+#pragma unroll
+    for(int j=0;j<8;j++) part[eighth][j][lane]=acc[j];
+    __syncthreads();
+    const uint32_t h=h0+eighth;
+    if(h<H && e<D) {
+        float r=0;
+#pragma unroll
+        for(int i=0;i<8;i++) r+=part[i][eighth][lane];
+        out[(uint64_t(t)*H+h)*D+e]=r;
     }
 }
 
 // ---- recurrent ------------------------------------------------------------
 struct Rnn {uint32_t H,D,V,R,C,U,rows,pos,base,columns,slots,keep;}; // U = H*(D+R*(D+V))
-// m[t][c]: convolution and silu
-__global__ __launch_bounds__(256) void conv_kernel(const float *__restrict__ u,const float *__restrict__ ring,const float *__restrict__ w,float *__restrict__ m,Rnn r) {
+// m[t][c]: convolution and silu. Then keeps u in the ring of earlier inputs, whose
+// entries for these rows nobody reads here.
+__global__ __launch_bounds__(256) void conv_kernel(const float *__restrict__ u,float *ring,const float *__restrict__ w,float *__restrict__ m,Rnn r) {
     for(uint64_t i=blockIdx.x*256ull+threadIdx.x;i<uint64_t(r.rows)*r.U;i+=gridDim.x*256ull) {
         const uint32_t t=uint32_t(i/r.U),c=uint32_t(i%r.U);
         float s=0;
@@ -516,12 +614,8 @@ __global__ __launch_bounds__(256) void conv_kernel(const float *__restrict__ u,c
             s=fmaf(w[uint64_t(c)*r.C+k],v,s);
         }
         m[i]=silu(s);
+        ring[uint64_t((r.pos+t)%r.columns)*r.U+c]=u[i];
     }
-}
-// Keeps u in the ring of earlier inputs. After conv_kernel.
-__global__ __launch_bounds__(256) void ring_kernel(const float *__restrict__ u,float *__restrict__ ring,Rnn r) {
-    for(uint64_t i=blockIdx.x*256ull+threadIdx.x;i<uint64_t(r.rows)*r.U;i+=gridDim.x*256ull)
-        ring[uint64_t((r.pos+i/r.U)%r.columns)*r.U+i%r.U]=u[i];
 }
 // Scales q and the keys (the first H*(1+R) vectors of D) to unit length. One thread per vector.
 __global__ __launch_bounds__(256) void unit_kernel(float *m,Rnn r) {
@@ -533,50 +627,73 @@ __global__ __launch_bounds__(256) void unit_kernel(float *m,Rnn r) {
         for(uint32_t e=0;e<r.D;e++) v[e]*=s;
     }
 }
-constexpr uint32_t STATE_ROWS=32,MAX_KEY=128;
-// One thread per row of M, all rows of the batch in order. o[t][h*V+i] is the
-// read-out before the per-head norm.
-__global__ __launch_bounds__(STATE_ROWS) void state_kernel(const float *__restrict__ m,const float *__restrict__ gate,const float *__restrict__ alpha,const float *__restrict__ beta,
+// All rows of the batch in order. M stays in registers: a thread holds PART values of
+// a row of M, and the D/PART threads of that row add up their parts. o[t][h*V+i] is
+// the read-out before the per-head norm.
+constexpr uint32_t STATE_THREADS=32,PART=32;
+__host__ __device__ inline bool state_fits(uint32_t D) {return D%PART==0 && D/PART<=STATE_THREADS && ((D/PART)&(D/PART-1))==0;}
+__global__ __launch_bounds__(STATE_THREADS) void state_kernel(const float *__restrict__ m,const float *__restrict__ gate,const float *__restrict__ alpha,const float *__restrict__ beta,
         const float *__restrict__ a,const float *__restrict__ bias,float *state,float *__restrict__ o,Rnn r,float decay_min) {
-    __shared__ float M[STATE_ROWS][MAX_KEY];
-    const uint32_t row=blockIdx.x*STATE_ROWS+threadIdx.x,h=row/r.V,i=row%r.V,me=threadIdx.x;
-    if(row>=r.H*r.V) return;
-    const uint64_t size=uint64_t(r.H)*r.V*r.D,at=uint64_t(row)*r.D;
-    const float *in=state+(r.pos%r.slots)*size+at;
-    for(uint32_t e=0;e<r.D;e++) M[me][e]=in[e];
+    const uint32_t D=r.D,P=D/PART,me=blockIdx.x*STATE_THREADS+threadIdx.x,row=me/P,off=me%P*PART,h=row/r.V,i=row%r.V;
+    if(row>=r.H*r.V) return; // whole rows only, so the sums below stay complete
+    float M[PART];
+    const auto load=[&](const float *from,float (&to)[PART]) {
+#pragma unroll
+        for(uint32_t e=0;e<PART;e+=4) {
+            const float4 v=*reinterpret_cast<const float4 *>(from+off+e);
+            to[e]=v.x; to[e+1]=v.y; to[e+2]=v.z; to[e+3]=v.w;
+        }
+    };
+    const auto dot=[&](const float (&k)[PART]) {
+        float part[4]={0,0,0,0};
+#pragma unroll
+        for(uint32_t e=0;e<PART;e++) part[e&3]=fmaf(M[e],k[e],part[e&3]);
+        float s=(part[0]+part[1])+(part[2]+part[3]);
+        for(uint32_t x=1;x<P;x*=2) s+=__shfl_xor(s,int(x));
+        return s;
+    };
+    const uint64_t size=uint64_t(r.H)*r.V*D,at=uint64_t(row)*D;
+    float k[PART];
+    load(state+(r.pos%r.slots)*size+at,M);
     for(uint32_t t=0;t<r.rows;t++) {
         const float *mt=m+uint64_t(t)*r.U;
         const float z=alpha[t*r.H+h]+bias[h];
         float g=(z>20.f?z:log1pf(expf(z)))*a[h];
         if(decay_min<0) g=fminf(fmaxf(g,decay_min),0.f);
         const float decay=expf(g);
-        for(uint32_t e=0;e<r.D;e++) M[me][e]*=decay;
+#pragma unroll
+        for(uint32_t e=0;e<PART;e++) M[e]*=decay;
         for(uint32_t s=0;s<r.R;s++) {
-            const float *k=mt+r.H*r.D*(1+s)+h*r.D;
-            float part[4]={0,0,0,0};
-            for(uint32_t e=0;e<r.D;e++) part[e&3]=fmaf(M[me][e],k[e],part[e&3]);
-            const float v=mt[r.H*r.D*(1+r.R)+s*r.H*r.V+row],b=sigmoid(beta[(t*r.R+s)*r.H+h]);
-            const float delta=b*(v-((part[0]+part[1])+(part[2]+part[3])));
-            for(uint32_t e=0;e<r.D;e++) M[me][e]=fmaf(delta,k[e],M[me][e]);
+            load(mt+r.H*D*(1+s)+h*D,k);
+            const float v=mt[r.H*D*(1+r.R)+s*r.H*r.V+row],b=sigmoid(beta[(t*r.R+s)*r.H+h]);
+            const float delta=b*(v-dot(k));
+#pragma unroll
+            for(uint32_t e=0;e<PART;e++) M[e]=fmaf(delta,k[e],M[e]);
         }
-        const float *q=mt+h*r.D;
-        float part[4]={0,0,0,0};
-        for(uint32_t e=0;e<r.D;e++) part[e&3]=fmaf(M[me][e],q[e],part[e&3]);
-        o[(uint64_t(t)*r.H+h)*r.V+i]=((part[0]+part[1])+(part[2]+part[3]))/sqrtf(float(r.D))*silu(gate[(uint64_t(t)*r.H+h)*r.V+i]);
+        load(mt+h*D,k);
+        const float out=dot(k)/sqrtf(float(D))*silu(gate[(uint64_t(t)*r.H+h)*r.V+i]);
+        if(off==0) o[(uint64_t(t)*r.H+h)*r.V+i]=out;
         if(r.rows-1-t<=r.keep) { // only states a rollback can still reach
-            float *to=state+uint64_t((r.pos+t+1)%r.slots)*size+at;
-            for(uint32_t e=0;e<r.D;e++) to[e]=M[me][e];
+            float *to=state+uint64_t((r.pos+t+1)%r.slots)*size+at+off;
+#pragma unroll
+            for(uint32_t e=0;e<PART;e+=4) *reinterpret_cast<float4 *>(to+e)=make_float4(M[e],M[e+1],M[e+2],M[e+3]);
         }
     }
 }
-// Per-head rms norm. One thread per head and row.
-__global__ __launch_bounds__(256) void head_norm_kernel(float *o,const float *__restrict__ w,uint32_t rows,uint32_t H,uint32_t V,float eps) {
+// Per-head rms norm and its codes, if V is a multiple of 32. One thread per head and row.
+__global__ __launch_bounds__(256) void head_norm_kernel(float *o,const float *__restrict__ w,int8_t *__restrict__ a,float *__restrict__ d,uint32_t rows,uint32_t H,uint32_t V,float eps) {
     for(uint64_t i=blockIdx.x*256ull+threadIdx.x;i<uint64_t(rows)*H;i+=gridDim.x*256ull) {
         float *v=o+i*V,s=0;
         const float *g=w+(i%H)*V;
         for(uint32_t e=0;e<V;e++) s=fmaf(v[e],v[e],s);
         s=1.f/sqrtf(s/float(V)+eps);
         for(uint32_t e=0;e<V;e++) v[e]=v[e]*s*g[e];
+        if(V%32==0) for(uint32_t b=0;b<V/32;b++) {
+            float u[32];
+#pragma unroll
+            for(int j=0;j<32;j++) u[j]=v[b*32+j];
+            d[i*(V/32)+b]=codes_of(u,a+i*V+b*32);
+        }
     }
 }
 } // namespace mk

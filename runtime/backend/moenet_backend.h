@@ -85,6 +85,11 @@ typedef struct mnb_device_info {
 
 MNB_EXPORT int mnb_device_count(void);  /* 0 when none is usable; never an error */
 MNB_EXPORT int mnb_device_query(int index, mnb_device_info *info);
+/* Optional, added after the freeze: the PCI address "dddd:bb:dd.f" (lower-case hex,
+ * terminated), so that the launcher can match this device to a Vulkan device of the same
+ * machine. The one exception to the rule about addresses: the host prints it only in the
+ * answer to --devices, never in logs or self-test output. */
+MNB_EXPORT int mnb_device_location(int index, char *out, size_t size);
 
 typedef struct mnb_open_options {
     uint32_t struct_size;

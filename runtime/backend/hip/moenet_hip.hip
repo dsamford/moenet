@@ -110,8 +110,9 @@ struct mnb_segment {
     uint64_t U=0; // values of one recurrent row before the convolution
 
     // Scratch. Named by what they hold in a decode.
-    Memory X,a,q,f,y,h,z,part,jobs_h,codes,scales,ids,weights,groups,order,given; // see allocate()
-    Memory u,m,gate,alpha,beta,o,keys,values,index_keys,iq,iw,score,chosen,counts,logit;
+    Memory X,a,q,f,y,h,z,low,part,jobs_h,codes,scales,ids,weights,groups,order,given; // see allocate()
+    Memory a_codes,a_scales,q_codes,q_scales,f_codes,f_scales;
+    Memory u,m,gate,alpha,beta,o,keys,values,index_keys,iq,iw,score,chosen,counts,logit,share;
     std::unique_ptr<Pinned> host;
 
     Layer &layer(int32_t block) {
@@ -119,8 +120,8 @@ struct mnb_segment {
         throw std::runtime_error("unknown block");
     }
     std::vector<Memory *> scratch() {
-        return {&X,&a,&q,&f,&y,&h,&z,&part,&jobs_h,&codes,&scales,&ids,&weights,&groups,&order,&given,
-                &u,&m,&gate,&alpha,&beta,&o,&keys,&values,&index_keys,&iq,&iw,&score,&chosen,&counts,&logit};
+        return {&X,&a,&q,&f,&y,&h,&z,&low,&a_codes,&a_scales,&q_codes,&q_scales,&f_codes,&f_scales,&part,&jobs_h,&codes,&scales,&ids,&weights,&groups,&order,&given,
+                &u,&m,&gate,&alpha,&beta,&o,&keys,&values,&index_keys,&iq,&iw,&score,&chosen,&counts,&logit,&share};
     }
 
     static uint64_t groups_bytes(uint64_t n) {return 16+n*sizeof(mk::Group);}
@@ -141,6 +142,7 @@ struct mnb_segment {
         X=Memory(T*E*d.streams*4); a=Memory(T*E*4); q=Memory(T*E*4); f=Memory(T*E*4); y=Memory(T*E*4);
         h=Memory(T*K*4);
         codes=Memory(wide_rows); scales=Memory(wide_rows/32*4);
+        a_codes=Memory(T*E); a_scales=Memory(T*E/8); f_codes=Memory(T*E); f_scales=Memory(T*E/8);
         // Groups for 1..max_rows consecutive rows, each table at rows * stride.
         const uint64_t stride=groups_bytes((T+15)/16);
         given=Memory((T+1)*stride);
@@ -152,6 +154,7 @@ struct mnb_segment {
         }
         hip(hipMemcpy(given.p,tables.data(),tables.size(),hipMemcpyHostToDevice),"cannot write to the device");
         if(routed) {
+            q_codes=Memory(T*E); q_scales=Memory(T*E/8); low=Memory(T*d.latent*4);
             z=Memory(T*std::max(d.latent,d.experts)*4); part=Memory(J*d.latent*4); jobs_h=Memory(J*d.expert_width*4);
             ids=Memory(J*4); weights=Memory(J*4); order=Memory(J*4); groups=Memory(groups_bytes(J));
         }
@@ -164,7 +167,7 @@ struct mnb_segment {
             keys=Memory(T*d.head_dim*4); values=Memory(T*d.head_dim*4); index_keys=Memory(T*d.index_dim*4);
             iq=Memory(T*d.index_heads*d.index_dim*4); iw=Memory(T*d.index_heads*4);
             if(d.capacity>d.index_top_k) score=Memory(T*d.capacity*4);
-            chosen=Memory(T*most*4); counts=Memory(T*4); logit=Memory(T*d.heads*most*4);
+            chosen=Memory(T*most*4); counts=Memory(T*4); logit=Memory(T*d.heads*most*4); share=Memory(T*most*((d.heads+7)/8*8)*4);
             if(o.bytes<T*A*4) o=Memory(T*A*4);
         }
         host=std::make_unique<Pinned>(T*E*d.streams*4);
@@ -180,20 +183,40 @@ struct mnb_segment {
     const mk::Groups *consecutive(uint32_t rows) const {
         return reinterpret_cast<const mk::Groups *>(given.as<uint8_t>()+rows*groups_bytes((d.max_rows+15)/16));
     }
-    void quantize(const float *x,uint32_t rows,uint64_t k) const {
-        launch(mk::codes_kernel,blocks(uint64_t(rows)*(k/32)),256,x,codes.as<int8_t>(),scales.f(),rows,uint32_t(k));
+    // Rows as codes with their scales. a == NULL: not made yet.
+    struct Codes {int8_t *a=nullptr; float *d=nullptr;};
+    Codes own() const {return {codes.as<int8_t>(),scales.f()};}
+    Codes quantize(const float *x,uint32_t rows,uint64_t k,bool activate=false) const {
+        const dim3 grid=blocks(uint64_t(rows)*(k/32));
+        activate?launch(mk::codes_kernel<true>,grid,256,x,codes.as<int8_t>(),scales.f(),rows,uint32_t(k),d.relu_clamp):
+                 launch(mk::codes_kernel<false>,grid,256,x,codes.as<int8_t>(),scales.f(),rows,uint32_t(k),d.relu_clamp);
+        return own();
     }
-    // y[row][ld] = W a, from `codes` and `scales`. jobs: the most groups there can be.
-    void product(const Weight &w,float *to,uint64_t ld,const mk::Groups *g,uint64_t jobs,const int32_t *rows,uint32_t divide) const {
-        const mk::Product p{w.data.as<uint8_t>(),w.scale.p,codes.as<int8_t>(),scales.f(),g,rows,to,
-                            uint32_t(w.k/32),uint32_t(w.tiles),uint32_t(w.n),uint32_t(ld),divide};
-        const dim3 grid(uint32_t(std::min<uint64_t>(jobs*w.tiles,uint64_t(dev->units)*4)));
-        const bool q8=w.type==MNB_Q8_0;
-        if(dev->path==mk::MATRIX) q8?launch(mk::matrix_kernel<8>,grid,256,p):launch(mk::matrix_kernel<4>,grid,256,p);
-        else if(dev->path==mk::DOT) q8?launch(mk::product_kernel<mk::DOT,8>,grid,256,p):launch(mk::product_kernel<mk::DOT,4>,grid,256,p);
-        else q8?launch(mk::product_kernel<mk::BASELINE,8>,grid,256,p):launch(mk::product_kernel<mk::BASELINE,4>,grid,256,p);
+    // y[row][ld] = W x. x is NULL when only the codes are needed.
+    struct Out {const Weight *w; float *y; uint64_t ld; const float *x; Codes c;};
+    // The products among them that take codes. jobs: the most groups there can be.
+    void product(const std::vector<Out> &outs,const mk::Groups *g,uint64_t jobs,const int32_t *rows,uint32_t divide) const {
+        for(const uint32_t type: {uint32_t(MNB_Q8_0),uint32_t(MNB_MXFP4)}) {
+            mk::Product p{g,rows,divide,0,0,{}};
+            const auto run=[&] {
+                if(!p.parts) return;
+                const dim3 grid(uint32_t(std::min<uint64_t>(jobs*p.tiles,uint64_t(dev->units)*4)));
+                const bool q8=type==MNB_Q8_0;
+                if(dev->path==mk::MATRIX) q8?launch(mk::matrix_kernel<8>,grid,256,p):launch(mk::matrix_kernel<4>,grid,256,p);
+                else if(dev->path==mk::DOT) q8?launch(mk::product_kernel<mk::DOT,8>,grid,256,p):launch(mk::product_kernel<mk::DOT,4>,grid,256,p);
+                else q8?launch(mk::product_kernel<mk::BASELINE,8>,grid,256,p):launch(mk::product_kernel<mk::BASELINE,4>,grid,256,p);
+                p.parts=p.tiles=0;
+            };
+            for(const auto &i: outs) if(i.w->type==type) {
+                p.part[p.parts++]={i.w->data.as<uint8_t>(),i.w->scale.p,i.c.a,i.c.d,i.y,uint32_t(i.w->k/32),uint32_t(i.w->tiles),uint32_t(i.w->n),uint32_t(i.ld),p.tiles};
+                p.tiles+=uint32_t(i.w->tiles);
+                if(p.parts==mk::MAX_PARTS) run();
+            }
+            run();
+        }
     }
     void floats(const Weight &w,const float *x,float *to,uint64_t ld,uint32_t rows) const {
+        need(w.k%16==0,"this width of a float product is not supported");
         const dim3 grid(uint32_t((w.n+15)/16),(rows+15)/16);
         const uint32_t K=uint32_t(w.k),N=uint32_t(w.n),l=uint32_t(ld);
         const void *p=w.data.p;
@@ -201,32 +224,31 @@ struct mnb_segment {
         else if(w.type==MNB_F16) launch(mk::float_kernel<1>,grid,256,p,x,to,K,N,rows,l);
         else launch(mk::float_kernel<2>,grid,256,p,x,to,K,N,rows,l);
     }
-    // Several weights on the same input: it is quantized once.
-    struct Out {const Weight *w; float *y; uint64_t ld;};
-    void linear(const float *x,uint32_t rows,std::vector<Out> outs) const {
-        bool quantized=false;
-        for(const auto &i: outs) {
-            if(!i.w->codes()) {floats(*i.w,x,i.y,i.ld,rows); continue;}
-            if(!quantized) quantize(x,rows,i.w->k);
-            quantized=true;
-            product(*i.w,i.y,i.ld,consecutive(rows),(rows+15)/16,nullptr,1);
+    // Consecutive rows. Inputs without codes are quantized; at most one input may need that.
+    void linear(uint32_t rows,std::vector<Out> outs) const {
+        const float *made=nullptr;
+        for(auto &i: outs) {
+            if(!i.w->codes()) floats(*i.w,i.x,i.y,i.ld,rows);
+            else if(!i.c.a) {
+                need(!made || made==i.x,"two inputs to quantize");
+                i.c=made?own():quantize(i.x,rows,i.w->k);
+                made=i.x;
+            }
         }
+        product(outs,consecutive(rows),(rows+15)/16,nullptr,1);
     }
-    void linear(const Weight &w,const float *x,float *to,uint32_t rows) const {linear(x,rows,{{&w,to,w.n}});}
     void norm(const float *x,const float *w,const float *bias,float *to,uint32_t rows,uint64_t n) const {
         launch(mk::norm_kernel,dim3(rows),256,x,w,bias,to,uint32_t(n),bias?d.norm_eps:d.rms_eps);
     }
     void act(const float *x,float *to,uint64_t n) const {launch(mk::act_kernel,blocks(n),256,x,to,n,d.relu_clamp);}
 
     // ---- the parts of a block ----
-    void read(const Layer &l,const char *w,const char *n,float *to,uint32_t rows) const {
-        const uint64_t v=uint64_t(rows)*d.width;
-        launch(mk::read_kernel,blocks(v),256,X.f(),l.f(w),to,v,d.streams);
-        norm(to,l.f(n),nullptr,to,rows,d.width);
+    void read(const Layer &l,const char *w,const char *n,const Memory &to,const Memory &a,const Memory &s,uint32_t rows) const {
+        launch(mk::row_kernel<false>,dim3(rows),256,X.f(),l.f(w),l.f(n),to.f(),a.as<int8_t>(),s.f(),d.width,d.streams,d.rms_eps);
     }
-    void write(const Layer &l,const char *mix,const char *w,const float *from,uint32_t rows) const {
+    void write(const Layer &l,const char *mix,const char *w,const float *from,const float *more,uint32_t rows) const {
         const uint64_t v=uint64_t(rows)*d.width;
-        launch(mk::write_kernel,blocks(v),256,X.f(),l.f(mix),l.f(w),from,v,d.streams);
+        launch(mk::write_kernel,blocks(v),256,X.f(),l.f(mix),l.f(w),from,more,v,d.streams);
     }
     void cache(const Layer &l,uint32_t pos,uint32_t rows) const {
         const auto put=[&](const Memory &x,const Memory &to,uint32_t n) {
@@ -245,72 +267,92 @@ struct mnb_segment {
     void attend(const Layer &l,const float *Q,float *to,uint32_t pos,uint32_t rows) const {
         const uint32_t most=std::min(pos+rows,d.index_top_k);
         launch(mk::logit_kernel,dim3((most+15)/16,rows,(d.heads+15)/16),256,Q,l.key.as<uint16_t>(),chosen.as<int32_t>(),counts.as<int32_t>(),logit.f(),d.heads,d.head_dim,most);
-        launch(mk::value_kernel,dim3(d.heads,rows),256,logit.f(),l.value.as<uint16_t>(),chosen.as<int32_t>(),counts.as<int32_t>(),to,d.heads,d.head_dim,most);
+        launch(mk::softmax_kernel,dim3(d.heads,rows),256,logit.f(),counts.as<int32_t>(),share.f(),d.heads,most);
+        launch(mk::sums_kernel,dim3((d.head_dim+31)/32,(d.heads+7)/8,rows),256,share.f(),l.value.as<uint16_t>(),chosen.as<int32_t>(),counts.as<int32_t>(),to,d.heads,d.head_dim,most);
     }
-    void attention(const Layer &l,const float *x,float *to,uint32_t pos,uint32_t rows) const {
+    // also: a product for the same launch
+    void attention(const Layer &l,const float *x,Codes c,float *to,uint32_t pos,uint32_t rows,const Out *also) const {
         const auto &Q=l.at("attn_q.weight"),&K=l.at("attn_k.weight"),&V=l.at("attn_v.weight"),&W=l.at("indexer.proj.weight"),
                    &I=l.at("indexer.attn_k.weight"),&P=l.at("indexer.attn_q_b.weight");
-        linear(x,rows,{{&Q,h.f(),Q.n},{&K,keys.f(),K.n},{&V,values.f(),V.n},{&W,iw.f(),W.n},{&I,index_keys.f(),I.n}});
+        std::vector<Out> outs{{&Q,h.f(),Q.n,x,c},{&K,keys.f(),K.n,x,c},{&V,values.f(),V.n,x,c},{&W,iw.f(),W.n,x,c},{&I,index_keys.f(),I.n,x,c}};
+        if(also) outs.push_back(*also);
+        linear(rows,outs);
         norm(index_keys.f(),l.f("indexer.k_norm.weight"),l.f("indexer.k_norm.bias"),index_keys.f(),rows,d.index_dim);
         cache(l,pos,rows);
         if(pos+rows>d.index_top_k) {
             norm(x,l.f("indexer.q_norm.weight"),l.f("indexer.q_norm.bias"),f.f(),rows,d.width);
-            linear(P,f.f(),iq.f(),rows);
+            linear(rows,{{&P,iq.f(),P.n,f.f(),{}}});
         }
         select(l,pos,rows);
         attend(l,h.f(),o.f(),pos,rows);
-        linear(l.at("attn_output.weight"),o.f(),to,rows);
+        const auto &O=l.at("attn_output.weight");
+        linear(rows,{{&O,to,O.n,o.f(),{}}});
     }
+    // Leaves the codes of its result in own(), if the heads are whole blocks of 32.
     void update(const Layer &l,uint32_t pos,uint32_t rows) const {
         const mk::Rnn r{d.rnn_heads,d.rnn_key,d.rnn_value,d.rnn_steps,d.rnn_conv,uint32_t(U),rows,pos,base,columns,slots,d.max_rollback};
         const uint64_t n=uint64_t(rows)*U;
         launch(mk::conv_kernel,blocks(n),256,u.f(),l.ring.f(),l.f("ssm_conv1d.weight"),m.f(),r);
-        launch(mk::ring_kernel,blocks(n),256,u.f(),l.ring.f(),r);
         launch(mk::unit_kernel,blocks(uint64_t(rows)*r.H*(1+r.R)),256,m.f(),r);
-        launch(mk::state_kernel,dim3((r.H*r.V+mk::STATE_ROWS-1)/mk::STATE_ROWS),mk::STATE_ROWS,m.f(),gate.f(),alpha.f(),beta.f(),
+        launch(mk::state_kernel,dim3((r.H*r.V*(r.D/mk::PART)+mk::STATE_THREADS-1)/mk::STATE_THREADS),mk::STATE_THREADS,m.f(),gate.f(),alpha.f(),beta.f(),
                l.f("ssm_a.weight"),l.f("ssm_dt.bias"),l.state.f(),o.f(),r,d.decay_min);
-        launch(mk::head_norm_kernel,blocks(uint64_t(rows)*r.H),256,o.f(),l.f("ssm_norm.weight"),rows,r.H,r.V,d.rms_eps);
+        launch(mk::head_norm_kernel,blocks(uint64_t(rows)*r.H),256,o.f(),l.f("ssm_norm.weight"),codes.as<int8_t>(),scales.f(),rows,r.H,r.V,d.rms_eps);
     }
-    void recurrent(const Layer &l,const float *x,float *to,uint32_t pos,uint32_t rows) const {
+    void recurrent(const Layer &l,const float *x,Codes c,float *to,uint32_t pos,uint32_t rows,const Out *also) const {
         const auto &Q=l.at("attn_q.weight"),&K=l.at("attn_k.weight"),&V=l.at("attn_v.weight"),&G=l.at("attn_gate.weight"),
                    &A=l.at("ssm_alpha.weight"),&B=l.at("ssm_beta.weight");
-        linear(x,rows,{{&Q,u.f(),U},{&K,u.f()+Q.n,U},{&V,u.f()+Q.n+K.n,U},{&G,gate.f(),G.n},{&A,alpha.f(),A.n},{&B,beta.f(),B.n}});
+        std::vector<Out> outs{{&Q,u.f(),U,x,c},{&K,u.f()+Q.n,U,x,c},{&V,u.f()+Q.n+K.n,U,x,c},{&G,gate.f(),G.n,x,c},{&A,alpha.f(),A.n,x,c},{&B,beta.f(),B.n,x,c}};
+        if(also) outs.push_back(*also);
+        linear(rows,outs);
         update(l,pos,rows);
-        linear(l.at("attn_output.weight"),o.f(),to,rows);
+        const auto &O=l.at("attn_output.weight");
+        linear(rows,{{&O,to,O.n,o.f(),d.rnn_value%32==0?own():Codes{}}});
     }
-    void mixer(const Layer &l,const float *x,float *to,uint32_t pos,uint32_t rows) const {
-        l.l.mixer==MNB_MIXER_ATTENTION?attention(l,x,to,pos,rows):recurrent(l,x,to,pos,rows);
+    void mixer(const Layer &l,const float *x,Codes c,float *to,uint32_t pos,uint32_t rows,const Out *also=nullptr) const {
+        l.l.mixer==MNB_MIXER_ATTENTION?attention(l,x,c,to,pos,rows,also):recurrent(l,x,c,to,pos,rows,also);
     }
     void router(const Layer &l,const float *x,uint32_t rows) const {
-        linear(l.at("ffn_gate_inp.weight"),x,z.f(),rows);
+        const auto &w=l.at("ffn_gate_inp.weight");
+        linear(rows,{{&w,z.f(),w.n,x,{}}});
         launch(mk::router_kernel,dim3(rows),256,z.f(),l.f("exp_probs_b.bias"),ids.as<int32_t>(),weights.f(),d.experts,d.experts_used,d.expert_scale);
     }
-    void square(const Weight &up,const Weight &down,const float *x,float *to,uint32_t rows) const {
-        linear(up,x,h.f(),rows);
-        act(h.f(),h.f(),uint64_t(rows)*up.n);
-        linear(down,h.f(),to,rows);
+    // to = down act(h)
+    void act_down(const Weight &down,float *to,uint32_t rows) const {
+        if(down.codes()) linear(rows,{{&down,to,down.n,nullptr,quantize(h.f(),rows,down.k,true)}});
+        else {
+            act(h.f(),h.f(),uint64_t(rows)*down.k);
+            linear(rows,{{&down,to,down.n,h.f(),{}}});
+        }
     }
-    void routed(const Layer &l,const float *shared,const float *x,float *to,uint32_t rows) const {
+    Out latent_down(const Layer &l,const float *x,Codes c) const {
+        const auto &w=l.at("ffn_latent_down.weight");
+        return {&w,low.f(),w.n,x,c};
+    }
+    // The routed experts' part goes to a, the shared expert's to `to`; the sum is the
+    // result. ready: `low` holds the latent rows already.
+    void routed(const Layer &l,const float *shared,Codes sc,const float *x,Codes xc,float *to,uint32_t rows,bool ready) const {
         const uint32_t N=d.experts_used,jobs=rows*N;
-        const auto &up=l.at("ffn_up_exps.weight"),&down=l.at("ffn_down_exps.weight");
+        const auto &up=l.at("ffn_up_exps.weight"),&down=l.at("ffn_down_exps.weight"),&wide=l.at("ffn_latent_up.weight"),&both=l.at("ffn_up_shexp.weight");
+        const auto *g=groups.as<mk::Groups>();
+        const auto *rank=order.as<int32_t>();
         router(l,x,rows);
         launch(mk::group_kernel,dim3(1),256,ids.as<int32_t>(),groups.as<mk::Groups>(),order.as<int32_t>(),jobs);
-        linear(l.at("ffn_latent_down.weight"),x,z.f(),rows);
-        quantize(z.f(),rows,d.latent);
-        product(up,jobs_h.f(),up.n,groups.as<mk::Groups>(),jobs,order.as<int32_t>(),N);
-        act(jobs_h.f(),jobs_h.f(),uint64_t(jobs)*up.n);
-        quantize(jobs_h.f(),jobs,d.expert_width);
-        product(down,part.f(),down.n,groups.as<mk::Groups>(),jobs,order.as<int32_t>(),1);
-        launch(mk::gather_kernel,blocks(uint64_t(rows)*d.latent),256,part.f(),weights.f(),z.f(),rows,N,d.latent);
-        norm(z.f(),l.f("ffn_routed_norm.weight"),nullptr,z.f(),rows,d.latent);
-        square(l.at("ffn_up_shexp.weight"),l.at("ffn_down_shexp.weight"),shared,to,rows);
-        linear(l.at("ffn_latent_up.weight"),z.f(),a.f(),rows);
-        const uint64_t n=uint64_t(rows)*d.width;
-        launch(mk::add_kernel,blocks(n),256,to,a.f(),n);
+        if(!ready) linear(rows,{latent_down(l,x,xc)});
+        product({{&up,jobs_h.f(),up.n,nullptr,quantize(low.f(),rows,d.latent)}},g,jobs,rank,N);
+        product({{&down,part.f(),down.n,nullptr,quantize(jobs_h.f(),jobs,d.expert_width,true)}},g,jobs,rank,1);
+        launch(mk::row_kernel<true>,dim3(rows),256,part.f(),weights.f(),l.f("ffn_routed_norm.weight"),low.f(),codes.as<int8_t>(),scales.f(),d.latent,N,d.rms_eps);
+        const Out first{&wide,a.f(),wide.n,low.f(),own()},second{&both,h.f(),both.n,shared,sc};
+        if(sc.a) linear(rows,{first,second}); // one launch
+        else {linear(rows,{first}); linear(rows,{second});}
+        act_down(l.at("ffn_down_shexp.weight"),to,rows);
     }
-    void feed_forward(const Layer &l,const float *shared,const float *x,float *to,uint32_t rows) const {
-        if(l.l.ffn==MNB_FFN_ROUTED) routed(l,shared,x,to,rows);
-        else square(l.at("ffn_up.weight"),l.at("ffn_down.weight"),shared,to,rows);
+    // Returns the second part of the result, if there is one.
+    const float *feed_forward(const Layer &l,const float *shared,Codes sc,const float *x,Codes xc,float *to,uint32_t rows,bool ready=false) const {
+        if(l.l.ffn==MNB_FFN_ROUTED) {routed(l,shared,sc,x,xc,to,rows,ready); return a.f();}
+        const auto &up=l.at("ffn_up.weight");
+        linear(rows,{{&up,h.f(),up.n,shared,sc}});
+        act_down(l.at("ffn_down.weight"),to,rows);
+        return nullptr;
     }
 
     void put(const float *from,void *to,uint64_t n) const { // host floats to the device
@@ -337,14 +379,19 @@ struct mnb_segment {
         put(in,X.p,n);
         for(const auto &l: L) {
             const bool routes=l.l.ffn==MNB_FFN_ROUTED;
-            read(l,"hc_attn_read.weight","attn_norm.weight",a.f(),rows);
-            if(routes) read(l,"hc_moe_read.weight","ffn_pre_exp_norm.weight",q.f(),rows);
-            mixer(l,a.f(),y.f(),end,rows);
-            write(l,"hc_attn_mix.weight","hc_attn_write.weight",y.f(),rows);
+            const Codes ac{a_codes.as<int8_t>(),a_scales.f()},qc{q_codes.as<int8_t>(),q_scales.f()},fc{f_codes.as<int8_t>(),f_scales.f()};
+            read(l,"hc_attn_read.weight","attn_norm.weight",a,a_codes,a_scales,rows);
+            Out also{};
+            if(routes) {
+                read(l,"hc_moe_read.weight","ffn_pre_exp_norm.weight",q,q_codes,q_scales,rows);
+                also=latent_down(l,q.f(),qc);
+            }
+            mixer(l,a.f(),ac,y.f(),end,rows,routes?&also:nullptr);
+            write(l,"hc_attn_mix.weight","hc_attn_write.weight",y.f(),nullptr,rows);
             if(l.l.ffn==MNB_FFN_NONE) continue;
-            read(l,"hc_ffn_read.weight","ffn_norm.weight",f.f(),rows);
-            feed_forward(l,f.f(),q.f(),y.f(),rows);
-            write(l,"hc_ffn_mix.weight","hc_ffn_write.weight",y.f(),rows);
+            read(l,"hc_ffn_read.weight","ffn_norm.weight",f,f_codes,f_scales,rows);
+            const float *more=feed_forward(l,f.f(),fc,q.f(),qc,y.f(),rows,routes);
+            write(l,"hc_ffn_mix.weight","hc_ffn_write.weight",y.f(),more,rows);
         }
         get(X.p,out,n);
     }
@@ -502,6 +549,13 @@ int mnb_device_query(int index,mnb_device_info *info) {
         *info=i;
     });
 }
+int mnb_device_location(int index,char *out,size_t size) {
+    return guard(nullptr,[&]{
+        need(out && size>=16 && index>=0 && size_t(index)<cards().size(),"invalid device query");
+        hip(hipDeviceGetPCIBusId(out,int(size),cards()[size_t(index)].first),"cannot query the device");
+        for(char *c=out;*c;c++) if(*c>='A' && *c<='F') *c=char(*c-'A'+'a');
+    });
+}
 int mnb_open(const mnb_open_options *o,mnb_device **device) {
     return guard(nullptr,[&]{
         need(o && device && o->struct_size>=sizeof(*o) && o->index>=0 && size_t(o->index)<cards().size(),"invalid open options");
@@ -533,13 +587,16 @@ int mnb_segment_create(mnb_device *dev,const mnb_segment_desc *desc,mnb_segment 
         mnb::check_desc(desc);
         const auto &d=*desc;
         need(d.streams<=mk::MAX_STREAMS,"too many residual streams");
+        need(d.width<=mk::MAX_ROW,"residual rows are too wide");
         bool recurrent=false;
         for(uint32_t i=0;i<d.n_layers;i++) {
             recurrent|=d.layers[i].mixer==MNB_MIXER_RECURRENT;
-            if(d.layers[i].ffn==MNB_FFN_ROUTED)
+            if(d.layers[i].ffn==MNB_FFN_ROUTED) {
                 need(d.experts<=mk::MAX_EXPERTS && uint64_t(d.experts_used)*d.max_rows<=mk::MAX_JOBS,"too many experts or rows");
+                need(d.latent%32==0 && d.latent<=mk::MAX_ROW,"unsupported latent width");
+            }
         }
-        if(recurrent) need(d.rnn_key<=mk::MAX_KEY,"recurrent keys are too wide");
+        if(recurrent) need(mk::state_fits(d.rnn_key),"this width of recurrent keys is not supported");
         auto s=std::make_unique<mnb_segment>();
         s->dev=dev;
         s->d=d;
@@ -697,7 +754,7 @@ int mnb_segment_check(mnb_segment *s,const mnb_check_args *a) {
                         hip(hipMemcpy(s->codes.p,c.data(),c.size(),hipMemcpyHostToDevice),"cannot write to the device");
                         hip(hipMemcpy(s->scales.p,v.data(),v.size()*4,hipMemcpyHostToDevice),"cannot write to the device");
                     } else s->quantize(in.f(),rows,w.k);
-                    s->product(w,out.f(),w.n,groups.as<mk::Groups>(),(R+15)/16,nullptr,1);
+                    s->product({{&w,out.f(),w.n,nullptr,s->own()}},groups.as<mk::Groups>(),(R+15)/16,nullptr,1);
                     s->dev->wait();
                 } catch(...) {std::swap(s->codes,big); std::swap(s->scales,scale); throw;}
                 std::swap(s->codes,big); std::swap(s->scales,scale);
@@ -707,7 +764,7 @@ int mnb_segment_check(mnb_segment *s,const mnb_check_args *a) {
             sizes(E,E);
             need(rows<=d.capacity-end,"invalid position");
             s->put(a->in,s->a.p,R*E);
-            s->mixer(l,s->a.f(),s->y.f(),end,rows);
+            s->mixer(l,s->a.f(),{},s->y.f(),end,rows);
             rows_out(s->y,E);
         } else if(a->op==MNB_CHECK_ROUTER) {
             const uint64_t N=d.experts_used;
@@ -728,7 +785,7 @@ int mnb_segment_check(mnb_segment *s,const mnb_check_args *a) {
             const bool routes=l.l.ffn==MNB_FFN_ROUTED;
             sizes(routes?2*E:E,E);
             if(routes) split({{&s->f,E},{&s->q,E}}); else split({{&s->f,E}});
-            s->feed_forward(l,s->f.f(),s->q.f(),s->y.f(),rows);
+            if(const float *more=s->feed_forward(l,s->f.f(),{},s->q.f(),{},s->y.f(),rows)) s->launch(mk::add_kernel,s->blocks(R*E),256,s->y.f(),more,R*E);
             rows_out(s->y,E);
         } else if(a->op==MNB_CHECK_CODES) {
             const uint64_t K=a->index;
@@ -752,7 +809,7 @@ int mnb_segment_check(mnb_segment *s,const mnb_check_args *a) {
             Memory b(R*n*4);
             s->put(a->in,b.p,R*n);
             if(activation) s->act(b.f(),b.f(),R*n);
-            else if(name=="ssm_norm.weight") s->launch(mk::head_norm_kernel,s->blocks(R*d.rnn_heads),256,b.f(),l.f(name),rows,d.rnn_heads,d.rnn_value,d.rms_eps);
+            else if(name=="ssm_norm.weight") s->launch(mk::head_norm_kernel,s->blocks(R*d.rnn_heads),256,b.f(),l.f(name),s->codes.as<int8_t>(),s->scales.f(),rows,d.rnn_heads,d.rnn_value,d.rms_eps);
             else {
                 need(name.size()>11 && name.compare(name.size()-11,11,"norm.weight")==0,"unknown norm");
                 const bool index=name.compare(0,8,"indexer.")==0;
@@ -769,7 +826,7 @@ int mnb_segment_check(mnb_segment *s,const mnb_check_args *a) {
             need(name=="hc_attn_mix.weight" || name=="hc_ffn_mix.weight","unknown write");
             sizes(E*S+E,E*S);
             split({{&s->X,E*S},{&s->y,E}});
-            s->write(l,name.c_str(),name=="hc_attn_mix.weight"?"hc_attn_write.weight":"hc_ffn_write.weight",s->y.f(),rows);
+            s->write(l,name.c_str(),name=="hc_attn_mix.weight"?"hc_attn_write.weight":"hc_ffn_write.weight",s->y.f(),nullptr,rows);
             rows_out(s->X,E*S);
         } else if(a->op==MNB_CHECK_CACHE) {
             need(l.l.mixer==MNB_MIXER_ATTENTION,"wrong kind of block");
