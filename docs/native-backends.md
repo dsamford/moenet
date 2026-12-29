@@ -6,6 +6,13 @@ worker stays, unchanged, as the fallback for every other card.
 Interface: [`runtime/backend/moenet_backend.h`](../runtime/backend/moenet_backend.h), version 1. It is frozen and only
 grows. It contains the exact arithmetic, so it is also the specification for a new backend.
 
+Three things changed after the freeze on 2026-12-29. They are part of version 1, because nothing had shipped with it:
+- Input scales below 2^-126 count as zero. Before, their reciprocal could overflow and the codes were undefined.
+- Repeated rollbacks share one window, and a target outside it is refused. Before, only the distance of a single rollback
+  was limited, so a second one could have reached a state that was already overwritten. The text now also says that part
+  of a batch can be rolled back, so a row's result may not depend on its batch.
+- The step checks `MNB_CHECK_CODES` to `MNB_CHECK_UPDATE` were added.
+
 ## Parts
 
 | Part | Contents |
@@ -25,10 +32,10 @@ JavaScript side, the network protocol and an unmodified peer do not change.
 |---|---|
 | `MNB_BACKEND` | `hip`, `cuda`, `sycl`, `cpu` or `vulkan`. Default: the first native backend that supports the card, else Vulkan |
 | `MNB_PATH` | `baseline` or another path name. An unusable path is an error, never a silent change |
-| `MNB_DEVICE` | Device index inside the backend, when it differs from the `Vulkan<N>` number |
+| `MNB_DEVICE` | Native device index for each Vulkan number, for example `1,0`. Required when the backend sees more than one card |
 
-Vulkan and native device numbers can differ. Before the native worker replaces the installed one, the mapping must be
-shown to be right on a machine with several cards, or `MNB_DEVICE` must be required there. The fallback starts the
+Vulkan and native device numbers can differ, and the JavaScript side starts every worker with the same environment, so
+`MNB_DEVICE` lists all cards. The mapping must be checked on each machine before live use. The fallback starts the
 untouched Vulkan worker before anything is read from the pipe. The CPU backend is never chosen automatically.
 
 ## Paths
@@ -53,7 +60,8 @@ the baseline with `MNB_PATH`. Tuning for a card waits until somebody can test on
 Attention keys, values and index keys are stored by position, so moving the end back is enough. A recurrent layer keeps
 a snapshot of its state after each of the last `max_rollback + 1` rows, about 1 MB each, and rollback selects one.
 Nothing is recomputed, so rollback is bit-identical by construction. With 7 positions this costs about 8 MB per
-recurrent layer.
+recurrent layer. Repeated rollbacks share one window: a target more than `max_rollback` below the largest end since the
+last reset is refused. Part of a batch can be rolled back, so a row's result may not depend on the size of its batch.
 
 ## Small cards and testers
 
@@ -61,7 +69,9 @@ recurrent layer.
 plus its state (estimate from the file sizes), so it fits a card with 3 GB free. `moenet-native-check` builds a small
 model from generated codes and scales, compares every operation and whole blocks with the CPU reference, tests rollback
 and prints the card, the path, the result and a short speed figure. It prints no serial numbers, addresses, host names
-or paths.
+or file paths. Without `--path` it runs every kernel path that the device offers, except the "fp4" paths, whose
+arithmetic is different: those must be named. Before each compared weight product another input goes through the same
+operation, so a kernel that writes nothing cannot pass on old buffer contents.
 
 On a shared card: do not start above 62 C, and pause at 77 C.
 
@@ -83,6 +93,24 @@ the CPU reference, per row.
 The second quantization inside FFN can turn a tiny difference into a different code, hence 1e-3 there. If a limit
 fails, it is reported as failed. It is not widened to fit.
 
+**Correction, 2026-12-29: the 1e-3 limits for MIXER, FFN and whole blocks are too strict for correct code.** A copy of
+the CPU reference that computes in binary32 instead of binary64 failed them (up to 4.1e-3), and so did the first CUDA and
+SYCL kernels, whose single products agree to about 1e-7. The suspected cause: a last-bit difference flips an 8-bit input
+code, and one flip costs nearly 1e-3 of a row. Proposed new rule, **not in force until the points below are shown**:
+
+- Every step between the products is checked on its own from identical inputs (`MNB_CHECK_CODES` to `MNB_CHECK_UPDATE`)
+  at 1e-5, input codes bit for bit. A composite result counts only if all its steps and products pass.
+- Composite limit = the larger of 1e-3 and 3 times the reference's own spread when each input value is moved by one
+  binary32 step (3 fixed seeds), but never above 1e-2. The factor 3 was chosen after seeing the results above. The cap
+  was added after a mistake in the self-test had made one of these limits so wide that the check could not fail.
+- To be shown first: that flipped codes are the cause, by feeding identical inputs to each product, and that about ten
+  planted errors are all found under the new rule.
+
+The second point is half shown: on 2026-12-29 the self-test, with these wider limits, found all 18 errors planted one
+at a time in copies of the CPU reference. That tests the self-test, not any device kernel.
+
+Until then, results between the two limits are recorded as "failed the original limit".
+
 ## Support table
 
 States: **tested** on that card, **path tested** (the same path ran correctly on another card), **compiled only**,
@@ -90,14 +118,14 @@ States: **tested** on that card, **path tested** (the same path ran correctly on
 
 | Target | Matrix unit for int8 | int8 dot product | Vendor support | Planned paths | State |
 |---|---|---|---|---|---|
-| CPU | - | - | - | reference | not built |
-| RDNA4 gfx1200, gfx1201 | WMMA | yes (`sudot4`) | ROCm | matrix, dot, baseline | not built |
-| RDNA3 gfx1100-1103, 1150-1153 | WMMA, gfx11 operand form | yes (`sudot4`) | ROCm, most | dot, baseline | not built |
-| RDNA2 gfx1030-1036 | none | yes (`sdot4`) | ROCm: gfx1030 only | dot, baseline | not built |
-| RDNA1 gfx1011, gfx1012 | none | yes (`sdot4`) | not listed | dot, baseline | not built |
-| RDNA1 gfx1010, gfx1013 | none | **none** | not listed | baseline | not built |
-| Vega 20 gfx906 | none | yes (`sdot4`) | not listed | dot, baseline | not built |
-| CDNA gfx908, 90a, 942, 950 | MFMA | yes (`sdot4`) | ROCm | dot, baseline | not built |
+| CPU | - | - | - | reference | built, self-test passes; not yet validated against llama.cpp |
+| RDNA4 gfx1200, gfx1201 | WMMA | yes (`sudot4`) | ROCm | matrix, dot, baseline | compiled only |
+| RDNA3 gfx1100-1103, 1150, 1151 | WMMA, gfx11 operand form | yes (`sudot4`) | ROCm, most | dot, baseline | compiled only |
+| RDNA2 gfx1030-1032, 1034 | none | yes (`sdot4`) | ROCm: gfx1030 only | dot, baseline | compiled only |
+| RDNA1 gfx1011, gfx1012 | none | yes (`sdot4`) | not listed | dot, baseline | compiled only |
+| RDNA1 gfx1010 | none | **none** | not listed | baseline | compiled only |
+| Vega 20 gfx906 | none | yes (`sdot4`) | not listed | dot, baseline | compiled only |
+| CDNA gfx908, 90a, 942, 950 | MFMA | yes (`sdot4`) | ROCm | dot, baseline | compiled only |
 | CUDA Ampere sm_80, sm_86 | tensor cores, int8 | see below | CUDA | matrix, baseline | not built |
 | CUDA Ada sm_89 | tensor cores, int8 | see below | CUDA | matrix, baseline | not built |
 | CUDA Hopper sm_90 | tensor cores, int8 | see below | CUDA | matrix, baseline | not built |
@@ -116,7 +144,8 @@ Where this comes from:
 - Ampere: NVIDIA's table for compute capability 8.6 (RTX 3090) has INT8, INT4, BF16, FP16 and TF32 tensor core inputs
   and no FP8, FP6 or FP4. sm_80 and sm_86 also differ in shared memory (163 KB against 99 KB per block), so tile and
   buffer sizes come from the device query.
-- Intel: the matrix extension lists int8 for dg2 and bmg (N 16, K 32, M up to 8). Devices without XMX are not in its
+- Intel: the matrix extension lists int8 with K 32 and M up to 8, and N 8 for dg2 and arl_h but N 16 for bmg, lnl, ptl
+  and pvc. Devices without XMX are not in its
   tables and using it there throws, so Xe-LP must never reach that code. Kernels ask `matrix_combinations` first.
 - Dot products on CUDA and Intel cards were not looked up. Their authors fill in those cells from vendor documents.
 
