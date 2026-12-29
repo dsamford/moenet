@@ -7,7 +7,8 @@ import {constants as fs} from 'node:fs';
 import {link,lstat,mkdir,open,statfs,unlink} from 'node:fs/promises';
 import {join,parse,relative,resolve,sep} from 'node:path';
 import {isDeepStrictEqual} from 'node:util';
-import {gpuGroups,gpuModel,windowsRange} from './gpu-model.mjs';
+import {extractGpuTail} from './split.mjs';
+import {gpuGroups,gpuModel,gpuTail,windowsRange} from './gpu-model.mjs';
 import {validateLayout,digest as fileDigest} from './layout.mjs';
 import {limit,send} from './peer.mjs';
 
@@ -32,13 +33,15 @@ export function checkLayout(manifest,license,profile) {
 
 // The full-cache sync has a distinct preamble. Both sites must agree before
 // exchanging offsets, since each prefix request is positional on the stream.
-function transferTag({profile,linuxCount,fullCache=false}={}) {
+function transferTag({profile,linuxCount,fullCache=false,tailSync=false}={}) {
+  if(typeof tailSync!=='boolean'||(tailSync&&(profile!=='mxfp4'||fullCache)))
+    throw Error('Tail sync requires a separate MXFP4 session');
   if(typeof fullCache!=='boolean'||(fullCache&&(profile!=='mxfp4'||linuxCount!==2)))
     throw Error('Full cache sync requires MXFP4 and two Linux GPUs');
-  return fullCache?'MGL2':'MGL1';
+  return tailSync?'MGL3':fullCache?'MGL2':'MGL1';
 }
 
-function decodeManifest(raw,license,verify,{profile,linuxCount=1,fullCache=false}={}) {
+function decodeManifest(raw,license,verify,{profile,linuxCount=1,fullCache=false,tailSync=false}={}) {
   if(!raw||!license) throw Error('Missing mandatory V4 manifest or Mistral license');
   const m=JSON.parse(new TextDecoder('utf-8',{fatal:true}).decode(raw));
   verify(m,license,profile);
@@ -52,7 +55,7 @@ function decodeManifest(raw,license,verify,{profile,linuxCount=1,fullCache=false
        return bank?.file!=='segment-'+i+'.gguf'||!Number.isSafeInteger(bank.bytes)||bank.bytes<1||
          bank.bytes>gpuModel(profile).files[i+1][0]||!/^[a-f0-9]{64}$/.test(bank.sha256);
      })) throw Error('Invalid layer transfer manifest');
-  return {manifest:m,banks:parts.map(i=>({...m.banks[i],existingOnly:fullCache&&i!==0}))};
+  return {manifest:m,banks:tailSync?[gpuTail]:parts.map(i=>({...m.banks[i],existingOnly:fullCache&&i!==0}))};
 }
 
 // Use private, operator-controlled directories. Reject symlinks/junctions in
@@ -146,7 +149,8 @@ export async function cacheReceipt(files) {
   return {verify,async recheck(){for(const file of files) await verify(...file);}};
 }
 
-export async function prepareCache(config,head,flexible=false) {
+export async function prepareCache(config,head,flexible=false,tail=false) {
+  if(tail&&config.profile!=='mxfp4') throw Error('Tail cache requires MXFP4');
   const start=performance.now(),root=await directory(config.dir,false);
   const raw=await small(join(root,manifestName));
   const license=await small(join(root,licenseName));
@@ -162,6 +166,7 @@ export async function prepareCache(config,head,flexible=false) {
   const files=local.map(b=>[join(root,b.file),b.bytes,b.sha256]);
   if(windows) files.push([join(root,manifest.spine),manifest.spineBytes,manifest.spineSha256],
     [config.head,head.bytes,head.sha256]);
+  if(tail&&!windows) files.push([join(root,gpuTail.file),gpuTail.bytes,gpuTail.sha256]);
   const receipt=await cacheReceipt(files);
   return {...receipt,fullCache,reusedBytes:(fullCache?local:banks).reduce((n,b)=>n+b.bytes,0),verifyMs:performance.now()-start};
 }
@@ -302,6 +307,27 @@ async function transfer(io,root,manifest,banks,bankFn,onProgress) {
   return {manifest,transferredBytes,reusedBytes};
 }
 
+// Only a separate, authenticated sync may create this file. Pin the exact
+// bytes on both sides and publish without replacing a pre-existing path.
+export async function prepareGpuTail(dir) {
+  const root=await directory(dir,false);
+  const dest=join(root,gpuTail.file);
+  if(!await inspect(dest)) {
+    const spine=join(root,'spine.gguf');
+    const receipt=await cacheReceipt([[spine,...gpuModel('mxfp4').files[0]]]);
+    const temp=dest+'.'+randomBytes(16).toString('hex')+'.partial';
+    const handle=await open(temp,'wx',0o600);
+    try {
+      try {await extractGpuTail(spine,handle);}
+      finally {await handle.close();}
+      await receipt.recheck();
+      await cacheReceipt([[temp,gpuTail.bytes,gpuTail.sha256]]);
+      await link(temp,dest);
+    } finally {await unlink(temp);}
+  }
+  return cacheReceipt([[dest,gpuTail.bytes,gpuTail.sha256]]);
+}
+
 export async function sendLayers(socket,read,dir,verify=checkLayout,onProgress,options) {
   const tag=transferTag(options);
   const io=channel(socket,read);
@@ -309,6 +335,7 @@ export async function sendLayers(socket,read,dir,verify=checkLayout,onProgress,o
   const raw=await small(join(root,manifestName));
   const license=await small(join(root,licenseName));
   const {manifest,banks}=decodeManifest(raw,license,verify,options);
+  if(options?.tailSync) await prepareGpuTail(root);
   const header=Buffer.alloc(12);
   header.write(tag);
   header.writeUInt32LE(raw.length,4);
@@ -331,6 +358,7 @@ export async function receiveLayers(socket,read,dir,verify=checkLayout,onProgres
   const root=await directory(dir,true);
   const manifestPath=join(root,manifestName),licensePath=join(root,licenseName);
   const previous=await small(manifestPath);
+  if(options?.tailSync&&!previous) throw Error('Sync the base model before the GPU tail');
   if(previous&&!isDeepStrictEqual(JSON.parse(previous),manifest))
     throw Error('Existing V4 manifest differs from coordinator');
   const notice=await small(licensePath);

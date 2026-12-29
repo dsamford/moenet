@@ -1,6 +1,6 @@
 """Package portable GPU trial runtimes from a Git snapshot and pinned binary inputs.
 
-Run python tools/package-binaries.py v0.1.0-alpha.10 after package-release.mjs.
+Run python tools/package-binaries.py v0.1.0-alpha.11 after package-release.mjs.
 For a local smoke test, add --preview to package the current staged Git tree.
 Requires Python 3.13 and Windows tar.exe with Zstandard support.
 """
@@ -29,8 +29,8 @@ PINNED = {
     DEPS / f"{NODE}-linux-x64.tar.xz": "d60acfe00a2932254bb0ad20e01b0d74397a0875595de719654b214f4b03f307",
     DEPS / OPENSSL: "1359ca71bb15cabd8104a0421eaf88af72e3fbaec56c8789fcb28678908e9a12",
     CACHE / "llama/ggml-vulkan.dll": "ddc60c5606c6018e32703955d93fe917952d634b434ca2e53d364125042e34a3",
-    CACHE / "linux-bundle-adaptive/moenet-segment": "42343f62ff960a83a7f39edb0dcf3118fa0fef1b270ff5b0b9d943447c6001a1",
-    CACHE / "linux-bundle-adaptive/moenet-vulkan-info": "2fa3f50b96a4db97c5fb16634c498da0467bbbd305ce32f52d888c1c4839ceb7",
+    CACHE / "linux-bundle-return/moenet-segment": "8090fdce95293bbebde5cd1fd1c0a787a85759e4978d4ca0ef89bc1462a697af",
+    CACHE / "linux-bundle-return/moenet-vulkan-info": "2fa3f50b96a4db97c5fb16634c498da0467bbbd305ce32f52d888c1c4839ceb7",
     LLAMA / "LICENSE": "94f29bbed6a22c35b992c5c6ebf0e7c92f13b836b90f36f461c9cf2f0f1d010d",
     LLAMA / "licenses/LICENSE-jsonhpp": "c0d068392ea65358b798b8c165103560f06e9e3b38c4ab4e2d8810a7b931af86",
     LLAMA / "licenses/LICENSE-shaderc": "41441f1c0fbb0da00f21c706a4a7ef1bc1e83327161520d59f7ae75eaef3b256",
@@ -47,8 +47,10 @@ REQUIRED = {
     "tools/paired-long.json", "tools/residential.json", "results/native-stage-16384.json",
     "tools/gpu-benchmark.mjs", "tools/gpu-quality.mjs",
     "tools/gpu-plan.mjs", "tools/gpu-sites.mjs", "tools/gpu-setup.mjs",
+    "docs/gpu-return-comparison.md", "runtime/wan/wan-history.mjs", "tools/gpu-return-comparison.mjs",
+    "docs/gpu-depth-experiments.md", "docs/gpu-telemetry.md",
     "tools/gpu-cli.mjs", "tools/gpu-registration.mjs", "runtime/wan/gpu-transfer.mjs",
-    "runtime/wan/wan-depth.mjs", "runtime/wan/gpu-site.mjs", "runtime/wan/gpu-bin.mjs", "runtime/wan/gpu-env.mjs",
+    "runtime/wan/wan-depth.mjs", "runtime/wan/wan-marginal.mjs", "runtime/wan/gpu-experiment.mjs", "runtime/wan/gpu-site.mjs", "runtime/wan/gpu-bin.mjs", "runtime/wan/gpu-env.mjs",
     "runtime/wan/lanes.mjs", "runtime/wan/gpu-memory.mjs", "runtime/wan/gpu-model.mjs", "runtime/wan/split.mjs",
     "examples/gpu-windows.json", "examples/gpu-linux.json",
     "examples/gpu-windows-2gpu.json", "examples/gpu-linux-2gpu.json",
@@ -90,14 +92,14 @@ def snapshot(oid):
 # them, even when the previous worker already supports shader diagnostics.
 def check_native(name, data):
     required = {
-        "moenet-decode.exe": (b"MOENET_WARMUP", b"MOENET_PIPELINE", b"warmup", b"MOENET_GPU_ROWS", b"MOENET_GPU_DRAFTS"),
-        "moenet-segment.exe": (b"MOENET_GPU_ROWS", b"MOENET_GPU_DRAFTS",),
-        "llama.dll": (b"moenet_submit", b"moenet_collect", b"moenet_phase", b"moenet_seed_prefix_rows"),
-        "moenet-segment": (b"MOENET_GPU_SHADERS", b"MOENET_GPU_ROWS", b"MOENET_GPU_DRAFTS"),
+        "moenet-decode.exe": (b"MOENET_RETURN_HEAD", b"invalid replay batch", b"MOENET_WARMUP", b"MOENET_PIPELINE", b"warmup", b"MOENET_GPU_ROWS", b"MOENET_GPU_DRAFTS"),
+        "moenet-segment.exe": (b"MOENET_TAIL_GGUF", b"MOENET_GPU_ROWS", b"MOENET_GPU_DRAFTS",),
+        "llama.dll": (b"moenet_returns_head", b"moenet_submit", b"moenet_collect", b"moenet_phase", b"moenet_seed_prefix_rows"),
+        "moenet-segment": (b"MOENET_TAIL_GGUF", b"MOENET_GPU_SHADERS", b"MOENET_GPU_ROWS", b"MOENET_GPU_DRAFTS"),
     }
     for marker in required.get(name, ()):
         if marker not in data:
-            raise SystemExit(f"Rebuild {name} for 16-row GPU batches (missing {marker.decode()})")
+            raise SystemExit(f"Rebuild {name} for the current GPU protocol (missing {marker.decode()})")
 
 
 def windows(files):
@@ -120,7 +122,7 @@ def windows(files):
 
 def linux(files):
     for name in ("moenet-segment", "moenet-vulkan-info"):
-        files["bin/" + name] = (CACHE / "linux-bundle-adaptive" / name).read_bytes()
+        files["bin/" + name] = (CACHE / "linux-bundle-return" / name).read_bytes()
     check_native("moenet-segment", files["bin/moenet-segment"])
     # Stream past npm, headers and all other entries. Never extract a tarball onto disk.
     wanted = {f"{NODE}-linux-x64/bin/node": "bin/node", f"{NODE}-linux-x64/LICENSE": "notices/LICENSE-node"}
@@ -182,7 +184,7 @@ def package(folder, root, files, platform):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("tag", nargs="?", help="Release tag, e.g. v0.1.0-alpha.10")
+    parser.add_argument("tag", nargs="?", help="Release tag, e.g. v0.1.0-alpha.11")
     parser.add_argument("--preview", action="store_true", help="Use the staged tree and a fresh cache directory")
     args = parser.parse_args()
     tag = args.tag

@@ -1,15 +1,15 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {createHash} from 'node:crypto';
-import {mkdtemp,readFile,rmdir,unlink,writeFile} from 'node:fs/promises';
+import {mkdtemp,readFile,rmdir,truncate,unlink,writeFile} from 'node:fs/promises';
 import {tmpdir} from 'node:os';
 import {join} from 'node:path';
 import {PassThrough} from 'node:stream';
 import {gpuHello,verifyGpuHello,validateGroups} from '../runtime/wan/chain-protocol.mjs';
-import {gpuModel} from '../runtime/wan/gpu-model.mjs';
+import {gpuModel,gpuTail} from '../runtime/wan/gpu-model.mjs';
 import {connectGpuSite,startGpuListener} from '../runtime/wan/gpu-site.mjs';
 import {segmentReady} from '../runtime/wan/native-profile.mjs';
-import {header,profiles,routed,segmentRowBytes} from '../runtime/wan/network.mjs';
+import {header,headRowBytes,profiles,routed,segmentRowBytes} from '../runtime/wan/network.mjs';
 import {send} from '../runtime/wan/peer.mjs';
 import {reader,workerArguments} from '../runtime/wan/transport.mjs';
 import {siteConfig} from '../tools/gpu-plan.mjs';
@@ -27,12 +27,17 @@ const manifest={modelSha256:model.sha256,modelBytes:model.bytes,version:4,chain:
   banks:[0,1,2,3].map(i=>({file:'segment-'+i+'.gguf',blocks:routed.slice(i*7,i*7+7),
     bytes:1,sha256:sha(String(i)),tensors:i===1?225:240}))};
 
-async function artifacts(t) {
+async function artifacts(t,withTail=false) {
   const dir=await mkdtemp(join(tmpdir(),'moenet-slices-')),files=[];
   t.after(async()=>{for(const file of files) await unlink(file);await rmdir(dir);});
   for(const [i,bank] of manifest.banks.entries()) {
     const file=join(dir,bank.file);
     await writeFile(file,String(i));files.push(file);
+  }
+  if(withTail) {
+    const tail=join(dir,gpuTail.file);
+    await writeFile(tail,'');files.push(tail);
+    await truncate(tail,gpuTail.bytes);
   }
   return dir;
 }
@@ -111,6 +116,120 @@ function launchSession(lin,ack) {
   return {read:async n=>n===hello.length?hello:null,
     socket:{write:(b,done)=>{assert.deepEqual(b,hello);ack();done();},destroy(){}}};
 }
+
+const returnSite=(config,returnHead=true)=>siteConfig({...config,profile,layerCounts:[9,9,10]},
+  16384,4096,{rows:16,depth:12,returnHead});
+
+test('both supervisors and the final native worker must agree on head return',()=>{
+  const head=returnSite(windows).owners,full=returnSite(windows,false).owners;
+  verifyGpuHello(gpuHello(manifest,head),manifest,returnSite(linux).owners);
+  for(const [left,right] of [[head,full],[full,head]]) {
+    assert.throws(()=>verifyGpuHello(gpuHello(manifest,left),manifest,right),/mismatch/);
+    assert.throws(()=>validateGroups(left.with(2,right[2]),profile),/worker group/);
+  }
+  assert.throws(()=>validateGroups(head,'iq2'),/return mode/);
+  const ack=Buffer.alloc(24);
+  ack.write('RDG3');ack.writeUInt32LE(10,4);ack.writeUInt32LE(32768,8);
+  ack[13]=16;ack[14]=7;ack.writeBigUInt64LE(1024n,16);
+  assert.throws(()=>segmentReady(ack,head[2]),/arithmetic/);
+  ack[12]=2;
+  assert.equal(segmentReady(ack,head[2]).cacheBytes,1024);
+  assert.throws(()=>segmentReady(ack,full[2]),/arithmetic/);
+});
+
+test('head route requires a verified tail and refuses a full-return hello before loading',async t=>{
+  const dir=await artifacts(t,true),lin=returnSite(linux);
+  const start=()=>startGpuListener(manifest,lin,dir,()=>assert.fail('unexpected launch'),
+    launchSession(returnSite(linux,false),()=>assert.fail('unexpected acknowledgement')));
+  lin.verifyShard=async part=>part!=='tail';
+  await assert.rejects(start(),/Wrong MXFP4 output stage/);
+  lin.verifyShard=async part=>part==='tail'?'unchecked':true;
+  await assert.rejects(start(),/Wrong MXFP4 output stage/);
+  lin.verifyShard=async()=>true;
+  await assert.rejects((await start()).done,/mismatch/);
+  await truncate(join(dir,gpuTail.file),1);
+  await assert.rejects(start(),/Wrong MXFP4 output stage/);
+});
+
+test('the Linux supervisor refuses to forward full residuals on a head route',async t=>{
+  const dir=await artifacts(t,true),lin=returnSite(linux);
+  lin.verifyShard=async()=>true;
+  const raw=Buffer.alloc(16);
+  raw.write('MSG1');raw.writeUInt32LE(1,4);
+  raw.writeUInt32LE(lin.workers[0].blocks[0],8);raw.writeUInt32LE(1,12);
+  const messages=[gpuHello(manifest,lin.owners),raw,Buffer.alloc(segmentRowBytes)];
+  let sent=0;
+  const stream={read:async()=>messages.shift()??null,socket:{write(_b,done){sent++;done();},destroy(){}}};
+  const fullOnly=()=>({ready(){},close(){},async compute(frame){return frame;}});
+  const listener=await startGpuListener(manifest,lin,dir,fullOnly,stream);
+  await assert.rejects(listener.done,/Wrong GPU return length/);
+  assert.equal(sent,1); // handshake only
+});
+
+test('only the last Linux GPU returns head rows, including pipelined prefill and rollback',async t=>{
+  const dir=await artifacts(t,true),win=returnSite(windows),lin=returnSite(linux);
+  const verified=[],launched=[],up=new PassThrough(),down=new PassThrough();
+  lin.verifyShard=async(part,path,bank)=>{
+    verified.push(part);
+    if(part!=='tail') return sha(await readFile(path))===bank.sha256;
+    assert.equal(path,join(dir,gpuTail.file));
+    assert.deepEqual(bank,gpuTail);
+    return true;
+  };
+  const open=(owner,file,threads,options)=>{
+    launched.push(owner.index);
+    const final=owner.index===2;
+    assert.equal(options.tailPath,final?join(dir,gpuTail.file):undefined);
+    return {ready(){},close(){},async compute(frame,size){
+      const rows=frame.readUInt32LE(12)&65535;
+      assert.equal(frame.length,16+rows*36864);
+      assert.equal(frame.readUInt32LE(8),owner.blocks[0]);
+      assert.equal(size,16+rows*(final?12288:36864));
+      frame.writeFloatLE(frame.readFloatLE(16)+owner.blocks.length,16);
+      return frame.subarray(0,size);
+    }};
+  };
+  const coordinator=channel(down,up),read=coordinator.read;
+  let wrongWidth=false;
+  coordinator.read=async(...args)=>{
+    const received=await read(...args);
+    return wrongWidth?Buffer.concat([received,Buffer.alloc(segmentRowBytes-headRowBytes)]):received;
+  };
+  const listener=await startGpuListener(manifest,lin,dir,open,channel(up,down));
+  t.after(()=>listener.close());
+  const route=await connectGpuSite(manifest,win,dir,open,coordinator,12);
+  t.after(()=>route.close());
+  assert.equal(route.returnHead,true);
+  assert.deepEqual(launched.sort(),[0,1,2]);
+  assert.deepEqual(verified,[1,2,3,'tail']);
+  let seq=0;
+  const exchange=async(pos,rows)=>{
+    const frame=Buffer.alloc(16+rows*segmentRowBytes);
+    frame.write('MSG1');frame.writeUInt32LE(++seq,4);frame.writeUInt32LE(routed[0],8);
+    frame.writeUInt32LE(pos*65536+rows,12);
+    const reply=await route.compute(frame);
+    assert.equal(reply.length,16+rows*headRowBytes);
+    assert.deepEqual(reply.subarray(0,16),frame.subarray(0,16));
+    assert.equal(reply.readFloatLE(16),28);
+  };
+  route.begin(profiles.loopback);
+  await exchange(0,16);
+  await exchange(16384,8);
+  const ledger=route.begin(profiles.loopback);
+  await Promise.all(Array.from({length:12},(_,i)=>exchange(i*16,16)));
+  await exchange(192,8);
+  await exchange(194,4);
+  const result=ledger.finish({promptTokens:192,generatedTokens:7,
+    steps:[{draft:7,committed:2,replay:0},{draft:3,committed:4,replay:0}]});
+  assert.equal(result.expertCalls,14*28);
+  assert.equal(result.upBytes,14*16+204*36864);
+  assert.equal(result.downBytes,14*16+204*12288);
+  // The coordinator must also reject an oversized response on receipt.
+  wrongWidth=true;
+  route.begin(profiles.loopback);
+  await assert.rejects(exchange(0,1),/Wrong expert reply/);
+  await listener.done;
+});
 
 test('both workers load concurrently after admission and acknowledge once both are ready',async t=>{
   const dir=await artifacts(t),lin=site(linux,[9,9,10]);

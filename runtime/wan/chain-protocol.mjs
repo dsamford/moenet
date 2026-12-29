@@ -59,6 +59,8 @@ function rate(mbps) {
 export function validateGroups(owners,profile) {
   if(!Array.isArray(owners)||![2,3].includes(owners.length))
     throw Error('Expected two or three GPU workers');
+  const {returnHead=false}=owners[0]??{};
+  if(typeof returnHead!=='boolean'||(returnHead&&profile!=='mxfp4')) throw Error('Invalid GPU return mode');
   const explicit=owners.some(o=>o?.layerCounts!==undefined);
   const counts=owners.map(o=>o?.blocks?.length);
   const layout=gpuLayout(owners.length-1,profile,explicit?counts:undefined);
@@ -80,7 +82,7 @@ export function validateGroups(owners,profile) {
        (owner.outputCap===undefined?legacyOutput:owner.outputCap)!==outputCap||
        (owner.warmPrefix===undefined?0:owner.warmPrefix)!==warmPrefix||
        owner.context!==owners[0].context||owner.promptTokens!==owners[0].promptTokens||
-       owner.rows!==owners[0].rows||owner.depth!==owners[0].depth||
+       (owner.returnHead??false)!==returnHead||owner.rows!==owners[0].rows||owner.depth!==owners[0].depth||
        gpuDraftWindow(owner.maxDraft)!==maxDraft)
       throw Error('Invalid GPU worker group or stage');
     chainDevice(owner);
@@ -108,6 +110,7 @@ function groupedHello(manifest,owners,nonce) {
   // session's fingerprint. A legacy site will reject the new digest.
   const maxDraft=gpuDraftWindow(owners[0].maxDraft);
   if(maxDraft!==3) roles.push({maxDraft});
+  if(owners[0].returnHead) roles.push({returnHead:true});
   createHash('sha256').update(JSON.stringify(roles)).digest().copy(b,56);
   // Zero means 8 rows and at most 8 batches in flight, as in alpha.8.
   const {rows=0,depth=0}=owners[0];

@@ -2,12 +2,12 @@
 import {isIP} from 'node:net';
 import {join} from 'node:path';
 import {pathToFileURL} from 'node:url';
-import {fitsGpuFileLimit,gpuLayout,gpuModel,windowsRange} from '../runtime/wan/gpu-model.mjs';
+import {fitsGpuFileLimit,gpuLayout,gpuModel,gpuTail,windowsRange} from '../runtime/wan/gpu-model.mjs';
 import {batchRows,defaultRows,largestRows,maxRows,maxGpuDraft} from '../runtime/wan/context.mjs';
 import {legacyPipeline,pipelineDepth} from '../runtime/wan/lanes.mjs';
 import {helloBytes} from '../runtime/wan/chain-protocol.mjs';
 import {mtp} from '../runtime/wan/decoder.mjs';
-import {maxContext,routed,segmentRowBytes} from '../runtime/wan/network.mjs';
+import {maxContext,routed,segmentRowBytes,headRowBytes} from '../runtime/wan/network.mjs';
 import {stageCap,stageContext} from './native-long.mjs';
 
 const full=maxContext-stageCap;
@@ -37,15 +37,18 @@ function layerWeights(model) {
   return sizes;
 }
 
-function gpuBudget(index,{segments,blocks},context,model,weights,prefillRows,maxDraft) {
+function gpuBudget(index,{segments,blocks},context,model,weights,prefillRows,maxDraft,returnHead) {
   const windows=index===0;
   const first=routed.indexOf(blocks[0]),end=first+blocks.length;
-  const weightFileBytes=weights.slice(first,end).reduce((a,b)=>a+b,0)+(windows?model.files[0][0]+mtp.bytes:0);
+  // Reserve the extra file, recurrent states and context scratch on the
+  // final worker. Keep the Windows estimate conservative (full spine).
+  const tail=returnHead&&end===routed.length;
+  const weightFileBytes=(tail?gpuTail.bytes:0)+weights.slice(first,end).reduce((a,b)=>a+b,0)+(windows?model.files[0][0]+mtp.bytes:0);
   // Count the selected physical layers, including dense recurrent blocks.
   // Five more recurrent blocks live on the spine and the head has its own KV.
   const kv=1280*context;
   const attn=blocks.filter(b=>attention.has(b)).length;
-  const recurrence=(routed[end]??38)-blocks[0]-attn+(windows?5:0);
+  const recurrence=(routed[end]??38)-blocks[0]-attn+(windows?(returnHead?3:5):tail?2:0);
   // Nano rs_replay retains one recurrent state plus pending conv/GDN rows.
   // Each additional rollback position costs 141,888 bytes per recurrent layer.
   const recurrentBytes=2343168+(maxDraft-3)*141888;
@@ -54,7 +57,7 @@ function gpuBudget(index,{segments,blocks},context,model,weights,prefillRows,max
   const estimatedWeightAndStateBytes=weightFileBytes+targetStateBytes+headStateBytes;
   // Each attention graph can reserve score scratch even when its worker
   // executes multiple contexts sequentially on a shared device.
-  const oneScoreMatrixPerGraphBytes=(segments.length+Number(windows))*context*prefillRows*16*4;
+  const oneScoreMatrixPerGraphBytes=(segments.length+Number(windows)+Number(tail))*context*prefillRows*16*4;
   const nominalVramBytes=32*2**30;
   return {
     index,segments,routedBlocks:blocks,
@@ -84,9 +87,10 @@ function siteBudget(windows,gpus) {
 
 // A single duplex site link carries one raw frame each way per sweep.
 // Local workers use IPC. Their number does not change the WAN payload.
-function wanTraffic(rows,sweeps) {
+function wanTraffic(rows,sweeps,returnHead) {
   const frameBytes=rows*segmentRowBytes+16*sweeps;
-  return {rows,sweeps,windowsToLinuxBytes:frameBytes,linuxToWindowsBytes:frameBytes,totalBytes:2*frameBytes};
+  const linuxToWindowsBytes=returnHead?rows*headRowBytes+16*sweeps:frameBytes;
+  return {rows,sweeps,windowsToLinuxBytes:frameBytes,linuxToWindowsBytes,totalBytes:frameBytes+linuxToWindowsBytes};
 }
 
 // Prefer 16 rows when the context fits. The implicit wire value must stay
@@ -102,12 +106,13 @@ export function gpuDraftMode(value,supported=true) {
   return value;
 }
 
-export function gpuPlan(tokens=full,linuxCount=1,profile='iq2',counts,outputCap=stageCap,rows,draftMode='adaptive') {
+export function gpuPlan(tokens=full,linuxCount=1,profile='iq2',counts,outputCap=stageCap,rows,draftMode='adaptive',returnHead=false) {
+  if(typeof returnHead!=='boolean'||(returnHead&&profile!=='mxfp4')) throw Error('Head return requires MXFP4');
   const model=gpuModel(profile);
   const context=stageContext(tokens,outputCap),prefillRows=plannedRows(rows,context);
   const maxDraft=gpuDraftMode(draftMode)==='adaptive'?maxGpuDraft:mtp.width;
   const weights=layerWeights(model);
-  const gpus=gpuLayout(linuxCount,profile,counts).map((part,i)=>gpuBudget(i,part,context,model,weights,prefillRows,maxDraft));
+  const gpus=gpuLayout(linuxCount,profile,counts).map((part,i)=>gpuBudget(i,part,context,model,weights,prefillRows,maxDraft,returnHead));
   const prefillBatches=Math.ceil(tokens/prefillRows);
   // Optimistic and pessimistic bounds at the maximum verification width.
   // Adaptive runs can shorten drafts and request fewer rows.
@@ -123,9 +128,9 @@ export function gpuPlan(tokens=full,linuxCount=1,profile='iq2',counts,outputCap=
     wan:{
       crossingsPerSweep:2,links:['Windows -> Linux','Linux -> Windows'],
       helloBytes:2*helloBytes,
-      prefill:wanTraffic(tokens,prefillBatches),
-      decodeAllAccepted:wanTraffic(remaining,Math.ceil(remaining/(maxDraft+1))),
-      decodeAllRejected:wanTraffic(worstRows,remaining)
+      prefill:wanTraffic(tokens,prefillBatches,returnHead),
+      decodeAllAccepted:wanTraffic(remaining,Math.ceil(remaining/(maxDraft+1)),returnHead),
+      decodeAllRejected:wanTraffic(worstRows,remaining,returnHead)
     },
     caveats:[
       'Planning estimates only. Full-window allocation, GPU operation coverage and parity require live validation.',
@@ -178,7 +183,7 @@ export function gpuStageCosts(cards,counts,shared) {
 
 // A single WAN request and response carries the same residual for every
 // cut. Search the overlap of the two caches only after both peers opt in.
-export function chooseGpuLayout({tokens=full,profile='iq2',devices,outputCap=stageCap,rows,draftMode,flexible=false,fullCache=false}) {
+export function chooseGpuLayout({tokens=full,profile='iq2',devices,outputCap=stageCap,rows,draftMode,returnHead=false,flexible=false,fullCache=false}) {
   if(!Array.isArray(devices)||![2,3].includes(devices.length))
     throw Error('Expected one Windows GPU followed by one or two Linux GPUs');
   const linuxCount=devices.length-1;
@@ -200,7 +205,7 @@ export function chooseGpuLayout({tokens=full,profile='iq2',devices,outputCap=sta
   const allTimed=timed&&cards[0].layerMs!==undefined;
   let best,shortfall=Infinity,shortage;
   for(const layerCounts of candidateSplits(linuxCount,first,last)) {
-    const {sites}=gpuPlan(tokens,linuxCount,profile,layerCounts,outputCap,rows,draftMode);
+    const {sites}=gpuPlan(tokens,linuxCount,profile,layerCounts,outputCap,rows,draftMode,returnHead);
     const budgets=[...sites.windows.gpus,...sites.linux.gpus];
     const placement=cards.map((card,i)=>{
       const {estimatedVramBytes}=budgets[i];
@@ -289,7 +294,7 @@ export function gpuRows(value='auto',context,most=maxRows) {
   return value==='auto'?fits:Math.min(batchRows(Number(value),context),fits);
 }
 
-export function siteConfig(config,tokens=full,outputCap=stageCap,{rows,depth=legacyPipeline,draftMode='adaptive'}={}) {
+export function siteConfig(config,tokens=full,outputCap=stageCap,{rows,depth=legacyPipeline,draftMode='adaptive',returnHead=false}={}) {
   const context=stageContext(tokens,outputCap);
   const prefillRows=plannedRows(rows,context);
   const adaptive=gpuDraftMode(draftMode)==='adaptive';
@@ -315,7 +320,7 @@ export function siteConfig(config,tokens=full,outputCap=stageCap,{rows,depth=leg
   localVramLimits(config);
   checkNetwork(network);
   const owners=layout.map(({segments,blocks},index)=>({
-    index,segments,blocks,device:devices[index],
+    index,segments,blocks,device:devices[index],...(returnHead&&{returnHead:true}),
     ...(config.layerCounts!==undefined?{layerCounts:[...config.layerCounts]}:{}),
     ...(outputCap!==stageCap&&{outputCap}),
     ...(adaptive&&{maxDraft:maxGpuDraft}),

@@ -7,6 +7,21 @@
 #include <string_view>
 
 namespace moenet_native {
+constexpr int stream_width = 3*3072;
+constexpr int hidden_width = 3072;
+constexpr uint32_t normalized_reply = 2; // RDG3 flags, independent of tile and rollback
+constexpr int spine_without_tail = -2; // distinct from the complete file selector -1
+constexpr bool tail_tensor(std::string_view name) {
+    return name.substr(0,7)=="blk.38." || name.substr(0,7)=="blk.39." ||
+           name=="hc_head_read.weight" || name=="output_norm.weight";
+}
+inline bool return_head() {
+    const char *value=std::getenv("MOENET_RETURN_HEAD");
+    if(!value) return false;
+    if(std::string_view(value)!="1") throw std::runtime_error("invalid MOENET_RETURN_HEAD");
+    return true;
+}
+
 constexpr int min_context = 4096;
 constexpr int max_context = 1 << 20;
 constexpr int max_prompt_bytes = 16 << 20;

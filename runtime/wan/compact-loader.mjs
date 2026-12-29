@@ -30,13 +30,20 @@ export function sliceWeights(source,undo=false) {
 
 // Keep global layer numbers, hybrid memory geometry and the separate MTP file.
 export function compactLoader(source,undo=false) {
+  // These two changes are reversible separately for pre-return caches.
+  // The MTP model retains all of its own tensors and graph.
+  const oldHead='    if (!nf.trunk && !shard) {';
+  const newHead='    if (!nf.trunk && (!shard || moenet_normalizes()) && !(compact && moenet_project_only())) {';
+  const oldGuard=' : (!model.output_norm && !(moenet_worker() && moenet_compact()))) {';
+  const newGuard=' : (!model.output_norm && !(moenet_worker() && moenet_compact()) && !moenet_project_only())) {';
+  if(undo) source=source.replace(newHead,oldHead).replace(newGuard,oldGuard);
   const edits=[
     ['void llama_model_nemochonk::load_arch_tensors(llama_model_loader & ml) {',
      'bool moenet_compact();\n\nvoid llama_model_nemochonk::load_arch_tensors(llama_model_loader & ml) {'],
     ['    tok_embd     = create_tensor(', '    const bool compact = moenet_compact() && !ml.load_mtp;\n    const bool shard = compact && moenet_worker();\n    if (!shard) tok_embd     = create_tensor('],
     ['    output       = create_tensor(', '    if (!shard) output       = create_tensor('],
     ['    const auto nf = nextn_flags(ml);','    auto nf = nextn_flags(ml);\n    if (shard) nf.trunk = 0;'],
-    ['    if (!nf.trunk) {','    if (!nf.trunk && !shard) {'],
+    ['    if (!nf.trunk) {',oldHead],
     ['        auto & l = layers[i];',`        if (shard && i >= n_layer) continue;
         if (compact && i < n_layer) {
             if (moenet_outside(i)) continue;
@@ -44,11 +51,11 @@ export function compactLoader(source,undo=false) {
             if (last >= 0) { i = last; continue; }
         }
         auto & l = layers[i];`],
-    [' : !model.output_norm) {',' : (!model.output_norm && !(moenet_worker() && moenet_compact()))) {']
+    [' : !model.output_norm) {',oldGuard]
   ];
   for(const [before,after] of edits) {
     if(!undo&&!source.includes(before)) throw Error('Missing compact loader anchor '+before);
     source=undo?source.replace(after,before):source.replace(before,after);
   }
-  return source;
+  return undo ? source : source.replace(oldHead,newHead).replace(oldGuard,newGuard);
 }

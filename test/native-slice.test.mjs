@@ -93,6 +93,28 @@ int main() {
     for(auto bad:{"blk.3.weight","output.weight","blk.029.weight","blk.29","blk.29."}) {
         try {moenet_skip_tensor(bad); assert(false);} catch(const std::runtime_error &) {}
     }
+
+    // A normalized reply moves only the dense tail and final read. The
+    // coordinator still projects the vocabulary, and MTP keeps its own head.
+    shard_first=spine_without_tail;
+    llama_model_loader spine;
+    for(auto name:{"blk.0.weight","blk.38.weight","blk.39.weight","hc_head_read.weight",
+                   "output_norm.weight","output.weight","token_embd.weight"}) {
+        spine.weights_map[name]={};
+        ++spine.n_tensors;
+        spine.n_elements+=2;
+        spine.n_bytes+=8;
+    }
+    auto mtp=spine;
+    mtp.load_mtp=true;
+    model.load_arch_hparams(mtp);
+    assert(mtp.n_tensors==7 && mtp.weights_map.size()==7);
+    model.load_arch_hparams(spine);
+    assert(spine.n_tensors==3 && spine.n_bytes==24 && spine.n_elements==6);
+    for(auto keep:{"blk.0.weight","output.weight","token_embd.weight"})
+        assert(spine.weights_map.count(keep)==1);
+    for(auto keep:{"blk.380.weight","blk.3.weight","blk.40.weight","output_norm.weight.aux"})
+        assert(!moenet_skip_tensor(keep));
 }
 `);
   const include=fileURLToPath(new URL('../runtime/wan/',import.meta.url));

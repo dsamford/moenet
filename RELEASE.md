@@ -1,41 +1,21 @@
-# Moenet v0.1.0-alpha.10
+# Moenet v0.1.0-alpha.11
 
-GPU trials default to **16 prompt rows** where supported. With both sites upgraded, generation automatically adjusts between three and seven MTP proposals per target sweep. A sweep can be shorter at end of generation. A longer accepted prefix can save WAN round trips. It also costs additional draft work and activation traffic.
+Alpha.11 adds two independent generation experiments. **Head returns** move dense blocks 38 and 39 and the final read and normalization to the last GPU. The reply shrinks from 36 KiB to 12 KiB per row, keeping FP32 throughout. The request is unchanged. **Verified history** uses agreement between two earlier spans in the current answer to propose a continuation. The target verifies every proposal. The decoder falls back to marginal-cost MTP when the evidence is weak.
 
-The decoder uses previous sweep time, per-proposal time, observed prefix acceptance and the current draft margins. The target model verifies every proposed token. On the first disagreement the decoder commits the target's choice, rolls back unused state and starts again. The report includes `draftMode`, `draftHistogram` indexed by proposal count, `decodeSweeps` and per-step timing evidence. The controller resets for each request.
+Both features are optional. Existing sessions start with full replies. The default draft mode remains adaptive on supported peers. This release also includes fixed depths 3–7, marginal pricing, prefix replay, quality checks for the extended handover, per-worker timing and [matched trial analysis](https://github.com/dsamford/moenet/blob/v0.1.0-alpha.11/docs/gpu-return-comparison.md). Pipeline depth controls prompt overlap.
 
-Use `--draft fixed` for the previous three-proposal policy or `--draft adaptive` to require the new protocol. Older registered workers use fixed drafting if the option is omitted. Contexts above 524,288 positions and pre-alpha.9 workers default to eight prompt rows. Pipeline depth still defaults to five.
+## Upgrade an enrolled MXFP4 worker
 
-Download [Windows x64](https://github.com/dsamford/moenet/releases/download/v0.1.0-alpha.10/moenet-v0.1.0-alpha.10-windows-x64.zip) or [Linux x64](https://github.com/dsamford/moenet/releases/download/v0.1.0-alpha.10/moenet-v0.1.0-alpha.10-linux-x64.tar.gz). Verify the archive against [SHA256SUMS](https://github.com/dsamford/moenet/releases/download/v0.1.0-alpha.10/SHA256SUMS), extract into a fresh directory and run `verify`. Each archive includes Node.js. Upgrade both sites together. Registered alpha.8 workers negotiate at most 8 rows and depth 8.
-
-## Two-site MXFP4 comparison
-
-Reuse the two-card enrollment, original state and model directories, and verified cache. Keep Windows on the same address, port and MXFP4 profile. For new installations, follow the [quickstart](https://github.com/dsamford/moenet/blob/v0.1.0-alpha.10/docs/gpu-quickstart.md#resident-inference).
-
-On Linux, start one resident session for each mode you want to test. Keep the existing `--state` and `--model-dir` options if you use them.
+Download [Windows x64](https://github.com/dsamford/moenet/releases/download/v0.1.0-alpha.11/moenet-v0.1.0-alpha.11-windows-x64.zip) and [Linux x64](https://github.com/dsamford/moenet/releases/download/v0.1.0-alpha.11/moenet-v0.1.0-alpha.11-linux-x64.tar.gz). Compare each archive with [SHA256SUMS](https://github.com/dsamford/moenet/releases/download/v0.1.0-alpha.11/SHA256SUMS). Extract into fresh directories. Keep your existing state, model directories, port and per-card limits. The Windows server must use alpha.11 before syncing the tail. Use the original path options on Linux if you have custom locations.
 
 ~~~sh
 ./moenet verify && ./moenet inventory || exit 1
-./moenet --worker --profile mxfp4 --allow-inference --cache-only --resident \
-  2>"resident-$(date +%s).log"
+./moenet --worker --profile mxfp4 --sync-only --tail || exit 1
+MOENET_GPU_REMOTE_TIMING=1 ./moenet --worker --profile mxfp4 --allow-inference --cache-only --resident --tail 2>"alpha11-$(date +%s).log"
 ~~~
 
-On Windows, replace CODE with the approved worker ID. Wait for `ready` before the primer and check for `resident` after each request. Use a fresh session with the same flags and `$mode = 'fixed'` to reproduce alpha.9 drafting.
+The separate transfer adds just 311,211,040 bytes to an existing Linux cache. Model weights and credentials are excluded from releases. Both sites verify the same pinned file. A return-mode change reloads and warms both GPU pools between requests. Prime again before timing. Keep all workers trusted with plaintext activations.
 
-~~~powershell
-$mode = 'adaptive'
-.\moenet.cmd list
-.\moenet.cmd run CODE --tokens 16384 --output-tokens 256 --extended-handover --draft $mode --pipeline 8 --out "primer-$mode.json"
-# Wait for resident, requests 1
-.\moenet.cmd list
-.\moenet.cmd run CODE --tokens 16384 --output-tokens 4096 --extended-handover --draft $mode --pipeline 8 --out "trial-$mode.json"
-# Wait for resident, requests 2
-.\moenet.cmd list
-.\moenet.cmd release CODE
-~~~
+## Validation scope
 
-* The optional `--extended-handover` exercise requests a longer briefing for the same 48 stations. Check `generatedTokens` and `stop` for natural completion. A capped answer may cover only some stations. The original prompt remains available without the flag.
-* Confirm `prefillRows`, matching prompt hashes and layer counts, zero model transfer, and `residency.reused` on the measured requests. Check prompt throughput separately from sustained generation. Hashes can differ across batch widths. Inspect the quality and coverage fields and the generated text.
-* A change in placement can reload a resident route between requests. Free memory and per-card limits still govern admission. The [placement guide](https://github.com/dsamford/moenet/blob/v0.1.0-alpha.10/docs/gpu-placement.md) covers the planner.
-
-Use trusted operators and public trial inputs. Both sites see intermediate activations. The binary bundles exclude model weights, credentials and drivers. See the [third-party notices](https://github.com/dsamford/moenet/blob/v0.1.0-alpha.10/THIRD_PARTY_NOTICES.md).
+The RTX 5090 partial-model test exercised the final worker, rollback and projection on the same physical GPU. All 69 decisions and logit hashes matched across three requests. A loopback transfer verified the exact tail and a second sync sent zero model bytes. These checks establish framing and local equivalence for the fixture. Full-model generation speed, quality and numerical behavior across vendors require live evaluation. See the [deployment guide](https://github.com/dsamford/moenet/blob/v0.1.0-alpha.11/docs/gpu-quickstart.md).

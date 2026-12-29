@@ -136,3 +136,21 @@ test('a drop in available memory during handshake stops the entire site before l
   const listener=await startGpuListener(manifest,site,dir,()=>assert.fail('worker started'),channel);
   await assert.rejects(listener.done,/Insufficient.*Vulkan1/);
 });
+
+test('head return moves two recurrent states, reserves the final GGUF and reduces downlink only',()=>{
+  const run=mode=>gpuPlan(16384,2,'mxfp4',[9,9,10],4096,16,'adaptive',mode);
+  const full=run(false),head=run(true);
+  const last=p=>p.sites.linux.gpus.at(-1);
+  assert.equal(last(head).weightFileBytes-last(full).weightFileBytes,311211040);
+  assert.equal(last(head).targetStateBytes-last(full).targetStateBytes,5821440);
+  assert.equal(full.sites.windows.targetStateBytes-head.sites.windows.targetStateBytes,5821440);
+  assert.equal(full.sites.linux.gpus[0].estimatedVramBytes,head.sites.linux.gpus[0].estimatedVramBytes);
+  assert.throws(()=>checkInventory(inventory('linux',30*2**30,last(full).estimatedVramBytes),linux,head),/Insufficient/);
+  for(const k of ['prefill','decodeAllAccepted','decodeAllRejected']){
+    const a=full.wan[k],b=head.wan[k];
+    assert.equal(a.windowsToLinuxBytes,b.windowsToLinuxBytes);
+    assert.equal(b.linuxToWindowsBytes,b.rows*12288+16*b.sweeps);
+    assert.equal(a.totalBytes-b.totalBytes,b.rows*24576);
+  }
+  assert.throws(()=>gpuPlan(16384,2,'iq2',undefined,4096,16,'adaptive',true),/MXFP4/);
+});

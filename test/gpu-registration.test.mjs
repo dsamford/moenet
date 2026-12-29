@@ -360,6 +360,7 @@ test('cache-only mTLS sessions negotiate per-card budgets without model transfer
     const job=joinServer({...opts,...(timed&&{'layer-ms':'Vulkan0=2:1,Vulkan1=1:2'})},hooks);
     const ready=await waitFor('ready');
     assert.equal(ready.cacheOnly,true);
+    await assert.rejects(control(state,{id,command:'run',returnMode:'head',pipeline:12,tokens:16384,out:join(root,'blocked.json')}),/--tail/);
     assert.equal(ready.transfer.transferredBytes,0);
     await control(state,{id,command:'run',tokens:16384,out:join(root,'result.json'),...(timed&&{warmup:false})});
     await limit(job,deadline);
@@ -443,6 +444,7 @@ for(const {name,rows,depth,options,counts} of [
       assert.equal(c.capacity,4096);
       for(let task=args;task;task=await c.nextRequest(task.out)){
         trials.push(task['output-tokens']);
+        if(mode==='adaptive') assert.equal(task.policy,trials.length===1?'fixed-4':'marginal');
         assert.equal(task.extendedHandover,rows===16);
         assert.deepEqual([task.rows,task.pipeline,task.draftMode],[rows,depth,mode]);
         await send(c.socket,Buffer.from('go'));
@@ -486,13 +488,16 @@ for(const {name,rows,depth,options,counts} of [
   await assert.rejects(control(state,{...task,extendedHandover:true,outputTokens:16}),/more than 16/);
   await assert.rejects(control(state,{...task,outputTokens:4097}),/output/);
   await assert.rejects(control(state,{...task,draftMode:'wrong'}),/adaptive|fixed/);
-  await control(state,{...task,...options});
+  await assert.rejects(control(state,{...task,...options,policy:'fixed-8'}),/experiment|seven-slot/);
+  await assert.rejects(control(state,{...task,draftMode:'fixed',policy:'fixed-4'}),/seven-slot/);
+  await assert.rejects(control(state,{...task,draftMode:'adaptive',policy:'prefix-replay'}),/replay input/);
+  await control(state,{...task,...options,...(mode==='adaptive'&&{policy:'fixed-4'})});
   const live=await waitFor('resident',1);
   assert.ok(live.idleUntil>Date.now());
   assert.deepEqual([live.session.rows,live.session.pipeline,live.session.draftMode],[rows,depth,mode]);
   for(const bad of [{tokens:8192},{pipeline:5},{rows:rows===16?8:16},{warmup:false},{draftMode:mode==='fixed'?'adaptive':'fixed'}])
     await assert.rejects(control(state,{...task,...bad}),/Resident/);
-  await control(state,{...task,out:join(root,'b.json'),outputTokens:1024});
+  await control(state,{...task,out:join(root,'b.json'),outputTokens:1024,...(mode==='adaptive'&&{policy:'marginal'})});
   await waitFor('resident',2);
   await control(state,{command:'release',id});
   await limit(job,deadline);
@@ -502,10 +507,11 @@ for(const {name,rows,depth,options,counts} of [
   assert.deepEqual(checks.sort(),['linux','windows']);
 });
 
-test('residency rechecks memory between requests, moves the split twice and keeps an unchanged cut',async t=>{
+for(const tail of [false,true]) test(tail?'a separate tail sync enables resident return changes without changing placement':'residency rechecks memory between requests, moves the split twice and keeps an unchanged cut',async t=>{
   const root=await mkdtemp(join(tmpdir(),'moenet-rebalance-')),state=join(root,'server'),client=join(root,'worker');
   const port=await freePort(),log=()=>{},profile='mxfp4',trials=[],loads=[],seen=[],checks=[],transfers=[];
-  const prepare=async (cfg,head,flexible)=>{
+  const prepare=async (cfg,head,flexible,hasTail)=>{
+    if(cfg.site==='linux') assert.equal(hasTail,tail);
     assert.equal(flexible,true);
     const fullCache=cfg.site==='linux';
     return {fullCache,reusedBytes:38292870976+(fullCache?12786216512:0),verifyMs:3,
@@ -516,14 +522,16 @@ test('residency rechecks memory between requests, moves the split twice and keep
     return {transferredBytes:options.fullCache?12786216512:0,reusedBytes:38292870976};
   };
   // Fresh -> low headroom -> raw unloaded -> stable -> free again -> raw.
-  const available=[25e9,100e6,16e9,700e6,10e9,25e9];
+  const available=tail?Array(6).fill(25e9):[25e9,100e6,16e9,700e6,10e9,25e9];
   const measure=async cfg=>{
     const freeBytes=available.shift();
     assert.ok(freeBytes);
     return [{id:cfg.windowsDevice,freeBytes,totalBytes:32e9}];
   };
+  const serverModes=[],workerModes=[];
   const server=await startServer({state,bind:host,port,profile},{log,prepare,probe:measure,sendFiles:transfer,
     async run(args,c){
+      serverModes.push(c.returnMode);
       loads.push([c.completed,c.layerCounts,c.transfer?.transferredBytes]);
       for(let task=args;task;){
         trials.push(c.layerCounts);
@@ -537,6 +545,7 @@ test('residency rechecks memory between requests, moves the split twice and keep
     }});
   t.after(async()=>{await server.close();await rm(root,{recursive:true,maxRetries:3});});
   const hooks={log,prepare,probe,receiveFiles:transfer,async run(args,c){
+    workerModes.push(c.returnMode);
     seen.push(c.layerCounts);
     for(;;) {
       const msg=await c.read(2,true);
@@ -573,22 +582,35 @@ test('residency rechecks memory between requests, moves the split twice and keep
   assert.equal(transfers.length,4);
   assert.ok(transfers.slice(0,2).every(opt=>!opt.fullCache));
   assert.ok(transfers.slice(2).every(opt=>opt.fullCache===true&&opt.linuxCount===2&&opt.profile===profile));
-  const job=joinServer({state:client,profile,resident:true,'allow-inference':true,'cache-only':true},hooks);
+  if(tail) {
+    await assert.rejects(joinServer({...sync,tail:true},hooks),/--tail/);
+    await limit(joinServer({state:client,profile,'sync-only':true,tail:true},hooks),deadline);
+    await waitFor('offline');
+    assert.equal(transfers.length,6);
+    assert.ok(transfers.slice(-2).every(o=>o.tailSync===true&&!o.fullCache));
+  }
+  const job=joinServer({state:client,profile,resident:true,tail,'allow-inference':true,'cache-only':true},hooks);
   const ready=await waitFor('ready');
   assert.equal(ready.transfer.fullCache,true);
   assert.equal(ready.transfer.transferredBytes,0);
-  const high=[9,9,10],low=[5,11,12];
+  assert.equal(ready.tail,tail);
+  const high=[9,9,10],low=tail?high:[5,11,12];
+  const modes=['full','head','head','full'];
+  if(tail) await assert.rejects(control(state,{command:'run',tokens:16384,id,pipeline:1,returnMode:'head',out:join(root,'bad.json')}),/pipeline/);
   const expected=[high,low,low,high];
   for(const [i,counts] of expected.entries()) {
-    await control(state,{command:'run',tokens:16384,id,outputTokens:256,pipeline:8,out:join(root,i+'.json')});
+    await control(state,{command:'run',tokens:16384,id,outputTokens:256,pipeline:12,...(tail&&{returnMode:modes[i],policy:i===2?'history':'marginal'}),out:join(root,i+'.json')});
     const live=await waitFor('resident',i+1);
     assert.deepEqual(live.layerCounts,counts);
     if(i>0) assert.equal(live.rebalance.reload,i!==2);
+    if(tail&&[1,3].includes(i)) assert.equal(live.rebalance.reason,'return-mode');
   }
   await control(state,{command:'release',id});
   await limit(job,deadline);
   await waitFor('offline');
-  assert.equal(transfers.length,4);
+  assert.equal(transfers.length,tail?6:4);
+  assert.deepEqual(serverModes,workerModes);
+  if(tail) assert.deepEqual(serverModes,['full','head','full']);
   assert.deepEqual(available,[]);
   assert.deepEqual(trials,expected);
   assert.deepEqual(loads,[[0,high,0],[1,low,undefined],[3,high,undefined]]);

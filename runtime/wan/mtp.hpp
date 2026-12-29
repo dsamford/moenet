@@ -127,6 +127,7 @@ struct OnlineCost {
 };
 
 #include "wan-depth.hpp"
+#include "wan-marginal.hpp"
 
 // Single-sequence Nano MTP. The separate block has its own attention / indexer.
 // Hidden rows come from the last target decode, including unmasked prompt rows.
@@ -213,7 +214,7 @@ struct Mtp {
         sync_rows+=count;
     }
     tokens predict(llama_token pending,int pos,int k,bool adaptive,const DraftCost *cost,int remaining,
-                   const WanDepth *wan=nullptr) {
+                   const WanDepth *wan=nullptr,const WanMarginal *marginal=nullptr) {
         gaps.clear();
         if(k==0) return {};
         const auto start=Clock::now();
@@ -241,6 +242,7 @@ struct Mtp {
             result.push_back(pending);
             if(llama_vocab_is_eog(llama_model_get_vocab(model.get()),pending) || j+1==k) break;
             if(wan && !wan->extend(gaps)) break;
+            if(marginal && !marginal->extend(gaps)) break;
             if(adaptive && gap<1500+300*j-250*trust[j]) break;
             if(cost && !cost->extend(gaps,trust,remaining)) break;
             const auto *next=llama_get_embeddings_nextn_ith(ctx.get(),0);

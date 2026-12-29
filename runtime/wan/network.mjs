@@ -6,6 +6,8 @@ export const routed=Object.freeze([3,4,5,7,8,9,10,12,13,14,15,17,18,19,20,22,23,
 // Negotiated GPU routes supply the exact starting block from the session.
 const segmentStarts=routed.filter((_,i)=>i%7===0);
 export const segmentRowBytes=36864;
+export const headRowBytes=3072*4;
+export const replySize=(rows,head)=>16+rows*(head?headRowBytes:segmentRowBytes);
 export const maxContext=1048576;
 export const profiles={
   loopback:{rttMs:0,upMbps:null,downMbps:null},

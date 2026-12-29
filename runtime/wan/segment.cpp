@@ -19,6 +19,7 @@ extern "C" __declspec(dllimport) size_t moenet_cache_bytes(const llama_context *
 #include <io.h>
 #include <limits>
 #include <memory>
+#include <optional>
 #include <stdexcept>
 #include <string_view>
 #include <vector>
@@ -26,11 +27,12 @@ extern "C" __declspec(dllimport) size_t moenet_cache_bytes(const llama_context *
 extern "C" __declspec(dllimport) void moenet_segments(int);
 extern "C" __declspec(dllimport) bool moenet_seed_prefix_rows(llama_context *,int,int);
 extern "C" __declspec(dllimport) void moenet_slice(int,int);
+extern "C" __declspec(dllimport) void moenet_tail_worker();
 extern "C" __declspec(dllimport) void moenet_batch(int pos,int rows,float *input,float *output);
 extern "C" __declspec(dllimport) bool moenet_captured();
 
 namespace {
-constexpr int batch_limit=64, row_width=3072*3;
+constexpr int batch_limit=64, row_width=moenet_native::stream_width;
 static_assert(sizeof(float)==4 && std::numeric_limits<float>::is_iec559);
 
 void require(bool ok,const char *message) {
@@ -56,17 +58,19 @@ bool trace_op(ggml_tensor *t,bool ask,void *) {
 }
 
 struct Span {
-    moenet_native::Slice part;
+    // An empty route denotes the dense 38-39 context following block 37.
+    std::optional<moenet_native::Slice> part;
     bool strict;
     std::unique_ptr<llama_model,decltype(&llama_model_free)> model{nullptr,llama_model_free};
     std::unique_ptr<llama_context,decltype(&llama_free)> ctx{nullptr,llama_free};
 
     void select() const {
-        if(strict) moenet_slice(part.begin,part.end);
-        else moenet_segments(part.first());
+        if(!part) moenet_tail_worker();
+        else if(strict) moenet_slice(part->begin,part->end);
+        else moenet_segments(part->first());
     }
 
-    Span(moenet_native::Slice range,bool gpu,const char *path,llama_model_params mp,llama_context_params cp)
+    Span(std::optional<moenet_native::Slice> range,bool gpu,const char *path,llama_model_params mp,llama_context_params cp)
         :part(range),strict(gpu) {
         // The loader and graph use the selected span's global layer IDs.
         select();
@@ -78,8 +82,9 @@ struct Span {
         require(llama_n_ctx(ctx.get())==cp.n_ctx,"unexpected worker context capacity");
         require(llama_get_memory(ctx.get()) && llama_n_rs_seq(ctx.get())==cp.n_rs_seq,
                 "missing segment memory or rollback support");
-        if(strict) std::fprintf(stderr,"MOENET_GPU_SLICE %d %d WEIGHT_BYTES %llu CACHE_BYTES %llu\n",
-            part.first(),part.last(),static_cast<unsigned long long>(llama_model_size(model.get())),
+        if(strict) std::fprintf(stderr,"MOENET_GPU_%s %d %d WEIGHT_BYTES %llu CACHE_BYTES %llu\n",
+            part?"SLICE":"TAIL",part?part->first():38,part?part->last():39,
+            static_cast<unsigned long long>(llama_model_size(model.get())),
             static_cast<unsigned long long>(moenet_cache_bytes(ctx.get())));
     }
 
@@ -97,7 +102,7 @@ struct Span {
         require(llama_memory_seq_pos_max(memory,0)==pos-1,"incorrect segment start");
 
         // Dummy IDs and no logits. The patched graph consumes and returns
-        // three residual streams for every token through the DLL hooks.
+        // three residual streams, except a normalized tail returns one hidden row.
         llama_token tokens[batch_limit]={};
         int8_t logits[batch_limit]={};
         llama_batch batch{};
@@ -112,9 +117,10 @@ struct Span {
     }
 };
 
-void serve(const std::vector<Span> &spans,bool cpu,bool strict) {
-    const int first=spans.front().part.first();
-    const int routed_count=spans.back().part.end-spans.front().part.begin;
+void serve(const std::vector<Span> &spans,moenet_native::Slice assignment,bool cpu,bool strict) {
+    const int first=assignment.first();
+    const int routed_count=assignment.end-assignment.begin;
+    const bool normalized=!spans.back().part;
     const int capacity=int(llama_n_ctx(spans.front().ctx.get()));
     const int limit=strict?moenet_native::gpu_rows():batch_limit;
     const int rollback_limit=int(llama_n_rs_seq(spans.front().ctx.get()));
@@ -130,8 +136,9 @@ void serve(const std::vector<Span> &spans,bool cpu,bool strict) {
     // A stale binary cannot acknowledge a wider window by accident.
     const uint32_t larger=strict && limit!=8?uint32_t(limit)<<8:0;
     const uint32_t history=strict && rollback_limit!=3?uint32_t(rollback_limit)<<16:0;
+    const uint32_t hidden=normalized?moenet_native::normalized_reply:0;
     const uint32_t ready[]={strict?0x33474452u:0x32594452u,uint32_t(routed_count),uint32_t(capacity),
-                            uint32_t(cpu)|larger|history,uint32_t(bytes),uint32_t(bytes>>32)}; // RDG3 or RDY2
+                            uint32_t(cpu)|hidden|larger|history,uint32_t(bytes),uint32_t(bytes>>32)}; // RDG3 or RDY2
     send_all(ready,sizeof(ready));
     require(!std::fflush(stdout),"ready failed");
 
@@ -156,11 +163,13 @@ void serve(const std::vector<Span> &spans,bool cpu,bool strict) {
         require(std::fread(input.data(),sizeof(float),count,stdin)==count,"truncated segment payload");
         const auto start=timing?clock_type::now():clock_type::time_point{};
         for(size_t i=0;i<count;i++) require(std::isfinite(input[i]),"nonfinite segment input");
+        size_t produced=count;
         for(const auto &span:spans) {
-            std::fill_n(output.data(),count,std::numeric_limits<float>::quiet_NaN());
+            if(!span.part) produced=size_t(rows)*moenet_native::hidden_width;
+            std::fill_n(output.data(),produced,std::numeric_limits<float>::quiet_NaN());
             if(seed) require(moenet_seed_prefix_rows(span.ctx.get(),pos,limit),"segment warm prefix failed");
             span.decode(pos,rows,seed?pos:previous_end,input.data(),output.data());
-            for(size_t i=0;i<count;i++) require(std::isfinite(output[i]),"invalid segment output");
+            for(size_t i=0;i<produced;i++) require(std::isfinite(output[i]),"invalid segment output");
             input.swap(output);
         }
 
@@ -170,7 +179,7 @@ void serve(const std::vector<Span> &spans,bool cpu,bool strict) {
             std::fprintf(stderr,"MOENET_GPU_SEGMENT %u %d %d %.3f\n",h[1],pos,rows,elapsed);
         }
         send_all(h,sizeof(h));
-        send_all(input.data(),count*sizeof(float));
+        send_all(input.data(),produced*sizeof(float));
         require(!std::fflush(stdout),"reply failed");
         previous_end=pos+rows;
         previous_rows=rows;
@@ -195,6 +204,12 @@ int main(int argc,char **argv) {
         const bool cpu=device=="CPU";
         const char *strict=std::getenv("MOENET_STRICT_GPU");
         require(!strict || (!cpu && device==strict),"strict worker device mismatch");
+        const bool normalized=moenet_native::return_head();
+        const char *tail=std::getenv("MOENET_TAIL_GGUF");
+        require(normalized ? strict && assignment.end==moenet_native::route_count && tail && *tail : !tail,
+                "return head requires a strict final worker and tail GGUF");
+        if(tail) for(int i=0;i<assignment.files();++i)
+            require(std::string_view(tail)!=path(i),"tail requires a separate GGUF");
         if(strict) {
             const char *compact=std::getenv("MOENET_COMPACT"),*chain=std::getenv("MOENET_CHAIN");
             require(compact && std::string_view(compact)=="1" && chain && std::string_view(chain)=="1",
@@ -248,14 +263,15 @@ int main(int argc,char **argv) {
         cp.offload_kqv=cp.op_offload=!cpu;
         cp.flash_attn_type=LLAMA_FLASH_ATTN_TYPE_DISABLED;
         std::vector<Span> spans;
-        spans.reserve(assignment.files());
+        spans.reserve(assignment.files()+int(normalized));
         auto remaining=assignment;
         for(int i=0;i<assignment.files();++i) {
             const auto part=remaining.front();
             spans.emplace_back(part,strict!=nullptr,path(i),mp,cp);
             remaining.begin=part.end;
         }
-        serve(spans,cpu,strict!=nullptr);
+        if(normalized) spans.emplace_back(std::nullopt,true,tail,mp,cp);
+        serve(spans,assignment,cpu,strict!=nullptr);
         spans.clear();
         llama_backend_free();
         return 0;

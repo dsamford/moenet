@@ -52,6 +52,17 @@ test('the two target contexts capture disjoint layer ranges and leave MTP alone'
   assert.match(filtered,/res.recr = \[this, local\].*return local\(il\) && hparams.is_recr\(il\)/);
 });
 
+test('the final worker normalizes once and the split coordinator consumes all hidden rows',()=>{
+  const patched=segmentGraph(original);
+  assert.match(patched,/moenet_segment_input\([^;]+;\s+if \(moenet_project_only\(\)\) return streams;/);
+  assert.match(patched,/if \(moenet_worker\(\) && !moenet_normalizes\(\)\) return streams;\s+return read\(model.hc_head_read, model.output_norm, -1\);/);
+  // Accept the previous cached graph, whose worker always returned three streams.
+  const legacy=patched.replace('bool moenet_normalizes();\nbool moenet_project_only();\n','')
+    .replace('        if (moenet_project_only()) return streams;\n','')
+    .replace('moenet_worker() && !moenet_normalizes()', 'moenet_worker()');
+  assert.equal(segmentGraph(legacy,true),original);
+});
+
 test('native readiness totals both target caches and confirms warm-up after it finishes',()=>{
   assert.match(decoder,/target_cache=moenet_cache_bytes\(ctx.get\(\)\)\+\(split\?moenet_cache_bytes\(split->ctx.get\(\)\):0\);/);
   assert.ok(decoder.includes(String.raw`\"cacheBytes\":"<<target_cache`));
