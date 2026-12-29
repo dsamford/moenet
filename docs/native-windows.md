@@ -25,8 +25,8 @@ powershell -ExecutionPolicy Bypass -File runtime\backend\cuda\build.ps1 -Out C:\
 ```
 
 The script finds Visual Studio itself. Without `-Arch` it builds for every supported card, which takes longer. Several cards:
-`-Arch "89,120a"`. `120a`, not `120`: the FP4 instruction exists only for the architecture-specific target. The folder then contains `moenet_cuda.dll`, `moenet_cpu.dll` (the reference), `moenet-native-check.exe` and
-`moenet-segment-native.exe`.
+`-Arch "89,120a"`. `120a`, not `120`: the FP4 instruction exists only for the architecture-specific target. The folder then
+contains `moenet_cuda.dll`, `moenet_cpu.dll` (the reference), `moenet-native-check.exe` and `moenet-segment-native.exe`.
 
 ## Test
 
@@ -42,8 +42,8 @@ With several cards, choose one with `--device N`; the first lines list them.
 ### FP4 experts, Blackwell only
 
 The commands above use int8 inputs everywhere. On an RTX 50 card the experts can also take 4-bit float inputs, which the FP4
-tensor cores multiply. It is never chosen automatically, and int8 stays the default, because rounding the inputs to 4 bits
-costs accuracy. **These kernels have not run on any Blackwell card**, so this is the test that matters most:
+tensor cores multiply. It is never chosen automatically, and int8 stays the default, because 4-bit inputs cost some accuracy.
+**These kernels have not run on any Blackwell card**, so this is the test that matters most:
 
 ```powershell
 C:\moenet-native\moenet-native-check.exe --backend cuda --small --path fp4   # first
@@ -59,15 +59,10 @@ What the output shows:
 1. `FP4 test: ... exact`: every pair of 4-bit codes with every pair of scales, tried on the card's own instruction in the first
    second. If the card computes differently than documented, the path stops there with the counts. That line is worth
    sending even if nothing else works.
-2. `reference: 4-bit expert inputs decoded on the CPU`: these paths are compared with their own reference, not with the int8
+2. `reference: 4-bit expert inputs decoded on the CPU`: this path is compared with its own reference, not with the int8
    one. A pass means that the kernels compute what they should. It says nothing about the model's accuracy with 4-bit inputs.
 3. `all paths, ... median ms per batch` at the end: all paths side by side for 1 to 16 rows, also `late in a long text`
-   (28,672 positions held), where attention costs more. This answers
-   whether FP4 is faster at moenet's small batches.
-
-**One kind of failure is not a broken kernel:** the checks of a `whole segment` compare how far tiny differences grow over
-several blocks, and correct code can miss their limits by chance. They are being revised. If only lines of `whole segment` fail,
-please send the output all the same.
+   (28,672 positions held), where attention costs more. This answers whether FP4 is faster at moenet's small batches.
 
 `this library has no FP4 code` means that it was built with `-Arch 120` instead of `120a`. `needs a card with FP4 matrix units`
 means that the chosen card is not an RTX 50 card.
@@ -75,8 +70,9 @@ means that the chosen card is not an RTX 50 card.
 
 **Good result:** the last line is `PASSED: 0 of N checks failed`, and the exit code (`$LASTEXITCODE`) is 0. The first lines
 name the card, its architecture (`sm_120` for an RTX 5090) and its paths. `matrix`, `dot` and `baseline` are tested one after
-the other; the FP4 paths are listed there but must be named. A few feed-forward and block lines may show errors above 1e-3 and still say `ok`: they are allowed only because the
-line `its steps:` below them proves each step.
+the other; `fp4` is listed there but must be named. A few feed-forward and block lines may show errors above 1e-3 and still
+say `ok`: they are allowed only because the line `its steps:` below them proves each step. At full size, the sizes of the
+errors under `whole segment` are for information only; `same as its blocks one by one` must say `bit-identical`.
 
 **Please send back** the complete output, good or bad. It contains the card's name, driver version and memory size, but no
 serial number, address, host name or path. The build prints paths, so look through its output before posting it.
