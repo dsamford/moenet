@@ -533,39 +533,56 @@ __global__ __launch_bounds__(256) void unit_kernel(float *m,Rnn r) {
         for(uint32_t e=0;e<r.D;e++) v[e]*=s;
     }
 }
-constexpr uint32_t STATE_ROWS=32,MAX_KEY=128;
-// One thread per row of M, all rows of the batch in order. o[t][h*V+i] is the
-// read-out before the per-head norm.
-__global__ __launch_bounds__(STATE_ROWS) void state_kernel(const float *__restrict__ m,const float *__restrict__ gate,const float *__restrict__ alpha,const float *__restrict__ beta,
+// All rows of the batch in order. M stays in registers: a thread holds PART values of
+// a row of M, and the D/PART threads of that row add up their parts. o[t][h*V+i] is
+// the read-out before the per-head norm.
+constexpr uint32_t STATE_THREADS=32,PART=32;
+__host__ __device__ inline bool state_fits(uint32_t D) {return D%PART==0 && D/PART<=STATE_THREADS && ((D/PART)&(D/PART-1))==0;}
+__global__ __launch_bounds__(STATE_THREADS) void state_kernel(const float *__restrict__ m,const float *__restrict__ gate,const float *__restrict__ alpha,const float *__restrict__ beta,
         const float *__restrict__ a,const float *__restrict__ bias,float *state,float *__restrict__ o,Rnn r,float decay_min) {
-    __shared__ float M[STATE_ROWS][MAX_KEY];
-    const uint32_t row=blockIdx.x*STATE_ROWS+threadIdx.x,h=row/r.V,i=row%r.V,me=threadIdx.x;
-    if(row>=r.H*r.V) return;
-    const uint64_t size=uint64_t(r.H)*r.V*r.D,at=uint64_t(row)*r.D;
-    const float *in=state+(r.pos%r.slots)*size+at;
-    for(uint32_t e=0;e<r.D;e++) M[me][e]=in[e];
+    const uint32_t D=r.D,P=D/PART,me=blockIdx.x*STATE_THREADS+threadIdx.x,row=me/P,off=me%P*PART,h=row/r.V,i=row%r.V;
+    if(row>=r.H*r.V) return; // whole rows only, so the sums below stay complete
+    float M[PART];
+    const auto load=[&](const float *from,float (&to)[PART]) {
+#pragma unroll
+        for(uint32_t e=0;e<PART;e+=4) {
+            const float4 v=*reinterpret_cast<const float4 *>(from+off+e);
+            to[e]=v.x; to[e+1]=v.y; to[e+2]=v.z; to[e+3]=v.w;
+        }
+    };
+    const auto dot=[&](const float (&k)[PART]) {
+        float part[4]={0,0,0,0};
+#pragma unroll
+        for(uint32_t e=0;e<PART;e++) part[e&3]=fmaf(M[e],k[e],part[e&3]);
+        float s=(part[0]+part[1])+(part[2]+part[3]);
+        for(uint32_t x=1;x<P;x*=2) s+=__shfl_xor(s,int(x));
+        return s;
+    };
+    const uint64_t size=uint64_t(r.H)*r.V*D,at=uint64_t(row)*D;
+    float k[PART];
+    load(state+(r.pos%r.slots)*size+at,M);
     for(uint32_t t=0;t<r.rows;t++) {
         const float *mt=m+uint64_t(t)*r.U;
         const float z=alpha[t*r.H+h]+bias[h];
         float g=(z>20.f?z:log1pf(expf(z)))*a[h];
         if(decay_min<0) g=fminf(fmaxf(g,decay_min),0.f);
         const float decay=expf(g);
-        for(uint32_t e=0;e<r.D;e++) M[me][e]*=decay;
+#pragma unroll
+        for(uint32_t e=0;e<PART;e++) M[e]*=decay;
         for(uint32_t s=0;s<r.R;s++) {
-            const float *k=mt+r.H*r.D*(1+s)+h*r.D;
-            float part[4]={0,0,0,0};
-            for(uint32_t e=0;e<r.D;e++) part[e&3]=fmaf(M[me][e],k[e],part[e&3]);
-            const float v=mt[r.H*r.D*(1+r.R)+s*r.H*r.V+row],b=sigmoid(beta[(t*r.R+s)*r.H+h]);
-            const float delta=b*(v-((part[0]+part[1])+(part[2]+part[3])));
-            for(uint32_t e=0;e<r.D;e++) M[me][e]=fmaf(delta,k[e],M[me][e]);
+            load(mt+r.H*D*(1+s)+h*D,k);
+            const float v=mt[r.H*D*(1+r.R)+s*r.H*r.V+row],b=sigmoid(beta[(t*r.R+s)*r.H+h]);
+            const float delta=b*(v-dot(k));
+#pragma unroll
+            for(uint32_t e=0;e<PART;e++) M[e]=fmaf(delta,k[e],M[e]);
         }
-        const float *q=mt+h*r.D;
-        float part[4]={0,0,0,0};
-        for(uint32_t e=0;e<r.D;e++) part[e&3]=fmaf(M[me][e],q[e],part[e&3]);
-        o[(uint64_t(t)*r.H+h)*r.V+i]=((part[0]+part[1])+(part[2]+part[3]))/sqrtf(float(r.D))*silu(gate[(uint64_t(t)*r.H+h)*r.V+i]);
+        load(mt+h*D,k);
+        const float out=dot(k)/sqrtf(float(D))*silu(gate[(uint64_t(t)*r.H+h)*r.V+i]);
+        if(off==0) o[(uint64_t(t)*r.H+h)*r.V+i]=out;
         if(r.rows-1-t<=r.keep) { // only states a rollback can still reach
-            float *to=state+uint64_t((r.pos+t+1)%r.slots)*size+at;
-            for(uint32_t e=0;e<r.D;e++) to[e]=M[me][e];
+            float *to=state+uint64_t((r.pos+t+1)%r.slots)*size+at+off;
+#pragma unroll
+            for(uint32_t e=0;e<PART;e+=4) *reinterpret_cast<float4 *>(to+e)=make_float4(M[e],M[e+1],M[e+2],M[e+3]);
         }
     }
 }

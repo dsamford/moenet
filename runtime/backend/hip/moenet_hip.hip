@@ -267,7 +267,7 @@ struct mnb_segment {
         launch(mk::conv_kernel,blocks(n),256,u.f(),l.ring.f(),l.f("ssm_conv1d.weight"),m.f(),r);
         launch(mk::ring_kernel,blocks(n),256,u.f(),l.ring.f(),r);
         launch(mk::unit_kernel,blocks(uint64_t(rows)*r.H*(1+r.R)),256,m.f(),r);
-        launch(mk::state_kernel,dim3((r.H*r.V+mk::STATE_ROWS-1)/mk::STATE_ROWS),mk::STATE_ROWS,m.f(),gate.f(),alpha.f(),beta.f(),
+        launch(mk::state_kernel,dim3((r.H*r.V*(r.D/mk::PART)+mk::STATE_THREADS-1)/mk::STATE_THREADS),mk::STATE_THREADS,m.f(),gate.f(),alpha.f(),beta.f(),
                l.f("ssm_a.weight"),l.f("ssm_dt.bias"),l.state.f(),o.f(),r,d.decay_min);
         launch(mk::head_norm_kernel,blocks(uint64_t(rows)*r.H),256,o.f(),l.f("ssm_norm.weight"),rows,r.H,r.V,d.rms_eps);
     }
@@ -539,7 +539,7 @@ int mnb_segment_create(mnb_device *dev,const mnb_segment_desc *desc,mnb_segment 
             if(d.layers[i].ffn==MNB_FFN_ROUTED)
                 need(d.experts<=mk::MAX_EXPERTS && uint64_t(d.experts_used)*d.max_rows<=mk::MAX_JOBS,"too many experts or rows");
         }
-        if(recurrent) need(d.rnn_key<=mk::MAX_KEY,"recurrent keys are too wide");
+        if(recurrent) need(mk::state_fits(d.rnn_key),"this width of recurrent keys is not supported");
         auto s=std::make_unique<mnb_segment>();
         s->dev=dev;
         s->d=d;
