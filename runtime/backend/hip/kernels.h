@@ -249,26 +249,54 @@ template<int BITS> __global__ __launch_bounds__(256) void matrix_kernel(Product 
 }
 
 // ---- products of floats ---------------------------------------------------
-// w [N][K] of F32, F16 or BF16. 256 threads: 16 outputs times 16 shares of K.
+// w [N][K] of F32, F16 or BF16. A block does 16 outputs of up to 16 rows: a thread takes
+// one row, 8 outputs and an eighth of K, four values at a time.
+__device__ __forceinline__ float4 four(const float *w) {return *reinterpret_cast<const float4 *>(w);}
+template<int TYPE> __device__ __forceinline__ float4 four(const void *w,uint64_t i) {
+    if constexpr(TYPE==0) return four(static_cast<const float *>(w)+i);
+    else {
+        const uint16_t *v=static_cast<const uint16_t *>(w)+i;
+        const uint2 b=*reinterpret_cast<const uint2 *>(v);
+        const uint16_t x=uint16_t(b.x),y=uint16_t(b.x>>16),z=uint16_t(b.y),u=uint16_t(b.y>>16);
+        return TYPE==1?make_float4(half(x),half(y),half(z),half(u)):make_float4(bf16(x),bf16(y),bf16(z),bf16(u));
+    }
+}
 template<int TYPE> __global__ __launch_bounds__(256) void float_kernel(const void *__restrict__ w,const float *__restrict__ x,float *__restrict__ y,
         uint32_t K,uint32_t N,uint32_t rows,uint32_t ld) {
-    __shared__ float part[16][16][16];
-    const uint32_t c=threadIdx.x&15,share=threadIdx.x>>4,n=blockIdx.x*16+c,t0=blockIdx.y*16;
-    const uint32_t T=min(16u,rows-t0),from=uint32_t(uint64_t(K)*share/16),to=uint32_t(uint64_t(K)*(share+1)/16);
-    float acc[16];
-    for(uint32_t t=0;t<T;t++) acc[t]=0;
-    if(n<N) for(uint32_t k=from;k<to;k++) {
-        const uint64_t i=uint64_t(n)*K+k;
-        const float v=TYPE==0?static_cast<const float *>(w)[i]:TYPE==1?half(static_cast<const uint16_t *>(w)[i]):bf16(static_cast<const uint16_t *>(w)[i]);
-        for(uint32_t t=0;t<T;t++) acc[t]=fmaf(v,x[uint64_t(t0+t)*K+k],acc[t]);
+    __shared__ float part[8][16][16];
+    const uint32_t r=threadIdx.x&15,side=(threadIdx.x>>4&1)*8,eighth=threadIdx.x>>5,n0=blockIdx.x*16,t0=blockIdx.y*16,T=min(16u,rows-t0);
+    const uint32_t from=uint32_t(uint64_t(K/16)*eighth/8)*16,to=uint32_t(uint64_t(K/16)*(eighth+1)/8)*16; // K is a multiple of 32
+    const uint32_t t=r<T?r:0;
+    float4 acc[8];
+#pragma unroll
+    for(int j=0;j<8;j++) acc[j]=make_float4(0,0,0,0);
+    const uint32_t many=n0+side<N?min(8u,N-n0-side):0;
+    const float *in=x+uint64_t(t0+t)*K;
+    if(many) for(uint32_t k=from;k<to;k+=16) { // all loads of 16 values first, so that they wait together
+        float4 a[4],v[8][4];
+#pragma unroll
+        for(uint32_t i=0;i<4;i++) a[i]=four(in+k+4*i);
+#pragma unroll
+        for(uint32_t j=0;j<8;j++)
+#pragma unroll
+            for(uint32_t i=0;i<4;i++) v[j][i]=four<TYPE>(w,uint64_t(n0+side+(j<many?j:0))*K+k+4*i);
+#pragma unroll
+        for(uint32_t j=0;j<8;j++)
+#pragma unroll
+            for(uint32_t i=0;i<4;i++) {
+                acc[j].x=fmaf(v[j][i].x,a[i].x,acc[j].x); acc[j].y=fmaf(v[j][i].y,a[i].y,acc[j].y);
+                acc[j].z=fmaf(v[j][i].z,a[i].z,acc[j].z); acc[j].w=fmaf(v[j][i].w,a[i].w,acc[j].w);
+            }
     }
-    for(uint32_t t=0;t<T;t++) part[share][t][c]=acc[t];
+#pragma unroll
+    for(int j=0;j<8;j++) part[eighth][side+j][r]=(acc[j].x+acc[j].y)+(acc[j].z+acc[j].w);
     __syncthreads();
-    if(share<T && n<N) {
+    const uint32_t c=threadIdx.x>>4,n=n0+c;
+    if(r<T && n<N) {
         float s=0;
 #pragma unroll
-        for(int i=0;i<16;i++) s+=part[i][share][c];
-        y[uint64_t(t0+share)*ld+n]=s;
+        for(int i=0;i<8;i++) s+=part[i][c][r];
+        y[uint64_t(t0+r)*ld+n]=s;
     }
 }
 

@@ -194,6 +194,7 @@ struct mnb_segment {
         else q8?launch(mk::product_kernel<mk::BASELINE,8>,grid,256,p):launch(mk::product_kernel<mk::BASELINE,4>,grid,256,p);
     }
     void floats(const Weight &w,const float *x,float *to,uint64_t ld,uint32_t rows) const {
+        need(w.k%16==0,"this width of a float product is not supported");
         const dim3 grid(uint32_t((w.n+15)/16),(rows+15)/16);
         const uint32_t K=uint32_t(w.k),N=uint32_t(w.n),l=uint32_t(ld);
         const void *p=w.data.p;
