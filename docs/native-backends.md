@@ -398,6 +398,11 @@ seven layers: batches of 4 and of 16 rows gave the same bytes, also after a roll
 An earlier limit on the cosine of whole segments failed on calibrated blocks 12-19 with int8. The reference alone missed it
 too, so it was replaced: see the second correction above.
 
+At full size a few rows make big jumps (1 - cosine above 1e-3). Counted over 24 changed inputs, `matrix`, int8, the generated
+model with 128 rows: CUDA had them in 13 runs, the reference in 11 with one last-bit change of the input and in 14 with two.
+Per run that is 1.7 rows for CUDA, and 0.7 and 1.2 for the reference. Neighbouring rows jump together, nearly always where the
+reference jumps too. So there is no sign of a wrong sum, but a small effect of binary32 rounding is possible.
+
 Errors planted in the FP4 kernels were all found, 10 of 10 with the current self-test: wrong scales, a wrong clip divisor, wrong ties, a dropped output row, a skipped
 expert, wrong row factors and steps, and an instruction that reads its scales in another order. Wrong ties were missed at first;
 the self-test now has inputs for them. A copy that takes the scale rows from exchanged lanes, as a card might, was recognised.
