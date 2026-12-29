@@ -34,10 +34,11 @@ Close programs that use the card, resident moenet included, and keep about 2 GB 
 
 ```powershell
 C:\moenet-native\moenet-native-check.exe --backend cuda --small    # small model, about a minute
-C:\moenet-native\moenet-native-check.exe --backend cuda            # full-size blocks and a speed table, some minutes
+C:\moenet-native\moenet-native-check.exe --backend cuda            # full-size blocks and a speed table, about 5 minutes
 ```
 
-With several cards, choose one with `--device N`; the first lines list them.
+The times are from the RTX 4090 with 4 processor threads. Most of it is the CPU reference. With several cards, choose one with
+`--device N`; the first lines list them.
 
 ### FP4 experts, Blackwell only
 
@@ -46,8 +47,8 @@ tensor cores multiply. It is never chosen automatically, and int8 stays the defa
 **These kernels have not run on any Blackwell card**, so this is the test that matters most:
 
 ```powershell
-C:\moenet-native\moenet-native-check.exe --backend cuda --small --path fp4   # first
-C:\moenet-native\moenet-native-check.exe --backend cuda --path fp4           # then this
+C:\moenet-native\moenet-native-check.exe --backend cuda --small --path fp4   # first, about a minute
+C:\moenet-native\moenet-native-check.exe --backend cuda --path fp4           # then this, about 5 minutes
 ```
 
 | Path | Expert weights | Expert inputs |
