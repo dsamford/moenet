@@ -204,6 +204,7 @@ struct mnb_segment {
     float *scales = nullptr;
     float *logits = nullptr, *expert_w = nullptr, *latent = nullptr, *mid = nullptr, *low = nullptr, *z = nullptr, *shared = nullptr;
     uint32_t *pick = nullptr, *ids = nullptr;
+    float *gate_p = nullptr, *score_e = nullptr;
     float *iq_in = nullptr, *iq = nullptr, *iw = nullptr, *ik = nullptr, *score = nullptr, *prob = nullptr, *att = nullptr;
     uint32_t *picked = nullptr;
     float *t = nullptr, *lens = nullptr, *o = nullptr, *gated = nullptr;
@@ -471,6 +472,8 @@ struct mnb_segment {
         if (any_moe) {
             logits = floats(R * up(d.experts, B), "scratch");
             pick = scratch.get<uint32_t>(R * d.experts, "scratch");
+            gate_p = floats(R * d.experts, "scratch");
+            score_e = floats(R * d.experts, "scratch");
             ids = scratch.get<uint32_t>(std::max(pairs, R), "scratch");
             expert_w = floats(pairs, "scratch");
             latent = floats(R * d.latent, "scratch");
@@ -597,7 +600,7 @@ struct mnb_segment {
 
     void router(layer &l, uint32_t rows) {  // r -> ids, expert_w
         linear(l.gate, r, d.width, rows, logits);
-        base::route(q(), logits, l.gate.w.n, l.vectors.at("exp_probs_b.bias"), rows, d.experts, d.experts_used, d.expert_scale, pick, ids, expert_w);
+        base::route(q(), logits, l.gate.w.n, l.vectors.at("exp_probs_b.bias"), rows, d.experts, d.experts_used, d.expert_scale, gate_p, score_e, pick, ids, expert_w);
         timed("router");
     }
 

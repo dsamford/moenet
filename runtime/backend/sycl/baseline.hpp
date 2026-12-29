@@ -139,20 +139,30 @@ inline void expert_product(queue &q, experts w, const uint32_t *ids, uint32_t pa
     });
 }
 
-// y = W x for binary32 weights stored as [K][n], in pieces of 128 inputs. part: [rows][pieces][n].
-inline void dense_product(queue &q, const float *w, uint32_t k, uint32_t n, const float *x, uint32_t rows, float *part, float *y, uint32_t ys) {
+// y = W x for binary32 weights stored as [K][n], in pieces of 128 inputs. part: [pieces][rows][n].
+template <int R> void dense_rows(queue &q, const float *w, uint32_t k, uint32_t n, const float *x, uint32_t row0, uint32_t rows, float *part) {
     constexpr uint32_t P = 128;
-    const uint32_t pieces = (k + P - 1) / P;
-    q.parallel_for(range<3>(rows, pieces, n), [=](sycl::id<3> id) {
-        const uint32_t from = (uint32_t) id[1] * P, to = sycl::min(from + P, k);
-        const float *in = x + id[0] * k;
-        float sum = 0.0f;
-        for (uint32_t j = from; j < to; ++j) sum = sycl::fma(in[j], w[(size_t) j * n + id[2]], sum);
-        part[(id[0] * pieces + id[1]) * n + id[2]] = sum;
+    q.parallel_for(range<2>((k + P - 1) / P, n), [=](sycl::id<2> id) {
+        const uint32_t from = (uint32_t) id[0] * P, to = sycl::min(from + P, k);
+        float sum[R];
+        for (int r = 0; r < R; ++r) sum[r] = 0.0f;
+        for (uint32_t j = from; j < to; ++j) {
+            const float v = w[(size_t) j * n + id[1]];
+            for (int r = 0; r < R; ++r) sum[r] = sycl::fma(x[(size_t) (row0 + r) * k + j], v, sum[r]);
+        }
+        for (int r = 0; r < R; ++r) part[(id[0] * rows + row0 + r) * n + id[1]] = sum[r];
     });
+}
+
+inline void dense_product(queue &q, const float *w, uint32_t k, uint32_t n, const float *x, uint32_t rows, float *part, float *y, uint32_t ys) {
+    const uint32_t pieces = (k + 127) / 128;
+    uint32_t r = 0;
+    for (; r + 8 <= rows; r += 8) dense_rows<8>(q, w, k, n, x, r, rows, part);
+    for (; r + 2 <= rows; r += 2) dense_rows<2>(q, w, k, n, x, r, rows, part);
+    if (r < rows) dense_rows<1>(q, w, k, n, x, r, rows, part);
     q.parallel_for(range<2>(rows, n), [=](sycl::id<2> id) {
         float sum = 0.0f;
-        for (uint32_t c = 0; c < pieces; ++c) sum += part[(id[0] * pieces + c) * n + id[1]];
+        for (uint32_t c = 0; c < pieces; ++c) sum += part[((size_t) c * rows + id[0]) * n + id[1]];
         y[id[0] * ys + id[1]] = sum;
     });
 }
@@ -226,26 +236,27 @@ inline void residual(queue &q, float *x, uint32_t streams, const streams_mix &m,
 
 // ---- routed feed-forward ----
 
-// ids and weights of the `used` best experts per row, ids ascending; ties go to the lowest id.
-inline void route(queue &q, const float *logits, uint32_t ls, const float *bias, uint32_t rows, uint32_t n, uint32_t used, float scale, uint32_t *pick,
-                  uint32_t *ids, float *weights) {
+// ids and weights of the `used` best experts per row, ids ascending; ties go to the lowest id. gate, score, pick: [rows][n].
+inline void route(queue &q, const float *logits, uint32_t ls, const float *bias, uint32_t rows, uint32_t n, uint32_t used, float scale, float *gate,
+                  float *score, uint32_t *pick, uint32_t *ids, float *weights) {
     q.parallel_for(range<2>(rows, n), [=](sycl::id<2> id) {
-        const float *l = logits + id[0] * ls;
-        const float own = sigmoid(l[id[1]]) + bias[id[1]];
+        const float p = sigmoid(logits[id[0] * ls + id[1]]);
+        gate[id[0] * n + id[1]] = p;
+        score[id[0] * n + id[1]] = p + bias[id[1]];
+    });
+    q.parallel_for(range<2>(rows, n), [=](sycl::id<2> id) {
+        const float *s = score + id[0] * n;
+        const float own = s[id[1]];
         uint32_t better = 0;
-        for (uint32_t j = 0; j < n; ++j) {
-            const float v = sigmoid(l[j]) + bias[j];
-            better += v > own || (v == own && j < id[1]) ? 1u : 0u;
-        }
+        for (uint32_t j = 0; j < n; ++j) better += s[j] > own || (s[j] == own && j < id[1]) ? 1u : 0u;
         pick[id[0] * n + id[1]] = better < used ? 1u : 0u;
     });
     q.parallel_for(range<1>(rows), [=](sycl::id<1> id) {
-        const float *l = logits + id[0] * ls;
         uint32_t at = 0;
         float sum = 0.0f;
         for (uint32_t j = 0; j < n && at < used; ++j)
             if (pick[id[0] * n + j]) {
-                const float p = sigmoid(l[j]);
+                const float p = gate[id[0] * n + j];
                 ids[id[0] * used + at] = j;
                 weights[id[0] * used + at++] = p;
                 sum += p;
