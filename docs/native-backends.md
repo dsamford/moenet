@@ -1,0 +1,157 @@
+# Native GPU backends: design
+
+Goal: run moenet's routed layers with CUDA, HIP and SYCL kernels instead of llama.cpp's Vulkan kernels. The Vulkan
+worker stays, unchanged, as the fallback for every other card.
+
+Interface: [`runtime/backend/moenet_backend.h`](../runtime/backend/moenet_backend.h), version 1. It is frozen and only
+grows. It contains the exact arithmetic, so it is also the specification for a new backend.
+
+## Parts
+
+| Part | Contents |
+|---|---|
+| `moenet-segment-native` | Pipe protocol, GGUF reader, position checks, choice of backend. Loads neither Vulkan nor llama.cpp |
+| `libmoenet_cpu` | Plain arithmetic. The reference for every device path |
+| `libmoenet_hip`, `_cuda`, `_sycl` | One library per vendor, each with a baseline path and faster paths |
+| `moenet-native-check` | Self-test for testers. Needs no model files |
+
+The worker keeps the RDG3 ready frame, the 16-byte headers and the float32 residuals of today's worker, so the
+JavaScript side, the network protocol and an unmodified peer do not change.
+
+**Choosing a backend.** The JavaScript side starts the worker with a device called `Vulkan<N>` and removes every
+`MOENET_*` variable from its environment. The native worker therefore accepts that name and reads its own variables:
+
+| Variable | Meaning |
+|---|---|
+| `MNB_BACKEND` | `hip`, `cuda`, `sycl`, `cpu` or `vulkan`. Default: the first native backend that supports the card, else Vulkan |
+| `MNB_PATH` | `baseline` or another path name. An unusable path is an error, never a silent change |
+| `MNB_DEVICE` | Device index inside the backend, when it differs from the `Vulkan<N>` number |
+
+Vulkan and native device numbers can differ. Before the native worker replaces the installed one, the mapping must be
+shown to be right on a machine with several cards, or `MNB_DEVICE` must be required there. The fallback starts the
+untouched Vulkan worker before anything is read from the pipe. The CPU backend is never chosen automatically.
+
+## Paths
+
+Every backend starts with one **baseline** path that runs the whole model and uses only what all its targets have.
+Faster paths sit on top, are offered only when the capability query finds the features, and can always be replaced by
+the baseline with `MNB_PATH`. Tuning for a card waits until somebody can test on it, except RDNA4.
+
+## Numbers and storage
+
+- Weights are never rounded or requantized. A backend may repack a tensor if every value stays exact.
+- Experts stay in their 4-bit codes on the card and are widened to int8 in registers. Single-expert products are limited
+  by memory bandwidth, so 8-bit storage would cost speed. It also makes the matrices that do not fit one scale per row
+  ordinary cases: the scale per 32 values is kept.
+- Q8_0 layers keep one weight scale per 32 values, and every input gets one run-time scale per 32 values.
+- FP8 and FP4 are optional capabilities. Neither the interface nor the storage needs them.
+- Differences from llama.cpp: the input scale stays binary32 (llama.cpp's CPU code rounds it to binary16), and BF16
+  weights multiply binary32 inputs (llama.cpp's CPU code rounds those inputs to BF16). Both are more exact.
+
+## State and rollback
+
+Attention keys, values and index keys are stored by position, so moving the end back is enough. A recurrent layer keeps
+a snapshot of its state after each of the last `max_rollback + 1` rows, about 1 MB each, and rollback selects one.
+Nothing is recomputed, so rollback is bit-identical by construction. With 7 positions this costs about 8 MB per
+recurrent layer.
+
+## Small cards and testers
+
+`mnb_segment_create` takes any number of consecutive blocks from one. One routed block needs about 1.8 GB of weights
+plus its state (estimate from the file sizes), so it fits a card with 3 GB free. `moenet-native-check` builds a small
+model from generated codes and scales, compares every operation and whole blocks with the CPU reference, tests rollback
+and prints the card, the path, the result and a short speed figure. It prints no serial numbers, addresses, host names
+or paths.
+
+On a shared card: do not start above 62 C, and pause at 77 C.
+
+## Pass limits
+
+Set on 2026-12-29, before any device kernel existed. `err` is the L2 norm of the difference divided by the L2 norm of
+the CPU reference, per row.
+
+| Check, from the same input | Limit |
+|---|---|
+| LINEAR, every tensor type | err <= 1e-5 for every row |
+| ROUTER | same experts, unless the scores at the cut differ by less than 1e-6; weights err <= 1e-5 |
+| MIXER, FFN | err <= 1e-3 for every row |
+| One whole block | err <= 1e-3 for 99% of rows. The others must be explained by a different expert or key at the cut |
+| Rollback, repeated runs on one card and path | bit-identical |
+| Whole segment, real inputs | median err <= 1e-2, and cosine >= 0.99 for 99% of rows |
+| Against llama.cpp's CPU output | median err not above 1.1 times that of today's Vulkan worker |
+
+The second quantization inside FFN can turn a tiny difference into a different code, hence 1e-3 there. If a limit
+fails, it is reported as failed. It is not widened to fit.
+
+## Support table
+
+States: **tested** on that card, **path tested** (the same path ran correctly on another card), **compiled only**,
+**not built**. Only the first means that a card is known to work.
+
+| Target | Matrix unit for int8 | int8 dot product | Vendor support | Planned paths | State |
+|---|---|---|---|---|---|
+| CPU | - | - | - | reference | not built |
+| RDNA4 gfx1200, gfx1201 | WMMA | yes (`sudot4`) | ROCm | matrix, dot, baseline | not built |
+| RDNA3 gfx1100-1103, 1150-1153 | WMMA, gfx11 operand form | yes (`sudot4`) | ROCm, most | dot, baseline | not built |
+| RDNA2 gfx1030-1036 | none | yes (`sdot4`) | ROCm: gfx1030 only | dot, baseline | not built |
+| RDNA1 gfx1011, gfx1012 | none | yes (`sdot4`) | not listed | dot, baseline | not built |
+| RDNA1 gfx1010, gfx1013 | none | **none** | not listed | baseline | not built |
+| Vega 20 gfx906 | none | yes (`sdot4`) | not listed | dot, baseline | not built |
+| CDNA gfx908, 90a, 942, 950 | MFMA | yes (`sdot4`) | ROCm | dot, baseline | not built |
+| CUDA Ampere sm_80, sm_86 | tensor cores, int8 | see below | CUDA | matrix, baseline | not built |
+| CUDA Ada sm_89 | tensor cores, int8 | see below | CUDA | matrix, baseline | not built |
+| CUDA Hopper sm_90 | tensor cores, int8 | see below | CUDA | matrix, baseline | not built |
+| CUDA Blackwell sm_100, sm_120 | tensor cores, int8 | see below | CUDA | matrix, baseline | not built |
+| SYCL Xe1 Arc Alchemist (dg2) | XMX | see below | oneAPI | matrix, baseline | not built |
+| SYCL Xe2 Battlemage (bmg) | XMX | see below | oneAPI | matrix, baseline | not built |
+| SYCL Xe-LP (tgl, dg1, rkl, adl) | none | see below | - | baseline | not built |
+
+Where this comes from:
+- AMD instructions: each builtin was compiled for each target with the ROCm 10.1 clang. Dot product support is not
+  uniform inside RDNA1. The generic targets `gfx9-generic` and `gfx10-1-generic` have no dot product either, so a
+  generic code object serves only the baseline there. FP8 matrix instructions compile for gfx1200 and gfx1201 only
+  among those tried. Not tried one by one: gfx1033, 1035, 1036, 1152 and 1153, which are taken from their group.
+- "Vendor support": AMD's list for ROCm 10.2. "Not listed" cards may still work, without AMD's support.
+- Vega 20 is not CDNA in AMD's naming (CDNA starts at gfx908). It is a target because the project asks for it.
+- Ampere: NVIDIA's table for compute capability 8.6 (RTX 3090) has INT8, INT4, BF16, FP16 and TF32 tensor core inputs
+  and no FP8, FP6 or FP4. sm_80 and sm_86 also differ in shared memory (163 KB against 99 KB per block), so tile and
+  buffer sizes come from the device query.
+- Intel: the matrix extension lists int8 for dg2 and bmg (N 16, K 32, M up to 8). Devices without XMX are not in its
+  tables and using it there throws, so Xe-LP must never reach that code. Kernels ask `matrix_combinations` first.
+- Dot products on CUDA and Intel cards were not looked up. Their authors fill in those cells from vendor documents.
+
+## What can break a card we have not seen
+
+| Risk | Rule |
+|---|---|
+| wave32 or wave64, SIMD16 or SIMD32 | The baseline does not depend on the size. Other paths ask for one and check it |
+| Limit per allocation | One buffer per tensor, and experts split when `max_allocation` is smaller |
+| No 64-bit atomics | None are used |
+| Alignment | Host pointers have 4-byte alignment. 34- and 17-byte blocks are split into aligned arrays at load |
+| No FP16 or BF16 arithmetic | The baseline converts with integer operations and computes in binary32 |
+| Display watchdog | On `MNB_IS_DISPLAY` devices no submission may run for more than about 100 ms, loading and warm-up included |
+| No large BAR | Uploads and downloads use staging copies, never direct writes to device memory |
+| Driver differences | Kernels are built ahead of time. The report prints the driver version, and features are queried |
+| Division and denormals | Quantization needs correctly rounded division. Each backend sets the compiler flag and the check covers it |
+
+A target that cannot be run here is built with the vendor's compiler for that exact architecture, and the generated
+code is searched for instructions the target does not have. That proves only that it compiles.
+
+## Moving the coordinator's parts over later
+
+The coordinator's card still runs blocks 0-2, 38 and 39, the embedding, the output head and the MTP head in llama.cpp.
+Not built, but the interface leaves room for it:
+- Blocks 0-2, 38 and 39 are already covered: recurrent mixers with a dense or no feed-forward part.
+- `MNB_PART_EMBED`, `_HEAD` and `_MTP` are reserved. They need added functions for token IDs in, and logits or the best
+  candidates out, plus tensors without a block number (`token_embd`, `output`, `output_norm`, `hc_head_read`).
+- The MTP block uses the attention and routed parts described here, without the residual streams. It also needs
+  `eh_proj`, its norms and its own cache.
+- The embedding and the output head are the same in the main and MTP files, so one copy can serve both.
+- Sampling, the tokenizer and the draft policy live in the decoder, which would have to be separated from llama.cpp.
+  That is the larger part of the work.
+
+## Licences
+
+moenet is MIT. Radiance and the Glint decision server are Apache-2.0. Code taken from either keeps its notice, is marked
+as changed, and is listed in `THIRD_PARTY_NOTICES.md` with the Apache licence text (and Radiance's NOTICE entries that
+apply).
