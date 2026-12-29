@@ -247,6 +247,21 @@ Speed on that card, **limited to 150 W (its default is 450 W)**, median ms per b
 
 Continuous work is slower because the card reaches its power limit and lowers its clock. Nothing has been tuned yet.
 
+Against moenet's Vulkan worker on the same card, also at 150 W: the same 7 routed layers (blocks 12-19), back to back, median
+ms per batch. Both were measured within a few minutes, with many other jobs on the CPU:
+
+| Backend | 1 row | 2 | 4 | 8 | 16 |
+|---|---|---|---|---|---|
+| Vulkan, from position 256 | 3.3 | 3.5 | 5.2 | 9.0 | 13.4 |
+| Vulkan, from position 2,304 | 2.6 | 3.3 | 5.6 | 9.4 | 13.7 |
+| CUDA, `matrix`, from position 2,048 | 2.7 | 3.0 | 3.7 | 4.8 | 7.4 |
+
+So CUDA takes about half the time at 8 and 16 rows and gains little at 1 and 2. The Vulkan times include the worker's own
+hand-over of a batch and vary more from batch to batch. Neither backend has been timed at the card's full power.
+
+GPU timestamps for 16 rows, 7.0 ms of kernels in total: expert products 2.1, other 8-bit products 1.2, attention scores and
+values 1.4, residual streams 0.5, router 0.8 with its product and grouping, recurrent state 0.4, everything else about 0.6.
+
 Not done: a run on any other card, the Windows build, and a run behind the JavaScript side.
 
 ## What can break a card we have not seen
