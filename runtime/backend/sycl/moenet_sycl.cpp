@@ -1084,6 +1084,19 @@ int mnb_device_query(int index, mnb_device_info *info) {
     });
 }
 
+int mnb_device_location(int index, char *out, size_t size) {
+    return guard(nullptr, [&] {
+        if (!out || !size) fail("no place for the location");
+        const sycl::device &d = device_at(index);
+        if (!d.has(sycl::aspect::ext_intel_pci_address)) fail("this driver does not report the PCI address");
+        std::string at = d.get_info<sycl::ext::intel::info::device::pci_address>();
+        for (char &c : at) if (c >= 'A' && c <= 'F') c = (char) (c + 32);
+        if (at.size() != 12) fail("unexpected form of the PCI address");
+        if (at.size() >= size) fail("the location needs %zu bytes", at.size() + 1);
+        put(out, size, at);
+    });
+}
+
 int mnb_open(const mnb_open_options *options, mnb_device **device) {
     return guard(nullptr, [&] {
         if (!device) fail("no place for the device");
