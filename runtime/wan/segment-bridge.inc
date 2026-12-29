@@ -50,7 +50,7 @@ extern "C" __declspec(dllexport) bool moenet_seed_prefix_rows(llama_context *ctx
 namespace {
 int worker_first=-1,worker_last=-1;
 int shard_first=-1,shard_last=-1;
-bool coordinator=false,chain=false;
+bool coordinator=false,chain=false,normalized=false;
 int position=0,batch_rows=0,segment_capacity=0;
 float *source_rows=nullptr,*result_rows=nullptr;
 int feeds=0,captures=0;
@@ -69,20 +69,22 @@ int span_end(int first) {
         default: return -1;
     }
 }
-size_t stream_bytes(ggml_tensor *t) {
-    if(!ggml_is_contiguous(t)||t->type!=GGML_TYPE_F32||t->ne[0]!=3||t->ne[1]!=3072*batch_rows||
-       ggml_nbytes(t)!=size_t(36864)*batch_rows||!t->data) fail("invalid Nano residual streams");
+size_t stream_bytes(ggml_tensor *t,bool hidden=false) {
+    const int width=hidden?moenet_native::hidden_width:moenet_native::stream_width;
+    if(!ggml_is_contiguous(t)||t->type!=GGML_TYPE_F32||t->ne[0]!=(hidden?width:3)||
+       t->ne[1]!=(hidden?batch_rows:3072*batch_rows)||
+       ggml_nbytes(t)!=sizeof(float)*width*batch_rows||!t->data) fail("invalid Nano stream shape");
     return ggml_nbytes(t);
 }
 void feed_streams(ggml_tensor *dst,int ith,int,void *) {
     if(ith) return;
     if(!source_rows||feeds++) fail("invalid segment entry");
-    std::memcpy(dst->data,source_rows,stream_bytes(dst));
+    std::memcpy(dst->data,source_rows,stream_bytes(dst,normalized && phase==2));
 }
 void capture_streams(ggml_tensor *dst,int ith,int,void *) {
     if(ith) return;
     if(!result_rows||captures++||feeds!=(phase==1?0:1)) fail("invalid segment exit");
-    std::memcpy(result_rows,dst->src[0]->data,stream_bytes(dst->src[0]));
+    std::memcpy(result_rows,dst->src[0]->data,stream_bytes(dst->src[0],worker_first==38));
     static_cast<float *>(dst->data)[0]=0.f;
 }
 Link &coordinator_link() {
@@ -93,13 +95,13 @@ struct Sent {uint32_t header[4];};
 std::deque<Sent> sent;
 size_t window_bytes(int pos,int rows) {
     if(!coordinator||!chain||!moenet_native::valid_window(pos,rows,segment_capacity)) fail("invalid split batch");
-    return size_t(36864)*rows;
+    return sizeof(float)*moenet_native::stream_width*rows;
 }
 void span_forward(ggml_tensor *dst,int ith,int,void *tag) {
     if(ith) return;
     Link &link=coordinator_link();
     std::lock_guard<std::mutex> lock(link.mutex);
-    if(!sent.empty()) fail("blocking segment call during a pipelined batch");
+    if(normalized || !sent.empty()) fail("blocking segment call during a pipelined batch");
     const auto first=uint32_t(reinterpret_cast<uintptr_t>(tag));
     const auto n=stream_bytes(dst);
     if(n!=stream_bytes(dst->src[0]) || span_end(first)<0 || (chain&&first!=3) || batch_rows<1)
@@ -143,13 +145,27 @@ extern "C" __declspec(dllexport) void moenet_segments(int first) {
         return value&&std::strcmp(value,"1")==0;
     };
     chain=enabled("MOENET_COMPACT")&&enabled("MOENET_CHAIN");
+    normalized=moenet_native::return_head();
+    if(normalized && (!chain || !std::getenv("MOENET_STRICT_GPU"))) fail("return head requires strict V4 chain");
     shard_first=shard_last=-1;
-    if(first==0) coordinator=true;
+    if(first==0) {
+        coordinator=true;
+        if(normalized) shard_first=moenet_native::spine_without_tail;
+    }
     else {
         worker_last=span_end(first);
         if(worker_last<0) fail("unrecognized segment");
         worker_first=first;
     }
+}
+extern "C" __declspec(dllexport) bool moenet_returns_head() {return normalized;}
+// The final dense layers use a separate GGUF and memory context on the
+// last worker. They consume no routed IDs and no other shard may claim them.
+extern "C" __declspec(dllexport) void moenet_tail_worker() {
+    if(!normalized || coordinator || worker_last!=37) fail("invalid tail worker");
+    shard_first=shard_last=-1;
+    worker_first=38;
+    worker_last=39;
 }
 // A strict worker may own only an intersection with this V4 file. Reapply
 // the same selection before building or executing each persistent context.
@@ -164,9 +180,11 @@ extern "C" __declspec(dllexport) void moenet_slice(int begin,int end) {
     worker_last=part.last();
 }
 bool moenet_partial_shard() {
-    return shard_first>=0 && (worker_first!=shard_first || worker_last!=shard_last);
+    return shard_first==moenet_native::spine_without_tail ||
+           (shard_first>=0 && (worker_first!=shard_first || worker_last!=shard_last));
 }
 bool moenet_skip_tensor(const char *name) {
+    if(shard_first==moenet_native::spine_without_tail) return moenet_native::tail_tensor(name);
     // The site verifies the complete file digest. Independently reject a
     // misplaced file instead of treating its tensors as an unassigned slice.
     const std::string_view key(name);
@@ -209,7 +227,7 @@ extern "C" __declspec(dllexport) void moenet_submit(int pos,int rows,const float
 }
 // Replies must arrive in submission order. Any other header ends the process.
 extern "C" __declspec(dllexport) void moenet_collect(int pos,int rows,float *streams) {
-    const auto n=window_bytes(pos,rows);
+    const auto n=window_bytes(pos,rows)/(normalized?3:1);
     Link &link=coordinator_link();
     std::lock_guard<std::mutex> lock(link.mutex);
     if(sent.empty()||sent.front().header[3]!=moenet_native::encode_window(pos,rows)) fail("unexpected segment reply");
@@ -221,6 +239,8 @@ extern "C" __declspec(dllexport) void moenet_collect(int pos,int rows,float *str
     sent.pop_front();
 }
 bool moenet_worker() { return worker_first>0; }
+bool moenet_normalizes() { return worker_first==38; }
+bool moenet_project_only() { return normalized && coordinator; }
 bool moenet_compact() { return (coordinator||moenet_worker()) && std::getenv("MOENET_COMPACT")!=nullptr; }
 bool moenet_head() { return phase==1; }
 bool moenet_tail() { return phase==2; }
@@ -234,11 +254,15 @@ int moenet_span_end(int layer) {
     if(!coordinator) return -1;
     // The loader and the graph skip the same interval. The coordinator
     // exchanges a single MSG1 frame pair with the chain at block 3.
-    if(chain) return layer==3?37:-1;
+    if(chain) return layer==3?(normalized?39:37):-1;
     return span_end(layer);
 }
 
 ggml_tensor *moenet_segment_input(ggml_context *ctx,int rows,ggml_tensor **args,int count) {
+    if(moenet_project_only()) {
+        if(!moenet_tail()) fail("normalized reply outside projection graph");
+        return ggml_custom_4d(ctx,GGML_TYPE_F32,3072,rows,1,1,args,count,feed_streams,1,nullptr);
+    }
     return ggml_custom_4d(ctx,GGML_TYPE_F32,3,3072*rows,1,1,args,count,feed_streams,1,nullptr);
 }
 ggml_tensor *moenet_segment_output(ggml_context *ctx,ggml_tensor *streams) {

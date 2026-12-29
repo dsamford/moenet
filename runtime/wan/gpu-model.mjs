@@ -25,6 +25,10 @@ const mxfp4={
   ]
 };
 
+// Deterministic subset of the pinned MXFP4 spine, described in split.mjs.
+export const gpuTail=Object.freeze({file:'nano-tail-mxfp4.gguf',bytes:311211040,
+  sha256:'21b9701a6f192adab905e1afa35bfaee3425bd27e379cb85737dcd9b5519a914'});
+
 const targets=[iq2,mxfp4];
 for(const model of targets) {
   model.files.forEach(Object.freeze);

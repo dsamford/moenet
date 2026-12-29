@@ -1,12 +1,16 @@
+import {createHash} from 'node:crypto';
+import {readFile} from 'node:fs/promises';
+import {pathToFileURL} from 'node:url';
+
 // Offline, deterministic checks of the public Northport exercise. A claim
 // counts only when it can be associated with an explicit dispatch number.
 // Unseen, incomplete and unrecognized fields are unknown, not wrong.
 function keyFor(prompt) {
   const rows=new Map();
   const pattern=/Dispatch (\d+), ([^.]+)\. The (\d\d:\d\d) inspection recorded (\d+) passengers waiting and (\d+) open bays\. ([^.]+)\. (No further action is required|The special recovery word is ([A-Z]+))\./g;
-  for(const [,id,station,time,p,b,maintenance,action,word] of prompt.matchAll(pattern)) {
+  for(const [source,id,station,time,p,b,maintenance,action,word] of prompt.matchAll(pattern)) {
     if(Number(id)!==rows.size+1) throw Error('Invalid source dispatch sequence');
-    rows.set(Number(id),{station,time,passengers:Number(p),openBays:Number(b),maintenance,
+    rows.set(Number(id),{source,station,time,passengers:Number(p),openBays:Number(b),maintenance,
       action:word?undefined:action,word});
   }
   const request=/recovery words for dispatches (\d+), (\d+) and (\d+), in that order/.exec(prompt);
@@ -83,6 +87,123 @@ function repetitions(tokens,text) {
   return {total16Grams:Math.max(0,tokens.length-15),repeated16Grams,repeatedLines};
 }
 
+// Extended handover gates apply to free generation. A capped answer can
+// demonstrate the requested structure before covering all 48 stations.
+// Report coverage separately and never treat an empty answer as a pass.
+const words=s=>s.toLowerCase().match(/[a-z0-9]+(?:[-':][a-z0-9]+)*/g)??[];
+function promptCopy(prompt,rows,text) {
+  // Do not index the entire million-token filler. Use the public instructions,
+  // dispatches and the fixed depot boilerplate. A single quoted maintenance
+  // sentence is legitimate, so require 24 consecutive source words.
+  const answer=words(text);
+  function overlap(source,width) {
+    const terms=words(source),windows=new Set();
+    for(let i=width;i<=terms.length;i++) windows.add(terms.slice(i-width,i).join(' '));
+    for(let i=width;i<=answer.length;i++) {
+      if(windows.has(answer.slice(i-width,i).join(' '))) return true;
+    }
+    return false;
+  }
+  const instructions=prompt.slice(0,prompt.indexOf('Dispatch 1,'))+
+    prompt.slice(prompt.lastIndexOf('End of handover.'));
+  const thresholds={instructionWords:10,dispatchWords:24};
+  const instructionEcho=overlap(instructions,thresholds.instructionWords);
+  const dispatchCopy=overlap(Array.from(rows.values(),r=>r.source).join(' '),thresholds.dispatchWords);
+  const depotCopy=/the depot supervisor checked the doors seats and mirrors all buses passed inspection/.test(answer.join(' '));
+  return {passed:!instructionEcho&&!dispatchCopy&&!depotCopy,instructionEcho,dispatchCopy,depotCopy,thresholds};
+}
+
+function repetitionGate(tokens,summary) {
+  // Compare identical tokens at every separation. Capping the running match
+  // by that separation prevents a short loop from overlapping itself.
+  let longest=0;
+  for(let gap=1;gap+longest<tokens.length;gap++) {
+    let run=0;
+    for(let i=gap;i<tokens.length;i++) {
+      run=tokens[i]===tokens[i-gap]?run+1:0;
+      longest=Math.max(longest,Math.min(gap,run));
+    }
+  }
+  // Northport repeats field names. Allow brief boilerplate, but flag a
+  // station-sized loop or pervasive repetition in a substantial sample.
+  const fraction=summary.repeated16Grams/Math.max(1,summary.total16Grams);
+  const thresholds={spanTokens:128,minimumWindows:64,windowFraction:0.30};
+  return {passed:longest<thresholds.spanTokens&&
+    (summary.total16Grams<thresholds.minimumWindows||fraction<thresholds.windowFraction),
+    longestRepeatedSpanTokens:longest,repeated16Fraction:fraction,thresholds};
+}
+
+// The public exercise uses two-digit counts. Recognize both "twenty-five"
+// and "twenty five" without requiring a fixed sentence or field order.
+const small='zero one two three four five six seven eight nine ten eleven twelve thirteen fourteen fifteen sixteen seventeen eighteen nineteen'.split(' ');
+const tens='x x twenty thirty forty fifty sixty seventy eighty ninety'.split(' ');
+const numbers=Array.from({length:100},(_,n)=>small[n]??tens[Math.floor(n/10)]+(n%10?' '+small[n%10]:''));
+const spoken=new RegExp('\\b('+[...numbers].reverse().join('|')+')\\b','g');
+function inspectReadback(body,blocks,rows,id,conflicts) {
+  const truth=rows.get(id);
+  const marker=/\b(?:radio(?:\s+(?:read[ -]?back|confirmation))?|read[ -]?back)\s*[:=–—-]\s*/i.exec(body);
+  const readback=marker?body.slice(marker.index+marker[0].length):blocks.length>=3?blocks.at(-1):'';
+  if(!readback) return false;
+  const raw=normalize(readback).replace(/[-‐‑]/g,' ');
+  const numeric=raw.replace(spoken,w=>String(numbers.indexOf(w)));
+  const time=times(raw);
+  for(const [,h,m] of numeric.matchAll(/\b(?:0 )?([01]?\d|2[0-3]) (hundred|[0-5]?\d) (?:hours?|hrs?)\b/g))
+    time.push(h.padStart(2,'0')+':'+(m==='hundred'?'00':m.padStart(2,'0')));
+  const station=Array.from(rows.values(),r=>r.station).filter(name=>raw.includes(normalize(name)));
+  const observed={station,time,passengers:counts(numeric,passengers,false),openBays:counts(numeric,openBays,false)};
+  for(const [field,values] of Object.entries(observed)) {
+    if(values.some(value=>value!==truth[field]))
+      conflicts.push({id,field,expected:truth[field],observed:[...new Set(values)],source:'readback'});
+  }
+  return !/\d/.test(raw)&&
+    Object.values(observed).every(values=>values.length>0)&&/\b(?:action|follow up|recovery|word)\b/.test(raw);
+}
+
+function extendedGates(prompt,rows,parts,text,tokens,quality) {
+  const readbackConflicts=[],unsupportedNoAction=[];
+  // Ignore an optional index of recovery names before Dispatch 1. Full
+  // repeated dispatches, including contradictory claims, remain evidence.
+  const records=parts.slice();
+  while(records.length&&records[0].id!==1) {
+    const {id,body}=records[0],word=rows.get(id)?.word;
+    if(!word||!body.includes(word)||/\b(?:passengers?|bays?|inspection)\b/i.test(body)) break;
+    records.shift();
+  }
+  const ordered=records.every(({id},i)=>rows.has(id)&&id===i+1);
+  const clipped=quality.generation.hitCap&&records.length>0&&!/[.!?]["']?\s*$/.test(records.at(-1).body);
+  const completed=clipped?records.slice(0,-1):records;
+  let labeled=0,readbacks=0,paragraphs=0,inWordRange=0;
+  for(const {id,body} of completed) {
+    const truth=rows.get(id);
+    if(!truth) continue;
+    const brief=body.trim().replace(/\s+\d+[.)]$/,'');
+    const blocks=brief.split(/\n\s*\n/),list=blocks[0];
+    if(/\b(?:inspection(?: time)?|time)\s*[:=–—-]\s*\d\d?:\d\d/i.test(list)&&
+       /\b(?:waiting )?passengers?(?: waiting| count)?\s*[:=–—-]\s*\d/i.test(list)&&
+       /\b(?:open )?bays?(?: open)?\s*[:=–—-]\s*\d/i.test(list)&&
+       /\bmaintenance(?: notes?)?\s*[:=–—-]/i.test(list)&&
+       /\b(?:action|recovery word)(?: required)?\s*[:=–—-]/i.test(list)) labeled++;
+    const count=words(brief).length+2; // Include "Dispatch N".
+    if(count>=100&&count<=120) inWordRange++;
+    if(blocks.length>=3&&blocks.slice(-2).every(p=>/[.!?]/.test(p)&&words(p).length>=5)) paragraphs++;
+    if(inspectReadback(brief,blocks,rows,id,readbackConflicts)) readbacks++;
+    if(truth.word&&/\bno (?:further )?action\b/i.test(brief)) unsupportedNoAction.push(id);
+  }
+  const checked=completed.length;
+  const instructionCompliance={
+    passed:quality.recovery.exact&&ordered&&checked>0&&
+      (quality.generation.hitCap||checked===rows.size)&&!unsupportedNoAction.length&&
+      [labeled,readbacks,paragraphs,inWordRange].every(n=>n===checked),
+    checked,excludedPartial:clipped,ordered,labeled,readbacks,paragraphs,inWordRange,unsupportedNoAction
+  };
+  const checks={instructionCompliance,promptCopy:promptCopy(prompt,rows,text),
+    contradictions:{passed:!quality.conflicts.length&&!readbackConflicts.length,
+      fieldConflicts:quality.conflicts,readbackConflicts},
+    repetition:repetitionGate(tokens,quality.repetition)};
+  const failed=Object.keys(checks).filter(name=>!checks[name].passed);
+  return {passed:!failed.length,failed,checks};
+}
+
 export function scoreHandover(fixture,row) {
   const {rows,expected}=keyFor(fixture.inputs.check);
   const {stop,tokens}=row;
@@ -143,7 +264,7 @@ export function scoreHandover(fixture,row) {
     summary.accuracy=observed?summary.correct/observed:null;
   }
   const order=parts.map(p=>p.id);
-  return {kind:'moenet-handover-quality-v1',
+  const quality={kind:'moenet-handover-quality-v1',
     generation:{requested:fixture.cap,generated:tokens.length,stop,hitCap:capped},
     recovery:recoveryWords(text,expected),
     coverage:{expected:rows.size,mentioned:claims.size,complete,fullyCorrect,missing,partial,
@@ -153,4 +274,31 @@ export function scoreHandover(fixture,row) {
     verbatim:{maintenance:verbatimMaintenance,maintenanceExpected:rows.size,
       action:verbatimAction,actionExpected:actionCount},
     repetition:repetitions(tokens,text)};
+  if(fixture.extended) quality.gates=extendedGates(fixture.inputs.check,rows,parts,text,tokens,quality);
+  return quality;
+}
+
+// Recompute from the saved text and tokens, including reports predating
+// these gates. Never rely on cached quality results or a caller's answer key.
+export async function scoreSavedHandover(report) {
+  const {stageFixture}=await import('./native-long.mjs');
+  if(report?.workload!=='extended-handover'||!Array.isArray(report.tokens)||
+     report.generatedTokens!==report.tokens.length||!report.tokens.every(id=>Number.isInteger(id)&&id>=0&&id<262144))
+    throw Error('Expected an extended handover report');
+  const fixture=await stageFixture(report.promptTokens,report.outputTokens,true);
+  if(createHash('sha256').update(fixture.inputs.check).digest('hex')!==report.promptSha256)
+    throw Error('Report prompt does not match the Northport exercise');
+  return scoreHandover(fixture,report);
+}
+
+// node tools/gpu-quality.mjs REPORT.json [REPORT.json ...]
+if(process.argv[1]&&pathToFileURL(process.argv[1]).href===import.meta.url) {
+  const files=process.argv.slice(2),results=[];
+  if(!files.length) throw Error('Supply one or more extended handover reports');
+  for(const file of files) {
+    const quality=await scoreSavedHandover(JSON.parse(await readFile(file,'utf8')));
+    results.push({file,quality});
+    if(!quality.gates.passed) process.exitCode=1;
+  }
+  console.log(JSON.stringify(results,null,2));
 }

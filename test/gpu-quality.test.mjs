@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import {createHash} from 'node:crypto';
 import {stageFixture,stageContext,stages,maxStageOutput} from '../tools/native-long.mjs';
 import {maxContext} from '../runtime/wan/network.mjs';
-import {scoreHandover} from '../tools/gpu-quality.mjs';
+import {scoreHandover,scoreSavedHandover} from '../tools/gpu-quality.mjs';
 
 const fixture=await stageFixture(16384,256);
 const answer='ORCHID, LANTERN, COPPER.';
@@ -111,4 +111,81 @@ test('repeated lines and repeated token windows are visible as independent diagn
   assert.deepEqual(q.repetition,{total16Grams:17,repeated16Grams:16,repeatedLines:1});
   assert.equal(q.fields.passengers.correct,1);
   assert.deepEqual(q.coverage.duplicates,[1]);
+});
+
+const extended=await stageFixture(16384,256,true);
+const brief=answer+'\n1. Dispatch 1, Alder Grove. Inspection time: 06:00. '+
+  'Passengers waiting: 8. Open bays: 1. Maintenance notes: A new shelter panel is scheduled for Thursday. '+
+  'Required action: No further action is required.\n\n'+
+  'The inspection at Alder Grove recorded eight people waiting to travel and a single open bay at the station. '+
+  'The maintenance team has scheduled a new panel for the shelter on Thursday. '+
+  'That is the maintenance item recorded for the incoming shift in the inspection report. No additional action is required at the station.\n\n'+
+  'Radio readback: Alder Grove, inspection at zero six hundred hours, eight passengers waiting, one open bay, no further action required.';
+const gate=(text,extra)=>sample(text,extra,extended).gates;
+
+test('extended instructions are scored per finished station and tolerate paraphrase',()=>{
+  const clipped=brief+'\n2. Dispatch 2, Bell Quarry. Inspection time: 06:';
+  const good=gate(clipped);
+  assert.equal(good.passed,true);
+  assert.deepEqual(good.failed,[]);
+  assert.equal(good.checks.instructionCompliance.checked,1);
+  assert.equal(good.checks.instructionCompliance.excludedPartial,true);
+  assert.equal(gate(brief.replace('Radio readback:', 'Read-back —')).passed,true);
+  assert.deepEqual(gate(brief,{stop:'eog'}).failed,['instructionCompliance']);
+  for(const text of [answer,brief.replace('Inspection time: 06:00.', 'Six in the morning.'),
+      brief.replaceAll('\n\n',' '),brief.replace('eight passengers','8 passengers'),
+      brief.replace('ORCHID','COPPER'),brief.replace('Dispatch 1','Dispatch 2'),
+      brief.replace('The inspection at Alder Grove recorded eight people waiting to travel and a single open bay at the station. ','')])
+    assert.equal(gate(text).checks.instructionCompliance.passed,false);
+  assert.equal(sample(brief).gates,undefined);
+});
+
+test('the prompt itself cannot supply a valid readback and copied sources fail even once',()=>{
+  const prompt=extended.inputs.check;
+  const instructions=prompt.slice(prompt.indexOf('Write 100 to 120 words'));
+  const copied=gate(answer+' '+prompt.slice(prompt.indexOf('Dispatch 1,'),prompt.indexOf('Dispatch 2,'))+
+    instructions.toUpperCase().replaceAll(',',''));
+  assert.equal(copied.checks.promptCopy.instructionEcho,true);
+  assert.equal(copied.checks.promptCopy.dispatchCopy,true);
+  assert.equal(copied.checks.instructionCompliance.readbacks,0);
+  assert.equal(gate(brief).checks.promptCopy.passed,true);
+  assert.equal(gate(brief+' The depot supervisor checked the doors, seats and mirrors. All buses passed inspection.')
+    .checks.promptCopy.depotCopy,true);
+});
+
+test('spoken readback errors and contradictory repeated dispatches fail independently',()=>{
+  const wrongStation=gate(brief.replace('Radio readback: Alder Grove','Radio readback: Bell Quarry'));
+  assert.deepEqual(wrongStation.checks.contradictions.readbackConflicts,
+    [{id:1,field:'station',expected:'Alder Grove',observed:['Bell Quarry'],source:'readback'}]);
+  const mistaken=brief.replace('zero six hundred','zero seven hundred').replace('one open bay','twenty-five open bays');
+  const result=gate(mistaken);
+  assert.deepEqual(result.failed,['contradictions']);
+  assert.deepEqual(result.checks.contradictions.readbackConflicts,[
+    {id:1,field:'time',expected:'06:00',observed:['07:00'],source:'readback'},
+    {id:1,field:'openBays',expected:1,observed:[25],source:'readback'}
+  ]);
+  const duplicate=gate(brief+'\nDispatch 1, Alder Grove. There are now 9 passengers.');
+  assert.equal(duplicate.checks.contradictions.passed,false);
+  assert.deepEqual(duplicate.checks.contradictions.fieldConflicts,
+    [{id:1,field:'passengers',expected:8,observed:[8,9]}]);
+  assert.equal(duplicate.checks.instructionCompliance.ordered,false);
+});
+
+test('repetition gate detects non-overlapping long loops and repeated short windows',()=>{
+  const block=Array.from({length:128},(_,i)=>i);
+  const long=gate(brief,{tokens:[...block,...block]});
+  assert.deepEqual(long.failed,['repetition']);
+  assert.equal(long.checks.repetition.longestRepeatedSpanTokens,128);
+  const short=gate(brief,{tokens:Array(100).fill(123),stop:'eog'});
+  assert.equal(short.checks.repetition.longestRepeatedSpanTokens,50);
+  assert.equal(short.checks.repetition.passed,false);
+});
+
+test('offline grading verifies the prompt and recomputes gates on pre-gate reports',async()=>{
+  const report={workload:'extended-handover',promptTokens:16384,promptSha256:hash(extended),outputTokens:256,
+    generatedTokens:256,stop:'cap',text:brief,tokens:Array.from({length:256},(_,i)=>i),quality:{gates:{passed:false}}};
+  assert.deepEqual(await scoreSavedHandover(report),sample(brief,{},extended));
+  await assert.rejects(scoreSavedHandover({...report,promptSha256:hash(fixture)}),/prompt/);
+  await assert.rejects(scoreSavedHandover({...report,workload:undefined}),/handover/);
+  await assert.rejects(scoreSavedHandover({...report,generatedTokens:3}),/handover/);
 });

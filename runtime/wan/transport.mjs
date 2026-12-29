@@ -7,7 +7,7 @@ import {segmentReady} from './native-profile.mjs';
 import {randomBytes, timingSafeEqual} from 'node:crypto';
 import {createServer} from 'node:net';
 import {fileURLToPath} from 'node:url';
-import {header,ledger,shape,profiles,routed,segmentRowBytes} from './network.mjs';
+import {header,ledger,shape,profiles,routed,segmentRowBytes,replySize} from './network.mjs';
 import {encodeResidual,decodeResidual} from './residual.mjs';
 import {gpuBin} from './gpu-bin.mjs';
 import {gpuTimingEnabled,nativeEnvironment} from './gpu-env.mjs';
@@ -121,6 +121,13 @@ function openWorker(owner,model,threads,options) {
   const args=workerArguments(owner,model,threads,options);
   const env=nativeEnvironment(strictGpu?device:undefined);
   const maxDraft=gpuDraftWindow(owner.maxDraft);
+  const returnHead=options.tailPath!==undefined;
+  if(returnHead) {
+    if(!strictGpu||!chain||!compact||blocks.at(-1)!==37||!options.tailPath)
+      throw Error('Head return requires the final strict GPU segment');
+    env.MOENET_RETURN_HEAD='1';
+    env.MOENET_TAIL_GGUF=options.tailPath;
+  }
   if(strictGpu&&maxDraft!==3) env.MOENET_GPU_DRAFTS=String(maxDraft);
   // Emit native per-worker segment times on both hosts, including Linux.
   // Keep these diagnostics local and independent of Windows memory policy.
@@ -175,7 +182,7 @@ function openWorker(owner,model,threads,options) {
         if(segment) {
           if(b.toString('latin1',0,4)!==(strictGpu?'RDG3':'RDY2')) throw Error('Rebuild the native segment worker');
           const extra=await limited(read(16),10000);
-          metadata=segmentReady(Buffer.concat([b,extra]),{blocks,context,device,strictGpu,rows,maxDraft});
+          metadata=segmentReady(Buffer.concat([b,extra]),{blocks,context,device,strictGpu,rows,maxDraft,returnHead});
           return;
         }
         if(b.toString('hex',0,4)!=='52445931'||b.readUInt32LE(4)!==blocks.length)
@@ -198,6 +205,7 @@ function openWorker(owner,model,threads,options) {
 }
 
 export async function startCluster(owners,model,threads,connect=null,peerClock=null,route=null) {
+  if(route?.returnHead&&!(route.depth>1)) throw Error('Head return requires a pipelined GPU route');
   const segments=owners.some(o=>o.segment===true);
   const compact=owners.some(o=>o.compact===true);
   const compressed=!route && owners.some(o=>o.codec!==undefined);
@@ -271,7 +279,7 @@ export async function startCluster(owners,model,threads,connect=null,peerClock=n
       result.catch(flow.fail);
       reply(async()=>{
         const frame=await result;
-        validateReply(raw,frame,info.downBytes);
+        validateReply(raw,frame,route.returnHead?replySize(info.rows,true):info.downBytes);
         // The decoder may submit its next batch as soon as this arrives.
         active--;
         await write(socket,frame);

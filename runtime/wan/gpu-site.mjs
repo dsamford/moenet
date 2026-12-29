@@ -1,6 +1,7 @@
 // One bidirectional TLS session between two site supervisors. The native
 // workers own no listeners, addresses or credentials. They receive frames
 // only over the anonymous stdin/stdout pipes inherited from their parent.
+import {createHash} from 'node:crypto';
 import {stat} from 'node:fs/promises';
 import {freemem} from 'node:os';
 import {join} from 'node:path';
@@ -8,13 +9,18 @@ import {isDeepStrictEqual} from 'node:util';
 import {gpuHello,verifyGpuHello,helloBytes,validateGroups} from './chain-protocol.mjs';
 import {listenChain,dialChain} from './chain-tls.mjs';
 import {digest,validateLayout} from './layout.mjs';
-import {header,finishLedger} from './network.mjs';
+import {header,finishLedger,replySize,segmentRowBytes} from './network.mjs';
 import {lanes,legacyPipeline,pipelineDepth} from './lanes.mjs';
 import {defaultRows,gpuDraftWindow} from './context.mjs';
 import {limit,send} from './peer.mjs';
-import {gpuModel} from './gpu-model.mjs';
+import {gpuModel,gpuTail} from './gpu-model.mjs';
 import {launch,reader,validateReply} from './transport.mjs';
 import {gpuTimingEnabled} from './gpu-env.mjs';
+
+// The hello includes a fresh nonce. Both operators can match their local
+// logs after the run without sending timing data or changing frame sizes.
+const timingId=hello=>createHash('sha256').update(hello).digest('hex').slice(0,32);
+const milliseconds=n=>Number(n.toFixed(3));
 
 async function localWorkers(manifest,site,dir,windows,open) {
   validateGroups(site.owners,site.profile);
@@ -44,6 +50,13 @@ async function localWorkers(manifest,site,dir,windows,open) {
     paths.push(files);
   }
 
+  let tailPath;
+  if(!windows&&local.at(-1).returnHead) {
+    tailPath=join(dir,gpuTail.file);
+    if((await stat(tailPath)).size!==gpuTail.bytes||
+      (site.verifyShard?await site.verifyShard('tail',tailPath,gpuTail):await digest(tailPath)===gpuTail.sha256)!==true)
+      throw Error('Wrong MXFP4 output stage');
+  }
   const workers=[];
   let closing;
   return {
@@ -58,7 +71,7 @@ async function localWorkers(manifest,site,dir,windows,open) {
       for(const [i,owner] of local.entries()) {
         const [model,secondModel,thirdModel]=paths[i];
         if(timing) started.push({ms:performance.now(),freeBytes:freemem()});
-        workers.push(open(owner,model,2,{secondModel,thirdModel,demand:local.length>1}));
+        workers.push(open(owner,model,2,{secondModel,thirdModel,demand:local.length>1,...(tailPath&&owner===local.at(-1)&&{tailPath})}));
       }
       await Promise.all(workers.map(async(worker,i)=>{
         await worker.ready();
@@ -77,7 +90,7 @@ async function localWorkers(manifest,site,dir,windows,open) {
     // while the first computes the next one. Order is the same on each.
     pipeline(flow) {
       const queues=workers.map(()=>flow.lane());
-      return (frame,onStart)=>{
+      return (frame,onStart,trace)=>{
         let result=Promise.resolve(frame);
         for(const [i,worker] of workers.entries()) {
           const input=result;
@@ -86,7 +99,17 @@ async function localWorkers(manifest,site,dir,windows,open) {
             if(i===0) onStart?.();
             // Each IPC span can begin inside a shared GGUF file.
             request.writeUInt32LE(local[i].blocks[0],8);
-            return worker.compute(request,request.length);
+            const size=tailPath&&i===workers.length-1?replySize((request.length-16)/segmentRowBytes,true):request.length;
+            if(!trace) return worker.compute(request,size);
+            // Charge each queue only after its input is available. A
+            // downstream lane may have been reserved before then.
+            const started=performance.now();
+            const output=await worker.compute(request,size);
+            const end=performance.now();
+            trace.workers.push({index:local[i].index,queueMs:milliseconds(started-trace.ready),
+              serviceMs:milliseconds(end-started)});
+            trace.ready=end;
+            return output;
           });
         }
         return result;
@@ -145,6 +168,9 @@ export async function startGpuListener(manifest,site,dir,open=launch,channel) {
       const read=channel?.read??reader(socket,true);
       const hello=await limit(read(helloBytes),timeout);
       verifyGpuHello(hello,manifest,owners);
+      const timing=gpuTimingEnabled();
+      const detailed=timing&&process.env.MOENET_GPU_REMOTE_TIMING==='1';
+      if(timing) console.error('MOENET_GPU_TIMING_ID',timingId(hello));
       await limit(pool.start(),timeout);
       await limit(send(socket,hello),timeout);
       // Receive, compute and reply overlap, each strictly in frame order. The
@@ -174,11 +200,20 @@ export async function startGpuListener(manifest,site,dir,open=launch,channel) {
         const info=inspect(raw,++seq,owners[1]);
         if(checked&&seq===checked+1&&info.position!==0) throw Error('GPU request must restart at zero');
         const frame=Buffer.concat([raw,await next(read(info.upBytes-16))]);
-        const result=compute(frame);
+        const number=seq,arrived=detailed?performance.now():0;
+        const trace=detailed?{ready:arrived,workers:[]}:undefined;
+        const result=compute(frame,undefined,trace);
         pending.push(reply(async()=>{
           const response=await limit(result,timeout);
+          if(response.length!==replySize(info.rows,owners[0].returnHead)) throw Error('Wrong GPU return length');
           response.writeUInt32LE(owners[0].blocks[0],8);
+          // Stop before send. Its callback can overlap the return path.
+          const sending=detailed?performance.now():0;
           await limit(send(socket,response),timeout);
+          if(trace) console.error('MOENET_GPU_REMOTE',JSON.stringify({
+            seq:number,pos:info.position,rows:info.rows,workers:trace.workers,
+            replyQueueMs:milliseconds(sending-trace.ready),remoteMs:milliseconds(sending-arrived)
+          }));
         }));
         if(pending.length===depth) await next(pending.shift());
       }
@@ -225,6 +260,7 @@ function record(owners,profile) {
 // legacy hello covers depths up to 8. Deeper queues require an exact match.
 export async function connectGpuSite(manifest,site,dir,open=launch,channel,depth=1) {
   pipelineDepth(depth);
+  if(site.owners?.[0]?.returnHead&&depth<=1) throw Error('Head return requires pipelined GPU execution');
   const advertised=site.owners?.[0]?.depth??legacyPipeline;
   if((depth>legacyPipeline||advertised>legacyPipeline)&&depth!==advertised)
     throw Error('GPU pipeline depth does not match the site handshake');
@@ -251,11 +287,13 @@ export async function connectGpuSite(manifest,site,dir,open=launch,channel,depth
   // Local application timestamps. A TLS write callback does not mean the
   // peer received a packet, and a chunk can contain multiple TLS records.
   const timing=gpuTimingEnabled();
+  const session=timing?timingId(hello):undefined;
   let previous;
   async function exchange(frame) {
     const started=timing?performance.now():0;
     const raw=Buffer.from(frame.subarray(0,16));
     const info=inspect(raw,++seq,owners[0]);
+    info.downBytes=replySize(info.rows,owners[0].returnHead);
     if(frame.length!==info.upBytes) throw Error('Wrong GPU frame length');
     const number=seq,inFlight=active;
     // Enter every stage now, before the first await, so that all of them see
@@ -302,7 +340,7 @@ export async function connectGpuSite(manifest,site,dir,open=launch,channel,depth
     });
   }
   return {
-    localPipe:true,
+    localPipe:true,returnHead:owners[0].returnHead===true,
     depth,
     async rebalance() {
       if(typeof channel?.rebalance!=='function') throw Error('GPU rebalancing was not negotiated');
@@ -322,6 +360,7 @@ export async function connectGpuSite(manifest,site,dir,open=launch,channel,depth
     begin(profile) {
       if(checking||reload||flow.error||active) throw Error('GPU request still active or route unavailable');
       previous=undefined;
+      if(timing) console.error('MOENET_GPU_TIMING_ID',session);
       recorder=record(owners,profile);
       return recorder;
     },
