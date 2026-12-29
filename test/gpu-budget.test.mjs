@@ -7,6 +7,7 @@ import {join} from 'node:path';
 import {gpuPlan,siteConfig} from '../tools/gpu-plan.mjs';
 import {checkInventory,describeSite} from '../tools/gpu-sites.mjs';
 import {gpuModel} from '../runtime/wan/gpu-model.mjs';
+import {deviceMemory} from '../runtime/wan/gpu-memory.mjs';
 import {mtp} from '../runtime/wan/decoder.mjs';
 import {gpuHello} from '../runtime/wan/chain-protocol.mjs';
 import {startGpuListener} from '../runtime/wan/gpu-site.mjs';
@@ -19,6 +20,28 @@ const plan=gpuPlan(16384,2,'mxfp4');
 const inventory=(site,...free)=>({kind:'moenet-vulkan-info-v1',devices:free.map((freeBytes,i)=>({
   type:'GPU',name:plan.sites[site].gpu,id:'Vulkan'+i,deviceId:'card-'+i,freeBytes,totalBytes:32*2**30
 }))});
+
+test('PCI-matched driver counters can only lower the available VRAM on their own card',async()=>{
+  const info=inventory('windows',31*2**30);
+  info.devices[0].deviceId='0000:01:00.0';
+  const sample=await deviceMemory(info,{smi:async()=>'00000000:02:00.0, 1000\n00000000:01:00.0, 24000\n'});
+  const [card]=checkInventory(sample,windows,plan);
+  assert.equal(card.vulkanFreeBytes,31*2**30);
+  assert.equal(card.memorySource,'vulkan+nvidia-smi');
+  assert.equal(card.budgetBytes,24000*2**20);
+  assert.equal(checkInventory(sample,{...windows,vramLimitBytes:{Vulkan0:23000000000}},plan)[0].budgetBytes,23000000000);
+  for(const smi of [async()=>{throw Error('unavailable');},async()=>'0000:01:00.0, N/A',
+    async()=>'0000:01:00.0, 1\n0000:01:00.0, 3',async()=>'0000:01:00.0, 33000']) {
+    assert.equal((await deviceMemory(info,{smi})).devices[0].freeBytes,31*2**30);
+  }
+  const remote=inventory('linux',29*2**30,30*2**30);
+  remote.devices[0].deviceId='0000:0A:00.0';
+  remote.devices[1].deviceId='0000:0B:00.0';
+  const read=async(bus,key)=>key==='total'?String(32*2**30):String((bus==='0000:0a:00.0'?9:1)*2**30);
+  const amd=await deviceMemory(remote,{platform:'linux',read});
+  assert.deepEqual(amd.devices.map(d=>d.freeBytes),[23*2**30,30*2**30]);
+  assert.deepEqual(amd.devices.map(d=>d.memorySource),['vulkan+amdgpu','vulkan+amdgpu']);
+});
 
 test('a malformed plan cannot pass a VRAM check with an unknown estimate',()=>{
   const broken=structuredClone(plan);

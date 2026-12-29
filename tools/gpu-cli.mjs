@@ -5,6 +5,7 @@ import {createReadStream} from 'node:fs';
 import {readFile} from 'node:fs/promises';
 import {join,resolve} from 'node:path';
 import {setTimeout as delay} from 'node:timers/promises';
+import {deviceMemory} from '../runtime/wan/gpu-memory.mjs';
 import {gpuBin,installRoot,bundleFile} from '../runtime/wan/gpu-bin.mjs';
 import {startServer,joinServer,control,defaultState,defaultPort} from './gpu-registration.mjs';
 import {setupMain} from './gpu-setup.mjs';
@@ -52,8 +53,9 @@ async function main([command,...args]) {
   if(command==='setup') return setupMain(args);
   if(command==='inventory') {
     const bin=join(gpuBin(),'moenet-vulkan-info'+(process.platform==='win32'?'.exe':''));
-    const result=spawnSync(bin,[],{windowsHide:true,stdio:'inherit'});
+    const result=spawnSync(bin,[],{windowsHide:true,stdio:['ignore','pipe','inherit'],encoding:'utf8',timeout:60000});
     if(result.error) throw result.error;
+    if(result.stdout?.trim()) console.log(JSON.stringify(await deviceMemory(JSON.parse(result.stdout))));
     process.exitCode=result.status??1;
     return;
   }

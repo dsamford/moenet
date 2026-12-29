@@ -48,7 +48,7 @@ REQUIRED = {
     "tools/gpu-plan.mjs", "tools/gpu-sites.mjs", "tools/gpu-setup.mjs",
     "tools/gpu-cli.mjs", "tools/gpu-registration.mjs", "runtime/wan/gpu-transfer.mjs",
     "runtime/wan/gpu-site.mjs", "runtime/wan/gpu-bin.mjs", "runtime/wan/gpu-env.mjs",
-    "runtime/wan/lanes.mjs", "runtime/wan/gpu-model.mjs", "runtime/wan/split.mjs",
+    "runtime/wan/lanes.mjs", "runtime/wan/gpu-memory.mjs", "runtime/wan/gpu-model.mjs", "runtime/wan/split.mjs",
     "examples/gpu-windows.json", "examples/gpu-linux.json",
     "examples/gpu-windows-2gpu.json", "examples/gpu-linux-2gpu.json",
 }

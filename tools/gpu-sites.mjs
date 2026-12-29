@@ -5,6 +5,7 @@ import {execFile} from 'node:child_process';
 import {promisify,parseArgs} from 'node:util';
 import {readFile,writeFile,stat,lstat} from 'node:fs/promises';
 import {join} from 'node:path';
+import {deviceMemory} from '../runtime/wan/gpu-memory.mjs';
 import {gpuBin} from '../runtime/wan/gpu-bin.mjs';
 import {checkLayout} from '../runtime/wan/gpu-transfer.mjs';
 export {checkLayout};
@@ -59,6 +60,7 @@ export function checkInventory(inventory,config,plan) {
       `Need ${estimatedVramBytes} bytes, budget ${budgetBytes} bytes, short by ${-slackBytes} byte${slackBytes===-1?'':'s'} `+
       `(free ${gpu.freeBytes}, vramLimitBytes ${vramLimitBytes??'unset'}).`+(memoryWarning?' '+memoryWarning:''));
     return {worker:index,id:device,name:gpu.name,deviceId:gpu.deviceId,
+      ...(gpu.memorySource&&{memorySource:gpu.memorySource,vulkanFreeBytes:gpu.vulkanFreeBytes,driverFreeBytes:gpu.driverFreeBytes}),
       freeBytes:gpu.freeBytes,totalBytes:gpu.totalBytes,vramLimitBytes,budgetBytes,estimatedVramBytes,slackBytes,
       remainingAfterEstimate:slackBytes,...(memoryWarning&&{memoryWarning})};
   });
@@ -104,7 +106,7 @@ async function checkCert(paths,role) {
 async function probeInventory(config,plan) {
   const ext=config.site==='windows'?'.exe':'';
   const info=await promisify(execFile)(join(gpuBin(),'moenet-vulkan-info'+ext),[],{windowsHide:true,timeout:60000});
-  return checkInventory(JSON.parse(info.stdout),config,plan);
+  return checkInventory(await deviceMemory(JSON.parse(info.stdout)),config,plan);
 }
 
 export async function preflight(config,tokens,checkingOnly) {

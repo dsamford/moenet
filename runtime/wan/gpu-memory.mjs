@@ -1,0 +1,63 @@
+// Vulkan's heap budget is process-relative. Where possible bound it by a
+// second, device-wide reading. Never join a second provider by adapter order.
+import {readFile} from 'node:fs/promises';
+import {execFile} from 'node:child_process';
+import {promisify} from 'node:util';
+import {join} from 'node:path';
+
+function pci(value) {
+  const m=/^(?:0000)?([a-f0-9]{4}:[a-f0-9]{2}:[a-f0-9]{2}\.[0-7])$/i.exec(value);
+  return m?.[1].toLowerCase();
+}
+
+async function nvidia() {
+  const bin=process.platform==='win32'?join(process.env.SystemRoot,'System32','nvidia-smi.exe'):'/usr/bin/nvidia-smi';
+  const {stdout}=await promisify(execFile)(bin,['--query-gpu=pci.bus_id,memory.free','--format=csv,noheader,nounits'],
+    {windowsHide:true,timeout:5000});
+  return stdout;
+}
+
+async function sysfs(bus,key) {
+  return readFile('/sys/bus/pci/devices/'+bus+'/mem_info_vram_'+key,'utf8');
+}
+
+export async function deviceMemory(info,{smi=nvidia,read=sysfs,platform=process.platform}={}) {
+  const devices=info.devices;
+  if(!Array.isArray(devices)) throw Error('Missing Vulkan inventory');
+  const counters=new Map();
+  if(devices.some(g=>/NVIDIA/i.test(g.name)&&pci(g.deviceId))) {
+    try {
+      for(const line of (await smi()).trim().split(/\r?\n/)) {
+        const [id,mib,...extra]=line.split(',').map(s=>s.trim()),bus=pci(id);
+        if(!bus||extra.length) continue;
+        // Duplicate physical ids (including some virtual partitions) are ambiguous.
+        counters.set(bus,counters.has(bus)||!/^\d+$/.test(mib)?null:Number(mib)*2**20);
+      }
+    } catch { /* Optional driver utility unavailable. Keep Vulkan's reading. */ }
+  }
+  return {...info,devices:await Promise.all(devices.map(async g=>{
+    const bus=pci(g.deviceId);
+    let driverFreeBytes,source='vulkan';
+    if(bus&&/NVIDIA/i.test(g.name)) {
+      driverFreeBytes=counters.get(bus);
+      source='nvidia-smi';
+    } else if(bus&&platform==='linux'&&/AMD|Radeon|Instinct/i.test(g.name)) {
+      try {
+        const [total,used]=await Promise.all(['total','used'].map(async key=>{
+          const s=(await read(bus,key)).trim();
+          return /^\d+$/.test(s)?Number(s):NaN;
+        }));
+        if(Number.isSafeInteger(total)&&total>0&&Number.isSafeInteger(used)&&used<=total) {
+          driverFreeBytes=total-used;
+          source='amdgpu';
+        }
+      } catch { /* Optional kernel counters unavailable. */ }
+    }
+    const vulkanFreeBytes=g.freeBytes;
+    if(!Number.isSafeInteger(driverFreeBytes)||driverFreeBytes<0||
+       !Number.isSafeInteger(vulkanFreeBytes)||vulkanFreeBytes<0||vulkanFreeBytes>g.totalBytes)
+      return {...g,memorySource:'vulkan'};
+    return {...g,vulkanFreeBytes,driverFreeBytes,memorySource:'vulkan+'+source,
+      freeBytes:Math.min(vulkanFreeBytes,driverFreeBytes)};
+  }))};
+}

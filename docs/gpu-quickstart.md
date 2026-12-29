@@ -85,6 +85,8 @@ The default on **each** GPU is the current driver-reported free VRAM. To reserve
 
 Use IDs from the local `inventory`. The same flag works with `--join`. Each list replaces that site's previous limits in its private `--state` directory. Unlisted local GPUs use their available memory. Use `--vram-limit auto` on startup or reconnect to clear all saved limits. Accepted units are bytes, MB, GB, MiB and GiB. 23 GB equals 23,000,000,000 bytes. For manual site JSON, use a local field such as `"vramLimitBytes": {"Vulkan0": 23000000000}`.
 
+Check `inventory` for `memorySource`. When the PCI bus ID matches, the runtime takes the lower of Vulkan's free estimate and the NVIDIA driver or Linux AMDGPU counter. Without a matching counter it uses Vulkan alone. If the driver reports the full capacity as free, set a conservative limit.
+
 The site compares estimated weights, context state and score scratch against the smaller of the limit and free VRAM. It checks again before starting workers. A shortfall stops the trial. Additional scratch, other programs and driver paging can affect actual usage. The driver retains control of actual allocation and residency. Inspect the reported slack and allow headroom.
 
 Windows `run` and direct `execute` default to **five in-flight prefill batches** of up to eight rows. Use `--pipeline 1` for a serial comparison or `--pipeline N` for depths 1 through 8. Generation and verification remain sequential. The optional `--warm-up` primes the kernels before the prompt. Compare hashes only for the same model, assignment, driver, kernels and batch shape. The report records confirmed pipeline depth and warm-up.

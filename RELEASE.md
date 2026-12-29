@@ -7,7 +7,7 @@ Download [Windows x64](https://github.com/dsamford/moenet/releases/download/v0.1
 ## Scheduling and memory
 
 * Prompt prefill now defaults to five batches in flight at eight tokens per batch. Use `--pipeline 1` for the serial baseline. Optional `--warm-up` exercises rollback and clears state before the request.
-* Each GPU defaults to its reported free VRAM. A local `--vram-limit Vulkan0=23GB` limits admission on that device. Saved limits persist per state directory. Reset with `--vram-limit auto`. These estimates cannot guarantee driver residency.
+* Each GPU defaults to its reported free VRAM. A matching PCI address allows a second check against NVIDIA or Linux AMDGPU counters. The lower reading wins. A local `--vram-limit Vulkan0=23GB` limits admission on that device. Saved limits persist per state directory. Reset with `--vram-limit auto`. These estimates cannot guarantee driver residency.
 * Source tools now include the [offline placement planner](https://github.com/dsamford/moenet/blob/v0.1.0-alpha.4/docs/gpu-placement.md) and [per-layer expert store](https://github.com/dsamford/moenet/blob/v0.1.0-alpha.4/docs/expert-layers.md). The live worker still uses the GGUF segments.
 
 ## Upgrade an enrolled two-card worker
