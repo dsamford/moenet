@@ -1,3 +1,4 @@
+import {experiment} from '../runtime/wan/gpu-experiment.mjs';
 import {parseArgs} from 'node:util';
 import {spawnSync} from 'node:child_process';
 import {createHash} from 'node:crypto';
@@ -28,9 +29,11 @@ const help=[
   '  Both sites default to iq2. Specify --profile mxfp4 on both ends for every MXFP4 session.',
   '  Reconnect with --worker to reuse credentials. MXFP4 uses a separate model directory.',
   '  watch | list | approve CODE | deny CODE | release CODE | revoke CODE | stop',
-  '  run CODE --tokens 16384 [--output-tokens 2-4096] [--extended-handover] --out FILE [--reference FILE] [--pipeline 1-16|auto] [--rows 8|16|auto] [--draft adaptive|fixed] [--warm-up | --no-warm-up]',
+  '  run CODE --tokens 16384 [--output-tokens 2-4096] [--extended-handover] --out FILE [--reference FILE] [--pipeline 1-16|auto] [--rows 8|16|auto] [--draft adaptive|fixed|fixed-3..7|marginal|history | --replay-prefix FILE] [--return full|head] [--warm-up | --no-warm-up]',
   '  Windows run and execute default to warm-up, --pipeline '+defaultGpuPipeline+' and --rows auto (16 prompt tokens per batch, 8 for large contexts or legacy registered workers).',
-  '  Drafting defaults to adaptive (up to 7 proposals), or fixed (3) with older registered workers. Release the resident session to change modes.',
+  '  Drafting defaults to adaptive (up to 7 proposals), or fixed (3) with older registered workers. Release to change the rollback window.',
+  '  Registered runs accept --draft fixed-3 through fixed-7, marginal or history on a seven-slot session.',
+  '  MXFP4 worker --tail with --sync-only downloads just the tail. Use --tail with --cache-only --resident to allow --return head.',
   '  Direct sites must agree on --rows and --draft. Use --rows 8 --draft fixed with an older direct worker.',
   '  inventory | verify | setup --help',
   '  describe | check | execute  --config FILE --tokens N [--output-tokens N] [--pipeline 1-16|auto] [--rows 8|16|auto] [--draft adaptive|fixed]',
@@ -70,18 +73,18 @@ async function main([command,...args]) {
   const commands={
     '--server':['bind','port','profile','vram-limit','model-dir','head','windows-device','state'],
     '--join':['port','hostname','pin','linux-devices','profile','vram-limit','model-dir','state','sync-only','allow-inference'],
-    '--worker':['full-cache','resident','cache-only','layer-ms','profile','vram-limit','model-dir','state','sync-only','allow-inference'],
-    run:['tokens','output-tokens','extended-handover','out','reference','pipeline','rows','draft','warm-up','no-warm-up','state'],watch:['state'],list:['state'],stop:['state'],
+    '--worker':['tail','full-cache','resident','cache-only','layer-ms','profile','vram-limit','model-dir','state','sync-only','allow-inference'],
+    run:['return','tokens','output-tokens','extended-handover','replay-prefix','out','reference','pipeline','rows','draft','warm-up','no-warm-up','state'],watch:['state'],list:['state'],stop:['state'],
     release:['state'],approve:['state'],deny:['state'],revoke:['state'],
     check:['config','tokens','output-tokens','pipeline','rows','draft'],describe:['config','tokens','output-tokens','pipeline','rows','draft'],execute:['config','tokens','output-tokens','out','reference','pipeline','rows','draft','warm-up','no-warm-up']
   };
   if(!Object.hasOwn(commands,command)) throw Error('Unknown command. Run --help');
   const positional=['--join','release','approve','deny','revoke','run'].includes(command);
-  const options=Object.fromEntries(commands[command].map(k=>[k,{type:['extended-handover','full-cache','sync-only','allow-inference','warm-up','no-warm-up','cache-only','resident'].includes(k)?'boolean':'string'}]));
+  const options=Object.fromEntries(commands[command].map(k=>[k,{type:['extended-handover','tail','full-cache','sync-only','allow-inference','warm-up','no-warm-up','cache-only','resident'].includes(k)?'boolean':'string'}]));
   const {values:v,positionals}=parseArgs({args,options,allowPositionals:positional});
   if(positionals.length!==Number(positional)) throw Error('Expected a single '+(command==='--join'?'hostname':'worker code'));
   if(v['warm-up']&&v['no-warm-up']) throw Error('Choose one warm-up setting');
-  if(v.draft!==undefined) gpuDraftMode(v.draft);
+  if(command!=='run'&&v.draft!==undefined) gpuDraftMode(v.draft);
   if(command==='--server') {
     const server=await startServer(v);
     for(const sig of ['SIGINT','SIGTERM']) process.once(sig,()=>void server.close());
@@ -102,7 +105,7 @@ async function main([command,...args]) {
   }
   const id=positionals[0]?.toLowerCase();
   const result=await control(state,{command,id,tokens:v.tokens&&Number(v.tokens),pipeline:v.pipeline,rows:v.rows,warmup:v['no-warm-up']?false:v['warm-up'],
-    draftMode:v.draft,extendedHandover:v['extended-handover'],outputTokens:v['output-tokens']===undefined?undefined:Number(v['output-tokens']),
+    returnMode:v.return,...experiment(v.draft,v['replay-prefix']&&resolve(v['replay-prefix'])),extendedHandover:v['extended-handover'],outputTokens:v['output-tokens']===undefined?undefined:Number(v['output-tokens']),
     out:v.out&&resolve(v.out),reference:v.reference&&resolve(v.reference)});
   console.log(typeof result==='string'?result:JSON.stringify(result,null,2));
 }

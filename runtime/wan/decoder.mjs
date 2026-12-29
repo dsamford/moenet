@@ -1,5 +1,8 @@
 import {spawn} from 'node:child_process';
 import {batchRows,contextSize,defaultRows,requestDeadline,gpuDraftWindow,gpuWarmReserve,maxGpuDraft} from './context.mjs';
+import {wanMarginal} from './wan-marginal.mjs';
+import {lookupProposal} from './wan-history.mjs';
+import {validateTape,replaySummary} from './gpu-experiment.mjs';
 import {wanDepth} from './wan-depth.mjs';
 export {maxGpuDraft};
 import {cpuProfile} from './native-profile.mjs';
@@ -40,13 +43,14 @@ export function publicPrompts(inputs) {
 export const mtp={sha256:'36ce093d088dd22895b633231b15a126de621ebe18b4b9d68d5d222734b51b19',bytes:3530462432,width:3};
 export const calibrated=k=>k==='online'||k==='responsive';
 export const usesCost=k=>k==='net'||calibrated(k);
-export const methodFor=k=>k==='wan'||calibrated(k)?k:k==='net'?'network':k==='auto'?'adaptive':k==='probe'?'probe':k?'mtp':'greedy';
-export const maxDepth=k=>k==='wan'?maxGpuDraft:calibrated(k)||['net','auto','probe'].includes(k)?mtp.width:k;
+const deep=k=>k==='wan'||k==='marginal'||k==='history'||k==='prefix-replay';
+export const methodFor=k=>deep(k)||calibrated(k)?k:k==='net'?'network':k==='auto'?'adaptive':k==='probe'?'probe':k?'mtp':'greedy';
+export const maxDepth=k=>deep(k)?maxGpuDraft:calibrated(k)||['net','auto','probe'].includes(k)?mtp.width:k;
 
-export function validate(row,k,cap) {
+export function validate(row,k,cap,rollback=mtp.width,returnHead=false) {
   const {steps,tokens,generatedTokens:n}=row;
   const mode=methodFor(k);
-  const wan=mode==='wan'?wanDepth():null;
+  const wan=mode==='wan'?wanDepth():mode==='marginal'||mode==='history'?wanMarginal(returnHead):null;
   k=maxDepth(k);
   if(!Number.isInteger(k)||k<0||k>16||!Number.isInteger(cap)||cap<2||cap>4096||
      !Number.isInteger(row.promptTokens)||row.promptTokens<1||!Array.isArray(steps)||
@@ -55,7 +59,7 @@ export function validate(row,k,cap) {
      !Number.isFinite(row.firstTokenMs)||!(row.wallMs>=row.firstTokenMs && row.firstTokenMs>0))
     throw Error('Incomplete target result');
   const native=row.method!==undefined;
-  if(native && ((!wan&&k>mtp.width)||row.method!==mode||row.checkpointBytes!==0||
+  if(native && ((!wan&&k>gpuDraftWindow(rollback))||row.method!==mode||row.checkpointBytes!==0||
       ![row.draftMs,row.syncMs].every(t=>Number.isFinite(t)&&t>=0) ||
       row.draftMs+row.syncMs>row.wallMs+.01)) throw Error('Invalid learned decoder evidence');
   const audited=Boolean(row.logitHashes);
@@ -99,7 +103,19 @@ export function validate(row,k,cap) {
           throw Error('Invalid end of generation');
         if(k && mode!=='probe') {
           const limit=Math.min(k,cap-emitted-1);
-          if(!Array.isArray(s.gaps)||s.gaps.length!==s.draft||
+          let fromHistory=false;
+          if(mode==='history') {
+            const candidate=lookupProposal(tokens.slice(0,emitted),cap);
+            fromHistory=candidate.length>0;
+            if(s.source!==(fromHistory?'history':'mtp')||
+                fromHistory&&(candidate.length!==s.draft||candidate.some((t,j)=>t!==guesses[j])||
+                  s.draftUs!==0||s.draftMs!==0))
+              throw Error('Draft inconsistent with verified history');
+            if(!Number.isSafeInteger(s.lookupUs)||s.lookupUs<0||!Number.isFinite(s.targetMs)||s.targetMs<0||
+                s.lookupUs+s.draftUs+1000*s.targetMs>s.elapsedUs+1.01)
+              throw Error('Invalid history lookup timing');
+          } else if(s.source!==undefined||s.lookupUs!==undefined) throw Error('Unexpected history evidence');
+          if(!Array.isArray(s.gaps)||s.gaps.length!==(fromHistory?0:s.draft)||
               s.gaps.some(g=>!Number.isInteger(g)||g<0||g>100000)) throw Error('Invalid confidence gaps');
           for(const [j,g] of s.gaps.entries()) {
             const stop=j+1===limit||row.eog.includes(guesses[j])||
@@ -114,8 +130,8 @@ export function validate(row,k,cap) {
                s.draftUs<0||s.draftUs>s.elapsedUs+1||Math.abs(s.elapsedUs-s.ms*1000)>1.01||
                !Number.isFinite(s.draftMs)||Math.abs(s.draftUs-s.draftMs*1000)>.51)
               throw Error('Invalid WAN depth timing evidence');
-            wan.observe(s);
-          } else {
+            if(!fromHistory) wan.observe(s);
+          } else if(mode!=='mtp') {
             for(let j=0;j<s.accepted;j++) trust[j]=Math.min(4,trust[j]+1);
             if(s.accepted<s.draft) trust[s.accepted]=Math.max(0,trust[s.accepted]-1);
           }
@@ -163,7 +179,7 @@ export function checkPrefill(ready,pipeline,warmup,rows) {
   if((ready.warmup??false)!==warmup) throw Error('Native decoder did not confirm the requested warm-up setting');
 }
 
-export async function openDecoder(file,threads,cluster,head,inputs=prompts,context=4096,{demand=false,longCheck=false,prefixCheck,strictDevice,pipeline=1,warmup=false,warmPrefix=0,rows=defaultRows,maxDraft=mtp.width}={}) {
+export async function openDecoder(file,threads,cluster,head,inputs=prompts,context=4096,{demand=false,longCheck=false,prefixCheck,strictDevice,pipeline=1,returnHead=false,warmup=false,warmPrefix=0,rows=defaultRows,maxDraft=mtp.width}={}) {
   contextSize(context);
   const strict=strictDevice!==undefined;
   if(gpuDraftWindow(maxDraft)!==mtp.width&&!strict) throw Error('Deep speculation needs strict GPU workers');
@@ -190,6 +206,10 @@ export async function openDecoder(file,threads,cluster,head,inputs=prompts,conte
       throw Error('Rebuild runtime/wan/build.ps1 for the local GPU coordinator pipe');
   }
   const env=nativeEnvironment(strictDevice);
+  if(returnHead) {
+    if(!strict||pipeline<=1||!cluster?.bridge?.chain) throw Error('Head return requires pipelined GPU inference');
+    env.MOENET_RETURN_HEAD='1';
+  }
   if(maxDraft===maxGpuDraft) env.MOENET_GPU_DRAFTS=String(maxDraft);
   // Preserve the same Vulkan enumeration used by preflight and the worker.
   if(!strict) env.GGML_VK_VISIBLE_DEVICES='';
@@ -252,6 +272,7 @@ export async function openDecoder(file,threads,cluster,head,inputs=prompts,conte
   }
   try {
     const ready=await read();
+    if((ready.returnHead??false)!==returnHead) throw Error('Native decoder return mode mismatch');
     if(ready.context!==context) throw Error('Rebuild the decoder for the requested context');
     checkPrefill(ready,pipeline,warmup,strict?rows:undefined);
     if(warmPrefix&&(ready.warmupPrefix!==warmPrefix||ready.warmupBatches!==maxDraft+4))
@@ -268,7 +289,7 @@ export async function openDecoder(file,threads,cluster,head,inputs=prompts,conte
       async run(workload,cap,k,profile,oracle,price) {
       const depth=maxDepth(k);
       if(busy||!Object.hasOwn(inputs,workload)||!Number.isInteger(depth)||depth<0||depth>(head?maxDraft:16)||
-         (k==='wan'&&!strict)||(head&&k!=='wan'&&depth>mtp.width)||
+         (head&&!strict&&(deep(k)||depth>mtp.width))||
          (!head&&typeof k!=='number')||
          !Number.isInteger(cap)||cap<2||cap>4096) throw Error('Invalid decoder request');
       busy=true;
@@ -279,12 +300,13 @@ export async function openDecoder(file,threads,cluster,head,inputs=prompts,conte
         if(k==='probe' && (cap!==14||!Array.isArray(oracle)||oracle.length!==cap||
            !oracle.every(t=>Number.isInteger(t)&&t>=0&&t<262144&&!ready.eog.includes(t))))
           throw Error('Invalid recovery oracle');
-        const command=k==='wan'?'-6':k==='responsive'?'-5':k==='online'?'-4':k==='net'?'-3':k==='auto'?'-1':k==='probe'?'-2':String(k);
+        const command=k==='history'?'-9':k==='prefix-replay'?'-8':k==='marginal'?'-7':k==='wan'?'-6':k==='responsive'?'-5':k==='online'?'-4':k==='net'?'-3':k==='auto'?'-1':k==='probe'?'-2':String(k);
         let args='';
         if(usesCost(k)) {
           const {fixedUs,rowUs,baseUs,extraUs}=validateCost(price);
           args=[fixedUs,rowUs,baseUs,extraUs].join(' ')+' ';
-        } else if(k==='probe') args=oracle.join(' ')+' ';
+        } else if(k==='prefix-replay') args=validateTape(oracle,cap,prefixCheck,context);
+        else if(k==='probe') args=oracle.join(' ')+' ';
         const line=command+' '+cap+' '+args+inputs[workload]+'\n';
         if(!child.stdin.write(line)) await once(child.stdin,'drain');
         const row=await read();
@@ -296,7 +318,7 @@ export async function openDecoder(file,threads,cluster,head,inputs=prompts,conte
           row.eog=ready.eog;
         }
         row.hostMs=performance.now()-start;
-        const stats=validate(row,k,cap);
+        const stats=k==='prefix-replay'?{diagnostic:replaySummary(oracle,row)}:validate(row,k,cap,maxDraft,returnHead);
         const network=cluster?.end(row);
         const {hex,...metrics}=row;
         return {...metrics,...stats,k,workload,cap,text:Buffer.from(hex,'hex').toString('utf8'),network};

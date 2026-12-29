@@ -34,6 +34,7 @@ struct Library {
 #define MNB_POINTER(f) decltype(&mnb_##f) f=nullptr;
     MNB_FUNCTIONS(MNB_POINTER)
 #undef MNB_POINTER
+    decltype(&mnb_device_location) device_location=nullptr; // optional
     std::string why; // the reason when it did not load
 
     explicit Library(const std::string &name) {
@@ -56,6 +57,7 @@ struct Library {
 #define MNB_FIND(f) f=reinterpret_cast<decltype(f)>(find("mnb_" #f)); if(!f) {why="missing function mnb_" #f; return;}
         MNB_FUNCTIONS(MNB_FIND)
 #undef MNB_FIND
+        device_location=reinterpret_cast<decltype(device_location)>(find("mnb_device_location"));
         if(abi_version()!=MNB_ABI_VERSION) why="wrong interface version";
         else if(name!=backend_name()) why="wrong library";
     }

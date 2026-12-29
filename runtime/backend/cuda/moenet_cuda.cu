@@ -1005,6 +1005,19 @@ MNB_EXPORT int mnb_device_query(int index, mnb_device_info *info) {
         *info = i;
     });
 }
+MNB_EXPORT int mnb_device_location(int index, char *out, size_t size) {
+    return guard(nullptr, [&] {
+        const auto list = usable_devices();
+        need(index >= 0 && size_t(index) < list.size(), "no such device");
+        char id[32] = "";
+        cu(cudaDeviceGetPCIBusId(id, sizeof(id), list[index]), "device location");
+        unsigned domain = 0, bus = 0, device = 0, function = 0;
+        need(std::sscanf(id, "%x:%x:%x.%x", &domain, &bus, &device, &function) == 4, "unexpected device location");
+        need(out && size >= 13, "buffer too small for a device location");
+        need(domain <= 0xffff, "device location outside dddd:bb:dd.f");
+        std::snprintf(out, size, "%04x:%02x:%02x.%x", domain, bus, device, function);
+    });
+}
 MNB_EXPORT int mnb_open(const mnb_open_options *o, mnb_device **device) {
     return guard(nullptr, [&] {
         need(o && device && o->struct_size >= sizeof(*o), "invalid open options");

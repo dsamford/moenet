@@ -26,6 +26,7 @@ extern "C" __declspec(dllimport) size_t moenet_cache_bytes(const llama_context *
 #include <deque>
 
 extern "C" __declspec(dllimport) void moenet_segments(int);
+extern "C" __declspec(dllimport) bool moenet_returns_head();
 extern "C" __declspec(dllimport) bool moenet_seed_prefix_rows(llama_context *,int,int);
 extern "C" __declspec(dllimport) void moenet_batch(int,int,float *,float *);
 extern "C" __declspec(dllimport) bool moenet_captured();
@@ -35,6 +36,7 @@ extern "C" __declspec(dllimport) void moenet_collect(int,int,float *);
 
 namespace {
 using tokens=std::vector<llama_token>;
+struct ForcedBatch {tokens rows; int keep;};
 using Clock=std::chrono::steady_clock;
 double ms(Clock::time_point t) {return std::chrono::duration<double,std::milli>(Clock::now()-t).count();}
 void require(bool ok, const char *msg) {if(!ok) throw std::runtime_error(msg);}
@@ -53,6 +55,7 @@ tokens propose(const tokens &history,int k) {
 }
 
 #include "mtp.hpp"
+#include "wan-history.hpp"
 
 // Coordinator blocks before the chain, in their own context. Blocks after the
 // chain use the main context. Both advance through the same positions in order,
@@ -212,15 +215,17 @@ struct Engine {
         }
         return pick;
     }
-    void run(int k,int cap,const std::string &str,const tokens &oracle,const DraftCost &cost) {
+    void run(int k,int cap,const std::string &str,const tokens &oracle,const DraftCost &cost,const std::vector<ForcedBatch> &tape) {
         const bool adaptive=k==-1,probe=k==-2,responsive=k==-5,online=k==-4||responsive,net=k==-3||online;
-        const bool wan=k==-6;
+        const bool wan=k==-6,use_history=k==-9,marginal=k==-7||use_history,forced=k==-8;
+        WanMarginal learned_cost;
+        if(moenet_returns_head()) learned_cost.extra_kib=48;
         WanDepth depth;
         OnlineCost estimator;
-        if(adaptive||probe||net||wan) {
+        if(adaptive||probe||net||wan||marginal||forced) {
             require(head!=nullptr,"adaptive and recovery modes require MTP");
-            require(!wan||std::getenv("MOENET_STRICT_GPU"),"WAN depth requires GPU workers");
-            k=wan?moenet_native::gpu_max_drafts:3;
+            require(!(wan||marginal||forced)||std::getenv("MOENET_STRICT_GPU"),"WAN depth requires GPU workers");
+            k=(wan||marginal||forced)?moenet_native::gpu_max_drafts:3;
         }
         require(probe?(int(oracle.size())==cap && cap==14):oracle.empty(),"invalid recovery fixture");
         audit=head!=nullptr;
@@ -232,7 +237,7 @@ struct Engine {
         const bool learned=head && k>0;
         const bool gpu_steps=learned && std::getenv("MOENET_STRICT_GPU");
         if(head) {
-            require((wan||k<=3) && llama_n_rs_seq(ctx)>=unsigned(k),"MTP width exceeds rollback window");
+            require((k<=3||(gpu_steps&&k<=moenet_native::gpu_max_drafts)) && llama_n_rs_seq(ctx)>=unsigned(k),"MTP width exceeds rollback window");
             llama_set_embeddings_nextn(ctx,learned,false);
             head->reset();
         }
@@ -290,7 +295,7 @@ struct Engine {
         if(timing) std::fprintf(stderr,"MOENET_GPU_PREFILL_MS %.3f MTP_SYNC_MS %.3f\n",first,head->sync_ms);
         if(timing && split) std::fprintf(stderr,"MOENET_GPU_PIPELINE DEPTH %d BATCHES %d HEAD_MS %.3f SUBMIT_MS %.3f WAIT_MS %.3f TAIL_MS %.3f\n",
             split->depth,split->batches,split->head_ms,split->submit_ms,split->wait_ms,split->tail_ms);
-        auto done=[&](){return int(out.size())>=cap || llama_vocab_is_eog(vocab,out.back());};
+        auto done=[&](){return int(out.size())>=cap || (!forced && llama_vocab_is_eog(vocab,out.back()));};
         std::ostringstream steps;
         size_t maxCheckpoint=0;
         int step=0;
@@ -302,7 +307,24 @@ struct Engine {
             const auto quote=responsive?estimator.responsive(cost):online?estimator.quote(cost):OnlineCost::Quote{};
             const auto *price=online?&quote.price:net?&cost:nullptr;
             const double prior_drafts=learned?head->draft_ms:0;
-            tokens guess=learned?head->predict(out.back(),pos,width,adaptive,price,remaining,wan?&depth:nullptr):propose(history,width);
+            const auto *record=forced?&tape.at(step):nullptr;
+            tokens guess;
+            int64_t lookup_us=0;
+            if(use_history) {
+                const auto lookup_start=Clock::now();
+                guess=history_proposal(out,width);
+                lookup_us=std::chrono::duration_cast<std::chrono::microseconds>(Clock::now()-lookup_start).count();
+            }
+            const bool from_history=!guess.empty();
+            if(from_history) {
+                // Skip the speculative MTP pass only. Target scoring,
+                // correction, MTP commit and rollback below are unchanged.
+                head->gaps.clear();
+            } else {
+                guess=record?tokens(record->rows.begin()+1,record->rows.end()):
+                    learned?head->predict(out.back(),pos,width,adaptive,price,remaining,wan?&depth:nullptr,
+                                          marginal?&learned_cost:nullptr):propose(history,width);
+            }
             // Dedicated, untimed recovery challenge only. Supply a valid
             // prefix of length 0,1,2,3 then a deliberately incorrect suffix.
             // The target still decides all emissions and the next position.
@@ -314,9 +336,10 @@ struct Engine {
                     guess[j]=j<step?t:(t==1032?1033:1032);
                 }
             }
-            tokens xs{out.back()};
+            tokens xs{record?record->rows.front():out.back()};
             xs.insert(xs.end(),guess.begin(),guess.end());
             std::vector<uint8_t> saved;
+            require(pos+int(xs.size())<=int(llama_n_ctx(ctx)),"replay batch exceeds context");
             require(llama_memory_seq_pos_max(memory,0)==pos-1,"stale recurrent context");
             if(!learned && !guess.empty()){
                 saved.resize(llama_state_seq_get_size(ctx,0));
@@ -330,6 +353,21 @@ struct Engine {
             decode(xs,true,pos);
             const auto target_us=std::chrono::duration_cast<std::chrono::microseconds>(Clock::now()-target_start).count();
             int accepted=0,committed=0,replay=0;
+            std::ostringstream ranking;
+            if(record) {
+                // Score retained rows against the recorded input. The next
+                // batch consumes its own recorded token, never this argmax.
+                for(int j=0;j<record->keep;++j) {
+                    auto winner=best(j);
+                    const float *scores=llama_get_logits_ith(ctx,j);
+                    int second=winner==0?1:0;
+                    for(int v=0;v<n_vocab;++v) if(v!=winner && scores[v]>scores[second]) second=v;
+                    ranking<<(j?",":"")<<std::setprecision(9)<<"["<<winner<<","<<scores[winner]
+                           <<","<<second<<","<<scores[second]<<"]";
+                    emit(winner);
+                    ++committed;
+                }
+            } else
             for(int j=0;j<int(xs.size());j++){
                 auto next=best(j);
                 const bool hit=j<int(guess.size()) && next==guess[j];
@@ -366,10 +404,14 @@ struct Engine {
             const auto elapsed_us=std::chrono::duration_cast<std::chrono::microseconds>(Clock::now()-begin).count();
             if(steps.tellp()>0) steps<<',';
             steps<<"{";
-            if(wan) {
+            if(wan || marginal) {
                 const auto draft_us=std::llround(1000*(head->draft_ms-prior_drafts));
                 steps<<"\"elapsedUs\":"<<elapsed_us<<",\"draftUs\":"<<draft_us<<",";
-                depth.observe(int(guess.size()),accepted,committed,elapsed_us,draft_us);
+                if(use_history)
+                    steps<<"\"source\":\""<<(from_history?"history":"mtp")<<"\",\"lookupUs\":"<<lookup_us<<",";
+                // Lookup hits provide no evidence of MTP cost or accuracy.
+                if(wan) depth.observe(int(guess.size()),accepted,committed,elapsed_us,draft_us);
+                else if(!from_history) learned_cost.observe(int(guess.size()),accepted,committed,elapsed_us,draft_us,target_us);
             }
             if(gpu_steps) {
                 // Exclusive draft, target (including the WAN) and commit /
@@ -389,7 +431,8 @@ struct Engine {
                     estimator.observe({int(guess.size()),elapsed_us,draft_us,target_us,committed});
             }
             if(head) {
-                if(learned && !probe) {
+                if(forced) steps<<"\"ranking\":["<<ranking.str()<<"],";
+                if(learned && !probe && !forced) {
                     steps<<"\"gaps\":[";
                     for(size_t i=0;i<head->gaps.size();i++) steps<<(i?",":"")<<head->gaps[i];
                     steps<<"],";
@@ -422,7 +465,7 @@ struct Engine {
                         <<",\"baseUs\":"<<cost.base_us<<",\"extraUs\":"<<cost.extra_us<<"},";
         if(head) std::cout<<"\"logitHashes\":["<<hashes.str()<<"],\"stop\":\""
             <<(llama_vocab_is_eog(vocab,out.back())?"eog":"cap")<<"\","
-            <<"\"method\":\""<<(wan?"wan":probe?"probe":responsive?"responsive":online?"online":net?"network":adaptive?"adaptive":learned?"mtp":"greedy")<<"\",\"draftMs\":"<<head->draft_ms
+            <<"\"method\":\""<<(forced?"prefix-replay":use_history?"history":marginal?"marginal":wan?"wan":probe?"probe":responsive?"responsive":online?"online":net?"network":adaptive?"adaptive":learned?"mtp":"greedy")<<"\",\"draftMs\":"<<head->draft_ms
             <<",\"syncMs\":"<<head->sync_ms<<",\"syncRows\":"<<head->sync_rows<<",";
         std::cout<<"\"promptTokens\":"<<n<<",\"generatedTokens\":"<<out.size()
                  <<",\"firstTokenMs\":"<<first<<",\"wallMs\":"<<elapsed<<",\"checkpointBytes\":"<<maxCheckpoint
@@ -483,6 +526,9 @@ int main(int argc,char **argv) {
         }
         require(depth==1 || (argc==4 && std::getenv("MOENET_SEGMENTS") && std::getenv("MOENET_CHAIN")),
                 "pipelining requires the MTP chain");
+        const bool return_head=moenet_returns_head();
+        require(return_head==bool(std::getenv("MOENET_RETURN_HEAD")) && (!return_head || (strict && depth>1)),
+                "head return requires a pipelined strict GPU decoder");
         if(depth>1) moenet_phase(2);
         std::unique_ptr<llama_context,decltype(&llama_free)> ctx(llama_init_from_model(model.get(),cp),llama_free);
         require(ctx!=nullptr,"cannot initialize context");
@@ -514,6 +560,7 @@ int main(int argc,char **argv) {
                  <<",\"cpuProfile\":\""<<profile<<"\""
                  <<",\"headBytes\":"<<(head?llama_model_size(head->model.get()):0)
                  <<",\"rollbackWindow\":"<<llama_n_rs_seq(ctx.get())
+                 <<",\"returnHead\":"<<(return_head?"true":"false")
                  <<",\"gpuGuard\":"<<(strict?1:0)
                  <<",\"pipeline\":"<<depth
                  <<",\"batchRows\":"<<llama_n_batch(ctx.get())
@@ -536,10 +583,24 @@ int main(int argc,char **argv) {
                 oracle.resize(cap);
                 for(auto &t:oracle) require(bool(in>>t) && t>=0 && t<engine.n_vocab && !llama_vocab_is_eog(vocab,t),"invalid probe token");
             }
+            std::vector<ForcedBatch> tape;
+            if(k==-8) {
+                require(strict && head && cap>=2 && cap<=4096,"invalid replay size");
+                int kept=0;
+                while(kept<cap-1) {
+                    int size,keep;
+                    require(bool(in>>size>>keep)&&size>=1&&size<=8&&keep>=1&&keep<=size&&
+                            keep<=cap-1-kept,"invalid replay batch");
+                    ForcedBatch record{tokens(size),keep};
+                    for(auto &t:record.rows) require(bool(in>>t)&&t>=0&&t<engine.n_vocab,"invalid replay token");
+                    tape.push_back(std::move(record));
+                    kept+=keep;
+                }
+            }
             std::string prompt;
             std::getline(in,prompt);
             require(prompt.size()>1,"missing prompt");
-            engine.run(k,cap,prompt.substr(1),oracle,cost);
+            engine.run(k,cap,prompt.substr(1),oracle,cost,tape);
         }
         split.reset();
         head.reset();

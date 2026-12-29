@@ -1,5 +1,12 @@
 // Reversible edits for the pinned graph. Keep global indices for memory.
 export function segmentGraph(source,undo=false) {
+  // Accept cached trees predating the optional normalized return. The head
+  // on the final worker uses the model's own read()/RMS implementation.
+  const oldExit='    if (moenet_worker()) return streams;';
+  const newExit='    if (moenet_worker() && !moenet_normalizes()) return streams;';
+  const roles='bool moenet_normalizes();\nbool moenet_project_only();\n';
+  const projected='        if (moenet_project_only()) return streams;\n';
+  if(undo) source=source.replace(roles,'').replace(projected,'').replace(newExit,oldExit);
   // A worker or the tail of a split coordinator takes residuals, never an
   // embedding input. The head of a split coordinator ends at the first span.
   // An unused embedding would register a setter for an unallocated tensor.
@@ -71,5 +78,9 @@ ggml_tensor *moenet_remote_span(ggml_context *,int,ggml_tensor *);
     if(!source.includes(anchor)) throw Error('Unknown Nano segment anchor '+anchor);
     source=undo?source.replace(insert+anchor,anchor):source.replace(anchor,insert+anchor);
   }
-  return source;
+  if(undo) return source;
+  return source.replace('bool moenet_worker();',roles+'bool moenet_worker();')
+    .replace('        streams = moenet_segment_input(ctx0, n_tokens, args, rs->has_rep ? 5 : 3);\n',
+      line=>line+projected)
+    .replace(oldExit,newExit);
 }

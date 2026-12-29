@@ -52,11 +52,11 @@ Repeat the build script after updating Moenet. It manages the patched CMake targ
 
 ## Preparing a Linux worker for binary packaging
 
-Adaptive drafting requires a segment binary that can roll back seven proposals. Rebuild the worker even when upgrading from the 16-row alpha.9 release. After the Vulkan build, stage the two executables in the packaging checkout. Run these commands from its repository root on Linux or WSL.
+Adaptive drafting requires a segment binary that can roll back seven proposals. Head returns require a new worker even when upgrading from alpha.10. After the Vulkan build, stage the two executables in the packaging checkout. Run these commands from its repository root on Linux or WSL.
 
 ~~~bash
 root="$HOME/.cache/moenet-phase0-vulkan/build/bin"
-out=.cache/linux-bundle-adaptive
+out=.cache/linux-bundle-return
 mkdir -p "$out"
 for f in moenet-segment moenet-vulkan-info; do
     strip --strip-unneeded -o "$out/$f" "$root/$f"

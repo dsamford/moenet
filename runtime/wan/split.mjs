@@ -287,6 +287,30 @@ export async function split(model, destDir, owners, {reuseDir,chain=false,compac
   }
 }
 
+// Derive a standalone final-stage file without modifying any V4 shard.
+// The caller verifies the pinned digest before publishing the private file.
+export async function extractGpuTail(spine,handle) {
+  const source=await open(spine,'r');
+  try {
+    const {size}=await source.stat();
+    if(size!==gpuModel('mxfp4').files[0][0]) throw Error('Expected the MXFP4 V4 spine');
+    const src=parseHeader(source.fd,size);
+    const rows=src.tensors.filter(t=>/^(?:blk\.(?:38|39)\.|(?:hc_head_read|output_norm)\.weight$)/.test(t.name));
+    if(rows.length!==44) throw Error('Unexpected Nano output stage');
+    await writeAll(handle,outputHeader(src,rows));
+    const buffer=Buffer.allocUnsafe(4*1024**2);
+    for(const row of rows) {
+      for(let i=0;i<row.span;) {
+        const {bytesRead}=await source.read(buffer,0,Math.min(row.span-i,buffer.length),src.base+row.offset+i);
+        if(!bytesRead) throw Error('Short read while exporting '+row.name);
+        await writeAll(handle,buffer.subarray(0,bytesRead));
+        i+=bytesRead;
+      }
+    }
+    await handle.sync();
+  } finally {await source.close();}
+}
+
 async function cli() {
   const {values:v}=parseArgs({options:{
     model:{type:'string'},dir:{type:'string'},workers:{type:'string',default:'2'},
