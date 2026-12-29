@@ -21,5 +21,7 @@ docker run --rm --network none ${CPUS:+--cpus "$CPUS"} -u "$(id -u):$(id -g)" -e
         export HIPCC_COMPILE_FLAGS_APPEND=-cuid=moenet
         bash /src/backend/hip/build.sh /out
         cd /out
+        cp "/opt/rocm/core-$ROCM/share/doc/hip/LICENSE.md" LICENSE-hip
+        chmod 644 LICENSE-hip
         strip --strip-unneeded moenet-segment-native moenet-native-check libmoenet_cpu.so libmoenet_hip.so
-        sha256sum moenet-segment-native moenet-native-check libmoenet_cpu.so libmoenet_hip.so'
+        sha256sum moenet-segment-native moenet-native-check libmoenet_cpu.so libmoenet_hip.so LICENSE-hip'

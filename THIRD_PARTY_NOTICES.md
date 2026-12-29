@@ -34,6 +34,8 @@ The Windows and Linux downloads contain modified llama.cpp and GGML binaries bui
 
 See `notices/LICENSE-llama.cpp`, `notices/LICENSE-jsonhpp`, `notices/LICENSE-shaderc` and `notices/LICENSE-node` inside the binary archives. Windows additionally includes `notices/LICENSE-openssl`. Node's notices cover its bundled dependencies. GPU drivers and system runtime libraries are provided by the host.
 
+The native GPU libraries are Moenet code. `libmoenet_hip.so` was compiled with AMD's HIP headers, whose MIT license is in `notices/LICENSE-hip`. It loads the ROCm runtime that the host provides. `moenet_cuda.dll` contains NVIDIA's static CUDA runtime, `cudart_static.lib`, which [Attachment A of the CUDA Toolkit license](https://docs.nvidia.com/cuda/eula/index.html) permits to be distributed with applications. This software contains components of the NVIDIA CUDA Toolkit, which remain subject to that license.
+
 ## Models and runtimes
 
 Neither source nor prebuilt distributions include weights, shards or GPU drivers. Model artifacts and separately downloaded packages retain their own terms. Consult the [model's license](https://huggingface.co/mistralai/NemoChonk-Nano-95B-A7B-Preview/blob/main/LICENSE.md) and the [artifact notes](https://github.com/dsamford/moenet/blob/v0.1.0-alpha.10/docs/00-nano.md) before obtaining or transferring model files.
