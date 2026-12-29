@@ -6,6 +6,7 @@
 #include "ggml-backend.h"
 #include "segment-context.hpp"
 #include "native-backend.hpp"
+#include "shader-log.hpp"
 extern "C" __declspec(dllimport) size_t moenet_cache_bytes(const llama_context *);
 #include <algorithm>
 #include <charconv>
@@ -158,6 +159,7 @@ void serve(const std::vector<Span> &spans,bool cpu,bool strict) {
             input.swap(output);
         }
 
+        moenet_native::shader_log.batch("segment",pos,rows,true);
         if(timing) {
             const double elapsed=std::chrono::duration<double,std::milli>(clock_type::now()-start).count();
             std::fprintf(stderr,"MOENET_GPU_SEGMENT %u %d %d %.3f\n",h[1],pos,rows,elapsed);
@@ -174,6 +176,7 @@ void serve(const std::vector<Span> &spans,bool cpu,bool strict) {
 
 int main(int argc,char **argv) {
     try {
+        moenet_native::shader_log.start();
         require(argc>=5 && argc<=8,"usage: moenet-segment GGUF device threads blockList [moreGGUF ...]");
         const int capacity=moenet_native::context_size();
         const auto assignment=moenet_native::parse_slice(argv[4]);

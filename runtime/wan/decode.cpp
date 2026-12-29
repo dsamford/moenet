@@ -10,6 +10,7 @@
 #include "ggml-backend.h"
 #include "segment-context.hpp"
 #include "native-backend.hpp"
+#include "shader-log.hpp"
 extern "C" __declspec(dllimport) size_t moenet_cache_bytes(const llama_context *);
 #include <algorithm>
 #include <chrono>
@@ -94,6 +95,7 @@ struct Split {
         llama_synchronize(ctx.get());
         require(moenet_captured() && llama_memory_seq_pos_max(memory(),0)==pos+rows-1,"target head incomplete");
         head_ms+=ms(start);
+        moenet_native::shader_log.batch("head",pos,rows,true);
         start=Clock::now();
         moenet_submit(pos,rows,streams.data());
         submit_ms+=ms(start);
@@ -138,6 +140,7 @@ struct Engine {
         const auto start=Clock::now();
         require(llama_decode(ctx,batch)==0,"target decode failed");
         llama_synchronize(ctx);
+        moenet_native::shader_log.batch(split?"tail":"target",position,batch.n_tokens,!split);
         if(split) {
             require(moenet_captured(),"target tail incomplete");
             split->tail_ms+=ms(start);
@@ -426,6 +429,7 @@ struct Engine {
 
 int main(int argc,char **argv) {
     try {
+        moenet_native::shader_log.start();
         require(argc==3 || argc==4,"usage: moenet-decode MODEL THREADS [MTP.gguf]");
         const int context=moenet_native::context_size();
         const int threads=std::stoi(argv[2]);

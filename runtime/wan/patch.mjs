@@ -5,7 +5,7 @@ import {segmentGraph} from './segment-graph.mjs';
 import {compactLoader,sliceWeights} from './compact-loader.mjs';
 import {localState} from './local-state.mjs';
 import {patchCpu} from './cpu-source.mjs';
-import {gpuContext,gpuModel} from './gpu-guard.mjs';
+import {gpuContext,gpuModel,gpuShaders} from './gpu-guard.mjs';
 const root=new URL('../../.cache/llama.cpp-b13735/src/',import.meta.url);
 const graph=new URL('llama-graph.cpp',root);
 const cmake=new URL('CMakeLists.txt',root);
@@ -95,6 +95,13 @@ if(createHash('sha256').update(ctxClean).digest('hex')!=='586457f7df22960869422a
    !ctxClean.includes(cpuAnchor)) throw Error('Unexpected llama-context.cpp');
 const ctxPatched=gpuContext(ctxClean.replace(cpuAnchor,cpuAnchor+cpuRef));
 if(ctxOld!==ctxPatched) await writeFile(context,ctxPatched);
+const vulkan=new URL('../ggml/src/ggml-vulkan/ggml-vulkan.cpp',root);
+const vkOld=await readFile(vulkan,'utf8');
+const vkClean=gpuShaders(vkOld,true);
+if(createHash('sha256').update(vkClean).digest('hex')!=='a98dcdd5b5429dbc99a90c7a2ad0ed2b6e1cebd3377a4d0c8d6bcac60f2397ce')
+  throw Error('Unexpected ggml-vulkan.cpp');
+const vkPatched=gpuShaders(vkClean);
+if(vkOld!==vkPatched) await writeFile(vulkan,vkPatched);
 const settings=await readFile(cmake,'utf8');
 const addition=`
 # MOENET_NANO_V1

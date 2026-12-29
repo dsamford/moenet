@@ -204,6 +204,7 @@ struct Mtp {
         for(int j=0;j<count;j++)
             add(xs[j],pos+j,j==0?carry.data():h+(j-1)*carry.size(),false);
         run();
+        moenet_native::shader_log.batch("commit",pos,count);
         std::copy_n(h+(count-1)*carry.size(),carry.size(),carry.data());
         require(llama_memory_seq_pos_max(mem,0)==pos+count-1,"MTP commit mismatch");
         sync_ms+=ms(start);
@@ -221,6 +222,7 @@ struct Mtp {
             llama_batch_ext_clear(batch.get());
             add(pending,pos+j,h.data(),true);
             run();
+            moenet_native::shader_log.batch("draft",pos+j,1);
             const auto *logits=llama_get_logits_ith(ctx.get(),0);
             require(logits!=nullptr,"missing MTP logits");
             float top=-INFINITY, second=-INFINITY;
