@@ -289,24 +289,53 @@ __device__ __forceinline__ int key_count(const attn_args &p, int t) {
     return p.counts ? p.counts[t] : (int)min((int64_t)p.top, (int64_t)p.pos + t + 1);
 }
 
-// Q[h] . K[c] / sqrt(D). A warp a row and key, for all heads.
-__global__ void score_kernel(const attn_args p) {
-    const int unit = blockIdx.x * (blockDim.x >> 5) + (threadIdx.x >> 5), t = unit / p.top, c = unit % p.top, lane = threadIdx.x & 31;
-    if (t >= p.rows || c >= key_count(p, t)) return;
-    const __half *key = p.key + key_at(p, t, c) * p.D;
-    const float *q = p.y + t * p.ld;
-    float z[MAX_HEADS];
-    for (int h = 0; h < p.H; h++) z[h] = 0.0f;
-    for (int e = lane; e < p.D; e += 32) {
-        const float v = __half2float(key[e]);
-        for (int h = 0; h < p.H; h++) z[h] = __fmaf_rn(q[h * p.D + e], v, z[h]);
+// Sums of 8 values over the 32 lanes: lane l < 8 gets the sum of value head8(l). Every step halves the values a lane holds.
+__device__ __forceinline__ int head8(int lane) { return (lane & 1) << 2 | (lane & 2) | (lane & 4) >> 2; }
+__device__ __forceinline__ float warp_sum8(float (&v)[8], int lane) {
+#pragma unroll
+    for (int b = 0; b < 3; b++) {
+        const int n = 4 >> b;
+        const bool upper = lane >> b & 1;
+#pragma unroll
+        for (int i = 0; i < n; i++) v[i] = (upper ? v[i + n] : v[i]) + __shfl_xor_sync(0xffffffffu, upper ? v[i] : v[i + n], 1 << b);
     }
+    v[0] += __shfl_xor_sync(0xffffffffu, v[0], 8);
+    return v[0] + __shfl_xor_sync(0xffffffffu, v[0], 16);
+}
+// Q[h] . K[c] / sqrt(D). A warp takes 8 heads and SCORE_KEYS keys of a row, and keeps its part of Q in registers:
+// LANES values a head and thread, D <= 32 * LANES.
+constexpr int SCORE_KEYS = 64;
+template <int LANES> __global__ void score_kernel(const attn_args p) {
+    const int unit = blockIdx.x * (blockDim.x >> 5) + (threadIdx.x >> 5), lane = threadIdx.x & 31;
+    const int sets = (p.H + 7) / 8, ranges = (p.top + SCORE_KEYS - 1) / SCORE_KEYS;
+    const int t = unit / (sets * ranges), h0 = unit % sets * 8, range = unit / sets % ranges;
+    if (t >= p.rows) return;
+    const int end = min(key_count(p, t), (range + 1) * SCORE_KEYS), mine = h0 + head8(lane & 7);
+    const float *y = p.y + t * p.ld;
+    float q[8][LANES];
+#pragma unroll
+    for (int h = 0; h < 8; h++)
+#pragma unroll
+        for (int i = 0; i < LANES; i++) { const int e = i * 32 + lane; q[h][i] = h0 + h < p.H && e < p.D ? y[(h0 + h) * p.D + e] : 0.0f; }
     const float r = 1.0f / sqrtf((float)p.D);
-    for (int h = 0; h < p.H; h++) {
-        const float s = warp_sum(z[h]) * r;
-        if (lane == 0) p.w[((int64_t)t * p.H + h) * p.top + c] = s;
+    float *out = p.w + ((int64_t)t * p.H + mine) * p.top;
+    for (int c = range * SCORE_KEYS; c < end; c++) {
+        const __half *key = p.key + key_at(p, t, c) * p.D;
+        float k[LANES], z[8];
+#pragma unroll
+        for (int i = 0; i < LANES; i++) k[i] = i * 32 + lane < p.D ? __half2float(key[i * 32 + lane]) : 0.0f;
+#pragma unroll
+        for (int h = 0; h < 8; h++) {
+            z[h] = 0.0f;
+#pragma unroll
+            for (int i = 0; i < LANES; i++) z[h] = __fmaf_rn(q[h][i], k[i], z[h]);
+        }
+        const float s = warp_sum8(z, lane) * r;
+        if (lane < 8 && mine < p.H) out[c] = s;
     }
 }
+
+// Scores to weights, one head and row a block.
 __global__ void softmax_kernel(const attn_args p) {
     __shared__ float part[32];
     const int t = blockIdx.x / p.H, n = key_count(p, t);
@@ -322,19 +351,33 @@ __global__ void softmax_kernel(const attn_args p) {
     s = 1.0f / block_sum(s, part);
     for (int c = threadIdx.x; c < n; c += blockDim.x) w[c] *= s;
 }
-// The weighted values of CHUNK keys: a thread takes one of the D columns for all heads.
+// The weighted values of CHUNK keys: a thread takes one of the D columns for all heads. The block first collects the
+// weights of its keys, all heads of a key side by side.
 __global__ void value_kernel(const attn_args p) {
-    const int t = blockIdx.x / p.chunks, chunk = blockIdx.x % p.chunks, n = min(key_count(p, t), (chunk + 1) * CHUNK);
-    const float *w = p.w + (int64_t)t * p.H * p.top;
+    __shared__ float share[CHUNK][MAX_HEADS];
+    const int t = blockIdx.x / p.chunks, chunk = blockIdx.x % p.chunks, first = chunk * CHUNK, n = min(key_count(p, t) - first, CHUNK);
+    const float *w = p.w + (int64_t)t * p.H * p.top + first;
     float *out = p.part + ((int64_t)t * p.chunks + chunk) * p.H * p.D;
+    for (int i = threadIdx.x; i < p.H * CHUNK; i += blockDim.x) if (i % CHUNK < n) share[i % CHUNK][i / CHUNK] = w[(int64_t)(i / CHUNK) * p.top + i % CHUNK];
+    __syncthreads();
     for (int e = threadIdx.x; e < p.D; e += blockDim.x) {
         float o[MAX_HEADS];
-        for (int h = 0; h < p.H; h++) o[h] = 0.0f;
-        for (int c = chunk * CHUNK; c < n; c++) {
-            const float v = __half2float(p.value[key_at(p, t, c) * p.D + e]);
-            for (int h = 0; h < p.H; h++) o[h] = __fmaf_rn(w[h * p.top + c], v, o[h]);
+#pragma unroll
+        for (int h = 0; h < MAX_HEADS; h++) o[h] = 0.0f;
+        for (int c = 0; c < n; c += 8) {
+            float v[8]; // all loads first, so that they wait together
+#pragma unroll
+            for (int i = 0; i < 8; i++) v[i] = c + i < n ? __half2float(p.value[key_at(p, t, first + c + i) * p.D + e]) : 0.0f;
+#pragma unroll
+            for (int g = 0; g < MAX_HEADS; g += 8) if (g < p.H) {
+#pragma unroll
+                for (int i = 0; i < 8; i++) if (c + i < n)
+#pragma unroll
+                    for (int h = g; h < g + 8; h++) o[h] = __fmaf_rn(share[c + i][h], v[i], o[h]);
+            }
         }
-        for (int h = 0; h < p.H; h++) out[h * p.D + e] = o[h];
+#pragma unroll
+        for (int h = 0; h < MAX_HEADS; h++) if (h < p.H) out[h * p.D + e] = o[h];
     }
 }
 __global__ void gather_kernel(const attn_args p) {

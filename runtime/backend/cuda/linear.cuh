@@ -292,10 +292,27 @@ template <int TG> __global__ void float_kernel(const lin_args p, int type) {
     float acc[TG];
 #pragma unroll
     for (int q = 0; q < TG; q++) { x[q] = m.x + (int64_t)tok.in(q < tok.count ? q : 0) * m.k; acc[q] = 0.0f; }
-    for (int k = lane; k < m.k; k += 32) {
-        const float v = type == 0 ? reinterpret_cast<const float *>(w)[at + k]
-                      : type == 1 ? half_bits(reinterpret_cast<const unsigned short *>(w)[at + k])
-                                  : bf16_bits(reinterpret_cast<const unsigned short *>(w)[at + k]);
+    const auto weight = [&](int k) {
+        return type == 0 ? reinterpret_cast<const float *>(w)[at + k]
+             : type == 1 ? half_bits(reinterpret_cast<const unsigned short *>(w)[at + k])
+                         : bf16_bits(reinterpret_cast<const unsigned short *>(w)[at + k]);
+    };
+    int k = lane;
+    for (; k + 96 < m.k; k += 128) { // the loads of 4 values first, so that they wait together
+        float v[4], u[TG][4];
+#pragma unroll
+        for (int i = 0; i < 4; i++) v[i] = weight(k + 32 * i);
+#pragma unroll
+        for (int q = 0; q < TG; q++) if (q < tok.count)
+#pragma unroll
+            for (int i = 0; i < 4; i++) u[q][i] = x[q][k + 32 * i];
+#pragma unroll
+        for (int q = 0; q < TG; q++) if (q < tok.count)
+#pragma unroll
+            for (int i = 0; i < 4; i++) acc[q] = __fmaf_rn(v[i], u[q][i], acc[q]);
+    }
+    for (; k < m.k; k += 32) {
+        const float v = weight(k);
 #pragma unroll
         for (int q = 0; q < TG; q++) if (q < tok.count) acc[q] = __fmaf_rn(v, x[q][k], acc[q]);
     }

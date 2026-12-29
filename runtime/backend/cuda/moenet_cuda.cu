@@ -172,6 +172,7 @@ struct mnb_segment {
         }
         if (attention) {
             need(d.heads <= uint32_t(MAX_HEADS) && d.index_heads <= uint32_t(MAX_HEADS), "more than 32 heads");
+            need(d.head_dim <= 1024, "head too wide");
             const uint64_t A = uint64_t(d.heads) * d.head_dim;
             mix_ld = std::max(mix_ld, int(A + 2 * d.head_dim + d.index_dim));
             mixed_width = std::max(mixed_width, A);
@@ -431,7 +432,11 @@ struct mnb_segment {
         cu(cudaGetLastError(), "index search");
     }
     void attend(const attn_args &a) { // Q in `mix` to `mixed`
-        score_kernel<<<unsigned((a.rows * a.top + 7) / 8), 256, 0, q_()>>>(a);
+        const unsigned units = unsigned(a.rows) * ((a.H + 7) / 8) * ((a.top + SCORE_KEYS - 1) / SCORE_KEYS), grid = (units + 7) / 8;
+        if (a.D <= 64) score_kernel<2><<<grid, 256, 0, q_()>>>(a);
+        else if (a.D <= 128) score_kernel<4><<<grid, 256, 0, q_()>>>(a);
+        else if (a.D <= 256) score_kernel<8><<<grid, 256, 0, q_()>>>(a);
+        else score_kernel<32><<<grid, 256, 0, q_()>>>(a);
         softmax_kernel<<<a.rows * a.H, 256, 0, q_()>>>(a);
         value_kernel<<<a.rows * a.chunks, 256, 0, q_()>>>(a);
         gather_kernel<<<unsigned((a.rows * a.H * a.D + 255) / 256), 256, 0, q_()>>>(a);
