@@ -10,7 +10,7 @@ import {listenChain,dialChain} from './chain-tls.mjs';
 import {digest,validateLayout} from './layout.mjs';
 import {header,finishLedger} from './network.mjs';
 import {lanes,legacyPipeline,pipelineDepth} from './lanes.mjs';
-import {defaultRows} from './context.mjs';
+import {defaultRows,gpuDraftWindow} from './context.mjs';
 import {limit,send} from './peer.mjs';
 import {gpuModel} from './gpu-model.mjs';
 import {launch,reader,validateReply} from './transport.mjs';
@@ -101,6 +101,7 @@ async function localWorkers(manifest,site,dir,windows,open) {
 function inspect(raw,sequence,owner) {
   const info=header(raw,sequence,owner.blocks[0]);
   if(!info.segment||info.block!==owner.blocks[0]||info.rows>(owner.rows??defaultRows)||
+     (info.position>=owner.promptTokens&&info.rows>gpuDraftWindow(owner.maxDraft)+1)||
      info.position+info.rows>owner.context||(sequence===1&&info.position!==0))
     throw Error('Unexpected GPU segment, position or batch');
   return info;

@@ -15,10 +15,14 @@ constexpr int max_prompt_bytes = 16 << 20;
 // for all verification shapes and rollback, independent of the requested cap.
 constexpr int warm_threshold=2048;
 constexpr int warm_reserve=16;
-constexpr int warm_commits[]={1,4,3,2,1};
-constexpr int warm_verification_rows[]={4,4,3,2,1};
-constexpr int warm_verifications=sizeof(warm_commits)/sizeof(*warm_commits);
-static_assert(sizeof(warm_commits)==sizeof(warm_verification_rows));
+constexpr int gpu_max_drafts=7;
+constexpr int deep_warm_reserve=40; // first rollback, then commits of 8 through 1
+inline int gpu_drafts() {
+    const char *value=std::getenv("MOENET_GPU_DRAFTS");
+    if(!value) return 3;
+    if(std::string_view(value)!="7") throw std::runtime_error("invalid MOENET_GPU_DRAFTS");
+    return gpu_max_drafts;
+}
 
 inline int warm_prefix(int capacity) {
     const char *value=std::getenv("MOENET_WARM_PREFIX");
@@ -29,7 +33,7 @@ inline int warm_prefix(int capacity) {
     const char *end=value+digits.size();
     auto parsed=std::from_chars(value,end,n);
     if(parsed.ec!=std::errc{} || parsed.ptr!=end || value[0]=='0' ||
-       n<=warm_threshold || n>capacity-warm_reserve)
+       n<=warm_threshold || n>capacity-(gpu_drafts()==gpu_max_drafts?deep_warm_reserve:warm_reserve))
         throw std::runtime_error("invalid MOENET_WARM_PREFIX");
     return n;
 }

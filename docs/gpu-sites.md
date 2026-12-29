@@ -20,9 +20,9 @@ For a registered worker, follow the [MXFP4 quickstart](gpu-quickstart.md#native-
 
 | GPU in enrollment order | MXFP4 segments | Routed layers | 16,384 input tokens | 1,048,576 positions |
 |---|---|---:|---:|---:|
-| Windows RTX 5090 | Spine, MTP, 0 | 7 | 17.59 GiB | 22.19 GiB |
-| Linux R9700 first | 1 and blocks 20-23 of 2 | 10 | 17.13 GiB | 21.73 GiB |
-| Linux R9700 second | blocks 24-28 of 2 and 3 | 11 | 18.87 GiB | 23.47 GiB |
+| Windows RTX 5090 | Spine, MTP, 0 | 7 | 17.63 GiB | 22.20 GiB |
+| Linux R9700 first | 1 and blocks 20-23 of 2 | 10 | 17.17 GiB | 21.74 GiB |
+| Linux R9700 second | blocks 24-28 of 2 and 3 | 11 | 18.91 GiB | 23.48 GiB |
 
 These estimates include weights, logical state and one score matrix per attention graph. Leave room for additional allocations. The Windows portion ran a 128-token diagnostic at both window sizes. The remote stages were omitted and no generated output was evaluated. A full prompt at one million tokens is still unverified.
 
@@ -95,8 +95,8 @@ The target is a 1,048,576-position window with a **1,048,560-token prompt and 16
 
 | IQ2 site | Roles | Routed layers | Estimated weights and state at full capacity |
 |---|---|---:|---:|
-| Windows x64, [GeForce RTX 5090](https://www.nvidia.com/en-us/geforce/graphics-cards/50-series/rtx-5090/) | Coordinator, MTP, W0 | 14 | 23.29 GiB |
-| Linux x64, one [Radeon AI PRO R9700](https://www.amd.com/en/products/graphics/workstations/radeon-ai-pro/ai-9000-series/amd-radeon-ai-pro-r9700.html) | W1 | 14 | 16.31 GiB |
+| Windows x64, [GeForce RTX 5090](https://www.nvidia.com/en-us/geforce/graphics-cards/50-series/rtx-5090/) | Coordinator, MTP, W0 | 14 | 23.30 GiB |
+| Linux x64, one [Radeon AI PRO R9700](https://www.amd.com/en/products/graphics/workstations/radeon-ai-pro/ai-9000-series/amd-radeon-ai-pro-r9700.html) | W1 | 14 | 16.32 GiB |
 | Linux x64, two R9700s | W1, W2 | 7 each | 8.53 GiB and 7.78 GiB |
 
 A worker with two segments holds one model context per file. Both contexts use the same GPU in sequence. They exchange residuals in process and roll back to the same retained token position after a draft rejection. Each segment still needs its own state and graph buffers.
@@ -188,7 +188,7 @@ openssl x509 -req -in "$role.csr" -CA ca.crt -CAkey ca.key -CAcreateserial -days
 
 ## Run one explicit stage
 
-Use the same token count on both sites. Start with the archived 16,384-token fixture for a local comparison. The check command inspects each configured local GPU, its reported memory, model file hashes and role credentials locally. It does not establish operator support or measure network performance. On each host use its own config path.
+Use the same token count on both sites. Start with the 16,384-token fixture and inspect the output. The check command inspects each configured local GPU, its reported memory, model file hashes and role credentials locally. It does not establish operator support or measure network performance. On each host use its own config path.
 
 ~~~sh
 node tools/gpu-sites.mjs --check --config site.local.json --tokens 16384
@@ -203,7 +203,7 @@ node tools/gpu-sites.mjs --execute --config site.local.json --tokens 16384
 On Windows choose a fresh report filename in an existing private directory.
 
 ~~~powershell
-node tools/gpu-sites.mjs --execute --config site.local.json --tokens 16384 --reference results/native-stage-16384.json --out .cache/gpu-16384.json
+node tools/gpu-sites.mjs --execute --config site.local.json --tokens 16384 --out .cache/gpu-16384.json
 ~~~
 
 Check that the expected adapters appear in `MOENET_GPU_DEVICE` messages and that each process reports `MOENET_GPU_GUARD` for its graphs. Preserve both sites' diagnostics privately. If a placement check fails, record the offending operator, shape and driver. Add a compatible device implementation or revise the graph before retrying. Never substitute a CPU worker to pass the trial.
@@ -218,13 +218,14 @@ Rebuild the Windows decoder and worker together if building from source. The pat
 
 #### Batch size and depth
 
-`run` and direct `execute` accept `--rows 8`, `--rows 16` or `--rows auto`, and `--pipeline 1` through `--pipeline 16` or `--pipeline auto`. The defaults are 8 rows and depth 5. `auto` takes the most that both sites and the context allow. Generation still uses 1 to 4 rows.
+`run` and direct `execute` accept `--rows 8`, `--rows 16` or `--rows auto`, and `--pipeline 1` through `--pipeline 16` or `--pipeline auto`. The defaults are `--rows auto` and depth 5. Automatic row selection uses 16 where possible and eight above a 524,288-position context or with an older registered worker. `--pipeline auto` takes the largest supported depth.
 
 * **Registered pair.** The worker states its limits when it connects. The coordinator uses the smaller of its request and those limits, and prints the result when the trial starts. A peer up to alpha.8 states none and gets 8 rows and at most 8 batches in flight.
-* **Manual site files.** Nothing is negotiated. Pass the same `--rows` on both sites, and the same `--pipeline` above 8. The first message of the session carries both values, and the Linux site refuses a difference.
+* **Draft mode.** Upgraded sites default to `--draft adaptive` and use one to eight rows per verification batch. `--draft fixed` uses up to four rows. The first row is the pending token. Alpha.9 registered workers support 16 prefill rows and fall back to fixed drafting. Explicit adaptive mode requires both sites to support seven-proposal rollback. See [adaptive speculative decoding](gpu-quickstart.md#adaptive-speculative-decoding).
+* **Manual site files.** Nothing is negotiated. Match `--rows` and `--draft` on both sites and match `--pipeline` above 8. Use `--rows 8 --draft fixed` on the newer site for an older worker using eight rows.
 * **Rebuild both sites** for 16 rows, including the Windows `llama.dll` bridge. Keep native programs and libraries from the same build together. Use `describe --config FILE --tokens 16384 --rows 16 --pipeline 12` to inspect the local batch plan before connecting.
 * **Memory.** Each attention score buffer doubles, and the site check counts this. Compute buffers grow too. Check the free memory of the fullest card first.
-* **Hashes.** Results with 16 rows round differently from results with 8. The report records `prefillRows` and `pipeline`. With 16 rows it compares only tokens with `--reference` and leaves `localParity` as `null`. The `comparison.tokensMatch` field covers both sampled prompt decisions and generated IDs. Direct execution writes the report and exits with code 2 on a token mismatch. Hash differences alone do not fail this comparison.
+* **Hashes.** Results with 16 rows round differently from results with 8. The report records `prefillRows` and `pipeline`. With 16 rows or adaptive drafting it compares only tokens with `--reference` and leaves `localParity` as `null`. The `comparison.tokensMatch` field covers both sampled prompt decisions and generated IDs. Direct execution writes the report and exits with code 2 on a token mismatch. Hash differences alone do not fail this comparison.
 * **Timings.** `--layer-ms Vulkan0=1.38:1.8,Vulkan1=1.38:1.8` adds the time for 16 rows after the colon. Without it, a session with 16 rows ignores the timings and treats the cards as equally fast.
 
 `MOENET_GPU_EXCHANGE` keeps its fields and their definitions at every depth. Without pipelining the intervals follow one another. With `--pipeline 2` or more they overlap between batches, so do not add them up:
@@ -238,7 +239,7 @@ The line then has four more fields. `depth` is the configured limit. `inFlight` 
 
 `MOENET_GPU_PIPELINE`, printed once after the prompt, sums the coordinator's own time in the first blocks, submitting, waiting for replies and the last blocks. `MOENET_GPU_TIMING=0` turns off these lines too.
 
-Vulkan compiles shaders when an operation first needs them, so the first draft and verification batches after a prompt can stall. By default Windows warms up both sites. Use `--no-warm-up` for cold comparisons. The `--warm-up` setting runs a prefill batch, a draft and 4-row to 1-row batches with rollbacks through both sites before the request, then clears that state. Alpha.6 registered peers also exercise shapes near the prompt boundary on cleared cache buffers. The JSON report records the native decoder's confirmed `pipeline` and `warmup` settings.
+Vulkan compiles shaders when an operation first needs them, so the first draft and verification batches after a prompt can stall. By default Windows warms up both sites. Use `--no-warm-up` for cold comparisons. Warm-up exercises prefill and a full rejection followed by verification and commit widths from eight down to one in adaptive mode or four down to one in fixed mode. The long warm-up also exercises shapes near the prompt boundary on cleared cache buffers. The real request starts at position zero. The JSON report records the native decoder's confirmed `pipeline` and `warmup` settings.
 
 When comparing trials, time each phase separately. For a registered cache-only trial, `transfer.prepareMs` covers verification before the worker becomes ready. The two hosts verify in parallel. The request clock starts after readiness. `timings.routeStartupMs` includes the handshake and segment startup on both sites. `timings.decoderReadyMs` includes `warmupMs`. Avoid counting warm-up twice. The first `startupBatches` exchanges use the WAN but do not count toward prompt or generation throughput. Alpha.5 writes the report before teardown.
 
@@ -248,7 +249,7 @@ When the smaller stage is verified, progress through 32,768, 65,536, 131,072, 26
 
 ## Evidence and release gates
 
-* The `moenet-strict-gpu-v2` report records segment IDs and block coverage per physical worker. A completed run requires all 28 routed layers on every sweep, contiguous prefill, recovery at each retained position and 16 generated tokens. The full window requires 16,384 prefix checks and 131,070 prefill batches per worker. The runner saves no timing summary.
-* `--reference` accepts a saved native stage report with the same prompt, model IDs, window and output cap. Exact parity requires all prefix predictions, all generated token IDs, full FP32 logit hashes, text and stop reason to match. The last prompt checkpoint repeats the first output decision. A mismatch writes the report and exits with code 2. Differences between GPU kernels, batch shapes and the CPU reference are possible.
+* The `moenet-strict-gpu-v2` report records segment IDs and block coverage per physical worker. A completed run requires all 28 routed layers on every sweep, contiguous prefill, recovery at each retained position and 16 generated tokens. The full window requires 16,384 prefix checks and 131,070 prefill batches per worker. The report separates startup exchanges from request timing.
+* `--reference` accepts a saved native stage report with the same prompt, model IDs, window and output cap. Only `--rows 8 --draft fixed` enables the historical exact comparison. Exact parity requires all prefix predictions, all generated token IDs, full FP32 logit hashes, text and stop reason to match. The last prompt checkpoint repeats the first output decision. A mismatch writes the report and exits with code 2. Differences between GPU kernels, batch shapes and the CPU reference are possible.
 * Without an equivalent local reference, omit `--reference` and choose a new `--out`. The report marks `localParity` as `null`. A completed run alone cannot claim parity. No million-token local control is bundled. That comparison requires an independently prepared matching reference on a capable host.
 * To qualify the release, validate the Linux binary and device inventory, guarded model operations on every selected GPU, rollback under the mixed route, increasing context sizes, full input completion and matched reference evidence. The current prerelease is preparation for these checks.

@@ -322,6 +322,7 @@ test('cache-only mTLS sessions negotiate per-card budgets without model transfer
   const server=await startServer({state,bind:host,port,profile},{log,prepare,probe,sendFiles:transfer,
     async run(args,channel){
       trials.push({site:'windows',counts:channel.layerCounts,warmup:warmupEnabled(args)});
+      if(args.tokens===1048560) assert.equal(channel.warmPrefix,args.draftMode==='adaptive'?1048536:1048560);
       assert.equal(channel.transfer.mode,'cache-only');
       assert.equal(channel.transfer.transferredBytes,0);
       assert.equal(channel.transfer.linuxVerifyMs,15);
@@ -331,6 +332,7 @@ test('cache-only mTLS sessions negotiate per-card budgets without model transfer
   t.after(async()=>{await server.close();await rm(root,{recursive:true,maxRetries:3});});
   const hooks={log,prepare,probe,receiveFiles:transfer,async run(args,channel){
     trials.push({site:'linux',counts:channel.layerCounts});
+    if(args.tokens===1048560) assert.equal(channel.warmPrefix,channel.draftMode==='adaptive'?1048536:1048560);
     assert.equal(String(await channel.read(2)),'ok');
     await send(channel.socket,Buffer.from('ok'));
   }};
@@ -355,7 +357,7 @@ test('cache-only mTLS sessions negotiate per-card budgets without model transfer
   await waitFor('offline');
   assert.equal(trials.length,0);
   for(const timed of [false,true]) {
-    const job=joinServer({...opts,...(timed&&{'layer-ms':'Vulkan0=1,Vulkan1=2'})},hooks);
+    const job=joinServer({...opts,...(timed&&{'layer-ms':'Vulkan0=2:1,Vulkan1=1:2'})},hooks);
     const ready=await waitFor('ready');
     assert.equal(ready.cacheOnly,true);
     assert.equal(ready.transfer.transferredBytes,0);
@@ -368,7 +370,20 @@ test('cache-only mTLS sessions negotiate per-card budgets without model transfer
   assert.equal(transfers,2);
   assert.equal(checks.filter(s=>s==='linux').length,2);
 
-  await t.test('an alpha.8 worker omitting batch limits gets a legacy task for automatic settings',async t=>{
+  for(const draftMode of ['adaptive','fixed']) await t.test('full window reserves warm-up space for '+draftMode,async()=>{
+    const job=joinServer(opts,hooks);
+    await waitFor('ready');
+    await control(state,{id,command:'run',tokens:1048560,draftMode,out:join(root,draftMode+'.json')});
+    await limit(job,deadline);
+    await waitFor('offline');
+    const counts=[9,9,10];
+    assert.deepEqual(trials.splice(0),[{site:'windows',counts,warmup:true},{site:'linux',counts}]);
+    assert.equal(transfers,2);
+  });
+
+  for(const [version,batch,rows,depth] of [
+    ['alpha.8',undefined,8,8],['alpha.9',{rows:16,depth:16},16,16]
+  ]) await t.test(version+' negotiates fixed drafts and its own batch limits',async t=>{
     // Speak the old wire protocol directly so joinServer cannot advertise newer capabilities.
     const {connect}=await import('node:tls');
     const {reader}=await import('../runtime/wan/transport.mjs');
@@ -384,14 +399,17 @@ test('cache-only mTLS sessions negotiate per-card budgets without model transfer
       length.writeUInt32BE(body.length);
       await send(socket,Buffer.concat([length,body]));
     };
-    await put({id,profile,allowInference:true,routing:1,sessionVersion:2});
+    await put({id,profile,allowInference:true,routing:1,sessionVersion:2,batch});
     assert.equal((await get()).accepted,true);
     await put({cached:true,reusedBytes:38292870976,verifyMs:15});
     assert.equal((await get()).ready,true);
-    await control(state,{id,command:'run',tokens:16384,rows:'auto',pipeline:'auto',out:join(root,'legacy.json')});
-    assert.deepEqual(await get(),{tokens:16384,capacity:16,warmPrefix:16384});
+    assert.equal((await waitFor('ready')).limits.drafts,3);
+    const task={id,command:'run',tokens:16384,pipeline:'auto',out:join(root,'legacy.json')};
+    await assert.rejects(control(state,{...task,draftMode:'adaptive'}),/upgraded worker/);
+    await control(state,task);
+    assert.deepEqual(await get(),{tokens:16384,capacity:16,warmPrefix:16384,...(batch&&{rows,pipeline:depth})});
     const {session}=await waitFor('running');
-    assert.deepEqual([session.rows,session.pipeline],[8,8]);
+    assert.deepEqual([session.rows,session.pipeline,session.draftMode],[rows,depth,'fixed']);
     await put({devices:await probe({site:'linux',linuxDevices:['Vulkan0','Vulkan1']})});
     assert.deepEqual((await get()).layerCounts,[9,9,10]);
     assert.equal(String(await limit(read(2),deadline)),'ok');
@@ -402,10 +420,11 @@ test('cache-only mTLS sessions negotiate per-card budgets without model transfer
 
 for(const {name,rows,depth,options,counts} of [
   {name:'resident worker reuses one authenticated route for 256 and 1024 and releases it explicitly',
-    rows:8,depth:8,options:{pipeline:8},counts:[9,9,10]},
-  {name:'resident MXFP4 negotiates 16 rows and auto depth, places by 16-row timings and retains both settings',
-    rows:16,depth:16,options:{rows:'16',pipeline:'auto'},counts:[9,13,6]}
+    rows:8,depth:8,options:{rows:'8',pipeline:8,draftMode:'fixed'},counts:[9,9,10]},
+  {name:'resident MXFP4 defaults to 16 rows and adaptive drafts, places by 16-row timings and retains settings',
+    rows:16,depth:16,options:{pipeline:'auto'},counts:[9,13,6]}
 ]) test(name,async t=>{
+  const mode=options.draftMode??'adaptive';
   const root=await mkdtemp(join(tmpdir(),'moenet-resident-')),state=join(root,'server'),client=join(root,'worker');
   const port=await freePort(),log=()=>{},profile='mxfp4',trials=[],opens=[],checks=[];
   const prepare=async (cfg,head,flexible)=>{
@@ -419,13 +438,13 @@ for(const {name,rows,depth,options,counts} of [
       opens.push('windows');
       assert.equal(c.warmPrefix,16384);
       assert.deepEqual(c.layerCounts,counts);
-      assert.deepEqual([c.rows,c.pipeline],[rows,depth]);
+      assert.deepEqual([c.rows,c.pipeline,c.draftMode],[rows,depth,mode]);
       if(rows===16) assert.deepEqual(c.placement.devices.slice(1).map(d=>d.layerMs),[1,2]);
       assert.equal(c.capacity,4096);
       for(let task=args;task;task=await c.nextRequest(task.out)){
         trials.push(task['output-tokens']);
         assert.equal(task.extendedHandover,rows===16);
-        assert.deepEqual([task.rows,task.pipeline],[rows,depth]);
+        assert.deepEqual([task.rows,task.pipeline,task.draftMode],[rows,depth,mode]);
         await send(c.socket,Buffer.from('go'));
         assert.equal(String(await c.read(2)),'ok');
       }
@@ -434,7 +453,7 @@ for(const {name,rows,depth,options,counts} of [
   const hooks={log,prepare,probe,receiveFiles:transfer,async run(args,c){
     opens.push('linux');
     assert.equal(c.warmPrefix,16384);
-    assert.deepEqual([c.rows,c.pipeline],[rows,depth]);
+    assert.deepEqual([c.rows,c.pipeline,c.draftMode],[rows,depth,mode]);
     assert.deepEqual(c.layerCounts,counts);
     assert.equal(c.capacity,4096);
     assert.equal(c.resident,true);
@@ -462,15 +481,16 @@ for(const {name,rows,depth,options,counts} of [
   await assert.rejects(joinServer(opts,hooks),/cache-only/);
   // Reverse the two cards' speeds between batch sizes so stale costs give a different cut.
   const job=joinServer({...opts,'cache-only':true,...(rows===16&&{'layer-ms':'Vulkan0=2:1,Vulkan1=1:2'})},hooks);
-  await waitFor('ready');
+  assert.equal((await waitFor('ready')).limits.drafts,7);
   const task={command:'run',tokens:16384,id,outputTokens:256,extendedHandover:rows===16,out:join(root,'a.json')};
   await assert.rejects(control(state,{...task,extendedHandover:true,outputTokens:16}),/more than 16/);
   await assert.rejects(control(state,{...task,outputTokens:4097}),/output/);
+  await assert.rejects(control(state,{...task,draftMode:'wrong'}),/adaptive|fixed/);
   await control(state,{...task,...options});
   const live=await waitFor('resident',1);
   assert.ok(live.idleUntil>Date.now());
-  assert.deepEqual([live.session.rows,live.session.pipeline],[rows,depth]);
-  for(const bad of [{tokens:8192},{pipeline:5},{rows:rows===16?8:16},{warmup:false}])
+  assert.deepEqual([live.session.rows,live.session.pipeline,live.session.draftMode],[rows,depth,mode]);
+  for(const bad of [{tokens:8192},{pipeline:5},{rows:rows===16?8:16},{warmup:false},{draftMode:mode==='fixed'?'adaptive':'fixed'}])
     await assert.rejects(control(state,{...task,...bad}),/Resident/);
   await control(state,{...task,out:join(root,'b.json'),outputTokens:1024});
   await waitFor('resident',2);

@@ -17,7 +17,7 @@ const choose=(devices,options={})=>chooseGpuLayout({
 test('a verified Linux shard 0 lets fresh probes shift the site boundary in either direction',()=>{
   const devices=cards();
   for(const [gb,expected] of [[23,[9,9,10]],[16,[5,11,12]],[15,[4,12,12]],
-    [8,[1,13,14]],[17,[6,11,11]],[23,[9,9,10]],[16,[5,11,12]]]) {
+    [8,[1,13,14]],[17,[5,11,12]],[17.25,[6,11,11]],[23,[9,9,10]],[16,[5,11,12]]]) {
     devices[0].freeBytes=gb*1e9;
     const plan=choose(devices);
     assert.deepEqual(plan.windowsRange,[1,14]);
@@ -25,6 +25,8 @@ test('a verified Linux shard 0 lets fresh probes shift the site boundary in eith
     assert.ok(plan.devices.every(d=>d.spareBytes>=0));
   }
   assert.deepEqual(choose(devices).devices.map(d=>d.estimatedVramBytes),
+    [15220062912,20354998816,22120281984]);
+  assert.deepEqual(choose(devices,{rows:8,draftMode:'fixed'}).devices.map(d=>d.estimatedVramBytes),
     [15181400512,20298424096,22079916928]);
   assert.throws(()=>choose(devices,{fullCache:false}),/Insufficient GPU memory/);
   assert.throws(()=>choose(devices,{flexible:false}),/Insufficient GPU memory/);
@@ -49,7 +51,7 @@ test('rebalance respects remote free bytes, local caps and the reserved attentio
   devices[0].vramLimitBytes=23e9;
   assert.deepEqual(choose(devices,{tokens:1000000}).layerCounts,[6,11,11]);
   assert.deepEqual(choose(devices).layerCounts,[9,9,10]);
-  devices[0].vramLimitBytes=7839013599;
+  devices[0].vramLimitBytes=7875405791;
   assert.throws(()=>choose(devices),/Windows Vulkan0 short by 1 byte/);
 });
 

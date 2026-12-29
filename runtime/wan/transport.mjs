@@ -2,7 +2,7 @@ import childProcess from 'node:child_process';
 import {createInterface} from 'node:readline';
 import {homedir,tmpdir} from 'node:os';
 import {join} from 'node:path';
-import {batchRows,contextSize,defaultRows} from './context.mjs';
+import {batchRows,contextSize,defaultRows,gpuDraftWindow,gpuWarmReserve} from './context.mjs';
 import {segmentReady} from './native-profile.mjs';
 import {randomBytes, timingSafeEqual} from 'node:crypto';
 import {createServer} from 'node:net';
@@ -65,6 +65,7 @@ async function limited(promise,ms) {
 // them, so two workers can read disjoint slices of the same file.
 export function workerArguments(owner,model,threads,{interop=false,secondModel,thirdModel}={}) {
   const {device,blocks,segments,layerCounts,index,strictGpu}=owner;
+  if(gpuDraftWindow(owner.maxDraft)!==3&&strictGpu!==true) throw Error('Extended rollback needs a strict GPU worker');
   const files=[model];
   if(secondModel!==undefined||thirdModel!==undefined) files.push(secondModel);
   if(thirdModel!==undefined) files.push(thirdModel);
@@ -119,12 +120,14 @@ function openWorker(owner,model,threads,options) {
   const {interop=false,demand=false,trace=false,longCheck=false,lab=false}=options;
   const args=workerArguments(owner,model,threads,options);
   const env=nativeEnvironment(strictGpu?device:undefined);
+  const maxDraft=gpuDraftWindow(owner.maxDraft);
+  if(strictGpu&&maxDraft!==3) env.MOENET_GPU_DRAFTS=String(maxDraft);
   // Emit native per-worker segment times on both hosts, including Linux.
   // Keep these diagnostics local and independent of Windows memory policy.
   if(strictGpu&&gpuTimingEnabled()) env.MOENET_GPU_TIMING='1';
   if(strictGpu&&owner.warmPrefix) {
     if(!Number.isSafeInteger(owner.warmPrefix)||owner.warmPrefix<=2048||
-       owner.warmPrefix>Math.min(owner.promptTokens,context-16))
+       owner.warmPrefix>Math.min(owner.promptTokens,context-gpuWarmReserve(maxDraft)))
       throw Error('Invalid worker warm-up prefix');
     env.MOENET_WARM_PREFIX=String(owner.warmPrefix);
   }
@@ -172,7 +175,7 @@ function openWorker(owner,model,threads,options) {
         if(segment) {
           if(b.toString('latin1',0,4)!==(strictGpu?'RDG3':'RDY2')) throw Error('Rebuild the native segment worker');
           const extra=await limited(read(16),10000);
-          metadata=segmentReady(Buffer.concat([b,extra]),{blocks,context,device,strictGpu,rows});
+          metadata=segmentReady(Buffer.concat([b,extra]),{blocks,context,device,strictGpu,rows,maxDraft});
           return;
         }
         if(b.toString('hex',0,4)!=='52445931'||b.readUInt32LE(4)!==blocks.length)

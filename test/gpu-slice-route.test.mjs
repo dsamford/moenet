@@ -19,7 +19,8 @@ process.env.MOENET_GPU_TIMING='0';
 const sample=async name=>JSON.parse(await readFile(new URL('../examples/gpu-'+name+'-2gpu.json',import.meta.url)));
 const windows=await sample('windows'),linux=await sample('linux');
 const profile='mxfp4',model=gpuModel(profile);
-const site=(config,layerCounts)=>siteConfig({...config,profile,layerCounts},16384);
+// These scripted frames exercise the legacy RDG3 flags and 8/4/3/2/1 warm-up.
+const site=(config,layerCounts)=>siteConfig({...config,profile,layerCounts},16384,16,{rows:8,draftMode:'fixed'});
 const sha=x=>createHash('sha256').update(x).digest('hex');
 const manifest={modelSha256:model.sha256,modelBytes:model.bytes,version:4,chain:true,compact:true,segments:true,
   spine:'spine.gguf',spineBytes:1,spineTensors:103,spineSha256:sha('x'),

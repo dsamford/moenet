@@ -8,6 +8,16 @@ export function contextSize(value=defaultContext) {
 // Prompt rows per GPU batch. Attention scores take rows * context * 16 heads *
 // 4 bytes, so allow no more than the default needs with the full window.
 export const defaultRows=8,maxRows=16;
+// A missing rollback window always denotes the original three drafts.
+// Every strict GPU tile must hold the last token plus a full draft.
+export const maxGpuDraft=7;
+export function gpuDraftWindow(maxDraft=3) {
+  if(maxDraft!==3&&maxDraft!==maxGpuDraft) throw Error('Invalid GPU rollback window');
+  return maxDraft;
+}
+export function gpuWarmReserve(maxDraft) {
+  return gpuDraftWindow(maxDraft)===maxGpuDraft?40:16;
+}
 export function largestRows(context) {
   return maxRows*contextSize(context)<=defaultRows*maxContext?maxRows:defaultRows;
 }

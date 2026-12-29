@@ -16,7 +16,7 @@ MOENET_GPU_SHADERS {"request":2,"phase":"commit","pos":3840,"rows":8,"count":1,"
 - `phase` is `segment` for a worker. The coordinator uses `head` and `tail` for its first and last blocks, `draft` for one MTP prediction and `commit` for an MTP cache update.
 - Each entry in `pipelines` has the name, the Shaderc time and the driver time, in milliseconds. Pipelines built while loading count toward the first batch. Timings exclude failed Shaderc variants that fell back without creating a pipeline. Concurrent compilation times can overlap.
 
-The alpha.9 Linux x64 package includes the instrumented Vulkan backend. Worker startup lines identify each GPU and its blocks. Only the value `1` enables shader logging. The default Windows build has no shader events because `build.ps1` copies the prebuilt `ggml-vulkan.dll`, which lacks this patch. The coordinator lines appear only where the decoder is built with the patched backend, as in the Linux lab build used for the measurements below. It changes no computation, and prints nothing when unset.
+The alpha.10 Linux x64 package includes the instrumented Vulkan backend. Worker startup lines identify each GPU and its blocks. Only the value `1` enables shader logging. The default Windows build has no shader events because `build.ps1` copies the prebuilt `ggml-vulkan.dll`, which lacks this patch. The coordinator lines appear only where the decoder is built with the patched backend, as in the Linux lab build used for the measurements below. It changes no computation, and prints nothing when unset.
 
 ## What depends on position and rows
 
@@ -41,13 +41,13 @@ The run with a 31,864-token prompt found no other threshold. Positions from 31,9
 
 ## Smallest warm-up
 
-These steps cover every row above except 3,840:
+The original three-proposal experiment covered every row above except 3,840 with the following steps.
 
-1. A full tile (8 rows, or 16 with `--rows 16`) at position zero, committed to the MTP head.
+1. A full tile (8 or 16 rows) at position zero, committed to the MTP head.
 2. A full tile and commit near the prompt boundary, beyond 2,048 positions.
 3. From there, a draft, a decode and a commit for 4, 3, 2 and 1 rows, each committing all its rows.
 
-The current long warm-up already does this by seeding the cache positions, plus one rollback. Measured with it on the R9700:
+The fixed-depth long warm-up seeds the cache positions and adds one rollback. The following measurements used this sequence on the R9700.
 
 | Request after warm-up | Still compiled |
 |---|---|
@@ -56,4 +56,4 @@ The current long warm-up already does this by seeding the cache positions, plus 
 | 31,864-token prompt, 64 output tokens | the same `add_f32`, and `soft_max_f32_wg512` at 1,024, up to 164 ms once per process |
 | 16,384 positions through the MXFP4 segments 1, and 2 with 3 | nothing |
 
-The two leftovers are not worth another warm-up step. A trial with `--execute` and a site file, at most 16 output tokens and no registered peer uses only the short warm-up, so it still compiles the pipelines beyond 2,048 positions during the request.
+Alpha.10 defaults to adaptive drafting and normally warms a 16-row prefill tile. Its long warm-up exercises a seven-proposal rollback and commits eight through one rows. The measurements above predate that sequence. A trial with `--execute` and a site file, at most 16 output tokens and no registered peer uses only the short warm-up, so it still compiles the pipelines beyond 2,048 positions during the request.

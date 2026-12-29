@@ -73,7 +73,7 @@ test('offline limits are local even with overlapping ordinals and do not change 
 
 test('the Windows limit covers one copy each of the coordinator, head, shard, caches and score scratch',()=>{
   const [[spine],[bank]]=gpuModel('mxfp4').files;
-  const expected=spine+mtp.bytes+bank+3*1280*plan.context+12*2343168+2*plan.context*8*16*4;
+  const expected=spine+mtp.bytes+bank+3*1280*plan.context+12*2910720+2*plan.context*16*16*4;
   assert.equal(plan.sites.windows.gpus[0].estimatedVramBytes,expected);
   const check=(free,limit)=>checkInventory(inventory('windows',free),limit===undefined?windows:
     {...windows,vramLimitBytes:{Vulkan0:limit}},plan)[0];

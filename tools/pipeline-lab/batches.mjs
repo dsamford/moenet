@@ -8,7 +8,7 @@ import {stageCap} from '../native-long.mjs';
 // The simulator and arbitrary text runs have no fixed stage. Use the available
 // prompt capacity in the hello until the decoder supplies the actual count.
 export function labSite(config,{rows,depth,context,tokens}) {
-  const plan=siteConfig(config,tokens??4096,stageCap,{rows,depth:pipelineDepth(depth)});
+  const plan=siteConfig(config,tokens??4096,stageCap,{rows,depth:pipelineDepth(depth),draftMode:"fixed"});
   if(context!==undefined) {
     batchRows(rows,context);
     if(tokens!==undefined&&context<plan.context) throw Error('Stage does not fit the requested context');

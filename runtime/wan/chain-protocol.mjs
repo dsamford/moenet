@@ -1,6 +1,6 @@
 import {createHash,randomBytes} from 'node:crypto';
 import {gpuLayout,targetByHash} from './gpu-model.mjs';
-import {batchRows,contextCode,defaultRows} from './context.mjs';
+import {batchRows,contextCode,defaultRows,gpuDraftWindow,gpuWarmReserve} from './context.mjs';
 import {legacyPipeline,pipelineDepth} from './lanes.mjs';
 import {segmentVersion} from './native-profile.mjs';
 import {routed,segmentRowBytes} from './network.mjs';
@@ -25,6 +25,7 @@ function identity(m) {
 }
 
 function deviceId(owner,index) {
+  if(gpuDraftWindow(owner?.maxDraft)!==3) throw Error('Extended rollback requires a grouped GPU site');
   if(!Number.isInteger(index)||index<0||index>=4||!Array.isArray(owner?.blocks)||owner.blocks.length!==7||
      routed.slice(7*index,7*index+7).some((b,j)=>owner.blocks[j]!==b))
     throw Error('Invalid chain worker role or index');
@@ -62,9 +63,10 @@ export function validateGroups(owners,profile) {
   const counts=owners.map(o=>o?.blocks?.length);
   const layout=gpuLayout(owners.length-1,profile,explicit?counts:undefined);
   const {outputCap=legacyOutput,warmPrefix=0,promptTokens,context}=owners[0];
+  const maxDraft=gpuDraftWindow(owners[0].maxDraft);
   if(!Number.isSafeInteger(outputCap)||outputCap<2||outputCap+promptTokens>context||
      (warmPrefix!==0&&(!Number.isSafeInteger(warmPrefix)||warmPrefix<=2048||
-       warmPrefix>Math.min(promptTokens,context-16))))
+       warmPrefix>Math.min(promptTokens,context-gpuWarmReserve(maxDraft)))))
     throw Error('Invalid GPU output capacity or warm-up prefix');
   batchRows(owners[0].rows,context);
   pipelineDepth(owners[0].depth);
@@ -78,7 +80,8 @@ export function validateGroups(owners,profile) {
        (owner.outputCap===undefined?legacyOutput:owner.outputCap)!==outputCap||
        (owner.warmPrefix===undefined?0:owner.warmPrefix)!==warmPrefix||
        owner.context!==owners[0].context||owner.promptTokens!==owners[0].promptTokens||
-       owner.rows!==owners[0].rows||owner.depth!==owners[0].depth)
+       owner.rows!==owners[0].rows||owner.depth!==owners[0].depth||
+       gpuDraftWindow(owner.maxDraft)!==maxDraft)
       throw Error('Invalid GPU worker group or stage');
     chainDevice(owner);
   }
@@ -101,6 +104,10 @@ function groupedHello(manifest,owners,nonce) {
   const roles=owners.map(o=>[o.index,o.segments,o.blocks,o.device,o.promptTokens]);
   const {outputCap=legacyOutput,warmPrefix=0}=owners[0];
   if(outputCap!==legacyOutput||warmPrefix!==0) roles.push([outputCap,warmPrefix]);
+  // Bind both sides to the same retained history without changing a fixed
+  // session's fingerprint. A legacy site will reject the new digest.
+  const maxDraft=gpuDraftWindow(owners[0].maxDraft);
+  if(maxDraft!==3) roles.push({maxDraft});
   createHash('sha256').update(JSON.stringify(roles)).digest().copy(b,56);
   // Zero means 8 rows and at most 8 batches in flight, as in alpha.8.
   const {rows=0,depth=0}=owners[0];

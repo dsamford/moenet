@@ -150,7 +150,7 @@ struct Engine {
     // Warm the short tile, then the same tile at the actual prompt boundary.
     // The MTP head sees every commit width and a target rollback as well as
     // single-token draft logits. Position zero clears each stage on real input.
-    void warm(int tile,int prefix) {
+    void warm(int tile,int prefix,int drafts=3) {
         require(head!=nullptr && tile>=8,"warm-up requires MTP");
         const auto start=Clock::now();
         const auto memory=llama_get_memory(ctx);
@@ -172,9 +172,9 @@ struct Engine {
             head->commit(ctx,xs,at,tile);
         }
         int pos=prefix?prefix:tile;
-        for(int i=0;i<moenet_native::warm_verifications;++i) {
-            const int rows=moenet_native::warm_verification_rows[i];
-            const int committed=moenet_native::warm_commits[i];
+        for(int i=0;i<drafts+2;++i) {
+            const int rows=i==0?drafts+1:drafts+2-i;
+            const int committed=i==0?1:rows;
             head->predict(token,pos,rows-1,false,nullptr,rows);
             xs.assign(rows,token);
             decode(xs,true,pos);
@@ -214,10 +214,13 @@ struct Engine {
     }
     void run(int k,int cap,const std::string &str,const tokens &oracle,const DraftCost &cost) {
         const bool adaptive=k==-1,probe=k==-2,responsive=k==-5,online=k==-4||responsive,net=k==-3||online;
+        const bool wan=k==-6;
+        WanDepth depth;
         OnlineCost estimator;
-        if(adaptive||probe||net) {
+        if(adaptive||probe||net||wan) {
             require(head!=nullptr,"adaptive and recovery modes require MTP");
-            k=3;
+            require(!wan||std::getenv("MOENET_STRICT_GPU"),"WAN depth requires GPU workers");
+            k=wan?moenet_native::gpu_max_drafts:3;
         }
         require(probe?(int(oracle.size())==cap && cap==14):oracle.empty(),"invalid recovery fixture");
         audit=head!=nullptr;
@@ -229,7 +232,7 @@ struct Engine {
         const bool learned=head && k>0;
         const bool gpu_steps=learned && std::getenv("MOENET_STRICT_GPU");
         if(head) {
-            require(k<=3 && llama_n_rs_seq(ctx)>=unsigned(k),"MTP width exceeds rollback window");
+            require((wan||k<=3) && llama_n_rs_seq(ctx)>=unsigned(k),"MTP width exceeds rollback window");
             llama_set_embeddings_nextn(ctx,learned,false);
             head->reset();
         }
@@ -299,7 +302,7 @@ struct Engine {
             const auto quote=responsive?estimator.responsive(cost):online?estimator.quote(cost):OnlineCost::Quote{};
             const auto *price=online?&quote.price:net?&cost:nullptr;
             const double prior_drafts=learned?head->draft_ms:0;
-            tokens guess=learned?head->predict(out.back(),pos,width,adaptive,price,remaining):propose(history,width);
+            tokens guess=learned?head->predict(out.back(),pos,width,adaptive,price,remaining,wan?&depth:nullptr):propose(history,width);
             // Dedicated, untimed recovery challenge only. Supply a valid
             // prefix of length 0,1,2,3 then a deliberately incorrect suffix.
             // The target still decides all emissions and the next position.
@@ -363,6 +366,11 @@ struct Engine {
             const auto elapsed_us=std::chrono::duration_cast<std::chrono::microseconds>(Clock::now()-begin).count();
             if(steps.tellp()>0) steps<<',';
             steps<<"{";
+            if(wan) {
+                const auto draft_us=std::llround(1000*(head->draft_ms-prior_drafts));
+                steps<<"\"elapsedUs\":"<<elapsed_us<<",\"draftUs\":"<<draft_us<<",";
+                depth.observe(int(guess.size()),accepted,committed,elapsed_us,draft_us);
+            }
             if(gpu_steps) {
                 // Exclusive draft, target (including the WAN) and commit /
                 // rollback intervals. s.ms also includes scoring and hashing.
@@ -414,7 +422,7 @@ struct Engine {
                         <<",\"baseUs\":"<<cost.base_us<<",\"extraUs\":"<<cost.extra_us<<"},";
         if(head) std::cout<<"\"logitHashes\":["<<hashes.str()<<"],\"stop\":\""
             <<(llama_vocab_is_eog(vocab,out.back())?"eog":"cap")<<"\","
-            <<"\"method\":\""<<(probe?"probe":responsive?"responsive":online?"online":net?"network":adaptive?"adaptive":learned?"mtp":"greedy")<<"\",\"draftMs\":"<<head->draft_ms
+            <<"\"method\":\""<<(wan?"wan":probe?"probe":responsive?"responsive":online?"online":net?"network":adaptive?"adaptive":learned?"mtp":"greedy")<<"\",\"draftMs\":"<<head->draft_ms
             <<",\"syncMs\":"<<head->sync_ms<<",\"syncRows\":"<<head->sync_rows<<",";
         std::cout<<"\"promptTokens\":"<<n<<",\"generatedTokens\":"<<out.size()
                  <<",\"firstTokenMs\":"<<first<<",\"wallMs\":"<<elapsed<<",\"checkpointBytes\":"<<maxCheckpoint
@@ -459,8 +467,9 @@ int main(int argc,char **argv) {
         cp.n_batch=cp.n_ubatch=strict?moenet_native::gpu_rows():64;
         cp.n_threads=cp.n_threads_batch=threads;
         cp.offload_kqv=cp.op_offload=strict!=nullptr;
+        const int drafts=strict?moenet_native::gpu_drafts():3;
         if(argc==4) {
-            cp.n_rs_seq=3;
+            cp.n_rs_seq=drafts;
             // Keep greedy and multi-row verification on the same attention
             // computation path instead of switching fused CPU kernels.
             cp.flash_attn_type=LLAMA_FLASH_ATTN_TYPE_DISABLED;
@@ -487,9 +496,9 @@ int main(int argc,char **argv) {
         engine.split=split.get();
         const bool warmup=std::getenv("MOENET_WARMUP")!=nullptr;
         const int warm_prefix=warmup && strict?moenet_native::warm_prefix(context):0;
-        const int warm_batches=warmup?1+int(warm_prefix!=0)+moenet_native::warm_verifications:0;
+        const int warm_batches=warmup?1+int(warm_prefix!=0)+drafts+2:0;
         const auto warm_start=Clock::now();
-        if(warmup) engine.warm(int(llama_n_batch(ctx.get())),warm_prefix);
+        if(warmup) engine.warm(int(llama_n_batch(ctx.get())),warm_prefix,drafts);
         const auto warm_ms=warmup?ms(warm_start):0.0;
         // Both coordinator contexts own target state. The MTP sidecar is separate.
         const auto target_cache=moenet_cache_bytes(ctx.get())+(split?moenet_cache_bytes(split->ctx.get()):0);

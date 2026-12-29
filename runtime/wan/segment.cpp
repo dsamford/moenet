@@ -30,7 +30,7 @@ extern "C" __declspec(dllimport) void moenet_batch(int pos,int rows,float *input
 extern "C" __declspec(dllimport) bool moenet_captured();
 
 namespace {
-constexpr int batch_limit=64, rollback_limit=3, row_width=3072*3;
+constexpr int batch_limit=64, row_width=3072*3;
 static_assert(sizeof(float)==4 && std::numeric_limits<float>::is_iec559);
 
 void require(bool ok,const char *message) {
@@ -76,7 +76,7 @@ struct Span {
         ctx.reset(llama_init_from_model(model.get(),cp));
         require(ctx!=nullptr,"cannot initialize segment context");
         require(llama_n_ctx(ctx.get())==cp.n_ctx,"unexpected worker context capacity");
-        require(llama_get_memory(ctx.get()) && llama_n_rs_seq(ctx.get())==rollback_limit,
+        require(llama_get_memory(ctx.get()) && llama_n_rs_seq(ctx.get())==cp.n_rs_seq,
                 "missing segment memory or rollback support");
         if(strict) std::fprintf(stderr,"MOENET_GPU_SLICE %d %d WEIGHT_BYTES %llu CACHE_BYTES %llu\n",
             part.first(),part.last(),static_cast<unsigned long long>(llama_model_size(model.get())),
@@ -117,6 +117,7 @@ void serve(const std::vector<Span> &spans,bool cpu,bool strict) {
     const int routed_count=spans.back().part.end-spans.front().part.begin;
     const int capacity=int(llama_n_ctx(spans.front().ctx.get()));
     const int limit=strict?moenet_native::gpu_rows():batch_limit;
+    const int rollback_limit=int(llama_n_rs_seq(spans.front().ctx.get()));
     const int prefix=strict?moenet_native::warm_prefix(capacity):0;
     std::vector<float> input(limit*row_width),output(limit*row_width);
     uint64_t bytes=0;
@@ -125,10 +126,12 @@ void serve(const std::vector<Span> &spans,bool cpu,bool strict) {
         require(allocated && allocated<=std::numeric_limits<uint64_t>::max()-bytes,"invalid segment cache size");
         bytes+=allocated;
     }
-    // A build that ignores the row limit reports zero here and is refused.
+    // RDG3 flags retain zeros for eight-row tiles and three rollback slots.
+    // A stale binary cannot acknowledge a wider window by accident.
     const uint32_t larger=strict && limit!=8?uint32_t(limit)<<8:0;
+    const uint32_t history=strict && rollback_limit!=3?uint32_t(rollback_limit)<<16:0;
     const uint32_t ready[]={strict?0x33474452u:0x32594452u,uint32_t(routed_count),uint32_t(capacity),
-                            uint32_t(cpu)|larger,uint32_t(bytes),uint32_t(bytes>>32)}; // RDG3 or RDY2
+                            uint32_t(cpu)|larger|history,uint32_t(bytes),uint32_t(bytes>>32)}; // RDG3 or RDY2
     send_all(ready,sizeof(ready));
     require(!std::fflush(stdout),"ready failed");
 
@@ -240,7 +243,8 @@ int main(int argc,char **argv) {
         cp.n_ctx=capacity;
         cp.n_batch=cp.n_ubatch=strict?moenet_native::gpu_rows():batch_limit;
         cp.n_threads=cp.n_threads_batch=threads;
-        cp.n_rs_seq=rollback_limit;
+        cp.n_rs_seq=strict?moenet_native::gpu_drafts():3;
+        require(cp.n_rs_seq<cp.n_ubatch,"rollback window exceeds worker tile");
         cp.offload_kqv=cp.op_offload=!cpu;
         cp.flash_attn_type=LLAMA_FLASH_ATTN_TYPE_DISABLED;
         std::vector<Span> spans;

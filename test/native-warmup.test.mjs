@@ -63,7 +63,7 @@ bool moenet_seed_prefix_rows(Context *c,int at,int tile) {
 }
 int llama_memory_seq_pos_max(Context *c,int) {return c->end-1;}
 bool llama_memory_seq_rm(Context *c,int,int pos,int) {
-    assert(c->end-pos==3);
+    assert(c->end-pos==3 || c->end-pos==7);
     c->end=pos;
     return true;
 }
@@ -94,9 +94,10 @@ struct Engine {
     Head *head;
     Split *split;
     std::vector<int> positions,widths;
+    std::vector<bool> verification;
     void decode(const tokens &xs,bool all,int pos) {
         assert(ctx->end==pos && (!split || split->ctx->end==pos));
-        assert(all==(xs.size()<=4));
+        verification.push_back(all);
         positions.push_back(pos);
         widths.push_back(int(xs.size()));
         ctx->end+=int(xs.size());
@@ -104,34 +105,43 @@ struct Engine {
     }
     ${warm}
 };
-void check(int prefix,bool pipelined,int tile) {
+void check(int prefix,bool pipelined,int tile,int drafts) {
     Head head;
     Context target;
     Split split;
     Engine e{&target,&head,pipelined?&split:nullptr};
-    e.warm(tile,prefix);
+    e.warm(tile,prefix,drafts);
     int n=prefix?prefix:tile;
     std::vector<int> pos={0,n,n+1,n+5,n+8,n+10},rows={tile,4,4,3,2,1},commits={tile,1,4,3,2,1};
+    if(drafts==7) {
+        pos={0,n,n+1,n+9,n+16,n+22,n+27,n+31,n+34,n+36};
+        rows={tile,8,8,7,6,5,4,3,2,1};
+        commits={tile,1,8,7,6,5,4,3,2,1};
+    }
     if(prefix) {
         pos.insert(pos.begin()+1,n-tile);
         rows.insert(rows.begin()+1,tile);
         commits.insert(commits.begin()+1,tile);
     }
     assert(e.positions==pos && e.widths==rows && head.commits==commits);
-    assert(head.drafts==std::vector<int>({3,3,2,1,0}));
-    assert(head.ctx->end==n+11 && target.end==n+11 && (!pipelined || split.ctx->end==n+11));
+    auto expected=drafts==7?std::vector<int>{7,7,6,5,4,3,2,1,0}:std::vector<int>{3,3,2,1,0};
+    assert(head.drafts==expected);
+    int end=n+(drafts==7?37:11);
+    assert(head.ctx->end==end && target.end==end && (!pipelined || split.ctx->end==end));
     assert(head.ctx->seeds==int(prefix!=0) && target.seeds==int(prefix!=0) &&
            split.ctx->seeds==int(prefix!=0 && pipelined));
     for(unsigned i=0;i<pos.size();++i) {
+        assert(e.verification[i]==(i>=1+unsigned(prefix!=0)));
         const bool seed=warm_seed(prefix,i,i+1,i?pos[i-1]+rows[i-1]:0,i?rows[i-1]:0,pos[i],rows[i],tile);
         assert(seed==(prefix!=0 && i==1));
         assert(valid_window(pos[i],rows[i],max_context));
     }
 }
 int main() {
-    for(int tile:{8,16}) for(int n:{0,2049,16384,1000000,max_context-warm_reserve}) {
-        check(n,false,tile);
-        check(n,true,tile);
+    for(int drafts:{3,7}) for(int tile:{8,16}) for(int n:{0,2049,16384,1000000,
+            max_context-(drafts==7?deep_warm_reserve:warm_reserve)}) {
+        check(n,false,tile,drafts);
+        check(n,true,tile,drafts);
     }
     assert(!warm_seed(16384,8,9,8,8,16376,8,8));
     assert(!warm_seed(16384,1,2,8,8,16377,8,8));

@@ -4,25 +4,25 @@
 
 Alpha.7 supports the Windows RTX 5090 and one or two Linux Radeon AI PRO R9700s. A registered trial chooses a split before loading the model. The first count is always Windows. One Linux card uses 14/14 for both models. With two Linux cards and both sites upgraded, the MXFP4 planner can move both boundaries one routed layer at a time. IQ2 keeps 14 layers on Windows and can move the Linux boundary. Alpha.5 routing keeps seven Windows layers for dual-GPU MXFP4. Earlier workers and manual site configurations without `layerCounts` keep the fixed alpha.4 splits of 7/7/14 for MXFP4 and 14/7/7 for IQ2.
 
-One duplex connection carries the intermediate state between sites. Local GPUs use IPC. Prompt processing defaults to five batches in flight with up to eight rows each. Decoding and draft verification remain sequential. The [offline planner](gpu-placement.md) can model additional devices and shared experts. The [per-layer store](expert-layers.md) can verify and fetch expert data. These tools do not change the trial's device requirements.
+One duplex connection carries the intermediate state between sites. Local GPUs use IPC. Prompt processing defaults to five batches in flight with up to 16 rows each, falling back to eight at contexts over 524,288 positions or with legacy workers. Decoding verifies one batch at a time with up to seven speculative tokens per sweep. The [offline planner](gpu-placement.md) can model additional devices and shared experts. The [per-layer store](expert-layers.md) can verify and fetch expert data. These tools do not change the trial's device requirements.
 
 ## Automatic placement on a registered pair
 
 For an approved two-GPU Linux worker with an existing verified MXFP4 cache, use the same registration state and profile as the [site runner](gpu-sites.md). The following example adds optional per-layer timings. Replace the numbers with measurements from the same model, context and workload, or omit `--layer-ms` to assume equal speed.
 
 ~~~sh
-./moenet --worker --profile mxfp4 --allow-inference --cache-only --layer-ms Vulkan0=1.38,Vulkan1=1.38
+./moenet --worker --profile mxfp4 --allow-inference --cache-only --layer-ms Vulkan0=1.38:1.8,Vulkan1=1.38:1.8
 ~~~
 
-Each value is milliseconds per routed layer for one eight-row prompt batch on that GPU under its expected load. Estimate it from steady local segment time divided by routed layers. Exclude initialization and WAN traffic.
+Each pair gives milliseconds per routed layer for eight-row and 16-row batches, respectively, on that GPU under its expected load. A lone value only applies to eight-row runs. Estimate it from steady local segment time divided by routed layers. Exclude initialization and WAN traffic.
 
 The standard two-card MXFP4 cache covers segments 1–3 on Linux. Windows has segments 0 and 1, the spine and the MTP head. Segment 1 is available on both sides, so Windows can take 7–14 routed layers without another transfer. For example, in a 9/9/10 split Windows takes segment 0 and two layers of segment 1. Linux A takes the remaining five layers of segment 1 and four layers of segment 2. Linux B takes the final three layers of segment 2 and all of segment 3. Dense blocks follow the preceding routed layer. Each GPU loads just its assigned spans, with a separate context for each span.
 
-The standard planner checks 132 contiguous splits. After a [one-time cache upgrade](gpu-quickstart.md#expand-the-linux-cache), an alpha.9 resident session checks 222 splits. Windows can then host 1 through 14 routed layers. Each GPU can span at most three files. It rejects any split exceeding a card's budget. If none fits, admission fails. Among feasible splits it minimizes the slowest estimated stage, then total stage time, then the difference between fastest and slowest. Remaining ties favor the most spare bytes on the tightest card, then earlier cuts. Without both Linux timings it balances layer counts. With only Linux timings it estimates the Windows per-layer cost from their midpoint and leaves the overall `bottleneckMs` unset. The placement report records this assumption in `policy`. The estimate excludes the decoder, link and synchronization. Compare end-to-end prefill and generation rates and check factual quality and coverage before treating a new placement as faster.
+The standard planner checks 132 contiguous splits. After a [one-time cache upgrade](gpu-quickstart.md#expand-the-linux-cache), an alpha.10 resident session checks 222 splits. Windows can then host 1 through 14 routed layers. Each GPU can span at most three files. It rejects any split exceeding a card's budget. If none fits, admission fails. Among feasible splits it minimizes the slowest estimated stage, then total stage time, then the difference between fastest and slowest. Remaining ties favor the most spare bytes on the tightest card, then earlier cuts. Without both Linux timings it balances layer counts. With only Linux timings it estimates the Windows per-layer cost from their midpoint and leaves the overall `bottleneckMs` unset. The placement report records this assumption in `policy`. The estimate excludes the decoder, link and synchronization. Compare end-to-end prefill and generation rates and check factual quality and coverage before treating a new placement as faster.
 
 The sites agree on exact block lists before loading. For cache-only execution they verify the required files before readiness and check for file changes around launch. Both Linux processes load concurrently after admission. Each local `MOENET_GPU_LOAD` line gives the device, routed layer count, elapsed launch time and host free bytes before and after loading. Overlapping launch times should not be summed. The host readings measure system RAM. Use the VRAM probe and driver counters to check GPU residency.
 
-For repeated trials, append `--resident` to the cache-only worker command. Preserve prompt length, depth and warm-up policy. The output cap may change up to 4,096 tokens within the same context. The first selection uses actual free bytes limited by each operator's cap. A 512 MiB allowance per GPU is preferred when a valid split still fits. At a request boundary, the free counters exclude resident allocations, so the planner adds the estimated resident bytes back only for deciding whether to reload. It retains a balanced split on a tie, moves work away from a card short on free space when possible, and can restore balance when space returns. The same authenticated connection stays open.
+For repeated trials, append `--resident` to the cache-only worker command. Preserve prompt length, prefill width, pipeline depth, draft mode and warm-up policy. The output cap may change up to 4,096 tokens within the same context. The first selection uses actual free bytes limited by each operator's cap. A 512 MiB allowance per GPU is preferred when a valid split still fits. At a request boundary, the free counters exclude resident allocations, so the planner adds the estimated resident bytes back only for deciding whether to reload. It retains a balanced split on a tie, moves work away from a card short on free space when possible, and can restore balance when space returns. The same authenticated connection stays open.
 
 After unloading, the planner samples all cards again and checks the chosen layout before launch. Failure to fit ends the session. Both sites must support the boundary check. The model remains stationary during a request. An idle session expires after five minutes.
 
@@ -30,10 +30,10 @@ Estimated examples for 16,384 input tokens, a 32,768-position allocation, equal 
 
 | Windows free GB | Routed layers on Windows / Linux A / Linux B | Windows estimated GB |
 |---:|---|---:|
-| 15 | 4 / 12 / 12 | 13.36 |
-| 16 | 5 / 11 / 12 | 15.18 |
-| 22 | 8 / 10 / 10 | 20.74 |
-| 24 | 9 / 9 / 10 | 22.56 |
+| 15 | 4 / 12 / 12 | 13.40 |
+| 16 | 5 / 11 / 12 | 15.22 |
+| 22 | 8 / 10 / 10 | 20.80 |
+| 24 | 9 / 9 / 10 | 22.62 |
 
 The policy uses available memory and supplied costs. An unrelated GPU workload can still slow execution. A placement estimate cannot predict that contention.
 
@@ -41,20 +41,20 @@ The policy uses available memory and supplied costs. An unrelated GPU workload c
 
 Budget each physical device independently. Collapse duplicate adapter IDs, account for the other processes sharing the device and refuse an over-budget assignment. Default to the free bytes reported by the driver. A local operator can set a lower maximum. The smaller number wins. Deduct the full context state and scratch estimate before assigning replicas. Recheck before loading. Do not borrow another GPU's spare memory unless the plan explicitly moves data and compute there.
 
-These MXFP4 estimates use decimal GB and reserve 256 output tokens. A 1,024-token output uses the same allocations for these prompts. The context includes room for generation and rounds up to a power of two. The budget counts the assigned tensor spans, each GGUF header once per GPU, the target and draft state and a score buffer per worker context plus one for the coordinator. Driver allocations, workspace, fragmentation and competing applications can raise the peak. The 5090 runs the spine, MTP head and first worker.
+These MXFP4 estimates use decimal GB and reserve 256 output tokens. They use alpha.10 defaults with adaptive drafting and 16 prefill rows at 16K or eight at one million. A 1,024-token output uses the same allocations for these prompts. The context includes room for generation and rounds up to a power of two. The budget counts the assigned tensor spans, each GGUF header once per GPU, the target and draft state and a score buffer per worker context plus one for the coordinator. Driver allocations, workspace, fragmentation and competing applications can raise the peak. The 5090 runs the spine, MTP head and first worker.
 
 | Prompt tokens | Allocated positions | Split | Windows | Linux A | Linux B |
 | ---: | ---: | --- | ---: | ---: | ---: |
-| 16,384 | 32,768 | 9/9/10 | 22.560 | 16.555 | 18.445 |
-| 16,384 | 32,768 | 8/10/10 | 20.742 | 18.372 | 18.445 |
-| 16,384 | 32,768 | 7/10/11 | 18.884 | 18.396 | 20.262 |
-| 16,384 | 32,768 | 7/7/14 | 18.884 | 12.835 | 25.807 |
-| 1,000,000 | 1,048,576 | 9/9/10 | 29.321 | 20.196 | 23.386 |
-| 1,000,000 | 1,048,576 | 8/10/10 | 27.504 | 22.013 | 23.386 |
-| 1,000,000 | 1,048,576 | 7/10/11 | 23.825 | 23.337 | 25.203 |
-| 1,000,000 | 1,048,576 | 7/7/14 | 23.825 | 15.956 | 32.048 |
+| 16,384 | 32,768 | 9/9/10 | 22.617 | 16.594 | 18.484 |
+| 16,384 | 32,768 | 8/10/10 | 20.799 | 18.412 | 18.484 |
+| 16,384 | 32,768 | 7/10/11 | 18.925 | 18.435 | 20.302 |
+| 16,384 | 32,768 | 7/7/14 | 18.925 | 12.855 | 25.848 |
+| 1,000,000 | 1,048,576 | 9/9/10 | 29.328 | 20.201 | 23.392 |
+| 1,000,000 | 1,048,576 | 8/10/10 | 27.510 | 22.019 | 23.392 |
+| 1,000,000 | 1,048,576 | 7/10/11 | 23.832 | 23.342 | 25.210 |
+| 1,000,000 | 1,048,576 | 7/7/14 | 23.832 | 15.959 | 32.056 |
 
-With 33 GB available per Linux card and equal assumed speeds, a Windows budget of 23 GB fits 9/9/10 at 16K with about 440 MB to spare. A 22 GB budget selects 8/10/10 and 20 GB selects 7/10/11. At one million tokens 23 GB falls short by 825,352,992 bytes even at seven layers. A 23 GiB cap equals 24,696,061,952 bytes and fits the 7/10/11 estimate. Neither cap is a default.
+With 33 GB available per Linux card and equal assumed speeds, a Windows budget of 23 GB fits 9/9/10 at 16K with about 383 MB to spare. A 22 GB budget selects 8/10/10 and 20 GB selects 7/10/11. At one million tokens 23 GB falls short by 832,163,616 bytes even at seven layers. A 23 GiB cap equals 24,696,061,952 bytes and fits the 7/10/11 estimate. Neither cap is a default.
 
 Reproduce the fixed layout with `node tools/gpu-plan.mjs 16384 2 mxfp4 256`. To simulate automatic placement with 26 GB available on Windows and 33 GB per Linux card, run this from a source checkout without loading weights.
 
@@ -67,7 +67,7 @@ When the PCI address matches, Moenet also takes the lower of Vulkan's reading an
 ## Extending placement beyond the current two sites
 
 1. Identify a physical GPU by site, host and device ID. Pin its model digest, format, driver, backend, kernel build and available operators. Require the target graph to pass on the device with no CPU substitutions. A device that fails the full graph may still qualify separately for an expert-only kernel later.
-2. Measure prefill and decode separately. Record per-layer time for eight-row prefill and verification widths 1 through 4, head and tail costs, cache size and peak scratch at each context class. Separate warm-up from steady batches. Test 16/32/64 rows only in the lab. Changing rows may change numerics and scratch. Record measured and assumed samples separately.
+2. Measure prefill and decode separately. Record per-layer time for both prefill widths and verification widths 1 through 8, head and tail costs, cache size and peak scratch at each context class. Separate warm-up from steady batches. Reserve 32- and 64-row trials for the lab. Changing rows may change numerics and scratch. Record measured and assumed samples separately.
 3. Build a directed graph of links. Measure transfer time at actual frame sizes, goodput both ways, p50/p95 RTT, loss, jitter and copy overhead under simultaneous traffic. Distinguish IPC, peer DMA, host staging, local fabric and WAN. Count shared links and the coordinator GPU once each, including concurrent users. One eight-row frame is 294,928 bytes including its header. Five in flight move the same bytes per token.
 4. Enumerate contiguous ranges and legal device orders. Keep one contiguous visit per remote site by default. A full batch must also return to the coordinator. Model an extra hop as its measured directed transfer and queue cost. It need not add a whole round trip. For prompt throughput, bound the batch interval below by the busiest shared resource and the serial batch latency divided by the allowed in-flight count. Replay the queue on held-out traces to include fill, drain and stragglers. Score interactive generation by sequential latency per accepted token, including rejected drafts. Report TTFT, p95 decode time, peak memory and WAN bytes alongside throughput.
 5. Filter for feasibility before ranking. Compare only layouts the running worker can load. Try reversing local GPU order if that puts the larger shard on a roomier card. If none fits, report the deficit and require a smaller context, another legal layout or additional capacity. Do not silently requantize, truncate a prompt or fall back to host compute.

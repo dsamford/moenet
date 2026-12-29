@@ -120,22 +120,25 @@ test('grouped handshake verifies the stage, all device roles and all 28 ordered 
   ready.write('RDG3');
   ready.writeUInt32LE(14,4);
   ready.writeUInt32LE(1048576,8);
+  ready[14]=7;
   ready.writeBigUInt64LE(5400000000n,16);
   assert.equal(segmentReady(ready,one[0]).cacheBytes,5400000000);
   assert.throws(()=>segmentReady(ready,two[1]));
 });
 
 test('16 rows and deeper pipelines are agreed, bound in the handshake and never assumed',()=>{
-  assert.equal(gpuRows(undefined,32768),8);
+  assert.equal(gpuRows(undefined,32768),16);
+  assert.equal(gpuRows(undefined,maxContext),8);
   assert.equal(gpuRows('16',32768),16);
   assert.equal(gpuRows('auto',maxContext/2),16);
   assert.equal(gpuRows('auto',maxContext),8);
-  for(const n of ['auto','16']) assert.equal(gpuRows(n,32768,8),8);
+  for(const n of [undefined,'auto','16']) assert.equal(gpuRows(n,32768,8),8);
   for(const bad of ['12','0','two','']) assert.throws(()=>gpuRows(bad,32768),/8 or 16/);
   assert.throws(()=>gpuRows('16',maxContext),/allows 8/);
 
-  const site=limits=>siteConfig(single,16384,16,limits).owners;
-  const old=site(),wide=site({rows:16,depth:5}),deep=site({rows:8,depth:16}),both=site({rows:16,depth:16});
+  const site=limits=>siteConfig(single,16384,16,{draftMode:'fixed',...limits}).owners;
+  const old=site({rows:8}),wide=site({rows:16,depth:5}),deep=site({rows:8,depth:16}),both=site({rows:16,depth:16});
+  assert.deepEqual(site(),wide);
   // Up to 8 and 8 the bytes are those of alpha.8, which checks all of them.
   const hello=gpuHello(layout,old);
   // Bytes 8 to 23 are the random session.
@@ -162,7 +165,7 @@ test('16 rows and deeper pipelines are agreed, bound in the handshake and never 
   assert.throws(()=>segmentReady(ready,old[1]),/Rebuild/);
 
   // Attention scores double. Rows on the wire, weights and state do not change.
-  const a=gpuPlan(16384,2),b=gpuPlan(16384,2,'iq2',undefined,16,16);
+  const a=gpuPlan(16384,2,'iq2',undefined,16,8),b=gpuPlan(16384,2);
   assert.deepEqual([b.prefillRows,b.prefillBatches],[16,1024]);
   assert.equal(b.sites.windows.oneScoreMatrixPerGraphBytes,2*a.sites.windows.oneScoreMatrixPerGraphBytes);
   assert.equal(b.sites.windows.estimatedWeightAndStateBytes,a.sites.windows.estimatedWeightAndStateBytes);
@@ -170,9 +173,14 @@ test('16 rows and deeper pipelines are agreed, bound in the handshake and never 
 
 test('the CLI validates and describes the requested batch shape before GPU admission',()=>{
   const cwd=fileURLToPath(new URL('../',import.meta.url));
-  const describe=(tokens,rows,depth)=>JSON.parse(execFileSync(process.execPath,[
+  const describe=(tokens,rows,depth,draft)=>JSON.parse(execFileSync(process.execPath,[
     'tools/gpu-cli.mjs','describe','--config','examples/gpu-windows.json','--tokens',String(tokens),
-    '--rows',rows,'--pipeline',depth],{cwd,encoding:'utf8'}));
+    ...(rows?['--rows',rows]:[]),...(depth?['--pipeline',depth]:[]),...(draft?['--draft',draft]:[])],{cwd,encoding:'utf8'}));
+  const defaults=describe(16384);
+  assert.deepEqual([defaults.prefillRows,defaults.prefillBatches,defaults.pipeline,defaults.draftMode,defaults.maxDraft],
+    [16,1024,5,'adaptive',7]);
+  const legacy=describe(16384,'8','5','fixed');
+  assert.deepEqual([legacy.prefillRows,legacy.draftMode,legacy.maxDraft],[8,'fixed',3]);
   const plan=describe(16384,'16','12');
   assert.deepEqual([plan.prefillRows,plan.prefillBatches,plan.pipeline],[16,1024,12]);
   const full=describe(1000000,'auto','auto');
@@ -231,8 +239,9 @@ test('MXFP4 uses its own pinned split and requires a same-model CPU reference',a
 });
 
 for(const config of [single,dual]) test('offline audit separates parity from coverage with '+config.linuxDevices.length+' Linux GPUs',async()=>{
-  const {owners}=siteConfig(config,16384);
-  const record=await data('native-stage-16384'),fixture=await stageFixture(16384),plan=gpuPlan(16384,config.linuxDevices.length);
+  const {owners}=siteConfig(config,16384,16,{rows:8,draftMode:'fixed'});
+  const record=await data('native-stage-16384'),fixture=await stageFixture(16384);
+  const plan=gpuPlan(16384,config.linuxDevices.length,'iq2',undefined,16,8,'fixed');
   const ref=referenceFor(record,fixture);
   assert.throws(()=>referenceFor(record,{...fixture,promptTokens:1000000}));
   const m=structuredClone(layout);
@@ -258,11 +267,11 @@ for(const config of [single,dual]) test('offline audit separates parity from cov
   row.prefixes[190][2]='b'.repeat(64);
   assert.equal(check(ref).localParity,false);
   // 16-row hashes are expected to differ, so tokens alone are compared.
-  const wide=structuredClone(row),plan16=gpuPlan(16384,config.linuxDevices.length,'iq2',undefined,16,16);
+  const wide=structuredClone(row),plan16=gpuPlan(16384,config.linuxDevices.length,'iq2',undefined,16,16,'fixed');
   const large=Array.from({length:1024},(_,i)=>[i*16,16]).concat(batches.slice(2048));
   Object.assign(wide.network,{groupPositions:large.map(b=>b[0]),groupRows:large.map(b=>b[1])});
   for(const w of wide.network.workers) w.calls=large.length;
-  const owners16=siteConfig(config,16384,16,{rows:16}).owners;
+  const owners16=siteConfig(config,16384,16,{rows:16,draftMode:'fixed'}).owners;
   assert.throws(()=>evidence(wide,fixture,plan16,owners,ref),/batch size/);
   const compare=()=>evidence(wide,fixture,plan16,owners16,ref);
   const compared=compare();

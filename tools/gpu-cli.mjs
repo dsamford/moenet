@@ -11,6 +11,7 @@ import {startServer,joinServer,control,defaultState,defaultPort} from './gpu-reg
 import {setupMain} from './gpu-setup.mjs';
 import {defaultGpuPipeline} from '../runtime/wan/lanes.mjs';
 import {runSite} from './gpu-sites.mjs';
+import {gpuDraftMode} from './gpu-plan.mjs';
 
 const help=[
   'Moenet GPU trial. Use moenet.cmd on Windows or ./moenet on Linux.',
@@ -27,10 +28,12 @@ const help=[
   '  Both sites default to iq2. Specify --profile mxfp4 on both ends for every MXFP4 session.',
   '  Reconnect with --worker to reuse credentials. MXFP4 uses a separate model directory.',
   '  watch | list | approve CODE | deny CODE | release CODE | revoke CODE | stop',
-  '  run CODE --tokens 16384 [--output-tokens 2-4096] [--extended-handover] --out FILE [--reference FILE] [--pipeline 1-16|auto] [--rows 8|16|auto] [--warm-up | --no-warm-up]',
-  '  Windows run and execute default to warm-up and --pipeline '+defaultGpuPipeline+' and --rows 8 (tokens per batch). auto takes the most that both sites allow.',
+  '  run CODE --tokens 16384 [--output-tokens 2-4096] [--extended-handover] --out FILE [--reference FILE] [--pipeline 1-16|auto] [--rows 8|16|auto] [--draft adaptive|fixed] [--warm-up | --no-warm-up]',
+  '  Windows run and execute default to warm-up, --pipeline '+defaultGpuPipeline+' and --rows auto (16 prompt tokens per batch, 8 for large contexts or legacy registered workers).',
+  '  Drafting defaults to adaptive (up to 7 proposals), or fixed (3) with older registered workers. Release the resident session to change modes.',
+  '  Direct sites must agree on --rows and --draft. Use --rows 8 --draft fixed with an older direct worker.',
   '  inventory | verify | setup --help',
-  '  describe | check | execute  --config FILE --tokens N [--output-tokens N] [--pipeline 1-16|auto] [--rows 8|16|auto]',
+  '  describe | check | execute  --config FILE --tokens N [--output-tokens N] [--pipeline 1-16|auto] [--rows 8|16|auto] [--draft adaptive|fixed]',
   '  Windows execute also requires --out FILE and accepts --reference FILE and --warm-up | --no-warm-up',
   '  Registration defaults to TCP '+defaultPort+' and state directory '+defaultState+'.',
   '  Use --state DIR for separate identities. Confirm worker codes over a trusted channel.',
@@ -68,9 +71,9 @@ async function main([command,...args]) {
     '--server':['bind','port','profile','vram-limit','model-dir','head','windows-device','state'],
     '--join':['port','hostname','pin','linux-devices','profile','vram-limit','model-dir','state','sync-only','allow-inference'],
     '--worker':['full-cache','resident','cache-only','layer-ms','profile','vram-limit','model-dir','state','sync-only','allow-inference'],
-    run:['tokens','output-tokens','extended-handover','out','reference','pipeline','rows','warm-up','no-warm-up','state'],watch:['state'],list:['state'],stop:['state'],
+    run:['tokens','output-tokens','extended-handover','out','reference','pipeline','rows','draft','warm-up','no-warm-up','state'],watch:['state'],list:['state'],stop:['state'],
     release:['state'],approve:['state'],deny:['state'],revoke:['state'],
-    check:['config','tokens','output-tokens','pipeline','rows'],describe:['config','tokens','output-tokens','pipeline','rows'],execute:['config','tokens','output-tokens','out','reference','pipeline','rows','warm-up','no-warm-up']
+    check:['config','tokens','output-tokens','pipeline','rows','draft'],describe:['config','tokens','output-tokens','pipeline','rows','draft'],execute:['config','tokens','output-tokens','out','reference','pipeline','rows','draft','warm-up','no-warm-up']
   };
   if(!Object.hasOwn(commands,command)) throw Error('Unknown command. Run --help');
   const positional=['--join','release','approve','deny','revoke','run'].includes(command);
@@ -78,6 +81,7 @@ async function main([command,...args]) {
   const {values:v,positionals}=parseArgs({args,options,allowPositionals:positional});
   if(positionals.length!==Number(positional)) throw Error('Expected a single '+(command==='--join'?'hostname':'worker code'));
   if(v['warm-up']&&v['no-warm-up']) throw Error('Choose one warm-up setting');
+  if(v.draft!==undefined) gpuDraftMode(v.draft);
   if(command==='--server') {
     const server=await startServer(v);
     for(const sig of ['SIGINT','SIGTERM']) process.once(sig,()=>void server.close());
@@ -98,7 +102,7 @@ async function main([command,...args]) {
   }
   const id=positionals[0]?.toLowerCase();
   const result=await control(state,{command,id,tokens:v.tokens&&Number(v.tokens),pipeline:v.pipeline,rows:v.rows,warmup:v['no-warm-up']?false:v['warm-up'],
-    extendedHandover:v['extended-handover'],outputTokens:v['output-tokens']===undefined?undefined:Number(v['output-tokens']),
+    draftMode:v.draft,extendedHandover:v['extended-handover'],outputTokens:v['output-tokens']===undefined?undefined:Number(v['output-tokens']),
     out:v.out&&resolve(v.out),reference:v.reference&&resolve(v.reference)});
   console.log(typeof result==='string'?result:JSON.stringify(result,null,2));
 }

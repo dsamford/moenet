@@ -2,7 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import {readFile} from 'node:fs/promises';
 import {join} from 'node:path';
-import {gpuPlan,siteConfig} from '../tools/gpu-plan.mjs';
+import {gpuPlan,gpuDraftMode,siteConfig} from '../tools/gpu-plan.mjs';
 import {routed,segmentRowBytes} from '../runtime/wan/network.mjs';
 import {helloBytes} from '../runtime/wan/chain-protocol.mjs';
 
@@ -25,7 +25,7 @@ test('the full-window plan splits all routed weights and budgets each cache once
   assert.deepEqual(l.workers,[1]);
   assert.equal(w.weightFileBytes,1395221152+6458591168+6871085728+3530462432);
   assert.equal(l.weightFileBytes,6458591360+5653284992);
-  assert.equal(w.targetStateBytes+l.targetStateBytes,10*2**30+32*2343168);
+  assert.equal(w.targetStateBytes+l.targetStateBytes,10*2**30+32*2910720);
   assert.equal(w.headStateBytes,1.25*2**30);
   assert.equal(l.headStateBytes,0);
   for(const site of [w,l]) {
@@ -50,7 +50,7 @@ test('the second Linux GPU splits the two shard budgets without duplicating stat
   for(const g of dual.linux.gpus) {
     assert.deepEqual(g.segments,[g.index+1]);
     assert.equal(g.oneScoreMatrixPerGraphBytes,2**29);
-    assert.equal(g.remainingBeforeScratchBytes,32*2**30-g.weightFileBytes-2.5*2**30-7*2343168);
+    assert.equal(g.remainingBeforeScratchBytes,32*2**30-g.weightFileBytes-2.5*2**30-7*2910720);
   }
   for(const n of [0,3,1.5,'2']) assert.throws(()=>gpuPlan(4096,n),/one or two/);
 });
@@ -67,8 +67,8 @@ test('one duplex WAN link carries one raw frame per direction independent of loc
   const {prefill,decodeAllAccepted,decodeAllRejected}=p.wan;
   assert.equal(segmentRowBytes,36864);
   assert.deepEqual([prefill.rows,prefill.sweeps],[1000000,125000]);
-  assert.deepEqual([decodeAllAccepted.rows,decodeAllAccepted.sweeps],[15,4]);
-  assert.deepEqual([decodeAllRejected.rows,decodeAllRejected.sweeps],[54,15]);
+  assert.deepEqual([decodeAllAccepted.rows,decodeAllAccepted.sweeps],[15,2]);
+  assert.deepEqual([decodeAllRejected.rows,decodeAllRejected.sweeps],[92,15]);
   for(const frame of [prefill,decodeAllAccepted,decodeAllRejected]) {
     const bytes=frame.rows*segmentRowBytes+frame.sweeps*16;
     assert.equal(frame.windowsToLinuxBytes,bytes);
@@ -78,6 +78,25 @@ test('one duplex WAN link carries one raw frame per direction independent of loc
   assert.equal(gpuPlan(4096).context,8192);
   assert.equal(gpuPlan(16384).context,32768);
   for(const n of [0,4097,'8192',1048561,1048576]) assert.throws(()=>gpuPlan(n),/prompt length/);
+});
+
+test('GPU mode selection budgets the negotiated rollback depth on every recurrent layer',()=>{
+  assert.equal(gpuDraftMode(), 'adaptive');
+  assert.equal(gpuDraftMode(undefined,false),'fixed');
+  assert.equal(gpuDraftMode('fixed',false),'fixed');
+  assert.throws(()=>gpuDraftMode('adaptive',false),/upgraded worker/);
+  for(const mode of ['auto','',null,3,true]) assert.throws(()=>gpuDraftMode(mode),/--draft/);
+  const current=gpuPlan(16384,2,'mxfp4',[9,9,10],4096);
+  const fixed=gpuPlan(16384,2,'mxfp4',[9,9,10],4096,16,'fixed');
+  assert.deepEqual([current.draftMode,current.maxDraft,current.prefillRows,current.wan.decodeAllAccepted.sweeps],
+    ['adaptive',7,16,512]);
+  assert.deepEqual([fixed.draftMode,fixed.maxDraft,fixed.prefillRows,fixed.wan.decodeAllAccepted.sweeps],
+    ['fixed',3,16,1024]);
+  const state=p=>p.sites.windows.targetStateBytes+p.sites.linux.targetStateBytes;
+  assert.equal(state(current)-state(fixed),32*141888*4);
+  assert.deepEqual(current.wan.prefill,fixed.wan.prefill);
+  assert.throws(()=>siteConfig(windows2,16384,4096,{draftMode:'wrong'}),/--draft/);
+  assert.throws(()=>gpuPlan(16384,2,'mxfp4',undefined,4096,16,'wrong'),/--draft/);
 });
 
 test('each site has one TLS endpoint and its local workers have no networking or credentials',()=>{
@@ -97,7 +116,7 @@ test('each site has one TLS endpoint and its local workers have no networking or
     const cards=[...plan.sites.windows.gpus,...plan.sites.linux.gpus];
     for(const [i,w] of workers.entries()) {
       assert.deepEqual(w,{index:i,segments:cards[i].segments,blocks:cards[i].routedBlocks,
-        device:win.devices[i],chain:true,compact:true,segment:true,strictGpu:true,context:1048576,promptTokens:1048560});
+        device:win.devices[i],chain:true,compact:true,segment:true,strictGpu:true,context:1048576,promptTokens:1048560,maxDraft:7});
     }
     const credentials=(tls,role)=>({ca:join(tls,'ca.crt'),key:join(tls,role+'.key'),cert:join(tls,role+'.crt')});
     assert.deepEqual(lin.endpoint,{...lConfig.network.linux.bind,...credentials(lConfig.tls,'linux'),

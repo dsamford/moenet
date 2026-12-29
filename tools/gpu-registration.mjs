@@ -10,13 +10,13 @@ import {once} from 'node:events';
 import {homedir,hostname,tmpdir} from 'node:os';
 import {join,relative,resolve} from 'node:path';
 import {createAuthority,createWorkerRequest,verifyWorkerRequest,approveWorker,installWorker} from './gpu-setup.mjs';
-import {siteConfig,gpuPlan,gpuRows,localVramLimits,chooseGpuLayout} from './gpu-plan.mjs';
+import {siteConfig,gpuPlan,gpuRows,gpuDraftMode,localVramLimits,chooseGpuLayout} from './gpu-plan.mjs';
 import {runSite,placementDevices} from './gpu-sites.mjs';
 import {reader} from '../runtime/wan/transport.mjs';
 import {residentSettings,checkReuse,reviewResident,chooseAfterUnload} from './gpu-benchmark.mjs';
 import {stageCap,stageContext} from './native-long.mjs';
 import {gpuPipeline,legacyPipeline,maxPipeline,pipelineDepth} from '../runtime/wan/lanes.mjs';
-import {defaultRows,maxRows} from '../runtime/wan/context.mjs';
+import {defaultRows,maxRows,maxGpuDraft,gpuWarmReserve} from '../runtime/wan/context.mjs';
 import {send,limit} from '../runtime/wan/peer.mjs';
 import {mtp} from '../runtime/wan/decoder.mjs';
 import {sendLayers,receiveLayers,prepareCache} from '../runtime/wan/gpu-transfer.mjs';
@@ -106,12 +106,15 @@ export function layerCosts(value,devices,rows=defaultRows) {
   return devices.every(d=>Object.hasOwn(larger,d))?larger:{};
 }
 
-// What a peer accepts. Releases up to alpha.8 state nothing.
+// Alpha.8 omitted batch limits. Alpha.9 added rows/depth but only supports
+// fixed drafts. Never infer rollback support from the prefill width.
 function peerLimits(batch) {
-  if(batch===undefined) return {rows:defaultRows,depth:legacyPipeline};
-  if(!Number.isSafeInteger(batch?.rows)||batch.rows<defaultRows||!Number.isSafeInteger(batch.depth)||batch.depth<1)
+  if(batch===undefined) return {rows:defaultRows,depth:legacyPipeline,drafts:mtp.width};
+  if(!Number.isSafeInteger(batch?.rows)||batch.rows<defaultRows||!Number.isSafeInteger(batch.depth)||batch.depth<1||
+     (batch.drafts!==undefined&&(!Number.isSafeInteger(batch.drafts)||batch.drafts<mtp.width)))
     throw Error('Invalid worker batch limits');
-  return {rows:batch.rows<maxRows?defaultRows:maxRows,depth:Math.min(batch.depth,maxPipeline)};
+  return {rows:batch.rows<maxRows?defaultRows:maxRows,depth:Math.min(batch.depth,maxPipeline),
+    drafts:batch.drafts>=maxGpuDraft?maxGpuDraft:mtp.width};
 }
 
 async function put(socket,msg) {
@@ -188,11 +191,11 @@ export async function startServer(opts,{sendFiles=sendLayers,run=runSite,probe=p
     return {bind,pin,dir,profile,...budget,pending:Array.from(pending.values(),p=>({...describe(p.request),ip:p.ip,expires:p.expires})),
       workers:Array.from(members,([id,m])=>({...describe(m.request),status:live.get(id)?.status??'offline',
         allowInference:live.get(id)?.allowInference??false,cacheOnly:live.get(id)?.cacheOnly,
-        resident:live.get(id)?.resident,rebalance:live.get(id)?.review,session:live.get(id)?.session,requests:live.get(id)?.requests,
+        resident:live.get(id)?.resident,limits:live.get(id)?.limits,rebalance:live.get(id)?.review,session:live.get(id)?.session,requests:live.get(id)?.requests,
         idleUntil:live.get(id)?.idleUntil,transfer:live.get(id)?.transfer,layerCounts:live.get(id)?.layerCounts,progress:live.get(id)?.progress,last:last.get(id)}))};
   }
 
-  async function command({command,id,tokens,out,reference,pipeline,rows:askedRows,warmup,extendedHandover=false,outputTokens=stageCap}) {
+  async function command({command,id,tokens,out,reference,pipeline,rows:askedRows,draftMode:askedDraft,warmup,extendedHandover=false,outputTokens=stageCap}) {
     if(command==='list') return status();
     if(command==='stop') return 'Stopping registration server';
     if(!/^[a-f0-9]{16}$/.test(id)) throw Error('Use the complete 16-character worker code');
@@ -242,18 +245,19 @@ export async function startServer(opts,{sendFiles=sendLayers,run=runSite,probe=p
     if(!current.extended&&outputTokens!==stageCap) throw Error('Upgrade both sites to alpha.6 for long output');
     // Both sites state their limits. The smaller one applies.
     const rows=gpuRows(askedRows??current.session?.rows,stageContext(tokens,outputTokens),current.limits.rows);
-    const plan=gpuPlan(tokens,m.request.linuxDevices.length,profile,current.layerCounts,outputTokens,rows);
+    const draftMode=gpuDraftMode(askedDraft===undefined?current.session?.draftMode:askedDraft,current.limits.drafts===maxGpuDraft);
+    const plan=gpuPlan(tokens,m.request.linuxDevices.length,profile,current.layerCounts,outputTokens,rows,draftMode);
     const depth=gpuPipeline(pipeline??current.session?.pipeline,current.limits.depth);
     const prime=warmup??current.session?.warmup??true;
     if(typeof prime!=='boolean') throw Error('Invalid warm-up setting');
-    if(reuse) checkReuse(current.session,tokens,outputTokens,depth,prime,rows);
+    if(reuse) checkReuse(current.session,tokens,outputTokens,depth,prime,rows,draftMode);
     if(!out||existsSync(out)) throw Error('Specify a new report path with --out');
     running=id;
     current.session??=residentSettings(plan,depth,prime,current.resident);
     current.status='starting';
-    current.start({tokens,out,reference,extendedHandover,pipeline:depth,rows,'output-tokens':outputTokens,
+    current.start({tokens,out,reference,extendedHandover,pipeline:depth,rows,draftMode,'output-tokens':outputTokens,
       ...(prime?{'warm-up':true}:{'no-warm-up':true})});
-    return 'Starting '+id+' with '+tokens+' input tokens, '+rows+' rows per batch and up to '+depth+' batches in flight';
+    return 'Starting '+id+' with '+tokens+' input tokens, '+rows+' rows per batch and up to '+depth+' batches in flight, '+draftMode+' drafting';
   }
 
   async function registration(socket,read) {
@@ -290,6 +294,7 @@ export async function startServer(opts,{sendFiles=sendLayers,run=runSite,probe=p
     const limits=peerLimits(batch);
     const cacheOnly=socket.alpnProtocol===cachedWork,automatic=routing===1;
     const extended=automatic&&sessionVersion===2,resident=keep===true;
+    if(!extended) limits.drafts=mtp.width;
     const reviewEnabled=resident&&extended&&canReview===1;
     const member=members.get(id);
     if(!member||member.fingerprint!==proof||live.has(id)) throw Error('Unregistered or already connected worker');
@@ -346,16 +351,18 @@ export async function startServer(opts,{sendFiles=sendLayers,run=runSite,probe=p
       if(!task||socket.destroyed) return;
       current.status='running';
       let requestedAt=performance.now();
-      const {capacity,context,warmup,rows,pipeline}=current.session;
-      const warmPrefix=extended&&warmup&&task.tokens>2048?Math.min(task.tokens,context-16):0;
+      const {capacity,context,warmup,rows,pipeline,draftMode}=current.session;
+      const warmReserve=gpuWarmReserve(draftMode==='adaptive'?maxGpuDraft:mtp.width);
+      const warmPrefix=extended&&warmup&&task.tokens>2048?Math.min(task.tokens,context-warmReserve):0;
       await put(socket,{tokens:task.tokens,...(extended&&{capacity,warmPrefix}),
+        ...(draftMode==='adaptive'&&{draftMode}),
         ...((rows!==defaultRows||pipeline>legacyPipeline)&&{rows,pipeline})});
       let placement;
       async function resources() {
         const [local,remote]=await Promise.all([probe(cfg),get(read,120000)]);
         if(!Array.isArray(remote.devices)||remote.devices.length!==cfg.linuxDevices.length||
            remote.devices.some((d,i)=>d?.id!==cfg.linuxDevices[i])) throw Error('Wrong enrolled GPU order');
-        return {tokens:task.tokens,profile,devices:[...local,...remote.devices],outputCap:capacity,rows,flexible:extended,fullCache};
+        return {tokens:task.tokens,profile,devices:[...local,...remote.devices],outputCap:capacity,rows,draftMode,flexible:extended,fullCache};
       }
       async function place(reload) {
         const options=await resources();
@@ -391,7 +398,7 @@ export async function startServer(opts,{sendFiles=sendLayers,run=runSite,probe=p
       for(;;) {
         const channel={socket,read,cache,placement,layerCounts:placement?.layerCounts,
           transfer:current.requests?null:current.transfer,requestedAt,placementMs:performance.now()-requestedAt,
-          capacity,warmPrefix,rows,pipeline,resident,completed:current.requests,review:current.review,
+          capacity,warmPrefix,rows,pipeline,draftMode,resident,completed:current.requests,review:current.review,
           nextRequest:resident?nextRequest:undefined};
         if(reviewEnabled) channel.rebalance=async()=>{
           const start=performance.now();
@@ -563,7 +570,7 @@ export async function joinServer(opts,{receiveFiles=receiveLayers,run=runSite,pr
   try {
     const allowInference=Boolean(opts['allow-inference']);
     await put(socket,{id,allowInference,syncOnly:Boolean(opts['sync-only']),profile,routing:1,sessionVersion:2,resident,rebalance:resident?1:0,fullSync,
-      batch:{rows:maxRows,depth:maxPipeline}});
+      batch:{rows:maxRows,depth:maxPipeline,drafts:maxGpuDraft}});
     const accepted=await get(read);
     if((accepted.profile??'iq2')!==profile)
       throw Error('Profile mismatch. Start both server and worker with the same --profile');
@@ -609,13 +616,15 @@ export async function joinServer(opts,{receiveFiles=receiveLayers,run=runSite,pr
     const extended=accepted.sessionVersion===2;
     const capacity=extended?task.capacity:stageCap,warmPrefix=extended?task.warmPrefix:0;
     if(!Number.isSafeInteger(capacity)) throw Error('Missing session capacity');
-    const {rows=defaultRows,pipeline=legacyPipeline}=task;
+    // Coordinators through alpha.9 never sent draftMode.
+    const {rows=defaultRows,pipeline=legacyPipeline,draftMode='fixed'}=task;
+    gpuDraftMode(draftMode,extended);
     pipelineDepth(pipeline);
-    const plan=gpuPlan(task.tokens,linuxCount,profile,undefined,capacity,rows);
+    const plan=gpuPlan(task.tokens,linuxCount,profile,undefined,capacity,rows,draftMode);
     const costs=layerCosts(opts['layer-ms'],request.linuxDevices,rows);
     if(opts['layer-ms']!==undefined&&!Object.keys(costs).length) log('No '+rows+'-row --layer-ms. Placing layers without timings.');
     if(warmPrefix!==0&&(!Number.isSafeInteger(warmPrefix)||warmPrefix<=2048||
-       warmPrefix!==Math.min(task.tokens,plan.context-16))) throw Error('Invalid coordinator warm-up prefix');
+       warmPrefix!==Math.min(task.tokens,plan.context-gpuWarmReserve(plan.maxDraft)))) throw Error('Invalid coordinator warm-up prefix');
     async function reportDevices() {
       const devices=(await probe(cfg)).map(d=>({...d,layerMs:costs[d.id]}));
       await put(socket,{devices});
@@ -634,11 +643,11 @@ export async function joinServer(opts,{receiveFiles=receiveLayers,run=runSite,pr
         ({layerCounts}=await get(read,120000));
         if(!Array.isArray(layerCounts)) throw Error('Missing GPU placement');
         if(profile==='mxfp4'&&layerCounts[0]<7&&(!reviewEnabled||!cache?.fullCache)) throw Error('GPU placement exceeds verified cache');
-        gpuPlan(task.tokens,linuxCount,profile,layerCounts,capacity,rows);
+        gpuPlan(task.tokens,linuxCount,profile,layerCounts,capacity,rows,draftMode);
         log('Routed layers '+layerCounts.join('/'));
       }
       const result=await run({config:file,execute:true,tokens:task.tokens},
-        {socket,read,cache,layerCounts,capacity,warmPrefix,rows,pipeline,resident,rebalance:reviewEnabled?rebalance:undefined});
+        {socket,read,cache,layerCounts,capacity,warmPrefix,rows,pipeline,draftMode,resident,rebalance:reviewEnabled?rebalance:undefined});
       if(!result?.reload) break;
       if(!reviewEnabled) throw Error('Unexpected placement restart');
     }

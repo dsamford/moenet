@@ -35,17 +35,18 @@ test('automatic balancing preserves the site boundary at 16K and 1M',()=>{
 
 test('longer outputs reserve the full target window and cost every possible verification sweep',async()=>{
   const cfg=await example('windows'),tokens=16384;
-  for(const cap of [2,3,4,5,16,256,1024,4096]) {
-    const p=gpuPlan(tokens,1,'iq2',undefined,cap);
-    const site=siteConfig(cfg,tokens,cap);
+  for(const [draftMode,width] of [['adaptive',8],['fixed',4]]) for(const cap of [2,3,4,5,8,9,16,256,1024,4096]) {
+    const p=gpuPlan(tokens,1,'iq2',undefined,cap,undefined,draftMode);
+    const site=siteConfig(cfg,tokens,cap,{draftMode});
+    assert.ok(site.owners.every(o=>o.maxDraft===(width===8?7:undefined)));
     assert.equal(p.outputCap,cap);
     assert.equal(site.context,p.context);
     assert.equal(p.reservedPositions,tokens+cap);
     assert.equal(p.wan.decodeAllAccepted.rows,cap-1);
-    assert.equal(p.wan.decodeAllAccepted.sweeps,Math.ceil((cap-1)/4));
+    assert.equal(p.wan.decodeAllAccepted.sweeps,Math.ceil((cap-1)/width));
     assert.equal(p.wan.decodeAllRejected.sweeps,cap-1);
     assert.equal(p.wan.decodeAllRejected.rows,
-      Array.from({length:cap-1},(_,i)=>Math.min(4,i+1)).reduce((a,b)=>a+b,0));
+      Array.from({length:cap-1},(_,i)=>Math.min(width,i+1)).reduce((a,b)=>a+b,0));
     assert.ok(site.owners.every(o=>(o.outputCap??16)===cap));
     if(cap%8===0) assert.equal(gpuPlan(1048576-cap,2,'mxfp4',undefined,cap).reservedPositions,1048576);
   }
@@ -63,7 +64,9 @@ test('cross-site placement adapts to per-device budgets, context, timings and ne
     outputCap:256,flexible:true,...options});
   const balanced=choose();
   assert.deepEqual(balanced.layerCounts,[9,9,10]);
-  assert.deepEqual(balanced.devices.map(d=>d.estimatedVramBytes),[22559765216,16555000640,18444975680]);
+  assert.deepEqual(balanced.devices.map(d=>d.estimatedVramBytes),[22617475040,16593663040,18484205632]);
+  assert.deepEqual(choose({rows:8,draftMode:'fixed'}).devices.map(d=>d.estimatedVramBytes),
+    [22559765216,16555000640,18444975680]);
   assert.deepEqual(balanced.windowsRange,[7,14]);
   assert.equal(balanced.bottleneckMs,null);
   assert.deepEqual(choose({flexible:false}).layerCounts,[7,10,11]);
@@ -128,7 +131,7 @@ test('every Linux cut accounts for dense blocks, attention and one context per i
         const start=g.routedBlocks[0],last=routed.indexOf(g.routedBlocks.at(-1));
         const end=routed[last+1]??38;
         const kv=[3,7,12,17,22,27,32,36].filter(id=>id>=start&&id<end).length;
-        assert.equal(g.targetStateBytes,kv*1280*context+(end-start-kv)*2343168);
+        assert.equal(g.targetStateBytes,kv*1280*context+(end-start-kv)*2910720);
         const touched=[...new Set(g.routedBlocks.map(b=>Math.floor(routed.indexOf(b)/7)))];
         assert.deepEqual(g.segments,touched);
         assert.equal(g.oneScoreMatrixPerGraphBytes,touched.length*context*8*16*4);
