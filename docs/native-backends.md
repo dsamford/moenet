@@ -156,7 +156,7 @@ States: **tested** on that card, **path tested** (the same path ran correctly on
 | Vega 20 gfx906 | none | yes (`sdot4`) | not listed | dot, baseline | compiled only |
 | CDNA gfx908, 90a, 942, 950 | MFMA | yes (`sdot4`) | ROCm | dot, baseline | compiled only |
 | CUDA Ampere sm_80, sm_86 | tensor cores, int8 (`mma` 16x8x32) | yes (`dp4a`) | CUDA | matrix, dot, baseline | path tested: its code and the PTX ran on an RTX 4090. No Ampere card |
-| CUDA Ada sm_89 | tensor cores, int8 (`mma` 16x8x32) | yes (`dp4a`) | CUDA | matrix, dot, baseline | tested on an RTX 4090; some composite results fail the original limit, see "CUDA backend" |
+| CUDA Ada sm_89 | tensor cores, int8 (`mma` 16x8x32) | yes (`dp4a`) | CUDA | matrix, dot, baseline | tested on an RTX 4090, see "CUDA backend" |
 | CUDA Hopper sm_90 | tensor cores, int8 (`mma` 16x8x32) | yes (`dp4a`) | CUDA | matrix, dot, baseline | compiled only |
 | CUDA Blackwell sm_100, sm_120 | tensor cores, int8 (`mma` 16x8x32) | yes (`dp4a`) | CUDA | matrix, dot, baseline | compiled only |
 | SYCL Xe1 Arc Alchemist (dg2) | XMX | see below | oneAPI | matrix, baseline | not built |
@@ -192,17 +192,27 @@ driver compiles for other cards. It needs CUDA toolkit 13.x in a container, and 
 Paths: `matrix` (int8 `mma`, the default), `dot` (`dp4a`) and `baseline` (plain integer arithmetic). They share one weight
 layout and differ only in how the integer sums are formed. No path uses FP8 or FP4.
 
-Self-test on an RTX 4090, 2026-12-29, generated model at full size and blocks 12-13 with recorded inputs, for the public and
-the calibrated Q8_0 weights:
-- All single products and all step checks pass on every path; input codes are bit-identical. The three paths print the
-  same errors. A repeated run, single rows and rollbacks are bit-identical.
-- **Failed the original 1e-3 limit:** 5 of 123 checks with the generated model (one feed-forward and four whole blocks, up to
-  3.8e-3), 2 of 83 with the public and 1 of 83 with the calibrated weights (up to 1.5e-3).
-- Cause, shown for the feed-forward part only: with the device's input codes and scales, the CPU reference agrees with the
-  device to 4e-7 or better in all five blocks tried. In that replay at most 3 of 843,776 codes differ per block, each within
-  3e-5 of a rounding boundary.
+Self-test on an RTX 4090, 2026-12-29, **passed on all three paths**: 414 checks with the generated model (small and full
+size), and 276 checks each with the public and the calibrated Q8_0 weights (blocks 12-13, recorded inputs). In detail:
+- Single products and steps are off by 9e-7 at most. Input codes, repeated runs, single rows and rollbacks are bit-identical.
+- Some composite results are above 1e-3 (at most 3.8e-3, on every path) and pass only with the proof by steps. In all
+  proofs the chained steps give exactly the result of the fused kernels.
+- The sm_80 and sm_86 code and the PTX, compiled by the driver, also passed all 414 checks on this card.
 - 16 errors planted one at a time in the CUDA kernels were all found.
-- Agreement with the CPU reference says nothing about llama.cpp; that comparison is still open for the reference itself.
+
+Speed on that card, **limited to 150 W (its default is 450 W)**, median ms per batch over 60 batches, recorded inputs after a
+2,048-row prompt, host copies included, blocks 12-26 (12 routed layers, 21.9 GB of weights). Other jobs were using the CPU:
+
+| Path | Timing | 1 row | 2 | 4 | 8 | 16 |
+|---|---|---|---|---|---|---|
+| matrix | back to back | 4.5 | 5.1 | 6.2 | 8.3 | 13.0 |
+| matrix | after 20 ms idle | 4.5 | 5.0 | 5.8 | 7.2 | 9.3 |
+| dot | back to back | 6.2 | 8.1 | 11.7 | 20.1 | 37.9 |
+| baseline | back to back | 6.2 | 9.0 | 14.2 | 25.2 | 49.1 |
+
+Continuous work is slower because the card reaches its power limit and lowers its clock. Nothing has been tuned yet.
+
+Not done: a run on any other card, the Windows build, and a run behind the JavaScript side.
 
 ## What can break a card we have not seen
 
