@@ -305,6 +305,26 @@ per batch, one run each on a busy machine:
 | 8,192 | 25.1 | 20.3 |
 | 14,336 | 28.1 | 18.3 |
 
+**Whole sessions with the release files.** Two R9700s served as the Linux site, with registration, `--resident`, `--tail`,
+16,384 prompt tokens, 16 rows and depth 12, over a simulated link of 42 ms and 265 Mbit/s. The coordinator and its first
+routed layers ran with Vulkan on the first of the two cards, not on a Windows PC. Other jobs ran on the machine. These are
+the requests with 256 output tokens, two each with `mxfp4` and one each with `mxfp4-q8`.
+Both directions share the simulated bandwidth, which limits the prompt more than a real link of that speed would:
+
+| Model files | Linux workers | Prompt, tok/s | 256 output tokens, tok/s |
+|---|---|---|---|
+| `mxfp4` | HIP | 612-622 | 25.7-26.7 |
+| `mxfp4` | Vulkan | 495-528 | 19.5-19.8 |
+| `mxfp4-q8` | HIP | 613 | 28.1 |
+| `mxfp4-q8` | Vulkan | 446 | 19.7 |
+
+With each set of files, HIP and Vulkan gave the same token at all 256 prompt checkpoints and the same output, for two prompts
+with 16 and 256 output tokens. The logits do differ. The gap between the two best tokens changed by 0.13 to 0.15 in the median
+and by up to 2.7, while the closest choice in these texts had a gap of 0.3. No hash is equal, and another text can end
+differently after a close choice. Repeating both prompts in a resident `mxfp4` session gave identical bits.
+Without `--tail` the tokens were the same again, with 416 (HIP) and 402 tok/s (Vulkan) for the prompt, because full replies fill
+this link, and 26.0 and 18.5 tok/s for the output.
+
 The AMD paths ran only on an R9700, with 32 lanes per wave. Targets whose dot product is another instruction (`sdot4`)
 count as compiled only for that path, and so do Vega 20 and CDNA altogether, because they have only 64-lane waves.
 Please run `moenet-native-check` on any card that is not marked **tested**.
