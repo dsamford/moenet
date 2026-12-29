@@ -358,9 +358,78 @@ test('cache-only mTLS sessions negotiate per-card budgets without model transfer
     await control(state,{id,command:'run',tokens:16384,out:join(root,'result.json'),...(timed&&{warmup:false})});
     await limit(job,deadline);
     await waitFor('offline');
-    const counts=timed?[7,14,7]:[7,10,11];
+    const counts=timed?[9,13,6]:[9,9,10];
     assert.deepEqual(trials.splice(0),[{site:'windows',counts,warmup:!timed},{site:'linux',counts}]);
   }
   assert.equal(transfers,2);
   assert.equal(checks.filter(s=>s==='linux').length,2);
+});
+
+test('resident worker reuses one authenticated route for 256 and 1024 and releases it explicitly',async t=>{
+  const root=await mkdtemp(join(tmpdir(),'moenet-resident-')),state=join(root,'server'),client=join(root,'worker');
+  const port=await freePort(),log=()=>{},profile='mxfp4',trials=[],opens=[],checks=[];
+  const prepare=async (cfg,head,flexible)=>{
+    checks.push(cfg.site);
+    if(cfg.site==='windows') assert.equal(flexible,true);
+    return {reusedBytes:38292870976,verifyMs:15};
+  };
+  const transfer=async()=>({transferredBytes:0,reusedBytes:0});
+  const server=await startServer({state,bind:host,port,profile},{log,prepare,probe,sendFiles:transfer,
+    async run(args,c){
+      opens.push('windows');
+      assert.equal(c.warmPrefix,16384);
+      assert.deepEqual(c.layerCounts,[9,9,10]);
+      assert.equal(c.capacity,4096);
+      for(let task=args;task;task=await c.nextRequest(task.out)){
+        trials.push(task['output-tokens']);
+        assert.equal(task.pipeline,8);
+        await send(c.socket,Buffer.from('go'));
+        assert.equal(String(await c.read(2)),'ok');
+      }
+    }});
+  t.after(async()=>{await server.close();await rm(root,{recursive:true,maxRetries:3});});
+  const hooks={log,prepare,probe,receiveFiles:transfer,async run(args,c){
+    opens.push('linux');
+    assert.equal(c.warmPrefix,16384);
+    assert.equal(c.capacity,4096);
+    assert.equal(c.resident,true);
+    for(let i=0;i<2;i++){
+      assert.equal(String(await c.read(2)),'go');
+      await send(c.socket,Buffer.from('ok'));
+    }
+    assert.equal(await c.read(2,true),null);
+  }};
+  const signup=joinServer({state:client,profile,join:host,port,pin:server.pin,hostname:'resident-lab',
+    'linux-devices':'Vulkan0,Vulkan1','sync-only':true},hooks);
+  const {id}=await pending(state,signup,'resident-lab');
+  await control(state,{command:'approve',id});
+  await limit(signup,deadline);
+  const waitFor=async(status,n)=>{
+    for(let i=0;i<200;i++){
+      const m=(await control(state,{command:'list'})).workers[0];
+      if(m.status===status&&(n===undefined||m.requests===n)) return m;
+      await pause(20);
+    }
+    assert.fail('Did not reach '+status);
+  };
+  await waitFor('offline');
+  const opts={state:client,profile,resident:true,'allow-inference':true};
+  await assert.rejects(joinServer(opts,hooks),/cache-only/);
+  const job=joinServer({...opts,'cache-only':true},hooks);
+  await waitFor('ready');
+  const task={command:'run',tokens:16384,id,outputTokens:256,pipeline:8,out:join(root,'a.json')};
+  await assert.rejects(control(state,{...task,outputTokens:4097}),/output/);
+  await control(state,task);
+  const live=await waitFor('resident',1);
+  assert.ok(live.idleUntil>Date.now());
+  for(const bad of [{tokens:8192},{pipeline:5},{warmup:false}])
+    await assert.rejects(control(state,{...task,...bad}),/Resident/);
+  await control(state,{...task,out:join(root,'b.json'),outputTokens:1024,pipeline:undefined});
+  await waitFor('resident',2);
+  await control(state,{command:'release',id});
+  await limit(job,deadline);
+  await waitFor('offline');
+  assert.deepEqual(trials,[256,1024]);
+  assert.deepEqual(opens.sort(),['linux','windows']);
+  assert.deepEqual(checks.sort(),['linux','windows']);
 });

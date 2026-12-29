@@ -45,7 +45,7 @@ export function validate(row,k,cap) {
   const {steps,tokens,generatedTokens:n}=row;
   const mode=methodFor(k);
   k=maxDepth(k);
-  if(!Number.isInteger(k)||k<0||k>16||!Number.isInteger(cap)||cap<2||cap>256||
+  if(!Number.isInteger(k)||k<0||k>16||!Number.isInteger(cap)||cap<2||cap>4096||
      !Number.isInteger(row.promptTokens)||row.promptTokens<1||!Array.isArray(steps)||
      !Number.isInteger(n)||n<1||n>cap||!Array.isArray(tokens)||tokens.length!==n||
      !tokens.every(x=>Number.isInteger(x)&&x>=0&&x<262144)||!Number.isFinite(row.wallMs)||
@@ -150,7 +150,7 @@ export function checkPrefill(ready,pipeline,warmup) {
   if((ready.warmup??false)!==warmup) throw Error('Native decoder did not confirm the requested warm-up setting');
 }
 
-export async function openDecoder(file,threads,cluster,head,inputs=prompts,context=4096,{demand=false,longCheck=false,prefixCheck,strictDevice,pipeline=1,warmup=false}={}) {
+export async function openDecoder(file,threads,cluster,head,inputs=prompts,context=4096,{demand=false,longCheck=false,prefixCheck,strictDevice,pipeline=1,warmup=false,warmPrefix=0}={}) {
   contextSize(context);
   const strict=strictDevice!==undefined;
   if(warmup&&(!head||!cluster)) throw Error('Warm-up needs MTP and a segment route');
@@ -191,6 +191,11 @@ export async function openDecoder(file,threads,cluster,head,inputs=prompts,conte
   if(prefixCheck!==undefined) env.MOENET_PREFIX_CHECK=String(prefixCheck);
   env.MOENET_CONTEXT=String(context);
   if(warmup) env.MOENET_WARMUP='1';
+  if(warmPrefix) {
+    if(!warmup||!strict||!Number.isSafeInteger(warmPrefix)||warmPrefix<=2048||
+       warmPrefix>Math.min(prefixCheck??context,context-16)) throw Error('Invalid long warm-up prefix');
+    env.MOENET_WARM_PREFIX=String(warmPrefix);
+  }
   if(pipeline>1) env.MOENET_PIPELINE=String(pipeline);
   const child=spawn(exe,[file,String(threads),...(head?[head]:[])],{env,stdio:'pipe',windowsHide:true});
   let diag='',busy=false;
@@ -232,19 +237,22 @@ export async function openDecoder(file,threads,cluster,head,inputs=prompts,conte
     const ready=await read();
     if(ready.context!==context) throw Error('Rebuild the decoder for the requested context');
     checkPrefill(ready,pipeline,warmup);
+    if(warmPrefix&&(ready.warmupPrefix!==warmPrefix||ready.warmupBatches!==7))
+      throw Error('Native decoder did not confirm the long warm-up prefix');
     if(strictDevice&&(ready.gpuGuard!==1||ready.cpuProfile!=='automatic'||ready.reference!==false))
       throw Error('Strict GPU decoder required. Rebuild the native engine.');
     if(head&&!strictDevice&&ready.cpuProfile!==cpuProfile) throw Error('Rebuild decoder for matched CPU arithmetic');
     if(!Number.isSafeInteger(ready.weightBytes)||ready.weightBytes<=0) throw Error('Bad model evidence');
     if(head && (!Number.isSafeInteger(ready.headBytes)||ready.headBytes<=0||ready.headBytes>mtp.bytes||
         ready.rollbackWindow!==mtp.width||ready.reference!==(!strictDevice))) throw Error('Missing MTP sidecar or rollback support');
-    return {pipeline:ready.pipeline??1,warmup:ready.warmup??false,warmupMs:ready.warmupMs??null,weightBytes:ready.weightBytes,headBytes:ready.headBytes,cacheBytes:ready.cacheBytes,
+    return {pid:child.pid,warmupBatches:ready.warmupBatches,warmupPrefix:ready.warmupPrefix??0,
+      pipeline:ready.pipeline??1,warmup:ready.warmup??false,warmupMs:ready.warmupMs??null,weightBytes:ready.weightBytes,headBytes:ready.headBytes,cacheBytes:ready.cacheBytes,
       headCacheBytes:ready.headCacheBytes,cpuProfile:ready.cpuProfile,close,
       async run(workload,cap,k,profile,oracle,price) {
       const depth=maxDepth(k);
       if(busy||!Object.hasOwn(inputs,workload)||!Number.isInteger(depth)||depth<0||depth>(head?3:16)||
          (!head&&typeof k!=='number')||
-         !Number.isInteger(cap)||cap<2||cap>256) throw Error('Invalid decoder request');
+         !Number.isInteger(cap)||cap<2||cap>4096) throw Error('Invalid decoder request');
       busy=true;
       completed=0;
       try{

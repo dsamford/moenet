@@ -23,6 +23,7 @@ extern "C" __declspec(dllimport) size_t moenet_cache_bytes(const llama_context *
 #include <vector>
 
 extern "C" __declspec(dllimport) void moenet_segments(int);
+extern "C" __declspec(dllimport) bool moenet_seed_prefix(llama_context *,int);
 extern "C" __declspec(dllimport) void moenet_slice(int,int);
 extern "C" __declspec(dllimport) void moenet_batch(int pos,int rows,float *input,float *output);
 extern "C" __declspec(dllimport) bool moenet_captured();
@@ -115,6 +116,7 @@ void serve(const std::vector<Span> &spans,bool cpu,bool strict) {
     const int routed_count=spans.back().part.end-spans.front().part.begin;
     const int capacity=int(llama_n_ctx(spans.front().ctx.get()));
     const int limit=strict?moenet_native::gpu_rows:batch_limit;
+    const int prefix=strict?moenet_native::warm_prefix(capacity):0;
     std::vector<float> input(limit*row_width),output(limit*row_width);
     uint64_t bytes=0;
     for(const auto &span:spans) {
@@ -140,8 +142,9 @@ void serve(const std::vector<Span> &spans,bool cpu,bool strict) {
                 moenet_native::decode_window(h[0],h[3],capacity,pos,rows),
                 "invalid segment header, sequence, position or batch size");
         require(rows<=limit,"strict GPU tile exceeded");
+        const bool seed=moenet_native::warm_seed(prefix,last,h[1],previous_end,previous_rows,pos,rows);
         const int rollback=previous_end-pos;
-        require(pos==0 || (previous_rows>0 && rollback>=0 && rollback<=rollback_limit && rollback<previous_rows),
+        require(pos==0 || seed || (previous_rows>0 && rollback>=0 && rollback<=rollback_limit && rollback<previous_rows),
                 "segment position skips or exceeds retained history");
         const size_t count=size_t(rows)*row_width;
         require(std::fread(input.data(),sizeof(float),count,stdin)==count,"truncated segment payload");
@@ -149,7 +152,8 @@ void serve(const std::vector<Span> &spans,bool cpu,bool strict) {
         for(size_t i=0;i<count;i++) require(std::isfinite(input[i]),"nonfinite segment input");
         for(const auto &span:spans) {
             std::fill_n(output.data(),count,std::numeric_limits<float>::quiet_NaN());
-            span.decode(pos,rows,previous_end,input.data(),output.data());
+            if(seed) require(moenet_seed_prefix(span.ctx.get(),pos),"segment warm prefix failed");
+            span.decode(pos,rows,seed?pos:previous_end,input.data(),output.data());
             for(size_t i=0;i<count;i++) require(std::isfinite(output[i]),"invalid segment output");
             input.swap(output);
         }

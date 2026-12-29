@@ -10,6 +10,7 @@ import {routed,segmentRowBytes} from './network.mjs';
 // devices[4] (u32 LE) | directed link rates[5] (f64 LE).
 export const helloBytes=112;
 const devicesAt=56,ratesAt=72;
+const legacyOutput=16;
 
 function identity(m) {
   if(m?.version!==4||!Array.isArray(m.banks)||m.banks.length!==4) throw Error('Expected v4 chain manifest');
@@ -59,6 +60,11 @@ export function validateGroups(owners,profile) {
   const explicit=owners.some(o=>o?.layerCounts!==undefined);
   const counts=owners.map(o=>o?.blocks?.length);
   const layout=gpuLayout(owners.length-1,profile,explicit?counts:undefined);
+  const {outputCap=legacyOutput,warmPrefix=0,promptTokens,context}=owners[0];
+  if(!Number.isSafeInteger(outputCap)||outputCap<2||outputCap+promptTokens>context||
+     (warmPrefix!==0&&(!Number.isSafeInteger(warmPrefix)||warmPrefix<=2048||
+       warmPrefix>Math.min(promptTokens,context-16))))
+    throw Error('Invalid GPU output capacity or warm-up prefix');
   const same=(given,wanted)=>Array.isArray(given)&&given.length===wanted.length&&wanted.every((x,j)=>given[j]===x);
   for(const [i,{segments,blocks}] of layout.entries()) {
     const owner=owners[i];
@@ -66,6 +72,8 @@ export function validateGroups(owners,profile) {
        (explicit&&!same(owner.layerCounts,counts))||
        !same(owner.segments,segments)||!same(owner.blocks,blocks)||
        !Number.isSafeInteger(owner.promptTokens)||owner.promptTokens<1||owner.promptTokens>owner.context||
+       (owner.outputCap===undefined?legacyOutput:owner.outputCap)!==outputCap||
+       (owner.warmPrefix===undefined?0:owner.warmPrefix)!==warmPrefix||
        owner.context!==owners[0].context||owner.promptTokens!==owners[0].promptTokens)
       throw Error('Invalid GPU worker group or stage');
     chainDevice(owner);
@@ -87,6 +95,8 @@ function groupedHello(manifest,owners,nonce) {
   // Exact ordered block lists bind the counts and even a boundary within a
   // shared GGUF. Keep the byte-identical MNG1 fingerprint for legacy layouts.
   const roles=owners.map(o=>[o.index,o.segments,o.blocks,o.device,o.promptTokens]);
+  const {outputCap=legacyOutput,warmPrefix=0}=owners[0];
+  if(outputCap!==legacyOutput||warmPrefix!==0) roles.push([outputCap,warmPrefix]);
   createHash('sha256').update(JSON.stringify(roles)).digest().copy(b,56);
   return b;
 }

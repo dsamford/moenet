@@ -4,6 +4,7 @@ import {isDeepStrictEqual} from 'node:util';
 import {cpuProfile} from '../runtime/wan/native-profile.mjs';
 import {mtp,publicPrompts} from '../runtime/wan/decoder.mjs';
 import {pinned} from '../runtime/wan/suite.mjs';
+import {maxContext} from '../runtime/wan/network.mjs';
 
 // Keep the earlier regression prompt and both historical mismatch positions.
 export const longCap=48, longTokens=2174, indexLimit=2048;
@@ -18,12 +19,38 @@ export async function longInput() {
 // Extend the same retrieval task between its first, middle and last keys.
 // The pinned vocabulary uses 22 tokens per numbered entry and one for " today".
 // The native decoder verifies the actual count before its first prefill batch.
-export const stageCap=16;
-export const stages=Object.freeze([4096,8192,16384,32768,65536,131072,262144,524288,1048576-stageCap]);
-export async function stageFixture(promptTokens) {
-  if(!stages.includes(promptTokens)&&promptTokens!==1000000) throw Error('Choose --stage from '+stages.join(', ')+' or 1000000');
-  const {check}=await longInput();
-  const extra=promptTokens-longTokens;
+export const stageCap=16,maxStageOutput=4096;
+export const stages=Object.freeze([4096,8192,16384,32768,65536,131072,262144,524288,maxContext-stageCap]);
+export function stageOutputCap(promptTokens,cap=stageCap) {
+  if(!Number.isSafeInteger(cap)||cap<2||cap>maxStageOutput)
+    throw Error('Expected --output-tokens from 2 through '+maxStageOutput);
+  if(!stages.includes(promptTokens)&&promptTokens!==1000000&&
+     !(promptTokens===maxContext-cap&&promptTokens%8===0))
+    throw Error('Unsupported GPU prompt length. Choose --stage from '+stages.join(', ')+' or 1000000, or reserve the output in the full window');
+  if(promptTokens+cap>maxContext) throw Error('Prompt plus output exceeds the Nano context window');
+  return cap;
+}
+export function stageContext(promptTokens,cap=stageCap) {
+  return 2**Math.ceil(Math.log2(promptTokens+stageOutputCap(promptTokens,cap)));
+}
+
+// A three-station note can end before a sustained decode trial. Keep all
+// dispatches, ask for the detailed handover and remove the extra 46 tokens
+// from the routine-log padding. Never suppress an actual end-of-generation.
+function detailedHandover(check) {
+  return check.replace('Use only the words from the requested dispatches in your answer.',
+      'Use only the handover facts. Ignore routine depot logs.')
+    .replace('Then write a short handover note identifying each station and its passenger count. Recovery words in order:',
+      'Then write a detailed numbered handover for all 48 stations, in dispatch order from 1 through 48. '+
+      'Give each station its own paragraph. Include the dispatch number, station name, time, passenger count, '+
+      'open bays, maintenance notes and required action. Do not skip or combine any stations. Recovery words in order:');
+}
+
+export async function stageFixture(promptTokens,cap=stageCap) {
+  const context=stageContext(promptTokens,cap);
+  const {check:base}=await longInput();
+  const check=cap>stageCap?detailedHandover(base):base;
+  const extra=promptTokens-(cap>stageCap?2220:longTokens);
   const logs=Array.from({length:Math.floor(extra/22)},(_,j)=>
     ' Routine log '+String(j+1).padStart(6,'0')+
     '. The depot supervisor checked the doors, seats and mirrors. All buses passed inspection'+
@@ -31,8 +58,7 @@ export async function stageFixture(promptTokens) {
   const mid=Math.ceil(logs.length/2);
   const text=check.replace(' Dispatch 22,',logs.slice(0,mid).join('')+' Dispatch 22,')
                   .replace(' Dispatch 45,',logs.slice(mid).join('')+' Dispatch 45,');
-  const context=2**Math.ceil(Math.log2(promptTokens+stageCap));
-  return {promptTokens,context,cap:stageCap,inputs:publicPrompts({check:text})};
+  return {promptTokens,context,cap,inputs:publicPrompts({check:text})};
 }
 
 export function validatePrefixes(row,n) {

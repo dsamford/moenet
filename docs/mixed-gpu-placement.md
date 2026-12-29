@@ -2,7 +2,7 @@
 
 ## What can run today
 
-Alpha.5 supports the Windows RTX 5090 and one or two Linux Radeon AI PRO R9700s. A registered trial with routing support at both sites automatically chooses a split at the start of the run. The first count is always Windows. One Linux card uses 14/14 for both models. With two Linux cards, equally fast devices and sufficient free memory, the planner chooses 7/10/11 for MXFP4 and 14/7/7 for IQ2. Older worker binaries and manual site configurations without `layerCounts` keep the fixed alpha.4 splits of 7/7/14 and 14/7/7 respectively.
+Alpha.6 supports the Windows RTX 5090 and one or two Linux Radeon AI PRO R9700s. A registered trial chooses a split before loading the model. The first count is always Windows. One Linux card uses 14/14 for both models. With two Linux cards and both sites upgraded, the MXFP4 planner can move both boundaries one routed layer at a time. IQ2 keeps 14 layers on Windows and can move the Linux boundary. Alpha.5 routing keeps seven Windows layers for dual-GPU MXFP4. Earlier workers and manual site configurations without `layerCounts` keep the fixed alpha.4 splits of 7/7/14 for MXFP4 and 14/7/7 for IQ2.
 
 One duplex connection carries the intermediate state between sites. Local GPUs use IPC. Prompt processing defaults to five batches in flight with up to eight rows each. Decoding and draft verification remain sequential. The [offline planner](gpu-placement.md) can model additional devices and shared experts. The [per-layer store](expert-layers.md) can verify and fetch expert data. These tools do not change the trial's device requirements.
 
@@ -14,29 +14,39 @@ For an approved two-GPU Linux worker with an existing verified MXFP4 cache, use 
 ./moenet --worker --profile mxfp4 --allow-inference --cache-only --layer-ms Vulkan0=1.38,Vulkan1=1.38
 ~~~
 
-Each value is milliseconds per routed layer for one eight-row prompt batch on that GPU under its expected load. Estimate it from steady local segment time divided by routed layers. Exclude initialization and WAN traffic. The planner checks each contiguous Linux split against every card's memory budget, then minimizes the slower Linux stage's estimated time. Ties favor less total Linux compute time, then an earlier cut. Without both timings it balances layer counts. If no split fits, admission fails.
+Each value is milliseconds per routed layer for one eight-row prompt batch on that GPU under its expected load. Estimate it from steady local segment time divided by routed layers. Exclude initialization and WAN traffic.
 
-For 7/10/11, Windows keeps segment 0. The first Linux GPU takes segment 1 and the first three routed layers of segment 2. The second takes the remaining four routed layers and segment 3. Dense blocks follow the preceding routed layer. Both Linux processes open the same cached segment 2 and load disjoint spans. Each file span gets a separate context. Changing the Linux cut alone requires no additional file transfer. The sites agree on the exact block lists before running and keep the assignment for the session.
+The two-card MXFP4 cache covers segments 1–3 on Linux. Windows has segments 0 and 1, the spine and the MTP head. Segment 1 is available on both sides, so Windows can take 7–14 routed layers without another transfer. For example, in a 9/9/10 split Windows takes segment 0 and two layers of segment 1. Linux A takes the remaining five layers of segment 1 and four layers of segment 2. Linux B takes the final three layers of segment 2 and all of segment 3. Dense blocks follow the preceding routed layer. Each GPU loads just its assigned spans, with a separate context for each span.
 
-This policy optimizes predicted Linux stage balance. It cannot reduce frame size, change WAN latency or remove a Windows bottleneck. Measure end-to-end throughput and verify output agreement before concluding that a new split is faster.
+The planner checks all 132 contiguous splits that use both Linux cards. It rejects any split exceeding a card's budget. If none fits, admission fails. Among feasible splits it minimizes the slowest estimated stage, then total stage time, then the difference between fastest and slowest. Remaining ties favor the most spare bytes on the tightest card, then earlier cuts. Without both Linux timings it balances layer counts. With only Linux timings it estimates the Windows per-layer cost from their midpoint and leaves the overall `bottleneckMs` unset. The placement report records this assumption in `policy`. The estimate excludes the decoder, link and synchronization. Compare end-to-end prefill and generation rates and check output parity before treating a new placement as faster.
+
+The sites agree on exact block lists before loading. For cache-only execution they verify the required files before readiness and check for file changes around launch. Both Linux processes load concurrently after admission. Each local `MOENET_GPU_LOAD` line gives the device, routed layer count, elapsed launch time and host free bytes before and after loading. Overlapping launch times should not be summed. The host readings measure system RAM. Use the VRAM probe and driver counters to check GPU residency.
+
+For repeated trials, append `--resident` to the worker command. Placement stays fixed while resident. Use the same prompt length, pipeline depth and warm-up setting. Output length may change within the original context and the 4,096-token output limit. The server releases the session after five idle minutes. Use `moenet.cmd release CODE` on Windows and reconnect the worker to replan sooner.
 
 ## Start with capacity
 
 Budget each physical device independently. Collapse duplicate adapter IDs, account for the other processes sharing the device and refuse an over-budget assignment. Default to the free bytes reported by the driver. A local operator can set a lower maximum. The smaller number wins. Deduct the full context state and scratch estimate before assigning replicas. Recheck before loading. Do not borrow another GPU's spare memory unless the plan explicitly moves data and compute there.
 
-These MXFP4 estimates use decimal GB. The context includes room for generation and rounds up to a power of two. The budget counts the assigned tensor spans, each GGUF header once, the target and draft state and a score buffer per worker context plus one for the coordinator. Driver allocations, workspace, fragmentation and competing applications can raise the peak. The 5090 runs the spine, MTP head and first worker.
+These MXFP4 estimates use decimal GB and reserve 256 output tokens. A 1,024-token output uses the same allocations for these prompts. The context includes room for generation and rounds up to a power of two. The budget counts the assigned tensor spans, each GGUF header once per GPU, the target and draft state and a score buffer per worker context plus one for the coordinator. Driver allocations, workspace, fragmentation and competing applications can raise the peak. The 5090 runs the spine, MTP head and first worker.
 
 | Prompt tokens | Allocated positions | Split | Windows | Linux A | Linux B |
 | ---: | ---: | --- | ---: | ---: | ---: |
+| 16,384 | 32,768 | 9/9/10 | 22.560 | 16.555 | 18.445 |
+| 16,384 | 32,768 | 8/10/10 | 20.742 | 18.372 | 18.445 |
 | 16,384 | 32,768 | 7/10/11 | 18.884 | 18.396 | 20.262 |
 | 16,384 | 32,768 | 7/7/14 | 18.884 | 12.835 | 25.807 |
+| 1,000,000 | 1,048,576 | 9/9/10 | 29.321 | 20.196 | 23.386 |
+| 1,000,000 | 1,048,576 | 8/10/10 | 27.504 | 22.013 | 23.386 |
 | 1,000,000 | 1,048,576 | 7/10/11 | 23.825 | 23.337 | 25.203 |
 | 1,000,000 | 1,048,576 | 7/7/14 | 23.825 | 15.956 | 32.048 |
 
-For example, a Windows cap of 23 GB leaves room in the 16K estimate but falls short by 825,352,992 bytes at one million. A 23 GiB cap equals 24,696,061,952 bytes. Neither example sets a default. Reproduce the fixed layout with `node tools/gpu-plan.mjs 16384 2 mxfp4`. To inspect both layouts in a source checkout without loading weights, run
+With 33 GB available per Linux card and equal assumed speeds, a Windows budget of 23 GB fits 9/9/10 at 16K with about 440 MB to spare. A 22 GB budget selects 8/10/10 and 20 GB selects 7/10/11. At one million tokens 23 GB falls short by 825,352,992 bytes even at seven layers. A 23 GiB cap equals 24,696,061,952 bytes and fits the 7/10/11 estimate. Neither cap is a default.
+
+Reproduce the fixed layout with `node tools/gpu-plan.mjs 16384 2 mxfp4 256`. To simulate automatic placement with 26 GB available on Windows and 33 GB per Linux card, run this from a source checkout without loading weights.
 
 ~~~sh
-node --input-type=module -e "import {gpuPlan} from './tools/gpu-plan.mjs'; for (const n of [16384,1000000]) for (const counts of [[7,10,11],[7,7,14]]) { const {sites}=gpuPlan(n,2,'mxfp4',counts); console.log(n,counts,[...sites.windows.gpus,...sites.linux.gpus].map(g=>g.estimatedVramBytes)) }"
+node --input-type=module -e "import {chooseGpuLayout} from './tools/gpu-plan.mjs'; const devices=['Vulkan0','Vulkan0','Vulkan1'].map((id,i)=>({id,freeBytes:i?33e9:26e9})); for (const tokens of [16384,1000000]) console.log(chooseGpuLayout({tokens,profile:'mxfp4',outputCap:256,devices,flexible:true}))"
 ~~~
 
 When the PCI address matches, Moenet also takes the lower of Vulkan's reading and NVIDIA's free MiB or [Linux AMDGPU total minus used VRAM](https://docs.kernel.org/6.7/gpu/amdgpu/driver-misc.html). Unknown devices retain the Vulkan estimate. The [Vulkan memory budget](https://docs.vulkan.org/refpages/latest/refpages/source/VK_EXT_memory_budget.html) changes with other workloads. The pinned backend may report the total heap if the extension is unavailable. Treat equality between free and total as ambiguous. Use a conservative cap on those drivers. Keep a high-water mark of resident, shared and host memory and PCIe copies during qualification. A hard allocator limit would require tracking every Vulkan allocation in a shared per-device ledger across the worker and decoder. Admission alone cannot force residency.

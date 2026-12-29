@@ -9,7 +9,7 @@ import {gpuHello,verifyGpuHello,validateGroups} from '../runtime/wan/chain-proto
 import {gpuModel} from '../runtime/wan/gpu-model.mjs';
 import {connectGpuSite,startGpuListener} from '../runtime/wan/gpu-site.mjs';
 import {segmentReady} from '../runtime/wan/native-profile.mjs';
-import {profiles,routed,segmentRowBytes} from '../runtime/wan/network.mjs';
+import {header,profiles,routed,segmentRowBytes} from '../runtime/wan/network.mjs';
 import {reader,workerArguments} from '../runtime/wan/transport.mjs';
 import {siteConfig} from '../tools/gpu-plan.mjs';
 
@@ -50,6 +50,35 @@ test('GPU hello binds the layer boundary even when both workers touch the same s
     assert.throws(()=>validateGroups(owners.with(1,{...owners[1],...change}),profile));
 });
 
+test('GPU hello binds non-legacy output capacity, warm prefix and cross-site placement',()=>{
+  const make=(config,cap,layerCounts=[9,9,10],warmPrefix=16384)=>
+    siteConfig({...config,profile,layerCounts},16384,cap).owners.map(o=>({...o,warmPrefix}));
+  const owners=make(windows,1024);
+  const hello=gpuHello(manifest,owners);
+  verifyGpuHello(hello,manifest,make(linux,1024));
+  for(const moved of [make(linux,256),make(linux,1024,[8,10,10]),make(linux,1024,[9,9,10],0)])
+    assert.throws(()=>verifyGpuHello(hello,manifest,moved),/mismatch/);
+  for(const patch of [{outputCap:256},{outputCap:null},{warmPrefix:0},{warmPrefix:2048}])
+    assert.throws(()=>validateGroups(owners.with(1,{...owners[1],...patch}),profile));
+  for(const patch of [{warmPrefix:16385},{warmPrefix:1},{outputCap:1},{outputCap:16385}])
+    assert.throws(()=>validateGroups(owners.map(o=>({...o,...patch})),profile));
+});
+
+test('only the negotiated first routed block can start inside a shard on the WAN',()=>{
+  const block=routed[9];
+  for(const pos of [0,65536,1000000]) {
+    const raw=Buffer.alloc(16);
+    raw.write(pos<65536?'MSG1':'MSG2');
+    raw.writeUInt32LE(1,4);raw.writeUInt32LE(block,8);
+    raw.writeUInt32LE(pos<65536?8:pos*64+7,12);
+    assert.equal(header(raw,1,block).position,pos);
+    assert.throws(()=>header(raw,1));
+    assert.throws(()=>header(raw,1,routed[8]));
+    raw.writeUInt32LE(11,8);
+    assert.throws(()=>header(raw,1,11));
+  }
+});
+
 test('worker arguments and readiness describe the exact routed slice, independent of the number of GGUFs',()=>{
   const owner=site(linux,[7,5,16]).workers[1];
   const files=owner.segments.map(i=>manifest.banks[i].file);
@@ -75,10 +104,73 @@ function channel(input,output) {
   return {read:reader(input,true),socket:{write:(b,done)=>output.write(b,done),destroy:()=>output.end()}};
 }
 
-for(const counts of [[7,10,11],[7,5,16],[7,16,5]]) test('ordered GPU route '+counts.join('/')+
+function launchSession(lin,ack) {
+  const hello=gpuHello(manifest,lin.owners);
+  return {read:async n=>n===hello.length?hello:null,
+    socket:{write:(b,done)=>{assert.deepEqual(b,hello);ack();done();},destroy(){}}};
+}
+
+test('both workers load concurrently after admission and acknowledge once both are ready',async t=>{
+  const dir=await artifacts(t),lin=site(linux,[9,9,10]);
+  const events=[],timings=[];
+  lin.beforeLaunch=()=>events.push('admitted');
+  lin.afterLaunch=()=>events.push('verified');
+  process.env.MOENET_GPU_TIMING='1';
+  t.after(()=>{process.env.MOENET_GPU_TIMING='0';});
+  t.mock.method(console,'error',(tag,details)=>{
+    if(tag==='MOENET_GPU_LOAD') timings.push(JSON.parse(details));
+  });
+  const second=Promise.withResolvers();
+  const open=({index},file,threads,options)=>{
+    assert.equal(options.demand,true);
+    events.push('launch'+index);
+    return {async ready(){
+      if(index===1) await second.promise;
+      else second.resolve();
+      events.push('ready'+index);
+    },close(){events.push('close'+index);}};
+  };
+  const listener=await startGpuListener(manifest,lin,dir,open,launchSession(lin,()=>events.push('ack')));
+  await listener.done;
+  assert.deepEqual(events,['admitted','launch1','launch2','ready2','ready1','verified','ack','close1','close2']);
+  assert.deepEqual(timings.map(t=>t.index),[2,1]);
+  assert.ok(timings.every(t=>t.loadMs>=0&&t.hostFreeBytesBefore>=0&&t.hostFreeBytesAfter>=0));
+});
+
+for(const failure of ['admission','spawn','readiness','cache']) test(
+  'a GPU '+failure+' failure closes launched workers and prevents a late acknowledgement',async t=>{
+    const dir=await artifacts(t),lin=site(linux,[9,9,10]),opened=[],closed=[];
+    const fail=()=>{throw Error(failure);};
+    if(failure==='admission') lin.beforeLaunch=fail;
+    if(failure==='cache') lin.afterLaunch=fail;
+    const late=Promise.withResolvers();
+    let acknowledged=false;
+    const open=({index})=>{
+      if(index===2&&failure==='spawn') fail();
+      opened.push(index);
+      return {async ready(){
+        if(failure!=='readiness') return;
+        if(index===2) fail();
+        await late.promise;
+      },close(){closed.push(index);}};
+    };
+    const listener=await startGpuListener(manifest,lin,dir,open,launchSession(lin,()=>{acknowledged=true;}));
+    await assert.rejects(listener.done,new RegExp(failure));
+    late.resolve();
+    await listener.close();
+    assert.deepEqual(opened,failure==='admission'?[]:failure==='spawn'?[1]:[1,2]);
+    assert.deepEqual(closed,opened);
+    assert.equal(acknowledged,false);
+  });
+
+for(const counts of [[7,10,11],[7,5,16],[7,16,5],[9,9,10],[14,7,7]]) test('ordered GPU route '+counts.join('/')+
     ' verifies a shared GGUF once and visits all layers through a rollback',async t=>{
   const dir=await artifacts(t),win=site(windows,counts),lin=site(linux,counts);
-  const verified=[],launched=[],visits=new Map();
+  const verified=[],launched=[],visits=new Map(),wide=counts[0]>7;
+  if(wide) for(const site of [win,lin]) for(const owner of site.owners) {
+    owner.warmPrefix=16384;
+    owner.outputCap=1024;
+  }
   lin.verifyShard=async(part,path,bank)=>{
     verified.push(part);
     return sha(await readFile(path))===bank.sha256;
@@ -113,19 +205,23 @@ for(const counts of [[7,10,11],[7,5,16],[7,16,5]]) test('ordered GPU route '+cou
   // Startup frames keep the connection sequence. The new recorder starts
   // at the next prefill with no startup rows, calls or WAN bytes.
   route.begin(profiles.loopback);
-  await send(1,0,8);
-  for(let i=0;i<4;i++) await send(2+i,8+i,4-i);
-  const ledger=route.begin(profiles.loopback);
-  await Promise.all([send(6,0,8),send(7,8,8),send(8,16,8)]);
-  await send(9,24,4);await send(10,26,2);
-  const report=ledger.finish({promptTokens:24,generatedTokens:5,steps:[
-    {draft:3,committed:2,replay:0},{draft:1,committed:2,replay:0}]});
-  assert.equal(report.expertCalls,5*28);
-  assert.deepEqual(report.groupPositions,[0,8,16,24,26]);
-  assert.equal(report.upBytes,5*16+30*segmentRowBytes);
-  assert.deepEqual(report.workers.map(w=>w.blocks.length),counts);
+  const startup=wide?[[0,8],[16376,8],[16384,4],[16385,4],[16389,3],[16392,2],[16394,1]]:
+    [[0,8],[8,4],[9,3],[10,2],[11,1]];
+  let seq=0;
+  for(const [pos,rows] of startup) await send(++seq,pos,rows);
+  for(let n=0;n<(wide?2:1);n++) {
+    const ledger=route.begin(profiles.loopback);
+    await Promise.all([send(++seq,0,8),send(++seq,8,8),send(++seq,16,8)]);
+    await send(++seq,24,4);await send(++seq,26,2);
+    const report=ledger.finish({promptTokens:24,generatedTokens:5,steps:[
+      {draft:3,committed:2,replay:0},{draft:1,committed:2,replay:0}]});
+    assert.equal(report.expertCalls,5*28);
+    assert.deepEqual(report.groupPositions,[0,8,16,24,26]);
+    assert.equal(report.upBytes,5*16+30*segmentRowBytes);
+    assert.deepEqual(report.workers.map(w=>w.blocks.length),counts);
+  }
   assert.deepEqual(launched.sort(),[0,1,2]);
-  assert.deepEqual(verified,[1,2,3]);
+  assert.deepEqual(verified,counts[0]===14?[2,3]:[1,2,3]);
   await route.close();
   await listener.done;
 });

@@ -24,6 +24,7 @@ extern "C" __declspec(dllimport) size_t moenet_cache_bytes(const llama_context *
 #include <deque>
 
 extern "C" __declspec(dllimport) void moenet_segments(int);
+extern "C" __declspec(dllimport) bool moenet_seed_prefix(llama_context *,int);
 extern "C" __declspec(dllimport) void moenet_batch(int,int,float *,float *);
 extern "C" __declspec(dllimport) bool moenet_captured();
 extern "C" __declspec(dllimport) void moenet_phase(int);
@@ -142,11 +143,10 @@ struct Engine {
             split->tail_ms+=ms(start);
         }
     }
-    // Vulkan compiles a pipeline when an operation first needs it. Run each
-    // batch shape of a request once, on every worker of the chain: a prefill
-    // tile, a 1-row draft with logits, 4 to 1 row verification, and a rollback.
-    // The next request starts at position zero, which clears all of this state.
-    void warm(int tile) {
+    // Warm the short tile, then the same tile at the actual prompt boundary.
+    // The MTP head sees every commit width and a target rollback as well as
+    // single-token draft logits. Position zero clears each stage on real input.
+    void warm(int tile,int prefix) {
         require(head!=nullptr && tile>=8,"warm-up requires MTP");
         const auto start=Clock::now();
         const auto memory=llama_get_memory(ctx);
@@ -158,16 +158,29 @@ struct Engine {
         tokens xs(tile,token);
         decode(xs,false,0);
         head->commit(ctx,xs,0,tile);
-        int pos=tile;
-        for(int rows=4;rows;--rows) {
-            head->predict(token,pos,std::min(rows,3),false,nullptr,rows);
+        if(prefix) {
+            const int at=prefix-tile;
+            require(tile==moenet_native::warm_tile && (!split || split->pending.empty()),"bad warm-up tile");
+            require(moenet_seed_prefix(ctx,at) && moenet_seed_prefix(head->ctx.get(),at) &&
+                    (!split || moenet_seed_prefix(split->ctx.get(),at)),"coordinator warm prefix failed");
+            std::fill(head->carry.begin(),head->carry.end(),0.f);
+            decode(xs,false,at);
+            head->commit(ctx,xs,at,tile);
+        }
+        int pos=prefix?prefix:tile;
+        for(int i=0;i<moenet_native::warm_verifications;++i) {
+            const int rows=moenet_native::warm_verification_rows[i];
+            const int committed=moenet_native::warm_commits[i];
+            head->predict(token,pos,rows-1,false,nullptr,rows);
             xs.assign(rows,token);
             decode(xs,true,pos);
-            head->commit(ctx,xs,pos,1);
-            ++pos;
-            if(rows>1) {
-                require(llama_memory_seq_rm(memory,0,pos,-1),"warm-up rollback failed");
-                if(split) require(llama_memory_seq_rm(split->memory(),0,pos,-1),"warm-up head rollback failed");
+            head->commit(ctx,xs,pos,committed);
+            pos+=committed;
+            if(committed<rows) {
+                require(llama_memory_seq_rm(memory,0,pos,-1) &&
+                        llama_memory_seq_pos_max(memory,0)==pos-1,"warm-up rollback failed");
+                if(split) require(split->pending.empty() && llama_memory_seq_rm(split->memory(),0,pos,-1) &&
+                        llama_memory_seq_pos_max(split->memory(),0)==pos-1,"warm-up head rollback failed");
             }
         }
         std::fprintf(stderr,"MOENET_WARMUP %.0f ms\n",ms(start));
@@ -206,10 +219,11 @@ struct Engine {
         audit=head!=nullptr;
         hashes.str("");
         hashes.clear();
-        require(k>=0 && k<=16 && cap>=2 && cap<=256 && !str.empty() &&
+        require(k>=0 && k<=16 && cap>=2 && cap<=4096 && !str.empty() &&
                 str.size()<=moenet_native::max_prompt_bytes && str.find_first_of("\r\n")==std::string::npos,
                 "invalid input");
         const bool learned=head && k>0;
+        const bool gpu_steps=learned && std::getenv("MOENET_STRICT_GPU");
         if(head) {
             require(k<=3 && llama_n_rs_seq(ctx)>=unsigned(k),"MTP width exceeds rollback window");
             llama_set_embeddings_nextn(ctx,learned,false);
@@ -225,6 +239,10 @@ struct Engine {
         llama_memory_t memory=llama_get_memory(ctx);
         llama_memory_clear(memory,true);
         if(split) split->reset();
+        require(llama_memory_seq_pos_max(memory,0)==-1 &&
+                (!split || llama_memory_seq_pos_max(split->memory(),0)==-1) &&
+                (!head || llama_memory_seq_pos_max(llama_get_memory(head->ctx.get()),0)==-1),
+                "request did not start with empty memory");
         const auto start=Clock::now();
         const int tile=std::getenv("MOENET_STRICT_GPU")?moenet_native::gpu_rows:64;
         // The first batches enter the chain ahead of their predecessors' replies.
@@ -312,6 +330,7 @@ struct Engine {
                 if(hit) ++accepted;
                 if(!hit || done()) break;
             }
+            const auto commit_start=gpu_steps?Clock::now():Clock::time_point{};
             int trimmed=0;
             if(learned && !done()) {
                 head->commit(ctx,xs,pos,committed);
@@ -335,10 +354,17 @@ struct Engine {
                 decode(xs,false,pos);
                 replay=committed;
             }
+            const double commit_ms=gpu_steps && !done()?ms(commit_start):0;
             if(adaptive||net) head->observe(accepted,int(guess.size()));
             const auto elapsed_us=std::chrono::duration_cast<std::chrono::microseconds>(Clock::now()-begin).count();
             if(steps.tellp()>0) steps<<',';
             steps<<"{";
+            if(gpu_steps) {
+                // Exclusive draft, target (including the WAN) and commit /
+                // rollback intervals. s.ms also includes scoring and hashing.
+                steps<<std::setprecision(12)<<"\"draftMs\":"<<(head->draft_ms-prior_drafts)
+                     <<",\"targetMs\":"<<(target_us/1000.0)<<",\"commitMs\":"<<commit_ms<<",";
+            }
             if(online) {
                 const auto draft_us=std::llround(1000*(head->draft_ms-prior_drafts));
                 steps<<"\"elapsedUs\":"<<elapsed_us<<",\"targetUs\":"<<target_us<<",\"draftUs\":"<<draft_us
@@ -369,7 +395,12 @@ struct Engine {
         if(timing) std::fprintf(stderr,"MOENET_GPU_GENERATED %zu WALL_MS %.3f DRAFT_MS %.3f SYNC_MS %.3f\n",
             out.size(),elapsed,head->draft_ms,head->sync_ms);
         std::vector<char> text(32768);
-        const int length=llama_detokenize(vocab,out.data(),int(out.size()),text.data(),int(text.size()),true,false);
+        const auto detokenize=[&](){return llama_detokenize(vocab,out.data(),int(out.size()),text.data(),int(text.size()),true,false);};
+        int length=detokenize();
+        if(length<0 && length!=INT32_MIN) {
+            text.resize(size_t(-length));
+            length=detokenize();
+        }
         require(length>=0,"detokenization failed");
         PROCESS_MEMORY_COUNTERS stats{};
         require(GetProcessMemoryInfo(GetCurrentProcess(),&stats,sizeof(stats))!=0,"memory accounting failed");
@@ -448,8 +479,10 @@ int main(int argc,char **argv) {
         Engine engine{ctx.get(),vocab,llama_vocab_n_tokens(vocab),head.get()};
         engine.split=split.get();
         const bool warmup=std::getenv("MOENET_WARMUP")!=nullptr;
+        const int warm_prefix=warmup && strict?moenet_native::warm_prefix(context):0;
+        const int warm_batches=warmup?1+int(warm_prefix!=0)+moenet_native::warm_verifications:0;
         const auto warm_start=Clock::now();
-        if(warmup) engine.warm(int(llama_n_batch(ctx.get())));
+        if(warmup) engine.warm(int(llama_n_batch(ctx.get())),warm_prefix);
         const auto warm_ms=warmup?ms(warm_start):0.0;
         // Both coordinator contexts own target state. The MTP sidecar is separate.
         const auto target_cache=moenet_cache_bytes(ctx.get())+(split?moenet_cache_bytes(split->ctx.get()):0);
@@ -469,6 +502,8 @@ int main(int argc,char **argv) {
                  <<",\"pipeline\":"<<depth
                  <<",\"warmup\":"<<(warmup?"true":"false")
                  <<",\"warmupMs\":"<<warm_ms
+                 <<",\"warmupPrefix\":"<<warm_prefix
+                 <<",\"warmupBatches\":"<<warm_batches
                  <<",\"reference\":"<<(head && !strict?"true":"false")<<"}"<<std::endl;
         std::string line;
         while(std::getline(std::cin,line)){

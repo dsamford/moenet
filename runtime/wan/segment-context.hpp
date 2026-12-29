@@ -11,6 +11,37 @@ constexpr int min_context = 4096;
 constexpr int max_context = 1 << 20;
 constexpr int max_prompt_bytes = 16 << 20;
 
+// The prefix counts positions including the long prefill tile. Reserve space
+// for all verification shapes and rollback, independent of the requested cap.
+constexpr int warm_tile=8;
+constexpr int warm_threshold=2048;
+constexpr int warm_reserve=16;
+constexpr int warm_commits[]={1,4,3,2,1};
+constexpr int warm_verification_rows[]={4,4,3,2,1};
+constexpr int warm_verifications=sizeof(warm_commits)/sizeof(*warm_commits);
+static_assert(sizeof(warm_commits)==sizeof(warm_verification_rows));
+
+inline int warm_prefix(int capacity) {
+    const char *value=std::getenv("MOENET_WARM_PREFIX");
+    if(!value) return 0;
+    const std::string_view digits(value);
+    if(digits=="0") return 0;
+    int n=0;
+    const char *end=value+digits.size();
+    auto parsed=std::from_chars(value,end,n);
+    if(parsed.ec!=std::errc{} || parsed.ptr!=end || value[0]=='0' ||
+       n<=warm_threshold || n>capacity-warm_reserve)
+        throw std::runtime_error("invalid MOENET_WARM_PREFIX");
+    return n;
+}
+
+// The coordinator starts every prompt at zero. Only a negotiated startup
+// sequence may leave a gap, after the initial tile and never mid-request.
+constexpr bool warm_seed(int prefix,uint32_t last,uint32_t seq,int previous_end,int previous_rows,int pos,int rows) {
+    return prefix>warm_threshold && last==1 && seq==2 && previous_end==warm_tile &&
+           previous_rows==warm_tile && rows==warm_tile && pos==prefix-warm_tile;
+}
+
 // V4 stores seven routed blocks per file. Dense blocks belong to the
 // preceding route. 38 is an exclusive sentinel, never a worker block.
 constexpr int routed[] = {3,4,5,7,8,9,10, 12,13,14,15,17,18,19,

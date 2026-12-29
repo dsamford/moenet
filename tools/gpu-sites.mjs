@@ -11,7 +11,9 @@ import {checkLayout} from '../runtime/wan/gpu-transfer.mjs';
 export {checkLayout};
 import {pathToFileURL} from 'node:url';
 import {gpuPlan,localVramLimits,siteConfig} from './gpu-plan.mjs';
-import {stageFixture,validatePrefixes,controlIdentity,validateControl,firstPrefixDifference} from './native-long.mjs';
+import {gpuRates} from './gpu-benchmark.mjs';
+import {scoreHandover} from './gpu-quality.mjs';
+import {stageCap,stageFixture,validatePrefixes,controlIdentity,validateControl,firstPrefixDifference} from './native-long.mjs';
 import {parity} from './native-parity.mjs';
 import {validateGroups} from '../runtime/wan/chain-protocol.mjs';
 import {startGpuListener,connectGpuSite} from '../runtime/wan/gpu-site.mjs';
@@ -74,10 +76,10 @@ export function checkInventory(inventory,config,plan) {
 
 // Validate routing without loading weights, reading credentials, resolving
 // DNS, probing hardware or opening listeners.
-export function describeSite(config,tokens) {
-  const {owners,context}=siteConfig(config,tokens);
+export function describeSite(config,tokens,outputCap=stageCap) {
+  const {owners,context}=siteConfig(config,tokens,outputCap);
   validateGroups(owners,config.profile);
-  const plan=gpuPlan(tokens,config.linuxDevices.length,config.profile,config.layerCounts);
+  const plan=gpuPlan(tokens,config.linuxDevices.length,config.profile,config.layerCounts,outputCap);
   const roles=owners.map(({index,device,segments,blocks})=>{
     const site=index===0?'windows':'linux';
     const budget=plan.sites[site].gpus.find(g=>g.index===index);
@@ -121,8 +123,8 @@ export async function placementDevices(config) {
   return probeInventory(config);
 }
 
-export async function preflight(config,tokens,checkingOnly,cache) {
-  const site=siteConfig(config,tokens),plan=gpuPlan(tokens,config.linuxDevices.length,config.profile,config.layerCounts);
+export async function preflight(config,tokens,checkingOnly,cache,outputCap=stageCap) {
+  const site=siteConfig(config,tokens,outputCap),plan=gpuPlan(tokens,config.linuxDevices.length,config.profile,config.layerCounts,outputCap);
   validateGroups(site.owners,config.profile);
   const windows=config.site==='windows';
   if(process.platform!==(windows?'win32':'linux')||process.arch!=='x64')
@@ -163,8 +165,13 @@ export function evidence(row,fixture,plan,owners,reference) {
   validatePrefixes(row,plan.promptTokens);
   const {tokens,logitHashes,text,stop,promptTokens,k,network,steps,prefixes}=row;
   assert.equal(promptTokens,fixture.promptTokens);
-  assert.equal(tokens.length,plan.outputCap);
-  assert.equal(stop,'cap');
+  assert.equal(fixture.cap,plan.outputCap);
+  if(stop==='eog'&&plan.outputCap>stageCap) {
+    assert.ok(tokens.length>0&&tokens.length<=plan.outputCap&&row.eog.includes(tokens.at(-1)));
+  } else {
+    assert.equal(tokens.length,plan.outputCap);
+    assert.equal(stop,'cap');
+  }
   assert.equal(k,mtp.width);
   assert.equal(logitHashes.length,tokens.length);
   const {groupPositions,groupRows,workers}=network;
@@ -201,8 +208,10 @@ export function evidence(row,fixture,plan,owners,reference) {
   return {kind:'moenet-strict-gpu-v2',context:plan.context,strictGpu:true,modelSha256:plan.modelSha256,
     headSha256:mtp.sha256,promptSha256:sha(fixture.inputs.check),promptTokens,
     prefillRows:plan.prefillRows,coverage,prefixes,tokens,logitHashes,text,stop,
-    steps:steps.map(({proposals,accepted,committed,trimmed},i)=>({
-      position:groupPositions[i+plan.prefillBatches],proposals,accepted,committed,trimmed})),
+    outputTokens:plan.outputCap,generatedTokens:tokens.length,
+    steps:steps.map(({proposals,accepted,committed,trimmed,ms,targetMs,draftMs,commitMs},i)=>({
+      position:groupPositions[i+plan.prefillBatches],proposals,accepted,committed,trimmed,
+      ms,targetMs,draftMs,commitMs})),
     localParity:comparison?comparison.equal&&comparison.firstPrefixDifference===null:null,comparison};
 }
 
@@ -222,19 +231,24 @@ export async function runSite(values,channel) {
   const tokens=Number(values.tokens);
   const windows=config.site==='windows';
   const pipeline=gpuPipeline(values.pipeline);
-  if((values.pipeline!==undefined||values['warm-up']||values['no-warm-up'])&&(!execute||!windows))
+  const outputCap=Number(values['output-tokens']??channel?.capacity??stageCap);
+  const capacity=channel?.capacity??outputCap;
+  if((values.pipeline!==undefined||values['warm-up']||(values['no-warm-up']&&outputCap<=stageCap))&&(!execute||!windows))
     throw Error('Only Windows execution accepts --pipeline or --warm-up');
   const warmup=warmupEnabled(values);
   if(((!execute||!windows)&&(out||reference))||(execute&&windows&&!out))
     throw Error('Only Windows execution requires --out and accepts --reference');
   if(describe) {
-    console.log(JSON.stringify(describeSite(config,tokens),null,2));
+    console.log(JSON.stringify(describeSite(config,tokens,outputCap),null,2));
     return;
   }
   if(out&&await lstat(out).catch(e=>{if(e.code!=='ENOENT') throw e;})) throw Error('Choose a new report filename');
-  const fixture=await stageFixture(tokens);
+  const fixture=await stageFixture(tokens,outputCap);
   const ref=reference?referenceFor(await json(reference),fixture,config.profile):null;
-  const {plan,site,gpu,manifest}=await preflight(config,tokens,check,channel?.cache);
+  const {plan,site,gpu,manifest}=await preflight(config,tokens,check,channel?.cache,capacity);
+  const warmPrefix=channel?.warmPrefix??(warmup&&outputCap>stageCap&&tokens>2048?Math.min(tokens,site.context-16):0);
+  if(warmPrefix) for(const owner of site.owners) owner.warmPrefix=warmPrefix;
+  if(channel?.cache) site.afterLaunch=()=>channel.cache.recheck();
   console.error(JSON.stringify({site:config.site,gpu,promptTokens:tokens,context:site.context,preflight:'passed'}));
   if(check) return;
 
@@ -247,6 +261,7 @@ export async function runSite(values,channel) {
   let listener,route,hub,decoder;
   const interrupt=()=>{
     process.exitCode=130;
+    channel?.socket.destroy();
     void listener?.close();
     void route?.close();
   };
@@ -265,21 +280,45 @@ export async function runSite(values,channel) {
     if(process.exitCode===130) return;
     hub=await startCluster(owners,null,null,null,null,route);
     const connected=performance.now();
-    decoder=await openDecoder(join(config.dir,manifest.spine),2,hub,config.head,fixture.inputs,site.context,
-      {demand:true,longCheck:true,prefixCheck:tokens,strictDevice:config.windowsDevice,pipeline,warmup});
+    const inputs={check:fixture.inputs.check};
+    decoder=await openDecoder(join(config.dir,manifest.spine),2,hub,config.head,inputs,site.context,
+      {demand:true,longCheck:true,prefixCheck:tokens,strictDevice:config.windowsDevice,pipeline,warmup,warmPrefix});
     const ready=performance.now();
-    const row=await decoder.run('check',fixture.cap,mtp.width,profiles.loopback);
-    const timings={placementMs:channel?.placementMs??null,preflightMs:preflightDone-started,
-      routeStartupMs:connected-preflightDone,decoderReadyMs:ready-connected,warmupMs:decoder.warmupMs,
-      startupBatches:hub.startupCalls,inferenceMs:row.hostMs,nativeMs:row.wallMs,firstTokenMs:row.firstTokenMs,
-      requestMs:performance.now()-(channel?.requestedAt??started)};
-    const report={...evidence(row,fixture,plan,owners,ref),localGpuAtLaunch,pipeline:decoder.pipeline,warmup:decoder.warmup,
-      placement:channel?.placement??null,transfer:channel?.transfer??null,timings};
-    // Save complete evidence even if a peer disconnects during teardown.
-    await writeFile(out,JSON.stringify(report)+'\n',{flag:'wx'});
-    console.log({timings,placement:report.placement?.layerCounts,pipeline:report.pipeline,warmup:report.warmup,promptTokens:tokens,generated:report.tokens.length,checkpoints:report.prefixes.length,
-      localParity:report.localParity,comparison:report.comparison});
-    if(report.localParity===false&&!channel) process.exitCode=2;
+    if(decoder.warmupBatches!==undefined&&decoder.warmupBatches!==hub.startupCalls)
+      throw Error('Incomplete native GPU warm-up');
+    let number=0,task={out,fixture,ref,requestedAt:channel?.requestedAt??started};
+    while(task) {
+      const reused=number>0;
+      const stage=task.fixture;
+      const effective=gpuPlan(tokens,config.linuxDevices.length,config.profile,config.layerCounts,stage.cap);
+      if(effective.context!==plan.context||stage.cap>capacity) throw Error('Incompatible resident context');
+      inputs.check=stage.inputs.check;
+      const row=await decoder.run('check',stage.cap,mtp.width,profiles.loopback);
+      const timings={placementMs:reused?0:channel?.placementMs??null,preflightMs:reused?0:preflightDone-started,
+        routeStartupMs:reused?0:connected-preflightDone,decoderReadyMs:reused?0:ready-connected,
+        warmupMs:reused?0:decoder.warmupMs,startupBatches:reused?0:hub.startupCalls,
+        inferenceMs:row.hostMs,nativeMs:row.wallMs,firstTokenMs:row.firstTokenMs,
+        requestMs:performance.now()-task.requestedAt};
+      const report={...evidence(row,stage,effective,owners,task.ref),localGpuAtLaunch,
+        pipeline:decoder.pipeline,warmup:decoder.warmup,warmupPrefix:decoder.warmupPrefix,
+        residency:{enabled:Boolean(channel?.resident),request:++number,reused,decoderPid:decoder.pid,capacity},
+        placement:channel?.placement??null,transfer:reused?null:channel?.transfer??null,timings,rates:gpuRates(row),
+        quality:stage.cap>stageCap?scoreHandover(stage,row):null};
+      await writeFile(task.out,JSON.stringify(report)+'\n',{flag:'wx'});
+      console.log({timings,residency:report.residency,rates:report.rates,placement:report.placement?.layerCounts,
+        pipeline:report.pipeline,warmup:report.warmup,promptTokens:tokens,generated:report.tokens.length,
+        stop:row.stop,checkpoints:report.prefixes.length,localParity:report.localParity,
+        comparison:report.comparison,recovery:report.quality?.recovery,coverage:report.quality?.coverage?.mentioned});
+      if(report.localParity===false&&!channel) process.exitCode=2;
+      // Keep the validated route, model weights, compiled kernels and contexts.
+      // Each decoder command clears its own KV, MTP and recurrent state. The
+      // first frame at position zero clears the remote workers' state too.
+      const next=await channel?.nextRequest?.(task.out);
+      if(!next) break;
+      const nextStage=await stageFixture(tokens,next['output-tokens']);
+      const nextRef=next.reference?referenceFor(await json(next.reference),nextStage,config.profile):null;
+      task={out:next.out,fixture:nextStage,ref:nextRef,requestedAt:next.requestedAt};
+    }
   } finally {
     for(const signal of ['SIGINT','SIGTERM']) process.removeListener(signal,interrupt);
     await decoder?.close();
@@ -290,7 +329,7 @@ export async function runSite(values,channel) {
 }
 
 if(process.argv[1]&&pathToFileURL(process.argv[1]).href===import.meta.url) {
-  const {values}=parseArgs({options:{config:{type:'string'},tokens:{type:'string'},out:{type:'string'},
+  const {values}=parseArgs({options:{config:{type:'string'},tokens:{type:'string'},'output-tokens':{type:'string'},out:{type:'string'},
     reference:{type:'string'},describe:{type:'boolean'},check:{type:'boolean'},execute:{type:'boolean'},pipeline:{type:'string'},'warm-up':{type:'boolean'},'no-warm-up':{type:'boolean'}}});
   await runSite(values);
 }

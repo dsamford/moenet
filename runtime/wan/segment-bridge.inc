@@ -2,6 +2,8 @@
 // synchronous batch in flight. A split coordinator may have several, in order.
 #include "segment-context.hpp"
 #include "llama-ext.h"
+#include "llama-batch.h"
+#include "llama-memory.h"
 #include <deque>
 
 extern "C" __declspec(dllexport) size_t moenet_cache_bytes(const llama_context *ctx) {
@@ -9,6 +11,40 @@ extern "C" __declspec(dllexport) size_t moenet_cache_bytes(const llama_context *
     for(const auto &item: llama_get_memory_breakdown(ctx)) bytes+=item.second.context;
     return bytes;
 }
+// b13735's hybrid memory reserves attention, indexer and recurrent slots
+// together. Apply just the metadata in bounded chunks over cleared buffers.
+// No synthetic history is evaluated, sampled or used by a real request.
+// An ordinary model decode immediately follows at the requested position.
+extern "C" __declspec(dllexport) bool moenet_seed_prefix(llama_context *ctx,int count) {
+    auto *mem=llama_get_memory(ctx);
+    const auto *vocab=llama_model_get_vocab(llama_get_model(ctx));
+    if(!mem || !vocab || count<=0 || count>=int(llama_n_ctx(ctx)) ||
+       mem->seq_pos_max(0)!=moenet_native::warm_tile-1) return false;
+    llama_synchronize(ctx);
+    mem->clear(true);
+    if(mem->seq_pos_max(0)!=-1) return false;
+    constexpr int chunk=4096;
+    llama_batch_allocr allocator(1);
+    llama_batch_ext metadata(chunk,1,1,1,mem,llama_vocab_n_tokens(vocab),1);
+    for(int start=0;start<count;start+=chunk) {
+        metadata.clear();
+        const int n=count-start<chunk?count-start:chunk;
+        for(int i=0;i<n;++i) {
+            const llama_pos pos=start+i;
+            if(metadata.add_token(0)!=i || !metadata.set_token_id(i,0) ||
+               !metadata.set_token_pos(i,&pos)) return false;
+        }
+        if(!allocator.init(metadata,*vocab,false)) return false;
+        auto batch=mem->init_batch(allocator,chunk,false);
+        if(!batch || batch->get_status()!=LLAMA_MEMORY_STATUS_SUCCESS) return false;
+        do {
+            if(!batch->apply()) return false;
+        } while(batch->next());
+        if(mem->seq_pos_max(0)!=start+n-1) return false;
+    }
+    return true;
+}
+
 namespace {
 int worker_first=-1,worker_last=-1;
 int shard_first=-1,shard_last=-1;

@@ -2,7 +2,8 @@ import {setTimeout as delay, setImmediate as tick} from 'node:timers/promises';
 
 // The GGUF merges mixer/FFN sublayers into 40 numbered blocks.
 export const routed=Object.freeze([3,4,5,7,8,9,10,12,13,14,15,17,18,19,20,22,23,24,25,27,28,29,30,32,33,34,36,37]);
-// MSG1 and MSG2 transport the trunk state once per span of seven routed blocks.
+// Legacy MSG1 and MSG2 streams only start at a seven-layer shard boundary.
+// Negotiated GPU routes supply the exact starting block from the session.
 const segmentStarts=routed.filter((_,i)=>i%7===0);
 export const segmentRowBytes=36864;
 export const maxContext=1048576;
@@ -35,8 +36,9 @@ export function assign(devices,blocks=routed) {
   return devices.map((device,i)=>({device,blocks:blocks.filter((_,j)=>j%devices.length===i)}));
 }
 
-function validSegment(block,rows,position) {
-  return segmentStarts.includes(block) && Number.isInteger(rows) && rows>=1 && rows<=64 &&
+function validSegment(block,rows,position,first) {
+  const expected=first===undefined?segmentStarts.includes(block):first===block&&routed.includes(block);
+  return expected && Number.isInteger(rows) && rows>=1 && rows<=64 &&
     Number.isInteger(position) && position>=0 && position+rows<=maxContext;
 }
 
@@ -48,7 +50,7 @@ function checkWireSize(bytes,rows) {
     throw Error('Invalid exp-zstd wire size');
 }
 
-export function header(b,seq) {
+export function header(b,seq,first) {
   if(b.length!==16 || b.readUInt32LE(4)!==seq) throw Error('Bad frame or out-of-order sequence');
   const magic=b.readUInt32LE(),block=b.readUInt32LE(8),packed=b.readUInt32LE(12);
   const extended=magic===0x3247534d; // MSG2
@@ -57,7 +59,7 @@ export function header(b,seq) {
     // an MSG1 microbatch crossing the 16-bit position boundary.
     const position=extended?packed>>>6:packed>>>16;
     const rows=extended?(packed&63)+1:packed&0xffff;
-    if((extended&&position<65536)||!validSegment(block,rows,position))
+    if((extended&&position<65536)||!validSegment(block,rows,position,first))
       throw Error('Invalid segment, position or microbatch');
     const bytes=16+rows*segmentRowBytes;
     return {block,rows,upBytes:bytes,downBytes:bytes,segment:true,position};

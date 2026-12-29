@@ -102,6 +102,12 @@ export function launch(owner,model,threads,options={}) {
   // Emit native per-worker segment times on both hosts, including Linux.
   // Keep these diagnostics local and independent of Windows memory policy.
   if(strictGpu&&gpuTimingEnabled()) env.MOENET_GPU_TIMING='1';
+  if(strictGpu&&owner.warmPrefix) {
+    if(!Number.isSafeInteger(owner.warmPrefix)||owner.warmPrefix<=2048||
+       owner.warmPrefix>Math.min(owner.promptTokens,context-16))
+      throw Error('Invalid worker warm-up prefix');
+    env.MOENET_WARM_PREFIX=String(owner.warmPrefix);
+  }
   if(device==='CPU') env.GGML_VK_VISIBLE_DEVICES='';
   if(demand) env.MOENET_DEMAND_MMAP='1';
   if(trace) env.MOENET_TRACE_OPS='1';

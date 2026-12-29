@@ -52,7 +52,14 @@ export function gpuGroups(linuxCount,profile) {
   return model===mxfp4?[[0],[1],[2,3]]:[[0,1],[2],[3]];
 }
 
-// Site ownership stays fixed so a Linux rebalance never needs a new download.
+// Only the dual MXFP4 profile caches shard 1 on Linux while the coordinator
+// can also read it from its original split. Search that overlap without
+// requiring a file outside either site's cache. All other profiles stay fixed.
+export function windowsRange(linuxCount,profile,flexible) {
+  const first=gpuGroups(linuxCount,profile)[0].length*7;
+  return [first,flexible&&first===7?14:first];
+}
+
 // Two adjacent GPUs can reference the same file, each loading a disjoint span.
 export function gpuLayout(linuxCount,profile,counts) {
   const groups=gpuGroups(linuxCount,profile);
@@ -61,8 +68,9 @@ export function gpuLayout(linuxCount,profile,counts) {
      Array.from(counts).some(n=>!Number.isSafeInteger(n)||n<1||n>routed.length)||
      counts.reduce((a,b)=>a+b,0)!==routed.length)
     throw Error('Expected positive layerCounts per GPU covering all 28 routed layers');
-  if(counts[0]!==groups[0].length*7)
-    throw Error('layerCounts must keep the cached Windows and Linux shard assignments');
+  const [min,max]=windowsRange(linuxCount,profile,true);
+  if(counts[0]<min||counts[0]>max)
+    throw Error('layerCounts exceed the cached Windows and Linux shard assignments');
   let start=0;
   return counts.map(count=>{
     const end=start+count,blocks=routed.slice(start,end),segments=[];

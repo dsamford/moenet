@@ -13,6 +13,8 @@ import {createAuthority,createWorkerRequest,verifyWorkerRequest,approveWorker,in
 import {siteConfig,gpuPlan,localVramLimits,chooseGpuLayout} from './gpu-plan.mjs';
 import {runSite,placementDevices} from './gpu-sites.mjs';
 import {reader} from '../runtime/wan/transport.mjs';
+import {residentSettings,checkReuse} from './gpu-benchmark.mjs';
+import {stageCap} from './native-long.mjs';
 import {gpuPipeline} from '../runtime/wan/lanes.mjs';
 import {send,limit} from '../runtime/wan/peer.mjs';
 import {mtp} from '../runtime/wan/decoder.mjs';
@@ -33,7 +35,7 @@ export const defaultPort=pkg.moenet.registrationPort;
 const serverName='coordinator.moenet.test',clientName='linux.moenet.test';
 const pipeName=()=>join(windows?'\\\\.\\pipe':tmpdir(),'moenet-admin-'+fresh());
 const tlsSettings={minVersion:'TLSv1.3',maxVersion:'TLSv1.3'};
-const ttl=300000;
+const ttl=300000,residentIdleMs=300000;
 
 async function privateDir(dir) {
   if(!existsSync(dir)) {
@@ -173,10 +175,11 @@ export async function startServer(opts,{sendFiles=sendLayers,run=runSite,probe=p
     return {bind,pin,dir,profile,...budget,pending:Array.from(pending.values(),p=>({...describe(p.request),ip:p.ip,expires:p.expires})),
       workers:Array.from(members,([id,m])=>({...describe(m.request),status:live.get(id)?.status??'offline',
         allowInference:live.get(id)?.allowInference??false,cacheOnly:live.get(id)?.cacheOnly,
-        transfer:live.get(id)?.transfer,layerCounts:live.get(id)?.layerCounts,progress:live.get(id)?.progress,last:last.get(id)}))};
+        resident:live.get(id)?.resident,session:live.get(id)?.session,requests:live.get(id)?.requests,
+        idleUntil:live.get(id)?.idleUntil,transfer:live.get(id)?.transfer,layerCounts:live.get(id)?.layerCounts,progress:live.get(id)?.progress,last:last.get(id)}))};
   }
 
-  async function command({command,id,tokens,out,reference,pipeline,warmup}) {
+  async function command({command,id,tokens,out,reference,pipeline,warmup,outputTokens=stageCap}) {
     if(command==='list') return status();
     if(command==='stop') return 'Stopping registration server';
     if(!/^[a-f0-9]{16}$/.test(id)) throw Error('Use the complete 16-character worker code');
@@ -208,17 +211,31 @@ export async function startServer(opts,{sendFiles=sendLayers,run=runSite,probe=p
       await save(file,{request:m.request,revoked:true});
       return 'Revoked '+id;
     }
+    if(command==='release') {
+      const current=live.get(id);
+      if(!current?.resident||current.status!=='resident') throw Error('Release requires an idle resident worker');
+      current.status='releasing';
+      current.start(null);
+      return 'Releasing '+id;
+    }
     if(command!=='run') throw Error('Unknown control command');
     if(!windows&&run===runSite) throw Error('This trial uses a Windows RTX 5090 for the decoder');
     const current=live.get(id);
-    if(!current?.allowInference||current.status!=='ready'||running)
+    const reuse=current?.status==='resident'&&running===id;
+    if(!current?.allowInference||(!reuse&&(current.status!=='ready'||running)))
       throw Error('Need an idle worker started with --allow-inference and an idle coordinator');
-    gpuPlan(tokens,m.request.linuxDevices.length,profile);
-    const depth=gpuPipeline(pipeline);
+    if(!current.extended&&outputTokens!==stageCap) throw Error('Upgrade both sites to alpha.6 for long output');
+    const plan=gpuPlan(tokens,m.request.linuxDevices.length,profile,current.layerCounts,outputTokens);
+    const depth=gpuPipeline(pipeline??current.session?.pipeline);
+    const prime=warmup??current.session?.warmup??true;
+    if(typeof prime!=='boolean') throw Error('Invalid warm-up setting');
+    if(reuse) checkReuse(current.session,tokens,outputTokens,depth,prime);
     if(!out||existsSync(out)) throw Error('Specify a new report path with --out');
     running=id;
+    current.session??=residentSettings(plan,depth,prime,current.resident);
     current.status='starting';
-    current.start({tokens,out,reference,pipeline:depth,...(warmup===false?{'no-warm-up':true}:{'warm-up':true})});
+    current.start({tokens,out,reference,pipeline:depth,'output-tokens':outputTokens,
+      ...(prime?{'warm-up':true}:{'no-warm-up':true})});
     return 'Starting '+id+' with '+tokens+' input tokens';
   }
 
@@ -252,8 +269,9 @@ export async function startServer(opts,{sendFiles=sendLayers,run=runSite,probe=p
     if(!peer?.checkHost(clientName,{subject:'never',wildcards:false})) throw Error('Wrong worker role');
     const proof=sha(peer.raw);
     // Older peers omit the profile. That only authorizes the original IQ2 model.
-    const {id,allowInference,syncOnly,profile:requested='iq2',routing}=await get(read);
+    const {id,allowInference,syncOnly,profile:requested='iq2',routing,sessionVersion,resident:keep}=await get(read);
     const cacheOnly=socket.alpnProtocol===cachedWork,automatic=routing===1;
+    const extended=automatic&&sessionVersion===2,resident=keep===true;
     const member=members.get(id);
     if(!member||member.fingerprint!==proof||live.has(id)) throw Error('Unregistered or already connected worker');
     if(requested!==profile) {
@@ -263,21 +281,23 @@ export async function startServer(opts,{sendFiles=sendLayers,run=runSite,probe=p
     }
     const {promise,resolve:start}=Promise.withResolvers();
     if(cacheOnly&&(!automatic||syncOnly||allowInference!==true)) throw Error('Invalid cache-only session');
-    const current={socket,cacheOnly,status:cacheOnly?'verifying':'syncing',allowInference:allowInference===true&&!syncOnly,start};
+    if(resident&&(!extended||!cacheOnly)) throw Error('Resident worker needs a verified cache-only session');
+    const current={socket,cacheOnly,extended,resident,requests:0,status:cacheOnly?'verifying':'syncing',allowInference:allowInference===true&&!syncOnly,start};
     live.set(id,current);
-    socket.once('close',()=>start(null));
-    socket.once('end',()=>start(null));
+    const disconnected=()=>{current.disconnected=true;current.start(null);};
+    socket.once('close',disconnected);
+    socket.once('end',disconnected);
     try {
       const cfg=config(member.request);
       siteConfig(cfg);
       const file=join(store,id+'.local.json');
       await save(file,cfg);
-      await put(socket,{accepted:true,windowsDevice,profile,cacheOnly,routing:automatic?1:0});
+      await put(socket,{accepted:true,windowsDevice,profile,cacheOnly,routing:automatic?1:0,sessionVersion:extended?2:1,resident});
       const started=performance.now();
       let cache;
       if(cacheOnly) {
         log('Cache-only session '+id+'. Checking local files on both sites.');
-        const [local,remote]=await Promise.all([prepare(cfg,mtp),get(read,600000)]);
+        const [local,remote]=await Promise.all([prepare(cfg,mtp,extended),get(read,600000)]);
         if(remote.cached!==true||remote.reusedBytes!==local.reusedBytes||
            !Number.isFinite(remote.verifyMs)||remote.verifyMs<0) throw Error('Missing verified worker cache');
         cache=local;
@@ -300,21 +320,45 @@ export async function startServer(opts,{sendFiles=sendLayers,run=runSite,probe=p
       if(!task||socket.destroyed) return;
       current.status='running';
       const requestedAt=performance.now();
-      await put(socket,{tokens:task.tokens});
+      const {capacity,context,warmup}=current.session;
+      const warmPrefix=extended&&warmup&&task.tokens>2048?Math.min(task.tokens,context-16):0;
+      await put(socket,{tokens:task.tokens,...(extended&&{capacity,warmPrefix})});
       let placement;
       if(automatic) {
         const [local,remote]=await Promise.all([probe(cfg),get(read,120000)]);
         if(!Array.isArray(remote.devices)||remote.devices.length!==cfg.linuxDevices.length||
            remote.devices.some((d,i)=>d?.id!==cfg.linuxDevices[i])) throw Error('Wrong enrolled GPU order');
-        placement=chooseGpuLayout({tokens:task.tokens,profile,devices:[...local,...remote.devices]});
+        placement=chooseGpuLayout({tokens:task.tokens,profile,devices:[...local,...remote.devices],outputCap:capacity,flexible:extended});
         current.layerCounts=placement.layerCounts;
         log('Placement '+id+' '+JSON.stringify(placement));
         await put(socket,{layerCounts:placement.layerCounts});
       }
+      // The native stream stays open across requests. Only the local admin
+      // can enqueue work. The first request owns this coordinator until release.
+      function finished(out) {
+        current.requests++;
+        last.set(id,'Report written to '+out);
+        log('Finished '+id+' report '+out);
+      }
+      async function nextRequest(out) {
+        finished(out);
+        if(!resident||current.disconnected||socket.destroyed) return null;
+        const wait=Promise.withResolvers();
+        current.start=wait.resolve;
+        current.idleUntil=Date.now()+residentIdleMs;
+        current.status='resident';
+        const timer=setTimeout(()=>{current.status='releasing';wait.resolve(null);},residentIdleMs);
+        let next;
+        try {next=await wait.promise;}
+        finally {clearTimeout(timer);delete current.idleUntil;}
+        if(!next||current.disconnected||socket.destroyed) return null;
+        current.status='running';
+        return {...next,requestedAt:performance.now()};
+      }
       await run({...task,config:file,execute:true},{socket,read,cache,placement,layerCounts:placement?.layerCounts,
-        transfer:current.transfer,requestedAt,placementMs:performance.now()-requestedAt});
-      last.set(id,'Report written to '+task.out);
-      log('Finished '+id+' report '+task.out);
+        transfer:current.transfer,requestedAt,placementMs:performance.now()-requestedAt,
+        capacity,warmPrefix,resident,nextRequest:resident?nextRequest:undefined});
+      if(!resident) finished(task.out);
     } catch(error) {
       last.set(id,format(error));
       throw error;
@@ -402,7 +446,8 @@ export async function joinServer(opts,{receiveFiles=receiveLayers,run=runSite,pr
   const tls=join(state,'worker-tls'),enrollment=join(state,'enrollment.json');
   const file=join(state,'site.local.json');
   if(opts['allow-inference']&&opts['sync-only']) throw Error('Choose sync only or allow inference');
-  const cacheOnly=Boolean(opts['cache-only']);
+  const cacheOnly=Boolean(opts['cache-only']),resident=Boolean(opts.resident);
+  if(resident&&!cacheOnly) throw Error('--resident needs --cache-only and --allow-inference');
   if(cacheOnly&&(!opts['allow-inference']||!existsSync(file)||opts.join))
     throw Error('--cache-only needs --worker --allow-inference and an existing enrollment');
   let saved;
@@ -457,11 +502,12 @@ export async function joinServer(opts,{receiveFiles=receiveLayers,run=runSite,pr
   const {socket,read}=await dial(target,pin,await credentials(tls,'linux'),cacheOnly);
   try {
     const allowInference=Boolean(opts['allow-inference']);
-    await put(socket,{id,allowInference,syncOnly:Boolean(opts['sync-only']),profile,routing:1});
+    await put(socket,{id,allowInference,syncOnly:Boolean(opts['sync-only']),profile,routing:1,sessionVersion:2,resident});
     const accepted=await get(read);
     if((accepted.profile??'iq2')!==profile)
       throw Error('Profile mismatch. Start both server and worker with the same --profile');
     let cfg=await json(file);
+    if(resident&&(!accepted.resident||accepted.sessionVersion!==2)) throw Error('Upgrade server to alpha.6 for residency');
     if(cacheOnly&&(!accepted.cacheOnly||accepted.routing!==1)) throw Error('Server requires an upgrade for cache-only');
     if(!accepted.accepted||accepted.windowsDevice!==cfg.windowsDevice)
       throw Error('Unexpected coordinator or GPU assignment');
@@ -494,19 +540,24 @@ export async function joinServer(opts,{receiveFiles=receiveLayers,run=runSite,pr
     }
     if(!(await get(read,600000)).ready) throw Error('Missing layer confirmation');
     if(opts['sync-only']) return result;
-    log(allowInference?'Ready for one inference trial':'Connected with GPU execution disabled');
+    log(resident?'Ready for resident inference. Keep this connection open.':allowInference?'Ready for one inference trial':'Connected with GPU execution disabled');
     const task=await get(read,24*60*60*1000);
     if(!allowInference) throw Error('Inference requires local --allow-inference');
-    gpuPlan(task.tokens,linuxCount,profile);
+    const extended=accepted.sessionVersion===2;
+    const capacity=extended?task.capacity:stageCap,warmPrefix=extended?task.warmPrefix:0;
+    if(!Number.isSafeInteger(capacity)) throw Error('Missing session capacity');
+    const plan=gpuPlan(task.tokens,linuxCount,profile,undefined,capacity);
+    if(warmPrefix!==0&&(!Number.isSafeInteger(warmPrefix)||warmPrefix<=2048||
+       warmPrefix!==Math.min(task.tokens,plan.context-16))) throw Error('Invalid coordinator warm-up prefix');
     let layerCounts;
     if(accepted.routing===1) {
       const devices=(await probe(cfg)).map(d=>({...d,layerMs:costs[d.id]}));
       await put(socket,{devices});
       ({layerCounts}=await get(read,120000));
       if(!Array.isArray(layerCounts)) throw Error('Missing GPU placement');
-      gpuPlan(task.tokens,linuxCount,profile,layerCounts);
+      gpuPlan(task.tokens,linuxCount,profile,layerCounts,capacity);
       log('Routed layers '+layerCounts.join('/'));
     }
-    await run({config:file,execute:true,tokens:task.tokens},{socket,read,cache,layerCounts});
+    await run({config:file,execute:true,tokens:task.tokens},{socket,read,cache,layerCounts,capacity,warmPrefix,resident});
   } finally {socket.destroy();}
 }

@@ -7,7 +7,7 @@ import {constants as fs} from 'node:fs';
 import {link,lstat,mkdir,open,statfs,unlink} from 'node:fs/promises';
 import {join,parse,relative,resolve,sep} from 'node:path';
 import {isDeepStrictEqual} from 'node:util';
-import {gpuGroups,gpuModel} from './gpu-model.mjs';
+import {gpuGroups,gpuModel,windowsRange} from './gpu-model.mjs';
 import {validateLayout,digest as fileDigest} from './layout.mjs';
 import {limit,send} from './peer.mjs';
 
@@ -135,14 +135,17 @@ export async function cacheReceipt(files) {
   return {verify,async recheck(){for(const file of files) await verify(...file);}};
 }
 
-export async function prepareCache(config,head) {
+export async function prepareCache(config,head,flexible=false) {
   const start=performance.now(),root=await directory(config.dir,false);
   const raw=await small(join(root,manifestName));
   const license=await small(join(root,licenseName));
   const linuxCount=config.linuxDevices.length,profile=config.profile;
   const {manifest,banks}=decodeManifest(raw,license,checkLayout,{linuxCount,profile});
   const windows=config.site==='windows';
-  const local=windows?gpuGroups(linuxCount,profile)[0].map(i=>manifest.banks[i]):banks;
+  // Before placement, verify the union of candidate Windows shards. The
+  // Linux cache and the number of reused Linux bytes remain unchanged.
+  const [,max]=windowsRange(linuxCount,profile,flexible);
+  const local=windows?manifest.banks.slice(0,max/7):banks;
   const files=local.map(b=>[join(root,b.file),b.bytes,b.sha256]);
   if(windows) files.push([join(root,manifest.spine),manifest.spineBytes,manifest.spineSha256],
     [config.head,head.bytes,head.sha256]);

@@ -33,6 +33,85 @@ test('automatic balancing preserves the site boundary at 16K and 1M',()=>{
   }
 });
 
+test('longer outputs reserve the full target window and cost every possible verification sweep',async()=>{
+  const cfg=await example('windows'),tokens=16384;
+  for(const cap of [2,3,4,5,16,256,1024,4096]) {
+    const p=gpuPlan(tokens,1,'iq2',undefined,cap);
+    const site=siteConfig(cfg,tokens,cap);
+    assert.equal(p.outputCap,cap);
+    assert.equal(site.context,p.context);
+    assert.equal(p.reservedPositions,tokens+cap);
+    assert.equal(p.wan.decodeAllAccepted.rows,cap-1);
+    assert.equal(p.wan.decodeAllAccepted.sweeps,Math.ceil((cap-1)/4));
+    assert.equal(p.wan.decodeAllRejected.sweeps,cap-1);
+    assert.equal(p.wan.decodeAllRejected.rows,
+      Array.from({length:cap-1},(_,i)=>Math.min(4,i+1)).reduce((a,b)=>a+b,0));
+    assert.ok(site.owners.every(o=>(o.outputCap??16)===cap));
+    if(cap%8===0) assert.equal(gpuPlan(1048576-cap,2,'mxfp4',undefined,cap).reservedPositions,1048576);
+  }
+  for(const cap of [1,'256',0,2.5,4097]) {
+    assert.throws(()=>gpuPlan(tokens,1,'iq2',undefined,cap));
+    assert.throws(()=>siteConfig(cfg,tokens,cap));
+  }
+  assert.throws(()=>gpuPlan(1048560,1,'iq2',undefined,256),/context/);
+});
+
+test('cross-site placement adapts to per-device budgets, context, timings and negotiated capabilities',()=>{
+  const devices=cards();
+  devices[0].freeBytes=26481786880;
+  const choose=(options={})=>chooseGpuLayout({tokens:16384,profile:'mxfp4',devices,
+    outputCap:256,flexible:true,...options});
+  const balanced=choose();
+  assert.deepEqual(balanced.layerCounts,[9,9,10]);
+  assert.deepEqual(balanced.devices.map(d=>d.estimatedVramBytes),[22559765216,16555000640,18444975680]);
+  assert.deepEqual(balanced.windowsRange,[7,14]);
+  assert.equal(balanced.bottleneckMs,null);
+  assert.deepEqual(choose({flexible:false}).layerCounts,[7,10,11]);
+  assert.deepEqual(choose({profile:'iq2'}).layerCounts,[14,7,7]);
+  assert.deepEqual(choose({tokens:1000000}).layerCounts,[7,10,11]);
+  assert.throws(()=>choose({flexible:'true'}));
+  devices[0].vramLimitBytes=balanced.devices[0].estimatedVramBytes;
+  assert.deepEqual(choose().layerCounts,[9,9,10]);
+  devices[0].vramLimitBytes--;
+  assert.deepEqual(choose().layerCounts,[8,10,10]);
+  devices[0].vramLimitBytes=20000000000;
+  assert.deepEqual(choose().layerCounts,[7,10,11]);
+  delete devices[0].vramLimitBytes;
+  // Pressure on either Linux card can move its peer or the WAN boundary.
+  devices[2].vramLimitBytes=17e9;
+  assert.deepEqual(choose().layerCounts,[9,10,9]);
+  devices[1].vramLimitBytes=17e9;
+  assert.deepEqual(choose().layerCounts,[10,9,9]);
+  delete devices[1].vramLimitBytes;
+  delete devices[2].vramLimitBytes;
+  devices[1].layerMs=2;devices[2].layerMs=1;
+  assert.deepEqual(choose().layerCounts,[9,6,13]);
+  assert.equal(choose().bottleneckMs,null);
+  devices[0].layerMs=1;
+  assert.deepEqual(choose().layerCounts,[11,5,12]);
+  assert.equal(choose().bottleneckMs,12);
+});
+
+test('all 132 dual MXFP4 cuts preserve the full weights, state, coverage and WAN frame counts',()=>{
+  const reference=gpuPlan(16384,2,'mxfp4',undefined,1024);
+  const sum=(p,k)=>p.sites.windows[k]+p.sites.linux[k];
+  let n=0;
+  for(let w=7;w<=14;w++) for(let a=1;a<28-w;a++) {
+    const candidate=gpuPlan(16384,2,'mxfp4',[w,a,28-w-a],1024);
+    const {windows,linux}=candidate.sites;
+    assert.deepEqual([...windows.routedBlocks,...linux.routedBlocks],routed);
+    for(const k of ['weightFileBytes','targetStateBytes','headStateBytes'])
+      assert.equal(sum(candidate,k),sum(reference,k));
+    assert.equal(windows.files.includes('segment-1.gguf'),w>7);
+    assert.equal(linux.files.includes('segment-1.gguf'),w<14);
+    assert.ok(!linux.files.includes('segment-0.gguf'));
+    assert.ok(!windows.files.includes('segment-2.gguf'));
+    assert.deepEqual(candidate.wan,reference.wan);
+    n++;
+  }
+  assert.equal(n,132);
+});
+
 test('every Linux cut accounts for dense blocks, attention and one context per intersected file',()=>{
   for(const profile of ['mxfp4','iq2']) {
     const fixed=gpuPlan(1000000,2,profile),home=fixed.layerCounts[0];
@@ -110,7 +189,7 @@ test('limits constrain each local card independently and a one-byte shortfall pr
 });
 
 test('malformed layer counts, device memory and timing evidence fail closed',()=>{
-  for(const counts of [null,{},[7,21],[7,10,10],[7,0,21],[7,10.5,10.5],[7,'10',11],[7,,11],[14,7,7]])
+  for(const counts of [null,{},[7,21],[7,10,10],[7,0,21],[7,10.5,10.5],[7,'10',11],[7,,11],[15,6,7],[6,11,11]])
     assert.throws(()=>gpuLayout(2,'mxfp4',counts),/layerCounts/);
   assert.throws(()=>gpuLayout(1,'iq2',[7,21]),/layerCounts/);
   for(const patch of [{freeBytes:-1},{freeBytes:2**53},{vramLimitBytes:0},{vramLimitBytes:null},

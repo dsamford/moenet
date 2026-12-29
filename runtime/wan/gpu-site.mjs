@@ -2,6 +2,7 @@
 // workers own no listeners, addresses or credentials. They receive frames
 // only over the anonymous stdin/stdout pipes inherited from their parent.
 import {stat} from 'node:fs/promises';
+import {freemem} from 'node:os';
 import {join} from 'node:path';
 import {isDeepStrictEqual} from 'node:util';
 import {gpuHello,verifyGpuHello,helloBytes,validateGroups} from './chain-protocol.mjs';
@@ -49,13 +50,27 @@ async function localWorkers(manifest,site,dir,windows,open) {
       // Shard verification and the peer handshake may take long enough for
       // local VRAM availability to change. Check before loading any worker.
       await site.beforeLaunch?.();
+      if(closing) throw Error('GPU site stopped');
+      const timing=gpuTimingEnabled(),started=[];
+      // Start in pipeline order, but let the two GPUs load concurrently.
+      // Demand mapping avoids two simultaneous whole-file prefetches.
       for(const [i,owner] of local.entries()) {
-        if(closing) throw Error('GPU site stopped');
         const [model,secondModel,thirdModel]=paths[i];
-        const worker=open(owner,model,2,{secondModel,thirdModel});
-        workers.push(worker);
-        await worker.ready();
+        if(timing) started.push({ms:performance.now(),freeBytes:freemem()});
+        workers.push(open(owner,model,2,{secondModel,thirdModel,demand:local.length>1}));
       }
+      await Promise.all(workers.map(async(worker,i)=>{
+        await worker.ready();
+        if(closing) throw Error('GPU site stopped');
+        if(timing) console.error('MOENET_GPU_LOAD',JSON.stringify({
+          index:local[i].index,device:local[i].device,layers:local[i].blocks.length,
+          loadMs:Number((performance.now()-started[i].ms).toFixed(3)),
+          hostFreeBytesBefore:started[i].freeBytes,hostFreeBytesAfter:freemem()
+        }));
+      }));
+      // Long loads can race a cache replacement. Recheck before acknowledging.
+      await site.afterLaunch?.();
+      if(closing) throw Error('GPU site stopped');
     },
     // One queue per GPU, so a second local GPU can serve the previous frame
     // while the first computes the next one. Order is the same on each.
@@ -68,8 +83,7 @@ async function localWorkers(manifest,site,dir,windows,open) {
           result=queues[i](async()=>{
             const request=await input;
             if(i===0) onStart?.();
-            // Only the site boundary uses the WAN header parser. IPC may
-            // start inside a shard, e.g. at block 24 for a 7/10/11 split.
+            // Each IPC span can begin inside a shared GGUF file.
             request.writeUInt32LE(local[i].blocks[0],8);
             return worker.compute(request,request.length);
           });
@@ -78,13 +92,13 @@ async function localWorkers(manifest,site,dir,windows,open) {
       };
     },
     close() {
-      return closing??=Promise.allSettled(workers.map(w=>w.close()));
+      return closing??=Promise.allSettled(workers.map(async w=>w.close()));
     }
   };
 }
 
 function inspect(raw,sequence,owner) {
-  const info=header(raw,sequence);
+  const info=header(raw,sequence,owner.blocks[0]);
   if(!info.segment||info.block!==owner.blocks[0]||info.rows>8||
      info.position+info.rows>owner.context||(sequence===1&&info.position!==0))
     throw Error('Unexpected GPU segment, position or batch');

@@ -2,19 +2,14 @@
 import {isIP} from 'node:net';
 import {join} from 'node:path';
 import {pathToFileURL} from 'node:url';
-import {contextSize} from '../runtime/wan/context.mjs';
-import {gpuGroups,gpuLayout,gpuModel} from '../runtime/wan/gpu-model.mjs';
+import {gpuLayout,gpuModel,windowsRange} from '../runtime/wan/gpu-model.mjs';
 import {helloBytes} from '../runtime/wan/chain-protocol.mjs';
 import {mtp} from '../runtime/wan/decoder.mjs';
 import {maxContext,routed,segmentRowBytes} from '../runtime/wan/network.mjs';
-import {stageCap,stages} from './native-long.mjs';
+import {stageCap,stageContext} from './native-long.mjs';
 
 const full=maxContext-stageCap;
 const prefillRows=8,checkpointRows=64,timeoutMs=600000;
-function windowFor(tokens) {
-  if(tokens!==1000000&&!stages.includes(tokens)) throw Error('Unsupported GPU prompt length');
-  return contextSize(2**Math.ceil(Math.log2(tokens+stageCap)));
-}
 
 // Aligned tensor spans from the pinned V4 GGUF directories. A routed block
 // owns all following dense blocks up to the next route, or the tail at 38.
@@ -89,18 +84,19 @@ function wanTraffic(rows,sweeps) {
   return {rows,sweeps,windowsToLinuxBytes:frameBytes,linuxToWindowsBytes:frameBytes,totalBytes:2*frameBytes};
 }
 
-export function gpuPlan(tokens=full,linuxCount=1,profile='iq2',counts) {
+export function gpuPlan(tokens=full,linuxCount=1,profile='iq2',counts,outputCap=stageCap) {
   const model=gpuModel(profile);
-  const context=windowFor(tokens);
+  const context=stageContext(tokens,outputCap);
   const weights=layerWeights(model);
   const gpus=gpuLayout(linuxCount,profile,counts).map((part,i)=>gpuBudget(i,part,context,model,weights));
   const prefillBatches=Math.ceil(tokens/prefillRows);
   // Prefill generates token one. Each subsequent sweep commits one to four.
-  const remaining=stageCap-1;
-  const worstRows=Array.from({length:remaining},(_,i)=>Math.min(mtp.width+1,remaining-i)).reduce((a,b)=>a+b,0);
+  const remaining=outputCap-1;
+  const tile=Math.min(mtp.width+1,remaining);
+  const worstRows=tile*(remaining-tile)+tile*(tile+1)/2;
   return {
     kind:'moenet-gpu-plan-v2',profile,modelSha256:model.sha256,strictGpu:true,layout:'direct-v4',codec:'raw',
-    promptTokens:tokens,outputCap:stageCap,context,reservedPositions:tokens+stageCap,
+    promptTokens:tokens,outputCap,context,reservedPositions:tokens+outputCap,
     prefillRows,prefillBatches,checkpointRows,checkpoints:Math.ceil(tokens/checkpointRows),
     routedLayers:routed.length,layerCounts:gpus.map(g=>g.routedBlocks.length),
     sites:{windows:siteBudget(true,gpus.slice(0,1)),linux:siteBudget(false,gpus.slice(1))},
@@ -128,14 +124,29 @@ function checkKeys(value,keys,name) {
   }
 }
 
-// Search only the cut inside the Linux site. Windows work and both WAN
-// transfers are fixed, so rank by the slowest Linux stage per prompt batch.
-// Missing per-layer timings mean equal speed, not a measured time estimate.
-export function chooseGpuLayout({tokens=full,profile='iq2',devices}) {
+function* candidateSplits(linuxCount,first,last) {
+  for(let w=first;w<=last;w++) {
+    const linux=routed.length-w;
+    if(linuxCount===1) yield [w,linux];
+    else for(let n=1;n<linux;n++) yield [w,n,linux-n];
+  }
+}
+
+function better(score,previous) {
+  if(!previous) return true;
+  for(const [i,value] of score.entries()) if(value!==previous[i]) return value<previous[i];
+  return false;
+}
+
+// A single WAN request and response carries the same residual for every
+// cut. Search the overlap of the two caches only after both peers opt in.
+export function chooseGpuLayout({tokens=full,profile='iq2',devices,outputCap=stageCap,flexible=false}) {
   if(!Array.isArray(devices)||![2,3].includes(devices.length))
     throw Error('Expected one Windows GPU followed by one or two Linux GPUs');
   const linuxCount=devices.length-1;
-  const windows=gpuGroups(linuxCount,profile)[0].length*7,linux=routed.length-windows;
+  if(typeof flexible!=='boolean') throw Error('Invalid flexible GPU placement mode');
+  const [first,last]=windowsRange(linuxCount,profile,flexible);
+  const shared=first!==last;
   const cards=Array.from(devices,(d,i)=>{
     if(typeof d?.id!=='string'||!d.id.trim()) throw Error('Missing GPU id at '+i);
     const {id,freeBytes,vramLimitBytes,layerMs}=d;
@@ -148,11 +159,13 @@ export function chooseGpuLayout({tokens=full,profile='iq2',devices}) {
   });
   if(linuxCount===2&&cards[1].id===cards[2].id) throw Error('Linux workers require distinct GPUs');
   const timed=cards.slice(1).every(c=>c.layerMs!==undefined);
+  // With Linux timings alone, use their midpoint for the unmeasured
+  // coordinator segment when ranking. Do not report it as measured time.
+  const allTimed=timed&&cards[0].layerMs!==undefined;
+  const windowsMs=shared&&timed?(cards[0].layerMs??(cards[1].layerMs+cards[2].layerMs)/2):null;
   let best,shortfall=Infinity,shortage;
-  // Prefer less total work for equal bottlenecks, then the earlier cut.
-  for(let n=linuxCount===1?linux:1;n<=linux-linuxCount+1;n++) {
-    const layerCounts=linuxCount===1?[windows,linux]:[windows,n,linux-n];
-    const {sites}=gpuPlan(tokens,linuxCount,profile,layerCounts);
+  for(const layerCounts of candidateSplits(linuxCount,first,last)) {
+    const {sites}=gpuPlan(tokens,linuxCount,profile,layerCounts,outputCap);
     const budgets=[...sites.windows.gpus,...sites.linux.gpus];
     const placement=cards.map((card,i)=>{
       const {estimatedVramBytes}=budgets[i];
@@ -169,13 +182,22 @@ export function chooseGpuLayout({tokens=full,profile='iq2',devices}) {
       continue;
     }
     const costs=placement.slice(1).map((c,i)=>timed?c.stageMs:layerCounts[i+1]);
+    const linuxBottleneckMs=timed?Math.max(...costs):null;
+    if(shared) costs.unshift(timed?windowsMs*layerCounts[0]:layerCounts[0]);
     const slowest=Math.max(...costs),total=costs.reduce((a,b)=>a+b,0);
-    if(!best||slowest<best.slowest||(slowest===best.slowest&&total<best.total))
-      best={slowest,total,layerCounts,devices:placement};
+    // First minimize the slowest stage and total work. When Windows can
+    // move, prefer a balanced pipeline, then the most spare memory on the
+    // tightest card. Keep earlier cuts for reproducibility on exact ties.
+    const score=[slowest,total];
+    if(shared) score.push(Math.max(...costs)-Math.min(...costs),
+      -Math.min(...placement.map(d=>d.spareBytes)));
+    if(better(score,best?.score)) best={score,linuxBottleneckMs,layerCounts,devices:placement};
   }
   if(!best) throw Error('Insufficient GPU memory for any cached layer split. Closest split: '+shortage);
-  return {layerCounts:best.layerCounts,devices:best.devices,linuxBottleneckMs:timed?best.slowest:null,
-    policy:timed?'linux-layer-ms':'equal-linux-speed'};
+  return {layerCounts:best.layerCounts,devices:best.devices,linuxBottleneckMs:best.linuxBottleneckMs,
+    policy:shared?(allTimed?'all-layer-ms':timed?'linux-layer-ms-windows-midpoint':'equal-stage-speed'):
+      (timed?'linux-layer-ms':'equal-linux-speed'),
+    ...(shared&&{windowsRange:[first,last],bottleneckMs:allTimed?best.score[0]:null})};
 }
 
 // Vulkan ordinals are host-local. Never attach a local limit to the shared
@@ -227,8 +249,8 @@ function checkNetwork(network) {
   }
 }
 
-export function siteConfig(config,tokens=full) {
-  const context=windowFor(tokens);
+export function siteConfig(config,tokens=full,outputCap=stageCap) {
+  const context=stageContext(tokens,outputCap);
   if(!config||!['windows','linux'].includes(config.site)) throw Error('Expected a windows or linux site');
   const {site,tls,windowsDevice,linuxDevices,network}=config;
   const windows=site==='windows';
@@ -252,6 +274,7 @@ export function siteConfig(config,tokens=full) {
   const owners=layout.map(({segments,blocks},index)=>({
     index,segments,blocks,device:devices[index],
     ...(config.layerCounts!==undefined?{layerCounts:[...config.layerCounts]}:{}),
+    ...(outputCap!==stageCap&&{outputCap}),
     strictGpu:true,chain:true,compact:true,segment:true,context,promptTokens:tokens
   }));
 
@@ -270,8 +293,9 @@ export function siteConfig(config,tokens=full) {
 }
 
 if(process.argv[1]&&pathToFileURL(process.argv[1]).href===import.meta.url) {
-  if(process.argv.length>5) throw Error('Usage: node tools/gpu-plan.mjs [prompt-tokens] [linux-gpu-count] [iq2|mxfp4]');
+  if(process.argv.length>6) throw Error('Usage: node tools/gpu-plan.mjs [prompt-tokens] [linux-gpu-count] [iq2|mxfp4] [output-tokens]');
   const tokens=process.argv[2]===undefined?full:Number(process.argv[2]);
   const count=process.argv[3]===undefined?1:Number(process.argv[3]);
-  console.log(JSON.stringify(gpuPlan(tokens,count,process.argv[4]),null,2));
+  const outputCap=process.argv[5]===undefined?stageCap:Number(process.argv[5]);
+  console.log(JSON.stringify(gpuPlan(tokens,count,process.argv[4],undefined,outputCap),null,2));
 }
