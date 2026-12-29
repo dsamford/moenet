@@ -21,14 +21,23 @@ async function localWorkers(manifest,site,dir,windows,open) {
   validateLayout(manifest,Number.MAX_SAFE_INTEGER,gpuModel(site.profile).sha256);
   if(!manifest.chain||manifest.banks.some(b=>b.codec!==undefined))
     throw Error('Expected an undeployed V4 manifest');
-  const paths=[];
+  // Two local workers can reference the same immutable GGUF. Validate each
+  // distinct artifact once, even when the split falls inside that file.
+  const paths=[],verified=new Map();
   for(const owner of local) {
     const files=[];
     for(const part of owner.segments) {
-      const bank=manifest.banks[part],path=join(dir,bank.file);
-      if((await stat(path)).size!==bank.bytes||await digest(path)!==bank.sha256)
-        throw Error('Wrong GPU shard '+part);
-      files.push(path);
+      if(!verified.has(part)) {
+        const bank=manifest.banks[part],path=join(dir,bank.file),info=await stat(path);
+        if(!info.isFile()||info.size!==bank.bytes) throw Error('Wrong GPU shard '+part);
+        // Only a local supervisor can supply a verifier. The ordinary
+        // on-disk path always hashes the file against the pinned manifest.
+        const ok=site.verifyShard===undefined?
+          await digest(path)===bank.sha256:await site.verifyShard(part,path,bank);
+        if(ok!==true) throw Error('Wrong GPU shard '+part);
+        verified.set(part,path);
+      }
+      files.push(verified.get(part));
     }
     paths.push(files);
   }
@@ -42,7 +51,8 @@ async function localWorkers(manifest,site,dir,windows,open) {
       await site.beforeLaunch?.();
       for(const [i,owner] of local.entries()) {
         if(closing) throw Error('GPU site stopped');
-        const worker=open(owner,paths[i][0],2,{secondModel:paths[i][1]});
+        const [model,secondModel,thirdModel]=paths[i];
+        const worker=open(owner,model,2,{secondModel,thirdModel});
         workers.push(worker);
         await worker.ready();
       }
@@ -58,6 +68,8 @@ async function localWorkers(manifest,site,dir,windows,open) {
           result=queues[i](async()=>{
             const request=await input;
             if(i===0) onStart?.();
+            // Only the site boundary uses the WAN header parser. IPC may
+            // start inside a shard, e.g. at block 24 for a 7/10/11 split.
             request.writeUInt32LE(local[i].blocks[0],8);
             return worker.compute(request,request.length);
           });

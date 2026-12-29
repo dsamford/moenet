@@ -25,14 +25,14 @@ import {gpuPipeline} from '../runtime/wan/lanes.mjs';
 const json=async path=>JSON.parse(await readFile(path,'utf8'));
 const sha=text=>createHash('sha256').update(text).digest('hex');
 
-export function checkInventory(inventory,config,plan) {
+function inspectDevices(inventory,config,plan) {
   const win=config.site==='windows';
   const devices=win?[config.windowsDevice]:config.linuxDevices;
   const pattern=win?/RTX 5090(?!\d)/:/R9700(?!\d)/;
-  const budgets=plan.sites[config.site].gpus;
+  const budgets=plan?.sites[config.site].gpus;
   const limits=localVramLimits(config);
   if(inventory.kind!=='moenet-vulkan-info-v1'||!Array.isArray(inventory.devices)||
-     devices.length!==budgets.length||new Set(devices).size!==devices.length)
+     (budgets&&devices.length!==budgets.length)||new Set(devices).size!==devices.length)
     throw Error('GPU inventory or device count does not match the site plan');
   const physical=new Set();
   return devices.map((device,i)=>{
@@ -45,9 +45,6 @@ export function checkInventory(inventory,config,plan) {
       if(!id||physical.has(id)) throw Error('Two Linux GPUs require distinct physical device IDs');
       physical.add(id);
     }
-    const {index,estimatedVramBytes}=budgets[i];
-    if(!Number.isSafeInteger(estimatedVramBytes)||estimatedVramBytes<1)
-      throw Error('Invalid VRAM estimate on '+device);
     if(!Number.isSafeInteger(gpu.freeBytes)||!Number.isSafeInteger(gpu.totalBytes)||
        gpu.totalBytes<=0||gpu.totalBytes<gpu.freeBytes||gpu.freeBytes<0)
       throw Error('Invalid reported GPU memory on '+device);
@@ -55,6 +52,10 @@ export function checkInventory(inventory,config,plan) {
       'Reported free VRAM equals total VRAM. The driver may be reporting capacity instead of available memory.':null;
     const vramLimitBytes=limits[device]??null;
     const budgetBytes=Math.min(gpu.freeBytes,vramLimitBytes??gpu.freeBytes);
+    if(!budgets) return {id:device,freeBytes:gpu.freeBytes,...(vramLimitBytes!==null&&{vramLimitBytes})};
+    const {index,estimatedVramBytes}=budgets[i];
+    if(!Number.isSafeInteger(estimatedVramBytes)||estimatedVramBytes<1)
+      throw Error('Invalid VRAM estimate on '+device);
     const slackBytes=budgetBytes-estimatedVramBytes;
     if(slackBytes<0) throw Error(`Insufficient GPU memory on ${device} for weights, state and score buffers. `+
       `Need ${estimatedVramBytes} bytes, budget ${budgetBytes} bytes, short by ${-slackBytes} byte${slackBytes===-1?'':'s'} `+
@@ -66,12 +67,17 @@ export function checkInventory(inventory,config,plan) {
   });
 }
 
+export function checkInventory(inventory,config,plan) {
+  if(!plan) throw Error('Expected a GPU site plan');
+  return inspectDevices(inventory,config,plan);
+}
+
 // Validate routing without loading weights, reading credentials, resolving
 // DNS, probing hardware or opening listeners.
 export function describeSite(config,tokens) {
   const {owners,context}=siteConfig(config,tokens);
   validateGroups(owners,config.profile);
-  const plan=gpuPlan(tokens,config.linuxDevices.length,config.profile);
+  const plan=gpuPlan(tokens,config.linuxDevices.length,config.profile,config.layerCounts);
   const roles=owners.map(({index,device,segments,blocks})=>{
     const site=index===0?'windows':'linux';
     const budget=plan.sites[site].gpus.find(g=>g.index===index);
@@ -106,11 +112,17 @@ async function checkCert(paths,role) {
 async function probeInventory(config,plan) {
   const ext=config.site==='windows'?'.exe':'';
   const info=await promisify(execFile)(join(gpuBin(),'moenet-vulkan-info'+ext),[],{windowsHide:true,timeout:60000});
-  return checkInventory(await deviceMemory(JSON.parse(info.stdout)),config,plan);
+  return inspectDevices(await deviceMemory(JSON.parse(info.stdout)),config,plan);
 }
 
-export async function preflight(config,tokens,checkingOnly) {
-  const site=siteConfig(config,tokens),plan=gpuPlan(tokens,config.linuxDevices.length,config.profile);
+// Probe before deciding the partition. A valid split may exist even if the
+// legacy 7/7/14 assignment exceeds one card's current budget.
+export async function placementDevices(config) {
+  return probeInventory(config);
+}
+
+export async function preflight(config,tokens,checkingOnly,cache) {
+  const site=siteConfig(config,tokens),plan=gpuPlan(tokens,config.linuxDevices.length,config.profile,config.layerCounts);
   validateGroups(site.owners,config.profile);
   const windows=config.site==='windows';
   if(process.platform!==(windows?'win32':'linux')||process.arch!=='x64')
@@ -121,17 +133,17 @@ export async function preflight(config,tokens,checkingOnly) {
   checkLayout(manifest,undefined,plan.profile);
   await stat(join(bin,'moenet-segment'+ext));
   await checkCert(site.endpoint,windows?'coordinator':'linux');
+  if(cache) site.verifyShard=(_part,path,bank)=>cache.verify(path,bank.bytes,bank.sha256);
   // The live supervisor verifies all local shards before opening the session.
-  if(checkingOnly) for(const worker of site.workers) {
-    for(const part of worker.segments) {
-      const bank=manifest.banks[part];
-      await checkFile(join(config.dir,bank.file),bank.bytes,bank.sha256);
-    }
+  if(checkingOnly) for(const part of new Set(site.workers.flatMap(w=>w.segments))) {
+    const bank=manifest.banks[part];
+    await checkFile(join(config.dir,bank.file),bank.bytes,bank.sha256);
   }
   if(windows) {
     await stat(join(bin,'moenet-decode.exe'));
-    await checkFile(join(config.dir,manifest.spine),manifest.spineBytes,manifest.spineSha256);
-    await checkFile(config.head,mtp.bytes,mtp.sha256);
+    const verify=cache?.verify??checkFile;
+    await verify(join(config.dir,manifest.spine),manifest.spineBytes,manifest.spineSha256);
+    await verify(config.head,mtp.bytes,mtp.sha256);
   }
   return {plan,site,gpu:await probeInventory(config,plan),manifest};
 }
@@ -194,17 +206,25 @@ export function evidence(row,fixture,plan,owners,reference) {
     localParity:comparison?comparison.equal&&comparison.firstPrefixDifference===null:null,comparison};
 }
 
+export function warmupEnabled(values) {
+  if(values['warm-up']&&values['no-warm-up']) throw Error('Choose one warm-up setting');
+  return !values['no-warm-up'];
+}
+
 export async function runSite(values,channel) {
+  const started=performance.now();
   const {config:path,check,describe,execute,reference,out}=values;
   if(!path||!values.tokens||[check,describe,execute].filter(Boolean).length!==1)
     throw Error('Supply --config FILE --tokens N and one of --describe, --check or --execute');
   const config=await json(path);
+  if(channel?.layerCounts) config.layerCounts=channel.layerCounts;
   if(execute&&Boolean(config.network?.server)!==Boolean(channel)) throw Error('Registered trials execute through the server run command');
   const tokens=Number(values.tokens);
   const windows=config.site==='windows';
   const pipeline=gpuPipeline(values.pipeline);
-  if((values.pipeline!==undefined||values['warm-up'])&&(!execute||!windows))
+  if((values.pipeline!==undefined||values['warm-up']||values['no-warm-up'])&&(!execute||!windows))
     throw Error('Only Windows execution accepts --pipeline or --warm-up');
+  const warmup=warmupEnabled(values);
   if(((!execute||!windows)&&(out||reference))||(execute&&windows&&!out))
     throw Error('Only Windows execution requires --out and accepts --reference');
   if(describe) {
@@ -214,12 +234,13 @@ export async function runSite(values,channel) {
   if(out&&await lstat(out).catch(e=>{if(e.code!=='ENOENT') throw e;})) throw Error('Choose a new report filename');
   const fixture=await stageFixture(tokens);
   const ref=reference?referenceFor(await json(reference),fixture,config.profile):null;
-  const {plan,site,gpu,manifest}=await preflight(config,tokens,check);
+  const {plan,site,gpu,manifest}=await preflight(config,tokens,check,channel?.cache);
   console.error(JSON.stringify({site:config.site,gpu,promptTokens:tokens,context:site.context,preflight:'passed'}));
   if(check) return;
 
   let localGpuAtLaunch;
   site.beforeLaunch=async()=>{
+    await channel?.cache?.recheck();
     localGpuAtLaunch=await probeInventory(config,plan);
     console.error(JSON.stringify({site:config.site,gpu:localGpuAtLaunch,preLaunch:'passed'}));
   };
@@ -239,22 +260,26 @@ export async function runSite(values,channel) {
       return;
     }
     const {owners}=site;
+    const preflightDone=performance.now();
     route=await connectGpuSite(manifest,site,config.dir,undefined,channel,pipeline);
     if(process.exitCode===130) return;
     hub=await startCluster(owners,null,null,null,null,route);
+    const connected=performance.now();
     decoder=await openDecoder(join(config.dir,manifest.spine),2,hub,config.head,fixture.inputs,site.context,
-      {demand:true,longCheck:true,prefixCheck:tokens,strictDevice:config.windowsDevice,pipeline,warmup:Boolean(values['warm-up'])});
+      {demand:true,longCheck:true,prefixCheck:tokens,strictDevice:config.windowsDevice,pipeline,warmup});
+    const ready=performance.now();
     const row=await decoder.run('check',fixture.cap,mtp.width,profiles.loopback);
-    const report={...evidence(row,fixture,plan,owners,ref),localGpuAtLaunch,pipeline:decoder.pipeline,warmup:decoder.warmup};
-    await decoder.close();
-    decoder=null;
-    await hub.close();
-    hub=null;
-    await route.close();
+    const timings={placementMs:channel?.placementMs??null,preflightMs:preflightDone-started,
+      routeStartupMs:connected-preflightDone,decoderReadyMs:ready-connected,warmupMs:decoder.warmupMs,
+      startupBatches:hub.startupCalls,inferenceMs:row.hostMs,nativeMs:row.wallMs,firstTokenMs:row.firstTokenMs,
+      requestMs:performance.now()-(channel?.requestedAt??started)};
+    const report={...evidence(row,fixture,plan,owners,ref),localGpuAtLaunch,pipeline:decoder.pipeline,warmup:decoder.warmup,
+      placement:channel?.placement??null,transfer:channel?.transfer??null,timings};
+    // Save complete evidence even if a peer disconnects during teardown.
     await writeFile(out,JSON.stringify(report)+'\n',{flag:'wx'});
-    console.log({pipeline:report.pipeline,warmup:report.warmup,promptTokens:tokens,generated:report.tokens.length,checkpoints:report.prefixes.length,
+    console.log({timings,placement:report.placement?.layerCounts,pipeline:report.pipeline,warmup:report.warmup,promptTokens:tokens,generated:report.tokens.length,checkpoints:report.prefixes.length,
       localParity:report.localParity,comparison:report.comparison});
-    if(report.localParity===false) process.exitCode=2;
+    if(report.localParity===false&&!channel) process.exitCode=2;
   } finally {
     for(const signal of ['SIGINT','SIGTERM']) process.removeListener(signal,interrupt);
     await decoder?.close();
@@ -266,6 +291,6 @@ export async function runSite(values,channel) {
 
 if(process.argv[1]&&pathToFileURL(process.argv[1]).href===import.meta.url) {
   const {values}=parseArgs({options:{config:{type:'string'},tokens:{type:'string'},out:{type:'string'},
-    reference:{type:'string'},describe:{type:'boolean'},check:{type:'boolean'},execute:{type:'boolean'},pipeline:{type:'string'},'warm-up':{type:'boolean'}}});
+    reference:{type:'string'},describe:{type:'boolean'},check:{type:'boolean'},execute:{type:'boolean'},pipeline:{type:'string'},'warm-up':{type:'boolean'},'no-warm-up':{type:'boolean'}}});
   await runSite(values);
 }

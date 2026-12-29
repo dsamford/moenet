@@ -11,6 +11,7 @@ extern "C" __declspec(dllexport) size_t moenet_cache_bytes(const llama_context *
 }
 namespace {
 int worker_first=-1,worker_last=-1;
+int shard_first=-1,shard_last=-1;
 bool coordinator=false,chain=false;
 int position=0,batch_rows=0,segment_capacity=0;
 float *source_rows=nullptr,*result_rows=nullptr;
@@ -104,12 +105,40 @@ extern "C" __declspec(dllexport) void moenet_segments(int first) {
         return value&&std::strcmp(value,"1")==0;
     };
     chain=enabled("MOENET_COMPACT")&&enabled("MOENET_CHAIN");
+    shard_first=shard_last=-1;
     if(first==0) coordinator=true;
     else {
         worker_last=span_end(first);
         if(worker_last<0) fail("unrecognized segment");
         worker_first=first;
     }
+}
+// A strict worker may own only an intersection with this V4 file. Reapply
+// the same selection before building or executing each persistent context.
+extern "C" __declspec(dllexport) void moenet_slice(int begin,int end) {
+    const moenet_native::Slice part{begin,end};
+    if(!part.one_shard()) fail("invalid V4 shard intersection");
+    moenet_segments(moenet_native::routed[part.shard()*moenet_native::per_shard]);
+    if(!chain || coordinator || !std::getenv("MOENET_STRICT_GPU")) fail("slice requires strict V4 worker");
+    shard_first=worker_first;
+    shard_last=worker_last;
+    worker_first=part.first();
+    worker_last=part.last();
+}
+bool moenet_partial_shard() {
+    return shard_first>=0 && (worker_first!=shard_first || worker_last!=shard_last);
+}
+bool moenet_skip_tensor(const char *name) {
+    // The site verifies the complete file digest. Independently reject a
+    // misplaced file instead of treating its tensors as an unassigned slice.
+    const std::string_view key(name);
+    if(key.size()<7 || key.substr(0,4)!="blk." || key[4]=='0') fail("expected V4 block tensor");
+    int layer=0;
+    const auto *end=key.data()+key.size();
+    const auto parsed=std::from_chars(key.data()+4,end,layer);
+    if(parsed.ec!=std::errc{} || parsed.ptr>=end-1 || *parsed.ptr!='.' ||
+            layer<shard_first || layer>shard_last) fail("wrong V4 shard or block tensor");
+    return layer<worker_first || layer>worker_last;
 }
 extern "C" __declspec(dllexport) void moenet_batch(int pos,int rows,float *input,float *output) {
     if(!moenet_native::valid_window(pos,rows,segment_capacity)) fail("invalid segment position");

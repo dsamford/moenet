@@ -11,6 +11,48 @@ constexpr int min_context = 4096;
 constexpr int max_context = 1 << 20;
 constexpr int max_prompt_bytes = 16 << 20;
 
+// V4 stores seven routed blocks per file. Dense blocks belong to the
+// preceding route. 38 is an exclusive sentinel, never a worker block.
+constexpr int routed[] = {3,4,5,7,8,9,10, 12,13,14,15,17,18,19,
+                          20,22,23,24,25,27,28, 29,30,32,33,34,36,37, 38};
+constexpr int route_count=28, per_shard=7;
+struct Slice {
+    int begin,end; // half-open indices in routed[]
+    constexpr int first() const {return routed[begin];}
+    constexpr int last() const {return routed[end]-1;}
+    constexpr int shard() const {return begin/per_shard;}
+    constexpr int limit() const {return (shard()+1)*per_shard;}
+    constexpr int files() const {return (end-1)/per_shard-shard()+1;}
+    constexpr bool whole_files() const {return begin%per_shard==0 && end%per_shard==0;}
+    constexpr bool one_shard() const {
+        return begin>=0 && begin<end && end<=route_count && end<=limit();
+    }
+    constexpr Slice front() const {return {begin,end<limit()?end:limit()};}
+};
+static_assert(Slice{0,7}.last()==11 && Slice{14,17}.last()==23 && Slice{17,21}.first()==24);
+
+inline Slice parse_slice(std::string_view blocks) {
+    int begin=-1,end=0;
+    const char *p=blocks.data(),*stop=p+blocks.size();
+    while(p<stop) {
+        int block=0;
+        const auto parsed=std::from_chars(p,stop,block);
+        if(parsed.ec!=std::errc{} || *p=='0') throw std::runtime_error("invalid block ID");
+        if(begin<0) {
+            while(end<route_count && routed[end]!=block) ++end;
+            begin=end;
+        }
+        if(end>=route_count || routed[end]!=block)
+            throw std::runtime_error("expected consecutive routed blocks in model order");
+        ++end;
+        p=parsed.ptr;
+        if(p==stop) break;
+        if(*p++!=',' || p==stop) throw std::runtime_error("invalid block list");
+    }
+    if(begin<0) throw std::runtime_error("empty block list");
+    return {begin,end};
+}
+
 inline int context_size() {
     const char *value = std::getenv("MOENET_CONTEXT");
     if (!value) return min_context;

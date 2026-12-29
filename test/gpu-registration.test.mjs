@@ -8,8 +8,24 @@ import {createServer} from 'node:net';
 import {tmpdir} from 'node:os';
 import {dirname,join,resolve} from 'node:path';
 import {setTimeout as pause} from 'node:timers/promises';
-import {startServer,joinServer,control,parseVramLimit} from '../tools/gpu-registration.mjs';
+import {startServer,joinServer,control,parseVramLimit,layerCosts} from '../tools/gpu-registration.mjs';
 import {limit,send} from '../runtime/wan/peer.mjs';
+
+import {warmupEnabled} from '../tools/gpu-sites.mjs';
+
+const probe=async cfg=>(cfg.site==='windows'?[cfg.windowsDevice]:cfg.linuxDevices)
+  .map(id=>({id,freeBytes:32*2**30}));
+
+test('warm-up is on by default, with explicit cold-start and loaded cost controls',()=>{
+  assert.equal(warmupEnabled({}),true);
+  assert.equal(warmupEnabled({'warm-up':true}),true);
+  assert.equal(warmupEnabled({'no-warm-up':true}),false);
+  assert.throws(()=>warmupEnabled({'warm-up':true,'no-warm-up':true}));
+  const devices=['Vulkan0','Vulkan1'];
+  assert.deepEqual(layerCosts('Vulkan1=2,Vulkan0=1.5',devices),{Vulkan0:1.5,Vulkan1:2});
+  for(const bad of ['Vulkan0=1','Vulkan2=1,Vulkan0=1','Vulkan1=0,Vulkan0=1','Vulkan1=1,Vulkan1=2'])
+    assert.throws(()=>layerCosts(bad,devices));
+});
 
 const host='127.0.0.1',deadline=15000;
 test('CLI VRAM limits are device specific with exact decimal, binary or raw byte values',()=>{
@@ -239,13 +255,14 @@ test('an approved registration transfers just the two shards then hands the same
   let upstream,downstream;
   const end=Promise.withResolvers();
   const options={state,bind:host,port,'model-dir':source};
-  const serverHooks={log,async sendFiles(socket,read,dir){
+  const serverHooks={log,probe,async sendFiles(socket,read,dir){
     upstream=socket;
     return sendLayers(socket,read,dir,check);
   },async run(args,{socket,read}){
     assert.equal(socket,upstream);
     assert.equal(args.tokens,16384);
     assert.equal(args.pipeline,5);
+    assert.equal(args['warm-up'],true);
     assert.equal(args.out,join(root,'out.json'));
     const config=siteConfig(JSON.parse(await readFile(args.config)),args.tokens);
     assert.equal(config.workers.length,1);
@@ -255,7 +272,7 @@ test('an approved registration transfers just the two shards then hands the same
     end.resolve();
   }};
   server=await startServer(options,serverHooks);
-  const workerHooks={log,async receiveFiles(socket,read,dir){
+  const workerHooks={log,probe,async receiveFiles(socket,read,dir){
     downstream=socket;
     return receiveLayers(socket,read,dir,check);
   },async run(args,{socket,read}){
@@ -287,4 +304,63 @@ test('an approved registration transfers just the two shards then hands the same
   await assert.rejects(control(state,{...task,pipeline:'9'}),/depth/);
   await control(state,task);
   await limit(Promise.all([trial,end.promise]),deadline);
+});
+
+test('cache-only mTLS sessions negotiate per-card budgets without model transfer or fallback',async t=>{
+  const root=await mkdtemp(join(tmpdir(),'moenet-cached-')),state=join(root,'server'),client=join(root,'worker');
+  const port=await freePort(),log=()=>{},profile='mxfp4',trials=[],checks=[];
+  const prepare=async cfg=>{
+    checks.push(cfg.site);
+    return {reusedBytes:38292870976,verifyMs:15};
+  };
+  let transfers=0;
+  const transfer=async()=>{transfers++;return {transferredBytes:0,reusedBytes:0};};
+  const server=await startServer({state,bind:host,port,profile},{log,prepare,probe,sendFiles:transfer,
+    async run(args,channel){
+      trials.push({site:'windows',counts:channel.layerCounts,warmup:warmupEnabled(args)});
+      assert.equal(channel.transfer.mode,'cache-only');
+      assert.equal(channel.transfer.transferredBytes,0);
+      assert.equal(channel.transfer.linuxVerifyMs,15);
+      await send(channel.socket,Buffer.from('ok'));
+      assert.equal(String(await channel.read(2)),'ok');
+    }});
+  t.after(async()=>{await server.close();await rm(root,{recursive:true,maxRetries:3});});
+  const hooks={log,prepare,probe,receiveFiles:transfer,async run(args,channel){
+    trials.push({site:'linux',counts:channel.layerCounts});
+    assert.equal(String(await channel.read(2)),'ok');
+    await send(channel.socket,Buffer.from('ok'));
+  }};
+  const opts={state:client,profile,'allow-inference':true,'cache-only':true};
+  await assert.rejects(joinServer(opts,hooks),/existing enrollment/);
+  const signup=joinServer({state:client,profile,join:host,port,pin:server.pin,hostname:'gpu-cache',
+    'linux-devices':'Vulkan0,Vulkan1','sync-only':true},hooks);
+  const {id}=await pending(state,signup,'gpu-cache');
+  await control(state,{command:'approve',id});
+  await limit(signup,deadline);
+  assert.equal(transfers,2);
+  const waitFor=async status=>{
+    for(let n=0;n<200;n++){
+      const member=(await control(state,{command:'list'})).workers[0];
+      if(member.status===status) return member;
+      await pause(20);
+    }
+    assert.fail('Did not reach '+status);
+  };
+  await waitFor('offline');
+  await assert.rejects(joinServer(opts,{...hooks,prepare:async()=>{throw Error('cache miss');}}),/cache miss/);
+  await waitFor('offline');
+  assert.equal(trials.length,0);
+  for(const timed of [false,true]) {
+    const job=joinServer({...opts,...(timed&&{'layer-ms':'Vulkan0=1,Vulkan1=2'})},hooks);
+    const ready=await waitFor('ready');
+    assert.equal(ready.cacheOnly,true);
+    assert.equal(ready.transfer.transferredBytes,0);
+    await control(state,{id,command:'run',tokens:16384,out:join(root,'result.json'),...(timed&&{warmup:false})});
+    await limit(job,deadline);
+    await waitFor('offline');
+    const counts=timed?[7,14,7]:[7,10,11];
+    assert.deepEqual(trials.splice(0),[{site:'windows',counts,warmup:!timed},{site:'linux',counts}]);
+  }
+  assert.equal(transfers,2);
+  assert.equal(checks.filter(s=>s==='linux').length,2);
 });

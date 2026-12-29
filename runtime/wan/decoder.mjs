@@ -238,7 +238,7 @@ export async function openDecoder(file,threads,cluster,head,inputs=prompts,conte
     if(!Number.isSafeInteger(ready.weightBytes)||ready.weightBytes<=0) throw Error('Bad model evidence');
     if(head && (!Number.isSafeInteger(ready.headBytes)||ready.headBytes<=0||ready.headBytes>mtp.bytes||
         ready.rollbackWindow!==mtp.width||ready.reference!==(!strictDevice))) throw Error('Missing MTP sidecar or rollback support');
-    return {pipeline:ready.pipeline??1,warmup:ready.warmup??false,weightBytes:ready.weightBytes,headBytes:ready.headBytes,cacheBytes:ready.cacheBytes,
+    return {pipeline:ready.pipeline??1,warmup:ready.warmup??false,warmupMs:ready.warmupMs??null,weightBytes:ready.weightBytes,headBytes:ready.headBytes,cacheBytes:ready.cacheBytes,
       headCacheBytes:ready.headCacheBytes,cpuProfile:ready.cpuProfile,close,
       async run(workload,cap,k,profile,oracle,price) {
       const depth=maxDepth(k);

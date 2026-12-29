@@ -2,7 +2,7 @@
 import {readFile,writeFile} from 'node:fs/promises';
 import {createHash} from 'node:crypto';
 import {segmentGraph} from './segment-graph.mjs';
-import {compactLoader} from './compact-loader.mjs';
+import {compactLoader,sliceWeights} from './compact-loader.mjs';
 import {localState} from './local-state.mjs';
 import {patchCpu} from './cpu-source.mjs';
 import {gpuContext,gpuModel} from './gpu-guard.mjs';
@@ -56,13 +56,14 @@ const nano=new URL('models/nemochonk.cpp',root);
 const previous=await readFile(nano,'utf8');
 const guard='            if (!moenet_omitted(i)) {\n',end='            } // MOENET_OMITTED\n';
 const signature='bool moenet_omitted(int);\n';
-const clean=segmentGraph(compactLoader(localState(previous,true),true),true).replace(signature,'').replace(guard,'').replace(end,'');
+const baseNano=compactLoader(localState(sliceWeights(previous,true),true),true);
+const clean=segmentGraph(baseNano,true).replace(signature,'').replace(guard,'').replace(end,'');
 if(createHash('sha256').update(clean).digest('hex')!=='ed24d969be648991b3d6a5bc4e1826ee6d45a050bfe6c6e3703ada4eb1ee4503')
   throw Error('Unexpected NemoChonk source');
 const body=clean.replace('            l.ffn_up_exps ',guard+'            l.ffn_up_exps ')
   .replace('            l.ffn_up_shexp ',end+'            l.ffn_up_shexp ');
 if(!body.includes(guard)||!body.includes(end)) throw Error('Missing expert tensor anchors');
-const next=signature+localState(compactLoader(segmentGraph(body)));
+const next=signature+sliceWeights(localState(compactLoader(segmentGraph(body))));
 await patchCpu(root);
 // Lightweight correctness runs touch only the expert pages they route to.
 // Full deployment and throughput runs retain llama.cpp's prefetch policy.

@@ -3,7 +3,7 @@ import {isIP} from 'node:net';
 import {join} from 'node:path';
 import {pathToFileURL} from 'node:url';
 import {contextSize} from '../runtime/wan/context.mjs';
-import {gpuGroups,gpuModel} from '../runtime/wan/gpu-model.mjs';
+import {gpuGroups,gpuLayout,gpuModel} from '../runtime/wan/gpu-model.mjs';
 import {helloBytes} from '../runtime/wan/chain-protocol.mjs';
 import {mtp} from '../runtime/wan/decoder.mjs';
 import {maxContext,routed,segmentRowBytes} from '../runtime/wan/network.mjs';
@@ -16,19 +16,40 @@ function windowFor(tokens) {
   return contextSize(2**Math.ceil(Math.log2(tokens+stageCap)));
 }
 
-// Each array represents one physical worker, with one context per V4 shard.
-// The Windows GPU also runs the coordinator and prediction head.
-const blocksFor=segments=>segments.flatMap(i=>routed.slice(7*i,7*i+7));
+// Aligned tensor spans from the pinned V4 GGUF directories. A routed block
+// owns all following dense blocks up to the next route, or the tail at 38.
+// Quantization varies by layer in IQ2. MXFP4 uses one size per block type.
+const attention=new Set([3,7,12,17,22,27,32,36]);
+const iq2LayerBytes=[
+  829544736,798934496,1091082016,829544736,949929440,949929440,990418720,
+  930208032,949929440,949929440,1040750368,980539680,1000261088,1000261088,
+  1040750368,980539680,1000261088,1000261088,839423776,779213088,798934496,
+  798934496,839423776,779213088,798934496,839423776,779213088,798934496
+];
+const mxfp4LayerBytes=routed.map((b,i)=>(attention.has(b)?1779910880:1815127456)+
+  ((routed[i+1]??38)-b-1)*65777952);
 
-function gpuBudget(index,segments,context,model) {
-  const [spine,...banks]=model.files.map(([bytes])=>bytes);
+function layerWeights(model) {
+  const sizes=[...(model.id==='iq2'?iq2LayerBytes:mxfp4LayerBytes)];
+  // Preserve the original conservative file budgets, charging the header
+  // once to the owner of the first block even when two GPUs open that file.
+  for(let part=0;part<4;part++) {
+    const first=part*7;
+    sizes[first]+=model.files[part+1][0]-sizes.slice(first,first+7).reduce((a,b)=>a+b,0);
+  }
+  return sizes;
+}
+
+function gpuBudget(index,{segments,blocks},context,model,weights) {
   const windows=index===0;
-  const weightFileBytes=segments.reduce((sum,i)=>sum+banks[i],0)+(windows?spine+mtp.bytes:0);
-  // V4 has two attention layers per shard, 7/6/7/7 recurrent layers,
-  // five more on the spine and a separate attention cache on the head.
+  const first=routed.indexOf(blocks[0]),end=first+blocks.length;
+  const weightFileBytes=weights.slice(first,end).reduce((a,b)=>a+b,0)+(windows?model.files[0][0]+mtp.bytes:0);
+  // Count the selected physical layers, including dense recurrent blocks.
+  // Five more recurrent blocks live on the spine and the head has its own KV.
   const kv=1280*context;
-  const recurrence=segments.reduce((n,i)=>n+[7,6,7,7][i],windows?5:0);
-  const targetStateBytes=segments.length*2*kv+recurrence*2343168;
+  const attn=blocks.filter(b=>attention.has(b)).length;
+  const recurrence=(routed[end]??38)-blocks[0]-attn+(windows?5:0);
+  const targetStateBytes=attn*kv+recurrence*2343168;
   const headStateBytes=windows?kv:0;
   const estimatedWeightAndStateBytes=weightFileBytes+targetStateBytes+headStateBytes;
   // Each attention graph can reserve score scratch even when its worker
@@ -36,7 +57,7 @@ function gpuBudget(index,segments,context,model) {
   const oneScoreMatrixPerGraphBytes=(segments.length+Number(windows))*context*prefillRows*16*4;
   const nominalVramBytes=32*2**30;
   return {
-    index,segments,routedBlocks:blocksFor(segments),
+    index,segments,routedBlocks:blocks,
     nominalVramBytes,weightFileBytes,targetStateBytes,headStateBytes,estimatedWeightAndStateBytes,
     remainingBeforeScratchBytes:nominalVramBytes-estimatedWeightAndStateBytes,
     oneScoreMatrixPerGraphBytes,estimatedVramBytes:estimatedWeightAndStateBytes+oneScoreMatrixPerGraphBytes
@@ -44,12 +65,12 @@ function gpuBudget(index,segments,context,model) {
 }
 
 function siteBudget(windows,gpus) {
-  const segments=gpus.flatMap(g=>g.segments);
+  const segments=[...new Set(gpus.flatMap(g=>g.segments))];
   const sum=key=>gpus.reduce((n,g)=>n+g[key],0);
   return {
     gpu:windows?'NVIDIA GeForce RTX 5090':'AMD Radeon AI PRO R9700',
     coordinator:windows,mtp:windows,workers:gpus.map(g=>g.index),gpus,
-    routedBlocks:blocksFor(segments),
+    routedBlocks:gpus.flatMap(g=>g.routedBlocks),
     files:['manifest.json',...segments.map(i=>'segment-'+i+'.gguf'),
       ...(windows?['spine.gguf','mtp-NemoChonk-Nano-95B-A7B-Preview-MXFP4.gguf']:[])],
     nominalVramBytes:sum('nominalVramBytes'),weightFileBytes:sum('weightFileBytes'),
@@ -68,10 +89,11 @@ function wanTraffic(rows,sweeps) {
   return {rows,sweeps,windowsToLinuxBytes:frameBytes,linuxToWindowsBytes:frameBytes,totalBytes:2*frameBytes};
 }
 
-export function gpuPlan(tokens=full,linuxCount=1,profile='iq2') {
+export function gpuPlan(tokens=full,linuxCount=1,profile='iq2',counts) {
   const model=gpuModel(profile);
   const context=windowFor(tokens);
-  const gpus=gpuGroups(linuxCount,profile).map((segments,i)=>gpuBudget(i,segments,context,model));
+  const weights=layerWeights(model);
+  const gpus=gpuLayout(linuxCount,profile,counts).map((part,i)=>gpuBudget(i,part,context,model,weights));
   const prefillBatches=Math.ceil(tokens/prefillRows);
   // Prefill generates token one. Each subsequent sweep commits one to four.
   const remaining=stageCap-1;
@@ -80,7 +102,7 @@ export function gpuPlan(tokens=full,linuxCount=1,profile='iq2') {
     kind:'moenet-gpu-plan-v2',profile,modelSha256:model.sha256,strictGpu:true,layout:'direct-v4',codec:'raw',
     promptTokens:tokens,outputCap:stageCap,context,reservedPositions:tokens+stageCap,
     prefillRows,prefillBatches,checkpointRows,checkpoints:Math.ceil(tokens/checkpointRows),
-    routedLayers:routed.length,
+    routedLayers:routed.length,layerCounts:gpus.map(g=>g.routedBlocks.length),
     sites:{windows:siteBudget(true,gpus.slice(0,1)),linux:siteBudget(false,gpus.slice(1))},
     wan:{
       crossingsPerSweep:2,links:['Windows -> Linux','Linux -> Windows'],
@@ -104,6 +126,56 @@ function checkKeys(value,keys,name) {
   for(const key of Object.keys(value)) {
     if(!keys.includes(key)) throw Error('Unexpected '+name+' option: '+key);
   }
+}
+
+// Search only the cut inside the Linux site. Windows work and both WAN
+// transfers are fixed, so rank by the slowest Linux stage per prompt batch.
+// Missing per-layer timings mean equal speed, not a measured time estimate.
+export function chooseGpuLayout({tokens=full,profile='iq2',devices}) {
+  if(!Array.isArray(devices)||![2,3].includes(devices.length))
+    throw Error('Expected one Windows GPU followed by one or two Linux GPUs');
+  const linuxCount=devices.length-1;
+  const windows=gpuGroups(linuxCount,profile)[0].length*7,linux=routed.length-windows;
+  const cards=Array.from(devices,(d,i)=>{
+    if(typeof d?.id!=='string'||!d.id.trim()) throw Error('Missing GPU id at '+i);
+    const {id,freeBytes,vramLimitBytes,layerMs}=d;
+    if(!Number.isSafeInteger(freeBytes)||freeBytes<0) throw Error('Invalid freeBytes on '+id);
+    if(vramLimitBytes!==undefined&&(!Number.isSafeInteger(vramLimitBytes)||vramLimitBytes<=0))
+      throw Error('Invalid vramLimitBytes on '+id);
+    if(layerMs!==undefined&&(!Number.isFinite(layerMs)||layerMs<=0||!Number.isFinite(layerMs*routed.length)))
+      throw Error('Invalid layerMs on '+id);
+    return {id,freeBytes,vramLimitBytes,layerMs,budgetBytes:Math.min(freeBytes,vramLimitBytes??freeBytes)};
+  });
+  if(linuxCount===2&&cards[1].id===cards[2].id) throw Error('Linux workers require distinct GPUs');
+  const timed=cards.slice(1).every(c=>c.layerMs!==undefined);
+  let best,shortfall=Infinity,shortage;
+  // Prefer less total work for equal bottlenecks, then the earlier cut.
+  for(let n=linuxCount===1?linux:1;n<=linux-linuxCount+1;n++) {
+    const layerCounts=linuxCount===1?[windows,linux]:[windows,n,linux-n];
+    const {sites}=gpuPlan(tokens,linuxCount,profile,layerCounts);
+    const budgets=[...sites.windows.gpus,...sites.linux.gpus];
+    const placement=cards.map((card,i)=>{
+      const {estimatedVramBytes}=budgets[i];
+      const stageMs=card.layerMs===undefined?null:card.layerMs*layerCounts[i];
+      return {...card,estimatedVramBytes,spareBytes:card.budgetBytes-estimatedVramBytes,stageMs};
+    });
+    const missing=placement.reduce((n,c)=>n+Math.max(0,-c.spareBytes),0);
+    if(missing>0) {
+      if(missing<shortfall) {
+        shortfall=missing;
+        shortage=placement.flatMap((c,i)=>c.spareBytes<0?
+          [(i===0?'Windows ':'Linux ')+c.id+' short by '+(-c.spareBytes)+' bytes']:[]).join(', ');
+      }
+      continue;
+    }
+    const costs=placement.slice(1).map((c,i)=>timed?c.stageMs:layerCounts[i+1]);
+    const slowest=Math.max(...costs),total=costs.reduce((a,b)=>a+b,0);
+    if(!best||slowest<best.slowest||(slowest===best.slowest&&total<best.total))
+      best={slowest,total,layerCounts,devices:placement};
+  }
+  if(!best) throw Error('Insufficient GPU memory for any cached layer split. Closest split: '+shortage);
+  return {layerCounts:best.layerCounts,devices:best.devices,linuxBottleneckMs:timed?best.slowest:null,
+    policy:timed?'linux-layer-ms':'equal-linux-speed'};
 }
 
 // Vulkan ordinals are host-local. Never attach a local limit to the shared
@@ -162,13 +234,13 @@ export function siteConfig(config,tokens=full) {
   const windows=site==='windows';
   const paths=windows?['dir','tls','head']:['dir','tls'];
   if('linuxHost' in config||'linuxDevice' in config) throw Error('Replace linuxHost and linuxDevice with network and linuxDevices');
-  checkKeys(config,['site','profile','network','windowsDevice','linuxDevices','vramLimitBytes',...paths],'GPU site');
+  checkKeys(config,['site','profile','network','windowsDevice','linuxDevices','vramLimitBytes','layerCounts',...paths],'GPU site');
   for(const name of paths) {
     const value=config[name];
     if(typeof value!=='string'||!value.trim()||/[\x00-\x1f]/.test(value)) throw Error('Missing or invalid '+name+' path');
   }
   if(!Array.isArray(linuxDevices)) throw Error('Expected linuxDevices array');
-  const layout=gpuGroups(linuxDevices.length,config.profile);
+  const layout=gpuLayout(linuxDevices.length,config.profile,config.layerCounts);
   const devices=[windowsDevice,...linuxDevices];
   for(const id of devices) {
     if(typeof id!=='string'||!/^Vulkan(0|[1-9]\d*)$/.test(id)||Number(id.slice(6))>=0xffffffff)
@@ -177,8 +249,9 @@ export function siteConfig(config,tokens=full) {
   if(new Set(linuxDevices).size!==linuxDevices.length) throw Error('Linux workers require distinct GPUs');
   localVramLimits(config);
   checkNetwork(network);
-  const owners=layout.map((segments,index)=>({
-    index,segments,blocks:blocksFor(segments),device:devices[index],
+  const owners=layout.map(({segments,blocks},index)=>({
+    index,segments,blocks,device:devices[index],
+    ...(config.layerCounts!==undefined?{layerCounts:[...config.layerCounts]}:{}),
     strictGpu:true,chain:true,compact:true,segment:true,context,promptTokens:tokens
   }));
 

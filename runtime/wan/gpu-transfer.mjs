@@ -8,7 +8,7 @@ import {link,lstat,mkdir,open,statfs,unlink} from 'node:fs/promises';
 import {join,parse,relative,resolve,sep} from 'node:path';
 import {isDeepStrictEqual} from 'node:util';
 import {gpuGroups,gpuModel} from './gpu-model.mjs';
-import {validateLayout} from './layout.mjs';
+import {validateLayout,digest as fileDigest} from './layout.mjs';
 import {limit,send} from './peer.mjs';
 
 const manifestName='manifest.json',licenseName='MISTRAL-LICENSE.md';
@@ -106,6 +106,48 @@ async function publishSmall(path,data) {
     finally {await file.close();}
     await link(temp,path);
   } finally {await unlink(temp);}
+}
+
+// Cache-only sessions authenticate all locally required files before readiness.
+// Receipts live only on this connection. Recheck identity before reuse so an
+// edit or replacement while waiting for the operator cancels the trial.
+export async function cacheReceipt(files) {
+  const checked=new Map();
+  async function stamp(path,bytes,sha256) {
+    const st=await lstat(path,{bigint:true});
+    if(!st.isFile()||st.size!==BigInt(bytes)) throw Error('Wrong cached file '+path);
+    return [sha256,st.dev,st.ino,st.size,st.mtimeNs,st.ctimeNs].join(':');
+  }
+  async function verify(path,bytes,sha256) {
+    if(await stamp(path,bytes,sha256)!==checked.get(resolve(path)))
+      throw Error('Cached file changed after verification '+path);
+    return true;
+  }
+  for(const [path,bytes,sha256] of files) {
+    const key=resolve(path);
+    if(!checked.has(key)) {
+      const before=await stamp(path,bytes,sha256);
+      if(await fileDigest(path)!==sha256) throw Error('Wrong cached checksum '+path);
+      checked.set(key,before);
+    }
+    await verify(path,bytes,sha256);
+  }
+  return {verify,async recheck(){for(const file of files) await verify(...file);}};
+}
+
+export async function prepareCache(config,head) {
+  const start=performance.now(),root=await directory(config.dir,false);
+  const raw=await small(join(root,manifestName));
+  const license=await small(join(root,licenseName));
+  const linuxCount=config.linuxDevices.length,profile=config.profile;
+  const {manifest,banks}=decodeManifest(raw,license,checkLayout,{linuxCount,profile});
+  const windows=config.site==='windows';
+  const local=windows?gpuGroups(linuxCount,profile)[0].map(i=>manifest.banks[i]):banks;
+  const files=local.map(b=>[join(root,b.file),b.bytes,b.sha256]);
+  if(windows) files.push([join(root,manifest.spine),manifest.spineBytes,manifest.spineSha256],
+    [config.head,head.bytes,head.sha256]);
+  const receipt=await cacheReceipt(files);
+  return {...receipt,reusedBytes:banks.reduce((n,b)=>n+b.bytes,0),verifyMs:performance.now()-start};
 }
 
 function channel(socket,read) {

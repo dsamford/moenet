@@ -12,19 +12,19 @@ Current builds apply the same policy to the strict Vulkan decoder and the local 
 * Set `$env:MOENET_GPU_VRAM='0'` to inherit your own Vulkan settings instead. This option leaves strict GPU execution checks in place.
 * Timings go to the Windows coordinator's standard error. In registration mode, capture that stream on the `--server` command with `2> trial.log`. The separate `run` command schedules the trial. Set `$env:MOENET_GPU_TIMING='0'` to suppress per-batch and summary timings for long runs. Set either override in the launching shell **before** starting the server or manual coordinator.
 
-`MOENET_GPU_SEGMENT` measures local segment processing. `MOENET_GPU_EXCHANGE` reports frame sizes and elapsed milliseconds for the local worker, socket write, reply read and validation. The reply interval includes remote computation, network transit and local buffering. Chunk timings describe application reads. `MOENET_GPU_PREFILL_MS` and `MOENET_GPU_GENERATED` summarize prefill and the complete request, including MTP timings. The JSON report retains its original parity checks and schema.
+`MOENET_GPU_SEGMENT` measures local segment processing. `MOENET_GPU_EXCHANGE` reports frame sizes and elapsed milliseconds for the local worker, socket write, reply read and validation. The reply interval includes remote computation, network transit and local buffering. Chunk timings describe application reads. `MOENET_GPU_PREFILL_MS` and `MOENET_GPU_GENERATED` summarize prefill and the complete request, including MTP timings. Linux also writes local per-worker and slice timings to stderr. Set MOENET_GPU_TIMING=0 on that host to disable per-batch logs.
 
 ## MXFP4 placement
 
-For a registered worker, follow the [MXFP4 quickstart](gpu-quickstart.md#native-mxfp4-experts). For manual deployment, add `"profile": "mxfp4"` to both site configurations and use the matching MXFP4 manifest, model files and notice in separate directories. With two Linux GPUs the coordinator owns segment 0 and Linux owns segments 1â€“3. A single Linux GPU uses 14/14 for either profile. The original examples and file table below use IQ2.
+For a registered worker, follow the [MXFP4 quickstart](gpu-quickstart.md#native-mxfp4-experts). For manual deployment, add `"profile": "mxfp4"` to both site configurations and use the matching MXFP4 manifest, model files and notice in separate directories. With two Linux GPUs the coordinator owns segment 0 and Linux owns segments 1â€“3. A single Linux GPU uses 14/14 for either profile. The original examples use IQ2. For a manual MXFP4 split set the same layerCounts array on both sites, for example [7,10,11]. Without it the manual route retains 7/7/14. Registered alpha.5 peers agree on a split at run time. See the [live placement policy](mixed-gpu-placement.md).
 
 | GPU in enrollment order | MXFP4 segments | Routed layers | 16,384 input tokens | 1,048,576 positions |
 |---|---|---:|---:|---:|
 | Windows RTX 5090 | Spine, MTP, 0 | 7 | 17.59 GiB | 22.19 GiB |
-| Linux R9700 first | 1 | 7 | 11.95 GiB | 14.86 GiB |
-| Linux R9700 second | 2, 3 | 14 | 24.03 GiB | 29.85 GiB |
+| Linux R9700 first | 1 and blocks 20–23 of 2 | 10 | 17.13 GiB | 21.73 GiB |
+| Linux R9700 second | blocks 24–28 of 2 and 3 | 11 | 18.87 GiB | 23.47 GiB |
 
-These estimates include weights, logical state and one score matrix per attention graph. Leave room for additional allocations. The Windows portion ran a 128-token diagnostic at both window sizes. The remote stages were omitted and no generated output was evaluated. Live MXFP4 parity and a full prompt at one million tokens still require testing.
+These estimates include weights, logical state and one score matrix per attention graph. Leave room for additional allocations. The Windows portion ran a 128-token diagnostic at both window sizes. The remote stages were omitted and no generated output was evaluated. A full prompt at one million tokens is still unverified.
 
 ## Manual mode with a Linux listener
 
@@ -227,7 +227,7 @@ The line then has four more fields. `depth` is the configured limit. `inFlight` 
 
 `MOENET_GPU_PIPELINE`, printed once after the prompt, sums the coordinator's own time in the first blocks, submitting, waiting for replies and the last blocks. `MOENET_GPU_TIMING=0` turns off these lines too.
 
-Vulkan compiles shaders when an operation first needs them, so the first draft and verification batches after a prompt can stall. `--warm-up` on the same Windows commands runs a prefill batch, a draft and 4-row to 1-row batches with rollbacks through both sites before the request, then clears that state. It does not reach shapes used only beyond 2,048 cached positions. The JSON report records the native decoder's confirmed `pipeline` and `warmup` settings.
+Vulkan compiles shaders when an operation first needs them, so the first draft and verification batches after a prompt can stall. By default Windows warms up both sites. Use `--no-warm-up` for cold comparisons. The `--warm-up` setting runs a prefill batch, a draft and 4-row to 1-row batches with rollbacks through both sites before the request, then clears that state. It does not reach shapes used only beyond 2,048 cached positions. The JSON report records the native decoder's confirmed `pipeline` and `warmup` settings.
 
 The optional Linux tools under `tools/pipeline-lab` use separate `~/.cache/moenet-pipeline-lab` and `~/.cache/moenet-pipeline-lab-vulkan` builds. The simulator uses an ephemeral loopback port by default. For traffic shaping in an isolated container, set `MOENET_LAB_PORT` for both the shaping script and simulator.
 

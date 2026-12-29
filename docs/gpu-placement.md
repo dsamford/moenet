@@ -55,4 +55,10 @@ npm run gpu:place -- examples/placement-mxfp4.json --no-sharing --set model.cutE
 
 The search compares predictions, and a wrong input gives a wrong placement. Measure `layerMs` and `coordinator.fixedMs` separately on each card before relying on a split.
 
-**v0.1.0-alpha.4** uses a 14/14 split with one Linux GPU. With two Linux GPUs, it uses 14/7/7 for IQ2 and 7/7/14 for MXFP4. The first number is the Windows GPU's share. Prompt processing defaults to five batches in flight. Generation and draft verification run one batch at a time. Other splits and shared layers remain planning options. See the [mixed GPU placement plan](mixed-gpu-placement.md).
+## Registered GPU trials in alpha.5
+
+When both sites support alpha.5 routing, the registered trial selects a split automatically before inference. It keeps the cached Windows and Linux files at their sites and adjusts the boundary between two Linux GPUs one routed layer at a time. With enough free memory and equally fast Linux cards, expect 7/10/11 for MXFP4 and 14/7/7 for IQ2. Windows is first. A single Linux GPU uses 14/14. Older worker binaries and manual configurations without `layerCounts` keep the fixed layouts from alpha.4, including 7/7/14 for dual-GPU MXFP4.
+
+The registered planner uses current free memory, local operator caps, the requested context and optional per-layer timings. It does not read the offline `gpu:place` JSON. To supply loaded eight-row batch timings, append `--layer-ms Vulkan0=1.38,Vulkan1=1.38` to the Linux `--worker` command. Those values illustrate the syntax. Omit the option if comparable measurements are unavailable.
+
+The trial keeps every routed layer intact. Sharing individual experts within a layer is an offline modeling option. Prompt processing defaults to five batches in flight. Generation and draft verification run one batch at a time. See the [mixed GPU placement plan](mixed-gpu-placement.md) for an example and memory estimates.

@@ -1,3 +1,5 @@
+import {routed} from './network.mjs';
+
 // The two pinned target GGUFs share a tokenizer and a separate MXFP4 MTP head.
 // Each split is [spine, segment 0, segment 1, segment 2, segment 3].
 const iq2={
@@ -48,4 +50,24 @@ export function gpuGroups(linuxCount,profile) {
   if(linuxCount!==2) throw Error('Expected one or two Linux GPUs');
   // Leave room on the Windows card for the decoder, MTP head and desktop.
   return model===mxfp4?[[0],[1],[2,3]]:[[0,1],[2],[3]];
+}
+
+// Site ownership stays fixed so a Linux rebalance never needs a new download.
+// Two adjacent GPUs can reference the same file, each loading a disjoint span.
+export function gpuLayout(linuxCount,profile,counts) {
+  const groups=gpuGroups(linuxCount,profile);
+  if(counts===undefined) counts=groups.map(parts=>parts.length*7);
+  if(!Array.isArray(counts)||counts.length!==groups.length||
+     Array.from(counts).some(n=>!Number.isSafeInteger(n)||n<1||n>routed.length)||
+     counts.reduce((a,b)=>a+b,0)!==routed.length)
+    throw Error('Expected positive layerCounts per GPU covering all 28 routed layers');
+  if(counts[0]!==groups[0].length*7)
+    throw Error('layerCounts must keep the cached Windows and Linux shard assignments');
+  let start=0;
+  return counts.map(count=>{
+    const end=start+count,blocks=routed.slice(start,end),segments=[];
+    for(let part=Math.floor(start/7);part*7<end;part++) segments.push(part);
+    start=end;
+    return {segments,blocks};
+  });
 }

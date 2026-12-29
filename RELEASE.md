@@ -1,28 +1,23 @@
-# Moenet v0.1.0-alpha.4
+# Moenet v0.1.0-alpha.5
 
-This prerelease adds **MXFP4 expert weights** for Mistral 5 Nano and a **7/7/14** split across one Windows RTX 5090 and two Linux Radeon AI PRO R9700s. Both sites must run alpha.4 and select `--profile mxfp4`. IQ2 remains the default.
+Moenet now places routed layers automatically across two enrolled Linux GPUs. With two equally fast R9700s and sufficient VRAM, the Windows RTX 5090 keeps seven MXFP4 layers and the R9700s run ten and eleven. Both workers reuse the original GGUF files. The single Linux GPU route stays at 14/14. The default profile is still IQ2.
 
-Download [Windows x64](https://github.com/dsamford/moenet/releases/download/v0.1.0-alpha.4/moenet-v0.1.0-alpha.4-windows-x64.zip) or [Linux x64](https://github.com/dsamford/moenet/releases/download/v0.1.0-alpha.4/moenet-v0.1.0-alpha.4-linux-x64.tar.gz). Verify the archive against [SHA256SUMS](https://github.com/dsamford/moenet/releases/download/v0.1.0-alpha.4/SHA256SUMS) and extract into a fresh folder. Both packages include Node.js. The [quickstart](https://github.com/dsamford/moenet/blob/v0.1.0-alpha.4/docs/gpu-quickstart.md#native-mxfp4-experts) covers model preparation and first-time registration.
+Download [Windows x64](https://github.com/dsamford/moenet/releases/download/v0.1.0-alpha.5/moenet-v0.1.0-alpha.5-windows-x64.zip) or [Linux x64](https://github.com/dsamford/moenet/releases/download/v0.1.0-alpha.5/moenet-v0.1.0-alpha.5-linux-x64.tar.gz). Verify the archive against [SHA256SUMS](https://github.com/dsamford/moenet/releases/download/v0.1.0-alpha.5/SHA256SUMS) and extract into a fresh folder. Both packages include Node.js. The [quickstart](https://github.com/dsamford/moenet/blob/v0.1.0-alpha.5/docs/gpu-quickstart.md#native-mxfp4-experts) covers model preparation and first-time registration.
 
-## Scheduling and memory
+## Upgrade an existing MXFP4 deployment
 
-* Prompt prefill now defaults to five batches in flight at eight tokens per batch. Use `--pipeline 1` for the serial baseline. Optional `--warm-up` exercises rollback and clears state before the request.
-* Each GPU defaults to its reported free VRAM. A matching PCI address allows a second check against NVIDIA or Linux AMDGPU counters. The lower reading wins. A local `--vram-limit Vulkan0=23GB` limits admission on that device. Saved limits persist per state directory. Reset with `--vram-limit auto`. These estimates cannot guarantee driver residency.
-* Source tools now include the [offline placement planner](https://github.com/dsamford/moenet/blob/v0.1.0-alpha.4/docs/gpu-placement.md) and [per-layer expert store](https://github.com/dsamford/moenet/blob/v0.1.0-alpha.4/docs/expert-layers.md). The live worker still uses the GGUF segments.
+1. Extract the new packages on both hosts. Reuse the existing private state directories, model paths and certificates. Run `verify` and `inventory` on both hosts.
+2. Restart the idle Windows server using the existing bind and port with `--profile mxfp4`.
+3. From the new Linux folder, run `./moenet --worker --profile mxfp4 --allow-inference --cache-only`. Supply the previous `--state` and `--model-dir` overrides if you used them. This connection checks the local caches before readiness and transfers zero model bytes. A missing file stops the trial. Use `--sync-only` separately to populate a new worker.
+4. On Windows, use `moenet.cmd list` and then `moenet.cmd run CODE --tokens 16384 --out trial.json`. Add `--reference` with a matching MXFP4 CPU control for parity.
 
-## Upgrade an enrolled two-card worker
+## What changes
 
-1. Keep the existing server state, certificate pin and two-GPU enrollment. Stop the old server when idle and start the new Windows package with `.\moenet.cmd --server --bind 0.0.0.0 --port 18442 --profile mxfp4`. Use your configured bind address and port.
-2. On Linux, run `./moenet verify` and `./moenet inventory`. Reuse the two-GPU state directory. Include the same `--state DIR` as before if you set one.
-3. Run `./moenet --worker --profile mxfp4 --sync-only`. The worker downloads segments 1–3 into a separate cache. Reserve 40 GB for the 38,292,870,976 bytes of model data. Interrupted transfers resume.
-4. When both cards are available, run `./moenet --worker --profile mxfp4 --allow-inference`. Leave the worker connected for one trial. The first card takes seven routed layers and the second takes fourteen. The one-card enrollment selects 14/14.
+* The planner checks available VRAM and local limits for every contiguous Linux layer split. Optional worker `--layer-ms` measurements let it balance cards with unequal speeds. The assignment stays fixed throughout inference. The cached site boundary and one duplex WAN connection stay the same.
+* Windows now warms up both sites by default. `--no-warm-up` requests a cold start. The default depth stays at five, with `--pipeline` accepting 1 through 8.
+* The report records placement, model transfer, startup, warm-up and inference timing. It is written before teardown. Linux emits per-worker segment timings locally.
+* A local RTX 5090 test produced identical output bytes across all 21 remote layers for one eight-row input using both 10/11 and three seven-layer spans. That check used the Windows GPU sequentially. Live mixed-GPU performance with the new cut and million-token inference remain unverified.
 
-## Verification and limits
+* The bundled CPU reference is IQ2 only. To verify MXFP4 parity, generate a matching CPU control with [tools/mxfp4-reference.mjs](https://github.com/dsamford/moenet/blob/v0.1.0-alpha.5/tools/mxfp4-reference.mjs) from the source checkout. A run without a reference reports `localParity` as `null`.
 
-* A 128-token IQ2 loopback check with a Windows GPU coordinator and local CPU workers for the remote stages matched across depths 1 and 5 for all 28 routed layers. Greedy, forced-rejection and learned MTP trials each matched their own token, checkpoint and logit baseline. Live two-site performance at depth 5 remains unmeasured.
-
-* Windows now prefers dedicated Vulkan memory and emits timing diagnostics by default. GPU checkpoint output is valid JSON even when the first checkpoint spans multiple batches.
-* The Windows MXFP4 stage completed a 128-token local test with both 32,768 and 1,048,576 positions allocated. Live MXFP4 execution on the R9700s, end-to-end parity and full million-token input remain unverified.
-* The bundled CPU reference is IQ2 only. To verify MXFP4 parity, generate a matching CPU control with [tools/mxfp4-reference.mjs](https://github.com/dsamford/moenet/blob/v0.1.0-alpha.4/tools/mxfp4-reference.mjs) from the source checkout. A run without a reference reports `localParity` as `null`.
-
-Use trusted operators and public trial inputs. Both sites see intermediate activations. The MIT-licensed code and binary bundles exclude model weights, credentials and drivers. See the [third-party notices](https://github.com/dsamford/moenet/blob/v0.1.0-alpha.4/THIRD_PARTY_NOTICES.md).
+Use trusted operators and public trial inputs. Both sites see intermediate activations. The MIT-licensed code and binary bundles exclude model weights, credentials and drivers. See the [third-party notices](https://github.com/dsamford/moenet/blob/v0.1.0-alpha.5/THIRD_PARTY_NOTICES.md).

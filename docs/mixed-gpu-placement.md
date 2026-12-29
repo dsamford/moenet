@@ -2,26 +2,46 @@
 
 ## What can run today
 
-Use the [offline planner](gpu-placement.md) to compare cards, and the [site runner](gpu-sites.md) to check a deployable layout. Alpha.4 runs four GGUF shards on one Windows RTX 5090 and one or two Linux Radeon AI PRO R9700s. With two Linux cards, MXFP4 uses 7/7/14 routed layers and IQ2 uses 14/7/7. With one Linux card both use 14/14. One duplex connection carries the intermediate state between sites. Each additional local GPU uses IPC. The CLI permits five prompt batches in flight by default. Each batch has up to eight rows. Decoding and draft verification remain sequential.
+Alpha.5 supports the Windows RTX 5090 and one or two Linux Radeon AI PRO R9700s. A registered trial with routing support at both sites automatically chooses a split at the start of the run. The first count is always Windows. One Linux card uses 14/14 for both models. With two Linux cards, equally fast devices and sufficient free memory, the planner chooses 7/10/11 for MXFP4 and 14/7/7 for IQ2. Older worker binaries and manual site configurations without `layerCounts` keep the fixed alpha.4 splits of 7/7/14 and 14/7/7 respectively.
 
-The planner can model other devices, cuts and shared experts. The [per-layer store](expert-layers.md) can verify and fetch expert data. The current GPU worker loads whole GGUF shards. The next steps below require runtime work and compatibility tests before a new card or layout can take traffic.
+One duplex connection carries the intermediate state between sites. Local GPUs use IPC. Prompt processing defaults to five batches in flight with up to eight rows each. Decoding and draft verification remain sequential. The [offline planner](gpu-placement.md) can model additional devices and shared experts. The [per-layer store](expert-layers.md) can verify and fetch expert data. These tools do not change the trial's device requirements.
+
+## Automatic placement on a registered pair
+
+For an approved two-GPU Linux worker with an existing verified MXFP4 cache, use the same registration state and profile as the [site runner](gpu-sites.md). The following example adds optional per-layer timings. Replace the numbers with measurements from the same model, context and workload, or omit `--layer-ms` to assume equal speed.
+
+~~~sh
+./moenet --worker --profile mxfp4 --allow-inference --cache-only --layer-ms Vulkan0=1.38,Vulkan1=1.38
+~~~
+
+Each value is milliseconds per routed layer for one eight-row prompt batch on that GPU under its expected load. Estimate it from steady local segment time divided by routed layers. Exclude initialization and WAN traffic. The planner checks each contiguous Linux split against every card's memory budget, then minimizes the slower Linux stage's estimated time. Ties favor less total Linux compute time, then an earlier cut. Without both timings it balances layer counts. If no split fits, admission fails.
+
+For 7/10/11, Windows keeps segment 0. The first Linux GPU takes segment 1 and the first three routed layers of segment 2. The second takes the remaining four routed layers and segment 3. Dense blocks follow the preceding routed layer. Both Linux processes open the same cached segment 2 and load disjoint spans. Each file span gets a separate context. Changing the Linux cut alone requires no additional file transfer. The sites agree on the exact block lists before running and keep the assignment for the session.
+
+This policy optimizes predicted Linux stage balance. It cannot reduce frame size, change WAN latency or remove a Windows bottleneck. Measure end-to-end throughput and verify output agreement before concluding that a new split is faster.
 
 ## Start with capacity
 
 Budget each physical device independently. Collapse duplicate adapter IDs, account for the other processes sharing the device and refuse an over-budget assignment. Default to the free bytes reported by the driver. A local operator can set a lower maximum. The smaller number wins. Deduct the full context state and scratch estimate before assigning replicas. Recheck before loading. Do not borrow another GPU's spare memory unless the plan explicitly moves data and compute there.
 
-These are lower bounds in decimal GB for the current MXFP4 trial. The context includes room for generation and rounds up to a power of two. The budget counts all resident weights, the target and draft state, and one score matrix per attention graph. Driver allocations, workspace, fragmentation and competing applications can raise the peak. The 5090 runs the spine, MTP head and first worker.
+These MXFP4 estimates use decimal GB. The context includes room for generation and rounds up to a power of two. The budget counts the assigned tensor spans, each GGUF header once, the target and draft state and a score buffer per worker context plus one for the coordinator. Driver allocations, workspace, fragmentation and competing applications can raise the peak. The 5090 runs the spine, MTP head and first worker.
 
-| Prompt tokens | Allocated positions | Windows 7 | Linux 7 | Linux 14 |
-| ---: | ---: | ---: | ---: | ---: |
-| 16,384 | 32,768 | 18.884 | 12.835 | 25.807 |
-| 1,000,000 | 1,048,576 | 23.825 | 15.956 | 32.048 |
+| Prompt tokens | Allocated positions | Split | Windows | Linux A | Linux B |
+| ---: | ---: | --- | ---: | ---: | ---: |
+| 16,384 | 32,768 | 7/10/11 | 18.884 | 18.396 | 20.262 |
+| 16,384 | 32,768 | 7/7/14 | 18.884 | 12.835 | 25.807 |
+| 1,000,000 | 1,048,576 | 7/10/11 | 23.825 | 23.337 | 25.203 |
+| 1,000,000 | 1,048,576 | 7/7/14 | 23.825 | 15.956 | 32.048 |
 
-For example, a 23 GB cap leaves room in the 16K estimate but falls short by 825,352,992 bytes at one million. A 23 GiB cap equals 24,696,061,952 bytes. Neither example sets a default. Reproduce the estimates with `node tools/gpu-plan.mjs 16384 2 mxfp4` and `node tools/gpu-plan.mjs 1000000 2 mxfp4`.
+For example, a Windows cap of 23 GB leaves room in the 16K estimate but falls short by 825,352,992 bytes at one million. A 23 GiB cap equals 24,696,061,952 bytes. Neither example sets a default. Reproduce the fixed layout with `node tools/gpu-plan.mjs 16384 2 mxfp4`. To inspect both layouts in a source checkout without loading weights, run
+
+~~~sh
+node --input-type=module -e "import {gpuPlan} from './tools/gpu-plan.mjs'; for (const n of [16384,1000000]) for (const counts of [[7,10,11],[7,7,14]]) { const {sites}=gpuPlan(n,2,'mxfp4',counts); console.log(n,counts,[...sites.windows.gpus,...sites.linux.gpus].map(g=>g.estimatedVramBytes)) }"
+~~~
 
 When the PCI address matches, Moenet also takes the lower of Vulkan's reading and NVIDIA's free MiB or [Linux AMDGPU total minus used VRAM](https://docs.kernel.org/6.7/gpu/amdgpu/driver-misc.html). Unknown devices retain the Vulkan estimate. The [Vulkan memory budget](https://docs.vulkan.org/refpages/latest/refpages/source/VK_EXT_memory_budget.html) changes with other workloads. The pinned backend may report the total heap if the extension is unavailable. Treat equality between free and total as ambiguous. Use a conservative cap on those drivers. Keep a high-water mark of resident, shared and host memory and PCIe copies during qualification. A hard allocator limit would require tracking every Vulkan allocation in a shared per-device ledger across the worker and decoder. Admission alone cannot force residency.
 
-## Select whole stages first
+## Extending placement beyond the current two sites
 
 1. Identify a physical GPU by site, host and device ID. Pin its model digest, format, driver, backend, kernel build and available operators. Require the target graph to pass on the device with no CPU substitutions. A device that fails the full graph may still qualify separately for an expert-only kernel later.
 2. Measure prefill and decode separately. Record per-layer time for eight-row prefill and verification widths 1 through 4, head and tail costs, cache size and peak scratch at each context class. Separate warm-up from steady batches. Test 16/32/64 rows only in the lab. Changing rows may change numerics and scratch. Record measured and assumed samples separately.
@@ -38,7 +58,7 @@ Profile exact-format kernels at 1, 2, 4, 8, 16 and 32 rows per expert and a scat
 
 | Hardware to qualify | First candidate role | Deciding test |
 | --- | --- | --- |
-| RTX 5090 and two R9700s | Coordinator and consecutive remote stages | Repeated 7/7/14 MXFP4 trials at depth 1 and 5, then compare both Linux orders |
+| RTX 5090 and two R9700s | Coordinator and consecutive remote stages | Compare 7/7/14 and 7/10/11 MXFP4 trials at depths 1 and 5, then compare both Linux orders |
 | RTX 6000 and RTX A6000 | Capacity for whole stages or shared experts | Record exact product, generation, free bytes and actual quantized kernel path. Keep distinct profiles even for similar names |
 | RTX 4090 and RTX 3090 | Shorter stages or high-demand experts | Compare small and large routed batches and copy contention at the same context |
 | Instinct MI50 | Trial same-host helper for low-row experts | Confirm OS, driver, device-local buffers, subgroup behavior and correctness first. Compare against running on the lead. Test a whole stage separately if the graph works |
@@ -51,4 +71,4 @@ Keep counters off by default. Locally aggregate by model, layer, expert, phase, 
 
 Start with two repeat profiles per device and a held-out workload. Validate same-layout, same-batch hashes at depths 1 and 5, identical token choices and recovery after forced rejections. For changed placements or row widths also compare generated tokens, checkpoint top choices, and logit or perplexity deltas on a fixed corpus. A single matching prompt is insufficient. Set quality thresholds before accepting a placement. Record a new baseline only after passing. Test memory pressure and disconnects. An initial scheduling policy can require a repeatable 10% gain or a newly feasible fit before changing the next session.
 
-The proposed implementation order is calibrated whole-stage profiles, arbitrary contiguous GGUF layer ranges, a multi-site plan handshake, aggregate counters, two-R9700 local helpers, and finally mixed-card replicas. Simulated WAN results and measurements from a different model build should not be used as achieved throughput or universal routing frequencies.
+The next steps are calibrated stage profiles, flexible site boundaries, a multi-site plan handshake, aggregate counters, two-R9700 local helpers and mixed-card replicas. Keep simulated WAN results separate from measured throughput, and collect routing frequencies for each model build.

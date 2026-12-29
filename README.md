@@ -2,11 +2,11 @@
 
 Moenet is a Phase 0 research runtime for splitting mixture-of-experts inference across trusted operators. The project is [MIT licensed](LICENSE). Model files and drivers are provided separately. See [third-party notices](THIRD_PARTY_NOTICES.md).
 
-**Prebuilt GPU trial** · [Windows and Linux downloads](https://github.com/dsamford/moenet/releases/tag/v0.1.0-alpha.4) · [Registration and layer transfer](docs/gpu-quickstart.md) · [Full-window plan](docs/gpu-sites.md#target-and-acceptance)
+**Prebuilt GPU trial** · [Windows and Linux downloads](https://github.com/dsamford/moenet/releases/tag/v0.1.0-alpha.5) · [Registration and layer transfer](docs/gpu-quickstart.md) · [Full-window plan](docs/gpu-sites.md#target-and-acceptance)
 
 GPU trials use the current free VRAM on each card and pipeline five prompt batches by default. See [per-device limits and overrides](docs/gpu-quickstart.md#gpu-memory-and-prompt-settings), the [offline planner](docs/gpu-placement.md), [expert storage](docs/expert-layers.md), and the [mixed-GPU placement design](docs/mixed-gpu-placement.md).
 
-The examples below use the default IQ2 profile. For a **7/7/14 MXFP4** deployment, follow the [two-Radeon instructions](docs/gpu-quickstart.md#native-mxfp4-experts) and use `--profile mxfp4` on both sites.
+The examples below use the default IQ2 profile. For a **cache-aware MXFP4** deployment, follow the [two-Radeon instructions](docs/gpu-quickstart.md#native-mxfp4-experts) and use `--profile mxfp4` on both sites.
 
 Use **one inbound TCP port on the server**, normally Windows port **18442**. Start a registration server, have the Linux worker join with its certificate pin, then approve the matching hostname and code from a second terminal. Both packages include the server, worker setup and Node.js. The Windows bundle includes OpenSSL. Neither includes credentials or model weights.
 
@@ -26,7 +26,7 @@ Use **one inbound TCP port on the server**, normally Windows port **18442**. Sta
 
 Approval issues a certificate and authorizes delivery of the manifest, model notice and segments 2 and 3. The Linux worker can sync all 12.11 GB while its GPUs are busy. It reconnects with `./moenet --worker --allow-inference` when ready. Private keys stay on their own hosts. Use `--linux-devices Vulkan0,Vulkan1` at enrollment for a second R9700. Local workers use pipes.
 
-The original IQ2 profile puts 14 routed layers on Windows. One R9700 handles the last 14 or two handle seven each. Alpha.4 also supports the [MXFP4 trial](docs/gpu-quickstart.md#native-mxfp4-experts) with 7 layers on the RTX 5090 and 7 and 14 on the two R9700s. It requires updated code on both sites. For the original manually configured Linux listener and offline certificate setup, see the [manual runbook](docs/gpu-sites.md). The connection direction differs between the two deployment modes.
+Alpha.5 automatically divides the Linux layers between enrolled GPUs using free VRAM, any local caps and optional measured layer costs. With two equally fast R9700s and sufficient memory the [MXFP4 trial](docs/gpu-quickstart.md#native-mxfp4-experts) uses **7/10/11** and IQ2 uses 14/7/7. A single R9700 uses 14/14. Upgrade both sites for automatic routing. Reuse the existing cache with `--cache-only` on the worker. Windows runs warm up by default. For the original manually configured Linux listener and offline certificate setup, see the [manual runbook](docs/gpu-sites.md). The connection direction differs between the two deployment modes.
 
 From a source checkout with Node 22.21.1 or a newer compatible 22.x, run `node tools/gpu-cli.mjs --help`. These checks need no weights or GPU.
 
@@ -40,7 +40,7 @@ Strict mode rejects CPU scheduling of model arithmetic. Hosts handle transport, 
 
 **Two-site GPU result** · A Windows RTX 5090 and one Linux R9700 split all 28 routed layers and completed a 16,384-token prompt. All 256 checkpoint choices and 16 generated tokens matched the CPU reference. The FP32 logit hashes differed, so `localParity` remained `false`. Million-token GPU inference remains unverified.
 
-Alpha.4 [prefers dedicated VRAM and logs timings on Windows](docs/gpu-sites.md#windows-gpu-defaults). It also fixes JSON output for GPU checkpoints collected across multiple prefill batches.
+The 16,384-token alpha.4 MXFP4 trial on the 5090 and two R9700s also matched all 256 checkpoint choices and 16 generated tokens against its own MXFP4 CPU reference. Logit hashes differed. See [GPU memory and timing controls](docs/gpu-sites.md#windows-gpu-defaults).
 
 **Native CPU context checks** · [Results through 16,384 tokens](results/native-stages.md) · [Reproduce](docs/native.md#progressive-context-checks) · [Vocabulary checks](results/native-stage-vocab.json)
 

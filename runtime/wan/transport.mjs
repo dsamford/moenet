@@ -7,10 +7,10 @@ import {segmentReady} from './native-profile.mjs';
 import {randomBytes, timingSafeEqual} from 'node:crypto';
 import {createServer} from 'node:net';
 import {fileURLToPath} from 'node:url';
-import {header,ledger,shape,profiles,segmentRowBytes} from './network.mjs';
+import {header,ledger,shape,profiles,routed,segmentRowBytes} from './network.mjs';
 import {encodeResidual,decodeResidual} from './residual.mjs';
 import {gpuBin} from './gpu-bin.mjs';
-import {nativeEnvironment} from './gpu-env.mjs';
+import {gpuTimingEnabled,nativeEnvironment} from './gpu-env.mjs';
 import {lanes} from './lanes.mjs';
 const segmentBinary=join(gpuBin('win32'),'moenet-segment.exe');
 
@@ -61,17 +61,47 @@ async function limited(promise,ms) {
   } finally {clearTimeout(timeout);}
 }
 
-export function launch({index,device,blocks,segment=false,compact=false,chain=false,context,strictGpu=false},model,threads,{interop=false,demand=false,trace=false,longCheck=false,secondModel,lab=false}={}) {
-  if((segment&&blocks.length===14)||secondModel!==undefined) {
-    if(!strictGpu||!chain||!compact||!segment||blocks.length!==14||
-       typeof secondModel!=='string'||!secondModel||secondModel===model)
-      throw Error('Expected two distinct grouped GPU shards');
-  }
+// A placement names routed layers. A GGUF is only a container for seven of
+// them, so two workers can read disjoint slices of the same file.
+export function workerArguments(owner,model,threads,{interop=false,secondModel,thirdModel}={}) {
+  const {device,blocks,segments,layerCounts,index,strictGpu}=owner;
+  const files=[model];
+  if(secondModel!==undefined||thirdModel!==undefined) files.push(secondModel);
+  if(thirdModel!==undefined) files.push(thirdModel);
   if(strictGpu) {
-    if(interop||!segment||!compact||!chain||!/^Vulkan(0|[1-9]\d*)$/.test(device))
+    if(interop||!owner.segment||!owner.compact||!owner.chain||typeof device!=='string'||
+       !/^Vulkan(0|[1-9]\d*)$/.test(device)||Number(device.slice(6))>=0xffffffff)
       throw Error('Expected a native Vulkan chain worker');
+    if(!Array.isArray(blocks)||!blocks.length) throw Error('Expected routed GPU blocks');
+    const start=routed.indexOf(blocks[0]),end=start+blocks.length;
+    if(start<0||end>routed.length||routed.slice(start,end).some((b,i)=>b!==blocks[i]))
+      throw Error('Expected contiguous routed GPU blocks');
+    if(layerCounts!==undefined) {
+      if(!Array.isArray(layerCounts)||![2,3].includes(layerCounts.length)||!Number.isInteger(index)||index<0||
+         Array.from(layerCounts).some(n=>!Number.isSafeInteger(n)||n<1)||layerCounts.reduce((a,b)=>a+b,0)!==routed.length||
+         layerCounts[index]!==blocks.length||layerCounts.slice(0,index).reduce((a,b)=>a+b,0)!==start)
+        throw Error('GPU worker does not match the explicit layer counts');
+    } else if(![7,14].includes(blocks.length)||start%blocks.length) {
+      throw Error('Partial GPU shards require explicit layer counts');
+    }
+    const first=Math.floor(start/7),count=Math.ceil(end/7)-first;
+    if(files.length!==count||files.some(f=>typeof f!=='string'||!f)||new Set(files).size!==count||
+       (segments!==undefined&&(!Array.isArray(segments)||segments.length!==count||files.some((_,i)=>segments[i]!==first+i))))
+      throw Error('Expected one distinct GGUF per overlapping GPU shard');
+  } else if(files.length!==1||(owner.segment&&blocks.length!==7)||layerCounts!==undefined) {
+    throw Error('Grouped GPU shards require a strict GPU chain');
   }
+  return [model,device,String(threads),blocks.join(','),...files.slice(1)];
+}
+
+export function launch(owner,model,threads,options={}) {
+  const {index,device,blocks,segment=false,compact=false,chain=false,context,strictGpu=false}=owner;
+  const {interop=false,demand=false,trace=false,longCheck=false,lab=false}=options;
+  const args=workerArguments(owner,model,threads,options);
   const env=nativeEnvironment(strictGpu?device:undefined);
+  // Emit native per-worker segment times on both hosts, including Linux.
+  // Keep these diagnostics local and independent of Windows memory policy.
+  if(strictGpu&&gpuTimingEnabled()) env.MOENET_GPU_TIMING='1';
   if(device==='CPU') env.GGML_VK_VISIBLE_DEVICES='';
   if(demand) env.MOENET_DEMAND_MMAP='1';
   if(trace) env.MOENET_TRACE_OPS='1';
@@ -92,7 +122,9 @@ export function launch({index,device,blocks,segment=false,compact=false,chain=fa
       exe=join(bin,'moenet-segment');
     }
   }
-  const child=spawn(exe,[model,device,String(threads),blocks.join(','),...(secondModel?[secondModel]:[])],{env,windowsHide:true,stdio:'pipe'});
+  const child=spawn(exe,args,{env,windowsHide:true,stdio:'pipe'});
+  if(strictGpu&&env.MOENET_GPU_TIMING)
+    console.error('MOENET_GPU_WORKER',JSON.stringify({index,device,blocks,segments:owner.segments,pid:child.pid}));
   if(strictGpu) createInterface({input:child.stderr}).on('line',line=>{
     if(/^MOENET_GPU_/.test(line)) console.error('W'+(index??[3,12,20,29].indexOf(blocks[0])),line);
   });

@@ -166,7 +166,7 @@ test('bounded metadata, pinned shard identities and mandatory notice fail closed
   assert.throws(()=>checkLayout(layout),/shard identities/);
 });
 
-test('two MXFP4 Radeon workers receive segments 1–3 only and can resume',async t=>{
+test('two MXFP4 Radeon workers receive segments 1-3 only and can resume',async t=>{
   const d=await dirs(t);
   const m=structuredClone(fixture);
   const extra=Buffer.from('remote MXFP4 shard');
@@ -186,4 +186,25 @@ test('two MXFP4 Radeon workers receive segments 1–3 only and can resume',async t
   const second=await run(d,undefined,check,options);
   assert.equal(second.transferredBytes,0);
   assert.equal(second.reusedBytes,first.transferredBytes);
+});
+
+test('local receipts reject missing, corrupt or replaced files and unverified paths',async t=>{
+  const {cacheReceipt}=await import('../runtime/wan/gpu-transfer.mjs');
+  const fs=await import('node:fs/promises');
+  const {join}=await import('node:path');
+  const {tmpdir}=await import('node:os');
+  const {createHash}=await import('node:crypto');
+  const dir=await fs.mkdtemp(join(tmpdir(),'moenet-receipt-')),path=join(dir,'bank');
+  t.after(()=>fs.rm(dir,{recursive:true,force:true}));
+  const file=[path,2,createHash('sha256').update('ok').digest('hex')];
+  await assert.rejects(cacheReceipt([file]),/ENOENT/);
+  await fs.writeFile(path,'no');
+  await assert.rejects(cacheReceipt([file]),/checksum/);
+  await fs.writeFile(path,'ok');
+  const receipt=await cacheReceipt([file,file]);
+  assert.equal(await receipt.verify(...file),true);
+  await fs.writeFile(path+'.other','ok');
+  await assert.rejects(receipt.verify(path+'.other',2,file[2]),/changed/);
+  await fs.rename(path+'.other',path);
+  await assert.rejects(receipt.recheck(),/changed/);
 });

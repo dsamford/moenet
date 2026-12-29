@@ -1,5 +1,5 @@
 import {createHash,randomBytes} from 'node:crypto';
-import {gpuGroups,targetByHash} from './gpu-model.mjs';
+import {gpuLayout,targetByHash} from './gpu-model.mjs';
 import {contextCode} from './context.mjs';
 import {segmentVersion} from './native-profile.mjs';
 import {routed,segmentRowBytes} from './network.mjs';
@@ -23,10 +23,15 @@ function identity(m) {
 }
 
 function deviceId(owner,index) {
-  if(!Number.isInteger(index)||index<0||index>=4||owner?.chain!==true||owner.compact!==true||
-     owner.segment!==true||!Array.isArray(owner.blocks)||owner.blocks.length!==7||
+  if(!Number.isInteger(index)||index<0||index>=4||!Array.isArray(owner?.blocks)||owner.blocks.length!==7||
      routed.slice(7*index,7*index+7).some((b,j)=>owner.blocks[j]!==b))
     throw Error('Invalid chain worker role or index');
+  return chainDevice(owner);
+}
+
+function chainDevice(owner) {
+  if(owner.chain!==true||owner.compact!==true||owner.segment!==true)
+    throw Error('Invalid chain worker role');
   if(owner.codec!==undefined&&owner.codec!=='adaptive') throw Error('Invalid chain codec');
   if(owner.strictGpu!==undefined&&typeof owner.strictGpu!=='boolean') throw Error('Invalid strict GPU mode');
   if(owner.device==='CPU') {
@@ -51,19 +56,19 @@ function rate(mbps) {
 export function validateGroups(owners,profile) {
   if(!Array.isArray(owners)||![2,3].includes(owners.length))
     throw Error('Expected two or three GPU workers');
-  const layout=gpuGroups(owners.length-1,profile);
-  for(const [i,parts] of layout.entries()) {
+  const explicit=owners.some(o=>o?.layerCounts!==undefined);
+  const counts=owners.map(o=>o?.blocks?.length);
+  const layout=gpuLayout(owners.length-1,profile,explicit?counts:undefined);
+  const same=(given,wanted)=>Array.isArray(given)&&given.length===wanted.length&&wanted.every((x,j)=>given[j]===x);
+  for(const [i,{segments,blocks}] of layout.entries()) {
     const owner=owners[i];
     if(owner?.index!==i||owner.strictGpu!==true||owner.codec!==undefined||
-       !Array.isArray(owner.segments)||owner.segments.length!==parts.length||
-       !Array.isArray(owner.blocks)||owner.blocks.length!==7*parts.length||
+       (explicit&&!same(owner.layerCounts,counts))||
+       !same(owner.segments,segments)||!same(owner.blocks,blocks)||
        !Number.isSafeInteger(owner.promptTokens)||owner.promptTokens<1||owner.promptTokens>owner.context||
        owner.context!==owners[0].context||owner.promptTokens!==owners[0].promptTokens)
       throw Error('Invalid GPU worker group or stage');
-    for(const [j,part] of parts.entries()) {
-      if(owner.segments[j]!==part) throw Error('Invalid GPU segment assignment');
-      deviceId({...owner,blocks:owner.blocks.slice(j*7,j*7+7)},part);
-    }
+    chainDevice(owner);
   }
   if(owners.length===3&&owners[1].device===owners[2].device)
     throw Error('Linux GPU workers must use distinct devices');
@@ -79,6 +84,8 @@ function groupedHello(manifest,owners,nonce) {
   b[7]=1;
   nonce.copy(b,8);
   identity(manifest).copy(b,24);
+  // Exact ordered block lists bind the counts and even a boundary within a
+  // shared GGUF. Keep the byte-identical MNG1 fingerprint for legacy layouts.
   const roles=owners.map(o=>[o.index,o.segments,o.blocks,o.device,o.promptTokens]);
   createHash('sha256').update(JSON.stringify(roles)).digest().copy(b,56);
   return b;

@@ -448,7 +448,9 @@ int main(int argc,char **argv) {
         Engine engine{ctx.get(),vocab,llama_vocab_n_tokens(vocab),head.get()};
         engine.split=split.get();
         const bool warmup=std::getenv("MOENET_WARMUP")!=nullptr;
+        const auto warm_start=Clock::now();
         if(warmup) engine.warm(int(llama_n_batch(ctx.get())));
+        const auto warm_ms=warmup?ms(warm_start):0.0;
         // Both coordinator contexts own target state. The MTP sidecar is separate.
         const auto target_cache=moenet_cache_bytes(ctx.get())+(split?moenet_cache_bytes(split->ctx.get()):0);
         std::cout<<"{\"eog\":[";
@@ -466,6 +468,7 @@ int main(int argc,char **argv) {
                  <<",\"gpuGuard\":"<<(strict?1:0)
                  <<",\"pipeline\":"<<depth
                  <<",\"warmup\":"<<(warmup?"true":"false")
+                 <<",\"warmupMs\":"<<warm_ms
                  <<",\"reference\":"<<(head && !strict?"true":"false")<<"}"<<std::endl;
         std::string line;
         while(std::getline(std::cin,line)){

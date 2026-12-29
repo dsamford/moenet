@@ -1,3 +1,33 @@
+// Prune the in-memory GGUF index before llama.cpp records model statistics
+// or creates any tensors. Do not relax the loader's normal full-count check:
+// every remaining entry must still be consumed. Original file offsets stay
+// valid, and init_mappings counts only the retained entries for progress.
+const hparams='void llama_model_nemochonk::load_arch_hparams(llama_model_loader & ml) {';
+const selected=`bool moenet_partial_shard();
+bool moenet_skip_tensor(const char *);
+${hparams}
+    if (!ml.load_mtp && moenet_partial_shard()) {
+        for (auto it = ml.weights_map.begin(); it != ml.weights_map.end();) {
+            if (!moenet_skip_tensor(it->first.c_str())) {
+                ++it;
+                continue;
+            }
+            ml.n_bytes -= ggml_nbytes(it->second.tensor);
+            ml.n_elements -= ggml_nelements(it->second.tensor);
+            --ml.n_tensors;
+            it = ml.weights_map.erase(it);
+        }
+        if (ml.n_tensors <= 0 || ml.n_tensors != int(ml.weights_map.size())) {
+            throw std::runtime_error("invalid V4 shard tensor count");
+        }
+    }`;
+export function sliceWeights(source,undo=false) {
+  const clean=source.replace(selected,hparams);
+  if(clean.split(hparams).length!==2 || clean.includes('moenet_partial_shard'))
+    throw Error('Unexpected Nano shard filter');
+  return undo?clean:clean.replace(hparams,selected);
+}
+
 // Keep global layer numbers, hybrid memory geometry and the separate MTP file.
 export function compactLoader(source,undo=false) {
   const edits=[

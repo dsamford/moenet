@@ -1,4 +1,4 @@
-// One worker, one pipe, and one or two adjacent persistent Nano trunk spans.
+// One worker, one pipe, one persistent Nano context per intersected GGUF.
 // Position zero resets both attention and recurrent state on every span.
 #define WIN32_LEAN_AND_MEAN
 #define NOMINMAX
@@ -23,6 +23,7 @@ extern "C" __declspec(dllimport) size_t moenet_cache_bytes(const llama_context *
 #include <vector>
 
 extern "C" __declspec(dllimport) void moenet_segments(int);
+extern "C" __declspec(dllimport) void moenet_slice(int,int);
 extern "C" __declspec(dllimport) void moenet_batch(int pos,int rows,float *input,float *output);
 extern "C" __declspec(dllimport) bool moenet_captured();
 
@@ -32,19 +33,6 @@ static_assert(sizeof(float)==4 && std::numeric_limits<float>::is_iec559);
 
 void require(bool ok,const char *message) {
     if(!ok) throw std::runtime_error(message);
-}
-
-std::vector<int> span_starts(std::string_view list,bool paired) {
-    if(paired) {
-        if(list=="3,4,5,7,8,9,10,12,13,14,15,17,18,19") return {3,12};
-        if(list=="20,22,23,24,25,27,28,29,30,32,33,34,36,37") return {20,29};
-        throw std::runtime_error("expected ordered V4 segment pair 0+1 or 2+3");
-    }
-    if(list=="3,4,5,7,8,9,10") return {3};
-    if(list=="12,13,14,15,17,18,19") return {12};
-    if(list=="20,22,23,24,25,27,28") return {20};
-    if(list=="29,30,32,33,34,36,37") return {29};
-    throw std::runtime_error("expected one complete seven-block segment");
 }
 
 void send_all(const void *data,size_t bytes) {
@@ -66,13 +54,20 @@ bool trace_op(ggml_tensor *t,bool ask,void *) {
 }
 
 struct Span {
-    int first;
+    moenet_native::Slice part;
+    bool strict;
     std::unique_ptr<llama_model,decltype(&llama_model_free)> model{nullptr,llama_model_free};
     std::unique_ptr<llama_context,decltype(&llama_free)> ctx{nullptr,llama_free};
 
-    Span(int start,const char *path,llama_model_params mp,llama_context_params cp):first(start) {
+    void select() const {
+        if(strict) moenet_slice(part.begin,part.end);
+        else moenet_segments(part.first());
+    }
+
+    Span(moenet_native::Slice range,bool gpu,const char *path,llama_model_params mp,llama_context_params cp)
+        :part(range),strict(gpu) {
         // The loader and graph use the selected span's global layer IDs.
-        moenet_segments(first);
+        select();
         model.reset(llama_model_load_from_file(path,mp));
         require(model && llama_model_n_layer(model.get())==40 && llama_model_n_embd(model.get())==3072,
                 "expected Nano segment");
@@ -81,12 +76,15 @@ struct Span {
         require(llama_n_ctx(ctx.get())==cp.n_ctx,"unexpected worker context capacity");
         require(llama_get_memory(ctx.get()) && llama_n_rs_seq(ctx.get())==rollback_limit,
                 "missing segment memory or rollback support");
+        if(strict) std::fprintf(stderr,"MOENET_GPU_SLICE %d %d WEIGHT_BYTES %llu CACHE_BYTES %llu\n",
+            part.first(),part.last(),static_cast<unsigned long long>(llama_model_size(model.get())),
+            static_cast<unsigned long long>(moenet_cache_bytes(ctx.get())));
     }
 
     void decode(int pos,int rows,int previous_end,float *input,float *output) const {
         // The selector and residual callbacks are process-global. Always finish
         // the previous context before switching the selector or reusing buffers.
-        moenet_segments(first);
+        select();
         const auto memory=llama_get_memory(ctx.get());
         if(pos==0) {
             llama_memory_clear(memory,true);
@@ -113,7 +111,8 @@ struct Span {
 };
 
 void serve(const std::vector<Span> &spans,bool cpu,bool strict) {
-    const int first=spans.front().first;
+    const int first=spans.front().part.first();
+    const int routed_count=spans.back().part.end-spans.front().part.begin;
     const int capacity=int(llama_n_ctx(spans.front().ctx.get()));
     const int limit=strict?moenet_native::gpu_rows:batch_limit;
     std::vector<float> input(limit*row_width),output(limit*row_width);
@@ -123,7 +122,7 @@ void serve(const std::vector<Span> &spans,bool cpu,bool strict) {
         require(allocated && allocated<=std::numeric_limits<uint64_t>::max()-bytes,"invalid segment cache size");
         bytes+=allocated;
     }
-    const uint32_t ready[]={strict?0x33474452u:0x32594452u,uint32_t(7*spans.size()),uint32_t(capacity),
+    const uint32_t ready[]={strict?0x33474452u:0x32594452u,uint32_t(routed_count),uint32_t(capacity),
                             uint32_t(cpu),uint32_t(bytes),uint32_t(bytes>>32)}; // RDG3 or RDY2
     send_all(ready,sizeof(ready));
     require(!std::fflush(stdout),"ready failed");
@@ -171,18 +170,34 @@ void serve(const std::vector<Span> &spans,bool cpu,bool strict) {
 
 int main(int argc,char **argv) {
     try {
-        require(argc==5 || argc==6,"usage: moenet-segment GGUF device threads blockList [secondGGUF]");
+        require(argc>=5 && argc<=8,"usage: moenet-segment GGUF device threads blockList [moreGGUF ...]");
         const int capacity=moenet_native::context_size();
-        const auto starts=span_starts(argv[4],argc==6);
+        const auto assignment=moenet_native::parse_slice(argv[4]);
+        require(argc-4==assignment.files(),"expected one file per intersected V4 shard");
+        const auto path=[&](int i){return argv[i==0?1:4+i];};
+        for(int i=0;i<assignment.files();++i) {
+            require(*path(i),"empty GGUF path");
+            for(int j=0;j<i;++j) require(std::string_view(path(i))!=path(j),"expected distinct GGUF files");
+        }
         const std::string_view device(argv[2]),threads_arg(argv[3]);
         const bool cpu=device=="CPU";
         const char *strict=std::getenv("MOENET_STRICT_GPU");
         require(!strict || (!cpu && device==strict),"strict worker device mismatch");
-        if(argc==6) {
+        if(strict) {
             const char *compact=std::getenv("MOENET_COMPACT"),*chain=std::getenv("MOENET_CHAIN");
-            require(strict && compact && std::string_view(compact)=="1" && chain && std::string_view(chain)=="1",
-                    "paired segments require a strict GPU V4 chain");
-            require(*argv[1] && *argv[5] && std::string_view(argv[1])!=argv[5],"expected two distinct GGUF files");
+            require(compact && std::string_view(compact)=="1" && chain && std::string_view(chain)=="1",
+                    "strict segments require a compact V4 chain");
+            // A shared file can be much larger than this worker's assignment.
+            // Avoid prefetching every mapped page before copying selected weights.
+            if(!assignment.whole_files()) {
+#ifdef _WIN32
+                require(_putenv_s("MOENET_DEMAND_MMAP","1")==0,"cannot disable full-shard prefetch");
+#else
+                require(setenv("MOENET_DEMAND_MMAP","1",1)==0,"cannot disable full-shard prefetch");
+#endif
+            }
+        } else {
+            require(assignment.whole_files() && assignment.files()==1,"expected one complete seven-block segment");
         }
         require(cpu || (device.size()>6 && device.substr(0,6)=="Vulkan" &&
                 device.find_first_not_of("0123456789",6)==std::string_view::npos),"expected CPU or Vulkan device");
@@ -220,8 +235,13 @@ int main(int argc,char **argv) {
         cp.offload_kqv=cp.op_offload=!cpu;
         cp.flash_attn_type=LLAMA_FLASH_ATTN_TYPE_DISABLED;
         std::vector<Span> spans;
-        spans.reserve(starts.size());
-        for(size_t i=0;i<starts.size();++i) spans.emplace_back(starts[i],argv[i==0?1:5],mp,cp);
+        spans.reserve(assignment.files());
+        auto remaining=assignment;
+        for(int i=0;i<assignment.files();++i) {
+            const auto part=remaining.front();
+            spans.emplace_back(part,strict!=nullptr,path(i),mp,cp);
+            remaining.begin=part.end;
+        }
         serve(spans,cpu,strict!=nullptr);
         spans.clear();
         llama_backend_free();

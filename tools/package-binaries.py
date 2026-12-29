@@ -1,6 +1,6 @@
 """Package portable GPU trial runtimes from a Git snapshot and pinned binary inputs.
 
-Run python tools/package-binaries.py v0.1.0-alpha.4 after package-release.mjs.
+Run python tools/package-binaries.py v0.1.0-alpha.5 after package-release.mjs.
 For a local smoke test, add --preview to package the current staged Git tree.
 Requires Python 3.13 and Windows tar.exe with Zstandard support.
 """
@@ -29,7 +29,7 @@ PINNED = {
     DEPS / f"{NODE}-linux-x64.tar.xz": "d60acfe00a2932254bb0ad20e01b0d74397a0875595de719654b214f4b03f307",
     DEPS / OPENSSL: "1359ca71bb15cabd8104a0421eaf88af72e3fbaec56c8789fcb28678908e9a12",
     CACHE / "llama/ggml-vulkan.dll": "ddc60c5606c6018e32703955d93fe917952d634b434ca2e53d364125042e34a3",
-    CACHE / "linux-bundle/moenet-segment": "ee3bfff9338e2b9e0ebd5ed4427c0ce61f79fc3ea9ae9fefb93dc9751efc114d",
+    CACHE / "linux-bundle/moenet-segment": "d557bdb05ddf87391916091a88a726e2d0140d6bc6624a7c00ba00eaf31bf917",
     CACHE / "linux-bundle/moenet-vulkan-info": "197d05d3343850c2fe78b95219b0045267276bda01169138db8dbd90ee499359",
     LLAMA / "LICENSE": "94f29bbed6a22c35b992c5c6ebf0e7c92f13b836b90f36f461c9cf2f0f1d010d",
     LLAMA / "licenses/LICENSE-jsonhpp": "c0d068392ea65358b798b8c165103560f06e9e3b38c4ab4e2d8810a7b931af86",
@@ -169,7 +169,7 @@ def package(folder, root, files, platform):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("tag", nargs="?", help="Release tag, e.g. v0.1.0-alpha.4")
+    parser.add_argument("tag", nargs="?", help="Release tag, e.g. v0.1.0-alpha.5")
     parser.add_argument("--preview", action="store_true", help="Use the staged tree and a fresh cache directory")
     args = parser.parse_args()
     tag = args.tag
