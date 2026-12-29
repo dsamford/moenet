@@ -36,9 +36,9 @@ PINNED = {
     CACHE / "linux-bundle-return/moenet-vulkan-info": "2fa3f50b96a4db97c5fb16634c498da0467bbbd305ce32f52d888c1c4839ceb7",
     # Any machine can reproduce these with runtime/backend/build-linux.sh.
     LINUX_NATIVE / "moenet-segment-native": "04a624de3f2d8626a17c4ee0cd75a13f243f5127de9884b50da0c4bb069266de",
-    LINUX_NATIVE / "moenet-native-check": "cd189bd6c2cc00dd198f9c8e0a15988ce061387415021d6b2b8cab9065edb3d0",
-    LINUX_NATIVE / "libmoenet_cpu.so": "57f1b409b0e34aebe2a689cf4a5069879184d8399fcb87509fef62169762f08a",
-    LINUX_NATIVE / "libmoenet_hip.so": "8d539f5ac69f441a94ed1bdb285d099781975310726b5887b052339c93c3ec77",
+    LINUX_NATIVE / "moenet-native-check": "6e6d403284fcc1052e3770155f4abb00a2560c3b61ae50f632b564cee096a314",
+    LINUX_NATIVE / "libmoenet_cpu.so": "e2696251ea2d564c59f70ba3c8ae2cccce5c3b368f8d61f5a7f11b724ad51c61",
+    LINUX_NATIVE / "libmoenet_hip.so": "f95c4828fa210f90e77cbb96f0cc3938ce442380dcc712a4a961d62e3a901222",
     LINUX_NATIVE / "LICENSE-hip": "b185aaa652b0bf066c37a0d6314ce4bf4521e4a3c9bf46edd2f6a777ac522223",
     LLAMA / "LICENSE": "94f29bbed6a22c35b992c5c6ebf0e7c92f13b836b90f36f461c9cf2f0f1d010d",
     LLAMA / "licenses/LICENSE-jsonhpp": "c0d068392ea65358b798b8c165103560f06e9e3b38c4ab4e2d8810a7b931af86",
