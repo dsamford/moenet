@@ -26,9 +26,11 @@ powershell -ExecutionPolicy Bypass -File runtime\backend\cuda\build.ps1 -Out C:\
 
 The script finds Visual Studio itself. If it says `cl.exe is missing`, start the same command from "x64 Native Tools Command
 Prompt for VS 2022" (or 2026) in the Start menu. If nvcc says `Host compiler targets unsupported OS`, which one user has
-[reported](https://forums.developer.nvidia.com/t/383253) for Visual Studio 2026, use Visual Studio 2022. Without `-Arch` it builds for every supported card, which takes longer. Several cards:
-`-Arch "89,120a"`. `120a`, not `120`: the FP4 instruction exists only for the architecture-specific target. The folder then
-contains `moenet_cuda.dll`, `moenet_cpu.dll` (the reference), `moenet-native-check.exe` and `moenet-segment-native.exe`.
+[reported](https://forums.developer.nvidia.com/t/383253) for Visual Studio 2026, use Visual Studio 2022.
+
+Without `-Arch` it builds for every supported card, which takes longer. Several cards: `-Arch "89,120a"`. `120a`, not `120`: the
+FP4 instruction exists only for the architecture-specific target. The folder then contains `moenet_cuda.dll`, `moenet_cpu.dll`
+(the reference), `moenet-native-check.exe` and `moenet-segment-native.exe`.
 
 ## Test
 
