@@ -68,49 +68,61 @@ __device__ __forceinline__ uint32_t widen4(uint32_t x) {
 }
 
 // ---- input codes ----------------------------------------------------------
+// 32 values to codes; returns the scale.
+__device__ __forceinline__ float codes_of(const float (&v)[32],int8_t *a) {
+    float amax=0;
+#pragma unroll
+    for(int j=0;j<32;j++) amax=fmaxf(amax,fabsf(v[j]));
+    float s=amax/127.f;
+    if(s<0x1p-126f) s=0;
+    const float r=s!=0?1.f/s:0.f;
+    uint32_t *o=reinterpret_cast<uint32_t *>(a);
+#pragma unroll
+    for(int j=0;j<8;j++) {
+        uint32_t w=0;
+#pragma unroll
+        for(int b=0;b<4;b++) w|=(uint32_t(int32_t(rintf(v[j*4+b]*r)))&255u)<<(8*b);
+        o[j]=w;
+    }
+    return s;
+}
+__device__ __forceinline__ float activation(float x,float clamp) {
+    const float v=fmaxf(0.f,clamp*tanhf(x/clamp));
+    return v*v;
+}
 // x [rows][K] -> a [rows][K] int8, d [rows][K/32]. One thread per block of 32.
-__global__ __launch_bounds__(256) void codes_kernel(const float *__restrict__ x,int8_t *__restrict__ a,float *__restrict__ d,uint32_t rows,uint32_t K) {
+// ACT: codes of the activation of x.
+template<bool ACT> __global__ __launch_bounds__(256) void codes_kernel(const float *__restrict__ x,int8_t *__restrict__ a,float *__restrict__ d,uint32_t rows,uint32_t K,float clamp) {
     const uint32_t kb=K/32;
     for(uint64_t i=blockIdx.x*256ull+threadIdx.x;i<uint64_t(rows)*kb;i+=gridDim.x*256ull) {
         const float *p=x+i*32;
-        float v[32],amax=0;
+        float v[32];
 #pragma unroll
-        for(int j=0;j<32;j++) {v[j]=p[j]; amax=fmaxf(amax,fabsf(v[j]));}
-        float s=amax/127.f;
-        if(s<0x1p-126f) s=0;
-        const float r=s!=0?1.f/s:0.f;
-        uint32_t *o=reinterpret_cast<uint32_t *>(a+i*32);
-#pragma unroll
-        for(int j=0;j<8;j++) {
-            uint32_t w=0;
-#pragma unroll
-            for(int b=0;b<4;b++) w|=(uint32_t(int32_t(rintf(v[j*4+b]*r)))&255u)<<(8*b);
-            o[j]=w;
-        }
-        d[i]=s;
+        for(int j=0;j<32;j++) v[j]=ACT?activation(p[j],clamp):p[j];
+        d[i]=codes_of(v,a+i*32);
     }
 }
 
 // ---- products of codes ----------------------------------------------------
-// One launch does up to MAX_PARTS weights of one type on the same input.
-constexpr uint32_t MAX_PARTS=6;
+// One launch does up to MAX_PARTS weights of one type, all for the same groups of rows.
+constexpr uint32_t MAX_PARTS=8;
 struct Part {
     const uint8_t *codes;  // [matrices][tiles][K/32][512 or 256]
     const void *scale;     // [matrices][tiles][K/32][16], binary16 or exponent bits
+    const int8_t *a;       // input codes [row][K]
+    const float *d;        // input scales [row][K/32]
     float *y;              // [row][ld]
-    uint32_t tiles,n,ld;
+    uint32_t kb,tiles,n,ld;
     uint32_t first;        // tiles of the parts before
 };
 struct Product {
-    const int8_t *a;       // input codes [row][K]
-    const float *d;        // input scales [row][K/32]
     const Groups *groups;
     const int32_t *order;  // rows of the groups; NULL: consecutive
-    uint32_t kb,divide;    // input row = order / divide
+    uint32_t divide;       // input row = order / divide
     uint32_t tiles,parts;  // tiles of all parts
     Part part[MAX_PARTS];
 };
-struct Work {const uint8_t *codes; const void *scale; float *y; uint64_t unit; int32_t start,rows; uint32_t n0,n,ld;};
+struct Work {const uint8_t *codes; const void *scale; const int8_t *a; const float *d; float *y; uint64_t unit; int32_t start,rows; uint32_t n0,n,ld,kb;};
 __device__ __forceinline__ bool next_work(const Product &p,uint32_t item,uint32_t total,Work &w) {
     if(item>=total) return false;
     const Group g=p.groups->g[item/p.tiles];
@@ -118,7 +130,7 @@ __device__ __forceinline__ bool next_work(const Product &p,uint32_t item,uint32_
     while(i+1<p.parts && tile>=p.part[i+1].first) i++;
     const Part &q=p.part[i];
     tile-=q.first;
-    w={q.codes,q.scale,q.y,(uint64_t(g.matrix)*q.tiles+tile)*p.kb,g.start,g.rows,tile*TILE,q.n,q.ld};
+    w={q.codes,q.scale,q.a,q.d,q.y,(uint64_t(g.matrix)*q.tiles+tile)*q.kb,g.start,g.rows,tile*TILE,q.n,q.ld,q.kb};
     return true;
 }
 __device__ __forceinline__ int32_t row_of(const Product &p,int32_t i) {return p.order?p.order[i]:i;}
@@ -154,7 +166,7 @@ template<int PATH,int BITS> __global__ __launch_bounds__(256) void product_kerne
         float acc[16];
         int32_t in[16];
         for(int t=0;t<w.rows;t++) {acc[t]=0; in[t]=row_of(p,w.start+t)/int32_t(p.divide);}
-        for(uint32_t b=share;b<p.kb;b+=16) {
+        for(uint32_t b=share;b<w.kb;b+=16) {
             uint32_t v[8];
             if(BITS==8) {
                 const uint32_t *q=reinterpret_cast<const uint32_t *>(w.codes+(w.unit+b)*512+c*16),*r=q+64;
@@ -167,11 +179,11 @@ template<int PATH,int BITS> __global__ __launch_bounds__(256) void product_kerne
             }
             const float s=scale_of<BITS>(w.scale,(w.unit+b)*16+c);
             for(int t=0;t<w.rows;t++) {
-                const uint32_t *q=reinterpret_cast<const uint32_t *>(p.a+(uint64_t(in[t])*p.kb+b)*32);
+                const uint32_t *q=reinterpret_cast<const uint32_t *>(w.a+(uint64_t(in[t])*w.kb+b)*32);
                 uint32_t u[8];
 #pragma unroll
                 for(int j=0;j<8;j++) u[j]=q[j];
-                acc[t]=fmaf(float(dot32<PATH>(v,u)),s*p.d[uint64_t(in[t])*p.kb+b],acc[t]);
+                acc[t]=fmaf(float(dot32<PATH>(v,u)),s*w.d[uint64_t(in[t])*w.kb+b],acc[t]);
             }
         }
         for(int t=0;t<w.rows;t++) part[share][t][c]=acc[t];
@@ -202,7 +214,7 @@ template<int BITS> __global__ __launch_bounds__(256) void matrix_kernel(Product 
     uint32_t turn=0;
     for(uint32_t item=blockIdx.x;next_work(p,item,total,w);item+=gridDim.x,turn^=1) {
         const bool live=int32_t(c)<w.rows;
-        const uint64_t in=uint64_t(row_of(p,w.start+(live?int32_t(c):0))/int32_t(p.divide))*p.kb;
+        const uint64_t in=uint64_t(row_of(p,w.start+(live?int32_t(c):0))/int32_t(p.divide))*w.kb;
         float acc[8]={0,0,0,0,0,0,0,0};
         uint4 wv,sc,na;
         float nd=0;
@@ -216,16 +228,16 @@ template<int BITS> __global__ __launch_bounds__(256) void matrix_kernel(Product 
                 wv=make_uint4(q.x,q.y,0,0);
                 sc=make_uint4(e.x,e.y,0,0);
             }
-            const uint8_t *a=reinterpret_cast<const uint8_t *>(p.a)+(in+b)*32+h*8;
+            const uint8_t *a=reinterpret_cast<const uint8_t *>(w.a)+(in+b)*32+h*8;
             const uint2 a0=*reinterpret_cast<const uint2 *>(a),a1=*reinterpret_cast<const uint2 *>(a+16);
             na=make_uint4(a0.x,a0.y,a1.x,a1.y);
-            nd=p.d[in+b];
+            nd=w.d[in+b];
         };
-        if(wave<p.kb) load(wave);
-        for(uint32_t b=wave;b<p.kb;b+=8) {
+        if(wave<w.kb) load(wave);
+        for(uint32_t b=wave;b<w.kb;b+=8) {
             const uint4 cw=wv,cs=sc,ca=na;
             const float cd=nd;
-            if(b+8<p.kb) load(b+8); // the next block travels while this one is computed
+            if(b+8<w.kb) load(b+8); // the next block travels while this one is computed
             i2 w0,w1;
             if(BITS==8) {w0={int32_t(cw.x),int32_t(cw.y)}; w1={int32_t(cw.z),int32_t(cw.w)};}
             else {
@@ -338,16 +350,44 @@ __global__ __launch_bounds__(256) void read_kernel(const float *__restrict__ X,c
     }
 }
 constexpr uint32_t MAX_STREAMS=8;
-// WRITE: X[e][s] = sum_t mix[s][t] X[e][t] + w[s] u[e]
-__global__ __launch_bounds__(256) void write_kernel(float *__restrict__ X,const float *__restrict__ mix,const float *__restrict__ w,const float *__restrict__ u,uint64_t values,uint32_t S) {
+// WRITE: X[e][s] = sum_t mix[s][t] X[e][t] + w[s] (u[e] + more[e])
+__global__ __launch_bounds__(256) void write_kernel(float *__restrict__ X,const float *__restrict__ mix,const float *__restrict__ w,const float *__restrict__ u,const float *__restrict__ more,uint64_t values,uint32_t S) {
     for(uint64_t i=blockIdx.x*256ull+threadIdx.x;i<values;i+=gridDim.x*256ull) {
         float old[MAX_STREAMS];
         for(uint32_t k=0;k<S;k++) old[k]=X[i*S+k];
+        const float in=more?u[i]+more[i]:u[i];
         for(uint32_t s=0;s<S;s++) {
-            float v=w[s]*u[i];
+            float v=w[s]*in;
             for(uint32_t k=0;k<S;k++) v=fmaf(mix[s*S+k],old[k],v);
             X[i*S+s]=v;
         }
+    }
+}
+// One row per block: a weighted sum, its rms norm times w, and the codes of that.
+// GATHER false: READ, x [rows][n][S], v [S]. true: x [rows][S][n], v [rows][S], the
+// weighted sum over the experts. Same arithmetic as the single steps.
+constexpr uint32_t MAX_ROW=4096;
+template<bool GATHER> __global__ __launch_bounds__(256) void row_kernel(const float *__restrict__ x,const float *__restrict__ v,const float *__restrict__ w,float *__restrict__ y,
+        int8_t *__restrict__ a,float *__restrict__ d,uint32_t n,uint32_t S,float eps) {
+    __shared__ float value[MAX_ROW],part[256];
+    const uint32_t t=blockIdx.x;
+    x+=uint64_t(t)*n*S; y+=uint64_t(t)*n; a+=uint64_t(t)*n; d+=uint64_t(t)*(n/32);
+    if(GATHER) v+=uint64_t(t)*S;
+    float s=0;
+    for(uint32_t i=threadIdx.x;i<n;i+=256) {
+        float u=0;
+        for(uint32_t k=0;k<S;k++) u=GATHER?fmaf(v[k],x[uint64_t(k)*n+i],u):fmaf(x[uint64_t(i)*S+k],v[k],u);
+        value[i]=u;
+        s=fmaf(u,u,s);
+    }
+    s=1.f/sqrtf(sum256(part,s)/float(n)+eps); // its barriers also order the writes to value
+    for(uint32_t i=threadIdx.x;i<n;i+=256) y[i]=value[i]=value[i]*s*w[i];
+    __syncthreads();
+    for(uint32_t b=threadIdx.x;b<n/32;b+=256) {
+        float u[32];
+#pragma unroll
+        for(int j=0;j<32;j++) u[j]=value[b*32+j];
+        d[b]=codes_of(u,a+b*32);
     }
 }
 // rms norm (bias == NULL) or norm of each row, one block per row. y may be x.
@@ -366,10 +406,7 @@ __global__ __launch_bounds__(256) void norm_kernel(const float *x,const float *w
     for(uint32_t i=threadIdx.x;i<n;i+=256) y[i]=(x[i]-mean)*s*w[i]+(bias?bias[i]:0.f);
 }
 __global__ __launch_bounds__(256) void act_kernel(const float *x,float *y,uint64_t values,float clamp) {
-    for(uint64_t i=blockIdx.x*256ull+threadIdx.x;i<values;i+=gridDim.x*256ull) {
-        const float v=fmaxf(0.f,clamp*tanhf(x[i]/clamp));
-        y[i]=v*v;
-    }
+    for(uint64_t i=blockIdx.x*256ull+threadIdx.x;i<values;i+=gridDim.x*256ull) y[i]=activation(x[i],clamp);
 }
 __global__ __launch_bounds__(256) void add_kernel(float *__restrict__ y,const float *__restrict__ x,uint64_t values) {
     for(uint64_t i=blockIdx.x*256ull+threadIdx.x;i<values;i+=gridDim.x*256ull) y[i]+=x[i];
@@ -424,16 +461,6 @@ __global__ __launch_bounds__(256) void group_kernel(const int32_t *__restrict__ 
         groups->count=count;
     }
 }
-// z[t][n] = sum_i weights[t][i] part[t*U+i][n]
-__global__ __launch_bounds__(256) void gather_kernel(const float *__restrict__ part,const float *__restrict__ weights,float *__restrict__ z,uint32_t rows,uint32_t U,uint32_t n) {
-    for(uint64_t i=blockIdx.x*256ull+threadIdx.x;i<uint64_t(rows)*n;i+=gridDim.x*256ull) {
-        const uint64_t t=i/n,e=i%n;
-        float s=0;
-        for(uint32_t k=0;k<U;k++) s=fmaf(weights[t*U+k],part[(t*U+k)*n+e],s);
-        z[i]=s;
-    }
-}
-
 // ---- attention ------------------------------------------------------------
 // Rows [rows][n] to binary16 at position pos.. of a cache.
 __global__ __launch_bounds__(256) void cache_kernel(const float *__restrict__ x,uint16_t *__restrict__ cache,uint32_t pos,uint32_t rows,uint32_t n) {
@@ -574,8 +601,9 @@ __global__ __launch_bounds__(256) void sums_kernel(const float *__restrict__ sha
 
 // ---- recurrent ------------------------------------------------------------
 struct Rnn {uint32_t H,D,V,R,C,U,rows,pos,base,columns,slots,keep;}; // U = H*(D+R*(D+V))
-// m[t][c]: convolution and silu
-__global__ __launch_bounds__(256) void conv_kernel(const float *__restrict__ u,const float *__restrict__ ring,const float *__restrict__ w,float *__restrict__ m,Rnn r) {
+// m[t][c]: convolution and silu. Then keeps u in the ring of earlier inputs, whose
+// entries for these rows nobody reads here.
+__global__ __launch_bounds__(256) void conv_kernel(const float *__restrict__ u,float *ring,const float *__restrict__ w,float *__restrict__ m,Rnn r) {
     for(uint64_t i=blockIdx.x*256ull+threadIdx.x;i<uint64_t(r.rows)*r.U;i+=gridDim.x*256ull) {
         const uint32_t t=uint32_t(i/r.U),c=uint32_t(i%r.U);
         float s=0;
@@ -586,12 +614,8 @@ __global__ __launch_bounds__(256) void conv_kernel(const float *__restrict__ u,c
             s=fmaf(w[uint64_t(c)*r.C+k],v,s);
         }
         m[i]=silu(s);
+        ring[uint64_t((r.pos+t)%r.columns)*r.U+c]=u[i];
     }
-}
-// Keeps u in the ring of earlier inputs. After conv_kernel.
-__global__ __launch_bounds__(256) void ring_kernel(const float *__restrict__ u,float *__restrict__ ring,Rnn r) {
-    for(uint64_t i=blockIdx.x*256ull+threadIdx.x;i<uint64_t(r.rows)*r.U;i+=gridDim.x*256ull)
-        ring[uint64_t((r.pos+i/r.U)%r.columns)*r.U+i%r.U]=u[i];
 }
 // Scales q and the keys (the first H*(1+R) vectors of D) to unit length. One thread per vector.
 __global__ __launch_bounds__(256) void unit_kernel(float *m,Rnn r) {
@@ -656,14 +680,20 @@ __global__ __launch_bounds__(STATE_THREADS) void state_kernel(const float *__res
         }
     }
 }
-// Per-head rms norm. One thread per head and row.
-__global__ __launch_bounds__(256) void head_norm_kernel(float *o,const float *__restrict__ w,uint32_t rows,uint32_t H,uint32_t V,float eps) {
+// Per-head rms norm and its codes, if V is a multiple of 32. One thread per head and row.
+__global__ __launch_bounds__(256) void head_norm_kernel(float *o,const float *__restrict__ w,int8_t *__restrict__ a,float *__restrict__ d,uint32_t rows,uint32_t H,uint32_t V,float eps) {
     for(uint64_t i=blockIdx.x*256ull+threadIdx.x;i<uint64_t(rows)*H;i+=gridDim.x*256ull) {
         float *v=o+i*V,s=0;
         const float *g=w+(i%H)*V;
         for(uint32_t e=0;e<V;e++) s=fmaf(v[e],v[e],s);
         s=1.f/sqrtf(s/float(V)+eps);
         for(uint32_t e=0;e<V;e++) v[e]=v[e]*s*g[e];
+        if(V%32==0) for(uint32_t b=0;b<V/32;b++) {
+            float u[32];
+#pragma unroll
+            for(int j=0;j<32;j++) u[j]=v[b*32+j];
+            d[i*(V/32)+b]=codes_of(u,a+i*V+b*32);
+        }
     }
 }
 } // namespace mk
