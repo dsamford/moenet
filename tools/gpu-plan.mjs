@@ -3,6 +3,7 @@ import {isIP} from 'node:net';
 import {join} from 'node:path';
 import {pathToFileURL} from 'node:url';
 import {contextSize} from '../runtime/wan/context.mjs';
+import {gpuGroups,gpuModel} from '../runtime/wan/gpu-model.mjs';
 import {helloBytes} from '../runtime/wan/chain-protocol.mjs';
 import {mtp} from '../runtime/wan/decoder.mjs';
 import {maxContext,routed,segmentRowBytes} from '../runtime/wan/network.mjs';
@@ -10,10 +11,6 @@ import {stageCap,stages} from './native-long.mjs';
 
 const full=maxContext-stageCap;
 const prefillRows=8,checkpointRows=64,timeoutMs=600000;
-// Pinned V4 files, including each shard's GGUF header. File sizes are
-// estimates for placement. An allocator or driver may use a different amount.
-const spine=1395221152,banks=[6458591168,6871085728,6458591360,5653284992];
-
 function windowFor(tokens) {
   if(tokens!==1000000&&!stages.includes(tokens)) throw Error('Unsupported GPU prompt length');
   return contextSize(2**Math.ceil(Math.log2(tokens+stageCap)));
@@ -21,13 +18,10 @@ function windowFor(tokens) {
 
 // Each array represents one physical worker, with one context per V4 shard.
 // The Windows GPU also runs the coordinator and prediction head.
-function groups(linuxCount) {
-  if(linuxCount!==1&&linuxCount!==2) throw Error('Expected one or two Linux GPUs');
-  return linuxCount===1?[[0,1],[2,3]]:[[0,1],[2],[3]];
-}
 const blocksFor=segments=>segments.flatMap(i=>routed.slice(7*i,7*i+7));
 
-function gpuBudget(index,segments,context) {
+function gpuBudget(index,segments,context,model) {
+  const [spine,...banks]=model.files.map(([bytes])=>bytes);
   const windows=index===0;
   const weightFileBytes=segments.reduce((sum,i)=>sum+banks[i],0)+(windows?spine+mtp.bytes:0);
   // V4 has two attention layers per shard, 7/6/7/7 recurrent layers,
@@ -37,14 +31,15 @@ function gpuBudget(index,segments,context) {
   const targetStateBytes=segments.length*2*kv+recurrence*2343168;
   const headStateBytes=windows?kv:0;
   const estimatedWeightAndStateBytes=weightFileBytes+targetStateBytes+headStateBytes;
+  // Each attention graph can reserve score scratch even when its worker
+  // executes multiple contexts sequentially on a shared device.
+  const oneScoreMatrixPerGraphBytes=(segments.length+Number(windows))*context*prefillRows*16*4;
   const nominalVramBytes=32*2**30;
   return {
     index,segments,routedBlocks:blocksFor(segments),
     nominalVramBytes,weightFileBytes,targetStateBytes,headStateBytes,estimatedWeightAndStateBytes,
     remainingBeforeScratchBytes:nominalVramBytes-estimatedWeightAndStateBytes,
-    // Each attention graph can reserve its own score matrix even when its
-    // worker executes multiple contexts sequentially on a shared device.
-    oneScoreMatrixPerGraphBytes:(segments.length+Number(windows))*context*prefillRows*16*4
+    oneScoreMatrixPerGraphBytes,estimatedVramBytes:estimatedWeightAndStateBytes+oneScoreMatrixPerGraphBytes
   };
 }
 
@@ -61,7 +56,8 @@ function siteBudget(windows,gpus) {
     targetStateBytes:sum('targetStateBytes'),headStateBytes:sum('headStateBytes'),
     estimatedWeightAndStateBytes:sum('estimatedWeightAndStateBytes'),
     remainingBeforeScratchBytes:sum('remainingBeforeScratchBytes'),
-    oneScoreMatrixPerGraphBytes:sum('oneScoreMatrixPerGraphBytes')
+    oneScoreMatrixPerGraphBytes:sum('oneScoreMatrixPerGraphBytes'),
+    estimatedVramBytes:sum('estimatedVramBytes')
   };
 }
 
@@ -72,15 +68,16 @@ function wanTraffic(rows,sweeps) {
   return {rows,sweeps,windowsToLinuxBytes:frameBytes,linuxToWindowsBytes:frameBytes,totalBytes:2*frameBytes};
 }
 
-export function gpuPlan(tokens=full,linuxCount=1) {
+export function gpuPlan(tokens=full,linuxCount=1,profile='iq2') {
+  const model=gpuModel(profile);
   const context=windowFor(tokens);
-  const gpus=groups(linuxCount).map((segments,i)=>gpuBudget(i,segments,context));
+  const gpus=gpuGroups(linuxCount,profile).map((segments,i)=>gpuBudget(i,segments,context,model));
   const prefillBatches=Math.ceil(tokens/prefillRows);
   // Prefill generates token one. Each subsequent sweep commits one to four.
   const remaining=stageCap-1;
   const worstRows=Array.from({length:remaining},(_,i)=>Math.min(mtp.width+1,remaining-i)).reduce((a,b)=>a+b,0);
   return {
-    kind:'moenet-gpu-plan-v2',strictGpu:true,layout:'direct-v4',codec:'raw',
+    kind:'moenet-gpu-plan-v2',profile,modelSha256:model.sha256,strictGpu:true,layout:'direct-v4',codec:'raw',
     promptTokens:tokens,outputCap:stageCap,context,reservedPositions:tokens+stageCap,
     prefillRows,prefillBatches,checkpointRows,checkpoints:Math.ceil(tokens/checkpointRows),
     routedLayers:routed.length,
@@ -107,6 +104,17 @@ function checkKeys(value,keys,name) {
   for(const key of Object.keys(value)) {
     if(!keys.includes(key)) throw Error('Unexpected '+name+' option: '+key);
   }
+}
+
+// Vulkan ordinals are host-local. Never attach a local limit to the shared
+// owner list, where both sites may have a device called Vulkan0.
+export function localVramLimits({site,windowsDevice,linuxDevices,vramLimitBytes={}}) {
+  checkKeys(vramLimitBytes,site==='windows'?[windowsDevice]:linuxDevices,'vramLimitBytes');
+  for(const [device,bytes] of Object.entries(vramLimitBytes)) {
+    if(!Number.isSafeInteger(bytes)||bytes<=0)
+      throw Error('Expected a positive safe integer for vramLimitBytes.'+device);
+  }
+  return vramLimitBytes;
 }
 
 function dnsName(host) {
@@ -154,19 +162,20 @@ export function siteConfig(config,tokens=full) {
   const windows=site==='windows';
   const paths=windows?['dir','tls','head']:['dir','tls'];
   if('linuxHost' in config||'linuxDevice' in config) throw Error('Replace linuxHost and linuxDevice with network and linuxDevices');
-  checkKeys(config,['site','network','windowsDevice','linuxDevices',...paths],'GPU site');
+  checkKeys(config,['site','profile','network','windowsDevice','linuxDevices','vramLimitBytes',...paths],'GPU site');
   for(const name of paths) {
     const value=config[name];
     if(typeof value!=='string'||!value.trim()||/[\x00-\x1f]/.test(value)) throw Error('Missing or invalid '+name+' path');
   }
   if(!Array.isArray(linuxDevices)) throw Error('Expected linuxDevices array');
-  const layout=groups(linuxDevices.length);
+  const layout=gpuGroups(linuxDevices.length,config.profile);
   const devices=[windowsDevice,...linuxDevices];
   for(const id of devices) {
     if(typeof id!=='string'||!/^Vulkan(0|[1-9]\d*)$/.test(id)||Number(id.slice(6))>=0xffffffff)
       throw Error('Expected an explicit Vulkan device per worker');
   }
   if(new Set(linuxDevices).size!==linuxDevices.length) throw Error('Linux workers require distinct GPUs');
+  localVramLimits(config);
   checkNetwork(network);
   const owners=layout.map((segments,index)=>({
     index,segments,blocks:blocksFor(segments),device:devices[index],
@@ -184,12 +193,12 @@ export function siteConfig(config,tokens=full) {
       {...network.linux.bind,clientName:'coordinator.moenet.test'}),
     ...(windows&&source?{localAddress:source.host,localPort:source.port}:{})
   };
-  return {workers,endpoint,owners,devices,context};
+  return {workers,endpoint,owners,devices,context,profile:gpuModel(config.profile).id};
 }
 
 if(process.argv[1]&&pathToFileURL(process.argv[1]).href===import.meta.url) {
-  if(process.argv.length>4) throw Error('Usage: node tools/gpu-plan.mjs [prompt-tokens] [linux-gpu-count]');
+  if(process.argv.length>5) throw Error('Usage: node tools/gpu-plan.mjs [prompt-tokens] [linux-gpu-count] [iq2|mxfp4]');
   const tokens=process.argv[2]===undefined?full:Number(process.argv[2]);
   const count=process.argv[3]===undefined?1:Number(process.argv[3]);
-  console.log(JSON.stringify(gpuPlan(tokens,count),null,2));
+  console.log(JSON.stringify(gpuPlan(tokens,count,process.argv[4]),null,2));
 }

@@ -2,6 +2,11 @@
 // at a time and in admission order. The first failure is final: nothing queued
 // behind it may start or complete, so a stage never sees a gap.
 export const maxPipeline=8;
+// Both direct and registered GPU trials use this prompt policy.
+export const defaultGpuPipeline=5;
+export function gpuPipeline(value=defaultGpuPipeline) {
+  return pipelineDepth(typeof value==='string'?Number(value):value);
+}
 export function pipelineDepth(value=1) {
   if(!Number.isInteger(value)||value<1||value>maxPipeline)
     throw Error('Pipeline depth must be an integer from 1 to '+maxPipeline);

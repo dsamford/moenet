@@ -1,3 +1,4 @@
+import {targetByHash} from './gpu-model.mjs';
 import {createReadStream} from 'node:fs';
 import {createHash} from 'node:crypto';
 import {execFile} from 'node:child_process';
@@ -22,7 +23,7 @@ export function validateLayout(m,budget,pinned) {
   if(chain?m.chain!==true:m.chain!==undefined) throw Error('Wrong chain layout flag');
   if(compact?m.compact!==true:m.compact!==undefined) throw Error('Wrong compact layout flag');
   if((!segments&&m.version!==1) || (segments?m.segments!==true:m.segments!==undefined) ||
-     m.modelSha256!==pinned || m.modelBytes!==26760020512 ||
+     m.modelSha256!==pinned || m.modelBytes!==targetByHash(pinned).bytes ||
      m.spine!=='spine.gguf'||!m.banks?.length || !/^[a-f0-9]{64}$/.test(m.spineSha256)) throw Error('Unknown layout');
   const blocks=m.banks.flatMap(b=>b.blocks);
   assign(['CPU'],blocks);

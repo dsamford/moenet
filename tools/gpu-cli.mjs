@@ -8,16 +8,22 @@ import {setTimeout as delay} from 'node:timers/promises';
 import {gpuBin,installRoot,bundleFile} from '../runtime/wan/gpu-bin.mjs';
 import {startServer,joinServer,control,defaultState,defaultPort} from './gpu-registration.mjs';
 import {setupMain} from './gpu-setup.mjs';
+import {defaultGpuPipeline} from '../runtime/wan/lanes.mjs';
 import {runSite} from './gpu-sites.mjs';
 
 const help=[
   'Moenet GPU trial. Use moenet.cmd on Windows or ./moenet on Linux.',
-  '  --server --bind IP [--port N] [--model-dir DIR] [--head FILE] [--windows-device Vulkan0]',
-  '  --join HOST --pin SHA256 [--port N] [--hostname NAME] [--linux-devices Vulkan0,Vulkan1]',
+  '  --server --bind IP [--port N] [--profile iq2|mxfp4] [--model-dir DIR] [--head FILE] [--windows-device Vulkan0]',
+  '  --join HOST --pin SHA256 [--port N] [--profile iq2|mxfp4] [--hostname NAME] [--linux-devices Vulkan0,Vulkan1]',
   '              [--model-dir DIR] [--sync-only | --allow-inference]',
-  '  --worker [--sync-only | --allow-inference]  Reconnect with existing credentials',
+  '  --worker [--profile iq2|mxfp4] [--model-dir DIR] [--sync-only | --allow-inference]',
+  '  --server, --join, --worker accept --vram-limit Vulkan0=23GB,Vulkan1=24GiB',
+  '  Local caps persist per --state. Use --vram-limit auto to return to current free memory.',
+  '  Both sites default to iq2. Specify --profile mxfp4 on both ends for every MXFP4 session.',
+  '  Reconnect with --worker to reuse credentials. MXFP4 uses a separate model directory.',
   '  watch | list | approve CODE | deny CODE | revoke CODE | stop',
   '  run CODE --tokens 16384 --out FILE [--reference FILE] [--pipeline 1-8] [--warm-up]',
+  '  Windows run and execute default to --pipeline '+defaultGpuPipeline+' (8 tokens per batch). Use --pipeline 1 for serial prefill.',
   '  inventory | verify | setup --help',
   '  describe | check | execute  --config FILE --tokens N [--reference FILE --out FILE]',
   '  Registration defaults to TCP '+defaultPort+' and state directory '+defaultState+'.',
@@ -52,9 +58,9 @@ async function main([command,...args]) {
     return;
   }
   const commands={
-    '--server':['bind','port','model-dir','head','windows-device','state'],
-    '--join':['port','hostname','pin','linux-devices','model-dir','state','sync-only','allow-inference'],
-    '--worker':['state','sync-only','allow-inference'],
+    '--server':['bind','port','profile','vram-limit','model-dir','head','windows-device','state'],
+    '--join':['port','hostname','pin','linux-devices','profile','vram-limit','model-dir','state','sync-only','allow-inference'],
+    '--worker':['profile','vram-limit','model-dir','state','sync-only','allow-inference'],
     run:['tokens','out','reference','pipeline','warm-up','state'],watch:['state'],list:['state'],stop:['state'],
     approve:['state'],deny:['state'],revoke:['state'],
     check:['config','tokens'],describe:['config','tokens'],execute:['config','tokens','out','reference','pipeline','warm-up']

@@ -9,7 +9,7 @@ import {gpuBin} from '../runtime/wan/gpu-bin.mjs';
 import {checkLayout} from '../runtime/wan/gpu-transfer.mjs';
 export {checkLayout};
 import {pathToFileURL} from 'node:url';
-import {gpuPlan,siteConfig} from './gpu-plan.mjs';
+import {gpuPlan,localVramLimits,siteConfig} from './gpu-plan.mjs';
 import {stageFixture,validatePrefixes,controlIdentity,validateControl,firstPrefixDifference} from './native-long.mjs';
 import {parity} from './native-parity.mjs';
 import {validateGroups} from '../runtime/wan/chain-protocol.mjs';
@@ -17,9 +17,9 @@ import {startGpuListener,connectGpuSite} from '../runtime/wan/gpu-site.mjs';
 import {startCluster} from '../runtime/wan/transport.mjs';
 import {openDecoder,mtp} from '../runtime/wan/decoder.mjs';
 import {digest} from '../runtime/wan/layout.mjs';
-import {pinned} from '../runtime/wan/suite.mjs';
+import {gpuModel} from '../runtime/wan/gpu-model.mjs';
 import {profiles} from '../runtime/wan/network.mjs';
-import {pipelineDepth} from '../runtime/wan/lanes.mjs';
+import {gpuPipeline} from '../runtime/wan/lanes.mjs';
 
 const json=async path=>JSON.parse(await readFile(path,'utf8'));
 const sha=text=>createHash('sha256').update(text).digest('hex');
@@ -29,6 +29,7 @@ export function checkInventory(inventory,config,plan) {
   const devices=win?[config.windowsDevice]:config.linuxDevices;
   const pattern=win?/RTX 5090(?!\d)/:/R9700(?!\d)/;
   const budgets=plan.sites[config.site].gpus;
+  const limits=localVramLimits(config);
   if(inventory.kind!=='moenet-vulkan-info-v1'||!Array.isArray(inventory.devices)||
      devices.length!==budgets.length||new Set(devices).size!==devices.length)
     throw Error('GPU inventory or device count does not match the site plan');
@@ -43,13 +44,23 @@ export function checkInventory(inventory,config,plan) {
       if(!id||physical.has(id)) throw Error('Two Linux GPUs require distinct physical device IDs');
       physical.add(id);
     }
-    const budget=budgets[i];
-    const minimum=budget.estimatedWeightAndStateBytes+budget.oneScoreMatrixPerGraphBytes;
+    const {index,estimatedVramBytes}=budgets[i];
+    if(!Number.isSafeInteger(estimatedVramBytes)||estimatedVramBytes<1)
+      throw Error('Invalid VRAM estimate on '+device);
     if(!Number.isSafeInteger(gpu.freeBytes)||!Number.isSafeInteger(gpu.totalBytes)||
-       gpu.totalBytes<gpu.freeBytes||gpu.freeBytes<minimum)
-      throw Error('Insufficient reported free GPU memory on '+device+' for weights, state and score buffers');
-    return {worker:budget.index,id:device,name:gpu.name,deviceId:gpu.deviceId,
-      freeBytes:gpu.freeBytes,totalBytes:gpu.totalBytes,remainingAfterEstimate:gpu.freeBytes-minimum};
+       gpu.totalBytes<=0||gpu.totalBytes<gpu.freeBytes||gpu.freeBytes<0)
+      throw Error('Invalid reported GPU memory on '+device);
+    const memoryWarning=gpu.freeBytes===gpu.totalBytes?
+      'Reported free VRAM equals total VRAM. The driver may be reporting capacity instead of available memory.':null;
+    const vramLimitBytes=limits[device]??null;
+    const budgetBytes=Math.min(gpu.freeBytes,vramLimitBytes??gpu.freeBytes);
+    const slackBytes=budgetBytes-estimatedVramBytes;
+    if(slackBytes<0) throw Error(`Insufficient GPU memory on ${device} for weights, state and score buffers. `+
+      `Need ${estimatedVramBytes} bytes, budget ${budgetBytes} bytes, short by ${-slackBytes} byte${slackBytes===-1?'':'s'} `+
+      `(free ${gpu.freeBytes}, vramLimitBytes ${vramLimitBytes??'unset'}).`+(memoryWarning?' '+memoryWarning:''));
+    return {worker:index,id:device,name:gpu.name,deviceId:gpu.deviceId,
+      freeBytes:gpu.freeBytes,totalBytes:gpu.totalBytes,vramLimitBytes,budgetBytes,estimatedVramBytes,slackBytes,
+      remainingAfterEstimate:slackBytes,...(memoryWarning&&{memoryWarning})};
   });
 }
 
@@ -57,16 +68,20 @@ export function checkInventory(inventory,config,plan) {
 // DNS, probing hardware or opening listeners.
 export function describeSite(config,tokens) {
   const {owners,context}=siteConfig(config,tokens);
-  validateGroups(owners);
-  const plan=gpuPlan(tokens,config.linuxDevices.length);
+  validateGroups(owners,config.profile);
+  const plan=gpuPlan(tokens,config.linuxDevices.length,config.profile);
   const roles=owners.map(({index,device,segments,blocks})=>{
     const site=index===0?'windows':'linux';
     const budget=plan.sites[site].gpus.find(g=>g.index===index);
+    const limit=site===config.site?config.vramLimitBytes?.[device]:undefined;
     return {worker:'w'+index,site,device,segments,blocks,
       estimatedWeightAndStateBytes:budget.estimatedWeightAndStateBytes,
-      oneScoreMatrixPerGraphBytes:budget.oneScoreMatrixPerGraphBytes};
+      oneScoreMatrixPerGraphBytes:budget.oneScoreMatrixPerGraphBytes,
+      estimatedVramBytes:budget.estimatedVramBytes,
+      // Only live preflight can determine free memory and effective slack.
+      ...(limit!==undefined?{vramLimitBytes:limit,remainingUnderLimitBytes:limit-budget.estimatedVramBytes}:{})};
   });
-  return {site:config.site,promptTokens:tokens,context,roles,network:config.network};
+  return {site:config.site,profile:plan.profile,promptTokens:tokens,context,roles,network:config.network};
 }
 
 async function checkFile(path,bytes,hash) {
@@ -86,18 +101,22 @@ async function checkCert(paths,role) {
     throw Error('Invalid site certificate for '+role);
 }
 
+async function probeInventory(config,plan) {
+  const ext=config.site==='windows'?'.exe':'';
+  const info=await promisify(execFile)(join(gpuBin(),'moenet-vulkan-info'+ext),[],{windowsHide:true,timeout:60000});
+  return checkInventory(JSON.parse(info.stdout),config,plan);
+}
+
 export async function preflight(config,tokens,checkingOnly) {
-  const site=siteConfig(config,tokens),plan=gpuPlan(tokens,config.linuxDevices.length);
-  validateGroups(site.owners);
+  const site=siteConfig(config,tokens),plan=gpuPlan(tokens,config.linuxDevices.length,config.profile);
+  validateGroups(site.owners,config.profile);
   const windows=config.site==='windows';
   if(process.platform!==(windows?'win32':'linux')||process.arch!=='x64')
     throw Error('Run each config on the matching x64 site');
   const bin=gpuBin();
   const ext=windows?'.exe':'';
-  const info=await promisify(execFile)(join(bin,'moenet-vulkan-info'+ext),[],{windowsHide:true,timeout:60000});
-  const gpu=checkInventory(JSON.parse(info.stdout),config,plan);
   const manifest=await json(join(config.dir,'manifest.json'));
-  checkLayout(manifest);
+  checkLayout(manifest,undefined,plan.profile);
   await stat(join(bin,'moenet-segment'+ext));
   await checkCert(site.endpoint,windows?'coordinator':'linux');
   // The live supervisor verifies all local shards before opening the session.
@@ -112,14 +131,14 @@ export async function preflight(config,tokens,checkingOnly) {
     await checkFile(join(config.dir,manifest.spine),manifest.spineBytes,manifest.spineSha256);
     await checkFile(config.head,mtp.bytes,mtp.sha256);
   }
-  return {plan,site,gpu,manifest};
+  return {plan,site,gpu:await probeInventory(config,plan),manifest};
 }
 
-export function referenceFor(report,fixture) {
+export function referenceFor(report,fixture,profile) {
   if(![1,2].includes(report.threads)||report.context!==fixture.context||report.stage!==fixture.promptTokens||
      report.inputs?.check!==fixture.inputs.check||report.device!=='CPU')
     throw Error('Expected a saved local CPU reference for the same fixture');
-  const identity=controlIdentity(report.threads,fixture.context,report.identity.engine,fixture);
+  const identity=controlIdentity(report.threads,fixture.context,report.identity.engine,fixture,gpuModel(profile).sha256);
   return validateControl(report,identity);
 }
 
@@ -150,20 +169,22 @@ export function evidence(row,fixture,plan,owners,reference) {
     p+=step.committed;
   }
   assert.equal(p,promptTokens+tokens.length-1);
-  validateGroups(owners);
+  validateGroups(owners,plan.profile);
   assert.equal(owners[0].promptTokens,plan.promptTokens);
   assert.equal(owners[0].context,plan.context);
   assert.equal(workers.length,owners.length);
   assert.equal(owners.length,1+plan.sites.linux.gpus.length);
   const coverage=workers.map(({blocks,device,calls},i)=>{
     assert.equal(calls,groupRows.length);
+    const gpu=plan.sites[i===0?'windows':'linux'].gpus.find(g=>g.index===i);
+    assert.deepEqual(owners[i].segments,gpu.segments);
     assert.equal(device,owners[i].device);
     assert.deepEqual(blocks,owners[i].blocks);
     return {site:i===0?'windows':'linux',index:i,segments:owners[i].segments,blocks,device,calls};
   });
   const comparison=reference?{...parity(reference,row),firstPrefixDifference:
     firstPrefixDifference(reference,row,promptTokens)}:null;
-  return {kind:'moenet-strict-gpu-v2',context:plan.context,strictGpu:true,modelSha256:pinned,
+  return {kind:'moenet-strict-gpu-v2',context:plan.context,strictGpu:true,modelSha256:plan.modelSha256,
     headSha256:mtp.sha256,promptSha256:sha(fixture.inputs.check),promptTokens,
     prefillRows:plan.prefillRows,coverage,prefixes,tokens,logitHashes,text,stop,
     steps:steps.map(({proposals,accepted,committed,trimmed},i)=>({
@@ -179,7 +200,7 @@ export async function runSite(values,channel) {
   if(execute&&Boolean(config.network?.server)!==Boolean(channel)) throw Error('Registered trials execute through the server run command');
   const tokens=Number(values.tokens);
   const windows=config.site==='windows';
-  const pipeline=pipelineDepth(Number(values.pipeline??1));
+  const pipeline=gpuPipeline(values.pipeline);
   if((values.pipeline!==undefined||values['warm-up'])&&(!execute||!windows))
     throw Error('Only Windows execution accepts --pipeline or --warm-up');
   if(((!execute||!windows)&&(out||reference))||(execute&&windows&&!out))
@@ -190,11 +211,16 @@ export async function runSite(values,channel) {
   }
   if(out&&await lstat(out).catch(e=>{if(e.code!=='ENOENT') throw e;})) throw Error('Choose a new report filename');
   const fixture=await stageFixture(tokens);
-  const ref=reference?referenceFor(await json(reference),fixture):null;
+  const ref=reference?referenceFor(await json(reference),fixture,config.profile):null;
   const {plan,site,gpu,manifest}=await preflight(config,tokens,check);
   console.error(JSON.stringify({site:config.site,gpu,promptTokens:tokens,context:site.context,preflight:'passed'}));
   if(check) return;
 
+  let localGpuAtLaunch;
+  site.beforeLaunch=async()=>{
+    localGpuAtLaunch=await probeInventory(config,plan);
+    console.error(JSON.stringify({site:config.site,gpu:localGpuAtLaunch,preLaunch:'passed'}));
+  };
   let listener,route,hub,decoder;
   const interrupt=()=>{
     process.exitCode=130;
@@ -217,7 +243,7 @@ export async function runSite(values,channel) {
     decoder=await openDecoder(join(config.dir,manifest.spine),2,hub,config.head,fixture.inputs,site.context,
       {demand:true,longCheck:true,prefixCheck:tokens,strictDevice:config.windowsDevice,pipeline,warmup:Boolean(values['warm-up'])});
     const row=await decoder.run('check',fixture.cap,mtp.width,profiles.loopback);
-    const report={...evidence(row,fixture,plan,owners,ref),pipeline:decoder.pipeline,warmup:decoder.warmup};
+    const report={...evidence(row,fixture,plan,owners,ref),localGpuAtLaunch,pipeline:decoder.pipeline,warmup:decoder.warmup};
     await decoder.close();
     decoder=null;
     await hub.close();

@@ -6,13 +6,25 @@ The mixed native CPU route has [exact parity at 16,384 tokens](../results/native
 
 ## Windows GPU defaults
 
-Current builds apply the same policy to the strict Vulkan decoder and the local segment worker, in registration and manual modes. There is no system-wide environment change. Linux workers and CPU runs keep their existing memory settings. Rebuild the Windows binaries from this checkout to pick up the native timing and checkpoint JSON changes after alpha.3.
+Current builds apply the same policy to the strict Vulkan decoder and the local segment worker, in registration and manual modes. There is no system-wide environment change. Linux workers and CPU runs keep their existing memory settings. Alpha.4 includes the native timing and checkpoint JSON changes.
 
 * Both Windows GPU processes set `GGML_VK_ENABLE_MEMORY_PRIORITY=1` and `GGML_VK_DISABLE_HOST_VISIBLE_VIDMEM=1`. They remove `GGML_VK_ALLOW_SYSMEM_FALLBACK` and `GGML_VK_PREFER_HOST_MEMORY` because the pinned Vulkan backend checks for presence, even when the value is `0`. Windows can still page allocations under memory pressure. Leave headroom and monitor both dedicated and shared GPU memory.
 * Set `$env:MOENET_GPU_VRAM='0'` to inherit your own Vulkan settings instead. This option leaves strict GPU execution checks in place.
 * Timings go to the Windows coordinator's standard error. In registration mode, capture that stream on the `--server` command with `2> trial.log`. The separate `run` command schedules the trial. Set `$env:MOENET_GPU_TIMING='0'` to suppress per-batch and summary timings for long runs. Set either override in the launching shell **before** starting the server or manual coordinator.
 
 `MOENET_GPU_SEGMENT` measures local segment processing. `MOENET_GPU_EXCHANGE` reports frame sizes and elapsed milliseconds for the local worker, socket write, reply read and validation. The reply interval includes remote computation, network transit and local buffering. Chunk timings describe application reads. `MOENET_GPU_PREFILL_MS` and `MOENET_GPU_GENERATED` summarize prefill and the complete request, including MTP timings. The JSON report retains its original parity checks and schema.
+
+## MXFP4 placement
+
+For a registered worker, follow the [MXFP4 quickstart](gpu-quickstart.md#native-mxfp4-experts). For manual deployment, add `"profile": "mxfp4"` to both site configurations and use the matching MXFP4 manifest, model files and notice in separate directories. With two Linux GPUs the coordinator owns segment 0 and Linux owns segments 1–3. A single Linux GPU uses 14/14 for either profile. The original examples and file table below use IQ2.
+
+| GPU in enrollment order | MXFP4 segments | Routed layers | 16,384 input tokens | 1,048,576 positions |
+|---|---|---:|---:|---:|
+| Windows RTX 5090 | Spine, MTP, 0 | 7 | 17.59 GiB | 22.19 GiB |
+| Linux R9700 first | 1 | 7 | 11.95 GiB | 14.86 GiB |
+| Linux R9700 second | 2, 3 | 14 | 24.03 GiB | 29.85 GiB |
+
+These estimates include weights, logical state and one score matrix per attention graph. Leave room for additional allocations. The Windows portion ran a 128-token diagnostic at both window sizes. The remote stages were omitted and no generated output was evaluated. Live MXFP4 parity and a full prompt at one million tokens still require testing.
 
 ## Manual mode with a Linux listener
 
@@ -42,7 +54,7 @@ Each host runs one site command. Each GPU worker is a separate native process th
 
 Copy the matching pair to private files named `site.local.json`, one per host. Set `dir`, `tls` and the Windows-only `head` to absolute local paths. Use the same `windowsDevice` and ordered `linuxDevices` list on both hosts. Indices are local to each host, so both can use `Vulkan0`.
 
-To add a second Linux GPU, change `linuxDevices` in both configs from `["Vulkan0"]` to the two enumerated IDs, for example `["Vulkan0", "Vulkan1"]`. Restart both sites. The model files, site certificates and firewall rule stay the same. This trial checks for two discrete R9700 cards with different physical PCI IDs. The Linux Vulkan driver must expose `VK_EXT_pci_bus_info` for the dual-card check.
+To add a second Linux GPU, change `linuxDevices` in both configs from `["Vulkan0"]` to the two enumerated IDs, for example `["Vulkan0", "Vulkan1"]`. Restart both sites. Site certificates and firewall rules stay the same. When adding a second Linux GPU under MXFP4, also stage segment 1 on Linux. This trial checks for two discrete R9700 cards with different physical PCI IDs. The Linux Vulkan driver must expose `VK_EXT_pci_bus_info` for the dual-card check.
 
 **Upgrading from alpha.1** requires rebuilding both native targets. Replace `linuxHost` and `linuxDevice` with `network` and `linuxDevices`. Retire the worker credentials and use the [two site identities](#private-network-and-certificates). The four V4 segment files can be reused. The legacy four-worker CPU experiments keep their original network protocol.
 
@@ -81,7 +93,7 @@ node tools/gpu-sites.mjs --describe --config site.local.json --tokens 16384
 
 The target is a 1,048,576-position window with a **1,048,560-token prompt and 16 generated tokens**. A separate 1,000,000-token prompt fits in the same window. Both public fixtures were tokenized with the pinned vocabulary. This is a length check only.
 
-| Site | Roles | Routed layers | Estimated weights and state at full capacity |
+| IQ2 site | Roles | Routed layers | Estimated weights and state at full capacity |
 |---|---|---:|---:|
 | Windows x64, [GeForce RTX 5090](https://www.nvidia.com/en-us/geforce/graphics-cards/50-series/rtx-5090/) | Coordinator, MTP, W0 | 14 | 23.29 GiB |
 | Linux x64, one [Radeon AI PRO R9700](https://www.amd.com/en/products/graphics/workstations/radeon-ai-pro/ai-9000-series/amd-radeon-ai-pro-r9700.html) | W1 | 14 | 16.31 GiB |
@@ -93,12 +105,13 @@ The estimates assume nominal 32 GiB cards and include GGUF file sizes and logica
 
 The [planner](../tools/gpu-plan.mjs) counts one request and one reply per sweep. Raw FP32 prefill at full capacity takes 131,070 sweeps. Each direction carries an estimated 38,656,212,960 bytes, about **72.00 GiB total** across both directions. This excludes the 224-byte application handshake, TLS, retries and generation. Adding a second Linux GPU leaves WAN traffic unchanged. A disconnected session needs fresh prefill. Check data allowances and free VRAM before launching.
 
-The optional second planner argument selects the Linux GPU count. The site runner takes that count from `linuxDevices`.
+The optional second planner argument selects the Linux GPU count. The third selects the model profile. The site runner uses `linuxDevices` and `profile` from its configuration.
 
 ~~~sh
 npm run gpu:plan
 npm run gpu:plan -- 1000000 1
 npm run gpu:plan -- 1048560 2
+npm run gpu:plan -- 16384 2 mxfp4
 npm run native:stage:check
 ~~~
 
@@ -195,11 +208,13 @@ node tools/gpu-sites.mjs --execute --config site.local.json --tokens 16384 --ref
 
 Check that the expected adapters appear in `MOENET_GPU_DEVICE` messages and that each process reports `MOENET_GPU_GUARD` for its graphs. Preserve both sites' diagnostics privately. If a placement check fails, record the offending operator, shape and driver. Add a compatible device implementation or revise the graph before retrying. Never substitute a CPU worker to pass the trial.
 
+See [GPU memory and prompt settings](gpu-quickstart.md#gpu-memory-and-prompt-settings) for per-device limits. A site checks its own devices only. The worker cannot set the server's limits.
+
 ### Pipelined prompt processing
 
-Windows execution accepts `--pipeline N`, from 1 through 8, also on the registered `run` command. The default of 1 waits for each reply before sending the next batch. With 2 or more, the coordinator sends later prompt batches while earlier ones are on the link or being computed. Each batch keeps the same rows, positions and wire format, and every stage handles batches in order. Any gap, repeat, wrong position or lost peer ends the session, including all batches in flight. Generated tokens and draft verification still run one batch at a time.
+Windows execution accepts `--pipeline N`, from 1 through 8, also on the registered `run` command. The default is 5. Set `--pipeline 1` to wait for each reply before sending the next batch. With 2 or more, the coordinator sends later prompt batches while earlier ones are on the link or being computed. Each batch keeps the same rows, positions and wire format, and every stage handles batches in order. Any gap, repeat, wrong position or lost peer ends the session, including all batches in flight. Generated tokens and draft verification still run one batch at a time.
 
-Rebuild the Windows decoder and worker together if building from source. The patcher accepts the previous pinned source cache. An alpha.3 Linux site using IQ2 serves the frames in order from its TCP stream. A newer Linux site also overlaps receiving, computing and replying. The gain is limited by the slowest stage, so compare depths 1, 2 and 4 on the actual machines.
+Rebuild the Windows decoder and worker together if building from source. The patcher accepts the previous pinned source cache. An alpha.3 Linux site using IQ2 serves the frames in order from its TCP stream. A newer Linux site also overlaps receiving, computing and replying. The gain is limited by the slowest stage, so compare depths 1 and 5 on the actual machines.
 
 `MOENET_GPU_EXCHANGE` keeps its fields and their definitions at every depth. Without pipelining the intervals follow one another. With `--pipeline 2` or more they overlap between batches, so do not add them up:
 

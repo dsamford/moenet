@@ -59,25 +59,27 @@ export function firstPrefixDifference(local,mixed,n) {
 // Bind the local reference to the target engine, exact prompt, thread
 // count and artifact IDs. No worker reads the reference.
 const binaries=['moenet-decode.exe','llama.dll','moenet-cpu.dll','ggml.dll','ggml-base.dll'];
-export async function longIdentity(threads,context,stage) {
+export async function longIdentity(threads,context,stage,modelSha256=pinned) {
   const engine={};
   for(const name of binaries) {
     engine[name]=sha(await readFile(new URL('../.cache/wan-engine/'+name,import.meta.url)));
   }
-  return controlIdentity(threads,context,engine,stage);
+  return controlIdentity(threads,context,engine,stage,modelSha256);
 }
 
 // Offline reviews validate the recorded build IDs without requiring a native build.
-export function controlIdentity(threads,context,engine,stage) {
+export function controlIdentity(threads,context,engine,stage,modelSha256=pinned) {
+  if(typeof modelSha256!=='string'||!/^[a-f0-9]{64}$/.test(modelSha256))
+    throw Error('Invalid model identity');
   if(!engine||Object.keys(engine).length!==binaries.length||
      !binaries.every(name=>typeof engine[name]==='string'&&/^[a-f0-9]{64}$/.test(engine[name])))
     throw Error('Missing native engine identity');
   if(stage) {
     if(context!==stage.context) throw Error('Stage window mismatch');
     return {kind:'moenet-prefix-control-v1',promptSha256:sha(stage.inputs.check),promptTokens:stage.promptTokens,
-      modelSha256:pinned,mtpSha256:mtp.sha256,threads,context,cap:stage.cap,cpuProfile,engine};
+      modelSha256,mtpSha256:mtp.sha256,threads,context,cap:stage.cap,cpuProfile,engine};
   }
-  return {kind:'moenet-long-control-v1',promptSha256:promptDigest,modelSha256:pinned,mtpSha256:mtp.sha256,
+  return {kind:'moenet-long-control-v1',promptSha256:promptDigest,modelSha256,mtpSha256:mtp.sha256,
     threads,context,cap:longCap,cpuProfile,engine};
 }
 

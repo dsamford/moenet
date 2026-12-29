@@ -36,7 +36,7 @@ async function dirs(t) {
 
 // The transfer owns no listener. Exercise the same byte-stream API used
 // after authentication, and check that the next protocol can follow it.
-async function run({from,to},receive=read=>read) {
+async function run({from,to},receive=read=>read,check=verify,options) {
   const server=createServer();
   server.listen(0,'127.0.0.1');
   await once(server,'listening');
@@ -49,8 +49,8 @@ async function run({from,to},receive=read=>read) {
   const sent=[],got=[];
   try {
     const [a,b]=await Promise.allSettled([
-      sendLayers(client,tx,from,verify,p=>sent.push(p)).catch(abort),
-      receiveLayers(worker,receive(rx),to,verify,p=>got.push(p)).catch(abort)
+      sendLayers(client,tx,from,check,p=>sent.push(p),options).catch(abort),
+      receiveLayers(worker,receive(rx),to,check,p=>got.push(p),options).catch(abort)
     ]);
     if(a.status==='rejected'||b.status==='rejected')
       throw Error([a.reason?.message,b.reason?.message].filter(Boolean).join(' / '));
@@ -164,4 +164,26 @@ test('bounded metadata, pinned shard identities and mandatory notice fail closed
   assert.throws(()=>checkLayout(layout,license),/Mistral license checksum/);
   layout.banks[3].bytes--;
   assert.throws(()=>checkLayout(layout),/shard identities/);
+});
+
+test('two MXFP4 Radeon workers receive segments 1–3 only and can resume',async t=>{
+  const d=await dirs(t);
+  const m=structuredClone(fixture);
+  const extra=Buffer.from('remote MXFP4 shard');
+  m.banks[1]={file:'segment-1.gguf',bytes:extra.length,sha256:sha(extra)};
+  await writeFile(join(d.from,m.banks[1].file),extra);
+  await writeFile(join(d.from,manifest),JSON.stringify(m));
+  const check=(input,l,profile)=>{
+    assert.equal(profile,'mxfp4');
+    assert.deepEqual(input,m);
+    assert.deepEqual(l,license);
+  };
+  const options={profile:'mxfp4',linuxCount:2};
+  const first=await run(d,undefined,check,options);
+  assert.equal(first.transferredBytes,extra.length+files[0].length+files[1].length);
+  assert.deepEqual((await readdir(d.to)).sort(),[manifest,notice,'segment-1.gguf',...names].sort());
+  assert.deepEqual(await readFile(join(d.to,'segment-1.gguf')),extra);
+  const second=await run(d,undefined,check,options);
+  assert.equal(second.transferredBytes,0);
+  assert.equal(second.reusedBytes,first.transferredBytes);
 });

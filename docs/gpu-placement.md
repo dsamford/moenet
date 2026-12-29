@@ -30,9 +30,20 @@ Write each number bare, as `{ "measured": 25, "note": "..." }` or as `{ "assumed
 | `model.cutEvery` | Allow cuts only at multiples of this many layers |
 | `coordinator` | The card that starts and ends each batch, its fixed time per batch and its own memory |
 | `cards` | `freeBytes`, `site` (cards behind one internet line), `system` (cards in one machine) and the measured `layerMs` per batch for each format the card can run |
+| `cards[].vramLimitBytes` | Optional VRAM budget per card, in bytes. Use a positive safe integer. Omit it to use all reported `freeBytes`. |
 | `links` | `rttMs`, `jitterMs`, `loss` and `mbps`, or a measured `transferMs` for one batch. Use `{ "ab": .., "ba": .. }` when the directions differ. Cards without a link cannot be neighbors |
 | `pool.acrossSystems` | Default `false`: a layer stays on one system, though it may use several of its cards. A card with no `system` never shares. `true` or `--across-systems` overrides this |
 | `pool.maxRttMs` | Cards share a layer only if RTT plus jitter between every pair is at most this. Default 1 |
+
+## Per-card VRAM limits
+
+The planner uses the smaller of `freeBytes` and `vramLimitBytes` before subtracting the card's reserve, runtime overhead and any coordinator memory. Layers, cache state and expert copies must fit in what remains. The report shows both the reported free memory and the effective budget. These settings apply only to the offline estimate.
+
+For example, this command checks the 7/7/14 split with a 23 GB decimal budget on the RTX 5090 while leaving both Linux GPUs uncapped. The override works even if the input omits `vramLimitBytes`. There is no default limit.
+
+~~~sh
+npm run gpu:place -- examples/placement-mxfp4.json --no-sharing --set model.cutEvery=7 --set cards.rtx5090.vramLimitBytes=23000000000 --layers rtx5090=7,r9700-a=7,r9700-b=14
+~~~
 
 ## Model
 
@@ -44,4 +55,4 @@ Write each number bare, as `{ "measured": 25, "note": "..." }` or as `{ "assumed
 
 The search compares predictions, and a wrong input gives a wrong placement. Measure `layerMs` and `coordinator.fixedMs` separately on each card before relying on a split.
 
-**v0.1.0-alpha.3 runs only 14 / 14 and 14 / 7 / 7, one batch at a time.** Other cuts, shared layers and pipelining need runtime changes.
+**v0.1.0-alpha.4** uses a 14/14 split with one Linux GPU. With two Linux GPUs, it uses 14/7/7 for IQ2 and 7/7/14 for MXFP4. The first number is the Windows GPU's share. Prompt processing defaults to five batches in flight. Generation and draft verification run one batch at a time. Other splits and shared layers remain planning options. See the [mixed GPU placement plan](mixed-gpu-placement.md).

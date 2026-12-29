@@ -1,3 +1,4 @@
+import {gpuModel} from './gpu-model.mjs';
 import {readFile,writeFile,mkdir,lstat} from 'node:fs/promises';
 import {readFileSync} from 'node:fs';
 import {dirname} from 'node:path';
@@ -26,7 +27,7 @@ Segment layouts require --mtp and retain per-session state on each worker.
 V4 chains accept raw or adaptive. For external chains use --peers with --net-paths and a cost-aware width.
 Without --peers the experiment uses separate local workers with mutual TLS and WAN pacing.
 With --peers the actual connections replace delay simulation.`;
-export const pinned='72a642e0b534291b6af359d08813d31d674d33cd0c5312ee035c0dc081b55839';
+export const pinned=gpuModel().sha256;
 const read=async f=>JSON.parse(await readFile(f,'utf8'));
 function int(x,a,b) {
   if(!/^(0|[1-9]\d*)$/.test(x)||Number(x)<a||Number(x)>b) throw Error('Invalid integer: '+x);

@@ -1,6 +1,6 @@
 """Package portable GPU trial runtimes from a Git snapshot and pinned binary inputs.
 
-Run python tools/package-binaries.py v0.1.0-alpha.3 after package-release.mjs.
+Run python tools/package-binaries.py v0.1.0-alpha.4 after package-release.mjs.
 For a local smoke test, add --preview to package the current staged Git tree.
 Requires Python 3.13 and Windows tar.exe with Zstandard support.
 """
@@ -48,7 +48,7 @@ REQUIRED = {
     "tools/gpu-plan.mjs", "tools/gpu-sites.mjs", "tools/gpu-setup.mjs",
     "tools/gpu-cli.mjs", "tools/gpu-registration.mjs", "runtime/wan/gpu-transfer.mjs",
     "runtime/wan/gpu-site.mjs", "runtime/wan/gpu-bin.mjs", "runtime/wan/gpu-env.mjs",
-    "runtime/wan/lanes.mjs", "runtime/wan/split.mjs",
+    "runtime/wan/lanes.mjs", "runtime/wan/gpu-model.mjs", "runtime/wan/split.mjs",
     "examples/gpu-windows.json", "examples/gpu-linux.json",
     "examples/gpu-windows-2gpu.json", "examples/gpu-linux-2gpu.json",
 }
@@ -169,7 +169,7 @@ def package(folder, root, files, platform):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("tag", nargs="?", help="Release tag, e.g. v0.1.0-alpha.3")
+    parser.add_argument("tag", nargs="?", help="Release tag, e.g. v0.1.0-alpha.4")
     parser.add_argument("--preview", action="store_true", help="Use the staged tree and a fresh cache directory")
     args = parser.parse_args()
     tag = args.tag

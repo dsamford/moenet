@@ -1,4 +1,5 @@
 import {createHash,randomBytes} from 'node:crypto';
+import {gpuGroups,targetByHash} from './gpu-model.mjs';
 import {contextCode} from './context.mjs';
 import {segmentVersion} from './native-profile.mjs';
 import {routed,segmentRowBytes} from './network.mjs';
@@ -47,10 +48,10 @@ function rate(mbps) {
 // MNG1 keeps the 112-byte envelope with a deployment fingerprint
 // instead of four device IDs and five codec hints. GPU sites use raw frames.
 // Addresses are local routing choices, independent of TLS identities.
-export function validateGroups(owners) {
-  const layout=owners?.length===2?[[0,1],[2,3]]:[[0,1],[2],[3]];
-  if(!Array.isArray(owners)||owners.length!==layout.length)
+export function validateGroups(owners,profile) {
+  if(!Array.isArray(owners)||![2,3].includes(owners.length))
     throw Error('Expected two or three GPU workers');
+  const layout=gpuGroups(owners.length-1,profile);
   for(const [i,parts] of layout.entries()) {
     const owner=owners[i];
     if(owner?.index!==i||owner.strictGpu!==true||owner.codec!==undefined||
@@ -69,7 +70,7 @@ export function validateGroups(owners) {
 }
 
 function groupedHello(manifest,owners,nonce) {
-  validateGroups(owners);
+  validateGroups(owners,targetByHash(manifest.modelSha256).id);
   const b=Buffer.alloc(helloBytes);
   b.write('MNG1');
   b[4]=segmentVersion;

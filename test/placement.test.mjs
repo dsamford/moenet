@@ -67,6 +67,56 @@ test('the coordinator must fit even when all layers run remotely',()=>{
   for(const mode of ['serial','pipeline']) assert.equal(layout(null,search(prepare(input),mode)),'b=4');
 });
 
+test('VRAM limits apply before reserves, overhead and coordinator memory on each GPU',()=>{
+  const input=problem({cards:[card('home',1,100,{reserveBytes:2}),card('remote',1,100,{reserveBytes:3})],
+    links:[link('home','remote',10)],bytes:6,overheadBytes:4});
+  assert.deepEqual(capacity(prepare(input)).map(c=>c.spareBytes),[88,93]);
+  input.cards[0].vramLimitBytes={assumed:12};
+  input.cards[1].vramLimitBytes=51;
+  const p=prepare(input),remote=[{cards:[1],start:0,end:4}];
+  assert.deepEqual(capacity(p).map(c=>c.spareBytes),[0,44]);
+  for(const mode of ['serial','pipeline']) assert.equal(layout(p,search(p,mode)),'remote=4');
+  const c=evaluate(p,remote).stages[0].cards[0];
+  assert.deepEqual([c.freeBytes,c.vramLimitBytes,c.budgetBytes,c.keptBytes,c.spareBytes],[100,51,51,7,0]);
+  for(const i of [0,1]) {
+    const tight=structuredClone(input);
+    tight.cards[i].vramLimitBytes=i===0?11:50;
+    const p=prepare(tight);
+    for(const mode of ['serial','pipeline']) assert.equal(search(p,mode),null);
+    assert.throws(()=>evaluate(p,remote),i===0?/coordinator and overhead/:/layers do not fit/);
+  }
+  input.cards[1].vramLimitBytes={measured:101};
+  assert.equal(capacity(prepare(input))[1].spareBytes,93);
+});
+
+test('the VRAM budget also limits shared expert copies and respects single-byte differences',()=>{
+  const p=prepare(problem({cards:[card('a',1,100,{vramLimitBytes:7}),card('b',1,100,{vramLimitBytes:4})],
+    layers:1,links:[link('a','b',.1)]}));
+  const shared=evaluate(p,[{cards:[0,1],start:0,end:1}]);
+  for(const c of shared.stages[0].cards) assert.deepEqual([c.copySlots,c.spareBytes],[0,0]);
+  const large=problem({layers:1,experts:1,expertsPerToken:1,stateBytes:0,formats:{q:{layerBytes:2e9}},
+    cards:[card('a',1,3e9,{vramLimitBytes:2e9-1})]});
+  assert.equal(search(prepare(large),'serial'),null);
+  large.cards[0].vramLimitBytes++;
+  assert.equal(search(prepare(large),'serial').stages[0].cards[0].spareBytes,0);
+});
+
+test('VRAM limits require positive safe integers and CLI overrides work on omitted fields',()=>{
+  for(const vramLimitBytes of [0,-1,1.5,Number.MAX_SAFE_INTEGER+1,NaN,null,'1',{assumed:0}])
+    assert.throws(()=>prepare(problem({cards:[card('a',1,100,{vramLimitBytes})]})),/vramLimitBytes/);
+  const file=fileURLToPath(new URL('../examples/placement-mxfp4.json',import.meta.url));
+  const run=(home,remote)=>spawnSync(process.execPath,[tool,file,'--json','--no-sharing','--set','model.cutEvery=7',
+    '--set','cards.rtx5090.vramLimitBytes='+home,'--set','cards.r9700-a.vramLimitBytes='+remote],{encoding:'utf8'});
+  const good=run(21e9,16e9);
+  assert.equal(good.status,0,good.stderr);
+  const {capacity:room,assumed}=JSON.parse(good.stdout);
+  assert.deepEqual(room.map(c=>c.budgetBytes),[21e9,16e9,room[2].freeBytes]);
+  assert.deepEqual(room.map(c=>c.layers),[7,7,14]);
+  assert.ok(assumed.some(a=>a.name==='r9700-a.vramLimitBytes'&&a.value===16e9));
+  assert.equal(run(21e9,1).status,1);
+  assert.equal(run(1,16e9).status,1);
+});
+
 test('exhausting the search budget does not prove infeasibility',()=>{
   const p=prepare(problem({cards:[card('a',1,22),card('b',1,22)],links:[link('a','b',10)]}));
   for(const mode of ['serial','pipeline']) {

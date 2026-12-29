@@ -15,20 +15,14 @@ import {mtp,openDecoder,validateRecovery} from '../runtime/wan/decoder.mjs';
 import {validateLayout} from '../runtime/wan/layout.mjs';
 import {profiles,routed,segmentRowBytes} from '../runtime/wan/network.mjs';
 import {limit,send} from '../runtime/wan/peer.mjs';
+import {gpuModel} from '../runtime/wan/gpu-model.mjs';
 import {pinned} from '../runtime/wan/suite.mjs';
 import {longInput,longIdentity,longCap,loadControl,saveControl,validateControl,stageFixture,firstPrefixDifference} from './native-long.mjs';
 import {launch,reader,startCluster,validateReply} from '../runtime/wan/transport.mjs';
 
 const wsl=['-d','Ubuntu-D','--exec'];
 const base='NemoChonk-Nano-95B-A7B-Preview';
-const files=[
-  [1395221152,'e0526bc760f9beb426a9e9c088b4553ed5cc7bc0a770269b9d54031078115493'],
-  [6458591168,'75b2c0a2ba5627f755cbe082a9ac171f3bdac9d594663ee13f06c82449c7b36f'],
-  [6871085728,'a87cd66fd9db95902d5c3ee5b92ca629f70c0cd120e2a95237dfee4bc5a97e7a'],
-  [6458591360,'9ae53712f36ee0a28c66c958d6637a459b959849ffeeaccf99824ca45bc2c112'],
-  [5653284992,'65ac883bbe12d2f3902f434f872831ea8fe2561c9edd1ade8d37b79e75ad01ad']
-];
-
+const files=gpuModel().files;
 export {files as chainFiles};
 const compactFiles=[
   [1435711616,'3b3ef79ed0363e346821d932d8650297d76748f5454fbd9aac945d93834a1a1c'],

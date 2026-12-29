@@ -9,13 +9,13 @@ import {join} from 'node:path';
 import {setTimeout as delay} from 'node:timers/promises';
 import {gpuHello,helloBytes,verifyGpuHello} from '../runtime/wan/chain-protocol.mjs';
 import {dialChain,listenChain} from '../runtime/wan/chain-tls.mjs';
+import {gpuModel} from '../runtime/wan/gpu-model.mjs';
 import {connectGpuSite,startGpuListener} from '../runtime/wan/gpu-site.mjs';
 import {labTls} from '../runtime/wan/lab-tls.mjs';
 import {checkPrefill} from '../runtime/wan/decoder.mjs';
 import {lanes,maxPipeline,pipelineDepth} from '../runtime/wan/lanes.mjs';
 import {profiles,routed,segmentRowBytes} from '../runtime/wan/network.mjs';
 import {limit,send} from '../runtime/wan/peer.mjs';
-import {pinned} from '../runtime/wan/suite.mjs';
 import {reader,startCluster} from '../runtime/wan/transport.mjs';
 import {siteConfig} from '../tools/gpu-plan.mjs';
 import {runSite} from '../tools/gpu-sites.mjs';
@@ -24,10 +24,11 @@ process.env.MOENET_GPU_TIMING='0'; // One test below turns the timing lines on.
 const host='127.0.0.1',timeoutMs=10000,rows=8;
 const sha=b=>createHash('sha256').update(b).digest('hex');
 
-async function deployment(t) {
+async function deployment(t,{profile='iq2',dual=false}={}) {
+  const model=gpuModel(profile);
   const dir=await mkdtemp(join(tmpdir(),'moenet-pipeline-'));
   t.after(()=>rm(dir,{recursive:true}));
-  const manifest={modelSha256:pinned,modelBytes:26760020512,version:4,chain:true,compact:true,segments:true,
+  const manifest={modelSha256:model.sha256,modelBytes:model.bytes,version:4,chain:true,compact:true,segments:true,
     spine:'spine.gguf',spineBytes:1,spineTensors:103,spineSha256:sha('x'),banks:[]};
   for(let i=0;i<4;i++) {
     const file='segment-'+i+'.gguf';
@@ -35,9 +36,10 @@ async function deployment(t) {
     manifest.banks.push({file,blocks:routed.slice(i*7,i*7+7),bytes:1,sha256:sha(String(i)),tensors:i===1?225:240});
   }
   async function plan(site) {
-    const config=JSON.parse(await readFile(new URL('../examples/gpu-'+site+'.json',import.meta.url),'utf8'));
+    const suffix=dual?'-2gpu':'';
+    const config=JSON.parse(await readFile(new URL('../examples/gpu-'+site+suffix+'.json',import.meta.url),'utf8'));
     config.network.linux.bind.host=config.network.linux.advertise.host=host;
-    return siteConfig({...config,dir,tls:dir});
+    return siteConfig({...config,profile,dir,tls:dir});
   }
   const windows=await plan('windows'),linux=await plan('linux');
   const tls=await labTls(1,true);
@@ -318,7 +320,7 @@ test('the remote site rejects a gap or a repeat in the pipelined sequence',async
     await read(helloBytes);
     for(const seq of order) {
       const b=frame(seq);
-      b.writeUInt32LE(routed[14],8);
+      b.writeUInt32LE(lab.linux.owners[1].blocks[0],8);
       socket.write(b,()=>{});
     }
     await assert.rejects(limit(listener.done,timeoutMs),/sequence/);
@@ -346,37 +348,43 @@ test('closing the coordinator cancels every frame in flight on both sites',async
   assert.ok(local.closed&&remote.closed);
 });
 
-test('a site with two GPUs overlaps them without reordering',async t=>{
-  const lab=await deployment(t);
-  const linuxDevices=['Vulkan0','Vulkan1'],visits=[];
-  const config=JSON.parse(await readFile(new URL('../examples/gpu-linux-2gpu.json',import.meta.url),'utf8'));
-  config.network.linux.bind.host=config.network.linux.advertise.host=host;
-  const linux=siteConfig({...config,linuxDevices,dir:lab.dir,tls:lab.dir});
-  Object.assign(linux.endpoint,lab.linux.endpoint);
-  const windows={...lab.windows,owners:linux.owners,workers:[linux.owners[0]]};
-  let running=0,overlap=0;
-  const listener=await startGpuListener(lab.manifest,linux,lab.dir,owner=>({
-    async ready(){},async close(){},
-    async compute(b) {
-      visits.push([owner.index,b.readUInt32LE(4)]);
-      overlap=Math.max(overlap,++running);
-      await delay(10);
-      running--;
-      b.writeFloatLE(b.readFloatLE(16)+7,16);
-      return b;
-    }
-  }));
-  t.after(()=>listener.close());
-  windows.endpoint.port=listener.port;
-  const route=await connectGpuSite(lab.manifest,windows,lab.dir,stage({}),undefined,4);
-  t.after(()=>route.close());
-  route.begin(profiles.loopback);
-  const inputs=[1,2,3,4].map(i=>frame(i));
-  const replies=await Promise.all(inputs.map(b=>route.compute(b)));
-  for(const [i,r] of replies.entries()) assert.ok(r.equals(served(inputs[i])));
-  assert.equal(overlap,2);
-  for(const w of [1,2]) assert.deepEqual(visits.filter(v=>v[0]===w).map(v=>v[1]),[1,2,3,4]);
-});
+for(const [profile,segments,offsets] of [
+  ['iq2',[[0,1],[2],[3]],[0,14,21]],
+  ['mxfp4',[[0],[1],[2,3]],[0,7,14]]
+]) {
+  test(profile+' overlaps two Linux GPUs without reordering at depth 4',async t=>{
+    const {manifest,dir,windows,linux}=await deployment(t,{profile,dual:true});
+    assert.deepEqual(windows.owners,linux.owners);
+    assert.deepEqual(windows.owners.map(o=>o.segments),segments);
+    const visits=[[],[],[]],both=Promise.withResolvers();
+    let waiting=0;
+    const open=({index,blocks})=>({
+      async ready(){},async close(){},
+      async compute(b) {
+        const seq=b.readUInt32LE(4);
+        visits[index].push([seq,b.readUInt32LE(8),b.readFloatLE(16)]);
+        // Require adjacent frames to be on different GPUs at the same time.
+        if((index===1&&seq===2)||(index===2&&seq===1)) {
+          if(++waiting===2) both.resolve();
+          await limit(both.promise,timeoutMs/2);
+        }
+        b.writeFloatLE(b.readFloatLE(16)+blocks.length,16);
+        return b;
+      }
+    });
+    const listener=await startGpuListener(manifest,linux,dir,open);
+    t.after(()=>listener.close());
+    windows.endpoint.port=listener.port;
+    const route=await connectGpuSite(manifest,windows,dir,open,undefined,4);
+    t.after(()=>route.close());
+    route.begin(profiles.loopback);
+    const order=[1,2,3,4],inputs=order.map(i=>frame(i)),expected=inputs.map(b=>served(b));
+    const replies=await Promise.all(inputs.map(b=>route.compute(b)));
+    for(const [i,r] of replies.entries()) assert.ok(r.equals(expected[i]));
+    for(const [i,offset] of offsets.entries())
+      assert.deepEqual(visits[i],order.map(seq=>[seq,routed[offset],seq+offset]));
+  });
+}
 
 // The decoder side of the local pipe, with a route that has its own timing.
 async function bridge(t,depth,compute) {

@@ -10,15 +10,15 @@ import {digest,validateLayout} from './layout.mjs';
 import {header,finishLedger} from './network.mjs';
 import {lanes,maxPipeline,pipelineDepth} from './lanes.mjs';
 import {limit,send} from './peer.mjs';
-import {pinned} from './suite.mjs';
+import {gpuModel} from './gpu-model.mjs';
 import {launch,reader,validateReply} from './transport.mjs';
 import {gpuTimingEnabled} from './gpu-env.mjs';
 
 async function localWorkers(manifest,site,dir,windows,open) {
-  validateGroups(site.owners);
+  validateGroups(site.owners,site.profile);
   const local=windows?site.owners.slice(0,1):site.owners.slice(1);
   if(!isDeepStrictEqual(local,site.workers)) throw Error('Wrong GPU workers for this site');
-  validateLayout(manifest,Number.MAX_SAFE_INTEGER,pinned);
+  validateLayout(manifest,Number.MAX_SAFE_INTEGER,gpuModel(site.profile).sha256);
   if(!manifest.chain||manifest.banks.some(b=>b.codec!==undefined))
     throw Error('Expected an undeployed V4 manifest');
   const paths=[];
@@ -37,6 +37,9 @@ async function localWorkers(manifest,site,dir,windows,open) {
   let closing;
   return {
     async start() {
+      // Shard verification and the peer handshake may take long enough for
+      // local VRAM availability to change. Check before loading any worker.
+      await site.beforeLaunch?.();
       for(const [i,owner] of local.entries()) {
         if(closing) throw Error('GPU site stopped');
         const worker=open(owner,paths[i][0],2,{secondModel:paths[i][1]});

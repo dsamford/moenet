@@ -47,7 +47,8 @@ export function override(input,path,value,kind='assumed') {
     } else at=Object.hasOwn(at,parts[0])?at[parts.shift()]:undefined;
     if(!at||typeof at!=='object') throw Error('Unknown input path: '+path);
   }
-  if(!parts.length||Array.isArray(at)||(!Object.hasOwn(at,parts[0])&&path!=='model.cutEvery')) throw Error('Unknown input path: '+path);
+  const optional=path==='model.cutEvery'||(parts[0]==='vramLimitBytes'&&Array.isArray(input.cards)&&input.cards.includes(at));
+  if(!parts.length||Array.isArray(at)||(!Object.hasOwn(at,parts[0])&&!optional)) throw Error('Unknown input path: '+path);
   at[parts[0]]={[kind]:value,note:'set on the command line'};
 }
 
@@ -128,7 +129,7 @@ function describe(p,plan,mode,test) {
     if(plan.stages.some(s=>s.cards.length>1)) {
       const other=search({...p,stages:p.stages.filter(t=>t.cards.length===1)},mode);
       out.push('  sharing layers: '+(other?'without it the best '+what+' is '+ms(cost(other)):'nothing fits without it')+
-        '. v0.1.0-alpha.3 cannot run shared layers yet');
+        '. Shared layers are available only in the offline planner');
     }
     if(!plan.complete) out.push('  The search stopped at its size limit. This is the best placement found, not a proven optimum.');
     if(!used.has(p.coordinator.card)) out.push('  '+home+' still runs the coordinator');
@@ -139,7 +140,7 @@ function describe(p,plan,mode,test) {
 export function noFit(p) {
   const room=capacity(p),total=room.reduce((n,c)=>n+c.layers,0),L=p.model.layers;
   const home=room[p.coordinator.card];
-  if(home.spareBytes<0) return 'Nothing fits: the coordinator and overhead need '+gib(-home.spareBytes)+' more than '+home.id+' has free.';
+  if(home.spareBytes<0) return 'Nothing fits: the coordinator and overhead need '+gib(-home.spareBytes)+' more than the VRAM budget on '+home.id+'.';
   return 'Nothing fits: '+L+' layers are needed. Alone, the cards can hold '+
     room.map(c=>c.id+' '+c.layers+(c.reason?' ('+c.reason+')':'')).join(', ')+
     (total>=L?'. Together that is enough, so a missing link or the allowed cuts rule it out.':'.');
@@ -193,8 +194,8 @@ async function main(argv) {
         {...x,plan:undefined,experts:balance(p,x,test),stages:x.stages.map(s=>({...s,experts:s.experts?.map(e=>[...e.owner])}))}]))})},null,2));
     const room=capacity(p);
     console.log('Cards');
-    console.log(table([['card','ms per layer','format','free','room for layers','layers alone'],...room.map((c,i)=>
-      [c.id,c.fastestMs?.toFixed(2)??'-',c.format??'none',gib(p.cards[i].freeBytes),gib(Math.max(0,c.spareBytes)),c.layers+(c.reason?' ('+c.reason+')':'')])]));
+    console.log(table([['card','ms per layer','format','free','budget','room for layers','layers alone'],...room.map(c=>
+      [c.id,c.fastestMs?.toFixed(2)??'-',c.format??'none',gib(c.freeBytes),gib(c.budgetBytes),gib(Math.max(0,c.spareBytes)),c.layers+(c.reason?' ('+c.reason+')':'')])]));
     console.log('Pools '+(p.acrossSystems?'(across systems allowed)':'(one system each)')+' within '+p.maxRttMs+' ms: '+pools(p).map(g=>g.map(i=>p.cards[i].id).join('+')).join(', '));
     if(counts) console.log('Expert counts: placed on '+counts.train.files+' files ('+(counts.train.tokens/1e6).toFixed(0)+'M tokens), judged on '+
       counts.test.files+' later files ('+(counts.test.tokens/1e6).toFixed(0)+'M tokens)');

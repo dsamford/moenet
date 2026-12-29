@@ -7,6 +7,7 @@ import { link, mkdir, open, readFile, readdir, statfs, writeFile } from 'node:fs
 import { dirname, join, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { parseArgs } from 'node:util';
+import {gpuModel} from './gpu-model.mjs';
 import { assign, routed } from './network.mjs';
 
 const sha = () => createHash('sha256');
@@ -14,7 +15,6 @@ const align = (n,a) => Math.ceil(n/a)*a;
 const hashPattern = /^[a-f0-9]{64}$/;
 const notice = 'MISTRAL-LICENSE.md';
 const order = xs => [...xs].sort((a,b)=>a-b).join(',');
-const pinned = '72a642e0b534291b6af359d08813d31d674d33cd0c5312ee035c0dc081b55839';
 
 // [elements, bytes] from ggml-common.h in llama.cpp b13735. Unknown layouts
 // must fail rather than accidentally carrying any adjacent tensor's bytes.
@@ -260,7 +260,8 @@ export async function split(model, destDir, owners, {reuseDir,chain=false,compac
       }
     }
     const modelSha256=inputHash.digest('hex');
-    if((reuse && reuse.modelSha256!==modelSha256) || (modelBytes===26760020512 && pinned!==modelSha256))
+    const expected=[gpuModel(),gpuModel('mxfp4')].find(m=>m.bytes===modelBytes);
+    if((reuse && reuse.modelSha256!==modelSha256) || (expected && expected.sha256!==modelSha256))
       throw Error('Source GGUF checksum mismatch');
     for(const g of groups) {
       g.sha256=g.hash.digest('hex');

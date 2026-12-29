@@ -8,14 +8,15 @@ import {existsSync} from 'node:fs';
 import {execFileSync} from 'node:child_process';
 import {once} from 'node:events';
 import {homedir,hostname,tmpdir} from 'node:os';
-import {join,resolve} from 'node:path';
+import {join,relative,resolve} from 'node:path';
 import {createAuthority,createWorkerRequest,verifyWorkerRequest,approveWorker,installWorker} from './gpu-setup.mjs';
-import {siteConfig,gpuPlan} from './gpu-plan.mjs';
+import {siteConfig,gpuPlan,localVramLimits} from './gpu-plan.mjs';
 import {runSite} from './gpu-sites.mjs';
 import {reader} from '../runtime/wan/transport.mjs';
-import {pipelineDepth} from '../runtime/wan/lanes.mjs';
+import {gpuPipeline} from '../runtime/wan/lanes.mjs';
 import {send,limit} from '../runtime/wan/peer.mjs';
 import {sendLayers,receiveLayers} from '../runtime/wan/gpu-transfer.mjs';
+import {gpuModel} from '../runtime/wan/gpu-model.mjs';
 import {installRoot} from '../runtime/wan/gpu-bin.mjs';
 
 const enroll='moenet-enroll/1',work='moenet-worker/1';
@@ -53,6 +54,33 @@ async function save(file,value) {
   const temp=file+'.'+fresh()+'.tmp';
   await writeFile(temp,JSON.stringify(value,null,2)+'\n',{mode:0o600,flag:'wx'});
   await rename(temp,file);
+}
+
+// Limits belong to the local operator, never to the remote enrollment.
+export function parseVramLimit(value) {
+  if(value==='auto') return {};
+  if(typeof value!=='string'||value.length>512) throw Error('Invalid --vram-limit');
+  const limits={};
+  for(const item of value.split(',')) {
+    const match=/^(Vulkan(?:0|[1-9]\d*))=(\d+)(?:\.(\d{1,9}))?(B|MB|MiB|GB|GiB)?$/.exec(item);
+    if(!match) throw Error('Expected --vram-limit Vulkan0=23GB,Vulkan1=24GiB or auto');
+    const [,id,whole,fraction='',unit='B']=match;
+    if(Object.hasOwn(limits,id)) throw Error('Repeated --vram-limit device '+id);
+    const factor={B:1n,MB:1000000n,MiB:1048576n,GB:1000000000n,GiB:1073741824n}[unit];
+    const bytes=BigInt(whole+fraction)*factor,scale=10n**BigInt(fraction.length);
+    if(bytes<=0n||bytes%scale||bytes/scale>BigInt(Number.MAX_SAFE_INTEGER))
+      throw Error('Expected a positive whole number of bytes for '+id);
+    limits[id]=Number(bytes/scale);
+  }
+  return limits;
+}
+
+async function operatorBudget(state,value,devices) {
+  const file=join(state,'vram.local.json');
+  const vramLimitBytes=value!==undefined?parseVramLimit(value):existsSync(file)?await json(file):{};
+  localVramLimits({...devices,vramLimitBytes});
+  if(value!==undefined) await save(file,vramLimitBytes);
+  return Object.keys(vramLimitBytes).length?{vramLimitBytes}:{};
 }
 
 async function put(socket,msg) {
@@ -95,19 +123,21 @@ export async function control(state,message) {
 }
 
 export async function startServer(opts,{sendFiles=sendLayers,run=runSite,log=console.log}={}) {
+  const {id:profile}=gpuModel(opts.profile);
   const state=resolve(opts.state??defaultState);
   await privateDir(state);
   const bind={host:opts.bind??'127.0.0.1',port:Number(opts.port??defaultPort)};
   if(!isIP(bind.host)||!Number.isInteger(bind.port)||bind.port<1||bind.port>65535) throw Error('Invalid bind IP or port');
   const windowsDevice=opts['windows-device']??'Vulkan0';
   if(!/^Vulkan(0|[1-9]\d*)$/.test(windowsDevice)) throw Error('Invalid coordinator GPU');
-  const dir=resolve(opts['model-dir']??join(home,'models','phase0','chain4'));
+  const dir=resolve(opts['model-dir']??join(home,'models','phase0',profile==='iq2'?'chain4':'chain4-mxfp4'));
   const head=resolve(opts.head??join(home,'models','mtp-NemoChonk-Nano-95B-A7B-Preview-MXFP4.gguf'));
   const tls=join(state,'authority');
   const store=join(state,'workers');
   const ctl=join(state,'control.json');
   if(existsSync(ctl)&&await control(state,{command:'list'}).catch(()=>null))
     throw Error('This server state is already in use');
+  const budget=await operatorBudget(state,opts['vram-limit'],{site:'windows',windowsDevice});
   if(!existsSync(tls)) await createAuthority(tls);
   const keys=await credentials(tls,'coordinator');
   const pin=sha(new X509Certificate(keys.cert).raw);
@@ -121,10 +151,10 @@ export async function startServer(opts,{sendFiles=sendLayers,run=runSite,log=con
     if(file!==id+'.json') throw Error('Wrong registration record');
     if(!m.revoked) members.set(id,m);
   }
-  const config=r=>({site:'windows',dir,head,tls,windowsDevice,linuxDevices:r.linuxDevices,
+  const config=r=>({site:'windows',...budget,profile,dir,head,tls,windowsDevice,linuxDevices:r.linuxDevices,
     network:{server:{bind,advertise:r.linux.advertise}}});
   function status() {
-    return {bind,pin,dir,pending:Array.from(pending.values(),p=>({...describe(p.request),ip:p.ip,expires:p.expires})),
+    return {bind,pin,dir,profile,...budget,pending:Array.from(pending.values(),p=>({...describe(p.request),ip:p.ip,expires:p.expires})),
       workers:Array.from(members,([id,m])=>({...describe(m.request),status:live.get(id)?.status??'offline',
         allowInference:live.get(id)?.allowInference??false,progress:live.get(id)?.progress,last:last.get(id)}))};
   }
@@ -166,12 +196,12 @@ export async function startServer(opts,{sendFiles=sendLayers,run=runSite,log=con
     const current=live.get(id);
     if(!current?.allowInference||current.status!=='ready'||running)
       throw Error('Need an idle worker started with --allow-inference and an idle coordinator');
-    gpuPlan(tokens);
-    if(pipeline!==undefined) pipelineDepth(Number(pipeline));
+    gpuPlan(tokens,m.request.linuxDevices.length,profile);
+    const depth=gpuPipeline(pipeline);
     if(!out||existsSync(out)) throw Error('Specify a new report path with --out');
     running=id;
     current.status='starting';
-    current.start({tokens,out,reference,...(pipeline===undefined?{}:{pipeline}),...(warmup?{'warm-up':true}:{})});
+    current.start({tokens,out,reference,pipeline:depth,...(warmup?{'warm-up':true}:{})});
     return 'Starting '+id+' with '+tokens+' input tokens';
   }
 
@@ -204,9 +234,15 @@ export async function startServer(opts,{sendFiles=sendLayers,run=runSite,log=con
     const peer=socket.getPeerX509Certificate();
     if(!peer?.checkHost(clientName,{subject:'never',wildcards:false})) throw Error('Wrong worker role');
     const proof=sha(peer.raw);
-    const {id,allowInference,syncOnly}=await get(read);
+    // Older peers omit the profile. That only authorizes the original IQ2 model.
+    const {id,allowInference,syncOnly,profile:requested='iq2'}=await get(read);
     const member=members.get(id);
     if(!member||member.fingerprint!==proof||live.has(id)) throw Error('Unregistered or already connected worker');
+    if(requested!==profile) {
+      last.set(id,'Profile mismatch. Worker must specify --profile '+profile);
+      await put(socket,{accepted:false,profile});
+      return;
+    }
     const {promise,resolve:start}=Promise.withResolvers();
     const current={socket,status:'syncing',allowInference:allowInference===true&&!syncOnly,start};
     live.set(id,current);
@@ -217,9 +253,10 @@ export async function startServer(opts,{sendFiles=sendLayers,run=runSite,log=con
       siteConfig(cfg);
       const file=join(store,id+'.local.json');
       await save(file,cfg);
-      await put(socket,{accepted:true,windowsDevice});
+      await put(socket,{accepted:true,windowsDevice,profile});
       log('Sending assigned layers to '+id);
-      const result=await sendFiles(socket,read,dir,undefined,p=>{current.progress=p;});
+      const result=await sendFiles(socket,read,dir,undefined,p=>{current.progress=p;},
+        {profile,linuxCount:cfg.linuxDevices.length});
       delete current.progress;
       await put(socket,{ready:true});
       last.set(id,'Synchronized. Sent '+result.transferredBytes+' bytes');
@@ -313,6 +350,8 @@ async function dial(target,pin,keys) {
 }
 
 export async function joinServer(opts,{receiveFiles=receiveLayers,run=runSite,log=console.log}={}) {
+  const {id:profile}=gpuModel(opts.profile);
+  const modelDir=opts['model-dir']===undefined?undefined:resolve(opts['model-dir']);
   const state=resolve(opts.state??defaultState);
   await privateDir(state);
   const tls=join(state,'worker-tls'),enrollment=join(state,'enrollment.json');
@@ -327,19 +366,28 @@ export async function joinServer(opts,{receiveFiles=receiveLayers,run=runSite,lo
     if((opts.join&&saved.host!==opts.join)||(opts.pin&&saved.pin!==opts.pin.toLowerCase())||
         (opts.port&&saved.port!==Number(opts.port))||
         (opts.hostname&&saved.request.hostname!==opts.hostname)||
-        (opts['model-dir']&&resolve(opts['model-dir'])!==saved.dir)||
+        (profile==='iq2'&&modelDir&&modelDir!==saved.dir)||
         (opts['linux-devices']&&saved.request.linuxDevices.join(',')!==opts['linux-devices']))
       throw Error('Enrollment settings changed. Use a fresh --state directory to register again');
   } else {
     if(!opts.join||!/^[0-9a-f]{64}$/i.test(opts.pin??'')) throw Error('First join requires --join HOST --pin SHA256');
+    if(opts['vram-limit']!==undefined) localVramLimits({site:'linux',linuxDevices:(opts['linux-devices']??'Vulkan0').split(','),
+      vramLimitBytes:parseVramLimit(opts['vram-limit'])});
     const advertise={host:opts.join,port:Number(opts.port??defaultPort)};
     const linux={bind:{host:'0.0.0.0',port:advertise.port},advertise};
     const request=await createWorkerRequest(tls,{hostname:opts.hostname??hostname(),
       linux,linuxDevices:(opts['linux-devices']??'Vulkan0').split(',')});
-    saved={...advertise,pin:opts.pin.toLowerCase(),request,dir:resolve(opts['model-dir']??join(state,'chain4'))};
+    // Keep the original IQ2 directory and credentials when changing profiles.
+    saved={...advertise,pin:opts.pin.toLowerCase(),request,
+      dir:profile==='iq2'&&modelDir?modelDir:join(state,'chain4')};
+    if(profile==='mxfp4'&&modelDir) saved.mxfp4Dir=modelDir;
     await save(enrollment,saved);
   }
-  const {request,host,port,pin,dir}=saved;
+  const {request,host,port,pin}=saved;
+  const budget=await operatorBudget(state,opts['vram-limit'],{site:'linux',linuxDevices:request.linuxDevices});
+  const dir=profile==='iq2'?saved.dir:modelDir??saved.mxfp4Dir??saved.dir+'-mxfp4';
+  if(profile==='mxfp4'&&!relative(saved.dir,dir))
+    throw Error('MXFP4 requires a separate --model-dir from IQ2');
   const id=workerId(request),target={host,port};
   if(!existsSync(file)) {
     const {socket,read}=await dial(target,pin);
@@ -348,7 +396,7 @@ export async function joinServer(opts,{receiveFiles=receiveLayers,run=runSite,lo
       await put(socket,request);
       const {response,denied,windowsDevice,bind}=await get(read,ttl+15000);
       if(denied) throw Error('Registration denied or expired');
-      const cfg={site:'linux',tls,dir,windowsDevice,linuxDevices:request.linuxDevices,
+      const cfg={site:'linux',profile,tls,dir,windowsDevice,linuxDevices:request.linuxDevices,
         network:{server:{bind,advertise:target}}};
       siteConfig(cfg);
       await save(enrollment,saved);
@@ -360,10 +408,22 @@ export async function joinServer(opts,{receiveFiles=receiveLayers,run=runSite,lo
   const {socket,read}=await dial(target,pin,await credentials(tls,'linux'));
   try {
     const allowInference=Boolean(opts['allow-inference']);
-    await put(socket,{id,allowInference,syncOnly:Boolean(opts['sync-only'])});
+    await put(socket,{id,allowInference,syncOnly:Boolean(opts['sync-only']),profile});
     const accepted=await get(read);
-    if(!accepted.accepted||accepted.windowsDevice!==(await json(file)).windowsDevice)
+    if((accepted.profile??'iq2')!==profile)
+      throw Error('Profile mismatch. Start both server and worker with the same --profile');
+    const cfg=await json(file);
+    if(!accepted.accepted||accepted.windowsDevice!==cfg.windowsDevice)
       throw Error('Unexpected coordinator or GPU assignment');
+    // Reapply only the worker's own policy when refreshing the generated site file.
+    if(cfg.profile!==profile||cfg.dir!==dir||
+       JSON.stringify(cfg.vramLimitBytes)!==JSON.stringify(budget.vramLimitBytes)) {
+      const {vramLimitBytes:previous,...base}=cfg;
+      const active={...base,...budget,profile,dir};
+      siteConfig(active);
+      await save(file,active);
+    }
+    const linuxCount=request.linuxDevices.length;
     log('Approved worker '+id+'. Checking the local model files.');
     let last='';
     const result=await receiveFiles(socket,read,dir,undefined,({file,received,total})=>{
@@ -371,14 +431,14 @@ export async function joinServer(opts,{receiveFiles=receiveLayers,run=runSite,lo
       const step=file+' '+Math.floor(pct/5);
       if(step!==last) log(file+' '+pct+'%');
       last=step;
-    });
+    },{profile,linuxCount});
     if(!(await get(read,600000)).ready) throw Error('Missing layer confirmation');
     log('Synchronized '+id+'. Received '+result.transferredBytes+' bytes. Reused '+result.reusedBytes+'.');
     if(opts['sync-only']) return result;
     log(allowInference?'Ready for one inference trial':'Connected with GPU execution disabled');
     const task=await get(read,24*60*60*1000);
     if(!allowInference) throw Error('Inference requires local --allow-inference');
-    gpuPlan(task.tokens);
+    gpuPlan(task.tokens,linuxCount,profile);
     await run({config:file,execute:true,tokens:task.tokens},{socket,read});
   } finally {socket.destroy();}
 }

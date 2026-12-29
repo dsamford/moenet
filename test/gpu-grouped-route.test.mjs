@@ -10,14 +10,15 @@ import {connectGpuSite,startGpuListener} from '../runtime/wan/gpu-site.mjs';
 import {labTls} from '../runtime/wan/lab-tls.mjs';
 import {profiles,routed,segmentRowBytes} from '../runtime/wan/network.mjs';
 import {limit} from '../runtime/wan/peer.mjs';
-import {pinned} from '../runtime/wan/suite.mjs';
+import {gpuModel} from '../runtime/wan/gpu-model.mjs';
 import {reader,startCluster} from '../runtime/wan/transport.mjs';
 import {siteConfig} from '../tools/gpu-plan.mjs';
 
 const host='127.0.0.1',context=1048576,timeoutMs=10000;
 const sha=b=>createHash('sha256').update(b).digest('hex');
 
-async function deployment(t,count) {
+async function deployment(t,count,profile='iq2') {
+  const model=gpuModel(profile);
   const root=await mkdtemp(join(tmpdir(),'moenet-grouped-'));
   const dirs={windows:join(root,'windows'),linux:join(root,'linux')},files=[];
   t.after(async()=>{
@@ -31,11 +32,11 @@ async function deployment(t,count) {
     await writeFile(path,data);
     files.push(path);
   }
-  const manifest={modelSha256:pinned,modelBytes:26760020512,version:4,chain:true,compact:true,segments:true,
+  const manifest={modelSha256:model.sha256,modelBytes:model.bytes,version:4,chain:true,compact:true,segments:true,
     spine:'spine.gguf',spineBytes:1,spineTensors:103,spineSha256:sha('x'),banks:[]};
   for(let i=0;i<4;i++) {
     const file='segment-'+i+'.gguf';
-    await save(i<2?dirs.windows:dirs.linux,file,String(i));
+    await save(i<(profile==='mxfp4'&&count===3?1:2)?dirs.windows:dirs.linux,file,String(i));
     manifest.banks.push({file,blocks:routed.slice(i*7,i*7+7),bytes:1,sha256:sha(String(i)),tensors:i===1?225:240});
   }
   for(const dir of Object.values(dirs)) await save(dir,'manifest.json',JSON.stringify(manifest));
@@ -46,7 +47,7 @@ async function deployment(t,count) {
     config.network.linux.bind.host=host;
     config.network.linux.advertise.host='localhost';
     if(count===3) config.network.windows={bind:{host,port:0}};
-    return siteConfig({...config,dir:dirs[site],tls:dirs[site]});
+    return siteConfig({...config,profile,dir:dirs[site],tls:dirs[site]});
   }
   const windows=await plan('windows'),linux=await plan('linux');
   assert.deepEqual(windows.owners,linux.owners);
@@ -85,9 +86,9 @@ async function advertise(t,port) {
   return {port:server.address().port,get connections(){return connections;}};
 }
 
-for(const count of [2,3]) {
-  test('28 blocks over one duplex mTLS connection with 1 Windows GPU and '+(count-1)+' Linux GPU(s)',async t=>{
-    const {dirs,manifest,windows,linux}=await deployment(t,count);
+for(const [count,profile] of [[2,'iq2'],[3,'iq2'],[3,'mxfp4']]) {
+  test(profile+' 28 blocks over one duplex mTLS connection with 1 Windows GPU and '+(count-1)+' Linux GPU(s)',async t=>{
+    const {dirs,manifest,windows,linux}=await deployment(t,count,profile);
     const groups=windows.owners;
     // Exercise the coordinator's default telemetry and its opt-out on real frames.
     const prior=process.env.MOENET_GPU_TIMING;
@@ -103,7 +104,7 @@ for(const count of [2,3]) {
       if(tag==='MOENET_GPU_EXCHANGE') exchanges.push(JSON.parse(data));
       else error(tag,data,...rest);
     });
-    assert.deepEqual(groups.map(g=>g.segments),count===2?[[0,1],[2,3]]:[[0,1],[2],[3]]);
+    assert.deepEqual(groups.map(g=>g.segments),count===2?[[0,1],[2,3]]:profile==='mxfp4'?[[0],[1],[2,3]]:[[0,1],[2],[3]]);
     const opened=[],closed=[],visits=[];
     const open=site=>(owner,path,threads,{secondModel}={})=>{
       const {index,blocks,device,strictGpu,context}=owner;
@@ -164,7 +165,7 @@ for(const count of [2,3]) {
       route=null;
       await limit(listener.done,timeoutMs);
       assert.equal(proxy.connections,1);
-      const path=i=>join(i<2?dirs.windows:dirs.linux,manifest.banks[i].file);
+      const path=i=>join(groups[0].segments.includes(i)?dirs.windows:dirs.linux,manifest.banks[i].file);
       assert.deepEqual(opened.sort((a,b)=>a.index-b.index),groups.map(({index,segments,device,blocks})=>({
         index,site:index?'linux':'windows',path:path(segments[0]),secondModel:segments.length===2?path(segments[1]):undefined,
         threads:2,device,blocks,strictGpu:true,context})));

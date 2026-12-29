@@ -7,12 +7,10 @@ import {constants as fs} from 'node:fs';
 import {link,lstat,mkdir,open,statfs,unlink} from 'node:fs/promises';
 import {join,parse,relative,resolve,sep} from 'node:path';
 import {isDeepStrictEqual} from 'node:util';
-import {chainFiles} from '../../tools/native-parity.mjs';
+import {gpuGroups,gpuModel} from './gpu-model.mjs';
 import {validateLayout} from './layout.mjs';
 import {limit,send} from './peer.mjs';
-import {pinned} from './suite.mjs';
 
-const names=['segment-2.gguf','segment-3.gguf'];
 const manifestName='manifest.json',licenseName='MISTRAL-LICENSE.md';
 const licenseHash='6fe2ba6703c7530629e338d7e6cbb5e31a3bce8140872798fd75f21f2f70d38b';
 const chunkBytes=1024*1024,maxMetadata=256*1024,idleMs=600000;
@@ -20,28 +18,30 @@ const hash=()=>createHash('sha256');
 const digest=b=>hash().update(b).digest();
 const ack=Buffer.from('MGA1');
 
-export function checkLayout(manifest,license) {
-  assert.equal(validateLayout(manifest,Number.MAX_SAFE_INTEGER,pinned),28);
+export function checkLayout(manifest,license,profile) {
+  const model=gpuModel(profile);
+  assert.equal(validateLayout(manifest,Number.MAX_SAFE_INTEGER,model.sha256),28);
   assert.equal(manifest.version,4);
   assert.deepEqual([[manifest.spineBytes,manifest.spineSha256],
-    ...manifest.banks.map(b=>[b.bytes,b.sha256])],chainFiles,'Unexpected V4 shard identities');
+    ...manifest.banks.map(b=>[b.bytes,b.sha256])],model.files,'Unexpected V4 shard identities');
   if(manifest.banks.some(b=>b.codec!==undefined)||manifest.devices!==undefined)
     throw Error('Use a pristine direct V4 split manifest');
   if(license!==undefined&&digest(license).toString('hex')!==licenseHash)
     throw Error('Unexpected Mistral license checksum');
 }
 
-function decodeManifest(raw,license,verify) {
+function decodeManifest(raw,license,verify,{profile,linuxCount=1}={}) {
   if(!raw||!license) throw Error('Missing mandatory V4 manifest or Mistral license');
   const m=JSON.parse(new TextDecoder('utf-8',{fatal:true}).decode(raw));
-  verify(m,license);
+  verify(m,license,profile);
+  const parts=gpuGroups(linuxCount,profile).slice(1).flat();
   if(m.version!==4||m.license!==licenseName||
-     names.some((name,i)=>{
-       const bank=m.banks?.[i+2];
-       return bank?.file!==name||!Number.isSafeInteger(bank.bytes)||bank.bytes<1||
-         bank.bytes>8*2**30||!/^[a-f0-9]{64}$/.test(bank.sha256);
+     parts.some(i=>{
+       const bank=m.banks?.[i];
+       return bank?.file!=='segment-'+i+'.gguf'||!Number.isSafeInteger(bank.bytes)||bank.bytes<1||
+         bank.bytes>gpuModel(profile).files[i+1][0]||!/^[a-f0-9]{64}$/.test(bank.sha256);
      })) throw Error('Invalid layer transfer manifest');
-  return m;
+  return {manifest:m,banks:parts.map(i=>m.banks[i])};
 }
 
 // Use private, operator-controlled directories. Reject symlinks/junctions in
@@ -230,9 +230,9 @@ async function receiveBank(io,root,bank,progress) {
 // The next prefix request acknowledges the preceding verified shard. The
 // final ack follows publication of the manifest, so inference may start on
 // the very next byte of this stream. Transfer counts exclude framing.
-async function transfer(io,root,manifest,bankFn,onProgress) {
+async function transfer(io,root,manifest,banks,bankFn,onProgress) {
   let transferredBytes=0,reusedBytes=0;
-  for(const bank of manifest.banks.slice(2,4)) {
+  for(const bank of banks) {
     const reused=await bankFn(io,root,bank,reporter(bank,onProgress));
     reusedBytes+=reused;
     transferredBytes+=bank.bytes-reused;
@@ -240,30 +240,30 @@ async function transfer(io,root,manifest,bankFn,onProgress) {
   return {manifest,transferredBytes,reusedBytes};
 }
 
-export async function sendLayers(socket,read,dir,verify=checkLayout,onProgress) {
+export async function sendLayers(socket,read,dir,verify=checkLayout,onProgress,options) {
   const io=channel(socket,read);
   const root=await directory(dir,false);
   const raw=await small(join(root,manifestName));
   const license=await small(join(root,licenseName));
-  const manifest=decodeManifest(raw,license,verify);
+  const {manifest,banks}=decodeManifest(raw,license,verify,options);
   const header=Buffer.alloc(12);
   header.write('MGL1');
   header.writeUInt32LE(raw.length,4);
   header.writeUInt32LE(license.length,8);
   await io.write(Buffer.concat([header,raw,license]));
-  const result=await transfer(io,root,manifest,sendBank,onProgress);
+  const result=await transfer(io,root,manifest,banks,sendBank,onProgress);
   if(!(await io.read(ack.length)).equals(ack)) throw Error('Missing layer transfer acknowledgement');
   return result;
 }
 
-export async function receiveLayers(socket,read,dir,verify=checkLayout,onProgress) {
+export async function receiveLayers(socket,read,dir,verify=checkLayout,onProgress,options) {
   const io=channel(socket,read);
   const header=await io.read(12);
   const n=header.readUInt32LE(4),k=header.readUInt32LE(8);
   if(header.toString('latin1',0,4)!=='MGL1'||!n||!k||n>maxMetadata||k>maxMetadata)
     throw Error('Invalid layer transfer header');
   const raw=await io.read(n),license=await io.read(k);
-  const manifest=decodeManifest(raw,license,verify);
+  const {manifest,banks}=decodeManifest(raw,license,verify,options);
   const root=await directory(dir,true);
   const manifestPath=join(root,manifestName),licensePath=join(root,licenseName);
   const previous=await small(manifestPath);
@@ -272,7 +272,7 @@ export async function receiveLayers(socket,read,dir,verify=checkLayout,onProgres
   const notice=await small(licensePath);
   if(notice&&!notice.equals(license)) throw Error('Existing Mistral license differs from coordinator');
   if(!notice) await publishSmall(licensePath,license);
-  const result=await transfer(io,root,manifest,receiveBank,onProgress);
+  const result=await transfer(io,root,manifest,banks,receiveBank,onProgress);
   if(!previous) await publishSmall(manifestPath,raw);
   await io.write(ack);
   return result;

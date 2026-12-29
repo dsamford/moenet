@@ -78,7 +78,7 @@ export function readInput(input) {
   if(typeof acrossSystems!=='boolean') throw Error('Expected true or false for pool.acrossSystems');
   if(!Array.isArray(input.cards)||!input.cards.length) throw Error('Expected at least one card');
   const cards=input.cards.map((c,i)=>{
-    keys(c,['id','name','site','system','freeBytes','reserveBytes','formats'],'card');
+    keys(c,['id','name','site','system','freeBytes','vramLimitBytes','reserveBytes','formats'],'card');
     if(typeof c.id!=='string'||!/^[\w.-]+$/.test(c.id)) throw Error('Invalid card id at '+i);
     if(c.system!==undefined&&(typeof c.system!=='string'||!c.system)) throw Error('Expected a name for '+c.id+'.system');
     keys(c.formats,Object.keys(c.formats??{}),c.id+'.formats');
@@ -89,7 +89,12 @@ export function readInput(input) {
       if(model.formats[name]) formats.push({name,layerMs});
     }
     formats.sort((a,b)=>a.layerMs-b.layerMs);
-    return {id:c.id,name:c.name??c.id,site:c.site??c.id,system:c.system??null,formats,freeBytes:num(c.freeBytes,c.id+'.freeBytes'),
+    const freeBytes=num(c.freeBytes,c.id+'.freeBytes');
+    const vramLimitBytes=c.vramLimitBytes===undefined?undefined:num(c.vramLimitBytes,c.id+'.vramLimitBytes',{open:true});
+    if(vramLimitBytes!==undefined&&!Number.isSafeInteger(vramLimitBytes))
+      throw Error('Expected a positive safe integer at '+c.id+'.vramLimitBytes');
+    const budgetBytes=Math.min(freeBytes,vramLimitBytes??freeBytes);
+    return {id:c.id,name:c.name??c.id,site:c.site??c.id,system:c.system??null,formats,freeBytes,vramLimitBytes,budgetBytes,
       reserveBytes:num(c.reserveBytes??0,c.id+'.reserveBytes')};
   });
   const index=new Map(cards.map((c,i)=>[c.id,i]));
@@ -148,7 +153,8 @@ function cliques(p) {
   return out;
 }
 
-const available=(p,i)=>p.cards[i].freeBytes-p.cards[i].reserveBytes-p.model.overheadBytes-(i===p.coordinator.card?p.coordinator.bytes:0);
+const kept=(p,i)=>p.cards[i].reserveBytes+p.model.overheadBytes+(i===p.coordinator.card?p.coordinator.bytes:0);
+const available=(p,i)=>p.cards[i].budgetBytes-kept(p,i);
 
 function sums(list) { const out=[0]; for(const n of list) out.push(out.at(-1)+n); return out; }
 
@@ -180,7 +186,7 @@ function stageTable(p,cards,lead) {
   const slotsFor=(formats,s,e)=>formats.map((f,k)=>{
     const z=sizes[f.name],expert=z.expert[e]-z.expert[s];
     const rest=k===at?z.layer[e]-z.layer[s]-expert+state[e]-state[s]:0;
-    return Math.max(-1,Math.min(model.experts,Math.floor((available(p,cards[k])-rest)/(expert/model.experts)+1e-9)));
+    return Math.max(-1,Math.min(model.experts,Math.floor((available(p,cards[k])-rest)*model.experts/expert)));
   });
   const option=(s,e)=>{
     let best={ms:Infinity};
@@ -376,10 +382,10 @@ function memory(p,t,s,{formats,slots}) {
     const rest=lead?sum(f.layerBytes)-sum(f.expertBytes):0;
     const expert=experts?experts.reduce((n,x,l)=>n+x.owner.reduce((c,o)=>c+Number(o===k),0)*f.expertBytes[s.start+l]/model.experts,0):sum(f.expertBytes);
     const c=p.cards[i],stateBytes=lead?sum(model.stateBytes):0;
-    const kept=c.reserveBytes+model.overheadBytes+(i===p.coordinator.card?p.coordinator.bytes:0);
+    const spareBytes=available(p,i)-stateBytes-rest-expert;
     return {id:c.id,index:i,lead,format:formats[k].name,layerMs:formats[k].layerMs,offsetMs:t.offsets[k],
-      weightBytes:rest+expert,stateBytes,keptBytes:kept,freeBytes:c.freeBytes,spareBytes:c.freeBytes-kept-stateBytes-rest-expert,
-      copySlots:shared?Math.max(0,Math.floor((c.freeBytes-kept-stateBytes-rest-expert)/(sum(f.expertBytes)/model.experts))):0};
+      weightBytes:rest+expert,stateBytes,keptBytes:kept(p,i),freeBytes:c.freeBytes,vramLimitBytes:c.vramLimitBytes,budgetBytes:c.budgetBytes,spareBytes,
+      copySlots:shared?Math.max(0,Math.floor(spareBytes*model.experts/sum(f.expertBytes))):0};
   });
   return {cards,experts};
 }
@@ -392,6 +398,7 @@ export function capacity(p) {
     const reason=!c.formats.length?'no format that this model offers':
       spare<=0?'no memory left after runtime overhead'+(i===p.coordinator.card?' and coordinator':''):
       !alone?'less than one cut of layers fits':undefined;
-    return {id:c.id,layers:alone?.most??0,fastestMs:c.formats[0]?.layerMs,format:c.formats[0]?.name,spareBytes:spare,reason};
+    return {id:c.id,layers:alone?.most??0,fastestMs:c.formats[0]?.layerMs,format:c.formats[0]?.name,
+      freeBytes:c.freeBytes,vramLimitBytes:c.vramLimitBytes,budgetBytes:c.budgetBytes,spareBytes:spare,reason};
   });
 }

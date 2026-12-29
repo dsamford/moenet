@@ -1,8 +1,19 @@
 import test from 'node:test';
+import {gpuPipeline} from '../runtime/wan/lanes.mjs';
+
+test('GPU trials pipeline five prompt batches by default and honor serial and bounded overrides',()=>{
+  assert.equal(gpuPipeline(),5);
+  for(const n of [1,2,5,8]) {
+    assert.equal(gpuPipeline(n),n);
+    assert.equal(gpuPipeline(String(n)),n);
+  }
+  for(const invalid of [null,'',0,1.5,'9','false',true]) assert.throws(()=>gpuPipeline(invalid),/depth/);
+});
 import assert from 'node:assert/strict';
 import {readFile} from 'node:fs/promises';
 import {createHash} from 'node:crypto';
 import {gpuPlan,siteConfig} from '../tools/gpu-plan.mjs';
+import {gpuModel} from '../runtime/wan/gpu-model.mjs';
 import {describeSite,checkInventory,checkLayout,evidence,referenceFor} from '../tools/gpu-sites.mjs';
 import {stageFixture} from '../tools/native-long.mjs';
 import {chainHello,verifyHello,gpuHello,verifyGpuHello} from '../runtime/wan/chain-protocol.mjs';
@@ -115,6 +126,43 @@ test('offline site descriptions show effective settings without exposing credent
     assert.equal(JSON.stringify(summary).includes(config.tls),false);
     assert.equal(summary.context,32768);
   }
+});
+
+test('MXFP4 uses its own pinned split and requires a same-model CPU reference',async()=>{
+  const model=gpuModel('mxfp4');
+  const m=structuredClone(layout);
+  delete m.devices;
+  Object.assign(m,{modelBytes:model.bytes,modelSha256:model.sha256,
+    spineBytes:model.files[0][0],spineSha256:model.files[0][1]});
+  for(const [i,b] of m.banks.entries()){
+    delete b.codec;
+    delete b.chain;
+    [b.bytes,b.sha256]=model.files[i+1];
+  }
+  checkLayout(m,undefined,'mxfp4');
+  const mxOwners=siteConfig({...dual,profile:'mxfp4'},16384).owners;
+  verifyGpuHello(gpuHello(m,mxOwners),m,mxOwners);
+  assert.throws(()=>gpuHello(m,siteConfig(dual,16384).owners));
+  assert.throws(()=>gpuHello(layout,mxOwners));
+  assert.throws(()=>checkLayout(m));
+  assert.throws(()=>checkLayout({...m,modelBytes:26760020512},undefined,'mxfp4'));
+  m.banks[2].sha256=m.banks[3].sha256;
+  assert.throws(()=>checkLayout(m,undefined,'mxfp4'));
+  const fixture=await stageFixture(16384);
+  const cpu=await data('native-stage-16384');
+  assert.throws(()=>referenceFor(cpu,fixture,'mxfp4'),/incompatible/);
+  const plan=gpuPlan(16384,2,'mxfp4');
+  assert.equal(plan.modelSha256,model.sha256);
+  assert.deepEqual(plan.wan,gpuPlan(16384,2).wan);
+  assert.equal(plan.sites.windows.weightFileBytes,2380282368+12786216512+3530462432);
+  assert.equal(plan.sites.linux.weightFileBytes,12720437568+12786216704*2);
+  assert.deepEqual(describeSite({...dual,profile:'mxfp4'},16384).roles.map(w=>w.segments),[[0],[1],[2,3]]);
+  assert.deepEqual(describeSite({...single,profile:'mxfp4'},16384).roles.map(w=>w.segments),[[0,1],[2,3]]);
+  assert.throws(()=>gpuPlan(16384,2,'unknown'));
+  const inventory={kind:'moenet-vulkan-info-v1',devices:[{type:'GPU',name:plan.sites.windows.gpu,
+    id:single.windowsDevice,totalBytes:32*2**30,freeBytes:24*2**30}]};
+  assert.equal(checkInventory(inventory,{...single,linuxDevices:dual.linuxDevices},plan).length,1);
+  assert.throws(()=>checkInventory(inventory,single,gpuPlan(16384,1,'mxfp4')),/Insufficient/);
 });
 
 for(const config of [single,dual]) test('offline audit separates parity from coverage with '+config.linuxDevices.length+' Linux GPUs',async()=>{
