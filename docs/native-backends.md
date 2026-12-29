@@ -115,6 +115,9 @@ scales, ties, norms and stale states, and eight mistakes in the wiring of a bloc
 wiring mistakes change a block by less than 1e-2, and for those only the proof tells them from flipped codes. Errors of
 kinds that nobody planted may still slip through. Five more, for whole segments, are listed below.
 
+One such gap is known and closed: with 16 or 24 experts, a tie between two groups of 32 experts never occurred, and a CUDA
+router with that error passed. The small model has 96 experts since then.
+
 **Second correction, 2026-12-29: the median limit of 1e-2 for whole segments was wrong as well.** Correct code failed
 it: 1.4e-2 on blocks 20 to 28 and 3.4e-2 on blocks 12 to 19 (SYCL), with every block and step passing. How far a last-bit
 difference grows depends on the blocks and their number, so no fixed figure fits. The rule since then:
