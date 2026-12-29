@@ -78,57 +78,80 @@ with an error, because one tensor or buffer needs more in one piece.
 
 ## Results on the B50, 2026-12-29
 
-All checks of the self-test pass on both paths, with the library built for all targets. 128 rows unless noted, positions from
-0. Recorded rows are real residual rows, recorded with a 2-bit version of the model.
+All checks of the self-test pass on both paths, with the library built for all targets and the kernels described here. 128 rows
+unless noted, positions from 0. Recorded rows are real residual rows, recorded with a 2-bit version of the model.
 
 | Weights | Blocks | Rows | Checks failed |
 |---|---|---|---|
-| calibrated | 3-11 | generated | 0 of 660 |
-| calibrated | 12-19 | recorded | 0 of 622 |
-| calibrated | 20-28 | recorded | 0 of 660 |
-| calibrated | 29-37 | output of 20-28 | 0 of 660 |
-| calibrated | 22 | recorded, 2,304 rows, past the point where keys are selected | 0 of 110 |
-| public | 20-28 | recorded | 0 of 660 |
+| generated, full size | 4 blocks | generated, attention also at position 32,767 | 0 of 286 |
+| generated, `--small` | 4 blocks | generated | 0 of 292 |
+| calibrated | 3-11 | generated | 0 of 672 |
+| calibrated | 12-19 | recorded | 0 of 634 |
+| calibrated | 20-28 | recorded | 0 of 672 |
+| calibrated | 29-37 | output of 20-28 | 0 of 672 |
+| calibrated | 22 | recorded, 2,304 rows, past the point where keys are selected | 0 of 114 |
+| public | 20-28 | recorded | 0 of 672 |
 
 - Input codes and cached values are bit-identical to the CPU reference. Every single product and step is within 1e-5.
 - Many whole blocks, mixers and feed-forward parts are above the original limit of 1e-3 (up to 5.4e-3 for a whole block).
   They pass through the self-test's proof by steps, see [`native-backends.md`](native-backends.md).
-- The tightest check is the cosine of blocks 12 to 19: 9.4e-3 against a limit of 1e-2.
 - Repeated runs, one row at a time, and rollback by 1 to 7 rows are bit-identical. The two paths gave bit-identical outputs over
-  4,528 rows of blocks 20 to 28.
-- After these runs the router kernels were made faster. The new library gave bit-identical outputs in the speed test below
-  on blocks 20 to 28, and passed the self-test on calibrated blocks 3-4 and 20-22 and public blocks 20-22.
+  30,960 rows of blocks 20 to 28.
 - Against llama.cpp's CPU output (public files, blocks 20 to 37, 512 rows) the median difference is 2.8e-2. For the Vulkan worker
   it is 2.9e-2 to 3.1e-2.
 
-The self-test itself was tested against this backend: 16 errors were planted one at a time in copies of these kernels (13 in
+The self-test itself was tested against this backend: 21 errors were planted one at a time in copies of these kernels (18 in
 the baseline, 3 in the matrix path), such as a scale from the wrong block, reversed ties, a missing bias or a missing
-snapshot. The final version found all 16. Opening the matrix path already refuses the 3 matrix errors, so that check was switched off for them.
+snapshot. It found all 21, 20 of them with `--small`. The last one, in the selection past position 256, is out of the small model's
+reach, so **a result counts only without `--small`**. Opening the matrix path already refuses the 3 matrix errors, so that
+check was switched off for them.
 
 ### Speed
 
-Blocks 20 to 28 (7 routed layers, 12.8 GB), public files, recorded rows, positions 2,048 to 4,527, 40 batches per figure. The
-same program fed all three workers through the same pipe. Median ms per batch divided by 7:
+Blocks 20 to 28 (7 routed layers, 2 of them with attention, 12.8 GB), public files. Recorded rows, repeated every 4,096, were
+decoded from position 0 to 30,959, with 30 timed batches per figure. The same program fed all three workers through the same
+pipe, which adds to every figure, most of all at few rows. Median ms per batch divided by 7:
 
-| Rows | Vulkan | baseline | matrix | Vulkan, 40 ms idle before each batch | baseline, idle | matrix, idle |
-|---|---|---|---|---|---|---|
-| 1 | 2.81 | 1.99 | 1.83 | 4.64 | 2.05 | 1.94 |
-| 2 | 3.78 | 2.27 | 2.02 | 4.26 | 2.37 | 2.11 |
-| 4 | 5.48 | 3.03 | 2.52 | 10.10 | 3.08 | 2.67 |
-| 8 | 9.48 | 4.70 | 3.33 | 9.56 | 4.50 | 3.58 |
-| 16 | 15.81 | 8.04 | 5.68 | 15.62 | 7.46 | 5.84 |
+| Positions | Rows | Vulkan | baseline | matrix | matrix before the attention change |
+|---|---|---|---|---|---|
+| 0 to 1,055 | 1 | 3.02 | 1.65 | 1.38 | 1.47 |
+| 0 to 1,055 | 4 | 5.58 | 2.58 | 2.08 | 2.08 |
+| 0 to 1,055 | 5 | 6.84 | 3.39 | 2.52 | 2.40 |
+| 0 to 1,055 | 6 | 7.94 | 3.73 | 2.56 | 2.74 |
+| 0 to 1,055 | 16 | 16.36 | 6.67 | 4.66 | 4.61 |
+| 8,192 to 9,151 | 1 | 2.93 | 1.98 | 1.76 | 1.86 |
+| 8,192 to 9,151 | 4 | 5.95 | 3.02 | 2.28 | 2.52 |
+| 8,192 to 9,151 | 5 | 6.97 | 3.55 | 2.49 | 3.29 |
+| 8,192 to 9,151 | 6 | 8.04 | 3.89 | 2.82 | 3.37 |
+| 8,192 to 9,151 | 16 | 16.36 | 6.88 | 4.80 | 5.91 |
+| 16,384 to 17,343 | 1 | 3.14 | 2.06 | 1.84 | 1.88 |
+| 16,384 to 17,343 | 4 | 6.16 | 3.07 | 2.45 | 2.71 |
+| 16,384 to 17,343 | 5 | 7.39 | 3.64 | 2.64 | 3.18 |
+| 16,384 to 17,343 | 6 | 8.35 | 3.84 | 2.96 | 3.71 |
+| 16,384 to 17,343 | 16 | 16.68 | 7.08 | 4.93 | 6.07 |
+| 30,000 to 30,959 | 1 | 3.17 | 1.96 | 1.96 | 1.97 |
+| 30,000 to 30,959 | 4 | 7.02 | 2.89 | 2.47 | 2.82 |
+| 30,000 to 30,959 | 5 | 8.07 | 3.64 | 2.66 | 3.35 |
+| 30,000 to 30,959 | 6 | 9.05 | 3.83 | 3.01 | 3.46 |
+| 30,000 to 30,959 | 16 | 17.39 | 7.12 | 4.96 | 6.74 |
+
+**Positions above 30,959 were not measured.** The first attention kernels read each cached key again for every head and row, so a
+16-row batch slowed from 32 to 47 ms by position 30,000. The kernels now read each key, value and score once for a group of heads
+or rows. Outputs over all 30,960 rows are bit-identical to those before the change, and so are the outputs of the two paths.
+
+With 40 ms of idle time before each batch, measured before that change at positions 3,288 to 4,527, the matrix path took 3 to 8%
+longer than back to back.
 
 Vulkan is the worker of v0.1.0-alpha.10 with Mesa. It accepts only the card named in its site check, so a private copy with
-that one name changed was measured. The Vulkan figures after a gap vary widely for 1 to 4 rows. The machine was also running
-other CPU work. The median batch of nine blocks took at most 57 ms with SYCL, so no single decoding submission comes near 100 ms on this
+that one name changed was measured. The machine was also running other CPU work, which varied between the runs. The median batch of nine blocks took at most 50 ms with SYCL, so no single decoding submission comes near 100 ms on this
 card. Submissions during loading, and slower cards, were not measured.
 
-Time per step at 8 rows, matrix path, in ms per routed layer. Measured with `profile=1`, which adds about 10%:
+Time per step at 8 rows from position 4,096, in ms per routed layer, with the kernels described here. Measured with `profile=1`, which adds time:
 
-| Expert products | Mixer inputs | Attention | Recurrent update | Shared expert | Router | Latent | Streams | Mixer outputs | Attention index |
-|---|---|---|---|---|---|---|---|---|---|
-| 1.15 | 0.51 | 0.49 | 0.23 | 0.22 | 0.16 | 0.16 | 0.14 | 0.12 | 0.11 |
+| Path | Expert products | Mixer inputs | Recurrent update | Shared expert | Router | Attention | Latent | Streams | Mixer outputs | Attention index |
+|---|---|---|---|---|---|---|---|---|---|---|
+| matrix | 1.15 | 0.52 | 0.26 | 0.22 | 0.17 | 0.16 | 0.16 | 0.15 | 0.12 | 0.09 |
+| baseline | 1.30 | 0.75 | 0.27 | 0.50 | 0.18 | 0.18 | 0.30 | 0.14 | 0.20 | 0.13 |
 
-Attention, recurrent update, router and attention index were measured after the router change, the others before it. The expert
-products take 1.27 ms on the baseline, almost the same. That points to memory bandwidth as their limit, but it was not proven.
-Apart from the router nothing has been tuned.
+The expert products gain little from the matrix path. That points to memory bandwidth as their limit, but it was not proven.
+Only the router and the attention kernels have been tuned.
