@@ -160,6 +160,8 @@ function openWorker(owner,model,threads,options) {
   child.stderr.on('data',b=>{diag=(diag+b).slice(-1024);if(trace)traceLog=(traceLog+b).slice(-512*1024);});
   child.stdin.on('error',e=>{diag+=' '+e.message;});
   const read=reader(child.stdout,segment);
+  const canWake=env.MOENET_GPU_WAKE==='1';
+  let busy=false,last=0;
   return {
     pid:child.pid,
     get cacheBytes() {return metadata?.cacheBytes;},
@@ -178,10 +180,23 @@ function openWorker(owner,model,threads,options) {
           throw Error('Invalid worker readiness frame');
       } catch(cause) {throw workerFailure(owner,cause,diag);}
     },
+    // Load this GPU for at most ms while it waits. The next frame ends it.
+    wake(ms) {
+      if(!canWake||busy||!last||!child.stdin.writable) return false;
+      const b=Buffer.from('WAK1            ');
+      b.writeUInt32LE(last,4);
+      b.writeUInt32LE(blocks[0],8);
+      b.writeUInt32LE(ms,12);
+      child.stdin.write(b);
+      return true;
+    },
     async compute(frame,n) {
+      busy=true;
       try {
         const reply=await limited(write(child.stdin,frame).then(()=>read(n)),strictGpu?600000:longCheck?300000:60000);
         validateReply(frame.subarray(0,16),reply,n);
+        last=frame.readUInt32LE(4);
+        busy=false;
         return reply;
       } catch(cause) {throw workerFailure(owner,cause,diag);}
     },

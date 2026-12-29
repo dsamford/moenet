@@ -1,3 +1,5 @@
+import {gpuWakeEnabled} from './gpu-wake.mjs';
+
 // The coordinator and first segment share the Windows RTX 5090.
 export function gpuTimingEnabled(source=process.env) {
   return source.MOENET_GPU_TIMING!=='0';
@@ -17,6 +19,7 @@ export function nativeEnvironment(strictDevice,source=process.env,platform=proce
   Object.assign(env,{OMP_WAIT_POLICY:'PASSIVE',KMP_BLOCKTIME:'0'});
   if(strictDevice!==undefined) env.MOENET_STRICT_GPU=strictDevice;
   if(strictDevice!==undefined&&source.MOENET_GPU_SHADERS==='1') env.MOENET_GPU_SHADERS='1';
+  if(strictDevice!==undefined&&gpuWakeEnabled(source,platform)) env.MOENET_GPU_WAKE='1';
   if(preferVram) {
     env.GGML_VK_ENABLE_MEMORY_PRIORITY='1';
     env.GGML_VK_DISABLE_HOST_VISIBLE_VIDMEM='1';

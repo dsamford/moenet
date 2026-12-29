@@ -159,6 +159,8 @@ Upgrade both hosts to alpha.8. Reuse the two-card enrollment and its MXFP4 cache
 
 For shader diagnostics on Linux, prefix the worker command with `MOENET_GPU_SHADERS=1`. Use a fresh log path for each connection. The [shader guide](https://github.com/dsamford/moenet/blob/v0.1.0-alpha.8/docs/late-shaders.md) describes the pipeline records. The packaged Windows Vulkan library does not emit shader events. Normal GPU timings remain available on both platforms.
 
+Radeon cards clock down between generation rounds, which makes small batches slower. `MOENET_GPU_WAKE=1` on the Linux worker is an experimental option against that. It gives each card a short separate load just before its next batch, at most 60 ms per card and round. It uses 64 MiB more VRAM per card and more power, and stays off during the prompt. The Windows site needs no change. See [GPU wake](https://github.com/dsamford/moenet/blob/main/docs/gpu-wake.md) for measurements and limits. Set `MOENET_GPU_FRAMES=1` to log the time each frame spends in every step on the Linux site.
+
 Run the following commands from Windows. Wait for `ready` before the first request. Check `list` after each submission and wait for `resident` with an incremented `requests` counter before issuing the next command.
 
 ~~~powershell

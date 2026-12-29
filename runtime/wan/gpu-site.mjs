@@ -14,6 +14,7 @@ import {limit,send} from './peer.mjs';
 import {gpuModel} from './gpu-model.mjs';
 import {launch,reader,validateReply} from './transport.mjs';
 import {gpuTimingEnabled} from './gpu-env.mjs';
+import {gpuWake} from './gpu-wake.mjs';
 
 async function localWorkers(manifest,site,dir,windows,open) {
   validateGroups(site.owners,site.profile);
@@ -76,7 +77,7 @@ async function localWorkers(manifest,site,dir,windows,open) {
     // while the first computes the next one. Order is the same on each.
     pipeline(flow) {
       const queues=workers.map(()=>flow.lane());
-      return (frame,onStart)=>{
+      return (frame,onStart,stamp)=>{
         let result=Promise.resolve(frame);
         for(const [i,worker] of workers.entries()) {
           const input=result;
@@ -85,12 +86,16 @@ async function localWorkers(manifest,site,dir,windows,open) {
             if(i===0) onStart?.();
             // Each IPC span can begin inside a shared GGUF file.
             request.writeUInt32LE(local[i].blocks[0],8);
-            return worker.compute(request,request.length);
+            stamp?.();
+            const reply=await worker.compute(request,request.length);
+            stamp?.();
+            return reply;
           });
         }
         return result;
       };
     },
+    get workers() {return workers;},
     close() {
       return closing??=Promise.allSettled(workers.map(async w=>w.close()));
     }
@@ -129,8 +134,9 @@ export async function startGpuListener(manifest,site,dir,open=launch,channel) {
   const {endpoint,owners}=site;
   const timeout=endpoint.timeoutMs;
   const listener=channel?null:await listenChain(endpoint);
-  let socket,reload=false;
+  let socket,wake,reload=false;
   async function close() {
+    wake?.close();
     if(!reload) socket?.destroy();
     await Promise.all([listener?.close(),pool.close()]);
   }
@@ -147,6 +153,10 @@ export async function startGpuListener(manifest,site,dir,open=launch,channel) {
       // maxPipeline, which leaves any excess to TCP flow control.
       const flow=lanes(),compute=pool.pipeline(flow),reply=flow.lane();
       const pending=[];
+      wake=gpuWake(pool.workers,{promptTokens:owners[0].promptTokens});
+      // One line per frame, in milliseconds: header and full frame received, start
+      // and end of each local worker's compute, reply handed to the socket.
+      const trace=process.env.MOENET_GPU_FRAMES==='1';
       const next=job=>limit(flow.guard(job),timeout);
       let seq=0,checked=0;
       for(;;) {
@@ -167,16 +177,28 @@ export async function startGpuListener(manifest,site,dir,open=launch,channel) {
         }
         const info=inspect(raw,++seq,owners[1]);
         if(checked&&seq===checked+1&&info.position!==0) throw Error('GPU request must restart at zero');
+        const sequence=seq,times=trace?[performance.now()]:undefined;
+        const stamp=trace?()=>times.push(performance.now()):undefined;
+        wake.header(info);
         const frame=Buffer.concat([raw,await next(read(info.upBytes-16))]);
-        const result=compute(frame);
+        stamp?.();
+        const result=compute(frame,undefined,stamp);
         pending.push(reply(async()=>{
           const response=await limit(result,timeout);
           response.writeUInt32LE(owners[0].blocks[0],8);
           await limit(send(socket,response),timeout);
+          wake.replied();
+          if(trace) {
+            stamp();
+            console.error('MOENET_GPU_FRAME',sequence,info.position,info.rows,...times.map(t=>t.toFixed(3)));
+          }
         }));
         if(pending.length===maxPipeline) await next(pending.shift());
       }
-    } finally {await close();}
+    } finally {
+      if(wake?.stats.rounds&&gpuTimingEnabled()) console.error('MOENET_GPU_WAKE_ROUNDS',JSON.stringify(wake.stats));
+      await close();
+    }
   }
   const done=session();
   done.catch(()=>{});
