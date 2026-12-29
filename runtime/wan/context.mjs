@@ -5,6 +5,17 @@ export function contextSize(value=defaultContext) {
     throw Error('Context must be a power of two from 4096 to 1048576');
   return value;
 }
+// Prompt rows per GPU batch. Attention scores take rows * context * 16 heads *
+// 4 bytes, so allow no more than the default needs with the full window.
+export const defaultRows=8,maxRows=16;
+export function largestRows(context) {
+  return maxRows*contextSize(context)<=defaultRows*maxContext?maxRows:defaultRows;
+}
+export function batchRows(rows=defaultRows,context=defaultContext) {
+  if(rows!==defaultRows&&rows!==maxRows) throw Error('Choose 8 or 16 prompt rows per batch');
+  if(rows>largestRows(context)) throw Error('A context of '+context+' allows 8 prompt rows per batch');
+  return rows;
+}
 export function contextCode(value) {
   return Math.log2(contextSize(value)/defaultContext);
 }

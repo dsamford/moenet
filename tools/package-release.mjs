@@ -6,7 +6,7 @@ import {mkdir,writeFile} from 'node:fs/promises';
 import {join} from 'node:path';
 const git=(...args)=>execFileSync('git',args,{encoding:'utf8',windowsHide:true}).trim();
 const tag=process.argv[2];
-if(!/^v\d+\.\d+\.\d+(?:-[a-z]+\.\d+)?$/.test(tag)) throw Error('Pass a release tag such as v0.1.0-alpha.8');
+if(!/^v\d+\.\d+\.\d+(?:-[a-z]+\.\d+)?$/.test(tag)) throw Error('Pass a release tag such as v0.1.0-alpha.9');
 const ref='refs/tags/'+tag;
 const oid=git('rev-parse','--verify',ref+'^{commit}');
 if(git('rev-parse','HEAD')!==oid) throw Error('Check out the tag to package');

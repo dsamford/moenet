@@ -55,9 +55,9 @@ npm run gpu:place -- examples/placement-mxfp4.json --no-sharing --set model.cutE
 
 The search compares predictions, and a wrong input gives a wrong placement. Measure `layerMs` and `coordinator.fixedMs` separately on each card before relying on a split.
 
-## Registered GPU trials in alpha.8
+## Registered GPU trials in alpha.9
 
-With alpha.8 at both sites and a standard cache, a registered MXFP4 trial with two Linux GPUs automatically places 7–14 routed layers on Windows and divides the rest between the Linux cards. All 132 candidate splits use files already present after a normal two-card sync. At 16,384 prompt tokens and equal assumed speeds, a typical split is 9/9/10. Windows is first. Less available VRAM can shift the cut to 8/10/10 or 7/10/11. IQ2 keeps 14 layers on Windows and balances the other 14 on Linux. A single Linux card uses 14/14 for either profile.
+With alpha.9 at both sites and a standard cache, a registered MXFP4 trial with two Linux GPUs automatically places 7–14 routed layers on Windows and divides the rest between the Linux cards. All 132 candidate splits use files already present after a normal two-card sync. At 16,384 prompt tokens and equal assumed speeds, a typical split is 9/9/10. Windows is first. Less available VRAM can shift the cut to 8/10/10 or 7/10/11. IQ2 keeps 14 layers on Windows and balances the other 14 on Linux. A single Linux card uses 14/14 for either profile.
 
 Alpha.5 routing fixes the Windows count at seven for dual-GPU MXFP4 and can still choose 7/10/11. Earlier workers and manual configurations without `layerCounts` retain 7/7/14. For a manual trial using upgraded binaries, set the same `layerCounts` on both sites to request a particular split.
 

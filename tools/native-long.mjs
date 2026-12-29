@@ -46,11 +46,20 @@ function detailedHandover(check) {
       'open bays, maintenance notes and required action. Do not skip or combine any stations. Recovery words in order:');
 }
 
-export async function stageFixture(promptTokens,cap=stageCap) {
+// Longer writing exercise for sustained GPU timing. Keep all 48 dispatches
+// and exchange exactly 87 routine log tokens for instructions in Nano's vocabulary.
+const briefing='Write 100 to 120 words per station. For every station, start with a labeled field list, '+
+  'then give two complete paragraphs for the incoming shift. In the first, explain the inspection and maintenance. '+
+  'In the second, give a radio readback confirming the station, inspection time, passenger count, open bays and action. '+
+  'Use the supplied facts only. Spell out numbers in the readback. Keep the list values in digits.';
+
+export async function stageFixture(promptTokens,cap=stageCap,extended=false) {
   const context=stageContext(promptTokens,cap);
   const {check:base}=await longInput();
-  const check=cap>stageCap?detailedHandover(base):base;
-  const extra=promptTokens-(cap>stageCap?2220:longTokens);
+  if(extended&&cap<=stageCap) throw Error('Extended handover needs more than 16 output tokens');
+  const standard=cap>stageCap?detailedHandover(base):base;
+  const check=extended?standard.replace('Recovery words in order:',briefing+' Recovery words in order:'):standard;
+  const extra=promptTokens-(cap>stageCap?2220:longTokens)-(extended?87:0);
   const logs=Array.from({length:Math.floor(extra/22)},(_,j)=>
     ' Routine log '+String(j+1).padStart(6,'0')+
     '. The depot supervisor checked the doors, seats and mirrors. All buses passed inspection'+
@@ -58,7 +67,7 @@ export async function stageFixture(promptTokens,cap=stageCap) {
   const mid=Math.ceil(logs.length/2);
   const text=check.replace(' Dispatch 22,',logs.slice(0,mid).join('')+' Dispatch 22,')
                   .replace(' Dispatch 45,',logs.slice(mid).join('')+' Dispatch 45,');
-  return {promptTokens,context,cap,inputs:publicPrompts({check:text})};
+  return {promptTokens,context,cap,...(extended&&{extended:true}),inputs:publicPrompts({check:text})};
 }
 
 export function validatePrefixes(row,n) {

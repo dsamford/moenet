@@ -50,6 +50,22 @@ test -x "$root/build/bin/moenet-segment"
 
 Repeat the build script after updating Moenet. It manages the patched CMake target list during the build. Omitting `--vulkan` builds the existing CPU worker under `$HOME/.cache/moenet-phase0` instead. The [Linux launcher](../runtime/wan/transport.mjs) uses these distinct locations. A service with a different home directory must build under its own account.
 
+## Preparing a Linux worker for binary packaging
+
+The 16-row runtime requires a new segment binary. After the Vulkan build, stage the two executables in the packaging checkout. Run these commands from its repository root on Linux or WSL.
+
+~~~bash
+root="$HOME/.cache/moenet-phase0-vulkan/build/bin"
+out=.cache/linux-bundle-rows16
+mkdir -p "$out"
+for f in moenet-segment moenet-vulkan-info; do
+    strip --strip-unneeded -o "$out/$f" "$root/$f"
+    sha256sum "$out/$f"
+done
+~~~
+
+The release packager checks both files against the reviewed digests in [package-binaries.py](../tools/package-binaries.py). A different toolchain can produce different bytes. Rebuild the Windows decoder, worker and `llama.dll` together with `runtime/wan/build.ps1`. Verify the staged tree with `python tools/package-binaries.py --preview` on Windows before tagging a release.
+
 ## Before a remote session
 
 1. Identify the Radeon in the [inventory helper](../runtime/wan/vulkan-info.cpp) output. The helper loads no model. Its JSON lists GGML device IDs, descriptions, device types, optional PCI addresses and memory estimates in bytes. Exit code 2 means GGML enumerated no discrete Vulkan GPU. Confirm a hardware device whose name contains `R9700` and whose type is `GPU`. A driver without memory budget support may report all device memory as free. Confirm actual headroom separately.

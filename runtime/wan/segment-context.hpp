@@ -13,7 +13,6 @@ constexpr int max_prompt_bytes = 16 << 20;
 
 // The prefix counts positions including the long prefill tile. Reserve space
 // for all verification shapes and rollback, independent of the requested cap.
-constexpr int warm_tile=8;
 constexpr int warm_threshold=2048;
 constexpr int warm_reserve=16;
 constexpr int warm_commits[]={1,4,3,2,1};
@@ -37,9 +36,9 @@ inline int warm_prefix(int capacity) {
 
 // The coordinator starts every prompt at zero. Only a negotiated startup
 // sequence may leave a gap, after the initial tile and never mid-request.
-constexpr bool warm_seed(int prefix,uint32_t last,uint32_t seq,int previous_end,int previous_rows,int pos,int rows) {
-    return prefix>warm_threshold && last==1 && seq==2 && previous_end==warm_tile &&
-           previous_rows==warm_tile && rows==warm_tile && pos==prefix-warm_tile;
+constexpr bool warm_seed(int prefix,uint32_t last,uint32_t seq,int previous_end,int previous_rows,int pos,int rows,int tile) {
+    return prefix>warm_threshold && last==1 && seq==2 && previous_end==tile &&
+           previous_rows==tile && rows==tile && pos==prefix-tile;
 }
 
 // V4 stores seven routed blocks per file. Dense blocks belong to the

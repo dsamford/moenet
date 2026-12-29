@@ -15,11 +15,13 @@ extern "C" __declspec(dllexport) size_t moenet_cache_bytes(const llama_context *
 // together. Apply just the metadata in bounded chunks over cleared buffers.
 // No synthetic history is evaluated, sampled or used by a real request.
 // An ordinary model decode immediately follows at the requested position.
-extern "C" __declspec(dllexport) bool moenet_seed_prefix(llama_context *ctx,int count) {
+// A distinct export prevents mixing the eight-row-only alpha.8 bridge
+// with a decoder or worker that negotiates a larger tile.
+extern "C" __declspec(dllexport) bool moenet_seed_prefix_rows(llama_context *ctx,int count,int tile) {
     auto *mem=llama_get_memory(ctx);
     const auto *vocab=llama_model_get_vocab(llama_get_model(ctx));
     if(!mem || !vocab || count<=0 || count>=int(llama_n_ctx(ctx)) ||
-       mem->seq_pos_max(0)!=moenet_native::warm_tile-1) return false;
+       tile!=int(llama_n_ubatch(ctx)) || mem->seq_pos_max(0)!=tile-1) return false;
     llama_synchronize(ctx);
     mem->clear(true);
     if(mem->seq_pos_max(0)!=-1) return false;

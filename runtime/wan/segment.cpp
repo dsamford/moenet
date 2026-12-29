@@ -25,7 +25,7 @@ extern "C" __declspec(dllimport) size_t moenet_cache_bytes(const llama_context *
 #include <vector>
 
 extern "C" __declspec(dllimport) void moenet_segments(int);
-extern "C" __declspec(dllimport) bool moenet_seed_prefix(llama_context *,int);
+extern "C" __declspec(dllimport) bool moenet_seed_prefix_rows(llama_context *,int,int);
 extern "C" __declspec(dllimport) void moenet_slice(int,int);
 extern "C" __declspec(dllimport) void moenet_batch(int pos,int rows,float *input,float *output);
 extern "C" __declspec(dllimport) bool moenet_captured();
@@ -117,7 +117,7 @@ void serve(const std::vector<Span> &spans,bool cpu,bool strict) {
     const int first=spans.front().part.first();
     const int routed_count=spans.back().part.end-spans.front().part.begin;
     const int capacity=int(llama_n_ctx(spans.front().ctx.get()));
-    const int limit=strict?moenet_native::gpu_rows:batch_limit;
+    const int limit=strict?moenet_native::gpu_rows():batch_limit;
     const int prefix=strict?moenet_native::warm_prefix(capacity):0;
     std::vector<float> input(limit*row_width),output(limit*row_width);
     uint64_t bytes=0;
@@ -126,12 +126,14 @@ void serve(const std::vector<Span> &spans,bool cpu,bool strict) {
         require(allocated && allocated<=std::numeric_limits<uint64_t>::max()-bytes,"invalid segment cache size");
         bytes+=allocated;
     }
+    // A build that ignores the row limit reports zero here and is refused.
+    const uint32_t larger=strict && limit!=8?uint32_t(limit)<<8:0;
 #ifndef _WIN32
     moenet_native::GpuWake wake;
     if(strict && moenet_native::GpuWake::requested()) wake.open(std::getenv("MOENET_STRICT_GPU"));
 #endif
     const uint32_t ready[]={strict?0x33474452u:0x32594452u,uint32_t(routed_count),uint32_t(capacity),
-                            uint32_t(cpu),uint32_t(bytes),uint32_t(bytes>>32)}; // RDG3 or RDY2
+                            uint32_t(cpu)|larger,uint32_t(bytes),uint32_t(bytes>>32)}; // RDG3 or RDY2
     send_all(ready,sizeof(ready));
     require(!std::fflush(stdout),"ready failed");
 
@@ -157,7 +159,7 @@ void serve(const std::vector<Span> &spans,bool cpu,bool strict) {
                 moenet_native::decode_window(h[0],h[3],capacity,pos,rows),
                 "invalid segment header, sequence, position or batch size");
         require(rows<=limit,"strict GPU tile exceeded");
-        const bool seed=moenet_native::warm_seed(prefix,last,h[1],previous_end,previous_rows,pos,rows);
+        const bool seed=moenet_native::warm_seed(prefix,last,h[1],previous_end,previous_rows,pos,rows,limit);
         const int rollback=previous_end-pos;
         require(pos==0 || seed || (previous_rows>0 && rollback>=0 && rollback<=rollback_limit && rollback<previous_rows),
                 "segment position skips or exceeds retained history");
@@ -167,7 +169,7 @@ void serve(const std::vector<Span> &spans,bool cpu,bool strict) {
         for(size_t i=0;i<count;i++) require(std::isfinite(input[i]),"nonfinite segment input");
         for(const auto &span:spans) {
             std::fill_n(output.data(),count,std::numeric_limits<float>::quiet_NaN());
-            if(seed) require(moenet_seed_prefix(span.ctx.get(),pos),"segment warm prefix failed");
+            if(seed) require(moenet_seed_prefix_rows(span.ctx.get(),pos,limit),"segment warm prefix failed");
             span.decode(pos,rows,seed?pos:previous_end,input.data(),output.data());
             for(size_t i=0;i<count;i++) require(std::isfinite(output[i]),"invalid segment output");
             input.swap(output);
@@ -250,7 +252,7 @@ int main(int argc,char **argv) {
         auto cp=llama_context_default_params();
         if(cpu && std::getenv("MOENET_TRACE_OPS")) cp.cb_eval=trace_op;
         cp.n_ctx=capacity;
-        cp.n_batch=cp.n_ubatch=strict?moenet_native::gpu_rows:batch_limit;
+        cp.n_batch=cp.n_ubatch=strict?moenet_native::gpu_rows():batch_limit;
         cp.n_threads=cp.n_threads_batch=threads;
         cp.n_rs_seq=rollback_limit;
         cp.offload_kqv=cp.op_offload=!cpu;

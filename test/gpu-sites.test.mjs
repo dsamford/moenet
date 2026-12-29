@@ -1,18 +1,26 @@
 import test from 'node:test';
+import {execFileSync} from 'node:child_process';
+import {fileURLToPath} from 'node:url';
+import {checkPrefill} from '../runtime/wan/decoder.mjs';
 import {gpuPipeline} from '../runtime/wan/lanes.mjs';
+import {maxContext} from '../runtime/wan/network.mjs';
 
 test('GPU trials pipeline five prompt batches by default and honor serial and bounded overrides',()=>{
   assert.equal(gpuPipeline(),5);
-  for(const n of [1,2,5,8]) {
+  for(const n of [1,2,5,8,16]) {
     assert.equal(gpuPipeline(n),n);
     assert.equal(gpuPipeline(String(n)),n);
   }
-  for(const invalid of [null,'',0,1.5,'9','false',true]) assert.throws(()=>gpuPipeline(invalid),/depth/);
+  for(const invalid of [null,'',0,1.5,'17','false',true]) assert.throws(()=>gpuPipeline(invalid),/depth/);
+  // The peer's limit wins, whether the depth is explicit or automatic.
+  assert.equal(gpuPipeline('auto'),16);
+  for(const n of ['auto',16,'12']) assert.equal(gpuPipeline(n,8),8);
+  assert.equal(gpuPipeline(undefined,8),5);
 });
 import assert from 'node:assert/strict';
 import {readFile} from 'node:fs/promises';
 import {createHash} from 'node:crypto';
-import {gpuPlan,siteConfig} from '../tools/gpu-plan.mjs';
+import {gpuPlan,gpuRows,siteConfig} from '../tools/gpu-plan.mjs';
 import {gpuModel} from '../runtime/wan/gpu-model.mjs';
 import {describeSite,checkInventory,checkLayout,evidence,referenceFor} from '../tools/gpu-sites.mjs';
 import {stageFixture} from '../tools/native-long.mjs';
@@ -117,6 +125,63 @@ test('grouped handshake verifies the stage, all device roles and all 28 ordered 
   assert.throws(()=>segmentReady(ready,two[1]));
 });
 
+test('16 rows and deeper pipelines are agreed, bound in the handshake and never assumed',()=>{
+  assert.equal(gpuRows(undefined,32768),8);
+  assert.equal(gpuRows('16',32768),16);
+  assert.equal(gpuRows('auto',maxContext/2),16);
+  assert.equal(gpuRows('auto',maxContext),8);
+  for(const n of ['auto','16']) assert.equal(gpuRows(n,32768,8),8);
+  for(const bad of ['12','0','two','']) assert.throws(()=>gpuRows(bad,32768),/8 or 16/);
+  assert.throws(()=>gpuRows('16',maxContext),/allows 8/);
+
+  const site=limits=>siteConfig(single,16384,16,limits).owners;
+  const old=site(),wide=site({rows:16,depth:5}),deep=site({rows:8,depth:16}),both=site({rows:16,depth:16});
+  // Up to 8 and 8 the bytes are those of alpha.8, which checks all of them.
+  const hello=gpuHello(layout,old);
+  // Bytes 8 to 23 are the random session.
+  assert.deepEqual(gpuHello(layout,site({rows:8,depth:8})).subarray(24),hello.subarray(24));
+  assert.ok(hello.subarray(88).every(b=>b===0));
+  assert.deepEqual([...gpuHello(layout,both).subarray(88,90)],[16,16]);
+  const all=[old,wide,deep,both];
+  for(const a of all) for(const b of all)
+    if(a===b) verifyGpuHello(gpuHello(layout,a),layout,b);
+    else assert.throws(()=>verifyGpuHello(gpuHello(layout,a),layout,b),/same --rows and --pipeline/);
+  assert.throws(()=>gpuHello(layout,old.with(1,{...old[1],rows:16})));
+  assert.throws(()=>siteConfig(single,1000000,16,{rows:16}),/allows 8/);
+
+  // A native worker that ignored the row limit reports none.
+  const ready=Buffer.alloc(24);
+  ready.write('RDG3');
+  ready.writeUInt32LE(14,4);
+  ready.writeUInt32LE(32768,8);
+  ready.writeBigUInt64LE(1024n,16);
+  segmentReady(ready,old[1]);
+  assert.throws(()=>segmentReady(ready,wide[1]),/Rebuild/);
+  ready.writeUInt32LE(16<<8,12);
+  segmentReady(ready,wide[1]);
+  assert.throws(()=>segmentReady(ready,old[1]),/Rebuild/);
+
+  // Attention scores double. Rows on the wire, weights and state do not change.
+  const a=gpuPlan(16384,2),b=gpuPlan(16384,2,'iq2',undefined,16,16);
+  assert.deepEqual([b.prefillRows,b.prefillBatches],[16,1024]);
+  assert.equal(b.sites.windows.oneScoreMatrixPerGraphBytes,2*a.sites.windows.oneScoreMatrixPerGraphBytes);
+  assert.equal(b.sites.windows.estimatedWeightAndStateBytes,a.sites.windows.estimatedWeightAndStateBytes);
+});
+
+test('the CLI validates and describes the requested batch shape before GPU admission',()=>{
+  const cwd=fileURLToPath(new URL('../',import.meta.url));
+  const describe=(tokens,rows,depth)=>JSON.parse(execFileSync(process.execPath,[
+    'tools/gpu-cli.mjs','describe','--config','examples/gpu-windows.json','--tokens',String(tokens),
+    '--rows',rows,'--pipeline',depth],{cwd,encoding:'utf8'}));
+  const plan=describe(16384,'16','12');
+  assert.deepEqual([plan.prefillRows,plan.prefillBatches,plan.pipeline],[16,1024,12]);
+  const full=describe(1000000,'auto','auto');
+  assert.deepEqual([full.prefillRows,full.prefillBatches,full.pipeline],[8,125000,16]);
+  assert.throws(()=>siteConfig(single,16384,16,{depth:0}),/depth/);
+  checkPrefill({},1,false,8); // An alpha.8 decoder omits batchRows.
+  assert.throws(()=>checkPrefill({batchRows:16},1,false,8),/8 prompt rows/);
+});
+
 test('offline site descriptions show effective settings without exposing credential paths',()=>{
   for(const config of [single,dual]) {
     const summary=describeSite(config,16384);
@@ -192,6 +257,30 @@ for(const config of [single,dual]) test('offline audit separates parity from cov
   assert.equal(check(ref).localParity,true);
   row.prefixes[190][2]='b'.repeat(64);
   assert.equal(check(ref).localParity,false);
+  // 16-row hashes are expected to differ, so tokens alone are compared.
+  const wide=structuredClone(row),plan16=gpuPlan(16384,config.linuxDevices.length,'iq2',undefined,16,16);
+  const large=Array.from({length:1024},(_,i)=>[i*16,16]).concat(batches.slice(2048));
+  Object.assign(wide.network,{groupPositions:large.map(b=>b[0]),groupRows:large.map(b=>b[1])});
+  for(const w of wide.network.workers) w.calls=large.length;
+  const owners16=siteConfig(config,16384,16,{rows:16}).owners;
+  assert.throws(()=>evidence(wide,fixture,plan16,owners,ref),/batch size/);
+  const compare=()=>evidence(wide,fixture,plan16,owners16,ref);
+  const compared=compare();
+  assert.equal(compared.localParity,null);
+  assert.equal(compared.comparison.equal,null);
+  assert.equal(compared.comparison.firstPrefixTokenDifference,null);
+  assert.equal(compared.comparison.tokensMatch,true); // hash drift only
+  wide.prefixes[0][1]^=1;
+  assert.equal(compare().comparison.firstPrefixTokenDifference,64);
+  assert.equal(compare().comparison.tokensMatch,false);
+  wide.prefixes[0][1]^=1;
+  wide.tokens[0]^=1;
+  wide.prefixes.at(-1)[1]=wide.tokens[0];
+  const mismatch=compare();
+  assert.equal(mismatch.localParity,null);
+  assert.equal(mismatch.comparison.firstTokenDifference,0);
+  assert.equal(mismatch.comparison.tokensMatch,false);
+  assert.throws(()=>evidence(wide,fixture,plan,owners,ref));
   row.network.groupPositions[2048]--;
   assert.throws(()=>check(ref));
 });

@@ -9,7 +9,8 @@ import {gpuHello,verifyGpuHello,helloBytes,validateGroups} from './chain-protoco
 import {listenChain,dialChain} from './chain-tls.mjs';
 import {digest,validateLayout} from './layout.mjs';
 import {header,finishLedger} from './network.mjs';
-import {lanes,maxPipeline,pipelineDepth} from './lanes.mjs';
+import {lanes,legacyPipeline,pipelineDepth} from './lanes.mjs';
+import {defaultRows} from './context.mjs';
 import {limit,send} from './peer.mjs';
 import {gpuModel} from './gpu-model.mjs';
 import {launch,reader,validateReply} from './transport.mjs';
@@ -104,7 +105,7 @@ async function localWorkers(manifest,site,dir,windows,open) {
 
 function inspect(raw,sequence,owner) {
   const info=header(raw,sequence,owner.blocks[0]);
-  if(!info.segment||info.block!==owner.blocks[0]||info.rows>8||
+  if(!info.segment||info.block!==owner.blocks[0]||info.rows>(owner.rows??defaultRows)||
      info.position+info.rows>owner.context||(sequence===1&&info.position!==0))
     throw Error('Unexpected GPU segment, position or batch');
   return info;
@@ -134,9 +135,12 @@ export async function startGpuListener(manifest,site,dir,open=launch,channel) {
   const {endpoint,owners}=site;
   const timeout=endpoint.timeoutMs;
   const listener=channel?null:await listenChain(endpoint);
+  const flow=lanes();
   let socket,wake,reload=false;
   async function close() {
     wake?.close();
+    // Closing the socket alone leaves a full queue waiting for its oldest reply.
+    flow.fail(Error('GPU site listener closed'));
     if(!reload) socket?.destroy();
     await Promise.all([listener?.close(),pool.close()]);
   }
@@ -150,8 +154,9 @@ export async function startGpuListener(manifest,site,dir,open=launch,channel) {
       await limit(send(socket,hello),timeout);
       // Receive, compute and reply overlap, each strictly in frame order. The
       // coordinator chooses how many frames are in flight. Reading stops at
-      // maxPipeline, which leaves any excess to TCP flow control.
-      const flow=lanes(),compute=pool.pipeline(flow),reply=flow.lane();
+      // the agreed depth, which leaves any excess to TCP flow control.
+      const depth=owners[0].depth??legacyPipeline;
+      const compute=pool.pipeline(flow),reply=flow.lane();
       const pending=[];
       wake=gpuWake(pool.workers,{promptTokens:owners[0].promptTokens});
       // One line per frame, in milliseconds: header and full frame received, start
@@ -193,7 +198,7 @@ export async function startGpuListener(manifest,site,dir,open=launch,channel) {
             console.error('MOENET_GPU_FRAME',sequence,info.position,info.rows,...times.map(t=>t.toFixed(3)));
           }
         }));
-        if(pending.length===maxPipeline) await next(pending.shift());
+        if(pending.length===depth) await next(pending.shift());
       }
     } finally {
       if(wake?.stats.rounds&&gpuTimingEnabled()) console.error('MOENET_GPU_WAKE_ROUNDS',JSON.stringify(wake.stats));
@@ -238,9 +243,12 @@ function record(owners,profile) {
 
 // With depth 1 each frame finishes before the next is admitted. A larger depth
 // overlaps the local GPU, both directions of the link and the remote site. The
-// wire format and frame order are the same, so the peer needs no agreement.
+// legacy hello covers depths up to 8. Deeper queues require an exact match.
 export async function connectGpuSite(manifest,site,dir,open=launch,channel,depth=1) {
   pipelineDepth(depth);
+  const advertised=site.owners?.[0]?.depth??legacyPipeline;
+  if((depth>legacyPipeline||advertised>legacyPipeline)&&depth!==advertised)
+    throw Error('GPU pipeline depth does not match the site handshake');
   const pool=await localWorkers(manifest,site,dir,true,open);
   const {endpoint,owners}=site;
   const timeout=endpoint.timeoutMs;
