@@ -1,0 +1,134 @@
+# SYCL backend (Intel GPUs)
+
+`libmoenet_sycl` implements [`runtime/backend/moenet_backend.h`](../runtime/backend/moenet_backend.h) for Intel cards. The
+source is in `runtime/backend/sycl/`:
+
+| File | Contents |
+|---|---|
+| `common.hpp` | Weight layouts, exact number conversions, activation functions |
+| `baseline.hpp` | The whole model as plain work items |
+| `matrix.hpp` | The two integer products on the matrix engine (XMX) |
+| `moenet_sycl.cpp` | Loading, state, block order, checks and the C interface |
+| `build.sh`, `build.ps1` | Build with Intel's oneAPI compiler on Linux and Windows |
+| `tools/bench.cpp` | Speed for 1 to 16 rows, back to back and with idle gaps |
+| `tools/replay.cpp` | Decodes recorded rows and compares the output with recorded outputs |
+
+## Paths
+
+- **baseline**: every operation, in 32-bit integers and binary32, with no fixed subgroup size and no matrix unit. The source
+  uses no dot-product function either, but Intel's compiler recognises the integer sums and emits its `dp4a` instruction
+  for every target tried, Xe-LP included. The results are the same bit for bit.
+- **matrix**: the same, except that Q8_0 and expert products run on XMX as int8. Offered only when the device's
+  `matrix_combinations` query lists int8 with 8 rows, 32 inputs and 8 or 16 outputs. One instruction covers one block of 32
+  inputs, so each block keeps its own weight scale and input scale.
+
+Opening the matrix path first runs one small product on both paths and compares them. A library without matrix code for the
+card, or a driver that computes something else, gives an error that names the baseline path.
+
+`MNB_PATH` or `mnb_open_options.path` chooses a path. Options (`key=value;key=value`): `max_alloc` (bytes, to test the splitting
+of experts), `staging` (bytes copied per loading step), `profile=1` (times per step on stderr; it waits after every step, so
+the total is slower than normal).
+
+## Storage
+
+Experts stay at 4 bits per weight, with one exponent byte per 32. The codes are only reordered: 16 outputs side by side on
+Xe2 and the baseline, 8 on Xe1. They become int8 in registers. A table holds the address of every expert, so a tensor can be
+split over several allocations where the device limits their size. Q8_0 scales stay binary16. Nothing is rounded.
+
+## Compiler flags that matter
+
+| Flag | Why |
+|---|---|
+| `-fp-model=precise` | `icpx` defaults to fast floating point |
+| `-foffload-fp32-prec-div`, `-foffload-fp32-prec-sqrt` | SYCL allows 2.5 and 3 units of error in the last place; the input scales need correct rounding. Intel's pages disagree about the default, so both are set. The driver gets `-ze-fp32-correctly-rounded-divide-sqrt` |
+| `-fsycl-device-code-split=per_kernel` | A device only loads kernels it can run |
+
+The SYCL headers define every `__SYCL_TARGET_INTEL_GPU_*` macro as 0 or 1. Code must test the value, not `defined()`.
+
+## Targets
+
+`build.sh` makes ahead-of-time code for the targets below and portable code (SPIR-V) that the driver compiles on first use
+on other Intel GPUs.
+
+| Target | int8 matrix tile (M x N x K) | `dp4a` in the generated code | binary64 |
+|---|---|---|---|
+| bmg_g21, bmg_g31, lnl_m (Xe2) | 8 x 16 x 32 | yes | yes, used by the compiler for integer remainders |
+| dg2_g10, g11, g12 (Xe1) | 8 x 8 x 32 | yes | none in the code |
+| tgllp, rkl, adl_s, adl_p, adl_n, dg1 (Xe-LP) | none | yes | none in the code |
+
+Sources: the tiles are from the table "Intel XMX Supported Combinations" in the specification of
+[`sycl_ext_oneapi_matrix`](https://github.com/intel/llvm/blob/sycl/sycl/doc/extensions/experimental/sycl_ext_matrix/sycl_ext_oneapi_matrix.asciidoc),
+and for bmg_g21 also from the device query. `dp4a` was found by compiling a dot product for each family member except
+bmg_g31, lnl_m, dg2_g11 and dg2_g12 and reading the machine code. The whole library's code was searched for tgllp, dg2_g10
+and bmg_g21.
+
+## Test states
+
+| Card | State |
+|---|---|
+| Arc Pro B50 (bmg_g21), Linux, Level Zero driver 1.18.40196 | Both paths tested on the card |
+| bmg_g31, Lunar Lake | Compiled only. The same two paths ran on the B50 |
+| Alchemist (dg2) | Compiled only. The baseline ran on the B50; the 8-wide matrix kernels have never run |
+| Xe-LP (tgl, rkl, adl, dg1) | Compiled only. The baseline ran on the B50 |
+| Windows, any card | **Untested.** `build.ps1` and the Windows build have never been run |
+
+No card with a small allocation limit was available. The splitting was tested on the B50 with `max_alloc` at 1 GB and 300 MB on
+one routed attention block: the outputs were bit-identical to those without a limit, on both paths. At 40 MB loading stops
+with an error, because one tensor or buffer needs more in one piece.
+
+## Results on the B50, 2026-12-29
+
+All checks of the self-test pass on both paths, with the library built for all targets. 128 rows unless noted, positions from
+0. Recorded rows are real residual rows, recorded with a 2-bit version of the model.
+
+| Weights | Blocks | Rows | Checks failed |
+|---|---|---|---|
+| calibrated | 3-11 | generated | 0 of 660 |
+| calibrated | 12-19 | recorded | 0 of 622 |
+| calibrated | 20-28 | recorded | 0 of 660 |
+| calibrated | 29-37 | output of 20-28 | 0 of 660 |
+| calibrated | 22 | recorded, 2,304 rows, past the point where keys are selected | 0 of 110 |
+| public | 20-28 | recorded | 0 of 660 |
+
+- Input codes and cached values are bit-identical to the CPU reference. Every single product and step is within 1e-5.
+- Many whole blocks, mixers and feed-forward parts are above the original limit of 1e-3 (up to 5.4e-3 for a whole block).
+  They pass through the self-test's proof by steps, see [`native-backends.md`](native-backends.md).
+- The tightest check is the cosine of blocks 12 to 19: 9.4e-3 against a limit of 1e-2.
+- Repeated runs, one row at a time, and rollback by 1 to 7 rows are bit-identical. The two paths gave bit-identical outputs over
+  4,528 rows of blocks 20 to 28.
+- After these runs the router kernels were made faster. The new library gave bit-identical outputs in the speed test below
+  on blocks 20 to 28, and passed the self-test on calibrated blocks 3-4 and 20-22 and public blocks 20-22.
+- Against llama.cpp's CPU output (public files, blocks 20 to 37, 512 rows) the median difference is 2.8e-2. For the Vulkan worker
+  it is 2.9e-2 to 3.1e-2.
+
+The self-test itself was tested against this backend: 16 errors were planted one at a time in copies of these kernels (13 in
+the baseline, 3 in the matrix path), such as a scale from the wrong block, reversed ties, a missing bias or a missing
+snapshot. The final version found all 16. Opening the matrix path already refuses the 3 matrix errors, so that check was switched off for them.
+
+### Speed
+
+Blocks 20 to 28 (7 routed layers, 12.8 GB), public files, recorded rows, positions 2,048 to 4,527, 40 batches per figure. The
+same program fed all three workers through the same pipe. Median ms per batch divided by 7:
+
+| Rows | Vulkan | baseline | matrix | Vulkan, 40 ms idle before each batch | baseline, idle | matrix, idle |
+|---|---|---|---|---|---|---|
+| 1 | 2.81 | 1.99 | 1.83 | 4.64 | 2.05 | 1.94 |
+| 2 | 3.78 | 2.27 | 2.02 | 4.26 | 2.37 | 2.11 |
+| 4 | 5.48 | 3.03 | 2.52 | 10.10 | 3.08 | 2.67 |
+| 8 | 9.48 | 4.70 | 3.33 | 9.56 | 4.50 | 3.58 |
+| 16 | 15.81 | 8.04 | 5.68 | 15.62 | 7.46 | 5.84 |
+
+Vulkan is the worker of v0.1.0-alpha.10 with Mesa. It accepts only the card named in its site check, so a private copy with
+that one name changed was measured. The Vulkan figures after a gap vary widely for 1 to 4 rows. The machine was also running
+other CPU work. The median batch of nine blocks took at most 57 ms with SYCL, so no single decoding submission comes near 100 ms on this
+card. Submissions during loading, and slower cards, were not measured.
+
+Time per step at 8 rows, matrix path, in ms per routed layer. Measured with `profile=1`, which adds about 10%:
+
+| Expert products | Mixer inputs | Attention | Recurrent update | Shared expert | Router | Latent | Streams | Mixer outputs | Attention index |
+|---|---|---|---|---|---|---|---|---|---|
+| 1.15 | 0.51 | 0.49 | 0.23 | 0.22 | 0.16 | 0.16 | 0.14 | 0.12 | 0.11 |
+
+Attention, recurrent update, router and attention index were measured after the router change, the others before it. The expert
+products take 1.27 ms on the baseline, almost the same. That points to memory bandwidth as their limit, but it was not proven.
+Apart from the router nothing has been tuned.
