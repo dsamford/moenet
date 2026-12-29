@@ -127,6 +127,10 @@ or file paths. Without `--path` it runs every kernel path that the device offers
 arithmetic is different: those must be named. Before each compared weight product another input goes through the same
 operation, so a kernel that writes nothing cannot pass on old buffer contents.
 
+**`--small` is only a quick check. A result counts only without it.** The small model has fewer heads and 256 positions, so
+some parts of the kernels never run there. Two errors planted in the HIP key selection and six in the SYCL attention
+passed `--small` and were found at full size.
+
 On a shared card: do not start above 62 C, and pause at 77 C.
 
 ## Pass limits
@@ -141,7 +145,7 @@ the CPU reference, per row.
 | MIXER, FFN | err <= 1e-3 for every row |
 | One whole block | err <= 1e-3 for 99% of rows. The others must be explained by a different expert or key at the cut |
 | Rollback, repeated runs on one card and path | bit-identical |
-| Whole segment, real inputs | median err <= 1e-2 (replaced, see the second correction), and cosine >= 0.99 for 99% of rows |
+| Whole segment, real inputs | median err <= 1e-2, and cosine >= 0.99 for 99% of rows (both replaced, see the second correction) |
 | Against llama.cpp's CPU output | median err not above 1.1 times that of today's Vulkan worker |
 
 The second quantization inside FFN can turn a tiny difference into a different code, hence 1e-3 there. If a limit
@@ -174,45 +178,64 @@ router with that error passed. The small model has 96 experts since then. Errors
 more: no expert was ever chosen by all 16 rows of a batch, and the recurrent keys were only 64 wide, so a lost 16th row
 and an incomplete sum over 128 values passed. The small model now covers both.
 
-**Second correction, 2026-12-29: the median limit of 1e-2 for whole segments was wrong as well.** Correct code failed
-it: 1.4e-2 on blocks 20 to 28 and 3.4e-2 on blocks 12 to 19 (SYCL), with every block and step passing. How far a last-bit
-difference grows depends on the blocks and their number, so no fixed figure fits. The rule since then:
+**Second correction, 2026-12-29: no limit on the size of whole-segment errors holds at full size.** The first limits were
+a median of 1e-2 and a cosine of 0.99 for 99% of rows. Correct code failed both. How far a last-bit difference grows
+depends on the blocks and their number, and a row either agrees to about 1e-7 or, once an 8-bit input code has flipped,
+is off by about 1e-2. A few rows make far bigger jumps. Any quantile that happens to sit between two such groups jumps
+from run to run. What was tried, all limits set in advance and each one dropped after correct code had failed it:
 
-- Every block of the segment must pass alone first, on real inputs: the reference's own output of the block before. A
-  segment result without that counts for nothing.
-- The reference then runs the same rows three more times, each time with every input value moved by one binary32 step
-  up or down (fixed seeds). That spread is printed. The device's median and its 90% quantile must not exceed 1.5 times
-  the reference's, or 1e-5 where the spread is smaller still. **The 1.5 was chosen after seeing the results above.**
-- The cosine limit stays as it was.
-- **Changed later the same day:** the device runs on the three changed inputs as well. Each of its four runs is compared
-  with the reference on the same input, and the errors are pooled, as the reference's are. Before, a single device run
-  was compared with the pooled spread of three. The factor 1.5, the 90% limit, the cosine limit and the step checks did
-  not change.
+| Rule | Why it was dropped |
+|---|---|
+| Median up to 1e-2 | Correct code: 1.4e-2 on blocks 20 to 28, 3.4e-2 on blocks 12 to 19 |
+| Median and 90% up to 1.5 times the reference's own spread, one device run | Two 4-bit formats failed in the small model with every product and block passing |
+| The same with the device on the changed inputs too | The reference in place of the device failed the median in 9 to 24% of draws |
+| 1 - cosine up to 1e-2 for 99% of rows | The reference against itself reached 1.0e-2 to 1.1e-2 on blocks 12 to 19 (int8), and up to 3.3e-2 with NVFP4 |
+| 75% and 90% up to 1.5 times, cosine up to 2 times the reference's | Holds in the small model. At full size HIP failed the cosine on two of three paths, all blocks and steps passing |
 
-That change followed a failure too. Two emulated 4-bit input formats failed the median limit in the small model on CUDA
-(1.29e-2, limit 7.5e-3) with every product and every block passing. There a run agrees to about 2e-7 until its first input
-code flips and is near 1e-2 afterwards, so the median of one run mostly says when that happened: over 24 runs of the
-reference itself it ranged from 1.7e-7 to 1.6e-2. The old figure is still printed, but not judged. All 31 errors planted
-in the reference are found with the changed rule. The 18 planted in the HIP kernels were found with the rule before it.
+The rules since then:
 
-| Whole segment, 128 rows, calibrated file | Median | 90% of rows |
+- **Wiring, bit for bit, at every size.** The device first runs the blocks one at a time, each on its own output of the
+  block before. The whole segment must give the same bits. This needs no reference and has no tolerance.
+- **Size of the errors, judged in the small model only.** The reference runs the same rows eight more times, each time
+  with every input value moved by one binary32 step up or down (fixed seeds). The device runs on the same nine inputs,
+  each compared with the reference on that input. Over all runs, the device's 75% and 90% quantiles may be at most 1.5
+  times the reference's, and 1 - cosine for 99% of rows at most 2 times. These factors were fixed on one set of 96 runs
+  and confirmed on a second one with other seeds: the reference in place of the device fails in 0.47% and 0.20% of
+  4,000 draws (int8 and 4-bit inputs judged together).
+- **At full size and on real blocks the same figures are printed for information**, with the reference's own spread.
+  With the generated full-size model (int8, 128 rows a run) the reference in place of the device failed the cosine rule
+  in 24% of 4,000 draws from 48 runs, and never the 75% or 90% rule. The cause is rare: 0.8 rows a run with 1 - cosine
+  above 1e-3.
+- How often that happens depends on the size of a device's rounding errors. An exact copy of the reference whose
+  products and residual writes are each moved by one binary32 step had 0.5 such rows a run, like the reference on the same
+  inputs (0.5; 24 runs). The binary32 copy, whose running sums are off by up to 2e-5, had 4.2 (48 runs). So clearly more
+  jumps than the reference has are a hint of inaccurate sums, but not proof of a mistake.
+
+So at full size the proof consists of the single products, the steps, each block on real inputs, single rows against
+larger batches, rollbacks, and the wiring check. A first run on a new kind of card should also compare a whole session's
+checkpoints and tokens with the Vulkan worker's.
+
+Errors planted for this check, in copies of the reference. No single-block check against the reference can see them:
+
+| Error | Small model: 75%, 90%, cosine (limits 1.8e-2, 2.1e-2, 3.7e-4) | Generated model at full size: what finds it |
 |---|---|---|
-| Blocks 12 to 19, the reference after last-bit changes | 3.26e-2 | 9.23e-2 |
-| Blocks 12 to 19, the binary32 copy of the reference | 3.32e-2 | 9.49e-2 |
+| Recurrent states of two blocks exchanged at every batch | 5.0e-1, 6.1e-1, 3.1e-1 | wiring, one-row batches, rollbacks |
+| The same, once | 2.8e-1, 4.1e-1, 2.0e-1 | **wiring only** |
+| Attention cache of one block shifted by one row | 5.5e-1, 6.3e-1, 2.8e-1 | wiring, one-row batches, rollbacks |
+| One block's mixer update skipped for one row of every batch | 1.2e-1, 1.5e-1, 1.9e-1 | wiring, one-row batches, rollbacks |
+| The same, for one row in 128 | 2.8e-2, 4.8e-2, 8.2e-3 | wiring, one-row batches |
 
-Errors planted for this check, in copies of the reference. No single-block check can see them:
+In the small model the wiring check finds all five as well. On calibrated blocks 12 to 19 the last error stayed within 1.5
+times the spread, and its cosine value was 2.01 times the reference's, so sizes alone say little there.
 
-| Error | Small model (4 blocks) | Blocks 12 to 19 |
-|---|---|---|
-| Recurrent states of two blocks exchanged at every batch | found | not run |
-| The same, once | found | found, median 2.9e-1 |
-| Attention cache of one block shifted by one row | found | not run |
-| One block's mixer update skipped for one row of every batch | found | not run |
-| The same, for one row in 128 | found by the 90% quantile and the cosine | **missed by the spread limits** (1.04e-1, limit 1.4e-1), found by the cosine: 1.8e-2, limit 1e-2 |
+Two of the 26 earlier errors also ran at full size, in their faint forms: two streams exchanged on input, and a mixer
+update missing in one value of one row. The proof by steps finds both.
 
-So where the spread is wide, a rare error can hide below 1.5 times the spread. Only the cosine limit found it there, and
-correct code came close to that limit too (8.6e-3). The comparison of one-row and larger batches also finds this error,
-in the small model, because it depends on the batch. A rare error that doesn't would be hard to see.
+What the wiring check cannot see: a mistake that a block makes in the same way when it runs alone. That is the task of the
+single-block checks against the reference.
+
+**Long contexts, same day.** The self-test now also runs the steps of the indexed attention near position 32,768. A wrong
+order of the counts for positions from 1,024 on, planted in the HIP key selection, passed all other attention checks.
 
 One trap for 32-bit kernels: the binary32 copy missed the 1e-5 limit for steps in the indexed attention of block 17, with
 1.9e-5. The cause is a single running total of the softmax weights over up to 2,048 keys. With only that total in binary64
@@ -267,6 +290,20 @@ States: **tested** on that card, **path tested** (the same path ran correctly on
 | SYCL Xe1 Arc Alchemist (dg2) | XMX | see below | oneAPI | matrix, baseline | not built |
 | SYCL Xe2 Battlemage (bmg) | XMX | see below | oneAPI | matrix, baseline | not built |
 | SYCL Xe-LP (tgl, dg1, rkl, adl) | none | see below | - | baseline | not built |
+
+HIP self-test on an R9700, 2026-12-29, **passed on all three paths**: 438 checks with the small generated model, 342 with public
+blocks 20-22, 951 with calibrated blocks 12-19 and 192 with the calibrated last blocks 38-39. With the generated model at
+full size `matrix` and `dot` passed all checks; the run on `baseline` was cut off before the last block and the segment. All
+22 errors planted in the HIP kernels were found, two of them only at full size.
+
+HIP attention searches every position held. Fourteen routed layers, 16 rows, moenet's Node client, back to back, median ms
+per batch, one run each on a busy machine:
+
+| Positions held | Before | Keys loaded once |
+|---|---|---|
+| 0 | 20.8 | 19.6 |
+| 8,192 | 25.1 | 20.3 |
+| 14,336 | 28.1 | 18.3 |
 
 The AMD paths ran only on an R9700, with 32 lanes per wave. Targets whose dot product is another instruction (`sdot4`)
 count as compiled only for that path, and so do Vega 20 and CDNA altogether, because they have only 64-lane waves.
@@ -323,25 +360,25 @@ The path `fp4` gives the experts NVFP4 inputs and multiplies on the FP4 tensor c
   more memory, and the conversion needs none beyond that. On an RTX 4090, with the emulated path.
 - A pass says that the kernels compute what is specified, not that the model stays accurate with 4-bit inputs.
 
-Self-test on an RTX 4090, 2026-12-29, **passed on all three int8 paths**: 423 checks with the generated model at small and at
-full size, 279 each with the public and the calibrated Q8_0 weights (blocks 12-13, recorded inputs), and 165 with calibrated
-block 17. In detail:
+Self-test on an RTX 4090, 2026-12-29, with the current rules, **passed on all three int8 paths**: 438 checks with the small
+generated model, 429 at full size, 285 each with the public and the calibrated Q8_0 weights (blocks 12-13, recorded inputs),
+951 with calibrated blocks 12-19 and 192 with the last two blocks, 38-39. In detail:
 - Single products and steps are off by 9e-7 at most. Input codes, repeated runs, single rows and rollbacks are bit-identical.
 - Some composite results are above 1e-3 and pass only with the proof by steps. In all proofs the chained steps give exactly
   the result of the fused kernels.
-- The sm_80 and sm_86 code and the PTX, compiled by the driver, also pass the 423 checks on this card.
-- 26 errors planted one at a time in the CUDA kernels were all found, three of them only at full size or with 96 experts.
+- The sm_80 and sm_86 code and the PTX, compiled by the driver, also pass the small model on this card.
+- 33 errors planted one at a time in the CUDA kernels were all found, three of them only at full size or with 96 experts. Two
+  of them sit where the last write of a block shares a launch with the first read of the next. Every block alone passes with
+  them; the wiring check and the limits for the whole small model find them. Only the 7 newest errors ran on the current kernels.
 
-Path `fp4`, **emulated on the RTX 4090**, against its own reference: passed with the generated model at small and at full size and
-with public and calibrated blocks 12-13 (recorded inputs). It also ran in `moenet-segment-native` over its pipe with
+Path `fp4`, **emulated on the RTX 4090**, against its own reference: passed with the generated model at small and at full size,
+with public and calibrated blocks 12-13 (recorded inputs), and with block 3, whose expert 74 does not fit. It also ran in `moenet-segment-native` over its pipe with
 seven layers: batches of 4 and of 16 rows gave the same bytes, also after a rollback of 7 rows.
 
-**Open:** the limits for a whole segment. Calibrated blocks 12-19 with int8 miss the cosine limit on all three paths (1.2e-2 at 99%
-of rows, limit 1e-2), while every step and every single block passes and the median and 90% errors equal the reference's own
-spread. With other generated inputs `fp4` has missed segment limits too. Whether the reference alone does so is being measured.
-Until then these count as failures.
+An earlier limit on the cosine of whole segments failed on calibrated blocks 12-19 with int8. The reference alone missed it
+too, so it was replaced: see the second correction above.
 
-Errors planted in the FP4 kernels were all found: wrong scales, a wrong clip divisor, wrong ties, a dropped output row, a skipped
+Errors planted in the FP4 kernels were all found, 10 of 10 with the current self-test: wrong scales, a wrong clip divisor, wrong ties, a dropped output row, a skipped
 expert, wrong row factors and steps, and an instruction that reads its scales in another order. Wrong ties were missed at first;
 the self-test now has inputs for them. A copy that takes the scale rows from exchanged lanes, as a card might, was recognised.
 
