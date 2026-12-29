@@ -13,6 +13,8 @@ Three things changed after the freeze on 2026-12-29. They are part of version 1,
   of a batch can be rolled back, so a row's result may not depend on its batch.
 - The step checks `MNB_CHECK_CODES` to `MNB_CHECK_UPDATE` were added.
 
+Added later the same day: the optional function `mnb_device_location`.
+
 ## Parts
 
 | Part | Contents |
@@ -25,6 +27,12 @@ Three things changed after the freeze on 2026-12-29. They are part of version 1,
 The worker keeps the RDG3 ready frame, the 16-byte headers and the float32 residuals of today's worker, so the
 JavaScript side, the network protocol and an unmodified peer do not change.
 
+**The model's last blocks (`--tail`).** With `MOENET_RETURN_HEAD=1` and `MOENET_TAIL_GGUF`, blocks 38 and 39 join the
+segment, and the worker returns the normalised row, 3,072 values instead of 9,216. The conditions are those of the Vulkan
+worker: the slice ends with block 37 and the tail is a file of its own. The last step, `rms(X hc_head_read, output_norm)`,
+runs on the host in binary64, so a backend needs nothing new for it. On the CPU reference, 96 rows agree with a separate
+calculation to 3e-8.
+
 **Choosing a backend.** The JavaScript side starts the worker with a device called `Vulkan<N>` and removes every
 `MOENET_*` variable from its environment. The native worker therefore accepts that name and reads its own variables:
 
@@ -35,7 +43,9 @@ JavaScript side, the network protocol and an unmodified peer do not change.
 | `MNB_DEVICE` | Native device index for each Vulkan number, for example `1,0`. Required when the backend sees more than one card |
 
 Vulkan and native device numbers can differ, and the JavaScript side starts every worker with the same environment, so
-`MNB_DEVICE` lists all cards. The mapping must be checked on each machine before live use. The fallback starts the
+`MNB_DEVICE` lists all cards. The mapping must be checked on each machine before live use. `moenet-segment-native
+--devices` prints the usable devices of all native backends as JSON, with the PCI address where the backend provides
+`mnb_device_location`, which is what tells two equal cards apart. The fallback starts the
 untouched Vulkan worker before anything is read from the pipe. The CPU backend is never chosen automatically.
 
 ## Paths

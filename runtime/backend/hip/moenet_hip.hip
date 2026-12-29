@@ -549,6 +549,13 @@ int mnb_device_query(int index,mnb_device_info *info) {
         *info=i;
     });
 }
+int mnb_device_location(int index,char *out,size_t size) {
+    return guard(nullptr,[&]{
+        need(out && size>=16 && index>=0 && size_t(index)<cards().size(),"invalid device query");
+        hip(hipDeviceGetPCIBusId(out,int(size),cards()[size_t(index)].first),"cannot query the device");
+        for(char *c=out;*c;c++) if(*c>='A' && *c<='F') *c=char(*c-'A'+'a');
+    });
+}
 int mnb_open(const mnb_open_options *o,mnb_device **device) {
     return guard(nullptr,[&]{
         need(o && device && o->struct_size>=sizeof(*o) && o->index>=0 && size_t(o->index)<cards().size(),"invalid open options");
