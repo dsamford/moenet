@@ -16,7 +16,7 @@ tree=.cache/llama.cpp-b13735
 node runtime/wan/patch.mjs
 cp $tree/src/CMakeLists.txt targets.orig
 trap 'cp "$root/targets.orig" "$root/$tree/src/CMakeLists.txt"' EXIT
-# The guarded GPU path uses 8-row tiles. Use the same tiles in the CPU decoder.
+# Match the default 8-row GPU tile in the CPU decoder.
 sed -i 's/gpu_rows():64;/gpu_rows():8;/' runtime/wan/decode.cpp
 # With LAB_TOP set, print the two best candidates of every scored row in order.
 sed -i 's/^        return pick;$/        if(std::getenv("LAB_TOP")) {\

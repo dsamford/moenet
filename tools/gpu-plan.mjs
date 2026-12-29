@@ -4,7 +4,7 @@ import {join} from 'node:path';
 import {pathToFileURL} from 'node:url';
 import {fitsGpuFileLimit,gpuLayout,gpuModel,windowsRange} from '../runtime/wan/gpu-model.mjs';
 import {batchRows,defaultRows,largestRows,maxRows} from '../runtime/wan/context.mjs';
-import {legacyPipeline} from '../runtime/wan/lanes.mjs';
+import {legacyPipeline,pipelineDepth} from '../runtime/wan/lanes.mjs';
 import {helloBytes} from '../runtime/wan/chain-protocol.mjs';
 import {mtp} from '../runtime/wan/decoder.mjs';
 import {maxContext,routed,segmentRowBytes} from '../runtime/wan/network.mjs';
@@ -273,6 +273,7 @@ export function gpuRows(value=defaultRows,context,most=maxRows) {
 
 export function siteConfig(config,tokens=full,outputCap=stageCap,{rows=defaultRows,depth=legacyPipeline}={}) {
   const context=stageContext(tokens,outputCap);
+  pipelineDepth(depth);
   if(!config||!['windows','linux'].includes(config.site)) throw Error('Expected a windows or linux site');
   const {site,tls,windowsDevice,linuxDevices,network}=config;
   const windows=site==='windows';

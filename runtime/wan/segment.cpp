@@ -24,7 +24,7 @@ extern "C" __declspec(dllimport) size_t moenet_cache_bytes(const llama_context *
 #include <vector>
 
 extern "C" __declspec(dllimport) void moenet_segments(int);
-extern "C" __declspec(dllimport) bool moenet_seed_prefix(llama_context *,int);
+extern "C" __declspec(dllimport) bool moenet_seed_prefix_rows(llama_context *,int,int);
 extern "C" __declspec(dllimport) void moenet_slice(int,int);
 extern "C" __declspec(dllimport) void moenet_batch(int pos,int rows,float *input,float *output);
 extern "C" __declspec(dllimport) bool moenet_captured();
@@ -155,7 +155,7 @@ void serve(const std::vector<Span> &spans,bool cpu,bool strict) {
         for(size_t i=0;i<count;i++) require(std::isfinite(input[i]),"nonfinite segment input");
         for(const auto &span:spans) {
             std::fill_n(output.data(),count,std::numeric_limits<float>::quiet_NaN());
-            if(seed) require(moenet_seed_prefix(span.ctx.get(),pos),"segment warm prefix failed");
+            if(seed) require(moenet_seed_prefix_rows(span.ctx.get(),pos,limit),"segment warm prefix failed");
             span.decode(pos,rows,seed?pos:previous_end,input.data(),output.data());
             for(size_t i=0;i<count;i++) require(std::isfinite(output[i]),"invalid segment output");
             input.swap(output);

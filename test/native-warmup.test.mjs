@@ -56,8 +56,8 @@ struct Context {int end=0,seeds=0;};
 void llama_set_embeddings_nextn(Context*,bool,bool) {}
 Context *llama_get_memory(Context *c) {return c;}
 void llama_memory_clear(Context *c,bool all) {assert(all); c->end=0;}
-bool moenet_seed_prefix(Context *c,int at) {
-    assert((c->end==8 || c->end==16) && at>c->end);
+bool moenet_seed_prefix_rows(Context *c,int at,int tile) {
+    assert((tile==8 || tile==16) && c->end==tile && at>c->end);
     c->end=at; ++c->seeds;
     return true;
 }

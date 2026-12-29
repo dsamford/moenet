@@ -367,9 +367,45 @@ test('cache-only mTLS sessions negotiate per-card budgets without model transfer
   }
   assert.equal(transfers,2);
   assert.equal(checks.filter(s=>s==='linux').length,2);
+
+  await t.test('an alpha.8 worker omitting batch limits gets a legacy task for automatic settings',async t=>{
+    // Speak the old wire protocol directly so joinServer cannot advertise newer capabilities.
+    const {connect}=await import('node:tls');
+    const {reader}=await import('../runtime/wan/transport.mjs');
+    const load=file=>readFile(join(client,'worker-tls',file));
+    const socket=connect({host,port,servername:'coordinator.moenet.test',ALPNProtocols:['moenet-cache/1'],
+      ca:await load('ca.crt'),cert:await load('linux.crt'),key:await load('linux.key')});
+    t.after(()=>socket.destroy());
+    await limit(once(socket,'secureConnect'),deadline);
+    const read=reader(socket);
+    const get=async()=>JSON.parse(await limit(read((await limit(read(4),deadline)).readUInt32BE()),deadline));
+    const put=async msg=>{
+      const body=Buffer.from(JSON.stringify(msg)),length=Buffer.alloc(4);
+      length.writeUInt32BE(body.length);
+      await send(socket,Buffer.concat([length,body]));
+    };
+    await put({id,profile,allowInference:true,routing:1,sessionVersion:2});
+    assert.equal((await get()).accepted,true);
+    await put({cached:true,reusedBytes:38292870976,verifyMs:15});
+    assert.equal((await get()).ready,true);
+    await control(state,{id,command:'run',tokens:16384,rows:'auto',pipeline:'auto',out:join(root,'legacy.json')});
+    assert.deepEqual(await get(),{tokens:16384,capacity:16,warmPrefix:16384});
+    const {session}=await waitFor('running');
+    assert.deepEqual([session.rows,session.pipeline],[8,8]);
+    await put({devices:await probe({site:'linux',linuxDevices:['Vulkan0','Vulkan1']})});
+    assert.deepEqual((await get()).layerCounts,[9,9,10]);
+    assert.equal(String(await limit(read(2),deadline)),'ok');
+    await send(socket,Buffer.from('ok'));
+    await waitFor('offline');
+  });
 });
 
-test('resident worker reuses one authenticated route for 256 and 1024 and releases it explicitly',async t=>{
+for(const {name,rows,depth,options,counts} of [
+  {name:'resident worker reuses one authenticated route for 256 and 1024 and releases it explicitly',
+    rows:8,depth:8,options:{pipeline:8},counts:[9,9,10]},
+  {name:'resident MXFP4 negotiates 16 rows and auto depth, places by 16-row timings and retains both settings',
+    rows:16,depth:16,options:{rows:'16',pipeline:'auto'},counts:[9,13,6]}
+]) test(name,async t=>{
   const root=await mkdtemp(join(tmpdir(),'moenet-resident-')),state=join(root,'server'),client=join(root,'worker');
   const port=await freePort(),log=()=>{},profile='mxfp4',trials=[],opens=[],checks=[];
   const prepare=async (cfg,head,flexible)=>{
@@ -382,11 +418,13 @@ test('resident worker reuses one authenticated route for 256 and 1024 and releas
     async run(args,c){
       opens.push('windows');
       assert.equal(c.warmPrefix,16384);
-      assert.deepEqual(c.layerCounts,[9,9,10]);
+      assert.deepEqual(c.layerCounts,counts);
+      assert.deepEqual([c.rows,c.pipeline],[rows,depth]);
+      if(rows===16) assert.deepEqual(c.placement.devices.slice(1).map(d=>d.layerMs),[1,2]);
       assert.equal(c.capacity,4096);
       for(let task=args;task;task=await c.nextRequest(task.out)){
         trials.push(task['output-tokens']);
-        assert.equal(task.pipeline,8);
+        assert.deepEqual([task.rows,task.pipeline],[rows,depth]);
         await send(c.socket,Buffer.from('go'));
         assert.equal(String(await c.read(2)),'ok');
       }
@@ -395,6 +433,8 @@ test('resident worker reuses one authenticated route for 256 and 1024 and releas
   const hooks={log,prepare,probe,receiveFiles:transfer,async run(args,c){
     opens.push('linux');
     assert.equal(c.warmPrefix,16384);
+    assert.deepEqual([c.rows,c.pipeline],[rows,depth]);
+    assert.deepEqual(c.layerCounts,counts);
     assert.equal(c.capacity,4096);
     assert.equal(c.resident,true);
     for(let i=0;i<2;i++){
@@ -419,16 +459,18 @@ test('resident worker reuses one authenticated route for 256 and 1024 and releas
   await waitFor('offline');
   const opts={state:client,profile,resident:true,'allow-inference':true};
   await assert.rejects(joinServer(opts,hooks),/cache-only/);
-  const job=joinServer({...opts,'cache-only':true},hooks);
+  // Reverse the two cards' speeds between batch sizes so stale costs give a different cut.
+  const job=joinServer({...opts,'cache-only':true,...(rows===16&&{'layer-ms':'Vulkan0=2:1,Vulkan1=1:2'})},hooks);
   await waitFor('ready');
-  const task={command:'run',tokens:16384,id,outputTokens:256,pipeline:8,out:join(root,'a.json')};
+  const task={command:'run',tokens:16384,id,outputTokens:256,out:join(root,'a.json')};
   await assert.rejects(control(state,{...task,outputTokens:4097}),/output/);
-  await control(state,task);
+  await control(state,{...task,...options});
   const live=await waitFor('resident',1);
   assert.ok(live.idleUntil>Date.now());
-  for(const bad of [{tokens:8192},{pipeline:5},{warmup:false}])
+  assert.deepEqual([live.session.rows,live.session.pipeline],[rows,depth]);
+  for(const bad of [{tokens:8192},{pipeline:5},{rows:rows===16?8:16},{warmup:false}])
     await assert.rejects(control(state,{...task,...bad}),/Resident/);
-  await control(state,{...task,out:join(root,'b.json'),outputTokens:1024,pipeline:undefined});
+  await control(state,{...task,out:join(root,'b.json'),outputTokens:1024});
   await waitFor('resident',2);
   await control(state,{command:'release',id});
   await limit(job,deadline);

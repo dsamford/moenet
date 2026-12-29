@@ -1,4 +1,7 @@
 import test from 'node:test';
+import {execFileSync} from 'node:child_process';
+import {fileURLToPath} from 'node:url';
+import {checkPrefill} from '../runtime/wan/decoder.mjs';
 import {gpuPipeline} from '../runtime/wan/lanes.mjs';
 import {maxContext} from '../runtime/wan/network.mjs';
 
@@ -165,6 +168,20 @@ test('16 rows and deeper pipelines are agreed, bound in the handshake and never 
   assert.equal(b.sites.windows.estimatedWeightAndStateBytes,a.sites.windows.estimatedWeightAndStateBytes);
 });
 
+test('the CLI validates and describes the requested batch shape before GPU admission',()=>{
+  const cwd=fileURLToPath(new URL('../',import.meta.url));
+  const describe=(tokens,rows,depth)=>JSON.parse(execFileSync(process.execPath,[
+    'tools/gpu-cli.mjs','describe','--config','examples/gpu-windows.json','--tokens',String(tokens),
+    '--rows',rows,'--pipeline',depth],{cwd,encoding:'utf8'}));
+  const plan=describe(16384,'16','12');
+  assert.deepEqual([plan.prefillRows,plan.prefillBatches,plan.pipeline],[16,1024,12]);
+  const full=describe(1000000,'auto','auto');
+  assert.deepEqual([full.prefillRows,full.prefillBatches,full.pipeline],[8,125000,16]);
+  assert.throws(()=>siteConfig(single,16384,16,{depth:0}),/depth/);
+  checkPrefill({},1,false,8); // An alpha.8 decoder omits batchRows.
+  assert.throws(()=>checkPrefill({batchRows:16},1,false,8),/8 prompt rows/);
+});
+
 test('offline site descriptions show effective settings without exposing credential paths',()=>{
   for(const config of [single,dual]) {
     const summary=describeSite(config,16384);
@@ -245,10 +262,24 @@ for(const config of [single,dual]) test('offline audit separates parity from cov
   const large=Array.from({length:1024},(_,i)=>[i*16,16]).concat(batches.slice(2048));
   Object.assign(wide.network,{groupPositions:large.map(b=>b[0]),groupRows:large.map(b=>b[1])});
   for(const w of wide.network.workers) w.calls=large.length;
-  const compared=evidence(wide,fixture,plan16,owners,ref);
+  const owners16=siteConfig(config,16384,16,{rows:16}).owners;
+  assert.throws(()=>evidence(wide,fixture,plan16,owners,ref),/batch size/);
+  const compare=()=>evidence(wide,fixture,plan16,owners16,ref);
+  const compared=compare();
   assert.equal(compared.localParity,null);
   assert.equal(compared.comparison.equal,null);
   assert.equal(compared.comparison.firstPrefixTokenDifference,null);
+  assert.equal(compared.comparison.tokensMatch,true); // hash drift only
+  wide.prefixes[0][1]^=1;
+  assert.equal(compare().comparison.firstPrefixTokenDifference,64);
+  assert.equal(compare().comparison.tokensMatch,false);
+  wide.prefixes[0][1]^=1;
+  wide.tokens[0]^=1;
+  wide.prefixes.at(-1)[1]=wide.tokens[0];
+  const mismatch=compare();
+  assert.equal(mismatch.localParity,null);
+  assert.equal(mismatch.comparison.firstTokenDifference,0);
+  assert.equal(mismatch.comparison.tokensMatch,false);
   assert.throws(()=>evidence(wide,fixture,plan,owners,ref));
   row.network.groupPositions[2048]--;
   assert.throws(()=>check(ref));

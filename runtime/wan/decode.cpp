@@ -13,6 +13,7 @@
 #include "shader-log.hpp"
 extern "C" __declspec(dllimport) size_t moenet_cache_bytes(const llama_context *);
 #include <algorithm>
+#include <charconv>
 #include <chrono>
 #include <cmath>
 #include <cstring>
@@ -25,7 +26,7 @@ extern "C" __declspec(dllimport) size_t moenet_cache_bytes(const llama_context *
 #include <deque>
 
 extern "C" __declspec(dllimport) void moenet_segments(int);
-extern "C" __declspec(dllimport) bool moenet_seed_prefix(llama_context *,int);
+extern "C" __declspec(dllimport) bool moenet_seed_prefix_rows(llama_context *,int,int);
 extern "C" __declspec(dllimport) void moenet_batch(int,int,float *,float *);
 extern "C" __declspec(dllimport) bool moenet_captured();
 extern "C" __declspec(dllimport) void moenet_phase(int);
@@ -164,8 +165,8 @@ struct Engine {
         if(prefix) {
             const int at=prefix-tile;
             require(!split || split->pending.empty(),"bad warm-up order");
-            require(moenet_seed_prefix(ctx,at) && moenet_seed_prefix(head->ctx.get(),at) &&
-                    (!split || moenet_seed_prefix(split->ctx.get(),at)),"coordinator warm prefix failed");
+            require(moenet_seed_prefix_rows(ctx,at,tile) && moenet_seed_prefix_rows(head->ctx.get(),at,tile) &&
+                    (!split || moenet_seed_prefix_rows(split->ctx.get(),at,tile)),"coordinator warm prefix failed");
             std::fill(head->carry.begin(),head->carry.end(),0.f);
             decode(xs,false,at);
             head->commit(ctx,xs,at,tile);
@@ -466,8 +467,10 @@ int main(int argc,char **argv) {
         }
         int depth=1;
         if(const char *value=std::getenv("MOENET_PIPELINE")) {
-            depth=std::atoi(value);
-            require(depth>=1 && depth<=16 && std::to_string(depth)==value,"MOENET_PIPELINE must be 1 to 16");
+            const auto end=value+std::strlen(value);
+            const auto parsed=std::from_chars(value,end,depth);
+            require(parsed.ec==std::errc{} && parsed.ptr==end && value[0]!='0' &&
+                    depth>=1 && depth<=16,"MOENET_PIPELINE must be 1 to 16");
         }
         require(depth==1 || (argc==4 && std::getenv("MOENET_SEGMENTS") && std::getenv("MOENET_CHAIN")),
                 "pipelining requires the MTP chain");

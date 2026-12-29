@@ -130,8 +130,11 @@ export async function startGpuListener(manifest,site,dir,open=launch,channel) {
   const {endpoint,owners}=site;
   const timeout=endpoint.timeoutMs;
   const listener=channel?null:await listenChain(endpoint);
+  const flow=lanes();
   let socket,reload=false;
   async function close() {
+    // Closing the socket alone leaves a full queue waiting for its oldest reply.
+    flow.fail(Error('GPU site listener closed'));
     if(!reload) socket?.destroy();
     await Promise.all([listener?.close(),pool.close()]);
   }
@@ -147,7 +150,7 @@ export async function startGpuListener(manifest,site,dir,open=launch,channel) {
       // coordinator chooses how many frames are in flight. Reading stops at
       // the agreed depth, which leaves any excess to TCP flow control.
       const depth=owners[0].depth??legacyPipeline;
-      const flow=lanes(),compute=pool.pipeline(flow),reply=flow.lane();
+      const compute=pool.pipeline(flow),reply=flow.lane();
       const pending=[];
       const next=job=>limit(flow.guard(job),timeout);
       let seq=0,checked=0;
@@ -218,9 +221,12 @@ function record(owners,profile) {
 
 // With depth 1 each frame finishes before the next is admitted. A larger depth
 // overlaps the local GPU, both directions of the link and the remote site. The
-// wire format and frame order are the same, so the peer needs no agreement.
+// legacy hello covers depths up to 8. Deeper queues require an exact match.
 export async function connectGpuSite(manifest,site,dir,open=launch,channel,depth=1) {
   pipelineDepth(depth);
+  const advertised=site.owners?.[0]?.depth??legacyPipeline;
+  if((depth>legacyPipeline||advertised>legacyPipeline)&&depth!==advertised)
+    throw Error('GPU pipeline depth does not match the site handshake');
   const pool=await localWorkers(manifest,site,dir,true,open);
   const {endpoint,owners}=site;
   const timeout=endpoint.timeoutMs;

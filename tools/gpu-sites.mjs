@@ -92,7 +92,9 @@ export function describeSite(config,tokens,outputCap=stageCap,limits={}) {
       // Only live preflight can determine free memory and effective slack.
       ...(limit!==undefined?{vramLimitBytes:limit,remainingUnderLimitBytes:limit-budget.estimatedVramBytes}:{})};
   });
-  return {site:config.site,profile:plan.profile,promptTokens:tokens,context,roles,network:config.network};
+  return {site:config.site,profile:plan.profile,promptTokens:tokens,context,
+    prefillRows:plan.prefillRows,prefillBatches:plan.prefillBatches,pipeline:gpuPipeline(limits.depth),
+    roles,network:config.network};
 }
 
 async function checkFile(path,bytes,hash) {
@@ -194,6 +196,7 @@ export function evidence(row,fixture,plan,owners,reference) {
   validateGroups(owners,plan.profile);
   assert.equal(owners[0].promptTokens,plan.promptTokens);
   assert.equal(owners[0].context,plan.context);
+  assert.equal(owners[0].rows??defaultRows,plan.prefillRows,'GPU owners and plan disagree on batch size');
   assert.equal(workers.length,owners.length);
   assert.equal(owners.length,1+plan.sites.linux.gpus.length);
   const coverage=workers.map(({blocks,device,calls},i)=>{
@@ -207,10 +210,16 @@ export function evidence(row,fixture,plan,owners,reference) {
   // References use the arithmetic of 8-row batches. Another batch size rounds
   // differently, so compare its tokens only and claim no parity either way.
   const comparable=plan.prefillRows===defaultRows;
-  const comparison=!reference?null:comparable?{...parity(reference,row),
-    firstPrefixDifference:firstPrefixDifference(reference,row,promptTokens)}:
-    {equal:null,hashesComparable:false,firstTokenDifference:parity(reference,row).firstTokenDifference,
-      firstPrefixTokenDifference:reference.prefixes.find(([,token],i)=>token!==prefixes[i][1])?.[0]??null};
+  let comparison=null;
+  if(reference) {
+    const result=parity(reference,row);
+    if(comparable) comparison={...result,firstPrefixDifference:firstPrefixDifference(reference,row,promptTokens)};
+    else {
+      const firstPrefixTokenDifference=reference.prefixes.find(([,token],i)=>token!==prefixes[i][1])?.[0]??null;
+      comparison={equal:null,hashesComparable:false,firstTokenDifference:result.firstTokenDifference,
+        firstPrefixTokenDifference,tokensMatch:result.firstTokenDifference===null&&firstPrefixTokenDifference===null};
+    }
+  }
   return {kind:'moenet-strict-gpu-v2',context:plan.context,strictGpu:true,modelSha256:plan.modelSha256,
     headSha256:mtp.sha256,promptSha256:sha(fixture.inputs.check),promptTokens,
     prefillRows:plan.prefillRows,coverage,prefixes,tokens,logitHashes,text,stop,
@@ -257,7 +266,7 @@ export async function runSite(values,channel) {
   const warmPrefix=channel?.warmPrefix??(warmup&&outputCap>stageCap&&tokens>2048?Math.min(tokens,site.context-16):0);
   if(warmPrefix) for(const owner of site.owners) owner.warmPrefix=warmPrefix;
   if(channel?.cache) site.afterLaunch=()=>channel.cache.recheck();
-  console.error(JSON.stringify({site:config.site,gpu,promptTokens:tokens,context:site.context,preflight:'passed'}));
+  console.error(JSON.stringify({site:config.site,gpu,promptTokens:tokens,context:site.context,prefillRows:rows,pipeline,preflight:'passed'}));
   if(check) return;
 
   let localGpuAtLaunch;
@@ -317,7 +326,7 @@ export async function runSite(values,channel) {
         prefillRows:report.prefillRows,pipeline:report.pipeline,warmup:report.warmup,promptTokens:tokens,generated:report.tokens.length,
         stop:row.stop,checkpoints:report.prefixes.length,localParity:report.localParity,
         comparison:report.comparison,recovery:report.quality?.recovery,coverage:report.quality?.coverage?.mentioned});
-      if(report.localParity===false&&!channel) process.exitCode=2;
+      if(!channel&&(report.localParity===false||report.comparison?.tokensMatch===false)) process.exitCode=2;
       // Keep the validated route, model weights, compiled kernels and contexts.
       // Each decoder command clears its own KV, MTP and recurrent state. The
       // first frame at position zero clears the remote workers' state too.

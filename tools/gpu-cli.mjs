@@ -30,7 +30,8 @@ const help=[
   '  run CODE --tokens 16384 [--output-tokens 2-4096] --out FILE [--reference FILE] [--pipeline 1-16|auto] [--rows 8|16|auto] [--warm-up | --no-warm-up]',
   '  Windows run and execute default to warm-up and --pipeline '+defaultGpuPipeline+' and --rows 8 (tokens per batch). auto takes the most that both sites allow.',
   '  inventory | verify | setup --help',
-  '  describe | check | execute  --config FILE --tokens N [--output-tokens N] [--pipeline N] [--rows N] [--reference FILE --out FILE] [--warm-up | --no-warm-up]',
+  '  describe | check | execute  --config FILE --tokens N [--output-tokens N] [--pipeline 1-16|auto] [--rows 8|16|auto]',
+  '  Windows execute also requires --out FILE and accepts --reference FILE and --warm-up | --no-warm-up',
   '  Registration defaults to TCP '+defaultPort+' and state directory '+defaultState+'.',
   '  Use --state DIR for separate identities. Confirm worker codes over a trusted channel.',
   '  Approval authorizes transfer of the assigned model layers. No GPU runs at registration.'
@@ -69,7 +70,7 @@ async function main([command,...args]) {
     '--worker':['full-cache','resident','cache-only','layer-ms','profile','vram-limit','model-dir','state','sync-only','allow-inference'],
     run:['tokens','output-tokens','out','reference','pipeline','rows','warm-up','no-warm-up','state'],watch:['state'],list:['state'],stop:['state'],
     release:['state'],approve:['state'],deny:['state'],revoke:['state'],
-    check:['config','tokens','output-tokens','rows'],describe:['config','tokens','output-tokens','rows'],execute:['config','tokens','output-tokens','out','reference','pipeline','rows','warm-up','no-warm-up']
+    check:['config','tokens','output-tokens','pipeline','rows'],describe:['config','tokens','output-tokens','pipeline','rows'],execute:['config','tokens','output-tokens','out','reference','pipeline','rows','warm-up','no-warm-up']
   };
   if(!Object.hasOwn(commands,command)) throw Error('Unknown command. Run --help');
   const positional=['--join','release','approve','deny','revoke','run'].includes(command);

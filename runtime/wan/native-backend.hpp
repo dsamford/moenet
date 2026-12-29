@@ -26,9 +26,9 @@ namespace moenet_native {
 // allowed only where they need no more than 8 rows do there.
 inline int gpu_rows() {
     const char *value=std::getenv("MOENET_GPU_ROWS");
-    if(!value) return 8;
+    if(!value || std::string_view(value)=="8") return 8;
     if(std::string_view(value)!="16" || context_size()>max_context/2)
-        throw std::runtime_error("MOENET_GPU_ROWS must be 16 and fit the context");
+        throw std::runtime_error("MOENET_GPU_ROWS must be 8 or 16 and fit the context");
     return 16;
 }
 inline ggml_backend_dev_t strict_device(const char *name) {

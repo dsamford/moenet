@@ -145,8 +145,8 @@ export function validateRecovery(ref,row) {
     throw Error('Forced recovery did not reproduce local greedy decisions');
 }
 
-export function checkPrefill(ready,pipeline,warmup,rows=defaultRows) {
-  if(rows!==defaultRows&&ready.batchRows!==rows) throw Error('Rebuild the native decoder for '+rows+' prompt rows per batch');
+export function checkPrefill(ready,pipeline,warmup,rows) {
+  if(rows!==undefined&&(ready.batchRows??defaultRows)!==rows) throw Error('Rebuild the native decoder for '+rows+' prompt rows per batch');
   if((ready.pipeline??1)!==pipeline) throw Error('Rebuild the native decoder for pipelined prefill');
   if((ready.warmup??false)!==warmup) throw Error('Native decoder did not confirm the requested warm-up setting');
 }
@@ -239,7 +239,7 @@ export async function openDecoder(file,threads,cluster,head,inputs=prompts,conte
   try {
     const ready=await read();
     if(ready.context!==context) throw Error('Rebuild the decoder for the requested context');
-    checkPrefill(ready,pipeline,warmup,rows);
+    checkPrefill(ready,pipeline,warmup,strict?rows:undefined);
     if(warmPrefix&&(ready.warmupPrefix!==warmPrefix||ready.warmupBatches!==7))
       throw Error('Native decoder did not confirm the long warm-up prefix');
     if(strictDevice&&(ready.gpuGuard!==1||ready.cpuProfile!=='automatic'||ready.reference!==false))
