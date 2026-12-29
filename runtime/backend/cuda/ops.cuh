@@ -201,7 +201,7 @@ struct attn_args {
     uint32_t pos;
     const int *counts;           // null, or for a check: keys of each row, all taken from `pick`
 };
-constexpr int CHUNK = 256;       // keys of one partial sum of values
+constexpr int CHUNK = 64;        // keys of one partial sum of values
 constexpr int MAX_HEADS = 32;
 
 __global__ void cache_kernel(const attn_args p) {
@@ -364,22 +364,40 @@ struct route_args {
 // The `used` largest p + bias of a row, ties to the lowest id. A block a row.
 __global__ void route_kernel(const route_args p) {
     extern __shared__ float s[];
-    const int t = blockIdx.x, tid = threadIdx.x;
+    const int t = blockIdx.x, tid = threadIdx.x, warp = tid >> 5, warps = blockDim.x >> 5;
     const float *z = p.z + (int64_t)t * p.N;
-    for (int e = tid; e < p.N; e += blockDim.x) s[e] = sigmoid(z[e]) + p.bias[e];
-    __syncthreads();
+    for (int e = tid; e < p.N; e += blockDim.x) s[e] = fmaxf(sigmoid(z[e]) + p.bias[e], -FLT_MAX); // -INFINITY: taken
     int *ids = p.ids + (int64_t)t * p.used;
-    float *w = p.w + (int64_t)t * p.used, *kept = s + p.N; // kept[e]: 1 when expert e is used
-    for (int e = tid; e < p.N; e += blockDim.x) {
-        int before = 0;
-        for (int i = 0; i < p.N; i++) before += s[i] > s[e] || (s[i] == s[e] && i < e);
-        kept[e] = before < p.used ? 1.0f : 0.0f;
+    float *w = p.w + (int64_t)t * p.used, *best = s + p.N; // best[warp]: the largest score a warp still has
+    int *where = (int *)(best + warps);
+    for (int i = 0; i < p.used; i++) {
+        // The warps' best scores, then the best of those. Equal scores go to the lowest id.
+        float v = -INFINITY;
+        int id = p.N;
+        __syncthreads();
+        for (int e = tid; e < p.N; e += blockDim.x) if (s[e] > v) { v = s[e]; id = e; }
+        const float top = warp_max(v);
+        id = warp_min(v == top ? id : p.N);
+        if ((tid & 31) == 0) { best[warp] = top; where[warp] = id; }
+        __syncthreads();
+        v = tid < warps ? best[tid] : -INFINITY;
+        id = tid < warps ? where[tid] : p.N;
+        if (tid < 32) {
+            const float all = warp_max(v);
+            id = warp_min(v == all ? id : p.N);
+            if (tid == 0) { ids[i] = id; s[id] = -INFINITY; }
+        }
     }
     __syncthreads();
     if (tid) return;
+    for (int i = 1; i < p.used; i++) { // ascending ids
+        const int id = ids[i];
+        int k = i;
+        while (k > 0 && ids[k - 1] > id) { ids[k] = ids[k - 1]; k--; }
+        ids[k] = id;
+    }
     float sum = 0.0f;
-    int n = 0;
-    for (int e = 0; e < p.N && n < p.used; e++) if (kept[e] != 0.0f) { const float v = sigmoid(z[e]); ids[n] = e; w[n++] = v; sum += v; }
+    for (int i = 0; i < p.used; i++) sum += w[i] = sigmoid(z[ids[i]]);
     const float r = p.scale / fmaxf(sum, 6.103515625e-5f);
     for (int i = 0; i < p.used; i++) w[i] *= r;
 }

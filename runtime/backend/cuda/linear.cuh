@@ -15,6 +15,7 @@
 #pragma once
 #include <cuda_runtime.h>
 #include <cuda_fp16.h>
+#include <cfloat>
 #include <cstdint>
 
 namespace mnc {
@@ -66,6 +67,11 @@ template <class T> __device__ __forceinline__ T warp_sum(T v) {
 __device__ __forceinline__ float warp_max(float v) {
 #pragma unroll
     for (int i = 1; i < 32; i <<= 1) v = fmaxf(v, __shfl_xor_sync(0xffffffffu, v, i));
+    return v;
+}
+__device__ __forceinline__ int warp_min(int v) {
+#pragma unroll
+    for (int i = 1; i < 32; i <<= 1) v = min(v, __shfl_xor_sync(0xffffffffu, v, i));
     return v;
 }
 // Run-time quantization of 32 values, one a lane. The build must keep

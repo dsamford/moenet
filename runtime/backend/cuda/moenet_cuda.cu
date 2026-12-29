@@ -482,7 +482,7 @@ struct mnb_segment {
         a.N = int(d.experts); a.used = int(d.experts_used); a.L = int(d.latent); a.rows = rows; a.width = 8;
         a.scale = d.expert_scale; a.eps = d.rms_eps;
         run({{&l.w.at("ffn_gate_inp.weight"), q, router.as<float>(), a.N}}, rows);
-        route_kernel<<<rows, 512, unsigned(a.N) * 8, q_()>>>(a);
+        route_kernel<<<rows, 512, unsigned(a.N) * 4 + 256, q_()>>>(a);
         cu(cudaGetLastError(), "router");
         return a;
     }
@@ -517,7 +517,7 @@ struct mnb_segment {
         a.read[a.reads] = l.vec(read); a.norm[a.reads] = l.vec(norm); a.out[a.reads++] = to;
     }
     void residual(const resid_args &a, int rows) {
-        resid_kernel<<<rows, 256, 0, q_()>>>(a);
+        resid_kernel<<<rows, 1024, 0, q_()>>>(a);
         cu(cudaGetLastError(), "residual streams");
     }
     void decode(int rows, const float *input, float *output) {
