@@ -29,8 +29,8 @@ PINNED = {
     DEPS / f"{NODE}-linux-x64.tar.xz": "d60acfe00a2932254bb0ad20e01b0d74397a0875595de719654b214f4b03f307",
     DEPS / OPENSSL: "1359ca71bb15cabd8104a0421eaf88af72e3fbaec56c8789fcb28678908e9a12",
     CACHE / "llama/ggml-vulkan.dll": "ddc60c5606c6018e32703955d93fe917952d634b434ca2e53d364125042e34a3",
-    CACHE / "linux-bundle-alpha8/moenet-segment": "3ce0aa4d82b48c7d2d65992487a867286c8d41e10dd3b0ca77ab52d7b7b3dee2",
-    CACHE / "linux-bundle-alpha8/moenet-vulkan-info": "2fa3f50b96a4db97c5fb16634c498da0467bbbd305ce32f52d888c1c4839ceb7",
+    CACHE / "linux-bundle-rows16/moenet-segment": "dca06b9ade51ecc8ec8d76573cb61fb41c7ff46f3fb90f482738c64c108189f2",
+    CACHE / "linux-bundle-rows16/moenet-vulkan-info": "2fa3f50b96a4db97c5fb16634c498da0467bbbd305ce32f52d888c1c4839ceb7",
     LLAMA / "LICENSE": "94f29bbed6a22c35b992c5c6ebf0e7c92f13b836b90f36f461c9cf2f0f1d010d",
     LLAMA / "licenses/LICENSE-jsonhpp": "c0d068392ea65358b798b8c165103560f06e9e3b38c4ab4e2d8810a7b931af86",
     LLAMA / "licenses/LICENSE-shaderc": "41441f1c0fbb0da00f21c706a4a7ef1bc1e83327161520d59f7ae75eaef3b256",
@@ -86,16 +86,27 @@ def snapshot(oid):
     return files
 
 
+# The JS advertises 16 rows. Reject stale native components before bundling
+# them, even when the previous worker already supports shader diagnostics.
+def check_native(name, data):
+    required = {
+        "moenet-decode.exe": (b"MOENET_WARMUP", b"MOENET_PIPELINE", b"warmup", b"MOENET_GPU_ROWS"),
+        "moenet-segment.exe": (b"MOENET_GPU_ROWS",),
+        "llama.dll": (b"moenet_submit", b"moenet_collect", b"moenet_phase", b"moenet_seed_prefix_rows"),
+        "moenet-segment": (b"MOENET_GPU_SHADERS", b"MOENET_GPU_ROWS"),
+    }
+    for marker in required.get(name, ()):
+        if marker not in data:
+            raise SystemExit(f"Rebuild {name} for 16-row GPU batches (missing {marker.decode()})")
+
+
 def windows(files):
     for name in WINDOWS_BUILD:
         data = (CACHE / "wan-build/bin/Release" / name).read_bytes()
         offset = int.from_bytes(data[60:64], "little")
         if not data.startswith(b"MZ") or data[offset:offset + 6] != b"PE\0\0\x64\x86":
             raise SystemExit(f"Expected x64 PE file: {name}")
-        if name == "moenet-decode.exe" and not all(s in data for s in (b"MOENET_WARMUP", b"MOENET_PIPELINE", b"warmup")):
-            raise SystemExit("Rebuild the Windows decoder with pipeline and warm-up support")
-        if name == "llama.dll" and not all(s in data for s in (b"moenet_submit", b"moenet_collect", b"moenet_phase")):
-            raise SystemExit("Rebuild the Windows library with the pipeline bridge")
+        check_native(name, data)
         files["bin/" + name] = data
     files["bin/ggml-vulkan.dll"] = (CACHE / "llama/ggml-vulkan.dll").read_bytes()
     with zipfile.ZipFile(DEPS / f"{NODE}-win-x64.zip") as z:
@@ -109,9 +120,8 @@ def windows(files):
 
 def linux(files):
     for name in ("moenet-segment", "moenet-vulkan-info"):
-        files["bin/" + name] = (CACHE / "linux-bundle-alpha8" / name).read_bytes()
-    if b"MOENET_GPU_SHADERS" not in files["bin/moenet-segment"]:
-        raise SystemExit("Build the Linux segment with the shader tracing patch")
+        files["bin/" + name] = (CACHE / "linux-bundle-rows16" / name).read_bytes()
+    check_native("moenet-segment", files["bin/moenet-segment"])
     # Stream past npm, headers and all other entries. Never extract a tarball onto disk.
     wanted = {f"{NODE}-linux-x64/bin/node": "bin/node", f"{NODE}-linux-x64/LICENSE": "notices/LICENSE-node"}
     with tarfile.open(DEPS / f"{NODE}-linux-x64.tar.xz", mode="r|xz") as archive:

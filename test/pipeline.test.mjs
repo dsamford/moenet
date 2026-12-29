@@ -22,9 +22,10 @@ import {runSite} from '../tools/gpu-sites.mjs';
 
 process.env.MOENET_GPU_TIMING='0'; // One test below turns the timing lines on.
 const host='127.0.0.1',timeoutMs=10000,rows=8;
+const wide={tokens:16384,limits:{rows:16,depth:16}};
 const sha=b=>createHash('sha256').update(b).digest('hex');
 
-async function deployment(t,{profile='iq2',dual=false}={}) {
+async function deployment(t,{profile='iq2',dual=false,tokens,limits}={}) {
   const model=gpuModel(profile);
   const dir=await mkdtemp(join(tmpdir(),'moenet-pipeline-'));
   t.after(()=>rm(dir,{recursive:true}));
@@ -39,7 +40,7 @@ async function deployment(t,{profile='iq2',dual=false}={}) {
     const suffix=dual?'-2gpu':'';
     const config=JSON.parse(await readFile(new URL('../examples/gpu-'+site+suffix+'.json',import.meta.url),'utf8'));
     config.network.linux.bind.host=config.network.linux.advertise.host=host;
-    return siteConfig({...config,profile,dir,tls:dir});
+    return siteConfig({...config,profile,dir,tls:dir},tokens,undefined,limits);
   }
   const windows=await plan('windows'),linux=await plan('linux');
   const tls=await labTls(1,true);
@@ -92,7 +93,8 @@ async function scripted(t,{manifest,windows,linux},serve) {
     const hello=await read(helloBytes);
     verifyGpuHello(hello,manifest,linux.owners);
     await send(socket,hello);
-    await serve({socket,next:()=>read(16+rows*segmentRowBytes),read});
+    const width=linux.owners[0].rows??rows;
+    await serve({socket,next:()=>read(16+width*segmentRowBytes),read});
   })();
   done.catch(()=>{});
   t.after(()=>listener.close());
@@ -111,12 +113,14 @@ test('native coordinator confirms depth and warm-up before accepting a trial',()
   assert.throws(()=>checkPrefill({},1,true),/warm-up/);
   assert.throws(()=>checkPrefill({pipeline:5,warmup:false},5,true),/warm-up/);
   assert.throws(()=>checkPrefill({pipeline:1,warmup:true},5,true),/pipelined/);
+  checkPrefill({batchRows:16},1,false,16);
+  for(const stale of [{},{batchRows:8}]) assert.throws(()=>checkPrefill(stale,1,false,16),/16 prompt rows/);
 });
 
-test('pipeline depth is an integer from 1 through 8',()=>{
+test('pipeline depth is an integer from 1 through 16',()=>{
   assert.equal(pipelineDepth(),1);
-  assert.equal(pipelineDepth(maxPipeline),8);
-  for(const bad of [0,9,1.5,'2',NaN,null]) assert.throws(()=>pipelineDepth(bad),/depth/);
+  assert.equal(pipelineDepth(maxPipeline),16);
+  for(const bad of [0,17,1.5,'2',NaN,null]) assert.throws(()=>pipelineDepth(bad),/depth/);
 });
 
 test('a lane keeps order and the first failure stops everything behind it',async()=>{
@@ -133,9 +137,19 @@ test('a lane keeps order and the first failure stops everything behind it',async
   assert.equal(seen.length,3);
 });
 
-for(const depth of [1,2,4,8]) {
+test('a deep route must match the depth in the site handshake before opening workers',async t=>{
+  const {windows,manifest,dir}=await deployment(t,wide);
+  const channel={socket:{write(){assert.fail('unexpected handshake');},destroy(){}}};
+  const connect=depth=>connectGpuSite(manifest,windows,dir,stage({}),channel,depth);
+  for(const depth of [1,8,9,15]) await assert.rejects(connect(depth),/pipeline depth.*handshake/);
+  for(const owner of windows.owners) delete owner.depth;
+  await assert.rejects(connect(16),/pipeline depth.*handshake/);
+});
+
+for(const depth of [1,2,4,8,16]) {
   test('ordered replies, positions and values at depth '+depth,async t=>{
-    const lab=await deployment(t),local={},remote={};
+    const lab=await deployment(t,depth===16?wide:undefined),local={},remote={};
+    const width=lab.windows.owners[0].rows??rows;
     const listener=await startGpuListener(lab.manifest,lab.linux,lab.dir,stage(remote,{ms:3}));
     t.after(()=>listener.close());
     lab.windows.endpoint.port=listener.port;
@@ -144,7 +158,7 @@ for(const depth of [1,2,4,8]) {
     let peak=0;
     for(let seq=1;seq<=count;seq++) {
       if(active.size===depth) await Promise.race(active);
-      const input=frame(seq);
+      const input=frame(seq,(seq-1)*width,width);
       const job=route.compute(input).then(reply=>{
         assert.ok(reply.equals(served(input)));
         active.delete(job);
@@ -158,8 +172,9 @@ for(const depth of [1,2,4,8]) {
     const order=Array.from({length:count},(_,i)=>i+1);
     assert.deepEqual(local.started,order);
     assert.deepEqual(remote.started,order);
-    const network=report.finish({promptTokens:count*rows,generatedTokens:1,steps:[]});
-    assert.deepEqual(network.groupPositions,order.map(i=>(i-1)*rows));
+    const network=report.finish({promptTokens:count*width,generatedTokens:1,steps:[]});
+    assert.deepEqual(network.groupPositions,order.map(i=>(i-1)*width));
+    assert.deepEqual(network.groupRows,order.map(()=>width));
     await route.close();
     await limit(listener.done,timeoutMs);
   });
@@ -294,6 +309,30 @@ for(const [name,serve] of Object.entries(faults)) {
   });
 }
 
+test('a bad first reply rejects all 16 wide batches in flight and closes the route',async t=>{
+  const lab=await deployment(t,wide),local={};
+  const {depth,rows:width}=wide.limits;
+  const {done}=await scripted(t,lab,async({socket,next})=>{
+    let last;
+    for(let seq=1;seq<=depth;seq++) {
+      last=await next();
+      assert.equal(last.readUInt32LE(4),seq);
+    }
+    await send(socket,answer(last));
+  });
+  const route=await connectGpuSite(lab.manifest,lab.windows,lab.dir,stage(local),undefined,depth);
+  t.after(()=>route.close());
+  route.begin(profiles.loopback);
+  const results=await settle(Array.from({length:depth},(_,i)=>route.compute(frame(i+1,i*width,width))));
+  await done;
+  for(const r of results) {
+    assert.equal(r.status,'rejected');
+    assert.match(r.reason.message,/Wrong expert reply or sequence/);
+  }
+  assert.ok(local.closed);
+  await assert.rejects(route.compute(frame(depth+1,depth*width,width)));
+});
+
 test('a duplicate reply is delivered once and then ends the session',async t=>{
   const lab=await deployment(t);
   await scripted(t,lab,async({socket,next})=>{
@@ -346,6 +385,35 @@ test('closing the coordinator cancels every frame in flight on both sites',async
   await assert.rejects(limit(listener.done,timeoutMs));
   assert.deepEqual(remote.started,[1]);
   assert.ok(local.closed&&remote.closed);
+});
+
+test('stopping a full 16-batch listener cancels a blocked first worker without waiting for its deadline',async t=>{
+  const {manifest,linux,dir}=await deployment(t,wide),remote={};
+  const {depth,rows:width}=wide.limits;
+  const hello=gpuHello(manifest,linux.owners),packets=[hello];
+  for(let i=0;i<depth;i++) {
+    const b=frame(i+1,i*width,width);
+    b.writeUInt32LE(linux.owners[1].blocks[0],8);
+    packets.push(b.subarray(0,16),b.subarray(16));
+  }
+  const full=Promise.withResolvers(),blocked=new Promise(()=>{});
+  const channel={
+    socket:{write(b,done){assert.deepEqual(b,hello);done();},destroy(){}},
+    async read(n) {
+      const packet=packets.shift();
+      assert.equal(packet?.length,n);
+      if(!packets.length) full.resolve();
+      return packet;
+    }
+  };
+  const listener=await startGpuListener(manifest,linux,dir,stage(remote,{hold:()=>blocked}),channel);
+  t.after(()=>listener.close());
+  await limit(full.promise,5000);
+  await delay(0);
+  await listener.close();
+  await assert.rejects(limit(listener.done,1000),/listener closed/);
+  assert.deepEqual(remote.started,[1]);
+  assert.ok(remote.closed);
 });
 
 for(const [profile,segments,offsets] of [
@@ -431,16 +499,15 @@ test('the decoder pipe fails closed beyond its depth, on a sequence gap and on a
   }
 });
 
-test('the pipeline option is limited to Windows execution and its valid range',async t=>{
+test('warm-up is limited to Windows execution and both sites check the pipeline range',async t=>{
   const {dir}=await deployment(t);
   const file=join(dir,'site.json');
   for(const site of ['linux','windows']) {
     const config=JSON.parse(await readFile(new URL('../examples/gpu-'+site+'.json',import.meta.url),'utf8'));
     await writeFile(file,JSON.stringify(config));
     const base={config:file,tokens:'16384',execute:true,...(site==='windows'?{out:join(dir,'x.json')}:{})};
-    if(site==='linux') for(const extra of [{pipeline:'2'},{'warm-up':true}])
-      await assert.rejects(runSite({...base,...extra}),/Only Windows/);
-    else for(const bad of ['0','9','two']) await assert.rejects(runSite({...base,pipeline:bad}),/depth/);
+    if(site==='linux') await assert.rejects(runSite({...base,'warm-up':true}),/Only Windows/);
+    for(const bad of ['0','17','two']) await assert.rejects(runSite({...base,pipeline:bad}),/depth/);
   }
 });
 

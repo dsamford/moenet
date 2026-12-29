@@ -4,7 +4,7 @@
 // --listener choose the code of each end, so an alpha.3 checkout can play either role.
 // Usage: sim.mjs --depths 1,2,4,8 --decoder MS --local MS --remote MS [--shared-gpu]
 //        [--remote2 MS]  Second remote GPU in series, 7 + 7 layers.
-//        [--rows 8] [--batches 60] [--coordinator DIR] [--listener DIR]
+//        [--rows 8|16] [--batches 60] [--coordinator DIR] [--listener DIR]
 import assert from 'node:assert/strict';
 import {createHash} from 'node:crypto';
 import {once} from 'node:events';
@@ -15,6 +15,8 @@ import {join,resolve} from 'node:path';
 import {pathToFileURL} from 'node:url';
 import {parseArgs} from 'node:util';
 import {setTimeout as delay} from 'node:timers/promises';
+import {batchRows,defaultRows} from '../../runtime/wan/context.mjs';
+import {labSite} from './batches.mjs';
 
 const {values:v}=parseArgs({options:{...Object.fromEntries(['depths','decoder','local','remote','rows','batches',
   'coordinator','listener','port','remote2'].map(k=>[k,{type:'string'}])),'shared-gpu':{type:'boolean'}}});
@@ -26,9 +28,8 @@ const {startCluster,reader}=await from(v.coordinator,'runtime/wan/transport.mjs'
 const {startGpuListener}=await from(v.listener,'runtime/wan/gpu-site.mjs');
 const {labTls}=await from(null,'runtime/wan/lab-tls.mjs');
 const {profiles,routed,segmentRowBytes}=await from(null,'runtime/wan/network.mjs');
-const {siteConfig}=await from(null,'tools/gpu-plan.mjs');
 const {pinned}=await from(null,'runtime/wan/suite.mjs');
-const rows=Number(v.rows??8),count=Number(v.batches??60),port=Number(v.port??process.env.MOENET_LAB_PORT??0);
+const rows=batchRows(Number(v.rows??defaultRows)),count=Number(v.batches??60),port=Number(v.port??process.env.MOENET_LAB_PORT??0);
 if(!Number.isInteger(port)||port<0||port>65535) throw Error('Invalid lab port');
 const cost={decoder:Number(v.decoder),local:Number(v.local),remote:Number(v.remote)};
 const sha=b=>createHash('sha256').update(b).digest('hex');
@@ -40,11 +41,12 @@ for(let i=0;i<4;i++) {
   await writeFile(join(dir,'segment-'+i+'.gguf'),String(i));
   manifest.banks.push({file:'segment-'+i+'.gguf',blocks:routed.slice(i*7,i*7+7),bytes:1,sha256:sha(String(i)),tensors:i===1?225:240});
 }
-async function site(name) {
+async function site(name,depth) {
   const config=JSON.parse(await readFile(join(root,'examples/gpu-'+name+(v.remote2?'-2gpu':'')+'.json'),'utf8'));
   delete config.network.windows;
   config.network.linux.bind.host=config.network.linux.advertise.host='127.0.0.1';
-  return siteConfig({...config,dir,tls:dir});
+  // Simulated MSG1 positions wrap every 32768 tokens.
+  return labSite({...config,dir,tls:dir},{rows,depth,tokens:32768});
 }
 const tls=await labTls(1,true);
 
@@ -59,7 +61,7 @@ function gpu() {
 }
 
 async function trial(depth) {
-  const windows=await site('windows'),linux=await site('linux');
+  const windows=await site('windows',depth),linux=await site('linux',depth);
   Object.assign(linux.endpoint,tls.workers[0],{clientName:tls.clientName,port});
   Object.assign(windows.endpoint,tls.client,{servername:tls.workers[0].name,port});
   const card=gpu(),decoderCard=v['shared-gpu']?card:gpu(),remote=[gpu(),gpu()];
@@ -100,6 +102,7 @@ async function trial(depth) {
     }
     const reply=await read(bytes);
     assert.equal(reply.readUInt32LE(4),done+1);
+    assert.equal(reply.readUInt16LE(12),rows);
     assert.equal(reply.readFloatLE(16),done+28);
     await decoderCard(cost.decoder/2);
   }

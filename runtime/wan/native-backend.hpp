@@ -1,6 +1,7 @@
 #pragma once
 #include "llama.h"
 #include "ggml-backend.h"
+#include "segment-context.hpp"
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -21,8 +22,15 @@ extern "C" int moenet_gpu_guard_version();
 
 namespace moenet_native {
 // Bound graph scratch as well as prefill. With 16 heads at 1M keys,
-// a single 64-row FP32 attention score tensor would be 4 GiB.
-constexpr int gpu_rows=8;
+// a single 64-row FP32 attention score tensor would be 4 GiB. 16 rows are
+// allowed only where they need no more than 8 rows do there.
+inline int gpu_rows() {
+    const char *value=std::getenv("MOENET_GPU_ROWS");
+    if(!value || std::string_view(value)=="8") return 8;
+    if(std::string_view(value)!="16" || context_size()>max_context/2)
+        throw std::runtime_error("MOENET_GPU_ROWS must be 8 or 16 and fit the context");
+    return 16;
+}
 inline ggml_backend_dev_t strict_device(const char *name) {
     const std::string_view id(name);
     if (moenet_gpu_guard_version()!=1 || id.substr(0,6)!="Vulkan" || id.size()<=6 ||

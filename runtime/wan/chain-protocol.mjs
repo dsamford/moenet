@@ -1,6 +1,7 @@
 import {createHash,randomBytes} from 'node:crypto';
 import {gpuLayout,targetByHash} from './gpu-model.mjs';
-import {contextCode} from './context.mjs';
+import {batchRows,contextCode,defaultRows} from './context.mjs';
+import {legacyPipeline,pipelineDepth} from './lanes.mjs';
 import {segmentVersion} from './native-profile.mjs';
 import {routed,segmentRowBytes} from './network.mjs';
 
@@ -10,7 +11,7 @@ import {routed,segmentRowBytes} from './network.mjs';
 // devices[4] (u32 LE) | directed link rates[5] (f64 LE).
 export const helloBytes=112;
 const devicesAt=56,ratesAt=72;
-const legacyOutput=16;
+const legacyOutput=16,batchAt=88;
 
 function identity(m) {
   if(m?.version!==4||!Array.isArray(m.banks)||m.banks.length!==4) throw Error('Expected v4 chain manifest');
@@ -65,6 +66,8 @@ export function validateGroups(owners,profile) {
      (warmPrefix!==0&&(!Number.isSafeInteger(warmPrefix)||warmPrefix<=2048||
        warmPrefix>Math.min(promptTokens,context-16))))
     throw Error('Invalid GPU output capacity or warm-up prefix');
+  batchRows(owners[0].rows,context);
+  pipelineDepth(owners[0].depth);
   const same=(given,wanted)=>Array.isArray(given)&&given.length===wanted.length&&wanted.every((x,j)=>given[j]===x);
   for(const [i,{segments,blocks}] of layout.entries()) {
     const owner=owners[i];
@@ -74,7 +77,8 @@ export function validateGroups(owners,profile) {
        !Number.isSafeInteger(owner.promptTokens)||owner.promptTokens<1||owner.promptTokens>owner.context||
        (owner.outputCap===undefined?legacyOutput:owner.outputCap)!==outputCap||
        (owner.warmPrefix===undefined?0:owner.warmPrefix)!==warmPrefix||
-       owner.context!==owners[0].context||owner.promptTokens!==owners[0].promptTokens)
+       owner.context!==owners[0].context||owner.promptTokens!==owners[0].promptTokens||
+       owner.rows!==owners[0].rows||owner.depth!==owners[0].depth)
       throw Error('Invalid GPU worker group or stage');
     chainDevice(owner);
   }
@@ -98,6 +102,10 @@ function groupedHello(manifest,owners,nonce) {
   const {outputCap=legacyOutput,warmPrefix=0}=owners[0];
   if(outputCap!==legacyOutput||warmPrefix!==0) roles.push([outputCap,warmPrefix]);
   createHash('sha256').update(JSON.stringify(roles)).digest().copy(b,56);
+  // Zero means 8 rows and at most 8 batches in flight, as in alpha.8.
+  const {rows=0,depth=0}=owners[0];
+  b[batchAt]=rows;
+  b[batchAt+1]=depth;
   return b;
 }
 
@@ -108,6 +116,11 @@ export function gpuHello(manifest,owners) {
 export function verifyGpuHello(b,manifest,owners) {
   if(!Buffer.isBuffer(b)||b.length!==helloBytes||b.subarray(8,24).every(v=>v===0))
     throw Error('Malformed GPU site hello');
+  const {rows=defaultRows,depth=legacyPipeline}=owners[0];
+  const theirs=[b[batchAt]||defaultRows,b[batchAt+1]||legacyPipeline];
+  if(theirs[0]!==rows||theirs[1]!==depth)
+    throw Error('The coordinator uses '+theirs[0]+' rows and up to '+theirs[1]+' batches in flight, this site '+
+      rows+' and '+depth+'. Set the same --rows and --pipeline on both sites');
   if(!b.equals(groupedHello(manifest,owners,b.subarray(8,24))))
     throw Error('GPU site deployment or stage mismatch');
 }

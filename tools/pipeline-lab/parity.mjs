@@ -1,8 +1,8 @@
 // Lab only. Real model, one host: the native coordinator, both sites and a TLS
 // loopback link. Runs the same requests at each depth and compares every token
 // and logit digest. Usage: parity.mjs --dir CHAIN4 --head MTP --depths 1,4
-//   --rows N times other batch sizes on a GPU without the link, whose checks
-//   allow 8 rows. Those results are not expected to match 8-row results.
+//   --rows 8|16 times GPU batches without the link. Compare depths at
+//   the same batch size, since different sizes can round differently.
 //   --top prints the two best logits where methods differ.
 //   [--device CPU|Vulkan0] [--chars N | --stage 4096] [--prefix N] [--context N] [--greedy-only]
 import assert from 'node:assert/strict';
@@ -14,18 +14,23 @@ import {join} from 'node:path';
 import {createInterface} from 'node:readline';
 import {setTimeout as delay} from 'node:timers/promises';
 import {parseArgs} from 'node:util';
+import {batchRows,defaultRows} from '../../runtime/wan/context.mjs';
 import {connectGpuSite,startGpuListener} from '../../runtime/wan/gpu-site.mjs';
 import {labTls} from '../../runtime/wan/lab-tls.mjs';
-import {profiles,routed} from '../../runtime/wan/network.mjs';
+import {profiles,segmentRowBytes} from '../../runtime/wan/network.mjs';
 import {lanes} from '../../runtime/wan/lanes.mjs';
 import {launch as launchNative,startCluster} from '../../runtime/wan/transport.mjs';
-import {siteConfig} from '../gpu-plan.mjs';
-import {stageFixture} from '../native-long.mjs';
+import {stageContext,stageFixture} from '../native-long.mjs';
+import {checkPromptRows,labDecoderEnvironment,labSite} from './batches.mjs';
 
 const {values:v}=parseArgs({options:Object.fromEntries(['dir','head','depths','device','chars','stage','prefix',
   'context','threads','rows'].map(k=>[k,{type:'string'}]).concat([['greedy-only',{type:'boolean'}],['top',{type:'boolean'}],['warm-up',{type:'boolean'}]]))});
 process.env.MOENET_GPU_TIMING??='0'; // Set it to 1 for one line per batch.
-const device=v.device??'CPU',strict=device!=='CPU',threads=v.threads??'6',context=Number(v.context??4096);
+const device=v.device??'CPU',strict=device!=='CPU',threads=v.threads??'6';
+const tokens=v.stage===undefined?undefined:Number(v.stage);
+const context=Number(v.context??(tokens===undefined?4096:stageContext(tokens)));
+const prefillRows=batchRows(Number(v.rows??defaultRows),context);
+if(!strict&&prefillRows!==defaultRows) throw Error('16 prompt rows require a Vulkan device');
 const root=join(homedir(),'.cache',strict?'moenet-pipeline-lab-vulkan':'moenet-pipeline-lab');
 function launch(owner,path,n,options={}) {
   return launchNative(owner,path,n,{...options,lab:true});
@@ -53,12 +58,11 @@ function openCpu(owner,path,_,{secondModel}) {
   };
 }
 
-async function site(name) {
+async function site(name,depth) {
   const config=JSON.parse(await readFile(new URL('../../examples/gpu-'+name+'.json',import.meta.url),'utf8'));
   config.network.linux.bind.host=config.network.linux.advertise.host='127.0.0.1';
-  const plan=siteConfig({...config,dir:v.dir,tls:v.dir,windowsDevice:strict?device:'Vulkan0',linuxDevices:[strict?device:'Vulkan0']},4096);
-  for(const o of plan.owners) o.context=context;
-  return plan;
+  return labSite({...config,dir:v.dir,tls:v.dir,windowsDevice:strict?device:'Vulkan0',linuxDevices:[strict?device:'Vulkan0']},
+    {rows:prefillRows,depth,context,tokens});
 }
 
 // Both workers behind a plain in-process route, for batch-size timing only.
@@ -71,7 +75,7 @@ async function direct(owners,depth) {
     depth,timing,localPipe:true,
     begin(){timing.w0Ms=timing.w1Ms=0;timing.groupRows=[];return {finish:()=>timing};},
     compute(frame) {
-      timing.groupRows.push((frame.length-16)/36864);
+      timing.groupRows.push((frame.length-16)/segmentRowBytes);
       let result=Promise.resolve(Buffer.from(frame));
       for(const [i,w] of workers.entries()) {
         const input=result;
@@ -91,12 +95,11 @@ async function direct(owners,depth) {
 
 let cacheBytes;
 async function session(depth,requests) {
-  const windows=await site('windows'),linux=await site('linux');
+  const windows=await site('windows',depth),linux=await site('linux',depth);
   Object.assign(linux.endpoint,tls.workers[0],{clientName:tls.clientName,port:0});
   const open=strict?launch:openCpu;
   let listener,route;
-  if(v.rows) {
-    process.env.LAB_ROWS=v.rows;
+  if(strict&&v.rows!==undefined) {
     route=await direct(windows.owners,depth);
   } else {
     listener=await startGpuListener(manifest,linux,v.dir,open);
@@ -105,10 +108,11 @@ async function session(depth,requests) {
   }
   const hub=await startCluster(windows.owners,null,null,null,null,strict?route:{...route,localPipe:false});
   const {port,pipe,key,mask}=hub.bridge;
-  const env={...process.env,OMP_WAIT_POLICY:'PASSIVE',KMP_BLOCKTIME:'0',MOENET_SEGMENTS:'1',MOENET_COMPACT:'1',
-    MOENET_CHAIN:'1',MOENET_THIN:'1',MOENET_KEY:key,MOENET_MASK:mask,MOENET_CONTEXT:String(context),
-    MOENET_LONG_CHECK:'1',MOENET_GPU_TIMING:'1',...(v.top?{LAB_TOP:'1'}:{}),...(v['warm-up']?{MOENET_WARMUP:'1'}:{}),...(v.rows?{LAB_ROWS:v.rows}:{}),MOENET_PIPELINE:String(depth),...(v.prefix?{MOENET_PREFIX_CHECK:v.prefix}:{}),
-    ...(strict?{MOENET_STRICT_GPU:device,MOENET_PIPE:'\\\\.\\pipe\\'+pipe.split('/').at(-1)}:
+  const env={...labDecoderEnvironment(strict?device:undefined,windows.owners[0],depth),MOENET_SEGMENTS:'1',MOENET_COMPACT:'1',
+    MOENET_CHAIN:'1',MOENET_THIN:'1',MOENET_KEY:key,MOENET_MASK:mask,
+    MOENET_LONG_CHECK:'1',MOENET_GPU_TIMING:'1',...(v.top?{LAB_TOP:'1'}:{}),...(v['warm-up']?{MOENET_WARMUP:'1'}:{}),
+    ...(v.prefix?{MOENET_PREFIX_CHECK:v.prefix}:{}),
+    ...(strict?{MOENET_PIPE:'\\\\.\\pipe\\'+pipe.split('/').at(-1)}:
       {MOENET_PORT:String(port),GGML_VK_VISIBLE_DEVICES:''})};
   const child=spawn(join(root,'build/bin/moenet-decode'),[join(v.dir,manifest.spine),strict?'2':threads,v.head],{env});
   let diag='';
@@ -128,6 +132,7 @@ async function session(depth,requests) {
   try {
     const ready=await line();
     assert.equal(ready.pipeline,depth);
+    assert.equal(ready.batchRows,prefillRows,'rebuild the lab decoder for the requested prompt rows');
     cacheBytes??=ready.cacheBytes;
     assert.equal(ready.cacheBytes,cacheBytes,'coordinator cache changed with pipeline depth');
     assert.equal(ready.warmup,Boolean(v['warm-up']));
@@ -144,7 +149,8 @@ async function session(depth,requests) {
       }
       // Checks batch sizes, positions, commits and rollbacks against the trace.
       const network=hub.end(row);
-      console.error(JSON.stringify({depth,method:row.method,promptTokens:row.promptTokens,firstTokenMs:Math.round(row.firstTokenMs),
+      checkPromptRows(network.groupRows,row.promptTokens,prefillRows);
+      console.error(JSON.stringify({depth,prefillRows,method:row.method,promptTokens:row.promptTokens,firstTokenMs:Math.round(row.firstTokenMs),
         wallMs:Math.round(performance.now()-start),batches:network.groupRows.length,cacheBytes:ready.cacheBytes,
         steps:row.steps.map(s=>s.draft+'/'+s.accepted).join(' '),route:route.timing}));
       rows.push(row);
@@ -159,7 +165,7 @@ async function session(depth,requests) {
   return rows.map(({method,promptTokens,tokens,logitHashes,prefixes,stop,top})=>({method,promptTokens,tokens,logitHashes,prefixes,stop,top}));
 }
 
-const text=v.stage?(await stageFixture(Number(v.stage))).inputs.check:
+const text=tokens!==undefined?(await stageFixture(tokens)).inputs.check:
   JSON.parse(await readFile(new URL('../paired-long.json',import.meta.url),'utf8')).handover.slice(0,Number(v.chars??1000));
 const greedy='0 14 '+text;
 // Forced acceptance of 0, 1, 2 and 3 drafts covers every rollback width.
