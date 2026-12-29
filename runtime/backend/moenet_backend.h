@@ -187,10 +187,14 @@ MNB_EXPORT void mnb_segment_destroy(mnb_segment *segment); /* NULL is allowed */
  * decode:   requires pos == end and pos + rows <= capacity; then end = pos + rows.
  *           The result is complete on return. After a failure the segment may
  *           only be reset or destroyed.
- * rollback: makes pos the new end, for end - pos <= max_rollback, when those rows
- *           were decoded since the last reset or seek. State must be BIT-IDENTICAL
+ * rollback: makes pos the new end. Allowed when pos <= end, pos is not below the
+ *           last reset or seek, and pos >= top - max_rollback, where top is the
+ *           largest end since then. Otherwise it fails and changes nothing. So
+ *           repeated rollbacks share one window. State must be BIT-IDENTICAL
  *           to never having decoded them: later output may not differ in any bit
- *           from the same later calls without the rolled-back rows.
+ *           from the same later calls without the rolled-back rows. A batch may
+ *           be rolled back in part, so a row's result and state must not depend on
+ *           how many rows are decoded together.
  * seek:     clears all state, then sets end = pos as if pos all-zero keys, values
  *           and index keys were cached. For warm-up only.
  * warm:     prepares every kernel and shape up to max_rows, then resets. */
@@ -221,6 +225,42 @@ MNB_EXPORT int mnb_segment_memory(mnb_segment *segment, mnb_memory *memory);
 #define MNB_CHECK_MIXER  2u
 #define MNB_CHECK_ROUTER 3u
 #define MNB_CHECK_FFN    4u
+/* Steps between the products, each from given inputs. Added after the freeze: the
+ * host treats "unknown check" as "not provided", never as passed.
+ *  CODES   any [rows, index] floats, index = K a multiple of 32 -> [K codes as floats,
+ *          K/32 values d], bit for bit.
+ *  LINEAR_CODES  like LINEAR, but from [K codes as floats, K/32 values d]. Q8_0 and
+ *          MXFP4 weights only.
+ *  ACT     any [rows, index] -> act of each value.
+ *  NORM    the named weight (attn_norm, ffn_pre_exp_norm, ffn_norm, ffn_routed_norm,
+ *          ssm_norm, indexer.k_norm, indexer.q_norm, each with ".weight"): the raw
+ *          vector -> its norm, as rms, per-head rms (ssm_norm) or norm with bias.
+ *  READ    hc_*_read.weight: [E*S] -> [E], without the norm after it.
+ *  WRITE   hc_attn_mix.weight or hc_ffn_mix.weight: [residual E*S, update E] -> [E*S].
+ *  CACHE   writes K, V and I ([2*head_dim + index_dim] per row, I after its norm) at
+ *          positions index.., rounded to binary16. Output: the values read back.
+ *          `end` does not change; use seek first and fill every position below end.
+ *  SELECT  row t stands for position end + t. [iq index_heads*index_dim, unscaled
+ *          indexer.proj output index_heads] -> [min(end+rows, index_top_k) chosen
+ *          positions, ascending, as floats, unused ones -1]. Positions end..end+rows-1
+ *          must be filled with CACHE too.
+ *  SCORES  the same input -> [end+rows] scores, -infinity for positions after the row's.
+ *  ATTEND  [Q heads*head_dim, chosen positions as SELECT returns them] -> the value
+ *          sums [heads*head_dim], before attn_output.
+ *  UPDATE  recurrent, from the state at `end`: [u, H V outputs of attn_gate, H of
+ *          ssm_alpha, H R of ssm_beta] -> [rows, H V] inputs of attn_output, followed
+ *          by the state M [H V D] after the last row. Stores state like MIXER. */
+#define MNB_CHECK_CODES  5u
+#define MNB_CHECK_LINEAR_CODES 6u
+#define MNB_CHECK_ACT    7u
+#define MNB_CHECK_NORM   8u
+#define MNB_CHECK_READ   9u
+#define MNB_CHECK_WRITE 10u
+#define MNB_CHECK_CACHE 11u
+#define MNB_CHECK_SELECT 12u
+#define MNB_CHECK_SCORES 13u
+#define MNB_CHECK_ATTEND 14u
+#define MNB_CHECK_UPDATE 15u
 typedef struct mnb_check_args {
     uint32_t struct_size;
     uint32_t op;                /* MNB_CHECK_* */
@@ -240,7 +280,8 @@ MNB_EXPORT int mnb_segment_check(mnb_segment *segment, const mnb_check_args *arg
  * may be reordered and fused; everything marked EXACT must match bit for bit.
  *
  * linear(W, x), W of type Q8_0 or MXFP4, per block b of 32 inputs:
- *     amax = max|x|;  d = fl32(amax/127);  r = d ? fl32(1/d) : 0          EXACT
+ *     amax = max|x|;  d = fl32(amax/127), or 0 if that is below 2^-126;
+ *     r = d ? fl32(1/d) : 0                                               EXACT
  *     a[j] = int8(round_half_even(fl32(x[j]*r)))                          EXACT
  *     s[n,b] = sum_j code(W)[n,b,j] * a[j]              int32             EXACT
  *     y[n] = sum_b s[n,b] * (scale(W)[n,b] * d[b])      binary32 or better
