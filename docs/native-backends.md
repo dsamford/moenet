@@ -145,6 +145,10 @@ So where the spread is wide, a rare error can hide below 1.5 times the spread. O
 correct code came close to that limit too (8.6e-3). The comparison of one-row and larger batches also finds this error,
 in the small model, because it depends on the batch. A rare error that doesn't would be hard to see.
 
+One trap for 32-bit kernels: the binary32 copy missed the 1e-5 limit for steps in the indexed attention of block 17, with
+1.9e-5. The cause is a single running total of the softmax weights over up to 2,048 keys. With only that total in binary64
+the error is 2.9e-6. Add the weights in several parts instead.
+
 An intermediate idea, a limit of 3 times the reference's own spread under last-bit changes, was dropped: it failed a
 CUDA result whose cause was proven, and a mistake in the self-test once made that limit so wide that it checked nothing.
 
