@@ -21,8 +21,8 @@ For a registered worker, follow the [MXFP4 quickstart](gpu-quickstart.md#native-
 | GPU in enrollment order | MXFP4 segments | Routed layers | 16,384 input tokens | 1,048,576 positions |
 |---|---|---:|---:|---:|
 | Windows RTX 5090 | Spine, MTP, 0 | 7 | 17.59 GiB | 22.19 GiB |
-| Linux R9700 first | 1 and blocks 20–23 of 2 | 10 | 17.13 GiB | 21.73 GiB |
-| Linux R9700 second | blocks 24–28 of 2 and 3 | 11 | 18.87 GiB | 23.47 GiB |
+| Linux R9700 first | 1 and blocks 20-23 of 2 | 10 | 17.13 GiB | 21.73 GiB |
+| Linux R9700 second | blocks 24-28 of 2 and 3 | 11 | 18.87 GiB | 23.47 GiB |
 
 These estimates include weights, logical state and one score matrix per attention graph. Leave room for additional allocations. The Windows portion ran a 128-token diagnostic at both window sizes. The remote stages were omitted and no generated output was evaluated. A full prompt at one million tokens is still unverified.
 
@@ -228,6 +228,8 @@ The line then has four more fields. `depth` is the configured limit. `inFlight` 
 `MOENET_GPU_PIPELINE`, printed once after the prompt, sums the coordinator's own time in the first blocks, submitting, waiting for replies and the last blocks. `MOENET_GPU_TIMING=0` turns off these lines too.
 
 Vulkan compiles shaders when an operation first needs them, so the first draft and verification batches after a prompt can stall. By default Windows warms up both sites. Use `--no-warm-up` for cold comparisons. The `--warm-up` setting runs a prefill batch, a draft and 4-row to 1-row batches with rollbacks through both sites before the request, then clears that state. It does not reach shapes used only beyond 2,048 cached positions. The JSON report records the native decoder's confirmed `pipeline` and `warmup` settings.
+
+When comparing trials, time each phase separately. For a registered cache-only trial, `transfer.prepareMs` covers verification before the worker becomes ready. The two hosts verify in parallel. The request clock starts after readiness. `timings.routeStartupMs` includes the handshake and segment startup on both sites. `timings.decoderReadyMs` includes `warmupMs`. Avoid counting warm-up twice. The first `startupBatches` exchanges use the WAN but do not count toward prompt or generation throughput. Alpha.5 writes the report before teardown.
 
 The optional Linux tools under `tools/pipeline-lab` use separate `~/.cache/moenet-pipeline-lab` and `~/.cache/moenet-pipeline-lab-vulkan` builds. The simulator uses an ephemeral loopback port by default. For traffic shaping in an isolated container, set `MOENET_LAB_PORT` for both the shaping script and simulator.
 
