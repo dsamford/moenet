@@ -69,9 +69,38 @@ untested on Windows.
 | CUDA library's host code | no Windows-specific code; the host compiler finds no non-standard C++ in it |
 
 Not checked: a build with Microsoft's compiler, nvcc on Windows, the search for Visual Studio, the CUDA library on Windows,
-any Blackwell card, and the segment worker in a moenet session. The worker is not connected to moenet yet: this is a test of
-the kernels only.
+any Blackwell card, and the segment worker in a moenet session on Windows.
 
 Sources, read on 2026-12-29: NVIDIA's CUDA Installation Guide for Microsoft Windows 13.5 (compilers, parts, driver) and CUDA
 release notes (driver 580 for 13.x); Microsoft Learn on `/fp`, `powershell.exe -File`, the MSVC command line and `TdrDelay`;
 the vswhere wiki; `nvcc --help` of 13.2.
+
+## After the self-test: a moenet session
+
+Continue only if the self-test passed. A release package already contains the four files. In a source checkout, build into
+`.cache\windows-native`, where the packager also looks, and copy the worker and the library next to moenet's own programs:
+
+```powershell
+powershell -ExecutionPolicy Bypass -File runtime\backend\cuda\build.ps1 -Out .cache\windows-native
+Copy-Item .cache\windows-native\moenet-segment-native.exe, .cache\windows-native\moenet_cuda.dll .cache\wan-engine
+```
+
+A release is built without `-Arch`, so that it contains the code for all supported cards.
+
+The commands below are for a release package. In a source checkout, use `node tools/gpu-cli.mjs` instead of `.\moenet.cmd`.
+
+1. `dumpbin /dependents .cache\windows-native\moenet_cuda.dll` in a Visual Studio prompt should list only DLLs of Windows
+   itself. `moenet_cpu.dll` may also need `VCOMP140.DLL`, which comes with the Visual C++ runtime. Nobody has checked this yet.
+2. `.\moenet.cmd inventory`. The `native` object must list the card under `cuda` with `"error":null`, its `arch`, its
+   `paths`, and a `deviceId` that names the same PCI address as the Vulkan list.
+3. Start the server with `--backend native`, with your usual options. It must print a line such as
+   `Vulkan0 native cuda worker (sm_120, path matrix, int8 expert inputs, library SHA-256 ...)`.
+4. Run a short prompt twice in one resident session, then the same prompt with a Vulkan server. The commands are in the
+   [quickstart](gpu-quickstart.md#start-a-native-session). Within the native session both runs must give the same tokens and
+   hashes. Between native and Vulkan the hashes will differ.
+5. Watch the dedicated and shared GPU memory in Task Manager. The CUDA worker shares the card with the Vulkan decoder, which
+   nobody has tried on any system. Shared memory must not grow while the worker loads.
+6. Only then add `--experts nvfp4`. The server's line must say `path fp4, nvfp4 expert inputs`.
+
+Useful to send back: the output of steps 1 to 3, the report files, and the server's standard error. **Look through them
+first:** the standard error can contain paths, and reports can contain text of the prompt.

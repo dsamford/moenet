@@ -64,6 +64,8 @@ for f in moenet-segment moenet-vulkan-info; do
 done
 ~~~
 
+The native HIP worker has [its own container build](native-backends.md#release-files), which needs no GPU and gives the same bytes on every machine.
+
 The release packager checks both files against the reviewed digests in [package-binaries.py](../tools/package-binaries.py). A different toolchain can produce different bytes. Rebuild the Windows decoder, worker and `llama.dll` together with `runtime/wan/build.ps1`. Verify the staged tree with `python tools/package-binaries.py --preview` on Windows before tagging a release.
 
 ## Before a remote session

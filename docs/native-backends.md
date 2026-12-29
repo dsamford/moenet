@@ -48,6 +48,46 @@ Vulkan and native device numbers can differ, and the JavaScript side starts ever
 `mnb_device_location`, which is what tells two equal cards apart. The fallback starts the
 untouched Vulkan worker before anything is read from the pipe. The CPU backend is never chosen automatically.
 
+These defaults matter only when somebody starts the worker by hand. In a session, `--backend native` makes the JavaScript
+side ([`gpu-native.mjs`](../runtime/wan/gpu-native.mjs)) read `--devices`, match every card by its PCI address, and set all
+three variables itself. Inherited `MNB_*` variables are removed. The worker must confirm backend, device and path on its
+`MOENET_GPU_DEVICE` line before the session starts, and nothing falls back. A backend without `mnb_device_location`
+cannot be used in a session. Options, model files and commands are in the
+[quickstart](gpu-quickstart.md#native-gpu-workers).
+
+**Peers.** The network protocol still names cards `Vulkan<N>`, so the other side may run anything, alpha.11 included. A site
+announces its workers (backend, path, expert format, file hashes) when it registers. An older server ignores the field, and
+an older worker is reported as `unreported`.
+
+**Memory in the planner.** Attention state is 1,280 bytes per position and block, as with Vulkan. A recurrent block takes
+`786,432 * (rollback + 2) + 67,584 * (rollback + rows + 4)` bytes, which is 8,902,656 with 7 positions and 16 rows. The
+formula is the HIP backend's allocation. `MOENET_GPU_MEMORY` prints what a worker really allocated.
+
+## Release files
+
+`runtime/backend/build-linux.sh` builds the Linux worker, `libmoenet_hip.so`, the CPU reference and the self-test into
+`.cache/linux-native`. It needs Docker and network access, but no GPU. The base image, Ubuntu's packages, AMD's signing key
+and the ROCm version are fixed in [`linux.Dockerfile`](../runtime/backend/linux.Dockerfile). Two builds from different folders and
+with different job counts gave identical files. The packager compares them with the SHA-256 values in
+[`package-binaries.py`](../tools/package-binaries.py), so after a change of the sources, build again and update those values.
+
+~~~bash
+bash runtime/backend/build-linux.sh      # CPUS=8 limits the load
+~~~
+
+A source checkout looks for the worker next to its [Vulkan build](linux-vulkan.md). To use the native one there:
+
+~~~bash
+cp .cache/linux-native/{moenet-segment-native,libmoenet_hip.so} "$HOME/.cache/moenet-phase0-vulkan/build/bin/"
+~~~
+
+The Windows files come from `runtime/backend/cuda/build.ps1` with `-Out .cache\windows-native`. They are not pinned, like the
+other Windows files built by the maintainer. The packager checks that worker and library are recent enough.
+
+At run time the Linux files need glibc 2.34, libstdc++ and the ROCm 10.1 runtime. The library looks for it in `/opt/rocm/lib`
+and `/opt/rocm/core-10.1/lib`, because the runtime package alone does not create the first. In a container with only
+`amdrocm-runtime10.1`, without a GPU, the library loaded. The Windows library contains the CUDA runtime.
+
 ## Paths
 
 Every backend starts with one **baseline** path that runs the whole model and uses only what all its targets have.
