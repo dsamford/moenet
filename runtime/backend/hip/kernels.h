@@ -92,23 +92,33 @@ __global__ __launch_bounds__(256) void codes_kernel(const float *__restrict__ x,
 }
 
 // ---- products of codes ----------------------------------------------------
-struct Product {
+// One launch does up to MAX_PARTS weights of one type on the same input.
+constexpr uint32_t MAX_PARTS=6;
+struct Part {
     const uint8_t *codes;  // [matrices][tiles][K/32][512 or 256]
     const void *scale;     // [matrices][tiles][K/32][16], binary16 or exponent bits
+    float *y;              // [row][ld]
+    uint32_t tiles,n,ld;
+    uint32_t first;        // tiles of the parts before
+};
+struct Product {
     const int8_t *a;       // input codes [row][K]
     const float *d;        // input scales [row][K/32]
     const Groups *groups;
     const int32_t *order;  // rows of the groups; NULL: consecutive
-    float *y;              // [row][ld]
-    uint32_t kb,tiles,n,ld;
-    uint32_t divide;       // input row = order / divide
+    uint32_t kb,divide;    // input row = order / divide
+    uint32_t tiles,parts;  // tiles of all parts
+    Part part[MAX_PARTS];
 };
-struct Work {uint64_t unit; int32_t start,rows; uint32_t n0;};
+struct Work {const uint8_t *codes; const void *scale; float *y; uint64_t unit; int32_t start,rows; uint32_t n0,n,ld;};
 __device__ __forceinline__ bool next_work(const Product &p,uint32_t item,uint32_t total,Work &w) {
     if(item>=total) return false;
     const Group g=p.groups->g[item/p.tiles];
-    const uint32_t tile=item%p.tiles;
-    w={(uint64_t(g.matrix)*p.tiles+tile)*p.kb,g.start,g.rows,tile*TILE};
+    uint32_t tile=item%p.tiles,i=0;
+    while(i+1<p.parts && tile>=p.part[i+1].first) i++;
+    const Part &q=p.part[i];
+    tile-=q.first;
+    w={q.codes,q.scale,q.y,(uint64_t(g.matrix)*q.tiles+tile)*p.kb,g.start,g.rows,tile*TILE,q.n,q.ld};
     return true;
 }
 __device__ __forceinline__ int32_t row_of(const Product &p,int32_t i) {return p.order?p.order[i]:i;}
@@ -147,15 +157,15 @@ template<int PATH,int BITS> __global__ __launch_bounds__(256) void product_kerne
         for(uint32_t b=share;b<p.kb;b+=16) {
             uint32_t v[8];
             if(BITS==8) {
-                const uint32_t *q=reinterpret_cast<const uint32_t *>(p.codes+(w.unit+b)*512+c*16),*r=q+64;
+                const uint32_t *q=reinterpret_cast<const uint32_t *>(w.codes+(w.unit+b)*512+c*16),*r=q+64;
                 v[0]=q[0]; v[1]=q[1]; v[2]=r[0]; v[3]=r[1]; v[4]=q[2]; v[5]=q[3]; v[6]=r[2]; v[7]=r[3];
             } else {
-                const uint32_t *q=reinterpret_cast<const uint32_t *>(p.codes+(w.unit+b)*256+c*8),*r=q+32;
+                const uint32_t *q=reinterpret_cast<const uint32_t *>(w.codes+(w.unit+b)*256+c*8),*r=q+32;
                 const uint32_t x[4]={q[0],q[1],r[0],r[1]};
 #pragma unroll
                 for(int j=0;j<4;j++) {v[j]=widen4(x[j]&0x0f0f0f0fu); v[4+j]=widen4((x[j]>>4)&0x0f0f0f0fu);}
             }
-            const float s=scale_of<BITS>(p.scale,(w.unit+b)*16+c);
+            const float s=scale_of<BITS>(w.scale,(w.unit+b)*16+c);
             for(int t=0;t<w.rows;t++) {
                 const uint32_t *q=reinterpret_cast<const uint32_t *>(p.a+(uint64_t(in[t])*p.kb+b)*32);
                 uint32_t u[8];
@@ -166,11 +176,11 @@ template<int PATH,int BITS> __global__ __launch_bounds__(256) void product_kerne
         }
         for(int t=0;t<w.rows;t++) part[share][t][c]=acc[t];
         __syncthreads();
-        if(int32_t(share)<w.rows && w.n0+c<p.n) {
+        if(int32_t(share)<w.rows && w.n0+c<w.n) {
             float s=0;
 #pragma unroll
             for(int i=0;i<16;i++) s+=part[i][share][c];
-            p.y[uint64_t(row_of(p,w.start+int32_t(share)))*p.ld+w.n0+c]=s;
+            w.y[uint64_t(row_of(p,w.start+int32_t(share)))*w.ld+w.n0+c]=s;
         }
         __syncthreads();
     }
@@ -198,11 +208,11 @@ template<int BITS> __global__ __launch_bounds__(256) void matrix_kernel(Product 
         float nd=0;
         const auto load=[&](uint32_t b) {
             if(BITS==8) {
-                wv=*reinterpret_cast<const uint4 *>(p.codes+(w.unit+b)*512+lane*16);
-                sc=*reinterpret_cast<const uint4 *>(static_cast<const uint8_t *>(p.scale)+((w.unit+b)*16+h*8)*2);
+                wv=*reinterpret_cast<const uint4 *>(w.codes+(w.unit+b)*512+lane*16);
+                sc=*reinterpret_cast<const uint4 *>(static_cast<const uint8_t *>(w.scale)+((w.unit+b)*16+h*8)*2);
             } else {
-                const uint2 q=*reinterpret_cast<const uint2 *>(p.codes+(w.unit+b)*256+lane*8);
-                const uint2 e=*reinterpret_cast<const uint2 *>(static_cast<const uint8_t *>(p.scale)+(w.unit+b)*16+h*8);
+                const uint2 q=*reinterpret_cast<const uint2 *>(w.codes+(w.unit+b)*256+lane*8);
+                const uint2 e=*reinterpret_cast<const uint2 *>(static_cast<const uint8_t *>(w.scale)+(w.unit+b)*16+h*8);
                 wv=make_uint4(q.x,q.y,0,0);
                 sc=make_uint4(e.x,e.y,0,0);
             }
@@ -238,11 +248,11 @@ template<int BITS> __global__ __launch_bounds__(256) void matrix_kernel(Product 
         for(int j=0;j<8;j++) part[turn][wave][c][h*8+j]=acc[j];
         __syncthreads();
         const int32_t t=int32_t(threadIdx.x>>4);
-        if(t<w.rows && w.n0+c<p.n) {
+        if(t<w.rows && w.n0+c<w.n) {
             float s=0;
 #pragma unroll
             for(int i=0;i<8;i++) s+=part[turn][i][t][c];
-            p.y[uint64_t(row_of(p,w.start+t))*p.ld+w.n0+c]=s;
+            w.y[uint64_t(row_of(p,w.start+t))*w.ld+w.n0+c]=s;
         }
     }
 #endif

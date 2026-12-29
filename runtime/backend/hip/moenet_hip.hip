@@ -183,15 +183,32 @@ struct mnb_segment {
     void quantize(const float *x,uint32_t rows,uint64_t k) const {
         launch(mk::codes_kernel,blocks(uint64_t(rows)*(k/32)),256,x,codes.as<int8_t>(),scales.f(),rows,uint32_t(k));
     }
-    // y[row][ld] = W a, from `codes` and `scales`. jobs: the most groups there can be.
+    // Several weights on the same input.
+    struct Out {const Weight *w; float *y; uint64_t ld;};
+    // y[row][ld] = W a for each, from `codes` and `scales`. jobs: the most groups there can be.
+    void product(const std::vector<Out> &outs,const mk::Groups *g,uint64_t jobs,const int32_t *rows,uint32_t divide) const {
+        for(const uint32_t type: {uint32_t(MNB_Q8_0),uint32_t(MNB_MXFP4)}) {
+            mk::Product p{codes.as<int8_t>(),scales.f(),g,rows,0,divide,0,0,{}};
+            const auto run=[&] {
+                if(!p.parts) return;
+                const dim3 grid(uint32_t(std::min<uint64_t>(jobs*p.tiles,uint64_t(dev->units)*4)));
+                const bool q8=type==MNB_Q8_0;
+                if(dev->path==mk::MATRIX) q8?launch(mk::matrix_kernel<8>,grid,256,p):launch(mk::matrix_kernel<4>,grid,256,p);
+                else if(dev->path==mk::DOT) q8?launch(mk::product_kernel<mk::DOT,8>,grid,256,p):launch(mk::product_kernel<mk::DOT,4>,grid,256,p);
+                else q8?launch(mk::product_kernel<mk::BASELINE,8>,grid,256,p):launch(mk::product_kernel<mk::BASELINE,4>,grid,256,p);
+                p.parts=p.tiles=0;
+            };
+            for(const auto &i: outs) if(i.w->type==type) {
+                p.kb=uint32_t(i.w->k/32);
+                p.part[p.parts++]={i.w->data.as<uint8_t>(),i.w->scale.p,i.y,uint32_t(i.w->tiles),uint32_t(i.w->n),uint32_t(i.ld),p.tiles};
+                p.tiles+=uint32_t(i.w->tiles);
+                if(p.parts==mk::MAX_PARTS) run();
+            }
+            run();
+        }
+    }
     void product(const Weight &w,float *to,uint64_t ld,const mk::Groups *g,uint64_t jobs,const int32_t *rows,uint32_t divide) const {
-        const mk::Product p{w.data.as<uint8_t>(),w.scale.p,codes.as<int8_t>(),scales.f(),g,rows,to,
-                            uint32_t(w.k/32),uint32_t(w.tiles),uint32_t(w.n),uint32_t(ld),divide};
-        const dim3 grid(uint32_t(std::min<uint64_t>(jobs*w.tiles,uint64_t(dev->units)*4)));
-        const bool q8=w.type==MNB_Q8_0;
-        if(dev->path==mk::MATRIX) q8?launch(mk::matrix_kernel<8>,grid,256,p):launch(mk::matrix_kernel<4>,grid,256,p);
-        else if(dev->path==mk::DOT) q8?launch(mk::product_kernel<mk::DOT,8>,grid,256,p):launch(mk::product_kernel<mk::DOT,4>,grid,256,p);
-        else q8?launch(mk::product_kernel<mk::BASELINE,8>,grid,256,p):launch(mk::product_kernel<mk::BASELINE,4>,grid,256,p);
+        product({{&w,to,ld}},g,jobs,rows,divide);
     }
     void floats(const Weight &w,const float *x,float *to,uint64_t ld,uint32_t rows) const {
         need(w.k%16==0,"this width of a float product is not supported");
@@ -202,16 +219,14 @@ struct mnb_segment {
         else if(w.type==MNB_F16) launch(mk::float_kernel<1>,grid,256,p,x,to,K,N,rows,l);
         else launch(mk::float_kernel<2>,grid,256,p,x,to,K,N,rows,l);
     }
-    // Several weights on the same input: it is quantized once.
-    struct Out {const Weight *w; float *y; uint64_t ld;};
-    void linear(const float *x,uint32_t rows,std::vector<Out> outs) const {
-        bool quantized=false;
+    // The input is quantized once.
+    void linear(const float *x,uint32_t rows,const std::vector<Out> &outs) const {
+        bool codes=false;
         for(const auto &i: outs) {
-            if(!i.w->codes()) {floats(*i.w,x,i.y,i.ld,rows); continue;}
-            if(!quantized) quantize(x,rows,i.w->k);
-            quantized=true;
-            product(*i.w,i.y,i.ld,consecutive(rows),(rows+15)/16,nullptr,1);
+            if(!i.w->codes()) floats(*i.w,x,i.y,i.ld,rows);
+            else if(!codes) {quantize(x,rows,i.w->k); codes=true;}
         }
+        if(codes) product(outs,consecutive(rows),(rows+15)/16,nullptr,1);
     }
     void linear(const Weight &w,const float *x,float *to,uint32_t rows) const {linear(x,rows,{{&w,to,w.n}});}
     void norm(const float *x,const float *w,const float *bias,float *to,uint32_t rows,uint64_t n) const {
