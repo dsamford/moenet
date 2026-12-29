@@ -93,7 +93,7 @@ mnb_segment_desc generated_model(bool full,std::vector<mnb_layer> &layers) {
     d.max_rows=16; d.max_rollback=7;
     d.streams=3; d.index_heads=full?4:2; d.rnn_steps=3; d.rnn_conv=4;
     d.width=full?3072:512; d.heads=full?16:4; d.head_dim=full?256:64; d.index_dim=full?128:32;
-    d.index_top_k=full?2048:24; d.capacity=full?4096:256;
+    d.index_top_k=full?2048:24; d.capacity=full?32768:256;
     d.rnn_heads=full?24:4; d.rnn_key=full?128:64; d.rnn_value=full?64:32;
     d.dense_width=full?12288:1024; d.experts=full?24:96; d.experts_used=full?10:4;
     d.expert_width=full?4096:512; d.latent=full?768:128;
@@ -139,7 +139,7 @@ struct Check {
     Row recorded; // residual rows
     Row next;     // the reference's output of the last block: the real input of the next
     size_t failures=0,checks=0;
-    struct Times {std::string path; std::vector<double> busy,idle; bool failed;};
+    struct Times {std::string path; std::vector<double> busy,idle,late; bool failed;};
     mutable std::vector<Times> times;
     std::string name;   // the path under test
     bool many=false;    // several paths: each writes its own dump
@@ -727,17 +727,19 @@ struct Check {
         if(kept) same("continue after two rollbacks",run(dev,stop-R,stop,d.max_rows),slice(plain,(stop-R)*width(),R*width()));
     }
 
-    double timed(const mnb::Session &s,uint32_t rows,int gap) const {
+    // From an empty segment, or on from `late` positions, which it moves on.
+    double timed(const mnb::Session &s,uint32_t rows,int gap,uint32_t *late=nullptr) const {
         using clock=std::chrono::steady_clock;
         const Row x=residuals(0,rows);
         Row y(x.size());
-        s.ok(s.lib.segment_reset(s.seg));
+        if(!late) s.ok(s.lib.segment_reset(s.seg));
         std::vector<double> ms;
         const auto begin=clock::now();
-        for(uint32_t p=0;p+rows<=d.capacity && ms.size()<200;p+=rows) {
+        for(uint32_t p=late?*late:0;p+rows<=d.capacity && ms.size()<(late?40u:200u);p+=rows) {
             if(gap) std::this_thread::sleep_for(std::chrono::milliseconds(gap));
             const auto t=clock::now();
             s.decode(p,rows,x.data(),y.data());
+            if(late) *late=p+rows;
             ms.push_back(std::chrono::duration<double,std::milli>(clock::now()-t).count());
             if(clock::now()-begin>std::chrono::seconds(3) && ms.size()>=3) break;
         }
@@ -745,23 +747,45 @@ struct Check {
     }
     void speed(const mnb::Session &s) const {
         std::printf("speed, %u blocks, median ms per batch\n  rows  back to back  after 40 ms idle\n",d.n_layers);
-        Times x{name,{},{},false};
+        Times x{name,{},{},{},false};
         for(const uint32_t rows: speed_rows) if(rows<=d.max_rows) {
             x.busy.push_back(timed(s,rows,0));
             x.idle.push_back(timed(s,rows,40));
             std::printf("  %4u  %12.2f  %16.2f\n",rows,x.busy.back(),x.idle.back());
         }
+        // Attention searches every position held, so a long text costs more. The positions
+        // are really decoded: cleared ones would all score the same.
+        if(const uint32_t held=d.capacity/8*7;held>=8192) {
+            const Row in=residuals(0,8*d.max_rows);
+            Row y(d.max_rows*width());
+            s.ok(s.lib.segment_reset(s.seg));
+            const auto begin=std::chrono::steady_clock::now();
+            const auto quick=[&] {return std::chrono::steady_clock::now()-begin<std::chrono::seconds(60);};
+            uint32_t at=0;
+            for(;at+d.max_rows<=held && quick();at+=d.max_rows)
+                s.decode(at,d.max_rows,&in[at/d.max_rows%8*d.max_rows*width()],y.data());
+            const bool full=at+d.max_rows>held;
+            std::printf(full?"  the same back to back, %u positions held\n":"  late positions not timed: only %u reached in a minute\n",at);
+            if(full) for(const uint32_t rows: speed_rows) if(rows<=d.max_rows) {
+                x.late.push_back(timed(s,rows,0,&at));
+                std::printf("  %4u  %12.2f\n",rows,x.late.back());
+            }
+        }
         times.push_back(x);
     }
     static constexpr uint32_t speed_rows[]={1,2,4,8,16};
     void table() const {
-        for(const bool idle: {false,true}) {
-            std::printf("all paths, %u blocks, median ms per batch %s\n  %-20s",d.n_layers,idle?"after 40 ms idle":"back to back","rows");
+        const char *const kinds[]={"back to back","after 40 ms idle","back to back, late in a long text"};
+        for(int kind=0;kind<3;kind++) {
+            if(kind==2 && std::all_of(times.begin(),times.end(),[](const Times &x) {return x.late.empty();})) continue;
+            std::printf("all paths, %u blocks, median ms per batch %s\n  %-20s",d.n_layers,kinds[kind],"rows");
             for(const uint32_t rows: speed_rows) if(rows<=d.max_rows) std::printf(" %8u",rows);
             std::puts("");
             for(const auto &x: times) {
                 std::printf("  %-20s",x.path.c_str());
-                for(const double ms: idle?x.idle:x.busy) std::printf(" %8.2f",ms);
+                const auto &v=kind==0?x.busy:kind==1?x.idle:x.late;
+                for(const double ms: v) std::printf(" %8.2f",ms);
+                if(v.empty()) std::printf(" not timed");
                 std::puts(x.failed?"  FAILED ITS CHECKS":x.path.find("-decoded")!=std::string::npos?"  emulated, no speed figure":"");
             }
         }
@@ -825,7 +849,7 @@ struct Check {
             require(o.total>=64,"--total must be at least 64");
             d=mnb::describe(*views[0],o.first,o.last,layers);
             d.max_rows=uint32_t(o.rows); d.max_rollback=7;
-            for(d.capacity=4096;d.capacity<uint32_t(o.total)+64;) d.capacity*=2;
+            for(d.capacity=32768;d.capacity<uint32_t(o.total)+64;) d.capacity*=2;
         } else d=generated_model(o.full,layers);
         require(d.max_rows>d.max_rollback,"--rows must be at least 8");
         if(!o.input.empty()) {

@@ -514,7 +514,10 @@ struct mnb_segment {
         cu(cudaGetLastError(), "attention mixer");
     }
     void search(const attn_args &a, bool choose) {
-        find_kernel<<<unsigned(((int64_t(a.pos) + a.row0 + a.rows) * a.rows + 7) / 8), 256, 0, q_()>>>(a);
+        const int64_t held = int64_t(a.pos) + a.row0 + a.rows;
+        if (a.G <= FIND_HEADS && a.I <= 128)
+            find8_kernel<<<unsigned(((held + FIND_KEYS - 1) / FIND_KEYS * ((a.rows + FIND_ROWS - 1) / FIND_ROWS) + 7) / 8), 256, 0, q_()>>>(a);
+        else find_kernel<<<unsigned((held * a.rows + 7) / 8), 256, 0, q_()>>>(a);
         if (choose) pick_kernel<<<a.rows, 1024, 0, q_()>>>(a);
         cu(cudaGetLastError(), "index search");
     }

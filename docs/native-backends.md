@@ -306,6 +306,19 @@ hand-over of a batch and vary more from batch to batch. Continuous work is slowe
 reaches its power limit and lowers its clock. Neither backend has been timed at the card's full power. The other paths, first
 version, 12 routed layers at 16 rows: `dot` 37.9 ms, `baseline` 49.1, `matrix` 13.0.
 
+Attention searches every position held, so a batch costs more late in a long text. The same seven layers, 32,768 positions, one
+run each. CUDA was called in process, Vulkan over its pipe from Node, on a busy machine:
+
+| Positions held | Vulkan, 4 rows | Vulkan, 16 rows | CUDA, 4 rows | CUDA, 16 rows | CUDA before, 4 rows | CUDA before, 16 rows |
+|---|---|---|---|---|---|---|
+| 0 | 4.8 | 14.2 | 2.7 | 6.7 | 2.8 | 6.5 |
+| 8,192 | 5.8 | 15.5 | 3.2 | 7.0 | 3.3 | 7.3 |
+| 16,384 | 6.2 | 15.4 | 3.4 | 7.1 | 3.4 | 7.8 |
+| 30,000 | 8.1 | 16.6 | 3.5 | 7.6 | 3.7 | 8.9 |
+
+"Before" is the search that read every key once per row. It now reads a key once for 8 rows. The output has the same bits up to
+position 30,960. Five errors planted in the new search were all found.
+
 GPU timestamps for 16 rows, 6.4 ms of kernels in total: expert products 2.2, dense 8-bit products 1.6, recurrent state 0.6,
 residual streams 0.4, float products 0.3, everything else about 1.3.
 

@@ -62,8 +62,9 @@ What the output shows:
    sending even if nothing else works.
 2. `reference: 4-bit expert inputs decoded on the CPU`: these paths are compared with their own reference, not with the int8
    one. A pass means that the kernels compute what they should. It says nothing about the model's accuracy with 4-bit inputs.
-3. `all paths, ... median ms per batch` at the end: all paths side by side for 1 to 16 rows. This answers whether FP4 is
-   faster at moenet's small batches.
+3. `all paths, ... median ms per batch` at the end: all paths side by side for 1 to 16 rows, also `late in a long text`
+   (28,672 positions held), where attention costs more. This answers
+   whether FP4 is faster at moenet's small batches.
 
 **One kind of failure is not a broken kernel:** the checks of a `whole segment` compare how far tiny differences grow over
 several blocks, and correct code can miss their limits by chance. They are being revised. If only lines of `whole segment` fail,
