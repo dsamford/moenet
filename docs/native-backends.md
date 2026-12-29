@@ -87,7 +87,7 @@ the CPU reference, per row.
 | MIXER, FFN | err <= 1e-3 for every row |
 | One whole block | err <= 1e-3 for 99% of rows. The others must be explained by a different expert or key at the cut |
 | Rollback, repeated runs on one card and path | bit-identical |
-| Whole segment, real inputs | median err <= 1e-2, and cosine >= 0.99 for 99% of rows |
+| Whole segment, real inputs | median err <= 1e-2 (replaced, see the second correction), and cosine >= 0.99 for 99% of rows |
 | Against llama.cpp's CPU output | median err not above 1.1 times that of today's Vulkan worker |
 
 The second quantization inside FFN can turn a tiny difference into a different code, hence 1e-3 there. If a limit
@@ -113,7 +113,37 @@ The rule since then:
 The self-test was itself tested with 26 errors planted one at a time in copies of the CPU reference: wrong experts,
 scales, ties, norms and stale states, and eight mistakes in the wiring of a block. It found all of them. Two of the
 wiring mistakes change a block by less than 1e-2, and for those only the proof tells them from flipped codes. Errors of
-kinds that nobody planted may still slip through.
+kinds that nobody planted may still slip through. Five more, for whole segments, are listed below.
+
+**Second correction, 2026-12-29: the median limit of 1e-2 for whole segments was wrong as well.** Correct code failed
+it: 1.4e-2 on blocks 20 to 28 and 3.4e-2 on blocks 12 to 19 (SYCL), with every block and step passing. How far a last-bit
+difference grows depends on the blocks and their number, so no fixed figure fits. The rule since then:
+
+- Every block of the segment must pass alone first, on real inputs: the reference's own output of the block before. A
+  segment result without that counts for nothing.
+- The reference then runs the same rows three more times, each time with every input value moved by one binary32 step
+  up or down (fixed seeds). That spread is printed. The device's median and its 90% quantile must not exceed 1.5 times
+  the reference's, or 1e-5 where the spread is smaller still. **The 1.5 was chosen after seeing the results above.**
+- The cosine limit stays as it was.
+
+| Whole segment, 128 rows, calibrated file | Median | 90% of rows |
+|---|---|---|
+| Blocks 12 to 19, the reference after last-bit changes | 3.26e-2 | 9.23e-2 |
+| Blocks 12 to 19, the binary32 copy of the reference | 3.32e-2 | 9.49e-2 |
+
+Errors planted for this check, in copies of the reference. No single-block check can see them:
+
+| Error | Small model (4 blocks) | Blocks 12 to 19 |
+|---|---|---|
+| Recurrent states of two blocks exchanged at every batch | found | not run |
+| The same, once | found | found, median 2.9e-1 |
+| Attention cache of one block shifted by one row | found | not run |
+| One block's mixer update skipped for one row of every batch | found | not run |
+| The same, for one row in 128 | found by the 90% quantile and the cosine | **missed by the spread limits** (1.04e-1, limit 1.4e-1), found by the cosine: 1.8e-2, limit 1e-2 |
+
+So where the spread is wide, a rare error can hide below 1.5 times the spread. Only the cosine limit found it there, and
+correct code came close to that limit too (8.6e-3). The comparison of one-row and larger batches also finds this error,
+in the small model, because it depends on the batch. A rare error that doesn't would be hard to see.
 
 An intermediate idea, a limit of 3 times the reference's own spread under last-bit changes, was dropped: it failed a
 CUDA result whose cause was proven, and a mistake in the self-test once made that limit so wide that it checked nothing.

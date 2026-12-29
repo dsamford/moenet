@@ -120,7 +120,7 @@ struct Options {
     std::string backend="cpu",path,input,dump;
     std::vector<std::string> gguf;
     int device=0,first=-1,last=-1,rows=16,total=256,threads=0;
-    bool full=true,speed=true;
+    bool full=true,speed=true,segment_only=false;
 };
 
 struct Check {
@@ -132,13 +132,14 @@ struct Check {
     std::vector<std::unique_ptr<mnb::Gguf>> files;
     std::vector<const mnb::Gguf *> views;
     Row recorded; // residual rows
+    Row next;     // the reference's output of the last block: the real input of the next
     size_t failures=0,checks=0;
 
     void report(const std::string &what,double worst,double limit) {
         const bool bad=!(worst<=limit);
         checks++;
         failures+=bad;
-        std::printf("  %-34s error %.2e  limit %.0e  %s\n",what.c_str(),worst,limit,bad?"FAIL":"ok");
+        std::printf("  %-34s error %.2e  limit %.1e  %s\n",what.c_str(),worst,limit,bad?"FAIL":"ok");
     }
     // Composite results. Correct code can exceed 1e-3: a last-bit difference may flip an
     // 8-bit input code of a later product, and one flip costs nearly 1e-3 of a row. Above
@@ -338,7 +339,8 @@ struct Check {
             both("feed-forward, "+std::to_string(n)+" rows",MNB_CHECK_FFN,n,in);
         }
         const uint32_t total=std::min<uint32_t>(64,d.capacity);
-        const Row in=residuals(0,total),a=run(dev,in,rows),b=run(ref,in,rows);
+        const Row in=recorded.empty() || next.empty()?residuals(0,total):next,a=run(dev,in,rows),b=run(ref,in,rows);
+        next=b;
         std::vector<double> e;
         for(uint32_t t=0;t<total;t++) e.push_back(error(&a[t*width()],&b[t*width()],width()));
         composite("whole block, 99% of rows",quantile(e,0.99),[&] {return block_chain(ref,dev,l,in,a);});
@@ -717,17 +719,33 @@ struct Check {
             std::printf("  %4u  %12.2f  %16.2f\n",rows,timed(s,rows,0),timed(s,rows,40));
     }
 
-    // The whole segment on real inputs.
+    // All blocks together. Tiny differences grow from block to block, by an amount that
+    // depends on the blocks, so the reference shows how much is normal: it runs again on
+    // inputs whose values are each moved by one binary32 step. Counts only if every block
+    // has passed alone.
+    static constexpr int spread_runs=3;
+    static constexpr double spread_factor=1.5,spread_floor=1e-5;
     void segment(const mnb::Session &ref,const mnb::Session &dev) {
-        const uint32_t total=uint32_t(o.total),rows=d.max_rows;
-        const Row a=run(dev,0,total,rows),b=run(ref,0,total,rows);
-        std::vector<double> e,c;
-        for(uint32_t t=0;t<total;t++) {
-            e.push_back(error(&a[t*width()],&b[t*width()],width()));
-            c.push_back(1-cosine(&a[t*width()],&b[t*width()],width()));
+        const uint32_t total=views.empty()?std::min(128u,d.capacity):uint32_t(o.total),rows=d.max_rows;
+        const Row in=residuals(0,total),a=run(dev,in,rows),b=run(ref,in,rows);
+        const auto errors=[&](const Row &y,std::vector<double> &e) {
+            for(uint32_t t=0;t<total;t++) e.push_back(error(&y[t*width()],&b[t*width()],width()));
+        };
+        std::vector<double> e,s,c;
+        errors(a,e);
+        for(int i=0;i<spread_runs;i++) {
+            Random r{0xc0d0+uint64_t(i)};
+            Row x=in;
+            for(float &v: x) v=std::nextafter(v,r.next()&1?INFINITY:-INFINITY);
+            errors(run(ref,x,rows),s);
         }
-        std::printf("whole segment, %u rows\n",total);
-        report("median row",quantile(e,0.5),1e-2);
+        for(uint32_t t=0;t<total;t++) c.push_back(1-cosine(&a[t*width()],&b[t*width()],width()));
+        std::printf("whole segment, %u blocks, %u rows\n",d.n_layers,total);
+        for(const double q: {0.5,0.9}) {
+            const double normal=quantile(s,q);
+            report(q==0.5?"median row":"90% of rows",quantile(e,q),std::max(spread_floor,spread_factor*normal));
+            std::printf("    the reference with last-bit changes %.2e\n",normal);
+        }
         report("1 - cosine, 99% of rows",quantile(c,0.99),1e-2);
         std::printf("    99%% error %.2e, worst %.2e\n",quantile(e,0.99),quantile(e,1));
         if(!o.dump.empty()) for(const auto &x: {std::make_pair(".cpu",&b),std::make_pair(".device",&a)}) {
@@ -797,21 +815,21 @@ struct Check {
             }
             if(paths.size()>1) std::printf("path %s: %s\n",path.c_str(),failures==before?"passed":"FAILED");
         }
-        std::printf("%s: %zu of %zu checks failed\n",failures?"FAILED":"PASSED",failures,checks);
-        return failures?2:0;
+        // a segment proves nothing unless its blocks passed one by one
+        std::printf("%s: %zu of %zu checks failed\n",failures?"FAILED":o.segment_only?"INCOMPLETE, blocks not checked":"PASSED",failures,checks);
+        return failures?2:o.segment_only?3:0;
     }
 
     void one_path(const std::string &path) {
         mnb::Session ref(cpu,0,nullptr,o.threads),dev(*lib,o.device,path.c_str(),0);
         require(path==lib->path(dev.dev),"path "+path+" was asked for, but "+lib->path(dev.dev)+" opened");
-        for(const auto &l: layers) one_block(ref,dev,l);
+        next.clear();
+        if(!o.segment_only) for(const auto &l: layers) one_block(ref,dev,l);
         ref.drop();
         load(dev,d);
-        rollback(dev);
-        if(!views.empty()) {
-            load(ref,d);
-            segment(ref,dev);
-        }
+        if(!o.segment_only) rollback(dev);
+        load(ref,d);
+        segment(ref,dev);
         if(o.speed) {dev.ok(lib->segment_warm(dev.seg)); speed(dev);}
         const auto m=dev.memory();
         std::printf("memory: weights %.2f GB, state %.2f GB, scratch %.2f GB\n",double(m.weights)/1e9,double(m.state)/1e9,double(m.scratch)/1e9);
@@ -832,6 +850,7 @@ int main(int argc,char **argv) {
             else if(a=="--device") o.device=std::stoi(next());
             else if(a=="--small") o.full=false;
             else if(a=="--no-speed") o.speed=false;
+            else if(a=="--segment-only") o.segment_only=true;
             else if(a=="--gguf") o.gguf.push_back(next());
             else if(a=="--blocks") {const auto v=next(); o.first=std::stoi(v); o.last=std::stoi(v.substr(v.find('-')+1));}
             else if(a=="--input") o.input=next();
@@ -841,7 +860,8 @@ int main(int argc,char **argv) {
             else if(a=="--dump") o.dump=next();
             else {
                 std::puts("moenet-native-check --backend cpu|hip|cuda|sycl [--path NAME] [--device N] [--small] [--no-speed] [--threads N]\n"
-                          "  with a model: --gguf FILE (repeatable) --blocks A-B [--input ROWS.bin] [--total N] [--rows N] [--dump PREFIX]");
+                          "  with a model: --gguf FILE (repeatable) --blocks A-B [--input ROWS.bin] [--total N] [--rows N] [--dump PREFIX]\n"
+                          "  --segment-only repeats just the last check, which never counts as a pass");
                 return a=="--help"?0:1;
             }
         }
