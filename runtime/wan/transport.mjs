@@ -1,4 +1,4 @@
-import {spawn} from 'node:child_process';
+import childProcess from 'node:child_process';
 import {createInterface} from 'node:readline';
 import {homedir,tmpdir} from 'node:os';
 import {join} from 'node:path';
@@ -98,11 +98,23 @@ export function workerArguments(owner,model,threads,{interop=false,secondModel,t
 // worker and its position among the routed layers, counted from 1.
 export function workerName({index,device,blocks,strictGpu=false}) {
   if(!strictGpu||index===undefined) return device+' expert worker';
-  const first=routed.indexOf(blocks[0])+1;
+  const first=routed.indexOf(blocks?.[0])+1;
+  if(!first||!Array.isArray(blocks)||blocks.some((b,i)=>routed[first-1+i]!==b))
+    return 'GPU worker W'+index+' ('+device+')';
   return 'GPU worker W'+index+' ('+device+', routed layers '+first+'-'+(first+blocks.length-1)+')';
 }
 
+function workerFailure(owner,cause,diag='') {
+  const detail=diag.trim();
+  return Error(workerName(owner)+': '+cause.message+(detail?' '+detail:''),{cause});
+}
+
 export function launch(owner,model,threads,options={}) {
+  try {return openWorker(owner,model,threads,options);}
+  catch(cause) {throw workerFailure(owner,cause);}
+}
+
+function openWorker(owner,model,threads,options) {
   const {index,device,blocks,segment=false,compact=false,chain=false,context,strictGpu=false}=owner;
   const {interop=false,demand=false,trace=false,longCheck=false,lab=false}=options;
   const args=workerArguments(owner,model,threads,options);
@@ -136,7 +148,7 @@ export function launch(owner,model,threads,options={}) {
       exe=join(bin,'moenet-segment');
     }
   }
-  const child=spawn(exe,args,{env,windowsHide:true,stdio:'pipe'});
+  const child=childProcess.spawn(exe,args,{env,windowsHide:true,stdio:'pipe'});
   if(strictGpu&&env.MOENET_GPU_TIMING)
     console.error('MOENET_GPU_WORKER',JSON.stringify({index,device,blocks,segments:owner.segments,pid:child.pid}));
   if(strictGpu) createInterface({input:child.stderr}).on('line',line=>{
@@ -148,30 +160,30 @@ export function launch(owner,model,threads,options={}) {
   child.stderr.on('data',b=>{diag=(diag+b).slice(-1024);if(trace)traceLog=(traceLog+b).slice(-512*1024);});
   child.stdin.on('error',e=>{diag+=' '+e.message;});
   const read=reader(child.stdout,segment);
-  async function safe(p,timeout) {
-    try{return await limited(p,timeout);}
-    catch(e) {throw Error(workerName(owner)+': '+e.message+' '+diag.trim());}
-  }
   return {
     pid:child.pid,
     get cacheBytes() {return metadata?.cacheBytes;},
     get cpuProfile() {return metadata?.cpuProfile;},
     get ops() {return traceLog.split(/\r?\n/).filter(s=>s.startsWith('MOENET_OP '));},
     async ready() {
-      const b=await safe(read(8),strictGpu?600000:180000);
-      if(segment) {
-        if(b.toString('latin1',0,4)!==(strictGpu?'RDG3':'RDY2')) throw Error('Rebuild the native segment worker');
-        const extra=await safe(read(16),10000);
-        metadata=segmentReady(Buffer.concat([b,extra]),{blocks,context,device,strictGpu});
-        return;
-      }
-      if(b.toString('hex',0,4)!=='52445931'||b.readUInt32LE(4)!==blocks.length)
-        throw Error('Invalid worker readiness frame');
+      try {
+        const b=await limited(read(8),strictGpu?600000:180000);
+        if(segment) {
+          if(b.toString('latin1',0,4)!==(strictGpu?'RDG3':'RDY2')) throw Error('Rebuild the native segment worker');
+          const extra=await limited(read(16),10000);
+          metadata=segmentReady(Buffer.concat([b,extra]),{blocks,context,device,strictGpu});
+          return;
+        }
+        if(b.toString('hex',0,4)!=='52445931'||b.readUInt32LE(4)!==blocks.length)
+          throw Error('Invalid worker readiness frame');
+      } catch(cause) {throw workerFailure(owner,cause,diag);}
     },
     async compute(frame,n) {
-      const reply=await safe(write(child.stdin,frame).then(()=>read(n)),strictGpu?600000:longCheck?300000:60000);
-      validateReply(frame.subarray(0,16),reply,n);
-      return reply;
+      try {
+        const reply=await limited(write(child.stdin,frame).then(()=>read(n)),strictGpu?600000:longCheck?300000:60000);
+        validateReply(frame.subarray(0,16),reply,n);
+        return reply;
+      } catch(cause) {throw workerFailure(owner,cause,diag);}
     },
     async close() {
       child.stdin.end();

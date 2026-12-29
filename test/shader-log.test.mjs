@@ -13,6 +13,7 @@ const source=name=>readFileSync(join(include,name),'utf8');
 const lines=[
   '#include "ggml-common.h"',
   'vk_compiled_shader ggml_vk_compile_variant(size_t size, const char * data, bool optimize, const std::string & epilogue, size_t n_slots) {',
+  '        }, &result);\n    return result;',
   '        pipeline->pipeline = device->device.createComputePipeline(VK_NULL_HANDLE, compute_pipeline_create_info).value;'
 ];
 
@@ -25,8 +26,10 @@ test('shader timing edits are reversible, silent by default and refuse ambiguous
     assert.throws(()=>gpuShaders(raw+line),/anchor/);
   }
   assert.match(changed,/if \(moenet_report\) \{\s+GGML_LOG_INFO\("MOENET_SHADER %s %\.3f %\.3f\\n"/);
-  // The counter is declared before its first use.
-  assert.ok(changed.indexOf('thread_local double moenet_shaderc_ms')<changed.indexOf('moenet_shaderc_ms +='));
+  assert.ok(changed.includes('std::string_view(value) == "1"'));
+  assert.ok(changed.includes('moenet_shaderc_ms = result.spirv.empty() ? 0.0 :'));
+  assert.ok(changed.indexOf('const double moenet_compile_ms')<changed.indexOf('createComputePipeline('));
+  assert.ok(changed.lastIndexOf('moenet_shaderc_ms = 0;')<changed.indexOf('createComputePipeline('));
 });
 
 test('only an explicit setting on a strict GPU reaches the native processes',()=>{

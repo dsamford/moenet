@@ -1,12 +1,12 @@
 # Shaders compiled during a request
 
-Vulkan builds a pipeline when an operation first needs it. llama.cpp b13735 does this in two steps: Shaderc turns GLSL into SPIR-V on the CPU, then the driver compiles the SPIR-V. A driver's disk cache can save the second step. The first runs again in every process. A resident session pays for both only once.
+Vulkan builds a pipeline when an operation first needs it. In llama.cpp b13735 Shaderc turns GLSL into SPIR-V on the CPU, then the driver compiles the SPIR-V. A driver's disk cache can save the second step. The first runs again in every process. A resident session pays for both only once.
 
 The choice of pipeline depends on the batch rows and on the cache size `n_kv`, which grows in steps of 256 positions. A request can therefore stall long after it starts, when it first reaches a new combination.
 
 ## See what compiles, and when
 
-Set `MOENET_GPU_SHADERS=1` before starting the Linux site. Each GPU worker then prints one line per batch that had to wait for a new pipeline:
+Set `MOENET_GPU_SHADERS=1` before starting the Linux site. Each worker prints a line for a batch with newly created pipelines.
 
 ~~~text
 MOENET_GPU_SHADERS {"request":2,"phase":"commit","pos":3840,"rows":8,"count":1,"shadercMs":21.1,"driverMs":3.4,"pipelines":[...]}
@@ -14,9 +14,9 @@ MOENET_GPU_SHADERS {"request":2,"phase":"commit","pos":3840,"rows":8,"count":1,"
 
 - `request` counts batches at position zero. With warm-up, request 1 is the warm-up itself. Lines from request 2 onward are what it missed.
 - `phase` is `segment` for a worker. The coordinator uses `head` and `tail` for its first and last blocks, `draft` for one MTP prediction and `commit` for an MTP cache update.
-- Each entry in `pipelines` has the name, the Shaderc time and the driver time, in milliseconds. Pipelines built while loading count toward the first batch.
+- Each entry in `pipelines` has the name, the Shaderc time and the driver time, in milliseconds. Pipelines built while loading count toward the first batch. Timings exclude failed Shaderc variants that fell back without creating a pipeline. Concurrent compilation times can overlap.
 
-The option needs a Linux Vulkan build of this source. It has no effect on Windows yet: `build.ps1` copies the prebuilt `ggml-vulkan.dll`, which lacks this patch. The coordinator lines appear only where the decoder is built with the patched backend, as in the Linux lab build used for the measurements below. It changes no computation, and prints nothing when unset.
+The option needs a Linux Vulkan build of this source. The default Windows build has no shader events because `build.ps1` copies the prebuilt `ggml-vulkan.dll`, which lacks this patch. The coordinator lines appear only where the decoder is built with the patched backend, as in the Linux lab build used for the measurements below. It changes no computation, and prints nothing when unset.
 
 ## What depends on position and rows
 

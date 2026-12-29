@@ -31,29 +31,41 @@ int moenet_context_guard_version() { return 1; }`],
    line=>'    moenet_gpu::check_graph(sched.get(), gf);\n'+line]
 ];
 
-// Diagnostics. Time the two halves of a pipeline's creation, SPIR-V generation
-// and the driver, and report them through GGML's log. The environment variable
-// is read once. Without it the only extra work is two clock reads per pipeline.
+// Time Shaderc and pipeline creation separately. Codegen can reject a
+// variant and return without creating a pipeline. Charge only successful
+// results on the compiling thread and consume the time before driver work.
 const shaderClock='std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now().time_since_epoch()).count()';
 const shaders=[
   ['#include "ggml-common.h"', line=>`${line}
 #include <chrono>
 #include <cstdlib>
-static thread_local double moenet_shaderc_ms = 0;`],
+#include <string_view>
+static thread_local double moenet_shaderc_ms = 0;
+static bool moenet_shader_logging() {
+    static const bool enabled = [] {
+        const char *value = std::getenv("MOENET_GPU_SHADERS");
+        return value && std::string_view(value) == "1";
+    }();
+    return enabled;
+}`],
   ['vk_compiled_shader ggml_vk_compile_variant(size_t size, const char * data, bool optimize, const std::string & epilogue, size_t n_slots) {',
    line=>`${line}
-    struct moenet_timer {
-        double start = ${shaderClock};
-        ~moenet_timer() { moenet_shaderc_ms += ${shaderClock} - start; }
-    } moenet_timing;`],
+    const double moenet_begin = moenet_shader_logging() ? ${shaderClock} : 0.0;`],
+  ['        }, &result);\n    return result;',
+   ()=>`        }, &result);
+    if (moenet_shader_logging()) {
+        moenet_shaderc_ms = result.spirv.empty() ? 0.0 : ${shaderClock} - moenet_begin;
+    }
+    return result;`],
   ['        pipeline->pipeline = device->device.createComputePipeline(VK_NULL_HANDLE, compute_pipeline_create_info).value;',
-   line=>`        const double moenet_start = ${shaderClock};
+   line=>`        const bool moenet_report = moenet_shader_logging();
+        const double moenet_start = moenet_report ? ${shaderClock} : 0.0;
+        const double moenet_compile_ms = moenet_shaderc_ms;
+        moenet_shaderc_ms = 0;
 ${line}
-        static const bool moenet_report = std::getenv("MOENET_GPU_SHADERS") != nullptr;
         if (moenet_report) {
-            GGML_LOG_INFO("MOENET_SHADER %s %.3f %.3f\\n", pipeline->name.c_str(), moenet_shaderc_ms, ${shaderClock} - moenet_start);
-        }
-        moenet_shaderc_ms = 0;`]
+            GGML_LOG_INFO("MOENET_SHADER %s %.3f %.3f\\n", pipeline->name.c_str(), moenet_compile_ms, ${shaderClock} - moenet_start);
+        }`]
 ];
 
 function transform(input,edits,undo) {
