@@ -9,6 +9,7 @@
 //   baseline  plain integer multiplication
 #include "../tensors.hpp"
 #include "ops.cuh"
+#include "fp4.cuh"
 #include <algorithm>
 #include <cstdio>
 #include <map>
@@ -22,6 +23,9 @@ void cu(cudaError_t e, const char *what) {
     if (e != cudaSuccess) throw std::runtime_error(std::string(what) + ": " + cudaGetErrorString(e));
 }
 const char *const path_names[] = {"baseline", "dot", "matrix"}; // by SCALAR, DOT, MATRIX
+// NVFP4 products for the experts; everything else runs as in "matrix". Never the default. With "-decoded" a replica of
+// the FP4 instruction computes: slow, for checking only, on every card.
+const char *const FP4 = "fp4", *const FP4_DECODED = "fp4-decoded";
 
 std::vector<int> usable_devices() {
     std::vector<int> list;
@@ -67,7 +71,12 @@ struct weight {
     uint64_t m = 0;
     int64_t wm = 0, sm = 0; // bytes a matrix
     memory w, s;
+    bool fp4 = false;       // the layout of fp4.cuh
+    memory factor, slot;    // fp4: [m, n]; [m] matrix in `other`, or -1
+    std::vector<int> where; // the same on the host; empty when every matrix fits
+    std::unique_ptr<weight> other; // matrices that take the int8 product
     bool coded() const { return type == MNB_Q8_0 || type == MNB_MXFP4; }
+    bool int8() const { return coded() && !fp4; } // takes 8-bit inputs
 };
 struct vec_memory {
     memory x, a, d;
@@ -81,12 +90,17 @@ struct product { // y = W in, or act(W in) for the weight `next`
     const weight *next = nullptr;
     vec out{};
     uint64_t matrix = 0;
+    const int *slot = nullptr;
 };
 }
 
 struct mnb_device {
     std::string error;
     int index = 0, path = MATRIX;
+    bool fp4 = false;       // the experts take 4-bit inputs
+    int swap = 0;           // which lanes supply a scale row
+    bool decoded = false;   // by the replica of the FP4 instruction
+    std::string name = "matrix";
     bool display = false;
     cudaStream_t stream = nullptr;
 };
@@ -172,6 +186,7 @@ struct mnb_segment {
         }
         if (attention) {
             need(d.heads <= uint32_t(MAX_HEADS) && d.index_heads <= uint32_t(MAX_HEADS), "more than 32 heads");
+            need(d.head_dim <= 1024, "head too wide");
             const uint64_t A = uint64_t(d.heads) * d.head_dim;
             mix_ld = std::max(mix_ld, int(A + 2 * d.head_dim + d.index_dim));
             mixed_width = std::max(mixed_width, A);
@@ -256,6 +271,8 @@ struct mnb_segment {
         }
         weight w;
         w.type = t.type; w.k = int(t.k); w.n = int(t.n); w.m = t.m;
+        w.fp4 = dev->fp4 && t.type == MNB_MXFP4;
+        need(!w.fp4 || t.k % 64 == 0, "an fp4 path needs expert widths that are multiples of 64");
         const uint64_t row = mnb::row_bytes(t.type, t.k), rows = t.n * t.m, blocks = t.k / 32;
         need(row <= STAGE, "row too long");
         if (w.coded()) {
@@ -279,11 +296,50 @@ struct mnb_segment {
             cu(cudaMemcpyAsync(w.coded() ? s.device.as() : w.w.as() + first * row, s.host.as(), bytes, cudaMemcpyHostToDevice, q_()), "upload");
             const unsigned grid = unsigned((n * blocks + 255) / 256);
             if (t.type == MNB_Q8_0) repack_kernel<Q8><<<grid, 256, 0, q_()>>>(s.device.as(), w.w.as(), w.s.as(), int64_t(first), int64_t(n), int(blocks), w.n);
-            if (t.type == MNB_MXFP4) repack_kernel<MX4><<<grid, 256, 0, q_()>>>(s.device.as(), w.w.as(), w.s.as(), int64_t(first), int64_t(n), int(blocks), w.n);
+            if (w.fp4) fp4_repack_kernel<<<grid, 256, 0, q_()>>>(s.device.as(), w.w.as(), w.s.as(), int64_t(first), int64_t(n), int(blocks), w.n);
+            else if (t.type == MNB_MXFP4) repack_kernel<MX4><<<grid, 256, 0, q_()>>>(s.device.as(), w.w.as(), w.s.as(), int64_t(first), int64_t(n), int(blocks), w.n);
             cu(cudaGetLastError(), "repack");
             cu(cudaEventRecord(s.done, q_()), "event");
         }
+        if (w.fp4) nv_scales(w);
         l.w[t.name] = std::move(w);
+    }
+    // NVFP4 weights: E4M3 scales, and int8 products for matrices that do not fit them.
+    void nv_scales(weight &w) {
+        const int blocks = w.k / 32;
+        const int64_t rows = int64_t(w.n) * int64_t(w.m);
+        const unsigned grid = unsigned(std::min<int64_t>((rows + 255) / 256, 1 << 14));
+        w.factor = memory(uint64_t(rows) * 4, weights);
+        const memory misfit = device(w.m * 4);
+        cu(cudaMemsetAsync(misfit.as(), 0, w.m * 4, q_()), "clear");
+        fp4_scales_kernel<<<grid, 256, 0, q_()>>>(w.s.as(), w.factor.as<float>(), misfit.as<int>(), rows, blocks, w.n, 0);
+        std::vector<int> bad(w.m), list;
+        download(bad.data(), misfit.as(), w.m * 4);
+        std::vector<int> where(w.m, -1);
+        for (uint64_t i = 0; i < w.m; i++) if (bad[i]) { where[i] = int(list.size()); list.push_back(int(i)); }
+        if (!list.empty()) {
+            auto o = std::make_unique<weight>();
+            const uint64_t tiles = uint64_t(w.n + 15) / 16 * blocks;
+            o->type = w.type; o->k = w.k; o->n = w.n; o->m = list.size();
+            o->wm = int64_t(tiles * 256); o->sm = int64_t(tiles * 16);
+            o->w = memory(uint64_t(o->wm) * o->m, weights);
+            o->s = memory(uint64_t(o->sm) * o->m, weights);
+            cu(cudaMemsetAsync(o->w.as(), 0, o->w.bytes(), q_()), "clear");
+            cu(cudaMemsetAsync(o->s.as(), 0, o->s.bytes(), q_()), "clear");
+            const memory index = device(list.size() * 4);
+            upload(index.as(), list.data(), list.size() * 4);
+            w.slot = memory(w.m * 4, weights);
+            upload(w.slot.as(), where.data(), w.m * 4);
+            const int64_t units = int64_t(list.size()) * w.n * blocks;
+            fp4_to_int8_kernel<<<unsigned(std::min<int64_t>((units + 255) / 256, 1 << 14)), 256, 0, q_()>>>(w.w.as(), w.s.as(), o->w.as(), o->s.as(),
+                index.as<int>(), int(list.size()), blocks, w.n, w.wm, w.sm, o->wm, o->sm);
+            cu(cudaGetLastError(), "repack");
+            w.other = std::move(o);
+            w.where = std::move(where);
+        }
+        fp4_scales_kernel<<<grid, 256, 0, q_()>>>(w.s.as(), w.factor.as<float>(), misfit.as<int>(), rows, blocks, w.n, 1);
+        cu(cudaGetLastError(), "repack");
+        cu(cudaStreamSynchronize(q_()), "repack");
     }
     void finish() {
         need(!ready, "segment already finished");
@@ -319,6 +375,37 @@ struct mnb_segment {
         if (a.map == MAP_DENSE && a.rows > 8) coded_kernel<FMT, MODE, 16><<<a.tiles * ((a.rows + 15) / 16), TILE_WARPS * 32, 0, q_()>>>(a);
         else coded_kernel<FMT, MODE, 8><<<a.tiles * count, TILE_WARPS * 32, 0, q_()>>>(a);
     }
+    void run_fp4(const product &p, int rows, int map) {
+        const weight &w = *p.w;
+        const int in_rows = map == MAP_JOB ? rows * int(d.experts_used) : rows, out_rows = map == MAP_DENSE ? rows : rows * int(d.experts_used);
+        product rest = p; // for the matrices that take the int8 product
+        rest.w = w.other.get(); rest.slot = map == MAP_DENSE ? nullptr : w.slot.as<int>();
+        if (map == MAP_DENSE && !w.where.empty() && w.where[p.matrix] >= 0) {
+            rest.matrix = uint64_t(w.where[p.matrix]);
+            quantize(p.in, in_rows, w.k);
+            run({rest}, rows, map);
+            return;
+        }
+        fp4_quantize_kernel<<<in_rows, 256, 0, q_()>>>(p.in.x, p.in.a, p.in.d, w.k);
+        fp4_args a{};
+        a.w = w.w.as() + int64_t(p.matrix) * w.wm; a.s = w.s.as() + int64_t(p.matrix) * w.sm; a.wm = w.wm; a.sm = w.sm;
+        a.factor = w.factor.as<float>() + int64_t(p.matrix) * w.n;
+        if (map != MAP_DENSE) {
+            if (w.other) a.slot = w.slot.as<int>();
+            a.groups = groups.as<expert_group>(); a.order = order.as<int>(); a.n_groups = n_groups.as<int>();
+        }
+        a.a = p.in.a; a.d = p.in.d; a.y = p.next ? p.out.x : p.y; a.ld = p.next ? w.n : p.ld;
+        a.k = w.k; a.n = w.n; a.tiles = (w.n + TILE_ROWS - 1) / TILE_ROWS; a.rows = rows; a.map = map; a.used = int(d.experts_used);
+        a.post = p.next ? POST_ACT : POST_NONE; a.swap = dev->swap; a.clamp = d.relu_clamp;
+        const unsigned grid = unsigned(a.tiles * (map == MAP_DENSE ? (rows + 7) / 8 : out_rows));
+        if (dev->decoded) fp4_kernel<true><<<grid, TILE_WARPS * 32, 0, q_()>>>(a);
+        else fp4_kernel<false><<<grid, TILE_WARPS * 32, 0, q_()>>>(a);
+        cu(cudaGetLastError(), "fp4 product");
+        if (w.other && map != MAP_DENSE) {
+            quantize(p.in, in_rows, w.k);
+            run({rest}, rows, map);
+        }
+    }
     void run(const std::vector<product> &list, int rows, int map = MAP_DENSE) {
         const int out_rows = map == MAP_DENSE ? rows : rows * int(d.experts_used);
         for (int kind = 0; kind < 3; kind++) { // Q8_0 together, MXFP4 together, float matrices one by one
@@ -346,20 +433,21 @@ struct mnb_segment {
             for (const product &p : list) {
                 const weight &w = *p.w;
                 if ((w.type == MNB_Q8_0 ? 0 : w.type == MNB_MXFP4 ? 1 : 2) != kind) continue;
+                if (w.fp4) { run_fp4(p, rows, map); continue; }
                 piece &m = a.p[a.pieces++];
                 m.w = w.w.as() + int64_t(p.matrix) * w.wm; m.s = kind == 2 ? nullptr : w.s.as() + int64_t(p.matrix) * w.sm;
                 m.wm = w.wm; m.sm = w.sm; m.a = p.in.a; m.d = p.in.d; m.x = p.in.x; m.k = w.k; m.n = w.n;
-                m.y = p.y; m.ld = p.ld; m.first = a.tiles;
+                m.y = p.y; m.ld = p.ld; m.first = a.tiles; m.slot = p.slot;
                 a.tiles += kind == 2 ? (w.n + 7) / 8 : (w.n + TILE_ROWS - 1) / TILE_ROWS;
                 if (p.next) {
-                    const bool codes = p.next->coded() && kind != 2;
+                    const bool codes = p.next->int8() && kind != 2;
                     m.post = codes ? POST_ACTQ : POST_ACT;
                     m.y = p.out.x; m.ld = w.n; m.ya = p.out.a; m.yd = p.out.d;
                 }
                 if (kind == 2) {
                     float_type = int(w.type);
                     launch();
-                    if (p.next && p.next->coded()) quantize(p.out, out_rows, w.n);
+                    if (p.next && p.next->int8()) quantize(p.out, out_rows, w.n);
                 } else if (a.pieces == MAX_PIECES) launch();
             }
             launch();
@@ -431,7 +519,11 @@ struct mnb_segment {
         cu(cudaGetLastError(), "index search");
     }
     void attend(const attn_args &a) { // Q in `mix` to `mixed`
-        score_kernel<<<unsigned((a.rows * a.top + 7) / 8), 256, 0, q_()>>>(a);
+        const unsigned units = unsigned(a.rows) * ((a.H + 7) / 8) * ((a.top + SCORE_KEYS - 1) / SCORE_KEYS), grid = (units + 7) / 8;
+        if (a.D <= 64) score_kernel<2><<<grid, 256, 0, q_()>>>(a);
+        else if (a.D <= 128) score_kernel<4><<<grid, 256, 0, q_()>>>(a);
+        else if (a.D <= 256) score_kernel<8><<<grid, 256, 0, q_()>>>(a);
+        else score_kernel<32><<<grid, 256, 0, q_()>>>(a);
         softmax_kernel<<<a.rows * a.H, 256, 0, q_()>>>(a);
         value_kernel<<<a.rows * a.chunks, 256, 0, q_()>>>(a);
         gather_kernel<<<unsigned((a.rows * a.H * a.D + 255) / 256), 256, 0, q_()>>>(a);
@@ -503,7 +595,7 @@ struct mnb_segment {
         std::vector<product> p = {{&l.w.at("ffn_up_shexp.weight"), f, nullptr, 0, &shared, h}};
         if (!latent_ready) p.push_back({&l.w.at("ffn_latent_down.weight"), q, latent.x.as<float>(), a.L});
         run(p, rows);
-        if (up.coded()) quantize(latent, rows, a.L);
+        if (up.int8()) quantize(latent, rows, a.L);
         run({{&up, latent, nullptr, 0, &down, expert}}, rows, MAP_ROW);
         run({{&down, expert, epart.as<float>(), a.L}}, rows, MAP_JOB);
         combine_kernel<<<rows, 256, 0, q_()>>>(a);
@@ -674,7 +766,7 @@ struct mnb_segment {
                 std::copy_n(&s[t * k / 32], k / 32, &y[t * n + k]);
             }
         } else if (a.op == MNB_CHECK_LINEAR_CODES) {
-            need(l.w.count(name) && l.w.at(name).coded() && a.index < l.w.at(name).m, "unknown tensor");
+            need(l.w.count(name) && l.w.at(name).int8() && a.index < l.w.at(name).m, "unknown tensor");
             const weight &w = l.w.at(name);
             const uint64_t k = w.k, n = size(k + k / 32);
             const vec_memory v = vectors(rows, k);
@@ -840,6 +932,33 @@ template <class F> int on(mnb_segment *s, F f) {
 void text(char *to, size_t size, const std::string &s) { std::snprintf(to, size, "%s", s.c_str()); }
 }
 
+namespace {
+// Tests the FP4 instruction before anything uses it and sets d.swap. Returns the result as a line of text.
+std::string test_fp4(mnb_device &d) {
+    uint64_t counter = 0;
+    const memory result(6 * 8, counter);
+    unsigned long long bad[6];
+    cu(cudaMemsetAsync(result.as(), 0, 6 * 8, d.stream), "fp4 test");
+    const unsigned grid = (127 * 127 * 2 + 7) / 8; // pairs of scales, each with two halves of the codes
+    auto *to = result.as<unsigned long long>();
+    if (d.decoded) fp4_table_kernel<true><<<grid, 256, 0, d.stream>>>(to, 1);
+    else fp4_table_kernel<false><<<grid, 256, 0, d.stream>>>(to, 1);
+    cu(cudaGetLastError(), "fp4 test");
+    cu(cudaMemcpyAsync(bad, to, sizeof(bad), cudaMemcpyDeviceToHost, d.stream), "fp4 test");
+    cu(cudaStreamSynchronize(d.stream), "fp4 test");
+    cudaDeviceProp card;
+    cu(cudaGetDeviceProperties(&card, d.index), "device properties");
+    if (!bad[5]) throw std::runtime_error(card.major == 12 && card.minor == 0 ? "this library has no FP4 code: build it for sm_120a, not sm_120" :
+        "path \"" + d.name + "\" needs a card with FP4 matrix units (GeForce RTX 50, sm_120): use matrix, dot or baseline here");
+    need(bad[4], "the FP4 test did not run");
+    d.swap = bad[0] == 0 && bad[2] == 0 ? 0 : 1;
+    const std::string what = std::to_string(bad[4]) + " products";
+    if (bad[d.swap] || bad[2 + d.swap]) throw std::runtime_error("the FP4 instruction does not compute as documented: of " + what + ", " +
+        std::to_string(bad[0]) + " wrong and " + std::to_string(bad[2]) + " wrong sums; with the scale rows exchanged " + std::to_string(bad[1]) + " and " + std::to_string(bad[3]));
+    return "FP4 test: " + what + " of every pair of codes and scales exact, sums within 1e-6, scale rows " + (d.swap ? "exchanged" : "in order") + (d.decoded ? ", EMULATED, for checking only" : "");
+}
+}
+
 extern "C" {
 MNB_EXPORT uint32_t mnb_abi_version(void) { return MNB_ABI_VERSION; }
 MNB_EXPORT const char *mnb_backend_name(void) { return "cuda"; }
@@ -875,8 +994,21 @@ MNB_EXPORT int mnb_device_query(int index, mnb_device_info *info) {
         text(i.arch, sizeof(i.arch), "sm_" + std::to_string(cc));
         int driver = 0;
         if (cudaDriverGetVersion(&driver) == cudaSuccess) text(i.driver, sizeof(i.driver), "CUDA " + std::to_string(driver / 1000) + "." + std::to_string(driver / 10 % 100));
-        text(i.paths, sizeof(i.paths), "matrix,dot,baseline");
+        text(i.paths, sizeof(i.paths), cc == 120 ? "matrix,dot,baseline,fp4" : "matrix,dot,baseline");
         *info = i;
+    });
+}
+MNB_EXPORT int mnb_device_location(int index, char *out, size_t size) {
+    return guard(nullptr, [&] {
+        const auto list = usable_devices();
+        need(index >= 0 && size_t(index) < list.size(), "no such device");
+        char id[32] = "";
+        cu(cudaDeviceGetPCIBusId(id, sizeof(id), list[index]), "device location");
+        unsigned domain = 0, bus = 0, device = 0, function = 0;
+        need(std::sscanf(id, "%x:%x:%x.%x", &domain, &bus, &device, &function) == 4, "unexpected device location");
+        need(out && size >= 13, "buffer too small for a device location");
+        need(domain <= 0xffff, "device location outside dddd:bb:dd.f");
+        std::snprintf(out, size, "%04x:%02x:%02x.%x", domain, bus, device, function);
     });
 }
 MNB_EXPORT int mnb_open(const mnb_open_options *o, mnb_device **device) {
@@ -889,15 +1021,22 @@ MNB_EXPORT int mnb_open(const mnb_open_options *o, mnb_device **device) {
         auto d = std::make_unique<mnb_device>();
         d->index = list[o->index];
         if (o->path && *o->path) {
-            d->path = -1;
-            for (int i = 0; i < 3; i++) if (!std::strcmp(o->path, path_names[i])) d->path = i;
-            need(d->path >= 0, "unknown path: use matrix, dot or baseline");
+            d->name = o->path;
+            int path = -1;
+            for (int i = 0; i < 3; i++) if (d->name == path_names[i]) path = i;
+            if (d->name == FP4 || d->name == FP4_DECODED) {
+                path = MATRIX;
+                d->fp4 = true; d->decoded = d->name == FP4_DECODED;
+            }
+            need(path >= 0, "unknown path: use matrix, dot, baseline, or fp4 on a Blackwell card");
+            d->path = path;
         }
         int timeout = 0;
         cu(cudaDeviceGetAttribute(&timeout, cudaDevAttrKernelExecTimeout, d->index), "device");
         d->display = timeout != 0;
         cu(cudaSetDevice(d->index), "device");
         cu(cudaStreamCreateWithFlags(&d->stream, cudaStreamNonBlocking), "stream");
+        if (d->fp4) try { d->error = test_fp4(*d); } catch (...) { cudaStreamDestroy(d->stream); throw; }
         *device = d.release();
     });
 }
@@ -907,7 +1046,7 @@ MNB_EXPORT void mnb_close(mnb_device *device) {
     cudaStreamDestroy(device->stream);
     delete device;
 }
-MNB_EXPORT const char *mnb_path(mnb_device *device) { return device ? path_names[device->path] : ""; }
+MNB_EXPORT const char *mnb_path(mnb_device *device) { return device ? device->name.c_str() : ""; }
 MNB_EXPORT const char *mnb_last_error(mnb_device *device) { return (device ? device->error : global_error).c_str(); }
 
 MNB_EXPORT int mnb_segment_create(mnb_device *dev, const mnb_segment_desc *desc, mnb_segment **segment) {

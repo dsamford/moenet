@@ -41,6 +41,7 @@ struct piece {
     int8_t *ya;            // POST_ACTQ: [output rows, n], [output rows, n/32]
     float *yd;
     int k, n, first, post; // first: first block of this piece in the launch
+    const int *slot;       // null, or [experts]: matrix of this stack for each expert, -1: not here
 };
 struct lin_args {
     piece p[MAX_PIECES];
@@ -131,7 +132,7 @@ struct tokens {
         return map == MAP_ROW ? j / used : j;
     }
 };
-__device__ __forceinline__ bool find_tokens(const lin_args &p, int group, int width, tokens &t) {
+template <class ARGS> __device__ __forceinline__ bool find_tokens(const ARGS &p, int group, int width, tokens &t) {
     t.map = p.map; t.used = p.used; t.order = p.order;
     if (p.map == MAP_DENSE) {
         t.expert = 0; t.first = group * width; t.count = min(width, p.rows - t.first);
@@ -156,6 +157,7 @@ __global__ void __launch_bounds__(TILE_WARPS * 32) coded_kernel(const lin_args p
     tokens tok;
     if (!find_tokens(p, group, TG, tok)) return;
     const piece &m = p.p[find_piece(p, tile)];
+    if (m.slot && (tok.expert = m.slot[tok.expert]) < 0) return;
     const int g16 = tile * TILE_WARPS + warp, blocks = m.k >> 5, row0 = g16 * 16;
     const bool live = row0 < m.n;
     if (live) {
@@ -292,10 +294,27 @@ template <int TG> __global__ void float_kernel(const lin_args p, int type) {
     float acc[TG];
 #pragma unroll
     for (int q = 0; q < TG; q++) { x[q] = m.x + (int64_t)tok.in(q < tok.count ? q : 0) * m.k; acc[q] = 0.0f; }
-    for (int k = lane; k < m.k; k += 32) {
-        const float v = type == 0 ? reinterpret_cast<const float *>(w)[at + k]
-                      : type == 1 ? half_bits(reinterpret_cast<const unsigned short *>(w)[at + k])
-                                  : bf16_bits(reinterpret_cast<const unsigned short *>(w)[at + k]);
+    const auto weight = [&](int k) {
+        return type == 0 ? reinterpret_cast<const float *>(w)[at + k]
+             : type == 1 ? half_bits(reinterpret_cast<const unsigned short *>(w)[at + k])
+                         : bf16_bits(reinterpret_cast<const unsigned short *>(w)[at + k]);
+    };
+    int k = lane;
+    for (; k + 96 < m.k; k += 128) { // the loads of 4 values first, so that they wait together
+        float v[4], u[TG][4];
+#pragma unroll
+        for (int i = 0; i < 4; i++) v[i] = weight(k + 32 * i);
+#pragma unroll
+        for (int q = 0; q < TG; q++) if (q < tok.count)
+#pragma unroll
+            for (int i = 0; i < 4; i++) u[q][i] = x[q][k + 32 * i];
+#pragma unroll
+        for (int q = 0; q < TG; q++) if (q < tok.count)
+#pragma unroll
+            for (int i = 0; i < 4; i++) acc[q] = __fmaf_rn(v[i], u[q][i], acc[q]);
+    }
+    for (; k < m.k; k += 32) {
+        const float v = weight(k);
 #pragma unroll
         for (int q = 0; q < TG; q++) if (q < tok.count) acc[q] = __fmaf_rn(v, x[q][k], acc[q]);
     }
