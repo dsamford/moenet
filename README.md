@@ -144,6 +144,7 @@ Keep the first Nano benchmark internal. Review the [weight license](https://hugg
 
 | Deliverable | Use it to decide |
 |---|---|
+| [Windows builds and GPU checks](docs/windows-build.md) | Choose the Vulkan or native CUDA toolchain and verify RTX 5090 kernel results |
 | [Base experiment · Nano on AMD and NVIDIA](docs/00-nano.md) | Pin the released checkpoint, plan the mixed GPU run and qualify both execution orders |
 | [1 · Evidence and claim audit](docs/01-evidence.md) | Which results transfer to this system, how to compare compression methods, which claims to withdraw |
 | [2 · Feasibility and economics](docs/02-feasibility.md) | Latency, bytes, client fit, useful capacity, failure amplification and local crossover |

@@ -1,0 +1,7 @@
+# Moenet working agreement
+
+- Identify the source revision, build target and GPU before testing. Keep draft PRs in a separate worktree. Record local patches alongside the tested commit. A pass on a patched checkout applies to that checkout.
+- For Windows builds, follow [the build and test guide](docs/windows-build.md). The released Vulkan worker and standalone CUDA checker have different dependencies. Build into a fresh directory under `.cache/`. Keep the active deployment and system compiler settings intact.
+- Run targeted checks for changes, then `npm test` with Node 22+ for runtime changes. On Windows use `npm.cmd test`. Record failures, skipped tests and untested platforms. For GPU work, record device, compiler, driver, path, input shape and CPU load. Distinguish native hardware from emulation and kernel checks from model quality or WAN trials.
+- Check GPU availability before running the checker. Coordinate with the operator before interrupting a resident worker or restarting a registration server. Keep raw output in `results/local/`. Inspect it for credentials, host details and paths before sharing. Keep model files, certificates, build caches and local configurations out of Git.
+- Treat PR review, merging, publishing and deployment as separate actions. When a release is requested, build both sites from the same revision, verify pinned inputs and smoke-test the packages. See [release checks](docs/windows-build.md#release-checks).
