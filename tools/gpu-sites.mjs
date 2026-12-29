@@ -222,7 +222,7 @@ export function evidence(row,fixture,plan,owners,reference) {
   }
   return {kind:'moenet-strict-gpu-v2',context:plan.context,strictGpu:true,modelSha256:plan.modelSha256,
     headSha256:mtp.sha256,promptSha256:sha(fixture.inputs.check),promptTokens,
-    prefillRows:plan.prefillRows,coverage,prefixes,tokens,logitHashes,text,stop,
+    ...(fixture.extended&&{workload:'extended-handover'}),prefillRows:plan.prefillRows,coverage,prefixes,tokens,logitHashes,text,stop,
     outputTokens:plan.outputCap,generatedTokens:tokens.length,
     steps:steps.map(({proposals,accepted,committed,trimmed,ms,targetMs,draftMs,commitMs},i)=>({
       position:groupPositions[i+plan.prefillBatches],proposals,accepted,committed,trimmed,
@@ -260,7 +260,7 @@ export async function runSite(values,channel) {
     return;
   }
   if(out&&await lstat(out).catch(e=>{if(e.code!=='ENOENT') throw e;})) throw Error('Choose a new report filename');
-  const fixture=await stageFixture(tokens,outputCap);
+  const fixture=await stageFixture(tokens,outputCap,values.extendedHandover);
   const ref=reference?referenceFor(await json(reference),fixture,config.profile):null;
   const {plan,site,gpu,manifest}=await preflight(config,tokens,check,channel?.cache,capacity,limits);
   const warmPrefix=channel?.warmPrefix??(warmup&&outputCap>stageCap&&tokens>2048?Math.min(tokens,site.context-16):0);
@@ -338,7 +338,7 @@ export async function runSite(values,channel) {
         if(await route.rebalance()) return {reload:true,next};
         review=channel.review;
       }
-      const nextStage=await stageFixture(tokens,next['output-tokens']);
+      const nextStage=await stageFixture(tokens,next['output-tokens'],next.extendedHandover);
       const nextRef=next.reference?referenceFor(await json(next.reference),nextStage,config.profile):null;
       task={out:next.out,fixture:nextStage,ref:nextRef,requestedAt:next.requestedAt};
     }

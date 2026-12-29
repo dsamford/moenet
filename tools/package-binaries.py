@@ -1,6 +1,6 @@
 """Package portable GPU trial runtimes from a Git snapshot and pinned binary inputs.
 
-Run python tools/package-binaries.py v0.1.0-alpha.8 after package-release.mjs.
+Run python tools/package-binaries.py v0.1.0-alpha.9 after package-release.mjs.
 For a local smoke test, add --preview to package the current staged Git tree.
 Requires Python 3.13 and Windows tar.exe with Zstandard support.
 """
@@ -182,7 +182,7 @@ def package(folder, root, files, platform):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("tag", nargs="?", help="Release tag, e.g. v0.1.0-alpha.8")
+    parser.add_argument("tag", nargs="?", help="Release tag, e.g. v0.1.0-alpha.9")
     parser.add_argument("--preview", action="store_true", help="Use the staged tree and a fresh cache directory")
     args = parser.parse_args()
     tag = args.tag

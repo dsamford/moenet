@@ -192,7 +192,7 @@ export async function startServer(opts,{sendFiles=sendLayers,run=runSite,probe=p
         idleUntil:live.get(id)?.idleUntil,transfer:live.get(id)?.transfer,layerCounts:live.get(id)?.layerCounts,progress:live.get(id)?.progress,last:last.get(id)}))};
   }
 
-  async function command({command,id,tokens,out,reference,pipeline,rows:askedRows,warmup,outputTokens=stageCap}) {
+  async function command({command,id,tokens,out,reference,pipeline,rows:askedRows,warmup,extendedHandover=false,outputTokens=stageCap}) {
     if(command==='list') return status();
     if(command==='stop') return 'Stopping registration server';
     if(!/^[a-f0-9]{16}$/.test(id)) throw Error('Use the complete 16-character worker code');
@@ -237,6 +237,8 @@ export async function startServer(opts,{sendFiles=sendLayers,run=runSite,probe=p
     const reuse=current?.status==='resident'&&running===id;
     if(!current?.allowInference||(!reuse&&(current.status!=='ready'||running)))
       throw Error('Need an idle worker started with --allow-inference and an idle coordinator');
+    if(typeof extendedHandover!=='boolean'||(extendedHandover&&outputTokens<=stageCap))
+      throw Error('Extended handover needs more than 16 output tokens');
     if(!current.extended&&outputTokens!==stageCap) throw Error('Upgrade both sites to alpha.6 for long output');
     // Both sites state their limits. The smaller one applies.
     const rows=gpuRows(askedRows??current.session?.rows,stageContext(tokens,outputTokens),current.limits.rows);
@@ -249,7 +251,7 @@ export async function startServer(opts,{sendFiles=sendLayers,run=runSite,probe=p
     running=id;
     current.session??=residentSettings(plan,depth,prime,current.resident);
     current.status='starting';
-    current.start({tokens,out,reference,pipeline:depth,rows,'output-tokens':outputTokens,
+    current.start({tokens,out,reference,extendedHandover,pipeline:depth,rows,'output-tokens':outputTokens,
       ...(prime?{'warm-up':true}:{'no-warm-up':true})});
     return 'Starting '+id+' with '+tokens+' input tokens, '+rows+' rows per batch and up to '+depth+' batches in flight';
   }

@@ -31,6 +31,20 @@ test('the 16K prompt changes only for sustained generation and stays fixed acros
   for(const bad of [1,1.5,'256',NaN,maxStageOutput+1]) assert.throws(()=>stageContext(16384,bad),/output-tokens/);
 });
 
+test('extended handover replaces filler and keeps the same sources, primer and measurement prompt',async()=>{
+  const primer=await stageFixture(16384,256,true);
+  const measured=await stageFixture(16384,4096,true);
+  assert.equal(primer.extended,true);
+  assert.equal(primer.inputs.check,measured.inputs.check);
+  // Measured at exactly 16384 tokens with the pinned Nano tokenizer.
+  assert.equal(hash(measured),'eb2479129290d1c09e493b108adaf6452dee8558fa4d5db39f30189b109d09b6');
+  assert.equal(sample(answer,{},measured).recovery.exact,true);
+  const dispatches=f=>f.inputs.check.match(/Dispatch \d+, [^.]+\. The [^.]+\. [^.]+\. [^.]+\./g);
+  assert.equal(dispatches(measured).length,48);
+  assert.deepEqual(dispatches(measured),dispatches(fixture));
+  await assert.rejects(stageFixture(16384,16,true),/more than 16/);
+});
+
 test('all 48 dispatches and three recovery words are scored from the actual prompt',()=>{
   const {check}=fixture.inputs;
   const text=answer+' '+check.slice(check.indexOf('Dispatch 1,'),check.indexOf('End of handover'));

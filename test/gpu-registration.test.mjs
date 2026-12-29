@@ -424,6 +424,7 @@ for(const {name,rows,depth,options,counts} of [
       assert.equal(c.capacity,4096);
       for(let task=args;task;task=await c.nextRequest(task.out)){
         trials.push(task['output-tokens']);
+        assert.equal(task.extendedHandover,rows===16);
         assert.deepEqual([task.rows,task.pipeline],[rows,depth]);
         await send(c.socket,Buffer.from('go'));
         assert.equal(String(await c.read(2)),'ok');
@@ -462,7 +463,8 @@ for(const {name,rows,depth,options,counts} of [
   // Reverse the two cards' speeds between batch sizes so stale costs give a different cut.
   const job=joinServer({...opts,'cache-only':true,...(rows===16&&{'layer-ms':'Vulkan0=2:1,Vulkan1=1:2'})},hooks);
   await waitFor('ready');
-  const task={command:'run',tokens:16384,id,outputTokens:256,out:join(root,'a.json')};
+  const task={command:'run',tokens:16384,id,outputTokens:256,extendedHandover:rows===16,out:join(root,'a.json')};
+  await assert.rejects(control(state,{...task,extendedHandover:true,outputTokens:16}),/more than 16/);
   await assert.rejects(control(state,{...task,outputTokens:4097}),/output/);
   await control(state,{...task,...options});
   const live=await waitFor('resident',1);

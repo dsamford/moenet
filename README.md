@@ -2,7 +2,7 @@
 
 Moenet is a Phase 0 research runtime for splitting mixture-of-experts inference across trusted operators. The project is [MIT licensed](LICENSE). Model files and drivers are provided separately. See [third-party notices](THIRD_PARTY_NOTICES.md).
 
-**Prebuilt GPU trial** · [Windows and Linux downloads](https://github.com/dsamford/moenet/releases/tag/v0.1.0-alpha.8) · [Registration and layer transfer](docs/gpu-quickstart.md) · [Full-window plan](docs/gpu-sites.md#target-and-acceptance)
+**Prebuilt GPU trial** · [Windows and Linux downloads](https://github.com/dsamford/moenet/releases/tag/v0.1.0-alpha.9) · [Registration and layer transfer](docs/gpu-quickstart.md) · [Full-window plan](docs/gpu-sites.md#target-and-acceptance)
 
 GPU trials use the current free VRAM on each card and pipeline five prompt batches by default. See [per-device limits and overrides](docs/gpu-quickstart.md#gpu-memory-and-prompt-settings), the [offline planner](docs/gpu-placement.md), [expert storage](docs/expert-layers.md), and the [mixed-GPU placement design](docs/mixed-gpu-placement.md).
 

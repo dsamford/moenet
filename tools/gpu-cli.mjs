@@ -27,7 +27,7 @@ const help=[
   '  Both sites default to iq2. Specify --profile mxfp4 on both ends for every MXFP4 session.',
   '  Reconnect with --worker to reuse credentials. MXFP4 uses a separate model directory.',
   '  watch | list | approve CODE | deny CODE | release CODE | revoke CODE | stop',
-  '  run CODE --tokens 16384 [--output-tokens 2-4096] --out FILE [--reference FILE] [--pipeline 1-16|auto] [--rows 8|16|auto] [--warm-up | --no-warm-up]',
+  '  run CODE --tokens 16384 [--output-tokens 2-4096] [--extended-handover] --out FILE [--reference FILE] [--pipeline 1-16|auto] [--rows 8|16|auto] [--warm-up | --no-warm-up]',
   '  Windows run and execute default to warm-up and --pipeline '+defaultGpuPipeline+' and --rows 8 (tokens per batch). auto takes the most that both sites allow.',
   '  inventory | verify | setup --help',
   '  describe | check | execute  --config FILE --tokens N [--output-tokens N] [--pipeline 1-16|auto] [--rows 8|16|auto]',
@@ -68,13 +68,13 @@ async function main([command,...args]) {
     '--server':['bind','port','profile','vram-limit','model-dir','head','windows-device','state'],
     '--join':['port','hostname','pin','linux-devices','profile','vram-limit','model-dir','state','sync-only','allow-inference'],
     '--worker':['full-cache','resident','cache-only','layer-ms','profile','vram-limit','model-dir','state','sync-only','allow-inference'],
-    run:['tokens','output-tokens','out','reference','pipeline','rows','warm-up','no-warm-up','state'],watch:['state'],list:['state'],stop:['state'],
+    run:['tokens','output-tokens','extended-handover','out','reference','pipeline','rows','warm-up','no-warm-up','state'],watch:['state'],list:['state'],stop:['state'],
     release:['state'],approve:['state'],deny:['state'],revoke:['state'],
     check:['config','tokens','output-tokens','pipeline','rows'],describe:['config','tokens','output-tokens','pipeline','rows'],execute:['config','tokens','output-tokens','out','reference','pipeline','rows','warm-up','no-warm-up']
   };
   if(!Object.hasOwn(commands,command)) throw Error('Unknown command. Run --help');
   const positional=['--join','release','approve','deny','revoke','run'].includes(command);
-  const options=Object.fromEntries(commands[command].map(k=>[k,{type:['full-cache','sync-only','allow-inference','warm-up','no-warm-up','cache-only','resident'].includes(k)?'boolean':'string'}]));
+  const options=Object.fromEntries(commands[command].map(k=>[k,{type:['extended-handover','full-cache','sync-only','allow-inference','warm-up','no-warm-up','cache-only','resident'].includes(k)?'boolean':'string'}]));
   const {values:v,positionals}=parseArgs({args,options,allowPositionals:positional});
   if(positionals.length!==Number(positional)) throw Error('Expected a single '+(command==='--join'?'hostname':'worker code'));
   if(v['warm-up']&&v['no-warm-up']) throw Error('Choose one warm-up setting');
@@ -98,7 +98,7 @@ async function main([command,...args]) {
   }
   const id=positionals[0]?.toLowerCase();
   const result=await control(state,{command,id,tokens:v.tokens&&Number(v.tokens),pipeline:v.pipeline,rows:v.rows,warmup:v['no-warm-up']?false:v['warm-up'],
-    outputTokens:v['output-tokens']===undefined?undefined:Number(v['output-tokens']),
+    extendedHandover:v['extended-handover'],outputTokens:v['output-tokens']===undefined?undefined:Number(v['output-tokens']),
     out:v.out&&resolve(v.out),reference:v.reference&&resolve(v.reference)});
   console.log(typeof result==='string'?result:JSON.stringify(result,null,2));
 }

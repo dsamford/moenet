@@ -1,35 +1,40 @@
-# Moenet v0.1.0-alpha.8
+# Moenet v0.1.0-alpha.9
 
-Alpha.8 keeps a resident GPU route warm when a tighter layer split would leave the slowest movable stage unchanged. It still rebalances for a faster stage, memory pressure or operator limits. A fixed Windows stage no longer hides improvements between Linux cards.
+Windows and Linux can now negotiate up to **16 prompt rows per batch** and **16 batches in flight**. The defaults remain 8 rows and depth 5. Use `--rows 16 --pipeline 8` to change only the batch width relative to a depth-8 baseline. Both settings also accept `auto`. At contexts above 524,288 positions use 8 rows. Generation and MTP verification remain sequential.
 
-The Linux worker can log shader compilation by request, phase, position and row count. Set `MOENET_GPU_SHADERS=1` before launch. See the [shader guide](https://github.com/dsamford/moenet/blob/v0.1.0-alpha.8/docs/late-shaders.md). The stock Windows Vulkan DLL provides batch timings only. Worker errors now identify the GPU and its routed blocks.
+Download [Windows x64](https://github.com/dsamford/moenet/releases/download/v0.1.0-alpha.9/moenet-v0.1.0-alpha.9-windows-x64.zip) or [Linux x64](https://github.com/dsamford/moenet/releases/download/v0.1.0-alpha.9/moenet-v0.1.0-alpha.9-linux-x64.tar.gz). Verify the archive against [SHA256SUMS](https://github.com/dsamford/moenet/releases/download/v0.1.0-alpha.9/SHA256SUMS), extract into a fresh directory and run `verify`. Each archive includes Node.js. Upgrade both sites together. Registered alpha.8 workers negotiate at most 8 rows and depth 8.
 
-Download [Windows x64](https://github.com/dsamford/moenet/releases/download/v0.1.0-alpha.8/moenet-v0.1.0-alpha.8-windows-x64.zip) or [Linux x64](https://github.com/dsamford/moenet/releases/download/v0.1.0-alpha.8/moenet-v0.1.0-alpha.8-linux-x64.tar.gz). Verify the archive against [SHA256SUMS](https://github.com/dsamford/moenet/releases/download/v0.1.0-alpha.8/SHA256SUMS) and extract into a fresh folder. Both packages include Node.js. The [quickstart](https://github.com/dsamford/moenet/blob/v0.1.0-alpha.8/docs/gpu-quickstart.md#resident-inference) covers model preparation and first-time registration.
+## Two-site MXFP4 comparison
 
-## Existing two-GPU Linux enrollment
+Reuse the two-card enrollment, original state and model directories, and verified cache. Keep Windows on the same address, port and MXFP4 profile. For new installations, follow the [quickstart](https://github.com/dsamford/moenet/blob/v0.1.0-alpha.9/docs/gpu-quickstart.md#resident-inference).
 
-Upgrade both packages and reuse the enrollment, state directory and model cache. Start Windows with the original port, address and MXFP4 profile. Verify the bundles and run inventory. A full four-shard alpha.7 cache is ready for reuse. For a smaller cache follow the optional [one-time expansion procedure](https://github.com/dsamford/moenet/blob/v0.1.0-alpha.8/docs/gpu-quickstart.md#expand-the-linux-cache). Keep your existing state and model directory arguments. Use a fresh log path for each session.
+On Linux, run the following from the extracted directory. Append existing `--state` and `--model-dir` options if needed. Each Windows release closes one idle session. The loop connects twice because batch width stays fixed within a session.
 
 ~~~sh
-./moenet verify
-./moenet inventory
-MOENET_GPU_SHADERS=1 ./moenet --worker --profile mxfp4 --cache-only --allow-inference --resident 2>resident-linux.log
+./moenet verify && ./moenet inventory || exit 1
+for rows in 8 16; do
+  ./moenet --worker --profile mxfp4 --allow-inference --cache-only --resident \
+    2>"resident-${rows}-$(date +%s).log" || exit 1
+  sleep 5
+done
 ~~~
 
-On Windows, start a trial after the worker is ready. Wait for resident status after each run. Release the idle session when finished.
+On Windows, set `$rows` to 8 for the first connection and 16 for the second. Replace `CODE` with the approved two-card ID. Wait for `ready` before submitting the primer. After each submission, wait for `list` to show `resident` with the indicated number of completed requests before continuing.
 
 ~~~powershell
-.\moenet.cmd run CODE --tokens 16384 --output-tokens 256 --pipeline 8 --out first.json
+$rows = 8
 .\moenet.cmd list
-.\moenet.cmd run CODE --tokens 16384 --output-tokens 4096 --out second.json
+.\moenet.cmd run CODE --tokens 16384 --output-tokens 256 --extended-handover --rows $rows --pipeline 8 --out "primer-$rows.json"
+# Wait for resident, requests 1
+.\moenet.cmd list
+.\moenet.cmd run CODE --tokens 16384 --output-tokens 4096 --extended-handover --rows $rows --pipeline 8 --out "trial-$rows.json"
+# Wait for resident, requests 2
 .\moenet.cmd list
 .\moenet.cmd release CODE
 ~~~
 
-* The 256-token primer and 4,096-token follow-up use independent prompts on one connection. Verify the same decoder PID and layer counts, `residency.reused=true`, `rebalance.reload=false`, and zero startup batches and warm-up time on the second report. Generation can end naturally before the requested limit.
-* Free VRAM on each GPU is the default. Local limits remain hard ceilings. Use `--vram-limit auto` to clear previously saved limits.
-* The planner checks 132 splits with the standard cache or 222 with an expanded cache. At 16 GB free on Windows it can choose 5/11/12 with the expanded cache. At 24 GB it can return to 9/9/10. These examples assume equal speed, a 16K prompt and 32 GB free per Linux card.
-* A compatible split keeps the model warm. A change drains both sites and reloads the new assignment before the next prompt. The session automatically releases after five minutes idle.
-* Long-output reports include source-grounded quality, coverage, recovery words, speculative verification timings and sustained speed. Inspect the text for omissions and paraphrases.
+* The optional `--extended-handover` exercise requests a longer briefing for the same 48 stations. Check `generatedTokens` and `stop` for natural completion. A capped answer may cover only some stations. The original prompt remains available without the flag.
+* Confirm `prefillRows`, matching prompt hashes and layer counts, zero model transfer, and `residency.reused` on the measured requests. Check prompt throughput separately from sustained generation. Hashes can differ across batch widths. Inspect the quality and coverage fields and the generated text.
+* A change in placement can reload a resident route between requests. Free memory and per-card limits still govern admission. The [placement guide](https://github.com/dsamford/moenet/blob/v0.1.0-alpha.9/docs/gpu-placement.md) covers the planner.
 
-Use trusted operators and public trial inputs. Both sites see intermediate activations. The MIT-licensed code and binary bundles exclude model weights, credentials and drivers. See the [third-party notices](https://github.com/dsamford/moenet/blob/v0.1.0-alpha.8/THIRD_PARTY_NOTICES.md).
+Use trusted operators and public trial inputs. Both sites see intermediate activations. The binary bundles exclude model weights, credentials and drivers. See the [third-party notices](https://github.com/dsamford/moenet/blob/v0.1.0-alpha.9/THIRD_PARTY_NOTICES.md).
