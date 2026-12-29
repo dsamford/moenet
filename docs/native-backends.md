@@ -196,7 +196,8 @@ States: **tested** on that card, **path tested** (the same path ran correctly on
 | CUDA Ampere sm_80, sm_86 | tensor cores, int8 (`mma` 16x8x32) | yes (`dp4a`) | CUDA | matrix, dot, baseline | path tested: its code and the PTX ran on an RTX 4090. No Ampere card |
 | CUDA Ada sm_89 | tensor cores, int8 (`mma` 16x8x32) | yes (`dp4a`) | CUDA | matrix, dot, baseline | tested on an RTX 4090, see "CUDA backend" |
 | CUDA Hopper sm_90 | tensor cores, int8 (`mma` 16x8x32) | yes (`dp4a`) | CUDA | matrix, dot, baseline | compiled only |
-| CUDA Blackwell sm_100, sm_120 | tensor cores, int8 (`mma` 16x8x32) | yes (`dp4a`) | CUDA | matrix, dot, baseline | compiled only |
+| CUDA Blackwell sm_100 | tensor cores, int8 (`mma` 16x8x32) | yes (`dp4a`) | CUDA | matrix, dot, baseline | compiled only |
+| CUDA Blackwell sm_120 (RTX 50) | tensor cores, int8 and FP4 | yes (`dp4a`) | CUDA | matrix, dot, baseline; by name: fp4, fp4-mx16, fp4-mx32 | compiled only |
 | SYCL Xe1 Arc Alchemist (dg2) | XMX | see below | oneAPI | matrix, baseline | not built |
 | SYCL Xe2 Battlemage (bmg) | XMX | see below | oneAPI | matrix, baseline | not built |
 | SYCL Xe-LP (tgl, dg1, rkl, adl) | none | see below | - | baseline | not built |
@@ -227,47 +228,81 @@ Where this comes from:
 
 ## CUDA backend
 
-`runtime/backend/cuda/build.sh OUTPUT_DIR` builds one library with code for sm_80, 86, 89, 90, 100 and 120, and PTX that the
+`runtime/backend/cuda/build.sh OUTPUT_DIR` builds one library with code for sm_80, 86, 89, 90, 100 and 120a, and PTX that the
 driver compiles for other cards. It needs CUDA toolkit 13.x in a container, and no card. `build.ps1` does the same on Windows
 and also builds the self-test. **It has not been run on Windows yet**: see [native-windows.md](native-windows.md).
 
 Paths: `matrix` (int8 `mma`, the default), `dot` (`dp4a`) and `baseline` (plain integer arithmetic). They share one weight
-layout and differ only in how the integer sums are formed. No path uses FP8 or FP4.
+layout and differ only in how the integer sums are formed. No path uses FP8.
 
-Self-test on an RTX 4090, 2026-12-29, **passed on all three paths**: 414 checks with the generated model (small and full
-size), and 276 checks each with the public and the calibrated Q8_0 weights (blocks 12-13, recorded inputs). In detail:
+### FP4 experts on Blackwell
+
+Three more paths give the experts 4-bit float inputs and multiply on the FP4 tensor cores. Everything else in the model runs
+as in `matrix`. They change the model's results, so they are **never chosen automatically**: `MNB_PATH` or `--path` names one.
+
+| Path | Expert weights | Expert inputs, rounded at run time |
+|---|---|---|
+| `fp4` | NVFP4 (E4M3 scale for 16 values, one binary32 factor an output row) | NVFP4: E4M3 scale for 16 values, one step a row |
+| `fp4-mx16` | MXFP4 as stored | E2M1, power-of-two scale for 16 values |
+| `fp4-mx32` | MXFP4 as stored | E2M1, power-of-two scale for 32 values |
+
+- **No weight value changes.** `fp4` converts the scales at load. A row whose scales span more than 2^17 does not fit, and its
+  matrix then takes the int8 product. Among all 28,672 expert matrices of the model that is one: block 3, expert 74, `ffn_down`.
+- Instruction: `mma.sync.aligned.m16n8k64...mxf4nvf4.block_scale.scale_vec::4X`, 64 inputs at a time. It needs the target
+  **sm_120a**; code built for plain sm_120 refuses these paths. sm_100 has another instruction (`tcgen05`) and is not covered.
+- NVIDIA leaves the order and rounding of the sums open, and a figure in its documentation does not say clearly which lane gives
+  the scales of which rows. So opening a path first tries every pair of codes with every pair of scales on the card, exactly,
+  finds the lane order from that, and refuses the path if neither order fits.
+- `fp4-decoded`, `fp4-mx16-decoded` and `fp4-mx32-decoded` compute the same in software. They are **emulated, for checking only**:
+  slow, not listed, not tuned. The CPU reference has the same three names, written separately from the CUDA code. The self-test
+  compares an FP4 path with that reference and says so, and always runs `matrix` against the int8 reference as a control.
+- A pass says that the kernels compute what is specified, not that the model stays accurate with 4-bit inputs.
+
+Self-test on an RTX 4090, 2026-12-29, **passed on all three int8 paths**: 423 checks with the generated model at small and at
+full size, 279 each with the public and the calibrated Q8_0 weights (blocks 12-13, recorded inputs), and 165 with calibrated
+block 17. In detail:
 - Single products and steps are off by 9e-7 at most. Input codes, repeated runs, single rows and rollbacks are bit-identical.
-- Some composite results are above 1e-3 (at most 3.8e-3, on every path) and pass only with the proof by steps. In all
-  proofs the chained steps give exactly the result of the fused kernels.
-- The sm_80 and sm_86 code and the PTX, compiled by the driver, also passed all 414 checks on this card.
-- 16 errors planted one at a time in the CUDA kernels were all found.
+- Some composite results are above 1e-3 and pass only with the proof by steps. In all proofs the chained steps give exactly
+  the result of the fused kernels.
+- The sm_80 and sm_86 code and the PTX, compiled by the driver, also pass the 423 checks on this card.
+- 26 errors planted one at a time in the CUDA kernels were all found, three of them only at full size or with 96 experts.
 
-Speed on that card, **limited to 150 W (its default is 450 W)**, median ms per batch over 60 batches, recorded inputs after a
-2,048-row prompt, host copies included, blocks 12-26 (12 routed layers, 21.9 GB of weights). Other jobs were using the CPU:
+FP4 paths, **emulated on the RTX 4090**, against their own reference:
 
-| Path | Timing | 1 row | 2 | 4 | 8 | 16 |
-|---|---|---|---|---|---|---|
-| matrix | back to back | 4.5 | 5.1 | 6.2 | 8.3 | 13.0 |
-| matrix | after 20 ms idle | 4.5 | 5.0 | 5.8 | 7.2 | 9.3 |
-| dot | back to back | 6.2 | 8.1 | 11.7 | 20.1 | 37.9 |
-| baseline | back to back | 6.2 | 9.0 | 14.2 | 25.2 | 49.1 |
+| Check | fp4 | fp4-mx16 | fp4-mx32 |
+|---|---|---|---|
+| Generated model, full size | passed | passed | passed |
+| Public blocks 12-13, recorded inputs | passed | passed | passed |
+| Calibrated blocks 12-13, recorded inputs | passed | passed | passed |
+| Generated model, small | passed | **1 failure** | **1 failure** |
 
-Continuous work is slower because the card reaches its power limit and lowers its clock. Nothing has been tuned yet.
+The failure is the median of the whole segment: 1.29e-2 and 1.31e-2, limits 7.5e-3 and 7.6e-3. Every product, step and single
+block passes there. That check compares one device run with three reference runs, and in this model a run's median jumps from
+2e-7 to 1.6e-2 depending on when the first input code flips. With the device given the same changed inputs, its spread is 0.58
+to 1.31 times the reference's. The rule has not been changed, so it counts as failed.
 
-Against moenet's Vulkan worker on the same card, also at 150 W: the same 7 routed layers (blocks 12-19), back to back, median
-ms per batch. Both were measured within a few minutes, with many other jobs on the CPU:
+Ten errors planted in the FP4 kernels were all found. One, a wrong rounding of ties, was missed at first; the self-test now has
+inputs for it. A copy that takes the scale rows from exchanged lanes, as a card might, was recognised and passed.
+
+Speed on that card, **limited to 150 W (its default is 450 W)**, recorded inputs after a 2,048-row prompt, host copies included,
+back to back, median ms per batch. Other jobs were using the CPU, and a benchmark may have been running on another card behind
+the same PCIe root. Seven routed layers (blocks 12-19), next to moenet's Vulkan worker on the same card:
 
 | Backend | 1 row | 2 | 4 | 8 | 16 |
 |---|---|---|---|---|---|
 | Vulkan, from position 256 | 3.3 | 3.5 | 5.2 | 9.0 | 13.4 |
 | Vulkan, from position 2,304 | 2.6 | 3.3 | 5.6 | 9.4 | 13.7 |
-| CUDA, `matrix`, from position 2,048 | 2.7 | 3.0 | 3.7 | 4.8 | 7.4 |
+| CUDA, `matrix`, first version | 2.7 | 3.0 | 3.7 | 4.8 | 7.4 |
+| CUDA, `matrix`, after two rounds of tuning | 2.4 | 2.7 | 3.2 | 4.3 | 6.7 |
+| The same, 20 ms idle before each batch | 2.1 | 2.3 | 2.6 | 3.3 | 4.3 |
 
 So CUDA takes about half the time at 8 and 16 rows and gains little at 1 and 2. The Vulkan times include the worker's own
-hand-over of a batch and vary more from batch to batch. Neither backend has been timed at the card's full power.
+hand-over of a batch and vary more from batch to batch. Continuous work is slower than work with pauses because the card
+reaches its power limit and lowers its clock. Neither backend has been timed at the card's full power. The other paths, first
+version, 12 routed layers at 16 rows: `dot` 37.9 ms, `baseline` 49.1, `matrix` 13.0.
 
-GPU timestamps for 16 rows, 7.0 ms of kernels in total: expert products 2.1, other 8-bit products 1.2, attention scores and
-values 1.4, residual streams 0.5, router 0.8 with its product and grouping, recurrent state 0.4, everything else about 0.6.
+GPU timestamps for 16 rows, 6.4 ms of kernels in total: expert products 2.2, dense 8-bit products 1.6, recurrent state 0.6,
+residual streams 0.4, float products 0.3, everything else about 1.3.
 
 Not done: a run on any other card, the Windows build, and a run behind the JavaScript side.
 
