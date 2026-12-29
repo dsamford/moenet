@@ -212,6 +212,60 @@ __global__ void cache_kernel(const attn_args p) {
     p.value[at] = __float2half_rn(p.y[t * p.ld + p.v + e]);
 }
 
+// The same for up to 4 index heads of 128 values, as the model has them. This runs over every position held, so its time grows
+// with the length of the text: a warp reads each key once for 8 rows, whose queries it keeps in registers. Additions
+// happen in the order of the general kernel below, so both give the same bits.
+constexpr int FIND_ROWS = 8, FIND_HEADS = 4, FIND_KEYS = 64;
+__global__ void find8_kernel(const attn_args p) {
+    const int64_t n = (int64_t)p.pos + p.row0 + p.rows, unit = (int64_t)blockIdx.x * (blockDim.x >> 5) + (threadIdx.x >> 5);
+    const int sets = (p.rows + FIND_ROWS - 1) / FIND_ROWS, lane = threadIdx.x & 31, first = (int)(unit % sets) * FIND_ROWS;
+    const int64_t from = unit / sets * FIND_KEYS, to = min(n, from + FIND_KEYS);
+    if (from >= n) return;
+    float q[FIND_ROWS][FIND_HEADS][4], w = 0.0f;
+#pragma unroll
+    for (int r = 0; r < FIND_ROWS; r++)
+#pragma unroll
+        for (int g = 0; g < FIND_HEADS; g++) {
+            const bool used = first + r < p.rows && g < p.G;
+            const float *from_q = p.iq + ((int64_t)(p.row0 + first + r) * p.G + g) * p.I;
+#pragma unroll
+            for (int i = 0; i < 4; i++) q[r][g][i] = used && i * 32 + lane < p.I ? from_q[i * 32 + lane] : 0.0f;
+        }
+    // After the sums below, lane l holds value `mine`: bit b of the lane chose the upper half at step b.
+    const int mine = (lane & 1) << 4 | (lane & 2) << 2 | (lane & 4) | (lane & 8) >> 2 | (lane & 16) >> 4, r = mine / FIND_HEADS, g = mine % FIND_HEADS;
+    if (first + r < p.rows && g < p.G) w = p.iw[(int64_t)(p.row0 + first + r) * p.G + g];
+    const float norm = sqrtf((float)(p.G * p.I));
+    float *out = p.found + (int64_t)(first + r) * n;
+    for (int64_t c = from; c < to; c++) {
+        const __half *key = p.index + c * p.I;
+        float k[4], z[FIND_ROWS * FIND_HEADS];
+#pragma unroll
+        for (int i = 0; i < 4; i++) k[i] = i * 32 + lane < p.I ? __half2float(key[i * 32 + lane]) : 0.0f;
+#pragma unroll
+        for (int j = 0; j < FIND_ROWS * FIND_HEADS; j++) {
+            z[j] = 0.0f;
+#pragma unroll
+            for (int i = 0; i < 4; i++) z[j] = __fmaf_rn(q[j / FIND_HEADS][j % FIND_HEADS][i], k[i], z[j]);
+        }
+#pragma unroll
+        for (int b = 0; b < 5; b++) {
+            const int half = 16 >> b;
+            const bool upper = lane >> b & 1;
+#pragma unroll
+            for (int i = 0; i < half; i++) z[i] = (upper ? z[i + half] : z[i]) + __shfl_xor_sync(0xffffffffu, upper ? z[i] : z[i + half], 1 << b);
+        }
+        // Heads in order. Lanes of the same row differ in bits 4 and 3: head 0, 2 (bit 3), 1 (bit 4), 3.
+        const float v = fmaxf(0.0f, z[0]);
+        float s = 0.0f;
+#pragma unroll
+        for (int h = 0; h < FIND_HEADS; h++) {
+            const int from_lane = (lane & 7) | (h & 2) << 2 | (h & 1) << 4;
+            const float a = __shfl_sync(0xffffffffu, w, from_lane), x = __shfl_sync(0xffffffffu, v, from_lane);
+            if (h < p.G) s = __fmaf_rn(a, x, s);
+        }
+        if (g == 0 && first + r < p.rows && c <= (int64_t)p.pos + p.row0 + first + r) out[c] = s / norm + 0.0f; // + 0: no negative zero
+    }
+}
 // score[c] = sum_h iw[h] max(0, iq[h] . I[c]) / sqrt(G I). A warp a row and position.
 __global__ void find_kernel(const attn_args p) {
     const int64_t n = (int64_t)p.pos + p.row0 + p.rows, unit = (int64_t)blockIdx.x * (blockDim.x >> 5) + (threadIdx.x >> 5);
