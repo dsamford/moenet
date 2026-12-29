@@ -13,7 +13,7 @@ import {header,finishLedger,replySize,segmentRowBytes} from './network.mjs';
 import {lanes,legacyPipeline,pipelineDepth} from './lanes.mjs';
 import {defaultRows,gpuDraftWindow} from './context.mjs';
 import {limit,send} from './peer.mjs';
-import {gpuModel,gpuTail} from './gpu-model.mjs';
+import {gpuModel} from './gpu-model.mjs';
 import {launch,reader,validateReply} from './transport.mjs';
 import {gpuTimingEnabled} from './gpu-env.mjs';
 
@@ -52,9 +52,10 @@ async function localWorkers(manifest,site,dir,windows,open) {
 
   let tailPath;
   if(!windows&&local.at(-1).returnHead) {
-    tailPath=join(dir,gpuTail.file);
-    if((await stat(tailPath)).size!==gpuTail.bytes||
-      (site.verifyShard?await site.verifyShard('tail',tailPath,gpuTail):await digest(tailPath)===gpuTail.sha256)!==true)
+    const {tail}=gpuModel(site.profile);
+    tailPath=join(dir,tail.file);
+    if((await stat(tailPath)).size!==tail.bytes||
+      (site.verifyShard?await site.verifyShard('tail',tailPath,tail):await digest(tailPath)===tail.sha256)!==true)
       throw Error('Wrong MXFP4 output stage');
   }
   const workers=[];

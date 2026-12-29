@@ -254,6 +254,28 @@ Native workers read the same files as the Vulkan workers. An existing MXFP4 inst
 
 [Native MXFP4 experts](#native-mxfp4-experts) has the download and split commands for Windows. Linux downloads nothing from Hugging Face: `--sync-only` fetches segments 1–3 from the Windows server, and `--sync-only --tail` the tail. Both sides check every hash. With enough free memory the RTX 5090 runs the first 9 of the 28 routed layers and the two R9700s run 9 and 10.
 
+#### Calibrated profile `mxfp4-q8`
+
+A third profile has the same experts. Outside the experts, its Q8_0 tensors were not simply rounded but solved against calibration text, and `token_embd` stays in BF16. It works with Vulkan and native workers. **These files are not published yet.** The defaults do not change.
+
+| Profile `mxfp4-q8` | Bytes | SHA-256 | Needed on |
+|---|---:|---|---|
+| Complete model, not needed for a session | 54,137,614,752 | `6abdca52ee5db052907890cdff35285d7d67b234e27f82c216920b3c2710403b` | |
+| `mtp.gguf` | 4,285,437,152 | `839d3fdb0ddebfb1094908ea9d03aaaddeb1e7343b9027da227b0b0b423211e2` | Windows |
+| `spine.gguf` | 3,135,257,088 | `1f5b1087a38a7139bd85948dc1ac61262482dc343913855effdb3635eb94f7bc` | Windows |
+| `segment-0.gguf` | 12,786,216,512 | `485210d53cf21062fd256421896885d0f191f7172bea26a400b37b3336dac5fe` | Windows. Linux only with `--full-cache` |
+| `segment-1.gguf` | 12,720,437,568 | `ddb1db59ee93024c1ce9d3a0503266edccbf4829c52b518abdbda61ab1bcba95` | Windows and Linux |
+| `segment-2.gguf` | 12,786,216,704 | `c6a8c7cfc25bb8609b9bb3b08ac3accfbf5a4c7c52873d85dce31ef932d1732b` | Linux, and the Windows server that sends it |
+| `segment-3.gguf` | 12,786,216,704 | `e2d96c124a79c49ecfdf0b9264854d72667b9bfcb39ac0ded345d28ca7a47e05` | Linux, and the Windows server that sends it |
+| `nano-tail-mxfp4-q8.gguf` | 311,211,040 | `00fe06c58eaaeca3e920ec14a8cf3eece4e0441a975e1a66e8b7b196e186bafb` | Linux, only for `--tail`. The server makes it if it is missing |
+
+These files are already split. Put all of them with `manifest.json` and `MISTRAL-LICENSE.md` into `%LOCALAPPDATA%\Moenet\models\phase0\chain4-mxfp4-q8` on Windows, or name another folder with `--model-dir`. The head is read from the same folder unless `--head` is given.
+
+* Use `--profile mxfp4-q8` in **every** command on both sites, for syncing too. A different profile on the other site is refused, and so are files of another profile.
+* An existing enrollment stays valid. Linux needs its own sync of 38,292,870,976 bytes into its own folder, `chain4-mxfp4-q8` in the state directory by default, plus the tail.
+* The RTX 5090 needs 1,509,949,440 bytes more than with `mxfp4`, because the target and the head each hold `token_embd` in BF16. At 16,384 prompt tokens with 9 routed layers and head returns the planner estimates 24.1 instead of 22.6 GB. With less free memory it moves layers to Linux.
+* A saved reference or report belongs to one profile. Do not compare hashes between profiles.
+
 ### Start a native session
 
 Both sites need a release with this option, an approved [enrollment](#3-register-the-linux-host) with two Linux GPUs and the MXFP4 files. Begin with int8 on both sides. On Windows:

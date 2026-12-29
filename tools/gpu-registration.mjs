@@ -22,7 +22,7 @@ import {defaultRows,maxRows,maxGpuDraft,gpuWarmReserve} from '../runtime/wan/con
 import {send,limit} from '../runtime/wan/peer.mjs';
 import {mtp} from '../runtime/wan/decoder.mjs';
 import {sendLayers,receiveLayers,prepareCache} from '../runtime/wan/gpu-transfer.mjs';
-import {gpuModel} from '../runtime/wan/gpu-model.mjs';
+import {gpuModel,gpuProfiles,nativeExperts} from '../runtime/wan/gpu-model.mjs';
 import {installRoot} from '../runtime/wan/gpu-bin.mjs';
 
 const enroll='moenet-enroll/1',work='moenet-worker/1',cachedWork='moenet-cache/1';
@@ -108,6 +108,12 @@ export function layerCosts(value,devices,rows=defaultRows) {
   return devices.every(d=>Object.hasOwn(larger,d))?larger:{};
 }
 
+// Each target keeps its own split. The names of the first two are older.
+const dirKey={mxfp4:'mxfp4Dir','mxfp4-q8':'mxfp4Q8Dir'};
+const cacheDir=(saved,profile)=>profile==='iq2'?saved.dir:saved[dirKey[profile]]??saved.dir+'-'+profile;
+// The head shared by the public files sits above their splits.
+const defaultHead=({head},dir)=>head===gpuModel().head?join(home,'models',head.file):join(dir,head.file);
+
 const chosenWorkers=({backend,experts})=>({...(backend!==undefined&&{backend}),...(experts!==undefined&&{experts})});
 
 // Alpha.8 omitted batch limits. Alpha.9 added rows/depth but only supports
@@ -161,7 +167,7 @@ export async function control(state,message) {
 }
 
 export async function startServer(opts,{sendFiles=sendLayers,run=runSite,probe=placementDevices,prepare=prepareCache,resolveLocal=localWorkers,log=console.log}={}) {
-  const {id:profile}=gpuModel(opts.profile);
+  const model=gpuModel(opts.profile),{id:profile}=model;
   const state=resolve(opts.state??defaultState);
   await privateDir(state);
   const bind={host:opts.bind??'127.0.0.1',port:Number(opts.port??defaultPort)};
@@ -170,8 +176,8 @@ export async function startServer(opts,{sendFiles=sendLayers,run=runSite,probe=p
   if(!/^Vulkan(0|[1-9]\d*)$/.test(windowsDevice)) throw Error('Invalid coordinator GPU');
   const choice=chosenWorkers(opts);
   siteChoice({site:'windows',windowsDevice,...choice});
-  const dir=resolve(opts['model-dir']??join(home,'models','phase0',profile==='iq2'?'chain4':'chain4-mxfp4'));
-  const head=resolve(opts.head??join(home,'models','mtp-NemoChonk-Nano-95B-A7B-Preview-MXFP4.gguf'));
+  const dir=resolve(opts['model-dir']??join(home,'models','phase0',profile==='iq2'?'chain4':'chain4-'+profile));
+  const head=resolve(opts.head??defaultHead(model,dir));
   const tls=join(state,'authority');
   const store=join(state,'workers');
   const ctl=join(state,'control.json');
@@ -316,10 +322,10 @@ export async function startServer(opts,{sendFiles=sendLayers,run=runSite,probe=p
     const member=members.get(id);
     if(!member||member.fingerprint!==proof||live.has(id)) throw Error('Unregistered or already connected worker');
     if(typeof fullSync!=='boolean'||(fullSync&&(syncOnly!==true||cacheOnly||allowInference!==false||
-       profile!=='mxfp4'||member.request.linuxDevices.length!==2||!extended)))
+       !nativeExperts(profile)||member.request.linuxDevices.length!==2||!extended)))
       throw Error('Full cache requires a separate MXFP4 sync for two enrolled Linux GPUs');
     const tailSync=tail===true&&syncOnly===true;
-    if(typeof tail!=='boolean'||(tail&&(profile!=='mxfp4'||fullSync||!extended||
+    if(typeof tail!=='boolean'||(tail&&(!nativeExperts(profile)||fullSync||!extended||
        (tailSync?(cacheOnly||allowInference!==false||resident):(!cacheOnly||!reviewEnabled||allowInference!==true)))))
       throw Error('Tail requires separate MXFP4 sync or a verified resident cache');
     if(requested!==profile) {
@@ -346,11 +352,11 @@ export async function startServer(opts,{sendFiles=sendLayers,run=runSite,probe=p
       let cache,fullCache=false;
       if(cacheOnly) {
         log('Cache-only session '+id+'. Checking local files on both sites.');
-        const [local,remote]=await Promise.all([prepare(cfg,mtp,extended),get(read,600000)]);
+        const [local,remote]=await Promise.all([prepare(cfg,model.head,extended),get(read,600000)]);
         fullCache=remote.fullCache===true;
-        if(fullCache&&(!reviewEnabled||profile!=='mxfp4'||cfg.linuxDevices.length!==2))
+        if(fullCache&&(!reviewEnabled||!nativeExperts(profile)||cfg.linuxDevices.length!==2))
           throw Error('Unexpected extended GPU cache');
-        const expected=local.reusedBytes+(fullCache?gpuModel(profile).files[1][0]:0);
+        const expected=local.reusedBytes+(fullCache?model.files[1][0]:0);
         if((remote.tail??false)!==tail) throw Error('Tail cache mismatch');
         if(remote.cached!==true||remote.reusedBytes!==expected||
            !Number.isFinite(remote.verifyMs)||remote.verifyMs<0) throw Error('Missing verified worker cache');
@@ -531,7 +537,7 @@ async function dial(target,pin,keys,cacheOnly=false) {
 }
 
 export async function joinServer(opts,{receiveFiles=receiveLayers,run=runSite,probe=placementDevices,prepare=prepareCache,resolveLocal=localWorkers,log=console.log}={}) {
-  const {id:profile}=gpuModel(opts.profile);
+  const model=gpuModel(opts.profile),{id:profile}=model;
   const modelDir=opts['model-dir']===undefined?undefined:resolve(opts['model-dir']);
   const state=resolve(opts.state??defaultState);
   await privateDir(state);
@@ -541,10 +547,10 @@ export async function joinServer(opts,{receiveFiles=receiveLayers,run=runSite,pr
   const cacheOnly=Boolean(opts['cache-only']),resident=Boolean(opts.resident);
   const fullSync=Boolean(opts['full-cache']);
   const tail=Boolean(opts.tail),tailSync=tail&&Boolean(opts['sync-only']);
-  if(tail&&(opts.join||fullSync||profile!=='mxfp4'||!existsSync(file)||
+  if(tail&&(opts.join||fullSync||!nativeExperts(profile)||!existsSync(file)||
       (tailSync?(cacheOnly||resident):(!resident||!cacheOnly||!opts['allow-inference']))))
     throw Error('--tail needs an enrolled MXFP4 worker and either --sync-only or --cache-only --resident --allow-inference');
-  if(fullSync&&(!opts['sync-only']||opts.join||profile!=='mxfp4'||cacheOnly||resident||opts['allow-inference']||!existsSync(file)))
+  if(fullSync&&(!opts['sync-only']||opts.join||!nativeExperts(profile)||cacheOnly||resident||opts['allow-inference']||!existsSync(file)))
     throw Error('--full-cache requires --worker --profile mxfp4 --sync-only and an existing two-GPU enrollment');
   if(resident&&!cacheOnly) throw Error('--resident needs --cache-only and --allow-inference');
   if(cacheOnly&&(!opts['allow-inference']||!existsSync(file)||opts.join))
@@ -572,7 +578,7 @@ export async function joinServer(opts,{receiveFiles=receiveLayers,run=runSite,pr
     // Keep the original IQ2 directory and credentials when changing profiles.
     saved={...advertise,pin:opts.pin.toLowerCase(),request,
       dir:profile==='iq2'&&modelDir?modelDir:join(state,'chain4')};
-    if(profile==='mxfp4'&&modelDir) saved.mxfp4Dir=modelDir;
+    if(profile!=='iq2'&&modelDir) saved[dirKey[profile]]=modelDir;
     await save(enrollment,saved);
   }
   const {request,host,port,pin}=saved;
@@ -583,9 +589,9 @@ export async function joinServer(opts,{receiveFiles=receiveLayers,run=runSite,pr
   siteChoice(local);
   const workers=opts['allow-inference']?(await resolveLocal(local)).map(workerSummary):undefined;
   const budget=await operatorBudget(state,opts['vram-limit'],{site:'linux',linuxDevices:request.linuxDevices});
-  const dir=profile==='iq2'?saved.dir:modelDir??saved.mxfp4Dir??saved.dir+'-mxfp4';
-  if(profile==='mxfp4'&&!relative(saved.dir,dir))
-    throw Error('MXFP4 requires a separate --model-dir from IQ2');
+  const dir=profile==='iq2'?saved.dir:modelDir??cacheDir(saved,profile);
+  for(const other of gpuProfiles) if(other!==profile&&!relative(cacheDir(saved,other),dir))
+    throw Error('Profile '+profile+' requires a separate --model-dir from '+other);
   const id=workerId(request),target={host,port};
   if(!existsSync(file)) {
     const {socket,read}=await dial(target,pin);
@@ -632,7 +638,7 @@ export async function joinServer(opts,{receiveFiles=receiveLayers,run=runSite,pr
     const reviewEnabled=resident&&accepted.sessionVersion===2&&accepted.rebalance===1&&accepted.routing===1;
     let result,cache;
     if(cacheOnly) {
-      cache=await prepare(cfg,mtp,reviewEnabled,tail);
+      cache=await prepare(cfg,model.head,reviewEnabled,tail);
       const {reusedBytes,verifyMs}=cache;
       await put(socket,{cached:true,reusedBytes,verifyMs,fullCache:cache.fullCache===true,tail});
       log('Cache verified in '+Math.round(verifyMs)+' ms. Received 0 model bytes. Reused '+reusedBytes+'.');
@@ -684,7 +690,7 @@ export async function joinServer(opts,{receiveFiles=receiveLayers,run=runSite,pr
           throw Error('Unexpected GPU return mode');
         if(returnMode==='head'&&(!reviewEnabled||pipeline<=1)) throw Error('Invalid head return session');
         if(!Array.isArray(layerCounts)) throw Error('Missing GPU placement');
-        if(profile==='mxfp4'&&layerCounts[0]<7&&(!reviewEnabled||!cache?.fullCache)) throw Error('GPU placement exceeds verified cache');
+        if(nativeExperts(profile)&&layerCounts[0]<7&&(!reviewEnabled||!cache?.fullCache)) throw Error('GPU placement exceeds verified cache');
         gpuPlan(task.tokens,linuxCount,profile,layerCounts,capacity,rows,draftMode,returnMode==='head');
         log('Routed layers '+layerCounts.join('/'));
       }

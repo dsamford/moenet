@@ -23,7 +23,7 @@ import {startGpuListener,connectGpuSite} from '../runtime/wan/gpu-site.mjs';
 import {startCluster} from '../runtime/wan/transport.mjs';
 import {openDecoder,mtp} from '../runtime/wan/decoder.mjs';
 import {digest} from '../runtime/wan/layout.mjs';
-import {gpuModel} from '../runtime/wan/gpu-model.mjs';
+import {gpuModel,headByModel} from '../runtime/wan/gpu-model.mjs';
 import {profiles} from '../runtime/wan/network.mjs';
 import {gpuPipeline} from '../runtime/wan/lanes.mjs';
 import {defaultRows,gpuWarmReserve} from '../runtime/wan/context.mjs';
@@ -165,7 +165,8 @@ export async function preflight(config,tokens,checkingOnly,cache,outputCap=stage
     await stat(join(bin,'moenet-decode.exe'));
     const verify=cache?.verify??checkFile;
     await verify(join(config.dir,manifest.spine),manifest.spineBytes,manifest.spineSha256);
-    await verify(config.head,mtp.bytes,mtp.sha256);
+    const {head}=gpuModel(plan.profile);
+    await verify(config.head,head.bytes,head.sha256);
   }
   return {plan,site,gpu:await probeInventory(config,plan),manifest,workers:workers.map(workerSummary)};
 }
@@ -231,7 +232,7 @@ export function evidence(row,fixture,plan,owners,reference,policy) {
   });
   if(policy==='prefix-replay') return {
     kind:'moenet-prefix-replay-v1',strictGpu:true,context:plan.context,modelSha256:plan.modelSha256,
-    headSha256:mtp.sha256,promptSha256:sha(fixture.inputs.check),promptTokens,coverage,prefixes,
+    headSha256:headByModel(plan.modelSha256).sha256,promptSha256:sha(fixture.inputs.check),promptTokens,coverage,prefixes,
     prefillRows:plan.prefillRows,logitHashes,predictions:tokens,diagnostic:row.diagnostic
   };
   // References use the arithmetic of 8-row batches. Another batch size rounds
@@ -248,7 +249,7 @@ export function evidence(row,fixture,plan,owners,reference,policy) {
     }
   }
   return {kind:'moenet-strict-gpu-v2',context:plan.context,strictGpu:true,modelSha256:plan.modelSha256,
-    headSha256:mtp.sha256,promptSha256:sha(fixture.inputs.check),promptTokens,
+    headSha256:headByModel(plan.modelSha256).sha256,promptSha256:sha(fixture.inputs.check),promptTokens,
     ...(fixture.extended&&{workload:'extended-handover'}),prefillRows:plan.prefillRows,coverage,prefixes,tokens,logitHashes,text,stop,
     outputTokens:plan.outputCap,generatedTokens:tokens.length,draftMode:typeof k==='number'?'fixed':plan.draftMode,maxDraft:typeof k==='number'?k:plan.maxDraft,
     ...(policy&&{rollbackWindow:plan.maxDraft}),
@@ -346,7 +347,7 @@ export async function runSite(values,channel) {
     const connected=performance.now();
     const inputs={check:fixture.inputs.check};
     decoder=await openDecoder(join(config.dir,manifest.spine),2,hub,config.head,inputs,site.context,
-      {demand:true,longCheck:true,prefixCheck:tokens,strictDevice:config.windowsDevice,pipeline,returnHead,warmup,warmPrefix,rows,maxDraft:plan.maxDraft});
+      {demand:true,longCheck:true,prefixCheck:tokens,strictDevice:config.windowsDevice,pipeline,returnHead,warmup,warmPrefix,rows,maxDraft:plan.maxDraft,headLimit:gpuModel(plan.profile).head.bytes});
     const ready=performance.now();
     if(decoder.warmupBatches!==undefined&&decoder.warmupBatches!==hub.startupCalls)
       throw Error('Incomplete native GPU warm-up');
@@ -359,7 +360,7 @@ export async function runSite(values,channel) {
       inputs.check=stage.inputs.check;
       const k=decoderChoice(draftMode,task.policy);
       const tape=k==='prefix-replay'?await json(task.replay):undefined;
-      if(k==='prefix-replay') checkReplay(tape,stage,effective,mtp.sha256);
+      if(k==='prefix-replay') checkReplay(tape,stage,effective,headByModel(effective.modelSha256).sha256);
       const row=await decoder.run('check',stage.cap,k,profiles.loopback,tape);
       const timings={placementMs:reused?0:channel?.placementMs??null,preflightMs:reused?0:preflightDone-started,
         routeStartupMs:reused?0:connected-preflightDone,decoderReadyMs:reused?0:ready-connected,

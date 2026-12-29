@@ -17,10 +17,10 @@ import {gpuDraftMode} from './gpu-plan.mjs';
 
 const help=[
   'Moenet GPU trial. Use moenet.cmd on Windows or ./moenet on Linux.',
-  '  --server --bind IP [--port N] [--profile iq2|mxfp4] [--model-dir DIR] [--head FILE] [--windows-device Vulkan0]',
-  '  --join HOST --pin SHA256 [--port N] [--profile iq2|mxfp4] [--hostname NAME] [--linux-devices Vulkan0,Vulkan1]',
+  '  --server --bind IP [--port N] [--profile iq2|mxfp4|mxfp4-q8] [--model-dir DIR] [--head FILE] [--windows-device Vulkan0]',
+  '  --join HOST --pin SHA256 [--port N] [--profile iq2|mxfp4|mxfp4-q8] [--hostname NAME] [--linux-devices Vulkan0,Vulkan1]',
   '              [--model-dir DIR] [--sync-only | --allow-inference]',
-  '  --worker [--profile iq2|mxfp4] [--model-dir DIR] [--sync-only | --allow-inference [--cache-only [--resident]]]',
+  '  --worker [--profile iq2|mxfp4|mxfp4-q8] [--model-dir DIR] [--sync-only | --allow-inference [--cache-only [--resident]]]',
   '  --worker --profile mxfp4 --sync-only --full-cache adds shard 0 for flexible two-GPU Linux placement.',
   '  --cache-only requires a verified existing cache on both sites. No model transfer or automatic fallback.',
   '  --resident checks both sites between runs and reloads if the layer split needs to change. Use release CODE or wait 5 minutes idle.',
@@ -29,7 +29,7 @@ const help=[
   '  --server, --join, --worker accept --backend vulkan|native and --experts int8|nvfp4, or a list such as Vulkan0=native,Vulkan1=vulkan.',
   '  Each site chooses for its own GPUs at every start. Default: vulkan. Native workers use int8 unless --experts nvfp4 names a Blackwell GPU.',
   '  Local caps persist per --state. Use --vram-limit auto to return to current free memory.',
-  '  Both sites default to iq2. Specify --profile mxfp4 on both ends for every MXFP4 session.',
+  '  Both sites default to iq2. Specify the same --profile mxfp4 or mxfp4-q8 on both ends for every MXFP4 session.',
   '  Reconnect with --worker to reuse credentials. MXFP4 uses a separate model directory.',
   '  watch | list | approve CODE | deny CODE | release CODE | revoke CODE | stop',
   '  run CODE --tokens 16384 [--output-tokens 2-4096] [--extended-handover] --out FILE [--reference FILE] [--pipeline 1-16|auto] [--rows 8|16|auto] [--draft adaptive|fixed|fixed-3..7|marginal|history | --replay-prefix FILE] [--return full|head] [--warm-up | --no-warm-up]',

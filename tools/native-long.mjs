@@ -2,7 +2,8 @@ import {createHash} from 'node:crypto';
 import {readFile,writeFile} from 'node:fs/promises';
 import {isDeepStrictEqual} from 'node:util';
 import {cpuProfile} from '../runtime/wan/native-profile.mjs';
-import {mtp,publicPrompts} from '../runtime/wan/decoder.mjs';
+import {publicPrompts} from '../runtime/wan/decoder.mjs';
+import {headByModel} from '../runtime/wan/gpu-model.mjs';
 import {pinned} from '../runtime/wan/suite.mjs';
 import {maxContext} from '../runtime/wan/network.mjs';
 
@@ -112,9 +113,9 @@ export function controlIdentity(threads,context,engine,stage,modelSha256=pinned)
   if(stage) {
     if(context!==stage.context) throw Error('Stage window mismatch');
     return {kind:'moenet-prefix-control-v1',promptSha256:sha(stage.inputs.check),promptTokens:stage.promptTokens,
-      modelSha256,mtpSha256:mtp.sha256,threads,context,cap:stage.cap,cpuProfile,engine};
+      modelSha256,mtpSha256:headByModel(modelSha256).sha256,threads,context,cap:stage.cap,cpuProfile,engine};
   }
-  return {kind:'moenet-long-control-v1',promptSha256:promptDigest,modelSha256,mtpSha256:mtp.sha256,
+  return {kind:'moenet-long-control-v1',promptSha256:promptDigest,modelSha256,mtpSha256:headByModel(modelSha256).sha256,
     threads,context,cap:longCap,cpuProfile,engine};
 }
 

@@ -6,13 +6,14 @@ import {tmpdir} from 'node:os';
 import {join} from 'node:path';
 import {PassThrough} from 'node:stream';
 import {gpuHello,verifyGpuHello,validateGroups} from '../runtime/wan/chain-protocol.mjs';
-import {gpuModel,gpuTail} from '../runtime/wan/gpu-model.mjs';
+import {gpuModel} from '../runtime/wan/gpu-model.mjs';
 import {connectGpuSite,startGpuListener} from '../runtime/wan/gpu-site.mjs';
 import {segmentReady} from '../runtime/wan/native-profile.mjs';
 import {header,headRowBytes,profiles,routed,segmentRowBytes} from '../runtime/wan/network.mjs';
 import {send} from '../runtime/wan/peer.mjs';
 import {reader,workerArguments} from '../runtime/wan/transport.mjs';
 import {siteConfig} from '../tools/gpu-plan.mjs';
+const gpuTail=gpuModel('mxfp4').tail;
 
 process.env.MOENET_GPU_TIMING='0';
 

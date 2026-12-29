@@ -2,7 +2,7 @@
 import {isIP} from 'node:net';
 import {join} from 'node:path';
 import {pathToFileURL} from 'node:url';
-import {fitsGpuFileLimit,gpuLayout,gpuModel,gpuTail,windowsRange} from '../runtime/wan/gpu-model.mjs';
+import {fitsGpuFileLimit,gpuLayout,gpuModel,gpuProfiles,nativeExperts,windowsRange} from '../runtime/wan/gpu-model.mjs';
 import {batchRows,defaultRows,largestRows,maxRows,maxGpuDraft} from '../runtime/wan/context.mjs';
 import {legacyPipeline,pipelineDepth} from '../runtime/wan/lanes.mjs';
 import {helloBytes} from '../runtime/wan/chain-protocol.mjs';
@@ -44,7 +44,7 @@ function gpuBudget(index,{segments,blocks},context,model,weights,prefillRows,max
   // Reserve the extra file, recurrent states and context scratch on the
   // final worker. Keep the Windows estimate conservative (full spine).
   const tail=returnHead&&end===routed.length;
-  const weightFileBytes=(tail?gpuTail.bytes:0)+weights.slice(first,end).reduce((a,b)=>a+b,0)+(windows?model.files[0][0]+mtp.bytes:0);
+  const weightFileBytes=(tail?model.tail.bytes:0)+weights.slice(first,end).reduce((a,b)=>a+b,0)+(windows?model.files[0][0]+model.head.bytes:0);
   // Count the selected physical layers, including dense recurrent blocks.
   // Five more recurrent blocks live on the spine and the head has its own KV.
   const kv=1280*context;
@@ -72,7 +72,7 @@ function gpuBudget(index,{segments,blocks},context,model,weights,prefillRows,max
   };
 }
 
-function siteBudget(windows,gpus) {
+function siteBudget(windows,gpus,head) {
   const segments=[...new Set(gpus.flatMap(g=>g.segments))];
   const sum=key=>gpus.reduce((n,g)=>n+g[key],0);
   return {
@@ -80,7 +80,7 @@ function siteBudget(windows,gpus) {
     coordinator:windows,mtp:windows,workers:gpus.map(g=>g.index),gpus,
     routedBlocks:gpus.flatMap(g=>g.routedBlocks),
     files:['manifest.json',...segments.map(i=>'segment-'+i+'.gguf'),
-      ...(windows?['spine.gguf','mtp-NemoChonk-Nano-95B-A7B-Preview-MXFP4.gguf']:[])],
+      ...(windows?['spine.gguf',head.file]:[])],
     nominalVramBytes:sum('nominalVramBytes'),weightFileBytes:sum('weightFileBytes'),
     targetStateBytes:sum('targetStateBytes'),headStateBytes:sum('headStateBytes'),
     estimatedWeightAndStateBytes:sum('estimatedWeightAndStateBytes'),
@@ -112,7 +112,7 @@ export function gpuDraftMode(value,supported=true) {
 }
 
 export function gpuPlan(tokens=full,linuxCount=1,profile='iq2',counts,outputCap=stageCap,rows,draftMode='adaptive',returnHead=false,native=[]) {
-  if(typeof returnHead!=='boolean'||(returnHead&&profile!=='mxfp4')) throw Error('Head return requires MXFP4');
+  if(typeof returnHead!=='boolean'||(returnHead&&!nativeExperts(profile))) throw Error('Head return requires MXFP4');
   const model=gpuModel(profile);
   const context=stageContext(tokens,outputCap),prefillRows=plannedRows(rows,context);
   const maxDraft=gpuDraftMode(draftMode)==='adaptive'?maxGpuDraft:mtp.width;
@@ -129,7 +129,7 @@ export function gpuPlan(tokens=full,linuxCount=1,profile='iq2',counts,outputCap=
     promptTokens:tokens,outputCap,context,reservedPositions:tokens+outputCap,
     prefillRows,prefillBatches,draftMode,maxDraft,checkpointRows,checkpoints:Math.ceil(tokens/checkpointRows),
     routedLayers:routed.length,layerCounts:gpus.map(g=>g.routedBlocks.length),
-    sites:{windows:siteBudget(true,gpus.slice(0,1)),linux:siteBudget(false,gpus.slice(1))},
+    sites:{windows:siteBudget(true,gpus.slice(0,1),model.head),linux:siteBudget(false,gpus.slice(1))},
     wan:{
       crossingsPerSweep:2,links:['Windows -> Linux','Linux -> Windows'],
       helloBytes:2*helloBytes,
@@ -356,7 +356,7 @@ export function siteConfig(config,tokens=full,outputCap=stageCap,{rows,depth=leg
 }
 
 if(process.argv[1]&&pathToFileURL(process.argv[1]).href===import.meta.url) {
-  if(process.argv.length>6) throw Error('Usage: node tools/gpu-plan.mjs [prompt-tokens] [linux-gpu-count] [iq2|mxfp4] [output-tokens]');
+  if(process.argv.length>6) throw Error('Usage: node tools/gpu-plan.mjs [prompt-tokens] [linux-gpu-count] ['+gpuProfiles.join('|')+'] [output-tokens]');
   const tokens=process.argv[2]===undefined?full:Number(process.argv[2]);
   const count=process.argv[3]===undefined?1:Number(process.argv[3]);
   const outputCap=process.argv[5]===undefined?stageCap:Number(process.argv[5]);

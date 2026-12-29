@@ -1,3 +1,4 @@
+import {gpuModel} from './gpu-model.mjs';
 import {spawn} from 'node:child_process';
 import {batchRows,contextSize,defaultRows,requestDeadline,gpuDraftWindow,gpuWarmReserve,maxGpuDraft} from './context.mjs';
 import {wanMarginal} from './wan-marginal.mjs';
@@ -40,7 +41,8 @@ export function publicPrompts(inputs) {
   }
   return inputs;
 }
-export const mtp={sha256:'36ce093d088dd22895b633231b15a126de621ebe18b4b9d68d5d222734b51b19',bytes:3530462432,width:3};
+const {sha256,bytes}=gpuModel().head;
+export const mtp={sha256,bytes,width:3};
 export const calibrated=k=>k==='online'||k==='responsive';
 export const usesCost=k=>k==='net'||calibrated(k);
 const deep=k=>k==='wan'||k==='marginal'||k==='history'||k==='prefix-replay';
@@ -179,7 +181,7 @@ export function checkPrefill(ready,pipeline,warmup,rows) {
   if((ready.warmup??false)!==warmup) throw Error('Native decoder did not confirm the requested warm-up setting');
 }
 
-export async function openDecoder(file,threads,cluster,head,inputs=prompts,context=4096,{demand=false,longCheck=false,prefixCheck,strictDevice,pipeline=1,returnHead=false,warmup=false,warmPrefix=0,rows=defaultRows,maxDraft=mtp.width}={}) {
+export async function openDecoder(file,threads,cluster,head,inputs=prompts,context=4096,{demand=false,longCheck=false,prefixCheck,strictDevice,pipeline=1,returnHead=false,warmup=false,warmPrefix=0,rows=defaultRows,maxDraft=mtp.width,headLimit=mtp.bytes}={}) {
   contextSize(context);
   const strict=strictDevice!==undefined;
   if(gpuDraftWindow(maxDraft)!==mtp.width&&!strict) throw Error('Deep speculation needs strict GPU workers');
@@ -281,7 +283,7 @@ export async function openDecoder(file,threads,cluster,head,inputs=prompts,conte
       throw Error('Strict GPU decoder required. Rebuild the native engine.');
     if(head&&!strictDevice&&ready.cpuProfile!==cpuProfile) throw Error('Rebuild decoder for matched CPU arithmetic');
     if(!Number.isSafeInteger(ready.weightBytes)||ready.weightBytes<=0) throw Error('Bad model evidence');
-    if(head && (!Number.isSafeInteger(ready.headBytes)||ready.headBytes<=0||ready.headBytes>mtp.bytes||
+    if(head && (!Number.isSafeInteger(ready.headBytes)||ready.headBytes<=0||ready.headBytes>headLimit||
         ready.rollbackWindow!==maxDraft||ready.reference!==(!strictDevice))) throw Error('Missing MTP sidecar or rollback support');
     return {pid:child.pid,warmupBatches:ready.warmupBatches,warmupPrefix:ready.warmupPrefix??0,
       pipeline:ready.pipeline??1,warmup:ready.warmup??false,warmupMs:ready.warmupMs??null,weightBytes:ready.weightBytes,headBytes:ready.headBytes,cacheBytes:ready.cacheBytes,
