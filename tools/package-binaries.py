@@ -41,7 +41,7 @@ WINDOWS_BUILD = (
 )
 # Never copy the working tree, caches or local configurations wholesale.
 REQUIRED = {
-    "LICENSE", "THIRD_PARTY_NOTICES.md", "package.json", "docs/gpu-quickstart.md", "docs/late-shaders.md",
+    "LICENSE", "THIRD_PARTY_NOTICES.md", "package.json", "docs/gpu-quickstart.md", "docs/late-shaders.md", "docs/gpu-wake.md",
     "packaging/moenet.cmd", "packaging/moenet", "runtime/text.mjs", "runtime/wan.mjs",
     "tools/compare-text.mjs", "tools/native-long.mjs", "tools/native-parity.mjs",
     "tools/paired-long.json", "tools/residential.json", "results/native-stage-16384.json",

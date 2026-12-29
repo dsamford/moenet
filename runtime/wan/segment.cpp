@@ -7,6 +7,7 @@
 #include "segment-context.hpp"
 #include "native-backend.hpp"
 #include "shader-log.hpp"
+#include "gpu-wake.hpp"
 extern "C" __declspec(dllimport) size_t moenet_cache_bytes(const llama_context *);
 #include <algorithm>
 #include <charconv>
@@ -127,6 +128,10 @@ void serve(const std::vector<Span> &spans,bool cpu,bool strict) {
     }
     // A build that ignores the row limit reports zero here and is refused.
     const uint32_t larger=strict && limit!=8?uint32_t(limit)<<8:0;
+#ifndef _WIN32
+    moenet_native::GpuWake wake;
+    if(strict && moenet_native::GpuWake::requested()) wake.open(std::getenv("MOENET_STRICT_GPU"));
+#endif
     const uint32_t ready[]={strict?0x33474452u:0x32594452u,uint32_t(routed_count),uint32_t(capacity),
                             uint32_t(cpu)|larger,uint32_t(bytes),uint32_t(bytes>>32)}; // RDG3 or RDY2
     send_all(ready,sizeof(ready));
@@ -140,6 +145,15 @@ void serve(const std::vector<Span> &spans,bool cpu,bool strict) {
         uint32_t h[4];
         const size_t n=std::fread(h,1,sizeof(h),stdin);
         if(!n && std::feof(stdin) && !std::ferror(stdin)) return;
+#ifndef _WIN32
+        // Local only: the supervisor sends this between frames. It has no reply.
+        if(wake && n==sizeof(h) && h[0]==moenet_native::wake_tag) {
+            require(last && h[1]==last && h[2]==uint32_t(first) && h[3]>0 && h[3]<=moenet_native::wake_limit_ms,
+                    "invalid GPU wake request");
+            wake.run(last,int(h[3]));
+            continue;
+        }
+#endif
         int pos=0,rows=0;
         require(n==sizeof(h) && h[1]>last && h[2]==uint32_t(first) &&
                 moenet_native::decode_window(h[0],h[3],capacity,pos,rows),

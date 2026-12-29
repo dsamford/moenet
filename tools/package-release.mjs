@@ -13,7 +13,7 @@ if(git('rev-parse','HEAD')!==oid) throw Error('Check out the tag to package');
 if(JSON.parse(git('show',oid+':package.json')).version!==tag.slice(1)) throw Error('Release version mismatch');
 const paths=git('ls-tree','--name-only','-r',oid).split('\n');
 for(const name of ['LICENSE','THIRD_PARTY_NOTICES.md','README.md','docs/gpu-sites.md',
-  'RELEASE.md','docs/linux-vulkan.md','docs/gpu-quickstart.md','docs/late-shaders.md','runtime/wan/shader-log.hpp','tools/gpu-setup.mjs','tools/gpu-registration.mjs','tools/gpu-quality.mjs','tools/gpu-benchmark.mjs',
+  'RELEASE.md','docs/linux-vulkan.md','docs/gpu-quickstart.md','docs/late-shaders.md','runtime/wan/shader-log.hpp','docs/gpu-wake.md','runtime/wan/gpu-wake.hpp','tools/gpu-setup.mjs','tools/gpu-registration.mjs','tools/gpu-quality.mjs','tools/gpu-benchmark.mjs',
   'packaging/moenet','packaging/moenet.cmd','tools/package-binaries.py','tools/download_gguf.py','tools/mxfp4-reference.mjs',
   'runtime/wan/gpu-model.mjs','runtime/wan/lanes.mjs','docs/mixed-gpu-placement.md','tools/gpu-cli.mjs','runtime/wan/gpu-transfer.mjs','tools/gpu-sites.mjs','tools/gpu-plan.mjs',
   'examples/gpu-linux.json','examples/gpu-windows.json','examples/gpu-linux-2gpu.json','examples/gpu-windows-2gpu.json']) {
