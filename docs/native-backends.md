@@ -1,0 +1,286 @@
+# Native GPU backends: design
+
+Goal: run moenet's routed layers with CUDA, HIP and SYCL kernels instead of llama.cpp's Vulkan kernels. The Vulkan
+worker stays, unchanged, as the fallback for every other card.
+
+Interface: [`runtime/backend/moenet_backend.h`](../runtime/backend/moenet_backend.h), version 1. It is frozen and only
+grows. It contains the exact arithmetic, so it is also the specification for a new backend.
+
+Three things changed after the freeze on 2026-12-29. They are part of version 1, because nothing had shipped with it:
+- Input scales below 2^-126 count as zero. Before, their reciprocal could overflow and the codes were undefined.
+- Repeated rollbacks share one window, and a target outside it is refused. Before, only the distance of a single rollback
+  was limited, so a second one could have reached a state that was already overwritten. The text now also says that part
+  of a batch can be rolled back, so a row's result may not depend on its batch.
+- The step checks `MNB_CHECK_CODES` to `MNB_CHECK_UPDATE` were added.
+
+## Parts
+
+| Part | Contents |
+|---|---|
+| `moenet-segment-native` | Pipe protocol, GGUF reader, position checks, choice of backend. Loads neither Vulkan nor llama.cpp |
+| `libmoenet_cpu` | Plain arithmetic. The reference for every device path |
+| `libmoenet_hip`, `_cuda`, `_sycl` | One library per vendor, each with a baseline path and faster paths |
+| `moenet-native-check` | Self-test for testers. Needs no model files |
+
+The worker keeps the RDG3 ready frame, the 16-byte headers and the float32 residuals of today's worker, so the
+JavaScript side, the network protocol and an unmodified peer do not change.
+
+**Choosing a backend.** The JavaScript side starts the worker with a device called `Vulkan<N>` and removes every
+`MOENET_*` variable from its environment. The native worker therefore accepts that name and reads its own variables:
+
+| Variable | Meaning |
+|---|---|
+| `MNB_BACKEND` | `hip`, `cuda`, `sycl`, `cpu` or `vulkan`. Default: the first native backend that supports the card, else Vulkan |
+| `MNB_PATH` | `baseline` or another path name. An unusable path is an error, never a silent change |
+| `MNB_DEVICE` | Native device index for each Vulkan number, for example `1,0`. Required when the backend sees more than one card |
+
+Vulkan and native device numbers can differ, and the JavaScript side starts every worker with the same environment, so
+`MNB_DEVICE` lists all cards. The mapping must be checked on each machine before live use. The fallback starts the
+untouched Vulkan worker before anything is read from the pipe. The CPU backend is never chosen automatically.
+
+## Paths
+
+Every backend starts with one **baseline** path that runs the whole model and uses only what all its targets have.
+Faster paths sit on top, are offered only when the capability query finds the features, and can always be replaced by
+the baseline with `MNB_PATH`. Tuning for a card waits until somebody can test on it, except RDNA4.
+
+## Numbers and storage
+
+- Weights are never rounded or requantized. A backend may repack a tensor if every value stays exact.
+- Experts stay in their 4-bit codes on the card and are widened to int8 in registers. Single-expert products are limited
+  by memory bandwidth, so 8-bit storage would cost speed. It also makes the matrices that do not fit one scale per row
+  ordinary cases: the scale per 32 values is kept.
+- Q8_0 layers keep one weight scale per 32 values, and every input gets one run-time scale per 32 values.
+- FP8 and FP4 are optional capabilities. Neither the interface nor the storage needs them.
+- Differences from llama.cpp: the input scale stays binary32 (llama.cpp's CPU code rounds it to binary16), and BF16
+  weights multiply binary32 inputs (llama.cpp's CPU code rounds those inputs to BF16). Both are more exact.
+
+## State and rollback
+
+Attention keys, values and index keys are stored by position, so moving the end back is enough. A recurrent layer keeps
+a snapshot of its state after each of the last `max_rollback + 1` rows, about 1 MB each, and rollback selects one.
+Nothing is recomputed, so rollback is bit-identical by construction. With 7 positions this costs about 8 MB per
+recurrent layer. Repeated rollbacks share one window: a target more than `max_rollback` below the largest end since the
+last reset is refused. Part of a batch can be rolled back, so a row's result may not depend on the size of its batch.
+
+## Small cards and testers
+
+`mnb_segment_create` takes any number of consecutive blocks from one. One routed block needs about 1.8 GB of weights
+plus its state (estimate from the file sizes), so it fits a card with 3 GB free. `moenet-native-check` builds a small
+model from generated codes and scales, compares every operation and whole blocks with the CPU reference, tests rollback
+and prints the card, the path, the result and a short speed figure. It prints no serial numbers, addresses, host names
+or file paths. Without `--path` it runs every kernel path that the device offers, except the "fp4" paths, whose
+arithmetic is different: those must be named. Before each compared weight product another input goes through the same
+operation, so a kernel that writes nothing cannot pass on old buffer contents.
+
+On a shared card: do not start above 62 C, and pause at 77 C.
+
+## Pass limits
+
+Set on 2026-12-29, before any device kernel existed. `err` is the L2 norm of the difference divided by the L2 norm of
+the CPU reference, per row.
+
+| Check, from the same input | Limit |
+|---|---|
+| LINEAR, every tensor type | err <= 1e-5 for every row |
+| ROUTER | same experts, unless the scores at the cut differ by less than 1e-6; weights err <= 1e-5 |
+| MIXER, FFN | err <= 1e-3 for every row |
+| One whole block | err <= 1e-3 for 99% of rows. The others must be explained by a different expert or key at the cut |
+| Rollback, repeated runs on one card and path | bit-identical |
+| Whole segment, real inputs | median err <= 1e-2 (replaced, see the second correction), and cosine >= 0.99 for 99% of rows |
+| Against llama.cpp's CPU output | median err not above 1.1 times that of today's Vulkan worker |
+
+The second quantization inside FFN can turn a tiny difference into a different code, hence 1e-3 there. If a limit
+fails, it is reported as failed.
+
+**Correction, 2026-12-29: correct code failed the 1e-3 limits for MIXER, FFN and whole blocks.** A copy of the CPU
+reference that computes in binary32 instead of binary64 failed them, by up to 4.1e-3, and so did the first CUDA and SYCL
+kernels, whose single products agree to about 1e-7. The cause: a last-bit difference flips an 8-bit input code of a
+later product, and one flip costs nearly 1e-3 of a row. Shown on blocks 20 to 28 with real inputs: the binary32 copy
+differs by up to 7.2e-3 in single rows, and by at most 2.2e-7 once every product gets identical inputs.
+
+The rule since then:
+
+- Every step between the products is checked on its own from identical inputs (`MNB_CHECK_CODES` to `MNB_CHECK_UPDATE`)
+  at 1e-5, input codes bit for bit.
+- MIXER, FFN and whole blocks keep the 1e-3 limit. Above it they pass only with **proof by steps**: the self-test does
+  the same operation step by step on the device, in the order that the header prescribes, each step fed with the result
+  of the one before. Every step must agree with the reference on those inputs to 1e-5, and the last step must give the
+  device's own result to 1e-5.
+- Even with proof, never above 1e-2. **This cap was chosen after seeing the results above.**
+- The proof is checked below 1e-3 too, because a small mistake in the wiring shows up only there.
+
+The self-test was itself tested with 26 errors planted one at a time in copies of the CPU reference: wrong experts,
+scales, ties, norms and stale states, and eight mistakes in the wiring of a block. It found all of them. Two of the
+wiring mistakes change a block by less than 1e-2, and for those only the proof tells them from flipped codes. Errors of
+kinds that nobody planted may still slip through. Five more, for whole segments, are listed below.
+
+**Second correction, 2026-12-29: the median limit of 1e-2 for whole segments was wrong as well.** Correct code failed
+it: 1.4e-2 on blocks 20 to 28 and 3.4e-2 on blocks 12 to 19 (SYCL), with every block and step passing. How far a last-bit
+difference grows depends on the blocks and their number, so no fixed figure fits. The rule since then:
+
+- Every block of the segment must pass alone first, on real inputs: the reference's own output of the block before. A
+  segment result without that counts for nothing.
+- The reference then runs the same rows three more times, each time with every input value moved by one binary32 step
+  up or down (fixed seeds). That spread is printed. The device's median and its 90% quantile must not exceed 1.5 times
+  the reference's, or 1e-5 where the spread is smaller still. **The 1.5 was chosen after seeing the results above.**
+- The cosine limit stays as it was.
+
+| Whole segment, 128 rows, calibrated file | Median | 90% of rows |
+|---|---|---|
+| Blocks 12 to 19, the reference after last-bit changes | 3.26e-2 | 9.23e-2 |
+| Blocks 12 to 19, the binary32 copy of the reference | 3.32e-2 | 9.49e-2 |
+
+Errors planted for this check, in copies of the reference. No single-block check can see them:
+
+| Error | Small model (4 blocks) | Blocks 12 to 19 |
+|---|---|---|
+| Recurrent states of two blocks exchanged at every batch | found | not run |
+| The same, once | found | found, median 2.9e-1 |
+| Attention cache of one block shifted by one row | found | not run |
+| One block's mixer update skipped for one row of every batch | found | not run |
+| The same, for one row in 128 | found by the 90% quantile and the cosine | **missed by the spread limits** (1.04e-1, limit 1.4e-1), found by the cosine: 1.8e-2, limit 1e-2 |
+
+So where the spread is wide, a rare error can hide below 1.5 times the spread. Only the cosine limit found it there, and
+correct code came close to that limit too (8.6e-3). The comparison of one-row and larger batches also finds this error,
+in the small model, because it depends on the batch. A rare error that doesn't would be hard to see.
+
+An intermediate idea, a limit of 3 times the reference's own spread under last-bit changes, was dropped: it failed a
+CUDA result whose cause was proven, and a mistake in the self-test once made that limit so wide that it checked nothing.
+
+## The reference against llama.cpp
+
+Public files, recorded inputs, llama.cpp's CPU backend. Errors are per row, as above.
+
+| Comparison | Median | 90% of rows |
+|---|---|---|
+| Block 20 (recurrent), 16 rows | 4.9e-3 | 5.4e-3 |
+| Block 22 (attention), 16 rows | 3.4e-3 | 3.6e-3 |
+| Block 20, with llama.cpp's two extra roundings added to the reference | 1.5e-7 | 1.4e-3 |
+| Block 22, the same | 5.6e-8 | 4.8e-5 |
+| Blocks 20 to 28, 256 rows | 1.7e-2 | 4.4e-2 |
+| Blocks 20 to 37, 512 rows | 2.9e-2 | 8.6e-2 |
+| Blocks 20 to 37, 512 rows, the Vulkan worker instead of the reference | 3.1e-2 | 7.8e-2 |
+
+The two roundings are llama.cpp's: it rounds the scale of every input block to binary16, and inputs to BF16 before
+products with BF16 weights. The backends here do neither. The rows that still differ with both added are flipped codes:
+with llama.cpp's own input for each recorded product, the worst row differs by 4.8e-5.
+
+**A difference of 1 to 2% over nine blocks is not a bug by itself.** The model amplifies the smallest change: moving
+every input value by its last bit changes llama.cpp's own output after nine blocks by 1.5% (median), and the
+reference's by 1.5% as well. Compare single steps and single blocks to find errors, not whole segments.
+
+## Support table
+
+States: **tested** on that card, **path tested** (the same path ran correctly on another card), **compiled only**,
+**not built**. Only the first means that a card is known to work.
+
+| Target | Matrix unit for int8 | int8 dot product | Vendor support | Planned paths | State |
+|---|---|---|---|---|---|
+| CPU | - | - | - | reference | tested, see above |
+| RDNA4 gfx1201 | WMMA | yes (`sudot4`) | ROCm | matrix, dot, baseline | **tested**, all three paths (R9700) |
+| RDNA4 gfx1200 | WMMA | yes (`sudot4`) | ROCm | matrix, dot, baseline | path tested |
+| RDNA3 gfx1100-1103, 1150, 1151 | WMMA, gfx11 operand form | yes (`sudot4`) | ROCm, most | dot, baseline | path tested |
+| RDNA2 gfx1030-1032, 1034 | none | yes (`sdot4`) | ROCm: gfx1030 only | dot, baseline | baseline path tested, dot compiled only |
+| RDNA1 gfx1011, gfx1012 | none | yes (`sdot4`) | not listed | dot, baseline | baseline path tested, dot compiled only |
+| RDNA1 gfx1010 | none | **none** | not listed | baseline | path tested |
+| Vega 20 gfx906 | none | yes (`sdot4`) | not listed | dot, baseline | compiled only |
+| CDNA gfx908, 90a, 942, 950 | MFMA | yes (`sdot4`) | ROCm | dot, baseline | compiled only |
+| CUDA Ampere sm_80, sm_86 | tensor cores, int8 (`mma` 16x8x32) | yes (`dp4a`) | CUDA | matrix, dot, baseline | path tested: its code and the PTX ran on an RTX 4090. No Ampere card |
+| CUDA Ada sm_89 | tensor cores, int8 (`mma` 16x8x32) | yes (`dp4a`) | CUDA | matrix, dot, baseline | tested on an RTX 4090, see "CUDA backend" |
+| CUDA Hopper sm_90 | tensor cores, int8 (`mma` 16x8x32) | yes (`dp4a`) | CUDA | matrix, dot, baseline | compiled only |
+| CUDA Blackwell sm_100, sm_120 | tensor cores, int8 (`mma` 16x8x32) | yes (`dp4a`) | CUDA | matrix, dot, baseline | compiled only |
+| SYCL Xe1 Arc Alchemist (dg2) | XMX | see below | oneAPI | matrix, baseline | not built |
+| SYCL Xe2 Battlemage (bmg) | XMX | see below | oneAPI | matrix, baseline | not built |
+| SYCL Xe-LP (tgl, dg1, rkl, adl) | none | see below | - | baseline | not built |
+
+The AMD paths ran only on an R9700, with 32 lanes per wave. Targets whose dot product is another instruction (`sdot4`)
+count as compiled only for that path, and so do Vega 20 and CDNA altogether, because they have only 64-lane waves.
+Please run `moenet-native-check` on any card that is not marked **tested**.
+
+Where this comes from:
+- AMD instructions: each builtin was compiled for each target with the ROCm 10.1 clang. Dot product support is not
+  uniform inside RDNA1. The generic targets `gfx9-generic` and `gfx10-1-generic` have no dot product either, so a
+  generic code object serves only the baseline there. FP8 matrix instructions compile for gfx1200 and gfx1201 only
+  among those tried. Not tried one by one: gfx1033, 1035, 1036, 1152 and 1153, which are taken from their group.
+- "Vendor support": AMD's list for ROCm 10.2. "Not listed" cards may still work, without AMD's support.
+- Vega 20 is not CDNA in AMD's naming (CDNA starts at gfx908). It is a target because the project asks for it.
+- Ampere: NVIDIA's table for compute capability 8.6 (RTX 3090) has INT8, INT4, BF16, FP16 and TF32 tensor core inputs
+  and no FP8, FP6 or FP4. sm_80 and sm_86 also differ in shared memory (163 KB against 99 KB per block), so tile and
+  buffer sizes come from the device query.
+- Intel: the matrix extension lists int8 with K 32 and M up to 8, and N 8 for dg2 and arl_h but N 16 for bmg, lnl, ptl
+  and pvc. Devices without XMX are not in its
+  tables and using it there throws, so Xe-LP must never reach that code. Kernels ask `matrix_combinations` first.
+- CUDA, read on 2026-12-29. NVIDIA's CUDA Programming Guide, section 5.1, "Input Data Types Supported by Tensor Core
+  Acceleration", lists INT8 for 8.0, 8.6, 8.9, 9.0, 10.0 and 12.x. INT4 ends with 8.9, FP8 starts with 8.9 and FP4 with
+  10.0. PTX ISA 9.5: the int8 form of `mma` with shape m16n8k32 requires sm_80 or higher, `dp4a` sm_61 or higher. Both were
+  also compiled for sm_80, 86, 89, 90, 100, 103, 120 and 121 with toolkit 13.2: `dp4a` becomes one instruction
+  (`IDP.4A.S8.S8`) on each.
+- Dot products on Intel cards were not looked up. Their author fills in those cells from vendor documents.
+
+## CUDA backend
+
+`runtime/backend/cuda/build.sh OUTPUT_DIR` builds one library with code for sm_80, 86, 89, 90, 100 and 120, and PTX that the
+driver compiles for other cards. It needs CUDA toolkit 13.x in a container, and no card. `build.ps1` does the same on Windows
+and also builds the self-test. **It has not been run on Windows yet**: see [native-windows.md](native-windows.md).
+
+Paths: `matrix` (int8 `mma`, the default), `dot` (`dp4a`) and `baseline` (plain integer arithmetic). They share one weight
+layout and differ only in how the integer sums are formed. No path uses FP8 or FP4.
+
+Self-test on an RTX 4090, 2026-12-29, **passed on all three paths**: 414 checks with the generated model (small and full
+size), and 276 checks each with the public and the calibrated Q8_0 weights (blocks 12-13, recorded inputs). In detail:
+- Single products and steps are off by 9e-7 at most. Input codes, repeated runs, single rows and rollbacks are bit-identical.
+- Some composite results are above 1e-3 (at most 3.8e-3, on every path) and pass only with the proof by steps. In all
+  proofs the chained steps give exactly the result of the fused kernels.
+- The sm_80 and sm_86 code and the PTX, compiled by the driver, also passed all 414 checks on this card.
+- 16 errors planted one at a time in the CUDA kernels were all found.
+
+Speed on that card, **limited to 150 W (its default is 450 W)**, median ms per batch over 60 batches, recorded inputs after a
+2,048-row prompt, host copies included, blocks 12-26 (12 routed layers, 21.9 GB of weights). Other jobs were using the CPU:
+
+| Path | Timing | 1 row | 2 | 4 | 8 | 16 |
+|---|---|---|---|---|---|---|
+| matrix | back to back | 4.5 | 5.1 | 6.2 | 8.3 | 13.0 |
+| matrix | after 20 ms idle | 4.5 | 5.0 | 5.8 | 7.2 | 9.3 |
+| dot | back to back | 6.2 | 8.1 | 11.7 | 20.1 | 37.9 |
+| baseline | back to back | 6.2 | 9.0 | 14.2 | 25.2 | 49.1 |
+
+Continuous work is slower because the card reaches its power limit and lowers its clock. Nothing has been tuned yet.
+
+Not done: a run on any other card, the Windows build, and a run behind the JavaScript side.
+
+## What can break a card we have not seen
+
+| Risk | Rule |
+|---|---|
+| wave32 or wave64, SIMD16 or SIMD32 | The baseline does not depend on the size. Other paths ask for one and check it |
+| Limit per allocation | One buffer per tensor, and experts split when `max_allocation` is smaller |
+| No 64-bit atomics | None are used |
+| Alignment | Host pointers have 4-byte alignment. 34- and 17-byte blocks are split into aligned arrays at load |
+| No FP16 or BF16 arithmetic | The baseline converts with integer operations and computes in binary32 |
+| Display watchdog | On `MNB_IS_DISPLAY` devices no submission may run for more than about 100 ms, loading and warm-up included |
+| No large BAR | Uploads and downloads use staging copies, never direct writes to device memory |
+| Driver differences | Kernels are built ahead of time. The report prints the driver version, and features are queried |
+| Division and denormals | Quantization needs correctly rounded division. Each backend sets the compiler flag and the check covers it |
+
+A target that cannot be run here is built with the vendor's compiler for that exact architecture, and the generated
+code is searched for instructions the target does not have. That proves only that it compiles.
+
+## Moving the coordinator's parts over later
+
+The coordinator's card still runs blocks 0-2, 38 and 39, the embedding, the output head and the MTP head in llama.cpp.
+Not built, but the interface leaves room for it:
+- Blocks 0-2, 38 and 39 are already covered: recurrent mixers with a dense or no feed-forward part.
+- `MNB_PART_EMBED`, `_HEAD` and `_MTP` are reserved. They need added functions for token IDs in, and logits or the best
+  candidates out, plus tensors without a block number (`token_embd`, `output`, `output_norm`, `hc_head_read`).
+- The MTP block uses the attention and routed parts described here, without the residual streams. It also needs
+  `eh_proj`, its norms and its own cache.
+- The embedding and the output head are the same in the main and MTP files, so one copy can serve both.
+- Sampling, the tokenizer and the draft policy live in the decoder, which would have to be separated from llama.cpp.
+  That is the larger part of the work.
+
+## Licences
+
+moenet is MIT. Radiance and the Glint decision server are Apache-2.0. Code taken from either keeps its notice, is marked
+as changed, and is listed in `THIRD_PARTY_NOTICES.md` with the Apache licence text (and Radiance's NOTICE entries that
+apply).
