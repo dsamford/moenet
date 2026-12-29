@@ -31,6 +31,31 @@ int moenet_context_guard_version() { return 1; }`],
    line=>'    moenet_gpu::check_graph(sched.get(), gf);\n'+line]
 ];
 
+// Diagnostics. Time the two halves of a pipeline's creation, SPIR-V generation
+// and the driver, and report them through GGML's log. The environment variable
+// is read once. Without it the only extra work is two clock reads per pipeline.
+const shaderClock='std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now().time_since_epoch()).count()';
+const shaders=[
+  ['#include "ggml-common.h"', line=>`${line}
+#include <chrono>
+#include <cstdlib>
+static thread_local double moenet_shaderc_ms = 0;`],
+  ['vk_compiled_shader ggml_vk_compile_variant(size_t size, const char * data, bool optimize, const std::string & epilogue, size_t n_slots) {',
+   line=>`${line}
+    struct moenet_timer {
+        double start = ${shaderClock};
+        ~moenet_timer() { moenet_shaderc_ms += ${shaderClock} - start; }
+    } moenet_timing;`],
+  ['        pipeline->pipeline = device->device.createComputePipeline(VK_NULL_HANDLE, compute_pipeline_create_info).value;',
+   line=>`        const double moenet_start = ${shaderClock};
+${line}
+        static const bool moenet_report = std::getenv("MOENET_GPU_SHADERS") != nullptr;
+        if (moenet_report) {
+            GGML_LOG_INFO("MOENET_SHADER %s %.3f %.3f\\n", pipeline->name.c_str(), moenet_shaderc_ms, ${shaderClock} - moenet_start);
+        }
+        moenet_shaderc_ms = 0;`]
+];
+
 function transform(input,edits,undo) {
   let source=input;
   for(const [anchor,insert] of edits) {
@@ -43,4 +68,5 @@ function transform(input,edits,undo) {
 }
 
 export const gpuModel=(source,undo=false)=>transform(source,model,undo);
+export const gpuShaders=(source,undo=false)=>transform(source,shaders,undo);
 export const gpuContext=(source,undo=false)=>transform(source,context,undo);
