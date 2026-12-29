@@ -319,27 +319,23 @@ template <int R, int H> void index_score_rows(queue &q, const float *iq, uint32_
     });
 }
 
+// Head counts with kernels: 16 is the model's, 4 (and 2 for the index) the small self-test's, so that the self-test runs these.
+inline bool attention_shape(uint32_t heads, uint32_t dim, uint32_t index_heads, uint32_t index_dim) {
+    return (heads == 16 || heads == 4) && dim % B == 0 && (index_heads == 4 || index_heads == 2) && index_dim % 2 == 0;
+}
+
+template <int H> void index_scores_heads(queue &q, const float *iq, uint32_t qs, const float *iw, uint32_t ws, const uint16_t *keys, uint32_t pos,
+                                         uint32_t rows, uint32_t dim, float *score, uint32_t stride) {
+    uint32_t r = 0;
+    for (; r + 4 <= rows; r += 4) index_score_rows<4, H>(q, iq, qs, iw, ws, keys, pos, r, dim, score, stride);
+    for (; r < rows; ++r) index_score_rows<1, H>(q, iq, qs, iw, ws, keys, pos, r, dim, score, stride);
+}
+
 // score[r][c] for c <= pos + r
 inline void index_scores(queue &q, const float *iq, uint32_t qs, const float *iw, uint32_t ws, const uint16_t *keys, uint32_t pos, uint32_t rows, uint32_t heads, uint32_t dim,
                          float *score, uint32_t stride) {
-    if (heads == 4 && dim % 2 == 0) {
-        uint32_t r = 0;
-        for (; r + 4 <= rows; r += 4) index_score_rows<4, 4>(q, iq, qs, iw, ws, keys, pos, r, dim, score, stride);
-        for (; r < rows; ++r) index_score_rows<1, 4>(q, iq, qs, iw, ws, keys, pos, r, dim, score, stride);
-        return;
-    }
-    const float f = 1.0f / sycl::sqrt((float) (heads * dim));
-    q.parallel_for(range<2>(rows, pos + rows), [=](sycl::id<2> id) {
-        const uint32_t r = (uint32_t) id[0], c = (uint32_t) id[1];
-        if (c > pos + r) return;
-        float sum = 0.0f;
-        for (uint32_t h = 0; h < heads; ++h) {
-            float dot = 0.0f;
-            for (uint32_t j = 0; j < dim; ++j) dot = sycl::fma(iq[(size_t) r * qs + h * dim + j], half_to_float(keys[(size_t) c * dim + j]), dot);
-            sum = sycl::fma(iw[r * ws + h] * f, sycl::fmax(dot, 0.0f), sum);
-        }
-        score[(size_t) r * stride + c] = sum;
-    });
+    if (heads == 4) index_scores_heads<4>(q, iq, qs, iw, ws, keys, pos, rows, dim, score, stride);
+    else index_scores_heads<2>(q, iq, qs, iw, ws, keys, pos, rows, dim, score, stride);
 }
 
 // The `top` best positions of every row in ascending order; ties go to the lowest position. Four rounds of 256-bin
@@ -400,7 +396,7 @@ inline void select_top(queue &q, const float *score, uint32_t stride, uint32_t p
     });
 }
 
-// attend() with H heads per item: every key and value is read once for all heads. prob: [rows][top][H].
+// H heads per item: every key and value is read once for all heads. prob: [rows][top][H].
 template <int H> void attend_heads(queue &q, const float *query, uint32_t qs, const uint16_t *keys, const uint16_t *values, const uint32_t *picked, uint32_t top,
                                    uint32_t pos, uint32_t rows, uint32_t dim, float *prob, float *out, uint32_t local) {
     const uint32_t most = sycl::min(pos + rows, top);
@@ -445,35 +441,8 @@ template <int H> void attend_heads(queue &q, const float *query, uint32_t qs, co
 // Softmax attention over the picked positions with one shared key and value head.
 inline void attend(queue &q, const float *query, uint32_t qs, const uint16_t *keys, const uint16_t *values, const uint32_t *picked, uint32_t top,
                    uint32_t pos, uint32_t rows, uint32_t heads, uint32_t dim, float *prob, float *out, uint32_t local) {
-    if (heads == 16 && dim % B == 0) return attend_heads<16>(q, query, qs, keys, values, picked, top, pos, rows, dim, prob, out, local);
-    const uint32_t most = sycl::min(pos + rows, top);
-    const float f = 1.0f / sycl::sqrt((float) dim);
-    q.parallel_for(range<3>(rows, heads, most), [=](sycl::id<3> id) {
-        const uint32_t r = (uint32_t) id[0], i = (uint32_t) id[2];
-        if (i >= sycl::min(pos + r + 1, top)) return;
-        const uint16_t *k = keys + (size_t) picked[(size_t) r * top + i] * dim;
-        const float *qv = query + (size_t) r * qs + id[1] * dim;
-        float sum = 0.0f;
-        for (uint32_t j = 0; j < dim; ++j) sum = sycl::fma(qv[j], half_to_float(k[j]), sum);
-        prob[(r * heads + id[1]) * (size_t) top + i] = sum * f;
-    });
-    q.parallel_for(nd_range<2>({rows * heads, local}, {1, local}), [=](nd_item<2> it) {
-        const uint32_t g = (uint32_t) it.get_global_id(0), l = (uint32_t) it.get_local_id(1), n = sycl::min(pos + g / heads + 1, top);
-        float *p = prob + (size_t) g * top;
-        float best = -std::numeric_limits<float>::infinity(), sum = 0.0f;
-        for (uint32_t i = l; i < n; i += local) best = sycl::fmax(best, p[i]);
-        best = sycl::reduce_over_group(it.get_group(), best, sycl::maximum<float>());
-        for (uint32_t i = l; i < n; i += local) { p[i] = sycl::exp(p[i] - best); sum += p[i]; }
-        sum = sycl::reduce_over_group(it.get_group(), sum, sycl::plus<float>());
-        for (uint32_t i = l; i < n; i += local) p[i] /= sum;
-    });
-    q.parallel_for(range<2>(rows, heads * dim), [=](sycl::id<2> id) {
-        const uint32_t r = (uint32_t) id[0], h = (uint32_t) id[1] / dim, j = (uint32_t) id[1] % dim, n = sycl::min(pos + r + 1, top);
-        const float *p = prob + (r * heads + h) * (size_t) top;
-        float sum = 0.0f;
-        for (uint32_t i = 0; i < n; ++i) sum = sycl::fma(p[i], half_to_float(values[(size_t) picked[(size_t) r * top + i] * dim + j]), sum);
-        out[id[0] * heads * dim + id[1]] = sum;
-    });
+    if (heads == 16) attend_heads<16>(q, query, qs, keys, values, picked, top, pos, rows, dim, prob, out, local);
+    else attend_heads<4>(q, query, qs, keys, values, picked, top, pos, rows, dim, prob, out, local);
 }
 
 // ---- recurrent mixer ----

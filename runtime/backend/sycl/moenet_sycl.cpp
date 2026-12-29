@@ -253,6 +253,7 @@ struct mnb_segment {
             want(l, "hc_attn_write.weight", S);
             want(l, "hc_attn_mix.weight", S, S);
             if (l.desc.mixer == MNB_MIXER_ATTENTION) {
+                if (!base::attention_shape(d.heads, d.head_dim, d.index_heads, d.index_dim)) fail("no kernels for %u attention heads of %u and %u index heads of %u", d.heads, d.head_dim, d.index_heads, d.index_dim);
                 const uint32_t hd = d.heads * d.head_dim;
                 make_bundle(l, l.mixer, E, {{"attn_q.weight", hd}, {"attn_k.weight", d.head_dim}, {"attn_v.weight", d.head_dim}, {"indexer.attn_k.weight", d.index_dim}});
                 make_bundle(l, l.output, hd, {{"attn_output.weight", E}});
