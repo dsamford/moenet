@@ -41,6 +41,11 @@ std::vector<uint8_t> generate(const mnb::Shape &s,uint32_t type,uint64_t seed) {
     } else if(type==MNB_MXFP4) for(uint64_t b=0;b<s.n*s.m*(s.k/32);b++,p+=17) {
         p[0]=uint8_t(127+int(std::lround(std::log2(sd/5.85)))+int(r.next()%3));
         for(int j=0;j<2;j++) {const uint64_t x=r.next(); std::memcpy(p+1+8*j,&x,8);}
+        // One expert has a row whose scales span more than NVFP4 can hold, the last one a
+        // block of zeros with a large scale, which must not matter.
+        const uint64_t row=b/(s.k/32),at=b%(s.k/32);
+        if(s.m>2 && row==s.m/2*s.n+s.n/2 && at==1) p[0]=uint8_t(p[0]-20);
+        if(s.m>2 && row==(s.m-1)*s.n+1 && at==1) {p[0]=uint8_t(p[0]+30); std::memset(p+1,0x80,16);}
     } else for(uint64_t i=0;i<s.k*s.n*s.m;i++) {
         double x=r.normal();
         if(has("norm")) x=has("bias")?0.1*x:1+0.2*x;
@@ -134,6 +139,11 @@ struct Check {
     Row recorded; // residual rows
     Row next;     // the reference's output of the last block: the real input of the next
     size_t failures=0,checks=0;
+    struct Times {std::string path; std::vector<double> busy,idle; bool failed;};
+    mutable std::vector<Times> times;
+    std::string name;   // the path under test
+    bool many=false;    // several paths: each writes its own dump
+    bool fp4=false; // 4-bit expert inputs: compared with a reference of their own
 
     void report(const std::string &what,double worst,double limit) {
         const bool bad=!(worst<=limit);
@@ -304,6 +314,26 @@ struct Check {
             if(t.m>1) for(const uint64_t i: {t.m/2,t.m-1})
                 worst=std::max(worst,compare(MNB_CHECK_LINEAR,t.name,uint32_t(i),rows,x,rows*t.n));
             report(t.name,worst,1e-5);
+            if(fp4 && std::string(t.name).find("_exps")!=std::string::npos) {
+                // Values halfway between two 4-bit codes, and blocks at the largest scale and at none.
+                Row h(rows*t.k);
+                const float tie[]={.25f,-.75f,1.25f,-1.75f,2.5f,-3.5f,5,-6,7,0,-.25f,.75f,-1.25f,1.75f,-2.5f,3.5f};
+                for(size_t i=0;i<h.size();i++) h[i]=tie[i%t.k%16]*std::ldexp(1.f,int(i%t.k/32%5)-2*int(i/t.k%4))*(i%t.k/16%7==3?0.f:1.f);
+                // Those are exact ties with power-of-two scales only. With NVFP4 the largest value of a row
+                // decides: 6*448 makes its step a power of two. 6.375/6 is a tie between two E4M3 scales.
+                for(uint64_t r=1;r<rows;r+=2) for(uint64_t i=0;i<t.k;i++) {
+                    float &v=h[r*t.k+i];
+                    const float unit=std::ldexp(1.f,int(i/32%5)-2*int(r%4));
+                    if(v==7*unit) v=(i/16%3==1?6.375f:6.f)*unit;
+                    if(i==0) v=std::ldexp(2688.f,-2*int(r%4));
+                }
+                report(std::string(t.name)+", ties",compare(MNB_CHECK_LINEAR,t.name,0,rows,h,rows*t.n),1e-5);
+                // Every expert: NVFP4 weights are converted at load, and a few may need the int8 product.
+                double all=0;
+                const Row one=slice(x,0,t.k);
+                for(uint64_t i=0;i<t.m;i++) all=std::max(all,compare(MNB_CHECK_LINEAR,t.name,uint32_t(i),1,one,t.n));
+                report(std::string(t.name)+", all "+std::to_string(t.m),all,1e-5);
+            }
         }
         steps(ref,dev,l);
         const Row x=normalised(31,rows,E);
@@ -715,8 +745,26 @@ struct Check {
     }
     void speed(const mnb::Session &s) const {
         std::printf("speed, %u blocks, median ms per batch\n  rows  back to back  after 40 ms idle\n",d.n_layers);
-        for(const uint32_t rows: {1u,4u,8u,16u}) if(rows<=d.max_rows)
-            std::printf("  %4u  %12.2f  %16.2f\n",rows,timed(s,rows,0),timed(s,rows,40));
+        Times x{name,{},{},false};
+        for(const uint32_t rows: speed_rows) if(rows<=d.max_rows) {
+            x.busy.push_back(timed(s,rows,0));
+            x.idle.push_back(timed(s,rows,40));
+            std::printf("  %4u  %12.2f  %16.2f\n",rows,x.busy.back(),x.idle.back());
+        }
+        times.push_back(x);
+    }
+    static constexpr uint32_t speed_rows[]={1,2,4,8,16};
+    void table() const {
+        for(const bool idle: {false,true}) {
+            std::printf("all paths, %u blocks, median ms per batch %s\n  %-20s",d.n_layers,idle?"after 40 ms idle":"back to back","rows");
+            for(const uint32_t rows: speed_rows) if(rows<=d.max_rows) std::printf(" %8u",rows);
+            std::puts("");
+            for(const auto &x: times) {
+                std::printf("  %-20s",x.path.c_str());
+                for(const double ms: idle?x.idle:x.busy) std::printf(" %8.2f",ms);
+                std::puts(x.failed?"  FAILED ITS CHECKS":x.path.find("-decoded")!=std::string::npos?"  emulated, no speed figure":"");
+            }
+        }
     }
 
     // All blocks together. Tiny differences grow from block to block, by an amount that
@@ -749,7 +797,7 @@ struct Check {
         report("1 - cosine, 99% of rows",quantile(c,0.99),1e-2);
         std::printf("    99%% error %.2e, worst %.2e\n",quantile(e,0.99),quantile(e,1));
         if(!o.dump.empty()) for(const auto &x: {std::make_pair(".cpu",&b),std::make_pair(".device",&a)}) {
-            FILE *f=std::fopen((o.dump+x.first).c_str(),"wb");
+            FILE *f=std::fopen((o.dump+(many?"-"+name:"")+x.first).c_str(),"wb");
             require(f && std::fwrite(x.second->data(),4,x.second->size(),f)==x.second->size() && !std::fclose(f),"cannot write the outputs");
         }
     }
@@ -792,18 +840,21 @@ struct Check {
         // Every path the device offers, unless one is named. The "fp4" paths use other
         // arithmetic, so they are never automatic and must be named.
         std::vector<std::string> paths;
-        if(!o.path.empty()) paths={o.path};
-        else {
-            const std::string all=info.paths;
-            for(size_t i=0;i<=all.size();) {
-                const size_t j=std::min(all.find(',',i),all.size());
-                const std::string name=all.substr(i,j-i);
-                if(name.rfind("fp4",0)==0) std::printf("path %s skipped, name it with --path\n",name.c_str());
-                else if(!name.empty()) paths.push_back(name);
-                i=j+1;
-            }
-            require(!paths.empty(),"the device offers no path");
+        const std::string all=o.path.empty()?info.paths:o.path;
+        bool any=false;
+        for(size_t i=0;i<=all.size();) {
+            const size_t j=std::min(all.find(',',i),all.size());
+            const std::string name=all.substr(i,j-i);
+            i=j+1;
+            if(name.empty()) continue;
+            const bool four=name.rfind("fp4",0)==0;
+            if(four && o.path.empty()) std::printf("path %s skipped, name it with --path\n",name.c_str());
+            else {paths.push_back(name); any=any || four;}
         }
+        require(!paths.empty(),"the device offers no path");
+        // The int8 path as a control on the same card.
+        if(any && std::find(paths.begin(),paths.end(),"matrix")==paths.end()) paths.push_back("matrix");
+        many=paths.size()>1;
         for(const auto &path: paths) {
             const size_t before=failures;
             std::printf("path %s\n",path.c_str());
@@ -814,14 +865,28 @@ struct Check {
                 std::printf("  stopped, FAIL: %s\n",e.what());
             }
             if(paths.size()>1) std::printf("path %s: %s\n",path.c_str(),failures==before?"passed":"FAILED");
+            if(failures!=before) for(auto &x: times) if(x.path==path) x.failed=true;
         }
+        if(times.size()>1) table();
         // a segment proves nothing unless its blocks passed one by one
         std::printf("%s: %zu of %zu checks failed\n",failures?"FAILED":o.segment_only?"INCOMPLETE, blocks not checked":"PASSED",failures,checks);
         return failures?2:o.segment_only?3:0;
     }
 
     void one_path(const std::string &path) {
-        mnb::Session ref(cpu,0,nullptr,o.threads),dev(*lib,o.device,path.c_str(),0);
+        const std::string decoded="-decoded";
+        name=path;
+        fp4=path.rfind("fp4",0)==0;
+        const bool emulated=fp4 && path.size()>decoded.size() && !path.compare(path.size()-decoded.size(),decoded.size(),decoded);
+        const std::string reference=!fp4?"":emulated?path:path+decoded;
+        mnb::Session dev(*lib,o.device,path.c_str(),0);
+        if(fp4) {
+            const std::string note=lib->last_error(dev.dev);
+            if(!note.empty()) std::printf("  %s\n",note.c_str());
+            if(emulated) std::printf("  FP4 IS EMULATED HERE, FOR CHECKING ONLY. The speed means nothing.\n");
+            std::printf("  reference: 4-bit expert inputs decoded on the CPU (%s), NOT the int8 reference\n",reference.c_str());
+        }
+        mnb::Session ref(cpu,0,reference.c_str(),o.threads);
         require(path==lib->path(dev.dev),"path "+path+" was asked for, but "+lib->path(dev.dev)+" opened");
         next.clear();
         if(!o.segment_only) for(const auto &l: layers) one_block(ref,dev,l);
@@ -859,7 +924,7 @@ int main(int argc,char **argv) {
             else if(a=="--threads") o.threads=std::stoi(next());
             else if(a=="--dump") o.dump=next();
             else {
-                std::puts("moenet-native-check --backend cpu|hip|cuda|sycl [--path NAME] [--device N] [--small] [--no-speed] [--threads N]\n"
+                std::puts("moenet-native-check --backend cpu|hip|cuda|sycl [--path NAME[,NAME]] [--device N] [--small] [--no-speed] [--threads N]\n"
                           "  with a model: --gguf FILE (repeatable) --blocks A-B [--input ROWS.bin] [--total N] [--rows N] [--dump PREFIX]\n"
                           "  --segment-only repeats just the last check, which never counts as a pass");
                 return a=="--help"?0:1;

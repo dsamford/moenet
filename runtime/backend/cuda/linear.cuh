@@ -41,6 +41,7 @@ struct piece {
     int8_t *ya;            // POST_ACTQ: [output rows, n], [output rows, n/32]
     float *yd;
     int k, n, first, post; // first: first block of this piece in the launch
+    const int *slot;       // null, or [experts]: matrix of this stack for each expert, -1: not here
 };
 struct lin_args {
     piece p[MAX_PIECES];
@@ -131,7 +132,7 @@ struct tokens {
         return map == MAP_ROW ? j / used : j;
     }
 };
-__device__ __forceinline__ bool find_tokens(const lin_args &p, int group, int width, tokens &t) {
+template <class ARGS> __device__ __forceinline__ bool find_tokens(const ARGS &p, int group, int width, tokens &t) {
     t.map = p.map; t.used = p.used; t.order = p.order;
     if (p.map == MAP_DENSE) {
         t.expert = 0; t.first = group * width; t.count = min(width, p.rows - t.first);
@@ -156,6 +157,7 @@ __global__ void __launch_bounds__(TILE_WARPS * 32) coded_kernel(const lin_args p
     tokens tok;
     if (!find_tokens(p, group, TG, tok)) return;
     const piece &m = p.p[find_piece(p, tile)];
+    if (m.slot && (tok.expert = m.slot[tok.expert]) < 0) return;
     const int g16 = tile * TILE_WARPS + warp, blocks = m.k >> 5, row0 = g16 * 16;
     const bool live = row0 < m.n;
     if (live) {

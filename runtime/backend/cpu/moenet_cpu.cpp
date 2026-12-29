@@ -81,6 +81,83 @@ float dot_row(const Weight &w,uint64_t matrix,uint64_t n,const float *x,const Co
     return float(y);
 }
 
+// ---- FP4 inputs, for checking the "fp4" paths of a device -------------------
+// MXFP4 weights with inputs rounded to E2M1 (0 .5 1 1.5 2 3 4 6). Written from the
+// definition of the formats and with values, not codes, unlike the device kernels:
+//   Nv16  an E4M3 scale for 16 inputs and one binary32 step for the row
+//   Mx16, Mx32  a power of two for 16 or 32 inputs
+// The product adds the sums of 16 inputs, each exact, one after another in binary32.
+enum Fp4 {Off=0,Nv16,Mx16,Mx32};
+constexpr const char *fp4_paths[]={"baseline","fp4-decoded","fp4-mx16-decoded","fp4-mx32-decoded"};
+
+double nearest(double x,const std::vector<double> &grid) { // ties to the even index; above the last: the last
+    const auto i=std::lower_bound(grid.begin(),grid.end(),x);
+    if(i==grid.end()) return grid.back();
+    if(*i==x || i==grid.begin()) return *i;
+    const double low=i[-1],high=*i;
+    if(x-low!=high-x) return x-low<high-x?low:high;
+    return (i-grid.begin())%2?low:high;
+}
+struct Rounded { // one input row: value of input j = v[j]*step
+    std::vector<double> v;
+    float step=1;
+    Rounded(const float *x,uint64_t k,Fp4 form):v(k) {
+        static const std::vector<double> e2m1={0,.5,1,1.5,2,3,4,6},e4m3=[] {
+            std::vector<double> g;
+            for(int i=0;i<127;i++) g.push_back(i<8?i*0x1p-9:(1+(i%8)/8.)*std::ldexp(1.,i/8-7));
+            return g;
+        }();
+        float row=0;
+        for(uint64_t i=0;i<k;i++) row=std::max(row,std::fabs(x[i]));
+        if(!(row>=0x1p-100f)) {if(form==Nv16) step=0; return;}
+        const float clip=form==Nv16?6.f:7.f;
+        if(form==Nv16) step=row/(clip*448.f);
+        const uint64_t B=form==Mx32?32:16;
+        for(uint64_t b=0;b<k;b+=B) {
+            float top=0;
+            for(uint64_t i=b;i<b+B;i++) top=std::max(top,std::fabs(x[i]));
+            if(top==0) continue;
+            double scale;
+            float inverse;
+            if(form==Nv16) {
+                scale=std::max(nearest(double(top/(clip*step)),e4m3),0x1p-9);
+                inverse=1.f/(float(scale)*step);
+            } else {
+                int e=-127;
+                while(e<127 && double(top)>clip*std::ldexp(1.,e)) e++;
+                scale=std::ldexp(1.,e);
+                inverse=std::ldexp(1.f,-e);
+            }
+            for(uint64_t i=b;i<b+B;i++) v[i]=std::copysign(nearest(double(std::fabs(x[i])*inverse),e2m1),double(x[i]))*scale;
+        }
+    }
+};
+// NVFP4 weights have E4M3 scales, powers of two from 2^-9 to 2^8 here, and one factor an
+// output row. A matrix with a wider row stays with the int8 product.
+bool fits_nv16(const Weight &w,uint64_t matrix) {
+    for(uint64_t n=0;n<w.n;n++) {
+        int low=999,top=-1;
+        const uint8_t *p=w.at(matrix,n);
+        for(uint64_t b=0;b<w.k/32;b++,p+=17) {
+            bool any=false;
+            for(int j=1;j<17;j++) any=any || (p[j]&0x77);
+            if(any) {low=std::min(low,int(p[0])); top=std::max(top,int(p[0]));}
+        }
+        if(top>=0 && top-low>17) return false;
+    }
+    return true;
+}
+float dot_row(const Weight &w,uint64_t matrix,uint64_t n,const Rounded &x) {
+    const uint8_t *p=w.at(matrix,n);
+    float y=0;
+    for(uint64_t b=0;b<w.k/32;b++,p+=17) for(int half=0;half<2;half++) {
+        double s=0;
+        for(int j=0;j<16;j++) s+=mnb::mxfp4_code[half?p[1+j]>>4:p[1+j]&15]*x.v[b*32+uint64_t(half*16+j)];
+        y=float(y+s*mnb::scale_mxfp4(p[0]));
+    }
+    return y*x.step;
+}
+
 void products(const Weight &w,const float *x,uint64_t rows,uint64_t matrix,const std::vector<Codes> &c,Row &y) {
     #pragma omp parallel for schedule(static)
     for(int64_t n=0;n<int64_t(w.n);n++)
@@ -115,7 +192,7 @@ void layer_norm(float *x,uint64_t n,const float *w,const float *b,double eps) {
 void need(bool ok,const char *why) {if(!ok) throw std::runtime_error(why);}
 }
 
-struct mnb_device {std::string error; int threads=1;};
+struct mnb_device {std::string error; int threads=1; Fp4 fp4=Off;};
 
 struct mnb_segment {
     struct Layer {
@@ -343,6 +420,13 @@ struct mnb_segment {
         #pragma omp parallel for schedule(dynamic)
         for(int64_t j=0;j<int64_t(rows*U);j++) {
             const uint64_t t=j/U,e=uint64_t(pick[t*2*U+j%U]);
+            if(dev->fp4) {
+                Row h=expert(up,e,&latent[t*Z]);
+                clamp_square(h);
+                const Row y=expert(down,e,h.data());
+                std::copy(y.begin(),y.end(),&part[j*Z]);
+                continue;
+            }
             const Codes c(&latent[t*Z],up.codes()?Z:0);
             Row h(F);
             for(uint64_t n=0;n<F;n++) h[n]=dot_row(up,e,n,&latent[t*Z],&c);
@@ -364,6 +448,20 @@ struct mnb_segment {
         Row y=linear(l.w["ffn_down_shexp.weight"],h.data(),rows);
         const Row o=linear(l.w["ffn_latent_up.weight"],z.data(),rows);
         for(size_t i=0;i<y.size();i++) y[i]+=o[i];
+        return y;
+    }
+
+    // Whether products of this matrix take 4-bit inputs
+    bool fp4(const Weight &w,uint64_t matrix) const {
+        return dev->fp4 && w.type==MNB_MXFP4 && (dev->fp4!=Nv16 || fits_nv16(w,matrix));
+    }
+    Row expert(const Weight &w,uint64_t matrix,const float *x) const {
+        Row y(w.n);
+        const bool four=fp4(w,matrix);
+        const Codes c(x,w.codes() && !four?w.k:0);
+        const Rounded r(x,four?w.k:0,dev->fp4);
+        #pragma omp parallel for schedule(static)
+        for(int64_t n=0;n<int64_t(w.n);n++) y[n]=four?dot_row(w,matrix,n,r):dot_row(w,matrix,n,x,&c);
         return y;
     }
 
@@ -570,14 +668,18 @@ int mnb_open(const mnb_open_options *o,mnb_device **device) {
     return guard(nullptr,[&]{
         need(o && device && o->struct_size>=sizeof(*o) && o->index==0,"invalid open options");
         *device=nullptr;
-        need(!o->path || !*o->path || !std::strcmp(o->path,"baseline"),"the CPU backend has only the baseline path");
         auto d=std::make_unique<mnb_device>();
+        const std::string path=o->path && *o->path?o->path:"baseline";
+        int form=0;
+        while(form<4 && path!=fp4_paths[form]) form++;
+        need(form<4,"the CPU backend has only the baseline path, and \"fp4\" references for checking");
+        d->fp4=Fp4(form);
         d->threads=o->threads>0?o->threads:int(std::max(1u,std::thread::hardware_concurrency()/2));
         *device=d.release();
     });
 }
 void mnb_close(mnb_device *device) {delete device;}
-const char *mnb_path(mnb_device *) {return "baseline";}
+const char *mnb_path(mnb_device *d) {return d?fp4_paths[d->fp4]:"";}
 const char *mnb_last_error(mnb_device *device) {return (device?device->error:global_error).c_str();}
 
 int mnb_segment_create(mnb_device *dev,const mnb_segment_desc *desc,mnb_segment **segment) {
@@ -681,7 +783,10 @@ int mnb_segment_check(mnb_segment *s,const mnb_check_args *a) {
             const Weight &w=l.w[a->name];
             need(a->index<w.m,"invalid matrix index");
             need(a->in_count==rows*w.k && a->out_count==rows*w.n,"wrong buffer size");
-            y=linear(w,a->in,rows,a->index);
+            if(s->fp4(w,a->index)) for(uint64_t t=0;t<rows;t++) {
+                const Row z=s->expert(w,a->index,a->in+t*w.k);
+                y.insert(y.end(),z.begin(),z.end());
+            } else y=linear(w,a->in,rows,a->index);
         } else if(a->op==MNB_CHECK_MIXER) {
             need(a->in_count==rows*E && a->out_count==rows*E && rows<=s->d.capacity-s->end,"wrong buffer size");
             y=s->mixer(l,Row(a->in,a->in+rows*E),s->end,a->rows);

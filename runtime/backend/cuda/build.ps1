@@ -1,14 +1,14 @@
 # Builds everything a Windows PC needs to run and test the CUDA backend, into one folder:
 #   moenet_cuda.dll, moenet_cpu.dll (the reference), moenet-native-check.exe, moenet-segment-native.exe
 # Start it from any PowerShell (5.1 or 7) in the repository folder:
-#   powershell -ExecutionPolicy Bypass -File runtime\backend\cuda\build.ps1 -Out C:\moenet-native -Arch 120
+#   powershell -ExecutionPolicy Bypass -File runtime\backend\cuda\build.ps1 -Out C:\moenet-native -Arch 120a
 # Needs Visual Studio 2022 or 2026 (or its Build Tools) with "Desktop development with C++", and CUDA toolkit
 # 13.x (at least the parts nvcc, crt, cudart and cccl). The CUDA runtime is linked in, so running needs only
 # the NVIDIA driver. See docs/native-windows.md.
 param(
     [Parameter(Mandatory = $true)][string]$Out,
     # Comma-separated in one string: -File cannot pass arrays.
-    [string]$Arch = '80,86,89,90,100,120',
+    [string]$Arch = '80,86,89,90,100,120a', # 120a, not 120: the FP4 instruction needs it
     [string]$Ptx = '80', # compiled by the driver on cards without their own code; '' for none
     [ValidateRange(1, 64)][int]$Threads = 4,
     [switch]$OnlyHost    # without the CUDA library
