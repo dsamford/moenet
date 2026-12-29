@@ -93,7 +93,7 @@ mnb_segment_desc generated_model(bool full,std::vector<mnb_layer> &layers) {
     d.max_rows=16; d.max_rollback=7;
     d.streams=3; d.index_heads=full?4:2; d.rnn_steps=3; d.rnn_conv=4;
     d.width=full?3072:512; d.heads=full?16:4; d.head_dim=full?256:64; d.index_dim=full?128:32;
-    d.index_top_k=full?2048:24; d.capacity=full?4096:256;
+    d.index_top_k=full?2048:24; d.capacity=full?16384:256;
     d.rnn_heads=full?24:4; d.rnn_key=128; d.rnn_value=full?64:32;
     d.dense_width=full?12288:1024; d.experts=full?24:96; d.experts_used=full?10:4;
     d.expert_width=full?4096:512; d.latent=full?768:128;
@@ -574,10 +574,11 @@ struct Check {
             return;
         }
         const size_t D=d.head_dim,G=d.index_heads,I=d.index_dim,A=d.heads*D;
-        for(const uint32_t held: {rows,d.index_top_k+3+rows}) {
+        // The last case is a long context: every position but one.
+        for(const uint32_t held: {rows,d.index_top_k+3+rows,d.capacity-1}) {
             if(held>d.capacity) continue;
             const bool all=held<=d.index_top_k;
-            const std::string which=all?", all positions":", selected";
+            const std::string which=all?", all positions":held==d.capacity-1?", long":", selected";
             for(const auto *s: {&ref,&dev}) s->ok(s->lib.segment_seek(s->seg,held-rows));
             // Every index key appears twice, so equal scores test the tie rule.
             const uint32_t half=held/2;
@@ -724,42 +725,66 @@ struct Check {
             std::printf("  %4u  %12.2f  %16.2f\n",rows,timed(s,rows,0),timed(s,rows,40));
     }
 
-    // All blocks together. Tiny differences grow from block to block, by an amount that
+    // All blocks together, in two ways.
+    // Wiring: the device has already run the blocks one at a time, each on the output of
+    // the one before. The whole segment must give the same bits.
+    // Size of the error: tiny differences grow from block to block, by an amount that
     // depends on the blocks, so the reference shows how much is normal: it runs again on
     // inputs whose values are each moved by one binary32 step. The device runs on the
-    // same inputs, each compared with the reference on that input, because one run alone
-    // says mostly when its first input code flipped. Counts only if every block has
-    // passed alone.
-    static constexpr int spread_runs=3;
-    static constexpr double spread_factor=1.5,spread_floor=1e-5;
-    void segment(const mnb::Session &ref,const mnb::Session &dev) {
-        const uint32_t total=views.empty()?std::min(128u,d.capacity):uint32_t(o.total),rows=d.max_rows;
-        const Row in=residuals(0,total),a=run(dev,in,rows),b=run(ref,in,rows);
-        const auto errors=[&](const Row &y,std::vector<double> &e) {
-            for(uint32_t t=0;t<total;t++) e.push_back(error(&y[t*width()],&b[t*width()],width()));
+    // same inputs, each compared with the reference on that input. Judged for the small
+    // model only. With large blocks a few rows make big jumps, and correct code would
+    // fail too often, so there the figures are for information.
+    // Never judged: the median, which jumps when about half of the rows hold a flipped code.
+    static constexpr int spread_runs=8;
+    static constexpr double spread_factor=1.5,cosine_factor=2;
+    std::map<std::string,std::vector<Row>> spread; // the reference's outputs, by its path
+    Row chain; // the device's output of the last block it ran alone
+    Row changed(const Row &in,int i) const {
+        Random r{0xc0d0+uint64_t(i)};
+        Row x=in;
+        for(float &v: x) v=std::nextafter(v,r.next()&1?INFINITY:-INFINITY);
+        return x;
+    }
+    uint32_t segment_rows() const {return views.empty()?std::min(128u,d.capacity):uint32_t(o.total);}
+    void segment(mnb::Session &ref,const mnb::Session &dev) {
+        const uint32_t total=segment_rows(),rows=d.max_rows;
+        const Row in=residuals(0,total);
+        auto &y=spread[ref.lib.path(ref.dev)];
+        if(y.empty()) {
+            load(ref,d);
+            y.push_back(run(ref,in,rows));
+            for(int i=0;i<spread_runs;i++) y.push_back(run(ref,changed(in,i),rows));
+        }
+        const Row &b=y[0];
+        Row a;
+        struct Rows {std::vector<double> error,cosine;} device,normal;
+        const auto add=[&](Rows &to,const Row &x,const Row &from) {
+            for(uint32_t t=0;t<total;t++) {
+                to.error.push_back(error(&x[t*width()],&from[t*width()],width()));
+                to.cosine.push_back(1-cosine(&x[t*width()],&from[t*width()],width()));
+            }
         };
-        std::vector<double> e,s,c;
-        errors(a,e);
-        const double single=quantile(e,0.5);
-        for(int i=0;i<spread_runs;i++) {
-            Random r{0xc0d0+uint64_t(i)};
-            Row x=in;
-            for(float &v: x) v=std::nextafter(v,r.next()&1?INFINITY:-INFINITY);
-            const Row y=run(ref,x,rows),z=run(dev,x,rows);
-            errors(y,s);
-            for(uint32_t t=0;t<total;t++) e.push_back(error(&z[t*width()],&y[t*width()],width()));
+        double single=0;
+        for(int i=0;i<=spread_runs;i++) {
+            const Row z=run(dev,i?changed(in,i-1):in,rows);
+            add(device,z,y[size_t(i)]);
+            if(i) add(normal,y[size_t(i)],b);
+            else {a=z; single=quantile(device.error,0.5);}
         }
-        for(uint32_t t=0;t<total;t++) c.push_back(1-cosine(&a[t*width()],&b[t*width()],width()));
-        std::printf("whole segment, %u blocks, %u rows\n",d.n_layers,total);
-        for(const double q: {0.5,0.9}) {
-            const double normal=quantile(s,q);
-            report(q==0.5?"median row":"90% of rows",quantile(e,q),std::max(spread_floor,spread_factor*normal));
-            std::printf("    the reference with last-bit changes %.2e\n",normal);
-        }
-        std::printf("    median of the first run alone %.2e, not judged\n",single);
-        report("1 - cosine, 99% of rows",quantile(c,0.99),1e-2);
-        std::printf("    99%% error %.2e, worst %.2e\n",quantile(e,0.99),quantile(e,1));
-        if(!o.dump.empty()) for(const auto &x: {std::make_pair(".cpu",&b),std::make_pair(".device",&a)}) {
+        const bool judged=views.empty() && !o.full;
+        std::printf("whole segment, %u blocks, %u rows%s\n",d.n_layers,total,judged?"":", sizes of errors for information only");
+        if(!o.segment_only) same("same as its blocks one by one",a,chain);
+        const auto judge=[&](const char *what,double got,double usual,double factor,double least) {
+            if(judged) report(what,got,std::max(least,factor*usual));
+            else std::printf("  %-34s error %.2e\n",what,got);
+            std::printf("    the reference with last-bit changes %.2e\n",usual);
+        };
+        judge("75% of rows",quantile(device.error,0.75),quantile(normal.error,0.75),spread_factor,1e-5);
+        judge("90% of rows",quantile(device.error,0.9),quantile(normal.error,0.9),spread_factor,1e-5);
+        judge("1 - cosine, 99% of rows",quantile(device.cosine,0.99),quantile(normal.cosine,0.99),cosine_factor,1e-9);
+        std::printf("    not judged: median %.2e, reference %.2e, first run alone %.2e; worst row %.2e\n",
+            quantile(device.error,0.5),quantile(normal.error,0.5),single,quantile(device.error,1));
+        if(!o.dump.empty()) for(const auto &x: {std::make_pair(".cpu",&b),std::make_pair(".device",static_cast<const Row *>(&a))}) {
             FILE *f=std::fopen((o.dump+x.first).c_str(),"wb");
             require(f && std::fwrite(x.second->data(),4,x.second->size(),f)==x.second->size() && !std::fclose(f),"cannot write the outputs");
         }
@@ -788,7 +813,7 @@ struct Check {
             require(o.total>=64,"--total must be at least 64");
             d=mnb::describe(*views[0],o.first,o.last,layers);
             d.max_rows=uint32_t(o.rows); d.max_rollback=7;
-            for(d.capacity=4096;d.capacity<uint32_t(o.total)+64;) d.capacity*=2;
+            for(d.capacity=16384;d.capacity<uint32_t(o.total)+64;) d.capacity*=2;
         } else d=generated_model(o.full,layers);
         require(d.max_rows>d.max_rollback,"--rows must be at least 8");
         if(!o.input.empty()) {
@@ -835,11 +860,16 @@ struct Check {
         mnb::Session ref(cpu,0,nullptr,o.threads),dev(*lib,o.device,path.c_str(),0);
         require(path==lib->path(dev.dev),"path "+path+" was asked for, but "+lib->path(dev.dev)+" opened");
         next.clear();
-        if(!o.segment_only) for(const auto &l: layers) one_block(ref,dev,l);
+        if(!o.segment_only) {
+            chain=residuals(0,segment_rows());
+            for(const auto &l: layers) {
+                one_block(ref,dev,l);
+                chain=run(dev,chain,d.max_rows); // this block is still loaded
+            }
+        }
         ref.drop();
         load(dev,d);
         if(!o.segment_only) rollback(dev);
-        load(ref,d);
         segment(ref,dev);
         if(o.speed) {dev.ok(lib->segment_warm(dev.seg)); speed(dev);}
         const auto m=dev.memory();
