@@ -141,6 +141,21 @@ function better(score,previous) {
   return false;
 }
 
+// Cold selection and resident review must rank the same movable stages
+// in the same units. Never compare a layer count with milliseconds.
+export function gpuStageCosts(cards,counts,shared) {
+  const linux=cards.slice(1);
+  const timed=linux.every(c=>c.layerMs!==undefined);
+  const costs=linux.map((c,i)=>counts[i+1]*(timed?c.layerMs:1));
+  if(shared) {
+    // When only Linux has timings, estimate Windows at their midpoint.
+    // The estimate is used for ranking only.
+    const windowsMs=timed?(cards[0].layerMs??linux.reduce((sum,c)=>sum+c.layerMs,0)/linux.length):1;
+    costs.unshift(windowsMs*counts[0]);
+  }
+  return costs;
+}
+
 // A single WAN request and response carries the same residual for every
 // cut. Search the overlap of the two caches only after both peers opt in.
 export function chooseGpuLayout({tokens=full,profile='iq2',devices,outputCap=stageCap,flexible=false,fullCache=false}) {
@@ -162,10 +177,7 @@ export function chooseGpuLayout({tokens=full,profile='iq2',devices,outputCap=sta
   });
   if(linuxCount===2&&cards[1].id===cards[2].id) throw Error('Linux workers require distinct GPUs');
   const timed=cards.slice(1).every(c=>c.layerMs!==undefined);
-  // With Linux timings alone, use their midpoint for the unmeasured
-  // coordinator segment when ranking. Do not report it as measured time.
   const allTimed=timed&&cards[0].layerMs!==undefined;
-  const windowsMs=shared&&timed?(cards[0].layerMs??(cards[1].layerMs+cards[2].layerMs)/2):null;
   let best,shortfall=Infinity,shortage;
   for(const layerCounts of candidateSplits(linuxCount,first,last)) {
     const {sites}=gpuPlan(tokens,linuxCount,profile,layerCounts,outputCap);
@@ -184,9 +196,8 @@ export function chooseGpuLayout({tokens=full,profile='iq2',devices,outputCap=sta
       }
       continue;
     }
-    const costs=placement.slice(1).map((c,i)=>timed?c.stageMs:layerCounts[i+1]);
-    const linuxBottleneckMs=timed?Math.max(...costs):null;
-    if(shared) costs.unshift(timed?windowsMs*layerCounts[0]:layerCounts[0]);
+    const costs=gpuStageCosts(cards,layerCounts,shared);
+    const linuxBottleneckMs=timed?Math.max(...costs.slice(shared?1:0)):null;
     const slowest=Math.max(...costs),total=costs.reduce((a,b)=>a+b,0);
     // First minimize the slowest stage and total work. When Windows can
     // move, prefer a balanced pipeline, then the most spare memory on the

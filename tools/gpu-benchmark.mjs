@@ -1,4 +1,4 @@
-import {chooseGpuLayout} from './gpu-plan.mjs';
+import {chooseGpuLayout,gpuStageCosts} from './gpu-plan.mjs';
 
 // Native durations exclude process startup. Prefill produces the first output.
 // Count whole verification sweeps only so the reported tail never splits a batch.
@@ -63,14 +63,10 @@ export function reviewResident(options,placement) {
   const candidate=chooseAfterUnload({...options,devices:cards});
   const from=placement.layerCounts,to=candidate.layerCounts;
   const different=to.some((n,i)=>n!==from[i]);
-  // A different tie-break on spare bytes alone shouldn't evict a warm model.
-  const speed=cards.map(d=>d.layerMs??1);
-  if(cards[0].layerMs===undefined&&cards.slice(1).every(d=>d.layerMs!==undefined))
-    speed[0]=cards.slice(1).reduce((sum,d)=>sum+d.layerMs,0)/(cards.length-1);
-  const cost=layout=>layout.map((n,i)=>n*speed[i]);
-  const worst=layout=>Math.max(...cost(layout));
-  const spread=layout=>worst(layout)-Math.min(...cost(layout));
-  const better=worst(to)<worst(from)||(worst(to)===worst(from)&&spread(to)<spread(from));
+  // Spread and spare bytes break cold-placement ties. They cannot justify
+  // paying for a reload and another full long-context warm-up.
+  const worst=layout=>Math.max(...gpuStageCosts(cards,layout,Boolean(candidate.windowsRange)));
+  const better=worst(to)<worst(from);
   const reload=different&&(pressured||capsChanged||better);
   return {from,to:reload?to:from,reload,reason:!reload?'keep':capsChanged?'limits':pressured?'memory-pressure':'balance',
     freeBytes:options.devices.map(d=>d.freeBytes),marginBytes:margin};

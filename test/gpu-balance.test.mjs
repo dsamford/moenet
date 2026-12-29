@@ -113,6 +113,48 @@ test('resident free bytes exclude our allocations and a spare-memory tie alone c
     assert.throws(()=>reviewResident({...base,devices:[{...devices[0],...patch},...devices.slice(1)]},start));
 });
 
+test('a tighter spread cannot evict a warm route when the slowest stage is unchanged',()=>{
+  // Replay the two-site 16K trial. A cold planner prefers 5/11/12, but it
+  // would still leave 12 layers on the longest stage and repeat warm-up.
+  const base={profile,tokens,outputCap,flexible:true,fullCache:true};
+  const initial=cards();
+  initial[0].freeBytes=14789115904;
+  const start=chooseAfterUnload({...base,devices:initial});
+  assert.deepEqual(start.layerCounts,[4,12,12]);
+  const devices=cards().map((d,i)=>({...d,freeBytes:[2882535424,11551862784,11557036032][i]}));
+  const cold=devices.map((d,i)=>({...d,freeBytes:d.freeBytes+start.devices[i].estimatedVramBytes}));
+  assert.deepEqual(chooseAfterUnload({...base,devices:cold}).layerCounts,[5,11,12]);
+  const keep=reviewResident({...base,devices},start);
+  assert.equal(keep.reload,false);
+  assert.deepEqual(keep.to,start.layerCounts);
+  // A single Linux timing cannot be compared against untimed layer counts.
+  const partial=devices.map((d,i)=>i===1?{...d,layerMs:3}:d);
+  assert.equal(reviewResident({...base,devices:partial},start).reload,false);
+  // With both Linux timings, moving one layer off the slower GPU helps.
+  partial[2].layerMs=2.9;
+  const timed=reviewResident({...base,devices:partial},start);
+  assert.equal(timed.reload,true);
+  assert.deepEqual(timed.to,[5,11,12]);
+  // More headroom now improves the actual limiting stage.
+  devices[0].freeBytes=5e9;
+  const faster=reviewResident({...base,devices},start);
+  assert.equal(faster.reload,true);
+  assert.equal(faster.reason,'balance');
+  assert.deepEqual(faster.to,[6,11,11]);
+});
+
+test('a fixed Windows stage cannot mask a faster Linux split on a resident route',()=>{
+  const base={profile:'iq2',tokens,outputCap,flexible:true,fullCache:false};
+  const initial=cards();
+  initial[1].freeBytes=5.8e9;
+  const start=chooseAfterUnload({...base,devices:initial});
+  assert.deepEqual(start.layerCounts,[14,5,9]);
+  const devices=cards().map(d=>({...d,freeBytes:10e9}));
+  const change=reviewResident({...base,devices},start);
+  assert.equal(change.reason,'balance');
+  assert.deepEqual(change.to,[14,7,7]);
+});
+
 test('a resident Linux card under pressure sheds work while local operator limits remain hard',()=>{
   const base={profile,tokens,outputCap,flexible:true,fullCache:false};
   const devices=cards();
