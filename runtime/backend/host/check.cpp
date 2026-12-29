@@ -60,6 +60,11 @@ std::vector<uint8_t> generate(const mnb::Shape &s,uint32_t type,uint64_t seed) {
         }
     }
     // Experts 3i, 3i+1 and 3i+2 get equal router scores, so the cut always falls into a tie.
+    // Every row picks experts 0 to 2, so there are groups of as many rows as a batch has.
+    if(name=="exp_probs_b.bias" && type==MNB_F32) {
+        float f; std::memcpy(&f,&v[0],4);
+        f+=2; std::memcpy(&v[0],&f,4);
+    }
     if(name=="ffn_gate_inp.weight" || name=="exp_probs_b.bias") {
         const bool gate=name[0]=='f';
         const size_t row=gate?mnb::row_bytes(type,s.k):mnb::row_bytes(type,1);
@@ -89,7 +94,7 @@ mnb_segment_desc generated_model(bool full,std::vector<mnb_layer> &layers) {
     d.streams=3; d.index_heads=full?4:2; d.rnn_steps=3; d.rnn_conv=4;
     d.width=full?3072:512; d.heads=full?16:4; d.head_dim=full?256:64; d.index_dim=full?128:32;
     d.index_top_k=full?2048:24; d.capacity=full?4096:256;
-    d.rnn_heads=full?24:4; d.rnn_key=full?128:64; d.rnn_value=full?64:32;
+    d.rnn_heads=full?24:4; d.rnn_key=128; d.rnn_value=full?64:32;
     d.dense_width=full?12288:1024; d.experts=full?24:96; d.experts_used=full?10:4;
     d.expert_width=full?4096:512; d.latent=full?768:128;
     d.rms_eps=1e-5f; d.norm_eps=1e-6f; d.expert_scale=3.16f; d.relu_clamp=16; d.decay_min=0;
@@ -721,8 +726,10 @@ struct Check {
 
     // All blocks together. Tiny differences grow from block to block, by an amount that
     // depends on the blocks, so the reference shows how much is normal: it runs again on
-    // inputs whose values are each moved by one binary32 step. Counts only if every block
-    // has passed alone.
+    // inputs whose values are each moved by one binary32 step. The device runs on the
+    // same inputs, each compared with the reference on that input, because one run alone
+    // says mostly when its first input code flipped. Counts only if every block has
+    // passed alone.
     static constexpr int spread_runs=3;
     static constexpr double spread_factor=1.5,spread_floor=1e-5;
     void segment(const mnb::Session &ref,const mnb::Session &dev) {
@@ -733,11 +740,14 @@ struct Check {
         };
         std::vector<double> e,s,c;
         errors(a,e);
+        const double single=quantile(e,0.5);
         for(int i=0;i<spread_runs;i++) {
             Random r{0xc0d0+uint64_t(i)};
             Row x=in;
             for(float &v: x) v=std::nextafter(v,r.next()&1?INFINITY:-INFINITY);
-            errors(run(ref,x,rows),s);
+            const Row y=run(ref,x,rows),z=run(dev,x,rows);
+            errors(y,s);
+            for(uint32_t t=0;t<total;t++) e.push_back(error(&z[t*width()],&y[t*width()],width()));
         }
         for(uint32_t t=0;t<total;t++) c.push_back(1-cosine(&a[t*width()],&b[t*width()],width()));
         std::printf("whole segment, %u blocks, %u rows\n",d.n_layers,total);
@@ -746,6 +756,7 @@ struct Check {
             report(q==0.5?"median row":"90% of rows",quantile(e,q),std::max(spread_floor,spread_factor*normal));
             std::printf("    the reference with last-bit changes %.2e\n",normal);
         }
+        std::printf("    median of the first run alone %.2e, not judged\n",single);
         report("1 - cosine, 99% of rows",quantile(c,0.99),1e-2);
         std::printf("    99%% error %.2e, worst %.2e\n",quantile(e,0.99),quantile(e,1));
         if(!o.dump.empty()) for(const auto &x: {std::make_pair(".cpu",&b),std::make_pair(".device",&a)}) {

@@ -126,7 +126,9 @@ wiring mistakes change a block by less than 1e-2, and for those only the proof t
 kinds that nobody planted may still slip through. Five more, for whole segments, are listed below.
 
 One such gap is known and closed: with 16 or 24 experts, a tie between two groups of 32 experts never occurred, and a CUDA
-router with that error passed. The small model has 96 experts since then.
+router with that error passed. The small model has 96 experts since then. Errors planted in the HIP kernels showed two
+more: no expert was ever chosen by all 16 rows of a batch, and the recurrent keys were only 64 wide, so a lost 16th row
+and an incomplete sum over 128 values passed. The small model now covers both.
 
 **Second correction, 2026-12-29: the median limit of 1e-2 for whole segments was wrong as well.** Correct code failed
 it: 1.4e-2 on blocks 20 to 28 and 3.4e-2 on blocks 12 to 19 (SYCL), with every block and step passing. How far a last-bit
@@ -138,6 +140,16 @@ difference grows depends on the blocks and their number, so no fixed figure fits
   up or down (fixed seeds). That spread is printed. The device's median and its 90% quantile must not exceed 1.5 times
   the reference's, or 1e-5 where the spread is smaller still. **The 1.5 was chosen after seeing the results above.**
 - The cosine limit stays as it was.
+- **Changed later the same day:** the device runs on the three changed inputs as well. Each of its four runs is compared
+  with the reference on the same input, and the errors are pooled, as the reference's are. Before, a single device run
+  was compared with the pooled spread of three. The factor 1.5, the 90% limit, the cosine limit and the step checks did
+  not change.
+
+That change followed a failure too. Two emulated 4-bit input formats failed the median limit in the small model on CUDA
+(1.29e-2, limit 7.5e-3) with every product and every block passing. There a run agrees to about 2e-7 until its first input
+code flips and is near 1e-2 afterwards, so the median of one run mostly says when that happened: over 24 runs of the
+reference itself it ranged from 1.7e-7 to 1.6e-2. The old figure is still printed, but not judged. All 31 errors planted
+in the reference are found with the changed rule, and so are 18 planted in the HIP kernels.
 
 | Whole segment, 128 rows, calibrated file | Median | 90% of rows |
 |---|---|---|
