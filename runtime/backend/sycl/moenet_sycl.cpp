@@ -487,7 +487,7 @@ struct mnb_segment {
             iq = floats(R * up(d.index_heads * d.index_dim, B), "scratch");
             iw = floats(R * up(d.index_heads, B), "scratch");
             ik = floats(R * d.index_dim, "scratch");
-            if (d.capacity > top) score = floats(R * d.capacity, "index scores");
+            if (d.capacity > top) score = floats(R * d.capacity + 3, "index scores");
             picked = scratch.get<uint32_t>(R * top, "scratch");
             prob = floats(R * d.heads * top, "scratch");
             att = floats(R * d.heads * d.head_dim, "scratch");
@@ -914,7 +914,7 @@ struct mnb_segment {
                 const bool select = c.op == MNB_CHECK_SELECT;
                 sizes(n, select ? most : held);
                 const float *v = put(tmp, c.in, R * n);
-                float *s = tmp.get<float>(R * held, "check");
+                float *s = tmp.get<float>(R * held + 3, "check");
                 base::index_scores(q(), v, n, v + G * I, n, l.index, end, rows, G, I, s, held);
                 if (select) base::select_top(q(), s, held, end, rows, top, picked, dev->local);
                 dev->wait();

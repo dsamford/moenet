@@ -284,9 +284,50 @@ inline void store_half(queue &q, const float *x, uint32_t stride, uint32_t rows,
     q.parallel_for(range<2>(rows, n), [=](sycl::id<2> id) { out[id[0] * n + id[1]] = float_to_half(x[id[0] * stride + id[1]]); });
 }
 
+// Two cached halves per load.
+inline void load_pair(const uint16_t *p, float &a, float &b) {
+    const uint32_t v = *(const uint32_t *) p;
+    a = half_to_float((uint16_t) v);
+    b = half_to_float((uint16_t) (v >> 16));
+}
+
+// R rows by H index heads per item: every key is read and converted once for all of them.
+template <int R, int H> void index_score_rows(queue &q, const float *iq, uint32_t qs, const float *iw, uint32_t ws, const uint16_t *keys, uint32_t pos,
+                                              uint32_t row0, uint32_t dim, float *score, uint32_t stride) {
+    const float f = 1.0f / sycl::sqrt((float) (H * dim));
+    const uint32_t end = pos + row0 + R;
+    q.parallel_for(nd_range<1>((end + B - 1) / B * B, B), [=](nd_item<1> it) {
+        const uint32_t c = (uint32_t) it.get_global_id(0);
+        if (c >= end) return;
+        const uint16_t *k = keys + (size_t) c * dim;
+        float dot[R][H];
+        for (int r = 0; r < R; ++r) for (int h = 0; h < H; ++h) dot[r][h] = 0.0f;
+        for (uint32_t j = 0; j < dim; j += 2) {
+            float k0, k1;
+            load_pair(k + j, k0, k1);
+            for (int r = 0; r < R; ++r) for (int h = 0; h < H; ++h) {
+                const float *v = iq + (size_t) (row0 + r) * qs + h * dim + j;
+                dot[r][h] = sycl::fma(v[1], k1, sycl::fma(v[0], k0, dot[r][h]));
+            }
+        }
+        for (int r = 0; r < R; ++r) {
+            if (c > pos + row0 + r) continue;
+            float sum = 0.0f;
+            for (int h = 0; h < H; ++h) sum = sycl::fma(iw[(row0 + r) * ws + h] * f, sycl::fmax(dot[r][h], 0.0f), sum);
+            score[(size_t) (row0 + r) * stride + c] = sum;
+        }
+    });
+}
+
 // score[r][c] for c <= pos + r
 inline void index_scores(queue &q, const float *iq, uint32_t qs, const float *iw, uint32_t ws, const uint16_t *keys, uint32_t pos, uint32_t rows, uint32_t heads, uint32_t dim,
                          float *score, uint32_t stride) {
+    if (heads == 4 && dim % 2 == 0) {
+        uint32_t r = 0;
+        for (; r + 4 <= rows; r += 4) index_score_rows<4, 4>(q, iq, qs, iw, ws, keys, pos, r, dim, score, stride);
+        for (; r < rows; ++r) index_score_rows<1, 4>(q, iq, qs, iw, ws, keys, pos, r, dim, score, stride);
+        return;
+    }
     const float f = 1.0f / sycl::sqrt((float) (heads * dim));
     q.parallel_for(range<2>(rows, pos + rows), [=](sycl::id<2> id) {
         const uint32_t r = (uint32_t) id[0], c = (uint32_t) id[1];
@@ -302,7 +343,7 @@ inline void index_scores(queue &q, const float *iq, uint32_t qs, const float *iw
 }
 
 // The `top` best positions of every row in ascending order; ties go to the lowest position. Four rounds of 256-bin
-// counting find the exact score at the cut, then one ordered pass writes the positions.
+// counting find the exact score at the cut, then one ordered pass writes the positions. score needs 3 spare values at the end.
 inline void select_top(queue &q, const float *score, uint32_t stride, uint32_t pos, uint32_t rows, uint32_t top, uint32_t *picked, uint32_t local) {
     q.submit([&](sycl::handler &h) {
         sycl::local_accessor<uint32_t, 1> bins(256, h);
@@ -315,21 +356,27 @@ inline void select_top(queue &q, const float *score, uint32_t stride, uint32_t p
                 return;
             }
             const float *s = score + (size_t) r * stride;
-            auto key = [&](uint32_t c) {  // order-preserving; -0 and +0 are equal
-                const uint32_t u = sycl::bit_cast<uint32_t>(s[c] + 0.0f);
-                return u >> 31 ? ~u : u | 0x80000000u;
+            const uint32_t each = (n + 4 * local - 1) / (4 * local) * 4, from = sycl::min(l * each, n), to = sycl::min(from + each, n);
+            // use(c, key) for the group's part of the positions, four scores per load. Keys keep the order; -0 and +0 are equal.
+            auto visit = [&](auto use) {
+                for (uint32_t c = from; c < to; c += 4) {
+                    sycl::vec<float, 4> v;
+                    v.load(0, sycl::address_space_cast<sycl::access::address_space::global_space, sycl::access::decorated::no>(s + c));
+                    for (uint32_t i = 0; i < 4 && c + i < to; ++i) {
+                        const uint32_t u = sycl::bit_cast<uint32_t>(v[i] + 0.0f);
+                        use(c + i, u >> 31 ? ~u : u | 0x80000000u);
+                    }
+                }
             };
-            const uint32_t each = (n + local - 1) / local, from = sycl::min(l * each, n), to = sycl::min(from + each, n);
             uint32_t prefix = 0, need = top;  // the cut lies among keys with this prefix, at rank `need`
             for (int shift = 24; shift >= 0; shift -= 8) {
                 for (uint32_t i = l; i < 256; i += local) bins[i] = 0;
                 sycl::group_barrier(g);
-                for (uint32_t c = from; c < to; ++c) {
-                    const uint32_t k = key(c);
+                visit([&](uint32_t, uint32_t k) {
                     if (shift == 24 || (k >> (shift + 8)) == prefix)
                         sycl::atomic_ref<uint32_t, sycl::memory_order::relaxed, sycl::memory_scope::work_group,
                                          sycl::access::address_space::local_space>(bins[(k >> shift) & 255u]) += 1u;
-                }
+                });
                 sycl::group_barrier(g);
                 uint32_t digit = 0, left = need;
                 if (l == 0)
@@ -342,21 +389,63 @@ inline void select_top(queue &q, const float *score, uint32_t stride, uint32_t p
                 prefix = shift == 24 ? digit : prefix << 8 | digit;
             }
             uint32_t above = 0, equal = 0;
-            for (uint32_t c = from; c < to; ++c) { const uint32_t k = key(c); above += k > prefix; equal += k == prefix; }
+            visit([&](uint32_t, uint32_t k) { above += k > prefix; equal += k == prefix; });
             uint32_t a = sycl::exclusive_scan_over_group(g, above, sycl::plus<uint32_t>());
             uint32_t e = sycl::exclusive_scan_over_group(g, equal, sycl::plus<uint32_t>());
-            for (uint32_t c = from; c < to; ++c) {
-                const uint32_t k = key(c);
+            visit([&](uint32_t c, uint32_t k) {
                 if (k > prefix) { out[a + sycl::min(e, need)] = c; ++a; }
                 else if (k == prefix) { if (e < need) out[a + e] = c; ++e; }
-            }
+            });
         });
+    });
+}
+
+// attend() with H heads per item: every key and value is read once for all heads. prob: [rows][top][H].
+template <int H> void attend_heads(queue &q, const float *query, uint32_t qs, const uint16_t *keys, const uint16_t *values, const uint32_t *picked, uint32_t top,
+                                   uint32_t pos, uint32_t rows, uint32_t dim, float *prob, float *out, uint32_t local) {
+    const uint32_t most = sycl::min(pos + rows, top);
+    const float f = 1.0f / sycl::sqrt((float) dim);
+    q.parallel_for(nd_range<2>({rows, (most + B - 1) / B * B}, {1, B}), [=](nd_item<2> it) {
+        const uint32_t r = (uint32_t) it.get_global_id(0), i = (uint32_t) it.get_global_id(1);
+        if (i >= sycl::min(pos + r + 1, top)) return;
+        const uint16_t *k = keys + (size_t) picked[(size_t) r * top + i] * dim;
+        const float *qv = query + (size_t) r * qs;
+        float sum[H];
+        for (int h = 0; h < H; ++h) sum[h] = 0.0f;
+        for (uint32_t j = 0; j < dim; j += 2) {
+            float k0, k1;
+            load_pair(k + j, k0, k1);
+            for (int h = 0; h < H; ++h) sum[h] = sycl::fma(qv[h * dim + j + 1], k1, sycl::fma(qv[h * dim + j], k0, sum[h]));
+        }
+        for (int h = 0; h < H; ++h) prob[((size_t) r * top + i) * H + h] = sum[h] * f;
+    });
+    q.parallel_for(nd_range<2>({rows * H, local}, {1, local}), [=](nd_item<2> it) {
+        const uint32_t g = (uint32_t) it.get_global_id(0), l = (uint32_t) it.get_local_id(1), n = sycl::min(pos + g / H + 1, top);
+        float *p = prob + (size_t) (g / H) * top * H + g % H;
+        float best = -std::numeric_limits<float>::infinity(), sum = 0.0f;
+        for (uint32_t i = l; i < n; i += local) best = sycl::fmax(best, p[i * H]);
+        best = sycl::reduce_over_group(it.get_group(), best, sycl::maximum<float>());
+        for (uint32_t i = l; i < n; i += local) { const float v = sycl::exp(p[i * H] - best); p[i * H] = v; sum += v; }
+        sum = sycl::reduce_over_group(it.get_group(), sum, sycl::plus<float>());
+        for (uint32_t i = l; i < n; i += local) p[i * H] /= sum;
+    });
+    q.parallel_for(nd_range<2>({rows, dim}, {1, B}), [=](nd_item<2> it) {
+        const uint32_t r = (uint32_t) it.get_global_id(0), j = (uint32_t) it.get_global_id(1), n = sycl::min(pos + r + 1, top);
+        const float *p = prob + (size_t) r * top * H;
+        float sum[H];
+        for (int h = 0; h < H; ++h) sum[h] = 0.0f;
+        for (uint32_t i = 0; i < n; ++i) {
+            const float v = half_to_float(values[(size_t) picked[(size_t) r * top + i] * dim + j]);
+            for (int h = 0; h < H; ++h) sum[h] = sycl::fma(p[(size_t) i * H + h], v, sum[h]);
+        }
+        for (int h = 0; h < H; ++h) out[((size_t) r * H + h) * dim + j] = sum[h];
     });
 }
 
 // Softmax attention over the picked positions with one shared key and value head.
 inline void attend(queue &q, const float *query, uint32_t qs, const uint16_t *keys, const uint16_t *values, const uint32_t *picked, uint32_t top,
                    uint32_t pos, uint32_t rows, uint32_t heads, uint32_t dim, float *prob, float *out, uint32_t local) {
+    if (heads == 16 && dim % B == 0) return attend_heads<16>(q, query, qs, keys, values, picked, top, pos, rows, dim, prob, out, local);
     const uint32_t most = sycl::min(pos + rows, top);
     const float f = 1.0f / sycl::sqrt((float) dim);
     q.parallel_for(range<3>(rows, heads, most), [=](sycl::id<3> id) {
