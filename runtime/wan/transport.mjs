@@ -94,6 +94,14 @@ export function workerArguments(owner,model,threads,{interop=false,secondModel,t
   return [model,device,String(threads),blocks.join(','),...files.slice(1)];
 }
 
+// Two cards of the same model differ only in their ordinal, so also name the
+// worker and its position among the routed layers, counted from 1.
+export function workerName({index,device,blocks,strictGpu=false}) {
+  if(!strictGpu||index===undefined) return device+' expert worker';
+  const first=routed.indexOf(blocks[0])+1;
+  return 'GPU worker W'+index+' ('+device+', routed layers '+first+'-'+(first+blocks.length-1)+')';
+}
+
 export function launch(owner,model,threads,options={}) {
   const {index,device,blocks,segment=false,compact=false,chain=false,context,strictGpu=false}=owner;
   const {interop=false,demand=false,trace=false,longCheck=false,lab=false}=options;
@@ -142,7 +150,7 @@ export function launch(owner,model,threads,options={}) {
   const read=reader(child.stdout,segment);
   async function safe(p,timeout) {
     try{return await limited(p,timeout);}
-    catch(e) {throw Error(device+' expert worker: '+e.message+' '+diag.trim());}
+    catch(e) {throw Error(workerName(owner)+': '+e.message+' '+diag.trim());}
   }
   return {
     pid:child.pid,
