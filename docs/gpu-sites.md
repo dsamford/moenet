@@ -101,7 +101,7 @@ The target is a 1,048,576-position window with a **1,048,560-token prompt and 16
 
 A worker with two segments holds one model context per file. Both contexts use the same GPU in sequence. They exchange residuals in process and roll back to the same retained token position after a draft rejection. Each segment still needs its own state and graph buffers.
 
-The estimates assume nominal 32 GiB cards and include GGUF file sizes and logical cache state. Free VRAM, driver reservations, buffer alignment, scratch, repacking and the Vulkan allocator determine whether the model fits. The planner illustrates one attention score matrix per active attention graph. Each dense 16-head FP32 score buffer at full length would occupy 4 GiB for a 64-row batch. Strict mode limits prefill and native graph allocation to eight rows, reducing a single score buffer to 512 MiB. The sparse indexer's mask still leaves dense score computations in the pinned graph. Verify that the actual driver accepts the required operator shapes and buffer sizes.
+The estimates assume nominal 32 GiB cards and include GGUF file sizes and logical cache state. Free VRAM, driver reservations, buffer alignment, scratch, repacking and the Vulkan allocator determine whether the model fits. The planner illustrates one attention score matrix per active attention graph. Each dense 16-head FP32 score buffer at full length would occupy 4 GiB for a 64-row batch. Strict mode limits prefill and native graph allocation to eight rows, reducing a single score buffer to 512 MiB. With `--rows 16` the buffer doubles, so 16 rows are refused above a context of 524,288. The sparse indexer's mask still leaves dense score computations in the pinned graph. Verify that the actual driver accepts the required operator shapes and buffer sizes.
 
 The [planner](../tools/gpu-plan.mjs) counts one request and one reply per sweep. Raw FP32 prefill at full capacity takes 131,070 sweeps. Each direction carries an estimated 38,656,212,960 bytes, about **72.00 GiB total** across both directions. This excludes the 224-byte application handshake, TLS, retries and generation. Adding a second Linux GPU leaves WAN traffic unchanged. A disconnected session needs fresh prefill. Check data allowances and free VRAM before launching.
 
@@ -212,9 +212,20 @@ See [GPU memory and prompt settings](gpu-quickstart.md#gpu-memory-and-prompt-set
 
 ### Pipelined prompt processing
 
-Windows execution accepts `--pipeline N`, from 1 through 8, also on the registered `run` command. The default is 5. Set `--pipeline 1` to wait for each reply before sending the next batch. With 2 or more, the coordinator sends later prompt batches while earlier ones are on the link or being computed. Each batch keeps the same rows, positions and wire format, and every stage handles batches in order. Any gap, repeat, wrong position or lost peer ends the session, including all batches in flight. Generated tokens and draft verification still run one batch at a time.
+Windows execution accepts `--pipeline N`, from 1 through 16, also on the registered `run` command. The default is 5. Set `--pipeline 1` to wait for each reply before sending the next batch. With 2 or more, the coordinator sends later prompt batches while earlier ones are on the link or being computed. Each batch keeps the same rows, positions and wire format, and every stage handles batches in order. Any gap, repeat, wrong position or lost peer ends the session, including all batches in flight. Generated tokens and draft verification still run one batch at a time.
 
 Rebuild the Windows decoder and worker together if building from source. The patcher accepts the previous pinned source cache. An alpha.3 Linux site using IQ2 serves the frames in order from its TCP stream. A newer Linux site also overlaps receiving, computing and replying. The gain is limited by the slowest stage, so compare depths 1 and 5 on the actual machines.
+
+#### Batch size and depth
+
+`run` and direct `execute` accept `--rows 8`, `--rows 16` or `--rows auto`, and `--pipeline 1` through `--pipeline 16` or `--pipeline auto`. The defaults are 8 rows and depth 5. `auto` takes the most that both sites and the context allow. Generation still uses 1 to 4 rows.
+
+* **Registered pair.** The worker states its limits when it connects. The coordinator uses the smaller of its request and those limits, and prints the result when the trial starts. A peer up to alpha.8 states none and gets 8 rows and at most 8 batches in flight.
+* **Manual site files.** Nothing is negotiated. Pass the same `--rows` on both sites, and the same `--pipeline` above 8. The first message of the session carries both values, and the Linux site refuses a difference.
+* **Rebuild both native programs** for 16 rows. An older worker or decoder is refused before the prompt.
+* **Memory.** Each attention score buffer doubles, and the site check counts this. Compute buffers grow too. Check the free memory of the fullest card first.
+* **Hashes.** Results with 16 rows round differently from results with 8. The report records `prefillRows` and `pipeline`. With 16 rows it compares only tokens with `--reference` and leaves `localParity` as `null`.
+* **Timings.** `--layer-ms Vulkan0=1.38:1.8,Vulkan1=1.38:1.8` adds the time for 16 rows after the colon. Without it, a session with 16 rows ignores the timings and treats the cards as equally fast.
 
 `MOENET_GPU_EXCHANGE` keeps its fields and their definitions at every depth. Without pipelining the intervals follow one another. With `--pipeline 2` or more they overlap between batches, so do not add them up:
 

@@ -17,7 +17,7 @@ node runtime/wan/patch.mjs
 cp $tree/src/CMakeLists.txt targets.orig
 trap 'cp "$root/targets.orig" "$root/$tree/src/CMakeLists.txt"' EXIT
 # The guarded GPU path uses 8-row tiles. Use the same tiles in the CPU decoder.
-sed -i 's/gpu_rows:64;/gpu_rows:8;/' runtime/wan/decode.cpp
+sed -i 's/gpu_rows():64;/gpu_rows():8;/' runtime/wan/decode.cpp
 # With LAB_TOP set, print the two best candidates of every scored row in order.
 sed -i 's/^        return pick;$/        if(std::getenv("LAB_TOP")) {\
             int second=pick?0:1;\
@@ -26,8 +26,6 @@ sed -i 's/^        return pick;$/        if(std::getenv("LAB_TOP")) {\
         }\
         return pick;/' runtime/wan/decode.cpp
 grep -q LAB_TOP runtime/wan/decode.cpp
-# Batch-size experiments only. The JavaScript route still refuses more than 8 rows.
-sed -i 's/^constexpr int gpu_rows=8;/inline const int gpu_rows=std::getenv("LAB_ROWS")?std::atoi(std::getenv("LAB_ROWS")):8;/' runtime/wan/native-backend.hpp
 sed -i -e '/require(_setmode/,/cannot configure binary transport/d' runtime/wan/segment.cpp
 sed -i '/# MOENET_NANO_V1/,$d' $tree/src/CMakeLists.txt
 cat >> $tree/src/CMakeLists.txt <<CMAKE

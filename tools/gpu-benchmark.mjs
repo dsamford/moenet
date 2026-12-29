@@ -31,16 +31,16 @@ export function gpuRates(row) {
 // Reserve only the context already selected for the first request. Nothing
 // may change the context, prompt length, placement or kernels on a live route.
 export function residentSettings(plan,pipeline,warmup,resident) {
-  const {promptTokens,context,outputCap}=plan;
+  const {promptTokens,context,outputCap,prefillRows:rows}=plan;
   const capacity=resident?Math.min(4096,context-promptTokens):outputCap;
   if(outputCap>capacity) throw Error('Output exceeds GPU session capacity');
-  return {tokens:promptTokens,capacity,context,pipeline,warmup};
+  return {tokens:promptTokens,capacity,context,pipeline,warmup,rows};
 }
 
-export function checkReuse(settings,tokens,outputCap,pipeline,warmup) {
+export function checkReuse(settings,tokens,outputCap,pipeline,warmup,rows=settings.rows) {
   if(tokens!==settings.tokens||outputCap>settings.capacity||
-     pipeline!==settings.pipeline||warmup!==settings.warmup)
-    throw Error('Resident session requires the same prompt length, pipeline and warm-up within its output capacity. Release it to change the plan.');
+     pipeline!==settings.pipeline||rows!==settings.rows||warmup!==settings.warmup)
+    throw Error('Resident session requires the same prompt length, pipeline, rows and warm-up within its output capacity. Release it to change the plan.');
 }
 
 // Between requests the free counter excludes this session's own allocations.

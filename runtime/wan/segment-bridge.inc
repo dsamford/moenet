@@ -19,7 +19,7 @@ extern "C" __declspec(dllexport) bool moenet_seed_prefix(llama_context *ctx,int 
     auto *mem=llama_get_memory(ctx);
     const auto *vocab=llama_model_get_vocab(llama_get_model(ctx));
     if(!mem || !vocab || count<=0 || count>=int(llama_n_ctx(ctx)) ||
-       mem->seq_pos_max(0)!=moenet_native::warm_tile-1) return false;
+       mem->seq_pos_max(0)!=int(llama_n_ubatch(ctx))-1) return false;
     llama_synchronize(ctx);
     mem->clear(true);
     if(mem->seq_pos_max(0)!=-1) return false;

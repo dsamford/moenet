@@ -116,7 +116,7 @@ void serve(const std::vector<Span> &spans,bool cpu,bool strict) {
     const int first=spans.front().part.first();
     const int routed_count=spans.back().part.end-spans.front().part.begin;
     const int capacity=int(llama_n_ctx(spans.front().ctx.get()));
-    const int limit=strict?moenet_native::gpu_rows:batch_limit;
+    const int limit=strict?moenet_native::gpu_rows():batch_limit;
     const int prefix=strict?moenet_native::warm_prefix(capacity):0;
     std::vector<float> input(limit*row_width),output(limit*row_width);
     uint64_t bytes=0;
@@ -125,8 +125,10 @@ void serve(const std::vector<Span> &spans,bool cpu,bool strict) {
         require(allocated && allocated<=std::numeric_limits<uint64_t>::max()-bytes,"invalid segment cache size");
         bytes+=allocated;
     }
+    // A build that ignores the row limit reports zero here and is refused.
+    const uint32_t larger=strict && limit!=8?uint32_t(limit)<<8:0;
     const uint32_t ready[]={strict?0x33474452u:0x32594452u,uint32_t(routed_count),uint32_t(capacity),
-                            uint32_t(cpu),uint32_t(bytes),uint32_t(bytes>>32)}; // RDG3 or RDY2
+                            uint32_t(cpu)|larger,uint32_t(bytes),uint32_t(bytes>>32)}; // RDG3 or RDY2
     send_all(ready,sizeof(ready));
     require(!std::fflush(stdout),"ready failed");
 
@@ -143,7 +145,7 @@ void serve(const std::vector<Span> &spans,bool cpu,bool strict) {
                 moenet_native::decode_window(h[0],h[3],capacity,pos,rows),
                 "invalid segment header, sequence, position or batch size");
         require(rows<=limit,"strict GPU tile exceeded");
-        const bool seed=moenet_native::warm_seed(prefix,last,h[1],previous_end,previous_rows,pos,rows);
+        const bool seed=moenet_native::warm_seed(prefix,last,h[1],previous_end,previous_rows,pos,rows,limit);
         const int rollback=previous_end-pos;
         require(pos==0 || seed || (previous_rows>0 && rollback>=0 && rollback<=rollback_limit && rollback<previous_rows),
                 "segment position skips or exceeds retained history");
@@ -236,7 +238,7 @@ int main(int argc,char **argv) {
         auto cp=llama_context_default_params();
         if(cpu && std::getenv("MOENET_TRACE_OPS")) cp.cb_eval=trace_op;
         cp.n_ctx=capacity;
-        cp.n_batch=cp.n_ubatch=strict?moenet_native::gpu_rows:batch_limit;
+        cp.n_batch=cp.n_ubatch=strict?moenet_native::gpu_rows():batch_limit;
         cp.n_threads=cp.n_threads_batch=threads;
         cp.n_rs_seq=rollback_limit;
         cp.offload_kqv=cp.op_offload=!cpu;

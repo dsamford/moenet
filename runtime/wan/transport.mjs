@@ -2,7 +2,7 @@ import childProcess from 'node:child_process';
 import {createInterface} from 'node:readline';
 import {homedir,tmpdir} from 'node:os';
 import {join} from 'node:path';
-import {contextSize} from './context.mjs';
+import {batchRows,contextSize,defaultRows} from './context.mjs';
 import {segmentReady} from './native-profile.mjs';
 import {randomBytes, timingSafeEqual} from 'node:crypto';
 import {createServer} from 'node:net';
@@ -115,7 +115,7 @@ export function launch(owner,model,threads,options={}) {
 }
 
 function openWorker(owner,model,threads,options) {
-  const {index,device,blocks,segment=false,compact=false,chain=false,context,strictGpu=false}=owner;
+  const {index,device,blocks,segment=false,compact=false,chain=false,context,strictGpu=false,rows}=owner;
   const {interop=false,demand=false,trace=false,longCheck=false,lab=false}=options;
   const args=workerArguments(owner,model,threads,options);
   const env=nativeEnvironment(strictGpu?device:undefined);
@@ -134,6 +134,7 @@ function openWorker(owner,model,threads,options) {
   if(compact) env.MOENET_COMPACT='1';
   if(chain) env.MOENET_CHAIN='1';
   env.MOENET_CONTEXT=String(contextSize(context));
+  if(strictGpu&&batchRows(rows,context)!==defaultRows) env.MOENET_GPU_ROWS=String(rows);
   if(lab&&(!segment||interop||process.platform!=='linux')) throw Error('Pipeline lab requires a native Linux segment');
   let exe=segment?segmentBinary:binary;
   if(segment&&process.platform==='linux') {
@@ -171,7 +172,7 @@ function openWorker(owner,model,threads,options) {
         if(segment) {
           if(b.toString('latin1',0,4)!==(strictGpu?'RDG3':'RDY2')) throw Error('Rebuild the native segment worker');
           const extra=await limited(read(16),10000);
-          metadata=segmentReady(Buffer.concat([b,extra]),{blocks,context,device,strictGpu});
+          metadata=segmentReady(Buffer.concat([b,extra]),{blocks,context,device,strictGpu,rows});
           return;
         }
         if(b.toString('hex',0,4)!=='52445931'||b.readUInt32LE(4)!==blocks.length)

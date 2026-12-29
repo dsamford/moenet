@@ -92,7 +92,7 @@ def windows(files):
         offset = int.from_bytes(data[60:64], "little")
         if not data.startswith(b"MZ") or data[offset:offset + 6] != b"PE\0\0\x64\x86":
             raise SystemExit(f"Expected x64 PE file: {name}")
-        if name == "moenet-decode.exe" and not all(s in data for s in (b"MOENET_WARMUP", b"MOENET_PIPELINE", b"warmup")):
+        if name == "moenet-decode.exe" and not all(s in data for s in (b"MOENET_WARMUP", b"MOENET_PIPELINE", b"warmup", b"MOENET_GPU_ROWS")):
             raise SystemExit("Rebuild the Windows decoder with pipeline and warm-up support")
         if name == "llama.dll" and not all(s in data for s in (b"moenet_submit", b"moenet_collect", b"moenet_phase")):
             raise SystemExit("Rebuild the Windows library with the pipeline bridge")

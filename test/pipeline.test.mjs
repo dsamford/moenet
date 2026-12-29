@@ -111,12 +111,14 @@ test('native coordinator confirms depth and warm-up before accepting a trial',()
   assert.throws(()=>checkPrefill({},1,true),/warm-up/);
   assert.throws(()=>checkPrefill({pipeline:5,warmup:false},5,true),/warm-up/);
   assert.throws(()=>checkPrefill({pipeline:1,warmup:true},5,true),/pipelined/);
+  checkPrefill({batchRows:16},1,false,16);
+  for(const stale of [{},{batchRows:8}]) assert.throws(()=>checkPrefill(stale,1,false,16),/16 prompt rows/);
 });
 
-test('pipeline depth is an integer from 1 through 8',()=>{
+test('pipeline depth is an integer from 1 through 16',()=>{
   assert.equal(pipelineDepth(),1);
-  assert.equal(pipelineDepth(maxPipeline),8);
-  for(const bad of [0,9,1.5,'2',NaN,null]) assert.throws(()=>pipelineDepth(bad),/depth/);
+  assert.equal(pipelineDepth(maxPipeline),16);
+  for(const bad of [0,17,1.5,'2',NaN,null]) assert.throws(()=>pipelineDepth(bad),/depth/);
 });
 
 test('a lane keeps order and the first failure stops everything behind it',async()=>{
@@ -431,16 +433,15 @@ test('the decoder pipe fails closed beyond its depth, on a sequence gap and on a
   }
 });
 
-test('the pipeline option is limited to Windows execution and its valid range',async t=>{
+test('warm-up is limited to Windows execution and both sites check the pipeline range',async t=>{
   const {dir}=await deployment(t);
   const file=join(dir,'site.json');
   for(const site of ['linux','windows']) {
     const config=JSON.parse(await readFile(new URL('../examples/gpu-'+site+'.json',import.meta.url),'utf8'));
     await writeFile(file,JSON.stringify(config));
     const base={config:file,tokens:'16384',execute:true,...(site==='windows'?{out:join(dir,'x.json')}:{})};
-    if(site==='linux') for(const extra of [{pipeline:'2'},{'warm-up':true}])
-      await assert.rejects(runSite({...base,...extra}),/Only Windows/);
-    else for(const bad of ['0','9','two']) await assert.rejects(runSite({...base,pipeline:bad}),/depth/);
+    if(site==='linux') await assert.rejects(runSite({...base,'warm-up':true}),/Only Windows/);
+    for(const bad of ['0','17','two']) await assert.rejects(runSite({...base,pipeline:bad}),/depth/);
   }
 });
 

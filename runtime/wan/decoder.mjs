@@ -1,5 +1,5 @@
 import {spawn} from 'node:child_process';
-import {contextSize,requestDeadline} from './context.mjs';
+import {batchRows,contextSize,defaultRows,requestDeadline} from './context.mjs';
 import {cpuProfile} from './native-profile.mjs';
 import {createInterface} from 'node:readline';
 import {join} from 'node:path';
@@ -145,14 +145,16 @@ export function validateRecovery(ref,row) {
     throw Error('Forced recovery did not reproduce local greedy decisions');
 }
 
-export function checkPrefill(ready,pipeline,warmup) {
+export function checkPrefill(ready,pipeline,warmup,rows=defaultRows) {
+  if(rows!==defaultRows&&ready.batchRows!==rows) throw Error('Rebuild the native decoder for '+rows+' prompt rows per batch');
   if((ready.pipeline??1)!==pipeline) throw Error('Rebuild the native decoder for pipelined prefill');
   if((ready.warmup??false)!==warmup) throw Error('Native decoder did not confirm the requested warm-up setting');
 }
 
-export async function openDecoder(file,threads,cluster,head,inputs=prompts,context=4096,{demand=false,longCheck=false,prefixCheck,strictDevice,pipeline=1,warmup=false,warmPrefix=0}={}) {
+export async function openDecoder(file,threads,cluster,head,inputs=prompts,context=4096,{demand=false,longCheck=false,prefixCheck,strictDevice,pipeline=1,warmup=false,warmPrefix=0,rows=defaultRows}={}) {
   contextSize(context);
   const strict=strictDevice!==undefined;
+  if(batchRows(rows,context)!==defaultRows&&!strict) throw Error('Only the strict GPU decoder accepts 16 prompt rows');
   if(warmup&&(!head||!cluster)) throw Error('Warm-up needs MTP and a segment route');
   if(pipelineDepth(pipeline)>1&&(!head||!cluster?.bridge.chain||cluster.depth!==pipeline))
     throw Error('Pipelining needs MTP and a chain route of the same depth');
@@ -197,6 +199,7 @@ export async function openDecoder(file,threads,cluster,head,inputs=prompts,conte
     env.MOENET_WARM_PREFIX=String(warmPrefix);
   }
   if(pipeline>1) env.MOENET_PIPELINE=String(pipeline);
+  if(rows!==defaultRows) env.MOENET_GPU_ROWS=String(rows);
   const child=spawn(exe,[file,String(threads),...(head?[head]:[])],{env,stdio:'pipe',windowsHide:true});
   let diag='',busy=false;
   const closed=new Promise(res=>child.once('close',res));
@@ -236,7 +239,7 @@ export async function openDecoder(file,threads,cluster,head,inputs=prompts,conte
   try {
     const ready=await read();
     if(ready.context!==context) throw Error('Rebuild the decoder for the requested context');
-    checkPrefill(ready,pipeline,warmup);
+    checkPrefill(ready,pipeline,warmup,rows);
     if(warmPrefix&&(ready.warmupPrefix!==warmPrefix||ready.warmupBatches!==7))
       throw Error('Native decoder did not confirm the long warm-up prefix');
     if(strictDevice&&(ready.gpuGuard!==1||ready.cpuProfile!=='automatic'||ready.reference!==false))

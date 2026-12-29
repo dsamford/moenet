@@ -9,7 +9,8 @@ import {gpuHello,verifyGpuHello,helloBytes,validateGroups} from './chain-protoco
 import {listenChain,dialChain} from './chain-tls.mjs';
 import {digest,validateLayout} from './layout.mjs';
 import {header,finishLedger} from './network.mjs';
-import {lanes,maxPipeline,pipelineDepth} from './lanes.mjs';
+import {lanes,legacyPipeline,pipelineDepth} from './lanes.mjs';
+import {defaultRows} from './context.mjs';
 import {limit,send} from './peer.mjs';
 import {gpuModel} from './gpu-model.mjs';
 import {launch,reader,validateReply} from './transport.mjs';
@@ -99,7 +100,7 @@ async function localWorkers(manifest,site,dir,windows,open) {
 
 function inspect(raw,sequence,owner) {
   const info=header(raw,sequence,owner.blocks[0]);
-  if(!info.segment||info.block!==owner.blocks[0]||info.rows>8||
+  if(!info.segment||info.block!==owner.blocks[0]||info.rows>(owner.rows??defaultRows)||
      info.position+info.rows>owner.context||(sequence===1&&info.position!==0))
     throw Error('Unexpected GPU segment, position or batch');
   return info;
@@ -144,7 +145,8 @@ export async function startGpuListener(manifest,site,dir,open=launch,channel) {
       await limit(send(socket,hello),timeout);
       // Receive, compute and reply overlap, each strictly in frame order. The
       // coordinator chooses how many frames are in flight. Reading stops at
-      // maxPipeline, which leaves any excess to TCP flow control.
+      // the agreed depth, which leaves any excess to TCP flow control.
+      const depth=owners[0].depth??legacyPipeline;
       const flow=lanes(),compute=pool.pipeline(flow),reply=flow.lane();
       const pending=[];
       const next=job=>limit(flow.guard(job),timeout);
@@ -174,7 +176,7 @@ export async function startGpuListener(manifest,site,dir,open=launch,channel) {
           response.writeUInt32LE(owners[0].blocks[0],8);
           await limit(send(socket,response),timeout);
         }));
-        if(pending.length===maxPipeline) await next(pending.shift());
+        if(pending.length===depth) await next(pending.shift());
       }
     } finally {await close();}
   }

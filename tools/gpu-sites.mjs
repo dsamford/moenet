@@ -10,10 +10,10 @@ import {gpuBin} from '../runtime/wan/gpu-bin.mjs';
 import {checkLayout} from '../runtime/wan/gpu-transfer.mjs';
 export {checkLayout};
 import {pathToFileURL} from 'node:url';
-import {gpuPlan,localVramLimits,siteConfig} from './gpu-plan.mjs';
+import {gpuPlan,gpuRows,localVramLimits,siteConfig} from './gpu-plan.mjs';
 import {gpuRates} from './gpu-benchmark.mjs';
 import {scoreHandover} from './gpu-quality.mjs';
-import {stageCap,stageFixture,validatePrefixes,controlIdentity,validateControl,firstPrefixDifference} from './native-long.mjs';
+import {stageCap,stageContext,stageFixture,validatePrefixes,controlIdentity,validateControl,firstPrefixDifference} from './native-long.mjs';
 import {parity} from './native-parity.mjs';
 import {validateGroups} from '../runtime/wan/chain-protocol.mjs';
 import {startGpuListener,connectGpuSite} from '../runtime/wan/gpu-site.mjs';
@@ -23,6 +23,7 @@ import {digest} from '../runtime/wan/layout.mjs';
 import {gpuModel} from '../runtime/wan/gpu-model.mjs';
 import {profiles} from '../runtime/wan/network.mjs';
 import {gpuPipeline} from '../runtime/wan/lanes.mjs';
+import {defaultRows} from '../runtime/wan/context.mjs';
 
 const json=async path=>JSON.parse(await readFile(path,'utf8'));
 const sha=text=>createHash('sha256').update(text).digest('hex');
@@ -76,10 +77,10 @@ export function checkInventory(inventory,config,plan) {
 
 // Validate routing without loading weights, reading credentials, resolving
 // DNS, probing hardware or opening listeners.
-export function describeSite(config,tokens,outputCap=stageCap) {
-  const {owners,context}=siteConfig(config,tokens,outputCap);
+export function describeSite(config,tokens,outputCap=stageCap,limits={}) {
+  const {owners,context}=siteConfig(config,tokens,outputCap,limits);
   validateGroups(owners,config.profile);
-  const plan=gpuPlan(tokens,config.linuxDevices.length,config.profile,config.layerCounts,outputCap);
+  const plan=gpuPlan(tokens,config.linuxDevices.length,config.profile,config.layerCounts,outputCap,limits.rows);
   const roles=owners.map(({index,device,segments,blocks})=>{
     const site=index===0?'windows':'linux';
     const budget=plan.sites[site].gpus.find(g=>g.index===index);
@@ -123,8 +124,8 @@ export async function placementDevices(config) {
   return probeInventory(config);
 }
 
-export async function preflight(config,tokens,checkingOnly,cache,outputCap=stageCap) {
-  const site=siteConfig(config,tokens,outputCap),plan=gpuPlan(tokens,config.linuxDevices.length,config.profile,config.layerCounts,outputCap);
+export async function preflight(config,tokens,checkingOnly,cache,outputCap=stageCap,limits={}) {
+  const site=siteConfig(config,tokens,outputCap,limits),plan=gpuPlan(tokens,config.linuxDevices.length,config.profile,config.layerCounts,outputCap,limits.rows);
   validateGroups(site.owners,config.profile);
   const windows=config.site==='windows';
   if(process.platform!==(windows?'win32':'linux')||process.arch!=='x64')
@@ -203,8 +204,13 @@ export function evidence(row,fixture,plan,owners,reference) {
     assert.deepEqual(blocks,owners[i].blocks);
     return {site:i===0?'windows':'linux',index:i,segments:owners[i].segments,blocks,device,calls};
   });
-  const comparison=reference?{...parity(reference,row),firstPrefixDifference:
-    firstPrefixDifference(reference,row,promptTokens)}:null;
+  // References use the arithmetic of 8-row batches. Another batch size rounds
+  // differently, so compare its tokens only and claim no parity either way.
+  const comparable=plan.prefillRows===defaultRows;
+  const comparison=!reference?null:comparable?{...parity(reference,row),
+    firstPrefixDifference:firstPrefixDifference(reference,row,promptTokens)}:
+    {equal:null,hashesComparable:false,firstTokenDifference:parity(reference,row).firstTokenDifference,
+      firstPrefixTokenDifference:reference.prefixes.find(([,token],i)=>token!==prefixes[i][1])?.[0]??null};
   return {kind:'moenet-strict-gpu-v2',context:plan.context,strictGpu:true,modelSha256:plan.modelSha256,
     headSha256:mtp.sha256,promptSha256:sha(fixture.inputs.check),promptTokens,
     prefillRows:plan.prefillRows,coverage,prefixes,tokens,logitHashes,text,stop,
@@ -212,7 +218,7 @@ export function evidence(row,fixture,plan,owners,reference) {
     steps:steps.map(({proposals,accepted,committed,trimmed,ms,targetMs,draftMs,commitMs},i)=>({
       position:groupPositions[i+plan.prefillBatches],proposals,accepted,committed,trimmed,
       ms,targetMs,draftMs,commitMs})),
-    localParity:comparison?comparison.equal&&comparison.firstPrefixDifference===null:null,comparison};
+    localParity:comparison&&comparable?comparison.equal&&comparison.firstPrefixDifference===null:null,comparison};
 }
 
 export function warmupEnabled(values) {
@@ -230,22 +236,24 @@ export async function runSite(values,channel) {
   if(execute&&Boolean(config.network?.server)!==Boolean(channel)) throw Error('Registered trials execute through the server run command');
   const tokens=Number(values.tokens);
   const windows=config.site==='windows';
-  const pipeline=gpuPipeline(values.pipeline);
+  const pipeline=gpuPipeline(channel?.pipeline??values.pipeline);
   const outputCap=Number(values['output-tokens']??channel?.capacity??stageCap);
   const capacity=channel?.capacity??outputCap;
-  if((values.pipeline!==undefined||values['warm-up']||(values['no-warm-up']&&outputCap<=stageCap))&&(!execute||!windows))
-    throw Error('Only Windows execution accepts --pipeline or --warm-up');
+  if((values['warm-up']||(values['no-warm-up']&&outputCap<=stageCap))&&(!execute||!windows))
+    throw Error('Only Windows execution accepts --warm-up');
+  const rows=channel?.rows??gpuRows(values.rows,stageContext(tokens,capacity));
+  const limits={rows,depth:pipeline};
   const warmup=warmupEnabled(values);
   if(((!execute||!windows)&&(out||reference))||(execute&&windows&&!out))
     throw Error('Only Windows execution requires --out and accepts --reference');
   if(describe) {
-    console.log(JSON.stringify(describeSite(config,tokens,outputCap),null,2));
+    console.log(JSON.stringify(describeSite(config,tokens,outputCap,limits),null,2));
     return;
   }
   if(out&&await lstat(out).catch(e=>{if(e.code!=='ENOENT') throw e;})) throw Error('Choose a new report filename');
   const fixture=await stageFixture(tokens,outputCap);
   const ref=reference?referenceFor(await json(reference),fixture,config.profile):null;
-  const {plan,site,gpu,manifest}=await preflight(config,tokens,check,channel?.cache,capacity);
+  const {plan,site,gpu,manifest}=await preflight(config,tokens,check,channel?.cache,capacity,limits);
   const warmPrefix=channel?.warmPrefix??(warmup&&outputCap>stageCap&&tokens>2048?Math.min(tokens,site.context-16):0);
   if(warmPrefix) for(const owner of site.owners) owner.warmPrefix=warmPrefix;
   if(channel?.cache) site.afterLaunch=()=>channel.cache.recheck();
@@ -281,7 +289,7 @@ export async function runSite(values,channel) {
     const connected=performance.now();
     const inputs={check:fixture.inputs.check};
     decoder=await openDecoder(join(config.dir,manifest.spine),2,hub,config.head,inputs,site.context,
-      {demand:true,longCheck:true,prefixCheck:tokens,strictDevice:config.windowsDevice,pipeline,warmup,warmPrefix});
+      {demand:true,longCheck:true,prefixCheck:tokens,strictDevice:config.windowsDevice,pipeline,warmup,warmPrefix,rows});
     const ready=performance.now();
     if(decoder.warmupBatches!==undefined&&decoder.warmupBatches!==hub.startupCalls)
       throw Error('Incomplete native GPU warm-up');
@@ -289,7 +297,7 @@ export async function runSite(values,channel) {
     while(task) {
       const reused=number>0;
       const stage=task.fixture;
-      const effective=gpuPlan(tokens,config.linuxDevices.length,config.profile,config.layerCounts,stage.cap);
+      const effective=gpuPlan(tokens,config.linuxDevices.length,config.profile,config.layerCounts,stage.cap,rows);
       if(effective.context!==plan.context||stage.cap>capacity) throw Error('Incompatible resident context');
       inputs.check=stage.inputs.check;
       const row=await decoder.run('check',stage.cap,mtp.width,profiles.loopback);
@@ -306,7 +314,7 @@ export async function runSite(values,channel) {
         quality:stage.cap>stageCap?scoreHandover(stage,row):null};
       await writeFile(task.out,JSON.stringify(report)+'\n',{flag:'wx'});
       console.log({timings,residency:report.residency,rates:report.rates,placement:report.placement?.layerCounts,
-        pipeline:report.pipeline,warmup:report.warmup,promptTokens:tokens,generated:report.tokens.length,
+        prefillRows:report.prefillRows,pipeline:report.pipeline,warmup:report.warmup,promptTokens:tokens,generated:report.tokens.length,
         stop:row.stop,checkpoints:report.prefixes.length,localParity:report.localParity,
         comparison:report.comparison,recovery:report.quality?.recovery,coverage:report.quality?.coverage?.mentioned});
       if(report.localParity===false&&!channel) process.exitCode=2;
@@ -336,6 +344,6 @@ export async function runSite(values,channel) {
 
 if(process.argv[1]&&pathToFileURL(process.argv[1]).href===import.meta.url) {
   const {values}=parseArgs({options:{config:{type:'string'},tokens:{type:'string'},'output-tokens':{type:'string'},out:{type:'string'},
-    reference:{type:'string'},describe:{type:'boolean'},check:{type:'boolean'},execute:{type:'boolean'},pipeline:{type:'string'},'warm-up':{type:'boolean'},'no-warm-up':{type:'boolean'}}});
+    reference:{type:'string'},describe:{type:'boolean'},check:{type:'boolean'},execute:{type:'boolean'},pipeline:{type:'string'},rows:{type:'string'},'warm-up':{type:'boolean'},'no-warm-up':{type:'boolean'}}});
   await runSite(values);
 }

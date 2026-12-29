@@ -23,7 +23,10 @@ test('warm-up is on by default, with explicit cold-start and loaded cost control
   assert.throws(()=>warmupEnabled({'warm-up':true,'no-warm-up':true}));
   const devices=['Vulkan0','Vulkan1'];
   assert.deepEqual(layerCosts('Vulkan1=2,Vulkan0=1.5',devices),{Vulkan0:1.5,Vulkan1:2});
-  for(const bad of ['Vulkan0=1','Vulkan2=1,Vulkan0=1','Vulkan1=0,Vulkan0=1','Vulkan1=1,Vulkan1=2'])
+  assert.deepEqual(layerCosts('Vulkan1=2:3,Vulkan0=1.5:2',devices),{Vulkan0:1.5,Vulkan1:2});
+  assert.deepEqual(layerCosts('Vulkan1=2:3,Vulkan0=1.5:2',devices,16),{Vulkan0:2,Vulkan1:3});
+  assert.deepEqual(layerCosts('Vulkan1=2:3,Vulkan0=1.5',devices,16),{});
+  for(const bad of ['Vulkan1=1:0,Vulkan0=1','Vulkan1=1:,Vulkan0=1','Vulkan0=1','Vulkan2=1,Vulkan0=1','Vulkan1=0,Vulkan0=1','Vulkan1=1,Vulkan1=2'])
     assert.throws(()=>layerCosts(bad,devices));
 });
 
@@ -301,7 +304,8 @@ test('an approved registration transfers just the two shards then hands the same
     assert.ok(Date.now()<until,'worker did not become ready');
     await pause(30);
   }
-  await assert.rejects(control(state,{...task,pipeline:'9'}),/depth/);
+  await assert.rejects(control(state,{...task,pipeline:'17'}),/depth/);
+  await assert.rejects(control(state,{...task,rows:'12'}),/8 or 16/);
   await control(state,task);
   await limit(Promise.all([trial,end.promise]),deadline);
 });

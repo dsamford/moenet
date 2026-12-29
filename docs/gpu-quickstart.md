@@ -89,7 +89,7 @@ Check `inventory` for `memorySource`. When the PCI bus ID matches, the runtime t
 
 The site compares estimated weights, context state and score scratch against the smaller of the limit and free VRAM. It checks again before starting workers. A shortfall stops the trial. Additional scratch, other programs and driver paging can affect actual usage. The driver retains control of actual allocation and residency. Inspect the reported slack and allow headroom.
 
-Windows `run` and direct `execute` default to **five in-flight prefill batches** of up to eight rows. Use `--pipeline 1` for a serial comparison or `--pipeline N` for depths 1 through 8. Generation and verification remain sequential. Both commands warm up automatically before the prompt. Use `--no-warm-up` for a cold start. Explicit `--warm-up` still works. Compare hashes only for the same model, assignment, driver, kernels and batch shape. The report records confirmed pipeline depth and warm-up.
+Windows `run` and direct `execute` default to **five in-flight prefill batches** of up to eight rows. Use `--pipeline 1` for a serial comparison or `--pipeline N` for depths 1 through 16. `--rows 16` sends 16 rows per batch. Both also accept `auto`. See [batch size and depth](gpu-sites.md#batch-size-and-depth). Generation and verification remain sequential. Both commands warm up automatically before the prompt. Use `--no-warm-up` for a cold start. Explicit `--warm-up` still works. Compare hashes only for the same model, assignment, driver, kernels and batch shape. The report records confirmed pipeline depth and warm-up.
 
 ## Native MXFP4 experts
 

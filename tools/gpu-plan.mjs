@@ -3,13 +3,15 @@ import {isIP} from 'node:net';
 import {join} from 'node:path';
 import {pathToFileURL} from 'node:url';
 import {fitsGpuFileLimit,gpuLayout,gpuModel,windowsRange} from '../runtime/wan/gpu-model.mjs';
+import {batchRows,defaultRows,largestRows,maxRows} from '../runtime/wan/context.mjs';
+import {legacyPipeline} from '../runtime/wan/lanes.mjs';
 import {helloBytes} from '../runtime/wan/chain-protocol.mjs';
 import {mtp} from '../runtime/wan/decoder.mjs';
 import {maxContext,routed,segmentRowBytes} from '../runtime/wan/network.mjs';
 import {stageCap,stageContext} from './native-long.mjs';
 
 const full=maxContext-stageCap;
-const prefillRows=8,checkpointRows=64,timeoutMs=600000;
+const checkpointRows=64,timeoutMs=600000;
 
 // Aligned tensor spans from the pinned V4 GGUF directories. A routed block
 // owns all following dense blocks up to the next route, or the tail at 38.
@@ -35,7 +37,7 @@ function layerWeights(model) {
   return sizes;
 }
 
-function gpuBudget(index,{segments,blocks},context,model,weights) {
+function gpuBudget(index,{segments,blocks},context,model,weights,prefillRows) {
   const windows=index===0;
   const first=routed.indexOf(blocks[0]),end=first+blocks.length;
   const weightFileBytes=weights.slice(first,end).reduce((a,b)=>a+b,0)+(windows?model.files[0][0]+mtp.bytes:0);
@@ -84,11 +86,11 @@ function wanTraffic(rows,sweeps) {
   return {rows,sweeps,windowsToLinuxBytes:frameBytes,linuxToWindowsBytes:frameBytes,totalBytes:2*frameBytes};
 }
 
-export function gpuPlan(tokens=full,linuxCount=1,profile='iq2',counts,outputCap=stageCap) {
+export function gpuPlan(tokens=full,linuxCount=1,profile='iq2',counts,outputCap=stageCap,rows=defaultRows) {
   const model=gpuModel(profile);
-  const context=stageContext(tokens,outputCap);
+  const context=stageContext(tokens,outputCap),prefillRows=batchRows(rows,context);
   const weights=layerWeights(model);
-  const gpus=gpuLayout(linuxCount,profile,counts).map((part,i)=>gpuBudget(i,part,context,model,weights));
+  const gpus=gpuLayout(linuxCount,profile,counts).map((part,i)=>gpuBudget(i,part,context,model,weights,prefillRows));
   const prefillBatches=Math.ceil(tokens/prefillRows);
   // Prefill generates token one. Each subsequent sweep commits one to four.
   const remaining=outputCap-1;
@@ -110,7 +112,7 @@ export function gpuPlan(tokens=full,linuxCount=1,profile='iq2',counts,outputCap=
     caveats:[
       'Planning estimates only. Full-window allocation, GPU operation coverage and parity require live validation.',
       'Check free memory separately on each GPU. Scratch, driver reservations, repacking and alignment require extra space.',
-      'Score illustration assumes one dense FP32 matrix per attention graph, 16 heads and an eight-row batch.',
+      'Score illustration assumes one dense FP32 matrix per attention graph, 16 heads and one full prompt batch.',
       'WAN counts are raw application bytes. Session hello is separate. TLS, packet overhead and retries are excluded.',
       'GPU-only model compute still uses host orchestration, staging and mutual TLS. Both sites see plaintext activations.'
     ]
@@ -158,7 +160,7 @@ export function gpuStageCosts(cards,counts,shared) {
 
 // A single WAN request and response carries the same residual for every
 // cut. Search the overlap of the two caches only after both peers opt in.
-export function chooseGpuLayout({tokens=full,profile='iq2',devices,outputCap=stageCap,flexible=false,fullCache=false}) {
+export function chooseGpuLayout({tokens=full,profile='iq2',devices,outputCap=stageCap,rows=defaultRows,flexible=false,fullCache=false}) {
   if(!Array.isArray(devices)||![2,3].includes(devices.length))
     throw Error('Expected one Windows GPU followed by one or two Linux GPUs');
   const linuxCount=devices.length-1;
@@ -180,7 +182,7 @@ export function chooseGpuLayout({tokens=full,profile='iq2',devices,outputCap=sta
   const allTimed=timed&&cards[0].layerMs!==undefined;
   let best,shortfall=Infinity,shortage;
   for(const layerCounts of candidateSplits(linuxCount,first,last)) {
-    const {sites}=gpuPlan(tokens,linuxCount,profile,layerCounts,outputCap);
+    const {sites}=gpuPlan(tokens,linuxCount,profile,layerCounts,outputCap,rows);
     const budgets=[...sites.windows.gpus,...sites.linux.gpus];
     const placement=cards.map((card,i)=>{
       const {estimatedVramBytes}=budgets[i];
@@ -263,7 +265,13 @@ function checkNetwork(network) {
   }
 }
 
-export function siteConfig(config,tokens=full,outputCap=stageCap) {
+// Prompt rows per batch for --rows. The peer's limit wins over a larger request.
+export function gpuRows(value=defaultRows,context,most=maxRows) {
+  const fits=Math.min(most,largestRows(context));
+  return value==='auto'?fits:Math.min(batchRows(Number(value),context),fits);
+}
+
+export function siteConfig(config,tokens=full,outputCap=stageCap,{rows=defaultRows,depth=legacyPipeline}={}) {
   const context=stageContext(tokens,outputCap);
   if(!config||!['windows','linux'].includes(config.site)) throw Error('Expected a windows or linux site');
   const {site,tls,windowsDevice,linuxDevices,network}=config;
@@ -289,6 +297,8 @@ export function siteConfig(config,tokens=full,outputCap=stageCap) {
     index,segments,blocks,device:devices[index],
     ...(config.layerCounts!==undefined?{layerCounts:[...config.layerCounts]}:{}),
     ...(outputCap!==stageCap&&{outputCap}),
+    // Omit the defaults, which keeps the hello identical to alpha.8.
+    ...(batchRows(rows,context)!==defaultRows&&{rows}),...(depth>legacyPipeline&&{depth}),
     strictGpu:true,chain:true,compact:true,segment:true,context,promptTokens:tokens
   }));
 

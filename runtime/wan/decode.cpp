@@ -163,7 +163,7 @@ struct Engine {
         head->commit(ctx,xs,0,tile);
         if(prefix) {
             const int at=prefix-tile;
-            require(tile==moenet_native::warm_tile && (!split || split->pending.empty()),"bad warm-up tile");
+            require(!split || split->pending.empty(),"bad warm-up order");
             require(moenet_seed_prefix(ctx,at) && moenet_seed_prefix(head->ctx.get(),at) &&
                     (!split || moenet_seed_prefix(split->ctx.get(),at)),"coordinator warm prefix failed");
             std::fill(head->carry.begin(),head->carry.end(),0.f);
@@ -247,7 +247,7 @@ struct Engine {
                 (!head || llama_memory_seq_pos_max(llama_get_memory(head->ctx.get()),0)==-1),
                 "request did not start with empty memory");
         const auto start=Clock::now();
-        const int tile=std::getenv("MOENET_STRICT_GPU")?moenet_native::gpu_rows:64;
+        const int tile=std::getenv("MOENET_STRICT_GPU")?moenet_native::gpu_rows():64;
         // The first batches enter the chain ahead of their predecessors' replies.
         // The tail, prediction head and checkpoints still run strictly in order.
         int submitted=0;
@@ -455,7 +455,7 @@ int main(int argc,char **argv) {
         require(llama_model_n_layer(model.get())==40 && llama_model_n_embd(model.get())==3072,"expected Nano");
         auto cp=llama_context_default_params();
         cp.n_ctx=context;
-        cp.n_batch=cp.n_ubatch=strict?moenet_native::gpu_rows:64;
+        cp.n_batch=cp.n_ubatch=strict?moenet_native::gpu_rows():64;
         cp.n_threads=cp.n_threads_batch=threads;
         cp.offload_kqv=cp.op_offload=strict!=nullptr;
         if(argc==4) {
@@ -466,8 +466,8 @@ int main(int argc,char **argv) {
         }
         int depth=1;
         if(const char *value=std::getenv("MOENET_PIPELINE")) {
-            require(value[0]>='1' && value[0]<='8' && !value[1],"MOENET_PIPELINE must be 1 to 8");
-            depth=value[0]-'0';
+            depth=std::atoi(value);
+            require(depth>=1 && depth<=16 && std::to_string(depth)==value,"MOENET_PIPELINE must be 1 to 16");
         }
         require(depth==1 || (argc==4 && std::getenv("MOENET_SEGMENTS") && std::getenv("MOENET_CHAIN")),
                 "pipelining requires the MTP chain");
@@ -504,6 +504,7 @@ int main(int argc,char **argv) {
                  <<",\"rollbackWindow\":"<<llama_n_rs_seq(ctx.get())
                  <<",\"gpuGuard\":"<<(strict?1:0)
                  <<",\"pipeline\":"<<depth
+                 <<",\"batchRows\":"<<llama_n_batch(ctx.get())
                  <<",\"warmup\":"<<(warmup?"true":"false")
                  <<",\"warmupMs\":"<<warm_ms
                  <<",\"warmupPrefix\":"<<warm_prefix

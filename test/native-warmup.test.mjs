@@ -57,7 +57,7 @@ void llama_set_embeddings_nextn(Context*,bool,bool) {}
 Context *llama_get_memory(Context *c) {return c;}
 void llama_memory_clear(Context *c,bool all) {assert(all); c->end=0;}
 bool moenet_seed_prefix(Context *c,int at) {
-    assert(c->end==8 && at>8);
+    assert((c->end==8 || c->end==16) && at>c->end);
     c->end=at; ++c->seeds;
     return true;
 }
@@ -104,18 +104,18 @@ struct Engine {
     }
     ${warm}
 };
-void check(int prefix,bool pipelined) {
+void check(int prefix,bool pipelined,int tile) {
     Head head;
     Context target;
     Split split;
     Engine e{&target,&head,pipelined?&split:nullptr};
-    e.warm(8,prefix);
-    int n=prefix?prefix:8;
-    std::vector<int> pos={0,n,n+1,n+5,n+8,n+10},rows={8,4,4,3,2,1},commits={8,1,4,3,2,1};
+    e.warm(tile,prefix);
+    int n=prefix?prefix:tile;
+    std::vector<int> pos={0,n,n+1,n+5,n+8,n+10},rows={tile,4,4,3,2,1},commits={tile,1,4,3,2,1};
     if(prefix) {
-        pos.insert(pos.begin()+1,n-8);
-        rows.insert(rows.begin()+1,8);
-        commits.insert(commits.begin()+1,8);
+        pos.insert(pos.begin()+1,n-tile);
+        rows.insert(rows.begin()+1,tile);
+        commits.insert(commits.begin()+1,tile);
     }
     assert(e.positions==pos && e.widths==rows && head.commits==commits);
     assert(head.drafts==std::vector<int>({3,3,2,1,0}));
@@ -123,22 +123,23 @@ void check(int prefix,bool pipelined) {
     assert(head.ctx->seeds==int(prefix!=0) && target.seeds==int(prefix!=0) &&
            split.ctx->seeds==int(prefix!=0 && pipelined));
     for(unsigned i=0;i<pos.size();++i) {
-        const bool seed=warm_seed(prefix,i,i+1,i?pos[i-1]+rows[i-1]:0,i?rows[i-1]:0,pos[i],rows[i]);
+        const bool seed=warm_seed(prefix,i,i+1,i?pos[i-1]+rows[i-1]:0,i?rows[i-1]:0,pos[i],rows[i],tile);
         assert(seed==(prefix!=0 && i==1));
         assert(valid_window(pos[i],rows[i],max_context));
     }
 }
 int main() {
-    for(int n:{0,2049,16384,1000000,max_context-warm_reserve}) {
-        check(n,false);
-        check(n,true);
+    for(int tile:{8,16}) for(int n:{0,2049,16384,1000000,max_context-warm_reserve}) {
+        check(n,false,tile);
+        check(n,true,tile);
     }
-    assert(!warm_seed(16384,8,9,8,8,16376,8));
-    assert(!warm_seed(16384,1,2,8,8,16377,8));
-    assert(!warm_seed(16384,1,2,8,8,16376,7));
-    assert(!warm_seed(16384,1,2,8,8,8,8));
-    assert(!warm_seed(0,1,2,8,8,16376,8));
-    assert(!warm_seed(16384,1,2,8,7,16376,8));
+    assert(!warm_seed(16384,8,9,8,8,16376,8,8));
+    assert(!warm_seed(16384,1,2,8,8,16377,8,8));
+    assert(!warm_seed(16384,1,2,8,8,16376,7,8));
+    assert(!warm_seed(16384,1,2,8,8,8,8,8));
+    assert(!warm_seed(0,1,2,8,8,16376,8,8));
+    assert(!warm_seed(16384,1,2,8,7,16376,8,8));
+    assert(!warm_seed(16384,1,2,8,8,16376,8,16));
 }
 `);
   const exe=join(dir,win?'test.exe':'test');

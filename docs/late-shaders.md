@@ -43,7 +43,7 @@ The run with a 31,864-token prompt found no other threshold. Positions from 31,9
 
 These steps cover every row above except 3,840:
 
-1. A full 8-row tile at position zero, committed to the MTP head.
+1. A full tile (8 rows, or 16 with `--rows 16`) at position zero, committed to the MTP head.
 2. A full tile and commit near the prompt boundary, beyond 2,048 positions.
 3. From there, a draft, a decode and a commit for 4, 3, 2 and 1 rows, each committing all its rows.
 
