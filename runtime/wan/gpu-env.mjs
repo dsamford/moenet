@@ -8,7 +8,7 @@ export function nativeEnvironment(strictDevice,source=process.env,platform=proce
   const windowsGpu=strictDevice!==undefined&&platform==='win32';
   const preferVram=windowsGpu&&source.MOENET_GPU_VRAM!=='0';
   for(const key of Object.keys(env)) {
-    if(/^(MOENET_|LLAMA_|GGML_RPC_|GGML_SCHED_DEBUG)/i.test(key)) delete env[key];
+    if(/^(MOENET_|MNB_|LLAMA_|GGML_RPC_|GGML_SCHED_DEBUG)/i.test(key)) delete env[key];
     // b13735 checks presence, so "0" would still enable host fallback.
     // A Windows environment can contain any casing of these names.
     if(preferVram&&/^GGML_VK_(ALLOW_SYSMEM_FALLBACK|PREFER_HOST_MEMORY|ENABLE_MEMORY_PRIORITY|DISABLE_HOST_VISIBLE_VIDMEM)$/i.test(key))

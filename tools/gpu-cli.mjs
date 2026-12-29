@@ -2,11 +2,12 @@ import {experiment} from '../runtime/wan/gpu-experiment.mjs';
 import {parseArgs} from 'node:util';
 import {spawnSync} from 'node:child_process';
 import {createHash} from 'node:crypto';
-import {createReadStream} from 'node:fs';
+import {createReadStream,existsSync} from 'node:fs';
 import {readFile} from 'node:fs/promises';
 import {join,resolve} from 'node:path';
 import {setTimeout as delay} from 'node:timers/promises';
 import {deviceMemory} from '../runtime/wan/gpu-memory.mjs';
+import {nativeInventory,nativeWorker} from '../runtime/wan/gpu-native.mjs';
 import {gpuBin,installRoot,bundleFile} from '../runtime/wan/gpu-bin.mjs';
 import {startServer,joinServer,control,defaultState,defaultPort} from './gpu-registration.mjs';
 import {setupMain} from './gpu-setup.mjs';
@@ -25,6 +26,8 @@ const help=[
   '  --resident checks both sites between runs and reloads if the layer split needs to change. Use release CODE or wait 5 minutes idle.',
   '  --worker accepts --layer-ms Vulkan0=1.38,Vulkan1=1.38 for loaded batch costs per routed layer. Add 16-row costs as Vulkan0=1.38:1.8.',
   '  --server, --join, --worker accept --vram-limit Vulkan0=23GB,Vulkan1=24GiB',
+  '  --server, --join, --worker accept --backend vulkan|native and --experts int8|nvfp4, or a list such as Vulkan0=native,Vulkan1=vulkan.',
+  '  Each site chooses for its own GPUs at every start. Default: vulkan. Native workers use int8 unless --experts nvfp4 names a Blackwell GPU.',
   '  Local caps persist per --state. Use --vram-limit auto to return to current free memory.',
   '  Both sites default to iq2. Specify --profile mxfp4 on both ends for every MXFP4 session.',
   '  Reconnect with --worker to reuse credentials. MXFP4 uses a separate model directory.',
@@ -66,14 +69,18 @@ async function main([command,...args]) {
     const bin=join(gpuBin(),'moenet-vulkan-info'+(process.platform==='win32'?'.exe':''));
     const result=spawnSync(bin,[],{windowsHide:true,stdio:['ignore','pipe','inherit'],encoding:'utf8',timeout:60000});
     if(result.error) throw result.error;
-    if(result.stdout?.trim()) console.log(JSON.stringify(await deviceMemory(JSON.parse(result.stdout))));
+    if(result.stdout?.trim()) {
+      const info=await deviceMemory(JSON.parse(result.stdout));
+      if(existsSync(join(gpuBin(),nativeWorker()))) info.native=await nativeInventory().catch(e=>({error:e.message}));
+      console.log(JSON.stringify(info));
+    }
     process.exitCode=result.status??1;
     return;
   }
   const commands={
-    '--server':['bind','port','profile','vram-limit','model-dir','head','windows-device','state'],
-    '--join':['port','hostname','pin','linux-devices','profile','vram-limit','model-dir','state','sync-only','allow-inference'],
-    '--worker':['tail','full-cache','resident','cache-only','layer-ms','profile','vram-limit','model-dir','state','sync-only','allow-inference'],
+    '--server':['backend','experts','bind','port','profile','vram-limit','model-dir','head','windows-device','state'],
+    '--join':['backend','experts','port','hostname','pin','linux-devices','profile','vram-limit','model-dir','state','sync-only','allow-inference'],
+    '--worker':['backend','experts','tail','full-cache','resident','cache-only','layer-ms','profile','vram-limit','model-dir','state','sync-only','allow-inference'],
     run:['return','tokens','output-tokens','extended-handover','replay-prefix','out','reference','pipeline','rows','draft','warm-up','no-warm-up','state'],watch:['state'],list:['state'],stop:['state'],
     release:['state'],approve:['state'],deny:['state'],revoke:['state'],
     check:['config','tokens','output-tokens','pipeline','rows','draft'],describe:['config','tokens','output-tokens','pipeline','rows','draft'],execute:['config','tokens','output-tokens','out','reference','pipeline','rows','draft','warm-up','no-warm-up']

@@ -5,7 +5,7 @@ import {execFile} from 'node:child_process';
 import {promisify} from 'node:util';
 import {join} from 'node:path';
 
-function pci(value) {
+export function pciAddress(value) {
   const m=/^(?:0000)?([a-f0-9]{4}:[a-f0-9]{2}:[a-f0-9]{2}\.[0-7])$/i.exec(value);
   return m?.[1].toLowerCase();
 }
@@ -25,10 +25,10 @@ export async function deviceMemory(info,{smi=nvidia,read=sysfs,platform=process.
   const devices=info.devices;
   if(!Array.isArray(devices)) throw Error('Missing Vulkan inventory');
   const counters=new Map();
-  if(devices.some(g=>/NVIDIA/i.test(g.name)&&pci(g.deviceId))) {
+  if(devices.some(g=>/NVIDIA/i.test(g.name)&&pciAddress(g.deviceId))) {
     try {
       for(const line of (await smi()).trim().split(/\r?\n/)) {
-        const [id,mib,...extra]=line.split(',').map(s=>s.trim()),bus=pci(id);
+        const [id,mib,...extra]=line.split(',').map(s=>s.trim()),bus=pciAddress(id);
         if(!bus||extra.length) continue;
         // Duplicate physical ids (including some virtual partitions) are ambiguous.
         counters.set(bus,counters.has(bus)||!/^\d+$/.test(mib)?null:Number(mib)*2**20);
@@ -36,7 +36,7 @@ export async function deviceMemory(info,{smi=nvidia,read=sysfs,platform=process.
     } catch { /* Optional driver utility unavailable. Keep Vulkan's reading. */ }
   }
   return {...info,devices:await Promise.all(devices.map(async g=>{
-    const bus=pci(g.deviceId);
+    const bus=pciAddress(g.deviceId);
     let driverFreeBytes,source='vulkan';
     if(bus&&/NVIDIA/i.test(g.name)) {
       driverFreeBytes=counters.get(bus);
