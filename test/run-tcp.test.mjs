@@ -14,6 +14,28 @@ import {reader} from '../runtime/wan/transport.mjs';
 import {siteConfig} from '../tools/gpu-plan.mjs';
 import {RunReporter} from '../tools/gpu-report.mjs';
 
+test('a long resident prompt still concludes when its middle batches were evicted',async()=>{
+  const worker=new RunReporter({site:1,role:'worker'});
+  const promptTokens=1_000_000,rows=16;
+  worker.set({promptTokens,rows});
+  const ended=[];
+  worker.conclude=async status=>ended.push([status,worker.batches.length,worker.omitted]);
+  worker.begin();
+  for(let pos=0;pos<promptTokens-rows;pos+=rows)
+    worker.batch({at:performance.now(),seq:1+pos/rows,pos,rows});
+  assert.ok(worker.omitted>0);
+  assert.equal(worker.whole,false);
+  worker.batch({at:performance.now(),seq:promptTokens/rows,pos:promptTokens-rows,rows});
+  assert.equal(worker.whole,true);
+  await worker.restart();
+  assert.equal(ended.length,1);
+  const [[status,kept,omitted]]=ended;
+  assert.equal(status,'ended');
+  assert.equal(kept+omitted,promptTokens/rows);
+  assert.equal(worker.whole,false);
+  assert.equal(worker.omitted,0);
+});
+
 test('TCP counts require two monotonic readings and preserve real zeros',()=>{
   const after=tcpLine('\tcubic\trtt:42.9/0.6 retrans:1/8 data_segs_out:6200 rcv_ooopack:7 minrtt:40.2');
   assert.equal(tcpSince(after,null),null);

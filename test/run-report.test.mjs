@@ -323,6 +323,19 @@ test('another site\'s part is data: unknown fields vanish and bad values are ref
   assert.throws(()=>readReportHeader(huge),/frame/);
 });
 
+test('dropped table notices use known string names and cannot conceal measurements',()=>{
+  const strange=['constructor','__proto__','toString',['batches'],{toString:1},null,text].map(table=>({table,column:'seq'}));
+  const dropped=[...strange,{table:'rounds',column:['draft']},{table:'rounds',column:'accepted'},{table:'batches',column:'seq'}];
+  const batches={columns:{seq:[1],pos:[0],rows:[16]}};
+  const part=checkPart(minimal({batches,dropped}));
+  assert.deepEqual(part.dropped,[{table:'rounds',column:null}]);
+  assert.deepEqual(part.batches.columns,batches.columns);
+  assert.deepEqual(readPart(packPart(part),1),part);
+  const invalid=checkPart(minimal({batches:{columns:{...batches.columns,rows:[0]}},dropped}));
+  assert.deepEqual(invalid.dropped,[{table:'batches',column:'rows'},{table:'rounds',column:null}]);
+  assert.deepEqual(checkPart(invalid),invalid);
+});
+
 test('only known failures cross the wire, including errors from older sites',()=>{
   const failed=(reason,worker=null,code=null)=>({phase:'load',code,reason,worker,message:'Failed during load'});
   const foreign={get code(){throw Error(text);},get message(){throw Error(text);},get gpuWorker(){throw Error(text);}};
@@ -468,8 +481,8 @@ async function handover(t,{sent=p=>p,returned=p=>p,rounds}={}) {
 }
 
 test('sites of different releases still agree on a report when one knows more fields',async t=>{
-  // A newer worker: the coordinator drops what it doesn't know, at any depth.
-  for(const returned of [p=>{delete p.gpus[0].layers;},p=>{delete p.dropped;delete p.machine;},p=>{delete p.batches.columns.heldMs;},p=>{p.batches=p.rounds=null;}]) {
+  // An earlier coordinator lacks dropped. Both versions can shorten by size.
+  for(const returned of [p=>{delete p.dropped;},p=>{p.batches=p.rounds=null;}]) {
     const x=await handover(t,{returned});
     assert.deepEqual([x.main.complete,x.worker.complete],[true,true],returned.toString());
   }
@@ -481,11 +494,31 @@ test('sites of different releases still agree on a report when one knows more fi
   assert.deepEqual(older.worker,older.main);
   // Changed measurements or another request are still refused.
   for(const returned of [p=>{p.gpus[0].layers=8;},p=>{p.gpus=[];},p=>{p.batches.columns.heldMs[1]=4;},p=>{p.batches.columns.pos=[0];},
+    p=>{delete p.gpus;},p=>{delete p.gpus[0].layers;},p=>{delete p.batches.columns.heldMs;},p=>{delete p.batches;},
+    p=>{p.batches.columns.gpu0Ms=[1,2];},p=>{p.batches.columns.gpu0Ms=[1];},p=>{p.dropped=[{table:'rounds',column:'ms'}];},
     p=>{p.status='failed';},p=>{p.started=new Date(0).toISOString();},p=>{delete p.started;},p=>{p.id='0123456789abcdef';}]) {
     const x=await handover(t,{returned});
     assert.equal(x.worker.complete,false,returned.toString());
     assert.deepEqual(x.worker.missing,[{site:0,reason:'invalid'}]);
   }
+});
+
+test('only missing version extensions and the paired size fallback may shorten an echo',()=>{
+  const main=minimal({role:'coordinator',site:0});
+  const own=checkPart(minimal({status:'failed',machine:{cpus:4},error:{phase:'output',reason:'device-lost',worker:1,code:'EIO'},
+    dropped:[{table:'batches',column:'seq'}],rounds:{columns:{draft:[3],accepted:[2],committed:[3]}}}));
+  const returned=change=>{
+    const back=structuredClone(own);
+    change(back);
+    return readParts(gzipSync(JSON.stringify({parts:[main,back]})),own).parts[1];
+  };
+  const old=returned(p=>{delete p.dropped;delete p.error.reason;delete p.error.worker;});
+  assert.deepEqual([old.dropped,old.error.reason,old.error.worker,old.error.code,old.machine.cpus],[[],null,null,'EIO',4]);
+  assert.deepEqual(returned(p=>{p.error.future=text;p.rounds.columns.future=[1];}),own);
+  assert.equal(returned(p=>{p.batches=p.rounds=null;}).rounds,null);
+  for(const change of [p=>{delete p.machine;},p=>{delete p.error.code;},p=>{p.error.reason='timeout';},
+    p=>{p.error.worker=0;},p=>{p.dropped=[];},p=>{delete p.ended;},p=>{delete p.batches;p.rounds=null;}])
+    assert.throws(()=>returned(change),/own part/);
 });
 
 test('an impossible count costs its table on both sites and nothing else',async t=>{
