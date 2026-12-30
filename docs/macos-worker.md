@@ -2,14 +2,14 @@
 
 A Mac with Apple Silicon can run routed layers on its GPU with Metal. It is a **worker only**: it dials out to the coordinator, so it needs no open port. The decoder and the draft model need another machine.
 
-> **Experimental.** The self-test passes on one M5 Max with the paths `simd` and `baseline`. The faster path `matrix` was corrected after that and has not run on a Mac yet. No session with other machines has run with a Mac. Stop at the first error. Review the log for private details before sharing it.
+> **Experimental.** The self-test passes on an M5 Max with the paths `simd` and `baseline`, and on an M4 with all three. The path `matrix` was corrected after the M5 test and has not run on an M5 since. One Flash session with an M5 Max as one of four homes has run. Stop at the first error. Review the log for private details before sharing it.
 
 ## What you need
 
 | | |
 |---|---|
-| Mac | Apple Silicon, macOS 14 or newer. Not an Intel Mac |
-| Tools | The Command Line Tools (`xcode-select --install`). Xcode is not needed |
+| Mac | Apple Silicon, macOS 14 or newer. Not an Intel Mac. Tested on macOS 26.6 and 27.0 |
+| Tools | The Command Line Tools (`xcode-select --install`). Xcode is not needed. The oldest SDK tested is 15.2 |
 | Node.js | 22 or newer for arm64. The build script can fetch the official one into the source folder, without sudo |
 | Disk | A few GB for source and build, then about 1.8 to 1.9 GB for each Nano layer and 0.3 GB for the tail. A Flash layer has about 6 GB |
 | Memory | Shared with everything else on the Mac, see [below](#how-much-memory-moenet-uses) |

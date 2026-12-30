@@ -321,8 +321,8 @@ States: **tested** on that card, **path tested** (the same path ran correctly on
 | SYCL Xe2 Battlemage bmg_g31 (Arc Pro B70) | XMX | `dp4a` expected, not looked at | oneAPI | matrix, baseline | tested, also in a session as the only worker card, see [`native-sycl.md`](native-sycl.md) |
 | SYCL Xe2 Lunar Lake (lnl_m) | XMX | `dp4a` expected, not looked at | oneAPI | matrix, baseline | compiled only. The same two paths ran on bmg_g21 and bmg_g31 |
 | SYCL Xe-LP (tgl, dg1, rkl, adl) | none | yes (`dp4a`) | - | baseline | compiled only. The same path ran on bmg_g21 |
-| Metal, Apple family 10 (M5) | Metal 4 tensor operations | none | macOS | matrix, simd, baseline | simd and baseline **tested** on an M5 Max with synthetic blocks. matrix not yet in this version, see [below](#metal-backend) |
-| Metal, Apple family 7-9 (M1-M4) | none; simdgroup matrices in binary32 | none | macOS | simd, matrix, baseline | never run on such a Mac |
+| Metal, Apple family 10 (M5) | Metal 4 tensor operations | none | macOS | matrix, simd, baseline | simd and baseline **tested** on an M5 Max with synthetic blocks. matrix there not yet in this version, see [below](#metal-backend) |
+| Metal, Apple family 7-9 (M1-M4) | none; simdgroup matrices in binary32 | none | macOS | simd, matrix, baseline | **tested** on an M4 with synthetic blocks |
 
 HIP self-test on an R9700, 2026-12-29, **passed on all three paths**: 438 checks with the small generated model, 342 with public
 blocks 20-22, 951 with calibrated blocks 12-19 and 192 with the calibrated last blocks 38-39. With the generated model at
@@ -508,8 +508,18 @@ part of the library as text, and macOS compiles them when the device is opened. 
 `sh runtime/backend/metal/check-mac.sh` and send us the archive that it names.
 
 **State on 2026-12-30**, on an M5 Max with macOS 27.0.1: `simd` and `baseline` pass the full self-test. `matrix` was missing there,
-because its shaders used `char` where Apple's header accepts only `int8_t`. It is corrected here, but this version has not run on a
-Mac yet. The tester's own correction of the same two places passed 0 of 143 full-size checks.
+because its shaders used `char` where Apple's header accepts only `int8_t`. The tester's own correction of the same two places
+passed 0 of 143 full-size checks. The version here has not run on an M5 yet.
+
+On an M4 MacBook Air with macOS 26.6.2, SDK 15.2 and Apple clang 16, all three paths pass the full self-test: 0 of 429 checks failed.
+`matrix` uses at least 8 rows there, because the system's header refuses operations of 4. Median ms per batch, 4 Nano blocks, back to
+back, one run:
+
+| Rows | 1 | 2 | 4 | 8 | 16 |
+|---|---|---|---|---|---|
+| matrix | 8.1 | 9.3 | 12.3 | 16.9 | 29.2 |
+| simd | 7.0 | 8.9 | 14.7 | 36.1 | 63.9 |
+| baseline | 6.9 | 8.5 | 14.3 | 25.6 | 47.3 |
 
 | Path | Products | Needs |
 |---|---|---|
