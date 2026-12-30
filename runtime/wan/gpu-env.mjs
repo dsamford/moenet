@@ -38,7 +38,8 @@ export function expertEnvironment({backend},source=process.env,fixedPrompt) {
       env.MNB_EXPERT_PROMPT_TOKENS=tokens;
     }
     const dir=resolve(source.MOENET_EXPERT_PROFILE);
-    mkdirSync(dir,{recursive:true,mode:0o700});
+    try {mkdirSync(dir,{recursive:true,mode:0o700});}
+    catch {throw Error('Cannot create private expert profile directory');}
     env.MNB_EXPERT_FILE=join(dir,'expert-'+randomUUID()+'.json');
     // Explicitly marked streams start at 1. An unmarked warm-up must not
     // consume a stream number or be attributed to the first real prompt.

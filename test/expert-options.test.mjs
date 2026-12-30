@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import {mkdtempSync,readFileSync,rmSync} from 'node:fs';
 import {tmpdir} from 'node:os';
 import {dirname,join} from 'node:path';
+import {fileURLToPath} from 'node:url';
 import childProcess from 'node:child_process';
 import {closeSegment,expertEnvironment,expertConfirmation,nativeEnvironment} from '../runtime/wan/gpu-env.mjs';
 import {launch} from '../runtime/wan/transport.mjs';
@@ -27,6 +28,12 @@ test('expert options are local and off by default, including inherited MNB contr
   for(const backend of ['vulkan','metal','cpu']) assert.deepEqual(expertEnvironment({backend},env),{});
   for(const id of [undefined,'Vulkan0']) for(const platform of ['linux','win32'])
     assert.ok(!Object.keys(nativeEnvironment(id,env,platform)).some(k=>/EXPERT|MNB_/.test(k)));
+});
+
+test('profile startup failure does not disclose the operator path',()=>{
+  const file=fileURLToPath(import.meta.url);
+  assert.throws(()=>expertEnvironment({backend:'cuda'},{MOENET_EXPERT_PROFILE:file}),
+    {message:'Cannot create private expert profile directory'});
 });
 
 test('Nano and Flash assign separate private profiles without changing the model or routing',t=>{
