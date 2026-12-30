@@ -51,6 +51,15 @@ MOENET_GPU_GRAPH rows 5 outputs 0, 3 in this context
 
 This applies to the coordinator, the MTP head and Vulkan workers, on Windows and Linux. HIP, CUDA and SYCL workers don't use llama.cpp's graphs for their layers. Set `MOENET_ROW_GRAPHS=0` before starting a site to get a single graph again, for example to compare both in one build. Results are the same bit for bit. The setting is local, so the two sites may differ.
 
+How much it saves depends on the workers. The table shows the extra time of a round whose row count changed, against a nearby round of the same answer with the same number of rows. Three workers on two Radeon AI PRO R9700, coordinator on one of them, adaptive drafts, 16 prompt rows. Mean with a 95% interval from resampled pairs.
+
+| Workers | Link | One graph | Graph per row count |
+|---|---|---:|---:|
+| Vulkan | none | +30.2 ms (26.0 to 34.2) | +3.8 ms (1.0 to 6.4) |
+| HIP | simulated, 42 ms round trip | +2.6 ms (0.9 to 4.6) | +0.3 ms (-0.6 to 1.2) |
+
+With native workers only the coordinator's own contexts are left, so expect little: with HIP workers the whole round didn't get measurably shorter. CUDA workers and Windows were not measured.
+
 ## Smallest warm-up
 
 The original three-proposal experiment covered every row above except 3,840 with the following steps.
