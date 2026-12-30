@@ -533,6 +533,9 @@ them behind the same host code. The normal self-test then runs on it. This check
 that some threads miss. It can't check Metal's compiler, its math functions, memory ordering or speed, nor `engine_metal.mm`,
 which was only checked for syntax and types against declarations written from Apple's documentation.
 
+Results of 2026-12-30: the small model passes on all three paths, 0 of 146 checks failed on each. 29 of 29 errors planted in
+the kernels and the host code were found, four of them by the proof when opening.
+
 ## What can break a card we have not seen
 
 | Risk | Rule |

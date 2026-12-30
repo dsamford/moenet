@@ -1,7 +1,6 @@
 // Helpers of all kernels. The shaders are also compiled as C++ for tests, see emulate/. SPDX-License-Identifier: MIT
+// engine_metal.mm puts <metal_stdlib> and params.h in front.
 #ifndef MNB_EMULATE
-#include <metal_stdlib>
-using namespace metal;
 // `static thread_local` in the emulation, where one system thread runs a whole threadgroup.
 #define GROUP_ARRAY(type, name, size) threadgroup type name[size]
 #endif

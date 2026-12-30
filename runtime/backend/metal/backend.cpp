@@ -93,6 +93,7 @@ struct mnb_device {
     std::unique_ptr<engine> gpu;
     std::string path, error;
     way products = way::baseline;
+    uint32_t fewest = 4;  // rows of the smallest tensor operation in use: 4, 8 or 16
     bool profile = false;
     int threads = 1;
     uint64_t max_alloc = 0;
@@ -576,7 +577,7 @@ struct mnb_segment {
     // ---- computing ----
 
     uint32_t padded(uint32_t rows) const {
-        if (dev->products == way::tensor) return rows <= 4 ? 4 : rows <= 8 ? 8 : up(rows, 16);
+        if (dev->products == way::tensor) return rows <= 4 && dev->fewest <= 4 ? 4 : rows <= 8 && dev->fewest <= 8 ? 8 : up(rows, 16);
         return rows <= 2 ? rows : rows <= 4 ? 4 : up(rows, 8);
     }
 
@@ -1020,7 +1021,7 @@ static void prove(mnb_device &dev, way by) {
         for (uint32_t i = 0; i < R * K / B; ++i) d[i] = ones ? 1.0f : 0.01f + (float) (next() >> 16) / 65536.0f;
         for (uint32_t i = 0; i < R; ++i) ids[i] = i % e.count;
         for (const uint32_t rows : {1u, 2u, 4u, 8u, 16u}) {
-            if (by == way::tensor && rows < 4) continue;
+            if (by == way::tensor && rows < dev.fewest) continue;
             for (const bool expert : {false, true}) {
                 dev.wait();
                 std::fill_n(got, R * N, -1.0f);
@@ -1047,7 +1048,7 @@ static void prove(mnb_device &dev, way by) {
 }
 
 // The paths that work on this device, best first. Each faster path is proved once per process.
-struct choice { std::vector<way> paths; std::string refused; };
+struct choice { std::vector<way> paths; std::string refused; uint32_t fewest = 4; };
 static const choice &usable(int index) {
     static std::map<int, choice> known;
     const auto it = known.find(index);
@@ -1059,14 +1060,19 @@ static const choice &usable(int index) {
     auto works = [&](way w) {
         try {
             std::string why;
-            if (w == way::tensor && !dev.gpu->tensors(why)) throw failure{why};
+            if (w == way::tensor && !dev.gpu->tensors(dev.fewest, why)) throw failure{why};
             prove(dev, w);
             return true;
         } catch (const failure &e) { c.refused += std::string(path_name(w)) + ": " + e.text + "\n"; }
         catch (const std::exception &e) { c.refused += std::string(path_name(w)) + ": " + e.what() + "\n"; }
         return false;
     };
-    const bool tensor = works(way::tensor), simd = works(way::simd), first = query(index).matrix_unit;
+    bool tensor = false;
+    for (const uint32_t rows : {4u, 8u, 16u}) {
+        c.fewest = dev.fewest = rows;
+        if ((tensor = works(way::tensor))) break;
+    }
+    const bool simd = works(way::simd), first = query(index).matrix_unit;
     if (tensor && first) list.push_back(way::tensor);
     if (simd) list.push_back(way::simd);
     if (tensor && !first) list.push_back(way::tensor);  // correct, but without matrix units probably no faster
@@ -1164,7 +1170,8 @@ int mnb_open(const mnb_open_options *options, mnb_device **device) {
         }
         dev->gpu = open(o.index);
         std::string why;
-        if (dev->products == way::tensor && !dev->gpu->tensors(why)) fail("%.300s", why.c_str());
+        dev->fewest = list.fewest;
+        if (dev->products == way::tensor && !dev->gpu->tensors(dev->fewest, why)) fail("%.300s", why.c_str());
         if (dev->products != way::baseline) prove(*dev, dev->products);
         *device = dev.release();
     });
