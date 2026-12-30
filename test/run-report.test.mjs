@@ -148,6 +148,7 @@ async function lab(t,{server:serverOptions={},worker:workerOptions={},fault={},r
   await limit(joined.catch(()=>{}),15000);
   if(!fault.stopped) await until('offline');
   const load=async where=>Promise.all((await reportFiles(join(where,'reports'))).map(f=>readFile(f,'utf8')));
+  assert.deepEqual(console.error.mock.calls.flatMap(c=>c.arguments).filter(l=>String(l).startsWith('Run report not written.')),[]);
   return {root,state,client,id,failures,coordinator:await load(state),worker:await load(client)};
 }
 
@@ -437,7 +438,7 @@ test('a transient Windows sharing violation does not strand a pending report',as
   main.begin('load');
   const part=await main.conclude('failed',{error:Error('load failed')});
   const [file]=await reportFiles(dir);
-  const original=fs.rename,errors=['EBUSY','EPERM','EACCES'];
+  const original=fs.rename,errors=['EBUSY','EPERM','EACCES','EBUSY','EPERM','EACCES'];
   let attempts=0;
   t.mock.method(fs,'rename',async (from,to)=>{
     if(to===file&&attempts++<errors.length) {
@@ -448,7 +449,7 @@ test('a transient Windows sharing violation does not strand a pending report',as
   });
   await main.combine(packParts([part,checkPart(minimal({status:'failed'}))]));
   await main.close();
-  assert.equal(attempts,4);
+  assert.equal(attempts,errors.length+1);
   assert.equal((await readdir(dir)).length,1);
   const report=readReport(await readFile(file,'utf8'));
   assert.equal(report.complete,true);
@@ -504,6 +505,7 @@ async function handover(t,{sent=p=>p,returned=p=>p,rounds}={}) {
   await main.combine(packed);
   await worker.combine(packed);
   const load=async role=>readReport(await readFile((await reportFiles(join(dir,role))).at(-1),'utf8'));
+  assert.deepEqual(log.filter(l=>l.startsWith('Run report not written.')),[]);
   return {main:await load('coordinator'),worker:await load('worker'),log};
 }
 

@@ -179,11 +179,11 @@ export function readReport(text) {
 // A scanner or reader can briefly deny a Windows rename or unlink. Keep the
 // pending report in place until the atomic replacement succeeds. Never fall
 // back to overwriting another request's file or retry a name collision.
-async function publishFile(operation) {
+async function publishFile(operation,maxDelay=160) {
   for(let wait=10;;wait*=2) {
     try {return await operation();}
     catch(error) {
-      if(wait>160||!['EBUSY','EACCES','EPERM'].includes(error.code)) throw error;
+      if(wait>maxDelay||!['EBUSY','EACCES','EPERM'].includes(error.code)) throw error;
       await delay(wait);
     }
   }
@@ -272,7 +272,9 @@ export class RunReporter extends RunRecorder {
       try {
         // Only replace a file we created for this request. A replayed id
         // and timestamp must never overwrite an earlier report.
-        if(path===this.#file) await publishFile(()=>fs.rename(temp,path));
+        // Give an open pending file up to 1.27 s of retry delays. A long
+        // scan must not leave only the incomplete copy on the coordinator.
+        if(path===this.#file) await publishFile(()=>fs.rename(temp,path),640);
         else await publishFile(()=>fs.link(temp,path));
       } finally {await publishFile(()=>fs.unlink(temp)).catch(()=>{});}
       if(this.#file&&this.#file!==path) await publishFile(()=>fs.unlink(this.#file)).catch(()=>{});
@@ -281,7 +283,7 @@ export class RunReporter extends RunRecorder {
         this.log('Run report '+(report.complete?'complete':'without '+report.missing.map(m=>'site '+m.site+' ('+m.reason+')').join(', '))+'. '+path);
     } catch(e) {
       if(e.code==='EEXIST'&&this.#file&&this.role==='worker'&&report.id) return this.lacking('invalid');
-      this.log('Run report not written. '+(e.code??e.message));
+      this.log('Run report not written. '+[e.syscall,e.code??e.message].filter(Boolean).join(' '));
     }
   }
   async close() {
