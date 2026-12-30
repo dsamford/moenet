@@ -10,7 +10,7 @@
 #include <limits>
 
 #define MNB_EMULATE 1
-#define MNB_FEWEST_ROWS 4
+#define MNB_FEWEST_ROWS 8
 
 namespace emu {
 // Called by every thread of a group at the same places; see engine.cpp.
@@ -151,6 +151,7 @@ template <class T, int M, int N> struct result {
 };
 template <matmul2d_descriptor D, class S> struct matmul2d {  // C++20
     static_assert(D.tb && !D.ta && D.k > 0, "only the form used here");
+    static_assert(D.m % 8 == 0 && D.n % 16 == 0 && D.k % 16 == 0, "as in Apple's header");
     template <class A, class B, class T> result<T, D.m, D.n> get_destination_cooperative_tensor() const { return {}; }
     template <class A, class B, class C> void run(A &a, B &b, C &c) const {
         for (uint32_t i = 0; i < c.get_capacity(); ++i) {

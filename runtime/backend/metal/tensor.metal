@@ -55,10 +55,7 @@ inline void product_tensor_body(constant product_args &p, device uint *code, dev
                      device uint *in [[buffer(3)]], device const float *d [[buffer(4)]], device float *y [[buffer(5)]], AT) {           \
         product_tensor_body<M>(p, code, scale, in, d, y, group);                                                                        \
     }
-// Only 16 rows are proven on an M5 so far, so the host can leave the smaller shapes out.
-#if MNB_FEWEST_ROWS <= 4
-PRODUCT_TENSOR(product_tensor_4, 4)
-#endif
+// Apple's header allows multiples of 8 rows. If 8 fail on a system, the host leaves them out.
 #if MNB_FEWEST_ROWS <= 8
 PRODUCT_TENSOR(product_tensor_8, 8)
 #endif

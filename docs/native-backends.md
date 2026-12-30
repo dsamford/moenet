@@ -512,7 +512,7 @@ because its shaders used `char` where Apple's header accepts only `int8_t`. The 
 passed 0 of 143 full-size checks. The version here has not run on an M5 yet.
 
 On an M4 MacBook Air with macOS 26.6.2, SDK 15.2 and Apple clang 16, all three paths pass the full self-test: 0 of 429 checks failed.
-`matrix` uses at least 8 rows there, because the system's header refuses operations of 4. Median ms per batch, 4 Nano blocks, back to
+Fewer than 8 rows are filled up to 8 on the `matrix` path, because Apple's header allows no smaller operations. Median ms per batch, 4 Nano blocks, back to
 back, one run:
 
 | Rows | 1 | 2 | 4 | 8 | 16 |
@@ -523,7 +523,7 @@ back, one run:
 
 | Path | Products | Needs |
 |---|---|---|
-| `matrix` | One Metal 4 tensor operation (int8 x int8 -> int32) per block of 32 inputs, 4, 8 or 16 rows by 64 outputs. Runs on the matrix units of an M5's GPU cores, by shaders on older chips | macOS 26 |
+| `matrix` | One Metal 4 tensor operation (int8 x int8 -> int32) per block of 32 inputs, 8 or 16 rows by 64 outputs. Runs on the matrix units of an M5's GPU cores, by shaders on older chips | macOS 26 |
 | `simd` | 8 x 8 simdgroup matrices in binary32 from 5 rows on, below that dot products in binary32. A block's sum is an integer of at most 2^19, so binary32 is exact | M1 |
 | `baseline` | 32-bit integers | M1 |
 
@@ -538,7 +538,7 @@ Experts use dot products in binary32 on both faster paths. All three paths share
   The self-test and `moenet-segment-native --devices` (`missingPaths`) then say why.
 - **Tensor operations.** How the elements of a result are dealt to the 32 threads is up to macOS. A thread can have more slots than
   elements: 32 slots with 16 valid ones for 8 rows on an M5. The shaders have room for 64 and skip the invalid ones. If
-  operations of 4 or 8 rows don't work, the path uses 16 rows for everything, and the self-test says so.
+  operations of 8 rows don't work, the path uses 16 rows for everything, and the self-test says so.
 - **Order.** `matrix` comes first only on GPUs of family 10 or later. We don't know yet which path is fastest on which chip.
 - **Safe math.** Metal compiles with fast math by default, whose division is not correctly rounded, so the codes would be wrong.
 - **Subnormal numbers.** Apple GPUs before family 11 may read them as zero. That affects only MXFP4 scales of 2^-127 and 2^-128.

@@ -143,7 +143,7 @@ const std::map<std::string, entry> &kernels() {
         K(route_score), K(route_rank), K(route_list), K(mix_experts), K(add), K(store_half), K(scores_1_2), K(scores_4_2), K(scores_1_4), K(scores_4_4),
         K(scores_1_8), K(scores_4_8), G(select_top), K(attend_dot_4), G(attend_softmax_4), K(attend_sum_4), K(attend_dot_16), G(attend_softmax_16),
         K(attend_sum_16), K(attend_dot_32), G(attend_softmax_32), K(attend_sum_32), K(head_norm), K(recur_conv), K(recur_keep), K(recur_length),
-        G(recur_update), G(product_simd_8), G(product_simd_16), G(product_tensor_4), G(product_tensor_8), G(product_tensor_16)};
+        G(recur_update), G(product_simd_8), G(product_simd_16), G(product_tensor_8), G(product_tensor_16)};
     return all;
 }
 

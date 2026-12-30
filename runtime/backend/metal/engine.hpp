@@ -38,7 +38,7 @@ struct engine {
     virtual void flush() = 0;  // start what was recorded
     virtual void wait() = 0;   // until everything is done; throws if anything failed. Only then may the host touch buffers in use.
     virtual void keep() = 0;   // ask the system to keep all buffers resident
-    // Compiles the kernels that use tensor operations, for `fewest` (4, 8 or 16) to 16 rows. False, with the reason, if
+    // Compiles the kernels that use tensor operations, for `fewest` (8 or 16) to 16 rows. False, with the reason, if
     // this system cannot.
     virtual bool tensors(uint32_t fewest, std::string &why) = 0;
 };

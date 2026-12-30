@@ -1,4 +1,4 @@
-// Runs the products of tensor.metal alone, emulated, for 1, 2 and all multiples of 4, 8 and 16 rows up to 32 and several ways to deal a result to the threads:
+// Runs the products of tensor.metal alone, emulated, for 1, 2 and 4 and all multiples of 8 and 16 rows up to 32 and several ways to deal a result to the threads:
 // every sum must be exact, and nothing outside the rows of one operation may be written. SPDX-License-Identifier: MIT
 #include "../engine.hpp"
 #include "../params.h"
@@ -31,8 +31,8 @@ int main() {
     const std::vector<float> all_d(d, d + K / B * most);
     for (const uint slots : {0u, 16u, 32u, 48u, 64u, 80u}) {
         msl::tensor_slots = slots;
-        for (const uint M : {4u, 8u, 16u}) for (uint used = 1; used <= most; used = used == 1 ? 2 : used < M ? M : used + M) {
-            // As in the backend, 1 and 2 rows are filled up to M with rows of zeros, whose sums must be zero.
+        for (const uint M : {8u, 16u}) for (uint used = 1; used <= most; used = used < 4 ? 2 * used : used < M ? M : used + M) {
+            // As in the backend, fewer rows are filled up to M with rows of zeros, whose sums must be zero.
             const uint rows = (used + M - 1) / M * M;
             for (uint i = 0; i < K * most; ++i) in[i] = i < K * used ? all_in[i] : 0;
             for (uint i = 0; i < K / B * most; ++i) d[i] = i < K / B * used ? all_d[i] : 0.0f;

@@ -119,7 +119,7 @@ struct metal_engine : mmt::engine {
         @autoreleasepool {
             try {
                 tensor_library = compile(std::string(text_params) + text_common + text_tensor, fewest);
-                for (const char *old : {"product_tensor_4", "product_tensor_8", "product_tensor_16"}) pipelines.erase(old);
+                for (const char *old : {"product_tensor_8", "product_tensor_16"}) pipelines.erase(old);
                 return true;
             } catch (const std::exception &e) { why = e.what(); }
             return false;

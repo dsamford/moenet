@@ -93,7 +93,7 @@ struct mnb_device {
     std::unique_ptr<engine> gpu;
     std::string path, error;
     way products = way::baseline;
-    uint32_t fewest = 4;  // rows of the smallest tensor operation in use: 4, 8 or 16
+    uint32_t fewest = 8;  // rows of the smallest tensor operation in use: 8 or 16
     bool profile = false;
     int threads = 1;
     uint64_t max_alloc = 0;
@@ -118,7 +118,7 @@ struct mnb_device {
         if (by == way::tensor || (by == way::simd && rows % 8 == 0)) {  // one simdgroup per tile of 64 outputs
             const uint32_t each = rows % 16 == 0 ? 16 : rows % 8 == 0 ? 8 : 4;
             const char *name = by == way::simd ? each == 16 ? "product_simd_16" : "product_simd_8"
-                                               : each == 16 ? "product_tensor_16" : each == 8 ? "product_tensor_8" : "product_tensor_4";
+                                               : each == 16 ? "product_tensor_16" : "product_tensor_8";
             run(name, p, buffers, w.n / T * 32, rows / each, 32);
             return;
         }
@@ -577,7 +577,7 @@ struct mnb_segment {
     // ---- computing ----
 
     uint32_t padded(uint32_t rows) const {
-        if (dev->products == way::tensor) return rows <= 4 && dev->fewest <= 4 ? 4 : rows <= 8 && dev->fewest <= 8 ? 8 : up(rows, 16);
+        if (dev->products == way::tensor) return rows <= 8 && dev->fewest <= 8 ? 8 : up(rows, 16);
         return rows <= 2 ? rows : rows <= 4 ? 4 : up(rows, 8);
     }
 
@@ -1054,7 +1054,7 @@ static void prove(mnb_device &dev, way by) {
 struct choice {
     std::vector<way> paths;
     std::map<std::string, std::string> refused;  // why a path is missing
-    uint32_t fewest = 4;
+    uint32_t fewest = 8;
     std::string note;  // why the matrix path does without its smallest tensor operations
 };
 static const choice &usable(int index) {
@@ -1076,7 +1076,7 @@ static const choice &usable(int index) {
         return false;
     };
     bool tensor = false;
-    for (const uint32_t rows : {4u, 8u, 16u}) {
+    for (const uint32_t rows : {8u, 16u}) {
         c.fewest = dev.fewest = rows;
         if ((tensor = works(way::tensor))) break;
         if (c.note.empty()) c.note = c.refused[path_name(way::tensor)];
