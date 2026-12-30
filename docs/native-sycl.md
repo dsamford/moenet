@@ -58,6 +58,55 @@ offered for it, and other Intel cards are refused until someone has tested them.
 - The two cards differ in speed. moenet times both before the first session and shares out the layers accordingly.
   `--layer-ms` replaces that measurement.
 
+## Build and check from source
+
+This section is for testing a source revision. `runtime/backend/sycl/build-linux.sh` builds the released Linux library instead. The
+Windows package does not include a SYCL library. Use a fresh output directory so the checker,
+CPU reference and SYCL library come from the same revision. No model files or network connection are needed for the generated checks.
+
+On x86-64 Linux, install a C++17 compiler with OpenMP, Intel oneAPI DPC++ (tested with 2026.2), an Intel GPU driver
+and `ocloc` for ahead-of-time compilation. Run these commands from the checkout root in a shell with oneAPI initialized.
+
+~~~bash
+bash runtime/backend/build.sh .cache/intel
+bash runtime/backend/sycl/build.sh .cache/intel
+.cache/intel/moenet-native-check --backend sycl --small
+.cache/intel/moenet-native-check --backend sycl
+~~~
+
+For portable device code only, prefix the second command with `MNB_SYCL_TARGETS=spir64`. On Windows the equivalent
+build is experimental. Use a oneAPI x64 developer prompt with VS 2022 C++ tools and start PowerShell there.
+The first command builds only the CPU reference, checker and native host. The CUDA toolkit is unnecessary.
+
+~~~powershell
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File runtime\backend\cuda\build.ps1 -OnlyHost -Out .cache\intel
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File runtime\backend\sycl\build.ps1 -Out .cache\intel
+& .\.cache\intel\moenet-native-check.exe --backend sycl --small
+& .\.cache\intel\moenet-native-check.exe --backend sycl
+~~~
+
+Stop on a failed command. Use `--device N` to select a native ordinal and `--path baseline` or `--path matrix` to isolate one
+path. Without a path filter the checker exercises all advertised Intel paths. Record the complete full-size output, device,
+driver, compiler and revision. A small run only checks basic operation.
+
+### Optional recorded-row tools
+
+These tools use device zero. On Linux, build next to the libraries and substitute the paths to a compatible MXFP4
+segment covering blocks 20–28 and your own recordings.
+
+~~~bash
+g++ -std=c++17 -O2 runtime/backend/sycl/tools/bench.cpp -ldl -o .cache/intel/bench
+g++ -std=c++17 -O2 runtime/backend/sycl/tools/replay.cpp -ldl -o .cache/intel/replay
+.cache/intel/bench --backend sycl --gguf segment-2.gguf --blocks 20-28 --rows 1,4,5,16 --gaps 0,40
+.cache/intel/replay sycl baseline segment-2.gguf 20-28 in.bin 128 16 out.bin reference.bin
+~~~
+
+Block numbers are inclusive, 0–39. The benchmark needs at least three batches. Gap values are nonnegative milliseconds.
+Both tools accept 1–64 rows per batch within a maximum of 1,048,576 positions. Replay reads the first `TOTAL` rows from
+each recording. Every file must have at least that many complete rows, with no trailing partial row. Each Nano row is
+9,216 little-endian binary32 values. Comparison files are optional. Nonfinite values and undefined cosine comparisons
+fail the run. Choose a fresh output path for every replay and disregard partial results if the process exits with an error.
+
 ## Paths
 
 - **baseline**: every operation, in 32-bit integers and binary32, with no fixed subgroup size and no matrix unit. The source
