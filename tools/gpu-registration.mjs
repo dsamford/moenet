@@ -38,6 +38,7 @@ import {installRoot} from '../runtime/wan/gpu-bin.mjs';
 import {agree,describeLink,ownView,peerLists,readView,siteBindings} from '../runtime/wan/link-class.mjs';
 import {phaseFormats,packedFormats,peerFormats,negotiatedFormat} from '../runtime/wan/link-format.mjs';
 import {frames,reportFrame,spread} from '../runtime/wan/run-report.mjs';
+import {heartbeat} from '../runtime/wan/heartbeat.mjs';
 
 const enroll='moenet-enroll/1',work='moenet-worker/1',cachedWork='moenet-cache/1',observed='moenet-observe/1';
 const fresh=()=>randomBytes(16).toString('hex');
@@ -279,7 +280,7 @@ export async function control(state,message) {
   } finally {socket.destroy();}
 }
 
-export async function startServer(opts,{modelRoot=join(home,'models','phase0'),sendFiles=sendLayers,sendLayer=sendLayerFiles,run=runSite,probe=placementDevices,prepare=prepareCache,prepareLayers=prepareLayerCache,resolveLocal=localWorkers,marks=cardMarks,testLocal=testCards,time=layerTime,log=console.log}={}) {
+export async function startServer(opts,{modelRoot=join(home,'models','phase0'),sendFiles=sendLayers,sendLayer=sendLayerFiles,run=runSite,probe=placementDevices,prepare=prepareCache,prepareLayers=prepareLayerCache,resolveLocal=localWorkers,marks=cardMarks,testLocal=testCards,beating,time=layerTime,log=console.log}={}) {
   const model=gpuModel(opts.profile),{id:profile}=model;
   const state=resolve(opts.state??defaultState);
   await privateDir(state);
@@ -535,7 +536,7 @@ export async function startServer(opts,{modelRoot=join(home,'models','phase0'),s
       for(const {current} of chosen) {current.session=settings;current.start({joined:joined.promise});}
       const done=runChain({members:chosen,settings,options:{...options,outputCap:settings.capacity,links:peers?.links,hops:plan.hops},relayed:plan.relayed,coordinator,measure,deliver,
         run:(task,channel)=>{chain.plan={...chain.plan,layerCounts:channel.layerCounts};return run({...task,config:file,execute:true},channel);},
-        base:{choice,verifyLocal,...(windowsWorkers.length&&{windowsWorkers}),workers,report:runReports(opts,state,chosen.some(m=>m.current.shareReports))},
+        beating,base:{choice,verifyLocal,...(windowsWorkers.length&&{windowsWorkers}),workers,report:runReports(opts,state,chosen.some(m=>m.current.shareReports))},
         first:{...asked.task,linkFormat:chosen.map(m=>m.format),hopFormats:hopFormats?.(asked.linkFormatOf)},io:{put},log,idleMs:residentIdleMs,
         finished(ids,out) {for(const id of ids) last.set(id,'Report written to '+out);log('Finished '+ids.join(', ')+' report '+out);}});
       done.then(()=>{release();joined.resolve();},e=>{
@@ -558,7 +559,6 @@ export async function startServer(opts,{modelRoot=join(home,'models','phase0'),s
     const {command,id,tokens,pipeline,returnMode:requestedReturn,outputTokens=stageCap}=message;
     if(command==='list') return status();
     if(command==='stop') return 'Stopping registration server';
-    if(command==='run'&&!windows&&run===runSite) throw Error('This trial uses a Windows RTX 5090 for the decoder');
     if(command==='run'&&(!id||message.with?.length||message.without?.length)) {
       if(id) throw Error('Name one worker code, or choose machines with --with and --without');
       return runMachines(message);
@@ -1085,7 +1085,7 @@ export async function watchElastic(opts,{join=joinServer,sleep=pause,log=console
   }
 }
 
-export async function joinServer(opts,{receiveFiles=receiveLayers,receiveLayer=receiveLayerFiles,run=runSite,probe=placementDevices,prepare=prepareCache,prepareLayers=prepareLayerCache,resolveLocal=localWorkers,marks=cardMarks,testLocal=testCards,time=layerTime,peerOptions,discover=discoverLinuxGpus,log=console.log}={}) {
+export async function joinServer(opts,{receiveFiles=receiveLayers,receiveLayer=receiveLayerFiles,run=runSite,probe=placementDevices,prepare=prepareCache,prepareLayers=prepareLayerCache,resolveLocal=localWorkers,marks=cardMarks,testLocal=testCards,beating,time=layerTime,peerOptions,discover=discoverLinuxGpus,log=console.log}={}) {
   const model=gpuModel(opts.profile),{id:profile}=model;
   const modelDir=opts['model-dir']===undefined?undefined:resolve(opts['model-dir']);
   const state=resolve(opts.state??defaultState);
@@ -1380,10 +1380,15 @@ export async function joinServer(opts,{receiveFiles=receiveLayers,receiveLayer=r
         }
         log('Routed layers '+layerCounts.join('/')+(chain?'. This is machine '+chain.box+' of '+chain.boxes.length:''));
       }
+      // Checks before the start can take minutes, and the coordinator of a chain gives
+      // up a machine that stays silent. This side waits as long as the others need.
+      const waiting=chain?heartbeat(socket,beat,{...beating,silentMs:Infinity}):undefined;
       channel={socket,read,cache,verifyLocal,choice:selection?.choice??choice,workers:selection?.workers??workers,
-          ...(elastic&&{linuxDevices:active,localPci:selection.pci}),...(layers&&{layerFiles:true,windowsWorkers}),...(chain&&{chain:{boxes:chain.boxes,box:chain.box,...(hops&&{hops})},beat:true,relayed}),...(neighbours&&{neighbours,onward}),layerCounts,returnMode,capacity,warmPrefix,rows,pipeline,draftMode,resident,rebalance:reviewEnabled?rebalance:undefined,
+          ...(elastic&&{linuxDevices:active,localPci:selection.pci}),...(layers&&{layerFiles:true,windowsWorkers}),...(chain&&{chain:{boxes:chain.boxes,box:chain.box,...(hops&&{hops})},beat:true,beating,started:waiting.stop,relayed}),...(neighbours&&{neighbours,onward}),layerCounts,returnMode,capacity,warmPrefix,rows,pipeline,draftMode,resident,rebalance:reviewEnabled?rebalance:undefined,
           report:runReports(opts,state,accepted.report===1,true),link,legacyLinkReport:accepted.report===1&&accepted.link!==1};
-      const result=await run({config:file,execute:true,tokens:task.tokens},channel);
+      let result;
+      try {result=await run({config:file,execute:true,tokens:task.tokens},channel);}
+      finally {waiting?.stop();}
       if(!result?.reload) break;
       if(!reviewEnabled) throw Error('Unexpected placement restart');
     }

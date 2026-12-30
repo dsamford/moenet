@@ -188,6 +188,7 @@ async function lab(t,{free={},fault={},server:serverOptions={},segments=false,pe
   const cardsOf=(cfg,name)=>names(cfg).map((id,i)=>({id,name:'AMD Radeon AI PRO R9700',freeBytes:Math.round((free[name]??31)*GiB),totalBytes:32*GiB}));
   const fakes=name=>({
     async check(config,n,_check,cache,cap,limits) {
+      await fault.check?.(name);
       const site=siteConfig(config,n,cap,limits);
       site.verifyShard=async part=>{seen.push([name,part]);return true;};
       const plan=gpuPlan(n,remoteCards(config),profile,config.layerCounts,cap,limits.rows,limits.draftMode,limits.returnHead,[],limits.policy,siteLayers(config));
@@ -197,9 +198,9 @@ async function lab(t,{free={},fault={},server:serverOptions={},segments=false,pe
     decoder:standInDecoder({onRound:i=>fault.round?.(i)}),
     inventory:async(config,plan)=>cardsOf(config,name).map((c,i)=>({...c,worker:plan.sites[config.site].gpus[i].index}))
   });
-  const cache=async cfg=>({held:await heldLayers(cfg.dir,cfg.profile),verifyMs:1,reusedBytes:0,fullCache:false,async recheck(){}});
+  const cache=async cfg=>({held:await heldLayers(cfg.dir,cfg.profile),verifyMs:1,reusedBytes:0,fullCache:false,async recheck(){},async verify() {throw Error('Reached the model files');}});
   const hooks=name=>({peerOptions,log:line=>logs.push(name+': '+line),prepareLayers:cache,prepare:async()=>({reusedBytes:1,verifyMs:1,fullCache:false,async recheck(){}}),probe:async cfg=>cardsOf(cfg,name).map((c,i)=>({...c,card:fault.card?.(name,i)})),marks:async cfg=>fault.marks?.(name),
-    run:(args,channel)=>runSite(args,channel,fakes(name)),
+    beating:fault.beating,...(!(fault.realStart&&name==='coordinator')&&{run:(args,channel)=>runSite(args,channel,fakes(name))}),
     sendFiles:async()=>({transferredBytes:0,reusedBytes:0}),receiveFiles:async()=>({transferredBytes:0,reusedBytes:0}),
     async sendLayer(socket,read,_dir,o) {fault.transfer?.(o);sent.push(o.parts);await send(socket,Buffer.from([o.parts.length,...o.parts]));return {transferredBytes:o.parts.length,reusedBytes:0};},
     async receiveLayer(_socket,read,to,{assigned,held=[]}) {
@@ -366,6 +367,38 @@ test('unequal cards without layer times are named, and a machine that would refu
   const used=ids.find(id=>l.status(id).status!=='ready');
   await l.until(used,'resident');
   await control(l.state,{command:'release',id:used});
+});
+
+// The first session of a Vulkan card runs a block test before the site answers.
+test('a machine that prepares for longer than the silence limit is still waited for',async t=>{
+  const l=await lab(t,{fault:{beating:{everyMs:50,silentMs:400},check:name=>name==='two'?delay(1500):undefined}});
+  const ids=[await l.enroll('one'),await l.enroll('two')];
+  for(const name of ['one','two']) {await files(l.place(name),all);l.start(name);}
+  for(const id of ids) await l.until(id,'ready');
+  await l.run(1,{with:ids});
+  for(const id of ids) await l.until(id,'resident');
+  assert.equal((await l.result(1)).tokens.length,40);
+});
+
+// The coordinator keeps its real site runner here, up to the check of the model
+// files. Everything before that must work on Windows and Linux.
+test('a run on either operating system reaches the real start of the coordinator',async t=>{
+  const {HOME}=process.env,home=await mkdtemp(join(tmpdir(),'moenet-programs-')),bin=join(home,'.cache','moenet-phase0-vulkan','build','bin');
+  t.after(async()=>{if(HOME===undefined) delete process.env.HOME;else process.env.HOME=HOME;await rm(home,{recursive:true,force:true});});
+  await mkdir(bin,{recursive:true});
+  for(const name of ['moenet-segment','moenet-decode']) await writeFile(join(bin,name),'');
+  process.env.HOME=home;
+  // A Windows source tree has no other folder for its programs.
+  const reached=process.platform==='win32'?/Reached the model files|moenet-(segment|decode)\.exe/:/Reached the model files/;
+  const l=await lab(t,{fault:{realStart:true}}),ids=[await l.enroll('one'),await l.enroll('two')];
+  for(const name of ['one','two']) await files(l.place(name),all);
+  l.start('two');
+  for(const request of [{id:ids[0]},{with:ids}]) {
+    l.start('one');
+    for(const id of ids) await l.until(id,'ready');
+    assert.match(await l.run(1,request),/Starting/);
+    for(const id of request.with??[ids[0]]) {await l.until(id,'offline');assert.match(l.status(id).last,reached);}
+  }
 });
 
 test('the measured layer time of the coordinator counts for a chain too',async t=>{
