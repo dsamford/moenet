@@ -52,6 +52,31 @@ public:
     }
 };
 
+// What was loaded, for telling profiles apart. The fingerprint covers a small sample of each
+// tensor. It separates two versions of a model, but proves nothing. That takes model_sha256,
+// which the launcher knows.
+struct ExpertIdentity {
+    struct Layer {
+        int block;
+        uint32_t experts,used;
+        uint64_t fingerprint=14695981039346656037ull; // FNV-1a
+        void add(const void *data,size_t size) {
+            const auto *p=static_cast<const unsigned char *>(data);
+            for(size_t i=0;i<size;i++) fingerprint=(fingerprint^p[i])*1099511628211ull;
+        }
+        void add(const std::string &name,uint32_t type,const void *data,uint64_t size) {
+            const auto sample=size_t(std::min<uint64_t>(size,4096));
+            add(name.c_str(),name.size()+1);
+            add(&type,sizeof(type));
+            add(&size,sizeof(size));
+            add(data,sample);
+            add(static_cast<const unsigned char *>(data)+(size-sample)/2,sample);
+        }
+    };
+    std::string model_sha256; // empty if unknown
+    std::vector<Layer> layers;
+};
+
 class ExpertStats {
     using clock=std::chrono::steady_clock;
     using count=uint64_t;
@@ -339,7 +364,7 @@ class ExpertStats {
         out.imbue(std::locale::classic());
         out.precision(12);
         out<<"{\"kind\":\"moenet-expert-stats-v1\","<<metadata<<",\"complete\":"<<(complete?"true":"false")
-           <<",\"droppedBatches\":"<<lost<<",\"batches\":[";
+           <<",\"droppedBatches\":"<<lost<<",\"updatedAt\":"<<wall()<<",\"batches\":[";
         bool comma=false;
         for(const auto &[key,b]:batches) {
             out<<(comma?",":"")<<"{\"phase\":"<<quote(key.first)<<",\"rows\":"<<key.second
@@ -407,19 +432,38 @@ class ExpertStats {
         if(!out) throw std::runtime_error("expert profile serialization failed");
         return out.str();
     }
+    static std::string hex(uint64_t value,int digits) {
+        std::string out;
+        for(int shift=4*digits-4;shift>=0;shift-=4) out+="0123456789abcdef"[(value>>shift)&15];
+        return out;
+    }
+    static std::string random_id() {
+        std::random_device source;
+        // The clock keeps two processes apart if their random numbers repeat.
+        const auto now=uint64_t(std::chrono::system_clock::now().time_since_epoch().count());
+        const uint64_t high=uint64_t(source())<<32|uint32_t(source()),low=uint64_t(source())<<32|uint32_t(source());
+        return hex(high^now,16)+hex(low,16);
+    }
     // A name of our own in the same folder, so that the rename stays atomic. Other files
     // are never touched, whatever they are called.
     static std::filesystem::path own_name(std::filesystem::path name) {
         // The platform random source can repeat (including all zeros on
         // some virtual machines). Never rely on it for writer separation.
         static std::atomic<uint64_t> sequence{0};
-        std::random_device source;
-        std::string id=".";
-        for(int i=0;i<4;i++) {
-            const auto word=uint32_t(source());
-            for(int shift=28;shift>=0;shift-=4) id+="0123456789abcdef"[(word>>shift)&15];
+        return name+="."+random_id()+"."+std::to_string(sequence.fetch_add(1,std::memory_order_relaxed))+".tmp";
+    }
+    static std::string describe(const ExpertIdentity &identity) {
+        const auto &sha=identity.model_sha256;
+        check(sha.empty() || (sha.size()==64 && sha.find_first_not_of("0123456789abcdef")==std::string::npos));
+        std::string out=",\"runId\":"+quote(random_id())+",\"startedAt\":"+std::to_string(wall())+
+            ",\"modelSha256\":"+(sha.empty()?"null":quote(sha))+",\"notCounted\":[\"draft\"],\"layers\":[";
+        for(size_t i=0;i<identity.layers.size();i++) {
+            const auto &l=identity.layers[i];
+            out+=std::string(i?",":"")+"{\"block\":"+std::to_string(l.block)+",\"experts\":"+std::to_string(l.experts);
+            if(l.experts) out+=",\"topK\":"+std::to_string(l.used)+",\"sharedExperts\":1";
+            out+=",\"fingerprint\":"+quote(hex(l.fingerprint,16))+"}";
         }
-        return name+=id+"."+std::to_string(sequence.fetch_add(1,std::memory_order_relaxed))+".tmp";
+        return out+"]";
     }
     void publish(const std::string &json,bool probe=false) {
         // A previous successful rename gives up ownership of its temporary
@@ -597,12 +641,12 @@ public:
     ExpertStats(const std::string &file,const std::string &model,const std::string &backend,
                 const std::string &arch,const std::string &path,int device,bool overlap,
                 int moved_block=-1,int first_moved=0,int peer_device=-1,int rollback=7,bool marks=false,
-                bool pair_counts=true):
+                bool pair_counts=true,const ExpertIdentity &identity={}):
         target(std::filesystem::u8path(file)),
         metadata("\"model\":"+quote(model)+",\"backend\":"+quote(backend)+",\"arch\":"+quote(arch)+
                  ",\"path\":"+quote(path)+",\"device\":"+std::to_string(device)+",\"overlap\":"+(overlap?"true":"false")+",\"pairs\":"+(pair_counts?"true":"false")+
                  (moved_block<0?"":",\"helper\":{\"block\":"+std::to_string(moved_block)+
-                  ",\"firstExpert\":"+std::to_string(first_moved)+",\"device\":"+std::to_string(peer_device)+"}")),
+                  ",\"firstExpert\":"+std::to_string(first_moved)+",\"device\":"+std::to_string(peer_device)+"}")+describe(identity)),
         moved(moved_block),first(first_moved),window(rollback),marked(marks),pairing(pair_counts) {
         check(rollback>=0 && rollback<64);
         check(!file.empty() && device>=0 && (moved<0 || (moved<64 && first>0 && first<experts && peer_device>=0 && peer_device!=device)));
