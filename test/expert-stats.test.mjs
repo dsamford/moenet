@@ -121,7 +121,7 @@ int main() {
 `);
   const exe=join(cwd,win?'probe.exe':'probe');
   const build=spawnSync(compiler,win?['/nologo','/std:c++17','/W4','/WX','/EHsc','/I'+include,'probe.cpp','/Fe:probe.exe']:
-    ['-std=c++17','-Wall','-Wextra','-Werror','-pthread','-I'+include,'probe.cpp','-o',exe],
+    ['-std=c++17','-Wall','-Wextra','-Wshadow','-Werror','-pthread','-I'+include,'probe.cpp','-o',exe],
     {cwd,encoding:'utf8',windowsHide:true,timeout:90000});
   assert.equal(build.status,0,build.stdout+build.stderr);
   const result=spawnSync(exe,[],{cwd,encoding:'utf8',windowsHide:true,timeout:30000});

@@ -186,12 +186,12 @@ class ExpertStats {
             if(helper) ++block.helper_batches;
         }
     }
-    std::string snapshot(count dropped,bool complete) const {
+    std::string snapshot(count lost,bool complete) const {
         std::ostringstream out;
         out.imbue(std::locale::classic());
         out.precision(12);
         out<<"{\"kind\":\"moenet-expert-stats-v1\","<<metadata<<",\"complete\":"<<(complete?"true":"false")
-           <<",\"droppedBatches\":"<<dropped<<",\"batches\":[";
+           <<",\"droppedBatches\":"<<lost<<",\"batches\":[";
         bool comma=false;
         for(const auto &[key,b]:batches) {
             out<<(comma?",":"")<<"{\"phase\":"<<quote(key.first)<<",\"rows\":"<<key.second
@@ -241,7 +241,7 @@ class ExpertStats {
         if(!out) throw std::runtime_error("expert profile serialization failed");
         return out.str();
     }
-    void publish(const std::string &text,bool probe=false) const {
+    void publish(const std::string &json,bool probe=false) const {
         auto temp=target;
         temp+=".tmp";
         // Left behind by a write that could not even clean up, such as after a lost mount.
@@ -258,10 +258,10 @@ class ExpertStats {
             namespace fs=std::filesystem;
             fs::permissions(temp,fs::perms::owner_read|fs::perms::owner_write);
 #endif
-            const auto bytes=std::fwrite(text.data(),1,text.size(),file);
+            const auto bytes=std::fwrite(json.data(),1,json.size(),file);
             const int closed=std::fclose(file);
             file=nullptr;
-            if(bytes!=text.size() || closed) throw std::runtime_error("expert profile write failed");
+            if(bytes!=json.size() || closed) throw std::runtime_error("expert profile write failed");
             if(probe) check(std::filesystem::remove(temp));
             else std::filesystem::rename(temp,target);
         } catch(...) {
