@@ -10,6 +10,7 @@
 #include <cmath>
 #include <cstdarg>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <limits>
 #include <map>
@@ -267,6 +268,11 @@ struct mnb_segment {
     float *logits = nullptr, *expert_w = nullptr, *latent = nullptr, *mid = nullptr, *low = nullptr, *z = nullptr, *shared = nullptr;
     uint32_t *pick = nullptr, *ids = nullptr;
     float *gate_p = nullptr, *score_e = nullptr;
+    // Private expert counts. With MNB_EXPERT_FILE each routed block of a batch has its own
+    // part of `ids`, so that the choices outlive the block. The host reads the same memory.
+    uint32_t *chosen = nullptr;  // where `ids` starts, or null without a list
+    uint32_t chosen_rows = 0;    // rows of a finished decode that nobody has read yet
+    bool listing = false;        // on from the first read, so warm-up is never listed
     float *iq_in = nullptr, *iq = nullptr, *iw = nullptr, *ik = nullptr, *score = nullptr, *prob = nullptr, *att = nullptr;
     uint32_t *picked = nullptr;
     float *t = nullptr, *lens = nullptr, *o = nullptr, *gated = nullptr;
@@ -514,7 +520,10 @@ struct mnb_segment {
             pick = scratch.get<uint32_t>(R * d.experts, "scratch");
             gate_p = floats(R * d.experts, "scratch");
             score_e = floats(R * d.experts, "scratch");
-            ids = scratch.get<uint32_t>(std::max(pairs, R), "scratch");
+            const char *profile = std::getenv("MNB_EXPERT_FILE");
+            const bool list = profile && *profile;
+            ids = scratch.get<uint32_t>(std::max(pairs * (list ? routed_blocks() : 1), R), "scratch");
+            if (list) chosen = ids;
             expert_w = floats(pairs, "scratch");
             latent = floats(R * d.latent, "scratch");
             mid = floats(std::max(pairs, R) * d.expert_width, "scratch");
@@ -551,6 +560,8 @@ struct mnb_segment {
         need_ready();
         if (pos > d.capacity) fail("position %u is beyond the capacity %u", pos, d.capacity);
         dev->wait();
+        chosen_rows = 0;
+        if (chosen) ids = chosen;
         for (layer &l : layers) {
             if (l.desc.mixer == MNB_MIXER_ATTENTION) {
                 if (!pos) continue;  // positions at and after the end are never read before they are written
@@ -711,6 +722,34 @@ struct mnb_segment {
     void send(const float *in, float *to, size_t n) { dev->wait(); std::memcpy(to, in, n * 4); }
     void receive(const float *from, float *out, size_t n) { dev->wait(); std::memcpy(out, from, n * 4); }
 
+    size_t routed_blocks() const {
+        size_t n = 0;
+        for (const layer &l : layers) n += l.desc.ffn == MNB_FFN_ROUTED;
+        return n;
+    }
+
+    // Ids only, no times. Each decode can be read once.
+    int read_experts(mnb_expert_sink_v2_fn sink, void *context) {
+        if (!sink) {
+            if (listing || !chosen) return -1;
+            listing = true;
+            chosen_rows = 0;
+            return 0;
+        }
+        if (!chosen_rows) return -1;
+        const uint32_t rows = chosen_rows;
+        chosen_rows = 0;
+        std::vector<int32_t> row((size_t) rows * d.experts_used);
+        const uint32_t *at = chosen;
+        for (const layer &l : layers) {
+            if (l.desc.ffn != MNB_FFN_ROUTED) continue;
+            std::copy_n(at, row.size(), row.begin());
+            if (sink(context, l.desc.block, rows, d.experts_used, row.data(), -1, -1, -1)) return -1;
+            at += row.size();
+        }
+        return 0;
+    }
+
     void decode(uint32_t pos, uint32_t rows, const float *in, float *out) {
         need_ready();
         if (broken) fail("a decode failed: reset the segment first");
@@ -718,11 +757,19 @@ struct mnb_segment {
         if (pos != end) fail("position %u does not continue at %u", pos, end);
         if (!rows || rows > d.max_rows || rows > d.capacity - pos) fail("bad row count %u at position %u", rows, pos);
         broken = true;
+        chosen_rows = 0;
+        if (chosen) ids = chosen;
         const size_t n = (size_t) rows * d.width * d.streams;
         timed(nullptr);
         send(in, x, n);
-        for (layer &l : layers) { block(l, pos, rows); dev->gpu->flush(); }
+        for (layer &l : layers) {
+            block(l, pos, rows);
+            dev->gpu->flush();
+            if (listing && l.desc.ffn == MNB_FFN_ROUTED) ids += (size_t) rows * d.experts_used;
+        }
+        if (chosen) ids = chosen;
         receive(x, out, n);
+        if (listing) chosen_rows = rows;
         end = pos + rows;
         floor = std::max(floor, end > d.max_rollback ? end - d.max_rollback : 0);
         broken = false;
@@ -750,6 +797,10 @@ struct mnb_segment {
     void check(const mnb_check_args &c) {
         need_ready();
         if (!c.rows || c.rows > d.max_rows || !c.in || !c.out) fail("bad check arguments");
+        // Diagnostic kernels reuse the ID workspace. Never publish their
+        // values as an unread decode, including after a failed batch.
+        chosen_rows = 0;
+        if (chosen) ids = chosen;
         layer *l = nullptr;
         for (layer &v : layers) if (v.desc.block == c.block) l = &v;
         if (!l) fail("block %d is not in this segment", c.block);
@@ -1231,6 +1282,9 @@ int mnb_segment_decode(mnb_segment *s, uint32_t pos, uint32_t rows, const float 
 int mnb_segment_rollback(mnb_segment *s, uint32_t pos) { return s ? guard(s->dev, [&] { s->rollback(pos); }) : -1; }
 int mnb_segment_seek(mnb_segment *s, uint32_t pos) { return s ? guard(s->dev, [&] { s->reset(pos); }) : -1; }
 int mnb_segment_warm(mnb_segment *s) { return s ? guard(s->dev, [&] { s->warm(); }) : -1; }
+MNB_EXPORT int mnb_expert_read_v2(mnb_segment *s, mnb_expert_sink_v2_fn sink, void *context) {
+    return s ? guard(s->dev, [&] { if (s->read_experts(sink, context)) fail("no expert list to read"); }) : -1;
+}
 int mnb_segment_memory(mnb_segment *s, mnb_memory *memory) {
     if (!s) return -1;
     return guard(s->dev, [&] {

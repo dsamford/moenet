@@ -17,9 +17,16 @@ inline std::string first_error(const std::string &text) {
     const size_t from = at ? text.rfind('\n', at) + 1 : 0;  // 0 if there is no line before
     std::string line = text.substr(from, text.find('\n', from) - from);
     at = line.find("error:");
-    const size_t folder = at == std::string::npos ? at : line.rfind('/', at);
+    const size_t folder = at == std::string::npos ? at : line.find_last_of("/\\", at);
     if (folder != std::string::npos) line.erase(0, folder + 1);
-    return line.size() > 240 ? line.substr(0, 237) + "..." : line;
+    // Framework diagnostics can also quote a private file name in the message,
+    // including paths with spaces. Don't try to guess where the name ends.
+    if (line.find_first_of("/\\") != std::string::npos) return "Metal diagnostic omitted (contains a path)";
+    for (char &c : line) if ((unsigned char)c < 32 || c == 127) c = ' ';
+    if (line.size() <= 240) return line;
+    size_t end = 237;
+    while (end && (line[end] & 0xc0) == 0x80) --end;
+    return line.substr(0, end) + "...";
 }
 
 struct facts {
