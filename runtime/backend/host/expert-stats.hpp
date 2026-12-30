@@ -8,7 +8,9 @@
 #pragma once
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <bitset>
+#include <cerrno>
 #include <chrono>
 #include <cmath>
 #include <condition_variable>
@@ -37,10 +39,13 @@ namespace mnb {
 class ExpertPhases {
     bool warming;
     int boundary;
+    const bool marked; // the launcher marks where every stream starts and ends
 public:
-    ExpertPhases(bool long_warmup,int prompt):warming(long_warmup),boundary(prompt){}
+    ExpertPhases(bool long_warmup,int prompt,bool marks=false):warming(long_warmup || marks),boundary(prompt),marked(marks) {}
+    void start(int prompt) {warming=false; boundary=prompt;}
+    void end() {warming=true;}
     const char *next(bool first,int pos,int rows) {
-        if(!first && !pos) warming=false;
+        if(!first && !pos && !marked) warming=false;
         if(warming) return "warmup";
         if(!boundary || (pos<boundary && pos+rows>boundary)) return "inference";
         return pos>=boundary?"verify":"prefill";
@@ -101,9 +106,12 @@ class ExpertStats {
     };
     struct Batch {
         std::string phase;
-        int rows=0,rollback=0;
+        int rows=0,rollback=0,pos=-1; // pos<0: unknown, only the batch tables count it
         count revision=0; // of the recorder when this batch was queued
         double decode_ms=0;
+        enum {ROWS,START,END} kind=ROWS;
+        int value=0; // rows and START: prompt length, 0 if unknown. END: final position
+        bool gap=false; // a batch before this one was left out
         std::vector<Route> routes;
     };
     struct Block {
@@ -143,13 +151,148 @@ class ExpertStats {
         }
     };
     struct Service {Times time; count rollback=0;};
+
+    // ---- rows by stream and since loading ----
+    // Evaluated: every row the cards computed, the load. Kept: rows that stayed in the
+    // text. A row is undecided while a rollback can still reach it. The rest was rejected.
+    enum Phase {PREFILL,VERIFY,INFERENCE,PHASES};
+    struct Demand {
+        count evaluated_rows=0,kept_rows=0,undecided_rows=0;
+        std::array<count,experts> evaluated{},kept{};
+    };
+    using Demands=std::map<std::pair<int,int>,Demand>; // block, phase
+    struct Held { // one row that may still be rolled back
+        struct Choice {int block,k; std::array<int16_t,10> ids;};
+        int pos;
+        Phase phase;
+        std::vector<Choice> choices;
+    };
+    struct Stream {
+        count number=0;
+        int64_t started=0,updated=0;
+        int prompt=0,final_pos=-1,top=0;
+        bool open=true,complete=true;
+        Demands demand;
+        std::deque<Held> held; // ascending positions
+    };
+    static constexpr size_t shown_streams=5; // the last one and four before it
+    Demands totals;
+    std::deque<Stream> streams;
+    count stream_count=0;
+
+    static int64_t wall() {
+        using namespace std::chrono;
+        return duration_cast<milliseconds>(system_clock::now().time_since_epoch()).count();
+    }
+    Stream *running() {return !streams.empty() && streams.back().open?&streams.back():nullptr;}
+    template<class F> void both(Stream &s,int block,Phase phase,F f) {
+        f(s.demand[{block,phase}]);
+        f(totals[{block,phase}]);
+    }
+    void settle(Stream &s,const Held &row,bool kept) {
+        for(const auto &c:row.choices) both(s,c.block,row.phase,[&](Demand &d) {
+            --d.undecided_rows;
+            if(!kept) return;
+            ++d.kept_rows;
+            for(int i=0;i<c.k;i++) ++d.kept[size_t(c.ids[size_t(i)])];
+        });
+    }
+    void finish(int final) {
+        auto *s=running();
+        if(!s) return;
+        // A position that this stream cannot have ended at decides nothing.
+        const int end=s->held.empty()?s->top:s->held.back().pos+1;
+        // EXS1 uses zero when the request did not finish. Even for a short
+        // stream an end cannot reject the known prompt itself.
+        if(final>0 && final>=s->prompt && final<=end && final>=s->top-window) {
+            s->final_pos=final;
+            for(const auto &row:s->held) settle(*s,row,row.pos<final);
+        }
+        s->held.clear(); // without a final position these rows stay undecided
+        s->open=false;
+        s->updated=wall();
+    }
+    void begin(int prompt) {
+        finish(-1);
+        streams.emplace_back();
+        auto &s=streams.back();
+        s.number=++stream_count;
+        s.started=s.updated=wall();
+        s.prompt=prompt;
+        if(streams.size()>shown_streams) streams.pop_front();
+    }
+    void follow(const Batch &b) {
+        if(b.pos<0 || b.phase=="warmup") return;
+        // Without marks a stream starts at position 0.
+        if(!marked && !b.pos) begin(b.value);
+        auto *s=running();
+        if(!s) return;
+        if(b.pos<s->top-window) { // the batch at position 0 was left out
+            if(marked) return;
+            begin(b.value);
+            s=running();
+            s->complete=false;
+        }
+        s->updated=wall();
+        while(!s->held.empty() && s->held.back().pos>=b.pos) {
+            settle(*s,s->held.back(),false);
+            s->held.pop_back();
+        }
+        for(int t=0;t<b.rows;t++) {
+            const int pos=b.pos+t;
+            Held row{pos,!s->prompt?INFERENCE:pos<s->prompt?PREFILL:VERIFY,{}};
+            for(const auto &r:b.routes) {
+                Held::Choice c{r.block,r.k,{}};
+                for(int i=0;i<r.k;i++) c.ids[size_t(i)]=int16_t(r.ids[size_t(t*r.k+i)]);
+                both(*s,r.block,row.phase,[&](Demand &d) {
+                    ++d.evaluated_rows;
+                    ++d.undecided_rows;
+                    for(int i=0;i<c.k;i++) ++d.evaluated[size_t(c.ids[size_t(i)])];
+                });
+                row.choices.push_back(c);
+            }
+            s->held.push_back(std::move(row));
+        }
+        // The window counts from the furthest position, as in the backends.
+        s->top=std::max(s->top,b.pos+b.rows);
+        while(!s->held.empty() && s->held.front().pos<s->top-window) {
+            settle(*s,s->held.front(),true);
+            s->held.pop_front();
+        }
+    }
+    static void print(std::ostream &out,const Demands &demand) {
+        static const char *names[]={"prefill","verify","inference"};
+        out<<"[";
+        bool comma=false;
+        for(const auto &[key,d]:demand) {
+            out<<(comma?",":"")<<"{\"block\":"<<key.first<<",\"phase\":\""<<names[key.second]
+               <<"\",\"evaluatedRows\":"<<d.evaluated_rows<<",\"keptRows\":"<<d.kept_rows
+               <<",\"undecidedRows\":"<<d.undecided_rows;
+            histogram(out,"evaluated",d.evaluated);
+            histogram(out,"kept",d.kept);
+            out<<"}";
+            comma=true;
+        }
+        out<<"]";
+    }
+    static void histogram(std::ostream &out,const char *name,const std::array<count,experts> &values) {
+        out<<",\""<<name<<"\":[";
+        for(size_t i=0;i<values.size();i++) out<<(i?",":"")<<values[i];
+        out<<"]";
+    }
     std::map<std::pair<std::string,int>,Service> batches;
     std::map<std::tuple<int,std::string,int>,Block> blocks;
     std::map<std::pair<int,std::string>,Pairs> pairs;
     const std::filesystem::path target;
     const std::string metadata;
     const int moved,first;
+    const int window; // the furthest a rollback reaches back
+    const bool marked; // the launcher marks where every stream starts and ends
     void aggregate(const Batch &b) {
+        if(auto *s=b.gap?running():nullptr) s->complete=false;
+        if(b.kind==Batch::START) return begin(b.value);
+        if(b.kind==Batch::END) return finish(b.value);
+        follow(b);
         auto &service=batches[{b.phase,b.rows}];
         service.time.add(b.decode_ms);
         service.rollback+=count(b.rollback);
@@ -219,16 +362,11 @@ class ExpertStats {
                 out<<",\"overlapMs\":";
                 b.overlap_time.print(out);
             }
-            const auto histogram=[&](const char *name,const std::array<count,experts> &values) {
-                out<<",\""<<name<<"\":[";
-                for(size_t i=0;i<values.size();i++) out<<(i?",":"")<<values[i];
-                out<<"]";
-            };
-            histogram("activationCounts",b.activations);
-            histogram("rowMaxCounts",b.row_max);
-            histogram("batchMaxCounts",b.batch_max);
-            histogram("batchMinCounts",b.batch_min);
-            histogram("batchPresence",b.presence);
+            histogram(out,"activationCounts",b.activations);
+            histogram(out,"rowMaxCounts",b.row_max);
+            histogram(out,"batchMaxCounts",b.batch_max);
+            histogram(out,"batchMinCounts",b.batch_min);
+            histogram(out,"batchPresence",b.presence);
             out<<"}";
             comma=true;
         }
@@ -240,6 +378,25 @@ class ExpertStats {
             out<<"}";
             comma=true;
         }
+        out<<"],\"totals\":";
+        print(out,totals);
+        out<<",\"streams\":[";
+        comma=false;
+        for(const auto &s:streams) {
+            const auto known=[&](const char *name,int value,bool is) {
+                out<<",\""<<name<<"\":";
+                if(is) out<<value; else out<<"null";
+            };
+            out<<(comma?",":"")<<"{\"stream\":"<<s.number<<",\"open\":"<<(s.open?"true":"false")
+               <<",\"startedAt\":"<<s.started<<",\"updatedAt\":"<<s.updated
+               <<",\"complete\":"<<(s.complete?"true":"false");
+            known("promptTokens",s.prompt,s.prompt>0);
+            known("finalPosition",s.final_pos,s.final_pos>=0);
+            out<<",\"blocks\":";
+            print(out,s.demand);
+            out<<"}";
+            comma=true;
+        }
         out<<"]}\n";
         if(!out) throw std::runtime_error("expert profile serialization failed");
         return out.str();
@@ -247,24 +404,32 @@ class ExpertStats {
     // A name of our own in the same folder, so that the rename stays atomic. Other files
     // are never touched, whatever they are called.
     static std::filesystem::path own_name(std::filesystem::path name) {
+        // The platform random source can repeat (including all zeros on
+        // some virtual machines). Never rely on it for writer separation.
+        static std::atomic<uint64_t> sequence{0};
         std::random_device source;
         std::string id=".";
         for(int i=0;i<4;i++) {
             const auto word=uint32_t(source());
             for(int shift=28;shift>=0;shift-=4) id+="0123456789abcdef"[(word>>shift)&15];
         }
-        return name+=id+".tmp";
+        return name+=id+"."+std::to_string(sequence.fetch_add(1,std::memory_order_relaxed))+".tmp";
     }
     void publish(const std::string &json,bool probe=false) {
         // A previous successful rename gives up ownership of its temporary
         // name. Never remove a path before this attempt's exclusive create.
-        const auto temp=own_name(target);
+        std::filesystem::path temp;
         std::FILE *file=nullptr;
+        for(int attempt=0;attempt<8;attempt++) {
+            temp=own_name(target);
 #ifdef _WIN32
-        _wfopen_s(&file,temp.c_str(),L"wbx");
+            const auto error=_wfopen_s(&file,temp.c_str(),L"wbx");
 #else
-        file=std::fopen(temp.c_str(),"wbx");
+            file=std::fopen(temp.c_str(),"wbx");
+            const auto error=errno;
 #endif
+            if(file || error!=EEXIST) break;
+        }
         if(!file) throw std::runtime_error("cannot create private expert profile");
         try {
 #ifndef _WIN32
@@ -309,21 +474,25 @@ class ExpertStats {
     std::condition_variable changed;
     std::deque<Batch> queue;
     std::string text; // the snapshot that the file thread should write next
-    bool stop=false,counted=false,busy=false,final=false; // final: `text` is the last try
+    bool stop=false,counted=false,busy=false,last_try=false; // last_try: no further attempt to write `text`
+    bool lost_rows=false; // the next queued item follows a batch that was left out
     bool dirty=false,failed=false,warned_write=false,warned_drop=false; // dirty: the file misses something
     // Every change that the file should show raises the revision: a queued batch, a batch
     // left out, the end of counting, a failed write. The others are revisions as well:
     // what a flush asked for, what the newest snapshot has, what the disk was given.
     count revision=0,requested=0,offered=0,tried=0,dropped=0;
-    clock::time_point idle{},periodic{};
+    clock::time_point periodic{};
     std::thread counter,writer;
     static void warn(const char *what) {std::fprintf(stderr,"MOENET_GPU_EXPERT_WARNING %s\n",what);}
+
+    // How old the file may become while the model runs, also without a pause.
+    static constexpr std::chrono::milliseconds interval{2000};
 
     // These need the lock.
     // What a snapshot taken now would have: all changes before the oldest waiting batch.
     count counted_to() const {return queue.empty()?revision:queue.front().revision-1;}
     void mark() {
-        if(!dirty) periodic=clock::now()+std::chrono::seconds(30);
+        if(!dirty) periodic=clock::now()+interval;
         dirty=true;
     }
     void give_up() {
@@ -332,16 +501,22 @@ class ExpertStats {
         queue.clear();
         ++revision;
         mark();
-        idle=clock::now();
+        periodic=clock::now();
         warn("COUNTING_STOPPED the profile is incomplete");
         changed.notify_all();
     }
+    void push(Batch &&b) {
+        b.gap=lost_rows;
+        b.revision=++revision;
+        lost_rows=false;
+        queue.push_back(std::move(b));
+        changed.notify_all();
+    }
     void not_written() {
-        if(!final) { // the next snapshot has everything
+        if(!last_try) { // the next snapshot has everything
             ++revision;
             mark();
         }
-        idle=clock::now()+std::chrono::seconds(2);
         if(warned_write) return;
         warned_write=true;
         warn("PROFILE_NOT_WRITTEN counting goes on, writing will be tried again");
@@ -353,12 +528,12 @@ class ExpertStats {
             const bool ending=stop && queue.empty();
             const auto now=clock::now();
             // A snapshot waits for the previous one to reach the disk.
-            if(dirty && !busy && (ending || (requested>offered && counted_to()>=requested) ||
-                                  now>=periodic || (queue.empty() && now>=idle))) {
+            if(dirty && !busy && (ending || (requested>offered && counted_to()>=requested) || now>=periodic)) {
                 const count lost=dropped,at=counted_to();
+                if(auto *s=failed || (lost_rows && queue.empty())?running():nullptr) s->complete=false;
                 const bool complete=!failed && !lost;
                 dirty=false;
-                final=ending;
+                last_try=ending;
                 guard.unlock();
                 std::string next;
                 try {next=snapshot(lost,complete);} catch(...) {}
@@ -372,7 +547,7 @@ class ExpertStats {
             if(queue.empty()) {
                 if(ending && !busy) return; // nothing dirty here
                 if(busy || !dirty) changed.wait(guard);
-                else changed.wait_until(guard,std::min(idle,periodic));
+                else changed.wait_until(guard,periodic);
                 continue;
             }
             const Batch b=std::move(queue.front());
@@ -384,7 +559,6 @@ class ExpertStats {
             if(!ok) give_up();
             if(failed) continue;
             mark();
-            idle=clock::now()+std::chrono::seconds(2);
         }
     }
     void store() {
@@ -404,16 +578,26 @@ class ExpertStats {
             changed.notify_all();
         }
     }
+    void mark_stream(decltype(Batch::kind) kind,int value) {
+        Batch b;
+        b.kind=kind;
+        b.value=value;
+        std::lock_guard<std::mutex> guard(lock);
+        if(failed) return;
+        push(std::move(b)); // also into a full queue
+        if(kind==Batch::END) requested=revision; // the result of a stream should not wait
+    }
 public:
     ExpertStats(const std::string &file,const std::string &model,const std::string &backend,
                 const std::string &arch,const std::string &path,int device,bool overlap,
-                int moved_block=-1,int first_moved=0,int peer_device=-1):
+                int moved_block=-1,int first_moved=0,int peer_device=-1,int rollback=7,bool marks=false):
         target(std::filesystem::u8path(file)),
         metadata("\"model\":"+quote(model)+",\"backend\":"+quote(backend)+",\"arch\":"+quote(arch)+
                  ",\"path\":"+quote(path)+",\"device\":"+std::to_string(device)+",\"overlap\":"+(overlap?"true":"false")+
                  (moved_block<0?"":",\"helper\":{\"block\":"+std::to_string(moved_block)+
                   ",\"firstExpert\":"+std::to_string(first_moved)+",\"device\":"+std::to_string(peer_device)+"}")),
-        moved(moved_block),first(first_moved) {
+        moved(moved_block),first(first_moved),window(rollback),marked(marks) {
+        check(rollback>=0 && rollback<64);
         check(!file.empty() && device>=0 && (moved<0 || (moved<64 && first>0 && first<experts && peer_device>=0 && peer_device!=device)));
         if(std::filesystem::exists(target)) throw std::runtime_error("expert profile already exists");
         // Check the same exclusive create and cleanup path before reporting
@@ -481,7 +665,12 @@ public:
         r.overlap_ms=overlap_ms;
         std::copy_n(ids,topK*rows,r.ids.data());
     }
-    void batch(int rows,double decode_ms,int rolled_back_rows,const char *phase) {
+    // The launcher's marks. prompt: number of tokens, 0 if unknown. final: how many
+    // positions belong to the text, zero or -1 if unknown.
+    void stream_start(int prompt) {mark_stream(Batch::START,prompt);}
+    void stream_end(int final) {mark_stream(Batch::END,final);}
+    // pos: position of the first row, which streams and kept rows need. prompt as above.
+    void batch(int rows,double decode_ms,int rolled_back_rows,const char *phase,int pos=-1,int prompt=0) {
         const auto p=phase_name(phase);
         check(rows>0 && rows<=16 && std::isfinite(decode_ms) && decode_ms>=0 && rolled_back_rows>=0);
         check(current.routes.empty() || (current.phase==p && current.rows==rows));
@@ -489,6 +678,8 @@ public:
         current.phase=p;
         current.rollback=rolled_back_rows;
         current.decode_ms=decode_ms;
+        current.pos=pos;
+        current.value=prompt;
         Batch next=std::move(current);
         current=Batch{};
         std::lock_guard<std::mutex> guard(lock);
@@ -497,6 +688,7 @@ public:
         if(queue.size()>=32) {
             ++dropped;
             ++revision;
+            lost_rows=true;
             mark();
             if(!warned_drop) {
                 warned_drop=true;
@@ -504,9 +696,7 @@ public:
             }
             return;
         }
-        next.revision=++revision;
-        queue.push_back(std::move(next));
-        changed.notify_all();
+        push(std::move(next));
     }
     // Waits until the file shows everything that happened before this call, or one more
     // attempt to write it has failed.
