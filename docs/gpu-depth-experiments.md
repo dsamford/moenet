@@ -22,7 +22,7 @@ The `marginal` controller samples adjacent widths and estimates the incremental 
 
 ## Sending ahead of the reply
 
-> **Experimental and off by default.** In one lab run it gained 6% on chat answers over a long link. Without a long round trip it is much slower. See [what is not tested](#not-tested).
+> **Experimental and off by default.** It gained about 6% over `fixed-4` in one live trial over the internet, on a single text. Without a long round trip it is much slower. See [what is not tested](#not-tested).
 
 Normally the coordinator drafts, sends one batch and waits. Over the internet that wait costs a full round trip per batch. `--draft ahead` keeps going instead: the MTP head drafts on from its own predicted state, and the next batch leaves before the previous reply is back.
 
@@ -59,7 +59,16 @@ A position outside the kept batches stops the run with an error.
 
 ### Measured
 
-In a lab on two R9700s, with a Linux coordinator using Vulkan on the first one and a simulated round trip of 42 ms at 265 Mbit/s. Greedy chat answers of up to 300 tokens, **one run each** on a busy machine, in tokens per second:
+**Live, over the internet.** Windows coordinator on an RTX 5090 with CUDA for its layers and the draft model, two R9700s with HIP workers, int8 expert inputs. 16,384 prompt and 4,096 output tokens, the extended handover text, two alternating runs each in tokens per second:
+
+| Policy | Run 1 | Run 2 | Mean |
+|---|---:|---:|---:|
+| `fixed-4` | 39.7 | 39.0 | 39.4 |
+| `ahead-1-2` | 42.4 | 41.0 | **41.7** |
+
+That is 6% more. Every run ended without an error. An `ahead` request used 2,351 replies, 1,077 of them with a wrong guess, and threw 3,222 batches away. This is one text and two runs, so other texts can gain more, less or nothing.
+
+**Lab.** On two R9700s, with a Linux coordinator using Vulkan on the first one and a simulated round trip of 42 ms at 265 Mbit/s. Greedy chat answers of up to 300 tokens, **one run each** on a busy machine, in tokens per second:
 
 | Workers | Prompts | `fixed-3` | `adaptive` | `ahead-1-2` | `ahead-1-4` | `ahead-3-3` |
 |---|---:|---:|---:|---:|---:|---:|
@@ -67,18 +76,17 @@ In a lab on two R9700s, with a Linux coordinator using Vulkan on the first one a
 | Vulkan | 2 | 24.3 | | **27.7** | | 24.5 |
 | HIP, no added delay | 2 | **72.5** | | 47.3 | | |
 
-- Against `fixed-3` with HIP workers, `ahead-1-2` gained 6% overall and between -1% and +14% per prompt. `fixed-4`, today's default, was not part of this comparison.
+- Against `fixed-3` with HIP workers, `ahead-1-2` gained 6% overall and between -1% and +14% per prompt. `fixed-4` was not part of this comparison.
 - It gained most where few guesses are right. It computed 3.6 rows per token instead of 1.6.
 - All settings gave the same tokens. Logit hashes differed only at the last token of some answers, where the final batch had another number of rows.
 
 ### Not tested
 
-- A Windows coordinator, or an RTX 5090.
-- CUDA and SYCL workers in a session that sends ahead.
-- A real internet route. Lost packets and a slower upload could cost more here than with waiting.
+- Different kinds of text over a real internet route. The live trial used one.
 - Sampling. Every run was greedy.
+- SYCL workers in a session that sends ahead, and CUDA workers on the far side of the link.
+- A route with noticeable packet loss or a slow upload. Both could cost more here than with waiting.
 - The packed link formats together with sending ahead.
-- A complete run through registration and `run` on real GPUs. The lab started the workers and the coordinator directly, and the automatic test of a whole session uses stand-ins for them.
 
 ### In the report
 
