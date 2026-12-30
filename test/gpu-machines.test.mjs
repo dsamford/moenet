@@ -1032,7 +1032,9 @@ test('Flash auto assigns both enrolled sites in the requested order and runs wit
       for(const site of ['lab','p620']) {
         const state=join(l.root,site),config={site,coordinator:false,modelDir:state,bin:state,manifestSha256:pin,peerLinks:site==='p620'||direct};
         const job=connectFlash({state,config,signal:stop.signal,keep:true,onResult:r=>answers[site].push(r)},
-          {probe,run,beating,marks:async()=>undefined,peerOptions:{address6:()=>undefined},log:x=>l.logs.push(x)});
+          {probe,run,beating,marks:async()=>undefined,
+            // All three sites plan in this one process, which holds up a handshake for seconds.
+            peerOptions:{address6:()=>undefined,brokerLimitMs:15000},log:x=>l.logs.push(x)});
         job.catch(e=>{workerError??=e;});
         jobs.push(job);
         await waitFor(s=>s.flashOffers?.some(w=>w.id===ids[site]&&w.site===site));
