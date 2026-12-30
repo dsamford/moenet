@@ -23,6 +23,8 @@ The `coactivation` summary shows the number of pairs and events covered by the e
 
 Use `model`, `backend`, `arch`, `path`, `device` and `overlap` to distinguish profiles. The device is the process-local native ordinal. It can change across restarts or visibility settings. Map it to the physical GPU with the private inventory before comparing profiles. A split owner also has `helper` with the moved native block number, first delegated expert ID and helper device ordinal. Each worker contributes its own profile. A helper's counts live in the donor's block, so count each selection only once.
 
+`runId` is random for each process, and `startedAt` and `updatedAt` are its start and the time of the snapshot, in milliseconds since 1970. `modelSha256` is the digest that the launcher passed in `MNB_MODEL_SHA256`, or `null`. `layers` lists every block of the worker with its number in the model. A block without routed experts has `experts` 0. `fingerprint` is made from the name, type and size of each tensor and up to 8 KiB of its data. Different values mean different weights. Equal values are a good sign, not a proof. `notCounted` names the draft model, whose work is in none of the counts.
+
 ## Read the counters
 
 | Collection | Grouped by | Measurements |
@@ -64,7 +66,7 @@ Both consist of entries per block and phase:
 
 Rejected rows are `evaluatedRows - keptRows - undecidedRows`. The sum of `evaluated` is `evaluatedRows` times the experts per row, and `kept` works the same way. The phase is `prefill` for a row inside the prompt, `verify` after it and `inference` if the prompt length is unknown. A batch across the end of the prompt is divided here, but stays one `inference` batch in `blocks`. Warm-up is in neither list. A stream is `complete` only if none of its batches was left out.
 
-A stream starts with a batch at position 0. The last rows of a stream then stay undecided, and a short warm-up looks like a stream. A launcher that sets `MNB_EXPERT_FRAMES=1` can mark the streams instead. The worker prints `MOENET_GPU_EXPERT_FRAMES 1` when it is ready for the marks. A mark takes the place of a batch header on standard input and gets no reply. It has four 32-bit little-endian numbers: `0x31535845`, then 1 for start or 2 for end, then the prompt length (0 if unknown) or the final position, then 0. Everything outside a marked stream counts as warm-up. A final position that the stream cannot have ended at is ignored, and its last rows stay undecided.
+A stream starts with a batch at position 0. The last rows of a stream then stay undecided, and a short warm-up looks like a stream. A launcher that sets `MNB_EXPERT_FRAMES=1` can mark the streams instead. The worker prints `MOENET_GPU_EXPERT_FRAMES 1` when it is ready for the marks. A mark takes the place of a batch header on standard input and gets no reply. It has four 32-bit little-endian numbers: `0x31535845`, then 1 for start or 2 for end, then the prompt length or the final position (0 if unknown), then 0. Everything outside a marked stream counts as warm-up. A final position that the stream cannot have ended at is ignored, and its last rows stay undecided.
 
 ## Snapshot lifecycle
 
