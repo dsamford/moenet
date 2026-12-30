@@ -1,5 +1,5 @@
 # PowerShell 7 x64, VS 2022 C++ and CMake. Keep the stock b13735 installation intact.
-param([switch]$CoreOnly, [ValidateRange(1,16)][int]$Jobs = 1)
+param([switch]$CoreOnly, [ValidateRange(1,16)][int]$Jobs = 1, [switch]$CudaCoordinator)
 $ErrorActionPreference = 'Stop'
 Push-Location (Join-Path $PSScriptRoot '../..')
 try {
@@ -18,6 +18,11 @@ try {
     }
     node runtime/wan/patch.mjs
     if ($LASTEXITCODE -ne 0) { throw "Graph patch failed" }
+    if ($CudaCoordinator) {
+        if ($CoreOnly) { throw 'Choose -CudaCoordinator or -CoreOnly' }
+        & "$PSScriptRoot/build-coordinator.ps1" -Jobs $Jobs
+        return
+    }
     cmake -S .cache/llama.cpp-b13735 -B .cache/wan-build -G "Visual Studio 17 2022" -A x64 -DBUILD_SHARED_LIBS=ON -DGGML_BACKEND_DL=ON -DGGML_NATIVE=OFF -DGGML_CPU=ON -DGGML_CPU_ALL_VARIANTS=OFF -DGGML_SSE42=ON -DGGML_AVX=ON -DGGML_AVX2=ON -DGGML_BMI2=ON -DGGML_FMA=ON -DGGML_F16C=ON -DGGML_AVX_VNNI=OFF -DGGML_AVX512=OFF -DGGML_AVX512_VBMI=OFF -DGGML_AVX512_VNNI=OFF -DGGML_AVX512_BF16=OFF -DGGML_CPU_REPACK=OFF -DLLAMA_BUILD_COMMON=OFF -DLLAMA_BUILD_TOOLS=OFF -DLLAMA_BUILD_EXAMPLES=OFF -DLLAMA_BUILD_TESTS=OFF -DLLAMA_BUILD_APP=OFF -DLLAMA_BUILD_NUMBER=13735 -DLLAMA_BUILD_COMMIT=fd36a77cf "-DCMAKE_CXX_FLAGS=/EHsc /MP8"
     if ($LASTEXITCODE -ne 0) { throw "Configure failed" }
     $targets = @('llama','ggml-cpu')

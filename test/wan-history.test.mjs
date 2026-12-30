@@ -5,7 +5,7 @@ import {mkdtempSync,rmSync,writeFileSync} from 'node:fs';
 import {tmpdir} from 'node:os';
 import {join} from 'node:path';
 import {fileURLToPath} from 'node:url';
-import {lookupProposal} from '../runtime/wan/wan-history.mjs';
+import {aheadSuffix,lookupProposal} from '../runtime/wan/wan-history.mjs';
 import {wanMarginal} from '../runtime/wan/wan-marginal.mjs';
 import {maxDepth,methodFor,validate} from '../runtime/wan/decoder.mjs';
 import {draftOpportunities} from '../tools/gpu-draft-opportunities.mjs';
@@ -34,6 +34,11 @@ int main() {
         auto result=history_proposal(out,width);
         std::cout<<result.size()<<' ';
         for(auto t:result) std::cout<<t<<' ';
+        for(const auto &draft: {tokens{3,4,5,6},tokens{7,7,7,7},tokens{3,4,5}}) {
+            const auto extra=ahead_suffix(out,draft,width);
+            std::cout<<extra.size()<<' ';
+            for(auto t:extra) std::cout<<t<<' ';
+        }
     }
 }`);
   const exe=join(dir,win?'test.exe':'test');
@@ -49,6 +54,10 @@ int main() {
     const proposal=lookupProposal(out,out.length+width+1);
     seen.add(proposal.length);
     expected.push(proposal.length,...proposal);
+    for(const draft of [[3,4,5,6],[7,7,7,7],[3,4,5]]) {
+      const suffix=aheadSuffix(out,draft,width);
+      expected.push(suffix.length,...suffix);
+    }
     input.push([out.length,width,...out].join(' '));
   }
   const native=spawnSync(exe,[],{...opt,input:input.join('\n')+'\n'});

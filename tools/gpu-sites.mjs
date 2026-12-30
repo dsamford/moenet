@@ -8,13 +8,16 @@ import {join} from 'node:path';
 import {deviceMemory} from '../runtime/wan/gpu-memory.mjs';
 import {gpuBin} from '../runtime/wan/gpu-bin.mjs';
 import {admitCard} from '../runtime/wan/gpu-cards.mjs';
+import {coordinatorFor,decoderDirectory} from '../runtime/wan/cuda-coordinator.mjs';
 import {checkLayout} from '../runtime/wan/gpu-transfer.mjs';
 export {checkLayout};
 import {pathToFileURL} from 'node:url';
 import {gpuPlan,gpuRows,gpuDraftSelection,localNatives,localVramLimits,siteConfig} from './gpu-plan.mjs';
 import {decoderChoice,checkReplay} from '../runtime/wan/gpu-experiment.mjs';
+import {phaseFormats} from '../runtime/wan/link-format.mjs';
 import {summarizeWanCosts} from '../runtime/wan/wan-marginal.mjs';
 import {gpuRates} from './gpu-benchmark.mjs';
+import {qualityFixture,scoreQualityCase} from './quality-cases.mjs';
 import {scoreHandover} from './gpu-quality.mjs';
 import {stageCap,stageContext,stageFixture,validatePrefixes,controlIdentity,validateControl,firstPrefixDifference} from './native-long.mjs';
 import {parity} from './native-parity.mjs';
@@ -177,7 +180,11 @@ export async function preflight(config,tokens,checkingOnly,cache,outputCap=stage
     const {head}=gpuModel(plan.profile);
     await verify(config.head,head.bytes,head.sha256);
   }
-  return {plan,site,gpu:await probeInventory(config,plan),manifest,workers:workers.map(workerSummary)};
+  const gpu=await probeInventory(config,plan);
+  // Only the private, locally resolved worker objects carry the physical CUDA index.
+  const cuda=config.site==='windows'?coordinatorFor(config.windowsDevice,workers,gpu):undefined;
+  if(cuda) decoderDirectory(cuda);
+  return {plan,site,gpu,manifest,workers:workers.map(workerSummary),cuda};
 }
 
 export function referenceFor(report,fixture,profile) {
@@ -194,18 +201,20 @@ export function referenceFor(report,fixture,profile) {
 export function evidence(row,fixture,plan,owners,reference,policy=plan.draftPolicy,linkFormat='float32') {
   validatePrefixes(row,plan.promptTokens);
   const {tokens,logitHashes,text,stop,promptTokens,k,network,steps,prefixes}=row;
+  const {prefill:prefillFormat,decode:decodeFormat}=phaseFormats(linkFormat);
+  const formats=prefillFormat===decodeFormat?{}:{prefillFormat,decodeFormat};
   assert.equal(promptTokens,fixture.promptTokens);
   assert.equal(fixture.cap,plan.outputCap);
   if(policy==='prefix-replay') {
     assert.equal(tokens.length,plan.outputCap);
     assert.ok(row.diagnostic);
-  } else if(stop==='eog'&&plan.outputCap>stageCap) {
+  } else if(stop==='eog'&&(plan.outputCap>stageCap||fixture.qualityCase)) {
     assert.ok(tokens.length>0&&tokens.length<=plan.outputCap&&row.eog.includes(tokens.at(-1)));
   } else {
     assert.equal(tokens.length,plan.outputCap);
     assert.equal(stop,'cap');
   }
-  const adaptive=plan.draftMode!=='fixed',ahead=steps[0]?.batch!==undefined;
+  const adaptive=plan.draftMode!=='fixed',ahead=row.sendAhead!==undefined;
   assert.equal(k,decoderChoice(plan.draftMode,policy));
   assert.equal(owners[0].maxDraft??mtp.width,plan.maxDraft,'GPU owners and plan disagree on rollback');
   assert.equal(logitHashes.length,tokens.length);
@@ -242,7 +251,8 @@ export function evidence(row,fixture,plan,owners,reference,policy=plan.draftPoli
   });
   if(policy==='prefix-replay') return {
     kind:'moenet-prefix-replay-v1',strictGpu:true,context:plan.context,modelSha256:plan.modelSha256,
-    returnMode:owners[0].returnHead?'head':'full',linkFormat,
+    ...(row.cudaDraftStats&&{cudaDraftStats:row.cudaDraftStats}),
+    returnMode:owners[0].returnHead?'head':'full',linkFormat,...formats,
     headSha256:headByModel(plan.modelSha256).sha256,promptSha256:sha(fixture.inputs.check),promptTokens,coverage,prefixes,
     prefillRows:plan.prefillRows,logitHashes,predictions:tokens,diagnostic:row.diagnostic
   };
@@ -261,19 +271,22 @@ export function evidence(row,fixture,plan,owners,reference,policy=plan.draftPoli
     }
   }
   return {kind:'moenet-strict-gpu-v2',context:plan.context,strictGpu:true,modelSha256:plan.modelSha256,
+    ...(row.cudaDraftStats&&{cudaDraftStats:row.cudaDraftStats}),
     headSha256:headByModel(plan.modelSha256).sha256,promptSha256:sha(fixture.inputs.check),promptTokens,
+    ...(fixture.qualityCase&&{workload:'quality-suite',qualityCase:fixture.qualityCase}),
     ...(fixture.extended&&{workload:'extended-handover'}),prefillRows:plan.prefillRows,coverage,prefixes,tokens,logitHashes,text,stop,
     outputTokens:plan.outputCap,generatedTokens:tokens.length,draftMode:typeof k==='number'?'fixed':plan.draftMode,maxDraft:typeof k==='number'?k:plan.maxDraft,
     ...(policy&&{rollbackWindow:plan.maxDraft}),
     ...(adaptive&&{draftPolicy:policy??(ahead?k:'wan-v1')}),
-    returnMode:owners[0].returnHead?'head':'full',linkFormat,
+    returnMode:owners[0].returnHead?'head':'full',linkFormat,...formats,
     ...(ahead&&{sendAhead:{...row.sendAhead,discardedRows:network.discardedRows}}),
-    ...(policy&&!ahead&&{costByDepth:summarizeWanCosts(steps,[],owners[0].returnHead,linkFormat)}),
+    ...(policy&&!ahead&&{costByDepth:summarizeWanCosts(steps,[],owners[0].returnHead,decodeFormat)}),
     decodeSweeps:steps.length,
     draftHistogram:Array.from({length:(typeof k==='number'?k:plan.maxDraft)+1},(_,d)=>steps.filter(s=>s.draft===d).length),
-    steps:steps.map(({proposals,accepted,committed,trimmed,ms,targetMs,draftMs,commitMs,gaps,elapsedUs,draftUs,source,lookupUs,batch,ahead:sent,discarded,rows},i)=>({
-      position:groupPositions[ahead?batch-1:i+plan.prefillBatches],...(ahead&&{batch,ahead:sent,discarded,rows}),proposals,accepted,committed,trimmed,
+    steps:steps.map(({proposals,accepted,committed,trimmed,ms,targetMs,draftMs,commitMs,gaps,elapsedUs,draftUs,source,lookupUs,extendProposed,extendAccepted,batch,ahead:sent,discarded,rows,mtpDrafted},i)=>({
+      position:groupPositions[ahead?batch-1:i+plan.prefillBatches],...(ahead&&{batch,ahead:sent,discarded,rows,mtpDrafted}),proposals,accepted,committed,trimmed,
       ...(adaptive&&!ahead&&{gaps,elapsedUs,draftUs}),...(policy==='history'&&{source,lookupUs}),
+      ...(policy==='extend'&&{extendProposed,extendAccepted}),
       ms,targetMs,draftMs,commitMs})),
     localParity:comparison&&comparable?comparison.equal&&comparison.firstPrefixDifference===null:null,comparison};
 }
@@ -358,9 +371,10 @@ async function siteRun(values,channel,recorder,use) {
     return;
   }
   if(out&&await lstat(out).catch(e=>{if(e.code!=='ENOENT') throw e;})) throw Error('Choose a new report filename');
-  const fixture=await stageFixture(tokens,outputCap,values.extendedHandover);
+  const fixture=values.qualityCase===undefined?await stageFixture(tokens,outputCap,values.extendedHandover):
+    qualityFixture(values.qualityCase,tokens,outputCap);
   const ref=reference?referenceFor(await json(reference),fixture,config.profile):null;
-  const {plan,site,gpu,manifest,workers}=await use.check(config,tokens,check,channel?.cache,capacity,limits);
+  const {plan,site,gpu,manifest,workers,cuda}=await use.check(config,tokens,check,channel?.cache,capacity,limits);
   const warmPrefix=channel?.warmPrefix??(warmup&&outputCap>stageCap&&tokens>2048?
     Math.min(tokens,site.context-gpuWarmReserve(plan.maxDraft)):0);
   if(warmPrefix) for(const owner of site.owners) owner.warmPrefix=warmPrefix;
@@ -419,16 +433,14 @@ async function siteRun(values,channel,recorder,use) {
     route=await connectGpuSite(manifest,site,config.dir,use.worker,channel,pipeline);
     if(recorder) recorder.phase='warm-up';
     if(process.exitCode===130) return;
-    hub=await startCluster(owners,null,null,null,null,route);
-    const connected=performance.now();
+    // Only a locally opted-in source build may alternate decoder probes.
+    // Keep the worker chain alive, and open a new authenticated pipe for
+    // each decoder. Its first real batch at position zero resets the chain.
+    const lab=policy==='prefix-replay'&&cuda&&process.env.MOENET_REPLAY_LAB==='1'&&
+      (await json(values.replay)).labBackend!==undefined;
+    const attach=lab?(await import('../runtime/wan/replay-lab.mjs')).replayRoute(route):()=>route;
     const inputs={check:fixture.inputs.check};
-    decoder=await use.decoder(join(config.dir,manifest.spine),2,hub,config.head,inputs,site.context,
-      {demand:true,longCheck:true,prefixCheck:tokens,strictDevice:config.windowsDevice,pipeline,returnHead,warmup,warmPrefix,rows,maxDraft:plan.maxDraft,sendAhead:draftMode==='ahead',headLimit:gpuModel(plan.profile).head.bytes,
-        ...(recorder&&{observe:line=>{if(/^MOENET_GPU_(SHADERS|GRAPH) /.test(line)) recorder.line(0,line);}})});
-    recorder?.process(decoder.pid);
-    const ready=performance.now();
-    if(decoder.warmupBatches!==undefined&&decoder.warmupBatches!==hub.startupCalls)
-      throw Error('Incomplete native GPU warm-up');
+    let connected,ready,activeCuda=cuda;
     let number=0,review=channel?.review,task={out,fixture,ref,policy,replay:values.replay,linkFormat:values.linkFormat,requestedAt:channel?.requestedAt??started};
     while(task) {
       const reused=number>0;
@@ -439,21 +451,44 @@ async function siteRun(values,channel,recorder,use) {
       const k=decoderChoice(draftMode,task.policy);
       const tape=k==='prefix-replay'?await json(task.replay):undefined;
       if(k==='prefix-replay') checkReplay(tape,stage,effective,headByModel(effective.modelSha256).sha256);
+      if(tape?.labBackend!==undefined&&!lab) throw Error('Replay backend selection requires the local CUDA replay lab');
+      if(lab) {
+        if(!tape||!['ggml','native-q8','vulkan'].includes(tape.labBackend)) throw Error('Expected a replay lab tape');
+        activeCuda=tape.labBackend==='vulkan'?undefined:{...cuda,draftKernels:tape.labBackend};
+      }
+      if(!decoder||lab) {
+        await decoder?.close();
+        await hub?.close();
+        hub=await startCluster(owners,null,null,null,null,attach());
+        connected=performance.now();
+        decoder=await use.decoder(join(config.dir,manifest.spine),2,hub,config.head,inputs,site.context,
+          {demand:true,longCheck:true,prefixCheck:tokens,strictDevice:config.windowsDevice,cuda:activeCuda,pipeline,returnHead,
+            warmup:!reused&&warmup,warmPrefix:reused?0:warmPrefix,rows,maxDraft:plan.maxDraft,sendAhead:draftMode==='ahead',headLimit:gpuModel(plan.profile).head.bytes,
+            ...(lab&&{replayLab:true}),
+            ...(recorder&&{observe:line=>{if(/^MOENET_GPU_(SHADERS|GRAPH) /.test(line)) recorder.line(0,line);}})});
+        recorder?.process(decoder.pid);
+        ready=performance.now();
+        if(decoder.warmupBatches!==undefined&&decoder.warmupBatches!==hub.startupCalls)
+          throw Error('Incomplete native GPU warm-up');
+      }
       recorder?.set({outputCap:stage.cap,policy:task.policy,request:(channel.completed??0)+number+1,reused});
       if(recorder) recorder.software.decoderSha256=decoder.sha256;
       route.useFormat(task.linkFormat);
-      const row=await decoder.run('check',stage.cap,k,profiles.loopback,tape);
+      const row=await decoder.run('check',stage.cap,k,profiles.loopback,tape,undefined,phaseFormats(task.linkFormat).decode);
       const timings={placementMs:reused?0:channel?.placementMs??null,preflightMs:reused?0:preflightDone-started,
-        routeStartupMs:reused?0:connected-preflightDone,decoderReadyMs:reused?0:ready-connected,
+        routeStartupMs:reused?0:connected-preflightDone,decoderReadyMs:reused&&!lab?0:ready-connected,
         warmupMs:reused?0:decoder.warmupMs,startupBatches:reused?0:hub.startupCalls,
         inferenceMs:row.hostMs,nativeMs:row.wallMs,firstTokenMs:row.firstTokenMs,
         requestMs:performance.now()-task.requestedAt};
       const report={...evidence(row,stage,effective,owners,task.ref,task.policy,task.linkFormat),localGpuAtLaunch,workers:sessionWorkers(workers,channel?.peerWorkers??peerWorkers(undefined,config.linuxDevices)),
+        coordinator:activeCuda?{backend:'cuda',...activeCuda,overlap:activeCuda.overlap&&pipeline>1}:{backend:'vulkan',device:config.windowsDevice},
+        ...(lab&&{replayDecoderSha256:decoder.sha256}),
         pipeline:decoder.pipeline,warmup:decoder.warmup,warmupPrefix:decoder.warmupPrefix,
-        residency:{enabled:Boolean(channel?.resident),request:(channel?.completed??0)+(++number),reused,decoderPid:decoder.pid,capacity},
+        residency:{enabled:Boolean(channel?.resident),request:(channel?.completed??0)+(++number),reused,decoderPid:decoder.pid,capacity,
+          ...(lab&&{decoderReused:false})},
         ...(review&&{rebalance:review}),
         placement:channel?.placement??null,transfer:reused?null:channel?.transfer??null,timings,rates:tape?null:gpuRates(row),
-        quality:!tape&&stage.cap>stageCap?scoreHandover(stage,row):null};
+        quality:stage.qualityCase?scoreQualityCase(stage,row):!tape&&stage.cap>stageCap?scoreHandover(stage,row):null};
       await writeFile(task.out,JSON.stringify(report)+'\n',{flag:'wx'});
       console.log({timings,workers:report.workers,residency:report.residency,rates:report.rates,placement:report.placement?.layerCounts,
         prefillRows:report.prefillRows,pipeline:report.pipeline,draftMode:report.draftMode,decodeSweeps:report.decodeSweeps,
@@ -477,7 +512,8 @@ async function siteRun(values,channel,recorder,use) {
         if(await route.rebalance()) return {reload:true,next};
         review=channel.review;
       }
-      const nextStage=await stageFixture(tokens,next['output-tokens'],next.extendedHandover);
+      const nextStage=next.qualityCase===undefined?await stageFixture(tokens,next['output-tokens'],next.extendedHandover):
+        qualityFixture(next.qualityCase,tokens,next['output-tokens']);
       const nextRef=next.reference?referenceFor(await json(next.reference),nextStage,config.profile):null;
       task={out:next.out,fixture:nextStage,policy:next.policy,replay:next.replay,linkFormat:next.linkFormat,ref:nextRef,requestedAt:next.requestedAt};
     }

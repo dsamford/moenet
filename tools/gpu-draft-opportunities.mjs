@@ -35,7 +35,10 @@ export function draftOpportunities(report,{through}={}) {
   check(through===undefined||Number.isInteger(through)&&through>=2&&through<=outputTokens,
     'a --through token count between 2 and the requested output length');
   const end=Math.min(through??generatedTokens,generatedTokens);
-  const margins=steps.some(s=>s.gaps!==undefined);
+  check(!report.sendAhead,'a single-batch report, since chains can end without a bonus token');
+  // Verified history suffixes have no MTP confidence, so the counterfactual
+  // stopping rule cannot be applied to those proposals.
+  const margins=report.draftPolicy!=='extend'&&steps.some(s=>s.gaps!==undefined);
   const bin=()=>({attempted:0,accepted:0});
   const byProposal=Array.from({length:maxDraft},(_,i)=>({
     proposal:i+1,...bin(),compared:0,extraTokens:0,
@@ -121,7 +124,7 @@ export function draftOpportunities(report,{through}={}) {
     rounds,meanMsPerCommittedToken:perToken,byProposal,
     weakMargin:margins?{...gate,omittedBytesEachWay:gate.omittedRows*segmentRowBytes,
       breakEvenMsPerOmittedRow:ratio(gate.omittedExtraTokens*perToken,gate.omittedRows)}:
-      {available:false,reason:'This trace did not record draft margins.'},
+      {available:false,reason:report.draftPolicy==='extend'?'History extensions have no MTP margin.':'This trace did not record draft margins.'},
     lookup:{...lookup,meanMatched:ratio(lookup.matches,lookup.rounds),
       meanOriginalAccepted:ratio(lookup.originalAccepted,lookup.rounds),
       proposalDelta:lookup.proposed-lookup.originalProposed,matchDelta:lookup.matches-lookup.originalAccepted}};

@@ -60,18 +60,20 @@ REQUIRED = {
     "tools/compare-text.mjs", "tools/native-long.mjs", "tools/native-parity.mjs",
     "tools/paired-long.json", "tools/residential.json", "results/native-stage-16384.json",
     "tools/gpu-benchmark.mjs", "tools/gpu-quality.mjs",
+    "tools/quality-cases.mjs", "tools/gpu-quality-suite.mjs", "docs/gpu-quality-suite.md",
     "tools/gpu-plan.mjs", "tools/gpu-sites.mjs", "tools/gpu-setup.mjs",
     "docs/gpu-return-comparison.md", "runtime/wan/wan-history.mjs", "tools/gpu-return-comparison.mjs",
     "docs/gpu-depth-experiments.md", "docs/gpu-telemetry.md",
     "tools/gpu-cli.mjs", "tools/gpu-registration.mjs", "runtime/wan/gpu-transfer.mjs",
     "runtime/wan/wan-depth.mjs", "runtime/wan/wan-marginal.mjs", "runtime/wan/gpu-experiment.mjs", "runtime/wan/gpu-site.mjs", "runtime/wan/gpu-bin.mjs", "runtime/wan/gpu-env.mjs",
     "runtime/wan/gpu-native.mjs", "runtime/wan/gpu-cards.mjs", "runtime/wan/run-report.mjs", "runtime/wan/run-sampler.mjs", "tools/gpu-report.mjs",
+    "runtime/wan/wan-cost.mjs", "runtime/wan/cuda-coordinator.mjs", "docs/wan-cost.md", "docs/verified-ahead.md", "tools/wan-fit.mjs",
     "runtime/wan/lanes.mjs", "runtime/wan/gpu-memory.mjs", "runtime/wan/gpu-model.mjs", "runtime/wan/split.mjs",
     "examples/gpu-windows.json", "examples/gpu-linux.json",
     "examples/gpu-windows-2gpu.json", "examples/gpu-linux-2gpu.json",
 }
 RUNTIME = re.compile(r"(?:tools/gpu-[a-z0-9-]+\.mjs|runtime/wan/[a-z0-9-]+\.mjs)")
-PATCHES = {"compact-loader", "cpu-source", "gpu-guard", "local-state", "patch", "segment-graph"}
+PATCHES = {"compact-loader", "cpu-source", "cuda-draft-graph", "gpu-guard", "local-state", "patch", "segment-graph"}
 
 
 def sha(path):
@@ -99,7 +101,7 @@ def snapshot(oid):
     # The quickstart becomes the package README. Keep the native guides next
     # to each other and adjust their links back to the relocated quickstart.
     files["README.md"] = files.pop("docs/gpu-quickstart.md").replace(b"](native-", b"](docs/native-").replace(b"](mi50", b"](docs/mi50")
-    for guide in ("docs/native-windows.md", "docs/native-backends.md", "docs/native-sycl.md", "docs/linux-vulkan.md", "docs/mi50.md"):
+    for guide in ("docs/native-windows.md", "docs/native-backends.md", "docs/native-sycl.md", "docs/linux-vulkan.md", "docs/mi50.md", "docs/wan-cost.md"):
         files[guide] = files[guide].replace(b"](gpu-quickstart.md", b"](../README.md")
     files["notices/LICENSE-llama.cpp"] = (LLAMA / "LICENSE").read_bytes()
     for name in ("jsonhpp", "shaderc"):
@@ -111,17 +113,17 @@ def snapshot(oid):
 # them, even when the previous worker already supports shader diagnostics.
 def check_native(name, data):
     required = {
-        "moenet-decode.exe": (b"MOENET_RETURN_HEAD", b"invalid replay batch", b"MOENET_WARMUP", b"MOENET_PIPELINE", b"warmup", b"MOENET_GPU_ROWS", b"MOENET_GPU_DRAFTS"),
-        "moenet-segment.exe": (b"MOENET_TAIL_GGUF", b"MOENET_GPU_ROWS", b"MOENET_GPU_DRAFTS",),
+        "moenet-decode.exe": (b"costPolicyVersion", b"extendPolicyVersion", b"trueAheadVersion", b"MOENET_RETURN_HEAD", b"invalid replay batch", b"MOENET_WARMUP", b"MOENET_PIPELINE", b"warmup", b"MOENET_GPU_ROWS", b"MOENET_GPU_DRAFTS"),
+        "moenet-segment.exe": (b"MOENET_SEND_AHEAD", b"MOENET_TAIL_GGUF", b"MOENET_GPU_ROWS", b"MOENET_GPU_DRAFTS",),
         "llama.dll": (b"moenet_returns_head", b"moenet_submit", b"moenet_collect", b"moenet_phase", b"moenet_seed_prefix_rows"),
-        "moenet-segment-native": (b"--devices", b"MOENET_TAIL_GGUF", b"MOENET_GPU_MEMORY"),
-        "moenet-segment-native.exe": (b"--devices", b"MOENET_TAIL_GGUF", b"MOENET_GPU_MEMORY"),
+        "moenet-segment-native": (b"MOENET_SEND_AHEAD", b"--devices", b"MOENET_TAIL_GGUF", b"MOENET_GPU_MEMORY"),
+        "moenet-segment-native.exe": (b"MOENET_SEND_AHEAD", b"--devices", b"MOENET_TAIL_GGUF", b"MOENET_GPU_MEMORY"),
         # The launcher matches cards by the location function. NVFP4 experts need the FP4 path.
         "libmoenet_hip.so": (b"mnb_device_location",),
         # The search path lets it find a runtime installed by Intel's package.
         "libmoenet_sycl.so": (b"mnb_device_location", b"/opt/intel/oneapi/umf/", b"zeInitDrivers"),
         "moenet_cuda.dll": (b"mnb_device_location", b"fp4"),
-        "moenet-segment": (b"MOENET_TAIL_GGUF", b"MOENET_GPU_SHADERS", b"MOENET_GPU_ROWS", b"MOENET_GPU_DRAFTS"),
+        "moenet-segment": (b"MOENET_SEND_AHEAD", b"MOENET_TAIL_GGUF", b"MOENET_GPU_SHADERS", b"MOENET_GPU_ROWS", b"MOENET_GPU_DRAFTS"),
     }
     for marker in required.get(name, ()):
         if marker not in data:

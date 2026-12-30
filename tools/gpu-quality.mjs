@@ -139,6 +139,11 @@ const small='zero one two three four five six seven eight nine ten eleven twelve
 const tens='x x twenty thirty forty fifty sixty seventy eighty ninety'.split(' ');
 const numbers=Array.from({length:100},(_,n)=>small[n]??tens[Math.floor(n/10)]+(n%10?' '+small[n%10]:''));
 const spoken=new RegExp('\\b('+[...numbers].reverse().join('|')+')\\b','g');
+const withHours=/\b(?:0 )?([01]?\d|2[0-3]) (hundred|[0-5]?\d) (?:hours?|hrs?)\b/g;
+// Without "hours", require a time cue or field boundary and a complete
+// clock field. "Zero six" alone is incomplete, and a passenger count
+// immediately following the hour must never supply the minutes.
+const withoutHours=/(?:^|[,;.] *|\b(?:at|inspection|time)[:=]? )(?:0 )?([1-9]|1\d|2[0-3]) (hundred|[0-5]?\d)(?=[,;.!?]|$)/g;
 function inspectReadback(body,blocks,rows,id,conflicts) {
   const truth=rows.get(id);
   const marker=/\b(?:radio(?:\s+(?:read[ -]?back|confirmation))?|read[ -]?back)\s*[:=–—-]\s*/i.exec(body);
@@ -147,8 +152,10 @@ function inspectReadback(body,blocks,rows,id,conflicts) {
   const raw=normalize(readback).replace(/[-‐‑]/g,' ');
   const numeric=raw.replace(spoken,w=>String(numbers.indexOf(w)));
   const time=times(raw);
-  for(const [,h,m] of numeric.matchAll(/\b(?:0 )?([01]?\d|2[0-3]) (hundred|[0-5]?\d) (?:hours?|hrs?)\b/g))
-    time.push(h.padStart(2,'0')+':'+(m==='hundred'?'00':m.padStart(2,'0')));
+  for(const pattern of [withHours,withoutHours]) {
+    for(const [,h,m] of numeric.matchAll(pattern))
+      time.push(h.padStart(2,'0')+':'+(m==='hundred'?'00':m.padStart(2,'0')));
+  }
   const station=Array.from(rows.values(),r=>r.station).filter(name=>raw.includes(normalize(name)));
   const observed={station,time,passengers:counts(numeric,passengers,false),openBays:counts(numeric,openBays,false)};
   for(const [field,values] of Object.entries(observed)) {
