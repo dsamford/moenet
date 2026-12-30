@@ -151,7 +151,7 @@ const link=object({from:need(int(maxSites-1)),to:need(int(maxSites-1)),
   // Local network or internet: the result, which site decided it, and what this site said.
   network:object({class:oneOf(...linkClasses),reason:oneOf(...linkReasons),by:oneOf(...linkDeciders),own:oneOf(...linkClasses),ownReason:oneOf(...linkReasons)}),
   // Between two machines of a longer chain: the way that the frames took, and why not directly.
-  path:oneOf('direct','relay'),fallback:word,
+  path:oneOf('direct','relay'),fallback:word,standby:flag,
   // Values and headers of model frames only. A newer site can name a newer format.
   format:word,sentBytes:int(),receivedBytes:int(),packMs:num(0),unpackMs:num(0),
   tcp:object({rttMs:num(0),minRttMs:num(0),retransmits:int(),segments:int(),outOfOrder:int()})});

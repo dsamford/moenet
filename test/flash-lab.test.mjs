@@ -58,6 +58,16 @@ test('Flash places the ten GPU lab behind one WAN hop and matches physical devic
   }
 });
 
+test('excluded loan cards need neither free memory nor a matching native device',()=>{
+  const {probe,gpus,backends}=discovery();
+  gpus[3].freeBytes=0;
+  backends.find(b=>b.backend==='cuda').devices=[];
+  const excludeDevices=['Vulkan2','Vulkan3'];
+  const result=probe({excludeDevices});
+  assert.deepEqual(result.snapshot.devices.map(d=>d.id),gpus.map(d=>d.id).filter(id=>!excludeDevices.includes(id)));
+  assert.throws(()=>probe({devices:['Vulkan2'],excludeDevices}),/Conflicting/);
+});
+
 test('a missing B60 can be replaced by two local HIP moves on a fresh route',()=>{
   const input=fixture();
   input.sites[1].devices.splice(3,1);

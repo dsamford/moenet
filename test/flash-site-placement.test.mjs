@@ -118,6 +118,12 @@ test('Flash assembly shares the relay format policy, admits required sites and u
   await assert.rejects(run('plan',out,'--with','p620'),/assemble SETTINGS/);
   const {sites:chosen,fingerprint}=await assemble('--relay','--with','p620');
   assert.deepEqual(chosen,['coordinator','p620','lab']);
+  // Address sharing needs local consent. A routed file alone cannot grant it.
+  await assert.rejects(run('plan',out,'--peer-links'),/on flash run/);
+  const c=await save(join(dir,'windows.json'),{site:'coordinator',coordinator:true,approvedFingerprint:fingerprint});
+  const w=await save(join(dir,'p620-local.json'),{site:'p620',coordinator:false,approvedFingerprint:fingerprint});
+  await assert.rejects(run('run',out,c,'--out',out,'--peer-links'),/on --server/);
+  await assert.rejects(run('run',out,w,'--out',out,'--peer-address','localhost:5555'),/need --peer-links/);
   const {snapshot,options}=await read(out);
   assert.deepEqual(snapshot.include,['p620']);
   assert.equal(snapshot.sites[1].devices[0].layerMs,88);

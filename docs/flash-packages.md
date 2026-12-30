@@ -1,12 +1,12 @@
 # Flash trial packages
 
-These text-only trial packages include Node 22, the Moenet CLI and registration server, the Flash commands and native binaries. Keep the separate Nano engine installation for Nano inference. Installing an archive starts no service. Use the same Flash revision on both sites. Keep weights, TLS state, probes, prompts and reports outside the installation.
+These text-only trial packages include Node 22, the Moenet CLI and registration server, the Flash commands and native binaries. Keep the separate Nano engine installation for Nano inference. Installing an archive starts no service. Use the same Flash revision at every site. Keep weights, TLS state, prompts and reports outside the installation. After verification, use [automatic placement](#automatic-placement) for both two-site and multi-site sessions.
 
 ## Before running a package
 
 1. Get both archive SHA-256 values and the full 40-character Git commit from the trusted operator. Check the archive **before** extracting or running its Node executable. Use `Get-FileHash -Algorithm SHA256` on Windows or `sha256sum` on Linux. Extract into a fresh directory.
 2. From inside the package run the verifier with the expected commit. It checks the script and binary inventory, runs a small synthetic CPU check, plans 1,048,576 positions with the example inventory, and checks the CLI. It opens no listener and allocates no GPU.
-3. Use the same bundled Node for the remaining commands. Set `bin` to the absolute path to the package's bin directory. On Windows also set `decoderBin` to that directory for the default Vulkan coordinator.
+3. Use the packaged launchers for the remaining commands. On Windows set `bin` and `decoderBin` to the absolute path of the package's bin directory for the default Vulkan coordinator.
 
 ~~~powershell
 .\bin\node.exe tools\verify-flash.mjs --source COMMIT --smoke
@@ -53,25 +53,73 @@ If the verified package includes `bin/cuda`, an RTX 5090 can run the coordinator
 
 The worker stays in `bin`. The coordinator uses its own six files in `bin/cuda`. Select `"draftKernels": "ggml"` for standard CUDA MTP. To return to Vulkan, point `decoderBin` at `bin` and remove both `coordinatorBackend` and `draftKernels`. No Linux setting changes. Run the offline allocation check before requesting a session. Check the report's `coordinator.backend` and `coordinator.draftKernels`. Package verification checks the file set and compatibility markers. Only a real request tests GPU execution and output quality.
 
-## Serve a two-site trial
+## Automatic placement
 
-For multiple remote sites follow the [outbound relay guide](mistral-5-flash.md#outbound-only-flash-relay). Use matching relay-capable builds everywhere. Each remote enrolls once and dials the same port. A new MI50 needs a gfx906 HIP build and [offline qualification](mi50.md#first-flash-trial-on-a-shared-linux-host) before enrollment. The packaged command is `./moenet flash qualify local.json --state "$STATE" --pci "$PCI"`. Check the backend inventory first. A build targeting gfx1201 alone cannot qualify gfx906.
-
-Use the existing enrollment and private state directory. A server predating Flash needs one upgrade. Wait for any Nano session to finish and release its cards. Only one server may own a state directory and port. A new coordinator needs OpenSSL 3 or 4 on PATH or the Windows Git installation. A Linux site can host registration. The Flash decoder in this trial requires Windows.
-
-On Windows, choose the bind address and port available to the enrolled Linux worker. This example listens on every IPv4 interface. Restrict the firewall to the intended peers.
+**Windows hosts the coordinator.** Use one server and the existing private Nano state directory at each site. Finish any Nano session first. A new coordinator needs OpenSSL 3 or 4 on PATH or Git for Windows. Set `$BIND_IP` to the coordinator's local bind address and `$STATE` to its private state directory. Forward TCP 18442 only to Windows and restrict access to intended peers. Skip startup if the matching server is already running.
 
 ~~~powershell
-.\moenet.cmd --server --bind 0.0.0.0 --port 18442 --state "$STATE"
+.\moenet.cmd --server --bind "$BIND_IP" --port 18442 --state "$STATE" --peer-links
 ~~~
 
-On an **already enrolled worker**, skip enrollment. A new Linux worker uses the host and server certificate pin received over a trusted channel. The following signs a single machine identity and exits without loading weights, copying Nano files or starting a Nano worker. The separate Flash probe discovers the full inventory, including hosts with more than eight cards.
+**Linux offers capacity.** Use distinct site aliases. The following examples assume one enrolled lab with a [verified local split](#start-with-both-local-copies) and an optional new [qualified MI50](mi50.md#qualify-offline) on another machine. Each operator sets their own private `STATE`. Use separate model and state directories outside the package. On an enrolled worker, reuse its state and omit `--join`, `--port`, `--pin` and `--hostname`.
 
 ~~~sh
-./moenet --join "$HOST" --port 18442 --pin "$PIN" --enroll-only --state "$STATE"
+# Lab with all eligible cards available
+./moenet flash connect --site lab --state "$STATE" --model-dir "$SPLIT" --peer-links
 ~~~
 
-Check the hostname and code independently before using `moenet.cmd approve CODE --state DIR`. `list` and `watch` accept the same state option. The worker dials outbound on the original port. For this path omit both `listen` and `next`. Keep the route private and compare the planned fingerprint on both sites. Each operator must set the exact `approvedFingerprint` before running.
+For first enrollment get the Windows host and 64-hex certificate pin over a trusted channel. The example below permits the intermediate worker to fetch its assigned public layers. Read [download permissions](#download-permissions) before enabling it.
+
+~~~sh
+# New intermediate worker with one approved GPU and an empty or reusable cache
+./moenet flash connect --site middle --state "$STATE" --model-dir "$CACHE" \
+  --devices "$VK" --peer-links --fetch-layers --join "$HOST" --port 18442 --pin "$PIN"
+~~~
+
+In another Windows shell, use `.\moenet.cmd watch --state "$STATE"` and compare the reported hostname (defaults to site alias) and code independently with the operator. Only then run `.\moenet.cmd approve CODE --state "$STATE"`. Connecting authorizes the pinned coordinator to schedule inference within the worker's limits. Use trusted operators and non-sensitive prompts. Workers see activations. [Direct links](mistral-5-flash.md#direct-worker-links) require `--peer-links` on the server and each participating worker. All consenting workers can learn each other's addresses, including those with standby links. Omit it to stay on the Windows relay. Linux needs no forwarded port.
+
+By default workers offer all supported visible cards and free dedicated VRAM subject to saved caps. Specify `--devices Vulkan0,Vulkan1` or `--exclude-devices Vulkan2` to narrow the offer. A worker can lower its budget with `--vram-limit Vulkan0=14GiB`. The context ceiling defaults to 32,768 total positions. Larger tests require explicit `--max-context N` on each worker, up to 1,048,576.
+
+**Windows starts inference.** Use a private `local.json` with absolute paths. For the [CUDA coordinator](#optional-windows-cuda-coordinator) change only the relevant fields. For stronger identity checks add a `workers` object mapping each site alias to its independently verified enrollment code. Omit `worker`, `approvedFingerprint`, `listen` and `next`.
+
+~~~json
+{
+  "site": "coordinator",
+  "coordinator": true,
+  "bin": "D:/moenet/bin",
+  "decoderBin": "D:/moenet/bin",
+  "modelDir": "E:/flash-split",
+  "prompt": "Explain in three short sentences why the sky is blue during the day and red at sunset.",
+  "outputTokens": 32
+}
+~~~
+
+Save the following as `policy.json`. Here `include` requires both workers in order, leaving GPU choice and layer counts automatic. Use `["lab"]` for only the lab. Omit `include` to consider all available offers and allow unused sites to sit out. The final site needs a local split with the tail. Removing `format` selects INT8 on internet links and float32 locally.
+
+~~~json
+{"context":32768,"rows":8,"pipeline":12,"format":"float32","include":["middle","lab"]}
+~~~
+
+Check `flashOffers` for the intended aliases, enrollment codes and GPU counts before running. The coordinator refreshes inventory, plans, provisions and waits for the GPUs to load. Each site independently checks the assignment and fingerprint. No probe or route files need to be exchanged.
+
+~~~powershell
+.\moenet.cmd list --state "$STATE"
+.\moenet.cmd flash auto local.json --settings policy.json --state "$STATE" --out coordinator.json --wait
+~~~
+
+Use a new report path every time. Without `--wait`, the command returns after admission. Follow `flashRun` in `list`. Inspect `completed`, `automaticRoute`, `peerHops`, output quality and rollback before increasing context. Each reporting site saves the shared [run report](gpu-telemetry.md#flash-requests) in `$STATE/reports`. Use `./moenet report --state "$STATE"` to inspect the latest request. Workers keep separate private results in `$STATE/flash-reports`. Repeat with the same policy and ready workers to reuse the loaded route. For a new roster or policy, release each idle worker with `.\moenet.cmd release CODE --state "$STATE"` and reconnect to offer fresh capacity. Worker `--once` exits after one request.
+
+### Download permissions
+
+For the four-site experiment, follow the [Apple Silicon worker guide](https://github.com/dsamford/moenet/blob/main/docs/macos-worker.md) from the matching checkout. Use `"include":["p620","mac","lab"]` to require both intermediate workers and the final lab site. Leave layer counts to the coordinator. The Windows and Linux archives do not run on macOS.
+
+When a single-GPU intermediate permits downloads, its offer includes the number of groups that fit in its cache and the indexes of reusable file candidates. The worker reserves space for metadata and 64 MiB of headroom, then prices new groups at the largest intermediate file size. Cached candidates still require full hash checks. A machine offering several GPUs performs the existing disk check after assignment. No filesystem paths or raw disk sizes are sent.
+
+Local files are the default. Only an **intermediate** worker with `--fetch-layers` can download missing assigned groups via HTTPS ranges from the pinned public Hugging Face revision. Use a private cache on a filesystem supporting hard links with room for the assigned files and at least 64 MiB extra. The worker supplies pinned layout and license metadata, verifies SHA-256 before publication and refuses conflicting files. Verified layers are reusable. Neither the server nor a peer supplies download URLs, credentials or weights. Windows and the final worker must have their required files locally.
+
+## Serve a two-site trial
+
+**Optional manual diagnostics.** For a fixed reviewed route, use the [manual procedure](mistral-5-flash.md#manual-route-diagnostics) instead of `connect` and `auto`. Start the server as above. On a new worker use `./moenet --join "$HOST" --port 18442 --pin "$PIN" --enroll-only --state "$STATE"` and verify the hostname and code before approval. Compare the route fingerprint independently on each site and set `approvedFingerprint` before loading. For more workers see the [outbound relay procedure](mistral-5-flash.md#manual-outbound-relay).
 
 ~~~sh
 ./moenet flash probe local.json --state "$STATE" --out lab.json
@@ -105,7 +153,7 @@ The first command checks the manifest structure and reports the SHA-256 of its e
 
 Give each local probe its own `modelDir` so the digest travels with the hardware snapshot. Omit that field only for an inventory taken before the model arrives. Follow the [route procedure](mistral-5-flash.md) with the common digest. Assembly refuses a conflicting probe. `verify` reads just the assigned local files and reports local bytes and zero transferred bytes. `run` verifies these files again before opening GPU stages. Neither command fetches weights. A missing or changed file stops startup.
 
-The trial uses local copies only. Leave sharing off. Different file hashes must be resolved by checking the pinned revision and the original split. Do not rename an upstream shard to a Moenet layer. A local split on exFAT needs no hard links.
+Leave sharing off. Different file hashes must be resolved by checking the pinned revision and the original split. Do not rename an upstream shard to a Moenet layer. A local split on exFAT needs no hard links. The [optional download cache](#download-permissions) does.
 
 ## Check actual allocations without a network session
 

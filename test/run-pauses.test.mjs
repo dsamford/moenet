@@ -63,6 +63,50 @@ test('a lone or failed part still says where the time went',()=>{
   assert.deepEqual(waits(report({},{status:'failed',late:5000})),[[null,'a batch that never came back, until the request failed']]);
 });
 
+test('a missing site or timing table cannot make its GPU time look like network transit',()=>{
+  const [main,middle]=report({3:{links:2540}}).sites.map(p=>({...p,links:[]}));
+  const tail=new RunRecorder({id,role:'worker',site:2});
+  tail.begin();
+  tail.gpu(3,{device:'Vulkan0'});
+  for(const seq of [1,2,3,4,5]) {
+    const serviceMs=seq===3?2500:0;
+    tail.batch({seq,pos:[0,8,16,17,18][seq-1],rows:seq<3?8:4,at:tail.origin+seq*3000,
+      heldMs:serviceMs,workers:[{index:3,queueMs:0,serviceMs}]});
+  }
+  const last=tail.finish('ok');
+  for(const path of ['direct','relay']) {
+    middle.links=[{from:1,to:2,path}];
+    const all=combineParts([main,middle,last]);
+    assert.equal(all.summary.rounds.partsMs.links,40);
+    assert.equal(all.summary.transitMs.output.max,40);
+    assert.deepEqual(waits(all),[[3,'W3']]);
+    for(const incomplete of [
+      combineParts([main,middle],[{site:2,reason:'not-offered'}]),
+      combineParts([main,middle,{...last,batches:null}])
+    ]) {
+      assert.equal(incomplete.summary.rounds.partsMs.links,undefined);
+      assert.ok(incomplete.summary.rounds.partsMs['links and other sites']>0);
+      assert.deepEqual(incomplete.summary.transitMs,{prompt:null,output:null});
+      assert.deepEqual(waits(incomplete),[[3,'links and other sites']]);
+    }
+  }
+});
+
+test('an evicted middle span never becomes a pause on the coordinator or a lone worker',()=>{
+  const [main,worker]=report({1:{links:1200},5:{w1:1500}}).sites.map(p=>({...p,links:[]}));
+  for(const part of [main,worker]) {
+    part.batches.omitted=1024;
+    const c=part.batches.columns;
+    for(let i=2;i<c.seq.length;i++) {
+      c.seq[i]+=1024;
+      c.startMs[i]+=120000;
+    }
+  }
+  assert.deepEqual(waits(combineParts([main,worker])),[[1,'links'],[1029,'W1']]);
+  const lone=combineParts([worker],[{site:0,reason:'connection-lost'}]);
+  assert.deepEqual(waits(lone),[[2,'the coordinator or the link'],[1029,'W1']]);
+});
+
 test('an older Nano peer never gets more than the eight slots that it reads',()=>{
   const columns=slots=>{
     const r=new RunRecorder({id,role:'worker',site:1,...(slots&&{slots})});
