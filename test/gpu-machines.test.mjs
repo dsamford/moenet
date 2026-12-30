@@ -9,6 +9,7 @@ import {mkdir,mkdtemp,readFile,rm,truncate,writeFile} from 'node:fs/promises';
 import {createConnection,createServer} from 'node:net';
 import {tmpdir} from 'node:os';
 import {join} from 'node:path';
+import {connect as connectTls} from 'node:tls';
 import {setTimeout as delay} from 'node:timers/promises';
 import {layerFile,layerIndex} from '../runtime/wan/layer-files.mjs';
 import {heldLayers} from '../runtime/wan/gpu-transfer.mjs';
@@ -404,6 +405,24 @@ async function peerLab(t,options,server={'peer-links':true},free={},broker=false
   for(const id of ids) await l.until(id,'ready');
   return {...l,ids,jobs};
 }
+
+test('only a connected worker learns from which address it is seen',async t=>{
+  const on={'peer-links':true};
+  // What a connection without a worker certificate gets.
+  const ask=port=>new Promise(resolve=>{
+    let text='';
+    const socket=connectTls({host,port,rejectUnauthorized:false,ALPNProtocols:['moenet-observe/1'],minVersion:'TLSv1.3'});
+    socket.on('data',d=>{text+=d.toString('latin1');});
+    socket.on('error',()=>{});
+    socket.on('close',()=>resolve([socket.alpnProtocol,text]));
+  });
+  const open=await lab(t,{server:on});
+  assert.deepEqual(await ask(open.port),['moenet-observe/1','']);
+  assert.ok(open.logs.some(x=>x.includes('Unknown worker')));
+  const closed=await lab(t,{});
+  assert.equal((await ask(closed.port))[1],'');
+  assert.ok(!closed.logs.some(x=>x.includes('Unknown worker')));
+});
 
 test('two machines behind one address connect without a named address',async t=>{
   const on={'peer-links':true},l=await peerLab(t,[on,on],on,{},true),text=await l.run(1,{with:l.ids});
