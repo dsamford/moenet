@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import {mkdtemp,readFile,rm,stat,writeFile} from 'node:fs/promises';
 import {tmpdir} from 'node:os';
 import {join} from 'node:path';
+import {nativeLaunchGuard} from '../tools/gpu-sites.mjs';
 import {hasPassed} from '../runtime/wan/gpu-cards.mjs';
 import {peerWorkers,resolveWorkers,workerLabel,workerSummary} from '../runtime/wan/gpu-native.mjs';
 import {sameWorkers} from '../tools/gpu-sites.mjs';
@@ -33,7 +34,8 @@ test('an unknown card of every library is accepted after one self-test, and time
   assert.deepEqual([tested.length,...first.map(w=>w.tested)],[3,'here','here','here']);
   assert.match(lines[0],/Testing Vulkan0 \(AMD Radeon RX 9999, hip gfx1200\).*at full size.*once for each card, driver and library.*stops after 30 minutes/);
   assert.match(workerLabel(first[1]),/, self-tested here$/);
-  assert.equal((await stat(file)).mode&0o077,0);
+  // Windows inherits ACLs from the private state directory, not POSIX mode bits.
+  if(process.platform!=='win32') assert.equal((await stat(file)).mode&0o077,0);
   const again=async(change={},patch={})=>{
     tested.length=0;
     await testCards(workers.map(w=>w.id==='Vulkan1'?{...w,...change}:w),file,{...hooks,...patch});
@@ -63,6 +65,28 @@ test('an unknown card of every library is accepted after one self-test, and time
     assert.equal(await again(),'Vulkan0,Vulkan1,Vulkan2');
     assert.equal(await again(),'');
   }
+});
+
+test('a native launch rechecks the private binding and cached proof without retesting',async t=>{
+  const file=await store(t),[,w]=await resolve();
+  const hooks={test:async()=>146,files:async()=>({check:hash('c'),reference:hash('d')}),log(){}};
+  const registered=await testCards([w],file,hooks);
+  const guard=(start,current=w)=>nativeLaunchGuard(start,file,async()=>[current],(workers,path,options)=>{
+    assert.equal(options.mayTest,false);
+    return testCards(workers,path,{...hooks,...options,test:async()=>assert.fail('must not rerun a live GPU test')});
+  });
+  const natives={[w.id]:w};
+  await guard(registered)({},natives);
+  for(const change of [{pci:'0000:09:00.0'},{pciId:'10de:9998'},{driverVersion:'611.00'},{index:2,slots:'65535,2'}]) {
+    const other={...w,...change};
+    assert.deepEqual(workerSummary(other),workerSummary(w));
+    await assert.rejects(guard(registered,other)({},{[w.id]:other}),/changed since this site connected/);
+    await assert.rejects(guard(registered,other)({},natives),/changed since preflight/);
+  }
+  // A pool has no fixed registration. Its current card still needs a local pass.
+  await guard(undefined)({},natives);
+  await writeFile(file,'{}');
+  for(const start of [registered,undefined]) await assert.rejects(guard(start)({},natives),/has not passed/);
 });
 
 test('a failed self-test refuses the card and is never kept',async t=>{
@@ -122,7 +146,7 @@ test('peers exchange the result as an optional word, and nothing else about the 
   assert.equal(peerWorkers([sent],['Vulkan1'],'mxfp4')[0].tested,'here');
   const {tested,...older}=sent;
   assert.deepEqual(peerWorkers([older],['Vulkan1'],'mxfp4'),[older]);
-  for(const bad of ['yes',1,null,'toString']) assert.deepEqual(peerWorkers([{...sent,tested:bad}],['Vulkan1'],'mxfp4').map(({tested:t,...x})=>[t,x]),[[undefined,older]]);
+  for(const bad of ['yes',1,null,'toString',['here'],['known']]) assert.deepEqual(peerWorkers([{...sent,tested:bad}],['Vulkan1'],'mxfp4').map(({tested:t,...x})=>[t,x]),[[undefined,older]]);
 });
 
 test('the system driver is named without running a program',async()=>{

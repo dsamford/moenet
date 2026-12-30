@@ -233,7 +233,7 @@ export function peerWorkers(value,devices,profile) {
   if(!Array.isArray(value)||value.length!==devices.length) throw Error('Invalid GPU worker list');
   const workers=value.map((w,i)=>{
     if(w?.id!==devices[i]) throw Error('Wrong GPU worker order');
-    const tested=Object.hasOwn(testedWords,w.tested)?w.tested:undefined;
+    const tested=typeof w.tested==='string'&&Object.hasOwn(testedWords,w.tested)?w.tested:undefined;
     if(w.backend==='vulkan') return workerSummary({...w,tested});
     if(!backends.includes(w.backend)||!word(w.path)||!['int8','nvfp4'].includes(w.experts)||!word(w.arch)||
        (w.driver!==''&&!word(w.driver))||!hash(w.sha256?.worker)||!hash(w.sha256?.library)) throw Error('Invalid native GPU worker');
