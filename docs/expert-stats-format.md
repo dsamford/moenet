@@ -2,9 +2,23 @@
 
 Each profiling-enabled native process writes a private JSON snapshot with `kind` equal to `moenet-expert-stats-v1`. Treat these files as sensitive. Routing frequencies can reveal properties of a workload, even without prompts or ordered token traces. Use a private directory owned by the local operator. Keep the files out of source control, public run reports and shared storage.
 
-For the separate opt-in per-request summary, see [coordinator totals](expert-coordinator.md). Native profiles can omit timing or pair data. The readers treat missing measurements as unavailable and suppress rankings when a snapshot declares `complete: false` or reports dropped batches. The stability tool recognizes `runId` and `modelSha256`, and accepts the earlier `run` and `modelDigest` aliases. Copies of a run cannot establish independent validation.
+## Enable recording
+
+Recording is off by default. Use a matching source build of the native worker and CUDA, HIP, SYCL or Metal backend. Set `MOENET_EXPERT_PROFILE` to a private local directory in the worker shell before launch. For example, in PowerShell use `$env:MOENET_EXPERT_PROFILE = Join-Path $env:LOCALAPPDATA 'moenet\profiles'`. On Linux use `export MOENET_EXPERT_PROFILE="$HOME/.local/state/moenet/profiles"`. Unset it before the next start to turn recording off. No coordinator or peer can turn on the local recorder. The launcher never shares the profiles.
+
+See [coordinator totals](expert-coordinator.md) for optional aggregate sharing and explicit request boundaries. Without request marks the recorder tracks positions. For a fixed Flash benchmark, set `MOENET_EXPERT_PROMPT_TOKENS` to the exact token count to separate prefill and verification. Clear it for variable inputs. Rollback and final-position accounting never affect model execution. Only CUDA and HIP support concurrent expert execution.
+
+The stability tool recognizes `runId` and `modelSha256` and accepts the earlier `run` and `modelDigest` aliases. Copies of a run cannot establish independent validation.
+
+If timing or pair data is absent, the reader labels it unavailable. When the writer reports an incomplete snapshot or dropped batches the reader withholds rankings. Validate destination permissions before launch. An initial setup error can prevent startup. A later storage failure only affects the diagnostic file.
 
 ## Inspect a snapshot locally
+
+For a verified deployment, `modelSha256` identifies Nano's source GGUF or Flash's approved layout manifest for the entire split. A standalone run without an approved pin leaves it null. A matching digest does not establish that two profiles came from independent runs.
+
+For just the counts, set `MOENET_EXPERT_TIMING=0` and `MOENET_EXPERT_PAIRS=0` alongside `MOENET_EXPERT_PROFILE`. Set either option independently to keep the other measurement. Intel SYCL always omits GPU event timings. A missing measurement is unavailable, even when the remaining counts are complete.
+
+To check a rebuilt Intel worker directly on Linux, set `MNB_EXPERT_FILE` to a fresh private file and run `moenet-native-check --backend sycl --path matrix --small --no-speed --check-expert-stats`. Use `--flash` for Flash, and a new output file for each invocation. The standalone checker uses `MNB_EXPERT_TIMING` and `MNB_EXPERT_PAIRS`. It requires a complete write. An inference worker keeps running if the directory becomes unavailable after startup.
 
 Run these examples from the checkout with Node 22 or later. Each input is one private snapshot. Use your own filenames.
 
@@ -22,6 +36,8 @@ The `coactivation` summary shows the number of pairs and events covered by the e
 ## Identify the run
 
 Use `model`, `backend`, `arch`, `path`, `device` and `overlap` to distinguish profiles. The device is the process-local native ordinal. It can change across restarts or visibility settings. Map it to the physical GPU with the private inventory before comparing profiles. A split owner also has `helper` with the moved native block number, first delegated expert ID and helper device ordinal. Each worker contributes its own profile. A helper's counts live in the donor's block, so count each selection only once.
+
+`runId` is random for each process, and `startedAt` and `updatedAt` are its start and the time of the snapshot, in milliseconds since 1970. `modelSha256` is the digest that the launcher passed in `MNB_MODEL_SHA256`, or `null`. `layers` lists every block of the worker with its number in the model. A block without routed experts has `experts` 0. `fingerprint` is made from the name, type and size of each tensor and up to 8 KiB of its data. Different values mean different weights. Equal values are a good sign, not a proof. `notCounted` names the draft model, whose work is in none of the counts.
 
 ## Read the counters
 
@@ -43,9 +59,9 @@ Each timing object contains `sum`, `mean`, `min`, `max`, `p50` and `p95` in mill
 
 ## Choose what to record
 
-The worker reads two switches, both on by default. With `MNB_EXPERT_TIMING=0` it creates no timing events on the card, and blocks have no `routedMs`, `mainMs` or `overlapMs`. With `MNB_EXPERT_PAIRS=0` it counts no pairs, `pairs` is `false` and `coactivations` is empty. The expert counts are the same either way.
+The worker reads two switches, both on by default. With `MNB_EXPERT_TIMING=0` it creates no timing events on the card, and blocks have no `routedMs`, `mainMs` or `overlapMs`. With `MNB_EXPERT_PAIRS=0` it counts no pairs, `pairs` is `false` and `coactivations` is empty. The expert counts are the same either way. For a worker that moenet starts, set `MOENET_EXPERT_TIMING=0` or `MOENET_EXPERT_PAIRS=0` next to `MOENET_EXPERT_PROFILE`.
 
-The SYCL backend returns the experts without times, so its blocks never have these three fields. Vulkan and Metal workers write no profile.
+The SYCL and Metal backends return the experts without times, so their blocks never have these three fields. Vulkan workers write no profile.
 
 ## Read streams and totals
 
@@ -71,20 +87,3 @@ A stream starts with a batch at position 0. The last rows of a stream then stay 
 Counters accumulate for the process lifetime. A counting thread consumes completed batches from a queue capped at 32. The model never waits for it. If the queue is full, the batch is left out, `droppedBatches` counts it and `complete` becomes false. A second thread atomically publishes changed data on a two-second target interval during sustained activity and on a clean close. Slow storage can delay publication. If a write fails, the worker warns once, keeps counting and tries again with the next snapshot. `complete` is also false if counting itself had to stop. Forced termination can lose changes since the last successful write. Read the latest snapshot once. For comparisons of two snapshots of the same process, subtract additive counters only. Quantiles and the truncated pair list cannot be subtracted.
 
 The writer stores only observed combinations. Pair counters need about one MiB of host memory per observed block and phase shared by all widths. Each pair count is a 64-bit integer. Neither host counter storage nor the file format grows with context length.
-
-## Compare GPU service times in ordinary run reports
-
-Use the shared `moenet-run-report-v1` files from Nano or Flash. This works offline on existing reports, including Vulkan, CUDA, HIP, SYCL and Metal workers. No expert profiling flag is required.
-
-```sh
-node tools/expert-service.mjs results/local/baseline.json results/local/candidate.json
-node tools/expert-service.mjs --json results/local/candidate.json
-```
-
-Each input produces a separate table in order, or one entry in the JSON array. Site and worker numbers belong to that run. Match them against the placement before comparing cards. Compare like workloads, phases, row counts and group assignments. A group here means one assigned routed layer.
-
-The command validates the report and recomputes statistics from each worker’s recorded service intervals. It shows the mean, median and 95th percentile in milliseconds per batch and per assigned group. Service includes the local worker pipe, backend work and any extra blocks on that stage. GPU worker and queue intervals have separate sample counts. Missing GPU or queue values stay unavailable. A GPU worker interval includes host checks and synchronization. It cannot establish GPU utilization or the cost of a single expert. Per-group values divide the service interval by the assigned count, including any fixed overhead.
-
-`prefill` and `verify` use the coordinator’s prompt length when available. Unknown or mixed boundaries use `inference`. Sample counts show usable intervals over retained batches in each bucket. Missing and negative intervals are excluded. Zero is a valid measurement. A partial report flags missing sites, incomplete tables, sequence gaps, unmatched batches or missing service times. Gaps may already be explained by omitted batches. Avoid adding those counts together.
-
-A dash or JSON `null` means the measurement is unavailable. Per-group values are suppressed when the site has incomplete or unmatched batches, the bucket lacks samples, the group count is unknown or inconsistent, or the card delegates or receives split experts. Other sites can still show results if their own measurements are complete. The output excludes prompts, filenames, addresses and run identifiers.

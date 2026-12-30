@@ -161,7 +161,8 @@ export function flashStageSpec(plan,session,d,workers,manifest,dir,threads=2) {
   if(!blocks.length||!blocks.every((b,i)=>b===flashRouted[d.firstLayer-1+i]))
     throw Error('Missing Flash layer files');
   const paths=layers.map(l=>join(dir,l.file));
-  const env={...nativeEnvironment(w.id),...nativeVariables(w),...expertEnvironment(w),MNB_MODEL:flashId,MOENET_CONTEXT:String(session.context),
+  const env={...nativeEnvironment(w.id),...nativeVariables(w),...expertEnvironment(w,process.env,undefined,session.manifestSha256),
+    MNB_MODEL:flashId,MOENET_CONTEXT:String(session.context),
     MOENET_LAYER_FILES:'1',MOENET_CHAIN:'1',MOENET_COMPACT:'1',MOENET_GPU_ROWS:String(session.rows),
     ...flashMoveEnv(plan,d.id,workers)};
   // One line per batch, for the run report.

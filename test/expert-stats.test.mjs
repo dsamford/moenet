@@ -163,7 +163,17 @@ int main() {
     }
     {
         // Counts alone: no times and no pairs.
-        ExpertStats s("counts.json","nano","sycl","xe2","matrix",0,false,-1,0,-1,7,false,false);
+        mnb::ExpertIdentity id{std::string(64,'a'),{{3,512,10},{6,0,0}}};
+        const std::string weights(10000,'w');
+        id.layers[0].add("a.weight",8,weights.data(),weights.size());
+        auto other=id;
+        std::string changed=weights;
+        changed[5000]='x'; // the sample in the middle sees it
+        other.layers[0]=mnb::ExpertIdentity::Layer{3,512,10};
+        other.layers[0].add("a.weight",8,changed.data(),changed.size());
+        assert(other.layers[0].fingerprint!=id.layers[0].fingerprint);
+        fails([&]{ExpertStats("bad.json","nano","sycl","xe2","matrix",0,false,-1,0,-1,7,false,false,{"abc",{}});});
+        ExpertStats s("counts.json","nano","sycl","xe2","matrix",0,false,-1,0,-1,7,false,false,id);
         s.record(3,2,10,rows,-1,"verify");
         s.batch(2,1.0,0,"verify",0);
         fails([&]{s.record(3,2,10,rows,-0.5,"verify");});
@@ -231,6 +241,12 @@ int main() {
   assert.deepEqual([counts.pairs,counts.coactivations,flash.pairs],[false,[],true]);
   assert.deepEqual([counts.blocks[0].count,counts.blocks[0].selections,counts.blocks[0].routedMs],[1,20,undefined]);
   assert.equal(counts.totals[0].evaluatedRows,2);
+  assert.deepEqual([counts.modelSha256,flash.modelSha256,flash.layers,counts.notCounted],['a'.repeat(64),null,[],['draft']]);
+  assert.deepEqual(counts.layers.map(({fingerprint,...l})=>l),[{block:3,experts:512,topK:10,sharedExperts:1},{block:6,experts:0}]);
+  assert.ok(counts.layers.every(l=>/^[0-9a-f]{16}$/.test(l.fingerprint)));
+  assert.match(counts.runId,/^[0-9a-f]{32}$/);
+  assert.notEqual(counts.runId,flash.runId);
+  assert.ok(counts.startedAt>1e12&&counts.startedAt<=counts.updatedAt);
   const flood=read('flood');
   assert.equal(verified('flood')+flood.droppedBatches,200000);
   assert.equal(flood.complete,flood.droppedBatches===0);

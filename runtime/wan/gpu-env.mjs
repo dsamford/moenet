@@ -15,13 +15,20 @@ export function gpuTimingEnabled(source=process.env) {
 
 // Local policy on the process launching a segment. Never take paths from a
 // route or a peer, or pass the profile to qualification, MTP or the decoder.
-export function expertEnvironment({backend},source=process.env,fixedPrompt) {
-  if(backend!=='hip'&&backend!=='cuda'&&backend!=='sycl') return {};
+export function expertEnvironment({backend},source=process.env,fixedPrompt,modelSha256) {
+  if(!['hip','cuda','sycl','metal'].includes(backend)) return {};
   const overlap=source.MOENET_EXPERT_OVERLAP??'0';
   if(overlap!=='0'&&overlap!=='1') throw Error('MOENET_EXPERT_OVERLAP must be 0 or 1');
-  if(backend==='sycl'&&overlap==='1') throw Error('MOENET_EXPERT_OVERLAP requires CUDA or HIP');
+  if(overlap==='1'&&backend!=='cuda'&&backend!=='hip') throw Error('MOENET_EXPERT_OVERLAP requires CUDA or HIP');
   const env=overlap==='1'?{MOENET_EXPERT_OVERLAP:'1'}:{};
   if(source.MOENET_EXPERT_PROFILE) {
+    // Use the validated deployment pin, never an inherited environment hint
+    // or a hash of a single shard. Standalone tools may have no pin.
+    if(modelSha256!==undefined) {
+      if(typeof modelSha256!=='string'||!/^[0-9a-f]{64}$/.test(modelSha256))
+        throw Error('Invalid expert profile model digest');
+      env.MNB_MODEL_SHA256=modelSha256;
+    }
     for(const name of ['TIMING','PAIRS']) {
       const key='MOENET_EXPERT_'+name,value=source[key]??'1';
       if(value!=='0'&&value!=='1') throw Error(key+' must be 0 or 1');
