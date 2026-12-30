@@ -249,6 +249,16 @@ export function checkPrefill(ready,pipeline,warmup,rows) {
   if((ready.warmup??false)!==warmup) throw Error('Native decoder did not confirm the requested warm-up setting');
 }
 
+// The registration server keeps the first 300 characters of a failure.
+// Put the final native error ahead of graph setup noise and omit build
+// paths from assertion failures.
+export function flashDecoderExit(diag,code,signal) {
+  const status=signal??(code==null?'unknown':String(code));
+  const last=diag.trimEnd().split(/\r?\n/).pop()??'';
+  const assertion=last.indexOf('GGML_ASSERT(');
+  return 'Decoder exited ('+status+'): '+(assertion<0?last.slice(-240):last.slice(assertion,assertion+240));
+}
+
 export async function openDecoder(file,threads,cluster,head,inputs=prompts,context=4096,{demand=false,longCheck=false,prefixCheck,strictDevice,card,cuda,pipeline=1,returnHead=false,warmup=false,warmPrefix=0,rows=defaultRows,maxDraft=mtp.width,sendAhead=false,headLimit=mtp.bytes,observe,replayLab=false,flashBin,signal}={}) {
   contextSize(context);
   const strict=strictDevice!==undefined;
@@ -362,7 +372,19 @@ export async function openDecoder(file,threads,cluster,head,inputs=prompts,conte
       const line=await Promise.race([lines.next(),new Promise((_,reject)=>{
         pendingDeadline=timeout=setTimeout(()=>reject(Error('Decoder deadline exceeded')),deadline);
       })]);
-      if(line.done) throw cluster?.error??Error('Decoder exited: '+diag);
+      if(line.done) {
+        if(cluster?.error) throw cluster.error;
+        if(flashBin) {
+          // stdout can close before the last stderr chunk or exit status.
+          // Bound the wait even if the child closed only its stdout.
+          let fallback;
+          try {
+            await Promise.race([closed,new Promise(res=>{fallback=setTimeout(res,1000);})]);
+          } finally {clearTimeout(fallback);}
+          throw cluster?.error??Error(flashDecoderExit(diag,child.exitCode,child.signalCode));
+        }
+        throw Error('Decoder exited: '+diag);
+      }
       return JSON.parse(line.value);
     } finally {clearTimeout(timeout);pendingDeadline=undefined;}
   }

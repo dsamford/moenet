@@ -27,17 +27,97 @@ test('warm-up and a resident request have separate counters, positions and MTP s
     assert.ok(decode.includes('\\"'+key+'\\":'));
 });
 
-// Execute the production warm-up function with lightweight stand-ins for
-// the three contexts. Exercise batch boundaries without a model or driver.
-test('native warm-up uses all verification widths, rolls back and seeds only the second frame',t=>{
-  const win=process.platform==='win32',compiler=win?'cl.exe':'c++';
+function compileAndRun(t,cpp) {
+  const win=process.platform==='win32',compiler=process.env.CXX||(win?'cl.exe':'c++');
   const version=spawnSync(compiler,[win?'/?':'--version'],{windowsHide:true});
   if(version.error?.code==='ENOENT') return t.skip('Needs a C++17 compiler on PATH');
   const dir=mkdtempSync(join(tmpdir(),'moenet-warm-'));
   t.after(()=>rmSync(dir,{recursive:true,force:true}));
+  writeFileSync(join(dir,'test.cpp'),cpp);
+  const exe=join(dir,win?'test.exe':'test');
+  const flags=win?['/nologo','/EHsc','/std:c++17','/I',include,'test.cpp']:
+    ['-std=c++17','-I',include,'test.cpp','-o',exe];
+  for(const [bin,args] of [[compiler,flags],[exe,[]]]) {
+    const r=spawnSync(bin,args,{cwd:dir,encoding:'utf8',windowsHide:true,timeout:60000});
+    assert.ifError(r.error);
+    assert.equal(r.status,0,r.stdout+r.stderr);
+  }
+}
+
+// Run the decoder's actual context setup with a minimal llama.cpp stand-in.
+// b13735 clamps n_ubatch to n_batch before checking the recurrent tail.
+test('Flash reserves rollback capacity on both targets without widening wire or MTP rows',t=>{
+  const mtp=source('mtp.hpp');
+  const setup=decode.slice(decode.indexOf('auto target_cp=cp;'),decode.indexOf('Engine engine{ctx.get()'));
+  const draft=mtp.slice(mtp.indexOf('cp.ctx_type=LLAMA_CONTEXT_TYPE_MTP;'),mtp.indexOf('cp.ctx_other=target;'));
+  compileAndRun(t,`
+#define MOENET_FLASH 1
+#include "segment-context.hpp"
+#include <algorithm>
+#include <cassert>
+#include <cstring>
+#include <memory>
+using namespace moenet_native;
+constexpr int LLAMA_CONTEXT_TYPE_MTP=1;
+struct Params {uint32_t n_ctx,n_batch,n_ubatch,n_rs_seq; int ctx_type=0;};
+struct llama_context {
+    Params p;
+    explicit llama_context(Params cp):p(cp) {
+        p.n_ubatch=std::min(p.n_batch,p.n_ubatch);
+        assert(!p.n_rs_seq || p.n_ubatch>p.n_rs_seq+1);
+    }
+};
+llama_context *llama_init_from_model(int*,Params cp) {return new llama_context(cp);}
+void llama_free(llama_context *c) {delete c;}
+uint32_t llama_n_ubatch(llama_context *c) {return c->p.n_ubatch;}
+uint32_t llama_n_ctx(llama_context *c) {return c->p.n_ctx;}
+int llama_model_get_vocab(int*) {return 0;}
+void require(bool ok,const char *msg) {if(!ok) throw std::runtime_error(msg);}
+struct Split {
+    llama_context target;
+    Split(int*,Params cp,int):target(cp) {}
+};
+struct Mtp {
+    bool overlap=false;
+    Params params;
+    Mtp(const char*,llama_context*,int,Params cp) {
+        ${draft}
+        params=cp;
+    }
+};
+int main() {
+    const char *strict="Vulkan0",*argv[4]={};
+    std::unique_ptr<int> model;
+    const int mp=0;
+    for(uint32_t context=min_context;context<=max_context;context*=2)
+    for(uint32_t tile:{8u,16u}) for(uint32_t rollback:{0u,3u,7u}) {
+        if(tile==16 && context>max_context/2) continue;
+        Params cp{context,tile,tile,rollback};
+        const int argc=rollback?4:3,depth=rollback?5:1;
+        ${setup}
+        assert(cp.n_batch==tile && cp.n_ubatch==tile && cp.n_rs_seq==rollback);
+        const auto check=[&](const Params &p) {
+            const uint32_t expected=tile==8 && rollback==7?9:tile;
+            assert(p.n_batch==expected && p.n_ubatch==expected && p.n_rs_seq==rollback);
+        };
+        check(ctx->p);
+        if(!rollback) {assert(!split && !head); continue;}
+        assert(split && head);
+        check(split->target.p);
+        const auto &p=head->params;
+        const uint32_t expected=std::min(tile,(1u<<21)/context); // 256 MiB / 32 heads / FP32
+        assert(p.n_ubatch==expected && p.n_batch==tile && p.n_rs_seq==0);
+    }
+}
+`);
+});
+
+// Execute the production warm-up function with lightweight stand-ins for
+// the three contexts. Exercise batch boundaries without a model or driver.
+test('native warm-up uses all verification widths, rolls back and seeds only the second frame',t=>{
   const warm=decode.slice(decode.indexOf('    void warm('),decode.indexOf('    llama_token best('));
   assert.ok(warm.includes('moenet_seed_prefix'));
-  writeFileSync(join(dir,'test.cpp'),`
+  compileAndRun(t,`
 #include "segment-context.hpp"
 #include <algorithm>
 #include <cassert>
@@ -160,12 +240,4 @@ int main() {
     assert(!warm_seed(16384,1,2,8,8,16376,8,16));
 }
 `);
-  const exe=join(dir,win?'test.exe':'test');
-  const flags=win?['/nologo','/EHsc','/std:c++17','/I',include,'test.cpp']:
-    ['-std=c++17','-I',include,'test.cpp','-o',exe];
-  for(const [bin,args] of [[compiler,flags],[exe,[]]]) {
-    const r=spawnSync(bin,args,{cwd:dir,encoding:'utf8',windowsHide:true,timeout:60000});
-    assert.ifError(r.error);
-    assert.equal(r.status,0,r.stdout+r.stderr);
-  }
 });
