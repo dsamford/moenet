@@ -145,6 +145,8 @@ test('one operator-configured chain hop over loopback',async t=>{
     // The port closes and the other open handshake is dropped.
     await limit(closed,3000);
     await assert.rejects(dialChain(outgoing(server.port)),/refused/i);
+    // The winning socket must outlive the initial 200 ms handshake deadline.
+    await delay(300);
     await send(tx,Buffer.from('next'));
     assert.equal((await limit(reader(rx)(4),3000)).toString(),'next');
 

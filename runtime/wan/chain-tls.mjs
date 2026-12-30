@@ -40,7 +40,16 @@ export async function listenChain(options,{onRefused}={}) {
   const handshakeTimeout=onRefused?Math.min(ep.timeoutMs,handshakeMs):ep.timeoutMs;
   const server=createServer({...ep.credentials,requestCert:true,handshakeTimeout});
   server.maxConnections=onRefused?openHandshakes:1;
-  const pending=new Set();
+  const pending=new Map();
+  function clearPending(accepted) {
+    for(const [s,timer] of pending) {
+      clearTimeout(timer);
+      // A wildcard bind can receive the same remote pair on two local IPs.
+      if(!accepted||s.remoteAddress!==accepted.remoteAddress||s.remotePort!==accepted.remotePort||
+         s.localAddress!==accepted.localAddress||s.localPort!==accepted.localPort) s.destroy();
+    }
+    pending.clear();
+  }
   // Record failures separately. Nothing rejects while an operator is still
   // starting the next host and has yet to call accept().
   const ready=Promise.withResolvers();
@@ -55,7 +64,7 @@ export async function listenChain(options,{onRefused}={}) {
       ready.resolve();
       incoming?.destroy();
       raw?.destroy();
-      for(const s of pending) s.destroy();
+      clearPending();
     }
     return stop();
   }
@@ -76,9 +85,15 @@ export async function listenChain(options,{onRefused}={}) {
   server.on('connection',socket=>{
     if(onRefused) {
       if(incoming||failure) return socket.destroy();
-      pending.add(socket);
+      // Node's handshakeTimeout is an inactivity timeout. Also bound elapsed
+      // time from accept, independently of progress on the handshake.
+      const timer=setTimeout(()=>socket.destroy(),handshakeTimeout);
+      pending.set(socket,timer);
       socket.on('error',()=>{});
-      socket.once('close',()=>pending.delete(socket));
+      socket.once('close',()=>{
+        clearTimeout(timer);
+        pending.delete(socket);
+      });
       return;
     }
     if(raw || failure) return socket.destroy();
@@ -91,24 +106,23 @@ export async function listenChain(options,{onRefused}={}) {
   });
   server.on('secureConnection',socket=>{
     if(incoming || failure) return socket.destroy();
-    if(onRefused) {
+    try {authorize(socket,ep);}
+    catch(error) {
       socket.on('error',()=>{});
-      try {authorize(socket,ep);}
-      catch(error) {
-        socket.destroy();
-        onRefused(error);
-        return;
-      }
-      // The expected peer is here. From now on its connection decides.
-      socket.once('close',()=>fail(Error('Chain connection closed')));
-      for(const s of pending) if(s.remotePort!==socket.remotePort||s.remoteAddress!==socket.remoteAddress) s.destroy();
-      pending.clear();
-      void stop();
+      socket.destroy();
+      if(onRefused) onRefused(error);
+      else void fail(error);
+      return;
     }
     incoming=socket;
     socket.on('error',fail);
+    if(onRefused) {
+      // From now on the authenticated connection decides.
+      socket.once('close',()=>fail(Error('Chain connection closed')));
+      clearPending(socket);
+      void stop();
+    }
     try {
-      authorize(socket,ep);
       socket.setNoDelay(true);
       ready.resolve();
     } catch(error) {void fail(error);}
