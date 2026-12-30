@@ -1,6 +1,6 @@
 # Mistral 5 Flash multi-host experiment
 
-[Draft PR #19](https://github.com/dsamford/moenet/pull/19) tracks the text-only Flash MXFP4 model and MTP. The Flash build includes the registration server and the `flash` commands. Nano and Flash can take turns on the same port and enrollments. Use [the outbound relay](#outbound-only-flash-relay) for multiple worker sites. Real MI50 execution, a three-site WAN run and one million positions still need validation. Planning never starts a session.
+[PR #19](https://github.com/dsamford/moenet/pull/19) introduced the text-only Flash MXFP4 model and MTP. The Flash build includes the registration server and the `flash` commands. Nano and Flash can take turns on the same port and enrollments. Use [the outbound relay](#outbound-only-flash-relay) for multiple worker sites. Flash on an MI50, a three-site WAN run and one million positions still need validation. Planning never starts a session.
 
 ## Capacity and automatic placement
 
@@ -203,9 +203,9 @@ Peers can see activations and metadata. Only use trusted operators and non-sensi
 
 Each worker keeps its own ordered queue. The chain verifies the manifest, epoch, route, context, codec, rollback and ownership before the first frame. The final worker returns normalized hidden states. Intermediate sites relay the reply without re-encoding. The launcher handles one request with no live hot join. Model files stay local. The Flash trial does not start a file-sharing service or sync weights. For an exact capacity run see [the token budget and completion checks](flash-packages.md#capacity-runs).
 
-## Watch for an authorized test
+## Coordinate a trial after PR #19
 
-Run `node tools/watch-flash.mjs --watch` in a dedicated checkout with Node 22+ and authenticated GitHub CLI. It polls PR #19 every five minutes. It prints a ready result only after two matching reads of the open, non-draft PR, the exact reviewed head SHA and three artifact digests. A nonzero exit never authorizes a trial. Use `--once` to recheck immediately before acting. Stop if the head or any digest changes. The watcher does not fetch model data, run PR instructions, install software or start GPUs.
+The original `tools/watch-flash.mjs` watches only open PR #19 and exits when that PR closes. Stop that watcher after the merge. Use the exact release commit and archive digests supplied by the operator for offline checks. Send fresh probes privately. Wait for the operator to share the new route, verify the model files and agree on the fingerprint and start time before reserving GPUs. A GitHub release alone never authorizes a live session.
 
 ## Remaining validation
 

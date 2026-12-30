@@ -39,6 +39,7 @@ async function fixture(t) {
     'bin/moenet-vulkan-info','bin/libmoenet_cpu.so','bin/libmoenet_cuda.so','bin/libmoenet_sycl.so','bin/libmoenet_hip.so');
   const contents={
     'bin/moenet-decode.exe':decoder,'bin/llama.dll':llama,
+    'bin/libmoenet_cuda.so':'sm_86 sm_89','bin/libmoenet_hip.so':'gfx906 gfx1201',
     'package.json':'{"type":"module"}',
     'tools/verify-flash.mjs':await readFile(new URL('../tools/verify-flash.mjs',import.meta.url)),
     'tools/flash-plan.mjs':"import '../runtime/wan/plan.mjs';",
@@ -61,6 +62,18 @@ test('Flash verifier checks the extracted package and ignores private site files
   const {stdout}=await promisify(execFile)(process.execPath,args,{cwd:root});
   assert.deepEqual(JSON.parse(stdout),{source,platform:process.platform,arch:'x64',files:Object.keys(bundle.sha256).length});
 });
+
+test('Flash Linux bundles require both HIP and both CUDA targets even with matching file hashes',
+  {skip:!supported||windows},async t=>{
+    for(const [backend,one] of [['hip','gfx906'],['hip','gfx1201'],['cuda','sm_86'],['cuda','sm_89']]) {
+      const {bundle,write,save,verify}=await fixture(t);
+      const file='bin/libmoenet_'+backend+'.so';
+      await write(file,one);
+      bundle.sha256[file]=sha(one);
+      await save();
+      await assert.rejects(verify(),/Wrong Flash build/);
+    }
+  });
 
 test('Flash CUDA coordinator is optional, Windows-only, complete and isolated from the default decoder',options,async t=>{
   const {bundle,save,verify,write}=await fixture(t);

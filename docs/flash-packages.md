@@ -16,7 +16,27 @@ These text-only trial packages include Node 22, the Moenet CLI and registration 
 ./bin/node tools/verify-flash.mjs --source COMMIT --smoke
 ~~~
 
-The Windows x64 coordinator uses the MSVC x64 runtime, Vulkan and the native CUDA worker for SM 120. Linux x64 needs Ubuntu 24.04 or a compatible runtime, libgomp, a Vulkan loader with working device enumeration and a matching vendor runtime for each selected device. This experiment targets SM 89, gfx1201 and Battlemage G21/G31. Install compatible NVIDIA drivers, ROCm and Intel Level Zero plus Intel oneAPI 2026.2, UMF and libhwloc15 as applicable. Only the plugins are bundled. Verify the driver, physical PCI identity, free VRAM and active kernel path on the machine running each card. WSL checks cannot establish hardware support in the lab.
+The Windows x64 coordinator uses the MSVC x64 runtime, Vulkan and the native CUDA worker for SM 120. Linux x64 needs Ubuntu 24.04 or a compatible runtime, libgomp, a Vulkan loader with working device enumeration and a matching vendor runtime for each selected device. The Linux build requires SM 86 and 89, gfx906 and gfx1201, and includes Battlemage G21/G31 support. Install compatible NVIDIA drivers, ROCm and Intel Level Zero plus Intel oneAPI 2026.2, UMF and libhwloc15 as applicable. Only the plugins are bundled. Verify the driver, physical PCI identity, free VRAM and active kernel path on the machine running each card. WSL checks cannot establish hardware support in the lab.
+
+### Offline CUDA checks on an RTX A6000
+
+The RTX A6000 (Ampere SM 86) is a kernel test target. The current Flash site roster does not admit it for inference. On an idle Linux card, verify the archive and run the package smoke check above. Match the PCI address in `nvidia-smi` to `./bin/moenet-segment-native --devices`. Set `GPU` to the corresponding native CUDA ordinal and confirm it offers `matrix`.
+
+~~~bash
+set -euo pipefail
+check() {
+  ./bin/moenet-native-check --backend cuda --device "${GPU:?set the native CUDA ordinal}" \
+    --path matrix --threads 2 --no-speed "$@"
+}
+{
+  check --small
+  check
+  check --flash --small
+  check --flash
+} 2>&1 | tee a6000-selftest.log
+~~~
+
+Require four positive check counts with zero failures, the Flash logit router confirmation in both Flash checks and bit-identical rollback. Report the exact commit, driver, card, free memory, load and results. No weights or enrollment are needed. The [MI50 qualification command](mi50.md#qualify-offline) is specific to gfx906.
 
 ### Optional Windows CUDA coordinator
 
