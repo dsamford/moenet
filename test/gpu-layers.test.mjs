@@ -607,3 +607,19 @@ test('a resident session moves the split between requests by any number of layer
   for(const counts of used) {assert.equal(counts.length,4);assert.equal(sum(counts),28);}
   assert.ok(used[1][0]<used[0][0]&&used[1][0]<7,JSON.stringify(used));
 });
+
+test('one slow worker card does not take layers from an untimed coordinator',()=>{
+  const worker=(backend,arch)=>({backend,arch,path:'matrix',experts:'int8'}),G=1e9;
+  const r=['hip','gfx1201',33.4,1.18],cards=[['cuda','sm_120a',29],r,r,['cuda','sm_89',24.8,.78],['sycl','intel_gpu_bmg_g31',29,2.6],['sycl','intel_gpu_bmg_g21',14.4,5.14],r,r];
+  const choose=(layerMs,list=cards)=>chooseGpuLayout({tokens:16384,outputCap:4096,rows:16,draftMode:'fixed-4',profile:'mxfp4',returnHead:true,layers:{localCards:1},
+    devices:list.map(([backend,arch,free,ms],i)=>({id:'Vulkan'+i,freeBytes:free*G,worker:worker(backend,arch),...((i?ms:layerMs)&&{layerMs:i?ms:layerMs})}))});
+  const untimed=choose(),measured=choose(.65);
+  assert.deepEqual([untimed.layerCounts.length,untimed.layerCounts.reduce((a,b)=>a+b)],[8,28]);
+  assert.ok(untimed.layerCounts[0]>=3,String(untimed.layerCounts));
+  assert.ok(measured.layerCounts[0]>untimed.layerCounts[0]);
+  // The slowest card gets one layer and sets the pace.
+  assert.equal(measured.layerCounts[5],1);
+  assert.equal(measured.bottleneckMs,5.14);
+  // With one or two worker cards the median is the mean, as before.
+  assert.deepEqual(gpuStageCosts([{},{layerMs:1},{layerMs:4}],[2,1,1],true),[5,1,4]);
+});
