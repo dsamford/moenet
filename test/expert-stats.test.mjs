@@ -111,16 +111,16 @@ int main() {
         std::filesystem::create_directory("gone");
         ExpertStats s("gone/profile.json","nano","cuda","sm_120","matrix",0,false);
         one(s);
-        s.flush();
+        assert(s.flush());
         std::filesystem::remove_all("gone");
         for(int i=0;i<4;i++) {
             one(s);
-            s.flush();
+            assert(!s.flush());
         }
-        s.flush(); // tries again, although nothing new happened
+        assert(!s.flush()); // tries again, although nothing new happened
         assert(!std::filesystem::exists("gone"));
         std::filesystem::create_directory("gone");
-        s.flush();
+        assert(s.flush());
         assert(shows("gone/profile.json","\"complete\":true"));
     }
     {
