@@ -25,7 +25,8 @@ export async function blockFiles({platform=process.platform,...where}={}) {
 }
 
 const segmentName=platform=>'moenet-segment'+(platform==='win32'?'.exe':'');
-export const blockLimit=0.15;
+// The worst of ten blocks was 1.2% on an RTX 4090 and on an R9700.
+export const blockLimit=0.05;
 // Position and rows. The third step takes back two positions, as a rejected draft does.
 export const blockSteps=[[0,8],[8,4],[10,3],[13,1]];
 

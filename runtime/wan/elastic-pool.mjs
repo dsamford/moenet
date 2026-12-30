@@ -66,7 +66,7 @@ export async function inventory({discover,profile,limits,test,time,saved,refused
       if(refused.has(key)) throw Error(refused.get(key));
       const [checked]=await test(w,allowed);
       running=false;
-      const result=await measuredLayers([{...w,measure:true}],saved,card=>time(card,{timeout:allowed()}));
+      const result=await measuredLayers([w],saved,card=>time(card,{timeout:allowed()}));
       const {ms8,ms16}=Object.values(result.times)[0];
       if(![ms8,ms16].every(x=>Number.isFinite(x)&&x>0)) throw Error('Bad device timing');
       Object.assign(saved,result.times);

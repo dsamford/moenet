@@ -4,6 +4,8 @@ One TCP port connects a Windows RTX 5090 coordinator to one Linux host with one 
 
 **Testing alpha.12 on the RTX 5090 and both R9700s?** If already enrolled with MXFP4, [start a native session](#start-a-native-session) and [compare fixed three with adaptive](#compare-fixed-three-with-adaptive). For a new MXFP4 deployment, follow [the model preparation steps](#native-mxfp4-experts). Sections 2–4 below use IQ2, the default profile.
 
+**Running this branch from source?** Follow the [mixed Linux host trial](elastic-host.md) for automatic native GPU timing on both sites. You can keep the enrolled GPU list or let Linux discover available devices between requests.
+
 **Comparing return size and history drafting?** Follow the [tail sync and comparison guide](https://github.com/dsamford/moenet/blob/v0.1.0-alpha.12/docs/gpu-return-comparison.md) for the one-time 311 MB transfer and resident session. The server defaults to full returns. Use `--draft marginal` or `--draft history` with `--return full` or `--return head` to compare each change.
 
 ## 1. Extract the matching packages
@@ -337,7 +339,7 @@ A Linux coordinator uses the same commands with `./moenet`. Model files go to `~
 
 ### A 16 GB card
 
-An RTX 4090 with the rest of its memory occupied stood in for a 16 GB card. With 15,800 MiB free and 32,768 positions it ran 7 or 8 consecutive layers, and 9 were refused before loading. With 14,600 MiB free, as beside a desktop, it ran 7 and refused 8. The estimate for 7 layers is about 12.9 GiB, or 13.2 GiB with the tail. The planner uses the memory that is free when a session starts, so close other GPU programs first. One 16 GB card cannot be the only worker: it would have to hold 14 layers.
+An RTX 4090 with the rest of its memory occupied stood in for a 16 GB card. With 15,800 MiB free and 32,768 positions it ran 7 or 8 consecutive layers, and 9 were refused before loading. With 14,600 MiB free, as beside a desktop, it ran 7 and refused 8. The estimate for 7 layers is about 12.9 GiB, or 13.2 GiB with the tail. The planner uses the memory that is free when a session starts, so close other GPU programs first. With the four segment files one worker card has to hold 14 layers, so a 16 GB card needs a second one beside it. With [layer files](layer-files.md) it can hold as few as fit, but the coordinator's GPUs must have room for the rest: one 32 GB coordinator cannot hold 20 layers.
 
 ### A worker on Windows
 

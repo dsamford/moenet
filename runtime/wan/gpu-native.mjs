@@ -167,7 +167,7 @@ export async function resolveWorkers(config,vulkan,{inventory=nativeInventory,fi
   const listed=await vulkan(),workers=matchNative(choice,listed,await inventory()),hashes={};
   for(const w of workers) if(isNative(w)) {
     const gpu=listed.find(g=>g.id===w.id);
-    if(checkNative(gpu,w).measure) w.measure=true;
+    checkNative(gpu,w);
     // For the self-test on this site. workerSummary keeps them out of messages.
     Object.assign(w,{name:gpu.name,pciId:gpu.pciId,driverVersion:gpu.driverVersion});
   }
@@ -195,15 +195,18 @@ export async function layerTime({backend,path,index},options) {
   return {ms8,ms16};
 }
 
-// The --layer-ms value for a site with a card of unknown speed, or undefined. Every
-// card is timed the same way, since the times are only compared with each other.
-// `saved` holds earlier results. A new library, driver or path is timed again.
+// Compare complete native sites in the same units, even when every GPU
+// on a host is identical. Vulkan does not support the native checker.
+const validTime=t=>[t?.ms8,t?.ms16].every(x=>Number.isFinite(x)&&x>0&&x<=600000);
 export async function measuredLayers(workers,saved={},time=layerTime) {
-  if(!workers.some(w=>w.measure)||!workers.every(isNative)) return undefined;
+  if(!workers.length||!workers.every(isNative)) return undefined;
   const times={},parts=[];
   for(const w of workers) {
     const key=[w.sha256.library,w.arch,w.driver,...(w.driverVersion?[w.driverVersion]:[]),w.path,w.pci].join(' ');
-    const {ms8,ms16}=times[key]=saved[key]??await time(w);
+    const cached=saved?.[key];
+    const value=validTime(cached)?cached:await time(w);
+    if(!validTime(value)) throw Error('Invalid layer time for '+w.id);
+    const {ms8,ms16}=times[key]=value;
     parts.push(w.id+'='+ms8+':'+ms16);
   }
   return {times,value:parts.join(',')};

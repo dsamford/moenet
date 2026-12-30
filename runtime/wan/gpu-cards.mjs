@@ -2,12 +2,11 @@
 // GPU may work for which a native library reports kernels at the same PCI address.
 // gpu-selftest.mjs checks it on the machine before its first session.
 //
-// card      name in messages. Two cards with the same name count as equally fast
+// card      name in messages and for untimed fallback grouping
 // pci       vendor:device, from Linux or from NVIDIA's driver utility. The Vulkan name of some cards depends
 //           on the driver version or on the VBIOS: an MI50 can call itself Radeon
 //           VII. Where a card has no `pci`, `name` is matched instead
 // backend   native library, and `arch`, the chip name which that library reports
-// measure   no layer time is known, so the card is timed before its first session
 // passed    driver and SHA-256 of the native library that ran complete sessions on
 //           this card. Only these skip the self-test. A new library needs a new entry
 // vulkan    ran complete sessions with llama.cpp's Vulkan backend
@@ -18,13 +17,13 @@ const cards=[
   {card:'RTX 5090',name:/RTX 5090(?! D| Laptop|\d)/,backend:'cuda',arch:'sm_120',vulkan:true},
   {card:'R9700',name:/R9700(?!\d)/,backend:'hip',arch:'gfx1201',vulkan:true,passed:[['HIP 7',linux.hip]]},
   // MI50, MI60, Radeon VII, Radeon Pro VII. The kernels depend on the chip only.
-  {card:'Vega 20',pci:/^1002:66a[0-47f]$/,backend:'hip',arch:'gfx906',measure:true},
+  {card:'Vega 20',pci:/^1002:66a[0-47f]$/,backend:'hip',arch:'gfx906'},
   // Desktop cards only. The D and laptop models have other PCI IDs in NVIDIA's list:
   // https://download.nvidia.com/XFree86/Linux-x86_64/610.57.04/README/supportedchips.html
-  {card:'RTX 5080',pci:/^10de:2c02$/,backend:'cuda',arch:'sm_120',measure:true},
-  {card:'RTX 4090',pci:/^10de:2684$/,backend:'cuda',arch:'sm_89',measure:true,passed:[['CUDA 13',linux.cuda]]},
-  {card:'Arc Pro B50',pci:/^8086:e212$/,backend:'sycl',arch:'intel_gpu_bmg_g21',measure:true,passed:[['1.18',linux.sycl]]},
-  {card:'Arc Pro B70',pci:/^8086:e223$/,backend:'sycl',arch:'intel_gpu_bmg_g31',measure:true,passed:[['1.18',linux.sycl]]}
+  {card:'RTX 5080',pci:/^10de:2c02$/,backend:'cuda',arch:'sm_120'},
+  {card:'RTX 4090',pci:/^10de:2684$/,backend:'cuda',arch:'sm_89',passed:[['CUDA 13',linux.cuda]]},
+  {card:'Arc Pro B50',pci:/^8086:e212$/,backend:'sycl',arch:'intel_gpu_bmg_g21',passed:[['1.18',linux.sycl]]},
+  {card:'Arc Pro B70',pci:/^8086:e223$/,backend:'sycl',arch:'intel_gpu_bmg_g31',passed:[['1.18',linux.sycl]]}
 ];
 // Memory that a native worker needs beside its own buffers, in MiB, by chip. The
 // other site knows a worker's chip but not its card, and must reserve the same.
@@ -44,8 +43,7 @@ function requireDiscrete(gpu,device) {
 // its kernels work is up to gpu-selftest.mjs.
 export function admitCard(gpu,device) {
   requireDiscrete(gpu,device);
-  // A card without an entry is timed, and equal names count as one model.
-  return knownCard(gpu)??{card:gpu.name,measure:true};
+  return knownCard(gpu)??{card:gpu.name};
 }
 
 // A known card must report the library and chip that its PCI ID or name stands for.
@@ -56,7 +54,7 @@ export function checkNative(gpu,{backend,arch}) {
   const known=knownCard(gpu);
   if(known&&(known.backend!==backend||known.arch!==arch))
     throw Error('Native device for '+gpu.id+' ('+gpu.name+') is '+backend+' '+arch+'. Expected '+known.backend+' '+known.arch);
-  return known??{card:gpu.name,measure:true};
+  return known??{card:gpu.name};
 }
 
 // This chip ran complete sessions with this driver version and this very library.
