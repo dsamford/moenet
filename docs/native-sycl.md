@@ -171,6 +171,7 @@ and bmg_g21.
 |---|---|
 | Arc Pro B50 (bmg_g21), Linux, Level Zero driver 1.18.40196 | Both paths tested on the card. The matrix path also ran in a session beside an R9700 |
 | Arc Pro B70 (bmg_g31), Linux, the same driver | Both paths tested on the card. The matrix path also ran in a session as the only worker card |
+| Arc Pro B60 (bmg_g21), Linux, the same driver | Both paths tested on the card, see [below](#results-on-the-b60-2026-12-30). The matrix path also ran in a session beside a B70 and a B50 |
 | Lunar Lake | Compiled only. The same two paths ran on the B50 and B70 |
 | Alchemist (dg2) | Compiled only. The baseline ran on the B50; the 8-wide matrix kernels have never run |
 | Xe-LP (tgl, rkl, adl, dg1) | Compiled only. The baseline ran on the B50 |
@@ -337,7 +338,28 @@ seconds after the last batch, so a resident worker without a request leaves the 
 - In four sessions with the B70 as the only worker card and `fixed-4` over the simulated 42 ms link (1,024 output tokens each, in the order off, on, on, off), the median 5-row batch of
   all 14 layers and the tail took 27.5, 18.9, 18.9 and 27.4 ms, and the output ran at 30.8, 32.7, 33.0 and 31.1 tokens per second. All four outputs
   and their logits are identical.
+- With the new library the self-test had no failures. B70, both paths: generated weights, calibrated blocks 3 to 37 and block 22 with 2,304 rows. B50: generated weights only.
 - `MOENET_GPU_KEEP_AWAKE=0` before `moenet` starts turns it off on that site. Integrated graphics never use it.
+
+## Results on the B60, 2026-12-30
+
+The B60 has the B50's chip with more memory. The library from before the keep-awake thread, both paths, 128 rows unless noted:
+
+| Weights | Blocks | Rows | Checks failed |
+|---|---|---|---|
+| generated, full size | 4 blocks | generated, attention also at position 32,767 | 0 of 286 |
+| generated, `--small` | 4 blocks | generated | 0 of 292 |
+| calibrated | 3-11 | generated | 0 of 672 |
+| calibrated | 20-28 | recorded | 0 of 672 |
+| calibrated | 22 | recorded, 2,304 rows | 0 of 114 |
+
+moenet's timing gave 2.26 ms per routed layer for 8 rows and 3.68 for 16. With nothing else on the card, 21.09 of 22.45 GB were free.
+
+One session with the new library had three Arc cards in one worker machine, over the simulated 42 ms link: 9 routed layers on the coordinator's R9700, 9 on the B70, 6 on the B60 and 4 with
+the tail on the B50. With `fixed-4`, `int8` and the keep-awake thread off, the prompt ran at 713 tokens per second and 1,024 output tokens at 25.5. The tokens equal those of the B70-only
+sessions, and all 256 checkpoints equal the session on R9700s only.
+
+Not tested on the B60: blocks 12-19 and 29-37, the public file, the keep-awake thread, and a session with the B60 as the only worker card.
 
 ### Speed on the B50
 
