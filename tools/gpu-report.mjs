@@ -436,7 +436,7 @@ export function compare(a,b) {
 // existing analysis can read it: node tools/gpu-telemetry.mjs --run FILE.
 export function timingLines(report) {
   const [main,other]=[report.sites.find(p=>p.role==='coordinator'),report.sites.find(p=>p.site===1)];
-  if(!report.complete||report.sites.length!==2||!main||!other) throw Error('Expected a complete report of two sites');
+  if(!report.complete||report.sites.length!==2||!main||!other) throw Error('Expected a complete report of two sites. A longer chain is in the report itself');
   const id='MOENET_GPU_TIMING_ID '+report.id.repeat(2);
   // The sizes follow from the row count. A report does not repeat them.
   const format=report.links.find(l=>l.from===main.site)?.format??'float32';

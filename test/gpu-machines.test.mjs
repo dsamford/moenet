@@ -16,7 +16,7 @@ import {limit,send} from '../runtime/wan/peer.mjs';
 import {gpuPlan,remoteCards,siteConfig,siteLayers} from '../tools/gpu-plan.mjs';
 import {chooseChain,describeChain,reviewChain} from '../tools/gpu-chain-plan.mjs';
 import {control,joinServer,startServer} from '../tools/gpu-registration.mjs';
-import {readReport,reportFiles} from '../tools/gpu-report.mjs';
+import {compare,readReport,render,reportFiles} from '../tools/gpu-report.mjs';
 import {runSite} from '../tools/gpu-sites.mjs';
 import {calculator,standInDecoder} from './chain-fakes.mjs';
 
@@ -221,7 +221,9 @@ test('three machines give the tokens and hashes of two, keep their weights loade
     assert.deepEqual(r.sites.flatMap(p=>p.gpus.map(g=>g.layers)),layerCounts);
     assert.ok(r.summary.rounds.partsMs.links>=0);
     for(const id of ids) assert.ok(!JSON.stringify(r).includes(id));
+    for(const w of r.sites.flatMap(p=>p.gpus)) assert.ok(render(r).includes('W'+w.index));
   }
+  assert.match(compare(...reports),/output tok\/s/);
   for(const id of machines) assert.deepEqual(await l.reports(['one','two','three'][ids.indexOf(id)]),reports);
   // The reference: one other machine with every other layer.
   const again=l.status(ids[0]).status==='ready'?jobs[0]:l.start('one');

@@ -60,7 +60,7 @@ Once the coordinator has all 28 files, a new worker needs none. It registers as 
 | Option on `--join` or `--worker --sync-only` | The worker keeps |
 |---|---|
 | none | What the planner assigns from the free memory and speed of all GPUs, for 16,384 prompt and 4,096 output tokens |
-| `--layers 15-28` | This range. It has to end at 28, because the worker site runs the last layers |
+| `--layers 15-28` | This range. It has to end at 28 unless the coordinator supports [more machines](more-machines.md) |
 | `--full-cache`, after enrollment only | All 28, like `--layers 1-28`. The split can then move anywhere |
 
 Files that are already there are checked and not sent again. More layers than the plan needs let the planner move the split between requests without another transfer. It only chooses splits that the files on both sites allow. A `--cache-only` start looks for the files by name and size and hashes a layer when a split first uses it.
@@ -73,7 +73,7 @@ Each run is planned again from the free memory of all GPUs and the optional `--l
 
 `--windows-device Vulkan0,Vulkan1` on `--server` gives the coordinator several GPUs. The first one also runs the decoder and the draft head. Manual site files use `"layerFiles": true` and `"windowsWorkers": ["Vulkan1"]`, with a `layerCounts` array that names every GPU in order. Both sites need the same settings.
 
-Two sites per session are supported. The coordinator's site always runs the first layers and the worker's site the last ones.
+The coordinator's site always runs the first layers. The last ones run on the worker's site, or on the last of [several machines](more-machines.md).
 
 ## Optional download
 

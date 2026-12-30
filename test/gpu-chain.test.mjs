@@ -9,10 +9,10 @@ import {once} from 'node:events';
 import {tmpdir} from 'node:os';
 import {join} from 'node:path';
 import {setTimeout as pause} from 'node:timers/promises';
-import {gpuHello,verifyGpuHello} from '../runtime/wan/chain-protocol.mjs';
+import {gpuHello,helloBytes,verifyGpuHello} from '../runtime/wan/chain-protocol.mjs';
 import {connectGpuSite,startGpuListener} from '../runtime/wan/gpu-site.mjs';
 import {heldRuns,layerFile,layerIndex} from '../runtime/wan/layer-files.mjs';
-import {profiles} from '../runtime/wan/network.mjs';
+import {profiles,routed,segmentRowBytes} from '../runtime/wan/network.mjs';
 import {reader} from '../runtime/wan/transport.mjs';
 import {siteConfig} from '../tools/gpu-plan.mjs';
 import {RunReporter} from '../tools/gpu-report.mjs';
@@ -176,8 +176,12 @@ for(const [name,lost] of [['first',0],['last',1]]) for(const [when,at] of [['in 
 const limitDone=p=>Promise.race([p.catch(()=>{}),pause(8000).then(()=>assert.fail('still running'))]);
 
 test('a failing machine names itself, and the others learn of it',async t=>{
-  for(const bad of [1,2]) {
-    const c=await chain(t,[1,1],[10,8,10],{report:true,async onFrame({seq,owner}) {if(seq===5&&owner.box===bad) throw Error('out of memory');}});
+  // In the last case the final machine still sends short replies that nobody waits for.
+  for(const [bad,at,returnHead] of [[1,5],[2,5],[1,4,true]]) {
+    const c=await chain(t,[1,1],[10,8,10],{report:true,returnHead,async onFrame({seq,owner}) {
+      if(returnHead&&owner.box===2) await pause(150);
+      if(seq===at&&owner.box===bad) throw Error('out of memory');
+    }});
     await assert.rejects(request(c.route));
     await c.recorder.conclude('failed',{error:Error('The other GPU site failed')});
     assert.equal(await c.route.report(c.recorder,5000),null);
@@ -204,4 +208,32 @@ test('a silent machine is noticed, a slow or idle one is not',async t=>{
   const before=performance.now();
   await assert.rejects(request(c.route,17));
   assert.ok(performance.now()-before<3000);
+});
+
+test('a machine that answers with another block, sequence or format is refused at the header',async t=>{
+  for(const [change,reason] of [
+    [h=>h.writeUInt32LE(routed[0],8),/Wrong expert reply/],[h=>h.writeUInt32LE(9,4),/Wrong expert reply/],[h=>{h[1]=0x46;h[2]=h[3];h[3]=1;},/Wrong link format/]
+  ]) {
+    const [main,...others]=sites([1,1],[10,9,9]),peers=[];
+    const dir=await mkdtemp(join(tmpdir(),'moenet-chain-'));
+    t.after(()=>rm(dir,{recursive:true,force:true}));
+    for(const {file,bytes} of index.layers) {await writeFile(join(dir,file),'');await truncate(join(dir,file),bytes);}
+    main.verifyShard=async()=>true;
+    for(const _ of others) {
+      const [a,b]=await socketPair(t),read=reader(b,true);
+      peers.push({socket:a,read:reader(a,true),beat:true});
+      // Accepts any hello, then answers the first batch with a wrong header only.
+      void (async()=>{
+        b.write(await read(helloBytes));
+        const f=await read(16+8*segmentRowBytes),h=Buffer.from(f.subarray(0,16));
+        h.writeUInt32LE(main.owners[2].blocks[0],8);
+        change(h);
+        b.write(h);
+      })().catch(()=>{});
+    }
+    const route=await connectGpuSite(index,main,dir,owner=>calculator(owner),{peers},4);
+    t.after(()=>route.close());
+    route.begin(profiles.loopback);
+    await assert.rejects(Promise.race([route.compute(frame(1,0,8)),pause(5000).then(()=>'waits')]),reason);
+  }
 });
