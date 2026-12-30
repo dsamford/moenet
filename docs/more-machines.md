@@ -4,7 +4,7 @@ A session can use the coordinator and up to eight other machines, each with one 
 
 All machines connect to the coordinator, as before. It passes each machine's result on to the next one. The machines never connect to each other and need no open port.
 
-**Status.** Tested with stand-in GPUs and with the CPU reference on simulated links. No session with three real GPU machines has run yet.
+**Status.** The whole path, from joining to the lost connection of a machine, ran with the real model in three containers with one R9700 each, over simulated links. The coordinator was a Linux lab build there. Three separate computers and a Windows coordinator have not been tested yet.
 
 ## Start one
 
