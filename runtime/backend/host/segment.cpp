@@ -155,7 +155,11 @@ void serve(const mnb::Session &s,const mnb_segment_desc &d,int first,int layer_c
     const auto prompt=env("MNB_EXPERT_PROMPT_TOKENS");
     const int prefill=stats && !prompt.empty()?natural(prompt,"invalid expert prompt length"):0;
     require(prefill<=capacity,"expert prompt length exceeds capacity");
-    mnb::ExpertPhases phases(prefix!=0,prefill);
+    // With marks, everything outside a marked stream is warm-up. Older launchers send none.
+    const bool marks=stats && env("MNB_EXPERT_FRAMES")=="1";
+    constexpr uint32_t mark=0x31535845u; // EXS1
+    mnb::ExpertPhases phases(prefix!=0,prefill,marks);
+    int prompt_length=prefill;
     const size_t width=size_t(d.width)*d.streams;
     std::vector<float> in(rows_limit*width),out(rows_limit*width);
     const uint64_t bytes=s.memory().state;
@@ -176,6 +180,23 @@ void serve(const mnb::Session &s,const mnb_segment_desc &d,int first,int layer_c
         if(!n && std::feof(stdin) && !std::ferror(stdin)) {
             if(stats) stats->flush();
             return;
+        }
+        if(marks && n==sizeof(h) && h[0]==mark) {
+            // [EXS1, 1 = start, prompt tokens or 0] or [EXS1, 2 = end, final position], then 0. No reply.
+            require((h[1]==1 || h[1]==2) && h[2]<=uint32_t(capacity) && !h[3],"invalid expert stream mark");
+            if(h[1]==1) {prompt_length=int(h[2]); phases.start(prompt_length);}
+            else phases.end();
+            if(stats) {
+                try {
+                    if(h[1]==1) stats->stream_start(prompt_length);
+                    else stats->stream_end(int(h[2]));
+                } catch(const std::exception &) {
+                    // A failed diagnostic enqueue must not stop inference.
+                    stats->abandon();
+                    stats=nullptr;
+                }
+            }
+            continue;
         }
         int pos=0,rows=0;
         require(n==sizeof(h) && h[1]>last && h[2]==uint32_t(first) && decode_window(h[0],h[3],capacity,pos,rows),
@@ -214,7 +235,7 @@ void serve(const mnb::Session &s,const mnb_segment_desc &d,int first,int layer_c
             // The reply is out already. Counting may stop here, the session may not.
             try {
                 require(!s.lib.expert_read_v2(s.seg,ProfileBatch::record,&b),"no expert windows");
-                stats->batch(rows,decode_ms,pos>0 && !seed?back:0,phase);
+                stats->batch(rows,decode_ms,pos>0 && !seed?back:0,phase,pos,prompt_length);
             } catch(const std::exception &) {
                 stats->abandon();
                 stats=nullptr;
@@ -338,9 +359,11 @@ int run(int argc,char **argv) {
         require(!lib->expert_read_v2(s.seg,nullptr,nullptr),"failed to arm native expert profiling");
         stats=std::make_unique<mnb::ExpertStats>(stats_file,flash?model:"mistral-5-nano-mxfp4",
             lib->backend_name(),info.arch,lib->path(s.dev),index,overlap,
-            peer?split.block:-1,peer?split.first:0,peer?split.target:-1);
+            peer?split.block:-1,peer?split.first:0,peer?split.target:-1,
+            int(d.max_rollback),env("MNB_EXPERT_FRAMES")=="1");
     }
     if(stats || overlap) std::fprintf(stderr,"MOENET_GPU_EXPERT_OPTIONS PROFILE %d OVERLAP %d\n",int(bool(stats)),int(overlap));
+    if(stats && env("MNB_EXPERT_FRAMES")=="1") std::fprintf(stderr,"MOENET_GPU_EXPERT_FRAMES 1\n");
     const auto m=s.memory();
     std::fprintf(stderr,"MOENET_GPU_SLICE %d %d WEIGHT_BYTES %llu CACHE_BYTES %llu\n",first,last,
         static_cast<unsigned long long>(m.weights),static_cast<unsigned long long>(m.state));
