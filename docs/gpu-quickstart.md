@@ -167,6 +167,33 @@ A standard two-card MXFP4 Linux cache holds segments 1, 2 and 3. Windows must th
 
 This command verifies the original three files first. It resumes an incomplete segment 0 and skips a complete, verified copy. A repeat sends zero model bytes. For an empty cache, run the standard sync first. The expanded cache can store all 28 routed layers on Linux. Each GPU loads only its assigned span into VRAM. Inference never initiates a sync on a cache-only connection.
 
+## Local networks
+
+Every connection counts as either local network or internet. The class only selects link settings. It never changes TLS, certificates or approval. Both sites work out the class for themselves, in this order:
+
+1. **Peer override.** `--local-peer` and `--internet-peer` name a worker by its code, an address or a subnet. Repeat the option for several peers. On a worker, the coordinator's code is its certificate pin or the pin's first 16 characters. Use this for a machine with one network card that serves both local and remote peers.
+2. **Bound address.** `--bind-internal IP` and `--bind-external IP` name the addresses of two networks. The server then listens on each of them instead of `--bind`. A connection over the internal address is local, one over the external address is internet. On a worker with one of them, the outgoing connection starts from that address. With both, the operating system's route decides.
+3. **Automatic.** The link is local when both of its addresses are private and the median of five round trips is at most 5 ms.
+
+**When the two sites differ:**
+
+* A setting (1 or 2) on one site beats the automatic result of the other, in either direction. One site is enough to designate a peer.
+* If both sites have a setting and the two disagree, the link counts as internet.
+* If both are automatic, the link is local only when both find it local.
+
+Both consoles print the class, the reason and which site decided. The run report shows the same without any address. An older release on the other side cannot answer, so only your own setting counts there.
+
+~~~powershell
+.\moenet.cmd --server --bind-internal 192.168.1.10 --bind-external 203.0.113.5 --port 18442 --profile mxfp4
+.\moenet.cmd --server --bind 0.0.0.0 --port 18442 --profile mxfp4 --local-peer CODE --local-peer 192.168.1.0/24
+~~~
+
+~~~sh
+./moenet --worker --profile mxfp4 --allow-inference --cache-only --resident --local-peer SERVER_PIN
+~~~
+
+Each peer option replaces its own list in the private `--state` directory, where it survives a restart. Use `--local-peer auto` or `--internet-peer auto` to empty one. An exact code comes before an address, an address before a subnet, and a small subnet before a larger one. The bound addresses are not saved. A container sees its own addresses, so name those.
+
 ## Resident inference
 
 Upgrade both hosts to alpha.12. Reuse the two-card enrollment and its MXFP4 cache. Use the original state and model directory options if needed. Start the worker once from Linux.

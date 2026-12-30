@@ -202,6 +202,7 @@ export async function startGpuListener(manifest,site,dir,open=launch,channel) {
       if(recorder.whole) await tcpEnd();
       await recorder.restart();
       recorder.links.delete('1>0');
+      if(channel.link) recorder.link(1,0,linkFields(channel.link));
       tcpBefore=sampleTcp();
     }
     try {
@@ -321,6 +322,9 @@ export async function startGpuListener(manifest,site,dir,open=launch,channel) {
   }
   return {port:listener?.port,done,close,halt};
 }
+
+// How the two sites classified their connection, for the report.
+const linkFields=({class:kind,reason,by,own})=>({network:{class:kind,reason,by,own:own.class,ownReason:own.reason}});
 
 // The coordinator asks once, after its last reply. This site answers with its
 // part and receives every site's part back.
@@ -454,6 +458,7 @@ export async function connectGpuSite(manifest,site,dir,open=launch,channel,depth
       throw Error('The other GPU site failed');
     }
     if(!ack.equals(hello)) throw Error('Wrong GPU deployment or session');
+    if(recorder&&channel.link) recorder.link(0,1,linkFields(channel.link));
     if(shared) await linkTimes('start',{bytes:(owners[0].rows??defaultRows)*segmentRowBytes});
   } catch(e) {
     if(peerPart) {

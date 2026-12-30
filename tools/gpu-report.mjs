@@ -8,6 +8,7 @@ import {pathToFileURL} from 'node:url';
 import {parseArgs} from 'node:util';
 import {replySize,segmentRowBytes} from '../runtime/wan/network.mjs';
 import {maxGpuDraft} from '../runtime/wan/context.mjs';
+import {linkName,reasonText} from '../runtime/wan/link-class.mjs';
 import {RunRecorder,aheadStates,checkParts,checkPart,maxReportBytes,maxSites,readParts,reportKind,round,spread} from '../runtime/wan/run-report.mjs';
 
 const sum=values=>values.reduce((s,x)=>s+x,0);
@@ -345,6 +346,8 @@ export function render(report) {
   if(links.length) out.push('Links',...columns([['','round trip start','end','up Mb/s','down Mb/s','TCP RTT ms','TCP min ms','retransmits','data segments','out of order'],
     ...links.map(l=>[l.from+' to '+l.to,pair(l.rttMs?.start),pair(l.rttMs?.end),f(l.upMbps,0),f(l.downMbps,0),
       f(l.tcp?.rttMs),f(l.tcp?.minRttMs),l.tcp?.retransmits??'-',l.tcp?.segments??'-',l.tcp?.outOfOrder??'-'])]));
+  for(const {from,to,network:n} of links) if(n?.class) out.push('  '+from+' to '+to+': '+linkName(n.class)+', '+reasonText(n.reason)+(n.by&&n.reason!=='sites-differ'?' (decided by '+(n.by==='both'?'both sites':'site '+(n.by==='this'?from:to))+')':'')+
+    (n.reason==='sites-differ'&&n.own?'. Site '+from+' says '+linkName(n.own)+' ('+reasonText(n.ownReason)+')':''));
   if(s.transitMs?.output||s.transitMs?.prompt) out.push('  Both ways together with a batch: prompt '+pair(s.transitMs.prompt)+' ms, output '+pair(s.transitMs.output)+' ms');
   out.push('Machines',...columns([['','version','processor busy','moenet part','memory free GiB'],
     ...sites.map(p=>[siteName(p),p.software?.version??'-',pair(p.machine?.cpuPercent,0)+'%',p.machine?.ownCpuPercent?pair(p.machine.ownCpuPercent,0)+'%':'-',gib(p.machine?.freeMemoryBytes?.low)])]));

@@ -6,6 +6,7 @@ import {gunzipSync,gzipSync} from 'node:zlib';
 import {limit,send} from './peer.mjs';
 import {maxContext} from './network.mjs';
 import {maxGpuDraft} from './context.mjs';
+import {linkClasses,linkDeciders,linkReasons} from './link-class.mjs';
 
 export const partKind='moenet-run-part-v1',reportKind='moenet-run-report-v1';
 export const maxSites=16,maxBatches=12288,maxRounds=8192;
@@ -136,6 +137,8 @@ export const aheadStates=['none','used','discarded'];
 const link=object({from:need(int(maxSites-1)),to:need(int(maxSites-1)),
   rttMs:object({start:span,end:span}),
   upMbps:num(0),downMbps:num(0),batchBytes:int(),
+  // Local network or internet: the result, which site decided it, and what this site said.
+  network:object({class:oneOf(...linkClasses),reason:oneOf(...linkReasons),by:oneOf(...linkDeciders),own:oneOf(...linkClasses),ownReason:oneOf(...linkReasons)}),
   tcp:object({rttMs:num(0),minRttMs:num(0),retransmits:int(),segments:int(),outOfOrder:int()})});
 const gpu=object({index:need(int(64)),device:match(/^(Vulkan\d{1,3}|CPU)$/),name:word,backend:word,path:word,experts:word,
   arch:word,driver:word,librarySha256:hash,workerSha256:hash,firstLayer:int(64),lastLayer:int(64),layers:int(64),

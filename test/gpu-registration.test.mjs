@@ -407,6 +407,7 @@ test('cache-only mTLS sessions negotiate per-card budgets without model transfer
     assert.equal((await waitFor('ready')).limits.drafts,3);
     const task={id,command:'run',tokens:16384,pipeline:'auto',out:join(root,'legacy.json')};
     await assert.rejects(control(state,{...task,draftMode:'adaptive'}),/upgraded worker/);
+    assert.deepEqual([(await waitFor('ready')).link.class,(await waitFor('ready')).link.reason],['internet','older-peer']);
     await control(state,task);
     assert.deepEqual(await get(),{tokens:16384,capacity:16,warmPrefix:16384,...(batch&&{rows,pipeline:depth})});
     const {session}=await waitFor('running');
