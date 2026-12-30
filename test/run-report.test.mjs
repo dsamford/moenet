@@ -791,8 +791,15 @@ test('without a choice, internet links use int8 and everything else stays exact'
   const x=await lab(t,{server:{'wan-format':'float32','lan-format':'float32'},requests:2,drafting:[{},{wanFormat:'bf16',lanFormat:'bf16'}]});
   assert.deepEqual(x.failures,[]);
   assert.deepEqual(x.coordinator.map(f=>readReport(f).links[0].format),['float32','bf16']);
-  // The class that loopback gets decides, and the report shows both.
-  const y=await lab(t,{});
-  const [link]=readReport(y.coordinator[0]).links;
-  assert.equal(link.format??'float32',usualFormat(link.network.class==='local'?'lan':'wan',readReport(y.coordinator[0]).sites[0].options.profile,all));
 });
+
+// Force the class independently of loopback timing and check the negotiated
+// format on both ends. A missing format is never evidence of float32.
+for(const [side,network,format] of [['server','internet','int8'],['worker','local','float32']])
+  test('the '+network+' link defaults to '+format+' when classified by the '+side,async t=>{
+    const x=await lab(t,{[side]:{[network+'-peer']:host}});
+    assert.deepEqual(x.failures,[]);
+    assert.deepEqual(x.worker,x.coordinator);
+    const links=readReport(x.coordinator[0]).links;
+    assert.deepEqual(links.map(l=>[l.network.class,l.format]),[[network,format],[network,format]]);
+  });

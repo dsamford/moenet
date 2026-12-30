@@ -208,7 +208,7 @@ Both consoles print the class, the reason and which site decided. The run report
 
 Each peer option replaces its own list in the private `--state` directory, where it survives a restart. Use `--local-peer auto` or `--internet-peer auto` to empty one. An exact code comes before an address, an address before a subnet, and a small subnet before a larger one. If equally specific aliases match opposite lists, the internet setting wins. The bound addresses are not saved. A container sees its own addresses, so name those.
 
-**Formats.** `--wan-format` applies to internet links and `--lan-format` to local ones. Set defaults with `--server` or choose per request with `run`. A new format needs no reload. `iq2` and older workers use `float32` unless you choose another format.
+**Formats.** `--wan-format` applies to internet links and `--lan-format` to local ones. Set defaults with `--server` or choose per request with `run`. A new format needs no reload. The `iq2` profile defaults to `float32`. You can override it if the worker supports the requested format.
 
 | Format | Bytes per batch row, there / back with `--return head` | Values |
 |---|---:|---|
