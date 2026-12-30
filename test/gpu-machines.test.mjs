@@ -14,6 +14,7 @@ import {connect as connectTls} from 'node:tls';
 import {setTimeout as delay} from 'node:timers/promises';
 import {layerFile,layerIndex} from '../runtime/wan/layer-files.mjs';
 import {heldLayers} from '../runtime/wan/gpu-transfer.mjs';
+import {workerSummary} from '../runtime/wan/gpu-native.mjs';
 import {limit,send} from '../runtime/wan/peer.mjs';
 import {gpuPlan,remoteCards,siteConfig,siteLayers} from '../tools/gpu-plan.mjs';
 import {chooseChain,describeChain,reviewChain} from '../tools/gpu-chain-plan.mjs';
@@ -191,8 +192,10 @@ async function lab(t,{free={},fault={},server:serverOptions={},segments=false,pe
       await fault.check?.(name);
       const site=siteConfig(config,n,cap,limits);
       site.verifyShard=async part=>{seen.push([name,part]);return true;};
+      const local=fault.native&&names(config).map(id=>fault.native(name,id));
+      if(local) site.natives=Object.fromEntries(local.map(w=>[w.id,w]));
       const plan=gpuPlan(n,remoteCards(config),profile,config.layerCounts,cap,limits.rows,limits.draftMode,limits.returnHead,[],limits.policy,siteLayers(config));
-      return {plan,site,manifest:layerIndex(profile),gpu:plan.sites[config.site].gpus.map((g,i)=>({...cardsOf(config,name)[i],worker:g.index})),workers:names(config).map(id=>({id,backend:'vulkan'}))};
+      return {plan,site,manifest:layerIndex(profile),gpu:plan.sites[config.site].gpus.map((g,i)=>({...cardsOf(config,name)[i],worker:g.index})),workers:local?.map(workerSummary)??names(config).map(id=>({id,backend:'vulkan'}))};
     },
     worker:(owner,_file,_threads,options)=>calculator(owner,{tail:Boolean(options.tailPath),onFrame:f=>fault.frame?.(name,f)}),
     decoder:standInDecoder({onRound:i=>fault.round?.(i)}),
@@ -200,6 +203,7 @@ async function lab(t,{free={},fault={},server:serverOptions={},segments=false,pe
   });
   const cache=async cfg=>({held:await heldLayers(cfg.dir,cfg.profile),verifyMs:1,reusedBytes:0,fullCache:false,async recheck(){},async verify() {throw Error('Reached the model files');}});
   const hooks=name=>({peerOptions,log:line=>logs.push(name+': '+line),prepareLayers:cache,prepare:async()=>({reusedBytes:1,verifyMs:1,fullCache:false,async recheck(){}}),probe:async cfg=>cardsOf(cfg,name).map((c,i)=>({...c,card:fault.card?.(name,i)})),marks:async cfg=>fault.marks?.(name),
+    ...(fault.native&&{resolveLocal:async cfg=>names(cfg).map(id=>fault.native(name,id)),testLocal:async(list,_file,{mayTest}={})=>{if(mayTest===false) fault.rechecked?.(name);return list;},time:async()=>({ms8:1,ms16:1.5})}),
     beating:fault.beating,...(!(fault.realStart&&name==='coordinator')&&{run:(args,channel)=>runSite(args,channel,fakes(name))}),
     sendFiles:async()=>({transferredBytes:0,reusedBytes:0}),receiveFiles:async()=>({transferredBytes:0,reusedBytes:0}),
     async sendLayer(socket,read,_dir,o) {fault.transfer?.(o);sent.push(o.parts);await send(socket,Buffer.from([o.parts.length,...o.parts]));return {transferredBytes:o.parts.length,reusedBytes:0};},
@@ -401,6 +405,49 @@ test('a run on either operating system reaches the real start of the coordinator
   }
 });
 
+// Internet links pack the values and local ones don't, each on its own.
+test('each link of a chain gets the usual format of its class, unless a run names one',async t=>{
+  const l=await lab(t),ids=[await l.enroll('far'),await l.enroll('near')];
+  for(const name of ['far','near']) await files(l.place(name),all);
+  l.start('far',{...resident,'internet-peer':[l.server.pin]});
+  l.start('near');
+  for(const id of ids) await l.until(id,'ready');
+  const formats=async n=>{
+    for(const id of ids) await l.until(id,'resident');
+    const {linkFormats}=await l.result(n),{machines}=l.server.status().chain;
+    return ids.map(id=>linkFormats[machines.indexOf(id)]);
+  };
+  assert.match(await l.run(1,{with:ids}),new RegExp(ids[0]+' int8 over the internet'));
+  assert.deepEqual(await formats(1),['int8','float32']);
+  await l.run(2,{wanFormat:'float32',lanFormat:'bf16'});
+  while(!await l.result(2).catch(()=>null)) await delay(10);
+  assert.deepEqual(await formats(2),['float32','bf16']);
+});
+
+// What the site announced is checked again right before its workers start.
+test('a card that changes after joining stops the start of a chain on every machine',async t=>{
+  const checked=[];
+  let changed;
+  const native=(name,id)=>({id,name:'Test card',backend:'hip',path:'matrix',experts:'int8',arch:'gfx1201',driver:'HIP 7.2',index:0,slots:'0',
+    pci:'0000:0'+(name===changed?9:1)+':00.0',pciId:'1002:7551',sha256:{worker:'a'.repeat(64),library:'b'.repeat(64)}});
+  for(const name of [undefined,'coordinator','one','two']) {
+    changed=undefined;checked.length=0;
+    const l=await lab(t,{fault:{native,rechecked:n=>checked.push(n)}}),ids=[await l.enroll('one'),await l.enroll('two')];
+    for(const n of ['one','two']) {await files(l.place(n),all);l.start(n);}
+    for(const id of ids) await l.until(id,'ready');
+    changed=name;
+    await l.run(1,{with:ids});
+    if(name) {
+      for(const id of ids) await l.until(id,'offline');
+      assert.ok(!checked.includes(name));
+      await assert.rejects(l.result(1),/ENOENT/);
+    } else {
+      for(const id of ids) await l.until(id,'resident');
+      assert.deepEqual(checked.sort(),['coordinator','one','two']);
+    }
+  }
+});
+
 test('the measured layer time of the coordinator counts for a chain too',async t=>{
   const counts=[];
   for(const ms of ['Vulkan0=1:0.5','Vulkan0=8:8']) {
@@ -540,6 +587,24 @@ test('two machines behind one address connect without a named address',async t=>
   await limit(Promise.all(l.jobs),15000);
   const [r]=await l.reports('server');
   assert.deepEqual([r.complete,r.links.find(x=>x.from===1&&x.to===2).path],[true,'direct']);
+});
+
+test('a direct link has its own class and gets the usual format of it',async t=>{
+  // The first machine counts every connection of its own as internet.
+  const on={'peer-links':true},l=await peerLab(t,[{...on,'internet-peer':[host]},on],on,{},true);
+  await l.run(1,{with:l.ids});
+  for(const id of l.ids) await l.until(id,'resident');
+  const {machines}=l.server.status().chain,far=machines.indexOf(l.ids[0])+1,near=3-far;
+  await control(l.state,{command:'release',id:l.ids[0]});
+  await limit(Promise.all(l.jobs),15000);
+  const [r]=await l.reports('server'),used=(from,to)=>{const x=r.links.find(k=>k.from===from&&k.to===to);return [x.path,x.format,x.link];};
+  assert.equal(r.complete,true);
+  const direct=used(1,2);
+  assert.deepEqual(direct.slice(0,2),['direct','int8']);
+  // The coordinator's own connections keep their class: the frame it sends to the
+  // first machine, or the result that comes back from the last.
+  const ends={1:used(0,1)[1],2:used(2,0)[1]};
+  assert.deepEqual([ends[far],ends[near]],['int8','float32']);
 });
 
 test('introduced neighbours exchange data directly, with the tokens of the relay, and forget each other afterwards',async t=>{
