@@ -366,13 +366,14 @@ export async function sendLayerFiles(socket,read,dir,{profile,parts,tail=false,i
   return {parts,transferredBytes,reusedBytes};
 }
 
-export async function receiveLayerFiles(socket,read,dir,{profile,index,assigned,held=[],licenseSha=licenseHash},onProgress) {
+export async function receiveLayerFiles(socket,read,dir,{profile,index,assigned,held=[],tail,licenseSha=licenseHash},onProgress) {
   const io=channel(socket,read),header=await io.read(12);
   const n=header.readUInt32LE(4),k=header.readUInt32LE(8);
   if(header.toString('latin1',0,4)!=='MGL4'||!n||!k||n>maxMetadata||k>maxMetadata) throw Error('Invalid layer transfer header');
   const offer=JSON.parse(await io.read(n)),license=await io.read(k);
   if(offer?.profile!==profile||offer.index!==indexDigest(profile).toString('hex')||digest(license).toString('hex')!==licenseSha)
     throw Error('The coordinator has other layer files. Use the same version on both sites');
+  if(tail!==undefined&&offer.tail!==tail) throw Error('Unexpected tail transfer');
   const files=selection({...offer,profile},index);
   // A coordinator can omit an assigned part only if this site already has
   // it. Never receive a file outside the negotiated range.

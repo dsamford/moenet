@@ -47,6 +47,8 @@ test('a machine that only slows the output stays unused, with a reason, and can 
   assert.deepEqual(choose({coordinator:main(),machines:[...machines,machine('cccc',[31,31])],exclude:['aaaa']}).ids,['cccc']);
   assert.throws(()=>choose({coordinator:main(),machines,include:['bbbb'],exclude:['bbbb']}),/both/);
   assert.throws(()=>choose({coordinator:main(),machines,include:['dddd']}),/not ready/);
+  assert.equal(choose({coordinator:main(),machines,depth:1}).returnMode,'full');
+  assert.throws(()=>choose({coordinator:main(),machines:Array.from({length:9},(_,i)=>machine(String(i),[31]))}),/at most 8/);
   // Not even a forced machine may exceed its memory.
   assert.throws(()=>choose({coordinator:main(),machines:[machine('aaaa',[31,31]),machine('bbbb',[1])],include:['bbbb']}),/Insufficient.*requested machines.*machine bbbb Vulkan0 short by \d+ bytes/);
 });
@@ -147,7 +149,7 @@ async function lab(t,{free={},fault={},server:serverOptions={},segments=false,pe
   const hooks=name=>({peerOptions,log:line=>logs.push(name+': '+line),prepareLayers:cache,prepare:async()=>({reusedBytes:1,verifyMs:1,fullCache:false,async recheck(){}}),probe:async cfg=>cardsOf(cfg,name).map((c,i)=>({...c,card:fault.card?.(name,i)})),marks:async cfg=>fault.marks?.(name),
     run:(args,channel)=>runSite(args,channel,fakes(name)),
     sendFiles:async()=>({transferredBytes:0,reusedBytes:0}),receiveFiles:async()=>({transferredBytes:0,reusedBytes:0}),
-    async sendLayer(socket,read,_dir,o) {sent.push(o.parts);await send(socket,Buffer.from([o.parts.length,...o.parts]));return {transferredBytes:o.parts.length,reusedBytes:0};},
+    async sendLayer(socket,read,_dir,o) {fault.transfer?.(o);sent.push(o.parts);await send(socket,Buffer.from([o.parts.length,...o.parts]));return {transferredBytes:o.parts.length,reusedBytes:0};},
     async receiveLayer(_socket,read,to,{assigned,held=[]}) {
       const [n]=await read(1),parts=n?[...await read(n)]:[];
       assert.ok(parts.every(p=>assigned.includes(p))&&assigned.every(p=>held.includes(p)||parts.includes(p)),'Other layers than assigned');
@@ -181,14 +183,17 @@ async function lab(t,{free={},fault={},server:serverOptions={},segments=false,pe
 }
 
 test('three machines give the tokens and hashes of two, keep their weights loaded and all get the report',async t=>{
-  const l=await lab(t),ids=[];
+  let probes=0;
+  const l=await lab(t,{fault:{card:name=>{if(name==='one') probes++;}}}),ids=[];
   for(const [name,devices] of [['one','Vulkan0,Vulkan1'],['two','Vulkan0'],['three','Vulkan0']]) {
     ids.push(await l.enroll(name,devices));
     await files(l.place(name),all);
   }
   const jobs=['one','two','three'].map(n=>l.start(n));
   for(const id of ids) await l.until(id,'ready');
-  const text=await l.run(1,{with:ids.slice(1)});
+  probes=0;
+  const text=await l.run(1,{with:ids.slice(1),without:[ids[0]]});
+  assert.equal(probes,0,'an excluded machine must not receive a probe');
   assert.match(text,/^Chain: coordinator layers 1-\d+, machine/);
   const {machines,layerCounts}=l.server.status().chain;
   for(const id of ids.slice(1)) assert.ok(machines.includes(id));
@@ -243,18 +248,21 @@ test('three machines give the tokens and hashes of two, keep their weights loade
 });
 
 test('a small machine is sized to its memory and receives its own layers when a run needs it',async t=>{
-  const free={coordinator:22,big:22,small:15},l=await lab(t,{free});
+  const free={coordinator:22,big:22,small:15},transfers=[],l=await lab(t,{free,fault:{transfer:details=>transfers.push(details)}});
   // Alone, the small one cannot hold the rest, so nothing is sent yet.
   const small=await l.enroll('small');
   assert.deepEqual(await heldLayers(l.place('small'),profile),[]);
   assert.ok(l.logs.some(x=>/cannot hold all remaining layers/.test(x)));
   const big=await l.enroll('big');
+  transfers.length=0;
   const jobs=['small','big'].map(n=>l.start(n,{'allow-inference':true}));
   await l.until(small,'ready');await l.until(big,'ready');
+  assert.deepEqual(transfers,[],'no model transfer before a request selects these machines');
   const text=await l.run(1);
   await limit(Promise.all(jobs),30000);
   const report=await l.result(1),{devices,ids,layerCounts}=report.placement;
   assert.deepEqual([...ids].sort(),[big,small].sort());
+  assert.ok(transfers.length>0&&transfers.every(t=>!t.tail),'no unrequested tail during a run');
   for(const d of devices) assert.ok(d.spareBytes>=0);
   assert.match(text,/Starting/);
   let at=layerCounts[0];
@@ -272,6 +280,10 @@ test('a shortage, a forced machine without room and a missing machine are refuse
   for(const id of ids) await l.until(id,'ready');
   await assert.rejects(l.run(1),/Insufficient GPU memory.*short by \d+ bytes/);
   await assert.rejects(l.run(1,{with:['0'.repeat(16)]}),/not ready/);
+  await assert.rejects(l.run(1,{with:[ids[0]],without:[ids[0]]}),/both included and excluded/);
+  await assert.rejects(l.run(1,{without:ids}),/No machine is left/);
+  await assert.rejects(l.run(1,{returnMode:'invalid'}),/Choose --return/);
+  await assert.rejects(l.run(1,{returnMode:'head',pipeline:1}),/pipeline depth/);
   await assert.rejects(l.run(1,{id:ids[0],with:[ids[1]]}),/one worker code/);
   free.coordinator=free.a=31;
   free.b=1;

@@ -4,7 +4,7 @@
 import test from 'node:test';
 import {placeholder} from './gpu-placeholder.mjs';
 import assert from 'node:assert/strict';
-import {mkdtemp,readdir,readFile,rm} from 'node:fs/promises';
+import {mkdtemp,readFile,rm} from 'node:fs/promises';
 import {connect,createServer} from 'node:net';
 import {once} from 'node:events';
 import {tmpdir} from 'node:os';
@@ -17,7 +17,7 @@ import {heldRuns,layerFile,layerIndex} from '../runtime/wan/layer-files.mjs';
 import {profiles,routed,segmentRowBytes} from '../runtime/wan/network.mjs';
 import {reader} from '../runtime/wan/transport.mjs';
 import {siteConfig} from '../tools/gpu-plan.mjs';
-import {RunReporter,render} from '../tools/gpu-report.mjs';
+import {RunReporter,render,reportFiles} from '../tools/gpu-report.mjs';
 import {calculator,frame} from './chain-fakes.mjs';
 
 process.env.MOENET_GPU_TIMING='0';
@@ -94,9 +94,18 @@ async function chain(t,boxes,counts,{returnHead=false,formats=[],beat=boxes.leng
   const route=await connectGpuSite(index,main,dir,open(0),{...(peers.length>1?{peers}:peers[0]),recorder,report:{peer:report},wholeFrames:whole,...(rebalance&&{rebalance:()=>rebalance(0)})},depth);
   t.after(()=>route.close());
   route.useFormat(peers.map(p=>p.linkFormat));
-  const reports=async()=>Promise.all(recorders.sort((x,y)=>x.r.site-y.r.site).map(async({at})=>{
-    const names=await readdir(at);
-    return JSON.parse(await readFile(join(at,names.at(-1)),'utf8'));
+  const reports=async(lost)=>Promise.all(recorders.sort((x,y)=>x.r.site-y.r.site).map(async({at,r})=>{
+    if(r.site===lost) return;
+    // The worker replaces its provisional report after the coordinator's
+    // socket write completes. Wait for publication, not a timing assumption.
+    for(let i=0;;i++) {
+      const files=await reportFiles(at);
+      const raw=files.length&&await readFile(files.at(-1),'utf8').catch(e=>{if(e.code!=='ENOENT') throw e;});
+      const report=raw&&JSON.parse(raw);
+      if(report&&(!report.missing.some(m=>m.reason==='pending')||i>=150)) return report;
+      if(i>=150) assert.fail('No report file for site '+r.site);
+      await pause(20);
+    }
   }));
   return {route,links,listeners,used,recorder,reports,peerLinks,workerChannels};
 }
@@ -177,7 +186,6 @@ test('every site gets the report of all sites',async t=>{
   await request(c.route);
   await c.recorder.conclude('ok');
   assert.equal(await c.route.report(c.recorder),null);
-  await pause(200);
   const all=await c.reports();
   assert.equal(all.length,3);
   for(const r of all) {
@@ -201,7 +209,7 @@ for(const [name,lost] of [['first',0],['last',1]]) for(const [when,at] of [['in 
   assert.equal(await c.route.report(c.recorder,5000),null);
   await Promise.all(c.listeners.map(l=>limitDone(l.done)));
   await pause(100);
-  const all=await c.reports(),kept=[all[0],all[2-lost]];
+  const all=await c.reports(lost+1),kept=[all[0],all[2-lost]];
   for(const r of kept) {
     assert.equal(r.status,'failed');
     assert.deepEqual(r.missing,[{site:lost+1,reason:'connection-lost'}]);
@@ -210,6 +218,21 @@ for(const [name,lost] of [['first',0],['last',1]]) for(const [when,at] of [['in 
   assert.equal(all[0].sites[1].status,'stopped');
 });
 const limitDone=p=>Promise.race([p.catch(()=>{}),pause(8000).then(()=>assert.fail('still running'))]);
+
+test('a failed downstream write under relay backpressure leaves the upstream report readable',async t=>{
+  const c=await chain(t,[1,1],[10,8,10],{report:true});
+  const [down]=c.links[1];
+  // Force the relay to await a failed write before it has drained the frame.
+  Object.defineProperty(down,'writableLength',{get:()=>512*1024});
+  down.write=(_bytes,done)=>{down.destroy();done(Error('test downstream write failure'));return false;};
+  await assert.rejects(request(c.route));
+  await c.recorder.conclude('failed',{error:Error('GPU site connection lost')});
+  assert.equal(await c.route.report(c.recorder,5000),null);
+  await limitDone(c.listeners[0].done);
+  const [report,kept]=await c.reports(2);
+  assert.deepEqual(report.missing,[{site:2,reason:'connection-lost'}]);
+  assert.deepEqual(kept,report);
+});
 
 test('a failing machine names itself, and the others learn of it',async t=>{
   // In the last case the final machine still sends short replies that nobody waits for.

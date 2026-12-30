@@ -19,8 +19,8 @@ import {defaultGpuPolicy,gpuDraftSelection} from './gpu-plan.mjs';
 
 const help=[
   'Moenet GPU trial. Use moenet.cmd on Windows or ./moenet on Linux.',
-  '  --server --bind IP [--port N] [--profile iq2|mxfp4|mxfp4-q8] [--model-dir DIR] [--head FILE] [--windows-device Vulkan0]',
-  '  --join HOST --pin SHA256 [--port N] [--profile iq2|mxfp4|mxfp4-q8] [--hostname NAME] [--linux-devices Vulkan0,Vulkan1]',
+  '  --server --bind IP [--port N] [--profile iq2|mxfp4|mxfp4-q8] [--model-dir DIR] [--head FILE] [--coordinator-device Vulkan0]',
+  '  --join HOST --pin SHA256 [--port N] [--profile iq2|mxfp4|mxfp4-q8] [--hostname NAME] [--worker-devices Vulkan0,Vulkan1]',
   '              [--model-dir DIR] [--sync-only | --allow-inference]',
   '  --worker [--profile iq2|mxfp4|mxfp4-q8] [--model-dir DIR] [--sync-only | --allow-inference [--cache-only [--resident]]]',
   '  --worker --profile mxfp4 --sync-only --full-cache keeps every layer on the worker. With the four segment files it needs two GPUs.',
@@ -54,13 +54,15 @@ const help=[
   '  --join and --worker accept them for their own side of the connection. Plain --bind decides automatically: private addresses at both ends and at most 5 ms.',
   '  --server, --join, --worker accept --local-peer and --internet-peer CODE|ADDRESS|SUBNET, repeatable and before every other rule. The coordinator\'s code is its pin.',
   '  Each saves its list in --state. Use auto to empty it. A peer option or bound address on one site beats the automatic result of the other. If two settings disagree, the link counts as internet. TLS and approval never change.',
-  '  --server and run accept --wan-format and --lan-format float32|bf16|int8 for the values sent over internet and local network links. bf16 and int8 round, float32 is the default.',
+  '  --server and run accept --wan-format and --lan-format float32|bf16|int8 for the values sent over internet and local network links. bf16 and int8 round. The default is int8 over the internet and float32 locally, for iq2 and for older workers.',
   '  Use PREFILL:DECODE to change at the first generated batch, e.g. --wan-format int8:bf16.',
   '  --server, --join, --worker accept --no-report. Then neither site sends timings.',
   '  Direct sites must agree on --rows and --draft. Use --rows 8 --draft fixed with an older direct worker.',
   layerHelp,
   '  --worker, --join accept --layers FIRST-LAST to keep that range here instead of the planned one. --full-cache keeps all 28.',
-  '  --windows-device Vulkan0,Vulkan1 uses more coordinator GPUs. The first one also runs the decoder. Needs layer files on both sites.',
+  '  --windows-device and --linux-devices are older names of --coordinator-device and --worker-devices. They say nothing about the operating system.',
+  '  Before its first session a native card runs a short self-test, unless this release was tested with the same card, driver version and library. The result is kept in --state.',
+  '  --coordinator-device Vulkan0,Vulkan1 uses more coordinator GPUs. The first one also runs the decoder. Needs layer files on both sites.',
   '  inventory | verify | setup --help',
   '  describe | check | execute  --config FILE --tokens N [--output-tokens N] [--pipeline 1-16|auto] [--rows 8|16|auto] [--draft fixed-4|adaptive|fixed|ahead]',
   '  Windows execute also requires --out FILE and accepts --reference FILE and --warm-up | --no-warm-up',
@@ -82,6 +84,8 @@ async function verify() {
   }
   console.log('Verified '+files.length+' files in '+info.version+' '+info.platform+' '+info.arch);
 }
+
+const roleNames={'coordinator-device':'windows-device','worker-devices':'linux-devices'};
 
 async function main([command,...args]) {
   if(['--watch','--list','--approve','--deny','--revoke','--stop'].includes(command)) command=command.slice(2);
@@ -113,7 +117,14 @@ async function main([command,...args]) {
   if(!Object.hasOwn(commands,command)) throw Error('Unknown command. Run --help');
   const files=command==='report',positional=files||['--join','release','approve','deny','revoke','run'].includes(command);
   const options=Object.fromEntries(commands[command].map(k=>[k,{type:['auto-gpus','peer-links','extended-handover','tail','full-cache','sync-only','allow-inference','warm-up','no-warm-up','cache-only','resident','no-report','compare','json'].includes(k)?'boolean':'string',multiple:['local-peer','internet-peer','with','without'].includes(k)}]));
+  // The older names stand for the two roles, not for an operating system.
+  for(const [alias,key] of Object.entries(roleNames)) if(options[key]) options[alias]=options[key];
   const {values:v,positionals}=parseArgs({args,options,allowPositionals:positional});
+  for(const [alias,key] of Object.entries(roleNames)) if(v[alias]!==undefined) {
+    if(v[key]!==undefined) throw Error('--'+alias+' is another name for --'+key+'. Use one of them');
+    v[key]=v[alias];
+    delete v[alias];
+  }
   if(files) return console.log(await reportMain({files:positionals.map(f=>resolve(f)),dir:join(resolve(v.state??defaultState),'reports'),json:v.json,compare:v.compare}));
   // A run without a code chooses among all ready machines.
   if(positionals.length!==Number(positional)&&!(command==='run'&&!positionals.length)) throw Error('Expected a single '+(command==='--join'?'hostname':'worker code'));

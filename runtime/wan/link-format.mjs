@@ -36,6 +36,23 @@ export function reportedFormats(value='float32') {
   return phaseFormats(value.replace('+',':'));
 }
 
+// Where nobody chose a format. int8 sends 28% of the bytes, and in our test 3,360
+// answers were as often correct as with float32. That test used the MXFP4 model, so
+// iq2 stays exact, as do local links and peers that read float32 only.
+export function usualFormat(kind,profile,readable) {
+  return kind==='wan'&&profile!=='iq2'&&readable.includes('int8')?'int8':'float32';
+}
+
+// A coordinator link has one peer. A direct hop needs a format supported
+// by both workers. A specific user choice must be honored on every endpoint.
+export function negotiatedFormat(kind,profile,ends,requested) {
+  const common=linkFormats.filter(f=>ends.length&&ends.every(formats=>formats.includes(f)));
+  const {name,prefill,decode}=phaseFormats(requested??usualFormat(kind,profile,common));
+  for(const f of [prefill,decode]) if(!common.includes(f))
+    throw Error('This worker cannot use link format '+f+'. Upgrade it, or choose --'+kind+'-format float32');
+  return name;
+}
+
 // What an authenticated peer says it can read. Names from a newer one are ignored.
 export function peerFormats(offered) {
   if(offered===undefined) return ['float32'];

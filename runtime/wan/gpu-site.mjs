@@ -91,7 +91,7 @@ async function localWorkers(manifest,site,dir,box,open,recorder) {
         const more=layers?{layerFiles:paths[i]}:{secondModel,thirdModel};
         started.push({ms:performance.now(),freeBytes:freemem()});
         // No await between two launches, or close() could miss a worker.
-        try {workers.push(open(owner,model,2,{...more,demand:local.length>1,...(site.natives?.[owner.device]&&{native:site.natives[owner.device]}),...(tailPath&&owner===local.at(-1)&&{tailPath}),
+        try {workers.push(open(owner,model,2,{...more,demand:local.length>1,...(site.natives?.[owner.device]&&{native:site.natives[owner.device]}),...(site.cards?.[owner.device]&&{card:site.cards[owner.device]}),...(tailPath&&owner===local.at(-1)&&{tailPath}),
           ...(recorder&&{observe:line=>recorder.line(owner.index,line)})}));}
         catch(e) {throw blame(e,owner.index);}
         recorder?.process(workers.at(-1).pid);
@@ -862,14 +862,18 @@ function remoteSite(conn,site,{recorder,first,tail=false}={}) {
     // Hands on a frame of `size` bytes in pieces. It waits while the socket holds
     // more than a small queue, so a slow link also slows the machine before it.
     forward(size) {
+      let failed=false;
       return async piece=>{
-        if(frozen) return;
+        if(frozen||failed) return;
         if(owed===0) owed=size;
         const written=send(socket,piece);
-        written.catch(()=>{});
         owed-=piece.length;
-        peer.flushed=written;
-        if(socket.writableLength>relayQueue) await written;
+        // A downstream write failure belongs to this link. Always drain the
+        // upstream frame so its healthy sender can still exchange the report.
+        // The caller awaits flushed after the read and propagates that failure.
+        peer.flushed=Promise.all([peer.flushed,written]).then(()=>{});
+        const settled=peer.flushed.catch(()=>{failed=true;});
+        if(socket.writableLength>relayQueue) await settled;
       };
     },
     // The run report's own frames. They need an idle route.

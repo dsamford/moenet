@@ -13,12 +13,13 @@ import {join,relative,resolve} from 'node:path';
 import {createAuthority,createWorkerRequest,verifyWorkerRequest,approveWorker,installWorker} from './gpu-setup.mjs';
 import {siteConfig,gpuPlan,gpuRows,gpuDraftMode,gpuDraftSelection,localVramLimits,chooseGpuLayout} from './gpu-plan.mjs';
 import {qualitySuiteVersion,validateQualityCase} from './quality-cases.mjs';
-import {runSite,placementDevices,localWorkers,cardMarks} from './gpu-sites.mjs';
+import {runSite,placementDevices,localWorkers,cardMarks,nativeLaunchGuard} from './gpu-sites.mjs';
 import {chooseChain,describeChain} from './gpu-chain-plan.mjs';
 import {chainParts,machineOf,runChain} from './gpu-chain-session.mjs';
 import {PeerSite,introduceMachines} from './gpu-peer-links.mjs';
 import {isNative,layerTime,measuredLayers,peerWorkers,siteChoice,workerLabel,workerSummary} from '../runtime/wan/gpu-native.mjs';
 import {requireTimings} from '../runtime/wan/gpu-cards.mjs';
+import {testCards} from '../runtime/wan/gpu-selftest.mjs';
 import {parseVramLimit} from '../runtime/wan/gpu-memory.mjs';
 import {discoverLinuxGpus} from '../runtime/wan/gpu-discovery.mjs';
 import {inventory,validateInventory,selectInventory,planInventory} from '../runtime/wan/elastic-pool.mjs';
@@ -35,7 +36,7 @@ import {heldRange,layerFile,maxBoxes,maxCards,parseLayers} from '../runtime/wan/
 import {gpuModel,gpuProfiles,nativeExperts} from '../runtime/wan/gpu-model.mjs';
 import {installRoot} from '../runtime/wan/gpu-bin.mjs';
 import {agree,describeLink,ownView,peerLists,readView,siteBindings} from '../runtime/wan/link-class.mjs';
-import {phaseFormats,packedFormats,peerFormats} from '../runtime/wan/link-format.mjs';
+import {phaseFormats,packedFormats,peerFormats,negotiatedFormat} from '../runtime/wan/link-format.mjs';
 import {frames,reportFrame,spread} from '../runtime/wan/run-report.mjs';
 
 const enroll='moenet-enroll/1',work='moenet-worker/1',cachedWork='moenet-cache/1',observed='moenet-observe/1';
@@ -278,7 +279,7 @@ export async function control(state,message) {
   } finally {socket.destroy();}
 }
 
-export async function startServer(opts,{modelRoot=join(home,'models','phase0'),sendFiles=sendLayers,sendLayer=sendLayerFiles,run=runSite,probe=placementDevices,prepare=prepareCache,prepareLayers=prepareLayerCache,resolveLocal=localWorkers,marks=cardMarks,time=layerTime,log=console.log}={}) {
+export async function startServer(opts,{modelRoot=join(home,'models','phase0'),sendFiles=sendLayers,sendLayer=sendLayerFiles,run=runSite,probe=placementDevices,prepare=prepareCache,prepareLayers=prepareLayerCache,resolveLocal=localWorkers,marks=cardMarks,testLocal=testCards,time=layerTime,log=console.log}={}) {
   const model=gpuModel(opts.profile),{id:profile}=model;
   const state=resolve(opts.state??defaultState);
   await privateDir(state);
@@ -307,13 +308,14 @@ export async function startServer(opts,{modelRoot=join(home,'models','phase0'),s
   // One format for each class of link. A run can choose others.
   const defaultFormats={wan:opts['wan-format'],lan:opts['lan-format']};
   for(const f of Object.values(defaultFormats)) phaseFormats(f);
-  const resolved=await resolveLocal(local),workers=resolved.map(workerSummary);
+  const resolved=await testLocal(await resolveLocal(local),join(state,'self-test.local.json'),{log}),workers=resolved.map(workerSummary);
   const cuda=process.env.MOENET_COORDINATOR==='cuda';
   if(cuda) {
     if(profile!=='mxfp4'||workers[0]?.backend!=='cuda') throw Error('CUDA coordinator requires a native CUDA worker and MXFP4');
     decoderDirectory(true);
     draftKernels();
   }
+  const verifyLocal=nativeLaunchGuard(resolved,join(state,'self-test.local.json'),resolveLocal,testLocal);
   const layerMs=await siteTimes(state,resolved,opts['layer-ms'],time,log);
   if(!existsSync(tls)) await createAuthority(tls);
   const keys=await credentials(tls,'coordinator');
@@ -361,15 +363,12 @@ export async function startServer(opts,{modelRoot=join(home,'models','phase0'),s
     const depth=gpuPipeline(pipeline??session?.pipeline,least('depth'));
     if(draftMode==='ahead'&&depth<=1) throw Error('Sending ahead needs --pipeline 2 or more');
     [wanFormat,lanFormat].forEach(f=>phaseFormats(f));
-    const formatOf=(c,kind)=>{
-      const {name:format,prefill,decode}=phaseFormats({wan:wanFormat,lan:lanFormat}[kind]??defaultFormats[kind]);
-      for(const f of [prefill,decode]) if(!c.formats.includes(f))
-        throw Error('This worker cannot use link format '+f+'. Upgrade it, or choose --'+kind+'-format float32');
-      return format;
+    const linkFormatOf=(network,ends)=>{
+      const kind=network==='local'?'lan':'wan';
+      const requested={wan:wanFormat,lan:lanFormat}[kind]??defaultFormats[kind];
+      return negotiatedFormat(kind,profile,ends.map(c=>c.formats),requested);
     };
-    const formats=connected.map(c=>formatOf(c,c.link?.class==='local'?'lan':'wan'));
-    // Between two workers. Both have to know the format.
-    const linkFormatOf=(kind,ends)=>ends.map(c=>formatOf(c,kind==='local'?'lan':'wan'))[0];
+    const formats=connected.map(c=>linkFormatOf(c.link?.class,[c]));
     const prime=warmup??session?.warmup??true;
     if(typeof prime!=='boolean') throw Error('Invalid warm-up setting');
     if(!out||existsSync(out)) throw Error('Specify a new report path with --out');
@@ -396,7 +395,7 @@ export async function startServer(opts,{modelRoot=join(home,'models','phase0'),s
   // The placement, then the files that this machine still needs for it.
   async function deliver(current,placed,parts) {
     const fetch=current.chain?parts.filter(p=>!current.held.includes(p)):[];
-    if(fetch.length&&current.cacheOnly) throw Error('A cache-only worker lacks layers '+layerRange(fetch));
+    if(fetch.length&&(current.cacheOnly||current.fixedLayers)) throw Error('Worker cannot fetch layers '+layerRange(fetch)+' with --cache-only or --layers');
     await put(current.socket,{...placed,...(current.chain&&{fetch})});
     if(!fetch.length) return;
     log('Sending layers '+layerRange(fetch)+' to '+current.id);
@@ -413,6 +412,8 @@ export async function startServer(opts,{modelRoot=join(home,'models','phase0'),s
   async function runMachines(message) {
     const {tokens,outputTokens=stageCap,returnMode,with:include=[],without:exclude=[],pipeline}=message;
     for(const list of [include,exclude]) if(!Array.isArray(list)||list.some(id=>!/^[a-f0-9]{16}$/.test(id))) throw Error('Use the complete 16-character worker code');
+    if(include.some(id=>exclude.includes(id))) throw Error('A machine cannot be both included and excluded');
+    if(returnMode!==undefined&&!['full','head'].includes(returnMode)) throw Error('Choose --return full or head');
     if(running==='chain') {
       // Without a chain, another command is still planning.
       if(!chain) throw Error('Need an idle coordinator');
@@ -422,6 +423,7 @@ export async function startServer(opts,{modelRoot=join(home,'models','phase0'),s
       const {session}=members[0].current;
       const {rows,draftMode,policy,depth,formats,linkFormatOf,prime,task}=await settle(members.map(m=>m.current),message);
       checkReuse(session,tokens,outputTokens,depth,prime,rows,draftMode);
+      if(returnMode==='head'&&(!members.at(-1).current.tail||depth<=1)) throw Error('Head return requires --tail on the last machine and pipeline depth > 1');
       if(returnMode!==undefined) session.returnMode=returnMode;
       members[0].current.start({...task,linkFormat:formats,hopFormats:chain.hopFormats?.(linkFormatOf)});
       return 'Starting the loaded session with '+chain.ids.join(', ')+', '+tokens+' input tokens, '+(policy??draftMode)+' drafting';
@@ -433,18 +435,23 @@ export async function startServer(opts,{modelRoot=join(home,'models','phase0'),s
     const ready=[...live].filter(([,c])=>c.status==='ready'&&c.allowInference).map(([id,current])=>({id,current}));
     if(!ready.length) throw Error('Need an idle worker started with --allow-inference and an idle coordinator');
     for(const id of [...include,...exclude]) if(!ready.some(m=>m.id===id)) throw Error('Machine '+id+' is not ready');
-    const able=ready.filter(m=>m.current.chain),notes=ready.filter(m=>!m.current.chain).map(m=>'Machine '+m.id+' unused: it can only be the single other machine of a session. '+(m.current.elastic?'Its GPU list is automatic. Start it without --auto-gpus to join others.':'It needs this version and one file per layer.')+' Name it alone in run '+m.id);
-    const older=include.find(id=>!able.some(m=>m.id===id));
-    if(older&&include.length+exclude.length<ready.length) throw Error('Machine '+older+' needs this version and one file per layer to join a session with other machines');
-    const single=id=>command({...message,command:'run',id,with:undefined,without:undefined});
+    // Excluded machines must not be probed, constrain the session or receive its files.
     const left=ready.filter(m=>!exclude.includes(m.id));
+    if(!left.length) throw Error('No machine is left for this session');
+    const able=left.filter(m=>m.current.chain),notes=left.filter(m=>!m.current.chain).map(m=>'Machine '+m.id+' unused: it can only be the single other machine of a session. '+(m.current.elastic?'Its GPU list is automatic. Start it without --auto-gpus to join others.':'It needs this version and one file per layer.')+' Name it alone in run '+m.id);
+    const single=id=>command({...message,command:'run',id,with:undefined,without:undefined});
     if(left.length===1) return single(left[0].id);
-    if(!able.length) throw Error('These machines cannot share a session without this version and one file per layer. Name one: run '+ready[0].id);
+    const older=include.find(id=>!able.some(m=>m.id===id));
+    if(older) throw Error('Machine '+older+' needs this version and one file per layer to join a session with other machines');
+    if(able.length>maxBoxes) throw Error('Choose at most '+maxBoxes+' machines with --without before planning');
+    if(!able.length) throw Error('These machines cannot share a session without this version and one file per layer. Name one: run '+left[0].id);
     running='chain';
     const release=()=>{if(running==='chain') running=undefined;chain=undefined;};
     try {
       const asked=await settle(able.map(m=>m.current),message);
+      if(returnMode==='head'&&asked.depth<=1) throw Error('Head return requires pipeline depth > 1');
       const formatOf=new Map(able.map((m,i)=>[m.id,asked.formats[i]]));
+      // Drain every outstanding probe before another command can reuse a connection.
       const answered=(await Promise.all(able.map(async({id,current})=>{
         current.askedRows=asked.rows;
         try {return machineOf(id,current,await limit(measure(current),30000),formatOf.get(id));}
@@ -452,9 +459,10 @@ export async function startServer(opts,{modelRoot=join(home,'models','phase0'),s
           // Its answer may still come, so this connection has lost its place.
           current.socket.destroy();
           notes.push('Machine '+id+' did not answer. '+(include.includes(id)?'':'Planning without it'));
-          if(include.includes(id)) throw Error('Machine '+id+' did not answer');
         }
       }))).filter(Boolean);
+      const missing=include.find(id=>!answered.some(m=>m.id===id));
+      if(missing) throw Error('Machine '+missing+' did not answer');
       // A machine with unequal cards refuses a session without their layer times.
       const machines=answered.filter(m=>{
         try {requireTimings(m.cards,asked.rows);return true;}
@@ -472,7 +480,7 @@ export async function startServer(opts,{modelRoot=join(home,'models','phase0'),s
       const local=await coordinator(asked.rows);
       // Decide which machines will handle the request before exchanging any
       // addresses. Only neighbours of that chain need to meet each other.
-      const placement={...options,coordinator:local,machines,include,exclude,spare:true};
+      const placement={...options,coordinator:local,machines,include,spare:true};
       const relay=chooseChain(placement);
       const peers=opts['peer-links']&&relay.ids.length>1?await introduceMachines(relay.ids.map(id=>{
         const current=live.get(id);
@@ -528,7 +536,7 @@ export async function startServer(opts,{modelRoot=join(home,'models','phase0'),s
       for(const {current} of chosen) {current.session=settings;current.start({joined:joined.promise});}
       const done=runChain({members:chosen,settings,options:{...options,outputCap:settings.capacity,links:peers?.links,hops:plan.hops},relayed:plan.relayed,coordinator,measure,deliver,
         run:(task,channel)=>{chain.plan={...chain.plan,layerCounts:channel.layerCounts};return run({...task,config:file,execute:true},channel);},
-        base:{choice,...(windowsWorkers.length&&{windowsWorkers}),workers,report:runReports(opts,state,chosen.some(m=>m.current.shareReports))},
+        base:{choice,verifyLocal,...(windowsWorkers.length&&{windowsWorkers}),workers,report:runReports(opts,state,chosen.some(m=>m.current.shareReports))},
         first:{...asked.task,linkFormat:chosen.map(m=>m.format),hopFormats:hopFormats?.(asked.linkFormatOf)},io:{put},log,idleMs:residentIdleMs,
         finished(ids,out) {for(const id of ids) last.set(id,'Report written to '+out);log('Finished '+ids.join(', ')+' report '+out);}});
       done.then(()=>{release();joined.resolve();},e=>{
@@ -773,8 +781,12 @@ export async function startServer(opts,{modelRoot=join(home,'models','phase0'),s
           current.cache=cache=local;
           current.transfer={mode:'cache-only',transferredBytes:0,windowsVerifyMs:local.verifyMs,linuxVerifyMs:remote.verifyMs};
         } else {
-          const {held:theirs,want,devices}=await get(read,600000);
-          const parts=tailSync?[]:want??await assign(cfg,layers,devices,member.request.linuxDevices,remoteWorkers,current);
+          const {held:theirs,want,devices,late}=await get(read,600000);
+          // A worker offering late transfer can wait for its actual cut. Older
+          // workers and explicit sync requests keep the initial file exchange.
+          const defer=late===1&&current.chain&&current.allowInference&&want===undefined;
+          current.fixedLayers=want!==undefined;
+          const parts=tailSync||defer?[]:want??await assign(cfg,layers,devices,member.request.linuxDevices,remoteWorkers,current);
           heldRange(theirs,true);
           if(heldRange(parts,true)!==everyLayer.length-parts.length&&!current.chain) throw Error('Expected layers up to 28');
           if(devices) current.devices=devices;
@@ -783,12 +795,14 @@ export async function startServer(opts,{modelRoot=join(home,'models','phase0'),s
           // A file that only the worker has is already in place there.
           const send=parts.filter(p=>held.includes(p));
           log('Assigned layers '+layerRange(parts)+' to '+id);
-          await put(socket,{assigned:parts});
-          const {transferredBytes,reusedBytes}=await sendLayer(socket,read,dir,{profile,parts:send,tail:Boolean(model.tail)},p=>{current.progress=p;});
+          const skip=defer||(late===1&&current.chain&&!send.length&&!model.tail);
+          await put(socket,{assigned:parts,...(skip&&{skip:true})});
+          const {transferredBytes,reusedBytes}=skip?{transferredBytes:0,reusedBytes:0}:
+            await sendLayer(socket,read,dir,{profile,parts:send,tail:Boolean(model.tail)},p=>{current.progress=p;});
           delete current.progress;
           current.held=[...new Set([...theirs,...parts])].sort((a,b)=>a-b);
           // A later run can send whatever is missing to a machine that knows how.
-          layers.remoteFrom=heldRange(current.chain?[...new Set([...current.held,...held])].sort((a,b)=>a-b):current.held,true);
+          layers.remoteFrom=heldRange(current.chain&&!current.fixedLayers?[...new Set([...current.held,...held])].sort((a,b)=>a-b):current.held,true);
           current.transfer={mode:tailSync?'tail':'sync',transferredBytes,reusedBytes};
         }
         Object.assign(current.transfer,{layerFiles:true,coordinatorLayers:'1-'+layers.localTo,workerLayers:current.chain?layerRange(current.held):layers.remoteFrom<everyLayer.length?(layers.remoteFrom+1)+'-28':'none'});
@@ -890,7 +904,7 @@ export async function startServer(opts,{modelRoot=join(home,'models','phase0'),s
         return {...next,requestedAt:performance.now()};
       }
       for(;;) {
-        const channel={socket,read,cache,placement,choice:elastic?{...choice,linuxDevices:current.activeDevices}:choice,
+        const channel={socket,read,cache,verifyLocal,placement,choice:elastic?{...choice,linuxDevices:current.activeDevices}:choice,
           ...(elastic&&{linuxDevices:current.activeDevices}),...(layers&&{layerFiles:true,windowsWorkers}),workers,peerWorkers:remoteWorkers,returnMode:activeReturn,layerCounts:placement?.layerCounts,
           transfer:current.requests?null:current.transfer,requestedAt,placementMs:performance.now()-requestedAt,
           capacity,warmPrefix,rows,pipeline,draftMode,resident,completed:current.requests,review:current.review,
@@ -1066,7 +1080,7 @@ export async function watchElastic(opts,{join=joinServer,sleep=pause,log=console
   }
 }
 
-export async function joinServer(opts,{receiveFiles=receiveLayers,receiveLayer=receiveLayerFiles,run=runSite,probe=placementDevices,prepare=prepareCache,prepareLayers=prepareLayerCache,resolveLocal=localWorkers,marks=cardMarks,time=layerTime,peerOptions,discover=discoverLinuxGpus,log=console.log}={}) {
+export async function joinServer(opts,{receiveFiles=receiveLayers,receiveLayer=receiveLayerFiles,run=runSite,probe=placementDevices,prepare=prepareCache,prepareLayers=prepareLayerCache,resolveLocal=localWorkers,marks=cardMarks,testLocal=testCards,time=layerTime,peerOptions,discover=discoverLinuxGpus,log=console.log}={}) {
   const model=gpuModel(opts.profile),{id:profile}=model;
   const modelDir=opts['model-dir']===undefined?undefined:resolve(opts['model-dir']);
   const state=resolve(opts.state??defaultState);
@@ -1127,7 +1141,8 @@ export async function joinServer(opts,{receiveFiles=receiveLayers,receiveLayer=r
   // Resolve before connecting. A worker that only syncs needs no GPU.
   const local={site:'linux',profile,linuxDevices:request.linuxDevices,...choice};
   siteChoice(local);
-  const resolved=opts['allow-inference']&&!elastic?await resolveLocal(local):undefined,workers=resolved?.map(workerSummary);
+  const resolved=opts['allow-inference']&&!elastic?await testLocal(await resolveLocal(local),join(state,'self-test.local.json'),{log}):undefined,workers=resolved?.map(workerSummary);
+  const verifyLocal=nativeLaunchGuard(resolved,join(state,'self-test.local.json'),resolveLocal,testLocal);
   const layerMs=await siteTimes(state,resolved,opts['layer-ms'],time,log);
   const capFile=join(state,'vram.local.json'),timesFile=join(state,'layer-ms.local.json');
   // A pool may include newly arrived or temporarily absent device IDs.
@@ -1135,10 +1150,12 @@ export async function joinServer(opts,{receiveFiles=receiveLayers,receiveLayer=r
   if(elastic&&opts['vram-limit']!==undefined) await save(capFile,parseVramLimit(opts['vram-limit']));
   const budget=elastic?{}:await operatorBudget(state,opts['vram-limit'],{site:'linux',linuxDevices:request.linuxDevices});
   const savedTimes=elastic&&existsSync(timesFile)?await json(timesFile):{};
+  const refused=new Map(); // Until the next connection.
   async function scan(rows,residentProbe,connected=true) {
     const limits=existsSync(capFile)?await json(capFile):{};
     const prior=JSON.stringify(savedTimes);
-    const cards=await inventory({discover,profile,limits,time,saved:savedTimes,log,rows,connected,resident:residentProbe});
+    const cards=await inventory({discover,profile,limits,time,saved:savedTimes,refused,log,
+      test:(worker,mayTest)=>testLocal([worker],join(state,'self-test.local.json'),{log,mayTest}),rows,connected,resident:residentProbe});
     if(JSON.stringify(savedTimes)!==prior) await save(timesFile,savedTimes);
     return cards;
   }
@@ -1244,14 +1261,20 @@ export async function joinServer(opts,{receiveFiles=receiveLayers,receiveLayer=r
       log('Found layer files '+layerRange(cache.held)+'. Files are hashed when a split first uses them.');
     } else if(layers) {
       const devices=want||tailSync?undefined:await probe({...cfg,...choice}).catch(e=>{log('GPU probe failed. '+format(e));});
-      await put(socket,{held,want,devices});
-      const {assigned}=await get(read,600000);
+      await put(socket,{held,want,devices,...(canChain&&{late:1})});
+      const {assigned,skip=false}=await get(read,600000);
       heldRange(assigned,true);
       const requested=tailSync?[]:want;
       if(requested&&(assigned.length!==requested.length||assigned.some((p,i)=>p!==requested[i])))
         throw Error('Coordinator changed the requested layer range');
-      log('Assigned layers '+layerRange(assigned)+'. Receiving the files that are missing here.');
-      result=await receiveLayer(socket,read,dir,{profile,assigned,held},progress());
+      if(skip) {
+        if(!canChain||tailSync||assigned.some(p=>!held.includes(p))||(model.tail&&(!allowInference||want!==undefined)))
+          throw Error('Missing assigned layer transfer');
+        result={parts:[],transferredBytes:0,reusedBytes:0};
+      } else {
+        log('Assigned layers '+layerRange(assigned)+'. Receiving the files that are missing here.');
+        result=await receiveLayer(socket,read,dir,{profile,assigned,held},progress());
+      }
       log('Synchronized '+id+'. Received '+result.transferredBytes+' bytes. Reused '+result.reusedBytes+'.');
     } else if(cacheOnly) {
       cache=await prepare(cfg,model.head,reviewEnabled,tail);
@@ -1288,7 +1311,14 @@ export async function joinServer(opts,{receiveFiles=receiveLayers,receiveLayer=r
     gpuDraftMode(draftMode,extended);
     pipelineDepth(pipeline);
     const {chain}=task;
-    if(chain&&(!canChain||!Array.isArray(chain.boxes)||chain.boxes.length>maxBoxes||chain.boxes[chain.box-1]?.join()!==request.linuxDevices.join())) throw Error('Invalid place in a session with other machines');
+    if(chain) {
+      const {boxes,box}=chain;
+      if(!canChain||!Number.isInteger(box)||!Array.isArray(boxes)||boxes.length<2||boxes.length>maxBoxes||
+         boxes.some(b=>!Array.isArray(b)||!b.length||b.length>maxCards||new Set(b).size!==b.length||
+           b.some(id=>typeof id!=='string'||!/^Vulkan(0|[1-9]\d*)$/.test(id)))||
+         boxes[box-1]?.length!==linuxCount||boxes[box-1].some((id,i)=>id!==request.linuxDevices[i]))
+        throw Error('Invalid place in a session with other machines');
+    }
     const layerOptions=layers?{localCards:1+windowsWorkers.length,...(chain&&{box:chain.box,boxes:chain.boxes.map(b=>b.length)})}:undefined;
     const remoteCount=chain?chain.boxes.flat().length:linuxCount;
     const last=!chain||chain.box===chain.boxes.length;
@@ -1336,16 +1366,16 @@ export async function joinServer(opts,{receiveFiles=receiveLayers,receiveLayer=r
         gpuPlan(task.tokens,count,profile,layerCounts,capacity,rows,draftMode,returnMode==='head',[],undefined,layerOptions);
         heldRange(fetch,true);
         if(fetch.length) {
-          if(!canChain||cacheOnly) throw Error('Unexpected layer transfer');
+          if(!canChain||cacheOnly||want!==undefined) throw Error('Unexpected layer transfer');
           // Only layers of this machine's own place in the plan.
           const own=chainParts({layerCounts,boxes:chain?.boxes??[request.linuxDevices],devices:Array(1+windowsWorkers.length).fill({box:0})})[(chain?.box??1)-1];
           if(fetch.some(p=>!own.includes(p))) throw Error('Transfer does not match the assigned layers');
           log('Receiving layers '+layerRange(fetch)+' for this session.');
-          await receiveLayer(socket,read,dir,{profile,assigned:fetch},progress());
+          await receiveLayer(socket,read,dir,{profile,assigned:fetch,tail:false},progress());
         }
         log('Routed layers '+layerCounts.join('/')+(chain?'. This is machine '+chain.box+' of '+chain.boxes.length:''));
       }
-      channel={socket,read,cache,choice:selection?.choice??choice,workers:selection?.workers??workers,
+      channel={socket,read,cache,verifyLocal,choice:selection?.choice??choice,workers:selection?.workers??workers,
           ...(elastic&&{linuxDevices:active,localPci:selection.pci}),...(layers&&{layerFiles:true,windowsWorkers}),...(chain&&{chain:{boxes:chain.boxes,box:chain.box,...(hops&&{hops})},beat:true,relayed}),...(neighbours&&{neighbours,onward}),layerCounts,returnMode,capacity,warmPrefix,rows,pipeline,draftMode,resident,rebalance:reviewEnabled?rebalance:undefined,
           report:runReports(opts,state,accepted.report===1,true),link,legacyLinkReport:accepted.report===1&&accepted.link!==1};
       const result=await run({config:file,execute:true,tokens:task.tokens},channel);
