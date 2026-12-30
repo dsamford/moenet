@@ -1,6 +1,7 @@
 // libmoenet_sycl: moenet's segment backend for Intel GPUs. Interface and arithmetic: ../moenet_backend.h.
 // SPDX-License-Identifier: MIT
 #include "../moenet_backend.h"
+#include "../tensors.hpp"
 #include "baseline.hpp"
 #include "matrix.hpp"
 
@@ -10,9 +11,11 @@
 #include <cmath>
 #include <cstdio>
 #include <cstring>
+#include <exception>
 #include <limits>
 #include <map>
 #include <memory>
+#include <mutex>
 #include <string>
 #include <vector>
 
@@ -107,9 +110,16 @@ double now_ms() { return std::chrono::duration<double, std::milli>(std::chrono::
 }  // namespace
 
 struct mnb_device {
+    // The runtime can deliver errors while destroying its last queue handle.
+    // Keep the callback independent of the device and retain the first error.
+    struct async_state {
+        std::mutex mutex;
+        std::exception_ptr pending;
+    };
+    std::shared_ptr<async_state> errors = std::make_shared<async_state>();
     sycl::device dev;
     std::unique_ptr<sycl::queue> q;
-    std::string path, error, async_error;
+    std::string path, error;
     bool matrix = false, profile = false;
     uint32_t tile = 16, local = 256;
     size_t max_alloc = 0, staging = 64u << 20;
@@ -117,7 +127,18 @@ struct mnb_device {
 
     void wait() {
         q->wait_and_throw();
-        if (!async_error.empty()) { const std::string e = std::move(async_error); async_error.clear(); fail("%s", e.c_str()); }
+        std::exception_ptr err;
+        {
+            std::lock_guard<std::mutex> lock(errors->mutex);
+            std::swap(err, errors->pending);
+        }
+        if (err) std::rethrow_exception(err);
+    }
+
+    // Keep temporary host buffers alive until their copy completes.
+    void copy(void *to, const void *from, size_t bytes) {
+        q->memcpy(to, from, bytes);
+        wait();
     }
 };
 
@@ -128,20 +149,28 @@ struct arena {
     sycl::queue *q = nullptr;
     size_t limit = 0, bytes = 0, host_bytes = 0;
     std::vector<void *> all;
-    ~arena() { for (void *p : all) sycl::free(p, *q); }
+    ~arena() noexcept {
+        if (all.empty()) return;
+        // Kernel submission can fail after earlier commands started. Do not
+        // release USM still in use or throw while unwinding a C ABI call.
+        try { q->wait(); } catch (...) { return; }
+        for (void *p : all) if (p) {
+            try { sycl::free(p, *q); } catch (...) {}
+        }
+    }
     template <class T> T *get(size_t n, const char *what) {
         const size_t size = std::max<size_t>(n * sizeof(T), 64);
         if (limit && size > limit) fail("%s needs %zu bytes in one allocation, the device allows %zu", what, size, limit);
-        void *p = sycl::aligned_alloc_device(64, size, *q);
+        all.push_back(nullptr);
+        void *p = all.back() = sycl::aligned_alloc_device(64, size, *q);
         if (!p) fail("out of device memory for %s (%zu bytes)", what, size);
-        all.push_back(p);
         bytes += size;
         return (T *) p;
     }
     template <class T> T *host(size_t n) {
-        void *p = sycl::malloc_host(n * sizeof(T), *q);
+        all.push_back(nullptr);
+        void *p = all.back() = sycl::malloc_host(n * sizeof(T), *q);
         if (!p) fail("out of host memory (%zu bytes)", n * sizeof(T));
-        all.push_back(p);
         host_bytes += n * sizeof(T);
         return (T *) p;
     }
@@ -234,11 +263,9 @@ struct mnb_segment {
     }
 
     void create(const mnb_segment_desc &desc) {
+        mnb::check_desc(&desc);
         d = desc;
-        if (d.parts != MNB_PART_LAYERS) fail("this backend runs layers only");
-        if (!d.n_layers || !d.layers) fail("a segment needs at least one layer");
-        if (!d.capacity || !d.max_rows || d.max_rows > MNB_MAX_ROWS || d.max_rollback > MNB_MAX_ROLLBACK) fail("bad capacity, max_rows or max_rollback");
-        if (!d.width || d.width % B || !d.streams || d.streams > 4) fail("unsupported width or stream count");
+        if (d.streams > 4) fail("unsupported stream count");
         rows_cap = up(d.max_rows, 8);
         top = std::min(d.index_top_k, d.capacity);
         snaps = d.max_rollback + 1;
@@ -268,7 +295,6 @@ struct mnb_segment {
                 l.index = state.get<uint16_t>((size_t) d.capacity * d.index_dim, "index keys");
             } else if (l.desc.mixer == MNB_MIXER_RECURRENT) {
                 const uint32_t H = d.rnn_heads, D = d.rnn_key, V = d.rnn_value, R = d.rnn_steps;
-                if (!H || !D || !V || !R || !d.rnn_conv) fail("bad recurrent sizes");
                 if (D > dev->local) fail("recurrent key width %u is above this device's group size %u", D, dev->local);
                 rec_width = H * D * (1 + R) + H * V * R;
                 make_bundle(l, l.mixer, E, {{"attn_q.weight", H * D}, {"attn_k.weight", H * D * R}, {"attn_v.weight", H * V * R},
@@ -293,7 +319,7 @@ struct mnb_segment {
                 make_bundle(l, l.shared_up, E, {{"ffn_up.weight", d.dense_width}});
                 make_bundle(l, l.shared_down, d.dense_width, {{"ffn_down.weight", E}});
             } else if (l.desc.ffn == MNB_FFN_ROUTED) {
-                if (!d.experts_used || d.experts_used > d.experts || d.latent % B || d.expert_width % B) fail("unsupported expert sizes");
+                if (d.latent % B || d.expert_width % B) fail("unsupported expert sizes");
                 want(l, "ffn_pre_exp_norm.weight", E);
                 want(l, "hc_moe_read.weight", S);
                 want(l, "ffn_routed_norm.weight", d.latent);
@@ -345,7 +371,7 @@ struct mnb_segment {
             for (uint32_t i = 0; i < count; ++i) table[e + i] = (uint64_t) (p + i * blob);
         }
         w.table = weights.get<uint64_t>(w.count, name);
-        q().memcpy(w.table, table.data(), table.size() * 8).wait();
+        dev->copy(w.table, table.data(), table.size() * 8);
         const size_t row = (size_t) w.k / B * 17;
         stream(data, row, (uint64_t) w.count * w.n, [&](uint64_t at, uint64_t count) {
             for (uint64_t i = 0; i < count;) {  // split at expert borders
@@ -359,7 +385,7 @@ struct mnb_segment {
 
     float *upload(arena &m, const std::vector<float> &v, const char *name) {
         float *p = m.get<float>(v.size(), name);
-        q().memcpy(p, v.data(), v.size() * 4).wait();
+        dev->copy(p, v.data(), v.size() * 4);
         return p;
     }
 
@@ -694,17 +720,17 @@ struct mnb_segment {
     void warm() {
         need_ready();
         std::vector<float> v((size_t) d.max_rows * d.width * d.streams, 0.5f);
-        std::vector<uint32_t> starts{0};
-        if (d.capacity > top + d.max_rows) starts.push_back(top);
-        for (uint32_t s : starts)
-            for (uint32_t n = 1;; n = std::min(n * 2, d.max_rows)) {
-                if (s + n <= d.capacity) {
-                    reset(s);
-                    decode(s, n, v.data(), v.data());
-                    std::fill(v.begin(), v.end(), 0.5f);
-                }
-                if (n == d.max_rows) break;
-            }
+        // Warm every width, including a four-proposal verification (five
+        // rows). Cross the indexer threshold whenever the context allows.
+        auto run = [&](uint32_t pos, uint32_t n) {
+            reset(pos);
+            decode(pos, n, v.data(), v.data());
+            std::fill(v.begin(), v.end(), 0.5f);
+        };
+        for (uint32_t n = 1; n <= d.max_rows; ++n) {
+            run(0, n);
+            if (d.capacity > top && n < d.capacity) run(std::min(top, d.capacity - n), n);
+        }
         reset(0);
     }
 
@@ -762,9 +788,8 @@ struct mnb_segment {
             router(*l, c.rows);
             std::vector<uint32_t> id(R * u);
             std::vector<float> w(R * u);
-            q().memcpy(id.data(), ids, R * u * 4);
-            q().memcpy(w.data(), expert_w, R * u * 4);
-            dev->wait();
+            dev->copy(id.data(), ids, R * u * 4);
+            dev->copy(w.data(), expert_w, R * u * 4);
             for (size_t i = 0; i < R; ++i)
                 for (size_t j = 0; j < u; ++j) { c.out[i * 2 * u + j] = (float) id[i * u + j]; c.out[i * 2 * u + u + j] = w[i * u + j]; }
         } else if (c.op == MNB_CHECK_FFN) {
@@ -784,7 +809,7 @@ struct mnb_segment {
 
     float *put(arena &m, const float *v, size_t n) {
         float *p = m.get<float>(n, "check");
-        q().memcpy(p, v, n * 4).wait();
+        dev->copy(p, v, n * 4);
         return p;
     }
 
@@ -807,9 +832,8 @@ struct mnb_segment {
                 base::quantize(q(), put(tmp, c.in, R * k), rows, rows, k, k, v);
                 std::vector<int8_t> code(R * k);
                 std::vector<float> scale(R * blocks);
-                q().memcpy(code.data(), v.code, code.size());
-                q().memcpy(scale.data(), v.d, scale.size() * 4);
-                dev->wait();
+                dev->copy(code.data(), v.code, code.size());
+                dev->copy(scale.data(), v.d, scale.size() * 4);
                 for (size_t r = 0; r < R; ++r) {
                     float *out = c.out + r * (k + blocks);
                     for (uint32_t i = 0; i < k; ++i) out[i] = (float) code[r * k + i];
@@ -841,8 +865,8 @@ struct mnb_segment {
                         }
                         scale[(size_t) i * v.db + r * v.dr] = in[k + i];
                     }
-                q().memcpy(dc, code.data(), code.size());
-                q().memcpy(ds, scale.data(), scale.size() * 4).wait();
+                dev->copy(dc, code.data(), code.size());
+                dev->copy(ds, scale.data(), scale.size() * 4);
                 const uint32_t stride = b ? b->w.n : n;
                 float *out = tmp.get<float>((size_t) pad * stride, "check");
                 if (b) quantized_product(b->w, v, pad, out, stride);
@@ -925,7 +949,7 @@ struct mnb_segment {
                     return;
                 }
                 std::vector<uint32_t> id(R * top);
-                q().memcpy(id.data(), picked, id.size() * 4).wait();
+                dev->copy(id.data(), picked, id.size() * 4);
                 for (uint32_t r = 0; r < rows; ++r) for (uint32_t i = 0; i < most; ++i) c.out[(size_t) r * most + i] = i < std::min(end + r + 1, top) ? (float) id[(size_t) r * top + i] : -1.0f;
                 return;
             }
@@ -941,7 +965,7 @@ struct mnb_segment {
                     if (wanted != (p >= 0.0f) || p > (float) (end + r)) fail("invalid position");
                     if (wanted) id[(size_t) r * top + i] = (uint32_t) p;
                 }
-                q().memcpy(picked, id.data(), id.size() * 4).wait();
+                dev->copy(picked, id.data(), id.size() * 4);
                 base::attend(q(), put(tmp, c.in, R * n), n, l.keys, l.values, picked, top, end, rows, d.heads, D, prob, att, dev->local);
                 return get(att, c.out, R * hd);
             }
@@ -978,7 +1002,7 @@ static void prove_matrix(mnb_device *dev) {
     auto fill = [&](void *to, size_t n, auto make) {
         std::vector<decltype(make())> v(n);
         for (auto &x : v) x = make();
-        q.memcpy(to, v.data(), n * sizeof v[0]).wait();
+        dev->copy(to, v.data(), n * sizeof v[0]);
     };
     fill(w.code, K * N / 4, next);
     fill(w.scale, K / B * N, [&] { return (uint16_t) (0x1000u + (next() >> 20)); });
@@ -989,7 +1013,7 @@ static void prove_matrix(mnb_device *dev) {
     fill(ids, R, [] { return 0u; });
     fill(y, 4 * R * N, [] { return -1.0f; });
     const uint64_t at = (uint64_t) blob;
-    q.memcpy(e.table, &at, 8).wait();
+    dev->copy(e.table, &at, 8);
     const acts rows = block_major(code, d, R), line = row_major(code, d, K / B);
     mx::product(q, w, rows, R, y, N);
     base::product(q, w, 0, N, rows, R, y + R * N, N);
@@ -1120,9 +1144,9 @@ int mnb_open(const mnb_open_options *options, mnb_device **device) {
             else if (kv.first == "profile") dev->profile = kv.second != "0";
             else fail("unknown option %.40s", kv.first.c_str());
         }
-        mnb_device *raw = dev.get();
-        dev->q = std::make_unique<sycl::queue>(dev->dev, [raw](sycl::exception_list list) {
-            for (const auto &e : list) try { std::rethrow_exception(e); } catch (const std::exception &x) { raw->async_error = x.what(); }
+        dev->q = std::make_unique<sycl::queue>(dev->dev, [errors = dev->errors](sycl::exception_list list) {
+            std::lock_guard<std::mutex> lock(errors->mutex);
+            for (const auto &e : list) if (!errors->pending) errors->pending = e;
         }, sycl::property::queue::in_order());
         if (dev->matrix) prove_matrix(dev.get());
         *device = dev.release();

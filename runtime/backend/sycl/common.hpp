@@ -76,11 +76,14 @@ inline uint32_t widen(uint32_t x) {
     return (mag & ~mask) | (minus & mask);
 }
 
+// Extract signed bytes without shifting a negative int or converting an
+// out-of-range unsigned value to a signed type under C++17.
+inline int signed_byte(uint32_t x) { return (int) ((x & 255u) ^ 128u) - 128; }
+
 // Sum of the products of four int8 pairs, with plain integer arithmetic.
 inline int dot4(uint32_t a, uint32_t b) {
-    const int x = (int) a, y = (int) b;
-    return ((x << 24) >> 24) * ((y << 24) >> 24) + ((x << 16) >> 24) * ((y << 16) >> 24) +
-           ((x << 8) >> 24) * ((y << 8) >> 24) + (x >> 24) * (y >> 24);
+    return signed_byte(a) * signed_byte(b) + signed_byte(a >> 8) * signed_byte(b >> 8) +
+           signed_byte(a >> 16) * signed_byte(b >> 16) + signed_byte(a >> 24) * signed_byte(b >> 24);
 }
 
 inline float act(float x, float clamp) {
