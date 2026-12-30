@@ -43,6 +43,7 @@ export function admitCard(gpu,site,device,{backend}={backend:'vulkan'}) {
 export function checkNative(gpu,site,{backend,arch}) {
   const found=gpuCard(gpu,site);
   if(!found) throw Error('Expected the correct discrete GPU at '+gpu.id);
+  if(typeof arch!=='string'||!arch.trim()) throw Error('Missing native architecture for '+gpu.id);
   if(found.backend!==backend||(found.arch??arch)!==arch)
     throw Error('Native device for '+gpu.id+' ('+gpu.name+') is '+backend+' '+arch+'. Expected '+found.backend+' '+(found.arch??''));
   return found;
