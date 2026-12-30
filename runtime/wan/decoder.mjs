@@ -50,6 +50,20 @@ const deep=k=>aheadPattern(k)!==null||k==='cost'||k==='extend'||k==='wan'||k==='
 export const methodFor=k=>aheadPattern(k)?'ahead':deep(k)||calibrated(k)?k:k==='net'?'network':k==='auto'?'adaptive':k==='probe'?'probe':k?'mtp':'greedy';
 export const maxDepth=k=>deep(k)?maxGpuDraft:calibrated(k)||['net','auto','probe'].includes(k)?mtp.width:k;
 
+export function validatePrefixes(row,n) {
+  if(row.promptTokens!==n||!Array.isArray(row.prefixes)||row.prefixes.length!==Math.ceil(n/64))
+    throw Error('Incomplete prefill checkpoints');
+  for(const [i,entry] of row.prefixes.entries()) {
+    if(!Array.isArray(entry)||entry.length!==3||entry[0]!==Math.min(64*(i+1),n)||
+       !Number.isInteger(entry[1])||entry[1]<0||entry[1]>=262144||
+       typeof entry[2]!=='string'||!/^[a-f0-9]{64}$/.test(entry[2]))
+      throw Error('Bad prefill checkpoint at batch '+i);
+  }
+  const [,token,digest]=row.prefixes.at(-1);
+  if(token!==row.tokens[0]||digest!==row.logitHashes[0])
+    throw Error('Last prefix does not match first generated token');
+}
+
 export function validate(row,k,cap,rollback=mtp.width,returnHead=false,costFormat) {
   const {steps,tokens,generatedTokens:n}=row;
   const mode=methodFor(k);
@@ -235,7 +249,17 @@ export function checkPrefill(ready,pipeline,warmup,rows) {
   if((ready.warmup??false)!==warmup) throw Error('Native decoder did not confirm the requested warm-up setting');
 }
 
-export async function openDecoder(file,threads,cluster,head,inputs=prompts,context=4096,{demand=false,longCheck=false,prefixCheck,strictDevice,card,cuda,pipeline=1,returnHead=false,warmup=false,warmPrefix=0,rows=defaultRows,maxDraft=mtp.width,sendAhead=false,headLimit=mtp.bytes,observe,replayLab=false}={}) {
+// The registration server keeps the first 300 characters of a failure.
+// Put the final native error ahead of graph setup noise and omit build
+// paths from assertion failures.
+export function flashDecoderExit(diag,code,signal) {
+  const status=signal??(code==null?'unknown':String(code));
+  const last=diag.trimEnd().split(/\r?\n/).pop()??'';
+  const assertion=last.indexOf('GGML_ASSERT(');
+  return 'Decoder exited ('+status+'): '+(assertion<0?last.slice(-240):last.slice(assertion,assertion+240));
+}
+
+export async function openDecoder(file,threads,cluster,head,inputs=prompts,context=4096,{demand=false,longCheck=false,prefixCheck,strictDevice,card,cuda,pipeline=1,returnHead=false,warmup=false,warmPrefix=0,rows=defaultRows,maxDraft=mtp.width,sendAhead=false,headLimit=mtp.bytes,observe,replayLab=false,flashBin,flashResident=false,signal}={}) {
   contextSize(context);
   const strict=strictDevice!==undefined;
   if(gpuDraftWindow(maxDraft)!==mtp.width&&!strict) throw Error('Deep speculation needs strict GPU workers');
@@ -254,11 +278,18 @@ export async function openDecoder(file,threads,cluster,head,inputs=prompts,conte
   if(cuda&&(!strict||!/^CUDA(0|[1-9]\d*)$/.test(cuda.device)||
     !/^[a-f0-9]{4}:[a-f0-9]{2}:[a-f0-9]{2}\.[0-7]$/.test(cuda.pci)||typeof cuda.overlap!=='boolean'))
     throw Error('Invalid CUDA coordinator binding');
-  const bin=decoderDirectory(cuda),exe=join(bin,replayLab?'moenet-replay.exe':decoderProgram());
+  if(flashResident&&!flashBin) throw Error('Flash residency requires a Flash decoder');
+  if(flashBin!==undefined&&(!strict||!returnHead||!head||!flashBin||sendAhead||replayLab))
+    throw Error('Flash requires a strict head-return MTP chain');
+  const bin=flashBin??decoderDirectory(cuda),exe=join(bin,replayLab?'moenet-replay.exe':decoderProgram());
   // Names the build in reports: the program, then the engine it loads.
   const build=createHash('sha256');
   if(head) {
     const program=await readFile(exe);
+    if(flashBin&&(warmup||flashResident)&&!program.includes('MOENET_FLASH_RESIDENT'))
+      throw Error('Rebuild Flash for local warm-up and resident requests');
+    if(flashBin&&prefixCheck!==undefined&&!program.includes('MOENET_FLASH_FILL'))
+      throw Error('Rebuild the Flash decoder for exact context fill');
     build.update(program);
     // A stale patched DLL can load the head but lack the reference-mode
     // switch. Check that this engine contains the CPU hook before timing it.
@@ -300,9 +331,13 @@ export async function openDecoder(file,threads,cluster,head,inputs=prompts,conte
   }
   if(demand) env.MOENET_DEMAND_MMAP='1';
   if(longCheck) env.MOENET_LONG_CHECK='1';
-  if(prefixCheck!==undefined) env.MOENET_PREFIX_CHECK=String(prefixCheck);
+  if(prefixCheck!==undefined) {
+    env.MOENET_PREFIX_CHECK=String(prefixCheck);
+    if(flashBin) env.MOENET_FLASH_FILL='1';
+  }
   env.MOENET_CONTEXT=String(context);
   if(warmup) env.MOENET_WARMUP='1';
+  if(flashResident) env.MOENET_FLASH_RESIDENT='1';
   if(warmPrefix) {
     if(!warmup||!strict||!Number.isSafeInteger(warmPrefix)||warmPrefix<=2048||
        warmPrefix>Math.min(prefixCheck??context,context-gpuWarmReserve(maxDraft))) throw Error('Invalid long warm-up prefix');
@@ -310,7 +345,8 @@ export async function openDecoder(file,threads,cluster,head,inputs=prompts,conte
   }
   if(pipeline>1) env.MOENET_PIPELINE=String(pipeline);
   if(rows!==defaultRows) env.MOENET_GPU_ROWS=String(rows);
-  const child=spawn(exe,[file,String(threads),...(head?[head]:[])],{env,stdio:'pipe',windowsHide:true});
+  signal?.throwIfAborted();
+  const child=spawn(exe,[file,String(threads),...(head?[head]:[])],{env,stdio:'pipe',windowsHide:true,signal});
   let diag='',busy=false;
   const closed=new Promise(res=>child.once('close',res));
   child.on('error',e=>{diag+=e.message;});
@@ -340,7 +376,19 @@ export async function openDecoder(file,threads,cluster,head,inputs=prompts,conte
       const line=await Promise.race([lines.next(),new Promise((_,reject)=>{
         pendingDeadline=timeout=setTimeout(()=>reject(Error('Decoder deadline exceeded')),deadline);
       })]);
-      if(line.done) throw cluster?.error??Error('Decoder exited: '+diag);
+      if(line.done) {
+        if(cluster?.error) throw cluster.error;
+        if(flashBin) {
+          // stdout can close before the last stderr chunk or exit status.
+          // Bound the wait even if the child closed only its stdout.
+          let fallback;
+          try {
+            await Promise.race([closed,new Promise(res=>{fallback=setTimeout(res,1000);})]);
+          } finally {clearTimeout(fallback);}
+          throw cluster?.error??Error(flashDecoderExit(diag,child.exitCode,child.signalCode));
+        }
+        throw Error('Decoder exited: '+diag);
+      }
       return JSON.parse(line.value);
     } finally {clearTimeout(timeout);pendingDeadline=undefined;}
   }
@@ -351,12 +399,22 @@ export async function openDecoder(file,threads,cluster,head,inputs=prompts,conte
   }
   try {
     const ready=await read();
+    if(ready.flashProtocol!==(flashBin?1:undefined)) throw Error('Unexpected Flash decoder version');
+    if(flashBin) {
+      if(flashResident&&ready.flashResidentVersion!==1) throw Error('Rebuild Flash for resident decoder requests');
+      if(warmup&&(ready.flashLocalWarmupVersion!==1||ready.warmupBatches!==(warmPrefix?7:6)))
+        throw Error('Rebuild Flash for local decoder and MTP warm-up');
+      let tile=rows;
+      while(tile>1&&context*32*tile*4>256*2**20) tile/=2;
+      if(ready.mtpRows!==tile||!Number.isSafeInteger(ready.computeBytes)||ready.computeBytes<=0)
+        throw Error('Missing Flash MTP tile or compute memory evidence');
+    }
     if((ready.sendAhead??false)!==sendAhead||(sendAhead&&ready.trueAheadVersion!==1)) throw Error('Rebuild the native decoder to send batches ahead');
     checkCoordinator(ready,cuda,pipeline);
     if((ready.returnHead??false)!==returnHead) throw Error('Native decoder return mode mismatch');
     if(ready.context!==context) throw Error('Rebuild the decoder for the requested context');
     checkPrefill(ready,pipeline,warmup,strict?rows:undefined);
-    if(warmPrefix&&(ready.warmupPrefix!==warmPrefix||ready.warmupBatches!==maxDraft+4))
+    if(warmPrefix&&(ready.warmupPrefix!==warmPrefix||(!flashBin&&ready.warmupBatches!==maxDraft+4)))
       throw Error('Native decoder did not confirm the long warm-up prefix');
     if(strictDevice&&(ready.gpuGuard!==1||ready.cpuProfile!=='automatic'||ready.reference!==false))
       throw Error('Strict GPU decoder required. Rebuild the native engine.');
@@ -364,7 +422,8 @@ export async function openDecoder(file,threads,cluster,head,inputs=prompts,conte
     if(!Number.isSafeInteger(ready.weightBytes)||ready.weightBytes<=0) throw Error('Bad model evidence');
     if(head && (!Number.isSafeInteger(ready.headBytes)||ready.headBytes<=0||ready.headBytes>headLimit||
         ready.rollbackWindow!==maxDraft||ready.reference!==(!strictDevice))) throw Error('Missing MTP sidecar or rollback support');
-    return {pid:child.pid,sha256:head?build.digest('hex'):undefined,warmupBatches:ready.warmupBatches,warmupPrefix:ready.warmupPrefix??0,
+    return {pid:child.pid,...(flashBin&&{computeBytes:ready.computeBytes,mtpRows:ready.mtpRows,closed}),
+      sha256:head?build.digest('hex'):undefined,warmupBatches:ready.warmupBatches,warmupPrefix:ready.warmupPrefix??0,
       pipeline:ready.pipeline??1,warmup:ready.warmup??false,warmupMs:ready.warmupMs??null,weightBytes:ready.weightBytes,headBytes:ready.headBytes,cacheBytes:ready.cacheBytes,
       headCacheBytes:ready.headCacheBytes,cpuProfile:ready.cpuProfile,close,
       async run(workload,cap,k,profile,oracle,price,costFormat='float32') {

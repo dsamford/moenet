@@ -390,7 +390,12 @@ struct mnb_segment {
         for(uint32_t t=0;t<rows;t++) {
             Row p(N),s(N);
             std::vector<uint32_t> id(N);
-            for(uint64_t i=0;i<N;i++) {p[i]=float(sigmoid(z[t*N+i])); s[i]=p[i]+bias[i]; id[i]=uint32_t(i);}
+            for(uint64_t i=0;i<N;i++) {
+                const float logit=z[t*N+i];
+                p[i]=float(sigmoid(logit));
+                s[i]=((d.parts & MNB_PART_LOGIT_ROUTER_V1)?logit:p[i])+bias[i];
+                id[i]=uint32_t(i);
+            }
             std::partial_sort(id.begin(),id.begin()+U,id.end(),[&](uint32_t a,uint32_t b) {
                 return s[a]>s[b] || (s[a]==s[b] && a<b);
             });
@@ -655,7 +660,7 @@ int mnb_device_query(int index,mnb_device_info *info) {
         need(index==0 && info && info->struct_size>=sizeof(*info),"invalid device query");
         mnb_device_info i{};
         i.struct_size=info->struct_size;
-        i.flags=MNB_HAS_FP64|MNB_IS_REFERENCE|MNB_IS_INTEGRATED;
+        i.flags=MNB_HAS_LOGIT_ROUTER_V1|MNB_HAS_FP64|MNB_IS_REFERENCE|MNB_IS_INTEGRATED;
         i.subgroup_sizes=1;
         std::strcpy(i.name,"CPU reference");
         std::strcpy(i.arch,"cpu");

@@ -1,6 +1,6 @@
 // The HIP backend for AMD cards. The arithmetic is specified in
 // ../moenet_backend.h, the kernels are in kernels.h.
-#include "../tensors.hpp"
+#include "expert-split.hpp"
 #include "kernels.h"
 #include <algorithm>
 #include <cmath>
@@ -21,6 +21,14 @@ template<class... P,class... A> void start(void (*kernel)(P...),dim3 grid,uint32
     hipLaunchKernelGGL(kernel,grid,dim3(threads),0,stream,args...);
     hip(hipGetLastError(),what);
 }
+
+// Restore the owner device even when the helper throws.
+struct PeerScope {
+    int owner;
+    PeerScope(int from,int to):owner(from) {hip(hipSetDevice(to),"cannot select HIP peer");}
+    void restore() {hip(hipSetDevice(owner),"cannot restore HIP owner"); owner=-1;}
+    ~PeerScope() {if(owner>=0) (void)hipSetDevice(owner);}
+};
 
 struct Memory { // device memory
     void *p=nullptr;
@@ -116,6 +124,47 @@ struct mnb_segment {
     Memory a_codes,a_scales,q_codes,q_scales,f_codes,f_scales;
     Memory u,m,gate,alpha,beta,o,keys,values,index_keys,iq,iw,score,chosen,counts,logit,share;
     std::unique_ptr<Pinned> host;
+    // One optional helper on a second physical GPU in this process. Only
+    // split projections and their per-batch scratch are allocated there.
+    std::unique_ptr<mnb_segment> peer;
+    int32_t moved_block=-1;
+    uint32_t first_moved=0;
+
+    ~mnb_segment() {
+        if(peer) {
+            (void)hipSetDevice(peer->dev->index);
+            (void)hipStreamSynchronize(peer->dev->stream);
+            peer.reset();
+            (void)hipSetDevice(dev->index);
+        }
+    }
+
+    void bind_peer(mnb_device *other,int32_t block,uint32_t first) {
+        need(!ready && !peer && other && other->index!=dev->index && dev->path==other->path,"invalid HIP peer");
+        need((d.parts & MNB_PART_LOGIT_ROUTER_V1) && first && first<d.experts &&
+             d.latent%32==0 && d.expert_width%32==0 && d.max_rows<=16 &&
+             d.latent==1536 && d.expert_width==7168 && d.experts==512 && d.experts_used==10,
+             "unsupported HIP split geometry");
+        for(const auto &l: L) need(l.w.empty(),"bind the HIP peer before uploading");
+        const auto &desc=layer(block).l;
+        need(desc.ffn==MNB_FFN_ROUTED,"cannot split a dense layer");
+        moved_block=block;
+        first_moved=first;
+        peer=std::make_unique<mnb_segment>();
+        peer->dev=other;
+        peer->d=d;
+        peer->L.emplace_back();
+        peer->L.back().l=desc;
+    }
+
+    void allocate_products() {
+        const uint64_t J=uint64_t(d.max_rows)*d.experts_used,K=std::max(d.expert_width,d.latent);
+        part=Memory(J*d.latent*4); jobs_h=Memory(J*d.expert_width*4);
+        ids=Memory(J*4); order=Memory(J*4); groups=Memory(groups_bytes(J));
+        codes=Memory(J*K); scales=Memory(J*K/8);
+        host=std::make_unique<Pinned>(J*d.latent*4);
+        ready=true;
+    }
 
     Layer &layer(int32_t block) {
         for(auto &l: L) if(l.l.block==block) return l;
@@ -254,7 +303,8 @@ struct mnb_segment {
 
     // ---- the parts of a block ----
     void read(const Layer &l,const char *w,const char *n,const Memory &to,const Memory &a,const Memory &s,uint32_t rows) const {
-        launch(mk::row_kernel<false>,dim3(rows),256,X.f(),l.f(w),l.f(n),to.f(),a.as<int8_t>(),s.f(),d.width,d.streams,d.rms_eps);
+        if(d.width>mk::MAX_ROW) launch(mk::row_kernel<false,mk::FLASH_ROW>,dim3(rows),256,X.f(),l.f(w),l.f(n),to.f(),a.as<int8_t>(),s.f(),d.width,d.streams,d.rms_eps);
+        else launch(mk::row_kernel<false>,dim3(rows),256,X.f(),l.f(w),l.f(n),to.f(),a.as<int8_t>(),s.f(),d.width,d.streams,d.rms_eps);
     }
     void write(const Layer &l,const char *mix,const char *w,const float *from,const float *more,uint32_t rows) const {
         const uint64_t v=uint64_t(rows)*d.width;
@@ -267,7 +317,9 @@ struct mnb_segment {
         put(keys,l.key,d.head_dim); put(values,l.value,d.head_dim); put(index_keys,l.index,d.index_dim);
     }
     void scores(const Layer &l,uint32_t pos,uint32_t rows) const {
-        launch(mk::score_kernel,dim3((pos+rows+255)/256,(rows+3)/4),256,l.index.as<uint16_t>(),iq.f(),iw.f(),score.f(),pos,rows,d.index_heads,d.index_dim);
+        const uint32_t tile=d.index_heads>4?2:4;
+        if(d.index_heads>4) launch(mk::score_kernel<8>,dim3((pos+rows+255)/256,(rows+tile-1)/tile),256,l.index.as<uint16_t>(),iq.f(),iw.f(),score.f(),pos,rows,d.index_heads,d.index_dim);
+        else launch(mk::score_kernel<4>,dim3((pos+rows+255)/256,(rows+tile-1)/tile),256,l.index.as<uint16_t>(),iq.f(),iw.f(),score.f(),pos,rows,d.index_heads,d.index_dim);
     }
     void select(const Layer &l,uint32_t pos,uint32_t rows) const {
         if(pos+rows>d.index_top_k) scores(l,pos,rows);
@@ -324,7 +376,7 @@ struct mnb_segment {
     void router(const Layer &l,const float *x,uint32_t rows) const {
         const auto &w=l.at("ffn_gate_inp.weight");
         linear(rows,{{&w,z.f(),w.n,x,{}}});
-        launch(mk::router_kernel,dim3(rows),256,z.f(),l.f("exp_probs_b.bias"),ids.as<int32_t>(),weights.f(),d.experts,d.experts_used,d.expert_scale);
+        launch(mk::router_kernel,dim3(rows),256,z.f(),l.f("exp_probs_b.bias"),ids.as<int32_t>(),weights.f(),d.experts,d.experts_used,d.expert_scale,(d.parts & MNB_PART_LOGIT_ROUTER_V1)!=0);
     }
     // to = down act(h)
     void act_down(const Weight &down,float *to,uint32_t rows) const {
@@ -338,6 +390,40 @@ struct mnb_segment {
         const auto &w=l.at("ffn_latent_down.weight");
         return {&w,low.f(),w.n,x,c};
     }
+    // Both GPUs use the original HIP product kernels on compact selected
+    // jobs. The owner retains all routing weights and the final reduction.
+    void selected(const Layer &l,const std::vector<int32_t> &matrices,std::vector<float> &batch) const {
+        const uint32_t jobs=uint32_t(matrices.size());
+        const auto &up=l.at("ffn_up_exps.weight"),&down=l.at("ffn_down_exps.weight");
+        need(jobs && jobs<=d.max_rows*d.experts_used && batch.size()==uint64_t(jobs)*d.latent &&
+             up.m==down.m && up.codes() && down.codes(),"invalid selected projections");
+        for(const auto id: matrices) need(uint32_t(id)<up.m,"invalid local expert id");
+        hip(hipMemcpy(ids.p,matrices.data(),jobs*sizeof(int32_t),hipMemcpyHostToDevice),"cannot send expert slots");
+        put(batch.data(),part.p,batch.size());
+        launch(mk::group_kernel,dim3(1),256,ids.as<int32_t>(),groups.as<mk::Groups>(),order.as<int32_t>(),jobs);
+        const auto *g=groups.as<mk::Groups>();
+        const auto *rank=order.as<int32_t>();
+        product({{&up,jobs_h.f(),up.n,nullptr,quantize(part.f(),jobs,d.latent)}},g,jobs,rank,1);
+        product({{&down,part.f(),down.n,nullptr,quantize(jobs_h.f(),jobs,d.expert_width,true)}},g,jobs,rank,1);
+        get(part.p,batch.data(),batch.size());
+    }
+
+    void split_routed(const Layer &l,uint32_t rows) const {
+        std::vector<float> latent(uint64_t(rows)*d.latent);
+        std::vector<int32_t> slots(uint64_t(rows)*d.experts_used);
+        get(low.p,latent.data(),latent.size()); // also fences router writes to ids
+        hip(hipMemcpy(slots.data(),ids.p,slots.size()*sizeof(int32_t),hipMemcpyDeviceToHost),"cannot read expert slots");
+        const auto merged=mnb::split_products(latent,slots,d.latent,d.experts_used,d.experts,first_moved,
+            [&](bool moved,const std::vector<int32_t> &matrix,std::vector<float> &batch) {
+                if(!moved) {selected(l,matrix,batch);return;}
+                PeerScope scope(dev->index,peer->dev->index);
+                peer->selected(peer->L.front(),matrix,batch);
+                scope.restore();
+            });
+        put(merged.data(),part.p,merged.size());
+        dev->wait(); // permit reusing the same pinned staging area
+    }
+
     // The routed experts' part goes to a, the shared expert's to `to`; the sum is the
     // result. ready: `low` holds the latent rows already.
     void routed(const Layer &l,const float *shared,Codes sc,const float *x,Codes xc,float *to,uint32_t rows,bool ready) const {
@@ -346,10 +432,15 @@ struct mnb_segment {
         const auto *g=groups.as<mk::Groups>();
         const auto *rank=order.as<int32_t>();
         router(l,x,rows);
-        launch(mk::group_kernel,dim3(1),256,ids.as<int32_t>(),groups.as<mk::Groups>(),order.as<int32_t>(),jobs);
-        if(!ready) linear(rows,{latent_down(l,x,xc)});
-        product({{&up,jobs_h.f(),up.n,nullptr,quantize(low.f(),rows,d.latent)}},g,jobs,rank,N);
-        product({{&down,part.f(),down.n,nullptr,quantize(jobs_h.f(),jobs,d.expert_width,true)}},g,jobs,rank,1);
+        if(peer && l.l.block==moved_block) {
+            if(!ready) linear(rows,{latent_down(l,x,xc)});
+            split_routed(l,rows);
+        } else {
+            launch(mk::group_kernel,dim3(1),256,ids.as<int32_t>(),groups.as<mk::Groups>(),order.as<int32_t>(),jobs);
+            if(!ready) linear(rows,{latent_down(l,x,xc)});
+            product({{&up,jobs_h.f(),up.n,nullptr,quantize(low.f(),rows,d.latent)}},g,jobs,rank,N);
+            product({{&down,part.f(),down.n,nullptr,quantize(jobs_h.f(),jobs,d.expert_width,true)}},g,jobs,rank,1);
+        }
         launch(mk::row_kernel<true>,dim3(rows),256,part.f(),weights.f(),l.f("ffn_routed_norm.weight"),low.f(),codes.as<int8_t>(),scales.f(),d.latent,N,d.rms_eps);
         const Out first{&wide,a.f(),wide.n,low.f(),own()},second{&both,h.f(),both.n,shared,sc};
         if(sc.a) linear(rows,{first,second}); // one launch
@@ -540,7 +631,7 @@ int mnb_device_query(int index,mnb_device_info *info) {
         hip(hipGetDeviceProperties(&p,c.first),"cannot query the device");
         mnb_device_info i{};
         i.struct_size=info->struct_size;
-        i.flags=MNB_HAS_FP16|MNB_HAS_FP64|MNB_HAS_ATOMIC_I64;
+        i.flags=MNB_HAS_LOGIT_ROUTER_V1|MNB_HAS_FP16|MNB_HAS_FP64|MNB_HAS_ATOMIC_I64;
         if(c.second.features&1) i.flags|=MNB_HAS_DOT_I8;
         if(c.second.features&2) {
             i.flags|=MNB_HAS_MATRIX_I8;
@@ -597,12 +688,12 @@ int mnb_segment_create(mnb_device *dev,const mnb_segment_desc *desc,mnb_segment 
         mnb::check_desc(desc);
         const auto &d=*desc;
         need(d.streams<=mk::MAX_STREAMS,"too many residual streams");
-        need(d.width<=mk::MAX_ROW,"residual rows are too wide");
+        need(d.width<=mk::FLASH_ROW,"residual rows are too wide");
         bool recurrent=false;
         for(uint32_t i=0;i<d.n_layers;i++) {
             recurrent|=d.layers[i].mixer==MNB_MIXER_RECURRENT;
             if(d.layers[i].mixer==MNB_MIXER_ATTENTION)
-                need(d.head_dim%32==0 && d.head_dim<=mk::KEY && d.index_dim%32==0 && d.index_dim<=mk::KEY && d.index_heads<=4,"unsupported attention sizes");
+                need(d.head_dim%32==0 && d.head_dim<=mk::KEY && d.index_dim%32==0 && d.index_dim<=mk::KEY && d.index_heads<=8,"unsupported attention sizes");
             if(d.layers[i].ffn==MNB_FFN_ROUTED) {
                 need(d.experts<=mk::MAX_EXPERTS && uint64_t(d.experts_used)*d.max_rows<=mk::MAX_JOBS,"too many experts or rows");
                 need(d.latent%32==0 && d.latent<=mk::MAX_ROW,"unsupported latent width");
@@ -621,13 +712,40 @@ int mnb_segment_create(mnb_device *dev,const mnb_segment_desc *desc,mnb_segment 
         *segment=s.release();
     });
 }
+MNB_EXPORT int mnb_bind_experts_v1(mnb_segment *s,mnb_device *peer,int32_t block,uint32_t first) {
+    return on(s,[&]{
+        need(peer && peer->index!=s->dev->index,"missing or duplicate HIP peer");
+        hipDeviceProp_t a{},b{};
+        hip(hipGetDeviceProperties(&a,s->dev->index),"cannot query owner device");
+        hip(hipGetDeviceProperties(&b,peer->index),"cannot query peer device");
+        need(!std::strcmp(a.gcnArchName,b.gcnArchName),"HIP peer architecture mismatch");
+        s->bind_peer(peer,block,first);
+    });
+}
+MNB_EXPORT int mnb_expert_memory_v1(mnb_segment *s,mnb_memory *m) {
+    return on(s,[&]{
+        need(s->ready && s->peer && s->peer->ready,"missing HIP expert peer");
+        PeerScope scope(s->dev->index,s->peer->dev->index);
+        need(mnb_segment_memory(s->peer.get(),m)==0,"cannot read HIP peer memory usage");
+        scope.restore();
+    });
+}
 int mnb_segment_tensor(mnb_segment *s,const mnb_tensor *t) {
     return on(s,[&]{
         need(!s->ready,"segment already finished");
         const auto shape=mnb::check_tensor(s->d,t);
         auto &l=s->layer(t->block);
         need(!l.w.count(t->name),"tensor loaded twice");
-        l.w.emplace(t->name,s->load(*t,shape.quantized));
+        if(s->peer && t->block==s->moved_block && mnb::projection(t->name)) {
+            // Split the mapped file before packing. No GPU ever allocates
+            // the full pair, even temporarily during model loading.
+            const auto a=mnb::expert_range(*t,0,s->first_moved);
+            const auto b=mnb::expert_range(*t,s->first_moved,s->d.experts-s->first_moved);
+            l.w.emplace(t->name,s->load(a,shape.quantized));
+            PeerScope scope(s->dev->index,s->peer->dev->index);
+            s->peer->L.front().w.emplace(t->name,s->peer->load(b,shape.quantized));
+            scope.restore();
+        } else l.w.emplace(t->name,s->load(*t,shape.quantized));
     });
 }
 int mnb_segment_finish(mnb_segment *s) {
@@ -646,6 +764,14 @@ int mnb_segment_finish(mnb_segment *s) {
                 l.state=Memory(uint64_t(s->slots)*d.rnn_heads*d.rnn_value*d.rnn_key*4);
                 l.ring=Memory(s->columns*s->U*4);
             }
+        }
+        if(s->peer) {
+            const auto &owner=s->layer(s->moved_block),&helper=s->peer->L.front();
+            for(const char *name: {"ffn_up_exps.weight","ffn_down_exps.weight"})
+                need(owner.at(name).m==s->first_moved && helper.at(name).m==d.experts-s->first_moved,"missing expert suffix");
+            PeerScope scope(s->dev->index,s->peer->dev->index);
+            s->peer->allocate_products();
+            scope.restore();
         }
         s->allocate();
         s->ready=true;
@@ -737,6 +863,14 @@ int mnb_segment_check(mnb_segment *s,const mnb_check_args *a) {
         const auto rows_out=[&](const Memory &from,uint64_t n) {s->get(from.p,a->out,R*n);};
 
         if(a->op==MNB_CHECK_LINEAR || a->op==MNB_CHECK_LINEAR_CODES) {
+            if(s->peer && a->block==s->moved_block && mnb::projection(name.c_str()) && a->index>=s->first_moved) {
+                auto local=*a;
+                local.index-=s->first_moved;
+                PeerScope scope(s->dev->index,s->peer->dev->index);
+                need(mnb_segment_check(s->peer.get(),&local)==0,"HIP peer matrix check failed");
+                scope.restore();
+                return;
+            }
             const Weight &w=l.at(name);
             const bool given=a->op==MNB_CHECK_LINEAR_CODES;
             need(a->index<w.m && (!given || w.codes()),"invalid matrix");

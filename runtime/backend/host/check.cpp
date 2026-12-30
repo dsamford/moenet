@@ -130,7 +130,7 @@ struct Options {
     std::string backend="cpu",path,input,dump;
     std::vector<std::string> gguf;
     int device=0,first=-1,last=-1,rows=16,total=256,threads=0;
-    bool full=true,speed=true,segment_only=false,layer_time=false;
+    bool full=true,speed=true,segment_only=false,layer_time=false,flash=false;
 };
 
 struct Check {
@@ -294,7 +294,10 @@ struct Check {
                 if(e%3 && !std::count(p,p+U,float(e-1))) worst=INFINITY;
             }
             std::vector<double> s(N);
-            for(uint32_t i=0;i<N;i++) s[i]=1/(1+std::exp(-double(z[t*N+i])))+bias[i];
+            for(uint32_t i=0;i<N;i++) {
+                const double logit=z[t*N+i];
+                s[i]=((d.parts & MNB_PART_LOGIT_ROUTER_V1)?logit:1/(1+std::exp(-logit)))+bias[i];
+            }
             std::sort(s.rbegin(),s.rend());
             if(U<N && s[U-1]-s[U]<1e-6) ties++; else worst=INFINITY;
         }
@@ -880,6 +883,7 @@ struct Check {
     }
 
     int main() {
+        require(!o.flash || !o.layer_time,"Flash timing cannot be substituted for Nano calibration");
         if(o.layer_time) return layer_time();
         require(bool(cpu),"CPU reference: "+cpu.why);
         lib=std::make_unique<mnb::Library>(o.backend);
@@ -892,6 +896,11 @@ struct Check {
                 f.name,f.arch,*f.driver?f.driver:"unknown",double(f.memory_total)/1e9,f.paths);
         }
         const auto info=mnb::query(*lib,o.device);
+        if(o.flash) {
+            require((info.flags & MNB_HAS_LOGIT_ROUTER_V1) && (mnb::query(cpu,0).flags & MNB_HAS_LOGIT_ROUTER_V1),
+                    "Flash requires logit routing in both backends");
+            std::printf("Flash logit router v1, %s\n",o.gguf.empty()?"synthetic layers":"GGUF layers");
+        }
         std::printf("features 0x%llx, subgroup sizes 0x%x, int8 tile %ux%ux%u\n",static_cast<unsigned long long>(info.flags),
             info.subgroup_sizes,info.matrix_rows,info.matrix_cols,info.matrix_depth);
         if(!o.gguf.empty()) {
@@ -901,10 +910,22 @@ struct Check {
             }
             require(o.first>=0 && o.last>=o.first,"--gguf needs --blocks A-B");
             require(o.total>=64,"--total must be at least 64");
-            d=mnb::describe(*views[0],o.first,o.last,layers);
+            d=mnb::describe(*views[0],o.first,o.last,layers,o.flash);
             d.max_rows=uint32_t(o.rows); d.max_rollback=7;
             for(d.capacity=32768;d.capacity<uint32_t(o.total)+64;) d.capacity*=2;
-        } else d=generated_model(o.full,layers);
+        } else {
+            d=generated_model(o.full,layers);
+            if(o.flash) {
+                // Exercise the Flash mixer and router even in the small test.
+                // Retain a reduced expert count and context for synthetic data.
+                d.parts|=MNB_PART_LOGIT_ROUTER_V1;
+                d.heads=32; d.index_heads=8; d.decay_min=-20;
+                if(o.full) {
+                    d.width=5632; d.rnn_heads=40; d.dense_width=22528;
+                    d.latent=1536; d.expert_width=7168;
+                }
+            }
+        }
         require(d.max_rows>d.max_rollback,"--rows must be at least 8");
         if(!o.input.empty()) {
             require(!views.empty(),"--input needs --gguf");
@@ -997,6 +1018,7 @@ int main(int argc,char **argv) {
             else if(a=="--path") o.path=next();
             else if(a=="--device") o.device=std::stoi(next());
             else if(a=="--small") o.full=false;
+            else if(a=="--flash") o.flash=true;
             else if(a=="--no-speed") o.speed=false;
             else if(a=="--segment-only") o.segment_only=true;
             else if(a=="--layer-time") o.layer_time=true;
@@ -1008,7 +1030,7 @@ int main(int argc,char **argv) {
             else if(a=="--threads") o.threads=std::stoi(next());
             else if(a=="--dump") o.dump=next();
             else {
-                std::puts("moenet-native-check --backend cpu|hip|cuda|sycl [--path NAME[,NAME]] [--device N] [--small] [--no-speed] [--threads N]\n"
+                std::puts("moenet-native-check --backend cpu|hip|cuda|sycl [--path NAME[,NAME]] [--device N] [--small] [--flash] [--no-speed] [--threads N]\n"
                           "  with a model: --gguf FILE (repeatable) --blocks A-B [--input ROWS.bin] [--total N] [--rows N] [--dump PREFIX]\n"
                           "  --segment-only repeats just the last check, which never counts as a pass\n"
                           "  --layer-time only measures the time per routed layer, for the launcher");

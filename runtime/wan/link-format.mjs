@@ -9,7 +9,7 @@
 // Both round. Only float32 keeps the bytes of the native frame.
 import {replySize} from './network.mjs';
 
-const width=3072,block=32,round=Math.fround;
+const block=32,round=Math.fround;
 // Below this a float32 loses digits, and largest/scale could pass 127.
 const smallest=2**-126;
 // The number is the last byte of the frame header. A later step, such as
@@ -82,8 +82,19 @@ function packedHeader(head,format) {
 }
 // Bytes on the wire, with the 16-byte header. `tail` is the short reply of one
 // normalized stream instead of three residual streams.
-export function wireSize(rows,tail,format) {
-  const raw=replySize(rows,tail)-16;
+// An adapter must be selected before decoding a frame. Never infer the
+// model from a byte count or let a peer choose an arbitrary width.
+export function activationCodec(width) {
+  if(!Number.isSafeInteger(width)||width<=0||width%block||width>65536) throw Error('Invalid stream width');
+  return Object.freeze({
+    wireSize:(rows,tail,format)=>size(width,rows,tail,format),
+    packFrame:(frame,format,tail=false)=>encode(width,frame,format,tail),
+    unpackFrame:(head,body,format,tail=false)=>decode(width,head,body,format,tail)
+  });
+}
+export const {wireSize,packFrame,unpackFrame}=activationCodec((replySize(1,true)-16)/4);
+function size(width,rows,tail,format) {
+  const raw=rows*width*(tail?1:3)*4;
   return 16+(format==='bf16'?raw/2:format==='int8'?raw/4+raw/block:raw);
 }
 
@@ -94,11 +105,11 @@ const view=(Type,b)=>{
 };
 const bad=()=>{throw Error('Nonfinite value for the link');};
 
-export function packFrame(frame,format,tail=false) {
+function encode(width,frame,format,tail) {
   if(format==='float32') return frame;
-  const body=frame.subarray(16),rows=body.length/(replySize(1,tail)-16);
+  const body=frame.subarray(16),rows=body.length/(4*width*(tail?1:3));
   if(!Number.isSafeInteger(rows)||rows<1) throw Error('Wrong link frame length');
-  const wire=Buffer.from(new ArrayBuffer(wireSize(rows,tail,format)));
+  const wire=Buffer.from(new ArrayBuffer(size(width,rows,tail,format)));
   packedHeader(frame,format).copy(wire);
   if(format==='bf16') {
     const bits=view(Uint32Array,body),out=view(Uint16Array,wire.subarray(16));
@@ -136,7 +147,7 @@ export function packFrame(frame,format,tail=false) {
 }
 
 // The body comes from another machine: check everything the format can break.
-export function unpackFrame(head,body,format,tail=false) {
+function decode(width,head,body,format,tail) {
   if(format==='float32') return Buffer.concat([head,body]);
   const n=format==='bf16'?body.length/2:body.length/(1+4/block);
   if(!Number.isSafeInteger(n)||n<1||n%(tail?width:width*3)) throw Error('Wrong link frame length');

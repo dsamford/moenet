@@ -8,8 +8,19 @@ import {authorize,endpoint,limit} from './peer.mjs';
 function chainEndpoint(options,server) {
   if(options.plaintextLoopback) throw Error('Chain links require mutual TLS');
   const ep=endpoint(options,server,'moenet-chain/1');
+  if(options.peerSha256!==undefined) {
+    if(typeof options.peerSha256!=='string'||!/^[0-9a-f]{64}$/.test(options.peerSha256))
+      throw Error('Invalid peer certificate SHA-256');
+    ep.peerSha256=options.peerSha256;
+  }
   ep.credentials.maxVersion='TLSv1.3';
   return ep;
+}
+
+function authorizeChain(socket,ep) {
+  const certificate=authorize(socket,ep);
+  if(ep.peerSha256&&certificate.fingerprint256.replaceAll(':','').toLowerCase()!==ep.peerSha256)
+    throw Error('Wrong chain peer certificate');
 }
 
 export async function dialChain(options) {
@@ -22,7 +33,7 @@ export async function dialChain(options) {
   try {
     socket.setNoDelay(true);
     await limit(once(socket,'secureConnect'),ep.timeoutMs);
-    authorize(socket,ep);
+    authorizeChain(socket,ep);
     return socket;
   } catch(error) {
     socket.destroy();
@@ -30,10 +41,26 @@ export async function dialChain(options) {
   }
 }
 
-export async function listenChain(options) {
+// By default the first connection decides: if it isn't the expected peer, the
+// listener ends. With `onRefused`, a connection that fails before its identity is
+// proven is only reported there, and the port stays open for the expected peer.
+// The caller sets the deadline for accept(). A port scan can't end the wait then.
+const openHandshakes=16,handshakeMs=10000;
+export async function listenChain(options,{onRefused}={}) {
   const ep=chainEndpoint(options,true);
-  const server=createServer({...ep.credentials,requestCert:true,handshakeTimeout:ep.timeoutMs});
-  server.maxConnections=1;
+  const handshakeTimeout=onRefused?Math.min(ep.timeoutMs,handshakeMs):ep.timeoutMs;
+  const server=createServer({...ep.credentials,requestCert:true,handshakeTimeout});
+  server.maxConnections=onRefused?openHandshakes:1;
+  const pending=new Map();
+  function clearPending(accepted) {
+    for(const [s,timer] of pending) {
+      clearTimeout(timer);
+      // A wildcard bind can receive the same remote pair on two local IPs.
+      if(!accepted||s.remoteAddress!==accepted.remoteAddress||s.remotePort!==accepted.remotePort||
+         s.localAddress!==accepted.localAddress||s.localPort!==accepted.localPort) s.destroy();
+    }
+    pending.clear();
+  }
   // Record failures separately. Nothing rejects while an operator is still
   // starting the next host and has yet to call accept().
   const ready=Promise.withResolvers();
@@ -48,6 +75,7 @@ export async function listenChain(options) {
       ready.resolve();
       incoming?.destroy();
       raw?.destroy();
+      clearPending();
     }
     return stop();
   }
@@ -60,8 +88,25 @@ export async function listenChain(options) {
     return incoming;
   }
   server.on('error',fail);
-  server.on('tlsClientError',fail);
+  server.on('tlsClientError',(error,socket)=>{
+    if(!onRefused) return fail(error);
+    socket.destroy();
+    if(!incoming&&!failure) onRefused(error);
+  });
   server.on('connection',socket=>{
+    if(onRefused) {
+      if(incoming||failure) return socket.destroy();
+      // Node's handshakeTimeout is an inactivity timeout. Also bound elapsed
+      // time from accept, independently of progress on the handshake.
+      const timer=setTimeout(()=>socket.destroy(),handshakeTimeout);
+      pending.set(socket,timer);
+      socket.on('error',()=>{});
+      socket.once('close',()=>{
+        clearTimeout(timer);
+        pending.delete(socket);
+      });
+      return;
+    }
     if(raw || failure) return socket.destroy();
     raw=socket;
     raw.on('error',fail);
@@ -72,10 +117,23 @@ export async function listenChain(options) {
   });
   server.on('secureConnection',socket=>{
     if(incoming || failure) return socket.destroy();
+    try {authorizeChain(socket,ep);}
+    catch(error) {
+      socket.on('error',()=>{});
+      socket.destroy();
+      if(onRefused) onRefused(error);
+      else void fail(error);
+      return;
+    }
     incoming=socket;
     socket.on('error',fail);
+    if(onRefused) {
+      // From now on the authenticated connection decides.
+      socket.once('close',()=>fail(Error('Chain connection closed')));
+      clearPending(socket);
+      void stop();
+    }
     try {
-      authorize(socket,ep);
       socket.setNoDelay(true);
       ready.resolve();
     } catch(error) {void fail(error);}

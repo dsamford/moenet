@@ -172,8 +172,14 @@ export function localWorkers(config) {
 export async function cardMarks(config,salt) {
   const boot=await readFile('/proc/sys/kernel/random/boot_id','utf8').catch(()=>null);
   if(!boot) return undefined;
-  const {devices}=await vulkanInventory(),own=config.site==='windows'?coordinatorDevices(config):config.linuxDevices;
-  const buses=own.map(id=>pciAddress(devices.find(d=>d.id===id)?.deviceId??''));
+  // Flash and elastic pools already have a PCI-bound roster. The Vulkan
+  // ordinals in their older Nano enrollment can describe different cards.
+  let buses;
+  if(config.boundCards) buses=config.boundCards.map(d=>pciAddress(d.pci));
+  else {
+    const {devices}=await vulkanInventory(),own=config.site==='windows'?coordinatorDevices(config):config.linuxDevices;
+    buses=own.map(id=>pciAddress(devices.find(d=>d.id===id)?.deviceId??''));
+  }
   return buses.every(Boolean)?buses.map(bus=>sha([salt,boot.trim(),bus].join('|')).slice(0,32)):undefined;
 }
 
