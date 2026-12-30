@@ -24,7 +24,7 @@ terms of its own. Install these packages from their publishers. They take about 
 sudo mkdir -p /etc/apt/keyrings
 wget -qO- https://apt.repos.intel.com/intel-gpg-keys/GPG-PUB-KEY-INTEL-SW-PRODUCTS.PUB | gpg --dearmor | sudo tee /etc/apt/keyrings/oneapi.gpg >/dev/null
 echo "deb [arch=amd64 signed-by=/etc/apt/keyrings/oneapi.gpg] https://apt.repos.intel.com/oneapi all main" | sudo tee /etc/apt/sources.list.d/oneapi.list
-sudo apt update && sudo apt install intel-oneapi-compiler-dpcpp-cpp-runtime-2026.2=2026.2.2-5 libhwloc15
+sudo apt update && sudo apt install intel-oneapi-compiler-dpcpp-cpp-runtime-2026.2=2026.2.2-5 libhwloc15 libgomp1
 
 # 2. The Level Zero loader and the GPU driver, from their GitHub releases
 mkdir intel-gpu && cd intel-gpu
@@ -208,19 +208,22 @@ check was switched off for them.
 
 ### A session with an R9700
 
-One lab session on 2026-12-30 with two R9700s and the B50 on one machine, without network delay, public files, a prompt of
-16,384 tokens in batches of 16 rows and `--tail`. One R9700 stood in for the coordinator's card with 14 layers. The Linux site
-had 7 layers on the other R9700 (HIP) and the last 7 with the tail on the B50 (SYCL, matrix path). moenet had timed both
-cards by itself. The library was built from the backend sources of commit 74cfe2e.
+One lab session on 2026-12-30 with the files of a release package: two R9700s and the B50 in one machine, without network
+delay, public files. It ran through moenet's registration, approval, file check, timing and planning. The prompts had 16,384
+tokens in batches of 16 rows, the outputs 256 tokens, with `--tail`. One R9700 and a Linux build of the coordinator stood in for the
+Windows site, with 14 layers. The Linux site had 7 layers on the other R9700 (HIP) and the last 7 with the tail on the B50
+(SYCL, matrix path). moenet had timed both cards by itself.
 
-- Compared with the same requests on the R9700s only (all HIP): the same token at all 256 checkpoints and in all outputs of 16 and
-  256 tokens. The logits differ slightly, as between any two kernels.
-- Both requests were repeated in the session: bit-identical. About 50 of the 77 drafting rounds rejected part of the draft, so
-  the rollback was in constant use.
-- The B50's batches took 18.1 ms for 4 rows, 19.6 for 5 and 33.6 for 16 (medians from position 2,048). The worker used 12.6 GiB
-  by the driver's count.
-- The connection was cut once in the prompt and once during the output. The worker ended within half a second, the card's memory
-  was free again and the small self-test passed.
+- Four requests, alternating between `float32` and `int8` on the link: the same token at all 256 checkpoints and in the output
+  as in a session on R9700s only (all HIP, `float32`). The logits differ slightly, as between any two kernels.
+- The second request of each link format was bit-identical to the first. 59 of the 76 or 77 drafting rounds rejected part of the
+  draft, so the rollback was in constant use.
+- 432 to 444 tokens per second in the prompt and 47 to 55 in the output. The machine was running other work.
+- The worker used 12.6 GiB by the driver's count.
+
+An earlier session that day used an earlier build of the same kernels. The B50's batches took 18.1 ms for 4 rows, 19.6 for 5 and 33.6
+for 16 (medians from position 2,048). The connection was cut once in the prompt and once during the output: the worker ended within
+half a second, the card's memory was free again and the small self-test passed.
 
 Not tested: a session over the internet, a B50 with more than 7 layers, several B50s, and a B50 next to an MI50.
 
