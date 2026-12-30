@@ -22,6 +22,9 @@ import {deviceMemory,parseVramLimit,pciAddress} from './gpu-memory.mjs';
 import {knownCard} from './gpu-cards.mjs';
 import {nativeInventory,nativeVariables,nativeWorker,matchNative,confirmNative} from './gpu-native.mjs';
 import {openDecoder,validatePrefixes} from './decoder.mjs';
+import {coordinatorFor} from './cuda-coordinator.mjs';
+import {gpuWarmReserve} from './context.mjs';
+import {flashReservationKey} from './flash-resident.mjs';
 import {limit,send} from './peer.mjs';
 import {listenChain,dialChain} from './chain-tls.mjs';
 
@@ -296,58 +299,115 @@ export function flashCoverage(report,session,prefixCheck) {
     mtpExercised:report.drafted>0,checkpoints:report.prefixes?.length??0};
 }
 
-// An authenticated local pipe connects the Windows decoder to its local
-// worker. Its input is tokenized only by the coordinator, never a remote peer.
-// `connect` reaches the next site. That waits until the decoder and draft model are
-// loaded and fit. Without it this is a load check.
-async function decode(config,session,manifest,connect,stages,local,budgets,binding,signal) {
-  const {prompt,outputTokens,decoderBin,modelDir}=config;
+// The private decoder pipe lives as long as the process. Only a native
+// boundary can end a resident request. A closed pipe is an error, even if
+// the peer has acknowledged all the frames so far.
+const boundary=Buffer.alloc(16);
+boundary.write('FLE1');
+export function flashRequestReader(read) {
+  return async (bytes,header=false)=>{
+    const data=await read(bytes,header);
+    if(!data) throw Error('Resident Flash pipe closed before request boundary');
+    return header&&data.equals(boundary)?null:data;
+  };
+}
+
+export function flashCoordinatorOptions(config,session,binding,workers,gpus) {
+  const {warmup=true,warmPrefix=0,coordinatorBackend='vulkan',draftKernels='ggml'}=config;
+  if(typeof warmup!=='boolean'||!Number.isSafeInteger(warmPrefix)||warmPrefix<0||
+     (warmPrefix&&(!warmup||warmPrefix<=2048||warmPrefix>session.context-gpuWarmReserve(session.rollback))))
+    throw Error('Invalid Flash warm-up configuration');
+  if(coordinatorBackend!=='cuda'&&draftKernels!=='ggml')
+    throw Error('Native draft kernels require a CUDA coordinator');
+  const cuda=coordinatorFor(binding.strictDevice,workers,gpus,{...process.env,
+    MOENET_COORDINATOR:coordinatorBackend,MOENET_CUDA_DRAFT:draftKernels});
+  return {...binding,cuda,warmup,warmPrefix};
+}
+
+async function openFlashDecoder({decoderBin,modelDir,threads=2},session,manifest,binding,prefixCheck,loadOnly,resident,signal) {
+  const key=randomBytes(16).toString('hex'),pipe='\\\\.\\pipe\\moenet-'+randomBytes(16).toString('hex');
+  const bridge={key,pipe,segments:true,compact:true,chain:true};
+  const cluster={bridge,depth:session.pipeline,begin(){},end(){}};
+  const inputs={flash:''},joined=Promise.withResolvers();
+  joined.promise.catch(()=>{});
+  let decoder,connection;
+  const server=createServer({allowHalfOpen:true},async socket=>{
+    if(connection) return socket.destroy();
+    connection=socket;
+    socket.on('error',()=>{});
+    try {
+      const read=flashPipeReader(socket);
+      if(!timingSafeEqual(await limit(read(32),30000),Buffer.from(key))) throw Error('Bad Flash pipe identity');
+      server.close();
+      joined.resolve({socket,readUp:resident?flashRequestReader(read):read});
+    } catch(e) {socket.destroy();joined.reject(e);}
+  });
+  server.on('error',e=>joined.reject(e));
+  async function close() {
+    joined.reject(Error('Flash decoder closed'));
+    connection?.destroy();
+    if(server.listening) server.close();
+    await decoder?.close();
+  }
+  // A worker disconnect after success must not kill the decoder. Only
+  // subscribe to this request's cancellation while the process starts.
+  const startup=new AbortController(),cancel=()=>startup.abort();
+  signal?.throwIfAborted();
+  signal?.addEventListener('abort',cancel,{once:true});
+  try {
+    if(!loadOnly) {server.listen(pipe);await once(server,'listening');}
+    decoder=await openDecoder(join(modelDir,manifest.spine.file),threads,cluster,
+      join(modelDir,manifest.mtp.file),inputs,session.context,{
+        ...binding,pipeline:session.pipeline,returnHead:true,prefixCheck,signal:startup.signal,
+        maxDraft:session.rollback,rows:session.rows,flashBin:decoderBin,flashResident:!!resident,
+        headLimit:manifest.mtp.bytes,longCheck:true});
+    if(resident) decoder.closed.then(resident.fail);
+    return {decoder,close,async request(prompt,cap,connect,stages) {
+      const {links,active}=await connect();
+      inputs.flash=prompt;
+      try {
+        // The first batch can be what opens the pipe. Start forwarding and
+        // decoding together and require both the report and the TLS drain.
+        const forwarding=joined.promise.then(({socket,readUp})=>
+          serveFlashHop(active,0,{...links,readUp},stages,{pipe:socket}));
+        const inference=decoder.run('flash',cap,session.mtpDepth,{}).then(async report=>{
+          if(!resident) await decoder.close();
+          return report;
+        }).catch(e=>{throw Object.assign(e,{part:'decoder'});});
+        const [report,route]=await Promise.all([inference,forwarding]);
+        if(route.frames!==Math.ceil(report.promptTokens/session.rows)+report.steps.length)
+          throw Error('Incomplete Flash prefill or generation frame count');
+        return {report,route,coverage:flashCoverage(report,session,prefixCheck)};
+      } finally {inputs.flash='';}
+    }};
+  } catch(e) {await close();throw e;}
+  finally {signal?.removeEventListener('abort',cancel);}
+}
+
+async function decode(config,session,manifest,connect,stages,local,budgets,binding,signal,resident) {
+  const {prompt,outputTokens,decoderBin}=config;
   const loadOnly=connect===null;
   const prefixCheck=loadOnly?undefined:flashPrefix(config,session.context);
   if(process.platform!=='win32'||!decoderBin||(!loadOnly&&(typeof prompt!=='string'||!prompt.trim()||
      /[\r\n\0]/.test(prompt)||Buffer.byteLength(prompt)>16*2**20||
      prompt!==Buffer.from(prompt).toString('utf8'))))
     throw Error('Expected a single-line Windows Flash prompt and 2 to 4096 output positions');
-  const key=randomBytes(16).toString('hex'),pipe='\\\\.\\pipe\\moenet-'+randomBytes(16).toString('hex');
-  const bridge={key,pipe,segments:true,compact:true,chain:true};
-  const cluster={bridge,depth:session.pipeline,begin(){},end(){}};
-  let decoder,connection;
-  const result=Promise.withResolvers();
-  result.promise.catch(()=>{});
-  const joined=Promise.withResolvers();
-  joined.promise.catch(()=>{});
-  const server=createServer({allowHalfOpen:true},async socket=>{
-    if(connection) return socket.destroy();
-    connection=socket;
-    socket.on('error',()=>{});
-    try {
-      // The key and first native header may arrive in the same pipe read.
-      const readUp=flashPipeReader(socket);
-      if(!timingSafeEqual(await limit(readUp(32),30000),Buffer.from(key))) throw Error('Bad Flash pipe identity');
-      const {links,active}=await joined.promise;
-      result.resolve(await serveFlashHop(active,0,{...links,readUp},stages,{pipe:socket}));
-    } catch(e) {socket.destroy();result.reject(e);}
-  });
-  server.on('error',e=>result.reject(e));
+  const opened=resident?.engine??await openFlashDecoder(config,session,manifest,binding,prefixCheck,loadOnly,resident,signal);
+  if(resident&&!resident.engine) {
+    resident.engine=opened;
+    resident.cleanup.push(opened.close);
+  }
+  const {decoder}=opened;
   try {
-    if(!loadOnly) {server.listen(pipe);await once(server,'listening');}
-    decoder=await openDecoder(join(modelDir,manifest.spine.file),config.threads??2,cluster,
-      join(modelDir,manifest.mtp.file),{flash:prompt},session.context,{
-        ...binding,pipeline:session.pipeline,returnHead:true,prefixCheck,signal,
-        maxDraft:session.rollback,rows:session.rows,flashBin:decoderBin,headLimit:manifest.mtp.bytes,longCheck:true});
     const allocations=flashAllocations(local,stages,budgets,decoder);
     allocations[0].computeBytes=decoder.computeBytes;
     allocations[0].mtpRows=decoder.mtpRows;
-    if(loadOnly) return {allocations};
-    joined.resolve(await connect());
-    const report=await Promise.race([decoder.run('flash',outputTokens,session.mtpDepth,{}).catch(e=>{throw Object.assign(e,{part:'decoder'});}),
-      result.promise.then(()=>{throw Error('Flash decoder pipe closed early');})]);
-    await decoder.close();decoder=undefined;
-    const route=await limit(result.promise,deadline);
-    if(route.frames!==Math.ceil(report.promptTokens/session.rows)+report.steps.length)
-      throw Error('Incomplete Flash prefill or generation frame count');
-    return {report,route,allocations,coverage:flashCoverage(report,session,prefixCheck)};
-  } finally {joined.reject(Error('Flash decoder closed'));connection?.destroy();if(server.listening) server.close();await decoder?.close();}
+    const coordinator={backend:binding.cuda?'cuda':'vulkan',device:binding.cuda?.device??binding.strictDevice,
+      draftKernels:binding.cuda?.draftKernels??'ggml',overlap:!!binding.cuda?.overlap,sha256:decoder.sha256,
+      warmup:decoder.warmup,warmupBatches:decoder.warmupBatches,warmPrefix:decoder.warmupPrefix,
+      warmupMs:resident?.requests?0:decoder.warmupMs};
+    return {allocations,coordinator,...(!loadOnly&&await opened.request(prompt,outputTokens,connect,stages))};
+  } finally {if(!resident) await opened.close();}
 }
 
 // A capacity run that ended early. Its report is still worth reading.
@@ -379,7 +439,18 @@ function turn(stages,broken) {
 // `path` is the connection of an enrolled worker. Without it the site dials and
 // listens as its own settings say. With `again` such a worker keeps its loaded stages
 // after a session. It gets the outcome and returns the next connection, or nothing.
-export async function runFlashSite(config,snapshot,options,{path,again,loadOnly=false,verify=verifyFlashSite,probe=flashProbe,open=openStage,drive=decode}={}) {
+export async function runFlashSite(config,snapshot,options,dependencies={}) {
+  const {pool,owner}=dependencies;
+  if(!pool) return runSite(config,snapshot,options,dependencies);
+  const {session}=flashRoute(snapshot,options);
+  const {resident=true}=config;
+  if(!owner||!dependencies.path||config.site!==session.sites[0].id||typeof resident!=='boolean')
+    throw Error('Invalid Flash coordinator reservation');
+  return pool.use(owner,flashReservationKey(owner,session,config),resident,
+    slot=>runSite(config,snapshot,options,dependencies,resident?slot:undefined));
+}
+
+async function runSite(config,snapshot,options,{path,again,loadOnly=false,verify=verifyFlashSite,probe=flashProbe,open=openStage,drive=decode},resident) {
   const {plan,session}=flashRoute(snapshot,options);
   const index=session.sites.findIndex(s=>s.id===config.site);
   if(index<0) throw Error('This site has no assigned Flash stages');
@@ -400,13 +471,19 @@ export async function runFlashSite(config,snapshot,options,{path,again,loadOnly=
     if(path?.socket.destroyed) throw Error('GPU site connection closed');
   };
   checkLink();
-  const manifest=await verify(config.modelDir,session,index,signal,config.hashThreads);
-  checkLink();
-  const {workers,gpus,inventory,caps}=await probe({...config,devices:local.map(d=>d.deviceId)},index===0,signal);
-  const budgets=checkFlashBudget(local,workers,gpus,inventory,caps);
-  const binding=index===0?flashDecoderBinding(local[0],gpus):undefined;
-  const specs=local.map(d=>flashStageSpec(plan,session,d,workers,manifest,config.modelDir,config.threads));
-  const stages=[],broken=new AbortController();
+  // Reuse only the already checked, loaded allocation. Its VRAM is no
+  // longer free. Every changed binding or budget requires fresh admission.
+  const stages=resident?.loaded?.stages??[],broken=new AbortController();
+  let {manifest,budgets,binding}=resident?.loaded??{};
+  let specs=[];
+  if(!resident?.loaded) {
+    manifest=await verify(config.modelDir,session,index,signal,config.hashThreads);
+    checkLink();
+    const {workers,gpus,inventory,caps}=await probe({...config,devices:local.map(d=>d.deviceId)},index===0,signal);
+    budgets=checkFlashBudget(local,workers,gpus,inventory,caps);
+    if(index===0) binding=flashCoordinatorOptions(config,session,flashDecoderBinding(local[0],gpus),workers,gpus);
+    specs=local.map(d=>flashStageSpec(plan,session,d,workers,manifest,config.modelDir,config.threads));
+  }
   let listener,up,down,active,result,problem;
   try {
     // Start from the tail. Only open a listener after all local GPUs are ready.
@@ -418,11 +495,19 @@ export async function runFlashSite(config,snapshot,options,{path,again,loadOnly=
       const onExit=path&&index?()=>{
         broken.abort(Error('The Flash stage on '+local[i].id+' stopped'));
         path.socket.destroy();
-      }:undefined;
-      stages.push(await open(config.bin,spec,session,local[i],move,signal,onExit));
+      }:resident?.fail;
+      const stage=await open(config.bin,spec,session,local[i],move,signal,onExit);
+      stages.push(stage);
+      resident?.cleanup.push(async()=>{
+        if(await stage.close()!==0) throw Error('Flash stage exit failed');
+      });
     }
     checkLink();
     const allocations=flashAllocations(local,stages,budgets);
+    if(resident) {
+      resident.loaded={manifest,budgets,binding,stages};
+      for(const stage of stages) stage.begin?.();
+    }
     if(loadOnly) {
       // Exercise the real startup and memory checks without contacting a
       // neighbour, registering a listener or passing any token to the model.
@@ -460,7 +545,9 @@ export async function runFlashSite(config,snapshot,options,{path,again,loadOnly=
       const {class:kind,reason,rttMs}=path.link;
       return {...r,link:{class:kind,reason,rttMs,format:active.format}};
     };
-    if(!index) result=linked(await drive(config,session,manifest,connect,stages,local,budgets,binding,signal));
+    if(!index) {
+      result=linked(await drive(config,session,manifest,connect,stages,local,budgets,binding,signal,resident));
+    }
     else do {
       const {stages:own,settle}=turn(stages,broken);
       let failure;
@@ -482,7 +569,7 @@ export async function runFlashSite(config,snapshot,options,{path,again,loadOnly=
     // Before its handshake a worker keeps waiting, so it needs no reason.
     const left=down&&path&&problem?path.leave(problem.part):down?.destroy();
     await listener?.close();
-    const exits=await Promise.all(stages.map(s=>s.close()));
+    const exits=resident?[]:await Promise.all(stages.map(s=>s.close()));
     await left;
     if(result&&exits.some(code=>code!==0)) throw Error('A Flash stage did not exit cleanly');
   }
