@@ -407,6 +407,7 @@ test('cache-only mTLS sessions negotiate per-card budgets without model transfer
     assert.equal((await waitFor('ready')).limits.drafts,3);
     const task={id,command:'run',tokens:16384,pipeline:'auto',out:join(root,'legacy.json')};
     await assert.rejects(control(state,{...task,draftMode:'adaptive'}),/upgraded worker/);
+    await assert.rejects(control(state,{...task,draftMode:'ahead'}),/upgraded worker/);
     await control(state,task);
     assert.deepEqual(await get(),{tokens:16384,capacity:16,warmPrefix:16384,...(batch&&{rows,pipeline:depth})});
     const {session}=await waitFor('running');
@@ -419,11 +420,13 @@ test('cache-only mTLS sessions negotiate per-card budgets without model transfer
   });
 });
 
-for(const {name,rows,depth,options,counts} of [
+for(const {name,rows,depth,options,counts,policies} of [
   {name:'resident worker reuses one authenticated route for 256 and 1024 and releases it explicitly',
     rows:8,depth:8,options:{rows:'8',pipeline:8,draftMode:'fixed'},counts:[9,9,10]},
   {name:'resident MXFP4 defaults to 16 rows and adaptive drafts, places by 16-row timings and retains settings',
-    rows:16,depth:16,options:{pipeline:'auto'},counts:[9,13,6]}
+    rows:16,depth:16,options:{pipeline:'auto'},counts:[9,13,6],policies:['fixed-4','marginal']},
+  {name:'a resident session that sends ahead changes its pattern or runs another policy between requests',
+    rows:16,depth:16,options:{pipeline:'auto',draftMode:'ahead'},counts:[9,13,6],policies:['ahead-1-4','fixed-3']}
 ]) test(name,async t=>{
   const mode=options.draftMode??'adaptive';
   const root=await mkdtemp(join(tmpdir(),'moenet-resident-')),state=join(root,'server'),client=join(root,'worker');
@@ -444,7 +447,7 @@ for(const {name,rows,depth,options,counts} of [
       assert.equal(c.capacity,4096);
       for(let task=args;task;task=await c.nextRequest(task.out)){
         trials.push(task['output-tokens']);
-        if(mode==='adaptive') assert.equal(task.policy,trials.length===1?'fixed-4':'marginal');
+        assert.equal(task.policy,policies?.[trials.length-1]);
         assert.equal(task.extendedHandover,rows===16);
         assert.deepEqual([task.rows,task.pipeline,task.draftMode],[rows,depth,mode]);
         await send(c.socket,Buffer.from('go'));
@@ -491,13 +494,13 @@ for(const {name,rows,depth,options,counts} of [
   await assert.rejects(control(state,{...task,...options,policy:'fixed-8'}),/experiment|seven-slot/);
   await assert.rejects(control(state,{...task,draftMode:'fixed',policy:'fixed-4'}),/seven-slot/);
   await assert.rejects(control(state,{...task,draftMode:'adaptive',policy:'prefix-replay'}),/replay input/);
-  await control(state,{...task,...options,...(mode==='adaptive'&&{policy:'fixed-4'})});
+  await control(state,{...task,...options,...(policies&&{policy:policies[0]})});
   const live=await waitFor('resident',1);
   assert.ok(live.idleUntil>Date.now());
   assert.deepEqual([live.session.rows,live.session.pipeline,live.session.draftMode],[rows,depth,mode]);
   for(const bad of [{tokens:8192},{pipeline:5},{rows:rows===16?8:16},{warmup:false},{draftMode:mode==='fixed'?'adaptive':'fixed'}])
     await assert.rejects(control(state,{...task,...bad}),/Resident/);
-  await control(state,{...task,out:join(root,'b.json'),outputTokens:1024,...(mode==='adaptive'&&{policy:'marginal'})});
+  await control(state,{...task,out:join(root,'b.json'),outputTokens:1024,...(policies&&{policy:policies[1],...(mode==='ahead'&&{draftMode:'adaptive'})})});
   await waitFor('resident',2);
   await control(state,{command:'release',id});
   await limit(job,deadline);

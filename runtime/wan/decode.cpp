@@ -24,6 +24,7 @@ extern "C" __declspec(dllimport) size_t moenet_cache_bytes(const llama_context *
 #include <vector>
 #include <stdexcept>
 #include <memory>
+#include <array>
 #include <deque>
 
 extern "C" __declspec(dllimport) void moenet_segments(int);
@@ -178,7 +179,7 @@ struct Engine {
     // Warm the short tile, then the same tile at the actual prompt boundary.
     // The MTP head sees every commit width and a target rollback as well as
     // single-token draft logits. Position zero clears each stage on real input.
-    void warm(int tile,int prefix,int drafts=3) {
+    void warm(int tile,int prefix,int drafts,int widest) {
         require(head!=nullptr && tile>=8,"warm-up requires MTP");
         const auto start=Clock::now();
         const auto memory=llama_get_memory(ctx);
@@ -200,6 +201,12 @@ struct Engine {
             head->commit(ctx,xs,at,tile);
         }
         int pos=prefix?prefix:tile;
+        for(int rows=widest;rows>drafts+1;--rows) {
+            xs.assign(rows,token);
+            decode(xs,false,pos);
+            head->commit(ctx,xs,pos,rows);
+            pos+=rows;
+        }
         for(int i=0;i<drafts+2;++i) {
             const int rows=i==0?drafts+1:drafts+2-i;
             const int committed=i==0?1:rows;
@@ -264,6 +271,8 @@ struct Engine {
         split->ring.restart(n-((n-1)%tile+1),n);
         auto last=Clock::now();
         double drafts_before=head->draft_ms;
+        const auto spent=[&]{return std::array<double,5>{split->head_ms,split->submit_ms,split->wait_ms,split->tail_ms,head->sync_ms};};
+        auto before=spent();
         while(!done()) {
             if(!head->chain.open) {
                 start=sent=int(history.size())-1;
@@ -328,10 +337,15 @@ struct Engine {
             }
             const auto now=Clock::now();
             if(steps.tellp()>0) steps<<',';
-            // Steps overlap: draftMs and targetMs lie inside ms, but include other batches' work.
+            // Steps overlap: the parts lie inside ms, but include other batches' work.
             steps<<std::setprecision(12)<<"{\"batch\":"<<f.number<<",\"ahead\":\""<<(f.ahead?"used":thrown?"discarded":"none")
                  <<"\",\"discarded\":"<<thrown<<",\"rows\":"<<rows<<",\"draftMs\":"<<(head->draft_ms-drafts_before)
-                 <<",\"targetMs\":"<<target_ms<<",\"commitMs\":"<<ms(commit_start)<<",\"proposals\":[";
+                 <<",\"targetMs\":"<<target_ms<<",\"commitMs\":"<<ms(commit_start);
+            const auto parts=spent();
+            const char *names[]={"headMs","submitMs","waitMs","tailMs","syncMs"};
+            for(size_t i=0;i<parts.size();i++) steps<<",\""<<names[i]<<"\":"<<(parts[i]-before[i]);
+            before=parts;
+            steps<<",\"proposals\":[";
             for(size_t i=0;i<proposals.size();i++) steps<<(i?",":"")<<proposals[i];
             steps<<"],\"draft\":"<<checked<<",\"accepted\":"<<accepted<<",\"committed\":"<<committed<<",\"replay\":0,\"ms\":"
                  <<std::chrono::duration<double,std::milli>(now-last).count()<<"}";
@@ -685,9 +699,10 @@ int main(int argc,char **argv) {
         engine.split=split.get();
         const bool warmup=std::getenv("MOENET_WARMUP")!=nullptr;
         const int warm_prefix=warmup && strict?moenet_native::warm_prefix(context):0;
-        const int warm_batches=warmup?1+int(warm_prefix!=0)+drafts+2:0;
+        const int warm_batches=warmup?moenet_native::warm_batches(cp.n_batch,warm_prefix,drafts,context):0;
         const auto warm_start=Clock::now();
-        if(warmup) engine.warm(int(llama_n_batch(ctx.get())),warm_prefix,drafts);
+        if(warmup) engine.warm(cp.n_batch,warm_prefix,drafts,
+                               moenet_native::warm_widest(cp.n_batch,warm_prefix,drafts,context));
         const auto warm_ms=warmup?ms(warm_start):0.0;
         // Both coordinator contexts own target state. The MTP sidecar is separate.
         const auto target_cache=moenet_cache_bytes(ctx.get())+(split?moenet_cache_bytes(split->ctx.get()):0);

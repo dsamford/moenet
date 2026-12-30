@@ -260,7 +260,7 @@ export function evidence(row,fixture,plan,owners,reference,policy) {
     ...(fixture.extended&&{workload:'extended-handover'}),prefillRows:plan.prefillRows,coverage,prefixes,tokens,logitHashes,text,stop,
     outputTokens:plan.outputCap,generatedTokens:tokens.length,draftMode:typeof k==='number'?'fixed':plan.draftMode,maxDraft:typeof k==='number'?k:plan.maxDraft,
     ...(policy&&{rollbackWindow:plan.maxDraft}),
-    ...(adaptive&&{draftPolicy:policy??'wan-v1'}),
+    ...(adaptive&&{draftPolicy:policy??(ahead?k:'wan-v1')}),
     returnMode:owners[0].returnHead?'head':'full',
     ...(ahead&&{sendAhead:{...row.sendAhead,discardedRows:network.discardedRows}}),
     ...(policy&&!ahead&&{costByDepth:summarizeWanCosts(steps,[],owners[0].returnHead)}),
@@ -454,7 +454,8 @@ async function siteRun(values,channel,recorder,use) {
         stop:row.stop,checkpoints:report.prefixes.length,localParity:report.localParity,
         comparison:report.comparison,recovery:report.quality?.recovery,coverage:report.quality?.coverage?.mentioned});
       if(!channel&&(report.localParity===false||report.comparison?.tokensMatch===false)) process.exitCode=2;
-      if(recorder) await share('ok',{rounds:reportRounds(row.steps),result:{promptTokens:row.promptTokens,outputTokens:row.tokens.length,stop:row.stop,
+      if(recorder) await share('ok',{rounds:reportRounds(row.steps),result:{...(report.sendAhead&&{ahead:{pattern:report.sendAhead.pattern.join('-'),batches:row.network.targetPasses,rows:row.network.decodeRows,
+        discardedBatches:report.sendAhead.discarded,discardedRows:report.sendAhead.discardedRows}}),promptTokens:row.promptTokens,outputTokens:row.tokens.length,stop:row.stop,
         firstTokenMs:row.firstTokenMs,wallMs:row.wallMs,requestMs:timings.requestMs,preflightMs:timings.preflightMs,routeStartupMs:timings.routeStartupMs,
         decoderReadyMs:timings.decoderReadyMs,warmupMs:timings.warmupMs,checkpoints:report.prefixes.length,
         localParity:report.localParity,tokensMatch:report.comparison?.tokensMatch??report.comparison?.equal,upBytes:row.network?.upBytes,downBytes:row.network?.downBytes}});

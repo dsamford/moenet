@@ -6,6 +6,8 @@ import {validate} from '../runtime/wan/decoder.mjs';
 import {decoderChoice,experiment} from '../runtime/wan/gpu-experiment.mjs';
 import {finishLedger} from '../runtime/wan/network.mjs';
 import {segmentReady} from '../runtime/wan/native-profile.mjs';
+import {gpuHello,verifyGpuHello,validateGroups} from '../runtime/wan/chain-protocol.mjs';
+import {gpuLayout,gpuModel} from '../runtime/wan/gpu-model.mjs';
 import {gpuDraftMode,gpuPlan} from '../tools/gpu-plan.mjs';
 
 const eog=2;
@@ -111,4 +113,20 @@ test('a worker confirms rollback across batches in its ready frame',()=>{
   assert.ok(segmentReady(frame(plain|4),{...owner,sendAhead:true}));
   assert.throws(()=>segmentReady(frame(plain),{...owner,sendAhead:true}),/Rebuild/);
   assert.throws(()=>segmentReady(frame(plain|4),owner),/Rebuild/);
+});
+
+test('the hello binds sending ahead to every owner and stays the same without it',()=>{
+  const profile='mxfp4';
+  const manifest={version:4,modelSha256:gpuModel(profile).sha256,spineSha256:'a'.repeat(64),
+    banks:[0,1,2,3].map(i=>({sha256:String(i).repeat(64)}))};
+  const plain=gpuLayout(2,profile).map((group,index)=>({...group,index,strictGpu:true,chain:true,compact:true,
+    segment:true,device:index===2?'Vulkan1':'Vulkan0',rows:16,promptTokens:16384,context:32768,outputCap:4096,warmPrefix:16384,maxDraft:7}));
+  const ahead=plain.map(o=>({...o,sendAhead:true}));
+  const hello=gpuHello(manifest,ahead);
+  verifyGpuHello(hello,manifest,ahead);
+  assert.throws(()=>verifyGpuHello(hello,manifest,plain),/mismatch/);
+  assert.throws(()=>verifyGpuHello(gpuHello(manifest,plain),manifest,ahead),/mismatch/);
+  for(const i of [0,1,2]) assert.throws(()=>validateGroups(ahead.with(i,plain[i]),profile),/group/);
+  for(const bad of [false,1,'yes']) assert.throws(()=>validateGroups(plain.map(o=>({...o,sendAhead:bad})),profile),/send-ahead/);
+  assert.throws(()=>validateGroups(ahead.map(({maxDraft,...o})=>o),profile),/send-ahead/);
 });
