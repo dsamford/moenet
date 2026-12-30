@@ -124,6 +124,10 @@ export async function serveFlashHop(session,index,links,stages,{pipe,timeout=600
   const last=!down;
   linkFormat(session.format);
   let frames=0,sent=0,received=0;
+  // sent/received include the decoder pipe for compatibility. Count only
+  // activation frames on the network here, after packing, with their 16-byte
+  // headers. Excludes handshake, heartbeat, drain and TLS/TCP overhead.
+  const upstream={sentBytes:0,receivedBytes:0},downstream={sentBytes:0,receivedBytes:0};
   const abort=error=>{
     queues.fail(error);
     source.destroy();
@@ -160,6 +164,7 @@ export async function serveFlashHop(session,index,links,stages,{pipe,timeout=600
       const frame=flashCodec.unpackFrame(head,body,info.rows,false,format);
       validateReply(head,frame,flashCodec.wireSize(info.rows,false,'float32'));
       received+=bytes;
+      if(up) upstream.receivedBytes+=bytes;
       frames++;
       const output=local.reduce((p,stage)=>stage(p,info),Promise.resolve(frame));
       const written=tx(async()=>{
@@ -168,6 +173,7 @@ export async function serveFlashHop(session,index,links,stages,{pipe,timeout=600
         const request=flashCodec.packFrame(result,info.rows,false,session.format);
         await wait(send(down,request));
         sent+=request.length;
+        downstream.sentBytes+=request.length;
       });
       const returning=rx(async()=>{
         const end=await written;
@@ -178,6 +184,7 @@ export async function serveFlashHop(session,index,links,stages,{pipe,timeout=600
         const n=flashCodec.wireSize(info.rows,true,session.format);
         const data=await wait(readDown(n-16));
         received+=n;
+        downstream.receivedBytes+=n;
         if(up) return Buffer.concat([header,data]);
         const result=flashCodec.unpackFrame(ack.head,data,info.rows,true,session.format);
         validateReply(head,result,flashCodec.wireSize(info.rows,true,'float32'));
@@ -187,6 +194,7 @@ export async function serveFlashHop(session,index,links,stages,{pipe,timeout=600
         const result=await returning;
         await wait(send(source,result));
         sent+=result.length;
+        if(up) upstream.sentBytes+=result.length;
       });
       pending.add(done);
       done.then(()=>pending.delete(done),abort);
@@ -198,6 +206,10 @@ export async function serveFlashHop(session,index,links,stages,{pipe,timeout=600
       if(!(await wait(readDown(16))).equals(stop(frames))) throw Error('Incomplete Flash drain');
     }
     if(up) await wait(send(up,stop(frames)));
-    return {frames,sent,received};
+    return {frames,sent,received,wire:{
+      sentBytes:upstream.sentBytes+downstream.sentBytes,
+      receivedBytes:upstream.receivedBytes+downstream.receivedBytes,
+      upstream,downstream
+    }};
   } catch(e) {abort(e); throw queues.error;}
 }
