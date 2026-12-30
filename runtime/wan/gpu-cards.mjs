@@ -12,7 +12,7 @@
 // vulkan    ran complete sessions with llama.cpp's Vulkan backend
 const linux={hip:'773e58324aa1d5ae4cdd418a509bf66d6576fc2a67e0f242097073892b7769a2',
   cuda:'a4c3e338c9978f1fbde679ebf5e9d45a66e1089804893c6bad7efc58ad267bc2',
-  sycl:'724c44b61b4b503e53c1785665103fef67cc63a0deb1f47c952ef93277cfd169'};
+  sycl:'90c21ce2fee8c6fed79521f7aba20af464eb97cffca6eac8ee2d23270fe79795'};
 const cards=[
   {card:'RTX 5090',name:/RTX 5090(?! D| Laptop|\d)/,backend:'cuda',arch:'sm_120',vulkan:true},
   {card:'R9700',name:/R9700(?!\d)/,backend:'hip',arch:'gfx1201',vulkan:true,passed:[['HIP 7',linux.hip]]},
@@ -22,7 +22,7 @@ const cards=[
   // https://download.nvidia.com/XFree86/Linux-x86_64/610.57.04/README/supportedchips.html
   {card:'RTX 5080',pci:/^10de:2c02$/,backend:'cuda',arch:'sm_120'},
   {card:'RTX 4090',pci:/^10de:2684$/,backend:'cuda',arch:'sm_89',passed:[['CUDA 13',linux.cuda]]},
-  {card:'Arc Pro B50',pci:/^8086:e212$/,backend:'sycl',arch:'intel_gpu_bmg_g21',passed:[['1.18',linux.sycl]]},
+  {card:'Arc Pro B50',pci:/^8086:e212$/,backend:'sycl',arch:'intel_gpu_bmg_g21'},
   {card:'Arc Pro B70',pci:/^8086:e223$/,backend:'sycl',arch:'intel_gpu_bmg_g31',passed:[['1.18',linux.sycl]]}
 ];
 // Memory that a native worker needs beside its own buffers, in MiB, by chip. The

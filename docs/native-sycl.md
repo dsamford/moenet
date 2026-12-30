@@ -50,8 +50,9 @@ sudo usermod -a -G render,video "$LOGNAME"   # then log in again
 
 ## In moenet
 
-`--backend native` selects this backend for an Arc Pro B50 or an Arc Pro B70, which are recognised by their PCI IDs (8086:e212 and
-8086:e223). Vulkan workers are not offered for them, and other Intel cards are refused until someone has tested them.
+`--backend native` selects this backend for any discrete Intel card for which the library reports kernels. moenet knows the Arc Pro B50 and
+the Arc Pro B70 by their PCI IDs (8086:e212 and 8086:e223). Other cards run the
+[self-test](gpu-quickstart.md#which-gpus-work) on the machine before their first session.
 
 - **A B70 can be the only worker card.** It then holds 14 of the 28 routed layers and the tail, for which the driver counted
   24.6 GiB with 16,384 prompt tokens. Mesa may list the card as "Intel(R) Graphics (BMG G31)".
@@ -316,7 +317,7 @@ The matrix path with 14 routed layers and the tail on the B70, and with 7 on the
 Both cards lower their clock after a short pause. Without work for up to 85 ms, a batch of 5 rows on the B70 (7 routed layers)
 took 9 to 10 ms. From 90 ms on it took 17 ms, and one of 16 rows 26 instead of 15 ms. The B50 changed at the same point, from 17 to 23 ms at 5 rows. In the B70's timeline the requested clock
 fell from 2,800 to 1,200 MHz in that state. In an output that travels between machines, every round has such a pause: in the `fixed-4` session above,
-the B70's 14 layers took 27.8 ms at 5 rows, against 18.8 without the link.
+the B70's 14 layers took 27.8 ms at 5 rows, against 18.8 in the session without a link.
 
 So the library writes one number on the card whenever it has been idle for 50 ms, from a thread with its own queue and memory. It stops 0.9
 seconds after the last batch, so a resident worker without a request leaves the card alone. It changes no driver, power or clock setting. Median ms per batch of 5 rows, 7 routed layers:
@@ -333,6 +334,9 @@ seconds after the last batch, so a resident worker without a request leaves the 
   Neither the reason for the limit of 85 to 90 ms nor why one small write counts for less is known.
 - With pauses of 120 ms between batches, the B70 drew 40 W instead of 15 W on average and the B50 22 W instead of 12 W. The B70's chip was at 39 to
   40 C instead of 36 to 37 C, the B50's at 30 C both times.
+- In four sessions with the B70 as the only worker card and `fixed-4` over the simulated 42 ms link (1,024 output tokens each, in the order off, on, on, off), the median 5-row batch of
+  all 14 layers and the tail took 27.5, 18.9, 18.9 and 27.4 ms, and the output ran at 30.8, 32.7, 33.0 and 31.1 tokens per second. All four outputs
+  and their logits are identical.
 - `MOENET_GPU_KEEP_AWAKE=0` before `moenet` starts turns it off on that site. Integrated graphics never use it.
 
 ### Speed on the B50
