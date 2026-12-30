@@ -541,8 +541,10 @@ them behind the same host code. The normal self-test then runs on it. This check
 that some threads miss. It can't check Metal's compiler, its math functions, memory ordering or speed, nor `engine_metal.mm`.
 `tensor-test`, built with it, runs the tensor products alone with several ways to deal the elements.
 
-Results of 2026-12-30: the small model passes on all three paths, 0 of 146 checks failed on each. 29 of 29 errors planted in
-the kernels and the host code were found, four of them by the proof when opening.
+Results of 2026-12-30: the small model passes on all three paths, 0 of 146 checks failed on each. 30 of 30 errors planted in
+the kernels and the host code were found, four of them by the proof when opening. Twelve more were planted for the tensor
+operations. The compiler, `tensor-test` or the proof when opening finds each. Two of them only break operations of fewer than
+16 rows: then the self-test passes with larger operations, and only its line `no tensor operations below 16 rows` shows it.
 
 ## What can break a card we have not seen
 

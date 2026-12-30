@@ -1006,7 +1006,7 @@ static void prove(mnb_device &dev, way by) {
     experts e{K, N, 2, nullptr};
     e.data = m.get<uint8_t>(e.count * e.blob_bytes(), "test");
     uint32_t *code = m.get<uint32_t>(R * K / 4, "test"), *ids = m.get<uint32_t>(R, "test"), seed = 1;
-    float *d = m.get<float>(R * K / B, "test"), *got = m.get<float>(R * N, "test"), *want = m.get<float>(R * N, "test");
+    float *d = m.get<float>(R * K / B, "test"), *got = m.get<float>(2 * R * N, "test"), *want = m.get<float>(R * N, "test");
     auto next = [&] { seed = seed * 1664525u + 1013904223u; return seed ^ seed >> 15; };
     for (const bool ones : {true, false}) {
         dev.wait();
@@ -1024,7 +1024,7 @@ static void prove(mnb_device &dev, way by) {
             if (by == way::tensor && rows < dev.fewest) continue;
             for (const bool expert : {false, true}) {
                 dev.wait();
-                std::fill_n(got, R * N, -1.0f);
+                std::fill_n(got, 2 * R * N, -1.0f);
                 std::fill_n(want, R * N, -2.0f);
                 const acts a = expert ? row_major(code, d, K / B) : block_major(code, d, rows);
                 if (expert) {
@@ -1042,6 +1042,8 @@ static void prove(mnb_device &dev, way by) {
                     if (!std::isfinite(x)) fail("the path \"%s\" produced a nonfinite test result", path_name(by));
                     off = std::max(off, x);
                 }
+                for (uint32_t i = rows * N; i < 2 * R * N; ++i)
+                    if (got[i] != -1.0f) fail("the path \"%s\" writes beyond its result on this device (%u rows%s)", path_name(by), rows, expert ? ", experts" : "");
                 if (!(most > 0.0f) || !(off <= (ones ? 0.0f : 1e-6f * most))) fail("the path \"%s\" gives wrong results on this device (%u rows%s)", path_name(by), rows, expert ? ", experts" : "");
             }
         }

@@ -1,4 +1,4 @@
-// Runs the products of tensor.metal alone, emulated, for every row count and several ways to deal a result to the threads:
+// Runs the products of tensor.metal alone, emulated, for 1, 2 and all multiples of 4, 8 and 16 rows up to 32 and several ways to deal a result to the threads:
 // every sum must be exact, and nothing outside the rows of one operation may be written. SPDX-License-Identifier: MIT
 #include "../engine.hpp"
 #include "../params.h"
@@ -6,6 +6,8 @@
 #include <algorithm>
 #include <cstdio>
 #include <cstring>
+#include <string>
+#include <vector>
 
 typedef unsigned int uint;
 namespace msl { extern uint tensor_slots; }
@@ -25,9 +27,15 @@ int main() {
     uint pick[K / B * N];
     for (uint i = 0; i < K / B * N; ++i) scale[i] = halves[pick[i] = next() >> 8 & 3];
     for (uint i = 0; i < K / B * most; ++i) d[i] = values[next() >> 8 & 3];
+    const std::vector<int8_t> all_in(in, in + K * most);
+    const std::vector<float> all_d(d, d + K / B * most);
     for (const uint slots : {0u, 16u, 32u, 48u, 64u, 80u}) {
         msl::tensor_slots = slots;
-        for (const uint M : {4u, 8u, 16u}) for (uint rows = M; rows <= most; rows += M) {
+        for (const uint M : {4u, 8u, 16u}) for (uint used = 1; used <= most; used = used == 1 ? 2 : used < M ? M : used + M) {
+            // As in the backend, 1 and 2 rows are filled up to M with rows of zeros, whose sums must be zero.
+            const uint rows = (used + M - 1) / M * M;
+            for (uint i = 0; i < K * most; ++i) in[i] = i < K * used ? all_in[i] : 0;
+            for (uint i = 0; i < K / B * most; ++i) d[i] = i < K / B * used ? all_d[i] : 0.0f;
             // Every element of the whole buffer starts as a mark; only [rows, N] may change.
             const uint32_t mark = 0x7fc0beefu;
             for (uint i = 0; i < 2 * guard + stride * most; ++i) std::memcpy(y + i, &mark, 4);
@@ -51,7 +59,7 @@ int main() {
             const bool ok = !outside && (slots <= 64 ? !wrong : wrong > 0);
             ++tests;
             failed += !ok;
-            if (!ok) std::printf("%u slots, %u rows by %u: %u wrong, %u outside\n", slots, rows, M, wrong, outside);
+            if (!ok) std::printf("%u slots, %u rows by %u: %u wrong, %u outside\n", slots, used, M, wrong, outside);
         }
     }
     std::printf("%s: %u of %u tests failed\n", failed ? "FAILED" : "PASSED", failed, tests);

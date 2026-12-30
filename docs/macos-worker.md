@@ -2,7 +2,7 @@
 
 A Mac with Apple Silicon can run routed layers on its GPU with Metal. It is a **worker only**: it dials out to the coordinator, so it needs no open port. The decoder and the draft model need another machine.
 
-> **Experimental.** The launcher has been tested with stand-ins and the Metal kernels with portable emulation. Apple compilation and real GPU execution still need validation. Stop at the first error. Review the log for private details before sharing it.
+> **Experimental.** The self-test passes on one M5 Max with the paths `simd` and `baseline`. The faster path `matrix` was corrected after that and has not run on a Mac yet. No session with other machines has run with a Mac. Stop at the first error. Review the log for private details before sharing it.
 
 ## What you need
 
@@ -38,7 +38,7 @@ Then test every advertised kernel path on small and full-size synthetic Nano lay
 sh runtime/backend/metal/check-mac.sh "$PWD/.cache/macos-check"
 ~~~
 
-The script builds in a separate directory. Check the individual path results in `metal-small.txt` and `metal-full.txt` inside `metal-check.tar.gz`. Inspect the archive and inventory for private details before sharing. Flash requires the separate check below.
+The script builds in a separate directory. If a path is missing, the script prints the reason. Check the individual path results in `metal-small.txt` and `metal-full.txt` inside `metal-check.tar.gz`. Inspect the archive and inventory for private details before sharing. Flash requires the separate check below.
 
 ## 2. Join with a few layers
 
