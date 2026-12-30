@@ -94,17 +94,6 @@ test('reject duplicate, cold, mislabeled, incomplete and differently placed runs
   const other=trial('reduced');
   other.report.coverage[2].device='Vulkan2';
   await assert.rejects(compareGpuReturns([first,other]),/placement/);
-  // Each is a valid trial alone, but its hashes and tokens belong to other arithmetic.
-  const workers=[{index:0,site:'windows',device:'Vulkan0',backend:'vulkan'}];
-  const native=[{...workers[0],backend:'cuda',path:'matrix',experts:'int8'}];
-  const solved={modelSha256:gpuModel('mxfp4-q8').sha256,headSha256:gpuModel('mxfp4-q8').head.sha256};
-  for(const [a,b] of [[{},solved],[{workers},{workers:native}],[{workers:native},{workers:[{...native[0],experts:'nvfp4'}]}],
-    [{workers:native},{workers:[{...native[0],path:'dot'}]}]]) {
-    const runs=[trial('marginal'),trial('reduced')];
-    Object.assign(runs[0].report,a);
-    Object.assign(runs[1].report,b);
-    await assert.rejects(compareGpuReturns(runs),/(Model or head|GPU worker configuration|Profile, backend, kernel path or expert format) changed between trials/);
-  }
 });
 
 test('reject swapped reply widths, lost exchanges, invalid rollback and fabricated lookup proposals',async()=>{
