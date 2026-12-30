@@ -43,8 +43,13 @@ extern "C" MOENET_EXPORT size_t moenet_compute_bytes(const llama_context *ctx) {
 extern "C" MOENET_EXPORT bool moenet_seed_prefix_rows(llama_context *ctx,int count,int tile) {
     auto *mem=llama_get_memory(ctx);
     const auto *vocab=llama_model_get_vocab(llama_get_model(ctx));
-    if(!mem || !vocab || count<=0 || count>=int(llama_n_ctx(ctx)) ||
-       tile!=int(llama_n_ubatch(ctx)) || mem->seq_pos_max(0)!=tile-1) return false;
+    if(!mem || !vocab || count<=0 || count>=int(llama_n_ctx(ctx))) return false;
+#ifdef MOENET_FLASH
+    if(!moenet_native::flash_seed_tile(llama_n_ctx(ctx),tile,llama_n_rs_seq(ctx),llama_n_ubatch(ctx))) return false;
+#else
+    if(tile!=int(llama_n_ubatch(ctx))) return false;
+#endif
+    if(mem->seq_pos_max(0)!=tile-1) return false;
     llama_synchronize(ctx);
     mem->clear(true);
     if(mem->seq_pos_max(0)!=-1) return false;
@@ -230,6 +235,17 @@ int moenet_model_guard_version();
 int moenet_context_guard_version();
 #ifdef MOENET_FLASH
 extern "C" MOENET_EXPORT int moenet_flash_width() {return moenet_native::hidden_width;}
+// Local pipe boundary only. The resident supervisor consumes this marker
+// itself, never as a remote layer request. No reply is expected.
+extern "C" MOENET_EXPORT void moenet_flash_end_request() {
+    Link &link=coordinator_link();
+    std::lock_guard<std::mutex> lock(link.mutex);
+    if(!coordinator || !chain || !normalized || phase!=2 || !link.seq ||
+       !sent.empty() || source_rows || result_rows) fail("incomplete Flash request");
+    char end[16]={'F','L','E','1'};
+    link.transfer(end,sizeof(end),true);
+    link.seq=0;
+}
 #endif
 extern "C" MOENET_EXPORT int moenet_gpu_guard_version() {
     return moenet_model_guard_version()==1 && moenet_context_guard_version()==1 ? 1 : 0;
