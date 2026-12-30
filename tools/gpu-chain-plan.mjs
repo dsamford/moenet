@@ -54,6 +54,83 @@ export function estimateChain(chain,cards,counts,{rows,tile,depth,head,k}) {
 
 const holds=(range,has)=>range.every(p=>has.has(p));
 
+const budget=c=>Math.min(c.freeBytes,c.vramLimitBytes??c.freeBytes);
+
+// At eight machines even a forced set has 40,320 orders. At a given subset
+// and next layer every possible continuation sees exactly the same free
+// cards and remaining files. Keep a best prefix at EVERY such position,
+// including a least-short prefix for the diagnostic when nothing fits.
+// Relay cost for a subset depends on its final machine, so retain each
+// possible ending separately. The shortlist is exact for fit, not speed.
+function largeOrders(coordinator,pool,{include,current,most,wantsHead,returnMode,spare,demand}) {
+  const n=routed.length,required=pool.reduce((mask,m,i)=>include.includes(m.id)?mask|1<<i:mask,0);
+  const endsShort=m=>wantsHead&&m.tail===true;
+  const modes=new Set(pool.map(endsShort));
+  if(returnMode==='head') modes.delete(false);
+  if(!modes.size||most<1) return [];
+  const orders=new Map();
+  const remember=order=>orders.set(order.map(m=>pool.indexOf(m)).join(','),order);
+  let closest;
+  // One pass for decoding time, another for a balanced prompt pipeline,
+  // reserving a cushion where requested. Neither discards a tight fit.
+  for(const head of modes) for(const balance of [false,true]) {
+    const less=balance&&spare?cushion:0;
+    const better=(a,b)=>!b||a.short<b.short||(a.short===b.short&&
+      (a.first<b.first||(a.first===b.first&&(a.second<b.second||(a.second===b.second&&a.fetch<b.fetch)))));
+    // Advance through all the cards of one machine, in their fixed order.
+    function advance(machine,from) {
+      for(const [i,card] of machine.cards.entries()) {
+        const grid=demand(machine,card,machine===coordinator&&i===0,head);
+        const room=Math.max(0,budget(card)-less),ms=card.layerMs??defaultLayerMs;
+        const to=[];
+        for(let start=0;start<n;start++) {
+          const prefix=from[start];
+          if(!prefix) continue;
+          let fetch=prefix.fetch;
+          for(let end=start+1;end<=n;end++) {
+            const count=end-start,need=grid[start][count];
+            if(need===Infinity) break; // every longer cut also lacks this file
+            if(!machine.held.includes(end-1)) fetch++;
+            const cost=prefix.cost+count*ms,peak=Math.max(prefix.peak,count*ms);
+            const next={order:prefix.order,short:prefix.short+Math.max(0,need-room),cost,peak,
+              first:balance?peak:cost,second:balance?cost:peak,fetch};
+            if(better(next,to[end])) to[end]=next;
+          }
+        }
+        from=to;
+      }
+      return from;
+    }
+    const states=Array(1<<pool.length);
+    states[0]=advance(coordinator,[{order:[],short:0,cost:0,peak:0,fetch:0}]);
+    for(let used=0;used<states.length;used++) {
+      const from=states[used];
+      if(!from) continue;
+      for(const [i,m] of pool.entries()) {
+        const bit=1<<i,mask=used|bit;
+        if(used&bit) continue;
+        const path=advance(m,from),last=path[n];
+        if(last&&(mask&required)===required&&endsShort(m)===head) {
+          if(!last.short) remember([...last.order,m]);
+          else if(!balance&&(!closest||last.short<closest.short)) closest={short:last.short,order:[...last.order,m]};
+        }
+        for(let end=1;end<n;end++) {
+          const next=path[end];
+          if(!next||next.order.length+1>=most) continue;
+          const row=states[mask]??=[];
+          if(better(next,row[end])) row[end]={...next,order:[...next.order,m]};
+        }
+      }
+    }
+  }
+  if(!orders.size&&closest) remember(closest.order);
+  if(current?.length&&current.length<=most&&current.every(id=>pool.some(m=>m.id===id))&&
+     new Set(current).size===current.length&&include.every(id=>current.includes(id)))
+    remember(current.map(id=>pool.find(m=>m.id===id)));
+  if(!orders.size) throw Error('No layer split fits the layer files of these machines. Let one of them download layers, without --cache-only');
+  return [...orders.values()];
+}
+
 // `coordinator` and every machine: {id, cards: [{id,freeBytes,vramLimitBytes,
 // layerMs,worker}], held: [layers], download: may it fetch others}. A machine
 // also has {rttMs,upMbps,downMbps,link,format,tail}, seen from the coordinator.
@@ -81,10 +158,27 @@ export function chooseChain({tokens,profile,outputCap=stageCap,rows,draftMode,po
     throw Error('Choose at most '+maxBoxes+' machines with --without before planning');
   const wantsHead=depth>1&&returnMode!=='full'&&nativeExperts(profile);
   const options=()=>({rows:prefillRows,tile:Math.min(k+1,outputCap),depth,k});
+  // The same budget table serves the subset search and the final exact cut.
+  // Only the first card owns the decoder. gpuBudget charges the tail only
+  // for a range ending at the final layer of a short-return session.
+  const tables=new Map();
+  function demand(machine,card,first,head) {
+    if(!tables.has(machine)) tables.set(machine,new Map());
+    const reserve=runtimeReserve(card.worker),key=[first,head,reserve].join(','),byKind=tables.get(machine);
+    if(!byKind.has(key)) byKind.set(key,routed.map((_,start)=>Array.from({length:routed.length-start+1},(_,count)=>{
+      if(!count) return 0;
+      const segments=Array.from({length:count},(_,j)=>start+j);
+      if(!holds(segments,usable.get(machine))) return Infinity;
+      return gpuBudget(first?0:1,{segments,blocks:segments.map(p=>routed[p])},context,model,weights,prefillRows,maxDraft,head,reserve,draft.draftMode==='ahead',true).estimatedVramBytes;
+    })));
+    return byKind.get(key);
+  }
+  const pool=machines.filter(m=>!exclude.includes(m.id));
   // A loaded session keeps its machines and their order.
-  const candidates=order?[order.map(id=>byId.get(id))]:[...chains(machines.filter(m=>!exclude.includes(m.id)),include.map(id=>byId.get(id)),most)];
+  const candidates=order?[order.map(id=>byId.get(id))]:pool.length<6?[...chains(pool,include.map(id=>byId.get(id)),most)]:
+    largeOrders(coordinator,pool,{include,current,most,wantsHead,returnMode,spare,demand});
   const prepared=candidates.map(chain=>{
-    const cards=[coordinator,...chain].flatMap((m,box)=>m.cards.map(c=>({...c,machine:m,box,budgetBytes:Math.min(c.freeBytes,c.vramLimitBytes??c.freeBytes)})));
+    const cards=[coordinator,...chain].flatMap((m,box)=>m.cards.map(c=>({...c,machine:m,box,budgetBytes:budget(c)})));
     const head=wantsHead&&chain.at(-1).tail===true;
     // The least time that this chain can take, before its layers are known.
     const fastest=Math.min(...cards.map(c=>c.layerMs??defaultLayerMs));
@@ -96,14 +190,15 @@ export function chooseChain({tokens,profile,outputCap=stageCap,rows,draftMode,po
   const found=[];
   let closest;
   // With `spare`, keep a half-GiB cushion on every card if a split allows it.
-  const place=c=>(spare&&attempt(c,cushion))||attempt(c,0);
+  const results=new Map();
+  function place(c) {
+    if(!results.has(c)) results.set(c,(spare&&attempt(c,cushion))||attempt(c,0));
+    return results.get(c);
+  }
   function attempt({chain,cards:all,head},less) {
     const cards=all.map(c=>({...c,budgetBytes:Math.max(0,c.budgetBytes-less)}));
-    const need=(i,start,count)=>{
-      const segments=Array.from({length:count},(_,j)=>start+j);
-      if(!holds(segments,usable.get(cards[i].machine))) return Infinity;
-      return gpuBudget(i,{segments,blocks:segments.map(p=>routed[p])},context,model,weights,prefillRows,maxDraft,head,runtimeReserve(cards[i].worker),draft.draftMode==='ahead',true).estimatedVramBytes;
-    };
+    const grids=all.map((c,i)=>demand(c.machine,c,i===0,head));
+    const need=(i,start,count)=>grids[i][start][count];
     const absent=(i,start,count)=>Array.from({length:count},(_,j)=>start+j).filter(p=>!cards[i].machine.held.includes(p)).length;
     const {counts,closest:near}=chooseLayers(cards,()=>true,i=>cards[i].layerMs??defaultLayerMs,need);
     const list=counts??near;
