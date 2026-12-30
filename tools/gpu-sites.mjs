@@ -71,7 +71,7 @@ function inspectDevices(inventory,config,plan,platform) {
     const budgetBytes=Math.min(gpu.freeBytes,vramLimitBytes??gpu.freeBytes);
     if(!budgets) return {id:device,card,freeBytes:gpu.freeBytes,totalBytes:gpu.totalBytes,...(vramLimitBytes!==null&&{vramLimitBytes})};
     // Now the card is known, so its own reserve replaces the general one.
-    const {index,runtimeBytes}=budgets[i],estimatedVramBytes=budgets[i].estimatedVramBytes+(runtimeBytes===undefined?0:reserve*2**20-runtimeBytes);
+    const {index,runtimeBytes}=budgets[i],estimatedVramBytes=budgets[i].estimatedVramBytes+(runtimeBytes===undefined?0:reserve*2**20+(budgets[i].draftScratchBytes??0)-runtimeBytes);
     if(!Number.isSafeInteger(estimatedVramBytes)||estimatedVramBytes<1)
       throw Error('Invalid VRAM estimate on '+device);
     const slackBytes=budgetBytes-estimatedVramBytes;
@@ -83,6 +83,15 @@ function inspectDevices(inventory,config,plan,platform) {
       freeBytes:gpu.freeBytes,totalBytes:gpu.totalBytes,vramLimitBytes,budgetBytes,estimatedVramBytes,slackBytes,
       remainingAfterEstimate:slackBytes,...(memoryWarning&&{memoryWarning})};
   });
+}
+
+// Preserve physical identity through discovery, placement, preflight and
+// the final pre-launch probe, even if identical adapters swap ordinals.
+export function bindPoolCards(site,gpu,ids,expected) {
+  if(!Array.isArray(expected)||expected.length!==ids.length||gpu.length!==ids.length||
+     ids.some((id,i)=>!expected[i]||gpu[i].id!==id||pciAddress(gpu[i].deviceId)!==expected[i]||
+       pciAddress(site.natives?.[id]?.pci)!==expected[i]))
+    throw Error('GPU PCI assignment changed after placement');
 }
 
 export function checkInventory(inventory,config,plan,platform) {
@@ -398,6 +407,7 @@ async function siteRun(values,channel,recorder,use) {
     recorder.phase='load';
   }
   if(channel?.workers&&!isDeepStrictEqual(channel.workers,workers)) throw Error('Native GPU workers changed since this site connected');
+  if(channel?.localPci) bindPoolCards(site,gpu,config.linuxDevices,channel.localPci);
   if(channel?.cache) site.afterLaunch=()=>channel.cache.recheck();
   console.error(JSON.stringify({site:config.site,gpu,workers,promptTokens:tokens,context:site.context,prefillRows:rows,pipeline,preflight:'passed'}));
   if(check) return;
@@ -406,6 +416,7 @@ async function siteRun(values,channel,recorder,use) {
   site.beforeLaunch=async()=>{
     await channel?.cache?.recheck();
     localGpuAtLaunch=await use.inventory(config,plan);
+    if(channel?.localPci) bindPoolCards(site,localGpuAtLaunch,config.linuxDevices,channel.localPci);
     for(const g of localGpuAtLaunch) recorder?.gpu(g.worker,{freeAtLaunchBytes:g.freeBytes});
     console.error(JSON.stringify({site:config.site,gpu:localGpuAtLaunch,preLaunch:'passed'}));
   };

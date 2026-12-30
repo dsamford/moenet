@@ -9,7 +9,7 @@ import {setTimeout as delay} from 'node:timers/promises';
 import {deviceMemory} from '../runtime/wan/gpu-memory.mjs';
 import {nativeInventory,nativeWorker} from '../runtime/wan/gpu-native.mjs';
 import {gpuBin,installRoot,bundleFile} from '../runtime/wan/gpu-bin.mjs';
-import {startServer,joinServer,control,defaultState,defaultPort} from './gpu-registration.mjs';
+import {startServer,joinServer,watchElastic,control,defaultState,defaultPort} from './gpu-registration.mjs';
 import {setupMain} from './gpu-setup.mjs';
 import {defaultGpuPipeline} from '../runtime/wan/lanes.mjs';
 import {runSite} from './gpu-sites.mjs';
@@ -35,6 +35,7 @@ const help=[
   '  Both sites default to iq2. Specify the same --profile mxfp4 or mxfp4-q8 on both ends for every MXFP4 session.',
   '  Reconnect with --worker to reuse credentials. MXFP4 uses a separate model directory.',
   '  watch | list | approve CODE | deny CODE | release CODE | revoke CODE | stop',
+  '  --worker --profile mxfp4 --auto-gpus --cache-only --resident --allow-inference --tail',
   '  run CODE --tokens 16384 [--output-tokens 2-4096] [--extended-handover] --out FILE [--reference FILE] [--pipeline 1-16|auto] [--rows 8|16|auto] [--draft adaptive|fixed|fixed-3..7|cost|marginal|history|extend|ahead[-F-N] | --replay-prefix FILE] [--return full|head] [--warm-up | --no-warm-up]',
   '  Windows run and execute default to warm-up, --pipeline '+defaultGpuPipeline+' and --rows auto (16 prompt tokens per batch, 8 for large contexts or legacy registered workers).',
   '  Drafting defaults to --draft '+defaultGpuPolicy+' in a seven-slot session, or fixed (3) with older registered workers. Release to change the rollback window.',
@@ -99,14 +100,14 @@ async function main([command,...args]) {
     report:['state','compare','json'],
     '--server':['layer-ms','wan-format','lan-format','bind-internal','bind-external','local-peer','internet-peer','no-report','backend','experts','bind','port','profile','vram-limit','model-dir','head','windows-device','state'],
     '--join':['bind-internal','bind-external','local-peer','internet-peer','no-report','backend','experts','port','hostname','pin','linux-devices','profile','vram-limit','model-dir','state','layers','sync-only','allow-inference'],
-    '--worker':['layers','bind-internal','bind-external','local-peer','internet-peer','no-report','backend','experts','tail','full-cache','resident','cache-only','layer-ms','profile','vram-limit','model-dir','state','sync-only','allow-inference'],
+    '--worker':['auto-gpus','layers','bind-internal','bind-external','local-peer','internet-peer','no-report','backend','experts','tail','full-cache','resident','cache-only','layer-ms','profile','vram-limit','model-dir','state','sync-only','allow-inference'],
     run:['wan-format','lan-format','return','tokens','output-tokens','extended-handover','replay-prefix','out','reference','pipeline','rows','draft','warm-up','no-warm-up','state'],watch:['state'],list:['state'],stop:['state'],
     release:['state'],approve:['state'],deny:['state'],revoke:['state'],
     check:['config','tokens','output-tokens','pipeline','rows','draft'],describe:['config','tokens','output-tokens','pipeline','rows','draft'],execute:['config','tokens','output-tokens','out','reference','pipeline','rows','draft','warm-up','no-warm-up']
   };
   if(!Object.hasOwn(commands,command)) throw Error('Unknown command. Run --help');
   const files=command==='report',positional=files||['--join','release','approve','deny','revoke','run'].includes(command);
-  const options=Object.fromEntries(commands[command].map(k=>[k,{type:['extended-handover','tail','full-cache','sync-only','allow-inference','warm-up','no-warm-up','cache-only','resident','no-report','compare','json'].includes(k)?'boolean':'string',multiple:['local-peer','internet-peer'].includes(k)}]));
+  const options=Object.fromEntries(commands[command].map(k=>[k,{type:['auto-gpus','extended-handover','tail','full-cache','sync-only','allow-inference','warm-up','no-warm-up','cache-only','resident','no-report','compare','json'].includes(k)?'boolean':'string',multiple:['local-peer','internet-peer'].includes(k)}]));
   const {values:v,positionals}=parseArgs({args,options,allowPositionals:positional});
   if(files) return console.log(await reportMain({files:positionals.map(f=>resolve(f)),dir:join(resolve(v.state??defaultState),'reports'),json:v.json,compare:v.compare}));
   if(positionals.length!==Number(positional)) throw Error('Expected a single '+(command==='--join'?'hostname':'worker code'));
@@ -117,6 +118,7 @@ async function main([command,...args]) {
     for(const sig of ['SIGINT','SIGTERM']) process.once(sig,()=>void server.close());
     return;
   }
+  if(command==='--worker'&&v['auto-gpus']) return watchElastic(v);
   if(command==='--join'||command==='--worker') return joinServer({...v,join:positionals[0]});
   if(['describe','check','execute'].includes(command)) return runSite({...v,[command]:true});
   const state=resolve(v.state??defaultState);

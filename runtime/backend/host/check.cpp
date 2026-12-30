@@ -874,8 +874,8 @@ struct Check {
         mnb::Session dev(*lib,o.device,o.path.c_str(),0);
         load(dev,d);
         dev.ok(lib->segment_warm(dev.seg));
-        const double small=timed(dev,8,0)/double(routed),large=timed(dev,16,0)/double(routed);
-        std::printf("{\"kind\":\"moenet-layer-time-v1\",\"ms8\":%.3f,\"ms16\":%.3f}\n",small,large);
+        const double ms8=timed(dev,8,0)/double(routed),ms16=timed(dev,16,0)/double(routed);
+        std::printf("{\"kind\":\"moenet-layer-time-v1\",\"ms8\":%.3f,\"ms16\":%.3f}\n",ms8,ms16);
         return 0;
     }
 

@@ -88,7 +88,7 @@ test('registration keeps one cache per profile and names both sides of a mismatc
   const transfer=async(...args)=>{const o=args.at(-1);if(o?.tailSync) tails.push(o.profile);return {transferredBytes:0,reusedBytes:0};};
   const start=async profile=>{
     await server?.close();
-    server=await startServer({state,bind:'127.0.0.1',port,profile},{log(){},sendFiles:transfer,
+    server=await startServer({state,bind:'127.0.0.1',port,profile},{modelRoot:join(root,'phase0'),log(){},sendFiles:transfer,
       prepare:async(cfg,head)=>{heads.push([cfg.head,head.sha256]);return {reusedBytes:38292870976,verifyMs:1};},
       probe:async()=>[{id:'Vulkan0',freeBytes:32*2**30}],
       async run(args,c) {await send(c.socket,Buffer.from('ok'));await c.read(2);}});
