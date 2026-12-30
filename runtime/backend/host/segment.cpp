@@ -211,8 +211,14 @@ void serve(const mnb::Session &s,const mnb_segment_desc &d,int first,int layer_c
             // Only classify a batch when the prompt boundary is known.
             const char *phase=phases.next(!last,pos,rows);
             ProfileBatch b{stats,rows,phase};
-            require(!s.lib.expert_read_v2(s.seg,ProfileBatch::record,&b),"failed to read native expert windows");
-            stats->batch(rows,decode_ms,pos>0 && !seed?back:0,phase);
+            // The reply is out already. Counting may stop here, the session may not.
+            try {
+                require(!s.lib.expert_read_v2(s.seg,ProfileBatch::record,&b),"no expert windows");
+                stats->batch(rows,decode_ms,pos>0 && !seed?back:0,phase);
+            } catch(const std::exception &) {
+                stats->abandon();
+                stats=nullptr;
+            }
         }
         end=pos+rows;
         previous=rows;

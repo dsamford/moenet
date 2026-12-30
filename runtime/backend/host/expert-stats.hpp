@@ -1,6 +1,10 @@
 // Private per-process demand counters for the native Nano and Flash workers.
 // Only completed batches enter the bounded queue. The consumer owns every
-// histogram and discards the slot lists after aggregating them.
+// histogram and discards the slot lists after aggregating them. A second
+// thread writes the file, so a slow or full disk delays neither the counts nor
+// the worker. Nothing here ever ends a running session: a failed write is
+// reported once and tried again with the next snapshot, and counts that were
+// lost are marked in the file.
 #pragma once
 #include <algorithm>
 #include <array>
@@ -12,7 +16,6 @@
 #include <cstdio>
 #include <cstddef>
 #include <deque>
-#include <exception>
 #include <filesystem>
 #include <functional>
 #include <locale>
@@ -183,11 +186,12 @@ class ExpertStats {
             if(helper) ++block.helper_batches;
         }
     }
-    std::string snapshot() const {
+    std::string snapshot(count dropped,bool complete) const {
         std::ostringstream out;
         out.imbue(std::locale::classic());
         out.precision(12);
-        out<<"{\"kind\":\"moenet-expert-stats-v1\","<<metadata<<",\"batches\":[";
+        out<<"{\"kind\":\"moenet-expert-stats-v1\","<<metadata<<",\"complete\":"<<(complete?"true":"false")
+           <<",\"droppedBatches\":"<<dropped<<",\"batches\":[";
         bool comma=false;
         for(const auto &[key,b]:batches) {
             out<<(comma?",":"")<<"{\"phase\":"<<quote(key.first)<<",\"rows\":"<<key.second
@@ -237,10 +241,11 @@ class ExpertStats {
         if(!out) throw std::runtime_error("expert profile serialization failed");
         return out.str();
     }
-    void publish(bool probe=false) const {
+    void publish(const std::string &text,bool probe=false) const {
         auto temp=target;
         temp+=".tmp";
-        const auto text=probe?std::string{}:snapshot();
+        // Left behind by a write that could not even clean up, such as after a lost mount.
+        if(!probe) {std::error_code ec; std::filesystem::remove(temp,ec);}
         std::FILE *file=nullptr;
 #ifdef _WIN32
         _wfopen_s(&file,temp.c_str(),L"wbx");
@@ -267,44 +272,99 @@ class ExpertStats {
         }
     }
 
-    // Single producer. Only the worker thread touches the aggregate tables.
+    // Single producer. Only the counting thread touches the aggregate tables,
+    // only the file thread touches the disk.
     Batch current;
     std::mutex lock;
     std::condition_variable changed;
     std::deque<Batch> queue;
-    bool stop=false;
-    count sent=0,requested=0,written=0;
-    std::exception_ptr failure;
-    std::thread writer;
+    std::string text; // the snapshot that the file thread should write next
+    bool stop=false,counted=false,busy=false,final=false; // final: `text` is the last try
+    bool dirty=false,failed=false,warned_write=false,warned_drop=false; // dirty: the file misses something
+    count sent=0,done=0,requested=0,offered=0,tried=0,dropped=0;
+    clock::time_point idle{},periodic{};
+    std::thread counter,writer;
+    static void warn(const char *what) {std::fprintf(stderr,"MOENET_GPU_EXPERT_WARNING %s\n",what);}
+
+    // These need the lock.
+    void mark() {
+        if(!dirty) periodic=clock::now()+std::chrono::seconds(30);
+        dirty=true;
+    }
+    void give_up() {
+        if(failed) return;
+        failed=true;
+        queue.clear();
+        done=sent;
+        mark();
+        idle=clock::now();
+        warn("COUNTING_STOPPED the profile is incomplete");
+        changed.notify_all();
+    }
+    void not_written() {
+        if(!final) mark(); // the next snapshot has everything
+        idle=clock::now()+std::chrono::seconds(2);
+        if(warned_write) return;
+        warned_write=true;
+        warn("PROFILE_NOT_WRITTEN counting goes on, writing will be tried again");
+    }
+
     void consume() {
-        using namespace std::chrono;
-        count done=0;
-        auto idle=clock::now(),periodic=idle;
         std::unique_lock<std::mutex> guard(lock);
         for(;;) {
-            if(done>written && ((requested>written && done>=requested) || (stop && queue.empty()) ||
-                               clock::now()>=periodic || (queue.empty() && clock::now()>=idle))) {
+            const bool ending=stop && queue.empty();
+            const auto now=clock::now();
+            // A snapshot waits for the previous one to reach the disk.
+            if(dirty && !busy && (ending || (requested>offered && done>=requested) ||
+                                  now>=periodic || (queue.empty() && now>=idle))) {
+                const count lost=dropped,at=done;
+                const bool complete=!failed && !lost;
+                dirty=false;
+                final=ending;
                 guard.unlock();
-                publish();
+                std::string next;
+                try {next=snapshot(lost,complete);} catch(...) {}
                 guard.lock();
-                written=done;
+                offered=at;
+                if(next.empty()) {tried=at; not_written();}
+                else {text=std::move(next); busy=true;}
                 changed.notify_all();
+                continue;
             }
             if(queue.empty()) {
-                if(stop) return;
-                if(done==written) changed.wait(guard);
+                if(ending && !busy) return; // nothing dirty here
+                if(busy || !dirty) changed.wait(guard);
                 else changed.wait_until(guard,std::min(idle,periodic));
                 continue;
             }
-            Batch b=std::move(queue.front());
+            const Batch b=std::move(queue.front());
             queue.pop_front();
-            changed.notify_all();
             guard.unlock();
-            if(done==written) periodic=clock::now()+seconds(30);
-            aggregate(b);
-            idle=clock::now()+seconds(2);
-            ++done;
+            bool ok=true;
+            try {aggregate(b);} catch(...) {ok=false;}
             guard.lock();
+            if(!ok) give_up();
+            if(failed) continue;
+            ++done;
+            mark();
+            idle=clock::now()+std::chrono::seconds(2);
+        }
+    }
+    void store() {
+        std::unique_lock<std::mutex> guard(lock);
+        for(;;) {
+            changed.wait(guard,[&]{return busy || counted;});
+            if(!busy) return;
+            const count at=offered;
+            const std::string next=std::move(text);
+            guard.unlock();
+            bool ok=true;
+            try {publish(next);} catch(...) {ok=false;}
+            guard.lock();
+            busy=false;
+            tried=at;
+            if(!ok) not_written();
+            changed.notify_all();
         }
     }
 public:
@@ -321,15 +381,23 @@ public:
         if(std::filesystem::exists(target)) throw std::runtime_error("expert profile already exists");
         // Check the same exclusive create and cleanup path before reporting
         // worker readiness. No empty JSON snapshot is exposed to readers.
-        publish(true);
-        writer=std::thread([this] {
-            try {consume();}
-            catch(...) {
+        publish({},true);
+        counter=std::thread([this] {
+            consume();
+            std::lock_guard<std::mutex> guard(lock);
+            counted=true;
+            changed.notify_all();
+        });
+        try {writer=std::thread([this] {store();});}
+        catch(...) {
+            {
                 std::lock_guard<std::mutex> guard(lock);
-                failure=std::current_exception();
+                stop=true;
                 changed.notify_all();
             }
-        });
+            counter.join();
+            throw;
+        }
     }
     ~ExpertStats() {
         {
@@ -337,7 +405,15 @@ public:
             stop=true;
             changed.notify_all();
         }
+        counter.join();
         writer.join();
+    }
+    // Something about this batch cannot be trusted: keep what was counted before it,
+    // mark the profile incomplete and ignore everything that follows.
+    void abandon() {
+        current=Batch{};
+        std::lock_guard<std::mutex> guard(lock);
+        give_up();
     }
     void record(int block,int rows,int topK,const int32_t *ids,double elapsed_ms,const char *phase,
                 double main_ms=-1,double overlap_ms=-1) {
@@ -376,20 +452,30 @@ public:
         current.phase=p;
         current.rollback=rolled_back_rows;
         current.decode_ms=decode_ms;
-        std::unique_lock<std::mutex> guard(lock);
-        changed.wait(guard,[&]{return failure || queue.size()<32;});
-        if(failure) std::rethrow_exception(failure);
-        queue.push_back(std::move(current));
+        Batch next=std::move(current);
         current=Batch{};
+        std::lock_guard<std::mutex> guard(lock);
+        if(failed) return;
+        // Never wait here: this thread runs the model.
+        if(queue.size()>=32) {
+            ++dropped;
+            mark();
+            if(!warned_drop) {
+                warned_drop=true;
+                warn("BATCHES_DROPPED this computer is too busy to count every batch");
+            }
+            return;
+        }
+        queue.push_back(std::move(next));
         ++sent;
         changed.notify_all();
     }
+    // Waits until the file has been written once more, or could not be.
     void flush() {
         std::unique_lock<std::mutex> guard(lock);
         requested=sent;
         changed.notify_all();
-        changed.wait(guard,[&]{return failure || written>=requested;});
-        if(failure) std::rethrow_exception(failure);
+        changed.wait(guard,[&]{return tried>=requested || counted;});
     }
 };
 } // namespace mnb

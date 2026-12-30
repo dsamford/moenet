@@ -60,6 +60,7 @@ int main() {
         for(int i=0;i<100;i++) {
             s.record(3,1,10,rows,0.125,"verify");
             s.batch(1,1.0,i%2,"verify");
+            if(i%16==0) s.flush(); // batch() never waits, and the queue holds 32
         }
         s.record(3,2,10,rows,0.3,"verify");
         s.batch(2,1.3,0,"verify");
@@ -78,6 +79,44 @@ int main() {
         ExpertStats s("no-directory/profile.json","nano","cuda","sm_120","matrix",0,false);
         assert(false); // reject before native readiness
     });
+    const auto one=[&](ExpertStats &s) {
+        s.record(3,1,10,rows,0.125,"verify");
+        s.batch(1,1.0,0,"verify");
+    };
+    {
+        // The folder goes away during a session and comes back.
+        std::filesystem::create_directory("gone");
+        ExpertStats s("gone/profile.json","nano","cuda","sm_120","matrix",0,false);
+        one(s);
+        s.flush();
+        std::filesystem::remove_all("gone");
+        for(int i=0;i<4;i++) {
+            one(s);
+            s.flush();
+        }
+        assert(!std::filesystem::exists("gone"));
+        std::filesystem::create_directory("gone");
+    } // the last attempt succeeds, with every batch
+    {
+        std::filesystem::create_directory("lost");
+        ExpertStats s("lost/profile.json","nano","cuda","sm_120","matrix",0,false);
+        one(s);
+        std::filesystem::remove_all("lost");
+    } // never comes back: ends without an exception and without waiting
+    {
+        ExpertStats s("stopped.json","nano","cuda","sm_120","matrix",0,false);
+        one(s);
+        one(s);
+        s.flush();
+        s.abandon();
+        one(s);
+        s.flush();
+    }
+    {
+        // Far faster than any model, so that some batches cannot be counted.
+        ExpertStats s("flood.json","nano","cuda","sm_120","matrix",0,false);
+        for(int i=0;i<200000;i++) one(s);
+    }
 }
 `);
   const exe=join(cwd,win?'probe.exe':'probe');
@@ -89,6 +128,15 @@ int main() {
   assert.equal(result.status,0,result.stdout+result.stderr);
   const read=f=>JSON.parse(readFileSync(join(cwd,f+'.json'),'utf8'));
   const flash=read('flash'),nano=read('nano');
+  const verified=name=>read(name).batches.find(b=>b.phase==='verify').count;
+  assert.deepEqual([flash.complete,flash.droppedBatches],[true,0]);
+  assert.deepEqual([verified('gone/profile'),read('gone/profile').complete],[5,true]);
+  assert.deepEqual([verified('stopped'),read('stopped').complete,read('stopped').droppedBatches],[2,false,0]);
+  const flood=read('flood');
+  assert.equal(verified('flood')+flood.droppedBatches,200000);
+  assert.equal(flood.complete,flood.droppedBatches===0);
+  for(const [warning,n] of [['PROFILE_NOT_WRITTEN',2],['COUNTING_STOPPED',1],['BATCHES_DROPPED',Number(flood.droppedBatches>0)]])
+    assert.equal(result.stderr.split('MOENET_GPU_EXPERT_WARNING '+warning).length-1,n,result.stderr);
   assert.equal(flash.kind,'moenet-expert-stats-v1');
   assert.deepEqual(flash.helper,{block:3,firstExpert:320,device:1});
   assert.equal(flash.overlap,true);

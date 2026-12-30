@@ -1,5 +1,7 @@
 // Private instrumentation for native segment workers. No route data goes
 // through the coordinator pipe. Backend warm-up never arms the observer.
+// A failed observation disarms the observer and never fails the decode. The
+// next read then reports it.
 #pragma once
 #include "moenet_backend.h"
 #include <algorithm>
@@ -44,6 +46,17 @@ class ExpertObserver {
     Window &main_window(int32_t block) {
         check(main_cursor<windows.size() && windows[main_cursor].block==block);
         return windows[main_cursor];
+    }
+    template<class F> void guarded(F f) noexcept {
+        if(!active) return;
+        try {f();} catch(...) {active=false;}
+    }
+    // A decode that failed half way leaves its windows open. Every decode
+    // passes the first routed block first, so start again there.
+    void restart(int32_t block) {
+        if(windows.empty() || block!=windows[0].block) return;
+        for(auto &w:windows) {w.rows=0; w.closed=false;}
+        cursor=main_cursor=0;
     }
     static float elapsed(Event a,Event b) {
         float value=0;
@@ -98,43 +111,52 @@ public:
     // This event precedes the input dependency, so all timestamps have a
     // common, earlier origin on the same GPU even with a HIP split helper.
     void fork(int32_t block,Queue stream) {
-        if(!active) return;
-        auto &w=main_window(block);
-        check(w.origin && MNB_EVENT(EventRecord)(w.origin,stream)==MNB_EVENT(Success));
+        guarded([&]{
+            restart(block);
+            auto &w=main_window(block);
+            check(w.origin && MNB_EVENT(EventRecord)(w.origin,stream)==MNB_EVENT(Success));
+        });
     }
     void begin_main(int32_t block,Queue stream) {
-        if(!active) return;
-        auto &w=main_window(block);
-        check(w.main_start && MNB_EVENT(EventRecord)(w.main_start,stream)==MNB_EVENT(Success));
+        guarded([&]{
+            auto &w=main_window(block);
+            check(w.main_start && MNB_EVENT(EventRecord)(w.main_start,stream)==MNB_EVENT(Success));
+        });
     }
     void end_main(int32_t block,Queue stream) {
-        if(!active) return;
-        auto &w=main_window(block);
-        check(w.main_stop && MNB_EVENT(EventRecord)(w.main_stop,stream)==MNB_EVENT(Success));
-        ++main_cursor;
+        guarded([&]{
+            auto &w=main_window(block);
+            check(w.main_stop && MNB_EVENT(EventRecord)(w.main_stop,stream)==MNB_EVENT(Success));
+            ++main_cursor;
+        });
     }
     void begin(int32_t block,Queue stream) {
-        if(!active) return;
-        auto &w=current(block);
-        check(!w.rows && !w.closed);
-        check(MNB_EVENT(EventRecord)(w.start,stream)==MNB_EVENT(Success));
+        guarded([&]{
+            // With two streams fork() came first and has done this.
+            if(!windows.empty() && !windows[0].origin) restart(block);
+            auto &w=current(block);
+            check(!w.rows && !w.closed);
+            check(MNB_EVENT(EventRecord)(w.start,stream)==MNB_EVENT(Success));
+        });
     }
     void routes(int32_t block,const int32_t *ids,uint32_t rows,Queue stream) {
-        if(!active) return;
-        auto &w=current(block);
-        check(rows && rows<=limit && !w.rows);
-        w.rows=rows;
-        // Enqueue before grouped products can reuse ids. No host fence
-        // here. The normal decode readback joins both streams first.
-        check(MNB_EVENT(MemcpyAsync)(slots+cursor*limit*width,ids,
-            size_t(rows)*width*sizeof(*ids),MNB_EVENT(MemcpyDeviceToHost),stream)==MNB_EVENT(Success));
+        guarded([&]{
+            auto &w=current(block);
+            check(rows && rows<=limit && !w.rows);
+            w.rows=rows;
+            // Enqueue before grouped products can reuse ids. No host fence
+            // here. The normal decode readback joins both streams first.
+            check(MNB_EVENT(MemcpyAsync)(slots+cursor*limit*width,ids,
+                size_t(rows)*width*sizeof(*ids),MNB_EVENT(MemcpyDeviceToHost),stream)==MNB_EVENT(Success));
+        });
     }
     void end(int32_t block,Queue stream) {
-        if(!active) return;
-        auto &w=current(block);
-        check(w.rows && MNB_EVENT(EventRecord)(w.stop,stream)==MNB_EVENT(Success));
-        w.closed=true;
-        ++cursor;
+        guarded([&]{
+            auto &w=current(block);
+            check(w.rows && MNB_EVENT(EventRecord)(w.stop,stream)==MNB_EVENT(Success));
+            w.closed=true;
+            ++cursor;
+        });
     }
     int read(mnb_expert_sink_v2_fn sink,void *context) {
         if(!sink) {
