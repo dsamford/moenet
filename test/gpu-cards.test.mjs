@@ -97,3 +97,27 @@ test('the planner reserves runtime memory for announced native workers only',()=
   assert.equal(plan([false,9])-plan([false,4]),5);
   assert.equal(plan([false,true])-plan([false,4]),768*2**20-4);
 });
+
+const b50={id:'Vulkan0',name:'Intel(R) Arc(tm) Pro B50 Graphics (BMG G21)',type:'GPU',pciId:'8086:e212',deviceId:'0000:04:00.0'};
+const both=(syclError=null)=>({kind:'moenet-native-info-v1',backends:[
+  {backend:'hip',error:null,devices:[{index:0,name:'x',arch:'gfx1201',driver:'HIP 7.16',paths:['matrix','dot','baseline'],deviceId:r9700.deviceId}]},
+  {backend:'cuda',error:'library missing, or its GPU runtime is not installed',devices:[]},
+  {backend:'sycl',error:syclError,devices:syclError?[]:[{index:0,name:'x',arch:'intel_gpu_bmg_g21',driver:'1.18',paths:['matrix','baseline'],deviceId:b50.deviceId}]}]});
+test('an Arc Pro B50 runs the SYCL worker beside a HIP card',async()=>{
+  const files=async backend=>({worker:'a',library:backend}),pair=site(['Vulkan0','Vulkan1']);
+  const workers=await resolveWorkers(pair,async()=>[b50,r9700],{inventory:async()=>both(),files});
+  assert.deepEqual(workers.map(w=>[w.id,w.backend,w.index,w.path,w.sha256.library]),[['Vulkan0','sycl',0,'matrix','sycl'],['Vulkan1','hip',0,'matrix','hip']]);
+  const measured=await measuredLayers(workers,{},async w=>w.backend==='sycl'?{ms8:3,ms16:5}:{ms8:1,ms16:1.5});
+  assert.equal(measured.value,'Vulkan0=3:5,Vulkan1=1:1.5');
+  assert.throws(()=>admitCard(b50,'linux','Vulkan0',{backend:'vulkan'}),/Arc Pro B50 card. It needs --backend native/);
+  // A B60 or another Arc card is not admitted by its likeness.
+  for(const pciId of ['8086:e211','8086:e223',undefined]) assert.equal(gpuCard({...b50,pciId},'linux'),undefined);
+  assert.equal(gpuCard(b50,'windows'),undefined);
+});
+
+test('a missing Intel runtime is named, and never affects another card',async()=>{
+  const files=async()=>({worker:'a',library:'b'}),inventory=async()=>both('library missing, or its GPU runtime is not installed');
+  await assert.rejects(resolveWorkers(site(['Vulkan0']),async()=>[b50],{inventory,files}),e=>
+    /sycl: library missing.*intel-oneapi-compiler-dpcpp-cpp-runtime-2026\.2/.test(e.message)&&!/cuda|--backend vulkan/.test(e.message));
+  assert.equal((await resolveWorkers(site(['Vulkan1']),async()=>[r9700],{inventory,files}))[0].backend,'hip');
+});

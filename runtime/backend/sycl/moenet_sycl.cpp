@@ -15,6 +15,9 @@
 #include <memory>
 #include <string>
 #include <vector>
+#ifndef _WIN32
+#include <dlfcn.h>
+#endif
 
 using namespace msy;
 
@@ -32,9 +35,21 @@ struct failure { std::string text; };
 
 thread_local std::string g_error;
 
+// Intel's 2026.2 runtime crashes with the Level Zero loader of Ubuntu 24.04 (1.16.1), and the launcher lists all
+// backends in one process. zeInitDrivers is missing there. 1.20.2, the oldest one tested, has it.
+bool loader_usable() {
+#ifndef _WIN32
+    void *loader = dlopen("libze_loader.so.1", RTLD_LAZY | RTLD_LOCAL);
+    return !loader || dlsym(loader, "zeInitDrivers");
+#else
+    return true;
+#endif
+}
+
 const std::vector<sycl::device> &devices() {
     static const std::vector<sycl::device> list = [] {
         std::vector<sycl::device> found, other;
+        if (!loader_usable()) return found;
         for (const auto &d : sycl::device::get_devices(sycl::info::device_type::gpu)) {
             if (d.get_info<sycl::info::device::vendor_id>() != 0x8086) continue;
             if (d.get_backend() == sycl::backend::ext_oneapi_level_zero) found.push_back(d);

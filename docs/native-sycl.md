@@ -10,8 +10,53 @@ source is in `runtime/backend/sycl/`:
 | `matrix.hpp` | The two integer products on the matrix engine (XMX) |
 | `moenet_sycl.cpp` | Loading, state, block order, checks and the C interface |
 | `build.sh`, `build.ps1` | Build with Intel's oneAPI compiler on Linux and Windows |
+| `build-linux.sh`, `linux.Dockerfile` | The same build in a fixed container, for releases |
 | `tools/bench.cpp` | Speed for 1 to 16 rows, back to back and with idle gaps |
 | `tools/replay.cpp` | Decodes recorded rows and compares the output with recorded outputs |
+
+## Installation on Ubuntu 24.04
+
+Releases contain `libmoenet_sycl.so`, but not the Intel runtime it needs: Intel's licence allows passing those files on only under
+terms of its own. Install these packages from their publishers. They take about 1 GB of disk.
+
+~~~sh
+# 1. Intel's SYCL runtime, from Intel's repository
+sudo mkdir -p /etc/apt/keyrings
+wget -qO- https://apt.repos.intel.com/intel-gpg-keys/GPG-PUB-KEY-INTEL-SW-PRODUCTS.PUB | gpg --dearmor | sudo tee /etc/apt/keyrings/oneapi.gpg >/dev/null
+echo "deb [arch=amd64 signed-by=/etc/apt/keyrings/oneapi.gpg] https://apt.repos.intel.com/oneapi all main" | sudo tee /etc/apt/sources.list.d/oneapi.list
+sudo apt update && sudo apt install intel-oneapi-compiler-dpcpp-cpp-runtime-2026.2=2026.2.2-5 libhwloc15
+
+# 2. The Level Zero loader and the GPU driver, from their GitHub releases
+mkdir intel-gpu && cd intel-gpu
+wget -O level-zero.deb https://github.com/oneapi-src/level-zero/releases/download/v1.28.2/level-zero_1.28.2%2Bu24.04_amd64.deb
+wget -O igc-core.deb https://github.com/intel/intel-graphics-compiler/releases/download/v2.42.6/intel-igc-core-2_2.42.6%2B23070_amd64.deb
+wget -O gmm.deb https://github.com/intel/compute-runtime/releases/download/26.40.40196.8/libigdgmm12_22.10.2_amd64.deb
+wget -O driver.deb https://github.com/intel/compute-runtime/releases/download/26.40.40196.8/libze-intel-gpu1_26.40.40196.8-0_amd64.deb
+sha256sum -c <<'EOF'
+df339abcc8872b3d30887b8845c62a9768db943debcdd96a900b573a02a12cae  level-zero.deb
+e20539632f2d99875d8f8b225d5da58b31f98baa54bb47c6328aa98ec473ab9d  igc-core.deb
+053fceadb84a1d2f9a30a0d1bc9b16424b3f1a90cc49900fcd80aadcf25c8a4d  gmm.deb
+d9c86b2bb195baea6936c2708846cd1fceeadc39bc5e167f728858a5ca6fb86e  driver.deb
+EOF
+sudo apt install ./*.deb && sudo ldconfig
+sudo usermod -a -G render,video "$LOGNAME"   # then log in again
+~~~
+
+- **Do not use Ubuntu 24.04's own `libze1`.** Intel's 2026.2 runtime crashes with that version (1.16.1). The library detects it and
+  lists no Intel card. 1.20.2 to 1.28.2 worked.
+- No `setvars.sh` and no environment variable is needed.
+- `./moenet inventory` must then list the card under `native`, backend `sycl`, with the path `matrix` and the same PCI address as under
+  Vulkan. If something is missing, only the Intel card is refused. Other cards are not affected.
+
+## In moenet
+
+`--backend native` selects this backend for an Arc Pro B50, which is recognised by its PCI ID (8086:e212). Vulkan workers are not
+offered for it, and other Intel cards are refused until someone has tested them.
+
+- **A B50 needs a second card in the same Linux machine for now**, for example an R9700. With 16 GB it holds 7 of the 28 routed
+  layers, and a single RTX 5090 cannot hold the other 21.
+- The two cards differ in speed. moenet times both before the first session and shares out the layers accordingly.
+  `--layer-ms` replaces that measurement.
 
 ## Paths
 

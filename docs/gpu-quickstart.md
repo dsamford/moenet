@@ -225,6 +225,7 @@ The Linux kernel self-tests passed on an R9700 with HIP and an RTX 4090 with CUD
 | Site | In addition to the Vulkan driver | Check |
 |---|---|---|
 | Linux, R9700 | ROCm 10.1 runtime. The worker account needs access to `/dev/kfd` and the render nodes | `./moenet inventory` |
+| Linux, Arc Pro B50 beside a second card | Intel's SYCL runtime, Level Zero loader and driver. See [the installation](native-sycl.md#installation-on-ubuntu-2404) | `./moenet inventory` |
 | Windows, RTX 5090 | NVIDIA driver 580 or newer. No CUDA toolkit | `.\moenet.cmd inventory` |
 
 On Ubuntu 24.04 the runtime package is enough, about 300 MB to download. The commands follow [AMD's installation guide](https://rocm.docs.amd.com/en/docs-10.1.0/install/rocm.html), which also covers other distributions and the kernel driver.

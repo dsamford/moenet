@@ -77,12 +77,16 @@ with different job counts gave identical files. The packager compares them with 
 
 ~~~bash
 bash runtime/backend/build-linux.sh      # CPUS=8 limits the load
+bash runtime/backend/sycl/build-linux.sh # libmoenet_sycl.so, into .cache/linux-sycl
 ~~~
+
+The second script does the same for Intel cards, with oneAPI and `ocloc` at fixed versions in an image of its own. Two builds of
+it gave identical files too.
 
 A source checkout looks for the worker next to its [Vulkan build](linux-vulkan.md). To use the native one there:
 
 ~~~bash
-cp .cache/linux-native/{moenet-segment-native,libmoenet_hip.so} "$HOME/.cache/moenet-phase0-vulkan/build/bin/"
+cp .cache/linux-native/{moenet-segment-native,libmoenet_hip.so} .cache/linux-sycl/libmoenet_sycl.so "$HOME/.cache/moenet-phase0-vulkan/build/bin/"
 ~~~
 
 The Windows files come from `runtime/backend/cuda/build.ps1` with `-Out .cache\windows-native`. They are not pinned, like the
