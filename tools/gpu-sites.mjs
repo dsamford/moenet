@@ -10,7 +10,7 @@ import {gpuBin} from '../runtime/wan/gpu-bin.mjs';
 import {checkLayout} from '../runtime/wan/gpu-transfer.mjs';
 export {checkLayout};
 import {pathToFileURL} from 'node:url';
-import {gpuPlan,gpuRows,gpuDraftMode,localNatives,localVramLimits,siteConfig,siteLayers} from './gpu-plan.mjs';
+import {gpuPlan,gpuRows,gpuDraftSelection,localNatives,localVramLimits,siteConfig,siteLayers} from './gpu-plan.mjs';
 import {isLayerIndex,layerIndex,partFiles} from '../runtime/wan/layer-files.mjs';
 import {decoderChoice,checkReplay} from '../runtime/wan/gpu-experiment.mjs';
 import {summarizeWanCosts} from '../runtime/wan/wan-marginal.mjs';
@@ -20,7 +20,7 @@ import {stageCap,stageContext,stageFixture,validatePrefixes,controlIdentity,vali
 import {parity} from './native-parity.mjs';
 import {coordinatorDevices,isNative,peerWorkers,resolveWorkers,siteChoice,workerSummary} from '../runtime/wan/gpu-native.mjs';
 import {boxOwners,layerSession,validateGroups} from '../runtime/wan/chain-protocol.mjs';
-import {startGpuListener,connectGpuSite} from '../runtime/wan/gpu-site.mjs';
+import {startGpuListener,connectGpuSite,shareFailure} from '../runtime/wan/gpu-site.mjs';
 import {startCluster} from '../runtime/wan/transport.mjs';
 import {openDecoder,mtp} from '../runtime/wan/decoder.mjs';
 import {digest} from '../runtime/wan/layout.mjs';
@@ -28,6 +28,12 @@ import {gpuModel,headByModel} from '../runtime/wan/gpu-model.mjs';
 import {profiles} from '../runtime/wan/network.mjs';
 import {gpuPipeline} from '../runtime/wan/lanes.mjs';
 import {defaultRows,gpuWarmReserve} from '../runtime/wan/context.mjs';
+import {RunReporter} from './gpu-report.mjs';
+import {RunSampler} from '../runtime/wan/run-sampler.mjs';
+import {aheadStates} from '../runtime/wan/run-report.mjs';
+import {gpuTimingEnabled} from '../runtime/wan/gpu-env.mjs';
+import {pciAddress} from '../runtime/wan/gpu-memory.mjs';
+import {routed} from '../runtime/wan/network.mjs';
 
 const json=async path=>JSON.parse(await readFile(path,'utf8'));
 const sha=text=>createHash('sha256').update(text).digest('hex');
@@ -84,7 +90,7 @@ export function checkInventory(inventory,config,plan) {
 export function describeSite(config,tokens,outputCap=stageCap,limits={}) {
   const {owners,context}=siteConfig(config,tokens,outputCap,limits);
   validateGroups(owners,config.profile);
-  const plan=gpuPlan(tokens,config.linuxDevices.length,config.profile,config.layerCounts,outputCap,limits.rows,limits.draftMode,limits.returnHead,localNatives(config),siteLayers(config));
+  const plan=gpuPlan(tokens,config.linuxDevices.length,config.profile,config.layerCounts,outputCap,limits.rows,limits.draftMode,limits.returnHead,localNatives(config),limits.policy,siteLayers(config));
   const choice=siteChoice(config);
   const windowsIndexes=new Set(boxOwners(owners,0).map(o=>o.index));
   const roles=owners.map(({index,device,segments,blocks})=>{
@@ -101,7 +107,8 @@ export function describeSite(config,tokens,outputCap=stageCap,limits={}) {
   });
   return {site:config.site,profile:plan.profile,promptTokens:tokens,context,
     prefillRows:plan.prefillRows,prefillBatches:plan.prefillBatches,pipeline:gpuPipeline(limits.depth),
-    draftMode:plan.draftMode,maxDraft:plan.maxDraft,roles,network:config.network};
+    draftMode:plan.draftPolicy?.startsWith('fixed-')?'fixed':plan.draftMode,maxDraft:plan.proposalLimit,
+    draftPolicy:plan.draftPolicy??(plan.draftMode==='adaptive'?'wan-v1':'fixed'),rollbackWindow:plan.maxDraft,roles,network:config.network};
 }
 
 async function checkFile(path,bytes,hash) {
@@ -144,7 +151,7 @@ export async function placementDevices(config) {
 }
 
 export async function preflight(config,tokens,checkingOnly,cache,outputCap=stageCap,limits={}) {
-  const site=siteConfig(config,tokens,outputCap,limits),plan=gpuPlan(tokens,config.linuxDevices.length,config.profile,config.layerCounts,outputCap,limits.rows,limits.draftMode,limits.returnHead,localNatives(config),siteLayers(config));
+  const site=siteConfig(config,tokens,outputCap,limits),plan=gpuPlan(tokens,config.linuxDevices.length,config.profile,config.layerCounts,outputCap,limits.rows,limits.draftMode,limits.returnHead,localNatives(config),limits.policy,siteLayers(config));
   validateGroups(site.owners,config.profile);
   const windows=config.site==='windows';
   if(process.platform!==(windows?'win32':'linux')||process.arch!=='x64')
@@ -184,7 +191,7 @@ export function referenceFor(report,fixture,profile) {
 // The decoder independently validates every speculative prefix and rollback.
 // Require every scheduled position, including the full final prefill tile,
 // before recording a completed run. Do not infer parity from a successful run.
-export function evidence(row,fixture,plan,owners,reference,policy) {
+export function evidence(row,fixture,plan,owners,reference,policy=plan.draftPolicy) {
   validatePrefixes(row,plan.promptTokens);
   const {tokens,logitHashes,text,stop,promptTokens,k,network,steps,prefixes}=row;
   assert.equal(promptTokens,fixture.promptTokens);
@@ -282,7 +289,43 @@ export function warmupEnabled(values) {
   return !values['no-warm-up'];
 }
 
-export async function runSite(values,channel) {
+// Name this site's cards, layers and kernels in its run report.
+export function describeCards(recorder,{gpu,workers,owners}) {
+  for(const [i,card] of gpu.entries()) {
+    const {backend,path,experts,arch,driver,sha256}=workers[i]??{},{blocks}=owners.find(o=>o.index===card.worker);
+    const firstLayer=routed.indexOf(blocks[0])+1;
+    recorder.gpu(card.worker,{device:card.id,name:card.name,backend,path,experts,arch,driver,librarySha256:sha256?.library,workerSha256:sha256?.worker,
+      firstLayer,lastLayer:firstLayer+blocks.length-1,layers:blocks.length,totalBytes:card.totalBytes});
+  }
+  recorder.attach(new RunSampler({cards:gpu.flatMap(({worker:index,deviceId,name})=>{
+    const bus=pciAddress(deviceId??''),vendor=/NVIDIA/i.test(name)?'nvidia':/AMD|Radeon/i.test(name)?'amd':null;
+    return bus&&vendor?[{index,bus,vendor}]:[];
+  })}));
+}
+
+const reportRounds=steps=>steps.map(({draft,accepted,committed,trimmed,ms,draftMs,targetMs,commitMs,headMs,submitMs,waitMs,tailMs,syncMs,hashMs,batch,ahead,discarded})=>
+  ({batch,draft,accepted,committed,trimmed,ms,draftMs,targetMs,commitMs,headMs,submitMs,waitMs,tailMs,syncMs,hashMs,
+    ahead:ahead===undefined?undefined:Math.max(0,aheadStates.indexOf(ahead)),discarded}));
+
+// Tests replace the parts that need a GPU.
+const parts={check:preflight,inventory:probeInventory,worker:undefined,decoder:openDecoder};
+export async function runSite(values,channel,replaced) {
+  const use={...parts,...replaced};
+  if(!values.execute||!channel?.report) return siteRun(values,channel,undefined,use);
+  const coordinator=!channel.report.join;
+  const recorder=channel.recorder=new RunReporter({dir:channel.report.dir,version:channel.report.version,peer:channel.report.peer,
+    site:coordinator?0:1,role:coordinator?'coordinator':'worker'});
+  recorder.timing=gpuTimingEnabled();
+  recorder.begin('setup');
+  try {return await siteRun(values,channel,recorder,use);}
+  catch(error) {
+    // Only a failure before the route exists is still open here.
+    if(recorder.open) await shareFailure(recorder,await recorder.conclude('failed',{error}),channel);
+    throw error;
+  } finally {await recorder.close();}
+}
+
+async function siteRun(values,channel,recorder,use) {
   const started=performance.now();
   const {config:path,check,describe,execute,reference,out}=values;
   if(!path||!values.tokens||[check,describe,execute].filter(Boolean).length!==1)
@@ -304,11 +347,13 @@ export async function runSite(values,channel) {
   if((values['warm-up']||(values['no-warm-up']&&outputCap<=stageCap))&&(!execute||!windows))
     throw Error('Only Windows execution accepts --warm-up');
   const rows=channel?.rows??gpuRows(values.rows,stageContext(tokens,capacity));
-  const draftMode=gpuDraftMode(channel?.draftMode??values.draftMode??values.draft);
+  const {draftMode,policy}=gpuDraftSelection(channel?.draftMode??values.draftMode??values.draft,{policy:values.policy});
   const returnHead=channel?.returnMode==='head';
   if(returnHead&&(!channel.cache||pipeline<=1)) throw Error('Head return requires verified cache and pipelining');
-  const limits={rows,depth:pipeline,draftMode,returnHead};
+  const limits={rows,depth:pipeline,draftMode,policy,returnHead};
   const warmup=warmupEnabled(values);
+  recorder?.set({profile:config.profile??'iq2',promptTokens:tokens,capacity,rows,pipeline,draftMode,returnMode:returnHead?'head':'full',
+    warmup:windows?warmup:undefined,warmPrefix:channel.warmPrefix,resident:Boolean(channel.resident)});
   if(((!execute||!windows)&&(out||reference))||(execute&&windows&&!out))
     throw Error('Only Windows execution requires --out and accepts --reference');
   if(describe) {
@@ -318,10 +363,16 @@ export async function runSite(values,channel) {
   if(out&&await lstat(out).catch(e=>{if(e.code!=='ENOENT') throw e;})) throw Error('Choose a new report filename');
   const fixture=await stageFixture(tokens,outputCap,values.extendedHandover);
   const ref=reference?referenceFor(await json(reference),fixture,config.profile):null;
-  const {plan,site,gpu,manifest,workers}=await preflight(config,tokens,check,channel?.cache,capacity,limits);
+  const {plan,site,gpu,manifest,workers}=await use.check(config,tokens,check,channel?.cache,capacity,limits);
   const warmPrefix=channel?.warmPrefix??(warmup&&outputCap>stageCap&&tokens>2048?
     Math.min(tokens,site.context-gpuWarmReserve(plan.maxDraft)):0);
   if(warmPrefix) for(const owner of site.owners) owner.warmPrefix=warmPrefix;
+  if(recorder) {
+    recorder.set({context:site.context,maxDraft:plan.maxDraft,layerCounts:plan.layerCounts??config.layerCounts});
+    recorder.software={modelSha256:plan.modelSha256,headSha256:headByModel(plan.modelSha256).sha256};
+    describeCards(recorder,{gpu,workers,owners:site.owners});
+    recorder.phase='load';
+  }
   if(channel?.workers&&!isDeepStrictEqual(channel.workers,workers)) throw Error('Native GPU workers changed since this site connected');
   if(channel?.cache) site.afterLaunch=()=>channel.cache.recheck();
   console.error(JSON.stringify({site:config.site,gpu,workers,promptTokens:tokens,context:site.context,prefillRows:rows,pipeline,preflight:'passed'}));
@@ -330,46 +381,69 @@ export async function runSite(values,channel) {
   let localGpuAtLaunch;
   site.beforeLaunch=async()=>{
     await channel?.cache?.recheck();
-    localGpuAtLaunch=await probeInventory(config,plan);
+    localGpuAtLaunch=await use.inventory(config,plan);
+    for(const g of localGpuAtLaunch) recorder?.gpu(g.worker,{freeAtLaunchBytes:g.freeBytes});
     console.error(JSON.stringify({site:config.site,gpu:localGpuAtLaunch,preLaunch:'passed'}));
   };
-  let listener,route,hub,decoder;
+  let listener,route,hub,decoder,ending;
+  // Write this site's part at once, then exchange parts if the link allows it.
+  async function share(status,details,ms) {
+    await recorder.conclude(status,details);
+    const reason=await route.report(recorder,ms);
+    if(reason) await recorder.lacking(reason);
+  }
+  const wrapUp=(status,error)=>ending??=share(status,{error},5000);
+  const halt=()=>{
+    const cut=()=>{
+      channel?.socket.destroy();
+      void listener?.close();
+      void route?.close();
+    };
+    if(!recorder?.open||!(listener||route)) return cut();
+    (listener??route).halt();
+    if(listener) setTimeout(cut,6000).unref();
+    else void wrapUp('stopped',Error('Stopped by the operator')).finally(cut);
+  };
   const interrupt=()=>{
     process.exitCode=130;
-    channel?.socket.destroy();
-    void listener?.close();
-    void route?.close();
+    halt();
   };
+  if(recorder) channel.stop=halt;
   for(const signal of ['SIGINT','SIGTERM']) process.once(signal,interrupt);
   try {
     if(!windows) {
-      listener=await startGpuListener(manifest,site,config.dir,undefined,channel);
+      listener=await startGpuListener(manifest,site,config.dir,use.worker,channel);
       if(!channel) console.error('Linux site listening. Start the Windows site.');
       if(process.exitCode===130) return;
       return await listener.done;
     }
     const {owners}=site;
     const preflightDone=performance.now();
-    route=await connectGpuSite(manifest,site,config.dir,undefined,channel,pipeline);
+    route=await connectGpuSite(manifest,site,config.dir,use.worker,channel,pipeline);
+    if(recorder) recorder.phase='warm-up';
     if(process.exitCode===130) return;
     hub=await startCluster(owners,null,null,null,null,route);
     const connected=performance.now();
     const inputs={check:fixture.inputs.check};
-    decoder=await openDecoder(join(config.dir,manifest.spine),2,hub,config.head,inputs,site.context,
-      {demand:true,longCheck:true,prefixCheck:tokens,strictDevice:config.windowsDevice,pipeline,returnHead,warmup,warmPrefix,rows,maxDraft:plan.maxDraft,headLimit:gpuModel(plan.profile).head.bytes});
+    decoder=await use.decoder(join(config.dir,manifest.spine),2,hub,config.head,inputs,site.context,
+      {demand:true,longCheck:true,prefixCheck:tokens,strictDevice:config.windowsDevice,pipeline,returnHead,warmup,warmPrefix,rows,maxDraft:plan.maxDraft,headLimit:gpuModel(plan.profile).head.bytes,
+        ...(recorder&&{observe:line=>{if(/^MOENET_GPU_(SHADERS|GRAPH) /.test(line)) recorder.line(0,line);}})});
+    recorder?.process(decoder.pid);
     const ready=performance.now();
     if(decoder.warmupBatches!==undefined&&decoder.warmupBatches!==hub.startupCalls)
       throw Error('Incomplete native GPU warm-up');
-    let number=0,review=channel?.review,task={out,fixture,ref,policy:values.policy,replay:values.replay,requestedAt:channel?.requestedAt??started};
+    let number=0,review=channel?.review,task={out,fixture,ref,policy,replay:values.replay,requestedAt:channel?.requestedAt??started};
     while(task) {
       const reused=number>0;
       const stage=task.fixture;
-      const effective=gpuPlan(tokens,config.linuxDevices.length,config.profile,config.layerCounts,stage.cap,rows,draftMode,returnHead,localNatives(config),siteLayers(config));
+      const effective=gpuPlan(tokens,config.linuxDevices.length,config.profile,config.layerCounts,stage.cap,rows,draftMode,returnHead,localNatives(config),task.policy,siteLayers(config));
       if(effective.context!==plan.context||stage.cap>capacity) throw Error('Incompatible resident context');
       inputs.check=stage.inputs.check;
       const k=decoderChoice(draftMode,task.policy);
       const tape=k==='prefix-replay'?await json(task.replay):undefined;
       if(k==='prefix-replay') checkReplay(tape,stage,effective,headByModel(effective.modelSha256).sha256);
+      recorder?.set({outputCap:stage.cap,policy:task.policy,request:(channel.completed??0)+number+1,reused});
+      if(recorder) recorder.software.decoderSha256=decoder.sha256;
       const row=await decoder.run('check',stage.cap,k,profiles.loopback,tape);
       const timings={placementMs:reused?0:channel?.placementMs??null,preflightMs:reused?0:preflightDone-started,
         routeStartupMs:reused?0:connected-preflightDone,decoderReadyMs:reused?0:ready-connected,
@@ -384,11 +458,15 @@ export async function runSite(values,channel) {
         quality:!tape&&stage.cap>stageCap?scoreHandover(stage,row):null};
       await writeFile(task.out,JSON.stringify(report)+'\n',{flag:'wx'});
       console.log({timings,workers:report.workers,residency:report.residency,rates:report.rates,placement:report.placement?.layerCounts,
-        prefillRows:report.prefillRows,pipeline:report.pipeline,draftMode,decodeSweeps:report.decodeSweeps,
+        prefillRows:report.prefillRows,pipeline:report.pipeline,draftMode:report.draftMode,decodeSweeps:report.decodeSweeps,
         draftHistogram:report.draftHistogram,warmup:report.warmup,promptTokens:tokens,generated:report.tokens?.length??0,policy:task.policy,
         stop:row.stop,checkpoints:report.prefixes.length,localParity:report.localParity,
         comparison:report.comparison,recovery:report.quality?.recovery,coverage:report.quality?.coverage?.mentioned});
       if(!channel&&(report.localParity===false||report.comparison?.tokensMatch===false)) process.exitCode=2;
+      if(recorder) await share('ok',{rounds:reportRounds(row.steps),result:{promptTokens:row.promptTokens,outputTokens:row.tokens.length,stop:row.stop,
+        firstTokenMs:row.firstTokenMs,wallMs:row.wallMs,hashMs:row.hashMs,requestMs:timings.requestMs,preflightMs:timings.preflightMs,routeStartupMs:timings.routeStartupMs,
+        decoderReadyMs:timings.decoderReadyMs,warmupMs:timings.warmupMs,checkpoints:report.prefixes.length,
+        localParity:report.localParity,tokensMatch:report.comparison?.tokensMatch??report.comparison?.equal,upBytes:row.network?.upBytes,downBytes:row.network?.downBytes}});
       // Keep the validated route, model weights, compiled kernels and contexts.
       // Each decoder command clears its own KV, MTP and recurrent state. The
       // first frame at position zero clears the remote workers' state too.
@@ -404,7 +482,12 @@ export async function runSite(values,channel) {
       const nextRef=next.reference?referenceFor(await json(next.reference),nextStage,config.profile):null;
       task={out:next.out,fixture:nextStage,policy:next.policy,replay:next.replay,ref:nextRef,requestedAt:next.requestedAt};
     }
+  } catch(error) {
+    // The other site can still answer if only this one failed.
+    if(recorder&&route&&(recorder.open||ending)) await wrapUp('failed',error);
+    throw error;
   } finally {
+    if(channel) delete channel.stop;
     for(const signal of ['SIGINT','SIGTERM']) process.removeListener(signal,interrupt);
     await decoder?.close();
     await hub?.close();

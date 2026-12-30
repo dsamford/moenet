@@ -8,6 +8,7 @@ import {legacyPipeline,pipelineDepth} from '../runtime/wan/lanes.mjs';
 import {helloBytes} from '../runtime/wan/chain-protocol.mjs';
 import {evenCounts,layerFile,layerLayout,maxCards} from '../runtime/wan/layer-files.mjs';
 import {mtp} from '../runtime/wan/decoder.mjs';
+import {decoderChoice} from '../runtime/wan/gpu-experiment.mjs';
 import {coordinatorDevices,isNative,siteChoice} from '../runtime/wan/gpu-native.mjs';
 import {maxContext,routed,segmentRowBytes,headRowBytes} from '../runtime/wan/network.mjs';
 import {stageCap,stageContext} from './native-long.mjs';
@@ -124,11 +125,27 @@ export function gpuDraftMode(value,supported=true) {
   return value;
 }
 
-export function gpuPlan(tokens=full,linuxCount=1,profile='iq2',counts,outputCap=stageCap,rows,draftMode='adaptive',returnHead=false,native=[],layers) {
+// 'adaptive' on the wire reserves seven rollback slots. The coordinator can
+// switch policies within that window without reloading resident workers.
+export const defaultGpuPolicy='fixed-4';
+export function gpuDraftSelection(requested,{policy,resident,supported=true}={}) {
+  if(requested===defaultGpuPolicy) {
+    if(policy!==undefined) throw Error('Choose one draft policy');
+    policy=requested;
+    requested='adaptive';
+  }
+  const draftMode=gpuDraftMode(requested===undefined?resident:requested,supported);
+  if(requested===undefined&&policy===undefined&&draftMode==='adaptive') policy=defaultGpuPolicy;
+  const k=decoderChoice(draftMode,policy);
+  return {draftMode,policy,proposalLimit:typeof k==='number'?k:maxGpuDraft};
+}
+
+export function gpuPlan(tokens=full,linuxCount=1,profile='iq2',counts,outputCap=stageCap,rows,requested,returnHead=false,native=[],policy,layers) {
   if(typeof returnHead!=='boolean'||(returnHead&&!nativeExperts(profile))) throw Error('Head return requires MXFP4');
   const model=gpuModel(profile);
   const context=stageContext(tokens,outputCap),prefillRows=plannedRows(rows,context);
-  const maxDraft=gpuDraftMode(draftMode)==='adaptive'?maxGpuDraft:mtp.width;
+  const {draftMode,policy:draftPolicy,proposalLimit}=gpuDraftSelection(requested,{policy});
+  const maxDraft=draftMode==='adaptive'?maxGpuDraft:mtp.width;
   // One file per layer: any split over any number of cards in each box.
   const local=layers?.localCards??1;
   if(layers) checkCards(local,linuxCount);
@@ -137,22 +154,21 @@ export function gpuPlan(tokens=full,linuxCount=1,profile='iq2',counts,outputCap=
   if(layout.length!==local+linuxCount) throw Error('Expected one layer count per GPU');
   const gpus=layout.map((part,i)=>gpuBudget(i,part,context,model,weights,prefillRows,maxDraft,returnHead,native[i]===true,Boolean(layers)));
   const prefillBatches=Math.ceil(tokens/prefillRows);
-  // Optimistic and pessimistic bounds at the maximum verification width.
-  // Adaptive runs can shorten drafts and request fewer rows.
+  // Budget VRAM for the rollback window, but WAN traffic for the selected policy.
   const remaining=outputCap-1;
-  const tile=Math.min(maxDraft+1,remaining);
+  const tile=Math.min(proposalLimit+1,remaining);
   const worstRows=tile*(remaining-tile)+tile*(tile+1)/2;
   return {
     kind:'moenet-gpu-plan-v2',profile,modelSha256:model.sha256,strictGpu:true,layout:layers?'layer-files':'direct-v4',codec:'raw',
     promptTokens:tokens,outputCap,context,reservedPositions:tokens+outputCap,
-    prefillRows,prefillBatches,draftMode,maxDraft,checkpointRows,checkpoints:Math.ceil(tokens/checkpointRows),
+    prefillRows,prefillBatches,draftMode,maxDraft,...(draftPolicy&&{draftPolicy}),proposalLimit,checkpointRows,checkpoints:Math.ceil(tokens/checkpointRows),
     routedLayers:routed.length,layerCounts:gpus.map(g=>g.routedBlocks.length),
     sites:{windows:siteBudget(true,gpus.slice(0,local),model.head,Boolean(layers)),linux:siteBudget(false,gpus.slice(local),undefined,Boolean(layers))},
     wan:{
       crossingsPerSweep:2,links:['Windows -> Linux','Linux -> Windows'],
       helloBytes:2*helloBytes,
       prefill:wanTraffic(tokens,prefillBatches,returnHead),
-      decodeAllAccepted:wanTraffic(remaining,Math.ceil(remaining/(maxDraft+1)),returnHead),
+      decodeAllAccepted:wanTraffic(remaining,Math.ceil(remaining/(proposalLimit+1)),returnHead),
       decodeAllRejected:wanTraffic(worstRows,remaining,returnHead)
     },
     caveats:[
@@ -296,7 +312,7 @@ export function chooseGpuLayout({tokens=full,profile='iq2',devices,outputCap=sta
   let candidates;
   if(layers) {
     const model=gpuModel(profile),context=stageContext(tokens,outputCap),prefillRows=plannedRows(rows,context);
-    const maxDraft=gpuDraftMode(draftMode)==='adaptive'?maxGpuDraft:mtp.width,weights=layerWeights(model,true);
+    const maxDraft=gpuDraftSelection(draftMode).draftMode==='adaptive'?maxGpuDraft:mtp.width,weights=layerWeights(model,true);
     const unit=gpuStageCosts(cards,Array(cards.length).fill(1),true,local);
     const {counts,closest}=chooseLayers(cards,local,i=>unit[i],(i,start,count)=>{
       const segments=Array.from({length:count},(_,k)=>start+k);
@@ -305,7 +321,7 @@ export function chooseGpuLayout({tokens=full,profile='iq2',devices,outputCap=sta
     candidates=[counts??closest];
   } else candidates=candidateSplits(linuxCount,first,last);
   for(const layerCounts of candidates) {
-    const {sites}=gpuPlan(tokens,linuxCount,profile,layerCounts,outputCap,rows,draftMode,returnHead,natives,layers);
+    const {sites}=gpuPlan(tokens,linuxCount,profile,layerCounts,outputCap,rows,draftMode,returnHead,natives,undefined,layers);
     const budgets=[...sites.windows.gpus,...sites.linux.gpus];
     const placement=cards.map((card,i)=>{
       const {estimatedVramBytes}=budgets[i];
@@ -407,7 +423,7 @@ export function gpuRows(value='auto',context,most=maxRows) {
 export function siteConfig(config,tokens=full,outputCap=stageCap,{rows,depth=legacyPipeline,draftMode='adaptive',returnHead=false}={}) {
   const context=stageContext(tokens,outputCap);
   const prefillRows=plannedRows(rows,context);
-  const adaptive=gpuDraftMode(draftMode)==='adaptive';
+  const adaptive=gpuDraftSelection(draftMode).draftMode==='adaptive';
   pipelineDepth(depth);
   if(!config||!['windows','linux'].includes(config.site)) throw Error('Expected a windows or linux site');
   const {site,tls,windowsDevice,linuxDevices,network}=config;
@@ -423,7 +439,7 @@ export function siteConfig(config,tokens=full,outputCap=stageCap,{rows,depth=leg
   if(config.layerFiles!==undefined&&typeof config.layerFiles!=='boolean') throw Error('Expected layerFiles to be true or false');
   if(config.windowsWorkers!==undefined&&(!config.layerFiles||!Array.isArray(config.windowsWorkers))) throw Error('Several coordinator GPUs require one file per layer (layerFiles)');
   const layers=siteLayers(config);
-  const layout=layers?gpuPlan(tokens,linuxDevices.length,config.profile,config.layerCounts,outputCap,prefillRows,draftMode,returnHead,[],layers):undefined;
+  const layout=layers?gpuPlan(tokens,linuxDevices.length,config.profile,config.layerCounts,outputCap,prefillRows,draftMode,returnHead,[],undefined,layers):undefined;
   const parts=layers?layerLayout(layout.layerCounts):gpuLayout(linuxDevices.length,config.profile,config.layerCounts);
   const coordinator=coordinatorDevices(config);
   const devices=[...coordinator,...linuxDevices];

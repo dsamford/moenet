@@ -72,7 +72,7 @@ test('the 28 files cover blocks 3 to 37 once, and each cut is a file boundary',(
 test('every split over 1 to 4 cards per box is accepted by layout, planner, protocol and worker launch',()=>{
   let seen=0;
   for(const cards of [2,3,4,5]) {
-    const whole=gpuPlan(16384,1,'mxfp4-q8',[14,14],16,8,'fixed',false,[],{localCards:1}).sites;
+    const whole=gpuPlan(16384,1,'mxfp4-q8',[14,14],16,8,'fixed',false,[],undefined,{localCards:1}).sites;
     const total=key=>whole.windows[key]+whole.linux[key];
     for(const [n,counts] of [...splits(cards)].entries()) {
       // Every box boundary for few cards, a rotating one for the 17,550 five-card splits.
@@ -80,7 +80,7 @@ test('every split over 1 to 4 cards per box is accepted by layout, planner, prot
       for(const local of cards<5?cuts:[cuts[n%cuts.length]]) {
         const remote=cards-local,layout=layerLayout(counts);
         assert.deepEqual(layout.flatMap(p=>p.blocks),routed);
-        const plan=gpuPlan(16384,remote,'mxfp4-q8',counts,16,8,'fixed',false,[],{localCards:local});
+        const plan=gpuPlan(16384,remote,'mxfp4-q8',counts,16,8,'fixed',false,[],undefined,{localCards:local});
         assert.deepEqual(plan.layerCounts,counts);
         assert.equal(plan.sites.windows.gpus.length,local);
         // Weights apart from one copy of the metadata per card, and all state.
@@ -122,7 +122,7 @@ test('the planner finds the same split as an exhaustive search',()=>{
   let state=7;
   const random=n=>(state=(state*1103515245+12345)%2**31)%n;
   const budget=(counts,local,options)=>{
-    const {windows:w,linux:l}=gpuPlan(16384,counts.length-local,'mxfp4-q8',counts,256,16,'adaptive',false,[],{localCards:local}).sites;
+    const {windows:w,linux:l}=gpuPlan(16384,counts.length-local,'mxfp4-q8',counts,256,16,'adaptive',false,[],undefined,{localCards:local}).sites;
     return [...w.gpus,...l.gpus].map(g=>g.estimatedVramBytes);
   };
   const tables=new Map();
