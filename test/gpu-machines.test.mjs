@@ -746,6 +746,12 @@ test('Nano and Flash take turns on one server, port and enrollment, without a re
   for(const r of [ours,theirs]) assert.deepEqual([r.fingerprint,r.route.frames,r.link.class,r.link.format],[l.fingerprint,4,'internet','int8']);
   assert.ok(ours.route.received<4*flashCodec.wireSize(8,true,'float32')+4*flashCodec.wireSize(8,false,'float32'));
   assert.equal(l.calls.filter(c=>/^lab opens/.test(c)).length,10);
+  assert.equal(l.calls.filter(c=>/closes/.test(c)).length,10);
+  assert.equal(l.server.status().flashResident.worker,l.id);
+  assert.equal(ours.residency.id,l.server.status().flashResident.id);
+  await assert.rejects(l.run(3,{id:l.id}),/Release the resident Flash coordinator/);
+  await control(l.state,{command:'release',id:l.id});
+  assert.equal(l.server.status().flashResident,undefined);
   assert.equal(l.calls.filter(c=>/closes/.test(c)).length,11);
   ({job}=await nano(2));
   assert.deepEqual((await l.result(2)).tokens,(await l.result(1)).tokens);
@@ -1310,7 +1316,6 @@ test('after a Flash request both sites save and print the same report, without t
     await l.ready();
     const done=await l.runFlash();
     await l.logged(/Finished Flash session/);
-    await l.ready('running').catch(()=>{});
     const [ours,theirs]=[(await flashReports(l,coordinatorState(l),n)).at(-1),(await flashReports(l,'one',n)).at(-1)];
     assert.equal(ours.text,theirs.text);
     assert.equal(ours.status,'ok');
@@ -1341,6 +1346,11 @@ test('after a Flash request both sites save and print the same report, without t
     assert.equal(back.sentBytes,link.receivedBytes);
     const moved=ours.sites[1].gpus.filter(g=>g.moved);
     assert.equal(ours.sites[1].options.request,n===1?null:2);
+    // The coordinator keeps its stage too, and still describes it.
+    const {resident,request,reused}=ours.sites[0].options;
+    assert.deepEqual([resident,request,reused],[true,n,n===2]);
+    assert.equal(ours.sites[0].gpus[0].totalBytes>0,true);
+    assert.equal(l.calls.filter(c=>/^coordinator opens/.test(c)).length,1);
     assert.ok(moved.every(g=>g.moved.to!==g.index));
     const printed=l.said.join('\n');
     assert.ok(printed.includes(render(ours)),printed);

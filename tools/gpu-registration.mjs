@@ -43,6 +43,7 @@ import {heartbeat} from '../runtime/wan/heartbeat.mjs';
 import {lockWorker} from '../runtime/wan/worker-lock.mjs';
 import {flashAlpn,flashDesk,flashWaitMs,enrolledLink} from '../runtime/wan/flash-enrolled.mjs';
 import {flashRoute,flashShort,runFlashSite} from '../runtime/wan/flash-runtime.mjs';
+import {flashResident} from '../runtime/wan/flash-resident.mjs';
 import {enrolledFlashConfig,savedFlashLimits} from '../runtime/wan/flash-budget.mjs';
 
 const enroll='moenet-enroll/1',work='moenet-worker/1',cachedWork='moenet-cache/1',observed='moenet-observe/1';
@@ -450,6 +451,7 @@ export async function startServer(opts,{modelRoot=join(home,'models','phase0'),s
   // The worker code of a session with one other machine, or a longer chain.
   let running,stopped=false,chain,flashTask,flashRun;
   const flashResults=new Map();
+  const pool=flashResident({log});
   for(const file of await readdir(store)) {
     if(!/^[0-9a-f]{16}\.json$/.test(file)) continue;
     const m=await json(join(store,file));
@@ -470,6 +472,7 @@ export async function startServer(opts,{modelRoot=join(home,'models','phase0'),s
         ...(live.get(id)?.chain&&{moreMachines:true,speed:live.get(id).speed}),...(live.get(id)?.peerLinks&&{peerLinks:true})})),
       ...(flash.status().length&&{flash:flash.status()}),
       ...(flashRun&&{flashRun:{...flashRun}}),
+      ...(pool.status()&&{flashResident:pool.status()}),
       ...(chain&&{chain:{machines:chain.ids,layerCounts:chain.plan.layerCounts,unused:chain.plan.unused}})};
   }
 
@@ -695,7 +698,8 @@ export async function startServer(opts,{modelRoot=join(home,'models','phase0'),s
 
   // Flash uses this port and the enrollment of the workers. Its cards must be free,
   // so a loaded Nano session has to be released first, and Nano waits for Flash.
-  const flash=flashDesk({put,get,beat,beating,run:runFlash,log,
+  const flash=flashDesk({put,get,beat,beating,log,
+    run:(config,snapshot,options,dependencies)=>runFlash(config,snapshot,options,{...dependencies,pool,owner:config.worker}),
     // Asked once without a peer, for whether this site makes reports at all.
     reports:peer=>opts['no-report']?undefined:peer===undefined||flashReporter(state,true,peer,log),
     prove(socket,id) {
@@ -715,6 +719,7 @@ export async function startServer(opts,{modelRoot=join(home,'models','phase0'),s
     if(cwd) for(const key of ['bin','decoderBin','modelDir']) if(local[key]) local[key]=resolve(cwd,local[key]);
     const config=enrolledFlashConfig(local,plan,budget.vramLimitBytes,resolved);
     const entry=flash.pick(session,config);
+    config.worker=entry.id;
     if(running) throw Error('Release the loaded session before a Flash session');
     running='flash';
     const run={id:fresh(),worker:entry.id,fingerprint:session.fingerprint,status:'running'};
@@ -757,6 +762,7 @@ export async function startServer(opts,{modelRoot=join(home,'models','phase0'),s
     }
     if(command==='run') {
       if(running==='flash') throw Error('A Flash session uses the cards');
+      if(pool.occupied) throw Error('Release the resident Flash coordinator before starting Nano');
       const waits=[id,...[message.with??[]].flat()].find(w=>flash.has(w));
       if(waits) throw Error('Worker '+waits+' waits with a Flash route. End that first');
     }
@@ -791,14 +797,20 @@ export async function startServer(opts,{modelRoot=join(home,'models','phase0'),s
       members.delete(id);
       live.get(id)?.socket.destroy();
       await Promise.all([flash.drop(id,'revoked'),save(file,{request:m.request,revoked:true})]);
+      if(pool.status()?.worker===id) {
+        await flashTask;
+        await pool.release(id);
+      }
       return 'Revoked '+id;
     }
     if(command==='release') {
+      if(pool.status()?.worker===id&&running==='flash') throw Error('Flash session is running');
       if(flash.has(id)) {
         if(flash.status().some(w=>w.id===id&&w.status==='running')) throw Error('Flash session is running');
-        await flash.drop(id,'released');
+        await Promise.all([flash.drop(id,'released'),pool.release(id)]);
         return 'Releasing Flash worker '+id;
       }
+      if(await pool.release(id)) return 'Releasing Flash coordinator for '+id;
       const current=live.get(id);
       if(!current?.resident||current.status!=='resident') throw Error('Release requires an idle resident worker');
       current.status='releasing';
@@ -1237,6 +1249,7 @@ export async function startServer(opts,{modelRoot=join(home,'models','phase0'),s
     for(const s of clients) s.destroy();
     // Keep the control endpoint reserved until the decoder and stages exit.
     await flashTask;
+    await pool.release();
     for(const s of [...servers,admin]) if(s.listening) s.close();
     if((await json(ctl).catch(()=>null))?.token===token) await unlink(ctl);
   }

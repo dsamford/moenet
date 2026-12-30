@@ -35,6 +35,7 @@ export function describeFlash(recorder,{config,plan,session,manifest,local,worke
 export function describeDecoder(recorder,decoder,{coordinator}) {
   recorder.process(decoder.pid);
   recorder.software.decoderSha256=decoder.sha256;
+  recorder.set({warmup:decoder.warmup,warmPrefix:decoder.warmupPrefix});
   recorder.gpu(0,{decoderBytes:coordinator});
 }
 
@@ -81,14 +82,14 @@ async function collect(path,recorder,cut) {
 }
 
 // The coordinator after a complete request. A report never fails the request.
-export async function shareReport(path,recorder,{report,route,times}) {
+export async function shareReport(path,recorder,{report,times,coordinator}) {
   try {
     await path.request.measured();
     recorder.set({promptTokens:report.promptTokens});
     await recorder.conclude('ok',{rounds:reportRounds(report.steps),result:{promptTokens:report.promptTokens,outputTokens:report.generatedTokens,
       stop:report.stop,firstTokenMs:report.firstTokenMs,wallMs:report.wallMs,hashMs:report.hashMs,
       ...Object.fromEntries(Object.entries(times).map(([k,v])=>[k,round(v)])),
-      checkpoints:report.prefixes?.length,upBytes:path.request.links.traffic.sentBytes,downBytes:path.request.links.traffic.receivedBytes}});
+      warmupMs:coordinator?.warmupMs,checkpoints:report.prefixes?.length,upBytes:path.request.links.traffic.sentBytes,downBytes:path.request.links.traffic.receivedBytes}});
     if(!path.shared) return;
     path.freeze();
     const {rttMs}=await limit(measureLink(()=>ping(path),{small:3}),reportMs);

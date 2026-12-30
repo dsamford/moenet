@@ -12,6 +12,9 @@ const source='abc12345'.repeat(5),windows=process.platform==='win32';
 const supported=process.arch==='x64'&&(windows||process.platform==='linux');
 const options={skip:!supported&&'The Flash trial targets Windows and Linux x64'};
 const sha=data=>createHash('sha256').update(data).digest('hex');
+const decoder='MOENET_FLASH_RESIDENT flashLocalWarmupVersion';
+const llama='moenet_flash_width moenet_flash_end_request';
+const nativeQ8='moenet_flash_draft_width moenet_draft_open moenet_draft_counts moenet_draft_take moenet_draft_close';
 
 async function fixture(t) {
   const root=await mkdtemp(join(tmpdir(),'moenet-flash-bundle-'));
@@ -34,6 +37,7 @@ async function fixture(t) {
   else files.push('notices/LICENSE-hip','bin/node','bin/moenet-segment-native','bin/moenet-native-check',
     'bin/moenet-vulkan-info','bin/libmoenet_cpu.so','bin/libmoenet_cuda.so','bin/libmoenet_sycl.so','bin/libmoenet_hip.so');
   const contents={
+    'bin/moenet-decode.exe':decoder,'bin/llama.dll':llama,
     'package.json':'{"type":"module"}',
     'tools/verify-flash.mjs':await readFile(new URL('../tools/verify-flash.mjs',import.meta.url)),
     'tools/flash-plan.mjs':"import '../runtime/wan/plan.mjs';",
@@ -55,6 +59,36 @@ test('Flash verifier checks the extracted package and ignores private site files
   const args=['tools/verify-flash.mjs','--source',source];
   const {stdout}=await promisify(execFile)(process.execPath,args,{cwd:root});
   assert.deepEqual(JSON.parse(stdout),{source,platform:process.platform,arch:'x64',files:Object.keys(bundle.sha256).length});
+});
+
+test('Flash CUDA coordinator is optional, Windows-only, complete and isolated from the default decoder',options,async t=>{
+  const {bundle,save,verify,write}=await fixture(t);
+  const add=async(name,data)=>{
+    bundle.sha256[name]=sha(data);
+    await write(name,data);
+    await save();
+  };
+  const path='bin/cuda/';
+  const files={'moenet-decode.exe':decoder,'llama.dll':llama,'ggml.dll':'core','ggml-base.dll':'base',
+    'ggml-cpu.dll':'cpu','ggml-cuda.dll':nativeQ8};
+  const {files:count}=await verify();
+  await add(path+'moenet-decode.exe',decoder);
+  if(!windows) return assert.rejects(verify(),/Unexpected manifest entry/);
+  await assert.rejects(verify(),/invalid SHA-256 for bin\/cuda/);
+  for(const [name,data] of Object.entries(files)) await add(path+name,data);
+  assert.equal((await verify()).files,count+6);
+  for(const dir of ['bin/',path]) for(const omitted of decoder.split(' ')) {
+    await add(dir+'moenet-decode.exe',decoder.replace(omitted,''));
+    await assert.rejects(verify(),/Wrong Flash build/);
+    await add(dir+'moenet-decode.exe',decoder);
+  }
+  for(const omitted of ['moenet_flash_draft_width','moenet_draft_take']) {
+    await add(path+'ggml-cuda.dll',nativeQ8.replace(omitted,''));
+    await assert.rejects(verify(),/Wrong Flash build/);
+  }
+  await add(path+'ggml-cuda.dll',nativeQ8);
+  await write(path+'cudart64_13.dll','unexpected');
+  await assert.rejects(verify(),/Unexpected package entry/);
 });
 
 test('Flash verifier requires the pinned host and source before any smoke test',options,async t=>{

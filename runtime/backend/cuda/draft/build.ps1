@@ -1,9 +1,10 @@
-# Build the independent Nano MTP projection checker. Never runs GPU work.
+# Build the independent MTP projection checker. Never runs GPU work.
 # From the checkout root in a disposable x64 PowerShell:
 # pwsh -NoProfile -File runtime/backend/cuda/draft/build.ps1 -CudaRoot .cache/cuda-13.2.0
 param(
     [string]$CudaRoot = $env:CUDA_PATH,
-    [ValidateSet('80','86','89','90','100','120','120a')][string]$Arch = '120a'
+    [ValidateSet('80','86','89','90','100','120','120a')][string]$Arch = '120a',
+    [switch]$Flash
 )
 $ErrorActionPreference = 'Stop'
 if (-not $CudaRoot) { throw 'Specify -CudaRoot pointing at the CUDA 13 toolkit.' }
@@ -29,12 +30,13 @@ Push-Location $out.FullName
 try {
     $opts = @('-std=c++17','-O3','--prec-div=true','--prec-sqrt=true','--ftz=false',
               '-cudart','static',"-arch=sm_$Arch",'-Xcompiler','/EHsc,/O2,/MT,/arch:AVX2','-use-local-env')
+    if ($Flash) { $opts += '-DMOENET_FLASH=1' }
     & $nvcc @opts "$PSScriptRoot\check.cu" -o check.exe
     if ($LASTEXITCODE) { throw "Draft projection compile failed ($LASTEXITCODE)." }
     $images = & "$bin\cuobjdump.exe" -lelf check.exe
     if ($LASTEXITCODE -or "$images" -notmatch "sm_$Arch\.cubin") { throw "Missing sm_$Arch image." }
     $images | ForEach-Object { Write-Host $_ }
-    Get-FileHash -Algorithm SHA256 -Path check.exe,"$PSScriptRoot\check.cu","$PSScriptRoot\head.cuh","$PSScriptRoot\input.cuh" |
+    Get-FileHash -Algorithm SHA256 -Path check.exe,"$PSScriptRoot\check.cu","$PSScriptRoot\head.cuh","$PSScriptRoot\input.cuh","$root\runtime\wan\segment-context.hpp" |
         ForEach-Object { Write-Host "$($_.Hash)  $(Split-Path -Leaf $_.Path)" }
     Write-Host "Built $($out.FullName)\check.exe"
     Write-Host 'Usage after checking GPU availability: check.exe MTP_GGUF [device]'
