@@ -47,6 +47,10 @@ function route(report,label) {
   return r.coverage.map(({site,device,blocks})=>({site,device,blocks}));
 }
 
+// Tokens and prefix choices are only comparable between runs of the same
+// weights and kernels. Older reports do not name their workers.
+const arithmetic=r=>({model:r.modelSha256,head:r.headSha256,workers:r.workers??null});
+
 // Independent check of the saved prefix, first mismatch, target bonus and
 // rollback records. Never use the final answer as a lookup dictionary.
 function proposals(r) {
@@ -161,6 +165,8 @@ export async function compareGpuReturns(entries) {
   for(const [i,entry] of entries.entries()) {
     const run=await measurement(entry,i);
     check(!i||same(run.placement,runs[0].placement),'GPU placement changed between trials');
+    check(!i||same(arithmetic(entry.report),arithmetic(entries[0].report)),
+      'Profile, backend, kernel path or expert format changed between trials');
     check((lastBySession.get(run.session)??0)<run.sequence[0],'Duplicate or out-of-order trial');
     lastBySession.set(run.session,run.sequence[1]);
     runs.push(run);

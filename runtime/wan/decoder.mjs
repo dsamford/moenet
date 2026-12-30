@@ -181,7 +181,7 @@ export function checkPrefill(ready,pipeline,warmup,rows) {
   if((ready.warmup??false)!==warmup) throw Error('Native decoder did not confirm the requested warm-up setting');
 }
 
-export async function openDecoder(file,threads,cluster,head,inputs=prompts,context=4096,{demand=false,longCheck=false,prefixCheck,strictDevice,pipeline=1,returnHead=false,warmup=false,warmPrefix=0,rows=defaultRows,maxDraft=mtp.width,headLimit=mtp.bytes}={}) {
+export async function openDecoder(file,threads,cluster,head,inputs=prompts,context=4096,{demand=false,longCheck=false,prefixCheck,strictDevice,pipeline=1,returnHead=false,warmup=false,warmPrefix=0,rows=defaultRows,maxDraft=mtp.width,headLimit=mtp.bytes,observe}={}) {
   contextSize(context);
   const strict=strictDevice!==undefined;
   if(gpuDraftWindow(maxDraft)!==mtp.width&&!strict) throw Error('Deep speculation needs strict GPU workers');
@@ -243,7 +243,10 @@ export async function openDecoder(file,threads,cluster,head,inputs=prompts,conte
   child.stderr.on('data',b=>{diag=(diag+b).slice(-2000);});
   let pendingDeadline,completed=0;
   if(longCheck) createInterface({input:child.stderr,crlfDelay:Infinity}).on('line',line=>{
-    if(strictDevice&&/^MOENET_(GPU_|WARMUP )/.test(line)) console.error('Coordinator',line);
+    if(strictDevice&&/^MOENET_(GPU_|WARMUP )/.test(line)) {
+      observe?.(line);
+      console.error('Coordinator',line);
+    }
     const match=/^MOENET_PREFILL (\d+)\/(\d+)$/.exec(line);
     if(!match) return;
     const pos=Number(match[1]),total=Number(match[2]);

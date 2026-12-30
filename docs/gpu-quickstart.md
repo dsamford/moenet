@@ -71,6 +71,8 @@ On Windows, wait for `ready` with `allowInference` set to true, then choose one 
 
 The control command schedules one trial. Use `list` to see its last status, then inspect the saved report for the outcome. By default the session closes at completion. Reconnect before the next trial or use resident mode below. Either site can abort by stopping its process. Only one trial runs on the coordinator at a time.
 
+After the request both hosts also save the same [run report](gpu-telemetry.md) with timings only. Print it on either host with `report`, or start a site with `--no-report` to turn it off.
+
 Inspect the completion and the report's coverage and timing fields. The historical 16,384-token reference covers the original native CPU route. One two-site RTX 5090 and R9700 trial matched all 256 checkpoint choices and 16 generated tokens. Its FP32 logit hashes differed, so the report recorded `localParity: false`. Full-window GPU inference remains unverified. No matching million-token CPU reference ships with this release. See the [memory estimates and stage gates](https://github.com/dsamford/moenet/blob/v0.1.0-alpha.11/docs/gpu-sites.md#target-and-acceptance) before attempting a larger stage.
 
 ## GPU memory and prompt settings
