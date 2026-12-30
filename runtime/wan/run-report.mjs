@@ -85,7 +85,7 @@ const partFields=object({
   options:object({profile:word,context:int(),promptTokens:int(),outputCap:int(),capacity:int(),rows:int(64),pipeline:int(64),
     draftMode:word,policy:word,maxDraft:int(64),returnMode:oneOf('full','head'),warmup:flag,warmPrefix:int(),resident:flag,
     request:int(),reused:flag,layerCounts:list(int(64),64)}),
-  result:object({promptTokens:int(),outputTokens:int(),stop:word,firstTokenMs:num(0),wallMs:num(0),requestMs:num(0),
+  result:object({promptTokens:int(),outputTokens:int(),stop:word,firstTokenMs:num(0),wallMs:num(0),hashMs:num(0),requestMs:num(0),
     preflightMs:num(0),routeStartupMs:num(0),decoderReadyMs:num(0),warmupMs:num(0),
     checkpoints:int(),localParity:flag,tokensMatch:flag,
     // The first tokens compared with a reference stay on this site's own report.

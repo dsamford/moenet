@@ -98,7 +98,7 @@ async function lab(t,{server:serverOptions={},worker:workerOptions={},fault={},r
           pos+=accepted+1;left-=accepted+1;
         }
         const generated=Array(cap).fill(secret),wallMs=firstTokenMs+steps.reduce((s,x)=>s+x.ms,0);
-        const row={promptTokens:tokens,tokens:generated,logitHashes:generated.map(()=>hash),stop:'cap',k:'wan',steps,firstTokenMs,wallMs,hostMs:wallMs,
+        const row={promptTokens:tokens,tokens:generated,logitHashes:generated.map(()=>hash),stop:'cap',k:'wan',steps,firstTokenMs,wallMs,hashMs:20,hostMs:wallMs,
           generatedTokens:cap,drafted:0,accepted:0,trimmed:0,draftMs:1,syncMs:1,checkpointBytes:0,text,eog:[1],
           prefixes:Array.from({length:tokens/64},(_,i)=>[64*(i+1),secret,hash])};
         row.network=hub.end(row);

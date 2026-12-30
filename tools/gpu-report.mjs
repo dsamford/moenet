@@ -269,7 +269,8 @@ export function render(report) {
   out.push('  '+[o.profile,o.rows+' rows','pipeline '+o.pipeline,'draft '+(o.policy??o.draftMode)+' (max '+o.maxDraft+')','return '+(o.returnMode??'full'),
     'layers '+(o.layerCounts?.length?o.layerCounts:sites.flatMap(p=>p.gpus.map(g=>g.layers))).join('/'),'request '+(o.request??'-')].join(', '));
   if(r) out.push('Speed','  Prompt '+r.promptTokens+' tokens, '+f(s.speed.promptTokensPerSecond)+' tok/s (steady '+f(s.speed.promptSteadyTokensPerSecond)+')',
-    '  Output '+r.outputTokens+' tokens, '+f(s.speed.outputTokensPerSecond)+' tok/s'+(r.stop?', stop '+r.stop:''));
+    '  Output '+r.outputTokens+' tokens, '+f(s.speed.outputTokensPerSecond)+' tok/s'+(r.stop?', stop '+r.stop:''),
+    ...(r.hashMs>0&&r.outputTokens?['  Output hashes '+f(r.hashMs/r.outputTokens,2)+' ms per token, on a side thread']:[]));
   const n=s.rounds;
   if(n) {
     out.push('Rounds: '+n.rounds+', '+f(n.tokensPerRound,2)+' tokens each, '+pair(n.ms)+' ms (median / p95)',

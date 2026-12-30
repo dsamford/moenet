@@ -24,6 +24,9 @@ extern "C" __declspec(dllimport) size_t moenet_cache_bytes(const llama_context *
 #include <stdexcept>
 #include <memory>
 #include <deque>
+#include <condition_variable>
+#include <mutex>
+#include <thread>
 
 extern "C" __declspec(dllimport) void moenet_segments(int);
 extern "C" __declspec(dllimport) bool moenet_returns_head();
@@ -56,6 +59,7 @@ tokens propose(const tokens &history,int k) {
 
 #include "mtp.hpp"
 #include "wan-history.hpp"
+#include "digest.hpp"
 
 // Coordinator blocks before the chain, in their own context. Blocks after the
 // chain use the main context. Both advance through the same positions in order,
@@ -123,7 +127,7 @@ struct Engine {
     const llama_vocab *vocab;
     int n_vocab;
     Mtp *head;
-    std::ostringstream hashes;
+    Digests digests;
     Split *split=nullptr;
     bool audit=false;
     double hash_ms=0;
@@ -205,15 +209,8 @@ struct Engine {
         // and the next pass after a rollback. Never hash the untrusted tail.
         if(audit) {
             const auto start=Clock::now();
-            unsigned char digest[32];
-            auto data=reinterpret_cast<PUCHAR>(const_cast<float *>(scores));
-            require(BCryptHash(BCRYPT_SHA256_ALG_HANDLE,nullptr,0,data,ULONG(n_vocab*sizeof(float)),
-                               digest,sizeof(digest))>=0,"target logit hash failed");
-            auto &stream=prefix?*prefix:hashes;
-            if(!prefix && hashes.tellp()>0) hashes<<',';
-            stream<<'"'<<std::hex<<std::setfill('0');
-            for(auto v:digest) stream<<std::setw(2)<<unsigned(v);
-            stream<<'"'<<std::dec;
+            if(prefix) *prefix<<'"'<<score_digest(scores,n_vocab)<<'"';
+            else digests.add(scores,n_vocab);
             hash_ms+=ms(start);
         }
         return pick;
@@ -232,8 +229,8 @@ struct Engine {
         }
         require(probe?(int(oracle.size())==cap && cap==14):oracle.empty(),"invalid recovery fixture");
         audit=head!=nullptr;
-        hashes.str("");
-        hashes.clear();
+        double digest_ms=0;
+        digests.take(digest_ms);
         require(k>=0 && k<=16 && cap>=2 && cap<=4096 && !str.empty() &&
                 str.size()<=moenet_native::max_prompt_bytes && str.find_first_of("\r\n")==std::string::npos,
                 "invalid input");
@@ -455,6 +452,7 @@ struct Engine {
                  <<std::setprecision(12)<<(elapsed_us/1000.0)<<"}";
             ++step;
         }
+        const auto hashes=digests.take(digest_ms);
         const double elapsed=ms(start);
         if(timing) std::fprintf(stderr,"MOENET_GPU_GENERATED %zu WALL_MS %.3f DRAFT_MS %.3f SYNC_MS %.3f\n",
             out.size(),elapsed,head->draft_ms,head->sync_ms);
@@ -468,11 +466,13 @@ struct Engine {
         require(length>=0,"detokenization failed");
         PROCESS_MEMORY_COUNTERS stats{};
         require(GetProcessMemoryInfo(GetCurrentProcess(),&stats,sizeof(stats))!=0,"memory accounting failed");
+        std::ostringstream listed;
+        for(size_t i=0;i<hashes.size();++i) listed<<(i?",":"")<<'"'<<hashes[i]<<'"';
         std::cout<<std::setprecision(10)<<"{";
         if(stage) std::cout<<"\"prefixes\":["<<prefixes.str()<<"],";
         if(net) std::cout<<"\"cost\":{\"fixedUs\":"<<cost.fixed_us<<",\"rowUs\":"<<cost.row_us
                         <<",\"baseUs\":"<<cost.base_us<<",\"extraUs\":"<<cost.extra_us<<"},";
-        if(head) std::cout<<"\"logitHashes\":["<<hashes.str()<<"],\"stop\":\""
+        if(head) std::cout<<"\"logitHashes\":["<<listed.str()<<"],\"hashMs\":"<<digest_ms<<",\"stop\":\""
             <<(llama_vocab_is_eog(vocab,out.back())?"eog":"cap")<<"\","
             <<"\"method\":\""<<(forced?"prefix-replay":use_history?"history":marginal?"marginal":wan?"wan":probe?"probe":responsive?"responsive":online?"online":net?"network":adaptive?"adaptive":learned?"mtp":"greedy")<<"\",\"draftMs\":"<<head->draft_ms
             <<",\"syncMs\":"<<head->sync_ms<<",\"syncRows\":"<<head->sync_rows<<",";
