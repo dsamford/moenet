@@ -51,7 +51,8 @@ npm run gpu:place -- examples/placement-mxfp4.json --no-sharing --set model.cutE
 * **Pipeline:** the busiest card or site line sets the speed. The output says how many batches must be in flight. This helps prompt processing or several sequences, where the next tokens are known. It does not speed up one sequence that generates one token after another.
 * **Shared layer:** one lead card does the work outside the experts. The time is the mean of the slowest card over random batches, including the exchange. Popular experts go to faster cards and rare ones to slower cards. Spare memory takes second copies of the hottest experts. The prediction leaves out the gain from copies.
 * **Expert counts:** older files decide the placement and newer files judge it.
-* **Search:** it tries all orders, pools and cuts, and says so if it had to stop early.
+* **Consecutive layers:** the layers on one card, one `system` and one `site` always form one consecutive range. There is no override. Only the coordinator's own work at the start and end of each batch is exempt.
+* **Search:** within that rule it tries all orders, pools and cuts, and says so if it had to stop early.
 
 The search compares predictions, and a wrong input gives a wrong placement. Measure `layerMs` and `coordinator.fixedMs` separately on each card before relying on a split.
 
