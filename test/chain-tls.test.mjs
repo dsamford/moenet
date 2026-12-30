@@ -113,6 +113,56 @@ test('one operator-configured chain hop over loopback',async t=>{
     await waiting;
   });
 
+  await t.test('strangers before the expected peer are refused without ending a patient listener',async t=>{
+    const refused=[];
+    const patient=async(t,changes={})=>{
+      const listener=await listenChain({...incoming,...changes},{onRefused:e=>refused.push(e.code??e.message)});
+      t.after(listener.close);
+      return listener;
+    };
+    const plain=async port=>{
+      const socket=net.connect({host,port});
+      socket.on('error',()=>{});
+      t.after(()=>socket.destroy());
+      await once(socket,'connect');
+      return socket;
+    };
+    const server=await patient(t,{timeoutMs:200});
+    const accepted=server.accept();
+    // A port scan, bytes that aren't TLS, a silent connection and a wrong name.
+    (await plain(server.port)).destroy();
+    (await plain(server.port)).write('GET / HTTP/1.1\r\n\r\n');
+    const silent=await plain(server.port);
+    await limit(once(silent,'close'),3000);
+    const wrong=await dialChain({...outgoing(server.port),...lab.client}).catch(e=>e);
+    if(!(wrong instanceof Error)) await limit(once(wrong.resume(),'close'),3000);
+    assert.ok(refused.length>=3,refused.join(', '));
+    const open=await plain(server.port),closed=once(open,'close');
+    const tx=await dialChain(outgoing(server.port));
+    t.after(()=>tx.destroy());
+    const rx=await limit(accepted,3000);
+    assert.equal(rx.remotePort,tx.localPort);
+    // The port closes and the other open handshake is dropped.
+    await limit(closed,3000);
+    await assert.rejects(dialChain(outgoing(server.port)),/refused/i);
+    await send(tx,Buffer.from('next'));
+    assert.equal((await limit(reader(rx)(4),3000)).toString(),'next');
+
+    // Closing ends the wait and drops open handshakes.
+    const second=await patient(t);
+    await plain(second.port);
+    const waiting=assert.rejects(second.accept(),/listener closed/);
+    await limit(second.close(),3000);
+    await waiting;
+    // A peer that proved its identity and then left is an error for a late accept.
+    const third=await patient(t);
+    const left=await dialChain(outgoing(third.port));
+    await delay(50);
+    left.destroy();
+    await delay(50);
+    await assert.rejects(limit(third.accept(),3000),/connection closed/);
+  });
+
   await t.test('outbound connection to a stalled handshake times out',async t=>{
     const server=net.createServer(socket=>{socket.on('error',()=>{});socket.resume();});
     server.listen({host,port:0,exclusive:true});

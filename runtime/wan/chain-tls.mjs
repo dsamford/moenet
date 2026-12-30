@@ -30,10 +30,17 @@ export async function dialChain(options) {
   }
 }
 
-export async function listenChain(options) {
+// By default the first connection decides: if it isn't the expected peer, the
+// listener ends. With `onRefused`, a connection that fails before its identity is
+// proven is only reported there, and the port stays open for the expected peer.
+// The caller sets the deadline for accept(). A port scan can't end the wait then.
+const openHandshakes=16,handshakeMs=10000;
+export async function listenChain(options,{onRefused}={}) {
   const ep=chainEndpoint(options,true);
-  const server=createServer({...ep.credentials,requestCert:true,handshakeTimeout:ep.timeoutMs});
-  server.maxConnections=1;
+  const handshakeTimeout=onRefused?Math.min(ep.timeoutMs,handshakeMs):ep.timeoutMs;
+  const server=createServer({...ep.credentials,requestCert:true,handshakeTimeout});
+  server.maxConnections=onRefused?openHandshakes:1;
+  const pending=new Set();
   // Record failures separately. Nothing rejects while an operator is still
   // starting the next host and has yet to call accept().
   const ready=Promise.withResolvers();
@@ -48,6 +55,7 @@ export async function listenChain(options) {
       ready.resolve();
       incoming?.destroy();
       raw?.destroy();
+      for(const s of pending) s.destroy();
     }
     return stop();
   }
@@ -60,8 +68,19 @@ export async function listenChain(options) {
     return incoming;
   }
   server.on('error',fail);
-  server.on('tlsClientError',fail);
+  server.on('tlsClientError',(error,socket)=>{
+    if(!onRefused) return fail(error);
+    socket.destroy();
+    if(!incoming&&!failure) onRefused(error);
+  });
   server.on('connection',socket=>{
+    if(onRefused) {
+      if(incoming||failure) return socket.destroy();
+      pending.add(socket);
+      socket.on('error',()=>{});
+      socket.once('close',()=>pending.delete(socket));
+      return;
+    }
     if(raw || failure) return socket.destroy();
     raw=socket;
     raw.on('error',fail);
@@ -72,6 +91,20 @@ export async function listenChain(options) {
   });
   server.on('secureConnection',socket=>{
     if(incoming || failure) return socket.destroy();
+    if(onRefused) {
+      socket.on('error',()=>{});
+      try {authorize(socket,ep);}
+      catch(error) {
+        socket.destroy();
+        onRefused(error);
+        return;
+      }
+      // The expected peer is here. From now on its connection decides.
+      socket.once('close',()=>fail(Error('Chain connection closed')));
+      for(const s of pending) if(s.remotePort!==socket.remotePort||s.remoteAddress!==socket.remoteAddress) s.destroy();
+      pending.clear();
+      void stop();
+    }
     incoming=socket;
     socket.on('error',fail);
     try {
