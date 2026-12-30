@@ -269,8 +269,8 @@ export function evidence(row,fixture,plan,owners,reference,policy=plan.draftPoli
     ...(policy&&!ahead&&{costByDepth:summarizeWanCosts(steps,[],owners[0].returnHead,linkFormat)}),
     decodeSweeps:steps.length,
     draftHistogram:Array.from({length:(typeof k==='number'?k:plan.maxDraft)+1},(_,d)=>steps.filter(s=>s.draft===d).length),
-    steps:steps.map(({proposals,accepted,committed,trimmed,ms,targetMs,draftMs,commitMs,gaps,elapsedUs,draftUs,source,lookupUs,batch,ahead:sent,discarded},i)=>({
-      position:groupPositions[ahead?batch-1:i+plan.prefillBatches],...(ahead&&{batch,ahead:sent,discarded}),proposals,accepted,committed,trimmed,
+    steps:steps.map(({proposals,accepted,committed,trimmed,ms,targetMs,draftMs,commitMs,gaps,elapsedUs,draftUs,source,lookupUs,batch,ahead:sent,discarded,rows},i)=>({
+      position:groupPositions[ahead?batch-1:i+plan.prefillBatches],...(ahead&&{batch,ahead:sent,discarded,rows}),proposals,accepted,committed,trimmed,
       ...(adaptive&&!ahead&&{gaps,elapsedUs,draftUs}),...(policy==='history'&&{source,lookupUs}),
       ms,targetMs,draftMs,commitMs})),
     localParity:comparison&&comparable?comparison.equal&&comparison.firstPrefixDifference===null:null,comparison};

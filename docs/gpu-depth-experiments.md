@@ -50,6 +50,26 @@ HIP, CUDA and SYCL workers already keep a rollback window that spans batches and
 
 In the report, `sendAhead` gives the pattern and the used and thrown-away batches and rows. Each step has `batch`, its place among all batches of the request, `ahead` (`none`, `used` or `discarded`, the last meaning that batches were thrown away just before it) and `discarded`, their number. Steps overlap, so their parts don't add up to `ms`.
 
+### Update a Linux native worker from source
+
+After the resident session releases the GPUs, stop the old supervisor and its reconnect loop. In an existing Linux source checkout on main with Node 22+, a C++17 compiler and the HIP runtime already configured, run the following commands. The update replaces only the native segment executable in the source cache. It keeps the HIP library, model shards and enrollment.
+
+~~~bash
+git pull --ff-only origin main
+bash runtime/backend/update-linux-worker.sh
+node tools/gpu-cli.mjs inventory
+~~~
+
+For the two-card R9700 trial, confirm both cards have the HIP matrix path and match the Vulkan PCI addresses. Restart the supervisor from the same checkout. The published alpha.12 launcher uses its own bundled executables.
+
+~~~bash
+MOENET_GPU_TIMING=1 MOENET_GPU_REMOTE_TIMING=1 node tools/gpu-cli.mjs --worker \
+  --profile mxfp4 --backend native --experts int8 \
+  --allow-inference --cache-only --resident --tail
+~~~
+
+On Windows check that the enrolled worker reports `limits.ahead` as true and its status is ready. Start a fresh resident session with `--draft ahead` to reserve the rollback window. Then switch to `--draft fixed-4` and back for a comparison on the same placement. Rebuild the Windows coordinator and worker from the matching sources when upgrading from a pre-send-ahead version.
+
 ## Replay a target decision
 
 The replay input records every retained token and the discarded suffix in each sweep. The target recomputes logits from that tape with a clean cache. A later batch always starts from the recorded pending token even if a prediction disagrees. This measures the numerical effect of a given history without treating forced text as generated output. Replays have a distinct report kind, predictions, logits hashes and top-two scores. They omit quality and generation rates.
