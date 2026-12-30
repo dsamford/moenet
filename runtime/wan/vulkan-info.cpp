@@ -36,17 +36,21 @@ int main(int argc, char **) {
     try {
 #ifdef _WIN32
         ggml_backend_load_all();
-        ggml_backend_reg_t only = nullptr;
+        const size_t count = ggml_backend_dev_count();
+        const auto device = [](size_t i) { return ggml_backend_dev_get(i); };
 #else
         // Linked statically here. Asking the registry would also start the CPU
         // backend, which needs AVX2. A native worker's host may not have it.
-        ggml_backend_reg_t only = ggml_backend_vk_reg();
+        // NULL without a working Vulkan driver.
+        const ggml_backend_reg_t vulkan = ggml_backend_vk_reg();
+        const size_t count = vulkan ? ggml_backend_reg_dev_count(vulkan) : 0;
+        const auto device = [&](size_t i) { return ggml_backend_reg_dev_get(vulkan, i); };
 #endif
         std::ostringstream out;
         out << "{\"kind\":\"moenet-vulkan-info-v1\",\"devices\":[";
         bool first = true, discrete = false;
-        for (size_t i = 0; i < (only ? ggml_backend_reg_dev_count(only) : ggml_backend_dev_count()); ++i) {
-            auto *dev = only ? ggml_backend_reg_dev_get(only, i) : ggml_backend_dev_get(i);
+        for (size_t i = 0; i < count; ++i) {
+            auto *dev = device(i);
             auto *reg = ggml_backend_dev_backend_reg(dev);
             if (std::string_view(ggml_backend_reg_name(reg)) != "Vulkan") continue;
             ggml_backend_dev_props p{};
