@@ -1,21 +1,31 @@
-# Moenet v0.1.0-alpha.11
+# Moenet v0.1.0-alpha.12
 
-Alpha.11 adds two independent generation experiments. **Head returns** move dense blocks 38 and 39 and the final read and normalization to the last GPU. The reply shrinks from 36 KiB to 12 KiB per row, keeping FP32 throughout. The request is unchanged. **Verified history** uses agreement between two earlier spans in the current answer to propose a continuation. The target verifies every proposal. The decoder falls back to marginal-cost MTP when the evidence is weak.
+Alpha.12 adds native CUDA workers on Windows and HIP workers on Linux. Each host selects its own backend. Vulkan remains the default. Native int8 uses the existing MXFP4 expert files. The Windows CUDA build includes an optional hardware NVFP4 path for RTX 50 cards. Keep both sites on the same model profile. IQ2 requires Vulkan.
 
-Both features are optional. Existing sessions start with full replies. The default draft mode remains adaptive on supported peers. This release also includes fixed depths 3–7, marginal pricing, prefix replay, quality checks for the extended handover, per-worker timing and [matched trial analysis](https://github.com/dsamford/moenet/blob/v0.1.0-alpha.11/docs/gpu-return-comparison.md). Pipeline depth controls prompt overlap.
+[Windows x64](https://github.com/dsamford/moenet/releases/download/v0.1.0-alpha.12/moenet-v0.1.0-alpha.12-windows-x64.zip) · [Linux x64](https://github.com/dsamford/moenet/releases/download/v0.1.0-alpha.12/moenet-v0.1.0-alpha.12-linux-x64.tar.gz) · [SHA256SUMS](https://github.com/dsamford/moenet/releases/download/v0.1.0-alpha.12/SHA256SUMS) · [Setup and trial instructions](https://github.com/dsamford/moenet/blob/v0.1.0-alpha.12/docs/gpu-quickstart.md#start-a-native-session)
 
-## Upgrade an enrolled MXFP4 worker
+## Upgrade an enrolled two-card Linux site
 
-Download [Windows x64](https://github.com/dsamford/moenet/releases/download/v0.1.0-alpha.11/moenet-v0.1.0-alpha.11-windows-x64.zip) and [Linux x64](https://github.com/dsamford/moenet/releases/download/v0.1.0-alpha.11/moenet-v0.1.0-alpha.11-linux-x64.tar.gz). Compare each archive with [SHA256SUMS](https://github.com/dsamford/moenet/releases/download/v0.1.0-alpha.11/SHA256SUMS). Extract into fresh directories. Keep your existing state, model directories, port and per-card limits. The Windows server must use alpha.11 before syncing the tail. Use the original path options on Linux if you have custom locations.
+Check the archive against SHA256SUMS. Extract into a new directory and use the same account, enrollment, cache and VRAM settings. Keep custom path options if present. The R9700s need the Vulkan driver, ROCm 10.1 runtime and access to the render devices and `/dev/kfd`. Check that both GPU PCI addresses match across the Vulkan and HIP inventories and that each HIP device offers `matrix`.
 
 ~~~sh
-./moenet verify && ./moenet inventory || exit 1
-./moenet --worker --profile mxfp4 --sync-only --tail || exit 1
-MOENET_GPU_REMOTE_TIMING=1 ./moenet --worker --profile mxfp4 --allow-inference --cache-only --resident --tail 2>"alpha11-$(date +%s).log"
+./moenet verify && ./moenet inventory
 ~~~
 
-The separate transfer adds just 311,211,040 bytes to an existing Linux cache. Model weights and credentials are excluded from releases. Both sites verify the same pinned file. A return-mode change reloads and warms both GPU pools between requests. Prime again before timing. Keep all workers trusted with plaintext activations.
+With both the public MXFP4 cache and the tail already present, leave one worker process running for the entire trial. The Windows coordinator selects the draft policy.
 
-## Validation scope
+~~~sh
+MOENET_GPU_TIMING=1 MOENET_GPU_REMOTE_TIMING=1 ./moenet --worker \
+  --profile mxfp4 --backend native --experts int8 \
+  --allow-inference --cache-only --resident --tail 2>"alpha12-hip-$(date +%s).log"
+~~~
 
-The RTX 5090 partial-model test exercised the final worker, rollback and projection on the same physical GPU. All 69 decisions and logit hashes matched across three requests. A loopback transfer verified the exact tail and a second sync sent zero model bytes. These checks establish framing and local equivalence for the fixture. Full-model generation speed, quality and numerical behavior across vendors require live evaluation. See the [deployment guide](https://github.com/dsamford/moenet/blob/v0.1.0-alpha.11/docs/gpu-quickstart.md).
+Use `--draft fixed-3` and `--draft adaptive` to share the same seven-slot rollback window. Warm the route first, hold placement and workload constant, then repeat the pair in reverse order. See the [Windows sequence and quality checks](https://github.com/dsamford/moenet/blob/v0.1.0-alpha.12/docs/gpu-quickstart.md#compare-fixed-three-with-adaptive).
+
+## Comparison and validation
+
+The return-mode comparison tool checks model and head hashes, GPU placement and reported worker identities across trials. It rejects mixed native paths, expert formats, drivers or binary hashes and inconsistent reporting. Earlier reports without worker identities can still be compared together. Treat legacy worker identity as unknown.
+
+All 505 repository tests passed. The Windows RTX 5090 passed all 1,461 standalone CUDA and hardware FP4 checks. A local two-block test with real MXFP4 weights verified byte-identical recovery within each path after rejecting one to seven rows. See [small-case results](https://github.com/dsamford/moenet/pull/7#issuecomment-8205364281) and [full-case results](https://github.com/dsamford/moenet/pull/7#issuecomment-8205365052). These tests do not establish mixed-site throughput or model quality. The new live trial is still required.
+
+Packages exclude model files and credentials. Workers process plaintext activations, so use trusted sites. The separate `mxfp4-q8` profile requires matching files on both hosts.

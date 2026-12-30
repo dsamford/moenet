@@ -2,12 +2,13 @@
 
 ## Prepare the enrolled Linux host
 
-Use the two matching alpha.11 archives, the existing enrollment, and the same model directory and VRAM limits as earlier runs. Keep the existing options for any nondefault paths. The only new file is `nano-tail-mxfp4.gguf` (311,211,040 bytes). The server derives it from the pinned MXFP4 spine. Both sides check its digest. The normal four V4 shards and manifest stay unchanged. The separate sync can resume and reuses an identical cached file.
+Use the two matching alpha.12 archives, the existing enrollment, and the same model directory and VRAM limits as earlier runs. Keep the existing options for any nondefault paths. If upgrading from alpha.10 or earlier, the additional file is `nano-tail-mxfp4.gguf` (311,211,040 bytes). The server derives it from the pinned MXFP4 spine. Both sides check its digest. The normal four V4 shards and manifest stay unchanged. The separate sync can resume and reuses an identical cached file.
 
 ~~~sh
 ./moenet verify && ./moenet inventory || exit 1
+# Only if the tail is missing
 ./moenet --worker --profile mxfp4 --sync-only --tail || exit 1
-MOENET_GPU_REMOTE_TIMING=1 ./moenet --worker --profile mxfp4 --allow-inference --cache-only --resident --tail 2>"alpha11-$(date +%s).log"
+MOENET_GPU_REMOTE_TIMING=1 ./moenet --worker --profile mxfp4 --allow-inference --cache-only --resident --tail 2>"alpha12-$(date +%s).log"
 ~~~
 
 `--tail` during resident startup permits both return modes. It never fetches missing files. Keep the process open across the entire series. To continue using full returns only, omit the tail sync and the worker flag. The Linux host needs free memory for the extra tensors and recurrent state on the last card. The planner charges that GPU for the tail file, both recurrent layers and scratch. Windows conservatively budgets the whole spine.
@@ -28,6 +29,8 @@ Start with `full` and run marginal and history, then switch to `head` for histor
 Both paths send three FP32 residual streams through the routed layers. In head mode the last worker also runs dense layers 38 and 39, the hyperconnection read and final normalization. It returns a single 3,072-value FP32 vector per row. Vocabulary projection, MTP and greedy verification stay on Windows. There is no wire quantization. Computing these layers on a different GPU can change rounding and later tokens. All workers remain trusted with activations. TLS protects traffic in transit.
 
 ## Compare measurements
+
+Use this tool for the marginal, history, reduced and combined policies in the table below. The [fixed-three and adaptive trial](https://github.com/dsamford/moenet/blob/v0.1.0-alpha.12/docs/gpu-quickstart.md#compare-fixed-three-with-adaptive) uses a separate procedure. The comparison rejects changes to the model and MTP head hashes, the per-GPU placement and the reported worker list. Native report identities include the backend, kernel path, expert format, architecture, driver and hashes of both binaries. Every run must provide the same level of worker information. A series of legacy reports with no worker list remains usable, but its worker identity cannot be verified.
 
 Use the Northport extended handover, MXFP4 weights, 16,384 prompt tokens, 4,096 generated tokens, 16 prompt rows and pipeline depth 12. Keep the same Windows GPU, both Linux GPUs, placement and WAN route. Prime each new resident session before timing. Capture Windows stderr with `MOENET_GPU_TIMING=1`. Include the timing ID and all exchanges for each measured request in a separate log.
 
