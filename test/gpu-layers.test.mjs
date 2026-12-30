@@ -121,16 +121,21 @@ test('any number of cards up to eight per box works, more or none is refused',()
 test('the planner finds the same split as an exhaustive search',()=>{
   let state=7;
   const random=n=>(state=(state*1103515245+12345)%2**31)%n;
-  const budget=(counts,local,options)=>{
-    const {windows:w,linux:l}=gpuPlan(16384,counts.length-local,'mxfp4-q8',counts,256,16,'adaptive',false,[],undefined,{localCards:local}).sites;
+  const budget=(counts,local,draftMode)=>{
+    const {windows:w,linux:l}=gpuPlan(16384,counts.length-local,'mxfp4-q8',counts,256,16,draftMode,false,[],undefined,{localCards:local}).sites;
     return [...w.gpus,...l.gpus].map(g=>g.estimatedVramBytes);
   };
-  const tables=new Map();
   let fits=0,none=0;
-  for(const [cards,local] of [[2,1],[3,1],[3,2],[4,1],[4,2],[4,3]]) {
+  for(const [cards,local,draftMode='adaptive'] of [[2,1],[3,1],[3,2],[4,1],[4,2],[4,3],[2,1,'fixed'],[3,1,'ahead'],[3,2,'ahead']]) {
     const all=[...splits(cards)];
-    const need=all.map(c=>budget(c,local));
-    tables.set(cards+'/'+local,need);
+    const need=all.map(c=>budget(c,local,draftMode));
+    // The search and the final plan count memory alike: a split still fits
+    // with exactly the memory it needs, and not with one byte less.
+    const k=all.findIndex(c=>c.every(n=>n===Math.floor(28/cards)||n===28-(cards-1)*Math.floor(28/cards)));
+    const exact=less=>chooseGpuLayout({tokens:16384,outputCap:256,rows:16,draftMode,profile:'mxfp4-q8',layers:{localCards:local,localTo:sum(all[k].slice(0,local)),remoteFrom:sum(all[k].slice(0,local))},
+      devices:need[k].map((n,i)=>({id:'Vulkan'+(i<local?i:i-local),freeBytes:n-(i===0?less:0)}))});
+    assert.deepEqual(exact(0).devices.map(d=>d.spareBytes),Array(cards).fill(0),draftMode);
+    assert.throws(()=>exact(1),/short by/);
     for(let round=0;round<12;round++) {
       const timed=round%3>0,localTo=round%4===3?20:28,remoteFrom=round%4===2?6:0;
       const devices=Array.from({length:cards},(_,i)=>({id:'Vulkan'+(i<local?i:i-local),
@@ -144,10 +149,10 @@ test('the planner finds the same split as an exhaustive search',()=>{
         const order=best&&score.findIndex((v,i)=>v!==best.score[i]);
         if(!best||(order>=0&&score[order]<best.score[order])) best={score,counts};
       }
-      const choose=()=>chooseGpuLayout({tokens:16384,outputCap:256,rows:16,profile:'mxfp4-q8',devices,layers:{localCards:local,localTo,remoteFrom}});
+      const choose=()=>chooseGpuLayout({tokens:16384,outputCap:256,rows:16,draftMode,profile:'mxfp4-q8',devices,layers:{localCards:local,localTo,remoteFrom}});
       if(!best) {none++;assert.throws(choose,/Insufficient GPU memory.*short by/);continue;}
       fits++;
-      assert.deepEqual(choose().layerCounts,best.counts,JSON.stringify({cards,local,round,devices}));
+      assert.deepEqual(choose().layerCounts,best.counts,JSON.stringify({cards,local,draftMode,round,devices}));
     }
   }
   assert.ok(fits>30&&none>3,fits+' '+none);

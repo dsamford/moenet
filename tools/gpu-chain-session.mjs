@@ -32,7 +32,7 @@ export async function runChain({members,first,settings,options,coordinator,measu
   let task=first,requestedAt=performance.now(),placement,activeReturn,completed=0,review,wake=()=>{};
   const lost=()=>members.some(({current})=>current.disconnected||current.socket.destroyed);
   for(const {current} of members) current.start=next=>wake(next);
-  const warmPrefix=warmup&&task.tokens>2048?Math.min(task.tokens,context-gpuWarmReserve(draftMode==='adaptive'?maxGpuDraft:mtp.width)):0;
+  const warmPrefix=warmup&&task.tokens>2048?Math.min(task.tokens,context-gpuWarmReserve(draftMode==='fixed'?mtp.width:maxGpuDraft)):0;
   state('running');
   const all=job=>Promise.all(members.map((m,i)=>job(m.current,i,m.id)));
   await all((c,i)=>put(c.socket,{tokens:task.tokens,capacity,warmPrefix,draftMode,rows,pipeline,chain:{box:i+1,boxes}}));

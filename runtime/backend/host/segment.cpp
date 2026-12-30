@@ -139,7 +139,8 @@ void serve(const mnb::Session &s,const mnb_segment_desc &d,const Slice &part,boo
     const size_t width=size_t(d.width)*d.streams;
     std::vector<float> in(rows_limit*width),out(rows_limit*width);
     const uint64_t bytes=s.memory().state;
-    const uint32_t flags=uint32_t(cpu)|(tail?normalized_reply:0)|(rows_limit!=8?uint32_t(rows_limit)<<8:0)|(drafts!=3?uint32_t(drafts)<<16:0);
+    const bool ahead=send_ahead(); // the backend's rollback window spans batches by itself
+    const uint32_t flags=uint32_t(cpu)|(ahead?cross_batch:0)|(tail?normalized_reply:0)|(rows_limit!=8?uint32_t(rows_limit)<<8:0)|(drafts!=3?uint32_t(drafts)<<16:0);
     const uint32_t ready[]={0x33474452u,uint32_t(part.end-part.begin),d.capacity,flags,uint32_t(bytes),uint32_t(bytes>>32)};
     send_all(ready,sizeof(ready));
     require(!std::fflush(stdout),"ready failed");
@@ -157,7 +158,7 @@ void serve(const mnb::Session &s,const mnb_segment_desc &d,const Slice &part,boo
         require(rows<=rows_limit,"strict GPU tile exceeded");
         const bool seed=warm_seed(prefix,last,h[1],end,previous,pos,rows,rows_limit);
         const int back=end-pos;
-        require(pos==0 || seed || (previous>0 && back>=0 && back<=drafts && back<previous),
+        require(pos==0 || seed || (previous>0 && back>=0 && back<=drafts && (ahead || back<previous)),
                 "segment position skips or exceeds retained history");
         const size_t count=size_t(rows)*width;
         require(std::fread(in.data(),sizeof(float),count,stdin)==count,"truncated segment payload");

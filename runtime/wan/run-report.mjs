@@ -202,6 +202,8 @@ const partFields=object({
   result:object({promptTokens:int(),outputTokens:int(),stop:oneOf('cap','eog'),firstTokenMs:num(0),wallMs:num(0),hashMs:num(0),requestMs:num(0),
     preflightMs:num(0),routeStartupMs:num(0),decoderReadyMs:num(0),warmupMs:num(0),
     checkpoints:int(),localParity:flag,tokensMatch:flag,
+    // Batches and rows of the output phase, with those sent ahead for nothing.
+    ahead:object({pattern:word,batches:int(),rows:int(),discardedBatches:int(),discardedRows:int()}),
     // The first tokens compared with a reference stay on this site's own report.
     upBytes:int(),downBytes:int()}),
   timing:flag,

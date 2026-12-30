@@ -598,6 +598,16 @@ test('rounds sent ahead count thrown-away batches and show no sum of parts',()=>
   assert.equal(rounds.byRows.find(x=>x.rows===2).changedMs.p50,30);
 });
 
+test('send-ahead widths use the transmitted batch and include the last abandoned tail',()=>{
+  const part=checkPart({...minimal(),site:0,role:'coordinator',options:{promptTokens:16,rows:16},
+    result:{ahead:{pattern:'1-2',batches:3,rows:6,discardedBatches:1,discardedRows:2}},
+    batches:{omitted:0,columns:{seq:[1,2,3,4],pos:[0,16,18,20],rows:[16,2,2,2],startMs:[0,1,2,3]}},
+    rounds:{omitted:0,columns:{batch:[2,3],draft:[2,2],accepted:[2,1],committed:[2,2],ms:[20,30],ahead:[0,1],discarded:[0,0]}}});
+  const {rounds}=summarize([part]);
+  assert.equal(rounds.ahead.batchesDiscarded,1);
+  assert.deepEqual(rounds.byRows.map(x=>[x.rows,x.rounds]),[[2,2]]);
+});
+
 test('comparing different models or kernels says so first',()=>{
   const make=(profile,gpu)=>combineParts([checkPart({...minimal(),site:0,role:'coordinator',options:{profile},gpus:[{index:0,device:'Vulkan0',...gpu}]})]);
   const base=make('mxfp4',{backend:'cuda',path:'matrix',experts:'int8'});

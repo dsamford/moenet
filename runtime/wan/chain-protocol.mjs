@@ -96,6 +96,8 @@ export function validateGroups(owners,profile) {
      (warmPrefix!==0&&(!Number.isSafeInteger(warmPrefix)||warmPrefix<=2048||
        warmPrefix>Math.min(promptTokens,context-gpuWarmReserve(maxDraft)))))
     throw Error('Invalid GPU output capacity or warm-up prefix');
+  const {sendAhead}=owners[0];
+  if(sendAhead!==undefined&&(sendAhead!==true||maxDraft===3)) throw Error('Invalid GPU send-ahead mode');
   batchRows(owners[0].rows,context);
   pipelineDepth(owners[0].depth);
   const same=(given,wanted)=>Array.isArray(given)&&given.length===wanted.length&&wanted.every((x,j)=>given[j]===x);
@@ -109,7 +111,7 @@ export function validateGroups(owners,profile) {
        (owner.warmPrefix===undefined?0:owner.warmPrefix)!==warmPrefix||
        owner.context!==owners[0].context||owner.promptTokens!==owners[0].promptTokens||
        (owner.returnHead??false)!==returnHead||owner.rows!==owners[0].rows||owner.depth!==owners[0].depth||
-       gpuDraftWindow(owner.maxDraft)!==maxDraft)
+       gpuDraftWindow(owner.maxDraft)!==maxDraft||owner.sendAhead!==sendAhead)
       throw Error('Invalid GPU worker group or stage');
     chainDevice(owner);
   }
@@ -139,6 +141,7 @@ function groupedHello(manifest,owners,nonce,box) {
   const maxDraft=gpuDraftWindow(owners[0].maxDraft);
   if(maxDraft!==3) roles.push({maxDraft});
   if(owners[0].returnHead) roles.push({returnHead:true});
+  if(owners[0].sendAhead) roles.push({sendAhead:true});
   // A longer chain also names the route of its frames and the box that is
   // addressed. `relay` means that every frame passes through the coordinator.
   if(lastBox(owners)>1) {

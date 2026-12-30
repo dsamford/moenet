@@ -50,7 +50,7 @@ export function layerWeights(model,layerFiles=false) {
 // RTX 4090 under Linux up to 516 MiB above its own buffers. Unmeasured on Windows.
 const nativeRuntimeBytes=768*2**20;
 
-export function gpuBudget(index,{segments,blocks},context,model,weights,prefillRows,maxDraft,returnHead,native,layerFiles=false) {
+export function gpuBudget(index,{segments,blocks},context,model,weights,prefillRows,maxDraft,returnHead,native,ahead=false,layerFiles=false) {
   const windows=index===0;
   const first=routed.indexOf(blocks[0]),end=first+blocks.length;
   // Reserve the extra file, recurrent states and context scratch on the
@@ -65,7 +65,9 @@ export function gpuBudget(index,{segments,blocks},context,model,weights,prefillR
   const recurrence=(routed[end]??38)-blocks[0]-attn+(tail?2:0);
   // Nano rs_replay retains one recurrent state plus pending conv/GDN rows.
   // Each additional rollback position costs 141,888 bytes per recurrent layer.
-  const recurrentBytes=2343168+(maxDraft-3)*141888;
+  // Sending ahead, llama.cpp also keeps this state for three earlier batches.
+  // A native worker's own window spans batches and needs nothing more.
+  const recurrentBytes=(2343168+(maxDraft-3)*141888)*(ahead?4:1);
   // A native worker keeps a snapshot of the update state after each row that
   // can be rolled back, and the convolution inputs of a batch.
   const segmentRecurrentBytes=native?786432*(maxDraft+2)+67584*(maxDraft+prefillRows+4):recurrentBytes;
@@ -118,9 +120,10 @@ export function plannedRows(rows,context) {
   return rows===undefined?largestRows(context):batchRows(rows,context);
 }
 
-export function gpuDraftMode(value,supported=true) {
+export function gpuDraftMode(value,supported=true,ahead=supported) {
   if(value===undefined) return supported?'adaptive':'fixed';
-  if(value!=='fixed'&&value!=='adaptive') throw Error('Choose --draft adaptive or fixed');
+  if(!['fixed','adaptive','ahead'].includes(value)) throw Error('Choose --draft adaptive, fixed or ahead');
+  if(value==='ahead'&&!(supported&&ahead)) throw Error('Sending ahead requires an upgraded worker. Use --draft adaptive or upgrade both sites.');
   if(value==='adaptive'&&!supported) throw Error('Adaptive drafting requires an upgraded worker. Use --draft fixed or upgrade both sites.');
   return value;
 }
@@ -128,13 +131,15 @@ export function gpuDraftMode(value,supported=true) {
 // 'adaptive' on the wire reserves seven rollback slots. The coordinator can
 // switch policies within that window without reloading resident workers.
 export const defaultGpuPolicy='fixed-4';
-export function gpuDraftSelection(requested,{policy,resident,supported=true}={}) {
+export function gpuDraftSelection(requested,{policy,resident,supported=true,ahead=supported}={}) {
   if(requested===defaultGpuPolicy) {
     if(policy!==undefined) throw Error('Choose one draft policy');
     policy=requested;
     requested='adaptive';
   }
-  const draftMode=gpuDraftMode(requested===undefined?resident:requested,supported);
+  // A session that sends ahead can also run every policy with the same rollback window.
+  if(requested==='adaptive'&&policy!==undefined&&resident==='ahead') requested=undefined;
+  const draftMode=gpuDraftMode(requested===undefined?resident:requested,supported,ahead);
   if(requested===undefined&&policy===undefined&&draftMode==='adaptive') policy=defaultGpuPolicy;
   const k=decoderChoice(draftMode,policy);
   return {draftMode,policy,proposalLimit:typeof k==='number'?k:maxGpuDraft};
@@ -145,14 +150,14 @@ export function gpuPlan(tokens=full,linuxCount=1,profile='iq2',counts,outputCap=
   const model=gpuModel(profile);
   const context=stageContext(tokens,outputCap),prefillRows=plannedRows(rows,context);
   const {draftMode,policy:draftPolicy,proposalLimit}=gpuDraftSelection(requested,{policy});
-  const maxDraft=draftMode==='adaptive'?maxGpuDraft:mtp.width;
+  const maxDraft=draftMode==='fixed'?mtp.width:maxGpuDraft;
   // One file per layer: any split over any number of cards in each box.
   const local=layers?.localCards??1;
   if(layers) checkCards(local,linuxCount,layers.boxes);
   const weights=layerWeights(model,Boolean(layers));
   const layout=layers?layerLayout(counts??evenCounts(local+linuxCount)):gpuLayout(linuxCount,profile,counts);
   if(layout.length!==local+linuxCount) throw Error('Expected one layer count per GPU');
-  const gpus=layout.map((part,i)=>gpuBudget(i,part,context,model,weights,prefillRows,maxDraft,returnHead,native[i]===true,Boolean(layers)));
+  const gpus=layout.map((part,i)=>gpuBudget(i,part,context,model,weights,prefillRows,maxDraft,returnHead,native[i]===true,draftMode==='ahead',Boolean(layers)));
   // A machine of a longer chain budgets its own cards, the coordinator all.
   const from=layers?.box?local+layers.boxes.slice(0,layers.box-1).reduce((a,b)=>a+b,0):local;
   const remote=layers?.box?gpus.slice(from,from+layers.boxes[layers.box-1]):gpus.slice(local);
@@ -316,11 +321,11 @@ export function chooseGpuLayout({tokens=full,profile='iq2',devices,outputCap=sta
   let candidates;
   if(layers) {
     const model=gpuModel(profile),context=stageContext(tokens,outputCap),prefillRows=plannedRows(rows,context);
-    const maxDraft=gpuDraftSelection(draftMode).draftMode==='adaptive'?maxGpuDraft:mtp.width,weights=layerWeights(model,true);
+    const mode=gpuDraftSelection(draftMode).draftMode,maxDraft=mode==='fixed'?mtp.width:maxGpuDraft,weights=layerWeights(model,true);
     const unit=gpuStageCosts(cards,Array(cards.length).fill(1),true,local);
     const {counts,closest}=chooseLayers(cards,(i,start)=>i!==local||(start>=first&&start<=last),i=>unit[i],(i,start,count)=>{
       const segments=Array.from({length:count},(_,k)=>start+k);
-      return gpuBudget(i,{segments,blocks:segments.map(k=>routed[k])},context,model,weights,prefillRows,maxDraft,returnHead,natives[i],true).estimatedVramBytes;
+      return gpuBudget(i,{segments,blocks:segments.map(k=>routed[k])},context,model,weights,prefillRows,maxDraft,returnHead,natives[i],mode==='ahead',true).estimatedVramBytes;
     });
     candidates=[counts??closest];
   } else candidates=candidateSplits(linuxCount,first,last);
@@ -441,7 +446,7 @@ export function gpuRows(value='auto',context,most=maxRows) {
 export function siteConfig(config,tokens=full,outputCap=stageCap,{rows,depth=legacyPipeline,draftMode='adaptive',returnHead=false}={}) {
   const context=stageContext(tokens,outputCap);
   const prefillRows=plannedRows(rows,context);
-  const adaptive=gpuDraftSelection(draftMode).draftMode==='adaptive';
+  const deep=gpuDraftSelection(draftMode).draftMode!=='fixed';
   pipelineDepth(depth);
   if(!config||!['windows','linux'].includes(config.site)) throw Error('Expected a windows or linux site');
   const {site,tls,windowsDevice,linuxDevices,network}=config;
@@ -477,7 +482,7 @@ export function siteConfig(config,tokens=full,outputCap=stageCap,{rows,depth=leg
     ...(layers&&{box:boxOf[index]}),
     ...(layerCounts!==undefined?{layerCounts:[...layerCounts]}:{}),
     ...(outputCap!==stageCap&&{outputCap}),
-    ...(adaptive&&{maxDraft:maxGpuDraft}),
+    ...(deep&&{maxDraft:maxGpuDraft}),...(draftMode==='ahead'&&{sendAhead:true}),
     // Keep legacy hello bytes when explicitly using eight rows or falling back.
     ...(prefillRows!==defaultRows&&{rows:prefillRows}),...(depth>legacyPipeline&&{depth}),
     strictGpu:true,chain:true,compact:true,segment:true,context,promptTokens:tokens

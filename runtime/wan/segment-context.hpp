@@ -10,6 +10,7 @@ namespace moenet_native {
 constexpr int stream_width = 3*3072;
 constexpr int hidden_width = 3072;
 constexpr uint32_t normalized_reply = 2; // RDG3 flags, independent of tile and rollback
+constexpr uint32_t cross_batch = 4; // RDG3 flag: rollback may reach back over several batches
 constexpr int spine_without_tail = -2; // distinct from the complete file selector -1
 constexpr bool tail_tensor(std::string_view name) {
     return name.substr(0,7)=="blk.38." || name.substr(0,7)=="blk.39." ||
@@ -19,6 +20,14 @@ inline bool return_head() {
     const char *value=std::getenv("MOENET_RETURN_HEAD");
     if(!value) return false;
     if(std::string_view(value)!="1") throw std::runtime_error("invalid MOENET_RETURN_HEAD");
+    return true;
+}
+
+// Negotiated: the coordinator may send batches before earlier replies are back.
+inline bool send_ahead() {
+    const char *value=std::getenv("MOENET_SEND_AHEAD");
+    if(!value) return false;
+    if(std::string_view(value)!="1") throw std::runtime_error("invalid MOENET_SEND_AHEAD");
     return true;
 }
 

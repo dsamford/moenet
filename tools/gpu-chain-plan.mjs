@@ -60,8 +60,9 @@ const holds=(range,has)=>range.every(p=>has.has(p));
 export function chooseChain({tokens,profile,outputCap=stageCap,rows,draftMode,policy,depth=defaultGpuPipeline,returnMode,
   coordinator,machines,include=[],exclude=[],current,order,spare=false,most=maxBoxes}) {
   const model=gpuModel(profile),context=stageContext(tokens,outputCap),prefillRows=plannedRows(rows,context);
-  const draft=gpuDraftSelection(draftMode,{policy}),k=draft.proposalLimit;
-  const maxDraft=draft.draftMode==='adaptive'?maxGpuDraft:mtp.width,weights=layerWeights(model,true);
+  // Batches sent ahead carry about as many rows per round trip as fixed-3.
+  const draft=gpuDraftSelection(draftMode,{policy}),k=draft.draftMode==='ahead'?3:draft.proposalLimit;
+  const maxDraft=draft.draftMode==='fixed'?mtp.width:maxGpuDraft,weights=layerWeights(model,true);
   const byId=new Map(machines.map(m=>[m.id,m]));
   if(byId.size!==machines.length||!machines.length) throw Error('Expected one or more different machines');
   for(const id of [...include,...exclude]) if(!byId.has(id)) throw Error('Machine '+id+' is not ready');
@@ -99,7 +100,7 @@ export function chooseChain({tokens,profile,outputCap=stageCap,rows,draftMode,po
     const need=(i,start,count)=>{
       const segments=Array.from({length:count},(_,j)=>start+j);
       if(!holds(segments,usable.get(cards[i].machine))) return Infinity;
-      return gpuBudget(i,{segments,blocks:segments.map(p=>routed[p])},context,model,weights,prefillRows,maxDraft,head,isNative(cards[i].worker),true).estimatedVramBytes;
+      return gpuBudget(i,{segments,blocks:segments.map(p=>routed[p])},context,model,weights,prefillRows,maxDraft,head,isNative(cards[i].worker),draft.draftMode==='ahead',true).estimatedVramBytes;
     };
     const absent=(i,start,count)=>Array.from({length:count},(_,j)=>start+j).filter(p=>!cards[i].machine.held.includes(p)).length;
     const {counts,closest:near}=chooseLayers(cards,()=>true,i=>cards[i].layerMs??defaultLayerMs,need);

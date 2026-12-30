@@ -237,3 +237,18 @@ test('a machine that answers with another block, sequence or format is refused a
     await assert.rejects(Promise.race([route.compute(frame(1,0,8)),pause(5000).then(()=>'waits')]),reason);
   }
 });
+
+test('batches sent ahead and thrown away leave the same state on every machine',async t=>{
+  const cuts=[5,9,6,8],run=async boxes=>{
+    const {route}=await chain(t,boxes,cuts,{returnHead:true,depth:6});
+    route.begin(profiles.loopback);
+    // The second and third batch follow guesses that the first one refutes.
+    const list=[[0,8],[8,8],[16,8],[24,2],[26,2],[28,2],[25,2],[27,2],[28,3]];
+    return Promise.all(list.map(async([pos,rows],i)=>{
+      await pause(i<6?0:40*(i-5));
+      return route.compute(frame(i+1,pos,rows,i));
+    }));
+  };
+  const two=await run([3]),four=await run([1,1,1]);
+  for(const [i,b] of four.entries()) assert.ok(b.equals(two[i]),'frame '+i);
+});
