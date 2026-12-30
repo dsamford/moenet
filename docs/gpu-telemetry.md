@@ -22,15 +22,17 @@ A comparison starts with a warning when the model, backend, kernel path, expert 
 
 The exchange uses the existing mutually authenticated connection. It happens after the last reply of a request and before the next request, never during a round. The coordinator asks for the other site's part, adds its own and returns all parts. Before the first request it also measures the link with 10 small round trips and 3 transfers in batch size each way.
 
-A report omits prompt and output text, token ids, output hashes, host and user names, addresses, paths, GPU serial numbers and enrollment codes. A failure includes only a known phase, a fixed message for that phase and a recognized error code when available. The original exception text stays off the wire. Reports do show request length, batch sizes, draft acceptance, card models, versions and load. Keep them in the private state directory and review them before publishing.
+A report omits prompt and output text, token ids, output hashes, host and user names, addresses, paths, GPU serial numbers and enrollment codes. A failure includes only a known phase, a reason from a fixed list, the number of the GPU worker behind it and a recognized error code when available. The reasons are `worker-exited`, `decoder-exited`, `device-lost`, `out-of-memory`, `connection-lost`, `timeout`, `protocol-error`, `wrong-file`, `assertion`, `stopped`, `other-site` and `other`. The original exception text stays on its own machine, where the console shows it. Reports do show request length, batch sizes, draft acceptance, card models, versions and load. Keep them in the private state directory and review them before publishing.
 
-Each site treats the other's part as untrusted data. It accepts only known fields within fixed limits: 4 MiB compressed per site, 12,288 batches and 8,192 rounds. A longer prompt keeps its start and its most recent batches and states how many are left out.
+Each site treats the other's part as untrusted data. It accepts only known fields within limits of 4 MiB compressed per site, 12,288 batches and 8,192 rounds. A longer prompt keeps its start and its most recent batches. Omitted batches still count toward prompt completion when a resident worker starts its next request.
+
+A worker checks its own measurements when the coordinator returns the combined report. It ignores unknown fields and accepts an older coordinator that omits the failure reason, worker number or dropped-table notices. The size limit can also cause the coordinator to omit both timing tables together. If a known measurement otherwise disappears or changes, the worker keeps its local report and marks the exchange incomplete.
 
 Start a site with `--no-report` to turn reports off. It then writes none and sends none. The other site still writes its own part and lists the missing one as `not-offered`. The same happens with an older release on the other side.
 
 ### Failed and stopped runs
 
-Each site writes its own part as soon as a request ends, for whatever reason, and then tries the exchange for a few seconds. When one site fails and the connection still works, both sites get both parts. When the connection is lost, each site keeps its own part, `complete` is `false` and `missing` gives the reason. A process that is killed writes nothing.
+Each site writes its own part as soon as a request ends, for whatever reason, and then tries the exchange for a few seconds. When one site fails and the connection still works, both sites get both parts. When the connection is lost, each site keeps its own part, `complete` is `false` and `missing` gives the reason. A process that is killed writes nothing. When a value in a site's batch or round table is impossible, the report leaves out that table and names it with the column. Everything else stays.
 
 ### Read the numbers
 
@@ -40,7 +42,7 @@ Each site writes its own part as soon as a request ends, for whatever reason, an
 * **Idle before** is the time a GPU worker waited since its previous batch. Long gaps let a card lower its clock.
 * **Cards** are read about once a second, on Windows through `nvidia-smi` every two seconds. Memory is the whole card's, including other programs. A dash means the source was not readable.
 * **Processor busy** covers the whole machine. On Linux the part used by moenet is listed beside it.
-* **Links** give application round trips at the start and end. With `ss` installed, each Linux site reports its outbound TCP retransmits and segments, inbound out-of-order packets and TCP round trips. Counts are per request and include the three end probes. Missing readings show a dash. Windows provides the application measurements only. The bandwidth figure is the best of three short transfers on a new connection, so the link can be faster.
+* **Links** give application round trips at the start and end. With `ss` installed, each Linux site reports its outbound TCP retransmits and segments, inbound out-of-order packets and TCP round trips. Counts are per request and include the three end probes. The first reading runs beside the first batch, and that batch's reply waits for it. Missing readings show a dash. Windows provides the application measurements only. The bandwidth figure is the best of three short transfers on a new connection, so the link can be faster.
 * **Late shaders** are counted only with `MOENET_GPU_SHADERS=1`. See [late shaders](late-shaders.md).
 * `MOENET_GPU_TIMING=0` also removes the native GPU times from the report.
 

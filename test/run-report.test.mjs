@@ -13,7 +13,7 @@ import {gunzipSync,gzipSync} from 'node:zlib';
 import {gpuModel} from '../runtime/wan/gpu-model.mjs';
 import {profiles,replySize,routed,segmentRowBytes} from '../runtime/wan/network.mjs';
 import {limit} from '../runtime/wan/peer.mjs';
-import {RunRecorder,checkPart,measureLink,partKind,publicError,readPart,readParts,readReportHeader,reportFrame,frames,packPart,packParts,maxReportBytes} from '../runtime/wan/run-report.mjs';
+import {RunRecorder,blame,checkPart,failures,measureLink,partKind,publicError,readPart,readParts,readReportHeader,reportFrame,frames,packPart,packParts,maxReportBytes} from '../runtime/wan/run-report.mjs';
 import {RunSampler,amdSensors,nvidiaLine,tcpLine,tcpSince} from '../runtime/wan/run-sampler.mjs';
 import {reader} from '../runtime/wan/transport.mjs';
 import {gpuPlan,siteConfig} from '../tools/gpu-plan.mjs';
@@ -26,7 +26,7 @@ const sha=x=>createHash('sha256').update(x).digest('hex'),host='127.0.0.1',token
 const secret=103487,text='ORCHID LANTERN';
 const drafts=[[7,7],[7,2],[3,3],[3,0],[7,7],[4,1]];
 
-async function lab(t,{server:serverOptions={},worker:workerOptions={},fault={},requests=1}={}) {
+async function lab(t,{server:serverOptions={},worker:workerOptions={},fault={},requests=1,drafting=Array(requests).fill({draftMode:'adaptive'})}={}) {
   t.mock.method(console,'error',()=>{});
   t.mock.method(console,'log',()=>{});
   const root=await mkdtemp(join(tmpdir(),'moenet-report-')),state=join(root,'server'),client=join(root,'worker'),dir=join(root,'model');
@@ -49,7 +49,7 @@ async function lab(t,{server:serverOptions={},worker:workerOptions={},fault={},r
   };
   const nativeMs=index=>4+index;
   const worker=(owner,_model,_threads,{observe}={})=>({pid:process.pid,async ready(){
-    if(fault.load===owner.index) throw Error('Not enough GPU memory');
+    if(fault.load===owner.index) throw Error('ggml_vulkan: ErrorOutOfDeviceMemory');
     observe?.('MOENET_GPU_SLICE 1 2 WEIGHT_BYTES 1000 CACHE_BYTES 200');
   },async close(){},async compute(frame,n){
     const [seq,at]=[frame.readUInt32LE(4),frame.readUInt32LE(12)],pos=Math.floor(at/65536),width=at%65536;
@@ -77,7 +77,7 @@ async function lab(t,{server:serverOptions={},worker:workerOptions={},fault={},r
     submit(0,16);await collect(16);submit(16,8);await collect(8);
     return {pid:process.pid,sha256:sha('decoder'),warmupMs:12,warmupBatches:hub.startupCalls,warmup:true,warmupPrefix:warmPrefix,pipeline:5,
       async close(){socket.end();},
-      async run(_name,cap) {
+      async run(_name,cap,k) {
         hub.begin(profiles.loopback);
         const start=performance.now(),hash=sha('logits');
         for(let i=0,sent=0;i<tokens/rows;i++) {
@@ -87,7 +87,7 @@ async function lab(t,{server:serverOptions={},worker:workerOptions={},fault={},r
         const firstTokenMs=performance.now()-start,steps=[];
         let pos=tokens,left=cap-1;
         for(let i=0;left;i++) {
-          const [d,a]=drafts[i%drafts.length],draft=Math.min(d,left-1),accepted=Math.min(a,draft);
+          const [d,a]=drafts[i%drafts.length],draft=Math.min(d,left-1,typeof k==='number'?k:7),accepted=Math.min(a,draft);
           const t=performance.now();
           if(fault.decoder&&pos>=tokens+8) throw Error('Decoder exited: failed to open /home/someone/spine.gguf');
           if(fault.stop&&pos>=tokens+8) {fault.stop();fault.stop=undefined;}
@@ -98,7 +98,7 @@ async function lab(t,{server:serverOptions={},worker:workerOptions={},fault={},r
           pos+=accepted+1;left-=accepted+1;
         }
         const generated=Array(cap).fill(secret),wallMs=firstTokenMs+steps.reduce((s,x)=>s+x.ms,0);
-        const row={promptTokens:tokens,tokens:generated,logitHashes:generated.map(()=>hash),stop:'cap',k:'wan',steps,firstTokenMs,wallMs,hashMs:20,hostMs:wallMs,
+        const row={promptTokens:tokens,tokens:generated,logitHashes:generated.map(()=>hash),stop:'cap',k,steps,firstTokenMs,wallMs,hashMs:20,hostMs:wallMs,
           generatedTokens:cap,drafted:0,accepted:0,trimmed:0,draftMs:1,syncMs:1,checkpointBytes:0,text,eog:[1],
           prefixes:Array.from({length:tokens/64},(_,i)=>[64*(i+1),secret,hash])};
         row.network=hub.end(row);
@@ -141,8 +141,7 @@ async function lab(t,{server:serverOptions={},worker:workerOptions={},fault={},r
   for(let i=0;i<requests;i++) {
     if(i) await until('resident');
     fault.stop&&=()=>void server.close();
-    // The simulated decoder changes width and emits k=wan on every request.
-    await control(state,{command:'run',id,tokens,draftMode:'adaptive',outputTokens:40,out:join(root,'out'+i+'.json')});
+    await control(state,{command:'run',id,tokens,...drafting[i],outputTokens:40,out:join(root,'out'+i+'.json')});
     await until(fault.expect??'resident');
   }
   if(!fault.expect) await control(state,{command:'release',id});
@@ -238,12 +237,12 @@ for(const [name,options,reason] of [
   }
 });
 
-for(const [name,fault,site,phase] of [
-  ['a failing GPU worker on the other site',{worker:2,expect:'offline'},1,'output'],
-  ['a failing decoder',{decoder:true,expect:'offline'},0,'output'],
-  ['a card that cannot load',{load:1,expect:'offline'},1,'load'],
-  ['a worker site that fails its checks',{preflight:'linux',expect:'offline'},1,'setup'],
-  ['a coordinator that fails its checks',{preflight:'windows',expect:'offline'},0,'setup']
+for(const [name,fault,site,phase,reason,worker] of [
+  ['a failing GPU worker on the other site',{worker:2,expect:'offline'},1,'output','device-lost',2],
+  ['a failing decoder',{decoder:true,expect:'offline'},0,'output','decoder-exited',null],
+  ['a card that cannot load',{load:1,expect:'offline'},1,'load','out-of-memory',1],
+  ['a worker site that fails its checks',{preflight:'linux',expect:'offline'},1,'setup','wrong-file',null],
+  ['a coordinator that fails its checks',{preflight:'windows',expect:'offline'},0,'setup','wrong-file',null]
 ]) test(name+' still leaves both parts on both sites',async t=>{
   const x=await lab(t,{fault});
   assert.ok(x.failures.length>=1);
@@ -252,7 +251,8 @@ for(const [name,fault,site,phase] of [
   const r=readReport(x.coordinator[0]);
   assert.deepEqual([r.complete,r.status,r.sites.length],[true,'failed',2]);
   assert.equal(r.sites[site].error.phase,phase);
-  assert.ok(r.sites[site].error.message);
+  assert.deepEqual([r.sites[site].error.reason,r.sites[site].error.worker],[reason,worker]);
+  assert.match(render(r),new RegExp('Error on site '+site+'.* in phase '+phase+': '+reason.replaceAll('-',' ')+(worker===null?'':', worker W'+worker)));
   for(const bad of ['someone','Somebody','Else','gguf','Users']) assert.ok(!x.coordinator[0].includes(bad),bad);
 });
 
@@ -274,6 +274,21 @@ test('a lost connection leaves each site its own part, marked incomplete',async 
   }
 });
 
+test('a report names the drafting policy that ran, also when nobody asked for one',async t=>{
+  const x=await lab(t,{requests:3,drafting:[{},{draftMode:'adaptive'},{policy:'fixed-6'}]});
+  assert.deepEqual(x.failures,[]);
+  assert.deepEqual(x.worker,x.coordinator);
+  const [standard,adaptive,six]=x.coordinator.map(readReport),options=r=>r.sites[0].options;
+  assert.deepEqual([standard,adaptive,six].map(r=>[options(r).policy,options(r).maxDraft]),[['fixed-4',7],[null,7],['fixed-6',7]]);
+  assert.match(render(standard),/draft fixed-4 \(up to 4 guesses, rollback window 7\)/);
+  assert.match(render(adaptive),/draft adaptive \(up to 7 guesses, rollback window 7\)/);
+  assert.match(render(six),/draft fixed-6 \(up to 6 guesses, rollback window 7\)/);
+  const out=compare(standard,adaptive);
+  assert.match(out,/draft policy +fixed-4 +adaptive/);
+  assert.match(out,/most guesses +4 +7/);
+  assert.doesNotMatch(out,/rollback window|draftMode|maxDraft/);
+});
+
 const minimal=(extra={})=>({kind:partKind,site:1,role:'worker',status:'ok',gpus:[],links:[],...extra});
 test('another site\'s part is data: unknown fields vanish and bad values are refused',()=>{
   const clean=checkPart(minimal({prompt:text,options:{rows:16,secretPath:'/home/x'},gpus:[{index:1,device:'Vulkan0',serial:'123'}]}));
@@ -282,12 +297,21 @@ test('another site\'s part is data: unknown fields vanish and bad values are ref
   checkPart(minimal(table({heldMs:[3]})));
   for(const bad of [{role:'boss'},{site:99},{status:'fine'},{options:{profile:'../../etc'}},{options:{rows:-1}},{options:{promptTokens:1.5}},
     {gpus:[{index:1,name:'\u001b[31mred'}]},{gpus:[{index:1},{index:1}]},{gpus:Array(65).fill({index:1})},{software:{modelSha256:'abc'}},
-    {error:'raw failure'},table({heldMs:[3,4]}),table({heldMs:['3']}),table({heldMs:[Infinity]}),table({seq:Array(20000).fill(1)}),
-    table({seq:[0]}),table({seq:[1.5]}),table({pos:[1048575]}),table({rows:[0]}),table({rows:[65]}),table({rows:[null]}),
-    table({inFlight:[-1]}),{role:'coordinator'},{site:0},{result:{stop:'MY_SECRET'}},
-    {batches:{omitted:0,columns:{pos:[1]}}},{links:[{from:0}]},{links:[{from:0,to:1}]},{links:[{from:1,to:0},{from:1,to:0}]},
+    {error:'raw failure'},{role:'coordinator'},{site:0},{result:{stop:'MY_SECRET'}},{links:[{from:0}]},{links:[{from:0,to:1}]},{links:[{from:1,to:0},{from:1,to:0}]},
     {options:{rows:0}},{options:{pipeline:0}},{started:'yesterday'}])
     assert.throws(()=>checkPart(minimal(bad)),/Invalid run report/,JSON.stringify(bad).slice(0,80));
+  // A bad table goes, and the report says which one. Nothing else is lost.
+  for(const [columns,column] of [[{heldMs:[3,4]},'heldMs'],[{heldMs:['3']},'heldMs'],[{heldMs:[Infinity]},'heldMs'],[{seq:Array(20000).fill(1)},'seq'],
+    [{seq:[0]},'seq'],[{seq:[1.5]},'seq'],[{pos:[1048575]},'pos'],[{rows:[0]},'rows'],[{rows:[65]},'rows'],[{rows:[null]},'rows'],
+    [{inFlight:[-1]},'inFlight'],[{rows:undefined},'rows']]) {
+    const part=checkPart(minimal({...table(columns),gpus:[{index:1}],options:{rows:16}}));
+    assert.equal(part.batches,null);
+    assert.deepEqual(part.dropped,[{table:'batches',column}],JSON.stringify(columns).slice(0,80));
+    assert.deepEqual([part.gpus[0].index,part.options.rows],[1,16]);
+    assert.deepEqual(checkPart(part),part);
+  }
+  assert.deepEqual(checkPart(minimal({batches:text})).dropped,[{table:'batches',column:null}]);
+  assert.deepEqual(checkPart(minimal({dropped:[{table:'rounds',column:text},{table:text},{table:'later',column:'x'},null]})).dropped,[{table:'rounds',column:null}]);
   assert.throws(()=>readPart(packPart(minimal({site:2})),1),/Unexpected/);
   assert.throws(()=>readPart(Buffer.from('junk'),1));
   assert.throws(()=>readPart(gzipSync(Buffer.alloc(40*2**20)),1),/larger|length/i); // a small body that inflates
@@ -299,31 +323,64 @@ test('another site\'s part is data: unknown fields vanish and bad values are ref
   assert.throws(()=>readReportHeader(huge),/frame/);
 });
 
+test('dropped table notices use known string names and cannot conceal measurements',()=>{
+  const strange=['constructor','__proto__','toString',['batches'],{toString:1},null,text].map(table=>({table,column:'seq'}));
+  const dropped=[...strange,{table:'rounds',column:['draft']},{table:'rounds',column:'accepted'},{table:'batches',column:'seq'}];
+  const batches={columns:{seq:[1],pos:[0],rows:[16]}};
+  const part=checkPart(minimal({batches,dropped}));
+  assert.deepEqual(part.dropped,[{table:'rounds',column:null}]);
+  assert.deepEqual(part.batches.columns,batches.columns);
+  assert.deepEqual(readPart(packPart(part),1),part);
+  const invalid=checkPart(minimal({batches:{columns:{...batches.columns,rows:[0]}},dropped}));
+  assert.deepEqual(invalid.dropped,[{table:'batches',column:'rows'},{table:'rounds',column:null}]);
+  assert.deepEqual(checkPart(invalid),invalid);
+});
+
 test('only known failures cross the wire, including errors from older sites',()=>{
-  const fallback={phase:'load',code:null,message:'Failed during load'};
-  for(const e of [Error('GPU worker W2: Expert worker timed out'),Error('Wrong model artifact C:\\Users\\Jane Q Doe\\m.gguf'),
-    Error('cannot reach 10.1.2.3 now'),Error('user jane at myhost: ORCHID LANTERN 103487'),text,null,
-    {code:'SECRET_HOSTNAME',message:text},{get code(){throw Error(text);},get message(){throw Error(text);}}])
-    assert.deepEqual(publicError(e,'load'),fallback);
-  const os=Object.assign(Error('getaddrinfo ENOTFOUND myhost'),{code:'ENOTFOUND',syscall:'getaddrinfo'});
-  assert.deepEqual(publicError(os,'load'),{...fallback,code:'ENOTFOUND'});
+  const failed=(reason,worker=null,code=null)=>({phase:'load',code,reason,worker,message:'Failed during load'});
+  const foreign={get code(){throw Error(text);},get message(){throw Error(text);},get gpuWorker(){throw Error(text);}};
+  for(const e of [Error('cannot reach 10.1.2.3 now'),Error('user jane at myhost: ORCHID LANTERN 103487'),text,null,
+    {code:'SECRET_HOSTNAME',message:text},foreign]) assert.deepEqual(publicError(e,'load'),failed('other'));
+  const os=(message,code)=>Object.assign(Error(message),{code});
+  for(const [error,reason,code=null] of [
+    [Error('Wrong model artifact C:\\Users\\Jane Q Doe\\m.gguf'),'wrong-file'],[Error('Wrong GPU shard 2'),'wrong-file'],
+    [Error('Decoder exited: ggml_vulkan: vk::Queue::submit: ErrorDeviceLost'),'device-lost'],[Error('Decoder exited: '+text),'decoder-exited'],
+    [Error('device memory: out of memory'),'out-of-memory'],[Error('Insufficient GPU memory on Vulkan0'),'out-of-memory'],
+    [Error('Peer deadline exceeded'),'timeout'],[Error('Wrong expert reply or sequence'),'protocol-error'],[Error('Unexpected EOF in expert channel'),'connection-lost'],
+    [Error('The other GPU site failed'),'other-site'],[Error('Stopped by the operator'),'stopped'],
+    [os('read ECONNRESET','ECONNRESET'),'connection-lost','ECONNRESET'],[os('getaddrinfo ENOTFOUND myhost','ENOTFOUND'),'other','ENOTFOUND']
+  ]) assert.deepEqual(publicError(error,'load'),failed(reason,null,code),error.message);
+  // The same events behind the pipe of a local worker, with its real wording.
+  const worker=(cause,diag)=>blame(Error('GPU worker W2 (Vulkan1, routed layers 19-28): '+cause+' '+diag),2);
+  for(const [cause,diag,reason] of [['Unexpected EOF in expert channel','','worker-exited'],['write EPIPE','','worker-exited'],
+    ['Unexpected EOF in expert channel','moenet-segment: hipStreamSynchronize: device lost in /home/jane/x.cpp','device-lost'],
+    ['Unexpected EOF in expert channel','moenet-segment: device memory: out of memory','out-of-memory'],
+    ['Expert worker timed out','','timeout'],['Nonfinite expert reply','','protocol-error']])
+    assert.deepEqual(publicError(worker(cause,diag),'load'),failed(reason,2),cause+diag);
   let assertion;
   try {assert.equal(text,'b');} catch(e) {assertion=e;}
-  assert.deepEqual(publicError(assertion,'load'),{...fallback,code:'ERR_ASSERTION'});
+  assert.deepEqual(publicError(assertion,'load'),failed('assertion',null,'ERR_ASSERTION'));
+  assert.ok(failures.includes('other'));
+  // An older site gives no reason. A newer one can give one we don't know.
+  const through=error=>readPart(gzipSync(JSON.stringify(minimal({status:'failed',error}))),1).error;
   const old=minimal({status:'failed',error:{phase:text,code:'SECRET_HOSTNAME',message:'myhost 103487 '+text+'\n'+text}});
-  const clean={phase:'request',code:null,message:'Failed during request'};
-  assert.deepEqual(readPart(gzipSync(JSON.stringify(old)),1).error,clean);
+  const clean={phase:'request',code:null,reason:null,worker:null,message:'Failed during request'};
+  assert.deepEqual(through(old.error),clean);
+  assert.deepEqual(through({phase:'load',reason:text,worker:text}),failed('other'));
+  assert.deepEqual(through({phase:'load',reason:'power-cut',worker:3}),failed('other',3));
   assert.deepEqual(JSON.parse(gunzipSync(packPart(old))).error,clean);
   const main=minimal({role:'coordinator',site:0}),parts=[main,old];
   assert.deepEqual(JSON.parse(gunzipSync(packParts(parts))).parts[1].error,clean);
-  assert.deepEqual(readReport(JSON.stringify(combineParts(parts))).sites[1].error,clean);
+  const saved=readReport(JSON.stringify(combineParts([main,old].map(checkPart))));
+  assert.deepEqual(saved.sites[1].error,clean);
+  assert.match(render(saved),/Error on site 1 .*no reason given/);
 });
 
 test('draft tables bound counts, preserve replay and reject impossible rounds',()=>{
   const part=columns=>minimal({site:0,role:'coordinator',rounds:{columns:{draft:[3],accepted:[1],committed:[2],...columns}}});
   for(const bad of [{draft:[null]},{draft:[1.5]},{draft:[8]},{draft:[1e15]},{accepted:[4]},{accepted:[-1]},
     {committed:[0]},{committed:[5]},{trimmed:[3]},{ahead:[3]},{discarded:[-1]},{batch:[0]},{accepted:undefined}])
-    assert.throws(()=>checkPart(part(bad)),/Invalid run report/);
+    assert.deepEqual([checkPart(part(bad)).rounds,checkPart(part(bad)).dropped[0].table],[null,'rounds'],JSON.stringify(bad));
   assert.throws(()=>summarize([part({draft:[1e15]})]),/Invalid run report draft/);
   checkPart(part({draft:[0],accepted:[0],committed:[1]}));
   checkPart(part({accepted:[0],committed:[4]})); // forced replay
@@ -393,6 +450,88 @@ test('a combined report cannot substitute another request for our own part',asyn
   const incomplete=reports.filter(r=>!r.complete);
   assert.deepEqual(incomplete.map(r=>r.status).sort(),['failed','stopped']);
   for(const r of incomplete) assert.deepEqual(r.missing,[{site:0,reason:'invalid'}]);
+});
+
+// One site, as an older or newer release would pass its part on.
+async function handover(t,{sent=p=>p,returned=p=>p,rounds}={}) {
+  const dir=await mkdtemp(join(tmpdir(),'moenet-versions-')),log=[];
+  t.after(()=>rm(dir,{recursive:true,force:true}));
+  const open=(site,role)=>{
+    const r=new RunReporter({site,role,peer:true,dir:join(dir,role),log:x=>log.push(x)});
+    r.timing=false;
+    r.set({promptTokens:16,rows:16,maxDraft:7});
+    r.begin();
+    r.gpu(site,{layers:9});
+    r.batch({seq:1,pos:0,rows:16,at:performance.now()});
+    r.batch({seq:2,pos:16,rows:4,at:performance.now(),heldMs:3});
+    return r;
+  };
+  const main=open(0,'coordinator'),worker=open(1,'worker');
+  await main.conclude('ok',{rounds,result:{promptTokens:16,outputTokens:8,stop:'cap',firstTokenMs:10,wallMs:90}});
+  const part=await worker.conclude('ok'),wire=JSON.parse(JSON.stringify(sent(structuredClone(part))));
+  // What the worker sends has to be readable, whatever it added.
+  const seen=readPart(gzipSync(JSON.stringify(wire)),1);
+  const body=JSON.parse(gunzipSync(packParts([main.part(),seen])));
+  returned(body.parts[1]);
+  const packed=gzipSync(JSON.stringify(body));
+  await main.combine(packed);
+  await worker.combine(packed);
+  const load=async role=>readReport(await readFile((await reportFiles(join(dir,role))).at(-1),'utf8'));
+  return {main:await load('coordinator'),worker:await load('worker'),log};
+}
+
+test('sites of different releases still agree on a report when one knows more fields',async t=>{
+  // An earlier coordinator lacks dropped. Both versions can shorten by size.
+  for(const returned of [p=>{delete p.dropped;},p=>{p.batches=p.rounds=null;}]) {
+    const x=await handover(t,{returned});
+    assert.deepEqual([x.main.complete,x.worker.complete],[true,true],returned.toString());
+  }
+  const newer=await handover(t,{sent:p=>{p.fan=3;p.gpus[0].fan=4;p.batches.columns.fanMs=[1,2];return p;}});
+  assert.deepEqual([newer.main.complete,newer.worker.complete],[true,true]);
+  // An older worker: a newer coordinator adds fields to what it returns.
+  const older=await handover(t,{returned:p=>{p.fan=null;p.gpus[0].fan=null;p.batches.columns.fanMs=[1,2];}});
+  assert.deepEqual([older.main.complete,older.worker.complete],[true,true]);
+  assert.deepEqual(older.worker,older.main);
+  // Changed measurements or another request are still refused.
+  for(const returned of [p=>{p.gpus[0].layers=8;},p=>{p.gpus=[];},p=>{p.batches.columns.heldMs[1]=4;},p=>{p.batches.columns.pos=[0];},
+    p=>{delete p.gpus;},p=>{delete p.gpus[0].layers;},p=>{delete p.batches.columns.heldMs;},p=>{delete p.batches;},
+    p=>{p.batches.columns.gpu0Ms=[1,2];},p=>{p.batches.columns.gpu0Ms=[1];},p=>{p.dropped=[{table:'rounds',column:'ms'}];},
+    p=>{p.status='failed';},p=>{p.started=new Date(0).toISOString();},p=>{delete p.started;},p=>{p.id='0123456789abcdef';}]) {
+    const x=await handover(t,{returned});
+    assert.equal(x.worker.complete,false,returned.toString());
+    assert.deepEqual(x.worker.missing,[{site:0,reason:'invalid'}]);
+  }
+});
+
+test('only missing version extensions and the paired size fallback may shorten an echo',()=>{
+  const main=minimal({role:'coordinator',site:0});
+  const own=checkPart(minimal({status:'failed',machine:{cpus:4},error:{phase:'output',reason:'device-lost',worker:1,code:'EIO'},
+    dropped:[{table:'batches',column:'seq'}],rounds:{columns:{draft:[3],accepted:[2],committed:[3]}}}));
+  const returned=change=>{
+    const back=structuredClone(own);
+    change(back);
+    return readParts(gzipSync(JSON.stringify({parts:[main,back]})),own).parts[1];
+  };
+  const old=returned(p=>{delete p.dropped;delete p.error.reason;delete p.error.worker;});
+  assert.deepEqual([old.dropped,old.error.reason,old.error.worker,old.error.code,old.machine.cpus],[[],null,null,'EIO',4]);
+  assert.deepEqual(returned(p=>{p.error.future=text;p.rounds.columns.future=[1];}),own);
+  assert.equal(returned(p=>{p.batches=p.rounds=null;}).rounds,null);
+  for(const change of [p=>{delete p.machine;},p=>{delete p.error.code;},p=>{p.error.reason='timeout';},
+    p=>{p.error.worker=0;},p=>{p.dropped=[];},p=>{delete p.ended;},p=>{delete p.batches;p.rounds=null;}])
+    assert.throws(()=>returned(change),/own part/);
+});
+
+test('an impossible count costs its table on both sites and nothing else',async t=>{
+  const round={draft:3,accepted:3,committed:4,trimmed:0,ms:40};
+  const x=await handover(t,{rounds:[round,{...round,trimmed:undefined}]});
+  assert.deepEqual(x.worker,x.main);
+  assert.equal(x.main.complete,true);
+  const [main,worker]=x.main.sites;
+  assert.deepEqual(main.dropped,[{table:'rounds',column:'trimmed'}]);
+  assert.deepEqual([main.rounds,main.batches.columns.seq,main.gpus[0].layers,main.result.outputTokens,worker.dropped],[null,[1,2],9,8,[]]);
+  assert.equal(x.main.summary.speed.outputTokensPerSecond,87.5);
+  assert.match(render(x.main),/Left out on site 0 .*the rounds table, impossible value in trimmed/);
+  assert.deepEqual(x.log.filter(l=>/without the/.test(l)),['Run report without the rounds table, impossible value in trimmed']);
 });
 
 test('render distinguishes application round trips from Linux TCP metrics',()=>{
