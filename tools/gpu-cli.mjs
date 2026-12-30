@@ -20,7 +20,7 @@ import {defaultGpuPolicy,gpuDraftSelection} from './gpu-plan.mjs';
 const help=[
   'Moenet GPU trial. Use moenet.cmd on Windows or ./moenet on Linux.',
   '  --server --bind IP [--port N] [--profile iq2|mxfp4|mxfp4-q8] [--model-dir DIR] [--head FILE] [--coordinator-device Vulkan0]',
-  '  flash --help | flash run ROUTE.json LOCAL.json --out NEW_REPORT.json [--state DIR] [--wait]',
+  '  flash --help | flash run ROUTE.json LOCAL.json --out NEW_REPORT.json [--state DIR] [--wait | --once]',
   '  --join HOST --pin SHA256 --enroll-only [--port N] [--hostname NAME] [--state DIR] installs credentials without model sync.',
   '  --join HOST --pin SHA256 [--port N] [--profile iq2|mxfp4|mxfp4-q8] [--hostname NAME] [--worker-devices Vulkan0,Vulkan1]',
   '              [--model-dir DIR] [--sync-only | --allow-inference]',
