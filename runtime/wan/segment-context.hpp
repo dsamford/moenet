@@ -32,6 +32,21 @@ constexpr int warm_threshold=2048;
 constexpr int warm_reserve=16;
 constexpr int gpu_max_drafts=7;
 constexpr int deep_warm_reserve=40; // first rollback, then commits of 8 through 1
+// A prompt can end with any row count. Verification covers the widths up to a
+// full draft. Visit the wider ones too, when they fit after the prefix. Both
+// sites derive the prefix from the reserves above, so those must not change.
+// CPU tiles of 64 keep the short sequence.
+constexpr int warm_widest(int tile,int prefix,int drafts,int capacity) {
+    const int start=prefix?prefix:tile;
+    return tile<=16 && tile>drafts+2 && start+1+tile*(tile-1)/2<=capacity ? tile-1 : drafts+1;
+}
+// Fill, optional prefix, one rollback and one commit of every width.
+constexpr int warm_batches(int tile,int prefix,int drafts,int capacity) {
+    return 2+int(prefix!=0)+warm_widest(tile,prefix,drafts,capacity);
+}
+static_assert(warm_batches(8,16384,7,32768)==11 && warm_batches(8,16384,3,32768)==10);
+static_assert(warm_batches(16,16384,7,32768)==18 && warm_batches(16,32647,7,32768)==18);
+static_assert(warm_batches(16,32648,7,32768)==11 && warm_batches(64,0,3,4096)==6);
 inline int gpu_drafts() {
     const char *value=std::getenv("MOENET_GPU_DRAFTS");
     if(!value) return 3;

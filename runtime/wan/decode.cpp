@@ -153,7 +153,7 @@ struct Engine {
     // Warm the short tile, then the same tile at the actual prompt boundary.
     // The MTP head sees every commit width and a target rollback as well as
     // single-token draft logits. Position zero clears each stage on real input.
-    void warm(int tile,int prefix,int drafts=3) {
+    void warm(int tile,int prefix,int drafts,int widest) {
         require(head!=nullptr && tile>=8,"warm-up requires MTP");
         const auto start=Clock::now();
         const auto memory=llama_get_memory(ctx);
@@ -175,6 +175,12 @@ struct Engine {
             head->commit(ctx,xs,at,tile);
         }
         int pos=prefix?prefix:tile;
+        for(int rows=widest;rows>drafts+1;--rows) {
+            xs.assign(rows,token);
+            decode(xs,false,pos);
+            head->commit(ctx,xs,pos,rows);
+            pos+=rows;
+        }
         for(int i=0;i<drafts+2;++i) {
             const int rows=i==0?drafts+1:drafts+2-i;
             const int committed=i==0?1:rows;
@@ -542,9 +548,10 @@ int main(int argc,char **argv) {
         engine.split=split.get();
         const bool warmup=std::getenv("MOENET_WARMUP")!=nullptr;
         const int warm_prefix=warmup && strict?moenet_native::warm_prefix(context):0;
-        const int warm_batches=warmup?1+int(warm_prefix!=0)+drafts+2:0;
+        const int warm_batches=warmup?moenet_native::warm_batches(cp.n_batch,warm_prefix,drafts,context):0;
         const auto warm_start=Clock::now();
-        if(warmup) engine.warm(int(llama_n_batch(ctx.get())),warm_prefix,drafts);
+        if(warmup) engine.warm(cp.n_batch,warm_prefix,drafts,
+                               moenet_native::warm_widest(cp.n_batch,warm_prefix,drafts,context));
         const auto warm_ms=warmup?ms(warm_start):0.0;
         // Both coordinator contexts own target state. The MTP sidecar is separate.
         const auto target_cache=moenet_cache_bytes(ctx.get())+(split?moenet_cache_bytes(split->ctx.get()):0);

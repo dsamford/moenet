@@ -1,6 +1,6 @@
 import {gpuModel} from './gpu-model.mjs';
 import {spawn} from 'node:child_process';
-import {batchRows,contextSize,defaultRows,requestDeadline,gpuDraftWindow,gpuWarmReserve,maxGpuDraft} from './context.mjs';
+import {batchRows,contextSize,defaultRows,requestDeadline,gpuDraftWindow,gpuWarmBatches,gpuWarmReserve,maxGpuDraft} from './context.mjs';
 import {wanMarginal} from './wan-marginal.mjs';
 import {lookupProposal} from './wan-history.mjs';
 import {validateTape,replaySummary} from './gpu-experiment.mjs';
@@ -277,7 +277,7 @@ export async function openDecoder(file,threads,cluster,head,inputs=prompts,conte
     if((ready.returnHead??false)!==returnHead) throw Error('Native decoder return mode mismatch');
     if(ready.context!==context) throw Error('Rebuild the decoder for the requested context');
     checkPrefill(ready,pipeline,warmup,strict?rows:undefined);
-    if(warmPrefix&&(ready.warmupPrefix!==warmPrefix||ready.warmupBatches!==maxDraft+4))
+    if(warmPrefix&&(ready.warmupPrefix!==warmPrefix||ready.warmupBatches!==gpuWarmBatches({rows,maxDraft,warmPrefix,context})))
       throw Error('Native decoder did not confirm the long warm-up prefix');
     if(strictDevice&&(ready.gpuGuard!==1||ready.cpuProfile!=='automatic'||ready.reference!==false))
       throw Error('Strict GPU decoder required. Rebuild the native engine.');
