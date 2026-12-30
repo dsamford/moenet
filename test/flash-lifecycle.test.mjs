@@ -3,11 +3,12 @@ import assert from 'node:assert/strict';
 import {mkdtemp,readFile,readdir,rm,writeFile} from 'node:fs/promises';
 import {tmpdir} from 'node:os';
 import {join} from 'node:path';
-import {PassThrough} from 'node:stream';
+import {duplexPair,PassThrough} from 'node:stream';
 import {setTimeout as delay} from 'node:timers/promises';
 import {enrolledLink,flashDesk} from '../runtime/wan/flash-enrolled.mjs';
 import {flashPins} from '../runtime/wan/flash-expert-pins.mjs';
 import {openStage,runFlashSite} from '../runtime/wan/flash-runtime.mjs';
+import {serveFlashHop} from '../runtime/wan/flash-chain.mjs';
 import {createHash} from 'node:crypto';
 import {checkFiles} from '../runtime/wan/flash-hash.mjs';
 import {writeNext} from '../tools/flash-trial.mjs';
@@ -137,6 +138,65 @@ test('a loaded Flash stage serves one session after another with numbers that ke
   }
   assert.deepEqual(seen,[1,2,3,4,5,6]);
   assert.equal(await stage.close(),0);
+});
+
+// Two real stages with stand-in workers. The one named by FAULTY damages its second
+// reply. The parent checks a reply only once, so every kind has to stop there.
+const faultyReply=nativeRules.replace("'RDG4');[1,4096,7<<16,8]","'RDG4');[1,4096,7<<16|(process.env.TAIL?2:0),8]")
+  .replace('h.readUInt32LE(8)!==5','h.readUInt32LE(8)!==Number(process.env.BLOCK)')
+  .replace('writeSync(1,Buffer.concat([h,body]));',`const out=Buffer.concat([h,process.env.TAIL?body.subarray(0,body.length/3):body]);
+  body.writeFloatLE(1,0);out.writeFloatLE(1,16);
+  if(seq===2) (${String(function(out) {
+    const [kind,at]=(process.env.FAULT??'').split(' '),i=at==='last'?out.length-4:at==='middle'?16+4*Math.floor((out.length-16)/8):16;
+    if(kind==='value') out.writeFloatLE(Number(process.env.VALUE),i);
+    if(kind==='header') out.writeUInt32LE(out.readUInt32LE(Number(at))+1,Number(at));
+    if(kind==='short') {require('node:fs').writeSync(1,out.subarray(0,out.length-4));process.exit(0);}
+  })})(out);
+  for(let n=0;n<out.length;) n+=writeSync(1,out,n);`);
+test('a damaged reply of a Flash worker never reaches the next card or the other site',
+  {skip:process.platform==='win32',timeout:60000},async t=>{
+  const bin=await mkdtemp(join(tmpdir(),'moenet-faulty-'));
+  t.after(()=>rm(bin,{recursive:true,force:true}));
+  await writeFile(join(bin,nativeWorker()),faultyReply,{mode:0o755});
+  const size=flashCodec.wireSize(8,false,'float32'),cards=[{id:'lab/Vulkan1',last:3},{id:'lab/Vulkan2',last:4}];
+  const session={context:4096,rows:8,rollback:7,pipeline:2,format:'float32',sites:[{id:'lab',cards}]};
+  const frame=seq=>{
+    const b=Buffer.alloc(size);
+    b.write('MSG1');b.writeUInt32LE(seq,4);b.writeUInt32LE(3,8);b.writeUInt32LE((seq-1)*8*65536+8,12);
+    return b;
+  };
+  async function run(faulty,env) {
+    const seen=[0,0],stages=await Promise.all(cards.map(async({id},i)=>{
+      const stage=await openStage(bin,{args:[],blocks:[5+i],env:{...process.env,WIDTH:String((size-16)/8),BLOCK:String(5+i),
+        ...(i&&{TAIL:'1'}),...(faulty===i&&env)},w:{id:'Vulkan1',backend:'hip',index:0,path:'matrix'}},
+        session,{id,firstLayer:3+i,lastLayer:3+i,tail:i===1,budgetBytes:100});
+      return {...stage,forward(...args) {seen[i]++;return stage.forward(...args);}};
+    }));
+    const [decoder,pipe]=duplexPair();
+    let returned=0;
+    decoder.on('data',b=>{returned+=b.length;});
+    decoder.on('error',()=>{});
+    pipe.on('error',()=>{});
+    decoder.end(Buffer.concat([frame(1),frame(2)]));
+    try {
+      await serveFlashHop(session,0,{},stages,{pipe,timeout:20000});
+      await delay(5);
+      return {returned,seen};
+    } catch(error) {return {error,returned,seen};} finally {
+      decoder.destroy();
+      await Promise.all(stages.map(s=>s.close()));
+    }
+  }
+  const reply=flashCodec.wireSize(8,true,'float32');
+  assert.deepEqual(await run(),{returned:2*reply,seen:[2,2]});
+  const faults=[...['first','middle','last'].flatMap(at=>['NaN','Infinity','-Infinity'].map(VALUE=>[{FAULT:'value '+at,VALUE},/Nonfinite/])),
+    ...[0,4,8,12].map(at=>[{FAULT:'header '+at},/Wrong Flash reply or sequence/]),[{FAULT:'short'},/EOF/]];
+  for(const faulty of [0,1]) for(const [env,expect] of faults) {
+    const {error,returned,seen}=await run(faulty,env),what=JSON.stringify([faulty,env]);
+    assert.match(error?.message??'accepted',expect,what);
+    assert.ok(returned<=reply,what);
+    if(!faulty) assert.ok(seen[1]<=1,what);
+  }
 });
 
 test('the later reports of a worker never replace a file',async t=>{

@@ -281,7 +281,7 @@ export async function openStage(bin,spec,session,d,move,signal,onExit) {
     if(times) times.written=clock();
     const out=await read(bytes);
     if(times) {times.reply=clock();trace.stages.push(times);}
-    // serveFlashHop checks every value of the reply.
+    // serveFlashHop checks every value of the reply before anything uses it.
     if(!out.subarray(0,16).equals(head)) throw Error('Wrong Flash reply or sequence');
     frame.copy(out,0,0,16);
     return out;
