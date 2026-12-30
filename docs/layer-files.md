@@ -67,7 +67,7 @@ Files that are already there are checked and not sent again. More layers than th
 
 ### Steer the split
 
-Each run is planned again from the free memory of all GPUs and the optional `--layer-ms` costs. To move layers away from a GPU, lower its cap with `--vram-limit` on that site, for example `Vulkan0=28.5GB`. The coordinator logs the result as `Placement` and the worker as `Routed layers 12/16`.
+The planner rechecks free memory and uses available layer timings. On this branch [fully native sites](elastic-host.md) measure costs automatically, even when the enrolled GPU list is fixed. To move layers away from a GPU, lower its cap with `--vram-limit` on that site, for example `Vulkan0=28.5GB`. The coordinator logs the result as `Placement` and the worker as `Routed layers 12/16`.
 
 ### GPUs of different makes in one box
 
@@ -79,8 +79,8 @@ One worker site can use AMD, NVIDIA and Intel cards together. Select native work
 ./moenet --worker --profile mxfp4 --backend native --cache-only --allow-inference --resident --tail
 ~~~
 
-* The cards are part of the signed registration. To switch between selections, register each one once with its own `--state` folder and start the one you need.
-* Cards of different speed need measured layer times. The worker measures unknown models itself before the first session. `--server` accepts `--layer-ms` for the coordinator's own GPUs. Without it, the planner assumes the median of the worker cards.
+* A fixed GPU list is part of the signed registration. Give each fixed selection its own `--state` folder. For changes between requests on one Linux host, see [automatic discovery](elastic-host.md).
+* Fully native sites measure layer times on both hosts. Use `--layer-ms` on the server or a fixed worker only to override its own measurements. For older peers without measurements, see the [first-prompt calibration procedure](elastic-host.md).
 * The planner evens out the time per stage, which suits long prompts. Every extra card also adds a fixed time per round to the output. Leave out slow cards when output speed matters more.
 * Different makes round differently in the last digits. Tokens can agree while the logit hashes differ.
 

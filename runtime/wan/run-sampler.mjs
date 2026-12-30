@@ -104,10 +104,13 @@ export class RunSampler {
       // An asynchronous tick can finish after a resident request has changed.
       // A short request with no fresh sample should say so.
       const wall=performance.now(),times=cpuTimes(),samples=this.gpu;
-      if(this.platform==='linux') for(const c of this.cards) if(c.vendor==='amd') {
-        const sample=await amdSensors(c.root??amd(c.bus));
+      if(this.platform==='linux') {
+        // Sample independent cards on the same tick. A slow sensor on one
+        // board should not delay starting the reads on all following boards.
+        const cards=this.cards.filter(c=>c.vendor==='amd');
+        const values=await Promise.all(cards.map(c=>amdSensors(c.root??amd(c.bus))));
         if(!this.active||samples!==this.gpu) return;
-        this.#add(c,sample);
+        cards.forEach((card,i)=>this.#add(card,values[i]));
       }
       let ticks;
       if(this.platform==='linux') ticks=(await Promise.all([process.pid,...this.pids()].map(processTicks))).reduce((a,b)=>a+b,0);

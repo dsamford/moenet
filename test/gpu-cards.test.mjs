@@ -91,7 +91,7 @@ test('a missing NVIDIA driver library is named',async()=>{
   const run=cuda=>resolveWorkers(site(['Vulkan0']),async()=>[rtx5080],{platform,files,inventory:async()=>({backends:[{backend:'cuda',...cuda}]})});
   await assert.rejects(run({error:'library missing, or its GPU runtime is not installed',devices:[]}),e=>/NVIDIA driver 580 or newer/.test(e.message)&&!/--backend vulkan/.test(e.message));
   const [worker]=await run({error:null,devices:[{index:0,name:'x',arch:'sm_120',driver:'CUDA 13.3',paths:['matrix','dot','baseline','fp4'],deviceId:rtx5080.deviceId}]});
-  assert.deepEqual([worker.backend,worker.path,worker.experts,worker.measure],['cuda','matrix','int8',true]);
+  assert.deepEqual([worker.backend,worker.path,worker.experts],['cuda','matrix','int8']);
 });
 
 test('a mixed site needs times for every card',()=>{
@@ -111,9 +111,9 @@ test('a mixed site matches each card to its own native device and chip',async()=
   await assert.rejects(run('gfx900'),/Expected hip gfx906/);
 });
 
-test('a card of unknown speed is timed once per library, with every card of the site',async()=>{
+test('native cards are timed once per physical device and kernel, including homogeneous hosts',async()=>{
   const worker=(id,arch,extra)=>({id,backend:'hip',arch,path:'dot',driver:'HIP 7.16',index:0,pci:id,sha256:{library:'ab'},...extra});
-  const workers=()=>[worker('Vulkan0','gfx906',{measure:true}),worker('Vulkan1','gfx1201')];
+  const workers=()=>[worker('Vulkan0','gfx906'),worker('Vulkan1','gfx1201')];
   let runs=0;
   const time=async w=>{runs++;return w.arch==='gfx906'?{ms8:2.5,ms16:4}:{ms8:1,ms16:1.5};};
   const first=await measuredLayers(workers(),{},time);
@@ -123,8 +123,15 @@ test('a card of unknown speed is timed once per library, with every card of the 
   assert.equal(runs,2);
   await measuredLayers(workers().map(w=>({...w,sha256:{library:'cd'}})),first.times,time);
   assert.equal(runs,4);
-  // Known cards keep today's placement, and a Vulkan card can't be timed this way.
-  assert.equal(await measuredLayers([worker('Vulkan0','gfx1201')],{},time),undefined);
+  const same=[worker('Vulkan0','gfx1201'),worker('Vulkan1','gfx1201')];
+  const hip=await measuredLayers(same,{},time);
+  assert.equal(hip.value,'Vulkan0=1:1.5,Vulkan1=1:1.5');
+  assert.equal(runs,6);
+  const bad=Object.keys(hip.times)[1];
+  hip.times[bad].ms16=0;
+  await measuredLayers(same,hip.times,time);
+  assert.equal(runs,7,'a corrupt entry triggers only one recheck');
+  await assert.rejects(measuredLayers(same,{},async()=>({ms8:1,ms16:Infinity})),/Invalid layer time/);
   assert.equal(await measuredLayers([workers()[0],{id:'Vulkan1',backend:'vulkan'}],{},time),undefined);
   const run=async(exe,args)=>({stdout:args.includes('--layer-time')?'{"kind":"moenet-layer-time-v1","ms8":2,"ms16":0}\n':''});
   await assert.rejects(layerTime(workers()[0],{bin:'/x',platform:'linux',run}),/Invalid layer time/);
@@ -169,7 +176,7 @@ test('an Arc Pro B70 and a B50 are told apart by PCI address and chip',async()=>
     inventory:async()=>({kind:'moenet-native-info-v1',backends:[{backend:'sycl',error:null,devices}]})});
   // The two lists need not have the same order.
   const workers=await run(native(0,'intel_gpu_bmg_g31',b70.deviceId),native(1,'intel_gpu_bmg_g21',b50.deviceId));
-  assert.deepEqual(workers.map(w=>[w.id,w.index,w.arch,w.measure]),[['Vulkan0',1,'intel_gpu_bmg_g21',true],['Vulkan1',0,'intel_gpu_bmg_g31',true]]);
+  assert.deepEqual(workers.map(w=>[w.id,w.index,w.arch]),[['Vulkan0',1,'intel_gpu_bmg_g21'],['Vulkan1',0,'intel_gpu_bmg_g31']]);
   await assert.rejects(run(native(0,'intel_gpu_bmg_g21',b70.deviceId),native(1,'intel_gpu_bmg_g21',b50.deviceId)),/Expected sycl intel_gpu_bmg_g31/);
   assert.throws(()=>admitCard(b70,'linux','Vulkan1',{backend:'vulkan'}),/Arc Pro B70 card. It needs --backend native/);
 });

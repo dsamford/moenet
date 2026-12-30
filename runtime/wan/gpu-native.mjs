@@ -77,7 +77,9 @@ async function sha256(path) {
 
 // Identify the exact files. A packaged release must match its own manifest.
 export async function nativeFiles(backend,{bin=gpuBin(),bundle=bundleFile,platform=process.platform}={}) {
-  const pinned=existsSync(bundle)?JSON.parse(await readFile(bundle,'utf8')).sha256:undefined;
+  const packaged=existsSync(bundle);
+  const pinned=packaged?JSON.parse(await readFile(bundle,'utf8'))?.sha256:undefined;
+  if(packaged&&(!pinned||typeof pinned!=='object'||Array.isArray(pinned))) throw Error('Missing native file manifest');
   const result={};
   for(const [key,name] of [['worker',nativeWorker(platform)],['library',libraryName(backend,platform)]]) {
     const path=join(bin,name);
@@ -96,7 +98,8 @@ const runtimes={cuda:'NVIDIA driver 580 or newer with its CUDA library, libcuda.
 
 function candidates(inventory) {
   const found=[],problems=[];
-  for(const {backend,error,devices} of inventory.backends) {
+  for(const record of inventory.backends) {
+    const {backend,error,devices}=record??{};
     if(!backends.includes(backend)) continue; // The CPU reference is never a live worker.
     if(error||!Array.isArray(devices)) {
       problems.push(backend+': '+(error||'no device list')+(runtimes[backend]?'. It needs '+runtimes[backend]:''));
@@ -104,10 +107,11 @@ function candidates(inventory) {
     }
     if(!devices.length) problems.push(backend+': no supported device'+(runtimes[backend]?'. It needs '+runtimes[backend]:''));
     for(const d of devices) {
-      if(!Number.isSafeInteger(d.index)||d.index<0||!Array.isArray(d.paths)) throw Error('Invalid native GPU inventory');
-      const pci=pciAddress(d.deviceId);
+      // Inspect the selected device below. An unusable entry elsewhere in
+      // this host's inventory must not disable a healthy, independent GPU.
+      const pci=pciAddress(d?.deviceId);
       if(pci) found.push({...d,backend,pci});
-      else problems.push(backend+': device '+d.index+' has no PCI address');
+      else problems.push(backend+': device '+(d?.index??'?')+' has no PCI address');
     }
   }
   return {found,problems};
@@ -132,11 +136,15 @@ export function matchNative(choice,vulkan,inventory,site,platform) {
     }
     if(native.length>1) throw Error('More than one native device matches '+id);
     const [{backend,paths,arch,driver,index}]=native;
-    const path=experts==='nvfp4'?paths.find(p=>p===nvfp4Path):paths.find(p=>!p.startsWith(nvfp4Path));
+    if(!Number.isSafeInteger(index)||index<0||index>=65535||!Array.isArray(paths)||
+       !paths.every(p=>typeof p==='string')||found.some(d=>d!==native[0]&&d.backend===backend&&d.index===index))
+      throw Error('Invalid native GPU inventory for '+id);
+    const path=experts==='nvfp4'?paths.find(p=>p===nvfp4Path):paths.find(p=>['matrix','dot','baseline'].includes(p));
     if(!path) throw Error(experts==='nvfp4'?
       'NVFP4 expert inputs need a Blackwell GPU with FP4 matrix units. '+id+' ('+name+', '+arch+') has none. Use --experts int8':
       'No int8 kernel path for '+id);
     // A worker reads only the entry of its own card. The others name a missing device.
+    if(!/^Vulkan(0|[1-9]\d*)$/.test(id)||Number(id.slice(6))>=65535) throw Error('Invalid Vulkan device ordinal');
     const ordinal=Number(id.slice(6)),slots=Array(ordinal+1).fill(65535);
     slots[ordinal]=index;
     return {id,backend,path,experts,arch,driver,index,pci,slots:slots.join(',')};
@@ -150,31 +158,34 @@ export async function resolveWorkers(config,vulkan,{inventory=nativeInventory,fi
   if(choice.every(w=>w.backend==='vulkan')) return choice;
   const listed=await vulkan(),workers=matchNative(choice,listed,await inventory(),config.site,platform),hashes={};
   for(const w of workers) if(isNative(w)) {
-    if(checkNative(listed.find(g=>g.id===w.id),config.site,w,platform).measure) w.measure=true;
+    checkNative(listed.find(g=>g.id===w.id),config.site,w,platform);
   }
   for(const {backend} of workers) if(backend!=='vulkan') hashes[backend]??=await files(backend);
   return workers.map(w=>w.backend==='vulkan'?w:{...w,sha256:hashes[w.backend]});
 }
 
 // Time one card with the self-test's generated blocks. They take less than 2 GB.
-export async function layerTime({backend,path,index},{bin=gpuBin(),platform=process.platform,run=promisify(execFile)}={}) {
+export async function layerTime({backend,path,index},{bin=gpuBin(),platform=process.platform,run=promisify(execFile),timeout=600000}={}) {
   const exe=join(bin,'moenet-native-check'+(platform==='win32'?'.exe':''));
   const {stdout}=await run(exe,['--backend',backend,'--path',path,'--device',String(index),'--layer-time'],
-    {windowsHide:true,timeout:600000,env:nativeEnvironment()});
+    {windowsHide:true,timeout,killSignal:'SIGKILL',env:nativeEnvironment()});
   const {kind,ms8,ms16}=JSON.parse(stdout||'{}');
   if(kind!=='moenet-layer-time-v1'||![ms8,ms16].every(x=>Number.isFinite(x)&&x>0)) throw Error('Invalid layer time');
   return {ms8,ms16};
 }
 
-// The --layer-ms value for a site with a card of unknown speed, or undefined. Every
-// card is timed the same way, since the times are only compared with each other.
-// `saved` holds earlier results. A new library, driver or path is timed again.
+// Compare complete native sites in the same units, even when every GPU
+// on a host is identical. Vulkan does not support the native checker.
+const validTime=t=>[t?.ms8,t?.ms16].every(x=>Number.isFinite(x)&&x>0&&x<=600000);
 export async function measuredLayers(workers,saved={},time=layerTime) {
-  if(!workers.some(w=>w.measure)||!workers.every(isNative)) return undefined;
+  if(!workers.length||!workers.every(isNative)) return undefined;
   const times={},parts=[];
   for(const w of workers) {
     const key=[w.sha256.library,w.arch,w.driver,w.path,w.pci].join(' ');
-    const {ms8,ms16}=times[key]=saved[key]??await time(w);
+    const cached=saved?.[key];
+    const value=validTime(cached)?cached:await time(w);
+    if(!validTime(value)) throw Error('Invalid layer time for '+w.id);
+    const {ms8,ms16}=times[key]=value;
     parts.push(w.id+'='+ms8+':'+ms16);
   }
   return {times,value:parts.join(',')};

@@ -59,17 +59,18 @@ NATIVE_BUILD = ("moenet-segment-native.exe", "moenet-native-check.exe", "moenet_
 REQUIRED = {
     "LICENSE", "THIRD_PARTY_NOTICES.md", "package.json", "docs/gpu-quickstart.md", "docs/late-shaders.md",
     "docs/native-windows.md", "docs/native-backends.md", "docs/native-sycl.md", "docs/linux-vulkan.md", "docs/mi50.md", "docs/layer-files.md",
+    "docs/elastic-host.md", "docs/mixed-gpu-placement.md",
     "packaging/moenet.cmd", "packaging/moenet", "runtime/text.mjs", "runtime/wan.mjs",
     "tools/compare-text.mjs", "tools/native-long.mjs", "tools/native-parity.mjs",
     "tools/paired-long.json", "tools/residential.json", "results/native-stage-16384.json",
     "tools/gpu-benchmark.mjs", "tools/gpu-quality.mjs",
-    "tools/quality-cases.mjs", "tools/gpu-quality-suite.mjs", "docs/gpu-quality-suite.md",
+    "tools/brief-renderer.mjs", "tools/compliant-handover.mjs", "tools/history-workloads.mjs", "tools/quality-cases.mjs", "tools/gpu-quality-suite.mjs", "docs/gpu-quality-suite.md",
     "tools/gpu-plan.mjs", "tools/gpu-sites.mjs", "tools/gpu-setup.mjs",
     "docs/gpu-return-comparison.md", "runtime/wan/wan-history.mjs", "tools/gpu-return-comparison.mjs",
     "docs/gpu-depth-experiments.md", "docs/gpu-telemetry.md",
     "tools/gpu-cli.mjs", "tools/gpu-registration.mjs", "runtime/wan/gpu-transfer.mjs",
     "runtime/wan/wan-depth.mjs", "runtime/wan/wan-marginal.mjs", "runtime/wan/gpu-experiment.mjs", "runtime/wan/gpu-site.mjs", "runtime/wan/gpu-bin.mjs", "runtime/wan/gpu-env.mjs",
-    "runtime/wan/gpu-native.mjs", "runtime/wan/gpu-cards.mjs", "runtime/wan/run-report.mjs", "runtime/wan/run-sampler.mjs", "tools/gpu-report.mjs",
+    "runtime/wan/gpu-discovery.mjs","runtime/wan/elastic-placement.mjs","runtime/wan/elastic-pool.mjs","runtime/wan/gpu-native.mjs", "runtime/wan/gpu-cards.mjs", "runtime/wan/run-report.mjs", "runtime/wan/run-sampler.mjs", "tools/gpu-report.mjs",
     "runtime/wan/wan-cost.mjs", "runtime/wan/cuda-coordinator.mjs", "docs/wan-cost.md", "docs/verified-ahead.md", "tools/wan-fit.mjs",
     "runtime/wan/lanes.mjs", "runtime/wan/gpu-memory.mjs", "runtime/wan/gpu-model.mjs", "runtime/wan/split.mjs",
     "runtime/wan/layer-files.mjs", "runtime/wan/layer-hashes.mjs", "tools/gpu-layers.mjs",
@@ -104,9 +105,15 @@ def snapshot(oid):
         raise SystemExit("Source snapshot does not match the regular file allowlist")
     # The quickstart becomes the package README. Keep the native guides next
     # to each other and adjust their links back to the relocated quickstart.
-    files["README.md"] = files.pop("docs/gpu-quickstart.md").replace(b"](native-", b"](docs/native-").replace(b"](layer-files.md", b"](docs/layer-files.md").replace(b"](mi50", b"](docs/mi50")
-    for guide in ("docs/native-windows.md", "docs/native-backends.md", "docs/native-sycl.md", "docs/linux-vulkan.md", "docs/mi50.md", "docs/wan-cost.md"):
+    files["README.md"] = files.pop("docs/gpu-quickstart.md")
+    for guide in sorted(path for path in files if path.startswith("docs/") and path.endswith(".md")):
+        files["README.md"] = files["README.md"].replace(b"](" + Path(guide).name.encode(), b"](" + guide.encode())
         files[guide] = files[guide].replace(b"](gpu-quickstart.md", b"](../README.md")
+    # Keep references to source-only material pinned to the release commit.
+    for page in ("gpu-placement.md", "expert-layers.md", "gpu-sites.md"):
+        local = b"](" + page.encode()
+        remote = f"](https://github.com/dsamford/moenet/blob/{oid}/docs/{page}".encode()
+        files["docs/mixed-gpu-placement.md"] = files["docs/mixed-gpu-placement.md"].replace(local, remote)
     files["notices/LICENSE-llama.cpp"] = (LLAMA / "LICENSE").read_bytes()
     for name in ("jsonhpp", "shaderc"):
         files[f"notices/LICENSE-{name}"] = (LLAMA / f"licenses/LICENSE-{name}").read_bytes()

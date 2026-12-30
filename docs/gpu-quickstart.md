@@ -4,6 +4,8 @@ One TCP port connects a Windows RTX 5090 coordinator to one Linux host with one 
 
 **Testing alpha.12 on the RTX 5090 and both R9700s?** If already enrolled with MXFP4, [start a native session](#start-a-native-session) and [compare fixed three with adaptive](#compare-fixed-three-with-adaptive). For a new MXFP4 deployment, follow [the model preparation steps](#native-mxfp4-experts). Sections 2–4 below use IQ2, the default profile.
 
+**Running this branch from source?** Follow the [mixed Linux host trial](elastic-host.md) for automatic native GPU timing on both sites. You can keep the enrolled GPU list or let Linux discover available devices between requests.
+
 **Comparing return size and history drafting?** Follow the [tail sync and comparison guide](https://github.com/dsamford/moenet/blob/v0.1.0-alpha.12/docs/gpu-return-comparison.md) for the one-time 311 MB transfer and resident session. The server defaults to full returns. Use `--draft marginal` or `--draft history` with `--return full` or `--return head` to compare each change.
 
 ## 1. Extract the matching packages

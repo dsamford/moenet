@@ -5,6 +5,24 @@ import {execFile} from 'node:child_process';
 import {promisify} from 'node:util';
 import {join} from 'node:path';
 
+export function parseVramLimit(value) {
+  if(value==='auto') return {};
+  if(typeof value!=='string'||value.length>512) throw Error('Invalid --vram-limit');
+  const limits={};
+  for(const item of value.split(',')) {
+    const match=/^(Vulkan(?:0|[1-9]\d*))=(\d+)(?:\.(\d{1,9}))?(B|MB|MiB|GB|GiB)?$/.exec(item);
+    if(!match) throw Error('Expected --vram-limit Vulkan0=23GB,Vulkan1=24GiB or auto');
+    const [,id,whole,fraction='',unit='B']=match;
+    if(Object.hasOwn(limits,id)) throw Error('Repeated --vram-limit device '+id);
+    const factor={B:1n,MB:1000000n,MiB:1048576n,GB:1000000000n,GiB:1073741824n}[unit];
+    const bytes=BigInt(whole+fraction)*factor,scale=10n**BigInt(fraction.length);
+    if(bytes<=0n||bytes%scale||bytes/scale>BigInt(Number.MAX_SAFE_INTEGER))
+      throw Error('Expected a positive whole number of bytes for '+id);
+    limits[id]=Number(bytes/scale);
+  }
+  return limits;
+}
+
 export function pciAddress(value) {
   const m=/^(?:0000)?([a-f0-9]{4}:[a-f0-9]{2}:[a-f0-9]{2}\.[0-7])$/i.exec(value);
   return m?.[1].toLowerCase();

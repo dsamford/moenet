@@ -9,7 +9,7 @@ import {readFile} from 'node:fs/promises';
 import {openDecoder,mtp} from '../../runtime/wan/decoder.mjs';
 import {gpuBin} from '../../runtime/wan/gpu-bin.mjs';
 import {resolveWorkers} from '../../runtime/wan/gpu-native.mjs';
-import {prepareCache} from '../../runtime/wan/gpu-transfer.mjs';
+import {prepareCache,prepareLayerCache} from '../../runtime/wan/gpu-transfer.mjs';
 import {coordinatorFor} from '../../runtime/wan/cuda-coordinator.mjs';
 import {launch,startCluster} from '../../runtime/wan/transport.mjs';
 import {profiles} from '../../runtime/wan/network.mjs';
@@ -23,17 +23,24 @@ import {stageFixture} from '../native-long.mjs';
 if(process.platform!=='win32') throw Error('Requires the Windows CUDA build');
 const example=JSON.parse(await readFile(new URL('../../examples/gpu-windows-2gpu.json',import.meta.url)));
 const probe=process.argv[2]==='--replay'?JSON.parse(await readFile(process.argv[3],'utf8')):undefined;
-const root=process.argv[probe?4:2]??join(process.env.LOCALAPPDATA,'Moenet/models');
+const layerFiles=process.argv[2]==='--layers';
+const root=process.argv[probe?4:layerFiles?3:2]??join(process.env.LOCALAPPDATA,'Moenet/models');
 const dir=join(root,'phase0/chain4-mxfp4');
 const head=join(root,'mtp-NemoChonk-Nano-95B-A7B-Preview-MXFP4.gguf');
-const config={...example,dir,head,profile:'mxfp4',backend:'native',layerCounts:[1,13,14]};
+const config={...example,dir,head,...(layerFiles&&{layerFiles}),profile:'mxfp4',backend:'native',layerCounts:[1,13,14]};
 const pipeline=12,rows=16,prompt=probe?16384:2112;
 const {owners,context}=siteConfig(config,16384,4096,{rows,depth:pipeline,draftMode:probe?'adaptive':'ahead'});
 const {stdout}=await promisify(execFile)(join(gpuBin(),'moenet-vulkan-info.exe'),[],{windowsHide:true});
 const {devices}=JSON.parse(stdout);
 const workers=await resolveWorkers(config,async()=>devices);
 const binding=coordinatorFor(config.windowsDevice,workers,devices,{...process.env,MOENET_COORDINATOR:'cuda'});
-const cache=await prepareCache(config,mtp,true);
+const cache=layerFiles?await prepareLayerCache(config):await prepareCache(config,mtp,true);
+const model=join(dir,layerFiles?'layer-01.gguf':'segment-0.gguf');
+if(layerFiles) {
+  const {layerIndex}=await import('../../runtime/wan/layer-files.mjs');
+  const [first]=layerIndex('mxfp4').layers;
+  await cache.verify(model,first.bytes,first.sha256);
+}
 await cache.recheck();
 assert.deepEqual(owners[0].blocks,[3]);
 const inputs=probe?(await stageFixture(prompt,4096,true)).inputs:{check:'x'+' apple'.repeat(prompt-2)};
@@ -49,7 +56,7 @@ async function run(overlap,mode=binding.draftKernels) {
   let measuring=false,number=0;
   let worker,hub,decoder;
   try {
-    worker=launch({...owners[0],warmPrefix:prompt},join(dir,'segment-0.gguf'),2,{native:workers[0]});
+    worker=launch({...owners[0],warmPrefix:prompt},model,2,{native:workers[0],...(layerFiles&&{layerFiles:[model]})});
     await worker.ready();
     const route={depth:pipeline,localPipe:true,begin(){return {finish(){return {}}};},
       compute(frame,info) {
