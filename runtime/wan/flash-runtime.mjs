@@ -17,7 +17,7 @@ import {flashWaitMs} from './flash-enrolled.mjs';
 import {planFlashDistributed} from './flash-placement.mjs';
 import {checkFiles,hashThreads} from './flash-hash.mjs';
 import {clock,hopTracing} from './flash-hops.mjs';
-import {reader,validateReply} from './transport.mjs';
+import {reader} from './transport.mjs';
 import {gpuTimingEnabled,nativeEnvironment} from './gpu-env.mjs';
 import {deviceMemory,parseVramLimit,pciAddress} from './gpu-memory.mjs';
 import {knownCard} from './gpu-cards.mjs';
@@ -267,17 +267,22 @@ export async function openStage(bin,spec,session,d,move,signal,onExit) {
   finally {signal?.removeEventListener('abort',cancel);}
   return {id:d.id,pid:child.pid,memory,close,begin(report) {base=last;observe=report;},async forward(frame,{seq,rows,trace}) {
     const times=trace&&{id:d.id,start:clock()};
-    const input=Buffer.from(frame);
+    // The body goes out as it is. Only the header differs for this worker.
+    const head=Buffer.from(frame.subarray(0,16));
     last=base+seq;
-    input.writeUInt32LE(last,4);
-    input.writeUInt32LE(blocks[0],8);
+    head.writeUInt32LE(last,4);
+    head.writeUInt32LE(blocks[0],8);
     const bytes=flashCodec.wireSize(rows,d.tail,'float32');
     if(times) {hops=trace.hops;times.seq=last;times.copied=clock();}
-    await send(child.stdin,input);
+    child.stdin.cork();
+    const sent=Promise.all([send(child.stdin,head),send(child.stdin,frame.subarray(16))]);
+    child.stdin.uncork();
+    await sent;
     if(times) times.written=clock();
     const out=await read(bytes);
     if(times) {times.reply=clock();trace.stages.push(times);}
-    validateReply(input.subarray(0,16),out,bytes);
+    // serveFlashHop checks every value of the reply.
+    if(!out.subarray(0,16).equals(head)) throw Error('Wrong Flash reply or sequence');
     frame.copy(out,0,0,16);
     return out;
   }};
