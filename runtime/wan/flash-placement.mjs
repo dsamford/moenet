@@ -254,9 +254,12 @@ function peerPools(cards) {
 // Match the largest deficit first to the smallest adequate free slot.
 // Recipients are interchangeable within one pool. No GPU takes part in
 // more than one transfer. A negative slot denotes units to offload.
-function match(slots) {
+function match(slots,balance=false) {
   const sources=slots.filter(s=>s.units<0).sort((a,b)=>a.units-b.units);
   const targets=slots.filter(s=>s.units>0).sort((a,b)=>a.units-b.units);
+  // At final placement the largest recipient can afford any smaller
+  // deficit still in the queue. Keep the generic feasibility pass cheap.
+  if(balance) targets.sort((a,b)=>b.device.spareBytes-a.device.spareBytes);
   const pairs=[];
   for(const source of sources) {
     const k=targets.findIndex(t=>t.units>=-source.units);
@@ -307,7 +310,7 @@ function pairedLayout(cards,pools,price) {
   for(const state of frontier) if(state.end===n) return state.parts;
 }
 
-function redistribute(cards,pools,base) {
+function redistribute(cards,pools,base,balance) {
   const price=costs(base,cards);
   const parts=pairedLayout(cards,pools,price);
   if(!parts) return;
@@ -319,9 +322,17 @@ function redistribute(cards,pools,base) {
   for(const pool of new Set(pools)) {
     if(!pool) continue;
     const slots=parts.flatMap(({i,units},j)=>pools[i]===pool&&units?[{device:devices[j],units}]:[]);
-    for(const [source,target] of match(slots)) {
+    for(const [source,target] of match(slots,balance)) {
       const a=source.device,b=target.device;
-      const experts=-source.units*expertUnit,bytes=experts*expertBytes;
+      // New routes trade expert storage in whole kernel tiles. Maximize
+      // the smaller post-load margin of this pair, keeping the smaller
+      // move on ties. Previously signed routes retain the original cuts.
+      let units=-source.units;
+      if(balance) {
+        const margin=n=>Math.min(a.spareBytes+n*unitBytes,b.spareBytes-n*unitBytes);
+        while(units<target.units&&margin(units+1)>margin(units)) units++;
+      }
+      const experts=units*expertUnit,bytes=experts*expertBytes;
       expertMoves.push({site:a.site,from:a.id,to:b.id,layer:a.lastLayer,firstExpert:g.experts-experts,experts,bytes});
       for(const [device,delta] of [[a,-bytes],[b,bytes]]) {
         device.weightBytes+=delta;
@@ -349,7 +360,7 @@ export function planFlashDistributed(input={}) {
   const cards=fromSites(input.sites).map(d=>({...d,budgetBytes:Math.min(d.freeBytes,d.vramLimitBytes??Infinity)}));
   const pools=peerPools(cards);
   if(whole.fits||!pools.some(p=>p?.indices.length>1)) return {...whole,expertMoves:[]};
-  const allocated=redistribute(cards,pools,whole);
+  const allocated=redistribute(cards,pools,whole,input.balancePeers===true);
   if(!allocated) return {...whole,expertMoves:[]};
   const {closest,...base}=whole;
   return {...base,...allocated,fits:true,wholeLayerShortageBytes:closest.shortageBytes};

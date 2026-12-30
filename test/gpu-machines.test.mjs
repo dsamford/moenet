@@ -2,26 +2,40 @@
 // with the real server, worker and site runner. The GPUs and the decoder are
 // stand-ins, the model files are empty and have only their size.
 import test from 'node:test';
+import {execFile} from 'node:child_process';
+import {promisify} from 'node:util';
+import {fileURLToPath} from 'node:url';
 import {placeholder} from './gpu-placeholder.mjs';
 import assert from 'node:assert/strict';
 import {createHash} from 'node:crypto';
 import {once} from 'node:events';
-import {mkdir,mkdtemp,readFile,rm,writeFile} from 'node:fs/promises';
-import {createConnection,createServer} from 'node:net';
+import {cp,mkdir,mkdtemp,readFile,rm,writeFile} from 'node:fs/promises';
+import {createConnection,createServer,Server,Socket} from 'node:net';
 import {tmpdir} from 'node:os';
 import {join} from 'node:path';
 import {connect as connectTls} from 'node:tls';
 import {setTimeout as delay} from 'node:timers/promises';
 import {layerFile,layerIndex} from '../runtime/wan/layer-files.mjs';
 import {heldLayers} from '../runtime/wan/gpu-transfer.mjs';
+import {workerSummary} from '../runtime/wan/gpu-native.mjs';
 import {limit,send} from '../runtime/wan/peer.mjs';
 import {gpuPlan,remoteCards,siteConfig,siteLayers} from '../tools/gpu-plan.mjs';
 import {chooseChain,describeChain,reviewChain} from '../tools/gpu-chain-plan.mjs';
-import {control,joinServer,startServer} from '../tools/gpu-registration.mjs';
+import {control,joinFlash,joinServer,startServer} from '../tools/gpu-registration.mjs';
 import {compare,readReport,render,reportFiles} from '../tools/gpu-report.mjs';
 import {runSite} from '../tools/gpu-sites.mjs';
 import {PeerSite} from '../tools/gpu-peer-links.mjs';
 import {calculator,standInDecoder} from './chain-fakes.mjs';
+import {duplexPair} from 'node:stream';
+import {flashCodec} from '../runtime/wan/flash-codec.mjs';
+import {serveFlashHop} from '../runtime/wan/flash-chain.mjs';
+import {flashPins} from '../runtime/wan/flash-expert-pins.mjs';
+import {flashRoute,runFlashSite} from '../runtime/wan/flash-runtime.mjs';
+import {reader} from '../runtime/wan/transport.mjs';
+
+const flashSnapshot=JSON.parse(await readFile(new URL('../examples/flash-lab.json',import.meta.url)));
+flashSnapshot.context=32768;
+for(const [s,{devices}] of flashSnapshot.sites.entries()) for(const [i,d] of devices.entries()) d.pci='0000:'+s+i+':00.0';
 
 process.env.MOENET_GPU_TIMING='0';
 const host='127.0.0.1',profile='mxfp4-q8',GiB=2**30,tokens=4096;
@@ -188,18 +202,22 @@ async function lab(t,{free={},fault={},server:serverOptions={},segments=false,pe
   const cardsOf=(cfg,name)=>names(cfg).map((id,i)=>({id,name:'AMD Radeon AI PRO R9700',freeBytes:Math.round((free[name]??31)*GiB),totalBytes:32*GiB}));
   const fakes=name=>({
     async check(config,n,_check,cache,cap,limits) {
+      await fault.check?.(name);
       const site=siteConfig(config,n,cap,limits);
       site.verifyShard=async part=>{seen.push([name,part]);return true;};
+      const local=fault.native&&names(config).map(id=>fault.native(name,id));
+      if(local) site.natives=Object.fromEntries(local.map(w=>[w.id,w]));
       const plan=gpuPlan(n,remoteCards(config),profile,config.layerCounts,cap,limits.rows,limits.draftMode,limits.returnHead,[],limits.policy,siteLayers(config));
-      return {plan,site,manifest:layerIndex(profile),gpu:plan.sites[config.site].gpus.map((g,i)=>({...cardsOf(config,name)[i],worker:g.index})),workers:names(config).map(id=>({id,backend:'vulkan'}))};
+      return {plan,site,manifest:layerIndex(profile),gpu:plan.sites[config.site].gpus.map((g,i)=>({...cardsOf(config,name)[i],worker:g.index})),workers:local?.map(workerSummary)??names(config).map(id=>({id,backend:'vulkan'}))};
     },
     worker:(owner,_file,_threads,options)=>calculator(owner,{tail:Boolean(options.tailPath),onFrame:f=>fault.frame?.(name,f)}),
     decoder:standInDecoder({onRound:i=>fault.round?.(i)}),
     inventory:async(config,plan)=>cardsOf(config,name).map((c,i)=>({...c,worker:plan.sites[config.site].gpus[i].index}))
   });
-  const cache=async cfg=>({held:await heldLayers(cfg.dir,cfg.profile),verifyMs:1,reusedBytes:0,fullCache:false,async recheck(){}});
+  const cache=async cfg=>({held:await heldLayers(cfg.dir,cfg.profile),verifyMs:1,reusedBytes:0,fullCache:false,async recheck(){},async verify() {throw Error('Reached the model files');}});
   const hooks=name=>({peerOptions,log:line=>logs.push(name+': '+line),prepareLayers:cache,prepare:async()=>({reusedBytes:1,verifyMs:1,fullCache:false,async recheck(){}}),probe:async cfg=>cardsOf(cfg,name).map((c,i)=>({...c,card:fault.card?.(name,i)})),marks:async cfg=>fault.marks?.(name),
-    run:(args,channel)=>runSite(args,channel,fakes(name)),
+    ...(fault.native&&{resolveLocal:async cfg=>names(cfg).map(id=>fault.native(name,id)),testLocal:async(list,_file,{mayTest}={})=>{if(mayTest===false) fault.rechecked?.(name);return list;},time:async()=>({ms8:1,ms16:1.5})}),
+    runFlash:fault.runFlash,beating:fault.beating,...(!(fault.realStart&&name==='coordinator')&&{run:(args,channel)=>runSite(args,channel,fakes(name))}),
     sendFiles:async()=>({transferredBytes:0,reusedBytes:0}),receiveFiles:async()=>({transferredBytes:0,reusedBytes:0}),
     async sendLayer(socket,read,_dir,o) {fault.transfer?.(o);sent.push(o.parts);await send(socket,Buffer.from([o.parts.length,...o.parts]));return {transferredBytes:o.parts.length,reusedBytes:0};},
     async receiveLayer(_socket,read,to,{assigned,held=[]}) {
@@ -368,6 +386,81 @@ test('unequal cards without layer times are named, and a machine that would refu
   await control(l.state,{command:'release',id:used});
 });
 
+// The first session of a Vulkan card runs a block test before the site answers.
+test('a machine that prepares for longer than the silence limit is still waited for',async t=>{
+  const l=await lab(t,{fault:{beating:{everyMs:50,silentMs:400},check:name=>name==='two'?delay(1500):undefined}});
+  const ids=[await l.enroll('one'),await l.enroll('two')];
+  for(const name of ['one','two']) {await files(l.place(name),all);l.start(name);}
+  for(const id of ids) await l.until(id,'ready');
+  await l.run(1,{with:ids});
+  for(const id of ids) await l.until(id,'resident');
+  assert.equal((await l.result(1)).tokens.length,40);
+});
+
+// The coordinator keeps its real site runner here, up to the check of the model
+// files. Everything before that must work on Windows and Linux.
+test('a run on either operating system reaches the real start of the coordinator',async t=>{
+  const {HOME}=process.env,home=await mkdtemp(join(tmpdir(),'moenet-programs-')),bin=join(home,'.cache','moenet-phase0-vulkan','build','bin');
+  t.after(async()=>{if(HOME===undefined) delete process.env.HOME;else process.env.HOME=HOME;await rm(home,{recursive:true,force:true});});
+  await mkdir(bin,{recursive:true});
+  for(const name of ['moenet-segment','moenet-decode']) await writeFile(join(bin,name),'');
+  process.env.HOME=home;
+  // A Windows source tree has no other folder for its programs.
+  const reached=process.platform==='win32'?/Reached the model files|moenet-(segment|decode)\.exe/:/Reached the model files/;
+  const l=await lab(t,{fault:{realStart:true}}),ids=[await l.enroll('one'),await l.enroll('two')];
+  for(const name of ['one','two']) await files(l.place(name),all);
+  l.start('two');
+  for(const request of [{id:ids[0]},{with:ids}]) {
+    l.start('one');
+    for(const id of ids) await l.until(id,'ready');
+    assert.match(await l.run(1,request),/Starting/);
+    for(const id of request.with??[ids[0]]) {await l.until(id,'offline');assert.match(l.status(id).last,reached);}
+  }
+});
+
+// Internet links pack the values and local ones don't, each on its own.
+test('each link of a chain gets the usual format of its class, unless a run names one',async t=>{
+  const l=await lab(t),ids=[await l.enroll('far'),await l.enroll('near')];
+  for(const name of ['far','near']) await files(l.place(name),all);
+  l.start('far',{...resident,'internet-peer':[l.server.pin]});
+  l.start('near');
+  for(const id of ids) await l.until(id,'ready');
+  const formats=async n=>{
+    for(const id of ids) await l.until(id,'resident');
+    const {linkFormats}=await l.result(n),{machines}=l.server.status().chain;
+    return ids.map(id=>linkFormats[machines.indexOf(id)]);
+  };
+  assert.match(await l.run(1,{with:ids}),new RegExp(ids[0]+' int8 over the internet'));
+  assert.deepEqual(await formats(1),['int8','float32']);
+  await l.run(2,{wanFormat:'float32',lanFormat:'bf16'});
+  while(!await l.result(2).catch(()=>null)) await delay(10);
+  assert.deepEqual(await formats(2),['float32','bf16']);
+});
+
+// What the site announced is checked again right before its workers start.
+test('a card that changes after joining stops the start of a chain on every machine',async t=>{
+  const checked=[];
+  let changed;
+  const native=(name,id)=>({id,name:'Test card',backend:'hip',path:'matrix',experts:'int8',arch:'gfx1201',driver:'HIP 7.2',index:0,slots:'0',
+    pci:'0000:0'+(name===changed?9:1)+':00.0',pciId:'1002:7551',sha256:{worker:'a'.repeat(64),library:'b'.repeat(64)}});
+  for(const name of [undefined,'coordinator','one','two']) {
+    changed=undefined;checked.length=0;
+    const l=await lab(t,{fault:{native,rechecked:n=>checked.push(n)}}),ids=[await l.enroll('one'),await l.enroll('two')];
+    for(const n of ['one','two']) {await files(l.place(n),all);l.start(n);}
+    for(const id of ids) await l.until(id,'ready');
+    changed=name;
+    await l.run(1,{with:ids});
+    if(name) {
+      for(const id of ids) await l.until(id,'offline');
+      assert.ok(!checked.includes(name));
+      await assert.rejects(l.result(1),/ENOENT/);
+    } else {
+      for(const id of ids) await l.until(id,'resident');
+      assert.deepEqual(checked.sort(),['coordinator','one','two']);
+    }
+  }
+});
+
 test('the measured layer time of the coordinator counts for a chain too',async t=>{
   const counts=[];
   for(const ms of ['Vulkan0=1:0.5','Vulkan0=8:8']) {
@@ -507,6 +600,302 @@ test('two machines behind one address connect without a named address',async t=>
   await limit(Promise.all(l.jobs),15000);
   const [r]=await l.reports('server');
   assert.deepEqual([r.complete,r.links.find(x=>x.from===1&&x.to===2).path],[true,'direct']);
+});
+
+test('a direct link has its own class and gets the usual format of it',async t=>{
+  // The first machine counts every connection of its own as internet.
+  const on={'peer-links':true},l=await peerLab(t,[{...on,'internet-peer':[host]},on],on,{},true);
+  await l.run(1,{with:l.ids});
+  for(const id of l.ids) await l.until(id,'resident');
+  const {machines}=l.server.status().chain,far=machines.indexOf(l.ids[0])+1,near=3-far;
+  await control(l.state,{command:'release',id:l.ids[0]});
+  await limit(Promise.all(l.jobs),15000);
+  const [r]=await l.reports('server'),used=(from,to)=>{const x=r.links.find(k=>k.from===from&&k.to===to);return [x.path,x.format,x.link];};
+  assert.equal(r.complete,true);
+  const direct=used(1,2);
+  assert.deepEqual(direct.slice(0,2),['direct','int8']);
+  // The coordinator's own connections keep their class: the frame it sends to the
+  // first machine, or the result that comes back from the last.
+  const ends={1:used(0,1)[1],2:used(2,0)[1]};
+  assert.deepEqual([ends[far],ends[near]],['int8','float32']);
+});
+
+// ---- Flash over the same port ----
+// One card here and ten in the lab, on the real route, link and site runner. Only
+// the native programs and the decoder are stand-ins.
+function flashParts(calls,fault={}) {
+  const batches=[[1,0,8],[2,8,8],[3,16,4],[4,17,4]];
+  const frame=(seq,pos,rows,tail,value)=>{
+    const b=Buffer.alloc(flashCodec.wireSize(rows,tail,'float32'));
+    b.write('MSG1');b.writeUInt32LE(seq,4);b.writeUInt32LE(3,8);b.writeUInt32LE(pos*65536+rows,12);
+    new Float32Array(b.buffer,16).fill(value);
+    return b;
+  };
+  return name=>({
+    verify:async()=>{await fault.verify?.(name);calls.push(name+' files');return flashPins;},
+    async probe({devices}) {
+      const cards=flashSnapshot.sites[name==='coordinator'?0:1].devices.filter(d=>devices.includes(d.id));
+      const short=fault.short?.(name)?2**30:undefined;
+      const gpus=cards.map(d=>({id:d.id,type:'GPU',name:'card',deviceId:d.pci,totalBytes:d.freeBytes,freeBytes:short??d.freeBytes}));
+      return {gpus,caps:{},workers:cards.map((d,i)=>({id:d.id,index:i,pci:d.pci,slots:String(i),path:'matrix',...d.worker})),
+        inventory:{backends:['cuda','sycl','hip'].map(backend=>({backend,devices:gpus.map((g,i)=>({...g,index:i})).filter((_,i)=>cards[i].worker.backend===backend)}))}};
+    },
+    async open(_bin,_spec,_session,d) {
+      calls.push(name+' opens '+d.deviceId);
+      return {id:d.id,memory:{weights:1,cache:1,scratch:1,host:1},close:async()=>{calls.push(name+' closes '+d.deviceId);return 0;},
+        async forward(b,{seq,pos,rows}) {assert.ok(Math.abs(b.readFloatLE(16)-seq-d.firstLayer+1)<.01);return frame(seq,pos,rows,d.tail,seq+d.lastLayer);}};
+    },
+    async drive(_config,_session,_manifest,connect,stages) {
+      calls.push('coordinator loads the decoder');
+      if(connect===null) return {allocations:[1]};
+      await fault.admit?.();
+      const {links,active:session}=await connect();
+      await fault.drive?.();
+      const pair=duplexPair({allowHalfOpen:true});
+      for(const s of pair) s.on('error',()=>{});
+      const [decoder,pipe]=pair,read=reader(decoder,true);
+      const route=serveFlashHop(session,0,links,stages,{pipe});
+      route.catch(()=>pipe.destroy());
+      for(const [i,b] of batches.entries()) {
+        decoder.write(frame(...b,false,b[0]));
+        const back=await Promise.race([read(flashCodec.wireSize(b[2],true,'float32')),route.then(()=>assert.fail('Ended early'))]);
+        assert.ok(Math.abs(back.readFloatLE(16)-b[0]-36)<.01);
+        if(!i) await fault.pause?.();
+      }
+      decoder.end();
+      return {route:await route,...(fault.coverage&&{coverage:fault.coverage})};
+    }
+  });
+}
+async function flashLab(t,fault={},options={formats:{wan:'int8',lan:'float32'}},labFault={}) {
+  const calls=[],parts=flashParts(calls,fault),beating=fault.beating??{everyMs:20,silentMs:1500};
+  const l=await lab(t,{server:fault.server??{'internet-peer':host},fault:{...labFault,beating,runFlash:(c,s,o,x)=>runFlashSite(c,s,o,{...x,...parts('coordinator')})}});
+  const id=await l.enroll('one');
+  const settings={epoch:1,manifestSha256:'c'.repeat(64),rows:8,pipeline:4,...options};
+  const {session:{fingerprint}}=flashRoute(flashSnapshot,settings);
+  const route=join(l.root,'route.json'),local=join(l.root,'flash.json');
+  const save=async(extra={})=>writeFile(local,JSON.stringify({site:'coordinator',coordinator:true,modelDir:l.root,prompt:'Hello',outputTokens:16,approvedFingerprint:fingerprint,...extra}));
+  await writeFile(route,JSON.stringify({snapshot:flashSnapshot,options:settings}));
+  await save();
+  const worker=(extra={},name='one')=>{
+    const job=joinFlash({state:join(l.root,name),config:{site:'lab',coordinator:false,modelDir:l.root,approvedFingerprint:fingerprint,...extra},snapshot:flashSnapshot,options:settings},
+      {beating,log(){},marks:fault.flashMarks,run:(c,s,o,x)=>runFlashSite(c,s,o,{...x,...parts('lab')})});
+    job.catch(()=>{});
+    return job;
+  };
+  let n=0;
+  const run=async()=>{const out=join(l.root,'flash'+(++n)+'.json');await control(l.state,{command:'flash',route,settings:local,out});return async()=>JSON.parse(await readFile(out,'utf8'));};
+  const ready=async(wanted='ready')=>{
+    for(let i=0;i<1000;i++) {if(l.server.status().flash?.[0]?.status===wanted) return;await delay(10);}
+    assert.fail('Flash worker did not get '+wanted+'\n'+l.logs.slice(-8).join('\n'));
+  };
+  const logged=async pattern=>{for(let i=0;i<1000;i++) {if(l.logs.some(x=>pattern.test(x))) return;await delay(10);}assert.fail('No line '+pattern+'\n'+l.logs.slice(-8).join('\n'));};
+  return {...l,id,calls,save,worker,runFlash:run,ready,logged,fingerprint,route,local};
+}
+
+test('Nano and Flash take turns on one server, port and enrollment, without a restart',async t=>{
+  const l=await flashLab(t);
+  await files(l.place('one'),all);
+  const nano=async n=>{
+    const job=l.start('one');
+    await l.until(l.id,'ready');
+    await l.run(n,{id:l.id});
+    await l.until(l.id,'resident');
+    return {job};
+  };
+  let {job}=await nano(1);
+  // Neither side lets Flash in beside a loaded Nano session. No card is opened.
+  await cp(join(l.root,'one'),join(l.root,'copy'),{recursive:true,filter:f=>!/worker\.lock$/.test(f)});
+  await assert.rejects(l.worker(),/already runs a Nano worker.*Release the Nano session first/);
+  await assert.rejects(l.worker({},'copy'),/Refused by the coordinator. Release the Nano session first/);
+  await assert.rejects(l.runFlash(),/Release the loaded session/);
+  assert.deepEqual(l.calls,[]);
+  await control(l.state,{command:'release',id:l.id});
+  await limit(job,15000);
+  await l.until(l.id,'offline');
+  const flash=l.worker();
+  await l.ready();
+  // And the other way round.
+  await assert.rejects(l.start('one'),/already runs a Flash worker/);
+  await assert.rejects(l.start('copy',{...resident,'model-dir':l.place('one')}),/waits with a Flash route/);
+  await assert.rejects(l.run(3,{id:l.id}),/waits with a Flash route/);
+  await assert.rejects(l.run(3,{with:[l.id]}),/waits with a Flash route/);
+  const report=await l.runFlash();
+  const theirs=await limit(flash,15000);
+  await l.logged(/Finished Flash session/);
+  const ours=await report();
+  assert.equal(ours.completed,true);
+  assert.equal((await control(l.state,{command:'flash-status',id:ours.runId})).status,'completed');
+  for(const r of [ours,theirs]) assert.deepEqual([r.fingerprint,r.route.frames,r.link.class,r.link.format],[l.fingerprint,4,'internet','int8']);
+  assert.ok(ours.route.received<4*flashCodec.wireSize(8,true,'float32')+4*flashCodec.wireSize(8,false,'float32'));
+  assert.equal(l.calls.filter(c=>/^lab opens/.test(c)).length,10);
+  assert.equal(l.calls.filter(c=>/closes/.test(c)).length,11);
+  ({job}=await nano(2));
+  assert.deepEqual((await l.result(2)).tokens,(await l.result(1)).tokens);
+  await control(l.state,{command:'release',id:l.id});
+  await limit(job,15000);
+});
+
+test('no Flash start while the coordinator holds a Nano session with another worker',async t=>{
+  const l=await flashLab(t),two=await l.enroll('two');
+  await files(l.place('two'),all);
+  const nano=l.start('two'),flash=l.worker();
+  await l.ready();
+  await l.until(two,'ready');
+  await l.run(1,{id:two});
+  await assert.rejects(l.runFlash(),/Release the loaded session/);
+  await l.until(two,'resident');
+  await assert.rejects(l.runFlash(),/Release the loaded session/);
+  assert.ok(!l.calls.some(c=>/^coordinator/.test(c)));
+  await control(l.state,{command:'release',id:two});
+  await limit(nano,15000);
+  await l.runFlash();
+  assert.equal((await limit(flash,15000)).route.frames,4);
+});
+
+test('of Nano and Flash that arrive at once, one gets the worker',async t=>{
+  let hold;
+  const l=await flashLab(t,{verify:()=>hold.promise});
+  await files(l.place('one'),all);
+  for(let i=0;i<8;i++) {
+    hold=Promise.withResolvers();
+    // With the same folder the lock decides, with a copy of it only the server.
+    const name=i%2?'copy':'one';
+    if(name==='copy') await cp(join(l.root,'one'),join(l.root,'copy'),{recursive:true,force:true});
+    const nano=()=>l.start(name,{...resident,'model-dir':l.place('one')}),flash=()=>l.worker();
+    const jobs=i%4<2?[nano(),flash()]:[flash(),nano()].reverse();
+    const won=()=>[l.status(l.id)?.status==='ready',Boolean(l.server.status().flash)];
+    const lost=await Promise.any(jobs.map((job,k)=>job.then(()=>k,()=>k)));
+    for(let n=0;n<500&&!won().some(Boolean);n++) await delay(10);
+    assert.deepEqual(won(),[lost===1,lost===0],'round '+i);
+    assert.match(await jobs[lost].then(()=>'',e=>e.message),/already runs a|Release the Nano session first|waits with a Flash route/);
+    for(const s of l.server.status().flash??[]) assert.equal(s.status,'loading');
+    if(lost===1) {
+      await l.run(i,{id:l.id});
+      await l.until(l.id,'resident');
+      await control(l.state,{command:'release',id:l.id});
+    } else hold.reject(Error('Enough'));
+    await jobs[1-lost].catch(()=>{});
+    for(let n=0;n<500&&won().some(Boolean);n++) await delay(10);
+  }
+});
+
+test('Flash needs an approval on each side and an enrolled worker, and Nano waits for it',async t=>{
+  const pause=Promise.withResolvers();
+  let short=true,refuse=true;
+  const l=await flashLab(t,{admit:()=>{if(refuse) throw Error('Missing Flash decoder memory evidence');},pause:()=>pause.promise,short:name=>name==='coordinator'&&short});
+  await assert.rejects(l.worker({approvedFingerprint:'0'.repeat(64)}),/not approved/);
+  await assert.rejects(l.worker({},'stranger'),/Enroll this machine first/);
+  await assert.rejects(l.runFlash(),/No enrolled worker waits/);
+  assert.deepEqual(l.calls,[]);
+  const job=l.worker();
+  await l.ready();
+  await assert.rejects(l.worker(),/already runs a Flash worker/);
+  await l.save({approvedFingerprint:undefined});
+  await assert.rejects(l.runFlash(),/not approved/);
+  await l.save({worker:'0'.repeat(16)});
+  await assert.rejects(l.runFlash(),/No enrolled worker waits/);
+  await l.save({worker:l.id});
+  // Too little memory here is found before the handshake. The worker keeps its cards.
+  await l.runFlash();
+  await l.logged(/Flash session failed. Replan Flash for changed memory/);
+  await l.ready();
+  assert.ok(!l.calls.includes('coordinator loads the decoder'));
+  // So are a wrong output budget and a decoder that doesn't fit with its draft model.
+  await l.save({worker:l.id,outputTokens:3,fillContextFromPrefix:true});
+  await l.runFlash();
+  await l.logged(/Flash session failed. Invalid Flash output budget/);
+  await l.ready();
+  short=false;
+  await l.save({worker:l.id});
+  await l.runFlash();
+  await l.logged(/Flash session failed. Missing Flash decoder memory evidence/);
+  await l.ready();
+  assert.equal(l.calls.filter(c=>/^lab closes/.test(c)).length,0);
+  refuse=false;
+  // The connection carries signs of life while the decoder has nothing to send.
+  const report=await l.runFlash();
+  await l.ready('running');
+  await assert.rejects(l.run(1,{id:l.id}),/Flash session uses the cards/);
+  await delay(2500);
+  pause.resolve();
+  assert.equal((await limit(job,15000)).route.frames,4);
+  await l.logged(/Finished Flash session/);
+  assert.equal((await report()).route.frames,4);
+});
+
+test('a revoked, silent or interrupted Flash worker ends the session, and the server stays usable',async t=>{
+  let stop=true;
+  const l=await flashLab(t,{drive:()=>{if(stop) throw Error('Decoder failed');}});
+  let job=l.worker();
+  await l.ready();
+  await l.runFlash();
+  await l.logged(/Flash session failed. Decoder failed/);
+  assert.equal(l.server.status().flashRun.status,'failed');
+  await assert.rejects(limit(job,15000),/EOF|closed|reset/i);
+  assert.equal(l.calls.filter(c=>/^lab closes/.test(c)).length,10);
+  stop=false;
+  job=l.worker();
+  await l.ready();
+  await l.runFlash();
+  assert.equal((await limit(job,15000)).route.frames,4);
+  job=l.worker();
+  await l.ready();
+  await control(l.state,{command:'revoke',id:l.id});
+  await assert.rejects(limit(job,15000),/EOF|closed|reset/i);
+  await assert.rejects(l.worker(),/EOF|closed|reset/i);
+  assert.equal(l.server.status().flash,undefined);
+});
+
+test('the class of the link picks the Flash format, and one fixed format stays',async t=>{
+  const near=await flashLab(t,{server:{'local-peer':host}});
+  let job=near.worker();
+  await near.ready();
+  await near.runFlash();
+  assert.deepEqual((await limit(job,15000)).link.format,'float32');
+  const fixed=await flashLab(t,{},{format:'bf16'});
+  job=fixed.worker();
+  await fixed.ready();
+  await fixed.runFlash();
+  assert.deepEqual((await limit(job,15000)).link.format,'bf16');
+});
+
+test('a load check opens no connection, and a private chain keeps its own rules',async t=>{
+  t.mock.method(console,'error',()=>{});
+  const calls=[],parts=flashParts(calls),config={site:'lab',coordinator:false,modelDir:'local'};
+  const listen={host,port:1,clientName:'coordinator.moenet.test'},next={host,port:1,servername:'linux.moenet.test'};
+  const options={epoch:1,manifestSha256:'c'.repeat(64),formats:{wan:'int8',lan:'float32'}};
+  const opened=[];
+  const guards=[t.mock.method(Socket.prototype,'connect',()=>{opened.push('connect');throw Error('No connection');}),
+    t.mock.method(Server.prototype,'listen',()=>{opened.push('listen');throw Error('No listener');})];
+  const loaded=await runFlashSite({...config,listen},flashSnapshot,options,{...parts('lab'),loadOnly:true});
+  assert.deepEqual([loaded.loadOnly,loaded.allocations.length,loaded.transferredBytes],[true,10,0]);
+  const first=await runFlashSite({site:'coordinator',coordinator:true,modelDir:'local',next},flashSnapshot,options,{...parts('coordinator'),loadOnly:true});
+  assert.deepEqual([first.loadOnly,first.allocations],[true,[1]]);
+  assert.deepEqual(opened,[]);
+  for(const g of guards) g.mock.restore();
+  assert.equal(calls.filter(c=>/closes/.test(c)).length,11);
+  calls.length=0;
+  for(const o of [options,{epoch:1,manifestSha256:'c'.repeat(64),format:'float32'}]) {
+    await assert.rejects(runFlashSite(config,flashSnapshot,o,parts('lab')),/Incorrect TLS endpoints/);
+    await assert.rejects(runFlashSite({...config,listen},flashSnapshot,o,parts('lab')),/Pin the exact Flash peer certificate/);
+  }
+  assert.deepEqual(calls,[]);
+});
+
+// The decoder warms up before the first request, already in the formats of it.
+test('a first session over direct internet links works with the usual format',async t=>{
+  const on={'peer-links':true,'internet-peer':[host]},l=await peerLab(t,[on,on],{'peer-links':true},{},true);
+  for(const [n,options] of [[1,{with:l.ids}],[2,{wanFormat:'float32'}]]) {
+    await l.run(n,options);
+    while(!await l.result(n).catch(()=>null)) {assert.notEqual(l.status(l.ids[0]).status,'offline',l.status(l.ids[0]).last);await delay(10);}
+    for(const id of l.ids) await l.until(id,'resident');
+  }
+  await control(l.state,{command:'release',id:l.ids[0]});
+  await limit(Promise.all(l.jobs),15000);
+  const reports=await l.reports('server');
+  for(const [i,format] of ['int8','float32'].entries())
+    for(const [from,to] of [[0,1],[1,2],[2,0]]) assert.equal(reports[i].links.find(x=>x.from===from&&x.to===to).format,format);
 });
 
 test('introduced neighbours exchange data directly, with the tokens of the relay, and forget each other afterwards',async t=>{
@@ -683,4 +1072,78 @@ for(const error of ['unverified address','warm-up failure']) test('planning uses
   const [report]=await l.reports('server');
   assert.equal(report.status,'ok');
   assert.equal(report.links.find(x=>x.from===1&&x.to===2).path,'relay');
+});
+
+test('overlapping physical GPU marks block distinct Nano and Flash enrollments before model loading',async t=>{
+  const ids=Array.from({length:10},(_,i)=>i.toString().padStart(32,'0'));
+  let claims=ids;
+  const l=await flashLab(t,{flashMarks:async({boundCards})=>{
+    assert.deepEqual(boundCards.map(c=>c.pci),flashSnapshot.sites[1].devices.map(c=>c.pci));
+    return claims;
+  }},undefined,{marks:name=>name==='coordinator'?['a'.repeat(32)]:[ids.at(-1)]});
+  const two=await l.enroll('two');
+  assert.notEqual(l.id,two);
+  await files(l.place('two'),all);
+  claims=['a'.repeat(32)];
+  await assert.rejects(l.worker(),/already in use by the coordinator/);
+  claims=ids;
+  const nano=l.start('two');
+  await l.until(two,'ready');
+  await assert.rejects(l.worker(),/already in use by machine/);
+  assert.deepEqual(l.calls,[]);
+  await l.run(1,{id:two});
+  await l.until(two,'resident');
+  await control(l.state,{command:'release',id:two});
+  await limit(nano,15000);
+  await l.until(two,'offline');
+  const flash=l.worker();
+  await l.ready();
+  await assert.rejects(l.start('two'),/already in use by a Flash route/);
+  await assert.rejects(l.worker({},'two'),/already in use by a Flash route/);
+  assert.equal(l.calls.filter(c=>/^lab opens/.test(c)).length,10);
+  assert.ok(!JSON.stringify(l.server.status()).includes(ids.at(-1)));
+  await l.runFlash();
+  assert.equal((await limit(flash,15000)).route.frames,4);
+});
+
+test('Moenet Flash CLI waits for a final capacity verdict and keeps a partial report',async t=>{
+  const coverage={filled:false,mtpExercised:true};
+  const l=await flashLab(t,{coverage});
+  const invoke=(...args)=>promisify(execFile)(process.execPath,
+    [fileURLToPath(new URL('../tools/gpu-cli.mjs',import.meta.url)),...args,'--state',l.state],
+    {timeout:30000,windowsHide:true});
+  await l.save({fillContextFromPrefix:true});
+  for(const [i,filled,mtpExercised] of [[1,false,true],[2,true,false],[3,true,true]]) {
+    Object.assign(coverage,{filled,mtpExercised});
+    const job=l.worker(),out=join(l.root,'result'+i+'.json');
+    await l.ready();
+    const cmd=invoke('flash','run',l.route,l.local,'--out',out,'--wait');
+    if(i===3) assert.equal(JSON.parse((await cmd).stdout).status,'completed');
+    else await assert.rejects(cmd,/incomplete/);
+    await limit(job,15000);
+    const r=JSON.parse(await readFile(out,'utf8'));
+    const {flashRun}=JSON.parse((await invoke('list')).stdout);
+    assert.equal(r.completed,i===3);
+    assert.deepEqual(r.coverage,coverage);
+    assert.equal(flashRun.id,r.runId);
+    assert.equal(flashRun.status,i===3?'completed':'incomplete');
+  }
+});
+
+test('shutdown waits for Flash startup to release its resources',async t=>{
+  const hold=Promise.withResolvers(),entered=Promise.withResolvers();
+  const l=await flashLab(t,{admit:async()=>{entered.resolve();await hold.promise;}});
+  const worker=l.worker();
+  await l.ready();
+  await l.runFlash();
+  await limit(entered.promise,10000);
+  let closed=false;
+  const closing=l.server.close().then(()=>{closed=true;});
+  try {
+    await assert.rejects(limit(worker,10000),/closed|reset|EOF|lost/i);
+    assert.equal(closed,false);
+  } finally {hold.resolve();}
+  await limit(closing,10000);
+  assert.equal(l.server.status().flashRun.status,'failed');
+  assert.ok(l.calls.some(x=>x.startsWith('coordinator closes')));
 });

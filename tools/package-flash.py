@@ -29,7 +29,8 @@ BIN = {
     "linux": [*HOST, "libmoenet_cpu.so", "libmoenet_cuda.so", "libmoenet_hip.so", "libmoenet_sycl.so"],
 }
 SOURCES = {
-    "LICENSE", "THIRD_PARTY_NOTICES.md", "docs/mistral-5-flash.md", "docs/flash-packages.md",
+    "LICENSE", "THIRD_PARTY_NOTICES.md", "package.json", "docs/mistral-5-flash.md", "docs/flash-packages.md",
+    "tools/gpu-cli.mjs", "packaging/moenet", "packaging/moenet.cmd",
     "examples/flash-lab.json", "tools/flash-plan.mjs", "tools/flash-trial.mjs",
     "tools/flash-split.mjs", "tools/watch-flash.mjs", "tools/verify-flash.mjs",
 }
@@ -141,6 +142,9 @@ def main():
     if json.loads(args.lock.read_bytes()) != lock:
         p.error("Source or binary changed since input review")
     common = snapshot(oid)
+    cmd = common.pop("packaging/moenet.cmd").replace(b"\r\n", b"\n")
+    sh = common.pop("packaging/moenet").replace(b"\r\n", b"\n")
+    launchers = {"win32": {"moenet.cmd": cmd.replace(b"\n", b"\r\n")}, "linux": {"moenet": sh}}
     args.out.parent.mkdir(parents=True, exist_ok=True)
     if args.out.exists():
         p.error("Use a new output directory")
@@ -148,7 +152,7 @@ def main():
         folder = Path(scratch)
         sums = ""
         for os, native in inputs.items():
-            files = {**common, **native, **dependencies(args.cache, os)}
+            files = {**common, **launchers[os], **native, **dependencies(args.cache, os)}
             files["bundle.json"] = dump({"kind": "moenet-flash-trial-v1", "source": oid,
                                          "platform": os, "arch": "x64", "sha256": hashes(files)})
             name = "moenet-flash-"+oid[:12]+"-"+os+"-x64"

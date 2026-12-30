@@ -156,3 +156,20 @@ test('whole layouts stay preferred and re-probing a missing peer invalidates pri
   assert.ok(!missing.fits);
   assert.deepEqual(missing.expertMoves,[]);
 });
+
+test('new routes balance same-host headroom without changing the minimum-transfer legacy plan',()=>{
+  const input=snapshot(),legacy=planFlashDistributed(input);
+  const fresh=planFlashDistributed({...input,balancePeers:true});
+  check(fresh);
+  assert.deepEqual(fresh.layerCounts,legacy.layerCounts);
+  assert.deepEqual(planFlashDistributed(input),legacy);
+  const tile=32*11698176;
+  for(const m of fresh.expertMoves) {
+    const a=fresh.devices.find(d=>d.id===m.from),b=fresh.devices.find(d=>d.id===m.to);
+    const floor=Math.min(a.spareBytes,b.spareBytes);
+    for(let k=32;k<512;k+=32) {
+      const delta=(k-m.experts)/32*tile;
+      assert.ok(Math.min(a.spareBytes+delta,b.spareBytes-delta)<=floor);
+    }
+  }
+});

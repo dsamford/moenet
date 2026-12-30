@@ -1,6 +1,6 @@
 # Mistral 5 Flash multi-host experiment
 
-[Draft PR #19](https://github.com/dsamford/moenet/pull/19) tracks the text-only Flash MXFP4 model and MTP. **Waiting for hardware validation.** The full checkpoint, all GPU backends together and one million positions have yet to run. The normal registration server and packaged inference commands still serve Nano. Flash has a separate experimental launcher for a trusted, explicitly configured chain. The planning commands have no authority to start a session.
+[Draft PR #19](https://github.com/dsamford/moenet/pull/19) tracks the text-only Flash MXFP4 model and MTP. **Waiting for hardware validation.** The full checkpoint, all GPU backends together and one million positions have yet to run. The packaged Moenet CLI includes `flash` alongside the registration commands. Use the dedicated Flash build for this experiment. A route of two sites uses the running registration server with its port and the existing enrollment, so Nano and Flash can take turns. A longer chain needs explicit TLS endpoints. The planning commands have no authority to start a session.
 
 ## Capacity and automatic placement
 
@@ -75,7 +75,7 @@ node tools/flash-split.mjs --from SOURCE_DIRECTORY --plan
 node tools/flash-split.mjs --from SOURCE_DIRECTORY --out NEW_DIRECTORY
 ~~~
 
-The first command verifies file lengths and header hashes only. The second requires all source files and `LICENSE.md` or `MISTRAL-LICENSE.md`. Allow another 227 GiB plus filesystem overhead beside the source. It streams a private staging tree, checks all source digests, verifies each output by reading it back, then renames the tree. The manifest is `flash-layout.json`. Block 24 crosses source shards. The spine owns blocks 0 through 2, token embeddings and output projection. Each of the 36 routed groups owns its block and intervening blocks before the next group. The tail owns blocks 50 and 51, final read and normalization. The draft file stays byte-identical. Only header planning and small synthetic writes have been checked so far.
+The first command verifies file lengths and header hashes only. The second requires all source files and `LICENSE.md` or `MISTRAL-LICENSE.md`. Allow another 227 GiB plus filesystem overhead beside the source. It streams a private staging tree, checks all source digests, verifies each output by reading it back, then renames the tree. The manifest is `flash-layout.json`. Block 24 crosses source shards. The spine owns blocks 0 through 2, token embeddings and output projection. Each of the 36 routed groups owns its block and intervening blocks before the next group. The tail owns blocks 50 and 51, final read and normalization. The draft file stays byte-identical. Independent full splits on Windows and Linux produced byte-identical manifests.
 
 Budget 1,280 bytes per token per sparse layer for FP16 K, V and index keys, including a thirteenth layer with MTP. The recurrent estimate allows two FP32 matrix slots beyond the rollback window, plus a convolution ring with room for 16 rows and the kernel. Scratch defaults to 1 GiB per device on top of the backend reserve of 512 MiB for known Intel cards or 768 MiB otherwise. At one million positions the maximum transport batch is eight. Flash's separate MTP microbatch is two, bounding one 32-head FP32 attention score tensor to 256 MiB. This bound excludes all other workspace. The coordinator reports scheduler compute memory separately at startup. Actual peak allocations and WDDM residency still need testing.
 
@@ -102,27 +102,47 @@ node tools/flash-trial.mjs assemble settings.json windows.json lab.json --out ro
 node tools/flash-trial.mjs plan route.json
 ~~~
 
-The `settings.json` file specifies a positive `epoch`, total context and the SHA-256 of the verified `flash-layout.json`. Replace the placeholder with the real digest. Start with the short context. These example settings use the default format and pipeline.
+The `settings.json` file specifies a positive `epoch`, total context and the SHA-256 of the verified `flash-layout.json`. Replace the placeholder with the real digest. Start with the short context.
 
 ~~~json
 {
   "epoch": 1,
-  "context": 4096,
+  "context": 32768,
   "manifestSha256": "REPLACE_WITH_64_LOWERCASE_HEX_DIGITS",
-  "format": "float32",
   "rows": 8,
   "pipeline": 5
 }
 ~~~
 
-Share the immutable `route.json` privately. The plan lists the participating sites, shard filenames, estimated allocations, expert ranges and fingerprint. Only those sites participate. On a membership or memory change, collect fresh probes, increment the epoch and recompute. A changed route requires new approvals. There is no in-flight migration. A disconnection ends the request. Start subsequent sessions with fresh state. These experiments use private adjacent links outside the existing Nano enrollment process.
+Link formats work as for Nano. Without `"format"` in the settings, `assemble` takes `--wan-format` (default `int8`) and `--lan-format` (default `float32`). Both are part of the fingerprint, and the measured class of the link picks one of them. Add `--wan-format float32` for a first correctness run. A `"format"` in the settings applies to every link. Private links with their own TLS endpoints are not measured and use `float32` unless `"format"` is set. For three or more sites `assemble` always writes one fixed format, by default `float32`, and refuses the two options.
+
+Share the immutable `route.json` privately. The plan lists the participating sites, shard filenames, estimated allocations, expert ranges and fingerprint. Only those sites participate. On a membership or memory change, collect fresh probes, increment the epoch and recompute. A changed route requires new approvals. There is no in-flight migration. A disconnection ends the request. Start subsequent sessions with fresh state.
+Newly assembled routes prefer whole groups. When a local expert split is necessary, the planner balances free memory between its two cards in 32-expert increments. Previously assembled routes keep their original cuts. Reassemble if the roster or available memory changes and approve the new fingerprint.
 
 Each participating site extends its own local settings.
 
 - Prefer existing local splits at both sites. Set `modelDir` before probing to include the SHA-256 of the verified layout in each snapshot. Each directory must contain the approved manifest, license and assigned files. Independently verify the manifest digest and binary checksums. Then run `node tools/flash-trial.mjs verify route.json local.json` and compare the fingerprint at every site.
-- Each worker sets `listen` with a bind IP in `host`, TCP `port`, PEM paths `ca`, `cert`, `key` and the predecessor's certificate DNS name in `clientName`. Each site except the last sets `next` with the successor's `host`, `port`, local PEM paths and the expected DNS name in `servername`. Use mutually authenticated TLS 1.3 over private routes with unique certificate names. For a shared enrollment name, also set the endpointâ€™s `peerSha256` to the exact peer certificateâ€™s lowercase SHA-256 fingerprint without separators. Peers can see activations and metadata. Only use trusted operators and non-sensitive prompts.
 - Windows also sets `decoderBin`, a single-line `prompt` and `outputTokens` from 2 to 4,096. Use raw text for the initial test. The Flash chat template remains unvalidated. The current experimental chain uses head return, fixed depth three MTP and seven rollback positions. The context limit includes both input and output.
-- After operator approval, set `approvedFingerprint` in each local config to the exact shared plan fingerprint. Start `node tools/flash-trial.mjs run route.json local.json --out NEW_REPORT.json` once per site in reverse order, starting at the tail. Wait for each listener before starting its predecessor. The coordinator starts last. The output path must be new. An interrupted attempt can leave an empty file. A capacity run that ends early keeps a diagnostic report and exits with an error. Validate frame totals, memory evidence, token quality and rollback. The coordinator report includes text and must remain private.
+- After operator approval, set `approvedFingerprint` in each local config to the exact shared plan fingerprint. Then start the sites as described below. The output path must be new. An interrupted attempt can leave an empty file. A capacity run that ends early keeps a diagnostic report, and the command or the server log says so. Validate frame totals, memory evidence, token quality and rollback. The coordinator report includes text and must remain private.
+
+### Start over the registration port
+
+This is the normal way for a coordinator and one worker site with any number of its GPUs. The worker dials the coordinator exactly as for Nano, with the same address, port and certificate. It opens no port, and nobody creates certificates. For a new machine use `--join HOST --pin SHA256 --enroll-only`. See the [packaged service commands](flash-packages.md#serve-a-two-site-trial).
+
+1. Release a loaded Nano session and end the Nano worker on that machine. A worker can serve only one of the two at a time. The server refuses the second one, and a lock file in the worker's state folder stops it before it loads a card. The registration server can keep running, but its version must support Flash. A new version doesn't need a new enrollment.
+2. On the worker, run `node tools/flash-trial.mjs run route.json local.json --out NEW_REPORT.json`. It connects, verifies its files, loads its cards and prints `Ready. Waiting for the coordinator to start.` It waits for up to an hour.
+3. On the coordinator, run the same command with its own files while the registration server runs. The server checks the route, the approval and the free memory, loads its card and starts. Add `--wait` to wait for the final report and validate the outcome. Otherwise the command returns a request ID and `list` shows the latest status.
+
+Add `--state DIR` on a site whose Nano state is not in the default folder. The coordinator accepts only an enrolled worker that waits with the same fingerprint and site name. If several do, set `"worker"` in its `local.json` to the 16-character worker code. Nano runs are refused on a worker that waits with Flash, and everywhere while Flash runs. The coordinator checks its files, memory, decoder and draft model before it uses the connection, so a mistake there doesn't cost the worker its loaded cards. After a finished or interrupted session, start the worker again.
+
+### Start a longer chain
+
+A route of three or more sites uses private adjacent links outside the enrollment.
+
+- Each worker sets `listen` with a bind IP in `host`, TCP `port`, PEM paths `ca`, `cert`, `key` and the predecessor's certificate DNS name in `clientName`. Each site except the last sets `next` with the successor's `host`, `port`, local PEM paths and the expected DNS name in `servername`. Use mutually authenticated TLS 1.3 over private routes with unique certificate names. For a shared enrollment name, also set the endpoint’s `peerSha256` to the exact peer certificate’s lowercase SHA-256 fingerprint without separators.
+- Start the command above once per site in reverse order, starting at the tail. Wait for each listener before starting its predecessor. The coordinator starts last.
+
+Peers can see activations and metadata. Only use trusted operators and non-sensitive prompts.
 
 Each worker keeps its own ordered queue. The chain verifies the manifest, epoch, route, context, codec, rollback and ownership before the first frame. The final worker returns normalized hidden states. Intermediate sites relay the reply without re-encoding. The launcher handles one request with no live hot join. Model files stay local. The Flash trial does not start a file-sharing service or sync weights. For an exact capacity run see [the token budget and completion checks](flash-packages.md#capacity-runs).
 

@@ -1,6 +1,6 @@
 # Flash trial packages
 
-These packages are for the text-only Flash experiment. They contain Node 22, the Flash commands and native binaries. Store weights, TLS material, probes, prompts and reports outside the installation. Neither package starts a service. Nano deployments keep their own installation and protocol.
+These text-only trial packages include Node 22, the Moenet CLI and registration server, the Flash commands and native binaries. Keep the separate Nano engine installation for Nano inference. Installing an archive starts no service. Use the same Flash revision on both sites. Keep weights, TLS state, probes, prompts and reports outside the installation.
 
 ## Before running a package
 
@@ -17,6 +17,43 @@ These packages are for the text-only Flash experiment. They contain Node 22, the
 ~~~
 
 The Windows x64 coordinator uses the MSVC x64 runtime, Vulkan and the native CUDA worker for SM 120. Linux x64 needs Ubuntu 24.04 or a compatible runtime, libgomp, a Vulkan loader with working device enumeration and a matching vendor runtime for each selected device. This experiment targets SM 89, gfx1201 and Battlemage G21/G31. Install compatible NVIDIA drivers, ROCm and Intel Level Zero plus Intel oneAPI 2026.2, UMF and libhwloc15 as applicable. Only the plugins are bundled. Verify the driver, physical PCI identity, free VRAM and active kernel path on the machine running each card. WSL checks cannot establish hardware support in the lab.
+
+## Serve a two-site trial
+
+Use the existing enrollment and private state directory. A server predating Flash needs one upgrade. Wait for any Nano session to finish and release its cards. Only one server may own a state directory and port. A new coordinator needs OpenSSL 3 or 4 on PATH or the Windows Git installation. A Linux site can host registration. The Flash decoder in this trial requires Windows.
+
+On Windows, choose the bind address and port available to the enrolled Linux worker. This example listens on every IPv4 interface. Restrict the firewall to the intended peers.
+
+~~~powershell
+.\moenet.cmd --server --bind 0.0.0.0 --port 18442 --state "$STATE"
+~~~
+
+On an **already enrolled worker**, skip enrollment. A new Linux worker uses the host and server certificate pin received over a trusted channel. The following signs a single machine identity and exits without loading weights, copying Nano files or starting a Nano worker. The separate Flash probe discovers the full inventory, including hosts with more than eight cards.
+
+~~~sh
+./moenet --join "$HOST" --port 18442 --pin "$PIN" --enroll-only --state "$STATE"
+~~~
+
+Check the hostname and code independently before using `moenet.cmd approve CODE --state DIR`. `list` and `watch` accept the same state option. The worker dials outbound on the original port. For this path omit both `listen` and `next`. Keep the route private and compare the planned fingerprint on both sites. Each operator must set the exact `approvedFingerprint` before running.
+
+~~~sh
+./moenet flash probe local.json --state "$STATE" --out lab.json
+./moenet flash plan route.json
+./moenet flash verify route.json local.json
+./moenet flash load route.json local.json --out load.json
+./moenet flash run route.json local.json --state "$STATE" --out worker.json
+~~~
+
+Use a fresh report name for each step. The offline load only verifies the local allocation and exits. Wait until `list` shows the enrolled Flash worker as ready with the expected fingerprint. Then use a second Windows shell.
+
+~~~powershell
+.\moenet.cmd list --state "$STATE"
+.\moenet.cmd flash run route.json local.json --state "$STATE" --out coordinator.json --wait
+~~~
+
+The coordinator returns after admission by default. `--wait` follows the request ID until the report closes and exits with an error on failure or incomplete capacity coverage. `list` exposes the latest `flashRun` status. Inspect `completed` in the private coordinator report. `release CODE` disconnects an idle Flash worker without revoking its certificate. A new request needs a new worker invocation.
+
+`probe --state DIR` includes saved VRAM limits. Enrolled runs enforce the tighter of the operator budget and the trial configuration. Use available memory by default. Avoid concurrent launches from different state directories on the same physical card. Cross-enrollment collision detection relies on Linux boot IDs and PCI identities. Each side still checks the actual device and free memory at startup.
 
 ## Start with both local copies
 

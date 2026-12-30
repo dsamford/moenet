@@ -20,6 +20,8 @@ import {defaultGpuPolicy,gpuDraftSelection} from './gpu-plan.mjs';
 const help=[
   'Moenet GPU trial. Use moenet.cmd on Windows or ./moenet on Linux.',
   '  --server --bind IP [--port N] [--profile iq2|mxfp4|mxfp4-q8] [--model-dir DIR] [--head FILE] [--coordinator-device Vulkan0]',
+  '  flash --help | flash run ROUTE.json LOCAL.json --out NEW_REPORT.json [--state DIR] [--wait]',
+  '  --join HOST --pin SHA256 --enroll-only [--port N] [--hostname NAME] [--state DIR] installs credentials without model sync.',
   '  --join HOST --pin SHA256 [--port N] [--profile iq2|mxfp4|mxfp4-q8] [--hostname NAME] [--worker-devices Vulkan0,Vulkan1]',
   '              [--model-dir DIR] [--sync-only | --allow-inference]',
   '  --worker [--profile iq2|mxfp4|mxfp4-q8] [--model-dir DIR] [--sync-only | --allow-inference [--cache-only [--resident]]]',
@@ -82,7 +84,7 @@ async function verify() {
     for await(const b of createReadStream(join(installRoot,name))) hash.update(b);
     if(hash.digest('hex')!==expected) throw Error('File checksum mismatch '+name);
   }
-  console.log('Verified '+files.length+' files in '+info.version+' '+info.platform+' '+info.arch);
+  console.log('Verified '+files.length+' files in '+(info.version??info.source)+' '+info.platform+' '+info.arch);
 }
 
 const roleNames={'coordinator-device':'windows-device','worker-devices':'linux-devices'};
@@ -90,6 +92,7 @@ const roleNames={'coordinator-device':'windows-device','worker-devices':'linux-d
 async function main([command,...args]) {
   if(['--watch','--list','--approve','--deny','--revoke','--stop'].includes(command)) command=command.slice(2);
   if(!command||command==='--help'||command==='help') return console.log(help);
+  if(command==='flash') return (await import('./flash-trial.mjs')).flashTrial(args);
   if(command==='verify') return verify();
   if(command==='setup') return setupMain(args);
   if(command==='layers') return layersMain(args);
@@ -108,7 +111,7 @@ async function main([command,...args]) {
   const commands={
     report:['state','compare','json'],
     '--server':['peer-links','layer-ms','wan-format','lan-format','bind-internal','bind-external','local-peer','internet-peer','no-report','backend','experts','bind','port','profile','vram-limit','model-dir','head','windows-device','state'],
-    '--join':['peer-links','peer-address','peer-listen','bind-internal','bind-external','local-peer','internet-peer','no-report','backend','experts','port','hostname','pin','linux-devices','profile','vram-limit','model-dir','state','layers','sync-only','allow-inference'],
+    '--join':['enroll-only','peer-links','peer-address','peer-listen','bind-internal','bind-external','local-peer','internet-peer','no-report','backend','experts','port','hostname','pin','linux-devices','profile','vram-limit','model-dir','state','layers','sync-only','allow-inference'],
     '--worker':['peer-links','peer-address','peer-listen','auto-gpus','layers','bind-internal','bind-external','local-peer','internet-peer','no-report','backend','experts','tail','full-cache','resident','cache-only','layer-ms','profile','vram-limit','model-dir','state','sync-only','allow-inference'],
     run:['wan-format','lan-format','return','tokens','output-tokens','extended-handover','replay-prefix','out','reference','pipeline','rows','draft','warm-up','no-warm-up','with','without','state'],watch:['state'],list:['state'],stop:['state'],
     release:['state'],approve:['state'],deny:['state'],revoke:['state'],
@@ -116,7 +119,7 @@ async function main([command,...args]) {
   };
   if(!Object.hasOwn(commands,command)) throw Error('Unknown command. Run --help');
   const files=command==='report',positional=files||['--join','release','approve','deny','revoke','run'].includes(command);
-  const options=Object.fromEntries(commands[command].map(k=>[k,{type:['auto-gpus','peer-links','extended-handover','tail','full-cache','sync-only','allow-inference','warm-up','no-warm-up','cache-only','resident','no-report','compare','json'].includes(k)?'boolean':'string',multiple:['local-peer','internet-peer','with','without'].includes(k)}]));
+  const options=Object.fromEntries(commands[command].map(k=>[k,{type:['enroll-only','auto-gpus','peer-links','extended-handover','tail','full-cache','sync-only','allow-inference','warm-up','no-warm-up','cache-only','resident','no-report','compare','json'].includes(k)?'boolean':'string',multiple:['local-peer','internet-peer','with','without'].includes(k)}]));
   // The older names stand for the two roles, not for an operating system.
   for(const [alias,key] of Object.entries(roleNames)) if(options[key]) options[alias]=options[key];
   const {values:v,positionals}=parseArgs({args,options,allowPositionals:positional});
