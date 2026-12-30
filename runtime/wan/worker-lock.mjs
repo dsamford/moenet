@@ -2,16 +2,35 @@
 // lock file. Another process watches it, because containers can share the folder
 // without seeing each other's processes, and because a killed owner leaves it.
 import {randomBytes} from 'node:crypto';
-import {open,readFile,stat,unlink,utimes} from 'node:fs/promises';
-import {hostname} from 'node:os';
+import {open,readFile,readlink,stat,unlink,utimes} from 'node:fs/promises';
+import {hostname,uptime} from 'node:os';
 import {join} from 'node:path';
 import {setTimeout as pause} from 'node:timers/promises';
 
 const mine=new Set();
 const gone=e=>{if(e.code!=='ENOENT') throw e;};
-const alive=pid=>{try {process.kill(pid,0);return true;} catch(e) {return e.code!=='ESRCH';}};
+// Containers can share a host name but not their processes, and a restarted one
+// gives its new process the old number. Linux tells both apart.
+const proc=async(name,read=readFile)=>process.platform==='linux'?read('/proc/'+name,'utf8').catch(()=>null):null;
+const started=async pid=>(await proc(pid+'/stat'))?.replace(/^.*\) /s,'').split(' ')[19]??null;
+async function place() {
+  const boot=await proc('sys/kernel/random/boot_id'),space=await proc('self/ns/pid',readlink);
+  return [hostname(),boot?.trim(),space].filter(Boolean).join(' ');
+}
+async function alive({pid,start},touchedMs) {
+  try {process.kill(pid,0);} catch(e) {if(e.code==='ESRCH') return false;}
+  if(start) {
+    // A restricted /proc or a transient read error cannot prove PID reuse.
+    const current=await started(pid);
+    return current===null||current===start;
+  }
+  // Windows reuses numbers too. Nobody who last touched the file before this
+  // computer started still runs, nor anyone who had our number before us.
+  return touchedMs>=Date.now()-(pid===process.pid?process.uptime()*1000+1000:uptime()*1000+60000);
+}
 
 export async function lockWorker(state,use,{touchMs=2000,watchMs=10000,log=console.error}={}) {
+  const host=await place(),start=await started(process.pid);
   const file=join(state,'worker.lock'),token=randomBytes(16).toString('hex');
   const taken=owner=>Error('This machine already runs a '+(owner?.use??'worker')+' worker with this state folder. '+
     (owner?.use==='Nano'?'Release the Nano session first and end that worker':'End it first'));
@@ -20,7 +39,7 @@ export async function lockWorker(state,use,{touchMs=2000,watchMs=10000,log=conso
     try {fd=await open(file,'wx',0o600);}
     catch(e) {if(e.code!=='EEXIST') throw e;}
     if(fd) {
-      try {await fd.writeFile(JSON.stringify({use,token,host:hostname(),pid:process.pid}));}
+      try {await fd.writeFile(JSON.stringify({use,token,host,pid:process.pid,...(start&&{start})}));}
       finally {await fd.close();}
       break;
     }
@@ -31,8 +50,8 @@ export async function lockWorker(state,use,{touchMs=2000,watchMs=10000,log=conso
     if(mine.has(owner?.token)) throw taken(owner);
     // A live local owner may be blocked in a slow synchronous GPU call. Missing
     // a heartbeat is not permission to take its cards.
-    if(owner?.host===hostname()&&Number.isSafeInteger(owner.pid)&&owner.pid>0) {
-      if(alive(owner.pid)) throw taken(owner);
+    if(owner?.host===host&&Number.isSafeInteger(owner.pid)&&owner.pid>0) {
+      if(await alive(owner,before.mtimeMs)) throw taken(owner);
     } else {
       log('Another worker used this state folder. Checking whether it still runs.');
       let now;

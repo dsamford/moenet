@@ -1,11 +1,18 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import {readFile} from 'node:fs/promises';
+import {mkdtemp,readFile,readdir,rm,writeFile} from 'node:fs/promises';
+import {tmpdir} from 'node:os';
+import {join} from 'node:path';
 import {PassThrough} from 'node:stream';
 import {setTimeout as delay} from 'node:timers/promises';
 import {enrolledLink,flashDesk} from '../runtime/wan/flash-enrolled.mjs';
 import {flashPins} from '../runtime/wan/flash-expert-pins.mjs';
-import {runFlashSite} from '../runtime/wan/flash-runtime.mjs';
+import {openStage,runFlashSite} from '../runtime/wan/flash-runtime.mjs';
+import {createHash} from 'node:crypto';
+import {checkFiles} from '../runtime/wan/flash-hash.mjs';
+import {writeNext} from '../tools/flash-trial.mjs';
+import {flashCodec} from '../runtime/wan/flash-codec.mjs';
+import {nativeWorker} from '../runtime/wan/gpu-native.mjs';
 import {checkFile} from '../runtime/wan/split.mjs';
 
 const snapshot=JSON.parse(await readFile(new URL('../examples/flash-lab.json',import.meta.url)));
@@ -13,6 +20,29 @@ for(const [s,{devices}] of snapshot.sites.entries()) for(const [i,d] of devices.
 const options={epoch:1,manifestSha256:'a'.repeat(64)};
 const config={site:'lab',coordinator:false,modelDir:'local'};
 const beat=Buffer.alloc(16),link={class:'internet'};
+
+test('release and revocation block fresh and pending Flash starts before TLS close',async t=>{
+  const id='worker',site='lab',fingerprint=options.manifestSha256;
+  const session={sites:[{id:'coordinator'},{id:site}],fingerprint};
+  for(const reason of ['released','revoked']) {
+    const socket=new PassThrough(),ready=Promise.withResolvers();
+    t.after(()=>socket.destroy());
+    const desk=flashDesk({put(){},prove(){},busy(){},classify:()=>link,beat,
+      get:(_,timeout)=>timeout?{ready:true}:{id,site,fingerprint,version:1},
+      log:msg=>{if(msg.includes('is ready')) ready.resolve();},
+      run:()=>assert.fail('started a departing worker')});
+    const worker=desk.worker(socket);
+    await ready.promise;
+    const pending=desk.pick(session,{});
+    const leaving=desk.drop(id,reason);
+    assert.equal(desk.has(id),true);
+    assert.throws(()=>desk.pick(session,{}),/leaving/);
+    await assert.rejects(desk.start(pending),/no longer ready/);
+    socket.destroy();
+    await Promise.all([leaving,worker]);
+    assert.equal(desk.has(id),false);
+  }
+});
 
 test('heartbeats cannot extend the Flash loading deadline or retain a reservation', {timeout:3000}, async t=>{
   const socket=new PassThrough();
@@ -80,4 +110,88 @@ for(const earlyExit of [false,true]) test(earlyExit?
   assert.equal(opened.length,earlyExit?2:snapshot.sites[1].devices.length);
   assert.deepEqual(closed,opened);
   assert.equal(ready,false);
+});
+
+// The rules of the native worker's own loop: rising numbers, a reset at position 0
+// and no gap. It returns the number that it saw in the first value.
+const nativeRules=`#!${process.execPath}
+const {readSync,writeSync}=require('node:fs');
+const width=Number(process.env.WIDTH);
+console.error('MOENET_GPU_DEVICE Vulkan1 card (native hip 0, path matrix)');
+console.error('MOENET_GPU_MEMORY WEIGHTS 1 STATE 8 SCRATCH 1 HOST 1');
+const ready=Buffer.alloc(24);
+ready.write('RDG4');[1,4096,7<<16,8].forEach((v,i)=>ready.writeUInt32LE(v,4+4*i));
+writeSync(1,ready);
+function read(n) {
+  const b=Buffer.alloc(n);
+  for(let at=0;at<n;) {const k=readSync(0,b,at,n-at);if(!k) process.exit(at?1:0);at+=k;}
+  return b;
+}
+for(let last=0,end=0;;) {
+  const h=read(16),seq=h.readUInt32LE(4),pos=h.readUInt32LE(12)>>>16,rows=h.readUInt32LE(12)&65535;
+  if(seq<=last||h.readUInt32LE(8)!==5||(pos&&pos!==end)) {console.error('invalid sequence');process.exit(1);}
+  const body=read(width*rows);
+  body.writeFloatLE(seq,0);
+  writeSync(1,Buffer.concat([h,body]));
+  last=seq;end=pos+rows;
+}`;
+
+test('a loaded Flash stage serves one session after another with numbers that keep rising',
+  {skip:process.platform==='win32',timeout:20000},async t=>{
+  const bin=await mkdtemp(join(tmpdir(),'moenet-stage-'));
+  t.after(()=>rm(bin,{recursive:true,force:true}));
+  await writeFile(join(bin,nativeWorker()),nativeRules,{mode:0o755});
+  const size=flashCodec.wireSize(8,false,'float32');
+  const stage=await openStage(bin,{args:[],blocks:[5],env:{...process.env,WIDTH:String((size-16)/8)},
+    w:{id:'Vulkan1',backend:'hip',index:0,path:'matrix'}},{context:4096,rows:8,rollback:7},
+    {id:'lab/Vulkan1',firstLayer:3,lastLayer:3,tail:false,budgetBytes:100});
+  t.after(()=>stage.close());
+  const seen=[];
+  for(const frames of [3,1,2]) {
+    stage.begin();
+    for(let seq=1;seq<=frames;seq++) {
+      const frame=Buffer.alloc(size);
+      frame.write('MSG1');frame.writeUInt32LE(seq,4);frame.writeUInt32LE(3,8);
+      frame.writeUInt32LE((seq-1)*8*65536+8,12);
+      const out=await stage.forward(frame,{seq,rows:8});
+      assert.deepEqual(out.subarray(0,16),frame.subarray(0,16));
+      seen.push(out.readFloatLE(16));
+    }
+  }
+  assert.deepEqual(seen,[1,2,3,4,5,6]);
+  assert.equal(await stage.close(),0);
+});
+
+test('the later reports of a worker never replace a file',async t=>{
+  const dir=await mkdtemp(join(tmpdir(),'moenet-reports-')),out=join(dir,'report.json');
+  t.after(()=>rm(dir,{recursive:true,force:true}));
+  await writeFile(join(dir,'report-2.json'),'old');
+  await writeNext(out,2,'second');
+  await writeNext(out,3,'third');
+  assert.deepEqual((await readdir(dir)).sort(),['report-2.json','report-3.json','report-4.json']);
+  assert.deepEqual(await Promise.all([2,3,4].map(n=>readFile(join(dir,'report-'+n+'.json'),'utf8'))),['old','second','third']);
+});
+
+test('several threads check the Flash files and stop at the first bad one',async t=>{
+  const dir=await mkdtemp(join(tmpdir(),'moenet-hash-'));
+  t.after(()=>rm(dir,{recursive:true,force:true}));
+  const files=await Promise.all(Array.from({length:7},async(_,i)=>{
+    const data=Buffer.alloc(1+i*300000,i+1),file=i+'.bin';
+    await writeFile(join(dir,file),data);
+    return {file,bytes:data.length,sha256:createHash('sha256').update(data).digest('hex')};
+  }));
+  const changed=(i,extra)=>files.map((f,j)=>i===j?{...f,...extra}:f);
+  for(const threads of [undefined,1,3,16]) {
+    await checkFiles(dir,files,{threads});
+    await assert.rejects(checkFiles(dir,changed(4,{sha256:'0'.repeat(64)}),{threads}),/checksum mismatch.*4\.bin/);
+    await assert.rejects(checkFiles(dir,changed(6,{bytes:5}),{threads}),/byte count mismatch.*6\.bin/);
+    await assert.rejects(checkFiles(dir,changed(2,{file:'none'}),{threads}),/ENOENT/);
+    await assert.rejects(checkFiles(dir,files,{threads,signal:AbortSignal.abort(Error('Link lost'))}),/Link lost/);
+    if(threads!==1) {
+      const lost=new AbortController(),job=checkFiles(dir,files,{threads,signal:lost.signal});
+      lost.abort(Error('Link lost'));
+      await assert.rejects(job,/Link lost/);
+    }
+  }
+  for(const threads of [0,17,1.5,'4',null]) await assert.rejects(checkFiles(dir,files,{threads}),/hashThreads/);
 });

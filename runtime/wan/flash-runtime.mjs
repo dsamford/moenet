@@ -15,7 +15,7 @@ import {flashCodec} from './flash-codec.mjs';
 import {flashSession,flashLinkSession,flashHandshake,serveFlashHop,flashPipeReader} from './flash-chain.mjs';
 import {flashWaitMs} from './flash-enrolled.mjs';
 import {planFlashDistributed} from './flash-placement.mjs';
-import {checkFile} from './split.mjs';
+import {checkFiles,hashThreads} from './flash-hash.mjs';
 import {reader,validateReply} from './transport.mjs';
 import {nativeEnvironment} from './gpu-env.mjs';
 import {deviceMemory,parseVramLimit,pciAddress} from './gpu-memory.mjs';
@@ -44,11 +44,10 @@ export async function flashLayout(dir) {
   return {manifestSha256:hash(bytes),manifest:m};
 }
 
-export async function auditFlashSplit(dir) {
+export async function auditFlashSplit(dir,threads) {
   const {manifestSha256,manifest:m}=await flashLayout(dir);
-  const buf=Buffer.allocUnsafe(8*1024*1024);
   const files=[m.license,m.mtp,m.spine,...m.layers,m.tail];
-  for(const f of files) await checkFile(join(dir,f.file),f.bytes,f.sha256,buf);
+  await checkFiles(dir,files,{threads});
   return {manifestSha256,revision:m.revision,verifiedFiles:files.length,
     outputBytes:m.outputBytes,routedGroups:m.layers.length,mtpSha256:m.mtp.sha256};
 }
@@ -60,13 +59,11 @@ export function flashFilesForSite(m,session,index) {
 }
 
 // The separately shared SHA pins partition digests, not just source headers.
-export async function verifyFlashSite(dir,session,index,signal) {
+export async function verifyFlashSite(dir,session,index,signal,threads) {
   const bytes=await readFile(join(dir,'flash-layout.json'),{signal});
   if(hash(bytes)!==session.manifestSha256) throw Error('Flash manifest does not match the trusted hash');
   const m=checkFlashManifest(JSON.parse(bytes));
-  const files=flashFilesForSite(m,session,index);
-  const buf=Buffer.allocUnsafe(8*1024*1024);
-  for(const f of files) await checkFile(join(dir,f.file),f.bytes,f.sha256,buf,signal);
+  await checkFiles(dir,flashFilesForSite(m,session,index),{signal,threads});
   return m;
 }
 
@@ -207,7 +204,7 @@ export function flashAllocations(cards,stages,budgets,decoder) {
   });
 }
 
-async function openStage(bin,spec,session,d,move,signal,onExit) {
+export async function openStage(bin,spec,session,d,move,signal,onExit) {
   const {args,env,w,blocks}=spec;
   signal?.throwIfAborted();
   const child=spawn(join(bin,nativeWorker()),args,{env,windowsHide:true,stdio:'pipe'});
@@ -244,10 +241,20 @@ async function openStage(bin,spec,session,d,move,signal,onExit) {
     memory=flashMemory(evidence,header.readBigUInt64LE(16),move);
     if(child.exitCode!==null||child.signalCode!==null) throw Error('Native worker exited while loading');
     if(onExit) child.once('exit',onExit);
-  } catch(e) {await close();throw Error('Flash startup failed on '+d.id+' '+e.message+' '+diag);}
+  } catch(e) {
+    await close();
+    // The card isn't at fault when the link was lost.
+    signal?.throwIfAborted();
+    throw Error('Flash startup failed on '+d.id+' '+e.message+' '+diag);
+  }
   finally {signal?.removeEventListener('abort',cancel);}
-  return {id:d.id,memory,close,async forward(frame,{rows}) {
+  // Every session counts its frames from 1, but the native worker wants numbers that
+  // rise as long as it runs. It resets its state at position 0, where each one starts.
+  let base=0,last=0;
+  return {id:d.id,memory,close,begin() {base=last;},async forward(frame,{seq,rows}) {
     const input=Buffer.from(frame);
+    last=base+seq;
+    input.writeUInt32LE(last,4);
     input.writeUInt32LE(blocks[0],8);
     const bytes=flashCodec.wireSize(rows,d.tail,'float32');
     await send(child.stdin,input);
@@ -333,7 +340,7 @@ async function decode(config,session,manifest,connect,stages,local,budgets,bindi
     allocations[0].mtpRows=decoder.mtpRows;
     if(loadOnly) return {allocations};
     joined.resolve(await connect());
-    const report=await Promise.race([decoder.run('flash',outputTokens,session.mtpDepth,{}),
+    const report=await Promise.race([decoder.run('flash',outputTokens,session.mtpDepth,{}).catch(e=>{throw Object.assign(e,{part:'decoder'});}),
       result.promise.then(()=>{throw Error('Flash decoder pipe closed early');})]);
     await decoder.close();decoder=undefined;
     const route=await limit(result.promise,deadline);
@@ -347,14 +354,38 @@ async function decode(config,session,manifest,connect,stages,local,budgets,bindi
 export const flashShort=(config,{coverage})=>config.coordinator&&config.fillContextFromPrefix&&(!coverage.filled||!coverage.mtpExercised)?
   'Flash did not exercise MTP across the requested capacity. The partial report is diagnostic only.':undefined;
 
+// The stages of one session. They can outlive it: a frame that is still being computed
+// finishes first, because the native worker can't drop one. A stage that failed once
+// is never used again.
+function turn(stages,broken) {
+  const busy=new Set();
+  let over=false;
+  for(const s of stages) s.begin?.();
+  return {
+    stages:stages.map(s=>({id:s.id,async forward(frame,info) {
+      if(over) throw Error('The Flash session is over');
+      broken.signal.throwIfAborted();
+      const job=s.forward(frame,info);
+      busy.add(job);
+      try {return await job;} catch(e) {broken.abort(e);throw e;} finally {busy.delete(job);}
+    }})),
+    async settle() {
+      over=true;
+      await limit(Promise.all(busy),deadline).catch(e=>broken.abort(e));
+    }
+  };
+}
+
 // `path` is the connection of an enrolled worker. Without it the site dials and
-// listens as its own settings say.
-export async function runFlashSite(config,snapshot,options,{path,loadOnly=false,verify=verifyFlashSite,probe=flashProbe,open=openStage,drive=decode}={}) {
+// listens as its own settings say. With `again` such a worker keeps its loaded stages
+// after a session. It gets the outcome and returns the next connection, or nothing.
+export async function runFlashSite(config,snapshot,options,{path,again,loadOnly=false,verify=verifyFlashSite,probe=flashProbe,open=openStage,drive=decode}={}) {
   const {plan,session}=flashRoute(snapshot,options);
   const index=session.sites.findIndex(s=>s.id===config.site);
   if(index<0) throw Error('This site has no assigned Flash stages');
   if(!loadOnly&&index===0) flashPrefix(config,session.context);
   const local=plan.devices.filter(d=>d.site===config.site);
+  hashThreads(config.hashThreads);
   if(path) {
     if(session.sites.length!==2||config.listen||config.next) throw Error('An enrolled Flash route has two sites and no TLS endpoints of its own');
   } else if(!loadOnly&&(Boolean(config.listen)!==(index>0)||Boolean(config.next)!==(index+1<session.sites.length)))
@@ -365,18 +396,18 @@ export async function runFlashSite(config,snapshot,options,{path,loadOnly=false,
   }
   const signal=path?.signal;
   const checkLink=()=>{
-    signal?.throwIfAborted();
+    path?.signal?.throwIfAborted();
     if(path?.socket.destroyed) throw Error('GPU site connection closed');
   };
   checkLink();
-  const manifest=await verify(config.modelDir,session,index,signal);
+  const manifest=await verify(config.modelDir,session,index,signal,config.hashThreads);
   checkLink();
   const {workers,gpus,inventory,caps}=await probe({...config,devices:local.map(d=>d.deviceId)},index===0,signal);
   const budgets=checkFlashBudget(local,workers,gpus,inventory,caps);
   const binding=index===0?flashDecoderBinding(local[0],gpus):undefined;
   const specs=local.map(d=>flashStageSpec(plan,session,d,workers,manifest,config.modelDir,config.threads));
-  const stages=[];
-  let listener,up,down,active,result;
+  const stages=[],broken=new AbortController();
+  let listener,up,down,active,result,problem;
   try {
     // Start from the tail. Only open a listener after all local GPUs are ready.
     for(const [i,spec] of specs.entries()) {
@@ -384,7 +415,10 @@ export async function runFlashSite(config,snapshot,options,{path,loadOnly=false,
       const move=plan.expertMoves.find(m=>m.from===local[i].id);
       // Losing a loaded worker while another card starts or waits must also
       // withdraw the site's reservation and wake the handshake reader.
-      const onExit=path&&index?()=>path.socket.destroy():undefined;
+      const onExit=path&&index?()=>{
+        broken.abort(Error('The Flash stage on '+local[i].id+' stopped'));
+        path.socket.destroy();
+      }:undefined;
       stages.push(await open(config.bin,spec,session,local[i],move,signal,onExit));
     }
     checkLink();
@@ -413,25 +447,43 @@ export async function runFlashSite(config,snapshot,options,{path,loadOnly=false,
         path.used=true;
         if(index) up=path.socket;else down=path.socket;
       } else if(config.next) down=await dialChain(config.next);
-      const links=await flashHandshake(session,index,up,down,...(path?[index?flashWaitMs:undefined,()=>path.read]:[]));
+      const links=await flashHandshake(session,index,up,down,...(path?[index?path.waitMs??flashWaitMs:undefined,()=>path.read]:[]));
+      if(path) path.begun=true;
       // Nobody measures a private link, so both ends keep the exact values there.
       active=path?flashLinkSession(session,path.kind):typeof session.format==='string'?session:{...session,format:'float32'};
       if(!path&&active!==session) console.error('Private link without a fixed format. Using float32');
+      if(path&&!index) links.leave=error=>path.leave(error.part);
       return {links,active};
     };
-    if(index) {
-      const {links}=await connect();
-      result={allocations,route:await serveFlashHop(active,index,links,stages)};
-    } else result=await drive(config,session,manifest,connect,stages,local,budgets,binding,signal);
-    if(path) {
+    const linked=r=>{
+      if(!path) return r;
       const {class:kind,reason,rttMs}=path.link;
-      result.link={class:kind,reason,rttMs,format:active.format};
-      if(index) await path.drain();
-    }
-  } finally {
-    up?.destroy();down?.destroy();
+      return {...r,link:{class:kind,reason,rttMs,format:active.format}};
+    };
+    if(!index) result=linked(await drive(config,session,manifest,connect,stages,local,budgets,binding,signal));
+    else do {
+      const {stages:own,settle}=turn(stages,broken);
+      let failure;
+      result=undefined;
+      try {
+        const {links}=await connect();
+        result=linked({allocations,route:await serveFlashHop(active,index,links,own)});
+        await path?.drain();
+      } catch(e) {failure=e;}
+      up?.destroy();
+      if(again) await settle();
+      if(broken.signal.aborted) throw broken.signal.reason;
+      if(failure&&!again) throw failure;
+      path=await again?.({failure,result:result&&{...result,fingerprint:session.fingerprint}},broken.signal);
+      if(broken.signal.aborted) throw broken.signal.reason;
+    } while(path);
+  } catch(e) {problem=e;throw e;} finally {
+    up?.destroy();
+    // Before its handshake a worker keeps waiting, so it needs no reason.
+    const left=down&&path&&problem?path.leave(problem.part):down?.destroy();
     await listener?.close();
     const exits=await Promise.all(stages.map(s=>s.close()));
+    await left;
     if(result&&exits.some(code=>code!==0)) throw Error('A Flash stage did not exit cleanly');
   }
   return {...result,fingerprint:session.fingerprint};

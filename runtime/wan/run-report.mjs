@@ -234,7 +234,7 @@ export function checkPart(value) {
 const tag=Buffer.from('MNT1').readUInt32LE();
 // `beat` is a sign of life and `ask` with value 1 ends a failed run. Only sites
 // that can be part of a longer chain get either.
-export const frames={ping:1,pong:2,ask:3,part:4,reports:5,beat:6};
+export const frames={ping:1,pong:2,ask:3,part:4,reports:5,beat:6,leave:7};
 export function reportFrame(kind,body=Buffer.alloc(0),value=0) {
   const b=Buffer.alloc(16);
   b.writeUInt32LE(tag);

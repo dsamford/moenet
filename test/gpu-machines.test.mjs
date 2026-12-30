@@ -411,10 +411,13 @@ test('a run on either operating system reaches the real start of the coordinator
   for(const name of ['one','two']) await files(l.place(name),all);
   l.start('two');
   for(const request of [{id:ids[0]},{with:ids}]) {
-    l.start('one');
+    const first=l.start('one');
     for(const id of ids) await l.until(id,'ready');
     assert.match(await l.run(1,request),/Starting/);
     for(const id of request.with??[ids[0]]) {await l.until(id,'offline');assert.match(l.status(id).last,reached);}
+    // Offline marks the coordinator's socket close. The worker can still be
+    // releasing its state lock before this test starts it again.
+    await limit(Promise.allSettled([first]),15000);
   }
 });
 
@@ -643,7 +646,9 @@ function flashParts(calls,fault={}) {
     async open(_bin,_spec,_session,d) {
       calls.push(name+' opens '+d.deviceId);
       return {id:d.id,memory:{weights:1,cache:1,scratch:1,host:1},close:async()=>{calls.push(name+' closes '+d.deviceId);return 0;},
-        async forward(b,{seq,pos,rows}) {assert.ok(Math.abs(b.readFloatLE(16)-seq-d.firstLayer+1)<.01);return frame(seq,pos,rows,d.tail,seq+d.lastLayer);}};
+        // Numbers restart with each session. begin() announces that to the stage.
+        begin() {calls.push(name+' begins '+d.deviceId);},
+        async forward(b,{seq,pos,rows}) {await fault.stage?.(name,d,seq);assert.ok(Math.abs(b.readFloatLE(16)-seq-d.firstLayer+1)<.01);return frame(seq,pos,rows,d.tail,seq+d.lastLayer);}};
     },
     async drive(_config,_session,_manifest,connect,stages) {
       calls.push('coordinator loads the decoder');
@@ -651,11 +656,13 @@ function flashParts(calls,fault={}) {
       await fault.admit?.();
       const {links,active:session}=await connect();
       await fault.drive?.();
+      const early=fault.early;
       const pair=duplexPair({allowHalfOpen:true});
       for(const s of pair) s.on('error',()=>{});
       const [decoder,pipe]=pair,read=reader(decoder,true);
       const route=serveFlashHop(session,0,links,stages,{pipe});
       route.catch(()=>pipe.destroy());
+      if(early) {decoder.end();await route;}
       for(const [i,b] of batches.entries()) {
         decoder.write(frame(...b,false,b[0]));
         const back=await Promise.race([read(flashCodec.wireSize(b[2],true,'float32')),route.then(()=>assert.fail('Ended early'))]);
@@ -677,12 +684,18 @@ async function flashLab(t,fault={},options={formats:{wan:'int8',lan:'float32'}},
   const save=async(extra={})=>writeFile(local,JSON.stringify({site:'coordinator',coordinator:true,modelDir:l.root,prompt:'Hello',outputTokens:16,approvedFingerprint:fingerprint,...extra}));
   await writeFile(route,JSON.stringify({snapshot:flashSnapshot,options:settings}));
   await save();
-  const worker=(extra={},name='one')=>{
-    const job=joinFlash({state:join(l.root,name),config:{site:'lab',coordinator:false,modelDir:l.root,approvedFingerprint:fingerprint,...extra},snapshot:flashSnapshot,options:settings},
-      {beating,log(){},marks:fault.flashMarks,run:(c,s,o,x)=>runFlashSite(c,s,o,{...x,...parts('lab')})});
+  const said=[];
+  let link;
+  const worker=(extra={},name='one',more={})=>{
+    const job=joinFlash({...more,state:join(l.root,name),config:{site:'lab',coordinator:false,modelDir:l.root,approvedFingerprint:fingerprint,...extra},snapshot:flashSnapshot,options:settings},
+      {beating,log:x=>said.push(x),retryMs:20,waitMs:fault.waitMs,marks:fault.flashMarks,run:(c,s,o,{path,again,...x})=>{
+        link=path;
+        return runFlashSite(c,s,o,{...x,path,...(again&&{again:async(...a)=>link=await again(...a)}),...parts('lab')});
+      }});
     job.catch(()=>{});
     return job;
   };
+  const dropFlash=()=>link.socket.destroy();
   let n=0;
   const run=async()=>{const out=join(l.root,'flash'+(++n)+'.json');await control(l.state,{command:'flash',route,settings:local,out});return async()=>JSON.parse(await readFile(out,'utf8'));};
   const ready=async(wanted='ready')=>{
@@ -690,7 +703,7 @@ async function flashLab(t,fault={},options={formats:{wan:'int8',lan:'float32'}},
     assert.fail('Flash worker did not get '+wanted+'\n'+l.logs.slice(-8).join('\n'));
   };
   const logged=async pattern=>{for(let i=0;i<1000;i++) {if(l.logs.some(x=>pattern.test(x))) return;await delay(10);}assert.fail('No line '+pattern+'\n'+l.logs.slice(-8).join('\n'));};
-  return {...l,id,calls,save,worker,runFlash:run,ready,logged,fingerprint,route,local};
+  return {...l,id,calls,said,dropFlash,save,worker,runFlash:run,ready,logged,fingerprint,route,local};
 }
 
 test('Nano and Flash take turns on one server, port and enrollment, without a restart',async t=>{
@@ -832,7 +845,7 @@ test('a revoked, silent or interrupted Flash worker ends the session, and the se
   await l.runFlash();
   await l.logged(/Flash session failed. Decoder failed/);
   assert.equal(l.server.status().flashRun.status,'failed');
-  await assert.rejects(limit(job,15000),/EOF|closed|reset/i);
+  await assert.rejects(limit(job,15000),/request failed on the coordinator/);
   assert.equal(l.calls.filter(c=>/^lab closes/.test(c)).length,10);
   stop=false;
   job=l.worker();
@@ -842,9 +855,135 @@ test('a revoked, silent or interrupted Flash worker ends the session, and the se
   job=l.worker();
   await l.ready();
   await control(l.state,{command:'revoke',id:l.id});
-  await assert.rejects(limit(job,15000),/EOF|closed|reset/i);
+  await assert.rejects(limit(job,15000),/coordinator revoked this enrollment/);
   await assert.rejects(l.worker(),/EOF|closed|reset/i);
   assert.equal(l.server.status().flash,undefined);
+});
+
+test('a Flash worker keeps its loaded cards after a request, a failed one and a lost link',async t=>{
+  let fail=false;
+  const l=await flashLab(t,{drive:()=>{if(fail) throw Error('Decoder failed');}});
+  const stop=new AbortController(),results=[];
+  const job=l.worker({},'one',{keep:true,signal:stop.signal,onResult:(r,n)=>{results.push([n,r.route.frames,r.fingerprint,r.link.format]);if(n===1) throw Error('Disk full');}});
+  const again=async n=>{for(let i=0;i<1000&&l.said.filter(x=>/^Ready/.test(x)).length<n;i++) await delay(10);await l.ready();};
+  await again(1);
+  for(const n of [1,2]) {
+    const report=await l.runFlash();
+    await again(n+1);
+    await l.logged(/Finished Flash session/);
+    assert.equal((await report()).route.frames,4);
+  }
+  // The coordinator's decoder fails at the first batch.
+  fail=true;
+  await l.runFlash();
+  await l.logged(/Flash session failed. Decoder failed/);
+  await again(4);
+  fail=false;
+  // The connection is lost while the worker waits.
+  l.dropFlash();
+  await again(5);
+  const report=await l.runFlash();
+  await again(6);
+  assert.equal((await report()).completed,true);
+  assert.deepEqual(results,[1,2,3].map(n=>[n,4,l.fingerprint,'int8']));
+  const count=re=>l.calls.filter(c=>re.test(c)).length;
+  assert.deepEqual([count(/^lab files/),count(/^lab opens/),count(/^lab closes/)],[1,10,0]);
+  assert.equal(count(/^lab begins/),60);
+  assert.ok(l.said.some(x=>/^No report for request 1. Disk full/.test(x)));
+  // Ctrl+C while it waits.
+  stop.abort();
+  assert.deepEqual(await limit(job,15000),{finished:3});
+  assert.equal(count(/^lab closes/),10);
+  await l.logged(/Flash worker .* left/);
+});
+
+test('a stop during a stalled Flash reconnect releases all cards and the worker lock',async t=>{
+  const l=await flashLab(t),stop=new AbortController();
+  // Simulate a coordinator that accepts TCP while TLS is still unavailable.
+  const retry=Promise.withResolvers(),listener=createServer(socket=>{
+    socket.on('error',()=>{});
+    socket.once('data',()=>retry.resolve());
+  });
+  t.after(()=>{stop.abort();if(listener.listening) listener.close();});
+  const job=l.worker({},'one',{keep:true,signal:stop.signal,async onResult() {
+    // Replace the endpoint between requests, before the first retry.
+    await l.server.close();
+    listener.listen(l.port,host);
+    await once(listener,'listening');
+  }});
+  await l.ready();
+  await l.runFlash();
+  await limit(Promise.race([retry.promise,job.then(()=>assert.fail('worker exited before reconnect'))]),15000);
+  stop.abort();
+  assert.deepEqual(await limit(job,5000),{finished:1});
+  assert.equal(l.calls.filter(c=>/^lab closes/.test(c)).length,10);
+  await assert.rejects(readFile(join(l.root,'one','worker.lock')),{code:'ENOENT'});
+});
+
+test('a failed Flash stage, a stop during a request and an hour without one unload the cards',async t=>{
+  const inside=Promise.withResolvers(),release=Promise.withResolvers();
+  const fault={stage:()=>{throw Error('GPU lost');}},l=await flashLab(t,fault),keep={keep:true};
+  const closes=()=>l.calls.filter(c=>/^lab closes/.test(c)).length;
+  let job=l.worker({},'one',keep);
+  await l.ready();
+  fault.stage=name=>{if(name==='lab') throw Error('GPU lost');};
+  await l.runFlash();
+  await assert.rejects(limit(job,15000),/GPU lost/);
+  assert.equal(closes(),10);
+  await l.logged(/Flash session failed/);
+  // The frame that a card still computes ends before its stage closes.
+  let done=false;
+  fault.stage=async(name,d)=>{if(name==='lab'&&!d.tail) {inside.resolve();await release.promise;done=true;}};
+  const stop=new AbortController();
+  job=l.worker({},'one',{...keep,signal:stop.signal});
+  await l.ready();
+  await l.runFlash();
+  await limit(inside.promise,10000);
+  stop.abort();
+  await delay(200);
+  assert.deepEqual([closes(),done],[10,false]);
+  release.resolve();
+  assert.deepEqual(await limit(job,15000),{finished:0});
+  assert.deepEqual([closes(),done],[20,true]);
+  // Idle time counts across connections.
+  fault.stage=undefined;
+  fault.waitMs=600;
+  job=l.worker({},'one',keep);
+  await l.ready();
+  l.dropFlash();
+  await assert.rejects(limit(job,15000),/No Flash request was finished/);
+  assert.ok(l.said.some(x=>/^No request for/.test(x)));
+  assert.equal(closes(),30);
+});
+
+test('a Flash worker learns why the coordinator closed the connection',async t=>{
+  const fault={},l=await flashLab(t,fault),keep={keep:true},closes=()=>l.calls.filter(c=>/^lab closes/.test(c)).length;
+  const said=re=>l.said.some(x=>re.test(x));
+  const again=async n=>{for(let i=0;i<1000&&l.said.filter(x=>/^Ready/.test(x)).length<n;i++) await delay(10);await l.ready();};
+  let job=l.worker({},'one',keep);
+  await l.ready();
+  // The text of the error stays here. It can name local files.
+  for(const [n,set,re] of [
+    [2,{early:true},/decoder on the coordinator failed/],
+    [3,{early:false,stage:name=>{if(name==='coordinator') throw Error('/home/me/secret');}},/GPU stage on the coordinator failed/],
+    [4,{stage:undefined,drive:()=>{throw Error('/home/me/secret');}},/request failed on the coordinator/]]) {
+    Object.assign(fault,set);
+    await l.runFlash();
+    await again(n);
+    assert.ok(said(re),l.said.join('\n'));
+  }
+  assert.ok(!said(/secret/));
+  assert.equal(closes(),0);
+  // A release ends the worker, also without a finished request.
+  assert.match(await control(l.state,{command:'release',id:l.id}),/Releasing Flash worker/);
+  assert.deepEqual(await limit(job,15000),{finished:0});
+  assert.ok(said(/coordinator released this worker. Unloading/));
+  assert.equal(closes(),10);
+  job=l.worker({},'one',keep);
+  await l.ready();
+  await control(l.state,{command:'revoke',id:l.id});
+  await assert.rejects(limit(job,15000),/revoked this enrollment/);
+  assert.equal(closes(),20);
 });
 
 test('the class of the link picks the Flash format, and one fixed format stays',async t=>{
@@ -1140,7 +1279,7 @@ test('shutdown waits for Flash startup to release its resources',async t=>{
   let closed=false;
   const closing=l.server.close().then(()=>{closed=true;});
   try {
-    await assert.rejects(limit(worker,10000),/closed|reset|EOF|lost/i);
+    await assert.rejects(limit(worker,10000),/registration server is stopping/);
     assert.equal(closed,false);
   } finally {hold.resolve();}
   await limit(closing,10000);

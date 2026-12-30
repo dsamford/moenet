@@ -2,7 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import {spawn} from 'node:child_process';
 import {existsSync} from 'node:fs';
-import {mkdtemp,readFile,rm,writeFile} from 'node:fs/promises';
+import {mkdtemp,readFile,rm,utimes,writeFile} from 'node:fs/promises';
 import {tmpdir} from 'node:os';
 import {join} from 'node:path';
 import {setTimeout as delay} from 'node:timers/promises';
@@ -65,4 +65,31 @@ test('a live local owner keeps its lock even if it missed a heartbeat',async t=>
   await writeFile(file,owner);
   await assert.rejects(lockWorker(dir,'Flash',{...quick,watchMs:100}),/already runs a Nano worker/);
   assert.equal(await readFile(file,'utf8'),owner);
+});
+
+test('a number that another process has now does not keep the folder locked',async t=>{
+  const {dir,file}=await folder(t);
+  const held=await lockWorker(dir,'Nano',quick);
+  const owner=JSON.parse(await readFile(file,'utf8'));
+  await held();
+  // A restarted container or computer gave the owner's number to this process.
+  await writeFile(file,JSON.stringify({...owner,...(owner.start&&{start:'1'})}));
+  await utimes(file,new Date(1e12),new Date(1e12));
+  const free=await lockWorker(dir,'Flash',quick);
+  assert.equal(JSON.parse(await readFile(file,'utf8')).use,'Flash');
+  await free();
+});
+
+test('a shared host name does not hide a worker in another container',{skip:process.platform!=='linux'&&'Linux containers'},async t=>{
+  const {dir,file}=await folder(t);
+  const held=await lockWorker(dir,'Nano',quick);
+  const owner=JSON.parse(await readFile(file,'utf8'));
+  await held();
+  assert.match(owner.host,/pid:\[\d+\]$/);
+  // Its number means nothing here, but it still touches the file.
+  const text=JSON.stringify({...owner,host:owner.host.replace(/\d+\]$/,'1]'),pid:2**22-1});
+  await writeFile(file,text);
+  const touch=setInterval(()=>utimes(file,new Date(),new Date()).catch(()=>{}),60);
+  try {await assert.rejects(lockWorker(dir,'Flash',quick),/already runs a Nano worker/);}
+  finally {clearInterval(touch);await delay(50);}
 });
