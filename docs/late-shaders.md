@@ -39,6 +39,18 @@ A single row beyond 2,048 positions needed one more target pipeline. The commit 
 
 The run with a 31,864-token prompt found no other threshold. Positions from 31,928 to 32,768 were not run.
 
+## Prepared graphs per row count
+
+Compiled shaders are only part of the cost of a new row count. llama.cpp b13735 keeps one prepared graph per context. When a batch has another number of rows, it builds the graph, places it in memory and records its Vulkan commands again, even for a row count it has seen before. Adaptive drafting changes the row count in most rounds, and the MTP head alternates between one-row drafts and wider commits.
+
+Strict GPU contexts therefore keep one prepared graph per combination of row count and output rows. All graphs of a context share its compute buffer. The warm-up prepares them. With `MOENET_GPU_SHADERS=1` each context reports a new one once:
+
+~~~text
+MOENET_GPU_GRAPH rows 5 outputs 0, 3 in this context
+~~~
+
+This applies to the coordinator, the MTP head and Vulkan workers, on Windows and Linux. HIP, CUDA and SYCL workers don't use llama.cpp's graphs for their layers. Set `MOENET_ROW_GRAPHS=0` before starting a site to get a single graph again, for example to compare both in one build. Results are the same bit for bit. The setting is local, so the two sites may differ.
+
 ## Smallest warm-up
 
 The original three-proposal experiment covered every row above except 3,840 with the following steps.
@@ -56,4 +68,4 @@ The fixed-depth long warm-up seeds the cache positions and adds one rollback. Th
 | 31,864-token prompt, 64 output tokens | the same `add_f32`, and `soft_max_f32_wg512` at 1,024, up to 164 ms once per process |
 | 16,384 positions through the MXFP4 segments 1, and 2 with 3 | nothing |
 
-Alpha.10 defaults to adaptive drafting and normally warms a 16-row prefill tile. Its long warm-up exercises a seven-proposal rollback and commits eight through one rows. The measurements above predate that sequence. A trial with `--execute` and a site file, at most 16 output tokens and no registered peer uses only the short warm-up, so it still compiles the pipelines beyond 2,048 positions during the request.
+Alpha.10 defaults to adaptive drafting and normally warms a 16-row prefill tile. Its long warm-up exercises a seven-proposal rollback and commits eight through one rows. When 16-row batches fit after the prefix it first visits 15 through nine rows as well, because the last batch of a prompt can have any number of rows. The measurements above predate that sequence. A trial with `--execute` and a site file, at most 16 output tokens and no registered peer uses only the short warm-up, so it still compiles the pipelines beyond 2,048 positions during the request.

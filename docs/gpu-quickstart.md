@@ -171,7 +171,7 @@ Upgrade both hosts to alpha.11. Reuse the two-card enrollment and its MXFP4 cach
 ./moenet --worker --profile mxfp4 --allow-inference --cache-only --resident 2>resident-linux.log
 ~~~
 
-For shader diagnostics on Linux, prefix the worker command with `MOENET_GPU_SHADERS=1`. Use a fresh log path for each connection. The [shader guide](https://github.com/dsamford/moenet/blob/v0.1.0-alpha.11/docs/late-shaders.md) describes the pipeline records. The packaged Windows Vulkan library does not emit shader events. Normal GPU timings remain available on both platforms.
+For shader diagnostics on Linux, prefix the worker command with `MOENET_GPU_SHADERS=1`. Use a fresh log path for each connection. The [shader guide](https://github.com/dsamford/moenet/blob/v0.1.0-alpha.11/docs/late-shaders.md) describes the pipeline records. The packaged Windows Vulkan library does not emit shader events. Normal GPU timings remain available on both platforms. `MOENET_ROW_GRAPHS=0` on either site turns off the [prepared graphs per row count](late-shaders.md#prepared-graphs-per-row-count) for a comparison.
 
 Run the following commands from Windows. Wait for `ready` before the first request. Check `list` after each submission and wait for `resident` with an incremented `requests` counter before issuing the next command.
 
