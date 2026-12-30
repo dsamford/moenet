@@ -109,4 +109,6 @@ export function profileId(value) {
   if(!found.length) throw Error('No approved custom model '+text+'. Run model approve DIR first');
   return found[0].id;
 }
+// Anything else is a pinned name, or a mistake that needs no approvals.
+export const customName=value=>/^[a-f0-9]{8,64}$/i.test(value??'');
 export const isDigest=value=>typeof value==='string'&&hex.test(value);

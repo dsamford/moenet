@@ -40,7 +40,7 @@ import {phaseFormats,packedFormats,peerFormats,negotiatedFormat} from '../runtim
 import {frames,reportFrame,spread} from '../runtime/wan/run-report.mjs';
 import {shareProtocol} from '../runtime/wan/model-share.mjs';
 import {fetchDesk,shareModel} from './gpu-share.mjs';
-import {isDigest,profileId} from '../runtime/wan/custom-model.mjs';
+import {customName,isDigest,profileId} from '../runtime/wan/custom-model.mjs';
 import {loadApproved,modelLabel} from './gpu-custom.mjs';
 
 const enroll='moenet-enroll/1',work='moenet-worker/1',cachedWork='moenet-cache/1',observed='moenet-observe/1';
@@ -75,6 +75,15 @@ export async function privateDir(dir) {
   const stat=await lstat(dir);
   if(!stat.isDirectory()||(!windows&&(stat.uid!==process.getuid()||(stat.mode&0o077))))
     throw Error('Use a private, user-owned state directory (0700)');
+}
+
+// A damaged approval must not stop a session with a pinned model.
+async function chosenModel(name,state,log) {
+  const custom=customName(name);
+  if(!custom) gpuModel(name); // Refuse a wrong name before creating anything.
+  await privateDir(state);
+  await loadApproved(state).catch(e=>{if(custom) throw e;log(e.message);});
+  return gpuModel(profileId(name));
 }
 
 async function save(file,value) {
@@ -284,10 +293,7 @@ export async function control(state,message) {
 }
 
 export async function startServer(opts,{modelRoot=join(home,'models','phase0'),sendFiles=sendLayers,sendLayer=sendLayerFiles,run=runSite,probe=placementDevices,prepare=prepareCache,prepareLayers=prepareLayerCache,resolveLocal=localWorkers,marks=cardMarks,testLocal=testCards,time=layerTime,log=console.log}={}) {
-  const state=resolve(opts.state??defaultState);
-  await privateDir(state);
-  await loadApproved(state);
-  const model=gpuModel(profileId(opts.profile)),{id:profile}=model;
+  const state=resolve(opts.state??defaultState),model=await chosenModel(opts.profile,state,log),{id:profile}=model;
   const bindings=siteBindings(opts),named=Object.values(bindings);
   if(named.length&&opts.bind!==undefined) throw Error('Use --bind, or --bind-internal and --bind-external');
   // One listener per named address. A plain --bind leaves the class to the peer.
@@ -601,7 +607,7 @@ export async function startServer(opts,{modelRoot=join(home,'models','phase0'),s
     const m=members.get(id);
     if(!m) throw Error('Unknown worker');
     if(command==='fetch') {
-      await loadApproved(state); // A model approved since this server started.
+      if(customName(message.model)) await loadApproved(state); // It may be approved since this server started.
       return desk.command({...message,model:profileId(message.model)});
     }
     if(command==='revoke') {
@@ -1106,6 +1112,7 @@ async function observePort(target,pin,keys,localPort,localAddress) {
 export async function shareFolder(opts,{log=console.log,...rest}={}) {
   const state=resolve(opts.state??defaultState);
   await privateDir(state);
+  await loadApproved(state).catch(e=>log(e.message));
   if(!existsSync(join(state,'site.local.json'))) throw Error('--share-model needs an approved enrollment. Use --join first');
   const {request,host,port,pin}=await json(join(state,'enrollment.json'));
   const named=Object.values(siteBindings(opts)),keys=await credentials(join(state,'worker-tls'),'linux');
@@ -1135,10 +1142,7 @@ export async function watchElastic(opts,{join=joinServer,sleep=pause,log=console
 }
 
 export async function joinServer(opts,{receiveFiles=receiveLayers,receiveLayer=receiveLayerFiles,run=runSite,probe=placementDevices,prepare=prepareCache,prepareLayers=prepareLayerCache,resolveLocal=localWorkers,marks=cardMarks,testLocal=testCards,time=layerTime,peerOptions,discover=discoverLinuxGpus,log=console.log}={}) {
-  const state=resolve(opts.state??defaultState);
-  await privateDir(state);
-  await loadApproved(state);
-  const model=gpuModel(profileId(opts.profile)),{id:profile}=model;
+  const state=resolve(opts.state??defaultState),model=await chosenModel(opts.profile,state,log),{id:profile}=model;
   const modelDir=opts['model-dir']===undefined?undefined:resolve(opts['model-dir']);
   const tls=join(state,'worker-tls'),enrollment=join(state,'enrollment.json');
   const file=join(state,'site.local.json');

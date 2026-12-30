@@ -66,7 +66,7 @@ export function describeModel(model) {
   return ['Custom model '+model.name,'  Fine-tune of '+model.base+', same architecture, tokenizer, tensor shapes and number formats',
     '  '+gb(own)+' in '+customEntries(model).length+' files. MTP draft head: '+(model.ownHead?'its own':'that of '+model.base),
     '  License: that of '+model.base+', '+licenseName,
-    '  How the weights were made, in the words of the maker',indent(model.made),'  How they were calibrated, in the words of the maker',indent(model.calibrated),
+    '  The maker says the following. Nobody else can verify it.','  How the weights were made',indent(model.made),'  How they were calibrated',indent(model.calibrated),
     '  SHA-256 '+model.id].join('\n');
 }
 

@@ -63,7 +63,7 @@ export async function copyLayer(source,src,rows,handle) {
 }
 
 // Publish under the final name only after the stored bytes match the pin.
-export async function publish(path,bytes,sha256,fill) {
+async function publish(path,bytes,sha256,fill) {
   const temp=path+'.'+randomBytes(8).toString('hex')+'.partial';
   const handle=await open(temp,'wx',0o600);
   try {

@@ -226,6 +226,8 @@ export function checkPart(value) {
   if((part.site===0)!==(part.role==='coordinator')) fail('site role');
   if(part.options?.rows===0||part.options?.pipeline===0) fail('options');
   if(part.links.some(l=>l.from!==part.site||l.to===part.site)||new Set(part.links.map(l=>l.to)).size!==part.links.length) fail('links');
+  // Reports of pinned models stay exactly as they were.
+  for(const key of ['customModel','baseModel']) if(part.software?.[key]===null) delete part.software[key];
   readTables(value,part);
   if(new Set(part.gpus.map(g=>g.index)).size!==part.gpus.length) fail('gpus');
   return part;

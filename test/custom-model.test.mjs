@@ -11,7 +11,7 @@ import {join} from 'node:path';
 import {setTimeout as pause} from 'node:timers/promises';
 import {placeholder} from './gpu-placeholder.mjs';
 import {approve,describeModel,loadApproved,makeModel,modelMain,splitCustom} from '../tools/gpu-custom.mjs';
-import {control,joinServer,startServer} from '../tools/gpu-registration.mjs';
+import {control,joinServer,shareFolder,startServer} from '../tools/gpu-registration.mjs';
 import {workloadDifferences} from '../tools/gpu-report.mjs';
 import {addCustomModel,customModels,forgetCustomModels,gpuModel,gpuProfiles,headByModel,nativeExperts,targetByHash} from '../runtime/wan/gpu-model.mjs';
 import {approveModel,checkCustomFile,customEntries,manifestName,manifestText,parseManifest,profileId} from '../runtime/wan/custom-model.mjs';
@@ -21,6 +21,7 @@ import {indexDigest,indexFile,indexText,layerFile,layerIndex} from '../runtime/w
 import {askedLayout,openLayout,sharedLayouts} from '../runtime/wan/model-share.mjs';
 import {heldLayers,prepareLayerCache} from '../runtime/wan/gpu-transfer.mjs';
 import {gpuPlan} from '../tools/gpu-plan.mjs';
+import {checkPart,partKind} from '../runtime/wan/run-report.mjs';
 import {routed} from '../runtime/wan/network.mjs';
 import {limit} from '../runtime/wan/peer.mjs';
 
@@ -311,6 +312,33 @@ test('server and worker use the same approved model, and others are told what to
   const pinned=await startServer({state:join(root,'server'),bind:host,port,profile:'mxfp4','model-dir':source},{...hooks,log(){}});
   t.after(()=>pinned.close());
   await assert.rejects(limit(join1({'cache-only':true,'allow-inference':true}),deadline),/does not use custom model Tuned a.*now it has mxfp4/);
+});
+
+test('a pinned model runs as before, whatever lies in the approvals',async t=>{
+  t.after(forgetCustomModels);
+  const root=await temp(t),state=join(root,'state'),logs=[],port=await freePort();
+  await mkdir(join(state,'models'),{recursive:true,mode:0o700});
+  await writeFile(join(state,'models','0'.repeat(64)+'.json'),'{}');
+  const server=await startServer({state,bind:host,port,profile:'mxfp4','model-dir':root},{log:l=>logs.push(l)});
+  await server.close();
+  assert.ok(logs.some(l=>/was changed/.test(l)));
+  await assert.rejects(startServer({state,bind:host,port,profile:'0'.repeat(64)},{log(){}}),/was changed/);
+  await assert.rejects(startServer({state:join(root,'new'),profile:'nope'},{log(){}}),/Expected model profile/);
+  assert.ok(!(await readdir(root)).includes('new'));
+  // Its reports have no new fields, also when the part comes from an older site.
+  const part=software=>checkPart({kind:partKind,id:'a'.repeat(16),site:0,role:'coordinator',status:'ok',software,gpus:[],links:[]}).software;
+  assert.deepEqual(Object.keys(part({version:'1'})),['version','node','modelSha256','headSha256','decoderSha256']);
+  assert.equal(part({customModel:'Tuned a',baseModel:'mxfp4'}).customModel,'Tuned a');
+});
+
+test('sharing a custom model loads this machine\'s approvals',async t=>{
+  t.after(forgetCustomModels);
+  const root=await temp(t),state=join(root,'state'),text=manifestText(plain()),id=sha(text);
+  await mkdir(state,{mode:0o700});
+  await writeFile(join(root,manifestName),text);
+  await approve({path:root,state,digest:id},()=>{});
+  await assert.rejects(shareFolder({state,'share-model':root},{log(){}}),/approved enrollment/);
+  assert.equal(gpuModel(id).name,'Tuned a');
 });
 
 test('reports name a custom model and never mix it with its base',()=>{

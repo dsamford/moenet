@@ -34,7 +34,7 @@ The files themselves are only read. Don't add or remove hard links to them while
 
 The command reads every file, checks its structure and looks for scales and values that are not numbers. It then writes `moenet-model.json`, a small text with the names, sizes and SHA-256 of all files and your two statements. The SHA-256 of that text is the identity of the model.
 
-Say honestly how the weights were calibrated. Weights that were only rounded can be clearly worse than the original, and nobody can see that from the file.
+Both statements are only the maker's word. Moenet stores and shows them, but neither Moenet nor another owner can verify them. Weights that were only rounded can be clearly worse than the original, and the files don't show it. Say honestly what was done.
 
 ## Approve it (every owner, the maker too)
 
