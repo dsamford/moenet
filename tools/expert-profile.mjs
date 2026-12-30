@@ -60,6 +60,12 @@ export function summarizeProfile(p,top=5) {
   if(header.complete===false) return {...header,batches:[],blocks:[]};
   const coactivations=p.coactivations??[];
   check(Array.isArray(p.batches)&&p.batches.length>0&&Array.isArray(p.blocks)&&Array.isArray(coactivations));
+  // Old writers omitted the switch. A writer that declares it must agree
+  // with the actual data before a missing table can mean counts only.
+  if(p.pairs!==undefined) {
+    check(typeof p.pairs==='boolean');
+    check(p.pairs?(!p.blocks.length||coactivations.length>0):coactivations.length===0);
+  }
   // The isolated checker stores all 512 counters too. Its fixture geometry
   // follows host/check.cpp, never inferred from the highest observed ID.
   const synthetic=model==='synthetic-nano'||model==='synthetic-flash',firstBlock=p.blocks[0];

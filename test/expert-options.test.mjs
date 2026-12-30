@@ -13,7 +13,7 @@ import {flashRoute,flashStageSpec} from '../runtime/wan/flash-runtime.mjs';
 
 test('expert options are local and off by default, including inherited MNB controls',()=>{
   const env={MOENET_EXPERT_OVERLAP:'1',MOENET_EXPERT_PROFILE:'private',MNB_EXPERT_FILE:'unsafe',MNB_CHECK_CUDA_OVERLAP:'1'};
-  for(const backend of ['cuda','hip']) {
+  for(const backend of ['cuda','hip','sycl']) {
     assert.deepEqual(expertEnvironment({backend},{}),{});
     assert.deepEqual(expertEnvironment({backend},{MOENET_EXPERT_OVERLAP:'0',MNB_EXPERT_FILE:'x'}),{});
     assert.deepEqual(expertEnvironment({backend},{MOENET_EXPERT_OVERLAP:'1'}),{});
@@ -22,7 +22,7 @@ test('expert options are local and off by default, including inherited MNB contr
       assert.throws(()=>expertEnvironment({backend},{...env,MOENET_EXPERT_PROMPT_TOKENS:bad}),/TOKENS/);
     }
   }
-  for(const backend of ['vulkan','metal','cpu','sycl']) assert.deepEqual(expertEnvironment({backend},env),{});
+  for(const backend of ['vulkan','cpu','metal']) assert.deepEqual(expertEnvironment({backend},env),{});
   for(const id of [undefined,'Vulkan0']) for(const platform of ['linux','win32'])
     assert.ok(!Object.keys(nativeEnvironment(id,env,platform)).some(k=>/EXPERT|MNB_/.test(k)));
 });
@@ -72,6 +72,21 @@ test('Nano and Flash assign separate private profiles without changing the model
   delete process.env.MOENET_EXPERT_PROFILE;
   assert.throws(launchNano,/mock launch/);
   assert.equal(nano.MNB_EXPERT_PROMPT_TOKENS,undefined);
+});
+
+test('counts can go without timing events and pairs',t=>{
+  const dir=mkdtempSync(join(tmpdir(),'moenet-private-'));
+  t.after(()=>rmSync(dir,{recursive:true,force:true}));
+  const options=more=>{
+    const {MNB_EXPERT_FILE:file,...env}=expertEnvironment({backend:'sycl'},{MOENET_EXPERT_PROFILE:dir,...more});
+    assert.equal(dirname(file),dir);
+    return env;
+  };
+  assert.deepEqual(options({}),{});
+  assert.deepEqual(options({MOENET_EXPERT_TIMING:'1',MOENET_EXPERT_PAIRS:'1'}),{});
+  assert.deepEqual(options({MOENET_EXPERT_TIMING:'0'}),{MNB_EXPERT_TIMING:'0'});
+  assert.deepEqual(options({MOENET_EXPERT_TIMING:'0',MOENET_EXPERT_PAIRS:'0'}),{MNB_EXPERT_TIMING:'0',MNB_EXPERT_PAIRS:'0'});
+  assert.throws(()=>options({MOENET_EXPERT_PAIRS:'off'}),/PAIRS must be 0 or 1/);
 });
 
 test('profile startup failure does not disclose the operator path',()=>{

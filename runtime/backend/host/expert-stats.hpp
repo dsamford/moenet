@@ -486,7 +486,7 @@ class ExpertStats {
     // Every change that the file should show raises the revision: a queued batch, a batch
     // left out, the end of counting, a failed write. The others are revisions as well:
     // what a flush asked for, what the newest snapshot has, what the disk was given.
-    count revision=0,requested=0,offered=0,tried=0,dropped=0;
+    count revision=0,requested=0,offered=0,tried=0,published=0,dropped=0;
     clock::time_point periodic{};
     std::thread counter,writer;
     static void warn(const char *what) {std::fprintf(stderr,"MOENET_GPU_EXPERT_WARNING %s\n",what);}
@@ -580,7 +580,8 @@ class ExpertStats {
             guard.lock();
             busy=false;
             tried=at;
-            if(!ok) not_written();
+            if(ok) published=at;
+            else not_written();
             changed.notify_all();
         }
     }
@@ -707,12 +708,15 @@ public:
     }
     // Waits until the file shows everything that happened before this call, or one more
     // attempt to write it has failed.
-    void flush() {
+    // Inference tolerates a failed snapshot. A diagnostic must distinguish
+    // an attempted write from a complete file for the requested revision.
+    bool flush() {
         std::unique_lock<std::mutex> guard(lock);
         const count wanted=revision;
         requested=wanted;
         changed.notify_all();
         changed.wait(guard,[&]{return tried>=wanted || counted;});
+        return wanted && published>=wanted && !failed && !dropped;
     }
 };
 } // namespace mnb

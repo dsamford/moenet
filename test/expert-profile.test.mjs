@@ -27,6 +27,14 @@ function sample() {
   return profile;
 }
 
+test('declared pair collection agrees with the snapshot, including counts-only SYCL',()=>{
+  const p=sample();
+  assert.ok(summarizeProfile({...p,pairs:true}).blocks[0].coactivation);
+  assert.equal(summarizeProfile({...p,pairs:false,coactivations:[]}).blocks[0].coactivation,null);
+  for(const change of [{pairs:false},{pairs:'false'},{pairs:true,coactivations:[]}])
+    assert.throws(()=>summarizeProfile({...p,...change}));
+});
+
 // Create exact same-row counts, including the native writer's top-64 limit.
 function profileOf(rows) {
   const p=sample(),pairs=new Map(),b=p.blocks[0],shape=p.batches[0];
