@@ -339,12 +339,14 @@ test('a worker without layer files never joins a chain, and a second command can
   assert.equal(l.status(ids[0]).moreMachines,true);
   assert.ok(l.status(ids[0]).speed.upMbps>0);
   await assert.rejects(l.run(1,{with:[old,ids[0]]}),/needs this version and one file per layer/);
-  const first=l.run(1,{with:ids});
-  await assert.rejects(l.run(2),/Need an idle coordinator/);
-  assert.match(await first,new RegExp('Machine '+old+' unused: '));
+  // Either command may arrive first. One starts, the other is refused.
+  const both=await Promise.allSettled([1,2].map(n=>l.run(n,{with:ids})));
+  const [started]=both.filter(r=>r.status==='fulfilled'),[refused]=both.filter(r=>r.status==='rejected');
+  assert.match(started.value,new RegExp('Machine '+old+' unused: '));
+  assert.match(refused.reason.message,/Need an idle coordinator/);
   assert.deepEqual([...l.server.status().chain.machines].sort(),[...ids].sort());
   for(const id of ids) await l.until(id,'resident');
-  await assert.rejects(l.run(2,{with:[old]}),/Release/);
+  await assert.rejects(l.run(3,{with:[old]}),/Release/);
   assert.equal(l.status(old).status,'ready');
   await control(l.state,{command:'release',id:ids[0]});
   await l.until(ids[1],'offline');
