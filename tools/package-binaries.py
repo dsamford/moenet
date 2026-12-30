@@ -36,8 +36,8 @@ PINNED = {
     DEPS / f"{NODE}-linux-x64.tar.xz": "d60acfe00a2932254bb0ad20e01b0d74397a0875595de719654b214f4b03f307",
     DEPS / OPENSSL: "1359ca71bb15cabd8104a0421eaf88af72e3fbaec56c8789fcb28678908e9a12",
     CACHE / "llama/ggml-vulkan.dll": "ddc60c5606c6018e32703955d93fe917952d634b434ca2e53d364125042e34a3",
-    CACHE / "linux-bundle-return/moenet-segment": "8090fdce95293bbebde5cd1fd1c0a787a85759e4978d4ca0ef89bc1462a697af",
-    CACHE / "linux-bundle-return/moenet-vulkan-info": "2fa3f50b96a4db97c5fb16634c498da0467bbbd305ce32f52d888c1c4839ceb7",
+    CACHE / "linux-bundle-return/moenet-segment": "cd1b5964d543905e186abb56a21794043d9e922071b04cfd8f8601efb4f73bc6",
+    CACHE / "linux-bundle-return/moenet-vulkan-info": "5c9e132ab6c015f5dfedd3fef6711e9b76f08ba8f21947678b0d017dae5257c0",
     # Any machine can reproduce these with runtime/backend/build-linux.sh.
     LINUX_NATIVE / "moenet-segment-native": "c361ef34204e1f9d0815ddcecc833c282b48615078a64e69d07c99bf6069bac3",
     LINUX_NATIVE / "moenet-native-check": "14b55ac5964c59acdbd622af3c1118dced9e7b7a9aa03be2cbcb34dfd524965c",

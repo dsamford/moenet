@@ -279,10 +279,13 @@ test('batches sent ahead and thrown away leave the same state on every machine',
     route.begin(profiles.loopback);
     // The second and third batch follow guesses that the first one refutes.
     const list=[[0,8],[8,8],[16,8],[24,2],[26,2],[28,2],[25,2],[27,2],[28,3]];
-    return Promise.all(list.map(async([pos,rows],i)=>{
-      await pause(i<6?0:40*(i-5));
-      return route.compute(frame(i+1,pos,rows,i));
-    }));
+    // Six batches in flight. Each later one starts when an earlier one is back.
+    const out=[];
+    for(const [i,[pos,rows]] of list.entries()) {
+      if(i>=6) await out[i-6];
+      out.push(route.compute(frame(i+1,pos,rows,i)));
+    }
+    return Promise.all(out);
   };
   const two=await run([3]),four=await run([1,1,1]);
   for(const [i,b] of four.entries()) assert.ok(b.equals(two[i]),'frame '+i);
