@@ -147,7 +147,10 @@ async function lab(t,{free={},fault={},server:serverOptions={},segments=false,pe
     run:(args,channel)=>runSite(args,channel,fakes(name)),
     sendFiles:async()=>({transferredBytes:0,reusedBytes:0}),receiveFiles:async()=>({transferredBytes:0,reusedBytes:0}),
     async sendLayer(socket,read,_dir,o) {sent.push(o.parts);await send(socket,Buffer.from([o.parts.length,...o.parts]));return {transferredBytes:o.parts.length,reusedBytes:0};},
-    async receiveLayer(_socket,read,to) {const [n]=await read(1),parts=n?[...await read(n)]:[];await files(to,parts);return {parts,transferredBytes:n,reusedBytes:0};}});
+    async receiveLayer(_socket,read,to,{assigned,held=[]}) {
+      const [n]=await read(1),parts=n?[...await read(n)]:[];
+      assert.ok(parts.every(p=>assigned.includes(p))&&assigned.every(p=>held.includes(p)||parts.includes(p)),'Other layers than assigned');
+      await files(to,parts);return {parts,transferredBytes:n,reusedBytes:0};}});
   const listener=createServer().listen(0,host);
   await once(listener,'listening');
   const {port}=listener.address();

@@ -29,6 +29,8 @@ Then start a run on the coordinator **without** a worker code. On Windows use `.
 | `run --without CODE` | This machine stays out. Repeatable |
 | `run CODE` | A session with this machine alone, as before |
 
+A worker with `--auto-gpus` cannot join a session of three or more. It works as the only other machine.
+
 The first lines of the answer name the chain, the layers of each machine and the estimated speed. The estimate is rough until every card has a `--layer-ms` cost.
 
 ## How the machines are chosen

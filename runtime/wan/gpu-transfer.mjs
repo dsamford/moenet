@@ -96,6 +96,9 @@ async function regular(path,write=false) {
   } catch(e) {await handle.close();throw e;}
 }
 
+// The optional HTTPS importer must enforce the same path and link checks.
+export {directory as transferDirectory,regular as transferFile};
+
 async function fill(handle,buffer,position) {
   for(let i=0;i<buffer.length;) {
     const {bytesRead}=await handle.read(buffer,i,buffer.length-i,position+i);
@@ -363,19 +366,27 @@ export async function sendLayerFiles(socket,read,dir,{profile,parts,tail=false,i
   return {parts,transferredBytes,reusedBytes};
 }
 
-export async function receiveLayerFiles(socket,read,dir,{profile,index,licenseSha=licenseHash},onProgress) {
+export async function receiveLayerFiles(socket,read,dir,{profile,index,assigned,held=[],licenseSha=licenseHash},onProgress) {
   const io=channel(socket,read),header=await io.read(12);
   const n=header.readUInt32LE(4),k=header.readUInt32LE(8);
   if(header.toString('latin1',0,4)!=='MGL4'||!n||!k||n>maxMetadata||k>maxMetadata) throw Error('Invalid layer transfer header');
   const offer=JSON.parse(await io.read(n)),license=await io.read(k);
   if(offer?.profile!==profile||offer.index!==indexDigest(profile).toString('hex')||digest(license).toString('hex')!==licenseSha)
     throw Error('The coordinator has other layer files. Use the same version on both sites');
-  const files=selection({...offer,profile},index),root=await directory(dir,true);
+  const files=selection({...offer,profile},index);
+  // A coordinator can omit an assigned part only if this site already has
+  // it. Never receive a file outside the negotiated range.
+  if(assigned&&(offer.parts.some(p=>!assigned.includes(p))||
+     assigned.some(p=>!held.includes(p)&&!offer.parts.includes(p))))
+    throw Error('Transfer does not match the assigned layers');
+  const root=await directory(dir,true),existingIndex=await small(join(root,indexName));
+  if(existingIndex&&!existingIndex.equals(Buffer.from(indexText(profile))))
+    throw Error('Existing layer index differs from coordinator');
   const notice=await small(join(root,licenseName));
   if(notice&&!notice.equals(license)) throw Error('Existing Mistral license differs from coordinator');
   if(!notice) await publishSmall(join(root,licenseName),license);
   const {transferredBytes,reusedBytes}=await transfer(io,root,null,files,receiveBank,onProgress);
-  if(!await inspect(join(root,indexName))) await publishSmall(join(root,indexName),indexText(profile));
+  if(!existingIndex) await publishSmall(join(root,indexName),indexText(profile));
   await io.write(ack);
   return {parts:offer.parts,transferredBytes,reusedBytes};
 }

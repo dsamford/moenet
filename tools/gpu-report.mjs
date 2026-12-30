@@ -9,7 +9,7 @@ import {parseArgs} from 'node:util';
 import {maxGpuDraft} from '../runtime/wan/context.mjs';
 import {reportedFormats,wireSize} from '../runtime/wan/link-format.mjs';
 import {linkName,reasonText} from '../runtime/wan/link-class.mjs';
-import {RunRecorder,aheadStates,checkParts,checkPart,maxReportBytes,maxSites,readParts,reportKind,round,spread} from '../runtime/wan/run-report.mjs';
+import {RunRecorder,aheadStates,checkParts,checkPart,maxReportBytes,maxSites,readParts,reportKind,reportWorkerSlots,round,spread} from '../runtime/wan/run-report.mjs';
 
 const sum=values=>values.reduce((s,x)=>s+x,0);
 const mean=values=>values.length?round(sum(values)/values.length):null;
@@ -30,7 +30,7 @@ function batchesOf(part) {
   const rows=records(part.batches);
   return rows.map((b,i)=>({...b,output:promptTokens!==null&&promptTokens!==undefined&&b.pos>=promptTokens,
     changed:i>0?b.rows!==rows[i-1].rows:null,
-    workers:part.gpus.slice(0,8).map((g,k)=>({index:g.index,idle:b['idle'+k+'Ms']??null,queue:b['queue'+k+'Ms']??null,
+    workers:part.gpus.slice(0,reportWorkerSlots).map((g,k)=>({index:g.index,idle:b['idle'+k+'Ms']??null,queue:b['queue'+k+'Ms']??null,
       service:b['service'+k+'Ms']??null,gpu:b['gpu'+k+'Ms']??null}))}));
 }
 
@@ -39,7 +39,12 @@ function workerTimes(batches,k) {
   const phase=items=>{
     if(!items.length) return null;
     const first=items[0],last=items.at(-1),busy=sum(items.map(b=>b.workers[k].service??0));
-    const elapsed=last.startMs-first.startMs+(last.workers[k].service??0);
+    // Downstream GPUs start later than batch arrival. Measure utilization
+    // on each GPU's own pipe timeline when the whole phase was sampled.
+    const contiguous=items.every((b,i)=>Number.isFinite(b.workers[k].service)&&
+      (!i||b.seq===items[i-1].seq+1&&Number.isFinite(b.workers[k].idle)));
+    const elapsed=contiguous?busy+sum(items.slice(1).map(b=>b.workers[k].idle)):
+      last.startMs-first.startMs+(last.workers[k].service??0);
     return {batches:items.length,gpuMs:of(items,'gpu'),
       pipeMs:spread(items.map(b=>b.workers[k].gpu===null||b.workers[k].service===null?NaN:b.workers[k].service-b.workers[k].gpu)),
       queueMs:of(items,'queue'),idleMs:of(items,'idle'),busyPercent:elapsed>0?round(Math.min(100,100*busy/elapsed),1):null,
@@ -101,7 +106,7 @@ const meanParts=list=>{
 export function summarize(parts) {
   const main=parts.find(p=>p.role==='coordinator');
   const tables=new Map(parts.map(p=>[p.site,batchesOf(p)]));
-  const workers=parts.flatMap(p=>p.gpus.slice(0,8).map((g,k)=>({index:g.index,site:p.site,...workerTimes(tables.get(p.site),k)})))
+  const workers=parts.flatMap(p=>p.gpus.slice(0,reportWorkerSlots).map((g,k)=>({index:g.index,site:p.site,...workerTimes(tables.get(p.site),k)})))
     .sort((a,b)=>a.index-b.index);
   if(!main) return {speed:null,rounds:null,workers,link:null};
   const batches=tables.get(main.site),others=parts.filter(p=>p!==main&&p.batches);
@@ -193,6 +198,32 @@ async function publishFile(operation,maxDelay=160) {
   }
 }
 
+// One complete prompt can calibrate an older native peer that sent no
+// timings. Use service (GPU and local handoff), excluding queueing, WAN,
+// speculative rounds and setup. Never mix units across the two sites.
+export function promptLayerSample(report) {
+  if(!report?.complete||report.status!=='ok'||report.sites?.length!==2) return;
+  const {rows,promptTokens}=report.sites[0].options??{};
+  const count=promptTokens/rows;
+  if(![8,16].includes(rows)||!Number.isSafeInteger(count)||count<32) return;
+  const devices=[];
+  for(const [site,part] of report.sites.entries()) {
+    const c=part.batches?.columns;
+    if(part.site!==site||!c||part.batches.omitted||!part.gpus?.length||
+       part.options?.rows!==rows||part.options?.promptTokens!==promptTokens||!c.seq||!c.rows||c.rows.length<count) return;
+    for(let i=0;i<count;i++) {
+      if(c.rows?.[i]!==rows||c.pos?.[i]!==i*rows||c.seq?.[i]!==report.sites[0].batches.columns.seq?.[i]) return;
+    }
+    for(const [k,g] of part.gpus.entries()) {
+      const values=c['service'+k+'Ms']?.slice(0,count);
+      if(g.index!==devices.length||!Number.isSafeInteger(g.layers)||g.layers<1||values?.length!==count||
+         !values.every(x=>Number.isFinite(x)&&x>0&&x<600000)) return;
+      devices.push({id:g.device,layers:g.layers,layerMs:spread(values).p50/g.layers});
+    }
+  }
+  return {rows,devices};
+}
+
 // The recorder of a running site: writes its own part as soon as a request
 // ends, and the combined report over it when the other parts arrive.
 export class RunReporter extends RunRecorder {
@@ -211,6 +242,7 @@ export class RunReporter extends RunRecorder {
   }
   process(pid) {if(Number.isSafeInteger(pid)) this.#pids.add(pid);}
   begin(phase) {
+    this.promptSample=undefined;
     if(this.role==='coordinator') this.id=randomBytes(8).toString('hex');
     super.begin(phase);
   }
@@ -262,7 +294,9 @@ export class RunReporter extends RunRecorder {
         [...parts,...missing].some(p=>p.site>=this.sites)) return this.lacking('invalid');
     } catch {return this.lacking('invalid');}
     this.waiting=false;
-    await this.#write(combineParts(read.parts,read.missing));
+    const report=combineParts(read.parts,read.missing);
+    if(this.role==='coordinator') this.promptSample=promptLayerSample(report);
+    await this.#write(report);
   }
   // A full disk or a removed folder must not end a run.
   async #write(report) {
@@ -451,6 +485,8 @@ export function compare(a,b) {
 export function timingLines(report) {
   const [main,other]=[report.sites.find(p=>p.role==='coordinator'),report.sites.find(p=>p.site===1)];
   if(!report.complete||report.sites.length!==2||!main||!other) throw Error('Expected a complete report of two sites. A longer chain is in the report itself');
+  if([main,other].some(p=>!p.batches||p.batches.omitted))
+    throw Error('Expected all batches for timing export');
   const id='MOENET_GPU_TIMING_ID '+report.id.repeat(2);
   // The sizes follow from the row count. A report does not repeat them.
   const formats=reportedFormats(report.links.find(l=>l.from===main.site)?.format??'float32');

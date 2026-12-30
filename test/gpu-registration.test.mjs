@@ -151,7 +151,7 @@ test('an approved IQ2 worker can opt into MXFP4 without replacing its credential
   const port=await freePort(),sent=[],received=[],log=()=>{};
   const start=async (profile,limit)=>{
     await server?.close();
-    server=await startServer({state,bind:host,port,profile,'vram-limit':limit},{
+    server=await startServer({state,bind:host,port,profile,'vram-limit':limit},{modelRoot:join(root,'phase0'),
       log,async sendFiles(socket,read,dir,verify,progress,options) {
         sent.push({dir,options});
         return {transferredBytes:0,reusedBytes:0};
@@ -319,7 +319,7 @@ test('cache-only mTLS sessions negotiate per-card budgets without model transfer
   };
   let transfers=0;
   const transfer=async()=>{transfers++;return {transferredBytes:0,reusedBytes:0};};
-  const server=await startServer({state,bind:host,port,profile},{log,prepare,probe,sendFiles:transfer,
+  const server=await startServer({state,bind:host,port,profile,'model-dir':join(root,'source')},{log,prepare,probe,sendFiles:transfer,
     async run(args,channel){
       trials.push({site:'windows',counts:channel.layerCounts,warmup:warmupEnabled(args)});
       if(args.tokens===1048560) assert.equal(channel.warmPrefix,args.draftMode==='adaptive'?1048536:1048560);
@@ -443,7 +443,7 @@ for(const {name,rows,depth,options,counts} of [
     return {reusedBytes:38292870976,verifyMs:15};
   };
   const transfer=async()=>({transferredBytes:0,reusedBytes:0});
-  const server=await startServer({state,bind:host,port,profile},{log,prepare,probe,sendFiles:transfer,
+  const server=await startServer({state,bind:host,port,profile,'model-dir':join(root,'source')},{log,prepare,probe,sendFiles:transfer,
     async run(args,c){
       opens.push('windows');
       assert.equal(c.warmPrefix,16384);
@@ -559,7 +559,7 @@ for(const tail of [false,true]) test(tail?'a separate tail sync enables resident
     return [{id:cfg.windowsDevice,freeBytes,totalBytes:32e9}];
   };
   const serverModes=[],workerModes=[];
-  const server=await startServer({state,bind:host,port,profile},{log,prepare,probe:measure,sendFiles:transfer,
+  const server=await startServer({state,bind:host,port,profile,'model-dir':join(root,'source')},{log,prepare,probe:measure,sendFiles:transfer,
     async run(args,c){
       serverModes.push(c.returnMode);
       loads.push([c.completed,c.layerCounts,c.transfer?.transferredBytes]);

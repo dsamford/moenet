@@ -32,7 +32,7 @@ int main(int argc, char **argv) {
                 if (text.empty() || text.size() > moenet_native::max_prompt_bytes)
                     throw std::runtime_error("invalid fixture bytes");
                 const int n = llama_tokenize(vocab, text.data(), int(text.size()), history.data(),
-                                             int(history.size()), true, false);
+                                             int(history.size()), true, text.rfind("[MODEL_SETTINGS]",0)==0);
                 if (n <= 0) throw std::runtime_error("fixture exceeds vocabulary window");
                 std::cout << n << std::endl;
             }

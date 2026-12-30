@@ -122,9 +122,9 @@ export function outputHeader(src, rows) {
   return b;
 }
 
-export async function writeAll(handle, chunk) {
+export async function writeAll(handle, chunk, position=null) {
   for(let i=0;i<chunk.length;) {
-    const {bytesWritten}=await handle.write(chunk,i,chunk.length-i);
+    const {bytesWritten}=await handle.write(chunk,i,chunk.length-i,position===null?null:position+i);
     if(!bytesWritten) throw Error('Short partition write');
     i+=bytesWritten;
   }

@@ -10,6 +10,9 @@ import {linkClasses,linkDeciders,linkReasons} from './link-class.mjs';
 
 export const partKind='moenet-run-part-v1',reportKind='moenet-run-report-v1';
 export const maxSites=16,maxBatches=12288,maxRounds=8192;
+// v1 reserves eight per-site timing slots. Keep the wire schema stable
+// independently of the number of GPUs a particular route allows.
+export const reportWorkerSlots=8;
 const maxPart=4*2**20,maxAll=16*2**20;
 // Allow room for derived summaries in saved, uncompressed reports.
 export const maxReportBytes=maxAll*4+8*2**20;
@@ -119,13 +122,14 @@ export function blame(error,worker) {
   return error;
 }
 
-export const batchColumns=['seq','pos','rows','startMs',
+const commonBatchColumns=['seq','pos','rows','startMs',
   // Coordinator: time since the last batch, the way out and back, and the pipeline.
   'gapMs','localMs','writeMs','replyMs','tailMs','maxGapMs','checkMs','queueMs','cycleMs','inFlight',
   // Other sites: from the complete header to just before the reply is written.
-  'heldMs','replyQueueMs',
-  // Up to eight local GPU workers. serviceMs includes the pipe to the worker.
-  ...Array.from({length:8},(_,i)=>['idle','queue','service','gpu'].map(k=>k+i+'Ms')).flat()];
+  'heldMs','replyQueueMs'];
+export const batchColumns=[...commonBatchColumns,
+  // serviceMs includes the pipe to the worker.
+  ...Array.from({length:reportWorkerSlots},(_,i)=>['idle','queue','service','gpu'].map(k=>k+i+'Ms')).flat()];
 export const roundColumns=['batch','draft','accepted','committed','trimmed','ms','draftMs','targetMs','commitMs',
   'headMs','submitMs','waitMs','tailMs','syncMs','hashMs',
   // Sending the next draft before the reply: 0 none, 1 used, 2 discarded. Steps
@@ -347,7 +351,7 @@ export class RunRecorder {
   }
   #reset() {
     this.batches=[];this.gpuMs=new Map();this.origin=performance.now();this.started=this.now();
-    this.shaders=[];this.graphs=new Map();this.omitted=0;
+    this.shaders=[];this.graphs=new Map();this.omitted=0;this.omittedFrom=null;this.omittedThrough=0;
   }
   set(fields) {Object.assign(this.options,fields);}
   // Called for a request by the coordinator, and at position zero elsewhere.
@@ -371,7 +375,12 @@ export class RunRecorder {
     this.sampler?.touch();
     // Keep the start of a very long prompt and everything recent.
     if(this.batches.length>=maxBatches) {
-      this.batches.splice(maxBatches>>2,1024);
+      const removed=this.batches.splice(maxBatches>>2,1024);
+      // Native timestamps can arrive on stderr before or after the batch.
+      // Evict them with the corresponding rows on every local worker.
+      this.omittedFrom??=removed[0].seq;
+      this.omittedThrough=removed.at(-1).seq;
+      for(const index of this.gpus.keys()) for(const {seq} of removed) this.gpuMs.delete(index+'/'+seq);
       this.omitted+=1024;
     }
     this.batches.push({...record,startMs:record.at-this.origin});
@@ -380,7 +389,9 @@ export class RunRecorder {
   line(index,line) {
     const m=/^MOENET_GPU_SEGMENT (\d+) (\d+) (\d+) (\d+(?:\.\d+)?)$/.exec(line);
     if(m) {
-      this.gpuMs.set(index+'/'+m[1],Number(m[4]));
+      const seq=Number(m[1]);
+      if(this.omitted&&seq>=this.omittedFrom&&seq<=this.omittedThrough) return;
+      this.gpuMs.set(index+'/'+seq,Number(m[4]));
       return;
     }
     const slice=/ WEIGHT_BYTES (\d+) CACHE_BYTES (\d+)$/.exec(line);
@@ -408,10 +419,11 @@ export class RunRecorder {
     const {gpus={},machine}=this.sampler?.finish()??{};
     const slots=[...this.gpus.keys()].sort((a,b)=>a-b);
     const pick=(b,name)=>b[name]===undefined?null:round(b[name]);
-    const columns=Object.fromEntries(batchColumns.map(name=>[name,this.batches.map(b=>pick(b,name))]));
-    slots.slice(0,8).forEach((index,i)=>{
+    const columns=Object.fromEntries(commonBatchColumns.map(name=>[name,this.batches.map(b=>pick(b,name))]));
+    slots.slice(0,reportWorkerSlots).forEach((index,i)=>{
+      const samples=this.batches.map(b=>b.workers?.find(w=>w.index===index));
       for(const [key,name] of [['idleMs','idle'],['queueMs','queue'],['serviceMs','service']])
-        columns[name+i+'Ms']=this.batches.map(b=>round(b.workers?.find(w=>w.index===index)?.[key]));
+        columns[name+i+'Ms']=samples.map(sample=>round(sample?.[key]));
       columns['gpu'+i+'Ms']=this.batches.map(b=>this.gpuMs.get(index+'/'+b.seq)??null);
     });
     for(const name of Object.keys(columns)) if(columns[name].every(x=>x===null)&&!['seq','pos','rows'].includes(name)) delete columns[name];
