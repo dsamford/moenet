@@ -103,15 +103,18 @@ test('one enrolled host changes from two to seven to three native cards over the
     assert.equal(c.layerCounts.reduce((a,b)=>a+b,0),28);
     seen[site].push({ids:[...chosen],counts:[...c.layerCounts]});
   }
+  // Each card is tested once, before its first timing.
+  const testLocal=async workers=>workers.map(w=>({...w,tested:'here'}));
   server=await startServer({state,bind:host,port,profile,backend:'native','model-dir':source},{
-    log,prepareLayers,sendLayer:transfer,prepare:deny,sendFiles:deny,
-    time:async()=>({ms8:0.8,ms16:1}),
+    log,testLocal,time:async()=>({ms8:0.8,ms16:1}),prepareLayers,sendLayer:transfer,prepare:deny,sendFiles:deny,
     resolveLocal:async()=>[{id:'Vulkan0',backend:'cuda',arch:'sm_120',driver:'7',path:'matrix',experts:'int8',sha256}],
     probe:async()=>[{id:'Vulkan0',freeBytes:19*gib,totalBytes:32*gib}],
     async run(args,c) {
       capture('windows',c);
       assert.equal(c.completed,epoch);
       assert.ok(c.placement.devices.every(d=>d.spareBytes>=0));
+      // Its own time, not the median of the worker cards.
+      assert.equal(c.placement.devices[0].layerMs,1);
       await send(c.socket,Buffer.from('go'));
       assert.equal(String(await c.read(2)),'ok');
       const next=await c.nextRequest(args.out);
@@ -121,7 +124,7 @@ test('one enrolled host changes from two to seven to three native cards over the
       return {reload:true,next};
     }
   });
-  const hooks={log,prepareLayers,receiveLayer:transfer,prepare:deny,receiveFiles:deny,
+  const hooks={log,testLocal,prepareLayers,receiveLayer:transfer,prepare:deny,receiveFiles:deny,
     async discover(options){scans.push(epoch);return inventory(epoch,options);},
     async resolveLocal(){throw Error('Auto mode must bypass the fixed enrollment');},
     async probe(){throw Error('Auto mode must use the current inventory');},
@@ -192,6 +195,7 @@ test('one enrolled host changes from two to seven to three native cards over the
       returnMode:'head',policy:'fixed-4',out:join(root,'out'+epoch+'.json')});
     const live=await member('resident',epoch+1);
     assert.equal(live.elastic,true);
+    assert.ok(live.gpuWorkers.every(w=>w.tested==='here'));
     assert.deepEqual(live.available,names(epoch));
     assert.deepEqual(live.gpuWorkers.map(w=>w.id),live.activeDevices);
     assert.deepEqual(live.activeDevices,names(epoch));

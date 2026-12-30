@@ -93,7 +93,7 @@ export async function discoverLinuxGpus({
     for(const other of rest) skip(other.id,'Duplicate PCI device '+pci);
     if(devices.length>=maxDevices) {skip(id,'Site device limit');continue;}
     try {
-      const {card}=admitCard(gpu,'linux',id,{backend:'native'});
+      const {card}=admitCard(gpu,id,{backend:'native'});
       if(aliases.some(g=>!positive(g.totalBytes)||!Number.isSafeInteger(g.freeBytes)||g.freeBytes<0||g.freeBytes>g.totalBytes))
         throw Error('Invalid Vulkan VRAM reading');
       // Two Vulkan ICDs can report one adapter. Neither a larger heap

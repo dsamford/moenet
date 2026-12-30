@@ -9,7 +9,7 @@ import {join} from 'node:path';
 import {promisify} from 'node:util';
 import {gpuBin,bundleFile} from './gpu-bin.mjs';
 import {nativeEnvironment} from './gpu-env.mjs';
-import {checkNative,gpuCard} from './gpu-cards.mjs';
+import {checkNative,knownCard} from './gpu-cards.mjs';
 import {pciAddress} from './gpu-memory.mjs';
 import {nativeExperts} from './gpu-model.mjs';
 
@@ -76,12 +76,12 @@ async function sha256(path) {
 }
 
 // Identify the exact files. A packaged release must match its own manifest.
-export async function nativeFiles(backend,{bin=gpuBin(),bundle=bundleFile,platform=process.platform}={}) {
+async function fileHashes(names,{bin=gpuBin(),bundle=bundleFile}) {
   const packaged=existsSync(bundle);
   const pinned=packaged?JSON.parse(await readFile(bundle,'utf8'))?.sha256:undefined;
   if(packaged&&(!pinned||typeof pinned!=='object'||Array.isArray(pinned))) throw Error('Missing native file manifest');
   const result={};
-  for(const [key,name] of [['worker',nativeWorker(platform)],['library',libraryName(backend,platform)]]) {
+  for(const [key,name] of Object.entries(names)) {
     const path=join(bin,name);
     if(!existsSync(path)) throw Error('Missing native GPU file '+name);
     result[key]=await sha256(path);
@@ -89,6 +89,14 @@ export async function nativeFiles(backend,{bin=gpuBin(),bundle=bundleFile,platfo
   }
   return result;
 }
+
+export const nativeFiles=(backend,{platform=process.platform,...where}={})=>
+  fileHashes({worker:nativeWorker(platform),library:libraryName(backend,platform)},where);
+
+// The self-test program and the CPU reference that it compares a card with.
+export const checkProgram=(platform=process.platform)=>'moenet-native-check'+(platform==='win32'?'.exe':'');
+export const testFiles=({platform=process.platform,...where}={})=>
+  fileHashes({check:checkProgram(platform),reference:libraryName('cpu',platform)},where);
 
 // What a backend needs that is easily missing. Intel's licence sets terms for
 // passing its runtime on, so releases do not contain it.
@@ -119,7 +127,7 @@ function candidates(inventory) {
 
 // Vulkan and native ordinals are unrelated. Join them by PCI address only, so
 // two cards of one model cannot be exchanged.
-export function matchNative(choice,vulkan,inventory,site,platform) {
+export function matchNative(choice,vulkan,inventory) {
   const {found,problems}=candidates(inventory);
   return choice.map(entry=>{
     if(entry.backend!=='native') return entry;
@@ -129,10 +137,10 @@ export function matchNative(choice,vulkan,inventory,site,platform) {
     if(!pci) throw Error('Vulkan reports no PCI address for '+id+', so its native device is unknown. Use --backend vulkan');
     const native=found.filter(d=>d.pci===pci);
     if(!native.length) {
-      // For a known card, name only its own backend, and Vulkan only where it may run.
-      const card=gpuCard(matches[0],site,platform),why=card?problems.filter(p=>p.startsWith(card.backend+':')):problems;
+      // For a known card, name only its own backend.
+      const card=knownCard(matches[0]),why=card?problems.filter(p=>p.startsWith(card.backend+':')):problems;
       throw Error(id+' ('+name+') is visible to Vulkan but not to a native backend'+
-        (why.length?' ('+why.join(', ')+')':'')+'. Check its GPU runtime'+(!card||card.workers.includes('vulkan')?' or use --backend vulkan':''));
+        (why.length?' ('+why.join(', ')+')':'')+'. Check its GPU runtime');
     }
     if(native.length>1) throw Error('More than one native device matches '+id);
     const [{backend,paths,arch,driver,index}]=native;
@@ -153,22 +161,35 @@ export function matchNative(choice,vulkan,inventory,site,platform) {
 
 // Everything a launch and a report need, for every local GPU of a site.
 // Sites without a native card run no extra program.
-export async function resolveWorkers(config,vulkan,{inventory=nativeInventory,files=nativeFiles,platform}={}) {
+export async function resolveWorkers(config,vulkan,{inventory=nativeInventory,files=nativeFiles}={}) {
   const choice=siteChoice(config);
   if(choice.every(w=>w.backend==='vulkan')) return choice;
-  const listed=await vulkan(),workers=matchNative(choice,listed,await inventory(),config.site,platform),hashes={};
+  const listed=await vulkan(),workers=matchNative(choice,listed,await inventory()),hashes={};
   for(const w of workers) if(isNative(w)) {
-    checkNative(listed.find(g=>g.id===w.id),config.site,w,platform);
+    const gpu=listed.find(g=>g.id===w.id);
+    checkNative(gpu,w);
+    // For the self-test on this site. workerSummary keeps them out of messages.
+    Object.assign(w,{name:gpu.name,pciId:gpu.pciId,driverVersion:gpu.driverVersion});
   }
   for(const {backend} of workers) if(backend!=='vulkan') hashes[backend]??=await files(backend);
   return workers.map(w=>w.backend==='vulkan'?w:{...w,sha256:hashes[w.backend]});
 }
 
+// Runs the check program with a time limit.
+export async function runCheck(args,{bin=gpuBin(),platform=process.platform,run=promisify(execFile),timeout=600000}={}) {
+  let timer;
+  // A driver that hangs can also keep a killed process from ending. Never wait for that.
+  const late=new Promise((_,reject)=>{timer=setTimeout(()=>reject(Object.assign(Error('no result after '+timeout/1000+' s'),{killed:true})),timeout+2000);});
+  try {
+    const {stdout}=await Promise.race([late,run(join(bin,checkProgram(platform)),args,
+      {windowsHide:true,timeout,killSignal:'SIGKILL',maxBuffer:16*2**20,env:nativeEnvironment()})]);
+    return stdout;
+  } finally {clearTimeout(timer);}
+}
+
 // Time one card with the self-test's generated blocks. They take less than 2 GB.
-export async function layerTime({backend,path,index},{bin=gpuBin(),platform=process.platform,run=promisify(execFile),timeout=600000}={}) {
-  const exe=join(bin,'moenet-native-check'+(platform==='win32'?'.exe':''));
-  const {stdout}=await run(exe,['--backend',backend,'--path',path,'--device',String(index),'--layer-time'],
-    {windowsHide:true,timeout,killSignal:'SIGKILL',env:nativeEnvironment()});
+export async function layerTime({backend,path,index},options) {
+  const stdout=await runCheck(['--backend',backend,'--path',path,'--device',String(index),'--layer-time'],options);
   const {kind,ms8,ms16}=JSON.parse(stdout||'{}');
   if(kind!=='moenet-layer-time-v1'||![ms8,ms16].every(x=>Number.isFinite(x)&&x>0)) throw Error('Invalid layer time');
   return {ms8,ms16};
@@ -181,7 +202,7 @@ export async function measuredLayers(workers,saved={},time=layerTime) {
   if(!workers.length||!workers.every(isNative)) return undefined;
   const times={},parts=[];
   for(const w of workers) {
-    const key=[w.sha256.library,w.arch,w.driver,w.path,w.pci].join(' ');
+    const key=[w.sha256.library,w.arch,w.driver,...(w.driverVersion?[w.driverVersion]:[]),w.path,w.pci].join(' ');
     const cached=saved?.[key];
     const value=validTime(cached)?cached:await time(w);
     if(!validTime(value)) throw Error('Invalid layer time for '+w.id);
@@ -194,13 +215,14 @@ export async function measuredLayers(workers,saved={},time=layerTime) {
 export const isNative=worker=>worker?.backend==='native'||backends.includes(worker?.backend);
 
 // The public part, sent to the coordinator and written into reports.
-export function workerSummary({id,backend,path,experts,arch,driver,sha256}) {
-  return backend==='vulkan'?{id,backend}:{id,backend,path,experts,arch,driver,sha256};
+export function workerSummary({id,backend,path,experts,arch,driver,sha256,tested}) {
+  return backend==='vulkan'?{id,backend}:{id,backend,path,experts,arch,driver,sha256,...(tested&&{tested})};
 }
 
-export function workerLabel({id,backend,path,experts,arch,sha256}) {
+const testedWords={known:'known card',here:'self-tested here'};
+export function workerLabel({id,backend,path,experts,arch,sha256,tested}) {
   return id+' '+(backend==='vulkan'?'Vulkan worker':
-    'native '+backend+' worker ('+arch+', path '+path+', '+experts+' expert inputs, library SHA-256 '+sha256.library+')');
+    'native '+backend+' worker ('+arch+', path '+path+', '+experts+' expert inputs, library SHA-256 '+sha256.library+')'+(tested?', '+testedWords[tested]:''));
 }
 
 // Older workers announce nothing. Accept only the known fields of newer ones.
@@ -214,7 +236,8 @@ export function peerWorkers(value,devices,profile) {
     if(w.backend==='vulkan') return workerSummary(w);
     if(!backends.includes(w.backend)||!word(w.path)||!['int8','nvfp4'].includes(w.experts)||!word(w.arch)||
        (w.driver!==''&&!word(w.driver))||!hash(w.sha256?.worker)||!hash(w.sha256?.library)) throw Error('Invalid native GPU worker');
-    return workerSummary({...w,sha256:{worker:w.sha256.worker,library:w.sha256.library}});
+    return workerSummary({...w,sha256:{worker:w.sha256.worker,library:w.sha256.library},
+      tested:typeof w.tested==='string'&&Object.hasOwn(testedWords,w.tested)?w.tested:undefined});
   });
   return checkedWorkers(workers,profile);
 }
