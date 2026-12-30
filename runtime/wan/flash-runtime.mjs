@@ -343,7 +343,7 @@ async function decode(config,session,manifest,connect,stages,local,budgets,bindi
     allocations[0].mtpRows=decoder.mtpRows;
     if(loadOnly) return {allocations};
     joined.resolve(await connect());
-    const report=await Promise.race([decoder.run('flash',outputTokens,session.mtpDepth,{}),
+    const report=await Promise.race([decoder.run('flash',outputTokens,session.mtpDepth,{}).catch(e=>{throw Object.assign(e,{part:'decoder'});}),
       result.promise.then(()=>{throw Error('Flash decoder pipe closed early');})]);
     await decoder.close();decoder=undefined;
     const route=await limit(result.promise,deadline);
@@ -409,7 +409,7 @@ export async function runFlashSite(config,snapshot,options,{path,again,loadOnly=
   const binding=index===0?flashDecoderBinding(local[0],gpus):undefined;
   const specs=local.map(d=>flashStageSpec(plan,session,d,workers,manifest,config.modelDir,config.threads));
   const stages=[],broken=new AbortController();
-  let listener,up,down,active,result;
+  let listener,up,down,active,result,problem;
   try {
     // Start from the tail. Only open a listener after all local GPUs are ready.
     for(const [i,spec] of specs.entries()) {
@@ -454,6 +454,7 @@ export async function runFlashSite(config,snapshot,options,{path,again,loadOnly=
       // Nobody measures a private link, so both ends keep the exact values there.
       active=path?flashLinkSession(session,path.kind):typeof session.format==='string'?session:{...session,format:'float32'};
       if(!path&&active!==session) console.error('Private link without a fixed format. Using float32');
+      if(path&&!index) links.leave=error=>path.leave(error.part);
       return {links,active};
     };
     const linked=r=>{
@@ -478,10 +479,13 @@ export async function runFlashSite(config,snapshot,options,{path,again,loadOnly=
       path=await again?.({failure,result:result&&{...result,fingerprint:session.fingerprint}},broken.signal);
       if(broken.signal.aborted) throw broken.signal.reason;
     } while(path);
-  } finally {
-    up?.destroy();down?.destroy();
+  } catch(e) {problem=e;throw e;} finally {
+    up?.destroy();
+    // Before its handshake a worker keeps waiting, so it needs no reason.
+    const left=down&&path&&problem?path.leave(problem.part):down?.destroy();
     await listener?.close();
     const exits=await Promise.all(stages.map(s=>s.close()));
+    await left;
     if(result&&exits.some(code=>code!==0)) throw Error('A Flash stage did not exit cleanly');
   }
   return {...result,fingerprint:session.fingerprint};

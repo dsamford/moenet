@@ -118,7 +118,7 @@ export const flashPipeReader=pipe=>reader({
 // prompt frames in flight. Only the final site normalizes the return stream.
 // Intermediate sites relay the encoded reply unchanged to avoid rounding twice.
 export async function serveFlashHop(session,index,links,stages,{pipe,timeout=600000}={}) {
-  const {up,down,readUp,readDown}=links,source=up??pipe;
+  const {up,down,readUp,readDown,leave}=links,source=up??pipe;
   const queues=lanes(),cursor=flashCursor(session),tx=queues.lane(),rx=queues.lane(),reply=queues.lane();
   const input=readUp??flashPipeReader(pipe),pending=new Set();
   const last=!down;
@@ -126,8 +126,11 @@ export async function serveFlashHop(session,index,links,stages,{pipe,timeout=600
   let frames=0,sent=0,received=0;
   const abort=error=>{
     queues.fail(error);
-    source.destroy();down?.destroy();
+    source.destroy();
+    if(leave) leave(error);else down?.destroy();
   };
+  // Which part of the coordinator failed, for the reason that the worker gets.
+  const from=(part,job)=>job.catch(e=>{e.part??=part;throw e;});
   const wait=p=>limit(p,timeout);
   const bound=job=>queues.guard(wait(job));
   const local=stages.map((stage,i)=>{
@@ -135,7 +138,7 @@ export async function serveFlashHop(session,index,links,stages,{pipe,timeout=600
     return (previous,info)=>run(async()=>{
       const frame=await previous;
       const expected=Buffer.from(frame.subarray(0,16));
-      const result=await wait(stage.forward(frame,info));
+      const result=await from('stage',wait(stage.forward(frame,info)));
       const tail=last&&i===stages.length-1;
       validateReply(expected,result,flashCodec.wireSize(info.rows,tail,'float32'));
       return result;
@@ -147,7 +150,7 @@ export async function serveFlashHop(session,index,links,stages,{pipe,timeout=600
       throw Error('Incorrect local Flash stage order');
     for(;;) {
       if(pending.size>=session.pipeline) await Promise.race(pending);
-      const raw=await bound(input(16,!up));
+      const raw=await bound(up?input(16):from('decoder',input(16,true)));
       if(!raw||(up&&raw.equals(stop(frames)))) break;
       const {head,format}=openHeader(raw);
       if(format!==(up?session.format:'float32')) throw Error('Wrong Flash request format');
@@ -189,7 +192,7 @@ export async function serveFlashHop(session,index,links,stages,{pipe,timeout=600
       done.then(()=>pending.delete(done),abort);
     }
     await Promise.all(pending);
-    if(!frames) throw Error('Empty Flash session');
+    if(!frames) throw Object.assign(Error('Empty Flash session'),{part:'decoder'});
     if(down) {
       await wait(send(down,stop(frames)));
       if(!(await wait(readDown(16))).equals(stop(frames))) throw Error('Incomplete Flash drain');

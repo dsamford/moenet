@@ -304,7 +304,7 @@ export async function joinFlash({state=defaultState,config,snapshot,options,keep
   const {request,host,port,pin}=await json(join(state,'enrollment.json')).catch(cause=>{throw Error('Enroll this machine first, as for Nano',{cause});});
   const unlock=await lockWorker(state,'Flash',{log,...lock});
   const ended=()=>signal?.aborted;
-  let path,ownMarks,finished=0,closed=0,idleFrom;
+  let path,ownMarks,finished=0,closed=0,idleFrom,released=false;
   const stop=()=>path?.socket.destroy();
   signal?.addEventListener('abort',stop);
   async function register() {
@@ -338,6 +338,12 @@ export async function joinFlash({state=defaultState,config,snapshot,options,keep
       await onResult?.(result,finished).catch(e=>log('No report for request '+finished+'. '+format(e)));
     }
     if(ended()) return;
+    if(failure?.final) {
+      log(failure.message+'. Unloading the cards.');
+      if(failure.farewell==='revoked') throw failure;
+      released=true;
+      return;
+    }
     const expired=()=>performance.now()-idleFrom>=waitMs;
     if(!expired()) log((result?'Finished request '+finished+'.':'The connection to the coordinator ended. '+format(failure)+'.')+' The cards stay loaded. Registering again.');
     const until=AbortSignal.any([broken,...(signal?[signal]:[])]);
@@ -364,7 +370,7 @@ export async function joinFlash({state=defaultState,config,snapshot,options,keep
     await register();
     const result=await run(config,snapshot,options,{path,...(keep&&{again})});
     if(!keep) return result;
-    if(!finished&&!ended()) throw Error('No Flash request was finished');
+    if(!finished&&!released&&!ended()) throw Error('No Flash request was finished');
     return {finished};
   } catch(e) {
     // Ctrl+C in a terminal reaches the native workers too.
@@ -762,14 +768,14 @@ export async function startServer(opts,{modelRoot=join(home,'models','phase0'),s
     if(command==='revoke') {
       members.delete(id);
       live.get(id)?.socket.destroy();
-      flash.drop(id);
+      void flash.drop(id,'revoked');
       await save(file,{request:m.request,revoked:true});
       return 'Revoked '+id;
     }
     if(command==='release') {
       if(flash.has(id)) {
         if(flash.status().some(w=>w.id===id&&w.status==='running')) throw Error('Flash session is running');
-        flash.drop(id);
+        void flash.drop(id,'released');
         return 'Releasing Flash worker '+id;
       }
       const current=live.get(id);
@@ -1206,6 +1212,7 @@ export async function startServer(opts,{modelRoot=join(home,'models','phase0'),s
     const busy=[...live.values()].filter(c=>c.channel?.stop);
     for(const c of busy) c.channel.stop();
     if(busy.length) await limit(Promise.all(busy.map(c=>c.gone)),8000).catch(()=>{});
+    await flash.leave('stopping');
     for(const s of clients) s.destroy();
     // Keep the control endpoint reserved until the decoder and stages exit.
     await flashTask;

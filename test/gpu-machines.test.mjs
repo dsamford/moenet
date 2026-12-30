@@ -653,11 +653,13 @@ function flashParts(calls,fault={}) {
       await fault.admit?.();
       const {links,active:session}=await connect();
       await fault.drive?.();
+      const early=fault.early;
       const pair=duplexPair({allowHalfOpen:true});
       for(const s of pair) s.on('error',()=>{});
       const [decoder,pipe]=pair,read=reader(decoder,true);
       const route=serveFlashHop(session,0,links,stages,{pipe});
       route.catch(()=>pipe.destroy());
+      if(early) {decoder.end();await route;}
       for(const [i,b] of batches.entries()) {
         decoder.write(frame(...b,false,b[0]));
         const back=await Promise.race([read(flashCodec.wireSize(b[2],true,'float32')),route.then(()=>assert.fail('Ended early'))]);
@@ -840,7 +842,7 @@ test('a revoked, silent or interrupted Flash worker ends the session, and the se
   await l.runFlash();
   await l.logged(/Flash session failed. Decoder failed/);
   assert.equal(l.server.status().flashRun.status,'failed');
-  await assert.rejects(limit(job,15000),/EOF|closed|reset/i);
+  await assert.rejects(limit(job,15000),/request failed on the coordinator/);
   assert.equal(l.calls.filter(c=>/^lab closes/.test(c)).length,10);
   stop=false;
   job=l.worker();
@@ -850,7 +852,7 @@ test('a revoked, silent or interrupted Flash worker ends the session, and the se
   job=l.worker();
   await l.ready();
   await control(l.state,{command:'revoke',id:l.id});
-  await assert.rejects(limit(job,15000),/EOF|closed|reset/i);
+  await assert.rejects(limit(job,15000),/coordinator revoked this enrollment/);
   await assert.rejects(l.worker(),/EOF|closed|reset/i);
   assert.equal(l.server.status().flash,undefined);
 });
@@ -926,6 +928,36 @@ test('a failed Flash stage, a stop during a request and an hour without one unlo
   await assert.rejects(limit(job,15000),/No Flash request was finished/);
   assert.ok(l.said.some(x=>/^No request for/.test(x)));
   assert.equal(closes(),30);
+});
+
+test('a Flash worker learns why the coordinator closed the connection',async t=>{
+  const fault={},l=await flashLab(t,fault),keep={keep:true},closes=()=>l.calls.filter(c=>/^lab closes/.test(c)).length;
+  const said=re=>l.said.some(x=>re.test(x));
+  const again=async n=>{for(let i=0;i<1000&&l.said.filter(x=>/^Ready/.test(x)).length<n;i++) await delay(10);await l.ready();};
+  let job=l.worker({},'one',keep);
+  await l.ready();
+  // The text of the error stays here. It can name local files.
+  for(const [n,set,re] of [
+    [2,{early:true},/decoder on the coordinator failed/],
+    [3,{early:false,stage:name=>{if(name==='coordinator') throw Error('/home/me/secret');}},/GPU stage on the coordinator failed/],
+    [4,{stage:undefined,drive:()=>{throw Error('/home/me/secret');}},/request failed on the coordinator/]]) {
+    Object.assign(fault,set);
+    await l.runFlash();
+    await again(n);
+    assert.ok(said(re),l.said.join('\n'));
+  }
+  assert.ok(!said(/secret/));
+  assert.equal(closes(),0);
+  // A release ends the worker, also without a finished request.
+  assert.match(await control(l.state,{command:'release',id:l.id}),/Releasing Flash worker/);
+  assert.deepEqual(await limit(job,15000),{finished:0});
+  assert.ok(said(/coordinator released this worker. Unloading/));
+  assert.equal(closes(),10);
+  job=l.worker({},'one',keep);
+  await l.ready();
+  await control(l.state,{command:'revoke',id:l.id});
+  await assert.rejects(limit(job,15000),/revoked this enrollment/);
+  assert.equal(closes(),20);
 });
 
 test('the class of the link picks the Flash format, and one fixed format stays',async t=>{
@@ -1221,7 +1253,7 @@ test('shutdown waits for Flash startup to release its resources',async t=>{
   let closed=false;
   const closing=l.server.close().then(()=>{closed=true;});
   try {
-    await assert.rejects(limit(worker,10000),/closed|reset|EOF|lost/i);
+    await assert.rejects(limit(worker,10000),/registration server is stopping/);
     assert.equal(closed,false);
   } finally {hold.resolve();}
   await limit(closing,10000);

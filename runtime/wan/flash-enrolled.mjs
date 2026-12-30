@@ -2,13 +2,30 @@
 // port that Nano uses. The worker dials, loads its cards and then waits. Nothing
 // here starts work: each operator approves the fingerprint of the route first.
 import {heartbeat} from './heartbeat.mjs';
-import {isBeat} from './run-report.mjs';
+import {frames,isBeat,isReportFrame,reportFrame} from './run-report.mjs';
 import {limit} from './peer.mjs';
 import {flashMaxRemote} from './flash-model.mjs';
 
 export const flashAlpn='moenet-flash/1';
 export const flashWaitMs=3600000;
-const loadMs=3600000,drainMs=5000;
+const loadMs=3600000,drainMs=5000,leaveMs=2000;
+
+// Why the coordinator closes a connection. Only the number travels, never the text of
+// an error, which can name local files. An older worker takes the frame for an error
+// and ends, as it does without one. After a final reason the worker doesn't return.
+const farewells=[
+  ['failed','The request failed on the coordinator. Its server log says why'],
+  ['decoder','The decoder on the coordinator failed. Its server log says why'],
+  ['stage','The GPU stage on the coordinator failed. Its server log says why'],
+  ['stopping','The registration server is stopping'],
+  ['released','The coordinator released this worker'],
+  ['revoked','The coordinator revoked this enrollment']];
+const finals=new Set(['released','revoked']);
+const isFarewell=raw=>isReportFrame(raw)&&raw.readUInt32LE(4)===frames.leave&&raw.readUInt32LE(12)===0;
+function farewell(raw) {
+  const [code,text]=farewells[raw.readUInt32LE(8)]??farewells[0];
+  return Object.assign(Error(text),{farewell:code,final:finals.has(code)});
+}
 
 // Signs of life may stand before a handshake message or a frame header, never
 // inside a frame. No frame body is as short as either of those two.
@@ -17,6 +34,7 @@ const pastBeats=read=>async(size,allowEnd=false)=>{
   if(!starts.has(size)) return read(size,allowEnd);
   let head;
   do head=await read(16,allowEnd); while(head&&isBeat(head));
+  if(head&&isFarewell(head)) throw farewell(head);
   return !head||size===16?head:Buffer.concat([head,await read(size-16)]);
 };
 
@@ -28,7 +46,22 @@ export function enrolledLink({socket,read,link,beat,beating,ready}) {
   socket.once('end',closed);
   socket.once('close',closed);
   if(socket.destroyed||socket.readableEnded) closed();
+  let leaving;
   return {socket,read:next,link,kind:link.class==='local'?'lan':'wan',ready,signal:lost.signal,
+    // The coordinator's end. Each request frame is one write, so this one stands
+    // between two of them. The other site closes when it has read the reason.
+    leave(code='failed') {
+      return leaving??=(async()=>{
+        life.stop();
+        const value=Math.max(0,farewells.findIndex(f=>f[0]===code));
+        if(!socket.destroyed&&socket.writable) {
+          const gone=new Promise(r=>socket.once('close',r));
+          socket.end(reportFrame(frames.leave,undefined,value));
+          await limit(gone,leaveMs).catch(()=>{});
+        }
+        socket.destroy();
+      })();
+    },
     // The worker leaves last. Closing with unread data could take the end of the
     // reply with it.
     async drain() {
@@ -106,7 +139,13 @@ export function flashDesk({put,get,prove,classify,busy,beat,beating,run,log,load
       throw e;
     }
   }
-  return {worker,pick,start,has:id=>waiting.has(id),drop:id=>waiting.get(id)?.socket.destroy(),
+  async function drop(id,code) {
+    const entry=waiting.get(id);
+    if(entry?.path) await entry.path.leave(code);
+    else entry?.socket.destroy();
+  }
+  return {worker,pick,start,has:id=>waiting.has(id),drop,
+    leave:code=>Promise.all(Array.from(waiting.keys(),id=>drop(id,code))),
     uses:marks=>marks&&Array.from(waiting.values()).some(e=>e.marks?.some(m=>marks.includes(m))),
     status:()=>Array.from(waiting.values(),({id,site,fingerprint,status,path})=>({id,site,fingerprint,status,link:path?.link}))};
 }
