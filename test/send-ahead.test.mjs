@@ -130,3 +130,18 @@ test('the hello binds sending ahead to every owner and stays the same without it
   for(const bad of [false,1,'yes']) assert.throws(()=>validateGroups(plain.map(o=>({...o,sendAhead:bad})),profile),/send-ahead/);
   assert.throws(()=>validateGroups(ahead.map(({maxDraft,...o})=>o),profile),/send-ahead/);
 });
+
+test('the plan counts three more rollback states, but not for native workers',()=>{
+  const state=(draft,native)=>{
+    const {sites}=gpuPlan(16384,2,'mxfp4',undefined,256,16,draft,false,native);
+    return [sites.windows,...sites.linux.gpus].map(g=>g.targetStateBytes);
+  };
+  const plain=state('adaptive',[]),ahead=state('ahead',[]);
+  const one=2343168+4*141888; // one recurrent block with seven rollback rows
+  for(const [i,bytes] of ahead.entries()) {
+    assert.ok(bytes>plain[i]);
+    assert.equal((bytes-plain[i])%(3*one),0);
+  }
+  const native=[false,true,true];
+  assert.deepEqual(state('ahead',native).slice(1),state('adaptive',native).slice(1));
+});
