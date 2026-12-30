@@ -94,7 +94,7 @@ async function lab(t,{server:serverOptions={},worker:workerOptions={},fault={},r
           submit(pos,draft+1);await collect(draft+1);
           const targetMs=performance.now()-t+2;
           steps.push({draft,accepted,committed:accepted+1,replay:0,trimmed:left===accepted+1?0:draft-accepted,proposals:Array(draft).fill(secret),
-            draftMs:3,targetMs,commitMs:4,headMs:.5,submitMs:.25,waitMs:targetMs-2.25,tailMs:1,syncMs:3.5,ms:targetMs+8});
+            draftMs:3,targetMs,commitMs:4,headMs:.5,submitMs:.25,waitMs:targetMs-2.25,tailMs:1,syncMs:3.5,hashMs:.75,ms:targetMs+8});
           pos+=accepted+1;left-=accepted+1;
         }
         const generated=Array(cap).fill(secret),wallMs=firstTokenMs+steps.reduce((s,x)=>s+x.ms,0);

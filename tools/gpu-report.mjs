@@ -52,7 +52,7 @@ function workerTimes(batches,k) {
 // batch, is what the links and the operating systems took, both ways together.
 function roundParts(step,batch,held) {
   const know=(...v)=>v.every(Number.isFinite);
-  const {ms,draftMs,targetMs,commitMs,headMs,submitMs,waitMs,tailMs,syncMs}=step;
+  const {ms,draftMs,targetMs,commitMs,headMs,submitMs,waitMs,tailMs,syncMs,hashMs}=step;
   if(!know(ms,draftMs,targetMs,commitMs)) return null;
   const parts={drafting:draftMs};
   const local=batch?.workers??[];
@@ -82,7 +82,11 @@ function roundParts(step,batch,held) {
     parts['MTP sync']=syncMs;
     parts.rollback=commitMs-syncMs;
   } else parts['MTP sync and rollback']=commitMs;
-  parts['token choice and checks']=ms-draftMs-targetMs-commitMs;
+  const rest=ms-draftMs-targetMs-commitMs;
+  if(know(hashMs)) {
+    parts['token choice']=rest-hashMs;
+    parts['output hashes']=hashMs;
+  } else parts['token choice and hashes']=rest;
   return parts;
 }
 
