@@ -241,6 +241,18 @@ function hop(p,a,b) {
     lines:A===B?[p.cards[a].id+'>'+p.cards[b].id]:['out:'+A,'in:'+B]};
 }
 
+// The machines and sites that hold a stage.
+const places=(p,cards)=>new Set(cards.flatMap(i=>{
+  const {site,system}=p.cards[i];
+  return ['site '+site,...(system===null?[]:['system '+system])];
+}));
+
+// The layers on one machine, and on one site, always form one consecutive
+// range. Returns the place that a next stage would enter for the second time.
+function reentered(left,last,next) {
+  for(const place of next) if(left.has(place)&&!last.has(place)) return place;
+}
+
 const eps=1e-9;
 
 // Try every order of disjoint stages and every cut between them. A row holds
@@ -256,7 +268,7 @@ function walk(p,{minimax,limit=Infinity,must=[],budget}) {
   }))).reduce((a,b)=>a+b,0);
   const hops=p.cards.map((_,a)=>p.cards.map((_,b)=>hop(p,a,b)));
   // Fast stages first, so that good plans prune the rest early.
-  const stages=[...p.stages].sort((a,b)=>a.pace-b.pace);
+  const stages=p.stages.map(t=>({...t,places:places(p,t.cards)})).sort((a,b)=>a.pace-b.pace);
   let best={value:Infinity,cards:Infinity},visits=0,complete=true;
   const add=(lines,h)=>{
     if(!h.lines.length) return lines;
@@ -265,9 +277,9 @@ function walk(p,{minimax,limit=Infinity,must=[],budget}) {
     return next;
   };
   const busy=lines=>Math.max(0,...Object.values(lines));
-  const visit=(seq,used,at,travel,lines,row)=>{
+  const visit=(seq,used,at,travel,lines,row,seen,last)=>{
     for(const t of stages) {
-      if(t.cards.some(i=>used.has(i))) continue;
+      if(t.cards.some(i=>used.has(i))||reentered(seen,last,t.places)) continue;
       const h=hops[at][t.lead];
       if(!h) continue;
       if(++visits>budget) { complete=false; return; }
@@ -294,12 +306,12 @@ function walk(p,{minimax,limit=Infinity,must=[],budget}) {
           best={value,cards:taken.size,order};
       }
       if(!next.some((v,i)=>i<L&&v<Infinity&&(!minimax||v<=best.value+eps))) continue;
-      visit(order,taken,t.lead,ms,load,next);
+      visit(order,taken,t.lead,ms,load,next,new Set([...seen,...t.places]),t.places);
       if(!complete) return;
     }
   };
   const start=new Float64Array(width).fill(Infinity); start[0]=0;
-  if(p.stages.length&&fixedMs<=limit+eps) visit([],new Set(),home,0,{},start);
+  if(p.stages.length&&fixedMs<=limit+eps) visit([],new Set(),home,0,{},start,new Set(),new Set());
   if(!best.order) return {complete};
   const plan=[];
   for(let k=best.order.length-1,e=L;k>=0;k--) {
@@ -333,8 +345,8 @@ export function search(p,mode,{must=[],budget=3e6}={}) {
 export function evaluate(p,plan) {
   const {model,cards,coordinator:{card:home,fixedMs}}=p,L=model.layers;
   if(available(p,home)<0) throw Error('The coordinator and overhead do not fit on '+cards[home].id);
-  let at=home,next=0,cycleMs=fixedMs;
-  const lines={},stages=[],hops=[],used=new Set();
+  let at=home,next=0,cycleMs=fixedMs,last=new Set();
+  const lines={},stages=[],hops=[],used=new Set(),seen=new Set();
   const travel=to=>{
     const h=hop(p,at,to);
     if(!h) throw Error('No link between '+cards[at].id+' and '+cards[to].id);
@@ -346,6 +358,10 @@ export function evaluate(p,plan) {
     const lead=s.lead??s.cards[0];
     if(s.start!==next||!(s.end>s.start)||s.end>L) throw Error('Stages must cover consecutive layers');
     if(s.cards.some(i=>used.has(i))) throw Error('A card can hold one stage');
+    const here=places(p,s.cards),again=reentered(seen,last,here);
+    if(again) throw Error('Layers on one '+again.split(' ')[0]+' must be consecutive: '+again.slice(again.indexOf(' ')+1)+' appears twice');
+    for(const place of here) seen.add(place);
+    last=here;
     if((s.start%model.cutEvery)||(s.end<L&&s.end%model.cutEvery)) throw Error('Layers can only be cut every '+model.cutEvery);
     const names=s.cards.map(i=>cards[i].id).join('+');
     if(s.cards.some((a,i)=>s.cards.slice(i+1).some(b=>!together(p,a,b))))
