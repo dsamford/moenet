@@ -600,7 +600,20 @@ test('unused machines and a plan that cannot start make no introductions',async 
   await limit(l.jobs[l.ids.indexOf(used)],15000);
 });
 
+// These fault cases need direct warm-up to start. Loopback RTT jitter can
+// otherwise pick the relay before the failure is injected. Keep the real
+// handshake and data path, but make the authenticated direct hop preferable.
+function preferDirect(t) {
+  const original=PeerSite.prototype.note;
+  t.mock.method(PeerSite.prototype,'note',function(...args) {
+    const result=original.apply(this,args);
+    if(result.ok) result.rttMs=0;
+    return result;
+  });
+}
+
 test('a failed configuration save releases already warmed direct links before reuse',async t=>{
+  preferDirect(t);
   const on={'peer-links':true},l=await peerLab(t,[on,on],on,{},true);
   const kept=[],original=PeerSite.prototype.handle;
   t.mock.method(PeerSite.prototype,'handle',async function(m) {
@@ -639,6 +652,7 @@ test('losing the direct link ends the session, and the coordinator goes on',asyn
 
 for(const error of ['unverified address','warm-up failure']) test('planning uses the relay after '+error,async t=>{
   const on={'peer-links':true},l=await peerLab(t,[on,on],on,{},true);
+  if(error==='warm-up failure') preferDirect(t);
   let altered=false,attempted=false;
   const original=PeerSite.prototype.handle;
   t.mock.method(PeerSite.prototype,'handle',async function(m) {
@@ -654,7 +668,7 @@ for(const error of ['unverified address','warm-up failure']) test('planning uses
     return answer;
   });
   const text=await l.run(1,{with:l.ids});
-  assert.ok(altered);
+  assert.ok(altered,text);
   assert.equal(attempted,error==='warm-up failure');
   assert.match(text,/through the coordinator/);
   for(const id of l.ids) await l.until(id,'resident');
