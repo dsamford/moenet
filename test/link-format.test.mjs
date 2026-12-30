@@ -9,7 +9,7 @@ import {join} from 'node:path';
 import {PassThrough} from 'node:stream';
 import {gpuModel} from '../runtime/wan/gpu-model.mjs';
 import {connectGpuSite,startGpuListener} from '../runtime/wan/gpu-site.mjs';
-import {linkFormat,openHeader,packFrame,peerFormats,unpackFrame,wireSize} from '../runtime/wan/link-format.mjs';
+import {negotiatedFormat,linkFormat,openHeader,packFrame,peerFormats,unpackFrame,wireSize} from '../runtime/wan/link-format.mjs';
 import {limit} from '../runtime/wan/peer.mjs';
 import {profiles,routed} from '../runtime/wan/network.mjs';
 import {reader} from '../runtime/wan/transport.mjs';
@@ -293,4 +293,17 @@ test('a damaged packed reply and a lost peer end the request on both sites',asyn
     return write.call(y.down,b,done);
   };
   await assert.rejects(limit(y.route.compute(Buffer.concat([head(8,1),body])),5000),/link scale/);
+});
+
+test('direct WAN defaults use both endpoints and explicit phase formats require common support',()=>{
+  const full=peerFormats(['int8','bf16']),legacy=peerFormats(),packed=peerFormats(['int8']);
+  for(const ends of [[full,legacy],[legacy,full]]) {
+    assert.equal(negotiatedFormat('wan','mxfp4',ends),'float32');
+    assert.throws(()=>negotiatedFormat('wan','mxfp4',ends,'int8'),/cannot use link format int8/);
+  }
+  assert.equal(negotiatedFormat('wan','mxfp4',[full,packed]),'int8');
+  assert.equal(negotiatedFormat('lan','mxfp4',[full,packed]),'float32');
+  assert.equal(negotiatedFormat('wan','iq2',[full,packed]),'float32');
+  assert.equal(negotiatedFormat('wan','mxfp4',[full,full],'int8:bf16'),'int8:bf16');
+  assert.throws(()=>negotiatedFormat('wan','mxfp4',[full,packed],'int8:bf16'),/cannot use link format bf16/);
 });

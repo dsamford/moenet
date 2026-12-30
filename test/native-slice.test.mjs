@@ -34,7 +34,7 @@ test('all 406 native assignments preserve dense ownership and exact loader accou
   const dir=mkdtempSync(join(tmpdir(),'moenet-slices-'));
   t.after(()=>rmSync(dir,{recursive:true,force:true}));
   const bridge=source('segment-bridge.inc');
-  const selector=bridge.slice(bridge.indexOf('bool moenet_partial_shard()'),bridge.indexOf('extern "C" __declspec(dllexport) void moenet_batch'));
+  const selector=bridge.slice(bridge.indexOf('bool moenet_partial_shard()'),bridge.indexOf('extern "C" MOENET_EXPORT void moenet_batch'));
   writeFileSync(join(dir,'test.cpp'),`
 #include "segment-context.hpp"
 #include <map>

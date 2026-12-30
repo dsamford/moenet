@@ -18,7 +18,7 @@ import {checkFile} from './split.mjs';
 import {reader,validateReply} from './transport.mjs';
 import {nativeEnvironment} from './gpu-env.mjs';
 import {deviceMemory,parseVramLimit,pciAddress} from './gpu-memory.mjs';
-import * as cards from './gpu-cards.mjs';
+import {knownCard} from './gpu-cards.mjs';
 import {nativeInventory,nativeVariables,nativeWorker,matchNative,confirmNative} from './gpu-native.mjs';
 import {openDecoder} from './decoder.mjs';
 import {limit,send} from './peer.mjs';
@@ -81,15 +81,14 @@ export async function flashProbe({bin,site,vramLimit,devices},coordinator) {
   return flashInventory({site,vramLimit,devices},coordinator,(await deviceMemory(table)).devices,await nativeInventory(bin));
 }
 
-// The native GPU API is transitioning from role-specific GPU profiles to
-// knownCard and a Nano self-test. A Nano pass does not test Flash shapes.
+// Keep the Flash roster restricted to its supported shapes. The general
+// Nano self-test does not test Flash shapes.
 // Only match the B60 by its PCI ID. It shares the B50's G21 SYCL target.
 function flashCard(g,role,platform) {
   if(g?.type!=='GPU'||/Laptop/.test(g.name)) return;
   if(role==='linux'&&platform==='linux'&&g.pciId==='8086:e211')
     return {backend:'sycl',arch:'intel_gpu_bmg_g21'};
-  if(cards.gpuCard) return cards.gpuCard(g,role,platform);
-  const known=cards.knownCard(g);
+  const known=knownCard(g);
   if(!known||(role==='windows')!==(known.card==='RTX 5090')) return;
   if(role==='linux'&&platform!=='linux'&&!(platform==='win32'&&known.card==='RTX 5080')) return;
   return known;
@@ -101,7 +100,7 @@ export function flashInventory({site,vramLimit,devices},coordinator,gpus,invento
   const ids=devices??gpus.filter(g=>flashCard(g,role,platform)).map(g=>g.id);
   if(!Array.isArray(ids)||!ids.length||!ids.every(id=>typeof id==='string'&&/^Vulkan(0|[1-9]\d*)$/.test(id))||
      new Set(ids).size!==ids.length||ids.length>(coordinator?1:flashMaxRemote)) throw Error('Invalid local Flash device list');
-  const workers=matchNative(ids.map(id=>({id,backend:'native',experts:'int8'})),gpus,inventory,role,platform);
+  const workers=matchNative(ids.map(id=>({id,backend:'native',experts:'int8'})),gpus,inventory);
   const cards=workers.map(w=>{
     const g=gpus.find(v=>v.id===w.id);
     const device=flashCard(g,role,platform);
@@ -230,9 +229,20 @@ async function openStage(bin,spec,session,d,move) {
   }};
 }
 
+// Use the local probe that matched the native worker. A route snapshot
+// never supplies the Vulkan name used by the strict llama.cpp device guard.
+export function flashDecoderBinding(device,gpus) {
+  const matches=gpus.filter(g=>g.id===device.deviceId);
+  const [card]=matches;
+  if(!device.coordinator||matches.length!==1||card.type!=='GPU'||!card.name||
+    !pciAddress(device.pci)||pciAddress(card.deviceId)!==pciAddress(device.pci))
+    throw Error('Invalid Flash coordinator GPU binding');
+  return {strictDevice:card.id,card:{name:card.name,deviceId:card.deviceId}};
+}
+
 // An authenticated local pipe connects the Windows decoder to its local
 // worker. Its input is tokenized only by the coordinator, never a remote peer.
-async function decode(config,session,manifest,links,stages,local,budgets) {
+async function decode(config,session,manifest,links,stages,local,budgets,binding) {
   const {prompt,outputTokens,decoderBin,modelDir}=config;
   if(process.platform!=='win32'||!decoderBin||typeof prompt!=='string'||!prompt.trim()||
      /[\r\n\0]/.test(prompt)||Buffer.byteLength(prompt)>16*2**20||
@@ -260,7 +270,7 @@ async function decode(config,session,manifest,links,stages,local,budgets) {
     server.listen(pipe);await once(server,'listening');
     decoder=await openDecoder(join(modelDir,manifest.spine.file),config.threads??2,cluster,
       join(modelDir,manifest.mtp.file),{flash:prompt},session.context,{
-        strictDevice:session.sites[0].cards[0].id.split('/')[1],pipeline:session.pipeline,returnHead:true,
+        ...binding,pipeline:session.pipeline,returnHead:true,
         maxDraft:session.rollback,rows:session.rows,flashBin:decoderBin,headLimit:manifest.mtp.bytes,longCheck:true});
     const allocations=flashAllocations(local,stages,budgets,decoder);
     allocations[0].computeBytes=decoder.computeBytes;
@@ -285,6 +295,7 @@ export async function runFlashSite(config,snapshot,options) {
   const manifest=await verifyFlashSite(config.modelDir,session,index);
   const {workers,gpus,inventory,caps}=await flashProbe({...config,devices:local.map(d=>d.deviceId)},index===0);
   const budgets=checkFlashBudget(local,workers,gpus,inventory,caps);
+  const binding=index===0?flashDecoderBinding(local[0],gpus):undefined;
   const specs=local.map(d=>flashStageSpec(plan,session,d,workers,manifest,config.modelDir,config.threads));
   const stages=[];
   let listener,up,down,result;
@@ -307,7 +318,7 @@ export async function runFlashSite(config,snapshot,options) {
     }
     if(config.next) down=await dialChain(config.next);
     const links=await flashHandshake(session,index,up,down);
-    result=index===0?await decode(config,session,manifest,links,stages,local,budgets):
+    result=index===0?await decode(config,session,manifest,links,stages,local,budgets,binding):
       {allocations,route:await serveFlashHop(session,index,links,stages)};
   } finally {
     up?.destroy();down?.destroy();

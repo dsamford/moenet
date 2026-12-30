@@ -1,15 +1,14 @@
 // One worker, one pipe, one persistent Nano context for all layer files, or one
 // per intersected V4 GGUF.
 // Position zero resets both attention and recurrent state on every span.
-#define WIN32_LEAN_AND_MEAN
-#define NOMINMAX
+#include "platform.hpp"
 #include "llama.h"
 #include "ggml-backend.h"
 #include "segment-context.hpp"
 #include "state-ring.hpp"
 #include "native-backend.hpp"
 #include "shader-log.hpp"
-extern "C" __declspec(dllimport) size_t moenet_cache_bytes(const llama_context *);
+extern "C" MOENET_IMPORT size_t moenet_cache_bytes(const llama_context *);
 #include <algorithm>
 #include <charconv>
 #include <chrono>
@@ -17,8 +16,10 @@ extern "C" __declspec(dllimport) size_t moenet_cache_bytes(const llama_context *
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#ifdef _WIN32
 #include <fcntl.h>
 #include <io.h>
+#endif
 #include <limits>
 #include <memory>
 #include <optional>
@@ -26,13 +27,13 @@ extern "C" __declspec(dllimport) size_t moenet_cache_bytes(const llama_context *
 #include <string_view>
 #include <vector>
 
-extern "C" __declspec(dllimport) void moenet_segments(int);
-extern "C" __declspec(dllimport) bool moenet_seed_prefix_rows(llama_context *,int,int);
-extern "C" __declspec(dllimport) void moenet_slice(int,int);
-extern "C" __declspec(dllimport) void moenet_layers(int,int);
-extern "C" __declspec(dllimport) void moenet_tail_worker();
-extern "C" __declspec(dllimport) void moenet_batch(int pos,int rows,float *input,float *output);
-extern "C" __declspec(dllimport) bool moenet_captured();
+extern "C" MOENET_IMPORT void moenet_segments(int);
+extern "C" MOENET_IMPORT bool moenet_seed_prefix_rows(llama_context *,int,int);
+extern "C" MOENET_IMPORT void moenet_slice(int,int);
+extern "C" MOENET_IMPORT void moenet_layers(int,int);
+extern "C" MOENET_IMPORT void moenet_tail_worker();
+extern "C" MOENET_IMPORT void moenet_batch(int pos,int rows,float *input,float *output);
+extern "C" MOENET_IMPORT bool moenet_captured();
 
 namespace {
 constexpr int batch_limit=64, row_width=moenet_native::stream_width;
@@ -243,11 +244,7 @@ int main(int argc,char **argv) {
             // A shared file can be much larger than this worker's assignment.
             // Avoid prefetching every mapped page before copying selected weights.
             if(!layered && !assignment.whole_files()) {
-#ifdef _WIN32
-                require(_putenv_s("MOENET_DEMAND_MMAP","1")==0,"cannot disable full-shard prefetch");
-#else
-                require(setenv("MOENET_DEMAND_MMAP","1",1)==0,"cannot disable full-shard prefetch");
-#endif
+                require(moenet_os::set_env("MOENET_DEMAND_MMAP","1"),"cannot disable full-shard prefetch");
             }
         } else {
             require(!layered && assignment.whole_files() && assignment.files()==1,"expected one complete seven-block segment");
@@ -259,9 +256,11 @@ int main(int argc,char **argv) {
         const auto parsed=std::from_chars(threads_arg.data(),end,threads);
         require(parsed.ec==std::errc{} && parsed.ptr==end && threads>0 && threads<=GGML_MAX_N_THREADS,
                 "invalid thread count");
+#ifdef _WIN32
         require(_setmode(_fileno(stdin),_O_BINARY)!=-1 && _setmode(_fileno(stdout),_O_BINARY)!=-1,
                 "cannot configure binary transport");
-        require(_putenv_s("MOENET_MTP_REF","1")==0,"cannot configure CPU reference mode");
+#endif
+        require(moenet_os::set_env("MOENET_MTP_REF","1"),"cannot configure CPU reference mode");
         moenet_native::init_backend(cpu);
         ggml_backend_dev_t devices[]={nullptr,nullptr};
         auto mp=llama_model_default_params();

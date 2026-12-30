@@ -4,15 +4,15 @@ import {createHash,createPrivateKey,X509Certificate} from 'node:crypto';
 import {execFile} from 'node:child_process';
 import {promisify,parseArgs,isDeepStrictEqual} from 'node:util';
 import {readFile,writeFile,stat,lstat} from 'node:fs/promises';
-import {join} from 'node:path';
+import {dirname,join} from 'node:path';
 import {deviceMemory} from '../runtime/wan/gpu-memory.mjs';
 import {gpuBin} from '../runtime/wan/gpu-bin.mjs';
-import {admitCard} from '../runtime/wan/gpu-cards.mjs';
-import {coordinatorFor,decoderDirectory} from '../runtime/wan/cuda-coordinator.mjs';
+import {admitCard,runtimeReserve} from '../runtime/wan/gpu-cards.mjs';
+import {coordinatorFor,decoderDirectory,decoderProgram} from '../runtime/wan/cuda-coordinator.mjs';
 import {checkLayout} from '../runtime/wan/gpu-transfer.mjs';
 export {checkLayout};
 import {pathToFileURL} from 'node:url';
-import {gpuPlan,gpuRows,gpuDraftSelection,localNatives,localVramLimits,siteConfig,siteLayers} from './gpu-plan.mjs';
+import {gpuPlan,gpuRows,gpuDraftSelection,localNatives,localVramLimits,remoteCards,siteConfig,siteLayers} from './gpu-plan.mjs';
 import {isLayerIndex,layerIndex,partFiles} from '../runtime/wan/layer-files.mjs';
 import {decoderChoice,checkReplay} from '../runtime/wan/gpu-experiment.mjs';
 import {phaseFormats} from '../runtime/wan/link-format.mjs';
@@ -23,7 +23,8 @@ import {scoreHandover} from './gpu-quality.mjs';
 import {stageCap,stageContext,stageFixture,validatePrefixes,controlIdentity,validateControl,firstPrefixDifference} from './native-long.mjs';
 import {parity} from './native-parity.mjs';
 import {coordinatorDevices,isNative,peerWorkers,resolveWorkers,siteChoice,workerSummary} from '../runtime/wan/gpu-native.mjs';
-import {boxOwners,layerSession,validateGroups} from '../runtime/wan/chain-protocol.mjs';
+import {testCards,testVulkan,vulkanBinding} from '../runtime/wan/gpu-selftest.mjs';
+import {boxOwners,lastBox,layerSession,validateGroups} from '../runtime/wan/chain-protocol.mjs';
 import {startGpuListener,connectGpuSite,shareFailure} from '../runtime/wan/gpu-site.mjs';
 import {startCluster} from '../runtime/wan/transport.mjs';
 import {openDecoder,mtp} from '../runtime/wan/decoder.mjs';
@@ -42,7 +43,7 @@ import {routed} from '../runtime/wan/network.mjs';
 const json=async path=>JSON.parse(await readFile(path,'utf8'));
 const sha=text=>createHash('sha256').update(text).digest('hex');
 
-function inspectDevices(inventory,config,plan,platform) {
+function inspectDevices(inventory,config,plan,workers) {
   const win=config.site==='windows';
   const devices=win?coordinatorDevices(config):config.linuxDevices;
   const choice=siteChoice(config);
@@ -56,7 +57,7 @@ function inspectDevices(inventory,config,plan,platform) {
     const matches=inventory.devices.filter(d=>d.id===device);
     const gpu=matches[0];
     if(matches.length!==1) throw Error('Expected the correct discrete GPU at '+device);
-    const {card,reserve}=admitCard(gpu,config.site,device,choice.find(w=>w.id===device),platform);
+    const {card}=admitCard(gpu,device);
     if(devices.length>1) {
       const id=gpu.deviceId?.trim().toLowerCase();
       if(!id||physical.has(id)) throw Error('Two Linux GPUs require distinct physical device IDs');
@@ -70,8 +71,13 @@ function inspectDevices(inventory,config,plan,platform) {
     const vramLimitBytes=limits[device]??null;
     const budgetBytes=Math.min(gpu.freeBytes,vramLimitBytes??gpu.freeBytes);
     if(!budgets) return {id:device,card,freeBytes:gpu.freeBytes,totalBytes:gpu.totalBytes,...(vramLimitBytes!==null&&{vramLimitBytes})};
-    // Now the card is known, so its own reserve replaces the general one.
-    const {index,runtimeBytes}=budgets[i],estimatedVramBytes=budgets[i].estimatedVramBytes+(runtimeBytes===undefined?0:reserve*2**20+(budgets[i].draftScratchBytes??0)-runtimeBytes);
+    // Now the chip is known, so its own reserve replaces the general one.
+    const worker=workers?.find(w=>w.id===device);
+    if(worker?.expectedVulkan&&!isDeepStrictEqual(worker.expectedVulkan,vulkanBinding(gpu)))
+      throw Error('Vulkan GPU binding changed on '+device);
+    if(worker?.pci&&(worker.pci!==pciAddress(gpu.deviceId)||worker.pciId!==gpu.pciId||worker.driverVersion!==gpu.driverVersion))
+      throw Error('Native GPU binding changed on '+device);
+    const {index,runtimeBytes}=budgets[i],estimatedVramBytes=budgets[i].estimatedVramBytes+(runtimeBytes===undefined||!worker?0:runtimeReserve(worker)+(budgets[i].draftScratchBytes??0)-runtimeBytes);
     if(!Number.isSafeInteger(estimatedVramBytes)||estimatedVramBytes<1)
       throw Error('Invalid VRAM estimate on '+device);
     const slackBytes=budgetBytes-estimatedVramBytes;
@@ -94,9 +100,9 @@ export function bindPoolCards(site,gpu,ids,expected) {
     throw Error('GPU PCI assignment changed after placement');
 }
 
-export function checkInventory(inventory,config,plan,platform) {
+export function checkInventory(inventory,config,plan,workers) {
   if(!plan) throw Error('Expected a GPU site plan');
-  return inspectDevices(inventory,config,plan,platform);
+  return inspectDevices(inventory,config,plan,workers);
 }
 
 // Validate routing without loading weights, reading credentials, resolving
@@ -104,7 +110,7 @@ export function checkInventory(inventory,config,plan,platform) {
 export function describeSite(config,tokens,outputCap=stageCap,limits={}) {
   const {owners,context}=siteConfig(config,tokens,outputCap,limits);
   validateGroups(owners,config.profile);
-  const plan=gpuPlan(tokens,config.linuxDevices.length,config.profile,config.layerCounts,outputCap,limits.rows,limits.draftMode,limits.returnHead,localNatives(config),limits.policy,siteLayers(config));
+  const plan=gpuPlan(tokens,remoteCards(config),config.profile,config.layerCounts,outputCap,limits.rows,limits.draftMode,limits.returnHead,localNatives(config),limits.policy,siteLayers(config));
   const choice=siteChoice(config);
   const windowsIndexes=new Set(boxOwners(owners,0).map(o=>o.index));
   const roles=owners.map(({index,device,segments,blocks})=>{
@@ -128,6 +134,7 @@ export function describeSite(config,tokens,outputCap=stageCap,limits={}) {
 async function checkFile(path,bytes,hash) {
   const info=await stat(path);
   if(!info.isFile()||info.size!==bytes||await digest(path)!==hash) throw Error('Wrong model artifact '+path);
+  return true;
 }
 
 async function checkCert(paths,role) {
@@ -148,14 +155,41 @@ async function vulkanInventory() {
   return JSON.parse(info.stdout);
 }
 
-async function probeInventory(config,plan) {
-  return inspectDevices(await deviceMemory(await vulkanInventory()),config,plan,process.platform);
+async function probeInventory(config,plan,workers) {
+  return inspectDevices(await deviceMemory(await vulkanInventory()),config,plan,workers);
 }
 
 // Resolve the chosen worker of every local GPU before any weights load. A
 // missing library, card or kernel path is an error, never another worker.
 export function localWorkers(config) {
-  return resolveWorkers(config,async()=>(await deviceMemory(await vulkanInventory())).devices,{platform:process.platform});
+  return resolveWorkers(config,async()=>(await deviceMemory(await vulkanInventory())).devices);
+}
+
+// Marks that show whether two connected sites use the same card, without saying
+// which one. Containers of one host share its boot number. Other systems have no
+// such number here and get no marks.
+export async function cardMarks(config,salt) {
+  const boot=await readFile('/proc/sys/kernel/random/boot_id','utf8').catch(()=>null);
+  if(!boot) return undefined;
+  const {devices}=await vulkanInventory(),own=config.site==='windows'?coordinatorDevices(config):config.linuxDevices;
+  const buses=own.map(id=>pciAddress(devices.find(d=>d.id===id)?.deviceId??''));
+  return buses.every(Boolean)?buses.map(bus=>sha([salt,boot.trim(),bus].join('|')).slice(0,32)):undefined;
+}
+
+// Keep the physical bindings local. The public worker summary cannot distinguish
+// two cards of the same model or an OS driver change. Re-resolve the native
+// ordinals after the peer handshake and shard checks, without running a test.
+export function nativeLaunchGuard(registered,file,resolve=localWorkers,check=testCards) {
+  const snapshot=list=>list.filter(isNative).map(({tested,...w})=>w);
+  const expected=registered&&snapshot(registered);
+  return async(config,natives)=>{
+    const planned=snapshot(Object.values(natives??{}));
+    if(expected&&!isDeepStrictEqual(expected,planned)) throw Error('Native GPU binding changed since this site connected');
+    if(!planned.length) return;
+    const current=snapshot(await resolve(config));
+    if(!isDeepStrictEqual(planned,current)) throw Error('Native GPU binding changed since preflight');
+    await check(current,file,{mayTest:false});
+  };
 }
 
 // Probe before deciding the partition. A valid split may exist even if the
@@ -164,19 +198,26 @@ export async function placementDevices(config) {
   return probeInventory(config);
 }
 
+// The workers of this request must be those that the site announced. Native cards
+// were tested before that, Vulkan cards only in this preflight.
+export function sameWorkers(announced,checked) {
+  const plain=list=>list.map(({tested,...w})=>w);
+  if(!isDeepStrictEqual(plain(announced),plain(checked))) throw Error('Native GPU workers changed since this site connected');
+  return announced.map((w,i)=>({...checked[i],...w}));
+}
+
 export async function preflight(config,tokens,checkingOnly,cache,outputCap=stageCap,limits={}) {
-  const site=siteConfig(config,tokens,outputCap,limits),plan=gpuPlan(tokens,config.linuxDevices.length,config.profile,config.layerCounts,outputCap,limits.rows,limits.draftMode,limits.returnHead,localNatives(config),limits.policy,siteLayers(config));
+  const site=siteConfig(config,tokens,outputCap,limits),plan=gpuPlan(tokens,remoteCards(config),config.profile,config.layerCounts,outputCap,limits.rows,limits.draftMode,limits.returnHead,localNatives(config),limits.policy,siteLayers(config));
   validateGroups(site.owners,config.profile);
   const windows=config.site==='windows';
-  // The coordinator needs the Windows decoder. A worker may run on either system,
-  // and gpu-cards.mjs says which cards do.
-  if(!(windows?['win32']:['linux','win32']).includes(process.platform)||process.arch!=='x64')
-    throw Error('Run each config on the matching x64 site');
+  // 'windows' is the coordinator's role and 'linux' the worker's. Both run on either system.
+  if(!['linux','win32'].includes(process.platform)||process.arch!=='x64') throw Error('Moenet needs Windows x64 or Linux x64');
   const bin=gpuBin();
   const ext=process.platform==='win32'?'.exe':'';
   const manifest=config.layerFiles?layerIndex(plan.profile):await json(join(config.dir,'manifest.json'));
   if(!config.layerFiles) checkLayout(manifest,undefined,plan.profile);
-  const workers=await localWorkers(config);
+  // A registered site tested its cards before it connected.
+  const local=await localWorkers(config),workers=config.network.server?local:await testCards(local,join(config.tls,'self-test.local.json'),{log:console.error});
   if(workers.some(w=>!isNative(w))) await stat(join(bin,'moenet-segment'+ext));
   site.natives=Object.fromEntries(workers.filter(isNative).map(w=>[w.id,w]));
   await checkCert(site.endpoint,windows?'coordinator':'linux');
@@ -187,16 +228,25 @@ export async function preflight(config,tokens,checkingOnly,cache,outputCap=stage
     await checkFile(join(config.dir,bank.file),bank.bytes,bank.sha256);
   }
   if(windows) {
-    await stat(join(bin,'moenet-decode.exe'));
+    await stat(join(bin,decoderProgram()));
     const verify=cache?.verify??checkFile;
     await verify(join(config.dir,manifest.spine),manifest.spineBytes,manifest.spineSha256);
     const {head}=gpuModel(plan.profile);
     await verify(config.head,head.bytes,head.sha256);
   }
-  const gpu=await probeInventory(config,plan);
+  const inventory=await deviceMemory(await vulkanInventory()),gpu=inspectDevices(inventory,config,plan,workers);
+  site.cards=Object.fromEntries(gpu.map(g=>[g.id,g]));
   // Only the private, locally resolved worker objects carry the physical CUDA index.
   const cuda=config.site==='windows'?coordinatorFor(config.windowsDevice,workers,gpu):undefined;
   if(cuda) decoderDirectory(cuda);
+  // The first coordinator card also runs the Vulkan decoder, whatever its worker is.
+  const llama=workers.filter(w=>!isNative(w)||(windows&&!cuda&&w.id===config.windowsDevice)).map(w=>w.id);
+  const cards=inventory.devices.filter(g=>llama.includes(g.id));
+  site.vulkan=Object.fromEntries(cards.map(card=>[card.id,vulkanBinding(card)]));
+  const tested=await testVulkan(cards,{dir:config.dir,profile:plan.profile,
+    part:site.workers[0].segments[0],layered:isLayerIndex(manifest),verify:cache?.verify??checkFile,
+    file:join(config.network.server?dirname(config.tls):config.tls,'self-test.local.json')},{log:console.error});
+  for(const w of workers) if(!isNative(w)) w.tested=tested[w.id];
   return {plan,site,gpu,manifest,workers:workers.map(workerSummary),cuda};
 }
 
@@ -208,14 +258,24 @@ export function referenceFor(report,fixture,profile) {
   return validateControl(report,identity);
 }
 
+// What the decoder's cost table assumes. A longer chain counts as its widest link.
+function decodeFormat(formats) {
+  const used=[formats].flat().map(f=>phaseFormats(f).decode);
+  return ['float32','bf16'].find(f=>used.includes(f))??used[0];
+}
+
 // The decoder independently validates every speculative prefix and rollback.
 // Require every scheduled position, including the full final prefill tile,
 // before recording a completed run. Do not infer parity from a successful run.
-export function evidence(row,fixture,plan,owners,reference,policy=plan.draftPolicy,linkFormat='float32') {
+// A longer chain has a link format per machine. A single name stands for all of
+// them if they are equal.
+export function evidence(row,fixture,plan,owners,reference,policy=plan.draftPolicy,formats='float32') {
+  const linkFormats=Array.isArray(formats)?formats:undefined;
+  const linkFormat=linkFormats?linkFormats.find(f=>f!=='float32')??'float32':formats;
   validatePrefixes(row,plan.promptTokens);
   const {tokens,logitHashes,text,stop,promptTokens,k,network,steps,prefixes}=row;
   const {prefill:prefillFormat,decode:decodeFormat}=phaseFormats(linkFormat);
-  const formats=prefillFormat===decodeFormat?{}:{prefillFormat,decodeFormat};
+  const names={linkFormat,...(linkFormats?{linkFormats}:prefillFormat!==decodeFormat&&{prefillFormat,decodeFormat})};
   assert.equal(promptTokens,fixture.promptTokens);
   assert.equal(fixture.cap,plan.outputCap);
   if(policy==='prefix-replay') {
@@ -263,12 +323,12 @@ export function evidence(row,fixture,plan,owners,reference,policy=plan.draftPoli
     assert.deepEqual(owners[i].segments,gpu.segments);
     assert.equal(device,owners[i].device);
     assert.deepEqual(blocks,owners[i].blocks);
-    return {site:i<local.length?'windows':'linux',index:i,segments:owners[i].segments,blocks,device,calls};
+    return {site:i<local.length?'windows':'linux',index:i,segments:owners[i].segments,blocks,device,calls,...(owners[i].box>0&&lastBox(owners)>1&&{box:owners[i].box})};
   });
   if(policy==='prefix-replay') return {
     kind:'moenet-prefix-replay-v1',strictGpu:true,context:plan.context,modelSha256:plan.modelSha256,
     ...(row.cudaDraftStats&&{cudaDraftStats:row.cudaDraftStats}),
-    returnMode:owners[0].returnHead?'head':'full',linkFormat,...formats,
+    returnMode:owners[0].returnHead?'head':'full',...names,
     headSha256:headByModel(plan.modelSha256).sha256,promptSha256:sha(fixture.inputs.check),promptTokens,coverage,prefixes,
     prefillRows:plan.prefillRows,logitHashes,predictions:tokens,diagnostic:row.diagnostic
   };
@@ -296,9 +356,9 @@ export function evidence(row,fixture,plan,owners,reference,policy=plan.draftPoli
     outputTokens:plan.outputCap,generatedTokens:tokens.length,draftMode:typeof k==='number'?'fixed':plan.draftMode,maxDraft:typeof k==='number'?k:plan.maxDraft,
     ...(policy&&{rollbackWindow:plan.maxDraft}),
     ...(adaptive&&{draftPolicy:policy??(ahead?k:'wan-v1')}),
-    returnMode:owners[0].returnHead?'head':'full',linkFormat,...formats,
+    returnMode:owners[0].returnHead?'head':'full',...names,
     ...(ahead&&{sendAhead:{...row.sendAhead,discardedRows:network.discardedRows}}),
-    ...(policy&&!ahead&&{costByDepth:summarizeWanCosts(steps,[],owners[0].returnHead,decodeFormat)}),
+    ...(policy&&!ahead&&!linkFormats&&{costByDepth:summarizeWanCosts(steps,[],owners[0].returnHead,decodeFormat)}),
     decodeSweeps:steps.length,
     draftHistogram:Array.from({length:(typeof k==='number'?k:plan.maxDraft)+1},(_,d)=>steps.filter(s=>s.draft===d).length),
     steps:steps.map(({proposals,accepted,committed,trimmed,ms,targetMs,draftMs,commitMs,gaps,elapsedUs,draftUs,source,lookupUs,extendProposed,extendAccepted,batch,ahead:sent,discarded,rows,mtpDrafted},i)=>({
@@ -324,9 +384,9 @@ export function warmupEnabled(values) {
 // Name this site's cards, layers and kernels in its run report.
 export function describeCards(recorder,{gpu,workers,owners}) {
   for(const [i,card] of gpu.entries()) {
-    const {backend,path,experts,arch,driver,sha256}=workers[i]??{},{blocks}=owners.find(o=>o.index===card.worker);
+    const {backend,path,experts,arch,driver,sha256,tested}=workers[i]??{},{blocks}=owners.find(o=>o.index===card.worker);
     const firstLayer=routed.indexOf(blocks[0])+1;
-    recorder.gpu(card.worker,{device:card.id,name:card.name,backend,path,experts,arch,driver,librarySha256:sha256?.library,workerSha256:sha256?.worker,
+    recorder.gpu(card.worker,{device:card.id,name:card.name,backend,path,experts,arch,driver,librarySha256:sha256?.library,workerSha256:sha256?.worker,tested,
       firstLayer,lastLayer:firstLayer+blocks.length-1,layers:blocks.length,totalBytes:card.totalBytes});
   }
   recorder.attach(new RunSampler({cards:gpu.flatMap(({worker:index,deviceId,name})=>{
@@ -345,8 +405,9 @@ export async function runSite(values,channel,replaced) {
   const use={...parts,...replaced};
   if(!values.execute||!channel?.report) return siteRun(values,channel,undefined,use);
   const coordinator=!channel.report.join;
-  const recorder=channel.recorder=new RunReporter({dir:channel.report.dir,version:channel.report.version,peer:channel.report.peer,
-    site:coordinator?0:1,role:coordinator?'coordinator':'worker'});
+  const {chain}=channel;
+  const recorder=channel.recorder=new RunReporter({...(chain&&{sites:chain.boxes.length+1}),dir:channel.report.dir,version:channel.report.version,peer:channel.report.peer,
+    site:coordinator?0:chain?.box??1,role:coordinator?'coordinator':'worker'});
   recorder.timing=gpuTimingEnabled();
   recorder.begin('setup');
   try {return await siteRun(values,channel,recorder,use);}
@@ -367,6 +428,7 @@ async function siteRun(values,channel,recorder,use) {
   if(channel?.layerFiles) {
     config.layerFiles=true;
     if(channel.windowsWorkers) config.windowsWorkers=channel.windowsWorkers;
+    if(channel.chain) config.chain=channel.chain;
   }
   // A registered site chooses its workers at every start. They are not saved.
   Object.assign(config,channel?.choice);
@@ -381,7 +443,9 @@ async function siteRun(values,channel,recorder,use) {
   const rows=channel?.rows??gpuRows(values.rows,stageContext(tokens,capacity));
   const {draftMode,policy}=gpuDraftSelection(channel?.draftMode??values.draftMode??values.draft,{policy:values.policy});
   const returnHead=channel?.returnMode==='head';
-  if(returnHead&&(!channel.cache||pipeline<=1)) throw Error('Head return requires verified cache and pipelining');
+  // A machine before the last one never opens the tail.
+  const last=windows||!config.chain||config.chain.box===config.chain.boxes.length;
+  if(returnHead&&((last&&!channel.cache)||pipeline<=1)) throw Error('Head return requires verified cache and pipelining');
   const limits={rows,depth:pipeline,draftMode,policy,returnHead};
   const warmup=warmupEnabled(values);
   recorder?.set({profile:config.profile??'iq2',promptTokens:tokens,capacity,rows,pipeline,draftMode,returnMode:returnHead?'head':'full',
@@ -396,7 +460,8 @@ async function siteRun(values,channel,recorder,use) {
   const fixture=values.qualityCase===undefined?await stageFixture(tokens,outputCap,values.extendedHandover):
     qualityFixture(values.qualityCase,tokens,outputCap);
   const ref=reference?referenceFor(await json(reference),fixture,config.profile):null;
-  const {plan,site,gpu,manifest,workers,cuda}=await use.check(config,tokens,check,channel?.cache,capacity,limits);
+  const checked=await use.check(config,tokens,check,channel?.cache,capacity,limits),{plan,site,gpu,manifest,cuda}=checked;
+  const workers=channel?.workers?sameWorkers(channel.workers,checked.workers):checked.workers;
   const warmPrefix=channel?.warmPrefix??(warmup&&outputCap>stageCap&&tokens>2048?
     Math.min(tokens,site.context-gpuWarmReserve(plan.maxDraft)):0);
   if(warmPrefix) for(const owner of site.owners) owner.warmPrefix=warmPrefix;
@@ -406,7 +471,6 @@ async function siteRun(values,channel,recorder,use) {
     describeCards(recorder,{gpu,workers,owners:site.owners});
     recorder.phase='load';
   }
-  if(channel?.workers&&!isDeepStrictEqual(channel.workers,workers)) throw Error('Native GPU workers changed since this site connected');
   if(channel?.localPci) bindPoolCards(site,gpu,config.linuxDevices,channel.localPci);
   if(channel?.cache) site.afterLaunch=()=>channel.cache.recheck();
   console.error(JSON.stringify({site:config.site,gpu,workers,promptTokens:tokens,context:site.context,prefillRows:rows,pipeline,preflight:'passed'}));
@@ -415,7 +479,11 @@ async function siteRun(values,channel,recorder,use) {
   let localGpuAtLaunch;
   site.beforeLaunch=async()=>{
     await channel?.cache?.recheck();
-    localGpuAtLaunch=await use.inventory(config,plan);
+    const verify=channel?.verifyLocal??nativeLaunchGuard(undefined,join(config.tls,'self-test.local.json'));
+    await verify(config,site.natives);
+    localGpuAtLaunch=await use.inventory(config,plan,workers.map(w=>({
+      ...(site.natives?.[w.id]??w),expectedVulkan:site.vulkan?.[w.id]
+    })));
     if(channel?.localPci) bindPoolCards(site,localGpuAtLaunch,config.linuxDevices,channel.localPci);
     for(const g of localGpuAtLaunch) recorder?.gpu(g.worker,{freeAtLaunchBytes:g.freeBytes});
     console.error(JSON.stringify({site:config.site,gpu:localGpuAtLaunch,preLaunch:'passed'}));
@@ -469,7 +537,7 @@ async function siteRun(values,channel,recorder,use) {
     while(task) {
       const reused=number>0;
       const stage=task.fixture;
-      const effective=gpuPlan(tokens,config.linuxDevices.length,config.profile,config.layerCounts,stage.cap,rows,draftMode,returnHead,localNatives(config),task.policy,siteLayers(config));
+      const effective=gpuPlan(tokens,remoteCards(config),config.profile,config.layerCounts,stage.cap,rows,draftMode,returnHead,localNatives(config),task.policy,siteLayers(config));
       if(effective.context!==plan.context||stage.cap>capacity) throw Error('Incompatible resident context');
       inputs.check=stage.inputs.check;
       const k=decoderChoice(draftMode,task.policy);
@@ -486,7 +554,7 @@ async function siteRun(values,channel,recorder,use) {
         hub=await startCluster(owners,null,null,null,null,attach());
         connected=performance.now();
         decoder=await use.decoder(join(config.dir,manifest.spine),2,hub,config.head,inputs,site.context,
-          {demand:true,longCheck:true,prefixCheck:tokens,strictDevice:config.windowsDevice,cuda:activeCuda,pipeline,returnHead,
+          {demand:true,longCheck:true,prefixCheck:tokens,strictDevice:config.windowsDevice,card:site.cards?.[config.windowsDevice],cuda:activeCuda,pipeline,returnHead,
             warmup:!reused&&warmup,warmPrefix:reused?0:warmPrefix,rows,maxDraft:plan.maxDraft,sendAhead:draftMode==='ahead',headLimit:gpuModel(plan.profile).head.bytes,
             ...(lab&&{replayLab:true}),
             ...(recorder&&{observe:line=>{if(/^MOENET_GPU_(SHADERS|GRAPH) /.test(line)) recorder.line(0,line);}})});
@@ -498,7 +566,7 @@ async function siteRun(values,channel,recorder,use) {
       recorder?.set({outputCap:stage.cap,policy:task.policy,request:(channel.completed??0)+number+1,reused});
       if(recorder) recorder.software.decoderSha256=decoder.sha256;
       route.useFormat(task.linkFormat);
-      const row=await decoder.run('check',stage.cap,k,profiles.loopback,tape,undefined,phaseFormats(task.linkFormat).decode);
+      const row=await decoder.run('check',stage.cap,k,profiles.loopback,tape,undefined,decodeFormat(task.linkFormat));
       const timings={placementMs:reused?0:channel?.placementMs??null,preflightMs:reused?0:preflightDone-started,
         routeStartupMs:reused?0:connected-preflightDone,decoderReadyMs:reused&&!lab?0:ready-connected,
         warmupMs:reused?0:decoder.warmupMs,startupBatches:reused?0:hub.startupCalls,

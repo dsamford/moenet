@@ -3,11 +3,12 @@
 // batch only, so save the recurrent state after each short batch. Attention rows
 // are addressed by position and need no copy.
 #include "llama.h"
+#include "platform.hpp"
 #include <deque>
 #include <stdexcept>
 
-extern "C" __declspec(dllimport) bool moenet_state_save(llama_context *,int);
-extern "C" __declspec(dllimport) bool moenet_state_load(llama_context *,int);
+extern "C" MOENET_IMPORT bool moenet_state_save(llama_context *,int);
+extern "C" MOENET_IMPORT bool moenet_state_load(llama_context *,int);
 
 namespace moenet_native {
 constexpr int ahead_batches=4;              // unconfirmed batches during generation

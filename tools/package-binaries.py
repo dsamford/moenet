@@ -36,8 +36,9 @@ PINNED = {
     DEPS / f"{NODE}-linux-x64.tar.xz": "d60acfe00a2932254bb0ad20e01b0d74397a0875595de719654b214f4b03f307",
     DEPS / OPENSSL: "1359ca71bb15cabd8104a0421eaf88af72e3fbaec56c8789fcb28678908e9a12",
     CACHE / "llama/ggml-vulkan.dll": "ddc60c5606c6018e32703955d93fe917952d634b434ca2e53d364125042e34a3",
-    CACHE / "linux-bundle-return/moenet-segment": "c6bbadc6404b7b149e3fff98887c9beac6bfbe795c60fbba2c1ce23a3e35c5d8",
-    CACHE / "linux-bundle-return/moenet-vulkan-info": "5c9e132ab6c015f5dfedd3fef6711e9b76f08ba8f21947678b0d017dae5257c0",
+    CACHE / "linux-bundle-return/moenet-segment": "000a2cf50f38224e919a3d1f6b4bebd7381a594069644dcfc0682005735c16bb",
+    CACHE / "linux-bundle-return/moenet-decode": "9105e1c45702eb4a2b758ca6d1b7aaf749e653067e3761fd11852f735f913a75",
+    CACHE / "linux-bundle-return/moenet-vulkan-info": "6ebde4b9fd2357a011477928851447e0e0181d119211ac860036d3ee604408d0",
     # Any machine can reproduce these with runtime/backend/build-linux.sh.
     LINUX_NATIVE / "moenet-segment-native": "c361ef34204e1f9d0815ddcecc833c282b48615078a64e69d07c99bf6069bac3",
     LINUX_NATIVE / "moenet-native-check": "14b55ac5964c59acdbd622af3c1118dced9e7b7a9aa03be2cbcb34dfd524965c",
@@ -58,7 +59,7 @@ NATIVE_BUILD = ("moenet-segment-native.exe", "moenet-native-check.exe", "moenet_
 # Never copy the working tree, caches or local configurations wholesale.
 REQUIRED = {
     "LICENSE", "THIRD_PARTY_NOTICES.md", "package.json", "docs/gpu-quickstart.md", "docs/late-shaders.md",
-    "docs/native-windows.md", "docs/native-backends.md", "docs/native-sycl.md", "docs/linux-vulkan.md", "docs/mi50.md", "docs/layer-files.md",
+    "docs/native-windows.md", "docs/native-backends.md", "docs/native-sycl.md", "docs/linux-vulkan.md", "docs/mi50.md", "docs/layer-files.md", "docs/more-machines.md", "tools/link-check.mjs",
     "docs/elastic-host.md", "docs/mixed-gpu-placement.md",
     "packaging/moenet.cmd", "packaging/moenet", "runtime/text.mjs", "runtime/wan.mjs",
     "tools/compare-text.mjs", "tools/native-long.mjs", "tools/native-parity.mjs",
@@ -70,7 +71,7 @@ REQUIRED = {
     "docs/gpu-depth-experiments.md", "docs/gpu-telemetry.md",
     "tools/gpu-cli.mjs", "tools/gpu-registration.mjs", "runtime/wan/gpu-transfer.mjs",
     "runtime/wan/wan-depth.mjs", "runtime/wan/wan-marginal.mjs", "runtime/wan/gpu-experiment.mjs", "runtime/wan/gpu-site.mjs", "runtime/wan/gpu-bin.mjs", "runtime/wan/gpu-env.mjs",
-    "runtime/wan/gpu-discovery.mjs","runtime/wan/elastic-placement.mjs","runtime/wan/elastic-pool.mjs","runtime/wan/gpu-native.mjs", "runtime/wan/gpu-cards.mjs", "runtime/wan/run-report.mjs", "runtime/wan/run-sampler.mjs", "tools/gpu-report.mjs",
+    "runtime/wan/gpu-discovery.mjs","runtime/wan/elastic-placement.mjs","runtime/wan/elastic-pool.mjs","runtime/wan/gpu-native.mjs", "runtime/wan/gpu-cards.mjs", "runtime/wan/gpu-selftest.mjs", "runtime/wan/gpu-blocktest.mjs", "runtime/wan/run-report.mjs", "runtime/wan/run-sampler.mjs", "tools/gpu-report.mjs",
     "runtime/wan/wan-cost.mjs", "runtime/wan/cuda-coordinator.mjs", "docs/wan-cost.md", "docs/verified-ahead.md", "tools/wan-fit.mjs",
     "runtime/wan/lanes.mjs", "runtime/wan/gpu-memory.mjs", "runtime/wan/gpu-model.mjs", "runtime/wan/split.mjs",
     "runtime/wan/layer-files.mjs", "runtime/wan/layer-hashes.mjs", "tools/gpu-layers.mjs",
@@ -124,8 +125,10 @@ def snapshot(oid):
 # them, even when the previous worker already supports shader diagnostics.
 def check_native(name, data):
     required = {
-        "moenet-decode.exe": (b"costPolicyVersion", b"extendPolicyVersion", b"trueAheadVersion", b"MOENET_RETURN_HEAD", b"invalid replay batch", b"MOENET_WARMUP", b"MOENET_PIPELINE", b"warmup", b"MOENET_GPU_ROWS", b"MOENET_GPU_DRAFTS"),
-        "moenet-segment.exe": (b"MOENET_LAYER_FILES", b"MOENET_SEND_AHEAD", b"MOENET_TAIL_GGUF", b"MOENET_GPU_ROWS", b"MOENET_GPU_DRAFTS",),
+        "moenet-decode.exe": (b"MOENET_GPU_NAME", b"costPolicyVersion", b"extendPolicyVersion", b"trueAheadVersion", b"MOENET_RETURN_HEAD", b"invalid replay batch", b"MOENET_WARMUP", b"MOENET_PIPELINE", b"warmup", b"MOENET_GPU_ROWS", b"MOENET_GPU_DRAFTS"),
+        # The whole engine is in the program on Linux.
+        "moenet-decode": (b"MOENET_GPU_NAME", b"costPolicyVersion", b"extendPolicyVersion", b"trueAheadVersion", b"MOENET_RETURN_HEAD", b"invalid replay batch", b"MOENET_WARMUP", b"MOENET_PIPELINE", b"warmup", b"MOENET_GPU_ROWS", b"MOENET_GPU_DRAFTS", b"MOENET_MTP_REF", b"MOENET_PIPE"),
+        "moenet-segment.exe": (b"MOENET_GPU_NAME", b"MOENET_LAYER_FILES", b"MOENET_SEND_AHEAD", b"MOENET_TAIL_GGUF", b"MOENET_GPU_ROWS", b"MOENET_GPU_DRAFTS",),
         "llama.dll": (b"moenet_returns_head", b"moenet_submit", b"moenet_collect", b"moenet_phase", b"moenet_seed_prefix_rows", b"moenet_layers"),
         "moenet-segment-native": (b"MOENET_LAYER_FILES", b"MOENET_SEND_AHEAD", b"--devices", b"MOENET_TAIL_GGUF", b"MOENET_GPU_MEMORY"),
         "moenet-segment-native.exe": (b"MOENET_LAYER_FILES", b"MOENET_SEND_AHEAD", b"--devices", b"MOENET_TAIL_GGUF", b"MOENET_GPU_MEMORY"),
@@ -135,7 +138,7 @@ def check_native(name, data):
         "libmoenet_sycl.so": (b"mnb_device_location", b"/opt/intel/oneapi/umf/", b"zeInitDrivers"),
         "moenet_cuda.dll": (b"mnb_device_location", b"fp4"),
         "libmoenet_cuda.so": (b"mnb_device_location", b"fp4"),
-        "moenet-segment": (b"MOENET_SEND_AHEAD", b"MOENET_TAIL_GGUF", b"MOENET_GPU_SHADERS", b"MOENET_GPU_ROWS", b"MOENET_GPU_DRAFTS", b"MOENET_LAYER_FILES"),
+        "moenet-segment": (b"MOENET_SEND_AHEAD", b"MOENET_TAIL_GGUF", b"MOENET_GPU_SHADERS", b"MOENET_GPU_ROWS", b"MOENET_GPU_DRAFTS", b"MOENET_LAYER_FILES", b"MOENET_GPU_NAME"),
     }
     for marker in required.get(name, ()):
         if marker not in data:
@@ -162,7 +165,7 @@ def windows(files):
 
 
 def linux(files):
-    for name in ("moenet-segment", "moenet-vulkan-info"):
+    for name in ("moenet-segment", "moenet-decode", "moenet-vulkan-info"):
         files["bin/" + name] = (CACHE / "linux-bundle-return" / name).read_bytes()
     for name in ("moenet-segment-native", "moenet-native-check", "libmoenet_cpu.so", "libmoenet_hip.so"):
         files["bin/" + name] = (LINUX_NATIVE / name).read_bytes()
@@ -170,7 +173,7 @@ def linux(files):
     files["bin/libmoenet_sycl.so"] = (LINUX_SYCL / "libmoenet_sycl.so").read_bytes()
     files["bin/libmoenet_cuda.so"] = (LINUX_CUDA / "libmoenet_cuda.so").read_bytes()
     files["notices/LICENSE-hip"] = (LINUX_NATIVE / "LICENSE-hip").read_bytes()
-    for name in ("moenet-segment", "moenet-segment-native", "libmoenet_hip.so", "libmoenet_sycl.so", "libmoenet_cuda.so"):
+    for name in ("moenet-segment", "moenet-decode", "moenet-segment-native", "libmoenet_hip.so", "libmoenet_sycl.so", "libmoenet_cuda.so"):
         check_native(name, files["bin/" + name])
     # Stream past npm, headers and all other entries. Never extract a tarball onto disk.
     wanted = {f"{NODE}-linux-x64/bin/node": "bin/node", f"{NODE}-linux-x64/LICENSE": "notices/LICENSE-node"}

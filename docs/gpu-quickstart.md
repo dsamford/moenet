@@ -17,7 +17,7 @@ Download the Windows x64 ZIP or Linux x64 tar.gz from [alpha.12](https://github.
 | Windows x64 | Current Visual C++ x64 runtime with OpenMP and a working NVIDIA Vulkan driver | `.\moenet.cmd verify` then `.\moenet.cmd inventory` |
 | Linux x86-64 | Ubuntu 24.04 or compatible, glibc 2.38+, GLIBCXX_3.4.32, libgomp, libvulkan.so.1 and an AMD Vulkan driver | `./moenet verify` then `./moenet inventory` |
 
-Use x86-64 CPUs with AVX2, FMA, F16C and BMI2. Both packages include the same registration service. Running the service on Linux also needs the system OpenSSL 3 or 4 CLI. The Windows package includes OpenSSL. Only Windows hosts the strict decoder for this trial. Both sites use host buffers for IPC and TLS. Both operators see intermediate activations. Use trusted machines and public trial inputs.
+Use x86-64 CPUs with AVX2, FMA, F16C and BMI2. Both packages include the same registration service. Running the service on Linux also needs the system OpenSSL 3 or 4 CLI. The Windows package includes OpenSSL. Only Windows hosts the strict decoder in alpha.12. Current source builds also support the [Linux coordinator](#which-system-can-do-what). Both sites use host buffers for IPC and TLS. Both operators see intermediate activations. Use trusted machines and public trial inputs.
 
 ## 2. Start the coordinator once
 
@@ -161,7 +161,7 @@ After the worker is ready, use a new output name. Long-output tests score facts 
 
 ## One file per layer
 
-With [layer files](layer-files.md) on both sites, a split can cut between any two routed layers over one to eight GPUs per site, and a new worker receives only the layers assigned to it. Make them on the coordinator from the four segment files. An MXFP4 set needs 51,539,466,336 bytes more.
+With [layer files](layer-files.md) on both sites, a split can cut between any two routed layers over one to eight GPUs per site, and a new worker receives only the layers assigned to it. Make them on the coordinator from the four segment files. An MXFP4 set needs 51,539,466,336 bytes more. Such sessions can also use [several machines](more-machines.md).
 
 ~~~powershell
 .\moenet.cmd layers split --profile mxfp4 --from "$env:LOCALAPPDATA\Moenet\models\phase0\chain4-mxfp4"
@@ -208,15 +208,17 @@ Both consoles print the class, the reason and which site decided. The run report
 
 Each peer option replaces its own list in the private `--state` directory, where it survives a restart. Use `--local-peer auto` or `--internet-peer auto` to empty one. An exact code comes before an address, an address before a subnet, and a small subnet before a larger one. If equally specific aliases match opposite lists, the internet setting wins. The bound addresses are not saved. A container sees its own addresses, so name those.
 
-**Formats.** `--wan-format` applies to internet links and `--lan-format` to local ones. Set defaults with `--server` or choose per request with `run`. A new format needs no reload.
+**Formats.** `--wan-format` applies to internet links and `--lan-format` to local ones. Set defaults with `--server` or choose per request with `run`. A new format needs no reload. The `iq2` profile defaults to `float32`. You can override it if the worker supports the requested format.
 
 | Format | Bytes per batch row, there / back with `--return head` | Values |
 |---|---:|---|
-| `float32` (default) | 36,864 / 12,288 | Exact |
+| `float32` (default on local links) | 36,864 / 12,288 | Exact |
 | `bf16` | 18,432 / 6,144 | Rounded to 16 bits |
-| `int8` | 10,368 / 3,456 | Rounded to 8 bits, with one float32 scale per 32 values |
+| `int8` (default on internet links) | 10,368 / 3,456 | Rounded to 8 bits, with one float32 scale per 32 values |
 
-Replies use the format of their request. The worker lists the formats it can read when it connects. An older worker always gets `float32`, and a request for another format is refused. **`bf16` and `int8` change the arithmetic.** Output hashes then differ from a `float32` run, and a later token can differ too. A `--reference` comparison checks tokens only and leaves `localParity` as `null`.
+Replies use the format of their request. The worker lists the formats it can read when it connects. An older worker always gets `float32`, and a request for another format is refused. **`bf16` and `int8` change the arithmetic.** Output hashes then differ from a `float32` run, and a later token can differ too. A `--reference` comparison checks tokens only and leaves `localParity` as `null`. Use `--wan-format float32` where hashes must match an exact run.
+
+We compared `int8` with `float32` on 840 public questions with four answers each. 90.74% of the answers were correct with `int8` and 90.57% with `float32`, a difference of +0.18 points (95% interval -0.48 to +0.83). The rounding was simulated in an unsplit model, with short questions of one turn. Long documents and several turns are not covered yet.
 
 ~~~powershell
 .\moenet.cmd run CODE --tokens 16384 --output-tokens 256 --wan-format int8 --lan-format float32 --out int8.json
@@ -276,7 +278,9 @@ The Linux kernel self-tests passed on an R9700 with HIP and an RTX 4090 with CUD
 | `--backend` | `vulkan`, `native`, or a list such as `Vulkan0=native,Vulkan1=vulkan` | `vulkan` |
 | `--experts` | `int8`, `nvfp4`, or a list per GPU. Needs a native worker | `int8` |
 
-`--server`, `--join` and `--worker` accept both options. They apply to one start and are not saved. A manual site file can contain the same strings as `"backend"` and `"experts"`.
+`--coordinator-device` and `--worker-devices` are other names for `--windows-device` and `--linux-devices`, which stand for the two roles and not for an operating system.
+
+`--server`, `--join` and `--worker` accept `--backend` and `--experts`. They apply to one start and are not saved. A manual site file can contain the same strings as `"backend"` and `"experts"`.
 
 * `int8` widens the 4-bit expert weights to 8-bit integers inside the GPU. The inputs of every product have 8 bits.
 * `nvfp4` requires an RTX 50 GPU and a CUDA build targeting `sm_120a`. Look for `fp4` under the selected card's native paths in `inventory`. The worker converts the MXFP4 weights when it loads them. No weight changes its value. One of the 28,672 expert matrices cannot be converted exactly and stays on int8. **The expert inputs are rounded to 4 bits instead of 8, which costs accuracy.** In our simulation the answers moved measurably further from the original model than with int8, most of all when more layers used NVFP4. The hardware self-test checks kernel arithmetic. Model quality with NVFP4 on the 5090 still needs evaluation. Leave out `--experts nvfp4` to stay on int8.
@@ -289,8 +293,8 @@ The Linux kernel self-tests passed on an R9700 with HIP and an RTX 4090 with CUD
 | Linux, MI50 or another Vega 20 card | The same. Native workers only, and not tested on a real card yet: see [AMD MI50](mi50.md) | `./moenet inventory` |
 | Linux, Arc Pro B70, or Arc Pro B50 beside a second card | Intel's SYCL runtime, Level Zero loader and driver. See [the installation](native-sycl.md#installation-on-ubuntu-2404) | `./moenet inventory` |
 | Windows, RTX 5090 | NVIDIA driver 580 or newer. No CUDA toolkit | `.\moenet.cmd inventory` |
-| Linux, RTX 5080 or RTX 4090 | NVIDIA driver 580 or newer with its Vulkan and CUDA libraries. No CUDA toolkit. Native workers only. **No RTX 5080 has run this yet** | `./moenet inventory` |
-| Windows worker, RTX 5080 | The same driver. Not tested on Windows yet: see [a worker on Windows](#a-worker-on-windows) | `.\moenet.cmd inventory` |
+| Linux, any NVIDIA card from Ampere to Blackwell, for example RTX 5080 or RTX 4090 | NVIDIA driver 580 or newer with its Vulkan and CUDA libraries. No CUDA toolkit. Native workers only. **No RTX 5080 has run this yet** | `./moenet inventory` |
+| Windows worker with such an NVIDIA card | The same driver. Not tested on Windows yet: see [a worker on Windows](#a-worker-on-windows) | `.\moenet.cmd inventory` |
 
 On Ubuntu 24.04 the runtime package is enough, about 300 MB to download. The commands follow [AMD's installation guide](https://rocm.docs.amd.com/en/docs-10.1.0/install/rocm.html), which also covers other distributions and the kernel driver.
 
@@ -303,6 +307,38 @@ sudo usermod -a -G render,video "$LOGNAME"   # then log in again
 ~~~
 
 `inventory` now has a `native` object. Every GPU that should run a native worker must appear there with the same PCI address (`deviceId`) as in the Vulkan list. Moenet matches cards by that address, because the two drivers may number them differently.
+
+### Which GPUs work
+
+There is no list of allowed cards. A native worker accepts any discrete GPU for which its library reports kernels at the same PCI address, laptop models included, if the layers fit in the free memory. Integrated GPUs are refused, because they share the computer's memory and the reported free memory doesn't say whether the layers fit. The same rule applies to the Vulkan worker and to the coordinator's decoder. Vulkan is the fallback for cards without a native library.
+
+A card, driver and library that have not run complete sessions with this release are checked first:
+
+* **When.** Once, before the site connects. With `--auto-gpus` a card that is new between requests is left out with a message, because the test takes too long for that. Stop the worker and start it again to test the card.
+* **What.** `moenet-native-check` compares the kernels with the CPU reference on generated models, first a small one and then one at full size. The small model finds most errors in seconds, but only the full size runs every part of the kernels, so only that counts. Then the time per layer is measured.
+* **How long.** The processor's speed decides, because the CPU reference does most of the work. With an RTX 4090 and an EPYC 7532 the full size took 41 seconds with 16 threads, 87 with 6 and 241 with 2. It stops after 30 minutes. It used 1.1 GB of GPU memory and 0.7 GB of system memory.
+* **Result.** A pass is kept in `self-test.local.json` in the private state folder. Another PCI slot, driver, library or worker file repeats the test. After a failure the card is not used and the message names the failed check.
+
+A card that runs the Vulkan worker or the decoder has a shorter test. One model block runs on the card and in the CPU reference with the same made-up inputs, in batches of 8, 4, 3 and 1 rows with one rollback. After transfer, the launcher verifies the first assigned model file against its pinned size and SHA-256 before running the test. Each process has a five-minute timeout. A nonfinite result or a row with relative error over 5% fails the test. This check catches large errors and leaves room for rounding differences. The profile `iq2` has no CPU reference. With it only the RTX 5090 and the R9700 are accepted, which ran complete sessions.
+
+The local list and the run report say `self-tested here` or `known card`. The self-test compares arithmetic. It doesn't show how fast or stable long sessions are.
+
+### Which system can do what
+
+Coordinator and worker are roles. Each runs on Windows or Linux, x64. The options `--windows-device` and `--linux-devices`, the site names `windows` and `linux` and the certificate names are older words for the two roles and stay in the protocol.
+
+| Part | Linux | Windows |
+|---|---|---|
+| Coordinator with the Vulkan decoder | ran complete sessions on an R9700, with Vulkan and with native workers on other cards | ran complete sessions |
+| CUDA decoder (`MOENET_COORDINATOR=cuda`) | missing | yes |
+| Vulkan worker | ran complete sessions | ran complete sessions beside the coordinator |
+| CUDA library | yes | yes |
+| HIP library | yes | missing, there is no build script |
+| SYCL library | yes | [build script](../runtime/backend/sycl/build.ps1) never run |
+| Automatic discovery (`--auto-gpus`) | yes | missing |
+| PCI ID of AMD and Intel cards | yes | not read, so such a card counts as unknown and is tested and timed |
+
+A Linux coordinator uses the same commands with `./moenet`. Model files go to `~/.local/share/moenet/models/phase0`, or name them with `--model-dir` and `--head`. The local pipe is a Unix socket in the temporary folder, which only the same user can use. `fetch-mtp.ps1` needs PowerShell 7. The URL and hash in it also work with `curl` and `sha256sum`.
 
 ### A 16 GB card
 

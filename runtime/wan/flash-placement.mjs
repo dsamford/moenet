@@ -50,8 +50,8 @@ function assign(options,fixed) {
   const rates=gpuStageCosts(cards,cards.map(()=>1),true);
   const requirements=costs(options,cards);
   const range=[1,n-cards.length+1];
-  const result=fixed?{counts:fixed}:chooseLayers(cards,1,i=>rates[i],
-    requirements,range,n);
+  const result=fixed?{counts:fixed}:chooseLayers(cards,
+    (i,start)=>i!==1||(start>=range[0]&&start<=range[1]),i=>rates[i],requirements,n);
   const layerCounts=result.counts??result.closest;
   let cursor=0;
   const devices=cards.map((d,i)=>{

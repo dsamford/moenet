@@ -10,9 +10,10 @@ import {fileURLToPath} from 'node:url';
 import {header,ledger,shape,profiles,routed,segmentRowBytes,replySize} from './network.mjs';
 import {encodeResidual,decodeResidual} from './residual.mjs';
 import {gpuBin} from './gpu-bin.mjs';
-import {gpuTimingEnabled,nativeEnvironment} from './gpu-env.mjs';
+import {cardEnvironment,gpuTimingEnabled,nativeEnvironment} from './gpu-env.mjs';
 import {confirmNative,nativeVariables,nativeWorker,workerSummary} from './gpu-native.mjs';
 import {lanes} from './lanes.mjs';
+// Also the Windows program that a WSL worker can start.
 const segmentBinary=join(gpuBin('win32'),'moenet-segment.exe');
 
 export const binary=fileURLToPath(new URL('../../.cache/wan-engine/moenet-bank.exe',import.meta.url));
@@ -23,11 +24,12 @@ export function reader(stream,segment=false) {
   let buf=Buffer.alloc(0);
   // `early` looks at the first 16 bytes. If it accepts them, only they are
   // returned: the sender replaced this frame with another, shorter kind.
-  return async (size,allowEnd=false,onChunk,early)=>{
+  // `pass` gets the accepted bytes as they arrive, to hand them on at once.
+  return async (size,allowEnd=false,onChunk,early,pass)=>{
     if(!Number.isInteger(size)||size<1||size>(segment?16+64*segmentRowBytes:256*1024))
       throw Error('Invalid frame length');
     const result=Buffer.allocUnsafe(size);
-    let offset=0;
+    let offset=0,passed=0;
     while(offset<size) {
       if(!buf.length) {
         const next=await it.next();
@@ -47,6 +49,10 @@ export function reader(stream,segment=false) {
           return result.subarray(0,16);
         }
         early=undefined;
+      }
+      if(pass&&offset>=16) {
+        await pass(result.subarray(passed,offset));
+        passed=offset;
       }
     }
     return result;
@@ -142,7 +148,7 @@ export function launch(owner,model,threads,options={}) {
 
 function openWorker(owner,model,threads,options) {
   const {index,device,blocks,segment=false,compact=false,chain=false,context,strictGpu=false,rows}=owner;
-  const {interop=false,demand=false,trace=false,longCheck=false,lab=false,native,observe}=options;
+  const {interop=false,demand=false,trace=false,longCheck=false,lab=false,native,card,observe}=options;
   const args=workerArguments(owner,model,threads,options);
   const env=nativeEnvironment(strictGpu?device:undefined);
   const maxDraft=gpuDraftWindow(owner.maxDraft);
@@ -194,6 +200,7 @@ function openWorker(owner,model,threads,options) {
     Object.assign(env,nativeVariables(native));
     exe=join(gpuBin(),nativeWorker());
   }
+  else if(card) Object.assign(env,cardEnvironment(card));
   const child=childProcess.spawn(exe,args,{env,windowsHide:true,stdio:'pipe'});
   if(strictGpu&&env.MOENET_GPU_TIMING)
     console.error('MOENET_GPU_WORKER',JSON.stringify({index,device,blocks,segments:owner.segments,pid:child.pid,

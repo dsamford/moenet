@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Native Linux segment worker. The default WSL CPU build and the opt-in
+# Native Linux decoder and segment worker. The default WSL CPU build and the opt-in
 # Vulkan build use separate sources, CMake caches and output directories.
 set -euo pipefail
 umask 077
@@ -35,18 +35,13 @@ fi
 # The CPU math header is included in many objects. Preserve its timestamp
 # on repeat builds so editing only the harness does not recompile GGML.
 for file in patch.mjs compact-loader.mjs segment-graph.mjs local-state.mjs cpu-source.mjs cpu-math.h \
-    gpu-guard.mjs gpu-guard.hpp native-backend.hpp segment.cpp segment-bridge.inc segment-context.hpp state-ring.hpp shader-log.hpp \
-    build-wsl.cpp vulkan-info.cpp; do
+    gpu-guard.mjs gpu-guard.hpp native-backend.hpp platform.hpp segment.cpp segment-bridge.inc segment-context.hpp state-ring.hpp shader-log.hpp \
+    build-wsl.cpp vulkan-info.cpp decode.cpp bridge.cpp mtp.hpp digest.hpp best-score.hpp wan-cost.hpp wan-depth.hpp wan-history.hpp \
+    wan-marginal.hpp; do
     cmp -s "$src/$file" "runtime/wan/$file" || cp "$src/$file" "runtime/wan/$file"
 done
 "$node" runtime/wan/patch.mjs
-# The graph and loader are identical. Only I/O and the build targets
-# are different. Windows-only targets stay in the Windows build.
-sed -i -e 's/__declspec(dllexport) //g' runtime/wan/segment-bridge.inc
-sed -i -e 's/__declspec(dllimport) //g' runtime/wan/state-ring.hpp
-sed -i -e 's/__declspec(dllimport) //g' -e '/#include <io.h>/d' \
-    -e '/require(_setmode/,/cannot configure binary transport/d' \
-    -e 's/_putenv_s("MOENET_MTP_REF","1")/setenv("MOENET_MTP_REF","1",1)/' runtime/wan/segment.cpp
+# The graph and loader are identical. Only the build targets are different.
 source_dir=.cache/llama.cpp-b13735
 # Generate a Linux target file without altering patch.mjs's tracked suffix.
 cp "$source_dir/src/CMakeLists.txt" "$root/targets.orig"
@@ -54,15 +49,19 @@ trap 'cp "$root/targets.orig" "$source_dir/src/CMakeLists.txt"' EXIT
 sed -i '/# MOENET_NANO_V1/,$d' "$source_dir/src/CMakeLists.txt"
 cat >> "$source_dir/src/CMakeLists.txt" <<'CMAKE'
 set(MOENET_DIR "${CMAKE_CURRENT_SOURCE_DIR}/../../../runtime/wan")
-target_sources(llama PRIVATE "${MOENET_DIR}/build-wsl.cpp")
-# Keep bridge globals separate from llama.cpp's per-model unity batches.
-set_source_files_properties("${MOENET_DIR}/build-wsl.cpp" PROPERTIES SKIP_UNITY_BUILD_INCLUSION ON)
-add_executable(moenet-segment "${MOENET_DIR}/segment.cpp")
-target_link_libraries(moenet-segment PRIVATE llama ggml)
-target_compile_features(moenet-segment PRIVATE cxx_std_17)
+# llama.cpp is a static library here. Its hooks come from each program, so that
+# the worker has no code that could call a coordinator.
+add_executable(moenet-segment "${MOENET_DIR}/segment.cpp" "${MOENET_DIR}/build-wsl.cpp")
+add_executable(moenet-decode "${MOENET_DIR}/decode.cpp" "${MOENET_DIR}/bridge.cpp")
+foreach(name moenet-segment moenet-decode)
+    target_link_libraries(${name} PRIVATE llama ggml)
+    target_include_directories(${name} PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}")
+    target_compile_features(${name} PRIVATE cxx_std_17)
+endforeach()
 if(GGML_VULKAN)
     add_executable(moenet-vulkan-info "${MOENET_DIR}/vulkan-info.cpp")
-    target_link_libraries(moenet-vulkan-info PRIVATE ggml)
+    find_package(Vulkan REQUIRED)
+    target_link_libraries(moenet-vulkan-info PRIVATE ggml Vulkan::Vulkan)
     target_compile_features(moenet-vulkan-info PRIVATE cxx_std_17)
 endif()
 CMAKE
@@ -86,9 +85,9 @@ if (( configure_only )); then
     printf 'Configured Linux segment (Vulkan %s). No binary built.\n' "$vulkan"
     exit 0
 fi
-targets=(moenet-segment)
+targets=(moenet-segment moenet-decode)
 if [[ "$vulkan" == ON ]]; then
     targets+=(moenet-vulkan-info)
 fi
 cmake --build build --parallel "$jobs" --target "${targets[@]}"
-printf 'Linux segment (Vulkan %s): %s/build/bin/moenet-segment\n' "$vulkan" "$root"
+printf 'Linux decoder and segment (Vulkan %s): %s/build/bin\n' "$vulkan" "$root"

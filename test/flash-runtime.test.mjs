@@ -7,7 +7,7 @@ import {execFile} from 'node:child_process';
 import {promisify} from 'node:util';
 import {fileURLToPath} from 'node:url';
 import {flashPins} from '../runtime/wan/flash-expert-pins.mjs';
-import {flashMemory,flashAllocations,flashInventory,flashRoute,flashStageSpec,checkFlashStage,checkFlashBudget,verifyFlashSite} from '../runtime/wan/flash-runtime.mjs';
+import {flashDecoderBinding,flashMemory,flashAllocations,flashInventory,flashRoute,flashStageSpec,checkFlashStage,checkFlashBudget,verifyFlashSite} from '../runtime/wan/flash-runtime.mjs';
 const snapshot=JSON.parse(await readFile(new URL('../examples/flash-workers.json',import.meta.url)));
 const options={epoch:8,manifestSha256:'f'.repeat(64)};
 const {plan,session}=flashRoute(snapshot,options);
@@ -32,6 +32,10 @@ test('automatic Windows budget uses current free memory without a 23 GiB ceiling
     const [card]=placement.devices;
     assert.equal(card.budgetBytes,Math.min(a,b)*2**20);
     assert.equal(card.vramLimitBytes,undefined);
+    const binding=flashDecoderBinding(card,info.gpus);
+    assert.deepEqual(binding,{strictDevice:'Vulkan0',card:{name:gpu.name,deviceId}});
+    for(const invalid of [[],[gpu,gpu],[{...gpu,type:'IGPU'}],[{...gpu,deviceId:'0000:02:00.0'}]])
+      assert.throws(()=>flashDecoderBinding(card,invalid),/coordinator GPU binding/);
     assert.ok(card.spareBytes>2*2**30);
     assert.equal(placement.expertMoves[0].experts,192);
     const fresh=probe(22000);

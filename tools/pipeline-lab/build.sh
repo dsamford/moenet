@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
-# Lab only: build the coordinator and worker for Linux from this checkout, with
-# the shim in place of Win32. Usage: build.sh [--vulkan]. JOBS defaults to 4.
+# Lab only: build the coordinator and worker for Linux from this checkout, for the
+# CPU as well. Usage: build.sh [--vulkan]. JOBS defaults to 4.
 set -euo pipefail
 umask 077
 src=$(cd -- "$(dirname -- "$0")/../.." && pwd)
@@ -29,18 +29,14 @@ sed -i 's/^        return pick;$/        if(std::getenv("LAB_TOP")) {\
         }\
         return pick;/' runtime/wan/decode.cpp
 grep -q LAB_TOP runtime/wan/decode.cpp
-sed -i -e '/require(_setmode/,/cannot configure binary transport/d' runtime/wan/segment.cpp
 sed -i '/# MOENET_NANO_V1/,$d' $tree/src/CMakeLists.txt
 cat >> $tree/src/CMakeLists.txt <<CMAKE
 set(W "$root/runtime/wan")
-target_sources(llama PRIVATE "\${W}/bridge.cpp")
-set_source_files_properties("\${W}/bridge.cpp" PROPERTIES SKIP_UNITY_BUILD_INCLUSION ON
-    INCLUDE_DIRECTORIES "$src/tools/pipeline-lab/shim")
+add_executable(moenet-decode "\${W}/decode.cpp" "\${W}/bridge.cpp")
+add_executable(moenet-segment "\${W}/segment.cpp" "\${W}/build-wsl.cpp")
 foreach(t decode segment)
-    add_executable(moenet-\${t} "\${W}/\${t}.cpp")
-    target_include_directories(moenet-\${t} PRIVATE "$src/tools/pipeline-lab/shim")
-    target_compile_options(moenet-\${t} PRIVATE -include "$src/tools/pipeline-lab/shim/windows.h")
     target_link_libraries(moenet-\${t} PRIVATE llama ggml)
+    target_include_directories(moenet-\${t} PRIVATE "\${CMAKE_CURRENT_SOURCE_DIR}")
     target_compile_features(moenet-\${t} PRIVATE cxx_std_20)
 endforeach()
 CMAKE

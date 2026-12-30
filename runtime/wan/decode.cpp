@@ -1,20 +1,15 @@
 // Greedy inference with prompt-lookup or learned MTP speculation, using llama.cpp's
 // public C ABI. A request never uses another request's tokens or KV state.
-#define WIN32_LEAN_AND_MEAN
-#define NOMINMAX
-#include <windows.h>
-#include <bcrypt.h>
-#pragma comment(lib, "bcrypt.lib")
-#include <psapi.h>
+#include "platform.hpp"
 #include "llama.h"
 #include "ggml-backend.h"
 #include "segment-context.hpp"
 #include "state-ring.hpp"
 #include "native-backend.hpp"
 #include "shader-log.hpp"
-extern "C" __declspec(dllimport) size_t moenet_cache_bytes(const llama_context *);
+extern "C" MOENET_IMPORT size_t moenet_cache_bytes(const llama_context *);
 #ifdef MOENET_FLASH
-extern "C" __declspec(dllimport) size_t moenet_compute_bytes(const llama_context *);
+extern "C" MOENET_IMPORT size_t moenet_compute_bytes(const llama_context *);
 #endif
 #include <algorithm>
 #include <charconv>
@@ -34,14 +29,14 @@ extern "C" __declspec(dllimport) size_t moenet_compute_bytes(const llama_context
 #include <thread>
 #include "best-score.hpp"
 
-extern "C" __declspec(dllimport) void moenet_segments(int);
-extern "C" __declspec(dllimport) bool moenet_returns_head();
-extern "C" __declspec(dllimport) bool moenet_seed_prefix_rows(llama_context *,int,int);
-extern "C" __declspec(dllimport) void moenet_batch(int,int,float *,float *);
-extern "C" __declspec(dllimport) bool moenet_captured();
-extern "C" __declspec(dllimport) void moenet_phase(int);
-extern "C" __declspec(dllimport) void moenet_submit(int,int,const float *);
-extern "C" __declspec(dllimport) void moenet_collect(int,int,float *);
+extern "C" MOENET_IMPORT void moenet_segments(int);
+extern "C" MOENET_IMPORT bool moenet_returns_head();
+extern "C" MOENET_IMPORT bool moenet_seed_prefix_rows(llama_context *,int,int);
+extern "C" MOENET_IMPORT void moenet_batch(int,int,float *,float *);
+extern "C" MOENET_IMPORT bool moenet_captured();
+extern "C" MOENET_IMPORT void moenet_phase(int);
+extern "C" MOENET_IMPORT void moenet_submit(int,int,const float *);
+extern "C" MOENET_IMPORT void moenet_collect(int,int,float *);
 
 namespace {
 using tokens=std::vector<llama_token>;
@@ -652,8 +647,8 @@ struct Engine {
             length=detokenize();
         }
         require(length>=0,"detokenization failed");
-        PROCESS_MEMORY_COUNTERS stats{};
-        require(GetProcessMemoryInfo(GetCurrentProcess(),&stats,sizeof(stats))!=0,"memory accounting failed");
+        const size_t peak=moenet_os::peak_memory();
+        require(peak!=0,"memory accounting failed");
         std::ostringstream listed;
         for(size_t i=0;i<hashes.size();++i) listed<<(i?",":"")<<'"'<<hashes[i]<<'"';
         std::cout<<std::setprecision(10)<<"{";
@@ -670,7 +665,7 @@ struct Engine {
         if(ahead) std::cout<<"\"pattern\":["<<pattern.first<<","<<pattern.next<<"],\"abandoned\":"<<abandoned<<",";
         std::cout<<"\"promptTokens\":"<<n<<",\"generatedTokens\":"<<out.size()
                  <<",\"firstTokenMs\":"<<first<<",\"wallMs\":"<<elapsed<<",\"checkpointBytes\":"<<maxCheckpoint
-                 <<",\"peakWorkingSet\":"<<stats.PeakWorkingSetSize<<",\"steps\":["<<steps.str()
+                 <<",\"peakWorkingSet\":"<<peak<<",\"steps\":["<<steps.str()
                  <<"],\"tokens\":[";
         for(size_t i=0;i<out.size();++i) std::cout<<(i?",":"")<<out[i];
         std::cout<<"],\"hex\":\""<<std::hex<<std::setfill('0');
@@ -681,7 +676,7 @@ struct Engine {
 }
 
 #ifdef MOENET_FLASH
-extern "C" __declspec(dllimport) int moenet_flash_width();
+extern "C" MOENET_IMPORT int moenet_flash_width();
 #endif
 int main(int argc,char **argv) {
     try {
@@ -700,7 +695,7 @@ int main(int argc,char **argv) {
             require(argc==4 && std::getenv("MOENET_THIN"),"segments require compact spine and MTP");
             moenet_segments(0);
         }
-        require(_putenv_s("MOENET_MTP_REF",argc==4?"1":"")==0,"cannot configure CPU reference mode");
+        require(moenet_os::set_env("MOENET_MTP_REF",argc==4?"1":""),"cannot configure CPU reference mode");
         const char *strict=std::getenv("MOENET_STRICT_GPU");
         require(!strict || (argc==4 && std::getenv("MOENET_CHAIN")),"strict GPU requires the MTP chain");
         const auto profile=moenet_native::init_backend(argc==4 && !strict);

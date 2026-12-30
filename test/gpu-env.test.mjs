@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import {nativeEnvironment} from '../runtime/wan/gpu-env.mjs';
+import {cardEnvironment,nativeEnvironment} from '../runtime/wan/gpu-env.mjs';
 
 const inherited=Object.freeze({
   Path:'tools',MOENET_KEY:'private',LLAMA_ARG_THREADS:'2',GGML_RPC_PORT:'1000',
@@ -44,4 +44,10 @@ test('non-strict and Linux launches retain their inherited Vulkan policy',()=>{
     assert.equal(env.GGML_VK_DISABLE_HOST_VISIBLE_VIDMEM,'0');
     assert.equal(env.GGML_VK_VISIBLE_DEVICES,'1,0');
   }
+});
+
+test('a llama.cpp program is told which card was checked',()=>{
+  assert.deepEqual(cardEnvironment({name:'Card',deviceId:'0000:01:00.0'}),{MOENET_GPU_NAME:'Card',MOENET_GPU_PCI:'0000:01:00.0'});
+  assert.deepEqual(cardEnvironment({name:'Card',deviceId:null}),{MOENET_GPU_NAME:'Card'});
+  assert.throws(()=>cardEnvironment({}),/Missing GPU name/);
 });

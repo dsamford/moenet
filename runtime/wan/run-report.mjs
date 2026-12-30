@@ -143,11 +143,13 @@ const link=object({from:need(int(maxSites-1)),to:need(int(maxSites-1)),
   upMbps:num(0),downMbps:num(0),batchBytes:int(),
   // Local network or internet: the result, which site decided it, and what this site said.
   network:object({class:oneOf(...linkClasses),reason:oneOf(...linkReasons),by:oneOf(...linkDeciders),own:oneOf(...linkClasses),ownReason:oneOf(...linkReasons)}),
+  // Between two machines of a longer chain: the way that the frames took, and why not directly.
+  path:oneOf('direct','relay'),fallback:word,
   // Values and headers of model frames only. A newer site can name a newer format.
   format:word,sentBytes:int(),receivedBytes:int(),packMs:num(0),unpackMs:num(0),
   tcp:object({rttMs:num(0),minRttMs:num(0),retransmits:int(),segments:int(),outOfOrder:int()})});
 const gpu=object({index:need(int(64)),device:match(/^(Vulkan\d{1,3}|CPU)$/),name:word,backend:word,path:word,experts:word,
-  arch:word,driver:word,librarySha256:hash,workerSha256:hash,firstLayer:int(64),lastLayer:int(64),layers:int(64),
+  arch:word,driver:word,librarySha256:hash,workerSha256:hash,tested:oneOf('known','here'),firstLayer:int(64),lastLayer:int(64),layers:int(64),
   loadMs:num(0),weightBytes:int(),stateBytes:int(),scratchBytes:int(),totalBytes:int(),freeAtLaunchBytes:int(),
   usedBytes:object({start:int(),peak:int(),end:int()}),coreMHz:span,celsius:span,watts:span,busyPercent:span,
   lateShaders:int(),newGraphs:int()});
@@ -230,7 +232,9 @@ export function checkPart(value) {
 // Frames of the report exchange. Each has the size of a native header, so both
 // kinds can share the stream between two requests. Never sent unless negotiated.
 const tag=Buffer.from('MNT1').readUInt32LE();
-export const frames={ping:1,pong:2,ask:3,part:4,reports:5};
+// `beat` is a sign of life and `ask` with value 1 ends a failed run. Only sites
+// that can be part of a longer chain get either.
+export const frames={ping:1,pong:2,ask:3,part:4,reports:5,beat:6};
 export function reportFrame(kind,body=Buffer.alloc(0),value=0) {
   const b=Buffer.alloc(16);
   b.writeUInt32LE(tag);
@@ -240,11 +244,12 @@ export function reportFrame(kind,body=Buffer.alloc(0),value=0) {
   return body.length?Buffer.concat([b,body]):b;
 }
 export const isReportFrame=raw=>raw.length>=16&&raw.readUInt32LE()===tag;
+export const isBeat=raw=>isReportFrame(raw)&&raw.readUInt32LE(4)===frames.beat;
 export function readReportHeader(raw) {
   if(!isReportFrame(raw)) throw Error('Expected a run report frame');
   const [kind,value,length]=[4,8,12].map(at=>raw.readUInt32LE(at));
-  const most={[frames.ping]:maxEcho,[frames.pong]:maxEcho,[frames.ask]:0,[frames.part]:maxPart,[frames.reports]:maxAll}[kind];
-  if(most===undefined||length>most||value>(kind===frames.ping?maxEcho:0)) throw Error('Invalid run report frame');
+  const most={[frames.ping]:maxEcho,[frames.pong]:maxEcho,[frames.ask]:0,[frames.beat]:0,[frames.part]:maxPart,[frames.reports]:maxAll}[kind];
+  if(most===undefined||length>most||value>(kind===frames.ping?maxEcho:Number(kind===frames.ask))) throw Error('Invalid run report frame');
   return {kind,value,length};
 }
 

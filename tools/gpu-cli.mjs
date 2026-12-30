@@ -19,8 +19,8 @@ import {defaultGpuPolicy,gpuDraftSelection} from './gpu-plan.mjs';
 
 const help=[
   'Moenet GPU trial. Use moenet.cmd on Windows or ./moenet on Linux.',
-  '  --server --bind IP [--port N] [--profile iq2|mxfp4|mxfp4-q8] [--model-dir DIR] [--head FILE] [--windows-device Vulkan0]',
-  '  --join HOST --pin SHA256 [--port N] [--profile iq2|mxfp4|mxfp4-q8] [--hostname NAME] [--linux-devices Vulkan0,Vulkan1]',
+  '  --server --bind IP [--port N] [--profile iq2|mxfp4|mxfp4-q8] [--model-dir DIR] [--head FILE] [--coordinator-device Vulkan0]',
+  '  --join HOST --pin SHA256 [--port N] [--profile iq2|mxfp4|mxfp4-q8] [--hostname NAME] [--worker-devices Vulkan0,Vulkan1]',
   '              [--model-dir DIR] [--sync-only | --allow-inference]',
   '  --worker [--profile iq2|mxfp4|mxfp4-q8] [--model-dir DIR] [--sync-only | --allow-inference [--cache-only [--resident]]]',
   '  --worker --profile mxfp4 --sync-only --full-cache keeps every layer on the worker. With the four segment files it needs two GPUs.',
@@ -39,6 +39,9 @@ const help=[
   '  --worker --profile mxfp4 --auto-gpus --cache-only --resident --allow-inference --tail',
   '  --auto-gpus lets an enrolled Linux host change the GPU list between requests. Omit it to keep the enrolled list.',
   '  run CODE --tokens 16384 [--output-tokens 2-4096] [--extended-handover] --out FILE [--reference FILE] [--pipeline 1-16|auto] [--rows 8|16|auto] [--draft adaptive|fixed|fixed-3..7|cost|marginal|history|extend|ahead[-F-N] | --replay-prefix FILE] [--return full|head] [--warm-up | --no-warm-up]',
+  '  run without CODE plans over all ready machines: which take part, in which order, and the layers of each. --with CODE forces one in, --without CODE leaves one out, both repeatable.',
+  '  --peer-links on --server and on two workers lets those two exchange data directly. A worker that can be reached names --peer-address HOST:PORT, and --peer-listen IP:PORT if it differs. Off by default.',
+  '  Every machine beside the coordinator needs layer files and this release for a session of three or more. A machine that would only slow the output stays unused, and the reason is shown.',
   '  Windows run and execute default to warm-up, --pipeline '+defaultGpuPipeline+' and --rows auto (16 prompt tokens per batch, 8 for large contexts or legacy registered workers).',
   '  Drafting defaults to --draft '+defaultGpuPolicy+' in a seven-slot session, or fixed (3) with older registered workers. Release to change the rollback window.',
   '  Registered runs accept --draft fixed-3 through fixed-7, cost, marginal, history or extend on a seven-slot session.',
@@ -51,13 +54,15 @@ const help=[
   '  --join and --worker accept them for their own side of the connection. Plain --bind decides automatically: private addresses at both ends and at most 5 ms.',
   '  --server, --join, --worker accept --local-peer and --internet-peer CODE|ADDRESS|SUBNET, repeatable and before every other rule. The coordinator\'s code is its pin.',
   '  Each saves its list in --state. Use auto to empty it. A peer option or bound address on one site beats the automatic result of the other. If two settings disagree, the link counts as internet. TLS and approval never change.',
-  '  --server and run accept --wan-format and --lan-format float32|bf16|int8 for the values sent over internet and local network links. bf16 and int8 round, float32 is the default.',
+  '  --server and run accept --wan-format and --lan-format float32|bf16|int8 for the values sent over internet and local network links. bf16 and int8 round. The default is int8 over the internet and float32 locally, for iq2 and for older workers.',
   '  Use PREFILL:DECODE to change at the first generated batch, e.g. --wan-format int8:bf16.',
   '  --server, --join, --worker accept --no-report. Then neither site sends timings.',
   '  Direct sites must agree on --rows and --draft. Use --rows 8 --draft fixed with an older direct worker.',
   layerHelp,
-  '  --worker, --join accept --layers FIRST-28 to keep that range here instead of the planned one. --full-cache keeps all 28.',
-  '  --windows-device Vulkan0,Vulkan1 uses more coordinator GPUs. The first one also runs the decoder. Needs layer files on both sites.',
+  '  --worker, --join accept --layers FIRST-LAST to keep that range here instead of the planned one. --full-cache keeps all 28.',
+  '  --windows-device and --linux-devices are older names of --coordinator-device and --worker-devices. They say nothing about the operating system.',
+  '  Before its first session a native card runs a short self-test, unless this release was tested with the same card, driver version and library. The result is kept in --state.',
+  '  --coordinator-device Vulkan0,Vulkan1 uses more coordinator GPUs. The first one also runs the decoder. Needs layer files on both sites.',
   '  inventory | verify | setup --help',
   '  describe | check | execute  --config FILE --tokens N [--output-tokens N] [--pipeline 1-16|auto] [--rows 8|16|auto] [--draft fixed-4|adaptive|fixed|ahead]',
   '  Windows execute also requires --out FILE and accepts --reference FILE and --warm-up | --no-warm-up',
@@ -80,6 +85,8 @@ async function verify() {
   console.log('Verified '+files.length+' files in '+info.version+' '+info.platform+' '+info.arch);
 }
 
+const roleNames={'coordinator-device':'windows-device','worker-devices':'linux-devices'};
+
 async function main([command,...args]) {
   if(['--watch','--list','--approve','--deny','--revoke','--stop'].includes(command)) command=command.slice(2);
   if(!command||command==='--help'||command==='help') return console.log(help);
@@ -100,19 +107,27 @@ async function main([command,...args]) {
   }
   const commands={
     report:['state','compare','json'],
-    '--server':['layer-ms','wan-format','lan-format','bind-internal','bind-external','local-peer','internet-peer','no-report','backend','experts','bind','port','profile','vram-limit','model-dir','head','windows-device','state'],
-    '--join':['bind-internal','bind-external','local-peer','internet-peer','no-report','backend','experts','port','hostname','pin','linux-devices','profile','vram-limit','model-dir','state','layers','sync-only','allow-inference'],
-    '--worker':['auto-gpus','layers','bind-internal','bind-external','local-peer','internet-peer','no-report','backend','experts','tail','full-cache','resident','cache-only','layer-ms','profile','vram-limit','model-dir','state','sync-only','allow-inference'],
-    run:['wan-format','lan-format','return','tokens','output-tokens','extended-handover','replay-prefix','out','reference','pipeline','rows','draft','warm-up','no-warm-up','state'],watch:['state'],list:['state'],stop:['state'],
+    '--server':['peer-links','layer-ms','wan-format','lan-format','bind-internal','bind-external','local-peer','internet-peer','no-report','backend','experts','bind','port','profile','vram-limit','model-dir','head','windows-device','state'],
+    '--join':['peer-links','peer-address','peer-listen','bind-internal','bind-external','local-peer','internet-peer','no-report','backend','experts','port','hostname','pin','linux-devices','profile','vram-limit','model-dir','state','layers','sync-only','allow-inference'],
+    '--worker':['peer-links','peer-address','peer-listen','auto-gpus','layers','bind-internal','bind-external','local-peer','internet-peer','no-report','backend','experts','tail','full-cache','resident','cache-only','layer-ms','profile','vram-limit','model-dir','state','sync-only','allow-inference'],
+    run:['wan-format','lan-format','return','tokens','output-tokens','extended-handover','replay-prefix','out','reference','pipeline','rows','draft','warm-up','no-warm-up','with','without','state'],watch:['state'],list:['state'],stop:['state'],
     release:['state'],approve:['state'],deny:['state'],revoke:['state'],
     check:['config','tokens','output-tokens','pipeline','rows','draft'],describe:['config','tokens','output-tokens','pipeline','rows','draft'],execute:['config','tokens','output-tokens','out','reference','pipeline','rows','draft','warm-up','no-warm-up']
   };
   if(!Object.hasOwn(commands,command)) throw Error('Unknown command. Run --help');
   const files=command==='report',positional=files||['--join','release','approve','deny','revoke','run'].includes(command);
-  const options=Object.fromEntries(commands[command].map(k=>[k,{type:['auto-gpus','extended-handover','tail','full-cache','sync-only','allow-inference','warm-up','no-warm-up','cache-only','resident','no-report','compare','json'].includes(k)?'boolean':'string',multiple:['local-peer','internet-peer'].includes(k)}]));
+  const options=Object.fromEntries(commands[command].map(k=>[k,{type:['auto-gpus','peer-links','extended-handover','tail','full-cache','sync-only','allow-inference','warm-up','no-warm-up','cache-only','resident','no-report','compare','json'].includes(k)?'boolean':'string',multiple:['local-peer','internet-peer','with','without'].includes(k)}]));
+  // The older names stand for the two roles, not for an operating system.
+  for(const [alias,key] of Object.entries(roleNames)) if(options[key]) options[alias]=options[key];
   const {values:v,positionals}=parseArgs({args,options,allowPositionals:positional});
+  for(const [alias,key] of Object.entries(roleNames)) if(v[alias]!==undefined) {
+    if(v[key]!==undefined) throw Error('--'+alias+' is another name for --'+key+'. Use one of them');
+    v[key]=v[alias];
+    delete v[alias];
+  }
   if(files) return console.log(await reportMain({files:positionals.map(f=>resolve(f)),dir:join(resolve(v.state??defaultState),'reports'),json:v.json,compare:v.compare}));
-  if(positionals.length!==Number(positional)) throw Error('Expected a single '+(command==='--join'?'hostname':'worker code'));
+  // A run without a code chooses among all ready machines.
+  if(positionals.length!==Number(positional)&&!(command==='run'&&!positionals.length)) throw Error('Expected a single '+(command==='--join'?'hostname':'worker code'));
   if(v['warm-up']&&v['no-warm-up']) throw Error('Choose one warm-up setting');
   if(command!=='run'&&v.draft!==undefined) gpuDraftSelection(v.draft);
   if(command==='--server') {
@@ -135,7 +150,7 @@ async function main([command,...args]) {
     }
   }
   const id=positionals[0]?.toLowerCase();
-  const result=await control(state,{command,id,tokens:v.tokens&&Number(v.tokens),pipeline:v.pipeline,rows:v.rows,warmup:v['no-warm-up']?false:v['warm-up'],
+  const result=await control(state,{command,id,with:v.with?.map(x=>x.toLowerCase()),without:v.without?.map(x=>x.toLowerCase()),tokens:v.tokens&&Number(v.tokens),pipeline:v.pipeline,rows:v.rows,warmup:v['no-warm-up']?false:v['warm-up'],
     returnMode:v.return,wanFormat:v['wan-format'],lanFormat:v['lan-format'],...experiment(v.draft,v['replay-prefix']&&resolve(v['replay-prefix'])),extendedHandover:v['extended-handover'],outputTokens:v['output-tokens']===undefined?undefined:Number(v['output-tokens']),
     out:v.out&&resolve(v.out),reference:v.reference&&resolve(v.reference)});
   console.log(typeof result==='string'?result:JSON.stringify(result,null,2));
