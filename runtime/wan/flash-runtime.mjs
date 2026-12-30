@@ -16,7 +16,7 @@ import {flashSession,flashLinkSession,flashHandshake,serveFlashHop,flashPipeRead
 import {flashWaitMs} from './flash-enrolled.mjs';
 import {planFlashDistributed} from './flash-placement.mjs';
 import {checkFiles,hashThreads} from './flash-hash.mjs';
-import {reader,validateReply} from './transport.mjs';
+import {reader} from './transport.mjs';
 import {gpuTimingEnabled,nativeEnvironment} from './gpu-env.mjs';
 import {deviceMemory,parseVramLimit,pciAddress} from './gpu-memory.mjs';
 import {knownCard} from './gpu-cards.mjs';
@@ -263,14 +263,18 @@ export async function openStage(bin,spec,session,d,move,signal,onExit) {
   }
   finally {signal?.removeEventListener('abort',cancel);}
   return {id:d.id,pid:child.pid,memory,close,begin(report) {base=last;observe=report;},async forward(frame,{seq,rows}) {
-    const input=Buffer.from(frame);
+    // The body goes out as it is. Only the header differs for this worker.
+    const head=Buffer.from(frame.subarray(0,16));
     last=base+seq;
-    input.writeUInt32LE(last,4);
-    input.writeUInt32LE(blocks[0],8);
-    const bytes=flashCodec.wireSize(rows,d.tail,'float32');
-    await send(child.stdin,input);
-    const out=await read(bytes);
-    validateReply(input.subarray(0,16),out,bytes);
+    head.writeUInt32LE(last,4);
+    head.writeUInt32LE(blocks[0],8);
+    child.stdin.cork();
+    const sent=Promise.all([send(child.stdin,head),send(child.stdin,frame.subarray(16))]);
+    child.stdin.uncork();
+    await sent;
+    const out=await read(flashCodec.wireSize(rows,d.tail,'float32'));
+    // serveFlashHop checks every value of the reply before anything uses it.
+    if(!out.subarray(0,16).equals(head)) throw Error('Wrong Flash reply or sequence');
     frame.copy(out,0,0,16);
     return out;
   }};
