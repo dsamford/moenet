@@ -64,7 +64,7 @@ int main() {
         s.flush();
         assert(!std::filesystem::exists("flash.json"));
         fails([&]{s.record(3,2,10,nullptr,0.5,"prefill");});
-        fails([&]{s.record(3,2,10,rows,-1.0,"prefill");});
+        fails([&]{s.record(3,2,10,rows,-0.5,"prefill");});
         fails([&]{s.record(3,2,10,rows,0.5,"bad");});
         const int32_t bad[]={0,512,2,2};
         fails([&]{s.record(3,1,2,bad,0.5,"prefill");});
@@ -111,16 +111,16 @@ int main() {
         std::filesystem::create_directory("gone");
         ExpertStats s("gone/profile.json","nano","cuda","sm_120","matrix",0,false);
         one(s);
-        s.flush();
+        assert(s.flush());
         std::filesystem::remove_all("gone");
         for(int i=0;i<4;i++) {
             one(s);
-            s.flush();
+            assert(!s.flush());
         }
-        s.flush(); // tries again, although nothing new happened
+        assert(!s.flush()); // tries again, although nothing new happened
         assert(!std::filesystem::exists("gone"));
         std::filesystem::create_directory("gone");
-        s.flush();
+        assert(s.flush());
         assert(shows("gone/profile.json","\"complete\":true"));
     }
     {
@@ -160,6 +160,14 @@ int main() {
             s.flush();
             std::filesystem::copy_file("burst.json","burst"+std::to_string(i)+".json");
         }
+    }
+    {
+        // Counts alone: no times and no pairs.
+        ExpertStats s("counts.json","nano","sycl","xe2","matrix",0,false,-1,0,-1,7,false,false);
+        s.record(3,2,10,rows,-1,"verify");
+        s.batch(2,1.0,0,"verify",0);
+        fails([&]{s.record(3,2,10,rows,-0.5,"verify");});
+        fails([&]{s.record(3,2,10,rows,-1,"verify",0.5,0.1);});
     }
     {
         // Files of others stay, and two recorders can share a folder or even a name.
@@ -219,6 +227,10 @@ int main() {
     assert.equal(verified('burst'+i)+burst.droppedBatches,2000*(i+1));
     assert.equal(burst.complete,!burst.droppedBatches);
   }
+  const counts=read('counts');
+  assert.deepEqual([counts.pairs,counts.coactivations,flash.pairs],[false,[],true]);
+  assert.deepEqual([counts.blocks[0].count,counts.blocks[0].selections,counts.blocks[0].routedMs],[1,20,undefined]);
+  assert.equal(counts.totals[0].evaluatedRows,2);
   const flood=read('flood');
   assert.equal(verified('flood')+flood.droppedBatches,200000);
   assert.equal(flood.complete,flood.droppedBatches===0);

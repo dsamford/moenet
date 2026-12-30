@@ -41,6 +41,12 @@ New profiles also include `batchPresence`, `rowMaxCounts`, `batchMaxCounts` and 
 
 Each timing object contains `sum`, `mean`, `min`, `max`, `p50` and `p95` in milliseconds. Percentiles are upper estimates from a fixed histogram with eight buckets per octave, capped at the maximum observation. The decode interval covers the host call into the backend. Routed event intervals can include fusion, waiting and helper traffic. Concurrent windows can overlap other GPU work. Compare decode wall time at matching input shapes and use routed intervals for diagnosis. Adding windows to decode time would double-count work.
 
+## Choose what to record
+
+The worker reads two switches, both on by default. With `MNB_EXPERT_TIMING=0` it creates no timing events on the card, and blocks have no `routedMs`, `mainMs` or `overlapMs`. With `MNB_EXPERT_PAIRS=0` it counts no pairs, `pairs` is `false` and `coactivations` is empty. The expert counts are the same either way.
+
+The SYCL backend returns the experts without times, so its blocks never have these three fields. Vulkan and Metal workers write no profile.
+
 ## Read streams and totals
 
 `blocks` counts by batch. Two more lists follow single rows, because only a row can be kept or taken back.
