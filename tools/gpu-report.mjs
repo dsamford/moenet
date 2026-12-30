@@ -276,9 +276,9 @@ export class RunReporter extends RunRecorder {
       try {
         // Only replace a file we created for this request. A replayed id
         // and timestamp must never overwrite an earlier report.
-        // Give an open pending file up to 1.27 s of retry delays. A long
+        // Give an open pending file up to 2.55 s of retry delays. A long
         // scan must not leave only the incomplete copy on the coordinator.
-        if(path===this.#file) await publishFile(()=>fs.rename(temp,path),640);
+        if(path===this.#file) await publishFile(()=>fs.rename(temp,path),1280);
         else await publishFile(()=>fs.link(temp,path));
       } finally {await publishFile(()=>fs.unlink(temp)).catch(()=>{});}
       if(this.#file&&this.#file!==path) await publishFile(()=>fs.unlink(this.#file)).catch(()=>{});

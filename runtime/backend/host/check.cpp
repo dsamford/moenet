@@ -130,7 +130,7 @@ struct Options {
     std::string backend="cpu",path,input,dump;
     std::vector<std::string> gguf;
     int device=0,first=-1,last=-1,rows=16,total=256,threads=0;
-    bool full=true,speed=true,segment_only=false;
+    bool full=true,speed=true,segment_only=false,layer_time=false;
 };
 
 struct Check {
@@ -862,7 +862,25 @@ struct Check {
         }
     }
 
+    // One line for the launcher, which shares layers out by speed: the generated full-size
+    // blocks, back to back, per routed layer. Nothing is checked here.
+    int layer_time() {
+        lib=std::make_unique<mnb::Library>(o.backend);
+        require(bool(*lib),o.backend+" backend: "+lib->why);
+        require(!o.path.empty(),"--layer-time needs --path");
+        d=generated_model(true,layers);
+        size_t routed=0;
+        for(const auto &l: layers) routed+=l.ffn==MNB_FFN_ROUTED;
+        mnb::Session dev(*lib,o.device,o.path.c_str(),0);
+        load(dev,d);
+        dev.ok(lib->segment_warm(dev.seg));
+        const double small=timed(dev,8,0)/double(routed),large=timed(dev,16,0)/double(routed);
+        std::printf("{\"kind\":\"moenet-layer-time-v1\",\"ms8\":%.3f,\"ms16\":%.3f}\n",small,large);
+        return 0;
+    }
+
     int main() {
+        if(o.layer_time) return layer_time();
         require(bool(cpu),"CPU reference: "+cpu.why);
         lib=std::make_unique<mnb::Library>(o.backend);
         require(bool(*lib),o.backend+" backend: "+lib->why);
@@ -981,6 +999,7 @@ int main(int argc,char **argv) {
             else if(a=="--small") o.full=false;
             else if(a=="--no-speed") o.speed=false;
             else if(a=="--segment-only") o.segment_only=true;
+            else if(a=="--layer-time") o.layer_time=true;
             else if(a=="--gguf") o.gguf.push_back(next());
             else if(a=="--blocks") {const auto v=next(); o.first=std::stoi(v); o.last=std::stoi(v.substr(v.find('-')+1));}
             else if(a=="--input") o.input=next();
@@ -991,7 +1010,8 @@ int main(int argc,char **argv) {
             else {
                 std::puts("moenet-native-check --backend cpu|hip|cuda|sycl [--path NAME[,NAME]] [--device N] [--small] [--no-speed] [--threads N]\n"
                           "  with a model: --gguf FILE (repeatable) --blocks A-B [--input ROWS.bin] [--total N] [--rows N] [--dump PREFIX]\n"
-                          "  --segment-only repeats just the last check, which never counts as a pass");
+                          "  --segment-only repeats just the last check, which never counts as a pass\n"
+                          "  --layer-time only measures the time per routed layer, for the launcher");
                 return a=="--help"?0:1;
             }
         }

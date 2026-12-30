@@ -57,7 +57,9 @@ template<class F> void parallel(uint64_t n,int threads,F f) {
     for(auto &t: pool) t.join();
 }
 
-const char *path_name[3]={"baseline","dot","matrix"};
+// By mk::Path, slowest first. dot-wave comes after dot in the list of a card, so it only runs when named.
+constexpr int PATHS=4;
+const char *path_name[PATHS]={"baseline","dot-wave","dot","matrix"};
 struct Probe {uint32_t features=0,wave=0; std::string paths;};
 
 // Runs a small kernel to see what this card's code object was built with.
@@ -69,7 +71,7 @@ Probe probe(int index) {
     uint32_t v[2]={0,0};
     hip(hipMemcpy(v,out.p,8,hipMemcpyDeviceToHost),"cannot read from the device");
     Probe r{v[0],v[1],""};
-    for(int i=2;i>=0;i--) if(i==0 || (v[0]>>(i-1)&1)) r.paths+=std::string(r.paths.empty()?"":",")+path_name[i];
+    for(int i=PATHS-1;i>=0;i--) if(i==mk::BASELINE || (v[0]&(i==mk::MATRIX?2u:1u))) r.paths+=std::string(r.paths.empty()?"":",")+path_name[i];
     return r;
 }
 }
@@ -197,13 +199,21 @@ struct mnb_segment {
     // The products among them that take codes. jobs: the most groups there can be.
     void product(const std::vector<Out> &outs,const mk::Groups *g,uint64_t jobs,const int32_t *rows,uint32_t divide) const {
         for(const uint32_t type: {uint32_t(MNB_Q8_0),uint32_t(MNB_MXFP4)}) {
-            mk::Product p{g,rows,divide,0,0,{}};
+            mk::Product p{g,rows,divide,0,0,1,16,{}};
             const auto run=[&] {
                 if(!p.parts) return;
                 const dim3 grid(uint32_t(std::min<uint64_t>(jobs*p.tiles,uint64_t(dev->units)*4)));
                 const bool q8=type==MNB_Q8_0;
                 if(dev->path==mk::MATRIX) q8?launch(mk::matrix_kernel<8>,grid,256,p):launch(mk::matrix_kernel<4>,grid,256,p);
-                else if(dev->path==mk::DOT) q8?launch(mk::product_kernel<mk::DOT,8>,grid,256,p):launch(mk::product_kernel<mk::DOT,4>,grid,256,p);
+                else if(dev->path==mk::DOT || dev->path==mk::DOT_WAVE) {
+                    if(dev->path==mk::DOT_WAVE) {
+                        const dim3 more(uint32_t(std::min<uint64_t>(jobs*p.tiles,uint64_t(dev->units)*16)));
+                        q8?launch(mk::few_kernel<8>,more,64,p):launch(mk::few_kernel<4>,more,64,p);
+                        p.least=mk::FEW+1;
+                    }
+                    q8?launch(mk::product_kernel<mk::DOT,8>,grid,256,p):launch(mk::product_kernel<mk::DOT,4>,grid,256,p);
+                    p.least=1;
+                }
                 else q8?launch(mk::product_kernel<mk::BASELINE,8>,grid,256,p):launch(mk::product_kernel<mk::BASELINE,4>,grid,256,p);
                 p.parts=p.tiles=0;
             };
@@ -565,7 +575,7 @@ int mnb_open(const mnb_open_options *o,mnb_device **device) {
         d->index=c.first;
         const std::string want=o->path?o->path:"",best=c.second.paths.substr(0,c.second.paths.find(','));
         d->path=-1;
-        for(int i=0;i<3;i++) if((want.empty()?best:want)==path_name[i]) d->path=i;
+        for(int i=0;i<PATHS;i++) if((want.empty()?best:want)==path_name[i]) d->path=i;
         need(d->path>=0 && (","+c.second.paths+",").find(std::string(",")+path_name[d->path]+",")!=std::string::npos,"this card cannot run the requested path");
         d->threads=o->threads>0?o->threads:int(std::min(8u,std::max(1u,std::thread::hardware_concurrency()/2)));
         hip(hipSetDevice(d->index),"cannot select the device");

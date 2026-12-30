@@ -8,6 +8,7 @@ import {legacyPipeline,pipelineDepth} from '../runtime/wan/lanes.mjs';
 import {helloBytes} from '../runtime/wan/chain-protocol.mjs';
 import {mtp} from '../runtime/wan/decoder.mjs';
 import {decoderChoice} from '../runtime/wan/gpu-experiment.mjs';
+import {runtimeReserve} from '../runtime/wan/gpu-cards.mjs';
 import {isNative,siteChoice} from '../runtime/wan/gpu-native.mjs';
 import {maxContext,routed,segmentRowBytes,headRowBytes} from '../runtime/wan/network.mjs';
 import {stageCap,stageContext} from './native-long.mjs';
@@ -42,6 +43,7 @@ function layerWeights(model) {
 // Memory of the GPU runtime around a native worker's own buffers. Measured with
 // HIP on an R9700: up to 656 MiB above the rest of this estimate. With CUDA on an
 // RTX 4090 under Linux up to 516 MiB above its own buffers. Unmeasured on Windows.
+// This is for a native worker of an unknown card. gpu-cards.mjs has each card's own.
 const nativeRuntimeBytes=768*2**20;
 
 function gpuBudget(index,{segments,blocks},context,model,weights,prefillRows,maxDraft,returnHead,native,ahead=false) {
@@ -76,7 +78,7 @@ function gpuBudget(index,{segments,blocks},context,model,weights,prefillRows,max
   // once on the coordinator, before scoring *each* possible cut.
   const draftScratchBytes=windows && native && process.env.MOENET_COORDINATOR==='cuda' &&
     process.env.MOENET_CUDA_DRAFT!=='ggml'?96*2**20:0;
-  const runtimeBytes=native?nativeRuntimeBytes+draftScratchBytes:0;
+  const runtimeBytes=(native===true?nativeRuntimeBytes:native||0)+draftScratchBytes;
   const nominalVramBytes=32*2**30;
   return {
     index,segments,routedBlocks:blocks,
@@ -151,7 +153,7 @@ export function gpuPlan(tokens=full,linuxCount=1,profile='iq2',counts,outputCap=
   const {draftMode,policy:draftPolicy,proposalLimit}=gpuDraftSelection(requested,{policy});
   const maxDraft=draftMode==='fixed'?mtp.width:maxGpuDraft;
   const weights=layerWeights(model);
-  const gpus=gpuLayout(linuxCount,profile,counts).map((part,i)=>gpuBudget(i,part,context,model,weights,prefillRows,maxDraft,returnHead,native[i]===true,draftMode==='ahead'));
+  const gpus=gpuLayout(linuxCount,profile,counts).map((part,i)=>gpuBudget(i,part,context,model,weights,prefillRows,maxDraft,returnHead,native[i],draftMode==='ahead'));
   const prefillBatches=Math.ceil(tokens/prefillRows);
   // Budget VRAM for the rollback window, but WAN traffic for the selected policy.
   const remaining=outputCap-1;
@@ -243,7 +245,7 @@ export function chooseGpuLayout({tokens=full,profile='iq2',devices,outputCap=sta
   const allTimed=timed&&cards[0].layerMs!==undefined;
   let best,shortfall=Infinity,shortage;
   for(const layerCounts of candidateSplits(linuxCount,first,last)) {
-    const {sites}=gpuPlan(tokens,linuxCount,profile,layerCounts,outputCap,rows,draftMode,returnHead,cards.map(c=>isNative(c.worker)));
+    const {sites}=gpuPlan(tokens,linuxCount,profile,layerCounts,outputCap,rows,draftMode,returnHead,cards.map(c=>runtimeReserve(c.worker)));
     const budgets=[...sites.windows.gpus,...sites.linux.gpus];
     const placement=cards.map((card,i)=>{
       const {estimatedVramBytes}=budgets[i];

@@ -10,18 +10,64 @@ source is in `runtime/backend/sycl/`:
 | `matrix.hpp` | The two integer products on the matrix engine (XMX) |
 | `moenet_sycl.cpp` | Loading, state, block order, checks and the C interface |
 | `build.sh`, `build.ps1` | Build with Intel's oneAPI compiler on Linux and Windows |
+| `build-linux.sh`, `linux.Dockerfile` | The same build in a fixed container, for releases |
 | `tools/bench.cpp` | Speed for 1 to 16 rows, back to back and with idle gaps |
 | `tools/replay.cpp` | Decodes recorded rows and compares the output with recorded outputs |
 
+## Installation on Ubuntu 24.04
+
+Releases contain `libmoenet_sycl.so`, but not the Intel runtime it needs: Intel's licence allows passing those files on only under
+terms of its own. Install these packages from their publishers. They take about 1 GB of disk.
+
+~~~sh
+# 1. Intel's SYCL runtime, from Intel's repository
+sudo mkdir -p /etc/apt/keyrings
+wget -qO- https://apt.repos.intel.com/intel-gpg-keys/GPG-PUB-KEY-INTEL-SW-PRODUCTS.PUB | gpg --dearmor | sudo tee /etc/apt/keyrings/oneapi.gpg >/dev/null
+echo "deb [arch=amd64 signed-by=/etc/apt/keyrings/oneapi.gpg] https://apt.repos.intel.com/oneapi all main" | sudo tee /etc/apt/sources.list.d/oneapi.list
+sudo apt update && sudo apt install intel-oneapi-compiler-dpcpp-cpp-runtime-2026.2=2026.2.2-5 libhwloc15 libgomp1
+
+# 2. The Level Zero loader and the GPU driver, from their GitHub releases
+mkdir intel-gpu && cd intel-gpu
+wget -O level-zero.deb https://github.com/oneapi-src/level-zero/releases/download/v1.28.2/level-zero_1.28.2%2Bu24.04_amd64.deb
+wget -O igc-core.deb https://github.com/intel/intel-graphics-compiler/releases/download/v2.42.6/intel-igc-core-2_2.42.6%2B23070_amd64.deb
+wget -O gmm.deb https://github.com/intel/compute-runtime/releases/download/26.40.40196.8/libigdgmm12_22.10.2_amd64.deb
+wget -O driver.deb https://github.com/intel/compute-runtime/releases/download/26.40.40196.8/libze-intel-gpu1_26.40.40196.8-0_amd64.deb
+sha256sum -c <<'EOF'
+df339abcc8872b3d30887b8845c62a9768db943debcdd96a900b573a02a12cae  level-zero.deb
+e20539632f2d99875d8f8b225d5da58b31f98baa54bb47c6328aa98ec473ab9d  igc-core.deb
+053fceadb84a1d2f9a30a0d1bc9b16424b3f1a90cc49900fcd80aadcf25c8a4d  gmm.deb
+d9c86b2bb195baea6936c2708846cd1fceeadc39bc5e167f728858a5ca6fb86e  driver.deb
+EOF
+sudo apt install ./*.deb && sudo ldconfig
+sudo usermod -a -G render,video "$LOGNAME"   # then log in again
+~~~
+
+- **Do not use Ubuntu 24.04's own `libze1`.** Intel's 2026.2 runtime crashes with that version (1.16.1). The library detects it and
+  lists no Intel card. 1.20.2 to 1.28.2 worked.
+- No `setvars.sh` and no environment variable is needed.
+- `./moenet inventory` must then list the card under `native`, backend `sycl`, with the path `matrix` and the same PCI address as under
+  Vulkan. If something is missing, only the Intel card is refused. Other cards are not affected.
+
+## In moenet
+
+`--backend native` selects this backend for an Arc Pro B50, which is recognised by its PCI ID (8086:e212). Vulkan workers are not
+offered for it, and other Intel cards are refused until someone has tested them.
+
+- **A B50 needs a second card in the same Linux machine for now**, for example an R9700. With 16 GB it holds 7 of the 28 routed
+  layers, and a single RTX 5090 cannot hold the other 21.
+- The two cards differ in speed. moenet times both before the first session and shares out the layers accordingly.
+  `--layer-ms` replaces that measurement.
+
 ## Build and check from source
 
-This is a standalone backend for testing Intel GPUs. The Windows and Linux release packages do not include the SYCL library.
-The live two-site trial still requires the supported RTX and Radeon devices. Use a fresh output directory so the checker,
+This section is for testing a source revision. `runtime/backend/sycl/build-linux.sh` builds the released Linux library instead. The
+Windows package does not include a SYCL library. Use a fresh output directory so the checker,
 CPU reference and SYCL library come from the same revision. No model files or network connection are needed for the generated checks.
 
 On x86-64 Linux, install a C++17 compiler with OpenMP, Intel oneAPI DPC++ (tested with 2026.2), an Intel GPU driver
 and `ocloc` for ahead-of-time compilation. Run these commands from the checkout root in a shell with oneAPI initialized.
-Initialize each new shell that runs the checker or worker, including after the build. For a default Linux installation,
+The library from `build.sh` finds Intel's runtime only in such a shell, so initialize each new one that runs the checker or worker,
+including after the build. The released library needs no such step. For a default Linux installation,
 run `source /opt/intel/oneapi/setvars.sh` once in that shell. Adjust the path for a custom installation. If the loader
 reports a missing library even though `libmoenet_sycl.so` is present, check its dependencies with
 `ldd .cache/intel/libmoenet_sycl.so` in the same shell.
@@ -120,7 +166,7 @@ and bmg_g21.
 
 | Card | State |
 |---|---|
-| Arc Pro B50 (bmg_g21), Linux, Level Zero driver 1.18.40196 | Both paths tested on the card |
+| Arc Pro B50 (bmg_g21), Linux, Level Zero driver 1.18.40196 | Both paths tested on the card. The matrix path also ran in a session beside an R9700 |
 | bmg_g31, Lunar Lake | Compiled only. The same two paths ran on the B50 |
 | Alchemist (dg2) | Compiled only. The baseline ran on the B50; the 8-wide matrix kernels have never run |
 | Xe-LP (tgl, rkl, adl, dg1) | Compiled only. The baseline ran on the B50 |
@@ -159,6 +205,27 @@ the baseline, 3 in the matrix path), such as a scale from the wrong block, rever
 snapshot. It found all 21, 20 of them with `--small`. The last one, in the selection past position 256, is out of the small model's
 reach, so **a result counts only without `--small`**. Opening the matrix path already refuses the 3 matrix errors, so that
 check was switched off for them.
+
+### A session with an R9700
+
+One lab session on 2026-12-30 with the files of a release package: two R9700s and the B50 in one machine, without network
+delay, public files. It ran through moenet's registration, approval, file check, timing and planning. The prompts had 16,384
+tokens in batches of 16 rows, the outputs 256 tokens, with `--tail`. One R9700 and a Linux build of the coordinator stood in for the
+Windows site, with 14 layers. The Linux site had 7 layers on the other R9700 (HIP) and the last 7 with the tail on the B50
+(SYCL, matrix path). moenet had timed both cards by itself.
+
+- Four requests, alternating between `float32` and `int8` on the link: the same token at all 256 checkpoints and in the output
+  as in a session on R9700s only (all HIP, `float32`). The logits differ slightly, as between any two kernels.
+- The second request of each link format was bit-identical to the first. 59 of the 76 or 77 drafting rounds rejected part of the
+  draft, so the rollback was in constant use.
+- 432 to 444 tokens per second in the prompt and 47 to 55 in the output. The machine was running other work.
+- The worker used 12.6 GiB by the driver's count.
+
+An earlier session that day used an earlier build of the same kernels. The B50's batches took 18.1 ms for 4 rows, 19.6 for 5 and 33.6
+for 16 (medians from position 2,048). The connection was cut once in the prompt and once during the output: the worker ended within
+half a second, the card's memory was free again and the small self-test passed.
+
+Not tested: a session over the internet, a B50 with more than 7 layers, several B50s, and a B50 next to an MI50.
 
 ### Speed
 

@@ -526,7 +526,7 @@ test('a transient Windows sharing violation does not strand a pending report',as
   main.begin('load');
   const part=await main.conclude('failed',{error:Error('load failed')});
   const [file]=await reportFiles(dir);
-  const original=fs.rename,errors=['EBUSY','EPERM','EACCES','EBUSY','EPERM','EACCES'];
+  const original=fs.rename,errors=['EBUSY','EPERM','EACCES','EBUSY','EPERM','EACCES','EPERM','EPERM'];
   let attempts=0;
   t.mock.method(fs,'rename',async (from,to)=>{
     if(to===file&&attempts++<errors.length) {
