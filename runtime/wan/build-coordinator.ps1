@@ -1,5 +1,5 @@
-# Called by build.ps1 after verification and patching of the pinned llama.cpp tree.
-param([ValidateRange(1,16)][int]$Jobs = 4)
+# Called by build.ps1 or build-flash.ps1 in a verified, patched llama.cpp tree.
+param([ValidateRange(1,16)][int]$Jobs = 4, [switch]$Flash)
 $ErrorActionPreference = 'Stop'
 if (-not $IsWindows -or -not [Environment]::Is64BitProcess) { throw 'Requires Windows x64 PowerShell 7' }
 if (-not (Test-Path "$env:CUDA_PATH\lib\x64\cublas.lib")) {
@@ -14,6 +14,8 @@ $env:Path = "$vs\Common7\IDE\CommonExtensions\Microsoft\CMake\Ninja;$env:CUDA_PA
 Get-Command ninja.exe, nvcc.exe, cl.exe -ErrorAction Stop | Select-Object Name,Source
 & "$env:CUDA_PATH\bin\nvcc.exe" --version
 $build = '.cache/cuda-coord-13'
+$cxxFlags = '/EHsc /fp:precise'
+if ($Flash) { $cxxFlags += ' /DMOENET_FLASH=1' }
 $settings = @(
     '-DCMAKE_BUILD_TYPE=Release','-DBUILD_SHARED_LIBS=ON','-DGGML_BACKEND_DL=ON',
     '-DGGML_CUDA=ON','-DGGML_CUDA_GRAPHS=ON','-DGGML_CUDA_FA=OFF','-DCMAKE_CUDA_ARCHITECTURES=120-real',
@@ -22,8 +24,14 @@ $settings = @(
     '-DGGML_AVX_VNNI=OFF','-DGGML_AVX512=OFF','-DGGML_AVX512_VBMI=OFF','-DGGML_AVX512_VNNI=OFF',
     '-DGGML_AVX512_BF16=OFF','-DLLAMA_BUILD_COMMON=OFF','-DLLAMA_BUILD_TOOLS=OFF','-DLLAMA_BUILD_EXAMPLES=OFF',
     '-DLLAMA_BUILD_TESTS=OFF','-DLLAMA_BUILD_APP=OFF','-DLLAMA_BUILD_NUMBER=13735','-DLLAMA_BUILD_COMMIT=fd36a77cf',
-    '-DCMAKE_CXX_FLAGS=/EHsc /fp:precise'
+    "-DCMAKE_CXX_FLAGS=$cxxFlags"
 )
+if ($Flash) {
+    if ((Split-Path -Leaf (Get-Location).Path) -notmatch '^fc-[0-9a-f]{3,12}$') {
+        throw 'Use build-flash.ps1 -CudaCoordinator to keep Flash separate from Nano.'
+    }
+    $settings += '-DMOENET_FLASH=ON'
+} else { $settings += '-DMOENET_FLASH=OFF' }
 cmake -S .cache/llama.cpp-b13735 -B $build -G Ninja @settings
 if ($LASTEXITCODE) { throw 'Configure failed' }
 cmake --build $build --parallel $Jobs --target ggml-cuda ggml-cpu moenet-decode
@@ -33,4 +41,11 @@ New-Item -ItemType Directory -Force -Path $bin | Out-Null
 foreach ($name in 'ggml.dll','ggml-base.dll','ggml-cpu.dll','ggml-cuda.dll','llama.dll','moenet-decode.exe') {
     Copy-Item -LiteralPath "$build/bin/$name" -Destination "$bin/$name" -Force
 }
-Get-FileHash "$bin/moenet-decode.exe","$bin/ggml-cuda.dll"
+if ($Flash) {
+    $exports = & dumpbin.exe /nologo /exports "$bin/ggml-cuda.dll"
+    if ($LASTEXITCODE -or -not ($exports -match '\bmoenet_flash_draft_width\b')) {
+        throw 'CUDA backend lacks Flash MTP geometry'
+    }
+} else {
+    Get-FileHash "$bin/moenet-decode.exe","$bin/ggml-cuda.dll"
+}

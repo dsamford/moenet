@@ -751,8 +751,8 @@ int main(int argc,char **argv) {
 #ifdef MOENET_FLASH
         require(moenet_flash_width()==5632 && argc==4 && std::getenv("MOENET_SEGMENTS") &&
                 std::getenv("MOENET_STRICT_GPU") && moenet_native::return_head() &&
-                !std::getenv("MOENET_CUDA_DRAFT") && !std::getenv("MOENET_SEND_AHEAD"),
-                "Flash requires a matching compact GPU chain with GGML MTP and head return");
+                !std::getenv("MOENET_SEND_AHEAD"),
+                "Flash requires a matching compact GPU chain with MTP and head return");
 #endif
         const int context=moenet_native::context_size();
         const int threads=std::stoi(argv[2]);
