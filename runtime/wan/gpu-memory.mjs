@@ -21,7 +21,12 @@ async function sysfs(bus,key) {
   return readFile('/sys/bus/pci/devices/'+bus+'/mem_info_vram_'+key,'utf8');
 }
 
-export async function deviceMemory(info,{smi=nvidia,read=sysfs,platform=process.platform}={}) {
+async function identity(bus) {
+  const [vendor,device]=await Promise.all(['vendor','device'].map(key=>readFile('/sys/bus/pci/devices/'+bus+'/'+key,'utf8')));
+  return vendor.trim().replace(/^0x/,'')+':'+device.trim().replace(/^0x/,'');
+}
+
+export async function deviceMemory(info,{smi=nvidia,read=sysfs,pciId=identity,platform=process.platform}={}) {
   const devices=info.devices;
   if(!Array.isArray(devices)) throw Error('Missing Vulkan inventory');
   const counters=new Map();
@@ -35,8 +40,11 @@ export async function deviceMemory(info,{smi=nvidia,read=sysfs,platform=process.
       }
     } catch { /* Optional driver utility unavailable. Keep Vulkan's reading. */ }
   }
-  return {...info,devices:await Promise.all(devices.map(async g=>{
-    const bus=pciAddress(g.deviceId);
+  return {...info,devices:await Promise.all(devices.map(async listed=>{
+    const bus=pciAddress(listed.deviceId),g={...listed};
+    if(bus&&platform==='linux') try {
+      g.pciId=await pciId(bus);
+    } catch { /* A container can hide it. A card that needs it is then refused. */ }
     let driverFreeBytes,source='vulkan';
     if(bus&&/NVIDIA/i.test(g.name)) {
       driverFreeBytes=counters.get(bus);

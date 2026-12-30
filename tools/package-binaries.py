@@ -23,6 +23,8 @@ DEPS = CACHE / "release-deps"
 LLAMA = CACHE / "llama.cpp-b13735"
 # Output folders of runtime/backend/build-linux.sh and runtime/backend/cuda/build.ps1.
 LINUX_NATIVE = CACHE / "linux-native"
+# Output folder of runtime/backend/sycl/build-linux.sh.
+LINUX_SYCL = CACHE / "linux-sycl"
 WINDOWS_NATIVE = CACHE / "windows-native"
 NODE = "node-v22.23.2"
 TAG = re.compile(r"v[0-9]+\.[0-9]+\.[0-9]+(?:-[a-z]+\.[0-9]+)?")
@@ -35,10 +37,11 @@ PINNED = {
     CACHE / "linux-bundle-return/moenet-segment": "8090fdce95293bbebde5cd1fd1c0a787a85759e4978d4ca0ef89bc1462a697af",
     CACHE / "linux-bundle-return/moenet-vulkan-info": "2fa3f50b96a4db97c5fb16634c498da0467bbbd305ce32f52d888c1c4839ceb7",
     # Any machine can reproduce these with runtime/backend/build-linux.sh.
-    LINUX_NATIVE / "moenet-segment-native": "c361ef34204e1f9d0815ddcecc833c282b48615078a64e69d07c99bf6069bac3",
-    LINUX_NATIVE / "moenet-native-check": "6e6d403284fcc1052e3770155f4abb00a2560c3b61ae50f632b564cee096a314",
-    LINUX_NATIVE / "libmoenet_cpu.so": "e2696251ea2d564c59f70ba3c8ae2cccce5c3b368f8d61f5a7f11b724ad51c61",
-    LINUX_NATIVE / "libmoenet_hip.so": "f95c4828fa210f90e77cbb96f0cc3938ce442380dcc712a4a961d62e3a901222",
+    LINUX_NATIVE / "moenet-segment-native": "c1b1ecf0d3c38d28068f814139b2d368d6edc478518092abf0a190900d460d98",
+    LINUX_NATIVE / "moenet-native-check": "14b55ac5964c59acdbd622af3c1118dced9e7b7a9aa03be2cbcb34dfd524965c",
+    LINUX_NATIVE / "libmoenet_cpu.so": "856bb6562b0adc7afb3497162b41adc1d448b2c243f3501a48d3e301b122183c",
+    LINUX_NATIVE / "libmoenet_hip.so": "773e58324aa1d5ae4cdd418a509bf66d6576fc2a67e0f242097073892b7769a2",
+    LINUX_SYCL / "libmoenet_sycl.so": "724c44b61b4b503e53c1785665103fef67cc63a0deb1f47c952ef93277cfd169",
     LINUX_NATIVE / "LICENSE-hip": "b185aaa652b0bf066c37a0d6314ce4bf4521e4a3c9bf46edd2f6a777ac522223",
     LLAMA / "LICENSE": "94f29bbed6a22c35b992c5c6ebf0e7c92f13b836b90f36f461c9cf2f0f1d010d",
     LLAMA / "licenses/LICENSE-jsonhpp": "c0d068392ea65358b798b8c165103560f06e9e3b38c4ab4e2d8810a7b931af86",
@@ -52,7 +55,7 @@ NATIVE_BUILD = ("moenet-segment-native.exe", "moenet-native-check.exe", "moenet_
 # Never copy the working tree, caches or local configurations wholesale.
 REQUIRED = {
     "LICENSE", "THIRD_PARTY_NOTICES.md", "package.json", "docs/gpu-quickstart.md", "docs/late-shaders.md",
-    "docs/native-windows.md", "docs/native-backends.md", "docs/native-sycl.md", "docs/linux-vulkan.md", "docs/layer-files.md",
+    "docs/native-windows.md", "docs/native-backends.md", "docs/native-sycl.md", "docs/linux-vulkan.md", "docs/mi50.md", "docs/layer-files.md",
     "packaging/moenet.cmd", "packaging/moenet", "runtime/text.mjs", "runtime/wan.mjs",
     "tools/compare-text.mjs", "tools/native-long.mjs", "tools/native-parity.mjs",
     "tools/paired-long.json", "tools/residential.json", "results/native-stage-16384.json",
@@ -62,7 +65,7 @@ REQUIRED = {
     "docs/gpu-depth-experiments.md", "docs/gpu-telemetry.md",
     "tools/gpu-cli.mjs", "tools/gpu-registration.mjs", "runtime/wan/gpu-transfer.mjs",
     "runtime/wan/wan-depth.mjs", "runtime/wan/wan-marginal.mjs", "runtime/wan/gpu-experiment.mjs", "runtime/wan/gpu-site.mjs", "runtime/wan/gpu-bin.mjs", "runtime/wan/gpu-env.mjs",
-    "runtime/wan/gpu-native.mjs", "runtime/wan/run-report.mjs", "runtime/wan/run-sampler.mjs", "tools/gpu-report.mjs",
+    "runtime/wan/gpu-native.mjs", "runtime/wan/gpu-cards.mjs", "runtime/wan/run-report.mjs", "runtime/wan/run-sampler.mjs", "tools/gpu-report.mjs",
     "runtime/wan/lanes.mjs", "runtime/wan/gpu-memory.mjs", "runtime/wan/gpu-model.mjs", "runtime/wan/split.mjs",
     "runtime/wan/layer-files.mjs", "runtime/wan/layer-hashes.mjs", "tools/gpu-layers.mjs",
     "examples/gpu-windows.json", "examples/gpu-linux.json",
@@ -96,8 +99,8 @@ def snapshot(oid):
         raise SystemExit("Source snapshot does not match the regular file allowlist")
     # The quickstart becomes the package README. Keep the native guides next
     # to each other and adjust their links back to the relocated quickstart.
-    files["README.md"] = files.pop("docs/gpu-quickstart.md").replace(b"](native-", b"](docs/native-").replace(b"](layer-files.md", b"](docs/layer-files.md")
-    for guide in ("docs/native-windows.md", "docs/native-backends.md", "docs/linux-vulkan.md"):
+    files["README.md"] = files.pop("docs/gpu-quickstart.md").replace(b"](native-", b"](docs/native-").replace(b"](layer-files.md", b"](docs/layer-files.md").replace(b"](mi50", b"](docs/mi50")
+    for guide in ("docs/native-windows.md", "docs/native-backends.md", "docs/native-sycl.md", "docs/linux-vulkan.md", "docs/mi50.md"):
         files[guide] = files[guide].replace(b"](gpu-quickstart.md", b"](../README.md")
     files["notices/LICENSE-llama.cpp"] = (LLAMA / "LICENSE").read_bytes()
     for name in ("jsonhpp", "shaderc"):
@@ -116,6 +119,8 @@ def check_native(name, data):
         "moenet-segment-native.exe": (b"--devices", b"MOENET_TAIL_GGUF", b"MOENET_GPU_MEMORY", b"MOENET_LAYER_FILES"),
         # The launcher matches cards by the location function. NVFP4 experts need the FP4 path.
         "libmoenet_hip.so": (b"mnb_device_location",),
+        # The search path lets it find a runtime installed by Intel's package.
+        "libmoenet_sycl.so": (b"mnb_device_location", b"/opt/intel/oneapi/umf/", b"zeInitDrivers"),
         "moenet_cuda.dll": (b"mnb_device_location", b"fp4"),
         "moenet-segment": (b"MOENET_TAIL_GGUF", b"MOENET_GPU_SHADERS", b"MOENET_GPU_ROWS", b"MOENET_GPU_DRAFTS", b"MOENET_LAYER_FILES"),
     }
@@ -148,8 +153,10 @@ def linux(files):
         files["bin/" + name] = (CACHE / "linux-bundle-return" / name).read_bytes()
     for name in ("moenet-segment-native", "moenet-native-check", "libmoenet_cpu.so", "libmoenet_hip.so"):
         files["bin/" + name] = (LINUX_NATIVE / name).read_bytes()
+    # Intel's runtime is not bundled: its licence sets terms for passing it on. docs/native-sycl.md has the installation.
+    files["bin/libmoenet_sycl.so"] = (LINUX_SYCL / "libmoenet_sycl.so").read_bytes()
     files["notices/LICENSE-hip"] = (LINUX_NATIVE / "LICENSE-hip").read_bytes()
-    for name in ("moenet-segment", "moenet-segment-native", "libmoenet_hip.so"):
+    for name in ("moenet-segment", "moenet-segment-native", "libmoenet_hip.so", "libmoenet_sycl.so"):
         check_native(name, files["bin/" + name])
     # Stream past npm, headers and all other entries. Never extract a tarball onto disk.
     wanted = {f"{NODE}-linux-x64/bin/node": "bin/node", f"{NODE}-linux-x64/LICENSE": "notices/LICENSE-node"}

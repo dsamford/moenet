@@ -9,6 +9,7 @@ import {join} from 'node:path';
 import {promisify} from 'node:util';
 import {gpuBin,bundleFile} from './gpu-bin.mjs';
 import {nativeEnvironment} from './gpu-env.mjs';
+import {checkNative,gpuCard} from './gpu-cards.mjs';
 import {pciAddress} from './gpu-memory.mjs';
 import {nativeExperts} from './gpu-model.mjs';
 
@@ -87,12 +88,20 @@ export async function nativeFiles(backend,{bin=gpuBin(),bundle=bundleFile,platfo
   return result;
 }
 
+// What a backend needs that is easily missing. Intel's licence sets terms for
+// passing its runtime on, so releases do not contain it.
+const runtimes={sycl:'the packages intel-oneapi-compiler-dpcpp-cpp-runtime-2026.2 (tested with 2026.2.2-5), libhwloc15, '+
+  'a Level Zero loader from 1.20.2 and the Intel GPU driver, see docs/native-sycl.md'};
+
 function candidates(inventory) {
   const found=[],problems=[];
   for(const {backend,error,devices} of inventory.backends) {
     if(!backends.includes(backend)) continue; // The CPU reference is never a live worker.
-    if(error||!Array.isArray(devices)) {problems.push(backend+': '+(error||'no device list'));continue;}
-    if(!devices.length) problems.push(backend+': no supported device');
+    if(error||!Array.isArray(devices)) {
+      problems.push(backend+': '+(error||'no device list')+(runtimes[backend]?'. It needs '+runtimes[backend]:''));
+      continue;
+    }
+    if(!devices.length) problems.push(backend+': no supported device'+(runtimes[backend]?'. It needs '+runtimes[backend]:''));
     for(const d of devices) {
       if(!Number.isSafeInteger(d.index)||d.index<0||!Array.isArray(d.paths)) throw Error('Invalid native GPU inventory');
       const pci=pciAddress(d.deviceId);
@@ -105,7 +114,7 @@ function candidates(inventory) {
 
 // Vulkan and native ordinals are unrelated. Join them by PCI address only, so
 // two cards of one model cannot be exchanged.
-export function matchNative(choice,vulkan,inventory) {
+export function matchNative(choice,vulkan,inventory,site) {
   const {found,problems}=candidates(inventory);
   return choice.map(entry=>{
     if(entry.backend!=='native') return entry;
@@ -114,8 +123,12 @@ export function matchNative(choice,vulkan,inventory) {
     const [{name,deviceId}]=matches,pci=pciAddress(deviceId);
     if(!pci) throw Error('Vulkan reports no PCI address for '+id+', so its native device is unknown. Use --backend vulkan');
     const native=found.filter(d=>d.pci===pci);
-    if(!native.length) throw Error(id+' ('+name+') is visible to Vulkan but not to a native backend'+
-      (problems.length?' ('+problems.join(', ')+')':'')+'. Check its GPU runtime or use --backend vulkan');
+    if(!native.length) {
+      // For a known card, name only its own backend, and Vulkan only where it may run.
+      const card=gpuCard(matches[0],site),why=card?problems.filter(p=>p.startsWith(card.backend+':')):problems;
+      throw Error(id+' ('+name+') is visible to Vulkan but not to a native backend'+
+        (why.length?' ('+why.join(', ')+')':'')+'. Check its GPU runtime'+(!card||card.workers.includes('vulkan')?' or use --backend vulkan':''));
+    }
     if(native.length>1) throw Error('More than one native device matches '+id);
     const [{backend,paths,arch,driver,index}]=native;
     const path=experts==='nvfp4'?paths.find(p=>p===nvfp4Path):paths.find(p=>!p.startsWith(nvfp4Path));
@@ -125,7 +138,7 @@ export function matchNative(choice,vulkan,inventory) {
     // A worker reads only the entry of its own card. The others name a missing device.
     const ordinal=Number(id.slice(6)),slots=Array(ordinal+1).fill(65535);
     slots[ordinal]=index;
-    return {id,backend,path,experts,arch,driver,index,slots:slots.join(',')};
+    return {id,backend,path,experts,arch,driver,index,pci,slots:slots.join(',')};
   });
 }
 
@@ -134,9 +147,36 @@ export function matchNative(choice,vulkan,inventory) {
 export async function resolveWorkers(config,vulkan,{inventory=nativeInventory,files=nativeFiles}={}) {
   const choice=siteChoice(config);
   if(choice.every(w=>w.backend==='vulkan')) return choice;
-  const workers=matchNative(choice,await vulkan(),await inventory()),hashes={};
+  const listed=await vulkan(),workers=matchNative(choice,listed,await inventory(),config.site),hashes={};
+  for(const w of workers) if(w.arch) {
+    if(checkNative(listed.find(g=>g.id===w.id),config.site,w).measure) w.measure=true;
+  }
   for(const {backend} of workers) if(backend!=='vulkan') hashes[backend]??=await files(backend);
   return workers.map(w=>w.backend==='vulkan'?w:{...w,sha256:hashes[w.backend]});
+}
+
+// Time one card with the self-test's generated blocks. They take less than 2 GB.
+export async function layerTime({backend,path,index},{bin=gpuBin(),platform=process.platform,run=promisify(execFile)}={}) {
+  const exe=join(bin,'moenet-native-check'+(platform==='win32'?'.exe':''));
+  const {stdout}=await run(exe,['--backend',backend,'--path',path,'--device',String(index),'--layer-time'],
+    {windowsHide:true,timeout:600000,env:nativeEnvironment()});
+  const {kind,ms8,ms16}=JSON.parse(stdout||'{}');
+  if(kind!=='moenet-layer-time-v1'||![ms8,ms16].every(x=>Number.isFinite(x)&&x>0)) throw Error('Invalid layer time');
+  return {ms8,ms16};
+}
+
+// The --layer-ms value for a site with a card of unknown speed, or undefined. Every
+// card is timed the same way, since the times are only compared with each other.
+// `saved` holds earlier results. A new library, driver or path is timed again.
+export async function measuredLayers(workers,saved={},time=layerTime) {
+  if(!workers.some(w=>w.measure)||!workers.every(isNative)) return undefined;
+  const times={},parts=[];
+  for(const w of workers) {
+    const key=[w.sha256.library,w.arch,w.driver,w.path,w.pci].join(' ');
+    const {ms8,ms16}=times[key]=saved[key]??await time(w);
+    parts.push(w.id+'='+ms8+':'+ms16);
+  }
+  return {times,value:parts.join(',')};
 }
 
 export const isNative=worker=>worker?.backend==='native'||backends.includes(worker?.backend);

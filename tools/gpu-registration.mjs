@@ -12,7 +12,8 @@ import {join,relative,resolve} from 'node:path';
 import {createAuthority,createWorkerRequest,verifyWorkerRequest,approveWorker,installWorker} from './gpu-setup.mjs';
 import {siteConfig,gpuPlan,gpuRows,gpuDraftMode,gpuDraftSelection,localVramLimits,chooseGpuLayout} from './gpu-plan.mjs';
 import {runSite,placementDevices,localWorkers} from './gpu-sites.mjs';
-import {peerWorkers,siteChoice,workerLabel,workerSummary} from '../runtime/wan/gpu-native.mjs';
+import {layerTime,measuredLayers,peerWorkers,siteChoice,workerLabel,workerSummary} from '../runtime/wan/gpu-native.mjs';
+import {requireTimings} from '../runtime/wan/gpu-cards.mjs';
 import {reader} from '../runtime/wan/transport.mjs';
 import {residentSettings,checkReuse,reviewResident,chooseAfterUnload} from './gpu-benchmark.mjs';
 import {stageCap,stageContext} from './native-long.mjs';
@@ -683,7 +684,7 @@ async function dial(target,pin,keys,cacheOnly=false,localAddress=undefined) {
   } catch(e) {socket.destroy();throw e;}
 }
 
-export async function joinServer(opts,{receiveFiles=receiveLayers,receiveLayer=receiveLayerFiles,run=runSite,probe=placementDevices,prepare=prepareCache,prepareLayers=prepareLayerCache,resolveLocal=localWorkers,log=console.log}={}) {
+export async function joinServer(opts,{receiveFiles=receiveLayers,receiveLayer=receiveLayerFiles,run=runSite,probe=placementDevices,prepare=prepareCache,prepareLayers=prepareLayerCache,resolveLocal=localWorkers,time=layerTime,log=console.log}={}) {
   const model=gpuModel(opts.profile),{id:profile}=model;
   const modelDir=opts['model-dir']===undefined?undefined:resolve(opts['model-dir']);
   const state=resolve(opts.state??defaultState);
@@ -739,7 +740,18 @@ export async function joinServer(opts,{receiveFiles=receiveLayers,receiveLayer=r
   // Resolve before connecting. A worker that only syncs needs no GPU.
   const local={site:'linux',profile,linuxDevices:request.linuxDevices,...choice};
   siteChoice(local);
-  const workers=opts['allow-inference']?(await resolveLocal(local)).map(workerSummary):undefined;
+  const resolved=opts['allow-inference']?await resolveLocal(local):undefined,workers=resolved?.map(workerSummary);
+  let layerMs=opts['layer-ms'];
+  if(resolved&&layerMs===undefined) {
+    const kept=join(state,'layer-ms.local.json');
+    if(resolved.some(w=>w.measure)) log('Checking the layer time of the local GPUs. The first time takes a few minutes.');
+    const measured=await measuredLayers(resolved,existsSync(kept)?await json(kept):{},time);
+    if(measured) {
+      await save(kept,measured.times);
+      layerMs=measured.value;
+      log('Measured ms per routed layer for 8:16 rows '+layerMs);
+    }
+  }
   const budget=await operatorBudget(state,opts['vram-limit'],{site:'linux',linuxDevices:request.linuxDevices});
   const links={bindings,peers:await operatorPeers(state,opts)};
   // With both addresses named, the system's own route decides which one is used.
@@ -856,12 +868,13 @@ export async function joinServer(opts,{receiveFiles=receiveLayers,receiveLayer=r
     pipelineDepth(pipeline);
     const layerOptions=layers?{localCards:1+windowsWorkers.length}:undefined;
     const plan=gpuPlan(task.tokens,linuxCount,profile,undefined,capacity,rows,draftMode,false,[],undefined,layerOptions);
-    const costs=layerCosts(opts['layer-ms'],request.linuxDevices,rows);
-    if(opts['layer-ms']!==undefined&&!Object.keys(costs).length) log('No '+rows+'-row --layer-ms. Placing layers without timings.');
+    const costs=layerCosts(layerMs,request.linuxDevices,rows);
+    if(layerMs!==undefined&&!Object.keys(costs).length) log('No '+rows+'-row --layer-ms. Placing layers without timings.');
     if(warmPrefix!==0&&(!Number.isSafeInteger(warmPrefix)||warmPrefix<=2048||
        warmPrefix!==Math.min(task.tokens,plan.context-gpuWarmReserve(plan.maxDraft)))) throw Error('Invalid coordinator warm-up prefix');
     async function reportDevices() {
       const devices=(await probe({...cfg,...choice})).map(d=>({...d,layerMs:costs[d.id]}));
+      requireTimings(devices,rows);
       await put(socket,{devices});
     }
     async function rebalance() {
