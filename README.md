@@ -2,9 +2,11 @@
 
 Moenet is a Phase 0 research runtime for splitting mixture-of-experts inference across trusted operators. The project is [MIT licensed](LICENSE). Model files and drivers are provided separately. See [third-party notices](THIRD_PARTY_NOTICES.md).
 
-**Prebuilt GPU trial** · [Windows and Linux downloads](https://github.com/dsamford/moenet/releases/tag/v0.1.0-alpha.11) · [Registration and layer transfer](docs/gpu-quickstart.md) · [Full-window plan](docs/gpu-sites.md#target-and-acceptance)
+**Prebuilt GPU trial** · [Windows and Linux downloads](https://github.com/dsamford/moenet/releases/tag/v0.1.0-alpha.12) · [Registration and layer transfer](docs/gpu-quickstart.md) · [Full-window plan](docs/gpu-sites.md#target-and-acceptance)
 
-GPU trials use the free VRAM on each card and pipeline five prompt batches by default. Alpha.11 supports [reduced replies and verified history drafting](docs/gpu-return-comparison.md). The default route uses 16 rows per prompt batch when supported and [adaptive speculative decoding](docs/gpu-quickstart.md#adaptive-speculative-decoding) with up to seven proposals per verification round. See [per-device limits and overrides](docs/gpu-quickstart.md#gpu-memory-and-prompt-settings), [native HIP and CUDA workers](docs/gpu-quickstart.md#native-gpu-workers), the [offline planner](docs/gpu-placement.md), [expert storage](docs/expert-layers.md), and the [mixed-GPU placement design](docs/mixed-gpu-placement.md).
+Alpha.12 adds native CUDA workers on Windows and HIP workers on Linux. Vulkan stays the default. With a public MXFP4 cache, [run native int8 on the RTX 5090 and both R9700s](docs/gpu-quickstart.md#start-a-native-session) and [compare fixed three against adaptive drafting](docs/gpu-quickstart.md#compare-fixed-three-with-adaptive) in one warm session. The NVIDIA worker also supports optional NVFP4 expert inputs on compatible RTX 50 GPUs.
+
+GPU trials use the free VRAM on each card and pipeline five prompt batches by default. See [reduced replies and verified history drafting](docs/gpu-return-comparison.md). The default route uses 16 rows per prompt batch when supported and [adaptive speculative decoding](docs/gpu-quickstart.md#adaptive-speculative-decoding) with up to seven proposals per verification round. See [per-device limits and overrides](docs/gpu-quickstart.md#gpu-memory-and-prompt-settings), [native HIP and CUDA workers](docs/gpu-quickstart.md#native-gpu-workers), the [offline planner](docs/gpu-placement.md), [expert storage](docs/expert-layers.md), and the [mixed-GPU placement design](docs/mixed-gpu-placement.md).
 
 The examples below use the default IQ2 profile. For a **cache-aware MXFP4** deployment, follow the [two-Radeon instructions](docs/gpu-quickstart.md#native-mxfp4-experts) and use `--profile mxfp4` on both sites.
 
@@ -36,7 +38,7 @@ npm run gpu:plan -- 1048560 2
 npm run native:stage:check
 ~~~
 
-Strict mode rejects CPU scheduling of model arithmetic. Hosts handle transport, orchestration and token decisions. Both operators see plaintext residuals. Use only trusted sites and public test prompts.
+Strict mode requires GPU segment workers. Hosts handle transport, orchestration and token decisions. The native tail worker also performs the final residual readout and normalization on the host. Both operators see plaintext residuals. Use only trusted sites and public test prompts.
 
 **Two-site GPU result** · A Windows RTX 5090 and one Linux R9700 split all 28 routed layers and completed a 16,384-token prompt. All 256 checkpoint choices and 16 generated tokens matched the CPU reference. The FP32 logit hashes differed, so `localParity` remained `false`. Million-token GPU inference remains unverified.
 
@@ -144,6 +146,7 @@ Keep the first Nano benchmark internal. Review the [weight license](https://hugg
 
 | Deliverable | Use it to decide |
 |---|---|
+| [Windows builds and GPU checks](docs/windows-build.md) | Choose the Vulkan or native CUDA toolchain and verify RTX 5090 kernel results |
 | [Base experiment · Nano on AMD and NVIDIA](docs/00-nano.md) | Pin the released checkpoint, plan the mixed GPU run and qualify both execution orders |
 | [1 · Evidence and claim audit](docs/01-evidence.md) | Which results transfer to this system, how to compare compression methods, which claims to withdraw |
 | [2 · Feasibility and economics](docs/02-feasibility.md) | Latency, bytes, client fit, useful capacity, failure amplification and local crossover |
