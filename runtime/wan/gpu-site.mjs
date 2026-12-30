@@ -264,7 +264,10 @@ export async function startGpuListener(manifest,site,dir,open=launch,channel) {
         throw Error('The coordinator stopped before the run');
       }
       verifyGpuHello(hello,manifest,owners,box);
-      const listen=()=>{if(channel?.beat) life=heartbeat(socket,beat,channel.beating);};
+      const listen=()=>{
+        channel?.started?.();
+        if(channel?.beat) life=heartbeat(socket,beat,channel.beating);
+      };
       listen();
       const timing=gpuTimingEnabled();
       const detailed=timing&&process.env.MOENET_GPU_REMOTE_TIMING==='1';
