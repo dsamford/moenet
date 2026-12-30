@@ -10,7 +10,7 @@ import {gpuBin} from '../runtime/wan/gpu-bin.mjs';
 import {checkLayout} from '../runtime/wan/gpu-transfer.mjs';
 export {checkLayout};
 import {pathToFileURL} from 'node:url';
-import {gpuPlan,gpuRows,gpuDraftMode,localNatives,localVramLimits,siteConfig} from './gpu-plan.mjs';
+import {gpuPlan,gpuRows,gpuDraftSelection,localNatives,localVramLimits,siteConfig} from './gpu-plan.mjs';
 import {decoderChoice,checkReplay} from '../runtime/wan/gpu-experiment.mjs';
 import {summarizeWanCosts} from '../runtime/wan/wan-marginal.mjs';
 import {gpuRates} from './gpu-benchmark.mjs';
@@ -89,7 +89,7 @@ export function checkInventory(inventory,config,plan) {
 export function describeSite(config,tokens,outputCap=stageCap,limits={}) {
   const {owners,context}=siteConfig(config,tokens,outputCap,limits);
   validateGroups(owners,config.profile);
-  const plan=gpuPlan(tokens,config.linuxDevices.length,config.profile,config.layerCounts,outputCap,limits.rows,limits.draftMode,limits.returnHead,localNatives(config));
+  const plan=gpuPlan(tokens,config.linuxDevices.length,config.profile,config.layerCounts,outputCap,limits.rows,limits.draftMode,limits.returnHead,localNatives(config),limits.policy);
   const choice=siteChoice(config);
   const roles=owners.map(({index,device,segments,blocks})=>{
     const site=index===0?'windows':'linux';
@@ -105,7 +105,8 @@ export function describeSite(config,tokens,outputCap=stageCap,limits={}) {
   });
   return {site:config.site,profile:plan.profile,promptTokens:tokens,context,
     prefillRows:plan.prefillRows,prefillBatches:plan.prefillBatches,pipeline:gpuPipeline(limits.depth),
-    draftMode:plan.draftMode,maxDraft:plan.maxDraft,roles,network:config.network};
+    draftMode:plan.draftPolicy?.startsWith('fixed-')?'fixed':plan.draftMode,maxDraft:plan.proposalLimit,
+    draftPolicy:plan.draftPolicy??(plan.draftMode==='adaptive'?'wan-v1':'fixed'),rollbackWindow:plan.maxDraft,roles,network:config.network};
 }
 
 async function checkFile(path,bytes,hash) {
@@ -148,7 +149,7 @@ export async function placementDevices(config) {
 }
 
 export async function preflight(config,tokens,checkingOnly,cache,outputCap=stageCap,limits={}) {
-  const site=siteConfig(config,tokens,outputCap,limits),plan=gpuPlan(tokens,config.linuxDevices.length,config.profile,config.layerCounts,outputCap,limits.rows,limits.draftMode,limits.returnHead,localNatives(config));
+  const site=siteConfig(config,tokens,outputCap,limits),plan=gpuPlan(tokens,config.linuxDevices.length,config.profile,config.layerCounts,outputCap,limits.rows,limits.draftMode,limits.returnHead,localNatives(config),limits.policy);
   validateGroups(site.owners,config.profile);
   const windows=config.site==='windows';
   if(process.platform!==(windows?'win32':'linux')||process.arch!=='x64')
@@ -188,7 +189,7 @@ export function referenceFor(report,fixture,profile) {
 // The decoder independently validates every speculative prefix and rollback.
 // Require every scheduled position, including the full final prefill tile,
 // before recording a completed run. Do not infer parity from a successful run.
-export function evidence(row,fixture,plan,owners,reference,policy) {
+export function evidence(row,fixture,plan,owners,reference,policy=plan.draftPolicy) {
   validatePrefixes(row,plan.promptTokens);
   const {tokens,logitHashes,text,stop,promptTokens,k,network,steps,prefixes}=row;
   assert.equal(promptTokens,fixture.promptTokens);
@@ -337,10 +338,10 @@ async function siteRun(values,channel,recorder,use) {
   if((values['warm-up']||(values['no-warm-up']&&outputCap<=stageCap))&&(!execute||!windows))
     throw Error('Only Windows execution accepts --warm-up');
   const rows=channel?.rows??gpuRows(values.rows,stageContext(tokens,capacity));
-  const draftMode=gpuDraftMode(channel?.draftMode??values.draftMode??values.draft);
+  const {draftMode,policy}=gpuDraftSelection(channel?.draftMode??values.draftMode??values.draft,{policy:values.policy});
   const returnHead=channel?.returnMode==='head';
   if(returnHead&&(!channel.cache||pipeline<=1)) throw Error('Head return requires verified cache and pipelining');
-  const limits={rows,depth:pipeline,draftMode,returnHead};
+  const limits={rows,depth:pipeline,draftMode,policy,returnHead};
   const warmup=warmupEnabled(values);
   recorder?.set({profile:config.profile??'iq2',promptTokens:tokens,capacity,rows,pipeline,draftMode,returnMode:returnHead?'head':'full',
     warmup:windows?warmup:undefined,warmPrefix:channel.warmPrefix,resident:Boolean(channel.resident)});
@@ -422,11 +423,11 @@ async function siteRun(values,channel,recorder,use) {
     const ready=performance.now();
     if(decoder.warmupBatches!==undefined&&decoder.warmupBatches!==hub.startupCalls)
       throw Error('Incomplete native GPU warm-up');
-    let number=0,review=channel?.review,task={out,fixture,ref,policy:values.policy,replay:values.replay,requestedAt:channel?.requestedAt??started};
+    let number=0,review=channel?.review,task={out,fixture,ref,policy,replay:values.replay,requestedAt:channel?.requestedAt??started};
     while(task) {
       const reused=number>0;
       const stage=task.fixture;
-      const effective=gpuPlan(tokens,config.linuxDevices.length,config.profile,config.layerCounts,stage.cap,rows,draftMode,returnHead,localNatives(config));
+      const effective=gpuPlan(tokens,config.linuxDevices.length,config.profile,config.layerCounts,stage.cap,rows,draftMode,returnHead,localNatives(config),task.policy);
       if(effective.context!==plan.context||stage.cap>capacity) throw Error('Incompatible resident context');
       inputs.check=stage.inputs.check;
       const k=decoderChoice(draftMode,task.policy);
@@ -448,7 +449,7 @@ async function siteRun(values,channel,recorder,use) {
         quality:!tape&&stage.cap>stageCap?scoreHandover(stage,row):null};
       await writeFile(task.out,JSON.stringify(report)+'\n',{flag:'wx'});
       console.log({timings,workers:report.workers,residency:report.residency,rates:report.rates,placement:report.placement?.layerCounts,
-        prefillRows:report.prefillRows,pipeline:report.pipeline,draftMode,decodeSweeps:report.decodeSweeps,
+        prefillRows:report.prefillRows,pipeline:report.pipeline,draftMode:report.draftMode,decodeSweeps:report.decodeSweeps,
         draftHistogram:report.draftHistogram,warmup:report.warmup,promptTokens:tokens,generated:report.tokens?.length??0,policy:task.policy,
         stop:row.stop,checkpoints:report.prefixes.length,localParity:report.localParity,
         comparison:report.comparison,recovery:report.quality?.recovery,coverage:report.quality?.coverage?.mentioned});

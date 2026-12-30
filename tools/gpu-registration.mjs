@@ -10,11 +10,10 @@ import {once} from 'node:events';
 import {homedir,hostname,tmpdir} from 'node:os';
 import {join,relative,resolve} from 'node:path';
 import {createAuthority,createWorkerRequest,verifyWorkerRequest,approveWorker,installWorker} from './gpu-setup.mjs';
-import {siteConfig,gpuPlan,gpuRows,gpuDraftMode,localVramLimits,chooseGpuLayout} from './gpu-plan.mjs';
+import {siteConfig,gpuPlan,gpuRows,gpuDraftMode,gpuDraftSelection,localVramLimits,chooseGpuLayout} from './gpu-plan.mjs';
 import {runSite,placementDevices,localWorkers} from './gpu-sites.mjs';
 import {peerWorkers,siteChoice,workerLabel,workerSummary} from '../runtime/wan/gpu-native.mjs';
 import {reader} from '../runtime/wan/transport.mjs';
-import {decoderChoice} from '../runtime/wan/gpu-experiment.mjs';
 import {residentSettings,checkReuse,reviewResident,chooseAfterUnload} from './gpu-benchmark.mjs';
 import {stageCap,stageContext} from './native-long.mjs';
 import {gpuPipeline,legacyPipeline,maxPipeline,pipelineDepth} from '../runtime/wan/lanes.mjs';
@@ -211,7 +210,7 @@ export async function startServer(opts,{sendFiles=sendLayers,run=runSite,probe=p
         idleUntil:live.get(id)?.idleUntil,transfer:live.get(id)?.transfer,layerCounts:live.get(id)?.layerCounts,progress:live.get(id)?.progress,last:last.get(id)}))};
   }
 
-  async function command({command,id,tokens,out,reference,pipeline,rows:askedRows,draftMode:askedDraft,policy,replay,warmup,returnMode:requestedReturn,extendedHandover=false,outputTokens=stageCap}) {
+  async function command({command,id,tokens,out,reference,pipeline,rows:askedRows,draftMode:askedDraft,policy:askedPolicy,replay,warmup,returnMode:requestedReturn,extendedHandover=false,outputTokens=stageCap}) {
     if(command==='list') return status();
     if(command==='stop') return 'Stopping registration server';
     if(!/^[a-f0-9]{16}$/.test(id)) throw Error('Use the complete 16-character worker code');
@@ -261,8 +260,8 @@ export async function startServer(opts,{sendFiles=sendLayers,run=runSite,probe=p
     if(!current.extended&&outputTokens!==stageCap) throw Error('Upgrade both sites to alpha.6 for long output');
     // Both sites state their limits. The smaller one applies.
     const rows=gpuRows(askedRows??current.session?.rows,stageContext(tokens,outputTokens),current.limits.rows);
-    const draftMode=gpuDraftMode(askedDraft===undefined?current.session?.draftMode:askedDraft,current.limits.drafts===maxGpuDraft);
-    decoderChoice(draftMode,policy);
+    const {draftMode,policy}=gpuDraftSelection(askedDraft,{policy:askedPolicy,
+      resident:current.session?.draftMode,supported:current.limits.drafts===maxGpuDraft});
     if(policy==='prefix-replay'?(typeof replay!=='string'||!existsSync(replay)||reference||outputTokens>4096):replay!==undefined)
       throw Error('Invalid replay input');
     const plan=gpuPlan(tokens,m.request.linuxDevices.length,profile,current.layerCounts,outputTokens,rows,draftMode);
@@ -277,6 +276,7 @@ export async function startServer(opts,{sendFiles=sendLayers,run=runSite,probe=p
     if(!out||existsSync(out)) throw Error('Specify a new report path with --out');
     running=id;
     current.session??=residentSettings(plan,depth,prime,current.resident);
+    current.session.draftPolicy=policy??(draftMode==='adaptive'?'wan-v1':'fixed');
     // A return-mode change forces a complete route reload at the next
     // request boundary, before any native frames use the new width.
     if(current.tail) current.session.returnMode=returnMode;
