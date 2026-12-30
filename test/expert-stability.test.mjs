@@ -35,9 +35,81 @@ test('independent distributions normalize to zero divergence even at different v
   const r=compareDemand(a,b),[x]=r.blocks;
   assert.deepEqual([r.complete,r.unmatchedA,r.unmatchedB,r.experts,r.topK],[true,0,0,512,10]);
   assert.deepEqual([x.rowsA,x.rowsB,x.selectionsA,x.selectionsB],[128,4096,1280,40960]);
-  assert.deepEqual([x.jsBits,x.overlap,x.retained,x.oracle,x.retention,x.smallSample],[0,1,1,1,1,false]);
+  assert.deepEqual([x.jsBits,x.chanceJsBits,x.excessJsBits,x.overlap,x.retained,x.oracle,x.retention],[0,0,0,1,1,1,1]);
   assert.doesNotMatch(JSON.stringify(r),/private|device|backend|activationCounts|hostname|prompt|arch|mistral|routedMs/);
   assert.match(r.cautions.join(' '),/Cumulative/);
+});
+
+test('chance JS preserves complete rows, including rare IDs and unequal window lengths',()=>{
+  const a=profile([{count:2}]),b=profile([{first:10,count:2}]);
+  const r=compareDemand(a,b);
+  assert.equal(r.chanceMethod,'pooled-row-permutation');
+  // Two of six equally likely allocations separate the two row types.
+  // The others put one of each in both windows, giving identical frequencies.
+  const [x]=r.blocks;
+  assert.equal(x.jsBits,1);
+  assert.ok(Math.abs(x.chanceJsBits-1/3)<1e-12);
+  assert.equal(x.excessJsBits,x.jsBits-x.chanceJsBits);
+  // With one row on each side, swapping the labels cannot change JS.
+  const [single]=compareDemand(profile(),profile([{first:5}])).blocks;
+  assert.ok(Math.abs(single.chanceJsBits-.5)<1e-12);
+  const equalMix=profile([{rows:1,count:2},{rows:2,first:10}]);
+  const [same]=compareDemand(equalMix,structuredClone(equalMix)).blocks;
+  assert.equal(same.jsBits,0);
+  assert.ok(same.excessJsBits<0); // never clip negative residuals
+  const [ab]=compareDemand(equalMix,a).blocks,[ba]=compareDemand(a,equalMix).blocks;
+  assert.ok(Math.abs(ab.chanceJsBits-ba.chanceJsBits)<1e-12);
+  assert.deepEqual(compareDemand(equalMix,a).blocks[0],ab);
+});
+
+test('warn below twenty selections per expert in either run using the actual model geometry',()=>{
+  const full=profile([{count:1024}]),short=profile([{count:1023}]);
+  assert.equal(compareDemand(full,full).blocks[0].smallSample,false);
+  for(const r of [compareDemand(short,full),compareDemand(full,short)]){
+    assert.equal(r.blocks[0].smallSample,true);
+    assert.match(r.cautions.join(' '),/20 selections per expert/);
+    assert.match(r.cautions.join(' '),/hindsight/);
+  }
+  const small=n=>profile([{count:n}],'synthetic-nano',4);
+  assert.equal(compareDemand(small(480),small(479)).blocks[0].smallSample,true);
+  assert.equal(compareDemand(small(480),small(480)).blocks[0].smallSample,false);
+});
+
+test('large cumulative row counts avoid factorial overflow',()=>{
+  const [x]=compareDemand(profile([{count:1_000_000}]),profile([{count:1_000_000,first:10}])).blocks;
+  assert.ok(x.chanceJsBits>0&&x.chanceJsBits<1e-5);
+});
+
+test('optional run and model identities reject reused windows and incompatible weights without printing IDs',()=>{
+  const a=profile(),b=profile([{count:10}]);
+  a.run='a'.repeat(32);
+  b.run=a.run.toUpperCase();
+  assert.throws(()=>compareDemand(a,b),/different run/);
+  b.run='b'.repeat(32);
+  a.modelDigest='e'.repeat(64);b.modelDigest='f'.repeat(64);
+  assert.throws(()=>compareDemand(a,b),/digests/);
+  b.modelDigest=a.modelDigest.toUpperCase();
+  const result=JSON.stringify(compareDemand(a,b));
+  assert.doesNotMatch(result,/[ab]{32}|e{64}|identity is unavailable|digest is unavailable/i);
+  const legacy=compareDemand(a,{...b,run:undefined,modelDigest:null});
+  assert.match(legacy.cautions.join(' '),/identity is unavailable/);
+  assert.match(legacy.cautions.join(' '),/digest is unavailable/);
+  for(const invalid of [{run:0},{run:'short'},{run:'x'.repeat(32)},{modelDigest:{}},{modelDigest:''}])
+    assert.throws(()=>compareDemand(a,{...b,...invalid}),/Invalid run or model identity/);
+  assert.throws(()=>compareDemand(a,{...b,run:undefined,runId:a.run}),/different run/);
+  assert.throws(()=>compareDemand(a,{...b,modelDigest:undefined,modelSha256:'f'.repeat(64)}),/digests/);
+});
+
+test('no stability claim is made from partial counts in either window',()=>{
+  const a=profile(),b=profile([{first:5}]);
+  for(const edit of [{complete:false,droppedBatches:0},{droppedBatches:1}]) {
+    assert.throws(()=>compareDemand({...a,...edit},b),/Incomplete profile/);
+    assert.throws(()=>compareDemand(a,{...b,...edit}),/Incomplete profile/);
+  }
+  const noPairs={...b,complete:true,droppedBatches:0,coactivations:[]};
+  delete noPairs.batches[0].decodeMs;
+  delete noPairs.blocks[0].routedMs;
+  assert.deepEqual(compareDemand(a,noPairs).blocks,compareDemand(a,b).blocks);
 });
 
 test('Jensen-Shannon divergence in bits uses all IDs and no padding in underfilled rankings',()=>{

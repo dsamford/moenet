@@ -1,6 +1,6 @@
 # Native expert profiling and concurrent execution
 
-Nano and Flash can instrument native CUDA and HIP routed segments. Each process can enable timing and demand counters, concurrent execution, or both. All switches default off. No changes to model files, network frames, top-k selection, placement, MTP decisions or peer credentials are required. A peer cannot enable the switches remotely. The decoder and MTP head keep their usual implementations.
+Nano and Flash can instrument native CUDA and HIP routed segments. Each process can enable timing and demand counters, concurrent execution, or both. All switches default off. Local profiling and overlap preserve the existing activation format, model files, top-k selection, placement, MTP decisions and peer credentials. A peer cannot enable the switches remotely. Profiled peers can negotiate a prompt length hint and [coordinator totals](expert-coordinator.md) on the report channel. The decoder and MTP head keep their usual implementations.
 
 ## Try an isolated build
 

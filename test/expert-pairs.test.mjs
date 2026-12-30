@@ -114,3 +114,13 @@ test('tiny warm-up samples give finite metrics and mismatched inputs fail closed
   bad.blocks[0].activationCounts[0]=0;
   assert.throws(()=>inspectPairs(bad,block),/Invalid/);
 });
+
+test('disabled pair capture is unavailable, incomplete capture cannot be ranked',()=>{
+  const p=fixture([['verify',[[0,1,2,3]]]]);
+  const block=summarizeProfile(p,64).blocks[0];
+  delete p.coactivations;
+  const unavailable=summarizeProfile(p,64).blocks[0];
+  assert.equal(inspectPairs(p,unavailable),null);
+  assert.throws(()=>inspectPairs(p,block),/Invalid/);
+  assert.throws(()=>inspectPairs({...p,droppedBatches:2},unavailable),/Incomplete profile/);
+});

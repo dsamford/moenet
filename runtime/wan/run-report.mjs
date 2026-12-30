@@ -7,6 +7,7 @@ import {limit,send} from './peer.mjs';
 import {maxContext} from './network.mjs';
 import {maxGpuDraft} from './context.mjs';
 import {linkClasses,linkDeciders,linkReasons} from './link-class.mjs';
+import {cleanExpertSite} from '../../tools/expert-report.mjs';
 
 export const partKind='moenet-run-part-v1',reportKind='moenet-run-report-v1';
 export const maxSites=16,maxBatches=12288,maxRounds=8192;
@@ -245,7 +246,17 @@ export function checkPart(value) {
 const tag=Buffer.from('MNT1').readUInt32LE();
 // `beat` is a sign of life and `ask` with value 1 ends a failed run. Only sites
 // that can be part of a longer chain get either.
-export const frames={ping:1,pong:2,ask:3,part:4,reports:5,beat:6,leave:7};
+export const frames={ping:1,pong:2,ask:3,part:4,reports:5,beat:6,leave:7,expertAsk:8,expertPrompt:9};
+// A successful, negotiated report request can carry the final evaluated
+// position. Older workers and all interrupted requests use the original ask.
+export function askReport(part,supported,cut=false) {
+  const {promptTokens,outputTokens}=part?.result??{};
+  const finalPosition=promptTokens+outputTokens-1;
+  if(supported===true&&!cut&&part?.status==='ok'&&Number.isSafeInteger(promptTokens)&&promptTokens>0&&
+     Number.isSafeInteger(outputTokens)&&outputTokens>0&&finalPosition<=maxContext)
+    return reportFrame(frames.expertAsk,undefined,finalPosition);
+  return reportFrame(frames.ask,undefined,Number(cut));
+}
 export function reportFrame(kind,body=Buffer.alloc(0),value=0) {
   const b=Buffer.alloc(16);
   b.writeUInt32LE(tag);
@@ -259,24 +270,32 @@ export const isBeat=raw=>isReportFrame(raw)&&raw.readUInt32LE(4)===frames.beat;
 export function readReportHeader(raw) {
   if(!isReportFrame(raw)) throw Error('Expected a run report frame');
   const [kind,value,length]=[4,8,12].map(at=>raw.readUInt32LE(at));
+  if(kind===frames.expertAsk&&length===0&&value>0&&value<=maxContext)
+    return {kind:frames.ask,value:0,length:0,finalPosition:value};
+  if(kind===frames.expertPrompt&&length===0&&value>0&&value<=maxContext)
+    return {kind,value,length};
   const most={[frames.ping]:maxEcho,[frames.pong]:maxEcho,[frames.ask]:0,[frames.beat]:0,[frames.part]:maxPart,[frames.reports]:maxAll}[kind];
   if(most===undefined||length>most||value>(kind===frames.ping?maxEcho:Number(kind===frames.ask))) throw Error('Invalid run report frame');
   return {kind,value,length};
 }
 
 // The summary always fits. Give up the per-batch data before the report.
-function pack(value,shorter,most) {
+function pack(value,shorter,most,withoutExtra) {
   const encode=v=>{
     const text=JSON.stringify(v);
     if(Buffer.byteLength(text)>most*4) return null;
     const body=gzipSync(text);
     return body.length<=most?body:null;
   };
-  return encode(value)??encode(shorter())??fail('size');
+  return encode(value)??(withoutExtra?encode(withoutExtra):null)??encode(shorter())??fail('size');
 }
 const short=part=>({...part,batches:null,rounds:null});
 export function packPart(part) {
   const clean=checkPart(part);
+  const extra=clean.role==='worker'&&cleanExpertSite(part.expertTotals,clean);
+  // One hop only. Preserve the full ordinary timing table in preference
+  // to optional counters if they would push a part over its size limit.
+  if(extra) return pack({...clean,expertTotals:extra},()=>short(clean),maxPart,clean);
   return pack(clean,()=>short(clean),maxPart);
 }
 export function packParts(parts,missing=[]) {
@@ -296,8 +315,10 @@ export async function readBody(read,length) {
 
 // A peer's part that breaks a rule is dropped. The stream itself stays in step.
 export function readPart(body,site) {
-  const part=checkPart(unpack(body,maxPart));
+  const value=unpack(body,maxPart),part=checkPart(value);
   if(part.site!==site||part.role!=='worker') throw Error('Unexpected run report part');
+  const extra=cleanExpertSite(value.expertTotals,part);
+  if(extra) part.expertTotals=extra; // checkParts strips this before rebroadcast
   return part;
 }
 export function checkParts(parts,missing,{local=false}={}) {

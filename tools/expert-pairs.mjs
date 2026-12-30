@@ -11,13 +11,21 @@
 // coverage partitions only the EXPORTED events by the current GPU assignment.
 // truncated describes the native pair export, independent of the requested
 // display limit. An omitted pair cannot be treated as a zero co-selection.
+import {requireCompleteProfile} from './expert-profile.mjs';
+
 const valid=n=>Number.isSafeInteger(n)&&n>=0;
 function check(ok) {if(!ok) throw Error('Invalid or mismatched expert pair summary');}
 
 export function inspectPairs(p,block,top=10) {
   check(valid(top)&&top>=1&&top<=64&&p?.kind==='moenet-expert-stats-v1'&&valid(p.device));
+  requireCompleteProfile(p);
   const {block:id,phase,observedRows:rows,coactivation:co}=block??{};
-  check(valid(id)&&valid(rows)&&rows>0&&Array.isArray(co?.top)&&co.top.length===co.exportedPairs&&
+  check(valid(id)&&valid(rows)&&rows>0);
+  if(co===null) {
+    check(p.coactivations==null||Array.isArray(p.coactivations)&&!p.coactivations.length);
+    return null;
+  }
+  check(Array.isArray(p.coactivations)&&Array.isArray(co?.top)&&co.top.length===co.exportedPairs&&
     co.exportedPairs>0&&co.exportedPairs<=64&&valid(co.pairs)&&valid(co.distinctPairs)&&
     co.exportedPairs===Math.min(co.distinctPairs,64));
   const matches=b=>b.block===id&&b.phase===phase;

@@ -40,6 +40,7 @@ export async function runChain({members,first,settings,options,relayed,coordinat
   const direct=options.hops?.includes('direct'),{hops}=options,way=i=>direct&&hops[i]==='direct';
   const onward=(request,i)=>direct?{onward:way(i)?request.hopFormats[i]:request.linkFormat[i]}:{};
   await all((c,i)=>put(c.socket,{tokens:task.tokens,capacity,warmPrefix,draftMode,rows,pipeline,
+    ...(c.expertFrames&&{expertWarmup:!!warmup}),
     chain:{box:i+1,boxes,...(direct&&{hops}),...(way(i-1)&&{before:ids[i-1]}),...(way(i)&&{after:ids[i+1]}),...(relayed?.[i]&&{relayed:relayed[i]})}}));
 
   const plan=async()=>{
@@ -82,7 +83,7 @@ export async function runChain({members,first,settings,options,relayed,coordinat
   for(;;) {
     const channel={...base,cache,placement,layerFiles:true,chain:{boxes,...(direct&&{hops})},returnMode:activeReturn,layerCounts:placement.layerCounts,
       socket:{destroy() {for(const {current} of members) current.socket.destroy();}},
-      peers:members.map(({current},i)=>({socket:current.socket,linkFormat:task.linkFormat[i],read:current.read,link:current.link,report:current.shareReports,beat:true,beating})),
+      peers:members.map(({current},i)=>({socket:current.socket,linkFormat:task.linkFormat[i],read:current.read,link:current.link,report:current.shareReports,expertFrames:current.expertFrames,beat:true,beating})),
       peerWorkers:members.flatMap(({current})=>current.workers),
       transfer:completed?null:members.map(({id,current})=>({machine:id,...current.transfer})),requestedAt,placementMs:performance.now()-requestedAt,
       capacity,warmPrefix,rows,pipeline,draftMode,resident,completed,review,nextRequest:resident?nextRequest:undefined};

@@ -9,6 +9,7 @@ import {parseArgs} from 'node:util';
 import {maxGpuDraft} from '../runtime/wan/context.mjs';
 import {reportedFormats,wireSize} from '../runtime/wan/link-format.mjs';
 import {linkName,reasonText} from '../runtime/wan/link-class.mjs';
+import {finishExperts,saveExperts,shareExpertCounts} from './expert-report.mjs';
 import {RunRecorder,aheadStates,checkParts,checkPart,maxReportBytes,maxSites,p99,readParts,reportKind,reportWorkerSlots,round,spread} from '../runtime/wan/run-report.mjs';
 
 const sum=values=>values.reduce((s,x)=>s+x,0);
@@ -337,6 +338,9 @@ export function promptLayerSample(report) {
 // ends, and the combined report over it when the other parts arrive.
 export class RunReporter extends RunRecorder {
   #pids=new Set();
+  #sources=new Map();
+  #localExperts;
+  #received=[];
   #file;
   #part;
   constructor({dir,log=console.error,sites=2,peer=false,print=false,...options}) {
@@ -351,7 +355,13 @@ export class RunReporter extends RunRecorder {
     if(this.open) sampler.begin();
   }
   process(pid) {if(Number.isSafeInteger(pid)) this.#pids.add(pid);}
+  expertSource(index,source) {
+    if(this.open&&this.gpus.has(index)) this.#sources.set(index,source);
+  }
   begin(phase) {
+    this.#sources.clear();
+    this.#localExperts=undefined;
+    this.#received=[];
     this.promptSample=undefined;
     if(this.role==='coordinator') this.id=randomBytes(8).toString('hex');
     super.begin(phase);
@@ -381,6 +391,13 @@ export class RunReporter extends RunRecorder {
       this.#part=this.finish(status,{at});
     }
     for(const d of this.#part.dropped) this.log('Run report without '+leftOut(d));
+    if(this.#sources.size) {
+      try {
+        this.#localExperts=await finishExperts(this.#sources,this.#part,details.finalPosition,shareExpertCounts());
+        if(this.role==='worker'&&this.#localExperts) this.#part.expertTotals=this.#localExperts;
+      } catch {this.log('Expert totals unavailable for this request.');}
+      this.#sources.clear();
+    }
     this.#file=undefined;
     await this.lacking(this.peer?'pending':'not-offered');
     return this.#part;
@@ -393,7 +410,7 @@ export class RunReporter extends RunRecorder {
     this.waiting=reason==='pending';
     await this.#write(combineParts([this.part()],missing));
   }
-  async combine(body) {
+  async combine(body,received=[]) {
     // Contents only: the frame itself was complete.
     let read;
     try {
@@ -405,7 +422,10 @@ export class RunReporter extends RunRecorder {
     } catch {return this.lacking('invalid');}
     this.waiting=false;
     const report=combineParts(read.parts,read.missing);
-    if(this.role==='coordinator') this.promptSample=promptLayerSample(report);
+    if(this.role==='coordinator') {
+      this.promptSample=promptLayerSample(report);
+      this.#received=received;
+    }
     await this.#write(report);
   }
   // A full disk or a removed folder must not end a run.
@@ -427,6 +447,11 @@ export class RunReporter extends RunRecorder {
       } finally {await publishFile(()=>fs.unlink(temp)).catch(()=>{});}
       if(this.#file&&this.#file!==path) await publishFile(()=>fs.unlink(this.#file)).catch(()=>{});
       this.#file=path;
+      if(this.role==='coordinator'&&!report.missing.some(m=>m.reason==='pending')&&
+          (this.#localExperts||this.#received.some(p=>p.expertTotals))) {
+        try {await saveExperts(path,report,this.#localExperts,this.#received);}
+        catch {this.log('Coordinator expert totals could not be saved.');}
+      }
       if(!report.missing.some(m=>m.reason==='pending'))
         this.log((this.print?render(report)+'\n':'')+'Run report '+(report.complete?'complete':'without '+report.missing.map(m=>'site '+m.site+' ('+m.reason+')').join(', '))+'. '+path);
     } catch(e) {

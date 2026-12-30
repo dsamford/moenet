@@ -2,6 +2,8 @@
 
 Each profiling-enabled native process writes a private JSON snapshot with `kind` equal to `moenet-expert-stats-v1`. Treat these files as sensitive. Routing frequencies can reveal properties of a workload, even without prompts or ordered token traces. Use a private directory owned by the local operator. Keep the files out of source control, public run reports and shared storage.
 
+For the separate opt-in per-request summary, see [coordinator totals](expert-coordinator.md). Native profiles can omit timing or pair data. The readers treat missing measurements as unavailable and suppress rankings when a snapshot declares `complete: false` or reports dropped batches. The stability tool recognizes `runId` and `modelSha256`, and accepts the earlier `run` and `modelDigest` aliases. Copies of a run cannot establish independent validation.
+
 ## Inspect a snapshot locally
 
 Run these examples from the checkout with Node 22 or later. Each input is one private snapshot. Use your own filenames.

@@ -20,6 +20,7 @@ for(const name of ['tools/brief-renderer.mjs','tools/compliant-handover.mjs','to
   'runtime/wan/wan-history.hpp','runtime/wan/wan-history.mjs','tools/gpu-return-comparison.mjs','docs/gpu-return-comparison.md',
   'runtime/wan/wan-marginal.hpp','runtime/wan/wan-marginal.mjs','runtime/wan/gpu-experiment.mjs',
   'runtime/wan/wan-cost.hpp','runtime/wan/wan-cost.mjs',
+  'tools/expert-report.mjs','tools/expert-totals.mjs','docs/expert-coordinator.md',
   'runtime/wan/cuda-coordinator.mjs','runtime/wan/build-coordinator.ps1','docs/cuda-coordinator.md',
   'runtime/wan/cuda-draft-graph.mjs','runtime/backend/cuda/draft/native.cu',
   'runtime/backend/cuda/draft/head.cuh','runtime/backend/cuda/draft/input.cuh',

@@ -76,6 +76,12 @@ function framing(path,read) {
         if(isFarewell(head)) throw farewell(head);
         if(path.shared&&isReportFrame(head)) {
           const frame=readReportHeader(head);
+          if(frame.kind===frames.expertPrompt) {
+            if(size!==53||!path.expertContext||path.expertTokens!==undefined||frame.value>=path.expertContext)
+              throw Error('Unexpected Flash expert prompt length');
+            path.expertTokens=frame.value;
+            continue;
+          }
           if(frame.kind===frames.ping) {
             await pong(frame);
             continue;
@@ -221,6 +227,8 @@ export function flashDesk({put,get,prove,classify,busy,beat,beating,run,log,intr
       const shared=report===1&&reports()!==undefined,startupProbe=shared&&message.startupProbe===1;
       await put(socket,{accepted:true,version,...(direct&&{peerLinks:1}),...(shared&&{report:1}),...(startupProbe&&{startupProbe:1})});
       entry.path=enrolledLink({socket,read,link:await classify(socket,read,id),beat,beating,shared,startupProbe});
+      entry.path.expertFrames=shared&&message.expertFrames===1;
+      entry.path.expertPrompt=entry.path.expertFrames&&message.expertPrompt===1;
       log('Flash worker '+id+' is loading route '+fingerprint);
       // get() skips heartbeats and restarts its per-read timeout at each one.
       // Apply a single deadline to the whole confirmation, even on a busy link.
