@@ -67,7 +67,7 @@ a worker's backend allocated. The GPU runtime needs more around it. On an R9700 
 that card. With CUDA
 the worker used up to 516 MiB beyond its own buffers on an RTX 4090 under Linux (7 layers), and 366 to 419 MiB with only
 14,600 or 15,800 MiB of the card free (7 and 8 layers). On Windows and on an RTX 50 card this is unmeasured. With SYCL on an Arc Pro B50 the driver counted up to 255 MiB more than the estimate (7 layers, with and
-without the tail, 32,768 positions, 16 rows), and the planner adds 512 MiB. `gpu-cards.mjs` holds the figure of each card.
+without the tail, 32,768 positions, 16 rows), and 209 MiB more on an Arc Pro B70 (14 layers with the tail). The planner adds 512 MiB. `gpu-cards.mjs` holds the figure of each card.
 
 ## Release files
 
@@ -318,7 +318,8 @@ States: **tested** on that card, **path tested** (the same path ran correctly on
 | CUDA Blackwell sm_120 (RTX 50) | tensor cores, int8 and FP4 | yes (`dp4a`) | CUDA | matrix, dot, baseline and explicit fp4 | **tested** on Windows RTX 5090 with synthetic blocks. No RTX 5080 yet |
 | SYCL Xe1 Arc Alchemist (dg2) | XMX | yes (`dp4a`) | oneAPI | matrix, baseline | compiled only. The baseline path ran on bmg_g21, the matrix path with 8 outputs nowhere |
 | SYCL Xe2 Battlemage bmg_g21 (Arc Pro B50) | XMX | yes (`dp4a`) | oneAPI | matrix, baseline | tested, also in a session next to an R9700, see [`native-sycl.md`](native-sycl.md) |
-| SYCL Xe2 bmg_g31, Lunar Lake (lnl_m) | XMX | `dp4a` expected, not looked at | oneAPI | matrix, baseline | compiled only. The same two paths ran on bmg_g21 |
+| SYCL Xe2 Battlemage bmg_g31 (Arc Pro B70) | XMX | `dp4a` expected, not looked at | oneAPI | matrix, baseline | tested, also in a session as the only worker card, see [`native-sycl.md`](native-sycl.md) |
+| SYCL Xe2 Lunar Lake (lnl_m) | XMX | `dp4a` expected, not looked at | oneAPI | matrix, baseline | compiled only. The same two paths ran on bmg_g21 and bmg_g31 |
 | SYCL Xe-LP (tgl, dg1, rkl, adl) | none | yes (`dp4a`) | - | baseline | compiled only. The same path ran on bmg_g21 |
 
 HIP self-test on an R9700, 2026-12-29, **passed on all three paths**: 438 checks with the small generated model, 342 with public

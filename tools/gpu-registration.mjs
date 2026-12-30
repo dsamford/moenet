@@ -277,6 +277,7 @@ export async function startServer(opts,{sendFiles=sendLayers,sendLayer=sendLayer
   const several=windowsWorkers.length?{layerFiles:true,windowsWorkers}:{};
   const choice=chosenWorkers(opts),local={site:'windows',profile,windowsDevice,...several,...choice};
   siteChoice(local);
+  layerCosts(opts['layer-ms'],cards);
   const dir=resolve(opts['model-dir']??join(home,'models','phase0',profile==='iq2'?'chain4':'chain4-'+profile));
   const head=resolve(opts.head??defaultHead(model,dir));
   const tls=join(state,'authority');
@@ -757,7 +758,8 @@ export async function startServer(opts,{sendFiles=sendLayers,sendLayer=sendLayer
         const [local,remote]=await Promise.all([probe({...cfg,...choice}),get(read,120000)]);
         if(!Array.isArray(remote.devices)||remote.devices.length!==cfg.linuxDevices.length||
            remote.devices.some((d,i)=>d?.id!==cfg.linuxDevices[i])) throw Error('Wrong enrolled GPU order');
-        return {tokens:task.tokens,profile,devices:[...local,...remote.devices].map((d,i)=>({...d,worker:[...workers,...remoteWorkers][i]})),outputCap:capacity,rows,draftMode,flexible:extended,fullCache,...(layers&&{layers}),returnHead:current.session.returnMode==='head'};
+        const costs=layerCosts(opts['layer-ms'],cards,rows);
+        return {tokens:task.tokens,profile,devices:[...local.map(d=>({...d,layerMs:costs[d.id]})),...remote.devices].map((d,i)=>({...d,worker:[...workers,...remoteWorkers][i]})),outputCap:capacity,rows,draftMode,flexible:extended,fullCache,...(layers&&{layers}),returnHead:current.session.returnMode==='head'};
       }
       async function place(reload) {
         const options=await resources();

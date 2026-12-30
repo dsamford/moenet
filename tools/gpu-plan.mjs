@@ -233,9 +233,11 @@ export function gpuStageCosts(cards,counts,shared,local=1) {
   const timed=linux.every(c=>c.layerMs!==undefined);
   const costs=linux.map((c,i)=>counts[i+local]*(timed?c.layerMs:1));
   if(shared) {
-    // When only Linux has timings, estimate Windows at their midpoint.
-    // The estimate is used for ranking only.
-    const midpoint=timed?linux.reduce((sum,c)=>sum+c.layerMs,0)/linux.length:1;
+    // When only Linux has timings, estimate Windows at their median, so that one
+    // slow card does not take layers from Windows. The estimate is used for
+    // ranking only.
+    const sorted=timed?linux.map(c=>c.layerMs).sort((a,b)=>a-b):[1],mid=sorted.length>>1;
+    const midpoint=sorted.length%2?sorted[mid]:(sorted[mid-1]+sorted[mid])/2;
     costs.unshift(...cards.slice(0,local).map((c,i)=>(timed?c.layerMs??midpoint:1)*counts[i]));
   }
   return costs;
