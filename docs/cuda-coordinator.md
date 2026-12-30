@@ -1,12 +1,29 @@
 # Windows CUDA coordinator experiment
 
-This source-only experiment moves the decoder and MTP model onto the same NVIDIA card as the native Windows segment worker. The Linux workers can continue to use HIP. The default coordinator still uses Vulkan.
+This experiment moves the decoder and MTP model onto the same NVIDIA card as the native Windows segment worker. The Linux workers can continue to use HIP. The default coordinator still uses Vulkan.
 
 The decoder runs the target model on the pinned llama.cpp CUDA backend. The MTP graph uses native Q8_0 input and output projections with INT8 matrix products. The input node normalizes each token and its preceding hidden state. The output node selects the two highest scores on the GPU and copies just the winning token and integer confidence margin to the host. The normalized hidden state still travels through llama.cpp for the next proposal. Attention, indexing and MoE operations remain in the CUDA graph. The target alone accepts a draft, corrects the first rejected position and supplies output hashes.
 
 The draft loader skips five tensors now owned by the native path so the embeddings and output weights are loaded once for that sidecar. The planner allows an extra 96 MiB on the coordinator for temporary allocations and CUDA graphs. It considers every supported layer split under the available VRAM on each card. During pipelined prefill the decoder queues a draft-model commit, lets the next head and ordered pipe work proceed, and drains pending GPU work before reusing the backing data. Decode and rollback remain ordered.
 
-## Build and check on an RTX 5090
+## Build the Flash coordinator on an RTX 5090
+
+Use x64 PowerShell 7, VS 2022 C++, Ninja, CMake and a full CUDA toolkit with cuBLAS. The source build targets SM 120 and has been compiled with CUDA 12.9.41. The worker-only CUDA redistributable lacks cuBLAS. Keep the pinned b13735 source archive in `.cache/llama-src-b13735.tar.gz`. The build checks its SHA-256, stages a clean source tree and prints its six-file decoder directory. No GPU or model is needed to compile.
+
+```powershell
+pwsh -NoProfile -File runtime/wan/build-flash.ps1 -CudaCoordinator -Jobs 4
+$env:Path = "$env:CUDA_PATH\bin;$env:Path"
+```
+
+Use the printed path as `decoderBin` in the Windows site's private configuration, with `"coordinatorBackend": "cuda"`. Select `"draftKernels": "ggml"` for the regular CUDA graph or `"draftKernels": "native-q8"` for the on-device input and output projections. Both use the same target and verification code. Leave the Vulkan device probe and native worker in `bin`. See [package selection and verification](flash-packages.md#optional-windows-cuda-coordinator).
+
+For edits in the same checkout and toolkit, add `-ResumeStage fc-0123456789` using the actual stage name under `.cache`. Only reuse an idle build directory. Use a fresh stage for a release, a changed toolchain or a source tree with removed files. Omitting `-CudaCoordinator` builds the separate Flash Vulkan decoder using the pinned Vulkan dependency.
+
+The Flash build selects 5,632-wide inputs and block 52 from the same geometry as the decoder. It adds the eight-head CUDA indexer for contexts past 2,048 positions. Test both a short prompt and a longer prefix. A short prompt alone never exercises this dispatch. In native mode check the report's `cudaDraftStats`. Input rows should equal confirmed synchronization rows plus output proposals. Local warm-up rows are cleared before each request.
+
+For an independent projection check, compile `runtime/backend/cuda/draft/build.ps1 -Flash` with the standalone checker's CUDA 13 toolkit. After checking GPU availability run the printed `check.exe` with the Flash MTP GGUF and CUDA device index. This verifies the projection kernels only. Use the distributed trial for output quality and network timing.
+
+## Build and check Nano on an RTX 5090
 
 Use PowerShell 7 on x64 Windows with Visual Studio 2022 C++ and Ninja, CMake, a full CUDA toolkit including cuBLAS, and the normal [native worker setup](native-windows.md). This coordinator build targets SM 120. The full toolkit tested for it was CUDA 12.9. Keep the native worker, CPU plugin and Vulkan device probe in `.cache/wan-engine`. Keep the model, sidecar and segment cache in the usual local model directory. The new decoder goes into `.cache/cuda-coordinator/bin` separately from the Vulkan decoder.
 

@@ -22,6 +22,10 @@ git, sha = release["git"], release["sha"]
 NODE = release["NODE"]
 PINS = {p.relative_to(ROOT / ".cache").as_posix(): h for p, h in release["PINNED"].items()}
 HOST = ("moenet-native-check", "moenet-segment-native", "moenet-vulkan-info")
+# Keep the alternate decoder and its complete DLL set together. Never copy
+# the build directory wholesale (it can contain vendor runtimes or symbols).
+CUDA_COORDINATOR = ("moenet-decode.exe", "llama.dll", "ggml.dll", "ggml-base.dll",
+                    "ggml-cpu.dll", "ggml-cuda.dll")
 BIN = {
     "win32": [n+".exe" for n in HOST] + [
         "moenet_cpu.dll", "moenet_cuda.dll", "moenet-decode.exe", "llama.dll",
@@ -97,8 +101,12 @@ def binary(path, platform):
     markers = {
         "moenet-native-check": [b"--flash"],
         "moenet-segment-native": [b"MNB_MODEL", b"RDG4", b"mistral-5-flash-mxfp4"]+([b"MOENET_HANDOFF_IN"] if platform == "linux" else []),
-        "moenet-decode": [b"flashProtocol", b"MOENET_FLASH_FILL", b"mtpRows"],
-        "llama.dll": [b"moenet_flash_width", b"MOENET_PIPE", b"MOENET_MTP_REF"],
+        "moenet-decode": [b"flashProtocol", b"MOENET_FLASH_FILL", b"mtpRows",
+                          b"MOENET_FLASH_RESIDENT", b"flashLocalWarmupVersion"],
+        "llama.dll": [b"moenet_flash_width", b"MOENET_PIPE", b"MOENET_MTP_REF",
+                      b"moenet_flash_end_request"],
+        "ggml-cuda.dll": [b"moenet_flash_draft_width", b"moenet_draft_open", b"moenet_draft_counts",
+                          b"moenet_draft_take", b"moenet_draft_close"],
         "moenet_cuda.dll": [b"sm_120"],
         "libmoenet_cuda.so": [b"sm_89"],
         "libmoenet_hip.so": [b"gfx1201"],
@@ -121,6 +129,8 @@ def dump(data):
 def main():
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("--cache", type=Path, default=ROOT / ".cache")
+    p.add_argument("--coordinator", type=Path, metavar="BIN",
+                   help="Also include the Windows Flash CUDA coordinator from BIN")
     for key in ["windows", "linux", "lock"]:
         p.add_argument("--"+key, type=Path, required=True)
     mode = p.add_mutually_exclusive_group(required=True)
@@ -132,6 +142,9 @@ def main():
     oid = git("rev-parse", "HEAD").decode().strip()
     inputs = {os: {"bin/"+n: binary(folder/n, os) for n in BIN[os]}
               for os, folder in [("win32", args.windows), ("linux", args.linux)]}
+    if args.coordinator is not None:
+        inputs["win32"].update({"bin/cuda/"+n: binary(args.coordinator/n, "win32")
+                                for n in CUDA_COORDINATOR})
     hip = checked(args.linux/"LICENSE-hip", "linux-native/LICENSE-hip")
     inputs["linux"]["notices/LICENSE-hip"] = hip.read_bytes()
     lock = {"source": oid, "binaries": {os: hashes(files) for os, files in inputs.items()}}

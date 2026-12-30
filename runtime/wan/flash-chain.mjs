@@ -126,9 +126,15 @@ export async function serveFlashHop(session,index,links,stages,{pipe,timeout=600
   const last=!down,hops=links.hops??(hopTracing()?hopTrace():undefined);
   linkFormat(session.format);
   let frames=0,sent=0,received=0;
+  // sent/received include the decoder pipe for compatibility. Count only
+  // activation frames on the network here, after packing, with their 16-byte
+  // headers. Excludes handshake, heartbeat, drain and TLS/TCP overhead.
+  const upstream={sentBytes:0,receivedBytes:0},downstream={sentBytes:0,receivedBytes:0};
   // For the run report. Every interval is measured on this site's own clock and
   // has the meaning that it has for Nano.
-  const now=()=>performance.now(),traffic=links.traffic={sentBytes:0,receivedBytes:0,packMs:0,unpackMs:0};
+  const now=()=>performance.now(),traffic=links.traffic={packMs:0,unpackMs:0,
+    get sentBytes(){return upstream.sentBytes+downstream.sentBytes;},
+    get receivedBytes(){return upstream.receivedBytes+downstream.receivedBytes;}};
   const first=session.sites.slice(0,index).reduce((n,s)=>n+s.cards.length,0),stageEnd=[];
   let previous;
   const packed=(key,job)=>{
@@ -185,7 +191,7 @@ export async function serveFlashHop(session,index,links,stages,{pipe,timeout=600
         flashCodec.unpackFrame(head,body,info.rows,false,format);
       validateReply(head,frame,flashCodec.wireSize(info.rows,false,'float32'));
       received+=bytes;
-      if(up) traffic.receivedBytes+=bytes;
+      if(up) upstream.receivedBytes+=bytes;
       frames++;
       const output=local.reduce((p,stage)=>stage(p,info,trace),Promise.resolve(frame));
       let dispatched,flushed;
@@ -201,7 +207,7 @@ export async function serveFlashHop(session,index,links,stages,{pipe,timeout=600
         await wait(send(down,request));
         flushed=now();
         sent+=request.length;
-        traffic.sentBytes+=request.length;
+        downstream.sentBytes+=request.length;
       });
       const returning=rx(async()=>{
         const end=await written;
@@ -214,7 +220,7 @@ export async function serveFlashHop(session,index,links,stages,{pipe,timeout=600
         const data=await wait(readDown(n-16));
         const complete=now();
         received+=n;
-        traffic.receivedBytes+=n;
+        downstream.receivedBytes+=n;
         if(up) return Buffer.concat([header,data]);
         const result=packed('unpackMs',()=>flashCodec.unpackFrame(ack.head,data,info.rows,true,session.format));
         validateReply(head,result,flashCodec.wireSize(info.rows,true,'float32'));
@@ -240,7 +246,7 @@ export async function serveFlashHop(session,index,links,stages,{pipe,timeout=600
           hops.batch({rows:info.rows,stages:info.trace.stages,send:info.trace.send});
         }
         sent+=result.length;
-        if(up) traffic.sentBytes+=result.length;
+        if(up) upstream.sentBytes+=result.length;
       });
       pending.add(done);
       done.then(()=>pending.delete(done),abort);
@@ -253,6 +259,9 @@ export async function serveFlashHop(session,index,links,stages,{pipe,timeout=600
     }
     if(up) await wait(send(up,stop(frames)));
     if(hops&&hops!==links.hops) console.error('MOENET_FLASH_HOPS',JSON.stringify(hops.summary()));
-    return {frames,sent,received};
+    return {frames,sent,received,wire:{
+      sentBytes:traffic.sentBytes,receivedBytes:traffic.receivedBytes,
+      upstream,downstream
+    }};
   } catch(e) {abort(e); throw queues.error;} finally {if(control) control.abort=undefined;}
 }

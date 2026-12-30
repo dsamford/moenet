@@ -142,6 +142,36 @@ After every request, also a failed or interrupted one, both sites print and save
 
 Add `--state DIR` on a site whose Nano state is not in the default folder. The coordinator accepts only an enrolled worker that waits with the same fingerprint and site name. If several do, set `"worker"` in its `local.json` to the 16-character worker code. Nano runs are refused on a worker that waits with Flash, and everywhere while Flash runs. The coordinator checks its files, memory, decoder and draft model before it uses the connection, so a mistake there doesn't cost the worker its loaded cards. Every request starts with fresh state.
 
+### Reuse the Windows GPU
+
+An enrolled coordinator keeps one loaded local worker, decoder and MTP model by default. Run the same command again with a fresh report name when the worker shows ready. Each request starts from position zero and must drain before another starts. The local named pipe stays open. Each request still requires the enrolled peer and approved route. The operator can change the prompt and the normal output budget without reloading weights.
+
+Use `moenet list` to see `flashResident` and its idle deadline. Use `moenet release CODE` between requests before switching to Nano. Release, revocation, server shutdown, a failed request, a failed process or one idle hour retire the coordinator. Changing worker, fingerprint, model location, local GPU budget, coordinator options or a capacity-fill prefix triggers fresh admission and loading. Release first if you replace weights or binaries in place. A worker using `--once` ends independently. Set `"resident": false` in the Windows settings for one-shot use.
+
+The two models share the decoder, MTP verification, prefill pipeline, native stage interface, link codec and CUDA PCI checks. Flash supplies its own geometry, grouped layers, MTP projections, indexer kernels, rollback allocation and expert layout. To select the Windows CUDA coordinator in a package that includes it, merge these fields into the private coordinator settings and replace the path.
+
+```json
+{
+  "decoderBin": "D:/moenet-flash/bin/cuda",
+  "coordinatorBackend": "cuda",
+  "draftKernels": "native-q8",
+  "warmup": true,
+  "warmPrefix": 16384
+}
+```
+
+Keep `bin` pointed at the main package bin directory for the native worker. The default decoder is Vulkan with GGML MTP. CUDA also supports `"draftKernels": "ggml"`. A device or kernel mismatch fails before inference. The custom Q8 kernels accelerate draft projections only. They do not set the activation transport or expert weight format.
+
+Warm-up runs once per load. It exercises the local pipeline, verification widths and MTP commits using synthetic return vectors without sending them to Linux. The optional warm prefix primes the sparse path using cache metadata. It must fit the context with room for rollback. Omit it for short inputs. Warm-up clears the contexts before the first prompt. Set `"warmup": false` and omit `warmPrefix` for a cold control.
+
+Check `coordinator.backend`, `draftKernels`, `overlap` and `warmupMs`, then compare `residency.id`, `request` and `reused` across reports. Use `report.firstTokenMs` for prefill through the first output and divide the remaining generated token count by the remaining wall time for generation. Report process loading and warm-up separately.
+
+### Check the activation format
+
+Inspect `link.format` on both sites. A route with an explicit `options.format` pins that format even if the server uses INT8 for Nano or the native worker uses INT8 experts. For a new two-site route, omit `format` at assembly to select INT8 on internet links and float32 locally. For a controlled comparison, make two route files with the same snapshot and change only the fixed format. Both operators must independently verify and approve each fingerprint before use.
+
+Compare `route.wire.sentBytes` and `route.wire.receivedBytes` on the coordinator against the opposite counts on the worker. They count framed inter-site activations, including the 16-byte headers. They exclude TLS, TCP, heartbeats, handshakes and control messages. The older `route.sent` and `route.received` totals include local pipes. INT8 rounds activations, so compare generated tokens, rejection recovery and task results as well as byte counts.
+
 ### Start a longer chain
 
 A route of three or more sites uses private adjacent links outside the enrollment.

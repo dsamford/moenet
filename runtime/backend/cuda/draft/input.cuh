@@ -1,4 +1,4 @@
-// Nano block 40 entry. Token p pairs with the carry from position p-1.
+// MTP entry. Token p pairs with the carry from position p-1.
 // The caller supplies target-confirmed carries on commit and speculative
 // carries to predict. This component cannot mutate either KV history.
 #pragma once
@@ -59,12 +59,12 @@ class InputProjection {
 public:
     explicit InputProjection(const mnb::Gguf &g, int max_rows = 16)
         : capacity(detail::limit(max_rows)), epsilon(read_epsilon(g)),
-          matrix(g, "blk.40.nextn.eh_proj.weight", capacity),
+          matrix(g, nextn("eh_proj.weight").c_str(), capacity),
           embedding(size_t(vocabulary) * detail::groups * 34),
           enorm(hidden_width), hnorm(hidden_width), pair(capacity * 2 * hidden_width) {
         const auto &e = detail::tensor(g, "token_embd.weight", MNB_Q8_0, hidden_width, vocabulary);
-        const auto &a = detail::tensor(g, "blk.40.nextn.enorm.weight", MNB_F32, hidden_width, 1);
-        const auto &b = detail::tensor(g, "blk.40.nextn.hnorm.weight", MNB_F32, hidden_width, 1);
+        const auto &a = detail::tensor(g, nextn("enorm.weight").c_str(), MNB_F32, hidden_width, 1);
+        const auto &b = detail::tensor(g, nextn("hnorm.weight").c_str(), MNB_F32, hidden_width, 1);
         detail::check(cudaMemcpy(embedding.p, e.data, e.bytes, cudaMemcpyHostToDevice), "upload MTP embeddings");
         detail::check(cudaMemcpy(enorm.p, a.data, a.bytes, cudaMemcpyHostToDevice), "upload MTP embedding norm");
         detail::check(cudaMemcpy(hnorm.p, b.data, b.bytes, cudaMemcpyHostToDevice), "upload MTP hidden norm");

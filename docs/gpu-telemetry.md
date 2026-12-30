@@ -59,6 +59,7 @@ A Flash request over the [registration port](mistral-5-flash.md#start-over-the-r
 * `Allocated by the native workers` lists weights, state and scratch memory of each card, also for cards without sensor readings. The decoder with its draft model is listed beside the coordinator's card.
 * `Hand-over from the card before` says which cards get their batches through [shared memory](mistral-5-flash.md#hand-over-between-local-cards) and which through the site process. With shared memory a card's time begins when the site process learns that the card before it has finished.
 * The coordinator measures the link before the first and after the last batch, while the decoder waits. The start takes about a dozen round trips once per request.
+* Both sites can keep their loaded models between requests. `request` counts the requests of one load, and `reused` marks those that found everything loaded.
 * When the request fails before the handshake, only the coordinator writes a report. The worker had no part in it and keeps waiting.
 * Direct Flash chains with private links write no run report. `tools/gpu-telemetry.mjs --run` doesn't accept Flash reports.
 

@@ -26,6 +26,13 @@ constexpr uint32_t flash_mtp_rows(uint32_t context,uint32_t rows) {
 }
 static_assert(flash_mtp_rows(1<<20,8)==2 && flash_mtp_rows(1<<19,16)==4 &&
               flash_mtp_rows(1<<14,16)==16);
+// Prefix seeding follows a complete logical prefill tile. Physical context
+// capacity can be larger (rollback targets) or smaller (MTP microbatches).
+constexpr bool flash_seed_tile(uint32_t context,uint32_t tile,uint32_t rollback,uint32_t ubatch) {
+    if(tile!=8 && tile!=16) return false;
+    return rollback ? (rollback==3 || rollback==7) && ubatch==flash_target_capacity(tile,rollback)
+                    : ubatch==flash_mtp_rows(context,tile);
+}
 #else
 constexpr int hidden_width=3072, trunk_blocks=40;
 #endif

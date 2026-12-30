@@ -1,8 +1,10 @@
-// Nano output projection for normalized draft or target hidden states.
+// Output projection for normalized draft or target hidden states.
 // Include from a single CUDA translation unit, alongside ../linear.cuh.
 #pragma once
 #include "../../host/gguf.hpp"
+#include "../../../wan/segment-context.hpp"
 #include <cmath>
+#include <numeric>
 #include <type_traits>
 #include <math_constants.h>
 // Windows SAL defines IN. linear.cuh uses it as a local constant.
@@ -12,7 +14,10 @@
 #pragma pop_macro("IN")
 
 namespace mnc::draft {
-constexpr int hidden_width = 3072, vocabulary = 262144;
+constexpr int hidden_width = moenet_native::hidden_width, vocabulary = 262144;
+inline std::string nextn(const char *name) {
+    return "blk." + std::to_string(moenet_native::trunk_blocks) + ".nextn." + name;
+}
 
 // token == -1 is a hard error. Never feed such a token back to an embedding.
 struct Choice { int token, gap; };
@@ -35,20 +40,20 @@ constexpr int groups = hidden_width / 32;
 constexpr int threads = 256, chunks = 256;
 static_assert(vocabulary % (threads * chunks) == 0 && groups % (threads / 32) == 0);
 inline int limit(int rows) {
-    if (rows < 1 || rows > 16) throw std::runtime_error("expected 1 to 16 Nano rows");
+    if (rows < 1 || rows > 16) throw std::runtime_error("expected 1 to 16 MTP rows");
     return rows;
 }
 
 inline const mnb::Gguf::Tensor &tensor(const mnb::Gguf &g, const char *name, uint32_t type, int k, int n) {
     const auto arch = g.strings.find("general.architecture");
     if (arch == g.strings.end() || arch->second != "nemochonk")
-        throw std::runtime_error("expected Nano GGUF");
+        throw std::runtime_error("expected NemoChonk GGUF");
     auto found = g.tensors.find(name);
-    if (found == g.tensors.end()) throw std::runtime_error(std::string("missing Nano tensor ") + name);
+    if (found == g.tensors.end()) throw std::runtime_error(std::string("missing MTP tensor ") + name);
     const auto &w = found->second;
     if (w.type != type || w.k != uint64_t(k) || w.n != uint64_t(n) || w.m != 1 ||
         w.bytes != mnb::row_bytes(type, k) * n || !w.data)
-        throw std::runtime_error(std::string("unsupported Nano tensor ") + name);
+        throw std::runtime_error(std::string("unsupported MTP tensor ") + name);
     return w;
 }
 
@@ -140,7 +145,7 @@ public:
 };
 
 namespace detail {
-// The two fixed Q8_0 projections of Nano MTP. Same INT8 matrix products
+// The two fixed Q8_0 projections of MTP. Same INT8 matrix products
 // as the native workers. Weights are packed during construction only.
 template<int K, int N> class Projection {
     static constexpr size_t elements = size_t(N) * K;
@@ -151,9 +156,10 @@ template<int K, int N> class Projection {
     Projection(const mnb::Gguf::Tensor &w, int rows)
         : capacity(limit(rows)), codes(elements), scales(elements / 16),
           inputs(rows * K), factors(rows * (K / 32)), scores(rows * N) {
-        // Stage 6.375 MiB at a time. Only the tiled weights remain resident.
-        constexpr int step = 2048 * hidden_width / K, blocks = K / 32;
-        static_assert(N % step == 0 && N % TILE_ROWS == 0 && K % threads == 0);
+        // Flash's 5632 output rows do not divide evenly into 1024-row
+        // transfers. Preserve Nano's step and never read a partial tile.
+        constexpr int step = std::gcd(N, 2048 * hidden_width / K), blocks = K / 32;
+        static_assert(step % TILE_ROWS == 0 && K % threads == 0 && step * blocks % 256 == 0);
         constexpr size_t bytes = step * blocks * 34;
         detail::Device<uint8_t> stage(bytes);
         for (int first = 0; first < N; first += step) {

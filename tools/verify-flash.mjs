@@ -11,6 +11,12 @@ import {parseArgs} from 'node:util';
 
 const usage='node tools/verify-flash.mjs --source FULL_GIT_SHA [--smoke]';
 const host=['node','moenet-native-check','moenet-segment-native','moenet-vulkan-info'];
+const coordinator=['moenet-decode.exe','llama.dll','ggml.dll','ggml-base.dll','ggml-cpu.dll','ggml-cuda.dll'];
+const requiredMarkers=new Map([
+  ['moenet-decode.exe',['MOENET_FLASH_RESIDENT','flashLocalWarmupVersion']],
+  ['llama.dll',['moenet_flash_width','moenet_flash_end_request']],
+  ['ggml-cuda.dll',['moenet_flash_draft_width','moenet_draft_open','moenet_draft_counts','moenet_draft_take','moenet_draft_close']]
+]);
 const native={
   win32:[...host.map(n=>n+'.exe'),'moenet_cpu.dll','moenet_cuda.dll','moenet-decode.exe','llama.dll',
     'ggml-base.dll','ggml-cpu.dll','ggml.dll','ggml-vulkan.dll'],
@@ -41,6 +47,8 @@ export async function verifyBundle(root,source) {
   if(!m.sha256||typeof m.sha256!=='object'||Array.isArray(m.sha256)) throw Error('Missing Flash file inventory');
   const expected=new Set([...common,m.platform==='win32'?'moenet.cmd':'moenet',...native[m.platform].map(name=>'bin/'+name)]);
   if(m.platform==='linux') expected.add('notices/LICENSE-hip');
+  else if(Object.keys(m.sha256).some(name=>name.startsWith('bin/cuda/')))
+    for(const name of coordinator) expected.add('bin/cuda/'+name);
   // Check each parent before looking beneath it, including Windows junctions.
   const checked=new Set();
   for(const name of expected) {
@@ -56,7 +64,12 @@ export async function verifyBundle(root,source) {
     const path=join(root,name);
     await regular(path);
     const digest=createHash('sha256');
-    for await(const chunk of createReadStream(path)) digest.update(chunk);
+    const markers=requiredMarkers.get(posix.basename(name));
+    if(markers) {
+      const data=await readFile(path);
+      digest.update(data);
+      if(markers.some(marker=>!data.includes(marker))) throw Error('Wrong Flash build: '+name);
+    } else for await(const chunk of createReadStream(path)) digest.update(chunk);
     if(digest.digest('hex')!==m.sha256[name]) throw Error('SHA-256 mismatch for '+name);
     if(name.endsWith('.mjs')) {
       const code=await readFile(path,'utf8');
