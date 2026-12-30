@@ -9,7 +9,9 @@
 #include <chrono>
 #include <cstdarg>
 #include <cmath>
+#include <condition_variable>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <exception>
 #include <limits>
@@ -17,6 +19,7 @@
 #include <memory>
 #include <mutex>
 #include <string>
+#include <thread>
 #include <vector>
 #ifndef _WIN32
 #include <dlfcn.h>
@@ -122,6 +125,73 @@ std::map<std::string, std::string> parse_options(const char *text) {
 
 double now_ms() { return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now().time_since_epoch()).count(); }
 
+// After about 90 ms without work, Battlemage cards lower their clock, and the next batch of a few rows then takes 6 to 10 ms
+// longer. During an output that travels between machines, every round has such a pause. This thread writes one number on the
+// card whenever it has been idle for `every` ms, until `hold` ms after the last batch. Then it sleeps until the next batch.
+// It has its own queue and memory, so it cannot change a result.
+class keep_awake {
+    using clock = std::chrono::steady_clock;
+    static constexpr std::chrono::milliseconds hold{900};
+    std::chrono::milliseconds every;
+    sycl::queue q;
+    std::mutex mutex;
+    std::condition_variable changed;
+    clock::time_point batch{}, touched{};
+    bool busy = false, armed = false, stop = false;
+    std::thread thread;
+
+    void touch(uint32_t *word) {
+        q.single_task([=] { *word += 1; });
+        q.wait_and_throw();
+    }
+
+    void run() noexcept {
+        uint32_t *word = nullptr;
+        try {
+            word = sycl::malloc_device<uint32_t>(16, q);
+            if (!word) return;
+            q.fill(word, 0u, 16).wait_and_throw();
+            std::unique_lock<std::mutex> lock(mutex);
+            while (!stop) {
+                if (busy || !armed) { changed.wait(lock); continue; }
+                const auto due = touched + every;
+                if (due >= batch + hold) { armed = false; continue; }
+                if (clock::now() < due) { changed.wait_until(lock, due); continue; }
+                lock.unlock();
+                touch(word);
+                lock.lock();
+                touched = std::max(touched, clock::now());
+            }
+        } catch (...) {}  // a real fault shows up in the next batch, which reports it
+        if (word) try { sycl::free(word, q); } catch (...) {}
+    }
+
+public:
+    keep_awake(const sycl::queue &main, uint32_t ms)
+        : every(ms), q(main.get_context(), main.get_device(), [](sycl::exception_list) {}, sycl::property::queue::in_order()),
+          thread([this] { run(); }) {}
+    ~keep_awake() {
+        { std::lock_guard<std::mutex> lock(mutex); stop = true; }
+        changed.notify_all();
+        thread.join();
+    }
+    void begin() { std::lock_guard<std::mutex> lock(mutex); busy = true; }
+    void end() {
+        { std::lock_guard<std::mutex> lock(mutex); busy = false; armed = true; batch = touched = clock::now(); }
+        changed.notify_all();
+    }
+};
+
+// MOENET_GPU_KEEP_AWAKE: longest idle time in ms, 0 for off. Tests of other values use it, the launcher only passes on 0.
+uint32_t keep_awake_ms() {
+    const char *v = std::getenv("MOENET_GPU_KEEP_AWAKE");
+    if (!v || !*v) return 50;
+    char *end = nullptr;
+    const unsigned long ms = std::strtoul(v, &end, 10);
+    if (*v < '0' || *v > '9' || *end || ms > 1000) fail("MOENET_GPU_KEEP_AWAKE must be 0 to 1000");
+    return (uint32_t) ms;
+}
+
 }  // namespace
 
 struct mnb_device {
@@ -139,6 +209,8 @@ struct mnb_device {
     uint32_t tile = 16, local = 256;
     size_t max_alloc = 0, staging = 64u << 20;
     std::map<std::string, std::pair<double, uint64_t>> times;
+    uint32_t awake_ms = 0;
+    std::unique_ptr<keep_awake> awake;  // last, so that its thread ends first
 
     void wait() {
         q->wait_and_throw();
@@ -1164,6 +1236,7 @@ int mnb_open(const mnb_open_options *options, mnb_device **device) {
             for (const auto &e : list) if (!errors->pending) errors->pending = e;
         }, sycl::property::queue::in_order());
         if (dev->matrix) prove_matrix(dev.get());
+        if (!dev->dev.has(sycl::aspect::ext_oneapi_is_integrated_gpu)) dev->awake_ms = keep_awake_ms();
         *device = dev.release();
     });
 }
@@ -1200,7 +1273,20 @@ void mnb_segment_destroy(mnb_segment *s) {
 }
 int mnb_segment_reset(mnb_segment *s) { return s ? guard(s->dev, [&] { s->reset(0); }) : -1; }
 int mnb_segment_decode(mnb_segment *s, uint32_t pos, uint32_t rows, const float *in, float *out) {
-    return s ? guard(s->dev, [&] { s->decode(pos, rows, in, out); }) : -1;
+    if (!s) return -1;
+    return guard(s->dev, [&] {
+        mnb_device &dev = *s->dev;
+        if (dev.awake_ms && !dev.awake) {
+            try { dev.awake = std::make_unique<keep_awake>(*dev.q, dev.awake_ms); }
+            catch (...) { dev.awake_ms = 0; }  // only slower without it
+        }
+        struct pause {  // no touches during a batch
+            keep_awake *k;
+            ~pause() { if (k) k->end(); }
+        } paused{dev.awake.get()};
+        if (paused.k) paused.k->begin();
+        s->decode(pos, rows, in, out);
+    });
 }
 int mnb_segment_rollback(mnb_segment *s, uint32_t pos) { return s ? guard(s->dev, [&] { s->rollback(pos); }) : -1; }
 int mnb_segment_seek(mnb_segment *s, uint32_t pos) { return s ? guard(s->dev, [&] { s->reset(pos); }) : -1; }

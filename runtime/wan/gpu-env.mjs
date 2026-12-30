@@ -19,6 +19,8 @@ export function nativeEnvironment(strictDevice,source=process.env,platform=proce
   if(strictDevice!==undefined&&source.MOENET_GPU_SHADERS==='1') env.MOENET_GPU_SHADERS='1';
   // Off switch for comparisons. b13735 then sets its graph up again on every new row count.
   if(strictDevice!==undefined&&source.MOENET_ROW_GRAPHS==='0') env.MOENET_ROW_GRAPHS='0';
+  // Off switch: Intel workers otherwise touch an idle card every 50 ms for up to 0.9 s after a batch.
+  if(strictDevice!==undefined&&source.MOENET_GPU_KEEP_AWAKE==='0') env.MOENET_GPU_KEEP_AWAKE='0';
   if(preferVram) {
     env.GGML_VK_ENABLE_MEMORY_PRIORITY='1';
     env.GGML_VK_DISABLE_HOST_VISIBLE_VIDMEM='1';
