@@ -9,7 +9,7 @@ import {setTimeout as delay} from 'node:timers/promises';
 import {deviceMemory} from '../runtime/wan/gpu-memory.mjs';
 import {nativeInventory,nativeWorker} from '../runtime/wan/gpu-native.mjs';
 import {gpuBin,installRoot,bundleFile} from '../runtime/wan/gpu-bin.mjs';
-import {startServer,joinServer,control,defaultState,defaultPort} from './gpu-registration.mjs';
+import {startServer,joinServer,watchElastic,control,defaultState,defaultPort} from './gpu-registration.mjs';
 import {setupMain} from './gpu-setup.mjs';
 import {defaultGpuPipeline} from '../runtime/wan/lanes.mjs';
 import {runSite} from './gpu-sites.mjs';
@@ -26,7 +26,8 @@ const help=[
   '  --worker --profile mxfp4 --sync-only --full-cache keeps every layer on the worker. With the four segment files it needs two GPUs.',
   '  --cache-only requires a verified existing cache on both sites. No model transfer or automatic fallback.',
   '  --resident checks both sites between runs and reloads if the layer split needs to change. Use release CODE or wait 5 minutes idle.',
-  '  --server, --worker accept --layer-ms Vulkan0=1.38,Vulkan1=1.38 for loaded batch costs per routed layer. Add 16-row costs as Vulkan0=1.38:1.8.',
+  '  Fully native sites automatically time each GPU at 8 and 16 rows and cache the results in --state.',
+  '  --server and fixed --worker can override ms per layer for all local GPUs, e.g. --layer-ms Vulkan0=1.38:1.8 for 8:16 rows.',
   '  --server, --join, --worker accept --vram-limit Vulkan0=23GB,Vulkan1=24GiB',
   '  --server, --join, --worker accept --backend vulkan|native and --experts int8|nvfp4, or a list such as Vulkan0=native,Vulkan1=vulkan.',
   '  Each site chooses for its own GPUs at every start. Vulkan is the default and required for iq2.',
@@ -35,6 +36,8 @@ const help=[
   '  Both sites default to iq2. Specify the same --profile mxfp4 or mxfp4-q8 on both ends for every MXFP4 session.',
   '  Reconnect with --worker to reuse credentials. MXFP4 uses a separate model directory.',
   '  watch | list | approve CODE | deny CODE | release CODE | revoke CODE | stop',
+  '  --worker --profile mxfp4 --auto-gpus --cache-only --resident --allow-inference --tail',
+  '  --auto-gpus lets an enrolled Linux host change the GPU list between requests. Omit it to keep the enrolled list.',
   '  run CODE --tokens 16384 [--output-tokens 2-4096] [--extended-handover] --out FILE [--reference FILE] [--pipeline 1-16|auto] [--rows 8|16|auto] [--draft adaptive|fixed|fixed-3..7|cost|marginal|history|extend|ahead[-F-N] | --replay-prefix FILE] [--return full|head] [--warm-up | --no-warm-up]',
   '  run without CODE plans over all ready machines: which take part, in which order, and the layers of each. --with CODE forces one in, --without CODE leaves one out, both repeatable.',
   '  Every machine beside the coordinator needs layer files and this release for a session of three or more. A machine that would only slow the output stays unused, and the reason is shown.',
@@ -62,7 +65,7 @@ const help=[
   '  Windows execute also requires --out FILE and accepts --reference FILE and --warm-up | --no-warm-up',
   '  Registration defaults to TCP '+defaultPort+' and state directory '+defaultState+'.',
   '  Use --state DIR for separate identities. Confirm worker codes over a trusted channel.',
-  '  Approval authorizes transfer of the assigned model layers. No GPU runs at registration.'
+  '  Approval authorizes transfer of the assigned model layers. Use --sync-only to skip worker GPU timing and inference.'
 ].join('\n');
 
 async function verify() {
@@ -101,14 +104,14 @@ async function main([command,...args]) {
     report:['state','compare','json'],
     '--server':['layer-ms','wan-format','lan-format','bind-internal','bind-external','local-peer','internet-peer','no-report','backend','experts','bind','port','profile','vram-limit','model-dir','head','windows-device','state'],
     '--join':['bind-internal','bind-external','local-peer','internet-peer','no-report','backend','experts','port','hostname','pin','linux-devices','profile','vram-limit','model-dir','state','layers','sync-only','allow-inference'],
-    '--worker':['layers','bind-internal','bind-external','local-peer','internet-peer','no-report','backend','experts','tail','full-cache','resident','cache-only','layer-ms','profile','vram-limit','model-dir','state','sync-only','allow-inference'],
+    '--worker':['auto-gpus','layers','bind-internal','bind-external','local-peer','internet-peer','no-report','backend','experts','tail','full-cache','resident','cache-only','layer-ms','profile','vram-limit','model-dir','state','sync-only','allow-inference'],
     run:['wan-format','lan-format','return','tokens','output-tokens','extended-handover','replay-prefix','out','reference','pipeline','rows','draft','warm-up','no-warm-up','with','without','state'],watch:['state'],list:['state'],stop:['state'],
     release:['state'],approve:['state'],deny:['state'],revoke:['state'],
     check:['config','tokens','output-tokens','pipeline','rows','draft'],describe:['config','tokens','output-tokens','pipeline','rows','draft'],execute:['config','tokens','output-tokens','out','reference','pipeline','rows','draft','warm-up','no-warm-up']
   };
   if(!Object.hasOwn(commands,command)) throw Error('Unknown command. Run --help');
   const files=command==='report',positional=files||['--join','release','approve','deny','revoke','run'].includes(command);
-  const options=Object.fromEntries(commands[command].map(k=>[k,{type:['extended-handover','tail','full-cache','sync-only','allow-inference','warm-up','no-warm-up','cache-only','resident','no-report','compare','json'].includes(k)?'boolean':'string',multiple:['local-peer','internet-peer','with','without'].includes(k)}]));
+  const options=Object.fromEntries(commands[command].map(k=>[k,{type:['auto-gpus','extended-handover','tail','full-cache','sync-only','allow-inference','warm-up','no-warm-up','cache-only','resident','no-report','compare','json'].includes(k)?'boolean':'string',multiple:['local-peer','internet-peer','with','without'].includes(k)}]));
   const {values:v,positionals}=parseArgs({args,options,allowPositionals:positional});
   if(files) return console.log(await reportMain({files:positionals.map(f=>resolve(f)),dir:join(resolve(v.state??defaultState),'reports'),json:v.json,compare:v.compare}));
   // A run without a code chooses among all ready machines.
@@ -120,6 +123,7 @@ async function main([command,...args]) {
     for(const sig of ['SIGINT','SIGTERM']) process.once(sig,()=>void server.close());
     return;
   }
+  if(command==='--worker'&&v['auto-gpus']) return watchElastic(v);
   if(command==='--join'||command==='--worker') return joinServer({...v,join:positionals[0]});
   if(['describe','check','execute'].includes(command)) return runSite({...v,[command]:true});
   const state=resolve(v.state??defaultState);

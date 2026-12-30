@@ -7,6 +7,7 @@ import {readFile,writeFile,mkdir,readdir,lstat,rename,unlink} from 'node:fs/prom
 import {existsSync} from 'node:fs';
 import {execFileSync} from 'node:child_process';
 import {once} from 'node:events';
+import {setTimeout as pause} from 'node:timers/promises';
 import {homedir,hostname,tmpdir} from 'node:os';
 import {join,relative,resolve} from 'node:path';
 import {createAuthority,createWorkerRequest,verifyWorkerRequest,approveWorker,installWorker} from './gpu-setup.mjs';
@@ -15,8 +16,11 @@ import {qualitySuiteVersion,validateQualityCase} from './quality-cases.mjs';
 import {runSite,placementDevices,localWorkers,cardMarks} from './gpu-sites.mjs';
 import {chooseChain,describeChain} from './gpu-chain-plan.mjs';
 import {chainParts,machineOf,runChain} from './gpu-chain-session.mjs';
-import {layerTime,measuredLayers,peerWorkers,siteChoice,workerLabel,workerSummary} from '../runtime/wan/gpu-native.mjs';
+import {isNative,layerTime,measuredLayers,peerWorkers,siteChoice,workerLabel,workerSummary} from '../runtime/wan/gpu-native.mjs';
 import {requireTimings} from '../runtime/wan/gpu-cards.mjs';
+import {parseVramLimit} from '../runtime/wan/gpu-memory.mjs';
+import {discoverLinuxGpus} from '../runtime/wan/gpu-discovery.mjs';
+import {inventory,validateInventory,selectInventory,planInventory} from '../runtime/wan/elastic-pool.mjs';
 import {draftKernels,decoderDirectory} from '../runtime/wan/cuda-coordinator.mjs';
 import {reader} from '../runtime/wan/transport.mjs';
 import {residentSettings,checkReuse,reviewResident,chooseAfterUnload} from './gpu-benchmark.mjs';
@@ -74,23 +78,7 @@ async function save(file,value) {
 }
 
 // Limits belong to the local operator, never to the remote enrollment.
-export function parseVramLimit(value) {
-  if(value==='auto') return {};
-  if(typeof value!=='string'||value.length>512) throw Error('Invalid --vram-limit');
-  const limits={};
-  for(const item of value.split(',')) {
-    const match=/^(Vulkan(?:0|[1-9]\d*))=(\d+)(?:\.(\d{1,9}))?(B|MB|MiB|GB|GiB)?$/.exec(item);
-    if(!match) throw Error('Expected --vram-limit Vulkan0=23GB,Vulkan1=24GiB or auto');
-    const [,id,whole,fraction='',unit='B']=match;
-    if(Object.hasOwn(limits,id)) throw Error('Repeated --vram-limit device '+id);
-    const factor={B:1n,MB:1000000n,MiB:1048576n,GB:1000000000n,GiB:1073741824n}[unit];
-    const bytes=BigInt(whole+fraction)*factor,scale=10n**BigInt(fraction.length);
-    if(bytes<=0n||bytes%scale||bytes/scale>BigInt(Number.MAX_SAFE_INTEGER))
-      throw Error('Expected a positive whole number of bytes for '+id);
-    limits[id]=Number(bytes/scale);
-  }
-  return limits;
-}
+export {parseVramLimit} from '../runtime/wan/gpu-memory.mjs';
 
 async function operatorBudget(state,value,devices) {
   const file=join(state,'vram.local.json');
@@ -126,6 +114,34 @@ export function layerCosts(value,devices,rows=defaultRows) {
   if(devices.some(d=>!Object.hasOwn(costs,d))) throw Error('Supply --layer-ms for all enrolled GPUs');
   if(rows===defaultRows) return costs;
   return devices.every(d=>Object.hasOwn(larger,d))?larger:{};
+}
+
+// Run before listening or connecting. Keep PCI identities and timing cache
+// local. Only the costs selected for the request's row count cross the link.
+async function siteTimes(state,workers,override,time,log) {
+  if(override!==undefined||!workers?.length||!workers.every(isNative)) return override;
+  const file=join(state,'layer-ms.local.json');
+  const saved=existsSync(file)?await json(file):{};
+  const measured=await measuredLayers(workers,saved,w=>{
+    log('Measuring '+w.id+' ('+w.backend+' '+w.path+') once for 8 and 16 rows.');
+    return time(w);
+  });
+  await save(file,{...saved,...measured.times});
+  log('Automatic ms per routed layer for 8:16 rows '+measured.value);
+  return measured.value;
+}
+
+// The linked reporter retains only this request's sample. Restrict it to
+// the exact, ordered native route without reported peer costs.
+export function residentCosts(placement,sample,rows,local) {
+  if(placement?.policy!=='equal-stage-speed'||sample?.rows!==rows||
+     sample.devices.length!==placement.devices.length) return;
+  for(const [i,d] of placement.devices.entries()) {
+    const m=sample.devices[i];
+    if(!isNative(d.worker)||(i>=local&&d.layerMs!==undefined)||d.id!==m.id||
+       placement.layerCounts[i]!==m.layers||!Number.isFinite(m.layerMs)||m.layerMs<=0) return;
+  }
+  return sample.devices.map(d=>d.layerMs);
 }
 
 // Each target keeps its own split. The names of the first two are older.
@@ -261,7 +277,7 @@ export async function control(state,message) {
   } finally {socket.destroy();}
 }
 
-export async function startServer(opts,{sendFiles=sendLayers,sendLayer=sendLayerFiles,run=runSite,probe=placementDevices,prepare=prepareCache,prepareLayers=prepareLayerCache,resolveLocal=localWorkers,marks=cardMarks,log=console.log}={}) {
+export async function startServer(opts,{modelRoot=join(home,'models','phase0'),sendFiles=sendLayers,sendLayer=sendLayerFiles,run=runSite,probe=placementDevices,prepare=prepareCache,prepareLayers=prepareLayerCache,resolveLocal=localWorkers,marks=cardMarks,time=layerTime,log=console.log}={}) {
   const model=gpuModel(opts.profile),{id:profile}=model;
   const state=resolve(opts.state??defaultState);
   await privateDir(state);
@@ -278,7 +294,7 @@ export async function startServer(opts,{sendFiles=sendLayers,sendLayer=sendLayer
   const choice=chosenWorkers(opts),local={site:'windows',profile,windowsDevice,...several,...choice};
   siteChoice(local);
   layerCosts(opts['layer-ms'],cards);
-  const dir=resolve(opts['model-dir']??join(home,'models','phase0',profile==='iq2'?'chain4':'chain4-'+profile));
+  const dir=resolve(opts['model-dir']??join(modelRoot,profile==='iq2'?'chain4':'chain4-'+profile));
   const head=resolve(opts.head??defaultHead(model,dir));
   const tls=join(state,'authority');
   const store=join(state,'workers');
@@ -290,13 +306,14 @@ export async function startServer(opts,{sendFiles=sendLayers,sendLayer=sendLayer
   // One format for each class of link. A run can choose others.
   const defaultFormats={wan:opts['wan-format'],lan:opts['lan-format']};
   for(const f of Object.values(defaultFormats)) phaseFormats(f);
-  const workers=(await resolveLocal(local)).map(workerSummary);
+  const resolved=await resolveLocal(local),workers=resolved.map(workerSummary);
   const cuda=process.env.MOENET_COORDINATOR==='cuda';
   if(cuda) {
     if(profile!=='mxfp4'||workers[0]?.backend!=='cuda') throw Error('CUDA coordinator requires a native CUDA worker and MXFP4');
     decoderDirectory(true);
     draftKernels();
   }
+  const layerMs=await siteTimes(state,resolved,opts['layer-ms'],time,log);
   if(!existsSync(tls)) await createAuthority(tls);
   const keys=await credentials(tls,'coordinator');
   const pin=sha(new X509Certificate(keys.cert).raw);
@@ -315,9 +332,10 @@ export async function startServer(opts,{sendFiles=sendLayers,sendLayer=sendLayer
   const config=(r,layers=r.linuxDevices.length>2)=>({site:'windows',...budget,profile,dir,head,tls,windowsDevice,...(layers&&{layerFiles:true,...several}),linuxDevices:r.linuxDevices,
     network:{server:{bind,advertise:r.linux.advertise}}});
   function status() {
-    return {bind,qualitySuite:qualitySuiteVersion,...(named.length&&{bindings}),localPeers:links.peers.local,internetPeers:links.peers.internet,pin,dir,profile,...budget,...(cuda&&{coordinator:'cuda',draftKernels:draftKernels()}),
-      gpuWorkers:workers,pending:Array.from(pending.values(),p=>({...describe(p.request),ip:p.ip,expires:p.expires})),
-      workers:Array.from(members,([id,m])=>({...describe(m.request),status:live.get(id)?.status??'offline',
+    return {bind,elasticPool:1,historyTrial:2,qualitySuite:qualitySuiteVersion,...(named.length&&{bindings}),localPeers:links.peers.local,internetPeers:links.peers.internet,pin,dir,profile,...budget,...(cuda&&{coordinator:'cuda',draftKernels:draftKernels()}),
+      gpuWorkers:workers,...(layerMs!==undefined&&{layerTiming:{source:opts['layer-ms']===undefined?'auto':'override',value:layerMs}}),pending:Array.from(pending.values(),p=>({...describe(p.request),ip:p.ip,expires:p.expires})),
+      workers:Array.from(members,([id,m])=>({...describe(m.request),
+        ...(live.get(id)?.elastic&&{elastic:true,activeDevices:live.get(id).activeDevices,available:live.get(id).available,omitted:live.get(id).omitted}),status:live.get(id)?.status??'offline',
         allowInference:live.get(id)?.allowInference??false,cacheOnly:live.get(id)?.cacheOnly,
         resident:live.get(id)?.resident,tail:live.get(id)?.tail,gpuWorkers:live.get(id)?.workers,limits:live.get(id)?.limits,link:live.get(id)?.link,linkFormats:live.get(id)?.formats,rebalance:live.get(id)?.review,session:live.get(id)?.session,requests:live.get(id)?.requests,
         idleUntil:live.get(id)?.idleUntil,transfer:live.get(id)?.transfer,layerCounts:live.get(id)?.layerCounts,progress:live.get(id)?.progress,last:last.get(id),
@@ -368,7 +386,7 @@ export async function startServer(opts,{sendFiles=sendLayers,sendLayer=sendLayer
   }
   const base=()=>config({linuxDevices:['Vulkan0'],linux:{advertise:bind}},true);
   const coordinator=async rows=>{
-    const costs=layerCosts(opts['layer-ms'],cards,rows);
+    const costs=layerCosts(layerMs,cards,rows);
     return {id:'coordinator',held:await heldLayers(dir,profile),
       cards:(await probe({...base(),...choice})).map((d,i)=>({...d,layerMs:costs[d.id],worker:workers[i]}))};
   };
@@ -412,7 +430,7 @@ export async function startServer(opts,{sendFiles=sendLayers,sendLayer=sendLayer
     const ready=[...live].filter(([,c])=>c.status==='ready'&&c.allowInference).map(([id,current])=>({id,current}));
     if(!ready.length) throw Error('Need an idle worker started with --allow-inference and an idle coordinator');
     for(const id of [...include,...exclude]) if(!ready.some(m=>m.id===id)) throw Error('Machine '+id+' is not ready');
-    const able=ready.filter(m=>m.current.chain),notes=ready.filter(m=>!m.current.chain).map(m=>'Machine '+m.id+' unused: it can only be the single other machine of a session. It needs this version and one file per layer. Name it alone in run '+m.id);
+    const able=ready.filter(m=>m.current.chain),notes=ready.filter(m=>!m.current.chain).map(m=>'Machine '+m.id+' unused: it can only be the single other machine of a session. '+(m.current.elastic?'Its GPU list is automatic. Start it without --auto-gpus to join others.':'It needs this version and one file per layer.')+' Name it alone in run '+m.id);
     const older=include.find(id=>!able.some(m=>m.id===id));
     if(older&&include.length+exclude.length<ready.length) throw Error('Machine '+older+' needs this version and one file per layer to join a session with other machines');
     const single=id=>command({...message,command:'run',id,with:undefined,without:undefined});
@@ -539,7 +557,7 @@ export async function startServer(opts,{sendFiles=sendLayers,sendLayer=sendLayer
     if(!current?.allowInference||(!reuse&&(current.status!=='ready'||running)))
       throw Error('Need an idle worker started with --allow-inference and an idle coordinator');
     const {rows,draftMode,policy,depth,formats:[format],prime,task}=await settle([current],message);
-    const plan=gpuPlan(tokens,m.request.linuxDevices.length,profile,current.layerCounts,outputTokens,rows,draftMode,false,[],undefined,current.layers);
+    const plan=gpuPlan(tokens,current.activeDevices?.length??m.request.linuxDevices.length,profile,current.layerCounts,outputTokens,rows,draftMode,false,[],undefined,current.layers);
     const returnMode=requestedReturn??current.session?.returnMode??'full';
     if(!['full','head'].includes(returnMode)) throw Error('Choose --return full or head');
     if(returnMode==='head'&&(!current.tail||depth<=1))
@@ -615,7 +633,7 @@ export async function startServer(opts,{sendFiles=sendLayers,sendLayer=sendLayer
     if(!peer?.checkHost(clientName,{subject:'never',wildcards:false})) throw Error('Wrong worker role');
     const proof=sha(peer.raw);
     // Older peers omit the profile. That only authorizes the original IQ2 model.
-    const {id,allowInference,syncOnly,profile:requested='iq2',routing,sessionVersion,resident:keep,rebalance:canReview,fullSync=false,tail=false,batch,workers:announced,layerFiles,report:offers,link:linked,formats:offeredFormats,chain:canChain,marks:theirMarks}=await get(read);
+    const {id,allowInference,syncOnly,profile:requested='iq2',routing,sessionVersion,resident:keep,rebalance:canReview,fullSync=false,tail=false,batch,workers:announced,layerFiles,report:offers,link:linked,formats:offeredFormats,chain:canChain,elastic:poolVersion,marks:theirMarks}=await get(read);
     const limits=peerLimits(batch),formats=peerFormats(offeredFormats);
     const cacheOnly=socket.alpnProtocol===cachedWork,automatic=routing===1;
     const extended=automatic&&sessionVersion===2,resident=keep===true;
@@ -658,16 +676,22 @@ export async function startServer(opts,{sendFiles=sendLayers,sendLayer=sendLayer
       await put(socket,{accepted:false,profile});
       return;
     }
-    const remoteWorkers=peerWorkers(announced,member.request.linuxDevices,profile);
+    // The enrolled key identifies the host. Never widen the sync grant or
+    // change its original signed enrollment. Only verified resident caches
+    // can offer a temporary, request-scoped set of native GPUs.
+    const elastic=poolVersion===1;
+    if(poolVersion!==undefined&&(!elastic||!layers||layers.localCards!==1||!reviewEnabled||!cacheOnly||!tail||!nativeExperts(profile)||
+      allowInference!==true||syncOnly||announced!==undefined)) throw Error('Invalid automatic GPU pool request');
+    let remoteWorkers=elastic?[]:peerWorkers(announced,member.request.linuxDevices,profile);
     const {promise,resolve:start}=Promise.withResolvers();
     if(cacheOnly&&(!automatic||syncOnly||allowInference!==true)) throw Error('Invalid cache-only session');
     if(resident&&(!extended||!cacheOnly)) throw Error('Resident worker needs a verified cache-only session');
     const shareReports=offers===1&&!opts['no-report'];
     const gone=Promise.withResolvers();
-    const current={gone:gone.promise,socket,limits,formats,workers:remoteWorkers,cacheOnly,extended,resident,tail,requests:0,status:cacheOnly?'verifying':'syncing',allowInference:allowInference===true&&!syncOnly,start,...(layers&&{layers}),
+    const current={elastic,gone:gone.promise,socket,limits,formats,workers:remoteWorkers,cacheOnly,extended,resident,tail,requests:0,status:cacheOnly?'verifying':'syncing',allowInference:allowInference===true&&!syncOnly,start,...(layers&&{layers}),
       id,read,enrolled:member.request.linuxDevices,shareReports,syncOnly:syncOnly===true,held:[],...(theirMarks&&allowInference===true&&{marks:theirMarks}),
       // It understands a session with other machines, probes and late layers.
-      ...(canChain===1&&layers&&{chain:true})};
+      ...(canChain===1&&layers&&!elastic&&{chain:true})};
     live.set(id,current);
     const disconnected=()=>{current.disconnected=true;current.start(null);};
     socket.once('close',disconnected);
@@ -678,7 +702,7 @@ export async function startServer(opts,{sendFiles=sendLayers,sendLayer=sendLayer
       const file=join(store,id+'.local.json');
       await save(file,cfg);
       await put(socket,{accepted:true,windowsDevice,profile,cacheOnly,routing:automatic?1:0,sessionVersion:extended?2:1,resident,rebalance:reviewEnabled?1:0,fullSync,tail,
-        ...(layers&&{layerFiles:1,windowsWorkers}),...(shareReports&&{report:1}),...(linked===1&&{link:1}),...(current.chain&&{chain:1})});
+        ...(layers&&{layerFiles:1,windowsWorkers}),...(elastic&&{elastic:1}),...(shareReports&&{report:1}),...(linked===1&&{link:1}),...(current.chain&&{chain:1})});
       if(!syncOnly) {
         // An older worker has no say. Only a setting made here counts then.
         const code=[id,member.fingerprint];
@@ -696,6 +720,7 @@ export async function startServer(opts,{sendFiles=sendLayers,sendLayer=sendLayer
           const [local,remote]=await Promise.all([prepareLayers(cfg),get(read,600000)]);
           if((remote.tail??false)!==tail||remote.cached!==true||!Number.isFinite(remote.verifyMs)||remote.verifyMs<0) throw Error('Missing verified worker cache');
           layers.remoteFrom=heldRange(remote.held,true);
+          if(elastic&&(layers.remoteFrom!==0||layers.localTo!==everyLayer.length)) throw Error('Automatic GPU pools require all 28 layer files on each site');
           current.held=remote.held;
           current.cache=cache=local;
           current.transfer={mode:'cache-only',transferredBytes:0,windowsVerifyMs:local.verifyMs,linuxVerifyMs:remote.verifyMs};
@@ -756,22 +781,42 @@ export async function startServer(opts,{sendFiles=sendLayers,sendLayer=sendLayer
       await put(socket,{tokens:task.tokens,...(extended&&{capacity,warmPrefix}),
         ...(draftMode!=='fixed'&&{draftMode}),
         ...((rows!==defaultRows||pipeline>legacyPipeline)&&{rows,pipeline})});
-      let placement,activeReturn;
+      let placement,activeReturn,pool,learned;
       async function resources() {
-        const [local,remote]=await Promise.all([probe({...cfg,...choice}),get(read,120000)]);
+        const [local,remote]=await Promise.all([probe({...cfg,...choice}),get(read,elastic?600000:120000)]);
+        if(elastic){
+          const host=validateInventory(remote.devices,remote.workers,profile);
+          current.available=host.map(d=>d.id);
+          return {tokens:task.tokens,profile,layers,devices:[{...local[0],worker:workers[0],
+              layerMs:layerCosts(layerMs,cards,rows)[local[0].id]??local[0].layerMs},...host],
+            outputCap:capacity,rows,draftMode,flexible:true,fullCache:true,returnHead:current.session.returnMode==='head'};
+        }
         if(!Array.isArray(remote.devices)||remote.devices.length!==cfg.linuxDevices.length||
            remote.devices.some((d,i)=>d?.id!==cfg.linuxDevices[i])) throw Error('Wrong enrolled GPU order');
-        const costs=layerCosts(opts['layer-ms'],cards,rows);
-        return {tokens:task.tokens,profile,devices:[...local.map(d=>({...d,layerMs:costs[d.id]})),...remote.devices].map((d,i)=>({...d,worker:[...workers,...remoteWorkers][i]})),outputCap:capacity,rows,draftMode,flexible:extended,fullCache,...(layers&&{layers}),returnHead:current.session.returnMode==='head'};
+        const costs=layerCosts(layerMs,cards,rows);
+        const devices=[...local.map(d=>({...d,layerMs:costs[d.id]})),...remote.devices]
+          .map((d,i)=>({...d,worker:[...workers,...remoteWorkers][i]}));
+        // A fresh memory probe after unloading must use the same calibration
+        // that justified the move. It is scoped to this fixed connection.
+        if(remote.devices.some(d=>d.layerMs!==undefined)) learned=undefined;
+        if(learned) devices.forEach((d,i)=>{d.layerMs=learned[i];});
+        return {tokens:task.tokens,profile,devices,outputCap:capacity,rows,draftMode,flexible:extended,fullCache,...(layers&&{layers}),returnHead:current.session.returnMode==='head'};
       }
       async function place(reload) {
         const options=await resources();
-        placement=reviewEnabled?chooseAfterUnload(options):chooseGpuLayout(options);
+        if(elastic){
+          pool=planInventory(options,pool,false);
+          placement=pool.plan;
+          current.activeDevices=pool.active.slice(1).map(d=>d.id);
+          current.omitted=placement.omitted;
+          current.workers=remoteWorkers=pool.active.slice(1).map(d=>d.worker);
+        } else placement=reviewEnabled?chooseAfterUnload(options):chooseGpuLayout(options);
+        if(learned&&!elastic) placement.timingSource='resident-prompt';
         current.layerCounts=placement.layerCounts;
         if(reload) current.review={...current.review,to:placement.layerCounts};
         log('Placement '+id+' '+JSON.stringify(placement));
         activeReturn=current.session.returnMode;
-        await deliver(current,{layerCounts:placement.layerCounts,...(tail&&{returnMode:activeReturn})},everyLayer.slice(placement.layerCounts.slice(0,cards.length).reduce((a,b)=>a+b,0)));
+        await deliver(current,{layerCounts:placement.layerCounts,...(elastic&&{active:current.activeDevices}),...(tail&&{returnMode:activeReturn})},everyLayer.slice(placement.layerCounts.slice(0,cards.length).reduce((a,b)=>a+b,0)));
       }
       if(automatic) await place(false);
       // The native stream stays open across requests. Only the local admin
@@ -797,7 +842,8 @@ export async function startServer(opts,{sendFiles=sendLayers,sendLayer=sendLayer
         return {...next,requestedAt:performance.now()};
       }
       for(;;) {
-        const channel={socket,read,cache,placement,choice,...(layers&&{layerFiles:true,windowsWorkers}),workers,peerWorkers:remoteWorkers,returnMode:activeReturn,layerCounts:placement?.layerCounts,
+        const channel={socket,read,cache,placement,choice:elastic?{...choice,linuxDevices:current.activeDevices}:choice,
+          ...(elastic&&{linuxDevices:current.activeDevices}),...(layers&&{layerFiles:true,windowsWorkers}),workers,peerWorkers:remoteWorkers,returnMode:activeReturn,layerCounts:placement?.layerCounts,
           transfer:current.requests?null:current.transfer,requestedAt,placementMs:performance.now()-requestedAt,
           capacity,warmPrefix,rows,pipeline,draftMode,resident,completed:current.requests,review:current.review,
           report:runReports(opts,state,shareReports),link:current.link,linkFormat:task.linkFormat,
@@ -805,7 +851,21 @@ export async function startServer(opts,{sendFiles=sendLayers,sendLayer=sendLayer
         if(reviewEnabled) channel.rebalance=async()=>{
           const start=performance.now();
           await cache.recheck?.();
-          const review=reviewResident(await resources(),placement);
+          // One calibration at most. Never revise a supplied timing vector,
+          // extrapolate across memberships or retain a previous client's data.
+          if(!elastic&&!learned&&opts['layer-ms']===undefined) {
+            learned=residentCosts(placement,channel.recorder?.promptSample,rows,workers.length);
+            if(learned) log('Automatic resident prompt ms per routed layer '+JSON.stringify(learned));
+          }
+          const snapshot=await resources();
+          let review;
+          if(elastic){
+            const trial=planInventory(snapshot,pool,true);
+            current.omitted=trial.plan.omitted;
+            review={from:placement.layerCounts,to:trial.plan.layerCounts,reload:trial.moved,
+              reason:trial.changed?'membership':trial.moved?'balance':'keep',
+              freeBytes:snapshot.devices.map(d=>d.freeBytes)};
+          } else review=reviewResident(snapshot,placement);
           if(activeReturn!==current.session.returnMode) {
             review.reload=true;
             review.reason='return-mode';
@@ -920,7 +980,28 @@ async function dial(target,pin,keys,cacheOnly=false,localAddress=undefined) {
   } catch(e) {socket.destroy();throw e;}
 }
 
-export async function joinServer(opts,{receiveFiles=receiveLayers,receiveLayer=receiveLayerFiles,run=runSite,probe=placementDevices,prepare=prepareCache,prepareLayers=prepareLayerCache,resolveLocal=localWorkers,marks=cardMarks,time=layerTime,log=console.log}={}) {
+// A failed request is never replayed. Reconnect only an already enrolled
+// pool after transient worker or connection loss. Configuration and trust
+// failures are terminal, as is an explicit successful release.
+export async function watchElastic(opts,{join=joinServer,sleep=pause,log=console.error}={}) {
+  if(!opts['auto-gpus']||opts.join) throw Error('Reconnection requires --worker --auto-gpus');
+  let delay=1000;
+  for(;;) {
+    try {return await join(opts);}
+    catch(error) {
+      const transient=['ECONNRESET','EPIPE','ETIMEDOUT','ECONNREFUSED','ENETUNREACH','EHOSTUNREACH'].includes(error.code)||
+        ['Unexpected EOF in expert channel','The connection ended before the report','GPU site connection closed',
+         'GPU PCI assignment changed after placement','No eligible workers or invalid host inventory'].includes(error.message)||
+        error.cause?.message==='Unexpected EOF in expert channel';
+      if(!transient||process.exitCode) throw error;
+      log('Pool disconnected. '+error.message+'. Retrying discovery in '+delay+' ms. No request will be replayed.');
+      await sleep(delay);
+      delay=Math.min(15000,delay*2);
+    }
+  }
+}
+
+export async function joinServer(opts,{receiveFiles=receiveLayers,receiveLayer=receiveLayerFiles,run=runSite,probe=placementDevices,prepare=prepareCache,prepareLayers=prepareLayerCache,resolveLocal=localWorkers,marks=cardMarks,time=layerTime,discover=discoverLinuxGpus,log=console.log}={}) {
   const model=gpuModel(opts.profile),{id:profile}=model;
   const modelDir=opts['model-dir']===undefined?undefined:resolve(opts['model-dir']);
   const state=resolve(opts.state??defaultState);
@@ -941,7 +1022,12 @@ export async function joinServer(opts,{receiveFiles=receiveLayers,receiveLayer=r
   if(resident&&!cacheOnly) throw Error('--resident needs --cache-only and --allow-inference');
   if(cacheOnly&&(!opts['allow-inference']||!existsSync(file)||opts.join))
     throw Error('--cache-only needs --worker --allow-inference and an existing enrollment');
-  const choice=chosenWorkers(opts),bindings=siteBindings(opts);
+  const elastic=opts['auto-gpus']===true;
+  if(elastic&&(opts.join||!cacheOnly||!resident||!tail||!nativeExperts(profile)||
+      opts['layer-ms']!==undefined||opts['linux-devices']!==undefined||
+      (opts.backend!==undefined&&opts.backend!=='native')||(opts.experts!==undefined&&opts.experts!=='int8')))
+    throw Error('--auto-gpus requires an enrolled native MXFP4 worker with --tail --resident --cache-only --allow-inference');
+  const choice=elastic?{backend:'native',experts:'int8'}:chosenWorkers(opts),bindings=siteBindings(opts);
   let saved;
   if(existsSync(enrollment)) {
     saved=await json(enrollment);
@@ -976,19 +1062,21 @@ export async function joinServer(opts,{receiveFiles=receiveLayers,receiveLayer=r
   // Resolve before connecting. A worker that only syncs needs no GPU.
   const local={site:'linux',profile,linuxDevices:request.linuxDevices,...choice};
   siteChoice(local);
-  const resolved=opts['allow-inference']?await resolveLocal(local):undefined,workers=resolved?.map(workerSummary);
-  let layerMs=opts['layer-ms'];
-  if(resolved&&layerMs===undefined) {
-    const kept=join(state,'layer-ms.local.json');
-    if(resolved.some(w=>w.measure)) log('Checking the layer time of the local GPUs. The first time takes a few minutes.');
-    const measured=await measuredLayers(resolved,existsSync(kept)?await json(kept):{},time);
-    if(measured) {
-      await save(kept,measured.times);
-      layerMs=measured.value;
-      log('Measured ms per routed layer for 8:16 rows '+layerMs);
-    }
+  const resolved=opts['allow-inference']&&!elastic?await resolveLocal(local):undefined,workers=resolved?.map(workerSummary);
+  const layerMs=await siteTimes(state,resolved,opts['layer-ms'],time,log);
+  const capFile=join(state,'vram.local.json'),timesFile=join(state,'layer-ms.local.json');
+  // A pool may include newly arrived or temporarily absent device IDs.
+  // Limits remain local and are filtered again after subset selection.
+  if(elastic&&opts['vram-limit']!==undefined) await save(capFile,parseVramLimit(opts['vram-limit']));
+  const budget=elastic?{}:await operatorBudget(state,opts['vram-limit'],{site:'linux',linuxDevices:request.linuxDevices});
+  const savedTimes=elastic&&existsSync(timesFile)?await json(timesFile):{};
+  async function scan(rows,residentProbe,connected=true) {
+    const limits=existsSync(capFile)?await json(capFile):{};
+    const prior=JSON.stringify(savedTimes);
+    const cards=await inventory({discover,profile,limits,time,saved:savedTimes,log,rows,connected,resident:residentProbe});
+    if(JSON.stringify(savedTimes)!==prior) await save(timesFile,savedTimes);
+    return cards;
   }
-  const budget=await operatorBudget(state,opts['vram-limit'],{site:'linux',linuxDevices:request.linuxDevices});
   const links={bindings,peers:await operatorPeers(state,opts)};
   // With both addresses named, the system's own route decides which one is used.
   const named=Object.values(bindings),source=named.length===1?named[0]:undefined;
@@ -1020,11 +1108,19 @@ export async function joinServer(opts,{receiveFiles=receiveLayers,receiveLayer=r
   }
 
   const ownMarks=opts['allow-inference']?await marks(local,pin).catch(()=>undefined):undefined;
+  // Measure cold cards before starting the connection timeout. At each
+  // request we probe again, even if the worker sat idle for a long time.
+  if(elastic) {
+    if(held.length!==everyLayer.length) throw Error('Automatic GPU pools require all 28 cached MXFP4 layers');
+    await scan(16,false,false);
+  }
   const {socket,read}=await dial(target,pin,await credentials(tls,'linux'),cacheOnly,source);
   try {
     const allowInference=Boolean(opts['allow-inference']);
-    await put(socket,{id,allowInference,syncOnly:Boolean(opts['sync-only']),profile,routing:1,sessionVersion:2,resident,rebalance:resident?1:0,fullSync:fullSync&&linuxCount===2,tail,...(workers&&{workers}),
-      ...(offered&&{layerFiles:1}),...(!opts['no-report']&&{report:1}),...(allowInference&&{link:1,formats:packedFormats}),...(offered&&{chain:1}),...(ownMarks&&{marks:ownMarks}),
+    await put(socket,{id,allowInference,syncOnly:Boolean(opts['sync-only']),profile,routing:1,sessionVersion:2,resident,rebalance:resident?1:0,fullSync:fullSync&&linuxCount===2,tail,...(elastic&&{elastic:1}),...(workers&&{workers}),
+      ...(offered&&{layerFiles:1}),...(!opts['no-report']&&{report:1}),...(allowInference&&{link:1,formats:packedFormats}),
+      // A session of three or more plans with fixed GPUs per machine.
+      ...(offered&&!elastic&&{chain:1}),...(ownMarks&&{marks:ownMarks}),
       batch:{rows:maxRows,depth:maxPipeline,drafts:maxGpuDraft,ahead:1}});
     const accepted=await get(read);
     if((accepted.profile??'iq2')!==profile)
@@ -1038,6 +1134,7 @@ export async function joinServer(opts,{receiveFiles=receiveLayers,receiveLayer=r
     const windowsWorkers=layers?accepted.windowsWorkers:[],canChain=layers&&accepted.chain===1;
     if(want&&want.at(-1)!==27&&!canChain) throw Error('The coordinator accepts only --layers FIRST-28');
     if(!Array.isArray(windowsWorkers)) throw Error('Unexpected coordinator GPUs');
+    if((accepted.elastic??0)!==Number(elastic)) throw Error('Automatic GPU pools need matching software on both sites');
     if((accepted.tail??false)!==tail) throw Error('Tail requires alpha.11 on both sites');
     if((accepted.fullSync??false)!==(fullSync&&linuxCount===2)) throw Error('Full-cache sync needs alpha.7 or newer at both sites');
     let cfg=await json(file);
@@ -1080,8 +1177,11 @@ export async function joinServer(opts,{receiveFiles=receiveLayers,receiveLayer=r
       await put(socket,{held,want,devices});
       const {assigned}=await get(read,600000);
       heldRange(assigned,true);
+      const requested=tailSync?[]:want;
+      if(requested&&(assigned.length!==requested.length||assigned.some((p,i)=>p!==requested[i])))
+        throw Error('Coordinator changed the requested layer range');
       log('Assigned layers '+layerRange(assigned)+'. Receiving the files that are missing here.');
-      result=await receiveLayer(socket,read,dir,{profile},progress());
+      result=await receiveLayer(socket,read,dir,{profile,assigned,held},progress());
       log('Synchronized '+id+'. Received '+result.transferredBytes+' bytes. Reused '+result.reusedBytes+'.');
     } else if(cacheOnly) {
       cache=await prepare(cfg,model.head,reviewEnabled,tail);
@@ -1122,40 +1222,52 @@ export async function joinServer(opts,{receiveFiles=receiveLayers,receiveLayer=r
     if(layerMs!==undefined&&!Object.keys(costs).length) log('No '+rows+'-row --layer-ms. Placing layers without timings.');
     if(warmPrefix!==0&&(!Number.isSafeInteger(warmPrefix)||warmPrefix<=2048||
        warmPrefix!==Math.min(task.tokens,plan.context-gpuWarmReserve(plan.maxDraft)))) throw Error('Invalid coordinator warm-up prefix');
-    async function reportDevices() {
+    let cards;
+    async function reportDevices(residentProbe=false) {
+      if(elastic) {
+        cards=await scan(rows,residentProbe);
+        return put(socket,{devices:cards.map(({worker,...d})=>d),workers:cards.map(d=>d.worker)});
+      }
       const devices=(await probe({...cfg,...choice})).map(d=>({...d,layerMs:costs[d.id]}));
       requireTimings(devices,rows);
       await put(socket,{devices});
     }
     async function rebalance() {
       await cache.recheck?.();
-      await reportDevices();
+      await reportDevices(true);
       const {reload}=await get(read,120000);
       if(typeof reload!=='boolean') throw Error('Missing resident placement decision');
       return reload;
     }
     for(;;) {
-      let layerCounts,returnMode,fetch;
+      let layerCounts,returnMode,fetch,active,selection;
       if(accepted.routing===1) {
         await reportDevices();
-        ({layerCounts,returnMode,fetch=[]}=await get(read,120000));
+        ({layerCounts,returnMode,fetch=[],active}=await get(read,120000));
+        if(elastic) selection=selectInventory(cards,active);
+        else if(active!==undefined) throw Error('Unexpected GPU selection');
         // Every machine of a chain learns the mode. Only the last one needs the tail.
         if(tail||chain?!['full','head'].includes(returnMode):returnMode!==undefined)
           throw Error('Unexpected GPU return mode');
         if(returnMode==='head'&&((last&&(!tail||!reviewEnabled))||pipeline<=1)) throw Error('Invalid head return session');
         if(!Array.isArray(layerCounts)) throw Error('Missing GPU placement');
         if(!layers&&nativeExperts(profile)&&layerCounts[0]<7&&(!reviewEnabled||!cache?.fullCache)) throw Error('GPU placement exceeds verified cache');
-        gpuPlan(task.tokens,remoteCount,profile,layerCounts,capacity,rows,draftMode,returnMode==='head',[],undefined,layerOptions);
+        const count=elastic?active.length:remoteCount;
+        gpuPlan(task.tokens,count,profile,layerCounts,capacity,rows,draftMode,returnMode==='head',[],undefined,layerOptions);
         heldRange(fetch,true);
         if(fetch.length) {
           if(!canChain||cacheOnly) throw Error('Unexpected layer transfer');
+          // Only layers of this machine's own place in the plan.
+          const own=chainParts({layerCounts,boxes:chain?.boxes??[request.linuxDevices],devices:Array(1+windowsWorkers.length).fill({box:0})})[(chain?.box??1)-1];
+          if(fetch.some(p=>!own.includes(p))) throw Error('Transfer does not match the assigned layers');
           log('Receiving layers '+layerRange(fetch)+' for this session.');
-          await receiveLayer(socket,read,dir,{profile},progress());
+          await receiveLayer(socket,read,dir,{profile,assigned:fetch},progress());
         }
         log('Routed layers '+layerCounts.join('/')+(chain?'. This is machine '+chain.box+' of '+chain.boxes.length:''));
       }
       const result=await run({config:file,execute:true,tokens:task.tokens},
-        {socket,read,cache,choice,workers,...(layers&&{layerFiles:true,windowsWorkers}),...(chain&&{chain:{boxes:chain.boxes,box:chain.box},beat:true}),layerCounts,returnMode,capacity,warmPrefix,rows,pipeline,draftMode,resident,rebalance:reviewEnabled?rebalance:undefined,
+        {socket,read,cache,choice:selection?.choice??choice,workers:selection?.workers??workers,
+          ...(elastic&&{linuxDevices:active,localPci:selection.pci}),...(layers&&{layerFiles:true,windowsWorkers}),...(chain&&{chain:{boxes:chain.boxes,box:chain.box},beat:true}),layerCounts,returnMode,capacity,warmPrefix,rows,pipeline,draftMode,resident,rebalance:reviewEnabled?rebalance:undefined,
           report:runReports(opts,state,accepted.report===1,true),link,legacyLinkReport:accepted.report===1&&accepted.link!==1});
       if(!result?.reload) break;
       if(!reviewEnabled) throw Error('Unexpected placement restart');

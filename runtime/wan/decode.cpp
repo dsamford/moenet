@@ -393,7 +393,9 @@ struct Engine {
             head->reset();
         }
         tokens history(llama_n_ctx(ctx));
-        const int n=llama_tokenize(vocab,str.data(),int(str.size()),history.data(),int(history.size()),true,false);
+        // Only the explicitly templated Nano instruction fixtures use control tokens.
+        const bool instructed=str.rfind("[MODEL_SETTINGS]",0)==0;
+        const int n=llama_tokenize(vocab,str.data(),int(str.size()),history.data(),int(history.size()),true,instructed);
         require(n>0 && n<=int(llama_n_ctx(ctx))-cap,"prompt plus output cap exceeds context or tokenization failed");
         history.resize(n);
         const char *stage=std::getenv("MOENET_PREFIX_CHECK");
@@ -652,6 +654,8 @@ struct Engine {
         std::ostringstream listed;
         for(size_t i=0;i<hashes.size();++i) listed<<(i?",":"")<<'"'<<hashes[i]<<'"';
         std::cout<<std::setprecision(10)<<"{";
+        if(extend) std::cout<<"\"extendPolicyVersion\":2,";
+        if(instructed) std::cout<<"\"instructionTemplateVersion\":1,";
         if(stage) std::cout<<"\"prefixes\":["<<prefixes.str()<<"],";
         if(head) head->native.evidence(std::cout,head->sync_rows);
         if(net) std::cout<<"\"cost\":{\"fixedUs\":"<<cost.fixed_us<<",\"rowUs\":"<<cost.row_us
@@ -760,7 +764,7 @@ int main(int argc,char **argv) {
                  <<",\"cpuProfile\":\""<<profile<<"\""
                  <<",\"headBytes\":"<<(head?llama_model_size(head->model.get()):0)
                  <<",\"sendAhead\":"<<(split && moenet_native::send_ahead()?"true":"false")
-                 <<",\"trueAheadVersion\":1,\"shadowReplayVersion\":1,\"extendPolicyVersion\":1,\"costPolicyVersion\":2"
+                 <<",\"trueAheadVersion\":1,\"shadowReplayVersion\":1,\"extendPolicyVersion\":2,\"instructionTemplateVersion\":1,\"costPolicyVersion\":2"
                  <<",\"rollbackWindow\":"<<llama_n_rs_seq(ctx.get())
                  <<",\"returnHead\":"<<(return_head?"true":"false")
                  <<",\"gpuGuard\":"<<(strict?1:0)

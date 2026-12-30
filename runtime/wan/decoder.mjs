@@ -55,6 +55,10 @@ export function validate(row,k,cap,rollback=mtp.width,returnHead=false,costForma
   const mode=methodFor(k);
   const pattern=aheadPattern(k);
   const extending=mode==='extend';
+  // Archived v1 reports omitted this field. A live v2 decoder must echo it.
+  const extensionVersion=row.extendPolicyVersion===undefined?1:row.extendPolicyVersion;
+  if(extending?![1,2].includes(extensionVersion):row.extendPolicyVersion!==undefined)
+    throw Error('Unexpected history extension version');
   if(extending&&rollback!==maxGpuDraft) throw Error('Extend policy requires seven rollback slots');
   if(mode==='cost'&&rollback!==maxGpuDraft) throw Error('Cost policy requires seven rollback slots');
   const wan=mode==='cost'?wanCost(returnHead,costFormat):mode==='wan'?wanDepth():mode==='marginal'||mode==='history'?wanMarginal(returnHead):null;
@@ -128,7 +132,7 @@ export function validate(row,k,cap,rollback=mtp.width,returnHead=false,costForma
           const mtpRows=extending?Math.min(4,s.draft):s.draft;
           if(extending) {
             const prefix=guesses.slice(0,mtpRows);
-            const suffix=row.eog.includes(prefix.at(-1))?[]:aheadSuffix(tokens.slice(0,emitted),prefix,limit);
+            const suffix=row.eog.includes(prefix.at(-1))?[]:aheadSuffix(tokens.slice(0,emitted),prefix,limit,extensionVersion);
             if(s.extendProposed!==suffix.length||s.extendAccepted!==Math.max(0,s.accepted-mtpRows)||
                s.draft!==mtpRows+suffix.length||suffix.some((t,j)=>guesses[mtpRows+j]!==t))
               throw Error('Draft inconsistent with verified extending suffix');
@@ -365,13 +369,15 @@ export async function openDecoder(file,threads,cluster,head,inputs=prompts,conte
       const shadow=k==='prefix-replay'&&oracle?.shadowDraft===true;
       if(replayLab&&k!=='prefix-replay') throw Error('Replay probe requires a replay tape');
       if(shadow&&ready.shadowReplayVersion!==1) throw Error('Rebuild the Windows decoder for shadow replay');
-      if(k==='extend'&&ready.extendPolicyVersion!==1) throw Error('Rebuild the Windows decoder for --draft extend');
+      if(k==='extend'&&ready.extendPolicyVersion!==2) throw Error('Rebuild the Windows decoder for --draft extend');
       if(k==='cost'&&ready.costPolicyVersion!==2)
         throw Error('Rebuild the Windows decoder for --draft cost');
       if(busy||!Object.hasOwn(inputs,workload)||!Number.isInteger(depth)||depth<0||depth>(head?maxDraft:16)||
          (head&&!strict&&(deep(k)||depth>mtp.width))||(aheadPattern(k)&&!sendAhead)||
          (!head&&typeof k!=='number')||
          !Number.isInteger(cap)||cap<2||cap>4096) throw Error('Invalid decoder request');
+      const instructed=inputs[workload].startsWith('[MODEL_SETTINGS]');
+      if(instructed&&ready.instructionTemplateVersion!==1) throw Error('Rebuild the decoder for Nano instruction templates');
       busy=true;
       completed=0;
       try{
@@ -392,6 +398,8 @@ export async function openDecoder(file,threads,cluster,head,inputs=prompts,conte
         const line=(shadow?'-11':command)+' '+cap+' '+args+inputs[workload]+'\n';
         if(!child.stdin.write(line)) await once(child.stdin,'drain');
         const row=await read();
+        if(k==='extend'&&row.extendPolicyVersion!==2) throw Error('Missing extension policy evidence');
+        if(row.instructionTemplateVersion!==(instructed?1:undefined)) throw Error('Invalid instruction template evidence');
         checkDraftStats(row,cuda);
         if(usesCost(k)&&Object.keys(price).some(key=>price[key]!==row.cost?.[key]))
           throw Error('Native cost input mismatch');

@@ -3,7 +3,7 @@
 // card, add a line. No other file names one, except the llama.cpp worker's own
 // guard (native-backend.hpp) for a card that may also run `vulkan`.
 //
-// card      name in messages. Two cards with the same name count as equally fast
+// card      name in messages and for untimed fallback grouping
 // site      windows is the coordinator, linux is a worker. The names are part of
 //           the protocol and say nothing about the operating system of a worker
 // os        systems a worker card may run on. Only linux where it is missing
@@ -13,21 +13,19 @@
 // workers   what the operator may choose with --backend
 // backend   native library, and `arch`, the chip name which that library reports
 // reserve   memory a native worker needs beside its own buffers, in MiB
-// measure   no layer time is known, so a worker times the card before its first
-//           session
 const cards=[
   {card:'RTX 5090',site:'windows',name:/RTX 5090(?!\d)/,workers:['vulkan','native'],backend:'cuda',reserve:768},
   {card:'R9700',site:'linux',name:/R9700(?!\d)/,workers:['vulkan','native'],backend:'hip',arch:'gfx1201',reserve:768},
   // MI50, MI60, Radeon VII, Radeon Pro VII. The kernels depend on the chip only.
   // The reserve is the R9700's, not measured here.
-  {card:'Vega 20',site:'linux',pci:/^1002:66a[0-47f]$/,workers:['native'],backend:'hip',arch:'gfx906',reserve:768,measure:true},
+  {card:'Vega 20',site:'linux',pci:/^1002:66a[0-47f]$/,workers:['native'],backend:'hip',arch:'gfx906',reserve:768},
   // Desktop cards only. The D and laptop models have other PCI IDs in NVIDIA's list:
   // https://download.nvidia.com/XFree86/Linux-x86_64/610.57.04/README/supportedchips.html
   // No RTX 5080 has run this yet, so its reserve is the general one.
-  {card:'RTX 5080',site:'linux',os:['linux','win32'],pci:/^10de:2c02$/,workers:['native'],backend:'cuda',arch:'sm_120',reserve:768,measure:true},
-  {card:'RTX 4090',site:'linux',pci:/^10de:2684$/,workers:['native'],backend:'cuda',arch:'sm_89',reserve:768,measure:true},
-  {card:'Arc Pro B50',site:'linux',pci:/^8086:e212$/,workers:['native'],backend:'sycl',arch:'intel_gpu_bmg_g21',reserve:512,measure:true},
-  {card:'Arc Pro B70',site:'linux',pci:/^8086:e223$/,workers:['native'],backend:'sycl',arch:'intel_gpu_bmg_g31',reserve:512,measure:true}
+  {card:'RTX 5080',site:'linux',os:['linux','win32'],pci:/^10de:2c02$/,workers:['native'],backend:'cuda',arch:'sm_120',reserve:768},
+  {card:'RTX 4090',site:'linux',pci:/^10de:2684$/,workers:['native'],backend:'cuda',arch:'sm_89',reserve:768},
+  {card:'Arc Pro B50',site:'linux',pci:/^8086:e212$/,workers:['native'],backend:'sycl',arch:'intel_gpu_bmg_g21',reserve:512},
+  {card:'Arc Pro B70',site:'linux',pci:/^8086:e223$/,workers:['native'],backend:'sycl',arch:'intel_gpu_bmg_g31',reserve:512}
 ];
 const defaultReserve=768;
 
