@@ -50,8 +50,11 @@ sudo usermod -a -G render,video "$LOGNAME"   # then log in again
 
 ## In moenet
 
-`--backend native` selects this backend for an Arc Pro B50, which is recognised by its PCI ID (8086:e212). Vulkan workers are not
-offered for it, and other Intel cards are refused until someone has tested them.
+`--backend native` selects this backend for an Arc Pro B50 or an Arc Pro B70, which are recognised by their PCI IDs (8086:e212 and
+8086:e223). Vulkan workers are not offered for them, and other Intel cards are refused until someone has tested them.
+
+- **A B70 can be the only worker card.** It then holds 14 of the 28 routed layers and the tail, for which the driver counted
+  24.6 GiB with 16,384 prompt tokens. Mesa may list the card as "Intel(R) Graphics (BMG G31)".
 
 - **A B50 needs a second card in the same Linux machine for now**, for example an R9700. With 16 GB it holds 7 of the 28 routed
   layers, and a single RTX 5090 cannot hold the other 21.
@@ -167,7 +170,8 @@ and bmg_g21.
 | Card | State |
 |---|---|
 | Arc Pro B50 (bmg_g21), Linux, Level Zero driver 1.18.40196 | Both paths tested on the card. The matrix path also ran in a session beside an R9700 |
-| bmg_g31, Lunar Lake | Compiled only. The same two paths ran on the B50 |
+| Arc Pro B70 (bmg_g31), Linux, the same driver | Both paths tested on the card. The matrix path also ran in a session as the only worker card |
+| Lunar Lake | Compiled only. The same two paths ran on the B50 and B70 |
 | Alchemist (dg2) | Compiled only. The baseline ran on the B50; the 8-wide matrix kernels have never run |
 | Xe-LP (tgl, rkl, adl, dg1) | Compiled only. The baseline ran on the B50 |
 | Windows, any card | **Untested.** `build.ps1` and the Windows build have never been run |
@@ -227,7 +231,33 @@ half a second, the card's memory was free again and the small self-test passed.
 
 Not tested: a session over the internet, a B50 with more than 7 layers, several B50s, and a B50 next to an MI50.
 
-### Speed
+## Results on the B70, 2026-12-30
+
+The released library, on a card that another program shared. Both paths, checked as on the B50:
+
+| Weights | Blocks | Rows | Checks failed |
+|---|---|---|---|
+| generated, full size | 4 blocks | generated, attention also at position 32,767 | 0 of 286 |
+| generated, `--small` | 4 blocks | generated | 0 of 292 |
+| calibrated | 3-11 | generated | 0 of 672 |
+| calibrated | 20-28 | recorded | 0 of 672 |
+| calibrated | 22 | recorded, 2,304 rows, past the point where keys are selected | 0 of 114 |
+
+The self-test found the same 21 planted errors on this card, again the last one only without `--small`.
+
+One lab session with packaged files ran through registration, approval, file check, timing and planning, with 16,384-token prompts and
+256 output tokens. The B70 was the only worker card, with 14 routed layers and the tail. A Linux build of the coordinator on an R9700 stood in
+for the Windows site, without network delay.
+
+- Four requests, alternating between `float32` and `int8` on the link: all 256 checkpoint tokens and all output tokens equal the session on R9700s
+  only. Repeats are bit-identical per link format. 58 or 59 of the 76 or 77 drafting rounds rejected part of the draft.
+- 472 to 480 tokens per second in the prompt and 55 to 62 in the output. The machine was running other work.
+- A batch took 31 to 32 ms for 16 rows and 18.8 ms for 5 (medians for the 14 layers and the tail).
+- moenet's own timing before the session gave 1.60 ms per routed layer for 8 rows and 2.59 for 16.
+
+Not tested on the B70: a network delay, sending ahead, a lost connection, outputs above 256 tokens, and two Intel cards in one machine.
+
+### Speed on the B50
 
 Blocks 20 to 28 (7 routed layers, 2 of them with attention, 12.8 GB), public files. Recorded rows, repeated every 4,096, were
 decoded from position 0 to 30,959, with 30 timed batches per figure. The same program fed all three workers through the same
