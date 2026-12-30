@@ -852,7 +852,7 @@ export async function joinServer(opts,{receiveFiles=receiveLayers,receiveLayer=r
     const limits=existsSync(capFile)?await json(capFile):{};
     const prior=JSON.stringify(savedTimes);
     const cards=await inventory({discover,profile,limits,time,saved:savedTimes,refused,log,
-      test:(worker,limit)=>testLocal([worker],join(state,'self-test.local.json'),{log,limit}),rows,connected,resident:residentProbe});
+      test:(worker,mayTest)=>testLocal([worker],join(state,'self-test.local.json'),{log,mayTest}),rows,connected,resident:residentProbe});
     if(JSON.stringify(savedTimes)!==prior) await save(timesFile,savedTimes);
     return cards;
   }
