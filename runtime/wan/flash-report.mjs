@@ -13,7 +13,7 @@ const failedMs=5000,closingMs=60000;
 const cardIndex=(plan,id)=>plan.devices.findIndex(d=>d.id===id);
 
 // Everything about this site that doesn't change between requests.
-export function describeFlash(recorder,{config,plan,session,manifest,local,workers,gpus,stages,loadMs}) {
+export function describeFlash(recorder,{config,plan,session,manifest,local,workers,gpus,stages,loadMs,paths=[]}) {
   recorder.set({profile:'flash-mxfp4',context:session.context,rows:session.rows,pipeline:session.pipeline,draftMode:'fixed',
     policy:'fixed-'+session.mtpDepth,maxDraft:session.rollback,returnMode:'head',layerCounts:plan.layerCounts,
     ...(config.coordinator&&{outputCap:config.outputTokens})});
@@ -23,6 +23,7 @@ export function describeFlash(recorder,{config,plan,session,manifest,local,worke
     const {memory,pid}=stages[i],{peer}=memory,move=plan.expertMoves.find(m=>m.from===d.id);
     recorder.gpu(index,{device:d.deviceId,name:g.name,backend:w.backend,path:w.path,experts:w.experts,arch:w.arch,driver:w.driver,
       firstLayer:d.firstLayer,lastLayer:d.lastLayer,layers:d.lastLayer-d.firstLayer+1,totalBytes:g.totalBytes,freeAtLaunchBytes:g.freeBytes,
+      handoff:paths[i],
       weightBytes:memory.weights,stateBytes:memory.cache,scratchBytes:memory.scratch,loadMs:loadMs[i],
       ...(peer&&{moved:{to:cardIndex(plan,peer.device),layer:move.layer,firstExpert:move.firstExpert,weightBytes:peer.weights,scratchBytes:peer.scratch}})});
     recorder.process(pid);

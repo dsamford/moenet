@@ -32,12 +32,13 @@ export function hopTrace() {
         for(const [i,s] of b.stages.entries()) {
           const n=from[i],next=b.stages[i+1],key=name=>name+' '+b.rows+' '+s.id;
           add(key('compute'),n.decoded-n.checked);
-          add(key('toWorker'),n.body-s.start);
+          // With shared memory the parent isn't on the way.
+          if(!s.shared) add(key('toWorker'),n.body-s.start);
           add(key('inputCheck'),n.checked-n.body);
           add(key('outputCheck'),n.ready-n.decoded);
           add(key('toParent'),s.reply-n.ready);
           if(next&&!(idle.get(next.id)>s.reply)) {
-            add(key('parent'),next.start-s.reply);
+            if(!next.shared) add(key('parent'),next.start-s.reply);
             add(key('hop'),from[i+1].checked-n.decoded);
           }
           idle.set(s.id,s.reply);

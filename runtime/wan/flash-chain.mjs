@@ -160,7 +160,9 @@ export async function serveFlashHop(session,index,links,stages,{pipe,timeout=600
       if(!i) trace.begun=start;
       trace.ready=stageEnd[i]=end;
       const tail=last&&i===stages.length-1;
-      validateReply(expected,result,flashCodec.wireSize(info.rows,tail,'float32'));
+      // A stage that handed its batch on returns the header alone. Both workers checked the values.
+      if(stage.handsOn&&i===stages.length-1) throw Error('The last Flash stage cannot hand on');
+      validateReply(expected,result,stage.handsOn?16:flashCodec.wireSize(info.rows,tail,'float32'));
       return result;
     });
   });

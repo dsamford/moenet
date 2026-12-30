@@ -57,6 +57,7 @@ A Flash request over the [registration port](mistral-5-flash.md#start-over-the-r
 * The worker never learns the length of the prompt during a request. The combined report gets it from the coordinator. A worker's lone report shows prompt and output together.
 * When experts of a layer sit on another card, a line says which card keeps them and how much memory they take. Their computing time is part of the card that owns the layer. The native worker doesn't time them separately.
 * `Allocated by the native workers` lists weights, state and scratch memory of each card, also for cards without sensor readings. The decoder with its draft model is listed beside the coordinator's card.
+* `Hand-over from the card before` says which cards get their batches through [shared memory](mistral-5-flash.md#hand-over-between-local-cards) and which through the site process. With shared memory a card's time begins when the site process learns that the card before it has finished.
 * The coordinator measures the link before the first and after the last batch, while the decoder waits. The start takes about a dozen round trips once per request.
 * When the request fails before the handshake, only the coordinator writes a report. The worker had no part in it and keeps waiting.
 * Direct Flash chains with private links write no run report. `tools/gpu-telemetry.mjs --run` doesn't accept Flash reports.
