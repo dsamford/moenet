@@ -73,10 +73,10 @@ export function enrolledLink({socket,read,link,beat,beating,ready}) {
 const site=/^[A-Za-z0-9][A-Za-z0-9._-]{0,62}$/,digest=/^[a-f0-9]{64}$/;
 
 // The coordinator's side: which enrolled machines wait with a loaded Flash route.
-export function flashDesk({put,get,prove,classify,busy,beat,beating,run,log,loadTimeoutMs=loadMs}) {
+export function flashDesk({put,get,prove,classify,busy,beat,beating,run,log,introduce,loadTimeoutMs=loadMs}) {
   const waiting=new Map();
   async function worker(socket,read) {
-    const {id,site:name,fingerprint,version,marks}=await get(read);
+    const {id,site:name,fingerprint,version,marks,peerLinks}=await get(read);
     prove(socket,id);
     if(![1,2].includes(version)||typeof name!=='string'||!site.test(name)||typeof fingerprint!=='string'||!digest.test(fingerprint))
       throw Error('Invalid Flash request');
@@ -90,12 +90,13 @@ export function flashDesk({put,get,prove,classify,busy,beat,beating,run,log,load
       log('Refused Flash worker '+id+'. '+reason);
       return put(socket,{accepted:false,reason});
     }
-    const done=Promise.withResolvers(),entry={id,site:name,version,fingerprint,socket,status:'loading',done,marks};
+    const direct=Boolean(introduce&&version===2&&peerLinks===1);
+    const done=Promise.withResolvers(),entry={id,site:name,version,fingerprint,socket,status:'loading',done,marks,peerLinks:direct};
     waiting.set(id,entry);
     socket.once('close',()=>done.resolve());
     socket.once('end',()=>done.resolve());
     try {
-      await put(socket,{accepted:true,version});
+      await put(socket,{accepted:true,version,...(direct&&{peerLinks:1})});
       entry.path=enrolledLink({socket,read,link:await classify(socket,read,id),beat,beating});
       log('Flash worker '+id+' is loading route '+fingerprint);
       // get() skips heartbeats and restarts its per-read timeout at each one.
@@ -144,7 +145,9 @@ export function flashDesk({put,get,prove,classify,busy,beat,beating,run,log,load
     }
     for(const member of group) member.status='running';
     try {
-      const result=await run(config,snapshot,options,{path:entry.path,paths:entry.entries?.map(e=>e.path)});
+      const preparePeers=entry.entries&&introduce&&group.some(m=>m.peerLinks)?
+        session=>introduce(group,session,log):undefined;
+      const result=await run(config,snapshot,options,{path:entry.path,paths:entry.entries?.map(e=>e.path),preparePeers});
       for(const member of group) member.done.resolve();
       return result;
     } catch(e) {
@@ -168,7 +171,8 @@ export function flashDesk({put,get,prove,classify,busy,beat,beating,run,log,load
     entry.done.resolve();
   }
   return {worker,pick,start,has:id=>waiting.has(id),drop,
+    observations:id=>waiting.get(id)?.observed,
     leave:code=>Promise.all(Array.from(waiting.keys(),id=>drop(id,code))),
     uses:marks=>marks&&Array.from(waiting.values()).some(e=>e.marks?.some(m=>marks.includes(m))),
-    status:()=>Array.from(waiting.values(),({id,site,fingerprint,status,path})=>({id,site,fingerprint,status,link:path?.link}))};
+    status:()=>Array.from(waiting.values(),({id,site,fingerprint,status,path,peerLinks})=>({id,site,fingerprint,status,link:path?.link,...(peerLinks&&{peerLinks:true})}))};
 }

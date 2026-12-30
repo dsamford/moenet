@@ -464,7 +464,7 @@ export async function runFlashSite(config,snapshot,options,dependencies={}) {
     session.relay?Object.values(config.workers):undefined);
 }
 
-async function runSite(config,snapshot,options,{path,paths,qualification,again,loadOnly=false,verify=verifyFlashSite,probe=flashProbe,open=openStage,drive=decode},resident) {
+async function runSite(config,snapshot,options,{path,paths,preparePeers,qualification,again,loadOnly=false,verify=verifyFlashSite,probe=flashProbe,open=openStage,drive=decode},resident) {
   const {plan,session}=flashRoute(snapshot,options);
   const index=session.sites.findIndex(s=>s.id===config.site);
   if(index<0) throw Error('This site has no assigned Flash stages');
@@ -506,7 +506,7 @@ async function runSite(config,snapshot,options,{path,paths,qualification,again,l
     if(index===0) binding=flashCoordinatorOptions(config,session,flashDecoderBinding(local[0],gpus),workers,gpus);
     specs=local.map(d=>flashStageSpec(plan,session,d,workers,manifest,config.modelDir,config.threads));
   }
-  let listener,up,down,active,result,problem;
+  let listener,up,down,active,result,problem,peerHops;
   try {
     // Start from the tail. Only open a listener after all local GPUs are ready.
     for(const [i,spec] of specs.entries()) {
@@ -553,10 +553,16 @@ async function runSite(config,snapshot,options,{path,paths,qualification,again,l
         await path.ready?.();
         if(paths) {
           for(const p of paths) p.used=true;
+          // The workers have loaded. Complete every introduction before
+          // switching any enrolled stream to the binary Flash handshake.
+          peerHops=preparePeers?await preparePeers(session):session.sites.slice(2).map((s,i)=>({
+            from:session.sites[i+1].id,to:s.id,mode:'relay',reason:'not-enabled'}));
           const relays=await Promise.all(paths.map(async(p,i)=>{
             await flashHandshake(session,0,null,p.socket,deadline,()=>p.read,i+1);
             p.begun=true;
-            return {socket:p.socket,read:p.read,format:flashLinkSession(session,p.kind).format};
+            const hop=peerHops[i];
+            return {socket:p.socket,read:p.read,format:flashLinkSession(session,p.kind).format,
+              ...(hop?.mode==='direct'&&{direct:true,directFormat:hop.format})};
           }));
           active=flashLinkSession(session,path.kind);
           return {active,links:{relays,leave:error=>Promise.all(paths.map(p=>p.leave(error.part)))}};
@@ -565,6 +571,7 @@ async function runSite(config,snapshot,options,{path,paths,qualification,again,l
         if(index) up=path.socket;else down=path.socket;
       } else if(config.next) down=await dialChain(config.next);
       const links=await flashHandshake(session,index,up,down,...(path?[index?path.waitMs??flashWaitMs:undefined,()=>path.read,index]:[]));
+      if(path?.peers) Object.assign(links,path.peers);
       if(path) path.begun=true;
       // Nobody measures a private link, so both ends keep the exact values there.
       active=path?flashLinkSession(session,path.kind):typeof session.format==='string'?session:{...session,format:'float32'};
@@ -578,7 +585,7 @@ async function runSite(config,snapshot,options,{path,paths,qualification,again,l
         const {class:kind,reason,rttMs}=p.link;
         return {class:kind,reason,rttMs,format:flashLinkSession(session,p.kind).format};
       });
-      return {...r,link:links[0],...(paths&&{links})};
+      return {...r,link:links[0],...(paths&&{links,peerHops})};
     };
     if(!index) {
       result=linked(await drive(config,session,manifest,connect,stages,local,budgets,binding,signal,resident));
@@ -603,6 +610,7 @@ async function runSite(config,snapshot,options,{path,paths,qualification,again,l
         await path?.drain();
         result=linked({allocations,route});
       } catch(e) {failure=e;}
+      path?.closePeers?.();
       up?.destroy();
       if(again) await settle();
       if(broken.signal.aborted) throw broken.signal.reason;

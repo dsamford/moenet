@@ -17,6 +17,7 @@ import {runSite,placementDevices,localWorkers,cardMarks,nativeLaunchGuard} from 
 import {chooseChain,describeChain} from './gpu-chain-plan.mjs';
 import {chainParts,machineOf,runChain} from './gpu-chain-session.mjs';
 import {PeerSite,introduceMachines} from './gpu-peer-links.mjs';
+import {introduceFlash,waitFlashPeers} from './flash-peer-links.mjs';
 import {isNative,layerTime,measuredLayers,peerWorkers,siteChoice,workerLabel,workerSummary} from '../runtime/wan/gpu-native.mjs';
 import {requireTimings} from '../runtime/wan/gpu-cards.mjs';
 import {testCards} from '../runtime/wan/gpu-selftest.mjs';
@@ -299,19 +300,27 @@ export function approveFlash(session,config,coordinator) {
 // `keep` the cards stay loaded when a request ends or the connection is lost. The
 // worker then registers again with the same route, until `signal`, a failed stage or
 // an hour without a request ends it. `onResult` gets the outcome of each request.
-export async function joinFlash({state=defaultState,config,snapshot,options,keep=false,signal,onResult},{run=runFlashSite,beating,lock,marks=cardMarks,log=console.error,waitMs=flashWaitMs,retryMs=1000}={}) {
+export async function joinFlash({state=defaultState,config,snapshot,options,keep=false,signal,onResult},{run=runFlashSite,beating,lock,marks=cardMarks,log=console.error,waitMs=flashWaitMs,retryMs=1000,peerOptions}={}) {
   const {session,plan}=flashRoute(snapshot,options);
   approveFlash(session,config,false);
   if((!session.relay&&session.sites.length!==2)||config.listen||config.next)
     throw Error('The registration port serves a Flash route of two sites or an approved relay, without private endpoints');
   const site=session.sites.find(s=>s.id===config.site),version=session.relay?2:1;
+  if(config.peerLinks!==undefined&&typeof config.peerLinks!=='boolean') throw Error('Expected boolean peerLinks');
+  if(config.peerLinks&&(!session.relay||session.sites.length<3)) throw Error('Flash peer links need two or more enrolled remote sites');
+  if(!config.peerLinks&&(config.peerAddress!==undefined||config.peerListen!==undefined)) throw Error('Flash peer addresses need --peer-links');
   const {request,host,port,pin}=await json(join(state,'enrollment.json')).catch(cause=>{throw Error('Enroll this machine first, as for Nano',{cause});});
+  let forceRelay=false,notified=false;
   const unlock=await lockWorker(state,'Flash',{log,...lock});
   const ended=()=>signal?.aborted;
   let path,ownMarks,finished=0,closed=0,idleFrom,released=false;
   const stop=()=>path?.socket.destroy();
   signal?.addEventListener('abort',stop);
   async function register(until=signal) {
+    const id=workerId(request),operator={bindings:{},peers:await operatorPeers(state,{})};
+    const peerConfig=config.peerLinks&&{id,site:operator,address:config.peerAddress,listen:config.peerListen,
+      observe:async localPort=>observePort({host,port},pin,await credentials(join(state,'worker-tls'),'linux'),localPort),...peerOptions};
+    if(peerConfig&&!notified) {log(new PeerSite(peerConfig).notice());notified=true;}
     // While reconnecting, path still names the previous connection. Cancel the
     // new socket even in TLS setup, before the first registration reply arrives.
     const keys=await credentials(join(state,'worker-tls'),'linux');
@@ -325,12 +334,14 @@ export async function joinFlash({state=defaultState,config,snapshot,options,keep
       }));
       ownMarks??=await marks({boundCards:site.cards},pin);
       closed++;
-      await put(socket,{id:workerId(request),site:config.site,fingerprint:session.fingerprint,version,marks:ownMarks});
-      const {accepted,reason,version:agreed}=await get(read);
+      const offer=peerConfig&&!forceRelay;
+      await put(socket,{id,site:config.site,fingerprint:session.fingerprint,version,marks:ownMarks,...(offer&&{peerLinks:1})});
+      const {accepted,reason,version:agreed,peerLinks}=await get(read);
       closed=0;
       if(accepted!==true) throw Error('Refused by the coordinator. '+String(reason??'').slice(0,300));
       if(agreed!==version) throw Error('Incompatible Flash enrollment protocol');
-      const link=await classifyLink(socket,read,{bindings:{},peers:await operatorPeers(state,{})},[pin,pin.slice(0,16)],false);
+      if(peerLinks!==undefined&&(!offer||peerLinks!==1)) throw Error('Unrequested Flash peer negotiation');
+      const link=await classifyLink(socket,read,operator,[pin,pin.slice(0,16)],false);
       until?.throwIfAborted();
       log('Link to the coordinator: '+describeLink(link)+'.'+(idleFrom===undefined?' Loading the cards.':''));
       path=enrolledLink({socket,read,link,beat,beating,ready:async()=>{
@@ -338,12 +349,18 @@ export async function joinFlash({state=defaultState,config,snapshot,options,keep
         idleFrom??=performance.now();
         path.waitMs=Math.max(1,idleFrom+waitMs-performance.now());
         log('Ready. Waiting for the coordinator to start.');
+        if(peerLinks===1) await waitFlashPeers(path,session,session.sites.indexOf(site),peerConfig,log);
       }});
       return path;
     } catch(e) {socket?.destroy();throw e;}
     finally {until?.removeEventListener('abort',cancel);}
   }
   async function again({result,failure},broken) {
+    path.closePeers?.();
+    // Never replay a partially applied KV update. On a broken direct run
+    // require a fresh request over the relay before trying peers again.
+    if(failure&&path.peers) forceRelay=true;
+    if(result) forceRelay=false;
     if(path.begun||idleFrom===undefined) idleFrom=performance.now();
     if(result) {
       finished++;
@@ -393,6 +410,7 @@ export async function joinFlash({state=defaultState,config,snapshot,options,keep
     throw e;
   } finally {
     signal?.removeEventListener('abort',stop);
+    path?.closePeers?.();
     path?.socket.destroy();
     await unlock();
   }
@@ -692,7 +710,7 @@ export async function startServer(opts,{modelRoot=join(home,'models','phase0'),s
 
   // Flash uses this port and the enrollment of the workers. Its cards must be free,
   // so a loaded Nano session has to be released first, and Nano waits for Flash.
-  const flash=flashDesk({put,get,beat,beating,log,
+  const flash=flashDesk({put,get,beat,beating,log,introduce:opts['peer-links']?introduceFlash:undefined,
     run:(config,snapshot,options,dependencies)=>runFlash(config,snapshot,options,{...dependencies,pool,owner:config.worker}),
     prove(socket,id) {
       const cert=socket.authorized&&socket.getPeerX509Certificate();
@@ -890,12 +908,14 @@ export async function startServer(opts,{modelRoot=join(home,'models','phase0'),s
   // A connected worker asks from which address it is seen, for a direct link.
   async function look(socket) {
     const proof=socket.authorized&&sha(socket.getPeerX509Certificate().raw);
-    const current=live.get([...live.keys()].find(id=>proof&&members.get(id)?.fingerprint===proof));
-    if(!current?.peerLinks||!current.allowInference||!current.observed||current.observed.size>=maxBoxes) throw Error('Unknown worker');
+    const id=proof&&[...members.keys()].find(id=>members.get(id)?.fingerprint===proof);
+    const current=live.get(id);
+    const observations=current?.peerLinks&&current.allowInference?current.observed:flash.observations(id);
+    if(!observations||observations.size>=maxBoxes) throw Error('Unknown worker');
     socket.on('error',()=>{});
     const host=socket.remoteAddress.replace(/^::ffff:/,''),port=socket.remotePort;
     if(isIP(host)!==4) throw Error('Expected an IPv4 observation');
-    current.observed.add(JSON.stringify([host,port]));
+    observations.add(JSON.stringify([host,port]));
     await put(socket,{host,port});
     await limit(once(socket,'close').catch(()=>{}),5000).catch(()=>{});
   }

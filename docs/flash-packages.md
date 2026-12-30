@@ -53,6 +53,10 @@ If the verified package includes `bin/cuda`, an RTX 5090 can run the coordinator
 
 The worker stays in `bin`. The coordinator uses its own six files in `bin/cuda`. Select `"draftKernels": "ggml"` for standard CUDA MTP. To return to Vulkan, point `decoderBin` at `bin` and remove both `coordinatorBackend` and `draftKernels`. No Linux setting changes. Run the offline allocation check before requesting a session. Check the report's `coordinator.backend` and `coordinator.draftKernels`. Package verification checks the file set and compatibility markers. Only a real request tests GPU execution and output quality.
 
+## Three or more sites
+
+To use a [direct connection between adjacent workers](mistral-5-flash.md#direct-worker-links), add `--peer-links` to `--server` and each consenting worker's `flash run`. Assemble the route with `--relay`. No extra port forwarding is needed for discovery. A failed connection attempt leaves the Windows relay available. Check `peerHops` after the request to see the selected path.
+
 ## Serve a two-site trial
 
 For multiple remote sites follow the [outbound relay guide](mistral-5-flash.md#outbound-only-flash-relay). Use matching relay-capable builds everywhere. Each remote enrolls once and dials the same port. A new MI50 needs a gfx906 HIP build and [offline qualification](mi50.md#first-flash-trial-on-a-shared-linux-host) before enrollment. The packaged command is `./moenet flash qualify local.json --state "$STATE" --pci "$PCI"`. Check the backend inventory first. A build targeting gfx1201 alone cannot qualify gfx906.

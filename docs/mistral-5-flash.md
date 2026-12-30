@@ -128,7 +128,7 @@ Each participating site extends its own local settings.
 
 ### Outbound-only Flash relay
 
-Only the Windows coordinator needs an inbound TCP port (18442 in the examples). Each Linux worker dials it over its own enrolled TLS connection. Use the same relay-capable revision everywhere. Leave `listen` and `next` unset. The relay supports up to eight remote hosts and twelve remote GPUs in total. Each host holds a contiguous range. Inside a host, eligible GPUs can share experts. Flash sends activations through the coordinator once per remote site. It does not use Nano's optional direct connections.
+Only the Windows coordinator needs a forwarded TCP port (18442 in the examples). Each Linux worker dials it over its own enrolled TLS connection. Use the same relay-capable revision everywhere. Leave `listen` and `next` unset. The relay supports up to eight remote hosts and twelve remote GPUs in total. Each host holds a contiguous range. Inside a host, eligible GPUs can share experts. Use [direct worker links](#direct-worker-links) to let adjacent workers exchange activations over their own TLS connection.
 
 1. On the third machine [qualify one idle MI50 offline](mi50.md#first-flash-trial-on-a-shared-linux-host). Keep the other cards serving their existing jobs. Confirm a gfx906 build and the PCI address. Enroll only after the Nano and Flash self-tests pass. Use a dedicated private state directory. Each operator supplies a fresh probe.
 2. On Windows, assemble the probes in the intended order. The following puts the MI50 before the lab so the lab owns the final normalization and sends the shorter reply. The `--with` option requires both workers to own layers while leaving GPU selection and layer counts automatic. Omit it to allow an unnecessary site to sit out. To use the same topology for subsequent assemblies set `"relay":true` and optionally `"include":["p620","lab"]` in the settings.
@@ -147,6 +147,24 @@ node tools/flash-trial.mjs plan route.json
 For a more accurate comparison, a worker can supply measured Flash milliseconds per layer by batch size in its private settings, e.g. `"flashLayerMs":{"Vulkan0":{"8":1.2,"16":2.3}}`. Unmeasured cards use the median available remote rate, the local rate or equal weights. Nano timings are ignored. Optional coordinator settings such as `"links":{"lab":{"class":"internet","rttMs":42,"upMbps":250,"downMbps":500}}` describe each link from Windows. Use measured values. Missing estimates assume an internet link, 50 ms and 100 Mbps each way. The actual link class is negotiated at connection.
 
 For whole-layer candidates, `networkEstimate` ranks the combined pipeline cycle and serial verification costs using Flash frame sizes, one RTT per machine and shared WAN capacity. It uses four verification rows and the supplied layer costs for both phases. It excludes decoder overhead and queueing. These figures are planning estimates. The emergency same-host expert redistribution search prioritizes fitting the weights and has no timing estimate. Reassemble with a new epoch and reapprove after changes to membership or capacity.
+
+### Direct worker links
+
+Keep the same `--relay --with p620,lab` assembly and approved fingerprint. The relay remains available for every request. On a direct run the 5090 sends the first residual to the MI50, the MI50 sends its result directly to the lab, and the lab sends the final vectors to Windows. Control, frame counts and completion acknowledgments still use both enrolled connections. The route binds layer ownership and the format policy. Each operator separately chooses whether to enable direct connections.
+
+1. Add `--peer-links` to the existing Windows **server** invocation. Leave the coordinator's `flash run` command unchanged.
+2. Add `--peer-links` to **both** Linux workers' `flash run` commands. For example, from each package directory with its own private state and approved settings, run the following.
+
+~~~sh
+./moenet flash run route.json local.json --state "$STATE" --peer-links --out worker-1.json
+~~~
+
+3. Each consenting neighbour can learn the other's public IP and, on a shared network, a local address. Use trusted operators. Only adjacent sites are introduced. Each request gets temporary peer certificates through the enrolled channels. The workers authenticate each other and check the route fingerprint, direction and format before forwarding any activation. Weights, enrollment credentials and prompts stay out of the peer setup. Activations remain visible to the worker that processes them.
+4. Allow the automatic connection attempt first. No new router forwarding rule is required for the trial. If a worker already has an approved reachable listener it can specify `--peer-address HOST:PORT` and optionally `--peer-listen IP:PORT` alongside `--peer-links`. For persistent local settings use `peerLinks` (boolean), `peerAddress` and `peerListen` in the worker's private JSON. Keep addresses out of the shared route. Omit both the flag and the local opt-in to stay on the relay.
+
+**Fallback.** If either endpoint opts out, or discovery, authentication or warm-up fails on a candidate connection, Windows forwards the activation over its existing channels. A failed peer confirmation can return the whole group to the relay before inference. If a live link fails after processing starts, the affected request fails. Resident workers rejoin and use the relay for the next submitted request before attempting a fresh direct link. This avoids replaying a batch against partially advanced caches. A lost coordinator connection still interrupts the run.
+
+**Evidence.** Ready means loaded. The link is chosen when the request starts. Check `peerHops` in the coordinator report for each edge's `from`, `to`, `mode` and either direct format and RTT or the fallback reason. On a direct p620-to-lab run, the MI50's `route.wire.direct.after.sentBytes` equals the lab's `route.wire.direct.before.receivedBytes` and both are positive. Windows reports zero activation bytes for `route.wire.peers[0].receivedBytes` and `route.wire.peers[1].sentBytes`. On the relay, both counters are positive. Account for different formats when comparing byte counts. Counters exclude connection setup, TLS overhead and control traffic. The planner's `networkEstimate` is still a relay estimate. Use the actual reports to compare timings.
 
 ### Start over the registration port
 
@@ -188,7 +206,7 @@ Check `coordinator.backend`, `draftKernels`, `overlap` and `warmupMs`, then comp
 
 ### Check the activation format
 
-Inspect `link.format` on each worker. The coordinator's `links` and `route.wire.peers` list each relay connection in route order. The first also appears as `link` for compatibility. An intermediate worker returns all three streams. The tail returns one. Equal formats preserve packed bytes across the relay. A change of format requires decoding and re-encoding. To compare formats use the same snapshot with a different fixed format and approve the new fingerprint everywhere.
+Inspect `link.format` on each worker. The coordinator's `links` and `route.wire.peers` list each enrolled connection in route order. The first also appears as `link` for compatibility. An intermediate worker forwards all three streams. The tail returns one. Equal formats preserve packed bytes across the relay. A change of format requires decoding and re-encoding. A direct hop encodes once using the approved format for its own link class. To compare formats use the same snapshot with a different fixed format and approve the new fingerprint everywhere.
 
 Compare `route.wire.sentBytes` and `route.wire.receivedBytes` on the coordinator against the summed opposite counts on the enrolled workers. They count framed inter-site activations, including the 16-byte headers. They exclude TLS, TCP, heartbeats, handshakes and control messages. The older `route.sent` and `route.received` totals include local pipes. INT8 rounds activations, so compare generated tokens, rejection recovery and task results as well as byte counts.
 

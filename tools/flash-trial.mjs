@@ -14,6 +14,7 @@ import {flashPins} from '../runtime/wan/flash-expert-pins.mjs';
 const usage='node tools/flash-trial.mjs probe LOCAL.json --out SNAPSHOT.json [--state DIR] | layout SPLIT_DIRECTORY | audit SPLIT_DIRECTORY [--hash-threads N] | assemble SETTINGS.json COORDINATOR.json WORKER.json ... --out ROUTE.json [--relay] [--with SITE[,SITE...]] [--wan-format int8] [--lan-format float32] | plan ROUTE.json | verify ROUTE.json LOCAL.json | load ROUTE.json LOCAL.json --out NEW_REPORT.json | run ROUTE.json LOCAL.json --out NEW_REPORT.json [--state DIR] [--wait | --once]\n'+
   'node tools/flash-trial.mjs qualify LOCAL.json --state DIR --pci PCI_ADDRESS (offline Linux gfx906)\n'+
   'Assemble in route order. --relay uses outbound worker connections. Sites are chosen automatically. --with requires the named sites to own layers.\n'+
+  'For a direct hop enable --peer-links on --server and on both adjacent flash run workers. Workers may also set --peer-address HOST:PORT [--peer-listen IP:PORT]. Setup failure keeps the relay.\n'+
   'The coordinator matches ready workers by site. To disambiguate, set "workers": {"p620":"ENROLLMENT_ID","lab":"ENROLLMENT_ID"} in its private LOCAL.json.';
 const load=async path=>JSON.parse((await readFile(path,'utf8')).replace(/^\uFEFF/,''));
 const save=(file,value)=>writeFile(file,JSON.stringify(value,null,2)+'\n',{flag:'wx',mode:0o600});
@@ -37,8 +38,11 @@ export async function writeNext(out,n,text) {
 }
 export async function flashTrial(args) {
   if(args[0]==='qualify') return (await import('./flash-qualify.mjs')).qualifyCommand(args.slice(1));
-  const {values,positionals}=parseArgs({args,allowPositionals:true,options:{wait:{type:'boolean'},once:{type:'boolean'},'hash-threads':{type:'string'},out:{type:'string'},state:{type:'string'},'wan-format':{type:'string'},'lan-format':{type:'string'},relay:{type:'boolean'},with:{type:'string',multiple:true},help:{type:'boolean'}}});
+  const {values,positionals}=parseArgs({args,allowPositionals:true,options:{wait:{type:'boolean'},once:{type:'boolean'},'hash-threads':{type:'string'},out:{type:'string'},state:{type:'string'},'wan-format':{type:'string'},'lan-format':{type:'string'},relay:{type:'boolean'},with:{type:'string',multiple:true},help:{type:'boolean'},
+    'peer-links':{type:'boolean'},'peer-address':{type:'string'},'peer-listen':{type:'string'}}});
   const [mode,path,settings]=positionals;
+  const direct=values['peer-links']||values['peer-address']!==undefined||values['peer-listen']!==undefined;
+  if(direct&&!values.help&&mode!=='run') throw Error('Use --peer-links on flash run for an enrolled worker');
   const formats=values['wan-format']!==undefined||values['lan-format']!==undefined;
   if(values.help) console.log(usage);
   else if(((formats||values.relay||values.with)&&mode!=='assemble')||(values.state!==undefined&&!['probe','run'].includes(mode))||((values.wait||values.once)&&mode!=='run')||(values['hash-threads']!==undefined&&mode!=='audit')) throw Error(usage);
@@ -120,6 +124,14 @@ export async function flashTrial(args) {
       const local=await load(settings);
       const index=session.sites.findIndex(s=>s.id===local.site);
       if(index<0||local.coordinator!==(index===0)) throw Error('Incorrect site or coordinator role');
+      if(direct) {
+        if(!index||!session.relay||session.sites.length<3||local.listen||local.next)
+          throw Error('Use --peer-links on --server and on enrolled Flash workers with a relay route of at least three sites');
+        if(values['peer-links']) local.peerLinks=true;
+        if(values['peer-address']!==undefined) local.peerAddress=values['peer-address'];
+        if(values['peer-listen']!==undefined) local.peerListen=values['peer-listen'];
+        if(!local.peerLinks) throw Error('Flash peer addresses need --peer-links');
+      }
       if(mode==='verify') {
         const m=await verifyFlashSite(local.modelDir,session,index,undefined,local.hashThreads);
         const assigned=flashFilesForSite(m,session,index);

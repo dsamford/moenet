@@ -8,6 +8,7 @@ import {maxBoxes} from './layer-files.mjs';
 import {linkFormat,openHeader} from './link-format.mjs';
 import {reader,validateReply} from './transport.mjs';
 import {limit,send} from './peer.mjs';
+import {isBeat} from './run-report.mjs';
 import {flashCodec} from './flash-codec.mjs';
 import {flashAlpn} from './flash-enrolled.mjs';
 import {flashGeometry,flashId,flashRevision,flashMaxRemote} from './flash-model.mjs';
@@ -116,6 +117,16 @@ function stop(seq) {
   return b;
 }
 
+// The enrolled links already filter their own heartbeats. Direct links run
+// Nano's peer heartbeat in both directions, including while waiting for drain.
+// A heartbeat is a header, never a prefix to a frame body.
+async function peerHeader(link) {
+  let raw;
+  do raw=await link.read(16); while(raw&&isBeat(raw));
+  if(!raw) throw Error('Closed Flash peer link');
+  return raw;
+}
+
 // Half-closing the native request stream must not cancel pending replies.
 export const flashPipeReader=pipe=>reader({
   [Symbol.asyncIterator]:()=>pipe.iterator({destroyOnReturn:false})
@@ -125,30 +136,58 @@ export const flashPipeReader=pipe=>reader({
 // prompt frames in flight. Only the final site normalizes the return stream.
 // Intermediate sites relay the encoded reply unchanged to avoid rounding twice.
 export async function serveFlashHop(session,index,links,stages,{pipe,timeout=600000}={}) {
-  const {up,down,readUp,readDown,leave,relays}=links,source=up??pipe;
+  const {up,down,readUp,readDown,leave,relays,before,after}=links,source=up??pipe;
   const queues=lanes(),cursor=flashCursor(session),reply=queues.lane();
-  const input=readUp??flashPipeReader(pipe),pending=new Set();
-  // A relayed intermediate machine has no socket to its successor. It must
-  // still return all three streams. Only the logical tail returns one.
+  const input=before?.read??readUp??flashPipeReader(pipe),pending=new Set();
+  const inputFormat=before?.format??(up?session.format:'float32');
+  // A direct hop changes only the input or output of a worker, never its
+  // place in the route. Only the logical tail returns one stream.
   const last=session.relay?index===session.sites.length-1:!down;
   const peers=relays??(down?[{socket:down,read:readDown,format:session.format}]:[]);
   const relay=peers.length&&siteRelay(queues,peers);
-  const counters=peers.map((peer,i)=>peer.wire={site:index+i+1,format:peer.format,sentBytes:0,receivedBytes:0});
+  const meter=(site,format)=>({site,format,sentBytes:0,receivedBytes:0});
+  const counters=peers.map((peer,i)=>peer.wire={...meter(index+i+1,peer.format),
+    ...(peer.direct&&{direct:true,directFormat:peer.directFormat})});
+  const direct={};
+  if(before) direct.before=meter(index-1,before.format);
+  if(after) direct.after=meter(index+1,after.format);
   linkFormat(session.format);
   let frames=0,sent=0,received=0;
   // sent/received include the decoder pipe for compatibility. Count only
   // activation frames on the network here, after packing, with their 16-byte
   // headers. Excludes handshake, heartbeat, drain and TLS/TCP overhead.
   const upstream={sentBytes:0,receivedBytes:0},downstream={sentBytes:0,receivedBytes:0};
+  const sentTo=direct.after??upstream,receivedFrom=direct.before??upstream;
+  // A spoke with no data in one or both directions still carries control
+  // messages. Losing it or a direct socket must wake outstanding reads on
+  // other links. Never replay an uncertain operation against a live KV cache.
+  const watched=before||after||peers.some(p=>p.direct)?
+    [up,before?.socket,after?.socket,...peers.map(p=>p.socket)].filter(Boolean):[];
+  const lost=()=>queues.fail(Error('Flash peer or coordinator link lost'));
+  let aborted=false;
   const abort=error=>{
+    if(aborted) return;
+    aborted=true;
     queues.fail(error);
     source.destroy();
-    if(leave) leave(error);else down?.destroy();
+    before?.socket.destroy();
+    after?.socket.destroy();
+    if(leave) leave(error);else for(const p of peers) p.socket.destroy();
   };
   // Which part of the coordinator failed, for the reason that the worker gets.
   const from=(part,job)=>job.catch(e=>{e.part??=part;throw e;});
-  const wait=p=>limit(p,timeout);
-  const bound=job=>queues.guard(wait(job));
+  const wait=p=>limit(queues.guard(p),timeout);
+  // A direct sender has no activation reply. Keep reading the idle direction
+  // for heartbeats, coordinator release and connection loss. Apply the drain
+  // deadline only once the data has finished, not to the whole generation.
+  const watchStop=read=>{
+    const end=read().then(raw=>{
+      if(!raw||raw.toString('ascii',0,4)!=='FLE1') throw Error('Unexpected frame before Flash drain');
+      return raw;
+    });
+    end.catch(e=>queues.fail(e));
+    return end;
+  };
   function exchange(output,head,info) {
     const submit=(peer,batch,previous)=>peer.uplink(async()=>{
       const result=await batch;
@@ -175,7 +214,9 @@ export async function serveFlashHop(session,index,links,stages,{pipe,timeout=600
       validateReply(head,result,flashCodec.wireSize(info.rows,tail,'float32'));
       return {reply:result};
     });
-    return relay(output,{submit,collect});
+    // For direct A -> B there is no reply to collect from A and no frame to
+    // submit to B. B's reply still matches the original decoder header.
+    return relay(output,{submit,collect,direct:i=>peers[i].direct});
   }
   const local=stages.map((stage,i)=>{
     const run=queues.lane();
@@ -191,45 +232,78 @@ export async function serveFlashHop(session,index,links,stages,{pipe,timeout=600
   try {
     if(session.relay&&(index===0?(up||down||peers.length!==session.sites.length-1):(!up||peers.length)))
       throw Error('Incorrect Flash relay endpoints');
+    if((before&&(!session.relay||index<2))||(after&&(!session.relay||!index||last))||
+       peers.some((p,i)=>p.direct&&(!session.relay||i===peers.length-1)))
+      throw Error('Incorrect direct Flash endpoints');
+    for(const peer of [before,after]) if(peer&&(!peer.format||!peer.socket||typeof peer.read!=='function'))
+      throw Error('Incomplete direct Flash link');
+    if(before) linkFormat(before.format);
+    if(after) linkFormat(after.format);
+    for(const socket of watched) {
+      if(socket.destroyed||socket.readableEnded) throw Error('Closed Flash peer link');
+      socket.once('end',lost);
+      socket.once('close',lost);
+    }
     const cards=session.sites[index].cards;
     if(stages.length!==cards.length||stages.some((s,i)=>s.id!==cards[i].id))
       throw Error('Incorrect local Flash stage order');
+    const controlEnd=before&&watchStop(()=>readUp(16));
+    const outputs=after?[after]:peers,acks=new Map();
+    for(const p of outputs) {
+      if(p===after) acks.set(p,watchStop(()=>peerHeader(p)));
+      else if(p.direct) acks.set(p,watchStop(()=>p.read(16)));
+    }
     for(;;) {
       if(pending.size>=session.pipeline) await Promise.race(pending);
-      const raw=await bound(up?input(16):from('decoder',input(16,true)));
+      const raw=await wait(before?peerHeader(before):up?input(16):from('decoder',input(16,true)));
       if(!raw||(up&&raw.equals(stop(frames)))) break;
       const {head,format}=openHeader(raw);
-      if(format!==(up?session.format:'float32')) throw Error('Wrong Flash request format');
+      if(format!==inputFormat) throw Error('Wrong Flash request format');
       const info=cursor(head);
       const bytes=flashCodec.wireSize(info.rows,false,format);
-      const body=await bound(input(bytes-16));
+      const body=await wait(input(bytes-16));
       const frame=flashCodec.unpackFrame(head,body,info.rows,false,format);
       validateReply(head,frame,flashCodec.wireSize(info.rows,false,'float32'));
       received+=bytes;
-      if(up) upstream.receivedBytes+=bytes;
+      if(up) receivedFrom.receivedBytes+=bytes;
       frames++;
       const output=local.reduce((p,stage)=>stage(p,info),Promise.resolve(frame));
       const returning=relay&&exchange(output,head,info);
       const done=reply(async()=>{
-        const result=returning?(await returning).reply:flashCodec.packFrame(await output,info.rows,last,session.format);
-        await wait(send(source,result));
+        const result=returning?(await returning).reply:flashCodec.packFrame(await output,info.rows,last,after?.format??session.format);
+        await wait(send(after?.socket??source,result));
         sent+=result.length;
-        if(up) upstream.sentBytes+=result.length;
+        if(up) sentTo.sentBytes+=result.length;
       });
       pending.add(done);
       done.then(()=>pending.delete(done),abort);
     }
     await Promise.all(pending);
     if(!frames) throw Object.assign(Error('Empty Flash session'),{part:'decoder'});
-    await Promise.all(peers.map(async peer=>{
-      await wait(send(peer.socket,stop(frames)));
-      if(!(await wait(peer.read(16))).equals(stop(frames))) throw Error('Incomplete Flash drain');
+    const end=stop(frames);
+    // Every data link exchanges a stop and acknowledgement. A site that
+    // received activations from a neighbour must also match the independent
+    // frame count from Windows before acknowledging either path.
+    await Promise.all(outputs.map(async peer=>{
+      await wait(send(peer.socket,end));
+      const ack=await wait(acks.get(peer)??peer.read(16));
+      if(!ack.equals(end)) throw Error('Incomplete Flash drain');
     }));
-    if(up) await wait(send(up,stop(frames)));
+    if(before) {
+      if(!(await wait(controlEnd)).equals(end)) throw Error('Flash peer and coordinator disagree on frame count');
+      await wait(send(before.socket,end));
+    }
+    if(up) await wait(send(up,end));
     return {frames,sent,received,wire:{
-      sentBytes:upstream.sentBytes+downstream.sentBytes,
-      receivedBytes:upstream.receivedBytes+downstream.receivedBytes,
-      upstream,downstream,...(relays&&{peers:counters})
+      sentBytes:sentTo.sentBytes+downstream.sentBytes,
+      receivedBytes:receivedFrom.receivedBytes+downstream.receivedBytes,
+      upstream,downstream,...(relays&&{peers:counters}),...((before||after)&&{direct})
     }};
   } catch(e) {abort(e); throw queues.error;}
+  finally {
+    for(const socket of watched) {
+      socket.off('end',lost);
+      socket.off('close',lost);
+    }
+  }
 }

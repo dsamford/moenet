@@ -692,7 +692,7 @@ async function flashLab(t,fault={},options={formats:{wan:'int8',lan:'float32'}},
   const links=new Map();
   const worker=(extra={},name='one',more={})=>{
     const job=joinFlash({...more,state:join(l.root,name),config:{site:'lab',coordinator:false,modelDir:l.root,approvedFingerprint:fingerprint,...extra},snapshot,options:settings},
-      {beating,log:x=>said.push(x),retryMs:20,waitMs:fault.waitMs,marks:fault.flashMarks,run:(c,s,o,{path,again,...x})=>{
+      {beating,log:x=>said.push(x),retryMs:20,waitMs:fault.waitMs,marks:fault.flashMarks,peerOptions:fault.peerOptions,run:(c,s,o,{path,again,...x})=>{
         const bind=value=>{links.set(c.site,value);return value;};
         return runFlashSite(c,s,o,{...x,path:bind(path),...(again&&{again:async(...a)=>bind(await again(...a))}),...parts(c.site)});
       }});
@@ -790,6 +790,135 @@ test('two outbound Flash sites use the enrollment port, in route order, with sep
   } finally {
     stop.abort();
     await limit(Promise.allSettled(jobs),15000);
+  }
+});
+
+// Use the same site order as the three-host trial. A single simulated HIP
+// stage sits between the coordinator and the lab. The TCP/TLS links and
+// enrollment broker are real loopback connections.
+async function flashPeerLab(t,fault={}) {
+  const snapshot=relaySnapshot();
+  snapshot.sites.push(snapshot.sites.splice(1,1)[0]);
+  const peerOptions={address6:()=>undefined};
+  const l=await flashLab(t,{server:{'peer-links':true,'local-peer':host},...fault,peerOptions},
+    {relay:true,formats:{lan:'float32',wan:'int8'}},{},snapshot);
+  // Only the worker-to-worker edge is classified as internet, irrespective
+  // of loopback RTT jitter. Both enrollment connections stay local.
+  const two=await l.enroll('two','Vulkan0',{'internet-peer':l.id});
+  const readyPair=()=>Promise.all([l.ready(),l.ready('ready',two)]);
+  const finished=async wanted=>{
+    for(let i=0;i<1500&&l.server.status().flashRun.status==='running';i++) await delay(10);
+    assert.equal(l.server.status().flashRun.status,wanted,l.logs.slice(-8).join('\n'));
+  };
+  return {...l,two,readyPair,peerOptions,finished};
+}
+
+const flashBytes=(tail,format)=>sum([8,8,4,4].map(rows=>flashCodec.wireSize(rows,tail,format)));
+function checkFlashPeerTraffic(ours,first,last,direct) {
+  const full=flashBytes(false,'float32'),head=flashBytes(true,'float32'),packed=flashBytes(false,'int8');
+  const [a,b]=ours.route.wire.peers;
+  assert.ok(ours.completed);
+  for(const r of [ours,first,last]) assert.deepEqual([r.route.frames,r.fingerprint],[4,ours.fingerprint]);
+  assert.deepEqual(ours.peerHops.map(h=>[h.from,h.to,h.mode]),[['p620','lab',direct?'direct':'relay']]);
+  assert.ok(!JSON.stringify(ours.peerHops).includes(host));
+  const hop=ours.peerHops[0];
+  assert.deepEqual([a.sentBytes,a.receivedBytes,b.sentBytes,b.receivedBytes],[full,direct?0:full,direct?0:full,head]);
+  const up=r=>[r.route.wire.upstream.sentBytes,r.route.wire.upstream.receivedBytes];
+  assert.deepEqual(up(first),[a.receivedBytes,a.sentBytes]);
+  assert.deepEqual(up(last),[b.receivedBytes,b.sentBytes]);
+  if(direct) {
+    assert.equal(a.direct,true);
+    assert.equal(a.directFormat,'int8');
+    assert.equal(hop.format,'int8');
+    assert.ok(Number.isFinite(hop.rttMs)&&hop.rttMs>=0);
+    const out=first.route.wire.direct.after,input=last.route.wire.direct.before;
+    assert.deepEqual([out.format,input.format,out.sentBytes,input.receivedBytes],['int8','int8',packed,packed]);
+  } else {
+    assert.ok(!a.direct&&!first.route.wire.direct?.after&&!last.route.wire.direct?.before);
+  }
+}
+
+test('Flash peer links bypass the coordinator on warm requests and fail closed on a lost hop',async t=>{
+  const links=[],note=PeerSite.prototype.note;
+  t.mock.method(PeerSite.prototype,'note',function(id,link,reason) {
+    if(link) links.push(link);
+    return note.call(this,id,link,reason);
+  });
+  let cut=false,broken=false;
+  const l=await flashPeerLab(t,{pause(){
+    if(cut&&!broken) {
+      // Both independent prefill frames have been submitted. Losing this
+      // socket must not transparently replay a frame on advanced GPU state.
+      links.at(-1).socket.destroy();
+      broken=true;
+    }
+  }});
+  const stop=new AbortController(),reports={lab:[],p620:[]};
+  const start=(site,name)=>l.worker({site,peerLinks:true},name,
+    {keep:true,signal:stop.signal,onResult:r=>reports[site].push(r)});
+  const jobs=[start('lab','one'),start('p620','two')];
+  try {
+    await l.readyPair();
+    for(const n of [1,2,3,4]) {
+      cut=n===3;
+      const readReport=await l.runFlash();
+      await l.finished(cut?'failed':'completed');
+      await l.readyPair();
+      if(cut) {
+        assert.equal(broken,true);
+        assert.deepEqual([reports.lab.length,reports.p620.length],[2,2]);
+        continue;
+      }
+      const r=await readReport();
+      assert.equal(r.fingerprint,l.fingerprint);
+      if(n===2) assert.equal(r.residency.reused,true);
+      const count=n>3?n-1:n;
+      assert.deepEqual([reports.lab.length,reports.p620.length],[count,count]);
+      checkFlashPeerTraffic(r,reports.p620.at(-1),reports.lab.at(-1),n<3);
+      if(n<=2) {
+        assert.equal(l.calls.filter(c=>c.includes(' opens ')).length,11);
+        assert.equal(links.length,2*n,'each request uses a fresh authenticated pair');
+        assert.ok(links.every(link=>link.lost));
+      }
+    }
+    // A successful relay retry re-enables peer introductions. Release
+    // must still reach workers waiting for their next control message.
+    assert.ok(l.server.status().flash.every(w=>w.peerLinks));
+    for(const id of [l.id,l.two]) await control(l.state,{command:'release',id});
+    assert.deepEqual(await limit(Promise.all(jobs),15000),[{finished:3},{finished:3}]);
+  } finally {
+    stop.abort();
+    await limit(Promise.allSettled(jobs),15000);
+  }
+});
+
+test('Flash peer links retain both stages on opt-out, failed rendezvous or failed confirmation',async t=>{
+  let attempts=0,corrupted=false,frames=0;
+  const l=await flashPeerLab(t,{stage(name){if(name==='p620') frames++;}});
+  l.peerOptions.observe=async()=>{attempts++;throw Error('Unreachable broker');};
+  const handle=PeerSite.prototype.handle;
+  t.mock.method(PeerSite.prototype,'handle',async function(message) {
+    const answer=await handle.call(this,message);
+    if(this.id===l.two&&answer.kept?.length) {
+      // TLS and warm-up passed. Send the wrong route confirmation on the
+      // peer socket. Neither side may process a batch before fallback.
+      this.links.get(l.id).socket.write(Buffer.alloc(32));
+      corrupted=frames===0;
+    }
+    return answer;
+  });
+  for(const mode of ['disabled','broker','confirmation']) {
+    frames=0;
+    if(mode==='confirmation') delete l.peerOptions.observe;
+    const jobs=[l.worker({peerLinks:mode!=='disabled'}),l.worker({site:'p620',peerLinks:true},'two')];
+    await l.readyPair();
+    const report=await l.runFlash();
+    const [last,first]=await limit(Promise.all(jobs),15000);
+    await l.finished('completed');
+    if(mode!=='confirmation') assert.equal(attempts>0,mode==='broker','only consenting neighbours may exchange addresses');
+    assert.equal(corrupted,mode==='confirmation');
+    assert.equal(frames,4,'no replay on fallback');
+    checkFlashPeerTraffic(await report(),first,last,false);
   }
 });
 
