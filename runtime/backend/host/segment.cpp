@@ -285,6 +285,8 @@ int run(int argc,char **argv) {
     const bool overlap=env("MOENET_EXPERT_OVERLAP")=="1";
     if(!stats_file.empty() || overlap)
         require(lib->expert_read_v2,"expert experiment requires matching host and native library");
+    // Other backends can list experts without having a second stream.
+    if(overlap) require(want=="cuda" || want=="hip","concurrent experts need CUDA or HIP");
     require(!flash || (info.flags & MNB_HAS_LOGIT_ROUTER_V1),"Flash logit routing unavailable");
 
     std::vector<std::unique_ptr<mnb::Gguf>> files;
@@ -351,7 +353,7 @@ int run(int argc,char **argv) {
         stats=std::make_unique<mnb::ExpertStats>(stats_file,flash?model:"mistral-5-nano-mxfp4",
             lib->backend_name(),info.arch,lib->path(s.dev),index,overlap,
             peer?split.block:-1,peer?split.first:0,peer?split.target:-1,
-            int(d.max_rollback),env("MNB_EXPERT_FRAMES")=="1");
+            int(d.max_rollback),env("MNB_EXPERT_FRAMES")=="1",env("MNB_EXPERT_PAIRS")!="0");
     }
     if(stats || overlap) std::fprintf(stderr,"MOENET_GPU_EXPERT_OPTIONS PROFILE %d OVERLAP %d\n",int(bool(stats)),int(overlap));
     if(stats && env("MNB_EXPERT_FRAMES")=="1") std::fprintf(stderr,"MOENET_GPU_EXPERT_FRAMES 1\n");

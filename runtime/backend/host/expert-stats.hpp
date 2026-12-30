@@ -118,7 +118,7 @@ class ExpertStats {
         // >= k gives exactly how many rows or batches would use a helper.
         // No row order or per-token routing list leaves the aggregator.
         std::array<count,experts> row_max{},batch_max{},batch_min{},presence{};
-        count slots=0,distinct=0,helper_slots=0,helper_batches=0,helper_rows=0;
+        count batches=0,slots=0,distinct=0,helper_slots=0,helper_batches=0,helper_rows=0;
     };
     struct Pairs {
         // A packed lower triangle per observed block/phase, shared by all row widths.
@@ -284,6 +284,7 @@ class ExpertStats {
     const int moved,first;
     const int window; // the furthest a rollback reaches back
     const bool marked; // the launcher marks where every stream starts and ends
+    const bool pairing;
     void aggregate(const Batch &b) {
         if(auto *s=b.gap?running():nullptr) s->complete=false;
         if(b.kind==Batch::START) return begin(b.value);
@@ -294,8 +295,9 @@ class ExpertStats {
         service.rollback+=count(b.rollback);
         for(const auto &r:b.routes) {
             auto &block=blocks[{r.block,b.phase,b.rows}];
-            auto &co=pairs[{r.block,b.phase}];
-            block.time.add(r.ms);
+            Pairs *co=pairing?&pairs[{r.block,b.phase}]:nullptr;
+            ++block.batches;
+            if(r.ms>=0) block.time.add(r.ms);
             if(r.main_ms>=0) {
                 block.main_time.add(r.main_ms);
                 block.overlap_time.add(r.overlap_ms);
@@ -314,7 +316,7 @@ class ExpertStats {
                     if(!ids.test(e)) ++block.presence[e];
                     ids.set(e);
                     if(r.block==moved && row[i]>=first) ++helper;
-                    for(int j=0;j<i;j++) co.add(row[j],row[i]);
+                    if(co) for(int j=0;j<i;j++) co->add(row[j],row[i]);
                 }
                 ++block.row_max[size_t(row_max)];
                 batch_max=std::max(batch_max,row_max);
@@ -347,10 +349,14 @@ class ExpertStats {
         for(const auto &[key,b]:blocks) {
             const auto &[id,phase,rows]=key;
             out<<(comma?",":"")<<"{\"block\":"<<id<<",\"phase\":"<<quote(phase)<<",\"rows\":"<<rows
-               <<",\"count\":"<<b.time.n<<",\"selections\":"<<b.slots<<",\"distinctExpertSum\":"<<b.distinct
+               <<",\"count\":"<<b.batches<<",\"selections\":"<<b.slots<<",\"distinctExpertSum\":"<<b.distinct
                <<",\"helperSelections\":"<<b.helper_slots<<",\"helperBatches\":"<<b.helper_batches
-               <<",\"helperRows\":"<<b.helper_rows<<",\"routedMs\":";
-            b.time.print(out);
+               <<",\"helperRows\":"<<b.helper_rows;
+            if(b.time.n) {
+                check(b.time.n==b.batches);
+                out<<",\"routedMs\":";
+                b.time.print(out);
+            }
             if(b.main_time.n) {
                 check(b.main_time.n==b.time.n && b.overlap_time.n==b.time.n);
                 out<<",\"mainMs\":";
@@ -561,13 +567,14 @@ class ExpertStats {
 public:
     ExpertStats(const std::string &file,const std::string &model,const std::string &backend,
                 const std::string &arch,const std::string &path,int device,bool overlap,
-                int moved_block=-1,int first_moved=0,int peer_device=-1,int rollback=7,bool marks=false):
+                int moved_block=-1,int first_moved=0,int peer_device=-1,int rollback=7,bool marks=false,
+                bool pair_counts=true):
         target(std::filesystem::u8path(file)),temp(own_name(target)),
         metadata("\"model\":"+quote(model)+",\"backend\":"+quote(backend)+",\"arch\":"+quote(arch)+
-                 ",\"path\":"+quote(path)+",\"device\":"+std::to_string(device)+",\"overlap\":"+(overlap?"true":"false")+
+                 ",\"path\":"+quote(path)+",\"device\":"+std::to_string(device)+",\"overlap\":"+(overlap?"true":"false")+",\"pairs\":"+(pair_counts?"true":"false")+
                  (moved_block<0?"":",\"helper\":{\"block\":"+std::to_string(moved_block)+
                   ",\"firstExpert\":"+std::to_string(first_moved)+",\"device\":"+std::to_string(peer_device)+"}")),
-        moved(moved_block),first(first_moved),window(rollback),marked(marks) {
+        moved(moved_block),first(first_moved),window(rollback),marked(marks),pairing(pair_counts) {
         check(rollback>=0 && rollback<64);
         check(!file.empty() && device>=0 && (moved<0 || (moved<64 && first>0 && first<experts && peer_device>=0 && peer_device!=device)));
         if(std::filesystem::exists(target)) throw std::runtime_error("expert profile already exists");
@@ -611,7 +618,7 @@ public:
                 double main_ms=-1,double overlap_ms=-1) {
         const auto p=phase_name(phase);
         check(block>=0 && block<64 && rows>0 && rows<=16 && topK>0 && topK<=10 && ids &&
-              std::isfinite(elapsed_ms) && elapsed_ms>=0);
+              std::isfinite(elapsed_ms) && (elapsed_ms>=0 || (elapsed_ms==-1 && main_ms==-1)));
         check((main_ms==-1 && overlap_ms==-1) ||
               (std::isfinite(main_ms) && std::isfinite(overlap_ms) && overlap_ms>=0 &&
                overlap_ms<=main_ms && overlap_ms<=elapsed_ms));
