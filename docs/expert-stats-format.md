@@ -39,6 +39,25 @@ New profiles also include `batchPresence`, `rowMaxCounts`, `batchMaxCounts` and 
 
 Each timing object contains `sum`, `mean`, `min`, `max`, `p50` and `p95` in milliseconds. Percentiles are upper estimates from a fixed histogram with eight buckets per octave, capped at the maximum observation. The decode interval covers the host call into the backend. Routed event intervals can include fusion, waiting and helper traffic. Concurrent windows can overlap other GPU work. Compare decode wall time at matching input shapes and use routed intervals for diagnosis. Adding windows to decode time would double-count work.
 
+## Read streams and totals
+
+`blocks` counts by batch. Two more lists follow single rows, because only a row can be kept or taken back.
+
+* `totals` covers every stream since the model was loaded.
+* `streams` holds the running stream and up to four before it, numbered from 1 per process. `open` says whether more rows can follow. It can't tell a finished answer from a lost connection. `promptTokens` and `finalPosition` are `null` when the worker doesn't know them.
+
+Both consist of entries per block and phase:
+
+| Field | Meaning |
+| --- | --- |
+| `evaluatedRows`, `evaluated[e]` | Rows that the cards computed, and how many of them selected expert `e`. This is the load. |
+| `keptRows`, `kept[e]` | Rows that stayed in the text. |
+| `undecidedRows` | Rows that a rollback can still reach, at most the rollback window. |
+
+Rejected rows are `evaluatedRows - keptRows - undecidedRows`. The sum of `evaluated` is `evaluatedRows` times the experts per row, and `kept` works the same way. The phase is `prefill` for a row inside the prompt, `verify` after it and `inference` if the prompt length is unknown. A batch across the end of the prompt is divided here, but stays one `inference` batch in `blocks`. Warm-up is in neither list. A stream is `complete` only if none of its batches was left out.
+
+A stream starts with a batch at position 0. The last rows of a stream then stay undecided, and a short warm-up looks like a stream. A launcher that sets `MNB_EXPERT_FRAMES=1` can mark the streams instead. The worker prints `MOENET_GPU_EXPERT_FRAMES 1` when it is ready for the marks. A mark takes the place of a batch header on standard input and gets no reply. It has four 32-bit little-endian numbers: `0x31535845`, then 1 for start or 2 for end, then the prompt length (0 if unknown) or the final position, then 0. Everything outside a marked stream counts as warm-up. A final position that the stream cannot have ended at is ignored, and its last rows stay undecided.
+
 ## Snapshot lifecycle
 
 Counters accumulate for the process lifetime. A counting thread consumes completed batches from a queue capped at 32. The model never waits for it. If the queue is full, the batch is left out, `droppedBatches` counts it and `complete` becomes false. A second thread writes the file by replacing a temporary one, at most two seconds after a new batch, also during sustained activity, and on a clean close. If a write fails, the worker says so once, keeps counting and tries again with the next snapshot. `complete` is also false if counting itself had to stop. Forced termination can lose the last two seconds. Read the latest snapshot once. For comparisons of two snapshots of the same process, subtract additive counters only. Quantiles and the truncated pair list cannot be subtracted.
