@@ -16,6 +16,7 @@ import {connect,createServer} from 'node:tls';
 const [,,role,...rest]=process.argv,rounds=3,dialMs=5000,bulk=4<<20,quiet=Number(process.env.LINK_CHECK_IDLE_S??45)*1000;
 const say=(...a)=>console.log(...a),median=a=>[...a].sort((x,y)=>x-y)[a.length>>1];
 const waitMs=Number(process.env.LINK_CHECK_WAIT_MS??8000);
+const loopback=process.env.LINK_CHECK_LOOPBACK==='1';
 // An error message can contain an address, so the results use only these words
 // and Node's error codes.
 const fail=(word,message=word)=>Object.assign(Error(message),{word});
@@ -99,7 +100,7 @@ async function meet(port) {
     } catch {socket.destroy();}
   });
   server.on('tlsClientError',()=>{});
-  server.listen(port,'0.0.0.0');
+  server.listen(port,loopback?'127.0.0.1':'0.0.0.0');
   await once(server,'listening');
   say('Waiting on TCP port '+port+'. Run this on both computers, with your public address instead of HOST:\n\n  node link-check.mjs go HOST '+port+' '+phrase+'\n');
   while(people.length<2) await new Promise(r=>changed.add(r));
@@ -130,10 +131,12 @@ async function go(host,port,phrase) {
   const open=async options=>{
     const raw=tcp({host,port,family:4,noDelay:true,...options});
     raw.on('error',()=>{});
-    await limit(once(raw,'connect'),waitMs,host+':'+port+'. Is the port open and "meet" running');
-    return {raw,t:await secure(raw,key,true)};
+    try {
+      await limit(once(raw,'connect'),waitMs,host+':'+port+'. Is the port open and "meet" running');
+      return {raw,t:await secure(raw,key,true)};
+    } catch(e) {raw.destroy();throw e;}
   };
-  const six=Object.values(networkInterfaces()).flat().find(x=>!x.internal&&/^[23][0-9a-f]{3}:/i.test(x.address))?.address;
+  const six=loopback?undefined:Object.values(networkInterfaces()).flat().find(x=>!x.internal&&/^[23][0-9a-f]{3}:/i.test(x.address))?.address;
   const {t}=await open(),out=[];
   t.put({six:Boolean(six)});
   say('Connected. Waiting for the other computer.');

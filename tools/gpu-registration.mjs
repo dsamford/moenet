@@ -470,21 +470,37 @@ export async function startServer(opts,{modelRoot=join(home,'models','phase0'),s
         notes.push('Planned with a general layer time for '+untimed.map(m=>m.id).join(', ')+'. --layer-ms on that worker makes the plan more exact');
       const options={tokens,profile,outputCap:outputTokens,rows:asked.rows,draftMode:asked.draftMode,policy:asked.policy,depth:asked.depth,returnMode};
       const local=await coordinator(asked.rows);
-      // Which of them can reach each other? The links open now, and only those of
-      // the chosen chain stay.
-      const peers=opts['peer-links']?await introduceMachines(machines.filter(m=>!exclude.includes(m.id)).map(({id})=>{
+      // Decide which machines will handle the request before exchanging any
+      // addresses. Only neighbours of that chain need to meet each other.
+      const placement={...options,coordinator:local,machines,include,exclude,spare:true};
+      const relay=chooseChain(placement);
+      const peers=opts['peer-links']&&relay.ids.length>1?await introduceMachines(relay.ids.map(id=>{
         const current=live.get(id);
-        return {id,enabled:current?.peerLinks===true,up:current?.speed?.upMbps,down:current?.speed?.downMbps,rttMs:current?.link?.rttMs,
+        return {id,enabled:current?.peerLinks===true,host:current?.socket.remoteAddress,
+          up:current?.speed?.upMbps,down:current?.speed?.downMbps,rttMs:current?.link?.rttMs,
           async talk(peer) {
-            try {await put(current.socket,{peer});return await get(current.read,30000);}
-            catch(e) {current.socket.destroy();throw e;}
+            // A worker may report only IPv4 endpoints we observed on its
+            // authenticated connection for this specific preparation.
+            const seen=peer.prepare?.some(p=>p.family===4)?current.observed=new Set():undefined;
+            try {
+              await put(current.socket,{peer});
+              const answer=await get(current.read,30000);
+              if(seen&&Array.isArray(answer?.ports)) answer.ports=answer.ports.filter(p=>seen.delete(JSON.stringify([p?.seen?.host,p?.seen?.port])));
+              return answer;
+            } catch(e) {current.socket.destroy();throw e;}
+            finally {delete current.observed;}
           }};
       }),{formatOf:(kind,ids)=>asked.linkFormatOf(kind,ids.map(id=>live.get(id)))}):undefined;
-      let plan;
-      try {
-        plan=chooseChain({...options,coordinator:local,machines,include,exclude,links:peers?.links,spare:true});
-        if(peers) plan.relayed=peers.relayed(plan);
-      } finally {await peers?.keep(plan);}
+      let plan=relay;
+      if(peers) {
+        // Price the adjacent hops with measured RTTs. A lost link at warm-up
+        // still allows the relay, as no layers or inference frames were sent.
+        try {
+          if(peers.links.length) plan={...chooseChain({...placement,order:relay.ids,links:peers.links}),unused:relay.unused};
+          if(!await peers.keep(plan)) plan=relay;
+          plan.relayed=peers.relayed(plan);
+        } catch(e) {await peers.keep();throw e;}
+      }
       const text=[...describeChain(plan),...notes].join('\n');
       for(const line of text.split('\n')) log(line);
       if(plan.ids.length===1) {
@@ -649,9 +665,13 @@ export async function startServer(opts,{modelRoot=join(home,'models','phase0'),s
   // A connected worker asks from which address it is seen, for a direct link.
   async function look(socket) {
     const proof=socket.authorized&&sha(socket.getPeerX509Certificate().raw);
-    if(![...live.keys()].some(id=>proof&&members.get(id)?.fingerprint===proof)) throw Error('Unknown worker');
+    const current=live.get([...live.keys()].find(id=>proof&&members.get(id)?.fingerprint===proof));
+    if(!current?.peerLinks||!current.allowInference||!current.observed||current.observed.size>=maxBoxes) throw Error('Unknown worker');
     socket.on('error',()=>{});
-    await put(socket,{host:socket.remoteAddress.replace(/^::ffff:/,''),port:socket.remotePort});
+    const host=socket.remoteAddress.replace(/^::ffff:/,''),port=socket.remotePort;
+    if(isIP(host)!==4) throw Error('Expected an IPv4 observation');
+    current.observed.add(JSON.stringify([host,port]));
+    await put(socket,{host,port});
     await limit(once(socket,'close').catch(()=>{}),5000).catch(()=>{});
   }
 

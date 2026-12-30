@@ -240,8 +240,9 @@ export async function listenPeers({host,port,identity,expected,ms=peerLimitMs,be
     clearTimeout(timer);
     server.close();
     // Whoever is still in a handshake was not one of them.
-    const kept=new Set([...links.values()].map(l=>l.socket.remotePort+' '+l.socket.remoteAddress));
-    for(const s of open) if(!kept.has(s.remotePort+' '+s.remoteAddress)) s.destroy();
+    const endpoints=s=>[s.localAddress,s.localPort,s.remoteAddress,s.remotePort].join(' ');
+    const kept=new Set([...links.values()].map(l=>endpoints(l.socket)));
+    for(const s of open) if(!kept.has(endpoints(s))) s.destroy();
   }
   return links;
 }

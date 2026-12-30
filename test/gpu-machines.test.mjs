@@ -2,10 +2,11 @@
 // with the real server, worker and site runner. The GPUs and the decoder are
 // stand-ins, the model files are empty and have only their size.
 import test from 'node:test';
+import {placeholder} from './gpu-placeholder.mjs';
 import assert from 'node:assert/strict';
 import {createHash} from 'node:crypto';
 import {once} from 'node:events';
-import {mkdir,mkdtemp,readFile,rm,truncate,writeFile} from 'node:fs/promises';
+import {mkdir,mkdtemp,readFile,rm,writeFile} from 'node:fs/promises';
 import {createConnection,createServer} from 'node:net';
 import {tmpdir} from 'node:os';
 import {join} from 'node:path';
@@ -120,7 +121,7 @@ const resident={'allow-inference':true,'cache-only':true,resident:true,tail:true
 async function files(dir,parts,tail=true) {
   await mkdir(dir,{recursive:true});
   const index=layerIndex(profile);
-  for(const {file,bytes} of [...parts.map(i=>index.layers[i]),...(tail?[index.tail]:[])]) {await writeFile(join(dir,file),'');await truncate(join(dir,file),bytes);}
+  for(const {file,bytes} of [...parts.map(i=>index.layers[i]),...(tail?[index.tail]:[])]) await placeholder(join(dir,file),bytes);
 }
 async function lab(t,{free={},fault={},server:serverOptions={},segments=false,peerOptions}={}) {
   t.mock.method(console,'error',()=>{});
@@ -399,7 +400,7 @@ const listening=port=>new Promise(resolve=>{
 });
 // Without `broker` the machines know only the addresses that their owners named.
 async function peerLab(t,options,server={'peer-links':true},free={},broker=false) {
-  const l=await lab(t,{free,server,...(!broker&&{peerOptions:{observe:undefined}})}),ids=[],jobs=[];
+  const l=await lab(t,{free,server,peerOptions:{address6:()=>undefined,...(!broker&&{observe:undefined})}}),ids=[],jobs=[];
   for(const [i,name] of ['one','two'].entries()) {
     ids.push(await l.enroll(name));
     await files(l.place(name),all);
@@ -514,7 +515,7 @@ test('the other direction is tried when the first one is closed',async t=>{
   }
 });
 
-test('a machine that stays unused keeps no link, and a run that cannot start closes them',async t=>{
+test('unused machines and a plan that cannot start make no introductions',async t=>{
   const port=await freePort(),on={'peer-links':true},free={},kept=[];
   const l=await peerLab(t,[on,{...on,'peer-address':host+':'+port,'peer-listen':host+':'+port}],{'peer-links':true},free);
   t.mock.method(PeerSite.prototype,'handle',(original=>async function(m) {
@@ -524,11 +525,11 @@ test('a machine that stays unused keeps no link, and a run that cannot start clo
   })(PeerSite.prototype.handle));
   free.coordinator=free.one=free.two=2;
   await assert.rejects(l.run(1,{with:l.ids}),/Insufficient GPU memory/);
-  assert.deepEqual(kept.splice(0),[[1,0],[1,0]]);
+  assert.deepEqual(kept.splice(0),[]);
   // Nothing fits on the second machine, so the first one works alone.
   Object.assign(free,{coordinator:31,one:31,two:0});
   assert.match(await l.run(2),/unused: /);
-  assert.deepEqual(kept.splice(0),[[1,0],[1,0]]);
+  assert.deepEqual(kept.splice(0),[]);
   const used=l.ids.find(id=>l.status(id).status!=='ready');
   await l.until(used,'resident');
   await control(l.state,{command:'release',id:used});
@@ -551,4 +552,32 @@ test('losing the direct link ends the session, and the coordinator goes on',asyn
   for(const id of l.ids) await l.until(id,'resident');
   await control(l.state,{command:'release',id:l.ids[0]});
   await limit(Promise.all(jobs),15000);
+});
+
+for(const error of ['unverified address','warm-up failure']) test('planning uses the relay after '+error,async t=>{
+  const on={'peer-links':true},l=await peerLab(t,[on,on],on,{},true);
+  let altered=false,attempted=false;
+  const original=PeerSite.prototype.handle;
+  t.mock.method(PeerSite.prototype,'handle',async function(m) {
+    if(m.meet) attempted=true;
+    if(error==='warm-up failure'&&m.keep?.length) {
+      for(const link of this.links.values()) link.warm=async()=>{altered=true;throw Error('lost during warm-up');};
+    }
+    const answer=await original.call(this,m);
+    if(error==='unverified address'&&answer.ports?.[0]?.seen) {
+      answer.ports[0].seen.port=1;
+      altered=true;
+    }
+    return answer;
+  });
+  const text=await l.run(1,{with:l.ids});
+  assert.ok(altered);
+  assert.equal(attempted,error==='warm-up failure');
+  assert.match(text,/through the coordinator/);
+  for(const id of l.ids) await l.until(id,'resident');
+  await control(l.state,{command:'release',id:l.ids[0]});
+  await limit(Promise.all(l.jobs),15000);
+  const [report]=await l.reports('server');
+  assert.equal(report.status,'ok');
+  assert.equal(report.links.find(x=>x.from===1&&x.to===2).path,'relay');
 });

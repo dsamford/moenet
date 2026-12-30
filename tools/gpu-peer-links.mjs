@@ -1,14 +1,27 @@
 // Introduces workers to each other for one session, over the connections that
 // each of them already has to the coordinator. Off unless the coordinator and
 // both workers were started with --peer-links.
+import {lookup} from 'node:dns/promises';
 import {isIP} from 'node:net';
 import {limit} from '../runtime/wan/peer.mjs';
-import {agree,isPrivate,ownView} from '../runtime/wan/link-class.mjs';
+import {agree,isPrivate,ownView,plainAddress,readView} from '../runtime/wan/link-class.mjs';
 import {dialPeer,freshPort,isPublic6,listenPeers,meetPeer,newPeerSession,peerAddress,peerLimitMs,publicAddress6,readPeerCertificate,relayReasons,temporaryIdentity} from '../runtime/wan/peer-link.mjs';
 
 const localMbps=1000,brokerMs=3000;
 const text=a=>(a.host.includes(':')?'['+a.host+']':a.host)+':'+a.port;
 const okAddress=a=>a&&typeof a.host==='string'&&isIP(a.host)&&Number.isInteger(a.port)&&a.port>0&&a.port<65536;
+
+// Resolve an owner's hostname once, then dial that numeric address. Public
+// peers cannot name a destination on this machine's private network.
+async function namedTarget(address,near) {
+  const {host,port}=address;
+  const ip=plainAddress(isIP(host)?host:(await limit(lookup(host),peerLimitMs)).address);
+  if(!ip) return;
+  if(isPrivate(ip)) return near===true?{host:ip,port}:undefined;
+  if(isIP(ip)===6?!isPublic6(ip):/^(?:0|22[4-9]|23[0-9]|24[0-9]|25[0-5])\./.test(ip)) return;
+  return {host:ip,port};
+}
+const sameNetwork=(a,b)=>Boolean(a&&b)&&(a===b||(isPrivate(a)&&isPrivate(b)));
 
 // The worker's part. It holds the keys of the current session and its links.
 export class PeerSite {
@@ -19,12 +32,12 @@ export class PeerSite {
   constructor({id,address,listen,site={},identity=temporaryIdentity,limitMs=peerLimitMs,brokerLimitMs=brokerMs,observe,address6=publicAddress6,meet=meetPeer}) {
     Object.assign(this,{id,site,make:identity,limitMs,brokerLimitMs,observe,address6,meet,links:new Map(),ports:new Map()});
     this.address=address===undefined?undefined:peerAddress(address);
-    this.listen=listen===undefined?this.address&&{host:'0.0.0.0',port:this.address.port}:peerAddress(listen);
+    this.listen=listen===undefined?this.address&&{host:isIP(this.address.host)===6?'::':'0.0.0.0',port:this.address.port}:peerAddress(listen);
     if(this.listen&&!this.address) throw Error('--peer-listen needs --peer-address');
   }
   // What the owner of this machine should know before anything is shared.
   notice() {
-    return 'Direct links to other workers are on. The owners of neighbouring machines will learn the public address of this machine'+
+    return 'Direct links to other workers are on. Neighbours may learn a private address on a shared network. The owners of neighbouring machines will learn the public address of this machine'+
       (this.address?' and this one: '+text(this.address):'');
   }
   async handle({session,introduce,keep,prepare,meet}) {
@@ -34,6 +47,11 @@ export class PeerSite {
       return {certificate:this.own.cert,address:this.address,...(this.observe&&{broker:1,...(this.address6()&&{ipv6:true})})};
     }
     if(!this.own||session!==this.session) throw Error('Unknown peer session');
+    // A machine can have at most two distinct neighbours in this chain.
+    const operations=[introduce,keep,prepare,meet].filter(x=>x!==undefined);
+    if(operations.length!==1||!Array.isArray(operations[0])||operations[0].length>2) throw Error('Invalid introduction');
+    const ids=operations[0].map(item=>keep?item:item?.id);
+    if(ids.some(id=>typeof id!=='string'||!/^[a-f0-9]{16}$/.test(id)||id===this.id)||new Set(ids).size!==ids.length) throw Error('Invalid introduction');
     if(keep) {
       for(const [id,link] of this.links) if(!keep.includes(id)) {link.close();this.links.delete(id);}
       await Promise.all([...this.links].map(([id,link])=>limit(link.warm(),20000).catch(()=>{link.close();this.links.delete(id);})));
@@ -41,12 +59,13 @@ export class PeerSite {
     }
     if(prepare) return {ports:await this.prepare(prepare)};
     if(meet) return {links:await this.meetAll(meet,session)};
-    if(!Array.isArray(introduce)||introduce.length>64) throw Error('Invalid introduction');
-    const list=introduce.map(({id,certificate,address})=>({id,expected:readPeerCertificate(certificate,session,id),address:address&&peerAddress(address.host.includes(':')?'['+address.host+']:'+address.port:address.host+':'+address.port)}));
+    const list=introduce.map(({id,certificate,address,near})=>({id,near,expected:readPeerCertificate(certificate,session,id),address:address&&peerAddress(address.host.includes(':')?'['+address.host+']:'+address.port:address.host+':'+address.port)}));
     const mine={identity:this.own,ms:this.limitMs},waiting=list.filter(l=>!l.address),out=[];
     const note=(id,link,reason)=>out.push(this.note(id,link,reason));
     await Promise.all([
-      ...list.filter(l=>l.address).map(async({id,expected,address})=>{
+      ...list.filter(l=>l.address).map(async({id,expected,address,near})=>{
+        address=await namedTarget(address,near).catch(()=>undefined);
+        if(!address) return note(id,undefined,'refused');
         // The other side may open its port a moment later.
         const until=performance.now()+this.limitMs;
         for(;;) {
@@ -76,7 +95,7 @@ export class PeerSite {
   // A new port for each neighbour and try. Its public address is what the
   // coordinator sees, or for IPv6, where no router changes it, the own one.
   async prepare(list) {
-    if(!this.observe||!Array.isArray(list)||list.length>64) throw Error('Invalid peer preparation');
+    if(!this.observe||list.some(x=>![4,6].includes(x.family))) throw Error('Invalid peer preparation');
     return await Promise.all(list.map(async({id,family})=>{
       this.ports.delete(id);
       const host=family===6?this.address6():undefined;
@@ -90,7 +109,7 @@ export class PeerSite {
         try {
           const {seen,own}=await this.observe(port);
           this.ports.set(id,{port,localAddress:own});
-          // The own address leaves this machine only if the other one may be in the same home.
+          // The coordinator shares this with a neighbour only on a shared network.
           return {id,seen,own:{host:own,port}};
         } catch(e) {if(!['EADDRINUSE','EACCES'].includes(e.code)) break;}
       }
@@ -98,7 +117,6 @@ export class PeerSite {
     }));
   }
   async meetAll(list,session) {
-    if(!Array.isArray(list)||list.length>64) throw Error('Invalid introduction');
     return await Promise.all(list.map(async({id,certificate,address,client,delayMs,near})=>{
       const expected=readPeerCertificate(certificate,session,id),mine=this.ports.get(id);
       this.ports.delete(id);
@@ -116,6 +134,7 @@ export class PeerSite {
             await new Promise(r=>setTimeout(r,100));
           }
         }
+        if(isPrivate(address.host)) throw Error('Invalid introduction');
         return this.note(id,await this.meet({...common,...mine,address,expected,client:client===true,delayMs}));
       } catch(e) {return this.note(id,undefined,e.refused?'refused':near?'unreachable':'routers');}
     }));
@@ -143,7 +162,9 @@ const both=(a,b)=>[a,b].sort().join(' ');
 // The coordinator's part. `machines` are {id, enabled, talk, up, down, rttMs}. `talk`
 // sends one message to a worker and returns its answer.
 export async function introduceMachines(machines,{formatOf,sessionId=newPeerSession()}) {
-  const reasons=new Map(),links=[],able=machines.filter(m=>m.enabled),known=new Map();
+  // Keep the chain order. Never bridge over a worker that opted out.
+  const adjacent=machines.slice(1).map((b,i)=>[machines[i],b]).filter(p=>p.every(m=>m.enabled));
+  const reasons=new Map(),links=[],able=[...new Set(adjacent.flat())],known=new Map();
   const talk=async(m,message)=>{try {return await m.talk({session:sessionId,...message});} catch {m.enabled=false;return undefined;}};
   if(able.length>1) await Promise.all(able.map(async m=>{
     const {certificate,address,broker,ipv6}=await talk(m,{})??{};
@@ -153,13 +174,18 @@ export async function introduceMachines(machines,{formatOf,sessionId=newPeerSess
       known.set(m.id,{certificate,address:address??undefined,broker:broker===1,ipv6:ipv6===true});
     } catch { /* It stays behind the relay. */ }
   }));
-  const pairs=able.flatMap((a,i)=>able.slice(i+1).map(b=>[a,b])).filter(p=>p.every(m=>known.has(m.id)));
+  const pairs=adjacent.filter(p=>p.every(m=>known.has(m.id)));
   const joined=(a,b,x,y)=>{
-    const {class:kind}=agree(x.view,y.view),rates=[a.up,a.down,b.up,b.down].filter(Number.isFinite);
+    let kind,format;
+    try {
+      kind=agree(readView(x.view),readView(y.view)).class;
+      format=formatOf(kind,[a.id,b.id]);
+    } catch {reasons.set(both(a.id,b.id),'refused');return;}
+    const rates=[a.up,a.down,b.up,b.down].filter(Number.isFinite);
     reasons.delete(both(a.id,b.id));
-    links.push({ids:[a.id,b.id],rttMs:x.rttMs,link:kind,mbps:Math.max(kind==='local'?localMbps:0,rates.length?Math.min(...rates):0)||undefined,format:formatOf(kind,[a.id,b.id])});
+    links.push({ids:[a.id,b.id],rttMs:x.rttMs,link:kind,mbps:Math.max(kind==='local'?localMbps:0,rates.length?Math.min(...rates):0)||undefined,format});
   };
-  const good=(x,y)=>x?.ok&&y?.ok&&Number.isFinite(x.rttMs)&&x.rttMs>=0;
+  const good=(x,y)=>x?.ok===true&&y?.ok===true&&Number.isFinite(x.rttMs)&&x.rttMs>=0&&x.rttMs===y.rttMs;
   // Sends each machine its part of a list of [machine, entry], all at once.
   const spread=async(kind,entries)=>{
     const asks=new Map();
@@ -179,7 +205,7 @@ export async function introduceMachines(machines,{formatOf,sessionId=newPeerSess
       let [x,y]=[said(a,b),said(b,a)];
       if(!okAddress(x?.seen)||!okAddress(y?.seen)||(family===6&&![x,y].every(z=>isPublic6(z.seen.host)))) continue;
       // Behind one router, or both beside the coordinator, their own addresses work.
-      const near=family===4&&(x.seen.host===y.seen.host||[x,y].every(z=>isPrivate(z.seen.host)))&&[x,y].every(z=>okAddress(z.own)&&isPrivate(z.own.host));
+      const near=family===4&&sameNetwork(x.seen.host,y.seen.host)&&[x,y].every(z=>okAddress(z.own)&&isIP(z.own.host)===4&&isPrivate(z.own.host));
       if(!near&&[x,y].some(z=>isPrivate(z.seen.host))) continue;
       const slow=Math.max(a.rttMs||0,b.rttMs||0),wait=m=>Math.min(2000,(slow-(m.rttMs||0))/2),at=z=>near?z.own:z.seen;
       tried.push([a,b]);
@@ -202,7 +228,7 @@ export async function introduceMachines(machines,{formatOf,sessionId=newPeerSess
     const tries=open.filter(([,to])=>known.get(to.id).address),entries=[];
     for(const [from,to] of open) if(!known.get(to.id).address&&!reasons.has(both(from.id,to.id))) reasons.set(both(from.id,to.id),'no-address');
     for(const [from,to] of tries) {
-      entries.push([from,{id:to.id,certificate:known.get(to.id).certificate,address:known.get(to.id).address}],[to,{id:from.id,certificate:known.get(from.id).certificate}]);
+      entries.push([from,{id:to.id,certificate:known.get(to.id).certificate,address:known.get(to.id).address,near:sameNetwork(plainAddress(from.host),plainAddress(to.host))}],[to,{id:from.id,certificate:known.get(from.id).certificate}]);
     }
     if(!tries.length) break;
     const said=(await spread('introduce',entries))('links');
@@ -231,10 +257,15 @@ export async function introduceMachines(machines,{formatOf,sessionId=newPeerSess
     async keep({ids=[],hops=[]}={}) {
       const wanted=new Map();
       hops.forEach((way,i)=>{if(way==='direct') for(const [a,b] of [[ids[i],ids[i+1]],[ids[i+1],ids[i]]]) wanted.set(a,[...(wanted.get(a)??[]),b]);});
-      await Promise.all([...known.keys()].map(async id=>{
+      const ready=await Promise.all([...known.keys()].map(async id=>{
         const m=machines.find(m=>m.id===id),keep=wanted.get(id)??[],answer=await talk(m,{keep});
-        if(keep.some(k=>!answer?.kept?.includes(k))) throw Error('A direct link was lost while the session was planned. Start the run again');
+        return !keep.length||(Array.isArray(answer?.kept)&&keep.every(k=>answer.kept.includes(k)));
       }));
+      if(ready.every(Boolean)) return true;
+      await Promise.all(able.map(m=>talk(m,{keep:[]})));
+      for(const link of links) reasons.set(both(...link.ids),'unreachable');
+      links.length=0;
+      return false;
     }
   };
 }

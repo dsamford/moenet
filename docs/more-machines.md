@@ -52,18 +52,18 @@ Without them, a result travels from one worker to the coordinator and from there
 ./moenet --worker --allow-inference --resident --peer-links ...   # each worker
 ~~~
 
-At the start of a run, before any layers load, the coordinator tries to connect the workers in this order. A run uses the first way that works, or the relay.
+The planner first chooses the machines and their order using the relay costs. Only adjacent workers in that order receive introductions. Before any layers load, they try the following paths and compare the measured direct connection with the relay. A failed warm-up falls back to the relay.
 
 1. **IPv6**, if both have a public address.
-2. **IPv4 through ordinary home routers.** Each worker opens a new port, the coordinator tells both how the other one is seen from outside, and both dial at the same moment. No router setting is needed. Two workers behind the same router use their private addresses.
-3. **An address that an owner named**: `--peer-address HOST:PORT` on a worker whose router forwards that port to it. `--peer-listen HOST:PORT` is the local side, if it differs. The port is open only while the machines are being connected, for a few seconds.
+2. **IPv4 through home routers.** Each worker opens a fresh port. The coordinator verifies the reported endpoint against a connection it observed from the enrolled worker for this attempt. Both workers then dial at the same moment. This can work without router changes. Workers seen behind the same public IP, or both beside the coordinator on private addresses, may use their private addresses.
+3. **An address that an owner named**: `--peer-address HOST:PORT` on a worker whose router forwards that port to it. `--peer-listen HOST:PORT` is the local side, if it differs. The port is open only while the machines are being connected, for a few seconds. Private destinations are restricted to peers seen on the same public IP or both on private addresses.
 4. **The coordinator passes the data on**, as without the switch. If one router uses a new public port for every destination, only way 3 or the relay remains.
 
 The answer of `run` and the run report name the path of each hop, and the reason if it is the relay. The path does not change during a session. If a direct link is lost, the session ends like after any lost connection.
 
-**What the other owner learns.** Your public address, your private one if both of you are seen under the same public address, and what you put into `--peer-address`. The worker says so when it starts. The coordinator does not write the addresses into its log or the report.
+**What the other owner learns.** A neighbour can learn your public address, your private one on a shared network, and what you put into `--peer-address`, even if the relay wins. A shared public IP can represent several homes. The coordinator receives the private address during the IPv4 check. Reports omit the addresses.
 
-**Security.** Each worker makes a new key and certificate for every session. The coordinator hands them over on the enrolled connections, and each side accepts only the certificate that it was given, only for this session. A direct link carries results between layers and nothing else: no commands, files or tokens. The two owners trust the coordinator to introduce the right machine.
+**Security.** Each worker makes a new key and certificate for every session. The coordinator hands over only the certificates on the enrolled connections. Private keys stay on their owners' machines. Each side accepts only the introduced certificate for this session. A direct link carries results between layers and nothing else: no commands, files or tokens. Enable this with a coordinator and workers you trust. The coordinator chooses whom each worker dials. Neighbours receive the intermediate model values in plaintext after TLS decryption.
 
 **Status.** Tested with stand-in GPUs across simulated home routers, and with the real model in three containers on one computer without routers. No real router, two real homes or Windows PC has been tested yet.
 

@@ -2,8 +2,9 @@
 // workers here do cheap arithmetic whose result depends on order, position,
 // earlier rows and rollback. No model or GPU is needed.
 import test from 'node:test';
+import {placeholder} from './gpu-placeholder.mjs';
 import assert from 'node:assert/strict';
-import {mkdtemp,readdir,readFile,rm,truncate,writeFile} from 'node:fs/promises';
+import {mkdtemp,readdir,readFile,rm} from 'node:fs/promises';
 import {connect,createServer} from 'node:net';
 import {once} from 'node:events';
 import {tmpdir} from 'node:os';
@@ -56,7 +57,7 @@ async function directLink(t,beating) {
 async function chain(t,boxes,counts,{returnHead=false,formats=[],beat=boxes.length>1,beating,report=false,whole=false,onFrame,depth=4,promptTokens,hops,onward,relayed,rebalance}={}) {
   const dir=await mkdtemp(join(tmpdir(),'moenet-chain-'));
   t.after(()=>rm(dir,{recursive:true,force:true,maxRetries:5,retryDelay:100}));
-  for(const {file,bytes} of [...index.layers,index.tail]) {await writeFile(join(dir,file),'');await truncate(join(dir,file),bytes);}
+  for(const {file,bytes} of [...index.layers,index.tail]) await placeholder(join(dir,file),bytes);
   const [main,...others]=sites(boxes,counts,{returnHead,hops}),links=[],listeners=[],recorders=[];
   if(promptTokens) for(const s of [main,...others]) for(const o of s.owners) o.promptTokens=promptTokens;
   const used=others.map(()=>[]);
@@ -252,7 +253,7 @@ test('a machine that answers with another block, sequence or format is refused a
     const [main,...others]=sites([1,1],[10,9,9]),peers=[];
     const dir=await mkdtemp(join(tmpdir(),'moenet-chain-'));
     t.after(()=>rm(dir,{recursive:true,force:true,maxRetries:5,retryDelay:100}));
-    for(const {file,bytes} of index.layers) {await writeFile(join(dir,file),'');await truncate(join(dir,file),bytes);}
+    for(const {file,bytes} of index.layers) await placeholder(join(dir,file),bytes);
     main.verifyShard=async()=>true;
     for(const _ of others) {
       const [a,b]=await socketPair(t),read=reader(b,true);

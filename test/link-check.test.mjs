@@ -8,7 +8,7 @@ import {fileURLToPath} from 'node:url';
 
 const file=fileURLToPath(new URL('../tools/link-check.mjs',import.meta.url)),host='localhost';
 function start(t,args) {
-  const child=spawn(process.execPath,[file,...args.map(String)],{env:{...process.env,LINK_CHECK_IDLE_S:'0',LINK_CHECK_WAIT_MS:'300'}});
+  const child=spawn(process.execPath,[file,...args.map(String)],{env:{...process.env,LINK_CHECK_LOOPBACK:'1',LINK_CHECK_IDLE_S:'0',LINK_CHECK_WAIT_MS:'300'}});
   t.after(()=>child.kill());
   const run={text:'',child,ended:once(child,'close').then(([code])=>code)};
   for(const s of [child.stdout,child.stderr]) s.on('data',d=>{run.text+=d;});

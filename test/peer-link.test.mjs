@@ -201,3 +201,35 @@ test('IPv6 comes first, then IPv4, and one private address beside the coordinato
   assert.deepEqual(beside.told,[]);
   assert.deepEqual(beside.peers.relayed({ids:[a,b],hops:['relay']}),['no-address']);
 });
+
+test('only consecutive opted-in sites can exchange endpoints',async()=>{
+  const calls=[];
+  const machines=[a,b,c].map((id,index)=>{
+    const site=new PeerSite({id,address6:()=>undefined,
+      observe:async port=>({seen:{host:'203.0.113.'+(index+1),port},own:'10.0.0.1'}),
+      meet:async()=>{throw Error('relay');}});
+    return {id,enabled:true,talk:async m=>{
+      if(m.meet) calls.push([id,m.meet.map(x=>x.id)]);
+      return site.handle(m);
+    }};
+  });
+  await introduceMachines(machines,{formatOf:()=>'float32'});
+  assert.deepEqual(calls,[[a,[b]],[b,[a,c]],[c,[b]]]);
+  calls.length=0;
+  machines[1].enabled=false;
+  const peers=await introduceMachines(machines,{formatOf:()=>'float32'});
+  assert.equal(calls.length,0);
+  assert.deepEqual(peers.links,[]);
+});
+
+test('a remote named address may not resolve to a private destination',async()=>{
+  const {session,B}=pair(),site=new PeerSite({id:a});
+  await site.handle({session});
+  for(const host of ['127.0.0.1','::ffff:127.0.0.1','localhost']) {
+    const {links}=await site.handle({session,introduce:[{id:b,certificate:B.cert,address:{host,port:1},near:false}]});
+    assert.deepEqual(links,[{id:b,ok:false,reason:'refused'}]);
+  }
+  await assert.rejects(site.handle({session,prepare:[{id:b,family:4},{id:b,family:4}]}),/Invalid introduction/);
+  await assert.rejects(site.handle({session,keep:[b,c,a]}),/Invalid introduction/);
+  site.close();
+});
