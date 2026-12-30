@@ -7,6 +7,7 @@ import {execFile} from 'node:child_process';
 import {promisify} from 'node:util';
 import {fileURLToPath} from 'node:url';
 import {flashPins} from '../runtime/wan/flash-expert-pins.mjs';
+import {flashDecoderExit} from '../runtime/wan/decoder.mjs';
 import {flashDecoderBinding,flashMemory,flashAllocations,flashInventory,flashRoute,flashStageSpec,checkFlashStage,checkFlashBudget,verifyFlashSite} from '../runtime/wan/flash-runtime.mjs';
 const snapshot=JSON.parse(await readFile(new URL('../examples/flash-workers.json',import.meta.url)));
 const options={epoch:8,manifestSha256:'f'.repeat(64)};
@@ -14,6 +15,14 @@ const {plan,session}=flashRoute(snapshot,options);
 const lab=plan.devices.filter(d=>d.site==='lab');
 const workers=lab.map((d,i)=>({id:d.deviceId,index:i,backend:d.worker.backend,arch:d.worker.arch,
   path:'matrix',slots:String(i),pci:'0000:0'+i+':00.0'}));
+
+test('Flash decoder failures preserve the assertion and exit code inside the server log limit',()=>{
+  const assertion='GGML_ASSERT(n_ubatch > n_keep_tail) failed';
+  const stderr='graph setup '.repeat(120)+'\r\nC:/private/build/src/llama-batch.cpp:865: '+assertion+'\r\n';
+  assert.equal(flashDecoderExit(stderr,3221226505,null).slice(0,300),'Decoder exited (3221226505): '+assertion);
+  assert.equal(flashDecoderExit('setup\nworker stopped\n',null,'SIGTERM'),'Decoder exited (SIGTERM): worker stopped');
+  assert.ok(flashDecoderExit('a'.repeat(2000)+' failed',1,null).slice(0,300).endsWith(' failed'));
+});
 
 test('automatic Windows budget uses current free memory without a 23 GiB ceiling',()=>{
   const site='coordinator',deviceId='0000:01:00.0',totalBytes=32607*2**20;
