@@ -11,6 +11,25 @@ import {chooseAfterUnload} from '../../tools/gpu-benchmark.mjs';
 const margin=512*2**20; // same physical free-memory cushion as chooseAfterUnload
 const keepRatio=1.03;
 
+// Model-independent admission. A requested machine must actually own layers.
+// Device ordinals are local to a machine, never usable as machine identities.
+export function selectMachines(machines,include=[],exclude=[]) {
+  const byId=new Map(machines.map(m=>[m.id,m]));
+  if(byId.size!==machines.length||!machines.length) throw Error('Expected one or more different machines');
+  for(const list of [include,exclude]) {
+    if(!Array.isArray(list)||list.some(id=>typeof id!=='string'||!id.trim()))
+      throw Error('Expected a list of machine IDs');
+    for(const id of list) if(!byId.has(id)) throw Error('Machine '+id+' is not ready');
+  }
+  if(include.some(id=>exclude.includes(id))) throw Error('A machine cannot be both included and excluded');
+  const pool=machines.filter(m=>!exclude.includes(m.id));
+  const required=new Set(include);
+  const admits=ids=>[...required].every(id=>ids.includes(id))&&ids.every(id=>byId.has(id)&&!exclude.includes(id));
+  return {byId,pool,required,admits};
+}
+
+export const cardBudget=card=>Math.min(card.freeBytes,card.vramLimitBytes??card.freeBytes);
+
 // Use the same estimate for an unmeasured card in every subset. Otherwise
 // excluding a slow Linux card could make Windows look faster. The median
 // limits the effect of an outlier. Estimates never become reported timings.
@@ -89,7 +108,7 @@ export function chooseElastic(options) {
 
 // Reuse the subset search, lower bound and stability policy for offline
 // model adapters. Only chooseElastic admits the registered Nano protocol.
-export function rankGpuSubsets(options,layerCount,place,reprice,limit=maxCards) {
+export function rankGpuSubsets(options,layerCount,place,reprice,limit=maxCards,{eligible,estimateCost}={}) {
   const {devices,previous}=options;
   if(!Array.isArray(devices)||devices.length<2||devices.length>limit+1)
     throw Error('Expected one local GPU followed by one to '+limit+' remote GPUs');
@@ -108,6 +127,7 @@ export function rankGpuSubsets(options,layerCount,place,reprice,limit=maxCards) 
     const indices=[0];
     for(let i=1;i<devices.length;i++) if(mask&(1<<(i-1))) indices.push(i);
     const cards=indices.map(i=>inventory[i]);
+    if(eligible&&!eligible(cards)) continue;
     const same=prior?.length===cards.length-1&&prior.every((id,j)=>id===cards[j+1].id);
     const rates=cards.map(d=>fallback===undefined?1:d.layerMs);
     if(mask!==all&&cards.some(c=>c.freeBytes===0)) continue;
@@ -127,7 +147,12 @@ export function rankGpuSubsets(options,layerCount,place,reprice,limit=maxCards) 
       const work=costs.reduce((n,v)=>n+v,0);
       const safe=plan.devices.every(d=>d.freeBytes-d.estimatedVramBytes>=margin);
       const spare=Math.min(...plan.devices.map(d=>d.spareBytes));
-      return {indices,mask,plan,safe,spare,work,score:score(Math.max(...costs),work)};
+      // Pipeline time cannot be less than the slowest stage, and a serial
+      // decode round includes all GPU work. The CPU-only lower bound still
+      // applies when adding transport and remote queues.
+      const estimate=estimateCost?.(cards,costs);
+      return {indices,mask,plan,safe,spare,work,estimate,
+        score:score(estimate?.batchMs??Math.max(...costs),estimate?.roundMs??work)};
     };
     const candidate=evaluate(plan);
     if(same) {
@@ -139,7 +164,8 @@ export function rankGpuSubsets(options,layerCount,place,reprice,limit=maxCards) 
   }
   if(!best) throw capacityError;
   const keep=[existing,incumbent].find(c=>c&&c.safe===best.safe&&c.score<=best.score+Math.log(keepRatio));
-  const {indices,mask,plan}=keep??best;
+  const {indices,mask,plan,estimate:timing}=keep??best;
+  if(timing) plan.networkEstimate=timing;
   if(fallback!==undefined&&indices.some(i=>devices[i].layerMs===undefined)) {
     plan.policy='estimated-layer-ms';
     if(plan.windowsRange) plan.bottleneckMs=null;

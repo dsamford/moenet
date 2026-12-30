@@ -9,6 +9,7 @@ import {limit} from '../runtime/wan/peer.mjs';
 import {flashCodec} from '../runtime/wan/flash-codec.mjs';
 import {planFlashDistributed} from '../runtime/wan/flash-placement.mjs';
 import {flashSession,flashHandshake,flashCursor,serveFlashHop} from '../runtime/wan/flash-chain.mjs';
+import {flashAlpn} from '../runtime/wan/flash-enrolled.mjs';
 
 const options={epoch:4,manifestSha256:'1a'.repeat(32),rows:8,pipeline:2};
 const timeout=15000,host='127.0.0.1';
@@ -59,6 +60,48 @@ test('Flash route binds a complete expert map, manifest, epoch and valid pipelin
     const p=structuredClone(plan);change(p);
     assert.throws(()=>flashSession(p,options));
   }
+});
+
+test('an enrolled relay binds the route, protocol and destination ordinal before computation',async t=>{
+  const s=route({relay:true});
+  assert.notEqual(s.fingerprint,route().fingerprint);
+  const [down,up]=pipePair(t);
+  for(const socket of [down,up]) Object.assign(socket,{authorized:true,alpnProtocol:flashAlpn,getProtocol:()=>'TLSv1.3'});
+  await assert.rejects(flashHandshake(s,0,null,down,timeout),/endpoints/);
+  await assert.rejects(flashHandshake(s,0,null,{...down,alpnProtocol:'moenet-chain/1'},timeout,undefined,1),/TLS/);
+  const worker=flashHandshake(s,2,up,null,timeout,undefined,2);
+  // Send a valid first-site challenge to the second site.
+  const hello=Buffer.concat([Buffer.from('FLH2'),Buffer.from([1]),Buffer.from(s.fingerprint,'hex'),Buffer.alloc(16)]);
+  down.write(hello);
+  await assert.rejects(worker,/mismatch/);
+});
+
+test('equal-format relay links forward the exact packed residual across four workers',async t=>{
+  const s=route({relay:true,format:'int8'}),[decoder,pipe]=pipePair(t);
+  const input=frame(1,0,1),packed=flashCodec.packFrame(input,1,false,'int8');
+  // A legal but non-maximal INT8 block. Re-encoding would change its bytes.
+  const answer=Buffer.from(packed);
+  answer.fill(32,16,48);
+  const end=Buffer.alloc(16);
+  end.write('FLE1');end.writeUInt32LE(1,4);
+  const peers=s.sites.slice(1).map((_,i)=>{
+    const [remote,socket]=pipePair(t),read=reader(remote,true);
+    const work=(async()=>{
+      assert.deepEqual(await read(packed.length),i?answer:packed);
+      remote.write(i===s.sites.length-2?flashCodec.packFrame(frame(1,0,1,true),1,true,'int8'):answer);
+      assert.deepEqual(await read(16),end);
+      remote.write(end);
+    })();
+    return {work,link:{socket,read:reader(socket,true),format:'int8'}};
+  });
+  const stages=[{id:s.sites[0].cards[0].id,forward:async frame=>frame}];
+  const response=reader(decoder,true)(flashCodec.wireSize(1,true,'float32'));
+  decoder.end(input);
+  const [result,output]=await limit(Promise.all([
+    serveFlashHop(s,0,{relays:peers.map(p=>p.link)},stages,{pipe,timeout}),response,...peers.map(p=>p.work)
+  ]),timeout);
+  assert.equal(result.wire.peers.length,4);
+  assert.ok(Math.abs(output.readFloatLE(16)-1)<0.001);
 });
 
 test('Flash cursor enforces ordered verification windows and canonical 1M framing',()=>{

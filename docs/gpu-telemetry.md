@@ -51,7 +51,7 @@ The format is not limited to two sites. `sites` lists them in chain order and `l
 
 ### Flash requests
 
-A Flash request over the [registration port](mistral-5-flash.md#start-over-the-registration-port) leaves the same report in the same folder, and `report` and `report --compare` read it. Both sites also print it. It differs in a few points.
+A Flash request over the [registration port](mistral-5-flash.md#start-over-the-registration-port) leaves the same report in the same folder on every site, and `report` and `report --compare` read it. Every site also prints it. It differs in a few points.
 
 * A site can have more than eight GPUs, and all of them have their times. A Nano report keeps its eight slots per site.
 * The worker never learns the length of the prompt during a request. The combined report gets it from the coordinator. A worker's lone report shows prompt and output together.
@@ -60,10 +60,12 @@ A Flash request over the [registration port](mistral-5-flash.md#start-over-the-r
 * `Hand-over from the card before` says which cards get their batches through [shared memory](mistral-5-flash.md#hand-over-between-local-cards) and which through the site process. With shared memory a card's time begins when the site process learns that the card before it has finished.
 * The coordinator measures the link before the first and after the last batch, while the decoder waits. The start takes about a dozen round trips once per request.
 * Both sites can keep their loaded models between requests. `request` counts the requests of one load, and `reused` marks those that found everything loaded.
-* When the request fails before the handshake, only the coordinator writes a report. The worker had no part in it and keeps waiting.
+* When the request fails before the handshake, only the coordinator writes a report. The workers had no part in it and keep waiting.
+* With the [outbound relay](mistral-5-flash.md#outbound-only-flash-relay) every site gets the report of all sites. The coordinator measures its connection to each worker at the same time. `through the coordinator` marks two neighbouring workers, which have no connection of their own to measure. `links` in a round is the total of all connections and of repacking values on the coordinator between two of them. It isn't split by worker, because no clock is compared with another. The bytes and packing times are listed for each connection.
+* When one worker of a relay fails or is lost, the others still get each other's parts, and `missing` names the lost one. A worker without reports is listed there too.
 * Direct Flash chains with private links write no run report. `tools/gpu-telemetry.mjs --run` doesn't accept Flash reports.
 
-Both sites must offer the report. With an older version on the other side the request runs as before, and each new site writes its own part. A worker started with `--no-report` neither writes nor sends one.
+The coordinator and the worker must both offer the report. With an older version on the other side the request runs as before, and each new site writes its own part. A worker started with `--no-report` neither writes nor sends one.
 
 ## Join two logs
 

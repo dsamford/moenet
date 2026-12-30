@@ -626,7 +626,7 @@ test('a direct link has its own class and gets the usual format of it',async t=>
 // ---- Flash over the same port ----
 // One card here and ten in the lab, on the real route, link and site runner. Only
 // the native programs and the decoder are stand-ins.
-function flashParts(calls,fault={}) {
+function flashParts(calls,fault={},snapshot=flashSnapshot) {
   const batches=[[1,0,8],[2,8,8],[3,16,4],[4,17,4]];
   const frame=(seq,pos,rows,tail,value)=>{
     const b=Buffer.alloc(flashCodec.wireSize(rows,tail,'float32'));
@@ -637,7 +637,7 @@ function flashParts(calls,fault={}) {
   return name=>({
     verify:async()=>{await fault.verify?.(name);calls.push(name+' files');return flashPins;},
     async probe({devices}) {
-      const cards=flashSnapshot.sites[name==='coordinator'?0:1].devices.filter(d=>devices.includes(d.id));
+      const cards=snapshot.sites.find(site=>site.id===name).devices.filter(d=>devices.includes(d.id));
       const short=fault.short?.(name)?2**30:undefined;
       const gpus=cards.map(d=>({id:d.id,type:'GPU',name:'card',deviceId:d.pci,totalBytes:d.freeBytes,freeBytes:short??d.freeBytes}));
       return {gpus,caps:{},workers:cards.map((d,i)=>({id:d.id,index:i,pci:d.pci,slots:String(i),path:'matrix',...d.worker})),
@@ -664,8 +664,10 @@ function flashParts(calls,fault={}) {
       const route=serveFlashHop(session,0,links,stages,{pipe});
       route.catch(()=>pipe.destroy());
       if(early) {decoder.end();await route;}
+      // Allow both independent prefill batches in flight, then verify and roll back.
+      if(session.relay) for(const b of batches.slice(0,2)) decoder.write(frame(...b,false,b[0]));
       for(const [i,b] of batches.entries()) {
-        decoder.write(frame(...b,false,b[0]));
+        if(!session.relay||i>=2) decoder.write(frame(...b,false,b[0]));
         const back=await Promise.race([read(flashCodec.wireSize(b[2],true,'float32')),route.then(()=>assert.fail('Ended early'))]);
         assert.ok(Math.abs(back.readFloatLE(16)-b[0]-36)<.01);
         if(!i) await fault.pause?.();
@@ -673,42 +675,173 @@ function flashParts(calls,fault={}) {
       decoder.end();
       // 16 prompt tokens in two batches, then two rounds.
       const step={draft:3,draftMs:1,targetMs:2,commitMs:1,headMs:.5,submitMs:.1,waitMs:1,tailMs:.4,syncMs:.5,hashMs:.1,ms:5,proposals:[7001,7002,7003]};
-      return {route:await route,...(fault.coverage&&{coverage:fault.coverage}),report:{promptTokens:16,generatedTokens:6,stop:'cap',firstTokenMs:20,wallMs:40,hashMs:.2,
+      const drained=await route;
+      await fault.afterDrain?.();
+      return {route:drained,...(fault.coverage&&{coverage:fault.coverage}),report:{promptTokens:16,generatedTokens:6,stop:'cap',firstTokenMs:20,wallMs:40,hashMs:.2,
         tokens:[7000,7001,7002,7003,7004,7005],text:'private words',steps:[{...step,accepted:0,committed:1,trimmed:3},{...step,accepted:3,committed:4,trimmed:0}]}};
     }
   });
 }
-async function flashLab(t,fault={},options={formats:{wan:'int8',lan:'float32'}},labFault={}) {
-  const calls=[],parts=flashParts(calls,fault),beating=fault.beating??{everyMs:20,silentMs:1500};
+async function flashLab(t,fault={},options={formats:{wan:'int8',lan:'float32'}},labFault={},snapshot=flashSnapshot) {
+  const calls=[],parts=flashParts(calls,fault,snapshot),beating=fault.beating??{everyMs:20,silentMs:1500};
   const l=await lab(t,{server:fault.server??{'internet-peer':host},fault:{...labFault,beating,runFlash:(c,s,o,x)=>runFlashSite(c,s,o,{...x,...parts('coordinator')})}});
   const id=await l.enroll('one');
   const settings={epoch:1,manifestSha256:'c'.repeat(64),rows:8,pipeline:4,...options};
-  const {session:{fingerprint}}=flashRoute(flashSnapshot,settings);
+  const {session:{fingerprint}}=flashRoute(snapshot,settings);
   const route=join(l.root,'route.json'),local=join(l.root,'flash.json');
   const save=async(extra={})=>writeFile(local,JSON.stringify({site:'coordinator',coordinator:true,modelDir:l.root,prompt:'Hello',outputTokens:16,approvedFingerprint:fingerprint,...extra}));
-  await writeFile(route,JSON.stringify({snapshot:flashSnapshot,options:settings}));
+  await writeFile(route,JSON.stringify({snapshot,options:settings}));
   await save();
   const said=[];
-  let link;
+  const links=new Map();
   const worker=(extra={},name='one',more={})=>{
-    const job=joinFlash({...more,state:join(l.root,name),config:{site:'lab',coordinator:false,modelDir:l.root,approvedFingerprint:fingerprint,...extra},snapshot:flashSnapshot,options:settings},
+    const job=joinFlash({...more,state:join(l.root,name),config:{site:'lab',coordinator:false,modelDir:l.root,approvedFingerprint:fingerprint,...extra},snapshot,options:settings},
       {beating,log:x=>said.push(x),retryMs:20,waitMs:fault.waitMs,marks:fault.flashMarks,run:(c,s,o,{path,again,...x})=>{
-        link=path;
-        return runFlashSite(c,s,o,{...x,path,...(again&&{again:async(...a)=>link=await again(...a)}),...parts('lab')});
+        const bind=value=>{links.set(c.site,value);return value;};
+        return runFlashSite(c,s,o,{...x,path:bind(path),...(again&&{again:async(...a)=>bind(await again(...a))}),...parts(c.site)});
       }});
     job.catch(()=>{});
     return job;
   };
-  const dropFlash=()=>link.socket.destroy();
+  const flashSocket=(site='lab')=>links.get(site).socket;
+  const dropFlash=site=>flashSocket(site).destroy();
   let n=0;
   const run=async()=>{const out=join(l.root,'flash'+(++n)+'.json');await control(l.state,{command:'flash',route,settings:local,out});return async()=>JSON.parse(await readFile(out,'utf8'));};
-  const ready=async(wanted='ready')=>{
-    for(let i=0;i<1000;i++) {if(l.server.status().flash?.[0]?.status===wanted) return;await delay(10);}
+  const ready=async(wanted='ready',who=id)=>{
+    for(let i=0;i<1000;i++) {if(l.server.status().flash?.find(w=>w.id===who)?.status===wanted) return;await delay(10);}
     assert.fail('Flash worker did not get '+wanted+'\n'+l.logs.slice(-8).join('\n'));
   };
   const logged=async pattern=>{for(let i=0;i<1000;i++) {if(l.logs.some(x=>pattern.test(x))) return;await delay(10);}assert.fail('No line '+pattern+'\n'+l.logs.slice(-8).join('\n'));};
-  return {...l,id,calls,said,fault,dropFlash,save,worker,runFlash:run,ready,logged,fingerprint,route,local};
+  return {...l,id,calls,said,fault,flashSocket,dropFlash,save,worker,runFlash:run,ready,logged,fingerprint,route,local};
 }
+
+function relaySnapshot() {
+  // Move one simulated GPU to another machine. Vulkan0 is local to each host.
+  const snapshot=structuredClone(flashSnapshot),labCards=snapshot.sites[1].devices;
+  snapshot.sites.push({id:'p620',devices:[{...labCards.pop(),id:'Vulkan0'}]});
+  snapshot.include=['lab','p620'];
+  return snapshot;
+}
+
+test('two outbound Flash sites use the enrollment port, in route order, with separate link formats and resident cards',async t=>{
+  const snapshot=relaySnapshot();
+  const marks=[],order=[],reports={lab:[],p620:[]};
+  const l=await flashLab(t,{
+    server:{'local-peer':host},
+    flashMarks:async({boundCards})=>{marks.push(boundCards.map(c=>c.pci));},
+    stage:(name,d,seq)=>{if(seq===1) order.push(name+'/'+d.deviceId);}
+  },{relay:true,formats:{lan:'float32',wan:'int8'}},{},snapshot);
+  const two=await l.enroll('two','Vulkan0',{'internet-peer':host});
+  // No site opens a private listener after the registration server is up.
+  t.mock.method(Server.prototype,'listen',()=>assert.fail('Unexpected Flash listener'));
+  const stop=new AbortController(),jobs=[];
+  const start=(site,name)=>jobs.push(l.worker({site},name,{keep:true,signal:stop.signal,onResult:r=>reports[site].push(r)}));
+  const release=id=>control(l.state,{command:'release',id});
+  const count=re=>l.calls.filter(c=>re.test(c)).length;
+  try {
+    start('p620','two');
+    await l.ready('ready',two);
+    await assert.rejects(l.runFlash(),/No enrolled worker waits/);
+    start('lab','one');
+    await l.ready();
+    assert.deepEqual(marks,snapshot.sites.slice(1).reverse().map(s=>s.devices.map(d=>d.pci)));
+    for(const workers of [{lab:l.id,p620:l.id},{unlisted:two}]) {
+      await l.save({workers});
+      await assert.rejects(l.runFlash(),/Invalid Flash worker pins/);
+    }
+    await l.save({workers:{lab:two,p620:l.id}});
+    await assert.rejects(l.runFlash(),/No enrolled worker waits/);
+    assert.equal(count(/^coordinator /),0);
+    await l.save({workers:{lab:l.id,p620:two}});
+    const bytes=(tail,format)=>sum([8,8,4,4].map(rows=>flashCodec.wireSize(rows,tail,format)));
+    const full=bytes(false,'float32'),packed=bytes(false,'int8'),head=bytes(true,'int8');
+    const wire=r=>[r.route.wire.sentBytes,r.route.wire.receivedBytes];
+    const steps=snapshot.sites.flatMap(s=>s.devices.map(d=>s.id+'/'+d.id));
+    for(const n of [1,2]) {
+      const sockets=['lab','p620'].map(l.flashSocket);
+      for(const socket of sockets) assert.deepEqual([socket.authorized,socket.remotePort],[true,l.port]);
+      const report=await l.runFlash();
+      for(let i=0;i<1500&&l.server.status().flashRun.status==='running';i++) await delay(10);
+      assert.equal(l.server.status().flashRun.status,'completed',l.logs.slice(-8).join('\n'));
+      await Promise.all([l.ready(),l.ready('ready',two)]);
+      assert.ok(sockets.every(s=>s.destroyed));
+      const ours=await report();
+      assert.deepEqual([ours.completed,ours.fingerprint,ours.residency.request,ours.residency.reused],[true,l.fingerprint,n,n===2]);
+      assert.deepEqual(ours.links.map(x=>[x.class,x.format]),[['local','float32'],['internet','int8']]);
+      assert.deepEqual(order,Array(n).fill(steps).flat());
+      assert.equal(count(/ opens /),11);
+      assert.equal(count(/ closes /),0);
+      assert.deepEqual([reports.lab.length,reports.p620.length],[n,n]);
+      const middle=reports.lab.at(-1),last=reports.p620.at(-1);
+      for(const r of [ours,middle,last]) assert.deepEqual([r.route.frames,r.fingerprint],[4,l.fingerprint]);
+      // A non-final site returns the entire residual to the coordinator.
+      // The tail alone returns one vector, also for the rollback batch.
+      assert.deepEqual(wire(middle),[full,full]);
+      assert.deepEqual(wire(last),[head,packed]);
+      assert.deepEqual(wire(ours),[full+packed,full+head]);
+      assert.deepEqual(ours.route.wire.peers.map(w=>[w.format,w.sentBytes,w.receivedBytes]),[['float32',full,full],['int8',packed,head]]);
+    }
+    await release(two);
+    assert.deepEqual(await limit(jobs[0],15000),{finished:2});
+    assert.equal(l.server.status().flashResident,undefined);
+    await l.ready();
+    await l.save();
+    await assert.rejects(l.runFlash(),/No enrolled worker waits/);
+    assert.equal(count(/^coordinator opens /),1);
+    await release(l.id);
+    assert.deepEqual(await limit(jobs[1],15000),{finished:2});
+    assert.equal(count(/ closes /),11);
+  } finally {
+    stop.abort();
+    await limit(Promise.allSettled(jobs),15000);
+  }
+});
+
+test('a dropped Flash relay link fails the whole run and both enrollments can start a new one',async t=>{
+  let drop=true;
+  const l=await flashLab(t,{pause:()=>{if(drop) l.dropFlash('p620');}},{relay:true,format:'float32'},{},relaySnapshot());
+  const two=await l.enroll('two');
+  // With one waiting enrollment per site, no explicit worker IDs are needed.
+  for(const status of ['failed','completed']) {
+    const jobs=[l.worker(),l.worker({site:'p620'},'two')];
+    await Promise.all([l.ready(),l.ready('ready',two)]);
+    const report=await l.runFlash();
+    const settled=await limit(Promise.allSettled(jobs),15000);
+    await l.logged(drop?/Flash session failed/:/Finished Flash session/);
+    assert.equal(l.server.status().flashRun.status,status);
+    if(drop) {
+      assert.deepEqual(settled.map(r=>r.status),['rejected','rejected']);
+      assert.equal(l.server.status().flashResident,undefined);
+    } else {
+      for(const r of [await report(),...await Promise.all(jobs)]) assert.deepEqual([r.route.frames,r.link.format],[4,'float32']);
+    }
+    drop=false;
+  }
+});
+
+test('Flash relay workers only report success after the coordinator accepts the drained request',async t=>{
+  // Both sites have processed every frame and acknowledged the stop, but the
+  // decoder can still reject its own final report (for example a wrong count).
+  const l=await flashLab(t,{afterDrain:()=>{throw Error('Rejected decoder report after drain');}},
+    {relay:true,format:'float32'},{},relaySnapshot());
+  const two=await l.enroll('two'),stop=new AbortController(),reports=[];
+  const resident=l.worker({},'one',{keep:true,signal:stop.signal,onResult:r=>reports.push(r)});
+  const once=l.worker({site:'p620'},'two');
+  try {
+    await Promise.all([l.ready(),l.ready('ready',two)]);
+    await l.runFlash();
+    await l.logged(/Flash session failed. Rejected decoder report after drain/);
+    assert.equal(l.server.status().flashRun.status,'failed');
+    await assert.rejects(limit(once,15000),/request failed on the coordinator/);
+    await l.ready();
+    assert.equal(reports.length,0);
+    await control(l.state,{command:'release',id:l.id});
+    assert.deepEqual(await limit(resident,15000),{finished:0});
+  } finally {
+    stop.abort();
+    await limit(Promise.allSettled([resident,once]),15000);
+  }
+});
 
 test('Nano and Flash take turns on one server, port and enrollment, without a restart',async t=>{
   const l=await flashLab(t);
@@ -1452,4 +1585,62 @@ test('a lost Flash connection, or a site without reports, leaves each its own re
   assert.match(render(theirs),/GPU workers, prompt and output/);
   stop.abort();
   await limit(job,15000);
+});
+
+test('with a Flash relay every site saves the same report, with the times and the link of each worker',async t=>{
+  let bad=false;
+  const l=await flashLab(t,{server:{'local-peer':host},stage:(name,d,seq)=>{if(bad&&name==='p620'&&seq===3) throw Error('Card lost');}},
+    {relay:true,formats:{lan:'float32',wan:'int8'}},{},relaySnapshot());
+  const two=await l.enroll('two','Vulkan0',{'internet-peer':host}),stop=new AbortController(),names=['one','two'];
+  const start=reports=>[l.worker({},'one',{keep:true,signal:stop.signal}),l.worker({site:'p620'},'two',{keep:true,signal:stop.signal,reports})];
+  const all=async n=>{
+    const found=await Promise.all(['server',...names].map(async name=>(await flashReports(l,name,n)).at(-1)));
+    for(const r of found) assert.equal(r.text,found[0].text);
+    assert.doesNotMatch(found[0].text,/private words|700\d|Hello|127\.0\.0\.1/);
+    return found[0];
+  };
+  let jobs=start();
+  try {
+    await Promise.all([l.ready(),l.ready('ready',two)]);
+    await l.runFlash();
+    await l.logged(/Finished Flash session/);
+    const r=await all(1),bytes=(tail,format)=>sum([8,8,4,4].map(rows=>flashCodec.wireSize(rows,tail,format)));
+    assert.deepEqual([r.status,r.complete,r.sites.map(p=>[p.site,p.role,p.status,p.gpus.length])],
+      ['ok',true,[[0,'coordinator','ok',1],[1,'worker','ok',9],[2,'worker','ok',1]]]);
+    assert.deepEqual(r.summary.workers.map(w=>[w.index,w.prompt.batches,w.output.batches]),Array.from({length:11},(_,i)=>[i,2,2]));
+    // Both ends count the same bytes. The middle site returns every row.
+    const link=(from,to)=>{const x=r.links.find(k=>k.from===from&&k.to===to);return [x.network.class,x.format,x.sentBytes,x.receivedBytes];};
+    const full=bytes(false,'float32'),packed=bytes(false,'int8'),head=bytes(true,'int8');
+    assert.deepEqual([link(0,1),link(1,0),link(0,2),link(2,0)],
+      [['local','float32',full,full],['local','float32',full,full],['internet','int8',packed,head],['internet','int8',head,packed]]);
+    assert.deepEqual([r.links.length,r.links.find(k=>k.from===1&&k.to===2).path],[5,'relay']);
+    for(const to of [1,2]) assert.ok(r.links.find(k=>k.from===0&&k.to===to).rttMs.end);
+    assert.deepEqual([r.sites[0].result.upBytes,r.sites[0].result.downBytes],[full+packed,full+head]);
+    for(const p of ['worker W1','worker W10','links']) assert.ok(Number.isFinite(r.summary.rounds.partsMs[p]),p);
+    assert.match(render(r),/through the coordinator/);
+    // A card of one worker fails: the coordinator and the other worker learn it.
+    bad=true;
+    await Promise.all([l.ready(),l.ready('ready',two)]);
+    await l.runFlash();
+    await l.logged(/Flash session failed/);
+    const failed=await all(2);
+    assert.deepEqual([failed.complete,failed.sites.map(p=>[p.status,p.error?.reason,p.error?.worker??null])],
+      [true,[['failed','other-site',null],['stopped','other-site',null],['failed','other',10]]]);
+    bad=false;
+    stop.abort();
+    await limit(Promise.allSettled(jobs),15000);
+  } finally {stop.abort();await limit(Promise.allSettled(jobs),15000);}
+});
+
+test('one Flash relay worker without reports is missing in the report of the others',async t=>{
+  const l=await flashLab(t,{},{relay:true,format:'float32'},{},relaySnapshot()),two=await l.enroll('two');
+  const jobs=[l.worker({},'one',{reports:false}),l.worker({site:'p620'},'two')];
+  await Promise.all([l.ready(),l.ready('ready',two)]);
+  await l.runFlash();
+  await limit(Promise.all(jobs),15000);
+  await l.logged(/Finished Flash session/);
+  const [[ours],[theirs]]=await Promise.all(['server','two'].map(n=>flashReports(l,n)));
+  assert.equal(ours.text,theirs.text);
+  assert.deepEqual([ours.status,ours.complete,ours.missing,ours.sites.map(p=>p.site)],['ok',false,[{site:1,reason:'not-offered'}],[0,2]]);
+  assert.deepEqual(await reportFiles(join(l.root,'one','reports')),[]);
 });

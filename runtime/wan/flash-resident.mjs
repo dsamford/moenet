@@ -30,22 +30,24 @@ export function flashResident({idleMs=flashWaitMs,log=console.error}={}) {
     if(slot===current&&!busy) unload().catch(e=>log(e.message));
   }
   return {
-    status:()=>slot&&{worker:slot.owner,id:slot.id,requests:slot.requests,idleUntil:slot.idleUntil},
+    status:()=>slot&&{worker:slot.owner,...(slot.owners.length>1&&{workers:[...slot.owners]}),
+      id:slot.id,requests:slot.requests,idleUntil:slot.idleUntil},
+    owns:id=>!!slot?.owners.includes(id),
     get occupied(){return !!(busy||slot||closing);},
     async release(owner) {
-      if(owner!==undefined&&slot?.owner!==owner) return false;
+      if(owner!==undefined&&!slot?.owners.includes(owner)) return false;
       if(busy) throw Error('Flash session is running');
       const had=!!(slot||closing);
       await unload();
       return had;
     },
-    async use(owner,key,keep,run) {
+    async use(owner,key,keep,run,owners=[owner]) {
       if(busy) throw Error('Flash session is running');
       busy=true;
       clearTimeout(timer);
       try {
         if(closing||!keep||slot?.key!==key||slot?.broken) await unload();
-        const current=slot??={owner,key,id:randomUUID(),requests:0,cleanup:[],
+        const current=slot??={owner,owners:[...owners],key,id:randomUUID(),requests:0,cleanup:[],
           fail() {if(!current.retiring) {current.broken=true;expire(current);}}};
         current.idleUntil=undefined;
         const result=await run(current);
