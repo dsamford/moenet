@@ -64,7 +64,7 @@ int main() {
         s.flush();
         assert(!std::filesystem::exists("flash.json"));
         fails([&]{s.record(3,2,10,nullptr,0.5,"prefill");});
-        fails([&]{s.record(3,2,10,rows,-1.0,"prefill");});
+        fails([&]{s.record(3,2,10,rows,-0.5,"prefill");});
         fails([&]{s.record(3,2,10,rows,0.5,"bad");});
         const int32_t bad[]={0,512,2,2};
         fails([&]{s.record(3,1,2,bad,0.5,"prefill");});
@@ -162,6 +162,14 @@ int main() {
         }
     }
     {
+        // Counts alone: no times and no pairs.
+        ExpertStats s("counts.json","nano","sycl","xe2","matrix",0,false,-1,0,-1,7,false,false);
+        s.record(3,2,10,rows,-1,"verify");
+        s.batch(2,1.0,0,"verify",0);
+        fails([&]{s.record(3,2,10,rows,-0.5,"verify");});
+        fails([&]{s.record(3,2,10,rows,-1,"verify",0.5,0.1);});
+    }
+    {
         // Files of others stay, and two recorders can share a folder or even a name.
         const std::string foreign="somebody else's file";
         std::ofstream("shared.json.tmp")<<foreign;
@@ -219,6 +227,10 @@ int main() {
     assert.equal(verified('burst'+i)+burst.droppedBatches,2000*(i+1));
     assert.equal(burst.complete,!burst.droppedBatches);
   }
+  const counts=read('counts');
+  assert.deepEqual([counts.pairs,counts.coactivations,flash.pairs],[false,[],true]);
+  assert.deepEqual([counts.blocks[0].count,counts.blocks[0].selections,counts.blocks[0].routedMs],[1,20,undefined]);
+  assert.equal(counts.totals[0].evaluatedRows,2);
   const flood=read('flood');
   assert.equal(verified('flood')+flood.droppedBatches,200000);
   assert.equal(flood.complete,flood.droppedBatches===0);

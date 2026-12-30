@@ -359,7 +359,7 @@ int run(int argc,char **argv) {
         stats=std::make_unique<mnb::ExpertStats>(stats_file,flash?model:"mistral-5-nano-mxfp4",
             lib->backend_name(),info.arch,lib->path(s.dev),index,false,
             peer?split.block:-1,peer?split.first:0,peer?split.target:-1,
-            int(d.max_rollback),env("MNB_EXPERT_FRAMES")=="1");
+            int(d.max_rollback),env("MNB_EXPERT_FRAMES")=="1",env("MNB_EXPERT_PAIRS")!="0");
     }
     if(stats) std::fprintf(stderr,"MOENET_GPU_EXPERT_OPTIONS PROFILE 1 OVERLAP 0\n");
     if(stats && env("MNB_EXPERT_FRAMES")=="1") std::fprintf(stderr,"MOENET_GPU_EXPERT_FRAMES 1\n");
