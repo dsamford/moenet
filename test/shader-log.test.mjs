@@ -46,6 +46,7 @@ test('every GPU phase reports after its batch, and only the first phase opens a 
     'shader_log.batch("head",pos,rows,true);',
     'shader_log.batch(split?"tail":"target",position,batch.n_tokens,!split);',
     'shader_log.batch("commit",pos,count);',
+    'shader_log.batch("draft",chain.pos,1);',
     'shader_log.batch("draft",pos+j,1);'
   ]);
 });
