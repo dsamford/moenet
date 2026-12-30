@@ -111,14 +111,25 @@ test('wrong architecture, duplicate native ordinals and unresolvable PCI matches
   }
 });
 
-test('no unsupported, integrated, invalid or duplicate Vulkan devices are launched',async()=>{
+test('any discrete card with native kernels is eligible, with or without an entry in the table',async()=>{
+  const cards=[gpu(0,'01','NVIDIA GeForce RTX 4090 Laptop GPU','10de:2757'),gpu(1,'02','AMD Radeon RX 9070','1002:7550'),
+    gpu(2,'03','Intel(R) Arc(tm) B580 Graphics','8086:e20b'),gpu(3,'04','NVIDIA GeForce GTX 1080','10de:1b80')];
+  const found=await discoverLinuxGpus({},probe(cards,[group('cuda',device(cards[0],'cuda')),group('hip',{...device(cards[1],'hip'),arch:'gfx1201'}),
+    group('sycl',device(cards[2],'sycl'))]));
+  assert.deepEqual(found.linuxDevices,cards.slice(0,3).map(c=>c.id));
+  assert.ok(found.workers.every((w,i)=>w.name===cards[i].name&&w.pciId===cards[i].pciId),'the self-test needs both');
+  // No library has kernels for the last one.
+  assert.match(found.skipped[0].reason,/Vulkan3 .*not to a native backend/);
+});
+
+test('no integrated, invalid or duplicate Vulkan devices are launched',async()=>{
   const a=amd(1,'01'),b=nvidia(2,'02'),c=intel(3,'03');
-  const listing=probe([a,a,{...b,name:b.name+' Laptop GPU'},{...c,pciId:undefined},null,
-    {...amd(4,'04'),type:'IGPU'},{...amd(5,'05'),deviceId:'no-PCI'},gpu(6,'06','NVIDIA GeForce RTX 3090','10de:2204')],
+  const listing=probe([a,a,{...b,type:'CPU'},{...c,freeBytes:gib},null,
+    {...amd(4,'04'),type:'IGPU'},{...amd(5,'05'),deviceId:'no-PCI'}],
     [],{inventory:async()=>assert.fail('unexpected native probe')});
   const result=await discoverLinuxGpus({},listing);
   assert.deepEqual(result.workers,[]);
-  assert.equal(result.skipped.length,8);
+  assert.equal(result.skipped.length,7);
   assert.equal((await discoverLinuxGpus({},probe([],[]))).skipped.length,0);
 });
 

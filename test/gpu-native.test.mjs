@@ -284,7 +284,7 @@ test('registered sites run any mix of workers and announce what runs',async t=>{
   const root=await mkdtemp(join(tmpdir(),'moenet-mixed-')),state=join(root,'server'),client=join(root,'worker');
   let server;
   t.after(async()=>{await server?.close();await rm(root,{recursive:true,maxRetries:3});});
-  const profile='mxfp4',port=await freePort(),sessions=[],workerLog=[],resolved=[];
+  const profile='mxfp4',port=await freePort(),sessions=[],workerLog=[],resolved=[],tested=[];
   const probe=async cfg=>(cfg.site==='windows'?[cfg.windowsDevice]:cfg.linuxDevices).map(id=>({id,freeBytes:32*2**30}));
   const prepare=async()=>({reusedBytes:38292870976,verifyMs:1});
   const transfer=async()=>({transferredBytes:0,reusedBytes:0});
@@ -294,6 +294,10 @@ test('registered sites run any mix of workers and announce what runs',async t=>{
     return resolveWorkers(config,async()=>win?rtx:[amd('Vulkan0','0000:03:00.0'),amd('Vulkan1','0000:07:00.0')],{files,
       inventory:async()=>inventory(win?cuda('sm_120',[...int8Paths,'fp4']):hip(hipCard(0,'0000:07:00.0'),hipCard(1,'0000:03:00.0')))});
   };
+  const testLocal=async(workers,file)=>{
+    tested.push(file.startsWith(state)?'server':'worker');
+    return workers.map(w=>isNative(w)?{...w,tested:'here'}:w);
+  };
   const timed=[];
   const time=async w=>{
     timed.push([w.backend,w.path,w.pci]);
@@ -301,7 +305,7 @@ test('registered sites run any mix of workers and announce what runs',async t=>{
   };
   const start=async(opts={})=>{
     await server?.close();
-    server=await startServer({state,bind:host,port,profile,'model-dir':join(root,'source'),...opts},{log(){},prepare,probe,resolveLocal,time,sendFiles:transfer,
+    server=await startServer({state,bind:host,port,profile,'model-dir':join(root,'source'),...opts},{log(){},prepare,probe,resolveLocal,testLocal,time,sendFiles:transfer,
       async run(args,c){
         sessions.push(c);
         assert.ok(!/backend|experts/.test(await readFile(args.config,'utf8')),'the choice is not saved');
@@ -309,7 +313,7 @@ test('registered sites run any mix of workers and announce what runs',async t=>{
         assert.equal(String(await c.read(2)),'ok');
       }});
   };
-  const hooks={log:line=>workerLog.push(line),prepare,probe,resolveLocal,time,receiveFiles:transfer,async run(args,c){
+  const hooks={log:line=>workerLog.push(line),prepare,probe,resolveLocal,testLocal,time,receiveFiles:transfer,async run(args,c){
     sessions.push(c);
     assert.ok(!/backend|experts/.test(await readFile(args.config,'utf8')));
     assert.equal(String(await c.read(2)),'ok');
@@ -329,6 +333,7 @@ test('registered sites run any mix of workers and announce what runs',async t=>{
   await control(state,{command:'approve',id});
   await limit(signup,deadline);
   assert.deepEqual(resolved,['windows'],'syncing needs no GPU');
+  assert.deepEqual(tested.splice(0),['server']);
   await poll(l=>l.workers[0].status==='offline');
 
   let n=0;
@@ -342,6 +347,8 @@ test('registered sites run any mix of workers and announce what runs',async t=>{
     const job=joinServer({state:client,profile,'allow-inference':true,'cache-only':true,...lin},hooks);
     const list=await poll(l=>l.workers[0].status==='ready');
     assert.deepEqual([...list.gpuWorkers,...list.workers[0].gpuWorkers].map(w=>w.backend),expected);
+    assert.deepEqual([...list.gpuWorkers,...list.workers[0].gpuWorkers].map(w=>w.tested),expected.map(b=>b==='vulkan'?undefined:'here'));
+    assert.deepEqual(tested.splice(0),['server','worker']);
     await control(state,{command:'run',id,tokens:16384,out:join(root,n+++'.json')});
     await limit(job,deadline);
     await poll(l=>l.workers[0].status==='offline');
@@ -368,6 +375,11 @@ test('registered sites run any mix of workers and announce what runs',async t=>{
   // A refused choice stops the site before it connects.
   await assert.rejects(joinServer({state:client,profile,'allow-inference':true,'cache-only':true,backend:'native',experts:'nvfp4'},hooks),/Blackwell/);
   await assert.rejects(joinServer({state:client,profile,'sync-only':true,backend:'cuda'},hooks),/Expected --backend/);
+  // So does a failed self-test, on either site.
+  const failing={testLocal:async()=>{throw Error('Self-test failed on Vulkan0');}};
+  await assert.rejects(joinServer({state:client,profile,'allow-inference':true,'cache-only':true,backend:'native'},{...hooks,...failing}),/Self-test failed/);
+  assert.equal((await control(state,{command:'list'})).workers[0].status,'offline');
+  await assert.rejects(startServer({state:join(root,'other'),bind:host,port:await freePort(),profile,backend:'native'},{log(){},resolveLocal,...failing}),/Self-test failed/);
 
   await t.test('a worker that announces nothing is recorded as unreported',async t=>{
     const {connect}=await import('node:tls');

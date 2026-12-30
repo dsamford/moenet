@@ -38,9 +38,12 @@ export function selectInventory(cards,ids) {
 }
 
 // An absent adapter or changed driver invalidates that worker, not its peers.
-// Never reuse another card's measurements. A timing failure excludes only
-// the affected device from this scan.
-export async function inventory({discover,profile,limits,time,saved,log,rows,resident,connected=true,now=()=>performance.now()}) {
+// Force timing for homogeneous groups, too. New devices never inherit another
+// card's measurements. A card is used only after its kernels passed the self-test
+// on this machine. That takes minutes, so it runs only before the site connects. A
+// card that is new or fails removes only itself. `refused` keeps the reason of a
+// failure so that it doesn't cost time again at every request.
+export async function inventory({discover,profile,limits,test,time,saved,refused=new Map(),log,rows,resident,connected=true,now=()=>performance.now()}) {
   // Cold card profiling must not consume the entire resident handshake.
   const deadline=now()+(resident?90000:450000);
   const found=await discover({profile,vramLimitBytes:limits,minFreeBytes:resident?1:3*2**30});
@@ -49,20 +52,32 @@ export async function inventory({discover,profile,limits,time,saved,log,rows,res
   for(const [i,d] of found.devices.entries()){
     const w=found.workers[i],pci=pciAddress(d.pci??d.deviceId);
     if(!w||d.id!==w.id||!pci||pci!==pciAddress(w.pci)) throw Error('Inventory PCI binding changed');
+    const key=[pci,w.sha256?.library,w.driver,w.driverVersion].join(' ');
+    let running=false;
+    // Checked only when a card really has to be timed.
+    const allowed=()=>{
+      if(resident&&Math.min(d.freeBytes,d.vramLimitBytes??Infinity)<3*2**30)
+        throw Error('Insufficient spare VRAM for a cold timing');
+      const timeout=connected?Math.floor(Math.min(resident?15000:60000,deadline-now())):600000;
+      if(timeout<1000) throw Error('Timing budget exhausted');
+      running=true;
+      return timeout;
+    };
     try {
-      const result=await measuredLayers([w],saved,async card=>{
-        if(resident&&Math.min(d.freeBytes,d.vramLimitBytes??Infinity)<3*2**30)
-          throw Error('Insufficient spare VRAM for a cold timing');
-        const timeout=connected?Math.floor(Math.min(resident?15000:60000,deadline-now())):600000;
-        if(timeout<1000) throw Error('Timing budget exhausted');
-        return time(card,{timeout});
-      });
+      if(refused.has(key)) throw Error(refused.get(key));
+      running=!connected;
+      const [checked]=await test(w,!connected);
+      running=false;
+      const result=await measuredLayers([w],saved,card=>time(card,{timeout:allowed()}));
       const {ms8,ms16}=Object.values(result.times)[0];
       if(![ms8,ms16].every(x=>Number.isFinite(x)&&x>0)) throw Error('Bad device timing');
       Object.assign(saved,result.times);
       devices.push({...d,pci,layerMs:rows===16?ms16:ms8});
-      workers.push(workerSummary(w));
-    } catch(error) {log('Skipping '+d.id+' after timing error. '+error.message);}
+      workers.push(workerSummary(checked));
+    } catch(error) {
+      if(running) refused.set(key,error.message);
+      log('Leaving out '+d.id+'. '+error.message);
+    }
   }
   return validateInventory(devices,workers,profile);
 }

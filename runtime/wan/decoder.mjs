@@ -10,8 +10,8 @@ export {maxGpuDraft};
 import {cpuProfile} from './native-profile.mjs';
 import {createInterface} from 'node:readline';
 import {join} from 'node:path';
-import {decoderDirectory,checkCoordinator,checkDraftStats} from './cuda-coordinator.mjs';
-import {nativeEnvironment} from './gpu-env.mjs';
+import {decoderDirectory,decoderProgram,checkCoordinator,checkDraftStats} from './cuda-coordinator.mjs';
+import {cardEnvironment,nativeEnvironment} from './gpu-env.mjs';
 import {readFile} from 'node:fs/promises';
 import {createHash} from 'node:crypto';
 import {once} from 'node:events';
@@ -235,7 +235,7 @@ export function checkPrefill(ready,pipeline,warmup,rows) {
   if((ready.warmup??false)!==warmup) throw Error('Native decoder did not confirm the requested warm-up setting');
 }
 
-export async function openDecoder(file,threads,cluster,head,inputs=prompts,context=4096,{demand=false,longCheck=false,prefixCheck,strictDevice,cuda,pipeline=1,returnHead=false,warmup=false,warmPrefix=0,rows=defaultRows,maxDraft=mtp.width,sendAhead=false,headLimit=mtp.bytes,observe,replayLab=false}={}) {
+export async function openDecoder(file,threads,cluster,head,inputs=prompts,context=4096,{demand=false,longCheck=false,prefixCheck,strictDevice,card,cuda,pipeline=1,returnHead=false,warmup=false,warmPrefix=0,rows=defaultRows,maxDraft=mtp.width,sendAhead=false,headLimit=mtp.bytes,observe,replayLab=false}={}) {
   contextSize(context);
   const strict=strictDevice!==undefined;
   if(gpuDraftWindow(maxDraft)!==mtp.width&&!strict) throw Error('Deep speculation needs strict GPU workers');
@@ -247,29 +247,32 @@ export async function openDecoder(file,threads,cluster,head,inputs=prompts,conte
     const bridge=cluster?.bridge;
     if(!head||!bridge?.chain||!/^Vulkan(0|[1-9]\d*)$/.test(strictDevice))
       throw Error('Strict decoder needs a Vulkan device, a chain and MTP');
-    if(typeof bridge.pipe!=='string'||!/^\\\\\.\\pipe\\moenet-[0-9a-f]{32}$/.test(bridge.pipe)||
+    if(typeof bridge.pipe!=='string'||!(process.platform==='win32'?/^\\\\\.\\pipe\\moenet-[0-9a-f]{32}$/:/^\/.*\/moenet-[0-9a-f]{32}$/).test(bridge.pipe)||
        typeof bridge.key!=='string'||!/^[0-9a-f]{32}$/.test(bridge.key))
       throw Error('Strict decoder needs an authenticated local coordinator pipe');
   }
   if(cuda&&(!strict||!/^CUDA(0|[1-9]\d*)$/.test(cuda.device)||
     !/^[a-f0-9]{4}:[a-f0-9]{2}:[a-f0-9]{2}\.[0-7]$/.test(cuda.pci)||typeof cuda.overlap!=='boolean'))
     throw Error('Invalid CUDA coordinator binding');
-  const bin=decoderDirectory(cuda),exe=join(bin,replayLab?'moenet-replay.exe':'moenet-decode.exe');
+  const bin=decoderDirectory(cuda),exe=join(bin,replayLab?'moenet-replay.exe':decoderProgram());
   // Names the build in reports: the program, then the engine it loads.
   const build=createHash('sha256');
   if(head) {
-    build.update(await readFile(exe));
+    const program=await readFile(exe);
+    build.update(program);
     // A stale patched DLL can load the head but lack the reference-mode
     // switch. Check that this engine contains the CPU hook before timing it.
-    const dll=await readFile(join(bin,'llama.dll'));
-    build.update(dll);
+    // The Linux program contains the whole engine.
+    const dll=process.platform==='win32'?await readFile(join(bin,'llama.dll')):program;
+    if(dll!==program) build.update(dll);
     if(cuda) build.update(await readFile(join(bin,'ggml-cuda.dll')));
     if(!dll.includes('MOENET_MTP_REF')||!dll.includes('ggml_backend_cpu_set_use_ref'))
-      throw Error('Rebuild runtime/wan/build.ps1 for reference CPU arithmetic');
+      throw Error('Rebuild the decoder for reference CPU arithmetic');
     if(strict&&!dll.includes('MOENET_PIPE'))
-      throw Error('Rebuild runtime/wan/build.ps1 for the local GPU coordinator pipe');
+      throw Error('Rebuild the decoder for the local GPU coordinator pipe');
   }
   const env=nativeEnvironment(cuda?.device??strictDevice);
+  if(strict&&!cuda&&card) Object.assign(env,cardEnvironment(card));
   if(cuda) {
     env.MOENET_COORDINATOR_PCI=cuda.pci;
     if(cuda.draftKernels==='native-q8') env.MOENET_CUDA_DRAFT='native-q8';
@@ -368,10 +371,10 @@ export async function openDecoder(file,threads,cluster,head,inputs=prompts,conte
       const depth=maxDepth(k);
       const shadow=k==='prefix-replay'&&oracle?.shadowDraft===true;
       if(replayLab&&k!=='prefix-replay') throw Error('Replay probe requires a replay tape');
-      if(shadow&&ready.shadowReplayVersion!==1) throw Error('Rebuild the Windows decoder for shadow replay');
-      if(k==='extend'&&ready.extendPolicyVersion!==2) throw Error('Rebuild the Windows decoder for --draft extend');
+      if(shadow&&ready.shadowReplayVersion!==1) throw Error('Rebuild the decoder for shadow replay');
+      if(k==='extend'&&ready.extendPolicyVersion!==2) throw Error('Rebuild the decoder for --draft extend');
       if(k==='cost'&&ready.costPolicyVersion!==2)
-        throw Error('Rebuild the Windows decoder for --draft cost');
+        throw Error('Rebuild the decoder for --draft cost');
       if(busy||!Object.hasOwn(inputs,workload)||!Number.isInteger(depth)||depth<0||depth>(head?maxDraft:16)||
          (head&&!strict&&(deep(k)||depth>mtp.width))||(aheadPattern(k)&&!sendAhead)||
          (!head&&typeof k!=='number')||

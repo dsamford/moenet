@@ -147,7 +147,7 @@ const link=object({from:need(int(maxSites-1)),to:need(int(maxSites-1)),
   format:word,sentBytes:int(),receivedBytes:int(),packMs:num(0),unpackMs:num(0),
   tcp:object({rttMs:num(0),minRttMs:num(0),retransmits:int(),segments:int(),outOfOrder:int()})});
 const gpu=object({index:need(int(64)),device:match(/^(Vulkan\d{1,3}|CPU)$/),name:word,backend:word,path:word,experts:word,
-  arch:word,driver:word,librarySha256:hash,workerSha256:hash,firstLayer:int(64),lastLayer:int(64),layers:int(64),
+  arch:word,driver:word,librarySha256:hash,workerSha256:hash,tested:oneOf('known','here'),firstLayer:int(64),lastLayer:int(64),layers:int(64),
   loadMs:num(0),weightBytes:int(),stateBytes:int(),scratchBytes:int(),totalBytes:int(),freeAtLaunchBytes:int(),
   usedBytes:object({start:int(),peak:int(),end:int()}),coreMHz:span,celsius:span,watts:span,busyPercent:span,
   lateShaders:int(),newGraphs:int()});

@@ -14,7 +14,14 @@
 #include <vector>
 #include <deque>
 
-extern "C" __declspec(dllexport) size_t moenet_cache_bytes(const llama_context *ctx) {
+// llama.dll exports these to the programs. On Linux they are linked in.
+#ifdef _WIN32
+#define MOENET_EXPORT __declspec(dllexport)
+#else
+#define MOENET_EXPORT
+#endif
+
+extern "C" MOENET_EXPORT size_t moenet_cache_bytes(const llama_context *ctx) {
     size_t bytes=0;
     for(const auto &item: llama_get_memory_breakdown(ctx)) bytes+=item.second.context;
     return bytes;
@@ -25,7 +32,7 @@ extern "C" __declspec(dllexport) size_t moenet_cache_bytes(const llama_context *
 // An ordinary model decode immediately follows at the requested position.
 // A distinct export prevents mixing the eight-row-only alpha.8 bridge
 // with a decoder or worker that negotiates a larger tile.
-extern "C" __declspec(dllexport) bool moenet_seed_prefix_rows(llama_context *ctx,int count,int tile) {
+extern "C" MOENET_EXPORT bool moenet_seed_prefix_rows(llama_context *ctx,int count,int tile) {
     auto *mem=llama_get_memory(ctx);
     const auto *vocab=llama_model_get_vocab(llama_get_model(ctx));
     if(!mem || !vocab || count<=0 || count>=int(llama_n_ctx(ctx)) ||
@@ -110,7 +117,7 @@ bool copy_state(llama_context *ctx,const SavedState &state,bool load) {
     return true;
 }
 } // namespace
-extern "C" __declspec(dllexport) bool moenet_state_save(llama_context *ctx,int slot) {
+extern "C" MOENET_EXPORT bool moenet_state_save(llama_context *ctx,int slot) {
     llama_synchronize(ctx);
     auto *state=saved_state(ctx,slot,true);
     auto *mem=recurrent(ctx);
@@ -120,7 +127,7 @@ extern "C" __declspec(dllexport) bool moenet_state_save(llama_context *ctx,int s
     state->head=mem->head; state->used=mem->used; state->n=mem->n; state->rs_z=mem->rs_z;
     return copy_state(ctx,*state,false);
 }
-extern "C" __declspec(dllexport) bool moenet_state_load(llama_context *ctx,int slot) {
+extern "C" MOENET_EXPORT bool moenet_state_load(llama_context *ctx,int slot) {
     llama_synchronize(ctx);
     auto *state=saved_state(ctx,slot,false);
     auto *mem=recurrent(ctx);
@@ -208,7 +215,7 @@ void span_forward(ggml_tensor *dst,int ith,int,void *tag) {
 // loader or scheduler cannot advertise a guard through this bridge alone.
 int moenet_model_guard_version();
 int moenet_context_guard_version();
-extern "C" __declspec(dllexport) int moenet_gpu_guard_version() {
+extern "C" MOENET_EXPORT int moenet_gpu_guard_version() {
     return moenet_model_guard_version()==1 && moenet_context_guard_version()==1 ? 1 : 0;
 }
 
@@ -221,7 +228,7 @@ bool moenet_is_transport(const ggml_tensor *node) {
     return callback==feed_streams || callback==capture_streams || callback==span_forward;
 }
 
-extern "C" __declspec(dllexport) void moenet_segments(int first) {
+extern "C" MOENET_EXPORT void moenet_segments(int first) {
     segment_capacity=moenet_native::context_size();
     phase=0;
     const auto enabled=[](const char *name) {
@@ -242,10 +249,10 @@ extern "C" __declspec(dllexport) void moenet_segments(int first) {
         worker_first=first;
     }
 }
-extern "C" __declspec(dllexport) bool moenet_returns_head() {return normalized;}
+extern "C" MOENET_EXPORT bool moenet_returns_head() {return normalized;}
 // The final dense layers use a separate GGUF and memory context on the
 // last worker. They consume no routed IDs and no other shard may claim them.
-extern "C" __declspec(dllexport) void moenet_tail_worker() {
+extern "C" MOENET_EXPORT void moenet_tail_worker() {
     if(!normalized || coordinator || worker_last!=37) fail("invalid tail worker");
     shard_first=shard_last=-1;
     worker_first=38;
@@ -253,7 +260,7 @@ extern "C" __declspec(dllexport) void moenet_tail_worker() {
 }
 // A strict worker may own only an intersection with this V4 file. Reapply
 // the same selection before building or executing each persistent context.
-extern "C" __declspec(dllexport) void moenet_slice(int begin,int end) {
+extern "C" MOENET_EXPORT void moenet_slice(int begin,int end) {
     const moenet_native::Slice part{begin,end};
     if(!part.one_shard()) fail("invalid V4 shard intersection");
     moenet_segments(moenet_native::routed[part.shard()*moenet_native::per_shard]);
@@ -265,7 +272,7 @@ extern "C" __declspec(dllexport) void moenet_slice(int begin,int end) {
 }
 // Consecutive layers from files that hold one routed layer each. The files
 // contain nothing else, so the loader keeps its complete tensor check.
-extern "C" __declspec(dllexport) void moenet_layers(int begin,int end) {
+extern "C" MOENET_EXPORT void moenet_layers(int begin,int end) {
     if(begin<0 || begin>=end || end>moenet_native::route_count) fail("invalid layer range");
     moenet_segments(moenet_native::routed[0]);
     if(!chain || coordinator || !std::getenv("MOENET_STRICT_GPU")) fail("layer files require a strict V4 worker");
@@ -289,7 +296,7 @@ bool moenet_skip_tensor(const char *name) {
             layer<shard_first || layer>shard_last) fail("wrong V4 shard or block tensor");
     return layer<worker_first || layer>worker_last;
 }
-extern "C" __declspec(dllexport) void moenet_batch(int pos,int rows,float *input,float *output) {
+extern "C" MOENET_EXPORT void moenet_batch(int pos,int rows,float *input,float *output) {
     if(!moenet_native::valid_window(pos,rows,segment_capacity)) fail("invalid segment position");
     position=pos;
     batch_rows=rows;
@@ -297,19 +304,19 @@ extern "C" __declspec(dllexport) void moenet_batch(int pos,int rows,float *input
     result_rows=output;
     feeds=captures=0;
 }
-extern "C" __declspec(dllexport) bool moenet_captured() {
+extern "C" MOENET_EXPORT bool moenet_captured() {
     source_rows=result_rows=nullptr;
     return feeds==(phase==1?0:1)&&captures==(phase==2?0:1);
 }
 // Select the graph that the next context build or decode uses. The selector is
 // process-global, so finish one context before switching to the other.
-extern "C" __declspec(dllexport) void moenet_phase(int next) {
+extern "C" MOENET_EXPORT void moenet_phase(int next) {
     if(!coordinator||!chain||next<0||next>2) fail("invalid coordinator phase");
     phase=next;
 }
 // Submit one batch to the chain without waiting for its result. The frame is
 // identical to the one sent by the blocking graph.
-extern "C" __declspec(dllexport) void moenet_submit(int pos,int rows,const float *streams) {
+extern "C" MOENET_EXPORT void moenet_submit(int pos,int rows,const float *streams) {
     const auto n=window_bytes(pos,rows);
     Link &link=coordinator_link();
     std::lock_guard<std::mutex> lock(link.mutex);
@@ -319,7 +326,7 @@ extern "C" __declspec(dllexport) void moenet_submit(int pos,int rows,const float
     sent.push_back(s);
 }
 // Replies must arrive in submission order. Any other header ends the process.
-extern "C" __declspec(dllexport) void moenet_collect(int pos,int rows,float *streams) {
+extern "C" MOENET_EXPORT void moenet_collect(int pos,int rows,float *streams) {
     const auto n=window_bytes(pos,rows)/(normalized?3:1);
     Link &link=coordinator_link();
     std::lock_guard<std::mutex> lock(link.mutex);
