@@ -373,7 +373,7 @@ export function render(report) {
   return out.join('\n');
 }
 
-const relayWords={'not-enabled':'not both machines were started with --peer-links','no-address':'neither machine has a --peer-address',
+const relayWords={'routers':'their routers do not allow a direct connection','not-enabled':'not both machines were started with --peer-links','no-address':'neither machine has a --peer-address',
   unreachable:'no connection came about',refused:'the other side was not the introduced machine',shorter:'the way through the coordinator is shorter'};
 export const relayText=r=>relayWords[r]??'a direct connection was not possible';
 

@@ -8,7 +8,9 @@
 // is introduced with. Another system can replace both.
 import {X509Certificate,createHash,generateKeyPairSync,randomBytes,sign} from 'node:crypto';
 import {once} from 'node:events';
-import {isIP} from 'node:net';
+import {connect as tcpConnect,isIP} from 'node:net';
+import {networkInterfaces} from 'node:os';
+import {setTimeout as pause} from 'node:timers/promises';
 import {connect,createServer} from 'node:tls';
 import {heartbeat} from './heartbeat.mjs';
 import {limit,send} from './peer.mjs';
@@ -16,8 +18,9 @@ import {frames,isBeat,reportFrame} from './run-report.mjs';
 import {reader} from './transport.mjs';
 
 export const peerLimitMs=3000;
+const warmBytes=1<<20;
 // Why a hop goes through the coordinator.
-export const relayReasons=['not-enabled','no-address','unreachable','refused','shorter'];
+export const relayReasons=['not-enabled','no-address','unreachable','refused','shorter','routers'];
 const alpn='moenet-peer/1',pings=5,beat=reportFrame(frames.beat);
 const sessionForm=/^[a-f0-9]{32}$/,idForm=/^[a-f0-9]{16}$/;
 export const newPeerSession=()=>randomBytes(16).toString('hex');
@@ -85,6 +88,21 @@ class PeerLink {
   // reloads its layers does not lose what is already on its way.
   header() {return this.waiting??=this.read(16,true);}
   taken() {this.waiting=undefined;}
+  // A connection that never carried much is slow at first. Both ends send some
+  // data once, before real work.
+  async warm() {
+    const bulk=Buffer.alloc(16+warmBytes);
+    mark('MNP4',warmBytes).copy(bulk);
+    await Promise.all([send(this.socket,bulk),(async()=>{
+      for(;;) {
+        const raw=await this.header();
+        this.taken();
+        if(raw&&isBeat(raw)) continue;
+        if(!raw?.equals(mark('MNP4',warmBytes))) throw Error('Unexpected data on a new peer link');
+        return void await this.read(warmBytes);
+      }
+    })()]);
+  }
   // The other direction carries signs of life only.
   async drain() {
     for(;;) {
@@ -123,8 +141,9 @@ async function answer(socket,read) {
   }
 }
 
-export async function dialPeer({address,identity,expected,ms=peerLimitMs,beating}) {
-  const {host,port}=address,socket=connect({...settings(identity),host,port,servername:''});
+// `raw` is a connection that already exists.
+export async function dialPeer({address,raw,identity,expected,ms=peerLimitMs,beating}) {
+  const socket=connect({...settings(identity),...(raw?{socket:raw}:{host:address.host,port:address.port}),servername:''});
   socket.on('error',()=>{});
   socket.setNoDelay(true);
   try {
@@ -136,9 +155,54 @@ export async function dialPeer({address,identity,expected,ms=peerLimitMs,beating
     })(),ms);
   } catch(e) {
     socket.destroy();
+    raw?.destroy();
     throw e;
   }
 }
+
+// The same handshake for the other end of a connection that already exists.
+async function receivePeer({raw,identity,expected,ms,beating}) {
+  const server=createServer({...settings(identity),requestCert:true,handshakeTimeout:ms}),done=Promise.withResolvers();
+  server.on('tlsClientError',e=>done.reject(e));
+  server.on('secureConnection',socket=>{
+    socket.on('error',()=>{});
+    if(!same(shown(socket),expected.raw)) return done.reject(Object.assign(Error('Another certificate than introduced'),{refused:true}));
+    socket.setNoDelay(true);
+    const read=reader(socket,true);
+    answer(socket,read).then(rttMs=>done.resolve(new PeerLink(socket,read,rttMs,beating)),done.reject);
+  });
+  raw.once('close',()=>done.reject(Error('Connection closed')));
+  server.emit('connection',raw);
+  try {return await limit(done.promise,ms);}
+  catch(e) {raw.destroy();throw e;}
+}
+
+// Two machines behind home routers dial each other at the same moment, each from
+// the port whose public address the coordinator has just seen. Each router then
+// takes the other side's packets for answers. A router that answers too early
+// ends an attempt, so both try again until the time is up.
+export async function meetPeer({address,port,localAddress,client,delayMs=0,identity,expected,ms=peerLimitMs,beating,connectTo=tcpConnect}) {
+  await pause(delayMs);
+  const end=performance.now()+ms,left=()=>end-performance.now();
+  while(left()>0) {
+    const raw=await new Promise(resolve=>{
+      const socket=connectTo({host:address.host,port:address.port,localPort:port,localAddress,noDelay:true});
+      const timer=setTimeout(()=>{socket.destroy();resolve();},left());
+      socket.once('connect',()=>{clearTimeout(timer);resolve(socket);});
+      socket.on('error',()=>{clearTimeout(timer);resolve();});
+    });
+    // The handshake may need more than what is left of the time for dialing.
+    if(raw) return await (client?dialPeer:receivePeer)({raw,identity,expected,ms:Math.max(1500,left()),beating});
+    await pause(20+Math.random()*60);
+  }
+  throw Error('No direct connection');
+}
+
+// Addresses of the public internet begin with 2 or 3.
+export const isPublic6=host=>isIP(host)===6&&/^[23][0-9a-f]{3}:/i.test(host);
+export const publicAddress6=(interfaces=networkInterfaces())=>
+  Object.values(interfaces).flat().find(a=>a&&!a.internal&&isPublic6(a.address))?.address;
+export const freshPort=()=>20000+randomBytes(2).readUInt16LE(0)%12000;
 
 // Waits for the introduced neighbours, each one once, and closes the port when
 // they are all here or the time is up. `expected` maps their codes to

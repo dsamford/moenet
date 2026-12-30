@@ -1,7 +1,7 @@
 // One Windows or Linux server accepts pinned enrollment and authenticated
 // worker sessions. The control interface uses only a local IPC endpoint.
 import {createServer as createTls,connect as tlsConnect} from 'node:tls';
-import {createServer as createPipe,createConnection,isIP} from 'node:net';
+import {connect as tcpConnect,createServer as createPipe,createConnection,isIP} from 'node:net';
 import {createHash,randomBytes,X509Certificate} from 'node:crypto';
 import {readFile,writeFile,mkdir,readdir,lstat,rename,unlink} from 'node:fs/promises';
 import {existsSync} from 'node:fs';
@@ -34,7 +34,7 @@ import {agree,describeLink,ownView,peerLists,readView,siteBindings} from '../run
 import {phaseFormats,packedFormats,peerFormats} from '../runtime/wan/link-format.mjs';
 import {frames,reportFrame,spread} from '../runtime/wan/run-report.mjs';
 
-const enroll='moenet-enroll/1',work='moenet-worker/1',cachedWork='moenet-cache/1';
+const enroll='moenet-enroll/1',work='moenet-worker/1',cachedWork='moenet-cache/1',observed='moenet-observe/1';
 const fresh=()=>randomBytes(16).toString('hex');
 const sha=buf=>createHash('sha256').update(buf).digest('hex');
 const workerId=r=>sha(Buffer.from(r.publicKey,'base64')).slice(0,16);
@@ -456,7 +456,7 @@ export async function startServer(opts,{sendFiles=sendLayers,sendLayer=sendLayer
       // the chosen chain stay.
       const peers=opts['peer-links']?await introduceMachines(machines.filter(m=>!exclude.includes(m.id)).map(({id})=>{
         const current=live.get(id);
-        return {id,enabled:current?.peerLinks===true,up:current?.speed?.upMbps,down:current?.speed?.downMbps,
+        return {id,enabled:current?.peerLinks===true,up:current?.speed?.upMbps,down:current?.speed?.downMbps,rttMs:current?.link?.rttMs,
           async talk(peer) {
             try {await put(current.socket,{peer});return await get(current.read,30000);}
             catch(e) {current.socket.destroy();throw e;}
@@ -626,6 +626,15 @@ export async function startServer(opts,{sendFiles=sendLayers,sendLayer=sendLayer
     socket.once('end',()=>resolve(null));
     try {await reply(await promise);}
     finally {clearTimeout(timer);pending.delete(id);}
+  }
+
+  // A connected worker asks from which address it is seen, for a direct link.
+  async function look(socket) {
+    const proof=socket.authorized&&sha(socket.getPeerX509Certificate().raw);
+    if(![...live.keys()].some(id=>proof&&members.get(id)?.fingerprint===proof)) throw Error('Unknown worker');
+    socket.on('error',()=>{});
+    await put(socket,{host:socket.remoteAddress.replace(/^::ffff:/,''),port:socket.remotePort});
+    await limit(once(socket,'close').catch(()=>{}),5000).catch(()=>{});
   }
 
   async function worker(socket,read) {
@@ -862,10 +871,11 @@ export async function startServer(opts,{sendFiles=sendLayers,sendLayer=sendLayer
   // request approval only. All model bytes require a fresh authenticated
   // session AND an exact match in the locally approved certificate list.
   const listen=()=>createTls({...tlsSettings,...keys,requestCert:true,rejectUnauthorized:false,
-    ALPNProtocols:[enroll,work,cachedWork],handshakeTimeout:10000},socket=>{
+    ALPNProtocols:[enroll,work,cachedWork,...(opts['peer-links']?[observed]:[])],handshakeTimeout:10000},socket=>{
     socketOptions(socket);
     const read=reader(socket,true);
-    const session=socket.alpnProtocol===enroll?registration:[work,cachedWork].includes(socket.alpnProtocol)?worker:null;
+    const session=socket.alpnProtocol===enroll?registration:[work,cachedWork].includes(socket.alpnProtocol)?worker:
+      socket.alpnProtocol===observed&&opts['peer-links']?look:null;
     if(!session) return socket.destroy();
     session(socket,read).then(()=>socket.end(),e=>{
       log('Session closed '+socket.remoteAddress+' '+format(e));
@@ -921,13 +931,14 @@ export async function startServer(opts,{sendFiles=sendLayers,sendLayer=sendLayer
   return {pin,close,status};
 }
 
-async function dial(target,pin,keys,cacheOnly=false,localAddress=undefined) {
-  const protocol=keys?(cacheOnly?cachedWork:work):enroll;
+async function dial(target,pin,keys,cacheOnly=false,localAddress=undefined,raw=undefined) {
+  const protocol=raw?observed:keys?(cacheOnly?cachedWork:work):enroll;
   // Bootstrap trust uses a mandatory out-of-band leaf fingerprint.
   // Before sending any request, check the pin, role, ALPN and lifetime.
-  const socket=tlsConnect({...tlsSettings,...keys,...target,...(localAddress&&{localAddress}),servername:serverName,
+  const socket=tlsConnect({...tlsSettings,...keys,...(raw?{socket:raw}:{...target,...(localAddress&&{localAddress})}),servername:serverName,
     ALPNProtocols:[protocol],rejectUnauthorized:Boolean(keys)});
-  socketOptions(socket);
+  if(raw) socket.on('error',()=>{});
+  else socketOptions(socket);
   try {
     await limit(once(socket,'secureConnect'),15000);
     const cert=socket.getPeerX509Certificate();
@@ -939,7 +950,22 @@ async function dial(target,pin,keys,cacheOnly=false,localAddress=undefined) {
   } catch(e) {socket.destroy();throw e;}
 }
 
-export async function joinServer(opts,{receiveFiles=receiveLayers,receiveLayer=receiveLayerFiles,run=runSite,probe=placementDevices,prepare=prepareCache,prepareLayers=prepareLayerCache,resolveLocal=localWorkers,marks=cardMarks,time=layerTime,log=console.log}={}) {
+// The public address of a local port, as the coordinator sees it. The port must be
+// free again afterwards, because Node cannot share one on Windows. A reset does that at once.
+async function observePort(target,pin,keys,localPort,localAddress) {
+  const raw=tcpConnect({...target,localPort,...(localAddress&&{localAddress}),family:4,noDelay:true}),closed=new Promise(r=>raw.once('close',r));
+  raw.on('error',()=>{});
+  try {
+    await limit(once(raw,'connect'),5000);
+    const own=raw.localAddress,{read}=await dial(target,pin,keys,false,undefined,raw),seen=await get(read,5000);
+    return {seen,own};
+  } finally {
+    raw.resetAndDestroy();
+    await closed;
+  }
+}
+
+export async function joinServer(opts,{receiveFiles=receiveLayers,receiveLayer=receiveLayerFiles,run=runSite,probe=placementDevices,prepare=prepareCache,prepareLayers=prepareLayerCache,resolveLocal=localWorkers,marks=cardMarks,time=layerTime,peerOptions,log=console.log}={}) {
   const model=gpuModel(opts.profile),{id:profile}=model;
   const modelDir=opts['model-dir']===undefined?undefined:resolve(opts['model-dir']);
   const state=resolve(opts.state??defaultState);
@@ -1039,7 +1065,8 @@ export async function joinServer(opts,{receiveFiles=receiveLayers,receiveLayer=r
   }
 
   if(!opts['peer-links']&&(opts['peer-address']!==undefined||opts['peer-listen']!==undefined)) throw Error('--peer-address and --peer-listen need --peer-links');
-  const peers=opts['peer-links']&&offered&&opts['allow-inference']?new PeerSite({id,address:opts['peer-address'],listen:opts['peer-listen'],site:links}):undefined;
+  const peers=opts['peer-links']&&offered&&opts['allow-inference']?new PeerSite({id,address:opts['peer-address'],listen:opts['peer-listen'],site:links,
+    observe:async port=>observePort(target,pin,await credentials(tls,'linux'),port,source),...peerOptions}):undefined;
   if(peers) log(peers.notice());
   const ownMarks=opts['allow-inference']?await marks(local,pin).catch(()=>undefined):undefined;
   const {socket,read}=await dial(target,pin,await credentials(tls,'linux'),cacheOnly,source);

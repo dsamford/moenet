@@ -121,7 +121,7 @@ async function files(dir,parts,tail=true) {
   const index=layerIndex(profile);
   for(const {file,bytes} of [...parts.map(i=>index.layers[i]),...(tail?[index.tail]:[])]) {await writeFile(join(dir,file),'');await truncate(join(dir,file),bytes);}
 }
-async function lab(t,{free={},fault={},server:serverOptions={},segments=false}={}) {
+async function lab(t,{free={},fault={},server:serverOptions={},segments=false,peerOptions}={}) {
   t.mock.method(console,'error',()=>{});
   t.mock.method(console,'log',()=>{});
   const root=await mkdtemp(join(tmpdir(),'moenet-machines-')),state=join(root,'server'),dir=join(root,'model');
@@ -142,7 +142,7 @@ async function lab(t,{free={},fault={},server:serverOptions={},segments=false}={
     inventory:async(config,plan)=>cardsOf(config,name).map((c,i)=>({...c,worker:plan.sites[config.site].gpus[i].index}))
   });
   const cache=async cfg=>({held:await heldLayers(cfg.dir,cfg.profile),verifyMs:1,reusedBytes:0,fullCache:false,async recheck(){}});
-  const hooks=name=>({log:line=>logs.push(name+': '+line),prepareLayers:cache,prepare:async()=>({reusedBytes:1,verifyMs:1,fullCache:false,async recheck(){}}),probe:async cfg=>cardsOf(cfg,name).map((c,i)=>({...c,card:fault.card?.(name,i)})),marks:async cfg=>fault.marks?.(name),
+  const hooks=name=>({peerOptions,log:line=>logs.push(name+': '+line),prepareLayers:cache,prepare:async()=>({reusedBytes:1,verifyMs:1,fullCache:false,async recheck(){}}),probe:async cfg=>cardsOf(cfg,name).map((c,i)=>({...c,card:fault.card?.(name,i)})),marks:async cfg=>fault.marks?.(name),
     run:(args,channel)=>runSite(args,channel,fakes(name)),
     sendFiles:async()=>({transferredBytes:0,reusedBytes:0}),receiveFiles:async()=>({transferredBytes:0,reusedBytes:0}),
     async sendLayer(socket,read,_dir,o) {sent.push(o.parts);await send(socket,Buffer.from([o.parts.length,...o.parts]));return {transferredBytes:o.parts.length,reusedBytes:0};},
@@ -393,8 +393,9 @@ const listening=port=>new Promise(resolve=>{
   s.once('connect',()=>{s.destroy();resolve(true);});
   s.once('error',()=>resolve(false));
 });
-async function peerLab(t,options,server={'peer-links':true},free={}) {
-  const l=await lab(t,{free,server}),ids=[],jobs=[];
+// Without `broker` the machines know only the addresses that their owners named.
+async function peerLab(t,options,server={'peer-links':true},free={},broker=false) {
+  const l=await lab(t,{free,server,...(!broker&&{peerOptions:{observe:undefined}})}),ids=[],jobs=[];
   for(const [i,name] of ['one','two'].entries()) {
     ids.push(await l.enroll(name));
     await files(l.place(name),all);
@@ -404,11 +405,23 @@ async function peerLab(t,options,server={'peer-links':true},free={}) {
   return {...l,ids,jobs};
 }
 
+test('two machines behind one address connect without a named address',async t=>{
+  const on={'peer-links':true},l=await peerLab(t,[on,on],on,{},true),text=await l.run(1,{with:l.ids});
+  assert.match(text,/Direct connection from machine [a-f0-9]{16} to [a-f0-9]{16}/);
+  assert.ok(!text.includes(host));
+  for(const id of l.ids) await l.until(id,'resident');
+  await l.result(1);
+  await control(l.state,{command:'release',id:l.ids[0]});
+  await limit(Promise.all(l.jobs),15000);
+  const [r]=await l.reports('server');
+  assert.deepEqual([r.complete,r.links.find(x=>x.from===1&&x.to===2).path],[true,'direct']);
+});
+
 test('introduced neighbours exchange data directly, with the tokens of the relay, and forget each other afterwards',async t=>{
   const port=await freePort(),on={'peer-links':true};
   const l=await peerLab(t,[on,{...on,'peer-address':host+':'+port,'peer-listen':host+':'+port}]);
-  assert.ok(l.logs.some(x=>x.startsWith('two: ')&&x.includes('will learn this address: '+host+':'+port)));
-  assert.ok(l.logs.some(x=>x.startsWith('one: ')&&x.includes('only connects out')));
+  assert.ok(l.logs.some(x=>x.startsWith('two: ')&&x.includes('and this one: '+host+':'+port)));
+  assert.ok(l.logs.some(x=>x.startsWith('one: ')&&x.endsWith('will learn the public address of this machine')));
   const text=await l.run(1,{with:l.ids});
   assert.match(text,/Direct connection from machine [a-f0-9]{16} to [a-f0-9]{16}/);
   // Nobody can come in any more, and the coordinator's text names no address.

@@ -5,8 +5,9 @@ import {once} from 'node:events';
 import {connect as plain,createServer} from 'node:net';
 import {connect as tls} from 'node:tls';
 import {setTimeout as pause} from 'node:timers/promises';
-import {dialPeer,listenPeers,newPeerSession,peerAddress,readPeerCertificate,temporaryIdentity} from '../runtime/wan/peer-link.mjs';
+import {dialPeer,isPublic6,listenPeers,meetPeer,newPeerSession,publicAddress6,peerAddress,readPeerCertificate,temporaryIdentity} from '../runtime/wan/peer-link.mjs';
 import {send} from '../runtime/wan/peer.mjs';
+import {PeerSite,introduceMachines} from '../tools/gpu-peer-links.mjs';
 
 const [a,b,c]=['a','b','c'].map(x=>x.repeat(16)),host='127.0.0.1';
 async function freePort() {
@@ -115,4 +116,83 @@ test('addresses',()=>{
   assert.deepEqual(peerAddress('example.org:18443'),{host:'example.org',port:18443});
   assert.deepEqual(peerAddress('[::1]:1'),{host:'::1',port:1});
   for(const x of ['example.org','x:0','x:70000','a b:1','::1:5','[x]:1',':1',undefined]) assert.throws(()=>peerAddress(x),/HOST:PORT/);
+});
+
+// A connection between two ends that both dialed, as simultaneous dialing gives.
+async function twins(t) {
+  const server=createServer().listen(0,host);
+  await once(server,'listening');
+  const x=plain(server.address().port,host),[y]=await once(server,'connection');
+  server.close();
+  t.after(()=>{x.destroy();y.destroy();});
+  return [x,y].map(socket=>{
+    socket.on('error',()=>{});
+    let tries=0;
+    return options=>{
+      assert.equal(options.localPort,20001);
+      // The first try is refused. The second one meets the other side.
+      if(!tries++) return plain(1,host);
+      setImmediate(()=>socket.emit('connect'));
+      return socket;
+    };
+  });
+}
+test('two machines that dial each other at once share one checked connection',async t=>{
+  const {session,A,B}=pair(),[one,two]=await twins(t),common={address:{host,port:20002},port:20001};
+  const [x,y]=await Promise.all([meetPeer({...common,client:true,identity:A,expected:cert(B,session,b),connectTo:one}),
+    meetPeer({...common,client:false,identity:B,expected:cert(A,session,a),connectTo:two})]);
+  t.after(()=>{x.close();y.close();});
+  assert.equal(x.rttMs,y.rttMs);
+  await Promise.all([x.warm(),y.warm()]);
+  await send(x.socket,Buffer.alloc(16,7));
+  assert.deepEqual(await y.header(),Buffer.alloc(16,7));
+});
+
+test('a stranger at the other end is refused, and nobody there ends in time',async t=>{
+  const {session,A,B}=pair(),third=temporaryIdentity(session,c),[one,two]=await twins(t),common={address:{host,port:20002},port:20001};
+  const [x,y]=await Promise.allSettled([meetPeer({...common,client:true,identity:A,expected:cert(B,session,b),connectTo:one}),
+    meetPeer({...common,client:false,identity:third,expected:cert(A,session,a),connectTo:two})]);
+  assert.equal(x.reason.refused,true);
+  assert.equal(y.status,'rejected');
+  const start=performance.now();
+  await assert.rejects(meetPeer({address:{host,port:1},port:0,client:true,identity:A,expected:cert(B,session,b),ms:300}),/No direct connection/);
+  assert.ok(performance.now()-start<1500);
+});
+
+test('public IPv6 addresses only',()=>{
+  const list=x=>({eth0:x.map(address=>({address,family:'IPv6',internal:false}))});
+  assert.equal(publicAddress6(list(['fe80::1','fd00::5','2001:db8::7'])),'2001:db8::7');
+  assert.equal(publicAddress6(list(['fe80::1','fd00::5','::1'])),undefined);
+  assert.ok(!isPublic6('10.0.0.1')&&!isPublic6('ff02::1'));
+});
+
+// Machines behind routers. `meet` notes what each one is told to dial.
+function homes(session,list) {
+  const told=[],machines=list.map(({id,seen,own,rttMs,six,address})=>{
+    const site=new PeerSite({id,address,observe:async port=>({seen:{host:seen,port:port+1},own}),address6:()=>six,brokerLimitMs:200,limitMs:200,
+      meet:async o=>{told.push({id,...o});throw Error('x');}});
+    return {id,enabled:true,rttMs,async talk(m) {return JSON.parse(JSON.stringify(await site.handle(JSON.parse(JSON.stringify(m)))));}};
+  });
+  return introduceMachines(machines,{formatOf:()=>'float32',sessionId:session}).then(peers=>({told,peers}));
+}
+test('both dial the seen address at the same moment, and private addresses stay at home',async()=>{
+  const {told,peers}=await homes(newPeerSession(),[{id:a,seen:'203.0.113.5',own:'192.168.1.2',rttMs:40},{id:b,seen:'198.51.100.6',own:'192.168.1.2',rttMs:10}]);
+  assert.equal(told.length,2);
+  const [x,y]=[a,b].map(id=>told.find(z=>z.id===id));
+  // Each dials from its new port to the port that the coordinator saw.
+  assert.deepEqual([x.address.host,y.address.host],['198.51.100.6','203.0.113.5']);
+  assert.deepEqual([x.address.port,y.address.port],[y.port+1,x.port+1]);
+  // The nearer one waits for the difference of half the round trips.
+  assert.deepEqual([x.delayMs,y.delayMs,x.client,y.client],[0,15,true,false]);
+  assert.deepEqual(peers.links,[]);
+  assert.deepEqual(peers.relayed({ids:[a,b],hops:['relay']}),['routers']);
+});
+
+test('IPv6 comes first, then IPv4, and one private address beside the coordinator is not dialed',async()=>{
+  const both=await homes(newPeerSession(),[{id:a,seen:'203.0.113.5',own:'192.168.1.2',six:'2001:db8::1'},{id:b,seen:'198.51.100.6',own:'192.168.1.3',six:'2001:db8::2'}]);
+  assert.deepEqual(both.told.map(x=>x.address.host.includes(':')),[true,true,false,false]);
+  assert.equal(both.told[0].localAddress,both.told[0].id===a?'2001:db8::1':'2001:db8::2');
+  const beside=await homes(newPeerSession(),[{id:a,seen:'192.168.1.2',own:'192.168.1.2'},{id:b,seen:'198.51.100.6',own:'192.168.1.3'}]);
+  assert.deepEqual(beside.told,[]);
+  assert.deepEqual(beside.peers.relayed({ids:[a,b],hops:['relay']}),['no-address']);
 });
