@@ -143,7 +143,7 @@ export function noFit(p) {
   if(home.spareBytes<0) return 'Nothing fits: the coordinator and overhead need '+gib(-home.spareBytes)+' more than the VRAM budget on '+home.id+'.';
   return 'Nothing fits: '+L+' layers are needed. Alone, the cards can hold '+
     room.map(c=>c.id+' '+c.layers+(c.reason?' ('+c.reason+')':'')).join(', ')+
-    (total>=L?'. Together that is enough, so a missing link or the allowed cuts rule it out.':'.');
+    (total>=L?'. Check for a missing link, incompatible cuts or formats, or a split that would revisit a system or site.':'.');
 }
 
 async function main(argv) {

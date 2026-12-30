@@ -49,6 +49,23 @@ test('nothing fits by one byte of cache, overhead or coordinator state',()=>{
   assert.equal(layout(null,search(prepare(problem({cards,links:[link('a','b',10)]})),'serial')),'a=2,b=2');
 });
 
+test('the capacity diagnostic accounts for forced returns to a system or site',()=>{
+  // All links and cuts exist. Only a and c fit the outer layers, only b the middle.
+  for(const kind of ['site','system']) {
+    const cards=['a','b','c'].map((id,i)=>card(id,1,11,{
+      site:'one-site',system:id,[kind]:i===1?'away':'home',formats:{[i===1?'inner':'outer']:{layerMs:1}}
+    }));
+    const input=problem({layers:3,cards,links:[link('a','b',2),link('b','c',2),link('a','c',2)],
+      formats:{outer:{layerBytes:[10,20,10]},inner:{layerBytes:[20,10,20]}}});
+    const p=prepare(input,{sharing:false});
+    assert.equal(search(p,'serial'),null);
+    assert.equal(search(p,'pipeline'),null);
+    assert.match(noFit(p),/revisit a system or site/);
+    const separate=cards.map(c=>({...c,[kind]:c.id}));
+    assert.ok(search(prepare({...input,cards:separate},{sharing:false}),'serial'));
+  }
+});
+
 test('a card without a usable format holds nothing and says so',()=>{
   const odd={id:'b',freeBytes:1000,formats:{other:{layerMs:.1}}},none={id:'c',freeBytes:1000,formats:{}};
   const p=prepare(problem({cards:[card('a',2,44),odd,none],links:[link('a','b',.1),link('a','c',.1)]}));
@@ -206,8 +223,9 @@ test('latency, serialization, loss and shared site lines are charged once each',
   near(x.cycleMs,42);
   assert.equal(x.bottleneck.ms,4);
   assert.equal(x.inFlight,11);
-  // Both hops into site y use the same line, so their times add up.
-  const twice=problem({cards:[card('a',.1,0,{site:'x'}),card('b',.1,22,{site:'y'}),card('c',.1,11,{site:'x'}),card('d',.1,11,{site:'y'})],
+  // The coordinator a sits at site x but holds no layers. Both hops into
+  // site x, to c and back to a, use the same line, so their times add up.
+  const twice=problem({cards:[card('a',.1,0,{site:'x'}),card('b',.1,22,{site:'y'}),card('c',.1,11,{site:'x'}),card('d',.1,11,{site:'z'})],
     links:[link('a','b',4,8),link('b','c',4,8),link('c','d',4,8),link('d','a',4,8)]});
   const y=evaluate(prepare(twice),[{cards:[1],start:0,end:2},{cards:[2],start:2,end:3},{cards:[3],start:3,end:4}]);
   near(y.bottleneck.ms,2);
@@ -228,7 +246,13 @@ function brute(input,p,sharing) {
     const l=input.links.find(l=>[l.a,l.b].includes(input.cards[a].id)&&[l.a,l.b].includes(input.cards[b].id));
     return l&&{ms:l.rttMs/2+l.jitterMs,serial:8*input.model.wireBytes/l.mbps/1000};
   };
+  // Independent of the planner: a machine left behind may not come back.
+  const returns=stages=>{
+    const names=stages.map(s=>input.cards[s.cards[0]].system);
+    return names.some((x,i)=>x!==undefined&&i>0&&names[i-1]!==x&&names.slice(0,i).includes(x));
+  };
   const whole=stages=>{
+    if(returns(stages)) return null;
     if(input.cards[0].freeBytes<input.coordinator.bytes) return null;
     let cycle=input.coordinator.fixedMs,at=0;
     const busy=[cycle],out=Array(n).fill(0),into=Array(n).fill(0);
@@ -267,13 +291,36 @@ function brute(input,p,sharing) {
   return {...best,count};
 }
 
+test('layers on one machine or site are always consecutive',()=>{
+  // a and c are neighbors in one box. b is far away, but going a, b, c would
+  // win if a machine could be visited twice, because a-c has a bad link.
+  const make=place=>prepare(problem({cards:[card('a',1,22,place('here')),card('b',1,11,place('there')),card('c',1,11,place('here'))],
+    links:[link('a','b',.1),link('b','c',.1),link('a','c',200)]}));
+  for(const [kind,place] of [['system',x=>({system:x})],['site',x=>({system:undefined,site:x})]]) {
+    const p=make(place);
+    for(const mode of ['serial','pipeline']) {
+      const x=search(p,mode),order=x.stages.map(s=>s.cards[0].id).join('');
+      assert.ok(['acb','bac','bca','cab'].includes(order),mode+' '+order);
+    }
+    for(const order of [[0,1,2],[2,1,0]]) {
+      const stages=order.map((i,k)=>({cards:[i],start:[0,1,2][k],end:[1,2,4][k]}));
+      if(order[0]===0) stages[0].end=stages[1].start=2,stages[1].end=stages[2].start=3;
+      else stages[1].end=2;
+      assert.throws(()=>evaluate(p,stages),new RegExp('Layers on one '+kind+' must be consecutive: here appears twice'));
+    }
+  }
+  // Without the shared name the same detour is allowed, and it wins.
+  const free=make(x=>({system:undefined}));
+  assert.match(search(free,'serial').stages.map(s=>s.cards[0].id).join(''),/^(abc|cba)$/);
+});
+
 for(const sharing of [false,true]) test('the search matches brute force '+(sharing?'with':'without')+' shared layers',()=>{
   const r=random(sharing?7:3),pick=(a,b)=>a+Math.floor(r()*(b-a+1));
   let fits=0,impossible=0,shared=0;
   for(let n=0;n<(sharing?160:250);n++) {
     const size=pick(1,sharing?3:4),cards=[],links=[];
     for(let i=0;i<size;i++) cards.push(card('c'+i,pick(1,12)/2,pick(0,60),
-      sharing&&r()<.25?{system:r()<.5?'other':undefined}:{}));
+      r()<(sharing?.25:.5)?{system:r()<.7?'other':undefined}:{}));
     for(let i=0;i<size;i++) for(let j=0;j<i;j++) if(r()<.85)
       links.push(link('c'+j,'c'+i,r()<.5?.05*pick(1,9):pick(2,20),pick(5,400),{jitterMs:pick(0,2)/10}));
     const input=problem({cards,links,layers:pick(1,5),fixedMs:pick(0,4),bytes:pick(0,9)});
