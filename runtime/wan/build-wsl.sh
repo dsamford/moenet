@@ -35,7 +35,7 @@ fi
 # The CPU math header is included in many objects. Preserve its timestamp
 # on repeat builds so editing only the harness does not recompile GGML.
 for file in patch.mjs compact-loader.mjs segment-graph.mjs local-state.mjs cpu-source.mjs cpu-math.h \
-    gpu-guard.mjs gpu-guard.hpp native-backend.hpp segment.cpp segment-bridge.inc segment-context.hpp shader-log.hpp \
+    gpu-guard.mjs gpu-guard.hpp native-backend.hpp segment.cpp segment-bridge.inc segment-context.hpp state-ring.hpp shader-log.hpp \
     build-wsl.cpp vulkan-info.cpp; do
     cmp -s "$src/$file" "runtime/wan/$file" || cp "$src/$file" "runtime/wan/$file"
 done

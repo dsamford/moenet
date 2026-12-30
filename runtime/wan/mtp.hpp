@@ -183,6 +183,7 @@ struct Mtp {
         sync_rows=0;
         for(int &v:trust) v=2;
         gaps.clear();
+        chain.open=false;
     }
     void add(llama_token token,llama_pos pos,const float *h,bool logits) {
         auto *b=batch.get();
@@ -198,11 +199,13 @@ struct Mtp {
     // Only target-confirmed inputs enter the persistent cache. Pair token p
     // with target state p-1, including across prefill and verification batches.
     void commit(llama_context *target,const tokens &xs,int pos,int count) {
+        commit_states(llama_get_embeddings_nextn(target),xs,pos,count);
+    }
+    void commit_states(const float *h,const tokens &xs,int pos,int count) {
         const auto start=Clock::now();
         auto mem=llama_get_memory(ctx.get());
         require(count>0 && count<=int(xs.size()) && llama_memory_seq_pos_max(mem,0)==pos-1,"MTP prefix mismatch");
         llama_batch_ext_clear(batch.get());
-        const auto *h=llama_get_embeddings_nextn(target);
         require(h!=nullptr,"missing target states");
         for(int j=0;j<count;j++)
             add(xs[j],pos+j,j==0?carry.data():h+(j-1)*carry.size(),false);
@@ -212,6 +215,49 @@ struct Mtp {
         require(llama_memory_seq_pos_max(mem,0)==pos+count-1,"MTP commit mismatch");
         sync_ms+=ms(start);
         sync_rows+=count;
+    }
+    // Sending ahead: keep the draft rows in the cache and draft on from the head's
+    // own predicted state, until a wrong guess ends the chain. Then discard them
+    // and commit the confirmed rows with the target's states.
+    struct Chain {bool open=false; int begin=0,pos=0; llama_token next=0; std::vector<float> h;} chain;
+    void open_chain(llama_token pending,int pos) {
+        require(!chain.open && llama_memory_seq_pos_max(llama_get_memory(ctx.get()),0)==pos-1,"stale draft cache");
+        chain.open=true; chain.begin=chain.pos=pos; chain.next=pending; chain.h=carry;
+    }
+    tokens extend_chain(int k) {
+        const auto start=Clock::now();
+        require(chain.open,"no open draft chain");
+        gaps.clear();
+        tokens result;
+        for(int j=0;j<k;j++) {
+            llama_batch_ext_clear(batch.get());
+            add(chain.next,chain.pos,chain.h.data(),true);
+            run();
+            moenet_native::shader_log.batch("draft",chain.pos,1);
+            ++chain.pos;
+            const auto *logits=llama_get_logits_ith(ctx.get(),0);
+            const auto *next=llama_get_embeddings_nextn_ith(ctx.get(),0);
+            require(logits!=nullptr && next!=nullptr,"missing MTP output");
+            float top=-INFINITY, second=-INFINITY;
+            for(int t=0;t<n_vocab;t++) {
+                const float score=logits[t];
+                require(std::isfinite(score),"nonfinite MTP prediction");
+                if(score>top){second=top;top=score;chain.next=t;}
+                else if(score>second) second=score;
+            }
+            gaps.push_back(int(std::lround(1000.0*std::min(100.0f,top-second))));
+            result.push_back(chain.next);
+            std::copy_n(next,chain.h.size(),chain.h.data());
+            if(llama_vocab_is_eog(llama_model_get_vocab(model.get()),chain.next)) break;
+        }
+        draft_ms+=ms(start);
+        return result;
+    }
+    void close_chain() {
+        auto mem=llama_get_memory(ctx.get());
+        require(chain.open && llama_memory_seq_rm(mem,0,chain.begin,-1) &&
+                llama_memory_seq_pos_max(mem,0)==chain.begin-1,"cannot discard draft KV");
+        chain.open=false;
     }
     tokens predict(llama_token pending,int pos,int k,bool adaptive,const DraftCost *cost,int remaining,
                    const WanDepth *wan=nullptr,const WanMarginal *marginal=nullptr) {

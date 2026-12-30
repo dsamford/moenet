@@ -1,6 +1,6 @@
 import {gpuModel} from './gpu-model.mjs';
 import {spawn} from 'node:child_process';
-import {batchRows,contextSize,defaultRows,requestDeadline,gpuDraftWindow,gpuWarmReserve,maxGpuDraft} from './context.mjs';
+import {batchRows,contextSize,defaultRows,requestDeadline,gpuDraftWindow,gpuWarmReserve,maxGpuDraft,aheadPattern} from './context.mjs';
 import {wanMarginal} from './wan-marginal.mjs';
 import {lookupProposal} from './wan-history.mjs';
 import {validateTape,replaySummary} from './gpu-experiment.mjs';
@@ -45,14 +45,15 @@ const {sha256,bytes}=gpuModel().head;
 export const mtp={sha256,bytes,width:3};
 export const calibrated=k=>k==='online'||k==='responsive';
 export const usesCost=k=>k==='net'||calibrated(k);
-const deep=k=>k==='wan'||k==='marginal'||k==='history'||k==='prefix-replay';
-export const methodFor=k=>deep(k)||calibrated(k)?k:k==='net'?'network':k==='auto'?'adaptive':k==='probe'?'probe':k?'mtp':'greedy';
+const deep=k=>aheadPattern(k)!==null||k==='wan'||k==='marginal'||k==='history'||k==='prefix-replay';
+export const methodFor=k=>aheadPattern(k)?'ahead':deep(k)||calibrated(k)?k:k==='net'?'network':k==='auto'?'adaptive':k==='probe'?'probe':k?'mtp':'greedy';
 export const maxDepth=k=>deep(k)?maxGpuDraft:calibrated(k)||['net','auto','probe'].includes(k)?mtp.width:k;
 
 export function validate(row,k,cap,rollback=mtp.width,returnHead=false) {
   const {steps,tokens,generatedTokens:n}=row;
   const mode=methodFor(k);
   const wan=mode==='wan'?wanDepth():mode==='marginal'||mode==='history'?wanMarginal(returnHead):null;
+  const pattern=aheadPattern(k);
   k=maxDepth(k);
   if(!Number.isInteger(k)||k<0||k>16||!Number.isInteger(cap)||cap<2||cap>4096||
      !Number.isInteger(row.promptTokens)||row.promptTokens<1||!Array.isArray(steps)||
@@ -66,7 +67,7 @@ export function validate(row,k,cap,rollback=mtp.width,returnHead=false) {
       row.draftMs+row.syncMs>row.wallMs+.01)) throw Error('Invalid learned decoder evidence');
   const audited=Boolean(row.logitHashes);
   const online=calibrated(mode),responsive=mode==='responsive';
-  if((wan||online||['adaptive','probe','network'].includes(mode))&&(!native||!audited)) throw Error('Missing target evidence');
+  if((wan||online||['ahead','adaptive','probe','network'].includes(mode))&&(!native||!audited)) throw Error('Missing target evidence');
   if(mode==='network'||online) validateCost(row.cost);
   else if(row.cost!==undefined) throw Error('Unexpected network policy evidence');
   if(audited && (!Array.isArray(row.logitHashes)||row.logitHashes.length!==n||
@@ -76,6 +77,8 @@ export function validate(row,k,cap,rollback=mtp.width,returnHead=false) {
       tokens.slice(0,-1).some(t=>row.eog.includes(t))||
       row.stop!==(row.eog.includes(tokens.at(-1))?'eog':'cap')||row.stop==='cap'&&n!==cap))
     throw Error('Invalid target logit or stop evidence');
+  if(mode==='ahead') return validateAhead(row,pattern,cap);
+  if(row.pattern!==undefined||steps.some(s=>s.batch!==undefined)) throw Error('Unexpected send-ahead evidence');
   const trust=[2,2,2];
   const history=[];
   let emitted=1,drafted=0,accepted=0,passes=0,replayRows=0,trimmed=0;
@@ -159,6 +162,40 @@ export function validate(row,k,cap,rollback=mtp.width,returnHead=false) {
     tokenHash:createHash('sha256').update(JSON.stringify(tokens)).digest('hex')};
 }
 
+// One step per confirmed batch. A chain goes on while every guess is right,
+// including the first one of the next batch, and ends with the target's token.
+function validateAhead(row,pattern,cap) {
+  const {steps,tokens,generatedTokens:n}=row;
+  if(row.pattern?.length!==2||row.pattern[0]!==pattern.first||row.pattern[1]!==pattern.next||
+     !Number.isInteger(row.abandoned)||row.abandoned<0) throw Error('Wrong send-ahead pattern');
+  const count=x=>Number.isInteger(x)&&x>=0;
+  let emitted=1,drafted=0,accepted=0,going=false,batch,chain=0,synced=row.promptTokens,discarded=0,rows=0;
+  for(const [i,s] of steps.entries()) {
+    const last=i===steps.length-1,guesses=s.proposals;
+    if(![s.batch,s.discarded,s.rows,s.draft,s.accepted,s.committed].every(count)||s.replay!==0||s.batch<2||
+       (batch!==undefined&&s.batch!==batch+1+s.discarded)||!Number.isFinite(s.ms)||s.ms<0||
+       s.ahead!==(going?'used':s.discarded?'discarded':'none')||(going&&s.discarded)||(i===0&&s.discarded))
+      throw Error('Invalid order of batches sent ahead');
+    const most=(going?pattern.next:pattern.first+1);
+    if(s.rows<1||s.rows>most||(s.draft!==s.rows-1&&s.draft!==s.rows)||s.accepted>s.draft||s.committed>s.rows||s.committed<1||
+       !Array.isArray(guesses)||guesses.length!==s.draft||!guesses.every(t=>Number.isInteger(t)&&t>=0&&t<262144)||
+       guesses.slice(0,s.accepted).some((t,j)=>t!==tokens[emitted+j]))
+      throw Error('Invalid acceptance of a batch sent ahead');
+    const ended=s.committed===s.accepted+1; // a wrong guess, or no guess for this row
+    if(!ended&&s.committed!==s.accepted) throw Error('Invalid acceptance of a batch sent ahead');
+    if(ended?s.accepted<s.draft?guesses[s.accepted]===tokens[emitted+s.accepted]:s.draft===s.rows:
+       !last&&(s.accepted!==s.draft||s.draft!==s.rows)) throw Error('Invalid end of a send-ahead chain');
+    emitted+=s.committed; drafted+=s.draft; accepted+=s.accepted; rows+=s.rows; discarded+=s.discarded;
+    chain+=s.committed; batch=s.batch; going=!ended;
+    if(ended&&!last) {synced+=chain;chain=0;}
+  }
+  if(emitted!==n||row.syncRows!==synced||(drafted>0)!==(row.draftMs>0)||!(row.syncMs>0)) throw Error('Token count or MTP work mismatch');
+  return {drafted,accepted,acceptance:drafted?accepted/drafted:null,replayRows:0,passes:steps.length,trimmed:rows-(n-1),
+    sendAhead:{pattern:row.pattern,used:steps.length,discarded:discarded+row.abandoned},
+    committedPerPass:steps.length?(n-1)/steps.length:null,tps:1000*n/row.wallMs,
+    tokenHash:createHash('sha256').update(JSON.stringify(tokens)).digest('hex')};
+}
+
 export function validateRecovery(ref,row) {
   if(!ref||ref.k!==0||row.workload!==ref.workload||row.promptTokens!==ref.promptTokens||
       row.k!=='probe'||row.cap!==14||row.generatedTokens!==14||row.stop!=='cap'||
@@ -181,7 +218,7 @@ export function checkPrefill(ready,pipeline,warmup,rows) {
   if((ready.warmup??false)!==warmup) throw Error('Native decoder did not confirm the requested warm-up setting');
 }
 
-export async function openDecoder(file,threads,cluster,head,inputs=prompts,context=4096,{demand=false,longCheck=false,prefixCheck,strictDevice,pipeline=1,returnHead=false,warmup=false,warmPrefix=0,rows=defaultRows,maxDraft=mtp.width,headLimit=mtp.bytes}={}) {
+export async function openDecoder(file,threads,cluster,head,inputs=prompts,context=4096,{demand=false,longCheck=false,prefixCheck,strictDevice,pipeline=1,returnHead=false,warmup=false,warmPrefix=0,rows=defaultRows,maxDraft=mtp.width,sendAhead=false,headLimit=mtp.bytes}={}) {
   contextSize(context);
   const strict=strictDevice!==undefined;
   if(gpuDraftWindow(maxDraft)!==mtp.width&&!strict) throw Error('Deep speculation needs strict GPU workers');
@@ -213,6 +250,10 @@ export async function openDecoder(file,threads,cluster,head,inputs=prompts,conte
     env.MOENET_RETURN_HEAD='1';
   }
   if(maxDraft===maxGpuDraft) env.MOENET_GPU_DRAFTS=String(maxDraft);
+  if(sendAhead) {
+    if(!strict||maxDraft!==maxGpuDraft||pipeline<=1) throw Error('Sending ahead needs strict GPU workers, a pipeline and the deep rollback window');
+    env.MOENET_SEND_AHEAD='1';
+  }
   // Preserve the same Vulkan enumeration used by preflight and the worker.
   if(!strict) env.GGML_VK_VISIBLE_DEVICES='';
   if(cluster) {
@@ -274,6 +315,7 @@ export async function openDecoder(file,threads,cluster,head,inputs=prompts,conte
   }
   try {
     const ready=await read();
+    if((ready.sendAhead??false)!==sendAhead) throw Error('Rebuild the native decoder to send batches ahead');
     if((ready.returnHead??false)!==returnHead) throw Error('Native decoder return mode mismatch');
     if(ready.context!==context) throw Error('Rebuild the decoder for the requested context');
     checkPrefill(ready,pipeline,warmup,strict?rows:undefined);
@@ -291,7 +333,7 @@ export async function openDecoder(file,threads,cluster,head,inputs=prompts,conte
       async run(workload,cap,k,profile,oracle,price) {
       const depth=maxDepth(k);
       if(busy||!Object.hasOwn(inputs,workload)||!Number.isInteger(depth)||depth<0||depth>(head?maxDraft:16)||
-         (head&&!strict&&(deep(k)||depth>mtp.width))||
+         (head&&!strict&&(deep(k)||depth>mtp.width))||(aheadPattern(k)&&!sendAhead)||
          (!head&&typeof k!=='number')||
          !Number.isInteger(cap)||cap<2||cap>4096) throw Error('Invalid decoder request');
       busy=true;
@@ -302,12 +344,13 @@ export async function openDecoder(file,threads,cluster,head,inputs=prompts,conte
         if(k==='probe' && (cap!==14||!Array.isArray(oracle)||oracle.length!==cap||
            !oracle.every(t=>Number.isInteger(t)&&t>=0&&t<262144&&!ready.eog.includes(t))))
           throw Error('Invalid recovery oracle');
-        const command=k==='history'?'-9':k==='prefix-replay'?'-8':k==='marginal'?'-7':k==='wan'?'-6':k==='responsive'?'-5':k==='online'?'-4':k==='net'?'-3':k==='auto'?'-1':k==='probe'?'-2':String(k);
+        const pattern=aheadPattern(k),command=pattern?'-10':k==='history'?'-9':k==='prefix-replay'?'-8':k==='marginal'?'-7':k==='wan'?'-6':k==='responsive'?'-5':k==='online'?'-4':k==='net'?'-3':k==='auto'?'-1':k==='probe'?'-2':String(k);
         let args='';
         if(usesCost(k)) {
           const {fixedUs,rowUs,baseUs,extraUs}=validateCost(price);
           args=[fixedUs,rowUs,baseUs,extraUs].join(' ')+' ';
         } else if(k==='prefix-replay') args=validateTape(oracle,cap,prefixCheck,context);
+        else if(pattern) args=pattern.first+' '+pattern.next+' ';
         else if(k==='probe') args=oracle.join(' ')+' ';
         const line=command+' '+cap+' '+args+inputs[workload]+'\n';
         if(!child.stdin.write(line)) await once(child.stdin,'drain');

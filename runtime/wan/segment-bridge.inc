@@ -4,6 +4,14 @@
 #include "llama-ext.h"
 #include "llama-batch.h"
 #include "llama-memory.h"
+#include "llama-context.h"
+#include "llama-memory-hybrid.h"
+#include "llama-memory-recurrent.h"
+#include "ggml-alloc.h"
+#include "ggml-backend.h"
+#include <algorithm>
+#include <map>
+#include <vector>
 #include <deque>
 
 extern "C" __declspec(dllexport) size_t moenet_cache_bytes(const llama_context *ctx) {
@@ -45,6 +53,82 @@ extern "C" __declspec(dllexport) bool moenet_seed_prefix_rows(llama_context *ctx
         if(mem->seq_pos_max(0)!=start+n-1) return false;
     }
     return true;
+}
+
+// Exact device-side copies of one session's recurrent state, including the inputs
+// that llama.cpp keeps for a rollback inside the latest batch. They live until the
+// process ends: a worker keeps its contexts that long.
+namespace {
+struct SavedState {
+    std::vector<std::pair<ggml_tensor *,ggml_tensor *>> tensors; // live, copy
+    std::vector<llama_memory_recurrent::mem_cell> cells;
+    std::vector<uint32_t> rs_idx;
+    uint32_t head=0,used=0,n=0;
+    int32_t rs_z=-1;
+};
+llama_memory_recurrent *recurrent(llama_context *ctx) {
+    auto *hybrid=dynamic_cast<llama_memory_hybrid *>(ctx->get_memory());
+    return hybrid?hybrid->get_mem_recr():nullptr;
+}
+SavedState *saved_state(llama_context *ctx,int slot,bool create) {
+    static auto &all=*new std::map<std::pair<llama_context *,int>,SavedState>;
+    const auto key=std::make_pair(ctx,slot);
+    if(const auto it=all.find(key);it!=all.end()) return &it->second;
+    auto *mem=recurrent(ctx);
+    if(!create || !mem || slot<0 || slot>=16) return nullptr;
+    std::map<ggml_backend_buffer_type_t,std::vector<ggml_tensor *>> groups;
+    for(const auto *list:{&mem->r_l,&mem->s_l,&mem->p_l,&mem->spk_l,&mem->spv_l,&mem->spgb_l})
+        for(ggml_tensor *t:*list) if(t && ggml_nbytes(t)) {
+            if(!t->buffer || !ggml_is_contiguous(t)) return nullptr;
+            groups[ggml_backend_buffer_get_type(t->buffer)].push_back(t);
+        }
+    SavedState state;
+    for(const auto &[type,list]:groups) {
+        ggml_context *meta=ggml_init({list.size()*ggml_tensor_overhead(),nullptr,true});
+        if(!meta) return nullptr;
+        for(ggml_tensor *t:list) state.tensors.emplace_back(t,ggml_dup_tensor(meta,t));
+        if(!ggml_backend_alloc_ctx_tensors_from_buft(meta,type)) return nullptr;
+    }
+    return &all.emplace(key,std::move(state)).first->second;
+}
+bool copy_state(llama_context *ctx,const SavedState &state,bool load) {
+    auto *sched=ctx->get_sched();
+    std::vector<ggml_backend_t> touched;
+    for(const auto &[live,copy]:state.tensors) {
+        ggml_tensor *from=load?copy:live,*to=load?live:copy;
+        ggml_backend_t backend=nullptr;
+        for(int i=0;i<ggml_backend_sched_get_n_backends(sched) && !backend;++i) {
+            auto *b=ggml_backend_sched_get_backend(sched,i);
+            if(ggml_backend_supports_buft(b,ggml_backend_buffer_get_type(to->buffer)) &&
+               ggml_backend_get_device(b)==ggml_backend_buft_get_device(ggml_backend_buffer_get_type(to->buffer))) backend=b;
+        }
+        if(!backend) {ggml_backend_tensor_copy(from,to);continue;}
+        ggml_backend_tensor_copy_async(backend,backend,from,to);
+        if(std::find(touched.begin(),touched.end(),backend)==touched.end()) touched.push_back(backend);
+    }
+    for(auto *b:touched) ggml_backend_synchronize(b);
+    return true;
+}
+} // namespace
+extern "C" __declspec(dllexport) bool moenet_state_save(llama_context *ctx,int slot) {
+    llama_synchronize(ctx);
+    auto *state=saved_state(ctx,slot,true);
+    auto *mem=recurrent(ctx);
+    if(!state || !mem) return false;
+    state->cells=mem->cells;
+    state->rs_idx=mem->rs_idx;
+    state->head=mem->head; state->used=mem->used; state->n=mem->n; state->rs_z=mem->rs_z;
+    return copy_state(ctx,*state,false);
+}
+extern "C" __declspec(dllexport) bool moenet_state_load(llama_context *ctx,int slot) {
+    llama_synchronize(ctx);
+    auto *state=saved_state(ctx,slot,false);
+    auto *mem=recurrent(ctx);
+    if(!state || !mem || state->cells.size()!=mem->cells.size()) return false;
+    mem->cells=state->cells;
+    mem->rs_idx=state->rs_idx;
+    mem->head=state->head; mem->used=state->used; mem->n=state->n; mem->rs_z=state->rs_z;
+    return copy_state(ctx,*state,true);
 }
 
 namespace {

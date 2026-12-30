@@ -43,7 +43,7 @@ function layerWeights(model) {
 // RTX 4090 under Linux up to 516 MiB above its own buffers. Unmeasured on Windows.
 const nativeRuntimeBytes=768*2**20;
 
-function gpuBudget(index,{segments,blocks},context,model,weights,prefillRows,maxDraft,returnHead,native) {
+function gpuBudget(index,{segments,blocks},context,model,weights,prefillRows,maxDraft,returnHead,native,ahead=false) {
   const windows=index===0;
   const first=routed.indexOf(blocks[0]),end=first+blocks.length;
   // Reserve the extra file, recurrent states and context scratch on the
@@ -58,7 +58,9 @@ function gpuBudget(index,{segments,blocks},context,model,weights,prefillRows,max
   const recurrence=(routed[end]??38)-blocks[0]-attn+(tail?2:0);
   // Nano rs_replay retains one recurrent state plus pending conv/GDN rows.
   // Each additional rollback position costs 141,888 bytes per recurrent layer.
-  const recurrentBytes=2343168+(maxDraft-3)*141888;
+  // Sending ahead, llama.cpp also keeps this state for three earlier batches.
+  // A native worker's own window spans batches and needs nothing more.
+  const recurrentBytes=(2343168+(maxDraft-3)*141888)*(ahead?4:1);
   // A native worker keeps a snapshot of the update state after each row that
   // can be rolled back, and the convolution inputs of a batch.
   const segmentRecurrentBytes=native?786432*(maxDraft+2)+67584*(maxDraft+prefillRows+4):recurrentBytes;
@@ -110,9 +112,10 @@ function plannedRows(rows,context) {
   return rows===undefined?largestRows(context):batchRows(rows,context);
 }
 
-export function gpuDraftMode(value,supported=true) {
+export function gpuDraftMode(value,supported=true,ahead=supported) {
   if(value===undefined) return supported?'adaptive':'fixed';
-  if(value!=='fixed'&&value!=='adaptive') throw Error('Choose --draft adaptive or fixed');
+  if(!['fixed','adaptive','ahead'].includes(value)) throw Error('Choose --draft adaptive, fixed or ahead');
+  if(value==='ahead'&&!(supported&&ahead)) throw Error('Sending ahead requires an upgraded worker. Use --draft adaptive or upgrade both sites.');
   if(value==='adaptive'&&!supported) throw Error('Adaptive drafting requires an upgraded worker. Use --draft fixed or upgrade both sites.');
   return value;
 }
@@ -121,9 +124,9 @@ export function gpuPlan(tokens=full,linuxCount=1,profile='iq2',counts,outputCap=
   if(typeof returnHead!=='boolean'||(returnHead&&!nativeExperts(profile))) throw Error('Head return requires MXFP4');
   const model=gpuModel(profile);
   const context=stageContext(tokens,outputCap),prefillRows=plannedRows(rows,context);
-  const maxDraft=gpuDraftMode(draftMode)==='adaptive'?maxGpuDraft:mtp.width;
+  const maxDraft=gpuDraftMode(draftMode)==='fixed'?mtp.width:maxGpuDraft;
   const weights=layerWeights(model);
-  const gpus=gpuLayout(linuxCount,profile,counts).map((part,i)=>gpuBudget(i,part,context,model,weights,prefillRows,maxDraft,returnHead,native[i]===true));
+  const gpus=gpuLayout(linuxCount,profile,counts).map((part,i)=>gpuBudget(i,part,context,model,weights,prefillRows,maxDraft,returnHead,native[i]===true,draftMode==='ahead'));
   const prefillBatches=Math.ceil(tokens/prefillRows);
   // Optimistic and pessimistic bounds at the maximum verification width.
   // Adaptive runs can shorten drafts and request fewer rows.
@@ -314,7 +317,7 @@ export function gpuRows(value='auto',context,most=maxRows) {
 export function siteConfig(config,tokens=full,outputCap=stageCap,{rows,depth=legacyPipeline,draftMode='adaptive',returnHead=false}={}) {
   const context=stageContext(tokens,outputCap);
   const prefillRows=plannedRows(rows,context);
-  const adaptive=gpuDraftMode(draftMode)==='adaptive';
+  const deep=gpuDraftMode(draftMode)!=='fixed';
   pipelineDepth(depth);
   if(!config||!['windows','linux'].includes(config.site)) throw Error('Expected a windows or linux site');
   const {site,tls,windowsDevice,linuxDevices,network}=config;
@@ -341,7 +344,7 @@ export function siteConfig(config,tokens=full,outputCap=stageCap,{rows,depth=leg
     index,segments,blocks,device:devices[index],...(returnHead&&{returnHead:true}),
     ...(config.layerCounts!==undefined?{layerCounts:[...config.layerCounts]}:{}),
     ...(outputCap!==stageCap&&{outputCap}),
-    ...(adaptive&&{maxDraft:maxGpuDraft}),
+    ...(deep&&{maxDraft:maxGpuDraft}),...(draftMode==='ahead'&&{sendAhead:true}),
     // Keep legacy hello bytes when explicitly using eight rows or falling back.
     ...(prefillRows!==defaultRows&&{rows:prefillRows}),...(depth>legacyPipeline&&{depth}),
     strictGpu:true,chain:true,compact:true,segment:true,context,promptTokens:tokens

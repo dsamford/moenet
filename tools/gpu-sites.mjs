@@ -196,12 +196,12 @@ export function evidence(row,fixture,plan,owners,reference,policy) {
     assert.equal(tokens.length,plan.outputCap);
     assert.equal(stop,'cap');
   }
-  const adaptive=plan.draftMode==='adaptive';
+  const adaptive=plan.draftMode!=='fixed',ahead=steps[0]?.batch!==undefined;
   assert.equal(k,decoderChoice(plan.draftMode,policy));
   assert.equal(owners[0].maxDraft??mtp.width,plan.maxDraft,'GPU owners and plan disagree on rollback');
   assert.equal(logitHashes.length,tokens.length);
   const {groupPositions,groupRows,workers}=network;
-  assert.equal(groupPositions.length,plan.prefillBatches+steps.length);
+  assert.equal(groupPositions.length,plan.prefillBatches+steps.length+(ahead?row.sendAhead.discarded:0));
   assert.equal(groupRows.length,groupPositions.length);
   let i=0;
   for(let p=0;p<promptTokens;p+=plan.prefillRows,i++) {
@@ -210,8 +210,9 @@ export function evidence(row,fixture,plan,owners,reference,policy) {
   }
   let p=promptTokens;
   for(const step of steps) {
+    if(ahead) i=step.batch-1; // the ledger has checked the batches in between
     assert.equal(groupPositions[i],p);
-    assert.equal(groupRows[i++],step.draft+1);
+    assert.equal(groupRows[i++],ahead?step.rows:step.draft+1);
     assert.equal(step.replay,0);
     p+=step.committed;
   }
@@ -255,12 +256,13 @@ export function evidence(row,fixture,plan,owners,reference,policy) {
     ...(policy&&{rollbackWindow:plan.maxDraft}),
     ...(adaptive&&{draftPolicy:policy??'wan-v1'}),
     returnMode:owners[0].returnHead?'head':'full',
-    ...(policy&&{costByDepth:summarizeWanCosts(steps,[],owners[0].returnHead)}),
+    ...(ahead&&{sendAhead:{...row.sendAhead,discardedRows:network.discardedRows}}),
+    ...(policy&&!ahead&&{costByDepth:summarizeWanCosts(steps,[],owners[0].returnHead)}),
     decodeSweeps:steps.length,
     draftHistogram:Array.from({length:(typeof k==='number'?k:plan.maxDraft)+1},(_,d)=>steps.filter(s=>s.draft===d).length),
-    steps:steps.map(({proposals,accepted,committed,trimmed,ms,targetMs,draftMs,commitMs,gaps,elapsedUs,draftUs,source,lookupUs},i)=>({
-      position:groupPositions[i+plan.prefillBatches],proposals,accepted,committed,trimmed,
-      ...(adaptive&&{gaps,elapsedUs,draftUs}),...(policy==='history'&&{source,lookupUs}),
+    steps:steps.map(({proposals,accepted,committed,trimmed,ms,targetMs,draftMs,commitMs,gaps,elapsedUs,draftUs,source,lookupUs,batch,ahead:sent,discarded},i)=>({
+      position:groupPositions[ahead?batch-1:i+plan.prefillBatches],...(ahead&&{batch,ahead:sent,discarded}),proposals,accepted,committed,trimmed,
+      ...(adaptive&&!ahead&&{gaps,elapsedUs,draftUs}),...(policy==='history'&&{source,lookupUs}),
       ms,targetMs,draftMs,commitMs})),
     localParity:comparison&&comparable?comparison.equal&&comparison.firstPrefixDifference===null:null,comparison};
 }
@@ -347,7 +349,7 @@ export async function runSite(values,channel) {
     const connected=performance.now();
     const inputs={check:fixture.inputs.check};
     decoder=await openDecoder(join(config.dir,manifest.spine),2,hub,config.head,inputs,site.context,
-      {demand:true,longCheck:true,prefixCheck:tokens,strictDevice:config.windowsDevice,pipeline,returnHead,warmup,warmPrefix,rows,maxDraft:plan.maxDraft,headLimit:gpuModel(plan.profile).head.bytes});
+      {demand:true,longCheck:true,prefixCheck:tokens,strictDevice:config.windowsDevice,pipeline,returnHead,warmup,warmPrefix,rows,maxDraft:plan.maxDraft,sendAhead:draftMode==='ahead',headLimit:gpuModel(plan.profile).head.bytes});
     const ready=performance.now();
     if(decoder.warmupBatches!==undefined&&decoder.warmupBatches!==hub.startupCalls)
       throw Error('Incomplete native GPU warm-up');

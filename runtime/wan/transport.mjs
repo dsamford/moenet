@@ -2,7 +2,7 @@ import childProcess from 'node:child_process';
 import {createInterface} from 'node:readline';
 import {homedir,tmpdir} from 'node:os';
 import {join} from 'node:path';
-import {batchRows,contextSize,defaultRows,gpuDraftWindow,gpuWarmReserve} from './context.mjs';
+import {batchRows,contextSize,defaultRows,gpuDraftWindow,gpuWarmReserve,maxGpuDraft} from './context.mjs';
 import {segmentReady} from './native-profile.mjs';
 import {randomBytes, timingSafeEqual} from 'node:crypto';
 import {createServer} from 'node:net';
@@ -130,6 +130,10 @@ function openWorker(owner,model,threads,options) {
     env.MOENET_TAIL_GGUF=options.tailPath;
   }
   if(strictGpu&&maxDraft!==3) env.MOENET_GPU_DRAFTS=String(maxDraft);
+  if(owner.sendAhead) {
+    if(!strictGpu||maxDraft!==maxGpuDraft) throw Error('Sending ahead needs a strict GPU worker with the deep rollback window');
+    env.MOENET_SEND_AHEAD='1';
+  }
   // Emit native per-worker segment times on both hosts, including Linux.
   // Keep these diagnostics local and independent of Windows memory policy.
   if(strictGpu&&gpuTimingEnabled()) env.MOENET_GPU_TIMING='1';
@@ -191,7 +195,7 @@ function openWorker(owner,model,threads,options) {
         if(segment) {
           if(b.toString('latin1',0,4)!==(strictGpu?'RDG3':'RDY2')) throw Error('Rebuild the native segment worker');
           const extra=await limited(read(16),10000);
-          metadata=segmentReady(Buffer.concat([b,extra]),{blocks,context,device,strictGpu,rows,maxDraft,returnHead,native});
+          metadata=segmentReady(Buffer.concat([b,extra]),{blocks,context,device,strictGpu,rows,maxDraft,returnHead,sendAhead:owner.sendAhead,native});
           // Standard error can lag briefly behind the ready frame.
           if(native) confirmNative(await limited(opened.promise,10000),device,native);
           return;
