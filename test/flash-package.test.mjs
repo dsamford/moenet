@@ -28,7 +28,7 @@ async function fixture(t) {
   const save=()=>write('bundle.json',JSON.stringify(bundle));
   const verify=()=>verifyBundle(root,source);
   const files=[windows?'moenet.cmd':'moenet','tools/gpu-cli.mjs','LICENSE','THIRD_PARTY_NOTICES.md','package.json','docs/mistral-5-flash.md','docs/flash-packages.md',
-    'examples/flash-mi50.json','docs/mi50.md','tools/flash-qualify.mjs',
+    'examples/flash-mi50.json','docs/mi50.md','docs/gpu-telemetry.md','tools/flash-qualify.mjs',
     'notices/LICENSE-node','notices/LICENSE-shaderc','notices/LICENSE-llama.cpp','notices/LICENSE-jsonhpp',
     'examples/flash-lab.json','tools/flash-plan.mjs','tools/flash-trial.mjs','tools/flash-split.mjs',
     'tools/watch-flash.mjs','tools/verify-flash.mjs','runtime/wan/plan.mjs','runtime/helper.mjs'];
@@ -153,6 +153,9 @@ test('the listed files and their imports are enough to start the Flash command',
   t.after(()=>rm(root,{recursive:true,force:true}));
   const script=await readFile(new URL('tools/package-flash.py',repo),'utf8');
   const todo=[...script.match(/^SOURCES = \{([^}]*)\}/m)[1].matchAll(/"([^"]+)"/g)].map(m=>m[1]),done=new Set();
+  const {bundle}=await fixture(t);
+  const docs=names=>names.filter(name=>name.startsWith('docs/')).sort();
+  assert.deepEqual(docs(todo),docs(Object.keys(bundle.sha256)),'packager and verified docs must agree');
   for(const name of todo) {
     if(done.has(name)) continue;
     done.add(name);
