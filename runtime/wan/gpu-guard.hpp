@@ -57,7 +57,7 @@ inline void row_graph_added(ggml_backend_sched_t sched, unsigned rows, int outpu
     announced_schedulers().insert(sched);
     const char *log = std::getenv("MOENET_GPU_SHADERS");
     if (log && std::strcmp(log, "1") == 0)
-        std::fprintf(stderr, "MOENET_ROW_GRAPH rows %u outputs %d, %zu in this context\n", rows, outputs, count);
+        std::fprintf(stderr, "MOENET_GPU_GRAPH rows %u outputs %d, %zu in this context\n", rows, outputs, count);
 }
 
 // Decode and KV-shift allocate their graphs before graph_compute. Inspect
