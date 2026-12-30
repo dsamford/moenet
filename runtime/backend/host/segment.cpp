@@ -81,8 +81,10 @@ int list_devices() {
                 const bool known=lib.device_location && !lib.device_location(i,at,sizeof(at));
                 std::string paths;
                 for(const char c: std::string(d.paths)) paths+=c==','?std::string("\",\""):std::string(1,c);
+                std::string absent;
+                for(const auto &m: mnb::missing(lib,i,d.paths)) absent+=(absent.empty()?"":",")+std::string("{\"path\":")+quoted(m.path)+",\"reason\":"+quoted(m.why)+"}";
                 devices+=(i?",":"")+std::string("{\"index\":")+std::to_string(i)+",\"name\":"+quoted(d.name)+",\"arch\":"+quoted(d.arch)+
-                    ",\"driver\":"+quoted(d.driver)+",\"paths\":[\""+paths+"\"],\"deviceId\":"+(known?quoted(at):"null")+
+                    ",\"driver\":"+quoted(d.driver)+",\"paths\":[\""+paths+"\"]"+(absent.empty()?"":",\"missingPaths\":["+absent+"]")+",\"deviceId\":"+(known?quoted(at):"null")+
                     ",\"freeBytes\":"+std::to_string(d.memory_free)+",\"totalBytes\":"+std::to_string(d.memory_total)+"}";
             }
         } catch(const std::exception &e) {error=e.what(); devices.clear();}

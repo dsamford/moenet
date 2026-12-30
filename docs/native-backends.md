@@ -321,8 +321,8 @@ States: **tested** on that card, **path tested** (the same path ran correctly on
 | SYCL Xe2 Battlemage bmg_g31 (Arc Pro B70) | XMX | `dp4a` expected, not looked at | oneAPI | matrix, baseline | tested, also in a session as the only worker card, see [`native-sycl.md`](native-sycl.md) |
 | SYCL Xe2 Lunar Lake (lnl_m) | XMX | `dp4a` expected, not looked at | oneAPI | matrix, baseline | compiled only. The same two paths ran on bmg_g21 and bmg_g31 |
 | SYCL Xe-LP (tgl, dg1, rkl, adl) | none | yes (`dp4a`) | - | baseline | compiled only. The same path ran on bmg_g21 |
-| Metal, Apple family 10 (M5) | Metal 4 tensor operations | none | macOS | matrix, simd, baseline | **never run on a Mac**, emulated on Linux only |
-| Metal, Apple family 7-9 (M1-M4) | none; simdgroup matrices in binary32 | none | macOS | simd, matrix, baseline | **never run on a Mac**, emulated on Linux only |
+| Metal, Apple family 10 (M5) | Metal 4 tensor operations | none | macOS | matrix, simd, baseline | simd and baseline **tested** on an M5 Max with synthetic blocks. matrix not yet in this version, see [below](#metal-backend) |
+| Metal, Apple family 7-9 (M1-M4) | none; simdgroup matrices in binary32 | none | macOS | simd, matrix, baseline | never run on such a Mac |
 
 HIP self-test on an R9700, 2026-12-29, **passed on all three paths**: 438 checks with the small generated model, 342 with public
 blocks 20-22, 951 with calibrated blocks 12-19 and 192 with the calibrated last blocks 38-39. With the generated model at
@@ -503,9 +503,13 @@ The Windows RTX 5090 passed the generated small and full cases on all three int8
 
 ## Metal backend
 
-**Never run on a Mac yet.** `runtime/backend/metal` needs macOS 14, an M1 or newer and the Command Line Tools. The shaders are
+`runtime/backend/metal` needs macOS 14, an M1 or newer and the Command Line Tools. The shaders are
 part of the library as text, and macOS compiles them when the device is opened. To test a Mac, run
 `sh runtime/backend/metal/check-mac.sh` and send us the archive that it names.
+
+**State on 2026-12-30**, on an M5 Max with macOS 27.0.1: `simd` and `baseline` pass the full self-test. `matrix` was missing there,
+because its shaders used `char` where Apple's header accepts only `int8_t`. It is corrected here, but this version has not run on a
+Mac yet. The tester's own correction of the same two places passed 0 of 143 full-size checks.
 
 | Path | Products | Needs |
 |---|---|---|
@@ -521,6 +525,10 @@ Experts use dot products in binary32 on both faster paths. All three paths share
   0.68e12 with simdgroup matrices.
 - **Proof when opening.** The faster paths are compared with `baseline` on made-up codes, first with scales of 1, where every
   result must be equal, then with other scales. A path that fails is not offered.
+  The self-test and `moenet-segment-native --devices` (`missingPaths`) then say why.
+- **Tensor operations.** How the elements of a result are dealt to the 32 threads is up to macOS. A thread can have more slots than
+  elements: 32 slots with 16 valid ones for 8 rows on an M5. The shaders have room for 64 and skip the invalid ones. If
+  operations of 4 or 8 rows don't work, the path uses 16 rows for everything, and the self-test says so.
 - **Order.** `matrix` comes first only on GPUs of family 10 or later. We don't know yet which path is fastest on which chip.
 - **Safe math.** Metal compiles with fast math by default, whose division is not correctly rounded, so the codes would be wrong.
 - **Subnormal numbers.** Apple GPUs before family 11 may read them as zero. That affects only MXFP4 scales of 2^-127 and 2^-128.
@@ -530,8 +538,8 @@ Experts use dot products in binary32 on both faster paths. All three paths share
 
 **Emulation.** `metal/emulate/build.sh` compiles the same shader files as C++ on Linux, with threads of a group as fibers, and puts
 them behind the same host code. The normal self-test then runs on it. This checks arithmetic, logic, address spaces and barriers
-that some threads miss. It can't check Metal's compiler, its math functions, memory ordering or speed, nor `engine_metal.mm`,
-which was only checked for syntax and types against declarations written from Apple's documentation.
+that some threads miss. It can't check Metal's compiler, its math functions, memory ordering or speed, nor `engine_metal.mm`.
+`tensor-test`, built with it, runs the tensor products alone with several ways to deal the elements.
 
 Results of 2026-12-30: the small model passes on all three paths, 0 of 146 checks failed on each. 29 of 29 errors planted in
 the kernels and the host code were found, four of them by the proof when opening.

@@ -1049,7 +1049,12 @@ static void prove(mnb_device &dev, way by) {
 }
 
 // The paths that work on this device, best first. Each faster path is proved once per process.
-struct choice { std::vector<way> paths; std::string refused; uint32_t fewest = 4; };
+struct choice {
+    std::vector<way> paths;
+    std::map<std::string, std::string> refused;  // why a path is missing
+    uint32_t fewest = 4;
+    std::string note;  // why the matrix path does without its smallest tensor operations
+};
 static const choice &usable(int index) {
     static std::map<int, choice> known;
     const auto it = known.find(index);
@@ -1064,14 +1069,20 @@ static const choice &usable(int index) {
             if (w == way::tensor && !dev.gpu->tensors(dev.fewest, why)) throw failure{why};
             prove(dev, w);
             return true;
-        } catch (const failure &e) { c.refused += std::string(path_name(w)) + ": " + e.text + "\n"; }
-        catch (const std::exception &e) { c.refused += std::string(path_name(w)) + ": " + e.what() + "\n"; }
+        } catch (const failure &e) { c.refused[path_name(w)] = e.text; }
+        catch (const std::exception &e) { c.refused[path_name(w)] = e.what(); }
         return false;
     };
     bool tensor = false;
     for (const uint32_t rows : {4u, 8u, 16u}) {
         c.fewest = dev.fewest = rows;
         if ((tensor = works(way::tensor))) break;
+        if (c.note.empty()) c.note = c.refused[path_name(way::tensor)];
+    }
+    if (!tensor) c.note.clear();
+    else {
+        c.refused.erase(path_name(way::tensor));
+        if (!c.note.empty()) c.note = "no tensor operations below " + std::to_string(c.fewest) + " rows: " + c.note;
     }
     const bool simd = works(way::simd), first = query(index).matrix_unit;
     if (tensor && first) list.push_back(way::tensor);
@@ -1160,7 +1171,10 @@ int mnb_open(const mnb_open_options *options, mnb_device **device) {
         bool found = false;
         for (const way w : list.paths)
             if (!found && (path.empty() || path == path_name(w))) { dev->products = w; found = true; }
-        if (!found) fail("this device cannot run the path \"%.40s\"%s%.300s", path.c_str(), list.refused.empty() ? "" : ". ", list.refused.c_str());
+        if (!found) {
+            const auto why = list.refused.find(path);
+            fail("this device cannot run the path \"%.40s\"%s%.300s", path.c_str(), why == list.refused.end() ? "" : ": ", why == list.refused.end() ? "" : why->second.c_str());
+        }
         dev->path = path_name(dev->products);
         dev->max_alloc = query(o.index).max_allocation;
         dev->threads = o.threads > 0 ? std::min(o.threads, 64) : (int) std::min(8u, std::max(1u, std::thread::hardware_concurrency()));
@@ -1174,6 +1188,7 @@ int mnb_open(const mnb_open_options *options, mnb_device **device) {
         dev->fewest = list.fewest;
         if (dev->products == way::tensor && !dev->gpu->tensors(dev->fewest, why)) fail("%.300s", why.c_str());
         if (dev->products != way::baseline) prove(*dev, dev->products);
+        if (dev->products == way::tensor) dev->error = list.note;  // no failure: a remark for the self-test
         *device = dev.release();
     });
 }

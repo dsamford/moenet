@@ -95,6 +95,23 @@ inline mnb_device_info query(const Library &lib,int index) {
     return i;
 }
 
+// Faster paths that a backend knows but this device doesn't offer, with the reason. Without this, a path that broke, say
+// because the system could not compile its kernels, would just be absent.
+struct Missing {std::string path,why;};
+inline std::vector<Missing> missing(const Library &lib,int index,const std::string &offered) {
+    std::vector<Missing> list;
+    if(std::string(lib.backend_name())!="metal") return list; // the others choose by the chip
+    for(const char *path: {"matrix","simd"}) {
+        if((","+offered+",").find(std::string(",")+path+",")!=std::string::npos) continue;
+        mnb_open_options o{};
+        o.struct_size=sizeof(o); o.index=index; o.path=path;
+        mnb_device *dev=nullptr;
+        if(!lib.open(&o,&dev)) {lib.close(dev); continue;}
+        list.push_back({path,lib.last_error(nullptr)});
+    }
+    return list;
+}
+
 // One device and one segment, released in the right order.
 struct Session {
     const Library &lib;
