@@ -65,18 +65,19 @@ export function cudaDraftGraph(source,undo=false){
   }
   return source;
 }
-const ops=`void moenet_draft_project(int, cudaStream_t, const int *, const float *, void *, int);
+const ops=`int moenet_draft_width() noexcept;
+void moenet_draft_project(int, cudaStream_t, const int *, const float *, void *, int);
 
 static bool moenet_q8_pair_ok(const ggml_tensor * op) {
     const auto * ids=op->src[0], * h=op->src[1];
     return ids && h && ids->type==GGML_TYPE_I32 && h->type==GGML_TYPE_F32 &&
-        op->type==GGML_TYPE_F32 && op->ne[0]==3072 && ggml_nrows(op)>=1 && ggml_nrows(op)<=16 &&
+        op->type==GGML_TYPE_F32 && op->ne[0]==moenet_draft_width() && ggml_nrows(op)>=1 && ggml_nrows(op)<=16 &&
         ggml_nelements(ids)==ggml_nrows(op) && ggml_are_same_shape(h,op) &&
         ggml_is_contiguous(ids) && ggml_is_contiguous(h) && ggml_is_contiguous(op);
 }
 static bool moenet_q8_pick_ok(const ggml_tensor * op) {
     const auto * h=op->src[0];
-    return h && !op->src[1] && h->type==GGML_TYPE_F32 && ggml_nelements(h)==3072 &&
+    return h && !op->src[1] && h->type==GGML_TYPE_F32 && ggml_nelements(h)==moenet_draft_width() &&
         op->type==GGML_TYPE_I32 && ggml_nelements(op)==2 && ggml_is_contiguous(h) && ggml_is_contiguous(op);
 }
 static void moenet_q8_forward(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
@@ -95,20 +96,48 @@ const cmake=`
 # Compile the Q8 kernels separately to avoid GGML's -use_fast_math.
 if(WIN32 AND TARGET ggml-cuda)
     add_library(moenet-draft OBJECT "\${CMAKE_CURRENT_SOURCE_DIR}/../../../../../runtime/backend/cuda/draft/native.cu")
+    if(MOENET_FLASH)
+        target_compile_definitions(moenet-draft PRIVATE MOENET_FLASH=1)
+    endif()
     set_target_properties(moenet-draft PROPERTIES CUDA_STANDARD 17 CUDA_STANDARD_REQUIRED YES)
     target_compile_options(moenet-draft PRIVATE --prec-div=true --prec-sqrt=true --ftz=false -Xcompiler=/EHsc,/Zc:preprocessor)
     target_sources(ggml-cuda PRIVATE $<TARGET_OBJECTS:moenet-draft>)
 endif()
 `;
-export async function patchDraftCuda(root) {
+// b13735 has instantiations for 4, 16, 32 and 64 heads, but not Flash's 8.
+// The 4-head paths handle multiples of four without requiring 16-head MMA
+// tiles. Reuse both for Flash (vector for <8 tokens, tiled for >=8).
+export function flashIndexer(source) {
+  const four='    } else if (n_embd == 128 && n_head == 4 && n_batch >= LIGHTNING_INDEXER_TILE_TOKENS) {';
+  const end='    } else {\n        GGML_ABORT("fatal error");';
+  const start=source.indexOf(four),stop=source.indexOf(end,start);
+  if(start<0||stop<0) throw Error('Unexpected b13735 CUDA indexer dispatch');
+  const eight=source.slice(start,stop).replaceAll('n_head == 4','n_head == 8').replaceAll(', 128, 4, k,',', 128, 8, k,');
+  const only='neq1 != 16 && neq1 != 4',both='neq1 != 16 && neq1 != 8 && neq1 != 4';
+  const clean=source.replace(eight+four,four).replace(both,only);
+  if(createHash('sha256').update(clean).digest('hex')!=='27522c7a0c58f4f544e23f733f88d4fc77b9c72863c693319ce9617ee3a1c436')
+    throw Error('Unexpected b13735 CUDA indexer source');
+  return clean.replace(four,eight+four).replace(only,both);
+}
+export async function patchDraftCuda(root,flash=false) {
   const base=new URL('../ggml/src/ggml-cuda/',root);
+  if(flash) {
+    const file=new URL('lightning-indexer.cu',base);
+    const old=await readFile(file,'utf8'),next=flashIndexer(old);
+    if(old!==next) await writeFile(file,next);
+  }
   for(const [file,hash,before,after] of [
     ['internal-ops.cu','e93a6216ff59b4e19f8f11150dca94d825db804370c562b6ffde6aed26d518e6',table,native],
     ['CMakeLists.txt','2ded7ecb6f9aecc42621724c8a134a6ce0a1804a0bec2b9d738a319b64f734bb','',cmake]
   ]){
     const url=new URL(file,base);
     const old=await readFile(url,'utf8');
-    const raw=old.replace(after,before);
+    // Accept caches bearing the former Nano-only patch only if the clean
+    // upstream file still passes the pinned SHA-256 below.
+    const former=file==='internal-ops.cu'?
+      after.replace('int moenet_draft_width() noexcept;\n','').replaceAll('moenet_draft_width()','3072'):
+      after.replace(/    if\(MOENET_FLASH\)\n.*\n    endif\(\)\n/,'');
+    const raw=old.replace(old.includes(after)?after:former,before);
     if(createHash('sha256').update(raw).digest('hex')!==hash) throw Error('Unexpected b13735 CUDA source '+file);
     const next=before?raw.replace(before,after):raw+after;
     if(old!==next) await writeFile(url,next);

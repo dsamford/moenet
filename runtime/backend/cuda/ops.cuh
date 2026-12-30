@@ -457,13 +457,15 @@ struct route_args {
     vec out;
     int N, used, L, rows, width; // width: most jobs in a group
     float scale, eps;
+    bool logit_bias;
 };
-// The `used` largest p + bias of a row, ties to the lowest id. A block a row.
+// Top corrected scores, ties to the lowest id. The selected weights always
+// use sigmoid of the original raw logits. A block a row.
 __global__ void route_kernel(const route_args p) {
     extern __shared__ float s[];
     const int t = blockIdx.x, tid = threadIdx.x, warp = tid >> 5, warps = blockDim.x >> 5;
     const float *z = p.z + (int64_t)t * p.N;
-    for (int e = tid; e < p.N; e += blockDim.x) s[e] = fmaxf(sigmoid(z[e]) + p.bias[e], -FLT_MAX); // -INFINITY: taken
+    for (int e = tid; e < p.N; e += blockDim.x) s[e] = fmaxf((p.logit_bias ? z[e] : sigmoid(z[e])) + p.bias[e], -FLT_MAX); // -INFINITY: taken
     int *ids = p.ids + (int64_t)t * p.used;
     float *w = p.w + (int64_t)t * p.used, *best = s + p.N; // best[warp]: the largest score a warp still has
     int *where = (int *)(best + warps);

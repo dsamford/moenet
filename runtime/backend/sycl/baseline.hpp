@@ -238,11 +238,11 @@ inline void residual(queue &q, float *x, uint32_t streams, const streams_mix &m,
 
 // ids and weights of the `used` best experts per row, ids ascending; ties go to the lowest id. gate, score, pick: [rows][n].
 inline void route(queue &q, const float *logits, uint32_t ls, const float *bias, uint32_t rows, uint32_t n, uint32_t used, float scale, float *gate,
-                  float *score, uint32_t *pick, uint32_t *ids, float *weights) {
+                  float *score, uint32_t *pick, uint32_t *ids, float *weights, bool logit_bias) {
     q.parallel_for(range<2>(rows, n), [=](sycl::id<2> id) {
-        const float p = sigmoid(logits[id[0] * ls + id[1]]);
+        const float logit = logits[id[0] * ls + id[1]], p = sigmoid(logit);
         gate[id[0] * n + id[1]] = p;
-        score[id[0] * n + id[1]] = p + bias[id[1]];
+        score[id[0] * n + id[1]] = (logit_bias ? logit : p) + bias[id[1]];
     });
     q.parallel_for(range<2>(rows, n), [=](sycl::id<2> id) {
         const float *s = score + id[0] * n;
@@ -319,9 +319,11 @@ template <int R, int H> void index_score_rows(queue &q, const float *iq, uint32_
     });
 }
 
-// Head counts with kernels: 16 is the model's, 4 (and 2 for the index) the small self-test's, so that the self-test runs these.
+// Explicit template instantiations for Flash (32/8), Nano (16/4) and the small checker (4/2).
 inline bool attention_shape(uint32_t heads, uint32_t dim, uint32_t index_heads, uint32_t index_dim) {
-    return (heads == 16 || heads == 4) && dim % B == 0 && (index_heads == 4 || index_heads == 2) && index_dim % 2 == 0;
+    const bool supported = (heads == 32 && index_heads == 8) ||
+                           ((heads == 16 || heads == 4) && (index_heads == 4 || index_heads == 2));
+    return supported && dim % B == 0 && index_dim % 2 == 0;
 }
 
 template <int H> void index_scores_heads(queue &q, const float *iq, uint32_t qs, const float *iw, uint32_t ws, const uint16_t *keys, uint32_t pos,
@@ -334,7 +336,8 @@ template <int H> void index_scores_heads(queue &q, const float *iq, uint32_t qs,
 // score[r][c] for c <= pos + r
 inline void index_scores(queue &q, const float *iq, uint32_t qs, const float *iw, uint32_t ws, const uint16_t *keys, uint32_t pos, uint32_t rows, uint32_t heads, uint32_t dim,
                          float *score, uint32_t stride) {
-    if (heads == 4) index_scores_heads<4>(q, iq, qs, iw, ws, keys, pos, rows, dim, score, stride);
+    if (heads == 8) index_scores_heads<8>(q, iq, qs, iw, ws, keys, pos, rows, dim, score, stride);
+    else if (heads == 4) index_scores_heads<4>(q, iq, qs, iw, ws, keys, pos, rows, dim, score, stride);
     else index_scores_heads<2>(q, iq, qs, iw, ws, keys, pos, rows, dim, score, stride);
 }
 
@@ -441,7 +444,8 @@ template <int H> void attend_heads(queue &q, const float *query, uint32_t qs, co
 // Softmax attention over the picked positions with one shared key and value head.
 inline void attend(queue &q, const float *query, uint32_t qs, const uint16_t *keys, const uint16_t *values, const uint32_t *picked, uint32_t top,
                    uint32_t pos, uint32_t rows, uint32_t heads, uint32_t dim, float *prob, float *out, uint32_t local) {
-    if (heads == 16) attend_heads<16>(q, query, qs, keys, values, picked, top, pos, rows, dim, prob, out, local);
+    if (heads == 32) attend_heads<32>(q, query, qs, keys, values, picked, top, pos, rows, dim, prob, out, local);
+    else if (heads == 16) attend_heads<16>(q, query, qs, keys, values, picked, top, pos, rows, dim, prob, out, local);
     else attend_heads<4>(q, query, qs, keys, values, picked, top, pos, rows, dim, prob, out, local);
 }
 

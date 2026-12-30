@@ -210,11 +210,18 @@ void forward(ggml_tensor *dst, int ith, int, void *tag) {
 bool moenet_enabled(int layer) {
     // Nano's separate MTP block follows the 40 trunk blocks. It belongs to
     // the local drafter even while all routed trunk blocks are offloaded.
+#ifdef MOENET_FLASH
+    // Trunk stages and the sidecar retain their own expert graphs. The
+    // legacy Nano expert-only callback cannot consume Flash latent rows.
+    (void)layer;
+    return false;
+#else
     if (layer==40) return false;
     auto mask=std::getenv("MOENET_MASK");
     if (!mask) return false;
     if (std::strlen(mask)!=40 || layer<0 || layer>=40) fail("unsupported model");
     return mask[layer]=='1';
+#endif
 }
 
 bool moenet_verifying() {

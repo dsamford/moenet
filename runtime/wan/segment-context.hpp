@@ -7,13 +7,45 @@
 #include <string_view>
 
 namespace moenet_native {
-constexpr int stream_width = 3*3072;
-constexpr int hidden_width = 3072;
+// A different DLL and executable pair is built for each geometry.
+#ifdef MOENET_FLASH
+constexpr int hidden_width=5632, trunk_blocks=52;
+// b13735 split_equal keeps rollback + 1 tokens together and requires
+// n_ubatch > that tail. n_ubatch is clamped to n_batch. This is internal
+// target capacity only, independent of the wire tile and the MTP graph.
+constexpr uint32_t flash_target_capacity(uint32_t rows,uint32_t rollback) {
+    return rollback && rows<rollback+2 ? rollback+2 : rows;
+}
+static_assert(flash_target_capacity(8,7)==9 && flash_target_capacity(8,3)==8 &&
+              flash_target_capacity(16,7)==16 && flash_target_capacity(8,0)==8);
+// The separate MTP graph materializes FP32 scores for 32 heads. Bound
+// that one tensor at 256 MiB without changing target or transport tiles.
+constexpr uint32_t flash_mtp_rows(uint32_t context,uint32_t rows) {
+    while(rows>1 && uint64_t(context)*32*rows*sizeof(float)>(256ull<<20)) rows/=2;
+    return rows;
+}
+static_assert(flash_mtp_rows(1<<20,8)==2 && flash_mtp_rows(1<<19,16)==4 &&
+              flash_mtp_rows(1<<14,16)==16);
+// Prefix seeding follows a complete logical prefill tile. Physical context
+// capacity can be larger (rollback targets) or smaller (MTP microbatches).
+constexpr bool flash_seed_tile(uint32_t context,uint32_t tile,uint32_t rollback,uint32_t ubatch) {
+    if(tile!=8 && tile!=16) return false;
+    return rollback ? (rollback==3 || rollback==7) && ubatch==flash_target_capacity(tile,rollback)
+                    : ubatch==flash_mtp_rows(context,tile);
+}
+#else
+constexpr int hidden_width=3072, trunk_blocks=40;
+#endif
+constexpr int tail_first=trunk_blocks-2, stream_width=3*hidden_width;
 constexpr uint32_t normalized_reply = 2; // RDG3 flags, independent of tile and rollback
 constexpr uint32_t cross_batch = 4; // RDG3 flag: rollback may reach back over several batches
 constexpr int spine_without_tail = -2; // distinct from the complete file selector -1
 constexpr bool tail_tensor(std::string_view name) {
+#ifdef MOENET_FLASH
+    return name.substr(0,7)=="blk.50." || name.substr(0,7)=="blk.51." ||
+#else
     return name.substr(0,7)=="blk.38." || name.substr(0,7)=="blk.39." ||
+#endif
            name=="hc_head_read.weight" || name=="output_norm.weight";
 }
 inline bool return_head() {
@@ -71,9 +103,16 @@ constexpr bool warm_seed(int prefix,uint32_t last,uint32_t seq,int previous_end,
 
 // V4 stores seven routed blocks per file. Dense blocks belong to the
 // preceding route. 38 is an exclusive sentinel, never a worker block.
+#ifdef MOENET_FLASH
+constexpr int routed[] = {3,4,5,7,8,9,11,12,13,15,16,17,19,20,21,23,24,25,
+                          27,28,29,30,32,33,34,36,37,38,40,41,42,44,45,46,48,49,50};
+constexpr int route_count=36, per_shard=1;
+#else
 constexpr int routed[] = {3,4,5,7,8,9,10, 12,13,14,15,17,18,19,
                           20,22,23,24,25,27,28, 29,30,32,33,34,36,37, 38};
 constexpr int route_count=28, per_shard=7;
+#endif
+static_assert(routed[route_count]==tail_first);
 struct Slice {
     int begin,end; // half-open indices in routed[]
     constexpr int first() const {return routed[begin];}
@@ -87,7 +126,11 @@ struct Slice {
     }
     constexpr Slice front() const {return {begin,end<limit()?end:limit()};}
 };
+#ifdef MOENET_FLASH
+static_assert(Slice{0,36}.last()==49 && Slice{17,18}.first()==25);
+#else
 static_assert(Slice{0,7}.last()==11 && Slice{14,17}.last()==23 && Slice{17,21}.first()==24);
+#endif
 
 // One GGUF per routed layer instead of the four V4 files.
 inline bool layer_files() {

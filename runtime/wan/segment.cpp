@@ -82,15 +82,18 @@ struct Span {
         select();
         model.reset(paths.size()==1?llama_model_load_from_file(paths[0],mp):
                     llama_model_load_from_splits(paths.data(),paths.size(),mp));
-        require(model && llama_model_n_layer(model.get())==40 && llama_model_n_embd(model.get())==3072,
+        require(model && llama_model_n_layer(model.get())==moenet_native::trunk_blocks && llama_model_n_embd(model.get())==moenet_native::hidden_width,
                 "expected Nano segment");
         ctx.reset(llama_init_from_model(model.get(),cp));
         require(ctx!=nullptr,"cannot initialize segment context");
+#ifdef MOENET_FLASH
+        require(llama_n_ubatch(ctx.get())>=cp.n_ubatch,"insufficient Flash worker rollback capacity");
+#endif
         require(llama_n_ctx(ctx.get())==cp.n_ctx,"unexpected worker context capacity");
         require(llama_get_memory(ctx.get()) && llama_n_rs_seq(ctx.get())==cp.n_rs_seq,
                 "missing segment memory or rollback support");
         if(strict) std::fprintf(stderr,"MOENET_GPU_%s %d %d WEIGHT_BYTES %llu CACHE_BYTES %llu\n",
-            part?"SLICE":"TAIL",part?part->first():38,part?part->last():39,
+            part?"SLICE":"TAIL",part?part->first():moenet_native::tail_first,part?part->last():moenet_native::trunk_blocks-1,
             static_cast<unsigned long long>(llama_model_size(model.get())),
             static_cast<unsigned long long>(moenet_cache_bytes(ctx.get())));
     }
@@ -149,7 +152,12 @@ void serve(const std::vector<Span> &spans,moenet_native::Slice assignment,bool c
     const bool ahead=strict && moenet_native::send_ahead();
     std::vector<moenet_native::StateRing> rings(ahead?spans.size():0);
     if(ahead) for(const auto &span:spans) moenet_native::StateRing::reserve(span.ctx.get());
-    const uint32_t ready[]={strict?0x33474452u:0x32594452u,uint32_t(routed_count),uint32_t(capacity),
+#ifdef MOENET_FLASH
+    constexpr uint32_t ready_magic=0x34474452u;
+#else
+    const uint32_t ready_magic=strict?0x33474452u:0x32594452u;
+#endif
+    const uint32_t ready[]={ready_magic,uint32_t(routed_count),uint32_t(capacity),
                             uint32_t(cpu)|hidden|(ahead?moenet_native::cross_batch:0)|larger|history,uint32_t(bytes),uint32_t(bytes>>32)}; // RDG3 or RDY2
     send_all(ready,sizeof(ready));
     require(!std::fflush(stdout),"ready failed");
@@ -223,6 +231,9 @@ int main(int argc,char **argv) {
         const bool cpu=device=="CPU";
         const char *strict=std::getenv("MOENET_STRICT_GPU");
         require(!strict || (!cpu && device==strict),"strict worker device mismatch");
+#ifdef MOENET_FLASH
+        require(strict && layered && !moenet_native::send_ahead(),"expected a strict Flash layer worker");
+#endif
         const bool normalized=moenet_native::return_head();
         const char *tail=std::getenv("MOENET_TAIL_GGUF");
         require(normalized ? strict && assignment.end==moenet_native::route_count && tail && *tail : !tail,
@@ -276,6 +287,11 @@ int main(int argc,char **argv) {
         cp.n_batch=cp.n_ubatch=strict?moenet_native::gpu_rows():batch_limit;
         cp.n_threads=cp.n_threads_batch=threads;
         cp.n_rs_seq=strict?moenet_native::gpu_drafts():3;
+#ifdef MOENET_FLASH
+        // Keep the negotiated tile in serve(), even when llama.cpp needs
+        // one more row of scratch space to retain the rollback tail.
+        cp.n_batch=cp.n_ubatch=moenet_native::flash_target_capacity(cp.n_batch,cp.n_rs_seq);
+#endif
         require(cp.n_rs_seq<cp.n_ubatch,"rollback window exceeds worker tile");
         cp.offload_kqv=cp.op_offload=!cpu;
         cp.flash_attn_type=LLAMA_FLASH_ATTN_TYPE_DISABLED;

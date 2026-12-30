@@ -208,7 +208,7 @@ struct Mtp {
         require(model && llama_model_n_layer_nextn(model.get())==1,"expected a single Nano MTP block");
         const auto *trunk=llama_get_model(target);
         const int dim=llama_model_n_embd_nextn(trunk);
-        require(dim==3072 && llama_model_n_embd_nextn(model.get())==dim,"MTP hidden width mismatch");
+        require(dim==moenet_native::hidden_width && llama_model_n_embd_nextn(model.get())==dim,"MTP hidden width mismatch");
         const auto *a=llama_model_get_vocab(trunk), *b=llama_model_get_vocab(model.get());
         n_vocab=llama_vocab_n_tokens(a);
         require(n_vocab==llama_vocab_n_tokens(b),"MTP vocabulary size mismatch");
@@ -218,10 +218,18 @@ struct Mtp {
         }
         carry.resize(dim);
         cp.ctx_type=LLAMA_CONTEXT_TYPE_MTP;
+#ifdef MOENET_FLASH
+        // A causal commit still receives the whole confirmed token batch.
+        // llama.cpp splits its embedding states into ordered microbatches.
+        cp.n_ubatch=moenet_native::flash_mtp_rows(cp.n_ctx,cp.n_ubatch);
+#endif
         cp.n_rs_seq=0;
         cp.ctx_other=target;
         ctx.reset(llama_init_from_model(model.get(),cp));
         require(ctx!=nullptr,"MTP context failed");
+#ifdef MOENET_FLASH
+        require(llama_n_ubatch(ctx.get())==cp.n_ubatch,"unexpected Flash MTP microbatch size");
+#endif
         batch.reset(llama_batch_ext_init(ctx.get()));
         require(batch!=nullptr,"MTP batch failed");
         llama_set_embeddings_nextn(ctx.get(),true,true);

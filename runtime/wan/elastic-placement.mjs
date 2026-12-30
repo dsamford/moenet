@@ -11,6 +11,25 @@ import {chooseAfterUnload} from '../../tools/gpu-benchmark.mjs';
 const margin=512*2**20; // same physical free-memory cushion as chooseAfterUnload
 const keepRatio=1.03;
 
+// Model-independent admission. A requested machine must actually own layers.
+// Device ordinals are local to a machine, never usable as machine identities.
+export function selectMachines(machines,include=[],exclude=[]) {
+  const byId=new Map(machines.map(m=>[m.id,m]));
+  if(byId.size!==machines.length||!machines.length) throw Error('Expected one or more different machines');
+  for(const list of [include,exclude]) {
+    if(!Array.isArray(list)||list.some(id=>typeof id!=='string'||!id.trim()))
+      throw Error('Expected a list of machine IDs');
+    for(const id of list) if(!byId.has(id)) throw Error('Machine '+id+' is not ready');
+  }
+  if(include.some(id=>exclude.includes(id))) throw Error('A machine cannot be both included and excluded');
+  const pool=machines.filter(m=>!exclude.includes(m.id));
+  const required=new Set(include);
+  const admits=ids=>[...required].every(id=>ids.includes(id))&&ids.every(id=>byId.has(id)&&!exclude.includes(id));
+  return {byId,pool,required,admits};
+}
+
+export const cardBudget=card=>Math.min(card.freeBytes,card.vramLimitBytes??card.freeBytes);
+
 // Use the same estimate for an unmeasured card in every subset. Otherwise
 // excluding a slow Linux card could make Windows look faster. The median
 // limits the effect of an outlier. Estimates never become reported timings.
@@ -29,11 +48,11 @@ const score=(peak,work)=>Math.log(peak)+Math.log(work);
 // Every active stage needs one layer. The rest can do no better than
 // the fastest rate. At least one stage gets ceil(layers / stages) layers.
 // A suboptimal bound only costs extra planning, never a missed optimum.
-function lowerBound(rates) {
+function lowerBound(rates,layerCount) {
   const min=Math.min(...rates);
-  const work=rates.reduce((n,r)=>n+r,0)+(routed.length-rates.length)*min;
-  const peak=Math.max(...rates,Math.ceil(routed.length/rates.length)*min,
-    routed.length/rates.reduce((n,r)=>n+1/r,0));
+  const work=rates.reduce((n,r)=>n+r,0)+(layerCount-rates.length)*min;
+  const peak=Math.max(...rates,Math.ceil(layerCount/rates.length)*min,
+    layerCount/rates.reduce((n,r)=>n+1/r,0));
   return score(peak,work);
 }
 
@@ -77,15 +96,22 @@ function priorSplit(plan,{previous,tokens,profile,outputCap,rows,draftMode,retur
 // Prefer the existing cuts, then the existing roster, only within a
 // single tolerance of the best current option. Never stack tolerances.
 export function chooseElastic(options) {
-  const {devices,previous,layers,profile}=options;
+  const {layers,profile}=options;
   // Registration verifies both full caches before granting the layer-file
   // capability. Never widen a partial range or fall back to segment files.
   if(!nativeExperts(profile)||layers?.localCards!==1||
      (layers.remoteFrom!==undefined&&layers.remoteFrom!==0)||
      (layers.localTo!==undefined&&layers.localTo!==routed.length))
     throw Error('Elastic placement requires one local GPU and all 28 MXFP4 layer files on both sites');
-  if(!Array.isArray(devices)||devices.length<2||devices.length>maxCards+1)
-    throw Error('Expected one local GPU followed by one to '+maxCards+' remote GPUs');
+  return rankGpuSubsets(options,routed.length,chooseAfterUnload,priorSplit);
+}
+
+// Reuse the subset search, lower bound and stability policy for offline
+// model adapters. Only chooseElastic admits the registered Nano protocol.
+export function rankGpuSubsets(options,layerCount,place,reprice,limit=maxCards,{eligible,estimateCost}={}) {
+  const {devices,previous}=options;
+  if(!Array.isArray(devices)||devices.length<2||devices.length>limit+1)
+    throw Error('Expected one local GPU followed by one to '+limit+' remote GPUs');
   for(const card of devices) {
     if(!Number.isSafeInteger(card?.freeBytes)||card.freeBytes<0)
       throw Error('Invalid freeBytes on '+card?.id);
@@ -101,14 +127,15 @@ export function chooseElastic(options) {
     const indices=[0];
     for(let i=1;i<devices.length;i++) if(mask&(1<<(i-1))) indices.push(i);
     const cards=indices.map(i=>inventory[i]);
+    if(eligible&&!eligible(cards)) continue;
     const same=prior?.length===cards.length-1&&prior.every((id,j)=>id===cards[j+1].id);
     const rates=cards.map(d=>fallback===undefined?1:d.layerMs);
     if(mask!==all&&cards.some(c=>c.freeBytes===0)) continue;
     // A card is labelled memory-constrained only after all its possible
     // rosters have failed admission. Do not prune away that evidence.
-    if(!same&&best?.safe&&(possible&mask)===mask&&lowerBound(rates)>best.score+1e-10) continue;
+    if(!same&&best?.safe&&(possible&mask)===mask&&lowerBound(rates,layerCount)>best.score+1e-10) continue;
     let plan;
-    try {plan=chooseAfterUnload({...options,devices:cards});}
+    try {plan=place({...options,devices:cards});}
     catch(error) {
       if(!error.message.startsWith('Insufficient GPU memory')) throw error;
       capacityError??=error;
@@ -120,19 +147,25 @@ export function chooseElastic(options) {
       const work=costs.reduce((n,v)=>n+v,0);
       const safe=plan.devices.every(d=>d.freeBytes-d.estimatedVramBytes>=margin);
       const spare=Math.min(...plan.devices.map(d=>d.spareBytes));
-      return {indices,mask,plan,safe,spare,work,score:score(Math.max(...costs),work)};
+      // Pipeline time cannot be less than the slowest stage, and a serial
+      // decode round includes all GPU work. The CPU-only lower bound still
+      // applies when adding transport and remote queues.
+      const estimate=estimateCost?.(cards,costs);
+      return {indices,mask,plan,safe,spare,work,estimate,
+        score:score(estimate?.batchMs??Math.max(...costs),estimate?.roundMs??work)};
     };
     const candidate=evaluate(plan);
     if(same) {
       incumbent=candidate;
-      const prior=priorSplit(plan,options);
+      const prior=reprice(plan,options);
       if(prior) existing=evaluate(prior);
     }
     if(prefer(candidate,best)) best=candidate;
   }
   if(!best) throw capacityError;
   const keep=[existing,incumbent].find(c=>c&&c.safe===best.safe&&c.score<=best.score+Math.log(keepRatio));
-  const {indices,mask,plan}=keep??best;
+  const {indices,mask,plan,estimate:timing}=keep??best;
+  if(timing) plan.networkEstimate=timing;
   if(fallback!==undefined&&indices.some(i=>devices[i].layerMs===undefined)) {
     plan.policy='estimated-layer-ms';
     if(plan.windowsRange) plan.bottleneckMs=null;
