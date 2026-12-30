@@ -148,12 +148,20 @@ void serve(const mnb::Session &s,const mnb_segment_desc &d,int first,int layer_c
     require(!std::fflush(stdout),"ready failed");
 
     const bool timing=!env("MOENET_GPU_TIMING").empty();
+    // For measurements only: when each step of a batch ended, in ns of the monotonic
+    // clock, which the parent reads as well.
+    const bool trace=env("MOENET_HOP_TRACE")=="1";
+    long long at[6]={};
+    const auto stamp=[&](int i) {
+        if(trace) at[i]=std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch()).count();
+    };
     uint32_t last=0;
     int end=0,previous=0;
     for(;;) {
         uint32_t h[4];
         const size_t n=std::fread(h,1,sizeof(h),stdin);
         if(!n && std::feof(stdin) && !std::ferror(stdin)) return;
+        stamp(0);
         int pos=0,rows=0;
         require(n==sizeof(h) && h[1]>last && h[2]==uint32_t(first) && decode_window(h[0],h[3],capacity,pos,rows),
                 "invalid segment header, sequence, position or batch size");
@@ -164,12 +172,15 @@ void serve(const mnb::Session &s,const mnb_segment_desc &d,int first,int layer_c
                 "segment position skips or exceeds retained history");
         const size_t count=size_t(rows)*width;
         require(std::fread(in.data(),sizeof(float),count,stdin)==count,"truncated segment payload");
+        stamp(1);
         const auto start=std::chrono::steady_clock::now();
         require(finite(in,count),"nonfinite segment input");
+        stamp(2);
         if(pos==0) s.ok(s.lib.segment_reset(s.seg));
         else if(seed) s.ok(s.lib.segment_seek(s.seg,uint32_t(pos)));
         else if(back) s.ok(s.lib.segment_rollback(s.seg,uint32_t(pos)));
         s.decode(uint32_t(pos),uint32_t(rows),in.data(),out.data());
+        stamp(3);
         require(finite(out,count),"invalid segment output");
         size_t produced=count;
         if(tail) {
@@ -179,9 +190,12 @@ void serve(const mnb::Session &s,const mnb_segment_desc &d,int first,int layer_c
         }
         if(timing) std::fprintf(stderr,"MOENET_GPU_SEGMENT %u %d %d %.3f\n",h[1],pos,rows,
             std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-start).count());
+        stamp(4);
         send_all(h,sizeof(h));
         send_all(out.data(),produced*sizeof(float));
         require(!std::fflush(stdout),"reply failed");
+        stamp(5);
+        if(trace) std::fprintf(stderr,"MOENET_GPU_HOP %u %d %lld %lld %lld %lld %lld %lld\n",h[1],rows,at[0],at[1],at[2],at[3],at[4],at[5]);
         end=pos+rows;
         previous=rows;
         last=h[1];

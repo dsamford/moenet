@@ -9,6 +9,7 @@ import {limit,send} from './peer.mjs';
 import {blame} from './run-report.mjs';
 import {flashCodec} from './flash-codec.mjs';
 import {flashAlpn} from './flash-enrolled.mjs';
+import {clock,hopTrace,hopTracing} from './flash-hops.mjs';
 import {flashGeometry,flashId,flashRevision,flashMaxRemote} from './flash-model.mjs';
 import {expertRanges} from './flash-experts.mjs';
 
@@ -122,7 +123,7 @@ export async function serveFlashHop(session,index,links,stages,{pipe,timeout=600
   const {up,down,readUp,readDown,leave,control,recorder}=links,source=up??pipe;
   const queues=lanes(),cursor=flashCursor(session),tx=queues.lane(),rx=queues.lane(),reply=queues.lane();
   const input=readUp??flashPipeReader(pipe),pending=new Set();
-  const last=!down;
+  const last=!down,hops=links.hops??(hopTracing()?hopTrace():undefined);
   linkFormat(session.format);
   let frames=0,sent=0,received=0;
   // For the run report. Every interval is measured on this site's own clock and
@@ -174,6 +175,7 @@ export async function serveFlashHop(session,index,links,stages,{pipe,timeout=600
       const {head,format}=openHeader(raw);
       if(format!==(up?session.format:'float32')) throw Error('Wrong Flash request format');
       const info=cursor(head);
+      if(hops) info.trace={hops,stages:[]};
       const bytes=flashCodec.wireSize(info.rows,false,format);
       const body=await bound(input(bytes-16));
       const arrived=now(),inFlight=pending.size+1,trace={ready:arrived,workers:[]};
@@ -187,7 +189,11 @@ export async function serveFlashHop(session,index,links,stages,{pipe,timeout=600
       let dispatched,flushed;
       const written=tx(async()=>{
         const result=await output;
-        if(!down) return packed('packMs',()=>flashCodec.packFrame(result,info.rows,true,session.format));
+        if(!down) {
+          const start=hops&&clock(),out=packed('packMs',()=>flashCodec.packFrame(result,info.rows,true,session.format));
+          if(hops) info.trace.send=[start,clock()];
+          return out;
+        }
         dispatched=trace.ready;
         const request=packed('packMs',()=>flashCodec.packFrame(result,info.rows,false,session.format));
         await wait(send(down,request));
@@ -227,6 +233,10 @@ export async function serveFlashHop(session,index,links,stages,{pipe,timeout=600
             heldMs:sending-arrived,replyQueueMs:sending-trace.ready});
         }
         await wait(send(source,result));
+        if(hops) {
+          if(info.trace.send) info.trace.send.push(clock());
+          hops.batch({rows:info.rows,stages:info.trace.stages,send:info.trace.send});
+        }
         sent+=result.length;
         if(up) traffic.sentBytes+=result.length;
       });
@@ -240,6 +250,7 @@ export async function serveFlashHop(session,index,links,stages,{pipe,timeout=600
       if(!(await wait(readDown(16))).equals(stop(frames))) throw Error('Incomplete Flash drain');
     }
     if(up) await wait(send(up,stop(frames)));
+    if(hops&&hops!==links.hops) console.error('MOENET_FLASH_HOPS',JSON.stringify(hops.summary()));
     return {frames,sent,received};
   } catch(e) {abort(e); throw queues.error;} finally {if(control) control.abort=undefined;}
 }

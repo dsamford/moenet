@@ -16,6 +16,7 @@ import {flashSession,flashLinkSession,flashHandshake,serveFlashHop,flashPipeRead
 import {flashWaitMs} from './flash-enrolled.mjs';
 import {planFlashDistributed} from './flash-placement.mjs';
 import {checkFiles,hashThreads} from './flash-hash.mjs';
+import {clock,hopTracing} from './flash-hops.mjs';
 import {reader,validateReply} from './transport.mjs';
 import {gpuTimingEnabled,nativeEnvironment} from './gpu-env.mjs';
 import {deviceMemory,parseVramLimit,pciAddress} from './gpu-memory.mjs';
@@ -149,6 +150,7 @@ export function flashStageSpec(plan,session,d,workers,manifest,dir,threads=2) {
     ...flashMoveEnv(plan,d.id,workers)};
   // One line per batch, for the run report.
   if(gpuTimingEnabled()) env.MOENET_GPU_TIMING='1';
+  if(hopTracing()) env.MOENET_HOP_TRACE='1';
   if(session.rollback===7) env.MOENET_GPU_DRAFTS='7';
   if(d.tail) Object.assign(env,{MOENET_TAIL_GGUF:join(dir,manifest.tail.file),MOENET_RETURN_HEAD:'1'});
   return {w,env,blocks,args:[paths[0],w.id,String(threads),blocks.join(','),...paths.slice(1)]};
@@ -221,7 +223,7 @@ export async function openStage(bin,spec,session,d,move,signal,onExit) {
   let diag='',memory;
   // Every session counts its frames from 1, but the native worker wants numbers that
   // rise as long as it runs. It resets its state at position 0, where each one starts.
-  let base=0,last=0,observe;
+  let base=0,last=0,observe,hops;
   createInterface({input:child.stderr,crlfDelay:Infinity}).on('line',line=>{
     const timed=/^MOENET_GPU_SEGMENT (\d+)( .*)$/.exec(line);
     if(timed) {
@@ -229,6 +231,7 @@ export async function openStage(bin,spec,session,d,move,signal,onExit) {
       if(Number(timed[1])>base) observe?.('MOENET_GPU_SEGMENT '+(Number(timed[1])-base)+timed[2]);
       return;
     }
+    if(line.startsWith('MOENET_GPU_HOP ')) {hops?.line(d.id,line);return;}
     if(/^MOENET_GPU_(SHADERS|GRAPH) /.test(line)) observe?.(line);
     if(line.startsWith('MOENET_GPU_DEVICE ')) opened.resolve(line);
     if(/^MOENET_GPU_(EXPERT_MOVE|MEMORY) /.test(line)) {
@@ -262,14 +265,18 @@ export async function openStage(bin,spec,session,d,move,signal,onExit) {
     throw Error('Flash startup failed on '+d.id+' '+e.message+' '+diag);
   }
   finally {signal?.removeEventListener('abort',cancel);}
-  return {id:d.id,pid:child.pid,memory,close,begin(report) {base=last;observe=report;},async forward(frame,{seq,rows}) {
+  return {id:d.id,pid:child.pid,memory,close,begin(report) {base=last;observe=report;},async forward(frame,{seq,rows,trace}) {
+    const times=trace&&{id:d.id,start:clock()};
     const input=Buffer.from(frame);
     last=base+seq;
     input.writeUInt32LE(last,4);
     input.writeUInt32LE(blocks[0],8);
     const bytes=flashCodec.wireSize(rows,d.tail,'float32');
+    if(times) {hops=trace.hops;times.seq=last;times.copied=clock();}
     await send(child.stdin,input);
+    if(times) times.written=clock();
     const out=await read(bytes);
+    if(times) {times.reply=clock();trace.stages.push(times);}
     validateReply(input.subarray(0,16),out,bytes);
     frame.copy(out,0,0,16);
     return out;
