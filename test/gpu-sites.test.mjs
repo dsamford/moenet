@@ -1,3 +1,4 @@
+import {vulkanBinding} from '../runtime/wan/gpu-selftest.mjs';
 import test from 'node:test';
 import {execFileSync} from 'node:child_process';
 import {fileURLToPath} from 'node:url';
@@ -73,14 +74,20 @@ test('preflight rejects device substitutions and insufficient available memory',
   for(const site of ['windows','linux']) {
     const cfg={site,windowsDevice:'Vulkan0',linuxDevices:['Vulkan0']};
     const entry={id:'Vulkan0',name:plan.sites[site].gpu,type:'GPU',freeBytes:30*2**30,totalBytes:32*2**30};
-    const check=(patch,workers)=>checkInventory({kind:'moenet-vulkan-info-v1',devices:[{...entry,...patch}]},cfg,plan,site==='windows'?'win32':'linux',workers);
+    const check=(patch,workers)=>checkInventory({kind:'moenet-vulkan-info-v1',devices:[{...entry,...patch}]},cfg,plan,workers);
     assert.equal(check({})[0].id,'Vulkan0');
     const privateGpu={deviceId:'0000:05:00.0',pciId:'10de:2c02',driverVersion:'611.00'};
     const native=[{id:entry.id,pci:privateGpu.deviceId,pciId:privateGpu.pciId,driverVersion:privateGpu.driverVersion}];
     assert.equal(check(privateGpu,native)[0].id,'Vulkan0');
     for(const change of [{deviceId:'0000:06:00.0'},{pciId:'10de:9999'},{driverVersion:'611.01'}])
       assert.throws(()=>check({...privateGpu,...change},native),/binding changed/);
-    for(const patch of [{name:'software'},{type:'IGPU'},{freeBytes:1024},{id:'Vulkan3'}])
+    const tested={...privateGpu,vulkanDriver:'radv 26.1'};
+    const vulkan=[{id:entry.id,expectedVulkan:vulkanBinding({...entry,...tested})}];
+    assert.equal(check(tested,vulkan)[0].id,'Vulkan0');
+    for(const change of [{deviceId:'0000:06:00.0'},{pciId:'10de:9999'},{name:'Other GPU'},
+      {driverVersion:'611.01'},{vulkanDriver:'radv 26.2'}])
+      assert.throws(()=>check({...tested,...change},vulkan),/Vulkan GPU binding changed/);
+    for(const patch of [{type:'CPU'},{type:'IGPU'},{freeBytes:1024},{id:'Vulkan3'}])
       assert.throws(()=>check(patch));
   }
 });
@@ -91,11 +98,11 @@ test('two Linux GPUs need separate physical IDs and enough memory on each device
     id:'Vulkan'+i,name:'AMD Radeon AI PRO R9700',deviceId:'0000:0'+(i+1)+':00.0',type:'GPU',
     freeBytes:budget.estimatedWeightAndStateBytes+budget.oneScoreMatrixPerGraphBytes,totalBytes:32*2**30
   }));
-  const check=entries=>checkInventory({kind:'moenet-vulkan-info-v1',devices:entries},dual,plan,'linux');
+  const check=entries=>checkInventory({kind:'moenet-vulkan-info-v1',devices:entries},dual,plan);
   assert.deepEqual(check(devices.toReversed()).map(g=>g.worker),[1,2]);
   assert.throws(()=>check(devices.slice(0,1)));
   for(const patch of [{deviceId:devices[0].deviceId},{deviceId:null},{freeBytes:devices[1].freeBytes-1},
-    {name:'software'},{id:'Vulkan0'}]) assert.throws(()=>check([devices[0],{...devices[1],...patch}]));
+    {type:'CPU'},{id:'Vulkan0'}]) assert.throws(()=>check([devices[0],{...devices[1],...patch}]));
 });
 
 test('grouped handshake verifies the stage, all device roles and all 28 ordered blocks',()=>{

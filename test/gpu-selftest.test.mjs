@@ -3,10 +3,10 @@ import assert from 'node:assert/strict';
 import {mkdtemp,readFile,rm,stat,writeFile} from 'node:fs/promises';
 import {tmpdir} from 'node:os';
 import {join} from 'node:path';
-import {nativeLaunchGuard} from '../tools/gpu-sites.mjs';
+import {nativeLaunchGuard,sameWorkers} from '../tools/gpu-sites.mjs';
 import {hasPassed} from '../runtime/wan/gpu-cards.mjs';
 import {peerWorkers,resolveWorkers,workerLabel,workerSummary} from '../runtime/wan/gpu-native.mjs';
-import {selfTest,systemDriver,testCards} from '../runtime/wan/gpu-selftest.mjs';
+import {selfTest,systemDriver,testCards,testVulkan} from '../runtime/wan/gpu-selftest.mjs';
 
 const hash=c=>c.repeat(64),files=async()=>({worker:hash('a'),library:hash('b')});
 const site=linuxDevices=>({site:'linux',profile:'mxfp4',linuxDevices,backend:'native'});
@@ -154,4 +154,64 @@ test('the system driver is named without running a program',async()=>{
   assert.equal(await systemDriver(nv,{platform:'linux',read:async()=>'610.57.04\n',system}),'module 610.57.04');
   assert.equal(await systemDriver(nv,{platform:'linux',read:missing,system}),'linux 7.0.0');
   assert.equal(await systemDriver({name:'AMD Radeon'},{platform:'linux',read:missing,system}),'linux 7.0.0');
+});
+
+test('an unknown Vulkan card runs one block against the CPU reference, once per driver and program',async t=>{
+  const file=await store(t),lines=[],seen=[],card={id:'Vulkan0',name:'AMD Radeon RX 7999',type:'GPU',pciId:'1002:7999',deviceId:'0000:01:00.0',vulkanDriver:'radv 26.1'};
+  const site={dir:'/m',profile:'mxfp4',file,verify:async()=>true},hooks={find:async()=>({file:'/m/layer-01.gguf',block:3,layered:true}),files:async()=>({segment:hash('e')}),
+    test:async(c,b)=>{seen.push([c.vulkanDriver,b.block]);return .01;},driver:async()=>'linux 7',log:l=>lines.push(l)};
+  assert.deepEqual(await testVulkan([card],site,hooks),{Vulkan0:'here'});
+  assert.deepEqual(await testVulkan([card],site,hooks),{Vulkan0:'here'});
+  assert.equal(seen.length,1);
+  assert.match(lines.join(),/Testing Vulkan0.*passed.*1\.00%/);
+  await testVulkan([{...card,vulkanDriver:'radv 26.2'}],site,hooks);
+  await testVulkan([card],site,{...hooks,files:async()=>({segment:hash('f')})});
+  assert.equal(seen.length,3);
+  // A failure is not kept and names the card.
+  const bad={...card,name:'Other'},broken={...hooks,test:async()=>{seen.push(0);throw Error('block 3 differs');}};
+  for(let i=0;i<2;i++) await assert.rejects(testVulkan([bad],site,broken),/Self-test failed on Vulkan0 \(Other, Vulkan\).*not used.*block 3 differs/);
+  assert.equal(seen.length,5);
+  assert.deepEqual(await testVulkan([],site,{find:()=>assert.fail()}),{});
+});
+
+test('Vulkan tests verify one assigned file before use and reject an invalid cached pass',async t=>{
+  const file=await store(t),calls=[];
+  const site={dir:'/m',profile:'mxfp4',file,part:12,layered:true,verify:async(path,bytes,hash)=>{
+    assert.equal(path,join('/m','layer-13.gguf'));
+    assert.ok(bytes>0);
+    assert.match(hash,/^[0-9a-f]{64}$/);
+    calls.push('verified');
+    return true;
+  }};
+  const cards=[0,1].map(i=>({id:'Vulkan'+i,name:'Card '+i,type:'GPU'}));
+  const hooks={files:async()=>({segment:hash('a')}),log(){},driver:async()=>'same',
+    test:async c=>{calls.push(c.id);return .01;}};
+  await assert.rejects(testVulkan(cards,{...site,verify:async()=>false},hooks),/Unverified/);
+  assert.deepEqual(calls,[]);
+  await testVulkan(cards,site,hooks);
+  await testVulkan(cards,site,hooks);
+  assert.deepEqual(calls,['verified','Vulkan0','Vulkan1']);
+  const cached=JSON.parse(await readFile(file,'utf8'));
+  cached.passed[0].error=null;
+  await writeFile(file,JSON.stringify(cached));
+  await testVulkan(cards,site,hooks);
+  assert.deepEqual(calls,['verified','Vulkan0','Vulkan1','verified','Vulkan0']);
+});
+
+test('without a CPU reference only a Vulkan card that ran complete sessions is accepted',async t=>{
+  const file=await store(t),never=async()=>assert.fail('no test possible'),log=()=>{};
+  const known={id:'Vulkan0',name:'AMD Radeon AI PRO R9700 (RADV GFX1201)'},other={id:'Vulkan1',name:'NVIDIA GeForce RTX 4090',pciId:'10de:2684'};
+  for(const [profile,find,files,why] of [['iq2',async()=>undefined,never,/profile iq2 has no CPU reference/],
+    ['mxfp4',async()=>({block:3}),async()=>undefined,/installation lacks the CPU reference/]]) {
+    const run=cards=>testVulkan(cards,{dir:'/m',profile,file},{find,files,test:never,log});
+    assert.deepEqual(await run([known]),{Vulkan0:'known'});
+    await assert.rejects(run([known,other]),why);
+  }
+});
+
+test('a request keeps both results: native cards tested before connecting, Vulkan cards afterwards',()=>{
+  const native={id:'Vulkan0',backend:'hip',path:'dot'},vulkan={id:'Vulkan1',backend:'vulkan'};
+  assert.deepEqual(sameWorkers([{...native,tested:'known'},vulkan],[native,{...vulkan,tested:'here'}]),
+    [{...native,tested:'known'},{...vulkan,tested:'here'}]);
+  assert.throws(()=>sameWorkers([native],[{...native,path:'matrix'}]),/changed since/);
 });

@@ -16,11 +16,7 @@ test('output rows hashed on the side thread keep their order and their digests',
   const dir=mkdtempSync(join(tmpdir(),'moenet-digest-'));
   t.after(()=>rmSync(dir,{recursive:true,force:true}));
   writeFileSync(join(dir,'test.cpp'),`
-#define WIN32_LEAN_AND_MEAN
-#define NOMINMAX
-#include <windows.h>
-#include <bcrypt.h>
-#pragma comment(lib, "bcrypt.lib")
+#include "platform.hpp"
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
@@ -46,7 +42,8 @@ template<class T> T &&checked_push(T &&value) {
     if(failPush && !--failPush) throw std::bad_alloc();
     return std::forward<T>(value);
 }
-template<class... Rest> long hash_or_fail(void *a,PUCHAR b,int c,PUCHAR data,Rest... rest) {
+namespace moenet_test {
+bool sha256(const void *data,size_t bytes,unsigned char (&digest)[32]) {
     float first;
     std::memcpy(&first,data,sizeof(first));
     if(first==-2 || first==-3) failPush=first==-2?1:2;
@@ -55,9 +52,10 @@ template<class... Rest> long hash_or_fail(void *a,PUCHAR b,int c,PUCHAR data,Res
         while(!releaseHash) std::this_thread::yield();
         failPush=1;
     }
-    return first==-1?-1:BCryptHash(a,b,c,data,rest...);
+    return first!=-1 && moenet_os::sha256(data,bytes,digest);
 }
-#define BCryptHash hash_or_fail
+}
+#define moenet_os moenet_test
 #define push_back(value) push_back(checked_push(value))
 #include "digest.hpp"
 #undef push_back
@@ -112,9 +110,9 @@ int main() {
     if(!woke || !fails([&]{full.take(total);})) return 11;
 }
 `);
-  const exe=join(dir,win?'test.exe':'test'),include=join(root,'runtime/wan'),shim=join(root,'tools/pipeline-lab/shim');
+  const exe=join(dir,win?'test.exe':'test'),include=join(root,'runtime/wan');
   const built=spawnSync(compiler,win?['/nologo','/std:c++20','/EHsc','/I'+include,join(dir,'test.cpp'),'/Fe:'+exe,'/Fo:'+join(dir,'test.obj')]:
-    ['-std=c++20','-O2','-pthread',...(process.env.DIGEST_CXXFLAGS?.split(' ')??[]),'-I'+shim,'-I'+include,join(dir,'test.cpp'),'-o',exe],{encoding:'utf8',windowsHide:true});
+    ['-std=c++20','-O2','-pthread',...(process.env.DIGEST_CXXFLAGS?.split(' ')??[]),'-I'+include,join(dir,'test.cpp'),'-o',exe],{encoding:'utf8',windowsHide:true});
   assert.equal(built.status,0,built.stdout+built.stderr);
   const out=spawnSync(exe,[],{encoding:'utf8',windowsHide:true,timeout:30000});
   assert.equal(out.status,0,out.error?.message??out.stderr);

@@ -27,8 +27,11 @@ export function coordinatorFor(device,workers,gpus,env=process.env) {
   return {device:'CUDA'+worker.index,pci,overlap:overlap==='1',draftKernels:draftKernels(env)};
 }
 
-export function decoderDirectory(cuda) {
-  if(!cuda) return gpuBin('win32');
+export const decoderProgram=(platform=process.platform)=>'moenet-decode'+(platform==='win32'?'.exe':'');
+
+export function decoderDirectory(cuda,platform=process.platform) {
+  if(!cuda) return gpuBin(platform);
+  if(platform!=='win32') throw Error('The CUDA decoder exists only for Windows. Leave out MOENET_COORDINATOR to use the Vulkan decoder');
   if(existsSync(bundleFile)) throw Error('CUDA coordinator requires a source build');
   const bin=join(installRoot,'.cache','cuda-coordinator','bin');
   for(const name of ['moenet-decode.exe','ggml.dll','ggml-base.dll','ggml-cpu.dll','ggml-cuda.dll','llama.dll'])

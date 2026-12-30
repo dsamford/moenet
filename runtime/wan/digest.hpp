@@ -2,9 +2,7 @@
 // thread, so a round doesn't wait for them. Every hash is still computed.
 std::string score_digest(const float *scores,int n) {
     unsigned char digest[32];
-    auto data=reinterpret_cast<PUCHAR>(const_cast<float *>(scores));
-    require(BCryptHash(BCRYPT_SHA256_ALG_HANDLE,nullptr,0,data,ULONG(n*sizeof(float)),
-                       digest,sizeof(digest))>=0,"target logit hash failed");
+    require(moenet_os::sha256(scores,size_t(n)*sizeof(float),digest),"target logit hash failed");
     std::ostringstream text;
     text<<std::hex<<std::setfill('0');
     for(auto v:digest) text<<std::setw(2)<<unsigned(v);

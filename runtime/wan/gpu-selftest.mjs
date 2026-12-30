@@ -5,8 +5,9 @@ import {readFile,rename,writeFile} from 'node:fs/promises';
 import {randomBytes} from 'node:crypto';
 import {release} from 'node:os';
 import {isDeepStrictEqual} from 'node:util';
-import {hasPassed} from './gpu-cards.mjs';
+import {hasPassed,knownCard} from './gpu-cards.mjs';
 import {checkProgram,isNative,runCheck,testFiles} from './gpu-native.mjs';
+import {blockFiles,blockLimit,blockTest,testBlock} from './gpu-blocktest.mjs';
 
 export const testLimitMs=1800000;
 export const testAdvice='Stop the worker and start it again to test the card before it connects, which can take several minutes';
@@ -47,6 +48,16 @@ export async function selfTest({id,name,backend,path,index},{platform=process.pl
   return checks;
 }
 
+// One entry for each slot and path. An older one no longer applies.
+async function keepPass(file,passes,entry) {
+  const {pci,path}=entry.identity;
+  const kept=[...passes.filter(p=>p?.identity&&(p.identity.pci!==pci||p.identity.path!==path)),{...entry,at:new Date().toISOString()}];
+  const temp=file+'.'+randomBytes(8).toString('hex')+'.tmp';
+  await writeFile(temp,JSON.stringify({passed:kept},null,2)+'\n',{mode:0o600,flag:'wx'});
+  await rename(temp,file);
+  return kept;
+}
+
 async function readPasses(file) {
   try {
     const list=JSON.parse(await readFile(file,'utf8')).passed;
@@ -74,14 +85,52 @@ export async function testCards(workers,file,{test=selfTest,files=testFiles,driv
         'library, usually takes a few minutes and stops after '+Math.round(limitMs/60000)+' minutes.');
       const checks=await test(w,{limitMs,log});
       log('Self-test passed on '+w.id+', '+checks+' checks');
-      // One entry for each slot and path. An older one no longer applies.
-      passes=passes.filter(p=>p?.identity&&(p.identity.pci!==w.pci||p.identity.path!==w.path));
-      passes.push({identity,size:'full',checks,at:new Date().toISOString()});
-      const temp=file+'.'+randomBytes(8).toString('hex')+'.tmp';
-      await writeFile(temp,JSON.stringify({passed:passes},null,2)+'\n',{mode:0o600,flag:'wx'});
-      await rename(temp,file);
+      passes=await keepPass(file,passes,{identity,size:'full',checks});
     }
     result.push({...w,tested:'here'});
+  }
+  return result;
+}
+
+// Keep this private identity through the last device probe before launch.
+export function vulkanBinding({id,name,deviceId,pciId,driverVersion,vulkanDriver}) {
+  return {pci:deviceId||id,name,pciId:pciId??null,driverVersion:driverVersion??null,vulkanDriver:vulkanDriver??null};
+}
+
+// The same rule for cards that run llama.cpp's Vulkan backend, as a worker or for
+// the decoder. This test needs a verified model file, so it comes after the transfer.
+// Returns 'known' or 'here' for each device ID.
+export async function testVulkan(cards,{dir,profile,file,part,layered,verify},{test=blockTest,files=blockFiles,find=testBlock,driver=systemDriver,log=console.log}={}) {
+  const result={};
+  if(!cards.length) return result;
+  const block=await find(dir,profile,{part,layered}),hashes=block&&await files();
+  let passes,verified=false;
+  for(const card of cards) {
+    const {id,name}=card,known=knownCard(card)?.vulkan===true;
+    if(!hashes) {
+      if(!known) throw Error(id+' ('+name+') has never run a session with Vulkan, and '+(block?
+        'this installation lacks the CPU reference to test it':'the profile '+profile+' has no CPU reference to test it')+
+        '. Use --profile mxfp4 with an installation that has the native files');
+      log(id+' ('+name+') runs Vulkan without a self-test, because there is no CPU reference here. This model ran complete sessions before.');
+      result[id]='known';
+      continue;
+    }
+    const identity={...vulkanBinding(card),path:'vulkan',system:await driver(card),profile,...hashes};
+    passes??=await readPasses(file);
+    if(!passes.some(p=>isDeepStrictEqual(p?.identity,identity)&&Number.isFinite(p.error)&&p.error>=0&&p.error<=blockLimit)) {
+      if(!verified) {
+        if(await verify(block.file,block.bytes,block.sha256)!==true) throw Error('Unverified Vulkan self-test block');
+        verified=true;
+      }
+      log('Testing '+id+' ('+name+', Vulkan) with one model block against the CPU reference. This runs once for each card, driver and program, '+
+        'and usually takes less than a minute.');
+      let error;
+      try {error=await test(card,block);}
+      catch(e) {throw Error('Self-test failed on '+id+' ('+name+', Vulkan), so this card is not used. '+clean(e.message));}
+      log('Self-test passed on '+id+'. Largest difference '+(100*error).toFixed(2)+'%');
+      passes=await keepPass(file,passes,{identity,error});
+    }
+    result[id]='here';
   }
   return result;
 }

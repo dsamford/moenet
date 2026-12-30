@@ -9,12 +9,13 @@
 // backend   native library, and `arch`, the chip name which that library reports
 // passed    driver and SHA-256 of the native library that ran complete sessions on
 //           this card. Only these skip the self-test. A new library needs a new entry
+// vulkan    ran complete sessions with llama.cpp's Vulkan backend
 const linux={hip:'773e58324aa1d5ae4cdd418a509bf66d6576fc2a67e0f242097073892b7769a2',
   cuda:'a4c3e338c9978f1fbde679ebf5e9d45a66e1089804893c6bad7efc58ad267bc2',
   sycl:'724c44b61b4b503e53c1785665103fef67cc63a0deb1f47c952ef93277cfd169'};
 const cards=[
-  {card:'RTX 5090',name:/RTX 5090(?! D| Laptop|\d)/,backend:'cuda',arch:'sm_120'},
-  {card:'R9700',name:/R9700(?!\d)/,backend:'hip',arch:'gfx1201',passed:[['HIP 7',linux.hip]]},
+  {card:'RTX 5090',name:/RTX 5090(?! D| Laptop|\d)/,backend:'cuda',arch:'sm_120',vulkan:true},
+  {card:'R9700',name:/R9700(?!\d)/,backend:'hip',arch:'gfx1201',vulkan:true,passed:[['HIP 7',linux.hip]]},
   // MI50, MI60, Radeon VII, Radeon Pro VII. The kernels depend on the chip only.
   {card:'Vega 20',pci:/^1002:66a[0-47f]$/,backend:'hip',arch:'gfx906'},
   // Desktop cards only. The D and laptop models have other PCI IDs in NVIDIA's list:
@@ -28,10 +29,6 @@ const cards=[
 // other site knows a worker's chip but not its card, and must reserve the same.
 const reserves={intel_gpu_bmg_g21:512,intel_gpu_bmg_g31:512},defaultReserve=768;
 
-// The llama.cpp worker and decoder compare the card's name with the one compiled
-// into native-backend.hpp. Say so before weights are loaded.
-const vulkanBuilds={win32:/RTX 5090(?!\d)/,linux:/R9700(?!\d)/};
-
 export function knownCard(gpu) {
   return cards.find(c=>c.pci?c.pci.test(gpu?.pciId):c.name.test(gpu?.name));
 }
@@ -42,16 +39,11 @@ function requireDiscrete(gpu,device) {
   if(gpu?.type!=='GPU') throw Error('Expected a discrete GPU at '+device);
 }
 
-// The choice is one entry of siteChoice, {backend: 'vulkan' or 'native'}. The first
-// coordinator card also runs the decoder. `platform` is that of the machine which
-// holds the card. Leave it out where only a plan is checked.
-export function admitCard(gpu,device,{backend}={backend:'vulkan'},{platform,decoder=false}={}) {
+// Any discrete card, for a native or a Vulkan worker and for the decoder. Whether
+// its kernels work is up to gpu-selftest.mjs.
+export function admitCard(gpu,device) {
   requireDiscrete(gpu,device);
-  const known=knownCard(gpu),built=vulkanBuilds[platform];
-  if(built&&(backend==='vulkan'||decoder)&&(!built.test(gpu.name)||/Laptop/.test(gpu.name)))
-    throw Error(device+' ('+gpu.name+') cannot run '+(decoder?'the coordinator\'s decoder':'the Vulkan worker')+' of this release'+
-      (decoder?'. Choose another card with --coordinator-device':'. It needs --backend native'));
-  return known??{card:gpu.name};
+  return knownCard(gpu)??{card:gpu.name};
 }
 
 // A known card must report the library and chip that its PCI ID or name stands for.
