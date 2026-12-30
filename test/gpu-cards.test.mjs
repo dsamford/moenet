@@ -121,6 +121,24 @@ test('an Arc Pro B50 runs the SYCL worker beside a HIP card',async()=>{
   assert.equal(gpuCard(b50,'windows'),undefined);
 });
 
+test('missing native architecture never bypasses chip and backend validation',async()=>{
+  const files=async()=>assert.fail('invalid device reached binary selection');
+  for(const arch of [undefined,null,'','  ',false,{}]) {
+    for(const gpu of [b50,vega('Vulkan0','1002:66a1')]) {
+      const inventory=async()=>{
+        const info=both();
+        Object.assign(info.backends[2].devices[0],{arch,deviceId:gpu.deviceId});
+        return info;
+      };
+      await assert.rejects(resolveWorkers(site(['Vulkan0']),async()=>[gpu],{inventory,files}),
+        /Missing native architecture for Vulkan0/);
+    }
+    // CUDA cards are identified by name but still require a reported architecture.
+    assert.throws(()=>checkNative({id:'Vulkan0',type:'GPU',name:'RTX 5090'},'windows',
+      {backend:'cuda',arch}),/Missing native architecture/);
+  }
+});
+
 test('a missing Intel runtime is named, and never affects another card',async()=>{
   const files=async()=>({worker:'a',library:'b'}),inventory=async()=>both('library missing, or its GPU runtime is not installed');
   await assert.rejects(resolveWorkers(site(['Vulkan0']),async()=>[b50],{inventory,files}),e=>

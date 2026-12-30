@@ -146,7 +146,7 @@ export async function resolveWorkers(config,vulkan,{inventory=nativeInventory,fi
   const choice=siteChoice(config);
   if(choice.every(w=>w.backend==='vulkan')) return choice;
   const listed=await vulkan(),workers=matchNative(choice,listed,await inventory(),config.site),hashes={};
-  for(const w of workers) if(w.arch) {
+  for(const w of workers) if(isNative(w)) {
     if(checkNative(listed.find(g=>g.id===w.id),config.site,w).measure) w.measure=true;
   }
   for(const {backend} of workers) if(backend!=='vulkan') hashes[backend]??=await files(backend);
