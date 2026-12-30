@@ -1,7 +1,8 @@
 // One report per request, the same on every site. Combine the parts, print a
 // report and compare two. The parts come from runtime/wan/run-report.mjs.
 import {randomBytes} from 'node:crypto';
-import {link,open,readdir,rename,unlink,writeFile,mkdir} from 'node:fs/promises';
+import fs,{open,readdir,writeFile,mkdir} from 'node:fs/promises';
+import {setTimeout as delay} from 'node:timers/promises';
 import {join} from 'node:path';
 import {pathToFileURL} from 'node:url';
 import {parseArgs} from 'node:util';
@@ -174,6 +175,19 @@ export function readReport(text) {
   return combineParts(parts,missing);
 }
 
+// A scanner or reader can briefly deny a Windows rename or unlink. Keep the
+// pending report in place until the atomic replacement succeeds. Never fall
+// back to overwriting another request's file or retry a name collision.
+async function publishFile(operation) {
+  for(let wait=10;;wait*=2) {
+    try {return await operation();}
+    catch(error) {
+      if(wait>160||!['EBUSY','EACCES','EPERM'].includes(error.code)) throw error;
+      await delay(wait);
+    }
+  }
+}
+
 // The recorder of a running site: writes its own part as soon as a request
 // ends, and the combined report over it when the other parts arrive.
 export class RunReporter extends RunRecorder {
@@ -254,10 +268,10 @@ export class RunReporter extends RunRecorder {
       try {
         // Only replace a file we created for this request. A replayed id
         // and timestamp must never overwrite an earlier report.
-        if(path===this.#file) await rename(temp,path);
-        else await link(temp,path);
-      } finally {await unlink(temp).catch(()=>{});}
-      if(this.#file&&this.#file!==path) await unlink(this.#file).catch(()=>{});
+        if(path===this.#file) await publishFile(()=>fs.rename(temp,path));
+        else await publishFile(()=>fs.link(temp,path));
+      } finally {await publishFile(()=>fs.unlink(temp)).catch(()=>{});}
+      if(this.#file&&this.#file!==path) await publishFile(()=>fs.unlink(this.#file)).catch(()=>{});
       this.#file=path;
       if(!report.missing.some(m=>m.reason==='pending'))
         this.log('Run report '+(report.complete?'complete':'without '+report.missing.map(m=>'site '+m.site+' ('+m.reason+')').join(', '))+'. '+path);

@@ -4,7 +4,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import {createHash} from 'node:crypto';
 import {once} from 'node:events';
-import {mkdir,mkdtemp,readFile,readdir,rm,truncate,writeFile} from 'node:fs/promises';
+import fs,{mkdir,mkdtemp,readFile,readdir,rm,truncate,writeFile} from 'node:fs/promises';
 import {createConnection,createServer} from 'node:net';
 import {hostname,tmpdir,userInfo} from 'node:os';
 import {join} from 'node:path';
@@ -344,6 +344,31 @@ test('bound reports and reject duplicate, missing or misidentified sites',async 
   await writeFile(file,'');
   await truncate(file,maxReportBytes+1);
   await assert.rejects(reportMain({files:[file]}),/size/);
+});
+
+test('a transient Windows sharing violation does not strand a pending report',async t=>{
+  const dir=await mkdtemp(join(tmpdir(),'moenet-busy-'));
+  t.after(()=>rm(dir,{recursive:true,force:true}));
+  const main=new RunReporter({peer:true,dir,log:()=>{}});
+  main.begin('load');
+  const part=await main.conclude('failed',{error:Error('load failed')});
+  const [file]=await reportFiles(dir);
+  const original=fs.rename,errors=['EBUSY','EPERM','EACCES'];
+  let attempts=0;
+  t.mock.method(fs,'rename',async (from,to)=>{
+    if(to===file&&attempts++<errors.length) {
+      assert.equal(JSON.parse(await readFile(file,'utf8')).missing[0].reason,'pending');
+      throw Object.assign(Error('sharing violation'),{code:errors[attempts-1]});
+    }
+    return original(from,to);
+  });
+  await main.combine(packParts([part,checkPart(minimal({status:'failed'}))]));
+  await main.close();
+  assert.equal(attempts,4);
+  assert.equal((await readdir(dir)).length,1);
+  const report=readReport(await readFile(file,'utf8'));
+  assert.equal(report.complete,true);
+  assert.equal(report.status,'failed');
 });
 
 test('a combined report cannot substitute another request for our own part',async t=>{
