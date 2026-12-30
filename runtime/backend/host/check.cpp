@@ -987,9 +987,10 @@ struct Check {
 
     int main() {
         if(o.check_stats) require(!o.layer_time && !o.speed && !o.segment_only && o.gguf.empty() &&
-            (o.backend=="cuda" || o.backend=="hip" || o.backend=="sycl") && (o.path=="matrix" ||
+            (o.backend=="cuda" || o.backend=="hip" || o.backend=="sycl" || o.backend=="metal" || o.backend=="cpu") && ((o.backend!="cpu" && o.path=="matrix") ||
+            (o.backend=="metal" && o.path=="simd") ||
             (o.backend=="hip" && (o.path=="dot" || o.path=="dot-wave")) || (o.backend!="cuda" && o.path=="baseline")),
-            "--check-expert-stats requires generated layers, CUDA, HIP or SYCL, one explicit int8 path and --no-speed");
+            "--check-expert-stats requires generated layers, a native backend, one explicit int8 path and --no-speed");
         require(!o.flash || !o.layer_time,"Flash timing cannot be substituted for Nano calibration");
         if(o.layer_time) return layer_time();
         require(bool(cpu),"CPU reference: "+cpu.why);

@@ -53,7 +53,7 @@ Each timing object contains `sum`, `mean`, `min`, `max`, `p50` and `p95` in mill
 
 The worker reads two switches, both on by default. With `MNB_EXPERT_TIMING=0` it creates no timing events on the card, and blocks have no `routedMs`, `mainMs` or `overlapMs`. With `MNB_EXPERT_PAIRS=0` it counts no pairs, `pairs` is `false` and `coactivations` is empty. The expert counts are the same either way.
 
-The SYCL backend returns the experts without times, so its blocks never have these three fields. Vulkan and Metal workers write no profile.
+The SYCL and Metal backends return the experts without times, so their blocks never have these three fields. Vulkan workers write no profile.
 
 ## Read streams and totals
 
