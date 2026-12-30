@@ -1,4 +1,10 @@
-// The coordinator and first segment share the Windows RTX 5090.
+// The card that the launcher checked. A llama.cpp program opens no other one, even
+// if the device numbers changed in between.
+export function cardEnvironment({name,deviceId}) {
+  if(typeof name!=='string'||!name) throw Error('Missing GPU name');
+  return {MOENET_GPU_NAME:name,...(deviceId&&{MOENET_GPU_PCI:deviceId})};
+}
+
 export function gpuTimingEnabled(source=process.env) {
   return source.MOENET_GPU_TIMING!=='0';
 }

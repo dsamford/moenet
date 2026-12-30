@@ -13,9 +13,10 @@ import {join,relative,resolve} from 'node:path';
 import {createAuthority,createWorkerRequest,verifyWorkerRequest,approveWorker,installWorker} from './gpu-setup.mjs';
 import {siteConfig,gpuPlan,gpuRows,gpuDraftMode,gpuDraftSelection,localVramLimits,chooseGpuLayout} from './gpu-plan.mjs';
 import {qualitySuiteVersion,validateQualityCase} from './quality-cases.mjs';
-import {runSite,placementDevices,localWorkers} from './gpu-sites.mjs';
+import {runSite,placementDevices,localWorkers,nativeLaunchGuard} from './gpu-sites.mjs';
 import {isNative,layerTime,measuredLayers,peerWorkers,siteChoice,workerLabel,workerSummary} from '../runtime/wan/gpu-native.mjs';
 import {requireTimings} from '../runtime/wan/gpu-cards.mjs';
+import {testCards} from '../runtime/wan/gpu-selftest.mjs';
 import {parseVramLimit} from '../runtime/wan/gpu-memory.mjs';
 import {discoverLinuxGpus} from '../runtime/wan/gpu-discovery.mjs';
 import {inventory,validateInventory,selectInventory,planInventory} from '../runtime/wan/elastic-pool.mjs';
@@ -32,7 +33,7 @@ import {heldRange,layerFile,maxCards,parseLayers} from '../runtime/wan/layer-fil
 import {gpuModel,gpuProfiles,nativeExperts} from '../runtime/wan/gpu-model.mjs';
 import {installRoot} from '../runtime/wan/gpu-bin.mjs';
 import {agree,describeLink,ownView,peerLists,readView,siteBindings} from '../runtime/wan/link-class.mjs';
-import {phaseFormats,packedFormats,peerFormats} from '../runtime/wan/link-format.mjs';
+import {phaseFormats,packedFormats,peerFormats,usualFormat} from '../runtime/wan/link-format.mjs';
 import {spread} from '../runtime/wan/run-report.mjs';
 
 const enroll='moenet-enroll/1',work='moenet-worker/1',cachedWork='moenet-cache/1';
@@ -242,7 +243,7 @@ export async function control(state,message) {
   } finally {socket.destroy();}
 }
 
-export async function startServer(opts,{modelRoot=join(home,'models','phase0'),sendFiles=sendLayers,sendLayer=sendLayerFiles,run=runSite,probe=placementDevices,prepare=prepareCache,prepareLayers=prepareLayerCache,resolveLocal=localWorkers,time=layerTime,log=console.log}={}) {
+export async function startServer(opts,{modelRoot=join(home,'models','phase0'),sendFiles=sendLayers,sendLayer=sendLayerFiles,run=runSite,probe=placementDevices,prepare=prepareCache,prepareLayers=prepareLayerCache,resolveLocal=localWorkers,testLocal=testCards,time=layerTime,log=console.log}={}) {
   const model=gpuModel(opts.profile),{id:profile}=model;
   const state=resolve(opts.state??defaultState);
   await privateDir(state);
@@ -271,13 +272,14 @@ export async function startServer(opts,{modelRoot=join(home,'models','phase0'),s
   // One format for each class of link. A run can choose others.
   const defaultFormats={wan:opts['wan-format'],lan:opts['lan-format']};
   for(const f of Object.values(defaultFormats)) phaseFormats(f);
-  const resolved=await resolveLocal(local),workers=resolved.map(workerSummary);
+  const resolved=await testLocal(await resolveLocal(local),join(state,'self-test.local.json'),{log}),workers=resolved.map(workerSummary);
   const cuda=process.env.MOENET_COORDINATOR==='cuda';
   if(cuda) {
     if(profile!=='mxfp4'||workers[0]?.backend!=='cuda') throw Error('CUDA coordinator requires a native CUDA worker and MXFP4');
     decoderDirectory(true);
     draftKernels();
   }
+  const verifyLocal=nativeLaunchGuard(resolved,join(state,'self-test.local.json'),resolveLocal,testLocal);
   const layerMs=await siteTimes(state,resolved,opts['layer-ms'],time,log);
   if(!existsSync(tls)) await createAuthority(tls);
   const keys=await credentials(tls,'coordinator');
@@ -344,7 +346,6 @@ export async function startServer(opts,{modelRoot=join(home,'models','phase0'),s
       return 'Releasing '+id;
     }
     if(command!=='run') throw Error('Unknown control command');
-    if(!windows&&run===runSite) throw Error('This trial uses a Windows RTX 5090 for the decoder');
     const current=live.get(id);
     const reuse=current?.status==='resident'&&running===id;
     if(!current?.allowInference||(!reuse&&(current.status!=='ready'||running)))
@@ -368,7 +369,7 @@ export async function startServer(opts,{modelRoot=join(home,'models','phase0'),s
       throw Error('Head return requires a resident MXFP4 worker with --tail and pipeline depth > 1');
     const kind=current.link?.class==='local'?'lan':'wan';
     [wanFormat,lanFormat].forEach(f=>phaseFormats(f));
-    const {name:format,prefill,decode}=phaseFormats({wan:wanFormat,lan:lanFormat}[kind]??defaultFormats[kind]);
+    const {name:format,prefill,decode}=phaseFormats({wan:wanFormat,lan:lanFormat}[kind]??defaultFormats[kind]??usualFormat(kind,profile,current.formats));
     for(const f of [prefill,decode]) if(!current.formats.includes(f))
       throw Error('This worker cannot use link format '+f+'. Upgrade it, or choose --'+kind+'-format float32');
     const prime=warmup??current.session?.warmup??true;
@@ -618,7 +619,7 @@ export async function startServer(opts,{modelRoot=join(home,'models','phase0'),s
         return {...next,requestedAt:performance.now()};
       }
       for(;;) {
-        const channel={socket,read,cache,placement,choice:elastic?{...choice,linuxDevices:current.activeDevices}:choice,
+        const channel={socket,read,cache,verifyLocal,placement,choice:elastic?{...choice,linuxDevices:current.activeDevices}:choice,
           ...(elastic&&{linuxDevices:current.activeDevices}),...(layers&&{layerFiles:true,windowsWorkers}),workers,peerWorkers:remoteWorkers,returnMode:activeReturn,layerCounts:placement?.layerCounts,
           transfer:current.requests?null:current.transfer,requestedAt,placementMs:performance.now()-requestedAt,
           capacity,warmPrefix,rows,pipeline,draftMode,resident,completed:current.requests,review:current.review,
@@ -777,7 +778,7 @@ export async function watchElastic(opts,{join=joinServer,sleep=pause,log=console
   }
 }
 
-export async function joinServer(opts,{receiveFiles=receiveLayers,receiveLayer=receiveLayerFiles,run=runSite,probe=placementDevices,prepare=prepareCache,prepareLayers=prepareLayerCache,resolveLocal=localWorkers,time=layerTime,discover=discoverLinuxGpus,log=console.log}={}) {
+export async function joinServer(opts,{receiveFiles=receiveLayers,receiveLayer=receiveLayerFiles,run=runSite,probe=placementDevices,prepare=prepareCache,prepareLayers=prepareLayerCache,resolveLocal=localWorkers,testLocal=testCards,time=layerTime,discover=discoverLinuxGpus,log=console.log}={}) {
   const model=gpuModel(opts.profile),{id:profile}=model;
   const modelDir=opts['model-dir']===undefined?undefined:resolve(opts['model-dir']);
   const state=resolve(opts.state??defaultState);
@@ -838,7 +839,8 @@ export async function joinServer(opts,{receiveFiles=receiveLayers,receiveLayer=r
   // Resolve before connecting. A worker that only syncs needs no GPU.
   const local={site:'linux',profile,linuxDevices:request.linuxDevices,...choice};
   siteChoice(local);
-  const resolved=opts['allow-inference']&&!elastic?await resolveLocal(local):undefined,workers=resolved?.map(workerSummary);
+  const resolved=opts['allow-inference']&&!elastic?await testLocal(await resolveLocal(local),join(state,'self-test.local.json'),{log}):undefined,workers=resolved?.map(workerSummary);
+  const verifyLocal=nativeLaunchGuard(resolved,join(state,'self-test.local.json'),resolveLocal,testLocal);
   const layerMs=await siteTimes(state,resolved,opts['layer-ms'],time,log);
   const capFile=join(state,'vram.local.json'),timesFile=join(state,'layer-ms.local.json');
   // A pool may include newly arrived or temporarily absent device IDs.
@@ -846,10 +848,12 @@ export async function joinServer(opts,{receiveFiles=receiveLayers,receiveLayer=r
   if(elastic&&opts['vram-limit']!==undefined) await save(capFile,parseVramLimit(opts['vram-limit']));
   const budget=elastic?{}:await operatorBudget(state,opts['vram-limit'],{site:'linux',linuxDevices:request.linuxDevices});
   const savedTimes=elastic&&existsSync(timesFile)?await json(timesFile):{};
+  const refused=new Map(); // Until the next connection.
   async function scan(rows,residentProbe,connected=true) {
     const limits=existsSync(capFile)?await json(capFile):{};
     const prior=JSON.stringify(savedTimes);
-    const cards=await inventory({discover,profile,limits,time,saved:savedTimes,log,rows,connected,resident:residentProbe});
+    const cards=await inventory({discover,profile,limits,time,saved:savedTimes,refused,log,
+      test:(worker,mayTest)=>testLocal([worker],join(state,'self-test.local.json'),{log,mayTest}),rows,connected,resident:residentProbe});
     if(JSON.stringify(savedTimes)!==prior) await save(timesFile,savedTimes);
     return cards;
   }
@@ -1015,7 +1019,7 @@ export async function joinServer(opts,{receiveFiles=receiveLayers,receiveLayer=r
         log('Routed layers '+layerCounts.join('/'));
       }
       const result=await run({config:file,execute:true,tokens:task.tokens},
-        {socket,read,cache,choice:selection?.choice??choice,workers:selection?.workers??workers,
+        {socket,read,cache,verifyLocal,choice:selection?.choice??choice,workers:selection?.workers??workers,
           ...(elastic&&{linuxDevices:active,localPci:selection.pci}),...(layers&&{layerFiles:true,windowsWorkers}),layerCounts,returnMode,capacity,warmPrefix,rows,pipeline,draftMode,resident,rebalance:reviewEnabled?rebalance:undefined,
           report:runReports(opts,state,accepted.report===1,true),link,legacyLinkReport:accepted.report===1&&accepted.link!==1});
       if(!result?.reload) break;

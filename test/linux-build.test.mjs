@@ -1,9 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import {execFileSync} from 'node:child_process';
-import {cp,mkdir,mkdtemp,readFile,rm} from 'node:fs/promises';
-import {tmpdir} from 'node:os';
-import {join} from 'node:path';
+import {readFile} from 'node:fs/promises';
 
 const root=new URL('../',import.meta.url);
 
@@ -19,18 +16,12 @@ function linuxLines(text) {
   });
 }
 
-test('the Linux build removes every Windows import marker from the sources it copies',{skip:process.platform==='win32'},async t=>{
+test('the sources that the Linux build copies show it no Windows import marker',async()=>{
   const script=await readFile(new URL('runtime/wan/build-wsl.sh',root),'utf8');
   const files=/for file in ([^;]+); do/.exec(script)[1].replaceAll('\\\n',' ').trim().split(/\s+/);
-  const edits=script.slice(script.indexOf('runtime/wan/patch.mjs\n'),script.indexOf('\nsource_dir=')).split('\n').slice(1).join('\n');
-  assert.ok(files.includes('segment.cpp')&&/^sed -i/m.test(edits));
-  const dir=await mkdtemp(join(tmpdir(),'moenet-linux-build-'));
-  t.after(()=>rm(dir,{recursive:true,force:true}));
-  await mkdir(join(dir,'runtime/wan'),{recursive:true});
-  for(const file of files) await cp(new URL('runtime/wan/'+file,root),join(dir,'runtime/wan',file));
-  execFileSync('bash',['-euo','pipefail','-c',edits],{cwd:dir});
+  assert.ok(files.includes('segment.cpp')&&files.includes('decode.cpp'));
   for(const file of files.filter(f=>/\.(cpp|hpp|h|inc)$/.test(f))) {
-    const text=await readFile(join(dir,'runtime/wan',file),'utf8');
+    const text=await readFile(new URL('runtime/wan/'+file,root),'utf8');
     assert.deepEqual(linuxLines(text).filter(l=>l.includes('__declspec')),[],file);
   }
 });

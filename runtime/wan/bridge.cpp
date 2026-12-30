@@ -1,10 +1,21 @@
 // Inference-side endpoint. Only the benchmark harness opens a local listener.
 // Failure terminates this private server process: never continue with stale values.
+#ifdef _WIN32
 #define WIN32_LEAN_AND_MEAN
 #define NOMINMAX
 #include <winsock2.h>
 #include <ws2tcpip.h>
 #include <windows.h>
+#else
+#include <arpa/inet.h>
+#include <cerrno>
+#include <netinet/in.h>
+#include <netinet/tcp.h>
+#include <sys/socket.h>
+#include <sys/time.h>
+#include <sys/un.h>
+#include <unistd.h>
+#endif
 #include "ggml.h"
 #include <cstdint>
 #include <cstdio>
@@ -21,6 +32,7 @@ namespace {
     std::_Exit(74);
 }
 
+#ifdef _WIN32
 struct Link {
     SOCKET sock = INVALID_SOCKET;
     HANDLE pipe = INVALID_HANDLE_VALUE;
@@ -100,6 +112,67 @@ struct Link {
         if (connect(sock, (sockaddr *)&address, sizeof(address))) fail("coordinator unavailable");
     }
 };
+#else
+// A Unix socket takes the place of the named pipe. Its timeouts keep a stalled
+// coordinator from hanging a graph forever.
+struct Link {
+    int sock=-1;
+    uint32_t seq=0;
+    std::mutex mutex;
+
+    void transfer(void *data,int length,bool writing) {
+        char *p=static_cast<char *>(data);
+        while(length>0) {
+            const ssize_t n=writing? ::send(sock,p,size_t(length),MSG_NOSIGNAL) : ::recv(sock,p,size_t(length),0);
+            if(n<0 && errno==EINTR) continue;
+            if(n<=0) fail("coordinator pipe closed or timed out");
+            p+=n;
+            length-=int(n);
+        }
+    }
+
+    Link() {
+        const char *key=std::getenv("MOENET_KEY"),*port=std::getenv("MOENET_PORT"),*path=std::getenv("MOENET_PIPE");
+        if(!key || std::strlen(key)!=32) fail("bad coordinator key");
+        if(std::getenv("MOENET_STRICT_GPU")) {
+            constexpr char prefix[]="/moenet-";
+            const char *name=path?std::strrchr(path,'/'):nullptr;
+            if(port || !name || *path!='/' || std::strncmp(name,prefix,sizeof(prefix)-1) ||
+               std::strlen(name)!=sizeof(prefix)-1+32 || std::strspn(name+sizeof(prefix)-1,"0123456789abcdef")!=32)
+                fail("strict GPU requires a local coordinator pipe");
+            sockaddr_un address{};
+            address.sun_family=AF_UNIX;
+            if(std::strlen(path)>=sizeof(address.sun_path)) fail("the path of the coordinator pipe is too long. Set a shorter TMPDIR");
+            std::strcpy(address.sun_path,path);
+            open(AF_UNIX,reinterpret_cast<sockaddr *>(&address),sizeof(address));
+            // Another user could have created a socket of this name.
+            ucred peer{};
+            socklen_t size=sizeof(peer);
+            if(getsockopt(sock,SOL_SOCKET,SO_PEERCRED,&peer,&size) || peer.uid!=getuid()) fail("coordinator pipe belongs to another user");
+        } else {
+            if(path || !port || std::atoi(port)<1 || std::atoi(port)>65535) fail("bad configuration");
+            sockaddr_in address{};
+            address.sin_family=AF_INET;
+            address.sin_addr.s_addr=htonl(INADDR_LOOPBACK);
+            address.sin_port=htons(uint16_t(std::atoi(port)));
+            open(AF_INET,reinterpret_cast<sockaddr *>(&address),sizeof(address));
+            const int yes=1;
+            if(setsockopt(sock,IPPROTO_TCP,TCP_NODELAY,&yes,sizeof(yes))) fail("socket options");
+        }
+        transfer(const_cast<char *>(key),32,true);
+    }
+    ~Link() {if(sock>=0) close(sock);}
+
+    void open(int family,const sockaddr *address,socklen_t size) {
+        // A long check can page in four cold segments before the first reply.
+        const timeval timeout{std::getenv("MOENET_LONG_CHECK")?600:90,0};
+        sock=socket(family,SOCK_STREAM|SOCK_CLOEXEC,0);
+        if(sock<0 || setsockopt(sock,SOL_SOCKET,SO_RCVTIMEO,&timeout,sizeof(timeout)) ||
+           setsockopt(sock,SOL_SOCKET,SO_SNDTIMEO,&timeout,sizeof(timeout))) fail("socket options");
+        if(connect(sock,address,size)) fail("coordinator pipe unavailable");
+    }
+};
+#endif
 
 void forward(ggml_tensor *dst, int ith, int, void *tag) {
     if (ith != 0) return;
