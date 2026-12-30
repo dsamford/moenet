@@ -53,6 +53,47 @@ test('32 GB holds the 14 layers of a single card, 16 GB holds half of them',()=>
   assert.throws(()=>checkInventory(inventory(card('Vulkan0',31.5)),{...site(['Vulkan0']),backend:undefined},one),/--backend native/);
 });
 
+const nvidia=(name,pciId)=>({id:'Vulkan0',name:'NVIDIA GeForce '+name,type:'GPU',pciId,deviceId:'0000:01:00.0'});
+const rtx5080=nvidia('RTX 5080','10de:2c02'),rtx4090=nvidia('RTX 4090','10de:2684');
+test('NVIDIA worker cards are known by PCI ID, on the systems named for them',()=>{
+  for(const [gpu,platform,card] of [[rtx5080,'linux','RTX 5080'],[rtx5080,'win32','RTX 5080'],[rtx5080,undefined,'RTX 5080'],[rtx4090,'linux','RTX 4090']])
+    assert.equal(admitCard(gpu,'linux','Vulkan0',{backend:'native'},platform).card,card);
+  assert.throws(()=>admitCard(rtx5080,'linux','Vulkan0',{backend:'vulkan'},'win32'),/RTX 5080 card. It needs --backend native/);
+  // Laptop and D models, a hidden PCI ID, and cards that never ran on Windows as a worker.
+  for(const [gpu,platform] of [[nvidia('RTX 5080 Laptop GPU','10de:2c19'),'linux'],[nvidia('RTX 5080 Laptop GPU','10de:2c02'),'linux'],
+    [nvidia('RTX 4090 D','10de:2685'),'linux'],[nvidia('RTX 5080',undefined),'win32'],[rtx4090,'win32'],[r9700,'win32']])
+    assert.equal(gpuCard(gpu,'linux',platform),undefined);
+  assert.equal(gpuCard(rtx5080,'windows'),undefined);
+  assert.throws(()=>checkNative(rtx5080,'linux',{backend:'cuda',arch:'sm_89'},'win32'),/Expected cuda sm_120/);
+  assert.equal(runtimeReserve({backend:'cuda',arch:'sm_120'}),768*2**20);
+});
+
+test('Windows reads the PCI ID from the NVIDIA utility, and only for its own card',async()=>{
+  const {pciId,...listed}=rtx5080,info={kind:'moenet-vulkan-info-v1',devices:[{...listed,freeBytes:15*2**30,totalBytes:16*2**30}]};
+  const read=text=>deviceMemory(info,{platform:'win32',smi:async()=>text}).then(i=>i.devices[0]);
+  const gpu=await read('00000000:02:00.0, 9, 0x268410DE\r\n00000000:01:00.0, 14600, 0x2C0210DE\r\n');
+  assert.deepEqual([gpu.pciId,gpu.freeBytes],[pciId,14600*2**20]);
+  for(const text of ['','00000000:01:00.0, 14600','00000000:01:00.0, 14600, [N/A]','00000000:02:00.0, 14600, 0x2C0210DE'])
+    assert.equal('pciId' in await read(text),false);
+});
+
+test('a 16 GB card takes eight layers without a desktop, and is refused nine',()=>{
+  const native=[false,true,true],check=(free,counts)=>checkInventory(inventory({...rtx5080,freeBytes:free*2**20,totalBytes:16303*2**20},
+    {...r9700,freeBytes:31*2**30,totalBytes:32*2**30}),site(['Vulkan0','Vulkan1']),gpuPlan(16384,2,'mxfp4',counts,4096,16,'adaptive',false,native),'linux');
+  assert.equal(check(15800,[10,8,10])[0].card,'RTX 5080');
+  assert.throws(()=>check(15800,[9,9,10]),/Insufficient GPU memory on Vulkan0/);
+  assert.equal(check(14600,[9,7,12])[0].card,'RTX 5080');
+  assert.throws(()=>check(14600,[10,8,10]),/Insufficient GPU memory on Vulkan0/);
+});
+
+test('a missing NVIDIA driver library is named',async()=>{
+  const files=async()=>({worker:'a',library:'b'}),platform='win32';
+  const run=cuda=>resolveWorkers(site(['Vulkan0']),async()=>[rtx5080],{platform,files,inventory:async()=>({backends:[{backend:'cuda',...cuda}]})});
+  await assert.rejects(run({error:'library missing, or its GPU runtime is not installed',devices:[]}),e=>/NVIDIA driver 580 or newer/.test(e.message)&&!/--backend vulkan/.test(e.message));
+  const [worker]=await run({error:null,devices:[{index:0,name:'x',arch:'sm_120',driver:'CUDA 13.3',paths:['matrix','dot','baseline','fp4'],deviceId:rtx5080.deviceId}]});
+  assert.deepEqual([worker.backend,worker.path,worker.experts,worker.measure],['cuda','matrix','int8',true]);
+});
+
 test('a mixed site needs times for every card',()=>{
   const cards=[{id:'Vulkan0',card:'Vega 20'},{id:'Vulkan1',card:'R9700'}];
   assert.throws(()=>requireTimings(cards,16),/Vulkan0 Vega 20, Vulkan1 R9700.*--layer-ms.*16-row/);

@@ -39,7 +39,7 @@ import {routed} from '../runtime/wan/network.mjs';
 const json=async path=>JSON.parse(await readFile(path,'utf8'));
 const sha=text=>createHash('sha256').update(text).digest('hex');
 
-function inspectDevices(inventory,config,plan) {
+function inspectDevices(inventory,config,plan,platform) {
   const win=config.site==='windows';
   const devices=win?coordinatorDevices(config):config.linuxDevices;
   const choice=siteChoice(config);
@@ -53,7 +53,7 @@ function inspectDevices(inventory,config,plan) {
     const matches=inventory.devices.filter(d=>d.id===device);
     const gpu=matches[0];
     if(matches.length!==1) throw Error('Expected the correct discrete GPU at '+device);
-    const {card,reserve}=admitCard(gpu,config.site,device,choice.find(w=>w.id===device));
+    const {card,reserve}=admitCard(gpu,config.site,device,choice.find(w=>w.id===device),platform);
     if(devices.length>1) {
       const id=gpu.deviceId?.trim().toLowerCase();
       if(!id||physical.has(id)) throw Error('Two Linux GPUs require distinct physical device IDs');
@@ -82,9 +82,9 @@ function inspectDevices(inventory,config,plan) {
   });
 }
 
-export function checkInventory(inventory,config,plan) {
+export function checkInventory(inventory,config,plan,platform) {
   if(!plan) throw Error('Expected a GPU site plan');
-  return inspectDevices(inventory,config,plan);
+  return inspectDevices(inventory,config,plan,platform);
 }
 
 // Validate routing without loading weights, reading credentials, resolving
@@ -137,13 +137,13 @@ async function vulkanInventory() {
 }
 
 async function probeInventory(config,plan) {
-  return inspectDevices(await deviceMemory(await vulkanInventory()),config,plan);
+  return inspectDevices(await deviceMemory(await vulkanInventory()),config,plan,process.platform);
 }
 
 // Resolve the chosen worker of every local GPU before any weights load. A
 // missing library, card or kernel path is an error, never another worker.
 export function localWorkers(config) {
-  return resolveWorkers(config,async()=>(await deviceMemory(await vulkanInventory())).devices);
+  return resolveWorkers(config,async()=>(await deviceMemory(await vulkanInventory())).devices,{platform:process.platform});
 }
 
 // Probe before deciding the partition. A valid split may exist even if the
@@ -156,10 +156,12 @@ export async function preflight(config,tokens,checkingOnly,cache,outputCap=stage
   const site=siteConfig(config,tokens,outputCap,limits),plan=gpuPlan(tokens,config.linuxDevices.length,config.profile,config.layerCounts,outputCap,limits.rows,limits.draftMode,limits.returnHead,localNatives(config),limits.policy,siteLayers(config));
   validateGroups(site.owners,config.profile);
   const windows=config.site==='windows';
-  if(process.platform!==(windows?'win32':'linux')||process.arch!=='x64')
+  // The coordinator needs the Windows decoder. A worker may run on either system,
+  // and gpu-cards.mjs says which cards do.
+  if(!(windows?['win32']:['linux','win32']).includes(process.platform)||process.arch!=='x64')
     throw Error('Run each config on the matching x64 site');
   const bin=gpuBin();
-  const ext=windows?'.exe':'';
+  const ext=process.platform==='win32'?'.exe':'';
   const manifest=config.layerFiles?layerIndex(plan.profile):await json(join(config.dir,'manifest.json'));
   if(!config.layerFiles) checkLayout(manifest,undefined,plan.profile);
   const workers=await localWorkers(config);
