@@ -20,6 +20,7 @@ import {gpuPlan,siteConfig} from '../tools/gpu-plan.mjs';
 import {control,joinServer,startServer} from '../tools/gpu-registration.mjs';
 import {RunReporter,combineParts,compare,readReport,render,reportFiles,reportMain,summarize,timingLines} from '../tools/gpu-report.mjs';
 import {runSite} from '../tools/gpu-sites.mjs';
+import {phaseFormats,wireSize} from '../runtime/wan/link-format.mjs';
 import {gpuTelemetry} from '../tools/gpu-telemetry.mjs';
 
 const sha=x=>createHash('sha256').update(x).digest('hex'),host='127.0.0.1',tokens=4096,rows=16,profile='mxfp4';
@@ -300,6 +301,31 @@ test('a request chooses the link format without a reload, and both reports name 
   }
   assert.match(render(reports[0]),/0 to 1: values as int8, [\d.]+ MB sent/);
   assert.match(compare(reports[0],reports[1]),/^DIFFERENT MODELS, KERNELS OR LINK FORMATS[\s\S]*link 0 to 1 format: int8 against bf16/);
+});
+
+test('phase formats follow absolute position across rollback and a resident format change',async t=>{
+  for(const bad of [null,[],false,'','int8:','fp8:bf16','int8:bf16:float32',':bf16','float32:fp8'])
+    assert.throws(()=>phaseFormats(bad),/Unknown link format/);
+  assert.equal(phaseFormats('bf16:bf16').name,'bf16');
+  const choices=['int8:bf16','bf16:float32','float32:int8'];
+  const labRun=await lab(t,{requests:choices.length,drafting:choices.map(f=>({wanFormat:f,lanFormat:f}))});
+  assert.deepEqual(labRun.failures,[]);
+  assert.deepEqual(labRun.coordinator,labRun.worker);
+  assert.equal(labRun.coordinator.length,choices.length);
+  for(const [i,raw] of labRun.coordinator.entries()){
+    const r=readReport(raw),[tx,rx]=r.links,cols=r.sites[0].batches.columns;
+    const out=JSON.parse(await readFile(join(labRun.root,'out'+i+'.json'),'utf8'));
+    assert.equal(out.residency.reused,i>0);
+    assert.equal(out.linkFormat,choices[i]);
+    assert.deepEqual([out.prefillFormat,out.decodeFormat],choices[i].split(':'));
+    assert.equal(tx.format,choices[i].replace(':','+'));
+    assert.equal(rx.format,tx.format);
+    const bytes=cols.rows.reduce((s,n,j)=>s+wireSize(n,false,cols.pos[j]<tokens?out.prefillFormat:out.decodeFormat),0);
+    assert.equal(tx.sentBytes,bytes);
+    assert.equal(rx.receivedBytes,bytes);
+    const {windows,linux}=timingLines(r);
+    assert.equal(gpuTelemetry(out,windows,linux).decode.count,out.steps.length);
+  }
 });
 
 test('a report names the drafting policy that ran, also when nobody asked for one',async t=>{
@@ -672,4 +698,22 @@ test('card, processor and connection readings survive missing sources',async t=>
   assert.equal(gpus[1].coreMHz.p50,3200);
   assert.ok(machine.samples>1&&machine.cpuPercent.n>0);
   assert.equal(stopped,1);
+});
+
+test('a resident session changes public quality cases without sharing answers or prompts',async t=>{
+  const {qualityFixture}=await import('../tools/quality-cases.mjs');
+  const ids=['meeting','ledger'];
+  const x=await lab(t,{requests:2,drafting:ids.map(qualityCase=>({qualityCase,policy:'fixed-4'}))});
+  assert.deepEqual(x.failures,[]);
+  assert.deepEqual(x.worker,x.coordinator);
+  for(const [i,id] of ids.entries()){
+    const r=JSON.parse(await readFile(join(x.root,'out'+i+'.json'),'utf8'));
+    assert.equal(r.promptSha256,sha(qualityFixture(id,tokens,40).inputs.check));
+    assert.equal(r.qualityCase,id);
+    assert.equal(r.workload,'quality-suite');
+    assert.equal(r.quality.id,id);
+    assert.equal(r.quality.gates.passed,false);
+    assert.equal(r.residency.reused,i===1);
+    assert.ok(!x.worker[i].includes('qualityCase')&&!x.worker[i].includes(text));
+  }
 });

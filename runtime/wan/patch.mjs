@@ -6,6 +6,10 @@ import {compactLoader,sliceWeights} from './compact-loader.mjs';
 import {localState} from './local-state.mjs';
 import {patchCpu} from './cpu-source.mjs';
 import {gpuContext,gpuContextHeader,gpuModel,gpuShaders} from './gpu-guard.mjs';
+// The Linux build stages only its own graph sources. Keep it independent of
+// the Windows coordinator and of the CUDA source tree.
+const cuda=process.platform==='win32'?await import('./cuda-draft-graph.mjs'):null;
+const cudaDraftGraph=cuda?.cudaDraftGraph??(source=>source);
 const root=new URL('../../.cache/llama.cpp-b13735/src/',import.meta.url);
 const graph=new URL('llama-graph.cpp',root);
 const cmake=new URL('CMakeLists.txt',root);
@@ -56,14 +60,15 @@ const nano=new URL('models/nemochonk.cpp',root);
 const previous=await readFile(nano,'utf8');
 const guard='            if (!moenet_omitted(i)) {\n',end='            } // MOENET_OMITTED\n';
 const signature='bool moenet_omitted(int);\n';
-const baseNano=compactLoader(localState(sliceWeights(previous,true),true),true);
+const baseNano=compactLoader(localState(sliceWeights(cudaDraftGraph(previous,true),true),true),true);
 const clean=segmentGraph(baseNano,true).replace(signature,'').replace(guard,'').replace(end,'');
 if(createHash('sha256').update(clean).digest('hex')!=='ed24d969be648991b3d6a5bc4e1826ee6d45a050bfe6c6e3703ada4eb1ee4503')
   throw Error('Unexpected NemoChonk source');
 const body=clean.replace('            l.ffn_up_exps ',guard+'            l.ffn_up_exps ')
   .replace('            l.ffn_up_shexp ',end+'            l.ffn_up_shexp ');
 if(!body.includes(guard)||!body.includes(end)) throw Error('Missing expert tensor anchors');
-const next=signature+sliceWeights(localState(compactLoader(segmentGraph(body))));
+const next=cudaDraftGraph(signature+sliceWeights(localState(compactLoader(segmentGraph(body)))));
+if(cuda) await cuda.patchDraftCuda(root);
 await patchCpu(root);
 // Lightweight correctness runs touch only the expert pages they route to.
 // Full deployment and throughput runs retain llama.cpp's prefetch policy.

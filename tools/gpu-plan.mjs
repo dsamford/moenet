@@ -80,11 +80,17 @@ function gpuBudget(index,{segments,blocks},context,model,weights,prefillRows,max
   // executes multiple contexts sequentially on a shared device. All layer
   // files of a worker share one context.
   const oneScoreMatrixPerGraphBytes=((layerFiles?1:segments.length)+Number(windows)+Number(tail))*context*prefillRows*16*4;
-  const runtimeBytes=native===true?nativeRuntimeBytes:native||0;
+  // The native draft nodes replace the sidecar's Q8 weights in place in
+  // the budget. Allow for projections, staging and CUDA graph allocations
+  // once on the coordinator, before scoring *each* possible cut.
+  const draftScratchBytes=windows && native && process.env.MOENET_COORDINATOR==='cuda' &&
+    process.env.MOENET_CUDA_DRAFT!=='ggml'?96*2**20:0;
+  const runtimeBytes=(native===true?nativeRuntimeBytes:native||0)+draftScratchBytes;
   const nominalVramBytes=32*2**30;
   return {
     index,segments,routedBlocks:blocks,
     nominalVramBytes,weightFileBytes,targetStateBytes,headStateBytes,estimatedWeightAndStateBytes,
+    ...(draftScratchBytes&&{draftScratchBytes}),
     remainingBeforeScratchBytes:nominalVramBytes-estimatedWeightAndStateBytes,
     oneScoreMatrixPerGraphBytes,...(native&&{runtimeBytes}),estimatedVramBytes:estimatedWeightAndStateBytes+oneScoreMatrixPerGraphBytes+runtimeBytes
   };

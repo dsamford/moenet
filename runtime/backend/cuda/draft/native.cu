@@ -1,0 +1,87 @@
+// Two Nano MTP nodes in ggml-cuda's own stream. The target model never uses
+// these nodes. The decoder process owns exactly one MTP context.
+#include "input.cuh"
+#include <cstdio>
+#include <memory>
+
+namespace {
+using namespace mnc::draft;
+using mnc::draft::detail::check;
+struct Draft {
+    int device;
+    InputProjection input;
+    Head head;
+    detail::Device<unsigned> counts{2};
+    Choice *host = nullptr;
+    Draft(int id, const mnb::Gguf &g) : device(id), input(g), head(g,1) {
+        check(cudaMallocHost(&host,sizeof(Choice)), "allocate MTP decision");
+        *host = {-1,-1};
+    }
+    ~Draft() { cudaFreeHost(host); }
+};
+// Explicit close before the CUDA backend is unloaded. Never call CUDA from
+// a DLL static destructor. The only graph using these buffers is serial.
+Draft *draft = nullptr;
+__global__ void record(unsigned *counter, int n) { *counter += unsigned(n); }
+}
+
+extern "C" __declspec(dllexport) bool moenet_draft_open(int device, const char *path) noexcept {
+    try {
+        if (draft || device < 0 || !path) return false;
+        check(cudaSetDevice(device), "bind MTP CUDA device");
+        mnb::Gguf g(path);
+        draft = new Draft(device,g);
+        return true;
+    } catch (const std::exception &error) {
+        std::fprintf(stderr,"CUDA MTP setup: %s\n",error.what());
+        return false;
+    }
+}
+
+extern "C" __declspec(dllexport) void moenet_draft_close() noexcept {
+    if (!draft) return;
+    cudaSetDevice(draft->device);
+    cudaDeviceSynchronize();
+    delete draft;
+    draft = nullptr;
+}
+
+// Called only at request boundaries, after draining the previous context.
+extern "C" __declspec(dllexport) bool moenet_draft_counts(unsigned *out) noexcept {
+    if (!draft || cudaSetDevice(draft->device)!=cudaSuccess) return false;
+    if (out) return cudaMemcpy(out,draft->counts.p,2*sizeof(unsigned),cudaMemcpyDeviceToHost)==cudaSuccess;
+    *draft->host = {-1,-1};
+    const unsigned zero[2]{};
+    return cudaMemcpy(draft->counts.p,zero,sizeof(zero),cudaMemcpyHostToDevice)==cudaSuccess;
+}
+
+// The decoder has synchronized the draft context. Invalidate on consumption
+// so a graph that did not produce a choice cannot reuse the last prediction.
+extern "C" __declspec(dllexport) bool moenet_draft_take(int *token, int *gap) noexcept {
+    if (!draft || !token || !gap) return false;
+    const Choice value = *draft->host;
+    *draft->host = {-1,-1};
+    if (value.token < 0 || value.token >= vocabulary || value.gap < 0 || value.gap > 100000) return false;
+    *token = value.token;
+    *gap = value.gap;
+    return true;
+}
+
+// Stable scratch and pinned host addresses also work on CUDA graph replay.
+// Count rows on-device, since a captured graph can run many times per launch
+// callback. Only the chosen token and integer score margin leave the head.
+void moenet_draft_project(int device, cudaStream_t stream, const int *tokens, const float *state,
+                          void *dst, int rows) {
+    if (!draft || device!=draft->device || !state || !dst)
+        throw std::runtime_error("missing or mismatched native draft context");
+    if (tokens) {
+        draft->input.project(tokens,state,rows,stream,static_cast<float *>(dst));
+        record<<<1,1,0,stream>>>(draft->counts.p,rows);
+    } else {
+        if (rows!=1) throw std::runtime_error("expected one draft decision");
+        draft->head.project(state,1,stream,static_cast<Choice *>(dst));
+        check(cudaMemcpyAsync(draft->host,dst,sizeof(Choice),cudaMemcpyDeviceToHost,stream),"read MTP decision");
+        record<<<1,1,0,stream>>>(draft->counts.p+1,1);
+    }
+    check(cudaGetLastError(),"record MTP rows");
+}
