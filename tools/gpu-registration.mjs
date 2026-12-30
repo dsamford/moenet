@@ -18,6 +18,7 @@ import {chooseChain,describeChain} from './gpu-chain-plan.mjs';
 import {chainParts,machineOf,runChain} from './gpu-chain-session.mjs';
 import {PeerSite,introduceMachines} from './gpu-peer-links.mjs';
 import {introduceFlash,waitFlashPeers} from './flash-peer-links.mjs';
+import {automaticProbe,flashDiscovery,receiveFlashAssignment} from './flash-discovery.mjs';
 import {isNative,layerTime,measuredLayers,peerWorkers,siteChoice,workerLabel,workerSummary} from '../runtime/wan/gpu-native.mjs';
 import {requireTimings} from '../runtime/wan/gpu-cards.mjs';
 import {testCards} from '../runtime/wan/gpu-selftest.mjs';
@@ -416,7 +417,34 @@ export async function joinFlash({state=defaultState,config,snapshot,options,keep
   }
 }
 
-export async function startServer(opts,{modelRoot=join(home,'models','phase0'),sendFiles=sendLayers,sendLayer=sendLayerFiles,run=runSite,probe=placementDevices,prepare=prepareCache,prepareLayers=prepareLayerCache,resolveLocal=localWorkers,marks=cardMarks,testLocal=testCards,beating,runFlash=runFlashSite,time=layerTime,log=console.log}={}) {
+// Offering capacity authorizes just this enrolled coordinator to choose the
+// subset that fits. Local trust settings and the worker lock stay on this host.
+export async function connectFlash({state=defaultState,config,signal,keep=true,onResult},hooks={}) {
+  const {probe=flashProbe,log=console.error,beating}=hooks;
+  if(!config||config.coordinator!==false||!config.site||config.listen||config.next||config.approvedFingerprint)
+    throw Error('Automatic Flash requires local worker settings without a fixed route');
+  const {request,host,port,pin}=await json(join(state,'enrollment.json')).catch(()=>{throw Error('Enroll this worker first');});
+  const unlock=await lockWorker(state,'Flash capacity',{log,...hooks.lock});
+  let socket,assignment;
+  try {
+    const inventory=await automaticProbe(config,state,probe,signal);
+    // Qualify the real card before advertising it. Cache hits are tied to
+    // this device, bin directory, driver and the exact tested binaries.
+    const plan={devices:inventory.devices.map(d=>({...d,site:config.site,deviceId:d.id}))};
+    await qualifyFlashSite({config,plan,state,signal,probe,log});
+    signal?.throwIfAborted();
+    const keys=await credentials(join(state,'worker-tls'),'linux');
+    const link=await dial({host,port,signal},pin,keys,false,undefined,undefined,flashAlpn);
+    socket=link.socket;
+    assignment=await receiveFlashAssignment({config,state,id:workerId(request),...link,inventory,probe,signal,log,put,get,beat,beating});
+  } finally {socket?.destroy();await unlock();}
+  const {snapshot,options,fingerprint}=assignment;
+  const assigned={...config,approvedFingerprint:fingerprint};
+  if(snapshot.sites.length===2) assigned.peerLinks=false;
+  return joinFlash({state,config:assigned,snapshot,options,keep,signal,onResult},hooks);
+}
+
+export async function startServer(opts,{modelRoot=join(home,'models','phase0'),sendFiles=sendLayers,sendLayer=sendLayerFiles,run=runSite,probe=placementDevices,prepare=prepareCache,prepareLayers=prepareLayerCache,resolveLocal=localWorkers,marks=cardMarks,testLocal=testCards,beating,runFlash=runFlashSite,flashProbe:probeFlash=flashProbe,time=layerTime,log=console.log}={}) {
   const model=gpuModel(opts.profile),{id:profile}=model;
   const state=resolve(opts.state??defaultState);
   await privateDir(state);
@@ -483,6 +511,7 @@ export async function startServer(opts,{modelRoot=join(home,'models','phase0'),s
         idleUntil:live.get(id)?.idleUntil,transfer:live.get(id)?.transfer,layerCounts:live.get(id)?.layerCounts,progress:live.get(id)?.progress,last:last.get(id),
         ...(live.get(id)?.chain&&{moreMachines:true,speed:live.get(id).speed}),...(live.get(id)?.peerLinks&&{peerLinks:true})})),
       ...(flash.status().length&&{flash:flash.status()}),
+      ...(discovery.status().length&&{flashOffers:discovery.status()}),
       ...(flashRun&&{flashRun:{...flashRun}}),
       ...(pool.status()&&{flashResident:pool.status()}),
       ...(chain&&{chain:{machines:chain.ids,layerCounts:chain.plan.layerCounts,unused:chain.plan.unused}})};
@@ -710,15 +739,61 @@ export async function startServer(opts,{modelRoot=join(home,'models','phase0'),s
 
   // Flash uses this port and the enrollment of the workers. Its cards must be free,
   // so a loaded Nano session has to be released first, and Nano waits for Flash.
-  const flash=flashDesk({put,get,beat,beating,log,introduce:opts['peer-links']?introduceFlash:undefined,
+  const discovery=flashDiscovery({put,get,beat,beating,log,busy:id=>stopped||live.has(id)||flash.has(id)});
+  const flash=flashDesk({put,get,beat,beating,log,offer:discovery.offer,introduce:opts['peer-links']?introduceFlash:undefined,
     run:(config,snapshot,options,dependencies)=>runFlash(config,snapshot,options,{...dependencies,pool,owner:config.worker}),
     prove(socket,id) {
       const cert=socket.authorized&&socket.getPeerX509Certificate();
       if(!cert||!cert.checkHost(clientName,{subject:'never',wildcards:false})||members.get(id)?.fingerprint!==sha(cert.raw))
         throw Error('Unregistered worker');
     },
-    busy:(id,list)=>live.has(id)?'Release the Nano session first and end the Nano worker on this machine':gpuConflict(list),
+    busy:(id,list)=>live.has(id)?'Release the Nano session first and end the Nano worker on this machine':
+      discovery.has(id)?'Release the earlier Flash offer first':gpuConflict(list),
     classify:(socket,read,id)=>classifyLink(socket,read,links,[id,members.get(id).fingerprint],true)});
+  // Keep the previous assignment for resident requests. A change in the
+  // placement policy or worker identities needs a new set of live offers.
+  let residentRoute;
+  async function startAutomatic({settings,trial,out,cwd}) {
+    if(running) throw Error('Release the loaded session before a Flash session');
+    const [local,policy]=await Promise.all([settings,trial].map(localJson));
+    if(!local?.site||local.coordinator!==true||local.listen||local.next||local.worker||local.approvedFingerprint)
+      throw Error('Automatic Flash requires coordinator settings without a fixed route');
+    if(cwd) for(const key of ['bin','decoderBin','modelDir']) if(local[key]) local[key]=resolve(cwd,local[key]);
+    const key=JSON.stringify([policy,local.site,local.workers,local.devices,local.modelDir,local.vramLimit,local.manifestSha256]);
+    const run={id:fresh(),status:'running',phase:'planning'};
+    await trackFlash(run,out,async()=>{
+      let assignment=residentRoute?.key===key?residentRoute.assignment:undefined;
+      const matches=(a)=>flash.status().filter(w=>a.ids[w.site]===w.id&&w.fingerprint===a.session.fingerprint);
+      if(!assignment||matches(assignment).length!==Object.keys(assignment.ids).length) {
+        if(flash.status().length||pool.occupied) throw Error('Release the previous Flash session before replanning');
+        const inventory=await automaticProbe(local,state,probeFlash,undefined,budget.vramLimitBytes);
+        assignment=await discovery.assign(policy,local,inventory,run);
+        residentRoute={key,assignment};
+      }
+      const {route:{snapshot,options},ids,session}=assignment;
+      const {plan}=flashRoute(snapshot,options);
+      const config=enrolledFlashConfig({...local,workers:ids,approvedFingerprint:session.fingerprint},plan,budget.vramLimitBytes,resolved);
+      run.fingerprint=session.fingerprint;
+      run.workers=Object.values(ids);
+      run.phase='loading';
+      const start=Date.now(),seen=new Set();
+      for(;;) {
+        if(stopped) throw Error('The registration server is stopping');
+        const current=matches(assignment);
+        for(const w of current) seen.add(w.id);
+        if(current.length<seen.size||current.some(w=>w.status==='leaving')) throw Error('Flash worker disconnected during loading');
+        if(current.length===run.workers.length&&current.every(w=>w.status==='ready')) break;
+        if(Date.now()-start>(current.length===run.workers.length?flashWaitMs:60000)) throw Error('Timed out waiting for Flash workers');
+        await pause(100);
+      }
+      const entry=flash.pick(session,config);
+      config.worker=run.worker=entry.id;
+      run.phase='inference';
+      const result=await flash.start(entry,config,snapshot,options);
+      return {config,result:{...result,automaticRoute:{snapshot,options}}};
+    });
+    return {...run};
+  }
   async function startFlash({route,settings,out,track,cwd}) {
     if(running) throw Error('Release the loaded session before a Flash session');
     const [{snapshot,options},local]=await Promise.all([route,settings].map(localJson));
@@ -731,10 +806,17 @@ export async function startServer(opts,{modelRoot=join(home,'models','phase0'),s
     const entry=flash.pick(session,config);
     config.worker=entry.id;
     if(entry.entries) config.workers=Object.fromEntries(entry.entries.map(e=>[e.site,e.id]));
-    if(running) throw Error('Release the loaded session before a Flash session');
-    running='flash';
     const run={id:fresh(),worker:entry.id,...(entry.entries&&{workers:entry.entries.map(e=>e.id)}),
       fingerprint:session.fingerprint,status:'running'};
+    await trackFlash(run,out,async()=>{
+      if(stopped||entry.socket.destroyed) throw Error('Flash worker connection closed');
+      return {config,result:await flash.start(entry,config,snapshot,options)};
+    });
+    return track?{...run}:'Starting Flash with worker '+entry.id+', '+describeLink(entry.path.link)+'. The report goes to '+out;
+  }
+  async function trackFlash(run,out,execute) {
+    if(stopped||running) throw Error('Release the loaded session before a Flash session');
+    running='flash';
     const admitted=Promise.withResolvers();
     const task=(async()=>{
       const fd=await open(out,'wx',0o600);
@@ -744,12 +826,12 @@ export async function startServer(opts,{modelRoot=join(home,'models','phase0'),s
       admitted.resolve();
       let short;
       try {
-        if(stopped||entry.socket.destroyed) throw Error('Flash worker connection closed');
-        const result=await flash.start(entry,config,snapshot,options);
+        const {config,result}=await execute();
         short=flashShort(config,result);
         await fd.writeFile(JSON.stringify({...result,runId:run.id,completed:!short},null,2)+'\n');
       } finally {await fd.close();}
       run.status=short?'incomplete':'completed';
+      if(run.phase) run.phase=run.status;
       log((short??'Finished Flash session')+', report '+out);
     })();
     // Signal admission only after exclusive report creation. The background
@@ -759,7 +841,6 @@ export async function startServer(opts,{modelRoot=join(home,'models','phase0'),s
       log('Flash session failed. '+format(e));
     }).finally(()=>{running=undefined;flashTask=undefined;});
     await Promise.race([admitted.promise,task]);
-    return track?{...run}:'Starting Flash with worker '+entry.id+', '+describeLink(entry.path.link)+'. The report goes to '+out;
   }
 
   async function command(message) {
@@ -768,6 +849,7 @@ export async function startServer(opts,{modelRoot=join(home,'models','phase0'),s
     if(command==='stop') return 'Stopping registration server';
     if(stopped) throw Error('The registration server is stopping');
     if(command==='flash') return startFlash(message);
+    if(command==='flash-auto') return startAutomatic(message);
     if(command==='flash-status') {
       if(!flashResults.has(id)) throw Error('Unknown Flash request');
       return {...flashResults.get(id)};
@@ -807,6 +889,7 @@ export async function startServer(opts,{modelRoot=join(home,'models','phase0'),s
     if(!m) throw Error('Unknown worker');
     if(command==='revoke') {
       members.delete(id);
+      discovery.drop(id);
       live.get(id)?.socket.destroy();
       await Promise.all([flash.drop(id,'revoked'),save(file,{request:m.request,revoked:true})]);
       if(pool.owns(id)) {
@@ -816,6 +899,7 @@ export async function startServer(opts,{modelRoot=join(home,'models','phase0'),s
       return 'Revoked '+id;
     }
     if(command==='release') {
+      if(discovery.has(id)){discovery.drop(id);return 'Releasing Flash offer '+id;}
       if(pool.owns(id)&&running==='flash') throw Error('Flash session is running');
       if(flash.has(id)) {
         if(flash.status().some(w=>w.id===id&&w.status==='running')) throw Error('Flash session is running');
@@ -983,7 +1067,7 @@ export async function startServer(opts,{modelRoot=join(home,'models','phase0'),s
     const gone=Promise.withResolvers();
     // Reading the folder took a moment. Only this check, right before the entry, counts.
     if(live.has(id)) throw Error('Unregistered or already connected worker');
-    if(flash.has(id)) {
+    if(flash.has(id)||discovery.has(id)) {
       const reason='This worker waits with a Flash route. End that first';
       last.set(id,reason);
       log('Refused '+id+'. '+reason);

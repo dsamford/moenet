@@ -1,0 +1,111 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import {readFileSync} from 'node:fs';
+import {assembleFlash,sanitizeFlashProbe,validateFlashAssignment} from '../tools/flash-auto.mjs';
+import {flashRoute} from '../runtime/wan/flash-runtime.mjs';
+
+const manifestSha256='a7'.repeat(32),GiB=2**30;
+const policy={manifestSha256,epoch:1,context:32768,relay:true,include:['p620','lab'],rows:8,pipeline:12};
+const config={site:'p620',coordinator:false,manifestSha256};
+function probes() {
+  const {sites}=JSON.parse(readFileSync(new URL('../examples/flash-mi50.json',import.meta.url)));
+  for(const s of sites) {
+    s.manifestSha256=manifestSha256;
+    s.devices.forEach((d,i)=>{d.pci='0000:'+String(i+1).padStart(2,'0')+':00.0';});
+  }
+  sites[1].devices[0].flashLayerMs={8:12,16:23};
+  sites[1].devices[0].vramLimitBytes=14*GiB;
+  return sites;
+}
+
+test('the enrolled inventory has a bounded, explicit GPU schema',()=>{
+  const [coordinator,p620,lab]=probes();
+  assert.deepEqual(sanitizeFlashProbe(coordinator,{coordinator:true}),coordinator);
+  assert.deepEqual(sanitizeFlashProbe(lab),lab);
+  const raw=structuredClone(p620);
+  raw.devices[0].pci='00000000:E3:00.0';
+  const clean=sanitizeFlashProbe(raw);
+  assert.equal(clean.devices[0].pci,'0000:e3:00.0');
+  raw.devices[0].worker.arch='invalid';
+  raw.devices[0].flashLayerMs[8]=999;
+  assert.equal(clean.devices[0].worker.arch,'gfx906');
+  assert.deepEqual(clean.devices[0].flashLayerMs,{8:12,16:23});
+  for(const mutation of [
+    p=>p.id='../lab',p=>p.host='private',p=>p.devices=[],p=>p.manifestSha256='wrong',
+    (p,d)=>p.devices.push({...d,id:'Vulkan1'}),(p,d)=>p.devices.push({...d,pci:'0000:04:00.0'}),
+    (p,d)=>d.id='Vulkan01',(p,d)=>delete d.pci,(p,d)=>d.pci='invalid',(p,d)=>d.pci='0000:01:ff.0',
+    (p,d)=>d.freeBytes=0,(p,d)=>d.freeBytes=NaN,(p,d)=>d.totalBytes=d.freeBytes-1,
+    (p,d)=>d.vramLimitBytes=-1,(p,d)=>d.flashLayerMs={4:1},(p,d)=>d.flashLayerMs={8:Infinity},
+    (p,d)=>d.layerMs=1,(p,d)=>d.key='credential',(p,d)=>d.worker.path='local',
+    (p,d)=>d.worker.backend='unknown',(p,d)=>d.worker.arch='sm_89',(p,d)=>d.worker.expertIpc='yes'
+  ]) {
+    const probe=structuredClone(p620);
+    mutation(probe,probe.devices[0]);
+    assert.throws(()=>sanitizeFlashProbe(probe));
+  }
+});
+
+test('manual and connected Flash plans use the same inventories, timings, caps and formats',()=>{
+  const input=probes(),snapshot=structuredClone(input);
+  const links={p620:{class:'internet',rttMs:45,upMbps:200,downMbps:1000}};
+  const route=assembleFlash({...policy,links},input.map((p,i)=>sanitizeFlashProbe(p,{coordinator:!i})));
+  links.p620.rttMs=1;
+  assert.equal(route.options.links.p620.rttMs,45);
+  assert.deepEqual(input,snapshot);
+  assert.deepEqual(JSON.parse(JSON.stringify(route)),route);
+  assert.deepEqual(route.options.formats,{wan:'int8',lan:'float32'});
+  const old=structuredClone(input);
+  old[1].modelDir='private';old[1].devices[0].worker.key='secret';old[1].devices[0].layerMs=99;
+  assert.deepEqual(assembleFlash({...policy,links:route.options.links},old),route);
+  const gpu=route.snapshot.sites[1].devices[0];
+  assert.equal(gpu.vramLimitBytes,14*GiB);
+  assert.equal(gpu.layerMs,12);
+  assert.equal(assembleFlash({...policy,rows:16},input).snapshot.sites[1].devices[0].layerMs,23);
+  const {session}=flashRoute(route.snapshot,route.options);
+  const agreed=validateFlashAssignment(config,input[1],{...route,fingerprint:session.fingerprint});
+  assert.equal(agreed.session.fingerprint,session.fingerprint);
+  assert.deepEqual(agreed.session.sites.map(s=>s.id),['coordinator','p620','lab']);
+  const mi50=agreed.plan.devices.find(d=>d.site==='p620');
+  assert.equal(mi50.worker.arch,'gfx906');
+  assert.equal(mi50.budgetBytes,14*GiB);
+  assert.ok(mi50.firstLayer<=mi50.lastLayer);
+  assert.throws(()=>assembleFlash({...policy,links:{p620:{host:'private'}}},input),/link estimates/);
+});
+
+test('a remote assignment cannot change the local inventory, policy, role, endpoints or model',()=>{
+  const input=probes(),probe=input[1],route=assembleFlash(policy,input);
+  for(const mutation of [
+    r=>r.options.relay=false,r=>r.options.manifestSha256='0'.repeat(64),
+    r=>r.snapshot.sites.reverse(),r=>r.snapshot.sites[1].id='wrong',
+    r=>r.snapshot.sites[1].devices=[],r=>r.snapshot.scratchBytes=0,r=>r.snapshot.mtp=false,
+    r=>r.snapshot.context=65536,r=>r.snapshot.rollback=3,r=>r.options.next='unexpected',
+    r=>r.snapshot.sites[2].listen={},r=>r.options.links={lab:{host:'example.test'}},
+    r=>r.options.formats.path='private',r=>r.snapshot.sites[0].devices[0].worker.key='private',
+    (r,d)=>d.pci='0000:02:00.0',(r,d)=>d.id='Vulkan1',(r,d)=>d.freeBytes++,
+    (r,d)=>delete d.vramLimitBytes,(r,d)=>d.layerMs++,(r,d)=>d.worker.expertIpc=!d.worker.expertIpc,
+    (r,d)=>d.worker.arch='gfx1201'
+  ]) {
+    const modified=structuredClone(route);
+    mutation(modified,modified.snapshot.sites[1].devices[0]);
+    assert.throws(()=>validateFlashAssignment(config,probe,modified),String(mutation));
+  }
+  const invalid=extra=>validateFlashAssignment({...config,...extra},probe,route);
+  for(const change of [{coordinator:true},{site:'other'},{listen:{}},{next:{}},{manifestSha256:'1'.repeat(64)},{maxContext:'unbounded'}])
+    assert.throws(()=>invalid(change));
+  assert.throws(()=>validateFlashAssignment(config,{...probe,manifestSha256:undefined},route),/manifest/);
+  assert.throws(()=>validateFlashAssignment(config,probe,{...route,fingerprint:'0'.repeat(64)}),/fingerprint/);
+  assert.throws(()=>invalid({approvedFingerprint:'1'.repeat(64)}),/fingerprint/);
+  assert.throws(()=>invalid({devices:['Vulkan2']}),/disabled GPU/);
+  assert.throws(()=>invalid({excludeDevices:['Vulkan0']}),/disabled GPU/);
+  assert.throws(()=>invalid({vramLimit:'Vulkan0=1GiB'}),/VRAM limit/);
+});
+
+test('the worker must own a stage and opt into contexts beyond 32768',()=>{
+  const input=probes();
+  const long=assembleFlash({...policy,context:65536},input);
+  assert.throws(()=>validateFlashAssignment(config,input[1],long),/context limit/);
+  assert.equal(validateFlashAssignment({...config,maxContext:65536},input[1],long).session.context,65536);
+  input[1].devices[0].freeBytes=GiB;
+  const omitted=assembleFlash({...policy,include:['lab']},input);
+  assert.throws(()=>validateFlashAssignment(config,input[1],omitted),/No active Flash assignment/);
+});

@@ -1,6 +1,6 @@
 // A Flash session over the connection of an enrolled worker, on the registration
-// port that Nano uses. The worker dials, loads its cards and then waits. Nothing
-// here starts work: each operator approves the fingerprint of the route first.
+// port that Nano uses. A worker may offer capacity first, or arrive with a
+// preapproved fingerprint. Only the coordinator can start an inference request.
 import {heartbeat} from './heartbeat.mjs';
 import {frames,isBeat,isReportFrame,reportFrame} from './run-report.mjs';
 import {limit} from './peer.mjs';
@@ -73,11 +73,13 @@ export function enrolledLink({socket,read,link,beat,beating,ready}) {
 const site=/^[A-Za-z0-9][A-Za-z0-9._-]{0,62}$/,digest=/^[a-f0-9]{64}$/;
 
 // The coordinator's side: which enrolled machines wait with a loaded Flash route.
-export function flashDesk({put,get,prove,classify,busy,beat,beating,run,log,introduce,loadTimeoutMs=loadMs}) {
+export function flashDesk({put,get,prove,classify,busy,beat,beating,run,log,introduce,offer,loadTimeoutMs=loadMs}) {
   const waiting=new Map();
   async function worker(socket,read) {
-    const {id,site:name,fingerprint,version,marks,peerLinks}=await get(read);
+    const message=await get(read);
+    const {id,site:name,fingerprint,version,marks,peerLinks}=message;
     prove(socket,id);
+    if(message.offer===1&&offer) return offer(socket,read,message);
     if(![1,2].includes(version)||typeof name!=='string'||!site.test(name)||typeof fingerprint!=='string'||!digest.test(fingerprint))
       throw Error('Invalid Flash request');
     if(marks!==undefined&&(!Array.isArray(marks)||!marks.length||marks.length>flashMaxRemote||

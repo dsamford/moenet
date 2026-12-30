@@ -105,12 +105,12 @@ export function checkFlashBudget(cards,workers,gpus,inventory,caps={}) {
 }
 
 // Bind local physical PCI addresses a second time after model hashing.
-export async function flashProbe({bin,site,vramLimit,devices},coordinator,signal) {
+export async function flashProbe({bin,site,vramLimit,devices,excludeDevices},coordinator,signal) {
   const info=join(bin,'moenet-vulkan-info'+(process.platform==='win32'?'.exe':''));
   const {stdout}=await promisify(execFile)(info,[],{windowsHide:true,timeout:60000,env:nativeEnvironment(),signal});
   const table=JSON.parse(stdout);
   if(table?.kind!=='moenet-vulkan-info-v1') throw Error('Bad Flash Vulkan probe');
-  return flashInventory({site,vramLimit,devices},coordinator,(await deviceMemory(table)).devices,await nativeInventory(bin,signal));
+  return flashInventory({site,vramLimit,devices,excludeDevices},coordinator,(await deviceMemory(table)).devices,await nativeInventory(bin,signal));
 }
 
 // Keep the Flash roster restricted to its supported shapes. The general
@@ -126,10 +126,14 @@ function flashCard(g,role,platform) {
   return known;
 }
 
-export function flashInventory({site,vramLimit,devices},coordinator,gpus,inventory,platform=process.platform) {
+export function flashInventory({site,vramLimit,devices,excludeDevices=[]},coordinator,gpus,inventory,platform=process.platform) {
   const caps=parseVramLimit(vramLimit??'auto');
   const role=coordinator?'windows':'linux';
-  const ids=devices??gpus.filter(g=>flashCard(g,role,platform)).map(g=>g.id);
+  // An excluded card can be fully occupied or lack a loaded native plugin.
+  // Do not require a binding or a memory reading for it at discovery.
+  if(!Array.isArray(excludeDevices)||(Array.isArray(devices)&&devices.some(id=>excludeDevices.includes(id))))
+    throw Error('Conflicting Flash device selection');
+  const ids=devices??gpus.filter(g=>!excludeDevices.includes(g.id)&&flashCard(g,role,platform)).map(g=>g.id);
   if(!Array.isArray(ids)||!ids.length||!ids.every(id=>typeof id==='string'&&/^Vulkan(0|[1-9]\d*)$/.test(id))||
      new Set(ids).size!==ids.length||ids.length>(coordinator?1:flashMaxRemote)) throw Error('Invalid local Flash device list');
   const workers=matchNative(ids.map(id=>({id,backend:'native',experts:'int8'})),gpus,inventory);
