@@ -1,0 +1,177 @@
+// The operator's choice of segment worker for each local GPU. A site decides
+// only for its own cards. The network protocol keeps the Vulkan device names,
+// so the peer can use another worker or an older release.
+import {execFile} from 'node:child_process';
+import {createHash} from 'node:crypto';
+import {createReadStream,existsSync} from 'node:fs';
+import {readFile} from 'node:fs/promises';
+import {join} from 'node:path';
+import {promisify} from 'node:util';
+import {gpuBin,bundleFile} from './gpu-bin.mjs';
+import {nativeEnvironment} from './gpu-env.mjs';
+import {pciAddress} from './gpu-memory.mjs';
+import {nativeExperts} from './gpu-model.mjs';
+
+export const nativeWorker=(platform=process.platform)=>'moenet-segment-native'+(platform==='win32'?'.exe':'');
+const libraryName=(backend,platform)=>platform==='win32'?'moenet_'+backend+'.dll':'libmoenet_'+backend+'.so';
+const backends=['hip','cuda','sycl'];
+// Expert input formats. Only NVFP4 has a kernel path of its own. Its name in the
+// device's own list is the test for the hardware, never a product name.
+const nvfp4Path='fp4';
+
+function perDevice(value,choices,devices,option) {
+  if(choices.includes(value)) return Object.fromEntries(devices.map(d=>[d,value]));
+  const result={};
+  for(const item of String(value).split(',')) {
+    const [id,choice,...extra]=item.split('=');
+    if(!devices.includes(id)||!choices.includes(choice)||extra.length||Object.hasOwn(result,id))
+      throw Error('Expected '+option+' '+choices.join(' or ')+', or one per local GPU such as '+
+        option+' '+devices.map(d=>d+'='+choices[1]).join(','));
+    result[id]=choice;
+  }
+  return result;
+}
+
+// Resolve --backend and --experts to one entry per local GPU, in device order.
+// Cards that a list omits keep the default worker.
+export function workerChoice({backend,experts},devices) {
+  const chosen=backend===undefined?{}:perDevice(backend,['vulkan','native'],devices,'--backend');
+  if(experts!==undefined&&!Object.values(chosen).includes('native')) throw Error('--experts requires --backend native');
+  const formats=experts===undefined?{}:perDevice(experts,['int8','nvfp4'],devices,'--experts');
+  if(String(experts).includes('=')) for(const id of Object.keys(formats))
+    if(chosen[id]!=='native') throw Error('--experts requires --backend native on '+id);
+  return devices.map(id=>chosen[id]==='native'?{id,backend:'native',experts:formats[id]??'int8'}:{id,backend:'vulkan'});
+}
+
+// The native GGUF reader has no IQ2 decoder. Reject unsupported combinations
+// before probing a card or transferring weights, including the implicit IQ2 default.
+function checkedWorkers(workers,profile) {
+  if(workers.some(isNative)&&!nativeExperts(profile))
+    throw Error('Native workers require --profile mxfp4 or --profile mxfp4-q8 on both sites. Use --backend vulkan for iq2.');
+  return workers;
+}
+
+export function siteChoice(config) {
+  const devices=config.site==='windows'?[config.windowsDevice]:config.linuxDevices;
+  return checkedWorkers(workerChoice(config,devices),config.profile);
+}
+
+// List native devices without loading a model.
+export async function nativeInventory(bin=gpuBin()) {
+  const exe=join(bin,nativeWorker());
+  if(!existsSync(exe)) throw Error('This installation has no native GPU worker. Use --backend vulkan');
+  const {stdout}=await promisify(execFile)(exe,['--devices'],{windowsHide:true,timeout:60000,env:nativeEnvironment()});
+  const info=JSON.parse(stdout);
+  if(info?.kind!=='moenet-native-info-v1'||!Array.isArray(info.backends)) throw Error('Invalid native GPU inventory');
+  return info;
+}
+
+async function sha256(path) {
+  const hash=createHash('sha256');
+  for await(const b of createReadStream(path)) hash.update(b);
+  return hash.digest('hex');
+}
+
+// Identify the exact files. A packaged release must match its own manifest.
+export async function nativeFiles(backend,{bin=gpuBin(),bundle=bundleFile,platform=process.platform}={}) {
+  const pinned=existsSync(bundle)?JSON.parse(await readFile(bundle,'utf8')).sha256:undefined;
+  const result={};
+  for(const [key,name] of [['worker',nativeWorker(platform)],['library',libraryName(backend,platform)]]) {
+    const path=join(bin,name);
+    if(!existsSync(path)) throw Error('Missing native GPU file '+name);
+    result[key]=await sha256(path);
+    if(pinned&&pinned['bin/'+name]!==result[key]) throw Error('File checksum mismatch bin/'+name);
+  }
+  return result;
+}
+
+function candidates(inventory) {
+  const found=[],problems=[];
+  for(const {backend,error,devices} of inventory.backends) {
+    if(!backends.includes(backend)) continue; // The CPU reference is never a live worker.
+    if(error||!Array.isArray(devices)) {problems.push(backend+': '+(error||'no device list'));continue;}
+    if(!devices.length) problems.push(backend+': no supported device');
+    for(const d of devices) {
+      if(!Number.isSafeInteger(d.index)||d.index<0||!Array.isArray(d.paths)) throw Error('Invalid native GPU inventory');
+      const pci=pciAddress(d.deviceId);
+      if(pci) found.push({...d,backend,pci});
+      else problems.push(backend+': device '+d.index+' has no PCI address');
+    }
+  }
+  return {found,problems};
+}
+
+// Vulkan and native ordinals are unrelated. Join them by PCI address only, so
+// two cards of one model cannot be exchanged.
+export function matchNative(choice,vulkan,inventory) {
+  const {found,problems}=candidates(inventory);
+  return choice.map(entry=>{
+    if(entry.backend!=='native') return entry;
+    const {id,experts}=entry,matches=vulkan.filter(g=>g.id===id);
+    if(matches.length!==1) throw Error('Vulkan does not list '+id);
+    const [{name,deviceId}]=matches,pci=pciAddress(deviceId);
+    if(!pci) throw Error('Vulkan reports no PCI address for '+id+', so its native device is unknown. Use --backend vulkan');
+    const native=found.filter(d=>d.pci===pci);
+    if(!native.length) throw Error(id+' ('+name+') is visible to Vulkan but not to a native backend'+
+      (problems.length?' ('+problems.join(', ')+')':'')+'. Check its GPU runtime or use --backend vulkan');
+    if(native.length>1) throw Error('More than one native device matches '+id);
+    const [{backend,paths,arch,driver,index}]=native;
+    const path=experts==='nvfp4'?paths.find(p=>p===nvfp4Path):paths.find(p=>!p.startsWith(nvfp4Path));
+    if(!path) throw Error(experts==='nvfp4'?
+      'NVFP4 expert inputs need a Blackwell GPU with FP4 matrix units. '+id+' ('+name+', '+arch+') has none. Use --experts int8':
+      'No int8 kernel path for '+id);
+    // A worker reads only the entry of its own card. The others name a missing device.
+    const ordinal=Number(id.slice(6)),slots=Array(ordinal+1).fill(65535);
+    slots[ordinal]=index;
+    return {id,backend,path,experts,arch,driver,index,slots:slots.join(',')};
+  });
+}
+
+// Everything a launch and a report need, for every local GPU of a site.
+// Sites without a native card run no extra program.
+export async function resolveWorkers(config,vulkan,{inventory=nativeInventory,files=nativeFiles}={}) {
+  const choice=siteChoice(config);
+  if(choice.every(w=>w.backend==='vulkan')) return choice;
+  const workers=matchNative(choice,await vulkan(),await inventory()),hashes={};
+  for(const {backend} of workers) if(backend!=='vulkan') hashes[backend]??=await files(backend);
+  return workers.map(w=>w.backend==='vulkan'?w:{...w,sha256:hashes[w.backend]});
+}
+
+export const isNative=worker=>worker?.backend==='native'||backends.includes(worker?.backend);
+
+// The public part, sent to the coordinator and written into reports.
+export function workerSummary({id,backend,path,experts,arch,driver,sha256}) {
+  return backend==='vulkan'?{id,backend}:{id,backend,path,experts,arch,driver,sha256};
+}
+
+export function workerLabel({id,backend,path,experts,arch,sha256}) {
+  return id+' '+(backend==='vulkan'?'Vulkan worker':
+    'native '+backend+' worker ('+arch+', path '+path+', '+experts+' expert inputs, library SHA-256 '+sha256.library+')');
+}
+
+// Older workers announce nothing. Accept only the known fields of newer ones.
+export function peerWorkers(value,devices,profile) {
+  if(value===undefined) return devices.map(id=>({id,backend:'unreported'}));
+  const word=s=>typeof s==='string'&&/^[\x20-\x7e]{1,64}$/.test(s);
+  const hash=s=>typeof s==='string'&&/^[a-f0-9]{64}$/.test(s);
+  if(!Array.isArray(value)||value.length!==devices.length) throw Error('Invalid GPU worker list');
+  const workers=value.map((w,i)=>{
+    if(w?.id!==devices[i]) throw Error('Wrong GPU worker order');
+    if(w.backend==='vulkan') return workerSummary(w);
+    if(!backends.includes(w.backend)||!word(w.path)||!['int8','nvfp4'].includes(w.experts)||!word(w.arch)||
+       (w.driver!==''&&!word(w.driver))||!hash(w.sha256?.worker)||!hash(w.sha256?.library)) throw Error('Invalid native GPU worker');
+    return workerSummary({...w,sha256:{worker:w.sha256.worker,library:w.sha256.library}});
+  });
+  return checkedWorkers(workers,profile);
+}
+
+// The launcher sets every variable, so the worker never chooses on its own.
+export function nativeVariables({backend,path,slots}) {
+  return {MNB_BACKEND:backend,MNB_PATH:path,MNB_DEVICE:slots};
+}
+
+// The worker names what it opened before it loads weights.
+export function confirmNative(line,device,{backend,path,index}) {
+  if(!line?.startsWith('MOENET_GPU_DEVICE '+device+' ')||!line.endsWith(' (native '+backend+' '+index+', path '+path+')'))
+    throw Error('The worker did not confirm native '+backend+' device '+index+' with path '+path+(line?'. It reported: '+line:''));
+}

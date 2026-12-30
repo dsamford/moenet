@@ -48,6 +48,50 @@ Vulkan and native device numbers can differ, and the JavaScript side starts ever
 `mnb_device_location`, which is what tells two equal cards apart. The fallback starts the
 untouched Vulkan worker before anything is read from the pipe. The CPU backend is never chosen automatically.
 
+These defaults matter only when somebody starts the worker by hand. In a session, `--backend native` makes the JavaScript
+side ([`gpu-native.mjs`](../runtime/wan/gpu-native.mjs)) read `--devices`, match every card by its PCI address, and set all
+three variables itself. Inherited `MNB_*` variables are removed. The worker must confirm backend, device and path on its
+`MOENET_GPU_DEVICE` line before the session starts, and nothing falls back. A backend without `mnb_device_location`
+cannot be used in a session. Options, model files and commands are in the
+[quickstart](gpu-quickstart.md#native-gpu-workers).
+
+**Peers.** The network protocol still names cards `Vulkan<N>`, so the other side may run anything, alpha.11 included. A site
+announces its workers (backend, path, expert format, file hashes) when it registers. An older server ignores the field, and
+an older worker is reported as `unreported`.
+
+**Memory in the planner.** Attention state is 1,280 bytes per position and block, as with Vulkan. A recurrent block takes
+`786,432 * (rollback + 2) + 67,584 * (rollback + rows + 4)` bytes, which is 8,902,656 with 7 positions and 16 rows. The
+formula is the HIP backend's allocation, and two R9700s in one session matched it to the byte. `MOENET_GPU_MEMORY` prints what
+a worker's backend allocated. The GPU runtime needs more around it. On an R9700 with 16 routed layers the total was up to
+656 MiB above the rest of the estimate, so the planner adds 768 MiB per native worker. With CUDA
+the worker used up to 516 MiB beyond its own buffers on an RTX 4090 under Linux (7 layers). On Windows and on an RTX 5090
+this is unmeasured.
+
+## Release files
+
+`runtime/backend/build-linux.sh` builds the Linux worker, `libmoenet_hip.so`, the CPU reference and the self-test into
+`.cache/linux-native`. It needs Docker and network access, but no GPU. The base image, Ubuntu's packages, AMD's signing key
+and the ROCm version are fixed in [`linux.Dockerfile`](../runtime/backend/linux.Dockerfile). Two builds from different folders and
+with different job counts gave identical files. The packager compares them with the SHA-256 values in
+[`package-binaries.py`](../tools/package-binaries.py), so after a change of the sources, build again and update those values.
+
+~~~bash
+bash runtime/backend/build-linux.sh      # CPUS=8 limits the load
+~~~
+
+A source checkout looks for the worker next to its [Vulkan build](linux-vulkan.md). To use the native one there:
+
+~~~bash
+cp .cache/linux-native/{moenet-segment-native,libmoenet_hip.so} "$HOME/.cache/moenet-phase0-vulkan/build/bin/"
+~~~
+
+The Windows files come from `runtime/backend/cuda/build.ps1` with `-Out .cache\windows-native`. They are not pinned, like the
+other Windows files built by the maintainer. The packager checks that worker and library are recent enough.
+
+At run time the Linux files need glibc 2.34, libstdc++ and the ROCm 10.1 runtime. The library looks for it in `/opt/rocm/lib`
+and `/opt/rocm/core-10.1/lib`, because the runtime package alone does not create the first. In a container with only
+`amdrocm-runtime10.1`, without a GPU, the library loaded. The Windows library contains the CUDA runtime.
+
 ## Paths
 
 Every backend starts with one **baseline** path that runs the whole model and uses only what all its targets have.
@@ -166,6 +210,9 @@ The rules since then:
   products and residual writes are each moved by one binary32 step had 0.5 such rows a run, like the reference on the same
   inputs (0.5; 24 runs). The binary32 copy, whose running sums are off by up to 2e-5, had 4.2 (48 runs). So clearly more
   jumps than the reference has are a hint of inaccurate sums, but not proof of a mistake.
+  HIP on an R9700, on the same 24 inputs: `matrix` 1.2 rows a run, in 12 of 24 runs, and `dot` 1.8, in 14 runs, against
+  0.5 in 8 runs for the reference. That is far from the binary32 copy, but probably above the reference. The rows are not
+  independent, so 24 runs cannot settle it.
 
 So at full size the proof consists of the single products, the steps, each block on real inputs, single rows against
 larger batches, rollbacks, and the wiring check. A first run on a new kind of card should also compare a whole session's
@@ -242,7 +289,7 @@ States: **tested** on that card, **path tested** (the same path ran correctly on
 | CUDA Ada sm_89 | tensor cores, int8 (`mma` 16x8x32) | yes (`dp4a`) | CUDA | matrix, dot, baseline | tested on an RTX 4090, see "CUDA backend" |
 | CUDA Hopper sm_90 | tensor cores, int8 (`mma` 16x8x32) | yes (`dp4a`) | CUDA | matrix, dot, baseline | compiled only |
 | CUDA Blackwell sm_100 | tensor cores, int8 (`mma` 16x8x32) | yes (`dp4a`) | CUDA | matrix, dot, baseline | compiled only |
-| CUDA Blackwell sm_120 (RTX 50) | tensor cores, int8 and FP4 | yes (`dp4a`) | CUDA | matrix, dot, baseline; by name: fp4 | compiled only |
+| CUDA Blackwell sm_120 (RTX 50) | tensor cores, int8 and FP4 | yes (`dp4a`) | CUDA | matrix, dot, baseline and explicit fp4 | **tested** on Windows RTX 5090 with synthetic blocks |
 | SYCL Xe1 Arc Alchemist (dg2) | XMX | yes (`dp4a`) | oneAPI | matrix, baseline | baseline: path tested on bmg_g21. matrix (8 outputs wide): compiled only |
 | SYCL Xe2 Battlemage bmg_g21 (Arc Pro B50) | XMX | yes (`dp4a`) | oneAPI | matrix, baseline | tested, see [`native-sycl.md`](native-sycl.md) |
 | SYCL Xe2 bmg_g31, Lunar Lake (lnl_m) | XMX | `dp4a` expected, not looked at | oneAPI | matrix, baseline | both paths tested on bmg_g21 |
@@ -250,7 +297,7 @@ States: **tested** on that card, **path tested** (the same path ran correctly on
 
 HIP self-test on an R9700, 2026-12-29, **passed on all three paths**: 438 checks with the small generated model, 342 with public
 blocks 20-22, 951 with calibrated blocks 12-19 and 192 with the calibrated last blocks 38-39. With the generated model at
-full size `matrix` and `dot` passed all checks; the run on `baseline` was cut off before the last block and the segment. All
+full size `matrix` and `dot` passed as well, and `baseline` passed its 143 checks in a run of its own. All
 22 errors planted in the HIP kernels were found, two of them only at full size.
 
 HIP attention searches every position held. Fourteen routed layers, 16 rows, moenet's Node client, back to back, median ms
@@ -261,6 +308,52 @@ per batch, one run each on a busy machine:
 | 0 | 20.8 | 19.6 |
 | 8,192 | 25.1 | 20.3 |
 | 14,336 | 28.1 | 18.3 |
+
+**HIP against the Vulkan worker of alpha.11.** The same fourteen layers plus the last blocks (`--tail`), a window of 32,768
+positions, moenet's Node client, one R9700. Two runs each in the order Vulkan, HIP, HIP, Vulkan, no other work on the AMD
+cards, but the CPU was busy with other jobs. Median ms per batch, both runs:
+
+| Rows | From position | HIP, back to back | Vulkan, back to back | HIP, after 40 ms idle | Vulkan, after 40 ms idle |
+|---|---|---|---|---|---|
+| 1 | 2,325 | 8.4, 8.5 | 7.8, 9.6 | 9.8, 9.8 | 13.5, 14.5 |
+| 4 | 2,025 | 11.0, 11.0 | 11.9, 12.6 | 12.0, 12.3 | 17.2, 19.6 |
+| 4 | 18,409 | 11.4, 12.1 | 13.6, 14.5 | 12.6, 12.7 | 22.1, 23.3 |
+| 4 | 30,697 | 11.1, 12.0 | 15.6, 19.9 | 12.2, 13.1 | 24.1, 24.5 |
+| 16 | 0 | 18.3, 18.8 | 24.5, 25.0 | 19.5, 20.2 | 32.9, 32.9 |
+| 16 | 16,384 | 18.7, 19.0 | 25.2, 25.3 | 20.1, 20.2 | 33.9, 34.9 |
+| 16 | 28,672 | 19.6, 19.6 | 26.2, 38.3 | 21.0, 21.2 | 35.1, 37.8 |
+
+So with one row back to back and a short text HIP is not faster. Generation has pauses between batches, so there the
+columns after idle time count. An earlier pair of runs gave the same picture.
+
+**One hour of repeated requests** on one R9700: 360 requests, 163,215 batches with prompts of 4,096 and 14,000 rows and
+rollbacks. Every request gave the same bits as the first of its length. The memory of the card and of the process did not grow.
+
+**Whole sessions with the release files.** Two R9700s served as the Linux site, with registration, `--resident`, `--tail`,
+16,384 prompt tokens, 16 rows and depth 12, over a simulated link of 42 ms and 265 Mbit/s. The coordinator and its first
+routed layers ran with Vulkan on the first of the two cards, not on a Windows PC. Other jobs ran on the machine. These are
+the requests with 256 output tokens, two each with `mxfp4` and one each with `mxfp4-q8`.
+Both directions share the simulated bandwidth, which limits the prompt more than a real link of that speed would:
+
+| Model files | Linux workers | Prompt, tok/s | 256 output tokens, tok/s |
+|---|---|---|---|
+| `mxfp4` | HIP | 612-622 | 25.7-26.7 |
+| `mxfp4` | Vulkan | 495-528 | 19.5-19.8 |
+| `mxfp4-q8` | HIP | 613 | 28.1 |
+| `mxfp4-q8` | Vulkan | 446 | 19.7 |
+
+With each set of files, HIP and Vulkan gave the same token at all 256 prompt checkpoints and the same output, for two prompts
+with 16 and 256 output tokens. The logits do differ. The gap between the two best tokens changed by 0.13 to 0.15 in the median
+and by up to 2.7, while the closest choice in these texts had a gap of 0.3. No hash is equal, and another text can end
+differently after a close choice. Repeating both prompts in a resident `mxfp4` session gave identical bits.
+Without `--tail` the tokens were the same again, with 416 (HIP) and 402 tok/s (Vulkan) for the prompt, because full replies fill
+this link, and 26.0 and 18.5 tok/s for the output.
+
+**An unmodified alpha.11 coordinator with HIP workers** (same set-up, `mxfp4`, two requests each with 16 and 256 output tokens
+in one resident session): the same tokens and the same bits as with the new coordinator, and the same tokens as its own
+Vulkan session. HIP reached 615-630 tok/s for the prompt and 27.0-27.9 for the output, Vulkan 409-442 and 18.9-19.3. The
+Vulkan session ran later, with other jobs on the neighbouring cards. The Windows program itself was not part of this test:
+its JavaScript ran on Linux with a Linux build of the decoder.
 
 The AMD paths ran only on an R9700, with 32 lanes per wave. Targets whose dot product is another instruction (`sdot4`)
 count as compiled only for that path, and so do Vega 20 and CDNA altogether, because they have only 64-lane waves.
@@ -290,7 +383,7 @@ Where this comes from:
 
 `runtime/backend/cuda/build.sh OUTPUT_DIR` builds one library with code for sm_80, 86, 89, 90, 100 and 120a, and PTX that the
 driver compiles for other cards. It needs CUDA toolkit 13.x in a container, and no card. `build.ps1` does the same on Windows
-and also builds the self-test. **It has not been run on Windows yet**: see [native-windows.md](native-windows.md).
+and also builds the self-test. See the [Windows build and verification notes](native-windows.md).
 
 Paths: `matrix` (int8 `mma`, the default), `dot` (`dp4a`) and `baseline` (plain integer arithmetic). They share one weight
 layout and differ only in how the integer sums are formed. No path uses FP8.
@@ -317,24 +410,30 @@ The path `fp4` gives the experts NVFP4 inputs and multiplies on the FP4 tensor c
   more memory, and the conversion needs none beyond that. On an RTX 4090, with the emulated path.
 - A pass says that the kernels compute what is specified, not that the model stays accurate with 4-bit inputs.
 
-Self-test on an RTX 4090, 2026-12-29, **passed on all three int8 paths**: 423 checks with the generated model at small and at
-full size, 279 each with the public and the calibrated Q8_0 weights (blocks 12-13, recorded inputs), and 165 with calibrated
-block 17. In detail:
+Self-test on an RTX 4090, 2026-12-29, with the current rules, **passed on all three int8 paths**: 438 checks with the small
+generated model, 429 at full size, 285 each with the public and the calibrated Q8_0 weights (blocks 12-13, recorded inputs),
+951 with calibrated blocks 12-19 and 192 with the last two blocks, 38-39. In detail:
 - Single products and steps are off by 9e-7 at most. Input codes, repeated runs, single rows and rollbacks are bit-identical.
 - Some composite results are above 1e-3 and pass only with the proof by steps. In all proofs the chained steps give exactly
   the result of the fused kernels.
-- The sm_80 and sm_86 code and the PTX, compiled by the driver, also pass the 423 checks on this card.
-- 26 errors planted one at a time in the CUDA kernels were all found, three of them only at full size or with 96 experts.
+- The sm_80 and sm_86 code and the PTX, compiled by the driver, also pass the small model on this card.
+- 33 errors planted one at a time in the CUDA kernels were all found, three of them only at full size or with 96 experts. Two
+  of them sit where the last write of a block shares a launch with the first read of the next. Every block alone passes with
+  them; the wiring check and the limits for the whole small model find them. Only the 7 newest errors ran on the current kernels.
 
-Path `fp4`, **emulated on the RTX 4090**, against its own reference: passed with the generated model at small and at full size and
-with public and calibrated blocks 12-13 (recorded inputs). It also ran in `moenet-segment-native` over its pipe with
+Path `fp4`, **emulated on the RTX 4090**, against its own reference: passed with the generated model at small and at full size,
+with public and calibrated blocks 12-13 (recorded inputs), and with block 3, whose expert 74 does not fit. It also ran in `moenet-segment-native` over its pipe with
 seven layers: batches of 4 and of 16 rows gave the same bytes, also after a rollback of 7 rows.
 
-With calibrated blocks 12-19 and int8 all three paths missed the first cosine limit for whole segments (1.2e-2 at 99% of rows,
-limit 1e-2), while every step and every single block passed. The reference alone missed it too, so that limit was replaced:
-see the second correction above.
+An earlier limit on the cosine of whole segments failed on calibrated blocks 12-19 with int8. The reference alone missed it
+too, so it was replaced: see the second correction above.
 
-Errors planted in the FP4 kernels were all found: wrong scales, a wrong clip divisor, wrong ties, a dropped output row, a skipped
+At full size a few rows make big jumps (1 - cosine above 1e-3). Counted over 24 changed inputs, `matrix`, int8, the generated
+model with 128 rows: CUDA had them in 13 runs, the reference in 11 with one last-bit change of the input and in 14 with two.
+Per run that is 1.7 rows for CUDA, and 0.7 and 1.2 for the reference. Neighbouring rows jump together, nearly always where the
+reference jumps too. So there is no sign of a wrong sum, but a small effect of binary32 rounding is possible.
+
+Errors planted in the FP4 kernels were all found, 10 of 10 with the current self-test: wrong scales, a wrong clip divisor, wrong ties, a dropped output row, a skipped
 expert, wrong row factors and steps, and an instruction that reads its scales in another order. Wrong ties were missed at first;
 the self-test now has inputs for them. A copy that takes the scale rows from exchanged lanes, as a card might, was recognised.
 
@@ -371,7 +470,7 @@ position 30,960. Five errors planted in the new search were all found.
 GPU timestamps for 16 rows, 6.4 ms of kernels in total: expert products 2.2, dense 8-bit products 1.6, recurrent state 0.6,
 residual streams 0.4, float products 0.3, everything else about 1.3.
 
-Not done: a run on any other card, the Windows build, and a run behind the JavaScript side.
+The Windows RTX 5090 passed the generated small and full cases on all three int8 paths and hardware FP4. A live Windows session with the Linux workers remains unverified.
 
 ## What can break a card we have not seen
 

@@ -8,7 +8,7 @@ import {link,lstat,mkdir,open,statfs,unlink} from 'node:fs/promises';
 import {join,parse,relative,resolve,sep} from 'node:path';
 import {isDeepStrictEqual} from 'node:util';
 import {extractGpuTail} from './split.mjs';
-import {gpuGroups,gpuModel,gpuTail,windowsRange} from './gpu-model.mjs';
+import {gpuGroups,gpuModel,gpuProfiles,nativeExperts,windowsRange} from './gpu-model.mjs';
 import {validateLayout,digest as fileDigest} from './layout.mjs';
 import {limit,send} from './peer.mjs';
 
@@ -21,6 +21,9 @@ const ack=Buffer.from('MGA1');
 
 export function checkLayout(manifest,license,profile) {
   const model=gpuModel(profile);
+  const found=gpuProfiles.find(id=>gpuModel(id).sha256===manifest?.modelSha256);
+  if(found&&found!==model.id)
+    throw Error('These model files belong to --profile '+found+', not '+model.id+'. Use that profile on both sites or another --model-dir');
   assert.equal(validateLayout(manifest,Number.MAX_SAFE_INTEGER,model.sha256),28);
   assert.equal(manifest.version,4);
   assert.deepEqual([[manifest.spineBytes,manifest.spineSha256],
@@ -34,9 +37,9 @@ export function checkLayout(manifest,license,profile) {
 // The full-cache sync has a distinct preamble. Both sites must agree before
 // exchanging offsets, since each prefix request is positional on the stream.
 function transferTag({profile,linuxCount,fullCache=false,tailSync=false}={}) {
-  if(typeof tailSync!=='boolean'||(tailSync&&(profile!=='mxfp4'||fullCache)))
+  if(typeof tailSync!=='boolean'||(tailSync&&(!nativeExperts(profile)||fullCache)))
     throw Error('Tail sync requires a separate MXFP4 session');
-  if(typeof fullCache!=='boolean'||(fullCache&&(profile!=='mxfp4'||linuxCount!==2)))
+  if(typeof fullCache!=='boolean'||(fullCache&&(!nativeExperts(profile)||linuxCount!==2)))
     throw Error('Full cache sync requires MXFP4 and two Linux GPUs');
   return tailSync?'MGL3':fullCache?'MGL2':'MGL1';
 }
@@ -55,7 +58,7 @@ function decodeManifest(raw,license,verify,{profile,linuxCount=1,fullCache=false
        return bank?.file!=='segment-'+i+'.gguf'||!Number.isSafeInteger(bank.bytes)||bank.bytes<1||
          bank.bytes>gpuModel(profile).files[i+1][0]||!/^[a-f0-9]{64}$/.test(bank.sha256);
      })) throw Error('Invalid layer transfer manifest');
-  return {manifest:m,banks:tailSync?[gpuTail]:parts.map(i=>({...m.banks[i],existingOnly:fullCache&&i!==0}))};
+  return {manifest:m,banks:tailSync?[gpuModel(profile).tail]:parts.map(i=>({...m.banks[i],existingOnly:fullCache&&i!==0}))};
 }
 
 // Use private, operator-controlled directories. Reject symlinks/junctions in
@@ -150,7 +153,7 @@ export async function cacheReceipt(files) {
 }
 
 export async function prepareCache(config,head,flexible=false,tail=false) {
-  if(tail&&config.profile!=='mxfp4') throw Error('Tail cache requires MXFP4');
+  if(tail&&!nativeExperts(config.profile)) throw Error('Tail cache requires MXFP4');
   const start=performance.now(),root=await directory(config.dir,false);
   const raw=await small(join(root,manifestName));
   const license=await small(join(root,licenseName));
@@ -160,13 +163,16 @@ export async function prepareCache(config,head,flexible=false,tail=false) {
   // For cache-only trials an existing, verified first shard can lower the
   // site boundary. Never fetch it here. Missing means the original range.
   const [,max]=windowsRange(linuxCount,profile,flexible);
-  const fullCache=!windows&&flexible&&profile==='mxfp4'&&linuxCount===2&&
+  const fullCache=!windows&&flexible&&nativeExperts(profile)&&linuxCount===2&&
     Boolean(await inspect(join(root,'segment-0.gguf')));
   const local=windows?manifest.banks.slice(0,max/7):fullCache?manifest.banks:banks;
   const files=local.map(b=>[join(root,b.file),b.bytes,b.sha256]);
   if(windows) files.push([join(root,manifest.spine),manifest.spineBytes,manifest.spineSha256],
     [config.head,head.bytes,head.sha256]);
-  if(tail&&!windows) files.push([join(root,gpuTail.file),gpuTail.bytes,gpuTail.sha256]);
+  if(tail&&!windows) {
+    const stage=gpuModel(profile).tail;
+    files.push([join(root,stage.file),stage.bytes,stage.sha256]);
+  }
   const receipt=await cacheReceipt(files);
   return {...receipt,fullCache,reusedBytes:(fullCache?local:banks).reduce((n,b)=>n+b.bytes,0),verifyMs:performance.now()-start};
 }
@@ -309,23 +315,24 @@ async function transfer(io,root,manifest,banks,bankFn,onProgress) {
 
 // Only a separate, authenticated sync may create this file. Pin the exact
 // bytes on both sides and publish without replacing a pre-existing path.
-export async function prepareGpuTail(dir) {
+export async function prepareGpuTail(dir,profile) {
+  const {tail,files}=gpuModel(profile);
   const root=await directory(dir,false);
-  const dest=join(root,gpuTail.file);
+  const dest=join(root,tail.file);
   if(!await inspect(dest)) {
     const spine=join(root,'spine.gguf');
-    const receipt=await cacheReceipt([[spine,...gpuModel('mxfp4').files[0]]]);
+    const receipt=await cacheReceipt([[spine,...files[0]]]);
     const temp=dest+'.'+randomBytes(16).toString('hex')+'.partial';
     const handle=await open(temp,'wx',0o600);
     try {
       try {await extractGpuTail(spine,handle);}
       finally {await handle.close();}
       await receipt.recheck();
-      await cacheReceipt([[temp,gpuTail.bytes,gpuTail.sha256]]);
+      await cacheReceipt([[temp,tail.bytes,tail.sha256]]);
       await link(temp,dest);
     } finally {await unlink(temp);}
   }
-  return cacheReceipt([[dest,gpuTail.bytes,gpuTail.sha256]]);
+  return cacheReceipt([[dest,tail.bytes,tail.sha256]]);
 }
 
 export async function sendLayers(socket,read,dir,verify=checkLayout,onProgress,options) {
@@ -335,7 +342,7 @@ export async function sendLayers(socket,read,dir,verify=checkLayout,onProgress,o
   const raw=await small(join(root,manifestName));
   const license=await small(join(root,licenseName));
   const {manifest,banks}=decodeManifest(raw,license,verify,options);
-  if(options?.tailSync) await prepareGpuTail(root);
+  if(options?.tailSync) await prepareGpuTail(root,options.profile);
   const header=Buffer.alloc(12);
   header.write(tag);
   header.writeUInt32LE(raw.length,4);

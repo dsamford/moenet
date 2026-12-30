@@ -11,6 +11,7 @@ import {header,ledger,shape,profiles,routed,segmentRowBytes,replySize} from './n
 import {encodeResidual,decodeResidual} from './residual.mjs';
 import {gpuBin} from './gpu-bin.mjs';
 import {gpuTimingEnabled,nativeEnvironment} from './gpu-env.mjs';
+import {confirmNative,nativeVariables,nativeWorker,workerSummary} from './gpu-native.mjs';
 import {lanes} from './lanes.mjs';
 const segmentBinary=join(gpuBin('win32'),'moenet-segment.exe');
 
@@ -117,7 +118,7 @@ export function launch(owner,model,threads,options={}) {
 
 function openWorker(owner,model,threads,options) {
   const {index,device,blocks,segment=false,compact=false,chain=false,context,strictGpu=false,rows}=owner;
-  const {interop=false,demand=false,trace=false,longCheck=false,lab=false}=options;
+  const {interop=false,demand=false,trace=false,longCheck=false,lab=false,native}=options;
   const args=workerArguments(owner,model,threads,options);
   const env=nativeEnvironment(strictGpu?device:undefined);
   const maxDraft=gpuDraftWindow(owner.maxDraft);
@@ -159,10 +160,18 @@ function openWorker(owner,model,threads,options) {
       exe=join(bin,'moenet-segment');
     }
   }
+  if(native) {
+    if(!strictGpu||interop||lab) throw Error('A native backend requires a strict GPU worker');
+    Object.assign(env,nativeVariables(native));
+    exe=join(gpuBin(),nativeWorker());
+  }
   const child=childProcess.spawn(exe,args,{env,windowsHide:true,stdio:'pipe'});
   if(strictGpu&&env.MOENET_GPU_TIMING)
-    console.error('MOENET_GPU_WORKER',JSON.stringify({index,device,blocks,segments:owner.segments,pid:child.pid}));
-  if(strictGpu) createInterface({input:child.stderr}).on('line',line=>{
+    console.error('MOENET_GPU_WORKER',JSON.stringify({index,device,blocks,segments:owner.segments,pid:child.pid,
+      ...(native&&{native:workerSummary(native)})}));
+  const opened=Promise.withResolvers();
+  if(strictGpu) createInterface({input:child.stderr}).on('close',()=>opened.resolve()).on('line',line=>{
+    if(line.startsWith('MOENET_GPU_DEVICE ')) opened.resolve(line);
     if(/^MOENET_GPU_/.test(line)) console.error('W'+(index??[3,12,20,29].indexOf(blocks[0])),line);
   });
   let diag='',metadata,traceLog='';
@@ -182,7 +191,9 @@ function openWorker(owner,model,threads,options) {
         if(segment) {
           if(b.toString('latin1',0,4)!==(strictGpu?'RDG3':'RDY2')) throw Error('Rebuild the native segment worker');
           const extra=await limited(read(16),10000);
-          metadata=segmentReady(Buffer.concat([b,extra]),{blocks,context,device,strictGpu,rows,maxDraft,returnHead});
+          metadata=segmentReady(Buffer.concat([b,extra]),{blocks,context,device,strictGpu,rows,maxDraft,returnHead,native});
+          // Standard error can lag briefly behind the ready frame.
+          if(native) confirmNative(await limited(opened.promise,10000),device,native);
           return;
         }
         if(b.toString('hex',0,4)!=='52445931'||b.readUInt32LE(4)!==blocks.length)

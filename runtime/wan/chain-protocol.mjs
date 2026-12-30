@@ -1,5 +1,5 @@
 import {createHash,randomBytes} from 'node:crypto';
-import {gpuLayout,targetByHash} from './gpu-model.mjs';
+import {gpuLayout,nativeExperts,targetByHash} from './gpu-model.mjs';
 import {batchRows,contextCode,defaultRows,gpuDraftWindow,gpuWarmReserve} from './context.mjs';
 import {legacyPipeline,pipelineDepth} from './lanes.mjs';
 import {segmentVersion} from './native-profile.mjs';
@@ -60,7 +60,7 @@ export function validateGroups(owners,profile) {
   if(!Array.isArray(owners)||![2,3].includes(owners.length))
     throw Error('Expected two or three GPU workers');
   const {returnHead=false}=owners[0]??{};
-  if(typeof returnHead!=='boolean'||(returnHead&&profile!=='mxfp4')) throw Error('Invalid GPU return mode');
+  if(typeof returnHead!=='boolean'||(returnHead&&!nativeExperts(profile))) throw Error('Invalid GPU return mode');
   const explicit=owners.some(o=>o?.layerCounts!==undefined);
   const counts=owners.map(o=>o?.blocks?.length);
   const layout=gpuLayout(owners.length-1,profile,explicit?counts:undefined);

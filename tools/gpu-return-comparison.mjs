@@ -4,8 +4,7 @@ import {readFile} from 'node:fs/promises';
 import {join} from 'node:path';
 import {pathToFileURL} from 'node:url';
 import {isDeepStrictEqual as same} from 'node:util';
-import {mtp} from '../runtime/wan/decoder.mjs';
-import {gpuModel} from '../runtime/wan/gpu-model.mjs';
+import {gpuProfiles,gpuModel,headByModel,nativeExperts} from '../runtime/wan/gpu-model.mjs';
 import {routed,replySize,segmentRowBytes} from '../runtime/wan/network.mjs';
 import {lookupProposal} from '../runtime/wan/wan-history.mjs';
 import {validatePrefixes} from './native-long.mjs';
@@ -32,8 +31,8 @@ function route(report,label) {
   const r=report;
   check(Object.hasOwn(modes,label)&&same(modes[label],[r.draftPolicy,r.returnMode??'full']),
     'Trial label disagrees with recorded drafting or return mode');
-  check(r.kind==='moenet-strict-gpu-v2'&&r.strictGpu===true&&r.modelSha256===gpuModel('mxfp4').sha256&&
-    r.headSha256===mtp.sha256&&r.context===32768&&r.promptTokens===16384&&r.outputTokens===4096&&
+  check(r.kind==='moenet-strict-gpu-v2'&&r.strictGpu===true&&gpuProfiles.some(id=>nativeExperts(id)&&gpuModel(id).sha256===r.modelSha256)&&
+    r.headSha256===headByModel(r.modelSha256).sha256&&r.context===32768&&r.promptTokens===16384&&r.outputTokens===4096&&
     r.generatedTokens===4096&&r.stop==='cap'&&r.pipeline===12&&r.prefillRows===16&&
     r.maxDraft===7&&r.rollbackWindow===7,'Expected a complete 16384+4096 MXFP4 pipeline-12 trial');
   check(r.residency?.reused===true&&r.warmup===true&&r.warmupPrefix===r.promptTokens&&

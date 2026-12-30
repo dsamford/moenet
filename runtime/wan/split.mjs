@@ -7,7 +7,7 @@ import { link, mkdir, open, readFile, readdir, statfs, writeFile } from 'node:fs
 import { dirname, join, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { parseArgs } from 'node:util';
-import {gpuModel} from './gpu-model.mjs';
+import {gpuModel,gpuProfiles,nativeExperts} from './gpu-model.mjs';
 import { assign, routed } from './network.mjs';
 
 const sha = () => createHash('sha256');
@@ -260,7 +260,7 @@ export async function split(model, destDir, owners, {reuseDir,chain=false,compac
       }
     }
     const modelSha256=inputHash.digest('hex');
-    const expected=[gpuModel(),gpuModel('mxfp4')].find(m=>m.bytes===modelBytes);
+    const expected=gpuProfiles.map(gpuModel).find(m=>m.bytes===modelBytes);
     if((reuse && reuse.modelSha256!==modelSha256) || (expected && expected.sha256!==modelSha256))
       throw Error('Source GGUF checksum mismatch');
     for(const g of groups) {
@@ -293,7 +293,7 @@ export async function extractGpuTail(spine,handle) {
   const source=await open(spine,'r');
   try {
     const {size}=await source.stat();
-    if(size!==gpuModel('mxfp4').files[0][0]) throw Error('Expected the MXFP4 V4 spine');
+    if(!gpuProfiles.some(id=>nativeExperts(id)&&gpuModel(id).files[0][0]===size)) throw Error('Expected an MXFP4 V4 spine');
     const src=parseHeader(source.fd,size);
     const rows=src.tensors.filter(t=>/^(?:blk\.(?:38|39)\.|(?:hc_head_read|output_norm)\.weight$)/.test(t.name));
     if(rows.length!==44) throw Error('Unexpected Nano output stage');
