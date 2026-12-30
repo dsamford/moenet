@@ -55,10 +55,9 @@ sudo usermod -a -G render,video "$LOGNAME"   # then log in again
 
 - **A B70 can be the only worker card.** It then holds 14 of the 28 routed layers and the tail, for which the driver counted
   24.6 GiB with 16,384 prompt tokens. Mesa may list the card as "Intel(R) Graphics (BMG G31)".
-
 - **A B50 needs a second card in the same Linux machine for now**, for example an R9700. With 16 GB it holds 7 of the 28 routed
   layers, and a single RTX 5090 cannot hold the other 21.
-- The two cards differ in speed. moenet times both before the first session and shares out the layers accordingly.
+- Two different cards differ in speed. moenet times both before the first session and shares out the layers accordingly.
   `--layer-ms` replaces that measurement.
 
 ## Build and check from source
