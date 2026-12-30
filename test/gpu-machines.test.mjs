@@ -1,0 +1,686 @@
+// Enrolment, planning and whole sessions with several machines over mutual TLS,
+// with the real server, worker and site runner. The GPUs and the decoder are
+// stand-ins, the model files are empty and have only their size.
+import test from 'node:test';
+import {placeholder} from './gpu-placeholder.mjs';
+import assert from 'node:assert/strict';
+import {createHash} from 'node:crypto';
+import {once} from 'node:events';
+import {mkdir,mkdtemp,readFile,rm,writeFile} from 'node:fs/promises';
+import {createConnection,createServer} from 'node:net';
+import {tmpdir} from 'node:os';
+import {join} from 'node:path';
+import {connect as connectTls} from 'node:tls';
+import {setTimeout as delay} from 'node:timers/promises';
+import {layerFile,layerIndex} from '../runtime/wan/layer-files.mjs';
+import {heldLayers} from '../runtime/wan/gpu-transfer.mjs';
+import {limit,send} from '../runtime/wan/peer.mjs';
+import {gpuPlan,remoteCards,siteConfig,siteLayers} from '../tools/gpu-plan.mjs';
+import {chooseChain,describeChain,reviewChain} from '../tools/gpu-chain-plan.mjs';
+import {control,joinServer,startServer} from '../tools/gpu-registration.mjs';
+import {compare,readReport,render,reportFiles} from '../tools/gpu-report.mjs';
+import {runSite} from '../tools/gpu-sites.mjs';
+import {PeerSite} from '../tools/gpu-peer-links.mjs';
+import {calculator,standInDecoder} from './chain-fakes.mjs';
+
+process.env.MOENET_GPU_TIMING='0';
+const host='127.0.0.1',profile='mxfp4-q8',GiB=2**30,tokens=4096;
+const all=Array.from({length:28},(_,i)=>i),range=(a,b)=>all.slice(a-1,b);
+const sum=a=>a.reduce((x,y)=>x+y,0);
+const sha=x=>createHash('sha256').update(x).digest('hex');
+
+// ---- Planning ----
+const card=(id,gib,x={})=>({id,freeBytes:Math.round(gib*GiB),...x});
+const main=(gib=30)=>({id:'coordinator',cards:[card('Vulkan0',gib)],held:all});
+const machine=(id,sizes,x={})=>({id,cards:sizes.map((g,i)=>card('Vulkan'+i,g)),held:[],download:true,rttMs:42,upMbps:265,downMbps:265,link:'internet',tail:true,...x});
+const choose=o=>chooseChain({tokens:16384,outputCap:4096,rows:16,profile,depth:12,...o});
+
+test('a machine that only slows the output stays unused, with a reason, and can be forced in or out',()=>{
+  const machines=[machine('aaaa',[31,31]),machine('bbbb',[15])];
+  const auto=choose({coordinator:main(),machines});
+  assert.deepEqual(auto.ids,['aaaa']);
+  assert.equal(auto.unused.length,1);
+  assert.match(describeChain(auto)[1],/^Machine bbbb unused: with it about \d+ instead of \d+ tokens per second, because/);
+  const forced=choose({coordinator:main(),machines,include:['bbbb']});
+  assert.deepEqual([...forced.ids].sort(),['aaaa','bbbb']);
+  assert.ok(forced.roundMs>auto.roundMs+42);
+  assert.deepEqual(choose({coordinator:main(),machines:[...machines,machine('cccc',[31,31])],exclude:['aaaa']}).ids,['cccc']);
+  assert.throws(()=>choose({coordinator:main(),machines,include:['bbbb'],exclude:['bbbb']}),/both/);
+  assert.throws(()=>choose({coordinator:main(),machines,include:['dddd']}),/not ready/);
+  assert.equal(choose({coordinator:main(),machines,depth:1}).returnMode,'full');
+  assert.throws(()=>choose({coordinator:main(),machines:Array.from({length:9},(_,i)=>machine(String(i),[31]))}),/at most 8/);
+  // Not even a forced machine may exceed its memory.
+  assert.throws(()=>choose({coordinator:main(),machines:[machine('aaaa',[31,31]),machine('bbbb',[1])],include:['bbbb']}),/Insufficient.*requested machines.*machine bbbb Vulkan0 short by \d+ bytes/);
+});
+
+test('a machine joins when the model does not fit without it, and a shortage names every byte',()=>{
+  const machines=[machine('aaaa',[31]),machine('bbbb',[15])];
+  const plan=choose({coordinator:main(18),machines});
+  assert.deepEqual([...plan.ids].sort(),['aaaa','bbbb']);
+  assert.equal(sum(plan.layerCounts),28);
+  for(const d of plan.devices) assert.ok(d.spareBytes>=0);
+  const small=[machine('aaaa',[20]),machine('bbbb',[12])];
+  let missing;
+  assert.throws(()=>choose({coordinator:main(12),machines:small}),e=>{
+    missing=sum([...e.message.matchAll(/short by (\d+) bytes/g)].map(m=>Number(m[1])));
+    return /^Insufficient GPU memory/.test(e.message);
+  });
+  // With that much more on each card that is short, it fits.
+  const more=f=>[machine('aaaa',[20+f]),machine('bbbb',[12+f])];
+  assert.ok(missing>0);
+  choose({coordinator:main(12+missing/GiB),machines:more(missing/GiB)});
+});
+
+test('the chosen chain is as good as every order and cut, tried one by one',()=>{
+  const machines=[machine('aaaa',[13],{rttMs:15}),machine('bbbb',[17],{rttMs:60,tail:false}),machine('cccc',[12],{rttMs:1,upMbps:940,downMbps:940,link:'local'})];
+  const plan=choose({coordinator:main(20),machines});
+  let best=Infinity;
+  for(const a of machines) for(const b of machines) for(const c of machines) {
+    const list=[...new Set([a,b,c])];
+    try {best=Math.min(best,choose({coordinator:main(20),machines,order:list.map(m=>m.id)}).roundMs);} catch(e) {assert.match(e.message,/Insufficient/);}
+  }
+  assert.ok(plan.roundMs<=best*1.1+1e-9);
+  // The middle machine needs no tail file, and without one last the reply is long.
+  assert.equal(plan.returnMode,machines.find(m=>m.id===plan.ids.at(-1)).tail?'head':'full');
+});
+
+test('held files, link formats, measured order and a loaded chain are respected',()=>{
+  const a=machine('aaaa',[31],{held:range(1,14),download:false}),b=machine('bbbb',[31],{held:range(8,28),download:false});
+  const plan=choose({coordinator:main(12),machines:[b,a]});
+  assert.deepEqual(plan.ids,['aaaa','bbbb']);
+  assert.throws(()=>choose({coordinator:{...main(12),held:range(1,3)},machines:[machine('aaaa',[31],{held:range(3,9),download:false}),machine('bbbb',[31],{held:range(12,28),download:false})]}),/layer files/);
+  const two=format=>choose({coordinator:main(),machines:[machine('aaaa',[31,31],{format}),machine('bbbb',[15],{format})],include:['bbbb']});
+  // Each batch goes up twice. int8 takes 28% of the bytes.
+  const ratio=two('int8').promptTokensPerSecond/two('float32').promptTokensPerSecond;
+  assert.ok(ratio>2.5&&ratio<3.7,String(ratio));
+  // Of two equally good orders, the one that needs no download.
+  const ends=[machine('aaaa',[31],{held:range(19,28)}),machine('bbbb',[31])],apart=choose({coordinator:main(20),machines:ends,include:['aaaa','bbbb']});
+  assert.equal(apart.ids[1],'aaaa');
+  const near=[machine('aaaa',[31,31]),machine('bbbb',[31,31],{rttMs:41})];
+  assert.deepEqual(choose({coordinator:main(),machines:near}).ids,['bbbb']);
+  assert.deepEqual(choose({coordinator:main(),machines:near,current:['aaaa']}).ids,['aaaa']);
+  near[1].rttMs=5;
+  assert.deepEqual(choose({coordinator:main(),machines:near,current:['aaaa']}).ids,['bbbb']);
+});
+
+test('a loaded chain moves its cuts only for a reason',()=>{
+  const total={totalBytes:32*GiB},machines=[machine('aaaa',[31]),machine('bbbb',[31])].map(m=>({...m,cards:m.cards.map(c=>({...c,...total}))}));
+  const options={tokens:16384,outputCap:4096,rows:16,profile,depth:12,coordinator:{...main(31),cards:[card('Vulkan0',31,total)]},machines};
+  const placement=chooseChain({...options,include:['aaaa','bbbb'],spare:true});
+  const used=(free)=>({...options,coordinator:{...options.coordinator,cards:[{...options.coordinator.cards[0],freeBytes:31*GiB-placement.devices[0].estimatedVramBytes}]},
+    machines:placement.ids.map((id,i)=>({...machines.find(m=>m.id===id),cards:[card('Vulkan0',0,{...total,freeBytes:free??31*GiB-placement.devices[i+1].estimatedVramBytes})]}))});
+  assert.equal(reviewChain(used(),placement).reload,false);
+  const slow=used();
+  slow.machines[1].cards[0].freeBytes=0;
+  slow.machines[1].cards[0].vramLimitBytes=10*GiB;
+  const review=reviewChain(slow,placement);
+  assert.deepEqual([review.reload,review.reason],[true,'limits']);
+  assert.ok(review.to[2]<review.from[2]);
+});
+
+test('eight forced machines fit across heterogeneous cards and keep a fixed order',()=>{
+  const machines=Array.from({length:8},(_,i)=>machine('m'+i,i%2?[12,9]:[17],{tail:i===4}));
+  for(const [i,m] of machines.entries()) for(const c of m.cards) {
+    c.layerMs=.8+i/10;
+    c.worker=i%2?{backend:'hip',arch:'gfx1201'}:{backend:'cuda',arch:'sm_120'};
+  }
+  const include=machines.map(m=>m.id),opts={coordinator:main(16),machines,include,spare:true,returnMode:'head'};
+  const plan=choose(opts);
+  assert.deepEqual([...plan.ids].sort(),include);
+  assert.equal(plan.ids.at(-1),'m4');
+  assert.equal(plan.layerCounts.length,13);
+  assert.equal(sum(plan.layerCounts),28);
+  assert.ok(plan.devices.every(d=>d.spareBytes>=0));
+  const fixed=choose({...opts,order:plan.ids});
+  assert.deepEqual(fixed.layerCounts,plan.layerCounts);
+  assert.deepEqual(fixed.devices,plan.devices);
+});
+
+test('a large cache-only pool finds the only legal order, down to the final byte',()=>{
+  const coordinator={...main(31),held:range(1,4)};
+  const machines=[6,2,7,4,1,0,5,3].map(i=>machine('m'+i,i===4?[12,12]:[16],{
+    held:range(5+3*i,7+3*i),download:false,tail:i===7}));
+  const opts={coordinator,machines,returnMode:'head',spare:true};
+  const plan=choose(opts);
+  assert.deepEqual(plan.ids,Array.from({length:8},(_,i)=>'m'+i));
+  assert.equal(plan.fetch,0);
+  assert.equal(plan.layerCounts[0],4);
+  const last=machines.find(m=>m.id==='m7'),first=machines.find(m=>m.id==='m0');
+  last.cards[0].vramLimitBytes=plan.devices.at(-1).estimatedVramBytes;
+  coordinator.cards[0].vramLimitBytes=plan.devices[0].estimatedVramBytes;
+  const exact=choose(opts);
+  assert.equal(exact.devices[0].spareBytes,0);
+  assert.equal(exact.devices.at(-1).spareBytes,0);
+  last.cards[0].vramLimitBytes--;
+  assert.throws(()=>choose(opts),/machine m7 Vulkan0 short by 1 bytes/);
+  first.held.pop();
+  assert.throws(()=>choose(opts),/No layer split fits the layer files/);
+});
+
+test('large automatic pools honor exclusions, resident preference and the machine limit',()=>{
+  const machines=Array.from({length:8},(_,i)=>machine('m'+i,[31,31],{rttMs:i===0?41:i===1?42:120}));
+  const opts={machines,coordinator:main(),spare:true};
+  const plan=choose(opts);
+  assert.deepEqual(plan.ids,['m0']);
+  assert.equal(plan.unused.length,7);
+  assert.deepEqual(choose({...opts,current:['m1']}).ids,['m1']);
+  assert.deepEqual(choose({...opts,exclude:['m0']}).ids,['m1']);
+  assert.deepEqual(choose({...opts,include:['m3'],most:1}).ids,['m3']);
+  const tooSmall=machines.map(m=>machine(m.id,[1]));
+  assert.throws(()=>choose({...opts,machines:tooSmall,include:tooSmall.map(m=>m.id)}),/Insufficient GPU memory.*short by/);
+});
+
+// ---- Sessions ----
+const resident={'allow-inference':true,'cache-only':true,resident:true,tail:true};
+async function files(dir,parts,tail=true) {
+  await mkdir(dir,{recursive:true});
+  const index=layerIndex(profile);
+  for(const {file,bytes} of [...parts.map(i=>index.layers[i]),...(tail?[index.tail]:[])]) await placeholder(join(dir,file),bytes);
+}
+async function lab(t,{free={},fault={},server:serverOptions={},segments=false,peerOptions}={}) {
+  t.mock.method(console,'error',()=>{});
+  t.mock.method(console,'log',()=>{});
+  const root=await mkdtemp(join(tmpdir(),'moenet-machines-')),state=join(root,'server'),dir=join(root,'model');
+  await files(dir,all);
+  if(segments) await writeFile(join(dir,'manifest.json'),'{}');
+  const logs=[],sent=[],seen=[];
+  const names=cfg=>cfg.site==='windows'?[cfg.windowsDevice]:cfg.linuxDevices;
+  const cardsOf=(cfg,name)=>names(cfg).map((id,i)=>({id,name:'AMD Radeon AI PRO R9700',freeBytes:Math.round((free[name]??31)*GiB),totalBytes:32*GiB}));
+  const fakes=name=>({
+    async check(config,n,_check,cache,cap,limits) {
+      const site=siteConfig(config,n,cap,limits);
+      site.verifyShard=async part=>{seen.push([name,part]);return true;};
+      const plan=gpuPlan(n,remoteCards(config),profile,config.layerCounts,cap,limits.rows,limits.draftMode,limits.returnHead,[],limits.policy,siteLayers(config));
+      return {plan,site,manifest:layerIndex(profile),gpu:plan.sites[config.site].gpus.map((g,i)=>({...cardsOf(config,name)[i],worker:g.index})),workers:names(config).map(id=>({id,backend:'vulkan'}))};
+    },
+    worker:(owner,_file,_threads,options)=>calculator(owner,{tail:Boolean(options.tailPath),onFrame:f=>fault.frame?.(name,f)}),
+    decoder:standInDecoder({onRound:i=>fault.round?.(i)}),
+    inventory:async(config,plan)=>cardsOf(config,name).map((c,i)=>({...c,worker:plan.sites[config.site].gpus[i].index}))
+  });
+  const cache=async cfg=>({held:await heldLayers(cfg.dir,cfg.profile),verifyMs:1,reusedBytes:0,fullCache:false,async recheck(){}});
+  const hooks=name=>({peerOptions,log:line=>logs.push(name+': '+line),prepareLayers:cache,prepare:async()=>({reusedBytes:1,verifyMs:1,fullCache:false,async recheck(){}}),probe:async cfg=>cardsOf(cfg,name).map((c,i)=>({...c,card:fault.card?.(name,i)})),marks:async cfg=>fault.marks?.(name),
+    run:(args,channel)=>runSite(args,channel,fakes(name)),
+    sendFiles:async()=>({transferredBytes:0,reusedBytes:0}),receiveFiles:async()=>({transferredBytes:0,reusedBytes:0}),
+    async sendLayer(socket,read,_dir,o) {fault.transfer?.(o);sent.push(o.parts);await send(socket,Buffer.from([o.parts.length,...o.parts]));return {transferredBytes:o.parts.length,reusedBytes:0};},
+    async receiveLayer(_socket,read,to,{assigned,held=[]}) {
+      const [n]=await read(1),parts=n?[...await read(n)]:[];
+      assert.ok(parts.every(p=>assigned.includes(p))&&assigned.every(p=>held.includes(p)||parts.includes(p)),'Other layers than assigned');
+      await files(to,parts);return {parts,transferredBytes:n,reusedBytes:0};}});
+  const listener=createServer().listen(0,host);
+  await once(listener,'listening');
+  const {port}=listener.address();
+  await new Promise(resolve=>listener.close(resolve));
+  const server=await startServer({state,bind:host,port,profile,'model-dir':dir,...serverOptions},hooks('coordinator'));
+  t.after(async()=>{await server.close();await rm(root,{recursive:true,force:true,maxRetries:5,retryDelay:100});});
+  const status=id=>server.status().workers.find(w=>w.id===id);
+  const until=async(id,wanted)=>{
+    for(let i=0;i<1500;i++) {if(status(id)?.status===wanted) return;await delay(10);}
+    assert.fail('Did not reach '+wanted+' but '+status(id)?.status+', '+status(id)?.last+'\n'+logs.slice(-12).join('\n'));
+  };
+  const place=name=>join(root,name,'chain4-'+profile);
+  async function enroll(name,devices='Vulkan0',extra={}) {
+    const job=joinServer({state:join(root,name),profile,join:host,port,pin:server.pin,hostname:name,'linux-devices':devices,'sync-only':true,...extra},hooks(name));
+    job.catch(()=>{});
+    while(!server.status().pending.length) await Promise.race([delay(10),job.then(()=>assert.fail('Ended early'))]);
+    const {id}=server.status().pending[0];
+    await control(state,{command:'approve',id});
+    if(!extra['allow-inference']) await limit(job,15000);
+    return id;
+  }
+  const start=(name,options=resident)=>{const job=joinServer({state:join(root,name),profile,...options},hooks(name));job.catch(()=>{});return job;};
+  const run=(n,options={})=>control(state,{command:'run',tokens,outputTokens:40,rows:16,pipeline:4,out:join(root,'out'+n+'.json'),...options});
+  const result=async n=>JSON.parse(await readFile(join(root,'out'+n+'.json'),'utf8'));
+  const reports=async name=>Promise.all((await reportFiles(join(root,name,'reports'))).map(async f=>readReport(await readFile(f,'utf8'))));
+  return {root,state,dir,port,server,logs,sent,seen,status,until,place,enroll,start,run,result,reports};
+}
+
+test('three machines give the tokens and hashes of two, keep their weights loaded and all get the report',async t=>{
+  let probes=0;
+  // Pin both formats for bitwise comparisons. Under CPU load, separate
+  // loopback peers can fall on different sides of the WAN RTT threshold.
+  const exact={'wan-format':'float32','lan-format':'float32'};
+  const l=await lab(t,{server:{...exact,'internet-peer':host},fault:{card:name=>{if(name==='one') probes++;}}}),ids=[];
+  for(const [name,devices] of [['one','Vulkan0,Vulkan1'],['two','Vulkan0'],['three','Vulkan0']]) {
+    ids.push(await l.enroll(name,devices));
+    await files(l.place(name),all);
+  }
+  const jobs=['one','two','three'].map(n=>l.start(n));
+  for(const id of ids) await l.until(id,'ready');
+  probes=0;
+  const text=await l.run(1,{with:ids.slice(1),without:[ids[0]]});
+  assert.equal(probes,0,'an excluded machine must not receive a probe');
+  assert.match(text,/^Chain: coordinator layers 1-\d+, machine/);
+  const {machines,layerCounts}=l.server.status().chain;
+  for(const id of ids.slice(1)) assert.ok(machines.includes(id));
+  for(const id of machines) await l.until(id,'resident');
+  const first=await l.result(1);
+  assert.equal(first.returnMode,'head');
+  assert.deepEqual(first.linkFormats,['float32','float32']);
+  assert.equal(sum(l.server.status().chain.layerCounts),28);
+  assert.deepEqual(l.server.status().chain.layerCounts,layerCounts);
+  // The same weights serve the next request. A code or other machines are refused.
+  const opened=l.seen.length;
+  await assert.rejects(l.run(2,{without:[machines[0]]}),/Release/);
+  await l.run(2);
+  for(const id of machines) await l.until(id,'running');
+  for(const id of machines) await l.until(id,'resident');
+  const second=await l.result(2);
+  assert.equal(second.residency.reused,true);
+  assert.equal(l.seen.length,opened);
+  assert.deepEqual([second.tokens,second.logitHashes,second.prefixes],[first.tokens,first.logitHashes,first.prefixes]);
+  // Every machine opened only its own layers, and only the last one the tail.
+  let at=layerCounts[0],k=1;
+  const held={one:2,two:1,three:1};
+  for(const [i,id] of machines.entries()) {
+    const name=['one','two','three'][ids.indexOf(id)],n=sum(layerCounts.slice(k,k+held[name]));
+    assert.deepEqual(l.seen.filter(s=>s[0]===name&&s[1]!=='tail').map(s=>s[1]),range(at+1,at+n));
+    assert.equal(l.seen.some(s=>s[0]===name&&s[1]==='tail'),i===machines.length-1);
+    at+=n;k+=held[name];
+  }
+  // Any member's code releases all.
+  await control(l.state,{command:'release',id:machines[1]});
+  await limit(Promise.all(machines.map(id=>jobs[ids.indexOf(id)])),15000);
+  for(const id of machines) await l.until(id,'offline');
+  const reports=await l.reports('server');
+  assert.equal(reports.length,2);
+  for(const r of reports) {
+    assert.deepEqual([r.complete,r.status,r.sites.length],[true,'ok',machines.length+1]);
+    assert.deepEqual(r.sites.flatMap(p=>p.gpus.map(g=>g.layers)),layerCounts);
+    assert.ok(r.summary.rounds.partsMs.links>=0);
+    for(const id of ids) assert.ok(!JSON.stringify(r).includes(id));
+    for(const w of r.sites.flatMap(p=>p.gpus)) assert.ok(render(r).includes('W'+w.index));
+  }
+  assert.match(compare(...reports),/output tok\/s/);
+  for(const id of machines) assert.deepEqual(await l.reports(['one','two','three'][ids.indexOf(id)]),reports);
+  // The reference: one other machine with every other layer.
+  const again=l.status(ids[0]).status==='ready'?jobs[0]:l.start('one');
+  await l.until(ids[0],'ready');
+  await l.run(3,{id:ids[0],returnMode:'head'});
+  await l.until(ids[0],'resident');
+  const two=await l.result(3);
+  assert.equal(two.linkFormat,'float32');
+  assert.deepEqual([two.tokens,two.logitHashes,two.prefixes],[first.tokens,first.logitHashes,first.prefixes]);
+  await control(l.state,{command:'release',id:ids[0]});
+  await limit(again,15000);
+});
+
+test('a small machine is sized to its memory and receives its own layers when a run needs it',async t=>{
+  const free={coordinator:22,big:22,small:15},transfers=[],l=await lab(t,{free,fault:{transfer:details=>transfers.push(details)}});
+  // Alone, the small one cannot hold the rest, so nothing is sent yet.
+  const small=await l.enroll('small');
+  assert.deepEqual(await heldLayers(l.place('small'),profile),[]);
+  assert.ok(l.logs.some(x=>/cannot hold all remaining layers/.test(x)));
+  const big=await l.enroll('big');
+  transfers.length=0;
+  const jobs=['small','big'].map(n=>l.start(n,{'allow-inference':true}));
+  await l.until(small,'ready');await l.until(big,'ready');
+  assert.deepEqual(transfers,[],'no model transfer before a request selects these machines');
+  const text=await l.run(1);
+  await limit(Promise.all(jobs),30000);
+  const report=await l.result(1),{devices,ids,layerCounts}=report.placement;
+  assert.deepEqual([...ids].sort(),[big,small].sort());
+  assert.ok(transfers.length>0&&transfers.every(t=>!t.tail),'no unrequested tail during a run');
+  for(const d of devices) assert.ok(d.spareBytes>=0);
+  assert.match(text,/Starting/);
+  let at=layerCounts[0];
+  for(const [i,id] of ids.entries()) {
+    const name=id===small?'small':'big',n=layerCounts[i+1],has=await heldLayers(l.place(name),profile);
+    for(const p of range(at+1,at+n)) assert.ok(has.includes(p),name+' '+p);
+    if(name==='small') assert.ok(has.length<=8,String(has));
+    at+=n;
+  }
+});
+
+test('a shortage, a forced machine without room and a missing machine are refused, and all stay ready',async t=>{
+  const free={coordinator:12,a:12,b:6},l=await lab(t,{free}),ids=[];
+  for(const name of ['a','b']) {ids.push(await l.enroll(name));await files(l.place(name),all);l.start(name);}
+  for(const id of ids) await l.until(id,'ready');
+  await assert.rejects(l.run(1),/Insufficient GPU memory.*short by \d+ bytes/);
+  await assert.rejects(l.run(1,{with:['0'.repeat(16)]}),/not ready/);
+  await assert.rejects(l.run(1,{with:[ids[0]],without:[ids[0]]}),/both included and excluded/);
+  await assert.rejects(l.run(1,{without:ids}),/No machine is left/);
+  await assert.rejects(l.run(1,{returnMode:'invalid'}),/Choose --return/);
+  await assert.rejects(l.run(1,{returnMode:'head',pipeline:1}),/pipeline depth/);
+  await assert.rejects(l.run(1,{id:ids[0],with:[ids[1]]}),/one worker code/);
+  free.coordinator=free.a=31;
+  free.b=1;
+  await assert.rejects(l.run(1,{with:[ids[1]]}),/Insufficient.*short by/);
+  for(const id of ids) assert.equal(l.status(id).status,'ready');
+  free.b=0;
+  const text=await l.run(1);
+  assert.match(text,new RegExp('Machine '+ids[1]+' unused: '));
+  assert.ok(!/\d+\.\d+\.\d+\.\d+/.test(text));
+  await l.until(ids[0],'resident');
+  assert.equal(l.status(ids[1]).status,'ready');
+  await control(l.state,{command:'release',id:ids[0]});
+});
+
+test('unequal cards without layer times are named, and a machine that would refuse them is left out',async t=>{
+  const fault={card:(name,i)=>name==='c'?'Card '+i:name},l=await lab(t,{fault}),ids=[];
+  for(const [name,devices] of [['a','Vulkan0'],['b','Vulkan0'],['c','Vulkan0,Vulkan1']]) {ids.push(await l.enroll(name,devices));await files(l.place(name),all);l.start(name);}
+  for(const id of ids) await l.until(id,'ready');
+  await assert.rejects(l.run(1,{with:[ids[2]]}),new RegExp('Machine '+ids[2]+': Different GPU models.*--layer-ms'));
+  const text=await l.run(1);
+  assert.match(text,new RegExp('Machine '+ids[2]+' unused: Different GPU models'));
+  assert.match(text,/general layer time for [a-f0-9]{16}, [a-f0-9]{16}\./);
+  const used=ids.find(id=>l.status(id).status!=='ready');
+  await l.until(used,'resident');
+  await control(l.state,{command:'release',id:used});
+});
+
+test('the measured layer time of the coordinator counts for a chain too',async t=>{
+  const counts=[];
+  for(const ms of ['Vulkan0=1:0.5','Vulkan0=8:8']) {
+    const l=await lab(t,{server:{'layer-ms':ms}}),ids=[];
+    for(const name of ['a','b']) {ids.push(await l.enroll(name));await files(l.place(name),all);l.start(name);}
+    for(const id of ids) await l.until(id,'ready');
+    await l.run(1,{with:ids});
+    counts.push(l.server.status().chain.layerCounts[0]);
+    for(const id of ids) await l.until(id,'resident');
+    await control(l.state,{command:'release',id:ids[0]});
+  }
+  assert.ok(counts[0]>counts[1],counts.join(' '));
+});
+
+test('one card in two containers of a computer is refused',async t=>{
+  const l=await lab(t,{fault:{marks:name=>[(name==='c'?'c':'a').repeat(32)].map(m=>name==='coordinator'?'f'.repeat(32):m)}});
+  const a=await l.enroll('a'),b=await l.enroll('b'),c=await l.enroll('c');
+  for(const n of ['a','b','c']) await files(l.place(n),all);
+  l.start('a');await l.until(a,'ready');
+  await assert.rejects(l.start('b'),/already in use by machine/);
+  l.start('c');await l.until(c,'ready');
+  assert.equal(l.status(b).status,'offline');
+});
+
+for(const [name,victim] of [['first',0],['last',1]]) for(const moment of ['the prompt','the output','the pause between requests'])
+  test('losing the '+name+' machine in '+moment+' ends the session for all, and the coordinator goes on',async t=>{
+  let armed=true,order;
+  const fault={},l=await lab(t,{fault}),ids=[];
+  for(const name of ['a','b']) {ids.push(await l.enroll(name));await files(l.place(name),all);}
+  const jobs=['a','b'].map(n=>l.start(n));
+  for(const id of ids) await l.until(id,'ready');
+  fault.frame=(who,{pos,owner})=>{
+    if(!armed||moment.startsWith('the pause')||owner.box!==victim+1) return;
+    if(moment==='the prompt'?pos===640:pos>=tokens+3) {armed=false;throw Error('device lost');}
+  };
+  await l.run(1,{with:ids});
+  order=l.server.status().chain.machines;
+  if(moment.startsWith('the pause')) {
+    for(const id of ids) await l.until(id,'resident');
+    await control(l.state,{command:'revoke',id:order[victim]});
+    await l.until(order[1-victim],'offline');
+  } else {
+    for(const id of ids) await l.until(id,'offline');
+    await limit(Promise.allSettled(jobs),20000);
+    const [r]=await l.reports('server');
+    assert.deepEqual([r.complete,r.status],[true,'failed']);
+    assert.equal(r.sites[victim+1].error.reason,'device-lost');
+    assert.deepEqual((await l.reports(['a','b'][ids.indexOf(order[1-victim])])),[r]);
+  }
+  await limit(Promise.allSettled(jobs),20000);
+  assert.equal(l.server.status().chain,undefined);
+  // The remaining machine comes back for a session of two.
+  const left=order[1-victim],name2=['a','b'][ids.indexOf(left)];
+  l.start(name2);
+  await l.until(left,'ready');
+  await l.run(2);
+  await l.until(left,'resident');
+  await control(l.state,{command:'release',id:left});
+});
+
+test('a worker without layer files never joins a chain, and a second command cannot interrupt planning',async t=>{
+  const l=await lab(t,{segments:true}),ids=[];
+  for(const name of ['a','b']) {ids.push(await l.enroll(name));await files(l.place(name),all);}
+  await mkdir(join(l.root,'old'),{mode:0o700});
+  await mkdir(l.place('old'));
+  await writeFile(join(l.place('old'),'manifest.json'),'{}');
+  const old=await l.enroll('old');
+  for(const name of ['a','b','old']) l.start(name,{...resident,tail:undefined});
+  for(const id of [...ids,old]) await l.until(id,'ready');
+  assert.equal(l.status(old).moreMachines,undefined);
+  assert.equal(l.status(ids[0]).moreMachines,true);
+  assert.ok(l.status(ids[0]).speed.upMbps>0);
+  await assert.rejects(l.run(1,{with:[old,ids[0]]}),/needs this version and one file per layer/);
+  // Either command may arrive first. One starts, the other is refused.
+  const both=await Promise.allSettled([1,2].map(n=>l.run(n,{with:ids})));
+  const [started]=both.filter(r=>r.status==='fulfilled'),[refused]=both.filter(r=>r.status==='rejected');
+  assert.match(started.value,new RegExp('Machine '+old+' unused: '));
+  assert.match(refused.reason.message,/Need an idle coordinator/);
+  assert.deepEqual([...l.server.status().chain.machines].sort(),[...ids].sort());
+  for(const id of ids) await l.until(id,'resident');
+  await assert.rejects(l.run(3,{with:[old]}),/Release/);
+  assert.equal(l.status(old).status,'ready');
+  await control(l.state,{command:'release',id:ids[0]});
+  await l.until(ids[1],'offline');
+});
+
+// ---- Direct links between workers ----
+async function freePort() {
+  const s=createServer().listen(0,host);
+  await once(s,'listening');
+  const {port}=s.address();
+  await new Promise(r=>s.close(r));
+  return port;
+}
+const listening=port=>new Promise(resolve=>{
+  const s=createConnection(port,host);
+  s.once('connect',()=>{s.destroy();resolve(true);});
+  s.once('error',()=>resolve(false));
+});
+// Without `broker` the machines know only the addresses that their owners named.
+async function peerLab(t,options,server={'peer-links':true},free={},broker=false) {
+  const l=await lab(t,{free,server,peerOptions:{address6:()=>undefined,...(!broker&&{observe:undefined})}}),ids=[],jobs=[];
+  for(const [i,name] of ['one','two'].entries()) {
+    ids.push(await l.enroll(name));
+    await files(l.place(name),all);
+    jobs.push(l.start(name,{...resident,...options[i]}));
+  }
+  for(const id of ids) await l.until(id,'ready');
+  return {...l,ids,jobs};
+}
+
+test('only a connected worker learns from which address it is seen',async t=>{
+  const on={'peer-links':true};
+  // What a connection without a worker certificate gets.
+  const ask=port=>new Promise(resolve=>{
+    let text='';
+    const socket=connectTls({host,port,rejectUnauthorized:false,ALPNProtocols:['moenet-observe/1'],minVersion:'TLSv1.3'});
+    socket.on('data',d=>{text+=d.toString('latin1');});
+    socket.on('error',()=>{});
+    socket.on('close',()=>resolve([socket.alpnProtocol,text]));
+  });
+  const open=await lab(t,{server:on});
+  assert.deepEqual(await ask(open.port),['moenet-observe/1','']);
+  assert.ok(open.logs.some(x=>x.includes('Unknown worker')));
+  const closed=await lab(t,{});
+  assert.equal((await ask(closed.port))[1],'');
+  assert.ok(!closed.logs.some(x=>x.includes('Unknown worker')));
+});
+
+test('two machines behind one address connect without a named address',async t=>{
+  const on={'peer-links':true},l=await peerLab(t,[on,on],on,{},true),text=await l.run(1,{with:l.ids});
+  assert.match(text,/Direct connection from machine [a-f0-9]{16} to [a-f0-9]{16}/);
+  assert.ok(!text.includes(host));
+  for(const id of l.ids) await l.until(id,'resident');
+  await l.result(1);
+  await control(l.state,{command:'release',id:l.ids[0]});
+  await limit(Promise.all(l.jobs),15000);
+  const [r]=await l.reports('server');
+  assert.deepEqual([r.complete,r.links.find(x=>x.from===1&&x.to===2).path],[true,'direct']);
+});
+
+test('introduced neighbours exchange data directly, with the tokens of the relay, and forget each other afterwards',async t=>{
+  const port=await freePort(),on={'peer-links':true};
+  const l=await peerLab(t,[on,{...on,'peer-address':host+':'+port,'peer-listen':host+':'+port}],
+    {...on,'wan-format':'float32','lan-format':'float32'});
+  assert.ok(l.logs.some(x=>x.startsWith('two: ')&&x.includes('and this one: '+host+':'+port)));
+  assert.ok(l.logs.some(x=>x.startsWith('one: ')&&x.endsWith('will learn the public address of this machine')));
+  const text=await l.run(1,{with:l.ids});
+  assert.match(text,/Direct connection from machine [a-f0-9]{16} to [a-f0-9]{16}/);
+  // Nobody can come in any more, and the coordinator's text names no address.
+  assert.equal(await listening(port),false);
+  assert.ok(!text.includes(host)&&!l.logs.some(x=>x.startsWith('coordinator: ')&&x.includes(':'+port)));
+  for(const id of l.ids) await l.until(id,'resident');
+  // Another format for the second request, on the direct link too.
+  await l.run(2,{lanFormat:'int8:bf16',wanFormat:'int8:bf16'});
+  for(const id of l.ids) await l.until(id,'running');
+  for(const id of l.ids) await l.until(id,'resident');
+  const first=await l.result(1);
+  await control(l.state,{command:'release',id:l.ids[0]});
+  await limit(Promise.all(l.jobs),15000);
+  const [a,b]=await l.reports('server');
+  for(const [r,format] of [[a,'float32'],[b,'int8+bf16']]) {
+    assert.deepEqual([r.complete,r.status],[true,'ok']);
+    const link=r.links.find(x=>x.from===1&&x.to===2);
+    assert.deepEqual([link.path,link.format],['direct',format]);
+    assert.ok(link.sentBytes>1e6&&link.sentBytes===r.links.find(x=>x.from===2&&x.to===1).receivedBytes);
+    // A hop that only receives names what arrived.
+    for(const [from,to] of [[2,1],[0,2],[1,0]]) assert.equal(r.links.find(x=>x.from===from&&x.to===to).format,format);
+    // Nothing of it went through the coordinator.
+    assert.equal(r.links.find(x=>x.from===0&&x.to===2).sentBytes,0);
+    assert.equal(r.links.find(x=>x.from===0&&x.to===1).receivedBytes,0);
+    assert.match(render(r),/1 to 2: direct connection/);
+    assert.ok(!JSON.stringify(r).includes(host));
+  }
+  // The same machines through the coordinator.
+  const jobs=['one','two'].map(n=>l.start(n));
+  for(const id of l.ids) await l.until(id,'ready');
+  assert.ok(!/Direct/.test(await l.run(3,{with:l.ids})));
+  for(const id of l.ids) await l.until(id,'resident');
+  const relayed=await l.result(3);
+  assert.deepEqual([relayed.tokens,relayed.logitHashes,relayed.prefixes],[first.tokens,first.logitHashes,first.prefixes]);
+  await control(l.state,{command:'release',id:l.ids[0]});
+  await limit(Promise.all(jobs),15000);
+});
+
+for(const [name,options,server,reason] of [
+  ['one owner without the switch',p=>[{},{'peer-links':true,'peer-address':host+':'+p,'peer-listen':host+':'+p}],{'peer-links':true},'not both machines were started with --peer-links'],
+  ['no reachable machine',()=>[{'peer-links':true},{'peer-links':true}],{'peer-links':true},'neither machine has a --peer-address'],
+  // The port that the neighbour is told leads nowhere.
+  ['a closed port',(p,q)=>[{'peer-links':true},{'peer-links':true,'peer-address':host+':'+q,'peer-listen':host+':'+p}],{'peer-links':true},'no connection came about'],
+  ['a coordinator without the switch',p=>[{'peer-links':true},{'peer-links':true,'peer-address':host+':'+p,'peer-listen':host+':'+p}],{},undefined]
+]) test('the relay remains with '+name,async t=>{
+  const l=await peerLab(t,options(await freePort(),await freePort()),server),text=await l.run(1,{with:l.ids});
+  assert.ok(!text.includes('Direct connection'));
+  if(reason) assert.match(text,new RegExp('through the coordinator, because '+reason));
+  else assert.ok(!text.includes('through the coordinator'));
+  for(const id of l.ids) await l.until(id,'resident');
+  await control(l.state,{command:'release',id:l.ids[0]});
+  await limit(Promise.all(l.jobs),15000);
+  const [r]=await l.reports('server'),link=r.links.find(x=>x.from===1&&x.to===2);
+  assert.equal(r.status,'ok');
+  if(reason) assert.equal(link.path,'relay');
+  else assert.equal(link,undefined);
+});
+
+test('the other direction is tried when the first one is closed',async t=>{
+  const [p,q,closed]=[await freePort(),await freePort(),await freePort()],on={'peer-links':true};
+  // Both have an address, and one of them is wrong.
+  for(const [x,y] of [[p,closed],[closed,q]]) {
+    const l=await peerLab(t,[{...on,'peer-address':host+':'+x,'peer-listen':host+':'+p},{...on,'peer-address':host+':'+y,'peer-listen':host+':'+q}]);
+    assert.match(await l.run(1,{with:l.ids}),/Direct connection/);
+    for(const id of l.ids) await l.until(id,'resident');
+    await control(l.state,{command:'release',id:l.ids[0]});
+    await limit(Promise.all(l.jobs),15000);
+  }
+});
+
+test('unused machines and a plan that cannot start make no introductions',async t=>{
+  const port=await freePort(),on={'peer-links':true},free={},kept=[];
+  const l=await peerLab(t,[on,{...on,'peer-address':host+':'+port,'peer-listen':host+':'+port}],{'peer-links':true},free);
+  t.mock.method(PeerSite.prototype,'handle',(original=>async function(m) {
+    const opened=this.links.size,a=await original.call(this,m);
+    if(m.keep) kept.push([opened,this.links.size]);
+    return a;
+  })(PeerSite.prototype.handle));
+  free.coordinator=free.one=free.two=2;
+  await assert.rejects(l.run(1,{with:l.ids}),/Insufficient GPU memory/);
+  assert.deepEqual(kept.splice(0),[]);
+  // Nothing fits on the second machine, so the first one works alone.
+  Object.assign(free,{coordinator:31,one:31,two:0});
+  assert.match(await l.run(2),/unused: /);
+  assert.deepEqual(kept.splice(0),[]);
+  const used=l.ids.find(id=>l.status(id).status!=='ready');
+  await l.until(used,'resident');
+  await control(l.state,{command:'release',id:used});
+  await limit(l.jobs[l.ids.indexOf(used)],15000);
+});
+
+// These fault cases need direct warm-up to start. Loopback RTT jitter can
+// otherwise pick the relay before the failure is injected. Keep the real
+// handshake and data path, but make the authenticated direct hop preferable.
+function preferDirect(t) {
+  const original=PeerSite.prototype.note;
+  t.mock.method(PeerSite.prototype,'note',function(...args) {
+    const result=original.apply(this,args);
+    if(result.ok) result.rttMs=0;
+    return result;
+  });
+}
+
+test('a failed configuration save releases already warmed direct links before reuse',async t=>{
+  preferDirect(t);
+  const on={'peer-links':true},l=await peerLab(t,[on,on],on,{},true);
+  const kept=[],original=PeerSite.prototype.handle;
+  t.mock.method(PeerSite.prototype,'handle',async function(m) {
+    const answer=await original.call(this,m);
+    if(m.keep) kept.push(this.links.size);
+    return answer;
+  });
+  const conflict=join(l.state,'workers','chain.local.json');
+  await mkdir(conflict);
+  await assert.rejects(l.run(1,{with:l.ids}),/rename|EPERM|EISDIR|EACCES/);
+  assert.deepEqual(kept,[1,1,0,0]);
+  await rm(conflict,{recursive:true});
+  assert.match(await l.run(2,{with:l.ids}),/Direct connection/);
+  for(const id of l.ids) await l.until(id,'resident');
+  await control(l.state,{command:'release',id:l.ids[0]});
+  await limit(Promise.all(l.jobs),15000);
+});
+
+test('losing the direct link ends the session, and the coordinator goes on',async t=>{
+  const port=await freePort(),on={'peer-links':true};
+  let sites=[];
+  const l=await peerLab(t,[on,{...on,'peer-address':host+':'+port,'peer-listen':host+':'+port}]);
+  t.mock.method(PeerSite.prototype,'neighbours',(original=>function(c) {const n=original.call(this,c);sites.push(n);return n;})(PeerSite.prototype.neighbours));
+  assert.match(await l.run(1,{with:l.ids}),/Direct connection/);
+  for(const id of l.ids) await l.until(id,'resident');
+  sites.find(n=>n.after).after.socket.destroy();
+  for(const id of l.ids) await l.until(id,'offline');
+  await limit(Promise.allSettled(l.jobs),15000);
+  const jobs=['one','two'].map(n=>l.start(n));
+  for(const id of l.ids) await l.until(id,'ready');
+  await l.run(2,{with:l.ids});
+  for(const id of l.ids) await l.until(id,'resident');
+  await control(l.state,{command:'release',id:l.ids[0]});
+  await limit(Promise.all(jobs),15000);
+});
+
+for(const error of ['unverified address','warm-up failure']) test('planning uses the relay after '+error,async t=>{
+  const on={'peer-links':true},l=await peerLab(t,[on,on],on,{},true);
+  if(error==='warm-up failure') preferDirect(t);
+  let altered=false,attempted=false;
+  const original=PeerSite.prototype.handle;
+  t.mock.method(PeerSite.prototype,'handle',async function(m) {
+    if(m.meet) attempted=true;
+    if(error==='warm-up failure'&&m.keep?.length) {
+      for(const link of this.links.values()) link.warm=async()=>{altered=true;throw Error('lost during warm-up');};
+    }
+    const answer=await original.call(this,m);
+    if(error==='unverified address'&&answer.ports?.[0]?.seen) {
+      answer.ports[0].seen.port=1;
+      altered=true;
+    }
+    return answer;
+  });
+  const text=await l.run(1,{with:l.ids});
+  assert.ok(altered,text);
+  assert.equal(attempted,error==='warm-up failure');
+  assert.match(text,/through the coordinator/);
+  for(const id of l.ids) await l.until(id,'resident');
+  await control(l.state,{command:'release',id:l.ids[0]});
+  await limit(Promise.all(l.jobs),15000);
+  const [report]=await l.reports('server');
+  assert.equal(report.status,'ok');
+  assert.equal(report.links.find(x=>x.from===1&&x.to===2).path,'relay');
+});

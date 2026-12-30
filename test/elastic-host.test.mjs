@@ -186,6 +186,8 @@ test('one enrolled host changes from two to seven to three native cards over the
   session.catch(error=>{disconnected=error;});
   const ready=await member('ready');
   assert.equal(ready.transfer.layerFiles,true);
+  // Its GPUs can change per request, so it never joins a session of three.
+  assert.equal(ready.moreMachines,undefined);
   assert.equal(ready.transfer.mode,'cache-only');
   assert.equal(ready.transfer.coordinatorLayers,'1-28');
   assert.equal(ready.transfer.workerLayers,'1-28');

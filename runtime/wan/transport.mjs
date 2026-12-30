@@ -24,11 +24,12 @@ export function reader(stream,segment=false) {
   let buf=Buffer.alloc(0);
   // `early` looks at the first 16 bytes. If it accepts them, only they are
   // returned: the sender replaced this frame with another, shorter kind.
-  return async (size,allowEnd=false,onChunk,early)=>{
+  // `pass` gets the accepted bytes as they arrive, to hand them on at once.
+  return async (size,allowEnd=false,onChunk,early,pass)=>{
     if(!Number.isInteger(size)||size<1||size>(segment?16+64*segmentRowBytes:256*1024))
       throw Error('Invalid frame length');
     const result=Buffer.allocUnsafe(size);
-    let offset=0;
+    let offset=0,passed=0;
     while(offset<size) {
       if(!buf.length) {
         const next=await it.next();
@@ -48,6 +49,10 @@ export function reader(stream,segment=false) {
           return result.subarray(0,16);
         }
         early=undefined;
+      }
+      if(pass&&offset>=16) {
+        await pass(result.subarray(passed,offset));
+        passed=offset;
       }
     }
     return result;

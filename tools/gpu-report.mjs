@@ -390,6 +390,7 @@ export function render(report) {
       f(l.tcp?.rttMs),f(l.tcp?.minRttMs),l.tcp?.retransmits??'-',l.tcp?.segments??'-',l.tcp?.outOfOrder??'-'])]));
   for(const {from,to,network:n} of links) if(n?.class) out.push('  '+from+' to '+to+': '+linkName(n.class)+', '+reasonText(n.reason)+(n.by&&n.reason!=='sites-differ'?' (decided by '+(n.by==='both'?'both sites':'site '+(n.by==='this'?from:to))+')':'')+
     (n.reason==='sites-differ'&&n.own?'. Site '+from+' says '+linkName(n.own)+' ('+reasonText(n.ownReason)+')':''));
+  for(const l of links) if(l.path&&l.from<l.to) out.push('  '+l.from+' to '+l.to+': '+(l.path==='direct'?'direct connection':'through the coordinator'+(l.fallback?', because '+relayText(l.fallback):'')));
   for(const {from,to,...l} of links) if(l.format) out.push('  '+from+' to '+to+': values as '+l.format+', '+f(l.sentBytes/1e6)+' MB sent, '+f(l.receivedBytes/1e6)+' MB received'+
     (l.packMs||l.unpackMs?', '+f(l.packMs)+' ms packing, '+f(l.unpackMs)+' ms unpacking in all':''));
   for(const l of links) if(l.format?.includes('+')) {
@@ -405,6 +406,10 @@ export function render(report) {
   for(const p of sites) if(p.batches?.omitted) out.push('  '+siteName(p)+' left out '+p.batches.omitted+' prompt batches of the per-batch data');
   return out.join('\n');
 }
+
+const relayWords={'routers':'their routers do not allow a direct connection','not-enabled':'not both machines were started with --peer-links','no-address':'neither machine has a --peer-address',
+  unreachable:'no connection came about',refused:'the other side was not the introduced machine',shorter:'the way through the coordinator is shorter'};
+export const relayText=r=>relayWords[r]??'a direct connection was not possible';
 
 // What decides the arithmetic. Two runs that differ here did different work:
 // their speeds can be compared, their logit hashes and exact tokens cannot.
@@ -479,7 +484,7 @@ export function compare(a,b) {
 // existing analysis can read it: node tools/gpu-telemetry.mjs --run FILE.
 export function timingLines(report) {
   const [main,other]=[report.sites.find(p=>p.role==='coordinator'),report.sites.find(p=>p.site===1)];
-  if(!report.complete||report.sites.length!==2||!main||!other) throw Error('Expected a complete report of two sites');
+  if(!report.complete||report.sites.length!==2||!main||!other) throw Error('Expected a complete report of two sites. A longer chain is in the report itself');
   if([main,other].some(p=>!p.batches||p.batches.omitted))
     throw Error('Expected all batches for timing export');
   const id='MOENET_GPU_TIMING_ID '+report.id.repeat(2);

@@ -43,6 +43,16 @@ export function usualFormat(kind,profile,readable) {
   return kind==='wan'&&profile!=='iq2'&&readable.includes('int8')?'int8':'float32';
 }
 
+// A coordinator link has one peer. A direct hop needs a format supported
+// by both workers. A specific user choice must be honored on every endpoint.
+export function negotiatedFormat(kind,profile,ends,requested) {
+  const common=linkFormats.filter(f=>ends.length&&ends.every(formats=>formats.includes(f)));
+  const {name,prefill,decode}=phaseFormats(requested??usualFormat(kind,profile,common));
+  for(const f of [prefill,decode]) if(!common.includes(f))
+    throw Error('This worker cannot use link format '+f+'. Upgrade it, or choose --'+kind+'-format float32');
+  return name;
+}
+
 // What an authenticated peer says it can read. Names from a newer one are ignored.
 export function peerFormats(offered) {
   if(offered===undefined) return ['float32'];
@@ -157,24 +167,36 @@ export function unpackFrame(head,body,format,tail=false) {
 
 // Counts one direction of one request, for the run report.
 export function linkMeter() {
-  let first,format,sent,received,pack,unpack;
+  let out,back,sent,received,pack,unpack;
+  // The first format, and the later one if it changed.
+  const name=(seen,to)=>{const [first]=seen?.split('+')??[to];return first===to?to:first+'+'+to;};
+  function sending(to,bytes) {
+    out=name(out,to);
+    sent+=bytes;
+  }
   const meter={
-    reset() {first=undefined;format='float32';sent=received=pack=unpack=0;},
+    reset() {out=back=undefined;sent=received=pack=unpack=0;},
     pack(frame,to,tail) {
       const start=performance.now(),wire=packFrame(frame,to,tail);
       if(to!=='float32') pack+=performance.now()-start;
-      first??=to;
-      format=first===to?to:first+'+'+to;
-      sent+=wire.length;
+      sending(to,wire.length);
       return wire;
     },
     unpack(head,body,from,tail) {
       const start=performance.now(),frame=unpackFrame(head,body,from,tail);
       if(from!=='float32') unpack+=performance.now()-start;
       received+=16+body.length;
+      back=name(back,from);
       return frame;
     },
-    fields:()=>({format,sentBytes:sent,receivedBytes:received,packMs:Number(pack.toFixed(3)),unpackMs:Number(unpack.toFixed(3))})
+    // Bytes handed on unread between two links of the same format.
+    count(format,{sentBytes=0,receivedBytes=0}) {
+      if(sentBytes) sending(format,sentBytes);
+      if(receivedBytes) back=name(back,format);
+      received+=receivedBytes;
+    },
+    // A hop of a direct route may only receive.
+    fields:()=>({format:out??back??'float32',sentBytes:sent,receivedBytes:received,packMs:Number(pack.toFixed(3)),unpackMs:Number(unpack.toFixed(3))})
   };
   meter.reset();
   return meter;
