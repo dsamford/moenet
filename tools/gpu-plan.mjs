@@ -7,6 +7,7 @@ import {batchRows,defaultRows,largestRows,maxRows,maxGpuDraft} from '../runtime/
 import {legacyPipeline,pipelineDepth} from '../runtime/wan/lanes.mjs';
 import {helloBytes} from '../runtime/wan/chain-protocol.mjs';
 import {mtp} from '../runtime/wan/decoder.mjs';
+import {decoderChoice} from '../runtime/wan/gpu-experiment.mjs';
 import {runtimeReserve} from '../runtime/wan/gpu-cards.mjs';
 import {isNative,siteChoice} from '../runtime/wan/gpu-native.mjs';
 import {maxContext,routed,segmentRowBytes,headRowBytes} from '../runtime/wan/network.mjs';
@@ -119,30 +120,45 @@ export function gpuDraftMode(value,supported=true) {
   return value;
 }
 
-export function gpuPlan(tokens=full,linuxCount=1,profile='iq2',counts,outputCap=stageCap,rows,draftMode='adaptive',returnHead=false,native=[]) {
+// 'adaptive' on the wire reserves seven rollback slots. The coordinator can
+// switch policies within that window without reloading resident workers.
+export const defaultGpuPolicy='fixed-4';
+export function gpuDraftSelection(requested,{policy,resident,supported=true}={}) {
+  if(requested===defaultGpuPolicy) {
+    if(policy!==undefined) throw Error('Choose one draft policy');
+    policy=requested;
+    requested='adaptive';
+  }
+  const draftMode=gpuDraftMode(requested===undefined?resident:requested,supported);
+  if(requested===undefined&&policy===undefined&&draftMode==='adaptive') policy=defaultGpuPolicy;
+  const k=decoderChoice(draftMode,policy);
+  return {draftMode,policy,proposalLimit:typeof k==='number'?k:maxGpuDraft};
+}
+
+export function gpuPlan(tokens=full,linuxCount=1,profile='iq2',counts,outputCap=stageCap,rows,requested,returnHead=false,native=[],policy) {
   if(typeof returnHead!=='boolean'||(returnHead&&!nativeExperts(profile))) throw Error('Head return requires MXFP4');
   const model=gpuModel(profile);
   const context=stageContext(tokens,outputCap),prefillRows=plannedRows(rows,context);
-  const maxDraft=gpuDraftMode(draftMode)==='adaptive'?maxGpuDraft:mtp.width;
+  const {draftMode,policy:draftPolicy,proposalLimit}=gpuDraftSelection(requested,{policy});
+  const maxDraft=draftMode==='adaptive'?maxGpuDraft:mtp.width;
   const weights=layerWeights(model);
   const gpus=gpuLayout(linuxCount,profile,counts).map((part,i)=>gpuBudget(i,part,context,model,weights,prefillRows,maxDraft,returnHead,native[i]));
   const prefillBatches=Math.ceil(tokens/prefillRows);
-  // Optimistic and pessimistic bounds at the maximum verification width.
-  // Adaptive runs can shorten drafts and request fewer rows.
+  // Budget VRAM for the rollback window, but WAN traffic for the selected policy.
   const remaining=outputCap-1;
-  const tile=Math.min(maxDraft+1,remaining);
+  const tile=Math.min(proposalLimit+1,remaining);
   const worstRows=tile*(remaining-tile)+tile*(tile+1)/2;
   return {
     kind:'moenet-gpu-plan-v2',profile,modelSha256:model.sha256,strictGpu:true,layout:'direct-v4',codec:'raw',
     promptTokens:tokens,outputCap,context,reservedPositions:tokens+outputCap,
-    prefillRows,prefillBatches,draftMode,maxDraft,checkpointRows,checkpoints:Math.ceil(tokens/checkpointRows),
+    prefillRows,prefillBatches,draftMode,maxDraft,...(draftPolicy&&{draftPolicy}),proposalLimit,checkpointRows,checkpoints:Math.ceil(tokens/checkpointRows),
     routedLayers:routed.length,layerCounts:gpus.map(g=>g.routedBlocks.length),
     sites:{windows:siteBudget(true,gpus.slice(0,1),model.head),linux:siteBudget(false,gpus.slice(1))},
     wan:{
       crossingsPerSweep:2,links:['Windows -> Linux','Linux -> Windows'],
       helloBytes:2*helloBytes,
       prefill:wanTraffic(tokens,prefillBatches,returnHead),
-      decodeAllAccepted:wanTraffic(remaining,Math.ceil(remaining/(maxDraft+1)),returnHead),
+      decodeAllAccepted:wanTraffic(remaining,Math.ceil(remaining/(proposalLimit+1)),returnHead),
       decodeAllRejected:wanTraffic(worstRows,remaining,returnHead)
     },
     caveats:[
@@ -316,7 +332,7 @@ export function gpuRows(value='auto',context,most=maxRows) {
 export function siteConfig(config,tokens=full,outputCap=stageCap,{rows,depth=legacyPipeline,draftMode='adaptive',returnHead=false}={}) {
   const context=stageContext(tokens,outputCap);
   const prefillRows=plannedRows(rows,context);
-  const adaptive=gpuDraftMode(draftMode)==='adaptive';
+  const adaptive=gpuDraftSelection(draftMode).draftMode==='adaptive';
   pipelineDepth(depth);
   if(!config||!['windows','linux'].includes(config.site)) throw Error('Expected a windows or linux site');
   const {site,tls,windowsDevice,linuxDevices,network}=config;

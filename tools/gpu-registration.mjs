@@ -10,12 +10,11 @@ import {once} from 'node:events';
 import {homedir,hostname,tmpdir} from 'node:os';
 import {join,relative,resolve} from 'node:path';
 import {createAuthority,createWorkerRequest,verifyWorkerRequest,approveWorker,installWorker} from './gpu-setup.mjs';
-import {siteConfig,gpuPlan,gpuRows,gpuDraftMode,localVramLimits,chooseGpuLayout} from './gpu-plan.mjs';
+import {siteConfig,gpuPlan,gpuRows,gpuDraftMode,gpuDraftSelection,localVramLimits,chooseGpuLayout} from './gpu-plan.mjs';
 import {runSite,placementDevices,localWorkers} from './gpu-sites.mjs';
 import {layerTime,measuredLayers,peerWorkers,siteChoice,workerLabel,workerSummary} from '../runtime/wan/gpu-native.mjs';
 import {requireTimings} from '../runtime/wan/gpu-cards.mjs';
 import {reader} from '../runtime/wan/transport.mjs';
-import {decoderChoice} from '../runtime/wan/gpu-experiment.mjs';
 import {residentSettings,checkReuse,reviewResident,chooseAfterUnload} from './gpu-benchmark.mjs';
 import {stageCap,stageContext} from './native-long.mjs';
 import {gpuPipeline,legacyPipeline,maxPipeline,pipelineDepth} from '../runtime/wan/lanes.mjs';
@@ -40,6 +39,9 @@ const serverName='coordinator.moenet.test',clientName='linux.moenet.test';
 const pipeName=()=>join(windows?'\\\\.\\pipe':tmpdir(),'moenet-admin-'+fresh());
 const tlsSettings={minVersion:'TLSv1.3',maxVersion:'TLSv1.3'};
 const ttl=300000,residentIdleMs=300000;
+// Both sites must offer it. Reports stay in the private state directory.
+const runReports=(opts,state,peer,join=false)=>opts['no-report']?undefined:
+  {dir:resolve(state,'reports'),peer,join,version:pkg.version};
 
 async function privateDir(dir) {
   if(!existsSync(dir)) {
@@ -209,7 +211,7 @@ export async function startServer(opts,{sendFiles=sendLayers,run=runSite,probe=p
         idleUntil:live.get(id)?.idleUntil,transfer:live.get(id)?.transfer,layerCounts:live.get(id)?.layerCounts,progress:live.get(id)?.progress,last:last.get(id)}))};
   }
 
-  async function command({command,id,tokens,out,reference,pipeline,rows:askedRows,draftMode:askedDraft,policy,replay,warmup,returnMode:requestedReturn,extendedHandover=false,outputTokens=stageCap}) {
+  async function command({command,id,tokens,out,reference,pipeline,rows:askedRows,draftMode:askedDraft,policy:askedPolicy,replay,warmup,returnMode:requestedReturn,extendedHandover=false,outputTokens=stageCap}) {
     if(command==='list') return status();
     if(command==='stop') return 'Stopping registration server';
     if(!/^[a-f0-9]{16}$/.test(id)) throw Error('Use the complete 16-character worker code');
@@ -259,8 +261,8 @@ export async function startServer(opts,{sendFiles=sendLayers,run=runSite,probe=p
     if(!current.extended&&outputTokens!==stageCap) throw Error('Upgrade both sites to alpha.6 for long output');
     // Both sites state their limits. The smaller one applies.
     const rows=gpuRows(askedRows??current.session?.rows,stageContext(tokens,outputTokens),current.limits.rows);
-    const draftMode=gpuDraftMode(askedDraft===undefined?current.session?.draftMode:askedDraft,current.limits.drafts===maxGpuDraft);
-    decoderChoice(draftMode,policy);
+    const {draftMode,policy}=gpuDraftSelection(askedDraft,{policy:askedPolicy,
+      resident:current.session?.draftMode,supported:current.limits.drafts===maxGpuDraft});
     if(policy==='prefix-replay'?(typeof replay!=='string'||!existsSync(replay)||reference||outputTokens>4096):replay!==undefined)
       throw Error('Invalid replay input');
     const plan=gpuPlan(tokens,m.request.linuxDevices.length,profile,current.layerCounts,outputTokens,rows,draftMode);
@@ -275,6 +277,7 @@ export async function startServer(opts,{sendFiles=sendLayers,run=runSite,probe=p
     if(!out||existsSync(out)) throw Error('Specify a new report path with --out');
     running=id;
     current.session??=residentSettings(plan,depth,prime,current.resident);
+    current.session.draftPolicy=policy??(draftMode==='adaptive'?'wan-v1':'fixed');
     // A return-mode change forces a complete route reload at the next
     // request boundary, before any native frames use the new width.
     if(current.tail) current.session.returnMode=returnMode;
@@ -314,7 +317,7 @@ export async function startServer(opts,{sendFiles=sendLayers,run=runSite,probe=p
     if(!peer?.checkHost(clientName,{subject:'never',wildcards:false})) throw Error('Wrong worker role');
     const proof=sha(peer.raw);
     // Older peers omit the profile. That only authorizes the original IQ2 model.
-    const {id,allowInference,syncOnly,profile:requested='iq2',routing,sessionVersion,resident:keep,rebalance:canReview,fullSync=false,tail=false,batch,workers:announced}=await get(read);
+    const {id,allowInference,syncOnly,profile:requested='iq2',routing,sessionVersion,resident:keep,rebalance:canReview,fullSync=false,tail=false,batch,workers:announced,report:offers}=await get(read);
     const limits=peerLimits(batch);
     const cacheOnly=socket.alpnProtocol===cachedWork,automatic=routing===1;
     const extended=automatic&&sessionVersion===2,resident=keep===true;
@@ -338,7 +341,9 @@ export async function startServer(opts,{sendFiles=sendLayers,run=runSite,probe=p
     const {promise,resolve:start}=Promise.withResolvers();
     if(cacheOnly&&(!automatic||syncOnly||allowInference!==true)) throw Error('Invalid cache-only session');
     if(resident&&(!extended||!cacheOnly)) throw Error('Resident worker needs a verified cache-only session');
-    const current={socket,limits,workers:remoteWorkers,cacheOnly,extended,resident,tail,requests:0,status:cacheOnly?'verifying':'syncing',allowInference:allowInference===true&&!syncOnly,start};
+    const shareReports=offers===1&&!opts['no-report'];
+    const gone=Promise.withResolvers();
+    const current={gone:gone.promise,socket,limits,workers:remoteWorkers,cacheOnly,extended,resident,tail,requests:0,status:cacheOnly?'verifying':'syncing',allowInference:allowInference===true&&!syncOnly,start};
     live.set(id,current);
     const disconnected=()=>{current.disconnected=true;current.start(null);};
     socket.once('close',disconnected);
@@ -348,7 +353,8 @@ export async function startServer(opts,{sendFiles=sendLayers,run=runSite,probe=p
       siteConfig(cfg);
       const file=join(store,id+'.local.json');
       await save(file,cfg);
-      await put(socket,{accepted:true,windowsDevice,profile,cacheOnly,routing:automatic?1:0,sessionVersion:extended?2:1,resident,rebalance:reviewEnabled?1:0,fullSync,tail});
+      await put(socket,{accepted:true,windowsDevice,profile,cacheOnly,routing:automatic?1:0,sessionVersion:extended?2:1,resident,rebalance:reviewEnabled?1:0,fullSync,tail,
+        ...(shareReports&&{report:1})});
       const started=performance.now();
       let cache,fullCache=false;
       if(cacheOnly) {
@@ -430,6 +436,7 @@ export async function startServer(opts,{sendFiles=sendLayers,run=runSite,probe=p
         const channel={socket,read,cache,placement,choice,workers,peerWorkers:remoteWorkers,returnMode:activeReturn,layerCounts:placement?.layerCounts,
           transfer:current.requests?null:current.transfer,requestedAt,placementMs:performance.now()-requestedAt,
           capacity,warmPrefix,rows,pipeline,draftMode,resident,completed:current.requests,review:current.review,
+          report:runReports(opts,state,shareReports),
           nextRequest:resident?nextRequest:undefined};
         if(reviewEnabled) channel.rebalance=async()=>{
           const start=performance.now();
@@ -445,6 +452,7 @@ export async function startServer(opts,{sendFiles=sendLayers,run=runSite,probe=p
           log('Rebalance '+id+' '+JSON.stringify(review));
           return review.reload;
         };
+        current.channel=channel;
         const result=await run({...task,config:file,execute:true},channel);
         if(!resident) finished(task.out);
         if(!result?.reload) break;
@@ -463,6 +471,7 @@ export async function startServer(opts,{sendFiles=sendLayers,run=runSite,probe=p
     } finally {
       if(running===id) running=undefined;
       live.delete(id);
+      gone.resolve();
     }
   }
 
@@ -502,6 +511,10 @@ export async function startServer(opts,{sendFiles=sendLayers,run=runSite,probe=p
     if(stopped) return;
     stopped=true;
     for(const p of pending.values()) p.resolve(null);
+    // Let a running request hand its report to the other site first.
+    const busy=[...live.values()].filter(c=>c.channel?.stop);
+    for(const c of busy) c.channel.stop();
+    if(busy.length) await limit(Promise.all(busy.map(c=>c.gone)),8000).catch(()=>{});
     for(const s of clients) s.destroy();
     for(const s of [server,admin]) if(s.listening) s.close();
     if((await json(ctl).catch(()=>null))?.token===token) await unlink(ctl);
@@ -628,6 +641,7 @@ export async function joinServer(opts,{receiveFiles=receiveLayers,run=runSite,pr
   try {
     const allowInference=Boolean(opts['allow-inference']);
     await put(socket,{id,allowInference,syncOnly:Boolean(opts['sync-only']),profile,routing:1,sessionVersion:2,resident,rebalance:resident?1:0,fullSync,tail,...(workers&&{workers}),
+      ...(!opts['no-report']&&{report:1}),
       batch:{rows:maxRows,depth:maxPipeline,drafts:maxGpuDraft}});
     const accepted=await get(read);
     if((accepted.profile??'iq2')!==profile)
@@ -711,7 +725,8 @@ export async function joinServer(opts,{receiveFiles=receiveLayers,run=runSite,pr
         log('Routed layers '+layerCounts.join('/'));
       }
       const result=await run({config:file,execute:true,tokens:task.tokens},
-        {socket,read,cache,choice,workers,layerCounts,returnMode,capacity,warmPrefix,rows,pipeline,draftMode,resident,rebalance:reviewEnabled?rebalance:undefined});
+        {socket,read,cache,choice,workers,layerCounts,returnMode,capacity,warmPrefix,rows,pipeline,draftMode,resident,rebalance:reviewEnabled?rebalance:undefined,
+          report:runReports(opts,state,accepted.report===1,true)});
       if(!result?.reload) break;
       if(!reviewEnabled) throw Error('Unexpected placement restart');
     }
