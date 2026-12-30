@@ -296,7 +296,12 @@ export async function runFlashSite(config,snapshot,options) {
     }
     const allocations=flashAllocations(local,stages,budgets);
     if(config.listen) {
-      listener=await listenChain(config.listen);
+      // The port can be open to the internet for up to an hour with the model
+      // loaded, so a stranger's connection must not end the wait.
+      let refused=0;
+      listener=await listenChain(config.listen,{onRefused(error) {
+        if(++refused<=10) console.error('Refused a connection before the predecessor: '+(error.code??error.message)+(refused===10?'. Further ones are not shown':''));
+      }});
       console.error('Flash site listening for its authenticated predecessor');
       up=await limit(listener.accept(),3600000);
     }
