@@ -24,6 +24,9 @@ import {sendLayers,receiveLayers,prepareCache,sendLayerFiles,receiveLayerFiles,p
 import {heldRange,layerFile,maxCards,parseLayers} from '../runtime/wan/layer-files.mjs';
 import {gpuModel,gpuProfiles,nativeExperts} from '../runtime/wan/gpu-model.mjs';
 import {installRoot} from '../runtime/wan/gpu-bin.mjs';
+import {agree,describeLink,ownView,peerLists,readView,siteBindings} from '../runtime/wan/link-class.mjs';
+import {linkFormat,packedFormats,peerFormats} from '../runtime/wan/link-format.mjs';
+import {spread} from '../runtime/wan/run-report.mjs';
 
 const enroll='moenet-enroll/1',work='moenet-worker/1',cachedWork='moenet-cache/1';
 const fresh=()=>randomBytes(16).toString('hex');
@@ -92,6 +95,15 @@ async function operatorBudget(state,value,devices) {
   return Object.keys(vramLimitBytes).length?{vramLimitBytes}:{};
 }
 
+// Which peers are on a local network is this operator's own choice, saved here.
+async function operatorPeers(state,opts) {
+  const file=join(state,'links.local.json');
+  const asked={local:opts['local-peer'],internet:opts['internet-peer']};
+  const lists=peerLists(existsSync(file)?await json(file):{},asked);
+  if(asked.local!==undefined||asked.internet!==undefined) await save(file,lists);
+  return lists;
+}
+
 // A timing is the loaded cost per routed layer, per eight-row prefill batch,
 // with an optional second one for 16 rows after a colon. Without it, a 16-row
 // session places layers as if no timing was given.
@@ -149,6 +161,39 @@ async function get(read,timeout=15000) {
   if(length<2||length>65536) throw Error('Invalid registration frame');
   return JSON.parse(await limit(read(length),15000));
 }
+// Both ends classify the connection and tell each other the result. The
+// coordinator measures the round trip for both.
+const linkPings=5;
+async function classifyLink(socket,read,site,codes,coordinator) {
+  const times=[];
+  let rttMs;
+  if(coordinator) {
+    for(let i=0;i<linkPings;i++) {
+      const start=performance.now();
+      await put(socket,{ping:i});
+      if((await get(read)).pong!==i) throw Error('Wrong link answer');
+      times.push(performance.now()-start);
+    }
+    rttMs=spread(times).p50;
+  } else {
+    for(let i=0;i<linkPings;i++) {
+      if((await get(read)).ping!==i) throw Error('Wrong link question');
+      await put(socket,{pong:i});
+    }
+  }
+  const look=()=>ownView({...site,codes,localAddress:socket.localAddress,remoteAddress:socket.remoteAddress,rttMs});
+  if(coordinator) {
+    const own=look();
+    await put(socket,{link:own,rttMs});
+    return {...agree(own,readView((await get(read)).link)),rttMs};
+  }
+  const theirs=await get(read);
+  if(!Number.isFinite(theirs.rttMs)||theirs.rttMs<0) throw Error('Invalid link round trip');
+  ({rttMs}=theirs);
+  const own=look();
+  await put(socket,{link:own});
+  return {...agree(own,readView(theirs.link)),rttMs};
+}
 function socketOptions(socket) {
   socket.on('error',()=>{});
   socket.setNoDelay(true);
@@ -180,7 +225,10 @@ export async function startServer(opts,{sendFiles=sendLayers,sendLayer=sendLayer
   const model=gpuModel(opts.profile),{id:profile}=model;
   const state=resolve(opts.state??defaultState);
   await privateDir(state);
-  const bind={host:opts.bind??'127.0.0.1',port:Number(opts.port??defaultPort)};
+  const bindings=siteBindings(opts),named=Object.values(bindings);
+  if(named.length&&opts.bind!==undefined) throw Error('Use --bind, or --bind-internal and --bind-external');
+  // One listener per named address. A plain --bind leaves the class to the peer.
+  const binds=(named.length?named:[opts.bind??'127.0.0.1']).map(host=>({host,port:Number(opts.port??defaultPort)})),[bind]=binds;
   if(!isIP(bind.host)||!Number.isInteger(bind.port)||bind.port<1||bind.port>65535) throw Error('Invalid bind IP or port');
   // The first GPU also runs the decoder. More of them require layer files.
   const [windowsDevice,...windowsWorkers]=(opts['windows-device']??'Vulkan0').split(',');
@@ -197,6 +245,10 @@ export async function startServer(opts,{sendFiles=sendLayers,sendLayer=sendLayer
   if(existsSync(ctl)&&await control(state,{command:'list'}).catch(()=>null))
     throw Error('This server state is already in use');
   const budget=await operatorBudget(state,opts['vram-limit'],{site:'windows',windowsDevice,windowsWorkers});
+  const links={bindings,peers:await operatorPeers(state,opts)};
+  // One format for each class of link. A run can choose others.
+  const defaultFormats={wan:opts['wan-format'],lan:opts['lan-format']};
+  for(const f of Object.values(defaultFormats)) linkFormat(f);
   const workers=(await resolveLocal(local)).map(workerSummary);
   if(!existsSync(tls)) await createAuthority(tls);
   const keys=await credentials(tls,'coordinator');
@@ -214,14 +266,14 @@ export async function startServer(opts,{sendFiles=sendLayers,sendLayer=sendLayer
   const config=(r,layers=r.linuxDevices.length>2)=>({site:'windows',...budget,profile,dir,head,tls,windowsDevice,...(layers&&{layerFiles:true,...several}),linuxDevices:r.linuxDevices,
     network:{server:{bind,advertise:r.linux.advertise}}});
   function status() {
-    return {bind,pin,dir,profile,...budget,gpuWorkers:workers,pending:Array.from(pending.values(),p=>({...describe(p.request),ip:p.ip,expires:p.expires})),
+    return {bind,...(named.length&&{bindings}),localPeers:links.peers.local,internetPeers:links.peers.internet,pin,dir,profile,...budget,gpuWorkers:workers,pending:Array.from(pending.values(),p=>({...describe(p.request),ip:p.ip,expires:p.expires})),
       workers:Array.from(members,([id,m])=>({...describe(m.request),status:live.get(id)?.status??'offline',
         allowInference:live.get(id)?.allowInference??false,cacheOnly:live.get(id)?.cacheOnly,
-        resident:live.get(id)?.resident,tail:live.get(id)?.tail,gpuWorkers:live.get(id)?.workers,limits:live.get(id)?.limits,rebalance:live.get(id)?.review,session:live.get(id)?.session,requests:live.get(id)?.requests,
+        resident:live.get(id)?.resident,tail:live.get(id)?.tail,gpuWorkers:live.get(id)?.workers,limits:live.get(id)?.limits,link:live.get(id)?.link,linkFormats:live.get(id)?.formats,rebalance:live.get(id)?.review,session:live.get(id)?.session,requests:live.get(id)?.requests,
         idleUntil:live.get(id)?.idleUntil,transfer:live.get(id)?.transfer,layerCounts:live.get(id)?.layerCounts,progress:live.get(id)?.progress,last:last.get(id)}))};
   }
 
-  async function command({command,id,tokens,out,reference,pipeline,rows:askedRows,draftMode:askedDraft,policy:askedPolicy,replay,warmup,returnMode:requestedReturn,extendedHandover=false,outputTokens=stageCap}) {
+  async function command({command,id,tokens,out,reference,pipeline,rows:askedRows,draftMode:askedDraft,policy:askedPolicy,replay,warmup,returnMode:requestedReturn,wanFormat,lanFormat,extendedHandover=false,outputTokens=stageCap}) {
     if(command==='list') return status();
     if(command==='stop') return 'Stopping registration server';
     if(!/^[a-f0-9]{16}$/.test(id)) throw Error('Use the complete 16-character worker code');
@@ -281,6 +333,11 @@ export async function startServer(opts,{sendFiles=sendLayers,sendLayer=sendLayer
     if(!['full','head'].includes(returnMode)) throw Error('Choose --return full or head');
     if(returnMode==='head'&&(!current.tail||depth<=1))
       throw Error('Head return requires a resident MXFP4 worker with --tail and pipeline depth > 1');
+    const kind=current.link?.class==='local'?'lan':'wan';
+    [wanFormat,lanFormat].forEach(f=>linkFormat(f));
+    const format=linkFormat({wan:wanFormat,lan:lanFormat}[kind]??defaultFormats[kind]);
+    if(!current.formats.includes(format)) throw Error('This worker cannot use link format '+format+
+      '. Upgrade it, or choose --'+kind+'-format float32');
     const prime=warmup??current.session?.warmup??true;
     if(typeof prime!=='boolean') throw Error('Invalid warm-up setting');
     if(reuse) checkReuse(current.session,tokens,outputTokens,depth,prime,rows,draftMode);
@@ -292,9 +349,9 @@ export async function startServer(opts,{sendFiles=sendLayers,sendLayer=sendLayer
     // request boundary, before any native frames use the new width.
     if(current.tail) current.session.returnMode=returnMode;
     current.status='starting';
-    current.start({tokens,out,reference,...(policy&&{policy,replay}),extendedHandover,pipeline:depth,rows,draftMode,'output-tokens':outputTokens,
+    current.start({tokens,out,reference,...(policy&&{policy,replay}),linkFormat:format,extendedHandover,pipeline:depth,rows,draftMode,'output-tokens':outputTokens,
       ...(prime?{'warm-up':true}:{'no-warm-up':true})});
-    return 'Starting '+id+' with '+tokens+' input tokens, '+rows+' rows per batch and up to '+depth+' batches in flight, '+(policy??draftMode)+' drafting';
+    return 'Starting '+id+' with '+tokens+' input tokens, '+rows+' rows per batch and up to '+depth+' batches in flight, '+format+' over the '+(kind==='lan'?'local network':'internet')+', '+(policy??draftMode)+' drafting';
   }
 
   // Plan with the free memory of both sites, as a run would.
@@ -337,8 +394,8 @@ export async function startServer(opts,{sendFiles=sendLayers,sendLayer=sendLayer
     if(!peer?.checkHost(clientName,{subject:'never',wildcards:false})) throw Error('Wrong worker role');
     const proof=sha(peer.raw);
     // Older peers omit the profile. That only authorizes the original IQ2 model.
-    const {id,allowInference,syncOnly,profile:requested='iq2',routing,sessionVersion,resident:keep,rebalance:canReview,fullSync=false,tail=false,batch,workers:announced,layerFiles,report:offers}=await get(read);
-    const limits=peerLimits(batch);
+    const {id,allowInference,syncOnly,profile:requested='iq2',routing,sessionVersion,resident:keep,rebalance:canReview,fullSync=false,tail=false,batch,workers:announced,layerFiles,report:offers,link:linked,formats:offeredFormats}=await get(read);
+    const limits=peerLimits(batch),formats=peerFormats(offeredFormats);
     const cacheOnly=socket.alpnProtocol===cachedWork,automatic=routing===1;
     const extended=automatic&&sessionVersion===2,resident=keep===true;
     if(!extended) limits.drafts=mtp.width;
@@ -377,7 +434,7 @@ export async function startServer(opts,{sendFiles=sendLayers,sendLayer=sendLayer
     if(resident&&(!extended||!cacheOnly)) throw Error('Resident worker needs a verified cache-only session');
     const shareReports=offers===1&&!opts['no-report'];
     const gone=Promise.withResolvers();
-    const current={gone:gone.promise,socket,limits,workers:remoteWorkers,cacheOnly,extended,resident,tail,requests:0,status:cacheOnly?'verifying':'syncing',allowInference:allowInference===true&&!syncOnly,start,...(layers&&{layers})};
+    const current={gone:gone.promise,socket,limits,formats,workers:remoteWorkers,cacheOnly,extended,resident,tail,requests:0,status:cacheOnly?'verifying':'syncing',allowInference:allowInference===true&&!syncOnly,start,...(layers&&{layers})};
     live.set(id,current);
     const disconnected=()=>{current.disconnected=true;current.start(null);};
     socket.once('close',disconnected);
@@ -388,7 +445,14 @@ export async function startServer(opts,{sendFiles=sendLayers,sendLayer=sendLayer
       const file=join(store,id+'.local.json');
       await save(file,cfg);
       await put(socket,{accepted:true,windowsDevice,profile,cacheOnly,routing:automatic?1:0,sessionVersion:extended?2:1,resident,rebalance:reviewEnabled?1:0,fullSync,tail,
-        ...(layers&&{layerFiles:1,windowsWorkers}),...(shareReports&&{report:1})});
+        ...(layers&&{layerFiles:1,windowsWorkers}),...(shareReports&&{report:1}),...(linked===1&&{link:1})});
+      if(!syncOnly) {
+        // An older worker has no say. Only a setting made here counts then.
+        const code=[id,member.fingerprint];
+        current.link=linked===1?await classifyLink(socket,read,links,code,true):
+          agree(ownView({...links,codes:code,localAddress:socket.localAddress,remoteAddress:socket.remoteAddress}));
+        log('Link to '+id+': '+describeLink(current.link));
+      }
       const started=performance.now();
       let cache,fullCache=false;
       if(layers) {
@@ -496,7 +560,7 @@ export async function startServer(opts,{sendFiles=sendLayers,sendLayer=sendLayer
         const channel={socket,read,cache,placement,choice,...(layers&&{layerFiles:true,windowsWorkers}),workers,peerWorkers:remoteWorkers,returnMode:activeReturn,layerCounts:placement?.layerCounts,
           transfer:current.requests?null:current.transfer,requestedAt,placementMs:performance.now()-requestedAt,
           capacity,warmPrefix,rows,pipeline,draftMode,resident,completed:current.requests,review:current.review,
-          report:runReports(opts,state,shareReports),
+          report:runReports(opts,state,shareReports),link:current.link,linkFormat:task.linkFormat,
           nextRequest:resident?nextRequest:undefined};
         if(reviewEnabled) channel.rebalance=async()=>{
           const start=performance.now();
@@ -538,7 +602,7 @@ export async function startServer(opts,{sendFiles=sendLayers,sendLayer=sendLayer
   // The enrollment protocol accepts no certificates as authority. It can
   // request approval only. All model bytes require a fresh authenticated
   // session AND an exact match in the locally approved certificate list.
-  const server=createTls({...tlsSettings,...keys,requestCert:true,rejectUnauthorized:false,
+  const listen=()=>createTls({...tlsSettings,...keys,requestCert:true,rejectUnauthorized:false,
     ALPNProtocols:[enroll,work,cachedWork],handshakeTimeout:10000},socket=>{
     socketOptions(socket);
     const read=reader(socket,true);
@@ -549,12 +613,15 @@ export async function startServer(opts,{sendFiles=sendLayers,sendLayer=sendLayer
       socket.destroy();
     });
   });
-  server.maxConnections=48;
-  server.on('connection',s=>{
-    clients.add(s);
-    s.once('close',()=>clients.delete(s));
-    s.on('error',()=>{});
-  });
+  const servers=binds.map(listen);
+  for(const server of servers) {
+    server.maxConnections=48;
+    server.on('connection',s=>{
+      clients.add(s);
+      s.once('close',()=>clients.delete(s));
+      s.on('error',()=>{});
+    });
+  }
 
   const pipe=pipeName(),token=fresh();
   const admin=createPipe(s=>{
@@ -576,27 +643,30 @@ export async function startServer(opts,{sendFiles=sendLayers,sendLayer=sendLayer
     for(const c of busy) c.channel.stop();
     if(busy.length) await limit(Promise.all(busy.map(c=>c.gone)),8000).catch(()=>{});
     for(const s of clients) s.destroy();
-    for(const s of [server,admin]) if(s.listening) s.close();
+    for(const s of [...servers,admin]) if(s.listening) s.close();
     if((await json(ctl).catch(()=>null))?.token===token) await unlink(ctl);
   }
   try {
-    server.listen({...bind,exclusive:true});
-    await once(server,'listening');
+    for(const [i,server] of servers.entries()) {
+      server.listen({...binds[i],exclusive:true});
+      await once(server,'listening');
+    }
     admin.listen(pipe);
     await once(admin,'listening');
     await save(ctl,{pipe,token});
   } catch(e) {await close();throw e;}
-  log('Moenet listening on '+bind.host+':'+bind.port+' using '+dir);
+  for(const {host,port} of binds) log('Moenet listening on '+host+':'+port+' using '+dir+
+    (host===bindings.internal?'. Internal address, connections count as local network':host===bindings.external?'. External address, connections count as internet':''));
   log('Server certificate SHA-256 pin '+pin);
   for(const w of workers) log(workerLabel(w));
   return {pin,close,status};
 }
 
-async function dial(target,pin,keys,cacheOnly=false) {
+async function dial(target,pin,keys,cacheOnly=false,localAddress=undefined) {
   const protocol=keys?(cacheOnly?cachedWork:work):enroll;
   // Bootstrap trust uses a mandatory out-of-band leaf fingerprint.
   // Before sending any request, check the pin, role, ALPN and lifetime.
-  const socket=tlsConnect({...tlsSettings,...keys,...target,servername:serverName,
+  const socket=tlsConnect({...tlsSettings,...keys,...target,...(localAddress&&{localAddress}),servername:serverName,
     ALPNProtocols:[protocol],rejectUnauthorized:Boolean(keys)});
   socketOptions(socket);
   try {
@@ -631,7 +701,7 @@ export async function joinServer(opts,{receiveFiles=receiveLayers,receiveLayer=r
   if(resident&&!cacheOnly) throw Error('--resident needs --cache-only and --allow-inference');
   if(cacheOnly&&(!opts['allow-inference']||!existsSync(file)||opts.join))
     throw Error('--cache-only needs --worker --allow-inference and an existing enrollment');
-  const choice=chosenWorkers(opts);
+  const choice=chosenWorkers(opts),bindings=siteBindings(opts);
   let saved;
   if(existsSync(enrollment)) {
     saved=await json(enrollment);
@@ -668,6 +738,9 @@ export async function joinServer(opts,{receiveFiles=receiveLayers,receiveLayer=r
   siteChoice(local);
   const workers=opts['allow-inference']?(await resolveLocal(local)).map(workerSummary):undefined;
   const budget=await operatorBudget(state,opts['vram-limit'],{site:'linux',linuxDevices:request.linuxDevices});
+  const links={bindings,peers:await operatorPeers(state,opts)};
+  // With both addresses named, the system's own route decides which one is used.
+  const named=Object.values(bindings),source=named.length===1?named[0]:undefined;
   const dir=profile==='iq2'?saved.dir:modelDir??cacheDir(saved,profile);
   for(const other of gpuProfiles) if(other!==profile&&!relative(cacheDir(saved,other),dir))
     throw Error('Profile '+profile+' requires a separate --model-dir from '+other);
@@ -677,7 +750,7 @@ export async function joinServer(opts,{receiveFiles=receiveLayers,receiveLayer=r
   const held=await heldLayers(dir,profile),offered=held.length>0||(!cacheOnly&&!segmentSet(dir));
   if(!offered&&(many||opts.layers)) throw Error('This session needs one file per layer. Run layers split --profile '+profile+' --from '+dir);
   if(!existsSync(file)) {
-    const {socket,read}=await dial(target,pin);
+    const {socket,read}=await dial(target,pin,undefined,false,source);
     try {
       log('Registration code '+id+' for '+request.hostname+'. Compare on the server before approval.');
       await put(socket,request);
@@ -695,11 +768,11 @@ export async function joinServer(opts,{receiveFiles=receiveLayers,receiveLayer=r
     } finally {socket.destroy();}
   }
 
-  const {socket,read}=await dial(target,pin,await credentials(tls,'linux'),cacheOnly);
+  const {socket,read}=await dial(target,pin,await credentials(tls,'linux'),cacheOnly,source);
   try {
     const allowInference=Boolean(opts['allow-inference']);
     await put(socket,{id,allowInference,syncOnly:Boolean(opts['sync-only']),profile,routing:1,sessionVersion:2,resident,rebalance:resident?1:0,fullSync:fullSync&&linuxCount===2,tail,...(workers&&{workers}),
-      ...(offered&&{layerFiles:1}),...(!opts['no-report']&&{report:1}),
+      ...(offered&&{layerFiles:1}),...(!opts['no-report']&&{report:1}),...(allowInference&&{link:1,formats:packedFormats}),
       batch:{rows:maxRows,depth:maxPipeline,drafts:maxGpuDraft}});
     const accepted=await get(read);
     if((accepted.profile??'iq2')!==profile)
@@ -728,6 +801,10 @@ export async function joinServer(opts,{receiveFiles=receiveLayers,receiveLayer=r
       await save(file,active);
       cfg=active;
     }
+    const code=[pin,pin.slice(0,16)];
+    const link=!allowInference?undefined:accepted.link===1?await classifyLink(socket,read,links,code,false):
+      agree(ownView({...links,codes:code,localAddress:socket.localAddress,remoteAddress:socket.remoteAddress}));
+    if(link) log('Link to the coordinator: '+describeLink(link));
     log('Approved worker '+id+'. Checking the local model files.');
     const progress=()=>{
       let last='';
@@ -806,7 +883,7 @@ export async function joinServer(opts,{receiveFiles=receiveLayers,receiveLayer=r
       }
       const result=await run({config:file,execute:true,tokens:task.tokens},
         {socket,read,cache,choice,workers,...(layers&&{layerFiles:true,windowsWorkers}),layerCounts,returnMode,capacity,warmPrefix,rows,pipeline,draftMode,resident,rebalance:reviewEnabled?rebalance:undefined,
-          report:runReports(opts,state,accepted.report===1,true)});
+          report:runReports(opts,state,accepted.report===1,true),link,legacyLinkReport:accepted.report===1&&accepted.link!==1});
       if(!result?.reload) break;
       if(!reviewEnabled) throw Error('Unexpected placement restart');
     }

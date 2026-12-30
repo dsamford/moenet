@@ -5,7 +5,7 @@ import {segmentGraph} from './segment-graph.mjs';
 import {compactLoader,sliceWeights} from './compact-loader.mjs';
 import {localState} from './local-state.mjs';
 import {patchCpu} from './cpu-source.mjs';
-import {gpuContext,gpuModel,gpuShaders} from './gpu-guard.mjs';
+import {gpuContext,gpuContextHeader,gpuModel,gpuShaders} from './gpu-guard.mjs';
 const root=new URL('../../.cache/llama.cpp-b13735/src/',import.meta.url);
 const graph=new URL('llama-graph.cpp',root);
 const cmake=new URL('CMakeLists.txt',root);
@@ -95,6 +95,13 @@ if(createHash('sha256').update(ctxClean).digest('hex')!=='586457f7df22960869422a
    !ctxClean.includes(cpuAnchor)) throw Error('Unexpected llama-context.cpp');
 const ctxPatched=gpuContext(ctxClean.replace(cpuAnchor,cpuAnchor+cpuRef));
 if(ctxOld!==ctxPatched) await writeFile(context,ctxPatched);
+const header=new URL('llama-context.h',root);
+const headerOld=await readFile(header,'utf8');
+const headerClean=gpuContextHeader(headerOld,true);
+if(createHash('sha256').update(headerClean).digest('hex')!=='fec99e684c5a8adae2975376b28bfe7070714271d63b9fc75bd69ecc1ca7434f')
+  throw Error('Unexpected llama-context.h');
+const headerPatched=gpuContextHeader(headerClean);
+if(headerOld!==headerPatched) await writeFile(header,headerPatched);
 const vulkan=new URL('../ggml/src/ggml-vulkan/ggml-vulkan.cpp',root);
 const vkOld=await readFile(vulkan,'utf8');
 const vkClean=gpuShaders(vkOld,true);

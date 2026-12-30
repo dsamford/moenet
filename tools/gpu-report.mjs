@@ -6,8 +6,9 @@ import {setTimeout as delay} from 'node:timers/promises';
 import {join} from 'node:path';
 import {pathToFileURL} from 'node:url';
 import {parseArgs} from 'node:util';
-import {replySize,segmentRowBytes} from '../runtime/wan/network.mjs';
 import {maxGpuDraft} from '../runtime/wan/context.mjs';
+import {wireSize} from '../runtime/wan/link-format.mjs';
+import {linkName,reasonText} from '../runtime/wan/link-class.mjs';
 import {RunRecorder,aheadStates,checkParts,checkPart,maxReportBytes,maxSites,readParts,reportKind,round,spread} from '../runtime/wan/run-report.mjs';
 
 const sum=values=>values.reduce((s,x)=>s+x,0);
@@ -178,11 +179,11 @@ export function readReport(text) {
 // A scanner or reader can briefly deny a Windows rename or unlink. Keep the
 // pending report in place until the atomic replacement succeeds. Never fall
 // back to overwriting another request's file or retry a name collision.
-async function publishFile(operation) {
+async function publishFile(operation,maxDelay=160) {
   for(let wait=10;;wait*=2) {
     try {return await operation();}
     catch(error) {
-      if(wait>160||!['EBUSY','EACCES','EPERM'].includes(error.code)) throw error;
+      if(wait>maxDelay||!['EBUSY','EACCES','EPERM'].includes(error.code)) throw error;
       await delay(wait);
     }
   }
@@ -271,7 +272,9 @@ export class RunReporter extends RunRecorder {
       try {
         // Only replace a file we created for this request. A replayed id
         // and timestamp must never overwrite an earlier report.
-        if(path===this.#file) await publishFile(()=>fs.rename(temp,path));
+        // Give an open pending file up to 1.27 s of retry delays. A long
+        // scan must not leave only the incomplete copy on the coordinator.
+        if(path===this.#file) await publishFile(()=>fs.rename(temp,path),640);
         else await publishFile(()=>fs.link(temp,path));
       } finally {await publishFile(()=>fs.unlink(temp)).catch(()=>{});}
       if(this.#file&&this.#file!==path) await publishFile(()=>fs.unlink(this.#file)).catch(()=>{});
@@ -280,7 +283,7 @@ export class RunReporter extends RunRecorder {
         this.log('Run report '+(report.complete?'complete':'without '+report.missing.map(m=>'site '+m.site+' ('+m.reason+')').join(', '))+'. '+path);
     } catch(e) {
       if(e.code==='EEXIST'&&this.#file&&this.role==='worker'&&report.id) return this.lacking('invalid');
-      this.log('Run report not written. '+(e.code??e.message));
+      this.log('Run report not written. '+[e.syscall,e.code??e.message].filter(Boolean).join(' '));
     }
   }
   async close() {
@@ -347,6 +350,12 @@ export function render(report) {
   if(links.length) out.push('Links',...columns([['','round trip start','end','up Mb/s','down Mb/s','TCP RTT ms','TCP min ms','retransmits','data segments','out of order'],
     ...links.map(l=>[l.from+' to '+l.to,pair(l.rttMs?.start),pair(l.rttMs?.end),f(l.upMbps,0),f(l.downMbps,0),
       f(l.tcp?.rttMs),f(l.tcp?.minRttMs),l.tcp?.retransmits??'-',l.tcp?.segments??'-',l.tcp?.outOfOrder??'-'])]));
+  for(const {from,to,network:n} of links) if(n?.class) out.push('  '+from+' to '+to+': '+linkName(n.class)+', '+reasonText(n.reason)+(n.by&&n.reason!=='sites-differ'?' (decided by '+(n.by==='both'?'both sites':'site '+(n.by==='this'?from:to))+')':'')+
+    (n.reason==='sites-differ'&&n.own?'. Site '+from+' says '+linkName(n.own)+' ('+reasonText(n.ownReason)+')':''));
+  for(const {from,to,...l} of links) if(l.format) out.push('  '+from+' to '+to+': values as '+l.format+', '+f(l.sentBytes/1e6)+' MB sent, '+f(l.receivedBytes/1e6)+' MB received'+
+    (l.packMs||l.unpackMs?', '+f(l.packMs)+' ms packing, '+f(l.unpackMs)+' ms unpacking in all':''));
+  if(r&&typeof r.tokensMatch==='boolean'&&links.some(l=>l.format&&l.format!=='float32'))
+    out.push('  Reference: different link format, hashes not comparable. Tokens '+(r.tokensMatch?'match':'differ'));
   if(s.transitMs?.output||s.transitMs?.prompt) out.push('  Both ways together with a batch: prompt '+pair(s.transitMs.prompt)+' ms, output '+pair(s.transitMs.output)+' ms');
   out.push('Machines',...columns([['','version','processor busy','moenet part','memory free GiB'],
     ...sites.map(p=>[siteName(p),p.software?.version??'-',pair(p.machine?.cpuPercent,0)+'%',p.machine?.ownCpuPercent?pair(p.machine.ownCpuPercent,0)+'%':'-',gib(p.machine?.freeMemoryBytes?.low)])]));
@@ -362,6 +371,8 @@ export function workloadDifferences(a,b) {
     const out={profile:main.options?.profile,model:main.software?.modelSha256,'draft head':main.software?.headSha256};
     for(const g of r.sites.flatMap(p=>p.gpus)) Object.assign(out,{['W'+g.index+' backend']:g.backend,['W'+g.index+' kernel path']:g.path,
       ['W'+g.index+' expert format']:g.experts,['W'+g.index+' library']:g.librarySha256});
+    // Reports from before the choice existed used float32.
+    for(const l of r.links) out['link '+l.from+' to '+l.to+' format']=l.format??'float32';
     return out;
   };
   const [p,q]=[facts(a),facts(b)];
@@ -413,7 +424,7 @@ export function compare(a,b) {
   const [p,q]=[facts(a),facts(b)];
   const different=[...new Set([...Object.keys(p),...Object.keys(q)])].filter(k=>p[k]!==q[k]);
   const work=workloadDifferences(a,b);
-  return [...(work.length?['DIFFERENT MODELS OR KERNELS. Compare speed only. Output hashes of these runs do not have to match.',...work.map(w=>'  '+w)]:[]),
+  return [...(work.length?['DIFFERENT MODELS, KERNELS OR LINK FORMATS. Compare speed only. Output hashes of these runs do not have to match.',...work.map(w=>'  '+w)]:[]),
     'A  '+a.id+' '+a.started,'B  '+b.id+' '+b.started,
     different.length?'Different settings':'Same settings, versions and cards',
     ...(different.length?columns([['','A','B'],...different.map(k=>[k,p[k]??'-',q[k]??'-'])]):[]),
@@ -428,8 +439,9 @@ export function timingLines(report) {
   if(!report.complete||report.sites.length!==2||!main||!other) throw Error('Expected a complete report of two sites');
   const id='MOENET_GPU_TIMING_ID '+report.id.repeat(2);
   // The sizes follow from the row count. A report does not repeat them.
+  const format=report.links.find(l=>l.from===main.site)?.format??'float32';
   const windows=records(main.batches).map(b=>'MOENET_GPU_EXCHANGE '+JSON.stringify({...b,
-    bytes:16+segmentRowBytes*b.rows,replyBytes:replySize(b.rows,main.options.returnMode==='head')}));
+    bytes:wireSize(b.rows,false,format),replyBytes:wireSize(b.rows,main.options.returnMode==='head',format)}));
   const linux=batchesOf(other).flatMap(b=>[...b.workers.map(w=>'W'+w.index+' MOENET_GPU_SEGMENT '+[b.seq,b.pos,b.rows,w.gpu].join(' ')),
     'MOENET_GPU_REMOTE '+JSON.stringify({seq:b.seq,pos:b.pos,rows:b.rows,remoteMs:b.heldMs,replyQueueMs:b.replyQueueMs,
       workers:b.workers.map(w=>({index:w.index,queueMs:w.queue,serviceMs:w.service}))})]);

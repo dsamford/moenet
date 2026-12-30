@@ -18,6 +18,7 @@ import {gpuModel} from './gpu-model.mjs';
 import {launch,reader,validateReply} from './transport.mjs';
 import {gpuTimingEnabled} from './gpu-env.mjs';
 import {blame,frames,isReportFrame,measureLink,packPart,packParts,readBody,readPart,readReportHeader,reportFrame} from './run-report.mjs';
+import {linkFormat,linkMeter,openHeader,wireSize} from './link-format.mjs';
 import {tcpCounters,tcpSince} from './run-sampler.mjs';
 
 // The hello includes a fresh nonce. Both operators can match their local
@@ -179,6 +180,9 @@ async function decide(channel,timeout) {
 // only after all local workers complete the same position and sequence.
 export async function startGpuListener(manifest,site,dir,open=launch,channel) {
   const recorder=channel?.recorder,shared=recorder&&channel.report?.peer===true;
+  // Coordinators predating link negotiation can only echo the TCP counters.
+  // Send the common schema so the worker can still verify its entire part.
+  const legacyLinkReport=shared&&channel.legacyLinkReport===true;
   const pool=await localWorkers(manifest,site,dir,false,open,recorder);
   const {endpoint,owners}=site;
   const timeout=endpoint.timeoutMs;
@@ -195,6 +199,7 @@ export async function startGpuListener(manifest,site,dir,open=launch,channel) {
     // The read under way, so that a failing site can stay in step with the
     // stream while it hands over its part of the report.
     let reading,tcpBefore;
+    const meter=linkMeter();
     // Linux ss counts packets sent by the worker (site 1). Every request gets a
     // new baseline, after warm-up and between resident requests. ss takes tens
     // of milliseconds, so it runs beside the first batch, whose reply waits for
@@ -203,7 +208,7 @@ export async function startGpuListener(manifest,site,dir,open=launch,channel) {
     async function tcpEnd() {
       const before=await tcpBefore,now=before?await sampleTcp():null;
       const tcp=tcpSince(now,before);
-      if(tcp) recorder.link(1,0,{tcp});
+      if(!legacyLinkReport||tcp) recorder.link(1,0,{...(!legacyLinkReport&&meter.fields()),...(tcp&&{tcp})});
       tcpBefore=null;
     }
     async function tcpStart() {
@@ -211,6 +216,8 @@ export async function startGpuListener(manifest,site,dir,open=launch,channel) {
       if(recorder.whole) await tcpEnd();
       await recorder.restart();
       recorder.links.delete('1>0');
+      if(channel.link&&!legacyLinkReport) recorder.link(1,0,linkFields(channel.link));
+      meter.reset();
       tcpBefore=sampleTcp();
     }
     try {
@@ -282,28 +289,30 @@ export async function startGpuListener(manifest,site,dir,open=launch,channel) {
           if(reload) return {reload:true};
           continue;
         }
-        const info=inspect(raw,++seq,boxOwners(owners,1)[0]);
+        const {format,head}=openHeader(raw),info=inspect(head,++seq,boxOwners(owners,1)[0]);
         if(checked&&seq===checked+1&&info.position!==0) throw Error('GPU request must restart at zero');
         let baseline;
         if(recorder&&info.position===0) {
           await tcpStart();
           baseline=tcpBefore;
         }
-        const frame=Buffer.concat([raw,await next(read(info.upBytes-16))]);
+        const body=await next(read(wireSize(info.rows,false,format)-16));
         const traced=detailed||recorder;
         const number=seq,arrived=traced?performance.now():0;
+        const frame=meter.unpack(head,body,format);
         const trace=traced?{ready:arrived,workers:[]}:undefined;
         const result=compute(frame,undefined,trace);
         pending.push(reply(async()=>{
           const response=await limit(result,timeout);
           if(response.length!==replySize(info.rows,owners[0].returnHead)) throw Error('Wrong GPU return length');
           response.writeUInt32LE(owners[0].blocks[0],8);
+          const wire=meter.pack(response,format,owners[0].returnHead);
           await baseline;
           // Stop before send. Its callback can overlap the return path.
           const sending=traced?performance.now():0;
           recorder?.batch({seq:number,pos:info.position,rows:info.rows,at:arrived,workers:trace.workers,
             heldMs:sending-arrived,replyQueueMs:sending-trace.ready});
-          await limit(send(socket,response),timeout);
+          await limit(send(socket,wire),timeout);
           if(detailed) console.error('MOENET_GPU_REMOTE',JSON.stringify({
             seq:number,pos:info.position,rows:info.rows,workers:trace.workers,
             replyQueueMs:milliseconds(sending-trace.ready),remoteMs:milliseconds(sending-arrived)
@@ -330,6 +339,9 @@ export async function startGpuListener(manifest,site,dir,open=launch,channel) {
   }
   return {port:listener?.port,done,close,halt};
 }
+
+// How the two sites classified their connection, for the report.
+const linkFields=({class:kind,reason,by,own})=>({network:{class:kind,reason,by,own:own.class,ownReason:own.reason}});
 
 // The coordinator asks once, after its last reply. This site answers with its
 // part and receives every site's part back.
@@ -390,7 +402,8 @@ async function offerReport(recorder,part,socket,reading,read) {
       continue;
     }
     if(!isReportFrame(raw)) {
-      await read(header(raw,raw.readUInt32LE(4),raw.readUInt32LE(8)).upBytes-16);
+      const {format,head}=openHeader(raw);
+      await read(wireSize(header(head,head.readUInt32LE(4),head.readUInt32LE(8)).rows,false,format)-16);
       continue;
     }
     const {kind,length}=readReportHeader(raw);
@@ -446,7 +459,8 @@ export async function connectGpuSite(manifest,site,dir,open=launch,channel,depth
   const hello=gpuHello(manifest,owners);
   const [remote]=boxOwners(owners,1);
   let socket,read,ledger,peerPart,halted=false,active=0,seq=0,checking=false,reload=false;
-  let tcpBefore;
+  let tcpBefore,format=linkFormat(channel?.linkFormat);
+  const meter=linkMeter();
   const sampleTcp=()=> (channel?.tcpCounters??tcpCounters)(socket);
   const flow=lanes();
   async function close() {
@@ -464,6 +478,7 @@ export async function connectGpuSite(manifest,site,dir,open=launch,channel,depth
       throw Error('The other GPU site failed');
     }
     if(!ack.equals(hello)) throw Error('Wrong GPU deployment or session');
+    if(recorder&&channel.link) recorder.link(0,1,linkFields(channel.link));
     if(shared) await linkTimes('start',{bytes:(owners[0].rows??defaultRows)*segmentRowBytes});
   } catch(e) {
     if(peerPart) {
@@ -487,7 +502,7 @@ export async function connectGpuSite(manifest,site,dir,open=launch,channel,depth
     const info=inspect(raw,++seq,owners[0]);
     info.downBytes=replySize(info.rows,owners[0].returnHead);
     if(frame.length!==info.upBytes) throw Error('Wrong GPU frame length');
-    const number=seq,inFlight=active;
+    const number=seq,inFlight=active,wireFormat=format,tail=owners[0].returnHead;
     // Enter every stage now, before the first await, so that all of them see
     // the frames in the same order. Keep the decoder's header for the reply.
     let begun=started,dispatched=0,flushed=0;
@@ -500,27 +515,41 @@ export async function connectGpuSite(manifest,site,dir,open=launch,channel,depth
       // block. Never let its first network write race that snapshot.
       if(tcpBefore&&info.position===0) await tcpBefore;
       request.writeUInt32LE(remote.blocks[0],8);
-      await send(socket,request);
+      const wire=meter.pack(request,wireFormat);
+      await send(socket,wire);
       if(timed) flushed=performance.now();
-      return request.length;
+      return wire.length;
     });
     return downlink(async()=>{
       // A reply can overtake the local write callback, never the request.
       const bytes=await sent;
-      let first,last,maxGap=0;
-      const reply=await read(info.downBytes,false,timed?()=>{
+      // A wrong format can mean a shorter frame. Reject it at the header
+      // instead of waiting for bytes a resident worker will never send.
+      function replyHeader(bytes) {
+        const {format:returned,head}=openHeader(bytes.subarray(0,16));
+        if(returned!==wireFormat) throw Error('Wrong link format in a reply');
+        if(!head.equals(raw)) throw Error('Wrong expert reply or sequence');
+        return head;
+      }
+      let first,last,maxGap=0,checked;
+      const answer=await read(wireSize(info.rows,tail,wireFormat),false,timed?()=>{
         const now=performance.now();
         first??=now;
         if(last!==undefined) maxGap=Math.max(maxGap,now-last);
         last=now;
-      }:undefined,shared?isReportFrame:undefined);
-      if(shared&&isReportFrame(reply)) {
-        peerPart=await takePart(readReportHeader(reply),read);
+      }:undefined,bytes=>{
+        if(shared&&isReportFrame(bytes)) return true;
+        checked=replyHeader(bytes);
+        return false;
+      });
+      if(shared&&isReportFrame(answer)) {
+        peerPart=await takePart(readReportHeader(answer),read);
         throw Error('The other GPU site failed');
       }
       const received=timed?performance.now():0;
+      const reply=meter.unpack(checked??replyHeader(answer),answer.subarray(16),wireFormat,tail);
       validateReply(raw,reply,info.downBytes);
-      ledger.reply(info);
+      ledger.reply({...info,upBytes:bytes,downBytes:answer.length});
       if(timed) {
         const end=performance.now();
         const ms=milliseconds;
@@ -534,7 +563,7 @@ export async function connectGpuSite(manifest,site,dir,open=launch,channel,depth
             cycleMs:previous===undefined?null:ms(end-previous)}:{})
         };
         if(timing) console.error('MOENET_GPU_EXCHANGE',JSON.stringify({
-          seq:number,pos:info.position,rows:info.rows,bytes,replyBytes:reply.length,...times}));
+          seq:number,pos:info.position,rows:info.rows,bytes,replyBytes:answer.length,...times}));
         recorder?.batch({seq:number,pos:info.position,rows:info.rows,at:started,workers:trace.workers,
           ...times,localMs:times.workerMs,inFlight});
         previous=end;
@@ -562,6 +591,7 @@ export async function connectGpuSite(manifest,site,dir,open=launch,channel,depth
     // Collects the other site's part after the last reply, then hands every
     // part to both sites. Returns why one is missing, or null.
     async report(recorder,ms=2*reportMs) {
+      recorder.link(0,1,meter.fields());
       if(!shared) return 'not-offered';
       const until=performance.now()+ms;
       checking=true;
@@ -598,11 +628,17 @@ export async function connectGpuSite(manifest,site,dir,open=launch,channel,depth
         throw e;
       } finally {checking=false;}
     },
+    // The format of the next request. Every frame names its own.
+    useFormat(name) {
+      if(active) throw Error('GPU request still active or route unavailable');
+      format=linkFormat(name);
+    },
     begin(profile) {
       if(checking||reload||flow.error||active) throw Error('GPU request still active or route unavailable');
       previous=undefined;
       if(timing) console.error('MOENET_GPU_TIMING_ID',session);
       ledger=record(owners,profile);
+      meter.reset();
       recorder?.begin();
       tcpBefore=shared&&(process.platform==='linux'||channel?.tcpCounters)?sampleTcp():null;
       if(shared) recorder.link(0,1,{tcp:null,rttMs:{end:null}});

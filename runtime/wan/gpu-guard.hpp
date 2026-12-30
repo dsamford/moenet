@@ -34,6 +34,32 @@ inline ggml_backend_dev_t requested_device() {
     return device;
 }
 
+// Keep a prepared graph per row count, unless MOENET_ROW_GRAPHS=0. Only a
+// strict GPU context uses this. CPU references keep the original scheduler.
+inline bool row_graphs() {
+    static const bool enabled = [] {
+        const char *value = std::getenv("MOENET_ROW_GRAPHS");
+        if (value && std::strcmp(value, "0") != 0 && std::strcmp(value, "1") != 0)
+            throw std::runtime_error("MOENET_ROW_GRAPHS must be 0 or 1");
+        return requested_device() && !(value && *value == '0');
+    }();
+    return enabled;
+}
+
+inline std::set<ggml_backend_sched_t> &announced_schedulers() {
+    static thread_local std::set<ggml_backend_sched_t> announced;
+    return announced;
+}
+
+// The context's first scheduler already announced the guard. Every graph is
+// still checked. Report additions only together with the shader log.
+inline void row_graph_added(ggml_backend_sched_t sched, unsigned rows, int outputs, size_t count) {
+    announced_schedulers().insert(sched);
+    const char *log = std::getenv("MOENET_GPU_SHADERS");
+    if (log && std::strcmp(log, "1") == 0)
+        std::fprintf(stderr, "MOENET_GPU_GRAPH rows %u outputs %d, %zu in this context\n", rows, outputs, count);
+}
+
 // Decode and KV-shift allocate their graphs before graph_compute. Inspect
 // actual assignments on every invocation, including a reused graph. This
 // checks scheduling without copying tensor values or timing GPU execution.
@@ -75,8 +101,7 @@ inline void check_graph(ggml_backend_sched_t sched, ggml_cgraph *graph) {
     }
     if (!math) throw std::runtime_error("strict GPU graph has no active GPU operations");
     // Report only the first successfully checked graph for each scheduler.
-    static thread_local std::set<ggml_backend_sched_t> announced;
-    if (announced.insert(sched).second) {
+    if (announced_schedulers().insert(sched).second) {
         std::fprintf(stderr, "MOENET_GPU_GUARD 1 %s %d %d\n", ggml_backend_dev_name(target), math, transport);
         std::fflush(stderr);
     }
