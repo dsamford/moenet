@@ -162,6 +162,18 @@ test('an Arc Pro B50 runs the SYCL worker beside a HIP card',async()=>{
   assert.equal(gpuCard(b50,'windows'),undefined);
 });
 
+test('an Arc Pro B70 and a B50 are told apart by PCI address and chip',async()=>{
+  const b70={...b50,id:'Vulkan1',name:'Intel(R) Graphics (BMG G31)',pciId:'8086:e223',deviceId:'0000:08:00.0'};
+  const native=(index,arch,deviceId)=>({index,name:'x',arch,driver:'1.18',paths:['matrix','baseline'],deviceId});
+  const run=(...devices)=>resolveWorkers(site(['Vulkan0','Vulkan1']),async()=>[b50,b70],{files:async backend=>({worker:'a',library:backend}),
+    inventory:async()=>({kind:'moenet-native-info-v1',backends:[{backend:'sycl',error:null,devices}]})});
+  // The two lists need not have the same order.
+  const workers=await run(native(0,'intel_gpu_bmg_g31',b70.deviceId),native(1,'intel_gpu_bmg_g21',b50.deviceId));
+  assert.deepEqual(workers.map(w=>[w.id,w.index,w.arch,w.measure]),[['Vulkan0',1,'intel_gpu_bmg_g21',true],['Vulkan1',0,'intel_gpu_bmg_g31',true]]);
+  await assert.rejects(run(native(0,'intel_gpu_bmg_g21',b70.deviceId),native(1,'intel_gpu_bmg_g21',b50.deviceId)),/Expected sycl intel_gpu_bmg_g31/);
+  assert.throws(()=>admitCard(b70,'linux','Vulkan1',{backend:'vulkan'}),/Arc Pro B70 card. It needs --backend native/);
+});
+
 test('missing native architecture never bypasses chip and backend validation',async()=>{
   const files=async()=>assert.fail('invalid device reached binary selection');
   for(const arch of [undefined,null,'','  ',false,{}]) {
@@ -178,18 +190,6 @@ test('missing native architecture never bypasses chip and backend validation',as
     assert.throws(()=>checkNative({id:'Vulkan0',type:'GPU',name:'RTX 5090'},'windows',
       {backend:'cuda',arch}),/Missing native architecture/);
   }
-});
-
-test('an Arc Pro B70 and a B50 are told apart by PCI address and chip',async()=>{
-  const b70={...b50,id:'Vulkan1',name:'Intel(R) Graphics (BMG G31)',pciId:'8086:e223',deviceId:'0000:08:00.0'};
-  const native=(index,arch,deviceId)=>({index,name:'x',arch,driver:'1.18',paths:['matrix','baseline'],deviceId});
-  const run=(...devices)=>resolveWorkers(site(['Vulkan0','Vulkan1']),async()=>[b50,b70],{files:async backend=>({worker:'a',library:backend}),
-    inventory:async()=>({kind:'moenet-native-info-v1',backends:[{backend:'sycl',error:null,devices}]})});
-  // The two lists need not have the same order.
-  const workers=await run(native(0,'intel_gpu_bmg_g31',b70.deviceId),native(1,'intel_gpu_bmg_g21',b50.deviceId));
-  assert.deepEqual(workers.map(w=>[w.id,w.index,w.arch,w.measure]),[['Vulkan0',1,'intel_gpu_bmg_g21',true],['Vulkan1',0,'intel_gpu_bmg_g31',true]]);
-  await assert.rejects(run(native(0,'intel_gpu_bmg_g21',b70.deviceId),native(1,'intel_gpu_bmg_g21',b50.deviceId)),/Expected sycl intel_gpu_bmg_g31/);
-  assert.throws(()=>admitCard(b70,'linux','Vulkan1',{backend:'vulkan'}),/Arc Pro B70 card. It needs --backend native/);
 });
 
 test('a missing Intel runtime is named, and never affects another card',async()=>{
