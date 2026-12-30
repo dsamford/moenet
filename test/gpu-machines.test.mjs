@@ -6,7 +6,7 @@ import assert from 'node:assert/strict';
 import {createHash} from 'node:crypto';
 import {once} from 'node:events';
 import {mkdir,mkdtemp,readFile,rm,truncate,writeFile} from 'node:fs/promises';
-import {createServer} from 'node:net';
+import {createConnection,createServer} from 'node:net';
 import {tmpdir} from 'node:os';
 import {join} from 'node:path';
 import {setTimeout as delay} from 'node:timers/promises';
@@ -18,6 +18,7 @@ import {chooseChain,describeChain,reviewChain} from '../tools/gpu-chain-plan.mjs
 import {control,joinServer,startServer} from '../tools/gpu-registration.mjs';
 import {compare,readReport,render,reportFiles} from '../tools/gpu-report.mjs';
 import {runSite} from '../tools/gpu-sites.mjs';
+import {PeerSite} from '../tools/gpu-peer-links.mjs';
 import {calculator,standInDecoder} from './chain-fakes.mjs';
 
 process.env.MOENET_GPU_TIMING='0';
@@ -363,4 +364,140 @@ test('a worker without layer files never joins a chain, and a second command can
   assert.equal(l.status(old).status,'ready');
   await control(l.state,{command:'release',id:ids[0]});
   await l.until(ids[1],'offline');
+});
+
+// ---- Direct links between workers ----
+async function freePort() {
+  const s=createServer().listen(0,host);
+  await once(s,'listening');
+  const {port}=s.address();
+  await new Promise(r=>s.close(r));
+  return port;
+}
+const listening=port=>new Promise(resolve=>{
+  const s=createConnection(port,host);
+  s.once('connect',()=>{s.destroy();resolve(true);});
+  s.once('error',()=>resolve(false));
+});
+async function peerLab(t,options,server={'peer-links':true},free={}) {
+  const l=await lab(t,{free,server}),ids=[],jobs=[];
+  for(const [i,name] of ['one','two'].entries()) {
+    ids.push(await l.enroll(name));
+    await files(l.place(name),all);
+    jobs.push(l.start(name,{...resident,...options[i]}));
+  }
+  for(const id of ids) await l.until(id,'ready');
+  return {...l,ids,jobs};
+}
+
+test('introduced neighbours exchange data directly, with the tokens of the relay, and forget each other afterwards',async t=>{
+  const port=await freePort(),on={'peer-links':true};
+  const l=await peerLab(t,[on,{...on,'peer-address':host+':'+port,'peer-listen':host+':'+port}]);
+  assert.ok(l.logs.some(x=>x.startsWith('two: ')&&x.includes('will learn this address: '+host+':'+port)));
+  assert.ok(l.logs.some(x=>x.startsWith('one: ')&&x.includes('only connects out')));
+  const text=await l.run(1,{with:l.ids});
+  assert.match(text,/Direct connection from machine [a-f0-9]{16} to [a-f0-9]{16}/);
+  // Nobody can come in any more, and the coordinator's text names no address.
+  assert.equal(await listening(port),false);
+  assert.ok(!text.includes(host)&&!l.logs.some(x=>x.startsWith('coordinator: ')&&x.includes(':'+port)));
+  for(const id of l.ids) await l.until(id,'resident');
+  // Another format for the second request, on the direct link too.
+  await l.run(2,{lanFormat:'int8:bf16',wanFormat:'int8:bf16'});
+  for(const id of l.ids) await l.until(id,'running');
+  for(const id of l.ids) await l.until(id,'resident');
+  const first=await l.result(1);
+  await control(l.state,{command:'release',id:l.ids[0]});
+  await limit(Promise.all(l.jobs),15000);
+  const [a,b]=await l.reports('server');
+  for(const [r,format] of [[a,'float32'],[b,'int8+bf16']]) {
+    assert.deepEqual([r.complete,r.status],[true,'ok']);
+    const link=r.links.find(x=>x.from===1&&x.to===2);
+    assert.deepEqual([link.path,link.format],['direct',format]);
+    assert.ok(link.sentBytes>1e6&&link.sentBytes===r.links.find(x=>x.from===2&&x.to===1).receivedBytes);
+    // Nothing of it went through the coordinator.
+    assert.equal(r.links.find(x=>x.from===0&&x.to===2).sentBytes,0);
+    assert.equal(r.links.find(x=>x.from===0&&x.to===1).receivedBytes,0);
+    assert.match(render(r),/1 to 2: direct connection/);
+    assert.ok(!JSON.stringify(r).includes(host));
+  }
+  // The same machines through the coordinator.
+  const jobs=['one','two'].map(n=>l.start(n));
+  for(const id of l.ids) await l.until(id,'ready');
+  assert.ok(!/Direct/.test(await l.run(3,{with:l.ids})));
+  for(const id of l.ids) await l.until(id,'resident');
+  const relayed=await l.result(3);
+  assert.deepEqual([relayed.tokens,relayed.logitHashes,relayed.prefixes],[first.tokens,first.logitHashes,first.prefixes]);
+  await control(l.state,{command:'release',id:l.ids[0]});
+  await limit(Promise.all(jobs),15000);
+});
+
+for(const [name,options,server,reason] of [
+  ['one owner without the switch',p=>[{},{'peer-links':true,'peer-address':host+':'+p,'peer-listen':host+':'+p}],{'peer-links':true},'not both machines were started with --peer-links'],
+  ['no reachable machine',()=>[{'peer-links':true},{'peer-links':true}],{'peer-links':true},'neither machine has a --peer-address'],
+  // The port that the neighbour is told leads nowhere.
+  ['a closed port',(p,q)=>[{'peer-links':true},{'peer-links':true,'peer-address':host+':'+q,'peer-listen':host+':'+p}],{'peer-links':true},'no connection came about'],
+  ['a coordinator without the switch',p=>[{'peer-links':true},{'peer-links':true,'peer-address':host+':'+p,'peer-listen':host+':'+p}],{},undefined]
+]) test('the relay remains with '+name,async t=>{
+  const l=await peerLab(t,options(await freePort(),await freePort()),server),text=await l.run(1,{with:l.ids});
+  assert.ok(!text.includes('Direct connection'));
+  if(reason) assert.match(text,new RegExp('through the coordinator, because '+reason));
+  else assert.ok(!text.includes('through the coordinator'));
+  for(const id of l.ids) await l.until(id,'resident');
+  await control(l.state,{command:'release',id:l.ids[0]});
+  await limit(Promise.all(l.jobs),15000);
+  const [r]=await l.reports('server'),link=r.links.find(x=>x.from===1&&x.to===2);
+  assert.equal(r.status,'ok');
+  if(reason) assert.equal(link.path,'relay');
+  else assert.equal(link,undefined);
+});
+
+test('the other direction is tried when the first one is closed',async t=>{
+  const [p,q,closed]=[await freePort(),await freePort(),await freePort()],on={'peer-links':true};
+  // Both have an address, and one of them is wrong.
+  for(const [x,y] of [[p,closed],[closed,q]]) {
+    const l=await peerLab(t,[{...on,'peer-address':host+':'+x,'peer-listen':host+':'+p},{...on,'peer-address':host+':'+y,'peer-listen':host+':'+q}]);
+    assert.match(await l.run(1,{with:l.ids}),/Direct connection/);
+    for(const id of l.ids) await l.until(id,'resident');
+    await control(l.state,{command:'release',id:l.ids[0]});
+    await limit(Promise.all(l.jobs),15000);
+  }
+});
+
+test('a machine that stays unused keeps no link, and a run that cannot start closes them',async t=>{
+  const port=await freePort(),on={'peer-links':true},free={},kept=[];
+  const l=await peerLab(t,[on,{...on,'peer-address':host+':'+port,'peer-listen':host+':'+port}],{'peer-links':true},free);
+  t.mock.method(PeerSite.prototype,'handle',(original=>async function(m) {
+    const opened=this.links.size,a=await original.call(this,m);
+    if(m.keep) kept.push([opened,this.links.size]);
+    return a;
+  })(PeerSite.prototype.handle));
+  free.coordinator=free.one=free.two=2;
+  await assert.rejects(l.run(1,{with:l.ids}),/Insufficient GPU memory/);
+  assert.deepEqual(kept.splice(0),[[1,0],[1,0]]);
+  // Nothing fits on the second machine, so the first one works alone.
+  Object.assign(free,{coordinator:31,one:31,two:0});
+  assert.match(await l.run(2),/unused: /);
+  assert.deepEqual(kept.splice(0),[[1,0],[1,0]]);
+  const used=l.ids.find(id=>l.status(id).status!=='ready');
+  await l.until(used,'resident');
+  await control(l.state,{command:'release',id:used});
+  await limit(l.jobs[l.ids.indexOf(used)],15000);
+});
+
+test('losing the direct link ends the session, and the coordinator goes on',async t=>{
+  const port=await freePort(),on={'peer-links':true};
+  let sites=[];
+  const l=await peerLab(t,[on,{...on,'peer-address':host+':'+port,'peer-listen':host+':'+port}]);
+  t.mock.method(PeerSite.prototype,'neighbours',(original=>function(c) {const n=original.call(this,c);sites.push(n);return n;})(PeerSite.prototype.neighbours));
+  assert.match(await l.run(1,{with:l.ids}),/Direct connection/);
+  for(const id of l.ids) await l.until(id,'resident');
+  sites.find(n=>n.after).after.socket.destroy();
+  for(const id of l.ids) await l.until(id,'offline');
+  await limit(Promise.allSettled(l.jobs),15000);
+  const jobs=['one','two'].map(n=>l.start(n));
+  for(const id of l.ids) await l.until(id,'ready');
+  await l.run(2,{with:l.ids});
+  for(const id of l.ids) await l.until(id,'resident');
+  await control(l.state,{command:'release',id:l.ids[0]});
+  await limit(Promise.all(jobs),15000);
 });

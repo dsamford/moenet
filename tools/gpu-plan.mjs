@@ -380,13 +380,14 @@ export const siteLayers=config=>config.layerFiles?{localCards:coordinatorDevices
   ...(config.chain&&{boxes:config.chain.boxes.map(b=>b.length),box:config.chain.box})}:undefined;
 export const remoteCards=({chain,linuxDevices})=>chain?chain.boxes.flat().length:linuxDevices.length;
 function checkChain({site,layerFiles,linuxDevices,chain}) {
-  checkKeys(chain,['boxes','box'],'chain');
-  const {boxes,box}=chain;
+  checkKeys(chain,['boxes','box','hops'],'chain');
+  const {boxes,box,hops}=chain;
   if(!layerFiles) throw Error('More than two machines need one file per layer (layerFiles)');
   if(!Array.isArray(boxes)||boxes.length<2||boxes.length>maxBoxes||boxes.some(b=>!Array.isArray(b)||!b.length||b.length>maxCards||new Set(b).size!==b.length))
     throw Error('Expected the distinct GPUs of 2 to '+maxBoxes+' other machines');
   if(site==='windows'?box!==undefined:!Number.isInteger(box)||boxes[box-1]?.join()!==linuxDevices.join())
     throw Error('Wrong place of this machine in the chain');
+  if(hops!==undefined&&(!Array.isArray(hops)||hops.length!==boxes.length-1||hops.some(h=>!['relay','direct'].includes(h)))) throw Error('Invalid way between two machines of the chain');
 }
 
 // Only the local site's choice of worker is known before a session.
@@ -488,6 +489,7 @@ export function siteConfig(config,tokens=full,outputCap=stageCap,{rows,depth=leg
   const owners=parts.map(({segments,blocks},index)=>({
     index,segments,blocks,device:devices[index],...(returnHead&&{returnHead:true}),
     ...(layers&&{box:boxOf[index]}),
+    ...(config.chain?.hops&&{hops:[...config.chain.hops]}),
     ...(layerCounts!==undefined?{layerCounts:[...layerCounts]}:{}),
     ...(outputCap!==stageCap&&{outputCap}),
     ...(deep&&{maxDraft:maxGpuDraft}),...(draftMode==='ahead'&&{sendAhead:true}),
