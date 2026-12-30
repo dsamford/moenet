@@ -596,7 +596,7 @@ async function runSite(config,snapshot,options,{path,again,loadOnly=false,verify
   // longer free. Every changed binding or budget requires fresh admission.
   const stages=resident?.loaded?.stages??[],broken=new AbortController(),observed=recorder&&{recorder,first:plan.devices.indexOf(local[0])};
   const reused=!!resident?.loaded;
-  let {manifest,budgets,binding,workers,gpus,loadMs=[],paths}=resident?.loaded??{};
+  let {manifest,budgets,binding,workers,gpus,loadMs=[]}=resident?.loaded??{};
   let specs=[];
   if(!reused) {
     manifest=await verify(config.modelDir,session,index,signal,config.hashThreads);
@@ -636,15 +636,15 @@ async function runSite(config,snapshot,options,{path,again,loadOnly=false,verify
       });
       loadMs.push(Math.round(performance.now()-start));
     }
-    // Reused cards keep the hand-overs that they agreed on when they were loaded.
-    paths??=await joinStages(stages,mode);
+    // A reused site is a coordinator with its one card, so it has no neighbours here.
+    const paths=await joinStages(stages,mode);
     times.routeStartupMs=performance.now()-times.routeStartupMs;
     if(recorder&&resident) recorder.set({resident:true,request:resident.requests+1,reused});
     if(recorder) describeFlash(recorder,{config,plan,session,manifest,local,workers,gpus,stages,loadMs,paths});
     checkLink();
     const allocations=flashAllocations(local,stages,budgets);
     if(resident) {
-      resident.loaded={manifest,budgets,binding,stages,workers,gpus,loadMs,paths};
+      resident.loaded={manifest,budgets,binding,stages,workers,gpus,loadMs};
       for(const stage of stages) stage.begin?.();
     }
     if(loadOnly) {

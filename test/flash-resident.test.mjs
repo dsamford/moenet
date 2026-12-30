@@ -65,10 +65,13 @@ test('Windows keeps a single validated allocation across sockets, retires it on 
     owner:'one',pool,path:{socket,link:{class:'internet'},read:flashPipeReader(socket),leave:()=>socket.destroy()},verify:async()=>flashPins,
     probe:async()=>({gpus:[gpu],workers:[worker],inventory:{backends:[
       {backend:worker.backend,devices:[{...gpu,index:worker.index}]}]}}),
-    async open(_bin,_spec,_session,card,_move,_signal,onExit) {
+    async open(_bin,_spec,_session,card,_move,_signal,onExit,handoff) {
+      // One card has no neighbour, neither when it is loaded nor when it is used again.
+      assert.equal(handoff,undefined);
       loads++;
       exited=onExit;
-      return {id:card.id,memory:{weights:1,cache:1,scratch:1},begin(){begins++;},close(){closes++;return 0;}};
+      return {id:card.id,memory:{weights:1,cache:1,scratch:1},canSend:true,canReceive:true,
+        join(){assert.fail('No neighbour to join');},begin(){begins++;},close(){closes++;return 0;}};
     },
     async drive(_config,session,_manifest,connect) {
       await Promise.all([connect(),flashHandshake(session,1,peer,null)]);
