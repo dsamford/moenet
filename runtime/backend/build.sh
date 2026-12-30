@@ -8,7 +8,7 @@ mkdir -p "$out"
 if [ "$(uname -s)" = Darwin ]; then
     # Apple Silicon with the Command Line Tools. Their compiler has no OpenMP, so the reference
     # starts its own threads. The linker signs each file for this machine.
-    cxx="${CXX:-clang++} -std=c++17 -arch arm64 -mmacosx-version-min=${MACOSX_DEPLOYMENT_TARGET:-14.0} -Wall -Wextra"
+    cxx="${CXX:-$(xcrun -f clang++)} -std=c++17 -arch arm64 -mmacosx-version-min=${MACOSX_DEPLOYMENT_TARGET:-14.0} -Wall -Wextra"
     # Some installations keep outdated C++ headers next to the compiler. The SDK has the right ones.
     if ! echo '#include <vector>' | $cxx -x c++ -fsyntax-only - 2>/dev/null; then
         cxx="$cxx -nostdinc++ -isystem $(xcrun --show-sdk-path)/usr/include/c++/v1"

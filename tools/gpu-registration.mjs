@@ -17,7 +17,7 @@ import {runSite,placementDevices,localWorkers,cardMarks,nativeLaunchGuard} from 
 import {chooseChain,describeChain} from './gpu-chain-plan.mjs';
 import {chainParts,machineOf,runChain} from './gpu-chain-session.mjs';
 import {PeerSite,introduceMachines} from './gpu-peer-links.mjs';
-import {isNative,layerTime,measuredLayers,peerWorkers,siteChoice,workerLabel,workerSummary} from '../runtime/wan/gpu-native.mjs';
+import {chosenWorkers,isNative,layerTime,measuredLayers,peerWorkers,siteChoice,workerLabel,workerSummary} from '../runtime/wan/gpu-native.mjs';
 import {requireTimings} from '../runtime/wan/gpu-cards.mjs';
 import {testCards} from '../runtime/wan/gpu-selftest.mjs';
 import {parseVramLimit} from '../runtime/wan/gpu-memory.mjs';
@@ -159,7 +159,6 @@ const cacheDir=(saved,profile)=>profile==='iq2'?saved.dir:saved[dirKey[profile]]
 // The head shared by the public files sits above their splits.
 const defaultHead=({head},dir)=>head===gpuModel().head?join(home,'models',head.file):join(dir,head.file);
 
-const chosenWorkers=({backend,experts})=>({...(backend!==undefined&&{backend}),...(experts!==undefined&&{experts})});
 
 // Alpha.8 omitted batch limits. Alpha.9 added rows/depth but only supports
 // fixed drafts. Never infer rollback support from the prefill width.

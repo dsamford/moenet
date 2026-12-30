@@ -23,7 +23,10 @@ export function parseVramLimit(value) {
   return limits;
 }
 
+// The physical identity of a GPU within one machine. A GPU of Apple Silicon has no PCI
+// address, so its Metal device number stands there.
 export function pciAddress(value) {
+  if(/^metal:(0|[1-9]\d?)$/.test(value)) return value;
   const m=/^(?:0000)?([a-f0-9]{4}:[a-f0-9]{2}:[a-f0-9]{2}\.[0-7])$/i.exec(value);
   return m?.[1].toLowerCase();
 }
@@ -44,6 +47,7 @@ async function identity(bus) {
   return vendor.trim().replace(/^0x/,'')+':'+device.trim().replace(/^0x/,'');
 }
 
+// For lists from Vulkan. macOS reads its memory in gpu-list.mjs.
 export async function deviceMemory(info,{smi=nvidia,read=sysfs,pciId=identity,platform=process.platform}={}) {
   const devices=info.devices;
   if(!Array.isArray(devices)) throw Error('Missing Vulkan inventory');

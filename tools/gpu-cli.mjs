@@ -7,6 +7,8 @@ import {readFile} from 'node:fs/promises';
 import {join,resolve} from 'node:path';
 import {setTimeout as delay} from 'node:timers/promises';
 import {deviceMemory} from '../runtime/wan/gpu-memory.mjs';
+import {listGpus} from '../runtime/wan/gpu-list.mjs';
+import {stayAwake} from '../runtime/wan/awake.mjs';
 import {nativeInventory,nativeWorker} from '../runtime/wan/gpu-native.mjs';
 import {gpuBin,installRoot,bundleFile} from '../runtime/wan/gpu-bin.mjs';
 import {startServer,joinServer,watchElastic,control,defaultState,defaultPort} from './gpu-registration.mjs';
@@ -32,7 +34,7 @@ const help=[
   '  --server and fixed --worker can override ms per layer for all local GPUs, e.g. --layer-ms Vulkan0=1.38:1.8 for 8:16 rows.',
   '  --server, --join, --worker accept --vram-limit Vulkan0=23GB,Vulkan1=24GiB',
   '  --server, --join, --worker accept --backend vulkan|native and --experts int8|nvfp4, or a list such as Vulkan0=native,Vulkan1=vulkan.',
-  '  Each site chooses for its own GPUs at every start. Vulkan is the default and required for iq2.',
+  '  Each site chooses for its own GPUs at every start. Vulkan is the default and required for iq2. A Mac is a worker only and always uses Metal.',
   '  Native workers require --profile mxfp4 or mxfp4-q8 on both sites and use int8 unless --experts nvfp4 selects a compatible Blackwell GPU.',
   '  Local caps persist per --state. Use --vram-limit auto to return to current free memory.',
   '  Both sites default to iq2. Specify the same --profile mxfp4 or mxfp4-q8 on both ends for every MXFP4 session.',
@@ -92,11 +94,14 @@ const roleNames={'coordinator-device':'windows-device','worker-devices':'linux-d
 async function main([command,...args]) {
   if(['--watch','--list','--approve','--deny','--revoke','--stop'].includes(command)) command=command.slice(2);
   if(!command||command==='--help'||command==='help') return console.log(help);
+  if(command==='--server'&&process.platform==='darwin') throw Error('A Mac can only be a worker, not the coordinator');
+  stayAwake(command,args);
   if(command==='flash') return (await import('./flash-trial.mjs')).flashTrial(args);
   if(command==='verify') return verify();
   if(command==='setup') return setupMain(args);
   if(command==='layers') return layersMain(args);
   if(command==='inventory') {
+    if(process.platform==='darwin') return console.log(JSON.stringify({...await listGpus(),native:await nativeInventory()}));
     const bin=join(gpuBin(),'moenet-vulkan-info'+(process.platform==='win32'?'.exe':''));
     const result=spawnSync(bin,[],{windowsHide:true,stdio:['ignore','pipe','inherit'],encoding:'utf8',timeout:60000});
     if(result.error) throw result.error;

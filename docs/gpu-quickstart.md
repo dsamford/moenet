@@ -294,6 +294,7 @@ The Linux kernel self-tests passed on an R9700 with HIP and an RTX 4090 with CUD
 | Linux, Arc Pro B70, or Arc Pro B50 beside a second card | Intel's SYCL runtime, Level Zero loader and driver. See [the installation](native-sycl.md#installation-on-ubuntu-2404) | `./moenet inventory` |
 | Windows, RTX 5090 | NVIDIA driver 580 or newer. No CUDA toolkit | `.\moenet.cmd inventory` |
 | Linux, any NVIDIA card from Ampere to Blackwell, for example RTX 5080 or RTX 4090 | NVIDIA driver 580 or newer with its Vulkan and CUDA libraries. No CUDA toolkit. Native workers only. **No RTX 5080 has run this yet** | `./moenet inventory` |
+| Mac with Apple Silicon | macOS 14 or newer and a local build. Worker only. **Never run on a Mac yet**: see [a worker on a Mac](macos-worker.md) | `node tools/gpu-cli.mjs inventory` |
 | Windows worker with such an NVIDIA card | The same driver. Not tested on Windows yet: see [a worker on Windows](#a-worker-on-windows) | `.\moenet.cmd inventory` |
 
 On Ubuntu 24.04 the runtime package is enough, about 300 MB to download. The commands follow [AMD's installation guide](https://rocm.docs.amd.com/en/docs-10.1.0/install/rocm.html), which also covers other distributions and the kernel driver.

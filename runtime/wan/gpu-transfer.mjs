@@ -366,6 +366,19 @@ export async function sendLayerFiles(socket,read,dir,{profile,parts,tail=false,i
   return {parts,transferredBytes,reusedBytes};
 }
 
+// Refuse a whole transfer at the start, not after many gigabytes.
+export async function requireSpace(root,files,free=async()=>{const s=await statfs(root);return s.bsize*s.bavail;}) {
+  let missing=0;
+  for(const {file,bytes} of files) {
+    const [done,part]=await Promise.all(['','.partial'].map(end=>lstat(join(root,file+end)).then(s=>s.size,()=>0)));
+    missing+=done?0:Math.max(0,bytes-part);
+  }
+  if(!missing) return;
+  const available=await free(),gb=n=>(n/1e9).toFixed(1)+' GB',need=missing+2**30;
+  if(available<need) throw Error('Insufficient disk space. The assigned files need '+gb(missing)+' and 1.1 GB must stay free, but only '+
+    gb(available)+' are free. Free some space, or take fewer layers with --layers or --vram-limit');
+}
+
 export async function receiveLayerFiles(socket,read,dir,{profile,index,assigned,held=[],tail,licenseSha=licenseHash},onProgress) {
   const io=channel(socket,read),header=await io.read(12);
   const n=header.readUInt32LE(4),k=header.readUInt32LE(8);
@@ -386,6 +399,7 @@ export async function receiveLayerFiles(socket,read,dir,{profile,index,assigned,
   const notice=await small(join(root,licenseName));
   if(notice&&!notice.equals(license)) throw Error('Existing Mistral license differs from coordinator');
   if(!notice) await publishSmall(join(root,licenseName),license);
+  await requireSpace(root,files);
   const {transferredBytes,reusedBytes}=await transfer(io,root,null,files,receiveBank,onProgress);
   if(!existingIndex) await publishSmall(join(root,indexName),indexText(profile));
   await io.write(ack);

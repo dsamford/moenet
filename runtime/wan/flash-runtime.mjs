@@ -2,13 +2,12 @@
 // binary paths, inventory and a pinned model digest. Never accept a command,
 // model path or TLS policy from another site.
 import {createHash,randomBytes,timingSafeEqual} from 'node:crypto';
-import {spawn,execFile} from 'node:child_process';
+import {spawn} from 'node:child_process';
 import {readFile} from 'node:fs/promises';
 import {createServer} from 'node:net';
 import {once} from 'node:events';
 import {createInterface} from 'node:readline';
 import {join} from 'node:path';
-import {promisify} from 'node:util';
 import {flashId,flashRouted,flashMaxRemote} from './flash-model.mjs';
 import {checkFlashManifest,flashMoveEnv} from './flash-experts.mjs';
 import {flashCodec} from './flash-codec.mjs';
@@ -19,9 +18,10 @@ import {planFlashDistributed} from './flash-placement.mjs';
 import {checkFiles,hashThreads} from './flash-hash.mjs';
 import {reader,validateReply} from './transport.mjs';
 import {nativeEnvironment} from './gpu-env.mjs';
-import {deviceMemory,parseVramLimit,pciAddress} from './gpu-memory.mjs';
+import {gpuMemory,listGpus} from './gpu-list.mjs';
+import {parseVramLimit,pciAddress} from './gpu-memory.mjs';
 import {knownCard} from './gpu-cards.mjs';
-import {nativeInventory,nativeVariables,nativeWorker,matchNative,confirmNative} from './gpu-native.mjs';
+import {backends,nativeInventory,nativeVariables,nativeWorker,matchNative,confirmNative} from './gpu-native.mjs';
 import {openDecoder,validatePrefixes} from './decoder.mjs';
 import {coordinatorFor} from './cuda-coordinator.mjs';
 import {gpuWarmReserve} from './context.mjs';
@@ -87,7 +87,7 @@ export function checkFlashBudget(cards,workers,gpus,inventory,caps={}) {
     const gpu=gpus.find(g=>g.id===d.deviceId);
     const bus=pciAddress(d.pci);
     if(!bus||!gpu||!w||bus!==pciAddress(gpu.deviceId)||w.pci!==bus||seen.has(bus)||
-       d.worker?.arch!==w.arch||d.worker.backend!==w.backend||!['hip','cuda','sycl'].includes(w.backend))
+       d.worker?.arch!==w.arch||d.worker.backend!==w.backend||!backends.includes(w.backend))
       throw Error('Missing or changed Flash GPU binding for '+d.id);
     seen.add(bus);
     const native=inventory.backends.filter(b=>b.backend===w.backend&&!b.error)
@@ -106,11 +106,10 @@ export function checkFlashBudget(cards,workers,gpus,inventory,caps={}) {
 
 // Bind local physical PCI addresses a second time after model hashing.
 export async function flashProbe({bin,site,vramLimit,devices},coordinator,signal) {
-  const info=join(bin,'moenet-vulkan-info'+(process.platform==='win32'?'.exe':''));
-  const {stdout}=await promisify(execFile)(info,[],{windowsHide:true,timeout:60000,env:nativeEnvironment(),signal});
-  const table=JSON.parse(stdout);
+  if(coordinator&&process.platform==='darwin') throw Error('A Mac can only be a Flash worker, not the coordinator');
+  const table=await listGpus({bin,signal});
   if(table?.kind!=='moenet-vulkan-info-v1') throw Error('Bad Flash Vulkan probe');
-  return flashInventory({site,vramLimit,devices},coordinator,(await deviceMemory(table)).devices,await nativeInventory(bin,signal));
+  return flashInventory({site,vramLimit,devices},coordinator,(await gpuMemory(table)).devices,await nativeInventory(bin,signal));
 }
 
 // Keep the Flash roster restricted to its supported shapes. The general
@@ -120,6 +119,7 @@ function flashCard(g,role,platform) {
   if(g?.type!=='GPU'||/Laptop/.test(g.name)) return;
   if(role==='linux'&&platform==='linux'&&g.pciId==='8086:e211')
     return {backend:'sycl',arch:'intel_gpu_bmg_g21'};
+  if(platform==='darwin') return role==='linux'?{backend:'metal'}:undefined;
   const known=knownCard(g);
   if(!known||(role==='windows')!==(known.card==='RTX 5090')) return;
   if(role==='linux'&&platform!=='linux'&&!(platform==='win32'&&known.card==='RTX 5080')) return;

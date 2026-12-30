@@ -12,7 +12,7 @@ import {linkFormat} from '../runtime/wan/link-format.mjs';
 import {flashPins} from '../runtime/wan/flash-expert-pins.mjs';
 
 const usage='node tools/flash-trial.mjs probe LOCAL.json --out SNAPSHOT.json [--state DIR] | layout SPLIT_DIRECTORY | audit SPLIT_DIRECTORY [--hash-threads N] | assemble SETTINGS.json COORDINATOR.json WORKER.json ... --out ROUTE.json [--relay] [--with SITE[,SITE...]] [--wan-format int8] [--lan-format float32] | plan ROUTE.json | verify ROUTE.json LOCAL.json | load ROUTE.json LOCAL.json --out NEW_REPORT.json | run ROUTE.json LOCAL.json --out NEW_REPORT.json [--state DIR] [--wait | --once]\n'+
-  'node tools/flash-trial.mjs qualify LOCAL.json --state DIR --pci PCI_ADDRESS (offline Linux gfx906)\n'+
+  'node tools/flash-trial.mjs qualify LOCAL.json --state DIR --pci PCI_ADDRESS (offline, Linux gfx906 or a Mac with metal:0)\n'+
   'Assemble in route order. --relay uses outbound worker connections. Sites are chosen automatically. --with requires the named sites to own layers.\n'+
   'The coordinator matches ready workers by site. To disambiguate, set "workers": {"p620":"ENROLLMENT_ID","lab":"ENROLLMENT_ID"} in its private LOCAL.json.';
 const load=async path=>JSON.parse((await readFile(path,'utf8')).replace(/^\uFEFF/,''));
