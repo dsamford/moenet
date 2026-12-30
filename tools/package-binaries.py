@@ -104,8 +104,8 @@ def snapshot(oid):
         raise SystemExit("Source snapshot does not match the regular file allowlist")
     # The quickstart becomes the package README. Keep the native guides next
     # to each other and adjust their links back to the relocated quickstart.
-    files["README.md"] = files.pop("docs/gpu-quickstart.md").replace(b"](native-", b"](docs/native-").replace(b"](layer-files.md", b"](docs/layer-files.md").replace(b"](mi50", b"](docs/mi50")
-    for guide in ("docs/native-windows.md", "docs/native-backends.md", "docs/native-sycl.md", "docs/linux-vulkan.md", "docs/mi50.md", "docs/wan-cost.md"):
+    files["README.md"] = files.pop("docs/gpu-quickstart.md").replace(b"](native-", b"](docs/native-").replace(b"](layer-files.md", b"](docs/layer-files.md").replace(b"](mi50", b"](docs/mi50").replace(b"](more-machines", b"](docs/more-machines")
+    for guide in ("docs/native-windows.md", "docs/native-backends.md", "docs/native-sycl.md", "docs/linux-vulkan.md", "docs/mi50.md", "docs/wan-cost.md", "docs/more-machines.md"):
         files[guide] = files[guide].replace(b"](gpu-quickstart.md", b"](../README.md")
     files["notices/LICENSE-llama.cpp"] = (LLAMA / "LICENSE").read_bytes()
     for name in ("jsonhpp", "shaderc"):
