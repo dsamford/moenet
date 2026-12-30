@@ -27,6 +27,7 @@ extern "C" __declspec(dllimport) size_t moenet_cache_bytes(const llama_context *
 #include <condition_variable>
 #include <mutex>
 #include <thread>
+#include "best-score.hpp"
 
 extern "C" __declspec(dllimport) void moenet_segments(int);
 extern "C" __declspec(dllimport) bool moenet_returns_head();
@@ -200,11 +201,8 @@ struct Engine {
     llama_token best(int i,std::ostringstream *prefix=nullptr) {
         const float *scores=llama_get_logits_ith(ctx,i);
         require(scores!=nullptr,"target logits unavailable");
-        int pick=0;
-        for(int i=0;i<n_vocab;i++){
-            require(std::isfinite(scores[i]),"non-finite target logit");
-            if(scores[i]>scores[pick]) pick=i;
-        }
+        const int pick=best_score(scores,n_vocab);
+        require(pick>=0,"non-finite target logit");
         // One full FP32 digest per committed output, including the correction
         // and the next pass after a rollback. Never hash the untrusted tail.
         if(audit) {
