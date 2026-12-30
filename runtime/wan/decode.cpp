@@ -753,8 +753,15 @@ int main(int argc,char **argv) {
         require(return_head==bool(std::getenv("MOENET_RETURN_HEAD")) && (!return_head || (strict && depth>1)),
                 "head return requires a pipelined strict GPU decoder");
         if(depth>1) moenet_phase(2);
-        std::unique_ptr<llama_context,decltype(&llama_free)> ctx(llama_init_from_model(model.get(),cp),llama_free);
+        auto target_cp=cp;
+#ifdef MOENET_FLASH
+        target_cp.n_batch=target_cp.n_ubatch=moenet_native::flash_target_capacity(cp.n_batch,cp.n_rs_seq);
+#endif
+        std::unique_ptr<llama_context,decltype(&llama_free)> ctx(llama_init_from_model(model.get(),target_cp),llama_free);
         require(ctx!=nullptr,"cannot initialize context");
+#ifdef MOENET_FLASH
+        require(llama_n_ubatch(ctx.get())>=target_cp.n_ubatch,"insufficient Flash target rollback capacity");
+#endif
         require(llama_n_ctx(ctx.get())==cp.n_ctx,"unexpected decoder context capacity");
         auto vocab=llama_model_get_vocab(model.get());
         std::unique_ptr<Mtp> head;
@@ -762,14 +769,14 @@ int main(int argc,char **argv) {
         const bool cuda=strict && std::strncmp(strict,"CUDA",4)==0;
         if(head) head->overlap=cuda && depth>1 && std::getenv("MOENET_CUDA_OVERLAP");
         std::unique_ptr<Split> split;
-        if(depth>1) split=std::make_unique<Split>(model.get(),cp,depth);
+        if(depth>1) split=std::make_unique<Split>(model.get(),target_cp,depth);
         Engine engine{ctx.get(),vocab,llama_vocab_n_tokens(vocab),head.get()};
         engine.split=split.get();
         const bool warmup=std::getenv("MOENET_WARMUP")!=nullptr;
         const int warm_prefix=warmup && strict?moenet_native::warm_prefix(context):0;
         const int warm_batches=warmup?1+int(warm_prefix!=0)+drafts+2:0;
         const auto warm_start=Clock::now();
-        if(warmup) engine.warm(int(llama_n_batch(ctx.get())),warm_prefix,drafts);
+        if(warmup) engine.warm(int(cp.n_batch),warm_prefix,drafts);
         const auto warm_ms=warmup?ms(warm_start):0.0;
         // Both coordinator contexts own target state. The MTP sidecar is separate.
         const auto target_cache=moenet_cache_bytes(ctx.get())+(split?moenet_cache_bytes(split->ctx.get()):0);
@@ -800,7 +807,7 @@ int main(int argc,char **argv) {
                  <<",\"returnHead\":"<<(return_head?"true":"false")
                  <<",\"gpuGuard\":"<<(strict?1:0)
                  <<",\"pipeline\":"<<depth
-                 <<",\"batchRows\":"<<llama_n_batch(ctx.get())
+                 <<",\"batchRows\":"<<cp.n_batch
                  <<",\"warmup\":"<<(warmup?"true":"false")
                  <<",\"warmupMs\":"<<warm_ms
                  <<",\"warmupPrefix\":"<<warm_prefix

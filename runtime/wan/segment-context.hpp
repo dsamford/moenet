@@ -10,6 +10,14 @@ namespace moenet_native {
 // A different DLL and executable pair is built for each geometry.
 #ifdef MOENET_FLASH
 constexpr int hidden_width=5632, trunk_blocks=52;
+// b13735 split_equal keeps rollback + 1 tokens together and requires
+// n_ubatch > that tail. n_ubatch is clamped to n_batch. This is internal
+// target capacity only, independent of the wire tile and the MTP graph.
+constexpr uint32_t flash_target_capacity(uint32_t rows,uint32_t rollback) {
+    return rollback && rows<rollback+2 ? rollback+2 : rows;
+}
+static_assert(flash_target_capacity(8,7)==9 && flash_target_capacity(8,3)==8 &&
+              flash_target_capacity(16,7)==16 && flash_target_capacity(8,0)==8);
 // The separate MTP graph materializes FP32 scores for 32 heads. Bound
 // that one tensor at 256 MiB without changing target or transport tiles.
 constexpr uint32_t flash_mtp_rows(uint32_t context,uint32_t rows) {

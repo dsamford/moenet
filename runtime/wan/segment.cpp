@@ -86,6 +86,9 @@ struct Span {
                 "expected Nano segment");
         ctx.reset(llama_init_from_model(model.get(),cp));
         require(ctx!=nullptr,"cannot initialize segment context");
+#ifdef MOENET_FLASH
+        require(llama_n_ubatch(ctx.get())>=cp.n_ubatch,"insufficient Flash worker rollback capacity");
+#endif
         require(llama_n_ctx(ctx.get())==cp.n_ctx,"unexpected worker context capacity");
         require(llama_get_memory(ctx.get()) && llama_n_rs_seq(ctx.get())==cp.n_rs_seq,
                 "missing segment memory or rollback support");
@@ -284,6 +287,11 @@ int main(int argc,char **argv) {
         cp.n_batch=cp.n_ubatch=strict?moenet_native::gpu_rows():batch_limit;
         cp.n_threads=cp.n_threads_batch=threads;
         cp.n_rs_seq=strict?moenet_native::gpu_drafts():3;
+#ifdef MOENET_FLASH
+        // Keep the negotiated tile in serve(), even when llama.cpp needs
+        // one more row of scratch space to retain the rollback tail.
+        cp.n_batch=cp.n_ubatch=moenet_native::flash_target_capacity(cp.n_batch,cp.n_rs_seq);
+#endif
         require(cp.n_rs_seq<cp.n_ubatch,"rollback window exceeds worker tile");
         cp.offload_kqv=cp.op_offload=!cpu;
         cp.flash_attn_type=LLAMA_FLASH_ATTN_TYPE_DISABLED;
