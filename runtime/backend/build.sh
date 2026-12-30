@@ -8,10 +8,12 @@ mkdir -p "$out"
 if [ "$(uname -s)" = Darwin ]; then
     # Apple Silicon with the Command Line Tools. Their compiler has no OpenMP, so the reference
     # starts its own threads. The linker signs each file for this machine.
+    # Found by its full path, the compiler doesn't look for the SDK itself.
+    export SDKROOT=${SDKROOT:-$(xcrun --show-sdk-path)}
     cxx="${CXX:-$(xcrun -f clang++)} -std=c++17 -arch arm64 -mmacosx-version-min=${MACOSX_DEPLOYMENT_TARGET:-14.0} -Wall -Wextra"
     # Some installations keep outdated C++ headers next to the compiler. The SDK has the right ones.
     if ! echo '#include <vector>' | $cxx -x c++ -fsyntax-only - 2>/dev/null; then
-        cxx="$cxx -nostdinc++ -isystem $(xcrun --show-sdk-path)/usr/include/c++/v1"
+        cxx="$cxx -nostdinc++ -isystem $SDKROOT/usr/include/c++/v1"
     fi
     $cxx -O3 -ffp-contract=off -dynamiclib -fvisibility=hidden -install_name @rpath/libmoenet_cpu.dylib \
         -o "$out/libmoenet_cpu.dylib" "$src/cpu/moenet_cpu.cpp" & cpu=$!

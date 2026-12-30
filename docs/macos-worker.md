@@ -32,13 +32,13 @@ node tools/gpu-cli.mjs inventory
 * The programs go to `.cache/macos-native`. Metal compiles the kernels when a program opens the GPU, which can take a moment the first time.
 * The script ends with a small self-test against the CPU reference. It must print `PASSED: 0 of ... checks failed`.
 
-Then run the test at full size. It needs no model files and can take several minutes:
+Then test all three kernel paths, small and at full size. This needs no model files and can take several minutes:
 
 ~~~sh
-.cache/macos-native/moenet-native-check --backend metal
+sh runtime/backend/metal/check-mac.sh "$PWD/.cache/macos-check"
 ~~~
 
-Please report the commit, the macOS version, the output of `inventory` and the whole output of both tests. Neither contains a serial number or an address.
+It builds the programs again in that other folder and packs its output. Please send us the archive that it names and the output of `inventory`. Neither contains a serial number or an address.
 
 ## 2. Join with a few layers
 
