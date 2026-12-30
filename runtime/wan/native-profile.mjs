@@ -15,7 +15,7 @@ export function segmentReady(frame,owner) {
   const history=maxDraft===3?0:maxDraft;
   if((history&&owner.strictGpu!==true)||frame[14]!==history)
     throw Error('Wrong rollback window. Rebuild the native worker.');
-  const flags=Number(owner.device==='CPU')|(owner.returnHead?2:0)|(rows===defaultRows?0:rows<<8)|(history<<16);
+  const flags=Number(owner.device==='CPU')|(owner.returnHead?2:0)|(owner.sendAhead?4:0)|(rows===defaultRows?0:rows<<8)|(history<<16);
   if(profile!==flags||!Number.isSafeInteger(cacheBytes)||cacheBytes<=0)
     throw Error('Invalid worker arithmetic, row limit or cache metadata. Rebuild the native worker.');
   return {cacheBytes,cpuProfile:owner.strictGpu?owner.native?'native-'+owner.native.backend+'-v1':'vulkan-strict-v1':profile?cpuProfile:'automatic'};

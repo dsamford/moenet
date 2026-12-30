@@ -108,7 +108,7 @@ export function describeSite(config,tokens,outputCap=stageCap,limits={}) {
   return {site:config.site,profile:plan.profile,promptTokens:tokens,context,
     prefillRows:plan.prefillRows,prefillBatches:plan.prefillBatches,pipeline:gpuPipeline(limits.depth),
     draftMode:plan.draftPolicy?.startsWith('fixed-')?'fixed':plan.draftMode,maxDraft:plan.proposalLimit,
-    draftPolicy:plan.draftPolicy??(plan.draftMode==='adaptive'?'wan-v1':'fixed'),rollbackWindow:plan.maxDraft,roles,network:config.network};
+    draftPolicy:plan.draftPolicy??(plan.draftMode==='adaptive'?'wan-v1':plan.draftMode),rollbackWindow:plan.maxDraft,roles,network:config.network};
 }
 
 async function checkFile(path,bytes,hash) {
@@ -205,12 +205,12 @@ export function evidence(row,fixture,plan,owners,reference,policy=plan.draftPoli
     assert.equal(tokens.length,plan.outputCap);
     assert.equal(stop,'cap');
   }
-  const adaptive=plan.draftMode==='adaptive';
+  const adaptive=plan.draftMode!=='fixed',ahead=steps[0]?.batch!==undefined;
   assert.equal(k,decoderChoice(plan.draftMode,policy));
   assert.equal(owners[0].maxDraft??mtp.width,plan.maxDraft,'GPU owners and plan disagree on rollback');
   assert.equal(logitHashes.length,tokens.length);
   const {groupPositions,groupRows,workers}=network;
-  assert.equal(groupPositions.length,plan.prefillBatches+steps.length);
+  assert.equal(groupPositions.length,plan.prefillBatches+steps.length+(ahead?row.sendAhead.discarded:0));
   assert.equal(groupRows.length,groupPositions.length);
   let i=0;
   for(let p=0;p<promptTokens;p+=plan.prefillRows,i++) {
@@ -219,8 +219,9 @@ export function evidence(row,fixture,plan,owners,reference,policy=plan.draftPoli
   }
   let p=promptTokens;
   for(const step of steps) {
+    if(ahead) i=step.batch-1; // the ledger has checked the batches in between
     assert.equal(groupPositions[i],p);
-    assert.equal(groupRows[i++],step.draft+1);
+    assert.equal(groupRows[i++],ahead?step.rows:step.draft+1);
     assert.equal(step.replay,0);
     p+=step.committed;
   }
@@ -264,14 +265,15 @@ export function evidence(row,fixture,plan,owners,reference,policy=plan.draftPoli
     ...(fixture.extended&&{workload:'extended-handover'}),prefillRows:plan.prefillRows,coverage,prefixes,tokens,logitHashes,text,stop,
     outputTokens:plan.outputCap,generatedTokens:tokens.length,draftMode:typeof k==='number'?'fixed':plan.draftMode,maxDraft:typeof k==='number'?k:plan.maxDraft,
     ...(policy&&{rollbackWindow:plan.maxDraft}),
-    ...(adaptive&&{draftPolicy:policy??'wan-v1'}),
+    ...(adaptive&&{draftPolicy:policy??(ahead?k:'wan-v1')}),
     returnMode:owners[0].returnHead?'head':'full',linkFormat,
-    ...(policy&&{costByDepth:summarizeWanCosts(steps,[],owners[0].returnHead,linkFormat)}),
+    ...(ahead&&{sendAhead:{...row.sendAhead,discardedRows:network.discardedRows}}),
+    ...(policy&&!ahead&&{costByDepth:summarizeWanCosts(steps,[],owners[0].returnHead,linkFormat)}),
     decodeSweeps:steps.length,
     draftHistogram:Array.from({length:(typeof k==='number'?k:plan.maxDraft)+1},(_,d)=>steps.filter(s=>s.draft===d).length),
-    steps:steps.map(({proposals,accepted,committed,trimmed,ms,targetMs,draftMs,commitMs,gaps,elapsedUs,draftUs,source,lookupUs},i)=>({
-      position:groupPositions[i+plan.prefillBatches],proposals,accepted,committed,trimmed,
-      ...(adaptive&&{gaps,elapsedUs,draftUs}),...(policy==='history'&&{source,lookupUs}),
+    steps:steps.map(({proposals,accepted,committed,trimmed,ms,targetMs,draftMs,commitMs,gaps,elapsedUs,draftUs,source,lookupUs,batch,ahead:sent,discarded,rows},i)=>({
+      position:groupPositions[ahead?batch-1:i+plan.prefillBatches],...(ahead&&{batch,ahead:sent,discarded,rows}),proposals,accepted,committed,trimmed,
+      ...(adaptive&&!ahead&&{gaps,elapsedUs,draftUs}),...(policy==='history'&&{source,lookupUs}),
       ms,targetMs,draftMs,commitMs})),
     localParity:comparison&&comparable?comparison.equal&&comparison.firstPrefixDifference===null:null,comparison};
 }
@@ -421,7 +423,7 @@ async function siteRun(values,channel,recorder,use) {
     const connected=performance.now();
     const inputs={check:fixture.inputs.check};
     decoder=await use.decoder(join(config.dir,manifest.spine),2,hub,config.head,inputs,site.context,
-      {demand:true,longCheck:true,prefixCheck:tokens,strictDevice:config.windowsDevice,pipeline,returnHead,warmup,warmPrefix,rows,maxDraft:plan.maxDraft,headLimit:gpuModel(plan.profile).head.bytes,
+      {demand:true,longCheck:true,prefixCheck:tokens,strictDevice:config.windowsDevice,pipeline,returnHead,warmup,warmPrefix,rows,maxDraft:plan.maxDraft,sendAhead:draftMode==='ahead',headLimit:gpuModel(plan.profile).head.bytes,
         ...(recorder&&{observe:line=>{if(/^MOENET_GPU_(SHADERS|GRAPH) /.test(line)) recorder.line(0,line);}})});
     recorder?.process(decoder.pid);
     const ready=performance.now();
@@ -459,7 +461,8 @@ async function siteRun(values,channel,recorder,use) {
         stop:row.stop,checkpoints:report.prefixes.length,localParity:report.localParity,
         comparison:report.comparison,recovery:report.quality?.recovery,coverage:report.quality?.coverage?.mentioned});
       if(!channel&&(report.localParity===false||report.comparison?.tokensMatch===false)) process.exitCode=2;
-      if(recorder) await share('ok',{rounds:reportRounds(row.steps),result:{promptTokens:row.promptTokens,outputTokens:row.tokens.length,stop:row.stop,
+      if(recorder) await share('ok',{rounds:reportRounds(row.steps),result:{...(report.sendAhead&&{ahead:{pattern:report.sendAhead.pattern.join('-'),batches:row.network.targetPasses,rows:row.network.decodeRows,
+        discardedBatches:report.sendAhead.discarded,discardedRows:report.sendAhead.discardedRows}}),promptTokens:row.promptTokens,outputTokens:row.tokens.length,stop:row.stop,
         firstTokenMs:row.firstTokenMs,wallMs:row.wallMs,hashMs:row.hashMs,requestMs:timings.requestMs,preflightMs:timings.preflightMs,routeStartupMs:timings.routeStartupMs,
         decoderReadyMs:timings.decoderReadyMs,warmupMs:timings.warmupMs,checkpoints:report.prefixes.length,
         localParity:report.localParity,tokensMatch:report.comparison?.tokensMatch??report.comparison?.equal,upBytes:row.network?.upBytes,downBytes:row.network?.downBytes}});

@@ -119,13 +119,17 @@ export function summarize(parts) {
     outputTokensPerSecond:rate(r.outputTokens-1,r.wallMs-r.firstTokenMs)}:null;
   const steps=records(main.rounds);
   let rounds=null;
-  const thrown=sum(steps.map(s=>s.discarded??0));
+  // The final abandoned tail has no following round to charge it to.
+  const thrown=r?.ahead?.discardedBatches??sum(steps.map(s=>s.discarded??0));
   if(steps.length) {
     const omitted=main.batches?.omitted??0,skipped=main.rounds.omitted,prefill=Math.ceil(promptTokens/tile);
     const joined=steps.map((s,i)=>{
       const batch=batches[(s.batch??prefill+skipped+i+1)-1-omitted];
-      const same=batch?.output&&batch.rows===s.draft+1?batch:undefined;
-      return {...s,width:s.draft+1,changed:same?same.changed:null,at:same,overlap:(s.ahead??0)>0||(s.discarded??0)>0};
+      // A chained verification can use the next batch's first proposal.
+      // Its actual width then equals draft, not draft+1.
+      const sent=s.ahead!=null&&s.batch!=null;
+      const same=batch?.output&&(batch.rows===s.draft+1||sent&&batch.rows===s.draft)?batch:undefined;
+      return {...s,width:same?.rows??(sent?null:s.draft+1),changed:same?same.changed:null,at:same,overlap:(s.ahead??0)>0||(s.discarded??0)>0};
     });
     // Rounds sent ahead overlap. Their parts have no sum, so leave them out.
     const split=joined.filter(s=>!s.overlap).map(s=>({s,parts:roundParts(s,s.at,s.at?heldFor(s.at.seq):[])})).filter(x=>x.parts);
@@ -140,7 +144,7 @@ export function summarize(parts) {
         return {position:p+1,offered,accepted,rate:round(accepted/offered)};
       }),
       partsMs:split.length?meanParts(split.map(x=>x.parts)):null,partsRounds:split.length,partsMeanMs:mean(split.map(x=>x.s.ms)),
-      byRows:[...group(joined,s=>s.width)].sort(([x],[y])=>x-y).map(([rows,list])=>({rows,...describe(list),
+      byRows:[...group(joined.filter(s=>s.width!=null),s=>s.width)].sort(([x],[y])=>x-y).map(([rows,list])=>({rows,...describe(list),
         unchangedMs:spread(list.filter(s=>s.changed===false).map(s=>s.ms)),changedMs:spread(list.filter(s=>s.changed).map(s=>s.ms))})),
       ahead:steps.some(s=>s.ahead!==undefined&&s.ahead!==null)?
         {...Object.fromEntries(aheadStates.map((name,i)=>[name,steps.filter(s=>s.ahead===i).length])),batchesDiscarded:thrown}:null};

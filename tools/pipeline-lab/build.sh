@@ -18,6 +18,9 @@ cp $tree/src/CMakeLists.txt targets.orig
 trap 'cp "$root/targets.orig" "$root/$tree/src/CMakeLists.txt"' EXIT
 # Match the default 8-row GPU tile in the CPU decoder.
 sed -i 's/gpu_rows():64;/gpu_rows():8;/' runtime/wan/decode.cpp
+# Let the CPU build use the deep rollback window and send ahead, as GPU workers do.
+sed -i 's/strict?moenet_native::gpu_drafts():3;/moenet_native::gpu_drafts();/' runtime/wan/decode.cpp runtime/wan/segment.cpp
+sed -i 's/ahead=strict \&\& moenet_native::send_ahead()/ahead=moenet_native::send_ahead()/' runtime/wan/segment.cpp
 # With LAB_TOP set, print the two best candidates of every scored row in order.
 sed -i 's/^        return pick;$/        if(std::getenv("LAB_TOP")) {\
             int second=pick?0:1;\
