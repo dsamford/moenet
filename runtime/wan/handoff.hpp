@@ -55,7 +55,7 @@ public:
     bool echoes() const {return echoing;}
 
 #ifdef __linux__
-    // Waits for the next batch. False at the end of the session.
+    // Waits for the next batch or note. False at the end of the session.
     bool header(uint32_t *h) {
         for(bool gone=false;;) {
             pollfd wait[2]={{in.bell,POLLIN,0},{0,POLLIN,0}};
@@ -113,14 +113,11 @@ public:
         if(!copy.finite) fail("invalid segment output");
         next.sum=copy.sum;
         slot.written.store(ticket,std::memory_order_release);
-        for(size_t sent=0;sent<sizeof(next);) {
-            const ssize_t n=::send(out.bell,reinterpret_cast<const char *>(&next)+sent,sizeof(next)-sent,MSG_NOSIGNAL);
-            if(n>0) {sent+=size_t(n); continue;}
-            if(n<0 && errno==EINTR) continue;
-            if(n<0 && (errno==EAGAIN || errno==EWOULDBLOCK)) {pollfd bell{out.bell,POLLOUT,0}; poll(&bell,1,-1); continue;}
-            fail("the next worker ended");
-        }
+        notify(next);
     }
+    // Sends 16 bytes that belong between two batches, such as the mark of a stream. The
+    // next worker gets them from header() at the same place in the order, without a slot.
+    void note(const uint32_t *h) {notify({{h[0],h[1],h[2],h[3]},0,0});}
 
 private:
     struct alignas(64) Slot {std::atomic<uint32_t> written,taken; uint32_t header[4];};
@@ -157,6 +154,15 @@ private:
     } in,out;
     Ring ring{};
 
+    void notify(const Ring &next) {
+        for(size_t sent=0;sent<sizeof(next);) {
+            const ssize_t n=::send(out.bell,reinterpret_cast<const char *>(&next)+sent,sizeof(next)-sent,MSG_NOSIGNAL);
+            if(n>0) {sent+=size_t(n); continue;}
+            if(n<0 && errno==EINTR) continue;
+            if(n<0 && (errno==EAGAIN || errno==EWOULDBLOCK)) {pollfd bell{out.bell,POLLOUT,0}; poll(&bell,1,-1); continue;}
+            fail("the next worker ended");
+        }
+    }
     // One pass copies, looks for a value that is not finite and adds up every
     // word, mixed with its position. Rows are multiples of 16 values.
     static Copy transfer(float *to,const float *from,size_t count) {
@@ -204,6 +210,7 @@ private:
     bool header(uint32_t *) {return false;}
     void take(float *,size_t) {}
     void give(const uint32_t *,const float *,size_t) {}
+    void note(const uint32_t *) {}
 
 private:
 #endif

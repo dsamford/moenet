@@ -167,7 +167,7 @@ void serve(const mnb::Session &s,const mnb_segment_desc &d,int first,int next,in
     Handoff handoff;
     const bool ahead=send_ahead(); // the backend's rollback window spans batches by itself
     const uint32_t flags=uint32_t(cpu)|(ahead?cross_batch:0)|(tail?normalized_reply:0)|(rows_limit!=8?uint32_t(rows_limit)<<8:0)|(drafts!=3?uint32_t(drafts)<<16:0)|
-        (marks?0:handoff.offer(first,next,rows_limit*width*sizeof(float))); // marks arrive on standard input
+        handoff.offer(first,next,rows_limit*width*sizeof(float));
     // Flash uses RDG4 so the supervisor can reject a stale or mismatched worker before the first frame.
     const uint32_t magic=(d.parts & MNB_PART_LOGIT_ROUTER_V1)?0x34474452u:0x33474452u;
     const uint32_t ready[]={magic,uint32_t(layer_count),d.capacity,flags,uint32_t(bytes),uint32_t(bytes>>32)};
@@ -197,9 +197,13 @@ void serve(const mnb::Session &s,const mnb_segment_desc &d,int first,int next,in
             if(stats) stats->flush();
             return;
         }
-        if(marks && n==sizeof(h) && h[0]==mark) {
+        if(n==sizeof(h) && h[0]==mark && (marks || handoff.receives())) {
             // [EXS1, 1 = start, prompt tokens or 0] or [EXS1, 2 = end, final position], then 0. No reply.
             require((h[1]==1 || h[1]==2) && h[2]<=uint32_t(capacity) && !h[3],"invalid expert stream mark");
+            // Only the first worker of a row reads marks from its parent. The others get them
+            // here, between the same two batches. A worker that counts nothing passes them on.
+            if(handoff.sends()) handoff.note(h);
+            if(!marks) continue;
             if(h[1]==1) {prompt_length=int(h[2]); phases.start(prompt_length);}
             else phases.end();
             if(stats) {

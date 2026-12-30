@@ -2,8 +2,9 @@
 // handoff.hpp are the real ones. Only the arithmetic of a worker is a stand-in.
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import {spawnSync} from 'node:child_process';
+import childProcess,{spawnSync} from 'node:child_process';
 import {closeSync,fstatSync,mkdirSync,mkdtempSync,readFileSync,readdirSync,rmSync,writeFileSync} from 'node:fs';
+import {syncBuiltinESMExports} from 'node:module';
 import {tmpdir} from 'node:os';
 import {join} from 'node:path';
 import {duplexPair} from 'node:stream';
@@ -52,6 +53,11 @@ int main(int argc,char **argv) try {
         if(!handoff.receives()) n=std::fread(h,1,sizeof(h),stdin);
         else if(!handoff.header(h)) return 0;
         if(!n) return 0;
+        if(n==sizeof(h) && h[0]==0x31535845u) {
+            std::fprintf(stderr,"MARK %u %u AFTER %u\\n",h[1],h[2],last);
+            if(handoff.sends()) handoff.note(h);
+            continue;
+        }
         if(n==sizeof(h) && !last && handoff.start(h)) continue;
         int pos=0,rows=0;
         need(n==sizeof(h) && h[1]>last && h[2]==uint32_t(first) && decode_window(h[0],h[3],capacity,pos,rows),"invalid segment header");
@@ -181,6 +187,34 @@ test('a lost Flash session leaves nothing behind for the next one',native,async 
   assert.deepEqual(await s.close(),[0,0,0,0]);
 });
 
+test('a mark for the first Flash worker reaches every worker between the same two batches',native,async t=>{
+  const plain=await pipes(t),children=[],spawn=childProcess.spawn;
+  t.mock.method(childProcess,'spawn',(...a)=>{const c=spawn(...a);children.push(c);return c;});
+  syncBuiltinESMExports();
+  t.after(()=>{t.mock.restoreAll();syncBuiltinESMExports();});
+  const mark=(kind,value)=>{const b=Buffer.alloc(16);b.write('EXS1');b.writeUInt32LE(kind,4);b.writeUInt32LE(value,8);children[0].stdin.write(b);};
+  for(const mode of ['shared','check']) {
+    children.length=0;
+    const s=await site(t,{mode,env:{1:{SLOW:'2000'},3:{SLOW:'4000'}}});
+    assert.equal(children.length,blocks.length);
+    for(let i=0;i<3;i++) {
+      mark(1,224+i);
+      const job=session(s);
+      // Also while batches wait in every worker.
+      for(let k=0;k<4;k++) {await delay(6);mark(k%2?1:2,1000*i+k);}
+      same(await job,plain);
+      mark(2,243+i);
+    }
+    assert.deepEqual(await s.close(),[0,0,0,0]);
+    const seen=s.stages.map(x=>x.diagnostics().split('\n').filter(l=>l.startsWith('MARK ')));
+    assert.equal(seen[0].length,18);
+    for(const other of seen.slice(1)) assert.deepEqual(other,seen[0]);
+    assert.equal(seen[0][0],'MARK 1 224 AFTER 0');
+    assert.equal(seen[0].at(-1),'MARK 2 245 AFTER '+3*batches.length);
+    assert.ok(new Set(seen[0].map(l=>l.split(' ').at(-1))).size>4,'No mark came between two batches');
+  }
+});
+
 test('the check mode compares both ends of every hand-off',native,async t=>{
   const plain=await pipes(t),s=await site(t,{mode:'check'});
   same(await session(s),plain);
@@ -250,7 +284,7 @@ const faults=[
   ['a value that is not finite',[['const Copy copy=transfer(out.data(ticket),data,count);','std::vector<float> bad(data,data+count); if(ticket==4) bad[77]=INFINITY; const Copy copy=transfer(out.data(ticket),bad.data(),count);']],/invalid segment output/],
   ['a header for another worker',[['Ring next{{h[0],h[1],out.to,h[3]}','Ring next{{h[0],h[1],out.to+1,h[3]}']],/invalid segment header/],
   ['a crash after writing and before ringing',[[publish,publish+' if(ticket==4) _exit(9);']],/./],
-  ['a crash in the middle of a ring',[[ring,'if(ticket==4) {if(::send(out.bell,&next,10,0)) _exit(9);} '+ring]],/./],
+  ['a crash in the middle of a ring',[[ring,'if(next.ticket==4) {if(::send(out.bell,&next,10,0)) _exit(9);} '+ring]],/./],
   ['a crash of the reader before it copies',[['const uint32_t ticket=++in.count;','const uint32_t ticket=++in.count; if(ticket==4) _exit(9);']],/./]
 ];
 for(const [what,change,expect] of faults) test('the Flash session ends with an error after '+what,native,async t=>{
