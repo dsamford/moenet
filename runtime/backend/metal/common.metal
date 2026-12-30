@@ -54,12 +54,6 @@ inline int dot_int(uint a, uint b) {
     return signed_byte(a) * signed_byte(b) + signed_byte(a >> 8) * signed_byte(b >> 8) +
            signed_byte(a >> 16) * signed_byte(b >> 16) + signed_byte(a >> 24) * signed_byte(b >> 24);
 }
-// The same in binary32. Exact: a block's sum is an integer of at most 32 * 128 * 128 = 2^19.
-inline float dot_float(uint a, uint b) { return dot(float4(as_type<char4>(a)), float4(as_type<char4>(b))); }
-
-template <bool F> struct sum_of { typedef int type; static int dot4(uint a, uint b) { return dot_int(a, b); } };
-template <> struct sum_of<true> { typedef float type; static float dot4(uint a, uint b) { return dot_float(a, b); } };
-
 inline float act(float x, float limit) {
     if (!(x > 0.0f)) return 0.0f;
     const float v = limit * precise::tanh(x / limit);

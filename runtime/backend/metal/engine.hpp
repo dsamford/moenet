@@ -10,6 +10,18 @@
 
 namespace mmt {
 
+// What matters in a compiler's message: the first error, on one line, without folders. It may end up in public reports.
+inline std::string first_error(const std::string &text) {
+    size_t at = text.find("error:");
+    if (at == std::string::npos) at = 0;
+    const size_t from = at ? text.rfind('\n', at) + 1 : 0;  // 0 if there is no line before
+    std::string line = text.substr(from, text.find('\n', from) - from);
+    at = line.find("error:");
+    const size_t folder = at == std::string::npos ? at : line.rfind('/', at);
+    if (folder != std::string::npos) line.erase(0, folder + 1);
+    return line.size() > 240 ? line.substr(0, 237) + "..." : line;
+}
+
 struct facts {
     std::string name, arch, driver;
     uint64_t memory_total = 0, memory_free = 0, max_allocation = 0;
@@ -26,7 +38,7 @@ struct engine {
     virtual void flush() = 0;  // start what was recorded
     virtual void wait() = 0;   // until everything is done; throws if anything failed. Only then may the host touch buffers in use.
     virtual void keep() = 0;   // ask the system to keep all buffers resident
-    // Compiles the kernels that use tensor operations, for `fewest` (4, 8 or 16) to 16 rows. False, with the reason, if
+    // Compiles the kernels that use tensor operations, for `fewest` (8 or 16) to 16 rows. False, with the reason, if
     // this system cannot.
     virtual bool tensors(uint32_t fewest, std::string &why) = 0;
 };

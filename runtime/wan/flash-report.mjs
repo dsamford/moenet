@@ -2,7 +2,7 @@
 // parts, their checks and the frames are Nano's. This is only the Flash session's
 // side of it: what to record, and how to exchange it after success or failure.
 import {performance} from 'node:perf_hooks';
-import {frames,maxEcho,measureLink,packPart,publicError,readBody,readReportHeader,reportFrame,reportRounds,round} from './run-report.mjs';
+import {askReport,frames,maxEcho,measureLink,packPart,publicError,readBody,readReportHeader,reportFrame,reportRounds,round} from './run-report.mjs';
 import {answerReport,ended,gatherReports,linkFields,reasonFor,reportMs,takePart} from './gpu-site.mjs';
 import {RunSampler,sampledCards,tcpCounters,tcpSince} from './run-sampler.mjs';
 import {farewell,isFarewell} from './flash-enrolled.mjs';
@@ -53,6 +53,36 @@ async function ping(path,up=0,down=0) {
   await limit(readBody(path.raw,length),reportMs);
 }
 
+// Workers are waiting for FLH2 through the heartbeat-aware enrollment reader,
+// which also answers report pings. Keep this one reader until the last pong:
+// a worker whose input is direct will stop reading its control path during decode.
+// Probe in series so the coordinator's uplink is not shared between samples.
+export async function probeFlashPaths(paths,session,hops,formatOf,promptTokens) {
+  for(const [i,path] of paths.entries()) {
+    // Even with two direct neighbours a profiled stage needs the prompt
+    // boundary. Its enrolled reader is still waiting for FLH1/FLH2.
+    if(path.shared&&path.expertPrompt&&Number.isSafeInteger(promptTokens)&&promptTokens>0&&promptTokens<session.context)
+      await limit(send(path.socket,reportFrame(frames.expertPrompt,undefined,promptTokens)),reportMs);
+    if(!path.shared||!path.startupProbe) continue;
+    if(hops?.[i-1]?.mode==='direct'&&hops?.[i]?.mode==='direct') continue;
+    const bytes=Math.min(flashCodec.wireSize(session.rows,false,formatOf(path)),maxEcho);
+    try {
+      path.startup=await limit(measureLink((up,down)=>ping(path,up,down),{small:5,large:2,bytes}),reportMs);
+      if(!(path.startup.upMbps>0&&path.startup.downMbps>0)) throw Error('Invalid Flash startup bandwidth');
+    } catch(error) {
+      // A pending pong cannot be mistaken for a handshake on a reused stream.
+      path.socket.destroy();
+      throw error;
+    }
+  }
+}
+
+function recordStartup(recorder,from,to,sample) {
+  if(!sample) return;
+  const {upMbps,downMbps,batchBytes,rttMs}=sample;
+  recorder.link(from,to,{startup:{upMbps,downMbps,batchBytes},rttMs:{start:rttMs.start??rttMs}});
+}
+
 // Every site calls this when its handshakes are over, before the first frame. The
 // coordinator has one path to each worker, a worker only the one to the coordinator.
 export async function beginReport(paths,recorder,links,{index,sites,rows,formats,sockets=tcpCounters}) {
@@ -75,9 +105,9 @@ export async function beginReport(paths,recorder,links,{index,sites,rows,formats
     recorder.link(index,to,{path:'direct',format:peer.format,
       ...(peer.network&&linkFields(peer.network)),
       ...(Number.isFinite(peer.rttMs)&&{rttMs:{start:peer.start??{n:1,p50:round(peer.rttMs)}}})});
+    recordStartup(recorder,index,to,peer.startup);
     if(peer.measure) {
-      // Only a successfully drained, active hop gets a bandwidth probe.
-      // Defer it until after the final activation, outside the token loop.
+      // A separate closing sample is taken after the last activation.
       finish.push(async()=>{
         const {counts}=links.traffic[direction];
         if(counts.sentBytes||counts.receivedBytes)
@@ -99,11 +129,11 @@ export async function beginReport(paths,recorder,links,{index,sites,rows,formats
     let before=null;
     if(index) before=await sockets(path.socket);
     else if(path.shared) {
-      // Reuse the five classification pings. No extra RTT or throughput
-      // probes between admission and the first token.
+      // Older and control-only paths keep the five classification pings.
       const {setupRtt,rttMs}=path.link;
       if(setupRtt||Number.isFinite(rttMs))
         recorder.link(index,to,{rttMs:{start:setupRtt??{n:1,p50:round(rttMs)}}});
+      recordStartup(recorder,index,to,path.startup);
       path.probeBytes=Math.min(flashCodec.wireSize(rows,false,format),maxEcho);
     }
     path.measured=async()=>{
@@ -125,7 +155,7 @@ function collect(paths,recorder,cut,ms) {
     // A worker that failed has sent its part unasked.
     site:path.site,shared:path.shared,socket:path.socket,part:path.part,
     async collect() {
-      await send(path.socket,reportFrame(frames.ask,undefined,Number(cut)));
+      await send(path.socket,askReport(path.expertFrames&&!cut?recorder.part():null,path.expertFrames,cut));
       return takePart(readReportHeader(await path.control()),path.raw,path.site);
     }
   })),{cut,ms});
@@ -197,13 +227,14 @@ export async function answerFlash(path,recorder,finishEdges) {
   try {
     const raw=await limit(path.read(16,true),closingMs);
     if(!raw) throw Error('The connection ended before the report');
-    if(readReportHeader(raw).kind!==frames.ask) throw Error('Unexpected run report frame');
+    const {kind,finalPosition}=readReportHeader(raw);
+    if(kind!==frames.ask) throw Error('Unexpected run report frame');
     // The coordinator asks all sites concurrently after its last RTT sample.
     // Running peer probes earlier would count that wait as coordinator latency.
     await answerReport(recorder,path.socket,path.raw,0,async()=>{
       await finishEdges?.();
       await measured();
-    });
+    },finalPosition);
   } catch(error) {
     if(error.cut) await answerCut(path,recorder);
     else if(recorder.open) await conclude([path],recorder,error);

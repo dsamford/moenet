@@ -126,7 +126,7 @@ export async function receiveFlashAssignment({config,state,id,socket,read,probe,
   const until=signal?AbortSignal.any([signal,gone.signal]):gone.signal;
   const discover=()=>automaticProbe(config,state,probe,until);
   try {
-    await put(socket,{offer:1,id,inventory,intermediate:config.fetchLayers===true});
+    await put(socket,{offer:1,id,inventory,intermediate:config.fetchLayers===true,startupProbe:1});
     if((await get(read)).offered!==true) throw Error('The coordinator refused Flash discovery');
     log('Connected as '+inventory.id+'. Waiting for automatic placement.');
     for(;;) {

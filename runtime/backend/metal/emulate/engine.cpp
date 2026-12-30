@@ -2,8 +2,17 @@
 // SPDX-License-Identifier: MIT
 #include "shim.hpp"
 
+#include <cstdio>
+#include <cstdlib>
+
 namespace msl {
 thread_local uint tensor_lane = 0;
+// MNB_EMULATE_SLOTS changes how elements are dealt to the threads, for tests.
+uint tensor_slots = std::getenv("MNB_EMULATE_SLOTS") ? std::min(128, std::max(0, std::atoi(std::getenv("MNB_EMULATE_SLOTS")))) : 32;
+void invalid_element() {
+    std::fprintf(stderr, "an invalid element of a cooperative tensor was used\n");
+    std::abort();
+}
 #include "../params.h"
 #include "../common.metal"
 #include "../baseline.metal"
@@ -20,8 +29,6 @@ thread_local uint tensor_lane = 0;
 #include "../engine.hpp"
 
 #include <atomic>
-#include <cstdio>
-#include <cstdlib>
 #include <functional>
 #include <map>
 #include <stdexcept>
@@ -52,7 +59,7 @@ struct group_state {
     void *own = nullptr, *at[MOST];
     bool done[MOST];
     uint32_t threads = 0, now = 0, turn[MOST], barriers[MOST];
-    float slot[2][MOST];
+    float slot[2][MOST], wide[2][MOST][4];
     const std::function<void(uint32_t)> *body = nullptr;
 };
 static thread_local group_state *g = nullptr;
@@ -69,6 +76,14 @@ float simd_reduce(float v, bool largest) {
     float s = g->slot[t][first];
     for (uint32_t i = first + 1; i < last; ++i) s = largest ? std::fmax(s, g->slot[t][i]) : s + g->slot[t][i];
     return s;
+}
+// At most 16 bytes from thread `from` of this simdgroup.
+void simd_share(void *v, size_t bytes, uint32_t from) {
+    const uint32_t me = g->now, t = g->turn[me]++ & 1;
+    std::memcpy(g->wide[t][me], v, bytes);
+    barrier();
+    if (me / 32 * 32 + from >= g->threads) { std::fprintf(stderr, "a broadcast from a thread that does not exist\n"); std::abort(); }
+    std::memcpy(v, g->wide[t][me / 32 * 32 + from], bytes);
 }
 static void enter() {
     const uint32_t me = g->now;
@@ -131,12 +146,12 @@ const std::map<std::string, entry> &kernels() {
 #define K(name) {#name, kernel_of(&name, false)}
 #define G(name) {#name, kernel_of(&name, true)}
     static const std::map<std::string, entry> all = {
-        K(quantize), K(product_int_1), K(product_int_2), K(product_int_4), K(product_int_8), K(product_float_1), K(product_float_2), K(product_float_4),
-        K(product_float_8), K(expert_int), K(expert_float), K(dense_1), K(dense_2), K(dense_8), K(dense_sum), K(copy_act), G(rms), G(norm), K(residual),
+        K(quantize), K(product_int_1), K(product_int_2), K(product_int_4), K(product_int_8), G(product_simd_1), G(product_simd_2), G(product_simd_4),
+        G(product_simd_8), K(expert_int), G(expert_simd), K(dense_1), K(dense_2), K(dense_8), K(dense_sum), K(copy_act), G(rms), G(norm), K(residual),
         K(route_score), K(route_rank), K(route_list), K(mix_experts), K(add), K(store_half), K(scores_1_2), K(scores_4_2), K(scores_1_4), K(scores_4_4),
         K(scores_1_8), K(scores_4_8), G(select_top), K(attend_dot_4), G(attend_softmax_4), K(attend_sum_4), K(attend_dot_16), G(attend_softmax_16),
         K(attend_sum_16), K(attend_dot_32), G(attend_softmax_32), K(attend_sum_32), K(head_norm), K(recur_conv), K(recur_keep), K(recur_length),
-        G(recur_update), G(product_simd_8), G(product_simd_16), G(product_tensor_4), G(product_tensor_8), G(product_tensor_16)};
+        G(recur_update), G(product_tensor_8), G(product_tensor_16)};
     return all;
 }
 
@@ -188,7 +203,14 @@ struct emulated : engine {
     void flush() override {}
     void wait() override {}
     void keep() override {}
-    bool tensors(uint32_t, std::string &) override { return true; }
+    // For tests: MNB_EMULATE_NO_TENSORS=ROWS[:TEXT] refuses to compile tensor operations of fewer than ROWS rows.
+    bool tensors(uint32_t fewest, std::string &why) override {
+        const char *refuse = std::getenv("MNB_EMULATE_NO_TENSORS");
+        if (!refuse || fewest >= (uint32_t) std::atoi(refuse)) return true;
+        const char *text = std::strchr(refuse, ':');
+        why = "Metal could not compile the shaders: " + first_error(text ? text + 1 : "refused by the test");
+        return false;
+    }
 };
 
 int count() { return 1; }

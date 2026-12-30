@@ -343,22 +343,26 @@ export async function joinFlash({state=defaultState,config,snapshot,options,keep
       ownMarks??=await marks({boundCards:site.cards},pin);
       closed++;
       const offer=peerConfig&&!forceRelay;
-      await put(socket,{id,site:config.site,fingerprint:session.fingerprint,version,marks:ownMarks,...(recorder&&{report:1}),...(offer&&{peerLinks:1,mesh:1})});
-      const {accepted,reason,version:agreed,peerLinks,report}=await get(read);
+      await put(socket,{id,site:config.site,fingerprint:session.fingerprint,version,marks:ownMarks,
+        ...(recorder&&{report:1,startupProbe:1,...(process.env.MOENET_EXPERT_PROFILE&&{expertFrames:1,expertPrompt:1})}),...(offer&&{peerLinks:1,mesh:1})});
+      const {accepted,reason,version:agreed,peerLinks,report,startupProbe}=await get(read);
       closed=0;
       if(accepted!==true) throw Error('Refused by the coordinator. '+String(reason??'').slice(0,300));
       if(agreed!==version) throw Error('Incompatible Flash enrollment protocol');
       if(peerLinks!==undefined&&(!offer||peerLinks!==1)) throw Error('Unrequested Flash peer negotiation');
+      const shared=Boolean(recorder)&&report===1;
+      if(startupProbe!==undefined&&(!shared||startupProbe!==1)) throw Error('Unrequested Flash startup probe');
       const link=await classifyLink(socket,read,operator,[pin,pin.slice(0,16)],false);
       until?.throwIfAborted();
       log('Link to the coordinator: '+describeLink(link)+'.'+(idleFrom===undefined?' Loading the cards.':''));
-      path=enrolledLink({socket,read,link,beat,beating,shared:Boolean(recorder)&&report===1,ready:async()=>{
+      path=enrolledLink({socket,read,link,beat,beating,shared,startupProbe:startupProbe===1,ready:async()=>{
         await put(socket,{ready:true});
         idleFrom??=performance.now();
         path.waitMs=Math.max(1,idleFrom+waitMs-performance.now());
         log('Ready. Waiting for the coordinator to start.');
         if(peerLinks===1) await waitFlashPeers(path,session,session.sites.indexOf(site),peerConfig,log);
       }});
+      if(shared&&process.env.MOENET_EXPERT_PROFILE) path.expertContext=session.context;
       path.recorder=recorder;
       return path;
     } catch(e) {socket?.destroy();throw e;}
@@ -751,6 +755,7 @@ export async function startServer(opts,{modelRoot=join(home,'models','phase0'),s
   // so a loaded Nano session has to be released first, and Nano waits for Flash.
   const discovery=flashDiscovery({put,get,beat,beating,log,busy:id=>stopped||live.has(id)||flash.has(id)});
   const flash=flashDesk({put,get,beat,beating,log,offer:discovery.offer,introduce:opts['peer-links']?introduceFlash:undefined,
+    requireStartupProbe:process.env.MOENET_FLASH_REQUIRE_PROBES==='1',
     prime:opts['peer-links']?primeFlash:undefined,
     run:(config,snapshot,options,dependencies)=>runFlash(config,snapshot,options,{...dependencies,pool,owner:config.worker}),
     // Asked once without a peer, for whether this site makes reports at all.
@@ -1024,7 +1029,7 @@ export async function startServer(opts,{modelRoot=join(home,'models','phase0'),s
     if(!peer?.checkHost(clientName,{subject:'never',wildcards:false})) throw Error('Wrong worker role');
     const proof=sha(peer.raw);
     // Older peers omit the profile. That only authorizes the original IQ2 model.
-    const {id,allowInference,syncOnly,profile:requested='iq2',routing,sessionVersion,resident:keep,rebalance:canReview,fullSync=false,tail=false,batch,workers:announced,layerFiles,report:offers,link:linked,formats:offeredFormats,chain:canChain,elastic:poolVersion,peerLinks:canPeer,marks:theirMarks}=await get(read);
+    const {id,allowInference,syncOnly,profile:requested='iq2',routing,sessionVersion,resident:keep,rebalance:canReview,fullSync=false,tail=false,batch,workers:announced,layerFiles,report:offers,expertFrames:expertOffer,link:linked,formats:offeredFormats,chain:canChain,elastic:poolVersion,peerLinks:canPeer,marks:theirMarks}=await get(read);
     const limits=peerLimits(batch),formats=peerFormats(offeredFormats);
     const cacheOnly=socket.alpnProtocol===cachedWork,automatic=routing===1;
     const extended=automatic&&sessionVersion===2,resident=keep===true;
@@ -1089,7 +1094,7 @@ export async function startServer(opts,{modelRoot=join(home,'models','phase0'),s
       return;
     }
     const current={elastic,gone:gone.promise,socket,limits,formats,workers:remoteWorkers,cacheOnly,extended,resident,tail,requests:0,status:cacheOnly?'verifying':'syncing',allowInference:allowInference===true&&!syncOnly,start,...(layers&&{layers}),
-      id,read,enrolled:member.request.linuxDevices,shareReports,syncOnly:syncOnly===true,held:[],...(theirMarks&&allowInference===true&&{marks:theirMarks}),
+      id,read,enrolled:member.request.linuxDevices,shareReports,expertFrames:shareReports&&expertOffer===1,syncOnly:syncOnly===true,held:[],...(theirMarks&&allowInference===true&&{marks:theirMarks}),
       // It understands a session with other machines, probes and late layers.
       ...(canChain===1&&layers&&!elastic&&{chain:true}),...(canPeer===1&&canChain===1&&layers&&!elastic&&opts['peer-links']&&{peerLinks:true})};
     live.set(id,current);
@@ -1185,6 +1190,7 @@ export async function startServer(opts,{modelRoot=join(home,'models','phase0'),s
       const warmReserve=gpuWarmReserve(draftMode==='fixed'?mtp.width:maxGpuDraft);
       const warmPrefix=extended&&warmup&&task.tokens>2048?Math.min(task.tokens,context-warmReserve):0;
       await put(socket,{tokens:task.tokens,...(extended&&{capacity,warmPrefix}),
+        ...(current.expertFrames&&{expertWarmup:!!warmup}),
         ...(draftMode!=='fixed'&&{draftMode}),
         ...((rows!==defaultRows||pipeline>legacyPipeline)&&{rows,pipeline})});
       let placement,activeReturn,pool,learned;
@@ -1259,7 +1265,7 @@ export async function startServer(opts,{modelRoot=join(home,'models','phase0'),s
           ...(elastic&&{linuxDevices:current.activeDevices}),...(layers&&{layerFiles:true,windowsWorkers}),workers,peerWorkers:remoteWorkers,returnMode:activeReturn,layerCounts:placement?.layerCounts,
           transfer:current.requests?null:current.transfer,requestedAt,placementMs:performance.now()-requestedAt,
           capacity,warmPrefix,rows,pipeline,draftMode,resident,completed:current.requests,review:current.review,
-          report:runReports(opts,state,shareReports),link:current.link,linkFormat:task.linkFormat,
+          report:runReports(opts,state,shareReports),expertFrames:current.expertFrames,link:current.link,linkFormat:task.linkFormat,
           nextRequest:resident?nextRequest:undefined};
         if(reviewEnabled) channel.rebalance=async()=>{
           const start=performance.now();
@@ -1581,7 +1587,7 @@ async function joinWorker(opts,{receiveFiles=receiveLayers,receiveLayer=receiveL
   try {
     const allowInference=Boolean(opts['allow-inference']);
     await put(socket,{id,allowInference,syncOnly:Boolean(opts['sync-only']),profile,routing:1,sessionVersion:2,resident,rebalance:resident?1:0,fullSync:fullSync&&linuxCount===2,tail,...(elastic&&{elastic:1}),...(workers&&{workers}),
-      ...(offered&&{layerFiles:1}),...(!opts['no-report']&&{report:1}),...(allowInference&&{link:1,formats:packedFormats}),
+      ...(offered&&{layerFiles:1}),...(!opts['no-report']&&{report:1,...(process.env.MOENET_EXPERT_PROFILE&&{expertFrames:1})}),...(allowInference&&{link:1,formats:packedFormats}),
       // A session of three or more plans with fixed GPUs per machine.
       ...(offered&&!elastic&&{chain:1}),...(peers&&{peerLinks:1}),...(ownMarks&&{marks:ownMarks}),
       batch:{rows:maxRows,depth:maxPipeline,drafts:maxGpuDraft,ahead:1}});
@@ -1757,6 +1763,7 @@ async function joinWorker(opts,{receiveFiles=receiveLayers,receiveLayer=receiveL
       const waiting=chain?heartbeat(socket,beat,{...beating,silentMs:Infinity}):undefined;
       channel={socket,read,cache,verifyLocal,choice:selection?.choice??choice,workers:selection?.workers??workers,
           ...(elastic&&{linuxDevices:active,localPci:selection.pci}),...(layers&&{layerFiles:true,windowsWorkers}),...(chain&&{chain:{boxes:chain.boxes,box:chain.box,...(hops&&{hops})},beat:true,beating,started:waiting.stop,relayed}),...(neighbours&&{neighbours,onward}),layerCounts,returnMode,capacity,warmPrefix,rows,pipeline,draftMode,resident,rebalance:reviewEnabled?rebalance:undefined,
+          ...(typeof task.expertWarmup==='boolean'&&{warmup:task.expertWarmup}),
           report:runReports(opts,state,accepted.report===1,true),link,legacyLinkReport:accepted.report===1&&accepted.link!==1};
       let result;
       try {result=await run({config:file,execute:true,tokens:task.tokens},channel);}

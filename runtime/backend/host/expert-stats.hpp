@@ -52,6 +52,31 @@ public:
     }
 };
 
+// What was loaded, for telling profiles apart. The fingerprint covers a small sample of each
+// tensor. It separates two versions of a model, but proves nothing. That takes model_sha256,
+// which the launcher knows.
+struct ExpertIdentity {
+    struct Layer {
+        int block;
+        uint32_t experts,used;
+        uint64_t fingerprint=14695981039346656037ull; // FNV-1a
+        void add(const void *data,size_t size) {
+            const auto *p=static_cast<const unsigned char *>(data);
+            for(size_t i=0;i<size;i++) fingerprint=(fingerprint^p[i])*1099511628211ull;
+        }
+        void add(const std::string &name,uint32_t type,const void *data,uint64_t size) {
+            const auto sample=size_t(std::min<uint64_t>(size,4096));
+            add(name.c_str(),name.size()+1);
+            add(&type,sizeof(type));
+            add(&size,sizeof(size));
+            add(data,sample);
+            add(static_cast<const unsigned char *>(data)+(size-sample)/2,sample);
+        }
+    };
+    std::string model_sha256; // empty if unknown
+    std::vector<Layer> layers;
+};
+
 class ExpertStats {
     using clock=std::chrono::steady_clock;
     using count=uint64_t;
@@ -121,7 +146,7 @@ class ExpertStats {
         // >= k gives exactly how many rows or batches would use a helper.
         // No row order or per-token routing list leaves the aggregator.
         std::array<count,experts> row_max{},batch_max{},batch_min{},presence{};
-        count slots=0,distinct=0,helper_slots=0,helper_batches=0,helper_rows=0;
+        count batches=0,slots=0,distinct=0,helper_slots=0,helper_batches=0,helper_rows=0;
     };
     struct Pairs {
         // A packed lower triangle per observed block/phase, shared by all row widths.
@@ -288,6 +313,7 @@ class ExpertStats {
     const int moved,first;
     const int window; // the furthest a rollback reaches back
     const bool marked; // the launcher marks where every stream starts and ends
+    const bool pairing;
     void aggregate(const Batch &b) {
         if(auto *s=b.gap?running():nullptr) s->complete=false;
         if(b.kind==Batch::START) return begin(b.value);
@@ -298,8 +324,9 @@ class ExpertStats {
         service.rollback+=count(b.rollback);
         for(const auto &r:b.routes) {
             auto &block=blocks[{r.block,b.phase,b.rows}];
-            auto &co=pairs[{r.block,b.phase}];
-            block.time.add(r.ms);
+            Pairs *co=pairing?&pairs[{r.block,b.phase}]:nullptr;
+            ++block.batches;
+            if(r.ms>=0) block.time.add(r.ms);
             if(r.main_ms>=0) {
                 block.main_time.add(r.main_ms);
                 block.overlap_time.add(r.overlap_ms);
@@ -318,7 +345,7 @@ class ExpertStats {
                     if(!ids.test(e)) ++block.presence[e];
                     ids.set(e);
                     if(r.block==moved && row[i]>=first) ++helper;
-                    for(int j=0;j<i;j++) co.add(row[j],row[i]);
+                    if(co) for(int j=0;j<i;j++) co->add(row[j],row[i]);
                 }
                 ++block.row_max[size_t(row_max)];
                 batch_max=std::max(batch_max,row_max);
@@ -337,7 +364,7 @@ class ExpertStats {
         out.imbue(std::locale::classic());
         out.precision(12);
         out<<"{\"kind\":\"moenet-expert-stats-v1\","<<metadata<<",\"complete\":"<<(complete?"true":"false")
-           <<",\"droppedBatches\":"<<lost<<",\"batches\":[";
+           <<",\"droppedBatches\":"<<lost<<",\"updatedAt\":"<<wall()<<",\"batches\":[";
         bool comma=false;
         for(const auto &[key,b]:batches) {
             out<<(comma?",":"")<<"{\"phase\":"<<quote(key.first)<<",\"rows\":"<<key.second
@@ -351,10 +378,14 @@ class ExpertStats {
         for(const auto &[key,b]:blocks) {
             const auto &[id,phase,rows]=key;
             out<<(comma?",":"")<<"{\"block\":"<<id<<",\"phase\":"<<quote(phase)<<",\"rows\":"<<rows
-               <<",\"count\":"<<b.time.n<<",\"selections\":"<<b.slots<<",\"distinctExpertSum\":"<<b.distinct
+               <<",\"count\":"<<b.batches<<",\"selections\":"<<b.slots<<",\"distinctExpertSum\":"<<b.distinct
                <<",\"helperSelections\":"<<b.helper_slots<<",\"helperBatches\":"<<b.helper_batches
-               <<",\"helperRows\":"<<b.helper_rows<<",\"routedMs\":";
-            b.time.print(out);
+               <<",\"helperRows\":"<<b.helper_rows;
+            if(b.time.n) {
+                check(b.time.n==b.batches);
+                out<<",\"routedMs\":";
+                b.time.print(out);
+            }
             if(b.main_time.n) {
                 check(b.main_time.n==b.time.n && b.overlap_time.n==b.time.n);
                 out<<",\"mainMs\":";
@@ -401,19 +432,38 @@ class ExpertStats {
         if(!out) throw std::runtime_error("expert profile serialization failed");
         return out.str();
     }
+    static std::string hex(uint64_t value,int digits) {
+        std::string out;
+        for(int shift=4*digits-4;shift>=0;shift-=4) out+="0123456789abcdef"[(value>>shift)&15];
+        return out;
+    }
+    static std::string random_id() {
+        std::random_device source;
+        // The clock keeps two processes apart if their random numbers repeat.
+        const auto now=uint64_t(std::chrono::system_clock::now().time_since_epoch().count());
+        const uint64_t high=uint64_t(source())<<32|uint32_t(source()),low=uint64_t(source())<<32|uint32_t(source());
+        return hex(high^now,16)+hex(low,16);
+    }
     // A name of our own in the same folder, so that the rename stays atomic. Other files
     // are never touched, whatever they are called.
     static std::filesystem::path own_name(std::filesystem::path name) {
         // The platform random source can repeat (including all zeros on
         // some virtual machines). Never rely on it for writer separation.
         static std::atomic<uint64_t> sequence{0};
-        std::random_device source;
-        std::string id=".";
-        for(int i=0;i<4;i++) {
-            const auto word=uint32_t(source());
-            for(int shift=28;shift>=0;shift-=4) id+="0123456789abcdef"[(word>>shift)&15];
+        return name+="."+random_id()+"."+std::to_string(sequence.fetch_add(1,std::memory_order_relaxed))+".tmp";
+    }
+    static std::string describe(const ExpertIdentity &identity) {
+        const auto &sha=identity.model_sha256;
+        check(sha.empty() || (sha.size()==64 && sha.find_first_not_of("0123456789abcdef")==std::string::npos));
+        std::string out=",\"runId\":"+quote(random_id())+",\"startedAt\":"+std::to_string(wall())+
+            ",\"modelSha256\":"+(sha.empty()?"null":quote(sha))+",\"notCounted\":[\"draft\"],\"layers\":[";
+        for(size_t i=0;i<identity.layers.size();i++) {
+            const auto &l=identity.layers[i];
+            out+=std::string(i?",":"")+"{\"block\":"+std::to_string(l.block)+",\"experts\":"+std::to_string(l.experts);
+            if(l.experts) out+=",\"topK\":"+std::to_string(l.used)+",\"sharedExperts\":1";
+            out+=",\"fingerprint\":"+quote(hex(l.fingerprint,16))+"}";
         }
-        return name+=id+"."+std::to_string(sequence.fetch_add(1,std::memory_order_relaxed))+".tmp";
+        return out+"]";
     }
     void publish(const std::string &json,bool probe=false) {
         // A previous successful rename gives up ownership of its temporary
@@ -480,7 +530,7 @@ class ExpertStats {
     // Every change that the file should show raises the revision: a queued batch, a batch
     // left out, the end of counting, a failed write. The others are revisions as well:
     // what a flush asked for, what the newest snapshot has, what the disk was given.
-    count revision=0,requested=0,offered=0,tried=0,dropped=0;
+    count revision=0,requested=0,offered=0,tried=0,published=0,dropped=0;
     clock::time_point periodic{};
     std::thread counter,writer;
     static void warn(const char *what) {std::fprintf(stderr,"MOENET_GPU_EXPERT_WARNING %s\n",what);}
@@ -574,7 +624,8 @@ class ExpertStats {
             guard.lock();
             busy=false;
             tried=at;
-            if(!ok) not_written();
+            if(ok) published=at;
+            else not_written();
             changed.notify_all();
         }
     }
@@ -590,13 +641,14 @@ class ExpertStats {
 public:
     ExpertStats(const std::string &file,const std::string &model,const std::string &backend,
                 const std::string &arch,const std::string &path,int device,bool overlap,
-                int moved_block=-1,int first_moved=0,int peer_device=-1,int rollback=7,bool marks=false):
+                int moved_block=-1,int first_moved=0,int peer_device=-1,int rollback=7,bool marks=false,
+                bool pair_counts=true,const ExpertIdentity &identity={}):
         target(std::filesystem::u8path(file)),
         metadata("\"model\":"+quote(model)+",\"backend\":"+quote(backend)+",\"arch\":"+quote(arch)+
-                 ",\"path\":"+quote(path)+",\"device\":"+std::to_string(device)+",\"overlap\":"+(overlap?"true":"false")+
+                 ",\"path\":"+quote(path)+",\"device\":"+std::to_string(device)+",\"overlap\":"+(overlap?"true":"false")+",\"pairs\":"+(pair_counts?"true":"false")+
                  (moved_block<0?"":",\"helper\":{\"block\":"+std::to_string(moved_block)+
-                  ",\"firstExpert\":"+std::to_string(first_moved)+",\"device\":"+std::to_string(peer_device)+"}")),
-        moved(moved_block),first(first_moved),window(rollback),marked(marks) {
+                  ",\"firstExpert\":"+std::to_string(first_moved)+",\"device\":"+std::to_string(peer_device)+"}")+describe(identity)),
+        moved(moved_block),first(first_moved),window(rollback),marked(marks),pairing(pair_counts) {
         check(rollback>=0 && rollback<64);
         check(!file.empty() && device>=0 && (moved<0 || (moved<64 && first>0 && first<experts && peer_device>=0 && peer_device!=device)));
         if(std::filesystem::exists(target)) throw std::runtime_error("expert profile already exists");
@@ -640,7 +692,7 @@ public:
                 double main_ms=-1,double overlap_ms=-1) {
         const auto p=phase_name(phase);
         check(block>=0 && block<64 && rows>0 && rows<=16 && topK>0 && topK<=10 && ids &&
-              std::isfinite(elapsed_ms) && elapsed_ms>=0);
+              std::isfinite(elapsed_ms) && (elapsed_ms>=0 || (elapsed_ms==-1 && main_ms==-1)));
         check((main_ms==-1 && overlap_ms==-1) ||
               (std::isfinite(main_ms) && std::isfinite(overlap_ms) && overlap_ms>=0 &&
                overlap_ms<=main_ms && overlap_ms<=elapsed_ms));
@@ -700,12 +752,15 @@ public:
     }
     // Waits until the file shows everything that happened before this call, or one more
     // attempt to write it has failed.
-    void flush() {
+    // Inference tolerates a failed snapshot. A diagnostic must distinguish
+    // an attempted write from a complete file for the requested revision.
+    bool flush() {
         std::unique_lock<std::mutex> guard(lock);
         const count wanted=revision;
         requested=wanted;
         changed.notify_all();
         changed.wait(guard,[&]{return tried>=wanted || counted;});
+        return wanted && published>=wanted && !failed && !dropped;
     }
 };
 } // namespace mnb

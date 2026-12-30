@@ -15,10 +15,25 @@ export function gpuTimingEnabled(source=process.env) {
 
 // Local policy on the process launching a segment. Never take paths from a
 // route or a peer, or pass the profile to qualification, MTP or the decoder.
-export function expertEnvironment({backend},source=process.env,fixedPrompt) {
-  if(backend!=='hip'&&backend!=='cuda') return {};
-  const env={};
+export function expertEnvironment({backend},source=process.env,fixedPrompt,modelSha256) {
+  if(!['hip','cuda','sycl','metal'].includes(backend)) return {};
+  const overlap=source.MOENET_EXPERT_OVERLAP??'0';
+  if(overlap!=='0'&&overlap!=='1') throw Error('MOENET_EXPERT_OVERLAP must be 0 or 1');
+  if(overlap==='1'&&backend!=='cuda'&&backend!=='hip') throw Error('MOENET_EXPERT_OVERLAP requires CUDA or HIP');
+  const env=overlap==='1'?{MOENET_EXPERT_OVERLAP:'1'}:{};
   if(source.MOENET_EXPERT_PROFILE) {
+    // Use the validated deployment pin, never an inherited environment hint
+    // or a hash of a single shard. Standalone tools may have no pin.
+    if(modelSha256!==undefined) {
+      if(typeof modelSha256!=='string'||!/^[0-9a-f]{64}$/.test(modelSha256))
+        throw Error('Invalid expert profile model digest');
+      env.MNB_MODEL_SHA256=modelSha256;
+    }
+    for(const name of ['TIMING','PAIRS']) {
+      const key='MOENET_EXPERT_'+name,value=source[key]??'1';
+      if(value!=='0'&&value!=='1') throw Error(key+' must be 0 or 1');
+      if(value==='0') env['MNB_EXPERT_'+name]='0';
+    }
     // Nano binds the prompt length for the lifetime of its resident workers.
     // Flash can reuse a stage for a different length, so it supplies no hint.
     const tokens=source.MOENET_EXPERT_PROMPT_TOKENS??(fixedPrompt===undefined?undefined:String(fixedPrompt));
@@ -33,6 +48,9 @@ export function expertEnvironment({backend},source=process.env,fixedPrompt) {
     try {mkdirSync(dir,{recursive:true,mode:0o700});}
     catch {throw Error('Cannot create private expert profile directory');}
     env.MNB_EXPERT_FILE=join(dir,'expert-'+randomUUID()+'.json');
+    // Explicitly marked streams start at 1. An unmarked warm-up must not
+    // consume a stream number or be attributed to the first real prompt.
+    env.MNB_EXPERT_FRAMES='1';
   }
   return env;
 }
@@ -55,17 +73,65 @@ export async function closeSegment(child,exited,timeoutMs,profiled) {
 
 // stderr can arrive behind the binary ready frame. Older segments emit
 // MEMORY without confirming their switches. Fail the experiment explicitly.
-export function expertConfirmation(env) {
-  if(!env.MNB_EXPERT_FILE) return;
-  const expected='MOENET_GPU_EXPERT_OPTIONS PROFILE 1 OVERLAP 0';
+export function expertConfirmation(env,stdin) {
+  if(!env.MNB_EXPERT_FILE&&!env.MOENET_EXPERT_OVERLAP) return;
+  const expected='MOENET_GPU_EXPERT_OPTIONS PROFILE '+Number(!!env.MNB_EXPERT_FILE)+
+    ' OVERLAP '+Number(env.MOENET_EXPERT_OVERLAP==='1');
   const proof=Promise.withResolvers();
+  const capabilities=Promise.withResolvers();
+  // EXS1 is local to an opted-in segment. Writes use the same ordered
+  // stdin as model batches and have no reply or effect on batch numbers.
+  const valid=n=>Number.isSafeInteger(n)&&n>0&&n<=Math.min(Number(env.MOENET_CONTEXT??1048576),1048576);
+  let frames=false,stream=0,end;
+  function send(kind,value,passed) {
+    if(!frames||stdin.destroyed||stdin.writableEnded) return false;
+    if(passed) return true;
+    const frame=Buffer.alloc(16);
+    frame.write('EXS1');
+    frame.writeUInt32LE(kind,4);
+    frame.writeUInt32LE(value,8);
+    try {stdin.write(frame);return true;}
+    catch {
+      frames=false;
+      console.error('Could not write the local expert stream marker. Further markers disabled.');
+      return false;
+    }
+  }
   return {
     observe(line) {
+      if(line==='MOENET_GPU_EXPERT_FRAMES 1'&&env.MNB_EXPERT_FILE) frames=true;
+      if(line.startsWith('MOENET_GPU_MEMORY ')) capabilities.resolve();
       if(/^MOENET_GPU_(EXPERT_OPTIONS|MEMORY) /.test(line)) proof.resolve(line);
     },
+    // `passed`: the worker before hands the marks on, together with its batches.
+    begin(recorder,index,promptTokens,passed=false) {
+      if(!frames) return false;
+      // The previous request may have ended without a shared report.
+      end?.();
+      const prompt=promptTokens??Number(env.MNB_EXPERT_PROMPT_TOKENS);
+      if(!send(1,valid(prompt)?prompt:0,passed)) return false;
+      const finish=({status,result,options,finalPosition}={})=>{
+        if(end!==finish) return; // delayed/repeated completion of an older request
+        end=undefined;
+        const n=result?.promptTokens??options?.promptTokens??prompt;
+        const position=finalPosition??(valid(n)&&valid(result?.outputTokens)?n+result.outputTokens-1:0);
+        // A speculative batch can extend beyond the last committed row.
+        // Never guess from its width, an output cap or the last position.
+        send(2,status==='ok'&&valid(position)?position:0,passed);
+      };
+      end=finish;
+      stream++;
+      try {recorder?.expertSource?.(index,{file:env.MNB_EXPERT_FILE,stream,finish});}
+      catch {console.error('Could not register this local expert stream for reporting.');}
+      return true;
+    },
+    finish(details) {end?.(details);},
     async check(limit) {
       if(await limit(proof.promise,10000)!==expected)
         throw Error('Rebuild the native segment and GPU library to use the requested expert options');
+      // #39 can announce FRAMES after OPTIONS. Stderr and the ready pipe
+      // are independent. MEMORY closes the list on old and new workers.
+      if(stdin&&env.MNB_EXPERT_FRAMES==='1'&&!frames) await limit(capabilities.promise,10000);
     }
   };
 }

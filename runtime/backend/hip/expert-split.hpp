@@ -25,12 +25,33 @@ inline mnb_tensor expert_range(const mnb_tensor &full,uint32_t first,uint32_t co
     return t;
 }
 
+// Submit from one host thread. The caller records the input dependency
+// before either branch starts. A split may wait on host-side packing, so
+// enqueue independent mixer work first in that case. Queue selection and
+// scratch selection use the same flag, restored even on submission errors.
+template<class Main,class Experts,class Join,class Drain>
+inline void enqueue_experts(bool split,bool &issuing,Main main_path,Experts expert_path,Join join,Drain drain) {
+    if(issuing) throw std::runtime_error("nested HIP expert submission");
+    try {
+        if(split) main_path();
+        issuing=true;
+        expert_path();
+        issuing=false;
+        if(!split) main_path();
+        join();
+    } catch(...) {
+        issuing=false;
+        drain();
+        throw;
+    }
+}
+
 // Select exactly one side for each original slot. For the two compacted
 // batches, latent rows are expanded by job, so both matrix products use the
 // same job index. Scatter outputs before the normal device reduction.
-template<class Run>
+template<class Run,class Finish>
 inline std::vector<float> split_products(const std::vector<float> &latent,const std::vector<int32_t> &ids,
-        uint32_t width,uint32_t top,uint32_t experts,uint32_t first,Run run) {
+        uint32_t width,uint32_t top,uint32_t experts,uint32_t first,Run run,Finish finish) {
     if(!width || !top || !first || first>=experts || top>experts || ids.empty() ||
        ids.size()%top || latent.size()!=ids.size()/top*width)
         throw std::runtime_error("invalid split expert input");
@@ -38,10 +59,15 @@ inline std::vector<float> split_products(const std::vector<float> &latent,const 
         if(uint32_t(ids[j])>=experts || (j%top && ids[j]<=ids[j-1]))
             throw std::runtime_error("invalid expert slot");
     std::vector<float> merged(ids.size()*width);
-    for(bool peer: {false,true}) {
+    struct Side {
         std::vector<int32_t> matrix;
         std::vector<size_t> slots;
         std::vector<float> batch;
+    } sides[2];
+    // Let a stream-based caller submit both devices before waiting for
+    // either of them. All slot vectors remain valid through both joins.
+    for(bool peer: {false,true}) {
+        auto &[matrix,slots,batch]=sides[peer];
         for(size_t j=0;j<ids.size();j++) if((uint32_t(ids[j])>=first)==peer) {
             slots.push_back(j);
             matrix.push_back(ids[j]-int32_t(peer?first:0));
@@ -50,10 +76,23 @@ inline std::vector<float> split_products(const std::vector<float> &latent,const 
         }
         if(slots.empty()) continue;
         run(peer,matrix,batch);
+    }
+    for(bool peer: {false,true}) {
+        auto &slots=sides[peer].slots;
+        if(slots.empty()) continue;
+        auto &batch=sides[peer].batch;
+        finish(peer,batch);
         if(batch.size()!=slots.size()*width) throw std::runtime_error("invalid split expert outputs");
         for(size_t j=0;j<slots.size();j++)
             std::copy_n(batch.data()+j*width,width,merged.data()+slots[j]*width);
     }
     return merged;
+}
+
+// Synchronous API used by the portable reference checks.
+template<class Run>
+inline std::vector<float> split_products(const std::vector<float> &latent,const std::vector<int32_t> &ids,
+        uint32_t width,uint32_t top,uint32_t experts,uint32_t first,Run run) {
+    return split_products(latent,ids,width,top,experts,first,run,[](bool,std::vector<float>&){});
 }
 } // namespace mnb

@@ -42,7 +42,9 @@ int main(int argc,char **argv) try {
     const int rows_limit=number("MOENET_GPU_ROWS",8),drafts=gpu_drafts(),capacity=context_size(),slow=number("SLOW",0);
     Handoff handoff;
     const uint32_t flags=(next?0:2)|(send_ahead()?cross_batch:0)|(uint32_t(rows_limit!=8?rows_limit:0)<<8)|(drafts!=3?uint32_t(drafts)<<16:0)|handoff.offer(first,next,rows_limit*width*4);
-    std::fprintf(stderr,"MOENET_GPU_DEVICE Vulkan1 card (native hip 0, path matrix)\\nMOENET_GPU_MEMORY WEIGHTS 1 STATE 8 SCRATCH 1 HOST 1\\n");
+    std::fprintf(stderr,"MOENET_GPU_DEVICE Vulkan1 card (native hip 0, path matrix)\\n");
+    if(std::getenv("MNB_EXPERT_FILE")) std::fprintf(stderr,"MOENET_GPU_EXPERT_OPTIONS PROFILE 1 OVERLAP 0\\nMOENET_GPU_EXPERT_FRAMES 1\\n");
+    std::fprintf(stderr,"MOENET_GPU_MEMORY WEIGHTS 1 STATE 8 SCRATCH 1 HOST 1\\n");
     const uint32_t ready[]={0x34474452u,1,uint32_t(capacity),flags,8,0};
     put(ready,sizeof(ready)); std::fflush(stdout);
     std::vector<float> in(rows_limit*width),out(in.size());
@@ -136,12 +138,12 @@ async function site(t,{mode='shared',bin=build(),bins={},env={},wrap=x=>x,dir}={
   return {stages,broken,paths,close,said:()=>log.mock.calls.map(c=>c.arguments.join(' '))};
 }
 // One session over the kept workers. The decoder's end sends every batch at once.
-async function session(s,{sent=batches,end=true}={}) {
+async function session(s,{sent=batches,end=true,observed}={}) {
   const [decoder,pipe]=duplexPair();
   decoder.on('error',()=>{});pipe.on('error',()=>{});
   const got=[];
   decoder.on('data',b=>{got.push(b);});
-  const {stages,settle}=turn(s.stages,s.broken);
+  const {stages,settle}=turn(s.stages,s.broken,observed);
   for(const b of sent) decoder.write(b);
   if(end) decoder.end();
   try {
@@ -213,6 +215,43 @@ test('a mark for the first Flash worker reaches every worker between the same tw
     assert.equal(seen[0].at(-1),'MARK 2 245 AFTER '+3*batches.length);
     assert.ok(new Set(seen[0].map(l=>l.split(' ').at(-1))).size>4,'No mark came between two batches');
   }
+});
+
+test('requests are marked and numbered alike with pipes and with shared memory',native,async t=>{
+  const plain=await pipes(t),profile={MNB_EXPERT_FILE:'private',MNB_EXPERT_FRAMES:'1'},runs=[];
+  for(const mode of ['pipe','shared','check']) {
+    const s=await site(t,{mode,env:Array(4).fill(profile)}),sources=[],starts=[0,0,0,0];
+    const observed={first:1,promptTokens:224,recorder:{line(){},expertSource(i,source){
+      assert.equal(source.stream,++starts[i-1]);
+      sources[i-1]=source;
+    }}};
+    const finish=details=>{for(const x of sources) x?.finish(details);};
+    same(await session(s,{observed}),plain);
+    finish({status:'ok',finalPosition:243});
+    finish({status:'ok',finalPosition:9}); // a second report of the same request
+    // This one fails, so its end has no position.
+    await assert.rejects(session(s,{sent:[...batches.slice(0,5),batches[6]],end:false,observed}),/Invalid Flash sequence/);
+    finish({status:'failed'});
+    // The end of this one never arrives, the next request closes it.
+    same(await session(s,{observed}),plain);
+    same(await session(s,{observed}),plain);
+    finish({status:'ok',finalPosition:243});
+    assert.deepEqual(await s.close(),[0,0,0,0]);
+    const seen=s.stages.map(x=>x.diagnostics().split('\n').filter(l=>l.startsWith('MARK ')));
+    const n=batches.length;
+    for(const [i,lines] of seen.entries()) {
+      assert.equal(lines.filter(l=>l.startsWith('MARK 1 ')).length,starts[i]);
+      assert.deepEqual(lines.slice(0,2),['MARK 1 224 AFTER 0','MARK 2 243 AFTER '+n]);
+      const kinds=lines.map(l=>l.split(' ').slice(1,3).join(' '));
+      // With pipes the failed request can end before it reaches a later worker.
+      const failed=mode==='pipe'&&i&&lines.length===6?[]:['1 224','2 0'];
+      assert.deepEqual(kinds,['1 224','2 243',...failed,'1 224','2 0','1 224','2 243']);
+    }
+    if(mode!=='pipe') for(const lines of seen.slice(1)) assert.deepEqual(lines,seen[0]);
+    runs.push(seen[0].map(l=>l.split(' ').slice(0,3).join(' ')));
+  }
+  assert.deepEqual(runs[1],runs[0]);
+  assert.deepEqual(runs[2],runs[0]);
 });
 
 test('the check mode compares both ends of every hand-off',native,async t=>{

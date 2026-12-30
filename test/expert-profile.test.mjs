@@ -27,6 +27,14 @@ function sample() {
   return profile;
 }
 
+test('declared pair collection agrees with the snapshot, including counts-only SYCL',()=>{
+  const p=sample();
+  assert.ok(summarizeProfile({...p,pairs:true}).blocks[0].coactivation);
+  assert.equal(summarizeProfile({...p,pairs:false,coactivations:[]}).blocks[0].coactivation,null);
+  for(const change of [{pairs:false},{pairs:'false'},{pairs:true,coactivations:[]}])
+    assert.throws(()=>summarizeProfile({...p,...change}));
+});
+
 // Create exact same-row counts, including the native writer's top-64 limit.
 function profileOf(rows) {
   const p=sample(),pairs=new Map(),b=p.blocks[0],shape=p.batches[0];
@@ -120,6 +128,18 @@ test('only concurrent snapshots with both event intervals expose measured overla
   assert.throws(()=>summarizeProfile({...p,overlap:false}));
   b.overlapMs.mean=1.6;
   assert.throws(()=>summarizeProfile(p));
+});
+
+test('SYCL counts-only profiles from the native recorder retain demand and omit unavailable measurements',()=>{
+  const p=sample();
+  Object.assign(p,{backend:'sycl',arch:'b60',pairs:false,overlap:false,coactivations:[]});
+  for(const b of p.blocks) delete b.routedMs;
+  const profile=summarizeProfile(p);
+  assert.equal(profile.backend,'sycl');
+  assert.equal(profile.blocks[0].selections,30);
+  assert.equal(profile.blocks[0].coactivation,null);
+  assert.equal(profile.blocks[0].widths[0].routedMs,null);
+  assert.match(renderProfile(profile),/Same-row pairs unavailable/);
 });
 
 test('counts remain useful without timings or pair capture, including legacy snapshots',()=>{

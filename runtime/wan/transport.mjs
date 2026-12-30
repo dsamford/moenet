@@ -197,7 +197,11 @@ function openWorker(owner,model,threads,options) {
   }
   if(native) {
     if(!strictGpu||interop||lab) throw Error('A native backend requires a strict GPU worker');
-    Object.assign(env,nativeVariables(native),expertEnvironment(native,process.env,owner.promptTokens));
+    Object.assign(env,nativeVariables(native),expertEnvironment(native,process.env,owner.promptTokens,options.modelSha256));
+    // A standalone or legacy launch cannot reliably distinguish its first
+    // position-zero batch from a short warm-up. Preserve local counters
+    // using the native position-based mode when there is no report.
+    if(!options.recorder&&options.expertWarmup===undefined) delete env.MNB_EXPERT_FRAMES;
     exe=join(gpuBin(),nativeWorker());
   }
   else if(card) Object.assign(env,cardEnvironment(card));
@@ -206,7 +210,7 @@ function openWorker(owner,model,threads,options) {
     console.error('MOENET_GPU_WORKER',JSON.stringify({index,device,blocks,segments:owner.segments,pid:child.pid,
       ...(native&&{native:workerSummary(native)})}));
   const opened=Promise.withResolvers();
-  const expert=expertConfirmation(env);
+  const expert=expertConfirmation(env,child.stdin);
   if(strictGpu) createInterface({input:child.stderr}).on('close',()=>opened.resolve()).on('line',line=>{
     expert?.observe(line);
     if(line.startsWith('MOENET_GPU_DEVICE ')) opened.resolve(line);
@@ -244,12 +248,19 @@ function openWorker(owner,model,threads,options) {
     },
     async compute(frame,n) {
       try {
+        // Only MSG1 can start at zero. The first such frame can be the
+        // decoder warming up. Older peers do not distinguish short
+        // warm-ups, so leave an ambiguous first pass unlabelled.
+        if(profiled&&frame.readUInt32LE()===0x3147534d&&(frame.readUInt32LE(12)>>>16)===0&&
+           (frame.readUInt32LE(4)>1||(!owner.warmPrefix&&options.expertWarmup===false)))
+          expert.begin(options.recorder,index,owner.promptTokens);
         const reply=await limited(write(child.stdin,frame).then(()=>read(n)),strictGpu?600000:longCheck?300000:60000);
         validateReply(frame.subarray(0,16),reply,n);
         return reply;
       } catch(cause) {throw workerFailure(owner,cause,diag);}
     },
     async close() {
+      expert?.finish();
       await closeSegment(child,closed,2000,profiled);
     }
   };
