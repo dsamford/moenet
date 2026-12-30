@@ -142,11 +142,12 @@ function groupedHello(manifest,owners,nonce,box) {
   if(maxDraft!==3) roles.push({maxDraft});
   if(owners[0].returnHead) roles.push({returnHead:true});
   if(owners[0].sendAhead) roles.push({sendAhead:true});
-  // A longer chain also names the route of its frames and the box that is
-  // addressed. `relay` means that every frame passes through the coordinator.
-  if(lastBox(owners)>1) {
-    if(!Number.isInteger(box)||box<1||box>lastBox(owners)) throw Error('Invalid GPU box');
-    roles.push({route:'relay',box});
+  // A longer chain also names the box that is addressed, and how frames get
+  // from each box to the next one. `relay` means through the coordinator.
+  const boxes=lastBox(owners);
+  if(boxes>1) {
+    if(!Number.isInteger(box)||box<1||box>boxes) throw Error('Invalid GPU box');
+    roles.push({hops:Array(boxes-1).fill('relay'),box});
   }
   createHash('sha256').update(JSON.stringify(roles)).digest().copy(b,56);
   // Zero means 8 rows and at most 8 batches in flight, as in alpha.8.

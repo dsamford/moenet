@@ -264,26 +264,18 @@ export async function startGpuListener(manifest,site,dir,open=launch,channel) {
       const pending=[];
       const next=job=>limit(flow.guard(job),timeout);
       let seq=0,checked=0,reported=0;
-      for(;;) {
-        const header=read(16,true);
-        // The idle deadline starts once every earlier reply has been sent.
-        await flow.guard(Promise.race([header,Promise.all(pending)]));
-        const raw=await next(header);
-        if(!raw) {
-          await next(Promise.all(pending));
-          // An older coordinator says nothing at the end of a request.
-          if(recorder?.open) {
-            await tcpEnd();
-            await recorder.conclude(shared?'failed':'ended',{error:shared?Error('The connection ended before the report'):undefined});
-          }
-          return;
-        }
-        if(channel?.beat&&isBeat(raw)) continue;
-        if(shared&&isReportFrame(raw)) {
+      // Frames come in on `input` and results leave on `output`. Everything else
+      // belongs to the coordinator's connection. Without direct links all three
+      // are that one connection, and each header tells what follows it.
+      const input={read},output={send:wire=>send(socket,wire)};
+      // Handles what the coordinator sends besides frames. Returns the end of
+      // this session, if it is one.
+      async function control(raw) {
+        if(isReportFrame(raw)) {
           const {kind,value,length}=readReportHeader(raw);
           if(kind===frames.ask&&value===1&&channel.beat) {
             await flow.guard(answerReport(recorder,socket,read,value,()=>tcpEnd()));
-            return;
+            return {};
           }
           await next(Promise.all(pending));
           pending.length=0;
@@ -295,25 +287,24 @@ export async function startGpuListener(manifest,site,dir,open=launch,channel) {
             await tcpEnd();
             await flow.guard(answerReport(recorder,socket,read));
           }
-          continue;
+          return;
         }
-        if(raw.readUInt32LE()===rebalanceTag) {
-          if(typeof channel?.rebalance!=='function'||seq===checked||!raw.equals(boundary(seq)))
-            throw Error('Unexpected GPU rebalance marker');
-          await next(Promise.all(pending));
-          pending.length=0;
-          if(recorder?.open) {
-            await tcpEnd();
-            await recorder.conclude('ended');
-          }
-          checked=seq;
-          // Control messages follow, which have another form.
-          life?.stop();
-          reload=await decide(channel,timeout);
-          if(reload) return {reload:true};
-          listen();
-          continue;
+        if(typeof channel?.rebalance!=='function'||seq===checked||!raw.equals(boundary(seq)))
+          throw Error('Unexpected GPU rebalance marker');
+        await next(Promise.all(pending));
+        pending.length=0;
+        if(recorder?.open) {
+          await tcpEnd();
+          await recorder.conclude('ended');
         }
+        checked=seq;
+        // Control messages follow, which have another form.
+        life?.stop();
+        reload=await decide(channel,timeout);
+        if(reload) return {reload:true};
+        listen();
+      }
+      async function take(raw) {
         const {format,head}=openHeader(raw),info=inspect(head,++seq,mine);
         if(checked&&seq===checked+1&&info.position!==0) throw Error('GPU request must restart at zero');
         let baseline;
@@ -321,7 +312,7 @@ export async function startGpuListener(manifest,site,dir,open=launch,channel) {
           await tcpStart();
           baseline=tcpBefore;
         }
-        const body=await next(read(wireSize(info.rows,false,format)-16));
+        const body=await next(input.read(wireSize(info.rows,false,format)-16));
         const traced=detailed||recorder;
         const number=seq,arrived=traced?performance.now():0;
         const frame=meter.unpack(head,body,format);
@@ -337,13 +328,35 @@ export async function startGpuListener(manifest,site,dir,open=launch,channel) {
           const sending=traced?performance.now():0;
           recorder?.batch({seq:number,pos:info.position,rows:info.rows,at:arrived,workers:trace.workers,
             heldMs:sending-arrived,replyQueueMs:sending-trace.ready});
-          await limit(send(socket,wire),timeout);
+          await limit(output.send(wire),timeout);
           if(detailed) console.error('MOENET_GPU_REMOTE',JSON.stringify({
             seq:number,pos:info.position,rows:info.rows,workers:trace.workers,
             replyQueueMs:milliseconds(sending-trace.ready),remoteMs:milliseconds(sending-arrived)
           }));
         }));
         if(pending.length===depth) await next(pending.shift());
+      }
+      for(;;) {
+        const header=read(16,true);
+        // The idle deadline starts once every earlier reply has been sent.
+        await flow.guard(Promise.race([header,Promise.all(pending)]));
+        const raw=await next(header);
+        if(!raw) {
+          await next(Promise.all(pending));
+          // An older coordinator says nothing at the end of a request.
+          if(recorder?.open) {
+            await tcpEnd();
+            await recorder.conclude(shared?'failed':'ended',{error:shared?Error('The connection ended before the report'):undefined});
+          }
+          return;
+        }
+        if(channel?.beat&&isBeat(raw)) continue;
+        if((shared&&isReportFrame(raw))||raw.readUInt32LE()===rebalanceTag) {
+          const end=await control(raw);
+          if(!end) continue;
+          return end.reload?end:undefined;
+        }
+        await take(raw);
       }
     } catch(error) {
       if(recorder?.open) {

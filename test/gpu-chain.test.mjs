@@ -124,7 +124,7 @@ test('packed formats per link: equal ones are handed on, different ones repacked
     assert.equal((await request((await chain(t,[1,1],[10,8,10],{formats})).route)).length,8);
 });
 
-test('the hello names route and box in a longer chain only',()=>{
+test('the hello names every hop and the box in a longer chain only',()=>{
   const [two]=sites([2],[10,8,10]),[three]=sites([1,1],[10,8,10]);
   const b=gpuHello(index,three.owners,2);
   verifyGpuHello(b,index,three.owners,2);
