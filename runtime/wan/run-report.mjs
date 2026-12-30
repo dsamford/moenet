@@ -246,7 +246,7 @@ export function checkPart(value) {
 const tag=Buffer.from('MNT1').readUInt32LE();
 // `beat` is a sign of life and `ask` with value 1 ends a failed run. Only sites
 // that can be part of a longer chain get either.
-export const frames={ping:1,pong:2,ask:3,part:4,reports:5,beat:6,leave:7,expertAsk:8};
+export const frames={ping:1,pong:2,ask:3,part:4,reports:5,beat:6,leave:7,expertAsk:8,expertPrompt:9};
 // A successful, negotiated report request can carry the final evaluated
 // position. Older workers and all interrupted requests use the original ask.
 export function askReport(part,supported,cut=false) {
@@ -272,6 +272,8 @@ export function readReportHeader(raw) {
   const [kind,value,length]=[4,8,12].map(at=>raw.readUInt32LE(at));
   if(kind===frames.expertAsk&&length===0&&value>0&&value<=maxContext)
     return {kind:frames.ask,value:0,length:0,finalPosition:value};
+  if(kind===frames.expertPrompt&&length===0&&value>0&&value<=maxContext)
+    return {kind,value,length};
   const most={[frames.ping]:maxEcho,[frames.pong]:maxEcho,[frames.ask]:0,[frames.beat]:0,[frames.part]:maxPart,[frames.reports]:maxAll}[kind];
   if(most===undefined||length>most||value>(kind===frames.ping?maxEcho:Number(kind===frames.ask))) throw Error('Invalid run report frame');
   return {kind,value,length};

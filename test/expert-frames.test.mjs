@@ -34,6 +34,19 @@ test('timing and pair controls affect only a local, opted-in expert file',t=>{
 
 const control=b=>[b.toString('latin1',0,4),b.readUInt32LE(4),b.readUInt32LE(8),b.readUInt32LE(12)];
 const frames='MOENET_GPU_EXPERT_FRAMES 1';
+test('OPTIONS before FRAMES never loses the first Nano request on a slow stderr pipe',async()=>{
+  for(const marked of [true,false]) {
+    const sent=[];
+    const x=expertConfirmation({MNB_EXPERT_FILE:'private',MNB_EXPERT_FRAMES:'1'},{write:b=>sent.push(control(b))});
+    x.observe('MOENET_GPU_EXPERT_OPTIONS PROFILE 1 OVERLAP 0');
+    const ready=x.check(p=>p).then(()=>x.begin(null,0,73));
+    await new Promise(resolve=>setImmediate(resolve));
+    if(marked) x.observe(frames);
+    x.observe('MOENET_GPU_MEMORY WEIGHTS 1 STATE 8 SCRATCH 1 HOST 1');
+    await ready;
+    assert.deepEqual(sent,marked?[['EXS1',1,73,0]]:[]);
+  }
+});
 test('expert markers require both profiling and an exact version, even with concurrent experts',()=>{
   for(const profile of [false,true]) {
     const sent=[],env={MOENET_EXPERT_OVERLAP:'1',...(profile&&{MNB_EXPERT_FILE:'private'})};
@@ -89,8 +102,8 @@ function worker(t,flash=false) {
     ready.write(flash?'RDG4':'RDG3');
     ready.writeUInt32LE(flash?1:7,4);ready.writeUInt32LE(4096,8);ready.writeUInt32LE(8,16);
     child.stdout.write(ready);
-    child.stderr.write(['MOENET_GPU_DEVICE Vulkan0 test (native hip 0, path matrix)',frames,
-      'MOENET_GPU_EXPERT_OPTIONS PROFILE 1 OVERLAP 0','MOENET_GPU_MEMORY WEIGHTS 1 STATE 8 SCRATCH 1 HOST 1',''].join('\n'));
+    child.stderr.write(['MOENET_GPU_DEVICE Vulkan0 test (native hip 0, path matrix)',
+      'MOENET_GPU_EXPERT_OPTIONS PROFILE 1 OVERLAP 0',frames,'MOENET_GPU_MEMORY WEIGHTS 1 STATE 8 SCRATCH 1 HOST 1',''].join('\n'));
     return child;
   });
   // Flash imports the named spawn export, Nano uses the default export.

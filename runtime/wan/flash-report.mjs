@@ -56,8 +56,12 @@ async function ping(path,up=0,down=0) {
 // which also answers report pings. Keep this one reader until the last pong:
 // a worker whose input is direct will stop reading its control path during decode.
 // Probe in series so the coordinator's uplink is not shared between samples.
-export async function probeFlashPaths(paths,session,hops,formatOf) {
+export async function probeFlashPaths(paths,session,hops,formatOf,promptTokens) {
   for(const [i,path] of paths.entries()) {
+    // Even with two direct neighbours a profiled stage needs the prompt
+    // boundary. Its enrolled reader is still waiting for FLH1/FLH2.
+    if(path.shared&&path.expertPrompt&&Number.isSafeInteger(promptTokens)&&promptTokens>0&&promptTokens<session.context)
+      await limit(send(path.socket,reportFrame(frames.expertPrompt,undefined,promptTokens)),reportMs);
     if(!path.shared||!path.startupProbe) continue;
     if(hops?.[i-1]?.mode==='direct'&&hops?.[i]?.mode==='direct') continue;
     const bytes=Math.min(flashCodec.wireSize(session.rows,false,formatOf(path)),maxEcho);

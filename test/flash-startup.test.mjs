@@ -5,7 +5,7 @@ import {enrolledLink} from '../runtime/wan/flash-enrolled.mjs';
 import {probeFlashPaths} from '../runtime/wan/flash-report.mjs';
 import {reader} from '../runtime/wan/transport.mjs';
 import {flashCodec} from '../runtime/wan/flash-codec.mjs';
-import {maxEcho} from '../runtime/wan/run-report.mjs';
+import {maxEcho,reportFrame,frames} from '../runtime/wan/run-report.mjs';
 import {limit,send} from '../runtime/wan/peer.mjs';
 
 function pair(t){
@@ -28,6 +28,32 @@ for(const format of ['int8','bf16','float32']) test('coordinator samples '+forma
   assert.ok(s.upMbps>0&&s.downMbps>0);
   await send(coordinator.socket,mark);
   assert.deepEqual(await limit(handshake,3000),mark);
+});
+
+test('known prompt boundary reaches only opted-in Flash workers even when direct hops skip probes',async t=>{
+  for(const [opted,tokens] of [[true,16384],[false,16384],[true,undefined]]) {
+    const [p,w]=pair(t);
+    p.expertPrompt=opted;
+    w.expertContext=32768;
+    const hello=Buffer.alloc(53,3);
+    hello.write('FLH2');
+    const pending=w.read(53);
+    await probeFlashPaths([{},p,{}],{rows:8,context:32768},[{mode:'direct'},{mode:'direct'}],()=>assert.fail(),tokens);
+    await send(p.socket,hello);
+    assert.deepEqual(await limit(pending,2000),hello);
+    assert.equal(w.expertTokens,opted?tokens:undefined);
+  }
+});
+
+test('Flash rejects duplicate, out-of-context, late or unnegotiated expert hints',async t=>{
+  const hint=n=>reportFrame(frames.expertPrompt,undefined,n);
+  for(const [context,size,bytes] of [[128,53,hint(128)],[128,53,Buffer.concat([hint(1),hint(1)])],
+    [128,16,hint(12)],[undefined,53,hint(12)]]) {
+    const [p,w]=pair(t);
+    w.expertContext=context;
+    await send(p.socket,bytes);
+    await assert.rejects(limit(w.read(size),2000),/Unexpected Flash expert prompt length/);
+  }
 });
 
 test('bypassed, legacy and unshared paths get no bulk probes',async()=>{

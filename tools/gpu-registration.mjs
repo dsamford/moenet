@@ -344,7 +344,7 @@ export async function joinFlash({state=defaultState,config,snapshot,options,keep
       closed++;
       const offer=peerConfig&&!forceRelay;
       await put(socket,{id,site:config.site,fingerprint:session.fingerprint,version,marks:ownMarks,
-        ...(recorder&&{report:1,startupProbe:1,...(process.env.MOENET_EXPERT_PROFILE&&{expertFrames:1})}),...(offer&&{peerLinks:1,mesh:1})});
+        ...(recorder&&{report:1,startupProbe:1,...(process.env.MOENET_EXPERT_PROFILE&&{expertFrames:1,expertPrompt:1})}),...(offer&&{peerLinks:1,mesh:1})});
       const {accepted,reason,version:agreed,peerLinks,report,startupProbe}=await get(read);
       closed=0;
       if(accepted!==true) throw Error('Refused by the coordinator. '+String(reason??'').slice(0,300));
@@ -362,6 +362,7 @@ export async function joinFlash({state=defaultState,config,snapshot,options,keep
         log('Ready. Waiting for the coordinator to start.');
         if(peerLinks===1) await waitFlashPeers(path,session,session.sites.indexOf(site),peerConfig,log);
       }});
+      if(shared&&process.env.MOENET_EXPERT_PROFILE) path.expertContext=session.context;
       path.recorder=recorder;
       return path;
     } catch(e) {socket?.destroy();throw e;}

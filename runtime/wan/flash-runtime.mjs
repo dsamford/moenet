@@ -469,7 +469,7 @@ export const flashShort=(config,{coverage})=>config.coordinator&&config.fillCont
 // `observed` is the recorder of the session and the number of the site's first card.
 function observeStages(stages,observed) {
   for(const [i,s] of stages.entries()) s.begin?.(observed&&(line=>observed.recorder.line(observed.first+i,line)),
-    observed&&{recorder:observed.recorder,index:observed.first+i,promptTokens:observed.promptTokens});
+    observed&&{recorder:observed.recorder,index:observed.first+i,get promptTokens(){return observed.promptTokens;}});
 }
 
 // The stages of one session. They can outlive it: a frame that is still being computed
@@ -552,7 +552,12 @@ async function runSite(config,snapshot,options,{path,paths,preparePeers,qualific
   checkLink();
   // Reuse only the already checked, loaded allocation. Its VRAM is no
   // longer free. Every changed binding or budget requires fresh admission.
-  const stages=resident?.loaded?.stages??[],broken=new AbortController(),observed=recorder&&{recorder,first:plan.devices.indexOf(local[0]),promptTokens};
+  const stages=resident?.loaded?.stages??[],broken=new AbortController(),observed=recorder&&{
+    recorder,first:plan.devices.indexOf(local[0]),
+    // Each resident request has a fresh enrolled path. Its hint arrives
+    // during connect(), after the stages are attached but before frame 1.
+    get promptTokens(){return index?path?.expertTokens:promptTokens;}
+  };
   const reused=!!resident?.loaded;
   let {manifest,budgets,binding,workers,gpus,loadMs=[]}=resident?.loaded??{};
   let specs=[];
@@ -642,7 +647,7 @@ async function runSite(config,snapshot,options,{path,paths,preparePeers,qualific
           // switching any enrolled stream to the binary Flash handshake.
           peerHops=preparePeers?await preparePeers(session):session.sites.slice(2).map((s,i)=>({
             from:session.sites[i+1].id,to:s.id,mode:'relay',reason:'not-enabled'}));
-          await probeFlashPaths(paths,session,peerHops,p=>flashLinkSession(session,p.kind).format);
+          await probeFlashPaths(paths,session,peerHops,p=>flashLinkSession(session,p.kind).format,promptTokens);
           const relays=await Promise.all(paths.map(async(p,i)=>{
             await flashHandshake(session,0,null,p.socket,deadline,()=>p.read,i+1);
             p.begun=true;
@@ -656,7 +661,7 @@ async function runSite(config,snapshot,options,{path,paths,preparePeers,qualific
           return {active,links};
         }
         path.used=true;
-        if(!index) await probeFlashPaths([path],session,[],p=>flashLinkSession(session,p.kind).format);
+        if(!index) await probeFlashPaths([path],session,[],p=>flashLinkSession(session,p.kind).format,promptTokens);
         if(index) up=path.socket;else down=path.socket;
       } else if(config.next) down=await dialChain(config.next);
       const links=await flashHandshake(session,index,up,down,...(path?[index?path.waitMs??flashWaitMs:undefined,()=>path.read,index]:[]));
