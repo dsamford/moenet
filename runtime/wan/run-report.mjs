@@ -69,16 +69,53 @@ const phases=new Set(['setup','load','warm-up','prompt','output','request']);
 const codes=new Set(['EACCES','EADDRINUSE','ECONNREFUSED','ECONNRESET','EHOSTUNREACH','EIO','ENETUNREACH',
   'ENOENT','ENOMEM','ENOSPC','ENOTFOUND','EPIPE','ETIMEDOUT','ERR_ASSERTION','ERR_STREAM_DESTROYED',
   'ERR_STREAM_PREMATURE_CLOSE','ERR_TLS_CERT_ALTNAME_INVALID','ERR_TLS_HANDSHAKE_TIMEOUT','ABORT_ERR']);
-export function publicError(e,phase) {
-  let code;
-  try {code=e?.code;} catch { /* A foreign exception can even have a throwing getter. */ }
-  const safe=phases.has(phase)?phase:'request';
-  return {phase:safe,code:codes.has(code)?code:null,message:'Failed during '+safe};
+// Why a site failed. Its worker number and the site of the part say where.
+export const failures=['worker-exited','decoder-exited','device-lost','out-of-memory','connection-lost','timeout',
+  'protocol-error','wrong-file','assertion','stopped','other-site','other'];
+// Our own messages and the drivers' words, most telling first. A pattern only
+// selects one of the words above. The text it matched is never kept.
+const clues=[
+  ['device-lost',/device[ _-]?(?:was |is |_)?lost/i],
+  ['out-of-memory',/out[ _-]?of[ _-]?(?:device|host|gpu|video)?[ _-]?memory|bad_alloc|bad allocation|(?:unable|failed|cannot) to allocate|insufficient gpu memory/i],
+  ['other-site',/^The other GPU site failed|^The coordinator stopped before/],
+  ['stopped',/^GPU (?:site|run) stopped|^Stopped by the operator/],
+  ['timeout',/timed out|deadline exceeded/i],
+  ['decoder-exited',/^Decoder exited/],
+  ['wrong-file',/wrong (?:GPU shard|model artifact|MXFP4 output stage)|checksum mismatch|hash mismatch/i],
+  ['protocol-error',/wrong expert reply|nonfinite|wrong GPU (?:return|frame) length|wrong GPU deployment|unexpected GPU|unexpected run report|expected a run report|invalid run report|wrong run report|mismatched peer|stale peer/i],
+  ['connection-lost',/unexpected EOF|connection (?:ended|closed)|listener closed/i]
+];
+const lostCodes=new Set(['ECONNRESET','ECONNREFUSED','EHOSTUNREACH','ENETUNREACH','EPIPE','ERR_STREAM_DESTROYED','ERR_STREAM_PREMATURE_CLOSE']);
+function reasonOf({message,code,worker}) {
+  const text=typeof message==='string'?message.slice(0,65536):'';
+  const found=code==='ERR_ASSERTION'?'assertion':code==='ENOMEM'?'out-of-memory':code==='ETIMEDOUT'?'timeout':
+    clues.find(([,re])=>re.test(text))?.[0]??(lostCodes.has(code)||/\b(?:EPIPE|ECONNRESET)\b/.test(text)?'connection-lost':'other');
+  // The pipe of a local worker closes when its process ends.
+  return found==='connection-lost'&&worker!==null?'worker-exited':found;
 }
+const publicFields=(phase,code,reason,worker)=>{
+  const safe=phases.has(phase)?phase:'request';
+  return {phase:safe,code:codes.has(code)?code:null,reason,
+    worker:Number.isSafeInteger(worker)&&worker>=0&&worker<=64?worker:null,message:'Failed during '+safe};
+};
+// What a site says about its own exception.
+export function publicError(e,phase) {
+  // A foreign exception can even have a throwing getter.
+  const get=key=>{try {return e?.[key];} catch {return undefined;}};
+  const {code,worker}=publicFields(phase,get('code'),null,get('gpuWorker'));
+  return publicFields(phase,code,reasonOf({message:get('message'),code,worker}),worker);
+}
+// What another site or a saved file says. An older one gives no reason.
 function failure(v,at) {
   if(v===undefined||v===null) return null;
   if(typeof v!=='object'||Array.isArray(v)) fail(at);
-  return publicError(v,v.phase);
+  const {phase,code,reason,worker}=v;
+  return publicFields(phase,code,reason===undefined||reason===null?null:failures.includes(reason)?reason:'other',worker);
+}
+// Names the local GPU worker behind an exception, for its report.
+export function blame(error,worker) {
+  try {if(error instanceof Error) error.gpuWorker??=worker;} catch { /* A frozen error stays as it is. */ }
+  return error;
 }
 
 export const batchColumns=['seq','pos','rows','startMs',
@@ -105,6 +142,40 @@ const gpu=object({index:need(int(64)),device:match(/^(Vulkan\d{1,3}|CPU)$/),name
   loadMs:num(0),weightBytes:int(),stateBytes:int(),scratchBytes:int(),totalBytes:int(),freeAtLaunchBytes:int(),
   usedBytes:object({start:int(),peak:int(),end:int()}),coreMHz:span,celsius:span,watts:span,busyPercent:span,
   lateShaders:int(),newGraphs:int()});
+// The large tables. One bad value costs its own table, never the whole part.
+const tables={
+  batches:{names:batchColumns,read:table(batchColumns,maxBatches),check(b) {
+    for(const name of ['seq','pos','rows']) if(!b[name]) fail('batches.'+name);
+    if(b.seq.some((seq,i)=>i&&seq<=b.seq[i-1])) fail('batches.seq');
+    if(b.pos.some((pos,i)=>pos+b.rows[i]>maxContext)) fail('batches.pos');
+  }},
+  rounds:{names:roundColumns,read:table(roundColumns,maxRounds),check(r,options) {
+    if(!Object.keys(r).length) return;
+    for(const name of ['draft','accepted','committed']) if(!r[name]) fail('rounds.'+name);
+    for(let i=0;i<r.draft.length;i++) {
+      const d=r.draft[i],a=r.accepted[i],c=r.committed[i];
+      // A forced replay may commit multiple rows without accepting a draft.
+      if(d>(options?.maxDraft??maxGpuDraft)) fail('rounds.draft');
+      if(a>d||a>c) fail('rounds.accepted');
+      if(c>d+1) fail('rounds.committed');
+      if((r.trimmed?.[i]??0)>d+1-c) fail('rounds.trimmed');
+    }
+  }}
+};
+function readTables(value,part) {
+  for(const [name,{names,read,check}] of Object.entries(tables)) {
+    part[name]=null;
+    try {
+      const rows=read(Object.hasOwn(value,name)?value[name]:undefined,name);
+      if(rows) check(rows.columns,part.options);
+      part[name]=rows;
+    } catch(e) {
+      // Only fixed column names leave this site, not the value.
+      const column=/ (?:batches|rounds)\.(\w+)$/.exec(e.message)?.[1];
+      if(!part.dropped.some(d=>d.table===name)) part.dropped.push({table:name,column:names.includes(column)?column:null});
+    }
+  }
+}
 const partFields=object({
   kind:need(oneOf(partKind)),id:match(/^[a-f0-9]{16}$/),site:need(int(maxSites-1)),role:need(oneOf('coordinator','worker')),
   platform:oneOf('win32','linux','other'),status:need(oneOf(...statuses)),
@@ -124,7 +195,9 @@ const partFields=object({
   machine:object({cpus:int(4096),cpuPercent:span,ownCpuPercent:span,memoryBytes:int(),freeMemoryBytes:object({start:int(),low:int(),end:int()}),samples:int()}),
   links:list(need(link),maxSites*maxSites),
   shaders:object({count:int(),ms:num(0),events:list(object({pos:int(),rows:int(64),count:int(),ms:num(0),worker:int(64)}),64)}),
-  batches:table(batchColumns,maxBatches),rounds:table(roundColumns,maxRounds)
+  // Tables left out because a value in them was impossible.
+  dropped:(v,at)=>v===null||v===undefined?[]:Array.isArray(v)&&v.length<=16?v.map(x=>
+    ({table:Object.hasOwn(tables,x?.table)?x.table:null,column:tables[x?.table]?.names.includes(x?.column)?x.column:null})).filter(x=>x.table):fail(at)
 });
 
 export function checkPart(value) {
@@ -132,16 +205,7 @@ export function checkPart(value) {
   if((part.site===0)!==(part.role==='coordinator')) fail('site role');
   if(part.options?.rows===0||part.options?.pipeline===0) fail('options');
   if(part.links.some(l=>l.from!==part.site||l.to===part.site)||new Set(part.links.map(l=>l.to)).size!==part.links.length) fail('links');
-  const b=part.batches?.columns,r=part.rounds?.columns;
-  if(b&&(!b.seq||!b.pos||!b.rows||b.seq.some((seq,i)=>(i&&seq<=b.seq[i-1])||b.pos[i]+b.rows[i]>maxContext))) fail('batches');
-  if(r&&Object.keys(r).length) {
-    if(!r.draft||!r.accepted||!r.committed) fail('rounds');
-    for(let i=0;i<r.draft.length;i++) {
-      const d=r.draft[i],a=r.accepted[i],c=r.committed[i];
-      // A forced replay may commit multiple rows without accepting a draft.
-      if(d>(part.options?.maxDraft??maxGpuDraft)||a>d||a>c||c>d+1||(r.trimmed?.[i]??0)>d+1-c) fail('rounds');
-    }
-  }
+  readTables(value,part);
   if(new Set(part.gpus.map(g=>g.index)).size!==part.gpus.length) fail('gpus');
   return part;
 }
@@ -210,9 +274,25 @@ export function checkParts(parts,missing,{local=false}={}) {
   if((!local&&clean[0].role!=='coordinator')||new Set(sites).size!==sites.length||sites.some(s=>s>=sites.length)) fail('order');
   return {parts:clean,missing:absent};
 }
-export function readParts(body) {
-  const {parts,missing}=unpack(body,maxAll);
-  return checkParts(parts,missing);
+// Whether a returned part still says what this site sent. An older coordinator
+// drops fields it doesn't know and a newer one adds some, so compare only what
+// both have. A table may be left out for its size.
+function echoes(back,sent,name) {
+  if(back===null&&Object.hasOwn(tables,name)) return true;
+  if(Array.isArray(back)) return Array.isArray(sent)&&back.length===sent.length&&back.every((x,i)=>echoes(x,sent[i]));
+  if(back&&typeof back==='object') return Boolean(sent)&&typeof sent==='object'&&!Array.isArray(sent)&&
+    Object.keys(back).every(key=>key==='dropped'||!Object.hasOwn(sent,key)||echoes(back[key],sent[key],key));
+  return back===sent;
+}
+// `own` is this site's part. Its identity must be there and unchanged.
+export function readParts(body,own) {
+  const {parts,missing}=unpack(body,maxAll),clean=checkParts(parts,missing);
+  if(own) {
+    const back=parts.find(p=>p.site===own.site);
+    if(!back||['kind','id','site','role','status','started'].some(key=>back[key]!==own[key])||
+      !echoes(back,JSON.parse(JSON.stringify(own)))) fail('own part');
+  }
+  return clean;
 }
 
 const quantile=(sorted,q)=>sorted[Math.max(0,Math.ceil(q*sorted.length)-1)];

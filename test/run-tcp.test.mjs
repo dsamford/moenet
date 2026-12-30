@@ -38,9 +38,7 @@ test('a Windows resident sampler never imports warm-up or idle readings into a n
   } finally {sampler.close();}
 });
 
-test('resident reports attribute fresh TCP deltas to the worker and retain coordinator probes',async t=>{
-  const dir=await mkdtemp(join(tmpdir(),'moenet-tcp-'));
-  t.after(()=>rm(dir,{recursive:true,force:true}));
+async function sites(dir) {
   const sha=x=>createHash('sha256').update(x).digest('hex'),model=gpuModel('mxfp4');
   const manifest={modelSha256:model.sha256,modelBytes:model.bytes,version:4,chain:true,compact:true,segments:true,
     spine:'spine.gguf',spineBytes:1,spineTensors:103,spineSha256:sha('x'),banks:[]};
@@ -51,6 +49,13 @@ test('resident reports attribute fresh TCP deltas to the worker and retain coord
   }
   const config=async site=>siteConfig({...JSON.parse(await readFile(
     new URL('../examples/gpu-'+site+'-2gpu.json',import.meta.url),'utf8')),profile:'mxfp4'},16384);
+  return {manifest,config};
+}
+
+test('resident reports attribute fresh TCP deltas to the worker and retain coordinator probes',async t=>{
+  const dir=await mkdtemp(join(tmpdir(),'moenet-tcp-'));
+  t.after(()=>rm(dir,{recursive:true,force:true}));
+  const {manifest,config}=await sites(dir);
   const up=new PassThrough(),down=new PassThrough();
   const channel=(site,input,output)=>{
     const recorder=new RunReporter({site,role:site?'worker':'coordinator',peer:true,dir});
@@ -101,4 +106,34 @@ test('resident reports attribute fresh TCP deltas to the worker and retain coord
       assert.deepEqual([link.from,link.to,link.tcp.segments,link.tcp.retransmits],[1,0,i?70:40,i?1:2]);
     }
   }
+});
+
+test('the TCP baseline runs beside the first batch, before anything is sent back',async t=>{
+  const dir=await mkdtemp(join(tmpdir(),'moenet-baseline-'));
+  t.after(()=>rm(dir,{recursive:true,force:true}));
+  const {manifest,config}=await sites(dir),order=[];
+  const up=new PassThrough(),down=new PassThrough();
+  const recorder=new RunReporter({site:1,role:'worker',peer:true,dir});
+  recorder.timing=false;
+  recorder.set({promptTokens:16384,rows:16});
+  const baseline=Promise.withResolvers();
+  const linux={recorder,report:{peer:true},read:reader(up,true),tcpCounters:()=>{order.push('baseline');return baseline.promise;},
+    socket:{write:(b,done)=>{order.push('write '+b.length);return down.write(b,done);},destroy:()=>down.end()}};
+  const win={read:reader(down,true),socket:{write:(b,done)=>up.write(b,done),destroy:()=>up.end()}};
+  const listener=await startGpuListener(manifest,await config('linux'),dir,owner=>({async ready(){},async close(){},async compute(frame){
+    order.push('compute W'+owner.index);
+    if(owner.index===2) setTimeout(()=>{order.push('counted');baseline.resolve(null);},50);
+    return frame;
+  }}),linux);
+  t.after(()=>listener.close());
+  const route=await connectGpuSite(manifest,await config('windows'),dir,()=>({async ready(){},async close(){},async compute(frame){return frame;}}),win,2);
+  t.after(()=>route.close());
+  route.begin(profiles.loopback);
+  order.length=0;
+  const frame=Buffer.alloc(16+16*segmentRowBytes);
+  frame.write('MSG1');frame.writeUInt32LE(1,4);frame.writeUInt32LE(routed[0],8);frame.writeUInt32LE(16,12);
+  await route.compute(frame);
+  assert.deepEqual(order,['baseline','compute W1','compute W2','counted','write '+frame.length]);
+  await route.close();
+  await listener.done;
 });
