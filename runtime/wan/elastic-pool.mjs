@@ -40,8 +40,9 @@ export function selectInventory(cards,ids) {
 // An absent adapter or changed driver invalidates that worker, not its peers.
 // Force timing for homogeneous groups, too. New devices never inherit another
 // card's measurements. A card is used only after its kernels passed the self-test
-// on this machine. A failed test or timing removes only that device, and `refused`
-// keeps the reason so that it doesn't cost time again at every request.
+// on this machine. That takes minutes, so it runs only before the site connects. A
+// card that is new or fails removes only itself. `refused` keeps the reason of a
+// failure so that it doesn't cost time again at every request.
 export async function inventory({discover,profile,limits,test,time,saved,refused=new Map(),log,rows,resident,connected=true,now=()=>performance.now()}) {
   // Cold card profiling must not consume the entire resident handshake.
   const deadline=now()+(resident?90000:450000);
@@ -53,7 +54,7 @@ export async function inventory({discover,profile,limits,test,time,saved,refused
     if(!w||d.id!==w.id||!pci||pci!==pciAddress(w.pci)) throw Error('Inventory PCI binding changed');
     const key=[pci,w.sha256?.library,w.driver,w.driverVersion].join(' ');
     let running=false;
-    // Checked only when a card really has to be tested or timed.
+    // Checked only when a card really has to be timed.
     const allowed=()=>{
       if(resident&&Math.min(d.freeBytes,d.vramLimitBytes??Infinity)<3*2**30)
         throw Error('Insufficient spare VRAM for a cold timing');
@@ -64,7 +65,8 @@ export async function inventory({discover,profile,limits,test,time,saved,refused
     };
     try {
       if(refused.has(key)) throw Error(refused.get(key));
-      const [checked]=await test(w,allowed);
+      running=!connected;
+      const [checked]=await test(w,!connected);
       running=false;
       const result=await measuredLayers([w],saved,card=>time(card,{timeout:allowed()}));
       const {ms8,ms16}=Object.values(result.times)[0];
@@ -74,7 +76,7 @@ export async function inventory({discover,profile,limits,test,time,saved,refused
       workers.push(workerSummary(checked));
     } catch(error) {
       if(running) refused.set(key,error.message);
-      log('Skipping '+d.id+' after a failed test or timing. '+error.message);
+      log('Leaving out '+d.id+'. '+error.message);
     }
   }
   return validateInventory(devices,workers,profile);

@@ -31,7 +31,7 @@ test('an unknown card of every library is accepted after one self-test, and time
   const hooks={test:async w=>{tested.push(w.id);return 146;},files:async()=>({check:hash('c'),reference:hash('d')}),driver:async()=>'linux 7',log:l=>lines.push(l)};
   const first=await testCards(workers,file,hooks);
   assert.deepEqual([tested.length,...first.map(w=>w.tested)],[3,'here','here','here']);
-  assert.match(lines[0],/Testing Vulkan0 \(AMD Radeon RX 9999, hip gfx1200\).*once for each card, driver and library.*stops after 600 s/);
+  assert.match(lines[0],/Testing Vulkan0 \(AMD Radeon RX 9999, hip gfx1200\).*at full size.*once for each card, driver and library.*stops after 30 minutes/);
   assert.match(workerLabel(first[1]),/, self-tested here$/);
   assert.equal((await stat(file)).mode&0o077,0);
   const again=async(change={},patch={})=>{
@@ -49,6 +49,15 @@ test('an unknown card of every library is accepted after one self-test, and time
   assert.equal(await again(),'Vulkan1');
   assert.equal(await again({},{driver:async()=>'linux 8'}),'Vulkan0,Vulkan1,Vulkan2');
   assert.equal(await again({},{files:async()=>({check:hash('c'),reference:hash('f')})}),'Vulkan0,Vulkan1,Vulkan2');
+  // Without time for the test an unknown card is only named. A small model never counts.
+  await again();
+  const {passed}=JSON.parse(await readFile(file,'utf8'));
+  await writeFile(file,JSON.stringify({passed:passed.map(p=>p.identity.path==='dot'?{...p,size:'small'}:p)}));
+  tested.length=0;
+  await assert.rejects(testCards(workers,file,{...hooks,mayTest:false}),/Vulkan0 \(AMD Radeon RX 9999, hip gfx1200\) has not passed.*start it again/);
+  assert.equal((await testCards(workers.slice(1),file,{...hooks,mayTest:false})).length,2);
+  assert.equal(tested.length,0);
+  assert.equal(await again(),'Vulkan0');
   for(const broken of ['','{}','{"passed":[null,1,{}]}']) {
     await writeFile(file,broken);
     assert.equal(await again(),'Vulkan0,Vulkan1,Vulkan2');
@@ -61,16 +70,30 @@ test('a failed self-test refuses the card and is never kept',async t=>{
   const hooks={files:async()=>({check:hash('c'),reference:hash('d')}),driver:async()=>'x',log(){}};
   for(let i=0;i<2;i++) await assert.rejects(testCards(workers,file,{...hooks,test:async()=>{throw Error('Self-test failed on Vulkan1');}}),/Self-test failed/);
   await assert.rejects(readFile(file),/ENOENT/);
-  let args;
-  const run=(stdout,error)=>selfTest(workers[0],{bin:'/x',platform:'linux',run:async(_exe,a)=>{args=a;if(error) throw Object.assign(Error('exit'),error,{stdout});return {stdout};}});
-  assert.equal(await run('path matrix\nPASSED: 0 of 146 checks failed\n'),146);
-  assert.deepEqual(args,['--backend','cuda','--path','matrix','--device','0','--small','--no-speed']);
+  const calls=[],small='path matrix\nPASSED: 0 of 146 checks failed\n',full='path matrix\nPASSED: 0 of 143 checks failed\n';
+  // `size` is the run that gives this output. The small model passes before it.
+  const run=(stdout,error,size='small')=>{
+    calls.length=0;
+    return selfTest(workers[0],{bin:'/x',platform:'linux',run:async(_exe,a,{timeout})=>{
+      calls.push(a);
+      assert.ok(timeout>0&&timeout<=1800000);
+      if(size==='full'&&a.includes('--small')) return {stdout:small};
+      if(error) throw Object.assign(Error('exit'),error,{stdout});
+      return {stdout};
+    }});
+  };
+  assert.equal(await run(full,undefined,'full'),289);
+  const args=['--backend','cuda','--path','matrix','--device','0'];
+  assert.deepEqual(calls,[[...args,'--small','--no-speed'],[...args,'--no-speed']]);
   await assert.rejects(run('path matrix\n  block 3: 1.2e-01, limit 1e-03 FAIL\nFAILED: 1 of 146 checks failed\n',{code:2}),
-    /Self-test failed on Vulkan1 \(NVIDIA.*not used. block 3: 1.2e-01, limit 1e-03 FAIL \| FAILED: 1 of 146.*Repeat it with moenet-native-check --backend cuda/);
+    /Self-test failed on Vulkan1 \(NVIDIA.*small model.*not used. block 3: 1.2e-01, limit 1e-03 FAIL \| FAILED: 1 of 146.*Repeat it with moenet-native-check --backend cuda.*--small/);
+  assert.equal(calls.length,1,'the full size is not needed any more');
+  // An error in a part that the small model never runs.
+  await assert.rejects(run('  step select 2.0e-01 FAIL\nFAILED: 1 of 143 checks failed\n',{code:2},'full'),/model of full size.*not used. step select.*--device 0 --no-speed$/);
   // Only the exact last line of a clean exit is a pass.
-  for(const [out,error] of [['',undefined],['PASSED: 0 of 0 checks failed\n',undefined],['PASSED: 0 of 146 checks failed\nmore\n',undefined],
+  for(const size of ['small','full']) for(const [out,error] of [['',undefined],['PASSED: 0 of 0 checks failed\n',undefined],['PASSED: 0 of 146 checks failed\nmore\n',undefined],
     ['PASSED: 0 of 146 checks failed\n',{code:'SIGSEGV'}],['',{code:'ENOENT'}],['path\n',{killed:true}]])
-    await assert.rejects(run(out,error),error?.killed?/no result after 600 s/:/Self-test failed/);
+    await assert.rejects(run(out,error,size),error?.killed?/no result after 1800 s/:/Self-test failed/);
 });
 
 test('a self-test that never ends is given up',async()=>{

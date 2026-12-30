@@ -40,31 +40,41 @@ test('cached timing survives scarce memory and failed or late new card timing do
 });
 test('a card joins the pool only after its self-test, and a failed one does not cost time again',async()=>{
   const found={devices,workers:workers.map((w,i)=>({...w,pci:devices[i].pci,name:'New GPU '+i}))};
-  const refused=new Map(),lines=[],timed=[];
-  let calls=0;
-  const input={profile,rows:16,discover:async()=>found,saved:{},refused,log:s=>lines.push(s),resident:true,
-    test:async(w,limit)=>{
-      assert.equal(limit(),15000);
-      calls++;
-      if(w.id===ids[0]) throw Error('Self-test failed on '+w.id+'. FAIL experts');
+  const refused=new Map(),lines=[],timed=[],asked=[];
+  const input={profile,rows:16,discover:async()=>found,saved:{},refused,log:s=>lines.push(s),resident:false,connected:false,
+    test:async(w,mayTest)=>{
+      asked.push([w.id,mayTest]);
+      if(w.id===ids[0]) throw Error(mayTest?'Self-test failed on '+w.id+'. FAIL experts':w.id+' has not passed the self-test');
       return [{...w,tested:'here'}];
     },
     time:async w=>{timed.push(w.id);return {ms8:1,ms16:2};}};
+  const connected={...input,connected:true,resident:true};
   const first=await inventory(input);
   assert.deepEqual(first.map(d=>[d.id,d.worker.tested]),[[ids[1],'here']]);
   assert.deepEqual(timed,[ids[1]],'a refused card is never timed');
-  assert.ok(lines.some(l=>/Skipping Vulkan2 .*FAIL experts/.test(l)));
-  assert.equal((await inventory(input)).length,1);
-  assert.equal(calls,3,'only the passing card is asked again');
+  assert.ok(lines.some(l=>/Leaving out Vulkan2\. .*FAIL experts/.test(l)));
+  assert.equal((await inventory(connected)).length,1);
+  assert.deepEqual(asked,[[ids[0],true],[ids[1],true],[ids[1],false]],'only the passing card is asked again');
   assert.match(lines.at(-1),/FAIL experts/);
+  // During a connection there is no time for the test. A new card is left out with
+  // the reason, but nothing is held against it.
+  refused.clear();
+  asked.length=0;
+  assert.equal((await inventory(connected)).length,1);
+  assert.deepEqual(asked,[[ids[0],false],[ids[1],false]]);
+  assert.match(lines.at(-1),/Leaving out Vulkan2\. Vulkan2 has not passed the self-test/);
+  assert.equal(refused.size,0);
   // Another driver is another combination.
-  found.workers[0]={...found.workers[0],driver:'8'};
   await inventory(input);
-  assert.equal(calls,5);
+  assert.equal(refused.size,1);
+  found.workers[0]={...found.workers[0],driver:'8'};
+  asked.length=0;
+  await inventory(input);
+  assert.deepEqual(asked.map(([id])=>id),ids);
   // Too little time or memory says nothing about the card.
   refused.clear();
   let tick=0;
-  await assert.rejects(inventory({...input,now:()=>tick++*100000}),/No eligible workers/);
+  await assert.rejects(inventory({...connected,saved:{},test:async w=>[w],now:()=>tick++*100000}),/No eligible workers/);
   assert.equal(refused.size,0);
 });
 test('automatic reconnect backs off, stops on release, and never retries a trust error',async()=>{

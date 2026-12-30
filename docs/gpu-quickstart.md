@@ -312,8 +312,9 @@ There is no list of allowed cards. A native worker accepts any discrete GPU for 
 
 A card, driver and library that have not run complete sessions with this release are checked first:
 
-* **When.** Once, before the site connects. With `--auto-gpus` also when a new card appears between requests.
-* **What.** `moenet-native-check` compares the kernels with the CPU reference on a small generated model and needs less than 1 GB. It took 7 seconds on an RTX 4090 and is stopped after 10 minutes. Then the time per layer is measured.
+* **When.** Once, before the site connects. With `--auto-gpus` a card that is new between requests is left out with a message, because the test takes too long for that. Stop the worker and start it again to test the card.
+* **What.** `moenet-native-check` compares the kernels with the CPU reference on generated models, first a small one and then one at full size. The small model finds most errors in seconds, but only the full size runs every part of the kernels, so only that counts. Then the time per layer is measured.
+* **How long.** The processor's speed decides, because the CPU reference does most of the work. With an RTX 4090 and an EPYC 7532 the full size took 41 seconds with 16 threads, 87 with 6 and 241 with 2. It stops after 30 minutes. It used 1.1 GB of GPU memory and 0.7 GB of system memory.
 * **Result.** A pass is kept in `self-test.local.json` in the private state folder. Another PCI slot, driver, library or worker file repeats the test. After a failure the card is not used and the message names the failed check.
 
 A card that runs the Vulkan worker or the decoder has a shorter test. One model block runs on the card and in the CPU reference with the same made-up inputs, in batches of 8, 4, 3 and 1 rows with one rollback. It needs a verified model file, so it runs after the transfer, before weights load, and stops after 5 minutes. It finds a driver that computes garbage, not a small error. The profile `iq2` has no CPU reference. With it only the RTX 5090 and the R9700 are accepted, which ran complete sessions.
