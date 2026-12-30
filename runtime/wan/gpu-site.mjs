@@ -16,6 +16,7 @@ import {lanes,legacyPipeline,pipelineDepth} from './lanes.mjs';
 import {defaultRows,gpuDraftWindow} from './context.mjs';
 import {limit,send} from './peer.mjs';
 import {gpuModel} from './gpu-model.mjs';
+import {checkCustomFile} from './custom-model.mjs';
 import {launch,reader,validateReply} from './transport.mjs';
 import {gpuTimingEnabled} from './gpu-env.mjs';
 import {blame,frames,isBeat,isReportFrame,measureLink,packPart,packParts,readBody,readPart,readReportHeader,reportFrame} from './run-report.mjs';
@@ -60,6 +61,7 @@ async function localWorkers(manifest,site,dir,box,open,recorder) {
         const ok=site.verifyShard===undefined?
           await digest(path)===bank.sha256:await site.verifyShard(part,path,bank);
         if(ok!==true) throw wrong();
+        if(!site.verifyShard) await checkCustomFile(site.profile,path,bank.sha256);
         verified.set(part,path);
       }
       files.push(verified.get(part));
@@ -74,6 +76,7 @@ async function localWorkers(manifest,site,dir,box,open,recorder) {
     if((await stat(tailPath)).size!==tail.bytes||
       (site.verifyShard?await site.verifyShard('tail',tailPath,tail):await digest(tailPath)===tail.sha256)!==true)
       throw Error('Wrong MXFP4 output stage');
+    if(!site.verifyShard) await checkCustomFile(site.profile,tailPath,tail.sha256);
   }
   const workers=[],ended=[];
   let closing;

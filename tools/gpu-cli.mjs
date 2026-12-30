@@ -15,6 +15,7 @@ import {defaultGpuPipeline} from '../runtime/wan/lanes.mjs';
 import {runSite} from './gpu-sites.mjs';
 import {layerHelp,layersMain} from './gpu-layers.mjs';
 import {followFetch} from './gpu-share.mjs';
+import {modelHelp,modelMain} from './gpu-custom.mjs';
 import {reportMain} from './gpu-report.mjs';
 import {defaultGpuPolicy,gpuDraftSelection} from './gpu-plan.mjs';
 
@@ -60,9 +61,10 @@ const help=[
   '  --server, --join, --worker accept --no-report. Then neither site sends timings.',
   '  Direct sites must agree on --rows and --draft. Use --rows 8 --draft fixed with an older direct worker.',
   layerHelp,
+  modelHelp,
   '  --worker, --join accept --layers FIRST-LAST to keep that range here instead of the planned one. --full-cache keeps all 28.',
   '  --windows-device and --linux-devices are older names of --coordinator-device and --worker-devices. They say nothing about the operating system.',
-  '  fetch CODE --model flash|iq2|mxfp4|mxfp4-q8 [--parts all | spine,mtp,1-12,tail] --model-dir DIR [--max-mbps N] [--layout-sha256 HEX]',
+  '  fetch CODE --model flash|iq2|mxfp4|mxfp4-q8|DIGEST [--parts all | spine,mtp,1-12,tail] --model-dir DIR [--max-mbps N] [--layout-sha256 HEX]',
   '              gets model files from an enrolled worker that shares them. Each file is checked against the pinned SHA-256. Repeat the command to continue, --cancel to stop.',
   '  --worker --share-model DIR [--max-mbps N] [--layout-sha256 HEX] lets this worker\'s coordinator read the known model files in DIR until you stop it. Runs beside --worker for inference.',
   '  Before its first session a native card runs a short self-test, unless this release was tested with the same card, driver version and library. The result is kept in --state.',
@@ -97,6 +99,7 @@ async function main([command,...args]) {
   if(command==='verify') return verify();
   if(command==='setup') return setupMain(args);
   if(command==='layers') return layersMain(args);
+  if(command==='model') return modelMain(args);
   if(command==='inventory') {
     const bin=join(gpuBin(),'moenet-vulkan-info'+(process.platform==='win32'?'.exe':''));
     const result=spawnSync(bin,[],{windowsHide:true,stdio:['ignore','pipe','inherit'],encoding:'utf8',timeout:60000});

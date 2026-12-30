@@ -201,7 +201,9 @@ const partFields=object({
   platform:oneOf('win32','linux','other'),status:need(oneOf(...statuses)),
   error:failure,
   started:time,ended:time,
-  software:object({version:word,node:word,modelSha256:hash,headSha256:hash,decoderSha256:hash}),
+  software:object({version:word,node:word,modelSha256:hash,headSha256:hash,decoderSha256:hash,
+    // A fine-tune that both owners approved. Its modelSha256 is that of its manifest.
+    customModel:word,baseModel:word}),
   options:object({profile:word,context:int(maxContext),promptTokens:int(maxContext),outputCap:int(maxContext),capacity:int(maxContext),rows:int(64),pipeline:int(64),
     draftMode:word,policy:word,maxDraft:int(maxGpuDraft),returnMode:oneOf('full','head'),warmup:flag,warmPrefix:int(),resident:flag,
     request:int(),reused:flag,layerCounts:list(int(64),64)}),

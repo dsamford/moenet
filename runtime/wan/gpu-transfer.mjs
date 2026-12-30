@@ -11,11 +11,12 @@ import {extractGpuTail} from './split.mjs';
 import {gpuGroups,gpuModel,gpuProfiles,nativeExperts,windowsRange} from './gpu-model.mjs';
 import {validateLayout,digest as fileDigest} from './layout.mjs';
 import {limit,send} from './peer.mjs';
-import {indexDigest,indexName,indexText,layerIndex} from './layer-files.mjs';
+import {indexDigest,indexFile,indexText,layerIndex} from './layer-files.mjs';
+import {checkCustomFile} from './custom-model.mjs';
 import {routed} from './network.mjs';
 
 const manifestName='manifest.json',licenseName='MISTRAL-LICENSE.md';
-const licenseHash='6fe2ba6703c7530629e338d7e6cbb5e31a3bce8140872798fd75f21f2f70d38b';
+export const licenseHash='6fe2ba6703c7530629e338d7e6cbb5e31a3bce8140872798fd75f21f2f70d38b';
 const chunkBytes=1024*1024,maxMetadata=256*1024,idleMs=600000;
 const hash=()=>createHash('sha256');
 const digest=b=>hash().update(b).digest();
@@ -321,10 +322,11 @@ async function transfer(io,root,manifest,banks,bankFn,onProgress) {
 // Only a separate, authenticated sync may create this file. Pin the exact
 // bytes on both sides and publish without replacing a pre-existing path.
 export async function prepareGpuTail(dir,profile) {
-  const {tail,files}=gpuModel(profile);
+  const {tail,files,custom}=gpuModel(profile);
   const root=await directory(dir,false);
   const dest=join(root,tail.file);
   if(!await inspect(dest)) {
+    if(custom) throw Error('Missing '+tail.file+' in '+dir);
     const spine=join(root,'spine.gguf');
     const receipt=await cacheReceipt([[spine,...files[0]]]);
     const temp=dest+'.'+randomBytes(16).toString('hex')+'.partial';
@@ -380,14 +382,14 @@ export async function receiveLayerFiles(socket,read,dir,{profile,index,assigned,
   if(assigned&&(offer.parts.some(p=>!assigned.includes(p))||
      assigned.some(p=>!held.includes(p)&&!offer.parts.includes(p))))
     throw Error('Transfer does not match the assigned layers');
-  const root=await directory(dir,true),existingIndex=await readSmall(join(root,indexName));
+  const root=await directory(dir,true),existingIndex=await readSmall(join(root,indexFile(profile)));
   if(existingIndex&&!existingIndex.equals(Buffer.from(indexText(profile))))
     throw Error('Existing layer index differs from coordinator');
   const notice=await readSmall(join(root,licenseName));
   if(notice&&!notice.equals(license)) throw Error('Existing Mistral license differs from coordinator');
   if(!notice) await publishSmall(join(root,licenseName),license);
   const {transferredBytes,reusedBytes}=await transfer(io,root,null,files,receiveBank,onProgress);
-  if(!existingIndex) await publishSmall(join(root,indexName),indexText(profile));
+  if(!existingIndex) await publishSmall(join(root,indexFile(profile)),indexText(profile));
   await io.write(ack);
   return {parts:offer.parts,transferredBytes,reusedBytes};
 }
@@ -411,7 +413,9 @@ export async function prepareLayerCache(config,tail=false,index=layerIndex(confi
   async function verify(path,bytes,sha256) {
     const key=resolve(path);
     if(checked.has(key)) return checked.get(key).verify(path,bytes,sha256);
-    checked.set(key,await cacheReceipt([[path,bytes,sha256]]));
+    const receipt=await cacheReceipt([[path,bytes,sha256]]);
+    await checkCustomFile(config.profile,path,sha256);
+    checked.set(key,receipt);
     return true;
   }
   if(tail&&!index.tail) throw Error('Tail cache requires MXFP4');

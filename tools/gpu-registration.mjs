@@ -40,6 +40,8 @@ import {phaseFormats,packedFormats,peerFormats,negotiatedFormat} from '../runtim
 import {frames,reportFrame,spread} from '../runtime/wan/run-report.mjs';
 import {shareProtocol} from '../runtime/wan/model-share.mjs';
 import {fetchDesk,shareModel} from './gpu-share.mjs';
+import {isDigest,profileId} from '../runtime/wan/custom-model.mjs';
+import {loadApproved,modelLabel} from './gpu-custom.mjs';
 
 const enroll='moenet-enroll/1',work='moenet-worker/1',cachedWork='moenet-cache/1',observed='moenet-observe/1';
 const fresh=()=>randomBytes(16).toString('hex');
@@ -59,7 +61,7 @@ const ttl=300000,residentIdleMs=300000;
 const runReports=(opts,state,peer,join=false)=>opts['no-report']?undefined:
   {dir:resolve(state,'reports'),peer,join,version:pkg.version};
 
-async function privateDir(dir) {
+export async function privateDir(dir) {
   if(!existsSync(dir)) {
     await mkdir(dir,{recursive:true,mode:0o700});
     if(windows) {
@@ -150,7 +152,7 @@ export function residentCosts(placement,sample,rows,local) {
 
 // Each target keeps its own split. The names of the first two are older.
 const dirKey={mxfp4:'mxfp4Dir','mxfp4-q8':'mxfp4Q8Dir'};
-const cacheDir=(saved,profile)=>profile==='iq2'?saved.dir:saved[dirKey[profile]]??saved.dir+'-'+profile;
+const cacheDir=(saved,profile)=>profile==='iq2'?saved.dir:saved.customDirs?.[profile]??saved[dirKey[profile]]??saved.dir+'-'+profile;
 // The head shared by the public files sits above their splits.
 const defaultHead=({head},dir)=>head===gpuModel().head?join(home,'models',head.file):join(dir,head.file);
 
@@ -282,9 +284,10 @@ export async function control(state,message) {
 }
 
 export async function startServer(opts,{modelRoot=join(home,'models','phase0'),sendFiles=sendLayers,sendLayer=sendLayerFiles,run=runSite,probe=placementDevices,prepare=prepareCache,prepareLayers=prepareLayerCache,resolveLocal=localWorkers,marks=cardMarks,testLocal=testCards,time=layerTime,log=console.log}={}) {
-  const model=gpuModel(opts.profile),{id:profile}=model;
   const state=resolve(opts.state??defaultState);
   await privateDir(state);
+  await loadApproved(state);
+  const model=gpuModel(profileId(opts.profile)),{id:profile}=model;
   const bindings=siteBindings(opts),named=Object.values(bindings);
   if(named.length&&opts.bind!==undefined) throw Error('Use --bind, or --bind-internal and --bind-external');
   // One listener per named address. A plain --bind leaves the class to the peer.
@@ -300,6 +303,7 @@ export async function startServer(opts,{modelRoot=join(home,'models','phase0'),s
   layerCosts(opts['layer-ms'],cards);
   const dir=resolve(opts['model-dir']??join(modelRoot,profile==='iq2'?'chain4':'chain4-'+profile));
   const head=resolve(opts.head??defaultHead(model,dir));
+  if(model.custom) log('Using '+modelLabel(model));
   const tls=join(state,'authority');
   const store=join(state,'workers');
   const ctl=join(state,'control.json');
@@ -313,7 +317,7 @@ export async function startServer(opts,{modelRoot=join(home,'models','phase0'),s
   const resolved=await testLocal(await resolveLocal(local),join(state,'self-test.local.json'),{log}),workers=resolved.map(workerSummary);
   const cuda=process.env.MOENET_COORDINATOR==='cuda';
   if(cuda) {
-    if(profile!=='mxfp4'||workers[0]?.backend!=='cuda') throw Error('CUDA coordinator requires a native CUDA worker and MXFP4');
+    if((model.base??profile)!=='mxfp4'||workers[0]?.backend!=='cuda') throw Error('CUDA coordinator requires a native CUDA worker and MXFP4');
     decoderDirectory(true);
     draftKernels();
   }
@@ -344,7 +348,7 @@ export async function startServer(opts,{modelRoot=join(home,'models','phase0'),s
   };
   const desk=await fetchDesk({state,save,put,get,busy:computing,log});
   function status() {
-    return {bind,elasticPool:1,historyTrial:2,qualitySuite:qualitySuiteVersion,...(named.length&&{bindings}),localPeers:links.peers.local,internetPeers:links.peers.internet,pin,dir,profile,...budget,...(cuda&&{coordinator:'cuda',draftKernels:draftKernels()}),
+    return {bind,elasticPool:1,historyTrial:2,qualitySuite:qualitySuiteVersion,...(named.length&&{bindings}),localPeers:links.peers.local,internetPeers:links.peers.internet,pin,dir,profile,...(model.custom&&{customModel:{name:model.name,base:model.base}}),...budget,...(cuda&&{coordinator:'cuda',draftKernels:draftKernels()}),
       gpuWorkers:workers,...(layerMs!==undefined&&{layerTiming:{source:opts['layer-ms']===undefined?'auto':'override',value:layerMs}}),pending:Array.from(pending.values(),p=>({...describe(p.request),ip:p.ip,expires:p.expires})),
       workers:Array.from(members,([id,m])=>({...describe(m.request),
         ...(live.get(id)?.elastic&&{elastic:true,activeDevices:live.get(id).activeDevices,available:live.get(id).available,omitted:live.get(id).omitted}),status:live.get(id)?.status??'offline',
@@ -596,7 +600,10 @@ export async function startServer(opts,{modelRoot=join(home,'models','phase0'),s
     }
     const m=members.get(id);
     if(!m) throw Error('Unknown worker');
-    if(command==='fetch') return desk.command(message);
+    if(command==='fetch') {
+      await loadApproved(state); // A model approved since this server started.
+      return desk.command({...message,model:profileId(message.model)});
+    }
     if(command==='revoke') {
       members.delete(id);
       live.get(id)?.socket.destroy();
@@ -742,7 +749,8 @@ export async function startServer(opts,{modelRoot=join(home,'models','phase0'),s
     // nothing else. Otherwise the four-file session of older releases, unchanged.
     const held=layerFiles===1&&extended?await heldLayers(dir,profile):[];
     const layers=held.length===everyLayer.length||(held.length>0&&!segmentSet(dir))?{localCards:cards.length}:undefined;
-    const reason=layers?undefined:windowsWorkers.length||member.request.linuxDevices.length>2?
+    const reason=layers?undefined:model.custom?
+      'A custom model needs one file per layer on both sites':windowsWorkers.length||member.request.linuxDevices.length>2?
       'More than one coordinator GPU or two worker GPUs need one file per layer on both sites. Run layers split':
       !segmentSet(dir)&&(await heldLayers(dir,profile)).length?
       'This worker uses the four segment files and the coordinator has only layer files. Upgrade the worker or keep the segment files':undefined;
@@ -762,7 +770,7 @@ export async function startServer(opts,{modelRoot=join(home,'models','phase0'),s
       return;
     }
     if(requested!==profile) {
-      last.set(id,'Profile mismatch. Worker must specify --profile '+profile);
+      last.set(id,'Profile mismatch. Worker must '+(model.custom?'approve '+model.name+' and ':'')+'specify --profile '+profile);
       await put(socket,{accepted:false,profile});
       return;
     }
@@ -1127,13 +1135,15 @@ export async function watchElastic(opts,{join=joinServer,sleep=pause,log=console
 }
 
 export async function joinServer(opts,{receiveFiles=receiveLayers,receiveLayer=receiveLayerFiles,run=runSite,probe=placementDevices,prepare=prepareCache,prepareLayers=prepareLayerCache,resolveLocal=localWorkers,marks=cardMarks,testLocal=testCards,time=layerTime,peerOptions,discover=discoverLinuxGpus,log=console.log}={}) {
-  const model=gpuModel(opts.profile),{id:profile}=model;
-  const modelDir=opts['model-dir']===undefined?undefined:resolve(opts['model-dir']);
   const state=resolve(opts.state??defaultState);
   await privateDir(state);
+  await loadApproved(state);
+  const model=gpuModel(profileId(opts.profile)),{id:profile}=model;
+  const modelDir=opts['model-dir']===undefined?undefined:resolve(opts['model-dir']);
   const tls=join(state,'worker-tls'),enrollment=join(state,'enrollment.json');
   const file=join(state,'site.local.json');
   if(opts['allow-inference']&&opts['sync-only']) throw Error('Choose sync only or allow inference');
+  if(model.custom) log('Using '+modelLabel(model));
   const cacheOnly=Boolean(opts['cache-only']),resident=Boolean(opts.resident);
   const fullSync=Boolean(opts['full-cache']);
   const tail=Boolean(opts.tail),tailSync=tail&&Boolean(opts['sync-only']);
@@ -1179,7 +1189,8 @@ export async function joinServer(opts,{receiveFiles=receiveLayers,receiveLayer=r
     // Keep the original IQ2 directory and credentials when changing profiles.
     saved={...advertise,pin:opts.pin.toLowerCase(),request,
       dir:profile==='iq2'&&modelDir?modelDir:join(state,'chain4')};
-    if(profile!=='iq2'&&modelDir) saved[dirKey[profile]]=modelDir;
+    if(model.custom&&modelDir) saved.customDirs={[profile]:modelDir};
+    else if(profile!=='iq2'&&modelDir) saved[dirKey[profile]]=modelDir;
     await save(enrollment,saved);
   }
   const {request,host,port,pin}=saved;
@@ -1215,6 +1226,7 @@ export async function joinServer(opts,{receiveFiles=receiveLayers,receiveLayer=r
   // Offer layer files unless this folder has only the four segment files. An
   // older coordinator ignores the offer.
   const held=await heldLayers(dir,profile),offered=held.length>0||(!cacheOnly&&!segmentSet(dir));
+  if(!offered&&model.custom) throw Error('A custom model needs its layer files. '+dir+' has the four segment files of another model');
   if(!offered&&(many||opts.layers)) throw Error('This session needs one file per layer. Run layers split --profile '+profile+' --from '+dir);
   if(!existsSync(file)) {
     const {socket,read}=await dial(target,pin,undefined,false,source);
@@ -1256,12 +1268,16 @@ export async function joinServer(opts,{receiveFiles=receiveLayers,receiveLayer=r
       ...(offered&&!elastic&&{chain:1}),...(peers&&{peerLinks:1}),...(ownMarks&&{marks:ownMarks}),
       batch:{rows:maxRows,depth:maxPipeline,drafts:maxGpuDraft,ahead:1}});
     const accepted=await get(read);
+    if((accepted.profile??'iq2')!==profile&&isDigest(accepted.profile))
+      throw Error('The coordinator uses custom model '+accepted.profile+'. To take part, get its moenet-model.json from its owner, run model approve FILE and start with --profile '+accepted.profile);
+    if((accepted.profile??'iq2')!==profile&&model.custom)
+      throw Error('The coordinator does not use '+modelLabel(model)+'. Start it with the same --profile'+(accepted.profile?', now it has '+String(accepted.profile).slice(0,40).replace(/[^\w.-]/g,' '):''));
     if((accepted.profile??'iq2')!==profile)
       throw Error('Profile mismatch. Start both server and worker with the same --profile');
     if(accepted.reason) throw Error('Refused by the coordinator. '+String(accepted.reason).slice(0,300));
     const layers=offered&&accepted.layerFiles===1;
     if(!layers&&accepted.accepted) {
-      if(many||opts.layers||(fullSync&&linuxCount!==2)) throw Error('The coordinator does not use one file per layer. Upgrade it and run layers split there');
+      if(many||model.custom||opts.layers||(fullSync&&linuxCount!==2)) throw Error('The coordinator does not use one file per layer. Upgrade it and run layers split there');
       if(cacheOnly&&held.length&&!segmentSet(dir)) throw Error('The coordinator uses the four segment files and '+dir+' has only layer files. Upgrade the coordinator or run layers split there');
     }
     const windowsWorkers=layers?accepted.windowsWorkers:[],canChain=layers&&accepted.chain===1;

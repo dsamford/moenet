@@ -18,7 +18,7 @@ On the coordinator, with its server running, in a second terminal:
 
 | Option | Meaning |
 | --- | --- |
-| `--model` | `flash`, `iq2`, `mxfp4` or `mxfp4-q8`. The Nano models need [one file per layer](layer-files.md) on the worker. |
+| `--model` | `flash`, `iq2`, `mxfp4`, `mxfp4-q8`, or the digest of a [custom model](custom-models.md) that both owners approved. The Nano models need [one file per layer](layer-files.md) on the worker. |
 | `--parts` | `all` (default), or a list such as `spine,mtp,1-12,tail`. Layers count from 1. The license and the layout file always come along. |
 | `--model-dir` | Destination on the coordinator. It needs a file system with hard links, such as NTFS. |
 | `--max-mbps N` | Speed limit in Mbit/s. Each site can set its own, the lower one applies. |

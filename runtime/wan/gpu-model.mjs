@@ -57,20 +57,31 @@ for(const model of targets) {
   Object.freeze(model);
 }
 
+// Fine-tunes that the operator of this machine approved, see custom-model.mjs.
+// Their id is the whole SHA-256 of their manifest.
+const custom=new Map();
+export const customModels=()=>[...custom.values()];
+export function addCustomModel(model) {
+  if(!/^[a-f0-9]{64}$/.test(model.id)||model.sha256!==model.id||targets.some(m=>m.sha256===model.id)||custom.has(model.id)) throw Error('Invalid custom model');
+  custom.set(model.id,model);
+  return model;
+}
+export const forgetCustomModels=()=>custom.clear();
+
 export function targetByHash(hash) {
-  const target=targets.find(model=>model.sha256===hash);
+  const target=targets.find(model=>model.sha256===hash)??custom.get(hash);
   if(!target) throw Error('Unknown Nano model identity');
   return target;
 }
 
 export function gpuModel(profile='iq2') {
-  const model=targets.find(m=>m.id===profile);
+  const model=targets.find(m=>m.id===profile)??custom.get(profile);
   if(!model) throw Error('Expected model profile '+targets.map(m=>m.id).join(', '));
   return model;
 }
 
 // Reports and references name the head that belongs to their target.
-export const headByModel=hash=>(targets.find(m=>m.sha256===hash)??iq2).head;
+export const headByModel=hash=>(targets.find(m=>m.sha256===hash)??custom.get(hash)??iq2).head;
 
 export const gpuProfiles=Object.freeze(targets.map(m=>m.id));
 // Both MXFP4 files have the same layers and sizes, so they share the placement

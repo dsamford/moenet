@@ -354,7 +354,9 @@ export function render(report) {
   for(const p of sites) if(p.error) out.push('  Error on '+siteName(p)+' in phase '+p.error.phase+': '+[p.error.reason?.replaceAll('-',' ')??'no reason given',
     p.error.worker===null?null:'worker W'+p.error.worker,p.error.code].filter(Boolean).join(', '));
   for(const p of sites) for(const d of p.dropped) out.push('  Left out on '+siteName(p)+': '+leftOut(d));
-  out.push('  '+[o.profile,o.rows+' rows','pipeline '+o.pipeline,'draft '+drafting(o),'return '+(o.returnMode??'full'),
+  const {customModel,baseModel,modelSha256}=(main??sites[0]).software??{};
+  if(customModel) out.push('  Custom model '+customModel+', a fine-tune of '+baseModel+'. Its quality is not that of '+baseModel,'    SHA-256 '+modelSha256);
+  out.push('  '+[customModel??o.profile,o.rows+' rows','pipeline '+o.pipeline,'draft '+drafting(o),'return '+(o.returnMode??'full'),
     'layers '+(o.layerCounts?.length?o.layerCounts:sites.flatMap(p=>p.gpus.map(g=>g.layers))).join('/'),'request '+(o.request??'-')].join(', '));
   if(r) out.push('Speed','  Prompt '+r.promptTokens+' tokens, '+f(s.speed.promptTokensPerSecond)+' tok/s (steady '+f(s.speed.promptSteadyTokensPerSecond)+')',
     '  Output '+r.outputTokens+' tokens, '+f(s.speed.outputTokensPerSecond)+' tok/s'+(r.stop?', stop '+r.stop:''),
@@ -416,7 +418,7 @@ export const relayText=r=>relayWords[r]??'a direct connection was not possible';
 export function workloadDifferences(a,b) {
   const facts=r=>{
     const main=r.sites.find(p=>p.role==='coordinator')??r.sites[0];
-    const out={profile:main.options?.profile,model:main.software?.modelSha256,'draft head':main.software?.headSha256};
+    const out={profile:main.software?.customModel??main.options?.profile,model:main.software?.modelSha256,'draft head':main.software?.headSha256};
     for(const g of r.sites.flatMap(p=>p.gpus)) Object.assign(out,{['W'+g.index+' backend']:g.backend,['W'+g.index+' kernel path']:g.path,
       ['W'+g.index+' expert format']:g.experts,['W'+g.index+' library']:g.librarySha256});
     // Reports from before the choice existed used float32.

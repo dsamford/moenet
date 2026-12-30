@@ -12,7 +12,7 @@ import {gpuModel} from '../runtime/wan/gpu-model.mjs';
 import {routed} from '../runtime/wan/network.mjs';
 import {checkFile,outputHeader,parseHeader,writeAll} from '../runtime/wan/split.mjs';
 import {prepareGpuTail,publishSmall,transferDirectory,transferFile} from '../runtime/wan/gpu-transfer.mjs';
-import {indexName,indexText,layerBlocks,layerFile,layerIndex,licenseName,parseLayers,segmentOf} from '../runtime/wan/layer-files.mjs';
+import {indexFile,indexText,layerBlocks,layerFile,layerIndex,licenseName,parseLayers,segmentOf} from '../runtime/wan/layer-files.mjs';
 
 const chunkBytes=8*1024**2;
 const gib=n=>(n/2**30).toFixed(1)+' GiB';
@@ -27,14 +27,14 @@ async function present(path,bytes,sha256) {
   return true;
 }
 
-async function room(dir,needed,log) {
+export async function room(dir,needed,log) {
   const fs=await statfs(dir),free=fs.bsize*fs.bavail;
   log('Disk space needed: '+gib(needed)+' ('+needed+' bytes), free: '+gib(free));
   if(free<needed) throw Error('Insufficient disk space: '+(needed-free)+' bytes short');
 }
 
 // Order inside a file follows the source. Reads one tensor span at a time.
-function layerRows(src,part) {
+export function layerRows(src,part) {
   const blocks=new Set(layerBlocks(part));
   const rows=src.tensors.filter(t=>blocks.has(Number(/^blk\.(\d+)\./.exec(t.name)?.[1])));
   for(const b of blocks) {
@@ -45,7 +45,7 @@ function layerRows(src,part) {
   return rows;
 }
 
-async function copyLayer(source,src,rows,handle) {
+export async function copyLayer(source,src,rows,handle) {
   const hash=createHash('sha256'),head=outputHeader(src,rows),buffer=Buffer.allocUnsafe(chunkBytes);
   let bytes=head.length;
   hash.update(head);
@@ -63,7 +63,7 @@ async function copyLayer(source,src,rows,handle) {
 }
 
 // Publish under the final name only after the stored bytes match the pin.
-async function publish(path,bytes,sha256,fill) {
+export async function publish(path,bytes,sha256,fill) {
   const temp=path+'.'+randomBytes(8).toString('hex')+'.partial';
   const handle=await open(temp,'wx',0o600);
   try {
@@ -139,14 +139,14 @@ async function complete(profile,from,dir,log) {
 }
 
 export async function writeIndex(profile,dir) {
-  const path=join(dir,indexName),text=indexText(profile);
+  const name=indexFile(profile),path=join(dir,name),text=indexText(profile);
   if(!existsSync(path)) await publishSmall(path,text);
-  else if(await readFile(path,'utf8')!==text) throw Error('Wrong '+indexName+' in '+dir+'. Remove it or use another folder');
+  else if(await readFile(path,'utf8')!==text) throw Error('Wrong '+name+' in '+dir+'. Remove it or use another folder');
 }
 
 export async function verifyLayers({profile,dir,parts=everyLayer,index=layerIndex(profile),log=()=>{}}) {
-  const path=join(dir,indexName);
-  if(existsSync(path)&&await readFile(path,'utf8')!==indexText(profile)) throw Error('Wrong '+indexName);
+  const path=join(dir,indexFile(profile));
+  if(existsSync(path)&&await readFile(path,'utf8')!==indexText(profile)) throw Error('Wrong '+indexFile(profile));
   const files=[...parts.map(p=>index.layers[p]),...(index.tail&&existsSync(join(dir,index.tail.file))?[index.tail]:[])];
   for(const {file,bytes,sha256} of files) {
     if(!existsSync(join(dir,file))) throw Error('Missing '+file);
