@@ -42,7 +42,8 @@ import {RunReporter} from './gpu-report.mjs';
 import {heartbeat} from '../runtime/wan/heartbeat.mjs';
 import {lockWorker} from '../runtime/wan/worker-lock.mjs';
 import {flashAlpn,flashDesk,flashWaitMs,enrolledLink} from '../runtime/wan/flash-enrolled.mjs';
-import {flashRoute,flashShort,runFlashSite} from '../runtime/wan/flash-runtime.mjs';
+import {flashProbe,flashRoute,flashShort,runFlashSite} from '../runtime/wan/flash-runtime.mjs';
+import {qualifyFlashSite} from '../runtime/wan/flash-qualification.mjs';
 import {flashResident} from '../runtime/wan/flash-resident.mjs';
 import {enrolledFlashConfig,savedFlashLimits} from '../runtime/wan/flash-budget.mjs';
 
@@ -294,9 +295,9 @@ export function approveFlash(session,config,coordinator) {
   if(config.approvedFingerprint!==session.fingerprint) throw Error('The site has not approved this route fingerprint');
 }
 
-const flashReporter=(state,coordinator,peer,log)=>{
+const flashReporter=(state,site,sites,peer,log)=>{
   const {dir,version}=runReports({},state,peer);
-  return new RunReporter({dir,version,peer,site:Number(!coordinator),role:coordinator?'coordinator':'worker',slots:maxWorkerSlots,print:true,log});
+  return new RunReporter({dir,version,peer,site,sites,role:site?'worker':'coordinator',slots:maxWorkerSlots,print:true,log});
 };
 
 // The worker's side of a Flash session. It needs an enrollment and nothing else:
@@ -307,7 +308,9 @@ const flashReporter=(state,coordinator,peer,log)=>{
 export async function joinFlash({state=defaultState,config,snapshot,options,keep=false,signal,onResult,reports=true},{run=runFlashSite,beating,lock,marks=cardMarks,log=console.error,waitMs=flashWaitMs,retryMs=1000}={}) {
   const {session,plan}=flashRoute(snapshot,options);
   approveFlash(session,config,false);
-  if(session.sites.length!==2||config.listen||config.next) throw Error('The registration port serves a Flash route of two sites');
+  if((!session.relay&&session.sites.length!==2)||config.listen||config.next)
+    throw Error('The registration port serves a Flash route of two sites or an approved relay, without private endpoints');
+  const site=session.sites.find(s=>s.id===config.site),version=session.relay?2:1;
   const {request,host,port,pin}=await json(join(state,'enrollment.json')).catch(cause=>{throw Error('Enroll this machine first, as for Nano',{cause});});
   const unlock=await lockWorker(state,'Flash',{log,...lock});
   const ended=()=>signal?.aborted;
@@ -315,7 +318,7 @@ export async function joinFlash({state=defaultState,config,snapshot,options,keep
   // During a request the coordinator is told first, and both sites save a report.
   const stop=()=>path?.shared&&path.abort?path.abort(Error('GPU run stopped')):path?.socket.destroy();
   signal?.addEventListener('abort',stop);
-  const recorder=reports?flashReporter(resolve(state),false,true,log):undefined;
+  const recorder=reports?flashReporter(resolve(state),session.sites.indexOf(site),session.sites.length,true,log):undefined;
   async function register(until=signal) {
     // While reconnecting, path still names the previous connection. Cancel the
     // new socket even in TLS setup, before the first registration reply arrives.
@@ -328,12 +331,13 @@ export async function joinFlash({state=defaultState,config,snapshot,options,keep
       ({socket,read}=await dial({host,port,signal:pending.signal},pin,keys,false,undefined,undefined,flashAlpn).catch(cause=>{
         throw /application.protocol/i.test(cause.message+cause.code)?Error('The coordinator does not support Flash on its registration port',{cause}):cause;
       }));
-      ownMarks??=await marks({boundCards:session.sites[1].cards},pin);
+      ownMarks??=await marks({boundCards:site.cards},pin);
       closed++;
-      await put(socket,{id:workerId(request),site:config.site,fingerprint:session.fingerprint,version:1,marks:ownMarks,...(recorder&&{report:1})});
-      const {accepted,reason,report}=await get(read);
+      await put(socket,{id:workerId(request),site:config.site,fingerprint:session.fingerprint,version,marks:ownMarks,...(recorder&&{report:1})});
+      const {accepted,reason,report,version:agreed}=await get(read);
       closed=0;
       if(accepted!==true) throw Error('Refused by the coordinator. '+String(reason??'').slice(0,300));
+      if(agreed!==version) throw Error('Incompatible Flash enrollment protocol');
       const link=await classifyLink(socket,read,{bindings:{},peers:await operatorPeers(state,{})},[pin,pin.slice(0,16)],false);
       until?.throwIfAborted();
       log('Link to the coordinator: '+describeLink(link)+'.'+(idleFrom===undefined?' Loading the cards.':''));
@@ -387,8 +391,9 @@ export async function joinFlash({state=defaultState,config,snapshot,options,keep
   }
   try {
     config=enrolledFlashConfig(config,plan,await savedFlashLimits(state));
+    const qualification=await qualifyFlashSite({config,plan,state,signal,probe:flashProbe,log});
     await register();
-    const result=await run(config,snapshot,options,{path,...(keep&&{again})});
+    const result=await run(config,snapshot,options,{path,qualification,...(keep&&{again})});
     if(!keep) return result;
     if(!finished&&!released&&!ended()) throw Error('No Flash request was finished');
     return {finished};
@@ -701,7 +706,7 @@ export async function startServer(opts,{modelRoot=join(home,'models','phase0'),s
   const flash=flashDesk({put,get,beat,beating,log,
     run:(config,snapshot,options,dependencies)=>runFlash(config,snapshot,options,{...dependencies,pool,owner:config.worker}),
     // Asked once without a peer, for whether this site makes reports at all.
-    reports:peer=>opts['no-report']?undefined:peer===undefined||flashReporter(state,true,peer,log),
+    reports:(peer,sites)=>opts['no-report']?undefined:peer===undefined||flashReporter(state,0,sites,peer,log),
     prove(socket,id) {
       const cert=socket.authorized&&socket.getPeerX509Certificate();
       if(!cert||!cert.checkHost(clientName,{subject:'never',wildcards:false})||members.get(id)?.fingerprint!==sha(cert.raw))
@@ -720,9 +725,11 @@ export async function startServer(opts,{modelRoot=join(home,'models','phase0'),s
     const config=enrolledFlashConfig(local,plan,budget.vramLimitBytes,resolved);
     const entry=flash.pick(session,config);
     config.worker=entry.id;
+    if(entry.entries) config.workers=Object.fromEntries(entry.entries.map(e=>[e.site,e.id]));
     if(running) throw Error('Release the loaded session before a Flash session');
     running='flash';
-    const run={id:fresh(),worker:entry.id,fingerprint:session.fingerprint,status:'running'};
+    const run={id:fresh(),worker:entry.id,...(entry.entries&&{workers:entry.entries.map(e=>e.id)}),
+      fingerprint:session.fingerprint,status:'running'};
     const admitted=Promise.withResolvers();
     const task=(async()=>{
       const fd=await open(out,'wx',0o600);
@@ -797,14 +804,14 @@ export async function startServer(opts,{modelRoot=join(home,'models','phase0'),s
       members.delete(id);
       live.get(id)?.socket.destroy();
       await Promise.all([flash.drop(id,'revoked'),save(file,{request:m.request,revoked:true})]);
-      if(pool.status()?.worker===id) {
+      if(pool.owns(id)) {
         await flashTask;
         await pool.release(id);
       }
       return 'Revoked '+id;
     }
     if(command==='release') {
-      if(pool.status()?.worker===id&&running==='flash') throw Error('Flash session is running');
+      if(pool.owns(id)&&running==='flash') throw Error('Flash session is running');
       if(flash.has(id)) {
         if(flash.status().some(w=>w.id===id&&w.status==='running')) throw Error('Flash session is running');
         await Promise.all([flash.drop(id,'released'),pool.release(id)]);

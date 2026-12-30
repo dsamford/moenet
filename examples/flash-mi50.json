@@ -1,0 +1,25 @@
+{
+  "context": 1048576,
+  "mtp": true,
+  "include": ["p620"],
+  "sites": [
+    {"id":"coordinator","devices":[
+      {"id":"Vulkan0","freeBytes":28197257216,"worker":{"backend":"cuda","arch":"sm_120","expertIpc":false}}
+    ]},
+    {"id":"p620","devices":[
+      {"id":"Vulkan0","freeBytes":16106127360,"totalBytes":17179869184,"worker":{"backend":"hip","arch":"gfx906","expertIpc":false}}
+    ]},
+    {"id":"lab","devices":[
+      {"id":"Vulkan0","freeBytes":16106127360,"totalBytes":17179869184,"worker":{"backend":"sycl","arch":"intel_gpu_bmg_g21","expertIpc":false}},
+      {"id":"Vulkan1","freeBytes":33285996544,"totalBytes":34359738368,"worker":{"backend":"sycl","arch":"intel_gpu_bmg_g31","expertIpc":false}},
+      {"id":"Vulkan2","freeBytes":24696061952,"totalBytes":25769803776,"worker":{"backend":"cuda","arch":"sm_89","expertIpc":false}},
+      {"id":"Vulkan3","freeBytes":24696061952,"totalBytes":25769803776,"worker":{"backend":"sycl","arch":"intel_gpu_bmg_g21","expertIpc":false}},
+      {"id":"Vulkan4","freeBytes":33664364544,"totalBytes":34359738368,"worker":{"backend":"hip","arch":"gfx1201","expertIpc":true}},
+      {"id":"Vulkan5","freeBytes":33664364544,"totalBytes":34359738368,"worker":{"backend":"hip","arch":"gfx1201","expertIpc":true}},
+      {"id":"Vulkan6","freeBytes":33664364544,"totalBytes":34359738368,"worker":{"backend":"hip","arch":"gfx1201","expertIpc":true}},
+      {"id":"Vulkan7","freeBytes":33664364544,"totalBytes":34359738368,"worker":{"backend":"hip","arch":"gfx1201","expertIpc":true}},
+      {"id":"Vulkan8","freeBytes":33664364544,"totalBytes":34359738368,"worker":{"backend":"hip","arch":"gfx1201","expertIpc":true}},
+      {"id":"Vulkan9","freeBytes":33664364544,"totalBytes":34359738368,"worker":{"backend":"hip","arch":"gfx1201","expertIpc":true}}
+    ]}
+  ]
+}

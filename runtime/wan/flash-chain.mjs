@@ -3,6 +3,8 @@
 import {createHash,randomBytes} from 'node:crypto';
 import {batchRows,contextSize,gpuDraftWindow} from './context.mjs';
 import {lanes,pipelineDepth} from './lanes.mjs';
+import {siteRelay} from './site-relay.mjs';
+import {maxBoxes} from './layer-files.mjs';
 import {linkFormat,openHeader} from './link-format.mjs';
 import {reader,validateReply} from './transport.mjs';
 import {limit,send} from './peer.mjs';
@@ -18,7 +20,7 @@ const count=36;
 
 // `formats` names one format per class of link, {wan,lan}. The class is measured
 // when the sites connect, so the fingerprint covers both.
-export function flashSession(plan,{manifestSha256,rows=8,pipeline=5,format='float32',formats,epoch}={}) {
+export function flashSession(plan,{manifestSha256,rows=8,pipeline=5,format='float32',formats,epoch,relay=false}={}) {
   if(plan?.model!==flashId||!plan.fits||!plan.returnHead||!plan.mtp||
      !digest.test(manifestSha256)||typeof manifestSha256!=='string'||
      !Number.isSafeInteger(epoch)||epoch<1||pipelineDepth(pipeline)<2)
@@ -43,11 +45,12 @@ export function flashSession(plan,{manifestSha256,rows=8,pipeline=5,format='floa
       arch:d.worker?.arch??null,pci:d.pci??null});
   }
   if(sites.length<2||sites[0].cards.length!==1) throw Error('Expected coordinator and worker sites');
-  if(formats!==undefined&&sites.length>2) throw Error('Only a route of two sites can measure its link. Set one "format" for a longer chain');
+  if(typeof relay!=='boolean'||(relay&&sites.length>maxBoxes+1)) throw Error('Invalid Flash relay or too many machines');
+  if(!relay&&formats!==undefined&&sites.length>2) throw Error('Only a route of two sites can measure its link. Set one "format" for a longer chain');
   // Validate every split, coverage and site-qualified device before committing.
   const ranges=Array.from({length:count},(_,i)=>expertRanges(plan,i+1).map(r=>[r.device,r.firstExpert,r.experts]));
   const route={version:1,model:flashId,revision:flashRevision,manifestSha256,epoch,context,
-    rows,pipeline,format,rollback,mtpDepth:flashGeometry.mtpDepth,sites,ranges};
+    rows,pipeline,format,rollback,mtpDepth:flashGeometry.mtpDepth,sites,ranges,...(relay&&{relay:true})};
   return {...route,fingerprint:hash(JSON.stringify(route)).toString('hex')};
 }
 
@@ -58,31 +61,35 @@ export function flashLinkSession(session,kind) {
 // A fresh nonce traverses all sites before the coordinator sees an ACK.
 // The authenticated peer at each end must agree on the edge ordinal too.
 const flashProtocols=['moenet-chain/1',flashAlpn];
-export async function flashHandshake(session,index,up,down,timeout=600000,read=socket=>reader(socket,true)) {
+export async function flashHandshake(session,index,up,down,timeout=600000,read=socket=>reader(socket,true),destination) {
   const {fingerprint,...identity}=session;
   if(fingerprint!==hash(JSON.stringify(identity)).toString('hex')) throw Error('Modified Flash session');
-  if(!session.sites[index]||Boolean(up)!==(index!==0)||Boolean(down)!==(index+1<session.sites.length))
+  // Relay spokes each authenticate their own ordinal and nonce. Legacy chains
+  // still carry a single nonce through every intermediate worker.
+  const relay=session.relay===true,edge=relay?destination:index+1;
+  if(!session.sites[index]||Boolean(up)!==(index!==0)||Boolean(down)!==(relay?index===0:index+1<session.sites.length)||
+     (relay&&(!Number.isInteger(edge)||edge<1||!session.sites[edge]||(index&&edge!==index))))
     throw Error('Incorrect Flash chain endpoints');
   for(const socket of [up,down].filter(Boolean)) {
-    if(!socket.authorized||!flashProtocols.includes(socket.alpnProtocol)||socket.getProtocol()!=='TLSv1.3')
+    if(!socket.authorized||!flashProtocols.includes(socket.alpnProtocol)||(relay&&socket.alpnProtocol!==flashAlpn)||socket.getProtocol()!=='TLSv1.3')
       throw Error('Flash links require authenticated chain TLS');
   }
   const readUp=up&&read(up),readDown=down&&read(down);
-  const msg=(tag,edge,nonce)=>Buffer.concat([Buffer.from(tag),Buffer.from([edge]),
+  const msg=(tag,edge,nonce)=>Buffer.concat([Buffer.from(tag+(relay?'2':'1')),Buffer.from([edge]),
     Buffer.from(session.fingerprint,'hex'),nonce]);
   try {
     let nonce=randomBytes(16);
     if(up) {
       const hello=await limit(readUp(53),timeout);
       nonce=hello.subarray(37);
-      if(!hello.equals(msg('FLH1',index,nonce))) throw Error('Flash route or manifest mismatch');
+      if(!hello.equals(msg('FLH',index,nonce))) throw Error('Flash route or manifest mismatch');
     }
     if(down) {
-      await limit(send(down,msg('FLH1',index+1,nonce)),timeout);
+      await limit(send(down,msg('FLH',edge,nonce)),timeout);
       const ack=await limit(readDown(53),timeout);
-      if(!ack.equals(msg('FLA1',index+1,nonce))) throw Error('Flash downstream route mismatch');
+      if(!ack.equals(msg('FLA',edge,nonce))) throw Error('Flash downstream route mismatch');
     }
-    if(up) await limit(send(up,msg('FLA1',index,nonce)),timeout);
+    if(up) await limit(send(up,msg('FLA',index,nonce)),timeout);
     return {readUp,readDown,up,down};
   } catch(e) {up?.destroy(); down?.destroy(); throw e;}
 }
@@ -119,26 +126,29 @@ export const flashPipeReader=pipe=>reader({
 // prompt frames in flight. Only the final site normalizes the return stream.
 // Intermediate sites relay the encoded reply unchanged to avoid rounding twice.
 export async function serveFlashHop(session,index,links,stages,{pipe,timeout=600000}={}) {
-  const {up,down,readUp,readDown,leave,control,recorder}=links,source=up??pipe;
-  const queues=lanes(),cursor=flashCursor(session),tx=queues.lane(),rx=queues.lane(),reply=queues.lane();
+  const {up,down,readUp,readDown,leave,relays,control,recorder}=links,source=up??pipe;
+  const queues=lanes(),cursor=flashCursor(session),reply=queues.lane();
   const input=readUp??flashPipeReader(pipe),pending=new Set();
-  const last=!down;
+  // A relayed intermediate machine has no socket to its successor. It must
+  // still return all three streams. Only the logical tail returns one.
+  const last=session.relay?index===session.sites.length-1:!down;
+  const peers=relays??(down?[{socket:down,read:readDown,format:session.format}]:[]);
+  const relay=peers.length&&siteRelay(queues,peers);
+  const counters=peers.map((peer,i)=>peer.wire={site:index+i+1,format:peer.format,sentBytes:0,receivedBytes:0});
   linkFormat(session.format);
   let frames=0,sent=0,received=0;
   // sent/received include the decoder pipe for compatibility. Count only
   // activation frames on the network here, after packing, with their 16-byte
   // headers. Excludes handshake, heartbeat, drain and TLS/TCP overhead.
   const upstream={sentBytes:0,receivedBytes:0},downstream={sentBytes:0,receivedBytes:0};
-  // For the run report. Every interval is measured on this site's own clock and
-  // has the meaning that it has for Nano.
-  const now=()=>performance.now(),traffic=links.traffic={packMs:0,unpackMs:0,
-    get sentBytes(){return upstream.sentBytes+downstream.sentBytes;},
-    get receivedBytes(){return upstream.receivedBytes+downstream.receivedBytes;}};
-  const first=session.sites.slice(0,index).reduce((n,s)=>n+s.cards.length,0),stageEnd=[];
+  // For the run report. Every interval is measured on this site's own clock and has
+  // the meaning that it has for Nano. One meter per connection to another site.
+  const now=()=>performance.now(),first=session.sites.slice(0,index).reduce((n,s)=>n+s.cards.length,0),stageEnd=[];
+  const meters=links.traffic=(up?[upstream]:counters).map(counts=>({counts,packMs:0,unpackMs:0}));
   let previous;
-  const packed=(key,job)=>{
+  const packed=(key,format,meter,job)=>{
     const start=now(),out=job();
-    if(session.format!=='float32') traffic[key]+=now()-start;
+    if(format!=='float32') meter[key]+=now()-start;
     return out;
   };
   const abort=error=>{
@@ -152,6 +162,46 @@ export async function serveFlashHop(session,index,links,stages,{pipe,timeout=600
   const from=(part,job)=>job.catch(e=>{e.part??=part;throw e;});
   const wait=p=>limit(p,timeout);
   const bound=job=>queues.guard(wait(job));
+  function exchange(output,head,info,trace) {
+    const meter=peer=>meters[up?0:peers.indexOf(peer)];
+    const submit=(peer,batch,previous)=>peer.uplink(async()=>{
+      const result=await batch;
+      const dispatched=trace.ready;
+      const request=previous?.format===peer.format?result:packed('packMs',peer.format,meter(peer),()=>flashCodec.packFrame(result,info.rows,false,peer.format));
+      await wait(send(peer.socket,request));
+      if(peer===peers[0]) Object.assign(trace,{dispatched,flushed:now()});
+      sent+=request.length;
+      downstream.sentBytes+=request.length;
+      peer.wire.sentBytes+=request.length;
+    });
+    const collect=(peer,next,written)=>peer.downlink(async()=>{
+      await written;
+      const header=await wait(peer.read(16)),answering=now(),ack=openHeader(header);
+      if(!ack.head.equals(head)||ack.format!==peer.format) throw Error('Wrong Flash reply or order');
+      const tail=!next;
+      const n=flashCodec.wireSize(info.rows,tail,peer.format);
+      const data=await wait(peer.read(n-16)),complete=now();
+      received+=n;
+      downstream.receivedBytes+=n;
+      peer.wire.receivedBytes+=n;
+      // Preserve packed frames across equal links. A private chain also
+      // passes the tail reply upstream without quantizing a second time.
+      if(up||next?.format===peer.format) return {reply:Buffer.concat([header,data])};
+      const result=packed('unpackMs',peer.format,meter(peer),()=>flashCodec.unpackFrame(ack.head,data,info.rows,tail,peer.format));
+      validateReply(head,result,flashCodec.wireSize(info.rows,tail,'float32'));
+      if(tail) {
+        const finished=now(),{arrived,dispatched,flushed}=trace;
+        // With several sites `replyMs` is the whole way through all of them.
+        recorder?.batch({seq:info.seq,pos:info.pos,rows:info.rows,at:arrived,workers:trace.workers,inFlight:trace.inFlight,
+          queueMs:trace.begun-arrived,localMs:dispatched-arrived,writeMs:flushed-dispatched,replyMs:complete-flushed,
+          tailMs:complete-answering,checkMs:finished-complete,
+          ...(previous!==undefined&&{gapMs:arrived-previous,cycleMs:finished-previous})});
+        previous=finished;
+      }
+      return {reply:result};
+    });
+    return relay(output,{submit,collect});
+  }
   const local=stages.map((stage,i)=>{
     const run=queues.lane();
     return (previous,info,trace)=>run(async()=>{
@@ -170,6 +220,8 @@ export async function serveFlashHop(session,index,links,stages,{pipe,timeout=600
     });
   });
   try {
+    if(session.relay&&(index===0?(up||down||peers.length!==session.sites.length-1):(!up||peers.length)))
+      throw Error('Incorrect Flash relay endpoints');
     const cards=session.sites[index].cards;
     if(stages.length!==cards.length||stages.some((s,i)=>s.id!==cards[i].id))
       throw Error('Incorrect local Flash stage order');
@@ -182,52 +234,22 @@ export async function serveFlashHop(session,index,links,stages,{pipe,timeout=600
       const info=cursor(head);
       const bytes=flashCodec.wireSize(info.rows,false,format);
       const body=await bound(input(bytes-16));
-      const arrived=now(),inFlight=pending.size+1,trace={ready:arrived,workers:[]};
-      const frame=up?packed('unpackMs',()=>flashCodec.unpackFrame(head,body,info.rows,false,format)):
-        flashCodec.unpackFrame(head,body,info.rows,false,format);
+      const arrived=now(),trace={arrived,ready:arrived,inFlight:pending.size+1,workers:[]};
+      const unpack=()=>flashCodec.unpackFrame(head,body,info.rows,false,format);
+      const frame=up?packed('unpackMs',format,meters[0],unpack):unpack();
       validateReply(head,frame,flashCodec.wireSize(info.rows,false,'float32'));
       received+=bytes;
       if(up) upstream.receivedBytes+=bytes;
       frames++;
       const output=local.reduce((p,stage)=>stage(p,info,trace),Promise.resolve(frame));
-      let dispatched,flushed;
-      const written=tx(async()=>{
-        const result=await output;
-        if(!down) return packed('packMs',()=>flashCodec.packFrame(result,info.rows,true,session.format));
-        dispatched=trace.ready;
-        const request=packed('packMs',()=>flashCodec.packFrame(result,info.rows,false,session.format));
-        await wait(send(down,request));
-        flushed=now();
-        sent+=request.length;
-        downstream.sentBytes+=request.length;
-      });
-      const returning=rx(async()=>{
-        const end=await written;
-        if(last) return end;
-        const header=await wait(readDown(16));
-        const answering=now();
-        const ack=openHeader(header);
-        if(!ack.head.equals(head)||ack.format!==session.format) throw Error('Wrong Flash reply or order');
-        const n=flashCodec.wireSize(info.rows,true,session.format);
-        const data=await wait(readDown(n-16));
-        const complete=now();
-        received+=n;
-        downstream.receivedBytes+=n;
-        if(up) return Buffer.concat([header,data]);
-        const result=packed('unpackMs',()=>flashCodec.unpackFrame(ack.head,data,info.rows,true,session.format));
-        validateReply(head,result,flashCodec.wireSize(info.rows,true,'float32'));
-        const finished=now();
-        recorder?.batch({seq:info.seq,pos:info.pos,rows:info.rows,at:arrived,workers:trace.workers,inFlight,
-          queueMs:trace.begun-arrived,localMs:dispatched-arrived,writeMs:flushed-dispatched,replyMs:complete-flushed,
-          tailMs:complete-answering,checkMs:finished-complete,
-          ...(previous!==undefined&&{gapMs:arrived-previous,cycleMs:finished-previous})});
-        previous=finished;
-        return result;
-      });
+      const returning=relay&&exchange(output,head,info,trace);
       const done=reply(async()=>{
-        const result=await returning;
-        // Stop before the write. Its callback can overlap the way back.
-        if(up&&!down) {
+        let result;
+        if(returning) result=(await returning).reply;
+        else {
+          const own=await output;
+          result=packed('packMs',session.format,meters[0],()=>flashCodec.packFrame(own,info.rows,last,session.format));
+          // Stop before the write. Its callback can overlap the way back.
           const sending=now();
           recorder?.batch({seq:info.seq,pos:info.pos,rows:info.rows,at:arrived,workers:trace.workers,
             heldMs:sending-arrived,replyQueueMs:sending-trace.ready});
@@ -241,14 +263,15 @@ export async function serveFlashHop(session,index,links,stages,{pipe,timeout=600
     }
     await Promise.all(pending);
     if(!frames) throw Object.assign(Error('Empty Flash session'),{part:'decoder'});
-    if(down) {
-      await wait(send(down,stop(frames)));
-      if(!(await wait(readDown(16))).equals(stop(frames))) throw Error('Incomplete Flash drain');
-    }
+    await Promise.all(peers.map(async peer=>{
+      await wait(send(peer.socket,stop(frames)));
+      if(!(await wait(peer.read(16))).equals(stop(frames))) throw Error('Incomplete Flash drain');
+    }));
     if(up) await wait(send(up,stop(frames)));
     return {frames,sent,received,wire:{
-      sentBytes:traffic.sentBytes,receivedBytes:traffic.receivedBytes,
-      upstream,downstream
+      sentBytes:upstream.sentBytes+downstream.sentBytes,
+      receivedBytes:upstream.receivedBytes+downstream.receivedBytes,
+      upstream,downstream,...(relays&&{peers:counters})
     }};
   } catch(e) {abort(e); throw queues.error;} finally {if(control) control.abort=undefined;}
 }

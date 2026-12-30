@@ -34,7 +34,7 @@ const starts=new Set([16,53]);
 
 // Bytes behind the header of a model frame.
 function bodySize(raw,returns) {
-  if(raw.toString('latin1',0,4)==='FLE1') return 0;
+  if(/^FL(?:E1|C2)$/.test(raw.toString('latin1',0,4))) return 0;
   const {format,head}=openHeader(raw),packed=head.readUInt32LE(12);
   const rows=head.toString('latin1',0,4)==='MSG2'?(packed&63)+1:packed&65535;
   return flashCodec.wireSize(rows,returns,format)-16;
@@ -79,7 +79,7 @@ function framing(path,read,returns) {
           }
           if(frame.kind===frames.ask&&frame.value) throw Object.assign(Error('The other GPU site failed'),{cut:true});
           if(frame.kind===frames.part) {
-            path.part=takePart(frame,read);
+            path.part=takePart(frame,read,path.site);
             await path.part;
             throw Error('The other GPU site failed');
           }
@@ -166,7 +166,7 @@ export function flashDesk({put,get,prove,classify,busy,beat,beating,run,log,load
   async function worker(socket,read) {
     const {id,site:name,fingerprint,version,marks,report}=await get(read);
     prove(socket,id);
-    if(version!==1||typeof name!=='string'||!site.test(name)||typeof fingerprint!=='string'||!digest.test(fingerprint))
+    if(![1,2].includes(version)||typeof name!=='string'||!site.test(name)||typeof fingerprint!=='string'||!digest.test(fingerprint))
       throw Error('Invalid Flash request');
     if(marks!==undefined&&(!Array.isArray(marks)||!marks.length||marks.length>flashMaxRemote||
        marks.some(m=>typeof m!=='string'||!/^[a-f0-9]{32}$/.test(m))||new Set(marks).size!==marks.length))
@@ -178,14 +178,14 @@ export function flashDesk({put,get,prove,classify,busy,beat,beating,run,log,load
       log('Refused Flash worker '+id+'. '+reason);
       return put(socket,{accepted:false,reason});
     }
-    const done=Promise.withResolvers(),entry={id,site:name,fingerprint,socket,status:'loading',done,marks};
+    const done=Promise.withResolvers(),entry={id,site:name,version,fingerprint,socket,status:'loading',done,marks};
     waiting.set(id,entry);
     socket.once('close',()=>done.resolve());
     socket.once('end',()=>done.resolve());
     try {
       // A worker of an older version offers no report and ignores the field.
       const shared=report===1&&reports()!==undefined;
-      await put(socket,{accepted:true,version:1,...(shared&&{report:1})});
+      await put(socket,{accepted:true,version,...(shared&&{report:1})});
       entry.path=enrolledLink({socket,read,link:await classify(socket,read,id),beat,beating,shared,returns:true});
       log('Flash worker '+id+' is loading route '+fingerprint);
       // get() skips heartbeats and restarts its per-read timeout at each one.
@@ -206,29 +206,46 @@ export function flashDesk({put,get,prove,classify,busy,beat,beating,run,log,load
   }
   // Only the local control interface gets here, with this operator's own files.
   function pick(session,config) {
-    if(session.sites.length!==2) throw Error('The registration port serves a Flash route of two sites');
-    const found=[...waiting.values()].filter(e=>e.fingerprint===session.fingerprint&&e.site===session.sites[1].id&&
-      (config.worker===undefined||e.id===config.worker));
-    if(!found.length) throw Error('No enrolled worker waits with this Flash route');
-    if(found.length>1) throw Error('Several workers wait with this Flash route. Name one as "worker": '+found.map(e=>e.id).join(', '));
-    if(found[0].status==='leaving') throw Error('Flash worker is leaving');
-    if(found[0].status!=='ready') throw Error('Worker '+found[0].id+' is still loading its cards');
-    return found[0];
+    if(!session.relay&&session.sites.length!==2) throw Error('The registration port serves a Flash route of two sites without relay');
+    const sites=session.sites.slice(1),pins=config.workers;
+    if(pins!==undefined&&(!session.relay||!pins||typeof pins!=='object'||Array.isArray(pins)||
+       Object.entries(pins).some(([key,id])=>!sites.some(s=>s.id===key)||typeof id!=='string'||!/^[0-9a-f]{16}$/.test(id))||
+       new Set(Object.values(pins)).size!==Object.keys(pins).length)) throw Error('Invalid Flash worker pins for this route');
+    const selected=sites.map(({id},i)=>{
+      const pin=pins&&Object.hasOwn(pins,id)?pins[id]:undefined;
+      const found=[...waiting.values()].filter(e=>e.fingerprint===session.fingerprint&&e.site===id&&
+        e.version===(session.relay?2:1)&&(pin===undefined||e.id===pin)&&(i||config.worker===undefined||e.id===config.worker));
+      if(!found.length) throw Error('No enrolled worker waits with this Flash route for '+id);
+      if(found.length>1) throw Error('Several workers wait with this Flash route. Pin the worker for '+id);
+      if(found[0].status==='leaving') throw Error('Flash worker is leaving');
+      if(found[0].status!=='ready') throw Error('Worker '+found[0].id+' is still loading its cards');
+      return found[0];
+    });
+    return session.relay?{...selected[0],entries:selected}:selected[0];
   }
   async function start(entry,config,snapshot,options) {
-    entry.path.signal.throwIfAborted();
-    if(waiting.get(entry.id)!==entry||entry.status!=='ready'||entry.socket.destroyed)
-      throw Error('Flash worker is no longer ready');
-    entry.status='running';
-    const recorder=entry.path.recorder=reports(entry.path.shared);
+    // Opening the report can yield. Reserve all participants in one turn, or
+    // none, even if someone released a non-primary member in the meantime.
+    const group=entry.entries??[entry];
+    for(const member of group) {
+      member.path.signal.throwIfAborted();
+      if(waiting.get(member.id)!==member||member.status!=='ready'||member.socket.destroyed)
+        throw Error('Flash worker is no longer ready');
+    }
+    for(const member of group) member.status='running';
+    // One report for the request, however many workers take part.
+    const recorder=entry.path.recorder=reports(group.some(m=>m.path.shared),group.length+1);
     try {
-      const result=await run(config,snapshot,options,{path:entry.path});
-      entry.done.resolve();
+      const result=await run(config,snapshot,options,{path:entry.path,paths:entry.entries?.map(e=>e.path)});
+      for(const member of group) member.done.resolve();
       return result;
     } catch(e) {
       // A mistake on this side before the handshake doesn't cost the worker its
       // loaded cards. Afterwards the connection is closed and it has to return.
-      if(entry.status==='running'&&!entry.socket.destroyed&&!entry.path.used) entry.status='ready';
+      if(group.some(m=>m.path.used)) await Promise.all(group.map(m=>m.path.leave(e.part,e)));
+      else for(const m of group) {
+        if(m.status==='running'&&!m.socket.destroyed&&!m.path.signal.aborted) m.status='ready';
+      }
       throw e;
     } finally {await recorder?.close();}
   }

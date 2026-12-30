@@ -177,13 +177,15 @@ export async function resolveWorkers(config,vulkan,{inventory=nativeInventory,fi
 }
 
 // Runs the check program with a time limit.
-export async function runCheck(args,{bin=gpuBin(),platform=process.platform,run=promisify(execFile),timeout=600000}={}) {
+export async function runCheck(args,{bin=gpuBin(),platform=process.platform,run=promisify(execFile),timeout=600000,signal}={}) {
+  signal?.throwIfAborted();
   let timer;
   // A driver that hangs can also keep a killed process from ending. Never wait for that.
   const late=new Promise((_,reject)=>{timer=setTimeout(()=>reject(Object.assign(Error('no result after '+timeout/1000+' s'),{killed:true})),timeout+2000);});
   try {
     const {stdout}=await Promise.race([late,run(join(bin,checkProgram(platform)),args,
-      {windowsHide:true,timeout,killSignal:'SIGKILL',maxBuffer:16*2**20,env:nativeEnvironment()})]);
+      {windowsHide:true,timeout,killSignal:'SIGKILL',maxBuffer:16*2**20,env:nativeEnvironment(),signal})]);
+    signal?.throwIfAborted();
     return stdout;
   } finally {clearTimeout(timer);}
 }
