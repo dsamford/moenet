@@ -267,6 +267,10 @@ for(const config of [single,dual]) test('offline audit separates parity from cov
   assert.throws(()=>check(ref));
   row.network.workers.push(last);
   assert.equal(check(ref).localParity,true);
+  // Rounded link values change hashes, so a float32 reference is no failure.
+  const rounded=evidence(row,fixture,plan,owners,ref,undefined,'int8');
+  assert.deepEqual([rounded.localParity,rounded.linkFormat,rounded.comparison.hashesComparable,rounded.comparison.tokensMatch],[null,'int8',false,true]);
+  assert.match(rounded.comparison.reason,/different link format/);
   row.prefixes[190][2]='b'.repeat(64);
   assert.equal(check(ref).localParity,false);
   // 16-row hashes are expected to differ, so tokens alone are compared.

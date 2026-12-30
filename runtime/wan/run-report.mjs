@@ -83,7 +83,7 @@ const clues=[
   ['timeout',/timed out|deadline exceeded/i],
   ['decoder-exited',/^Decoder exited/],
   ['wrong-file',/wrong (?:GPU shard|model artifact|MXFP4 output stage)|checksum mismatch|hash mismatch/i],
-  ['protocol-error',/wrong expert reply|nonfinite|wrong GPU (?:return|frame) length|wrong GPU deployment|unexpected GPU|unexpected run report|expected a run report|invalid run report|wrong run report|mismatched peer|stale peer/i],
+  ['protocol-error',/wrong expert reply|nonfinite|wrong GPU (?:return|frame) length|wrong GPU deployment|(?:wrong|unknown|invalid|nonfinite) (?:value for the )?link|unexpected GPU|unexpected run report|expected a run report|invalid run report|wrong run report|mismatched peer|stale peer/i],
   ['connection-lost',/unexpected EOF|connection (?:ended|closed)|listener closed/i]
 ];
 const lostCodes=new Set(['ECONNRESET','ECONNREFUSED','EHOSTUNREACH','ENETUNREACH','EPIPE','ERR_STREAM_DESTROYED','ERR_STREAM_PREMATURE_CLOSE']);
@@ -139,6 +139,8 @@ const link=object({from:need(int(maxSites-1)),to:need(int(maxSites-1)),
   upMbps:num(0),downMbps:num(0),batchBytes:int(),
   // Local network or internet: the result, which site decided it, and what this site said.
   network:object({class:oneOf(...linkClasses),reason:oneOf(...linkReasons),by:oneOf(...linkDeciders),own:oneOf(...linkClasses),ownReason:oneOf(...linkReasons)}),
+  // Values and headers of model frames only. A newer site can name a newer format.
+  format:word,sentBytes:int(),receivedBytes:int(),packMs:num(0),unpackMs:num(0),
   tcp:object({rttMs:num(0),minRttMs:num(0),retransmits:int(),segments:int(),outOfOrder:int()})});
 const gpu=object({index:need(int(64)),device:match(/^(Vulkan\d{1,3}|CPU)$/),name:word,backend:word,path:word,experts:word,
   arch:word,driver:word,librarySha256:hash,workerSha256:hash,firstLayer:int(64),lastLayer:int(64),layers:int(64),

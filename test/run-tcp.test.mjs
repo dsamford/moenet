@@ -100,9 +100,10 @@ test('resident reports attribute fresh TCP deltas to the worker and retain coord
     assert.deepEqual([probe.from,probe.to,probe.rttMs.start.n,probe.rttMs.end.n],[0,1,10,3]);
     if(i===2) assert.equal(probe.tcp,null);
     else assert.deepEqual([probe.tcp.segments,probe.tcp.retransmits],[60,i?1:0]);
-    if(i===2) assert.deepEqual(worker.links,[]);
+    const [link]=worker.links;
+    assert.deepEqual([link.format,link.receivedBytes,link.sentBytes],['float32',16+16*segmentRowBytes,16+16*segmentRowBytes]);
+    if(i===2) assert.equal(link.tcp,null);
     else {
-      const [link]=worker.links;
       assert.deepEqual([link.from,link.to,link.tcp.segments,link.tcp.retransmits],[1,0,i?70:40,i?1:2]);
     }
   }

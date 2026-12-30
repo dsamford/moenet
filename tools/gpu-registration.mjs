@@ -24,6 +24,7 @@ import {sendLayers,receiveLayers,prepareCache} from '../runtime/wan/gpu-transfer
 import {gpuModel,gpuProfiles,nativeExperts} from '../runtime/wan/gpu-model.mjs';
 import {installRoot} from '../runtime/wan/gpu-bin.mjs';
 import {agree,describeLink,ownView,peerLists,readView,siteBindings} from '../runtime/wan/link-class.mjs';
+import {linkFormat,packedFormats,peerFormats} from '../runtime/wan/link-format.mjs';
 import {spread} from '../runtime/wan/run-report.mjs';
 
 const enroll='moenet-enroll/1',work='moenet-worker/1',cachedWork='moenet-cache/1';
@@ -234,6 +235,9 @@ export async function startServer(opts,{sendFiles=sendLayers,run=runSite,probe=p
     throw Error('This server state is already in use');
   const budget=await operatorBudget(state,opts['vram-limit'],{site:'windows',windowsDevice});
   const links={bindings,peers:await operatorPeers(state,opts)};
+  // One format for each class of link. A run can choose others.
+  const defaultFormats={wan:opts['wan-format'],lan:opts['lan-format']};
+  for(const f of Object.values(defaultFormats)) linkFormat(f);
   const workers=(await resolveLocal(local)).map(workerSummary);
   if(!existsSync(tls)) await createAuthority(tls);
   const keys=await credentials(tls,'coordinator');
@@ -254,11 +258,11 @@ export async function startServer(opts,{sendFiles=sendLayers,run=runSite,probe=p
     return {bind,...(named.length&&{bindings}),localPeers:links.peers.local,internetPeers:links.peers.internet,pin,dir,profile,...budget,gpuWorkers:workers,pending:Array.from(pending.values(),p=>({...describe(p.request),ip:p.ip,expires:p.expires})),
       workers:Array.from(members,([id,m])=>({...describe(m.request),status:live.get(id)?.status??'offline',
         allowInference:live.get(id)?.allowInference??false,cacheOnly:live.get(id)?.cacheOnly,
-        resident:live.get(id)?.resident,tail:live.get(id)?.tail,gpuWorkers:live.get(id)?.workers,limits:live.get(id)?.limits,link:live.get(id)?.link,rebalance:live.get(id)?.review,session:live.get(id)?.session,requests:live.get(id)?.requests,
+        resident:live.get(id)?.resident,tail:live.get(id)?.tail,gpuWorkers:live.get(id)?.workers,limits:live.get(id)?.limits,link:live.get(id)?.link,linkFormats:live.get(id)?.formats,rebalance:live.get(id)?.review,session:live.get(id)?.session,requests:live.get(id)?.requests,
         idleUntil:live.get(id)?.idleUntil,transfer:live.get(id)?.transfer,layerCounts:live.get(id)?.layerCounts,progress:live.get(id)?.progress,last:last.get(id)}))};
   }
 
-  async function command({command,id,tokens,out,reference,pipeline,rows:askedRows,draftMode:askedDraft,policy:askedPolicy,replay,warmup,returnMode:requestedReturn,extendedHandover=false,outputTokens=stageCap}) {
+  async function command({command,id,tokens,out,reference,pipeline,rows:askedRows,draftMode:askedDraft,policy:askedPolicy,replay,warmup,returnMode:requestedReturn,wanFormat,lanFormat,extendedHandover=false,outputTokens=stageCap}) {
     if(command==='list') return status();
     if(command==='stop') return 'Stopping registration server';
     if(!/^[a-f0-9]{16}$/.test(id)) throw Error('Use the complete 16-character worker code');
@@ -318,6 +322,11 @@ export async function startServer(opts,{sendFiles=sendLayers,run=runSite,probe=p
     if(!['full','head'].includes(returnMode)) throw Error('Choose --return full or head');
     if(returnMode==='head'&&(!current.tail||depth<=1))
       throw Error('Head return requires a resident MXFP4 worker with --tail and pipeline depth > 1');
+    const kind=current.link?.class==='local'?'lan':'wan';
+    [wanFormat,lanFormat].forEach(f=>linkFormat(f));
+    const format=linkFormat({wan:wanFormat,lan:lanFormat}[kind]??defaultFormats[kind]);
+    if(!current.formats.includes(format)) throw Error('This worker cannot use link format '+format+
+      '. Upgrade it, or choose --'+kind+'-format float32');
     const prime=warmup??current.session?.warmup??true;
     if(typeof prime!=='boolean') throw Error('Invalid warm-up setting');
     if(reuse) checkReuse(current.session,tokens,outputTokens,depth,prime,rows,draftMode);
@@ -329,9 +338,9 @@ export async function startServer(opts,{sendFiles=sendLayers,run=runSite,probe=p
     // request boundary, before any native frames use the new width.
     if(current.tail) current.session.returnMode=returnMode;
     current.status='starting';
-    current.start({tokens,out,reference,...(policy&&{policy,replay}),extendedHandover,pipeline:depth,rows,draftMode,'output-tokens':outputTokens,
+    current.start({tokens,out,reference,...(policy&&{policy,replay}),linkFormat:format,extendedHandover,pipeline:depth,rows,draftMode,'output-tokens':outputTokens,
       ...(prime?{'warm-up':true}:{'no-warm-up':true})});
-    return 'Starting '+id+' with '+tokens+' input tokens, '+rows+' rows per batch and up to '+depth+' batches in flight, '+(policy??draftMode)+' drafting';
+    return 'Starting '+id+' with '+tokens+' input tokens, '+rows+' rows per batch and up to '+depth+' batches in flight, '+format+' over the '+(kind==='lan'?'local network':'internet')+', '+(policy??draftMode)+' drafting';
   }
 
   async function registration(socket,read) {
@@ -364,8 +373,8 @@ export async function startServer(opts,{sendFiles=sendLayers,run=runSite,probe=p
     if(!peer?.checkHost(clientName,{subject:'never',wildcards:false})) throw Error('Wrong worker role');
     const proof=sha(peer.raw);
     // Older peers omit the profile. That only authorizes the original IQ2 model.
-    const {id,allowInference,syncOnly,profile:requested='iq2',routing,sessionVersion,resident:keep,rebalance:canReview,fullSync=false,tail=false,batch,workers:announced,report:offers,link:linked}=await get(read);
-    const limits=peerLimits(batch);
+    const {id,allowInference,syncOnly,profile:requested='iq2',routing,sessionVersion,resident:keep,rebalance:canReview,fullSync=false,tail=false,batch,workers:announced,report:offers,link:linked,formats:offeredFormats}=await get(read);
+    const limits=peerLimits(batch),formats=peerFormats(offeredFormats);
     const cacheOnly=socket.alpnProtocol===cachedWork,automatic=routing===1;
     const extended=automatic&&sessionVersion===2,resident=keep===true;
     if(!extended) limits.drafts=mtp.width;
@@ -390,7 +399,7 @@ export async function startServer(opts,{sendFiles=sendLayers,run=runSite,probe=p
     if(resident&&(!extended||!cacheOnly)) throw Error('Resident worker needs a verified cache-only session');
     const shareReports=offers===1&&!opts['no-report'];
     const gone=Promise.withResolvers();
-    const current={gone:gone.promise,socket,limits,workers:remoteWorkers,cacheOnly,extended,resident,tail,requests:0,status:cacheOnly?'verifying':'syncing',allowInference:allowInference===true&&!syncOnly,start};
+    const current={gone:gone.promise,socket,limits,formats,workers:remoteWorkers,cacheOnly,extended,resident,tail,requests:0,status:cacheOnly?'verifying':'syncing',allowInference:allowInference===true&&!syncOnly,start};
     live.set(id,current);
     const disconnected=()=>{current.disconnected=true;current.start(null);};
     socket.once('close',disconnected);
@@ -490,7 +499,7 @@ export async function startServer(opts,{sendFiles=sendLayers,run=runSite,probe=p
         const channel={socket,read,cache,placement,choice,workers,peerWorkers:remoteWorkers,returnMode:activeReturn,layerCounts:placement?.layerCounts,
           transfer:current.requests?null:current.transfer,requestedAt,placementMs:performance.now()-requestedAt,
           capacity,warmPrefix,rows,pipeline,draftMode,resident,completed:current.requests,review:current.review,
-          report:runReports(opts,state,shareReports),link:current.link,
+          report:runReports(opts,state,shareReports),link:current.link,linkFormat:task.linkFormat,
           nextRequest:resident?nextRequest:undefined};
         if(reviewEnabled) channel.rebalance=async()=>{
           const start=performance.now();
@@ -693,7 +702,7 @@ export async function joinServer(opts,{receiveFiles=receiveLayers,run=runSite,pr
   try {
     const allowInference=Boolean(opts['allow-inference']);
     await put(socket,{id,allowInference,syncOnly:Boolean(opts['sync-only']),profile,routing:1,sessionVersion:2,resident,rebalance:resident?1:0,fullSync,tail,...(workers&&{workers}),
-      ...(!opts['no-report']&&{report:1}),...(allowInference&&{link:1}),
+      ...(!opts['no-report']&&{report:1}),...(allowInference&&{link:1,formats:packedFormats}),
       batch:{rows:maxRows,depth:maxPipeline,drafts:maxGpuDraft}});
     const accepted=await get(read);
     if((accepted.profile??'iq2')!==profile)

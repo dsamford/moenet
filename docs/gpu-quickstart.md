@@ -167,7 +167,7 @@ A standard two-card MXFP4 Linux cache holds segments 1, 2 and 3. Windows must th
 
 This command verifies the original three files first. It resumes an incomplete segment 0 and skips a complete, verified copy. A repeat sends zero model bytes. For an empty cache, run the standard sync first. The expanded cache can store all 28 routed layers on Linux. Each GPU loads only its assigned span into VRAM. Inference never initiates a sync on a cache-only connection.
 
-## Local networks
+## Local networks and link formats
 
 Every connection counts as either local network or internet. The class only selects link settings. It never changes TLS, certificates or approval. Both sites work out the class for themselves, in this order:
 
@@ -193,6 +193,20 @@ Both consoles print the class, the reason and which site decided. The run report
 ~~~
 
 Each peer option replaces its own list in the private `--state` directory, where it survives a restart. Use `--local-peer auto` or `--internet-peer auto` to empty one. An exact code comes before an address, an address before a subnet, and a small subnet before a larger one. The bound addresses are not saved. A container sees its own addresses, so name those.
+
+**Formats.** `--wan-format` applies to internet links and `--lan-format` to local ones. Set defaults with `--server` or choose per request with `run`. A new format needs no reload.
+
+| Format | Bytes per batch row, there / back with `--return head` | Values |
+|---|---:|---|
+| `float32` (default) | 36,864 / 12,288 | Exact |
+| `bf16` | 18,432 / 6,144 | Rounded to 16 bits |
+| `int8` | 10,368 / 3,456 | Rounded to 8 bits, with one float32 scale per 32 values |
+
+Replies use the format of their request. The worker lists the formats it can read when it connects. An older worker always gets `float32`, and a request for another format is refused. **`bf16` and `int8` change the arithmetic.** Output hashes then differ from a `float32` run, and a later token can differ too. A `--reference` comparison checks tokens only and leaves `localParity` as `null`.
+
+~~~powershell
+.\moenet.cmd run CODE --tokens 16384 --output-tokens 256 --wan-format int8 --lan-format float32 --out int8.json
+~~~
 
 ## Resident inference
 

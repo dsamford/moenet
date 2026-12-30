@@ -1,0 +1,154 @@
+// How values travel between two sites. The native workers always see float32.
+// Each packed frame names its own format, and a reply uses the format of its
+// request, so the coordinator can change it between two requests.
+//   bf16: the upper half of a float32, rounded to nearest, ties to even.
+//   int8: one float32 scale (largest magnitude / 127) for 32 neighboring
+//         values of one stream, codes rounded to nearest, ties to even.
+// Both round. Only float32 keeps the bytes of the native frame.
+import {replySize} from './network.mjs';
+
+const width=3072,block=32,round=Math.fround;
+// The number is the last byte of the frame header. A later step, such as
+// lossless coding on top of int8, takes the next free number.
+const numbers={float32:0,bf16:1,int8:2};
+export const linkFormats=Object.keys(numbers);
+export const packedFormats=linkFormats.filter(f=>f!=='float32');
+export function linkFormat(value='float32') {
+  if(!Object.hasOwn(numbers,value)) throw Error('Unknown link format. Choose '+linkFormats.join(', '));
+  return value;
+}
+// What an authenticated peer says it can read. Names from a newer one are ignored.
+export function peerFormats(offered) {
+  if(offered===undefined) return ['float32'];
+  if(!Array.isArray(offered)||offered.length>32||offered.some(f=>typeof f!=='string')) throw Error('Invalid link formats');
+  return linkFormats.filter(f=>f==='float32'||offered.includes(f));
+}
+
+// MSG1 and MSG2 become MF1 and MF2 with the format number behind them.
+const M=0x4d,F=0x46;
+export function openHeader(raw) {
+  if(raw[0]!==M||raw[1]!==F) return {format:'float32',head:raw};
+  const format=packedFormats.find(f=>numbers[f]===raw[3]);
+  if(!format||(raw[2]!==0x31&&raw[2]!==0x32)) throw Error('Unknown link format');
+  const head=Buffer.from(raw);
+  head.write('MSG');
+  head[3]=raw[2];
+  return {format,head};
+}
+function packedHeader(head,format) {
+  const text=head.toString('latin1',0,4);
+  if(text!=='MSG1'&&text!=='MSG2') throw Error('Expected a segment frame');
+  const b=Buffer.from(head.subarray(0,16));
+  b[1]=F;
+  b[2]=head[3];
+  b[3]=numbers[format];
+  return b;
+}
+// Bytes on the wire, with the 16-byte header. `tail` is the short reply of one
+// normalized stream instead of three residual streams.
+export function wireSize(rows,tail,format) {
+  const raw=replySize(rows,tail)-16;
+  return 16+(format==='bf16'?raw/2:format==='int8'?raw/4+raw/block:raw);
+}
+
+// A socket chunk can start anywhere. Typed arrays need their alignment.
+const view=(Type,b)=>{
+  const bytes=b.byteOffset%Type.BYTES_PER_ELEMENT?new Uint8Array(b):b;
+  return new Type(bytes.buffer,bytes.byteOffset,bytes.byteLength/Type.BYTES_PER_ELEMENT);
+};
+const bad=()=>{throw Error('Nonfinite value for the link');};
+
+export function packFrame(frame,format,tail=false) {
+  if(format==='float32') return frame;
+  const body=frame.subarray(16),rows=body.length/(replySize(1,tail)-16);
+  if(!Number.isSafeInteger(rows)||rows<1) throw Error('Wrong link frame length');
+  const wire=Buffer.from(new ArrayBuffer(wireSize(rows,tail,format)));
+  packedHeader(frame,format).copy(wire);
+  if(format==='bf16') {
+    const bits=view(Uint32Array,body),out=view(Uint16Array,wire.subarray(16));
+    for(let i=0;i<bits.length;i++) {
+      const u=bits[i],half=(u+0x7fff+((u>>>16)&1))>>>16;
+      if((u&0x7f800000)===0x7f800000||(half&0x7f80)===0x7f80) bad();
+      out[i]=half;
+    }
+    return wire;
+  }
+  const x=view(Float32Array,body),streams=tail?1:3,step=block*streams;
+  const codes=view(Int8Array,wire.subarray(16,16+x.length)),scales=view(Float32Array,wire.subarray(16+x.length));
+  let at=0,k=0;
+  for(let row=0;row<x.length;row+=width*streams) for(let s=0;s<streams;s++) for(let b=0;b<width;b+=block,k++) {
+    const from=row+b*streams+s,end=from+step;
+    let most=0,finite=0;
+    for(let i=from;i<end;i+=streams) {
+      const a=Math.abs(x[i]);
+      if(a>most) most=a;
+      finite+=a*0;
+    }
+    const scale=round(most/127);
+    if(finite!==0||round(scale*127)===Infinity) bad();
+    scales[k]=scale;
+    // An all-zero block, or values so small that the scale is zero.
+    if(scale===0) {
+      codes.fill(0,at,at+=block);
+      continue;
+    }
+    // A float32 near 3 * 2^22 has no fraction bits: adding it rounds to the
+    // nearest integer, ties to even.
+    for(let i=from;i<end;i+=streams) codes[at++]=round(round(x[i]/scale)+12582912)-12582912;
+  }
+  return wire;
+}
+
+// The body comes from another machine: check everything the format can break.
+export function unpackFrame(head,body,format,tail=false) {
+  if(format==='float32') return Buffer.concat([head,body]);
+  const n=format==='bf16'?body.length/2:body.length/(1+4/block);
+  if(!Number.isSafeInteger(n)||n<1||n%(tail?width:width*3)) throw Error('Wrong link frame length');
+  const frame=Buffer.from(new ArrayBuffer(16+n*4));
+  head.copy(frame,0,0,16);
+  if(format==='bf16') {
+    const half=view(Uint16Array,body),out=view(Uint32Array,frame.subarray(16));
+    for(let i=0;i<n;i++) {
+      if((half[i]&0x7f80)===0x7f80) throw Error('Nonfinite link value');
+      out[i]=half[i]<<16;
+    }
+    return frame;
+  }
+  const codes=view(Int8Array,body.subarray(0,n)),scales=view(Float32Array,body.subarray(n)),out=view(Float32Array,frame.subarray(16));
+  const streams=tail?1:3,step=block*streams;
+  let at=0,k=0;
+  for(let row=0;row<n;row+=width*streams) for(let s=0;s<streams;s++) for(let b=0;b<width;b+=block,k++) {
+    const scale=scales[k],from=row+b*streams+s,end=from+step;
+    if(!(scale>=0)||Object.is(scale,-0)||round(scale*127)===Infinity) throw Error('Invalid link scale');
+    for(let i=from;i<end;i+=streams) {
+      const code=codes[at++];
+      if(code===-128) throw Error('Invalid link code');
+      out[i]=code*scale;
+    }
+  }
+  return frame;
+}
+
+// Counts one direction of one request, for the run report.
+export function linkMeter() {
+  let format,sent,received,pack,unpack;
+  const meter={
+    reset() {format='float32';sent=received=pack=unpack=0;},
+    pack(frame,to,tail) {
+      const start=performance.now(),wire=packFrame(frame,to,tail);
+      if(to!=='float32') pack+=performance.now()-start;
+      format=to;
+      sent+=wire.length;
+      return wire;
+    },
+    unpack(head,body,from,tail) {
+      const start=performance.now(),frame=unpackFrame(head,body,from,tail);
+      if(from!=='float32') unpack+=performance.now()-start;
+      received+=16+body.length;
+      return frame;
+    },
+    fields:()=>({format,sentBytes:sent,receivedBytes:received,packMs:Number(pack.toFixed(3)),unpackMs:Number(unpack.toFixed(3))})
+  };
+  meter.reset();
+  return meter;
+}
