@@ -186,7 +186,16 @@ void serve(const mnb::Session &s,const mnb_segment_desc &d,int first,int layer_c
             require((h[1]==1 || h[1]==2) && h[2]<=uint32_t(capacity) && !h[3],"invalid expert stream mark");
             if(h[1]==1) {prompt_length=int(h[2]); phases.start(prompt_length);}
             else phases.end();
-            if(stats) {if(h[1]==1) stats->stream_start(prompt_length); else stats->stream_end(int(h[2]));}
+            if(stats) {
+                try {
+                    if(h[1]==1) stats->stream_start(prompt_length);
+                    else stats->stream_end(int(h[2]));
+                } catch(const std::exception &) {
+                    // A failed diagnostic enqueue must not stop inference.
+                    stats->abandon();
+                    stats=nullptr;
+                }
+            }
             continue;
         }
         int pos=0,rows=0;

@@ -8,7 +8,9 @@
 #pragma once
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <bitset>
+#include <cerrno>
 #include <chrono>
 #include <cmath>
 #include <condition_variable>
@@ -25,6 +27,7 @@
 #include <sstream>
 #include <stdexcept>
 #include <string>
+#include <system_error>
 #include <thread>
 #include <tuple>
 #include <vector>
@@ -199,7 +202,9 @@ class ExpertStats {
         if(!s) return;
         // A position that this stream cannot have ended at decides nothing.
         const int end=s->held.empty()?s->top:s->held.back().pos+1;
-        if(final>=0 && final<=end && final>=s->top-window) {
+        // EXS1 uses zero when the request did not finish. Even for a short
+        // stream an end cannot reject the known prompt itself.
+        if(final>0 && final>=s->prompt && final<=end && final>=s->top-window) {
             s->final_pos=final;
             for(const auto &row:s->held) settle(*s,row,row.pos<final);
         }
@@ -278,8 +283,7 @@ class ExpertStats {
     std::map<std::pair<std::string,int>,Service> batches;
     std::map<std::tuple<int,std::string,int>,Block> blocks;
     std::map<std::pair<int,std::string>,Pairs> pairs;
-    const std::filesystem::path target,temp;
-    bool created=false; // `temp` was created here, so a file of that name is ours
+    const std::filesystem::path target;
     const std::string metadata;
     const int moved,first;
     const int window; // the furthest a rollback reaches back
@@ -406,25 +410,33 @@ class ExpertStats {
     // A name of our own in the same folder, so that the rename stays atomic. Other files
     // are never touched, whatever they are called.
     static std::filesystem::path own_name(std::filesystem::path name) {
+        // The platform random source can repeat (including all zeros on
+        // some virtual machines). Never rely on it for writer separation.
+        static std::atomic<uint64_t> sequence{0};
         std::random_device source;
         std::string id=".";
         for(int i=0;i<4;i++) {
             const auto word=uint32_t(source());
             for(int shift=28;shift>=0;shift-=4) id+="0123456789abcdef"[(word>>shift)&15];
         }
-        return name+=id+".tmp";
+        return name+=id+"."+std::to_string(sequence.fetch_add(1,std::memory_order_relaxed))+".tmp";
     }
     void publish(const std::string &json,bool probe=false) {
-        // Left behind by a write that could not even clean up, such as after a lost mount.
-        if(created) {std::error_code ec; std::filesystem::remove(temp,ec);}
+        // A previous successful rename gives up ownership of its temporary
+        // name. Never remove a path before this attempt's exclusive create.
+        std::filesystem::path temp;
         std::FILE *file=nullptr;
+        for(int attempt=0;attempt<8;attempt++) {
+            temp=own_name(target);
 #ifdef _WIN32
-        _wfopen_s(&file,temp.c_str(),L"wbx");
+            const auto error=_wfopen_s(&file,temp.c_str(),L"wbx");
 #else
-        file=std::fopen(temp.c_str(),"wbx");
+            file=std::fopen(temp.c_str(),"wbx");
+            const auto error=errno;
 #endif
+            if(file || error!=EEXIST) break;
+        }
         if(!file) throw std::runtime_error("cannot create private expert profile");
-        created=true;
         try {
 #ifndef _WIN32
             namespace fs=std::filesystem;
@@ -435,7 +447,24 @@ class ExpertStats {
             file=nullptr;
             if(bytes!=json.size() || closed) throw std::runtime_error("expert profile write failed");
             if(probe) check(std::filesystem::remove(temp));
-            else std::filesystem::rename(temp,target);
+            else {
+#ifdef _WIN32
+                // Concurrent replacement can briefly deny access on Windows.
+                // Only the file thread retries. Keep unrelated errors visible.
+                for (int attempt=0;;++attempt) {
+                    std::error_code ec;
+                    std::filesystem::rename(temp,target,ec);
+                    if (!ec) break;
+                    // Win32 ERROR_ACCESS_DENIED (5) or ERROR_SHARING_VIOLATION (32).
+                    if (attempt>=4 || ec.category()!=std::system_category() ||
+                        (ec.value()!=5 && ec.value()!=32))
+                        throw std::system_error(ec,"expert profile rename");
+                    std::this_thread::sleep_for(std::chrono::milliseconds(1<<attempt));
+                }
+#else
+                std::filesystem::rename(temp,target);
+#endif
+            }
         } catch(...) {
             if(file) std::fclose(file);
             std::error_code ec;
@@ -569,7 +598,7 @@ public:
                 const std::string &arch,const std::string &path,int device,bool overlap,
                 int moved_block=-1,int first_moved=0,int peer_device=-1,int rollback=7,bool marks=false,
                 bool pair_counts=true):
-        target(std::filesystem::u8path(file)),temp(own_name(target)),
+        target(std::filesystem::u8path(file)),
         metadata("\"model\":"+quote(model)+",\"backend\":"+quote(backend)+",\"arch\":"+quote(arch)+
                  ",\"path\":"+quote(path)+",\"device\":"+std::to_string(device)+",\"overlap\":"+(overlap?"true":"false")+",\"pairs\":"+(pair_counts?"true":"false")+
                  (moved_block<0?"":",\"helper\":{\"block\":"+std::to_string(moved_block)+
@@ -644,7 +673,7 @@ public:
         std::copy_n(ids,topK*rows,r.ids.data());
     }
     // The launcher's marks. prompt: number of tokens, 0 if unknown. final: how many
-    // positions belong to the text, -1 if unknown.
+    // positions belong to the text, zero or -1 if unknown.
     void stream_start(int prompt) {mark_stream(Batch::START,prompt);}
     void stream_end(int final) {mark_stream(Batch::END,final);}
     // pos: position of the first row, which streams and kept rows need. prompt as above.
