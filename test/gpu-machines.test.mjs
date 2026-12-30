@@ -1870,9 +1870,13 @@ test('Flash privacy checks distinguish fixture token IDs from digits inside tele
     assert.match(JSON.stringify(leak),flashPrivate);
 });
 
+// Token ids 7000 to 7005 as whole numbers: their digits also occur in memory sizes and times.
+
 test('after a Flash request both sites save and print the same report, without text or token ids',async t=>{
   const l=await flashLab(t,{stage:async(name,d,seq)=>{if(name==='lab'&&d.firstLayer>6&&seq===3) await delay(d.lastLayer===36?1100:1);}});
   const stop=new AbortController(),job=l.worker({},'one',{keep:true,signal:stop.signal,onResult:async()=>{}});
+  // Otherwise a failure here would leave the worker running, and the file would never end.
+  t.after(()=>{stop.abort();return limit(job,15000).catch(()=>{});});
   for(const n of [1,2]) {
     await l.ready();
     const done=await l.runFlash();

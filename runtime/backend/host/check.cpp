@@ -128,7 +128,7 @@ double quantile(std::vector<double> v,double q) {
 }
 
 struct Options {
-    std::string backend="cpu",path,input,dump;
+    std::string backend="cpu",path,input,dump,options;
     std::vector<std::string> gguf;
     int device=0,first=-1,last=-1,rows=16,total=256,threads=0;
     bool full=true,speed=true,segment_only=false,layer_time=false,flash=false,check_stats=false;
@@ -737,6 +737,27 @@ struct Check {
         if(kept) same("continue after two rollbacks",run(dev,stop-R,stop,d.max_rows),slice(plain,(stop-R)*width(),R*width()));
     }
 
+    // The Metal worker takes the fastest path for each row count, so paths change between batches. That must not show in any
+    // bit, or the text would depend on timing. Here every batch takes the next path. This also covers the kernels of the
+    // paths that the launcher doesn't test by name.
+    void changing(const mnb::Session &fixed) {
+        mnb::Session dev(*lib,o.device,name.c_str(),0,"kernels=change");
+        load(dev,d);
+        const uint32_t base=std::min<uint32_t>(48,d.capacity/2),R=d.max_rollback,stop=base+16;
+        const Row plain=run(fixed,0,stop,d.max_rows);
+        for(const uint32_t rows: {1u,2u,3u,4u,5u,8u,16u}) if(rows<=d.max_rows)
+            same("another path in every batch of "+std::to_string(rows),run(dev,0,stop,rows),plain);
+        Row got,want;
+        for(uint32_t back=1;back<=R;back++) {
+            run(dev,0,stop,d.max_rows);
+            dev.ok(dev.lib.segment_rollback(dev.seg,stop-back));
+            const Row z=run(dev,stop-back,stop,back%3+1);
+            got.insert(got.end(),z.begin(),z.end());
+            want.insert(want.end(),plain.begin()+ptrdiff_t((stop-back)*width()),plain.end());
+        }
+        same("rollbacks with other paths",got,want);
+    }
+
     // From an empty segment, or on from `late` positions, which it moves on.
     double timed(const mnb::Session &s,uint32_t rows,int gap,uint32_t *late=nullptr) const {
         using clock=std::chrono::steady_clock;
@@ -1019,6 +1040,7 @@ struct Check {
             const auto f=mnb::query(*lib,i);
             std::printf("%s device %d%s: %s, %s, driver %s, %.1f GB, paths %s\n",o.backend.c_str(),i,i==o.device?" (used)":"",
                 f.name,f.arch,*f.driver?f.driver:"unknown",double(f.memory_total)/1e9,f.paths);
+            for(const auto &m: mnb::missing(*lib,i,f.paths)) std::printf("  path %s is NOT offered: %s\n",m.path.c_str(),m.why.c_str());
         }
         const auto info=mnb::query(*lib,o.device);
         if(o.flash) {
@@ -1103,10 +1125,10 @@ struct Check {
         fp4=path.rfind("fp4",0)==0;
         const bool emulated=fp4 && path.size()>decoded.size() && !path.compare(path.size()-decoded.size(),decoded.size(),decoded);
         const std::string reference=!fp4?"":emulated?path:path+decoded;
-        mnb::Session dev(*lib,o.device,path.c_str(),0);
+        mnb::Session dev(*lib,o.device,path.c_str(),0,o.options);
+        const std::string note=fp4 || o.backend=="metal"?lib->last_error(dev.dev):"";
+        if(!note.empty()) std::printf("  %s\n",note.c_str());
         if(fp4) {
-            const std::string note=lib->last_error(dev.dev);
-            if(!note.empty()) std::printf("  %s\n",note.c_str());
             if(emulated) std::printf("  FP4 IS EMULATED HERE, FOR CHECKING ONLY. The speed means nothing.\n");
             std::printf("  reference: 4-bit expert inputs decoded on the CPU (%s), NOT the int8 reference\n",reference.c_str());
         }
@@ -1122,7 +1144,12 @@ struct Check {
         }
         ref.drop();
         load(dev,d);
+        if(o.backend=="metal" && o.options.find("kernels=measure")!=std::string::npos)
+            dev.ok(lib->segment_warm(dev.seg));
         if(!o.segment_only) rollback(dev);
+        // The rotation diagnostic holds a second segment. Never double the
+        // allocation of a real model to check synthetic path switching.
+        if(!o.segment_only && o.backend=="metal" && views.empty()) changing(dev);
         segment(ref,dev);
         if(o.speed) {dev.ok(lib->segment_warm(dev.seg)); speed(dev);}
         const auto m=dev.memory();
@@ -1156,6 +1183,7 @@ int main(int argc,char **argv) {
             else if(a=="--rows") o.rows=std::stoi(next());
             else if(a=="--total") o.total=std::stoi(next());
             else if(a=="--threads") o.threads=std::stoi(next());
+            else if(a=="--options") o.options=next();
             else if(a=="--dump") o.dump=next();
             else {
 #ifdef __APPLE__
@@ -1166,8 +1194,9 @@ int main(int argc,char **argv) {
                 std::puts("moenet-native-check --backend " MNB_CHOICES " [--path NAME[,NAME]] [--device N] [--small] [--flash] [--no-speed] [--threads N]\n"
                           "  with a model: --gguf FILE (repeatable) --blocks A-B [--input ROWS.bin] [--total N] [--rows N] [--dump PREFIX]\n"
                           "  --segment-only repeats just the last check, which never counts as a pass\n"
-                          "  --check-expert-stats checks generated layers on CUDA, HIP or SYCL with one int8 --path, --no-speed and MNB_EXPERT_FILE\n"
-                          "  --layer-time only measures the time per routed layer, for the launcher");
+                          "  --check-expert-stats checks generated layers with one native int8 --path, --no-speed and MNB_EXPERT_FILE\n"
+                          "  --layer-time only measures the time per routed layer, for the launcher\n"
+                          "  --options KEY=VALUE[;KEY=VALUE] goes to the backend, such as kernels=measure on a Mac");
                 return a=="--help"?0:1;
             }
         }

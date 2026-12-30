@@ -59,6 +59,8 @@ Each timing object contains `sum`, `mean`, `min`, `max`, `p50` and `p95` in mill
 
 ## Choose what to record
 
+With automatic Metal selection the profile labels the policy `auto`. The local `MOENET_GPU_KERNELS` warm-up log shows the path chosen for each row class. If only one path passes qualification, it stays fixed. Set `MOENET_GPU_FIXED_PATH=1` to compare a single path across runs.
+
 The worker reads two switches, both on by default. With `MNB_EXPERT_TIMING=0` it creates no timing events on the card, and blocks have no `routedMs`, `mainMs` or `overlapMs`. With `MNB_EXPERT_PAIRS=0` it counts no pairs, `pairs` is `false` and `coactivations` is empty. The expert counts are the same either way. For a worker that moenet starts, set `MOENET_EXPERT_TIMING=0` or `MOENET_EXPERT_PAIRS=0` next to `MOENET_EXPERT_PROFILE`.
 
 The SYCL and Metal backends return the experts without times, so their blocks never have these three fields. Vulkan workers write no profile.
