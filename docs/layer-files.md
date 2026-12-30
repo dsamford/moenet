@@ -69,6 +69,21 @@ Files that are already there are checked and not sent again. More layers than th
 
 Each run is planned again from the free memory of all GPUs and the optional `--layer-ms` costs. To move layers away from a GPU, lower its cap with `--vram-limit` on that site, for example `Vulkan0=28.5GB`. The coordinator logs the result as `Placement` and the worker as `Routed layers 12/16`.
 
+### GPUs of different makes in one box
+
+One worker site can use AMD, NVIDIA and Intel cards together. Select native workers for all of them. moenet matches each card's native device by PCI address, so the numbers in `Vulkan0,Vulkan1,...` may differ from those of HIP, CUDA or SYCL. The order in `--linux-devices` is the order in the chain. The last card also runs the tail.
+
+~~~sh
+./moenet inventory
+./moenet --join HOST --pin SHA256 --profile mxfp4 --linux-devices Vulkan3,Vulkan2,Vulkan1 --vram-limit Vulkan1=29GB --sync-only
+./moenet --worker --profile mxfp4 --backend native --cache-only --allow-inference --resident --tail
+~~~
+
+* The cards are part of the signed registration. To switch between selections, register each one once with its own `--state` folder and start the one you need.
+* Cards of different speed need measured layer times. The worker measures unknown models itself before the first session. `--server` accepts `--layer-ms` for the coordinator's own GPUs. Without it, the planner assumes the median of the worker cards.
+* The planner evens out the time per stage, which suits long prompts. Every extra card also adds a fixed time per round to the output. Leave out slow cards when output speed matters more.
+* Different makes round differently in the last digits. Tokens can agree while the logit hashes differ.
+
 ### More GPUs on the coordinator
 
 `--windows-device Vulkan0,Vulkan1` on `--server` gives the coordinator several GPUs. The first one also runs the decoder and the draft head. Manual site files use `"layerFiles": true` and `"windowsWorkers": ["Vulkan1"]`, with a `layerCounts` array that names every GPU in order. Both sites need the same settings.
