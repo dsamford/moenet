@@ -388,6 +388,20 @@ int main() {
         s.stream_end(3);
     }
     {
+        // EXS1 zero means that the request was cut. An end inside the
+        // prompt is equally impossible, even within the rollback window.
+        ExpertStats s("short.json","nano","cuda","sm_120","matrix",0,false,-1,0,-1,7,true);
+        Play p(s,"short.log",0,true);
+        for(int end:{0,1,5}) {
+            p.phases.start(5);
+            s.stream_start(5);
+            p.rows(0,5,0,5);
+            p.phases.end();
+            s.stream_end(end);
+            s.flush();
+        }
+    }
+    {
         // The flood leaves batches out. They must show in the stream they belong to.
         ExpertStats s("gap.json","nano","cuda","sm_120","matrix",0,false,-1,0,-1,7,false);
         int32_t ids[]={0,1,2,3,4,5,6,7,8,9};
@@ -429,7 +443,7 @@ int main() {
       streams.push({tables,final:final??null,prompt});
       current=undefined;
     };
-    for(const line of log.trim().split('\n')) {
+    for(const line of log.trim().split(/\r?\n/)) {
       const [what,...n]=line.split(' '),v=n.map(Number);
       if(what==='warmup') {close();warming=true;}
       if(what==='start') {close();warming=false;current={prompt:v[0],rows:[]};}
@@ -461,6 +475,13 @@ int main() {
     assert.ok(rejected>50,'the streams should contain rejected rows');
   }
   assert.equal(JSON.parse(read('marked.json')).streams.at(-1).finalPosition,null);
+  const short=JSON.parse(read('short.json'));
+  assert.deepEqual(short.streams.map(s=>s.finalPosition),[null,null,5]);
+  for(const [i,s] of short.streams.entries()) {
+    assert.equal(s.blocks.length,2);
+    for(const b of s.blocks)
+      assert.deepEqual([b.evaluatedRows,b.keptRows,b.undecidedRows],i===2?[5,5,0]:[5,0,5]);
+  }
   const gap=JSON.parse(read('gap.json'));
   assert.ok(gap.droppedBatches>0);
   assert.deepEqual(gap.streams.map(s=>s.complete),[false,true]);
