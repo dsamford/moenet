@@ -1,0 +1,59 @@
+# Flash trial packages
+
+These packages are for the text-only Flash experiment. They contain Node 22, the Flash commands and native binaries. Store weights, TLS material, probes, prompts and reports outside the installation. Neither package starts a service. Nano deployments keep their own installation and protocol.
+
+## Before running a package
+
+1. Get both archive SHA-256 values and the full 40-character Git commit from the trusted operator. Check the archive **before** extracting or running its Node executable. Use `Get-FileHash -Algorithm SHA256` on Windows or `sha256sum` on Linux. Extract into a fresh directory.
+2. From inside the package run the verifier with the expected commit. It checks the script and binary inventory, runs a small synthetic CPU check, plans 1,048,576 positions with the example inventory, and checks the CLI. It opens no listener and allocates no GPU.
+3. Use the same bundled Node for the remaining commands. Set `bin` to the absolute path to the package's bin directory. On Windows also set `decoderBin` to that directory.
+
+~~~powershell
+.\bin\node.exe tools\verify-flash.mjs --source COMMIT --smoke
+~~~
+
+~~~sh
+./bin/node tools/verify-flash.mjs --source COMMIT --smoke
+~~~
+
+The Windows x64 coordinator uses the MSVC x64 runtime, Vulkan and the native CUDA worker for SM 120. Linux x64 needs Ubuntu 24.04 or a compatible runtime, libgomp, a Vulkan loader with working device enumeration and a matching vendor runtime for each selected device. This experiment targets SM 89, gfx1201 and Battlemage G21/G31. Install compatible NVIDIA drivers, ROCm and Intel Level Zero plus Intel oneAPI 2026.2, UMF and libhwloc15 as applicable. Only the plugins are bundled. Verify the driver, physical PCI identity, free VRAM and active kernel path on the machine running each card. WSL checks cannot establish hardware support in the lab.
+
+## Start with both local copies
+
+Use the same [pinned GGUF and splitter](mistral-5-flash.md) at both sites. If the split already exists, keep it. The four source files occupy about 243 GB and the split takes a further 243.5 GB. The source files are divided by tensor size. A single upstream GGUF part cannot be substituted for a layer. The compact split contains the spine, MTP sidecar, **36** numbered groups, tail and license. Group 1 starts at block 3, group 2 at block 4. Groups include intervening dense blocks. Device assignments can change without rebuilding these files.
+
+~~~sh
+node tools/flash-trial.mjs layout SPLIT_DIRECTORY
+node tools/flash-trial.mjs audit SPLIT_DIRECTORY
+~~~
+
+The first command checks the manifest structure and reports the SHA-256 of its exact bytes. Compare that digest, the source revision and the ordered block list between operators. A different digest requires investigating the split before proceeding. The second command rereads all 40 payload files. A digest alone cannot verify a disk copy. Keep the original split log with the source verification evidence.
+
+Give each local probe its own `modelDir` so the digest travels with the hardware snapshot. Omit that field only for an inventory taken before the model arrives. Follow the [route procedure](mistral-5-flash.md) with the common digest. Assembly refuses a conflicting probe. `verify` reads just the assigned local files and reports local bytes and zero transferred bytes. `run` verifies these files again before opening GPU stages. Neither command fetches weights. A missing or changed file stops startup.
+
+The trial uses local copies only. Leave sharing off. Different file hashes must be resolved by checking the pinned revision and the original split. Do not rename an upstream shard to a Moenet layer. A local split on exFAT needs no hard links.
+
+## Check actual allocations without a network session
+
+After reviewing the route, set `approvedFingerprint` and run the following on each idle host. This loads the assigned native workers and, on Windows, the actual spine and MTP decoder. It rechecks model hashes, PCI identities, available memory, context, rollback and allocation reports before unloading. It does not bind a network port, contact a neighbour or generate tokens. The test can use most free VRAM. Check peak dedicated and shared GPU memory separately. The output file must be new.
+
+~~~sh
+node tools/flash-trial.mjs load route.json local.json --out load-report.json
+~~~
+
+## Capacity runs
+
+Use the [staged trial sequence](mistral-5-flash.md) before a full run. Set the final route context to 1048576, eight transport rows, pipeline five and float32. On Windows use `"fillContextFromPrefix": true`, `"outputTokens": 4096` and a single line of raw UTF-8 text large enough to tokenize to at least 1,044,480 positions including tokenizer-added tokens. The limit is 16 MiB. This explicit mode takes the first 1,044,480 tokens, so any test instruction must be within the retained prefix. It rejects short input and requires at least five output positions. Without this option, input is never trimmed to fit.
+
+The coordinator checks checkpoints every 64 prompt tokens and checks that the last one agrees with the first output decision. A full run requires 16,320 checkpoints, actual MTP proposals and all 4,096 outputs. Early EOG preserves a private diagnostic report and returns failure in capacity mode. The normal stopping rule stays active. The final output token is counted once, without a further forward pass. The full window therefore covers 1,048,576 tokens and 1,048,575 evaluated positions. Neither allocation nor a filled window establishes output quality. Check rejection recovery, teacher-forced scores, memory residency and the private per-site reports separately.
+
+## Build both archives
+
+Build the Flash-specific Windows coordinator and native workers using the guides in the repository. Use a clean, reviewed Git checkout and fresh staging folders. Windows needs the DLLs and executables listed in `tools/package-flash.py`. Linux needs the native worker, checker, Vulkan inventory, CPU, CUDA, HIP and SYCL libraries and LICENSE-hip. The packager reuses the existing Node, Vulkan and third-party notice pins from `tools/package-binaries.py`. Point `--cache` at the directory holding `release-deps` and `llama.cpp-b13735`. Python 3.13 is supported.
+
+~~~sh
+python tools/package-flash.py --windows WIN_BIN --linux LINUX_BIN --cache CACHE --lock INPUTS.json --record
+python tools/package-flash.py --windows WIN_BIN --linux LINUX_BIN --cache CACHE --lock INPUTS.json --out NEW_OUTPUT
+~~~
+
+Between commands, compare the recorded digests with the independently tested binaries and check the native sources against the recorded Git revision. Recording an input lock does not establish provenance. The second command rejects a changed lock, revision, dependency or executable. Repeat it into another new directory and compare SHA256SUMS. Extract both archives and smoke-test them on their respective platforms. Package verification, PR readiness, release publication and deployment are separate steps.

@@ -8,8 +8,19 @@ import {authorize,endpoint,limit} from './peer.mjs';
 function chainEndpoint(options,server) {
   if(options.plaintextLoopback) throw Error('Chain links require mutual TLS');
   const ep=endpoint(options,server,'moenet-chain/1');
+  if(options.peerSha256!==undefined) {
+    if(typeof options.peerSha256!=='string'||!/^[0-9a-f]{64}$/.test(options.peerSha256))
+      throw Error('Invalid peer certificate SHA-256');
+    ep.peerSha256=options.peerSha256;
+  }
   ep.credentials.maxVersion='TLSv1.3';
   return ep;
+}
+
+function authorizeChain(socket,ep) {
+  const certificate=authorize(socket,ep);
+  if(ep.peerSha256&&certificate.fingerprint256.replaceAll(':','').toLowerCase()!==ep.peerSha256)
+    throw Error('Wrong chain peer certificate');
 }
 
 export async function dialChain(options) {
@@ -22,7 +33,7 @@ export async function dialChain(options) {
   try {
     socket.setNoDelay(true);
     await limit(once(socket,'secureConnect'),ep.timeoutMs);
-    authorize(socket,ep);
+    authorizeChain(socket,ep);
     return socket;
   } catch(error) {
     socket.destroy();
@@ -106,7 +117,7 @@ export async function listenChain(options,{onRefused}={}) {
   });
   server.on('secureConnection',socket=>{
     if(incoming || failure) return socket.destroy();
-    try {authorize(socket,ep);}
+    try {authorizeChain(socket,ep);}
     catch(error) {
       socket.on('error',()=>{});
       socket.destroy();

@@ -79,7 +79,7 @@ inline FlashMove flash_move(std::string_view encoded,int begin,int end) {
     };
     const int block=field(),first=field(),target=field();
     if(block<begin || block>end || !std::binary_search(flash_blocks,flash_blocks+flash_count,block) ||
-       first<=0 || first>=512 || encoded.size()!=12)
+       first<=0 || first>=512 || first%32!=0 || encoded.size()!=12)
         throw std::runtime_error("invalid Flash expert move");
     for(size_t i=0;i<encoded.size();i++) {
         const char c=encoded[i];

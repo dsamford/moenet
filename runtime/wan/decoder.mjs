@@ -50,6 +50,20 @@ const deep=k=>aheadPattern(k)!==null||k==='cost'||k==='extend'||k==='wan'||k==='
 export const methodFor=k=>aheadPattern(k)?'ahead':deep(k)||calibrated(k)?k:k==='net'?'network':k==='auto'?'adaptive':k==='probe'?'probe':k?'mtp':'greedy';
 export const maxDepth=k=>deep(k)?maxGpuDraft:calibrated(k)||['net','auto','probe'].includes(k)?mtp.width:k;
 
+export function validatePrefixes(row,n) {
+  if(row.promptTokens!==n||!Array.isArray(row.prefixes)||row.prefixes.length!==Math.ceil(n/64))
+    throw Error('Incomplete prefill checkpoints');
+  for(const [i,entry] of row.prefixes.entries()) {
+    if(!Array.isArray(entry)||entry.length!==3||entry[0]!==Math.min(64*(i+1),n)||
+       !Number.isInteger(entry[1])||entry[1]<0||entry[1]>=262144||
+       typeof entry[2]!=='string'||!/^[a-f0-9]{64}$/.test(entry[2]))
+      throw Error('Bad prefill checkpoint at batch '+i);
+  }
+  const [,token,digest]=row.prefixes.at(-1);
+  if(token!==row.tokens[0]||digest!==row.logitHashes[0])
+    throw Error('Last prefix does not match first generated token');
+}
+
 export function validate(row,k,cap,rollback=mtp.width,returnHead=false,costFormat) {
   const {steps,tokens,generatedTokens:n}=row;
   const mode=methodFor(k);
@@ -261,6 +275,8 @@ export async function openDecoder(file,threads,cluster,head,inputs=prompts,conte
   const build=createHash('sha256');
   if(head) {
     const program=await readFile(exe);
+    if(flashBin&&prefixCheck!==undefined&&!program.includes('MOENET_FLASH_FILL'))
+      throw Error('Rebuild the Flash decoder for exact context fill');
     build.update(program);
     // A stale patched DLL can load the head but lack the reference-mode
     // switch. Check that this engine contains the CPU hook before timing it.
@@ -302,7 +318,10 @@ export async function openDecoder(file,threads,cluster,head,inputs=prompts,conte
   }
   if(demand) env.MOENET_DEMAND_MMAP='1';
   if(longCheck) env.MOENET_LONG_CHECK='1';
-  if(prefixCheck!==undefined) env.MOENET_PREFIX_CHECK=String(prefixCheck);
+  if(prefixCheck!==undefined) {
+    env.MOENET_PREFIX_CHECK=String(prefixCheck);
+    if(flashBin) env.MOENET_FLASH_FILL='1';
+  }
   env.MOENET_CONTEXT=String(context);
   if(warmup) env.MOENET_WARMUP='1';
   if(warmPrefix) {

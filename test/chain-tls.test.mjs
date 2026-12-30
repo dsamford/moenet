@@ -1,5 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import {readFileSync} from 'node:fs';
+import {X509Certificate} from 'node:crypto';
 import {once} from 'node:events';
 import * as net from 'node:net';
 import * as tls from 'node:tls';
@@ -32,6 +34,20 @@ test('one operator-configured chain hop over loopback',async t=>{
     t.after(listener.close);
     return listener;
   }
+
+  await t.test('optional certificate pins bind both sides in addition to the DNS name',async t=>{
+    const pin=site=>new X509Certificate(readFileSync(site.cert)).fingerprint256.replaceAll(':','').toLowerCase();
+    const server=await listen(t,{peerSha256:pin(a)});
+    const tx=await dialChain({...outgoing(server.port),peerSha256:pin(b)});
+    t.after(()=>tx.destroy());
+    assert.ok((await server.accept()).authorized);
+    const wrong=await listen(t,{peerSha256:pin(b)});
+    const client=await dialChain(outgoing(wrong.port));
+    t.after(()=>client.destroy());
+    await assert.rejects(wrong.accept(),/Wrong chain peer/);
+    const other=await listen(t);
+    await assert.rejects(dialChain({...outgoing(other.port),peerSha256:pin(a)}),/Wrong chain peer/);
+  });
 
   await t.test('a late accept preserves traffic and the stream remains usable',async t=>{
     const server=await listen(t);

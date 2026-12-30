@@ -393,7 +393,25 @@ struct Engine {
         tokens history(llama_n_ctx(ctx));
         // Only the explicitly templated Nano instruction fixtures use control tokens.
         const bool instructed=str.rfind("[MODEL_SETTINGS]",0)==0;
-        const int n=llama_tokenize(vocab,str.data(),int(str.size()),history.data(),int(history.size()),true,instructed);
+        int n=llama_tokenize(vocab,str.data(),int(str.size()),history.data(),int(history.size()),true,instructed);
+#ifdef MOENET_FLASH
+        // An explicit capacity trial takes an exact token prefix, including
+        // any BOS. Never truncate normal requests or guess a byte boundary.
+        if (std::getenv("MOENET_FLASH_FILL")) {
+            const int target=int(llama_n_ctx(ctx))-cap;
+            require(target>0 && std::getenv("MOENET_PREFIX_CHECK") &&
+                    target==std::stoi(std::getenv("MOENET_PREFIX_CHECK")),
+                    "Flash fill needs a matching audited prefix");
+            if (n<0) {
+                // llama_tokenize reports the required buffer size negated.
+                require(n>=-(moenet_native::max_prompt_bytes+2),"Flash tokenization failed");
+                history.resize(size_t(-n));
+                n=llama_tokenize(vocab,str.data(),int(str.size()),history.data(),int(history.size()),true,instructed);
+            }
+            require(n>=target,"not enough tokens for the requested Flash prefix");
+            n=target;
+        }
+#endif
         require(n>0 && n<=int(llama_n_ctx(ctx))-cap,"prompt plus output cap exceeds context or tokenization failed");
         history.resize(n);
         const char *stage=std::getenv("MOENET_PREFIX_CHECK");
