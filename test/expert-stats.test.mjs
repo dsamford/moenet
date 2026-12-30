@@ -18,8 +18,15 @@ test('private expert profile counts same-row pairs, occupancy, timing and split 
   writeFileSync(join(cwd,'probe.cpp'),String.raw`
 #include "expert-stats.hpp"
 #include <cassert>
+#include <fstream>
+#include <iterator>
 #include <limits>
 using mnb::ExpertStats;
+std::string content(const std::string &file) {
+    std::ifstream in(file,std::ios::binary);
+    return {std::istreambuf_iterator<char>(in),{}};
+}
+bool shows(const std::string &file,const char *what) {return content(file).find(what)!=std::string::npos;}
 template<class F> void fails(F f) {
     try {f();assert(false);} catch(const std::runtime_error &) {}
 }
@@ -94,9 +101,12 @@ int main() {
             one(s);
             s.flush();
         }
+        s.flush(); // tries again, although nothing new happened
         assert(!std::filesystem::exists("gone"));
         std::filesystem::create_directory("gone");
-    } // the last attempt succeeds, with every batch
+        s.flush();
+        assert(shows("gone/profile.json","\"complete\":true"));
+    }
     {
         std::filesystem::create_directory("lost");
         ExpertStats s("lost/profile.json","nano","cuda","sm_120","matrix",0,false);
@@ -108,9 +118,51 @@ int main() {
         one(s);
         one(s);
         s.flush();
+        assert(shows("stopped.json","\"complete\":true"));
         s.abandon();
         one(s);
         s.flush();
+        assert(shows("stopped.json","\"complete\":false"));
+    }
+    // Counting stops at any moment, also while the file is being written.
+    for(int i=0;i<60;i++) {
+        const auto file="race"+std::to_string(i)+".json";
+        ExpertStats s(file,"nano","cuda","sm_120","matrix",0,false);
+        one(s);
+        std::thread writing([&]{s.flush();});
+        std::this_thread::sleep_for(std::chrono::microseconds(i*40));
+        s.abandon();
+        s.flush();
+        assert(shows(file,"\"complete\":false"));
+        writing.join();
+    }
+    {
+        // Batches that were left out are in the file as soon as flush() returns.
+        ExpertStats s("burst.json","nano","cuda","sm_120","matrix",0,false);
+        for(int i=0;i<10;i++) {
+            for(int j=0;j<2000;j++) one(s);
+            s.flush();
+            std::filesystem::copy_file("burst.json","burst"+std::to_string(i)+".json");
+        }
+    }
+    {
+        // Files of others stay, and two recorders can share a folder or even a name.
+        const std::string foreign="somebody else's file";
+        std::ofstream("shared.json.tmp")<<foreign;
+        ExpertStats a("shared.json","nano","cuda","sm_120","matrix",0,false);
+        ExpertStats b("shared.json","nano","cuda","sm_120","matrix",1,false);
+        ExpertStats c("other.json","nano","cuda","sm_120","matrix",2,false);
+        for(int i=0;i<20;i++) {
+            for(auto *s:{&a,&b,&c}) one(*s);
+            std::thread first([&]{a.flush();}),second([&]{b.flush();});
+            c.flush();
+            first.join();
+            second.join();
+        }
+        a.flush();
+        assert(content("shared.json.tmp")==foreign);
+        for(const auto *file:{"shared.json","other.json"}) assert(shows(file,"\"count\":20,"));
+        std::filesystem::remove("shared.json.tmp");
     }
     {
         // No pause between batches, as during a long answer. The file has to keep up.
@@ -151,10 +203,15 @@ int main() {
   assert.deepEqual([flash.complete,flash.droppedBatches],[true,0]);
   assert.deepEqual([verified('gone/profile'),read('gone/profile').complete],[5,true]);
   assert.deepEqual([verified('stopped'),read('stopped').complete,read('stopped').droppedBatches],[2,false,0]);
+  for(let i=0;i<10;i++) {
+    const burst=read('burst'+i);
+    assert.equal(verified('burst'+i)+burst.droppedBatches,2000*(i+1));
+    assert.equal(burst.complete,!burst.droppedBatches);
+  }
   const flood=read('flood');
   assert.equal(verified('flood')+flood.droppedBatches,200000);
   assert.equal(flood.complete,flood.droppedBatches===0);
-  for(const [warning,n] of [['PROFILE_NOT_WRITTEN',2],['COUNTING_STOPPED',1],['BATCHES_DROPPED',Number(flood.droppedBatches>0)]])
+  for(const [warning,n] of [['PROFILE_NOT_WRITTEN',2],['COUNTING_STOPPED',61],['BATCHES_DROPPED',[flood,read('burst')].filter(s=>s.droppedBatches).length]])
     assert.equal(result.stderr.split('MOENET_GPU_EXPERT_WARNING '+warning).length-1,n,result.stderr);
   assert.equal(flash.kind,'moenet-expert-stats-v1');
   assert.deepEqual(flash.helper,{block:3,firstExpert:320,device:1});
