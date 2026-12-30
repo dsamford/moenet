@@ -26,7 +26,8 @@ const help=[
   '  --worker --profile mxfp4 --sync-only --full-cache keeps every layer on the worker. With the four segment files it needs two GPUs.',
   '  --cache-only requires a verified existing cache on both sites. No model transfer or automatic fallback.',
   '  --resident checks both sites between runs and reloads if the layer split needs to change. Use release CODE or wait 5 minutes idle.',
-  '  --server, --worker accept --layer-ms Vulkan0=1.38,Vulkan1=1.38 for loaded batch costs per routed layer. Add 16-row costs as Vulkan0=1.38:1.8.',
+  '  Fully native sites automatically time each GPU at 8 and 16 rows and cache the results in --state.',
+  '  --server and fixed --worker can override ms per layer for all local GPUs, e.g. --layer-ms Vulkan0=1.38:1.8 for 8:16 rows.',
   '  --server, --join, --worker accept --vram-limit Vulkan0=23GB,Vulkan1=24GiB',
   '  --server, --join, --worker accept --backend vulkan|native and --experts int8|nvfp4, or a list such as Vulkan0=native,Vulkan1=vulkan.',
   '  Each site chooses for its own GPUs at every start. Vulkan is the default and required for iq2.',
@@ -36,6 +37,7 @@ const help=[
   '  Reconnect with --worker to reuse credentials. MXFP4 uses a separate model directory.',
   '  watch | list | approve CODE | deny CODE | release CODE | revoke CODE | stop',
   '  --worker --profile mxfp4 --auto-gpus --cache-only --resident --allow-inference --tail',
+  '  --auto-gpus lets an enrolled Linux host change the GPU list between requests. Omit it to keep the enrolled list.',
   '  run CODE --tokens 16384 [--output-tokens 2-4096] [--extended-handover] --out FILE [--reference FILE] [--pipeline 1-16|auto] [--rows 8|16|auto] [--draft adaptive|fixed|fixed-3..7|cost|marginal|history|extend|ahead[-F-N] | --replay-prefix FILE] [--return full|head] [--warm-up | --no-warm-up]',
   '  Windows run and execute default to warm-up, --pipeline '+defaultGpuPipeline+' and --rows auto (16 prompt tokens per batch, 8 for large contexts or legacy registered workers).',
   '  Drafting defaults to --draft '+defaultGpuPolicy+' in a seven-slot session, or fixed (3) with older registered workers. Release to change the rollback window.',
@@ -63,7 +65,7 @@ const help=[
   '  Windows execute also requires --out FILE and accepts --reference FILE and --warm-up | --no-warm-up',
   '  Registration defaults to TCP '+defaultPort+' and state directory '+defaultState+'.',
   '  Use --state DIR for separate identities. Confirm worker codes over a trusted channel.',
-  '  Approval authorizes transfer of the assigned model layers. No GPU runs at registration.'
+  '  Approval authorizes transfer of the assigned model layers. Use --sync-only to skip worker GPU timing and inference.'
 ].join('\n');
 
 async function verify() {

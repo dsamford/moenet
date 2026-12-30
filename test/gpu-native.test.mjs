@@ -298,9 +298,14 @@ test('registered sites run any mix of workers and announce what runs',async t=>{
     tested.push(file.startsWith(state)?'server':'worker');
     return workers.map(w=>isNative(w)?{...w,tested:'here'}:w);
   };
+  const timed=[];
+  const time=async w=>{
+    timed.push([w.backend,w.path,w.pci]);
+    return w.backend==='cuda'?{ms8:0.8,ms16:1}:{ms8:1.3,ms16:1.6};
+  };
   const start=async(opts={})=>{
     await server?.close();
-    server=await startServer({state,bind:host,port,profile,'model-dir':join(root,'source'),...opts},{log(){},prepare,probe,resolveLocal,testLocal,sendFiles:transfer,
+    server=await startServer({state,bind:host,port,profile,'model-dir':join(root,'source'),...opts},{log(){},prepare,probe,resolveLocal,testLocal,time,sendFiles:transfer,
       async run(args,c){
         sessions.push(c);
         assert.ok(!/backend|experts/.test(await readFile(args.config,'utf8')),'the choice is not saved');
@@ -308,7 +313,7 @@ test('registered sites run any mix of workers and announce what runs',async t=>{
         assert.equal(String(await c.read(2)),'ok');
       }});
   };
-  const hooks={log:line=>workerLog.push(line),prepare,probe,resolveLocal,testLocal,receiveFiles:transfer,async run(args,c){
+  const hooks={log:line=>workerLog.push(line),prepare,probe,resolveLocal,testLocal,time,receiveFiles:transfer,async run(args,c){
     sessions.push(c);
     assert.ok(!/backend|experts/.test(await readFile(args.config,'utf8')));
     assert.equal(String(await c.read(2)),'ok');
@@ -335,7 +340,8 @@ test('registered sites run any mix of workers and announce what runs',async t=>{
   for(const [win,lin,expected] of [
     [{},{backend:'native'},['vulkan','hip','hip']],
     [{backend:'native',experts:'nvfp4'},{},['cuda','vulkan','vulkan']],
-    [{backend:'native'},{backend:'Vulkan1=native'},['cuda','vulkan','hip']]
+    [{backend:'native'},{backend:'Vulkan1=native'},['cuda','vulkan','hip']],
+    [{backend:'native'},{backend:'native'},['cuda','hip','hip']]
   ]) {
     await start(win);
     const job=joinServer({state:client,profile,'allow-inference':true,'cache-only':true,...lin},hooks);
@@ -352,10 +358,19 @@ test('registered sites run any mix of workers and announce what runs',async t=>{
     assert.deepEqual(linuxSide.choice,lin);
     assert.deepEqual(windowsSide.peerWorkers,linuxSide.workers);
     assert.deepEqual(windowsSide.placement.devices.map(d=>d.worker.backend),expected);
+    if(expected.join()==='cuda,hip,hip') {
+      assert.deepEqual(list.layerTiming,{source:'auto',value:'Vulkan0=0.8:1'});
+      assert.deepEqual(windowsSide.placement.devices.map(d=>d.layerMs),[1,1.6,1.6]);
+      assert.equal(timed.length,4,'two HIP devices and two CUDA paths are each timed once');
+    }
     if(win.experts) assert.deepEqual([windowsSide.workers[0].path,windowsSide.workers[0].experts],['fp4','nvfp4']);
     assert.equal(workerLog.some(l=>l.includes('Vulkan1 native hip worker')&&l.includes(hash('b'))),expected[2]==='hip');
     workerLog.length=0;
   }
+
+  await start({backend:'native','layer-ms':'Vulkan0=2:3'});
+  assert.deepEqual((await control(state,{command:'list'})).layerTiming,{source:'override',value:'Vulkan0=2:3'});
+  assert.equal(timed.length,4);
 
   // A refused choice stops the site before it connects.
   await assert.rejects(joinServer({state:client,profile,'allow-inference':true,'cache-only':true,backend:'native',experts:'nvfp4'},hooks),/Blackwell/);

@@ -7,22 +7,35 @@ Use a single Windows coordinator and a single Linux supervisor with one native w
 * **Reproduce a selection.** Use the [layer file procedure](layer-files.md) and the agent's all-cards build at e50c5f8 or the converged branch. An explicit list in the enrollment selects the cards. Every selected card must fit at least one layer. Keep separate private state directories for separate enrollments. Test one selection at a time. The original two-card enrollment and four-segment format still work.
 * **Automatic changes on one host.** Use this branch's JavaScript on both ends with the individual-layer native worker. Use one already approved host identity. The Linux operator opts in explicitly because additional devices on the host may be used. A smaller enrollment can offer additional cards without editing a certificate, replacing its original device list or gaining any additional right to receive files. The protocol requires the full set of 28 MXFP4 files on each site plus the Linux tail. File presence and size are checked up front and hashes before first use. There is no automatic sync. See [the layer instructions](layer-files.md) for offline splitting and verification.
 
-Keep the unmodified package for the static trial. For source use Node 22.21 or later and the normal Windows or Linux build. On Linux the source launcher looks for the built executables and their matching HIP, SYCL and CUDA libraries in `~/.cache/moenet-phase0-vulkan/build/bin`. Check the libraries, drivers and PCI IDs per [native backends](native-backends.md). Any discrete GPU with native kernels is eligible, see [which GPUs work](gpu-quickstart.md#which-gpus-work). Each vendor's native driver and a working Vulkan device listing are still needed. A missing runtime excludes that backend. Do not run manual and automatic workers against the same cards simultaneously.
+Keep the original package to reproduce the earlier trial. For source use Node 22.21 or later and the normal Windows or Linux build. On Linux the source launcher looks for the built executables and their matching HIP, SYCL and CUDA libraries in `~/.cache/moenet-phase0-vulkan/build/bin`. Check the libraries, drivers and PCI IDs per [native backends](native-backends.md). Any discrete GPU with native kernels is eligible, see [which GPUs work](gpu-quickstart.md#which-gpus-work). Each vendor's native driver and a working Vulkan device listing are still needed. A missing runtime excludes that backend. Do not run manual and automatic workers against the same cards simultaneously.
+
+In either Linux example, set `STATE` to the private directory of the approved enrollment and `LAYERS` to the verified layer directory. For fair comparisons, use the same timing method in every run.
 
 ### Coordinator
 
-Measure the local card with the native checker's `--backend cuda --path matrix --device 0 --layer-time`, after confirming its physical PCI address. Give the server its ms8 and ms16 results, in that order. These are generated-block estimates. They do not measure the decoder, head, network or remote tail cost. Without the option the server measures its card itself at the first start.
+Use this branch on both hosts for automatic layer timing. The native server and worker measure each local GPU at 8 and 16 rows on first use, including a single RTX 5090 and a group of identical R9700s. Allow a few minutes on the first start. Each host caches its measurements under its own `--state`. The checker uses generated blocks, so its estimates exclude the decoder, output head, WAN and remote tail.
 
 ```powershell
-node tools/gpu-cli.mjs --server --bind 0.0.0.0 --port 18442 --profile mxfp4 --backend native --experts int8 --layer-ms "Vulkan0=$($timing.ms8):$($timing.ms16)"
-node tools/gpu-cli.mjs watch
+node tools/gpu-cli.mjs --server --bind 0.0.0.0 --port 18442 --profile mxfp4 --backend native --experts int8
 ```
 
-Use the normal pinned enrollment and compare the approval code out of band before approving. Only expose the port on intended networks. Never copy the authority directory, enrollment keys or control token between sites. Worker GPUs see their input activations. TLS protects the transport and does not provide prompt secrecy from an authorized GPU host.
+In a second shell, run `node tools/gpu-cli.mjs watch`. Use the normal pinned enrollment and compare the approval code out of band before approving. Only expose the port on intended networks. Never copy the authority directory, enrollment keys or control token between sites. Worker GPUs see their input activations. TLS protects the transport and does not provide prompt secrecy from an authorized GPU host.
+
+### Linux with the enrolled GPUs
+
+For a repeatable test on exactly the four enrolled R9700s, start the worker with the existing enrollment and verified MXFP4 cache. The planner can move layers between these cards and Windows. It keeps the GPU list fixed.
+
+```sh
+node tools/gpu-cli.mjs --worker --state "$STATE" --model-dir "$LAYERS" \
+  --profile mxfp4 --backend native --experts int8 \
+  --allow-inference --cache-only --resident --tail
+```
+
+Check `placement.policy` and `placement.devices[].layerMs` in the first run report. With costs for every GPU and a movable site boundary, expect `all-layer-ms`. An older Linux worker may omit timing data. For a fixed, fully native group the first request then uses `equal-stage-speed`. With shared reports enabled, a complete prompt of at least 32 full batches supplies median service times per layer on both sites. The coordinator can rebalance once from those observations before the next request, subject to current memory limits. Look for `timingSource` set to `resident-prompt` on a reloaded route. This estimate stays within the session. Prime again after a move before comparing warm timings. Use `list` to check the coordinator's `layerTiming` source and values. For a controlled experiment, the server or fixed worker can [override its local costs](mixed-gpu-placement.md#automatic-placement-on-a-registered-pair) with `--layer-ms`.
 
 ### Linux automatic mode
 
-Start from the private state directory of an enrolled worker. Specify the actual layer directory if different from its saved cache.
+Use `--auto-gpus` only when the Linux host may add or drop GPUs between requests. This mode measures each available card and accepts no manual `--layer-ms` on Linux.
 
 ```sh
 MOENET_GPU_TIMING=1 MOENET_GPU_REMOTE_TIMING=1 node tools/gpu-cli.mjs --worker \

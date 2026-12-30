@@ -26,7 +26,7 @@ async function store(t) {
 
 test('an unknown card of every library is accepted after one self-test, and timed',async t=>{
   const file=await store(t),workers=await resolve(),tested=[],lines=[];
-  assert.deepEqual(workers.map(w=>[w.backend,w.arch,w.path,w.measure]),[['hip','gfx1200','dot',true],['cuda','sm_86','matrix',true],['sycl','intel_gpu_dg2_g10','matrix',true]]);
+  assert.deepEqual(workers.map(w=>[w.backend,w.arch,w.path]),[['hip','gfx1200','dot'],['cuda','sm_86','matrix'],['sycl','intel_gpu_dg2_g10','matrix']]);
   const hooks={test:async w=>{tested.push(w.id);return 146;},files:async()=>({check:hash('c'),reference:hash('d')}),driver:async()=>'linux 7',log:l=>lines.push(l)};
   const first=await testCards(workers,file,hooks);
   assert.deepEqual([tested.length,...first.map(w=>w.tested)],[3,'here','here','here']);

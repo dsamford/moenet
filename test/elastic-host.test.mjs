@@ -106,7 +106,7 @@ test('one enrolled host changes from two to seven to three native cards over the
   // Each card is tested once, before its first timing.
   const testLocal=async workers=>workers.map(w=>({...w,tested:'here'}));
   server=await startServer({state,bind:host,port,profile,backend:'native','model-dir':source},{
-    log,testLocal,time:async()=>({ms8:1,ms16:1}),prepareLayers,sendLayer:transfer,prepare:deny,sendFiles:deny,
+    log,testLocal,time:async()=>({ms8:0.8,ms16:1}),prepareLayers,sendLayer:transfer,prepare:deny,sendFiles:deny,
     resolveLocal:async()=>[{id:'Vulkan0',backend:'cuda',arch:'sm_120',driver:'7',path:'matrix',experts:'int8',sha256}],
     probe:async()=>[{id:'Vulkan0',freeBytes:19*gib,totalBytes:32*gib}],
     async run(args,c) {
