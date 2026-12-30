@@ -274,7 +274,7 @@ struct Engine {
         split->ring.restart(n-((n-1)%tile+1),n);
         auto last=Clock::now();
         double drafts_before=head->draft_ms;
-        const auto spent=[&]{return std::array<double,5>{split->head_ms,split->submit_ms,split->wait_ms,split->tail_ms,head->sync_ms};};
+        const auto spent=[&]{return std::array<double,6>{split->head_ms,split->submit_ms,split->wait_ms,split->tail_ms,head->sync_ms,hash_ms};};
         auto before=spent();
         while(!done()) {
             if(!head->chain.open) {
@@ -345,7 +345,7 @@ struct Engine {
                  <<"\",\"discarded\":"<<thrown<<",\"rows\":"<<rows<<",\"draftMs\":"<<(head->draft_ms-drafts_before)
                  <<",\"targetMs\":"<<target_ms<<",\"commitMs\":"<<ms(commit_start);
             const auto parts=spent();
-            const char *names[]={"headMs","submitMs","waitMs","tailMs","syncMs"};
+            const char *names[]={"headMs","submitMs","waitMs","tailMs","syncMs","hashMs"};
             for(size_t i=0;i<parts.size();i++) steps<<",\""<<names[i]<<"\":"<<(parts[i]-before[i]);
             before=parts;
             steps<<",\"proposals\":[";
