@@ -102,7 +102,7 @@ node tools/flash-trial.mjs assemble settings.json windows.json lab.json --out ro
 node tools/flash-trial.mjs plan route.json
 ~~~
 
-The `settings.json` file specifies a positive `epoch`, total context and the SHA-256 of the verified `flash-layout.json`. Replace the placeholder with the real digest. Start with the short context. 
+The `settings.json` file specifies a positive `epoch`, total context and the SHA-256 of the verified `flash-layout.json`. Replace the placeholder with the real digest. Start with the short context.
 
 ~~~json
 {
@@ -116,7 +116,7 @@ The `settings.json` file specifies a positive `epoch`, total context and the SHA
 
 Link formats work as for Nano. Without `"format"` in the settings, `assemble` takes `--wan-format` (default `int8`) and `--lan-format` (default `float32`). Both are part of the fingerprint, and the measured class of the link picks one of them. Add `--wan-format float32` for a first correctness run. A `"format"` in the settings applies to every link. Private links with their own TLS endpoints are not measured and use `float32` unless `"format"` is set. For three or more sites `assemble` always writes one fixed format, by default `float32`, and refuses the two options.
 
-Share the immutable `route.json` privately. The plan lists the participating sites, shard filenames, estimated allocations, expert ranges and fingerprint. Only those sites participate. On a membership or memory change, collect fresh probes, increment the epoch and recompute. A changed route requires new approvals. There is no in-flight migration. A disconnection ends the request. Start subsequent sessions with fresh state. 
+Share the immutable `route.json` privately. The plan lists the participating sites, shard filenames, estimated allocations, expert ranges and fingerprint. Only those sites participate. On a membership or memory change, collect fresh probes, increment the epoch and recompute. A changed route requires new approvals. There is no in-flight migration. A disconnection ends the request. Start subsequent sessions with fresh state.
 Newly assembled routes prefer whole groups. When a local expert split is necessary, the planner balances free memory between its two cards in 32-expert increments. Previously assembled routes keep their original cuts. Reassemble if the roster or available memory changes and approve the new fingerprint.
 
 Each participating site extends its own local settings.
