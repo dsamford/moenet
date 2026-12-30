@@ -60,6 +60,7 @@ async function lab(t,{server:serverOptions={},worker:workerOptions={},fault={},r
     if(pos>=tokens) await delay(nativeMs(owner.index)+1);
     if(fault.worker===owner.index&&pos>=tokens+8) throw Error('device lost at C:\\Users\\Somebody Else\\x.dll');
     if(fault.cut===owner.index&&pos>=tokens+8) fault.sockets();
+    if(fault.quiet&&owner.index===0&&pos>=tokens+8) await fault.quiet();
     observe?.('MOENET_GPU_SEGMENT '+[seq,pos,width,pos>=tokens?nativeMs(owner.index):.001].join(' '));
     return frame.subarray(0,n);
   }});
@@ -167,11 +168,12 @@ async function lab(t,{server:serverOptions={},worker:workerOptions={},fault={},r
     await until(fault.expect??'resident');
   }
   if(!fault.expect) await control(state,{command:'release',id});
-  await limit(joined.catch(()=>{}),15000);
+  // What the worker's command ends with. The launcher turns an error into exit code 1.
+  const ended=await limit(joined.then(()=>null,e=>e),15000);
   if(!fault.stopped) await until('offline');
   const load=async where=>Promise.all((await reportFiles(join(where,'reports'))).map(f=>readFile(f,'utf8')));
   assert.deepEqual(console.error.mock.calls.flatMap(c=>c.arguments).filter(l=>String(l).startsWith('Run report not written.')),[]);
-  return {root,state,client,id,failures,coordinator:await load(state),worker:await load(client)};
+  return {root,state,client,id,failures,ended,coordinator:await load(state),worker:await load(client)};
 }
 
 test('after each request both sites hold the same complete report',async t=>{
@@ -295,6 +297,24 @@ test('a lost connection leaves each site its own part, marked incomplete',async 
     assert.deepEqual([r.complete,r.status,r.missing[0].site,r.sites.length],[false,'failed',other,1]);
     assert.ok(r.sites[0].batches.columns.seq.length>tokens/rows,JSON.stringify(r.sites[0].error));
   }
+});
+
+test('the worker ends with an error when the connection is lost between two batches',async t=>{
+  // The coordinator holds the next batch back, so every reply is out and the
+  // connection ends exactly between two frames.
+  let end;
+  const x=await lab(t,{fault:{expect:'offline',sockets:undefined,async quiet(){
+    await delay(100);
+    if(!end) {end=true;this.sockets();}
+  }}});
+  assert.match(String(x.ended),/The connection ended before the report/);
+  const r=readReport(x.worker[0]);
+  assert.deepEqual([x.worker.length,r.status,r.complete],[1,'failed',false]);
+});
+
+test('the worker ends without an error after its requests, with and without reports',async t=>{
+  for(const options of [{requests:2},{server:{'no-report':true}},{worker:{'no-report':true}}])
+    await t.test(JSON.stringify(options),async t=>assert.equal((await lab(t,options)).ended,null));
 });
 
 test('a request chooses the link format without a reload, and both reports name it',async t=>{
