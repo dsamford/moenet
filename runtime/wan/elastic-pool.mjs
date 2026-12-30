@@ -38,8 +38,8 @@ export function selectInventory(cards,ids) {
 }
 
 // An absent adapter or changed driver invalidates that worker, not its peers.
-// Force timing for homogeneous groups, too. New devices never inherit another
-// card's measurements. A failed timing removes only that device from this scan.
+// Never reuse another card's measurements. A timing failure excludes only
+// the affected device from this scan.
 export async function inventory({discover,profile,limits,time,saved,log,rows,resident,connected=true,now=()=>performance.now()}) {
   // Cold card profiling must not consume the entire resident handshake.
   const deadline=now()+(resident?90000:450000);
@@ -50,7 +50,7 @@ export async function inventory({discover,profile,limits,time,saved,log,rows,res
     const w=found.workers[i],pci=pciAddress(d.pci??d.deviceId);
     if(!w||d.id!==w.id||!pci||pci!==pciAddress(w.pci)) throw Error('Inventory PCI binding changed');
     try {
-      const result=await measuredLayers([{...w,measure:true}],saved,async card=>{
+      const result=await measuredLayers([w],saved,async card=>{
         if(resident&&Math.min(d.freeBytes,d.vramLimitBytes??Infinity)<3*2**30)
           throw Error('Insufficient spare VRAM for a cold timing');
         const timeout=connected?Math.floor(Math.min(resident?15000:60000,deadline-now())):600000;

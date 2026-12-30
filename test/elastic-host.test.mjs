@@ -105,8 +105,9 @@ test('one enrolled host changes from two to seven to three native cards over the
   }
   server=await startServer({state,bind:host,port,profile,backend:'native','model-dir':source},{
     log,prepareLayers,sendLayer:transfer,prepare:deny,sendFiles:deny,
+    time:async()=>({ms8:0.8,ms16:1}),
     resolveLocal:async()=>[{id:'Vulkan0',backend:'cuda',arch:'sm_120',driver:'7',path:'matrix',experts:'int8',sha256}],
-    probe:async()=>[{id:'Vulkan0',freeBytes:19*gib,totalBytes:32*gib,layerMs:1}],
+    probe:async()=>[{id:'Vulkan0',freeBytes:19*gib,totalBytes:32*gib}],
     async run(args,c) {
       capture('windows',c);
       assert.equal(c.completed,epoch);

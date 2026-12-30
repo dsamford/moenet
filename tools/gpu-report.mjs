@@ -198,6 +198,32 @@ async function publishFile(operation,maxDelay=160) {
   }
 }
 
+// One complete prompt can calibrate an older native peer that sent no
+// timings. Use service (GPU and local handoff), excluding queueing, WAN,
+// speculative rounds and setup. Never mix units across the two sites.
+export function promptLayerSample(report) {
+  if(!report?.complete||report.status!=='ok'||report.sites?.length!==2) return;
+  const {rows,promptTokens}=report.sites[0].options??{};
+  const count=promptTokens/rows;
+  if(![8,16].includes(rows)||!Number.isSafeInteger(count)||count<32) return;
+  const devices=[];
+  for(const [site,part] of report.sites.entries()) {
+    const c=part.batches?.columns;
+    if(part.site!==site||!c||part.batches.omitted||!part.gpus?.length||
+       part.options?.rows!==rows||part.options?.promptTokens!==promptTokens||!c.seq||!c.rows||c.rows.length<count) return;
+    for(let i=0;i<count;i++) {
+      if(c.rows?.[i]!==rows||c.pos?.[i]!==i*rows||c.seq?.[i]!==report.sites[0].batches.columns.seq?.[i]) return;
+    }
+    for(const [k,g] of part.gpus.entries()) {
+      const values=c['service'+k+'Ms']?.slice(0,count);
+      if(g.index!==devices.length||!Number.isSafeInteger(g.layers)||g.layers<1||values?.length!==count||
+         !values.every(x=>Number.isFinite(x)&&x>0&&x<600000)) return;
+      devices.push({id:g.device,layers:g.layers,layerMs:spread(values).p50/g.layers});
+    }
+  }
+  return {rows,devices};
+}
+
 // The recorder of a running site: writes its own part as soon as a request
 // ends, and the combined report over it when the other parts arrive.
 export class RunReporter extends RunRecorder {
@@ -216,6 +242,7 @@ export class RunReporter extends RunRecorder {
   }
   process(pid) {if(Number.isSafeInteger(pid)) this.#pids.add(pid);}
   begin(phase) {
+    this.promptSample=undefined;
     if(this.role==='coordinator') this.id=randomBytes(8).toString('hex');
     super.begin(phase);
   }
@@ -267,7 +294,9 @@ export class RunReporter extends RunRecorder {
         [...parts,...missing].some(p=>p.site>=this.sites)) return this.lacking('invalid');
     } catch {return this.lacking('invalid');}
     this.waiting=false;
-    await this.#write(combineParts(read.parts,read.missing));
+    const report=combineParts(read.parts,read.missing);
+    if(this.role==='coordinator') this.promptSample=promptLayerSample(report);
+    await this.#write(report);
   }
   // A full disk or a removed folder must not end a run.
   async #write(report) {

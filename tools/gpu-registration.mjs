@@ -14,7 +14,7 @@ import {createAuthority,createWorkerRequest,verifyWorkerRequest,approveWorker,in
 import {siteConfig,gpuPlan,gpuRows,gpuDraftMode,gpuDraftSelection,localVramLimits,chooseGpuLayout} from './gpu-plan.mjs';
 import {qualitySuiteVersion,validateQualityCase} from './quality-cases.mjs';
 import {runSite,placementDevices,localWorkers} from './gpu-sites.mjs';
-import {layerTime,measuredLayers,peerWorkers,siteChoice,workerLabel,workerSummary} from '../runtime/wan/gpu-native.mjs';
+import {isNative,layerTime,measuredLayers,peerWorkers,siteChoice,workerLabel,workerSummary} from '../runtime/wan/gpu-native.mjs';
 import {requireTimings} from '../runtime/wan/gpu-cards.mjs';
 import {parseVramLimit} from '../runtime/wan/gpu-memory.mjs';
 import {discoverLinuxGpus} from '../runtime/wan/gpu-discovery.mjs';
@@ -112,6 +112,34 @@ export function layerCosts(value,devices,rows=defaultRows) {
   if(devices.some(d=>!Object.hasOwn(costs,d))) throw Error('Supply --layer-ms for all enrolled GPUs');
   if(rows===defaultRows) return costs;
   return devices.every(d=>Object.hasOwn(larger,d))?larger:{};
+}
+
+// Run before listening or connecting. Keep PCI identities and timing cache
+// local. Only the costs selected for the request's row count cross the link.
+async function siteTimes(state,workers,override,time,log) {
+  if(override!==undefined||!workers?.length||!workers.every(isNative)) return override;
+  const file=join(state,'layer-ms.local.json');
+  const saved=existsSync(file)?await json(file):{};
+  const measured=await measuredLayers(workers,saved,w=>{
+    log('Measuring '+w.id+' ('+w.backend+' '+w.path+') once for 8 and 16 rows.');
+    return time(w);
+  });
+  await save(file,{...saved,...measured.times});
+  log('Automatic ms per routed layer for 8:16 rows '+measured.value);
+  return measured.value;
+}
+
+// The linked reporter retains only this request's sample. Restrict it to
+// the exact, ordered native route without reported peer costs.
+export function residentCosts(placement,sample,rows,local) {
+  if(placement?.policy!=='equal-stage-speed'||sample?.rows!==rows||
+     sample.devices.length!==placement.devices.length) return;
+  for(const [i,d] of placement.devices.entries()) {
+    const m=sample.devices[i];
+    if(!isNative(d.worker)||(i>=local&&d.layerMs!==undefined)||d.id!==m.id||
+       placement.layerCounts[i]!==m.layers||!Number.isFinite(m.layerMs)||m.layerMs<=0) return;
+  }
+  return sample.devices.map(d=>d.layerMs);
 }
 
 // Each target keeps its own split. The names of the first two are older.
@@ -214,7 +242,7 @@ export async function control(state,message) {
   } finally {socket.destroy();}
 }
 
-export async function startServer(opts,{modelRoot=join(home,'models','phase0'),sendFiles=sendLayers,sendLayer=sendLayerFiles,run=runSite,probe=placementDevices,prepare=prepareCache,prepareLayers=prepareLayerCache,resolveLocal=localWorkers,log=console.log}={}) {
+export async function startServer(opts,{modelRoot=join(home,'models','phase0'),sendFiles=sendLayers,sendLayer=sendLayerFiles,run=runSite,probe=placementDevices,prepare=prepareCache,prepareLayers=prepareLayerCache,resolveLocal=localWorkers,time=layerTime,log=console.log}={}) {
   const model=gpuModel(opts.profile),{id:profile}=model;
   const state=resolve(opts.state??defaultState);
   await privateDir(state);
@@ -243,13 +271,14 @@ export async function startServer(opts,{modelRoot=join(home,'models','phase0'),s
   // One format for each class of link. A run can choose others.
   const defaultFormats={wan:opts['wan-format'],lan:opts['lan-format']};
   for(const f of Object.values(defaultFormats)) phaseFormats(f);
-  const workers=(await resolveLocal(local)).map(workerSummary);
+  const resolved=await resolveLocal(local),workers=resolved.map(workerSummary);
   const cuda=process.env.MOENET_COORDINATOR==='cuda';
   if(cuda) {
     if(profile!=='mxfp4'||workers[0]?.backend!=='cuda') throw Error('CUDA coordinator requires a native CUDA worker and MXFP4');
     decoderDirectory(true);
     draftKernels();
   }
+  const layerMs=await siteTimes(state,resolved,opts['layer-ms'],time,log);
   if(!existsSync(tls)) await createAuthority(tls);
   const keys=await credentials(tls,'coordinator');
   const pin=sha(new X509Certificate(keys.cert).raw);
@@ -267,7 +296,7 @@ export async function startServer(opts,{modelRoot=join(home,'models','phase0'),s
     network:{server:{bind,advertise:r.linux.advertise}}});
   function status() {
     return {bind,elasticPool:1,historyTrial:2,qualitySuite:qualitySuiteVersion,...(named.length&&{bindings}),localPeers:links.peers.local,internetPeers:links.peers.internet,pin,dir,profile,...budget,...(cuda&&{coordinator:'cuda',draftKernels:draftKernels()}),
-      gpuWorkers:workers,pending:Array.from(pending.values(),p=>({...describe(p.request),ip:p.ip,expires:p.expires})),
+      gpuWorkers:workers,...(layerMs!==undefined&&{layerTiming:{source:opts['layer-ms']===undefined?'auto':'override',value:layerMs}}),pending:Array.from(pending.values(),p=>({...describe(p.request),ip:p.ip,expires:p.expires})),
       workers:Array.from(members,([id,m])=>({...describe(m.request),
         ...(live.get(id)?.elastic&&{elastic:true,activeDevices:live.get(id).activeDevices,available:live.get(id).available,omitted:live.get(id).omitted}),status:live.get(id)?.status??'offline',
         allowInference:live.get(id)?.allowInference??false,cacheOnly:live.get(id)?.cacheOnly,
@@ -528,20 +557,26 @@ export async function startServer(opts,{modelRoot=join(home,'models','phase0'),s
       await put(socket,{tokens:task.tokens,...(extended&&{capacity,warmPrefix}),
         ...(draftMode!=='fixed'&&{draftMode}),
         ...((rows!==defaultRows||pipeline>legacyPipeline)&&{rows,pipeline})});
-      let placement,activeReturn,pool;
+      let placement,activeReturn,pool,learned;
       async function resources() {
         const [local,remote]=await Promise.all([probe({...cfg,...choice}),get(read,elastic?600000:120000)]);
         if(elastic){
           const host=validateInventory(remote.devices,remote.workers,profile);
           current.available=host.map(d=>d.id);
           return {tokens:task.tokens,profile,layers,devices:[{...local[0],worker:workers[0],
-              layerMs:layerCosts(opts['layer-ms'],cards,rows)[local[0].id]??local[0].layerMs},...host],
+              layerMs:layerCosts(layerMs,cards,rows)[local[0].id]??local[0].layerMs},...host],
             outputCap:capacity,rows,draftMode,flexible:true,fullCache:true,returnHead:current.session.returnMode==='head'};
         }
         if(!Array.isArray(remote.devices)||remote.devices.length!==cfg.linuxDevices.length||
            remote.devices.some((d,i)=>d?.id!==cfg.linuxDevices[i])) throw Error('Wrong enrolled GPU order');
-        const costs=layerCosts(opts['layer-ms'],cards,rows);
-        return {tokens:task.tokens,profile,devices:[...local.map(d=>({...d,layerMs:costs[d.id]})),...remote.devices].map((d,i)=>({...d,worker:[...workers,...remoteWorkers][i]})),outputCap:capacity,rows,draftMode,flexible:extended,fullCache,...(layers&&{layers}),returnHead:current.session.returnMode==='head'};
+        const costs=layerCosts(layerMs,cards,rows);
+        const devices=[...local.map(d=>({...d,layerMs:costs[d.id]})),...remote.devices]
+          .map((d,i)=>({...d,worker:[...workers,...remoteWorkers][i]}));
+        // A fresh memory probe after unloading must use the same calibration
+        // that justified the move. It is scoped to this fixed connection.
+        if(remote.devices.some(d=>d.layerMs!==undefined)) learned=undefined;
+        if(learned) devices.forEach((d,i)=>{d.layerMs=learned[i];});
+        return {tokens:task.tokens,profile,devices,outputCap:capacity,rows,draftMode,flexible:extended,fullCache,...(layers&&{layers}),returnHead:current.session.returnMode==='head'};
       }
       async function place(reload) {
         const options=await resources();
@@ -552,6 +587,7 @@ export async function startServer(opts,{modelRoot=join(home,'models','phase0'),s
           current.omitted=placement.omitted;
           current.workers=remoteWorkers=pool.active.slice(1).map(d=>d.worker);
         } else placement=reviewEnabled?chooseAfterUnload(options):chooseGpuLayout(options);
+        if(learned&&!elastic) placement.timingSource='resident-prompt';
         current.layerCounts=placement.layerCounts;
         if(reload) current.review={...current.review,to:placement.layerCounts};
         log('Placement '+id+' '+JSON.stringify(placement));
@@ -591,6 +627,12 @@ export async function startServer(opts,{modelRoot=join(home,'models','phase0'),s
         if(reviewEnabled) channel.rebalance=async()=>{
           const start=performance.now();
           await cache.recheck?.();
+          // One calibration at most. Never revise a supplied timing vector,
+          // extrapolate across memberships or retain a previous client's data.
+          if(!elastic&&!learned&&opts['layer-ms']===undefined) {
+            learned=residentCosts(placement,channel.recorder?.promptSample,rows,workers.length);
+            if(learned) log('Automatic resident prompt ms per routed layer '+JSON.stringify(learned));
+          }
           const snapshot=await resources();
           let review;
           if(elastic){
@@ -797,17 +839,7 @@ export async function joinServer(opts,{receiveFiles=receiveLayers,receiveLayer=r
   const local={site:'linux',profile,linuxDevices:request.linuxDevices,...choice};
   siteChoice(local);
   const resolved=opts['allow-inference']&&!elastic?await resolveLocal(local):undefined,workers=resolved?.map(workerSummary);
-  let layerMs=opts['layer-ms'];
-  if(resolved&&layerMs===undefined) {
-    const kept=join(state,'layer-ms.local.json');
-    if(resolved.some(w=>w.measure)) log('Checking the layer time of the local GPUs. The first time takes a few minutes.');
-    const measured=await measuredLayers(resolved,existsSync(kept)?await json(kept):{},time);
-    if(measured) {
-      await save(kept,measured.times);
-      layerMs=measured.value;
-      log('Measured ms per routed layer for 8:16 rows '+layerMs);
-    }
-  }
+  const layerMs=await siteTimes(state,resolved,opts['layer-ms'],time,log);
   const capFile=join(state,'vram.local.json'),timesFile=join(state,'layer-ms.local.json');
   // A pool may include newly arrived or temporarily absent device IDs.
   // Limits remain local and are filtered again after subset selection.

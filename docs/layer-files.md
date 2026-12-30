@@ -67,7 +67,7 @@ Files that are already there are checked and not sent again. More layers than th
 
 ### Steer the split
 
-Each run is planned again from the free memory of all GPUs and the optional `--layer-ms` costs. To move layers away from a GPU, lower its cap with `--vram-limit` on that site, for example `Vulkan0=28.5GB`. The coordinator logs the result as `Placement` and the worker as `Routed layers 12/16`.
+The planner rechecks free memory and uses available layer timings. On this branch [fully native sites](elastic-host.md) measure costs automatically, even when the enrolled GPU list is fixed. To move layers away from a GPU, lower its cap with `--vram-limit` on that site, for example `Vulkan0=28.5GB`. The coordinator logs the result as `Placement` and the worker as `Routed layers 12/16`.
 
 ### More GPUs on the coordinator
 

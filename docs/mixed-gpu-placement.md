@@ -10,13 +10,13 @@ With [one file per layer](layer-files.md) on both sites these limits do not appl
 
 ## Automatic placement on a registered pair
 
-For an approved two-GPU Linux worker with an existing verified MXFP4 cache, use the same registration state and profile as the [site runner](gpu-sites.md). The following example adds optional per-layer timings. Replace the numbers with measurements from the same model, context and workload, or omit `--layer-ms` to assume equal speed.
+For an approved two-GPU Linux worker with a verified MXFP4 cache, use the same registration state and profile as the [site runner](gpu-sites.md). On this branch, a fully native site measures layer times on first use and caches them for later sessions. This works with a fixed GPU list. See the [host trial](elastic-host.md) for coordinator setup and optional Linux GPU discovery.
 
 ~~~sh
-./moenet --worker --profile mxfp4 --allow-inference --cache-only --layer-ms Vulkan0=1.38:1.8,Vulkan1=1.38:1.8
+./moenet --worker --profile mxfp4 --backend native --allow-inference --cache-only
 ~~~
 
-Each pair gives milliseconds per routed layer for eight-row and 16-row batches, respectively, on that GPU under its expected load. A lone value only applies to eight-row runs. Estimate it from steady local segment time divided by routed layers. Exclude initialization and WAN traffic.
+To override automatic timing for a controlled test, pass each local GPU's milliseconds per routed layer to `--server` or the fixed `--worker`. For example, `--layer-ms Vulkan0=1.38:1.8,Vulkan1=1.38:1.8` supplies eight-row and 16-row costs in that order. A lone value only applies to eight-row runs. Use comparable measurements across both sites and exclude initialization and WAN traffic.
 
 The standard two-card MXFP4 cache covers segments 1–3 on Linux. Windows has segments 0 and 1, the spine and the MTP head. Segment 1 is available on both sides, so Windows can take 7–14 routed layers without another transfer. For example, in a 9/9/10 split Windows takes segment 0 and two layers of segment 1. Linux A takes the remaining five layers of segment 1 and four layers of segment 2. Linux B takes the final three layers of segment 2 and all of segment 3. Dense blocks follow the preceding routed layer. Each GPU loads just its assigned spans, with a separate context for each span.
 
