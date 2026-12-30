@@ -21,6 +21,8 @@ export MOENET_EXPERT_SHARE=1
 
 The same environment variables work on either OS. Leave `MOENET_EXPERT_SHARE` unset for local analysis only. When supported by the native writer, `MOENET_EXPERT_TIMING=0` and `MOENET_EXPERT_PAIRS=0` disable timing and pair capture independently. Expert overlap is a separate switch. The ordinary launch, placement and inference commands stay the same.
 
+Intel counting requires a SYCL worker and library with the #41 observer. It reports expert choices without GPU timing events. For counts alone, set both `MOENET_EXPERT_TIMING=0` and `MOENET_EXPERT_PAIRS=0` and leave `MOENET_EXPERT_OVERLAP` unset. A request for concurrent expert execution on SYCL fails explicitly. The reader reports missing timings and pairs as unavailable. Do not compare them as zero time or zero co-activation.
+
 After the run, on the coordinator
 
 ```sh

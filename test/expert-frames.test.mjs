@@ -21,10 +21,11 @@ function directory(t) {
 
 test('timing and pair controls affect only a local, opted-in expert file',t=>{
   const dir=directory(t);
-  for(const name of ['TIMING','PAIRS']) {
-    const key='MOENET_EXPERT_'+name,out='MNB_EXPERT_'+name,device={backend:'cuda'};
+  for(const backend of ['cuda','hip','sycl']) for(const name of ['TIMING','PAIRS']) {
+    const key='MOENET_EXPERT_'+name,out='MNB_EXPERT_'+name,device={backend};
     assert.deepEqual(expertEnvironment(device,{[key]:'0'}),{});
     const env={MOENET_EXPERT_PROFILE:dir,[out]:'0'};
+    assert.equal(expertEnvironment(device,env).MNB_EXPERT_FRAMES,'1');
     assert.equal(expertEnvironment(device,env)[out],undefined);
     assert.equal(expertEnvironment(device,{...env,[key]:'1'})[out],undefined);
     assert.equal(expertEnvironment(device,{...env,[key]:'0'})[out],'0');

@@ -16,9 +16,10 @@ export function gpuTimingEnabled(source=process.env) {
 // Local policy on the process launching a segment. Never take paths from a
 // route or a peer, or pass the profile to qualification, MTP or the decoder.
 export function expertEnvironment({backend},source=process.env,fixedPrompt) {
-  if(backend!=='hip'&&backend!=='cuda') return {};
+  if(backend!=='hip'&&backend!=='cuda'&&backend!=='sycl') return {};
   const overlap=source.MOENET_EXPERT_OVERLAP??'0';
   if(overlap!=='0'&&overlap!=='1') throw Error('MOENET_EXPERT_OVERLAP must be 0 or 1');
+  if(backend==='sycl'&&overlap==='1') throw Error('MOENET_EXPERT_OVERLAP requires CUDA or HIP');
   const env=overlap==='1'?{MOENET_EXPERT_OVERLAP:'1'}:{};
   if(source.MOENET_EXPERT_PROFILE) {
     for(const name of ['TIMING','PAIRS']) {

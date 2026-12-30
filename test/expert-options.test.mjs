@@ -21,7 +21,10 @@ test('expert options are local and off by default, including inherited MNB contr
       assert.throws(()=>expertEnvironment({backend},{...env,MOENET_EXPERT_PROMPT_TOKENS:bad}),/TOKENS/);
     }
   }
-  for(const backend of ['vulkan','metal','cpu','sycl']) assert.deepEqual(expertEnvironment({backend},env),{});
+  const intel={backend:'sycl'};
+  assert.deepEqual(expertEnvironment(intel,{}),{});
+  assert.throws(()=>expertEnvironment(intel,env),/OVERLAP requires CUDA or HIP/);
+  for(const backend of ['vulkan','metal','cpu']) assert.deepEqual(expertEnvironment({backend},env),{});
   for(const id of [undefined,'Vulkan0']) for(const platform of ['linux','win32'])
     assert.ok(!Object.keys(nativeEnvironment(id,env,platform)).some(k=>/EXPERT|MNB_/.test(k)));
 });

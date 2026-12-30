@@ -122,6 +122,18 @@ test('only concurrent snapshots with both event intervals expose measured overla
   assert.throws(()=>summarizeProfile(p));
 });
 
+test('SYCL counts-only profiles from the native recorder retain demand and omit unavailable measurements',()=>{
+  const p=sample();
+  Object.assign(p,{backend:'sycl',arch:'b60',pairs:false,overlap:false,coactivations:[]});
+  for(const b of p.blocks) delete b.routedMs;
+  const profile=summarizeProfile(p);
+  assert.equal(profile.backend,'sycl');
+  assert.equal(profile.blocks[0].selections,30);
+  assert.equal(profile.blocks[0].coactivation,null);
+  assert.equal(profile.blocks[0].widths[0].routedMs,null);
+  assert.match(renderProfile(profile),/Same-row pairs unavailable/);
+});
+
 test('counts remain useful without timings or pair capture, including legacy snapshots',()=>{
   const p=sample();
   for(const b of p.batches) delete b.decodeMs;
