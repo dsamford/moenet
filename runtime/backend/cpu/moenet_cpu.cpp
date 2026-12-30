@@ -181,6 +181,15 @@ struct mnb_device {std::string error; int threads=1; bool fp4=false;};
 
 struct mnb_segment {
     struct Layer {
+        #ifdef _MSC_VER
+        // Weight owns its storage. MSVC may otherwise try to copy the map
+        // when vector grows because a map move can allocate on Windows.
+        Layer()=default;
+        Layer(Layer &&)=default;
+        Layer &operator=(Layer &&)=default;
+        Layer(const Layer &)=delete;
+        Layer &operator=(const Layer &)=delete;
+        #endif
         mnb_layer l{};
         std::map<std::string,Weight> w;
         std::map<std::string,Row> f; // small float tensors
@@ -573,7 +582,12 @@ struct mnb_segment {
                     y.insert(y.end(),c.begin(),c.end());
                 } else if(a.op==MNB_CHECK_SELECT) {
                     const auto c=select(l,x,x+G*I,end+t);
+                    #ifdef _MSC_VER
+                    // Spell out the diagnostic ID conversion to avoid MSVC C4244.
+                    for(auto id:c) y.push_back(static_cast<float>(id));
+                    #else
                     y.insert(y.end(),c.begin(),c.end());
+                    #endif
                     y.resize((t+1)*most,-1);
                 } else {
                     std::vector<uint32_t> c;
