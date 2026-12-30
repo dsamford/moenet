@@ -197,7 +197,7 @@ function openWorker(owner,model,threads,options) {
   }
   if(native) {
     if(!strictGpu||interop||lab) throw Error('A native backend requires a strict GPU worker');
-    Object.assign(env,nativeVariables(native),expertEnvironment(native,process.env,owner.promptTokens));
+    Object.assign(env,nativeVariables(native),expertEnvironment(native,process.env,owner.promptTokens,options.modelSha256));
     exe=join(gpuBin(),nativeWorker());
   }
   else if(card) Object.assign(env,cardEnvironment(card));

@@ -227,6 +227,9 @@ struct mnb_segment {
     // Rows below `pos` count as zero. Cached rows are always written before
     // they are read, so a plain reset need not clear the attention caches.
     void clear(uint32_t pos) {
+        chosen.clear();
+        chosen_rows=0;
+        in_decode=false;
         for(auto &l: L) {
             if(l.l.mixer==MNB_MIXER_ATTENTION) {
                 std::fill_n(l.key.begin(),size_t(pos)*d.head_dim,uint16_t(0));
@@ -769,7 +772,8 @@ int mnb_segment_decode(mnb_segment *s,uint32_t pos,uint32_t rows,const float *in
         s->chosen.clear();
         s->chosen_rows=0;
         s->in_decode=true;
-        s->decode(rows,in,out);
+        try {s->decode(rows,in,out);}
+        catch(...) {s->in_decode=false;throw;}
         s->in_decode=false;
         if(s->listing) s->chosen_rows=rows;
         s->end=pos+rows;

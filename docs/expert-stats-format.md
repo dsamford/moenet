@@ -12,6 +12,12 @@ If timing or pair data is absent, the reader labels it unavailable. When the wri
 
 ## Inspect a snapshot locally
 
+For a verified deployment, `modelSha256` identifies Nano's source GGUF or Flash's approved layout manifest for the entire split. A standalone run without an approved pin leaves it null. A matching digest does not establish that two profiles came from independent runs.
+
+For just the counts, set `MOENET_EXPERT_TIMING=0` and `MOENET_EXPERT_PAIRS=0` alongside `MOENET_EXPERT_PROFILE`. Set either option independently to keep the other measurement. Intel SYCL always omits GPU event timings. A missing measurement is unavailable, even when the remaining counts are complete.
+
+To check a rebuilt Intel worker directly on Linux, set `MNB_EXPERT_FILE` to a fresh private file and run `moenet-native-check --backend sycl --path matrix --small --no-speed --check-expert-stats`. Use `--flash` for Flash, and a new output file for each invocation. The standalone checker uses `MNB_EXPERT_TIMING` and `MNB_EXPERT_PAIRS`. It requires a complete write. An inference worker keeps running if the directory becomes unavailable after startup.
+
 Run these examples from the checkout with Node 22 or later. Each input is one private snapshot. Use your own filenames.
 
 ```sh

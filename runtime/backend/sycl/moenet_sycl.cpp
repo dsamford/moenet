@@ -573,6 +573,7 @@ struct mnb_segment {
         }
         dev->wait();
         end = floor = pos;
+        chosen_rows = 0;
         broken = false;
     }
 
@@ -660,11 +661,11 @@ struct mnb_segment {
         else base::expert_product(q(), w, ids, pairs, share, in, out);
     }
 
-    void feed_forward(layer &l, uint32_t rows) {  // f (and r) -> ffn
+    void feed_forward(layer &l, uint32_t rows, bool capture) {  // f (and r) -> ffn
         if (l.desc.ffn == MNB_FFN_ROUTED) {
             router(l, rows);
             const uint32_t pairs = rows * d.experts_used;
-            if (listing) {
+            if (capture) {
                 // The queue runs in order, so this reads the ids before the next block replaces them.
                 q().memcpy(chosen + chosen_at, ids, (size_t) pairs * 4);
                 chosen_at += pairs;
@@ -714,7 +715,7 @@ struct mnb_segment {
         if (l.desc.ffn == MNB_FFN_NONE) return;
         base::rms(q(), x, S, read_of(l.small.at("hc_ffn_read.weight")), l.vectors.at("ffn_norm.weight"), rows, E, d.rms_eps, f, dev->local);
         timed("streams");
-        feed_forward(l, rows);
+        feed_forward(l, rows, listing);
         base::residual(q(), x, S, mix_of(l, "hc_ffn_mix.weight", "hc_ffn_write.weight"), ffn, rows, E);
         timed("streams");
     }
@@ -860,7 +861,9 @@ struct mnb_segment {
             }
             q().memcpy(f, host_io, R * E * 4);
             if (routed) q().memcpy(r, host_io + R * E, R * E * 4);
-            feed_forward(*l, c.rows);
+            // A diagnostic can run after a full decode, when the capture
+            // buffer is already full. Only a decode owns slots in it.
+            feed_forward(*l, c.rows, false);
             receive(ffn, c.out, R * E);
         } else step(*l, c, tmp);
     }

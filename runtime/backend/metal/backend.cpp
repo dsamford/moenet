@@ -10,6 +10,7 @@
 #include <cmath>
 #include <cstdarg>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <limits>
 #include <map>
@@ -559,6 +560,8 @@ struct mnb_segment {
         need_ready();
         if (pos > d.capacity) fail("position %u is beyond the capacity %u", pos, d.capacity);
         dev->wait();
+        chosen_rows = 0;
+        if (chosen) ids = chosen;
         for (layer &l : layers) {
             if (l.desc.mixer == MNB_MIXER_ATTENTION) {
                 if (!pos) continue;  // positions at and after the end are never read before they are written
@@ -794,6 +797,10 @@ struct mnb_segment {
     void check(const mnb_check_args &c) {
         need_ready();
         if (!c.rows || c.rows > d.max_rows || !c.in || !c.out) fail("bad check arguments");
+        // Diagnostic kernels reuse the ID workspace. Never publish their
+        // values as an unread decode, including after a failed batch.
+        chosen_rows = 0;
+        if (chosen) ids = chosen;
         layer *l = nullptr;
         for (layer &v : layers) if (v.desc.block == c.block) l = &v;
         if (!l) fail("block %d is not in this segment", c.block);

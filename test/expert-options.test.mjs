@@ -30,7 +30,7 @@ test('expert options are local and off by default, including inherited MNB contr
 test('Nano and Flash assign separate private profiles without changing the model or routing',t=>{
   const dir=mkdtempSync(join(tmpdir(),'moenet-private-'));
   const policy={MOENET_EXPERT_PROFILE:dir,MOENET_EXPERT_PROMPT_TOKENS:'16384',MOENET_EXPERT_OVERLAP:'1',
-    MNB_EXPERT_FILE:'untrusted',MNB_CHECK_CUDA_OVERLAP:'1',MNB_EXPERT_FRAMES:'1'};
+    MNB_EXPERT_FILE:'untrusted',MNB_CHECK_CUDA_OVERLAP:'1',MNB_EXPERT_FRAMES:'1',MNB_MODEL_SHA256:'a'.repeat(64)};
   const prior={...process.env};
   t.after(()=>{
     for(const k in policy) if(prior[k]===undefined) delete process.env[k]; else process.env[k]=prior[k];
@@ -44,11 +44,13 @@ test('Nano and Flash assign separate private profiles without changing the model
   const {env:flash}=flashStageSpec(plan,session,d,[worker],flashPins,'local');
   assert.equal(flash.MNB_MODEL,plan.model);
   assert.equal(flash.MNB_BACKEND,'cuda');
+  assert.equal(flash.MNB_MODEL_SHA256,'f'.repeat(64));
   const owner={device:'Vulkan0',index:0,strictGpu:true,segment:true,compact:true,chain:true,
     blocks:routed.slice(0,7),context:32768,rows:16};
   let nano;
   t.mock.method(childProcess,'spawn',(_exe,_args,{env})=>{ nano=env;throw Error('mock launch'); });
-  assert.throws(()=>launch(owner,'test.gguf',2,{native:{backend:'hip',slots:'0',path:'dot'}}),/mock launch/);
+  assert.throws(()=>launch(owner,'test.gguf',2,{native:{backend:'hip',slots:'0',path:'dot'},modelSha256:'e'.repeat(64)}),/mock launch/);
+  assert.equal(nano.MNB_MODEL_SHA256,'e'.repeat(64));
   assert.equal(nano.MNB_BACKEND,'hip');
   assert.equal(nano.MNB_MODEL,undefined);
   assert.notEqual(nano.MNB_EXPERT_FILE,flash.MNB_EXPERT_FILE);
@@ -68,6 +70,7 @@ test('Nano and Flash assign separate private profiles without changing the model
   delete process.env.MOENET_EXPERT_PROMPT_TOKENS;
   assert.throws(launchNano,/mock launch/);
   assert.equal(nano.MNB_EXPERT_PROMPT_TOKENS,'8192');
+  assert.equal(nano.MNB_MODEL_SHA256,undefined);
   assert.equal(flashStageSpec(plan,session,d,[worker],flashPins,'local').env.MNB_EXPERT_PROMPT_TOKENS,undefined);
   delete process.env.MOENET_EXPERT_PROFILE;
   assert.throws(launchNano,/mock launch/);
@@ -87,6 +90,22 @@ test('counts can go without timing events and pairs',t=>{
   assert.deepEqual(options({MOENET_EXPERT_TIMING:'0'}),{MNB_EXPERT_TIMING:'0'});
   assert.deepEqual(options({MOENET_EXPERT_TIMING:'0',MOENET_EXPERT_PAIRS:'0'}),{MNB_EXPERT_TIMING:'0',MNB_EXPERT_PAIRS:'0'});
   assert.throws(()=>options({MOENET_EXPERT_PAIRS:'off'}),/PAIRS must be 0 or 1/);
+});
+
+test('Intel and Metal counters use only a validated deployment pin',t=>{
+  const dir=mkdtempSync(join(tmpdir(),'moenet-private-'));
+  t.after(()=>rmSync(dir,{recursive:true,force:true}));
+  for(const backend of ['sycl','metal']) {
+    const source={MOENET_EXPERT_PROFILE:dir,MNB_MODEL_SHA256:'a'.repeat(64),MOENET_EXPERT_TIMING:'0',MOENET_EXPERT_PAIRS:'0'};
+    const options=pin=>expertEnvironment({backend},source,undefined,pin);
+    const pin='1'.repeat(64);
+    assert.deepEqual(expertEnvironment({backend},{},undefined,pin),{});
+    assert.equal(options().MNB_MODEL_SHA256,undefined);
+    const {MNB_EXPERT_FILE:file,...env}=options(pin);
+    assert.equal(dirname(file),dir);
+    assert.deepEqual(env,{MNB_MODEL_SHA256:pin,MNB_EXPERT_TIMING:'0',MNB_EXPERT_PAIRS:'0'});
+    for(const invalid of [null,'',[],pin.slice(1),'A'.repeat(64)]) assert.throws(()=>options(invalid),/digest/);
+  }
 });
 
 test('profile startup failure does not disclose the operator path',()=>{

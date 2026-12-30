@@ -848,7 +848,7 @@ struct Check {
                 struct List {Ids ids; int32_t block; uint32_t rows,k;} list{{},l.block,0,d.experts_used};
                 const auto sink=[](void *context,int32_t block,uint32_t n,uint32_t k,const int32_t *ids,float,float,float) noexcept {
                     auto &to=*static_cast<List *>(context);
-                    if(block!=to.block || n!=to.rows || k!=to.k) return -1;
+                    if(!ids || block!=to.block || n!=to.rows || k!=to.k) return -1;
                     try {to.ids.insert(to.ids.end(),ids,ids+size_t(n)*k);} catch(...) {return -1;}
                     return 0;
                 };
@@ -872,10 +872,14 @@ struct Check {
                     list.rows=std::min(d.max_rows,total-p);
                     dev.decode(p,list.rows,&in[p*width()],&y[p*width()]);
                     require(!lib->expert_read_v2(dev.seg,sink,&list),"expert observer did not return a full batch");
+                    require(list.ids.size()==(p+list.rows)*U,"missing or duplicated single-block expert list");
                 }
                 std::printf("  block %d\n",l.block);
                 same("block alone, observed",y,out);
-                verdict("same ids as in the segment",list.ids==Ids(seen_ids[l.block].begin(),seen_ids[l.block].begin()+ptrdiff_t(std::min(list.ids.size(),seen_ids[l.block].size()))),std::to_string(list.ids.size())+" identical");
+                // The segment has four extra rows from the rollback replay.
+                const auto &all=seen_ids.at(l.block);
+                require(all.size()==(total+4)*U && list.ids.size()==total*U,"wrong observed expert count");
+                verdict("same ids as in the segment",std::equal(list.ids.begin(),list.ids.end(),all.begin()),std::to_string(list.ids.size())+" identical");
                 report("ids against the router check",double(other)/double(total*U),0.01);
             }
             in=out;
@@ -888,13 +892,17 @@ struct Check {
         const char *file=std::getenv("MNB_EXPERT_FILE");
         require(file && *file && read,"expert stats require MNB_EXPERT_FILE and a supporting backend");
         const auto info=mnb::query(*lib,o.device);
+        const char *pairs=std::getenv("MNB_EXPERT_PAIRS");
         mnb::ExpertStats stats(file,o.flash?"synthetic-flash":"synthetic-nano",lib->backend_name(),
-            info.arch,lib->path(dev.dev),o.device,false);
+            info.arch,lib->path(dev.dev),o.device,false,
+            -1,0,-1,int(d.max_rollback),false,!pairs || std::strcmp(pairs,"0"));
         seen_ids.clear();
+        for(const auto &l:layers) if(l.ffn==MNB_FFN_ROUTED) seen_ids.emplace(l.block,Ids{});
+        require(!seen_ids.empty(),"no routed blocks to check");
         struct Batch {mnb::ExpertStats *stats; std::map<int32_t,Ids> *ids; uint32_t rows,k; const char *phase;};
         const auto sink=[](void *context,int32_t block,uint32_t n,uint32_t k,const int32_t *ids,float ms,float main_ms,float overlap_ms) noexcept {
             const auto &b=*static_cast<Batch *>(context);
-            if(n!=b.rows || k!=b.k) return -1;
+            if(!ids || n!=b.rows || k!=b.k || !b.ids->count(block)) return -1;
             try {
                 b.stats->record(block,int(n),int(k),ids,ms,b.phase,main_ms,overlap_ms);
                 auto &to=(*b.ids)[block];
@@ -912,6 +920,8 @@ struct Check {
             dev.decode(pos,rows,&in[pos*width()],&output[pos*width()]);
             const double ms=std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-start).count();
             require(!read(dev.seg,sink,&b),"expert observer did not return a full batch");
+            for(const auto &entry:seen_ids)
+                require(entry.second.size()==size_t(pos+rows+back)*d.experts_used,"missing or duplicated routed block");
             stats.batch(int(rows),ms,back,phase);
         };
         const auto total=segment_rows();
@@ -921,7 +931,7 @@ struct Check {
         dev.ok(lib->segment_rollback(dev.seg,total-4));
         decode(total-4,4,4,"verify");
         same("observed rollback replay",output,plain);
-        stats.flush();
+        require(stats.flush(),"expert profile incomplete or not written");
     }
     void segment(mnb::Session &ref,const mnb::Session &dev) {
         const uint32_t total=segment_rows(),rows=d.max_rows;
@@ -1111,9 +1121,10 @@ struct Check {
         load(dev,d);
         if(!o.segment_only) rollback(dev);
         segment(ref,dev);
-        if(o.check_stats) observed_choices(dev);
         if(o.speed) {dev.ok(lib->segment_warm(dev.seg)); speed(dev);}
         const auto m=dev.memory();
+        // The per-block check replaces the full segment with one layer at a time.
+        if(o.check_stats) observed_choices(dev);
         std::printf("memory: weights %.2f GB, state %.2f GB, scratch %.2f GB\n",double(m.weights)/1e9,double(m.state)/1e9,double(m.scratch)/1e9);
     }
 };
