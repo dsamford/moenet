@@ -542,14 +542,17 @@ struct mnb_segment {
     void overlap_ffn(const Layer &l,Codes ac,Codes qc,Codes fc,uint32_t rows) const {
         const auto &barrier=lane->barriers[size_t(&l-L.data())];
         const auto main_path=[&] {
+            observer.begin_main(l.l.block,dev->stream);
             mixer(l,a.f(),ac,y.f(),end,rows);
             write(l,"hc_attn_mix.weight","hc_attn_write.weight",y.f(),nullptr,rows);
             read(l,"hc_ffn_read.weight","ffn_norm.weight",f,f_codes,f_scales,rows);
             const auto &both=l.at("ffn_up_shexp.weight");
             linear(rows,{{&both,h.f(),both.n,f.f(),fc}});
             act_down(l.at("ffn_down_shexp.weight"),y.f(),rows);
+            observer.end_main(l.l.block,dev->stream);
         };
         const bool split=peer && l.l.block==moved_block;
+        observer.fork(l.l.block,dev->stream);
         hip(hipEventRecord(barrier.input,dev->stream),"cannot record HIP expert input");
         mnb::enqueue_experts(split,lane->issuing,main_path,[&] {
             hip(hipStreamWaitEvent(lane->stream,barrier.input,0),"cannot wait for HIP expert input");
@@ -840,7 +843,6 @@ int mnb_segment_create(mnb_device *dev,const mnb_segment_desc *desc,mnb_segment 
         s->columns=d.max_rollback+d.max_rows+d.rnn_conv;
         s->U=uint64_t(d.rnn_heads)*(d.rnn_key+uint64_t(d.rnn_steps)*(d.rnn_key+d.rnn_value));
         for(const auto &l: s->layers) {s->L.emplace_back(); s->L.back().l=l;}
-        s->observer.setup(s->d);
         *segment=s.release();
     });
 }
@@ -906,6 +908,9 @@ int mnb_segment_finish(mnb_segment *s) {
             scope.restore();
         }
         s->allocate();
+        // on() has selected the owning device and allocate() has now created
+        // its optional routed stream. Never create events on the helper.
+        s->observer.setup(s->d,s->lane!=nullptr);
         s->ready=true;
         s->clear(0);
     });

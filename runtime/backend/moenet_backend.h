@@ -229,12 +229,13 @@ MNB_EXPORT int mnb_segment_memory(mnb_segment *segment, mnb_memory *memory);
 typedef int (*mnb_bind_experts_v1_fn)(mnb_segment *,mnb_device *,int32_t block,uint32_t first);
 typedef int (*mnb_expert_memory_v1_fn)(mnb_segment *,mnb_memory *);
 
-/* Optional mnb_expert_read_v1. A NULL sink enables collection after
+/* Optional mnb_expert_read_v2. A NULL sink enables collection after
  * backend warm-up. Otherwise call once after a synchronous decode. IDs
  * remain owned by the backend and are valid only within the callback.
- * Timing measures the routed stream interval, not exclusive GPU time. */
-typedef int (*mnb_expert_sink_v1_fn)(void *,int32_t,uint32_t,uint32_t,const int32_t *,float);
-typedef int (*mnb_expert_read_v1_fn)(mnb_segment *,mnb_expert_sink_v1_fn,void *);
+ * Durations in ms are routed, main and their intersection. The last two
+ * are -1 for serial execution. Intervals can include waits on the GPU. */
+typedef int (*mnb_expert_sink_v2_fn)(void *,int32_t,uint32_t,uint32_t,const int32_t *,float,float,float);
+typedef int (*mnb_expert_read_v2_fn)(mnb_segment *,mnb_expert_sink_v2_fn,void *);
 
 /* ---- Checks -------------------------------------------------------------- */
 /* Run one operation from given inputs, so that errors do not accumulate.

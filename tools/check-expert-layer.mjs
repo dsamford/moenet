@@ -56,7 +56,7 @@ for(const model of ['nano','flash']){
     writeFileSync(join(dir,model+'-'+name+'.log'),diag,{flag:'wx'});
     assert.equal(proc.status,0,model+' '+name+' failed, see local log');
     assert(diag.includes('(native '+backend+' '+device+', path '+path+')'));
-    if(profile) assert(diag.includes('MOENET_GPU_EXPERT_OPTIONS PROFILE 1 OVERLAP '+Number(overlap)));
+    if(profile||overlap) assert(diag.includes('MOENET_GPU_EXPERT_OPTIONS PROFILE '+Number(profile)+' OVERLAP '+Number(overlap)));
     else assert(!diag.includes('MOENET_GPU_EXPERT_OPTIONS'));
     const data=proc.stdout;
     assert.equal(data.toString('ascii',0,4),flash?'RDG4':'RDG3');
@@ -83,13 +83,18 @@ for(const model of ['nano','flash']){
       const s=stats.batches.find(v=>v.phase===phase);
       assert.deepEqual([b.block,b.count,b.rows,b.selections,s.rolledBackRows],[3,count,rows,rows*count*10,back]);
       assert(b.routedMs.mean>0&&s.decodeMs.mean>0);
+      if(overlap) assert(b.mainMs.mean>0&&b.overlapMs.mean>=0&&b.overlapMs.mean<=Math.min(b.mainMs.mean,b.routedMs.mean));
+      else assert(!b.mainMs&&!b.overlapMs);
     }
-    return {data,counts:JSON.stringify(stats,(k,v)=>['routedMs','decodeMs','overlap'].includes(k)?undefined:v)};
+    return {data,stats,counts:JSON.stringify(stats,(k,v)=>['routedMs','decodeMs','overlap','mainMs','overlapMs'].includes(k)?undefined:v)};
   }
-  const base=run('default',false,false),serial=run('profile',true,false),concurrent=run('overlap',true,true);
-  assert(base.data.equals(serial.data)&&base.data.equals(concurrent.data),'worker output differs');
+  const base=run('default',false,false),serial=run('profile',true,false),concurrent=run('overlap',true,true),
+    bare=run('unobserved-overlap',false,true);
+  assert([serial,concurrent,bare].every(other=>base.data.equals(other.data)),'worker output differs');
   assert(serial.counts===concurrent.counts,'activation or co-activation counts differ');
-  results.push({model,backend,path,device,block:3,windows,sha256:createHash('sha256').update(base.data).digest('hex')});
-  console.log(model,backend,path,'block 3 matched across default, profiled serial and profiled concurrent workers, including rollback and reset');
+  const intervals=concurrent.stats.blocks.map(({phase,rows,count,routedMs,mainMs,overlapMs})=>
+    ({phase,rows,count,routedMs:routedMs.mean,mainMs:mainMs.mean,overlapMs:overlapMs.mean}));
+  results.push({model,backend,path,device,block:3,windows,intervals,sha256:createHash('sha256').update(base.data).digest('hex')});
+  console.log(model,backend,path,'block 3 matched serial and concurrent workers with profiling on and off, including rollback and reset');
 }
 writeFileSync(join(dir,'comparison.json'),JSON.stringify(results,null,2)+'\n',{flag:'wx'});

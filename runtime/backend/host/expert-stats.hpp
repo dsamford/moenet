@@ -91,7 +91,7 @@ class ExpertStats {
     };
     struct Route {
         int block,k;
-        double ms;
+        double ms,main_ms,overlap_ms;
         std::array<int32_t,max_slots> ids;
     };
     struct Batch {
@@ -101,7 +101,7 @@ class ExpertStats {
         std::vector<Route> routes;
     };
     struct Block {
-        Times time;
+        Times time,main_time,overlap_time;
         std::array<count,experts> activations{};
         count slots=0,distinct=0,helper_slots=0,helper_batches=0,helper_rows=0;
     };
@@ -147,6 +147,10 @@ class ExpertStats {
             auto &block=blocks[{r.block,b.phase,b.rows}];
             auto &co=pairs[{r.block,b.phase}];
             block.time.add(r.ms);
+            if(r.main_ms>=0) {
+                block.main_time.add(r.main_ms);
+                block.overlap_time.add(r.overlap_ms);
+            }
             std::bitset<experts> ids;
             int helper=0;
             for(int t=0;t<b.rows;t++) {
@@ -189,6 +193,13 @@ class ExpertStats {
                <<",\"helperSelections\":"<<b.helper_slots<<",\"helperBatches\":"<<b.helper_batches
                <<",\"helperRows\":"<<b.helper_rows<<",\"routedMs\":";
             b.time.print(out);
+            if(b.main_time.n) {
+                check(b.main_time.n==b.time.n && b.overlap_time.n==b.time.n);
+                out<<",\"mainMs\":";
+                b.main_time.print(out);
+                out<<",\"overlapMs\":";
+                b.overlap_time.print(out);
+            }
             out<<",\"activationCounts\":[";
             for(size_t i=0;i<b.activations.size();i++) out<<(i?",":"")<<b.activations[i];
             out<<"]}";
@@ -206,10 +217,10 @@ class ExpertStats {
         if(!out) throw std::runtime_error("expert profile serialization failed");
         return out.str();
     }
-    void publish() const {
+    void publish(bool probe=false) const {
         auto temp=target;
         temp+=".tmp";
-        const auto text=snapshot();
+        const auto text=probe?std::string{}:snapshot();
         std::FILE *file=nullptr;
 #ifdef _WIN32
         _wfopen_s(&file,temp.c_str(),L"wbx");
@@ -226,7 +237,8 @@ class ExpertStats {
             const int closed=std::fclose(file);
             file=nullptr;
             if(bytes!=text.size() || closed) throw std::runtime_error("expert profile write failed");
-            std::filesystem::rename(temp,target);
+            if(probe) check(std::filesystem::remove(temp));
+            else std::filesystem::rename(temp,target);
         } catch(...) {
             if(file) std::fclose(file);
             std::error_code ec;
@@ -287,6 +299,9 @@ public:
         moved(moved_block),first(first_moved) {
         check(!file.empty() && device>=0 && (moved<0 || (moved<64 && first>0 && first<experts && peer_device>=0 && peer_device!=device)));
         if(std::filesystem::exists(target)) throw std::runtime_error("expert profile already exists");
+        // Check the same exclusive create and cleanup path before reporting
+        // worker readiness. No empty JSON snapshot is exposed to readers.
+        publish(true);
         writer=std::thread([this] {
             try {consume();}
             catch(...) {
@@ -304,10 +319,14 @@ public:
         }
         writer.join();
     }
-    void record(int block,int rows,int topK,const int32_t *ids,double elapsed_ms,const char *phase) {
+    void record(int block,int rows,int topK,const int32_t *ids,double elapsed_ms,const char *phase,
+                double main_ms=-1,double overlap_ms=-1) {
         const auto p=phase_name(phase);
         check(block>=0 && block<64 && rows>0 && rows<=16 && topK>0 && topK<=10 && ids &&
               std::isfinite(elapsed_ms) && elapsed_ms>=0);
+        check((main_ms==-1 && overlap_ms==-1) ||
+              (std::isfinite(main_ms) && std::isfinite(overlap_ms) && overlap_ms>=0 &&
+               overlap_ms<=main_ms && overlap_ms<=elapsed_ms));
         check(current.routes.empty() || (current.phase==p && current.rows==rows));
         for(const auto &r:current.routes) check(r.block!=block);
         for(int t=0;t<rows;t++) {
@@ -325,6 +344,8 @@ public:
         r.block=block;
         r.k=topK;
         r.ms=elapsed_ms;
+        r.main_ms=main_ms;
+        r.overlap_ms=overlap_ms;
         std::copy_n(ids,topK*rows,r.ids.data());
     }
     void batch(int rows,double decode_ms,int rolled_back_rows,const char *phase) {

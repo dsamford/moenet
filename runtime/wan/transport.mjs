@@ -10,7 +10,7 @@ import {fileURLToPath} from 'node:url';
 import {header,ledger,shape,profiles,routed,segmentRowBytes,replySize} from './network.mjs';
 import {encodeResidual,decodeResidual} from './residual.mjs';
 import {gpuBin} from './gpu-bin.mjs';
-import {cardEnvironment,expertConfirmation,expertEnvironment,gpuTimingEnabled,nativeEnvironment} from './gpu-env.mjs';
+import {cardEnvironment,closeSegment,expertConfirmation,expertEnvironment,gpuTimingEnabled,nativeEnvironment} from './gpu-env.mjs';
 import {confirmNative,nativeVariables,nativeWorker,workerSummary} from './gpu-native.mjs';
 import {lanes} from './lanes.mjs';
 // Also the Windows program that a WSL worker can start.
@@ -197,7 +197,7 @@ function openWorker(owner,model,threads,options) {
   }
   if(native) {
     if(!strictGpu||interop||lab) throw Error('A native backend requires a strict GPU worker');
-    Object.assign(env,nativeVariables(native),expertEnvironment(native));
+    Object.assign(env,nativeVariables(native),expertEnvironment(native,process.env,owner.promptTokens));
     exe=join(gpuBin(),nativeWorker());
   }
   else if(card) Object.assign(env,cardEnvironment(card));
@@ -214,7 +214,7 @@ function openWorker(owner,model,threads,options) {
     observe?.(line);
     console.error('W'+(index??[3,12,20,29].indexOf(blocks[0])),line);
   });
-  let diag='',metadata,traceLog='';
+  let diag='',metadata,traceLog='',profiled=false;
   const closed=new Promise(resolve=>child.once('close',resolve));
   child.on('error',e=>{diag=e.message;});
   child.stderr.on('data',b=>{diag=(diag+b).slice(-1024);if(trace)traceLog=(traceLog+b).slice(-512*1024);});
@@ -235,6 +235,7 @@ function openWorker(owner,model,threads,options) {
           // Standard error can lag briefly behind the ready frame.
           if(native) confirmNative(await limited(opened.promise,10000),device,native);
           if(expert) await expert.check(limited);
+          profiled=Boolean(env.MNB_EXPERT_FILE);
           return;
         }
         if(b.toString('hex',0,4)!=='52445931'||b.readUInt32LE(4)!==blocks.length)
@@ -249,9 +250,7 @@ function openWorker(owner,model,threads,options) {
       } catch(cause) {throw workerFailure(owner,cause,diag);}
     },
     async close() {
-      child.stdin.end();
-      const timer=setTimeout(()=>child.kill(),2000);
-      try {await closed;} finally {clearTimeout(timer);}
+      await closeSegment(child,closed,2000,profiled);
     }
   };
 }

@@ -17,7 +17,7 @@ import {checkFlashQualification} from './flash-qualification.mjs';
 import {planFlashDistributed} from './flash-placement.mjs';
 import {checkFiles,hashThreads} from './flash-hash.mjs';
 import {reader,validateReply} from './transport.mjs';
-import {expertConfirmation,expertEnvironment,gpuTimingEnabled,nativeEnvironment} from './gpu-env.mjs';
+import {closeSegment,expertConfirmation,expertEnvironment,gpuTimingEnabled,nativeEnvironment} from './gpu-env.mjs';
 import {gpuInventory,gpuMemory} from './gpu-list.mjs';
 import {parseVramLimit,pciAddress} from './gpu-memory.mjs';
 import {knownCard} from './gpu-cards.mjs';
@@ -258,9 +258,7 @@ export async function openStage(bin,spec,session,d,move,signal,onExit) {
   });
   async function close(){
     if(onExit) child.off('exit',onExit);
-    child.stdin.end();
-    const timer=setTimeout(()=>child.kill(),4000);
-    try{return await exited;}finally{clearTimeout(timer);}
+    return closeSegment(child,exited,4000,Boolean(memory&&env.MNB_EXPERT_FILE));
   }
   // Kill only a child that is still starting. Once loaded it must finish
   // the normal drain before its stdin closes, even if the peer leaves first.

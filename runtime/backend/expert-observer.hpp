@@ -2,6 +2,8 @@
 // through the coordinator pipe. Backend warm-up never arms the observer.
 #pragma once
 #include "moenet_backend.h"
+#include <algorithm>
+#include <cmath>
 #include <cstdlib>
 #include <stdexcept>
 #include <vector>
@@ -21,11 +23,12 @@ class ExpertObserver {
     struct Window {
         int32_t block;
         Event start=nullptr,stop=nullptr;
+        Event origin=nullptr,main_start=nullptr,main_stop=nullptr;
         uint32_t rows=0;
         bool closed=false;
     };
     std::vector<Window> windows;
-    size_t cursor=0;
+    size_t cursor=0,main_cursor=0;
     uint32_t width=0,limit=0;
     int32_t *slots=nullptr;
     bool active=false;
@@ -37,6 +40,16 @@ class ExpertObserver {
         check(cursor<windows.size() && windows[cursor].block==block);
         return windows[cursor];
     }
+    // The main branch may be submitted before or after the routed branch.
+    Window &main_window(int32_t block) {
+        check(main_cursor<windows.size() && windows[main_cursor].block==block);
+        return windows[main_cursor];
+    }
+    static float elapsed(Event a,Event b) {
+        float value=0;
+        check(MNB_EVENT(EventElapsedTime)(&value,a,b)==MNB_EVENT(Success) && std::isfinite(value) && value>=0);
+        return value;
+    }
 public:
     ExpertObserver()=default;
     ExpertObserver(const ExpertObserver &)=delete;
@@ -45,6 +58,9 @@ public:
         for(auto &w:windows) {
             if(w.start) (void)MNB_EVENT(EventDestroy)(w.start);
             if(w.stop) (void)MNB_EVENT(EventDestroy)(w.stop);
+            if(w.origin) (void)MNB_EVENT(EventDestroy)(w.origin);
+            if(w.main_start) (void)MNB_EVENT(EventDestroy)(w.main_start);
+            if(w.main_stop) (void)MNB_EVENT(EventDestroy)(w.main_stop);
         }
 #if defined(MNB_OBSERVE_CUDA)
         if(slots) (void)cudaFreeHost(slots);
@@ -53,7 +69,7 @@ public:
 #endif
     }
     size_t host_bytes() const {return windows.size()*width*limit*sizeof(int32_t);}
-    void setup(const mnb_segment_desc &d) {
+    void setup(const mnb_segment_desc &d,bool concurrent) {
         const char *file=std::getenv("MNB_EXPERT_FILE");
         if(!file || !*file) return;
         width=d.experts_used;
@@ -64,6 +80,11 @@ public:
             auto &w=windows.back();
             check(MNB_EVENT(EventCreate)(&w.start)==MNB_EVENT(Success));
             check(MNB_EVENT(EventCreate)(&w.stop)==MNB_EVENT(Success));
+            if(concurrent) {
+                check(MNB_EVENT(EventCreate)(&w.origin)==MNB_EVENT(Success));
+                check(MNB_EVENT(EventCreate)(&w.main_start)==MNB_EVENT(Success));
+                check(MNB_EVENT(EventCreate)(&w.main_stop)==MNB_EVENT(Success));
+            }
         }
         if(windows.empty()) return;
         void *p=nullptr;
@@ -73,6 +94,24 @@ public:
         check(hipHostMalloc(&p,host_bytes(),hipHostMallocDefault)==hipSuccess);
 #endif
         slots=static_cast<int32_t *>(p);
+    }
+    // This event precedes the input dependency, so all timestamps have a
+    // common, earlier origin on the same GPU even with a HIP split helper.
+    void fork(int32_t block,Queue stream) {
+        if(!active) return;
+        auto &w=main_window(block);
+        check(w.origin && MNB_EVENT(EventRecord)(w.origin,stream)==MNB_EVENT(Success));
+    }
+    void begin_main(int32_t block,Queue stream) {
+        if(!active) return;
+        auto &w=main_window(block);
+        check(w.main_start && MNB_EVENT(EventRecord)(w.main_start,stream)==MNB_EVENT(Success));
+    }
+    void end_main(int32_t block,Queue stream) {
+        if(!active) return;
+        auto &w=main_window(block);
+        check(w.main_stop && MNB_EVENT(EventRecord)(w.main_stop,stream)==MNB_EVENT(Success));
+        ++main_cursor;
     }
     void begin(int32_t block,Queue stream) {
         if(!active) return;
@@ -97,7 +136,7 @@ public:
         w.closed=true;
         ++cursor;
     }
-    int read(mnb_expert_sink_v1_fn sink,void *context) {
+    int read(mnb_expert_sink_v2_fn sink,void *context) {
         if(!sink) {
             if(active || !slots) return -1;
             active=true;
@@ -106,13 +145,20 @@ public:
         if(!active || cursor!=windows.size()) return -1;
         for(size_t i=0;i<cursor;++i) {
             auto &w=windows[i];
-            float ms=0;
-            if(!w.closed || MNB_EVENT(EventElapsedTime)(&ms,w.start,w.stop)!=MNB_EVENT(Success) ||
-               sink(context,w.block,w.rows,width,slots+i*limit*width,ms)) return -1;
+            if(!w.closed || (w.origin && main_cursor!=cursor)) return -1;
+            const float ms=elapsed(w.start,w.stop);
+            float main_ms=-1,overlap_ms=-1;
+            if(w.origin) {
+                main_ms=elapsed(w.main_start,w.main_stop);
+                const float a=elapsed(w.origin,w.start),b=elapsed(w.origin,w.main_start);
+                const float intersection=std::min(a+ms,b+main_ms)-std::max(a,b);
+                overlap_ms=std::clamp(intersection,0.0f,std::min(ms,main_ms));
+            }
+            if(sink(context,w.block,w.rows,width,slots+i*limit*width,ms,main_ms,overlap_ms)) return -1;
             w.closed=false;
             w.rows=0;
         }
-        cursor=0;
+        main_cursor=cursor=0;
         return 0;
     }
 };
@@ -120,6 +166,6 @@ public:
 #undef MNB_EVENT
 
 #define MNB_EXPERT_OBSERVER_EXPORT() \
-extern "C" MNB_EXPORT int mnb_expert_read_v1(mnb_segment *s,mnb_expert_sink_v1_fn sink,void *context) { \
-    return s?s->observer.read(sink,context):-1; \
+extern "C" MNB_EXPORT int mnb_expert_read_v2(mnb_segment *s,mnb_expert_sink_v2_fn sink,void *context) { \
+    return on(s,[&]{need(s->observer.read(sink,context)==0,"failed to read expert telemetry");}); \
 }

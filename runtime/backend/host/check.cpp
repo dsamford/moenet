@@ -825,17 +825,17 @@ struct Check {
     // Replay only generated data, after all unobserved checks. The observer
     // remains armed afterwards, so this must be the final use of this segment.
     void observed_segment(const mnb::Session &dev,const Row &in,const Row &plain) {
-        const auto read=lib->expert_read_v1;
+        const auto read=lib->expert_read_v2;
         const char *file=std::getenv("MNB_EXPERT_FILE"),*flag=std::getenv("MOENET_EXPERT_OVERLAP");
         require(file && *file && read,"expert stats require MNB_EXPERT_FILE and a supporting backend");
         const auto info=mnb::query(*lib,o.device);
         mnb::ExpertStats stats(file,o.flash?"synthetic-flash":"synthetic-nano",lib->backend_name(),
             info.arch,lib->path(dev.dev),o.device,flag && !std::strcmp(flag,"1"));
         struct Batch {mnb::ExpertStats *stats; uint32_t rows,k; const char *phase;};
-        const auto sink=[](void *context,int32_t block,uint32_t n,uint32_t k,const int32_t *ids,float ms) noexcept {
+        const auto sink=[](void *context,int32_t block,uint32_t n,uint32_t k,const int32_t *ids,float ms,float main_ms,float overlap_ms) noexcept {
             const auto &b=*static_cast<Batch *>(context);
             if(n!=b.rows || k!=b.k) return -1;
-            try {b.stats->record(block,int(n),int(k),ids,ms,b.phase);}
+            try {b.stats->record(block,int(n),int(k),ids,ms,b.phase,main_ms,overlap_ms);}
             catch(...) {return -1;}
             return 0;
         };
@@ -933,7 +933,7 @@ struct Check {
         require(bool(*lib),o.backend+" backend: "+lib->why);
         if(o.check_stats) {
             const char *file=std::getenv("MNB_EXPERT_FILE");
-            require(file && *file && lib->expert_read_v1,"expert stats require MNB_EXPERT_FILE and a supporting backend");
+            require(file && *file && lib->expert_read_v2,"expert stats require MNB_EXPERT_FILE and a supporting backend");
         }
         const int count=lib->device_count();
         require(count>0,"no supported device");

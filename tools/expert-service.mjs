@@ -43,14 +43,18 @@ export function summarizeService({sites,missing,status}) {
     const cards=part.gpus.map((g,k)=>{
       const split=!!g.moved||part.gpus.some(owner=>owner.moved?.to===g.index);
       const groups=g.layers>0&&(g.firstLayer==null||g.lastLayer==null||g.lastLayer-g.firstLayer+1===g.layers)?g.layers:null;
-      const column=c?.['service'+k+'Ms'];
       const widths=shapes.map(({phase,rows,indices})=>{
-        const samples=indices.map(i=>column?.[i]).filter(n=>Number.isFinite(n)&&n>=0);
+        const read=key=>{
+          const column=c?.[key+k+'Ms'];
+          return indices.map(i=>column?.[i]).filter(n=>Number.isFinite(n)&&n>=0);
+        };
+        const samples=read('service'),gpu=read('gpu'),queue=read('queue');
         const absent=indices.length-samples.length;
         return {phase,rows,batches:indices.length,samples:samples.length,absent,serviceMs:timings(samples),
+          gpuSamples:gpu.length,gpuMs:timings(gpu),queueSamples:queue.length,queueMs:timings(queue),
           msPerGroup:complete&&groups&&!split&&!absent?timings(samples,groups):null};
       });
-      return {worker:g.index,backend:g.backend,arch:g.arch,path:g.path,groups,split,widths};
+      return {worker:g.index,backend:g.backend,arch:g.arch,path:g.path,firstLayer:g.firstLayer,lastLayer:g.lastLayer,groups,split,widths};
     });
     return {site:part.site,status:part.status,table,retained,omitted,gaps,matched,cards,
       partial:!complete||cards.some(g=>g.widths.some(w=>w.absent))};
@@ -69,9 +73,11 @@ export function renderService(report) {
       '  omitted '+s.omitted+'  gaps '+s.gaps+(s.matched?'':'  unmatched with coordinator'));
     for(const g of s.cards) {
       lines.push('  Worker '+g.worker+'  '+[g.backend,g.arch,g.path].filter(Boolean).join(' ')+
-        '  groups '+(g.groups??'?')+(g.split?'  split':''));
+        '  groups '+(g.groups??'?')+(g.firstLayer!=null&&g.lastLayer!=null?'  layers '+g.firstLayer+'-'+g.lastLayer:'')+
+        (g.split?'  split':''));
       for(const w of g.widths) lines.push('    '+w.phase+'  rows '+w.rows+'  samples '+w.samples+'/'+w.batches+
-        '  service '+format(w.serviceMs)+'  per group '+format(w.msPerGroup));
+        '  service '+format(w.serviceMs)+'  per group '+format(w.msPerGroup)+
+        '  GPU '+format(w.gpuMs)+' ('+w.gpuSamples+'/'+w.batches+')  queue '+format(w.queueMs)+' ('+w.queueSamples+'/'+w.batches+')');
     }
   }
   return lines.join('\n');

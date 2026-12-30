@@ -139,10 +139,10 @@ struct ProfileBatch {
     mnb::ExpertStats *stats;
     int rows;
     const char *phase;
-    static int record(void *context,int32_t block,uint32_t n,uint32_t k,const int32_t *ids,float ms) noexcept {
+    static int record(void *context,int32_t block,uint32_t n,uint32_t k,const int32_t *ids,float ms,float main_ms,float overlap_ms) noexcept {
         auto &b=*static_cast<ProfileBatch *>(context);
         if(n!=uint32_t(b.rows)) return -1;
-        try {b.stats->record(block,b.rows,int(k),ids,ms,b.phase);}
+        try {b.stats->record(block,b.rows,int(k),ids,ms,b.phase,main_ms,overlap_ms);}
         catch(...) {return -1;}
         return 0;
     }
@@ -211,7 +211,7 @@ void serve(const mnb::Session &s,const mnb_segment_desc &d,int first,int layer_c
             // Only classify a batch when the prompt boundary is known.
             const char *phase=phases.next(!last,pos,rows);
             ProfileBatch b{stats,rows,phase};
-            require(!s.lib.expert_read_v1(s.seg,ProfileBatch::record,&b),"failed to read native expert windows");
+            require(!s.lib.expert_read_v2(s.seg,ProfileBatch::record,&b),"failed to read native expert windows");
             stats->batch(rows,decode_ms,pos>0 && !seed?back:0,phase);
         }
         end=pos+rows;
@@ -266,7 +266,7 @@ int run(int argc,char **argv) {
     const std::string stats_file=env("MNB_EXPERT_FILE");
     const bool overlap=env("MOENET_EXPERT_OVERLAP")=="1";
     if(!stats_file.empty() || overlap)
-        require(lib->expert_read_v1,"expert experiment requires matching host and native library");
+        require(lib->expert_read_v2,"expert experiment requires matching host and native library");
     require(!flash || (info.flags & MNB_HAS_LOGIT_ROUTER_V1),"Flash logit routing unavailable");
 
     std::vector<std::unique_ptr<mnb::Gguf>> files;
@@ -329,7 +329,7 @@ int run(int argc,char **argv) {
     s.ok(lib->segment_warm(s.seg));
     std::unique_ptr<mnb::ExpertStats> stats;
     if(!stats_file.empty()) {
-        require(!lib->expert_read_v1(s.seg,nullptr,nullptr),"failed to arm native expert profiling");
+        require(!lib->expert_read_v2(s.seg,nullptr,nullptr),"failed to arm native expert profiling");
         stats=std::make_unique<mnb::ExpertStats>(stats_file,flash?model:"mistral-5-nano-mxfp4",
             lib->backend_name(),info.arch,lib->path(s.dev),index,overlap,
             peer?split.block:-1,peer?split.first:0,peer?split.target:-1);

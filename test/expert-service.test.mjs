@@ -81,11 +81,28 @@ test('Missing timings stay missing, even with native timing columns available',(
   assert.equal(r.partial,true);
   assert.equal(a.absent,1);
   assert.equal(a.serviceMs.mean,0);
+  assert.equal(a.gpuMs.mean,2.5);
+  assert.equal(a.gpuSamples,2);
+  assert.equal(a.queueMs,null);
+  assert.equal(a.queueSamples,0);
   assert.equal(a.msPerGroup,null);
   assert.equal(b.serviceMs,null);
   assert.equal(b.absent,1);
   delete c.service0Ms;
   assert.equal(from(data).sites[1].cards[0].widths[0].samples,0);
+});
+
+test('report GPU and queue observations separately by local slot, phase and width',()=>{
+  const data=fixture('flash-mxfp4'),part=data.sites[1],c=part.batches.columns;
+  Object.assign(part.gpus[8],{firstLayer:18,lastLayer:19});
+  c.gpu8Ms=[null,2,4,0];
+  c.queue8Ms=[1,3,null,-2];
+  const r=from(data),card=r.sites[1].cards[8];
+  assert.deepEqual([card.worker,card.firstLayer,card.lastLayer],[9,18,19]);
+  assert.deepEqual(card.widths.map(w=>[w.gpuSamples,w.gpuMs?.mean,w.queueSamples,w.queueMs?.mean]),
+    [[1,2,2,2],[1,4,0,undefined],[1,0,0,undefined]]);
+  assert.equal(r.sites[1].cards[0].widths[0].gpuMs,null);
+  assert.match(renderService(r),/GPU 2\.000.*\(1\/2\)  queue 2\.000.*\(2\/2\)/);
 });
 
 test('Detect dropped tables, gaps, omitted batches and incomplete exchanges',()=>{

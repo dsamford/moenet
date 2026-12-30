@@ -241,7 +241,7 @@ struct mnb_segment {
             router = device(R * N * 4); ids = device(J * 4); idw = device(J * 4); order = device(J * 4);
             groups = device(J * sizeof(expert_group)); n_groups = device(4);
         }
-        observer.setup(d);
+        observer.setup(d,expert_stream!=nullptr);
         host += observer.host_bytes();
         for (auto &l : L) {
             if (l.l.mixer == MNB_MIXER_ATTENTION) {
@@ -632,6 +632,7 @@ struct mnb_segment {
     // The main stream keeps x, mixer state, f, hidden, y0 and y1. No extra
     // tensor scratch or copies. Only the host submission queue is switched.
     void begin_experts(layer &l, int rows) {
+        observer.fork(l.l.block, q_());
         cu(cudaEventRecord(input_ready, q_()), "record expert input");
         cu(cudaStreamWaitEvent(expert_stream, input_ready, 0), "wait for expert input");
         struct restore_queue {
@@ -663,6 +664,7 @@ struct mnb_segment {
             run({{&shared, h, y, E}}, rows);
             // The next residual reads y2. The next block can then reuse q
             // and expert scratch without a CPU fence or a per-block allocation.
+            observer.end_main(l.l.block, q_());
             cu(cudaStreamWaitEvent(q_(), experts_done, 0), "wait for expert output");
             if (report_overlap) {
                 std::fprintf(stderr, "MNB_CHECK_CUDA_OVERLAP joined %s\n", (d.parts & MNB_PART_LOGIT_ROUTER_V1) ? "flash" : "nano");
@@ -699,7 +701,10 @@ struct mnb_segment {
             const bool routed = l.l.ffn == MNB_FFN_ROUTED;
             if (routed) add_read(a, l, "hc_moe_read.weight", "ffn_pre_exp_norm.weight", q);
             residual(a, rows);
-            if (routed && expert_stream) begin_experts(l, rows);
+            if (routed && expert_stream) {
+                begin_experts(l, rows);
+                observer.begin_main(l.l.block, q_());
+            }
             mixer(l, end, rows, y0.as<float>(), routed && !expert_stream);
             a.reads = 0; a.y = y0.as<float>(); a.y2 = nullptr;
             a.mix = l.vec("hc_attn_mix.weight"); a.write = l.vec("hc_attn_write.weight");

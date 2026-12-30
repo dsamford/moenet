@@ -47,7 +47,10 @@ int main() {
         fails([&]{s.record(3,1,2,bad,0.5,"prefill");});
         fails([&]{s.record(3,1,2,bad+2,0.5,"prefill");});
         fails([&]{s.batch(2,std::numeric_limits<double>::quiet_NaN(),0,"verify");});
-        s.record(3,2,10,rows,0.5,"prefill");
+        fails([&]{s.record(3,2,10,rows,0.5,"prefill",0.25,0.3);});
+        fails([&]{s.record(3,2,10,rows,0.5,"prefill",0.75,0.6);});
+        fails([&]{s.record(3,2,10,rows,0.5,"prefill",-1,0.0);});
+        s.record(3,2,10,rows,0.5,"prefill",0.25,0.125);
         fails([&]{s.batch(1,2.0,0,"prefill");});
         fails([&]{s.record(3,2,10,rows,0.2,"prefill");});
         s.record(4,2,10,rows,0.2,"prefill");
@@ -73,8 +76,7 @@ int main() {
     }
     fails([]{
         ExpertStats s("no-directory/profile.json","nano","cuda","sm_120","matrix",0,false);
-        s.batch(1,0.125,0,"inference");
-        s.flush();
+        assert(false); // reject before native readiness
     });
 }
 `);
@@ -93,6 +95,10 @@ int main() {
   assert.equal(nano.overlap,false);
   assert.equal(nano.helper,undefined);
   assert.equal(flash.blocks.length,4);
+  const concurrent=flash.blocks.find(b=>b.block===3&&b.phase==='prefill');
+  assert.equal(concurrent.mainMs.mean,0.25);
+  assert.equal(concurrent.overlapMs.mean,0.125);
+  assert.equal(nano.blocks[0].overlapMs,undefined);
   for(const stats of [flash,nano]){
     for(const b of stats.blocks){
       assert.equal(b.activationCounts.length,512);

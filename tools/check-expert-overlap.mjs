@@ -54,6 +54,11 @@ function checkProfile(file,model,enabled){
       const b=p.blocks.find(match),c=p.coactivations.find(match);
       assert.deepEqual([b.rows,b.count,b.selections],[rows,count,rows*count*k]);
       timing(b.routedMs);
+      if(enabled){
+        timing(b.mainMs);
+        timing(b.overlapMs);
+        assert(b.overlapMs.mean<=Math.min(b.mainMs.mean,b.routedMs.mean));
+      }else assert(!b.mainMs&&!b.overlapMs);
       const hits=b.activationCounts;
       assert.equal(hits.length,512);
       assert(hits.every((n,i)=>Number.isSafeInteger(n)&&n>=0&&n<=(i<experts?rows*count:0)));
@@ -71,7 +76,7 @@ function checkProfile(file,model,enabled){
   }
   // Compare the exact per-expert counts, distinct counts and exported pairs.
   // Routed and wall clock intervals naturally differ between processes.
-  return digest(JSON.stringify(p,(name,v)=>['overlap','decodeMs','routedMs'].includes(name)?undefined:v));
+  return digest(JSON.stringify(p,(name,v)=>['overlap','decodeMs','routedMs','mainMs','overlapMs'].includes(name)?undefined:v));
 }
 for(const model of ['nano','flash']){
   const args=model==='flash'?[...common,'--flash']:common;

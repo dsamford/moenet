@@ -4,7 +4,7 @@ import {mkdtempSync,readFileSync,rmSync} from 'node:fs';
 import {tmpdir} from 'node:os';
 import {dirname,join} from 'node:path';
 import childProcess from 'node:child_process';
-import {expertEnvironment,expertConfirmation,nativeEnvironment} from '../runtime/wan/gpu-env.mjs';
+import {closeSegment,expertEnvironment,expertConfirmation,nativeEnvironment} from '../runtime/wan/gpu-env.mjs';
 import {launch} from '../runtime/wan/transport.mjs';
 import {routed} from '../runtime/wan/network.mjs';
 import {flashPins} from '../runtime/wan/flash-expert-pins.mjs';
@@ -57,6 +57,48 @@ test('Nano and Flash assign separate private profiles without changing the model
     assert.equal(env.MOENET_EXPERT_OVERLAP,'1');
     assert.equal(env.MOENET_EXPERT_PROFILE,undefined);
     assert.equal(env.MNB_CHECK_CUDA_OVERLAP,undefined);
+  }
+  // Nano enforces the same prompt length for every resident request. Flash
+  // can serve different lengths and needs an explicit fixed workload hint.
+  owner.promptTokens=8192;
+  const launchNano=()=>launch(owner,'test.gguf',2,{native:{backend:'hip',slots:'0',path:'dot'}});
+  assert.throws(launchNano,/differs from the fixed Nano prompt/);
+  delete process.env.MOENET_EXPERT_PROMPT_TOKENS;
+  assert.throws(launchNano,/mock launch/);
+  assert.equal(nano.MNB_EXPERT_PROMPT_TOKENS,'8192');
+  assert.equal(flashStageSpec(plan,session,d,[worker],flashPins,'local').env.MNB_EXPERT_PROMPT_TOKENS,undefined);
+  delete process.env.MOENET_EXPERT_PROFILE;
+  assert.throws(launchNano,/mock launch/);
+  assert.equal(nano.MNB_EXPERT_PROMPT_TOKENS,undefined);
+});
+
+test('only an active profile extends clean shutdown and flags a lost snapshot',async t=>{
+  const warnings=[],timers=new Set();
+  t.mock.method(console,'error',m=>warnings.push(m));
+  t.mock.method(globalThis,'setTimeout',(fn,ms)=>{
+    const timer={fn,ms};
+    timers.add(timer);
+    return timer;
+  });
+  t.mock.method(globalThis,'clearTimeout',timer=>timers.delete(timer));
+  for(const normal of [2000,4000]) for(const profiled of [false,true]) {
+    const exited=Promise.withResolvers();
+    let ends=0,kills=0;
+    const child={stdin:{end(){ends++;}},kill(){kills++;exited.resolve(null);}};
+    const closed=closeSegment(child,exited.promise,normal,profiled);
+    assert.equal(ends,1);
+    assert.equal(timers.size,1);
+    const [timer]=timers;
+    assert.equal(timer.ms,profiled?30000:normal);
+    timer.fn();
+    assert.equal(await closed,null);
+    assert.equal(kills,1);
+    assert.equal(timers.size,0);
+    assert.equal(warnings.length,Number(profiled));
+    if(profiled) assert.match(warnings.pop(),/profile may be incomplete/);
+    assert.equal(await closeSegment(child,Promise.resolve(0),normal,profiled),0);
+    assert.equal(timers.size,0);
+    assert.equal(warnings.length,0);
   }
 });
 
