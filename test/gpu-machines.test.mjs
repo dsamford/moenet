@@ -21,7 +21,7 @@ import {workerSummary} from '../runtime/wan/gpu-native.mjs';
 import {limit,send} from '../runtime/wan/peer.mjs';
 import {gpuPlan,remoteCards,siteConfig,siteLayers} from '../tools/gpu-plan.mjs';
 import {chooseChain,describeChain,reviewChain} from '../tools/gpu-chain-plan.mjs';
-import {control,joinFlash,joinServer,startServer} from '../tools/gpu-registration.mjs';
+import {control,joinFlash,joinServer,shareFolder,startServer} from '../tools/gpu-registration.mjs';
 import {compare,readReport,render,reportFiles} from '../tools/gpu-report.mjs';
 import {runSite} from '../tools/gpu-sites.mjs';
 import {PeerSite} from '../tools/gpu-peer-links.mjs';
@@ -886,6 +886,39 @@ test('Nano and Flash take turns on one server, port and enrollment, without a re
   assert.deepEqual((await l.result(2)).tokens,(await l.result(1)).tokens);
   await control(l.state,{command:'release',id:l.id});
   await limit(job,15000);
+});
+
+test('a transfer of model files waits while a Flash request uses the link',async t=>{
+  const held=Promise.withResolvers(),reached=Promise.withResolvers();
+  const l=await flashLab(t,{pause:()=>{reached.resolve();return held.promise;}});
+  const dir=join(l.root,'shared'),to=join(l.root,'fetched'),data=Buffer.alloc(24*2**20,7),sha=b=>createHash('sha256').update(b).digest('hex');
+  const entry=(file,x={})=>({file,bytes:data.length,sha256:sha(data),...x});
+  const layout=JSON.stringify({kind:'moenet-flash-layout-v1',license:entry('L.md'),spine:entry('s.gguf'),mtp:entry('m.gguf'),tail:entry('t.gguf'),layers:[entry('1.gguf',{layer:1})]});
+  await mkdir(dir);
+  await writeFile(join(dir,'flash-layout.json'),layout);
+  await writeFile(join(dir,'L.md'),data);
+  await writeFile(join(dir,'s.gguf'),data);
+  const flash=l.worker(),stop=new AbortController();
+  await l.ready();
+  const sharing=shareFolder({state:join(l.root,'one'),'share-model':dir,'layout-sha256':sha(layout)},{log:x=>l.said.push(x),signal:stop.signal});
+  sharing.catch(()=>{});
+  t.after(()=>{stop.abort();held.resolve();});
+  const seen=async pattern=>{for(let i=0;i<1000;i++) {if(pattern.test(l.server.status().fetch?.state)) return;await delay(10);}assert.fail('Never '+pattern);};
+  for(let i=0;!l.server.status().shares;i++) {assert.ok(i<1000);await delay(10);}
+  const report=await l.runFlash();
+  await limit(reached.promise,15000);
+  await control(l.state,{command:'fetch',id:l.id,model:'flash',pin:sha(layout),parts:'spine',dir:to});
+  await seen(/paused/);
+  const {doneBytes}=l.server.status().fetch;
+  await delay(300);
+  assert.equal(l.server.status().fetch.doneBytes,doneBytes);
+  held.resolve();
+  await limit(flash,15000);
+  await seen(/complete/);
+  assert.ok(data.equals(await readFile(join(to,'s.gguf'))));
+  assert.equal((await report()).completed,true);
+  stop.abort();
+  await limit(sharing,15000);
 });
 
 test('no Flash start while the coordinator holds a Nano session with another worker',async t=>{
