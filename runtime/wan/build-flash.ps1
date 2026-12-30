@@ -9,7 +9,11 @@ if((Get-FileHash -LiteralPath $archive).Hash -ne 'CD90709E82C94DF2D7499E7FD6FEC1
     throw 'The pinned llama.cpp source archive is required.'
 }
 $vendor=Join-Path $cache 'llama'
-if(-not (Test-Path -LiteralPath (Join-Path $vendor 'ggml-vulkan.dll'))) {throw 'Install pinned b13735 first'}
+$vulkan=Join-Path $vendor 'ggml-vulkan.dll'
+if(-not (Test-Path -LiteralPath $vulkan) -or
+    (Get-FileHash -LiteralPath $vulkan).Hash -ne 'DDC60C5606C6018E32703955D93FE917952D634B434CA2E53D364125042E34A3'){
+    throw 'Install the pinned b13735 Vulkan library first.'
+}
 $stage=New-Item -ItemType Directory -Path (Join-Path $cache ('flash-'+[guid]::NewGuid().ToString('N')))
 $src=New-Item -ItemType Directory -Path (Join-Path $stage.FullName 'runtime/wan') -Force
 $stageCache=New-Item -ItemType Directory -Path (Join-Path $stage.FullName '.cache')
@@ -26,13 +30,28 @@ try {
     if($LASTEXITCODE){throw 'Flash configure failed'}
     cmake --build build --config Release --parallel 1 --target moenet-decode moenet-segment ggml-cpu
     if($LASTEXITCODE){throw 'Flash build failed'}
-    foreach($name in 'ggml.dll','ggml-base.dll','ggml-vulkan.dll'){
-        Copy-Item -LiteralPath (Join-Path $vendor $name) -Destination $bin.FullName
-    }
-    foreach($name in 'llama.dll','moenet-decode.exe','moenet-segment.exe'){
+    # Match the Nano Windows package. The vendor ggml-base.dll would
+    # introduce a second OpenMP runtime (libomp.dll) absent from this build.
+    Copy-Item -LiteralPath $vulkan -Destination $bin.FullName
+    foreach($name in 'ggml.dll','ggml-base.dll','ggml-cpu.dll','llama.dll','moenet-decode.exe','moenet-segment.exe'){
         Copy-Item -LiteralPath (Join-Path 'build/bin/Release' $name) -Destination $bin.FullName
     }
-    Copy-Item -LiteralPath 'build/bin/Release/ggml-cpu.dll' -Destination $bin.FullName
+    # Exercise the staged DLL imports without opening a model or GPU.
+    foreach($name in 'moenet-decode','moenet-segment'){
+        $start=New-Object System.Diagnostics.ProcessStartInfo
+        $start.FileName=Join-Path $bin.FullName ($name+'.exe')
+        $start.WorkingDirectory=$bin.FullName
+        $start.UseShellExecute=$false
+        $start.CreateNoWindow=$true
+        $start.RedirectStandardError=$true
+        $probe=[System.Diagnostics.Process]::Start($start)
+        try {
+            if(-not $probe.WaitForExit(15000)){ $probe.Kill(); throw "$name startup check timed out" }
+            if($probe.ExitCode -ne 1 -or -not $probe.StandardError.ReadToEnd().Contains("usage: $name ")){
+                throw "$name startup check failed with exit code $($probe.ExitCode)"
+            }
+        } finally { $probe.Dispose() }
+    }
     Get-ChildItem -LiteralPath $bin.FullName -File | Get-FileHash -Algorithm SHA256 | Select-Object Hash,Path
     Write-Output "Flash coordinator $($bin.FullName)"
 } finally {Pop-Location}
