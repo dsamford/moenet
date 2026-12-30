@@ -16,7 +16,7 @@ import {limit,send} from './peer.mjs';
 import {gpuModel} from './gpu-model.mjs';
 import {launch,reader,validateReply} from './transport.mjs';
 import {gpuTimingEnabled} from './gpu-env.mjs';
-import {frames,isReportFrame,measureLink,packPart,packParts,readBody,readPart,readReportHeader,reportFrame} from './run-report.mjs';
+import {blame,frames,isReportFrame,measureLink,packPart,packParts,readBody,readPart,readReportHeader,reportFrame} from './run-report.mjs';
 import {tcpCounters,tcpSince} from './run-sampler.mjs';
 
 // The hello includes a fresh nonce. Both operators can match their local
@@ -24,6 +24,12 @@ import {tcpCounters,tcpSince} from './run-sampler.mjs';
 // requests. No timing ever travels inside or alongside a model frame.
 const timingId=hello=>createHash('sha256').update(hello).digest('hex').slice(0,32);
 const milliseconds=n=>Number(n.toFixed(3));
+
+// Runs a job of one local GPU worker and names that worker if it fails.
+async function blamed(worker,job) {
+  try {return await job();}
+  catch(e) {throw blame(e,worker);}
+}
 
 async function localWorkers(manifest,site,dir,windows,open,recorder) {
   validateGroups(site.owners,site.profile);
@@ -75,12 +81,14 @@ async function localWorkers(manifest,site,dir,windows,open,recorder) {
       for(const [i,owner] of local.entries()) {
         const [model,secondModel,thirdModel]=paths[i];
         started.push({ms:performance.now(),freeBytes:freemem()});
-        workers.push(open(owner,model,2,{secondModel,thirdModel,demand:local.length>1,...(site.natives?.[owner.device]&&{native:site.natives[owner.device]}),...(tailPath&&owner===local.at(-1)&&{tailPath}),
-          ...(recorder&&{observe:line=>recorder.line(owner.index,line)})}));
+        // No await between two launches, or close() could miss a worker.
+        try {workers.push(open(owner,model,2,{secondModel,thirdModel,demand:local.length>1,...(site.natives?.[owner.device]&&{native:site.natives[owner.device]}),...(tailPath&&owner===local.at(-1)&&{tailPath}),
+          ...(recorder&&{observe:line=>recorder.line(owner.index,line)})}));}
+        catch(e) {throw blame(e,owner.index);}
         recorder?.process(workers.at(-1).pid);
       }
       await Promise.all(workers.map(async(worker,i)=>{
-        await worker.ready();
+        await blamed(local[i].index,()=>worker.ready());
         if(closing) throw Error('GPU site stopped');
         recorder?.gpu(local[i].index,{loadMs:milliseconds(performance.now()-started[i].ms)});
         if(timing) console.error('MOENET_GPU_LOAD',JSON.stringify({
@@ -107,11 +115,12 @@ async function localWorkers(manifest,site,dir,windows,open,recorder) {
             // Each IPC span can begin inside a shared GGUF file.
             request.writeUInt32LE(local[i].blocks[0],8);
             const size=tailPath&&i===workers.length-1?replySize((request.length-16)/segmentRowBytes,true):request.length;
-            if(!trace) return worker.compute(request,size);
+            const compute=()=>blamed(local[i].index,()=>worker.compute(request,size));
+            if(!trace) return compute();
             // Charge each queue only after its input is available. A
             // downstream lane may have been reserved before then.
             const started=performance.now();
-            const output=await worker.compute(request,size);
+            const output=await compute();
             const end=performance.now();
             trace.workers.push({index:local[i].index,queueMs:milliseconds(started-trace.ready),
               serviceMs:milliseconds(end-started),
@@ -177,18 +186,23 @@ export async function startGpuListener(manifest,site,dir,open=launch,channel) {
     // The read under way, so that a failing site can stay in step with the
     // stream while it hands over its part of the report.
     let reading,tcpBefore;
-    // Linux ss counts packets sent by the worker (site 1). Take a new
-    // baseline at position zero, after warm-up and between resident requests.
-    // Older coordinators may omit the report exchange between two requests.
-    async function tcpBoundary(restart=false) {
-      const now=restart||tcpBefore?await (channel.tcpCounters??tcpCounters)(socket):null;
-      const tcp=tcpSince(now,tcpBefore);
+    // Linux ss counts packets sent by the worker (site 1). Every request gets a
+    // new baseline, after warm-up and between resident requests. ss takes tens
+    // of milliseconds, so it runs beside the first batch, whose reply waits for
+    // it. This site sends nothing before that, so the counts are the same.
+    const sampleTcp=()=>(channel.tcpCounters??tcpCounters)(socket);
+    async function tcpEnd() {
+      const before=await tcpBefore,now=before?await sampleTcp():null;
+      const tcp=tcpSince(now,before);
       if(tcp) recorder.link(1,0,{tcp});
-      tcpBefore=restart?now:null;
-      if(restart) {
-        await recorder.restart();
-        recorder.links.delete('1>0');
-      }
+      tcpBefore=null;
+    }
+    async function tcpStart() {
+      // Older coordinators may omit the report exchange between two requests.
+      if(recorder.whole) await tcpEnd();
+      await recorder.restart();
+      recorder.links.delete('1>0');
+      tcpBefore=sampleTcp();
     }
     try {
       socket=channel?.socket??await listener.accept();
@@ -226,7 +240,7 @@ export async function startGpuListener(manifest,site,dir,open=launch,channel) {
           await next(Promise.all(pending));
           // An older coordinator says nothing at the end of a request.
           if(recorder?.open) {
-            await tcpBoundary();
+            await tcpEnd();
             await recorder.conclude(shared?'failed':'ended',{error:shared?Error('The connection ended before the report'):undefined});
           }
           return;
@@ -240,7 +254,7 @@ export async function startGpuListener(manifest,site,dir,open=launch,channel) {
           else {
             if(kind!==frames.ask||seq===reported) throw Error('Unexpected run report frame');
             reported=seq;
-            await tcpBoundary();
+            await tcpEnd();
             await flow.guard(answerReport(recorder,socket,read));
           }
           continue;
@@ -251,7 +265,7 @@ export async function startGpuListener(manifest,site,dir,open=launch,channel) {
           await next(Promise.all(pending));
           pending.length=0;
           if(recorder?.open) {
-            await tcpBoundary();
+            await tcpEnd();
             await recorder.conclude('ended');
           }
           checked=seq;
@@ -261,7 +275,11 @@ export async function startGpuListener(manifest,site,dir,open=launch,channel) {
         }
         const info=inspect(raw,++seq,owners[1]);
         if(checked&&seq===checked+1&&info.position!==0) throw Error('GPU request must restart at zero');
-        if(recorder&&info.position===0) await tcpBoundary(true);
+        let baseline;
+        if(recorder&&info.position===0) {
+          await tcpStart();
+          baseline=tcpBefore;
+        }
         const frame=Buffer.concat([raw,await next(read(info.upBytes-16))]);
         const traced=detailed||recorder;
         const number=seq,arrived=traced?performance.now():0;
@@ -271,6 +289,7 @@ export async function startGpuListener(manifest,site,dir,open=launch,channel) {
           const response=await limit(result,timeout);
           if(response.length!==replySize(info.rows,owners[0].returnHead)) throw Error('Wrong GPU return length');
           response.writeUInt32LE(owners[0].blocks[0],8);
+          await baseline;
           // Stop before send. Its callback can overlap the return path.
           const sending=traced?performance.now():0;
           recorder?.batch({seq:number,pos:info.position,rows:info.rows,at:arrived,workers:trace.workers,
@@ -285,7 +304,7 @@ export async function startGpuListener(manifest,site,dir,open=launch,channel) {
       }
     } catch(error) {
       if(recorder?.open) {
-        await tcpBoundary();
+        await tcpEnd();
         const part=await recorder.conclude(stopped?'stopped':'failed',{error});
         // Best effort, briefly. The run has already failed on this site.
         if(shared&&reading) await limit(offerReport(recorder,part,socket,reading,channel.read),5000).catch(()=>{});

@@ -209,11 +209,17 @@ export class RunReporter extends RunRecorder {
     if(this.role==='coordinator') this.id=randomBytes(8).toString('hex');
     super.begin(phase);
   }
+  // An open request with its whole prompt, not a warm-up.
+  get whole() {
+    const {promptTokens,rows}=this.options;
+    // The bounded trace evicts batches from the middle of long prompts.
+    // Those rows still count at a resident boundary without a report frame.
+    return this.open&&this.batches.length+this.omitted>=Math.ceil(promptTokens/rows);
+  }
   // Position zero on a site that is not the coordinator: a new request, or the
   // first one after a warm-up, which is not a request of its own.
   async restart() {
-    const {promptTokens,rows}=this.options;
-    if(this.open&&this.batches.length>=Math.ceil(promptTokens/rows)) await this.conclude('ended');
+    if(this.whole) await this.conclude('ended');
     this.begin();
   }
   async conclude(status,details={}) {
@@ -227,6 +233,7 @@ export class RunReporter extends RunRecorder {
       this.options={};this.gpus.clear();this.links.clear();this.software={};this.batches=[];
       this.#part=this.finish(status,{at});
     }
+    for(const d of this.#part.dropped) this.log('Run report without '+leftOut(d));
     this.#file=undefined;
     await this.lacking(this.peer?'pending':'not-offered');
     return this.#part;
@@ -243,15 +250,11 @@ export class RunReporter extends RunRecorder {
     // Contents only: the frame itself was complete.
     let read;
     try {
-      read=readParts(body);
-      const {parts,missing}=read,own=parts.find(p=>p.site===this.site);
-      if(!parts[0].id||!parts[0].started||!own||parts.length+missing.length!==this.sites||
-        [...parts,...missing].some(p=>p.site>=this.sites)) return this.lacking('invalid');
-      // A report returned by the coordinator may omit the tables for size.
       // It must still describe this request and preserve our measurements.
-      const local=this.part();
-      if(!own.batches&&!own.rounds) local.batches=local.rounds=null;
-      if(JSON.stringify(own)!==JSON.stringify(local)) return this.lacking('invalid');
+      read=readParts(body,this.part());
+      const {parts,missing}=read;
+      if(!parts[0].id||!parts[0].started||parts.length+missing.length!==this.sites||
+        [...parts,...missing].some(p=>p.site>=this.sites)) return this.lacking('invalid');
     } catch {return this.lacking('invalid');}
     this.waiting=false;
     await this.#write(combineParts(read.parts,read.missing));
@@ -296,13 +299,21 @@ function columns(rows) {
 }
 const siteName=p=>'site '+p.site+' ('+(p.role==='coordinator'?'coordinator, ':'')+(p.platform==='win32'?'Windows':p.platform==='linux'?'Linux':'other')+')';
 
+// The rollback window is what the session reserved. The policy may guess less.
+const guessLimit=o=>Number(/^fixed-(\d)$/.exec(o.policy??'')?.[1]??o.maxDraft)||null;
+const drafting=o=>(o.policy??o.draftMode??'-')+' (up to '+(guessLimit(o)??'-')+' guesses, rollback window '+(o.maxDraft??'-')+')';
+
+const leftOut=d=>'the '+d.table+' table'+(d.column?', impossible value in '+d.column:', unreadable');
+
 export function render(report) {
   const {summary:s,sites,links}=report,out=[],main=sites.find(p=>p.role==='coordinator');
   const o=(main??sites[0]).options??{},r=main?.result;
   out.push('Run '+(report.id??'without id')+', '+report.started+', '+report.status+(report.complete?'':'. INCOMPLETE'));
   for(const m of report.missing) out.push('  Missing: site '+m.site+' ('+m.reason+')');
-  for(const p of sites) if(p.error) out.push('  Error on '+siteName(p)+' in phase '+p.error.phase+': '+[p.error.code,p.error.message].filter(Boolean).join(' '));
-  out.push('  '+[o.profile,o.rows+' rows','pipeline '+o.pipeline,'draft '+(o.policy??o.draftMode)+' (max '+o.maxDraft+')','return '+(o.returnMode??'full'),
+  for(const p of sites) if(p.error) out.push('  Error on '+siteName(p)+' in phase '+p.error.phase+': '+[p.error.reason?.replaceAll('-',' ')??'no reason given',
+    p.error.worker===null?null:'worker W'+p.error.worker,p.error.code].filter(Boolean).join(', '));
+  for(const p of sites) for(const d of p.dropped) out.push('  Left out on '+siteName(p)+': '+leftOut(d));
+  out.push('  '+[o.profile,o.rows+' rows','pipeline '+o.pipeline,'draft '+drafting(o),'return '+(o.returnMode??'full'),
     'layers '+(o.layerCounts?.length?o.layerCounts:sites.flatMap(p=>p.gpus.map(g=>g.layers))).join('/'),'request '+(o.request??'-')].join(', '));
   if(r) out.push('Speed','  Prompt '+r.promptTokens+' tokens, '+f(s.speed.promptTokensPerSecond)+' tok/s (steady '+f(s.speed.promptSteadyTokensPerSecond)+')',
     '  Output '+r.outputTokens+' tokens, '+f(s.speed.outputTokensPerSecond)+' tok/s'+(r.stop?', stop '+r.stop:''),
@@ -364,8 +375,9 @@ export function compare(a,b) {
   // No percentage between two values that are printed as zero.
   const row=(name,x,y,digits=1)=>[name,f(x,digits),f(y,digits),Number(f(x,digits))||Number(f(y,digits))?change(x,y):''];
   const rows=[['','A','B','B against A']],facts=r=>{
-    const main=r.sites.find(p=>p.role==='coordinator')??r.sites[0],o=main.options??{};
-    return {status:r.status,complete:r.complete,...Object.fromEntries(Object.entries(o).filter(([k])=>k!=='request').map(([k,v])=>[k,Array.isArray(v)?v.join('/'):v])),
+    const main=r.sites.find(p=>p.role==='coordinator')??r.sites[0],{draftMode,policy,maxDraft,request,...o}=main.options??{};
+    return {status:r.status,complete:r.complete,'draft policy':policy??draftMode,'most guesses':guessLimit({policy,maxDraft}),'rollback window':maxDraft,
+      ...Object.fromEntries(Object.entries(o).map(([k,v])=>[k,Array.isArray(v)?v.join('/'):v])),
       ...Object.fromEntries(r.sites.flatMap(p=>[['site '+p.site+' version',p.software?.version],['site '+p.site+' decoder',p.software?.decoderSha256?.slice(0,12)],
         ...p.gpus.map(g=>['W'+g.index,[g.name??g.device,g.backend,g.path,g.experts,g.layers+' layers',g.librarySha256?.slice(0,8)].filter(Boolean).join(' ')])]))};
   };
