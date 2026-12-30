@@ -21,6 +21,10 @@ CPU reference and SYCL library come from the same revision. No model files or ne
 
 On x86-64 Linux, install a C++17 compiler with OpenMP, Intel oneAPI DPC++ (tested with 2026.2), an Intel GPU driver
 and `ocloc` for ahead-of-time compilation. Run these commands from the checkout root in a shell with oneAPI initialized.
+Initialize each new shell that runs the checker or worker, including after the build. For a default Linux installation,
+run `source /opt/intel/oneapi/setvars.sh` once in that shell. Adjust the path for a custom installation. If the loader
+reports a missing library even though `libmoenet_sycl.so` is present, check its dependencies with
+`ldd .cache/intel/libmoenet_sycl.so` in the same shell.
 
 ~~~bash
 bash runtime/backend/build.sh .cache/intel
@@ -30,7 +34,8 @@ bash runtime/backend/sycl/build.sh .cache/intel
 ~~~
 
 For portable device code only, prefix the second command with `MNB_SYCL_TARGETS=spir64`. On Windows the equivalent
-build is experimental. Use a oneAPI x64 developer prompt with VS 2022 C++ tools and start PowerShell there.
+build is experimental. Use a oneAPI x64 developer prompt with VS 2022 C++ tools and start PowerShell there
+for both the build and subsequent runs so Windows can locate the oneAPI runtime DLLs.
 The first command builds only the CPU reference, checker and native host. The CUDA toolkit is unnecessary.
 
 ~~~powershell
