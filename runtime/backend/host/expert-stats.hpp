@@ -200,7 +200,9 @@ class ExpertStats {
         if(!s) return;
         // A position that this stream cannot have ended at decides nothing.
         const int end=s->held.empty()?s->top:s->held.back().pos+1;
-        if(final>=0 && final<=end && final>=s->top-window) {
+        // EXS1 uses zero when the request did not finish. Even for a short
+        // stream an end cannot reject the known prompt itself.
+        if(final>0 && final>=s->prompt && final<=end && final>=s->top-window) {
             s->final_pos=final;
             for(const auto &row:s->held) settle(*s,row,row.pos<final);
         }
@@ -654,7 +656,7 @@ public:
         std::copy_n(ids,topK*rows,r.ids.data());
     }
     // The launcher's marks. prompt: number of tokens, 0 if unknown. final: how many
-    // positions belong to the text, -1 if unknown.
+    // positions belong to the text, zero or -1 if unknown.
     void stream_start(int prompt) {mark_stream(Batch::START,prompt);}
     void stream_end(int final) {mark_stream(Batch::END,final);}
     // pos: position of the first row, which streams and kept rows need. prompt as above.

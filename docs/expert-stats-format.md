@@ -52,11 +52,11 @@ Both consist of entries per block and phase:
 | --- | --- |
 | `evaluatedRows`, `evaluated[e]` | Rows that the cards computed, and how many of them selected expert `e`. This is the load. |
 | `keptRows`, `kept[e]` | Rows that stayed in the text. |
-| `undecidedRows` | Rows that a rollback can still reach, at most the rollback window. |
+| `undecidedRows` | Rows that a rollback can still reach or that ended with unknown status. Bounded by the rollback window per stream and block. Lifetime totals can exceed it. |
 
 Rejected rows are `evaluatedRows - keptRows - undecidedRows`. The sum of `evaluated` is `evaluatedRows` times the experts per row, and `kept` works the same way. The phase is `prefill` for a row inside the prompt, `verify` after it and `inference` if the prompt length is unknown. A batch across the end of the prompt is divided here, but stays one `inference` batch in `blocks`. Warm-up is in neither list. A stream is `complete` only if none of its batches was left out.
 
-A stream starts with a batch at position 0. The last rows of a stream then stay undecided, and a short warm-up looks like a stream. A launcher that sets `MNB_EXPERT_FRAMES=1` can mark the streams instead. The worker prints `MOENET_GPU_EXPERT_FRAMES 1` when it is ready for the marks. A mark takes the place of a batch header on standard input and gets no reply. It has four 32-bit little-endian numbers: `0x31535845`, then 1 for start or 2 for end, then the prompt length (0 if unknown) or the final position, then 0. Everything outside a marked stream counts as warm-up. A final position that the stream cannot have ended at is ignored, and its last rows stay undecided.
+A stream starts with a batch at position 0. The last rows of a stream then stay undecided, and a short warm-up looks like a stream. A launcher that sets `MNB_EXPERT_FRAMES=1` can mark the streams instead. The worker prints `MOENET_GPU_EXPERT_FRAMES 1` when it is ready for the marks. A mark takes the place of a batch header on standard input and gets no reply. Its four little-endian uint32 fields are `0x31535845`, kind (1 for start or 2 for end), prompt length or final position, and zero. A zero value means unknown for either kind. Everything outside a marked stream counts as warm-up. An impossible final position, including one inside a known prompt, leaves the last rows undecided.
 
 ## Snapshot lifecycle
 
