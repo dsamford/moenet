@@ -52,7 +52,7 @@ NATIVE_BUILD = ("moenet-segment-native.exe", "moenet-native-check.exe", "moenet_
 # Never copy the working tree, caches or local configurations wholesale.
 REQUIRED = {
     "LICENSE", "THIRD_PARTY_NOTICES.md", "package.json", "docs/gpu-quickstart.md", "docs/late-shaders.md",
-    "docs/native-windows.md", "docs/native-backends.md", "docs/linux-vulkan.md",
+    "docs/native-windows.md", "docs/native-backends.md", "docs/linux-vulkan.md", "docs/mi50.md",
     "packaging/moenet.cmd", "packaging/moenet", "runtime/text.mjs", "runtime/wan.mjs",
     "tools/compare-text.mjs", "tools/native-long.mjs", "tools/native-parity.mjs",
     "tools/paired-long.json", "tools/residential.json", "results/native-stage-16384.json",
@@ -95,8 +95,8 @@ def snapshot(oid):
         raise SystemExit("Source snapshot does not match the regular file allowlist")
     # The quickstart becomes the package README. Keep the native guides next
     # to each other and adjust their links back to the relocated quickstart.
-    files["README.md"] = files.pop("docs/gpu-quickstart.md").replace(b"](native-", b"](docs/native-")
-    for guide in ("docs/native-windows.md", "docs/native-backends.md", "docs/linux-vulkan.md"):
+    files["README.md"] = files.pop("docs/gpu-quickstart.md").replace(b"](native-", b"](docs/native-").replace(b"](mi50", b"](docs/mi50")
+    for guide in ("docs/native-windows.md", "docs/native-backends.md", "docs/linux-vulkan.md", "docs/mi50.md"):
         files[guide] = files[guide].replace(b"](gpu-quickstart.md", b"](../README.md")
     files["notices/LICENSE-llama.cpp"] = (LLAMA / "LICENSE").read_bytes()
     for name in ("jsonhpp", "shaderc"):
