@@ -43,6 +43,7 @@ done
 # The graph and loader are identical. Only I/O and the build targets
 # are different. Windows-only targets stay in the Windows build.
 sed -i -e 's/__declspec(dllexport) //g' runtime/wan/segment-bridge.inc
+sed -i -e 's/__declspec(dllimport) //g' runtime/wan/state-ring.hpp
 sed -i -e 's/__declspec(dllimport) //g' -e '/#include <io.h>/d' \
     -e '/require(_setmode/,/cannot configure binary transport/d' \
     -e 's/_putenv_s("MOENET_MTP_REF","1")/setenv("MOENET_MTP_REF","1",1)/' runtime/wan/segment.cpp
