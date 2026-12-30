@@ -6,6 +6,8 @@ Alpha.7 supports the Windows RTX 5090 and one or two Linux Radeon AI PRO R9700s.
 
 One duplex connection carries the intermediate state between sites. Local GPUs use IPC. Prompt processing defaults to five batches in flight with up to 16 rows each, falling back to eight at contexts over 524,288 positions or with legacy workers. Decoding verifies one batch at a time with up to seven speculative tokens per sweep. The [offline planner](gpu-placement.md) can model additional devices and shared experts. The [per-layer store](expert-layers.md) can verify and fetch expert data. These tools do not change the trial's device requirements.
 
+With [one file per layer](layer-files.md) on both sites these limits do not apply. Each site can have one to eight GPUs and any consecutive split is allowed, down to one layer per GPU. The planner then finds the best split directly, by the same criteria as below, within the files that both sites hold. The rest of this page describes sessions with the four segment files.
+
 ## Automatic placement on a registered pair
 
 For an approved two-GPU Linux worker with an existing verified MXFP4 cache, use the same registration state and profile as the [site runner](gpu-sites.md). The following example adds optional per-layer timings. Replace the numbers with measurements from the same model, context and workload, or omit `--layer-ms` to assume equal speed.

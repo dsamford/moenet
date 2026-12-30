@@ -26,6 +26,8 @@ For a registered worker, follow the [MXFP4 quickstart](gpu-quickstart.md#native-
 
 These estimates include weights, logical state and one score matrix per attention graph. Leave room for additional allocations. The Windows portion ran a 128-token diagnostic at both window sizes. The remote stages were omitted and no generated output was evaluated. A full prompt at one million tokens is still unverified.
 
+Any other split, more than two Linux GPUs or more than one Windows GPU needs [one file per layer](layer-files.md) on both sites. The layouts below use the four segment files.
+
 ## Manual mode with a Linux listener
 
 Windows opens one bidirectional TLS 1.3 connection to Linux. It carries requests and results for the whole session. Linux needs one reachable address and one inbound TCP port for either GPU layout. Windows needs no inbound firewall rule. Restrict the Linux port to the Windows peer on a trusted private network or overlay.

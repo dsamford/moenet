@@ -3,7 +3,7 @@
 // Tensor bytes and metadata are copied unchanged. Every result must match the
 // hash pinned in the source, so all platforms produce the same files.
 import {createHash,randomBytes} from 'node:crypto';
-import {copyFile,link,lstat,mkdir,open,readFile,statfs,unlink} from 'node:fs/promises';
+import {copyFile,link,lstat,mkdir,open,readFile,readdir,rename,statfs,unlink} from 'node:fs/promises';
 import {existsSync} from 'node:fs';
 import {join,resolve} from 'node:path';
 import {parseArgs} from 'node:util';
@@ -81,7 +81,14 @@ export async function splitLayers({profile,from,dir=from,pins,sources,log=()=>{}
   sources??=model.files.slice(1);
   const print=pins==='print';
   pins=print?undefined:pins??layerIndex(profile).layers.map(l=>[l.bytes,l.sha256]);
-  if(!print) await mkdir(dir,{recursive:true});
+  if(!print) {
+    await mkdir(dir,{recursive:true});
+    // Leftovers of an interrupted run. Only this command uses these names.
+    for(const f of await readdir(dir)) if(/^layer-\d\d\.gguf\.[0-9a-f]{16}\.partial$/.test(f)) {
+      await unlink(join(dir,f));
+      log('Removed '+f);
+    }
+  }
   const missing=[];
   for(const part of everyLayer) if(print||!await present(join(dir,layerFile(part)),...pins[part])) missing.push(part);
   if(!print) await room(dir,missing.reduce((n,p)=>n+pins[p][0],0),log);
@@ -118,7 +125,11 @@ async function complete(profile,from,dir,log) {
   const copy=async(name)=>{
     if(from===dir||existsSync(join(dir,name))||!existsSync(join(from,name))) return;
     try {await link(join(from,name),join(dir,name));}
-    catch {await copyFile(join(from,name),join(dir,name));}
+    catch {
+      const temp=join(dir,name+'.copy');
+      await copyFile(join(from,name),temp);
+      await rename(temp,join(dir,name));
+    }
     log('Added '+name);
   };
   for(const name of [index.license,index.spine,index.tail?.file].filter(Boolean)) await copy(name);
@@ -192,6 +203,7 @@ export const layerHelp=[
 ].join('\n');
 
 export async function layersMain([command,...args],log=console.log) {
+  if(command==='--help'||args.includes('--help')) return log('Usage\n'+layerHelp);
   const {values:v}=parseArgs({args,options:Object.fromEntries(['profile','from','dir','layers','url'].map(k=>[k,{type:'string'}])
     .concat([['print',{type:'boolean'}]]))});
   if(!['split','verify','fetch'].includes(command)||!v.profile) throw Error('Usage\n'+layerHelp);

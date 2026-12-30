@@ -153,6 +153,16 @@ After the worker is ready, use a new output name. Long-output tests score facts 
 .\moenet.cmd run CODE --tokens 16384 --output-tokens 256 --out gpu-mxfp4-16384.json
 ~~~
 
+## One file per layer
+
+With [layer files](layer-files.md) on both sites, a split can cut between any two routed layers over one to eight GPUs per site, and a new worker receives only the layers assigned to it. Make them on the coordinator from the four segment files. An MXFP4 set needs 51,539,466,336 bytes more.
+
+~~~powershell
+.\moenet.cmd layers split --profile mxfp4 --from "$env:LOCALAPPDATA\Moenet\models\phase0\chain4-mxfp4"
+~~~
+
+Keep the segment files for sessions with alpha.12 or older. The rest of this guide describes the segment files.
+
 ## Expand the Linux cache
 
 A standard two-card MXFP4 Linux cache holds segments 1, 2 and 3. Windows must then handle at least seven routed layers. When Windows has limited free VRAM, upgrade both sites to alpha.12 and use the existing enrollment to add segment 0. Reserve **12,786,216,512 additional bytes** on Linux plus filesystem overhead. The four shards total 51,079,087,488 bytes. Keep the same state and model directories. This is a separate operation before inference.

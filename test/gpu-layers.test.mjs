@@ -208,9 +208,12 @@ test('splitting copies metadata and tensors exactly, reports the space and resum
   // A crash leaves a partial file at most. A rerun writes only what is missing
   // and needs only the source files of those layers.
   await unlink(join(dir,layerFile(9)));
-  await writeFile(join(dir,layerFile(9)+'.0123.partial'),'cut');
+  const left=layerFile(9)+'.0123456789abcdef.partial',download=layerFile(9)+'.partial';
+  await writeFile(join(dir,left),'cut');
+  await writeFile(join(dir,download),'download');
   await unlink(join(from,'segment-3.gguf'));
   assert.deepEqual((await split()).written,[layerFile(9)]);
+  assert.deepEqual((await readdir(dir)).filter(f=>f.includes('partial')),[download]);
   assert.deepEqual((await split()).written,[]);
   for(const [i,b] of segments.slice(0,3).entries()) assert.deepEqual(await readFile(join(from,'segment-'+i+'.gguf')),b);
 });
@@ -541,4 +544,61 @@ test('the four-file session is kept or refused, never replaced silently',async t
   const three=await lab(t,{held:[]});
   await assert.rejects(three.enroll('box'),/one file per layer/);
   assert.deepEqual(three.sent,[]);
+});
+
+test('a resident session moves the split between requests by any number of layers',async t=>{
+  const root=await folder(t),port=await freePort(),dir=join(root,'all'),state=join(root,'server'),client=join(root,'worker');
+  await files(dir,profile,all);
+  const free=[30,.1,17,.7].map(n=>n*1e9),loads=[[],[]];
+  const prepareLayers=async cfg=>({held:await heldLayers(cfg.dir,cfg.profile),verifyMs:1,reusedBytes:0,fullCache:false,async recheck(){}});
+  const cards=async cfg=>(cfg.site==='windows'?[cfg.windowsDevice]:cfg.linuxDevices).map(id=>({id,freeBytes:cfg.site==='windows'?free.length>1?free.shift():free[0]:32e9,totalBytes:32e9}));
+  const server=await startServer({state,bind:host,port,profile,'model-dir':dir},{log(){},prepareLayers,prepare:deny('prepare'),probe:async cfg=>cfg.site==='windows'&&enrolled?cards(cfg):[{id:'Vulkan0',freeBytes:32e9,totalBytes:32e9}],
+    async sendLayer(socket) {await send(socket,Buffer.from('ok'));return {transferredBytes:0,reusedBytes:0};},
+    async run(args,c) {
+      loads[0].push(c.layerCounts);
+      for(let task=args;task;) {
+        await send(c.socket,Buffer.from('ok'));
+        assert.equal(String(await c.read(2)),'ok');
+        task=await c.nextRequest(task.out);
+        if(!task) break;
+        await send(c.socket,Buffer.from('re'));
+        if(await c.rebalance()) return {reload:true,next:task};
+      }
+    }});
+  t.after(()=>server.close());
+  let enrolled=false;
+  const hooks={log(){},prepareLayers,prepare:deny('prepare'),probe:cards,
+    async receiveLayer(socket,read) {await read(2);return {parts:all,transferredBytes:0,reusedBytes:0};},
+    async run(args,c) {
+      loads[1].push(c.layerCounts);
+      for(;;) {
+        const msg=await c.read(2,true);
+        if(!msg) return;
+        if(String(msg)==='re') {if(await c.rebalance()) return {reload:true};}
+        else await send(c.socket,Buffer.from('ok'));
+      }
+    }};
+  const signup=joinServer({state:client,profile,join:host,port,pin:server.pin,hostname:'moves','model-dir':dir,'linux-devices':'Vulkan0,Vulkan1,Vulkan2','sync-only':true,layers:'1-28'},hooks);
+  signup.catch(()=>{});
+  const list=async()=>control(state,{command:'list'});
+  const until=async check=>{for(let i=0;i<400;i++) {const l=await list();if(check(l)) return l;await pause(20);}assert.fail(JSON.stringify(await list()));};
+  const {id}=(await until(l=>l.pending.length)).pending[0];
+  await control(state,{command:'approve',id});
+  await limit(signup,deadline);
+  await until(l=>l.workers[0].status==='offline');
+  enrolled=true;
+  const job=joinServer({state:client,profile,'model-dir':dir,resident:true,'allow-inference':true,'cache-only':true},hooks);
+  job.catch(()=>{});
+  await until(l=>l.workers[0].status==='ready');
+  const used=[];
+  for(let i=0;i<3;i++) {
+    await control(state,{command:'run',id,tokens:16384,outputTokens:256,out:join(root,i+'.json')});
+    used.push((await until(l=>l.workers[0].requests===i+1&&l.workers[0].status==='resident')).workers[0].layerCounts);
+  }
+  await control(state,{command:'release',id});
+  await limit(job,deadline);
+  assert.deepEqual(loads[0],loads[1]);
+  assert.ok(loads[0].length>1,JSON.stringify([used,loads]));
+  for(const counts of used) {assert.equal(counts.length,4);assert.equal(sum(counts),28);}
+  assert.ok(used[1][0]<used[0][0]&&used[1][0]<7,JSON.stringify(used));
 });
