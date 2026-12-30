@@ -5,9 +5,9 @@ import {readFile} from 'node:fs/promises';
 import {pathToFileURL} from 'node:url';
 import nano from './nano-profile.json' with {type:'json'};
 import {flashGeometry as flash} from '../runtime/wan/flash-model.mjs';
-import {summarizeProfile} from './expert-profile.mjs';
+import {IncompleteProfile,requireCompleteProfile,summarizeProfile} from './expert-profile.mjs';
 import {inspectPairs} from './expert-pairs.mjs';
-import {compareDemand,smallSampleLimit} from './expert-stability.mjs';
+import {ComparisonError,compareDemand,smallSampleLimit} from './expert-stability.mjs';
 
 const sum=xs=>xs.reduce((a,b)=>a+b,0);
 const integer=n=>Number.isSafeInteger(n)&&n>=0;
@@ -131,6 +131,7 @@ function staging(rows,jobs,copyGbps){
 }
 
 export function inspectDemand(p,{move,top=5,copyGbps,holdout,keep=32}={}) {
+  requireCompleteProfile(p);
   const summary=summarizeProfile(p,64),isFlash=summary.model==='mistral-5-flash-mxfp4';
   check(isFlash||summary.model==='mistral-5-nano-mxfp4');
   check(integer(top)&&top>=1&&top<=64&&integer(keep)&&keep>=1&&keep<=512);
@@ -174,6 +175,7 @@ export function inspectDemand(p,{move,top=5,copyGbps,holdout,keep=32}={}) {
   });
   check(blocks.length>0);
   return {model:summary.model,backend:summary.backend,device:summary.device,keep,weightBytes,opsPerJob,
+    complete:summary.complete,droppedBatches:summary.droppedBatches,
     split:isFlash?'same-host Flash HIP cost model':'hypothetical Nano split',copyGbps:copyGbps??null,
     blocks,stability};
 }
@@ -188,14 +190,18 @@ function demandLine(e,selections,batches) {
 }
 export function renderDemand(s) {
   const text=[s.model+'  '+s.backend+' '+s.device+'  '+s.split,
+    'Profile complete '+(s.complete??'unknown')+'  dropped batches '+(s.droppedBatches??'unknown'),
     'Recorded rows include speculative work. Counts describe this workload. No placement changes.'];
   for(const b of s.blocks) {
     text.push('Block '+b.block+'  '+b.phase+'  '+b.observedRows+' rows  '+b.batches+' batches  effective experts '+
       b.effectiveExperts.toFixed(1)+'  top '+s.keep+' share '+(100*b.topShare).toFixed(1)+'%'+(b.smallSample?'  small sample':''));
-    const c=b.pairs.coverage;
-    text.push('  Exported pair events '+c.exportedEvents+'/'+c.pairs+'  across devices '+c.crossDeviceEvents);
-    for(const e of b.pairs.pairs) text.push('  Pair '+e.experts.join('+')+'  observed '+e.observed+
-      '  expected '+e.expected.toFixed(2)+'  lift '+e.lift.toFixed(2)+'  Jaccard '+e.jaccard.toFixed(3));
+    if(!b.pairs) text.push('  Same-row pairs unavailable');
+    else {
+      const c=b.pairs.coverage;
+      text.push('  Exported pair events '+c.exportedEvents+'/'+c.pairs+'  across devices '+c.crossDeviceEvents);
+      for(const e of b.pairs.pairs) text.push('  Pair '+e.experts.join('+')+'  observed '+e.observed+
+        '  expected '+e.expected.toFixed(2)+'  lift '+e.lift.toFixed(2)+'  Jaccard '+e.jaccard.toFixed(3));
+    }
     for(const cut of b.cuts){
       const io=cut.byWidth.map(w=>w.hipStaging);
       text.push('  Move last '+cut.experts+'  weights '+(cut.movedWeightBytes/2**20).toFixed(1)+' MiB  '+
@@ -246,15 +252,16 @@ if(process.argv[1]&&pathToFileURL(process.argv[1]).href===import.meta.url){
       const profile=await load(args[0]),holdout=v.holdout===undefined?undefined:await load(v.holdout);
       if(holdout) {
         reason='Use a fresh holdout. These profiles appear to be from the same run.';
-        check(!(profile.runId&&profile.runId===holdout.runId)&&!isDeepStrictEqual(profile,holdout));
-        reason='Use the same model and weights for both profiles.';
-        check(profile.model===holdout.model&&(!profile.modelSha256||!holdout.modelSha256||
-          profile.modelSha256===holdout.modelSha256));
+        check(!isDeepStrictEqual(profile,holdout));
       }
       reason='Check counter consistency, matching model and phase, and option ranges.';
       const result=inspectDemand(profile,{move:number(v.move),keep:number(v.keep),top:number(v.top),
         copyGbps:number(v['copy-gbps']),holdout});
       console.log(v.json?JSON.stringify(result,null,2):renderDemand(result));
     }
-  }catch{console.error(reason+'\n'+help);process.exitCode=1;}
+  }catch(error){
+    if(error instanceof IncompleteProfile||error instanceof ComparisonError) reason=error.message;
+    console.error(reason+'\n'+help);
+    process.exitCode=1;
+  }
 }

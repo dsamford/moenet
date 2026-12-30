@@ -1,6 +1,7 @@
 // Local diagnostic only. Never merge histograms across files: an ordinal
 // can belong to another machine and snapshots of one worker are cumulative.
 import {readFile} from 'node:fs/promises';
+import {createHash} from 'node:crypto';
 import {pathToFileURL} from 'node:url';
 import {parseArgs} from 'node:util';
 
@@ -8,15 +9,33 @@ const phases=['prefill','verify','inference','warmup'];
 const nat=n=>Number.isSafeInteger(n)&&n>=0;
 const label=s=>typeof s==='string'&&/^[A-Za-z0-9_.:+-]{1,96}$/.test(s);
 function check(ok) { if(!ok) throw Error('Invalid native expert profile'); }
+
+// Older writers have no completeness signal. Never turn absence into a
+// guarantee, or a positive loss count into a complete sample.
+function status(p) {
+  check(p?.kind==='moenet-expert-stats-v1');
+  check(p.complete===undefined||typeof p.complete==='boolean');
+  check(p.droppedBatches===undefined||nat(p.droppedBatches));
+  return {complete:p.droppedBatches>0?false:p.complete??null,droppedBatches:p.droppedBatches??null};
+}
+
+// Only this error's fixed text and validated counts are safe for the CLI.
+export class IncompleteProfile extends Error {}
+export function requireCompleteProfile(p) {
+  const s=status(p);
+  if(s.complete===false)
+    throw new IncompleteProfile('Incomplete profile. Dropped batches '+(s.droppedBatches??'unknown')+'. Collect a complete snapshot before analysis.');
+}
+
 function timing(t) {
   check([t?.mean,t?.p50,t?.p95].every(x=>Number.isFinite(x)&&x>=0)&&t.p50<=t.p95);
   return {mean:t.mean,p50:t.p50,p95:t.p95};
 }
 
 function intervals(b,overlap) {
-  const routedMs=timing(b.routedMs);
-  if(b.mainMs===undefined&&b.overlapMs===undefined) return {routedMs};
-  check(overlap);
+  const routedMs=b.routedMs==null?null:timing(b.routedMs);
+  if(b.mainMs==null&&b.overlapMs==null) return {routedMs};
+  check(overlap&&routedMs);
   const mainMs=timing(b.mainMs),overlapMs=timing(b.overlapMs);
   for(const key of ['mean','p50','p95'])
     check(overlapMs[key]<=Math.min(mainMs[key],routedMs[key])+1e-6);
@@ -35,7 +54,12 @@ export function summarizeProfile(p,top=5) {
   check(nat(top)&&top>=1&&top<=64&&p?.kind==='moenet-expert-stats-v1');
   const {model,backend,arch,path,device,overlap,helper}=p;
   check([model,backend,arch,path].every(label)&&nat(device)&&typeof overlap==='boolean');
-  check(Array.isArray(p.batches)&&p.batches.length>0&&Array.isArray(p.blocks)&&Array.isArray(p.coactivations));
+  const header={model,backend,arch,path,device,overlap,...status(p)};
+  // Recording can stop before even one batch, or midway through a group.
+  // Report the failure without ranking a potentially biased subset.
+  if(header.complete===false) return {...header,batches:[],blocks:[]};
+  const coactivations=p.coactivations??[];
+  check(Array.isArray(p.batches)&&p.batches.length>0&&Array.isArray(p.blocks)&&Array.isArray(coactivations));
   // The isolated checker stores all 512 counters too. Its fixture geometry
   // follows host/check.cpp, never inferred from the highest observed ID.
   const synthetic=model==='synthetic-nano'||model==='synthetic-flash',firstBlock=p.blocks[0];
@@ -47,7 +71,7 @@ export function summarizeProfile(p,top=5) {
   for(const {phase,rows,count,rolledBackRows,decodeMs} of p.batches) {
     const key=phase+'/'+rows;
     check(phases.includes(phase)&&nat(rows)&&rows>=1&&rows<=16&&nat(count)&&count&&nat(rolledBackRows)&&!shapes.has(key));
-    shapes.set(key,{phase,rows,count,rolledBackRows,decodeMs:timing(decodeMs)});
+    shapes.set(key,{phase,rows,count,rolledBackRows,decodeMs:decodeMs==null?null:timing(decodeMs)});
   }
   for(const b of p.blocks) {
     const {block,phase,rows,count,selections,activationCounts,helperBatches,helperSelections,helperRows,distinctExpertSum}=b;
@@ -69,7 +93,7 @@ export function summarizeProfile(p,top=5) {
     for(let i=0;i<512;i++) g.counts[i]+=activationCounts[i];
     g.widths.push({rows,count,...intervals(b,overlap),meanDistinct:distinctExpertSum/count,helperBatches,helperSelections,helperRows});
   }
-  for(const {block,phase,pairs,distinctPairs,top:list} of p.coactivations) {
+  for(const {block,phase,pairs,distinctPairs,top:list} of coactivations) {
     const g=groups.get(block+'/'+phase);
     check(g&&g.block===block&&g.phase===phase&&!g.strongest&&nat(pairs)&&pairs===g.selections/topK*pairsPerRow&&
       nat(distinctPairs)&&distinctPairs>=pairsPerRow&&distinctPairs<=pairs&&
@@ -95,8 +119,9 @@ export function summarizeProfile(p,top=5) {
     g.strongest=ranked.slice(0,top);
     g.coactivation={pairs,distinctPairs,exportedPairs:ranked.length,exportedEvents,truncated:omitted>0};
   }
-  const blocks=Array.from(groups.values(),({block,phase,counts,selections,widths,strongest,coactivation})=>{
-    check(strongest&&nat(selections));
+  const blocks=Array.from(groups.values(),({block,phase,counts,selections,widths,strongest=null,coactivation=null})=>{
+    // A disabled export is distinct from a partial or malformed export.
+    check((!coactivations.length||strongest)&&nat(selections));
     const used=Array.from(counts,(n,id)=>[id,n]).filter(([,n])=>n>0).sort((a,b)=>b[1]-a[1]||a[0]-b[0]);
     const mean=selections/experts,first=helper?.block===block?helper.firstExpert:experts;
     const owner=id=>id<first?device:helper.device;
@@ -104,21 +129,22 @@ export function summarizeProfile(p,top=5) {
       ...demand(used.filter(([id])=>id>=lo&&id<hi),hi-lo,mean,top)});
     const devices=[range(0,first)];
     if(first<experts) devices.push(range(first,experts));
-    coactivation.top=strongest.map(([a,b,count])=>({experts:[a,b],devices:[owner(a),owner(b)],count,
+    if(coactivation) coactivation.top=strongest.map(([a,b,count])=>({experts:[a,b],devices:[owner(a),owner(b)],count,
       // Jaccard similarity across observed rows, including speculative rows.
       jaccard:count/(counts[a]+counts[b]-count)}));
     return {block,phase,observedRows:selections/topK,meanSelections:mean,...demand(used,experts,mean,top),strongest,coactivation,devices,
       widths:widths.sort((a,b)=>a.rows-b.rows)};
   });
-  return {model,backend,arch,path,device,overlap,experts,topK,...(helper&&{helper:{device:helper.device,block:helper.block,firstExpert:helper.firstExpert}}),
+  return {...header,experts,topK,...(helper&&{helper:{device:helper.device,block:helper.block,firstExpert:helper.firstExpert}}),
     batches:[...shapes.values()],blocks};
 }
 
-const times=t=>[t.mean,t.p50,t.p95].map(x=>x.toFixed(3)).join('/');
+const times=t=>t?[t.mean,t.p50,t.p95].map(x=>x.toFixed(3)).join('/'):'unavailable';
 export function renderProfile(p) {
-  const lines=[p.model+'  '+p.backend+' '+p.device+'  '+p.arch+'  '+p.path+'  overlap '+(p.overlap?'on':'off')+
-    '  top '+p.topK+' of '+p.experts,
-    'Phase   rows   batches   decode ms (mean/p50/p95)   rolled back rows'];
+  const lines=[p.model+'  '+p.backend+' '+p.device+'  '+p.arch+'  '+p.path+'  overlap '+(p.overlap?'on':'off'),
+    'Profile complete '+(p.complete??'unknown')+'  dropped batches '+(p.droppedBatches??'unknown')];
+  if(p.complete===false) return [...lines,'Incomplete profile. Rankings and timings withheld.'].join('\n');
+  lines.push('Top '+p.topK+' of '+p.experts,'Phase   rows   batches   decode ms (mean/p50/p95)   rolled back rows');
   for(const b of p.batches) lines.push([b.phase,b.rows,b.count,times(b.decodeMs),b.rolledBackRows].join('   '));
   const ranking=list=>list.map(([id,n])=>id+' × '+n).join(', ')||'-';
   for(const b of p.blocks) {
@@ -130,7 +156,8 @@ export function renderProfile(p) {
     if(b.devices.length>1) for(const d of b.devices) lines.push('  GPU '+d.device+'  experts '+d.firstExpert+'-'+d.lastExpert+
       '  selections '+d.selections+'  hot '+d.hot+'  cold '+d.cold+'  unused '+d.unused+
       '  most used '+ranking(d.mostUsed)+'  coldest '+ranking(d.coldest));
-    lines.push('  Exported pairs '+co.exportedPairs+'/'+co.distinctPairs+'  events '+co.exportedEvents+'/'+co.pairs+
+    if(!co) lines.push('  Same-row pairs unavailable');
+    else lines.push('  Exported pairs '+co.exportedPairs+'/'+co.distinctPairs+'  events '+co.exportedEvents+'/'+co.pairs+
       (co.truncated?'  truncated':''),'  Same-row pairs  '+co.top.map(({experts,count,jaccard,devices})=>
         experts.join('+')+' × '+count+' (Jaccard '+jaccard.toFixed(3)+(devices[0]!==devices[1]?', split':'')+')').join(', '));
     for(const w of b.widths) lines.push('  '+w.rows+' rows  routed ms (mean/p50/p95) '+times(w.routedMs)+
@@ -139,6 +166,27 @@ export function renderProfile(p) {
         '  calls '+w.helperBatches+'/'+w.count+'  rows '+w.helperRows+'  products '+w.helperSelections:''));
   }
   return lines.join('\n');
+}
+
+// Hardware qualification compares two fresh processes. Require the full
+// observations even when ordinary profile readers accept counts alone.
+// Hash counters and rollback state, excluding process IDs, model fingerprints
+// and clocks (including timestamps on individual streams).
+export function qualificationDigest(p) {
+  requireCompleteProfile(p);
+  const summary=summarizeProfile(p);
+  check(summary.batches.every(b=>b.decodeMs)&&summary.blocks.length>0&&
+    summary.blocks.every(g=>g.coactivation&&g.widths.every(w=>w.routedMs&&(!p.overlap||w.overlapMs))));
+  const streams=p.streams?.map(({stream,open,complete,promptTokens,finalPosition,blocks})=>{
+    check(complete===true);
+    return {stream,open,complete,promptTokens,finalPosition,blocks};
+  });
+  const counters={
+    batches:p.batches.map(({decodeMs,...counts})=>counts),
+    blocks:p.blocks.map(({routedMs,mainMs,overlapMs,...counts})=>counts),
+    coactivations:p.coactivations,totals:p.totals,streams
+  };
+  return createHash('sha256').update(JSON.stringify(counters)).digest('hex');
 }
 
 if(process.argv[1]&&pathToFileURL(process.argv[1]).href===import.meta.url) {

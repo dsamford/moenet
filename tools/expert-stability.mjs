@@ -1,6 +1,6 @@
 // Local analysis only. Each input represents a separate, cumulative snapshot.
 // Retain all observed IDs for divergence, including those outside either ranking.
-import {summarizeProfile} from './expert-profile.mjs';
+import {requireCompleteProfile,summarizeProfile} from './expert-profile.mjs';
 
 // Advisory, not a threshold for declaring a workload stable.
 export const smallSampleLimit=20;
@@ -19,6 +19,23 @@ function histogram(raw) {
     for(let id=0;id<experts;id++) g.counts[id]+=activationCounts[id];
   }
   return {groups,experts,topK,model};
+}
+
+// Use only for consistency checks. Never put identity values, layer
+// fingerprints or timestamps into the public shape of the comparison.
+export class ComparisonError extends Error {}
+function identity(p) {
+  // The recorder writes runId and modelSha256. Also accept the original
+  // proposal's field names without allowing aliases to hide a conflict.
+  const run=p.runId??p.run,digest=p.modelSha256??p.modelDigest;
+  const opaque=x=>typeof x==='string'&&x.length>0&&x.length<=256&&!/\s/.test(x);
+  if((p.run!=null&&p.runId!=null&&p.run!==p.runId)||
+     (p.modelSha256!=null&&p.modelDigest!=null&&p.modelDigest!==p.modelSha256)||
+     (p.run!==undefined&&(!opaque(run)||!/^[0-9a-f]{32}$/i.test(run)))||
+     (run!=null&&!opaque(run))||(digest!=null&&!opaque(digest)))
+    throw new ComparisonError('Invalid run or model identity.');
+  return {run:run&&/^[0-9a-f]{32}$/i.test(run)?run.toLowerCase():run,
+    digest:digest&&/^[0-9a-f]{64}$/i.test(digest)?digest.toLowerCase():digest};
 }
 
 // Equal weight per window, even for very different observation counts.
@@ -95,10 +112,14 @@ function compareGroup(a,b,top,topK) {
 // A is the selection window, B is the evaluation window. No files, ordinal,
 // identities, expert lists or individual rows leave this local comparison.
 export function compareDemand(a,b,top=10) {
+  requireCompleteProfile(a);
+  requireCompleteProfile(b);
   const left=histogram(a),right=histogram(b);
-  if(left.model!==right.model) throw Error('Demand comparison needs the same model');
-  if(a.runId&&a.runId===b.runId) throw Error('Holdout must come from a different run');
-  if(a.modelSha256&&b.modelSha256&&a.modelSha256!==b.modelSha256) throw Error('Different model digests');
+  const first=identity(a),second=identity(b);
+  if(left.model!==right.model) throw new ComparisonError('Demand comparison needs the same model.');
+  if(first.run&&first.run===second.run) throw new ComparisonError('Use a fresh holdout from a different run.');
+  if(first.digest&&second.digest&&first.digest!==second.digest)
+    throw new ComparisonError('Different model digests. Use the same weights for both profiles.');
   const {experts,topK}=left;
   if(experts!==right.experts||topK!==right.topK) throw Error('Expert geometry mismatch');
   if(!Number.isSafeInteger(top)||top<1||top>experts) throw Error('Invalid expert ranking size');
@@ -117,8 +138,8 @@ export function compareDemand(a,b,top=10) {
     'Top-set overlap has no row-permutation baseline from marginals alone. The best holdout ranking benefits from hindsight.'];
   if(blocks.some(g=>g.chanceJsBits===null))
     cautions.push('Chance JS exceeded the computation limit for one or more groups and is unavailable there.');
-  if(!a.runId||!b.runId) cautions.push('Run identity is unavailable. Check the profiles came from independent runs.');
-  if(!a.modelSha256||!b.modelSha256) cautions.push('Model digest is unavailable. Verify the same weights were used.');
+  if(!first.run||!second.run) cautions.push('Run identity is unavailable. Check the profiles came from independent runs.');
+  if(!first.digest||!second.digest) cautions.push('Model digest is unavailable. Verify the same weights were used.');
   if(!complete) cautions.push('Only matching block and phase combinations are compared.');
   if(blocks.some(g=>g.smallSample))
     cautions.push('Small samples average fewer than '+smallSampleLimit+' selections per expert in at least one window.');

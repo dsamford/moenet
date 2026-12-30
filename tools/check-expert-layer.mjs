@@ -7,7 +7,7 @@ import {join,resolve} from 'node:path';
 import {fileURLToPath} from 'node:url';
 import {parseArgs} from 'node:util';
 import {expertEnvironment,nativeEnvironment} from '../runtime/wan/gpu-env.mjs';
-import {summarizeProfile} from './expert-profile.mjs';
+import {qualificationDigest} from './expert-profile.mjs';
 
 const {values,positionals}=parseArgs({allowPositionals:true,options:{
   backend:{type:'string',default:'cuda'},path:{type:'string',default:'matrix'},
@@ -52,7 +52,8 @@ for(const model of ['nano','flash']){
       MOENET_LAYER_FILES:'1',MOENET_COMPACT:'1',MOENET_CHAIN:'1',MOENET_GPU_ROWS:'16',
       MOENET_GPU_DRAFTS:'7',MOENET_CONTEXT:'32768',MOENET_GPU_TIMING:'1',...(flash&&{MNB_MODEL:'mistral-5-flash-mxfp4'}),
       ...expertEnvironment({backend},{MOENET_EXPERT_OVERLAP:overlap?'1':'0',
-        ...(profile&&{MOENET_EXPERT_PROFILE:dir,MOENET_EXPERT_PROMPT_TOKENS:'16'})})};
+        ...(profile&&{MOENET_EXPERT_PROFILE:dir,MOENET_EXPERT_PROMPT_TOKENS:'16'})}),
+      ...(profile&&{MNB_EXPERT_TIMING:'1',MNB_EXPERT_PAIRS:'1'})};
     const proc=spawnSync(exe,[resolve(values[model]),'Vulkan0','2','3'],{cwd:dir,windowsHide:true,env,
       input:Buffer.concat(inputs),timeout:180000,maxBuffer:80*1024*1024});
     if(proc.error) throw proc.error;
@@ -79,7 +80,8 @@ for(const model of ['nano','flash']){
     if(inputs===frames) assert(output[0].equals(output.at(-1)),'reset changed first group output');
     if(!profile) return {data,output,diag};
     const stats=JSON.parse(readFileSync(env.MNB_EXPERT_FILE,'utf8'));
-    summarizeProfile(stats);
+    const counts=qualificationDigest(stats);
+    assert.equal(stats.model,'mistral-5-'+model+'-mxfp4');
     assert.deepEqual([stats.backend,stats.path,stats.device,stats.overlap],[backend,path,Number(device),overlap]);
     assert.equal(stats.blocks.length,2);
     for(const [phase,rows,count,back] of [['prefill',16,2,0],['verify',5,2,3]]){
@@ -90,7 +92,7 @@ for(const model of ['nano','flash']){
       if(overlap) assert(b.mainMs.mean>0&&b.overlapMs.mean>=0&&b.overlapMs.mean<=Math.min(b.mainMs.mean,b.routedMs.mean));
       else assert(!b.mainMs&&!b.overlapMs);
     }
-    return {data,stats,counts:JSON.stringify(stats,(k,v)=>['routedMs','decodeMs','overlap','mainMs','overlapMs'].includes(k)?undefined:v)};
+    return {data,stats,counts};
   }
   const base=run('default',false,false),serial=run('profile',true,false),concurrent=run('overlap',true,true),
     bare=run('unobserved-overlap',false,true);

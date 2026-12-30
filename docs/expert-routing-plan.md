@@ -1,13 +1,13 @@
 # Nano and Flash expert routing experiment
 
-The current router remains authoritative. The immediate goal is to measure how often a different placement would need another card, how much memory it would free, and how much traffic it would add. The coordinator still places whole layers and, where supported, a suffix of Flash experts on another local HIP device. No experiment flag changes model decisions, migrates weights, or sends routing counters across sites.
+The current router remains authoritative. The immediate goal is to measure how often a different placement would need another card, how much memory it would free, and how much traffic it would add. The coordinator still places whole layers and, where supported, a suffix of Flash experts on another local HIP device. The experiment leaves model decisions and weight placement unchanged. [Coordinator totals](expert-coordinator.md) require local operator opt-in. Detailed profiles stay on the host.
 
 ## Counter interface for collaborators
 
 Use the [native profile format](expert-stats-format.md) and [execution guide](expert-execution.md). There are two existing data sources.
 
 1. The ordinary shared report carries worker processing, service and queue times by site, GPU and batch. Use `tools/expert-service.mjs` for all backends.
-2. The optional native observer captures top-k IDs on CUDA and HIP, including speculative rows. The host writer aggregates them per local worker. Use `tools/expert-profile.mjs` for Nano and Flash. This plane stays private. Do not put IDs, pair lists, per-token traces, usernames, paths or addresses into shared reports.
+2. The optional native observer captures top-k IDs on CUDA and HIP, including speculative rows. The host writer aggregates them per local worker. Use `tools/expert-profile.mjs` for Nano and Flash. Only an opted-in worker with stream support may send aggregate counts to the coordinator. Do not put IDs, pair lists, per-token traces, usernames, paths or addresses into shared reports.
 
 When adding counters, extend the existing recorder if it already sees the event. Use one callback per routed block after the existing decode synchronization. Do not add a blocking read to each kernel or a second recording of the same selections on the helper. The unit of identity is model revision, native block number and logical expert ID. Native block numbers can differ from routed group numbers. Keep physical device assignments separate from logical counts.
 

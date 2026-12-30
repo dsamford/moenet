@@ -82,14 +82,34 @@ test('large cumulative row counts avoid factorial overflow',()=>{
 
 test('optional run and model identities reject reused windows and incompatible weights without printing IDs',()=>{
   const a=profile(),b=profile([{count:10}]);
-  a.runId=b.runId='private-id';
+  a.run='a'.repeat(32);
+  b.run=a.run.toUpperCase();
   assert.throws(()=>compareDemand(a,b),/different run/);
-  b.runId='another-id';
-  a.modelSha256='a'.repeat(64);b.modelSha256='b'.repeat(64);
+  b.run='b'.repeat(32);
+  a.modelDigest='e'.repeat(64);b.modelDigest='f'.repeat(64);
   assert.throws(()=>compareDemand(a,b),/digests/);
-  b.modelSha256=a.modelSha256;
+  b.modelDigest=a.modelDigest.toUpperCase();
   const result=JSON.stringify(compareDemand(a,b));
-  assert.doesNotMatch(result,/private-id|another-id|a{64}|identity is unavailable|digest is unavailable/);
+  assert.doesNotMatch(result,/[ab]{32}|e{64}|identity is unavailable|digest is unavailable/i);
+  const legacy=compareDemand(a,{...b,run:undefined,modelDigest:null});
+  assert.match(legacy.cautions.join(' '),/identity is unavailable/);
+  assert.match(legacy.cautions.join(' '),/digest is unavailable/);
+  for(const invalid of [{run:0},{run:'short'},{run:'x'.repeat(32)},{modelDigest:{}},{modelDigest:''}])
+    assert.throws(()=>compareDemand(a,{...b,...invalid}),/Invalid run or model identity/);
+  assert.throws(()=>compareDemand(a,{...b,run:undefined,runId:a.run}),/different run/);
+  assert.throws(()=>compareDemand(a,{...b,modelDigest:undefined,modelSha256:'f'.repeat(64)}),/digests/);
+});
+
+test('no stability claim is made from partial counts in either window',()=>{
+  const a=profile(),b=profile([{first:5}]);
+  for(const edit of [{complete:false,droppedBatches:0},{droppedBatches:1}]) {
+    assert.throws(()=>compareDemand({...a,...edit},b),/Incomplete profile/);
+    assert.throws(()=>compareDemand(a,{...b,...edit}),/Incomplete profile/);
+  }
+  const noPairs={...b,complete:true,droppedBatches:0,coactivations:[]};
+  delete noPairs.batches[0].decodeMs;
+  delete noPairs.blocks[0].routedMs;
+  assert.deepEqual(compareDemand(a,noPairs).blocks,compareDemand(a,b).blocks);
 });
 
 test('Jensen-Shannon divergence in bits uses all IDs and no padding in underfilled rankings',()=>{

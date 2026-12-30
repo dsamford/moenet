@@ -5,7 +5,7 @@ import {writeFileSync,mkdtempSync,rmSync} from 'node:fs';
 import {tmpdir} from 'node:os';
 import {join} from 'node:path';
 import {fileURLToPath} from 'node:url';
-import {renderProfile,summarizeProfile} from '../tools/expert-profile.mjs';
+import {qualificationDigest,renderProfile,summarizeProfile} from '../tools/expert-profile.mjs';
 
 function sample() {
   const ms={mean:1.5,p50:1,p95:2};
@@ -120,6 +120,72 @@ test('only concurrent snapshots with both event intervals expose measured overla
   assert.throws(()=>summarizeProfile({...p,overlap:false}));
   b.overlapMs.mean=1.6;
   assert.throws(()=>summarizeProfile(p));
+});
+
+test('counts remain useful without timings or pair capture, including legacy snapshots',()=>{
+  const p=sample();
+  for(const b of p.batches) delete b.decodeMs;
+  for(const b of p.blocks) delete b.routedMs;
+  const withoutTiming=summarizeProfile(p);
+  assert.equal(withoutTiming.batches[0].decodeMs,null);
+  assert.equal(withoutTiming.blocks[0].widths[0].routedMs,null);
+  assert.equal(withoutTiming.blocks[0].coactivation.pairs,135);
+  assert.match(renderProfile(withoutTiming),/routed ms .* unavailable/);
+  for(const coactivations of [undefined,[],null]) {
+    const r=summarizeProfile({...p,coactivations});
+    assert.deepEqual([r.complete,r.droppedBatches,r.blocks[0].strongest,r.blocks[0].coactivation],[null,null,null,null]);
+    assert.equal(r.blocks[0].selections,30);
+    assert.match(renderProfile(r),/Same-row pairs unavailable/);
+  }
+  Object.assign(p.blocks[0],{mainMs:{mean:1,p50:1,p95:1},overlapMs:{mean:1,p50:1,p95:1}});
+  assert.throws(()=>summarizeProfile(p),/Invalid/);
+});
+
+test('incomplete records expose loss even before the first batch and never rank partial counters',()=>{
+  const p={...sample(),complete:false,droppedBatches:0,run:'d'.repeat(32),modelDigest:'f'.repeat(64)};
+  const partial=summarizeProfile(p);
+  assert.deepEqual([partial.complete,partial.droppedBatches,partial.batches,partial.blocks],[false,0,[],[]]);
+  assert.match(renderProfile(partial),/complete false  dropped batches 0/);
+  assert.doesNotMatch(renderProfile(partial),/Most used|Coldest|d{32}|f{64}/);
+  const first=summarizeProfile({...p,batches:[],blocks:[],coactivations:[],droppedBatches:7});
+  assert.match(renderProfile(first),/Incomplete profile/);
+  const inconsistent=summarizeProfile({...p,complete:true,droppedBatches:7});
+  assert.equal(inconsistent.complete,false);
+  assert.match(renderProfile(inconsistent),/dropped batches 7/);
+  for(const bad of [{complete:0},{droppedBatches:'3'},{droppedBatches:-1}])
+    assert.throws(()=>summarizeProfile({...p,...bad}),/Invalid/);
+  const ok=summarizeProfile({...p,complete:true});
+  assert.deepEqual([ok.complete,ok.droppedBatches,ok.blocks.length],[true,0,2]);
+  assert.doesNotMatch(JSON.stringify(ok),/d{32}|f{64}/);
+});
+
+test('qualification compares counters across processes without treating timestamps as work',()=>{
+  const serial={...sample(),overlap:false,complete:true,droppedBatches:0,run:'a'.repeat(32),
+    startedAt:1,updatedAt:10,streams:[{stream:1,complete:true,open:false,startedAt:2,updatedAt:9,
+      blocks:[{block:3,phase:'verify',evaluatedRows:3,keptRows:2}]}]};
+  const concurrent=structuredClone(serial);
+  Object.assign(concurrent,{overlap:true,run:'b'.repeat(32),startedAt:11,updatedAt:20});
+  Object.assign(concurrent.streams[0],{startedAt:12,updatedAt:19});
+  for(const b of concurrent.batches) b.decodeMs={mean:2,p50:1,p95:3};
+  for(const b of concurrent.blocks) {
+    b.routedMs={mean:2,p50:1,p95:3};
+    b.mainMs={mean:1,p50:1,p95:1};
+    b.overlapMs={mean:.1,p50:.1,p95:.1};
+  }
+  const digest=qualificationDigest(serial);
+  assert.equal(qualificationDigest(concurrent),digest);
+  for(const change of [p=>p.batches[0].rolledBackRows++,p=>p.streams[0].blocks[0].keptRows--]) {
+    const copy=structuredClone(concurrent);
+    change(copy);
+    assert.notEqual(qualificationDigest(copy),digest);
+  }
+  for(const change of [p=>p.complete=false,p=>p.droppedBatches++,p=>p.streams[0].complete=false,
+    p=>delete p.coactivations,p=>delete p.batches[0].decodeMs,p=>delete p.blocks[0].routedMs,
+    p=>{delete p.blocks[0].mainMs;delete p.blocks[0].overlapMs;}]){
+    const copy=structuredClone(concurrent);
+    change(copy);
+    assert.throws(()=>qualificationDigest(copy));
+  }
 });
 
 test('synthetic checkers use 4 of 96 or 10 of 24, with production shapes unchanged',()=>{

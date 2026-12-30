@@ -221,6 +221,7 @@ export function flashDesk({put,get,prove,classify,busy,beat,beating,run,log,intr
       const shared=report===1&&reports()!==undefined,startupProbe=shared&&message.startupProbe===1;
       await put(socket,{accepted:true,version,...(direct&&{peerLinks:1}),...(shared&&{report:1}),...(startupProbe&&{startupProbe:1})});
       entry.path=enrolledLink({socket,read,link:await classify(socket,read,id),beat,beating,shared,startupProbe});
+      entry.path.expertFrames=shared&&message.expertFrames===1;
       log('Flash worker '+id+' is loading route '+fingerprint);
       // get() skips heartbeats and restarts its per-read timeout at each one.
       // Apply a single deadline to the whole confirmation, even on a busy link.

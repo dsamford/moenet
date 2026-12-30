@@ -10,6 +10,7 @@ import {mkdirSync,mkdtempSync,readFileSync,writeFileSync} from 'node:fs';
 import {join,resolve} from 'node:path';
 import {parseArgs} from 'node:util';
 import {fileURLToPath} from 'node:url';
+import {qualificationDigest} from './expert-profile.mjs';
 
 const {positionals,values}=parseArgs({allowPositionals:true,options:{
   backend:{type:'string',default:'cuda'},path:{type:'string',default:'matrix'},
@@ -39,6 +40,7 @@ const digest=data=>createHash('sha256').update(data).digest('hex');
 const k=values.full?10:4,experts=values.full?24:96;
 function checkProfile(file,model,enabled){
   const p=JSON.parse(readFileSync(join(dir,file),'utf8'));
+  const counts=qualificationDigest(p);
   assert.deepEqual([p.kind,p.model,p.backend,p.path,p.device,p.overlap],
     ['moenet-expert-stats-v1','synthetic-'+model,backend,path,Number(values.device),enabled]);
   assert.equal(p.batches.length,2);
@@ -74,9 +76,7 @@ function checkProfile(file,model,enabled){
       if(c.distinctPairs<=64) assert.equal(c.top.reduce((s,pair)=>s+pair[2],0),c.pairs);
     }
   }
-  // Compare the exact per-expert counts, distinct counts and exported pairs.
-  // Routed and wall clock intervals naturally differ between processes.
-  return digest(JSON.stringify(p,(name,v)=>['overlap','decodeMs','routedMs','mainMs','overlapMs'].includes(name)?undefined:v));
+  return counts;
 }
 for(const model of ['nano','flash']){
   const args=model==='flash'?[...common,'--flash']:common;
@@ -85,7 +85,8 @@ for(const model of ['nano','flash']){
   const run=enabled=>{
     const prefix=model+(enabled?'-overlap':'-serial');
     const profile=prefix+'.stats.json';
-    const env={...process.env,MOENET_EXPERT_OVERLAP:enabled?'1':'0',[marker]:'1',MNB_EXPERT_FILE:profile};
+    const env={...process.env,MOENET_EXPERT_OVERLAP:enabled?'1':'0',[marker]:'1',MNB_EXPERT_FILE:profile,
+      MNB_EXPERT_TIMING:'1',MNB_EXPERT_PAIRS:'1'};
     const r=spawnSync(exe,[...args,'--dump',prefix],{cwd:dir,windowsHide:true,env,encoding:'utf8',maxBuffer:16*1024*1024});
     if(r.error) throw r.error;
     writeFileSync(join(dir,prefix+'.log'),r.stdout+'\n'+r.stderr,{flag:'wx'});

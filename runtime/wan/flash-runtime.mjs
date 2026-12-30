@@ -231,7 +231,7 @@ export async function openStage(bin,spec,session,d,move,signal,onExit) {
   const child=spawn(join(bin,nativeWorker()),args,{env,windowsHide:true,stdio:'pipe'});
   const read=reader(child.stdout,true);
   const opened=Promise.withResolvers();
-  const expert=expertConfirmation(env);
+  const expert=expertConfirmation(env,child.stdin);
   const exited=new Promise(resolve=>child.once('close',resolve));
   child.on('error',e=>{diag+=e.message;});
   child.stdin.on('error',()=>{});
@@ -239,7 +239,7 @@ export async function openStage(bin,spec,session,d,move,signal,onExit) {
   let diag='',memory;
   // Every session counts its frames from 1, but the native worker wants numbers that
   // rise as long as it runs. It resets its state at position 0, where each one starts.
-  let base=0,last=0,observe;
+  let base=0,last=0,observe,source;
   createInterface({input:child.stderr,crlfDelay:Infinity}).on('line',line=>{
     expert?.observe(line);
     const timed=/^MOENET_GPU_SEGMENT (\d+)( .*)$/.exec(line);
@@ -258,6 +258,7 @@ export async function openStage(bin,spec,session,d,move,signal,onExit) {
   });
   async function close(){
     if(onExit) child.off('exit',onExit);
+    expert?.finish();
     return closeSegment(child,exited,4000,Boolean(memory&&env.MNB_EXPERT_FILE));
   }
   // Kill only a child that is still starting. Once loaded it must finish
@@ -280,7 +281,12 @@ export async function openStage(bin,spec,session,d,move,signal,onExit) {
     throw Error('Flash startup failed on '+d.id+' '+e.message+' '+diag);
   }
   finally {signal?.removeEventListener('abort',cancel);}
-  return {id:d.id,pid:child.pid,memory,close,begin(report) {base=last;observe=report;},async forward(frame,{seq,rows}) {
+  return {id:d.id,pid:child.pid,memory,close,begin(report,profile) {
+    base=last;observe=report;source=profile;
+  },async forward(frame,{seq,rows}) {
+    // begin() can be called for load-only or while the links are still
+    // opening. Only a real first frame belongs to a started report.
+    if(seq===1) expert?.begin(source?.recorder,source?.index,source?.promptTokens);
     const input=Buffer.from(frame);
     last=base+seq;
     input.writeUInt32LE(last,4);
@@ -462,7 +468,8 @@ export const flashShort=(config,{coverage})=>config.coordinator&&config.fillCont
 
 // `observed` is the recorder of the session and the number of the site's first card.
 function observeStages(stages,observed) {
-  for(const [i,s] of stages.entries()) s.begin?.(observed&&(line=>observed.recorder.line(observed.first+i,line)));
+  for(const [i,s] of stages.entries()) s.begin?.(observed&&(line=>observed.recorder.line(observed.first+i,line)),
+    observed&&{recorder:observed.recorder,index:observed.first+i,promptTokens:observed.promptTokens});
 }
 
 // The stages of one session. They can outlive it: a frame that is still being computed
@@ -517,7 +524,7 @@ async function runSite(config,snapshot,options,{path,paths,preparePeers,qualific
   const {plan,session}=flashRoute(snapshot,options);
   const index=session.sites.findIndex(s=>s.id===config.site);
   if(index<0) throw Error('This site has no assigned Flash stages');
-  if(!loadOnly&&index===0) flashPrefix(config,session.context);
+  const promptTokens=!loadOnly&&index===0?flashPrefix(config,session.context):undefined;
   const local=plan.devices.filter(d=>d.site===config.site);
   hashThreads(config.hashThreads);
   if(path) {
@@ -545,7 +552,7 @@ async function runSite(config,snapshot,options,{path,paths,preparePeers,qualific
   checkLink();
   // Reuse only the already checked, loaded allocation. Its VRAM is no
   // longer free. Every changed binding or budget requires fresh admission.
-  const stages=resident?.loaded?.stages??[],broken=new AbortController(),observed=recorder&&{recorder,first:plan.devices.indexOf(local[0])};
+  const stages=resident?.loaded?.stages??[],broken=new AbortController(),observed=recorder&&{recorder,first:plan.devices.indexOf(local[0]),promptTokens};
   const reused=!!resident?.loaded;
   let {manifest,budgets,binding,workers,gpus,loadMs=[]}=resident?.loaded??{};
   let specs=[];

@@ -216,6 +216,43 @@ test('holdout comparison flags unobserved training IDs and validates extrema on 
   assert.throws(()=>inspectDemand(p,{holdout:test}));
 });
 
+test('counts-only estimates still match complete profiles, and incomplete records cannot drive splits',()=>{
+  const a=fixture(),b=fixture([[row(490)],[row(10)]]);
+  const reference=inspectDemand(a,{move:32,holdout:b});
+  for(const p of [a,b]){
+    Object.assign(p,{complete:true,droppedBatches:0});
+    delete p.coactivations;
+    delete p.blocks[0].routedMs;
+    delete p.batches[0].decodeMs;
+  }
+  const s=inspectDemand(a,{move:32,holdout:b});
+  assert.deepEqual([s.complete,s.droppedBatches,s.blocks[0].pairs],[true,0,null]);
+  assert.deepEqual(s.blocks[0].cuts,reference.blocks[0].cuts);
+  assert.match(renderDemand(s),/Same-row pairs unavailable/);
+  assert.throws(()=>inspectDemand({...a,complete:false}),/Incomplete profile/);
+  assert.throws(()=>inspectDemand(a,{holdout:{...b,droppedBatches:9}}),/Dropped batches 9/);
+});
+
+test('command guards incomplete and repeated runs without disclosing identity fields',t=>{
+  const cli=fileURLToPath(new URL('../tools/expert-inspect.mjs',import.meta.url));
+  const dir=mkdtempSync(join(tmpdir(),'moenet-independent-'));
+  t.after(()=>rmSync(dir,{force:true,recursive:true}));
+  const a=join(dir,'private-a.json'),b=join(dir,'private-b.json');
+  const meta={run:'d'.repeat(32),modelDigest:'a'.repeat(64),startedAt:1798666261774};
+  writeFileSync(a,JSON.stringify({...fixture(),...meta}));
+  for(const [edit,message] of [[{updatedAt:1798666263000},/different run/],
+    [{run:'b'.repeat(32),modelDigest:'e'.repeat(64)},/Different model digests/],
+    [{complete:false,droppedBatches:23},/Dropped batches 23/]]) {
+    writeFileSync(b,JSON.stringify({...fixture([[row(0)]]),...meta,...edit}));
+    const r=spawnSync(process.execPath,[cli,a,'--holdout',b,'--json'],{encoding:'utf8'});
+    assert.equal(r.status,1);
+    assert.equal(r.stdout,'');
+    assert.match(r.stderr,message);
+    assert.doesNotMatch(r.stderr,/private-[ab]|[abcd]{32}|e{64}|179866626/);
+    assert.ok(!r.stderr.includes(dir));
+  }
+});
+
 test('invalid counters and unsupported estimates fail instead of silently treating missing values as zeros',()=>{
   for(const edit of [b=>delete b.batchMinCounts,b=>b.batchPresence[400]++,b=>b.rowMaxCounts[0]++,
     b=>b.batchMinCounts.reverse(),b=>b.batchMaxCounts.fill(0)]){

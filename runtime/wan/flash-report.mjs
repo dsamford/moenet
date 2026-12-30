@@ -2,7 +2,7 @@
 // parts, their checks and the frames are Nano's. This is only the Flash session's
 // side of it: what to record, and how to exchange it after success or failure.
 import {performance} from 'node:perf_hooks';
-import {frames,maxEcho,measureLink,packPart,publicError,readBody,readReportHeader,reportFrame,reportRounds,round} from './run-report.mjs';
+import {askReport,frames,maxEcho,measureLink,packPart,publicError,readBody,readReportHeader,reportFrame,reportRounds,round} from './run-report.mjs';
 import {answerReport,ended,gatherReports,linkFields,reasonFor,reportMs,takePart} from './gpu-site.mjs';
 import {RunSampler,sampledCards,tcpCounters,tcpSince} from './run-sampler.mjs';
 import {farewell,isFarewell} from './flash-enrolled.mjs';
@@ -150,7 +150,7 @@ function collect(paths,recorder,cut,ms) {
     // A worker that failed has sent its part unasked.
     site:path.site,shared:path.shared,socket:path.socket,part:path.part,
     async collect() {
-      await send(path.socket,reportFrame(frames.ask,undefined,Number(cut)));
+      await send(path.socket,askReport(path.expertFrames&&!cut?recorder.part():null,path.expertFrames,cut));
       return takePart(readReportHeader(await path.control()),path.raw,path.site);
     }
   })),{cut,ms});
@@ -222,13 +222,14 @@ export async function answerFlash(path,recorder,finishEdges) {
   try {
     const raw=await limit(path.read(16,true),closingMs);
     if(!raw) throw Error('The connection ended before the report');
-    if(readReportHeader(raw).kind!==frames.ask) throw Error('Unexpected run report frame');
+    const {kind,finalPosition}=readReportHeader(raw);
+    if(kind!==frames.ask) throw Error('Unexpected run report frame');
     // The coordinator asks all sites concurrently after its last RTT sample.
     // Running peer probes earlier would count that wait as coordinator latency.
     await answerReport(recorder,path.socket,path.raw,0,async()=>{
       await finishEdges?.();
       await measured();
-    });
+    },finalPosition);
   } catch(error) {
     if(error.cut) await answerCut(path,recorder);
     else if(recorder.open) await conclude([path],recorder,error);
