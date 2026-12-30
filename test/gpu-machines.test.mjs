@@ -236,7 +236,10 @@ async function lab(t,{free={},fault={},server:serverOptions={},segments=false,pe
 
 test('three machines give the tokens and hashes of two, keep their weights loaded and all get the report',async t=>{
   let probes=0;
-  const l=await lab(t,{fault:{card:name=>{if(name==='one') probes++;}}}),ids=[];
+  // Pin both formats for bitwise comparisons. Under CPU load, separate
+  // loopback peers can fall on different sides of the WAN RTT threshold.
+  const exact={'wan-format':'float32','lan-format':'float32'};
+  const l=await lab(t,{server:{...exact,'internet-peer':host},fault:{card:name=>{if(name==='one') probes++;}}}),ids=[];
   for(const [name,devices] of [['one','Vulkan0,Vulkan1'],['two','Vulkan0'],['three','Vulkan0']]) {
     ids.push(await l.enroll(name,devices));
     await files(l.place(name),all);
@@ -252,6 +255,7 @@ test('three machines give the tokens and hashes of two, keep their weights loade
   for(const id of machines) await l.until(id,'resident');
   const first=await l.result(1);
   assert.equal(first.returnMode,'head');
+  assert.deepEqual(first.linkFormats,['float32','float32']);
   assert.equal(sum(l.server.status().chain.layerCounts),28);
   assert.deepEqual(l.server.status().chain.layerCounts,layerCounts);
   // The same weights serve the next request. A code or other machines are refused.
@@ -294,6 +298,7 @@ test('three machines give the tokens and hashes of two, keep their weights loade
   await l.run(3,{id:ids[0],returnMode:'head'});
   await l.until(ids[0],'resident');
   const two=await l.result(3);
+  assert.equal(two.linkFormat,'float32');
   assert.deepEqual([two.tokens,two.logitHashes,two.prefixes],[first.tokens,first.logitHashes,first.prefixes]);
   await control(l.state,{command:'release',id:ids[0]});
   await limit(again,15000);
@@ -506,7 +511,8 @@ test('two machines behind one address connect without a named address',async t=>
 
 test('introduced neighbours exchange data directly, with the tokens of the relay, and forget each other afterwards',async t=>{
   const port=await freePort(),on={'peer-links':true};
-  const l=await peerLab(t,[on,{...on,'peer-address':host+':'+port,'peer-listen':host+':'+port}]);
+  const l=await peerLab(t,[on,{...on,'peer-address':host+':'+port,'peer-listen':host+':'+port}],
+    {...on,'wan-format':'float32','lan-format':'float32'});
   assert.ok(l.logs.some(x=>x.startsWith('two: ')&&x.includes('and this one: '+host+':'+port)));
   assert.ok(l.logs.some(x=>x.startsWith('one: ')&&x.endsWith('will learn the public address of this machine')));
   const text=await l.run(1,{with:l.ids});
