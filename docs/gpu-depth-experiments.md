@@ -34,6 +34,16 @@ Normally the coordinator drafts, sends one batch and waits. Over the internet th
 
 Each reply confirms the guesses of its own batch and the first guess of the next one. At the first wrong guess the target's token is used, every later batch is thrown away and a new chain starts. No token is emitted before the target has confirmed it. The workers still compute the thrown-away batches: a cancel message would travel behind them in the same connection. Sending ahead therefore costs extra upload and GPU work, and helps only where the round trip is long compared with the computation. Compare it with `fixed-3` and `adaptive` on your own route.
 
+Measured in a lab on two R9700s, with the coordinator on the first one and a simulated round trip of 42 ms at 265 Mbit/s. Greedy chat answers of up to 300 tokens, in tokens per second:
+
+| Workers | Prompts | `fixed-3` | `adaptive` | `ahead-1-2` | `ahead-1-4` | `ahead-3-3` |
+|---|---:|---:|---:|---:|---:|---:|
+| HIP | 7 | 29.9 | 25.9 | **31.8** | 29.4 | 29.6 |
+| Vulkan | 2 | 24.3 | | **27.7** | | 24.5 |
+| HIP, no added delay | 2 | **72.5** | | 47.3 | | |
+
+Against `fixed-3` with HIP workers, `ahead-1-2` gained 6% overall and between -1% and +14% per prompt. It gained most where few guesses are right, and it computed 3.6 rows per token instead of 1.6. **Without a long round trip it is much slower.** The box was busy with other work, and no Windows coordinator or real internet route has been measured.
+
 Which rows share a batch depends only on the pattern and the tokens, never on timing, so repeats of a request give the same bits. Another pattern or policy groups the rows differently. On a GPU that can change the last bits of a logit, exactly as another draft length does.
 
 HIP, CUDA and SYCL workers already keep a rollback window that spans batches and need no extra memory. A Vulkan worker, and the coordinator's own first blocks, keep the recurrent state of three earlier batches. The plan counts this memory.
