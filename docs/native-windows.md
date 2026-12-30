@@ -133,6 +133,20 @@ Sources, read on 2026-12-29: NVIDIA's CUDA Installation Guide for Microsoft Wind
 same guide for 13.0 and 13.1 (no Visual Studio 2026), and CUDA release notes (driver 580 for 13.x); Microsoft Learn on `/fp`, `powershell.exe -File`, the MSVC command line and `TdrDelay`;
 the vswhere wiki; `nvcc --help` of 13.2.
 
+## Windows worker validation
+
+The updated worker integration passed all four self-tests again on the RTX 5090 using `--threads 4`.
+The Windows package preview verified its 91 payload files, and the Vulkan and CUDA inventories agreed
+on the card's PCI address. The default selection stayed on Vulkan. Explicit native selection opened
+CUDA `matrix` for int8 and `fp4` for NVFP4.
+
+An offline check then loaded blocks 3 and 4 from the hash-verified public MXFP4 `segment-0.gguf` through
+the JavaScript launcher. Each path ran 34 frames with synthetic residuals in a 4,096-position window.
+After a 16-row prefix, the test kept a prefix of an eight-row verification batch, replaced the last
+one through seven rows and compared the next four rows with a clean run. Reset, replay and continuation
+were byte-identical within each path. The two input formats produced different residuals from one another.
+This exercise covered the worker boundary. It did not test text generation or a WAN session.
+
 ## After the self-test: a moenet session
 
 Continue only after a passing self-test. Native-enabled packages include all four files. The existing alpha.11 package
