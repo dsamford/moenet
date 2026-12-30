@@ -176,7 +176,20 @@ export async function startGpuListener(manifest,site,dir,open=launch,channel) {
   async function session() {
     // The read under way, so that a failing site can stay in step with the
     // stream while it hands over its part of the report.
-    let reading;
+    let reading,tcpBefore;
+    // Linux ss counts packets sent by the worker (site 1). Take a new
+    // baseline at position zero, after warm-up and between resident requests.
+    // Older coordinators may omit the report exchange between two requests.
+    async function tcpBoundary(restart=false) {
+      const now=restart||tcpBefore?await (channel.tcpCounters??tcpCounters)(socket):null;
+      const tcp=tcpSince(now,tcpBefore);
+      if(tcp) recorder.link(1,0,{tcp});
+      tcpBefore=restart?now:null;
+      if(restart) {
+        await recorder.restart();
+        recorder.links.delete('1>0');
+      }
+    }
     try {
       socket=channel?.socket??await listener.accept();
       const stream=channel?.read??reader(socket,true);
@@ -212,7 +225,10 @@ export async function startGpuListener(manifest,site,dir,open=launch,channel) {
         if(!raw) {
           await next(Promise.all(pending));
           // An older coordinator says nothing at the end of a request.
-          if(recorder?.open) await recorder.conclude(shared?'failed':'ended',{error:shared?Error('The connection ended before the report'):undefined});
+          if(recorder?.open) {
+            await tcpBoundary();
+            await recorder.conclude(shared?'failed':'ended',{error:shared?Error('The connection ended before the report'):undefined});
+          }
           return;
         }
         if(shared&&isReportFrame(raw)) {
@@ -224,6 +240,7 @@ export async function startGpuListener(manifest,site,dir,open=launch,channel) {
           else {
             if(kind!==frames.ask||seq===reported) throw Error('Unexpected run report frame');
             reported=seq;
+            await tcpBoundary();
             await flow.guard(answerReport(recorder,socket,read));
           }
           continue;
@@ -233,7 +250,10 @@ export async function startGpuListener(manifest,site,dir,open=launch,channel) {
             throw Error('Unexpected GPU rebalance marker');
           await next(Promise.all(pending));
           pending.length=0;
-          if(recorder?.open) await recorder.conclude('ended');
+          if(recorder?.open) {
+            await tcpBoundary();
+            await recorder.conclude('ended');
+          }
           checked=seq;
           reload=await decide(channel,timeout);
           if(reload) return {reload:true};
@@ -241,7 +261,7 @@ export async function startGpuListener(manifest,site,dir,open=launch,channel) {
         }
         const info=inspect(raw,++seq,owners[1]);
         if(checked&&seq===checked+1&&info.position!==0) throw Error('GPU request must restart at zero');
-        if(recorder&&info.position===0) await recorder.restart();
+        if(recorder&&info.position===0) await tcpBoundary(true);
         const frame=Buffer.concat([raw,await next(read(info.upBytes-16))]);
         const traced=detailed||recorder;
         const number=seq,arrived=traced?performance.now():0;
@@ -265,6 +285,7 @@ export async function startGpuListener(manifest,site,dir,open=launch,channel) {
       }
     } catch(error) {
       if(recorder?.open) {
+        await tcpBoundary();
         const part=await recorder.conclude(stopped?'stopped':'failed',{error});
         // Best effort, briefly. The run has already failed on this site.
         if(shared&&reading) await limit(offerReport(recorder,part,socket,reading,channel.read),5000).catch(()=>{});
@@ -395,7 +416,9 @@ export async function connectGpuSite(manifest,site,dir,open=launch,channel,depth
   const {endpoint,owners}=site;
   const timeout=endpoint.timeoutMs;
   const hello=gpuHello(manifest,owners);
-  let socket,read,ledger,peerPart,halted=false,tcpBefore,active=0,seq=0,checking=false,reload=false;
+  let socket,read,ledger,peerPart,halted=false,active=0,seq=0,checking=false,reload=false;
+  let tcpBefore;
+  const sampleTcp=()=> (channel?.tcpCounters??tcpCounters)(socket);
   const flow=lanes();
   async function close() {
     flow.fail(Error('GPU site connection closed'));
@@ -444,6 +467,9 @@ export async function connectGpuSite(manifest,site,dir,open=launch,channel,depth
     if(timed) computed.then(()=>{dispatched=performance.now();},()=>{});
     const sent=uplink(async()=>{
       const request=await computed;
+      // On a Linux coordinator the baseline runs alongside the first local
+      // block. Never let its first network write race that snapshot.
+      if(tcpBefore&&info.position===0) await tcpBefore;
       request.writeUInt32LE(owners[1].blocks[0],8);
       await send(socket,request);
       if(timed) flushed=performance.now();
@@ -493,13 +519,13 @@ export async function connectGpuSite(manifest,site,dir,open=launch,channel,depth
     return readReportHeader(await limit(read(16),reportMs));
   }
   async function linkTimes(when,counts) {
-    if(when==='start') tcpBefore=await tcpCounters(socket);
     const {rttMs,...rest}=await measureLink(async(up,down)=>{
       const {kind,length}=await ask(frames.ping,Buffer.alloc(up),down);
       if(kind!==frames.pong||length!==down) throw Error('Wrong run report answer');
       await limit(readBody(read,length),reportMs);
     },counts);
-    recorder.link(0,1,{...(when==='start'?rest:{tcp:tcpSince(await tcpCounters(socket),tcpBefore)}),rttMs:{[when]:rttMs}});
+    const tcp=when==='end'&&tcpBefore?tcpSince(await sampleTcp(),await tcpBefore):null;
+    recorder.link(0,1,{...(when==='start'?rest:{tcp}),rttMs:{[when]:rttMs}});
   }
   return {
     // Frames already sent still finish. No new one is accepted.
@@ -549,6 +575,8 @@ export async function connectGpuSite(manifest,site,dir,open=launch,channel,depth
       if(timing) console.error('MOENET_GPU_TIMING_ID',session);
       ledger=record(owners,profile);
       recorder?.begin();
+      tcpBefore=shared&&(process.platform==='linux'||channel?.tcpCounters)?sampleTcp():null;
+      if(shared) recorder.link(0,1,{tcp:null,rttMs:{end:null}});
       return ledger;
     },
     async compute(frame) {

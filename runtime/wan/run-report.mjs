@@ -4,10 +4,14 @@
 // is untrusted data. Only the fields below survive, each with a type and limit.
 import {gunzipSync,gzipSync} from 'node:zlib';
 import {limit,send} from './peer.mjs';
+import {maxContext} from './network.mjs';
+import {maxGpuDraft} from './context.mjs';
 
 export const partKind='moenet-run-part-v1',reportKind='moenet-run-report-v1';
 export const maxSites=16,maxBatches=12288,maxRounds=8192;
 const maxPart=4*2**20,maxAll=16*2**20;
+// Allow room for derived summaries in saved, uncompressed reports.
+export const maxReportBytes=maxAll*4+8*2**20;
 const maxEcho=16+16*36864;
 
 const fail=what=>{throw Error('Invalid run report '+what);};
@@ -27,30 +31,55 @@ const list=(item,max)=>(v,at)=>v===null||v===undefined?[]:
 const object=fields=>(v,at)=>v===null||v===undefined?null:
   typeof v==='object'&&!Array.isArray(v)?Object.fromEntries(Object.entries(fields).map(([key,check])=>
     [key,check(Object.hasOwn(v,key)?v[key]:undefined,at+'.'+key)])):fail(at);
-// Equal-length arrays of numbers. Unknown columns of a newer site are dropped.
+// Equal-length arrays of numbers. Timings may be absent or signed. Counts
+// are bounded integers even when a future peer adds more columns.
+const positive=max=>(v,at)=>Number.isSafeInteger(v)&&v>=1&&v<=max?v:fail(at);
+const count={
+  seq:positive(0xffffffff),pos:need(int(maxContext-1)),rows:positive(64),inFlight:positive(64),
+  batch:positive(0xffffffff),draft:need(int(maxGpuDraft)),accepted:need(int(maxGpuDraft)),
+  committed:positive(maxGpuDraft+1),trimmed:need(int(maxGpuDraft)),ahead:need(int(2)),discarded:need(int(maxBatches))
+};
+const timing=num();
 const table=(names,max)=>(v,at)=>{
   if(v===null||v===undefined) return null;
-  if(typeof v!=='object'||Array.isArray(v)||!v.columns||typeof v.columns!=='object') fail(at);
+  if(typeof v!=='object'||Array.isArray(v)||!v.columns||typeof v.columns!=='object'||Array.isArray(v.columns)) fail(at);
   const columns={};
   let length;
   for(const name of names) {
     const column=Object.hasOwn(v.columns,name)?v.columns[name]:undefined;
     if(column===undefined) continue;
     if(!Array.isArray(column)||column.length>max||(length??=column.length)!==column.length) fail(at+'.'+name);
-    for(const x of column) if(x!==null&&!(typeof x==='number'&&Number.isFinite(x)&&Math.abs(x)<=1e15)) fail(at+'.'+name);
-    columns[name]=[...column];
+    const check=count[name]??timing,field=at+'.'+name;
+    columns[name]=column.map(x=>check(x,field));
   }
-  return {omitted:int()(v.omitted,at+'.omitted')??0,columns};
+  return {omitted:int(0xffffffff)(v.omitted,at+'.omitted')??0,columns};
 };
 
 const word=match(/^[A-Za-z0-9][A-Za-z0-9 ()+.,_-]{0,63}$/);
 const hash=match(/^[a-f0-9]{64}$/),time=match(/^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\.\d{3}Z$/);
-const sentence=match(/^[\x20-\x7e]{1,240}$/);
 const span=object({n:int(),min:num(),p50:num(),p95:num(),max:num()});
 const statuses=['ok','failed','stopped','ended'];
 // Why a site's part is missing.
 export const reasons=['pending','not-offered','connection-lost','timeout','invalid'];
 const absence=object({site:need(int(maxSites-1)),reason:need(oneOf(...reasons))});
+
+// The same allowlist applies to local exceptions, older peers and disk.
+// Exception text and arbitrary "codes" can include prompt data or hostnames.
+const phases=new Set(['setup','load','warm-up','prompt','output','request']);
+const codes=new Set(['EACCES','EADDRINUSE','ECONNREFUSED','ECONNRESET','EHOSTUNREACH','EIO','ENETUNREACH',
+  'ENOENT','ENOMEM','ENOSPC','ENOTFOUND','EPIPE','ETIMEDOUT','ERR_ASSERTION','ERR_STREAM_DESTROYED',
+  'ERR_STREAM_PREMATURE_CLOSE','ERR_TLS_CERT_ALTNAME_INVALID','ERR_TLS_HANDSHAKE_TIMEOUT','ABORT_ERR']);
+export function publicError(e,phase) {
+  let code;
+  try {code=e?.code;} catch { /* A foreign exception can even have a throwing getter. */ }
+  const safe=phases.has(phase)?phase:'request';
+  return {phase:safe,code:codes.has(code)?code:null,message:'Failed during '+safe};
+}
+function failure(v,at) {
+  if(v===undefined||v===null) return null;
+  if(typeof v!=='object'||Array.isArray(v)) fail(at);
+  return publicError(v,v.phase);
+}
 
 export const batchColumns=['seq','pos','rows','startMs',
   // Coordinator: time since the last batch, the way out and back, and the pipeline.
@@ -79,13 +108,13 @@ const gpu=object({index:need(int(64)),device:match(/^(Vulkan\d{1,3}|CPU)$/),name
 const partFields=object({
   kind:need(oneOf(partKind)),id:match(/^[a-f0-9]{16}$/),site:need(int(maxSites-1)),role:need(oneOf('coordinator','worker')),
   platform:oneOf('win32','linux','other'),status:need(oneOf(...statuses)),
-  error:object({phase:oneOf('setup','load','warm-up','prompt','output','request'),code:match(/^[A-Z][A-Z0-9_]{0,39}$/),message:sentence}),
+  error:failure,
   started:time,ended:time,
   software:object({version:word,node:word,modelSha256:hash,headSha256:hash,decoderSha256:hash}),
-  options:object({profile:word,context:int(),promptTokens:int(),outputCap:int(),capacity:int(),rows:int(64),pipeline:int(64),
-    draftMode:word,policy:word,maxDraft:int(64),returnMode:oneOf('full','head'),warmup:flag,warmPrefix:int(),resident:flag,
+  options:object({profile:word,context:int(maxContext),promptTokens:int(maxContext),outputCap:int(maxContext),capacity:int(maxContext),rows:int(64),pipeline:int(64),
+    draftMode:word,policy:word,maxDraft:int(maxGpuDraft),returnMode:oneOf('full','head'),warmup:flag,warmPrefix:int(),resident:flag,
     request:int(),reused:flag,layerCounts:list(int(64),64)}),
-  result:object({promptTokens:int(),outputTokens:int(),stop:word,firstTokenMs:num(0),wallMs:num(0),hashMs:num(0),requestMs:num(0),
+  result:object({promptTokens:int(),outputTokens:int(),stop:oneOf('cap','eog'),firstTokenMs:num(0),wallMs:num(0),hashMs:num(0),requestMs:num(0),
     preflightMs:num(0),routeStartupMs:num(0),decoderReadyMs:num(0),warmupMs:num(0),
     checkpoints:int(),localParity:flag,tokensMatch:flag,
     // The first tokens compared with a reference stay on this site's own report.
@@ -100,25 +129,21 @@ const partFields=object({
 
 export function checkPart(value) {
   const part=partFields(value,'part')??fail('part');
-  if(part.batches&&!['seq','pos','rows'].every(k=>part.batches.columns[k])) fail('batches');
+  if((part.site===0)!==(part.role==='coordinator')) fail('site role');
+  if(part.options?.rows===0||part.options?.pipeline===0) fail('options');
+  if(part.links.some(l=>l.from!==part.site||l.to===part.site)||new Set(part.links.map(l=>l.to)).size!==part.links.length) fail('links');
+  const b=part.batches?.columns,r=part.rounds?.columns;
+  if(b&&(!b.seq||!b.pos||!b.rows||b.seq.some((seq,i)=>(i&&seq<=b.seq[i-1])||b.pos[i]+b.rows[i]>maxContext))) fail('batches');
+  if(r&&Object.keys(r).length) {
+    if(!r.draft||!r.accepted||!r.committed) fail('rounds');
+    for(let i=0;i<r.draft.length;i++) {
+      const d=r.draft[i],a=r.accepted[i],c=r.committed[i];
+      // A forced replay may commit multiple rows without accepting a draft.
+      if(d>(part.options?.maxDraft??maxGpuDraft)||a>d||a>c||c>d+1||(r.trimmed?.[i]??0)>d+1-c) fail('rounds');
+    }
+  }
   if(new Set(part.gpus.map(g=>g.index)).size!==part.gpus.length) fail('gpus');
   return part;
-}
-
-// Free text from an exception can name a file, host or user. Keep the words up
-// to the first one that could, and nothing from the operating system but its code.
-export function publicError(e,phase) {
-  const code=typeof e?.code==='string'&&/^[A-Z][A-Z0-9_]{0,39}$/.test(e.code)?e.code:null;
-  let message=null;
-  if(!e?.syscall&&!e?.generatedMessage&&!(code&&/^(E[A-Z]+|CERT|ERR_(TLS|SSL|DNS))/.test(code))) {
-    const words=[];
-    for(const w of String(e?.message??e).split(/\s+/)) {
-      if(/[\\/@~$%<>"`{}]|\w[.:]\w|[^\x21-\x7e]|::|[0-9a-f]{12}/i.test(w)) {words.push('...');break;}
-      words.push(w);
-    }
-    message=words.join(' ').slice(0,240).trim()||null;
-  }
-  return {phase,code,message};
 }
 
 // Frames of the report exchange. Each has the size of a native header, so both
@@ -143,18 +168,30 @@ export function readReportHeader(raw) {
 }
 
 // The summary always fits. Give up the per-batch data before the report.
-const zip=value=>gzipSync(JSON.stringify(value));
+function pack(value,shorter,most) {
+  const encode=v=>{
+    const text=JSON.stringify(v);
+    if(Buffer.byteLength(text)>most*4) return null;
+    const body=gzipSync(text);
+    return body.length<=most?body:null;
+  };
+  return encode(value)??encode(shorter())??fail('size');
+}
 const short=part=>({...part,batches:null,rounds:null});
 export function packPart(part) {
-  const body=zip(part);
-  return body.length>maxPart?zip(short(part)):body;
+  const clean=checkPart(part);
+  return pack(clean,()=>short(clean),maxPart);
 }
 export function packParts(parts,missing=[]) {
-  const body=zip({parts,missing});
-  return body.length>maxAll?zip({parts:parts.map(short),missing}):body;
+  const clean=checkParts(parts,missing);
+  return pack(clean,()=>({...clean,parts:clean.parts.map(short)}),maxAll);
 }
-const unpack=(body,most)=>JSON.parse(gunzipSync(body,{maxOutputLength:most*4}).toString('utf8'));
+const unpack=(body,most)=>{
+  if(!(body instanceof Uint8Array)||!body.length||body.length>most) fail('size');
+  return JSON.parse(gunzipSync(body,{maxOutputLength:most*4}).toString('utf8'));
+};
 export async function readBody(read,length) {
+  if(!Number.isSafeInteger(length)||length<0||length>maxAll) fail('size');
   const pieces=[];
   for(let left=length;left>0;left-=2**20) pieces.push(await read(Math.min(left,2**20)));
   return Buffer.concat(pieces);
@@ -166,12 +203,16 @@ export function readPart(body,site) {
   if(part.site!==site||part.role!=='worker') throw Error('Unexpected run report part');
   return part;
 }
+export function checkParts(parts,missing,{local=false}={}) {
+  if(!Array.isArray(parts)||!parts.length||parts.length>maxSites) fail('list');
+  const clean=parts.map(checkPart),absent=list(need(absence),maxSites)(missing,'missing');
+  const sites=[...clean,...absent].map(p=>p.site);
+  if((!local&&clean[0].role!=='coordinator')||new Set(sites).size!==sites.length||sites.some(s=>s>=sites.length)) fail('order');
+  return {parts:clean,missing:absent};
+}
 export function readParts(body) {
   const {parts,missing}=unpack(body,maxAll);
-  if(!Array.isArray(parts)||!parts.length||parts.length>maxSites) throw Error('Invalid run report list');
-  const clean=parts.map(checkPart);
-  if(clean[0].role!=='coordinator'||new Set(clean.map(p=>p.site)).size!==clean.length) throw Error('Invalid run report order');
-  return {parts:clean,missing:list(need(absence),maxSites)(missing,'missing')};
+  return checkParts(parts,missing);
 }
 
 const quantile=(sorted,q)=>sorted[Math.max(0,Math.ceil(q*sorted.length)-1)];
@@ -183,8 +224,8 @@ export function spread(values) {
 
 // Measure one connection before the first request and briefly after the last
 // reply. `ask(bytes,back)` sends that many bytes and waits for `back` bytes.
-export async function measureLink(ask,{small=10,large=3,bytes=0}={}) {
-  const timed=async(up,down)=>{const t=performance.now();await ask(up,down);return performance.now()-t;};
+export async function measureLink(ask,{small=10,large=3,bytes=0,now=()=>performance.now()}={}) {
+  const timed=async(up,down)=>{const t=now();await ask(up,down);return now()-t;};
   const times=[],up=[],down=[];
   for(let i=0;i<small;i++) times.push(await timed(0,0));
   const base=Math.min(...times);

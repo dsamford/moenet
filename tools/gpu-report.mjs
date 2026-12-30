@@ -1,12 +1,13 @@
 // One report per request, the same on every site. Combine the parts, print a
 // report and compare two. The parts come from runtime/wan/run-report.mjs.
 import {randomBytes} from 'node:crypto';
-import {readFile,readdir,rename,unlink,writeFile,mkdir} from 'node:fs/promises';
+import {link,open,readdir,rename,unlink,writeFile,mkdir} from 'node:fs/promises';
 import {join} from 'node:path';
 import {pathToFileURL} from 'node:url';
 import {parseArgs} from 'node:util';
 import {replySize,segmentRowBytes} from '../runtime/wan/network.mjs';
-import {RunRecorder,aheadStates,checkPart,maxSites,readParts,reasons,reportKind,round,spread} from '../runtime/wan/run-report.mjs';
+import {maxGpuDraft} from '../runtime/wan/context.mjs';
+import {RunRecorder,aheadStates,checkParts,checkPart,maxReportBytes,maxSites,readParts,reportKind,round,spread} from '../runtime/wan/run-report.mjs';
 
 const sum=values=>values.reduce((s,x)=>s+x,0);
 const mean=values=>values.length?round(sum(values)/values.length):null;
@@ -128,6 +129,8 @@ export function summarize(parts) {
     const split=joined.filter(s=>!s.overlap).map(s=>({s,parts:roundParts(s,s.at,s.at?heldFor(s.at.seq):[])})).filter(x=>x.parts);
     const describe=list=>({rounds:list.length,ms:spread(list.map(s=>s.ms)),meanMs:mean(list.map(s=>s.ms)),
       tokensPerRound:mean(list.map(s=>s.committed)),tokensPerSecond:rate(sum(list.map(s=>s.committed)),sum(list.map(s=>s.ms)))});
+    // Keep the allocation bounded even for callers that bypass checkPart.
+    if(steps.some(s=>!Number.isInteger(s.draft)||s.draft<0||s.draft>maxGpuDraft)) throw Error('Invalid run report draft');
     const deepest=Math.max(...steps.map(s=>s.draft));
     rounds={...describe(joined),
       acceptance:Array.from({length:deepest},(_,p)=>{
@@ -161,12 +164,13 @@ export function combineParts(parts,missing=[]) {
 
 // Validate a saved report by its parts and derive everything else again.
 export function readReport(text) {
+  if(typeof text!=='string'||Buffer.byteLength(text)>maxReportBytes) throw Error('Invalid run report size');
   const saved=JSON.parse(text);
-  if(saved?.kind!==reportKind||!Array.isArray(saved.sites)||!saved.sites.length||saved.sites.length>maxSites||!Array.isArray(saved.links))
-    throw Error('Expected a moenet run report');
-  const parts=saved.sites.map(p=>checkPart({...p,links:saved.links.filter(l=>l?.from===p?.site)}));
-  const missing=(Array.isArray(saved.missing)?saved.missing:[]).slice(0,maxSites)
-    .map(m=>({site:Number(m?.site),reason:reasons.includes(m?.reason)?m.reason:'invalid'}));
+  if(saved?.kind!==reportKind||!Array.isArray(saved.sites)||!saved.sites.length||saved.sites.length>maxSites||
+    !Array.isArray(saved.links)||saved.links.length>maxSites*maxSites) throw Error('Expected a moenet run report');
+  const sites=saved.sites.map(p=>({...p,links:saved.links.filter(l=>l?.from===p?.site)}));
+  const {parts,missing}=checkParts(sites,saved.missing,{local:true});
+  if(parts.reduce((n,p)=>n+p.links.length,0)!==saved.links.length) throw Error('Invalid run report links');
   return combineParts(parts,missing);
 }
 
@@ -224,25 +228,43 @@ export class RunReporter extends RunRecorder {
   async combine(body) {
     // Contents only: the frame itself was complete.
     let read;
-    try {read=readParts(body);}
-    catch {return this.lacking('invalid');}
+    try {
+      read=readParts(body);
+      const {parts,missing}=read,own=parts.find(p=>p.site===this.site);
+      if(!parts[0].id||!parts[0].started||!own||parts.length+missing.length!==this.sites||
+        [...parts,...missing].some(p=>p.site>=this.sites)) return this.lacking('invalid');
+      // A report returned by the coordinator may omit the tables for size.
+      // It must still describe this request and preserve our measurements.
+      const local=this.part();
+      if(!own.batches&&!own.rounds) local.batches=local.rounds=null;
+      if(JSON.stringify(own)!==JSON.stringify(local)) return this.lacking('invalid');
+    } catch {return this.lacking('invalid');}
     this.waiting=false;
     await this.#write(combineParts(read.parts,read.missing));
   }
   // A full disk or a removed folder must not end a run.
   async #write(report) {
     try {
-      const stamp=report.started.replace(/[-:]/g,'').replace(/\.\d+/,'');
-      const path=join(this.dir,'run-'+stamp+(report.id?'-'+report.id:'-site'+this.site)+'.json');
+      const stamp=report.started.replace(/[-:.]/g,'');
+      const path=report.id?join(this.dir,'run-'+stamp+'-'+report.id+'.json'):
+        this.#file??join(this.dir,'run-'+stamp+'-site'+this.site+randomBytes(8).toString('hex')+'.json');
       await mkdir(this.dir,{recursive:true,mode:0o700});
       const temp=path+'.'+randomBytes(4).toString('hex')+'.tmp';
       await writeFile(temp,JSON.stringify(report)+'\n',{mode:0o600,flag:'wx'});
-      await rename(temp,path);
+      try {
+        // Only replace a file we created for this request. A replayed id
+        // and timestamp must never overwrite an earlier report.
+        if(path===this.#file) await rename(temp,path);
+        else await link(temp,path);
+      } finally {await unlink(temp).catch(()=>{});}
       if(this.#file&&this.#file!==path) await unlink(this.#file).catch(()=>{});
       this.#file=path;
       if(!report.missing.some(m=>m.reason==='pending'))
         this.log('Run report '+(report.complete?'complete':'without '+report.missing.map(m=>'site '+m.site+' ('+m.reason+')').join(', '))+'. '+path);
-    } catch(e) {this.log('Run report not written. '+(e.code??e.message));}
+    } catch(e) {
+      if(e.code==='EEXIST'&&this.#file&&this.role==='worker'&&report.id) return this.lacking('invalid');
+      this.log('Run report not written. '+(e.code??e.message));
+    }
   }
   async close() {
     this.sampler?.close();
@@ -297,8 +319,9 @@ export function render(report) {
     ...cards.map(({p,g})=>['W'+g.index+' '+(g.name??g.device),p.site,g.backend?g.backend+(g.path?' '+g.path:''):'-',g.layers??'-',
       [g.usedBytes?.start,g.usedBytes?.peak,g.usedBytes?.end].map(gib).join(' / '),f(g.coreMHz?.p50,0),f(g.celsius?.p50,0),f(g.watts?.p50,0),
       g.busyPercent?f(g.busyPercent.p50,0)+'%':'-',g.lateShaders??'-'])]));
-  if(links.length) out.push('Links',...columns([['','round trip start','end','up Mb/s','down Mb/s','retransmits'],
-    ...links.map(l=>[l.from+' to '+l.to,pair(l.rttMs?.start),pair(l.rttMs?.end),f(l.upMbps,0),f(l.downMbps,0),l.tcp?.retransmits??'-'])]));
+  if(links.length) out.push('Links',...columns([['','round trip start','end','up Mb/s','down Mb/s','TCP RTT ms','TCP min ms','retransmits','data segments','out of order'],
+    ...links.map(l=>[l.from+' to '+l.to,pair(l.rttMs?.start),pair(l.rttMs?.end),f(l.upMbps,0),f(l.downMbps,0),
+      f(l.tcp?.rttMs),f(l.tcp?.minRttMs),l.tcp?.retransmits??'-',l.tcp?.segments??'-',l.tcp?.outOfOrder??'-'])]));
   if(s.transitMs?.output||s.transitMs?.prompt) out.push('  Both ways together with a batch: prompt '+pair(s.transitMs.prompt)+' ms, output '+pair(s.transitMs.output)+' ms');
   out.push('Machines',...columns([['','version','processor busy','moenet part','memory free GiB'],
     ...sites.map(p=>[siteName(p),p.software?.version??'-',pair(p.machine?.cpuPercent,0)+'%',p.machine?.ownCpuPercent?pair(p.machine.ownCpuPercent,0)+'%':'-',gib(p.machine?.freeMemoryBytes?.low)])]));
@@ -389,13 +412,30 @@ export function timingLines(report) {
 
 export async function reportFiles(dir) {
   const names=await readdir(dir).catch(()=>[]);
-  return names.filter(n=>/^run-\d{8}T\d{6}Z-[a-z0-9]+\.json$/.test(n)).sort().map(n=>join(dir,n));
+  return names.filter(n=>/^run-\d{8}T\d{6}(?:\d{3})?Z-[a-z0-9]+\.json$/.test(n)).sort().map(n=>join(dir,n));
+}
+
+export async function loadReport(path) {
+  const file=await open(path,'r');
+  try {
+    const stat=await file.stat();
+    if(!stat.isFile()||stat.size>maxReportBytes) throw Error('Invalid run report size');
+    // A concurrent append cannot grow the allocation after the size check.
+    const bytes=Buffer.allocUnsafe(stat.size);
+    let offset=0;
+    while(offset<bytes.length) {
+      const {bytesRead}=await file.read(bytes,offset,bytes.length-offset,offset);
+      if(!bytesRead) throw Error('Incomplete run report');
+      offset+=bytesRead;
+    }
+    return readReport(bytes.toString('utf8'));
+  } finally {await file.close();}
 }
 export async function reportMain({files=[],dir,json=false,compare:both=false}) {
   const wanted=both?2:1;
   const chosen=files.length?files:(await reportFiles(dir)).slice(-wanted);
   if(chosen.length!==wanted) throw Error(both?'Expected two run reports to compare':'Expected one run report');
-  const reports=await Promise.all(chosen.map(async f=>readReport(await readFile(f,'utf8'))));
+  const reports=await Promise.all(chosen.map(loadReport));
   return json?JSON.stringify(both?reports.map(r=>r.summary):reports[0].summary,null,2):both?compare(...reports):render(reports[0]);
 }
 

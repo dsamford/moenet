@@ -21,6 +21,7 @@ test('output rows hashed on the side thread keep their order and their digests',
 #include <windows.h>
 #include <bcrypt.h>
 #pragma comment(lib, "bcrypt.lib")
+#include <atomic>
 #include <chrono>
 #include <condition_variable>
 #include <cstdio>
@@ -28,21 +29,38 @@ test('output rows hashed on the side thread keep their order and their digests',
 #include <deque>
 #include <iomanip>
 #include <mutex>
+#include <new>
 #include <sstream>
 #include <stdexcept>
 #include <thread>
+#include <utility>
 #include <vector>
 using Clock=std::chrono::steady_clock;
 double ms(Clock::time_point t) {return std::chrono::duration<double,std::milli>(Clock::now()-t).count();}
 void require(bool ok,const char *msg) {if(!ok) throw std::runtime_error(msg);}
-// A row that starts with -1 cannot be hashed.
+// Arm only the consumer's push_back calls. The producer's queue must still
+// work while the consumer is stopped, including when the queue fills up.
+thread_local int failPush=0;
+std::atomic<bool> blocked=false,releaseHash=false;
+template<class T> T &&checked_push(T &&value) {
+    if(failPush && !--failPush) throw std::bad_alloc();
+    return std::forward<T>(value);
+}
 template<class... Rest> long hash_or_fail(void *a,PUCHAR b,int c,PUCHAR data,Rest... rest) {
     float first;
     std::memcpy(&first,data,sizeof(first));
+    if(first==-2 || first==-3) failPush=first==-2?1:2;
+    if(first==-4) {
+        blocked=true;
+        while(!releaseHash) std::this_thread::yield();
+        failPush=1;
+    }
     return first==-1?-1:BCryptHash(a,b,c,data,rest...);
 }
 #define BCryptHash hash_or_fail
+#define push_back(value) push_back(checked_push(value))
 #include "digest.hpp"
+#undef push_back
 int main() {
     Digests digests;
     double total=-1;
@@ -70,14 +88,36 @@ int main() {
     digests.add(scores.data(),int(scores.size()));
     if(digests.take(total).size()!=1) return 7;
     digests.add(scores.data(),int(scores.size())); // left behind on purpose
+    // Failure before and after publishing the hash must wake take(), and
+    // no further request may enqueue work for the stopped consumer.
+    for(float marker:{-2.f,-3.f}) {
+        Digests broken;
+        broken.add(&marker,1);
+        if(!fails([&]{broken.take(total);})) return 8;
+        if(!fails([&]{broken.add(&marker,1);})) return 9;
+        if(!fails([&]{broken.take(total);})) return 10;
+    }
+    // Block the consumer outside the mutex while filling all 16 slots.
+    Digests full;
+    float marker=-4;
+    full.add(&marker,1);
+    while(!blocked) std::this_thread::yield();
+    for(int i=0;i<16;++i) full.add(scores.data(),1);
+    std::thread release([]{
+        std::this_thread::sleep_for(std::chrono::milliseconds(20));
+        releaseHash=true;
+    });
+    const bool woke=fails([&]{full.add(scores.data(),1);});
+    release.join();
+    if(!woke || !fails([&]{full.take(total);})) return 11;
 }
 `);
   const exe=join(dir,win?'test.exe':'test'),include=join(root,'runtime/wan'),shim=join(root,'tools/pipeline-lab/shim');
   const built=spawnSync(compiler,win?['/nologo','/std:c++20','/EHsc','/I'+include,join(dir,'test.cpp'),'/Fe:'+exe,'/Fo:'+join(dir,'test.obj')]:
     ['-std=c++20','-O2','-pthread',...(process.env.DIGEST_CXXFLAGS?.split(' ')??[]),'-I'+shim,'-I'+include,join(dir,'test.cpp'),'-o',exe],{encoding:'utf8',windowsHide:true});
   assert.equal(built.status,0,built.stdout+built.stderr);
-  const out=spawnSync(exe,[],{encoding:'utf8',windowsHide:true});
-  assert.equal(out.status,0,out.stderr);
+  const out=spawnSync(exe,[],{encoding:'utf8',windowsHide:true,timeout:30000});
+  assert.equal(out.status,0,out.error?.message??out.stderr);
   const expected=[];
   for(let request=0;request<3;request++) for(let row=0;row<50+request;row++)
     expected.push(request+' '+createHash('sha256').update(Float32Array.from({length:4096},(_,i)=>Math.fround(1000*request+row+Math.fround(i/4096)))).digest('hex'));
