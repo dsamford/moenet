@@ -17,6 +17,7 @@ import {once} from 'node:events';
 import {extend,validateCost} from './net-cost.mjs';
 import {replayPrice,responsiveExtend} from './online-cost.mjs';
 import {pipelineDepth} from './lanes.mjs';
+import {checkIds,rebuildForPrompts} from './own-prompt.mjs';
 
 export const prompts={
   copy:'Copy the following record exactly. Record: north south east west frost mist rain sleet sun moon stars silver gold bronze red green blue black white. Copy: north south east',
@@ -245,7 +246,7 @@ export async function openDecoder(file,threads,cluster,head,inputs=prompts,conte
   const closed=new Promise(res=>child.once('close',res));
   child.on('error',e=>{diag+=e.message;});
   child.stderr.on('data',b=>{diag=(diag+b).slice(-2000);});
-  let pendingDeadline,completed=0;
+  let pendingDeadline,completed=0,expected=prefixCheck;
   if(longCheck) createInterface({input:child.stderr,crlfDelay:Infinity}).on('line',line=>{
     if(strictDevice&&/^MOENET_(GPU_|WARMUP )/.test(line)) {
       observe?.(line);
@@ -254,7 +255,7 @@ export async function openDecoder(file,threads,cluster,head,inputs=prompts,conte
     const match=/^MOENET_PREFILL (\d+)\/(\d+)$/.exec(line);
     if(!match) return;
     const pos=Number(match[1]),total=Number(match[2]);
-    if(prefixCheck===total&&pos===Math.min(total,completed+512)&&pos>completed) {
+    if(expected===total&&pos===Math.min(total,completed+512)&&pos>completed) {
       // Extend only a live staged request making forward progress.
       completed=pos;
       pendingDeadline?.refresh();
@@ -295,14 +296,21 @@ export async function openDecoder(file,threads,cluster,head,inputs=prompts,conte
     return {pid:child.pid,sha256:head?build.digest('hex'):undefined,warmupBatches:ready.warmupBatches,warmupPrefix:ready.warmupPrefix??0,
       pipeline:ready.pipeline??1,warmup:ready.warmup??false,warmupMs:ready.warmupMs??null,weightBytes:ready.weightBytes,headBytes:ready.headBytes,cacheBytes:ready.cacheBytes,
       headCacheBytes:ready.headCacheBytes,cpuProfile:ready.cpuProfile,close,
-      async run(workload,cap,k,profile,oracle,price) {
+      // `ids` replaces the built-in text by a list of token ids of any length.
+      async run(workload,cap,k,profile,oracle,price,ids) {
       const depth=maxDepth(k);
       if(busy||!Object.hasOwn(inputs,workload)||!Number.isInteger(depth)||depth<0||depth>(head?maxDraft:16)||
          (head&&!strict&&(deep(k)||depth>mtp.width))||
          (!head&&typeof k!=='number')||
          !Number.isInteger(cap)||cap<2||cap>4096) throw Error('Invalid decoder request');
+      if(ids) {
+        if(ready.promptIds!==1) throw Error(rebuildForPrompts);
+        if(!strict||!head||!checkIds(ids)||ids.length+cap>context||(typeof k!=='number'&&!['wan','marginal','history'].includes(k)))
+          throw Error('Invalid token prompt request');
+      }
       busy=true;
       completed=0;
+      expected=ids?ids.length:prefixCheck;
       try{
         cluster?.begin(profile);
         const start=performance.now();
@@ -316,7 +324,7 @@ export async function openDecoder(file,threads,cluster,head,inputs=prompts,conte
           args=[fixedUs,rowUs,baseUs,extraUs].join(' ')+' ';
         } else if(k==='prefix-replay') args=validateTape(oracle,cap,prefixCheck,context);
         else if(k==='probe') args=oracle.join(' ')+' ';
-        const line=command+' '+cap+' '+args+inputs[workload]+'\n';
+        const line=ids?['ids',command,cap,ids.length,...ids].join(' ')+'\n':command+' '+cap+' '+args+inputs[workload]+'\n';
         if(!child.stdin.write(line)) await once(child.stdin,'drain');
         const row=await read();
         if(usesCost(k)&&Object.keys(price).some(key=>price[key]!==row.cost?.[key]))
@@ -327,10 +335,13 @@ export async function openDecoder(file,threads,cluster,head,inputs=prompts,conte
           row.eog=ready.eog;
         }
         row.hostMs=performance.now()-start;
+        if(ids&&(row.promptTokens!==ids.length||row.prefixes!==undefined)) throw Error('Native decoder used another prompt');
         const stats=k==='prefix-replay'?{diagnostic:replaySummary(oracle,row)}:validate(row,k,cap,maxDraft,returnHead);
         const network=cluster?.end(row);
         const {hex,...metrics}=row;
-        return {...metrics,...stats,k,workload,cap,text:Buffer.from(hex,'hex').toString('utf8'),network};
+        // A cap can cut a character in half, so an answer file gets the bytes.
+        const answer=Buffer.from(hex,'hex');
+        return {...metrics,...stats,k,workload,cap,text:answer.toString('utf8'),...(ids&&{answer}),network};
       } finally {busy=false;}
     }};
   } catch(e) {await close();throw e;}

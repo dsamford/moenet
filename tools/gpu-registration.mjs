@@ -15,7 +15,8 @@ import {runSite,placementDevices,localWorkers} from './gpu-sites.mjs';
 import {peerWorkers,siteChoice,workerLabel,workerSummary} from '../runtime/wan/gpu-native.mjs';
 import {reader} from '../runtime/wan/transport.mjs';
 import {residentSettings,checkReuse,reviewResident,chooseAfterUnload} from './gpu-benchmark.mjs';
-import {stageCap,stageContext} from './native-long.mjs';
+import {stageCap,stageContext,stages,maxStageOutput} from './native-long.mjs';
+import {loadPrompt,reserveFor} from '../runtime/wan/own-prompt.mjs';
 import {gpuPipeline,legacyPipeline,maxPipeline,pipelineDepth} from '../runtime/wan/lanes.mjs';
 import {defaultRows,maxRows,maxGpuDraft,gpuWarmReserve} from '../runtime/wan/context.mjs';
 import {send,limit} from '../runtime/wan/peer.mjs';
@@ -213,7 +214,7 @@ export async function control(state,message) {
   } finally {socket.destroy();}
 }
 
-export async function startServer(opts,{sendFiles=sendLayers,run=runSite,probe=placementDevices,prepare=prepareCache,resolveLocal=localWorkers,log=console.log}={}) {
+export async function startServer(opts,{sendFiles=sendLayers,run=runSite,probe=placementDevices,prepare=prepareCache,resolveLocal=localWorkers,readPrompt=loadPrompt,log=console.log}={}) {
   const model=gpuModel(opts.profile),{id:profile}=model;
   const state=resolve(opts.state??defaultState);
   await privateDir(state);
@@ -262,7 +263,8 @@ export async function startServer(opts,{sendFiles=sendLayers,run=runSite,probe=p
         idleUntil:live.get(id)?.idleUntil,transfer:live.get(id)?.transfer,layerCounts:live.get(id)?.layerCounts,progress:live.get(id)?.progress,last:last.get(id)}))};
   }
 
-  async function command({command,id,tokens,out,reference,pipeline,rows:askedRows,draftMode:askedDraft,policy:askedPolicy,replay,warmup,returnMode:requestedReturn,wanFormat,lanFormat,extendedHandover=false,outputTokens=stageCap}) {
+  async function command({command,id,tokens,out,reference,pipeline,rows:askedRows,draftMode:askedDraft,policy:askedPolicy,replay,warmup,returnMode:requestedReturn,wanFormat,lanFormat,extendedHandover=false,
+    outputTokens,promptIds,promptFile,reasoning,answer}) {
     if(command==='list') return status();
     if(command==='stop') return 'Stopping registration server';
     if(!/^[a-f0-9]{16}$/.test(id)) throw Error('Use the complete 16-character worker code');
@@ -303,7 +305,23 @@ export async function startServer(opts,{sendFiles=sendLayers,run=runSite,probe=p
     }
     if(command!=='run') throw Error('Unknown control command');
     if(!windows&&run===runSite) throw Error('This trial uses a Windows RTX 5090 for the decoder');
+    const own=promptIds!==undefined||promptFile!==undefined;
+    let prompt;
+    if(own) {
+      if(reference||replay!==undefined||extendedHandover) throw Error('--reference, --replay-prefix and --extended-handover need the built-in prompt');
+      for(const path of [answer,out]) if(path!==undefined&&existsSync(path)) throw Error('Choose new names for --out and --answer');
+      if(answer!==undefined&&answer===out) throw Error('--out and --answer need different files');
+      const {spine}=await json(join(dir,'manifest.json'));
+      prompt=await readPrompt({idsFile:promptIds,textFile:promptFile,reasoning},join(dir,spine));
+    } else if(reasoning!==undefined||answer!==undefined) throw Error('--reasoning and --answer need --prompt-file or --prompt-ids');
+    // Nothing below waits, so no other command can come in between.
     const current=live.get(id);
+    if(own) {
+      const session=current?.session;
+      outputTokens??=Math.min(maxStageOutput,session?.capacity??maxStageOutput);
+      tokens=reserveFor(prompt.ids.length,outputTokens,stages,{asked:tokens,session:session?.tokens});
+    }
+    outputTokens??=stageCap;
     const reuse=current?.status==='resident'&&running===id;
     if(!current?.allowInference||(!reuse&&(current.status!=='ready'||running)))
       throw Error('Need an idle worker started with --allow-inference and an idle coordinator');
@@ -338,9 +356,9 @@ export async function startServer(opts,{sendFiles=sendLayers,run=runSite,probe=p
     // request boundary, before any native frames use the new width.
     if(current.tail) current.session.returnMode=returnMode;
     current.status='starting';
-    current.start({tokens,out,reference,...(policy&&{policy,replay}),linkFormat:format,extendedHandover,pipeline:depth,rows,draftMode,'output-tokens':outputTokens,
+    current.start({tokens,out,reference,...(prompt&&{prompt,answer}),...(policy&&{policy,replay}),linkFormat:format,extendedHandover,pipeline:depth,rows,draftMode,'output-tokens':outputTokens,
       ...(prime?{'warm-up':true}:{'no-warm-up':true})});
-    return 'Starting '+id+' with '+tokens+' input tokens, '+rows+' rows per batch and up to '+depth+' batches in flight, '+format+' over the '+(kind==='lan'?'local network':'internet')+', '+(policy??draftMode)+' drafting';
+    return 'Starting '+id+' with '+(prompt?prompt.ids.length+' input tokens of your own in a session for up to '+tokens:tokens+' input tokens')+', '+rows+' rows per batch and up to '+depth+' batches in flight, '+format+' over the '+(kind==='lan'?'local network':'internet')+', '+(policy??draftMode)+' drafting';
   }
 
   async function registration(socket,read) {

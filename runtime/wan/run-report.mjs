@@ -196,7 +196,7 @@ const partFields=object({
   error:failure,
   started:time,ended:time,
   software:object({version:word,node:word,modelSha256:hash,headSha256:hash,decoderSha256:hash}),
-  options:object({profile:word,context:int(maxContext),promptTokens:int(maxContext),outputCap:int(maxContext),capacity:int(maxContext),rows:int(64),pipeline:int(64),
+  options:object({profile:word,context:int(maxContext),promptTokens:int(maxContext),sessionTokens:int(maxContext),outputCap:int(maxContext),capacity:int(maxContext),rows:int(64),pipeline:int(64),
     draftMode:word,policy:word,maxDraft:int(maxGpuDraft),returnMode:oneOf('full','head'),warmup:flag,warmPrefix:int(),resident:flag,
     request:int(),reused:flag,layerCounts:list(int(64),64)}),
   result:object({promptTokens:int(),outputTokens:int(),stop:oneOf('cap','eog'),firstTokenMs:num(0),wallMs:num(0),hashMs:num(0),requestMs:num(0),

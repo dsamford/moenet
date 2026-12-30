@@ -35,6 +35,9 @@ const help=[
   '  Reconnect with --worker to reuse credentials. MXFP4 uses a separate model directory.',
   '  watch | list | approve CODE | deny CODE | release CODE | revoke CODE | stop',
   '  run CODE --tokens 16384 [--output-tokens 2-4096] [--extended-handover] --out FILE [--reference FILE] [--pipeline 1-16|auto] [--rows 8|16|auto] [--draft adaptive|fixed|fixed-3..7|marginal|history | --replay-prefix FILE] [--return full|head] [--warm-up | --no-warm-up]',
+  '  run CODE --prompt-file FILE [--reasoning low|high|max] --out FILE [--answer FILE] sends your own UTF-8 text as one user message in the chat format. --reasoning defaults to high.',
+  '  run CODE --prompt-ids FILE --out FILE [--answer FILE] uses token ids exactly as given, for example a whole conversation.',
+  '  Both generate until the model ends or --output-tokens (4096 by default). --tokens reserves a session size for longer prompts later. --answer NAME.json also saves the token ids.',
   '  Windows run and execute default to warm-up, --pipeline '+defaultGpuPipeline+' and --rows auto (16 prompt tokens per batch, 8 for large contexts or legacy registered workers).',
   '  Drafting defaults to --draft '+defaultGpuPolicy+' in a seven-slot session, or fixed (3) with older registered workers. Release to change the rollback window.',
   '  Registered runs accept --draft fixed-3 through fixed-7, marginal or history on a seven-slot session.',
@@ -92,7 +95,7 @@ async function main([command,...args]) {
     '--server':['wan-format','lan-format','bind-internal','bind-external','local-peer','internet-peer','no-report','backend','experts','bind','port','profile','vram-limit','model-dir','head','windows-device','state'],
     '--join':['bind-internal','bind-external','local-peer','internet-peer','no-report','backend','experts','port','hostname','pin','linux-devices','profile','vram-limit','model-dir','state','sync-only','allow-inference'],
     '--worker':['bind-internal','bind-external','local-peer','internet-peer','no-report','backend','experts','tail','full-cache','resident','cache-only','layer-ms','profile','vram-limit','model-dir','state','sync-only','allow-inference'],
-    run:['wan-format','lan-format','return','tokens','output-tokens','extended-handover','replay-prefix','out','reference','pipeline','rows','draft','warm-up','no-warm-up','state'],watch:['state'],list:['state'],stop:['state'],
+    run:['prompt-ids','prompt-file','reasoning','answer','wan-format','lan-format','return','tokens','output-tokens','extended-handover','replay-prefix','out','reference','pipeline','rows','draft','warm-up','no-warm-up','state'],watch:['state'],list:['state'],stop:['state'],
     release:['state'],approve:['state'],deny:['state'],revoke:['state'],
     check:['config','tokens','output-tokens','pipeline','rows','draft'],describe:['config','tokens','output-tokens','pipeline','rows','draft'],execute:['config','tokens','output-tokens','out','reference','pipeline','rows','draft','warm-up','no-warm-up']
   };
@@ -125,6 +128,7 @@ async function main([command,...args]) {
   const id=positionals[0]?.toLowerCase();
   const result=await control(state,{command,id,tokens:v.tokens&&Number(v.tokens),pipeline:v.pipeline,rows:v.rows,warmup:v['no-warm-up']?false:v['warm-up'],
     returnMode:v.return,wanFormat:v['wan-format'],lanFormat:v['lan-format'],...experiment(v.draft,v['replay-prefix']&&resolve(v['replay-prefix'])),extendedHandover:v['extended-handover'],outputTokens:v['output-tokens']===undefined?undefined:Number(v['output-tokens']),
+    promptIds:v['prompt-ids']&&resolve(v['prompt-ids']),promptFile:v['prompt-file']&&resolve(v['prompt-file']),reasoning:v.reasoning,answer:v.answer&&resolve(v.answer),
     out:v.out&&resolve(v.out),reference:v.reference&&resolve(v.reference)});
   console.log(typeof result==='string'?result:JSON.stringify(result,null,2));
 }

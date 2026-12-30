@@ -25,8 +25,10 @@ function records(table) {
   return Array.from({length},(_,i)=>Object.fromEntries(names.map(n=>[n,table.columns[n][i]])));
 }
 
-function batchesOf(part) {
-  const {promptTokens}=part.options??{};
+// Only the coordinator knows the length of an own prompt. The other sites know
+// the size of the session, which can be larger.
+function batchesOf(part,main) {
+  const promptTokens=main?.options?.promptTokens??part.options?.promptTokens;
   const rows=records(part.batches);
   return rows.map((b,i)=>({...b,output:promptTokens!==null&&promptTokens!==undefined&&b.pos>=promptTokens,
     changed:i>0?b.rows!==rows[i-1].rows:null,
@@ -100,7 +102,7 @@ const meanParts=list=>{
 
 export function summarize(parts) {
   const main=parts.find(p=>p.role==='coordinator');
-  const tables=new Map(parts.map(p=>[p.site,batchesOf(p)]));
+  const tables=new Map(parts.map(p=>[p.site,batchesOf(p,main)]));
   const workers=parts.flatMap(p=>p.gpus.slice(0,8).map((g,k)=>({index:g.index,site:p.site,...workerTimes(tables.get(p.site),k)})))
     .sort((a,b)=>a.index-b.index);
   if(!main) return {speed:null,rounds:null,workers,link:null};
@@ -318,6 +320,7 @@ export function render(report) {
   for(const p of sites) for(const d of p.dropped) out.push('  Left out on '+siteName(p)+': '+leftOut(d));
   out.push('  '+[o.profile,o.rows+' rows','pipeline '+o.pipeline,'draft '+drafting(o),'return '+(o.returnMode??'full'),
     'layers '+(o.layerCounts?.length?o.layerCounts:sites.flatMap(p=>p.gpus.map(g=>g.layers))).join('/'),'request '+(o.request??'-')].join(', '));
+  if(o.sessionTokens) out.push('  Own prompt in a session for up to '+o.sessionTokens+' tokens');
   if(r) out.push('Speed','  Prompt '+r.promptTokens+' tokens, '+f(s.speed.promptTokensPerSecond)+' tok/s (steady '+f(s.speed.promptSteadyTokensPerSecond)+')',
     '  Output '+r.outputTokens+' tokens, '+f(s.speed.outputTokensPerSecond)+' tok/s'+(r.stop?', stop '+r.stop:''),
     ...(r.hashMs>0&&r.outputTokens?['  Output hashes '+f(r.hashMs/r.outputTokens,2)+' ms per token, on a side thread']:[]));

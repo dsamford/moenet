@@ -190,14 +190,19 @@ export function referenceFor(report,fixture,profile) {
 // Require every scheduled position, including the full final prefill tile,
 // before recording a completed run. Do not infer parity from a successful run.
 export function evidence(row,fixture,plan,owners,reference,policy=plan.draftPolicy,linkFormat='float32') {
-  validatePrefixes(row,plan.promptTokens);
+  // An own prompt has no checkpoints and nothing to compare with. It can be
+  // shorter than the size that the session reserved.
+  const own=fixture.prompt;
+  if(own) assert.ok(row.prefixes===undefined&&!reference&&policy!=='prefix-replay'&&fixture.promptTokens<=plan.promptTokens);
+  else validatePrefixes(row,plan.promptTokens);
+  const prefillBatches=own?Math.ceil(fixture.promptTokens/plan.prefillRows):plan.prefillBatches;
   const {tokens,logitHashes,text,stop,promptTokens,k,network,steps,prefixes}=row;
   assert.equal(promptTokens,fixture.promptTokens);
   assert.equal(fixture.cap,plan.outputCap);
   if(policy==='prefix-replay') {
     assert.equal(tokens.length,plan.outputCap);
     assert.ok(row.diagnostic);
-  } else if(stop==='eog'&&plan.outputCap>stageCap) {
+  } else if(stop==='eog'&&(own||plan.outputCap>stageCap)) {
     assert.ok(tokens.length>0&&tokens.length<=plan.outputCap&&row.eog.includes(tokens.at(-1)));
   } else {
     assert.equal(tokens.length,plan.outputCap);
@@ -208,7 +213,7 @@ export function evidence(row,fixture,plan,owners,reference,policy=plan.draftPoli
   assert.equal(owners[0].maxDraft??mtp.width,plan.maxDraft,'GPU owners and plan disagree on rollback');
   assert.equal(logitHashes.length,tokens.length);
   const {groupPositions,groupRows,workers}=network;
-  assert.equal(groupPositions.length,plan.prefillBatches+steps.length);
+  assert.equal(groupPositions.length,prefillBatches+steps.length);
   assert.equal(groupRows.length,groupPositions.length);
   let i=0;
   for(let p=0;p<promptTokens;p+=plan.prefillRows,i++) {
@@ -243,6 +248,8 @@ export function evidence(row,fixture,plan,owners,reference,policy=plan.draftPoli
     headSha256:headByModel(plan.modelSha256).sha256,promptSha256:sha(fixture.inputs.check),promptTokens,coverage,prefixes,
     prefillRows:plan.prefillRows,logitHashes,predictions:tokens,diagnostic:row.diagnostic
   };
+  const kindOfPrompt=own?{kind:'moenet-own-prompt-v1',promptSha256:own.sha256,promptSource:own.source,...(own.reasoning&&{reasoning:own.reasoning}),sessionTokens:plan.promptTokens}:
+    {kind:'moenet-strict-gpu-v2',promptSha256:sha(fixture.inputs.check)};
   // References use the arithmetic of 8-row batches. Another batch size rounds
   // differently, so compare its tokens only and claim no parity either way.
   // So does a link format that rounds.
@@ -257,9 +264,9 @@ export function evidence(row,fixture,plan,owners,reference,policy=plan.draftPoli
         firstPrefixTokenDifference,tokensMatch:result.firstTokenDifference===null&&firstPrefixTokenDifference===null};
     }
   }
-  return {kind:'moenet-strict-gpu-v2',context:plan.context,strictGpu:true,modelSha256:plan.modelSha256,
-    headSha256:headByModel(plan.modelSha256).sha256,promptSha256:sha(fixture.inputs.check),promptTokens,
-    ...(fixture.extended&&{workload:'extended-handover'}),prefillRows:plan.prefillRows,coverage,prefixes,tokens,logitHashes,text,stop,
+  return {...kindOfPrompt,context:plan.context,strictGpu:true,modelSha256:plan.modelSha256,
+    headSha256:headByModel(plan.modelSha256).sha256,promptTokens,
+    ...(fixture.extended&&{workload:'extended-handover'}),prefillRows:plan.prefillRows,coverage,...(!own&&{prefixes,tokens,text}),logitHashes,stop,
     outputTokens:plan.outputCap,generatedTokens:tokens.length,draftMode:typeof k==='number'?'fixed':plan.draftMode,maxDraft:typeof k==='number'?k:plan.maxDraft,
     ...(policy&&{rollbackWindow:plan.maxDraft}),
     ...(adaptive&&{draftPolicy:policy??'wan-v1'}),
@@ -268,7 +275,7 @@ export function evidence(row,fixture,plan,owners,reference,policy=plan.draftPoli
     decodeSweeps:steps.length,
     draftHistogram:Array.from({length:(typeof k==='number'?k:plan.maxDraft)+1},(_,d)=>steps.filter(s=>s.draft===d).length),
     steps:steps.map(({proposals,accepted,committed,trimmed,ms,targetMs,draftMs,commitMs,gaps,elapsedUs,draftUs,source,lookupUs},i)=>({
-      position:groupPositions[i+plan.prefillBatches],proposals,accepted,committed,trimmed,
+      position:groupPositions[i+prefillBatches],...(own?{drafted:proposals.length}:{proposals}),accepted,committed,trimmed,
       ...(adaptive&&{gaps,elapsedUs,draftUs}),...(policy==='history'&&{source,lookupUs}),
       ms,targetMs,draftMs,commitMs})),
     localParity:comparison&&comparable?comparison.equal&&comparison.firstPrefixDifference===null:null,comparison};
@@ -299,6 +306,12 @@ export function describeCards(recorder,{gpu,workers,owners}) {
     return bus&&vendor?[{index,bus,vendor}]:[];
   })}));
 }
+
+// The answer to an own prompt goes only where the operator asked for it.
+async function saveAnswer(file,{tokens,text,stop,answer}) {
+  await writeFile(file,/\.json$/i.test(file)?JSON.stringify({tokens,text,stop})+'\n':answer,{flag:'wx',mode:0o600});
+}
+const ownFixture=(prompt,tokens,cap)=>({prompt,promptTokens:prompt.ids.length,context:stageContext(tokens,cap),cap});
 
 const reportRounds=steps=>steps.map(({draft,accepted,committed,trimmed,ms,draftMs,targetMs,commitMs,headMs,submitMs,waitMs,tailMs,syncMs,hashMs,batch,ahead,discarded})=>
   ({batch,draft,accepted,committed,trimmed,ms,draftMs,targetMs,commitMs,headMs,submitMs,waitMs,tailMs,syncMs,hashMs,
@@ -345,7 +358,7 @@ async function siteRun(values,channel,recorder,use) {
   if(returnHead&&(!channel.cache||pipeline<=1)) throw Error('Head return requires verified cache and pipelining');
   const limits={rows,depth:pipeline,draftMode,policy,returnHead};
   const warmup=warmupEnabled(values);
-  recorder?.set({profile:config.profile??'iq2',promptTokens:tokens,capacity,rows,pipeline,draftMode,returnMode:returnHead?'head':'full',
+  recorder?.set({profile:config.profile??'iq2',promptTokens:values.prompt?.ids.length??tokens,sessionTokens:values.prompt&&tokens,capacity,rows,pipeline,draftMode,returnMode:returnHead?'head':'full',
     warmup:windows?warmup:undefined,warmPrefix:channel.warmPrefix,resident:Boolean(channel.resident)});
   if(((!execute||!windows)&&(out||reference))||(execute&&windows&&!out))
     throw Error('Only Windows execution requires --out and accepts --reference');
@@ -354,7 +367,7 @@ async function siteRun(values,channel,recorder,use) {
     return;
   }
   if(out&&await lstat(out).catch(e=>{if(e.code!=='ENOENT') throw e;})) throw Error('Choose a new report filename');
-  const fixture=await stageFixture(tokens,outputCap,values.extendedHandover);
+  const fixture=values.prompt?ownFixture(values.prompt,tokens,outputCap):await stageFixture(tokens,outputCap,values.extendedHandover);
   const ref=reference?referenceFor(await json(reference),fixture,config.profile):null;
   const {plan,site,gpu,manifest,workers}=await use.check(config,tokens,check,channel?.cache,capacity,limits);
   const warmPrefix=channel?.warmPrefix??(warmup&&outputCap>stageCap&&tokens>2048?
@@ -417,7 +430,7 @@ async function siteRun(values,channel,recorder,use) {
     if(process.exitCode===130) return;
     hub=await startCluster(owners,null,null,null,null,route);
     const connected=performance.now();
-    const inputs={check:fixture.inputs.check};
+    const inputs={check:fixture.inputs?.check??''};
     decoder=await use.decoder(join(config.dir,manifest.spine),2,hub,config.head,inputs,site.context,
       {demand:true,longCheck:true,prefixCheck:tokens,strictDevice:config.windowsDevice,pipeline,returnHead,warmup,warmPrefix,rows,maxDraft:plan.maxDraft,headLimit:gpuModel(plan.profile).head.bytes,
         ...(recorder&&{observe:line=>{if(/^MOENET_GPU_(SHADERS|GRAPH) /.test(line)) recorder.line(0,line);}})});
@@ -425,20 +438,21 @@ async function siteRun(values,channel,recorder,use) {
     const ready=performance.now();
     if(decoder.warmupBatches!==undefined&&decoder.warmupBatches!==hub.startupCalls)
       throw Error('Incomplete native GPU warm-up');
-    let number=0,review=channel?.review,task={out,fixture,ref,policy,replay:values.replay,linkFormat:values.linkFormat,requestedAt:channel?.requestedAt??started};
+    let number=0,review=channel?.review,task={out,answer:values.answer,fixture,ref,policy,replay:values.replay,linkFormat:values.linkFormat,requestedAt:channel?.requestedAt??started};
     while(task) {
       const reused=number>0;
       const stage=task.fixture;
       const effective=gpuPlan(tokens,config.linuxDevices.length,config.profile,config.layerCounts,stage.cap,rows,draftMode,returnHead,localNatives(config),task.policy);
       if(effective.context!==plan.context||stage.cap>capacity) throw Error('Incompatible resident context');
-      inputs.check=stage.inputs.check;
+      const own=stage.prompt;
+      if(!own) inputs.check=stage.inputs.check;
       const k=decoderChoice(draftMode,task.policy);
       const tape=k==='prefix-replay'?await json(task.replay):undefined;
       if(k==='prefix-replay') checkReplay(tape,stage,effective,headByModel(effective.modelSha256).sha256);
-      recorder?.set({outputCap:stage.cap,policy:task.policy,request:(channel.completed??0)+number+1,reused});
+      recorder?.set({promptTokens:stage.promptTokens,sessionTokens:own?tokens:undefined,outputCap:stage.cap,policy:task.policy,request:(channel.completed??0)+number+1,reused});
       if(recorder) recorder.software.decoderSha256=decoder.sha256;
       route.useFormat(task.linkFormat);
-      const row=await decoder.run('check',stage.cap,k,profiles.loopback,tape);
+      const row=await decoder.run('check',stage.cap,k,profiles.loopback,tape,undefined,own?.ids);
       const timings={placementMs:reused?0:channel?.placementMs??null,preflightMs:reused?0:preflightDone-started,
         routeStartupMs:reused?0:connected-preflightDone,decoderReadyMs:reused?0:ready-connected,
         warmupMs:reused?0:decoder.warmupMs,startupBatches:reused?0:hub.startupCalls,
@@ -449,17 +463,18 @@ async function siteRun(values,channel,recorder,use) {
         residency:{enabled:Boolean(channel?.resident),request:(channel?.completed??0)+(++number),reused,decoderPid:decoder.pid,capacity},
         ...(review&&{rebalance:review}),
         placement:channel?.placement??null,transfer:reused?null:channel?.transfer??null,timings,rates:tape?null:gpuRates(row),
-        quality:!tape&&stage.cap>stageCap?scoreHandover(stage,row):null};
+        quality:!tape&&!own&&stage.cap>stageCap?scoreHandover(stage,row):null};
+      if(task.answer) await saveAnswer(task.answer,row);
       await writeFile(task.out,JSON.stringify(report)+'\n',{flag:'wx'});
       console.log({timings,workers:report.workers,residency:report.residency,rates:report.rates,placement:report.placement?.layerCounts,
         prefillRows:report.prefillRows,pipeline:report.pipeline,draftMode:report.draftMode,decodeSweeps:report.decodeSweeps,
-        draftHistogram:report.draftHistogram,warmup:report.warmup,promptTokens:tokens,generated:report.tokens?.length??0,policy:task.policy,
-        stop:row.stop,checkpoints:report.prefixes.length,localParity:report.localParity,
+        draftHistogram:report.draftHistogram,warmup:report.warmup,promptTokens:stage.promptTokens,generated:row.tokens.length,policy:task.policy,
+        stop:row.stop,checkpoints:report.prefixes?.length??null,localParity:report.localParity,
         comparison:report.comparison,recovery:report.quality?.recovery,coverage:report.quality?.coverage?.mentioned});
       if(!channel&&(report.localParity===false||report.comparison?.tokensMatch===false)) process.exitCode=2;
       if(recorder) await share('ok',{rounds:reportRounds(row.steps),result:{promptTokens:row.promptTokens,outputTokens:row.tokens.length,stop:row.stop,
         firstTokenMs:row.firstTokenMs,wallMs:row.wallMs,hashMs:row.hashMs,requestMs:timings.requestMs,preflightMs:timings.preflightMs,routeStartupMs:timings.routeStartupMs,
-        decoderReadyMs:timings.decoderReadyMs,warmupMs:timings.warmupMs,checkpoints:report.prefixes.length,
+        decoderReadyMs:timings.decoderReadyMs,warmupMs:timings.warmupMs,checkpoints:report.prefixes?.length,
         localParity:report.localParity,tokensMatch:report.comparison?.tokensMatch??report.comparison?.equal,upBytes:row.network?.upBytes,downBytes:row.network?.downBytes}});
       // Keep the validated route, model weights, compiled kernels and contexts.
       // Each decoder command clears its own KV, MTP and recurrent state. The
@@ -472,9 +487,9 @@ async function siteRun(values,channel,recorder,use) {
         if(await route.rebalance()) return {reload:true,next};
         review=channel.review;
       }
-      const nextStage=await stageFixture(tokens,next['output-tokens'],next.extendedHandover);
+      const nextStage=next.prompt?ownFixture(next.prompt,tokens,next['output-tokens']):await stageFixture(tokens,next['output-tokens'],next.extendedHandover);
       const nextRef=next.reference?referenceFor(await json(next.reference),nextStage,config.profile):null;
-      task={out:next.out,fixture:nextStage,policy:next.policy,replay:next.replay,linkFormat:next.linkFormat,ref:nextRef,requestedAt:next.requestedAt};
+      task={out:next.out,answer:next.answer,fixture:nextStage,policy:next.policy,replay:next.replay,linkFormat:next.linkFormat,ref:nextRef,requestedAt:next.requestedAt};
     }
   } catch(error) {
     // The other site can still answer if only this one failed.
