@@ -5,7 +5,7 @@ import {spawnSync} from 'node:child_process';
 import {tmpdir} from 'node:os';
 import {join} from 'node:path';
 import assert from 'node:assert/strict';
-import {flashBlocks,flashFiles,flashId,flashLayerBytes,flashSpineBytes,flashTailBytes,flashRouted} from '../runtime/wan/flash-model.mjs';
+import {flashMaxRemote,flashBlocks,flashFiles,flashId,flashLayerBytes,flashSpineBytes,flashTailBytes,flashRouted} from '../runtime/wan/flash-model.mjs';
 import {planFlash} from '../runtime/wan/flash-placement.mjs';
 import {gpuModel} from '../runtime/wan/gpu-model.mjs';
 import {routed} from '../runtime/wan/network.mjs';
@@ -105,7 +105,9 @@ test('one extra GPU sizing includes layer fragmentation and reproduces a valid w
     assert.equal(next.layerCounts.reduce((a,b)=>a+b),36);
     const less=devices.map(d=>d.id==='Vulkan7'?{...d,freeBytes:minimum-1}:d);
     const failed=planFlash({...options,devices:less});
-    assert.ok(!failed.fits&&!failed.extraCard);
+    assert.ok(!failed.fits);
+    // A ninth remote GPU is now eligible for the additional-card estimate.
+    assert.ok(failed.extraCard.freeBytes>0);
   }
 });
 
@@ -147,7 +149,7 @@ test('independent workers retain local GPU identities, whole layers and per-site
   const sites=snapshot.sites;
   assert.throws(()=>planFlash({sites,devices:[]}),/devices or sites/);
   assert.throws(()=>planFlash({sites:[...sites,sites[2]]}),/duplicate site/);
-  assert.throws(()=>planFlash({sites:[sites[0],{id:'lab',devices:Array(9).fill(sites[2].devices[0])}]}),/per worker/);
+  assert.throws(()=>planFlash({sites:[sites[0],{id:'lab',devices:Array(flashMaxRemote+1).fill(sites[2].devices[0])}]}),/per worker/);
   assert.throws(()=>planFlash({sites:[sites[0],{id:'lab',devices:Array(2).fill(sites[2].devices[0])}]}),/duplicate GPU/);
   // Surplus on a different site must never be proposed as local storage.
   const isolated=sites[1].devices.map((d,i)=>({id:'worker'+i,devices:[d]}));

@@ -92,7 +92,7 @@ async function edges(t,lab,n) {
   return {up,down};
 }
 
-test('five simulated Flash sites use mutual TLS on loopback and ordered per-card lanes',async t=>{
+test('Flash sites use mutual TLS on loopback and ordered per-card lanes',async t=>{
   let lab;
   try {lab=await labTls(5,true);}
   catch(e) {if(e.message==='Loopback TLS fixtures require OpenSSL 3') return t.skip(e.message);throw e;}
@@ -105,8 +105,11 @@ test('five simulated Flash sites use mutual TLS on loopback and ordered per-card
     assert.ok(attempts.every(r=>r.status==='rejected'));
     assert.match(attempts[2].reason.message,/mismatch/);
   });
-  for(const format of ['float32','bf16','int8']) await t.test(format+' prefill, rejection, tail and drain',async t=>{
-    const s=route({format}),{up,down}=await edges(t,lab,s.sites.length);
+  const twoSites=planFlashDistributed(JSON.parse(readFileSync(new URL('../examples/flash-lab.json',import.meta.url))));
+  const routes=[...['float32','bf16','int8'].map(format=>route({format})),flashSession(twoSites,options)];
+  for(const s of routes) await t.test(s.sites.length+' sites, '+s.format+' prefill, rejection, tail and drain',async t=>{
+    const {format}=s,{up,down}=await edges(t,lab,s.sites.length);
+    if(s.sites.length===2) assert.deepEqual(s.sites.map(site=>site.cards.length),[1,10]);
     const links=await Promise.all(s.sites.map((_,i)=>flashHandshake(s,i,up[i],down[i],timeout)));
     const [decoder,pipe]=pipePair(t);
     const batches=[[1,0,8],[2,8,4],[3,9,4],[4,13,1]];

@@ -7,7 +7,7 @@ import {linkFormat,openHeader} from './link-format.mjs';
 import {reader,validateReply} from './transport.mjs';
 import {limit,send} from './peer.mjs';
 import {flashCodec} from './flash-codec.mjs';
-import {flashGeometry,flashId,flashRevision} from './flash-model.mjs';
+import {flashGeometry,flashId,flashRevision,flashMaxRemote} from './flash-model.mjs';
 import {expertRanges} from './flash-experts.mjs';
 
 const hash=value=>createHash('sha256').update(value).digest();
@@ -22,6 +22,7 @@ export function flashSession(plan,{manifestSha256,rows=8,pipeline=5,format='floa
   const context=contextSize(plan.context),rollback=gpuDraftWindow(plan.rollback);
   batchRows(rows,context);
   linkFormat(format);
+  if(plan.devices.length>flashMaxRemote+1) throw Error('Too many remote Flash GPUs');
   const owners=new Map(),sites=[];
   for(const d of plan.devices) {
     if(!Number.isSafeInteger(d.spareBytes)||d.spareBytes<0||
@@ -33,7 +34,6 @@ export function flashSession(plan,{manifestSha256,rows=8,pipeline=5,format='floa
       sites.push({id:d.site,cards:[]});
     }
     const cards=sites.at(-1).cards;
-    if(cards.length>=8) throw Error('Too many GPUs on a Flash worker');
     cards.push({id:d.id,first:d.firstLayer,last:d.lastLayer,backend:d.worker?.backend??null,
       arch:d.worker?.arch??null,pci:d.pci??null});
   }

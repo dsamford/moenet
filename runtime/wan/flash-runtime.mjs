@@ -9,7 +9,7 @@ import {once} from 'node:events';
 import {createInterface} from 'node:readline';
 import {join} from 'node:path';
 import {promisify} from 'node:util';
-import {flashId,flashRouted} from './flash-model.mjs';
+import {flashId,flashRouted,flashMaxRemote} from './flash-model.mjs';
 import {checkFlashManifest,flashMoveEnv} from './flash-experts.mjs';
 import {flashCodec} from './flash-codec.mjs';
 import {flashSession,flashHandshake,serveFlashHop,flashPipeReader} from './flash-chain.mjs';
@@ -18,7 +18,7 @@ import {checkFile} from './split.mjs';
 import {reader,validateReply} from './transport.mjs';
 import {nativeEnvironment} from './gpu-env.mjs';
 import {deviceMemory,parseVramLimit,pciAddress} from './gpu-memory.mjs';
-import {checkNative,gpuCard} from './gpu-cards.mjs';
+import * as cards from './gpu-cards.mjs';
 import {nativeInventory,nativeVariables,nativeWorker,matchNative,confirmNative} from './gpu-native.mjs';
 import {openDecoder} from './decoder.mjs';
 import {limit,send} from './peer.mjs';
@@ -81,16 +81,32 @@ export async function flashProbe({bin,site,vramLimit,devices},coordinator) {
   return flashInventory({site,vramLimit,devices},coordinator,(await deviceMemory(table)).devices,await nativeInventory(bin));
 }
 
+// The native GPU API is transitioning from role-specific GPU profiles to
+// knownCard and a Nano self-test. A Nano pass does not test Flash shapes.
+// Only match the B60 by its PCI ID. It shares the B50's G21 SYCL target.
+function flashCard(g,role,platform) {
+  if(g?.type!=='GPU'||/Laptop/.test(g.name)) return;
+  if(role==='linux'&&platform==='linux'&&g.pciId==='8086:e211')
+    return {backend:'sycl',arch:'intel_gpu_bmg_g21'};
+  if(cards.gpuCard) return cards.gpuCard(g,role,platform);
+  const known=cards.knownCard(g);
+  if(!known||(role==='windows')!==(known.card==='RTX 5090')) return;
+  if(role==='linux'&&platform!=='linux'&&!(platform==='win32'&&known.card==='RTX 5080')) return;
+  return known;
+}
+
 export function flashInventory({site,vramLimit,devices},coordinator,gpus,inventory,platform=process.platform) {
   const caps=parseVramLimit(vramLimit??'auto');
   const role=coordinator?'windows':'linux';
-  const ids=devices??gpus.filter(g=>gpuCard(g,role,platform)?.workers.includes('native')).map(g=>g.id);
+  const ids=devices??gpus.filter(g=>flashCard(g,role,platform)).map(g=>g.id);
   if(!Array.isArray(ids)||!ids.length||!ids.every(id=>typeof id==='string'&&/^Vulkan(0|[1-9]\d*)$/.test(id))||
-     new Set(ids).size!==ids.length||ids.length>(coordinator?1:8)) throw Error('Invalid local Flash device list');
+     new Set(ids).size!==ids.length||ids.length>(coordinator?1:flashMaxRemote)) throw Error('Invalid local Flash device list');
   const workers=matchNative(ids.map(id=>({id,backend:'native',experts:'int8'})),gpus,inventory,role,platform);
   const cards=workers.map(w=>{
     const g=gpus.find(v=>v.id===w.id);
-    checkNative(g,role,w,platform);
+    const device=flashCard(g,role,platform);
+    if(!device||device.backend!==w.backend||!w.arch?.trim()||(device.arch??w.arch)!==w.arch)
+      throw Error('Unsupported Flash GPU or mismatched native architecture for '+w.id);
     const dev=inventory.backends.find(b=>b.backend===w.backend&&!b.error).devices.find(d=>d.index===w.index);
     const freeBytes=Math.min(g.freeBytes,dev.freeBytes===0&&w.backend==='sycl'?Infinity:dev.freeBytes);
     if(!Number.isSafeInteger(freeBytes)||freeBytes<=0) throw Error('Missing native VRAM on '+w.id);

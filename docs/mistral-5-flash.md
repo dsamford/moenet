@@ -7,6 +7,7 @@
 Use Node 22 or later from the repository root. These commands do not contact workers or allocate GPUs. A plan that cannot fit exits with code 2. Invalid input returns 1.
 
 ~~~powershell
+node tools/flash-plan.mjs examples/flash-lab.json
 node tools/flash-plan.mjs examples/flash-capacity.json
 node tools/flash-plan.mjs examples/flash-workers.json --context 32768
 node tools/flash-plan.mjs examples/flash-workers.json --context 1048576 --whole-only
@@ -17,7 +18,22 @@ node tools/flash-plan.mjs --run saved-private-run.json --context 1048576
 
 **Live probes use currently free dedicated VRAM by default.** The planner takes the lowest applicable Vulkan, driver and native reading for each card. A zero native reading on SYCL means unavailable telemetry, so the Vulkan measurement applies. A lower operator limit is optional. Leave `vramLimit` unset or use `"auto"` to impose no cap. Probes exclude unsupported adapters. An explicit device request must match its PCI identity and backend. A new probe can give the same Windows GPU more layers without restarting the Nano server.
 
-The two checked-in examples use an old **23 GiB free** snapshot to exercise tight budgets. This value never sets the live 5090 allowance. The first file models Windows and a single Linux host with four R9700s, an RTX 4090, a B70 and a B50. The second adds three independent hosts with one 24 GiB card each. Their exact models are unknown. A capacity placeholder cannot participate in inference. Each new card must pass [the native allowlist](../runtime/wan/gpu-cards.mjs) and report a matching backend. The desktop Linux RTX 4090 has an entry. The RTX 3090 does not.
+### One Windows card and ten Linux cards
+
+[The two-site example](../examples/flash-lab.json) models one Windows RTX 5090 and one Linux machine hosting six R9700s, a desktop RTX 4090 and Arc Pro B50, B60 and B70 cards. It does not require three additional machines. Its local budget is a sample of 26,891 MiB free. For planning it assumes about 31.35 GiB per R9700 and leaves 1 GiB occupied on each other remote card. The device ordinals are synthetic. Use a fresh probe on each machine to learn the real order and free memory.
+
+| At 1,048,576 total positions with MTP | Estimated usable VRAM | Estimated allocation | Smallest per-card margin |
+|---|---:|---:|---:|
+| Windows and all ten Linux GPUs | 306.38 GiB | 261.38 GiB | 2.24 GiB |
+| Same host without the B60 | 283.38 GiB | 259.94 GiB | 0.55 GiB |
+
+With all ten remote cards, whole groups fit. The example assigns the 5090 one routed group plus the spine and draft model. The B50 gets one group, B70 four, RTX 4090 three, B60 three and each R9700 four. The solver chooses these ranges from the snapshot. With the B60 omitted this particular order instead moves 192 and 160 expert pairs between local HIP cards. Both are capacity estimates. Neither proves residency or quality. Test the whole-group layout first.
+
+Linux exposes **one authenticated link** for all ten workers. They exchange intermediate rows locally through the host process. Flash permits up to 12 remote GPUs total, on one or several machines. Nano registration retains its own limits. Intel lists the B60 as [PCI device E211](https://dgpu-docs.intel.com/overview/support-matrix.html). Flash requires a matching Intel SYCL G21 device at the same PCI address. A Nano self-test does not establish Flash support. Check the native library with `moenet-native-check --backend sycl --device INDEX --path matrix --flash --small --no-speed`, then without `--small`, using the native index and path from that machine. Confirm the device line and independently check a real block before authorizing the route.
+
+### Other capacity examples
+
+The two older examples exercise tight budgets with a historical 23 GiB free reading. `flash-capacity.json` models Windows and a Linux host with four R9700s, an RTX 4090, a B70 and a B50. `flash-workers.json` adds three hypothetical hosts with one 24 GiB card each. A capacity placeholder cannot participate in inference. Each site must supply an actual probe with matching native backends.
 
 | Input at 1,048,576 positions with MTP | Result |
 |---|---|
@@ -29,7 +45,7 @@ The two checked-in examples use an old **23 GiB free** snapshot to exercise tigh
 
 In the fourth example the chosen counts are `1 / 5 4 3 4 2 4 4 / 3 / 3 / 3` in host order. The estimated 5090 footprint is 22.83 GiB, including MTP. The B50 has only 0.38 GiB spare after allowances. These counts are outputs, never configuration. The examples do not establish actual hardware residency. Use a new probe before each layout. The native startup rechecks free memory after hashing the files and validates reported weights, state, scratch and any expert move before inference. Confirm dedicated residency independently during the run.
 
-Whole-layer placement uses the existing `chooseLayers` and `rankGpuSubsets` logic. It can omit cards. An ordered host owns a contiguous interval and may contribute up to eight GPUs. The search currently supports up to 12 remote cards in total. Use `--run` only to study a saved placement. Never use Nano speed measurements as Flash timings. Route selection does not yet model the cost of extra network hops.
+Whole-layer placement uses the existing `chooseLayers` and `rankGpuSubsets` logic. It can omit cards. An ordered host owns a contiguous interval. Use `--run` only to study a saved placement. Never use Nano speed measurements as Flash timings. Route selection does not yet model the cost of extra network hops.
 
 If no whole-layer plan fits, a second search considers alternative cuts and pairs of compatible GPUs in one host. The native transfer path currently supports HIP pairs of the same architecture and kernel path. It moves the last 32 to 480 experts of one routed group in multiples of 32. Each pair of MXFP4 projections takes 11,698,176 bytes. Each GPU can participate in one move. Allow 16 MiB for staging and 512 MiB additional free space on each partner. The owner opens the peer in its own process, loads each suffix once and stages only selected rows through host memory. The original top-k order, router, shared expert, KV and rollback state stay with the owner. No expert job crosses a WAN. Driver overhead and the second process context on the receiving GPU still require measurement.
 
@@ -82,7 +98,7 @@ Use a distinct site name and `"coordinator": false` on every remote host. Omit `
 
 ~~~sh
 node tools/flash-trial.mjs probe local.json --out site-probe.json
-node tools/flash-trial.mjs assemble settings.json windows.json lab.json a.json b.json c.json --out route.json
+node tools/flash-trial.mjs assemble settings.json windows.json lab.json --out route.json
 node tools/flash-trial.mjs plan route.json
 ~~~
 

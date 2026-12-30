@@ -4,10 +4,9 @@ import {chooseLayers,gpuStageCosts} from '../../tools/gpu-plan.mjs';
 import {chooseAfterUnload} from '../../tools/gpu-benchmark.mjs';
 import {rankGpuSubsets} from './elastic-placement.mjs';
 import {maxRows} from './context.mjs';
-import {maxCards} from './layer-files.mjs';
 import {runtimeReserve} from './gpu-cards.mjs';
 import {pciAddress} from './gpu-memory.mjs';
-import {flashId,flashFiles,flashGeometry as g,flashRouted,flashSparse,flashBlocks,
+import {flashMaxRemote,flashId,flashFiles,flashGeometry as g,flashRouted,flashSparse,flashBlocks,
   flashLayerBytes,flashSpineBytes,flashTailBytes} from './flash-model.mjs';
 
 const n=flashRouted.length,GiB=2**30;
@@ -90,7 +89,7 @@ function reprice(plan,options) {
 function extraCard(options) {
   const added=options.devices.length,cards=[...options.devices,{}];
   const size=costs(options,cards),extraBit=1<<(added-1);
-  if(added>maxCards) return;
+  if(added>flashMaxRemote) return;
   const states=Array.from({length:1<<added},()=>new Map());
   const budget=cards.map(d=>Math.min(d.freeBytes,d.vramLimitBytes??Infinity));
   for(let end=1;end<n;end++) {
@@ -126,16 +125,15 @@ function extraCard(options) {
 // The GPU limit applies to each host. Identical Vulkan ordinals across
 // hosts are normal. Keep each host contiguous and in the supplied route
 // order so that internal device cuts do not add WAN crossings.
-const maxRemotePlan=12; // bound the offline 2^N subset search
 function fromSites(sites) {
-  if(!Array.isArray(sites)||sites.length<2||sites.length>maxRemotePlan+1)
+  if(!Array.isArray(sites)||sites.length<2||sites.length>flashMaxRemote+1)
     throw Error('Expected a coordinator followed by worker sites');
   const seen=new Set();
   return sites.flatMap(({id,devices},i)=>{
     if(typeof id!=='string'||!id.trim()||id.includes('/')||seen.has(id)) throw Error('Missing or duplicate site identity');
     seen.add(id);
-    if(!Array.isArray(devices)||devices.length<1||devices.length>(i?maxCards:1))
-      throw Error('Expected one coordinator GPU and up to '+maxCards+' GPUs per worker site');
+    if(!Array.isArray(devices)||devices.length<1||devices.length>(i?flashMaxRemote:1))
+      throw Error('Expected one coordinator GPU and up to '+flashMaxRemote+' GPUs per worker site');
     return devices.map(d=>{
       if(typeof d?.id!=='string'||!d.id.trim()||d.id.includes('/')) throw Error('Missing or invalid site GPU identity');
       return {...d,site:id,deviceId:d.id,id:id+'/'+d.id};
@@ -185,7 +183,7 @@ export function planFlash({devices,sites,context=32768,rollback=7,mtp=true,retur
   const multi=sites!==undefined;
   if(multi&&devices!==undefined) throw Error('Supply devices or sites, not both');
   if(multi) devices=fromSites(sites);
-  const limit=multi?maxRemotePlan:maxCards;
+  const limit=flashMaxRemote;
   if(!Array.isArray(devices)||devices.length<2||devices.length>limit+1)
     throw Error('Expected one coordinator and 1 to '+limit+' remote GPUs');
   const ids=new Set();
