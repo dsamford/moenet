@@ -1,69 +1,84 @@
-// The cards a site may use. A card that is not listed is refused, and a listed
-// one runs only the workers named here. Nothing is chosen in its place. To add a
-// card, add a line. No other file names one, except the llama.cpp worker's own
-// guard (native-backend.hpp) for a card that may also run `vulkan`.
+// What is known about some cards. This is no list of allowed cards: any discrete
+// GPU may work for which a native library reports kernels at the same PCI address.
+// gpu-selftest.mjs checks it on the machine before its first session.
 //
 // card      name in messages. Two cards with the same name count as equally fast
-// site      windows is the coordinator, linux is a worker. The names are part of
-//           the protocol and say nothing about the operating system of a worker
-// os        systems a worker card may run on. Only linux where it is missing
 // pci       vendor:device, from Linux or from NVIDIA's driver utility. The Vulkan name of some cards depends
 //           on the driver version or on the VBIOS: an MI50 can call itself Radeon
 //           VII. Where a card has no `pci`, `name` is matched instead
-// workers   what the operator may choose with --backend
 // backend   native library, and `arch`, the chip name which that library reports
-// reserve   memory a native worker needs beside its own buffers, in MiB
-// measure   no layer time is known, so a worker times the card before its first
-//           session
+// measure   no layer time is known, so the card is timed before its first session
+// passed    driver and SHA-256 of the native library that ran complete sessions on
+//           this card. Only these skip the self-test. A new library needs a new entry
+const linux={hip:'773e58324aa1d5ae4cdd418a509bf66d6576fc2a67e0f242097073892b7769a2',
+  cuda:'a4c3e338c9978f1fbde679ebf5e9d45a66e1089804893c6bad7efc58ad267bc2',
+  sycl:'724c44b61b4b503e53c1785665103fef67cc63a0deb1f47c952ef93277cfd169'};
 const cards=[
-  {card:'RTX 5090',site:'windows',name:/RTX 5090(?!\d)/,workers:['vulkan','native'],backend:'cuda',reserve:768},
-  {card:'R9700',site:'linux',name:/R9700(?!\d)/,workers:['vulkan','native'],backend:'hip',arch:'gfx1201',reserve:768},
+  {card:'RTX 5090',name:/RTX 5090(?! D| Laptop|\d)/,backend:'cuda',arch:'sm_120'},
+  {card:'R9700',name:/R9700(?!\d)/,backend:'hip',arch:'gfx1201',passed:[['HIP 7',linux.hip]]},
   // MI50, MI60, Radeon VII, Radeon Pro VII. The kernels depend on the chip only.
-  // The reserve is the R9700's, not measured here.
-  {card:'Vega 20',site:'linux',pci:/^1002:66a[0-47f]$/,workers:['native'],backend:'hip',arch:'gfx906',reserve:768,measure:true},
+  {card:'Vega 20',pci:/^1002:66a[0-47f]$/,backend:'hip',arch:'gfx906',measure:true},
   // Desktop cards only. The D and laptop models have other PCI IDs in NVIDIA's list:
   // https://download.nvidia.com/XFree86/Linux-x86_64/610.57.04/README/supportedchips.html
-  // No RTX 5080 has run this yet, so its reserve is the general one.
-  {card:'RTX 5080',site:'linux',os:['linux','win32'],pci:/^10de:2c02$/,workers:['native'],backend:'cuda',arch:'sm_120',reserve:768,measure:true},
-  {card:'RTX 4090',site:'linux',pci:/^10de:2684$/,workers:['native'],backend:'cuda',arch:'sm_89',reserve:768,measure:true},
-  {card:'Arc Pro B50',site:'linux',pci:/^8086:e212$/,workers:['native'],backend:'sycl',arch:'intel_gpu_bmg_g21',reserve:512,measure:true},
-  {card:'Arc Pro B70',site:'linux',pci:/^8086:e223$/,workers:['native'],backend:'sycl',arch:'intel_gpu_bmg_g31',reserve:512,measure:true}
+  {card:'RTX 5080',pci:/^10de:2c02$/,backend:'cuda',arch:'sm_120',measure:true},
+  {card:'RTX 4090',pci:/^10de:2684$/,backend:'cuda',arch:'sm_89',measure:true,passed:[['CUDA 13',linux.cuda]]},
+  {card:'Arc Pro B50',pci:/^8086:e212$/,backend:'sycl',arch:'intel_gpu_bmg_g21',measure:true,passed:[['1.18',linux.sycl]]},
+  {card:'Arc Pro B70',pci:/^8086:e223$/,backend:'sycl',arch:'intel_gpu_bmg_g31',measure:true,passed:[['1.18',linux.sycl]]}
 ];
-const defaultReserve=768;
+// Memory that a native worker needs beside its own buffers, in MiB, by chip. The
+// other site knows a worker's chip but not its card, and must reserve the same.
+const reserves={intel_gpu_bmg_g21:512,intel_gpu_bmg_g31:512},defaultReserve=768;
 
-// `platform` is that of the machine which holds the card. Leave it out where only
-// a plan is checked.
-export function gpuCard(gpu,site,platform) {
-  if(gpu?.type!=='GPU'||/Laptop/.test(gpu.name)) return undefined;
-  return cards.find(c=>c.site===site&&(site==='windows'||!platform||(c.os??['linux']).includes(platform))&&(c.pci?c.pci.test(gpu.pciId):c.name.test(gpu.name)));
+// The llama.cpp worker and decoder compare the card's name with the one compiled
+// into native-backend.hpp. Say so before weights are loaded.
+const vulkanBuilds={win32:/RTX 5090(?!\d)/,linux:/R9700(?!\d)/};
+
+export function knownCard(gpu) {
+  return cards.find(c=>c.pci?c.pci.test(gpu?.pciId):c.name.test(gpu?.name));
 }
 
-// The choice is one entry of siteChoice, {backend: 'vulkan' or 'native'}.
-export function admitCard(gpu,site,device,{backend}={backend:'vulkan'},platform) {
-  const found=gpuCard(gpu,site,platform);
-  if(!found) throw Error('Expected the correct discrete GPU at '+device);
-  if(!found.workers.includes(backend))
-    throw Error(device+' ('+gpu.name+') is a '+found.card+' card. It needs --backend native');
-  return found;
+function requireDiscrete(gpu,device) {
+  if(gpu?.type==='IGPU') throw Error(device+' ('+gpu.name+') is an integrated GPU. It shares the computer\'s memory, '+
+    'so its free memory does not say whether the layers fit. Use a discrete GPU');
+  if(gpu?.type!=='GPU') throw Error('Expected a discrete GPU at '+device);
 }
 
-// The native library and the chip it reports must be the ones that the PCI ID or
-// the name stands for.
-export function checkNative(gpu,site,{backend,arch},platform) {
-  const found=gpuCard(gpu,site,platform);
-  if(!found) throw Error('Expected the correct discrete GPU at '+gpu.id);
+// The choice is one entry of siteChoice, {backend: 'vulkan' or 'native'}. The first
+// coordinator card also runs the decoder. `platform` is that of the machine which
+// holds the card. Leave it out where only a plan is checked.
+export function admitCard(gpu,device,{backend}={backend:'vulkan'},{platform,decoder=false}={}) {
+  requireDiscrete(gpu,device);
+  const known=knownCard(gpu),built=vulkanBuilds[platform];
+  if(built&&(backend==='vulkan'||decoder)&&(!built.test(gpu.name)||/Laptop/.test(gpu.name)))
+    throw Error(device+' ('+gpu.name+') cannot run '+(decoder?'the coordinator\'s decoder':'the Vulkan worker')+' of this release'+
+      (decoder?'. Choose another card with --coordinator-device':'. It needs --backend native'));
+  // A card without an entry is timed, and equal names count as one model.
+  return known??{card:gpu.name,measure:true};
+}
+
+// A known card must report the library and chip that its PCI ID or name stands for.
+// For any other card the library itself says whether it has kernels for the chip.
+export function checkNative(gpu,{backend,arch}) {
+  requireDiscrete(gpu,gpu?.id);
   if(typeof arch!=='string'||!arch.trim()) throw Error('Missing native architecture for '+gpu.id);
-  if(found.backend!==backend||(found.arch??arch)!==arch)
-    throw Error('Native device for '+gpu.id+' ('+gpu.name+') is '+backend+' '+arch+'. Expected '+found.backend+' '+(found.arch??''));
-  return found;
+  const known=knownCard(gpu);
+  if(known&&(known.backend!==backend||known.arch!==arch))
+    throw Error('Native device for '+gpu.id+' ('+gpu.name+') is '+backend+' '+arch+'. Expected '+known.backend+' '+known.arch);
+  return known??{card:gpu.name,measure:true};
+}
+
+// This chip ran complete sessions with this driver version and this very library.
+export function hasPassed(gpu,{backend,arch,driver,sha256}) {
+  const known=knownCard(gpu);
+  return known?.backend===backend&&known.arch===arch&&Boolean(known.passed?.some(([version,library])=>
+    library===sha256?.library&&driver?.startsWith(version)&&!/^\d/.test(driver.slice(version.length))));
 }
 
 // Bytes that the planner adds for a worker. The other site knows a worker only by
 // what it announced: its backend and, for a native one, the chip.
 export function runtimeReserve({backend,arch}={}) {
   if(!backend||['vulkan','unreported'].includes(backend)) return 0;
-  const found=cards.find(c=>c.backend===backend&&c.arch!==undefined&&c.arch===arch);
-  return (found?.reserve??defaultReserve)*2**20;
+  return (Object.hasOwn(reserves,arch??'')?reserves[arch]:defaultReserve)*2**20;
 }
 
 // Layers are shared out by speed. Without timings only equal cards may be

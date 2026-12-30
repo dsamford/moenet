@@ -15,6 +15,7 @@ import {qualitySuiteVersion,validateQualityCase} from './quality-cases.mjs';
 import {runSite,placementDevices,localWorkers} from './gpu-sites.mjs';
 import {layerTime,measuredLayers,peerWorkers,siteChoice,workerLabel,workerSummary} from '../runtime/wan/gpu-native.mjs';
 import {requireTimings} from '../runtime/wan/gpu-cards.mjs';
+import {testCards} from '../runtime/wan/gpu-selftest.mjs';
 import {draftKernels,decoderDirectory} from '../runtime/wan/cuda-coordinator.mjs';
 import {reader} from '../runtime/wan/transport.mjs';
 import {residentSettings,checkReuse,reviewResident,chooseAfterUnload} from './gpu-benchmark.mjs';
@@ -134,6 +135,17 @@ const defaultHead=({head},dir)=>head===gpuModel().head?join(home,'models',head.f
 
 const chosenWorkers=({backend,experts})=>({...(backend!==undefined&&{backend}),...(experts!==undefined&&{experts})});
 
+// Times cards of unknown speed. Returns a --layer-ms value, or undefined.
+async function measureLocal(state,workers,time,log) {
+  const kept=join(state,'layer-ms.local.json');
+  if(workers.some(w=>w.measure)) log('Checking the layer time of the local GPUs. The first time takes up to a few minutes.');
+  const measured=await measuredLayers(workers,existsSync(kept)?await json(kept):{},time);
+  if(!measured) return undefined;
+  await save(kept,measured.times);
+  log('Measured ms per routed layer for 8:16 rows '+measured.value);
+  return measured.value;
+}
+
 // Alpha.8 omitted batch limits. Alpha.9 added rows/depth but only supports
 // fixed drafts. Never infer rollback support from the prefill width.
 function peerLimits(batch) {
@@ -226,7 +238,7 @@ export async function control(state,message) {
   } finally {socket.destroy();}
 }
 
-export async function startServer(opts,{sendFiles=sendLayers,sendLayer=sendLayerFiles,run=runSite,probe=placementDevices,prepare=prepareCache,prepareLayers=prepareLayerCache,resolveLocal=localWorkers,log=console.log}={}) {
+export async function startServer(opts,{sendFiles=sendLayers,sendLayer=sendLayerFiles,run=runSite,probe=placementDevices,prepare=prepareCache,prepareLayers=prepareLayerCache,resolveLocal=localWorkers,testLocal=testCards,time=layerTime,log=console.log}={}) {
   const model=gpuModel(opts.profile),{id:profile}=model;
   const state=resolve(opts.state??defaultState);
   await privateDir(state);
@@ -255,7 +267,8 @@ export async function startServer(opts,{sendFiles=sendLayers,sendLayer=sendLayer
   // One format for each class of link. A run can choose others.
   const defaultFormats={wan:opts['wan-format'],lan:opts['lan-format']};
   for(const f of Object.values(defaultFormats)) phaseFormats(f);
-  const workers=(await resolveLocal(local)).map(workerSummary);
+  const resolved=await testLocal(await resolveLocal(local),join(state,'self-test.local.json'),{log}),workers=resolved.map(workerSummary);
+  const layerMs=opts['layer-ms']??await measureLocal(state,resolved,time,log);
   const cuda=process.env.MOENET_COORDINATOR==='cuda';
   if(cuda) {
     if(profile!=='mxfp4'||workers[0]?.backend!=='cuda') throw Error('CUDA coordinator requires a native CUDA worker and MXFP4');
@@ -537,7 +550,7 @@ export async function startServer(opts,{sendFiles=sendLayers,sendLayer=sendLayer
         const [local,remote]=await Promise.all([probe({...cfg,...choice}),get(read,120000)]);
         if(!Array.isArray(remote.devices)||remote.devices.length!==cfg.linuxDevices.length||
            remote.devices.some((d,i)=>d?.id!==cfg.linuxDevices[i])) throw Error('Wrong enrolled GPU order');
-        const costs=layerCosts(opts['layer-ms'],cards,rows);
+        const costs=layerCosts(layerMs,cards,rows);
         return {tokens:task.tokens,profile,devices:[...local.map(d=>({...d,layerMs:costs[d.id]})),...remote.devices].map((d,i)=>({...d,worker:[...workers,...remoteWorkers][i]})),outputCap:capacity,rows,draftMode,flexible:extended,fullCache,...(layers&&{layers}),returnHead:current.session.returnMode==='head'};
       }
       async function place(reload) {
@@ -696,7 +709,7 @@ async function dial(target,pin,keys,cacheOnly=false,localAddress=undefined) {
   } catch(e) {socket.destroy();throw e;}
 }
 
-export async function joinServer(opts,{receiveFiles=receiveLayers,receiveLayer=receiveLayerFiles,run=runSite,probe=placementDevices,prepare=prepareCache,prepareLayers=prepareLayerCache,resolveLocal=localWorkers,time=layerTime,log=console.log}={}) {
+export async function joinServer(opts,{receiveFiles=receiveLayers,receiveLayer=receiveLayerFiles,run=runSite,probe=placementDevices,prepare=prepareCache,prepareLayers=prepareLayerCache,resolveLocal=localWorkers,testLocal=testCards,time=layerTime,log=console.log}={}) {
   const model=gpuModel(opts.profile),{id:profile}=model;
   const modelDir=opts['model-dir']===undefined?undefined:resolve(opts['model-dir']);
   const state=resolve(opts.state??defaultState);
@@ -752,18 +765,8 @@ export async function joinServer(opts,{receiveFiles=receiveLayers,receiveLayer=r
   // Resolve before connecting. A worker that only syncs needs no GPU.
   const local={site:'linux',profile,linuxDevices:request.linuxDevices,...choice};
   siteChoice(local);
-  const resolved=opts['allow-inference']?await resolveLocal(local):undefined,workers=resolved?.map(workerSummary);
-  let layerMs=opts['layer-ms'];
-  if(resolved&&layerMs===undefined) {
-    const kept=join(state,'layer-ms.local.json');
-    if(resolved.some(w=>w.measure)) log('Checking the layer time of the local GPUs. The first time takes a few minutes.');
-    const measured=await measuredLayers(resolved,existsSync(kept)?await json(kept):{},time);
-    if(measured) {
-      await save(kept,measured.times);
-      layerMs=measured.value;
-      log('Measured ms per routed layer for 8:16 rows '+layerMs);
-    }
-  }
+  const resolved=opts['allow-inference']?await testLocal(await resolveLocal(local),join(state,'self-test.local.json'),{log}):undefined,workers=resolved?.map(workerSummary);
+  const layerMs=opts['layer-ms']??(resolved&&await measureLocal(state,resolved,time,log));
   const budget=await operatorBudget(state,opts['vram-limit'],{site:'linux',linuxDevices:request.linuxDevices});
   const links={bindings,peers:await operatorPeers(state,opts)};
   // With both addresses named, the system's own route decides which one is used.

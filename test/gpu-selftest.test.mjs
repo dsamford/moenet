@@ -1,0 +1,110 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import {mkdtemp,readFile,rm,stat,writeFile} from 'node:fs/promises';
+import {tmpdir} from 'node:os';
+import {join} from 'node:path';
+import {hasPassed} from '../runtime/wan/gpu-cards.mjs';
+import {peerWorkers,resolveWorkers,workerLabel,workerSummary} from '../runtime/wan/gpu-native.mjs';
+import {selfTest,systemDriver,testCards} from '../runtime/wan/gpu-selftest.mjs';
+
+const hash=c=>c.repeat(64),files=async()=>({worker:hash('a'),library:hash('b')});
+const site=linuxDevices=>({site:'linux',profile:'mxfp4',linuxDevices,backend:'native'});
+// Cards that nobody has entered anywhere, one for each library.
+const unknown=[
+  {id:'Vulkan0',name:'AMD Radeon RX 9999',type:'GPU',pciId:'1002:9999',deviceId:'0000:01:00.0',native:['hip','gfx1200','HIP 7.20',['dot','baseline']]},
+  {id:'Vulkan1',name:'NVIDIA GeForce RTX 3099 Laptop GPU',type:'GPU',pciId:'10de:9999',deviceId:'0000:02:00.0',driverVersion:'610.57.04',native:['cuda','sm_86','CUDA 13.3',['matrix','dot','baseline']]},
+  {id:'Vulkan2',name:'Intel(R) Arc(TM) A999',type:'GPU',pciId:'8086:9999',deviceId:'0000:03:00.0',native:['sycl','intel_gpu_dg2_g10','1.18.1',['matrix','baseline']]}];
+const inventory=async()=>({kind:'moenet-native-info-v1',backends:unknown.map(({name,deviceId,native:[backend,arch,driver,paths]})=>
+  ({backend,error:null,devices:[{index:0,name,arch,driver,paths,deviceId}]}))});
+const resolve=()=>resolveWorkers(site(unknown.map(g=>g.id)),async()=>unknown,{inventory,files});
+
+async function store(t) {
+  const dir=await mkdtemp(join(tmpdir(),'moenet-selftest-'));
+  t.after(()=>rm(dir,{recursive:true,maxRetries:3}));
+  return join(dir,'self-test.local.json');
+}
+
+test('an unknown card of every library is accepted after one self-test, and timed',async t=>{
+  const file=await store(t),workers=await resolve(),tested=[],lines=[];
+  assert.deepEqual(workers.map(w=>[w.backend,w.arch,w.path,w.measure]),[['hip','gfx1200','dot',true],['cuda','sm_86','matrix',true],['sycl','intel_gpu_dg2_g10','matrix',true]]);
+  const hooks={test:async w=>{tested.push(w.id);return 146;},files:async()=>({check:hash('c'),reference:hash('d')}),driver:async()=>'linux 7',log:l=>lines.push(l)};
+  const first=await testCards(workers,file,hooks);
+  assert.deepEqual([tested.length,...first.map(w=>w.tested)],[3,'here','here','here']);
+  assert.match(lines[0],/Testing Vulkan0 \(AMD Radeon RX 9999, hip gfx1200\).*once for each card, driver and library.*stops after 10 minutes/);
+  assert.match(workerLabel(first[1]),/, self-tested here$/);
+  assert.equal((await stat(file)).mode&0o077,0);
+  const again=async(change={},patch={})=>{
+    tested.length=0;
+    await testCards(workers.map(w=>w.id==='Vulkan1'?{...w,...change}:w),file,{...hooks,...patch});
+    return tested.join();
+  };
+  assert.equal(await again(),'');
+  // Each part of the combination counts, and an older pass never comes back.
+  for(const change of [{driver:'CUDA 13.4'},{path:'dot'},{pciId:'10de:9998'},{sha256:{worker:hash('a'),library:hash('e')}},{sha256:{worker:hash('e'),library:hash('b')}},
+    {driver:'CUDA 13.3',arch:'sm_89'}]) {
+    assert.equal(await again(change),'Vulkan1',JSON.stringify(change));
+    assert.equal(await again(change),'');
+  }
+  assert.equal(await again(),'Vulkan1');
+  assert.equal(await again({},{driver:async()=>'linux 8'}),'Vulkan0,Vulkan1,Vulkan2');
+  assert.equal(await again({},{files:async()=>({check:hash('c'),reference:hash('f')})}),'Vulkan0,Vulkan1,Vulkan2');
+  for(const broken of ['','{}','{"passed":[null,1,{}]}']) {
+    await writeFile(file,broken);
+    assert.equal(await again(),'Vulkan0,Vulkan1,Vulkan2');
+    assert.equal(await again(),'');
+  }
+});
+
+test('a failed self-test refuses the card and is never kept',async t=>{
+  const file=await store(t),workers=(await resolve()).slice(1,2);
+  const hooks={files:async()=>({check:hash('c'),reference:hash('d')}),driver:async()=>'x',log(){}};
+  for(let i=0;i<2;i++) await assert.rejects(testCards(workers,file,{...hooks,test:async()=>{throw Error('Self-test failed on Vulkan1');}}),/Self-test failed/);
+  await assert.rejects(readFile(file),/ENOENT/);
+  let args;
+  const run=(stdout,error)=>selfTest(workers[0],{bin:'/x',platform:'linux',run:async(_exe,a)=>{args=a;if(error) throw Object.assign(Error('exit'),error,{stdout});return {stdout};}});
+  assert.equal(await run('path matrix\nPASSED: 0 of 146 checks failed\n'),146);
+  assert.deepEqual(args,['--backend','cuda','--path','matrix','--device','0','--small','--no-speed']);
+  await assert.rejects(run('path matrix\n  block 3: 1.2e-01, limit 1e-03 FAIL\nFAILED: 1 of 146 checks failed\n',{code:2}),
+    /Self-test failed on Vulkan1 \(NVIDIA.*not used. block 3: 1.2e-01, limit 1e-03 FAIL \| FAILED: 1 of 146.*Repeat it with moenet-native-check --backend cuda/);
+  // Only the exact last line of a clean exit is a pass.
+  for(const [out,error] of [['',undefined],['PASSED: 0 of 0 checks failed\n',undefined],['PASSED: 0 of 146 checks failed\nmore\n',undefined],
+    ['PASSED: 0 of 146 checks failed\n',{code:'SIGSEGV'}],['',{code:'ENOENT'}],['path\n',{killed:true}]])
+    await assert.rejects(run(out,error),error?.killed?/no result after 600 s/:/Self-test failed/);
+});
+
+test('a self-test that never ends is given up',async()=>{
+  const [w]=await resolve(),started=Date.now();
+  await assert.rejects(selfTest(w,{bin:'/x',limitMs:1,run:()=>new Promise(()=>{})}),/no result after 0.001 s/);
+  assert.ok(Date.now()-started<10000);
+});
+
+test('only the chip, driver version and library that ran sessions skip the self-test',async t=>{
+  const gpu={id:'Vulkan0',name:'NVIDIA GeForce RTX 4090',type:'GPU',pciId:'10de:2684',backend:'cuda',arch:'sm_89',driver:'CUDA 13.3',path:'matrix',experts:'int8',
+    sha256:{worker:hash('a'),library:'a4c3e338c9978f1fbde679ebf5e9d45a66e1089804893c6bad7efc58ad267bc2'}};
+  assert.equal(hasPassed(gpu,gpu),true);
+  const never=async()=>assert.fail('unexpected test');
+  assert.equal((await testCards([gpu],await store(t),{test:never,files:never}))[0].tested,'known');
+  for(const change of [{driver:'CUDA 14.0'},{driver:'CUDA 130.1'},{driver:''},{sha256:{library:hash('b')}},{arch:'sm_90'},{backend:'hip'},
+    {pciId:'10de:2685'},{pciId:'10de:2c02',arch:'sm_120'}])
+    assert.equal(hasPassed({...gpu,...change},{...gpu,...change}),false,JSON.stringify(change));
+  // A Vulkan worker and the MI50, which no session has used, get no such mark.
+  assert.deepEqual(await testCards([{id:'Vulkan0',backend:'vulkan'}],'/none',{test:never,files:never}),[{id:'Vulkan0',backend:'vulkan'}]);
+  assert.equal(hasPassed({pciId:'1002:66a1'},{backend:'hip',arch:'gfx906',driver:'HIP 7.16',sha256:{library:hash('a')}}),false);
+});
+
+test('peers exchange the result as an optional word, and nothing else about the test',async()=>{
+  const [,w]=await resolve(),sent=workerSummary({...w,tested:'here'});
+  assert.deepEqual(Object.keys(sent).sort(),['arch','backend','driver','experts','id','path','sha256','tested']);
+  assert.equal(peerWorkers([sent],['Vulkan1'],'mxfp4')[0].tested,'here');
+  const {tested,...older}=sent;
+  assert.deepEqual(peerWorkers([older],['Vulkan1'],'mxfp4'),[older]);
+  for(const bad of ['yes',1,null,'toString']) assert.deepEqual(peerWorkers([{...sent,tested:bad}],['Vulkan1'],'mxfp4').map(({tested:t,...x})=>[t,x]),[[undefined,older]]);
+});
+
+test('the system driver is named without running a program',async()=>{
+  const nv={name:'NVIDIA GeForce'},system=()=>'7.0.0',missing=async()=>{throw Error();};
+  assert.equal(await systemDriver({...nv,driverVersion:'610.57'},{platform:'win32',system}),'610.57');
+  assert.equal(await systemDriver(nv,{platform:'linux',read:async()=>'610.57.04\n',system}),'module 610.57.04');
+  assert.equal(await systemDriver(nv,{platform:'linux',read:missing,system}),'linux 7.0.0');
+  assert.equal(await systemDriver({name:'AMD Radeon'},{platform:'linux',read:missing,system}),'linux 7.0.0');
+});

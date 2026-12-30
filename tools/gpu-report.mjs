@@ -347,8 +347,8 @@ export function render(report) {
       })])]));
   }
   const cards=sites.flatMap(p=>p.gpus.map(g=>({p,g})));
-  if(cards.length) out.push('Cards, memory in GiB (request start / peak / end), sensors as medians',...columns([['','site','worker','layers','memory','MHz','C','W','busy','late shaders'],
-    ...cards.map(({p,g})=>['W'+g.index+' '+(g.name??g.device),p.site,g.backend?g.backend+(g.path?' '+g.path:''):'-',g.layers??'-',
+  if(cards.length) out.push('Cards, memory in GiB (request start / peak / end), sensors as medians',...columns([['','site','worker','checked','layers','memory','MHz','C','W','busy','late shaders'],
+    ...cards.map(({p,g})=>['W'+g.index+' '+(g.name??g.device),p.site,g.backend?g.backend+(g.path?' '+g.path:''):'-',{known:'known card',here:'self-tested here'}[g.tested]??'-',g.layers??'-',
       [g.usedBytes?.start,g.usedBytes?.peak,g.usedBytes?.end].map(gib).join(' / '),f(g.coreMHz?.p50,0),f(g.celsius?.p50,0),f(g.watts?.p50,0),
       g.busyPercent?f(g.busyPercent.p50,0)+'%':'-',g.lateShaders??'-'])]));
   if(links.length) out.push('Links',...columns([['','round trip start','end','up Mb/s','down Mb/s','TCP RTT ms','TCP min ms','retransmits','data segments','out of order'],

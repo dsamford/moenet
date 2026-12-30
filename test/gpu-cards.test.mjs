@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import {admitCard,checkNative,gpuCard,requireTimings,runtimeReserve} from '../runtime/wan/gpu-cards.mjs';
+import {admitCard,checkNative,knownCard,requireTimings,runtimeReserve} from '../runtime/wan/gpu-cards.mjs';
 import {deviceMemory} from '../runtime/wan/gpu-memory.mjs';
 import {gpuPlan} from '../tools/gpu-plan.mjs';
 import {checkInventory} from '../tools/gpu-sites.mjs';
@@ -10,25 +10,37 @@ import {layerCosts} from '../tools/gpu-registration.mjs';
 const vega=(id,pciId,name='AMD Radeon Graphics (RADV VEGA20)')=>({id,name,type:'GPU',pciId,deviceId:'0000:0'+(+id.slice(6)+1)+':00.0'});
 const r9700={id:'Vulkan1',name:'AMD Radeon AI PRO R9700 (RADV GFX1201)',type:'GPU',pciId:'1002:7551',deviceId:'0000:09:00.0'};
 
-test('cards are known by product name or PCI ID, and others are refused',()=>{
+test('a card is known by product name or PCI ID, and any other discrete GPU is admitted under its own name',()=>{
   for(const pci of ['1002:66a0','1002:66a1','1002:66a7','1002:66af'])
-    assert.equal(gpuCard(vega('Vulkan0',pci),'linux').card,'Vega 20');
-  assert.equal(gpuCard(r9700,'linux').card,'R9700');
-  for(const [gpu,site] of [[vega('Vulkan0','1002:687f'),'linux'],[vega('Vulkan0','10de:66a1'),'linux'],[vega('Vulkan0',undefined),'linux'],
-    [vega('Vulkan0','1002:66a1'),'windows'],[{...vega('Vulkan0','1002:66a1'),type:'IGPU'},'linux'],
-    [vega('Vulkan0',undefined,'AMD Instinct MI60 / MI50'),'linux'],[r9700,'windows'],[{...r9700,name:'AMD Radeon AI PRO R97000'},'linux']])
-    assert.throws(()=>admitCard(gpu,site,gpu.id,{backend:'native'}),/correct discrete GPU/);
+    assert.equal(knownCard(vega('Vulkan0',pci)).card,'Vega 20');
+  assert.equal(knownCard(r9700).card,'R9700');
+  for(const gpu of [vega('Vulkan0','1002:687f'),vega('Vulkan0','10de:66a1'),vega('Vulkan0',undefined),
+    vega('Vulkan0',undefined,'AMD Instinct MI60 / MI50'),{...r9700,name:'AMD Radeon AI PRO R97000'},nvidia('RTX 5090 D','10de:2b87'),nvidia('RTX 5090 Laptop GPU')]) {
+    assert.equal(knownCard(gpu),undefined);
+    assert.deepEqual(admitCard(gpu,gpu.id,{backend:'native'}),{card:gpu.name,measure:true});
+  }
+  assert.throws(()=>admitCard({...r9700,type:'IGPU'},'Vulkan1',{backend:'native'}),/integrated GPU.*free memory/);
+  for(const gpu of [undefined,{...r9700,type:'CPU'}]) assert.throws(()=>admitCard(gpu,'Vulkan1',{backend:'native'}),/Expected a discrete GPU at Vulkan1/);
 });
 
-test('Vega 20 has native kernels only, and the choice is never changed for the operator',()=>{
+test('the llama.cpp worker and decoder still need the card compiled into them',()=>{
+  const vulkan={backend:'vulkan'},native={backend:'native'},rtx5090=nvidia('RTX 5090');
   const gpu=vega('Vulkan0','1002:66a1');
-  assert.throws(()=>admitCard(gpu,'linux','Vulkan0',{backend:'vulkan'}),/needs --backend native/);
-  assert.equal(admitCard(gpu,'linux','Vulkan0',{backend:'native'}).arch,'gfx906');
-  assert.equal(admitCard(r9700,'linux','Vulkan1',{backend:'vulkan'}).card,'R9700');
-  assert.throws(()=>checkNative(gpu,'linux',{backend:'hip',arch:'gfx900'}),/Expected hip gfx906/);
-  assert.throws(()=>checkNative(gpu,'linux',{backend:'sycl',arch:'gfx906'}),/Expected hip gfx906/);
-  assert.throws(()=>checkNative({...gpu,pciId:undefined},'linux',{backend:'hip',arch:'gfx906'}),/correct discrete GPU/);
-  assert.equal(checkNative(gpu,'linux',{backend:'hip',arch:'gfx906'}).card,'Vega 20');
+  assert.throws(()=>admitCard(gpu,'Vulkan0',vulkan,{platform:'linux'}),/cannot run the Vulkan worker.*needs --backend native/);
+  assert.equal(admitCard(gpu,'Vulkan0',native,{platform:'linux'}).arch,'gfx906');
+  assert.equal(admitCard(r9700,'Vulkan1',vulkan,{platform:'linux'}).card,'R9700');
+  assert.equal(admitCard(rtx5090,'Vulkan0',native,{platform:'win32',decoder:true}).card,'RTX 5090');
+  assert.throws(()=>admitCard(rtx4090,'Vulkan0',native,{platform:'win32',decoder:true}),/cannot run the coordinator's decoder.*--coordinator-device/);
+  assert.throws(()=>admitCard(nvidia('RTX 5090 Laptop GPU'),'Vulkan0',vulkan,{platform:'win32'}),/cannot run the Vulkan worker/);
+});
+
+test('a known card must report its own library and chip',()=>{
+  const gpu=vega('Vulkan0','1002:66a1');
+  assert.throws(()=>checkNative(gpu,{backend:'hip',arch:'gfx900'}),/Expected hip gfx906/);
+  assert.throws(()=>checkNative(gpu,{backend:'sycl',arch:'gfx906'}),/Expected hip gfx906/);
+  assert.throws(()=>checkNative({...gpu,type:'IGPU'},{backend:'hip',arch:'gfx906'}),/integrated GPU/);
+  assert.equal(checkNative(gpu,{backend:'hip',arch:'gfx906'}).card,'Vega 20');
+  assert.deepEqual(checkNative({...gpu,pciId:undefined},{backend:'hip',arch:'gfx906'}),{card:gpu.name,measure:true});
 });
 
 test('Linux reads the PCI ID of the listed card, and a hidden one is no error',async()=>{
@@ -50,29 +62,25 @@ test('32 GB holds the 14 layers of a single card, 16 GB holds half of them',()=>
   assert.equal(checkInventory(inventory(card('Vulkan0',31.5)),site(['Vulkan0']),one)[0].card,'Vega 20');
   assert.throws(()=>checkInventory(inventory(card('Vulkan0',15.5)),site(['Vulkan0']),one),/Insufficient GPU memory/);
   assert.equal(checkInventory(inventory(card('Vulkan0',15.5),card('Vulkan1',15.5)),site(['Vulkan0','Vulkan1']),two).length,2);
-  assert.throws(()=>checkInventory(inventory(card('Vulkan0',31.5)),{...site(['Vulkan0']),backend:undefined},one),/--backend native/);
+  assert.throws(()=>checkInventory(inventory(card('Vulkan0',31.5)),{...site(['Vulkan0']),backend:undefined},one,'linux'),/--backend native/);
 });
 
 const nvidia=(name,pciId)=>({id:'Vulkan0',name:'NVIDIA GeForce '+name,type:'GPU',pciId,deviceId:'0000:01:00.0'});
 const rtx5080=nvidia('RTX 5080','10de:2c02'),rtx4090=nvidia('RTX 4090','10de:2684');
-test('NVIDIA worker cards are known by PCI ID, on the systems named for them',()=>{
-  for(const [gpu,platform,card] of [[rtx5080,'linux','RTX 5080'],[rtx5080,'win32','RTX 5080'],[rtx5080,undefined,'RTX 5080'],[rtx4090,'linux','RTX 4090']])
-    assert.equal(admitCard(gpu,'linux','Vulkan0',{backend:'native'},platform).card,card);
-  assert.throws(()=>admitCard(rtx5080,'linux','Vulkan0',{backend:'vulkan'},'win32'),/RTX 5080 card. It needs --backend native/);
-  // Laptop and D models, a hidden PCI ID, and cards that never ran on Windows as a worker.
-  for(const [gpu,platform] of [[nvidia('RTX 5080 Laptop GPU','10de:2c19'),'linux'],[nvidia('RTX 5080 Laptop GPU','10de:2c02'),'linux'],
-    [nvidia('RTX 4090 D','10de:2685'),'linux'],[nvidia('RTX 5080',undefined),'win32'],[rtx4090,'win32'],[r9700,'win32']])
-    assert.equal(gpuCard(gpu,'linux',platform),undefined);
-  assert.equal(gpuCard(rtx5080,'windows'),undefined);
-  assert.throws(()=>checkNative(rtx5080,'linux',{backend:'cuda',arch:'sm_89'},'win32'),/Expected cuda sm_120/);
+test('NVIDIA cards are told apart by PCI ID on both systems',()=>{
+  for(const platform of ['linux','win32',undefined]) for(const [gpu,card] of [[rtx5080,'RTX 5080'],[rtx4090,'RTX 4090'],[nvidia('RTX 5080 Laptop GPU','10de:2c19'),'NVIDIA GeForce RTX 5080 Laptop GPU']])
+    assert.equal(admitCard(gpu,'Vulkan0',{backend:'native'},{platform}).card,card);
+  for(const gpu of [nvidia('RTX 4090 D','10de:2685'),nvidia('RTX 5080',undefined)]) assert.equal(knownCard(gpu),undefined);
+  assert.throws(()=>checkNative(rtx5080,{backend:'cuda',arch:'sm_89'}),/Expected cuda sm_120/);
   assert.equal(runtimeReserve({backend:'cuda',arch:'sm_120'}),768*2**20);
 });
 
 test('Windows reads the PCI ID from the NVIDIA utility, and only for its own card',async()=>{
   const {pciId,...listed}=rtx5080,info={kind:'moenet-vulkan-info-v1',devices:[{...listed,freeBytes:15*2**30,totalBytes:16*2**30}]};
   const read=text=>deviceMemory(info,{platform:'win32',smi:async()=>text}).then(i=>i.devices[0]);
-  const gpu=await read('00000000:02:00.0, 9, 0x268410DE\r\n00000000:01:00.0, 14600, 0x2C0210DE\r\n');
-  assert.deepEqual([gpu.pciId,gpu.freeBytes],[pciId,14600*2**20]);
+  const gpu=await read('00000000:02:00.0, 9, 0x268410DE, 610.57\r\n00000000:01:00.0, 14600, 0x2C0210DE, 610.74\r\n');
+  assert.deepEqual([gpu.pciId,gpu.freeBytes,gpu.driverVersion],[pciId,14600*2**20,'610.74']);
+  assert.equal('driverVersion' in await read('00000000:01:00.0, 14600, 0x2C0210DE, [N/A]'),false);
   for(const text of ['','00000000:01:00.0, 14600','00000000:01:00.0, 14600, [N/A]','00000000:02:00.0, 14600, 0x2C0210DE'])
     assert.equal('pciId' in await read(text),false);
 });
@@ -87,9 +95,9 @@ test('a 16 GB card takes eight layers without a desktop, and is refused nine',()
 });
 
 test('a missing NVIDIA driver library is named',async()=>{
-  const files=async()=>({worker:'a',library:'b'}),platform='win32';
-  const run=cuda=>resolveWorkers(site(['Vulkan0']),async()=>[rtx5080],{platform,files,inventory:async()=>({backends:[{backend:'cuda',...cuda}]})});
-  await assert.rejects(run({error:'library missing, or its GPU runtime is not installed',devices:[]}),e=>/NVIDIA driver 580 or newer/.test(e.message)&&!/--backend vulkan/.test(e.message));
+  const files=async()=>({worker:'a',library:'b'});
+  const run=cuda=>resolveWorkers(site(['Vulkan0']),async()=>[rtx5080],{files,inventory:async()=>({backends:[{backend:'cuda',...cuda}]})});
+  await assert.rejects(run({error:'library missing, or its GPU runtime is not installed',devices:[]}),/NVIDIA driver 580 or newer/);
   const [worker]=await run({error:null,devices:[{index:0,name:'x',arch:'sm_120',driver:'CUDA 13.3',paths:['matrix','dot','baseline','fp4'],deviceId:rtx5080.deviceId}]});
   assert.deepEqual([worker.backend,worker.path,worker.experts,worker.measure],['cuda','matrix','int8',true]);
 });
@@ -156,10 +164,9 @@ test('an Arc Pro B50 runs the SYCL worker beside a HIP card',async()=>{
   assert.deepEqual(workers.map(w=>[w.id,w.backend,w.index,w.path,w.sha256.library]),[['Vulkan0','sycl',0,'matrix','sycl'],['Vulkan1','hip',0,'matrix','hip']]);
   const measured=await measuredLayers(workers,{},async w=>w.backend==='sycl'?{ms8:3,ms16:5}:{ms8:1,ms16:1.5});
   assert.equal(measured.value,'Vulkan0=3:5,Vulkan1=1:1.5');
-  assert.throws(()=>admitCard(b50,'linux','Vulkan0',{backend:'vulkan'}),/Arc Pro B50 card. It needs --backend native/);
-  // A B60 or another Arc card is not admitted by its likeness.
-  for(const pciId of ['8086:e211','8086:e222',undefined]) assert.equal(gpuCard({...b50,pciId},'linux'),undefined);
-  assert.equal(gpuCard(b50,'windows'),undefined);
+  assert.throws(()=>admitCard(b50,'Vulkan0',{backend:'vulkan'},{platform:'linux'}),/B50.*needs --backend native/);
+  // A B60 or another Arc card is not taken for one of them.
+  for(const pciId of ['8086:e211','8086:e222',undefined]) assert.equal(knownCard({...b50,pciId}),undefined);
 });
 
 test('an Arc Pro B70 and a B50 are told apart by PCI address and chip',async()=>{
@@ -171,7 +178,6 @@ test('an Arc Pro B70 and a B50 are told apart by PCI address and chip',async()=>
   const workers=await run(native(0,'intel_gpu_bmg_g31',b70.deviceId),native(1,'intel_gpu_bmg_g21',b50.deviceId));
   assert.deepEqual(workers.map(w=>[w.id,w.index,w.arch,w.measure]),[['Vulkan0',1,'intel_gpu_bmg_g21',true],['Vulkan1',0,'intel_gpu_bmg_g31',true]]);
   await assert.rejects(run(native(0,'intel_gpu_bmg_g21',b70.deviceId),native(1,'intel_gpu_bmg_g21',b50.deviceId)),/Expected sycl intel_gpu_bmg_g31/);
-  assert.throws(()=>admitCard(b70,'linux','Vulkan1',{backend:'vulkan'}),/Arc Pro B70 card. It needs --backend native/);
 });
 
 test('missing native architecture never bypasses chip and backend validation',async()=>{
@@ -187,7 +193,7 @@ test('missing native architecture never bypasses chip and backend validation',as
         /Missing native architecture for Vulkan0/);
     }
     // CUDA cards are identified by name but still require a reported architecture.
-    assert.throws(()=>checkNative({id:'Vulkan0',type:'GPU',name:'RTX 5090'},'windows',
+    assert.throws(()=>checkNative({id:'Vulkan0',type:'GPU',name:'RTX 5090'},
       {backend:'cuda',arch}),/Missing native architecture/);
   }
 });
@@ -195,6 +201,6 @@ test('missing native architecture never bypasses chip and backend validation',as
 test('a missing Intel runtime is named, and never affects another card',async()=>{
   const files=async()=>({worker:'a',library:'b'}),inventory=async()=>both('library missing, or its GPU runtime is not installed');
   await assert.rejects(resolveWorkers(site(['Vulkan0']),async()=>[b50],{inventory,files}),e=>
-    /sycl: library missing.*intel-oneapi-compiler-dpcpp-cpp-runtime-2026\.2/.test(e.message)&&!/cuda|--backend vulkan/.test(e.message));
+    /sycl: library missing.*intel-oneapi-compiler-dpcpp-cpp-runtime-2026\.2/.test(e.message)&&!/cuda/.test(e.message));
   assert.equal((await resolveWorkers(site(['Vulkan1']),async()=>[r9700],{inventory,files}))[0].backend,'hip');
 });
