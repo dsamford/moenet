@@ -29,7 +29,11 @@ export async function lockWorker(state,use,{touchMs=2000,watchMs=10000,log=conso
     let owner;
     try {owner=JSON.parse(text);} catch {} // It may still be writing.
     if(mine.has(owner?.token)) throw taken(owner);
-    if(!(owner?.host===hostname()&&Number.isSafeInteger(owner.pid)&&!alive(owner.pid))) {
+    // A live local owner may be blocked in a slow synchronous GPU call. Missing
+    // a heartbeat is not permission to take its cards.
+    if(owner?.host===hostname()&&Number.isSafeInteger(owner.pid)&&owner.pid>0) {
+      if(alive(owner.pid)) throw taken(owner);
+    } else {
       log('Another worker used this state folder. Checking whether it still runs.');
       let now;
       for(const end=performance.now()+watchMs;performance.now()<end;) {

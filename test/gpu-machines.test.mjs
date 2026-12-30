@@ -2,6 +2,9 @@
 // with the real server, worker and site runner. The GPUs and the decoder are
 // stand-ins, the model files are empty and have only their size.
 import test from 'node:test';
+import {execFile} from 'node:child_process';
+import {promisify} from 'node:util';
+import {fileURLToPath} from 'node:url';
 import {placeholder} from './gpu-placeholder.mjs';
 import assert from 'node:assert/strict';
 import {createHash} from 'node:crypto';
@@ -660,7 +663,7 @@ function flashParts(calls,fault={}) {
         if(!i) await fault.pause?.();
       }
       decoder.end();
-      return {route:await route};
+      return {route:await route,...(fault.coverage&&{coverage:fault.coverage})};
     }
   });
 }
@@ -676,7 +679,7 @@ async function flashLab(t,fault={},options={formats:{wan:'int8',lan:'float32'}},
   await save();
   const worker=(extra={},name='one')=>{
     const job=joinFlash({state:join(l.root,name),config:{site:'lab',coordinator:false,modelDir:l.root,approvedFingerprint:fingerprint,...extra},snapshot:flashSnapshot,options:settings},
-      {beating,log(){},run:(c,s,o,x)=>runFlashSite(c,s,o,{...x,...parts('lab')})});
+      {beating,log(){},marks:fault.flashMarks,run:(c,s,o,x)=>runFlashSite(c,s,o,{...x,...parts('lab')})});
     job.catch(()=>{});
     return job;
   };
@@ -687,7 +690,7 @@ async function flashLab(t,fault={},options={formats:{wan:'int8',lan:'float32'}},
     assert.fail('Flash worker did not get '+wanted+'\n'+l.logs.slice(-8).join('\n'));
   };
   const logged=async pattern=>{for(let i=0;i<1000;i++) {if(l.logs.some(x=>pattern.test(x))) return;await delay(10);}assert.fail('No line '+pattern+'\n'+l.logs.slice(-8).join('\n'));};
-  return {...l,id,calls,save,worker,runFlash:run,ready,logged,fingerprint};
+  return {...l,id,calls,save,worker,runFlash:run,ready,logged,fingerprint,route,local};
 }
 
 test('Nano and Flash take turns on one server, port and enrollment, without a restart',async t=>{
@@ -721,6 +724,8 @@ test('Nano and Flash take turns on one server, port and enrollment, without a re
   const theirs=await limit(flash,15000);
   await l.logged(/Finished Flash session/);
   const ours=await report();
+  assert.equal(ours.completed,true);
+  assert.equal((await control(l.state,{command:'flash-status',id:ours.runId})).status,'completed');
   for(const r of [ours,theirs]) assert.deepEqual([r.fingerprint,r.route.frames,r.link.class,r.link.format],[l.fingerprint,4,'internet','int8']);
   assert.ok(ours.route.received<4*flashCodec.wireSize(8,true,'float32')+4*flashCodec.wireSize(8,false,'float32'));
   assert.equal(l.calls.filter(c=>/^lab opens/.test(c)).length,10);
@@ -826,6 +831,7 @@ test('a revoked, silent or interrupted Flash worker ends the session, and the se
   await l.ready();
   await l.runFlash();
   await l.logged(/Flash session failed. Decoder failed/);
+  assert.equal(l.server.status().flashRun.status,'failed');
   await assert.rejects(limit(job,15000),/EOF|closed|reset/i);
   assert.equal(l.calls.filter(c=>/^lab closes/.test(c)).length,10);
   stop=false;
@@ -1066,4 +1072,78 @@ for(const error of ['unverified address','warm-up failure']) test('planning uses
   const [report]=await l.reports('server');
   assert.equal(report.status,'ok');
   assert.equal(report.links.find(x=>x.from===1&&x.to===2).path,'relay');
+});
+
+test('overlapping physical GPU marks block distinct Nano and Flash enrollments before model loading',async t=>{
+  const ids=Array.from({length:10},(_,i)=>i.toString().padStart(32,'0'));
+  let claims=ids;
+  const l=await flashLab(t,{flashMarks:async({boundCards})=>{
+    assert.deepEqual(boundCards.map(c=>c.pci),flashSnapshot.sites[1].devices.map(c=>c.pci));
+    return claims;
+  }},undefined,{marks:name=>name==='coordinator'?['a'.repeat(32)]:[ids.at(-1)]});
+  const two=await l.enroll('two');
+  assert.notEqual(l.id,two);
+  await files(l.place('two'),all);
+  claims=['a'.repeat(32)];
+  await assert.rejects(l.worker(),/already in use by the coordinator/);
+  claims=ids;
+  const nano=l.start('two');
+  await l.until(two,'ready');
+  await assert.rejects(l.worker(),/already in use by machine/);
+  assert.deepEqual(l.calls,[]);
+  await l.run(1,{id:two});
+  await l.until(two,'resident');
+  await control(l.state,{command:'release',id:two});
+  await limit(nano,15000);
+  await l.until(two,'offline');
+  const flash=l.worker();
+  await l.ready();
+  await assert.rejects(l.start('two'),/already in use by a Flash route/);
+  await assert.rejects(l.worker({},'two'),/already in use by a Flash route/);
+  assert.equal(l.calls.filter(c=>/^lab opens/.test(c)).length,10);
+  assert.ok(!JSON.stringify(l.server.status()).includes(ids.at(-1)));
+  await l.runFlash();
+  assert.equal((await limit(flash,15000)).route.frames,4);
+});
+
+test('Moenet Flash CLI waits for a final capacity verdict and keeps a partial report',async t=>{
+  const coverage={filled:false,mtpExercised:true};
+  const l=await flashLab(t,{coverage});
+  const invoke=(...args)=>promisify(execFile)(process.execPath,
+    [fileURLToPath(new URL('../tools/gpu-cli.mjs',import.meta.url)),...args,'--state',l.state],
+    {timeout:30000,windowsHide:true});
+  await l.save({fillContextFromPrefix:true});
+  for(const [i,filled,mtpExercised] of [[1,false,true],[2,true,false],[3,true,true]]) {
+    Object.assign(coverage,{filled,mtpExercised});
+    const job=l.worker(),out=join(l.root,'result'+i+'.json');
+    await l.ready();
+    const cmd=invoke('flash','run',l.route,l.local,'--out',out,'--wait');
+    if(i===3) assert.equal(JSON.parse((await cmd).stdout).status,'completed');
+    else await assert.rejects(cmd,/incomplete/);
+    await limit(job,15000);
+    const r=JSON.parse(await readFile(out,'utf8'));
+    const {flashRun}=JSON.parse((await invoke('list')).stdout);
+    assert.equal(r.completed,i===3);
+    assert.deepEqual(r.coverage,coverage);
+    assert.equal(flashRun.id,r.runId);
+    assert.equal(flashRun.status,i===3?'completed':'incomplete');
+  }
+});
+
+test('shutdown waits for Flash startup to release its resources',async t=>{
+  const hold=Promise.withResolvers(),entered=Promise.withResolvers();
+  const l=await flashLab(t,{admit:async()=>{entered.resolve();await hold.promise;}});
+  const worker=l.worker();
+  await l.ready();
+  await l.runFlash();
+  await limit(entered.promise,10000);
+  let closed=false;
+  const closing=l.server.close().then(()=>{closed=true;});
+  try {
+    await assert.rejects(limit(worker,10000),/closed|reset|EOF|lost/i);
+    assert.equal(closed,false);
+  } finally {hold.resolve();}
+  await limit(closing,10000);
+  assert.equal(l.server.status().flashRun.status,'failed');
+  assert.ok(l.calls.some(x=>x.startsWith('coordinator closes')));
 });

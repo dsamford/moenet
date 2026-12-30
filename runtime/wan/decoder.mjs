@@ -249,7 +249,7 @@ export function checkPrefill(ready,pipeline,warmup,rows) {
   if((ready.warmup??false)!==warmup) throw Error('Native decoder did not confirm the requested warm-up setting');
 }
 
-export async function openDecoder(file,threads,cluster,head,inputs=prompts,context=4096,{demand=false,longCheck=false,prefixCheck,strictDevice,card,cuda,pipeline=1,returnHead=false,warmup=false,warmPrefix=0,rows=defaultRows,maxDraft=mtp.width,sendAhead=false,headLimit=mtp.bytes,observe,replayLab=false,flashBin}={}) {
+export async function openDecoder(file,threads,cluster,head,inputs=prompts,context=4096,{demand=false,longCheck=false,prefixCheck,strictDevice,card,cuda,pipeline=1,returnHead=false,warmup=false,warmPrefix=0,rows=defaultRows,maxDraft=mtp.width,sendAhead=false,headLimit=mtp.bytes,observe,replayLab=false,flashBin,signal}={}) {
   contextSize(context);
   const strict=strictDevice!==undefined;
   if(gpuDraftWindow(maxDraft)!==mtp.width&&!strict) throw Error('Deep speculation needs strict GPU workers');
@@ -331,7 +331,8 @@ export async function openDecoder(file,threads,cluster,head,inputs=prompts,conte
   }
   if(pipeline>1) env.MOENET_PIPELINE=String(pipeline);
   if(rows!==defaultRows) env.MOENET_GPU_ROWS=String(rows);
-  const child=spawn(exe,[file,String(threads),...(head?[head]:[])],{env,stdio:'pipe',windowsHide:true});
+  signal?.throwIfAborted();
+  const child=spawn(exe,[file,String(threads),...(head?[head]:[])],{env,stdio:'pipe',windowsHide:true,signal});
   let diag='',busy=false;
   const closed=new Promise(res=>child.once('close',res));
   child.on('error',e=>{diag+=e.message;});

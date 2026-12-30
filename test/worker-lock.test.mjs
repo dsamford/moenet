@@ -56,3 +56,13 @@ test('a running worker in another process keeps the folder, a killed one does no
   await writeFile(file,'');
   await (await lockWorker(dir,'Flash',quick))();
 });
+
+test('a live local owner keeps its lock even if it missed a heartbeat',async t=>{
+  const {dir,file}=await folder(t);
+  const held=await lockWorker(dir,'Nano',quick);
+  const owner=await readFile(file,'utf8');
+  await held();
+  await writeFile(file,owner);
+  await assert.rejects(lockWorker(dir,'Flash',{...quick,watchMs:100}),/already runs a Nano worker/);
+  assert.equal(await readFile(file,'utf8'),owner);
+});

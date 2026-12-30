@@ -129,12 +129,14 @@ export async function writeAll(handle, chunk, position=null) {
     i+=bytesWritten;
   }
 }
-export async function checkFile(file,bytes,sha256,buffer) {
+export async function checkFile(file,bytes,sha256,buffer,signal) {
+  signal?.throwIfAborted();
   const fd=await open(file,'r');
   try {
     if((await fd.stat()).size!==bytes) throw Error('Partition byte count mismatch: '+file);
     const h=sha();
     for(let i=0;i<bytes;) {
+      signal?.throwIfAborted();
       const {bytesRead}=await fd.read(buffer,0,Math.min(buffer.length,bytes-i),i);
       if(!bytesRead) throw Error('Short partition read: '+file);
       h.update(buffer.subarray(0,bytesRead)); i+=bytesRead;

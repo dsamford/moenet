@@ -60,10 +60,11 @@ export function siteChoice(config) {
 }
 
 // List native devices without loading a model.
-export async function nativeInventory(bin=gpuBin()) {
+export async function nativeInventory(bin=gpuBin(),signal) {
+  signal?.throwIfAborted();
   const exe=join(bin,nativeWorker());
   if(!existsSync(exe)) throw Error('This installation has no native GPU worker. Use --backend vulkan');
-  const {stdout}=await promisify(execFile)(exe,['--devices'],{windowsHide:true,timeout:60000,env:nativeEnvironment()});
+  const {stdout}=await promisify(execFile)(exe,['--devices'],{windowsHide:true,timeout:60000,env:nativeEnvironment(),signal});
   const info=JSON.parse(stdout);
   if(info?.kind!=='moenet-native-info-v1'||!Array.isArray(info.backends)) throw Error('Invalid native GPU inventory');
   return info;

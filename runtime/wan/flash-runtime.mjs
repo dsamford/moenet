@@ -60,13 +60,13 @@ export function flashFilesForSite(m,session,index) {
 }
 
 // The separately shared SHA pins partition digests, not just source headers.
-export async function verifyFlashSite(dir,session,index) {
-  const bytes=await readFile(join(dir,'flash-layout.json'));
+export async function verifyFlashSite(dir,session,index,signal) {
+  const bytes=await readFile(join(dir,'flash-layout.json'),{signal});
   if(hash(bytes)!==session.manifestSha256) throw Error('Flash manifest does not match the trusted hash');
   const m=checkFlashManifest(JSON.parse(bytes));
   const files=flashFilesForSite(m,session,index);
   const buf=Buffer.allocUnsafe(8*1024*1024);
-  for(const f of files) await checkFile(join(dir,f.file),f.bytes,f.sha256,buf);
+  for(const f of files) await checkFile(join(dir,f.file),f.bytes,f.sha256,buf,signal);
   return m;
 }
 
@@ -95,12 +95,12 @@ export function checkFlashBudget(cards,workers,gpus,inventory,caps={}) {
 }
 
 // Bind local physical PCI addresses a second time after model hashing.
-export async function flashProbe({bin,site,vramLimit,devices},coordinator) {
+export async function flashProbe({bin,site,vramLimit,devices},coordinator,signal) {
   const info=join(bin,'moenet-vulkan-info'+(process.platform==='win32'?'.exe':''));
-  const {stdout}=await promisify(execFile)(info,[],{windowsHide:true,timeout:60000,env:nativeEnvironment()});
+  const {stdout}=await promisify(execFile)(info,[],{windowsHide:true,timeout:60000,env:nativeEnvironment(),signal});
   const table=JSON.parse(stdout);
   if(table?.kind!=='moenet-vulkan-info-v1') throw Error('Bad Flash Vulkan probe');
-  return flashInventory({site,vramLimit,devices},coordinator,(await deviceMemory(table)).devices,await nativeInventory(bin));
+  return flashInventory({site,vramLimit,devices},coordinator,(await deviceMemory(table)).devices,await nativeInventory(bin,signal));
 }
 
 // Keep the Flash roster restricted to its supported shapes. The general
@@ -207,15 +207,14 @@ export function flashAllocations(cards,stages,budgets,decoder) {
   });
 }
 
-async function openStage(bin,spec,session,d,move) {
+async function openStage(bin,spec,session,d,move,signal,onExit) {
   const {args,env,w,blocks}=spec;
+  signal?.throwIfAborted();
   const child=spawn(join(bin,nativeWorker()),args,{env,windowsHide:true,stdio:'pipe'});
   const read=reader(child.stdout,true);
   const opened=Promise.withResolvers();
-  const exited=new Promise(resolve=>{
-    child.once('error',e=>resolve(e.message));
-    child.once('close',code=>resolve(code));
-  });
+  const exited=new Promise(resolve=>child.once('close',resolve));
+  child.on('error',e=>{diag+=e.message;});
   child.stdin.on('error',()=>{});
   const evidence=[],allocated=Promise.withResolvers();
   let diag='',memory;
@@ -228,17 +227,25 @@ async function openStage(bin,spec,session,d,move) {
     diag=(diag+line+'\n').slice(-2048);
   });
   async function close(){
+    if(onExit) child.off('exit',onExit);
     child.stdin.end();
     const timer=setTimeout(()=>child.kill(),4000);
     try{return await exited;}finally{clearTimeout(timer);}
   }
+  // Kill only a child that is still starting. Once loaded it must finish
+  // the normal drain before its stdin closes, even if the peer leaves first.
+  const cancel=()=>child.kill();
+  signal?.addEventListener('abort',cancel,{once:true});
   try {
     const header=await limit(read(24),deadline);
     checkFlashStage(header,session,d);
     confirmNative(await limit(opened.promise,10000),w.id,w);
     await limit(allocated.promise,10000);
     memory=flashMemory(evidence,header.readBigUInt64LE(16),move);
+    if(child.exitCode!==null||child.signalCode!==null) throw Error('Native worker exited while loading');
+    if(onExit) child.once('exit',onExit);
   } catch(e) {await close();throw Error('Flash startup failed on '+d.id+' '+e.message+' '+diag);}
+  finally {signal?.removeEventListener('abort',cancel);}
   return {id:d.id,memory,close,async forward(frame,{rows}) {
     const input=Buffer.from(frame);
     input.writeUInt32LE(blocks[0],8);
@@ -286,7 +293,7 @@ export function flashCoverage(report,session,prefixCheck) {
 // worker. Its input is tokenized only by the coordinator, never a remote peer.
 // `connect` reaches the next site. That waits until the decoder and draft model are
 // loaded and fit. Without it this is a load check.
-async function decode(config,session,manifest,connect,stages,local,budgets,binding) {
+async function decode(config,session,manifest,connect,stages,local,budgets,binding,signal) {
   const {prompt,outputTokens,decoderBin,modelDir}=config;
   const loadOnly=connect===null;
   const prefixCheck=loadOnly?undefined:flashPrefix(config,session.context);
@@ -319,7 +326,7 @@ async function decode(config,session,manifest,connect,stages,local,budgets,bindi
     if(!loadOnly) {server.listen(pipe);await once(server,'listening');}
     decoder=await openDecoder(join(modelDir,manifest.spine.file),config.threads??2,cluster,
       join(modelDir,manifest.mtp.file),{flash:prompt},session.context,{
-        ...binding,pipeline:session.pipeline,returnHead:true,prefixCheck,
+        ...binding,pipeline:session.pipeline,returnHead:true,prefixCheck,signal,
         maxDraft:session.rollback,rows:session.rows,flashBin:decoderBin,headLimit:manifest.mtp.bytes,longCheck:true});
     const allocations=flashAllocations(local,stages,budgets,decoder);
     allocations[0].computeBytes=decoder.computeBytes;
@@ -356,8 +363,15 @@ export async function runFlashSite(config,snapshot,options,{path,loadOnly=false,
     if(/^(linux|coordinator)\.moenet\.test$/i.test(peer?.clientName??peer?.servername)&&!peer.peerSha256)
       throw Error('Pin the exact Flash peer certificate for a shared name');
   }
-  const manifest=await verify(config.modelDir,session,index);
-  const {workers,gpus,inventory,caps}=await probe({...config,devices:local.map(d=>d.deviceId)},index===0);
+  const signal=path?.signal;
+  const checkLink=()=>{
+    signal?.throwIfAborted();
+    if(path?.socket.destroyed) throw Error('GPU site connection closed');
+  };
+  checkLink();
+  const manifest=await verify(config.modelDir,session,index,signal);
+  checkLink();
+  const {workers,gpus,inventory,caps}=await probe({...config,devices:local.map(d=>d.deviceId)},index===0,signal);
   const budgets=checkFlashBudget(local,workers,gpus,inventory,caps);
   const binding=index===0?flashDecoderBinding(local[0],gpus):undefined;
   const specs=local.map(d=>flashStageSpec(plan,session,d,workers,manifest,config.modelDir,config.threads));
@@ -366,10 +380,14 @@ export async function runFlashSite(config,snapshot,options,{path,loadOnly=false,
   try {
     // Start from the tail. Only open a listener after all local GPUs are ready.
     for(const [i,spec] of specs.entries()) {
-      if(path?.socket.destroyed) throw Error('GPU site connection closed');
+      checkLink();
       const move=plan.expertMoves.find(m=>m.from===local[i].id);
-      stages.push(await open(config.bin,spec,session,local[i],move));
+      // Losing a loaded worker while another card starts or waits must also
+      // withdraw the site's reservation and wake the handshake reader.
+      const onExit=path&&index?()=>path.socket.destroy():undefined;
+      stages.push(await open(config.bin,spec,session,local[i],move,signal,onExit));
     }
+    checkLink();
     const allocations=flashAllocations(local,stages,budgets);
     if(loadOnly) {
       // Exercise the real startup and memory checks without contacting a
@@ -390,6 +408,7 @@ export async function runFlashSite(config,snapshot,options,{path,loadOnly=false,
     }
     const connect=async()=>{
       if(path) {
+        checkLink();
         await path.ready?.();
         path.used=true;
         if(index) up=path.socket;else down=path.socket;
@@ -403,7 +422,7 @@ export async function runFlashSite(config,snapshot,options,{path,loadOnly=false,
     if(index) {
       const {links}=await connect();
       result={allocations,route:await serveFlashHop(active,index,links,stages)};
-    } else result=await drive(config,session,manifest,connect,stages,local,budgets,binding);
+    } else result=await drive(config,session,manifest,connect,stages,local,budgets,binding,signal);
     if(path) {
       const {class:kind,reason,rttMs}=path.link;
       result.link={class:kind,reason,rttMs,format:active.format};

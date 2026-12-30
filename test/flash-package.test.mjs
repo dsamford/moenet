@@ -24,7 +24,7 @@ async function fixture(t) {
   };
   const save=()=>write('bundle.json',JSON.stringify(bundle));
   const verify=()=>verifyBundle(root,source);
-  const files=['LICENSE','THIRD_PARTY_NOTICES.md','package.json','docs/mistral-5-flash.md','docs/flash-packages.md',
+  const files=[windows?'moenet.cmd':'moenet','tools/gpu-cli.mjs','LICENSE','THIRD_PARTY_NOTICES.md','package.json','docs/mistral-5-flash.md','docs/flash-packages.md',
     'notices/LICENSE-node','notices/LICENSE-shaderc','notices/LICENSE-llama.cpp','notices/LICENSE-jsonhpp',
     'examples/flash-lab.json','tools/flash-plan.mjs','tools/flash-trial.mjs','tools/flash-split.mjs',
     'tools/watch-flash.mjs','tools/verify-flash.mjs','runtime/wan/plan.mjs','runtime/helper.mjs'];
@@ -116,18 +116,20 @@ test('the listed files and their imports are enough to start the Flash command',
   }
   const {stdout}=await promisify(execFile)(process.execPath,['tools/flash-trial.mjs','--help'],{cwd:root});
   assert.match(stdout,/flash-trial.mjs probe/);
+  const cli=await promisify(execFile)(process.execPath,['tools/gpu-cli.mjs','flash','--help'],{cwd:root});
+  assert.match(cli.stdout,/flash-trial.mjs probe/);
 });
 
 test('Flash smoke checks are limited to offline CPU, placement and CLI help',()=>{
   const calls=[];
   const outputs=['Flash logit router v1, synthetic layers\r\nPASSED: 0 of 146 checks failed\r\n',
     JSON.stringify({model:'mistral-5-flash-mxfp4',executionEnabled:false,context:1048576,mtp:true,fits:true,
-      layerCounts:[1,5,5,5,5,5,5,5]}),'node tools/flash-trial.mjs probe LOCAL.json'];
+      layerCounts:[1,5,5,5,5,5,5,5]}),'node tools/flash-trial.mjs probe LOCAL.json','node tools/flash-trial.mjs probe LOCAL.json'];
   const result=smokeChecks((...args)=>{calls.push(args);return outputs.shift();});
   assert.deepEqual(calls,[
     ['moenet-native-check','--backend','cpu','--flash','--small','--no-speed','--threads','2'],
     ['node','tools/flash-plan.mjs','examples/flash-lab.json'],
-    ['node','tools/flash-trial.mjs','--help']
+    ['node','tools/flash-trial.mjs','--help'],['node','tools/gpu-cli.mjs','flash','--help']
   ]);
   assert.deepEqual(result,{cpuChecks:146,plannedContext:1048576,trialHelp:true});
   assert.throws(()=>smokeChecks(()=>'PASSED: 0 of 146 checks failed'),/CPU smoke check failed/);

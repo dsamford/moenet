@@ -17,7 +17,7 @@ const native={
   linux:[...host,'libmoenet_cpu.so','libmoenet_cuda.so','libmoenet_hip.so','libmoenet_sycl.so']
 };
 const common=['LICENSE','THIRD_PARTY_NOTICES.md','package.json','docs/mistral-5-flash.md','docs/flash-packages.md',
-  'examples/flash-lab.json','tools/flash-plan.mjs','tools/flash-trial.mjs','tools/flash-split.mjs',
+  'tools/gpu-cli.mjs','examples/flash-lab.json','tools/flash-plan.mjs','tools/flash-trial.mjs','tools/flash-split.mjs',
   'tools/watch-flash.mjs','tools/verify-flash.mjs','notices/LICENSE-llama.cpp','notices/LICENSE-jsonhpp',
   'notices/LICENSE-shaderc','notices/LICENSE-node'];
 
@@ -39,7 +39,7 @@ export async function verifyBundle(root,source) {
     throw Error('Wrong Flash bundle type, platform or architecture');
   if(m.source!==source) throw Error('Flash source revision mismatch');
   if(!m.sha256||typeof m.sha256!=='object'||Array.isArray(m.sha256)) throw Error('Missing Flash file inventory');
-  const expected=new Set([...common,...native[m.platform].map(name=>'bin/'+name)]);
+  const expected=new Set([...common,m.platform==='win32'?'moenet.cmd':'moenet',...native[m.platform].map(name=>'bin/'+name)]);
   if(m.platform==='linux') expected.add('notices/LICENSE-hip');
   // Check each parent before looking beneath it, including Windows junctions.
   const checked=new Set();
@@ -98,6 +98,8 @@ export function smokeChecks(run) {
     throw Error('Unexpected Flash 1M placement plan');
   if(!run('node','tools/flash-trial.mjs','--help').includes('flash-trial.mjs probe'))
     throw Error('Missing trial CLI');
+  if(!run('node','tools/gpu-cli.mjs','flash','--help').includes('flash-trial.mjs probe'))
+    throw Error('Missing Moenet Flash command');
   return {cpuChecks:Number(passed[1]),plannedContext:plan.context,trialHelp:true};
 }
 

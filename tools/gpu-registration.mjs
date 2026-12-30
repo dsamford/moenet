@@ -42,6 +42,7 @@ import {heartbeat} from '../runtime/wan/heartbeat.mjs';
 import {lockWorker} from '../runtime/wan/worker-lock.mjs';
 import {flashAlpn,flashDesk,enrolledLink} from '../runtime/wan/flash-enrolled.mjs';
 import {flashRoute,flashShort,runFlashSite} from '../runtime/wan/flash-runtime.mjs';
+import {enrolledFlashConfig,savedFlashLimits} from '../runtime/wan/flash-budget.mjs';
 
 const enroll='moenet-enroll/1',work='moenet-worker/1',cachedWork='moenet-cache/1',observed='moenet-observe/1';
 const fresh=()=>randomBytes(16).toString('hex');
@@ -293,19 +294,21 @@ export function approveFlash(session,config,coordinator) {
 
 // The worker's side of a Flash session. It needs an enrollment and nothing else:
 // same coordinator, port and certificate as for Nano.
-export async function joinFlash({state=defaultState,config,snapshot,options},{run=runFlashSite,beating,lock,log=console.error}={}) {
-  const {session}=flashRoute(snapshot,options);
+export async function joinFlash({state=defaultState,config,snapshot,options},{run=runFlashSite,beating,lock,marks=cardMarks,log=console.error}={}) {
+  const {session,plan}=flashRoute(snapshot,options);
   approveFlash(session,config,false);
   if(session.sites.length!==2||config.listen||config.next) throw Error('The registration port serves a Flash route of two sites');
   const {request,host,port,pin}=await json(join(state,'enrollment.json')).catch(cause=>{throw Error('Enroll this machine first, as for Nano',{cause});});
   const unlock=await lockWorker(state,'Flash',{log,...lock});
   let socket,read;
   try {
+    config=enrolledFlashConfig(config,plan,await savedFlashLimits(state));
     ({socket,read}=await dial({host,port},pin,await credentials(join(state,'worker-tls'),'linux'),false,undefined,undefined,flashAlpn).catch(cause=>{
       throw /application.protocol/i.test(cause.message+cause.code)?Error('The coordinator does not support Flash on its registration port',{cause}):cause;
     }));
     const id=workerId(request);
-    await put(socket,{id,site:config.site,fingerprint:session.fingerprint,version:1});
+    const ownMarks=await marks({boundCards:session.sites[1].cards},pin);
+    await put(socket,{id,site:config.site,fingerprint:session.fingerprint,version:1,marks:ownMarks});
     const {accepted,reason}=await get(read);
     if(accepted!==true) throw Error('Refused by the coordinator. '+String(reason??'').slice(0,300));
     const link=await classifyLink(socket,read,{bindings:{},peers:await operatorPeers(state,{})},[pin,pin.slice(0,16)],false);
@@ -366,7 +369,8 @@ export async function startServer(opts,{modelRoot=join(home,'models','phase0'),s
   await mkdir(store,{recursive:true,mode:0o700});
   const members=new Map(),pending=new Map(),live=new Map(),clients=new Set(),last=new Map();
   // The worker code of a session with one other machine, or a longer chain.
-  let running,stopped=false,chain;
+  let running,stopped=false,chain,flashTask,flashRun;
+  const flashResults=new Map();
   for(const file of await readdir(store)) {
     if(!/^[0-9a-f]{16}\.json$/.test(file)) continue;
     const m=await json(join(store,file));
@@ -386,6 +390,7 @@ export async function startServer(opts,{modelRoot=join(home,'models','phase0'),s
         idleUntil:live.get(id)?.idleUntil,transfer:live.get(id)?.transfer,layerCounts:live.get(id)?.layerCounts,progress:live.get(id)?.progress,last:last.get(id),
         ...(live.get(id)?.chain&&{moreMachines:true,speed:live.get(id).speed}),...(live.get(id)?.peerLinks&&{peerLinks:true})})),
       ...(flash.status().length&&{flash:flash.status()}),
+      ...(flashRun&&{flashRun:{...flashRun}}),
       ...(chain&&{chain:{machines:chain.ids,layerCounts:chain.plan.layerCounts,unused:chain.plan.unused}})};
   }
 
@@ -597,6 +602,18 @@ export async function startServer(opts,{modelRoot=join(home,'models','phase0'),s
     }
   }
 
+  // Different enrollments and containers may share a physical GPU. Check both
+  // rosters synchronously before either side can acknowledge the worker.
+  function gpuConflict(list,self) {
+    if(list===undefined) return;
+    if(!Array.isArray(list)||list.some(m=>typeof m!=='string'||!/^[a-f0-9]{32}$/.test(m)))
+      throw Error('Invalid GPU marks');
+    if(ownMarks?.some(m=>list.includes(m))) return 'A GPU of this worker is already in use by the coordinator on the same computer';
+    for(const [id,c] of live) if(id!==self&&c.marks?.some(m=>list.includes(m)))
+      return 'A GPU of this worker is already in use by machine '+id+' on the same computer';
+    if(flash.uses(list)) return 'A GPU of this worker is already in use by a Flash route on the same computer';
+  }
+
   // Flash uses this port and the enrollment of the workers. Its cards must be free,
   // so a loaded Nano session has to be released first, and Nano waits for Flash.
   const flash=flashDesk({put,get,beat,beating,run:runFlash,log,
@@ -605,34 +622,58 @@ export async function startServer(opts,{modelRoot=join(home,'models','phase0'),s
       if(!cert||!cert.checkHost(clientName,{subject:'never',wildcards:false})||members.get(id)?.fingerprint!==sha(cert.raw))
         throw Error('Unregistered worker');
     },
-    busy:id=>live.has(id)?'Release the Nano session first and end the Nano worker on this machine':undefined,
+    busy:(id,list)=>live.has(id)?'Release the Nano session first and end the Nano worker on this machine':gpuConflict(list),
     classify:(socket,read,id)=>classifyLink(socket,read,links,[id,members.get(id).fingerprint],true)});
-  async function startFlash({route,settings,out}) {
+  async function startFlash({route,settings,out,track,cwd}) {
     if(running) throw Error('Release the loaded session before a Flash session');
-    const [{snapshot,options},config]=await Promise.all([route,settings].map(localJson));
-    const {session}=flashRoute(snapshot,options);
-    approveFlash(session,config,true);
+    const [{snapshot,options},local]=await Promise.all([route,settings].map(localJson));
+    const {session,plan}=flashRoute(snapshot,options);
+    approveFlash(session,local,true);
+    if(stopped) throw Error('The registration server is stopping');
+    // The control client and server may have different working directories.
+    if(cwd) for(const key of ['bin','decoderBin','modelDir']) if(local[key]) local[key]=resolve(cwd,local[key]);
+    const config=enrolledFlashConfig(local,plan,budget.vramLimitBytes,resolved);
     const entry=flash.pick(session,config);
     if(running) throw Error('Release the loaded session before a Flash session');
     running='flash';
-    let fd;
-    try {fd=await open(out,'wx',0o600);}
-    catch(e) {running=undefined;throw e;}
-    flash.start(entry,config,snapshot,options).then(async result=>{
-      await fd.writeFile(JSON.stringify(result,null,2)+'\n');
-      log((flashShort(config,result)??'Finished Flash session')+', report '+out);
-    }).catch(e=>log('Flash session failed. '+format(e))).finally(async()=>{
-      running=undefined;
-      await fd.close();
-    });
-    return 'Starting Flash with worker '+entry.id+', '+describeLink(entry.path.link)+'. The report goes to '+out;
+    const run={id:fresh(),worker:entry.id,fingerprint:session.fingerprint,status:'running'};
+    const admitted=Promise.withResolvers();
+    const task=(async()=>{
+      const fd=await open(out,'wx',0o600);
+      flashRun=run;
+      flashResults.set(run.id,run);
+      if(flashResults.size>16) flashResults.delete(flashResults.keys().next().value);
+      admitted.resolve();
+      let short;
+      try {
+        if(stopped||entry.socket.destroyed) throw Error('Flash worker connection closed');
+        const result=await flash.start(entry,config,snapshot,options);
+        short=flashShort(config,result);
+        await fd.writeFile(JSON.stringify({...result,runId:run.id,completed:!short},null,2)+'\n');
+      } finally {await fd.close();}
+      run.status=short?'incomplete':'completed';
+      log((short??'Finished Flash session')+', report '+out);
+    })();
+    // Signal admission only after exclusive report creation. The background
+    // task owns the cards through stage teardown and report close.
+    flashTask=task.catch(e=>{
+      run.status='failed';
+      log('Flash session failed. '+format(e));
+    }).finally(()=>{running=undefined;flashTask=undefined;});
+    await Promise.race([admitted.promise,task]);
+    return track?{...run}:'Starting Flash with worker '+entry.id+', '+describeLink(entry.path.link)+'. The report goes to '+out;
   }
 
   async function command(message) {
     const {command,id,tokens,pipeline,returnMode:requestedReturn,outputTokens=stageCap}=message;
     if(command==='list') return status();
     if(command==='stop') return 'Stopping registration server';
+    if(stopped) throw Error('The registration server is stopping');
     if(command==='flash') return startFlash(message);
+    if(command==='flash-status') {
+      if(!flashResults.has(id)) throw Error('Unknown Flash request');
+      return {...flashResults.get(id)};
+    }
     if(command==='run') {
       if(running==='flash') throw Error('A Flash session uses the cards');
       const waits=[id,...[message.with??[]].flat()].find(w=>flash.has(w));
@@ -673,6 +714,11 @@ export async function startServer(opts,{modelRoot=join(home,'models','phase0'),s
       return 'Revoked '+id;
     }
     if(command==='release') {
+      if(flash.has(id)) {
+        if(flash.status().some(w=>w.id===id&&w.status==='running')) throw Error('Flash session is running');
+        flash.drop(id);
+        return 'Releasing Flash worker '+id;
+      }
       const current=live.get(id);
       if(!current?.resident||current.status!=='resident') throw Error('Release requires an idle resident worker');
       current.status='releasing';
@@ -803,10 +849,10 @@ export async function startServer(opts,{modelRoot=join(home,'models','phase0'),s
       await put(socket,{accepted:false,profile,reason});
       return;
     }
-    if(theirMarks!==undefined&&(!Array.isArray(theirMarks)||theirMarks.length>maxCards||theirMarks.some(m=>!/^[a-f0-9]{32}$/.test(m)))) throw Error('Invalid GPU marks');
-    const twin=theirMarks&&[['the coordinator',ownMarks],...Array.from(live,([k,c])=>['machine '+k,c.marks])].find(([,list])=>list?.some(m=>theirMarks.includes(m)));
-    if(requested===profile&&twin&&allowInference) {
-      const reason='A GPU of this worker is already in use by '+twin[0]+' on the same computer';
+    if(theirMarks!==undefined&&(!Array.isArray(theirMarks)||theirMarks.length>maxCards)) throw Error('Invalid GPU marks');
+    const conflict=allowInference&&!flash.has(id)&&gpuConflict(theirMarks,id);
+    if(requested===profile&&conflict) {
+      const reason=conflict;
       last.set(id,reason);
       log('Refused '+id+'. '+reason);
       await put(socket,{accepted:false,profile,reason});
@@ -938,10 +984,17 @@ export async function startServer(opts,{modelRoot=join(home,'models','phase0'),s
         ...(draftMode!=='fixed'&&{draftMode}),
         ...((rows!==defaultRows||pipeline>legacyPipeline)&&{rows,pipeline})});
       let placement,activeReturn,pool,learned;
-      async function resources() {
+      async function resources(residentProbe=false) {
         const [local,remote]=await Promise.all([probe({...cfg,...choice}),get(read,elastic?600000:120000)]);
         if(elastic){
           const host=validateInventory(remote.devices,remote.workers,profile);
+          if(remote.marks!==undefined) {
+            if(!Array.isArray(remote.marks)||remote.marks.length!==host.length) throw Error('Wrong GPU mark count');
+            const conflict=gpuConflict(remote.marks,id);
+            if(conflict) throw Error(conflict);
+            // Retain the previous roster until the old workers have unloaded.
+            current.marks=residentProbe?[...new Set([...(current.marks??[]),...remote.marks])]:remote.marks;
+          }
           current.available=host.map(d=>d.id);
           return {tokens:task.tokens,profile,layers,devices:[{...local[0],worker:workers[0],
               layerMs:layerCosts(layerMs,cards,rows)[local[0].id]??local[0].layerMs},...host],
@@ -1013,7 +1066,7 @@ export async function startServer(opts,{modelRoot=join(home,'models','phase0'),s
             learned=residentCosts(placement,channel.recorder?.promptSample,rows,workers.length);
             if(learned) log('Automatic resident prompt ms per routed layer '+JSON.stringify(learned));
           }
-          const snapshot=await resources();
+          const snapshot=await resources(true);
           let review;
           if(elastic){
             const trial=planInventory(snapshot,pool,true);
@@ -1061,6 +1114,7 @@ export async function startServer(opts,{modelRoot=join(home,'models','phase0'),s
   const listen=()=>createTls({...tlsSettings,...keys,requestCert:true,rejectUnauthorized:false,
     ALPNProtocols:[enroll,work,cachedWork,flashAlpn,...(opts['peer-links']?[observed]:[])],handshakeTimeout:10000},socket=>{
     socketOptions(socket);
+    if(stopped) return socket.destroy();
     const read=reader(socket,true);
     const session=socket.alpnProtocol===enroll?registration:[work,cachedWork].includes(socket.alpnProtocol)?worker:socket.alpnProtocol===flashAlpn?flash.worker:
       socket.alpnProtocol===observed&&opts['peer-links']?look:null;
@@ -1100,6 +1154,8 @@ export async function startServer(opts,{modelRoot=join(home,'models','phase0'),s
     for(const c of busy) c.channel.stop();
     if(busy.length) await limit(Promise.all(busy.map(c=>c.gone)),8000).catch(()=>{});
     for(const s of clients) s.destroy();
+    // Keep the control endpoint reserved until the decoder and stages exit.
+    await flashTask;
     for(const s of [...servers,admin]) if(s.listening) s.close();
     if((await json(ctl).catch(()=>null))?.token===token) await unlink(ctl);
   }
@@ -1187,6 +1243,9 @@ export async function joinServer(opts,hooks={}) {
 
 async function joinWorker(opts,{receiveFiles=receiveLayers,receiveLayer=receiveLayerFiles,run=runSite,probe=placementDevices,prepare=prepareCache,prepareLayers=prepareLayerCache,resolveLocal=localWorkers,marks=cardMarks,testLocal=testCards,beating,time=layerTime,peerOptions,discover=discoverLinuxGpus,log=console.log}={}) {
   const model=gpuModel(opts.profile),{id:profile}=model;
+  const enrollOnly=opts['enroll-only']===true;
+  if(enrollOnly&&(!opts.join||opts['allow-inference']||opts['sync-only']||opts.layers!==undefined||opts['peer-links']))
+    throw Error('--enroll-only requires --join without transfers or inference');
   const modelDir=opts['model-dir']===undefined?undefined:resolve(opts['model-dir']);
   const state=resolve(opts.state??defaultState);
   await privateDir(state);
@@ -1273,7 +1332,7 @@ async function joinWorker(opts,{receiveFiles=receiveLayers,receiveLayer=receiveL
   const id=workerId(request),target={host,port},linuxCount=request.linuxDevices.length,many=linuxCount>2;
   // Offer layer files unless this folder has only the four segment files. An
   // older coordinator ignores the offer.
-  const held=await heldLayers(dir,profile),offered=held.length>0||(!cacheOnly&&!segmentSet(dir));
+  const held=enrollOnly?[]:await heldLayers(dir,profile),offered=enrollOnly||held.length>0||(!cacheOnly&&!segmentSet(dir));
   if(!offered&&(many||opts.layers)) throw Error('This session needs one file per layer. Run layers split --profile '+profile+' --from '+dir);
   if(!existsSync(file)) {
     const {socket,read}=await dial(target,pin,undefined,false,source);
@@ -1294,18 +1353,24 @@ async function joinWorker(opts,{receiveFiles=receiveLayers,receiveLayer=receiveL
     } finally {socket.destroy();}
   }
 
+  if(enrollOnly) {
+    await credentials(tls,'linux');
+    log('Enrollment installed. No worker started and no model files transferred.');
+    return;
+  }
   if(elastic&&opts['peer-links']) throw Error('--peer-links needs a fixed GPU list. Start without --auto-gpus');
   if(!opts['peer-links']&&(opts['peer-address']!==undefined||opts['peer-listen']!==undefined)) throw Error('--peer-address and --peer-listen need --peer-links');
   const peers=opts['peer-links']&&offered&&opts['allow-inference']?new PeerSite({id,address:opts['peer-address'],listen:opts['peer-listen'],site:links,
     observe:async port=>observePort(target,pin,await credentials(tls,'linux'),port,source),...peerOptions}):undefined;
   if(peers) log(peers.notice());
-  const ownMarks=opts['allow-inference']?await marks(local,pin).catch(()=>undefined):undefined;
   // Measure cold cards before starting the connection timeout. At each
   // request we probe again, even if the worker sat idle for a long time.
+  let marked=local;
   if(elastic) {
     if(held.length!==everyLayer.length) throw Error('Automatic GPU pools require all 28 cached MXFP4 layers');
-    await scan(16,false,false);
+    marked={boundCards:await scan(16,false,false)};
   }
+  const ownMarks=opts['allow-inference']?await marks(marked,pin).catch(()=>undefined):undefined;
   const {socket,read}=await dial(target,pin,await credentials(tls,'linux'),cacheOnly,source);
   try {
     const allowInference=Boolean(opts['allow-inference']);
@@ -1436,7 +1501,8 @@ async function joinWorker(opts,{receiveFiles=receiveLayers,receiveLayer=receiveL
     async function reportDevices(residentProbe=false) {
       if(elastic) {
         cards=await scan(rows,residentProbe);
-        return put(socket,{devices:cards.map(({worker,...d})=>d),workers:cards.map(d=>d.worker)});
+        const currentMarks=await marks({boundCards:cards},pin).catch(()=>undefined);
+        return put(socket,{devices:cards.map(({worker,...d})=>d),workers:cards.map(d=>d.worker),marks:currentMarks});
       }
       const devices=(await probe({...cfg,...choice})).map(d=>({...d,layerMs:costs[d.id]}));
       requireTimings(devices,rows);
