@@ -80,7 +80,7 @@ One worker site can use AMD, NVIDIA and Intel cards together. Select native work
 ~~~
 
 * The cards are part of the signed registration. To switch between selections, register each one once with its own `--state` folder and start the one you need.
-* Cards of different speed need measured layer times. The worker measures unknown models itself before the first session. `--server` accepts `--layer-ms` for the coordinator's own GPUs. Without it, the planner assumes the median of the worker cards.
+* Cards of different speed need measured layer times. Each site measures models of unknown speed itself before the first session. `--server` accepts `--layer-ms` for the coordinator's own GPUs. For a known coordinator card without this option the planner assumes the median of the worker cards.
 * The planner evens out the time per stage, which suits long prompts. Every extra card also adds a fixed time per round to the output. Leave out slow cards when output speed matters more.
 * Different makes round differently in the last digits. Tokens can agree while the logit hashes differ.
 

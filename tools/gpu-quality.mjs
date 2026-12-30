@@ -166,17 +166,17 @@ function inspectReadback(body,blocks,rows,id,conflicts) {
     Object.values(observed).every(values=>values.length>0)&&/\b(?:action|follow up|recovery|word)\b/.test(raw);
 }
 
-function extendedGates(prompt,rows,parts,text,tokens,quality) {
+function extendedGates(prompt,rows,parts,text,tokens,quality,range={first:1,count:rows.size}) {
   const readbackConflicts=[],unsupportedNoAction=[];
   // Ignore an optional index of recovery names before Dispatch 1. Full
   // repeated dispatches, including contradictory claims, remain evidence.
   const records=parts.slice();
-  while(records.length&&records[0].id!==1) {
+  while(records.length&&records[0].id!==range.first) {
     const {id,body}=records[0],word=rows.get(id)?.word;
     if(!word||!body.includes(word)||/\b(?:passengers?|bays?|inspection)\b/i.test(body)) break;
     records.shift();
   }
-  const ordered=records.every(({id},i)=>rows.has(id)&&id===i+1);
+  const ordered=records.every(({id},i)=>rows.has(id)&&id===i+range.first);
   const clipped=quality.generation.hitCap&&records.length>0&&!/[.!?]["']?\s*$/.test(records.at(-1).body);
   const completed=clipped?records.slice(0,-1):records;
   let labeled=0,readbacks=0,paragraphs=0,inWordRange=0;
@@ -199,7 +199,7 @@ function extendedGates(prompt,rows,parts,text,tokens,quality) {
   const checked=completed.length;
   const instructionCompliance={
     passed:quality.recovery.exact&&ordered&&checked>0&&
-      (quality.generation.hitCap||checked===rows.size)&&!unsupportedNoAction.length&&
+      (quality.generation.hitCap||checked===range.count)&&!unsupportedNoAction.length&&
       [labeled,readbacks,paragraphs,inWordRange].every(n=>n===checked),
     checked,excludedPartial:clipped,ordered,labeled,readbacks,paragraphs,inWordRange,unsupportedNoAction
   };
@@ -281,7 +281,7 @@ export function scoreHandover(fixture,row) {
     verbatim:{maintenance:verbatimMaintenance,maintenanceExpected:rows.size,
       action:verbatimAction,actionExpected:actionCount},
     repetition:repetitions(tokens,text)};
-  if(fixture.extended) quality.gates=extendedGates(fixture.inputs.check,rows,parts,text,tokens,quality);
+  if(fixture.extended) quality.gates=extendedGates(fixture.inputs.check,rows,parts,text,tokens,quality,fixture.range);
   return quality;
 }
 

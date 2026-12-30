@@ -67,7 +67,7 @@ a worker's backend allocated. The GPU runtime needs more around it. On an R9700 
 that card. With CUDA
 the worker used up to 516 MiB beyond its own buffers on an RTX 4090 under Linux (7 layers), and 366 to 419 MiB with only
 14,600 or 15,800 MiB of the card free (7 and 8 layers). On Windows and on an RTX 50 card this is unmeasured. With SYCL on an Arc Pro B50 the driver counted up to 255 MiB more than the estimate (7 layers, with and
-without the tail, 32,768 positions, 16 rows), and 209 MiB more on an Arc Pro B70 (14 layers with the tail). The planner adds 512 MiB. `gpu-cards.mjs` holds the figure of each card.
+without the tail, 32,768 positions, 16 rows), and 209 MiB more on an Arc Pro B70 (14 layers with the tail). The planner adds 512 MiB for these two chips and 768 MiB for every other one. `gpu-cards.mjs` holds the figures.
 
 ## Release files
 

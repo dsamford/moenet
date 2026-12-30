@@ -274,7 +274,9 @@ The Linux kernel self-tests passed on an R9700 with HIP and an RTX 4090 with CUD
 | `--backend` | `vulkan`, `native`, or a list such as `Vulkan0=native,Vulkan1=vulkan` | `vulkan` |
 | `--experts` | `int8`, `nvfp4`, or a list per GPU. Needs a native worker | `int8` |
 
-`--server`, `--join` and `--worker` accept both options. They apply to one start and are not saved. A manual site file can contain the same strings as `"backend"` and `"experts"`.
+`--coordinator-device` and `--worker-devices` are other names for `--windows-device` and `--linux-devices`, which stand for the two roles and not for an operating system.
+
+`--server`, `--join` and `--worker` accept `--backend` and `--experts`. They apply to one start and are not saved. A manual site file can contain the same strings as `"backend"` and `"experts"`.
 
 * `int8` widens the 4-bit expert weights to 8-bit integers inside the GPU. The inputs of every product have 8 bits.
 * `nvfp4` requires an RTX 50 GPU and a CUDA build targeting `sm_120a`. Look for `fp4` under the selected card's native paths in `inventory`. The worker converts the MXFP4 weights when it loads them. No weight changes its value. One of the 28,672 expert matrices cannot be converted exactly and stays on int8. **The expert inputs are rounded to 4 bits instead of 8, which costs accuracy.** In our simulation the answers moved measurably further from the original model than with int8, most of all when more layers used NVFP4. The hardware self-test checks kernel arithmetic. Model quality with NVFP4 on the 5090 still needs evaluation. Leave out `--experts nvfp4` to stay on int8.
@@ -287,8 +289,8 @@ The Linux kernel self-tests passed on an R9700 with HIP and an RTX 4090 with CUD
 | Linux, MI50 or another Vega 20 card | The same. Native workers only, and not tested on a real card yet: see [AMD MI50](mi50.md) | `./moenet inventory` |
 | Linux, Arc Pro B70, or Arc Pro B50 beside a second card | Intel's SYCL runtime, Level Zero loader and driver. See [the installation](native-sycl.md#installation-on-ubuntu-2404) | `./moenet inventory` |
 | Windows, RTX 5090 | NVIDIA driver 580 or newer. No CUDA toolkit | `.\moenet.cmd inventory` |
-| Linux, RTX 5080 or RTX 4090 | NVIDIA driver 580 or newer with its Vulkan and CUDA libraries. No CUDA toolkit. Native workers only. **No RTX 5080 has run this yet** | `./moenet inventory` |
-| Windows worker, RTX 5080 | The same driver. Not tested on Windows yet: see [a worker on Windows](#a-worker-on-windows) | `.\moenet.cmd inventory` |
+| Linux, any NVIDIA card from Ampere to Blackwell, for example RTX 5080 or RTX 4090 | NVIDIA driver 580 or newer with its Vulkan and CUDA libraries. No CUDA toolkit. Native workers only. **No RTX 5080 has run this yet** | `./moenet inventory` |
+| Windows worker with such an NVIDIA card | The same driver. Not tested on Windows yet: see [a worker on Windows](#a-worker-on-windows) | `.\moenet.cmd inventory` |
 
 On Ubuntu 24.04 the runtime package is enough, about 300 MB to download. The commands follow [AMD's installation guide](https://rocm.docs.amd.com/en/docs-10.1.0/install/rocm.html), which also covers other distributions and the kernel driver.
 
@@ -301,6 +303,18 @@ sudo usermod -a -G render,video "$LOGNAME"   # then log in again
 ~~~
 
 `inventory` now has a `native` object. Every GPU that should run a native worker must appear there with the same PCI address (`deviceId`) as in the Vulkan list. Moenet matches cards by that address, because the two drivers may number them differently.
+
+### Which GPUs work
+
+There is no list of allowed cards. A native worker accepts any discrete GPU for which its library reports kernels at the same PCI address, laptop models included, if the layers fit in the free memory. Integrated GPUs are refused, because they share the computer's memory and the reported free memory doesn't say whether the layers fit. The Vulkan worker and the decoder of this release still accept only the card they were built for: the RTX 5090 on Windows, the R9700 on Linux.
+
+A card, driver and library that have not run complete sessions with this release are checked first:
+
+* **When.** Once, before the site connects. With `--auto-gpus` also when a new card appears between requests.
+* **What.** `moenet-native-check` compares the kernels with the CPU reference on a small generated model and needs less than 1 GB. It took 7 seconds on an RTX 4090 and is stopped after 10 minutes. Then the time per layer is measured.
+* **Result.** A pass is kept in `self-test.local.json` in the private state folder. Another PCI slot, driver, library or worker file repeats the test. After a failure the card is not used and the message names the failed check.
+
+The local list and the run report say `self-tested here` or `known card`. The self-test compares arithmetic. It doesn't show how fast or stable long sessions are.
 
 ### A 16 GB card
 

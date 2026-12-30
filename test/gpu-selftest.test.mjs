@@ -30,7 +30,7 @@ test('an unknown card of every library is accepted after one self-test, and time
   const hooks={test:async w=>{tested.push(w.id);return 146;},files:async()=>({check:hash('c'),reference:hash('d')}),driver:async()=>'linux 7',log:l=>lines.push(l)};
   const first=await testCards(workers,file,hooks);
   assert.deepEqual([tested.length,...first.map(w=>w.tested)],[3,'here','here','here']);
-  assert.match(lines[0],/Testing Vulkan0 \(AMD Radeon RX 9999, hip gfx1200\).*once for each card, driver and library.*stops after 10 minutes/);
+  assert.match(lines[0],/Testing Vulkan0 \(AMD Radeon RX 9999, hip gfx1200\).*once for each card, driver and library.*stops after 600 s/);
   assert.match(workerLabel(first[1]),/, self-tested here$/);
   assert.equal((await stat(file)).mode&0o077,0);
   const again=async(change={},patch={})=>{

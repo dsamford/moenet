@@ -1,6 +1,25 @@
 // One GGUF per routed layer: contents, exact splitting, every consecutive
 // split, placement, transfer, hello and sessions. No model or GPU is needed.
-import test from 'node:test';
+import test,{after} from 'node:test';
+import fs from 'node:fs/promises';
+import {syncBuiltinESMExports} from 'node:module';
+
+// On NTFS truncate() can allocate the full 51.5 GB per pretend cache.
+// Use real empty files for all existence and unlink checks. Override only
+// their advertised sizes in these mocked GPU sessions, never real GGUF I/O.
+const pretend=new Map();
+const actual={stat:fs.stat,lstat:fs.lstat};
+for(const [name,fn] of Object.entries(actual)) fs[name]=async (path,...args)=>{
+  const info=await fn(path,...args);
+  if(info.size===0&&info.isFile()&&pretend.has(path)) info.size=pretend.get(path);
+  return info;
+};
+syncBuiltinESMExports();
+after(()=>{Object.assign(fs,actual);syncBuiltinESMExports();});
+async function placeholder(path,bytes) {
+  await writeFile(path,'');
+  pretend.set(path,bytes);
+}
 import assert from 'node:assert/strict';
 import {createHash} from 'node:crypto';
 import {once} from 'node:events';
@@ -343,7 +362,7 @@ test('the coordinator sends single layer files and nothing that the worker alrea
 test('held files are found by exact name and size',async t=>{
   const dir=await folder(t),{layers}=layerIndex('mxfp4');
   assert.deepEqual(await heldLayers(dir,'mxfp4'),[]);
-  for(const i of [0,26,27]) {await writeFile(join(dir,layerFile(i)),'');await truncate(join(dir,layerFile(i)),layers[i].bytes);}
+  for(const i of [0,26,27]) await placeholder(join(dir,layerFile(i)),layers[i].bytes);
   await writeFile(join(dir,layerFile(5)+'.partial'),'x');
   assert.deepEqual(await heldLayers(dir,'mxfp4'),[0,26,27]);
   await truncate(join(dir,layerFile(26)),5);
@@ -393,7 +412,7 @@ test('worker launch refuses swapped, repeated, missing or foreign layer files an
 for(const [local,counts] of [[1,[12,16]],[1,[5,9,6,8]],[2,[3,4,10,11]],[1,[1,1,1,1,1,1,1,1,20]],[8,[1,1,1,1,1,1,1,1,20]]])
   test('a session with '+local+' + '+(counts.length-local)+' cards and layers '+counts.join('/')+' visits every layer in order',async t=>{
   const dir=await folder(t),index=layerIndex('mxfp4-q8'),remote=counts.length-local;
-  for(const {file,bytes} of index.layers) {await writeFile(join(dir,file),'');await truncate(join(dir,file),bytes);}
+  for(const {file,bytes} of index.layers) await placeholder(join(dir,file),bytes);
   const win=site('windows',local,remote,counts,{rows:8,draftMode:'fixed'}),lin=site('linux',local,remote,counts,{rows:8,draftMode:'fixed'});
   const checked=[],visits=new Map();
   for(const s of [win,lin]) s.verifyShard=async(part,path,{sha256})=>{
@@ -444,7 +463,7 @@ async function freePort() {
 }
 async function files(dir,profile,parts) {
   await mkdir(dir,{recursive:true});
-  for(const i of parts) {await writeFile(join(dir,layerFile(i)),'');await truncate(join(dir,layerFile(i)),layerIndex(profile).layers[i].bytes);}
+  for(const i of parts) await placeholder(join(dir,layerFile(i)),layerIndex(profile).layers[i].bytes);
 }
 const all=routed.map((_,i)=>i),profile='mxfp4-q8',deny=name=>async()=>assert.fail('unexpected '+name);
 const measure=free=>async cfg=>(cfg.site==='windows'?[cfg.windowsDevice,...(cfg.windowsWorkers??[])]:cfg.linuxDevices).map(id=>({id,freeBytes:free}));

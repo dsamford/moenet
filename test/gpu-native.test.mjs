@@ -300,7 +300,7 @@ test('registered sites run any mix of workers and announce what runs',async t=>{
   };
   const start=async(opts={})=>{
     await server?.close();
-    server=await startServer({state,bind:host,port,profile,...opts},{log(){},prepare,probe,resolveLocal,testLocal,sendFiles:transfer,
+    server=await startServer({state,bind:host,port,profile,'model-dir':join(root,'source'),...opts},{log(){},prepare,probe,resolveLocal,testLocal,sendFiles:transfer,
       async run(args,c){
         sessions.push(c);
         assert.ok(!/backend|experts/.test(await readFile(args.config,'utf8')),'the choice is not saved');
