@@ -147,6 +147,7 @@ export const reportRounds=steps=>steps.map(({draft,accepted,committed,trimmed,ms
 
 const link=object({from:need(int(maxSites-1)),to:need(int(maxSites-1)),
   rttMs:object({start:span,end:span}),
+  startup:object({upMbps:need(num(0)),downMbps:need(num(0)),batchBytes:positive(16+16*67584)}),
   upMbps:num(0),downMbps:num(0),batchBytes:int(),
   // Local network or internet: the result, which site decided it, and what this site said.
   network:object({class:oneOf(...linkClasses),reason:oneOf(...linkReasons),by:oneOf(...linkDeciders),own:oneOf(...linkClasses),ownReason:oneOf(...linkReasons)}),

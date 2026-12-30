@@ -34,7 +34,7 @@ BIN = {
 }
 SOURCES = {
     "LICENSE", "THIRD_PARTY_NOTICES.md", "package.json", "docs/mistral-5-flash.md", "docs/flash-packages.md",
-    "docs/gpu-telemetry.md",
+    "docs/gpu-telemetry.md", "docs/flash-compression.md", "tools/flash-compression.mjs",
     "tools/gpu-cli.mjs", "packaging/moenet", "packaging/moenet.cmd",
     "examples/flash-lab.json", "examples/flash-mi50.json", "docs/mi50.md",
     "tools/flash-qualify.mjs", "tools/flash-plan.mjs", "tools/flash-trial.mjs",

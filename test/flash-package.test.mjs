@@ -28,6 +28,7 @@ async function fixture(t) {
   const save=()=>write('bundle.json',JSON.stringify(bundle));
   const verify=()=>verifyBundle(root,source);
   const files=[windows?'moenet.cmd':'moenet','tools/gpu-cli.mjs','LICENSE','THIRD_PARTY_NOTICES.md','package.json','docs/mistral-5-flash.md','docs/flash-packages.md',
+    'docs/flash-compression.md','tools/flash-compression.mjs',
     'examples/flash-mi50.json','docs/mi50.md','docs/gpu-telemetry.md','tools/flash-qualify.mjs',
     'notices/LICENSE-node','notices/LICENSE-shaderc','notices/LICENSE-llama.cpp','notices/LICENSE-jsonhpp',
     'examples/flash-lab.json','tools/flash-plan.mjs','tools/flash-trial.mjs','tools/flash-split.mjs',
@@ -165,7 +166,7 @@ test('the listed files and their imports are enough to start the Flash command',
     if(name.endsWith('.mjs')) for(const [,to] of data.toString().matchAll(/(?:\bfrom\s*|\bimport\s*\(?\s*)['"](\.[^'"]+\.mjs)['"]/g))
       todo.push(posix.join(posix.dirname(name),to));
   }
-  for(const file of ['docs/gpu-telemetry.md','tools/gpu-report.mjs','runtime/wan/flash-report.mjs','runtime/wan/flash-edge-report.mjs'])
+  for(const file of ['docs/gpu-telemetry.md','docs/flash-compression.md','tools/flash-compression.mjs','tools/gpu-report.mjs','runtime/wan/flash-report.mjs','runtime/wan/flash-edge-report.mjs'])
     assert.ok(done.has(file),'missing report dependency '+file);
   const {stdout}=await promisify(execFile)(process.execPath,['tools/flash-trial.mjs','--help'],{cwd:root});
   assert.match(stdout,/flash-trial.mjs probe/);

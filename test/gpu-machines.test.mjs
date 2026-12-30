@@ -1122,9 +1122,12 @@ test('Flash automatic four-host TLS mesh prepares standby links before warm infe
       if(idle) assert.equal(link.lost,false);
       if(idle||Math.abs(from-to)>1) assert.deepEqual(writes,[],from+' to '+to);
       else {
-        const drained=tags.indexOf('FLE1'),probe=tags.findIndex(t=>t==='FEP1'||t==='FEA1');
-        assert.ok(drained>=0&&probe>drained,'expected probes only after drain on '+from+' to '+to);
-        assert.ok(writes.slice(probe).some(n=>n>1000),'missing active probe on '+from+' to '+to);
+        const drained=tags.indexOf('FLE1'),isProbe=t=>t==='FEP1'||t==='FEA1';
+        const first=tags.findIndex(t=>t==='MSG1'||t==='MSG2'||t==='FLE1');
+        assert.ok(first>0&&drained>=first);
+        assert.ok(tags.some((t,i)=>isProbe(t)&&i<first&&writes[i]>1000),'missing startup probe');
+        assert.ok(!tags.slice(first,drained).some(isProbe),'unexpected probe during inference');
+        assert.ok(tags.some((t,i)=>isProbe(t)&&i>drained&&writes[i]>1000),'missing closing probe');
       }
     }
   };
@@ -1167,7 +1170,11 @@ test('Flash automatic four-host TLS mesh prepares standby links before warm infe
         assert.deepEqual([e.rttMs.start.n,e.rttMs.end.n],[5,3]);
         if(e.to===2) {
           assert.deepEqual([e.sentBytes,e.receivedBytes,e.batchBytes,e.upMbps,e.downMbps],[0,0,null,null,null]);
-        } else assert.ok(e.upMbps>0&&e.downMbps>0);
+          assert.equal(e.startup,null);
+        } else {
+          assert.ok(e.upMbps>0&&e.downMbps>0);
+          assert.ok(e.startup.upMbps>0&&e.startup.downMbps>0);
+        }
       }
       const edges=r.links.filter(e=>e.from&&e.to);
       assert.deepEqual(edges.map(e=>''+e.from+e.to).sort(),pairs);
@@ -1176,6 +1183,7 @@ test('Flash automatic four-host TLS mesh prepares standby links before warm infe
         assert.ok(Number.isFinite(e.rttMs.start.p50));
         if(Math.abs(e.from-e.to)>1) {
           assert.deepEqual([e.standby,e.sentBytes,e.receivedBytes,e.rttMs.start.n],[true,0,0,1]);
+          assert.equal(e.startup,null);
           assert.deepEqual([e.rttMs.end,e.batchBytes,e.upMbps,e.downMbps],[null,null,null,null]);
         } else {
           assert.ok(!e.standby);
@@ -1185,6 +1193,9 @@ test('Flash automatic four-host TLS mesh prepares standby links before warm infe
           const full=flashBytes(false,'float32');
           assert.deepEqual([e.sentBytes,e.receivedBytes],e.from<e.to?[full,0]:[0,full]);
           const back=edges.find(other=>other.from===e.to&&other.to===e.from);
+          assert.ok(e.startup.upMbps>0&&e.startup.downMbps>0);
+          assert.deepEqual([e.startup.upMbps,e.startup.downMbps,e.startup.batchBytes],
+            [back.startup.downMbps,back.startup.upMbps,e.batchBytes]);
           assert.deepEqual([e.rttMs,e.upMbps,e.downMbps],[back.rttMs,back.downMbps,back.upMbps]);
         }
       }
