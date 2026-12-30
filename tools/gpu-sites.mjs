@@ -1,11 +1,10 @@
 // Two-site correctness trial. No shaping or published timing data.
 import assert from 'node:assert/strict';
 import {createHash,createPrivateKey,X509Certificate} from 'node:crypto';
-import {execFile} from 'node:child_process';
-import {promisify,parseArgs,isDeepStrictEqual} from 'node:util';
+import {parseArgs,isDeepStrictEqual} from 'node:util';
 import {readFile,writeFile,stat,lstat} from 'node:fs/promises';
 import {dirname,join} from 'node:path';
-import {deviceMemory} from '../runtime/wan/gpu-memory.mjs';
+import {gpuMemory,listGpus} from '../runtime/wan/gpu-list.mjs';
 import {gpuBin} from '../runtime/wan/gpu-bin.mjs';
 import {admitCard,runtimeReserve} from '../runtime/wan/gpu-cards.mjs';
 import {coordinatorFor,decoderDirectory,decoderProgram} from '../runtime/wan/cuda-coordinator.mjs';
@@ -34,8 +33,8 @@ import {profiles} from '../runtime/wan/network.mjs';
 import {gpuPipeline} from '../runtime/wan/lanes.mjs';
 import {defaultRows,gpuWarmReserve} from '../runtime/wan/context.mjs';
 import {RunReporter} from './gpu-report.mjs';
-import {RunSampler} from '../runtime/wan/run-sampler.mjs';
-import {aheadStates} from '../runtime/wan/run-report.mjs';
+import {RunSampler,sampledCards} from '../runtime/wan/run-sampler.mjs';
+import {reportRounds} from '../runtime/wan/run-report.mjs';
 import {gpuTimingEnabled} from '../runtime/wan/gpu-env.mjs';
 import {pciAddress} from '../runtime/wan/gpu-memory.mjs';
 import {routed} from '../runtime/wan/network.mjs';
@@ -66,7 +65,8 @@ function inspectDevices(inventory,config,plan,workers) {
     if(!Number.isSafeInteger(gpu.freeBytes)||!Number.isSafeInteger(gpu.totalBytes)||
        gpu.totalBytes<=0||gpu.totalBytes<gpu.freeBytes||gpu.freeBytes<0)
       throw Error('Invalid reported GPU memory on '+device);
-    const memoryWarning=gpu.freeBytes===gpu.totalBytes?
+    // With unified memory the total is Metal's own limit, which can be free entirely.
+    const memoryWarning=gpu.freeBytes===gpu.totalBytes&&!gpu.memorySource?.startsWith('metal')?
       'Reported free VRAM equals total VRAM. The driver may be reporting capacity instead of available memory.':null;
     const vramLimitBytes=limits[device]??null;
     const budgetBytes=Math.min(gpu.freeBytes,vramLimitBytes??gpu.freeBytes);
@@ -149,20 +149,16 @@ async function checkCert(paths,role) {
     throw Error('Invalid site certificate for '+role);
 }
 
-async function vulkanInventory() {
-  const ext=process.platform==='win32'?'.exe':'';
-  const info=await promisify(execFile)(join(gpuBin(),'moenet-vulkan-info'+ext),[],{windowsHide:true,timeout:60000});
-  return JSON.parse(info.stdout);
-}
+const readGpus=async()=>gpuMemory(await listGpus());
 
 async function probeInventory(config,plan,workers) {
-  return inspectDevices(await deviceMemory(await vulkanInventory()),config,plan,workers);
+  return inspectDevices(await readGpus(),config,plan,workers);
 }
 
 // Resolve the chosen worker of every local GPU before any weights load. A
 // missing library, card or kernel path is an error, never another worker.
 export function localWorkers(config) {
-  return resolveWorkers(config,async()=>(await deviceMemory(await vulkanInventory())).devices);
+  return resolveWorkers(config,async()=>(await readGpus()).devices);
 }
 
 // Marks that show whether two connected sites use the same card, without saying
@@ -176,7 +172,7 @@ export async function cardMarks(config,salt) {
   let buses;
   if(config.boundCards) buses=config.boundCards.map(d=>pciAddress(d.pci));
   else {
-    const {devices}=await vulkanInventory(),own=config.site==='windows'?coordinatorDevices(config):config.linuxDevices;
+    const {devices}=await listGpus(),own=config.site==='windows'?coordinatorDevices(config):config.linuxDevices;
     buses=own.map(id=>pciAddress(devices.find(d=>d.id===id)?.deviceId??''));
   }
   return buses.every(Boolean)?buses.map(bus=>sha([salt,boot.trim(),bus].join('|')).slice(0,32)):undefined;
@@ -217,7 +213,9 @@ export async function preflight(config,tokens,checkingOnly,cache,outputCap=stage
   validateGroups(site.owners,config.profile);
   const windows=config.site==='windows';
   // 'windows' is the coordinator's role and 'linux' the worker's. Both run on either system.
-  if(!['linux','win32'].includes(process.platform)||process.arch!=='x64') throw Error('Moenet needs Windows x64 or Linux x64');
+  if(process.platform==='darwin'&&windows) throw Error('A Mac can only be a worker, not the coordinator');
+  if(!['linux x64','win32 x64','darwin arm64'].includes(process.platform+' '+process.arch))
+    throw Error('Moenet needs Windows x64, Linux x64 or a Mac with Apple Silicon and an arm64 Node');
   const bin=gpuBin();
   const ext=process.platform==='win32'?'.exe':'';
   const manifest=config.layerFiles?layerIndex(plan.profile):await json(join(config.dir,'manifest.json'));
@@ -240,7 +238,7 @@ export async function preflight(config,tokens,checkingOnly,cache,outputCap=stage
     const {head}=gpuModel(plan.profile);
     await verify(config.head,head.bytes,head.sha256);
   }
-  const inventory=await deviceMemory(await vulkanInventory()),gpu=inspectDevices(inventory,config,plan,workers);
+  const inventory=await readGpus(),gpu=inspectDevices(inventory,config,plan,workers);
   site.cards=Object.fromEntries(gpu.map(g=>[g.id,g]));
   // Only the private, locally resolved worker objects carry the physical CUDA index.
   const cuda=config.site==='windows'?coordinatorFor(config.windowsDevice,workers,gpu):undefined;
@@ -395,15 +393,8 @@ export function describeCards(recorder,{gpu,workers,owners}) {
     recorder.gpu(card.worker,{device:card.id,name:card.name,backend,path,experts,arch,driver,librarySha256:sha256?.library,workerSha256:sha256?.worker,tested,
       firstLayer,lastLayer:firstLayer+blocks.length-1,layers:blocks.length,totalBytes:card.totalBytes});
   }
-  recorder.attach(new RunSampler({cards:gpu.flatMap(({worker:index,deviceId,name})=>{
-    const bus=pciAddress(deviceId??''),vendor=/NVIDIA/i.test(name)?'nvidia':/AMD|Radeon/i.test(name)?'amd':null;
-    return bus&&vendor?[{index,bus,vendor}]:[];
-  })}));
+  recorder.attach(new RunSampler({cards:sampledCards(gpu.map(({worker:index,deviceId,name})=>({index,deviceId,name})))}));
 }
-
-const reportRounds=steps=>steps.map(({draft,accepted,committed,trimmed,ms,draftMs,targetMs,commitMs,headMs,submitMs,waitMs,tailMs,syncMs,hashMs,batch,ahead,discarded})=>
-  ({batch,draft,accepted,committed,trimmed,ms,draftMs,targetMs,commitMs,headMs,submitMs,waitMs,tailMs,syncMs,hashMs,
-    ahead:ahead===undefined?undefined:Math.max(0,aheadStates.indexOf(ahead)),discarded}));
 
 // Tests replace the parts that need a GPU.
 const parts={check:preflight,inventory:probeInventory,worker:undefined,decoder:openDecoder};

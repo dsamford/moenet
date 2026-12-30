@@ -32,11 +32,17 @@ function costs({context,rollback,mtp,returnHead,scratchBytes},cards) {
   const recurrent=groups.map((b,i)=>b.length-attn[i]);
   const prefix=values=>values.reduce((a,v)=>{a.push(a.at(-1)+v);return a;},[0]);
   const weights=prefix(flashLayerBytes),attention=prefix(attn),states=prefix(recurrent);
+  const downloads=cards.map(({fetchBudget:b})=>b&&prefix(groups.map((_,j)=>b.cached.includes(j+1)?0:1)));
   const reserves=cards.map(d=>runtimeReserve(d.worker)||768*2**20);
   // The subset search repeatedly prices the same intervals. Avoid materializing
   // block lists and detailed breakdowns inside the layer solver's inner loop.
   return (i,start,count,details=false)=>{
     const end=start+count,coordinator=i===0,tail=returnHead?end===n:coordinator;
+    const files=downloads[i];
+    if(files&&(!start||end===n||files[end]-files[start]>cards[i].fetchBudget.groups)) {
+      if(details) throw Error('Insufficient GPU memory or Flash cache space for fixed placement');
+      return Infinity;
+    }
     const attentionLayers=attention[end]-attention[start]+(coordinator&&mtp?1:0);
     const recurrentLayers=states[end]-states[start]+(coordinator?3:0)+(tail?2:0);
     const weightBytes=weights[end]-weights[start]+
@@ -57,6 +63,7 @@ function assign(options,fixed) {
   const result=fixed?{counts:fixed}:chooseLayers(cards,
     (i,start)=>i!==1||(start>=range[0]&&start<=range[1]),i=>rates[i],requirements,n);
   const layerCounts=result.counts??result.closest;
+  if(!layerCounts) throw Error('Insufficient GPU memory or Flash cache space for this placement');
   let cursor=0;
   const devices=cards.map((d,i)=>{
     const k=layerCounts[i],budget=requirements(i,cursor,k,true);
@@ -78,6 +85,7 @@ function assign(options,fixed) {
 
 function reprice(plan,options) {
   const prior=options.previous.layerCounts;
+  if(plan.devices.some(d=>d.fetchBudget)) return;
   if(!Array.isArray(prior)||prior.length!==plan.devices.length||
      prior.some(c=>!Number.isSafeInteger(c)||c<1)||sum(prior)!==n) return;
   try {return assign({...options,devices:plan.devices},prior);}

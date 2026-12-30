@@ -9,7 +9,7 @@ import {parseArgs} from 'node:util';
 import {maxGpuDraft} from '../runtime/wan/context.mjs';
 import {reportedFormats,wireSize} from '../runtime/wan/link-format.mjs';
 import {linkName,reasonText} from '../runtime/wan/link-class.mjs';
-import {RunRecorder,aheadStates,checkParts,checkPart,maxReportBytes,maxSites,readParts,reportKind,reportWorkerSlots,round,spread} from '../runtime/wan/run-report.mjs';
+import {RunRecorder,aheadStates,checkParts,checkPart,maxReportBytes,maxSites,p99,readParts,reportKind,reportWorkerSlots,round,spread} from '../runtime/wan/run-report.mjs';
 
 const sum=values=>values.reduce((s,x)=>s+x,0);
 const mean=values=>values.length?round(sum(values)/values.length):null;
@@ -25,12 +25,15 @@ function records(table) {
   return Array.from({length},(_,i)=>Object.fromEntries(names.map(n=>[n,table.columns[n][i]])));
 }
 
-function batchesOf(part) {
-  const {promptTokens}=part.options??{};
+// The eight slots of every report, and more where a Flash site filled them.
+const slotted=part=>part.gpus.filter((_,k)=>k<reportWorkerSlots||part.batches?.columns['service'+k+'Ms']!==undefined);
+
+// A Flash worker never learns the length of the prompt. The coordinator's part has it.
+function batchesOf(part,promptTokens=part.options?.promptTokens) {
   const rows=records(part.batches);
   return rows.map((b,i)=>({...b,output:promptTokens!==null&&promptTokens!==undefined&&b.pos>=promptTokens,
     changed:i>0?b.rows!==rows[i-1].rows:null,
-    workers:part.gpus.slice(0,reportWorkerSlots).map((g,k)=>({index:g.index,idle:b['idle'+k+'Ms']??null,queue:b['queue'+k+'Ms']??null,
+    workers:slotted(part).map((g,k)=>({index:g.index,idle:b['idle'+k+'Ms']??null,queue:b['queue'+k+'Ms']??null,
       service:b['service'+k+'Ms']??null,gpu:b['gpu'+k+'Ms']??null}))}));
 }
 
@@ -98,19 +101,121 @@ function roundParts(step,batch,held) {
   return parts;
 }
 
+// Everything a request waited for at least this long is listed by itself.
+export const pauseMs=1000;
+const largest=(parts,limit=0)=>[...parts].filter(([,ms])=>ms>limit).sort((a,b)=>b[1]-a[1]);
+
+// A pause is a time in which no batch came back to the coordinator. Its own clock
+// gives the start and the length. The intervals of the batch that ended it, on the
+// clocks of all sites, say what everyone waited for.
+function pausesOf(main,batches,steps,held) {
+  const out=[],seen=new Set();
+  let before=0,waited;
+  for(const b of batches) {
+    const {localMs,writeMs,replyMs,startMs}=b;
+    const isNew=!seen.has(b.rows);
+    seen.add(b.rows);
+    if(![localMs,writeMs,replyMs,startMs].every(Number.isFinite)) return out;
+    const end=startMs+localMs+writeMs+replyMs+(b.checkMs??0),length=end-before;
+    // The bounded recorder keeps the start and end of a long request. The
+    // time between nonconsecutive rows includes unobserved replies.
+    const consecutive=waited?b.seq===waited.seq+1:!main.batches.omitted||b.seq===1;
+    if(consecutive&&length>=pauseMs) {
+      // From the end back, as long as the pause reaches.
+      let left=length;
+      const parts=new Map(),add=(name,ms)=>{
+        const part=Math.min(left,Math.max(0,ms??0));
+        left-=part;
+        if(part>0) parts.set(name,(parts.get(name)??0)+part);
+      };
+      const away=held(b.seq),links=writeMs+replyMs-sum(away.map(h=>h?.heldMs??0)),known=away.length&&away.every(Boolean);
+      const stage=w=>{
+        if(w.gpu===null) add('W'+w.index,w.service);
+        else {
+          add('pipe of W'+w.index,w.service-w.gpu);
+          add('W'+w.index,w.gpu);
+        }
+        add('queue of W'+w.index,w.queue);
+      };
+      add('checking replies',b.checkMs);
+      if(known) {
+        // Nobody can tell the two directions apart without a common clock.
+        add('links',links/2);
+        for(const h of away.toReversed()) {
+          const inside=sum(h.workers.map(w=>(w.queue??0)+(w.service??0)));
+          add('reply queue of site '+h.site,h.heldMs-inside);
+          for(const w of h.workers.toReversed()) stage(w);
+        }
+        add('links',links/2);
+      } else add('links and other sites',writeMs+replyMs);
+      for(const w of b.workers.toReversed()) stage(w);
+      // The rest is before this batch: the decoder had not sent it yet.
+      if(left>0) {
+        const step=steps.get(b.seq),prior=steps.get(b.seq-1);
+        const own=[['drafting',step?.draftMs],['first blocks',step?.headMs],['last blocks and head',prior?.tailMs],['MTP sync',prior?.syncMs],
+          ['rollback',(prior?.commitMs??0)-(prior?.syncMs??0)],['token choice and hashes',prior?prior.ms-prior.draftMs-prior.targetMs-prior.commitMs:0]]
+          .filter(([,ms])=>ms>0);
+        for(const [name,ms] of largest(own)) add('decoder, '+name,ms);
+        add(b.output&&!prior?'decoder, first token and MTP sync after the prompt':b.output?'decoder, other':'decoder',left);
+      }
+      const [[name,ms],...rest]=largest(parts);
+      out.push({atMs:round(before),ms:round(length),seq:b.seq,pos:b.pos,rows:b.rows,output:b.output,firstWithRows:isNew,
+        waitedFor:name,waitedMs:round(ms),also:rest.filter(([,x])=>x>=.1*length).slice(0,3).map(([k,x])=>({name:k,ms:round(x)}))});
+    }
+    before=Math.max(before,end);
+    waited=b;
+  }
+  return out;
+}
+// Without the coordinator's part, a site only knows its own cards and how long
+// nothing came in.
+function ownPauses(batches) {
+  const out=[],seen=new Set();
+  let before,previous;
+  for(const b of batches) {
+    const isNew=!seen.has(b.rows);
+    seen.add(b.rows);
+    if(!Number.isFinite(b.startMs)||!Number.isFinite(b.heldMs)) return out;
+    const note=(atMs,ms,waitedFor)=>out.push({atMs:round(atMs),ms:round(ms),seq:b.seq,pos:b.pos,rows:b.rows,output:b.output,firstWithRows:isNew,waitedFor,waitedMs:round(ms),also:[]});
+    if(before!==undefined&&b.seq===previous+1&&b.startMs-before>=pauseMs) note(before,b.startMs-before,'the coordinator or the link');
+    let at=b.startMs;
+    for(const w of b.workers) {
+      at+=w.queue??0;
+      if(w.service>=pauseMs) note(at,w.service,'W'+w.index);
+      at+=w.service??0;
+    }
+    before=b.startMs+b.heldMs;
+    previous=b.seq;
+  }
+  return out;
+}
+// A failed request can end long after its last batch.
+function lastPause(part,batches,pauses) {
+  const b=batches.at(-1);
+  if(part.status==='ok'||part.status==='ended'||!part.started||!part.ended||!b) return;
+  const end=b.startMs+(b.heldMs??((b.localMs??0)+(b.writeMs??0)+(b.replyMs??0))),ms=Date.parse(part.ended)-Date.parse(part.started)-end;
+  if(ms>=pauseMs) pauses.push({atMs:round(end),ms:round(ms),seq:null,pos:null,rows:null,output:null,firstWithRows:null,waitedFor:'a batch that never came back, until the request failed',waitedMs:round(ms),also:[]});
+}
+
 const meanParts=list=>{
   const names=[...new Set(list.flatMap(p=>Object.keys(p)))];
   return Object.fromEntries(names.map(n=>[n,mean(list.map(p=>p[n]??0))]));
 };
 
-export function summarize(parts) {
+export function summarize(parts,missing=[]) {
   const main=parts.find(p=>p.role==='coordinator');
-  const tables=new Map(parts.map(p=>[p.site,batchesOf(p)]));
-  const workers=parts.flatMap(p=>p.gpus.slice(0,reportWorkerSlots).map((g,k)=>({index:g.index,site:p.site,...workerTimes(tables.get(p.site),k)})))
+  const tables=new Map(parts.map(p=>[p.site,batchesOf(p,p.options?.promptTokens??main?.options?.promptTokens)]));
+  const workers=parts.flatMap(p=>slotted(p).map((g,k)=>({index:g.index,site:p.site,...workerTimes(tables.get(p.site),k)})))
     .sort((a,b)=>a.index-b.index);
-  if(!main) return {speed:null,rounds:null,workers,link:null};
-  const batches=tables.get(main.site),others=parts.filter(p=>p!==main&&p.batches);
-  const bySeq=others.map(p=>({site:p.site,at:new Map(tables.get(p.site).map(b=>[b.seq,b]))}));
+  if(!main) {
+    const pauses=ownPauses(tables.get(parts[0].site));
+    lastPause(parts[0],tables.get(parts[0].site),pauses);
+    return {speed:null,rounds:null,workers,link:null,pauses};
+  }
+  // A missing site, dropped table or absent batch leaves the network and
+  // remote work inseparable, even on a direct worker-to-worker edge.
+  const batches=tables.get(main.site),others=[...parts.filter(p=>p!==main),...missing];
+  const bySeq=others.map(p=>({site:p.site,at:new Map(tables.get(p.site)?.map(b=>[b.seq,b]))}));
   const heldFor=seq=>bySeq.map(({site,at})=>{
     const b=at.get(seq);
     return Number.isFinite(b?.heldMs)?{site,heldMs:b.heldMs,workers:b.workers}:null;
@@ -121,15 +226,17 @@ export function summarize(parts) {
   const prompt=batches.filter(b=>!b.output),a=prompt[Math.floor(prompt.length*.1)],z=prompt[Math.floor(prompt.length*.9)];
   const speed=r?{promptTokensPerSecond:rate(r.promptTokens,r.firstTokenMs),
     promptSteadyTokensPerSecond:a&&z&&z.pos>a.pos?rate(z.pos-a.pos,z.startMs-a.startMs):null,
-    outputTokensPerSecond:rate(r.outputTokens-1,r.wallMs-r.firstTokenMs)}:null;
+    outputTokensPerSecond:rate(r.outputTokens-1,r.wallMs-r.firstTokenMs),firstTokenMs:round(r.firstTokenMs)}:null;
   const steps=records(main.rounds);
   let rounds=null;
+  const bySequence=new Map();
   // The final abandoned tail has no following round to charge it to.
   const thrown=r?.ahead?.discardedBatches??sum(steps.map(s=>s.discarded??0));
   if(steps.length) {
     const omitted=main.batches?.omitted??0,skipped=main.rounds.omitted,prefill=Math.ceil(promptTokens/tile);
     const joined=steps.map((s,i)=>{
       const batch=batches[(s.batch??prefill+skipped+i+1)-1-omitted];
+      if(batch) bySequence.set(batch.seq,s);
       // A chained verification can use the next batch's first proposal.
       // Its actual width then equals draft, not draft+1.
       const sent=s.ahead!=null&&s.batch!=null;
@@ -143,7 +250,7 @@ export function summarize(parts) {
     // Keep the allocation bounded even for callers that bypass checkPart.
     if(steps.some(s=>!Number.isInteger(s.draft)||s.draft<0||s.draft>maxGpuDraft)) throw Error('Invalid run report draft');
     const deepest=Math.max(...steps.map(s=>s.draft));
-    rounds={...describe(joined),
+    rounds={...describe(joined),p99Ms:p99(joined.map(s=>s.ms)),
       acceptance:Array.from({length:deepest},(_,p)=>{
         const offered=steps.filter(s=>s.draft>p).length,accepted=steps.filter(s=>s.accepted>p).length;
         return {position:p+1,offered,accepted,rate:round(accepted/offered)};
@@ -159,7 +266,9 @@ export function summarize(parts) {
     const held=heldFor(b.seq);
     return held.length&&held.every(Boolean)?b.writeMs+b.replyMs-sum(held.map(h=>h.heldMs)):NaN;
   }));
-  return {speed,rounds,workers,transitMs:{prompt:transit(false),output:transit(true)}};
+  const pauses=pausesOf(main,batches,bySequence,heldFor);
+  lastPause(main,batches,pauses);
+  return {speed,rounds,workers,pauses,transitMs:{prompt:transit(false),output:transit(true)}};
 }
 
 const worst=parts=>['failed','stopped'].find(s=>parts.some(p=>p.status===s))??parts[0].status;
@@ -167,7 +276,7 @@ export function combineParts(parts,missing=[]) {
   const sites=[...parts].sort((a,b)=>a.site-b.site);
   const main=sites.find(p=>p.role==='coordinator')??sites[0];
   return {kind:reportKind,id:main.id,started:main.started,status:worst([main,...sites]),complete:!missing.length,missing,
-    summary:summarize(sites),
+    summary:summarize(sites,missing),
     // Every measured connection, for any number of sites in chain order.
     links:sites.flatMap(p=>p.links),
     sites:sites.map(({links:_,...p})=>p)};
@@ -230,9 +339,10 @@ export class RunReporter extends RunRecorder {
   #pids=new Set();
   #file;
   #part;
-  constructor({dir,log=console.error,sites=2,peer=false,...options}) {
+  constructor({dir,log=console.error,sites=2,peer=false,print=false,...options}) {
     super(options);
-    Object.assign(this,{dir,log,sites,peer,waiting:false});
+    // With `print` the finished report also goes to the log.
+    Object.assign(this,{dir,log,sites,peer,print,waiting:false});
   }
   attach(sampler) {
     this.sampler?.close();
@@ -262,7 +372,7 @@ export class RunReporter extends RunRecorder {
   async conclude(status,details={}) {
     await this.settle();
     const last=this.batches.at(-1);
-    const at=this.phase!=='request'||!last?this.phase:last.pos<this.options.promptTokens?'prompt':'output';
+    const at=details.at??(this.phase!=='request'||!last||!this.options.promptTokens?this.phase:last.pos<this.options.promptTokens?'prompt':'output');
     // A report must never end a run, so fall back to the bare facts.
     try {this.#part=this.finish(status,{...details,at});}
     catch(e) {
@@ -318,7 +428,7 @@ export class RunReporter extends RunRecorder {
       if(this.#file&&this.#file!==path) await publishFile(()=>fs.unlink(this.#file)).catch(()=>{});
       this.#file=path;
       if(!report.missing.some(m=>m.reason==='pending'))
-        this.log('Run report '+(report.complete?'complete':'without '+report.missing.map(m=>'site '+m.site+' ('+m.reason+')').join(', '))+'. '+path);
+        this.log((this.print?render(report)+'\n':'')+'Run report '+(report.complete?'complete':'without '+report.missing.map(m=>'site '+m.site+' ('+m.reason+')').join(', '))+'. '+path);
     } catch(e) {
       if(e.code==='EEXIST'&&this.#file&&this.role==='worker'&&report.id) return this.lacking('invalid');
       this.log('Run report not written. '+[e.syscall,e.code??e.message].filter(Boolean).join(' '));
@@ -348,6 +458,8 @@ const leftOut=d=>'the '+d.table+' table'+(d.column?', impossible value in '+d.co
 
 export function render(report) {
   const {summary:s,sites,links}=report,out=[],main=sites.find(p=>p.role==='coordinator');
+  // A lone part of a Flash worker can't tell the prompt from the output.
+  const length=sites.map(p=>p.options?.promptTokens).find(Number.isFinite)??null;
   const o=(main??sites[0]).options??{},r=main?.result;
   out.push('Run '+(report.id??'without id')+', '+report.started+', '+report.status+(report.complete?'':'. INCOMPLETE'));
   for(const m of report.missing) out.push('  Missing: site '+m.site+' ('+m.reason+')');
@@ -357,11 +469,12 @@ export function render(report) {
   out.push('  '+[o.profile,o.rows+' rows','pipeline '+o.pipeline,'draft '+drafting(o),'return '+(o.returnMode??'full'),
     'layers '+(o.layerCounts?.length?o.layerCounts:sites.flatMap(p=>p.gpus.map(g=>g.layers))).join('/'),'request '+(o.request??'-')].join(', '));
   if(r) out.push('Speed','  Prompt '+r.promptTokens+' tokens, '+f(s.speed.promptTokensPerSecond)+' tok/s (steady '+f(s.speed.promptSteadyTokensPerSecond)+')',
+    '  First token after '+f(s.speed.firstTokenMs/1000,2)+' s',
     '  Output '+r.outputTokens+' tokens, '+f(s.speed.outputTokensPerSecond)+' tok/s'+(r.stop?', stop '+r.stop:''),
     ...(r.hashMs>0&&r.outputTokens?['  Output hashes '+f(r.hashMs/r.outputTokens,2)+' ms per token, on a side thread']:[]));
   const n=s.rounds;
   if(n) {
-    out.push('Rounds: '+n.rounds+', '+f(n.tokensPerRound,2)+' tokens each, '+pair(n.ms)+' ms (median / p95)',
+    out.push('Rounds: '+n.rounds+', '+f(n.tokensPerRound,2)+' tokens each, '+pair(n.ms)+' / '+f(n.p99Ms)+' ms (median / p95 / p99)',
       '  Accepted by guess: '+n.acceptance.map(a=>f(100*a.rate,0)+'% of '+a.offered).join(', '));
     if(n.ahead) out.push('  Sent ahead: '+n.ahead.used+' used, '+n.ahead.discarded+' discarded, '+n.ahead.none+' not sent. '+n.ahead.batchesDiscarded+' batches thrown away');
     if(n.partsMs) out.push('One round, mean of '+n.partsRounds+(n.partsRounds<n.rounds?' that did not overlap':'')+', ms',
@@ -369,10 +482,16 @@ export function render(report) {
     out.push('Rounds by row count, ms (median / p95)',...columns([['rows','rounds','tok/s','all','same as before','changed'],
       ...n.byRows.map(x=>[x.rows,x.rounds,f(x.tokensPerSecond),pair(x.ms),pair(x.unchangedMs),pair(x.changedMs)])]));
   }
+  if(s.pauses.length) {
+    const shown=[...s.pauses].sort((a,b)=>b.ms-a.ms).slice(0,20).sort((a,b)=>a.atMs-b.atMs);
+    out.push('Pauses of 1 s or more: '+s.pauses.length+', '+f(sum(s.pauses.map(p=>p.ms))/1000)+' s in all'+(shown.length<s.pauses.length?'. The longest '+shown.length:''),
+      ...shown.map(p=>'  At '+f(p.atMs/1000,2)+' s for '+f(p.ms/1000,2)+' s'+(p.seq===null?'':', batch '+p.seq+' ('+(length===null?'':p.output?'output, ':'prompt, ')+p.rows+' rows'+
+        (p.firstWithRows?', the first of this size':'')+')')+'. Waited for '+p.waitedFor+(p.seq===null?'':' '+f(p.waitedMs/1000,2)+' s')+p.also.map(a=>', '+a.name+' '+f(a.ms/1000,2)+' s').join('')));
+  } else if(sites.some(p=>p.batches?.columns.seq.length)) out.push('Pauses of 1 s or more: none');
   for(const phase of ['prompt','output']) {
     const w=s.workers.filter(x=>x[phase]);
     if(!w.length) continue;
-    out.push('GPU workers, '+phase+', ms per batch (median / p95)',...columns([['','GPU','pipe','queue','idle before','busy'],
+    out.push('GPU workers, '+(length===null?'prompt and output':phase)+', ms per batch (median / p95)',...columns([['','GPU','pipe','queue','idle before','busy'],
       ...w.map(x=>['W'+x.index,pair(x[phase].gpuMs),pair(x[phase].pipeMs,2),pair(x[phase].queueMs,2),pair(x[phase].idleMs),f(x[phase].busyPercent,0)+'%'])]));
     if(phase==='output') out.push('GPU ms by row count (same as before | changed)',...columns([['rows',...w.map(x=>'W'+x.index)],
       ...[...new Set(w.flatMap(x=>x.output.byRows.map(b=>b.rows)))].sort((a,b)=>a-b).map(rows=>[rows,...w.map(x=>{
@@ -385,12 +504,19 @@ export function render(report) {
     ...cards.map(({p,g})=>['W'+g.index+' '+(g.name??g.device),p.site,g.backend?g.backend+(g.path?' '+g.path:''):'-',{known:'known card',here:'self-tested here'}[g.tested]??'-',g.layers??'-',
       [g.usedBytes?.start,g.usedBytes?.peak,g.usedBytes?.end].map(gib).join(' / '),f(g.coreMHz?.p50,0),f(g.celsius?.p50,0),f(g.watts?.p50,0),
       g.busyPercent?f(g.busyPercent.p50,0)+'%':'-',g.lateShaders??'-'])]));
+  for(const {g} of cards) {
+    if(Number.isFinite(g.decoderBytes)) out.push('  W'+g.index+' also holds the decoder with its draft model, '+gib(g.decoderBytes)+' GiB');
+    if(g.moved) out.push('  W'+g.index+' keeps '+gib(g.moved.weightBytes)+' GiB of its experts of layer '+g.moved.layer+' on W'+g.moved.to+'. Their time is part of W'+g.index);
+  }
+  const allocated=cards.filter(({g})=>Number.isFinite(g.scratchBytes));
+  if(allocated.length) out.push('Allocated by the native workers, GiB',...columns([['','weights','state','scratch','of'],
+    ...allocated.map(({g})=>['W'+g.index,gib(g.weightBytes),gib(g.stateBytes),gib(g.scratchBytes),gib(g.totalBytes)])]));
   if(links.length) out.push('Links',...columns([['','round trip start','end','up Mb/s','down Mb/s','TCP RTT ms','TCP min ms','retransmits','data segments','out of order'],
     ...links.map(l=>[l.from+' to '+l.to,pair(l.rttMs?.start),pair(l.rttMs?.end),f(l.upMbps,0),f(l.downMbps,0),
       f(l.tcp?.rttMs),f(l.tcp?.minRttMs),l.tcp?.retransmits??'-',l.tcp?.segments??'-',l.tcp?.outOfOrder??'-'])]));
   for(const {from,to,network:n} of links) if(n?.class) out.push('  '+from+' to '+to+': '+linkName(n.class)+', '+reasonText(n.reason)+(n.by&&n.reason!=='sites-differ'?' (decided by '+(n.by==='both'?'both sites':'site '+(n.by==='this'?from:to))+')':'')+
     (n.reason==='sites-differ'&&n.own?'. Site '+from+' says '+linkName(n.own)+' ('+reasonText(n.ownReason)+')':''));
-  for(const l of links) if(l.path&&l.from<l.to) out.push('  '+l.from+' to '+l.to+': '+(l.path==='direct'?'direct connection':'through the coordinator'+(l.fallback?', because '+relayText(l.fallback):'')));
+  for(const l of links) if(l.path&&l.from<l.to) out.push('  '+l.from+' to '+l.to+': '+(l.standby?'standby connection, no activation traffic':l.path==='direct'?'direct connection':'through the coordinator'+(l.fallback?', because '+relayText(l.fallback):'')));
   for(const {from,to,...l} of links) if(l.format) out.push('  '+from+' to '+to+': values as '+l.format+', '+f(l.sentBytes/1e6)+' MB sent, '+f(l.receivedBytes/1e6)+' MB received'+
     (l.packMs||l.unpackMs?', '+f(l.packMs)+' ms packing, '+f(l.unpackMs)+' ms unpacking in all':''));
   for(const l of links) if(l.format?.includes('+')) {
@@ -445,7 +571,9 @@ export function compare(a,b) {
     row('prompt tok/s, steady',x.speed?.promptSteadyTokensPerSecond,y.speed?.promptSteadyTokensPerSecond),
     row('output tok/s',x.speed?.outputTokensPerSecond,y.speed?.outputTokensPerSecond),
     row('tokens per round',x.rounds?.tokensPerRound,y.rounds?.tokensPerRound,2),
-    row('ms per round, mean',x.rounds?.meanMs,y.rounds?.meanMs),row('ms per round, p95',x.rounds?.ms?.p95,y.rounds?.ms?.p95));
+    row('ms per round, mean',x.rounds?.meanMs,y.rounds?.meanMs),row('ms per round, p95',x.rounds?.ms?.p95,y.rounds?.ms?.p95),
+    row('first token, s',x.speed?.firstTokenMs/1000,y.speed?.firstTokenMs/1000,2),
+    row('pauses of 1 s or more',x.pauses.length,y.pauses.length,0));
   for(const name of new Set([x,y].flatMap(s=>Object.keys(s.rounds?.partsMs??{}))))
     rows.push(row('  '+name,x.rounds?.partsMs?.[name],y.rounds?.partsMs?.[name]));
   for(const {position} of (x.rounds?.acceptance.length??0)>=(y.rounds?.acceptance.length??0)?x.rounds?.acceptance??[]:y.rounds.acceptance)
@@ -485,6 +613,7 @@ export function compare(a,b) {
 export function timingLines(report) {
   const [main,other]=[report.sites.find(p=>p.role==='coordinator'),report.sites.find(p=>p.site===1)];
   if(!report.complete||report.sites.length!==2||!main||!other) throw Error('Expected a complete report of two sites. A longer chain is in the report itself');
+  if(main.options?.profile?.startsWith('flash')) throw Error('Timing export is for Nano. A Flash report has all batches in its own tables');
   if([main,other].some(p=>!p.batches||p.batches.omitted))
     throw Error('Expected all batches for timing export');
   const id='MOENET_GPU_TIMING_ID '+report.id.repeat(2);
