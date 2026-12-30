@@ -249,8 +249,8 @@ export function gpuStageCosts(cards,counts,shared,local=1) {
 // the tightest card, then the earliest cut. Each step fixes one limit and asks
 // whether a split within all limits so far exists. `cut(i,start)` says whether
 // card i may start with that layer, which limits the cuts between two boxes.
-export function chooseLayers(cards,cut,cost,vram) {
-  const layers=routed.length,n=cards.length;
+export function chooseLayers(cards,cut,cost,vram,layers=routed.length) {
+  const n=cards.length;
   const grid=f=>Array.from({length:n},(_,i)=>Array.from({length:layers},(_,start)=>
     Array.from({length:layers-start+1},(_,count)=>count?f(i,start,count):0)));
   const need=grid(vram),spare=(i,s,c)=>cards[i].budgetBytes-need[i][s][c];

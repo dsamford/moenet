@@ -59,6 +59,7 @@ MNB_EXPORT const char *mnb_backend_name(void); /* "cpu", "hip", "cuda", "sycl" *
 #define MNB_HAS_MATRIX_FP4    (1ull<<7)  /* optional: nothing here requires FP4 */
 #define MNB_HAS_ATOMIC_I64    (1ull<<8)
 #define MNB_HAS_FP64          (1ull<<9)
+#define MNB_HAS_LOGIT_ROUTER_V1 (1ull<<10) /* accepts MNB_PART_LOGIT_ROUTER_V1 */
 #define MNB_IS_DISPLAY        (1ull<<16) /* may drive a display: keep submissions short */
 #define MNB_IS_INTEGRATED     (1ull<<17) /* shares system memory */
 #define MNB_IS_REFERENCE      (1ull<<18) /* the CPU reference */
@@ -142,9 +143,13 @@ typedef struct mnb_layer { /* one block; no struct_size: this struct never chang
 #define MNB_PART_HEAD   4u /* reserved */
 #define MNB_PART_MTP    8u /* reserved */
 
+/* Routing extension to ABI v1. Old backends reject the extra part bit.
+ * The caller must also check MNB_HAS_LOGIT_ROUTER_V1 on the chosen device. */
+#define MNB_PART_LOGIT_ROUTER_V1 (1u<<16)
+
 typedef struct mnb_segment_desc {
     uint32_t struct_size;
-    uint32_t parts;             /* MNB_PART_LAYERS */
+    uint32_t parts;             /* MNB_PART_LAYERS, optionally OR MNB_PART_LOGIT_ROUTER_V1 */
     const mnb_layer *layers;    /* consecutive, any count from 1 */
     uint32_t n_layers;
     uint32_t capacity;          /* positions */
@@ -216,6 +221,13 @@ typedef struct mnb_memory {
     uint64_t host;                    /* pinned or shared host bytes */
 } mnb_memory;
 MNB_EXPORT int mnb_segment_memory(mnb_segment *segment, mnb_memory *memory);
+
+/* Optional symbols mnb_bind_experts_v1 and mnb_expert_memory_v1. Bind
+ * before upload. The peer device must outlive the segment. Only the suffix
+ * [first, experts) of the two MXFP4 projections in the given block resides
+ * on the peer. Report its allocations separately from segment_memory. */
+typedef int (*mnb_bind_experts_v1_fn)(mnb_segment *,mnb_device *,int32_t block,uint32_t first);
+typedef int (*mnb_expert_memory_v1_fn)(mnb_segment *,mnb_memory *);
 
 /* ---- Checks -------------------------------------------------------------- */
 /* Run one operation from given inputs, so that errors do not accumulate.
@@ -308,7 +320,9 @@ MNB_EXPORT int mnb_segment_check(mnb_segment *segment, const mnb_check_args *arg
  *
  * Dense:   linear(ffn_down, act(linear(ffn_up, f)))
  * Routed:  p = sigmoid(linear(ffn_gate_inp, q))
- *          ids = the experts_used largest p + exp_probs_b.bias, ties: lowest id
+ *          rank by p + exp_probs_b.bias, or by the raw gate logit plus that
+ *          bias with MNB_PART_LOGIT_ROUTER_V1. Select experts_used, ties to
+ *          lowest id. Weights in both cases use the original unbiased p.
  *          w = p[ids] / max(sum p[ids], 2^-14) * expert_scale
  *          l = linear(ffn_latent_down, q)
  *          z = sum_i w[i] * linear(ffn_down_exps[i], act(linear(ffn_up_exps[i], l)))
