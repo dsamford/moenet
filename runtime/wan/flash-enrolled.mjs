@@ -1,6 +1,6 @@
 // A Flash session over the connection of an enrolled worker, on the registration
-// port that Nano uses. The worker dials, loads its cards and then waits. Nothing
-// here starts work: each operator approves the fingerprint of the route first.
+// port that Nano uses. A worker may offer capacity first, or arrive with a
+// preapproved fingerprint. Only the coordinator can start an inference request.
 import {heartbeat} from './heartbeat.mjs';
 import {frames,isBeat,isReportFrame,readBody,readReportHeader,reportFrame} from './run-report.mjs';
 import {takePart} from './gpu-site.mjs';
@@ -33,18 +33,20 @@ export const farewell=raw=>parting(farewells[raw.readUInt32LE(8)]??farewells[0])
 const starts=new Set([16,53]);
 
 // Bytes behind the header of a model frame.
-function bodySize(raw,returns) {
+function bodySize(raw,tail) {
   if(/^FL(?:E1|C2)$/.test(raw.toString('latin1',0,4))) return 0;
   const {format,head}=openHeader(raw),packed=head.readUInt32LE(12);
-  const rows=head.toString('latin1',0,4)==='MSG2'?(packed&63)+1:packed&65535;
-  return flashCodec.wireSize(rows,returns,format)-16;
+  const magic=head.toString('latin1',0,4);
+  if(magic!=='MSG1'&&magic!=='MSG2') throw Error('Unexpected Flash frame');
+  const rows=magic==='MSG2'?(packed&63)+1:packed&65535;
+  return flashCodec.wireSize(rows,tail,format)-16;
 }
 
 // Reads a stream that carries model frames, signs of life and, if both sites offered
 // it, the frames of the run report. A session that failed can leave a read under way
 // or a frame half read, so this keeps track of both. After freeze() only control()
 // reads on: it drops the rest of the session and returns the next report frame.
-function framing(path,read,returns) {
+function framing(path,read) {
   const over=()=>Error('The Flash session is over');
   let frozen=false,reading,owed=0;
   async function take(size,allowEnd) {
@@ -63,6 +65,7 @@ function framing(path,read,returns) {
   return {
     async next(size,allowEnd=false) {
       if(!starts.has(size)) {
+        if(frozen) throw over();
         owed=0;
         return take(size,allowEnd);
       }
@@ -87,7 +90,7 @@ function framing(path,read,returns) {
         }
         if(size!==16) return Buffer.concat([head,await take(size-16)]);
         // A wrong header fails in the session. What follows it is then unknown.
-        try {owed=bodySize(head,returns);} catch {owed=NaN;}
+        try {owed=bodySize(head,path.receivesTail);} catch {owed=NaN;}
         return head;
       }
     },
@@ -100,7 +103,7 @@ function framing(path,read,returns) {
           reading=undefined;
           raw=await promise;
           if(raw&&size!==16) continue;
-        } else if(owed) {
+        } else if(owed!==0) {
           if(Number.isNaN(owed)) throw Error('Unexpected Flash frame');
           await read(owed);
           owed=0;
@@ -109,7 +112,7 @@ function framing(path,read,returns) {
         if(!raw) throw Error('GPU site connection ended');
         if(isBeat(raw)) continue;
         if(isReportFrame(raw)) return raw;
-        const rest=bodySize(raw,returns);
+        const rest=bodySize(raw,path.receivesTail);
         if(rest) await read(rest);
       }
     }
@@ -117,10 +120,10 @@ function framing(path,read,returns) {
 }
 
 // `link` is what both ends agreed on. Its class picks the format of the route.
-// `shared` says that both sites offered a run report, `returns` that this one gets
-// the replies. A session sets `abort`, and the coordinator's also `before`, which
+// `shared` says that both sites offered a run report.
+// A session sets `abort`, and the coordinator's also `before`, which
 // shares the report of a failed request before the connection closes.
-export function enrolledLink({socket,read,link,beat,beating,ready,shared=false,returns=false}) {
+export function enrolledLink({socket,read,link,beat,beating,ready,shared=false}) {
   const life=heartbeat(socket,beat,beating);
   const lost=new AbortController();
   const closed=()=>{life.stop();lost.abort(Error('Flash site connection closed'));};
@@ -128,7 +131,7 @@ export function enrolledLink({socket,read,link,beat,beating,ready,shared=false,r
   socket.once('close',closed);
   if(socket.destroyed||socket.readableEnded) closed();
   let leaving;
-  const path={socket,raw:read,shared,link,kind:link.class==='local'?'lan':'wan',ready,signal:lost.signal,
+  const path={socket,raw:read,shared,receivesTail:false,link,kind:link.class==='local'?'lan':'wan',ready,signal:lost.signal,
     // The coordinator's end. Each request frame is one write, so this one stands
     // between two of them. The other site closes when it has read the reason.
     leave(code='failed',error) {
@@ -154,18 +157,39 @@ export function enrolledLink({socket,read,link,beat,beating,ready,shared=false,r
       life.stop();
       await limit((async()=>{while(await path.read(16,true));})(),drainMs).catch(()=>{});
     }};
-  const {next,...rest}=framing(path,read,returns);
+  const {next,...rest}=framing(path,read);
   return Object.assign(path,rest,{read:next});
 }
 
 const site=/^[A-Za-z0-9][A-Za-z0-9._-]{0,62}$/,digest=/^[a-f0-9]{64}$/;
 
 // The coordinator's side: which enrolled machines wait with a loaded Flash route.
-export function flashDesk({put,get,prove,classify,busy,beat,beating,run,log,loadTimeoutMs=loadMs,reports=()=>undefined}) {
+export function flashDesk({put,get,prove,classify,busy,beat,beating,run,log,introduce,prime,offer,reports=()=>undefined,loadTimeoutMs=loadMs}) {
   const waiting=new Map();
+  let expected;
+  // Start the introductions as soon as the assigned sites are resident. This
+  // also runs on their next enrollment connection, between warm requests.
+  // Scope a prepared mesh to this exact set of authenticated sockets.
+  function preconnect(assignment=expected) {
+    if(!prime||!assignment) return;
+    expected=assignment;
+    const {session,ids}=assignment,group=session.sites.slice(1).map(s=>waiting.get(ids[s.id]));
+    if(!group.some(m=>m?.mesh)||!group.every((m,i)=>m?.status==='ready'&&m.site===session.sites[i+1].id&&
+       m.fingerprint===session.fingerprint&&!m.path.used&&!m.socket.destroyed)) return;
+    if(group.every(m=>m.prepared&&m.prepared===group[0].prepared)) return;
+    const prepared={group,connected:false};
+    for(const m of group) m.prepared=prepared;
+    prepared.promise=prime(group,session,log).then(activate=>{prepared.connected=true;return activate;});
+    prepared.promise.catch(()=>{
+      // A partially completed broker exchange has an unknown byte boundary.
+      for(const m of group) if(m.prepared===prepared) m.socket.destroy();
+    });
+  }
   async function worker(socket,read) {
-    const {id,site:name,fingerprint,version,marks,report}=await get(read);
+    const message=await get(read);
+    const {id,site:name,fingerprint,version,marks,peerLinks,report}=message;
     prove(socket,id);
+    if(message.offer===1&&offer) return offer(socket,read,message);
     if(![1,2].includes(version)||typeof name!=='string'||!site.test(name)||typeof fingerprint!=='string'||!digest.test(fingerprint))
       throw Error('Invalid Flash request');
     if(marks!==undefined&&(!Array.isArray(marks)||!marks.length||marks.length>flashMaxRemote||
@@ -178,15 +202,16 @@ export function flashDesk({put,get,prove,classify,busy,beat,beating,run,log,load
       log('Refused Flash worker '+id+'. '+reason);
       return put(socket,{accepted:false,reason});
     }
-    const done=Promise.withResolvers(),entry={id,site:name,version,fingerprint,socket,status:'loading',done,marks};
+    const direct=Boolean(introduce&&version===2&&peerLinks===1);
+    const done=Promise.withResolvers(),entry={id,site:name,version,fingerprint,socket,status:'loading',done,marks,peerLinks:direct,mesh:direct&&message.mesh===1};
     waiting.set(id,entry);
     socket.once('close',()=>done.resolve());
     socket.once('end',()=>done.resolve());
     try {
       // A worker of an older version offers no report and ignores the field.
       const shared=report===1&&reports()!==undefined;
-      await put(socket,{accepted:true,version,...(shared&&{report:1})});
-      entry.path=enrolledLink({socket,read,link:await classify(socket,read,id),beat,beating,shared,returns:true});
+      await put(socket,{accepted:true,version,...(direct&&{peerLinks:1}),...(shared&&{report:1})});
+      entry.path=enrolledLink({socket,read,link:await classify(socket,read,id),beat,beating,shared});
       log('Flash worker '+id+' is loading route '+fingerprint);
       // get() skips heartbeats and restarts its per-read timeout at each one.
       // Apply a single deadline to the whole confirmation, even on a busy link.
@@ -195,6 +220,7 @@ export function flashDesk({put,get,prove,classify,busy,beat,beating,run,log,load
       if(entry.status!=='loading') throw Error('Flash worker is leaving');
       if(confirmation.ready!==true) throw Error('Missing Flash confirmation');
       entry.status='ready';
+      preconnect();
       log('Flash worker '+id+' is ready for route '+fingerprint);
       await done.promise;
       if(entry.status==='ready') log('Flash worker '+id+' left');
@@ -232,11 +258,22 @@ export function flashDesk({put,get,prove,classify,busy,beat,beating,run,log,load
       if(waiting.get(member.id)!==member||member.status!=='ready'||member.socket.destroyed)
         throw Error('Flash worker is no longer ready');
     }
-    for(const member of group) member.status='running';
+    // Only the last worker returns one normalized stream. The relay must
+    // drain all three residual streams from every earlier worker on failure.
+    for(const member of group) {
+      member.path.receivesTail=member===group.at(-1);
+      member.status='running';
+    }
     // One report for the request, however many workers take part.
     const recorder=entry.path.recorder=reports(group.some(m=>m.path.shared),group.length+1);
     try {
-      const result=await run(config,snapshot,options,{path:entry.path,paths:entry.entries?.map(e=>e.path)});
+      const prepared=group[0].prepared;
+      const preparePeers=entry.entries&&introduce&&group.some(m=>m.peerLinks)?async session=>{
+        if(!prepared) return introduce(group,session,log);
+        if(!group.every((m,i)=>m.prepared===prepared&&m===prepared.group[i])) throw Error('Changed Flash peer membership');
+        return (await prepared.promise)();
+      }:undefined;
+      const result=await run(config,snapshot,options,{path:entry.path,paths:entry.entries?.map(e=>e.path),preparePeers});
       for(const member of group) member.done.resolve();
       return result;
     } catch(e) {
@@ -259,8 +296,9 @@ export function flashDesk({put,get,prove,classify,busy,beat,beating,run,log,load
     else entry.socket.destroy();
     entry.done.resolve();
   }
-  return {worker,pick,start,has:id=>waiting.has(id),drop,
+  return {worker,pick,start,preconnect,has:id=>waiting.has(id),drop,
+    observations:id=>waiting.get(id)?.observed,
     leave:code=>Promise.all(Array.from(waiting.keys(),id=>drop(id,code))),
     uses:marks=>marks&&Array.from(waiting.values()).some(e=>e.marks?.some(m=>marks.includes(m))),
-    status:()=>Array.from(waiting.values(),({id,site,fingerprint,status,path})=>({id,site,fingerprint,status,link:path?.link}))};
+    status:()=>Array.from(waiting.values(),({id,site,fingerprint,status,path,peerLinks,prepared})=>({id,site,fingerprint,status,link:path?.link,...(peerLinks&&{peerLinks:true}),...(prepared&&{peerSetup:prepared.connected?'prepared':'connecting'})}))};
 }

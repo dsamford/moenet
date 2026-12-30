@@ -12,5 +12,6 @@ export function gpuBin(platform=process.platform) {
   if(existsSync(bundleFile)) return join(installRoot,'bin');
   if(platform==='win32') return join(installRoot,'.cache','wan-engine');
   if(platform==='linux') return join(homedir(),'.cache','moenet-phase0-vulkan','build','bin');
-  throw Error('The GPU trial requires Windows x64 or Linux x64');
+  if(platform==='darwin') return join(installRoot,'.cache','macos-native');
+  throw Error('Moenet needs Windows x64, Linux x64 or a Mac with Apple Silicon');
 }

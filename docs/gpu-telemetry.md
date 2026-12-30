@@ -51,19 +51,20 @@ The format is not limited to two sites. `sites` lists them in chain order and `l
 
 ### Flash requests
 
-A Flash request over the [registration port](mistral-5-flash.md#start-over-the-registration-port) leaves the same report in the same folder on every site, and `report` and `report --compare` read it. Every site also prints it. It differs in a few points.
+A Flash request over the [registration port](flash-packages.md#automatic-placement) leaves the same report in the same folder on every reporting site. Read it with `moenet report` or `moenet report --compare`. These details apply to Flash.
 
 * A site can have more than eight GPUs, and all of them have their times. A Nano report keeps its eight slots per site.
 * The worker never learns the length of the prompt during a request. The combined report gets it from the coordinator. A worker's lone report shows prompt and output together.
 * When experts of a layer sit on another card, a line says which card keeps them and how much memory they take. Their computing time is part of the card that owns the layer. The native worker doesn't time them separately.
 * `Allocated by the native workers` lists weights, state and scratch memory of each card, also for cards without sensor readings. The decoder with its draft model is listed beside the coordinator's card.
 * `Hand-over from the card before` says which cards get their batches through [shared memory](mistral-5-flash.md#hand-over-between-local-cards) and which through the site process. With shared memory a card's time begins when the site process learns that the card before it has finished.
-* The coordinator measures the link before the first and after the last batch, while the decoder waits. The start takes about a dozen round trips once per request.
+* The coordinator and direct peers reuse the setup handshake to report initial RTT. When the last model frame is acknowledged, the coordinator measures its links in parallel and then requests the workers' measurements. An active direct link uses three short round trips and two transfers in each direction. Probes run after generation, outside the decoder timing. This adds report collection time. The estimates include application overhead and vary with congestion.
 * Both sites can keep their loaded models between requests. `request` counts the requests of one load, and `reused` marks those that found everything loaded.
 * When the request fails before the handshake, only the coordinator writes a report. The workers had no part in it and keep waiting.
-* With the [outbound relay](mistral-5-flash.md#outbound-only-flash-relay) every site gets the report of all sites. The coordinator measures its connection to each worker at the same time. `through the coordinator` marks two neighbouring workers, which have no connection of their own to measure. `links` in a round is the total of all connections and of repacking values on the coordinator between two of them. It isn't split by worker, because no clock is compared with another. The bytes and packing times are listed for each connection.
+* `links` lists each direction by site index, with the coordinator at 0. Active direct hops and coordinator links report RTT distributions, bandwidth estimates, link class and reason, format, model bytes, packing and unpacking times, and TCP counters where available. Missing readings stay unknown. A control-only coordinator connection measures RTT without a bandwidth probe. A prepared peer marked `standby` carries zero model bytes and reports only setup latency. Heartbeats, control and probes are excluded from model bytes.
+* `through the coordinator` identifies a relayed boundary. Its traffic is counted on the two physical links. Each round's `links` time includes transit and coordinator repacking across the whole path. A link's RTT is a separate round-trip measurement. Clocks on different machines are never subtracted to estimate one-way delays.
 * When one worker of a relay fails or is lost, the others still get each other's parts, and `missing` names the lost one. A worker without reports is listed there too.
-* Direct Flash chains with private links write no run report. `tools/gpu-telemetry.mjs --run` doesn't accept Flash reports.
+* Manual private chains outside enrollment do not exchange run reports. Enrolled direct peers do. For Flash use `moenet report`. The older `tools/gpu-telemetry.mjs --run` command accepts Nano reports only.
 
 The coordinator and the worker must both offer the report. With an older version on the other side the request runs as before, and each new site writes its own part. A worker started with `--no-report` neither writes nor sends one.
 

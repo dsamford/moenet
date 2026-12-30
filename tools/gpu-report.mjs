@@ -117,7 +117,10 @@ function pausesOf(main,batches,steps,held) {
     seen.add(b.rows);
     if(![localMs,writeMs,replyMs,startMs].every(Number.isFinite)) return out;
     const end=startMs+localMs+writeMs+replyMs+(b.checkMs??0),length=end-before;
-    if(length>=pauseMs&&!(main.batches.omitted&&waited===undefined)) {
+    // The bounded recorder keeps the start and end of a long request. The
+    // time between nonconsecutive rows includes unobserved replies.
+    const consecutive=waited?b.seq===waited.seq+1:!main.batches.omitted||b.seq===1;
+    if(consecutive&&length>=pauseMs) {
       // From the end back, as long as the pause reaches.
       let left=length;
       const parts=new Map(),add=(name,ms)=>{
@@ -168,13 +171,13 @@ function pausesOf(main,batches,steps,held) {
 // nothing came in.
 function ownPauses(batches) {
   const out=[],seen=new Set();
-  let before;
+  let before,previous;
   for(const b of batches) {
     const isNew=!seen.has(b.rows);
     seen.add(b.rows);
     if(!Number.isFinite(b.startMs)||!Number.isFinite(b.heldMs)) return out;
     const note=(atMs,ms,waitedFor)=>out.push({atMs:round(atMs),ms:round(ms),seq:b.seq,pos:b.pos,rows:b.rows,output:b.output,firstWithRows:isNew,waitedFor,waitedMs:round(ms),also:[]});
-    if(before!==undefined&&b.startMs-before>=pauseMs) note(before,b.startMs-before,'the coordinator or the link');
+    if(before!==undefined&&b.seq===previous+1&&b.startMs-before>=pauseMs) note(before,b.startMs-before,'the coordinator or the link');
     let at=b.startMs;
     for(const w of b.workers) {
       at+=w.queue??0;
@@ -182,6 +185,7 @@ function ownPauses(batches) {
       at+=w.service??0;
     }
     before=b.startMs+b.heldMs;
+    previous=b.seq;
   }
   return out;
 }
@@ -198,7 +202,7 @@ const meanParts=list=>{
   return Object.fromEntries(names.map(n=>[n,mean(list.map(p=>p[n]??0))]));
 };
 
-export function summarize(parts) {
+export function summarize(parts,missing=[]) {
   const main=parts.find(p=>p.role==='coordinator');
   const tables=new Map(parts.map(p=>[p.site,batchesOf(p,p.options?.promptTokens??main?.options?.promptTokens)]));
   const workers=parts.flatMap(p=>slotted(p).map((g,k)=>({index:g.index,site:p.site,...workerTimes(tables.get(p.site),k)})))
@@ -208,8 +212,10 @@ export function summarize(parts) {
     lastPause(parts[0],tables.get(parts[0].site),pauses);
     return {speed:null,rounds:null,workers,link:null,pauses};
   }
-  const batches=tables.get(main.site),others=parts.filter(p=>p!==main&&p.batches);
-  const bySeq=others.map(p=>({site:p.site,at:new Map(tables.get(p.site).map(b=>[b.seq,b]))}));
+  // A missing site, dropped table or absent batch leaves the network and
+  // remote work inseparable, even on a direct worker-to-worker edge.
+  const batches=tables.get(main.site),others=[...parts.filter(p=>p!==main),...missing];
+  const bySeq=others.map(p=>({site:p.site,at:new Map(tables.get(p.site)?.map(b=>[b.seq,b]))}));
   const heldFor=seq=>bySeq.map(({site,at})=>{
     const b=at.get(seq);
     return Number.isFinite(b?.heldMs)?{site,heldMs:b.heldMs,workers:b.workers}:null;
@@ -270,7 +276,7 @@ export function combineParts(parts,missing=[]) {
   const sites=[...parts].sort((a,b)=>a.site-b.site);
   const main=sites.find(p=>p.role==='coordinator')??sites[0];
   return {kind:reportKind,id:main.id,started:main.started,status:worst([main,...sites]),complete:!missing.length,missing,
-    summary:summarize(sites),
+    summary:summarize(sites,missing),
     // Every measured connection, for any number of sites in chain order.
     links:sites.flatMap(p=>p.links),
     sites:sites.map(({links:_,...p})=>p)};
@@ -512,7 +518,7 @@ export function render(report) {
       f(l.tcp?.rttMs),f(l.tcp?.minRttMs),l.tcp?.retransmits??'-',l.tcp?.segments??'-',l.tcp?.outOfOrder??'-'])]));
   for(const {from,to,network:n} of links) if(n?.class) out.push('  '+from+' to '+to+': '+linkName(n.class)+', '+reasonText(n.reason)+(n.by&&n.reason!=='sites-differ'?' (decided by '+(n.by==='both'?'both sites':'site '+(n.by==='this'?from:to))+')':'')+
     (n.reason==='sites-differ'&&n.own?'. Site '+from+' says '+linkName(n.own)+' ('+reasonText(n.ownReason)+')':''));
-  for(const l of links) if(l.path&&l.from<l.to) out.push('  '+l.from+' to '+l.to+': '+(l.path==='direct'?'direct connection':'through the coordinator'+(l.fallback?', because '+relayText(l.fallback):'')));
+  for(const l of links) if(l.path&&l.from<l.to) out.push('  '+l.from+' to '+l.to+': '+(l.standby?'standby connection, no activation traffic':l.path==='direct'?'direct connection':'through the coordinator'+(l.fallback?', because '+relayText(l.fallback):'')));
   for(const {from,to,...l} of links) if(l.format) out.push('  '+from+' to '+to+': values as '+l.format+', '+f(l.sentBytes/1e6)+' MB sent, '+f(l.receivedBytes/1e6)+' MB received'+
     (l.packMs||l.unpackMs?', '+f(l.packMs)+' ms packing, '+f(l.unpackMs)+' ms unpacking in all':''));
   for(const l of links) if(l.format?.includes('+')) {

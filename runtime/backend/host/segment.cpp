@@ -72,7 +72,7 @@ std::string quoted(const std::string &s) {
 // launcher, which matches native and Vulkan devices by their PCI address.
 int list_devices() {
     std::string out="{\"kind\":\"moenet-native-info-v1\",\"backends\":[",comma;
-    for(const char *name: {"hip","cuda","sycl"}) {
+    for(const char *name: {MNB_GPU_BACKENDS}) {
         const mnb::Library lib(name);
         std::string error=lib.why,devices;
         if(lib) try {
@@ -222,7 +222,11 @@ int run(int argc,char **argv) {
     const bool flash=model=="mistral-5-flash-mxfp4";
     require(model.empty() || flash,"unknown MNB_MODEL");
     require(move.empty() || (flash && want=="hip"),"expert moves require native Flash HIP");
+#ifdef __APPLE__
+    if(flash) require(!env("MOENET_STRICT_GPU").empty() && want=="metal",
+#else
     if(flash) require(!env("MOENET_STRICT_GPU").empty() && (want=="cuda" || want=="hip" || want=="sycl"),
+#endif
                       "Flash requires an explicit native GPU backend");
     // Everything but a strict GPU worker belongs to the llama.cpp worker.
     if(want=="vulkan" || env("MOENET_STRICT_GPU").empty()) return run_vulkan(argv);
@@ -243,7 +247,7 @@ int run(int argc,char **argv) {
     if(tail) for(int i=0;i<inputs;i++) require(std::string_view(tail)!=argv[i==0?1:4+i],"tail requires a separate GGUF");
 
     std::unique_ptr<mnb::Library> lib;
-    for(const std::string &name: want.empty()?std::vector<std::string>{"hip","cuda","sycl"}:std::vector<std::string>{want}) {
+    for(const std::string &name: want.empty()?std::vector<std::string>{MNB_GPU_BACKENDS}:std::vector<std::string>{want}) {
         auto candidate=std::make_unique<mnb::Library>(name);
         if(*candidate && candidate->device_count()>0) {lib=std::move(candidate); break;}
         if(!want.empty()) throw std::runtime_error(name+" backend: "+(*candidate?"no supported device":candidate->why));

@@ -2,6 +2,7 @@
 #pragma once
 #include "../moenet_backend.h"
 #include <cstdlib>
+#include <cstring>
 #include <stdexcept>
 #include <string>
 #ifdef _WIN32
@@ -11,12 +12,26 @@
 #include <dlfcn.h>
 #include <unistd.h>
 #endif
+#ifdef __APPLE__
+#include <mach-o/dyld.h>
+#endif
 
 namespace mnb {
+// The native GPU backends of this system, in the order in which a worker tries them.
+#ifdef __APPLE__
+#define MNB_GPU_BACKENDS "metal"
+#else
+#define MNB_GPU_BACKENDS "hip","cuda","sycl"
+#endif
 inline std::string program_dir() {
 #ifdef _WIN32
     char path[4096]; const DWORD n=GetModuleFileNameA(nullptr,path,sizeof(path));
     const char *cut="\\/";
+#elif defined(__APPLE__)
+    char named[4096],path[4096]; uint32_t space=sizeof(named);
+    if(_NSGetExecutablePath(named,&space) || !realpath(named,path)) throw std::runtime_error("cannot locate the program folder");
+    const size_t n=std::strlen(path);
+    const char *cut="/";
 #else
     char path[4096]; const ssize_t n=readlink("/proc/self/exe",path,sizeof(path));
     const char *cut="/";
@@ -52,7 +67,12 @@ struct Library {
         // On a shared machine, OpenMP threads that spin while they wait slow the CPU
         // reference down many times over. Read by the OpenMP runtime when it loads.
         setenv("OMP_WAIT_POLICY","passive",0);
-        void *lib=dlopen((program_dir()+"libmoenet_"+name+".so").c_str(),RTLD_NOW|RTLD_LOCAL);
+#ifdef __APPLE__
+        const char *suffix=".dylib";
+#else
+        const char *suffix=".so";
+#endif
+        void *lib=dlopen((program_dir()+"libmoenet_"+name+suffix).c_str(),RTLD_NOW|RTLD_LOCAL);
         if(!lib) {why="library missing, or its GPU runtime is not installed"; return;}
         const auto find=[&](const char *f) {return dlsym(lib,f);};
 #endif

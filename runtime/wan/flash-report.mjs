@@ -8,6 +8,7 @@ import {RunSampler,sampledCards,tcpCounters,tcpSince} from './run-sampler.mjs';
 import {farewell,isFarewell} from './flash-enrolled.mjs';
 import {limit,send} from './peer.mjs';
 import {flashCodec} from './flash-codec.mjs';
+import {measureFlashEdge} from './flash-edge-report.mjs';
 
 // After a failure the other site can hang too, so nobody waits long for it.
 const failedMs=5000,closingMs=60000;
@@ -22,10 +23,14 @@ export function describeFlash(recorder,{config,plan,session,manifest,local,worke
   const cards=local.map((d,i)=>{
     const index=cardIndex(plan,d.id),w=workers.find(w=>w.id===d.deviceId),g=gpus.find(g=>g.id===d.deviceId);
     const {memory,pid}=stages[i],{peer}=memory,move=plan.expertMoves.find(m=>m.from===d.id);
+    // The sender reports the move. As in flashAllocations, charge its
+    // separate expert buffers to the card that physically holds them.
+    const incoming=stages.find(s=>s.memory.peer?.device===d.id)?.memory.peer;
     recorder.gpu(index,{device:d.deviceId,name:g.name,backend:w.backend,path:w.path,experts:w.experts,arch:w.arch,driver:w.driver,
       firstLayer:d.firstLayer,lastLayer:d.lastLayer,layers:d.lastLayer-d.firstLayer+1,totalBytes:g.totalBytes,freeAtLaunchBytes:g.freeBytes,
       handoff:handovers[i],
-      weightBytes:memory.weights,stateBytes:memory.cache,scratchBytes:memory.scratch,loadMs:loadMs[i],
+      weightBytes:memory.weights+(incoming?.weights??0),stateBytes:memory.cache,
+      scratchBytes:memory.scratch+(incoming?.scratch??0),loadMs:loadMs[i],
       ...(peer&&{moved:{to:cardIndex(plan,peer.device),layer:move.layer,firstExpert:move.firstExpert,weightBytes:peer.weights,scratchBytes:peer.scratch}})});
     recorder.process(pid);
     return {index,deviceId:g.deviceId,name:g.name};
@@ -54,20 +59,55 @@ export async function beginReport(paths,recorder,links,{index,sites,rows,formats
   Object.assign(links,{recorder,control:paths[0]});
   recorder.peer=paths.some(p=>p.shared);
   recorder.links.clear();
-  // Two neighbouring workers have no connection to each other.
-  if(index&&index+1<sites) recorder.link(index,index+1,{path:'relay'});
+  // The enrolled socket remains the control channel even when all activations
+  // take the peer link. Report each physical direction at its actual endpoint.
+  if(index&&index+1<sites&&!links.after) recorder.link(index,index+1,{path:'relay'});
+  // Standby links have only their setup RTT. They never receive bulk
+  // probes or model frames, and their loss cannot abort the running chain.
+  if(index) for(const {other,rttMs} of paths[0].standby??[])
+    recorder.link(index,other,{path:'direct',standby:true,rttMs:{start:{n:1,p50:round(rttMs)}},sentBytes:0,receivedBytes:0});
+  const direct=[],finish=[];
+  await Promise.all(['before','after'].map(async direction=>{
+    const peer=links[direction];
+    if(!peer) return;
+    const to=direction==='before'?index-1:index+1;
+    const outgoing=direction==='after';
+    recorder.link(index,to,{path:'direct',format:peer.format,
+      ...(peer.network&&linkFields(peer.network)),
+      ...(Number.isFinite(peer.rttMs)&&{rttMs:{start:peer.start??{n:1,p50:round(peer.rttMs)}}})});
+    if(peer.measure) {
+      // Only a successfully drained, active hop gets a bandwidth probe.
+      // Defer it until after the final activation, outside the token loop.
+      finish.push(async()=>{
+        const {counts}=links.traffic[direction];
+        if(counts.sentBytes||counts.receivedBytes)
+          recorder.link(index,to,await measureFlashEdge(peer,{outgoing,rows,end:true,timeout:reportMs-5000}));
+      });
+    }
+    const start=await sockets(peer.socket);
+    direct.push(async()=>{
+      const meter=links.traffic?.[direction],counts=meter?.counts;
+      const tcp=start?tcpSince(await sockets(peer.socket),start):null;
+      recorder.link(index,to,{sentBytes:counts?.sentBytes,receivedBytes:counts?.receivedBytes,
+        packMs:round(meter?.packMs??0),unpackMs:round(meter?.unpackMs??0),...(tcp&&{tcp})});
+    });
+  }));
+  if(finish.length) links.finishEdges=()=>Promise.allSettled(finish.map(measure=>measure()));
   await Promise.all(paths.map(async(path,i)=>{
     const to=index?0:i+1,format=formats[i];
     recorder.link(index,to,linkFields(path.link));
     let before=null;
     if(index) before=await sockets(path.socket);
     else if(path.shared) {
-      // The exchange stays out of the request: the decoder waits until it is done.
-      const bytes=Math.min(flashCodec.wireSize(rows,false,format),maxEcho);
-      const {rttMs,...rest}=await measureLink((up,down)=>ping(path,up,down),{small:5,large:2,bytes});
-      recorder.link(index,to,{...rest,rttMs:{start:rttMs}});
+      // Reuse the five classification pings. No extra RTT or throughput
+      // probes between admission and the first token.
+      const {setupRtt,rttMs}=path.link;
+      if(setupRtt||Number.isFinite(rttMs))
+        recorder.link(index,to,{rttMs:{start:setupRtt??{n:1,p50:round(rttMs)}}});
+      path.probeBytes=Math.min(flashCodec.wireSize(rows,false,format),maxEcho);
     }
     path.measured=async()=>{
+      if(index) await Promise.all(direct.map(measure=>measure()));
       const {counts,packMs=0,unpackMs=0}=links.traffic?.[i]??{};
       const tcp=before?tcpSince(await sockets(path.socket),before):null;
       recorder.link(index,to,{format,sentBytes:counts?.sentBytes,receivedBytes:counts?.receivedBytes,
@@ -92,11 +132,13 @@ function collect(paths,recorder,cut,ms) {
 }
 
 // The coordinator after a complete request. A report never fails the request.
-export async function shareReport(paths,recorder,{report,times,coordinator}) {
+export async function shareReport(paths,recorder,{report,times,coordinator,short}) {
   try {
-    const counts=await Promise.all(paths.map(p=>p.measured())),bytes=key=>counts.reduce((n,c)=>n+c[key],0);
+    const counts=await Promise.all(paths.map(p=>p.measured()));
+    const bytes=key=>counts.every(c=>Number.isSafeInteger(c?.[key]))?counts.reduce((n,c)=>n+c[key],0):null;
     recorder.set({promptTokens:report.promptTokens});
-    await recorder.conclude('ok',{rounds:reportRounds(report.steps),result:{promptTokens:report.promptTokens,outputTokens:report.generatedTokens,
+    await recorder.conclude(short?'failed':'ok',{...(short&&{error:Error(short),at:'output'}),
+      rounds:reportRounds(report.steps),result:{promptTokens:report.promptTokens,outputTokens:report.generatedTokens,
       stop:report.stop,firstTokenMs:report.firstTokenMs,wallMs:report.wallMs,hashMs:report.hashMs,
       ...Object.fromEntries(Object.entries(times).map(([k,v])=>[k,round(v)])),
       warmupMs:coordinator?.warmupMs,checkpoints:report.prefixes?.length,upBytes:bytes('sentBytes'),downBytes:bytes('receivedBytes')}});
@@ -104,8 +146,12 @@ export async function shareReport(paths,recorder,{report,times,coordinator}) {
     await Promise.all(paths.filter(p=>p.shared).map(async path=>{
       path.freeze();
       // Without an answer here, collect() notes the reason for this site.
-      const end=await limit(measureLink(()=>ping(path),{small:3}),reportMs).catch(()=>{});
-      if(end) recorder.link(0,path.site,{rttMs:{end:end.rttMs}});
+      // A middle worker can be using only its direct data links. A control
+      // channel still reports latency but has no bulk traffic to benchmark.
+      const meter=counts[path.site-1];
+      const bytes=meter?.sentBytes||meter?.receivedBytes?path.probeBytes:0;
+      const end=await limit(measureLink((up,down)=>ping(path,up,down),{small:3,large:2,bytes}),reportMs).catch(()=>{});
+      if(end) recorder.link(0,path.site,{...end,rttMs:{end:end.rttMs}});
     }));
     await limit(collect(paths,recorder,false,reportMs),2*reportMs);
   } catch(error) {await missing(recorder,error);}
@@ -140,7 +186,7 @@ export async function failedAlone(recorder,error) {
 }
 
 // The worker after its last reply. The coordinator asks when its decoder is closed.
-export async function answerFlash(path,recorder) {
+export async function answerFlash(path,recorder,finishEdges) {
   const {measured}=path;
   if(!path.shared) {
     await measured();
@@ -152,7 +198,12 @@ export async function answerFlash(path,recorder) {
     const raw=await limit(path.read(16,true),closingMs);
     if(!raw) throw Error('The connection ended before the report');
     if(readReportHeader(raw).kind!==frames.ask) throw Error('Unexpected run report frame');
-    await answerReport(recorder,path.socket,path.raw,0,measured);
+    // The coordinator asks all sites concurrently after its last RTT sample.
+    // Running peer probes earlier would count that wait as coordinator latency.
+    await answerReport(recorder,path.socket,path.raw,0,async()=>{
+      await finishEdges?.();
+      await measured();
+    });
   } catch(error) {
     if(error.cut) await answerCut(path,recorder);
     else if(recorder.open) await conclude([path],recorder,error);
