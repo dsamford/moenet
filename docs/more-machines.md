@@ -35,7 +35,7 @@ The first lines of the answer name the chain, the layers of each machine and the
 
 ## How the machines are chosen
 
-The planner asks each ready machine for its free memory right before the run. It uses the measured round trip and speed of each connection, and the link format of each. It tries the orders and cuts and takes the fastest chain that fits.
+The planner asks each ready machine for its free memory right before the run. It uses the measured round trip and speed of each connection, and the link format of each. Up to five candidates, it tries every order. With six to eight candidates, it tracks which layers each subset can cover and keeps promising orders ending at each machine. This preserves feasible splits while bounding planning time. It may miss a faster order. Each retained order uses the same detailed memory and layer timing checks.
 
 * **A machine that only slows the output stays unused.** The answer says so in one line. Each further machine adds a full round trip to every round, because the coordinator passes the data on. A direct link makes that shorter. If one other machine can hold all remaining layers, that is usually faster.
 * `--with` overrides this, but not the memory limit. If the layers do not fit, the run is refused and the message names the missing bytes of each GPU. Every machine stays ready.

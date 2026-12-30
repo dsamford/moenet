@@ -118,6 +118,58 @@ test('a loaded chain moves its cuts only for a reason',()=>{
   assert.ok(review.to[2]<review.from[2]);
 });
 
+test('eight forced machines fit across heterogeneous cards and keep a fixed order',()=>{
+  const machines=Array.from({length:8},(_,i)=>machine('m'+i,i%2?[12,9]:[17],{tail:i===4}));
+  for(const [i,m] of machines.entries()) for(const c of m.cards) {
+    c.layerMs=.8+i/10;
+    c.worker=i%2?{backend:'hip',arch:'gfx1201'}:{backend:'cuda',arch:'sm_120'};
+  }
+  const include=machines.map(m=>m.id),opts={coordinator:main(16),machines,include,spare:true,returnMode:'head'};
+  const plan=choose(opts);
+  assert.deepEqual([...plan.ids].sort(),include);
+  assert.equal(plan.ids.at(-1),'m4');
+  assert.equal(plan.layerCounts.length,13);
+  assert.equal(sum(plan.layerCounts),28);
+  assert.ok(plan.devices.every(d=>d.spareBytes>=0));
+  const fixed=choose({...opts,order:plan.ids});
+  assert.deepEqual(fixed.layerCounts,plan.layerCounts);
+  assert.deepEqual(fixed.devices,plan.devices);
+});
+
+test('a large cache-only pool finds the only legal order, down to the final byte',()=>{
+  const coordinator={...main(31),held:range(1,4)};
+  const machines=[6,2,7,4,1,0,5,3].map(i=>machine('m'+i,i===4?[12,12]:[16],{
+    held:range(5+3*i,7+3*i),download:false,tail:i===7}));
+  const opts={coordinator,machines,returnMode:'head',spare:true};
+  const plan=choose(opts);
+  assert.deepEqual(plan.ids,Array.from({length:8},(_,i)=>'m'+i));
+  assert.equal(plan.fetch,0);
+  assert.equal(plan.layerCounts[0],4);
+  const last=machines.find(m=>m.id==='m7'),first=machines.find(m=>m.id==='m0');
+  last.cards[0].vramLimitBytes=plan.devices.at(-1).estimatedVramBytes;
+  coordinator.cards[0].vramLimitBytes=plan.devices[0].estimatedVramBytes;
+  const exact=choose(opts);
+  assert.equal(exact.devices[0].spareBytes,0);
+  assert.equal(exact.devices.at(-1).spareBytes,0);
+  last.cards[0].vramLimitBytes--;
+  assert.throws(()=>choose(opts),/machine m7 Vulkan0 short by 1 bytes/);
+  first.held.pop();
+  assert.throws(()=>choose(opts),/No layer split fits the layer files/);
+});
+
+test('large automatic pools honor exclusions, resident preference and the machine limit',()=>{
+  const machines=Array.from({length:8},(_,i)=>machine('m'+i,[31,31],{rttMs:i===0?41:i===1?42:120}));
+  const opts={machines,coordinator:main(),spare:true};
+  const plan=choose(opts);
+  assert.deepEqual(plan.ids,['m0']);
+  assert.equal(plan.unused.length,7);
+  assert.deepEqual(choose({...opts,current:['m1']}).ids,['m1']);
+  assert.deepEqual(choose({...opts,exclude:['m0']}).ids,['m1']);
+  assert.deepEqual(choose({...opts,include:['m3'],most:1}).ids,['m3']);
+  const tooSmall=machines.map(m=>machine(m.id,[1]));
+  assert.throws(()=>choose({...opts,machines:tooSmall,include:tooSmall.map(m=>m.id)}),/Insufficient GPU memory.*short by/);
+});
+
 // ---- Sessions ----
 const resident={'allow-inference':true,'cache-only':true,resident:true,tail:true};
 async function files(dir,parts,tail=true) {
