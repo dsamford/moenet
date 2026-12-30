@@ -34,7 +34,7 @@ Normally the coordinator drafts, sends one batch and waits. Over the internet th
 .\moenet.cmd run CODE --tokens 16384 --output-tokens 4096 --extended-handover --pipeline 12 --draft fixed-4 --out fixed.json
 ~~~
 
-Both sites need a build that supports it. The request fails with a message if the other site doesn't, and a session without it is unchanged on the wire. The other seven-slot policies also run in a session started with `ahead`, so they can be compared without reloading.
+Both sites need a build that supports it. The request fails with a message if the other site doesn't, and a session without it is unchanged on the wire. In a resident session the first request decides: start with `ahead`, and `fixed-3` to `fixed-7`, `marginal` and `history` run in the same session without a reload. `adaptive` needs a session of its own, and a session started with another policy refuses `ahead`. Without `--draft`, a request in such a session sends ahead.
 
 `ahead-FIRST-NEXT` sets the pattern. The first batch of a chain holds the last confirmed token and FIRST guesses, each later one NEXT guesses more. Plain `ahead` means `ahead-1-2`. FIRST and NEXT together can be at most 7, because no more than seven guesses may be unconfirmed. Up to four batches are under way, fewer with a smaller `--pipeline`, which must be at least 2.
 
@@ -78,7 +78,7 @@ In a lab on two R9700s, with a Linux coordinator using Vulkan on the first one a
 - A real internet route. Lost packets and a slower upload could cost more here than with waiting.
 - Sampling. Every run was greedy.
 - The packed link formats together with sending ahead.
-- A complete run through registration and `run`. The lab started the workers and the coordinator directly.
+- A complete run through registration and `run` on real GPUs. The lab started the workers and the coordinator directly, and the automatic test of a whole session uses stand-ins for them.
 
 ### In the report
 
