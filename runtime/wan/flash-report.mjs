@@ -132,6 +132,7 @@ export async function answerFlash(path,recorder) {
     await recorder.conclude('ok');
     return;
   }
+  path.reporting=true;
   try {
     const raw=await limit(path.read(16,true),closingMs);
     if(!raw) throw Error('The connection ended before the report');
@@ -155,6 +156,7 @@ async function answerCut(path,recorder) {
 // The worker after a failure on either site. Returns what to tell the operator.
 export async function reportFailure(path,recorder,error) {
   if(!recorder.open) return error;
+  path.reporting=true;
   if(error.cut) return await answerCut(path,recorder)??error;
   const part=await conclude(path,recorder,error);
   if(!recorder.waiting) return error;

@@ -640,7 +640,8 @@ function flashParts(calls,fault={}) {
       return {gpus,caps:{},workers:cards.map((d,i)=>({id:d.id,index:i,pci:d.pci,slots:String(i),path:'matrix',...d.worker})),
         inventory:{backends:['cuda','sycl','hip'].map(backend=>({backend,devices:gpus.map((g,i)=>({...g,index:i})).filter((_,i)=>cards[i].worker.backend===backend)}))}};
     },
-    async open(_bin,_spec,_session,d) {
+    async open(_bin,_spec,_session,d,_move,_signal,onExit) {
+      if(onExit) fault.exits?.push(onExit);
       calls.push(name+' opens '+d.deviceId);
       return {id:d.id,memory:{weights:1,cache:1,scratch:1,host:1},close:async()=>{calls.push(name+' closes '+d.deviceId);return 0;},
         // Numbers restart with each session. begin() announces that to the stage.
@@ -1353,12 +1354,15 @@ test('a Flash request that fails on either site leaves a report with the reason 
   where=undefined;
   const pause=Promise.withResolvers(),stop=new AbortController();
   l.fault.pause=()=>pause.promise;
+  l.fault.exits=[];
   job=l.worker({},'one',{keep:true,signal:stop.signal});
   await l.ready();
   await l.runFlash();
   await l.ready('running');
   await delay(200);
   stop.abort();
+  // In a terminal it reaches the native workers too. They exit while the report is on its way.
+  for(const ms of [1,3,10]) setTimeout(()=>l.fault.exits.forEach(exit=>exit()),ms);
   setTimeout(()=>pause.resolve(),100);
   await limit(job,15000);
   [ours,theirs]=[(await flashReports(l,coordinatorState(l),3))[2],(await flashReports(l,'one',3))[2]];
