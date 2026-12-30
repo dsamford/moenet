@@ -39,7 +39,7 @@ The planner asks each ready machine for its free memory right before the run. It
 
 * **A machine that only slows the output stays unused.** The answer says so in one line. Each further machine adds a full round trip to every round, because the coordinator passes the data on. A direct link makes that shorter. If one other machine can hold all remaining layers, that is usually faster.
 * `--with` overrides this, but not the memory limit. If the layers do not fit, the run is refused and the message names the missing bytes of each GPU. Every machine stays ready.
-* The coordinator sends each prompt batch once per machine, so its upload speed limits long prompts sooner. `--wan-format bf16` or `--wan-format int8` sends less. Both change values slightly. See [link formats](gpu-quickstart.md#local-networks-and-link-formats).
+* With relaying, the coordinator uploads each batch once per worker machine. This can limit prompt speed. Compatible MXFP4 internet links default to INT8. BF16 and INT8 both reduce bytes and round values. See [link formats](gpu-quickstart.md#local-networks-and-link-formats).
 
 Use `--without` to narrow the candidate list to eight machines if more are ready. Excluded machines receive no placement probes. A worker started with an explicit `--layers` range can only use the files it already has and that initial range.
 
@@ -47,12 +47,14 @@ A worker with a small GPU gets as many layers as its free memory allows. Limit i
 
 ## Direct links between workers
 
-Without them, a result travels from one worker to the coordinator and from there to the next worker. With `--peer-links` it goes straight to the next worker. That saves up to one trip through the coordinator per round, and the coordinator's upload. Tokens and results are the same on both paths. The switch is off by default and has to be set by all three owners.
+Without them, a result travels from one worker to the coordinator and from there to the next worker. With `--peer-links` it goes straight to the next worker. That saves up to one trip through the coordinator per round, and the coordinator's upload. Both paths preserve frame order. Rounding can change if the links negotiate different formats. The switch is off by default and has to be set by all three owners.
 
 ~~~sh
 ./moenet --server --peer-links ...                          # coordinator
-./moenet --worker --allow-inference --resident --peer-links ...   # each worker
+./moenet --worker --allow-inference --profile mxfp4 --peer-links   # each enrolled worker
 ~~~
+
+For a resident session with all required files already cached, add `--cache-only --resident` on each worker. Every direct link negotiates a format supported by both ends. Compatible internet links default to INT8. Local links, IQ2 and peers without INT8 support default to float32. Use `--lan-format float32 --wan-format float32` for a comparison without transport rounding.
 
 The planner first chooses the machines and their order using the relay costs. Only adjacent workers in that order receive introductions. Before any layers load, they try the following paths and compare the measured direct connection with the relay. A failed warm-up falls back to the relay.
 
@@ -67,7 +69,7 @@ The answer of `run` and the run report name the path of each hop, and the reason
 
 **Security.** Each worker makes a new key and certificate for every session. The coordinator hands over only the certificates on the enrolled connections. Private keys stay on their owners' machines. Each side accepts only the introduced certificate for this session. A direct link carries results between layers and nothing else: no commands, files or tokens. Enable this with a coordinator and workers you trust. The coordinator chooses whom each worker dials. Neighbours receive the intermediate model values in plaintext after TLS decryption.
 
-**Status.** Tested with stand-in GPUs across simulated home routers, and with the real model in three containers on one computer without routers. No real router, two real homes or Windows PC has been tested yet.
+**Status.** Tested with stand-in GPUs across simulated home routers, and with the real model in three containers on one computer without routers. Windows loopback tests also cover direct links, relay fallback and disconnects with simulated GPUs. Separate homes, physical routers and a Windows coordinator driving multiple remote GPU hosts remain unverified.
 
 ### Check two computers first
 

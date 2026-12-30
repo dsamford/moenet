@@ -447,6 +447,7 @@ export async function startServer(opts,{modelRoot=join(home,'models','phase0'),s
     if(!able.length) throw Error('These machines cannot share a session without this version and one file per layer. Name one: run '+left[0].id);
     running='chain';
     const release=()=>{if(running==='chain') running=undefined;chain=undefined;};
+    let peers;
     try {
       const asked=await settle(able.map(m=>m.current),message);
       if(returnMode==='head'&&asked.depth<=1) throw Error('Head return requires pipeline depth > 1');
@@ -482,7 +483,7 @@ export async function startServer(opts,{modelRoot=join(home,'models','phase0'),s
       // addresses. Only neighbours of that chain need to meet each other.
       const placement={...options,coordinator:local,machines,include,spare:true};
       const relay=chooseChain(placement);
-      const peers=opts['peer-links']&&relay.ids.length>1?await introduceMachines(relay.ids.map(id=>{
+      peers=opts['peer-links']&&relay.ids.length>1?await introduceMachines(relay.ids.map(id=>{
         const current=live.get(id);
         return {id,enabled:current?.peerLinks===true,host:current?.socket.remoteAddress,
           up:current?.speed?.upMbps,down:current?.speed?.downMbps,rttMs:current?.link?.rttMs,
@@ -503,11 +504,9 @@ export async function startServer(opts,{modelRoot=join(home,'models','phase0'),s
       if(peers) {
         // Price the adjacent hops with measured RTTs. A lost link at warm-up
         // still allows the relay, as no layers or inference frames were sent.
-        try {
-          if(peers.links.length) plan={...chooseChain({...placement,order:relay.ids,links:peers.links}),unused:relay.unused};
-          if(!await peers.keep(plan)) plan=relay;
-          plan.relayed=peers.relayed(plan);
-        } catch(e) {await peers.keep();throw e;}
+        if(peers.links.length) plan={...chooseChain({...placement,order:relay.ids,links:peers.links}),unused:relay.unused};
+        if(!await peers.keep(plan)) plan=relay;
+        plan.relayed=peers.relayed(plan);
       }
       const text=[...describeChain(plan),...notes].join('\n');
       for(const line of text.split('\n')) log(line);
@@ -546,7 +545,13 @@ export async function startServer(opts,{modelRoot=join(home,'models','phase0'),s
       });
       return text+'\nStarting '+tokens+' input tokens, '+asked.rows+' rows per batch and up to '+asked.depth+' batches in flight, '+
         chosen.map(m=>m.id+' '+overLink(m.current,m.format)).join(', ')+', '+(asked.policy??asked.draftMode)+' drafting';
-    } catch(e) {release();throw e;}
+    } catch(e) {
+      // A late planning error can follow successful warm-up. The session does
+      // not own those sockets yet, so close them before allowing another run.
+      try {if(!chain) await peers?.keep();}
+      finally {release();}
+      throw e;
+    }
   }
 
   async function command(message) {

@@ -548,6 +548,25 @@ test('unused machines and a plan that cannot start make no introductions',async 
   await limit(l.jobs[l.ids.indexOf(used)],15000);
 });
 
+test('a failed configuration save releases already warmed direct links before reuse',async t=>{
+  const on={'peer-links':true},l=await peerLab(t,[on,on],on,{},true);
+  const kept=[],original=PeerSite.prototype.handle;
+  t.mock.method(PeerSite.prototype,'handle',async function(m) {
+    const answer=await original.call(this,m);
+    if(m.keep) kept.push(this.links.size);
+    return answer;
+  });
+  const conflict=join(l.state,'workers','chain.local.json');
+  await mkdir(conflict);
+  await assert.rejects(l.run(1,{with:l.ids}),/rename|EPERM|EISDIR|EACCES/);
+  assert.deepEqual(kept,[1,1,0,0]);
+  await rm(conflict,{recursive:true});
+  assert.match(await l.run(2,{with:l.ids}),/Direct connection/);
+  for(const id of l.ids) await l.until(id,'resident');
+  await control(l.state,{command:'release',id:l.ids[0]});
+  await limit(Promise.all(l.jobs),15000);
+});
+
 test('losing the direct link ends the session, and the coordinator goes on',async t=>{
   const port=await freePort(),on={'peer-links':true};
   let sites=[];
