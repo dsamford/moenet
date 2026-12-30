@@ -3,6 +3,7 @@
 // backend library instead of llama.cpp.
 #include "flash.hpp"
 #include "library.hpp"
+#include "expert-stats.hpp"
 #include "../../wan/segment-context.hpp"
 #include <chrono>
 #include <cmath>
@@ -62,7 +63,7 @@ bool finite(const std::vector<float> &v,size_t n) {
     return true;
 }
 
-std::string quoted(const std::string &s) {
+std::string json_quoted(const std::string &s) {
     std::string q="\"";
     for(const char c: s) if(c=='"' || c=='\\') {q+='\\'; q+=c;} else q+=uint8_t(c)<32 || uint8_t(c)>126?'?':c;
     return q+"\"";
@@ -82,13 +83,13 @@ int list_devices() {
                 std::string paths;
                 for(const char c: std::string(d.paths)) paths+=c==','?std::string("\",\""):std::string(1,c);
                 std::string absent;
-                for(const auto &m: mnb::missing(lib,i,d.paths)) absent+=(absent.empty()?"":",")+std::string("{\"path\":")+quoted(m.path)+",\"reason\":"+quoted(m.why)+"}";
-                devices+=(i?",":"")+std::string("{\"index\":")+std::to_string(i)+",\"name\":"+quoted(d.name)+",\"arch\":"+quoted(d.arch)+
-                    ",\"driver\":"+quoted(d.driver)+",\"paths\":[\""+paths+"\"]"+(absent.empty()?"":",\"missingPaths\":["+absent+"]")+",\"deviceId\":"+(known?quoted(at):"null")+
+                for(const auto &m: mnb::missing(lib,i,d.paths)) absent+=(absent.empty()?"":",")+std::string("{\"path\":")+json_quoted(m.path)+",\"reason\":"+json_quoted(m.why)+"}";
+                devices+=(i?",":"")+std::string("{\"index\":")+std::to_string(i)+",\"name\":"+json_quoted(d.name)+",\"arch\":"+json_quoted(d.arch)+
+                    ",\"driver\":"+json_quoted(d.driver)+",\"paths\":[\""+paths+"\"]"+(absent.empty()?"":",\"missingPaths\":["+absent+"]")+",\"deviceId\":"+(known?json_quoted(at):"null")+
                     ",\"freeBytes\":"+std::to_string(d.memory_free)+",\"totalBytes\":"+std::to_string(d.memory_total)+"}";
             }
         } catch(const std::exception &e) {error=e.what(); devices.clear();}
-        out+=comma+"{\"backend\":\""+name+"\",\"error\":"+(error.empty()?"null":quoted(error))+",\"devices\":["+devices+"]}";
+        out+=comma+"{\"backend\":\""+name+"\",\"error\":"+(error.empty()?"null":json_quoted(error))+",\"devices\":["+devices+"]}";
         comma=",";
     }
     std::puts((out+"]}").c_str());
@@ -135,9 +136,32 @@ struct Final {
     }
 };
 
-void serve(const mnb::Session &s,const mnb_segment_desc &d,int first,int layer_count,bool cpu,const Final *tail) {
+// Local-only callback. No backend-owned memory may escape a completed decode.
+struct ProfileBatch {
+    mnb::ExpertStats *stats;
+    int rows;
+    const char *phase;
+    static int record(void *context,int32_t block,uint32_t n,uint32_t k,const int32_t *ids,float ms,float main_ms,float overlap_ms) noexcept {
+        auto &b=*static_cast<ProfileBatch *>(context);
+        if(n!=uint32_t(b.rows)) return -1;
+        try {b.stats->record(block,b.rows,int(k),ids,ms,b.phase,main_ms,overlap_ms);}
+        catch(...) {return -1;}
+        return 0;
+    }
+};
+
+void serve(const mnb::Session &s,const mnb_segment_desc &d,int first,int layer_count,bool cpu,const Final *tail,
+           mnb::ExpertStats *stats) {
     const int rows_limit=int(d.max_rows),drafts=int(d.max_rollback),capacity=int(d.capacity);
     const int prefix=warm_prefix(capacity);
+    const auto prompt=env("MNB_EXPERT_PROMPT_TOKENS");
+    const int prefill=stats && !prompt.empty()?natural(prompt,"invalid expert prompt length"):0;
+    require(prefill<=capacity,"expert prompt length exceeds capacity");
+    // With marks, everything outside a marked stream is warm-up. Older launchers send none.
+    const bool marks=stats && env("MNB_EXPERT_FRAMES")=="1";
+    constexpr uint32_t mark=0x31535845u; // EXS1
+    mnb::ExpertPhases phases(prefix!=0,prefill,marks);
+    int prompt_length=prefill;
     const size_t width=size_t(d.width)*d.streams;
     std::vector<float> in(rows_limit*width),out(rows_limit*width);
     const uint64_t bytes=s.memory().state;
@@ -155,7 +179,27 @@ void serve(const mnb::Session &s,const mnb_segment_desc &d,int first,int layer_c
     for(;;) {
         uint32_t h[4];
         const size_t n=std::fread(h,1,sizeof(h),stdin);
-        if(!n && std::feof(stdin) && !std::ferror(stdin)) return;
+        if(!n && std::feof(stdin) && !std::ferror(stdin)) {
+            if(stats) stats->flush();
+            return;
+        }
+        if(marks && n==sizeof(h) && h[0]==mark) {
+            // [EXS1, 1 = start, prompt tokens or 0] or [EXS1, 2 = end, final position or 0], then 0. No reply.
+            require((h[1]==1 || h[1]==2) && h[2]<=uint32_t(capacity) && !h[3],"invalid expert stream mark");
+            if(h[1]==1) {prompt_length=int(h[2]); phases.start(prompt_length);}
+            else phases.end();
+            if(stats) {
+                try {
+                    if(h[1]==1) stats->stream_start(prompt_length);
+                    else stats->stream_end(int(h[2]));
+                } catch(const std::exception &) {
+                    // A failed diagnostic enqueue must not stop inference.
+                    stats->abandon();
+                    stats=nullptr;
+                }
+            }
+            continue;
+        }
         int pos=0,rows=0;
         require(n==sizeof(h) && h[1]>last && h[2]==uint32_t(first) && decode_window(h[0],h[3],capacity,pos,rows),
                 "invalid segment header, sequence, position or batch size");
@@ -171,7 +215,9 @@ void serve(const mnb::Session &s,const mnb_segment_desc &d,int first,int layer_c
         if(pos==0) s.ok(s.lib.segment_reset(s.seg));
         else if(seed) s.ok(s.lib.segment_seek(s.seg,uint32_t(pos)));
         else if(back) s.ok(s.lib.segment_rollback(s.seg,uint32_t(pos)));
+        const auto decode_start=stats?std::chrono::steady_clock::now():start;
         s.decode(uint32_t(pos),uint32_t(rows),in.data(),out.data());
+        const double decode_ms=stats?std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-decode_start).count():0;
         require(finite(out,count),"invalid segment output");
         size_t produced=count;
         if(tail) {
@@ -184,6 +230,19 @@ void serve(const mnb::Session &s,const mnb_segment_desc &d,int first,int layer_c
         send_all(h,sizeof(h));
         send_all(out.data(),produced*sizeof(float));
         require(!std::fflush(stdout),"reply failed");
+        if(stats) {
+            // Only classify a batch when the prompt boundary is known.
+            const char *phase=phases.next(!last,pos,rows);
+            ProfileBatch b{stats,rows,phase};
+            // The reply is out already. Counting may stop here, the session may not.
+            try {
+                require(!s.lib.expert_read_v2(s.seg,ProfileBatch::record,&b),"no expert windows");
+                stats->batch(rows,decode_ms,pos>0 && !seed?back:0,phase,pos,prompt_length);
+            } catch(const std::exception &) {
+                stats->abandon();
+                stats=nullptr;
+            }
+        }
         end=pos+rows;
         previous=rows;
         last=h[1];
@@ -233,6 +292,9 @@ int run(int argc,char **argv) {
     const bool cpu=want=="cpu";
     const int index=cpu?0:native_device(vulkan,lib->device_count());
     const auto info=mnb::query(*lib,index);
+    const std::string stats_file=env("MNB_EXPERT_FILE");
+    if(!stats_file.empty())
+        require(lib->expert_read_v2,"expert profiling requires matching host and native library");
     require(!flash || (info.flags & MNB_HAS_LOGIT_ROUTER_V1),"Flash logit routing unavailable");
 
     std::vector<std::unique_ptr<mnb::Gguf>> files;
@@ -278,7 +340,16 @@ int run(int argc,char **argv) {
         peer=std::make_unique<mnb::Session>(*lib,split.target,lib->path(s.dev),threads);
         s.ok(lib->bind_experts_v1(s.seg,peer->dev,split.block,uint32_t(split.first)));
     }
+    mnb::ExpertIdentity identity;
+    if(!stats_file.empty()) {
+        identity.model_sha256=env("MNB_MODEL_SHA256");
+        for(uint32_t i=0;i<d.n_layers;i++) {
+            const bool routed=d.layers[i].ffn==MNB_FFN_ROUTED;
+            identity.layers.push_back({d.layers[i].block,routed?d.experts:0,routed?d.experts_used:0});
+        }
+    }
     mnb::each_tensor(views,d,[&](const mnb_tensor &t) {
+        for(auto &l:identity.layers) if(l.block==t.block) l.add(t.name,t.type,t.data,t.bytes);
         if(flash && t.m>1) require(t.type==MNB_MXFP4,"Flash requires MXFP4 routed experts");
         s.ok(lib->segment_tensor(s.seg,&t));
     });
@@ -293,12 +364,22 @@ int run(int argc,char **argv) {
             static_cast<unsigned long long>(moved.scratch),static_cast<unsigned long long>(moved.host));
     }
     s.ok(lib->segment_warm(s.seg));
+    std::unique_ptr<mnb::ExpertStats> stats;
+    if(!stats_file.empty()) {
+        require(!lib->expert_read_v2(s.seg,nullptr,nullptr),"failed to arm native expert profiling");
+        stats=std::make_unique<mnb::ExpertStats>(stats_file,flash?model:"mistral-5-nano-mxfp4",
+            lib->backend_name(),info.arch,lib->path(s.dev),index,false,
+            peer?split.block:-1,peer?split.first:0,peer?split.target:-1,
+            int(d.max_rollback),env("MNB_EXPERT_FRAMES")=="1",env("MNB_EXPERT_PAIRS")!="0",identity);
+    }
+    if(stats) std::fprintf(stderr,"MOENET_GPU_EXPERT_OPTIONS PROFILE 1 OVERLAP 0\n");
+    if(stats && env("MNB_EXPERT_FRAMES")=="1") std::fprintf(stderr,"MOENET_GPU_EXPERT_FRAMES 1\n");
     const auto m=s.memory();
     std::fprintf(stderr,"MOENET_GPU_SLICE %d %d WEIGHT_BYTES %llu CACHE_BYTES %llu\n",first,last,
         static_cast<unsigned long long>(m.weights),static_cast<unsigned long long>(m.state));
     std::fprintf(stderr,"MOENET_GPU_MEMORY WEIGHTS %llu STATE %llu SCRATCH %llu HOST %llu\n",static_cast<unsigned long long>(m.weights),
         static_cast<unsigned long long>(m.state),static_cast<unsigned long long>(m.scratch),static_cast<unsigned long long>(m.host));
-    serve(s,d,first,part.end-part.begin,cpu,final_step.get());
+    serve(s,d,first,part.end-part.begin,cpu,final_step.get(),stats.get());
     return 0;
 }
 }

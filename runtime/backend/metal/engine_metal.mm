@@ -109,7 +109,7 @@ struct metal_engine : mmt::engine {
         @try {
             made = [device newLibraryWithSource:[NSString stringWithUTF8String:source.c_str()] options:options error:&error];
         } @catch (NSException *e) {
-            throw std::runtime_error("Metal refused the shader options: " + text([e reason]));
+            throw std::runtime_error("Metal refused the shader options: " + mmt::first_error(text([e reason])));
         }
         if (!made) throw std::runtime_error("Metal could not compile the shaders: " + mmt::first_error(text(error)));
         return made;
@@ -212,7 +212,7 @@ struct metal_engine : mmt::engine {
             std::string wrong;
             for (id<MTLCommandBuffer> c : sent) {
                 if ([c status] != MTLCommandBufferStatusCompleted) [c waitUntilCompleted];
-                if (wrong.empty() && ([c status] == MTLCommandBufferStatusError || [c error])) wrong = "the GPU reported an error: " + text([c error]);
+                if (wrong.empty() && ([c status] == MTLCommandBufferStatusError || [c error])) wrong = "the GPU reported an error: " + mmt::first_error(text([c error]));
             }
             sent.clear();
             if (!wrong.empty()) throw std::runtime_error(wrong);

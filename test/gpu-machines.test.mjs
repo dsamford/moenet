@@ -594,7 +594,20 @@ test('only a connected worker learns from which address it is seen',async t=>{
   assert.ok(!closed.logs.some(x=>x.includes('Unknown worker')));
 });
 
+// These cases need the direct connection. On loopback both ways take less than a
+// millisecond, so jitter can pick the relay. Keep the real handshake and data
+// path, but make the authenticated direct hop preferable.
+function preferDirect(t) {
+  const original=PeerSite.prototype.note;
+  t.mock.method(PeerSite.prototype,'note',function(...args) {
+    const result=original.apply(this,args);
+    if(result.ok) result.rttMs=0;
+    return result;
+  });
+}
+
 test('two machines behind one address connect without a named address',async t=>{
+  preferDirect(t);
   const on={'peer-links':true},l=await peerLab(t,[on,on],on,{},true),text=await l.run(1,{with:l.ids});
   assert.match(text,/Direct connection from machine [a-f0-9]{16} to [a-f0-9]{16}/);
   assert.ok(!text.includes(host));
@@ -607,6 +620,7 @@ test('two machines behind one address connect without a named address',async t=>
 });
 
 test('a direct link has its own class and gets the usual format of it',async t=>{
+  preferDirect(t);
   // The first machine counts every connection of its own as internet.
   const on={'peer-links':true},l=await peerLab(t,[{...on,'internet-peer':[host]},on],on,{},true);
   await l.run(1,{with:l.ids});
@@ -1032,7 +1046,9 @@ test('Flash auto assigns both enrolled sites in the requested order and runs wit
       for(const site of ['lab','p620']) {
         const state=join(l.root,site),config={site,coordinator:false,modelDir:state,bin:state,manifestSha256:pin,peerLinks:site==='p620'||direct};
         const job=connectFlash({state,config,signal:stop.signal,keep:true,onResult:r=>answers[site].push(r)},
-          {probe,run,beating,marks:async()=>undefined,peerOptions:{address6:()=>undefined},log:x=>l.logs.push(x)});
+          {probe,run,beating,marks:async()=>undefined,
+            // All three sites plan in this one process, which holds up a handshake for seconds.
+            peerOptions:{address6:()=>undefined,brokerLimitMs:15000},log:x=>l.logs.push(x)});
         job.catch(e=>{workerError??=e;});
         jobs.push(job);
         await waitFor(s=>s.flashOffers?.some(w=>w.id===ids[site]&&w.site===site));
@@ -1567,6 +1583,7 @@ test('a load check opens no connection, and a private chain keeps its own rules'
 
 // The decoder warms up before the first request, already in the formats of it.
 test('a first session over direct internet links works with the usual format',async t=>{
+  preferDirect(t);
   const on={'peer-links':true,'internet-peer':[host]},l=await peerLab(t,[on,on],{'peer-links':true},{},true);
   for(const [n,options] of [[1,{with:l.ids}],[2,{wanFormat:'float32'}]]) {
     await l.run(n,options);
@@ -1581,6 +1598,7 @@ test('a first session over direct internet links works with the usual format',as
 });
 
 test('introduced neighbours exchange data directly, with the tokens of the relay, and forget each other afterwards',async t=>{
+  preferDirect(t);
   const port=await freePort(),on={'peer-links':true};
   const l=await peerLab(t,[on,{...on,'peer-address':host+':'+port,'peer-listen':host+':'+port}],
     {...on,'wan-format':'float32','lan-format':'float32'});
@@ -1645,6 +1663,7 @@ for(const [name,options,server,reason] of [
 });
 
 test('the other direction is tried when the first one is closed',async t=>{
+  preferDirect(t);
   const [p,q,closed]=[await freePort(),await freePort(),await freePort()],on={'peer-links':true};
   // Both have an address, and one of them is wrong.
   for(const [x,y] of [[p,closed],[closed,q]]) {
@@ -1677,18 +1696,6 @@ test('unused machines and a plan that cannot start make no introductions',async 
   await limit(l.jobs[l.ids.indexOf(used)],15000);
 });
 
-// These fault cases need direct warm-up to start. Loopback RTT jitter can
-// otherwise pick the relay before the failure is injected. Keep the real
-// handshake and data path, but make the authenticated direct hop preferable.
-function preferDirect(t) {
-  const original=PeerSite.prototype.note;
-  t.mock.method(PeerSite.prototype,'note',function(...args) {
-    const result=original.apply(this,args);
-    if(result.ok) result.rttMs=0;
-    return result;
-  });
-}
-
 test('a failed configuration save releases already warmed direct links before reuse',async t=>{
   preferDirect(t);
   const on={'peer-links':true},l=await peerLab(t,[on,on],on,{},true);
@@ -1710,6 +1717,7 @@ test('a failed configuration save releases already warmed direct links before re
 });
 
 test('losing the direct link ends the session, and the coordinator goes on',async t=>{
+  preferDirect(t);
   const port=await freePort(),on={'peer-links':true};
   let sites=[];
   const l=await peerLab(t,[on,{...on,'peer-address':host+':'+port,'peer-listen':host+':'+port}]);

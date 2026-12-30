@@ -10,6 +10,7 @@
 #include <cmath>
 #include <cstdarg>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <limits>
 #include <map>
@@ -98,6 +99,7 @@ struct mnb_device {
     enum { fixed, measure, change } kernels = fixed;
     std::vector<way> ways;
     way best[5] = {};
+    bool measured = false;
     uint32_t batches = 0;
     uint32_t fewest = 8;  // rows of the smallest tensor operation in use: 8 or 16
     bool profile = false;
@@ -272,6 +274,11 @@ struct mnb_segment {
     float *logits = nullptr, *expert_w = nullptr, *latent = nullptr, *mid = nullptr, *low = nullptr, *z = nullptr, *shared = nullptr;
     uint32_t *pick = nullptr, *ids = nullptr;
     float *gate_p = nullptr, *score_e = nullptr;
+    // Private expert counts. With MNB_EXPERT_FILE each routed block of a batch has its own
+    // part of `ids`, so that the choices outlive the block. The host reads the same memory.
+    uint32_t *chosen = nullptr;  // where `ids` starts, or null without a list
+    uint32_t chosen_rows = 0;    // rows of a finished decode that nobody has read yet
+    bool listing = false;        // on from the first read, so warm-up is never listed
     float *iq_in = nullptr, *iq = nullptr, *iw = nullptr, *ik = nullptr, *score = nullptr, *prob = nullptr, *att = nullptr;
     uint32_t *picked = nullptr;
     float *t = nullptr, *lens = nullptr, *o = nullptr, *gated = nullptr;
@@ -519,7 +526,10 @@ struct mnb_segment {
             pick = scratch.get<uint32_t>(R * d.experts, "scratch");
             gate_p = floats(R * d.experts, "scratch");
             score_e = floats(R * d.experts, "scratch");
-            ids = scratch.get<uint32_t>(std::max(pairs, R), "scratch");
+            const char *profile = std::getenv("MNB_EXPERT_FILE");
+            const bool list = profile && *profile;
+            ids = scratch.get<uint32_t>(std::max(pairs * (list ? routed_blocks() : 1), R), "scratch");
+            if (list) chosen = ids;
             expert_w = floats(pairs, "scratch");
             latent = floats(R * d.latent, "scratch");
             mid = floats(std::max(pairs, R) * d.expert_width, "scratch");
@@ -556,6 +566,8 @@ struct mnb_segment {
         need_ready();
         if (pos > d.capacity) fail("position %u is beyond the capacity %u", pos, d.capacity);
         dev->wait();
+        chosen_rows = 0;
+        if (chosen) ids = chosen;
         for (layer &l : layers) {
             if (l.desc.mixer == MNB_MIXER_ATTENTION) {
                 if (!pos) continue;  // positions at and after the end are never read before they are written
@@ -716,6 +728,34 @@ struct mnb_segment {
     void send(const float *in, float *to, size_t n) { dev->wait(); std::memcpy(to, in, n * 4); }
     void receive(const float *from, float *out, size_t n) { dev->wait(); std::memcpy(out, from, n * 4); }
 
+    size_t routed_blocks() const {
+        size_t n = 0;
+        for (const layer &l : layers) n += l.desc.ffn == MNB_FFN_ROUTED;
+        return n;
+    }
+
+    // Ids only, no times. Each decode can be read once.
+    int read_experts(mnb_expert_sink_v2_fn sink, void *context) {
+        if (!sink) {
+            if (listing || !chosen) return -1;
+            listing = true;
+            chosen_rows = 0;
+            return 0;
+        }
+        if (!chosen_rows) return -1;
+        const uint32_t rows = chosen_rows;
+        chosen_rows = 0;
+        std::vector<int32_t> row((size_t) rows * d.experts_used);
+        const uint32_t *at = chosen;
+        for (const layer &l : layers) {
+            if (l.desc.ffn != MNB_FFN_ROUTED) continue;
+            std::copy_n(at, row.size(), row.begin());
+            if (sink(context, l.desc.block, rows, d.experts_used, row.data(), -1, -1, -1)) return -1;
+            at += row.size();
+        }
+        return 0;
+    }
+
     void decode(uint32_t pos, uint32_t rows, const float *in, float *out) {
         need_ready();
         if (broken) fail("a decode failed: reset the segment first");
@@ -723,13 +763,21 @@ struct mnb_segment {
         if (pos != end) fail("position %u does not continue at %u", pos, end);
         if (!rows || rows > d.max_rows || rows > d.capacity - pos) fail("bad row count %u at position %u", rows, pos);
         broken = true;
+        chosen_rows = 0;
+        if (chosen) ids = chosen;
         if (dev->kernels == mnb_device::change) dev->products = dev->ways[dev->batches++ % dev->ways.size()];
         else if (dev->kernels == mnb_device::measure && !measuring) dev->products = dev->best[row_class(rows)];
         const size_t n = (size_t) rows * d.width * d.streams;
         timed(nullptr);
         send(in, x, n);
-        for (layer &l : layers) { block(l, pos, rows); dev->gpu->flush(); }
+        for (layer &l : layers) {
+            block(l, pos, rows);
+            dev->gpu->flush();
+            if (listing && l.desc.ffn == MNB_FFN_ROUTED) ids += (size_t) rows * d.experts_used;
+        }
+        if (chosen) ids = chosen;
         receive(x, out, n);
+        if (listing) chosen_rows = rows;
         end = pos + rows;
         floor = std::max(floor, end > d.max_rollback ? end - d.max_rollback : 0);
         broken = false;
@@ -761,24 +809,27 @@ struct mnb_segment {
     void measure(std::vector<float> &v) {
         measuring = true;
         std::vector<double> ms[5][3];
+        // A width limit such as 5 or 12 still uses the next row class.
+        const uint32_t last = row_class(d.max_rows);
+        const auto width = [&](uint32_t c) { return std::min(1u << c, d.max_rows); };
         const double begin = now_ms();
         for (int turn = 0; turn < 5; ++turn) {
             if (turn && now_ms() - begin > (turn < 3 ? 3000 : 1500)) break;
-            for (uint32_t c = 0; c < 5 && 1u << c <= d.max_rows; ++c)
+            for (uint32_t c = 0; c <= last; ++c)
                 for (size_t w = 0; w < dev->ways.size(); ++w) {
                     dev->products = dev->ways[w];
                     std::fill(v.begin(), v.end(), 0.5f);
                     reset(0);
                     const double t = now_ms();
-                    decode(0, 1u << c, v.data(), v.data());
+                    decode(0, width(c), v.data(), v.data());
                     ms[c][w].push_back(now_ms() - t);
                 }
         }
         measuring = false;
         std::string text;
-        for (uint32_t c = 0; c < 5 && 1u << c <= d.max_rows; ++c) {
+        for (uint32_t c = 0; c <= last; ++c) {
             double least = 0;
-            text += (c ? "; " : "") + std::to_string(1u << c) + (c ? " rows" : " row");
+            text += (c ? "; " : "") + std::to_string(width(c)) + (c ? " rows" : " row");
             for (size_t w = 0; w < dev->ways.size(); ++w) {
                 std::sort(ms[c][w].begin(), ms[c][w].end());
                 const double t = ms[c][w][ms[c][w].size() / 2];
@@ -789,6 +840,7 @@ struct mnb_segment {
             }
             text += std::string(" -> ") + path_name(dev->best[c]);
         }
+        dev->measured = true;
         std::fprintf(stderr, "MOENET_GPU_KERNELS median ms per batch: %s\n", text.c_str());
     }
 
@@ -797,6 +849,10 @@ struct mnb_segment {
     void check(const mnb_check_args &c) {
         need_ready();
         if (!c.rows || c.rows > d.max_rows || !c.in || !c.out) fail("bad check arguments");
+        // Diagnostic kernels reuse the ID workspace. Never publish their
+        // values as an unread decode, including after a failed batch.
+        chosen_rows = 0;
+        if (chosen) ids = chosen;
         layer *l = nullptr;
         for (layer &v : layers) if (v.desc.block == c.block) l = &v;
         if (!l) fail("block %d is not in this segment", c.block);
@@ -1090,8 +1146,8 @@ static bool prove(mnb_device &dev, way by) {
                     const float x = std::fabs(got[i] - want[i]);
                     if (!std::isfinite(x)) fail("the path \"%s\" produced a nonfinite test result", path_name(by));
                     off = std::max(off, x);
-                    same &= x == 0.0f;
                 }
+                same &= std::memcmp(got, want, size_t(rows) * N * sizeof(float)) == 0;
                 for (uint32_t i = rows * N; i < 2 * R * N; ++i)
                     if (got[i] != -1.0f) fail("the path \"%s\" writes beyond its result on this device (%u rows%s)", path_name(by), rows, expert ? ", experts" : "");
                 if (!(most > 0.0f) || !(off <= (ones ? 0.0f : 1e-6f * most))) fail("the path \"%s\" gives wrong results on this device (%u rows%s)", path_name(by), rows, expert ? ", experts" : "");
@@ -1237,12 +1293,15 @@ int mnb_open(const mnb_open_options *options, mnb_device **device) {
             else if (kv.first == "profile") dev->profile = kv.second != "0";
             else if (kv.first == "kernels" && (kv.second == "measure" || kv.second == "change")) {
                 if (list.same && list.paths.size() > 1) dev->kernels = kv.second == "change" ? mnb_device::change : mnb_device::measure;
+                else std::fprintf(stderr, "MOENET_GPU_KERNELS fixed %s: %s\n", dev->path.c_str(),
+                                  list.same ? "only one usable path" : "paths differ in the opening check");
             } else fail("unknown option %.40s", kv.first.c_str());
         }
         dev->gpu = open(o.index);
         std::string why;
         dev->fewest = list.fewest;
         dev->ways = list.paths;
+        for (auto &w : dev->best) w = dev->products; // before the first measured warm-up
         const bool tensors = std::find(list.paths.begin(), list.paths.end(), way::tensor) != list.paths.end();
         if (tensors && (dev->products == way::tensor || dev->kernels) && !dev->gpu->tensors(dev->fewest, why)) fail("%.300s", why.c_str());
         if (dev->products != way::baseline) prove(*dev, dev->products);
@@ -1257,7 +1316,14 @@ void mnb_close(mnb_device *device) {
         for (const auto &t : device->times) std::fprintf(stderr, "moenet_metal profile: %-16s %10.3f ms %8llu calls\n", t.first.c_str(), t.second.first, (unsigned long long) t.second.second);
     try { delete device; } catch (...) {}
 }
-const char *mnb_path(mnb_device *device) { return device ? device->path.c_str() : ""; }
+// Opening handshakes use the requested path. Profiles taken after warm-up
+// describe the actual selection policy, including fallback to a fixed path.
+const char *mnb_path(mnb_device *device) {
+    if (!device) return "";
+    if (device->measured) return "auto";
+    if (device->kernels == mnb_device::change && device->batches) return "change";
+    return device->path.c_str();
+}
 const char *mnb_last_error(mnb_device *device) { return device ? device->error.c_str() : g_error.c_str(); }
 
 int mnb_segment_create(mnb_device *device, const mnb_segment_desc *desc, mnb_segment **segment) {
@@ -1287,6 +1353,9 @@ int mnb_segment_decode(mnb_segment *s, uint32_t pos, uint32_t rows, const float 
 int mnb_segment_rollback(mnb_segment *s, uint32_t pos) { return s ? guard(s->dev, [&] { s->rollback(pos); }) : -1; }
 int mnb_segment_seek(mnb_segment *s, uint32_t pos) { return s ? guard(s->dev, [&] { s->reset(pos); }) : -1; }
 int mnb_segment_warm(mnb_segment *s) { return s ? guard(s->dev, [&] { s->warm(); }) : -1; }
+MNB_EXPORT int mnb_expert_read_v2(mnb_segment *s, mnb_expert_sink_v2_fn sink, void *context) {
+    return s ? guard(s->dev, [&] { if (s->read_experts(sink, context)) fail("no expert list to read"); }) : -1;
+}
 int mnb_segment_memory(mnb_segment *s, mnb_memory *memory) {
     if (!s) return -1;
     return guard(s->dev, [&] {

@@ -203,9 +203,16 @@ export async function runCheck(args,{bin=gpuBin(),platform=process.platform,run=
   } finally {clearTimeout(timer);}
 }
 
+// The launch, placement probe and its cache must agree on the kernel policy.
+function kernelOptions(backend,source=process.env) {
+  return backend==='metal'&&source.MOENET_GPU_FIXED_PATH!=='1'?'kernels=measure':'';
+}
+
 // Time one card with the self-test's generated blocks. They take less than 2 GB.
 export async function layerTime({backend,path,index},options) {
-  const stdout=await runCheck(['--backend',backend,'--path',path,'--device',String(index),'--layer-time'],options);
+  const kernels=kernelOptions(backend);
+  const stdout=await runCheck(['--backend',backend,'--path',path,'--device',String(index),'--layer-time',
+    ...(kernels?['--options',kernels]:[])],options);
   const {kind,ms8,ms16}=JSON.parse(stdout||'{}');
   if(kind!=='moenet-layer-time-v1'||![ms8,ms16].every(x=>Number.isFinite(x)&&x>0)) throw Error('Invalid layer time');
   return {ms8,ms16};
@@ -218,7 +225,8 @@ export async function measuredLayers(workers,saved={},time=layerTime) {
   if(!workers.length||!workers.every(isNative)) return undefined;
   const times={},parts=[];
   for(const w of workers) {
-    const key=[w.sha256.library,w.arch,w.driver,...(w.driverVersion?[w.driverVersion]:[]),w.path,w.pci].join(' ');
+    const kernels=kernelOptions(w.backend);
+    const key=[w.sha256.library,w.arch,w.driver,...(w.driverVersion?[w.driverVersion]:[]),w.path,...(kernels?[kernels]:[]),w.pci].join(' ');
     const cached=saved?.[key];
     const value=validTime(cached)?cached:await time(w);
     if(!validTime(value)) throw Error('Invalid layer time for '+w.id);
@@ -261,11 +269,12 @@ export function peerWorkers(value,devices,profile) {
 }
 
 // The launcher sets every variable, so the worker never chooses on its own. The one exception: on Macs it times the paths
-// after loading and takes the fastest for each row count. All paths there give the same bits.
+// after loading if they passed the bitwise agreement check.
 // MOENET_GPU_FIXED_PATH=1 keeps the named path for every batch.
 export function nativeVariables({backend,path,slots},source=process.env) {
+  const kernels=kernelOptions(backend,source);
   return {MNB_BACKEND:backend,MNB_PATH:path,MNB_DEVICE:slots,
-    ...(backend==='metal'&&source.MOENET_GPU_FIXED_PATH!=='1'&&{MNB_OPTIONS:'kernels=measure'})};
+    ...(kernels&&{MNB_OPTIONS:kernels})};
 }
 
 // The worker names what it opened before it loads weights.
