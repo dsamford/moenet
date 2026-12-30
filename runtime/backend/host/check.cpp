@@ -4,6 +4,7 @@
 // address, host name or path.
 #include "gguf.hpp"
 #include "library.hpp"
+#include "expert-stats.hpp"
 #include <chrono>
 #include <cmath>
 #include <cstdio>
@@ -130,7 +131,7 @@ struct Options {
     std::string backend="cpu",path,input,dump;
     std::vector<std::string> gguf;
     int device=0,first=-1,last=-1,rows=16,total=256,threads=0;
-    bool full=true,speed=true,segment_only=false,layer_time=false,flash=false;
+    bool full=true,speed=true,segment_only=false,layer_time=false,flash=false,check_stats=false;
 };
 
 struct Check {
@@ -821,6 +822,43 @@ struct Check {
         return x;
     }
     uint32_t segment_rows() const {return views.empty()?std::min(128u,d.capacity):uint32_t(o.total);}
+    // Replay only generated data, after all unobserved checks. The observer
+    // remains armed afterwards, so this must be the final use of this segment.
+    void observed_segment(const mnb::Session &dev,const Row &in,const Row &plain) {
+        const auto read=lib->expert_read_v1;
+        const char *file=std::getenv("MNB_EXPERT_FILE"),*flag=std::getenv("MOENET_EXPERT_OVERLAP");
+        require(file && *file && read,"expert stats require MNB_EXPERT_FILE and a supporting backend");
+        const auto info=mnb::query(*lib,o.device);
+        mnb::ExpertStats stats(file,o.flash?"synthetic-flash":"synthetic-nano",lib->backend_name(),
+            info.arch,lib->path(dev.dev),o.device,flag && !std::strcmp(flag,"1"));
+        struct Batch {mnb::ExpertStats *stats; uint32_t rows,k; const char *phase;};
+        const auto sink=[](void *context,int32_t block,uint32_t n,uint32_t k,const int32_t *ids,float ms) noexcept {
+            const auto &b=*static_cast<Batch *>(context);
+            if(n!=b.rows || k!=b.k) return -1;
+            try {b.stats->record(block,int(n),int(k),ids,ms,b.phase);}
+            catch(...) {return -1;}
+            return 0;
+        };
+        dev.ok(lib->segment_reset(dev.seg));
+        require(!read(dev.seg,nullptr,nullptr),"expert observer did not arm");
+        Row output(in.size());
+        const auto decode=[&](uint32_t pos,uint32_t rows,int back,const char *phase) {
+            Batch b{&stats,rows,d.experts_used,phase};
+            const auto start=std::chrono::steady_clock::now();
+            dev.decode(pos,rows,&in[pos*width()],&output[pos*width()]);
+            const double ms=std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-start).count();
+            require(!read(dev.seg,sink,&b),"expert observer did not return a full batch");
+            stats.batch(int(rows),ms,back,phase);
+        };
+        const auto total=segment_rows();
+        for(uint32_t pos=0;pos<total;pos+=d.max_rows)
+            decode(pos,std::min(d.max_rows,total-pos),0,"prefill");
+        same("observed segment",output,plain);
+        dev.ok(lib->segment_rollback(dev.seg,total-4));
+        decode(total-4,4,4,"verify");
+        same("observed rollback replay",output,plain);
+        stats.flush();
+    }
     void segment(mnb::Session &ref,const mnb::Session &dev) {
         const uint32_t total=segment_rows(),rows=d.max_rows;
         const Row in=residuals(0,total);
@@ -859,6 +897,7 @@ struct Check {
         judge("1 - cosine, 99% of rows",quantile(device.cosine,0.99),quantile(normal.cosine,0.99),cosine_factor,1e-9);
         std::printf("    not judged: median %.2e, reference %.2e, first run alone %.2e; worst row %.2e\n",
             quantile(device.error,0.5),quantile(normal.error,0.5),single,quantile(device.error,1));
+        if(o.check_stats) observed_segment(dev,in,a);
         if(!o.dump.empty()) for(const auto &x: {std::make_pair(".cpu",&b),std::make_pair(".device",static_cast<const Row *>(&a))}) {
             FILE *f=std::fopen((o.dump+(many?"-"+name:"")+x.first).c_str(),"wb");
             require(f && std::fwrite(x.second->data(),4,x.second->size(),f)==x.second->size() && !std::fclose(f),"cannot write the outputs");
@@ -883,11 +922,19 @@ struct Check {
     }
 
     int main() {
+        if(o.check_stats) require(!o.layer_time && !o.speed && !o.segment_only && o.gguf.empty() &&
+            (o.backend=="cuda" || o.backend=="hip") && (o.path=="matrix" ||
+            (o.backend=="hip" && (o.path=="dot" || o.path=="dot-wave" || o.path=="baseline"))),
+            "--check-expert-stats requires generated layers, CUDA or HIP, one explicit int8 path and --no-speed");
         require(!o.flash || !o.layer_time,"Flash timing cannot be substituted for Nano calibration");
         if(o.layer_time) return layer_time();
         require(bool(cpu),"CPU reference: "+cpu.why);
         lib=std::make_unique<mnb::Library>(o.backend);
         require(bool(*lib),o.backend+" backend: "+lib->why);
+        if(o.check_stats) {
+            const char *file=std::getenv("MNB_EXPERT_FILE");
+            require(file && *file && lib->expert_read_v1,"expert stats require MNB_EXPERT_FILE and a supporting backend");
+        }
         const int count=lib->device_count();
         require(count>0,"no supported device");
         for(int i=0;i<count;i++) {
@@ -1020,6 +1067,7 @@ int main(int argc,char **argv) {
             else if(a=="--small") o.full=false;
             else if(a=="--flash") o.flash=true;
             else if(a=="--no-speed") o.speed=false;
+            else if(a=="--check-expert-stats") o.check_stats=true;
             else if(a=="--segment-only") o.segment_only=true;
             else if(a=="--layer-time") o.layer_time=true;
             else if(a=="--gguf") o.gguf.push_back(next());
@@ -1038,6 +1086,7 @@ int main(int argc,char **argv) {
                 std::puts("moenet-native-check --backend " MNB_CHOICES " [--path NAME[,NAME]] [--device N] [--small] [--flash] [--no-speed] [--threads N]\n"
                           "  with a model: --gguf FILE (repeatable) --blocks A-B [--input ROWS.bin] [--total N] [--rows N] [--dump PREFIX]\n"
                           "  --segment-only repeats just the last check, which never counts as a pass\n"
+                          "  --check-expert-stats checks generated CUDA/HIP layers with one int8 --path, --no-speed and MNB_EXPERT_FILE\n"
                           "  --layer-time only measures the time per routed layer, for the launcher");
                 return a=="--help"?0:1;
             }

@@ -10,7 +10,7 @@ import {fileURLToPath} from 'node:url';
 import {header,ledger,shape,profiles,routed,segmentRowBytes,replySize} from './network.mjs';
 import {encodeResidual,decodeResidual} from './residual.mjs';
 import {gpuBin} from './gpu-bin.mjs';
-import {cardEnvironment,gpuTimingEnabled,nativeEnvironment} from './gpu-env.mjs';
+import {cardEnvironment,expertConfirmation,expertEnvironment,gpuTimingEnabled,nativeEnvironment} from './gpu-env.mjs';
 import {confirmNative,nativeVariables,nativeWorker,workerSummary} from './gpu-native.mjs';
 import {lanes} from './lanes.mjs';
 // Also the Windows program that a WSL worker can start.
@@ -197,7 +197,7 @@ function openWorker(owner,model,threads,options) {
   }
   if(native) {
     if(!strictGpu||interop||lab) throw Error('A native backend requires a strict GPU worker');
-    Object.assign(env,nativeVariables(native));
+    Object.assign(env,nativeVariables(native),expertEnvironment(native));
     exe=join(gpuBin(),nativeWorker());
   }
   else if(card) Object.assign(env,cardEnvironment(card));
@@ -206,7 +206,9 @@ function openWorker(owner,model,threads,options) {
     console.error('MOENET_GPU_WORKER',JSON.stringify({index,device,blocks,segments:owner.segments,pid:child.pid,
       ...(native&&{native:workerSummary(native)})}));
   const opened=Promise.withResolvers();
+  const expert=expertConfirmation(env);
   if(strictGpu) createInterface({input:child.stderr}).on('close',()=>opened.resolve()).on('line',line=>{
+    expert?.observe(line);
     if(line.startsWith('MOENET_GPU_DEVICE ')) opened.resolve(line);
     if(!/^MOENET_GPU_/.test(line)) return;
     observe?.(line);
@@ -232,6 +234,7 @@ function openWorker(owner,model,threads,options) {
           metadata=segmentReady(Buffer.concat([b,extra]),{blocks,context,device,strictGpu,rows,maxDraft,returnHead,sendAhead:owner.sendAhead,native});
           // Standard error can lag briefly behind the ready frame.
           if(native) confirmNative(await limited(opened.promise,10000),device,native);
+          if(expert) await expert.check(limited);
           return;
         }
         if(b.toString('hex',0,4)!=='52445931'||b.readUInt32LE(4)!==blocks.length)

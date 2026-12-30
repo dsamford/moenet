@@ -52,6 +52,7 @@ struct Library {
     decltype(&mnb_device_location) device_location=nullptr; // optional
     mnb_bind_experts_v1_fn bind_experts_v1=nullptr;
     mnb_expert_memory_v1_fn expert_memory_v1=nullptr;
+    mnb_expert_read_v1_fn expert_read_v1=nullptr;
     std::string why; // the reason when it did not load
 
     explicit Library(const std::string &name) {
@@ -82,6 +83,7 @@ struct Library {
         device_location=reinterpret_cast<decltype(device_location)>(find("mnb_device_location"));
         bind_experts_v1=reinterpret_cast<mnb_bind_experts_v1_fn>(find("mnb_bind_experts_v1"));
         expert_memory_v1=reinterpret_cast<mnb_expert_memory_v1_fn>(find("mnb_expert_memory_v1"));
+        expert_read_v1=reinterpret_cast<mnb_expert_read_v1_fn>(find("mnb_expert_read_v1"));
         if(abi_version()!=MNB_ABI_VERSION) why="wrong interface version";
         else if(name!=backend_name()) why="wrong library";
     }

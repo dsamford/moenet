@@ -17,7 +17,7 @@ import {checkFlashQualification} from './flash-qualification.mjs';
 import {planFlashDistributed} from './flash-placement.mjs';
 import {checkFiles,hashThreads} from './flash-hash.mjs';
 import {reader,validateReply} from './transport.mjs';
-import {gpuTimingEnabled,nativeEnvironment} from './gpu-env.mjs';
+import {expertConfirmation,expertEnvironment,gpuTimingEnabled,nativeEnvironment} from './gpu-env.mjs';
 import {gpuInventory,gpuMemory} from './gpu-list.mjs';
 import {parseVramLimit,pciAddress} from './gpu-memory.mjs';
 import {knownCard} from './gpu-cards.mjs';
@@ -161,7 +161,7 @@ export function flashStageSpec(plan,session,d,workers,manifest,dir,threads=2) {
   if(!blocks.length||!blocks.every((b,i)=>b===flashRouted[d.firstLayer-1+i]))
     throw Error('Missing Flash layer files');
   const paths=layers.map(l=>join(dir,l.file));
-  const env={...nativeEnvironment(w.id),...nativeVariables(w),MNB_MODEL:flashId,MOENET_CONTEXT:String(session.context),
+  const env={...nativeEnvironment(w.id),...nativeVariables(w),...expertEnvironment(w),MNB_MODEL:flashId,MOENET_CONTEXT:String(session.context),
     MOENET_LAYER_FILES:'1',MOENET_CHAIN:'1',MOENET_COMPACT:'1',MOENET_GPU_ROWS:String(session.rows),
     ...flashMoveEnv(plan,d.id,workers)};
   // One line per batch, for the run report.
@@ -231,6 +231,7 @@ export async function openStage(bin,spec,session,d,move,signal,onExit) {
   const child=spawn(join(bin,nativeWorker()),args,{env,windowsHide:true,stdio:'pipe'});
   const read=reader(child.stdout,true);
   const opened=Promise.withResolvers();
+  const expert=expertConfirmation(env);
   const exited=new Promise(resolve=>child.once('close',resolve));
   child.on('error',e=>{diag+=e.message;});
   child.stdin.on('error',()=>{});
@@ -240,6 +241,7 @@ export async function openStage(bin,spec,session,d,move,signal,onExit) {
   // rise as long as it runs. It resets its state at position 0, where each one starts.
   let base=0,last=0,observe;
   createInterface({input:child.stderr,crlfDelay:Infinity}).on('line',line=>{
+    expert?.observe(line);
     const timed=/^MOENET_GPU_SEGMENT (\d+)( .*)$/.exec(line);
     if(timed) {
       // A line can arrive after the session it belongs to.
@@ -269,6 +271,7 @@ export async function openStage(bin,spec,session,d,move,signal,onExit) {
     checkFlashStage(header,session,d);
     confirmNative(await limit(opened.promise,10000),w.id,w);
     await limit(allocated.promise,10000);
+    if(expert) await expert.check(limit);
     memory=flashMemory(evidence,header.readBigUInt64LE(16),move);
     if(child.exitCode!==null||child.signalCode!==null) throw Error('Native worker exited while loading');
     if(onExit) child.once('exit',onExit);

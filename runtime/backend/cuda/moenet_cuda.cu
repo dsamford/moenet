@@ -10,8 +10,11 @@
 #include "../tensors.hpp"
 #include "ops.cuh"
 #include "fp4.cuh"
+#define MNB_OBSERVE_CUDA 1
+#include "../expert-observer.hpp"
 #include <algorithm>
 #include <cstdio>
+#include <cstdlib>
 #include <map>
 #include <memory>
 
@@ -135,16 +138,26 @@ struct mnb_segment {
     memory rm, ro;                         // recurrent: convolved inputs, read-out
     memory iq, iw, found, pick, aw, part;  // attention
     memory router, ids, idw, order, groups, n_groups, epart;
+    mutable mnb::ExpertObserver observer;
+    cudaStream_t expert_stream = nullptr, submission = nullptr;
+    cudaEvent_t input_ready = nullptr, experts_done = nullptr;
+    bool report_overlap = false;
 
     ~mnb_segment() {
         if (dev) cudaStreamSynchronize(dev->stream);
+        if (expert_stream) {
+            cudaStreamSynchronize(expert_stream); // also drain failed submissions without a join
+            cudaStreamDestroy(expert_stream);
+        }
+        if (input_ready) cudaEventDestroy(input_ready);
+        if (experts_done) cudaEventDestroy(experts_done);
         for (auto &s : stages) if (s.done) cudaEventDestroy(s.done);
     }
     layer &at(int32_t block) {
         for (auto &l : L) if (l.l.block == block) return l;
         throw std::runtime_error("unknown block");
     }
-    cudaStream_t q_() const { return dev->stream; }
+    cudaStream_t q_() const { return submission; }
 
     memory device(uint64_t bytes) { return memory(bytes, scratch); }
     vec_memory vectors(uint64_t rows, uint64_t k) {
@@ -155,6 +168,7 @@ struct mnb_segment {
     }
 
     void create(const mnb_segment_desc &desc) {
+        submission = dev->stream;
         d = desc;
         layers.assign(desc.layers, desc.layers + desc.n_layers);
         d.layers = layers.data();
@@ -207,6 +221,17 @@ struct mnb_segment {
         const uint64_t hidden_width = std::max<uint64_t>(dense ? d.dense_width : 0, routed ? d.expert_width : 0);
         if (hidden_width) hidden = vectors(R, hidden_width);
         if (routed) {
+            const char *overlap = std::getenv("MOENET_EXPERT_OVERLAP");
+            if (overlap && *overlap) {
+                need((overlap[0] == '0' || overlap[0] == '1') && !overlap[1], "MOENET_EXPERT_OVERLAP must be 0 or 1");
+                if (overlap[0] == '1') {
+                    cu(cudaStreamCreateWithFlags(&expert_stream, cudaStreamNonBlocking), "expert stream");
+                    cu(cudaEventCreateWithFlags(&input_ready, cudaEventDisableTiming), "expert input event");
+                    cu(cudaEventCreateWithFlags(&experts_done, cudaEventDisableTiming), "expert output event");
+                    const char *proof = std::getenv("MNB_CHECK_CUDA_OVERLAP");
+                    report_overlap = proof && std::strcmp(proof, "1") == 0;
+                }
+            }
             const uint64_t N = d.experts, J = R * d.experts_used;
             jobs = int(J);
             need(N <= 4096 && J <= 4096, "too many experts");
@@ -216,6 +241,8 @@ struct mnb_segment {
             router = device(R * N * 4); ids = device(J * 4); idw = device(J * 4); order = device(J * 4);
             groups = device(J * sizeof(expert_group)); n_groups = device(4);
         }
+        observer.setup(d);
+        host += observer.host_bytes();
         for (auto &l : L) {
             if (l.l.mixer == MNB_MIXER_ATTENTION) {
                 l.key = memory(uint64_t(d.capacity) * d.head_dim * 2, state_bytes);
@@ -354,6 +381,7 @@ struct mnb_segment {
     // Rows below `pos` count as zero. Cached rows are written before they are read.
     void clear(uint32_t pos) {
         need(ready, "segment not finished");
+        if (failed && expert_stream) cu(cudaStreamSynchronize(expert_stream), "drain expert stream before reset");
         for (auto &l : L) {
             if (l.l.mixer == MNB_MIXER_ATTENTION) {
                 if (!pos) continue;
@@ -582,8 +610,45 @@ struct mnb_segment {
         cu(cudaGetLastError(), "router");
         return a;
     }
-    // Returns the second part of the output, or null.
-    float *feed_forward(layer &l, int rows, float *y, float *more, bool latent_ready) {
+    route_args select_experts(layer &l, int rows, bool observe) {
+        if (observe) observer.begin(l.l.block, q_());
+        const route_args a = route(l, rows);
+        if (observe) observer.routes(l.l.block, ids.as<int32_t>(), rows, q_());
+        group_kernel<<<1, 512, unsigned(rows * a.used) * 8, q_()>>>(a);
+        cu(cudaGetLastError(), "router");
+        return a;
+    }
+    void expert_products(layer &l, int rows, const route_args &a, bool observe) {
+        const weight &up = l.w.at("ffn_up_exps.weight"), &down = l.w.at("ffn_down_exps.weight");
+        if (up.int8()) quantize(latent, rows, a.L);
+        run({{&up, latent, nullptr, 0, &down, expert}}, rows, MAP_ROW);
+        run({{&down, expert, epart.as<float>(), a.L}}, rows, MAP_JOB);
+        if (observe) observer.end(l.l.block, q_());
+        combine_kernel<<<rows, 256, 0, q_()>>>(a);
+        cu(cudaGetLastError(), "experts");
+    }
+    // X was read into x and q in the same residual kernel. The expert path
+    // needs only q and owns latent, router/slots, expert, epart, z and y2.
+    // The main stream keeps x, mixer state, f, hidden, y0 and y1. No extra
+    // tensor scratch or copies. Only the host submission queue is switched.
+    void begin_experts(layer &l, int rows) {
+        cu(cudaEventRecord(input_ready, q_()), "record expert input");
+        cu(cudaStreamWaitEvent(expert_stream, input_ready, 0), "wait for expert input");
+        struct restore_queue {
+            cudaStream_t &active;
+            cudaStream_t saved;
+            ~restore_queue() { active = saved; }
+        } restore{submission, submission};
+        submission = expert_stream;
+        const auto a = select_experts(l, rows, true);
+        run({{&l.w.at("ffn_latent_down.weight"), q, latent.x.as<float>(), a.L}}, rows);
+        expert_products(l, rows, a, true);
+        run({{&l.w.at("ffn_latent_up.weight"), z, y2.as<float>(), int64_t(d.width)}}, rows);
+        cu(cudaEventRecord(experts_done, q_()), "record expert output");
+    }
+    // Returns the second part of the output, or null. Standalone FFN checks
+    // have no precomputed latent and always use the serial reference path.
+    float *feed_forward(layer &l, int rows, float *y, float *more, bool decoding) {
         const int64_t E = d.width;
         const vec h = hidden;
         if (l.l.ffn == MNB_FFN_DENSE) {
@@ -592,18 +657,24 @@ struct mnb_segment {
             run({{&down, h, y, E}}, rows);
             return nullptr;
         }
-        const weight &up = l.w.at("ffn_up_exps.weight"), &down = l.w.at("ffn_down_exps.weight"), &shared = l.w.at("ffn_down_shexp.weight");
-        const route_args a = route(l, rows);
-        group_kernel<<<1, 512, unsigned(rows * a.used) * 8, q_()>>>(a);
-        cu(cudaGetLastError(), "router");
+        const weight &shared = l.w.at("ffn_down_shexp.weight");
+        if (decoding && expert_stream) {
+            run({{&l.w.at("ffn_up_shexp.weight"), f, nullptr, 0, &shared, h}}, rows);
+            run({{&shared, h, y, E}}, rows);
+            // The next residual reads y2. The next block can then reuse q
+            // and expert scratch without a CPU fence or a per-block allocation.
+            cu(cudaStreamWaitEvent(q_(), experts_done, 0), "wait for expert output");
+            if (report_overlap) {
+                std::fprintf(stderr, "MNB_CHECK_CUDA_OVERLAP joined %s\n", (d.parts & MNB_PART_LOGIT_ROUTER_V1) ? "flash" : "nano");
+                report_overlap = false;
+            }
+            return more;
+        }
+        const auto a = select_experts(l, rows, decoding);
         std::vector<product> p = {{&l.w.at("ffn_up_shexp.weight"), f, nullptr, 0, &shared, h}};
-        if (!latent_ready) p.push_back({&l.w.at("ffn_latent_down.weight"), q, latent.x.as<float>(), a.L});
+        if (!decoding) p.push_back({&l.w.at("ffn_latent_down.weight"), q, latent.x.as<float>(), a.L});
         run(p, rows);
-        if (up.int8()) quantize(latent, rows, a.L);
-        run({{&up, latent, nullptr, 0, &down, expert}}, rows, MAP_ROW);
-        run({{&down, expert, epart.as<float>(), a.L}}, rows, MAP_JOB);
-        combine_kernel<<<rows, 256, 0, q_()>>>(a);
-        cu(cudaGetLastError(), "experts");
+        expert_products(l, rows, a, decoding);
         run({{&shared, h, y, E}, {&l.w.at("ffn_latent_up.weight"), z, more, E}}, rows);
         return more;
     }
@@ -628,7 +699,8 @@ struct mnb_segment {
             const bool routed = l.l.ffn == MNB_FFN_ROUTED;
             if (routed) add_read(a, l, "hc_moe_read.weight", "ffn_pre_exp_norm.weight", q);
             residual(a, rows);
-            mixer(l, end, rows, y0.as<float>(), routed);
+            if (routed && expert_stream) begin_experts(l, rows);
+            mixer(l, end, rows, y0.as<float>(), routed && !expert_stream);
             a.reads = 0; a.y = y0.as<float>(); a.y2 = nullptr;
             a.mix = l.vec("hc_attn_mix.weight"); a.write = l.vec("hc_attn_write.weight");
             if (l.l.ffn != MNB_FFN_NONE) {
@@ -1099,3 +1171,5 @@ MNB_EXPORT int mnb_segment_check(mnb_segment *s, const mnb_check_args *a) {
     return on(s, [&] { need(a, "invalid check"); s->check(*a); });
 }
 }
+
+MNB_EXPERT_OBSERVER_EXPORT()

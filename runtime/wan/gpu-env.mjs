@@ -1,3 +1,7 @@
+import {randomUUID} from 'node:crypto';
+import {mkdirSync} from 'node:fs';
+import {join,resolve} from 'node:path';
+
 // The card that the launcher checked. A llama.cpp program opens no other one, even
 // if the device numbers changed in between.
 export function cardEnvironment({name,deviceId}) {
@@ -7,6 +11,45 @@ export function cardEnvironment({name,deviceId}) {
 
 export function gpuTimingEnabled(source=process.env) {
   return source.MOENET_GPU_TIMING!=='0';
+}
+
+// Local policy on the process launching a segment. Never take paths from a
+// route or a peer, or pass the profile to qualification, MTP or the decoder.
+export function expertEnvironment({backend},source=process.env) {
+  if(backend!=='hip'&&backend!=='cuda') return {};
+  const overlap=source.MOENET_EXPERT_OVERLAP??'0';
+  if(overlap!=='0'&&overlap!=='1') throw Error('MOENET_EXPERT_OVERLAP must be 0 or 1');
+  const env=overlap==='1'?{MOENET_EXPERT_OVERLAP:'1'}:{};
+  if(source.MOENET_EXPERT_PROFILE) {
+    const tokens=source.MOENET_EXPERT_PROMPT_TOKENS;
+    if(tokens!==undefined) {
+      if(!/^[1-9]\d*$/.test(tokens)||Number(tokens)>1048576)
+        throw Error('Invalid MOENET_EXPERT_PROMPT_TOKENS');
+      env.MNB_EXPERT_PROMPT_TOKENS=tokens;
+    }
+    const dir=resolve(source.MOENET_EXPERT_PROFILE);
+    mkdirSync(dir,{recursive:true,mode:0o700});
+    env.MNB_EXPERT_FILE=join(dir,'expert-'+randomUUID()+'.json');
+  }
+  return env;
+}
+
+// stderr can arrive behind the binary ready frame. Older segments emit
+// MEMORY without confirming their switches. Fail the experiment explicitly.
+export function expertConfirmation(env) {
+  if(!env.MNB_EXPERT_FILE&&!env.MOENET_EXPERT_OVERLAP) return;
+  const expected='MOENET_GPU_EXPERT_OPTIONS PROFILE '+Number(!!env.MNB_EXPERT_FILE)+
+    ' OVERLAP '+Number(env.MOENET_EXPERT_OVERLAP==='1');
+  const proof=Promise.withResolvers();
+  return {
+    observe(line) {
+      if(/^MOENET_GPU_(EXPERT_OPTIONS|MEMORY) /.test(line)) proof.resolve(line);
+    },
+    async check(limit) {
+      if(await limit(proof.promise,10000)!==expected)
+        throw Error('Rebuild the native segment and GPU library to use the requested expert options');
+    }
+  };
 }
 
 export function nativeEnvironment(strictDevice,source=process.env,platform=process.platform) {

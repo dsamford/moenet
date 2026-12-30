@@ -1,0 +1,121 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import {mkdirSync,mkdtempSync,readFileSync,readdirSync,rmSync,statSync,writeFileSync} from 'node:fs';
+import {join} from 'node:path';
+import {tmpdir} from 'node:os';
+import {spawnSync} from 'node:child_process';
+import {fileURLToPath} from 'node:url';
+
+test('private expert profile counts same-row pairs, occupancy, timing and split jobs without exposing traces',t=>{
+  const win=process.platform==='win32',compiler=process.env.CXX||(win?'cl.exe':'c++');
+  if(spawnSync(compiler,[win?'/?':'--version'],{windowsHide:true}).error?.code==='ENOENT')
+    return t.skip('Needs a C++17 compiler');
+  const root=fileURLToPath(new URL('../',import.meta.url)),include=join(root,'runtime/backend/host');
+  const dir=win?join(root,'.cache'):tmpdir();
+  if(win) mkdirSync(dir,{recursive:true});
+  const cwd=mkdtempSync(join(dir,'expert-stats-'));
+  t.after(()=>rmSync(cwd,{recursive:true,force:true}));
+  writeFileSync(join(cwd,'probe.cpp'),String.raw`
+#include "expert-stats.hpp"
+#include <cassert>
+#include <limits>
+using mnb::ExpertStats;
+template<class F> void fails(F f) {
+    try {f();assert(false);} catch(const std::runtime_error &) {}
+}
+int main() {
+    mnb::ExpertPhases phases(true,16384);
+    assert(std::string(phases.next(true,0,16))=="warmup");
+    assert(std::string(phases.next(false,16368,16))=="warmup");
+    assert(std::string(phases.next(false,16384,8))=="warmup");
+    assert(std::string(phases.next(false,16385,8))=="warmup");
+    assert(std::string(phases.next(false,0,16))=="prefill");
+    assert(std::string(phases.next(false,16380,8))=="inference");
+    assert(std::string(phases.next(false,16384,5))=="verify");
+    assert(std::string(phases.next(false,0,16))=="prefill");
+    mnb::ExpertPhases unknown(false,0);
+    assert(std::string(unknown.next(true,0,8))=="inference");
+    const int32_t rows[]={511,0,1,2,3,4,5,6,7,8, 9,10,11,12,13,14,15,16,17,18};
+    {
+        ExpertStats s("flash.json","flash","hip","gfx1201","matrix",0,true,3,320,1);
+        s.flush();
+        assert(!std::filesystem::exists("flash.json"));
+        fails([&]{s.record(3,2,10,nullptr,0.5,"prefill");});
+        fails([&]{s.record(3,2,10,rows,-1.0,"prefill");});
+        fails([&]{s.record(3,2,10,rows,0.5,"bad");});
+        const int32_t bad[]={0,512,2,2};
+        fails([&]{s.record(3,1,2,bad,0.5,"prefill");});
+        fails([&]{s.record(3,1,2,bad+2,0.5,"prefill");});
+        fails([&]{s.batch(2,std::numeric_limits<double>::quiet_NaN(),0,"verify");});
+        s.record(3,2,10,rows,0.5,"prefill");
+        fails([&]{s.batch(1,2.0,0,"prefill");});
+        fails([&]{s.record(3,2,10,rows,0.2,"prefill");});
+        s.record(4,2,10,rows,0.2,"prefill");
+        s.batch(2,2.0,0,"prefill");
+        s.flush();
+        assert(std::filesystem::exists("flash.json"));
+        for(int i=0;i<100;i++) {
+            s.record(3,1,10,rows,0.125,"verify");
+            s.batch(1,1.0,i%2,"verify");
+        }
+        s.record(3,2,10,rows,0.3,"verify");
+        s.batch(2,1.3,0,"verify");
+    } // flush on clean shutdown, including queued batches
+    fails([]{ExpertStats s("flash.json","nano","cuda","sm_120","matrix",0,false);});
+    {
+        ExpertStats s("nano.json","nano","cuda","sm_120","matrix",0,false);
+        s.record(2,2,10,rows,0.25,"inference");
+        s.batch(2,0.75,0,"inference");
+        // The resident case must publish without closing the worker.
+        for(int i=0;i<80 && !std::filesystem::exists("nano.json");i++)
+            std::this_thread::sleep_for(std::chrono::milliseconds(50));
+        assert(std::filesystem::exists("nano.json"));
+    }
+    fails([]{
+        ExpertStats s("no-directory/profile.json","nano","cuda","sm_120","matrix",0,false);
+        s.batch(1,0.125,0,"inference");
+        s.flush();
+    });
+}
+`);
+  const exe=join(cwd,win?'probe.exe':'probe');
+  const build=spawnSync(compiler,win?['/nologo','/std:c++17','/W4','/WX','/EHsc','/I'+include,'probe.cpp','/Fe:probe.exe']:
+    ['-std=c++17','-Wall','-Wextra','-Werror','-pthread','-I'+include,'probe.cpp','-o',exe],
+    {cwd,encoding:'utf8',windowsHide:true,timeout:90000});
+  assert.equal(build.status,0,build.stdout+build.stderr);
+  const result=spawnSync(exe,[],{cwd,encoding:'utf8',windowsHide:true,timeout:30000});
+  assert.equal(result.status,0,result.stdout+result.stderr);
+  const read=f=>JSON.parse(readFileSync(join(cwd,f+'.json'),'utf8'));
+  const flash=read('flash'),nano=read('nano');
+  assert.equal(flash.kind,'moenet-expert-stats-v1');
+  assert.deepEqual(flash.helper,{block:3,firstExpert:320,device:1});
+  assert.equal(flash.overlap,true);
+  assert.equal(nano.overlap,false);
+  assert.equal(nano.helper,undefined);
+  assert.equal(flash.blocks.length,4);
+  for(const stats of [flash,nano]){
+    for(const b of stats.blocks){
+      assert.equal(b.activationCounts.length,512);
+      assert.equal(b.activationCounts.reduce((a,v)=>a+v,0),b.selections);
+      assert.equal(b.selections,b.rows*b.count*10);
+      assert.equal(b.helperSelections,b.block===3?b.count:0);
+      assert.equal(b.helperBatches,b.helperSelections);
+      assert.equal(b.helperRows,b.helperSelections);
+      assert.equal(b.distinctExpertSum,b.selections);
+    }
+    for(const c of stats.coactivations){
+      assert.ok(c.top.length<=64);
+      assert.ok(c.top.every(([a,b])=>a<b&&(b<=8||b===511&&a<=8||a>=9&&b<=18)));
+    }
+    assert.ok(!/token|prompt|trace|hostname|user|timestamp|\.json/i.test(JSON.stringify(stats)));
+  }
+  const active=flash.batches.find(b=>b.phase==='verify'&&b.rows===1);
+  assert.deepEqual([active.rolledBackRows,active.count,active.decodeMs.p50,active.decodeMs.p95],[50,100,1,1]);
+  const verify=flash.coactivations.find(c=>c.phase==='verify');
+  assert.equal(verify.pairs,102*45);
+  assert.equal(verify.distinctPairs,90);
+  assert.deepEqual(verify.top[0],[0,1,101]);
+  assert.equal(verify.top.length,64);
+  assert.ok(!readdirSync(cwd).some(n=>n.endsWith('.tmp')));
+  if(!win)assert.equal(statSync(join(cwd,'nano.json')).mode&0o777,0o600);
+});
