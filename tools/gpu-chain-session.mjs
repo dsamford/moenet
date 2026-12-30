@@ -43,7 +43,7 @@ export async function runChain({members,first,settings,options,relayed,coordinat
     chain:{box:i+1,boxes,...(direct&&{hops}),...(way(i-1)&&{before:ids[i-1]}),...(way(i)&&{after:ids[i+1]}),...(relayed?.[i]&&{relayed:relayed[i]})}}));
 
   const plan=async()=>{
-    const [local,...devices]=await Promise.all([coordinator(),...members.map(({current})=>measure(current))]);
+    const [local,...devices]=await Promise.all([coordinator(rows),...members.map(({current})=>measure(current))]);
     return {...options,returnMode:settings.returnMode,coordinator:local,order:ids,
       machines:members.map(({id,current,format},i)=>machineOf(id,current,devices[i],format))};
   };

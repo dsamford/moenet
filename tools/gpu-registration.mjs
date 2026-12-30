@@ -370,8 +370,11 @@ export async function startServer(opts,{sendFiles=sendLayers,sendLayer=sendLayer
     return current.devices=devices;
   }
   const base=()=>config({linuxDevices:['Vulkan0'],linux:{advertise:bind}},true);
-  const coordinator=async()=>({id:'coordinator',held:await heldLayers(dir,profile),
-    cards:(await probe({...base(),...choice})).map((d,i)=>({...d,worker:workers[i]}))});
+  const coordinator=async rows=>{
+    const costs=layerCosts(opts['layer-ms'],cards,rows);
+    return {id:'coordinator',held:await heldLayers(dir,profile),
+      cards:(await probe({...base(),...choice})).map((d,i)=>({...d,layerMs:costs[d.id],worker:workers[i]}))};
+  };
   // The placement, then the files that this machine still needs for it.
   async function deliver(current,placed,parts) {
     const fetch=current.chain?parts.filter(p=>!current.held.includes(p)):[];
@@ -448,7 +451,7 @@ export async function startServer(opts,{sendFiles=sendLayers,sendLayer=sendLayer
       if(untimed.length&&new Set(machines.flatMap(m=>m.cards.map(c=>c.card))).size>1)
         notes.push('Planned with a general layer time for '+untimed.map(m=>m.id).join(', ')+'. --layer-ms on that worker makes the plan more exact');
       const options={tokens,profile,outputCap:outputTokens,rows:asked.rows,draftMode:asked.draftMode,policy:asked.policy,depth:asked.depth,returnMode};
-      const local=await coordinator();
+      const local=await coordinator(asked.rows);
       // Which of them can reach each other? The links open now, and only those of
       // the chosen chain stay.
       const peers=opts['peer-links']?await introduceMachines(machines.filter(m=>!exclude.includes(m.id)).map(({id})=>{
@@ -583,7 +586,7 @@ export async function startServer(opts,{sendFiles=sendLayers,sendLayer=sendLayer
       current.devices=devices;
       const machines=[...others,[current.id,current]].map(([id,c])=>machineOf(id,c,c.devices));
       try {
-        const plan=chooseChain({...assignmentRun,profile,coordinator:await coordinator(),machines,include:current.syncOnly?[current.id]:[],spare:true});
+        const plan=chooseChain({...assignmentRun,profile,coordinator:await coordinator(assignmentRun.rows),machines,include:current.syncOnly?[current.id]:[],spare:true});
         for(const line of describeChain(plan)) log(line);
         return chainParts(plan)[plan.ids.indexOf(current.id)]??[];
       } catch(e) {log('No layers for '+current.id+' yet. '+format(e));return [];}

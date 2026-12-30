@@ -294,6 +294,20 @@ test('unequal cards without layer times are named, and a machine that would refu
   await control(l.state,{command:'release',id:used});
 });
 
+test('the measured layer time of the coordinator counts for a chain too',async t=>{
+  const counts=[];
+  for(const ms of ['Vulkan0=1:0.5','Vulkan0=8:8']) {
+    const l=await lab(t,{server:{'layer-ms':ms}}),ids=[];
+    for(const name of ['a','b']) {ids.push(await l.enroll(name));await files(l.place(name),all);l.start(name);}
+    for(const id of ids) await l.until(id,'ready');
+    await l.run(1,{with:ids});
+    counts.push(l.server.status().chain.layerCounts[0]);
+    for(const id of ids) await l.until(id,'resident');
+    await control(l.state,{command:'release',id:ids[0]});
+  }
+  assert.ok(counts[0]>counts[1],counts.join(' '));
+});
+
 test('one card in two containers of a computer is refused',async t=>{
   const l=await lab(t,{fault:{marks:name=>[(name==='c'?'c':'a').repeat(32)].map(m=>name==='coordinator'?'f'.repeat(32):m)}});
   const a=await l.enroll('a'),b=await l.enroll('b'),c=await l.enroll('c');
