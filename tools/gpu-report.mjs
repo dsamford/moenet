@@ -296,13 +296,17 @@ function columns(rows) {
 }
 const siteName=p=>'site '+p.site+' ('+(p.role==='coordinator'?'coordinator, ':'')+(p.platform==='win32'?'Windows':p.platform==='linux'?'Linux':'other')+')';
 
+// The rollback window is what the session reserved. The policy may guess less.
+const guessLimit=o=>Number(/^fixed-(\d)$/.exec(o.policy??'')?.[1]??o.maxDraft)||null;
+const drafting=o=>(o.policy??o.draftMode??'-')+' (up to '+(guessLimit(o)??'-')+' guesses, rollback window '+(o.maxDraft??'-')+')';
+
 export function render(report) {
   const {summary:s,sites,links}=report,out=[],main=sites.find(p=>p.role==='coordinator');
   const o=(main??sites[0]).options??{},r=main?.result;
   out.push('Run '+(report.id??'without id')+', '+report.started+', '+report.status+(report.complete?'':'. INCOMPLETE'));
   for(const m of report.missing) out.push('  Missing: site '+m.site+' ('+m.reason+')');
   for(const p of sites) if(p.error) out.push('  Error on '+siteName(p)+' in phase '+p.error.phase+': '+[p.error.code,p.error.message].filter(Boolean).join(' '));
-  out.push('  '+[o.profile,o.rows+' rows','pipeline '+o.pipeline,'draft '+(o.policy??o.draftMode)+' (max '+o.maxDraft+')','return '+(o.returnMode??'full'),
+  out.push('  '+[o.profile,o.rows+' rows','pipeline '+o.pipeline,'draft '+drafting(o),'return '+(o.returnMode??'full'),
     'layers '+(o.layerCounts?.length?o.layerCounts:sites.flatMap(p=>p.gpus.map(g=>g.layers))).join('/'),'request '+(o.request??'-')].join(', '));
   if(r) out.push('Speed','  Prompt '+r.promptTokens+' tokens, '+f(s.speed.promptTokensPerSecond)+' tok/s (steady '+f(s.speed.promptSteadyTokensPerSecond)+')',
     '  Output '+r.outputTokens+' tokens, '+f(s.speed.outputTokensPerSecond)+' tok/s'+(r.stop?', stop '+r.stop:''),
@@ -364,8 +368,9 @@ export function compare(a,b) {
   // No percentage between two values that are printed as zero.
   const row=(name,x,y,digits=1)=>[name,f(x,digits),f(y,digits),Number(f(x,digits))||Number(f(y,digits))?change(x,y):''];
   const rows=[['','A','B','B against A']],facts=r=>{
-    const main=r.sites.find(p=>p.role==='coordinator')??r.sites[0],o=main.options??{};
-    return {status:r.status,complete:r.complete,...Object.fromEntries(Object.entries(o).filter(([k])=>k!=='request').map(([k,v])=>[k,Array.isArray(v)?v.join('/'):v])),
+    const main=r.sites.find(p=>p.role==='coordinator')??r.sites[0],{draftMode,policy,maxDraft,request,...o}=main.options??{};
+    return {status:r.status,complete:r.complete,'draft policy':policy??draftMode,'most guesses':guessLimit({policy,maxDraft}),'rollback window':maxDraft,
+      ...Object.fromEntries(Object.entries(o).map(([k,v])=>[k,Array.isArray(v)?v.join('/'):v])),
       ...Object.fromEntries(r.sites.flatMap(p=>[['site '+p.site+' version',p.software?.version],['site '+p.site+' decoder',p.software?.decoderSha256?.slice(0,12)],
         ...p.gpus.map(g=>['W'+g.index,[g.name??g.device,g.backend,g.path,g.experts,g.layers+' layers',g.librarySha256?.slice(0,8)].filter(Boolean).join(' ')])]))};
   };

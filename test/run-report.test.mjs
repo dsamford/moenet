@@ -26,7 +26,7 @@ const sha=x=>createHash('sha256').update(x).digest('hex'),host='127.0.0.1',token
 const secret=103487,text='ORCHID LANTERN';
 const drafts=[[7,7],[7,2],[3,3],[3,0],[7,7],[4,1]];
 
-async function lab(t,{server:serverOptions={},worker:workerOptions={},fault={},requests=1}={}) {
+async function lab(t,{server:serverOptions={},worker:workerOptions={},fault={},requests=1,drafting=Array(requests).fill({draftMode:'adaptive'})}={}) {
   t.mock.method(console,'error',()=>{});
   t.mock.method(console,'log',()=>{});
   const root=await mkdtemp(join(tmpdir(),'moenet-report-')),state=join(root,'server'),client=join(root,'worker'),dir=join(root,'model');
@@ -77,7 +77,7 @@ async function lab(t,{server:serverOptions={},worker:workerOptions={},fault={},r
     submit(0,16);await collect(16);submit(16,8);await collect(8);
     return {pid:process.pid,sha256:sha('decoder'),warmupMs:12,warmupBatches:hub.startupCalls,warmup:true,warmupPrefix:warmPrefix,pipeline:5,
       async close(){socket.end();},
-      async run(_name,cap) {
+      async run(_name,cap,k) {
         hub.begin(profiles.loopback);
         const start=performance.now(),hash=sha('logits');
         for(let i=0,sent=0;i<tokens/rows;i++) {
@@ -87,7 +87,7 @@ async function lab(t,{server:serverOptions={},worker:workerOptions={},fault={},r
         const firstTokenMs=performance.now()-start,steps=[];
         let pos=tokens,left=cap-1;
         for(let i=0;left;i++) {
-          const [d,a]=drafts[i%drafts.length],draft=Math.min(d,left-1),accepted=Math.min(a,draft);
+          const [d,a]=drafts[i%drafts.length],draft=Math.min(d,left-1,typeof k==='number'?k:7),accepted=Math.min(a,draft);
           const t=performance.now();
           if(fault.decoder&&pos>=tokens+8) throw Error('Decoder exited: failed to open /home/someone/spine.gguf');
           if(fault.stop&&pos>=tokens+8) {fault.stop();fault.stop=undefined;}
@@ -98,7 +98,7 @@ async function lab(t,{server:serverOptions={},worker:workerOptions={},fault={},r
           pos+=accepted+1;left-=accepted+1;
         }
         const generated=Array(cap).fill(secret),wallMs=firstTokenMs+steps.reduce((s,x)=>s+x.ms,0);
-        const row={promptTokens:tokens,tokens:generated,logitHashes:generated.map(()=>hash),stop:'cap',k:'wan',steps,firstTokenMs,wallMs,hashMs:20,hostMs:wallMs,
+        const row={promptTokens:tokens,tokens:generated,logitHashes:generated.map(()=>hash),stop:'cap',k,steps,firstTokenMs,wallMs,hashMs:20,hostMs:wallMs,
           generatedTokens:cap,drafted:0,accepted:0,trimmed:0,draftMs:1,syncMs:1,checkpointBytes:0,text,eog:[1],
           prefixes:Array.from({length:tokens/64},(_,i)=>[64*(i+1),secret,hash])};
         row.network=hub.end(row);
@@ -141,8 +141,7 @@ async function lab(t,{server:serverOptions={},worker:workerOptions={},fault={},r
   for(let i=0;i<requests;i++) {
     if(i) await until('resident');
     fault.stop&&=()=>void server.close();
-    // The simulated decoder changes width and emits k=wan on every request.
-    await control(state,{command:'run',id,tokens,draftMode:'adaptive',outputTokens:40,out:join(root,'out'+i+'.json')});
+    await control(state,{command:'run',id,tokens,...drafting[i],outputTokens:40,out:join(root,'out'+i+'.json')});
     await until(fault.expect??'resident');
   }
   if(!fault.expect) await control(state,{command:'release',id});
@@ -272,6 +271,21 @@ test('a lost connection leaves each site its own part, marked incomplete',async 
     assert.deepEqual([r.complete,r.status,r.missing[0].site,r.sites.length],[false,'failed',other,1]);
     assert.ok(r.sites[0].batches.columns.seq.length>tokens/rows,JSON.stringify(r.sites[0].error));
   }
+});
+
+test('a report names the drafting policy that ran, also when nobody asked for one',async t=>{
+  const x=await lab(t,{requests:3,drafting:[{},{draftMode:'adaptive'},{policy:'fixed-6'}]});
+  assert.deepEqual(x.failures,[]);
+  assert.deepEqual(x.worker,x.coordinator);
+  const [standard,adaptive,six]=x.coordinator.map(readReport),options=r=>r.sites[0].options;
+  assert.deepEqual([standard,adaptive,six].map(r=>[options(r).policy,options(r).maxDraft]),[['fixed-4',7],[null,7],['fixed-6',7]]);
+  assert.match(render(standard),/draft fixed-4 \(up to 4 guesses, rollback window 7\)/);
+  assert.match(render(adaptive),/draft adaptive \(up to 7 guesses, rollback window 7\)/);
+  assert.match(render(six),/draft fixed-6 \(up to 6 guesses, rollback window 7\)/);
+  const out=compare(standard,adaptive);
+  assert.match(out,/draft policy +fixed-4 +adaptive/);
+  assert.match(out,/most guesses +4 +7/);
+  assert.doesNotMatch(out,/rollback window|draftMode|maxDraft/);
 });
 
 const minimal=(extra={})=>({kind:partKind,site:1,role:'worker',status:'ok',gpus:[],links:[],...extra});
