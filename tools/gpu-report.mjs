@@ -511,6 +511,10 @@ export function render(report) {
   const allocated=cards.filter(({g})=>Number.isFinite(g.scratchBytes));
   if(allocated.length) out.push('Allocated by the native workers, GiB',...columns([['','weights','state','scratch','of'],
     ...allocated.map(({g})=>['W'+g.index,gib(g.weightBytes),gib(g.stateBytes),gib(g.scratchBytes),gib(g.totalBytes)])]));
+  const tested=links.filter(l=>l.startup);
+  if(tested.length) out.push('Flash startup probes before the first activation',...columns([
+    ['','probe bytes','up Mb/s','down Mb/s','round trip ms'],
+    ...tested.map(l=>[l.from+' to '+l.to,l.startup.batchBytes,f(l.startup.upMbps,1),f(l.startup.downMbps,1),pair(l.rttMs?.start)])]));
   if(links.length) out.push('Links',...columns([['','round trip start','end','up Mb/s','down Mb/s','TCP RTT ms','TCP min ms','retransmits','data segments','out of order'],
     ...links.map(l=>[l.from+' to '+l.to,pair(l.rttMs?.start),pair(l.rttMs?.end),f(l.upMbps,0),f(l.downMbps,0),
       f(l.tcp?.rttMs),f(l.tcp?.minRttMs),l.tcp?.retransmits??'-',l.tcp?.segments??'-',l.tcp?.outOfOrder??'-'])]));

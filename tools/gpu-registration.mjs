@@ -343,16 +343,19 @@ export async function joinFlash({state=defaultState,config,snapshot,options,keep
       ownMarks??=await marks({boundCards:site.cards},pin);
       closed++;
       const offer=peerConfig&&!forceRelay;
-      await put(socket,{id,site:config.site,fingerprint:session.fingerprint,version,marks:ownMarks,...(recorder&&{report:1}),...(offer&&{peerLinks:1,mesh:1})});
-      const {accepted,reason,version:agreed,peerLinks,report}=await get(read);
+      await put(socket,{id,site:config.site,fingerprint:session.fingerprint,version,marks:ownMarks,
+        ...(recorder&&{report:1,startupProbe:1}),...(offer&&{peerLinks:1,mesh:1})});
+      const {accepted,reason,version:agreed,peerLinks,report,startupProbe}=await get(read);
       closed=0;
       if(accepted!==true) throw Error('Refused by the coordinator. '+String(reason??'').slice(0,300));
       if(agreed!==version) throw Error('Incompatible Flash enrollment protocol');
       if(peerLinks!==undefined&&(!offer||peerLinks!==1)) throw Error('Unrequested Flash peer negotiation');
+      const shared=Boolean(recorder)&&report===1;
+      if(startupProbe!==undefined&&(!shared||startupProbe!==1)) throw Error('Unrequested Flash startup probe');
       const link=await classifyLink(socket,read,operator,[pin,pin.slice(0,16)],false);
       until?.throwIfAborted();
       log('Link to the coordinator: '+describeLink(link)+'.'+(idleFrom===undefined?' Loading the cards.':''));
-      path=enrolledLink({socket,read,link,beat,beating,shared:Boolean(recorder)&&report===1,ready:async()=>{
+      path=enrolledLink({socket,read,link,beat,beating,shared,startupProbe:startupProbe===1,ready:async()=>{
         await put(socket,{ready:true});
         idleFrom??=performance.now();
         path.waitMs=Math.max(1,idleFrom+waitMs-performance.now());
@@ -751,6 +754,7 @@ export async function startServer(opts,{modelRoot=join(home,'models','phase0'),s
   // so a loaded Nano session has to be released first, and Nano waits for Flash.
   const discovery=flashDiscovery({put,get,beat,beating,log,busy:id=>stopped||live.has(id)||flash.has(id)});
   const flash=flashDesk({put,get,beat,beating,log,offer:discovery.offer,introduce:opts['peer-links']?introduceFlash:undefined,
+    requireStartupProbe:process.env.MOENET_FLASH_REQUIRE_PROBES==='1',
     prime:opts['peer-links']?primeFlash:undefined,
     run:(config,snapshot,options,dependencies)=>runFlash(config,snapshot,options,{...dependencies,pool,owner:config.worker}),
     // Asked once without a peer, for whether this site makes reports at all.

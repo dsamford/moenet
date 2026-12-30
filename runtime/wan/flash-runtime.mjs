@@ -29,7 +29,7 @@ import {flashReservationKey} from './flash-resident.mjs';
 import {limit,send} from './peer.mjs';
 import {listenChain,dialChain} from './chain-tls.mjs';
 import {blame} from './run-report.mjs';
-import {answerFlash,beginReport,describeDecoder,describeFlash,failedAlone,reportFailure,shareFailure,shareReport} from './flash-report.mjs';
+import {answerFlash,beginReport,describeDecoder,describeFlash,failedAlone,probeFlashPaths,reportFailure,shareFailure,shareReport} from './flash-report.mjs';
 
 const deadline=600000;
 const hash=b=>createHash('sha256').update(b).digest('hex');
@@ -635,6 +635,7 @@ async function runSite(config,snapshot,options,{path,paths,preparePeers,qualific
           // switching any enrolled stream to the binary Flash handshake.
           peerHops=preparePeers?await preparePeers(session):session.sites.slice(2).map((s,i)=>({
             from:session.sites[i+1].id,to:s.id,mode:'relay',reason:'not-enabled'}));
+          await probeFlashPaths(paths,session,peerHops,p=>flashLinkSession(session,p.kind).format);
           const relays=await Promise.all(paths.map(async(p,i)=>{
             await flashHandshake(session,0,null,p.socket,deadline,()=>p.read,i+1);
             p.begun=true;
@@ -648,6 +649,7 @@ async function runSite(config,snapshot,options,{path,paths,preparePeers,qualific
           return {active,links};
         }
         path.used=true;
+        if(!index) await probeFlashPaths([path],session,[],p=>flashLinkSession(session,p.kind).format);
         if(index) up=path.socket;else down=path.socket;
       } else if(config.next) down=await dialChain(config.next);
       const links=await flashHandshake(session,index,up,down,...(path?[index?path.waitMs??flashWaitMs:undefined,()=>path.read,index]:[]));

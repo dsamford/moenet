@@ -5,6 +5,7 @@ import {createHash} from 'node:crypto';
 import {isIP} from 'node:net';
 import {PeerSite,introduceMachines} from './gpu-peer-links.mjs';
 import {flashLinkSession} from '../runtime/wan/flash-chain.mjs';
+import {measureFlashEdge} from '../runtime/wan/flash-edge-report.mjs';
 import {plainAddress} from '../runtime/wan/link-class.mjs';
 import {isBeat,spread} from '../runtime/wan/run-report.mjs';
 import {limit,send} from '../runtime/wan/peer.mjs';
@@ -33,9 +34,11 @@ async function readControl(path) {
 // Nano authenticated the session and both neighbouring enrollment IDs.
 // Confirm direction, approved model route and format on the new socket
 // before allowing either end to submit a single inference frame.
-async function confirm(link,session,index,other,format,measure) {
+async function confirm(link,session,index,other,format,measure,startup) {
+  // Bind the new phase to the direct confirmation too. A disagreement
+  // must fail here, while the coordinator can still select the relay.
   const mark=(from,to)=>createHash('sha256').update(JSON.stringify(
-    ['moenet-flash-peer/1',session.fingerprint,from,to,format])).digest();
+    [startup?'moenet-flash-peer/2':'moenet-flash-peer/1',session.fingerprint,from,to,format])).digest();
   // Piggyback the dialer's existing five RTT samples on the confirmation.
   // Old peers still see the original 32-byte confirmation.
   const samples=measure?Buffer.alloc(40):undefined;
@@ -59,18 +62,27 @@ async function confirm(link,session,index,other,format,measure) {
   return {socket:link.socket,read:link.read,format,rttMs:link.rttMs,start};
 }
 
-async function prepare(site,session,index,edges) {
-  const peers={};
-  if(!Array.isArray(edges)||!edges.length||edges.length>2) throw Error('Invalid Flash neighbours');
-  await Promise.all(edges.map(async({id,other,kind,format,measure,network})=>{
+async function prepare(site,session,index,edges,canProbe,peers={}) {
+  const used=new Set(Object.values(peers).map(p=>p.socket));
+  if(!Array.isArray(edges)||!edges.length||edges.length+used.size>2) throw Error('Invalid Flash neighbours');
+  let probe;
+  await Promise.all(edges.map(async({id,other,kind,format,measure,network,startup=false})=>{
     const direction=other<index?'before':'after';
     const link=site.links.get(id);
     if(!Number.isInteger(other)||other<1||other>=session.sites.length||Math.abs(index-other)!==1||
-       !link||link.lost||peers[direction]||!['local','internet'].includes(kind)||format!==formatOf(session,kind))
+       !link||link.lost||used.has(link.socket)||peers[direction]||!['local','internet'].includes(kind)||format!==formatOf(session,kind))
       throw Error('Invalid direct Flash edge');
+    if(typeof startup!=='boolean'||(startup&&(!canProbe||measure!==true||probe))) throw Error('Invalid Flash startup probe');
+    if(startup) probe=direction;
+    used.add(link.socket);
     peers[direction]=true;
-    peers[direction]={...await confirm(link,session,index,other,format,measure===true),measure:measure===true,network};
+    peers[direction]={...await confirm(link,session,index,other,format,measure===true,startup),measure:measure===true,network};
   }));
+  if(probe) {
+    const peer=peers[probe];
+    peer.startup=await measureFlashEdge(peer,{outgoing:probe==='after',rows:session.rows});
+    if(!(peer.startup.upMbps>0&&peer.startup.downMbps>0)) throw Error('Invalid Flash startup bandwidth');
+  }
   return peers;
 }
 
@@ -82,6 +94,7 @@ export async function waitFlashPeers(path,session,index,settings,log) {
   path.socket.once('close',close);
   path.closePeers=close;
   const until=performance.now()+path.waitMs;
+  const canProbe=site.mesh&&path.shared&&path.startupProbe===true;
   let candidate;
   try {
     for(let i=0;i<24;i++) {
@@ -111,7 +124,7 @@ export async function waitFlashPeers(path,session,index,settings,log) {
       let result;
       if(msg.edges!==undefined) {
         try {
-          candidate=await prepare(site,session,index,msg.edges);
+          candidate=await prepare(site,session,index,msg.edges,canProbe,candidate);
           result={ready:true};
         } catch {close();candidate=undefined;result={ready:false};}
       } else if(msg.peer) {
@@ -173,26 +186,33 @@ export async function introduceFlash(group,session,log) {
 }
 
 async function activateFlash({group,session,log,ids,broker,edges,hops,kept}) {
-  const neighbors=group.map(()=>[]);
+  // Disjoint pairs can probe together. Wait for both endpoints to finish
+  // before measuring either adjacent hop. Legacy peers get one exchange.
+  const rounds=[0,1].map(()=>group.map(()=>[]));
   let ok=kept;
   if(ok) {
     edges.forEach((edge,i)=>{
       if(!edge) return;
+      const measure=[group[i],group[i+1]].every(m=>m.mesh&&m.path.shared);
+      const startup=measure&&group[i].path.startupProbe===true&&group[i+1].path.startupProbe===true;
+      const neighbors=rounds[startup?i%2:0];
       for(const [a,b] of [[i,i+1],[i+1,i]])
         neighbors[a].push({id:ids[b],other:b+1,kind:edge.link,format:edge.format,
-          measure:!!(group[a].mesh&&group[b].mesh&&group[a].path.shared&&group[b].path.shared),
+          measure,...(startup&&{startup:true}),
           network:edge.network?.[ids[a]]});
     });
-    const checked=await Promise.all(group.map(async(m,i)=>!neighbors[i].length||
-      (await talk(m,session,{edges:neighbors[i]})).ready===true));
-    ok=checked.every(Boolean);
+    for(const neighbors of rounds) {
+      const checked=await Promise.all(group.map(async(m,i)=>!neighbors[i].length||
+        (await talk(m,session,{edges:neighbors[i]})).ready===true));
+      if(!checked.every(Boolean)) {ok=false;break;}
+    }
   }
   // A failed probe falls back before any FLH2 handshake. Tell both ends
   // to drop the candidate, including any healthy half of a failed pair.
   await Promise.all(group.map(async(m,i)=>{
     if(!m.peerLinks) return;
     const standby=ok&&m.mesh?broker.standby(ids[i]).map(id=>({id,other:ids.indexOf(id)+1})):[];
-    const ack=await talk(m,session,{start:ok&&neighbors[i].length>0,standby});
+    const ack=await talk(m,session,{start:ok&&rounds.some(neighbors=>neighbors[i].length>0),standby});
     if(ack?.ready!==true) throw Error('Missing Flash peer confirmation');
   }));
   const reasons=broker.relayed({ids,hops});
