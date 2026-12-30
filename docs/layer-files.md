@@ -79,8 +79,8 @@ One worker site can use AMD, NVIDIA and Intel cards together. Select native work
 ./moenet --worker --profile mxfp4 --backend native --cache-only --allow-inference --resident --tail
 ~~~
 
-* The cards are part of the signed registration. To switch between selections, register each one once with its own `--state` folder and start the one you need.
-* Cards of different speed need measured layer times. Each site measures models of unknown speed itself before the first session. `--server` accepts `--layer-ms` for the coordinator's own GPUs. For a known coordinator card without this option the planner assumes the median of the worker cards.
+* A fixed GPU list is part of the signed registration. Give each fixed selection its own `--state` folder. For changes between requests on one Linux host, see [automatic discovery](elastic-host.md).
+* Fully native sites measure layer times on both hosts. Use `--layer-ms` on the server or a fixed worker only to override its own measurements. For older peers without measurements, see the [first-prompt calibration procedure](elastic-host.md).
 * The planner evens out the time per stage, which suits long prompts. Every extra card also adds a fixed time per round to the output. Leave out slow cards when output speed matters more.
 * Different makes round differently in the last digits. Tokens can agree while the logit hashes differ.
 

@@ -3,15 +3,15 @@
 // Tensor bytes and metadata are copied unchanged. Every result must match the
 // hash pinned in the source, so all platforms produce the same files.
 import {createHash,randomBytes} from 'node:crypto';
-import {copyFile,link,lstat,mkdir,open,readFile,readdir,rename,statfs,unlink} from 'node:fs/promises';
-import {existsSync} from 'node:fs';
+import {copyFile,link,lstat,mkdir,open,readFile,readdir,statfs,unlink} from 'node:fs/promises';
+import {constants,existsSync} from 'node:fs';
 import {join,resolve} from 'node:path';
 import {parseArgs} from 'node:util';
 import {pathToFileURL} from 'node:url';
 import {gpuModel} from '../runtime/wan/gpu-model.mjs';
 import {routed} from '../runtime/wan/network.mjs';
 import {checkFile,outputHeader,parseHeader,writeAll} from '../runtime/wan/split.mjs';
-import {prepareGpuTail,publishSmall} from '../runtime/wan/gpu-transfer.mjs';
+import {prepareGpuTail,publishSmall,transferDirectory,transferFile} from '../runtime/wan/gpu-transfer.mjs';
 import {indexName,indexText,layerBlocks,layerFile,layerIndex,licenseName,parseLayers,segmentOf} from '../runtime/wan/layer-files.mjs';
 
 const chunkBytes=8*1024**2;
@@ -126,9 +126,10 @@ async function complete(profile,from,dir,log) {
     if(from===dir||existsSync(join(dir,name))||!existsSync(join(from,name))) return;
     try {await link(join(from,name),join(dir,name));}
     catch {
-      const temp=join(dir,name+'.copy');
-      await copyFile(join(from,name),temp);
-      await rename(temp,join(dir,name));
+      const temp=join(dir,name+'.'+randomBytes(8).toString('hex')+'.copy');
+      await copyFile(join(from,name),temp,constants.COPYFILE_EXCL);
+      try {await link(temp,join(dir,name));}
+      finally {await unlink(temp);}
     }
     log('Added '+name);
   };
@@ -159,7 +160,7 @@ export async function verifyLayers({profile,dir,parts=everyLayer,index=layerInde
 export async function fetchLayers({profile,dir,url,parts=everyLayer,index=layerIndex(profile),log=()=>{},request=fetch}) {
   const base=new URL(url.endsWith('/')?url:url+'/');
   if(base.protocol!=='https:'||base.username||base.password) throw Error('Expected an https address without credentials');
-  await mkdir(dir,{recursive:true});
+  dir=await transferDirectory(dir,true);
   const missing=[];
   for(const f of [...parts.map(p=>index.layers[p]),...(index.tail?[index.tail]:[])])
     if(!await present(join(dir,f.file),f.bytes,f.sha256)) missing.push(f);
@@ -168,9 +169,9 @@ export async function fetchLayers({profile,dir,url,parts=everyLayer,index=layerI
   for(const f of missing) needed+=f.bytes-Math.min(f.bytes,await partial(f));
   await room(dir,needed,log);
   for(const {file,bytes,sha256} of missing) {
-    const temp=join(dir,file+'.partial'),handle=await open(temp,'a+',0o600);
+    const temp=join(dir,file+'.partial'),{handle,size}=await transferFile(temp,true);
     try {
-      let at=(await handle.stat()).size;
+      let at=size;
       if(at>bytes) {await handle.truncate(0);at=0;}
       if(at<bytes) {
         const reply=await request(new URL(file,base),{headers:at?{range:'bytes='+at+'-'}:{}});
@@ -178,9 +179,9 @@ export async function fetchLayers({profile,dir,url,parts=everyLayer,index=layerI
         else if(reply.status!==(at?206:200)||(at&&!reply.headers.get('content-range')?.startsWith('bytes '+at+'-')))
           throw Error('Download of '+file+' failed with status '+reply.status);
         for await(const chunk of reply.body) {
+          if(at+chunk.length>bytes) throw Error('Too many bytes for '+file);
+          await writeAll(handle,chunk,at);
           at+=chunk.length;
-          if(at>bytes) throw Error('Too many bytes for '+file);
-          await writeAll(handle,chunk);
         }
       }
       if(at!==bytes) throw Error('Incomplete download of '+file+'. Run the command again to continue');
