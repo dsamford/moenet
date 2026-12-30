@@ -208,15 +208,17 @@ Both consoles print the class, the reason and which site decided. The run report
 
 Each peer option replaces its own list in the private `--state` directory, where it survives a restart. Use `--local-peer auto` or `--internet-peer auto` to empty one. An exact code comes before an address, an address before a subnet, and a small subnet before a larger one. If equally specific aliases match opposite lists, the internet setting wins. The bound addresses are not saved. A container sees its own addresses, so name those.
 
-**Formats.** `--wan-format` applies to internet links and `--lan-format` to local ones. Set defaults with `--server` or choose per request with `run`. A new format needs no reload.
+**Formats.** `--wan-format` applies to internet links and `--lan-format` to local ones. Set defaults with `--server` or choose per request with `run`. A new format needs no reload. `iq2` and older workers use `float32` unless you choose another format.
 
 | Format | Bytes per batch row, there / back with `--return head` | Values |
 |---|---:|---|
-| `float32` (default) | 36,864 / 12,288 | Exact |
+| `float32` (default on local links) | 36,864 / 12,288 | Exact |
 | `bf16` | 18,432 / 6,144 | Rounded to 16 bits |
-| `int8` | 10,368 / 3,456 | Rounded to 8 bits, with one float32 scale per 32 values |
+| `int8` (default on internet links) | 10,368 / 3,456 | Rounded to 8 bits, with one float32 scale per 32 values |
 
-Replies use the format of their request. The worker lists the formats it can read when it connects. An older worker always gets `float32`, and a request for another format is refused. **`bf16` and `int8` change the arithmetic.** Output hashes then differ from a `float32` run, and a later token can differ too. A `--reference` comparison checks tokens only and leaves `localParity` as `null`.
+Replies use the format of their request. The worker lists the formats it can read when it connects. An older worker always gets `float32`, and a request for another format is refused. **`bf16` and `int8` change the arithmetic.** Output hashes then differ from a `float32` run, and a later token can differ too. A `--reference` comparison checks tokens only and leaves `localParity` as `null`. Use `--wan-format float32` where hashes must match an exact run.
+
+We compared `int8` with `float32` on 840 public questions with four answers each. 90.74% of the answers were correct with `int8` and 90.57% with `float32`, a difference of +0.18 points (95% interval -0.48 to +0.83). The rounding was simulated in an unsplit model, with short questions of one turn. Long documents and several turns are not covered yet.
 
 ~~~powershell
 .\moenet.cmd run CODE --tokens 16384 --output-tokens 256 --wan-format int8 --lan-format float32 --out int8.json

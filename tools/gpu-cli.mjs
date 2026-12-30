@@ -51,7 +51,7 @@ const help=[
   '  --join and --worker accept them for their own side of the connection. Plain --bind decides automatically: private addresses at both ends and at most 5 ms.',
   '  --server, --join, --worker accept --local-peer and --internet-peer CODE|ADDRESS|SUBNET, repeatable and before every other rule. The coordinator\'s code is its pin.',
   '  Each saves its list in --state. Use auto to empty it. A peer option or bound address on one site beats the automatic result of the other. If two settings disagree, the link counts as internet. TLS and approval never change.',
-  '  --server and run accept --wan-format and --lan-format float32|bf16|int8 for the values sent over internet and local network links. bf16 and int8 round, float32 is the default.',
+  '  --server and run accept --wan-format and --lan-format float32|bf16|int8 for the values sent over internet and local network links. bf16 and int8 round. The default is int8 over the internet and float32 locally, for iq2 and for older workers.',
   '  Use PREFILL:DECODE to change at the first generated batch, e.g. --wan-format int8:bf16.',
   '  --server, --join, --worker accept --no-report. Then neither site sends timings.',
   '  Direct sites must agree on --rows and --draft. Use --rows 8 --draft fixed with an older direct worker.',

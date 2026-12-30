@@ -20,7 +20,7 @@ import {gpuPlan,siteConfig} from '../tools/gpu-plan.mjs';
 import {control,joinServer,startServer} from '../tools/gpu-registration.mjs';
 import {RunReporter,combineParts,compare,readReport,render,reportFiles,reportMain,summarize,timingLines} from '../tools/gpu-report.mjs';
 import {runSite} from '../tools/gpu-sites.mjs';
-import {phaseFormats,wireSize} from '../runtime/wan/link-format.mjs';
+import {phaseFormats,usualFormat,wireSize} from '../runtime/wan/link-format.mjs';
 import {gpuTelemetry} from '../tools/gpu-telemetry.mjs';
 import {aheadPattern} from '../runtime/wan/context.mjs';
 import {validate} from '../runtime/wan/decoder.mjs';
@@ -778,4 +778,21 @@ test('a resident session changes public quality cases without sharing answers or
     assert.equal(r.residency.reused,i===1);
     assert.ok(!x.worker[i].includes('qualityCase')&&!x.worker[i].includes(text));
   }
+});
+
+test('without a choice, internet links use int8 and everything else stays exact',async t=>{
+  const all=['float32','bf16','int8'];
+  assert.equal(usualFormat('wan','mxfp4',all),'int8');
+  assert.equal(usualFormat('wan','mxfp4-q8',all),'int8');
+  assert.equal(usualFormat('lan','mxfp4',all),'float32');
+  assert.equal(usualFormat('wan','iq2',all),'float32');
+  for(const older of [['float32'],['float32','bf16']]) assert.equal(usualFormat('wan','mxfp4',older),'float32');
+  // A setting of the server or the request always wins.
+  const x=await lab(t,{server:{'wan-format':'float32','lan-format':'float32'},requests:2,drafting:[{},{wanFormat:'bf16',lanFormat:'bf16'}]});
+  assert.deepEqual(x.failures,[]);
+  assert.deepEqual(x.coordinator.map(f=>readReport(f).links[0].format),['float32','bf16']);
+  // The class that loopback gets decides, and the report shows both.
+  const y=await lab(t,{});
+  const [link]=readReport(y.coordinator[0]).links;
+  assert.equal(link.format??'float32',usualFormat(link.network.class==='local'?'lan':'wan',readReport(y.coordinator[0]).sites[0].options.profile,all));
 });
