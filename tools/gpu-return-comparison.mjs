@@ -4,8 +4,8 @@ import {readFile} from 'node:fs/promises';
 import {join} from 'node:path';
 import {pathToFileURL} from 'node:url';
 import {isDeepStrictEqual as same} from 'node:util';
-import {mtp} from '../runtime/wan/decoder.mjs';
-import {gpuModel} from '../runtime/wan/gpu-model.mjs';
+import {gpuProfiles,gpuModel,nativeExperts} from '../runtime/wan/gpu-model.mjs';
+import {peerWorkers} from '../runtime/wan/gpu-native.mjs';
 import {routed,replySize,segmentRowBytes} from '../runtime/wan/network.mjs';
 import {lookupProposal} from '../runtime/wan/wan-history.mjs';
 import {validatePrefixes} from './native-long.mjs';
@@ -28,12 +28,30 @@ const stats=values=>{
   return {mean:round(sum(a,x=>x)/n),median:round((a[(n-1)>>1]+a[n>>1])/2),p95:round(a[Math.ceil(.95*n)-1])};
 };
 
+// An alpha.11 coordinator omitted workers entirely. A newer coordinator
+// talking to an older Linux site marks both remote workers as unreported.
+function validateWorkers({workers,coverage},profile) {
+  if(workers===undefined) return;
+  check(Array.isArray(workers)&&workers.length===coverage.length,'Invalid GPU worker list');
+  const legacy=workers.slice(1).every(w=>w?.backend==='unreported');
+  for(const {index,site,device} of coverage) {
+    const w=workers[index];
+    const announced=site==='linux'&&legacy?undefined:[{...w,id:device}];
+    const [{id,...identity}]=peerWorkers(announced,[device],profile);
+    check(same(w,{index,site,device:id,...identity}),'GPU worker does not match route or schema');
+    if(w.experts) check(w.experts==='nvfp4'?w.backend==='cuda'&&w.path==='fp4':
+      ['matrix','dot','baseline'].includes(w.path),'Inconsistent GPU worker path and expert format');
+  }
+}
+
 function route(report,label) {
   const r=report;
   check(Object.hasOwn(modes,label)&&same(modes[label],[r.draftPolicy,r.returnMode??'full']),
     'Trial label disagrees with recorded drafting or return mode');
-  check(r.kind==='moenet-strict-gpu-v2'&&r.strictGpu===true&&r.modelSha256===gpuModel('mxfp4').sha256&&
-    r.headSha256===mtp.sha256&&r.context===32768&&r.promptTokens===16384&&r.outputTokens===4096&&
+  const profile=gpuProfiles.find(id=>nativeExperts(id)&&gpuModel(id).sha256===r.modelSha256);
+  check(profile&&gpuModel(profile).head.sha256===r.headSha256&&(r.profile===undefined||r.profile===profile),
+    'Expected matching MXFP4 profile, model and head');
+  check(r.kind==='moenet-strict-gpu-v2'&&r.strictGpu===true&&r.context===32768&&r.promptTokens===16384&&r.outputTokens===4096&&
     r.generatedTokens===4096&&r.stop==='cap'&&r.pipeline===12&&r.prefillRows===16&&
     r.maxDraft===7&&r.rollbackWindow===7,'Expected a complete 16384+4096 MXFP4 pipeline-12 trial');
   check(r.residency?.reused===true&&r.warmup===true&&r.warmupPrefix===r.promptTokens&&
@@ -41,10 +59,12 @@ function route(report,label) {
     'Expected a warm resident trial without startup or transfer');
   validatePrefixes(r,r.promptTokens);
   const prefill=r.promptTokens/r.prefillRows;
-  check(r.coverage?.length===3&&same(r.coverage.flatMap(c=>c.blocks),routed)&&
-    r.coverage.every((c,i)=>c.index===i&&c.site===(i?'linux':'windows')&&c.blocks.length>0&&
-      c.blocks.length===r.placement.layerCounts[i]&&c.calls===prefill+r.steps.length),
+  check(Array.isArray(r.coverage)&&r.coverage.length===3&&same(r.coverage.flatMap(c=>c?.blocks),routed)&&
+    r.coverage.every((c,i)=>c.index===i&&c.site===(i?'linux':'windows')&&/^Vulkan(0|[1-9]\d*)$/.test(c.device)&&
+      Array.isArray(c.blocks)&&c.blocks.length>0&&c.blocks.length===r.placement?.layerCounts?.[i]&&c.calls===prefill+r.steps.length)&&
+    r.coverage[1].device!==r.coverage[2].device,
     'Expected all routed layers on three GPUs for every exchange');
+  validateWorkers(r,profile);
   return r.coverage.map(({site,device,blocks})=>({site,device,blocks}));
 }
 
@@ -158,8 +178,12 @@ function comparison(run,control,entries) {
 
 export async function compareGpuReturns(entries) {
   check(entries.some(e=>e.label==='marginal'),'Supply a marginal control');
+  const {modelSha256,headSha256,workers}=entries[0].report;
   const runs=[],lastBySession=new Map();
   for(const [i,entry] of entries.entries()) {
+    check(entry.report.modelSha256===modelSha256&&entry.report.headSha256===headSha256,
+      'Model or head changed between trials');
+    check(same(entry.report.workers,workers),'GPU worker configuration changed between trials');
     const run=await measurement(entry,i);
     check(!i||same(run.placement,runs[0].placement),'GPU placement changed between trials');
     check((lastBySession.get(run.session)??0)<run.sequence[0],'Duplicate or out-of-order trial');
@@ -172,7 +196,7 @@ export async function compareGpuReturns(entries) {
     run.bracketed=Boolean(before&&after);
     run.versusMarginal=[before,after].filter(Boolean).map(c=>comparison(run,c,entries));
   }
-  return {kind:'moenet-gpu-return-comparison-v1',
+  return {kind:'moenet-gpu-return-comparison-v1',modelSha256,headSha256,workers,
     method:'Sequential warm trials in acquisition order. Each contrast uses the nearest marginal control on either side. Positive savings favor the candidate. Generation excludes the first token.',
     caveat:'Frame bytes include headers and exclude TCP/TLS. Before-reply includes outbound transfer, Linux processing and the first reply chunk. Return tail is first chunk to completion. Neither measures pure link latency. Check row and quarter distributions for drift. Matching configuration alone cannot guarantee equal WAN conditions.',
     controlSpeed:stats(controls.map(c=>c.decodeTokensPerSecond)),runs};

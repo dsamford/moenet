@@ -1,9 +1,12 @@
 import {routed} from './network.mjs';
 
-// The two pinned target GGUFs share a tokenizer and a separate MXFP4 MTP head.
-// Each split is [spine, segment 0, segment 1, segment 2, segment 3].
+// All pinned target GGUFs share a tokenizer. Each split is
+// [spine, segment 0, segment 1, segment 2, segment 3]. The head is the separate
+// MTP GGUF. A tail is the output stage that the last GPU can run.
+const publicHead={file:'mtp-NemoChonk-Nano-95B-A7B-Preview-MXFP4.gguf',bytes:3530462432,
+  sha256:'36ce093d088dd22895b633231b15a126de621ebe18b4b9d68d5d222734b51b19'};
 const iq2={
-  id:'iq2',bytes:26760020512,
+  id:'iq2',head:publicHead,bytes:26760020512,
   sha256:'72a642e0b534291b6af359d08813d31d674d33cd0c5312ee035c0dc081b55839',
   files:[
     [1395221152,'e0526bc760f9beb426a9e9c088b4553ed5cc7bc0a770269b9d54031078115493'],
@@ -14,7 +17,7 @@ const iq2={
   ]
 };
 const mxfp4={
-  id:'mxfp4',bytes:53382640032,
+  id:'mxfp4',head:publicHead,bytes:53382640032,
   sha256:'ddd9c24d20d8d7b0d7c0a0f20a57f547eb09296ad45817645e0c3a2baa1d6347',
   files:[
     [2380282368,'93a5c54f4546a8dd092882c05869154ff1e02d10a07733ca4f21ffbdb36c29d7'],
@@ -22,16 +25,34 @@ const mxfp4={
     [12720437568,'df2ac36d0f3490da55060b4eec66fba41c4b9eeb1c987ae6741f18c633b9d85b'],
     [12786216704,'698a3c4ce6cfc359217ffc240c5dd14f84e473e6ef2c488d34476d085fd93297'],
     [12786216704,'0e9ed7aab5f27b9abf946eb3f45c0a5e6926cc411fc80bc1b6c79e33d433c6b1']
-  ]
+  ],
+  // Deterministic subset of the pinned spine, described in split.mjs.
+  tail:{file:'nano-tail-mxfp4.gguf',bytes:311211040,
+    sha256:'21b9701a6f192adab905e1afa35bfaee3425bd27e379cb85737dcd9b5519a914'}
+};
+// The same MXFP4 experts. The Q8_0 tensors outside them were solved against
+// calibration text instead of rounded, and token_embd stays BF16.
+const mxfp4Q8={
+  id:'mxfp4-q8',bytes:54137614752,
+  sha256:'6abdca52ee5db052907890cdff35285d7d67b234e27f82c216920b3c2710403b',
+  files:[
+    [3135257088,'1f5b1087a38a7139bd85948dc1ac61262482dc343913855effdb3635eb94f7bc'],
+    [12786216512,'485210d53cf21062fd256421896885d0f191f7172bea26a400b37b3336dac5fe'],
+    [12720437568,'ddb1db59ee93024c1ce9d3a0503266edccbf4829c52b518abdbda61ab1bcba95'],
+    [12786216704,'c6a8c7cfc25bb8609b9bb3b08ac3accfbf5a4c7c52873d85dce31ef932d1732b'],
+    [12786216704,'e2d96c124a79c49ecfdf0b9264854d72667b9bfcb39ac0ded345d28ca7a47e05']
+  ],
+  head:{file:'mtp.gguf',bytes:4285437152,
+    sha256:'839d3fdb0ddebfb1094908ea9d03aaaddeb1e7343b9027da227b0b0b423211e2'},
+  tail:{file:'nano-tail-mxfp4-q8.gguf',bytes:311211040,
+    sha256:'00fe06c58eaaeca3e920ec14a8cf3eece4e0441a975e1a66e8b7b196e186bafb'}
 };
 
-// Deterministic subset of the pinned MXFP4 spine, described in split.mjs.
-export const gpuTail=Object.freeze({file:'nano-tail-mxfp4.gguf',bytes:311211040,
-  sha256:'21b9701a6f192adab905e1afa35bfaee3425bd27e379cb85737dcd9b5519a914'});
-
-const targets=[iq2,mxfp4];
+const targets=[iq2,mxfp4,mxfp4Q8];
 for(const model of targets) {
   model.files.forEach(Object.freeze);
+  Object.freeze(model.head);
+  if(model.tail) Object.freeze(model.tail);
   Object.freeze(model.files);
   Object.freeze(model);
 }
@@ -43,17 +64,25 @@ export function targetByHash(hash) {
 }
 
 export function gpuModel(profile='iq2') {
-  if(profile==='iq2') return iq2;
-  if(profile==='mxfp4') return mxfp4;
-  throw Error('Expected model profile iq2 or mxfp4');
+  const model=targets.find(m=>m.id===profile);
+  if(!model) throw Error('Expected model profile '+targets.map(m=>m.id).join(', '));
+  return model;
 }
+
+// Reports and references name the head that belongs to their target.
+export const headByModel=hash=>(targets.find(m=>m.sha256===hash)??iq2).head;
+
+export const gpuProfiles=Object.freeze(targets.map(m=>m.id));
+// Both MXFP4 files have the same layers and sizes, so they share the placement
+// rules, the full cache and head returns.
+export const nativeExperts=profile=>gpuModel(profile).tail!==undefined;
 
 export function gpuGroups(linuxCount,profile) {
   const model=gpuModel(profile);
   if(linuxCount===1) return [[0,1],[2,3]];
   if(linuxCount!==2) throw Error('Expected one or two Linux GPUs');
   // Leave room on the Windows card for the decoder, MTP head and desktop.
-  return model===mxfp4?[[0],[1],[2,3]]:[[0,1],[2],[3]];
+  return nativeExperts(model.id)?[[0],[1],[2,3]]:[[0,1],[2],[3]];
 }
 
 // The regular dual MXFP4 cache on Linux starts at shard 1. When shard 0 is

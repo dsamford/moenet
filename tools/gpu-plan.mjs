@@ -2,11 +2,12 @@
 import {isIP} from 'node:net';
 import {join} from 'node:path';
 import {pathToFileURL} from 'node:url';
-import {fitsGpuFileLimit,gpuLayout,gpuModel,gpuTail,windowsRange} from '../runtime/wan/gpu-model.mjs';
+import {fitsGpuFileLimit,gpuLayout,gpuModel,gpuProfiles,nativeExperts,windowsRange} from '../runtime/wan/gpu-model.mjs';
 import {batchRows,defaultRows,largestRows,maxRows,maxGpuDraft} from '../runtime/wan/context.mjs';
 import {legacyPipeline,pipelineDepth} from '../runtime/wan/lanes.mjs';
 import {helloBytes} from '../runtime/wan/chain-protocol.mjs';
 import {mtp} from '../runtime/wan/decoder.mjs';
+import {isNative,siteChoice} from '../runtime/wan/gpu-native.mjs';
 import {maxContext,routed,segmentRowBytes,headRowBytes} from '../runtime/wan/network.mjs';
 import {stageCap,stageContext} from './native-long.mjs';
 
@@ -37,37 +38,47 @@ function layerWeights(model) {
   return sizes;
 }
 
-function gpuBudget(index,{segments,blocks},context,model,weights,prefillRows,maxDraft,returnHead) {
+// Memory of the GPU runtime around a native worker's own buffers. Measured with
+// HIP on an R9700: up to 656 MiB above the rest of this estimate. With CUDA on an
+// RTX 4090 under Linux up to 516 MiB above its own buffers. Unmeasured on Windows.
+const nativeRuntimeBytes=768*2**20;
+
+function gpuBudget(index,{segments,blocks},context,model,weights,prefillRows,maxDraft,returnHead,native) {
   const windows=index===0;
   const first=routed.indexOf(blocks[0]),end=first+blocks.length;
   // Reserve the extra file, recurrent states and context scratch on the
   // final worker. Keep the Windows estimate conservative (full spine).
   const tail=returnHead&&end===routed.length;
-  const weightFileBytes=(tail?gpuTail.bytes:0)+weights.slice(first,end).reduce((a,b)=>a+b,0)+(windows?model.files[0][0]+mtp.bytes:0);
+  const weightFileBytes=(tail?model.tail.bytes:0)+weights.slice(first,end).reduce((a,b)=>a+b,0)+(windows?model.files[0][0]+model.head.bytes:0);
   // Count the selected physical layers, including dense recurrent blocks.
   // Five more recurrent blocks live on the spine and the head has its own KV.
   const kv=1280*context;
   const attn=blocks.filter(b=>attention.has(b)).length;
-  const recurrence=(routed[end]??38)-blocks[0]-attn+(windows?(returnHead?3:5):tail?2:0);
+  const spine=windows?(returnHead?3:5):0;
+  const recurrence=(routed[end]??38)-blocks[0]-attn+(tail?2:0);
   // Nano rs_replay retains one recurrent state plus pending conv/GDN rows.
   // Each additional rollback position costs 141,888 bytes per recurrent layer.
   const recurrentBytes=2343168+(maxDraft-3)*141888;
-  const targetStateBytes=attn*kv+recurrence*recurrentBytes;
+  // A native worker keeps a snapshot of the update state after each row that
+  // can be rolled back, and the convolution inputs of a batch.
+  const segmentRecurrentBytes=native?786432*(maxDraft+2)+67584*(maxDraft+prefillRows+4):recurrentBytes;
+  const targetStateBytes=attn*kv+recurrence*segmentRecurrentBytes+spine*recurrentBytes;
   const headStateBytes=windows?kv:0;
   const estimatedWeightAndStateBytes=weightFileBytes+targetStateBytes+headStateBytes;
   // Each attention graph can reserve score scratch even when its worker
   // executes multiple contexts sequentially on a shared device.
   const oneScoreMatrixPerGraphBytes=(segments.length+Number(windows)+Number(tail))*context*prefillRows*16*4;
+  const runtimeBytes=native?nativeRuntimeBytes:0;
   const nominalVramBytes=32*2**30;
   return {
     index,segments,routedBlocks:blocks,
     nominalVramBytes,weightFileBytes,targetStateBytes,headStateBytes,estimatedWeightAndStateBytes,
     remainingBeforeScratchBytes:nominalVramBytes-estimatedWeightAndStateBytes,
-    oneScoreMatrixPerGraphBytes,estimatedVramBytes:estimatedWeightAndStateBytes+oneScoreMatrixPerGraphBytes
+    oneScoreMatrixPerGraphBytes,...(native&&{runtimeBytes}),estimatedVramBytes:estimatedWeightAndStateBytes+oneScoreMatrixPerGraphBytes+runtimeBytes
   };
 }
 
-function siteBudget(windows,gpus) {
+function siteBudget(windows,gpus,head) {
   const segments=[...new Set(gpus.flatMap(g=>g.segments))];
   const sum=key=>gpus.reduce((n,g)=>n+g[key],0);
   return {
@@ -75,7 +86,7 @@ function siteBudget(windows,gpus) {
     coordinator:windows,mtp:windows,workers:gpus.map(g=>g.index),gpus,
     routedBlocks:gpus.flatMap(g=>g.routedBlocks),
     files:['manifest.json',...segments.map(i=>'segment-'+i+'.gguf'),
-      ...(windows?['spine.gguf','mtp-NemoChonk-Nano-95B-A7B-Preview-MXFP4.gguf']:[])],
+      ...(windows?['spine.gguf',head.file]:[])],
     nominalVramBytes:sum('nominalVramBytes'),weightFileBytes:sum('weightFileBytes'),
     targetStateBytes:sum('targetStateBytes'),headStateBytes:sum('headStateBytes'),
     estimatedWeightAndStateBytes:sum('estimatedWeightAndStateBytes'),
@@ -106,13 +117,13 @@ export function gpuDraftMode(value,supported=true) {
   return value;
 }
 
-export function gpuPlan(tokens=full,linuxCount=1,profile='iq2',counts,outputCap=stageCap,rows,draftMode='adaptive',returnHead=false) {
-  if(typeof returnHead!=='boolean'||(returnHead&&profile!=='mxfp4')) throw Error('Head return requires MXFP4');
+export function gpuPlan(tokens=full,linuxCount=1,profile='iq2',counts,outputCap=stageCap,rows,draftMode='adaptive',returnHead=false,native=[]) {
+  if(typeof returnHead!=='boolean'||(returnHead&&!nativeExperts(profile))) throw Error('Head return requires MXFP4');
   const model=gpuModel(profile);
   const context=stageContext(tokens,outputCap),prefillRows=plannedRows(rows,context);
   const maxDraft=gpuDraftMode(draftMode)==='adaptive'?maxGpuDraft:mtp.width;
   const weights=layerWeights(model);
-  const gpus=gpuLayout(linuxCount,profile,counts).map((part,i)=>gpuBudget(i,part,context,model,weights,prefillRows,maxDraft,returnHead));
+  const gpus=gpuLayout(linuxCount,profile,counts).map((part,i)=>gpuBudget(i,part,context,model,weights,prefillRows,maxDraft,returnHead,native[i]===true));
   const prefillBatches=Math.ceil(tokens/prefillRows);
   // Optimistic and pessimistic bounds at the maximum verification width.
   // Adaptive runs can shorten drafts and request fewer rows.
@@ -124,7 +135,7 @@ export function gpuPlan(tokens=full,linuxCount=1,profile='iq2',counts,outputCap=
     promptTokens:tokens,outputCap,context,reservedPositions:tokens+outputCap,
     prefillRows,prefillBatches,draftMode,maxDraft,checkpointRows,checkpoints:Math.ceil(tokens/checkpointRows),
     routedLayers:routed.length,layerCounts:gpus.map(g=>g.routedBlocks.length),
-    sites:{windows:siteBudget(true,gpus.slice(0,1)),linux:siteBudget(false,gpus.slice(1))},
+    sites:{windows:siteBudget(true,gpus.slice(0,1),model.head),linux:siteBudget(false,gpus.slice(1))},
     wan:{
       crossingsPerSweep:2,links:['Windows -> Linux','Linux -> Windows'],
       helloBytes:2*helloBytes,
@@ -192,20 +203,20 @@ export function chooseGpuLayout({tokens=full,profile='iq2',devices,outputCap=sta
   const shared=first!==last;
   const cards=Array.from(devices,(d,i)=>{
     if(typeof d?.id!=='string'||!d.id.trim()) throw Error('Missing GPU id at '+i);
-    const {id,freeBytes,vramLimitBytes,layerMs}=d;
+    const {id,freeBytes,vramLimitBytes,layerMs,worker}=d;
     if(!Number.isSafeInteger(freeBytes)||freeBytes<0) throw Error('Invalid freeBytes on '+id);
     if(vramLimitBytes!==undefined&&(!Number.isSafeInteger(vramLimitBytes)||vramLimitBytes<=0))
       throw Error('Invalid vramLimitBytes on '+id);
     if(layerMs!==undefined&&(!Number.isFinite(layerMs)||layerMs<=0||!Number.isFinite(layerMs*routed.length)))
       throw Error('Invalid layerMs on '+id);
-    return {id,freeBytes,vramLimitBytes,layerMs,budgetBytes:Math.min(freeBytes,vramLimitBytes??freeBytes)};
+    return {id,...(worker&&{worker}),freeBytes,vramLimitBytes,layerMs,budgetBytes:Math.min(freeBytes,vramLimitBytes??freeBytes)};
   });
   if(linuxCount===2&&cards[1].id===cards[2].id) throw Error('Linux workers require distinct GPUs');
   const timed=cards.slice(1).every(c=>c.layerMs!==undefined);
   const allTimed=timed&&cards[0].layerMs!==undefined;
   let best,shortfall=Infinity,shortage;
   for(const layerCounts of candidateSplits(linuxCount,first,last)) {
-    const {sites}=gpuPlan(tokens,linuxCount,profile,layerCounts,outputCap,rows,draftMode,returnHead);
+    const {sites}=gpuPlan(tokens,linuxCount,profile,layerCounts,outputCap,rows,draftMode,returnHead,cards.map(c=>isNative(c.worker)));
     const budgets=[...sites.windows.gpus,...sites.linux.gpus];
     const placement=cards.map((card,i)=>{
       const {estimatedVramBytes}=budgets[i];
@@ -237,6 +248,12 @@ export function chooseGpuLayout({tokens=full,profile='iq2',devices,outputCap=sta
     policy:shared?(allTimed?'all-layer-ms':timed?'linux-layer-ms-windows-midpoint':'equal-stage-speed'):
       (timed?'linux-layer-ms':'equal-linux-speed'),
     ...(shared&&{windowsRange:[first,last],bottleneckMs:allTimed?best.score[0]:null})};
+}
+
+// Only the local site's choice of worker is known before a session.
+export function localNatives(config) {
+  const chosen=siteChoice(config).map(isNative);
+  return config.site==='windows'?chosen:[false,...chosen];
 }
 
 // Vulkan ordinals are host-local. Never attach a local limit to the shared
@@ -304,7 +321,7 @@ export function siteConfig(config,tokens=full,outputCap=stageCap,{rows,depth=leg
   const windows=site==='windows';
   const paths=windows?['dir','tls','head']:['dir','tls'];
   if('linuxHost' in config||'linuxDevice' in config) throw Error('Replace linuxHost and linuxDevice with network and linuxDevices');
-  checkKeys(config,['site','profile','network','windowsDevice','linuxDevices','vramLimitBytes','layerCounts',...paths],'GPU site');
+  checkKeys(config,['site','profile','network','windowsDevice','linuxDevices','vramLimitBytes','layerCounts','backend','experts',...paths],'GPU site');
   for(const name of paths) {
     const value=config[name];
     if(typeof value!=='string'||!value.trim()||/[\x00-\x1f]/.test(value)) throw Error('Missing or invalid '+name+' path');
@@ -318,6 +335,7 @@ export function siteConfig(config,tokens=full,outputCap=stageCap,{rows,depth=leg
   }
   if(new Set(linuxDevices).size!==linuxDevices.length) throw Error('Linux workers require distinct GPUs');
   localVramLimits(config);
+  siteChoice(config);
   checkNetwork(network);
   const owners=layout.map(({segments,blocks},index)=>({
     index,segments,blocks,device:devices[index],...(returnHead&&{returnHead:true}),
@@ -344,7 +362,7 @@ export function siteConfig(config,tokens=full,outputCap=stageCap,{rows,depth=leg
 }
 
 if(process.argv[1]&&pathToFileURL(process.argv[1]).href===import.meta.url) {
-  if(process.argv.length>6) throw Error('Usage: node tools/gpu-plan.mjs [prompt-tokens] [linux-gpu-count] [iq2|mxfp4] [output-tokens]');
+  if(process.argv.length>6) throw Error('Usage: node tools/gpu-plan.mjs [prompt-tokens] [linux-gpu-count] ['+gpuProfiles.join('|')+'] [output-tokens]');
   const tokens=process.argv[2]===undefined?full:Number(process.argv[2]);
   const count=process.argv[3]===undefined?1:Number(process.argv[3]);
   const outputCap=process.argv[5]===undefined?stageCap:Number(process.argv[5]);

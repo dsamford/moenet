@@ -13,7 +13,7 @@ import {header,finishLedger,replySize,segmentRowBytes} from './network.mjs';
 import {lanes,legacyPipeline,pipelineDepth} from './lanes.mjs';
 import {defaultRows,gpuDraftWindow} from './context.mjs';
 import {limit,send} from './peer.mjs';
-import {gpuModel,gpuTail} from './gpu-model.mjs';
+import {gpuModel} from './gpu-model.mjs';
 import {launch,reader,validateReply} from './transport.mjs';
 import {gpuTimingEnabled} from './gpu-env.mjs';
 
@@ -52,9 +52,10 @@ async function localWorkers(manifest,site,dir,windows,open) {
 
   let tailPath;
   if(!windows&&local.at(-1).returnHead) {
-    tailPath=join(dir,gpuTail.file);
-    if((await stat(tailPath)).size!==gpuTail.bytes||
-      (site.verifyShard?await site.verifyShard('tail',tailPath,gpuTail):await digest(tailPath)===gpuTail.sha256)!==true)
+    const {tail}=gpuModel(site.profile);
+    tailPath=join(dir,tail.file);
+    if((await stat(tailPath)).size!==tail.bytes||
+      (site.verifyShard?await site.verifyShard('tail',tailPath,tail):await digest(tailPath)===tail.sha256)!==true)
       throw Error('Wrong MXFP4 output stage');
   }
   const workers=[];
@@ -71,7 +72,7 @@ async function localWorkers(manifest,site,dir,windows,open) {
       for(const [i,owner] of local.entries()) {
         const [model,secondModel,thirdModel]=paths[i];
         if(timing) started.push({ms:performance.now(),freeBytes:freemem()});
-        workers.push(open(owner,model,2,{secondModel,thirdModel,demand:local.length>1,...(tailPath&&owner===local.at(-1)&&{tailPath})}));
+        workers.push(open(owner,model,2,{secondModel,thirdModel,demand:local.length>1,...(site.natives?.[owner.device]&&{native:site.natives[owner.device]}),...(tailPath&&owner===local.at(-1)&&{tailPath})}));
       }
       await Promise.all(workers.map(async(worker,i)=>{
         await worker.ready();
