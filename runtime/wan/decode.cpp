@@ -152,6 +152,7 @@ struct Engine {
     std::ostringstream hashes;
     Split *split=nullptr;
     bool audit=false;
+    double hash_ms=0;
     void decode(tokens &xs,bool all,int position) {
         if(split) split->submit(xs,position);
         finish(xs,all,position);
@@ -235,6 +236,7 @@ struct Engine {
         // One full FP32 digest per committed output, including the correction
         // and the next pass after a rollback. Never hash the untrusted tail.
         if(audit) {
+            const auto start=Clock::now();
             unsigned char digest[32];
             auto data=reinterpret_cast<PUCHAR>(const_cast<float *>(scores));
             require(BCryptHash(BCRYPT_SHA256_ALG_HANDLE,nullptr,0,data,ULONG(n_vocab*sizeof(float)),
@@ -244,6 +246,7 @@ struct Engine {
             stream<<'"'<<std::hex<<std::setfill('0');
             for(auto v:digest) stream<<std::setw(2)<<unsigned(v);
             stream<<'"'<<std::dec;
+            hash_ms+=ms(start);
         }
         return pick;
     }
@@ -458,7 +461,7 @@ struct Engine {
             const auto *price=online?&quote.price:net?&cost:nullptr;
             const double prior_drafts=learned?head->draft_ms:0;
             const double prior_parts[]={split?split->head_ms:0,split?split->submit_ms:0,split?split->wait_ms:0,
-                                        split?split->tail_ms:0,head?head->sync_ms:0};
+                                        split?split->tail_ms:0,head?head->sync_ms:0,hash_ms};
             const auto *record=forced?&tape.at(step):nullptr;
             tokens guess;
             int64_t lookup_us=0;
@@ -570,10 +573,10 @@ struct Engine {
                 // rollback intervals. s.ms also includes scoring and hashing.
                 steps<<std::setprecision(12)<<"\"draftMs\":"<<(head->draft_ms-prior_drafts)
                      <<",\"targetMs\":"<<(target_us/1000.0)<<",\"commitMs\":"<<commit_ms<<",";
-                // Parts of targetMs (the first four) and of commitMs.
+                // Parts of targetMs (the first four), of commitMs, and of the rest of ms.
                 if(split) steps<<"\"headMs\":"<<(split->head_ms-prior_parts[0])<<",\"submitMs\":"<<(split->submit_ms-prior_parts[1])
                      <<",\"waitMs\":"<<(split->wait_ms-prior_parts[2])<<",\"tailMs\":"<<(split->tail_ms-prior_parts[3])
-                     <<",\"syncMs\":"<<(head->sync_ms-prior_parts[4])<<",";
+                     <<",\"syncMs\":"<<(head->sync_ms-prior_parts[4])<<",\"hashMs\":"<<(hash_ms-prior_parts[5])<<",";
             }
             if(online) {
                 const auto draft_us=std::llround(1000*(head->draft_ms-prior_drafts));

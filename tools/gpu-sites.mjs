@@ -299,8 +299,8 @@ export function describeCards(recorder,{gpu,workers,owners}) {
   })}));
 }
 
-const reportRounds=steps=>steps.map(({draft,accepted,committed,trimmed,ms,draftMs,targetMs,commitMs,headMs,submitMs,waitMs,tailMs,syncMs,batch,ahead,discarded})=>
-  ({batch,draft,accepted,committed,trimmed,ms,draftMs,targetMs,commitMs,headMs,submitMs,waitMs,tailMs,syncMs,
+const reportRounds=steps=>steps.map(({draft,accepted,committed,trimmed,ms,draftMs,targetMs,commitMs,headMs,submitMs,waitMs,tailMs,syncMs,hashMs,batch,ahead,discarded})=>
+  ({batch,draft,accepted,committed,trimmed,ms,draftMs,targetMs,commitMs,headMs,submitMs,waitMs,tailMs,syncMs,hashMs,
     ahead:ahead===undefined?undefined:Math.max(0,aheadStates.indexOf(ahead)),discarded}));
 
 // Tests replace the parts that need a GPU.

@@ -60,7 +60,7 @@ export const batchColumns=['seq','pos','rows','startMs',
   // Up to eight local GPU workers. serviceMs includes the pipe to the worker.
   ...Array.from({length:8},(_,i)=>['idle','queue','service','gpu'].map(k=>k+i+'Ms')).flat()];
 export const roundColumns=['batch','draft','accepted','committed','trimmed','ms','draftMs','targetMs','commitMs',
-  'headMs','submitMs','waitMs','tailMs','syncMs',
+  'headMs','submitMs','waitMs','tailMs','syncMs','hashMs',
   // Sending the next draft before the reply: 0 none, 1 used, 2 discarded. Steps
   // then overlap, so their parts no longer add up. `discarded` counts batches
   // thrown away since the step before.
