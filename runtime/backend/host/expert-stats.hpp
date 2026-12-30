@@ -8,7 +8,9 @@
 #pragma once
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <bitset>
+#include <cerrno>
 #include <chrono>
 #include <cmath>
 #include <condition_variable>
@@ -247,24 +249,32 @@ class ExpertStats {
     // A name of our own in the same folder, so that the rename stays atomic. Other files
     // are never touched, whatever they are called.
     static std::filesystem::path own_name(std::filesystem::path name) {
+        // The platform random source can repeat (including all zeros on
+        // some virtual machines). Never rely on it for writer separation.
+        static std::atomic<uint64_t> sequence{0};
         std::random_device source;
         std::string id=".";
         for(int i=0;i<4;i++) {
             const auto word=uint32_t(source());
             for(int shift=28;shift>=0;shift-=4) id+="0123456789abcdef"[(word>>shift)&15];
         }
-        return name+=id+".tmp";
+        return name+=id+"."+std::to_string(sequence.fetch_add(1,std::memory_order_relaxed))+".tmp";
     }
     void publish(const std::string &json,bool probe=false) {
         // A previous successful rename gives up ownership of its temporary
         // name. Never remove a path before this attempt's exclusive create.
-        const auto temp=own_name(target);
+        std::filesystem::path temp;
         std::FILE *file=nullptr;
+        for(int attempt=0;attempt<8;attempt++) {
+            temp=own_name(target);
 #ifdef _WIN32
-        _wfopen_s(&file,temp.c_str(),L"wbx");
+            const auto error=_wfopen_s(&file,temp.c_str(),L"wbx");
 #else
-        file=std::fopen(temp.c_str(),"wbx");
+            file=std::fopen(temp.c_str(),"wbx");
+            const auto error=errno;
 #endif
+            if(file || error!=EEXIST) break;
+        }
         if(!file) throw std::runtime_error("cannot create private expert profile");
         try {
 #ifndef _WIN32
