@@ -103,7 +103,7 @@ test('reject duplicate, cold, mislabeled, incomplete and differently placed runs
     const runs=[trial('marginal'),trial('reduced')];
     Object.assign(runs[0].report,a);
     Object.assign(runs[1].report,b);
-    await assert.rejects(compareGpuReturns(runs),/Profile, backend, kernel path or expert format/);
+    await assert.rejects(compareGpuReturns(runs),/(Model or head|GPU worker configuration|Profile, backend, kernel path or expert format) changed between trials/);
   }
 });
 
@@ -118,4 +118,63 @@ test('reject swapped reply widths, lost exchanges, invalid rollback and fabricat
   corrected.trimmed++;
   corrected.proposals[corrected.accepted]=999;
   await assert.rejects(compareGpuReturns([first,other]),/committed prefix/);
+});
+
+test('match model and head across trials even when each profile is valid alone',async()=>{
+  const control=trial('marginal'),other=trial('reduced'),q8=gpuModel('mxfp4-q8');
+  other.report.modelSha256=q8.sha256;
+  other.report.headSha256=q8.head.sha256;
+  await assert.rejects(compareGpuReturns([control,other]),/Model or head changed/);
+  control.report.modelSha256=q8.sha256;
+  await assert.rejects(compareGpuReturns([control]),/profile, model and head/);
+  control.report.headSha256=q8.head.sha256;
+  const result=await compareGpuReturns([control,other]);
+  assert.equal(result.modelSha256,q8.sha256);
+  assert.equal(result.headSha256,q8.head.sha256);
+  other.report.profile='mxfp4';
+  await assert.rejects(compareGpuReturns([control,other]),/profile, model and head/);
+});
+
+function workersFor({coverage}) {
+  return coverage.map(({index,site,device})=>({index,site,device,backend:index?'hip':'cuda',
+    arch:index?'gfx1201':'sm_120',driver:index?'ROCm 10.1':'CUDA 13.3',path:'matrix',experts:'int8',
+    sha256:{worker:hash,library:'1'.repeat(64)}}));
+}
+
+test('match all worker paths, expert formats, drivers and binary identities across runs',async()=>{
+  const control=trial('marginal'),other=trial('reduced');
+  control.report.workers=workersFor(control.report);
+  await assert.rejects(compareGpuReturns([control,other]),/worker configuration/);
+  other.report.workers=workersFor(other.report);
+  assert.deepEqual((await compareGpuReturns([control,other])).workers,control.report.workers);
+  for(const [i,change] of [
+    [0,{path:'fp4',experts:'nvfp4'}],[1,{path:'dot'}],[2,{driver:'different'}],[0,{arch:'sm_89'}],
+    [1,{sha256:{worker:hash,library:'2'.repeat(64)}}],[2,{sha256:{worker:'3'.repeat(64),library:'1'.repeat(64)}}]
+  ]) {
+    other.report.workers=workersFor(other.report);
+    Object.assign(other.report.workers[i],change);
+    await assert.rejects(compareGpuReturns([control,other]),/worker configuration/);
+  }
+  const remote=backend=>other.report.coverage.map(({index,site,device})=>
+    index?{index,site,device,backend}:control.report.workers[0]);
+  for(const backend of ['vulkan','unreported']) {
+    other.report.workers=remote(backend);
+    await assert.rejects(compareGpuReturns([control,other]),/worker configuration/);
+    control.report.workers=remote(backend);
+    await compareGpuReturns([control,other]);
+  }
+});
+
+test('reject incomplete or inconsistent worker identities even in a single trial',async()=>{
+  const control=trial('marginal'),r=control.report,workers=workersFor(r);
+  for(const broken of [null,[],workers.toReversed(),[workers[0],null,workers[2]],
+    workers.with(0,{...workers[0],experts:'nvfp4'}),workers.with(1,{...workers[1],path:'fp4',experts:'nvfp4'}),
+    workers.with(1,{...workers[1],sha256:{worker:hash}}),workers.with(0,{...workers[0],backend:'vulkan'}),
+    workers.with(1,{index:1,site:'linux',device:'Vulkan0',backend:'unreported'})]) {
+    r.workers=broken;
+    await assert.rejects(compareGpuReturns([control]),/worker/);
+  }
+  r.workers=workers;
+  r.coverage[2].device=workers[2].device='Vulkan0';
+  await assert.rejects(compareGpuReturns([control]),/three GPUs/);
 });

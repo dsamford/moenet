@@ -2,13 +2,13 @@
 
 One TCP port connects a Windows RTX 5090 coordinator to one Linux host with one or two Radeon AI PRO R9700 GPUs. The worker initiates both enrollment and its subsequent authenticated connection. Approval authorizes the worker to download the Linux layers. GPU execution requires a separate opt-in and a local run command.
 
-**Upgrading a two-GPU worker to MXFP4?** Extract alpha.11 on both sites. Keep the existing enrollment and go to [Native MXFP4 experts](#native-mxfp4-experts). Sections 2–4 below use IQ2, the default profile.
+**Testing alpha.12 on the RTX 5090 and both R9700s?** If already enrolled with MXFP4, [start a native session](#start-a-native-session) and [compare fixed three with adaptive](#compare-fixed-three-with-adaptive). For a new MXFP4 deployment, follow [the model preparation steps](#native-mxfp4-experts). Sections 2–4 below use IQ2, the default profile.
 
-**Running the alpha.11 generation trial?** Follow the [tail sync and comparison guide](https://github.com/dsamford/moenet/blob/v0.1.0-alpha.11/docs/gpu-return-comparison.md) for the one-time 311 MB transfer and resident session. The server defaults to full returns. Use `--draft marginal` or `--draft history` with `--return full` or `--return head` to compare each change.
+**Comparing return size and history drafting?** Follow the [tail sync and comparison guide](https://github.com/dsamford/moenet/blob/v0.1.0-alpha.12/docs/gpu-return-comparison.md) for the one-time 311 MB transfer and resident session. The server defaults to full returns. Use `--draft marginal` or `--draft history` with `--return full` or `--return head` to compare each change.
 
 ## 1. Extract the matching packages
 
-Use the Windows x64 ZIP on Windows and the Linux x64 tar.gz on Linux. Compare the downloaded archive's SHA-256 with the release's `SHA256SUMS` before extracting. Run the commands below from the extracted directories. No compiler, separate Node installation or npm install is needed.
+Download the Windows x64 ZIP or Linux x64 tar.gz from [alpha.12](https://github.com/dsamford/moenet/releases/tag/v0.1.0-alpha.12). Compare the downloaded archive's SHA-256 with the release's `SHA256SUMS` before extracting. Run the commands below from the extracted directories. No compiler, separate Node installation or npm install is needed.
 
 | Host | Prerequisites | Check files and identify GPUs |
 |---|---|---|
@@ -31,7 +31,7 @@ The process runs in the foreground. In a second PowerShell window, use `.\moenet
 
 The server uses the original split under `%LOCALAPPDATA%\Moenet\models\phase0\chain4` and the matching `mtp-NemoChonk-Nano-95B-A7B-Preview-MXFP4.gguf` under `%LOCALAPPDATA%\Moenet\models`. Override those paths with `--model-dir DIR --head FILE`. Set `--windows-device VulkanN` if the 5090 is not Vulkan0.
 
-Only the server needs the original V4 split. Keep `manifest.json`, `MISTRAL-LICENSE.md`, `spine.gguf` and `segment-0.gguf` through `segment-3.gguf` together. If the split is missing, follow the [V4 preparation instructions](https://github.com/dsamford/moenet/blob/v0.1.0-alpha.11/docs/chain.md#reproduction). The included splitter runs with `.\bin\node.exe runtime/wan/split.mjs --model FULL.gguf --dir NEW_DIR --workers 4 --count 28 --chain`. Here four is the number of files. The trial runs only one process per participating GPU plus the coordinator.
+Only the server needs the original V4 split. Keep `manifest.json`, `MISTRAL-LICENSE.md`, `spine.gguf` and `segment-0.gguf` through `segment-3.gguf` together. If the split is missing, follow the [V4 preparation instructions](https://github.com/dsamford/moenet/blob/v0.1.0-alpha.12/docs/chain.md#reproduction). The included splitter runs with `.\bin\node.exe runtime/wan/split.mjs --model FULL.gguf --dir NEW_DIR --workers 4 --count 28 --chain`. Here four is the number of files. The trial runs only one process per participating GPU plus the coordinator.
 
 ## 3. Register the Linux host
 
@@ -52,7 +52,7 @@ Use `.\moenet.cmd deny CODE` to reject a pending request. On approval, the worke
 
 The worker receives only the matching manifest, required model license and segments 2 and 3. The two GGUFs total **12,111,876,352 bytes**, about 11.28 GiB. Reserve at least 13 GiB on a local filesystem supporting hard links. Use `--model-dir DIR` at first join to choose the destination. Each chunk is checked in transit and both files must match their pinned hashes. The manifest is installed last. Keep partial files after an interruption. Run `./moenet --worker --sync-only` to resume or check an existing installation. A mismatched completed file is never overwritten.
 
-`--sync-only` exits after transfer. Without that flag the worker remains connected with GPU execution disabled unless `--allow-inference` is present. Enrollment and syncing require no idle GPU. Review the [model terms](https://github.com/dsamford/moenet/blob/v0.1.0-alpha.11/docs/00-nano.md) before approving transfers. The public packages contain no model files.
+`--sync-only` exits after transfer. Without that flag the worker remains connected with GPU execution disabled unless `--allow-inference` is present. Enrollment and syncing require no idle GPU. Review the [model terms](https://github.com/dsamford/moenet/blob/v0.1.0-alpha.12/docs/00-nano.md) before approving transfers. The public packages contain no model files.
 
 ## 4. Run one explicit trial when both sites are ready
 
@@ -73,7 +73,7 @@ The control command schedules one trial. Use `list` to see its last status, then
 
 After the request both hosts also save the same [run report](gpu-telemetry.md) with timings only. Print it on either host with `report`, or start a site with `--no-report` to turn it off.
 
-Inspect the completion and the report's coverage and timing fields. The historical 16,384-token reference covers the original native CPU route. One two-site RTX 5090 and R9700 trial matched all 256 checkpoint choices and 16 generated tokens. Its FP32 logit hashes differed, so the report recorded `localParity: false`. Full-window GPU inference remains unverified. No matching million-token CPU reference ships with this release. See the [memory estimates and stage gates](https://github.com/dsamford/moenet/blob/v0.1.0-alpha.11/docs/gpu-sites.md#target-and-acceptance) before attempting a larger stage.
+Inspect the completion and the report's coverage and timing fields. The historical 16,384-token reference covers the original native CPU route. One two-site RTX 5090 and R9700 trial matched all 256 checkpoint choices and 16 generated tokens. Its FP32 logit hashes differed, so the report recorded `localParity: false`. Full-window GPU inference remains unverified. No matching million-token CPU reference ships with this release. See the [memory estimates and stage gates](https://github.com/dsamford/moenet/blob/v0.1.0-alpha.12/docs/gpu-sites.md#target-and-acceptance) before attempting a larger stage.
 
 ## GPU memory and prompt settings
 
@@ -99,13 +99,13 @@ Warm-up runs automatically before the first prompt on a fresh route. Use `--no-w
 
 ## Adaptive speculative decoding
 
-See [GPU depth experiments](gpu-depth-experiments.md) for the Windows coordinator, verified history drafting, fixed widths, measured costs, quality gates and numerical replay.
+See [GPU depth experiments](https://github.com/dsamford/moenet/blob/v0.1.0-alpha.12/docs/gpu-depth-experiments.md) for the Windows coordinator, verified history drafting, fixed widths, measured costs, quality gates and numerical replay.
 
-Alpha.10 at both sites defaults to `--draft adaptive`. For generation the Windows MTP head starts with three proposals and may extend to seven using confidence gaps, recent acceptance and measured sweep and draft times. A stop token or the remaining output budget can shorten the draft. Each sequential WAN round verifies the pending token and all proposals together. The target accepts the matching prefix, replaces a rejected token with its own choice and discards the remaining proposal state. Frequent early misses shorten subsequent drafts. Deeper batches can save round trips but cost more compute and bytes.
+Alpha.12 at both sites defaults to `--draft adaptive`. For generation the Windows MTP head starts with three proposals and may extend to seven using confidence gaps, recent acceptance and measured sweep and draft times. A stop token or the remaining output budget can shorten the draft. Each sequential WAN round verifies the pending token and all proposals together. The target accepts the matching prefix, replaces a rejected token with its own choice and discards the remaining proposal state. Frequent early misses shorten subsequent drafts. Deeper batches can save round trips but cost more compute and bytes.
 
 * Use `--draft fixed` for the alpha.9 policy of up to three proposals. An older registered worker selects fixed mode automatically. An explicit adaptive request fails if the worker cannot roll back seven proposals. Check `limits.drafts` in `list`.
 * Manual sites must select the same draft mode. When connecting to an older direct worker, use `--draft fixed --rows 8` on the upgraded site and match the old worker's row count. Keep each package's binaries together.
-* For a comparison, repeat the [resident trial](#resident-inference) on separate connections with `--draft fixed` and `--draft adaptive` on the first Windows request. Keep prompt digest, row count, pipeline, layer placement and output limit identical. Compare warm runs using `decodeSweeps` per generated token after the first, generation speed, factual coverage and the text itself. `draftHistogram[d]` counts sweeps with exactly `d` proposals. See `steps` for accepted and discarded work. A lower sweep count alone cannot establish a speed or quality gain.
+* For a [matched comparison in one connection](#compare-fixed-three-with-adaptive), use `--draft fixed-3` and `--draft adaptive` on the registered coordinator. Keep prompt digest, row count, pipeline, layer placement and output limit identical. Compare warm runs using `decodeSweeps` per generated token after the first, generation speed, factual coverage and the text itself. `draftHistogram[d]` counts sweeps with exactly `d` proposals. See `steps` for accepted and discarded work. A lower sweep count alone cannot establish a speed or quality gain.
 
 ## Native MXFP4 experts
 
@@ -143,7 +143,7 @@ From the updated Linux package, reuse the two-GPU enrollment and its original st
 
 With `--cache-only` the two sites negotiate a dedicated TLS protocol on the same port. No manifest or model data is sent. A missing, changed or invalid cache stops the session. Run a normal sync separately if needed. The worker requires an existing enrollment and `--allow-inference`. Keep the model directories private and unchanged. Both hosts hash their local weights once before readiness and check file identity again before launch. These checks are local to one connection. Local disk reads and GPU loading still take time.
 
-After Windows requests a trial, the worker reports the free byte count and optional local cap for each enrolled GPU. With alpha.11 on both hosts the server searches contiguous cuts across all three cards. The resident route checks placement again when the next request arrives. The default assumes equal GPU speed. Optionally append `--layer-ms Vulkan0=1.38:1.8,Vulkan1=1.38:1.8` on Linux using your own measured milliseconds per routed layer for loaded eight-row and 16-row batches, in that order. A lone value per GPU only applies at eight rows. The server minimizes the estimated time of the slowest stage subject to memory constraints. Without Windows timings it estimates the Windows per-layer cost from the midpoint of the supplied pair. Both hosts recheck local admission. The one pre-existing TLS connection carries all WAN traffic. Both Linux workers can read disjoint spans from one cached file and use local IPC.
+After Windows requests a trial, the worker reports the free byte count and optional local cap for each enrolled GPU. With alpha.12 on both hosts, the server searches contiguous cuts across all three cards. The resident route checks placement again when the next request arrives. The default assumes equal GPU speed. Optionally append `--layer-ms Vulkan0=1.38:1.8,Vulkan1=1.38:1.8` on Linux using your own measured milliseconds per routed layer for loaded eight-row and 16-row batches, in that order. A lone value per GPU only applies at eight rows. The server minimizes the estimated time of the slowest stage subject to memory constraints. Without Windows timings it estimates the Windows per-layer cost from the midpoint of the supplied pair. Both hosts recheck local admission. The one pre-existing TLS connection carries all WAN traffic. Both Linux workers can read disjoint spans from one cached file and use local IPC.
 
 The generated site file shows the fallback assignment. The live assignment appears in the server log and the report's `placement.layerCounts` and `coverage`. Older binaries use the fixed layout on a regular sync connection. Cache-only needs both sites updated.
 
@@ -157,7 +157,7 @@ After the worker is ready, use a new output name. Long-output tests score facts 
 
 ## Expand the Linux cache
 
-A standard two-card MXFP4 Linux cache holds segments 1, 2 and 3. Windows must then handle at least seven routed layers. When Windows has limited free VRAM, upgrade both sites to alpha.11 and use the existing enrollment to add segment 0. Reserve **12,786,216,512 additional bytes** on Linux plus filesystem overhead. The four shards total 51,079,087,488 bytes. Keep the same state and model directories. This is a separate operation before inference.
+A standard two-card MXFP4 Linux cache holds segments 1, 2 and 3. Windows must then handle at least seven routed layers. When Windows has limited free VRAM, upgrade both sites to alpha.12 and use the existing enrollment to add segment 0. Reserve **12,786,216,512 additional bytes** on Linux plus filesystem overhead. The four shards total 51,079,087,488 bytes. Keep the same state and model directories. This is a separate operation before inference.
 
 ~~~sh
 ./moenet --worker --profile mxfp4 --sync-only --full-cache
@@ -167,13 +167,13 @@ This command verifies the original three files first. It resumes an incomplete s
 
 ## Resident inference
 
-Upgrade both hosts to alpha.11. Reuse the two-card enrollment and its MXFP4 cache. Use the original state and model directory options if needed. Start the worker once from Linux.
+Upgrade both hosts to alpha.12. Reuse the two-card enrollment and its MXFP4 cache. Use the original state and model directory options if needed. Start the worker once from Linux.
 
 ~~~sh
 ./moenet --worker --profile mxfp4 --allow-inference --cache-only --resident 2>resident-linux.log
 ~~~
 
-For shader diagnostics on Linux, prefix the worker command with `MOENET_GPU_SHADERS=1`. Use a fresh log path for each connection. The [shader guide](https://github.com/dsamford/moenet/blob/v0.1.0-alpha.11/docs/late-shaders.md) describes the pipeline records. The packaged Windows Vulkan library does not emit shader events. Normal GPU timings remain available on both platforms. `MOENET_ROW_GRAPHS=0` on either site turns off the [prepared graphs per row count](late-shaders.md#prepared-graphs-per-row-count) for a comparison.
+For shader diagnostics on Linux, prefix the worker command with `MOENET_GPU_SHADERS=1`. Use a fresh log path for each connection. The [shader guide](https://github.com/dsamford/moenet/blob/v0.1.0-alpha.12/docs/late-shaders.md) describes the pipeline records. The packaged Windows Vulkan library does not emit shader events. Normal GPU timings remain available on both platforms. `MOENET_ROW_GRAPHS=0` on either site turns off the [prepared graphs per row count](late-shaders.md#prepared-graphs-per-row-count) for a comparison.
 
 Run the following commands from Windows. Wait for `ready` before the first request. Check `list` after each submission and wait for `resident` with an incremented `requests` counter before issuing the next command.
 
@@ -186,13 +186,13 @@ Run the following commands from Windows. Wait for `ready` before the first reque
 .\moenet.cmd release CODE
 ~~~
 
-The first run selects the placement and context, loads all cards and primes the kernels. The session reserves the existing context's spare positions up to a 4,096-token output limit. Prompt length, batch width, pipeline depth, draft mode and warm-up policy stay fixed while resident. Each placement is fixed for one complete prompt and generation. The decoder clears attention, recurrent and draft state for every request. Each GPU starts the real prompt at position zero. The second run repeats the full prompt. Both sites retain their loaded models unless the planner triggers a reload. A compatible run inherits the initial batching, drafting and warm-up settings. Adaptive estimates start fresh for each prompt. The worker releases VRAM on explicit release, a failed route, disconnect or five minutes of inactivity between requests. One session owns the coordinator while resident.
+The first run selects the placement and context, loads all cards and primes the kernels. The session reserves the existing context's spare positions up to a 4,096-token output limit. Prompt length, batch width, pipeline depth, rollback window and warm-up policy stay fixed while resident. Policies within the seven-slot window can change between requests. Each placement is fixed for one complete prompt and generation. The decoder clears attention, recurrent and draft state for every request. Each GPU starts the real prompt at position zero. The second run repeats the full prompt. Both sites retain their loaded models unless the planner triggers a reload. A compatible run inherits the initial batching and warm-up settings. Specify the draft policy on each request. Adaptive estimates start fresh for each prompt. The worker releases VRAM on explicit release, a failed route, disconnect or five minutes of inactivity between requests. One session owns the coordinator while resident.
 
 To compare 8 and 16 rows, use a separate resident connection for each width. Release the first connection and restart the Linux worker. Specify the same `--pipeline 8` and either `--rows 8` or `--rows 16` on each Windows run. Check `prefillRows` in both reports. At 16,384 prompt tokens the two widths produce 2,048 and 1,024 prompt batches respectively.
 
 These examples use `--extended-handover` on Windows with an output limit above 16. It requests a field list, briefing and radio readback for each of the same 48 stations. It removes routine filler to preserve the requested token count. Use the same option for the primer and measurement in both sessions. Reports identify the variant and include the prompt digest. Always check `generatedTokens` and `stop`. The model can end early, and a capped extended answer can leave some stations uncovered.
 
-With alpha.11 resident peers the next request triggers new free-memory probes on both hosts. The coordinator considers the verified cache, per-card limits and loaded weights. A stable placement keeps the native processes and uses no new warm-up. A move drains the route, frees both GPU pools, measures actual free bytes again, reloads a valid split and warms the fresh contexts on the same connection. It cannot move a running generation. Inspect the report's `rebalance`, `placement.layerCounts`, `residency.reused` and `timings.startupBatches` fields. An incompatible or older peer retains its original placement.
+With alpha.12 resident peers the next request triggers new free-memory probes on both hosts. The coordinator considers the verified cache, per-card limits and loaded weights. A stable placement keeps the native processes and uses no new warm-up. A move drains the route, frees both GPU pools, measures actual free bytes again, reloads a valid split and warms the fresh contexts on the same connection. It cannot move a running generation. Inspect the report's `rebalance`, `placement.layerCounts`, `residency.reused` and `timings.startupBatches` fields. An incompatible or older peer retains its original placement.
 
 Since alpha.8, a balance-only reload must reduce the estimated cost of the slowest movable stage. With equal speeds, a warm 4/12/12 split stays in place if only 5/11/12 fits as an alternative. A move to 6/11/11 lowers the maximum from 12 layers to 11. If Windows is fixed, the planner compares the Linux stages. Pressure and changes to operator limits can still trigger a reload. The alpha.7 coordinator could reload for a tighter spread on a tied maximum.
 
@@ -206,7 +206,7 @@ Reports give prompt throughput, throughput after the first token and a sustained
 
 ## Native GPU workers
 
-Native workers require a build that includes the HIP backend on AMD or the CUDA backend on NVIDIA. Check that `--backend` appears in the local help. Vulkan remains the default. Each site chooses its own workers, so a native site can connect to a Vulkan site running alpha.11 with the public `mxfp4` profile. Alpha.11 itself has no `--backend` option.
+The alpha.12 Linux package includes HIP for AMD GPUs. The Windows package includes CUDA for NVIDIA GPUs. Check that `--backend` appears in the local help. Vulkan remains the default. Each site chooses its own workers, so a native site can connect to a Vulkan site running alpha.11 with the public `mxfp4` profile. Alpha.11 itself has no `--backend` option.
 
 A native worker runs the routed layers and, with `--tail` on the last worker, blocks 38 and 39. The decoder, the rest of the spine and the MTP head stay on Vulkan. Use the same explicit `--profile mxfp4` or `--profile mxfp4-q8` on both sites. IQ2 requires Vulkan.
 
@@ -282,31 +282,91 @@ These files are already split. Put all of them with `manifest.json` and `MISTRAL
 
 ### Start a native session
 
-The following example uses a native-capable package on each host, an approved [enrollment](#3-register-the-linux-host) with two Linux GPUs and the public MXFP4 files. Begin with int8 on both sides. Start the Windows coordinator.
+For the alpha.12 trial, use the [matching packages](https://github.com/dsamford/moenet/releases/tag/v0.1.0-alpha.12), the public `mxfp4` model and the existing two-card [enrollment](#3-register-the-linux-host). Keep the enrollment account, state, cache paths and VRAM limits. Repeat any custom `--state DIR` on server, worker and control commands, including `list` and `run`. Keep custom `--model-dir DIR` and `--head FILE` settings on the host that uses them.
+
+#### Windows coordinator
+
+If the alpha.12 server is already running with native int8, go straight to the Linux steps. When upgrading, stop the old server **once idle**. From the new Windows package, start the coordinator with its usual bind address and port. Keep the terminal open.
 
 ~~~powershell
 .\moenet.cmd verify
 .\moenet.cmd inventory
-.\moenet.cmd stop      # only if a server is running
-.\moenet.cmd --server --bind 0.0.0.0 --port 18442 --profile mxfp4 --backend native
+.\moenet.cmd --server --bind 0.0.0.0 --port 18442 --profile mxfp4 --backend native --experts int8
 ~~~
 
-On Linux, sync segments 1–3 first if the cache is empty or incomplete. The separate `--sync-only --tail` command transfers only the tail. Skip each sync whose files are already cached.
+Check for `native cuda worker`, `path matrix` and `int8 expert inputs` on the RTX 5090. Run control commands from a second PowerShell in this package directory.
+
+#### Linux operator with two R9700s
+
+Use the same worker account and enrollment. After the previous worker exits, download into a fresh folder and verify the archive before extraction.
 
 ~~~sh
-./moenet verify && ./moenet inventory || exit 1
-./moenet --worker --profile mxfp4 --sync-only || exit 1
-./moenet --worker --profile mxfp4 --sync-only --tail || exit 1
-./moenet --worker --profile mxfp4 --allow-inference --cache-only --resident --tail --backend native 2>native-linux.log
+base=https://github.com/dsamford/moenet/releases/download/v0.1.0-alpha.12
+name=moenet-v0.1.0-alpha.12-linux-x64
+curl -fLO "$base/$name.tar.gz" && curl -fLO "$base/SHA256SUMS" &&
+  awk -v file="$name.tar.gz" '$2 == file {print}' SHA256SUMS | sha256sum --check - &&
+  tar -xzf "$name.tar.gz" && cd "$name" &&
+  ./moenet verify && ./moenet inventory
 ~~~
 
-`.\moenet.cmd list` shows the server's own GPU and the worker's GPUs under `gpuWorkers`. When the worker is `ready`:
+Continue only if verification succeeded and both R9700s appear under Vulkan and HIP with matching PCI addresses, distinct cards and the `matrix` path. Check [runtime requirements](#what-each-side-needs) if a card is missing. One Linux supervisor runs both native workers.
+
+**Skip all sync commands for a complete cache.** For a missing or incomplete cache, run only the applicable steps before starting the resident worker.
+
+| Files needed | Separate Linux command |
+|---|---|
+| Public MXFP4 segments 1–3 and manifest | `./moenet --worker --profile mxfp4 --sync-only` |
+| Segment 0 for [expanded placement](#expand-the-linux-cache), only if needed | `./moenet --worker --profile mxfp4 --sync-only --full-cache` |
+| Tail for head returns | `./moenet --worker --profile mxfp4 --sync-only --tail` |
+
+Start one inference connection and leave it open across all requests. Keep both cards free. The worker checks the local cache and transfers zero model bytes.
+
+~~~sh
+log="alpha12-hip-$(date +%s).log"
+MOENET_GPU_TIMING=1 MOENET_GPU_REMOTE_TIMING=1 ./moenet --worker \
+  --profile mxfp4 --backend native --experts int8 \
+  --allow-inference --cache-only --resident --tail 2>"$log"
+~~~
+
+Tell the Windows operator when both cards print `native hip worker`, `path matrix` and `int8 expert inputs`. Save the Linux timing log for the [two-site timing analysis](https://github.com/dsamford/moenet/blob/v0.1.0-alpha.12/docs/gpu-telemetry.md). Review it for local details before sharing.
+
+### Compare fixed three with adaptive
+
+Windows controls the draft policy. Use `--draft fixed-3` to test up to three proposals in the same seven-slot rollback window as `--draft adaptive`. The legacy `--draft fixed` reserves only three slots and would require a separate connection. Both policies verify the proposed tokens with the target. Keep head returns, 16 prompt rows and pipeline depth 12 throughout.
+
+Run `.\moenet.cmd list` and find the enrolled two-card worker ID. Wait for `status` to become `ready`. Confirm `allowInference`, `cacheOnly`, `resident` and `tail` are true, `limits.drafts` equals 7 and `transfer.transferredBytes` equals 0. Expect one server CUDA entry and two worker HIP entries under their respective `gpuWorkers` lists.
+
+Run the commands below **one at a time**. Replace `CODE` with that ID and use fresh output names. Each `run` only submits a job. Before continuing, wait for `list` to show `resident` with an incremented `requests` count and the expected report in `last`. The idle session expires after five minutes. The first request loads and primes the route. Discard its timing. The next four requests give a pair in each order to check drift.
 
 ~~~powershell
-.\moenet.cmd run CODE --tokens 16384 --output-tokens 256 --rows 16 --pipeline 12 --return head --out native-int8.json
+$trial = @('--tokens','16384','--extended-handover','--rows','16','--pipeline','12','--return','head','--warm-up')
+.\moenet.cmd run CODE @trial --output-tokens 256 --draft fixed-3 --out prime.json
+.\moenet.cmd list
+
+.\moenet.cmd run CODE @trial --output-tokens 4096 --draft fixed-3 --out fixed-a.json
+.\moenet.cmd list
+.\moenet.cmd run CODE @trial --output-tokens 4096 --draft adaptive --out adaptive-a.json
+.\moenet.cmd list
+.\moenet.cmd run CODE @trial --output-tokens 4096 --draft adaptive --out adaptive-b.json
+.\moenet.cmd list
+.\moenet.cmd run CODE @trial --output-tokens 4096 --draft fixed-3 --out fixed-b.json
+.\moenet.cmd list
 ~~~
 
-For NVFP4 on the RTX 5090, stop the idle server and restart it with the additional option below. Reconnect the Linux worker using the same inference command.
+After the last completed report, release the connection and rescore the four extended handovers with the packaged Node executable.
+
+~~~powershell
+.\moenet.cmd release CODE
+.\bin\node.exe tools\gpu-quality.mjs fixed-a.json adaptive-a.json adaptive-b.json fixed-b.json
+~~~
+
+* Confirm `draftPolicy` is `fixed-3` with `rollbackWindow: 7` or `wan-v1` with `maxDraft: 7`. Keep only warm measurements with `residency.reused` true, the same decoder PID, zero startup batches and zero warm-up time. Require the same model, head and prompt hashes, `workers`, `placement.layerCounts`, `returnMode` and coverage of all 28 routed layers. If placement changes or a worker reloads, prime the stable route again and repeat the series with new filenames.
+* Compare `rates.decodeTokensPerSecond`, `rates.sustained.tokensPerSecond`, `rates.acceptedFraction`, `decodeSweeps` and `draftHistogram`. Record `generatedTokens` and `stop`. The 4,096-token cap permits an earlier natural end. Report shortened outputs separately.
+* The quality command exits 1 on a failed gate. Report instruction compliance, prompt copying, contradictions and repetition alongside recovery words, fully correct stations and actual readbacks. Inspect the text for missing facts and truncation. The return-mode comparison tool is for the separate marginal/history trial.
+
+### Optional NVFP4 run
+
+After the int8 comparison, stop the idle Windows server with `.\moenet.cmd stop`. Restart it with `--experts nvfp4` and reconnect the Linux worker using the same HIP command. Prime a fresh session before measuring.
 
 ~~~powershell
 .\moenet.cmd --server --bind 0.0.0.0 --port 18442 --profile mxfp4 --backend native --experts nvfp4
@@ -334,4 +394,4 @@ A native worker never falls back to Vulkan by itself. A missing library, card or
 * Private state defaults to `%LOCALAPPDATA%\Moenet\trial` on Windows and `~/.local/share/moenet/trial` on Linux. Set `--state DIR` consistently on every command if overriding it. Protect the entire directory, including the server's retained CA signing key and local control token. Never send this folder or include it in an archive.
 * The coordinator keeps a generated configuration for each worker under `workers/CODE.local.json`. The Linux config is `site.local.json` in its private state. Use `describe --config FILE --tokens 16384` for a preview or `check --config FILE --tokens 16384` for local GPU, artifact and credential checks.
 * The server remembers approvals across restarts with the same state. Use the same model and device arguments on restart. To change identity, device count or hostname, revoke the old registration and join with fresh worker state. Reuse the old files with `--model-dir`. Certificates last up to 30 days. For a new server identity or certificate rotation use a fresh server state directory, distribute its new pin and enroll each worker again.
-* Use `setup --help` for the optional offline certificate exchange and original Windows-to-Linux connection direction. That mode is independent of the registration server. The [manual deployment guide](https://github.com/dsamford/moenet/blob/v0.1.0-alpha.11/docs/gpu-sites.md) describes its settings.
+* Use `setup --help` for the optional offline certificate exchange and original Windows-to-Linux connection direction. That mode is independent of the registration server. The [manual deployment guide](https://github.com/dsamford/moenet/blob/v0.1.0-alpha.12/docs/gpu-sites.md) describes its settings.

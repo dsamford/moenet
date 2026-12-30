@@ -20,6 +20,26 @@ The `marginal` controller samples adjacent widths and estimates the incremental 
 
 `--draft history` uses the marginal controller unless two disjoint earlier matches for the current four-token suffix agree on at least four following tokens. It proposes up to seven from that shared continuation. Lookup reads only this request's committed output and reserves room for a target correction or bonus. No prompt, discarded proposal or earlier request supplies lookup text. A lookup skips the MTP prediction step. The same target still verifies the whole proposed batch, commits through the first correction, trims unused state and updates MTP from verified hidden rows. The report records `source` and `lookupUs`. Only MTP rounds update the MTP controller. Higher acceptance can accompany undesirable repetition, so compare quality alongside speed. See the [four-way comparison](gpu-return-comparison.md).
 
+## Sending ahead of the reply
+
+Normally the coordinator drafts, sends one batch and waits. Over the internet that wait costs a full round trip per batch. `--draft ahead` keeps going instead. The MTP head drafts on from its own predicted state, and the next batch leaves before the previous reply is back. It is off by default. Both sites need a build that supports it, and the request fails with a message if the other site doesn't. A session without it is unchanged on the wire.
+
+~~~powershell
+.\moenet.cmd run CODE --tokens 16384 --output-tokens 4096 --extended-handover --pipeline 12 --draft ahead --out ahead.json
+.\moenet.cmd run CODE --tokens 16384 --output-tokens 4096 --extended-handover --pipeline 12 --draft ahead-1-4 --out ahead-1-4.json
+.\moenet.cmd run CODE --tokens 16384 --output-tokens 4096 --extended-handover --pipeline 12 --draft fixed-3 --out fixed.json
+~~~
+
+`ahead-FIRST-NEXT` sets the pattern. The first batch of a chain holds the last confirmed token and FIRST guesses, each later one NEXT guesses more. Plain `ahead` means `ahead-1-2`. FIRST and NEXT together can be at most 7, because no more than seven guesses may be unconfirmed. Up to four batches are under way, fewer with a smaller `--pipeline`, which must be at least 2. The other seven-slot policies also run in a session started with `ahead`.
+
+Each reply confirms the guesses of its own batch and the first guess of the next one. At the first wrong guess the target's token is used, every later batch is thrown away and a new chain starts. No token is emitted before the target has confirmed it. The workers still compute the thrown-away batches: a cancel message would travel behind them in the same connection. Sending ahead therefore costs extra upload and GPU work, and helps only where the round trip is long compared with the computation. Compare it with `fixed-3` and `adaptive` on your own route.
+
+Which rows share a batch depends only on the pattern and the tokens, never on timing, so repeats of a request give the same bits. Another pattern or policy groups the rows differently. On a GPU that can change the last bits of a logit, exactly as another draft length does.
+
+HIP, CUDA and SYCL workers already keep a rollback window that spans batches and need no extra memory. A Vulkan worker, and the coordinator's own first blocks, keep the recurrent state of three earlier batches. The plan counts this memory.
+
+In the report, `sendAhead` gives the pattern and the used and thrown-away batches and rows. Each step has `batch`, its place among all batches of the request, `ahead` (`none`, `used` or `discarded`, the last meaning that batches were thrown away just before it) and `discarded`, their number. Steps overlap, so their parts don't add up to `ms`.
+
 ## Replay a target decision
 
 The replay input records every retained token and the discarded suffix in each sweep. The target recomputes logits from that tape with a clean cache. A later batch always starts from the recorded pending token even if a prediction disagrees. This measures the numerical effect of a given history without treating forced text as generated output. Replays have a distinct report kind, predictions, logits hashes and top-two scores. They omit quality and generation rates.
