@@ -2,7 +2,11 @@
 // independently validated ABI, weights, device kernels and peer capability.
 import {chooseLayers,gpuStageCosts} from '../../tools/gpu-plan.mjs';
 import {chooseAfterUnload} from '../../tools/gpu-benchmark.mjs';
-import {rankGpuSubsets} from './elastic-placement.mjs';
+import {rankGpuSubsets,selectMachines,cardBudget} from './elastic-placement.mjs';
+import {estimatePipeline} from './site-cost.mjs';
+import {flashCodec} from './flash-codec.mjs';
+import {maxBoxes} from './layer-files.mjs';
+import {pipelineDepth} from './lanes.mjs';
 import {maxRows} from './context.mjs';
 import {runtimeReserve} from './gpu-cards.mjs';
 import {pciAddress} from './gpu-memory.mjs';
@@ -46,7 +50,7 @@ function costs({context,rollback,mtp,returnHead,scratchBytes},cards) {
 }
 
 function assign(options,fixed) {
-  const cards=options.devices.map(d=>({...d,budgetBytes:Math.min(d.freeBytes,d.vramLimitBytes??Infinity)}));
+  const cards=options.devices.map(d=>({...d,budgetBytes:cardBudget(d)}));
   const rates=gpuStageCosts(cards,cards.map(()=>1),true);
   const requirements=costs(options,cards);
   const range=[1,n-cards.length+1];
@@ -91,7 +95,7 @@ function extraCard(options) {
   const size=costs(options,cards),extraBit=1<<(added-1);
   if(added>flashMaxRemote) return;
   const states=Array.from({length:1<<added},()=>new Map());
-  const budget=cards.map(d=>Math.min(d.freeBytes,d.vramLimitBytes??Infinity));
+  const budget=cards.map(cardBudget);
   for(let end=1;end<n;end++) {
     if(size(0,0,end)>budget[0]) break;
     states[0].set(end,{freeBytes:0,deviceIndex:0,count:end});
@@ -173,9 +177,33 @@ function expertMove(devices) {
     experts,bytes,sourceSpareBytes:source.spareBytes+bytes,targetSpareBytes:target.spareBytes-bytes};
 }
 
+// A relay incurs one round trip per participating machine, independent of
+// its GPU count. Link samples affect placement only. Runtime link class
+// always comes from the authenticated connection, never from a route file.
+function relayCosts(sites,{links={},rows=8,pipeline=5,format='float32',formats}) {
+  if(!sites||sites.length>maxBoxes+1||!links||typeof links!=='object'||Array.isArray(links)||
+     Object.keys(links).some(id=>!sites.slice(1).some(s=>s.id===id))) throw Error('Invalid Flash relay machines or link estimates');
+  const depth=pipelineDepth(pipeline);
+  const machines=sites.slice(1).map(({id})=>{
+    const sample=Object.hasOwn(links,id)?links[id]:{};
+    if(!sample||typeof sample!=='object'||Array.isArray(sample)||
+       Object.entries(sample).some(([name,v])=>name==='class'?!['local','internet'].includes(v):
+         !Number.isFinite(v)||(name==='rttMs'?v<0||v>60000:!['upMbps','downMbps'].includes(name)||v<0.001||v>1e6)))
+      throw Error('Invalid Flash link estimate for '+id);
+    const link=sample.class??'internet';
+    return {id,link,rttMs:sample.rttMs,upMbps:sample.upMbps,downMbps:sample.downMbps,
+      format:formats?.[link==='local'?'lan':'wan']??format};
+  });
+  return (cards,costs)=>{
+    const selected=new Set(cards.slice(1).map(c=>c.site));
+    return estimatePipeline(machines.filter(m=>selected.has(m.id)),costs,{
+      rows,tile:g.mtpDepth+1,depth,head:true,wireSize:flashCodec.wireSize});
+  };
+}
+
 // Input uses the registered probe shape. Give a new snapshot on every
 // membership or memory change. The plan cannot authorize loading a model.
-export function planFlash({devices,sites,context=32768,rollback=7,mtp=true,returnHead=true,scratchBytes=GiB,previous}={}) {
+export function planFlash({devices,sites,include=[],context=32768,rollback=7,mtp=true,returnHead=true,scratchBytes=GiB,previous}={},trial={}) {
   if(!Number.isSafeInteger(context)||context<1||context>g.context||
     !Number.isSafeInteger(rollback)||rollback<0||rollback>7||
     !Number.isSafeInteger(scratchBytes)||scratchBytes<0||scratchBytes>1024*GiB||
@@ -183,6 +211,10 @@ export function planFlash({devices,sites,context=32768,rollback=7,mtp=true,retur
   const multi=sites!==undefined;
   if(multi&&devices!==undefined) throw Error('Supply devices or sites, not both');
   if(multi) devices=fromSites(sites);
+  if(!multi&&(!Array.isArray(include)||include.length)) throw Error('Include requires a named site inventory');
+  const selection=multi&&selectMachines(sites.slice(1),include);
+  const eligible=selection.required?.size?cards=>selection.admits(cards.slice(1).map(d=>d.site)):undefined;
+  const estimateCost=trial.relay?relayCosts(sites,trial):undefined;
   const limit=flashMaxRemote;
   if(!Array.isArray(devices)||devices.length<2||devices.length>limit+1)
     throw Error('Expected one coordinator and 1 to '+limit+' remote GPUs');
@@ -201,7 +233,7 @@ export function planFlash({devices,sites,context=32768,rollback=7,mtp=true,retur
       previous.devices.every(d=>typeof d?.id==='string')?previous:undefined};
   const base={model:flashId,executionEnabled:false,context,rollback,mtp,returnHead,scratchBytes,
     weightBytes:flashSpineBytes+sum(flashLayerBytes)+flashTailBytes+(mtp?flashFiles[3].bytes-flashFiles[3].headerBytes:0),
-    availableBytes:sum(devices.map(d=>Math.min(d.freeBytes,d.vramLimitBytes??Infinity)))};
+    availableBytes:sum(devices.map(cardBudget))};
   let closest;
   try {
     const plan=rankGpuSubsets(options,n,o=>{
@@ -210,7 +242,7 @@ export function planFlash({devices,sites,context=32768,rollback=7,mtp=true,retur
         if(e.closest&&(!closest||e.closest.shortageBytes<closest.shortageBytes)) closest=e.closest;
         throw e;
       }
-    },reprice,limit);
+    },reprice,limit,{eligible,estimateCost});
     return {...base,fits:true,...plan,...(multi&&{siteRanges:siteRanges(plan.devices)})};
   } catch(e) {
     if(!e.closest||!closest) throw e;
@@ -274,15 +306,20 @@ function match(slots,balance=false) {
 // subsets and contiguous intervals using the original Flash prices. For
 // each prefix, equal multisets of peer capacities have the same possible
 // suffixes. Close each local pool as soon as its last GPU has been priced.
-function pairedLayout(cards,pools,price) {
+function pairedLayout(cards,pools,price,required) {
   const rates=gpuStageCosts(cards,cards.map(()=>1),true);
   let frontier=[{end:0,slots:[],parts:[],moved:0,work:0}];
   for(const [i,card] of cards.entries()) {
     const next=new Map(),pool=pools[i],last=pool?.indices.at(-1)===i;
+    const mustUse=required.has(card.site),lastAtSite=cards[i+1]?.site!==card.site;
     for(const prior of frontier) {
       const first=prior.end;
       for(let end=first+(i?0:1);end<=(i?n:n-1);end++) {
         const count=end-first;
+        // Sites are contiguous. Track whether this site has received a layer
+        // until its final GPU, even if all its pools close earlier.
+        const missing=mustUse&&!count&&cards[prior.parts.at(-1)?.i]?.site!==card.site;
+        if(missing&&lastAtSite) continue;
         const spare=count?card.budgetBytes-price(i,first,count):0;
         let units=0;
         if(spare<0) {
@@ -296,7 +333,7 @@ function pairedLayout(cards,pools,price) {
           if(last&&!match(group.map(units=>({units})))) continue;
           slots[pool.index]=last?null:group;
         }
-        const key=end+'|'+JSON.stringify(slots);
+        const key=end+'|'+JSON.stringify(slots)+(missing?'|pending':'');
         const moved=prior.moved+Math.max(0,-units),work=prior.work+(count*rates[i])**2;
         // Minimize moved weights, then favor more evenly balanced stages.
         const current=next.get(key);
@@ -310,9 +347,9 @@ function pairedLayout(cards,pools,price) {
   for(const state of frontier) if(state.end===n) return state.parts;
 }
 
-function redistribute(cards,pools,base,balance) {
+function redistribute(cards,pools,base,balance,required) {
   const price=costs(base,cards);
-  const parts=pairedLayout(cards,pools,price);
+  const parts=pairedLayout(cards,pools,price,required);
   if(!parts) return;
   const devices=parts.map(({i,first,count})=>{
     const cost=price(i,first,count,true);
@@ -354,13 +391,13 @@ function redistribute(cards,pools,base,balance) {
 // The ordinary planner stays authoritative whenever a whole-layer route
 // fits. Redistribution requires explicit host identities and never grants
 // permission to execute. A live worker must still verify its peer path.
-export function planFlashDistributed(input={}) {
-  const whole=planFlash(input);
+export function planFlashDistributed(input={},trial={}) {
+  const whole=planFlash(input,trial);
   if(input.sites===undefined) return {...whole,expertMoves:[]};
-  const cards=fromSites(input.sites).map(d=>({...d,budgetBytes:Math.min(d.freeBytes,d.vramLimitBytes??Infinity)}));
+  const cards=fromSites(input.sites).map(d=>({...d,budgetBytes:cardBudget(d)}));
   const pools=peerPools(cards);
   if(whole.fits||!pools.some(p=>p?.indices.length>1)) return {...whole,expertMoves:[]};
-  const allocated=redistribute(cards,pools,whole,input.balancePeers===true);
+  const allocated=redistribute(cards,pools,whole,input.balancePeers===true,new Set(input.include));
   if(!allocated) return {...whole,expertMoves:[]};
   const {closest,...base}=whole;
   return {...base,...allocated,fits:true,wholeLayerShortageBytes:closest.shortageBytes};

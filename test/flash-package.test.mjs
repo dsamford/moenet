@@ -28,6 +28,7 @@ async function fixture(t) {
   const save=()=>write('bundle.json',JSON.stringify(bundle));
   const verify=()=>verifyBundle(root,source);
   const files=[windows?'moenet.cmd':'moenet','tools/gpu-cli.mjs','LICENSE','THIRD_PARTY_NOTICES.md','package.json','docs/mistral-5-flash.md','docs/flash-packages.md',
+    'examples/flash-mi50.json','docs/mi50.md','tools/flash-qualify.mjs',
     'notices/LICENSE-node','notices/LICENSE-shaderc','notices/LICENSE-llama.cpp','notices/LICENSE-jsonhpp',
     'examples/flash-lab.json','tools/flash-plan.mjs','tools/flash-trial.mjs','tools/flash-split.mjs',
     'tools/watch-flash.mjs','tools/verify-flash.mjs','runtime/wan/plan.mjs','runtime/helper.mjs'];
@@ -152,6 +153,9 @@ test('the listed files and their imports are enough to start the Flash command',
   assert.match(stdout,/flash-trial.mjs probe/);
   const cli=await promisify(execFile)(process.execPath,['tools/gpu-cli.mjs','flash','--help'],{cwd:root});
   assert.match(cli.stdout,/flash-trial.mjs probe/);
+  assert.match(cli.stdout,/--relay/);
+  const qualify=await promisify(execFile)(process.execPath,['tools/gpu-cli.mjs','flash','qualify','--help'],{cwd:root});
+  assert.match(qualify.stdout,/--pci/);
 });
 
 test('Flash smoke checks are limited to offline CPU, placement and CLI help',()=>{

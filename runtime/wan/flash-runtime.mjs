@@ -14,6 +14,7 @@ import {checkFlashManifest,flashMoveEnv} from './flash-experts.mjs';
 import {flashCodec} from './flash-codec.mjs';
 import {flashSession,flashLinkSession,flashHandshake,serveFlashHop,flashPipeReader} from './flash-chain.mjs';
 import {flashWaitMs} from './flash-enrolled.mjs';
+import {checkFlashQualification} from './flash-qualification.mjs';
 import {planFlashDistributed} from './flash-placement.mjs';
 import {checkFiles,hashThreads} from './flash-hash.mjs';
 import {reader,validateReply} from './transport.mjs';
@@ -31,8 +32,17 @@ import {listenChain,dialChain} from './chain-tls.mjs';
 const deadline=600000;
 const hash=b=>createHash('sha256').update(b).digest('hex');
 
+// FLE1 acknowledges only the local frame count. An enrolled relay worker
+// waits for FLC2 after *all* sites drain and the decoder checks the report.
+function relayCompletion(frames) {
+  const frame=Buffer.alloc(16);
+  frame.write('FLC2');
+  frame.writeUInt32LE(frames,4);
+  return frame;
+}
+
 export function flashRoute(snapshot,options) {
-  const plan=planFlashDistributed(snapshot);
+  const plan=planFlashDistributed(snapshot,options);
   if(!plan.fits) throw Error('No Flash route within budget. Check per-device shortages with flash-plan.');
   const session=flashSession(plan,options);
   return {plan,session};
@@ -450,10 +460,11 @@ export async function runFlashSite(config,snapshot,options,dependencies={}) {
   // ownership can impose different local memory ceilings.
   const key=flashReservationKey(owner,session,config,snapshot.sites[0]);
   return pool.use(owner,key,resident,
-    slot=>runSite(config,snapshot,options,dependencies,resident?slot:undefined));
+    slot=>runSite(config,snapshot,options,dependencies,resident?slot:undefined),
+    session.relay?Object.values(config.workers):undefined);
 }
 
-async function runSite(config,snapshot,options,{path,again,loadOnly=false,verify=verifyFlashSite,probe=flashProbe,open=openStage,drive=decode},resident) {
+async function runSite(config,snapshot,options,{path,paths,qualification,again,loadOnly=false,verify=verifyFlashSite,probe=flashProbe,open=openStage,drive=decode},resident) {
   const {plan,session}=flashRoute(snapshot,options);
   const index=session.sites.findIndex(s=>s.id===config.site);
   if(index<0) throw Error('This site has no assigned Flash stages');
@@ -461,17 +472,24 @@ async function runSite(config,snapshot,options,{path,again,loadOnly=false,verify
   const local=plan.devices.filter(d=>d.site===config.site);
   hashThreads(config.hashThreads);
   if(path) {
-    if(session.sites.length!==2||config.listen||config.next) throw Error('An enrolled Flash route has two sites and no TLS endpoints of its own');
+    if((!session.relay&&session.sites.length!==2)||config.listen||config.next)
+      throw Error('An enrolled Flash route has two sites or an approved relay and no TLS endpoints of its own');
+    if(session.relay&&!index&&(!Array.isArray(paths)||paths.length!==session.sites.length-1||paths[0]!==path||
+       new Set(paths.map(p=>p.socket)).size!==paths.length)) throw Error('Missing or duplicate enrolled Flash connections');
+  } else if(session.relay&&!loadOnly) {
+    throw Error('A Flash relay requires enrolled workers and the registration server');
   } else if(!loadOnly&&(Boolean(config.listen)!==(index>0)||Boolean(config.next)!==(index+1<session.sites.length)))
     throw Error('Incorrect TLS endpoints for this position');
   for(const peer of loadOnly?[]:[config.listen,config.next]) {
     if(/^(linux|coordinator)\.moenet\.test$/i.test(peer?.clientName??peer?.servername)&&!peer.peerSha256)
       throw Error('Pin the exact Flash peer certificate for a shared name');
   }
-  const signal=path?.signal;
+  const signal=paths?AbortSignal.any(paths.map(p=>p.signal)):path?.signal;
   const checkLink=()=>{
-    path?.signal?.throwIfAborted();
-    if(path?.socket.destroyed) throw Error('GPU site connection closed');
+    for(const p of paths??(path?[path]:[])) {
+      p.signal?.throwIfAborted();
+      if(p.socket.destroyed) throw Error('GPU site connection closed');
+    }
   };
   checkLink();
   // Reuse only the already checked, loaded allocation. Its VRAM is no
@@ -484,6 +502,7 @@ async function runSite(config,snapshot,options,{path,again,loadOnly=false,verify
     checkLink();
     const {workers,gpus,inventory,caps}=await probe({...config,devices:local.map(d=>d.deviceId)},index===0,signal);
     budgets=checkFlashBudget(local,workers,gpus,inventory,caps);
+    await checkFlashQualification({config,workers,gpus,signal,qualification});
     if(index===0) binding=flashCoordinatorOptions(config,session,flashDecoderBinding(local[0],gpus),workers,gpus);
     specs=local.map(d=>flashStageSpec(plan,session,d,workers,manifest,config.modelDir,config.threads));
   }
@@ -532,10 +551,20 @@ async function runSite(config,snapshot,options,{path,again,loadOnly=false,verify
       if(path) {
         checkLink();
         await path.ready?.();
+        if(paths) {
+          for(const p of paths) p.used=true;
+          const relays=await Promise.all(paths.map(async(p,i)=>{
+            await flashHandshake(session,0,null,p.socket,deadline,()=>p.read,i+1);
+            p.begun=true;
+            return {socket:p.socket,read:p.read,format:flashLinkSession(session,p.kind).format};
+          }));
+          active=flashLinkSession(session,path.kind);
+          return {active,links:{relays,leave:error=>Promise.all(paths.map(p=>p.leave(error.part)))}};
+        }
         path.used=true;
         if(index) up=path.socket;else down=path.socket;
       } else if(config.next) down=await dialChain(config.next);
-      const links=await flashHandshake(session,index,up,down,...(path?[index?path.waitMs??flashWaitMs:undefined,()=>path.read]:[]));
+      const links=await flashHandshake(session,index,up,down,...(path?[index?path.waitMs??flashWaitMs:undefined,()=>path.read,index]:[]));
       if(path) path.begun=true;
       // Nobody measures a private link, so both ends keep the exact values there.
       active=path?flashLinkSession(session,path.kind):typeof session.format==='string'?session:{...session,format:'float32'};
@@ -545,11 +574,22 @@ async function runSite(config,snapshot,options,{path,again,loadOnly=false,verify
     };
     const linked=r=>{
       if(!path) return r;
-      const {class:kind,reason,rttMs}=path.link;
-      return {...r,link:{class:kind,reason,rttMs,format:active.format}};
+      const links=(paths??[path]).map(p=>{
+        const {class:kind,reason,rttMs}=p.link;
+        return {class:kind,reason,rttMs,format:flashLinkSession(session,p.kind).format};
+      });
+      return {...r,link:links[0],...(paths&&{links})};
     };
     if(!index) {
       result=linked(await drive(config,session,manifest,connect,stages,local,budgets,binding,signal,resident));
+      if(paths) {
+        checkLink();
+        if(flashShort(config,result)) await Promise.all(paths.map(p=>p.leave('decoder')));
+        else {
+          const ok=relayCompletion(result.route.frames);
+          await Promise.all(paths.map(p=>limit(send(p.socket,ok),deadline)));
+        }
+      }
     }
     else do {
       const {stages:own,settle}=turn(stages,broken);
@@ -557,8 +597,11 @@ async function runSite(config,snapshot,options,{path,again,loadOnly=false,verify
       result=undefined;
       try {
         const {links}=await connect();
-        result=linked({allocations,route:await serveFlashHop(active,index,links,own)});
+        const route=await serveFlashHop(active,index,links,own);
+        if(session.relay&&!(await limit(path.read(16),deadline)).equals(relayCompletion(route.frames)))
+          throw Error('Missing Flash relay completion');
         await path?.drain();
+        result=linked({allocations,route});
       } catch(e) {failure=e;}
       up?.destroy();
       if(again) await settle();
@@ -571,6 +614,7 @@ async function runSite(config,snapshot,options,{path,again,loadOnly=false,verify
     up?.destroy();
     // Before its handshake a worker keeps waiting, so it needs no reason.
     const left=down&&path&&problem?path.leave(problem.part):down?.destroy();
+    if(paths) await Promise.all(paths.filter(p=>p.used).map(p=>problem?p.leave(problem.part):p.socket.destroy()));
     await listener?.close();
     const exits=resident?[]:await Promise.all(stages.map(s=>s.close()));
     await left;

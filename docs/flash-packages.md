@@ -35,6 +35,8 @@ The worker stays in `bin`. The coordinator uses its own six files in `bin/cuda`.
 
 ## Serve a two-site trial
 
+For multiple remote sites follow the [outbound relay guide](mistral-5-flash.md#outbound-only-flash-relay). Use matching relay-capable builds everywhere. Each remote enrolls once and dials the same port. A new MI50 needs a gfx906 HIP build and [offline qualification](mi50.md#first-flash-trial-on-a-shared-linux-host) before enrollment. The packaged command is `./moenet flash qualify local.json --state "$STATE" --pci "$PCI"`. Check the backend inventory first. A build targeting gfx1201 alone cannot qualify gfx906.
+
 Use the existing enrollment and private state directory. A server predating Flash needs one upgrade. Wait for any Nano session to finish and release its cards. Only one server may own a state directory and port. A new coordinator needs OpenSSL 3 or 4 on PATH or the Windows Git installation. A Linux site can host registration. The Flash decoder in this trial requires Windows.
 
 On Windows, choose the bind address and port available to the enrolled Linux worker. This example listens on every IPv4 interface. Restrict the firewall to the intended peers.
@@ -66,7 +68,7 @@ Use a fresh report name for each step. The offline load only verifies the local 
 .\moenet.cmd flash run route.json local.json --state "$STATE" --out coordinator.json --wait
 ~~~
 
-The coordinator returns after admission by default. `--wait` follows the request ID until the report closes and exits with an error on failure or incomplete capacity coverage. `list` exposes the latest `flashRun` status. Inspect `completed` in the private coordinator report. `release CODE` disconnects an idle Flash worker without revoking its certificate. A new request needs a new worker invocation.
+The coordinator returns after admission by default. `--wait` follows the request ID until the report closes and exits with an error on failure or incomplete capacity coverage. `list` exposes the latest `flashRun` status. Inspect `completed` in the private coordinator report. Workers normally reconnect with their cards loaded. Wait for all selected workers to be ready before starting a fresh request. `release CODE` disconnects an idle worker without revoking its certificate. Released workers and those started with `--once` need a new invocation.
 
 `probe --state DIR` includes saved VRAM limits. Enrolled runs enforce the tighter of the operator budget and the trial configuration. Use available memory by default. Avoid concurrent launches from different state directories on the same physical card. Cross-enrollment collision detection relies on Linux boot IDs and PCI identities. Each side still checks the actual device and free memory at startup.
 
