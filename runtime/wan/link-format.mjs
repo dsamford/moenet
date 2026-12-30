@@ -3,11 +3,15 @@
 // request, so the coordinator can change it between two requests.
 //   bf16: the upper half of a float32, rounded to nearest, ties to even.
 //   int8: one float32 scale (largest magnitude / 127) for 32 neighboring
-//         values of one stream, codes rounded to nearest, ties to even.
+//         values of one stream, codes rounded to nearest, ties to even. A
+//         block that would need a subnormal scale (all values below 1.5e-36)
+//         is sent as zeros with scale zero.
 // Both round. Only float32 keeps the bytes of the native frame.
 import {replySize} from './network.mjs';
 
 const width=3072,block=32,round=Math.fround;
+// Below this a float32 loses digits, and largest/scale could pass 127.
+const smallest=2**-126;
 // The number is the last byte of the frame header. A later step, such as
 // lossless coding on top of int8, takes the next free number.
 const numbers={float32:0,bf16:1,int8:2};
@@ -84,10 +88,10 @@ export function packFrame(frame,format,tail=false) {
       if(a>most) most=a;
       finite+=a*0;
     }
-    const scale=round(most/127);
+    let scale=round(most/127);
     if(finite!==0||round(scale*127)===Infinity) bad();
+    if(scale<smallest) scale=0;
     scales[k]=scale;
-    // An all-zero block, or values so small that the scale is zero.
     if(scale===0) {
       codes.fill(0,at,at+=block);
       continue;

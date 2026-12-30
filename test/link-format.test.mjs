@@ -40,7 +40,9 @@ function sample(rows,tail) {
   set(0,2,i=>i===0?1e-44:0);                         // The scale becomes zero.
   set(0,3,i=>i===3?1e38:i*1e-3);                     // One huge value takes the block.
   set(0,4,i=>-127-(i===9?1:0)/1024);
-  set(0,5,i=>i%2?2**-130:-(2**-131));                // Subnormal values and scale.
+  set(0,5,i=>i%2?2**-130:-(2**-131));                // A subnormal scale: sent as zeros.
+  set(0,6,i=>(i%2?-170:i)*2**-149);                  // Its rounded scale would give code -170.
+  set(0,7,i=>(i-16)*127*2**-130);                    // The smallest scales that are kept.
   if(S===3) {
     set(1,0,i=>1e6+i);                               // Next to an all-zero stream.
     set(2,95,i=>(i-16)*2**-9);
@@ -57,7 +59,8 @@ function plainInt8(x,S) {
   const codes=[],scales=[],back=new Float32Array(x.length);
   for(let row=0;row<x.length/(S*E);row++) for(let s=0;s<S;s++) for(let b=0;b<E/32;b++) {
     const at=Array.from({length:32},(_,i)=>(row*E+b*32+i)*S+s);
-    const scale=f32(Math.max(...at.map(i=>Math.abs(x[i])))/127);
+    let scale=f32(Math.max(...at.map(i=>Math.abs(x[i])))/127);
+    if(scale<2**-126) scale=0;
     scales.push(scale);
     for(const i of at) {
       const code=scale?nearest(f32(x[i]/scale)):0;
@@ -107,10 +110,37 @@ for(const tail of [false,true]) test('packed values equal the definition bit for
 });
 
 test('packed bytes stay the same between releases',()=>{
-  // Also produced by the C++ reference that the accuracy tests used.
+  // Also produced by a separate C++ program.
   const frame=Buffer.concat([head(4),Buffer.from(sample(4,false).buffer)]);
-  assert.equal(sha(packFrame(frame,'int8').subarray(16)),'9a3f23e06aae8a3f09bb8275c8c2c5d130792fe56c068a92d0091a6e35dac5da');
-  assert.equal(sha(packFrame(frame,'bf16').subarray(16)),'d15eec3e10ef306e93662c5d06ece5eda74a68831410cff26e0fa8827cda6eda');
+  assert.equal(sha(packFrame(frame,'int8').subarray(16)),'bd8ffcfe15c5665bcddc237a5332c436378d89a3cfb06b2eea56d33e2027b0ba');
+  assert.equal(sha(packFrame(frame,'bf16').subarray(16)),'105a94717933888f0ec201bc550b69995f645e7a7118c3923ad03ba0e4e6c992');
+});
+
+test('the largest value of a block always gets code 127',()=>{
+  // Random mantissas over every exponent a scale can have, and both sides of
+  // the smallest and the largest one.
+  const S=3,x=new Float32Array(16*S*E),n=x.length/32,bits=new Uint32Array(x.buffer),low=127*2**-126,most=3.4028e38;
+  let s=99;
+  const next=()=>s=(Math.imul(s,1664525)+1013904223)>>>0;
+  for(let round=0;round<40;round++) {
+    const frame=Buffer.concat([head(16),Buffer.alloc(x.length*4)]);
+    for(let k=0;k<n;k++) {
+      const row=Math.floor(k/(S*E/32)),stream=Math.floor(k/(E/32))%S,b=k%(E/32),at=i=>(row*E+b*32+i)*S+stream;
+      for(let i=0;i<32;i++) x[at(i)]=0;
+      const i=next()>>>27,exponent=1+(next()>>>8)%253;
+      bits[at(i)]=((next()&0x80000000)|(exponent<<23)|(next()>>>9))>>>0;
+      if(k%64===0) x[at(i)]=low*(1+((next()>>>8)-2**23)*2**-44);
+      if(k%64===1) x[at(i)]=-most*(1-(next()>>>8)*2**-44);
+    }
+    Buffer.from(x.buffer).copy(frame,16);
+    const wire=packFrame(frame,'int8').subarray(16),codes=new Int8Array(new Uint8Array(wire.subarray(0,x.length)).buffer),scales=floats(wire.subarray(x.length));
+    for(let k=0;k<n;k++) {
+      let high=0;
+      for(let i=k*32;i<k*32+32;i++) high=Math.max(high,Math.abs(codes[i]));
+      if(high!==(scales[k]?127:0)||(scales[k]&&scales[k]<2**-126)) assert.fail('block '+k+': code '+high+', scale '+scales[k]);
+    }
+    unpackFrame(head(16),wire,'int8');
+  }
 });
 
 test('planted errors in packed frames change the result or are refused',()=>{
