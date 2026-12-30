@@ -254,6 +254,20 @@ test('requests are marked and numbered alike with pipes and with shared memory',
   assert.deepEqual(runs[2],runs[0]);
 });
 
+test('a Flash worker that records nothing does not shift the numbers behind it',native,async t=>{
+  const plain=await pipes(t),on={MNB_EXPERT_FILE:'private',MNB_EXPERT_FRAMES:'1'},numbers=[[],[],[],[]];
+  const s=await site(t,{env:[on,on,{},on]}),sources=[];
+  const observed={first:1,promptTokens:224,recorder:{line(){},expertSource(i,source){numbers[i-1].push(source.stream);sources[i-1]=source;}}};
+  for(let i=0;i<3;i++) {
+    same(await session(s,{observed}),plain);
+    for(const x of sources) x?.finish({status:'ok',finalPosition:243});
+  }
+  await s.close();
+  assert.deepEqual(numbers,[[1,2,3],[1,2,3],[],[1,2,3]]);
+  const starts=s.stages.map(x=>x.diagnostics().split('\n').filter(l=>l.startsWith('MARK 1 ')).length);
+  assert.deepEqual(starts,[3,3,3,3]);
+});
+
 test('the check mode compares both ends of every hand-off',native,async t=>{
   const plain=await pipes(t),s=await site(t,{mode:'check'});
   same(await session(s),plain);

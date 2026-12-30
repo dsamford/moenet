@@ -320,7 +320,9 @@ export async function openStage(bin,spec,session,d,move,signal,onExit,handoff) {
     // The first batch of a request follows. A worker that gets its batches from the one
     // before gets the mark of the stream from there as well, so only the first writes it.
     stream(passed) {
-      if(expert?.begin(source?.recorder,source?.index,source?.promptTokens,passed)) next?.stream(true);
+      const marked=expert?.begin(source?.recorder,source?.index,source?.promptTokens,passed);
+      // A worker that records nothing still hands the mark on.
+      if(passed||marked) next?.stream(true);
     },
     // The worker before got batch `number`.
     expect(number,rows) {
