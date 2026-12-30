@@ -74,7 +74,7 @@ save areas of its queues, in ordinary process memory. When the Linux kernel comp
 because another program asked for memory. The driver then stops all queues of the worker and starts them again. If such a
 stop fails, the driver may reset the card, and a failed reset can need a reboot. moenet therefore starts its GPU programs
 with `HSA_USE_SVM=0` and `HSA_USERPTR_FOR_PAGED_MEM=0`, which put this memory under the driver's control. If you set either
-variable yourself, moenet leaves both alone. `HSA_USE_SVM=1 HSA_USERPTR_FOR_PAGED_MEM=1` is ROCm's default.
+variable yourself, moenet leaves both alone. To turn this off, set `HSA_USE_SVM=1`, and ROCm uses its own defaults.
 
 Measured on two R9700s with ROCm 10.1.0, one session with three requests per run, 16,384 prompt and 512 output tokens each:
 
@@ -86,7 +86,9 @@ Measured on two R9700s with ROCm 10.1.0, one session with three requests per run
 | Both 0 and `HSA_ENABLE_SDMA=0` | 3 | 0, 0, 0 | 487 to 497 | 50.3 to 50.9 |
 
 All tokens and logit hashes were equal. This removes one reason for stopping the queues, not the fault in the driver when a
-stop fails. Other AMD chips and ROCm versions were not tested.
+stop fails. Flash, other AMD chips such as the MI50, and other ROCm versions were not tested. ROCm's source reads
+`HSA_USERPTR_FOR_PAGED_MEM` in every release we looked at from 3.5 to 10.1. `HSA_USE_SVM` is there in 5.7 and later, but not
+in 5.2 and earlier, where it has no effect.
 
 ## Release files
 
