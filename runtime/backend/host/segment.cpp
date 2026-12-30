@@ -4,6 +4,7 @@
 #include "flash.hpp"
 #include "library.hpp"
 #include "../../wan/segment-context.hpp"
+#include "../../wan/handoff.hpp"
 #include <chrono>
 #include <cmath>
 #include <cstdio>
@@ -133,14 +134,16 @@ struct Final {
     }
 };
 
-void serve(const mnb::Session &s,const mnb_segment_desc &d,int first,int layer_count,bool cpu,const Final *tail) {
+void serve(const mnb::Session &s,const mnb_segment_desc &d,int first,int next,int layer_count,bool cpu,const Final *tail) {
     const int rows_limit=int(d.max_rows),drafts=int(d.max_rollback),capacity=int(d.capacity);
     const int prefix=warm_prefix(capacity);
     const size_t width=size_t(d.width)*d.streams;
     std::vector<float> in(rows_limit*width),out(rows_limit*width);
     const uint64_t bytes=s.memory().state;
+    Handoff handoff;
     const bool ahead=send_ahead(); // the backend's rollback window spans batches by itself
-    const uint32_t flags=uint32_t(cpu)|(ahead?cross_batch:0)|(tail?normalized_reply:0)|(rows_limit!=8?uint32_t(rows_limit)<<8:0)|(drafts!=3?uint32_t(drafts)<<16:0);
+    const uint32_t flags=uint32_t(cpu)|(ahead?cross_batch:0)|(tail?normalized_reply:0)|(rows_limit!=8?uint32_t(rows_limit)<<8:0)|(drafts!=3?uint32_t(drafts)<<16:0)|
+        handoff.offer(first,next,rows_limit*width*sizeof(float));
     // Flash uses RDG4 so the supervisor can reject a stale or mismatched worker before the first frame.
     const uint32_t magic=(d.parts & MNB_PART_LOGIT_ROUTER_V1)?0x34474452u:0x33474452u;
     const uint32_t ready[]={magic,uint32_t(layer_count),d.capacity,flags,uint32_t(bytes),uint32_t(bytes>>32)};
@@ -159,8 +162,11 @@ void serve(const mnb::Session &s,const mnb_segment_desc &d,int first,int layer_c
     int end=0,previous=0;
     for(;;) {
         uint32_t h[4];
-        const size_t n=std::fread(h,1,sizeof(h),stdin);
+        size_t n=sizeof(h);
+        if(!handoff.receives()) n=std::fread(h,1,sizeof(h),stdin);
+        else if(!handoff.header(h)) return;
         if(!n && std::feof(stdin) && !std::ferror(stdin)) return;
+        if(n==sizeof(h) && !last && handoff.start(h)) continue;
         stamp(0);
         int pos=0,rows=0;
         require(n==sizeof(h) && h[1]>last && h[2]==uint32_t(first) && decode_window(h[0],h[3],capacity,pos,rows),
@@ -171,17 +177,21 @@ void serve(const mnb::Session &s,const mnb_segment_desc &d,int first,int layer_c
         require(pos==0 || seed || (previous>0 && back>=0 && back<=drafts && (ahead || back<previous)),
                 "segment position skips or exceeds retained history");
         const size_t count=size_t(rows)*width;
-        require(std::fread(in.data(),sizeof(float),count,stdin)==count,"truncated segment payload");
+        if(handoff.receives()) {
+            handoff.take(in.data(),count);
+            if(handoff.echoes()) {send_all(h,sizeof(h)); send_all(in.data(),count*sizeof(float));}
+        } else require(std::fread(in.data(),sizeof(float),count,stdin)==count,"truncated segment payload");
         stamp(1);
         const auto start=std::chrono::steady_clock::now();
-        require(finite(in,count),"nonfinite segment input");
+        require(handoff.receives() || finite(in,count),"nonfinite segment input");
         stamp(2);
         if(pos==0) s.ok(s.lib.segment_reset(s.seg));
         else if(seed) s.ok(s.lib.segment_seek(s.seg,uint32_t(pos)));
         else if(back) s.ok(s.lib.segment_rollback(s.seg,uint32_t(pos)));
         s.decode(uint32_t(pos),uint32_t(rows),in.data(),out.data());
         stamp(3);
-        require(finite(out,count),"invalid segment output");
+        // A hand-off checks every value while it copies.
+        require(handoff.sends() || finite(out,count),"invalid segment output");
         size_t produced=count;
         if(tail) {
             tail->apply(out.data(),size_t(rows));
@@ -190,9 +200,10 @@ void serve(const mnb::Session &s,const mnb_segment_desc &d,int first,int layer_c
         }
         if(timing) std::fprintf(stderr,"MOENET_GPU_SEGMENT %u %d %d %.3f\n",h[1],pos,rows,
             std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-start).count());
+        if(handoff.sends()) handoff.give(h,out.data(),produced);
         stamp(4);
         send_all(h,sizeof(h));
-        send_all(out.data(),produced*sizeof(float));
+        if(!handoff.sends() || handoff.echoes()) send_all(out.data(),produced*sizeof(float));
         require(!std::fflush(stdout),"reply failed");
         stamp(5);
         if(trace) std::fprintf(stderr,"MOENET_GPU_HOP %u %d %lld %lld %lld %lld %lld %lld\n",h[1],rows,at[0],at[1],at[2],at[3],at[4],at[5]);
@@ -306,7 +317,8 @@ int run(int argc,char **argv) {
         static_cast<unsigned long long>(m.weights),static_cast<unsigned long long>(m.state));
     std::fprintf(stderr,"MOENET_GPU_MEMORY WEIGHTS %llu STATE %llu SCRATCH %llu HOST %llu\n",static_cast<unsigned long long>(m.weights),
         static_cast<unsigned long long>(m.state),static_cast<unsigned long long>(m.scratch),static_cast<unsigned long long>(m.host));
-    serve(s,d,first,part.end-part.begin,cpu,final_step.get());
+    const int next=part.end>=(flash?mnb::flash_count:route_count)?0:flash?mnb::flash_blocks[part.end]:routed[part.end];
+    serve(s,d,first,next,part.end-part.begin,cpu,final_step.get());
     return 0;
 }
 }
