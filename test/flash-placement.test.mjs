@@ -50,6 +50,21 @@ test('context and per-card limits constrain assignments even when aggregate spac
   assert.throws(()=>planFlash({devices:[...devices,{id:'Vulkan8',freeBytes:-1}]}));
 });
 
+test('Flash prices native FP32 state slots and a separate full 16-row convolution ring',()=>{
+  const devices=cards(52,52,52,52,52),context=32768;
+  for(const rollback of [3,7]) {
+    const p=planFlash({devices,context,rollback});
+    assert.ok(p.fits);
+    const matrix=(rollback+2)*40*128*64;
+    const ring=(rollback+16+4)*28160;
+    const kv=context*(2*256+128)*2;
+    for(const d of p.devices) {
+      assert.equal(d.stateBytes,d.recurrentLayers*4*(matrix+ring)+d.attentionLayers*kv);
+      assert.equal(d.budgetBytes,d.freeBytes);
+    }
+  }
+});
+
 import {flashCodec} from '../runtime/wan/flash-codec.mjs';
 import {openHeader,wireSize} from '../runtime/wan/link-format.mjs';
 test('Flash uses the same link encodings with its own geometry, never the Nano byte count',()=>{
@@ -74,7 +89,7 @@ test('Flash uses the same link encodings with its own geometry, never the Nano b
 
 test('one extra GPU sizing includes layer fragmentation and reproduces a valid whole-layer layout',()=>{
   const example=JSON.parse(readFileSync(new URL('../examples/flash-capacity.json',import.meta.url)));
-  for(const [context,mtp,minimum] of [[32768,true,33560478144],[1048576,true,69420065376],[1048576,false,61864506752]]) {
+  for(const [context,mtp,minimum] of [[32768,true,33567072704],[1048576,true,69436551776],[1048576,false,61880993152]]) {
     const options={...example,context,mtp};
     const p=planFlash(options);
     assert.equal(p.fits,false);
@@ -116,7 +131,7 @@ test('independent workers retain local GPU identities, whole layers and per-site
   const plan=planFlash(snapshot);
   assert.equal(plan.availableBytes,295*2**30);
   assert.ok(!plan.fits&&!plan.executionEnabled);
-  assert.equal(plan.closest.shortageBytes,778428576);
+  assert.equal(plan.closest.shortageBytes,788320416);
   const move=plan.closest.expertMove;
   assert.equal(move.experts,128);
   assert.equal(move.bytes,128*11698176);

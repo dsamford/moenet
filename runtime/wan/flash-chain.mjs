@@ -1,0 +1,189 @@
+// One authenticated, ordered route per request. The placement and TLS names
+// are local policy. No commands, paths or model data arrive in the handshake.
+import {createHash,randomBytes} from 'node:crypto';
+import {batchRows,contextSize,gpuDraftWindow} from './context.mjs';
+import {lanes,pipelineDepth} from './lanes.mjs';
+import {linkFormat,openHeader} from './link-format.mjs';
+import {reader,validateReply} from './transport.mjs';
+import {limit,send} from './peer.mjs';
+import {flashCodec} from './flash-codec.mjs';
+import {flashGeometry,flashId,flashRevision} from './flash-model.mjs';
+import {expertRanges} from './flash-experts.mjs';
+
+const hash=value=>createHash('sha256').update(value).digest();
+const digest=/^[a-f0-9]{64}$/;
+const count=36;
+
+export function flashSession(plan,{manifestSha256,rows=8,pipeline=5,format='float32',epoch}={}) {
+  if(plan?.model!==flashId||!plan.fits||!plan.returnHead||!plan.mtp||
+     !digest.test(manifestSha256)||typeof manifestSha256!=='string'||
+     !Number.isSafeInteger(epoch)||epoch<1||pipelineDepth(pipeline)<2)
+    throw Error('Expected a feasible Flash MTP plan, manifest, pipeline and route epoch');
+  const context=contextSize(plan.context),rollback=gpuDraftWindow(plan.rollback);
+  batchRows(rows,context);
+  linkFormat(format);
+  const owners=new Map(),sites=[];
+  for(const d of plan.devices) {
+    if(!Number.isSafeInteger(d.spareBytes)||d.spareBytes<0||
+       !/^[A-Za-z0-9][A-Za-z0-9._-]{0,62}$/.test(d.site)||!/^Vulkan(0|[1-9]\d{0,4})$/.test(d.deviceId))
+      throw Error('Invalid Flash GPU identity or budget');
+    if(sites.at(-1)?.id!==d.site) {
+      if(owners.has(d.site)) throw Error('A worker site must be contiguous');
+      owners.set(d.site,true);
+      sites.push({id:d.site,cards:[]});
+    }
+    const cards=sites.at(-1).cards;
+    if(cards.length>=8) throw Error('Too many GPUs on a Flash worker');
+    cards.push({id:d.id,first:d.firstLayer,last:d.lastLayer,backend:d.worker?.backend??null,
+      arch:d.worker?.arch??null,pci:d.pci??null});
+  }
+  if(sites.length<2||sites[0].cards.length!==1) throw Error('Expected coordinator and worker sites');
+  // Validate every split, coverage and site-qualified device before committing.
+  const ranges=Array.from({length:count},(_,i)=>expertRanges(plan,i+1).map(r=>[r.device,r.firstExpert,r.experts]));
+  const route={version:1,model:flashId,revision:flashRevision,manifestSha256,epoch,context,
+    rows,pipeline,format,rollback,mtpDepth:flashGeometry.mtpDepth,sites,ranges};
+  return {...route,fingerprint:hash(JSON.stringify(route)).toString('hex')};
+}
+
+// A fresh nonce traverses all sites before the coordinator sees an ACK.
+// The authenticated peer at each end must agree on the edge ordinal too.
+export async function flashHandshake(session,index,up,down,timeout=600000) {
+  const {fingerprint,...identity}=session;
+  if(fingerprint!==hash(JSON.stringify(identity)).toString('hex')) throw Error('Modified Flash session');
+  if(!session.sites[index]||Boolean(up)!==(index!==0)||Boolean(down)!==(index+1<session.sites.length))
+    throw Error('Incorrect Flash chain endpoints');
+  for(const socket of [up,down].filter(Boolean)) {
+    if(!socket.authorized||socket.alpnProtocol!=='moenet-chain/1'||socket.getProtocol()!=='TLSv1.3')
+      throw Error('Flash links require authenticated chain TLS');
+  }
+  const readUp=up&&reader(up,true),readDown=down&&reader(down,true);
+  const msg=(tag,edge,nonce)=>Buffer.concat([Buffer.from(tag),Buffer.from([edge]),
+    Buffer.from(session.fingerprint,'hex'),nonce]);
+  try {
+    let nonce=randomBytes(16);
+    if(up) {
+      const hello=await limit(readUp(53),timeout);
+      nonce=hello.subarray(37);
+      if(!hello.equals(msg('FLH1',index,nonce))) throw Error('Flash route or manifest mismatch');
+    }
+    if(down) {
+      await limit(send(down,msg('FLH1',index+1,nonce)),timeout);
+      const ack=await limit(readDown(53),timeout);
+      if(!ack.equals(msg('FLA1',index+1,nonce))) throw Error('Flash downstream route mismatch');
+    }
+    if(up) await limit(send(up,msg('FLA1',index,nonce)),timeout);
+    return {readUp,readDown,up,down};
+  } catch(e) {up?.destroy(); down?.destroy(); throw e;}
+}
+
+// Canonical MSG1/MSG2 windows, strict sequence and MTP rollback to the
+// accepted prefix of the last verification batch. No gaps or mid-run reset.
+export function flashCursor(session) {
+  let sequence=0,end=0,last=0;
+  return h=>{
+    if(!Buffer.isBuffer(h)||h.length!==16) throw Error('Invalid Flash frame');
+    const magic=h.readUInt32LE(),wide=magic===0x3247534d,packed=h.readUInt32LE(12);
+    const pos=wide?packed>>>6:packed>>>16,rows=wide?(packed&63)+1:packed&65535;
+    if((!wide&&magic!==0x3147534d)||wide!==(pos>=65536)||h.readUInt32LE(8)!==3||
+       h.readUInt32LE(4)!==sequence+1||rows<1||rows>session.rows||pos+rows>session.context||
+       pos>end||pos<end-session.rollback||(sequence&&pos<=last))
+      throw Error('Invalid Flash sequence, window or rollback');
+    sequence++; last=pos; end=pos+rows;
+    return {seq:sequence,pos,rows};
+  };
+}
+
+function stop(seq) {
+  const b=Buffer.alloc(16);
+  b.write('FLE1');b.writeUInt32LE(seq,4);
+  return b;
+}
+
+// Half-closing the native request stream must not cancel pending replies.
+export const flashPipeReader=pipe=>reader({
+  [Symbol.asyncIterator]:()=>pipe.iterator({destroyOnReturn:false})
+},true);
+
+// Each GPU has an independent in-order lane. The coordinator can have several
+// prompt frames in flight. Only the final site normalizes the return stream.
+// Intermediate sites relay the encoded reply unchanged to avoid rounding twice.
+export async function serveFlashHop(session,index,links,stages,{pipe,timeout=600000}={}) {
+  const {up,down,readUp,readDown}=links,source=up??pipe;
+  const queues=lanes(),cursor=flashCursor(session),tx=queues.lane(),rx=queues.lane(),reply=queues.lane();
+  const input=readUp??flashPipeReader(pipe),pending=new Set();
+  const last=!down;
+  let frames=0,sent=0,received=0;
+  const abort=error=>{
+    queues.fail(error);
+    source.destroy();down?.destroy();
+  };
+  const wait=p=>limit(p,timeout);
+  const bound=job=>queues.guard(wait(job));
+  const local=stages.map((stage,i)=>{
+    const run=queues.lane();
+    return (previous,info)=>run(async()=>{
+      const frame=await previous;
+      const expected=Buffer.from(frame.subarray(0,16));
+      const result=await wait(stage.forward(frame,info));
+      const tail=last&&i===stages.length-1;
+      validateReply(expected,result,flashCodec.wireSize(info.rows,tail,'float32'));
+      return result;
+    });
+  });
+  try {
+    const cards=session.sites[index].cards;
+    if(stages.length!==cards.length||stages.some((s,i)=>s.id!==cards[i].id))
+      throw Error('Incorrect local Flash stage order');
+    for(;;) {
+      if(pending.size>=session.pipeline) await Promise.race(pending);
+      const raw=await bound(input(16,!up));
+      if(!raw||(up&&raw.equals(stop(frames)))) break;
+      const {head,format}=openHeader(raw);
+      if(format!==(up?session.format:'float32')) throw Error('Wrong Flash request format');
+      const info=cursor(head);
+      const bytes=flashCodec.wireSize(info.rows,false,format);
+      const body=await bound(input(bytes-16));
+      const frame=flashCodec.unpackFrame(head,body,info.rows,false,format);
+      validateReply(head,frame,flashCodec.wireSize(info.rows,false,'float32'));
+      received+=bytes;
+      frames++;
+      const output=local.reduce((p,stage)=>stage(p,info),Promise.resolve(frame));
+      const written=tx(async()=>{
+        const result=await output;
+        if(!down) return flashCodec.packFrame(result,info.rows,true,session.format);
+        const request=flashCodec.packFrame(result,info.rows,false,session.format);
+        await wait(send(down,request));
+        sent+=request.length;
+      });
+      const returning=rx(async()=>{
+        const end=await written;
+        if(last) return end;
+        const header=await wait(readDown(16));
+        const ack=openHeader(header);
+        if(!ack.head.equals(head)||ack.format!==session.format) throw Error('Wrong Flash reply or order');
+        const n=flashCodec.wireSize(info.rows,true,session.format);
+        const data=await wait(readDown(n-16));
+        received+=n;
+        if(up) return Buffer.concat([header,data]);
+        const result=flashCodec.unpackFrame(ack.head,data,info.rows,true,session.format);
+        validateReply(head,result,flashCodec.wireSize(info.rows,true,'float32'));
+        return result;
+      });
+      const done=reply(async()=>{
+        const result=await returning;
+        await wait(send(source,result));
+        sent+=result.length;
+      });
+      pending.add(done);
+      done.then(()=>pending.delete(done),abort);
+    }
+    await Promise.all(pending);
+    if(!frames) throw Error('Empty Flash session');
+    if(down) {
+      await wait(send(down,stop(frames)));
+      if(!(await wait(readDown(16))).equals(stop(frames))) throw Error('Incomplete Flash drain');
+    }
+    if(up) await wait(send(up,stop(frames)));
+    return {frames,sent,received};
+  } catch(e) {abort(e); throw queues.error;}
+}

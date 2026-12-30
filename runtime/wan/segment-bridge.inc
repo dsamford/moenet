@@ -19,6 +19,14 @@ extern "C" __declspec(dllexport) size_t moenet_cache_bytes(const llama_context *
     for(const auto &item: llama_get_memory_breakdown(ctx)) bytes+=item.second.context;
     return bytes;
 }
+#ifdef MOENET_FLASH
+extern "C" __declspec(dllexport) size_t moenet_compute_bytes(const llama_context *ctx) {
+    // b13735 attributes shared scheduler buffers to the parent only.
+    size_t bytes=0;
+    for(const auto &item: llama_get_memory_breakdown(ctx)) bytes+=item.second.compute;
+    return bytes;
+}
+#endif
 // b13735's hybrid memory reserves attention, indexer and recurrent slots
 // together. Apply just the metadata in bounded chunks over cleared buffers.
 // No synthetic history is evaluated, sampled or used by a real request.
@@ -143,6 +151,10 @@ int feeds=0,captures=0;
 // contexts, so later batches can enter the chain before a reply arrives.
 int phase=0;
 int span_end(int first) {
+#ifdef MOENET_FLASH
+    // Flash admits only compact, chained, one-file-per-group sessions.
+    return chain && first==3 ? moenet_native::tail_first-1 : -1;
+#else
     switch(first) {
         // In a chain the first worker also owns the dense block between
         // the first two routed spans. Its seven routed IDs stay unchanged.
@@ -152,11 +164,12 @@ int span_end(int first) {
         case 29: return 37;
         default: return -1;
     }
+#endif
 }
 size_t stream_bytes(ggml_tensor *t,bool hidden=false) {
     const int width=hidden?moenet_native::hidden_width:moenet_native::stream_width;
     if(!ggml_is_contiguous(t)||t->type!=GGML_TYPE_F32||t->ne[0]!=(hidden?width:3)||
-       t->ne[1]!=(hidden?batch_rows:3072*batch_rows)||
+       t->ne[1]!=(hidden?batch_rows:moenet_native::hidden_width*batch_rows)||
        ggml_nbytes(t)!=sizeof(float)*width*batch_rows||!t->data) fail("invalid Nano stream shape");
     return ggml_nbytes(t);
 }
@@ -168,7 +181,7 @@ void feed_streams(ggml_tensor *dst,int ith,int,void *) {
 void capture_streams(ggml_tensor *dst,int ith,int,void *) {
     if(ith) return;
     if(!result_rows||captures++||feeds!=(phase==1?0:1)) fail("invalid segment exit");
-    std::memcpy(result_rows,dst->src[0]->data,stream_bytes(dst->src[0],worker_first==38));
+    std::memcpy(result_rows,dst->src[0]->data,stream_bytes(dst->src[0],worker_first==moenet_native::tail_first));
     static_cast<float *>(dst->data)[0]=0.f;
 }
 Link &coordinator_link() {
@@ -208,6 +221,9 @@ void span_forward(ggml_tensor *dst,int ith,int,void *tag) {
 // loader or scheduler cannot advertise a guard through this bridge alone.
 int moenet_model_guard_version();
 int moenet_context_guard_version();
+#ifdef MOENET_FLASH
+extern "C" __declspec(dllexport) int moenet_flash_width() {return moenet_native::hidden_width;}
+#endif
 extern "C" __declspec(dllexport) int moenet_gpu_guard_version() {
     return moenet_model_guard_version()==1 && moenet_context_guard_version()==1 ? 1 : 0;
 }
@@ -246,10 +262,10 @@ extern "C" __declspec(dllexport) bool moenet_returns_head() {return normalized;}
 // The final dense layers use a separate GGUF and memory context on the
 // last worker. They consume no routed IDs and no other shard may claim them.
 extern "C" __declspec(dllexport) void moenet_tail_worker() {
-    if(!normalized || coordinator || worker_last!=37) fail("invalid tail worker");
+    if(!normalized || coordinator || worker_last!=moenet_native::tail_first-1) fail("invalid tail worker");
     shard_first=shard_last=-1;
-    worker_first=38;
-    worker_last=39;
+    worker_first=moenet_native::tail_first;
+    worker_last=moenet_native::trunk_blocks-1;
 }
 // A strict worker may own only an intersection with this V4 file. Reapply
 // the same selection before building or executing each persistent context.
@@ -332,7 +348,7 @@ extern "C" __declspec(dllexport) void moenet_collect(int pos,int rows,float *str
     sent.pop_front();
 }
 bool moenet_worker() { return worker_first>0; }
-bool moenet_normalizes() { return worker_first==38; }
+bool moenet_normalizes() { return worker_first==moenet_native::tail_first; }
 bool moenet_project_only() { return normalized && coordinator; }
 bool moenet_compact() { return (coordinator||moenet_worker()) && std::getenv("MOENET_COMPACT")!=nullptr; }
 bool moenet_head() { return phase==1; }
@@ -347,16 +363,16 @@ int moenet_span_end(int layer) {
     if(!coordinator) return -1;
     // The loader and the graph skip the same interval. The coordinator
     // exchanges a single MSG1 frame pair with the chain at block 3.
-    if(chain) return layer==3?(normalized?39:37):-1;
+    if(chain) return layer==3?(normalized?moenet_native::trunk_blocks-1:moenet_native::tail_first-1):-1;
     return span_end(layer);
 }
 
 ggml_tensor *moenet_segment_input(ggml_context *ctx,int rows,ggml_tensor **args,int count) {
     if(moenet_project_only()) {
         if(!moenet_tail()) fail("normalized reply outside projection graph");
-        return ggml_custom_4d(ctx,GGML_TYPE_F32,3072,rows,1,1,args,count,feed_streams,1,nullptr);
+        return ggml_custom_4d(ctx,GGML_TYPE_F32,moenet_native::hidden_width,rows,1,1,args,count,feed_streams,1,nullptr);
     }
-    return ggml_custom_4d(ctx,GGML_TYPE_F32,3,3072*rows,1,1,args,count,feed_streams,1,nullptr);
+    return ggml_custom_4d(ctx,GGML_TYPE_F32,3,moenet_native::hidden_width*rows,1,1,args,count,feed_streams,1,nullptr);
 }
 ggml_tensor *moenet_segment_output(ggml_context *ctx,ggml_tensor *streams) {
     return ggml_custom_4d(ctx,GGML_TYPE_F32,1,1,1,1,&streams,1,capture_streams,1,nullptr);

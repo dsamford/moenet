@@ -62,7 +62,7 @@ inline uint64_t row_bytes(uint32_t type, uint64_t k) {
 inline void check_desc(const mnb_segment_desc *d) {
     const auto need=[](bool ok,const char *why) {if(!ok) throw std::runtime_error(why);};
     need(d && d->struct_size>=sizeof(mnb_segment_desc),"segment description too small");
-    need(d->parts==MNB_PART_LAYERS,"this backend runs layers only");
+    need((d->parts & ~MNB_PART_LOGIT_ROUTER_V1)==MNB_PART_LAYERS,"this backend runs layers only");
     need(d->layers && d->n_layers>0,"no layers");
     need(d->max_rows>=1 && d->max_rows<=MNB_MAX_ROWS && d->max_rollback<=MNB_MAX_ROLLBACK,"invalid rows or rollback");
     need(d->capacity>=d->max_rows && d->capacity<=1u<<20,"invalid capacity");

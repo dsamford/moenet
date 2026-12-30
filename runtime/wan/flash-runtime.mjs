@@ -1,0 +1,298 @@
+// Experimental Flash data plane. Each operator supplies local, trusted
+// binary paths, inventory and a pinned model digest. Never accept a command,
+// model path or TLS policy from another site.
+import {createHash,randomBytes,timingSafeEqual} from 'node:crypto';
+import {spawn,execFile} from 'node:child_process';
+import {readFile} from 'node:fs/promises';
+import {createServer} from 'node:net';
+import {once} from 'node:events';
+import {createInterface} from 'node:readline';
+import {join} from 'node:path';
+import {promisify} from 'node:util';
+import {flashId,flashRouted} from './flash-model.mjs';
+import {checkFlashManifest,flashMoveEnv} from './flash-experts.mjs';
+import {flashCodec} from './flash-codec.mjs';
+import {flashSession,flashHandshake,serveFlashHop,flashPipeReader} from './flash-chain.mjs';
+import {planFlashDistributed} from './flash-placement.mjs';
+import {checkFile} from './split.mjs';
+import {reader,validateReply} from './transport.mjs';
+import {nativeEnvironment} from './gpu-env.mjs';
+import {deviceMemory,parseVramLimit,pciAddress} from './gpu-memory.mjs';
+import {checkNative,gpuCard} from './gpu-cards.mjs';
+import {nativeInventory,nativeVariables,nativeWorker,matchNative,confirmNative} from './gpu-native.mjs';
+import {openDecoder} from './decoder.mjs';
+import {limit,send} from './peer.mjs';
+import {listenChain,dialChain} from './chain-tls.mjs';
+
+const deadline=600000;
+const hash=b=>createHash('sha256').update(b).digest('hex');
+
+export function flashRoute(snapshot,options) {
+  const plan=planFlashDistributed(snapshot);
+  if(!plan.fits) throw Error('No Flash route within budget. Check per-device shortages with flash-plan.');
+  const session=flashSession(plan,options);
+  return {plan,session};
+}
+
+// The separately shared SHA pins partition digests, not just source headers.
+export async function verifyFlashSite(dir,session,index) {
+  const bytes=await readFile(join(dir,'flash-layout.json'));
+  if(hash(bytes)!==session.manifestSha256) throw Error('Flash manifest does not match the trusted hash');
+  const m=checkFlashManifest(JSON.parse(bytes));
+  const {cards}=session.sites[index];
+  const files=[m.license,...m.layers.slice(cards[0].first-1,cards.at(-1).last)];
+  if(index===0) files.push(m.spine,m.mtp);
+  if(index===session.sites.length-1) files.push(m.tail);
+  const buf=Buffer.allocUnsafe(8*1024*1024);
+  for(const f of files) await checkFile(join(dir,f.file),f.bytes,f.sha256,buf);
+  return m;
+}
+
+export function checkFlashBudget(cards,workers,gpus,inventory,caps={}) {
+  const seen=new Set(),budgets=new Map();
+  for(const d of cards) {
+    const w=workers.find(w=>w.id===d.deviceId);
+    const gpu=gpus.find(g=>g.id===d.deviceId);
+    const bus=pciAddress(d.pci);
+    if(!bus||!gpu||!w||bus!==pciAddress(gpu.deviceId)||w.pci!==bus||seen.has(bus)||
+       d.worker?.arch!==w.arch||d.worker.backend!==w.backend||!['hip','cuda','sycl'].includes(w.backend))
+      throw Error('Missing or changed Flash GPU binding for '+d.id);
+    seen.add(bus);
+    const native=inventory.backends.filter(b=>b.backend===w.backend&&!b.error)
+      .flatMap(b=>b.devices).filter(x=>x.index===w.index&&pciAddress(x.deviceId)===bus);
+    if(native.length!==1) throw Error('Ambiguous native Flash GPU');
+    const free=native[0].freeBytes;
+    const available=Math.min(gpu.freeBytes,gpu.totalBytes,d.budgetBytes,caps[d.deviceId]??Infinity,
+      free===0&&w.backend==='sycl'?Infinity:free);
+    if(!Number.isSafeInteger(available)||!Number.isSafeInteger(d.estimatedVramBytes)||
+       d.estimatedVramBytes<1||available<d.estimatedVramBytes+(d.ipcBytes?512*2**20:0))
+      throw Error('Replan Flash for changed memory on '+d.id);
+    budgets.set(d.id,available);
+  }
+  return budgets;
+}
+
+// Bind local physical PCI addresses a second time after model hashing.
+export async function flashProbe({bin,site,vramLimit,devices},coordinator) {
+  const info=join(bin,'moenet-vulkan-info'+(process.platform==='win32'?'.exe':''));
+  const {stdout}=await promisify(execFile)(info,[],{windowsHide:true,timeout:60000,env:nativeEnvironment()});
+  const table=JSON.parse(stdout);
+  if(table?.kind!=='moenet-vulkan-info-v1') throw Error('Bad Flash Vulkan probe');
+  return flashInventory({site,vramLimit,devices},coordinator,(await deviceMemory(table)).devices,await nativeInventory(bin));
+}
+
+export function flashInventory({site,vramLimit,devices},coordinator,gpus,inventory,platform=process.platform) {
+  const caps=parseVramLimit(vramLimit??'auto');
+  const role=coordinator?'windows':'linux';
+  const ids=devices??gpus.filter(g=>gpuCard(g,role,platform)?.workers.includes('native')).map(g=>g.id);
+  if(!Array.isArray(ids)||!ids.length||!ids.every(id=>typeof id==='string'&&/^Vulkan(0|[1-9]\d*)$/.test(id))||
+     new Set(ids).size!==ids.length||ids.length>(coordinator?1:8)) throw Error('Invalid local Flash device list');
+  const workers=matchNative(ids.map(id=>({id,backend:'native',experts:'int8'})),gpus,inventory,role,platform);
+  const cards=workers.map(w=>{
+    const g=gpus.find(v=>v.id===w.id);
+    checkNative(g,role,w,platform);
+    const dev=inventory.backends.find(b=>b.backend===w.backend&&!b.error).devices.find(d=>d.index===w.index);
+    const freeBytes=Math.min(g.freeBytes,dev.freeBytes===0&&w.backend==='sycl'?Infinity:dev.freeBytes);
+    if(!Number.isSafeInteger(freeBytes)||freeBytes<=0) throw Error('Missing native VRAM on '+w.id);
+    return {id:w.id,pci:w.pci,freeBytes,totalBytes:g.totalBytes,vramLimitBytes:caps[w.id],
+      worker:{backend:w.backend,arch:w.arch,expertIpc:w.backend==='hip'}};
+  });
+  return {snapshot:{id:site,devices:cards},gpus,inventory,workers,caps};
+}
+
+export function flashStageSpec(plan,session,d,workers,manifest,dir,threads=2) {
+  const w=workers.find(w=>w.id===d.deviceId);
+  if(!w||!Number.isSafeInteger(threads)||threads<1||threads>64) throw Error('Bad native Flash stage configuration');
+  const layers=manifest.layers.slice(d.firstLayer-1,d.lastLayer);
+  const blocks=layers.map(l=>l.routed);
+  if(!blocks.length||!blocks.every((b,i)=>b===flashRouted[d.firstLayer-1+i]))
+    throw Error('Missing Flash layer files');
+  const paths=layers.map(l=>join(dir,l.file));
+  const env={...nativeEnvironment(w.id),...nativeVariables(w),MNB_MODEL:flashId,MOENET_CONTEXT:String(session.context),
+    MOENET_LAYER_FILES:'1',MOENET_CHAIN:'1',MOENET_COMPACT:'1',MOENET_GPU_ROWS:String(session.rows),
+    ...flashMoveEnv(plan,d.id,workers)};
+  if(session.rollback===7) env.MOENET_GPU_DRAFTS='7';
+  if(d.tail) Object.assign(env,{MOENET_TAIL_GGUF:join(dir,manifest.tail.file),MOENET_RETURN_HEAD:'1'});
+  return {w,env,blocks,args:[paths[0],w.id,String(threads),blocks.join(','),...paths.slice(1)]};
+}
+
+export function checkFlashStage(buffer,session,d) {
+  const flags=(session.rows===16?4096:0)|(session.rollback===7?7<<16:0)|(d.tail?2:0);
+  if(buffer.length!==24||buffer.toString('latin1',0,4)!=='RDG4'||
+     buffer.readUInt32LE(4)!==d.lastLayer-d.firstLayer+1||buffer.readUInt32LE(8)!==session.context||
+     buffer.readUInt32LE(12)!==flags||buffer.readBigUInt64LE(16)<=0n||
+     buffer.readBigUInt64LE(16)>BigInt(d.budgetBytes))
+    throw Error('Unconfirmed Flash native worker, layer count, context, state or rollback');
+}
+
+// Validate actual allocations before accepting any frames. Account for
+// peer buffers on the receiving card even though the owner allocated them.
+export function flashMemory(lines,state,move) {
+  const memory=/^MOENET_GPU_MEMORY WEIGHTS (\d+) STATE (\d+) SCRATCH (\d+) HOST (\d+)$/;
+  const peer=/^MOENET_GPU_EXPERT_MOVE BLOCK (\d+) FIRST (\d+) WEIGHTS (\d+) SCRATCH (\d+) HOST (\d+)$/;
+  function fields(re,line) {
+    const values=re.exec(line)?.slice(1).map(Number);
+    if(!values||!values.every(Number.isSafeInteger)) throw Error('Bad Flash allocation report');
+    return values;
+  }
+  if(lines.length!==(move?2:1)) throw Error('Unexpected Flash allocation count');
+  const [weights,cache,scratch,host]=fields(memory,lines.at(-1));
+  if(!weights||!cache||BigInt(cache)!==state) throw Error('Incorrect Flash worker allocation');
+  const result={weights,cache,scratch,host};
+  if(move) {
+    const [block,first,bytes,work,pinned]=fields(peer,lines[0]);
+    if(block!==flashRouted[move.layer-1]||first!==move.firstExpert||bytes!==move.bytes)
+      throw Error('Wrong Flash expert allocation');
+    result.peer={device:move.to,weights:bytes,scratch:work,host:pinned};
+  }
+  return result;
+}
+
+export function flashAllocations(cards,stages,budgets,decoder) {
+  if(cards.length!==stages.length||cards.some((d,i)=>stages[i].id!==d.id||!stages[i].memory))
+    throw Error('Incomplete Flash memory evidence');
+  return cards.map((d,i)=>{
+    const {memory}=stages[i];
+    const peer=stages.find(s=>s.memory.peer?.device===d.id)?.memory.peer;
+    const native=memory.weights+memory.cache+memory.scratch+(peer?peer.weights+peer.scratch:0);
+    let coordinator=0;
+    if(d.coordinator&&decoder) {
+      const entries=[decoder.weightBytes,decoder.headBytes,decoder.cacheBytes,decoder.headCacheBytes,decoder.computeBytes];
+      if(!entries.every(n=>Number.isSafeInteger(n)&&n>0)) throw Error('Missing Flash decoder memory evidence');
+      coordinator=entries.reduce((sum,n)=>sum+n,0);
+    }
+    const allocated=native+coordinator;
+    const limit=budgets.get(d.id);
+    const reserve=d.runtimeBytes+(d.ipcBytes?512*2**20:0);
+    if(!Number.isSafeInteger(allocated)||!Number.isSafeInteger(limit)||allocated+reserve>limit)
+      throw Error('Reported Flash allocations exceed available memory on '+d.id);
+    return {id:d.id,allocated,coordinator,limit,reserve,...memory};
+  });
+}
+
+async function openStage(bin,spec,session,d,move) {
+  const {args,env,w,blocks}=spec;
+  const child=spawn(join(bin,nativeWorker()),args,{env,windowsHide:true,stdio:'pipe'});
+  const read=reader(child.stdout,true);
+  const opened=Promise.withResolvers();
+  const exited=new Promise(resolve=>{
+    child.once('error',e=>resolve(e.message));
+    child.once('close',code=>resolve(code));
+  });
+  child.stdin.on('error',()=>{});
+  const evidence=[],allocated=Promise.withResolvers();
+  let diag='',memory;
+  createInterface({input:child.stderr,crlfDelay:Infinity}).on('line',line=>{
+    if(line.startsWith('MOENET_GPU_DEVICE ')) opened.resolve(line);
+    if(/^MOENET_GPU_(EXPERT_MOVE|MEMORY) /.test(line)) {
+      evidence.push(line);
+      if(line.startsWith('MOENET_GPU_MEMORY ')) allocated.resolve();
+    }
+    diag=(diag+line+'\n').slice(-2048);
+  });
+  async function close(){
+    child.stdin.end();
+    const timer=setTimeout(()=>child.kill(),4000);
+    try{return await exited;}finally{clearTimeout(timer);}
+  }
+  try {
+    const header=await limit(read(24),deadline);
+    checkFlashStage(header,session,d);
+    confirmNative(await limit(opened.promise,10000),w.id,w);
+    await limit(allocated.promise,10000);
+    memory=flashMemory(evidence,header.readBigUInt64LE(16),move);
+  } catch(e) {await close();throw Error('Flash startup failed on '+d.id+' '+e.message+' '+diag);}
+  return {id:d.id,memory,close,async forward(frame,{rows}) {
+    const input=Buffer.from(frame);
+    input.writeUInt32LE(blocks[0],8);
+    const bytes=flashCodec.wireSize(rows,d.tail,'float32');
+    await send(child.stdin,input);
+    const out=await read(bytes);
+    validateReply(input.subarray(0,16),out,bytes);
+    frame.copy(out,0,0,16);
+    return out;
+  }};
+}
+
+// An authenticated local pipe connects the Windows decoder to its local
+// worker. Its input is tokenized only by the coordinator, never a remote peer.
+async function decode(config,session,manifest,links,stages,local,budgets) {
+  const {prompt,outputTokens,decoderBin,modelDir}=config;
+  if(process.platform!=='win32'||!decoderBin||typeof prompt!=='string'||!prompt.trim()||
+     /[\r\n\0]/.test(prompt)||Buffer.byteLength(prompt)>16*2**20||
+     !Number.isInteger(outputTokens)||outputTokens<2||outputTokens>4096)
+    throw Error('Expected a single-line Windows Flash prompt and 2 to 4096 output positions');
+  const key=randomBytes(16).toString('hex'),pipe='\\\\.\\pipe\\moenet-'+randomBytes(16).toString('hex');
+  const bridge={key,pipe,segments:true,compact:true,chain:true};
+  const cluster={bridge,depth:session.pipeline,begin(){},end(){}};
+  let decoder,connection;
+  const result=Promise.withResolvers();
+  result.promise.catch(()=>{});
+  const server=createServer({allowHalfOpen:true},async socket=>{
+    if(connection) return socket.destroy();
+    connection=socket;
+    socket.on('error',()=>{});
+    try {
+      // The key and first native header may arrive in the same pipe read.
+      const readUp=flashPipeReader(socket);
+      if(!timingSafeEqual(await limit(readUp(32),30000),Buffer.from(key))) throw Error('Bad Flash pipe identity');
+      result.resolve(await serveFlashHop(session,0,{...links,readUp},stages,{pipe:socket}));
+    } catch(e) {socket.destroy();result.reject(e);}
+  });
+  server.on('error',e=>result.reject(e));
+  try {
+    server.listen(pipe);await once(server,'listening');
+    decoder=await openDecoder(join(modelDir,manifest.spine.file),config.threads??2,cluster,
+      join(modelDir,manifest.mtp.file),{flash:prompt},session.context,{
+        strictDevice:session.sites[0].cards[0].id.split('/')[1],pipeline:session.pipeline,returnHead:true,
+        maxDraft:session.rollback,rows:session.rows,flashBin:decoderBin,headLimit:manifest.mtp.bytes,longCheck:true});
+    const allocations=flashAllocations(local,stages,budgets,decoder);
+    allocations[0].computeBytes=decoder.computeBytes;
+    allocations[0].mtpRows=decoder.mtpRows;
+    const report=await Promise.race([decoder.run('flash',outputTokens,session.mtpDepth,{}),
+      result.promise.then(()=>{throw Error('Flash decoder pipe closed early');})]);
+    await decoder.close();decoder=undefined;
+    const route=await limit(result.promise,deadline);
+    if(route.frames!==Math.ceil(report.promptTokens/session.rows)+report.steps.length)
+      throw Error('Incomplete Flash prefill or generation frame count');
+    return {report,route,allocations};
+  } finally {connection?.destroy();server.close();await decoder?.close();}
+}
+
+export async function runFlashSite(config,snapshot,options) {
+  const {plan,session}=flashRoute(snapshot,options);
+  const index=session.sites.findIndex(s=>s.id===config.site);
+  if(index<0) throw Error('This site has no assigned Flash stages');
+  const local=plan.devices.filter(d=>d.site===config.site);
+  if(Boolean(config.listen)!==(index>0)||Boolean(config.next)!==(index+1<session.sites.length))
+    throw Error('Incorrect TLS endpoints for this position');
+  const manifest=await verifyFlashSite(config.modelDir,session,index);
+  const {workers,gpus,inventory,caps}=await flashProbe({...config,devices:local.map(d=>d.deviceId)},index===0);
+  const budgets=checkFlashBudget(local,workers,gpus,inventory,caps);
+  const specs=local.map(d=>flashStageSpec(plan,session,d,workers,manifest,config.modelDir,config.threads));
+  const stages=[];
+  let listener,up,down,result;
+  try {
+    // Start from the tail. Only open a listener after all local GPUs are ready.
+    for(const [i,spec] of specs.entries()) {
+      const move=plan.expertMoves.find(m=>m.from===local[i].id);
+      stages.push(await openStage(config.bin,spec,session,local[i],move));
+    }
+    const allocations=flashAllocations(local,stages,budgets);
+    if(config.listen) {
+      listener=await listenChain(config.listen);
+      console.error('Flash site listening for its authenticated predecessor');
+      up=await limit(listener.accept(),3600000);
+    }
+    if(config.next) down=await dialChain(config.next);
+    const links=await flashHandshake(session,index,up,down);
+    result=index===0?await decode(config,session,manifest,links,stages,local,budgets):
+      {allocations,route:await serveFlashHop(session,index,links,stages)};
+  } finally {
+    up?.destroy();down?.destroy();
+    await listener?.close();
+    const exits=await Promise.all(stages.map(s=>s.close()));
+    if(result&&exits.some(code=>code!==0)) throw Error('A Flash stage did not exit cleanly');
+  }
+  return {...result,fingerprint:session.fingerprint};
+}

@@ -13,6 +13,9 @@
 #include "native-backend.hpp"
 #include "shader-log.hpp"
 extern "C" __declspec(dllimport) size_t moenet_cache_bytes(const llama_context *);
+#ifdef MOENET_FLASH
+extern "C" __declspec(dllimport) size_t moenet_compute_bytes(const llama_context *);
+#endif
 #include <algorithm>
 #include <charconv>
 #include <chrono>
@@ -78,7 +81,7 @@ struct Split {
     std::unique_ptr<llama_context,decltype(&llama_free)> ctx{nullptr,llama_free};
     int depth;
     std::deque<Pending> pending;
-    std::vector<float> streams=std::vector<float>(64*3072*3);
+    std::vector<float> streams=std::vector<float>(64*moenet_native::stream_width);
     // Prefill only. Where the coordinator's own time goes.
     double head_ms=0,submit_ms=0,wait_ms=0,tail_ms=0;
     int batches=0;
@@ -677,10 +680,19 @@ struct Engine {
 };
 }
 
+#ifdef MOENET_FLASH
+extern "C" __declspec(dllimport) int moenet_flash_width();
+#endif
 int main(int argc,char **argv) {
     try {
         moenet_native::shader_log.start();
         require(argc==3 || argc==4,"usage: moenet-decode MODEL THREADS [MTP.gguf]");
+#ifdef MOENET_FLASH
+        require(moenet_flash_width()==5632 && argc==4 && std::getenv("MOENET_SEGMENTS") &&
+                std::getenv("MOENET_STRICT_GPU") && moenet_native::return_head() &&
+                !std::getenv("MOENET_CUDA_DRAFT") && !std::getenv("MOENET_SEND_AHEAD"),
+                "Flash requires a matching compact GPU chain with GGML MTP and head return");
+#endif
         const int context=moenet_native::context_size();
         const int threads=std::stoi(argv[2]);
         require(threads>0 && threads<=128,"bad thread count");
@@ -702,7 +714,7 @@ int main(int argc,char **argv) {
         std::unique_ptr<llama_model,decltype(&llama_model_free)> model(
             llama_model_load_from_file(argv[1],mp),llama_model_free);
         require(model!=nullptr,"cannot load Nano");
-        require(llama_model_n_layer(model.get())==40 && llama_model_n_embd(model.get())==3072,"expected Nano");
+        require(llama_model_n_layer(model.get())==moenet_native::trunk_blocks && llama_model_n_embd(model.get())==moenet_native::hidden_width,"unexpected model geometry");
         auto cp=llama_context_default_params();
         cp.n_ctx=context;
         cp.n_batch=cp.n_ubatch=strict?moenet_native::gpu_rows():64;
@@ -749,6 +761,12 @@ int main(int argc,char **argv) {
         // Both coordinator contexts own target state. The MTP sidecar is separate.
         const auto target_cache=moenet_cache_bytes(ctx.get())+(split?moenet_cache_bytes(split->ctx.get()):0);
         std::cout<<"{";
+#ifdef MOENET_FLASH
+        const auto scratch=moenet_compute_bytes(ctx.get())+(split?moenet_compute_bytes(split->ctx.get()):0)
+                           +(head?moenet_compute_bytes(head->ctx.get()):0);
+        std::cout<<"\"flashProtocol\":1,\"computeBytes\":"<<scratch
+                 <<",\"mtpRows\":"<<(head?llama_n_ubatch(head->ctx.get()):0)<<",";
+#endif
         if(cuda) std::cout<<"\"cudaDevice\":\""<<strict<<"\",\"cudaPci\":\""
             <<std::getenv("MOENET_COORDINATOR_PCI")<<"\",\"cudaOverlap\":"<<(head->overlap?"true":"false")<<",";
         if(cuda) std::cout<<"\"draftKernels\":\""<<(head->native.take?"native-q8":"ggml")<<"\",";

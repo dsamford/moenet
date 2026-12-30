@@ -235,7 +235,7 @@ export function checkPrefill(ready,pipeline,warmup,rows) {
   if((ready.warmup??false)!==warmup) throw Error('Native decoder did not confirm the requested warm-up setting');
 }
 
-export async function openDecoder(file,threads,cluster,head,inputs=prompts,context=4096,{demand=false,longCheck=false,prefixCheck,strictDevice,cuda,pipeline=1,returnHead=false,warmup=false,warmPrefix=0,rows=defaultRows,maxDraft=mtp.width,sendAhead=false,headLimit=mtp.bytes,observe,replayLab=false}={}) {
+export async function openDecoder(file,threads,cluster,head,inputs=prompts,context=4096,{demand=false,longCheck=false,prefixCheck,strictDevice,cuda,pipeline=1,returnHead=false,warmup=false,warmPrefix=0,rows=defaultRows,maxDraft=mtp.width,sendAhead=false,headLimit=mtp.bytes,observe,replayLab=false,flashBin}={}) {
   contextSize(context);
   const strict=strictDevice!==undefined;
   if(gpuDraftWindow(maxDraft)!==mtp.width&&!strict) throw Error('Deep speculation needs strict GPU workers');
@@ -254,7 +254,9 @@ export async function openDecoder(file,threads,cluster,head,inputs=prompts,conte
   if(cuda&&(!strict||!/^CUDA(0|[1-9]\d*)$/.test(cuda.device)||
     !/^[a-f0-9]{4}:[a-f0-9]{2}:[a-f0-9]{2}\.[0-7]$/.test(cuda.pci)||typeof cuda.overlap!=='boolean'))
     throw Error('Invalid CUDA coordinator binding');
-  const bin=decoderDirectory(cuda),exe=join(bin,replayLab?'moenet-replay.exe':'moenet-decode.exe');
+  if(flashBin!==undefined&&(!strict||!returnHead||!head||!flashBin||cuda||sendAhead||replayLab||warmup))
+    throw Error('Flash requires a strict head-return GGML MTP chain');
+  const bin=flashBin??decoderDirectory(cuda),exe=join(bin,replayLab?'moenet-replay.exe':'moenet-decode.exe');
   // Names the build in reports: the program, then the engine it loads.
   const build=createHash('sha256');
   if(head) {
@@ -348,6 +350,13 @@ export async function openDecoder(file,threads,cluster,head,inputs=prompts,conte
   }
   try {
     const ready=await read();
+    if(ready.flashProtocol!==(flashBin?1:undefined)) throw Error('Unexpected Flash decoder version');
+    if(flashBin) {
+      let tile=rows;
+      while(tile>1&&context*32*tile*4>256*2**20) tile/=2;
+      if(ready.mtpRows!==tile||!Number.isSafeInteger(ready.computeBytes)||ready.computeBytes<=0)
+        throw Error('Missing Flash MTP tile or compute memory evidence');
+    }
     if((ready.sendAhead??false)!==sendAhead||(sendAhead&&ready.trueAheadVersion!==1)) throw Error('Rebuild the native decoder to send batches ahead');
     checkCoordinator(ready,cuda,pipeline);
     if((ready.returnHead??false)!==returnHead) throw Error('Native decoder return mode mismatch');
@@ -361,7 +370,8 @@ export async function openDecoder(file,threads,cluster,head,inputs=prompts,conte
     if(!Number.isSafeInteger(ready.weightBytes)||ready.weightBytes<=0) throw Error('Bad model evidence');
     if(head && (!Number.isSafeInteger(ready.headBytes)||ready.headBytes<=0||ready.headBytes>headLimit||
         ready.rollbackWindow!==maxDraft||ready.reference!==(!strictDevice))) throw Error('Missing MTP sidecar or rollback support');
-    return {pid:child.pid,sha256:head?build.digest('hex'):undefined,warmupBatches:ready.warmupBatches,warmupPrefix:ready.warmupPrefix??0,
+    return {pid:child.pid,...(flashBin&&{computeBytes:ready.computeBytes,mtpRows:ready.mtpRows}),
+      sha256:head?build.digest('hex'):undefined,warmupBatches:ready.warmupBatches,warmupPrefix:ready.warmupPrefix??0,
       pipeline:ready.pipeline??1,warmup:ready.warmup??false,warmupMs:ready.warmupMs??null,weightBytes:ready.weightBytes,headBytes:ready.headBytes,cacheBytes:ready.cacheBytes,
       headCacheBytes:ready.headCacheBytes,cpuProfile:ready.cpuProfile,close,
       async run(workload,cap,k,profile,oracle,price,costFormat='float32') {

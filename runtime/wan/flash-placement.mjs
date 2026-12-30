@@ -3,8 +3,10 @@
 import {chooseLayers,gpuStageCosts} from '../../tools/gpu-plan.mjs';
 import {chooseAfterUnload} from '../../tools/gpu-benchmark.mjs';
 import {rankGpuSubsets} from './elastic-placement.mjs';
+import {maxRows} from './context.mjs';
 import {maxCards} from './layer-files.mjs';
 import {runtimeReserve} from './gpu-cards.mjs';
+import {pciAddress} from './gpu-memory.mjs';
 import {flashId,flashFiles,flashGeometry as g,flashRouted,flashSparse,flashBlocks,
   flashLayerBytes,flashSpineBytes,flashTailBytes} from './flash-model.mjs';
 
@@ -12,14 +14,17 @@ const n=flashRouted.length,GiB=2**30;
 const sum=a=>a.reduce((s,v)=>s+v,0);
 const sparse=new Set(flashSparse);
 const groups=flashRouted.map((_,i)=>flashBlocks(i));
+const expertBytes=2*g.latent*g.expertWidth*17/32;
 
 // Explicit assumptions, not a measured peak. A full-attention layer retains
-// FP16 K,V and the index key. GDP has rolling convolution history and an
-// FP32 matrix state per rollback snapshot. Do not discount unused experts.
+// FP16 K,V and the index key. Native GDP allocates two extra FP32 matrix
+// slots and a separate FP32 convolution ring. A plan precedes batch-size
+// selection, so reserve all 16 rows even when a session will use eight.
 function costs({context,rollback,mtp,returnHead,scratchBytes},cards) {
   const kvBytes=context*(2*g.kvHeads*g.headDim+g.indexDim)*2;
   const matrix=g.gdpHeads*g.gdpKey*g.gdpValue;
-  const recurrentBytes=4*(rollback+1)*(matrix+(g.convKernel-1)*g.convWidth);
+  const slots=rollback+2,columns=rollback+maxRows+g.convKernel;
+  const recurrentBytes=4*(slots*matrix+columns*g.convWidth);
   const attn=groups.map(b=>b.filter(k=>sparse.has(k)).length);
   const recurrent=groups.map((b,i)=>b.length-attn[i]);
   const prefix=values=>values.reduce((a,v)=>{a.push(a.at(-1)+v);return a;},[0]);
@@ -159,7 +164,7 @@ function expertMove(devices) {
   const overloaded=devices.filter(d=>d.spareBytes<0);
   if(overloaded.length!==1) return;
   const source=overloaded[0],margin=512*2**20;
-  const bytesPerExpert=2*g.latent*g.expertWidth*17/32;
+  const bytesPerExpert=expertBytes;
   const experts=Math.ceil((margin-source.spareBytes)/(32*bytesPerExpert))*32;
   if(experts>=g.experts) return;
   const bytes=experts*bytesPerExpert;
@@ -217,4 +222,137 @@ export function planFlash({devices,sites,context=32768,rollback=7,mtp=true,retur
     }
     return {...base,fits:false,closest,...(!multi&&{extraCard:extraCard(options)})};
   }
+}
+
+// A single, synchronous peer exchange per GPU. One end transfers up to
+// 16 x 10 x 1536 floats in each direction. Reserve 16 MiB on each GPU
+// for staging, descriptors and alignment, plus 512 MiB of free space.
+const expertUnit=32,unitBytes=expertBytes*expertUnit;
+const ipcBytes=16*2**20,peerReserve=ipcBytes+512*2**20;
+const maxUnits=g.experts/expertUnit-1; // the owner keeps at least one unit
+
+function peerPools(cards) {
+  const seen=new Set(),groups=new Map();
+  return cards.map((d,i)=>{
+    const {worker,site}=d;
+    // PCI addresses, like Vulkan IDs, are only unique within a site.
+    const probe=[d.pci,worker?.pci].filter(v=>v!==undefined).map(pciAddress);
+    if(probe.length) {
+      const bus=site+'/'+probe[0];
+      if(!probe[0]||probe.some(v=>v!==probe[0])||seen.has(bus)) throw Error('Invalid or duplicate Flash PCI identity');
+      seen.add(bus);
+    }
+    if(!i||d.expertIpc===false||worker?.expertIpc===false||
+       !['hip','cuda','sycl'].includes(worker?.backend)||
+       typeof worker.arch!=='string'||!worker.arch.trim()) return;
+    const id=JSON.stringify([site,worker.backend,worker.arch]);
+    if(!groups.has(id)) groups.set(id,{index:groups.size,indices:[]});
+    const pool=groups.get(id);
+    pool.indices.push(i);
+    return pool;
+  });
+}
+
+// Match the largest deficit first to the smallest adequate free slot.
+// Recipients are interchangeable within one pool. No GPU takes part in
+// more than one transfer. A negative slot denotes units to offload.
+function match(slots) {
+  const sources=slots.filter(s=>s.units<0).sort((a,b)=>a.units-b.units);
+  const targets=slots.filter(s=>s.units>0).sort((a,b)=>a.units-b.units);
+  const pairs=[];
+  for(const source of sources) {
+    const k=targets.findIndex(t=>t.units>=-source.units);
+    if(k<0) return;
+    pairs.push([source,targets.splice(k,1)[0]]);
+  }
+  return pairs;
+}
+
+// The closest unsplit layout can be short on an isolated card even when
+// another cut would fit with a local split. Search the same ordered GPU
+// subsets and contiguous intervals using the original Flash prices. For
+// each prefix, equal multisets of peer capacities have the same possible
+// suffixes. Close each local pool as soon as its last GPU has been priced.
+function pairedLayout(cards,pools,price) {
+  const rates=gpuStageCosts(cards,cards.map(()=>1),true);
+  let frontier=[{end:0,slots:[],parts:[],moved:0,work:0}];
+  for(const [i,card] of cards.entries()) {
+    const next=new Map(),pool=pools[i],last=pool?.indices.at(-1)===i;
+    for(const prior of frontier) {
+      const first=prior.end;
+      for(let end=first+(i?0:1);end<=(i?n:n-1);end++) {
+        const count=end-first;
+        const spare=count?card.budgetBytes-price(i,first,count):0;
+        let units=0;
+        if(spare<0) {
+          units=-Math.ceil((peerReserve-spare)/unitBytes);
+          if(!pool||pool.indices.length<2||units < -maxUnits) break;
+        } else if(pool&&spare>peerReserve) units=Math.min(maxUnits,Math.floor((spare-peerReserve)/unitBytes));
+        let slots=prior.slots;
+        if(pool) {
+          slots=slots.slice();
+          const group=[...(slots[pool.index]??[]),...(units?[units]:[])].sort((a,b)=>a-b);
+          if(last&&!match(group.map(units=>({units})))) continue;
+          slots[pool.index]=last?null:group;
+        }
+        const key=end+'|'+JSON.stringify(slots);
+        const moved=prior.moved+Math.max(0,-units),work=prior.work+(count*rates[i])**2;
+        // Minimize moved weights, then favor more evenly balanced stages.
+        const current=next.get(key);
+        if(current&&(current.moved<moved||current.moved===moved&&current.work<=work)) continue;
+        const parts=count?[...prior.parts,{i,first,count,units}]:prior.parts;
+        next.set(key,{end,slots,parts,moved,work});
+      }
+    }
+    frontier=next.values();
+  }
+  for(const state of frontier) if(state.end===n) return state.parts;
+}
+
+function redistribute(cards,pools,base) {
+  const price=costs(base,cards);
+  const parts=pairedLayout(cards,pools,price);
+  if(!parts) return;
+  const devices=parts.map(({i,first,count})=>{
+    const cost=price(i,first,count,true);
+    return {...cards[i],...cost,ipcBytes:0,stageMs:null,spareBytes:cards[i].budgetBytes-cost.estimatedVramBytes};
+  });
+  const expertMoves=[];
+  for(const pool of new Set(pools)) {
+    if(!pool) continue;
+    const slots=parts.flatMap(({i,units},j)=>pools[i]===pool&&units?[{device:devices[j],units}]:[]);
+    for(const [source,target] of match(slots)) {
+      const a=source.device,b=target.device;
+      const experts=-source.units*expertUnit,bytes=experts*expertBytes;
+      expertMoves.push({site:a.site,from:a.id,to:b.id,layer:a.lastLayer,firstExpert:g.experts-experts,experts,bytes});
+      for(const [device,delta] of [[a,-bytes],[b,bytes]]) {
+        device.weightBytes+=delta;
+        device.ipcBytes=ipcBytes;
+        device.estimatedVramBytes+=delta+ipcBytes;
+        device.spareBytes=device.budgetBytes-device.estimatedVramBytes;
+        if(device.spareBytes<peerReserve-ipcBytes) throw Error('Invalid Flash expert transfer budget');
+      }
+    }
+  }
+  if(!expertMoves.length||sum(devices.map(d=>d.weightBytes))!==base.weightBytes||devices.some(d=>d.spareBytes<0))
+    throw Error('Invalid Flash redistribution');
+  const layerCounts=parts.map(p=>p.count);
+  const omitted=cards.filter(c=>!devices.some(d=>d.id===c.id)).map(c=>({id:c.id,reason:'redistribution'}));
+  return {devices,layerCounts,expertMoves,omitted,siteRanges:siteRanges(devices),
+    policy:'same-host-experts',bottleneckMs:null,linuxBottleneckMs:null};
+}
+
+// The ordinary planner stays authoritative whenever a whole-layer route
+// fits. Redistribution requires explicit host identities and never grants
+// permission to execute. A live worker must still verify its peer path.
+export function planFlashDistributed(input={}) {
+  const whole=planFlash(input);
+  if(input.sites===undefined) return {...whole,expertMoves:[]};
+  const cards=fromSites(input.sites).map(d=>({...d,budgetBytes:Math.min(d.freeBytes,d.vramLimitBytes??Infinity)}));
+  const pools=peerPools(cards);
+  if(whole.fits||!pools.some(p=>p?.indices.length>1)) return {...whole,expertMoves:[]};
+  const allocated=redistribute(cards,pools,whole);
+  if(!allocated) return {...whole,expertMoves:[]};
+  const {closest,...base}=whole;
+  return {...base,...allocated,fits:true,wholeLayerShortageBytes:closest.shortageBytes};
 }

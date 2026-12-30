@@ -459,10 +459,10 @@ __global__ __launch_bounds__(256) void write_kernel(float *__restrict__ X,const 
 // One row per block: a weighted sum, its rms norm times w, and the codes of that.
 // GATHER false: READ, x [rows][n][S], v [S]. true: x [rows][S][n], v [rows][S], the
 // weighted sum over the experts. Same arithmetic as the single steps.
-constexpr uint32_t MAX_ROW=4096;
-template<bool GATHER> __global__ __launch_bounds__(256) void row_kernel(const float *__restrict__ x,const float *__restrict__ v,const float *__restrict__ w,float *__restrict__ y,
+constexpr uint32_t MAX_ROW=4096,FLASH_ROW=5632;
+template<bool GATHER,uint32_t LIMIT=MAX_ROW> __global__ __launch_bounds__(256) void row_kernel(const float *__restrict__ x,const float *__restrict__ v,const float *__restrict__ w,float *__restrict__ y,
         int8_t *__restrict__ a,float *__restrict__ d,uint32_t n,uint32_t S,float eps) {
-    __shared__ float value[MAX_ROW],part[256];
+    __shared__ float value[LIMIT],part[256];
     const uint32_t t=blockIdx.x;
     x+=uint64_t(t)*n*S; y+=uint64_t(t)*n; a+=uint64_t(t)*n; d+=uint64_t(t)*(n/32);
     if(GATHER) v+=uint64_t(t)*S;
@@ -509,12 +509,15 @@ __global__ __launch_bounds__(256) void add_kernel(float *__restrict__ y,const fl
 constexpr uint32_t MAX_EXPERTS=1024,MAX_JOBS=1024;
 // z [rows][N] -> ids ascending and weights, [rows][U]. One block per row.
 __global__ __launch_bounds__(256) void router_kernel(const float *__restrict__ z,const float *__restrict__ bias,int32_t *__restrict__ ids,float *__restrict__ weights,
-        uint32_t N,uint32_t U,float scale) {
+        uint32_t N,uint32_t U,float scale,bool logit_bias) {
     __shared__ float p[MAX_EXPERTS],s[MAX_EXPERTS];
     __shared__ uint32_t chosen[MAX_EXPERTS/32];
     const uint32_t t=blockIdx.x,me=threadIdx.x;
     if(me<MAX_EXPERTS/32) chosen[me]=0;
-    for(uint32_t i=me;i<N;i+=256) {p[i]=sigmoid(z[uint64_t(t)*N+i]); s[i]=p[i]+bias[i];}
+    for(uint32_t i=me;i<N;i+=256) {
+        const float logit=z[uint64_t(t)*N+i];
+        p[i]=sigmoid(logit); s[i]=(logit_bias?logit:p[i])+bias[i];
+    }
     __syncthreads();
     for(uint32_t i=me;i<N;i+=256) {
         uint32_t rank=0;
@@ -587,29 +590,32 @@ __device__ __forceinline__ void dots(const float4 *q,const uint16_t *k,uint32_t 
 #pragma unroll
     for(uint32_t j=0;j<DOTS;j++) out[j]=(acc[j].x+acc[j].y)+(acc[j].z+acc[j].w);
 }
-// score[t][c] for c < end+rows. A block does 256 positions for 4 rows of up to 4 heads.
-__global__ __launch_bounds__(256) void score_kernel(const uint16_t *__restrict__ index,const float *__restrict__ iq,const float *__restrict__ iw,float *__restrict__ score,
+// A block scores 256 positions for four rows of four heads (Nano) or
+// two rows of eight heads (Flash), retaining the same register tile.
+template<uint32_t HEADS> __global__ __launch_bounds__(256) void score_kernel(const uint16_t *__restrict__ index,const float *__restrict__ iq,const float *__restrict__ iw,float *__restrict__ score,
         uint32_t end,uint32_t rows,uint32_t G,uint32_t I) {
     __shared__ float4 q[DOTS*KEY/4];
     __shared__ float weight[DOTS];
-    const uint32_t held=end+rows,me=threadIdx.x,c=blockIdx.x*256+me,t0=blockIdx.y*4;
+    static_assert(DOTS%HEADS==0);
+    constexpr uint32_t ROWS=DOTS/HEADS;
+    const uint32_t held=end+rows,me=threadIdx.x,c=blockIdx.x*256+me,t0=blockIdx.y*ROWS;
     for(uint32_t i=me;i<DOTS*I/4;i+=256) {
-        const uint32_t j=i/(I/4),t=t0+j/4,g=j%4;
+        const uint32_t j=i/(I/4),t=t0+j/HEADS,g=j%HEADS;
         q[i]=t<rows && g<G?reinterpret_cast<const float4 *>(iq+(uint64_t(t)*G+g)*I)[i%(I/4)]:make_float4(0,0,0,0);
     }
-    if(me<DOTS) weight[me]=t0+me/4<rows && me%4<G?iw[uint64_t(t0+me/4)*G+me%4]:0.f;
+    if(me<DOTS) weight[me]=t0+me/HEADS<rows && me%HEADS<G?iw[uint64_t(t0+me/HEADS)*G+me%HEADS]:0.f;
     __syncthreads();
     if(c>=held) return;
     const float scale=1.f/sqrtf(float(G*I));
     float z[DOTS];
     dots(q,index+uint64_t(c)*I,I,z);
 #pragma unroll
-    for(uint32_t r=0;r<4;r++) {
+    for(uint32_t r=0;r<ROWS;r++) {
         const uint32_t t=t0+r;
         if(t>=rows) break;
         float s=0;
 #pragma unroll
-        for(uint32_t g=0;g<4;g++) s=fmaf(fmaxf(z[r*4+g],0.f),weight[r*4+g],s);
+        for(uint32_t g=0;g<HEADS;g++) s=fmaf(fmaxf(z[r*HEADS+g],0.f),weight[r*HEADS+g],s);
         score[uint64_t(t)*held+c]=c>end+t?-INFINITY:s*scale;
     }
 }

@@ -2,7 +2,7 @@
 
 Moenet is a Phase 0 research runtime for splitting mixture-of-experts inference across trusted operators. The project is [MIT licensed](LICENSE). Model files and drivers are provided separately. See [third-party notices](THIRD_PARTY_NOTICES.md).
 
-**Mistral 5 Flash development** · [Offline capacity planner, three independent workers and port plan](docs/mistral-5-flash.md). Flash execution is still under development.
+**Mistral 5 Flash development** · [Automatic placement, multi-host experiment and test handoff](docs/mistral-5-flash.md). Flash execution is still under development.
 
 **Prebuilt GPU trial** · [Windows and Linux downloads](https://github.com/dsamford/moenet/releases/tag/v0.1.0-alpha.12) · [Registration and layer transfer](docs/gpu-quickstart.md) · [Full-window plan](docs/gpu-sites.md#target-and-acceptance)
 

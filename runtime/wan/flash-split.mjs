@@ -49,7 +49,7 @@ function parseShard(b,pin,part) {
     const bytes=dims.reduce((a,n)=>a*n,1)/layout[0]*layout[1],span=align(bytes);
     cursor+=span;
     if(!Number.isSafeInteger(bytes)||!Number.isSafeInteger(cursor)) fail();
-    rows.push({name:tensor,info:b.subarray(start,pos),offset,span});
+    rows.push({name:tensor,info:b.subarray(start,pos),offset,span,dims,type});
   }
   if(align(pos)!==pin.headerBytes||cursor+pin.headerBytes!==pin.bytes) fail();
   return {meta:b.subarray(24,prefix),keys:keys-3,total,rows};
@@ -114,6 +114,35 @@ function layout(headers,spec) {
 // Header-only planning explicitly does not attest to payload integrity.
 export function planFlashHeaders(headers) {
   return layout(headers,pinned).manifest;
+}
+
+// Reproduce the compact worker-side pins from authenticated upstream
+// headers. Offsets are absolute in each standalone partition, including
+// for expert pairs that originally crossed source files.
+export function flashPartitionPins(headers) {
+  const {groups,entries,manifest}=layout(headers,pinned);
+  const {latent,expertWidth,experts}=pinned.flashGeometry;
+  const outputs=entries.map((entry,i)=>{
+    const {header,rows}=groups[i],h=hash();
+    const headerBytes=entry.bytes-entry.payload;
+    for(const chunk of header) h.update(chunk);
+    const result={...entry,headerBytes,headerSha256:h.digest('hex')};
+    if(!entry.layer) return result;
+    let cursor=headerBytes;
+    for(const {name,dims,type,span} of rows) {
+      for(const dir of ['up','down']) {
+        if(name!=='blk.'+entry.routed+'.ffn_'+dir+'_exps.weight') continue;
+        const [a,b,c,d=1]=dims;
+        if(type!==39||a!==(dir==='up'?latent:expertWidth)||b!==(dir==='up'?expertWidth:latent)||
+           c!==experts||d!==1||span!==a*b*c/32*17) throw Error('Unexpected Flash expert geometry');
+        result[dir+'Offset']=cursor;
+      }
+      cursor+=span;
+    }
+    if(!result.upOffset||!result.downOffset) throw Error('Missing Flash expert pair');
+    return result;
+  });
+  return {spine:outputs[0],layers:outputs.slice(1,-1),tail:outputs.at(-1),mtp:manifest.mtp};
 }
 
 async function readExactly(fd,buffer,offset) {

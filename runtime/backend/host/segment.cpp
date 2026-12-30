@@ -1,7 +1,7 @@
 // The native segment worker. It speaks the same pipe protocol as
 // runtime/wan/segment.cpp and accepts the same arguments, but computes with a
 // backend library instead of llama.cpp.
-#include "gguf.hpp"
+#include "flash.hpp"
 #include "library.hpp"
 #include "../../wan/segment-context.hpp"
 #include <chrono>
@@ -133,15 +133,17 @@ struct Final {
     }
 };
 
-void serve(const mnb::Session &s,const mnb_segment_desc &d,const Slice &part,bool cpu,const Final *tail) {
+void serve(const mnb::Session &s,const mnb_segment_desc &d,int first,int layer_count,bool cpu,const Final *tail) {
     const int rows_limit=int(d.max_rows),drafts=int(d.max_rollback),capacity=int(d.capacity);
-    const int first=part.first(),prefix=warm_prefix(capacity);
+    const int prefix=warm_prefix(capacity);
     const size_t width=size_t(d.width)*d.streams;
     std::vector<float> in(rows_limit*width),out(rows_limit*width);
     const uint64_t bytes=s.memory().state;
     const bool ahead=send_ahead(); // the backend's rollback window spans batches by itself
     const uint32_t flags=uint32_t(cpu)|(ahead?cross_batch:0)|(tail?normalized_reply:0)|(rows_limit!=8?uint32_t(rows_limit)<<8:0)|(drafts!=3?uint32_t(drafts)<<16:0);
-    const uint32_t ready[]={0x33474452u,uint32_t(part.end-part.begin),d.capacity,flags,uint32_t(bytes),uint32_t(bytes>>32)};
+    // Flash uses RDG4 so the supervisor can reject a stale or mismatched worker before the first frame.
+    const uint32_t magic=(d.parts & MNB_PART_LOGIT_ROUTER_V1)?0x34474452u:0x33474452u;
+    const uint32_t ready[]={magic,uint32_t(layer_count),d.capacity,flags,uint32_t(bytes),uint32_t(bytes>>32)};
     send_all(ready,sizeof(ready));
     require(!std::fflush(stdout),"ready failed");
 
@@ -191,19 +193,28 @@ int run(int argc,char **argv) {
     require(argc>=5,"usage: moenet-segment GGUF Vulkan<N> threads blockList [moreGGUF ...]");
     const std::string_view device(argv[2]);
     const std::string want=env("MNB_BACKEND");
+    const std::string model=env("MNB_MODEL"),move=env("MNB_HIP_EXPERT_MOVE");
+    const bool flash=model=="mistral-5-flash-mxfp4";
+    require(model.empty() || flash,"unknown MNB_MODEL");
+    require(move.empty() || (flash && want=="hip"),"expert moves require native Flash HIP");
+    if(flash) require(!env("MOENET_STRICT_GPU").empty() && (want=="cuda" || want=="hip" || want=="sycl"),
+                      "Flash requires an explicit native GPU backend");
     // Everything but a strict GPU worker belongs to the llama.cpp worker.
     if(want=="vulkan" || env("MOENET_STRICT_GPU").empty()) return run_vulkan(argv);
     require(device==env("MOENET_STRICT_GPU") && device.substr(0,6)=="Vulkan","strict worker device mismatch");
     const int vulkan=natural(device.substr(6),"invalid device");
     const int threads=natural(argv[3],"invalid thread count");
-    const Slice part=parse_slice(argv[4]);
     const bool layered=layer_files();
-    const int inputs=layered?part.end-part.begin:part.files();
+    require(!flash || layered,"Flash requires per-layer GGUFs");
+    const auto nano=flash?Slice{}:parse_slice(argv[4]);
+    const auto part=flash?mnb::flash_slice(argv[4]):mnb::FlashSlice{nano.begin,nano.end};
+    const int first=flash?part.first():nano.first(),last=flash?part.last():nano.last();
+    const int inputs=layered?part.end-part.begin:nano.files();
     require(argc-4==inputs,layered?"expected one file per routed layer":"expected one file per intersected V4 shard");
 
     const bool normalized=return_head();
     const char *tail=std::getenv("MOENET_TAIL_GGUF");
-    require(normalized?part.end==route_count && tail && *tail:!tail,"return head requires a strict final worker and tail GGUF");
+    require(normalized?part.end==(flash?mnb::flash_count:route_count) && tail && *tail:!tail,"return head requires a strict final worker and tail GGUF");
     if(tail) for(int i=0;i<inputs;i++) require(std::string_view(tail)!=argv[i==0?1:4+i],"tail requires a separate GGUF");
 
     std::unique_ptr<mnb::Library> lib;
@@ -216,6 +227,7 @@ int run(int argc,char **argv) {
     const bool cpu=want=="cpu";
     const int index=cpu?0:native_device(vulkan,lib->device_count());
     const auto info=mnb::query(*lib,index);
+    require(!flash || (info.flags & MNB_HAS_LOGIT_ROUTER_V1),"Flash logit routing unavailable");
 
     std::vector<std::unique_ptr<mnb::Gguf>> files;
     std::vector<const mnb::Gguf *> views;
@@ -228,9 +240,10 @@ int run(int argc,char **argv) {
         files.push_back(std::make_unique<mnb::Gguf>(tail));
         views.push_back(files.back().get());
     }
-    // With a tail, the dense blocks 38 and 39 simply follow in the same segment.
+    if(flash) for(const auto *g: views) mnb::validate_flash(*g);
+    // With a tail, the last two dense blocks follow in the same segment.
     std::vector<mnb_layer> layers;
-    auto d=mnb::describe(*views[0],part.first(),tail?39:part.last(),layers);
+    auto d=mnb::describe(*views[0],first,tail?(flash?51:39):last,layers,flash);
     if(tail) final_step=std::make_unique<Final>(*views.back(),d);
     d.capacity=uint32_t(context_size());
     const std::string rows=env("MOENET_GPU_ROWS");
@@ -241,18 +254,45 @@ int run(int argc,char **argv) {
 
     // The CPU reference needs more than the launcher's two threads.
     const std::string path=env("MNB_PATH");
+    // The owner's segment drops its peer allocations before either device closes.
+    std::unique_ptr<mnb::Session> peer;
     mnb::Session s(*lib,index,path.c_str(),cpu?0:threads);
     std::fprintf(stderr,"MOENET_GPU_DEVICE %s %s (native %s %d, path %s)\n",argv[2],info.name,lib->backend_name(),index,lib->path(s.dev));
     s.create(d);
-    mnb::each_tensor(views,d,[&](const mnb_tensor &t) {s.ok(lib->segment_tensor(s.seg,&t));});
+    mnb::FlashMove split{};
+    if(!move.empty()) {
+        require(lib->bind_experts_v1 && lib->expert_memory_v1 && lib->device_location,"HIP expert partition unavailable");
+        split=mnb::flash_move(move,first,last);
+        require(split.target!=index && split.target<lib->device_count(),"invalid expert move device");
+        const auto candidate=mnb::query(*lib,split.target);
+        char pci[32]={},owner[32]={};
+        require(!lib->device_location(split.target,pci,sizeof(pci)) && split.pci==pci &&
+                !lib->device_location(index,owner,sizeof(owner)) && owner[0] && split.pci!=owner &&
+                info.arch[0] && std::string(info.arch)==candidate.arch,"expert move GPU identity mismatch");
+        peer=std::make_unique<mnb::Session>(*lib,split.target,lib->path(s.dev),threads);
+        s.ok(lib->bind_experts_v1(s.seg,peer->dev,split.block,uint32_t(split.first)));
+    }
+    mnb::each_tensor(views,d,[&](const mnb_tensor &t) {
+        if(flash && t.m>1) require(t.type==MNB_MXFP4,"Flash requires MXFP4 routed experts");
+        s.ok(lib->segment_tensor(s.seg,&t));
+    });
     s.ok(lib->segment_finish(s.seg));
+    if(peer) {
+        mnb_memory moved{}; moved.struct_size=sizeof(moved);
+        s.ok(lib->expert_memory_v1(s.seg,&moved));
+        const uint64_t bytes=2ull*(d.experts-split.first)*d.latent*d.expert_width/32*17;
+        require(moved.weights==bytes && !moved.state,"incorrect expert partition allocation");
+        std::fprintf(stderr,"MOENET_GPU_EXPERT_MOVE BLOCK %d FIRST %d WEIGHTS %llu SCRATCH %llu HOST %llu\n",
+            split.block,split.first,static_cast<unsigned long long>(moved.weights),
+            static_cast<unsigned long long>(moved.scratch),static_cast<unsigned long long>(moved.host));
+    }
     s.ok(lib->segment_warm(s.seg));
     const auto m=s.memory();
-    std::fprintf(stderr,"MOENET_GPU_SLICE %d %d WEIGHT_BYTES %llu CACHE_BYTES %llu\n",part.first(),part.last(),
+    std::fprintf(stderr,"MOENET_GPU_SLICE %d %d WEIGHT_BYTES %llu CACHE_BYTES %llu\n",first,last,
         static_cast<unsigned long long>(m.weights),static_cast<unsigned long long>(m.state));
     std::fprintf(stderr,"MOENET_GPU_MEMORY WEIGHTS %llu STATE %llu SCRATCH %llu HOST %llu\n",static_cast<unsigned long long>(m.weights),
         static_cast<unsigned long long>(m.state),static_cast<unsigned long long>(m.scratch),static_cast<unsigned long long>(m.host));
-    serve(s,d,part,cpu,final_step.get());
+    serve(s,d,first,part.end-part.begin,cpu,final_step.get());
     return 0;
 }
 }

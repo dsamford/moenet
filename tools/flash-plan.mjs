@@ -1,11 +1,11 @@
 // Offline only. No model, network, certificate or GPU access.
 import {readFile} from 'node:fs/promises';
 import {parseArgs} from 'node:util';
-import {planFlash} from '../runtime/wan/flash-placement.mjs';
-const usage='Usage: node tools/flash-plan.mjs SNAPSHOT.json [--run] [--context TOKENS] [--no-mtp]';
+import {planFlash,planFlashDistributed} from '../runtime/wan/flash-placement.mjs';
+const usage='Usage: node tools/flash-plan.mjs SNAPSHOT.json [--run] [--context TOKENS] [--no-mtp] [--whole-only]';
 try {
   const {values,positionals}=parseArgs({allowPositionals:true,options:{
-    context:{type:'string'},run:{type:'boolean'},'no-mtp':{type:'boolean'},help:{type:'boolean'}
+    context:{type:'string'},run:{type:'boolean'},'no-mtp':{type:'boolean'},'whole-only':{type:'boolean'},help:{type:'boolean'}
   }});
   if(values.help) console.log(usage);
   else {
@@ -21,7 +21,8 @@ try {
         ...(worker&&{worker:{backend:worker.backend,arch:worker.arch}})
       }))};
     }
-    const plan=planFlash({...settings,...(values.context!==undefined&&{context:Number(values.context)}),
+    const planner=values['whole-only']?planFlash:planFlashDistributed;
+    const plan=planner({...settings,...(values.context!==undefined&&{context:Number(values.context)}),
       ...(values['no-mtp']&&{mtp:false})});
     console.log(JSON.stringify(plan,null,2));
     if(!plan.fits) process.exitCode=2;
