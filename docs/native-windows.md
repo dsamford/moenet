@@ -1,58 +1,65 @@
 # Build and test the CUDA backend on Windows
 
-For a tester with an NVIDIA card from the Ampere generation on, for example an RTX 5090. The kernels passed the self-test on
-an RTX 4090 under Linux. **Nobody has built or run them on Windows, and no Blackwell card has run them.** The test needs no
-model, does not touch a moenet installation and never uses the network.
+The standalone checker runs synthetic blocks. It does not need a model, a network connection or a running Moenet
+installation. The Windows RTX 5090 test used Visual Studio 2022 and CUDA 13.2. See the verification notes below.
 
 ## Install
 
-| What | Which parts |
+| Component | Selection |
 |---|---|
-| Visual Studio 2022 or 2026, or its free Build Tools | workload "Desktop development with C++". 2026 needs toolkit 13.2 or newer; 2022 works with every 13.x |
-| [CUDA toolkit 13.x](https://developer.nvidia.com/cuda-downloads) | nvcc, crt, cudart, cccl. The full installer also works |
-| NVIDIA display driver, 580 series or newer | separate download: toolkits from 13.1 on do not contain it |
+| Visual Studio 2022 or its Build Tools | Desktop development with C++ including MSVC, x64 tools and the Windows SDK. Use an AVX2-capable CPU. |
+| [CUDA toolkit 13.x](https://developer.nvidia.com/cuda-downloads) | Use the full toolkit or the [13.2.0 Windows x64 archives](https://developer.download.nvidia.com/compute/cuda/redist/redistrib_13.2.0.json) for cuda_nvcc, cuda_crt, cuda_cudart, cuda_cccl and libnvvm. Add cuda_cuobjdump and cuda_nvdisasm for binary inspection. |
+| NVIDIA display driver | Use a driver supporting the card and toolkit. The test machine used 610.88. |
 
-The toolkit's silent installer takes the parts by name, for example for 13.5:
-`<installer>.exe -s nvcc_13.5 crt_13.5 cudart_13.5 cccl_13.5`. Open a new window afterwards. The processor needs AVX2.
-Visual Studio 2019 is refused: its compiler may fuse multiplications and additions, which would change the CPU reference.
+Use VS 2022 when available. VS 2026 requires CUDA 13.2 or newer. Check the
+[NVIDIA compiler table](https://docs.nvidia.com/cuda/archive/13.2.0/cuda-installation-guide-microsoft-windows/index.html)
+and test the actual pairing. If nvcc rejects the host compiler, use the VS 2022 x64 shell. Keep the compiler checks
+and precision flags enabled. VS 2019 can fuse operations in the reference that must remain separate.
 
 ## Build
 
-In any PowerShell, in the repository folder. For an RTX 5090:
+From the repository root in ordinary 64-bit Windows PowerShell 5.1 or PowerShell 7, use a fresh output directory.
+For one RTX 5090 use the architecture-specific target `120a`. A generic `120` build cannot run this FP4 path.
 
 ```powershell
-powershell -ExecutionPolicy Bypass -File runtime\backend\cuda\build.ps1 -Out C:\moenet-native -Arch 120a
+$out = Join-Path (Get-Location) ('.cache\native-' + (Get-Date -Format yyyyMMdd-HHmmss))
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File runtime\backend\cuda\build.ps1 -Out $out -Arch 120a
+if ($LASTEXITCODE) { throw 'Native build failed' }
 ```
 
-The script finds Visual Studio itself. If it says `cl.exe is missing`, start the same command from "x64 Native Tools Command
-Prompt for VS 2022" (or 2026) in the Start menu. If nvcc says `Host compiler targets unsupported OS`, which one user has
-[reported](https://forums.developer.nvidia.com/t/383253) for Visual Studio 2026, use Visual Studio 2022.
+Selection order is `-CudaRoot <toolkit directory>`, `CUDA_PATH`, then `nvcc.exe` on PATH. Verify the selected
+compiler with `nvcc --version` from that directory. A driver can report a different CUDA version. The build
+keeps an existing x64 developer shell. Otherwise it searches for VS 2022 first, then a compatible VS 2026.
+If discovery fails, launch PowerShell inside the x64 Native Tools Command Prompt for VS 2022 and retry.
 
-Without `-Arch` it builds for every supported card, which takes longer. Several cards: `-Arch "89,120a"`. `120a`, not `120`: the
-FP4 instruction exists only for the architecture-specific target. The folder then contains `moenet_cuda.dll`, `moenet_cpu.dll`
-(the reference), `moenet-native-check.exe` and `moenet-segment-native.exe`.
+Omitting `-Arch` builds all supported targets. Use `-Arch "89,120a"` for a 4090 and 5090 together. The output
+contains `moenet_cuda.dll`, `moenet_cpu.dll`, `moenet-native-check.exe` and `moenet-segment-native.exe`.
+Use `cuobjdump -lelf` on the CUDA DLL to verify `sm_120a` code. The device name at run time still says `sm_120`.
+`-OnlyHost` builds the CPU reference, checker and worker without CUDA.
 
 ## Test
 
-Close programs that use the card, resident moenet included, and keep about 2 GB of VRAM free.
+Use an idle GPU with about 2 GB free. Coordinate before interrupting any resident worker. An idle registration
+listener can remain up. Run each command separately, record `$LASTEXITCODE` after each and save stdout and stderr.
+CPU load and reference thread count can change the timings substantially.
 
 ```powershell
-C:\moenet-native\moenet-native-check.exe --backend cuda --small    # small model, about a minute
-C:\moenet-native\moenet-native-check.exe --backend cuda            # full-size blocks and a speed table, about 5 minutes
+& "$out\moenet-native-check.exe" --backend cuda --small    # small model, about a minute
+& "$out\moenet-native-check.exe" --backend cuda            # full-size blocks and a speed table, about 5 minutes
 ```
 
-The times are from the RTX 4090 with 4 processor threads. Most of it is the CPU reference. With several cards, choose one with
-`--device N`; the first lines list them.
+The estimates are from an RTX 4090 with four CPU reference threads (`--threads 4`). The reference accounts
+for much of the test duration. On systems with several cards, choose one with `--device N`.
 
 ### FP4 experts, Blackwell only
 
 The commands above use int8 inputs everywhere. On an RTX 50 card the experts can also take 4-bit float inputs, which the FP4
 tensor cores multiply. It is never chosen automatically, and int8 stays the default, because 4-bit inputs cost some accuracy.
-**These kernels have not run on any Blackwell card**, so this is the test that matters most:
+Run the hardware path explicitly in both sizes.
 
 ```powershell
-C:\moenet-native\moenet-native-check.exe --backend cuda --small --path fp4   # first, about a minute
-C:\moenet-native\moenet-native-check.exe --backend cuda --path fp4           # then this, about 5 minutes
+& "$out\moenet-native-check.exe" --backend cuda --small --path fp4   # first, about a minute
+& "$out\moenet-native-check.exe" --backend cuda --path fp4           # then this, about 5 minutes
 ```
 
 | Path | Expert weights | Expert inputs |
@@ -61,7 +68,7 @@ C:\moenet-native\moenet-native-check.exe --backend cuda --path fp4           # t
 | `matrix` | MXFP4 as stored, widened to int8 | int8; always run as a control |
 
 What the output shows:
-1. `FP4 test: ... exact`: every pair of 4-bit codes with every pair of scales, tried on the card's own instruction in the first
+1. `FP4 test: 4129024 products ... exact` covers every pair of 4-bit codes with every pair of scales, tried on the card's own instruction in the first
    second. If the card computes differently than documented, the path stops there with the counts. That line is worth
    sending even if nothing else works.
 2. `reference: 4-bit expert inputs decoded on the CPU`: this path is compared with its own reference, not with the int8
@@ -79,22 +86,37 @@ the other; `fp4` is listed there but must be named. A few feed-forward and block
 say `ok`: they are allowed only because the line `its steps:` below them proves each step. At full size, the sizes of the
 errors under `whole segment` are for information only; `same as its blocks one by one` must say `bit-identical`.
 
-**Please send back** the complete output, good or bad. It contains the card's name, driver version and memory size, but no
-serial number, address, host name or path. The build prints paths, so look through its output before posting it.
+Keep the complete output on success or failure. Record the source commit and any local changes, compiler versions,
+architecture and driver. Inspect the output before sharing it. Build messages and runtime errors can include private paths.
 
 | Message | Meaning |
 |---|---|
-| `Visual Studio has no C++ tools` | add the workload named above |
-| `nvcc.exe not found` | toolkit missing, or the window is older than the installation |
+| `Install Visual Studio 2022 or 2026` | add the workload named above |
+| `Cannot find ... nvcc.exe` | toolkit missing, or the window is older than the installation |
 | `library missing, or its GPU runtime is not installed` | `moenet_cuda.dll` or `moenet_cpu.dll` is not next to the program, or a DLL it needs is missing |
 | `no supported device` | driver too old, or a card before Ampere |
 | `FAIL` in a line, or `FAILED` at the end | a real finding: please send the whole output |
 
-If the screen freezes for a moment or Windows reports that the display driver was reset, stop and send that too. Windows
-resets a card that does not respond for 2 seconds by default. No single step here should come near that, but this is
-untested on Windows.
+Stop if Windows resets the display driver. Record which command was running and inspect the error before trying again.
 
-## What was checked before, and what was not
+## Verification scope
+
+Windows RTX 5090, MSVC 14.44.35207 and nvcc 13.2.51, based on `559cad0` with the MSVC C2280 ownership fix.
+All four checker commands exited 0. They use four generated blocks.
+
+| Paths | Small | Full |
+|---|---:|---:|
+| matrix, dot, baseline | 438 passed | 429 passed |
+| fp4 and matrix | 300 passed | 294 passed |
+
+The card returned all 4,129,024 products exactly, with sums within 1e-6 and scale rows in order. At 16 rows,
+the full FP4 run measured 1.99 ms per batch versus 1.97 ms for its matrix control. At 28,672 positions the
+medians were 2.05 and 1.96 ms respectively. CPU load was high during this single run. Keep int8 as the default
+until repeated trials on representative workloads justify changing it.
+
+The revised build script was also tested from ordinary Windows PowerShell 5.1 and PowerShell 7 with VS 2022.
+Both builds passed all 300 checks with `--backend cuda --small --path fp4 --no-speed --threads 4`.
+These results cover the kernels. Model quality, multi-host performance and deployment need separate validation.
 
 | Checked, under Linux | How |
 |---|---|
@@ -104,16 +126,31 @@ untested on Windows.
 | CPU reference, self-test, segment worker | compiled for Windows with MinGW-w64. Under Wine the self-test passed with the CPU reference; it also opened a real segment file, and all checks of that block passed before a time limit ended the run. The worker was only compiled |
 | CUDA library's host code | no Windows-specific code; the host compiler finds no non-standard C++ in it |
 
-Not checked: a build with Microsoft's compiler, nvcc on Windows, the search for Visual Studio, the CUDA library on Windows,
-any Blackwell card, and the segment worker in a moenet session on Windows.
+The earlier Linux and Wine checks above are separate from the Windows test. VS 2026 and a Windows native
+segment worker in a live Moenet session remain unverified here.
 
 Sources, read on 2026-12-29: NVIDIA's CUDA Installation Guide for Microsoft Windows 13.5 (compilers, parts, driver), the
 same guide for 13.0 and 13.1 (no Visual Studio 2026), and CUDA release notes (driver 580 for 13.x); Microsoft Learn on `/fp`, `powershell.exe -File`, the MSVC command line and `TdrDelay`;
 the vswhere wiki; `nvcc --help` of 13.2.
 
+## Windows worker validation
+
+The updated worker integration passed all four self-tests again on the RTX 5090 using `--threads 4`.
+The Windows package preview verified its 91 payload files, and the Vulkan and CUDA inventories agreed
+on the card's PCI address. The default selection stayed on Vulkan. Explicit native selection opened
+CUDA `matrix` for int8 and `fp4` for NVFP4.
+
+An offline check then loaded blocks 3 and 4 from the hash-verified public MXFP4 `segment-0.gguf` through
+the JavaScript launcher. Each path ran 34 frames with synthetic residuals in a 4,096-position window.
+After a 16-row prefix, the test kept a prefix of an eight-row verification batch, replaced the last
+one through seven rows and compared the next four rows with a clean run. Reset, replay and continuation
+were byte-identical within each path. The two input formats produced different residuals from one another.
+This exercise covered the worker boundary. It did not test text generation or a WAN session.
+
 ## After the self-test: a moenet session
 
-Continue only if the self-test passed. A release package already contains the four files. In a source checkout, build into
+Continue only after a passing self-test. Native-enabled packages include all four files. The existing alpha.11 package
+uses Vulkan. In a source checkout, build into
 `.cache\windows-native`, where the packager also looks, and copy the worker and the library next to moenet's own programs:
 
 ```powershell
@@ -125,18 +162,19 @@ A release is built without `-Arch`, so that it contains the code for all support
 
 The commands below are for a release package. In a source checkout, use `node tools/gpu-cli.mjs` instead of `.\moenet.cmd`.
 
-1. `dumpbin /dependents .cache\windows-native\moenet_cuda.dll` in a Visual Studio prompt should list only DLLs of Windows
-   itself. `moenet_cpu.dll` may also need `VCOMP140.DLL`, which comes with the Visual C++ runtime. Nobody has checked this yet.
+1. Check the build with `dumpbin /dependents` from a Visual Studio prompt. On Windows x64 with VS 2022, the CUDA DLL,
+   checker and worker directly imported only `KERNEL32.dll`. The CPU reference also imported `VCOMP140.DLL`.
+   Install the x64 Visual C++ Redistributable if that runtime is missing.
 2. `.\moenet.cmd inventory`. The `native` object must list the card under `cuda` with `"error":null`, its `arch`, its
    `paths`, and a `deviceId` that names the same PCI address as the Vulkan list.
-3. Start the server with `--backend native`, with your usual options. It must print a line such as
+3. Start the server with `--profile mxfp4 --backend native` and your usual site options. It must print a line such as
    `Vulkan0 native cuda worker (sm_120, path matrix, int8 expert inputs, library SHA-256 ...)`.
 4. Run a short prompt twice in one resident session, then the same prompt with a Vulkan server. The commands are in the
    [quickstart](gpu-quickstart.md#start-a-native-session). Within the native session both runs must give the same tokens and
    hashes. Between native and Vulkan the hashes will differ.
-5. Watch the dedicated and shared GPU memory in Task Manager. The CUDA worker shares the card with the Vulkan decoder, which
-   nobody has tried on any system. Shared memory must not grow while the worker loads.
+5. Watch the dedicated and shared GPU memory in Task Manager. The CUDA worker shares the card with the Vulkan decoder, so
+   check that shared memory stays flat while the worker loads. Full Windows sessions still need live validation.
 6. Only then add `--experts nvfp4`. The server's line must say `path fp4, nvfp4 expert inputs`.
 
-Useful to send back: the output of steps 1 to 3, the report files, and the server's standard error. **Look through them
-first:** the standard error can contain paths, and reports can contain text of the prompt.
+Review the output of steps 1 to 3, the reports and the server logs before sharing. Remove machine-specific paths,
+addresses, credentials and private prompt text.

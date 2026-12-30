@@ -289,7 +289,7 @@ States: **tested** on that card, **path tested** (the same path ran correctly on
 | CUDA Ada sm_89 | tensor cores, int8 (`mma` 16x8x32) | yes (`dp4a`) | CUDA | matrix, dot, baseline | tested on an RTX 4090, see "CUDA backend" |
 | CUDA Hopper sm_90 | tensor cores, int8 (`mma` 16x8x32) | yes (`dp4a`) | CUDA | matrix, dot, baseline | compiled only |
 | CUDA Blackwell sm_100 | tensor cores, int8 (`mma` 16x8x32) | yes (`dp4a`) | CUDA | matrix, dot, baseline | compiled only |
-| CUDA Blackwell sm_120 (RTX 50) | tensor cores, int8 and FP4 | yes (`dp4a`) | CUDA | matrix, dot, baseline; by name: fp4 | compiled only |
+| CUDA Blackwell sm_120 (RTX 50) | tensor cores, int8 and FP4 | yes (`dp4a`) | CUDA | matrix, dot, baseline and explicit fp4 | **tested** on Windows RTX 5090 with synthetic blocks |
 | SYCL Xe1 Arc Alchemist (dg2) | XMX | see below | oneAPI | matrix, baseline | not built |
 | SYCL Xe2 Battlemage (bmg) | XMX | see below | oneAPI | matrix, baseline | not built |
 | SYCL Xe-LP (tgl, dg1, rkl, adl) | none | see below | - | baseline | not built |
@@ -382,7 +382,7 @@ Where this comes from:
 
 `runtime/backend/cuda/build.sh OUTPUT_DIR` builds one library with code for sm_80, 86, 89, 90, 100 and 120a, and PTX that the
 driver compiles for other cards. It needs CUDA toolkit 13.x in a container, and no card. `build.ps1` does the same on Windows
-and also builds the self-test. **It has not been run on Windows yet**: see [native-windows.md](native-windows.md).
+and also builds the self-test. See the [Windows build and verification notes](native-windows.md).
 
 Paths: `matrix` (int8 `mma`, the default), `dot` (`dp4a`) and `baseline` (plain integer arithmetic). They share one weight
 layout and differ only in how the integer sums are formed. No path uses FP8.
@@ -469,7 +469,7 @@ position 30,960. Five errors planted in the new search were all found.
 GPU timestamps for 16 rows, 6.4 ms of kernels in total: expert products 2.2, dense 8-bit products 1.6, recurrent state 0.6,
 residual streams 0.4, float products 0.3, everything else about 1.3.
 
-Not done: a run on any other card, the Windows build, and a run behind the JavaScript side.
+The Windows RTX 5090 passed the generated small and full cases on all three int8 paths and hardware FP4. A live Windows session with the Linux workers remains unverified.
 
 ## What can break a card we have not seen
 
