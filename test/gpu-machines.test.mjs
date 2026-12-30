@@ -742,6 +742,12 @@ test('Nano and Flash take turns on one server, port and enrollment, without a re
   for(const r of [ours,theirs]) assert.deepEqual([r.fingerprint,r.route.frames,r.link.class,r.link.format],[l.fingerprint,4,'internet','int8']);
   assert.ok(ours.route.received<4*flashCodec.wireSize(8,true,'float32')+4*flashCodec.wireSize(8,false,'float32'));
   assert.equal(l.calls.filter(c=>/^lab opens/.test(c)).length,10);
+  assert.equal(l.calls.filter(c=>/closes/.test(c)).length,10);
+  assert.equal(l.server.status().flashResident.worker,l.id);
+  assert.equal(ours.residency.id,l.server.status().flashResident.id);
+  await assert.rejects(l.run(3,{id:l.id}),/Release the resident Flash coordinator/);
+  await control(l.state,{command:'release',id:l.id});
+  assert.equal(l.server.status().flashResident,undefined);
   assert.equal(l.calls.filter(c=>/closes/.test(c)).length,11);
   ({job}=await nano(2));
   assert.deepEqual((await l.result(2)).tokens,(await l.result(1)).tokens);
