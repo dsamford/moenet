@@ -41,9 +41,28 @@ New profiles also include `batchPresence`, `rowMaxCounts`, `batchMaxCounts` and 
 
 Each timing object contains `sum`, `mean`, `min`, `max`, `p50` and `p95` in milliseconds. Percentiles are upper estimates from a fixed histogram with eight buckets per octave, capped at the maximum observation. The decode interval covers the host call into the backend. Routed event intervals can include fusion, waiting and helper traffic. Concurrent windows can overlap other GPU work. Compare decode wall time at matching input shapes and use routed intervals for diagnosis. Adding windows to decode time would double-count work.
 
+## Read streams and totals
+
+`blocks` counts by batch. Two more lists follow single rows, because only a row can be kept or taken back.
+
+* `totals` covers every stream since the model was loaded.
+* `streams` holds the running stream and up to four before it, numbered from 1 per process. `open` says whether more rows can follow. It can't tell a finished answer from a lost connection. `promptTokens` and `finalPosition` are `null` when the worker doesn't know them.
+
+Both consist of entries per block and phase:
+
+| Field | Meaning |
+| --- | --- |
+| `evaluatedRows`, `evaluated[e]` | Rows that the cards computed, and how many of them selected expert `e`. This is the load. |
+| `keptRows`, `kept[e]` | Rows that stayed in the text. |
+| `undecidedRows` | Rows that a rollback can still reach or that ended with unknown status. Bounded by the rollback window per stream and block. Lifetime totals can exceed it. |
+
+Rejected rows are `evaluatedRows - keptRows - undecidedRows`. The sum of `evaluated` is `evaluatedRows` times the experts per row, and `kept` works the same way. The phase is `prefill` for a row inside the prompt, `verify` after it and `inference` if the prompt length is unknown. A batch across the end of the prompt is divided here, but stays one `inference` batch in `blocks`. Warm-up is in neither list. A stream is `complete` only if none of its batches was left out.
+
+A stream starts with a batch at position 0. The last rows of a stream then stay undecided, and a short warm-up looks like a stream. A launcher that sets `MNB_EXPERT_FRAMES=1` can mark the streams instead. The worker prints `MOENET_GPU_EXPERT_FRAMES 1` when it is ready for the marks. A mark takes the place of a batch header on standard input and gets no reply. Its four little-endian uint32 fields are `0x31535845`, kind (1 for start or 2 for end), prompt length or final position, and zero. A zero value means unknown for either kind. Everything outside a marked stream counts as warm-up. An impossible final position, including one inside a known prompt, leaves the last rows undecided.
+
 ## Snapshot lifecycle
 
-Counters accumulate for the process lifetime. A writer thread consumes completed batches from a queue capped at 32. If the queue fills, the producer waits rather than dropping observations. The writer updates a single file by replacing a temporary file after roughly two seconds idle, every 30 seconds during sustained activity and on a clean close. Forced termination can lose pending observations. Read the latest snapshot once. For comparisons of two snapshots of the same process, subtract additive counters only. Quantiles and the truncated pair list cannot be subtracted.
+Counters accumulate for the process lifetime. A counting thread consumes completed batches from a queue capped at 32. The model never waits for it. If the queue is full, the batch is left out, `droppedBatches` counts it and `complete` becomes false. A second thread atomically publishes changed data on a two-second target interval during sustained activity and on a clean close. Slow storage can delay publication. If a write fails, the worker warns once, keeps counting and tries again with the next snapshot. `complete` is also false if counting itself had to stop. Forced termination can lose changes since the last successful write. Read the latest snapshot once. For comparisons of two snapshots of the same process, subtract additive counters only. Quantiles and the truncated pair list cannot be subtracted.
 
 The writer stores only observed combinations. Pair counters need about one MiB of host memory per observed block and phase shared by all widths. Each pair count is a 64-bit integer. Neither host counter storage nor the file format grows with context length.
 

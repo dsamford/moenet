@@ -250,6 +250,7 @@ export async function openStage(bin,spec,session,d,move,signal,onExit) {
     }
     if(/^MOENET_GPU_(SHADERS|GRAPH) /.test(line)) observe?.(line);
     if(line.startsWith('MOENET_GPU_DEVICE ')) opened.resolve(line);
+    if(line.startsWith('MOENET_GPU_EXPERT_WARNING ')) console.error(w.id,line);
     if(/^MOENET_GPU_(EXPERT_MOVE|MEMORY) /.test(line)) {
       evidence.push(line);
       if(line.startsWith('MOENET_GPU_MEMORY ')) allocated.resolve();
