@@ -7,6 +7,7 @@ import {linkFormat,openHeader} from './link-format.mjs';
 import {reader,validateReply} from './transport.mjs';
 import {limit,send} from './peer.mjs';
 import {flashCodec} from './flash-codec.mjs';
+import {flashAlpn} from './flash-enrolled.mjs';
 import {flashGeometry,flashId,flashRevision,flashMaxRemote} from './flash-model.mjs';
 import {expertRanges} from './flash-experts.mjs';
 
@@ -14,14 +15,17 @@ const hash=value=>createHash('sha256').update(value).digest();
 const digest=/^[a-f0-9]{64}$/;
 const count=36;
 
-export function flashSession(plan,{manifestSha256,rows=8,pipeline=5,format='float32',epoch}={}) {
+// `formats` names one format per class of link, {wan,lan}. The class is measured
+// when the sites connect, so the fingerprint covers both.
+export function flashSession(plan,{manifestSha256,rows=8,pipeline=5,format='float32',formats,epoch}={}) {
   if(plan?.model!==flashId||!plan.fits||!plan.returnHead||!plan.mtp||
      !digest.test(manifestSha256)||typeof manifestSha256!=='string'||
      !Number.isSafeInteger(epoch)||epoch<1||pipelineDepth(pipeline)<2)
     throw Error('Expected a feasible Flash MTP plan, manifest, pipeline and route epoch');
   const context=contextSize(plan.context),rollback=gpuDraftWindow(plan.rollback);
   batchRows(rows,context);
-  linkFormat(format);
+  if(formats!==undefined) format={wan:linkFormat(formats?.wan),lan:linkFormat(formats?.lan)};
+  else linkFormat(format);
   if(plan.devices.length>flashMaxRemote+1) throw Error('Too many remote Flash GPUs');
   const owners=new Map(),sites=[];
   for(const d of plan.devices) {
@@ -45,18 +49,23 @@ export function flashSession(plan,{manifestSha256,rows=8,pipeline=5,format='floa
   return {...route,fingerprint:hash(JSON.stringify(route)).toString('hex')};
 }
 
+export function flashLinkSession(session,kind) {
+  return typeof session.format==='string'?session:{...session,format:linkFormat(session.format[kind])};
+}
+
 // A fresh nonce traverses all sites before the coordinator sees an ACK.
 // The authenticated peer at each end must agree on the edge ordinal too.
-export async function flashHandshake(session,index,up,down,timeout=600000) {
+const flashProtocols=['moenet-chain/1',flashAlpn];
+export async function flashHandshake(session,index,up,down,timeout=600000,read=socket=>reader(socket,true)) {
   const {fingerprint,...identity}=session;
   if(fingerprint!==hash(JSON.stringify(identity)).toString('hex')) throw Error('Modified Flash session');
   if(!session.sites[index]||Boolean(up)!==(index!==0)||Boolean(down)!==(index+1<session.sites.length))
     throw Error('Incorrect Flash chain endpoints');
   for(const socket of [up,down].filter(Boolean)) {
-    if(!socket.authorized||socket.alpnProtocol!=='moenet-chain/1'||socket.getProtocol()!=='TLSv1.3')
+    if(!socket.authorized||!flashProtocols.includes(socket.alpnProtocol)||socket.getProtocol()!=='TLSv1.3')
       throw Error('Flash links require authenticated chain TLS');
   }
-  const readUp=up&&reader(up,true),readDown=down&&reader(down,true);
+  const readUp=up&&read(up),readDown=down&&read(down);
   const msg=(tag,edge,nonce)=>Buffer.concat([Buffer.from(tag),Buffer.from([edge]),
     Buffer.from(session.fingerprint,'hex'),nonce]);
   try {
@@ -112,6 +121,7 @@ export async function serveFlashHop(session,index,links,stages,{pipe,timeout=600
   const queues=lanes(),cursor=flashCursor(session),tx=queues.lane(),rx=queues.lane(),reply=queues.lane();
   const input=readUp??flashPipeReader(pipe),pending=new Set();
   const last=!down;
+  linkFormat(session.format);
   let frames=0,sent=0,received=0;
   const abort=error=>{
     queues.fail(error);

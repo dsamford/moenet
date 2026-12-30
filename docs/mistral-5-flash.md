@@ -1,6 +1,6 @@
 # Mistral 5 Flash multi-host experiment
 
-[Draft PR #19](https://github.com/dsamford/moenet/pull/19) tracks the text-only Flash MXFP4 model and MTP. **Waiting for hardware validation.** The full checkpoint, all GPU backends together and one million positions have yet to run. The normal registration server and packaged inference commands still serve Nano. Flash has a separate experimental launcher for a trusted, explicitly configured chain. The planning commands have no authority to start a session.
+[Draft PR #19](https://github.com/dsamford/moenet/pull/19) tracks the text-only Flash MXFP4 model and MTP. **Waiting for hardware validation.** The full checkpoint, all GPU backends together and one million positions have yet to run. The packaged inference commands still serve Nano. Flash has a separate experimental launcher. A route of two sites uses the running registration server with its port and the existing enrollment, so Nano and Flash can take turns. A longer chain needs explicit TLS endpoints. The planning commands have no authority to start a session.
 
 ## Capacity and automatic placement
 
@@ -102,29 +102,45 @@ node tools/flash-trial.mjs assemble settings.json windows.json lab.json --out ro
 node tools/flash-trial.mjs plan route.json
 ~~~
 
-The `settings.json` file specifies a positive `epoch`, total context and the SHA-256 of the verified `flash-layout.json`. Replace the placeholder with the real digest. Start with the short context. These example settings use the default format and pipeline.
+The `settings.json` file specifies a positive `epoch`, total context and the SHA-256 of the verified `flash-layout.json`. Replace the placeholder with the real digest. Start with the short context. 
 
 ~~~json
 {
   "epoch": 1,
-  "context": 4096,
+  "context": 32768,
   "manifestSha256": "REPLACE_WITH_64_LOWERCASE_HEX_DIGITS",
-  "format": "float32",
   "rows": 8,
   "pipeline": 5
 }
 ~~~
 
-Share the immutable `route.json` privately. The plan lists the participating sites, shard filenames, estimated allocations, expert ranges and fingerprint. Only those sites participate. On a membership or memory change, collect fresh probes, increment the epoch and recompute. A changed route requires new approvals. There is no in-flight migration. A disconnection ends the request. Start subsequent sessions with fresh state. These experiments use private adjacent links outside the existing Nano enrollment process.
+Link formats work as for Nano. Without `"format"` in the settings, `assemble` takes `--wan-format` (default `int8`) and `--lan-format` (default `float32`). Both are part of the fingerprint, and the measured class of the link picks one of them. Add `--wan-format float32` for a first correctness run. A `"format"` in the settings applies to every link, and a chain with its own TLS endpoints requires it.
 
+Share the immutable `route.json` privately. The plan lists the participating sites, shard filenames, estimated allocations, expert ranges and fingerprint. Only those sites participate. On a membership or memory change, collect fresh probes, increment the epoch and recompute. A changed route requires new approvals. There is no in-flight migration. A disconnection ends the request. Start subsequent sessions with fresh state. 
 Each participating site extends its own local settings.
 
 - Set `modelDir` to the directory containing the approved manifest, license and assigned files. Independently verify the manifest digest and binary checksums. Then run `node tools/flash-trial.mjs verify route.json local.json` and compare the fingerprint at every site.
-- Each worker sets `listen` with a bind IP in `host`, TCP `port`, PEM paths `ca`, `cert`, `key` and the predecessor's certificate DNS name in `clientName`. Each site except the last sets `next` with the successor's `host`, `port`, local PEM paths and the expected DNS name in `servername`. Use mutually authenticated TLS 1.3 over private routes. Peers can see activations and metadata. Only use trusted operators and non-sensitive prompts.
 - Windows also sets `decoderBin`, a single-line `prompt` and `outputTokens` from 2 to 4,096. Use raw text for the initial test. The Flash chat template remains unvalidated. The current experimental chain uses head return, fixed depth three MTP and seven rollback positions. The context limit includes both input and output.
-- After operator approval, set `approvedFingerprint` in each local config to the exact shared plan fingerprint. Start `node tools/flash-trial.mjs run route.json local.json --out NEW_REPORT.json` once per site in reverse order, starting at the tail. Wait for each listener before starting its predecessor. The coordinator starts last. The output path must be new. An interrupted attempt can leave an empty file. Only successful completion produces a valid report. Validate frame totals, memory evidence, token quality and rollback. The coordinator report includes text and must remain private.
+- After operator approval, set `approvedFingerprint` in each local config to the exact shared plan fingerprint. Then start the sites as described below. The output path must be new. An interrupted attempt can leave an empty file. Only successful completion produces a valid report. Validate frame totals, memory evidence, token quality and rollback. The coordinator report includes text and must remain private.
 
-Each worker keeps its own ordered queue. The chain verifies the manifest, epoch, route, context, codec, rollback and ownership before the first frame. The final worker returns normalized hidden states. Intermediate sites relay the reply without re-encoding. The current launcher handles one request, with no live hot join or automatic model sync.
+### Start over the registration port
+
+This is the normal way for a coordinator and one worker site with any number of its GPUs. The worker dials the coordinator exactly as for Nano, with the same address, port and certificate. It opens no port, and nobody creates certificates. A machine that is not enrolled yet joins once as for Nano.
+
+1. Release a loaded Nano session. The registration server can keep running, but its version must support Flash. A new version doesn't need a new enrollment.
+2. On the worker, run `node tools/flash-trial.mjs run route.json local.json --out NEW_REPORT.json`. It connects, verifies its files, loads its cards and prints `Ready. Waiting for the coordinator to start.` It waits for up to an hour.
+3. On the coordinator, run the same command with its own files while the registration server runs. The server checks the route, the approval and the free memory, loads its card and starts. The command returns at once. The server log names the finished report or the error.
+
+Add `--state DIR` on a site whose Nano state is not in the default folder. The coordinator accepts only an enrolled worker that waits with the same fingerprint and site name. If several do, set `"worker"` in its `local.json` to the 16-character worker code. Nano requests are refused while Flash runs. A mistake found on the coordinator before the handshake doesn't cost the worker its loaded cards. After a finished or interrupted session, start the worker again.
+
+### Start a longer chain
+
+A route of three or more sites uses private adjacent links outside the enrollment.
+
+- Each worker sets `listen` with a bind IP in `host`, TCP `port`, PEM paths `ca`, `cert`, `key` and the predecessor's certificate DNS name in `clientName`. Each site except the last sets `next` with the successor's `host`, `port`, local PEM paths and the expected DNS name in `servername`. Use mutually authenticated TLS 1.3 over private routes.
+- Start the command above once per site in reverse order, starting at the tail. Wait for each listener before starting its predecessor. The coordinator starts last.
+
+Peers can see activations and metadata. Only use trusted operators and non-sensitive prompts. Each worker keeps its own ordered queue. The chain verifies the manifest, epoch, route, context, codec, rollback and ownership before the first frame. The final worker returns normalized hidden states. Intermediate sites relay the reply without re-encoding. The current launcher handles one request, with no live hot join or automatic model sync.
 
 ## Watch for an authorized test
 

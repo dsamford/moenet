@@ -3,7 +3,7 @@
 import {createServer as createTls,connect as tlsConnect} from 'node:tls';
 import {connect as tcpConnect,createServer as createPipe,createConnection,isIP} from 'node:net';
 import {createHash,randomBytes,X509Certificate} from 'node:crypto';
-import {readFile,writeFile,mkdir,readdir,lstat,rename,unlink} from 'node:fs/promises';
+import {open,readFile,writeFile,mkdir,readdir,lstat,rename,unlink} from 'node:fs/promises';
 import {existsSync} from 'node:fs';
 import {execFileSync} from 'node:child_process';
 import {once} from 'node:events';
@@ -39,6 +39,8 @@ import {agree,describeLink,ownView,peerLists,readView,siteBindings} from '../run
 import {phaseFormats,packedFormats,peerFormats,negotiatedFormat} from '../runtime/wan/link-format.mjs';
 import {frames,reportFrame,spread} from '../runtime/wan/run-report.mjs';
 import {heartbeat} from '../runtime/wan/heartbeat.mjs';
+import {flashAlpn,flashDesk,enrolledLink} from '../runtime/wan/flash-enrolled.mjs';
+import {flashRoute,runFlashSite} from '../runtime/wan/flash-runtime.mjs';
 
 const enroll='moenet-enroll/1',work='moenet-worker/1',cachedWork='moenet-cache/1',observed='moenet-observe/1';
 const fresh=()=>randomBytes(16).toString('hex');
@@ -280,7 +282,39 @@ export async function control(state,message) {
   } finally {socket.destroy();}
 }
 
-export async function startServer(opts,{modelRoot=join(home,'models','phase0'),sendFiles=sendLayers,sendLayer=sendLayerFiles,run=runSite,probe=placementDevices,prepare=prepareCache,prepareLayers=prepareLayerCache,resolveLocal=localWorkers,marks=cardMarks,testLocal=testCards,beating,time=layerTime,log=console.log}={}) {
+// PowerShell may write a byte order mark.
+const localJson=async file=>JSON.parse((await readFile(file,'utf8')).replace(/^\uFEFF/,''));
+export function approveFlash(session,config,coordinator) {
+  const index=session.sites.findIndex(s=>s.id===config.site);
+  if(index<0||config.coordinator!==coordinator||coordinator!==(index===0)) throw Error('Incorrect site or coordinator role');
+  if(config.approvedFingerprint!==session.fingerprint) throw Error('The site has not approved this route fingerprint');
+}
+
+// The worker's side of a Flash session. It needs an enrollment and nothing else:
+// same coordinator, port and certificate as for Nano.
+export async function joinFlash({state=defaultState,config,snapshot,options},{run=runFlashSite,beating,log=console.error}={}) {
+  const {session}=flashRoute(snapshot,options);
+  approveFlash(session,config,false);
+  if(session.sites.length!==2||config.listen||config.next) throw Error('The registration port serves a Flash route of two sites');
+  const {request,host,port,pin}=await json(join(state,'enrollment.json')).catch(cause=>{throw Error('Enroll this machine first, as for Nano',{cause});});
+  const {socket,read}=await dial({host,port},pin,await credentials(join(state,'worker-tls'),'linux'),false,undefined,undefined,flashAlpn).catch(cause=>{
+    throw /application.protocol/i.test(cause.message+cause.code)?Error('The coordinator does not support Flash on its registration port',{cause}):cause;
+  });
+  try {
+    const id=workerId(request);
+    await put(socket,{id,site:config.site,fingerprint:session.fingerprint,version:1});
+    if((await get(read)).accepted!==true) throw Error('Refused by the coordinator');
+    const link=await classifyLink(socket,read,{bindings:{},peers:await operatorPeers(state,{})},[pin,pin.slice(0,16)],false);
+    log('Link to the coordinator: '+describeLink(link)+'. Loading the cards.');
+    const path=enrolledLink({socket,read,link,beat,beating,ready:async()=>{
+      await put(socket,{ready:true});
+      log('Ready. Waiting for the coordinator to start.');
+    }});
+    return await run(config,snapshot,options,{path});
+  } finally {socket.destroy();}
+}
+
+export async function startServer(opts,{modelRoot=join(home,'models','phase0'),sendFiles=sendLayers,sendLayer=sendLayerFiles,run=runSite,probe=placementDevices,prepare=prepareCache,prepareLayers=prepareLayerCache,resolveLocal=localWorkers,marks=cardMarks,testLocal=testCards,beating,runFlash=runFlashSite,time=layerTime,log=console.log}={}) {
   const model=gpuModel(opts.profile),{id:profile}=model;
   const state=resolve(opts.state??defaultState);
   await privateDir(state);
@@ -344,6 +378,7 @@ export async function startServer(opts,{modelRoot=join(home,'models','phase0'),s
         resident:live.get(id)?.resident,tail:live.get(id)?.tail,gpuWorkers:live.get(id)?.workers,limits:live.get(id)?.limits,link:live.get(id)?.link,linkFormats:live.get(id)?.formats,rebalance:live.get(id)?.review,session:live.get(id)?.session,requests:live.get(id)?.requests,
         idleUntil:live.get(id)?.idleUntil,transfer:live.get(id)?.transfer,layerCounts:live.get(id)?.layerCounts,progress:live.get(id)?.progress,last:last.get(id),
         ...(live.get(id)?.chain&&{moreMachines:true,speed:live.get(id).speed}),...(live.get(id)?.peerLinks&&{peerLinks:true})})),
+      ...(flash.status().length&&{flash:flash.status()}),
       ...(chain&&{chain:{machines:chain.ids,layerCounts:chain.plan.layerCounts,unused:chain.plan.unused}})};
   }
 
@@ -555,10 +590,42 @@ export async function startServer(opts,{modelRoot=join(home,'models','phase0'),s
     }
   }
 
+  // Flash uses this port and the enrollment of the workers. Its cards must be free,
+  // so a loaded Nano session has to be released first, and Nano waits for Flash.
+  const flash=flashDesk({put,get,beat,beating,run:runFlash,log,
+    prove(socket,id) {
+      const cert=socket.authorized&&socket.getPeerX509Certificate();
+      if(!cert||!cert.checkHost(clientName,{subject:'never',wildcards:false})||members.get(id)?.fingerprint!==sha(cert.raw))
+        throw Error('Unregistered worker');
+    },
+    classify:(socket,read,id)=>classifyLink(socket,read,links,[id,members.get(id).fingerprint],true)});
+  async function startFlash({route,settings,out}) {
+    if(running) throw Error('Release the loaded session before a Flash session');
+    const [{snapshot,options},config]=await Promise.all([route,settings].map(localJson));
+    const {session}=flashRoute(snapshot,options);
+    approveFlash(session,config,true);
+    const entry=flash.pick(session,config);
+    if(running) throw Error('Release the loaded session before a Flash session');
+    running='flash';
+    let fd;
+    try {fd=await open(out,'wx',0o600);}
+    catch(e) {running=undefined;throw e;}
+    flash.start(entry,config,snapshot,options).then(async result=>{
+      await fd.writeFile(JSON.stringify(result,null,2)+'\n');
+      log('Finished Flash session, report '+out);
+    }).catch(e=>log('Flash session failed. '+format(e))).finally(async()=>{
+      running=undefined;
+      await fd.close();
+    });
+    return 'Starting Flash with worker '+entry.id+', '+describeLink(entry.path.link)+'. The report goes to '+out;
+  }
+
   async function command(message) {
     const {command,id,tokens,pipeline,returnMode:requestedReturn,outputTokens=stageCap}=message;
     if(command==='list') return status();
     if(command==='stop') return 'Stopping registration server';
+    if(command==='flash') return startFlash(message);
+    if(command==='run'&&running==='flash') throw Error('A Flash session uses the cards');
     if(command==='run'&&(!id||message.with?.length||message.without?.length)) {
       if(id) throw Error('Name one worker code, or choose machines with --with and --without');
       return runMachines(message);
@@ -589,6 +656,7 @@ export async function startServer(opts,{modelRoot=join(home,'models','phase0'),s
     if(command==='revoke') {
       members.delete(id);
       live.get(id)?.socket.destroy();
+      flash.drop(id);
       await save(file,{request:m.request,revoked:true});
       return 'Revoked '+id;
     }
@@ -970,10 +1038,10 @@ export async function startServer(opts,{modelRoot=join(home,'models','phase0'),s
   // request approval only. All model bytes require a fresh authenticated
   // session AND an exact match in the locally approved certificate list.
   const listen=()=>createTls({...tlsSettings,...keys,requestCert:true,rejectUnauthorized:false,
-    ALPNProtocols:[enroll,work,cachedWork,...(opts['peer-links']?[observed]:[])],handshakeTimeout:10000},socket=>{
+    ALPNProtocols:[enroll,work,cachedWork,flashAlpn,...(opts['peer-links']?[observed]:[])],handshakeTimeout:10000},socket=>{
     socketOptions(socket);
     const read=reader(socket,true);
-    const session=socket.alpnProtocol===enroll?registration:[work,cachedWork].includes(socket.alpnProtocol)?worker:
+    const session=socket.alpnProtocol===enroll?registration:[work,cachedWork].includes(socket.alpnProtocol)?worker:socket.alpnProtocol===flashAlpn?flash.worker:
       socket.alpnProtocol===observed&&opts['peer-links']?look:null;
     if(!session) return socket.destroy();
     session(socket,read).then(()=>socket.end(),e=>{
@@ -1030,8 +1098,8 @@ export async function startServer(opts,{modelRoot=join(home,'models','phase0'),s
   return {pin,close,status};
 }
 
-async function dial(target,pin,keys,cacheOnly=false,localAddress=undefined,raw=undefined) {
-  const protocol=raw?observed:keys?(cacheOnly?cachedWork:work):enroll;
+async function dial(target,pin,keys,cacheOnly=false,localAddress=undefined,raw=undefined,own=undefined) {
+  const protocol=own??(raw?observed:keys?(cacheOnly?cachedWork:work):enroll);
   // Bootstrap trust uses a mandatory out-of-band leaf fingerprint.
   // Before sending any request, check the pin, role, ALPN and lifetime.
   const socket=tlsConnect({...tlsSettings,...keys,...(raw?{socket:raw}:{...target,...(localAddress&&{localAddress})}),servername:serverName,

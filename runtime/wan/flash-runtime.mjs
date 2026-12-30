@@ -12,7 +12,8 @@ import {promisify} from 'node:util';
 import {flashId,flashRouted,flashMaxRemote} from './flash-model.mjs';
 import {checkFlashManifest,flashMoveEnv} from './flash-experts.mjs';
 import {flashCodec} from './flash-codec.mjs';
-import {flashSession,flashHandshake,serveFlashHop,flashPipeReader} from './flash-chain.mjs';
+import {flashSession,flashLinkSession,flashHandshake,serveFlashHop,flashPipeReader} from './flash-chain.mjs';
+import {flashWaitMs} from './flash-enrolled.mjs';
 import {planFlashDistributed} from './flash-placement.mjs';
 import {checkFile} from './split.mjs';
 import {reader,validateReply} from './transport.mjs';
@@ -285,15 +286,20 @@ async function decode(config,session,manifest,links,stages,local,budgets,binding
   } finally {connection?.destroy();server.close();await decoder?.close();}
 }
 
-export async function runFlashSite(config,snapshot,options) {
+// `path` is the connection of an enrolled worker. Without it the site dials and
+// listens as its own settings say.
+export async function runFlashSite(config,snapshot,options,{path,verify=verifyFlashSite,probe=flashProbe,open=openStage,drive=decode}={}) {
   const {plan,session}=flashRoute(snapshot,options);
   const index=session.sites.findIndex(s=>s.id===config.site);
   if(index<0) throw Error('This site has no assigned Flash stages');
   const local=plan.devices.filter(d=>d.site===config.site);
-  if(Boolean(config.listen)!==(index>0)||Boolean(config.next)!==(index+1<session.sites.length))
+  if(path) {
+    if(session.sites.length!==2||config.listen||config.next) throw Error('An enrolled Flash route has two sites and no TLS endpoints of its own');
+  } else if(typeof session.format!=='string') throw Error('Only the registration port measures its link. Set one "format" for this route');
+  else if(Boolean(config.listen)!==(index>0)||Boolean(config.next)!==(index+1<session.sites.length))
     throw Error('Incorrect TLS endpoints for this position');
-  const manifest=await verifyFlashSite(config.modelDir,session,index);
-  const {workers,gpus,inventory,caps}=await flashProbe({...config,devices:local.map(d=>d.deviceId)},index===0);
+  const manifest=await verify(config.modelDir,session,index);
+  const {workers,gpus,inventory,caps}=await probe({...config,devices:local.map(d=>d.deviceId)},index===0);
   const budgets=checkFlashBudget(local,workers,gpus,inventory,caps);
   const binding=index===0?flashDecoderBinding(local[0],gpus):undefined;
   const specs=local.map(d=>flashStageSpec(plan,session,d,workers,manifest,config.modelDir,config.threads));
@@ -302,8 +308,9 @@ export async function runFlashSite(config,snapshot,options) {
   try {
     // Start from the tail. Only open a listener after all local GPUs are ready.
     for(const [i,spec] of specs.entries()) {
+      if(path?.socket.destroyed) throw Error('GPU site connection closed');
       const move=plan.expertMoves.find(m=>m.from===local[i].id);
-      stages.push(await openStage(config.bin,spec,session,local[i],move));
+      stages.push(await open(config.bin,spec,session,local[i],move));
     }
     const allocations=flashAllocations(local,stages,budgets);
     if(config.listen) {
@@ -317,9 +324,20 @@ export async function runFlashSite(config,snapshot,options) {
       up=await limit(listener.accept(),3600000);
     }
     if(config.next) down=await dialChain(config.next);
-    const links=await flashHandshake(session,index,up,down);
-    result=index===0?await decode(config,session,manifest,links,stages,local,budgets,binding):
-      {allocations,route:await serveFlashHop(session,index,links,stages)};
+    if(path) {
+      await path.ready?.();
+      path.used=true;
+      if(index) up=path.socket;else down=path.socket;
+    }
+    const links=await flashHandshake(session,index,up,down,...(path?[index?flashWaitMs:undefined,()=>path.read]:[]));
+    const active=path?flashLinkSession(session,path.kind):session;
+    result=index===0?await drive(config,active,manifest,links,stages,local,budgets,binding):
+      {allocations,route:await serveFlashHop(active,index,links,stages)};
+    if(path) {
+      const {class:kind,reason,rttMs}=path.link;
+      result.link={class:kind,reason,rttMs,format:active.format};
+      if(index) await path.drain();
+    }
   } finally {
     up?.destroy();down?.destroy();
     await listener?.close();
