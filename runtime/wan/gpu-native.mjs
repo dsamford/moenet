@@ -10,6 +10,7 @@ import {promisify} from 'node:util';
 import {gpuBin,bundleFile} from './gpu-bin.mjs';
 import {nativeEnvironment} from './gpu-env.mjs';
 import {pciAddress} from './gpu-memory.mjs';
+import {nativeExperts} from './gpu-model.mjs';
 
 export const nativeWorker=(platform=process.platform)=>'moenet-segment-native'+(platform==='win32'?'.exe':'');
 const libraryName=(backend,platform)=>platform==='win32'?'moenet_'+backend+'.dll':'libmoenet_'+backend+'.so';
@@ -42,7 +43,18 @@ export function workerChoice({backend,experts},devices) {
   return devices.map(id=>chosen[id]==='native'?{id,backend:'native',experts:formats[id]??'int8'}:{id,backend:'vulkan'});
 }
 
-export const siteChoice=config=>workerChoice(config,config.site==='windows'?[config.windowsDevice]:config.linuxDevices);
+// The native GGUF reader has no IQ2 decoder. Reject unsupported combinations
+// before probing a card or transferring weights, including the implicit IQ2 default.
+function checkedWorkers(workers,profile) {
+  if(workers.some(isNative)&&!nativeExperts(profile))
+    throw Error('Native workers require --profile mxfp4 or --profile mxfp4-q8 on both sites. Use --backend vulkan for iq2.');
+  return workers;
+}
+
+export function siteChoice(config) {
+  const devices=config.site==='windows'?[config.windowsDevice]:config.linuxDevices;
+  return checkedWorkers(workerChoice(config,devices),config.profile);
+}
 
 // List native devices without loading a model.
 export async function nativeInventory(bin=gpuBin()) {
@@ -138,18 +150,19 @@ export function workerLabel({id,backend,path,experts,arch,sha256}) {
 }
 
 // Older workers announce nothing. Accept only the known fields of newer ones.
-export function peerWorkers(value,devices) {
+export function peerWorkers(value,devices,profile) {
   if(value===undefined) return devices.map(id=>({id,backend:'unreported'}));
   const word=s=>typeof s==='string'&&/^[\x20-\x7e]{1,64}$/.test(s);
   const hash=s=>typeof s==='string'&&/^[a-f0-9]{64}$/.test(s);
   if(!Array.isArray(value)||value.length!==devices.length) throw Error('Invalid GPU worker list');
-  return value.map((w,i)=>{
+  const workers=value.map((w,i)=>{
     if(w?.id!==devices[i]) throw Error('Wrong GPU worker order');
     if(w.backend==='vulkan') return workerSummary(w);
     if(!backends.includes(w.backend)||!word(w.path)||!['int8','nvfp4'].includes(w.experts)||!word(w.arch)||
        (w.driver!==''&&!word(w.driver))||!hash(w.sha256?.worker)||!hash(w.sha256?.library)) throw Error('Invalid native GPU worker');
     return workerSummary({...w,sha256:{worker:w.sha256.worker,library:w.sha256.library}});
   });
+  return checkedWorkers(workers,profile);
 }
 
 // The launcher sets every variable, so the worker never chooses on its own.

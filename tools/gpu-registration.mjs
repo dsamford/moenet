@@ -174,8 +174,8 @@ export async function startServer(opts,{sendFiles=sendLayers,run=runSite,probe=p
   if(!isIP(bind.host)||!Number.isInteger(bind.port)||bind.port<1||bind.port>65535) throw Error('Invalid bind IP or port');
   const windowsDevice=opts['windows-device']??'Vulkan0';
   if(!/^Vulkan(0|[1-9]\d*)$/.test(windowsDevice)) throw Error('Invalid coordinator GPU');
-  const choice=chosenWorkers(opts);
-  siteChoice({site:'windows',windowsDevice,...choice});
+  const choice=chosenWorkers(opts),local={site:'windows',profile,windowsDevice,...choice};
+  siteChoice(local);
   const dir=resolve(opts['model-dir']??join(home,'models','phase0',profile==='iq2'?'chain4':'chain4-'+profile));
   const head=resolve(opts.head??defaultHead(model,dir));
   const tls=join(state,'authority');
@@ -184,7 +184,7 @@ export async function startServer(opts,{sendFiles=sendLayers,run=runSite,probe=p
   if(existsSync(ctl)&&await control(state,{command:'list'}).catch(()=>null))
     throw Error('This server state is already in use');
   const budget=await operatorBudget(state,opts['vram-limit'],{site:'windows',windowsDevice});
-  const workers=(await resolveLocal({site:'windows',windowsDevice,...choice})).map(workerSummary);
+  const workers=(await resolveLocal(local)).map(workerSummary);
   if(!existsSync(tls)) await createAuthority(tls);
   const keys=await credentials(tls,'coordinator');
   const pin=sha(new X509Certificate(keys.cert).raw);
@@ -333,7 +333,7 @@ export async function startServer(opts,{sendFiles=sendLayers,run=runSite,probe=p
       await put(socket,{accepted:false,profile});
       return;
     }
-    const remoteWorkers=peerWorkers(announced,member.request.linuxDevices);
+    const remoteWorkers=peerWorkers(announced,member.request.linuxDevices,profile);
     const {promise,resolve:start}=Promise.withResolvers();
     if(cacheOnly&&(!automatic||syncOnly||allowInference!==true)) throw Error('Invalid cache-only session');
     if(resident&&(!extended||!cacheOnly)) throw Error('Resident worker needs a verified cache-only session');
@@ -555,6 +555,7 @@ export async function joinServer(opts,{receiveFiles=receiveLayers,run=runSite,pr
   if(resident&&!cacheOnly) throw Error('--resident needs --cache-only and --allow-inference');
   if(cacheOnly&&(!opts['allow-inference']||!existsSync(file)||opts.join))
     throw Error('--cache-only needs --worker --allow-inference and an existing enrollment');
+  const choice=chosenWorkers(opts);
   let saved;
   if(existsSync(enrollment)) {
     saved=await json(enrollment);
@@ -569,12 +570,14 @@ export async function joinServer(opts,{receiveFiles=receiveLayers,run=runSite,pr
       throw Error('Enrollment settings changed. Use a fresh --state directory to register again');
   } else {
     if(!opts.join||!/^[0-9a-f]{64}$/i.test(opts.pin??'')) throw Error('First join requires --join HOST --pin SHA256');
-    if(opts['vram-limit']!==undefined) localVramLimits({site:'linux',linuxDevices:(opts['linux-devices']??'Vulkan0').split(','),
+    const linuxDevices=(opts['linux-devices']??'Vulkan0').split(',');
+    siteChoice({site:'linux',profile,linuxDevices,...choice});
+    if(opts['vram-limit']!==undefined) localVramLimits({site:'linux',linuxDevices,
       vramLimitBytes:parseVramLimit(opts['vram-limit'])});
     const advertise={host:opts.join,port:Number(opts.port??defaultPort)};
     const linux={bind:{host:'0.0.0.0',port:advertise.port},advertise};
     const request=await createWorkerRequest(tls,{hostname:opts.hostname??hostname(),
-      linux,linuxDevices:(opts['linux-devices']??'Vulkan0').split(',')});
+      linux,linuxDevices});
     // Keep the original IQ2 directory and credentials when changing profiles.
     saved={...advertise,pin:opts.pin.toLowerCase(),request,
       dir:profile==='iq2'&&modelDir?modelDir:join(state,'chain4')};
@@ -585,7 +588,7 @@ export async function joinServer(opts,{receiveFiles=receiveLayers,run=runSite,pr
   if(fullSync&&request.linuxDevices.length!==2) throw Error('--full-cache requires two enrolled Linux GPUs');
   layerCosts(opts['layer-ms'],request.linuxDevices);
   // Resolve before connecting. A worker that only syncs needs no GPU.
-  const choice=chosenWorkers(opts),local={site:'linux',linuxDevices:request.linuxDevices,...choice};
+  const local={site:'linux',profile,linuxDevices:request.linuxDevices,...choice};
   siteChoice(local);
   const workers=opts['allow-inference']?(await resolveLocal(local)).map(workerSummary):undefined;
   const budget=await operatorBudget(state,opts['vram-limit'],{site:'linux',linuxDevices:request.linuxDevices});

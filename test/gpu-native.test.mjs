@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import childProcess from 'node:child_process';
 import {createHash} from 'node:crypto';
 import {EventEmitter,once} from 'node:events';
-import {mkdtemp,readFile,rm,writeFile} from 'node:fs/promises';
+import {mkdtemp,readdir,readFile,rm,writeFile} from 'node:fs/promises';
 import {createServer} from 'node:net';
 import {tmpdir} from 'node:os';
 import {basename,join} from 'node:path';
@@ -11,6 +11,7 @@ import {PassThrough} from 'node:stream';
 import {setTimeout as pause} from 'node:timers/promises';
 import {gpuHello,verifyGpuHello} from '../runtime/wan/chain-protocol.mjs';
 import {nativeEnvironment} from '../runtime/wan/gpu-env.mjs';
+import {gpuModel} from '../runtime/wan/gpu-model.mjs';
 import {confirmNative,isNative,matchNative,nativeFiles,nativeVariables,peerWorkers,resolveWorkers,
   workerChoice,workerLabel,workerSummary} from '../runtime/wan/gpu-native.mjs';
 import {routed} from '../runtime/wan/network.mjs';
@@ -91,12 +92,31 @@ test('a Vulkan site starts no extra program and native files are hashed once per
   const never=()=>assert.fail('unexpected probe');
   assert.deepEqual(await resolveWorkers(linux,never,{inventory:never,files:never}),both.map(id=>({id,backend:'vulkan'})));
   let hashed=0;
-  const workers=await resolveWorkers({...linux,backend:'native'},async()=>[amd('Vulkan0','0000:03:00.0'),amd('Vulkan1','0000:07:00.0')],
+  const workers=await resolveWorkers({...linux,profile:'mxfp4',backend:'native'},async()=>[amd('Vulkan0','0000:03:00.0'),amd('Vulkan1','0000:07:00.0')],
     {inventory:async()=>inventory(hip(hipCard(0,'0000:03:00.0'),hipCard(1,'0000:07:00.0'))),files:async name=>{
       assert.equal(name,'hip');hashed++;return files();}});
   assert.equal(hashed,1);
   assert.deepEqual(workers.map(w=>w.sha256),[await files(),await files()]);
   assert.match(workerLabel(workers[0]),new RegExp('Vulkan0 native hip worker .*path matrix, int8 .*'+hash('b')));
+});
+
+test('native workers refuse implicit or explicit IQ2 before GPU probes and enrollment',async t=>{
+  const state=await mkdtemp(join(tmpdir(),'moenet-native-profile-'));
+  t.after(()=>rm(state,{recursive:true,maxRetries:3}));
+  const never=()=>assert.fail('unexpected GPU probe');
+  const error=/Native workers require --profile mxfp4/;
+  for(const profile of [undefined,'iq2']) {
+    const win={...windows,profile,backend:'native'};
+    const lin={...linux,profile,backend:'Vulkan1=native'};
+    assert.throws(()=>siteConfig(win,16384),error);
+    await assert.rejects(resolveWorkers(lin,never,{inventory:never,files:never}),error);
+    await assert.rejects(startServer({state,profile,backend:'native'},{resolveLocal:never}),error);
+    await assert.rejects(joinServer({state,profile,backend:lin.backend,'linux-devices':both.join(','),
+      join:'127.0.0.1',pin:hash('a'),'allow-inference':true},{resolveLocal:never}),error);
+    assert.deepEqual(await readdir(state),[]);
+    assert.doesNotThrow(()=>siteConfig({...win,backend:'vulkan'},16384));
+  }
+  assert.doesNotThrow(()=>siteConfig({...linux,profile:'mxfp4-q8',backend:'Vulkan1=native'},16384));
 });
 
 test('a release accepts only the native files that its manifest pins',async t=>{
@@ -220,14 +240,15 @@ test('the planner reserves the larger native state on exactly the native cards',
 
 test('site files carry the local choice only and the handshake does not depend on it',async()=>{
   const {layout}=JSON.parse(await readFile(new URL('../results/paired-direct.json',import.meta.url)));
-  const plain=siteConfig(windows,16384).owners;
-  const chosen=siteConfig({...windows,backend:'native',experts:'nvfp4'},16384).owners;
+  const profile='mxfp4',model=gpuModel(profile),manifest={...layout,modelSha256:model.sha256,modelBytes:model.bytes};
+  const plain=siteConfig({...windows,profile},16384).owners;
+  const chosen=siteConfig({...windows,profile,backend:'native',experts:'nvfp4'},16384).owners;
   assert.deepEqual(chosen,plain);
-  verifyGpuHello(gpuHello(layout,chosen),layout,siteConfig(linux,16384).owners);
-  verifyGpuHello(gpuHello(layout,plain),layout,siteConfig({...linux,backend:'Vulkan1=native'},16384).owners);
+  verifyGpuHello(gpuHello(manifest,chosen),manifest,siteConfig({...linux,profile},16384).owners);
+  verifyGpuHello(gpuHello(manifest,plain),manifest,siteConfig({...linux,profile,backend:'Vulkan1=native'},16384).owners);
   assert.throws(()=>siteConfig({...linux,backend:'Vulkan2=native'},16384),/--backend/);
   assert.throws(()=>siteConfig({...windows,experts:'nvfp4'},16384),/requires --backend native/);
-  const roles=describeSite({...linux,backend:'Vulkan1=native'},16384).roles;
+  const roles=describeSite({...linux,profile,backend:'Vulkan1=native'},16384).roles;
   assert.deepEqual(roles.map(r=>[r.worker,r.backend,r.experts]),[['w0',undefined,undefined],['w1',undefined,undefined],['w2','native','int8']]);
 });
 
@@ -236,13 +257,14 @@ test('peer announcements are optional, ordered and limited to known fields',()=>
   assert.deepEqual(Object.keys(summary).sort(),['arch','backend','driver','experts','id','path','sha256']);
   assert.deepEqual(peerWorkers(undefined,both).map(w=>w.backend),['unreported','unreported']);
   const list=[{id:'Vulkan0',backend:'vulkan',extra:'dropped'},{...summary,extra:'dropped'}];
-  const parsed=peerWorkers(list,both);
+  assert.throws(()=>peerWorkers(list,both,'iq2'),/Native workers require --profile mxfp4/);
+  const parsed=peerWorkers(list,both,'mxfp4');
   assert.deepEqual(parsed,[{id:'Vulkan0',backend:'vulkan'},summary]);
   assert.deepEqual(parsed.map(isNative),[false,true]);
   for(const patch of [{id:'Vulkan0'},{backend:'cpu'},{backend:'native'},{path:''},{path:'a\nb'},{experts:'fp8'},{arch:1},
     {sha256:{worker:hash('a')}},{sha256:undefined},{driver:undefined}])
-    assert.throws(()=>peerWorkers([list[0],{...summary,...patch}],both));
-  for(const bad of [[],list.slice(1),list.toReversed(),'native',null]) assert.throws(()=>peerWorkers(bad,both));
+    assert.throws(()=>peerWorkers([list[0],{...summary,...patch}],both,'mxfp4'));
+  for(const bad of [[],list.slice(1),list.toReversed(),'native',null]) assert.throws(()=>peerWorkers(bad,both,'mxfp4'));
   assert.deepEqual(sessionWorkers([{id:'Vulkan0',backend:'vulkan'}],parsed).map(w=>[w.index,w.site,w.device,w.backend]),
     [[0,'windows','Vulkan0','vulkan'],[1,'linux','Vulkan0','vulkan'],[2,'linux','Vulkan1','hip']]);
 });
