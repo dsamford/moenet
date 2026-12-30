@@ -20,7 +20,7 @@ export function chainParts({layerCounts,boxes,devices}) {
 
 // What the planner needs to know of one connected machine.
 export const machineOf=(id,current,devices,format)=>({id,cards:devices.map((d,i)=>({...d,worker:current.workers[i]})),
-  held:current.held,download:!current.cacheOnly,rttMs:current.link?.rttMs,...current.speed,link:current.link?.class,format,tail:current.tail});
+  held:current.held,download:!current.cacheOnly&&!current.fixedLayers,rttMs:current.link?.rttMs,...current.speed,link:current.link?.class,format,tail:current.tail});
 
 export async function runChain({members,first,settings,options,coordinator,measure,deliver,run,base,io:{put},log,idleMs,finished}) {
   // `members` are {id, current} in chain order. Everything that one machine

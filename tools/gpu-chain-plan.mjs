@@ -77,7 +77,9 @@ export function chooseChain({tokens,profile,outputCap=stageCap,rows,draftMode,po
   }
   const source=new Set(coordinator.held);
   const usable=new Map([coordinator,...machines].map(m=>[m,new Set([...m.held,...(m.download?source:[])])]));
-  const wantsHead=returnMode!=='full'&&nativeExperts(profile);
+  if(!order&&machines.filter(m=>!exclude.includes(m.id)).length>maxBoxes)
+    throw Error('Choose at most '+maxBoxes+' machines with --without before planning');
+  const wantsHead=depth>1&&returnMode!=='full'&&nativeExperts(profile);
   const options=()=>({rows:prefillRows,tile:Math.min(k+1,outputCap),depth,k});
   // A loaded session keeps its machines and their order.
   const candidates=order?[order.map(id=>byId.get(id))]:[...chains(machines.filter(m=>!exclude.includes(m.id)),include.map(id=>byId.get(id)),most)];

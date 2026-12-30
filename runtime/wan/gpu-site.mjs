@@ -812,14 +812,18 @@ function remoteSite(conn,site,{recorder,first,tail=false}={}) {
     // Hands on a frame of `size` bytes in pieces. It waits while the socket holds
     // more than a small queue, so a slow link also slows the machine before it.
     forward(size) {
+      let failed=false;
       return async piece=>{
-        if(frozen) return;
+        if(frozen||failed) return;
         if(owed===0) owed=size;
         const written=send(socket,piece);
-        written.catch(()=>{});
         owed-=piece.length;
-        peer.flushed=written;
-        if(socket.writableLength>relayQueue) await written;
+        // A downstream write failure belongs to this link. Always drain the
+        // upstream frame so its healthy sender can still exchange the report.
+        // The caller awaits flushed after the read and propagates that failure.
+        peer.flushed=Promise.all([peer.flushed,written]).then(()=>{});
+        const settled=peer.flushed.catch(()=>{failed=true;});
+        if(socket.writableLength>relayQueue) await settled;
       };
     },
     // The run report's own frames. They need an idle route.

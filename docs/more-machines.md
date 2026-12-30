@@ -11,10 +11,10 @@ All machines connect to the coordinator, as before. It passes each machine's res
 Every machine needs this version and [one file per layer](layer-files.md). Enroll each one in its own `--state` directory, approve it, and start it as a worker.
 
 ~~~sh
-./moenet --worker --allow-inference --resident --profile mxfp4
+./moenet --worker --allow-inference --profile mxfp4
 ~~~
 
-Started like this, a worker receives the layers it lacks when a run needs them. Once it holds its layers and the tail file (`--worker --sync-only --tail`), add `--cache-only --tail`. The replies of the last machine are then much smaller, but the planner can use only the layers that are already there.
+A worker started this way waits until the planner selects it before receiving any missing layers. To keep those layers resident, use `--cache-only --resident` on the next start. To enable shorter replies, first fetch the tail with `./moenet --worker --profile mxfp4 --sync-only --tail`, then add `--tail` alongside `--cache-only --resident` on the last machine. The replies of the last machine are then much smaller, but the planner can use only the layers that are already there.
 
 Then start a run on the coordinator **without** a worker code. On Windows use `.\moenet.cmd`.
 
@@ -40,6 +40,8 @@ The planner asks each ready machine for its free memory right before the run. It
 * **A machine that only slows the output stays unused.** The answer says so in one line. Each further machine adds a full round trip to every round, because the coordinator passes the data on. If one other machine can hold all remaining layers, that is usually faster.
 * `--with` overrides this, but not the memory limit. If the layers do not fit, the run is refused and the message names the missing bytes of each GPU. Every machine stays ready.
 * The coordinator sends each prompt batch once per machine, so its upload speed limits long prompts sooner. `--wan-format bf16` or `--wan-format int8` sends less. Both change values slightly. See [link formats](gpu-quickstart.md#local-networks-and-link-formats).
+
+Use `--without` to narrow the candidate list to eight machines if more are ready. Excluded machines receive no placement probes. A worker started with an explicit `--layers` range can only use the files it already has and that initial range.
 
 A worker with a small GPU gets as many layers as its free memory allows. Limit it with `--vram-limit`. It only ever receives layers of its own range. Only the last machine needs the tail file for `--return head`.
 
