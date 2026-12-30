@@ -6,6 +6,7 @@ import {lanes,pipelineDepth} from './lanes.mjs';
 import {linkFormat,openHeader} from './link-format.mjs';
 import {reader,validateReply} from './transport.mjs';
 import {limit,send} from './peer.mjs';
+import {blame} from './run-report.mjs';
 import {flashCodec} from './flash-codec.mjs';
 import {flashAlpn} from './flash-enrolled.mjs';
 import {flashGeometry,flashId,flashRevision,flashMaxRemote} from './flash-model.mjs';
@@ -118,27 +119,45 @@ export const flashPipeReader=pipe=>reader({
 // prompt frames in flight. Only the final site normalizes the return stream.
 // Intermediate sites relay the encoded reply unchanged to avoid rounding twice.
 export async function serveFlashHop(session,index,links,stages,{pipe,timeout=600000}={}) {
-  const {up,down,readUp,readDown,leave}=links,source=up??pipe;
+  const {up,down,readUp,readDown,leave,control,recorder}=links,source=up??pipe;
   const queues=lanes(),cursor=flashCursor(session),tx=queues.lane(),rx=queues.lane(),reply=queues.lane();
   const input=readUp??flashPipeReader(pipe),pending=new Set();
   const last=!down;
   linkFormat(session.format);
   let frames=0,sent=0,received=0;
+  // For the run report. Every interval is measured on this site's own clock and
+  // has the meaning that it has for Nano.
+  const now=()=>performance.now(),traffic=links.traffic={sentBytes:0,receivedBytes:0,packMs:0,unpackMs:0};
+  const first=session.sites.slice(0,index).reduce((n,s)=>n+s.cards.length,0),stageEnd=[];
+  let previous;
+  const packed=(key,job)=>{
+    const start=now(),out=job();
+    if(session.format!=='float32') traffic[key]+=now()-start;
+    return out;
+  };
   const abort=error=>{
     queues.fail(error);
-    source.destroy();
+    // The worker still needs its connection, for its part of the report.
+    if(!up||!control?.shared) source.destroy();
     if(leave) leave(error);else down?.destroy();
   };
+  if(control) control.abort=abort;
   // Which part of the coordinator failed, for the reason that the worker gets.
   const from=(part,job)=>job.catch(e=>{e.part??=part;throw e;});
   const wait=p=>limit(p,timeout);
   const bound=job=>queues.guard(wait(job));
   const local=stages.map((stage,i)=>{
     const run=queues.lane();
-    return (previous,info)=>run(async()=>{
+    return (previous,info,trace)=>run(async()=>{
       const frame=await previous;
       const expected=Buffer.from(frame.subarray(0,16));
-      const result=await from('stage',wait(stage.forward(frame,info)));
+      const start=now();
+      const result=await from('stage',wait(stage.forward(frame,info))).catch(e=>{throw blame(e,first+i);});
+      const end=now();
+      trace.workers.push({index:first+i,queueMs:start-trace.ready,serviceMs:end-start,
+        ...(stageEnd[i]!==undefined&&{idleMs:start-stageEnd[i]})});
+      if(!i) trace.begun=start;
+      trace.ready=stageEnd[i]=end;
       const tail=last&&i===stages.length-1;
       validateReply(expected,result,flashCodec.wireSize(info.rows,tail,'float32'));
       return result;
@@ -157,36 +176,59 @@ export async function serveFlashHop(session,index,links,stages,{pipe,timeout=600
       const info=cursor(head);
       const bytes=flashCodec.wireSize(info.rows,false,format);
       const body=await bound(input(bytes-16));
-      const frame=flashCodec.unpackFrame(head,body,info.rows,false,format);
+      const arrived=now(),inFlight=pending.size+1,trace={ready:arrived,workers:[]};
+      const frame=up?packed('unpackMs',()=>flashCodec.unpackFrame(head,body,info.rows,false,format)):
+        flashCodec.unpackFrame(head,body,info.rows,false,format);
       validateReply(head,frame,flashCodec.wireSize(info.rows,false,'float32'));
       received+=bytes;
+      if(up) traffic.receivedBytes+=bytes;
       frames++;
-      const output=local.reduce((p,stage)=>stage(p,info),Promise.resolve(frame));
+      const output=local.reduce((p,stage)=>stage(p,info,trace),Promise.resolve(frame));
+      let dispatched,flushed;
       const written=tx(async()=>{
         const result=await output;
-        if(!down) return flashCodec.packFrame(result,info.rows,true,session.format);
-        const request=flashCodec.packFrame(result,info.rows,false,session.format);
+        if(!down) return packed('packMs',()=>flashCodec.packFrame(result,info.rows,true,session.format));
+        dispatched=trace.ready;
+        const request=packed('packMs',()=>flashCodec.packFrame(result,info.rows,false,session.format));
         await wait(send(down,request));
+        flushed=now();
         sent+=request.length;
+        traffic.sentBytes+=request.length;
       });
       const returning=rx(async()=>{
         const end=await written;
         if(last) return end;
         const header=await wait(readDown(16));
+        const answering=now();
         const ack=openHeader(header);
         if(!ack.head.equals(head)||ack.format!==session.format) throw Error('Wrong Flash reply or order');
         const n=flashCodec.wireSize(info.rows,true,session.format);
         const data=await wait(readDown(n-16));
+        const complete=now();
         received+=n;
+        traffic.receivedBytes+=n;
         if(up) return Buffer.concat([header,data]);
-        const result=flashCodec.unpackFrame(ack.head,data,info.rows,true,session.format);
+        const result=packed('unpackMs',()=>flashCodec.unpackFrame(ack.head,data,info.rows,true,session.format));
         validateReply(head,result,flashCodec.wireSize(info.rows,true,'float32'));
+        const finished=now();
+        recorder?.batch({seq:info.seq,pos:info.pos,rows:info.rows,at:arrived,workers:trace.workers,inFlight,
+          queueMs:trace.begun-arrived,localMs:dispatched-arrived,writeMs:flushed-dispatched,replyMs:complete-flushed,
+          tailMs:complete-answering,checkMs:finished-complete,
+          ...(previous!==undefined&&{gapMs:arrived-previous,cycleMs:finished-previous})});
+        previous=finished;
         return result;
       });
       const done=reply(async()=>{
         const result=await returning;
+        // Stop before the write. Its callback can overlap the way back.
+        if(up&&!down) {
+          const sending=now();
+          recorder?.batch({seq:info.seq,pos:info.pos,rows:info.rows,at:arrived,workers:trace.workers,
+            heldMs:sending-arrived,replyQueueMs:sending-trace.ready});
+        }
         await wait(send(source,result));
         sent+=result.length;
+        if(up) traffic.sentBytes+=result.length;
       });
       pending.add(done);
       done.then(()=>pending.delete(done),abort);
@@ -199,5 +241,5 @@ export async function serveFlashHop(session,index,links,stages,{pipe,timeout=600
     }
     if(up) await wait(send(up,stop(frames)));
     return {frames,sent,received};
-  } catch(e) {abort(e); throw queues.error;}
+  } catch(e) {abort(e); throw queues.error;} finally {if(control) control.abort=undefined;}
 }

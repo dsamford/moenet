@@ -22,7 +22,7 @@ import {limit,send} from '../runtime/wan/peer.mjs';
 import {gpuPlan,remoteCards,siteConfig,siteLayers} from '../tools/gpu-plan.mjs';
 import {chooseChain,describeChain,reviewChain} from '../tools/gpu-chain-plan.mjs';
 import {control,joinFlash,joinServer,startServer} from '../tools/gpu-registration.mjs';
-import {compare,readReport,render,reportFiles} from '../tools/gpu-report.mjs';
+import {compare,loadReport,readReport,render,reportFiles} from '../tools/gpu-report.mjs';
 import {runSite} from '../tools/gpu-sites.mjs';
 import {PeerSite} from '../tools/gpu-peer-links.mjs';
 import {calculator,standInDecoder} from './chain-fakes.mjs';
@@ -644,8 +644,8 @@ function flashParts(calls,fault={}) {
       calls.push(name+' opens '+d.deviceId);
       return {id:d.id,memory:{weights:1,cache:1,scratch:1,host:1},close:async()=>{calls.push(name+' closes '+d.deviceId);return 0;},
         // Numbers restart with each session. begin() announces that to the stage.
-        begin() {calls.push(name+' begins '+d.deviceId);},
-        async forward(b,{seq,pos,rows}) {await fault.stage?.(name,d,seq);assert.ok(Math.abs(b.readFloatLE(16)-seq-d.firstLayer+1)<.01);return frame(seq,pos,rows,d.tail,seq+d.lastLayer);}};
+        begin(report) {calls.push(name+' begins '+d.deviceId);this.report=report;},
+        async forward(b,{seq,pos,rows}) {await fault.stage?.(name,d,seq);this.report?.('MOENET_GPU_SEGMENT '+[seq,pos,rows,'0.250'].join(' '));assert.ok(Math.abs(b.readFloatLE(16)-seq-d.firstLayer+1)<.01);return frame(seq,pos,rows,d.tail,seq+d.lastLayer);}};
     },
     async drive(_config,_session,_manifest,connect,stages) {
       calls.push('coordinator loads the decoder');
@@ -667,7 +667,10 @@ function flashParts(calls,fault={}) {
         if(!i) await fault.pause?.();
       }
       decoder.end();
-      return {route:await route,...(fault.coverage&&{coverage:fault.coverage})};
+      // 16 prompt tokens in two batches, then two rounds.
+      const step={draft:3,draftMs:1,targetMs:2,commitMs:1,headMs:.5,submitMs:.1,waitMs:1,tailMs:.4,syncMs:.5,hashMs:.1,ms:5,proposals:[7001,7002,7003]};
+      return {route:await route,...(fault.coverage&&{coverage:fault.coverage}),report:{promptTokens:16,generatedTokens:6,stop:'cap',firstTokenMs:20,wallMs:40,hashMs:.2,
+        tokens:[7000,7001,7002,7003,7004,7005],text:'private words',steps:[{...step,accepted:0,committed:1,trimmed:3},{...step,accepted:3,committed:4,trimmed:0}]}};
     }
   });
 }
@@ -700,7 +703,7 @@ async function flashLab(t,fault={},options={formats:{wan:'int8',lan:'float32'}},
     assert.fail('Flash worker did not get '+wanted+'\n'+l.logs.slice(-8).join('\n'));
   };
   const logged=async pattern=>{for(let i=0;i<1000;i++) {if(l.logs.some(x=>pattern.test(x))) return;await delay(10);}assert.fail('No line '+pattern+'\n'+l.logs.slice(-8).join('\n'));};
-  return {...l,id,calls,said,dropFlash,save,worker,runFlash:run,ready,logged,fingerprint,route,local};
+  return {...l,id,calls,said,fault,dropFlash,save,worker,runFlash:run,ready,logged,fingerprint,route,local};
 }
 
 test('Nano and Flash take turns on one server, port and enrollment, without a restart',async t=>{
@@ -1259,4 +1262,136 @@ test('shutdown waits for Flash startup to release its resources',async t=>{
   await limit(closing,10000);
   assert.equal(l.server.status().flashRun.status,'failed');
   assert.ok(l.calls.some(x=>x.startsWith('coordinator closes')));
+});
+
+// ---- The end report of a Flash request ----
+const flashReports=async(l,name,wanted=1)=>{
+  const dir=join(l.root,name,'reports');
+  for(let i=0;i<500;i++) {
+    const found=await reportFiles(dir),all=await Promise.all(found.map(f=>loadReport(f).catch(()=>null)));
+    if(found.length>=wanted&&all.every(r=>r&&!r.missing.some(m=>m.reason==='pending'))) return Promise.all(found.map(async f=>({text:await readFile(f,'utf8'),...await loadReport(f)})));
+    await delay(10);
+  }
+  assert.fail('Missing Flash reports\n'+l.logs.slice(-8).join('\n')+l.said.slice(-8).join('\n'));
+};
+const coordinatorState=()=>'server';
+
+test('after a Flash request both sites save and print the same report, without text or token ids',async t=>{
+  const l=await flashLab(t,{stage:async(name,d,seq)=>{if(name==='lab'&&d.firstLayer>6&&seq===3) await delay(d.lastLayer===36?1100:1);}});
+  const stop=new AbortController(),job=l.worker({},'one',{keep:true,signal:stop.signal,onResult:async()=>{}});
+  for(const n of [1,2]) {
+    await l.ready();
+    const done=await l.runFlash();
+    await l.logged(/Finished Flash session/);
+    await l.ready('running').catch(()=>{});
+    const [ours,theirs]=[(await flashReports(l,coordinatorState(l),n)).at(-1),(await flashReports(l,'one',n)).at(-1)];
+    assert.equal(ours.text,theirs.text);
+    assert.equal(ours.status,'ok');
+    assert.equal(ours.complete,true);
+    assert.doesNotMatch(ours.text,/private words|700\d|Hello|127\.0\.0\.1/);
+    // The local result of the coordinator keeps its tokens.
+    assert.match(JSON.stringify(await done()),/7005/);
+    const {speed,rounds,workers,pauses}=ours.summary;
+    assert.equal(speed.firstTokenMs,20);
+    assert.equal(speed.outputTokensPerSecond,250);
+    assert.equal(rounds.tokensPerRound,2.5);
+    assert.equal(rounds.p99Ms,5);
+    assert.deepEqual(rounds.acceptance.map(a=>[a.offered,a.accepted]),[[2,1],[2,1],[2,1]]);
+    // One card here and ten there, more than a Nano site can have.
+    assert.deepEqual(workers.map(w=>w.index),Array.from({length:11},(_,i)=>i));
+    for(const w of workers) for(const phase of ['prompt','output']) {
+      assert.equal(w[phase].batches,2);
+      assert.equal(w[phase].gpuMs.p50,.25);
+      assert.ok(w[phase].pipeMs.n===2&&w[phase].idleMs);
+    }
+    const slow=pauses.find(p=>p.seq===3);
+    assert.equal(slow.waitedFor,'pipe of W10');
+    assert.ok(slow.waitedMs>=1000&&slow.rows===4&&slow.output&&slow.firstWithRows);
+    const [link,back]=ours.links;
+    assert.deepEqual([link.format,link.network.class,back.from,back.to],['int8','internet',1,0]);
+    assert.ok(link.rttMs.start.n===5&&link.rttMs.end.n===3&&link.upMbps>0);
+    assert.equal(link.sentBytes,2*flashCodec.wireSize(8,false,'int8')+2*flashCodec.wireSize(4,false,'int8'));
+    assert.equal(back.sentBytes,link.receivedBytes);
+    const moved=ours.sites[1].gpus.filter(g=>g.moved);
+    assert.equal(ours.sites[1].options.request,n===1?null:2);
+    assert.ok(moved.every(g=>g.moved.to!==g.index));
+    const printed=l.said.join('\n');
+    assert.ok(printed.includes(render(ours)),printed);
+    assert.ok(l.logs.join('\n').includes(render(ours)));
+    assert.match(render(ours),/First token after 0\.02 s[\s\S]*Pauses of 1 s or more: [\s\S]*Waited for pipe of W10/);
+  }
+  stop.abort();
+  await limit(job,15000);
+});
+
+test('a Flash request that fails on either site leaves a report with the reason on both',async t=>{
+  let where;
+  const l=await flashLab(t,{stage:(name,d,seq)=>{if(where==='worker'&&name==='lab'&&d.firstLayer>6&&seq===3) throw Error('Unexpected EOF in expert channel');},
+    drive:()=>{if(where==='decoder') throw Object.assign(Error('Decoder exited: secret words'),{part:'decoder'});}});
+  let job=l.worker({},'one',{keep:true});
+  await l.ready();
+  where='decoder';
+  await l.runFlash();
+  await l.logged(/Flash session failed. Decoder exited/);
+  let ours=(await flashReports(l,coordinatorState(l)))[0],theirs=(await flashReports(l,'one'))[0];
+  assert.equal(ours.text,theirs.text);
+  assert.deepEqual([ours.status,ours.complete,ours.sites[0].error.reason,ours.sites[1].status,ours.sites[1].error.reason],['failed',true,'decoder-exited','stopped','other-site']);
+  assert.doesNotMatch(ours.text,/secret/);
+  // The worker heard why, kept its cards and is back.
+  assert.ok(l.said.some(x=>/The decoder on the coordinator failed/.test(x)));
+  await l.ready();
+  where='worker';
+  await l.runFlash();
+  await assert.rejects(limit(job,15000),/Unexpected EOF/);
+  await l.logged(/Flash session failed. The other GPU site failed/);
+  [ours,theirs]=[(await flashReports(l,coordinatorState(l),2))[1],(await flashReports(l,'one',2))[1]];
+  assert.equal(ours.text,theirs.text);
+  assert.deepEqual([ours.sites[0].error.reason,ours.sites[1].error.reason],['other-site','worker-exited']);
+  assert.ok(ours.sites[1].error.worker>1);
+  assert.match(render(ours),/Error on site 1 .*worker exited, worker W\d/);
+  // Ctrl+C on the worker during a request.
+  where=undefined;
+  const pause=Promise.withResolvers(),stop=new AbortController();
+  l.fault.pause=()=>pause.promise;
+  job=l.worker({},'one',{keep:true,signal:stop.signal});
+  await l.ready();
+  await l.runFlash();
+  await l.ready('running');
+  await delay(200);
+  stop.abort();
+  setTimeout(()=>pause.resolve(),100);
+  await limit(job,15000);
+  [ours,theirs]=[(await flashReports(l,coordinatorState(l),3))[2],(await flashReports(l,'one',3))[2]];
+  assert.equal(ours.text,theirs.text);
+  assert.deepEqual([ours.sites[0].error.reason,ours.sites[1].status,ours.sites[1].error.reason],['other-site','stopped','stopped']);
+});
+
+test('a lost Flash connection, or a site without reports, leaves each its own report',async t=>{
+  const pause=Promise.withResolvers(),fault={};
+  const l=await flashLab(t,fault);
+  let stop=new AbortController(),job=l.worker({},'one',{keep:true,signal:stop.signal,reports:false});
+  await l.ready();
+  await l.runFlash();
+  await l.logged(/Finished Flash session/);
+  let [ours]=await flashReports(l,coordinatorState(l));
+  assert.deepEqual([ours.status,ours.missing],['ok',[{site:1,reason:'not-offered'}]]);
+  assert.deepEqual(await reportFiles(join(l.root,'one','reports')),[]);
+  stop.abort();
+  await limit(job,15000);
+  fault.pause=()=>pause.promise;
+  stop=new AbortController();
+  job=l.worker({},'one',{keep:true,signal:stop.signal});
+  await l.ready();
+  await l.runFlash();
+  await l.ready('running');
+  await delay(300);
+  l.dropFlash();
+  setTimeout(()=>pause.resolve(),100);
+  ours=(await flashReports(l,coordinatorState(l),2))[1];
+  const [theirs]=await flashReports(l,'one');
+  for(const [r,site] of [[ours,1],[theirs,0]]) assert.deepEqual([r.status,r.missing[0].site,r.missing[0].reason,r.sites[0].error.reason],['failed',site,'connection-lost','connection-lost']);
+  assert.ok(theirs.summary.workers.some(w=>w.prompt));
+  assert.match(render(theirs),/GPU workers, prompt and output/);
+  stop.abort();
+  await limit(job,15000);
 });

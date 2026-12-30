@@ -11,7 +11,7 @@ import {savedFlashLimits} from '../runtime/wan/flash-budget.mjs';
 import {linkFormat} from '../runtime/wan/link-format.mjs';
 import {flashPins} from '../runtime/wan/flash-expert-pins.mjs';
 
-const usage='node tools/flash-trial.mjs probe LOCAL.json --out SNAPSHOT.json [--state DIR] | layout SPLIT_DIRECTORY | audit SPLIT_DIRECTORY [--hash-threads N] | assemble SETTINGS.json COORDINATOR.json WORKER.json ... --out ROUTE.json [--wan-format int8] [--lan-format float32] | plan ROUTE.json | verify ROUTE.json LOCAL.json | load ROUTE.json LOCAL.json --out NEW_REPORT.json | run ROUTE.json LOCAL.json --out NEW_REPORT.json [--state DIR] [--wait | --once]';
+const usage='node tools/flash-trial.mjs probe LOCAL.json --out SNAPSHOT.json [--state DIR] | layout SPLIT_DIRECTORY | audit SPLIT_DIRECTORY [--hash-threads N] | assemble SETTINGS.json COORDINATOR.json WORKER.json ... --out ROUTE.json [--wan-format int8] [--lan-format float32] | plan ROUTE.json | verify ROUTE.json LOCAL.json | load ROUTE.json LOCAL.json --out NEW_REPORT.json | run ROUTE.json LOCAL.json --out NEW_REPORT.json [--state DIR] [--wait | --once] [--no-report]';
 const load=async path=>JSON.parse((await readFile(path,'utf8')).replace(/^\uFEFF/,''));
 const save=(file,value)=>writeFile(file,JSON.stringify(value,null,2)+'\n',{flag:'wx',mode:0o600});
 // report.json, report-2.json and so on. Never replaces an existing file.
@@ -23,11 +23,11 @@ export async function writeNext(out,n,text) {
   }
 }
 export async function flashTrial(args) {
-  const {values,positionals}=parseArgs({args,allowPositionals:true,options:{wait:{type:'boolean'},once:{type:'boolean'},'hash-threads':{type:'string'},out:{type:'string'},state:{type:'string'},'wan-format':{type:'string'},'lan-format':{type:'string'},help:{type:'boolean'}}});
+  const {values,positionals}=parseArgs({args,allowPositionals:true,options:{wait:{type:'boolean'},once:{type:'boolean'},'no-report':{type:'boolean'},'hash-threads':{type:'string'},out:{type:'string'},state:{type:'string'},'wan-format':{type:'string'},'lan-format':{type:'string'},help:{type:'boolean'}}});
   const [mode,path,settings]=positionals;
   const formats=values['wan-format']!==undefined||values['lan-format']!==undefined;
   if(values.help) console.log(usage);
-  else if((formats&&mode!=='assemble')||(values.state!==undefined&&!['probe','run'].includes(mode))||((values.wait||values.once)&&mode!=='run')||(values['hash-threads']!==undefined&&mode!=='audit')) throw Error(usage);
+  else if((formats&&mode!=='assemble')||(values.state!==undefined&&!['probe','run'].includes(mode))||((values.wait||values.once||values['no-report'])&&mode!=='run')||(values['hash-threads']!==undefined&&mode!=='audit')) throw Error(usage);
   else if(mode==='layout'&&positionals.length===2&&!values.out) {
     const {manifestSha256,manifest:m}=await flashLayout(path);
     console.log(JSON.stringify({manifestSha256,revision:m.revision,routedGroups:m.layers.length,
@@ -104,6 +104,8 @@ export async function flashTrial(args) {
         if(!enrolled&&values.state!==undefined) throw Error('--state belongs to an enrolled site, without "listen" and "next"');
         if(values.wait&&!(enrolled&&index===0)) throw Error('--wait applies only to the enrolled coordinator. Other sites wait by default.');
         if(values.once&&!(enrolled&&index>0)) throw Error('--once applies only to an enrolled worker');
+        if(values['no-report']&&!(enrolled&&index>0)) throw Error('--no-report applies only to an enrolled worker. On the coordinator it is an option of the registration server');
+        const reports=!values['no-report'];
         if(enrolled&&index===0) {
           let run=await control(state,{command:'flash',route:resolve(path),settings:resolve(settings),out:resolve(values.out),
             cwd:process.cwd(),track:true});
@@ -129,7 +131,7 @@ export async function flashTrial(args) {
         try {
           if(enrolled&&!values.once) {
             // The worker stays for further requests. Each one gets a report of its own.
-            await joinFlash({state,config:local,snapshot,options,keep:true,signal:stop.signal,async onResult(r,n) {
+            await joinFlash({state,config:local,snapshot,options,reports,keep:true,signal:stop.signal,async onResult(r,n) {
               if(n===1) await fd.writeFile(text(r));
               else await writeNext(values.out,n,text(r));
               console.log(JSON.stringify({completed:true,request:n,fingerprint:r.fingerprint,...r.route}));
@@ -137,7 +139,7 @@ export async function flashTrial(args) {
             console.error('The cards are unloaded.');
             return;
           }
-          result=enrolled?await joinFlash({state,config:local,snapshot,options,signal:stop.signal}):await runFlashSite(local,snapshot,options,{loadOnly:mode==='load'});
+          result=enrolled?await joinFlash({state,config:local,snapshot,options,reports,signal:stop.signal}):await runFlashSite(local,snapshot,options,{loadOnly:mode==='load'});
           await fd.writeFile(text(result));
         } finally {
           for(const s of signals) process.off(s,interrupt);

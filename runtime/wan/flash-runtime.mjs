@@ -17,13 +17,15 @@ import {flashWaitMs} from './flash-enrolled.mjs';
 import {planFlashDistributed} from './flash-placement.mjs';
 import {checkFiles,hashThreads} from './flash-hash.mjs';
 import {reader,validateReply} from './transport.mjs';
-import {nativeEnvironment} from './gpu-env.mjs';
+import {gpuTimingEnabled,nativeEnvironment} from './gpu-env.mjs';
 import {deviceMemory,parseVramLimit,pciAddress} from './gpu-memory.mjs';
 import {knownCard} from './gpu-cards.mjs';
 import {nativeInventory,nativeVariables,nativeWorker,matchNative,confirmNative} from './gpu-native.mjs';
 import {openDecoder,validatePrefixes} from './decoder.mjs';
 import {limit,send} from './peer.mjs';
 import {listenChain,dialChain} from './chain-tls.mjs';
+import {blame} from './run-report.mjs';
+import {answerFlash,beginReport,describeDecoder,describeFlash,failedAlone,reportFailure,shareFailure,shareReport} from './flash-report.mjs';
 
 const deadline=600000;
 const hash=b=>createHash('sha256').update(b).digest('hex');
@@ -145,6 +147,8 @@ export function flashStageSpec(plan,session,d,workers,manifest,dir,threads=2) {
   const env={...nativeEnvironment(w.id),...nativeVariables(w),MNB_MODEL:flashId,MOENET_CONTEXT:String(session.context),
     MOENET_LAYER_FILES:'1',MOENET_CHAIN:'1',MOENET_COMPACT:'1',MOENET_GPU_ROWS:String(session.rows),
     ...flashMoveEnv(plan,d.id,workers)};
+  // One line per batch, for the run report.
+  if(gpuTimingEnabled()) env.MOENET_GPU_TIMING='1';
   if(session.rollback===7) env.MOENET_GPU_DRAFTS='7';
   if(d.tail) Object.assign(env,{MOENET_TAIL_GGUF:join(dir,manifest.tail.file),MOENET_RETURN_HEAD:'1'});
   return {w,env,blocks,args:[paths[0],w.id,String(threads),blocks.join(','),...paths.slice(1)]};
@@ -215,7 +219,17 @@ export async function openStage(bin,spec,session,d,move,signal,onExit) {
   child.stdin.on('error',()=>{});
   const evidence=[],allocated=Promise.withResolvers();
   let diag='',memory;
+  // Every session counts its frames from 1, but the native worker wants numbers that
+  // rise as long as it runs. It resets its state at position 0, where each one starts.
+  let base=0,last=0,observe;
   createInterface({input:child.stderr,crlfDelay:Infinity}).on('line',line=>{
+    const timed=/^MOENET_GPU_SEGMENT (\d+)( .*)$/.exec(line);
+    if(timed) {
+      // A line can arrive after the session it belongs to.
+      if(Number(timed[1])>base) observe?.('MOENET_GPU_SEGMENT '+(Number(timed[1])-base)+timed[2]);
+      return;
+    }
+    if(/^MOENET_GPU_(SHADERS|GRAPH) /.test(line)) observe?.(line);
     if(line.startsWith('MOENET_GPU_DEVICE ')) opened.resolve(line);
     if(/^MOENET_GPU_(EXPERT_MOVE|MEMORY) /.test(line)) {
       evidence.push(line);
@@ -248,10 +262,7 @@ export async function openStage(bin,spec,session,d,move,signal,onExit) {
     throw Error('Flash startup failed on '+d.id+' '+e.message+' '+diag);
   }
   finally {signal?.removeEventListener('abort',cancel);}
-  // Every session counts its frames from 1, but the native worker wants numbers that
-  // rise as long as it runs. It resets its state at position 0, where each one starts.
-  let base=0,last=0;
-  return {id:d.id,memory,close,begin() {base=last;},async forward(frame,{seq,rows}) {
+  return {id:d.id,pid:child.pid,memory,close,begin(report) {base=last;observe=report;},async forward(frame,{seq,rows}) {
     const input=Buffer.from(frame);
     last=base+seq;
     input.writeUInt32LE(last,4);
@@ -300,7 +311,7 @@ export function flashCoverage(report,session,prefixCheck) {
 // worker. Its input is tokenized only by the coordinator, never a remote peer.
 // `connect` reaches the next site. That waits until the decoder and draft model are
 // loaded and fit. Without it this is a load check.
-async function decode(config,session,manifest,connect,stages,local,budgets,binding,signal) {
+async function decode(config,session,manifest,connect,stages,local,budgets,binding,signal,recorder) {
   const {prompt,outputTokens,decoderBin,modelDir}=config;
   const loadOnly=connect===null;
   const prefixCheck=loadOnly?undefined:flashPrefix(config,session.context);
@@ -312,6 +323,13 @@ async function decode(config,session,manifest,connect,stages,local,budgets,bindi
   const bridge={key,pipe,segments:true,compact:true,chain:true};
   const cluster={bridge,depth:session.pipeline,begin(){},end(){}};
   let decoder,connection;
+  const loading=performance.now();
+  // The decoder says how long the prompt is when it has read it.
+  const observe=recorder&&(line=>{
+    const read=/^MOENET_PREFILL (\d+)\/(\d+)$/.exec(line);
+    if(read) {if(read[1]===read[2]) recorder.set({promptTokens:Number(read[2])});}
+    else if(/^MOENET_GPU_(SHADERS|GRAPH) /.test(line)) recorder.line(0,line);
+  });
   const result=Promise.withResolvers();
   result.promise.catch(()=>{});
   const joined=Promise.withResolvers();
@@ -333,11 +351,13 @@ async function decode(config,session,manifest,connect,stages,local,budgets,bindi
     if(!loadOnly) {server.listen(pipe);await once(server,'listening');}
     decoder=await openDecoder(join(modelDir,manifest.spine.file),config.threads??2,cluster,
       join(modelDir,manifest.mtp.file),{flash:prompt},session.context,{
-        ...binding,pipeline:session.pipeline,returnHead:true,prefixCheck,signal,
+        ...binding,pipeline:session.pipeline,returnHead:true,prefixCheck,signal,observe,
         maxDraft:session.rollback,rows:session.rows,flashBin:decoderBin,headLimit:manifest.mtp.bytes,longCheck:true});
     const allocations=flashAllocations(local,stages,budgets,decoder);
     allocations[0].computeBytes=decoder.computeBytes;
     allocations[0].mtpRows=decoder.mtpRows;
+    if(recorder) describeDecoder(recorder,decoder,allocations[0]);
+    const decoderReadyMs=performance.now()-loading;
     if(loadOnly) return {allocations};
     joined.resolve(await connect());
     const report=await Promise.race([decoder.run('flash',outputTokens,session.mtpDepth,{}).catch(e=>{throw Object.assign(e,{part:'decoder'});}),
@@ -346,7 +366,7 @@ async function decode(config,session,manifest,connect,stages,local,budgets,bindi
     const route=await limit(result.promise,deadline);
     if(route.frames!==Math.ceil(report.promptTokens/session.rows)+report.steps.length)
       throw Error('Incomplete Flash prefill or generation frame count');
-    return {report,route,allocations,coverage:flashCoverage(report,session,prefixCheck)};
+    return {report,route,allocations,coverage:flashCoverage(report,session,prefixCheck),decoderReadyMs:Math.round(decoderReadyMs)};
   } finally {joined.reject(Error('Flash decoder closed'));connection?.destroy();if(server.listening) server.close();await decoder?.close();}
 }
 
@@ -354,13 +374,18 @@ async function decode(config,session,manifest,connect,stages,local,budgets,bindi
 export const flashShort=(config,{coverage})=>config.coordinator&&config.fillContextFromPrefix&&(!coverage.filled||!coverage.mtpExercised)?
   'Flash did not exercise MTP across the requested capacity. The partial report is diagnostic only.':undefined;
 
+// `observed` is the recorder of the session and the number of the site's first card.
+function observeStages(stages,observed) {
+  for(const [i,s] of stages.entries()) s.begin?.(observed&&(line=>observed.recorder.line(observed.first+i,line)));
+}
+
 // The stages of one session. They can outlive it: a frame that is still being computed
 // finishes first, because the native worker can't drop one. A stage that failed once
 // is never used again.
-function turn(stages,broken) {
+function turn(stages,broken,observed) {
   const busy=new Set();
   let over=false;
-  for(const s of stages) s.begin?.();
+  observeStages(stages,observed);
   return {
     stages:stages.map(s=>({id:s.id,async forward(frame,info) {
       if(over) throw Error('The Flash session is over');
@@ -379,7 +404,15 @@ function turn(stages,broken) {
 // `path` is the connection of an enrolled worker. Without it the site dials and
 // listens as its own settings say. With `again` such a worker keeps its loaded stages
 // after a session. It gets the outcome and returns the next connection, or nothing.
-export async function runFlashSite(config,snapshot,options,{path,again,loadOnly=false,verify=verifyFlashSite,probe=flashProbe,open=openStage,drive=decode}={}) {
+export async function runFlashSite(config,snapshot,options,parts={}) {
+  const recorder=parts.path?.recorder;
+  try {return await flashSite(config,snapshot,options,parts);} catch(e) {
+    // Only a request that ended before the handshake is still open here.
+    if(recorder?.open) await failedAlone(recorder,e);
+    throw e;
+  }
+}
+async function flashSite(config,snapshot,options,{path,again,loadOnly=false,verify=verifyFlashSite,probe=flashProbe,open=openStage,drive=decode}={}) {
   const {plan,session}=flashRoute(snapshot,options);
   const index=session.sites.findIndex(s=>s.id===config.site);
   if(index<0) throw Error('This site has no assigned Flash stages');
@@ -394,7 +427,9 @@ export async function runFlashSite(config,snapshot,options,{path,again,loadOnly=
     if(/^(linux|coordinator)\.moenet\.test$/i.test(peer?.clientName??peer?.servername)&&!peer.peerSha256)
       throw Error('Pin the exact Flash peer certificate for a shared name');
   }
-  const signal=path?.signal;
+  const signal=path?.signal,recorder=path?.recorder;
+  const times={preflightMs:performance.now()},loadMs=[];
+  if(index===0) recorder?.begin('setup');
   const checkLink=()=>{
     path?.signal?.throwIfAborted();
     if(path?.socket.destroyed) throw Error('GPU site connection closed');
@@ -406,8 +441,11 @@ export async function runFlashSite(config,snapshot,options,{path,again,loadOnly=
   const budgets=checkFlashBudget(local,workers,gpus,inventory,caps);
   const binding=index===0?flashDecoderBinding(local[0],gpus):undefined;
   const specs=local.map(d=>flashStageSpec(plan,session,d,workers,manifest,config.modelDir,config.threads));
-  const stages=[],broken=new AbortController();
+  const stages=[],broken=new AbortController(),observed=recorder&&{recorder,first:plan.devices.indexOf(local[0])};
   let listener,up,down,active,result,problem;
+  times.routeStartupMs=performance.now();
+  times.preflightMs=times.routeStartupMs-times.preflightMs;
+  if(recorder) recorder.phase='load';
   try {
     // Start from the tail. Only open a listener after all local GPUs are ready.
     for(const [i,spec] of specs.entries()) {
@@ -416,11 +454,17 @@ export async function runFlashSite(config,snapshot,options,{path,again,loadOnly=
       // Losing a loaded worker while another card starts or waits must also
       // withdraw the site's reservation and wake the handshake reader.
       const onExit=path&&index?()=>{
-        broken.abort(Error('The Flash stage on '+local[i].id+' stopped'));
-        path.socket.destroy();
+        const error=blame(Error('The Flash stage on '+local[i].id+' stopped'),observed?.first+i);
+        broken.abort(error);
+        // During a request the other site is told first.
+        if(path.shared&&path.abort) path.abort(error);else path.socket.destroy();
       }:undefined;
+      const start=performance.now();
       stages.push(await open(config.bin,spec,session,local[i],move,signal,onExit));
+      loadMs.push(Math.round(performance.now()-start));
     }
+    times.routeStartupMs=performance.now()-times.routeStartupMs;
+    if(recorder) describeFlash(recorder,{config,plan,session,manifest,local,workers,gpus,stages,loadMs});
     checkLink();
     const allocations=flashAllocations(local,stages,budgets);
     if(loadOnly) {
@@ -452,7 +496,15 @@ export async function runFlashSite(config,snapshot,options,{path,again,loadOnly=
       // Nobody measures a private link, so both ends keep the exact values there.
       active=path?flashLinkSession(session,path.kind):typeof session.format==='string'?session:{...session,format:'float32'};
       if(!path&&active!==session) console.error('Private link without a fixed format. Using float32');
-      if(path&&!index) links.leave=error=>path.leave(error.part);
+      if(path&&!index) links.leave=error=>path.leave(error.part,error);
+      if(recorder) {
+        links.format=active.format;
+        if(!index) {
+          observeStages(stages,observed);
+          path.before=error=>{path.abort?.(error);return shareFailure(path,recorder,error);};
+        }
+        await beginReport(path,recorder,links,{coordinator:!index,batchBytes:flashCodec.wireSize(session.rows,false,active.format)});
+      }
       return {links,active};
     };
     const linked=r=>{
@@ -460,16 +512,20 @@ export async function runFlashSite(config,snapshot,options,{path,again,loadOnly=
       const {class:kind,reason,rttMs}=path.link;
       return {...r,link:{class:kind,reason,rttMs,format:active.format}};
     };
-    if(!index) result=linked(await drive(config,session,manifest,connect,stages,local,budgets,binding,signal));
-    else do {
-      const {stages:own,settle}=turn(stages,broken);
+    if(!index) {
+      const {decoderReadyMs,...done}=await drive(config,session,manifest,connect,stages,local,budgets,binding,signal,recorder);
+      result=linked(done);
+      if(recorder) await shareReport(path,recorder,{...done,times:{...times,decoderReadyMs}});
+    } else do {
+      const {stages:own,settle}=turn(stages,broken,observed);
       let failure;
       result=undefined;
       try {
         const {links}=await connect();
         result=linked({allocations,route:await serveFlashHop(active,index,links,own)});
+        if(recorder) await answerFlash(path,recorder);
         await path?.drain();
-      } catch(e) {failure=e;}
+      } catch(e) {failure=recorder?await reportFailure(path,recorder,e):e;}
       up?.destroy();
       if(again) await settle();
       if(broken.signal.aborted) throw broken.signal.reason;
@@ -480,7 +536,7 @@ export async function runFlashSite(config,snapshot,options,{path,again,loadOnly=
   } catch(e) {problem=e;throw e;} finally {
     up?.destroy();
     // Before its handshake a worker keeps waiting, so it needs no reason.
-    const left=down&&path&&problem?path.leave(problem.part):down?.destroy();
+    const left=down&&path&&problem?path.leave(problem.part,problem):down?.destroy();
     await listener?.close();
     const exits=await Promise.all(stages.map(s=>s.close()));
     await left;

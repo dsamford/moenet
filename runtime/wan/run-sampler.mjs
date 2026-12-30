@@ -68,6 +68,12 @@ async function processTicks(pid) {
   } catch {return 0;}
 }
 
+// The cards that it can read. Intel cards offer no such file or program.
+export const sampledCards=cards=>cards.flatMap(({index,deviceId,name})=>{
+  const bus=pciAddress(deviceId??''),vendor=/NVIDIA/i.test(name)?'nvidia':/AMD|Radeon/i.test(name)?'amd':null;
+  return bus&&vendor?[{index,bus,vendor}]:[];
+});
+
 export class RunSampler {
   constructor({cards=[],pids=()=>[],everyMs=1000,nvidia=nvidiaStream,platform=process.platform}={}) {
     Object.assign(this,{cards,pids,everyMs,nvidia,platform,active:false,last:0});

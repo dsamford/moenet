@@ -39,6 +39,7 @@ Each site writes its own part as soon as a request ends, for whatever reason, an
 * No clock of one machine is ever compared with another's. `links` in a round is the coordinator's wait for a batch minus the time the other site reports having held it. It covers both directions, TLS and the operating systems' buffers.
 * **One round.** The parts are means and add up to the mean round. `coordinator GPU worker` and `worker W1` are native segment times. `its pipe and queue` is what the supervisor adds around them. `first blocks`, `last blocks and head`, `decoder pipe`, `MTP sync`, `rollback` and `output hashes` need a decoder that reports them, otherwise they appear in combined lines. `output hashes` is the time a round spends handing the scores behind each output token to a side thread, which computes their SHA-256 for the parity checks. The line under `Speed` shows what one hash costs there. Rounds that sent a draft ahead of the previous reply overlap, so the breakdown leaves them out and counts them separately.
 * **Row counts.** Times are given for each number of rows, split into batches with the same number of rows as the batch before and batches where it changed. A gap between the two is time spent on switching.
+* **Pauses.** Every time of 1 s or more in which no batch came back to the coordinator is listed with its start, its length and what everyone waited for: a GPU worker, its queue or pipe, the links, or a step of the decoder. The name is the largest part of that time, and other large parts follow. `the first of this size` marks the first batch with that number of rows, which can include one-time preparation. A step of the decoder is taken from the round before and the round after the pause. A report without the coordinator's part can only name its own cards, or say that nothing came in. After a failure the time since the last batch is listed too.
 * **Idle before** is the time a GPU worker waited since its previous batch. Long gaps let a card lower its clock.
 * **Cards** are read about once a second, on Windows through `nvidia-smi` every two seconds. Memory is the whole card's, including other programs. A dash means the source was not readable.
 * **Processor busy** covers the whole machine. On Linux the part used by moenet is listed beside it.
@@ -47,6 +48,20 @@ Each site writes its own part as soon as a request ends, for whatever reason, an
 * `MOENET_GPU_TIMING=0` also removes the native GPU times from the report.
 
 The format is not limited to two sites. `sites` lists them in chain order and `links` has one entry per measured connection with `from` and `to`.
+
+### Flash requests
+
+A Flash request over the [registration port](mistral-5-flash.md#start-over-the-registration-port) leaves the same report in the same folder, and `report` and `report --compare` read it. Both sites also print it. It differs in a few points.
+
+* A site can have more than eight GPUs, and all of them have their times. A Nano report keeps its eight slots per site.
+* The worker never learns the length of the prompt during a request. The combined report gets it from the coordinator. A worker's lone report shows prompt and output together.
+* When experts of a layer sit on another card, a line says which card keeps them and how much memory they take. Their computing time is part of the card that owns the layer. The native worker doesn't time them separately.
+* `Allocated by the native workers` lists weights, state and scratch memory of each card, also for cards without sensor readings. The decoder with its draft model is listed beside the coordinator's card.
+* The coordinator measures the link before the first and after the last batch, while the decoder waits. The start takes about a dozen round trips once per request.
+* When the request fails before the handshake, only the coordinator writes a report. The worker had no part in it and keeps waiting.
+* Direct Flash chains with private links write no run report. `tools/gpu-telemetry.mjs --run` doesn't accept Flash reports.
+
+Both sites must offer the report. With an older version on the other side the request runs as before, and each new site writes its own part. A worker started with `--no-report` neither writes nor sends one.
 
 ## Join two logs
 

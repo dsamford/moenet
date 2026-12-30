@@ -10,13 +10,14 @@ import {linkClasses,linkDeciders,linkReasons} from './link-class.mjs';
 
 export const partKind='moenet-run-part-v1',reportKind='moenet-run-report-v1';
 export const maxSites=16,maxBatches=12288,maxRounds=8192;
-// v1 reserves eight per-site timing slots. Keep the wire schema stable
-// independently of the number of GPUs a particular route allows.
-export const reportWorkerSlots=8;
+// A Nano site has at most eight GPUs, and an older Nano peer reads only these
+// eight timing slots. A Flash site can have more. It sends them only to a peer
+// that offered a Flash report, so that peer reads all of them.
+export const reportWorkerSlots=8,maxWorkerSlots=16;
 const maxPart=4*2**20,maxAll=16*2**20;
 // Allow room for derived summaries in saved, uncompressed reports.
 export const maxReportBytes=maxAll*4+8*2**20;
-const maxEcho=16+16*36864;
+export const maxEcho=16+16*36864;
 
 const fail=what=>{throw Error('Invalid run report '+what);};
 export const round=(n,digits=3)=>Number.isFinite(n)?Number(n.toFixed(digits)):null;
@@ -82,11 +83,13 @@ const clues=[
   ['device-lost',/device[ _-]?(?:was |is |_)?lost/i],
   ['out-of-memory',/out[ _-]?of[ _-]?(?:device|host|gpu|video)?[ _-]?memory|bad_alloc|bad allocation|(?:unable|failed|cannot) to allocate|insufficient gpu memory/i],
   ['other-site',/^The other GPU site failed|^The coordinator stopped before/],
-  ['stopped',/^GPU (?:site|run) stopped|^Stopped by the operator/],
+  ['other-site',/^The (?:request|decoder|GPU stage)(?: failed)? on the coordinator/],
+  ['stopped',/^GPU (?:site|run) stopped|^Stopped by the operator|^The registration server is stopping|^The coordinator (?:released|revoked)/],
+  ['worker-exited',/^The Flash stage on \S+ stopped/],
   ['timeout',/timed out|deadline exceeded/i],
-  ['decoder-exited',/^Decoder exited/],
+  ['decoder-exited',/^Decoder exited|^Flash decoder pipe closed/],
   ['wrong-file',/wrong (?:GPU shard|model artifact|MXFP4 output stage)|checksum mismatch|hash mismatch/i],
-  ['protocol-error',/wrong expert reply|nonfinite|wrong GPU (?:return|frame) length|wrong GPU deployment|(?:wrong|unknown|invalid|nonfinite) (?:value for the )?link|unexpected GPU|unexpected run report|expected a run report|invalid run report|wrong run report|mismatched peer|stale peer/i],
+  ['protocol-error',/wrong expert reply|nonfinite|(?:wrong|invalid|incomplete|unexpected) Flash (?:request|reply|sequence|frame|drain|prefill)|wrong GPU (?:return|frame) length|wrong GPU deployment|(?:wrong|unknown|invalid|nonfinite) (?:value for the )?link|unexpected GPU|unexpected run report|expected a run report|invalid run report|wrong run report|mismatched peer|stale peer/i],
   ['connection-lost',/unexpected EOF|connection (?:ended|closed)|listener closed/i]
 ];
 const lostCodes=new Set(['ECONNRESET','ECONNREFUSED','EHOSTUNREACH','ENETUNREACH','EPIPE','ERR_STREAM_DESTROYED','ERR_STREAM_PREMATURE_CLOSE']);
@@ -129,7 +132,7 @@ const commonBatchColumns=['seq','pos','rows','startMs',
   'heldMs','replyQueueMs'];
 export const batchColumns=[...commonBatchColumns,
   // serviceMs includes the pipe to the worker.
-  ...Array.from({length:reportWorkerSlots},(_,i)=>['idle','queue','service','gpu'].map(k=>k+i+'Ms')).flat()];
+  ...Array.from({length:maxWorkerSlots},(_,i)=>['idle','queue','service','gpu'].map(k=>k+i+'Ms')).flat()];
 export const roundColumns=['batch','draft','accepted','committed','trimmed','ms','draftMs','targetMs','commitMs',
   'headMs','submitMs','waitMs','tailMs','syncMs','hashMs',
   // Sending the next draft before the reply: 0 none, 1 used, 2 discarded. Steps
@@ -137,6 +140,10 @@ export const roundColumns=['batch','draft','accepted','committed','trimmed','ms'
   // thrown away since the step before.
   'ahead','discarded'];
 export const aheadStates=['none','used','discarded'];
+// One decoder step without its tokens.
+export const reportRounds=steps=>steps.map(({draft,accepted,committed,trimmed,ms,draftMs,targetMs,commitMs,headMs,submitMs,waitMs,tailMs,syncMs,hashMs,batch,ahead,discarded})=>
+  ({batch,draft,accepted,committed,trimmed,ms,draftMs,targetMs,commitMs,headMs,submitMs,waitMs,tailMs,syncMs,hashMs,
+    ahead:ahead===undefined?undefined:Math.max(0,aheadStates.indexOf(ahead)),discarded}));
 
 const link=object({from:need(int(maxSites-1)),to:need(int(maxSites-1)),
   rttMs:object({start:span,end:span}),
@@ -152,7 +159,10 @@ const gpu=object({index:need(int(64)),device:match(/^(Vulkan\d{1,3}|CPU)$/),name
   arch:word,driver:word,librarySha256:hash,workerSha256:hash,tested:oneOf('known','here'),firstLayer:int(64),lastLayer:int(64),layers:int(64),
   loadMs:num(0),weightBytes:int(),stateBytes:int(),scratchBytes:int(),totalBytes:int(),freeAtLaunchBytes:int(),
   usedBytes:object({start:int(),peak:int(),end:int()}),coreMHz:span,celsius:span,watts:span,busyPercent:span,
-  lateShaders:int(),newGraphs:int()});
+  lateShaders:int(),newGraphs:int(),
+  // Flash only. The decoder with its draft model on this card, and experts of one
+  // of its layers that another card of the site holds and computes.
+  decoderBytes:int(),moved:object({to:int(64),layer:int(64),firstExpert:int(4096),weightBytes:int(),scratchBytes:int()})});
 // The large tables. One bad value costs its own table, never the whole part.
 const tables={
   batches:{names:batchColumns,read:table(batchColumns,maxBatches),check(b) {
@@ -315,6 +325,11 @@ export function readParts(body,own) {
 }
 
 const quantile=(sorted,q)=>sorted[Math.max(0,Math.ceil(q*sorted.length)-1)];
+// Not a part of spread(), whose fields travel in the parts.
+export function p99(values) {
+  const v=values.filter(Number.isFinite).sort((a,b)=>a-b);
+  return v.length?round(quantile(v,.99)):null;
+}
 export function spread(values) {
   const v=values.filter(Number.isFinite).sort((a,b)=>a-b);
   return v.length?{n:v.length,min:round(v[0]),p50:round(v.length%2?v[v.length>>1]:(v[v.length/2-1]+v[v.length/2])/2),
@@ -345,8 +360,8 @@ export async function sendFrame(socket,kind,body,value,ms) {
 // Collects one site's side of a request where the timing lines are printed.
 // Every method is cheap: it stores numbers and does no input or output.
 export class RunRecorder {
-  constructor({id=null,site=0,role='coordinator',version=null,sampler,now=()=>new Date()}={}) {
-    Object.assign(this,{id,site,role,version,sampler,now,gpus:new Map(),options:{},software:{},links:new Map(),open:false,phase:'setup',timing:true});
+  constructor({id=null,site=0,role='coordinator',version=null,sampler,slots=reportWorkerSlots,now=()=>new Date()}={}) {
+    Object.assign(this,{id,site,role,version,sampler,slots,now,gpus:new Map(),options:{},software:{},links:new Map(),open:false,phase:'setup',timing:true});
     this.#reset();
   }
   #reset() {
@@ -420,7 +435,7 @@ export class RunRecorder {
     const slots=[...this.gpus.keys()].sort((a,b)=>a-b);
     const pick=(b,name)=>b[name]===undefined?null:round(b[name]);
     const columns=Object.fromEntries(commonBatchColumns.map(name=>[name,this.batches.map(b=>pick(b,name))]));
-    slots.slice(0,reportWorkerSlots).forEach((index,i)=>{
+    slots.slice(0,this.slots).forEach((index,i)=>{
       const samples=this.batches.map(b=>b.workers?.find(w=>w.index===index));
       for(const [key,name] of [['idleMs','idle'],['queueMs','queue'],['serviceMs','service']])
         columns[name+i+'Ms']=samples.map(sample=>round(sample?.[key]));
