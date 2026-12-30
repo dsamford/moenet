@@ -114,16 +114,18 @@ test('a loaded chain moves its cuts only for a reason',()=>{
 });
 
 // ---- Sessions ----
+const resident={'allow-inference':true,'cache-only':true,resident:true,tail:true};
 async function files(dir,parts,tail=true) {
   await mkdir(dir,{recursive:true});
   const index=layerIndex(profile);
   for(const {file,bytes} of [...parts.map(i=>index.layers[i]),...(tail?[index.tail]:[])]) {await writeFile(join(dir,file),'');await truncate(join(dir,file),bytes);}
 }
-async function lab(t,{free={},fault={},server:serverOptions={}}={}) {
+async function lab(t,{free={},fault={},server:serverOptions={},segments=false}={}) {
   t.mock.method(console,'error',()=>{});
   t.mock.method(console,'log',()=>{});
   const root=await mkdtemp(join(tmpdir(),'moenet-machines-')),state=join(root,'server'),dir=join(root,'model');
   await files(dir,all);
+  if(segments) await writeFile(join(dir,'manifest.json'),'{}');
   const logs=[],sent=[],seen=[];
   const names=cfg=>cfg.site==='windows'?[cfg.windowsDevice]:cfg.linuxDevices;
   const cardsOf=(cfg,name)=>names(cfg).map((id,i)=>({id,name:'AMD Radeon AI PRO R9700',freeBytes:Math.round((free[name]??31)*GiB),totalBytes:32*GiB}));
@@ -139,8 +141,9 @@ async function lab(t,{free={},fault={},server:serverOptions={}}={}) {
     inventory:async(config,plan)=>cardsOf(config,name).map((c,i)=>({...c,worker:plan.sites[config.site].gpus[i].index}))
   });
   const cache=async cfg=>({held:await heldLayers(cfg.dir,cfg.profile),verifyMs:1,reusedBytes:0,fullCache:false,async recheck(){}});
-  const hooks=name=>({log:line=>logs.push(name+': '+line),prepareLayers:cache,probe:async cfg=>cardsOf(cfg,name),marks:async cfg=>fault.marks?.(name),
+  const hooks=name=>({log:line=>logs.push(name+': '+line),prepareLayers:cache,prepare:async()=>({reusedBytes:1,verifyMs:1,fullCache:false,async recheck(){}}),probe:async cfg=>cardsOf(cfg,name),marks:async cfg=>fault.marks?.(name),
     run:(args,channel)=>runSite(args,channel,fakes(name)),
+    sendFiles:async()=>({transferredBytes:0,reusedBytes:0}),receiveFiles:async()=>({transferredBytes:0,reusedBytes:0}),
     async sendLayer(socket,read,_dir,o) {sent.push(o.parts);await send(socket,Buffer.from([o.parts.length,...o.parts]));return {transferredBytes:o.parts.length,reusedBytes:0};},
     async receiveLayer(_socket,read,to) {const [n]=await read(1),parts=n?[...await read(n)]:[];await files(to,parts);return {parts,transferredBytes:n,reusedBytes:0};}});
   const listener=createServer().listen(0,host);
@@ -158,13 +161,12 @@ async function lab(t,{free={},fault={},server:serverOptions={}}={}) {
   async function enroll(name,devices='Vulkan0',extra={}) {
     const job=joinServer({state:join(root,name),profile,join:host,port,pin:server.pin,hostname:name,'linux-devices':devices,'sync-only':true,...extra},hooks(name));
     job.catch(()=>{});
-    while(!server.status().pending.length) await delay(10);
+    while(!server.status().pending.length) await Promise.race([delay(10),job.then(()=>assert.fail('Ended early'))]);
     const {id}=server.status().pending[0];
     await control(state,{command:'approve',id});
     if(!extra['allow-inference']) await limit(job,15000);
     return id;
   }
-  const resident={'allow-inference':true,'cache-only':true,resident:true,tail:true};
   const start=(name,options=resident)=>{const job=joinServer({state:join(root,name),profile,...options},hooks(name));job.catch(()=>{});return job;};
   const run=(n,options={})=>control(state,{command:'run',tokens,outputTokens:40,rows:16,pipeline:4,out:join(root,'out'+n+'.json'),...options});
   const result=async n=>JSON.parse(await readFile(join(root,'out'+n+'.json'),'utf8'));
@@ -320,4 +322,28 @@ for(const [name,victim] of [['first',0],['last',1]]) for(const moment of ['the p
   await l.run(2);
   await l.until(left,'resident');
   await control(l.state,{command:'release',id:left});
+});
+
+test('a worker without layer files never joins a chain, and a second command cannot interrupt planning',async t=>{
+  const l=await lab(t,{segments:true}),ids=[];
+  for(const name of ['a','b']) {ids.push(await l.enroll(name));await files(l.place(name),all);}
+  await mkdir(join(l.root,'old'),{mode:0o700});
+  await mkdir(l.place('old'));
+  await writeFile(join(l.place('old'),'manifest.json'),'{}');
+  const old=await l.enroll('old');
+  for(const name of ['a','b','old']) l.start(name,{...resident,tail:undefined});
+  for(const id of [...ids,old]) await l.until(id,'ready');
+  assert.equal(l.status(old).moreMachines,undefined);
+  assert.equal(l.status(ids[0]).moreMachines,true);
+  assert.ok(l.status(ids[0]).speed.upMbps>0);
+  await assert.rejects(l.run(1,{with:[old,ids[0]]}),/needs this version and one file per layer/);
+  const first=l.run(1,{with:ids});
+  await assert.rejects(l.run(2),/Need an idle coordinator/);
+  assert.match(await first,new RegExp('Machine '+old+' unused: '));
+  assert.deepEqual([...l.server.status().chain.machines].sort(),[...ids].sort());
+  for(const id of ids) await l.until(id,'resident');
+  await assert.rejects(l.run(2,{with:[old]}),/Release/);
+  assert.equal(l.status(old).status,'ready');
+  await control(l.state,{command:'release',id:ids[0]});
+  await l.until(ids[1],'offline');
 });

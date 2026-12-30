@@ -375,6 +375,8 @@ export async function startServer(opts,{sendFiles=sendLayers,sendLayer=sendLayer
     const {tokens,outputTokens=stageCap,returnMode,with:include=[],without:exclude=[],pipeline}=message;
     for(const list of [include,exclude]) if(!Array.isArray(list)||list.some(id=>!/^[a-f0-9]{16}$/.test(id))) throw Error('Use the complete 16-character worker code');
     if(running==='chain') {
+      // Without a chain, another command is still planning.
+      if(!chain) throw Error('Need an idle coordinator');
       const {members}=chain;
       if(members[0].current.status!=='resident') throw Error('Need an idle coordinator');
       if(include.some(id=>!chain.ids.includes(id))||exclude.some(id=>chain.ids.includes(id))) throw Error('Release the loaded session to change its machines');
@@ -392,13 +394,13 @@ export async function startServer(opts,{sendFiles=sendLayers,sendLayer=sendLayer
     const ready=[...live].filter(([,c])=>c.status==='ready'&&c.allowInference).map(([id,current])=>({id,current}));
     if(!ready.length) throw Error('Need an idle worker started with --allow-inference and an idle coordinator');
     for(const id of [...include,...exclude]) if(!ready.some(m=>m.id===id)) throw Error('Machine '+id+' is not ready');
-    const able=ready.filter(m=>m.current.chain),notes=ready.filter(m=>!m.current.chain).map(m=>'Machine '+m.id+' unused: it can only be the single other machine of a session. Upgrade it, or name it in run '+m.id);
+    const able=ready.filter(m=>m.current.chain),notes=ready.filter(m=>!m.current.chain).map(m=>'Machine '+m.id+' unused: it can only be the single other machine of a session. It needs this version and one file per layer. Name it alone in run '+m.id);
     const older=include.find(id=>!able.some(m=>m.id===id));
-    if(older&&include.length+exclude.length<ready.length) throw Error('Machine '+older+' needs an upgrade to join a session with other machines');
+    if(older&&include.length+exclude.length<ready.length) throw Error('Machine '+older+' needs this version and one file per layer to join a session with other machines');
     const single=id=>command({...message,command:'run',id,with:undefined,without:undefined});
     const left=ready.filter(m=>!exclude.includes(m.id));
     if(left.length===1) return single(left[0].id);
-    if(!able.length) throw Error('These machines cannot share a session. Upgrade them, or name one: run '+ready[0].id);
+    if(!able.length) throw Error('These machines cannot share a session without this version and one file per layer. Name one: run '+ready[0].id);
     running='chain';
     const release=()=>{if(running==='chain') running=undefined;chain=undefined;};
     try {
