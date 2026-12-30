@@ -89,7 +89,7 @@ test('preflight retains exactly the draft scratch allocation on a native 5090',t
   const config={profile,site:'windows',windowsDevice:'Vulkan0',backend:'native',linuxDevices:ids};
   const check=freeBytes=>checkInventory({kind:'moenet-vulkan-info-v1',devices:[
     {id:'Vulkan0',name:'NVIDIA GeForce RTX 5090',type:'GPU',freeBytes,totalBytes:32*gib}
-  ]},config,plan,'win32');
+  ]},config,plan);
   assert.equal(check(estimatedVramBytes)[0].slackBytes,0);
   assert.throws(()=>check(estimatedVramBytes-1),/short by 1 byte/);
 });

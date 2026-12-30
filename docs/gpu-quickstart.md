@@ -306,7 +306,7 @@ sudo usermod -a -G render,video "$LOGNAME"   # then log in again
 
 ### Which GPUs work
 
-There is no list of allowed cards. A native worker accepts any discrete GPU for which its library reports kernels at the same PCI address, laptop models included, if the layers fit in the free memory. Integrated GPUs are refused, because they share the computer's memory and the reported free memory doesn't say whether the layers fit. The Vulkan worker and the decoder of this release still accept only the card they were built for: the RTX 5090 on Windows, the R9700 on Linux.
+There is no list of allowed cards. A native worker accepts any discrete GPU for which its library reports kernels at the same PCI address, laptop models included, if the layers fit in the free memory. Integrated GPUs are refused, because they share the computer's memory and the reported free memory doesn't say whether the layers fit. The same rule applies to the Vulkan worker and to the coordinator's decoder. Vulkan is the fallback for cards without a native library.
 
 A card, driver and library that have not run complete sessions with this release are checked first:
 
@@ -314,7 +314,26 @@ A card, driver and library that have not run complete sessions with this release
 * **What.** `moenet-native-check` compares the kernels with the CPU reference on a small generated model and needs less than 1 GB. It took 7 seconds on an RTX 4090 and is stopped after 10 minutes. Then the time per layer is measured.
 * **Result.** A pass is kept in `self-test.local.json` in the private state folder. Another PCI slot, driver, library or worker file repeats the test. After a failure the card is not used and the message names the failed check.
 
+A card that runs the Vulkan worker or the decoder has a shorter test. One model block runs on the card and in the CPU reference with the same made-up inputs, in batches of 8, 4, 3 and 1 rows with one rollback. It needs a verified model file, so it runs after the transfer, before weights load, and stops after 5 minutes. It finds a driver that computes garbage, not a small error. The profile `iq2` has no CPU reference. With it only the RTX 5090 and the R9700 are accepted, which ran complete sessions.
+
 The local list and the run report say `self-tested here` or `known card`. The self-test compares arithmetic. It doesn't show how fast or stable long sessions are.
+
+### Which system can do what
+
+Coordinator and worker are roles. Each runs on Windows or Linux, x64. The options `--windows-device` and `--linux-devices`, the site names `windows` and `linux` and the certificate names are older words for the two roles and stay in the protocol.
+
+| Part | Linux | Windows |
+|---|---|---|
+| Coordinator with the Vulkan decoder | in the package, **no session has run yet** | ran complete sessions |
+| CUDA decoder (`MOENET_COORDINATOR=cuda`) | missing | yes |
+| Vulkan worker | ran complete sessions | ran complete sessions beside the coordinator |
+| CUDA library | yes | yes |
+| HIP library | yes | missing, there is no build script |
+| SYCL library | yes | [build script](../runtime/backend/sycl/build.ps1) never run |
+| Automatic discovery (`--auto-gpus`) | yes | missing |
+| PCI ID of AMD and Intel cards | yes | not read, so such a card counts as unknown and is tested and timed |
+
+A Linux coordinator uses the same commands with `./moenet`. Model files go to `~/.local/share/moenet/models/phase0`, or name them with `--model-dir` and `--head`. The local pipe is a Unix socket in the temporary folder, which only the same user can use. `fetch-mtp.ps1` needs PowerShell 7. The URL and hash in it also work with `curl` and `sha256sum`.
 
 ### A 16 GB card
 

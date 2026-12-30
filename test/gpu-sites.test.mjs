@@ -73,9 +73,9 @@ test('preflight rejects device substitutions and insufficient available memory',
   for(const site of ['windows','linux']) {
     const cfg={site,windowsDevice:'Vulkan0',linuxDevices:['Vulkan0']};
     const entry={id:'Vulkan0',name:plan.sites[site].gpu,type:'GPU',freeBytes:30*2**30,totalBytes:32*2**30};
-    const check=patch=>checkInventory({kind:'moenet-vulkan-info-v1',devices:[{...entry,...patch}]},cfg,plan,site==='windows'?'win32':'linux');
+    const check=patch=>checkInventory({kind:'moenet-vulkan-info-v1',devices:[{...entry,...patch}]},cfg,plan);
     assert.equal(check({})[0].id,'Vulkan0');
-    for(const patch of [{name:'software'},{type:'IGPU'},{freeBytes:1024},{id:'Vulkan3'}])
+    for(const patch of [{type:'CPU'},{type:'IGPU'},{freeBytes:1024},{id:'Vulkan3'}])
       assert.throws(()=>check(patch));
   }
 });
@@ -86,11 +86,11 @@ test('two Linux GPUs need separate physical IDs and enough memory on each device
     id:'Vulkan'+i,name:'AMD Radeon AI PRO R9700',deviceId:'0000:0'+(i+1)+':00.0',type:'GPU',
     freeBytes:budget.estimatedWeightAndStateBytes+budget.oneScoreMatrixPerGraphBytes,totalBytes:32*2**30
   }));
-  const check=entries=>checkInventory({kind:'moenet-vulkan-info-v1',devices:entries},dual,plan,'linux');
+  const check=entries=>checkInventory({kind:'moenet-vulkan-info-v1',devices:entries},dual,plan);
   assert.deepEqual(check(devices.toReversed()).map(g=>g.worker),[1,2]);
   assert.throws(()=>check(devices.slice(0,1)));
   for(const patch of [{deviceId:devices[0].deviceId},{deviceId:null},{freeBytes:devices[1].freeBytes-1},
-    {name:'software'},{id:'Vulkan0'}]) assert.throws(()=>check([devices[0],{...devices[1],...patch}]));
+    {type:'CPU'},{id:'Vulkan0'}]) assert.throws(()=>check([devices[0],{...devices[1],...patch}]));
 });
 
 test('grouped handshake verifies the stage, all device roles and all 28 ordered blocks',()=>{

@@ -335,7 +335,6 @@ export async function startServer(opts,{modelRoot=join(home,'models','phase0'),s
       return 'Releasing '+id;
     }
     if(command!=='run') throw Error('Unknown control command');
-    if(!windows&&run===runSite) throw Error('This trial uses a Windows RTX 5090 for the decoder');
     const current=live.get(id);
     const reuse=current?.status==='resident'&&running===id;
     if(!current?.allowInference||(!reuse&&(current.status!=='ready'||running)))

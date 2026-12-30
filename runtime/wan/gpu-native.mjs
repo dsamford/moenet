@@ -14,7 +14,7 @@ import {pciAddress} from './gpu-memory.mjs';
 import {nativeExperts} from './gpu-model.mjs';
 
 export const nativeWorker=(platform=process.platform)=>'moenet-segment-native'+(platform==='win32'?'.exe':'');
-const libraryName=(backend,platform)=>platform==='win32'?'moenet_'+backend+'.dll':'libmoenet_'+backend+'.so';
+export const libraryName=(backend,platform)=>platform==='win32'?'moenet_'+backend+'.dll':'libmoenet_'+backend+'.so';
 const backends=['hip','cuda','sycl'];
 // Expert input formats. Only NVFP4 has a kernel path of its own. Its name in the
 // device's own list is the test for the hardware, never a product name.
@@ -76,7 +76,7 @@ async function sha256(path) {
 }
 
 // Identify the exact files. A packaged release must match its own manifest.
-async function fileHashes(names,{bin=gpuBin(),bundle=bundleFile}) {
+export async function fileHashes(names,{bin=gpuBin(),bundle=bundleFile}) {
   const packaged=existsSync(bundle);
   const pinned=packaged?JSON.parse(await readFile(bundle,'utf8'))?.sha256:undefined;
   if(packaged&&(!pinned||typeof pinned!=='object'||Array.isArray(pinned))) throw Error('Missing native file manifest');
@@ -213,13 +213,13 @@ export const isNative=worker=>worker?.backend==='native'||backends.includes(work
 
 // The public part, sent to the coordinator and written into reports.
 export function workerSummary({id,backend,path,experts,arch,driver,sha256,tested}) {
-  return backend==='vulkan'?{id,backend}:{id,backend,path,experts,arch,driver,sha256,...(tested&&{tested})};
+  return backend==='vulkan'?{id,backend,...(tested&&{tested})}:{id,backend,path,experts,arch,driver,sha256,...(tested&&{tested})};
 }
 
 const testedWords={known:'known card',here:'self-tested here'};
 export function workerLabel({id,backend,path,experts,arch,sha256,tested}) {
   return id+' '+(backend==='vulkan'?'Vulkan worker':
-    'native '+backend+' worker ('+arch+', path '+path+', '+experts+' expert inputs, library SHA-256 '+sha256.library+')'+(tested?', '+testedWords[tested]:''));
+    'native '+backend+' worker ('+arch+', path '+path+', '+experts+' expert inputs, library SHA-256 '+sha256.library+')')+(tested?', '+testedWords[tested]:'');
 }
 
 // Older workers announce nothing. Accept only the known fields of newer ones.
@@ -230,11 +230,12 @@ export function peerWorkers(value,devices,profile) {
   if(!Array.isArray(value)||value.length!==devices.length) throw Error('Invalid GPU worker list');
   const workers=value.map((w,i)=>{
     if(w?.id!==devices[i]) throw Error('Wrong GPU worker order');
-    if(w.backend==='vulkan') return workerSummary(w);
+    const tested=Object.hasOwn(testedWords,w.tested)?w.tested:undefined;
+    if(w.backend==='vulkan') return workerSummary({...w,tested});
     if(!backends.includes(w.backend)||!word(w.path)||!['int8','nvfp4'].includes(w.experts)||!word(w.arch)||
        (w.driver!==''&&!word(w.driver))||!hash(w.sha256?.worker)||!hash(w.sha256?.library)) throw Error('Invalid native GPU worker');
     return workerSummary({...w,sha256:{worker:w.sha256.worker,library:w.sha256.library},
-      tested:Object.hasOwn(testedWords,w.tested)?w.tested:undefined});
+      tested});
   });
   return checkedWorkers(workers,profile);
 }

@@ -4,11 +4,11 @@ import {createHash,createPrivateKey,X509Certificate} from 'node:crypto';
 import {execFile} from 'node:child_process';
 import {promisify,parseArgs,isDeepStrictEqual} from 'node:util';
 import {readFile,writeFile,stat,lstat} from 'node:fs/promises';
-import {join} from 'node:path';
+import {dirname,join} from 'node:path';
 import {deviceMemory} from '../runtime/wan/gpu-memory.mjs';
 import {gpuBin} from '../runtime/wan/gpu-bin.mjs';
 import {admitCard,runtimeReserve} from '../runtime/wan/gpu-cards.mjs';
-import {coordinatorFor,decoderDirectory} from '../runtime/wan/cuda-coordinator.mjs';
+import {coordinatorFor,decoderDirectory,decoderProgram} from '../runtime/wan/cuda-coordinator.mjs';
 import {checkLayout} from '../runtime/wan/gpu-transfer.mjs';
 export {checkLayout};
 import {pathToFileURL} from 'node:url';
@@ -23,7 +23,7 @@ import {scoreHandover} from './gpu-quality.mjs';
 import {stageCap,stageContext,stageFixture,validatePrefixes,controlIdentity,validateControl,firstPrefixDifference} from './native-long.mjs';
 import {parity} from './native-parity.mjs';
 import {coordinatorDevices,isNative,peerWorkers,resolveWorkers,siteChoice,workerSummary} from '../runtime/wan/gpu-native.mjs';
-import {testCards} from '../runtime/wan/gpu-selftest.mjs';
+import {testCards,testVulkan} from '../runtime/wan/gpu-selftest.mjs';
 import {boxOwners,layerSession,validateGroups} from '../runtime/wan/chain-protocol.mjs';
 import {startGpuListener,connectGpuSite,shareFailure} from '../runtime/wan/gpu-site.mjs';
 import {startCluster} from '../runtime/wan/transport.mjs';
@@ -43,7 +43,7 @@ import {routed} from '../runtime/wan/network.mjs';
 const json=async path=>JSON.parse(await readFile(path,'utf8'));
 const sha=text=>createHash('sha256').update(text).digest('hex');
 
-function inspectDevices(inventory,config,plan,platform,workers) {
+function inspectDevices(inventory,config,plan,workers) {
   const win=config.site==='windows';
   const devices=win?coordinatorDevices(config):config.linuxDevices;
   const choice=siteChoice(config);
@@ -57,7 +57,7 @@ function inspectDevices(inventory,config,plan,platform,workers) {
     const matches=inventory.devices.filter(d=>d.id===device);
     const gpu=matches[0];
     if(matches.length!==1) throw Error('Expected the correct discrete GPU at '+device);
-    const {card}=admitCard(gpu,device,choice.find(w=>w.id===device),{platform,decoder:win&&i===0});
+    const {card}=admitCard(gpu,device);
     if(devices.length>1) {
       const id=gpu.deviceId?.trim().toLowerCase();
       if(!id||physical.has(id)) throw Error('Two Linux GPUs require distinct physical device IDs');
@@ -96,9 +96,9 @@ export function bindPoolCards(site,gpu,ids,expected) {
     throw Error('GPU PCI assignment changed after placement');
 }
 
-export function checkInventory(inventory,config,plan,platform,workers) {
+export function checkInventory(inventory,config,plan,workers) {
   if(!plan) throw Error('Expected a GPU site plan');
-  return inspectDevices(inventory,config,plan,platform,workers);
+  return inspectDevices(inventory,config,plan,workers);
 }
 
 // Validate routing without loading weights, reading credentials, resolving
@@ -151,7 +151,7 @@ async function vulkanInventory() {
 }
 
 async function probeInventory(config,plan,workers) {
-  return inspectDevices(await deviceMemory(await vulkanInventory()),config,plan,process.platform,workers);
+  return inspectDevices(await deviceMemory(await vulkanInventory()),config,plan,workers);
 }
 
 // Resolve the chosen worker of every local GPU before any weights load. A
@@ -170,10 +170,8 @@ export async function preflight(config,tokens,checkingOnly,cache,outputCap=stage
   const site=siteConfig(config,tokens,outputCap,limits),plan=gpuPlan(tokens,config.linuxDevices.length,config.profile,config.layerCounts,outputCap,limits.rows,limits.draftMode,limits.returnHead,localNatives(config),limits.policy,siteLayers(config));
   validateGroups(site.owners,config.profile);
   const windows=config.site==='windows';
-  // The coordinator needs the Windows decoder. A worker may run on either system,
-  // and gpu-cards.mjs says which cards do.
-  if(!(windows?['win32']:['linux','win32']).includes(process.platform)||process.arch!=='x64')
-    throw Error('Run each config on the matching x64 site');
+  // 'windows' is the coordinator's role and 'linux' the worker's. Both run on either system.
+  if(!['linux','win32'].includes(process.platform)||process.arch!=='x64') throw Error('Moenet needs Windows x64 or Linux x64');
   const bin=gpuBin();
   const ext=process.platform==='win32'?'.exe':'';
   const manifest=config.layerFiles?layerIndex(plan.profile):await json(join(config.dir,'manifest.json'));
@@ -190,16 +188,22 @@ export async function preflight(config,tokens,checkingOnly,cache,outputCap=stage
     await checkFile(join(config.dir,bank.file),bank.bytes,bank.sha256);
   }
   if(windows) {
-    await stat(join(bin,'moenet-decode.exe'));
+    await stat(join(bin,decoderProgram()));
     const verify=cache?.verify??checkFile;
     await verify(join(config.dir,manifest.spine),manifest.spineBytes,manifest.spineSha256);
     const {head}=gpuModel(plan.profile);
     await verify(config.head,head.bytes,head.sha256);
   }
-  const gpu=await probeInventory(config,plan,workers);
+  const inventory=await deviceMemory(await vulkanInventory()),gpu=inspectDevices(inventory,config,plan,workers);
+  site.cards=Object.fromEntries(gpu.map(g=>[g.id,g]));
   // Only the private, locally resolved worker objects carry the physical CUDA index.
   const cuda=config.site==='windows'?coordinatorFor(config.windowsDevice,workers,gpu):undefined;
   if(cuda) decoderDirectory(cuda);
+  // The first coordinator card also runs the Vulkan decoder, whatever its worker is.
+  const llama=workers.filter(w=>!isNative(w)||(windows&&!cuda&&w.id===config.windowsDevice)).map(w=>w.id);
+  const tested=await testVulkan(inventory.devices.filter(g=>llama.includes(g.id)),
+    {dir:config.dir,profile:plan.profile,file:join(config.network.server?dirname(config.tls):config.tls,'self-test.local.json')},{log:console.error});
+  for(const w of workers) if(!isNative(w)) w.tested=tested[w.id];
   return {plan,site,gpu,manifest,workers:workers.map(workerSummary),cuda};
 }
 
@@ -490,7 +494,7 @@ async function siteRun(values,channel,recorder,use) {
         hub=await startCluster(owners,null,null,null,null,attach());
         connected=performance.now();
         decoder=await use.decoder(join(config.dir,manifest.spine),2,hub,config.head,inputs,site.context,
-          {demand:true,longCheck:true,prefixCheck:tokens,strictDevice:config.windowsDevice,cuda:activeCuda,pipeline,returnHead,
+          {demand:true,longCheck:true,prefixCheck:tokens,strictDevice:config.windowsDevice,card:site.cards?.[config.windowsDevice],cuda:activeCuda,pipeline,returnHead,
             warmup:!reused&&warmup,warmPrefix:reused?0:warmPrefix,rows,maxDraft:plan.maxDraft,sendAhead:draftMode==='ahead',headLimit:gpuModel(plan.profile).head.bytes,
             ...(lab&&{replayLab:true}),
             ...(recorder&&{observe:line=>{if(/^MOENET_GPU_(SHADERS|GRAPH) /.test(line)) recorder.line(0,line);}})});
