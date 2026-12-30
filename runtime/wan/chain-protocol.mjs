@@ -3,6 +3,7 @@ import {gpuLayout,nativeExperts,targetByHash} from './gpu-model.mjs';
 import {batchRows,contextCode,defaultRows,gpuDraftWindow,gpuWarmReserve} from './context.mjs';
 import {legacyPipeline,pipelineDepth} from './lanes.mjs';
 import {segmentVersion} from './native-profile.mjs';
+import {indexDigest,isLayerIndex,layerLayout,maxCards} from './layer-files.mjs';
 import {routed,segmentRowBytes} from './network.mjs';
 
 // One hello per mTLS session. The coordinator sends the same bytes to
@@ -14,6 +15,7 @@ const devicesAt=56,ratesAt=72;
 const legacyOutput=16,batchAt=88;
 
 function identity(m) {
+  if(isLayerIndex(m)) return indexDigest(m.profile);
   if(m?.version!==4||!Array.isArray(m.banks)||m.banks.length!==4) throw Error('Expected v4 chain manifest');
   const digest=createHash('sha256');
   // Fixed-width binary digests exclude deployment fields and JSON order.
@@ -53,17 +55,40 @@ function rate(mbps) {
   return mbps;
 }
 
+// MNG2 is the same message for one file per layer. It binds the pinned index
+// of those files and the box of every worker.
 // MNG1 keeps the 112-byte envelope with a deployment fingerprint
 // instead of four device IDs and five codec hints. GPU sites use raw frames.
 // Addresses are local routing choices, independent of TLS identities.
+// Sessions with one file per layer name the box of every worker. The boxes form
+// a chain, so the workers of a box are adjacent and hold consecutive layers.
+export const layerSession=owners=>Array.isArray(owners)&&owners.some(o=>o?.box!==undefined);
+export const boxOwners=(owners,box)=>owners.filter((o,i)=>(o.box??Number(i>0))===box);
+function validateBoxes(owners) {
+  const devices=new Map();
+  let box=0;
+  for(const o of owners) {
+    if(!Number.isInteger(o?.box)||(o.box!==box&&o.box!==box+1)||(o===owners[0]&&o.box!==0))
+      throw Error('GPU workers must follow the order of their boxes');
+    box=o.box;
+    const seen=devices.get(box)??[];
+    if(seen.includes(o.device)) throw Error('GPU workers of one box must use distinct devices');
+    if(seen.length===maxCards) throw Error('Expected at most '+maxCards+' GPUs per box');
+    devices.set(box,[...seen,o.device]);
+  }
+  if(box<1) throw Error('Expected GPU workers on two boxes');
+}
+
 export function validateGroups(owners,profile) {
-  if(!Array.isArray(owners)||![2,3].includes(owners.length))
+  const layers=layerSession(owners);
+  if(layers) validateBoxes(owners);
+  else if(!Array.isArray(owners)||![2,3].includes(owners.length))
     throw Error('Expected two or three GPU workers');
   const {returnHead=false}=owners[0]??{};
   if(typeof returnHead!=='boolean'||(returnHead&&!nativeExperts(profile))) throw Error('Invalid GPU return mode');
-  const explicit=owners.some(o=>o?.layerCounts!==undefined);
+  const explicit=layers||owners.some(o=>o?.layerCounts!==undefined);
   const counts=owners.map(o=>o?.blocks?.length);
-  const layout=gpuLayout(owners.length-1,profile,explicit?counts:undefined);
+  const layout=layers?layerLayout(counts):gpuLayout(owners.length-1,profile,explicit?counts:undefined);
   const {outputCap=legacyOutput,warmPrefix=0,promptTokens,context}=owners[0];
   const maxDraft=gpuDraftWindow(owners[0].maxDraft);
   if(!Number.isSafeInteger(outputCap)||outputCap<2||outputCap+promptTokens>context||
@@ -87,14 +112,16 @@ export function validateGroups(owners,profile) {
       throw Error('Invalid GPU worker group or stage');
     chainDevice(owner);
   }
-  if(owners.length===3&&owners[1].device===owners[2].device)
+  if(!layers&&owners.length===3&&owners[1].device===owners[2].device)
     throw Error('Linux GPU workers must use distinct devices');
 }
 
 function groupedHello(manifest,owners,nonce) {
   validateGroups(owners,targetByHash(manifest.modelSha256).id);
+  const layers=layerSession(owners);
+  if(layers!==isLayerIndex(manifest)) throw Error('Layer files and worker assignment do not match');
   const b=Buffer.alloc(helloBytes);
-  b.write('MNG1');
+  b.write(layers?'MNG2':'MNG1');
   b[4]=segmentVersion;
   b[5]=owners.length;
   b[6]=contextCode(owners[0].context);
@@ -103,7 +130,7 @@ function groupedHello(manifest,owners,nonce) {
   identity(manifest).copy(b,24);
   // Exact ordered block lists bind the counts and even a boundary within a
   // shared GGUF. Keep the byte-identical MNG1 fingerprint for legacy layouts.
-  const roles=owners.map(o=>[o.index,o.segments,o.blocks,o.device,o.promptTokens]);
+  const roles=owners.map(o=>[o.index,o.segments,o.blocks,o.device,o.promptTokens,...(layers?[o.box]:[])]);
   const {outputCap=legacyOutput,warmPrefix=0}=owners[0];
   if(outputCap!==legacyOutput||warmPrefix!==0) roles.push([outputCap,warmPrefix]);
   // Bind both sides to the same retained history without changing a fixed

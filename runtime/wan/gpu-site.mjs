@@ -6,7 +6,8 @@ import {stat} from 'node:fs/promises';
 import {freemem} from 'node:os';
 import {join} from 'node:path';
 import {isDeepStrictEqual} from 'node:util';
-import {gpuHello,verifyGpuHello,helloBytes,validateGroups} from './chain-protocol.mjs';
+import {boxOwners,gpuHello,verifyGpuHello,helloBytes,layerSession,validateGroups} from './chain-protocol.mjs';
+import {isLayerIndex,partFiles} from './layer-files.mjs';
 import {listenChain,dialChain} from './chain-tls.mjs';
 import {digest,validateLayout} from './layout.mjs';
 import {header,finishLedger,replySize,segmentRowBytes} from './network.mjs';
@@ -24,11 +25,17 @@ const milliseconds=n=>Number(n.toFixed(3));
 
 async function localWorkers(manifest,site,dir,windows,open) {
   validateGroups(site.owners,site.profile);
-  const local=windows?site.owners.slice(0,1):site.owners.slice(1);
+  // The protocol can describe more boxes. This transport connects two.
+  if(layerSession(site.owners)&&site.owners.at(-1).box!==1) throw Error('Expected GPU workers on two boxes');
+  const local=boxOwners(site.owners,windows?0:1);
   if(!isDeepStrictEqual(local,site.workers)) throw Error('Wrong GPU workers for this site');
-  validateLayout(manifest,Number.MAX_SAFE_INTEGER,gpuModel(site.profile).sha256);
-  if(!manifest.chain||manifest.banks.some(b=>b.codec!==undefined))
-    throw Error('Expected an undeployed V4 manifest');
+  const layers=isLayerIndex(manifest);
+  if(layers!==layerSession(site.owners)) throw Error('Layer files and worker assignment do not match');
+  if(!layers) {
+    validateLayout(manifest,Number.MAX_SAFE_INTEGER,gpuModel(site.profile).sha256);
+    if(!manifest.chain||manifest.banks.some(b=>b.codec!==undefined))
+      throw Error('Expected an undeployed V4 manifest');
+  }
   // Two local workers can reference the same immutable GGUF. Validate each
   // distinct artifact once, even when the split falls inside that file.
   const paths=[],verified=new Map();
@@ -36,13 +43,14 @@ async function localWorkers(manifest,site,dir,windows,open) {
     const files=[];
     for(const part of owner.segments) {
       if(!verified.has(part)) {
-        const bank=manifest.banks[part],path=join(dir,bank.file),info=await stat(path);
-        if(!info.isFile()||info.size!==bank.bytes) throw Error('Wrong GPU shard '+part);
+        const bank=partFiles(manifest)[part],path=join(dir,bank.file),info=await stat(path);
+        const wrong=()=>Error(layers?'Wrong layer file '+bank.file:'Wrong GPU shard '+part);
+        if(!info.isFile()||info.size!==bank.bytes) throw wrong();
         // Only a local supervisor can supply a verifier. The ordinary
         // on-disk path always hashes the file against the pinned manifest.
         const ok=site.verifyShard===undefined?
           await digest(path)===bank.sha256:await site.verifyShard(part,path,bank);
-        if(ok!==true) throw Error('Wrong GPU shard '+part);
+        if(ok!==true) throw wrong();
         verified.set(part,path);
       }
       files.push(verified.get(part));
@@ -71,8 +79,9 @@ async function localWorkers(manifest,site,dir,windows,open) {
       // Demand mapping avoids two simultaneous whole-file prefetches.
       for(const [i,owner] of local.entries()) {
         const [model,secondModel,thirdModel]=paths[i];
+        const more=layers?{layerFiles:paths[i]}:{secondModel,thirdModel};
         if(timing) started.push({ms:performance.now(),freeBytes:freemem()});
-        workers.push(open(owner,model,2,{secondModel,thirdModel,demand:local.length>1,...(site.natives?.[owner.device]&&{native:site.natives[owner.device]}),...(tailPath&&owner===local.at(-1)&&{tailPath})}));
+        workers.push(open(owner,model,2,{...more,demand:local.length>1,...(site.natives?.[owner.device]&&{native:site.natives[owner.device]}),...(tailPath&&owner===local.at(-1)&&{tailPath})}));
       }
       await Promise.all(workers.map(async(worker,i)=>{
         await worker.ready();
@@ -198,7 +207,7 @@ export async function startGpuListener(manifest,site,dir,open=launch,channel) {
           if(reload) return {reload:true};
           continue;
         }
-        const info=inspect(raw,++seq,owners[1]);
+        const info=inspect(raw,++seq,boxOwners(owners,1)[0]);
         if(checked&&seq===checked+1&&info.position!==0) throw Error('GPU request must restart at zero');
         const frame=Buffer.concat([raw,await next(read(info.upBytes-16))]);
         const number=seq,arrived=detailed?performance.now():0;
@@ -269,6 +278,7 @@ export async function connectGpuSite(manifest,site,dir,open=launch,channel,depth
   const {endpoint,owners}=site;
   const timeout=endpoint.timeoutMs;
   const hello=gpuHello(manifest,owners);
+  const [remote]=boxOwners(owners,1);
   let socket,read,recorder,active=0,seq=0,checking=false,reload=false;
   const flow=lanes();
   async function close() {
@@ -304,7 +314,7 @@ export async function connectGpuSite(manifest,site,dir,open=launch,channel,depth
     if(timing) computed.then(()=>{dispatched=performance.now();},()=>{});
     const sent=uplink(async()=>{
       const request=await computed;
-      request.writeUInt32LE(owners[1].blocks[0],8);
+      request.writeUInt32LE(remote.blocks[0],8);
       await send(socket,request);
       if(timing) flushed=performance.now();
       return request.length;

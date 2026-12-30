@@ -80,6 +80,14 @@ struct Slice {
 };
 static_assert(Slice{0,7}.last()==11 && Slice{14,17}.last()==23 && Slice{17,21}.first()==24);
 
+// One GGUF per routed layer instead of the four V4 files.
+inline bool layer_files() {
+    const char *value=std::getenv("MOENET_LAYER_FILES");
+    if(!value) return false;
+    if(std::string_view(value)!="1") throw std::runtime_error("invalid MOENET_LAYER_FILES");
+    return true;
+}
+
 inline Slice parse_slice(std::string_view blocks) {
     int begin=-1,end=0;
     const char *p=blocks.data(),*stop=p+blocks.size();

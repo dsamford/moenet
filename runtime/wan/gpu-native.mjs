@@ -51,8 +51,10 @@ function checkedWorkers(workers,profile) {
   return workers;
 }
 
+export const coordinatorDevices=({windowsDevice,windowsWorkers=[]})=>[windowsDevice,...windowsWorkers];
+
 export function siteChoice(config) {
-  const devices=config.site==='windows'?[config.windowsDevice]:config.linuxDevices;
+  const devices=config.site==='windows'?coordinatorDevices(config):config.linuxDevices;
   return checkedWorkers(workerChoice(config,devices),config.profile);
 }
 

@@ -1,4 +1,5 @@
-// One worker, one pipe, one persistent Nano context per intersected GGUF.
+// One worker, one pipe, one persistent Nano context for all layer files, or one
+// per intersected V4 GGUF.
 // Position zero resets both attention and recurrent state on every span.
 #define WIN32_LEAN_AND_MEAN
 #define NOMINMAX
@@ -27,6 +28,7 @@ extern "C" __declspec(dllimport) size_t moenet_cache_bytes(const llama_context *
 extern "C" __declspec(dllimport) void moenet_segments(int);
 extern "C" __declspec(dllimport) bool moenet_seed_prefix_rows(llama_context *,int,int);
 extern "C" __declspec(dllimport) void moenet_slice(int,int);
+extern "C" __declspec(dllimport) void moenet_layers(int,int);
 extern "C" __declspec(dllimport) void moenet_tail_worker();
 extern "C" __declspec(dllimport) void moenet_batch(int pos,int rows,float *input,float *output);
 extern "C" __declspec(dllimport) bool moenet_captured();
@@ -60,21 +62,24 @@ bool trace_op(ggml_tensor *t,bool ask,void *) {
 struct Span {
     // An empty route denotes the dense 38-39 context following block 37.
     std::optional<moenet_native::Slice> part;
-    bool strict;
+    bool strict,layered;
     std::unique_ptr<llama_model,decltype(&llama_model_free)> model{nullptr,llama_model_free};
     std::unique_ptr<llama_context,decltype(&llama_free)> ctx{nullptr,llama_free};
 
     void select() const {
         if(!part) moenet_tail_worker();
+        else if(layered) moenet_layers(part->begin,part->end);
         else if(strict) moenet_slice(part->begin,part->end);
         else moenet_segments(part->first());
     }
 
-    Span(std::optional<moenet_native::Slice> range,bool gpu,const char *path,llama_model_params mp,llama_context_params cp)
-        :part(range),strict(gpu) {
+    // Several paths form one model. The loader rejects a duplicate, missing or extra tensor.
+    Span(std::optional<moenet_native::Slice> range,bool gpu,std::vector<const char *> paths,llama_model_params mp,llama_context_params cp,bool layers=false)
+        :part(range),strict(gpu),layered(layers) {
         // The loader and graph use the selected span's global layer IDs.
         select();
-        model.reset(llama_model_load_from_file(path,mp));
+        model.reset(paths.size()==1?llama_model_load_from_file(paths[0],mp):
+                    llama_model_load_from_splits(paths.data(),paths.size(),mp));
         require(model && llama_model_n_layer(model.get())==40 && llama_model_n_embd(model.get())==3072,
                 "expected Nano segment");
         ctx.reset(llama_init_from_model(model.get(),cp));
@@ -191,12 +196,14 @@ void serve(const std::vector<Span> &spans,moenet_native::Slice assignment,bool c
 int main(int argc,char **argv) {
     try {
         moenet_native::shader_log.start();
-        require(argc>=5 && argc<=8,"usage: moenet-segment GGUF device threads blockList [moreGGUF ...]");
+        require(argc>=5,"usage: moenet-segment GGUF device threads blockList [moreGGUF ...]");
         const int capacity=moenet_native::context_size();
         const auto assignment=moenet_native::parse_slice(argv[4]);
-        require(argc-4==assignment.files(),"expected one file per intersected V4 shard");
+        const bool layered=moenet_native::layer_files();
+        const int files=layered?assignment.end-assignment.begin:assignment.files();
+        require(argc-4==files,layered?"expected one file per routed layer":"expected one file per intersected V4 shard");
         const auto path=[&](int i){return argv[i==0?1:4+i];};
-        for(int i=0;i<assignment.files();++i) {
+        for(int i=0;i<files;++i) {
             require(*path(i),"empty GGUF path");
             for(int j=0;j<i;++j) require(std::string_view(path(i))!=path(j),"expected distinct GGUF files");
         }
@@ -208,7 +215,7 @@ int main(int argc,char **argv) {
         const char *tail=std::getenv("MOENET_TAIL_GGUF");
         require(normalized ? strict && assignment.end==moenet_native::route_count && tail && *tail : !tail,
                 "return head requires a strict final worker and tail GGUF");
-        if(tail) for(int i=0;i<assignment.files();++i)
+        if(tail) for(int i=0;i<files;++i)
             require(std::string_view(tail)!=path(i),"tail requires a separate GGUF");
         if(strict) {
             const char *compact=std::getenv("MOENET_COMPACT"),*chain=std::getenv("MOENET_CHAIN");
@@ -216,7 +223,7 @@ int main(int argc,char **argv) {
                     "strict segments require a compact V4 chain");
             // A shared file can be much larger than this worker's assignment.
             // Avoid prefetching every mapped page before copying selected weights.
-            if(!assignment.whole_files()) {
+            if(!layered && !assignment.whole_files()) {
 #ifdef _WIN32
                 require(_putenv_s("MOENET_DEMAND_MMAP","1")==0,"cannot disable full-shard prefetch");
 #else
@@ -224,7 +231,7 @@ int main(int argc,char **argv) {
 #endif
             }
         } else {
-            require(assignment.whole_files() && assignment.files()==1,"expected one complete seven-block segment");
+            require(!layered && assignment.whole_files() && assignment.files()==1,"expected one complete seven-block segment");
         }
         require(cpu || (device.size()>6 && device.substr(0,6)=="Vulkan" &&
                 device.find_first_not_of("0123456789",6)==std::string_view::npos),"expected CPU or Vulkan device");
@@ -263,14 +270,19 @@ int main(int argc,char **argv) {
         cp.offload_kqv=cp.op_offload=!cpu;
         cp.flash_attn_type=LLAMA_FLASH_ATTN_TYPE_DISABLED;
         std::vector<Span> spans;
-        spans.reserve(assignment.files()+int(normalized));
+        spans.reserve(files+int(normalized));
+        if(layered) {
+            std::vector<const char *> paths;
+            for(int i=0;i<files;++i) paths.push_back(path(i));
+            spans.emplace_back(assignment,true,paths,mp,cp,true);
+        }
         auto remaining=assignment;
-        for(int i=0;i<assignment.files();++i) {
+        for(int i=0;!layered && i<files;++i) {
             const auto part=remaining.front();
-            spans.emplace_back(part,strict!=nullptr,path(i),mp,cp);
+            spans.emplace_back(part,strict!=nullptr,std::vector<const char *>{path(i)},mp,cp);
             remaining.begin=part.end;
         }
-        if(normalized) spans.emplace_back(std::nullopt,true,tail,mp,cp);
+        if(normalized) spans.emplace_back(std::nullopt,true,std::vector<const char *>{tail},mp,cp);
         serve(spans,assignment,cpu,strict!=nullptr);
         spans.clear();
         llama_backend_free();

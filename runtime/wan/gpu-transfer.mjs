@@ -11,6 +11,8 @@ import {extractGpuTail} from './split.mjs';
 import {gpuGroups,gpuModel,gpuProfiles,nativeExperts,windowsRange} from './gpu-model.mjs';
 import {validateLayout,digest as fileDigest} from './layout.mjs';
 import {limit,send} from './peer.mjs';
+import {indexDigest,indexName,indexText,layerIndex} from './layer-files.mjs';
+import {routed} from './network.mjs';
 
 const manifestName='manifest.json',licenseName='MISTRAL-LICENSE.md';
 const licenseHash='6fe2ba6703c7530629e338d7e6cbb5e31a3bce8140872798fd75f21f2f70d38b';
@@ -115,7 +117,7 @@ async function small(path) {
 
 // Hard links provide no-replace publication on both supported filesystems.
 // A concurrent creator wins without its file ever being overwritten.
-async function publishSmall(path,data) {
+export async function publishSmall(path,data) {
   const temp=path+'.'+randomBytes(16).toString('hex')+'.partial';
   const file=await open(temp,'wx',0o600);
   try {
@@ -333,6 +335,79 @@ export async function prepareGpuTail(dir,profile) {
     } finally {await unlink(temp);}
   }
   return cacheReceipt([[dest,tail.bytes,tail.sha256]]);
+}
+
+// One file per layer. Both sites know every name, size and hash from the pinned
+// index, so the header only selects entries of it. MGL4 | JSON length | license
+// length | JSON | license, then the same exchange per file as above.
+function selection({profile,parts,tail},index=layerIndex(profile)) {
+  if(!Array.isArray(parts)||parts.some((p,i)=>!Number.isInteger(p)||p<0||p>=routed.length||(i&&p<=parts[i-1]))||
+     typeof tail!=='boolean'||(tail&&!index.tail)||(!parts.length&&!tail)) throw Error('Invalid selection of layer files');
+  return [...parts.map(p=>index.layers[p]),...(tail?[index.tail]:[])];
+}
+
+export async function sendLayerFiles(socket,read,dir,{profile,parts,tail=false,index,licenseSha=licenseHash},onProgress) {
+  const files=selection({profile,parts,tail},index);
+  const io=channel(socket,read),root=await directory(dir,false);
+  const license=await small(join(root,licenseName));
+  if(!license||digest(license).toString('hex')!==licenseSha) throw Error('Missing or unexpected Mistral license in '+dir);
+  if(tail&&!index) await prepareGpuTail(root,profile);
+  const raw=Buffer.from(JSON.stringify({profile,index:indexDigest(profile).toString('hex'),parts,tail}));
+  const header=Buffer.alloc(12);
+  header.write('MGL4');
+  header.writeUInt32LE(raw.length,4);
+  header.writeUInt32LE(license.length,8);
+  await io.write(Buffer.concat([header,raw,license]));
+  const {transferredBytes,reusedBytes}=await transfer(io,root,null,files,sendBank,onProgress);
+  if(!(await io.read(ack.length)).equals(ack)) throw Error('Missing layer transfer acknowledgement');
+  return {parts,transferredBytes,reusedBytes};
+}
+
+export async function receiveLayerFiles(socket,read,dir,{profile,index,licenseSha=licenseHash},onProgress) {
+  const io=channel(socket,read),header=await io.read(12);
+  const n=header.readUInt32LE(4),k=header.readUInt32LE(8);
+  if(header.toString('latin1',0,4)!=='MGL4'||!n||!k||n>maxMetadata||k>maxMetadata) throw Error('Invalid layer transfer header');
+  const offer=JSON.parse(await io.read(n)),license=await io.read(k);
+  if(offer?.profile!==profile||offer.index!==indexDigest(profile).toString('hex')||digest(license).toString('hex')!==licenseSha)
+    throw Error('The coordinator has other layer files. Use the same version on both sites');
+  const files=selection({...offer,profile},index),root=await directory(dir,true);
+  const notice=await small(join(root,licenseName));
+  if(notice&&!notice.equals(license)) throw Error('Existing Mistral license differs from coordinator');
+  if(!notice) await publishSmall(join(root,licenseName),license);
+  const {transferredBytes,reusedBytes}=await transfer(io,root,null,files,receiveBank,onProgress);
+  if(!await inspect(join(root,indexName))) await publishSmall(join(root,indexName),indexText(profile));
+  await io.write(ack);
+  return {parts:offer.parts,transferredBytes,reusedBytes};
+}
+
+// Which layer files a folder has. Names and sizes only: a file is hashed when a
+// placement first uses it.
+export async function heldLayers(dir,profile) {
+  const held=[];
+  for(const [part,{file,bytes}] of layerIndex(profile).layers.entries()) {
+    const st=await inspect(join(dir,file));
+    if(st&&(!st.isFile()||st.size!==bytes)) throw Error('Wrong size for '+file+' in '+dir);
+    if(st) held.push(part);
+  }
+  return held;
+}
+
+// The cached files of one connection. Everything the next start needs whatever
+// the split is hashed now, a layer at its first use.
+export async function prepareLayerCache(config,tail=false,index=layerIndex(config.profile)) {
+  const start=performance.now(),root=await directory(config.dir,false),checked=new Map();
+  async function verify(path,bytes,sha256) {
+    const key=resolve(path);
+    if(checked.has(key)) return checked.get(key).verify(path,bytes,sha256);
+    checked.set(key,await cacheReceipt([[path,bytes,sha256]]));
+    return true;
+  }
+  if(tail&&!index.tail) throw Error('Tail cache requires MXFP4');
+  const fixed=config.site==='windows'?[[join(root,index.spine),index.spineBytes,index.spineSha256],[config.head,index.head.bytes,index.head.sha256]]:
+    tail?[[join(root,index.tail.file),index.tail.bytes,index.tail.sha256]]:[];
+  for(const file of fixed) await verify(...file);
+  return {verify,held:await heldLayers(root,config.profile),fullCache:false,reusedBytes:0,verifyMs:performance.now()-start,
+    async recheck(){for(const receipt of checked.values()) await receipt.recheck();}};
 }
 
 export async function sendLayers(socket,read,dir,verify=checkLayout,onProgress,options) {

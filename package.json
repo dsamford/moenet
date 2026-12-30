@@ -16,6 +16,7 @@
     "wan:audit": "node runtime/wan/audit.mjs",
     "split": "node runtime/wan/split.mjs",
     "layers": "node tools/expert-layers.mjs",
+    "layer-files": "node tools/gpu-layers.mjs",
     "peer": "node runtime/wan/peer.mjs",
     "spec": "node runtime/wan/suite.mjs",
     "native:parity": "node tools/native-parity.mjs",

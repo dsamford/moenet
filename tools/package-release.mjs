@@ -19,7 +19,7 @@ for(const name of ['LICENSE','THIRD_PARTY_NOTICES.md','README.md','docs/gpu-site
   'runtime/wan/wan-marginal.hpp','runtime/wan/wan-marginal.mjs','runtime/wan/gpu-experiment.mjs',
   'runtime/wan/gpu-native.mjs','runtime/backend/moenet_backend.h','runtime/backend/build-linux.sh','runtime/backend/linux.Dockerfile','runtime/backend/cuda/build.ps1','docs/native-backends.md','docs/native-windows.md',
   'tools/gpu-replay.mjs','tools/gpu-telemetry.mjs','tools/gpu-draft-opportunities.mjs','docs/gpu-depth-experiments.md','docs/gpu-telemetry.md',
-  'runtime/wan/wan-depth.hpp','runtime/wan/wan-depth.mjs','runtime/wan/gpu-model.mjs','runtime/wan/lanes.mjs','docs/mixed-gpu-placement.md','tools/gpu-cli.mjs','runtime/wan/gpu-transfer.mjs','tools/gpu-sites.mjs','tools/gpu-plan.mjs',
+  'runtime/wan/wan-depth.hpp','runtime/wan/wan-depth.mjs','runtime/wan/gpu-model.mjs','runtime/wan/lanes.mjs','docs/mixed-gpu-placement.md','tools/gpu-cli.mjs','runtime/wan/gpu-transfer.mjs','tools/gpu-sites.mjs','tools/gpu-plan.mjs','tools/gpu-layers.mjs','runtime/wan/layer-files.mjs','runtime/wan/layer-hashes.mjs',
   'examples/gpu-linux.json','examples/gpu-windows.json','examples/gpu-linux-2gpu.json','examples/gpu-windows-2gpu.json']) {
   if(!paths.includes(name)) throw Error('Missing release file '+name);
 }

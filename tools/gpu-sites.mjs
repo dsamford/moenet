@@ -10,15 +10,16 @@ import {gpuBin} from '../runtime/wan/gpu-bin.mjs';
 import {checkLayout} from '../runtime/wan/gpu-transfer.mjs';
 export {checkLayout};
 import {pathToFileURL} from 'node:url';
-import {gpuPlan,gpuRows,gpuDraftMode,localNatives,localVramLimits,siteConfig} from './gpu-plan.mjs';
+import {gpuPlan,gpuRows,gpuDraftMode,localNatives,localVramLimits,siteConfig,siteLayers} from './gpu-plan.mjs';
+import {isLayerIndex,layerIndex,partFiles} from '../runtime/wan/layer-files.mjs';
 import {decoderChoice,checkReplay} from '../runtime/wan/gpu-experiment.mjs';
 import {summarizeWanCosts} from '../runtime/wan/wan-marginal.mjs';
 import {gpuRates} from './gpu-benchmark.mjs';
 import {scoreHandover} from './gpu-quality.mjs';
 import {stageCap,stageContext,stageFixture,validatePrefixes,controlIdentity,validateControl,firstPrefixDifference} from './native-long.mjs';
 import {parity} from './native-parity.mjs';
-import {isNative,peerWorkers,resolveWorkers,siteChoice,workerSummary} from '../runtime/wan/gpu-native.mjs';
-import {validateGroups} from '../runtime/wan/chain-protocol.mjs';
+import {coordinatorDevices,isNative,peerWorkers,resolveWorkers,siteChoice,workerSummary} from '../runtime/wan/gpu-native.mjs';
+import {boxOwners,layerSession,validateGroups} from '../runtime/wan/chain-protocol.mjs';
 import {startGpuListener,connectGpuSite} from '../runtime/wan/gpu-site.mjs';
 import {startCluster} from '../runtime/wan/transport.mjs';
 import {openDecoder,mtp} from '../runtime/wan/decoder.mjs';
@@ -33,7 +34,7 @@ const sha=text=>createHash('sha256').update(text).digest('hex');
 
 function inspectDevices(inventory,config,plan) {
   const win=config.site==='windows';
-  const devices=win?[config.windowsDevice]:config.linuxDevices;
+  const devices=win?coordinatorDevices(config):config.linuxDevices;
   const pattern=win?/RTX 5090(?!\d)/:/R9700(?!\d)/;
   const budgets=plan?.sites[config.site].gpus;
   const limits=localVramLimits(config);
@@ -83,10 +84,11 @@ export function checkInventory(inventory,config,plan) {
 export function describeSite(config,tokens,outputCap=stageCap,limits={}) {
   const {owners,context}=siteConfig(config,tokens,outputCap,limits);
   validateGroups(owners,config.profile);
-  const plan=gpuPlan(tokens,config.linuxDevices.length,config.profile,config.layerCounts,outputCap,limits.rows,limits.draftMode,limits.returnHead,localNatives(config));
+  const plan=gpuPlan(tokens,config.linuxDevices.length,config.profile,config.layerCounts,outputCap,limits.rows,limits.draftMode,limits.returnHead,localNatives(config),siteLayers(config));
   const choice=siteChoice(config);
+  const windowsIndexes=new Set(boxOwners(owners,0).map(o=>o.index));
   const roles=owners.map(({index,device,segments,blocks})=>{
-    const site=index===0?'windows':'linux';
+    const site=windowsIndexes.has(index)?'windows':'linux';
     const budget=plan.sites[site].gpus.find(g=>g.index===index);
     const limit=site===config.site?config.vramLimitBytes?.[device]:undefined;
     const local=site===config.site?choice.find(w=>w.id===device):undefined;
@@ -142,15 +144,15 @@ export async function placementDevices(config) {
 }
 
 export async function preflight(config,tokens,checkingOnly,cache,outputCap=stageCap,limits={}) {
-  const site=siteConfig(config,tokens,outputCap,limits),plan=gpuPlan(tokens,config.linuxDevices.length,config.profile,config.layerCounts,outputCap,limits.rows,limits.draftMode,limits.returnHead,localNatives(config));
+  const site=siteConfig(config,tokens,outputCap,limits),plan=gpuPlan(tokens,config.linuxDevices.length,config.profile,config.layerCounts,outputCap,limits.rows,limits.draftMode,limits.returnHead,localNatives(config),siteLayers(config));
   validateGroups(site.owners,config.profile);
   const windows=config.site==='windows';
   if(process.platform!==(windows?'win32':'linux')||process.arch!=='x64')
     throw Error('Run each config on the matching x64 site');
   const bin=gpuBin();
   const ext=windows?'.exe':'';
-  const manifest=await json(join(config.dir,'manifest.json'));
-  checkLayout(manifest,undefined,plan.profile);
+  const manifest=config.layerFiles?layerIndex(plan.profile):await json(join(config.dir,'manifest.json'));
+  if(!config.layerFiles) checkLayout(manifest,undefined,plan.profile);
   const workers=await localWorkers(config);
   if(workers.some(w=>!isNative(w))) await stat(join(bin,'moenet-segment'+ext));
   site.natives=Object.fromEntries(workers.filter(isNative).map(w=>[w.id,w]));
@@ -158,7 +160,7 @@ export async function preflight(config,tokens,checkingOnly,cache,outputCap=stage
   if(cache) site.verifyShard=(_part,path,bank)=>cache.verify(path,bank.bytes,bank.sha256);
   // The live supervisor verifies all local shards before opening the session.
   if(checkingOnly) for(const part of new Set(site.workers.flatMap(w=>w.segments))) {
-    const bank=manifest.banks[part];
+    const bank=partFiles(manifest)[part];
     await checkFile(join(config.dir,bank.file),bank.bytes,bank.sha256);
   }
   if(windows) {
@@ -221,14 +223,17 @@ export function evidence(row,fixture,plan,owners,reference,policy) {
   assert.equal(owners[0].context,plan.context);
   assert.equal(owners[0].rows??defaultRows,plan.prefillRows,'GPU owners and plan disagree on batch size');
   assert.equal(workers.length,owners.length);
-  assert.equal(owners.length,1+plan.sites.linux.gpus.length);
+  const {windows:{gpus:local},linux:{gpus:remote}}=plan.sites;
+  assert.equal(owners.length,local.length+remote.length);
+  assert.equal(boxOwners(owners,0).length,local.length);
+  assert.equal(layerSession(owners),plan.layout==='layer-files');
   const coverage=workers.map(({blocks,device,calls},i)=>{
     assert.equal(calls,groupRows.length);
-    const gpu=plan.sites[i===0?'windows':'linux'].gpus.find(g=>g.index===i);
+    const gpu=[...local,...remote].find(g=>g.index===i);
     assert.deepEqual(owners[i].segments,gpu.segments);
     assert.equal(device,owners[i].device);
     assert.deepEqual(blocks,owners[i].blocks);
-    return {site:i===0?'windows':'linux',index:i,segments:owners[i].segments,blocks,device,calls};
+    return {site:i<local.length?'windows':'linux',index:i,segments:owners[i].segments,blocks,device,calls};
   });
   if(policy==='prefix-replay') return {
     kind:'moenet-prefix-replay-v1',strictGpu:true,context:plan.context,modelSha256:plan.modelSha256,
@@ -268,8 +273,8 @@ export function evidence(row,fixture,plan,owners,reference,policy) {
 // Which worker computed which stage, in route order. A direct Linux site or
 // an older one does not say what it runs.
 export function sessionWorkers(windows,linux) {
-  return [...windows.map(({id,...w})=>({index:0,site:'windows',device:id,...w})),
-    ...linux.map(({id,...w},i)=>({index:i+1,site:'linux',device:id,...w}))];
+  return [...windows.map(({id,...w},i)=>({index:i,site:'windows',device:id,...w})),
+    ...linux.map(({id,...w},i)=>({index:windows.length+i,site:'linux',device:id,...w}))];
 }
 
 export function warmupEnabled(values) {
@@ -284,6 +289,10 @@ export async function runSite(values,channel) {
     throw Error('Supply --config FILE --tokens N and one of --describe, --check or --execute');
   const config=await json(path);
   if(channel?.layerCounts) config.layerCounts=channel.layerCounts;
+  if(channel?.layerFiles) {
+    config.layerFiles=true;
+    if(channel.windowsWorkers) config.windowsWorkers=channel.windowsWorkers;
+  }
   // A registered site chooses its workers at every start. They are not saved.
   Object.assign(config,channel?.choice);
   if(execute&&Boolean(config.network?.server)!==Boolean(channel)) throw Error('Registered trials execute through the server run command');
@@ -355,7 +364,7 @@ export async function runSite(values,channel) {
     while(task) {
       const reused=number>0;
       const stage=task.fixture;
-      const effective=gpuPlan(tokens,config.linuxDevices.length,config.profile,config.layerCounts,stage.cap,rows,draftMode,returnHead,localNatives(config));
+      const effective=gpuPlan(tokens,config.linuxDevices.length,config.profile,config.layerCounts,stage.cap,rows,draftMode,returnHead,localNatives(config),siteLayers(config));
       if(effective.context!==plan.context||stage.cap>capacity) throw Error('Incompatible resident context');
       inputs.check=stage.inputs.check;
       const k=decoderChoice(draftMode,task.policy);

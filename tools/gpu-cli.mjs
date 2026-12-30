@@ -14,6 +14,7 @@ import {setupMain} from './gpu-setup.mjs';
 import {defaultGpuPipeline} from '../runtime/wan/lanes.mjs';
 import {runSite} from './gpu-sites.mjs';
 import {gpuDraftMode} from './gpu-plan.mjs';
+import {layerHelp,layersMain} from './gpu-layers.mjs';
 
 const help=[
   'Moenet GPU trial. Use moenet.cmd on Windows or ./moenet on Linux.',
@@ -21,7 +22,7 @@ const help=[
   '  --join HOST --pin SHA256 [--port N] [--profile iq2|mxfp4|mxfp4-q8] [--hostname NAME] [--linux-devices Vulkan0,Vulkan1]',
   '              [--model-dir DIR] [--sync-only | --allow-inference]',
   '  --worker [--profile iq2|mxfp4|mxfp4-q8] [--model-dir DIR] [--sync-only | --allow-inference [--cache-only [--resident]]]',
-  '  --worker --profile mxfp4 --sync-only --full-cache adds shard 0 for flexible two-GPU Linux placement.',
+  '  --worker --profile mxfp4 --sync-only --full-cache keeps every layer on the worker. With the four segment files it needs two GPUs.',
   '  --cache-only requires a verified existing cache on both sites. No model transfer or automatic fallback.',
   '  --resident checks both sites between runs and reloads if the layer split needs to change. Use release CODE or wait 5 minutes idle.',
   '  --worker accepts --layer-ms Vulkan0=1.38,Vulkan1=1.38 for loaded batch costs per routed layer. Add 16-row costs as Vulkan0=1.38:1.8.',
@@ -39,6 +40,9 @@ const help=[
   '  Registered runs accept --draft fixed-3 through fixed-7, marginal or history on a seven-slot session.',
   '  MXFP4 worker --tail with --sync-only downloads just the tail. Use --tail with --cache-only --resident to allow --return head.',
   '  Direct sites must agree on --rows and --draft. Use --rows 8 --draft fixed with an older direct worker.',
+  layerHelp,
+  '  --worker, --join accept --layers FIRST-28 to keep that range here instead of the planned one. --full-cache keeps all 28.',
+  '  --windows-device Vulkan0,Vulkan1 uses more coordinator GPUs. The first one also runs the decoder. Needs layer files on both sites.',
   '  inventory | verify | setup --help',
   '  describe | check | execute  --config FILE --tokens N [--output-tokens N] [--pipeline 1-16|auto] [--rows 8|16|auto] [--draft adaptive|fixed]',
   '  Windows execute also requires --out FILE and accepts --reference FILE and --warm-up | --no-warm-up',
@@ -66,6 +70,7 @@ async function main([command,...args]) {
   if(!command||command==='--help'||command==='help') return console.log(help);
   if(command==='verify') return verify();
   if(command==='setup') return setupMain(args);
+  if(command==='layers') return layersMain(args);
   if(command==='inventory') {
     const bin=join(gpuBin(),'moenet-vulkan-info'+(process.platform==='win32'?'.exe':''));
     const result=spawnSync(bin,[],{windowsHide:true,stdio:['ignore','pipe','inherit'],encoding:'utf8',timeout:60000});
@@ -80,8 +85,8 @@ async function main([command,...args]) {
   }
   const commands={
     '--server':['backend','experts','bind','port','profile','vram-limit','model-dir','head','windows-device','state'],
-    '--join':['backend','experts','port','hostname','pin','linux-devices','profile','vram-limit','model-dir','state','sync-only','allow-inference'],
-    '--worker':['backend','experts','tail','full-cache','resident','cache-only','layer-ms','profile','vram-limit','model-dir','state','sync-only','allow-inference'],
+    '--join':['backend','experts','port','hostname','pin','linux-devices','profile','vram-limit','model-dir','state','layers','sync-only','allow-inference'],
+    '--worker':['layers','backend','experts','tail','full-cache','resident','cache-only','layer-ms','profile','vram-limit','model-dir','state','sync-only','allow-inference'],
     run:['return','tokens','output-tokens','extended-handover','replay-prefix','out','reference','pipeline','rows','draft','warm-up','no-warm-up','state'],watch:['state'],list:['state'],stop:['state'],
     release:['state'],approve:['state'],deny:['state'],revoke:['state'],
     check:['config','tokens','output-tokens','pipeline','rows','draft'],describe:['config','tokens','output-tokens','pipeline','rows','draft'],execute:['config','tokens','output-tokens','out','reference','pipeline','rows','draft','warm-up','no-warm-up']
