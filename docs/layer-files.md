@@ -65,6 +65,10 @@ Once the coordinator has all 28 files, a new worker needs none. It registers as 
 
 Files that are already there are checked and not sent again. More layers than the plan needs let the planner move the split between requests without another transfer. It only chooses splits that the files on both sites allow. A `--cache-only` start looks for the files by name and size and hashes a layer when a split first uses it.
 
+### Steer the split
+
+Each run is planned again from the free memory of all GPUs and the optional `--layer-ms` costs. To move layers away from a GPU, lower its cap with `--vram-limit` on that site, for example `Vulkan0=28.5GB`. The coordinator logs the result as `Placement` and the worker as `Routed layers 12/16`.
+
 ### More GPUs on the coordinator
 
 `--windows-device Vulkan0,Vulkan1` on `--server` gives the coordinator several GPUs. The first one also runs the decoder and the draft head. Manual site files use `"layerFiles": true` and `"windowsWorkers": ["Vulkan1"]`, with a `layerCounts` array that names every GPU in order. Both sites need the same settings.
