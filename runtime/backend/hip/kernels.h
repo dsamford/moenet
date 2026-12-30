@@ -37,7 +37,7 @@
 #endif
 
 namespace mk {
-enum Path {BASELINE=0,DOT=1,MATRIX=2};
+enum Path {BASELINE=0,DOT_WAVE=1,DOT=2,MATRIX=3};
 constexpr uint32_t TILE=16;
 
 struct Group {int32_t matrix,start,rows;};   // up to 16 rows that use the same matrix
@@ -121,6 +121,7 @@ struct Product {
     const int32_t *order;  // rows of the groups; NULL: consecutive
     uint32_t divide;       // input row = order / divide
     uint32_t tiles,parts;  // tiles of all parts
+    int32_t least,most;    // rows of the groups to do; the others are left to another launch
     Part part[MAX_PARTS];
 };
 struct Work {const uint8_t *codes; const void *scale; const int8_t *a; const float *d; float *y; uint64_t unit; int32_t start,rows; uint32_t n0,n,ld,kb;};
@@ -164,6 +165,7 @@ template<int PATH,int BITS> __global__ __launch_bounds__(256) void product_kerne
     const uint32_t total=uint32_t(p.groups->count)*p.tiles;
     Work w;
     for(uint32_t item=blockIdx.x;next_work(p,item,total,w);item+=gridDim.x) {
+        if(w.rows<p.least || w.rows>p.most) continue;
         float acc[16];
         int32_t in[16];
         for(int t=0;t<w.rows;t++) {acc[t]=0; in[t]=row_of(p,w.start+t)/int32_t(p.divide);}
@@ -196,6 +198,96 @@ template<int PATH,int BITS> __global__ __launch_bounds__(256) void product_kerne
             w.y[uint64_t(row_of(p,w.start+int32_t(share)))*w.ld+w.n0+c]=s;
         }
         __syncthreads();
+    }
+}
+
+// Path dot-wave: the same sums for groups of up to FEW rows with 64 threads. A thread takes
+// 4 of the 16 shares at once, so all their loads are on the way together, and on chips
+// with 64 lanes the block is one wave that never waits for another. The 16 partial sums
+// and the order they are added in are those of product_kernel, and so are the bits.
+constexpr int FEW=4;
+template<int BITS,int ROWS> __device__ __forceinline__ void few_rows(const Product &p,const Work &w,float (&part)[16][FEW][16]) {
+    const uint32_t c=threadIdx.x&15,quarter=threadIdx.x>>4;
+    float acc[4][ROWS];
+    uint64_t in[ROWS];
+#pragma unroll
+    for(int t=0;t<ROWS;t++) {
+        in[t]=uint64_t(row_of(p,w.start+t)/int32_t(p.divide))*w.kb;
+#pragma unroll
+        for(int i=0;i<4;i++) acc[i][t]=0;
+    }
+    // Four shares on the way at a time, two with more than two rows: that keeps a thread
+    // within 128 registers, so gfx906 can hold two of these waves in each SIMD unit.
+    constexpr int AHEAD=ROWS>2?2:4;
+    uint4 v[AHEAD],r[AHEAD],a[AHEAD][ROWS][2];
+    float s[AHEAD],d[AHEAD][ROWS];
+    const auto load=[&](int i,uint32_t b) {
+        if(BITS==8) {
+            const uint4 *q=reinterpret_cast<const uint4 *>(w.codes+(w.unit+b)*512+c*16);
+            v[i]=q[0]; r[i]=q[16];
+        } else {
+            const uint2 *q=reinterpret_cast<const uint2 *>(w.codes+(w.unit+b)*256+c*8);
+            const uint2 lo=q[0],hi=q[16];
+            v[i]=make_uint4(lo.x,lo.y,hi.x,hi.y);
+        }
+        s[i]=scale_of<BITS>(w.scale,(w.unit+b)*16+c);
+#pragma unroll
+        for(int t=0;t<ROWS;t++) {
+            const uint4 *q=reinterpret_cast<const uint4 *>(w.a+(in[t]+b)*32);
+            a[i][t][0]=q[0]; a[i][t][1]=q[1];
+            d[i][t]=w.d[in[t]+b];
+        }
+    };
+    const auto add=[&](int i,float (&to)[ROWS]) {
+        uint32_t x[8];
+        if(BITS==8) {x[0]=v[i].x; x[1]=v[i].y; x[2]=r[i].x; x[3]=r[i].y; x[4]=v[i].z; x[5]=v[i].w; x[6]=r[i].z; x[7]=r[i].w;}
+        else {
+            const uint32_t q[4]={v[i].x,v[i].y,v[i].z,v[i].w};
+#pragma unroll
+            for(int j=0;j<4;j++) {x[j]=widen4(q[j]&0x0f0f0f0fu); x[4+j]=widen4((q[j]>>4)&0x0f0f0f0fu);}
+        }
+#pragma unroll
+        for(int t=0;t<ROWS;t++) {
+            const uint4 e=a[i][t][0],f=a[i][t][1];
+            const uint32_t u[8]={e.x,e.y,e.z,e.w,f.x,f.y,f.z,f.w};
+            to[t]=fmaf(float(dot32<DOT>(x,u)),s[i]*d[i][t],to[t]);
+        }
+    };
+#pragma unroll
+    for(int n=0;n<4;n+=AHEAD) {
+        uint32_t b=quarter+4*n;
+#pragma clang loop unroll(disable)
+        for(;b+4*(AHEAD-1)<w.kb;b+=16) {
+#pragma unroll
+            for(int i=0;i<AHEAD;i++) load(i,b+4*i);
+#pragma unroll
+            for(int i=0;i<AHEAD;i++) add(i,acc[n+i]);
+        }
+#pragma unroll
+        for(int i=0;i<AHEAD-1;i++) if(b+4*i<w.kb) {load(0,b+4*i); add(0,acc[n+i]);}
+    }
+#pragma unroll
+    for(int i=0;i<4;i++)
+#pragma unroll
+        for(int t=0;t<ROWS;t++) part[quarter+4*i][t][c]=acc[i][t];
+    __syncthreads();
+    if(int32_t(quarter)<ROWS && w.n0+c<w.n) {
+        float sum=0;
+#pragma unroll
+        for(int i=0;i<16;i++) sum+=part[i][quarter][c];
+        w.y[uint64_t(row_of(p,w.start+int32_t(quarter)))*w.ld+w.n0+c]=sum;
+    }
+    __syncthreads();
+}
+template<int BITS> __global__ __launch_bounds__(64) void few_kernel(Product p) {
+    __shared__ float part[16][FEW][16]; // share, row, output
+    const uint32_t total=uint32_t(p.groups->count)*p.tiles;
+    Work w;
+    for(uint32_t item=blockIdx.x;next_work(p,item,total,w);item+=gridDim.x) {
+        if(w.rows==1) few_rows<BITS,1>(p,w,part);
+        else if(w.rows==2) few_rows<BITS,2>(p,w,part);
+        else if(w.rows==3) few_rows<BITS,3>(p,w,part);
+        else if(w.rows==4) few_rows<BITS,4>(p,w,part);
     }
 }
 

@@ -1,0 +1,423 @@
+// What one site knows about one request, and how sites hand it to each other.
+// A part holds numbers and a few fixed words only: never text, token ids, host
+// names, addresses, user names, paths or enrollment codes. Another site's part
+// is untrusted data. Only the fields below survive, each with a type and limit.
+import {gunzipSync,gzipSync} from 'node:zlib';
+import {limit,send} from './peer.mjs';
+import {maxContext} from './network.mjs';
+import {maxGpuDraft} from './context.mjs';
+
+export const partKind='moenet-run-part-v1',reportKind='moenet-run-report-v1';
+export const maxSites=16,maxBatches=12288,maxRounds=8192;
+const maxPart=4*2**20,maxAll=16*2**20;
+// Allow room for derived summaries in saved, uncompressed reports.
+export const maxReportBytes=maxAll*4+8*2**20;
+const maxEcho=16+16*36864;
+
+const fail=what=>{throw Error('Invalid run report '+what);};
+export const round=(n,digits=3)=>Number.isFinite(n)?Number(n.toFixed(digits)):null;
+
+// Small validators. Each returns a clean copy or throws.
+const num=(min=-1e15,max=1e15)=>(v,at)=>v===null||v===undefined?null:
+  typeof v==='number'&&Number.isFinite(v)&&v>=min&&v<=max?v:fail(at);
+const int=(max=Number.MAX_SAFE_INTEGER)=>(v,at)=>v===null||v===undefined?null:
+  Number.isSafeInteger(v)&&v>=0&&v<=max?v:fail(at);
+const flag=(v,at)=>v===null||v===undefined?null:typeof v==='boolean'?v:fail(at);
+const match=re=>(v,at)=>v===null||v===undefined?null:typeof v==='string'&&re.test(v)?v:fail(at);
+const oneOf=(...words)=>(v,at)=>v===null||v===undefined?null:words.includes(v)?v:fail(at);
+const need=check=>(v,at)=>v===null||v===undefined?fail(at):check(v,at);
+const list=(item,max)=>(v,at)=>v===null||v===undefined?[]:
+  Array.isArray(v)&&v.length<=max?v.map((x,i)=>item(x,at+'['+i+']')):fail(at);
+const object=fields=>(v,at)=>v===null||v===undefined?null:
+  typeof v==='object'&&!Array.isArray(v)?Object.fromEntries(Object.entries(fields).map(([key,check])=>
+    [key,check(Object.hasOwn(v,key)?v[key]:undefined,at+'.'+key)])):fail(at);
+// Equal-length arrays of numbers. Timings may be absent or signed. Counts
+// are bounded integers even when a future peer adds more columns.
+const positive=max=>(v,at)=>Number.isSafeInteger(v)&&v>=1&&v<=max?v:fail(at);
+const count={
+  seq:positive(0xffffffff),pos:need(int(maxContext-1)),rows:positive(64),inFlight:positive(64),
+  batch:positive(0xffffffff),draft:need(int(maxGpuDraft)),accepted:need(int(maxGpuDraft)),
+  committed:positive(maxGpuDraft+1),trimmed:need(int(maxGpuDraft)),ahead:need(int(2)),discarded:need(int(maxBatches))
+};
+const timing=num();
+const table=(names,max)=>(v,at)=>{
+  if(v===null||v===undefined) return null;
+  if(typeof v!=='object'||Array.isArray(v)||!v.columns||typeof v.columns!=='object'||Array.isArray(v.columns)) fail(at);
+  const columns={};
+  let length;
+  for(const name of names) {
+    const column=Object.hasOwn(v.columns,name)?v.columns[name]:undefined;
+    if(column===undefined) continue;
+    if(!Array.isArray(column)||column.length>max||(length??=column.length)!==column.length) fail(at+'.'+name);
+    const check=count[name]??timing,field=at+'.'+name;
+    columns[name]=column.map(x=>check(x,field));
+  }
+  return {omitted:int(0xffffffff)(v.omitted,at+'.omitted')??0,columns};
+};
+
+const word=match(/^[A-Za-z0-9][A-Za-z0-9 ()+.,_-]{0,63}$/);
+const hash=match(/^[a-f0-9]{64}$/),time=match(/^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\.\d{3}Z$/);
+const span=object({n:int(),min:num(),p50:num(),p95:num(),max:num()});
+const statuses=['ok','failed','stopped','ended'];
+// Why a site's part is missing.
+export const reasons=['pending','not-offered','connection-lost','timeout','invalid'];
+const absence=object({site:need(int(maxSites-1)),reason:need(oneOf(...reasons))});
+
+// The same allowlist applies to local exceptions, older peers and disk.
+// Exception text and arbitrary "codes" can include prompt data or hostnames.
+const phases=new Set(['setup','load','warm-up','prompt','output','request']);
+const codes=new Set(['EACCES','EADDRINUSE','ECONNREFUSED','ECONNRESET','EHOSTUNREACH','EIO','ENETUNREACH',
+  'ENOENT','ENOMEM','ENOSPC','ENOTFOUND','EPIPE','ETIMEDOUT','ERR_ASSERTION','ERR_STREAM_DESTROYED',
+  'ERR_STREAM_PREMATURE_CLOSE','ERR_TLS_CERT_ALTNAME_INVALID','ERR_TLS_HANDSHAKE_TIMEOUT','ABORT_ERR']);
+// Why a site failed. Its worker number and the site of the part say where.
+export const failures=['worker-exited','decoder-exited','device-lost','out-of-memory','connection-lost','timeout',
+  'protocol-error','wrong-file','assertion','stopped','other-site','other'];
+// Our own messages and the drivers' words, most telling first. A pattern only
+// selects one of the words above. The text it matched is never kept.
+const clues=[
+  ['device-lost',/device[ _-]?(?:was |is |_)?lost/i],
+  ['out-of-memory',/out[ _-]?of[ _-]?(?:device|host|gpu|video)?[ _-]?memory|bad_alloc|bad allocation|(?:unable|failed|cannot) to allocate|insufficient gpu memory/i],
+  ['other-site',/^The other GPU site failed|^The coordinator stopped before/],
+  ['stopped',/^GPU (?:site|run) stopped|^Stopped by the operator/],
+  ['timeout',/timed out|deadline exceeded/i],
+  ['decoder-exited',/^Decoder exited/],
+  ['wrong-file',/wrong (?:GPU shard|model artifact|MXFP4 output stage)|checksum mismatch|hash mismatch/i],
+  ['protocol-error',/wrong expert reply|nonfinite|wrong GPU (?:return|frame) length|wrong GPU deployment|unexpected GPU|unexpected run report|expected a run report|invalid run report|wrong run report|mismatched peer|stale peer/i],
+  ['connection-lost',/unexpected EOF|connection (?:ended|closed)|listener closed/i]
+];
+const lostCodes=new Set(['ECONNRESET','ECONNREFUSED','EHOSTUNREACH','ENETUNREACH','EPIPE','ERR_STREAM_DESTROYED','ERR_STREAM_PREMATURE_CLOSE']);
+function reasonOf({message,code,worker}) {
+  const text=typeof message==='string'?message.slice(0,65536):'';
+  const found=code==='ERR_ASSERTION'?'assertion':code==='ENOMEM'?'out-of-memory':code==='ETIMEDOUT'?'timeout':
+    clues.find(([,re])=>re.test(text))?.[0]??(lostCodes.has(code)||/\b(?:EPIPE|ECONNRESET)\b/.test(text)?'connection-lost':'other');
+  // The pipe of a local worker closes when its process ends.
+  return found==='connection-lost'&&worker!==null?'worker-exited':found;
+}
+const publicFields=(phase,code,reason,worker)=>{
+  const safe=phases.has(phase)?phase:'request';
+  return {phase:safe,code:codes.has(code)?code:null,reason,
+    worker:Number.isSafeInteger(worker)&&worker>=0&&worker<=64?worker:null,message:'Failed during '+safe};
+};
+// What a site says about its own exception.
+export function publicError(e,phase) {
+  // A foreign exception can even have a throwing getter.
+  const get=key=>{try {return e?.[key];} catch {return undefined;}};
+  const {code,worker}=publicFields(phase,get('code'),null,get('gpuWorker'));
+  return publicFields(phase,code,reasonOf({message:get('message'),code,worker}),worker);
+}
+// What another site or a saved file says. An older one gives no reason.
+function failure(v,at) {
+  if(v===undefined||v===null) return null;
+  if(typeof v!=='object'||Array.isArray(v)) fail(at);
+  const {phase,code,reason,worker}=v;
+  return publicFields(phase,code,reason===undefined||reason===null?null:failures.includes(reason)?reason:'other',worker);
+}
+// Names the local GPU worker behind an exception, for its report.
+export function blame(error,worker) {
+  try {if(error instanceof Error) error.gpuWorker??=worker;} catch { /* A frozen error stays as it is. */ }
+  return error;
+}
+
+export const batchColumns=['seq','pos','rows','startMs',
+  // Coordinator: time since the last batch, the way out and back, and the pipeline.
+  'gapMs','localMs','writeMs','replyMs','tailMs','maxGapMs','checkMs','queueMs','cycleMs','inFlight',
+  // Other sites: from the complete header to just before the reply is written.
+  'heldMs','replyQueueMs',
+  // Up to eight local GPU workers. serviceMs includes the pipe to the worker.
+  ...Array.from({length:8},(_,i)=>['idle','queue','service','gpu'].map(k=>k+i+'Ms')).flat()];
+export const roundColumns=['batch','draft','accepted','committed','trimmed','ms','draftMs','targetMs','commitMs',
+  'headMs','submitMs','waitMs','tailMs','syncMs','hashMs',
+  // Sending the next draft before the reply: 0 none, 1 used, 2 discarded. Steps
+  // then overlap, so their parts no longer add up. `discarded` counts batches
+  // thrown away since the step before.
+  'ahead','discarded'];
+export const aheadStates=['none','used','discarded'];
+
+const link=object({from:need(int(maxSites-1)),to:need(int(maxSites-1)),
+  rttMs:object({start:span,end:span}),
+  upMbps:num(0),downMbps:num(0),batchBytes:int(),
+  tcp:object({rttMs:num(0),minRttMs:num(0),retransmits:int(),segments:int(),outOfOrder:int()})});
+const gpu=object({index:need(int(64)),device:match(/^(Vulkan\d{1,3}|CPU)$/),name:word,backend:word,path:word,experts:word,
+  arch:word,driver:word,librarySha256:hash,workerSha256:hash,firstLayer:int(64),lastLayer:int(64),layers:int(64),
+  loadMs:num(0),weightBytes:int(),stateBytes:int(),scratchBytes:int(),totalBytes:int(),freeAtLaunchBytes:int(),
+  usedBytes:object({start:int(),peak:int(),end:int()}),coreMHz:span,celsius:span,watts:span,busyPercent:span,
+  lateShaders:int(),newGraphs:int()});
+// The large tables. One bad value costs its own table, never the whole part.
+const tables={
+  batches:{names:batchColumns,read:table(batchColumns,maxBatches),check(b) {
+    for(const name of ['seq','pos','rows']) if(!b[name]) fail('batches.'+name);
+    if(b.seq.some((seq,i)=>i&&seq<=b.seq[i-1])) fail('batches.seq');
+    if(b.pos.some((pos,i)=>pos+b.rows[i]>maxContext)) fail('batches.pos');
+  }},
+  rounds:{names:roundColumns,read:table(roundColumns,maxRounds),check(r,options) {
+    if(!Object.keys(r).length) return;
+    for(const name of ['draft','accepted','committed']) if(!r[name]) fail('rounds.'+name);
+    for(let i=0;i<r.draft.length;i++) {
+      const d=r.draft[i],a=r.accepted[i],c=r.committed[i];
+      // A forced replay may commit multiple rows without accepting a draft.
+      if(d>(options?.maxDraft??maxGpuDraft)) fail('rounds.draft');
+      if(a>d||a>c) fail('rounds.accepted');
+      if(c>d+1) fail('rounds.committed');
+      if((r.trimmed?.[i]??0)>d+1-c) fail('rounds.trimmed');
+    }
+  }}
+};
+function readTables(value,part) {
+  // A peer may already have discarded a table. Compare names as strings
+  // without using a wire value as an object key. At most one reason per
+  // missing table survives, and a local validation error takes precedence.
+  const dropped=Array.isArray(value.dropped)?value.dropped.slice(0,16):[];
+  part.dropped=[];
+  for(const [name,{names,read,check}] of Object.entries(tables)) {
+    part[name]=null;
+    try {
+      const rows=read(Object.hasOwn(value,name)?value[name]:undefined,name);
+      if(rows) check(rows.columns,part.options);
+      else {
+        const prior=dropped.find(d=>d?.table===name);
+        if(prior) part.dropped.push({table:name,column:names.includes(prior.column)?prior.column:null});
+      }
+      part[name]=rows;
+    } catch(e) {
+      // Only fixed column names leave this site, not the value.
+      const column=/ (?:batches|rounds)\.(\w+)$/.exec(e.message)?.[1];
+      part.dropped.push({table:name,column:names.includes(column)?column:null});
+    }
+  }
+}
+const partFields=object({
+  kind:need(oneOf(partKind)),id:match(/^[a-f0-9]{16}$/),site:need(int(maxSites-1)),role:need(oneOf('coordinator','worker')),
+  platform:oneOf('win32','linux','other'),status:need(oneOf(...statuses)),
+  error:failure,
+  started:time,ended:time,
+  software:object({version:word,node:word,modelSha256:hash,headSha256:hash,decoderSha256:hash}),
+  options:object({profile:word,context:int(maxContext),promptTokens:int(maxContext),outputCap:int(maxContext),capacity:int(maxContext),rows:int(64),pipeline:int(64),
+    draftMode:word,policy:word,maxDraft:int(maxGpuDraft),returnMode:oneOf('full','head'),warmup:flag,warmPrefix:int(),resident:flag,
+    request:int(),reused:flag,layerCounts:list(int(64),64)}),
+  result:object({promptTokens:int(),outputTokens:int(),stop:oneOf('cap','eog'),firstTokenMs:num(0),wallMs:num(0),hashMs:num(0),requestMs:num(0),
+    preflightMs:num(0),routeStartupMs:num(0),decoderReadyMs:num(0),warmupMs:num(0),
+    checkpoints:int(),localParity:flag,tokensMatch:flag,
+    // The first tokens compared with a reference stay on this site's own report.
+    upBytes:int(),downBytes:int()}),
+  timing:flag,
+  gpus:list(need(gpu),64),
+  machine:object({cpus:int(4096),cpuPercent:span,ownCpuPercent:span,memoryBytes:int(),freeMemoryBytes:object({start:int(),low:int(),end:int()}),samples:int()}),
+  links:list(need(link),maxSites*maxSites),
+  shaders:object({count:int(),ms:num(0),events:list(object({pos:int(),rows:int(64),count:int(),ms:num(0),worker:int(64)}),64)})
+});
+
+export function checkPart(value) {
+  const part=partFields(value,'part')??fail('part');
+  if((part.site===0)!==(part.role==='coordinator')) fail('site role');
+  if(part.options?.rows===0||part.options?.pipeline===0) fail('options');
+  if(part.links.some(l=>l.from!==part.site||l.to===part.site)||new Set(part.links.map(l=>l.to)).size!==part.links.length) fail('links');
+  readTables(value,part);
+  if(new Set(part.gpus.map(g=>g.index)).size!==part.gpus.length) fail('gpus');
+  return part;
+}
+
+// Frames of the report exchange. Each has the size of a native header, so both
+// kinds can share the stream between two requests. Never sent unless negotiated.
+const tag=Buffer.from('MNT1').readUInt32LE();
+export const frames={ping:1,pong:2,ask:3,part:4,reports:5};
+export function reportFrame(kind,body=Buffer.alloc(0),value=0) {
+  const b=Buffer.alloc(16);
+  b.writeUInt32LE(tag);
+  b.writeUInt32LE(kind,4);
+  b.writeUInt32LE(value,8);
+  b.writeUInt32LE(body.length,12);
+  return body.length?Buffer.concat([b,body]):b;
+}
+export const isReportFrame=raw=>raw.length>=16&&raw.readUInt32LE()===tag;
+export function readReportHeader(raw) {
+  if(!isReportFrame(raw)) throw Error('Expected a run report frame');
+  const [kind,value,length]=[4,8,12].map(at=>raw.readUInt32LE(at));
+  const most={[frames.ping]:maxEcho,[frames.pong]:maxEcho,[frames.ask]:0,[frames.part]:maxPart,[frames.reports]:maxAll}[kind];
+  if(most===undefined||length>most||value>(kind===frames.ping?maxEcho:0)) throw Error('Invalid run report frame');
+  return {kind,value,length};
+}
+
+// The summary always fits. Give up the per-batch data before the report.
+function pack(value,shorter,most) {
+  const encode=v=>{
+    const text=JSON.stringify(v);
+    if(Buffer.byteLength(text)>most*4) return null;
+    const body=gzipSync(text);
+    return body.length<=most?body:null;
+  };
+  return encode(value)??encode(shorter())??fail('size');
+}
+const short=part=>({...part,batches:null,rounds:null});
+export function packPart(part) {
+  const clean=checkPart(part);
+  return pack(clean,()=>short(clean),maxPart);
+}
+export function packParts(parts,missing=[]) {
+  const clean=checkParts(parts,missing);
+  return pack(clean,()=>({...clean,parts:clean.parts.map(short)}),maxAll);
+}
+const unpack=(body,most)=>{
+  if(!(body instanceof Uint8Array)||!body.length||body.length>most) fail('size');
+  return JSON.parse(gunzipSync(body,{maxOutputLength:most*4}).toString('utf8'));
+};
+export async function readBody(read,length) {
+  if(!Number.isSafeInteger(length)||length<0||length>maxAll) fail('size');
+  const pieces=[];
+  for(let left=length;left>0;left-=2**20) pieces.push(await read(Math.min(left,2**20)));
+  return Buffer.concat(pieces);
+}
+
+// A peer's part that breaks a rule is dropped. The stream itself stays in step.
+export function readPart(body,site) {
+  const part=checkPart(unpack(body,maxPart));
+  if(part.site!==site||part.role!=='worker') throw Error('Unexpected run report part');
+  return part;
+}
+export function checkParts(parts,missing,{local=false}={}) {
+  if(!Array.isArray(parts)||!parts.length||parts.length>maxSites) fail('list');
+  const clean=parts.map(checkPart),absent=list(need(absence),maxSites)(missing,'missing');
+  const sites=[...clean,...absent].map(p=>p.site);
+  if((!local&&clean[0].role!=='coordinator')||new Set(sites).size!==sites.length||sites.some(s=>s>=sites.length)) fail('order');
+  return {parts:clean,missing:absent};
+}
+// Compare both sides in the same schema. Unknown future fields disappear
+// during validation, but a known measurement cannot be added or removed.
+// Only explicitly versioned extensions may be absent on older coordinators.
+export function readParts(body,own) {
+  const {parts,missing}=unpack(body,maxAll),clean=checkParts(parts,missing);
+  if(own) {
+    const sent=checkPart(own),index=parts.findIndex(p=>p.site===sent.site),back=parts[index];
+    if(!back||['kind','id','site','role','status','started','ended'].some(key=>back[key]!==sent[key])) fail('own part');
+    if(!Object.hasOwn(back,'dropped')) sent.dropped=[];
+    if(sent.error&&back.error) for(const key of ['reason','worker'])
+      if(!Object.hasOwn(back.error,key)) sent.error[key]=null;
+    // The size fallback explicitly nulls both tables together.
+    if(back.batches===null&&back.rounds===null) sent.batches=sent.rounds=null;
+    if(JSON.stringify(clean.parts[index])!==JSON.stringify(sent)) fail('own part');
+  }
+  return clean;
+}
+
+const quantile=(sorted,q)=>sorted[Math.max(0,Math.ceil(q*sorted.length)-1)];
+export function spread(values) {
+  const v=values.filter(Number.isFinite).sort((a,b)=>a-b);
+  return v.length?{n:v.length,min:round(v[0]),p50:round(v.length%2?v[v.length>>1]:(v[v.length/2-1]+v[v.length/2])/2),
+    p95:round(quantile(v,.95)),max:round(v.at(-1))}:null;
+}
+
+// Measure one connection before the first request and briefly after the last
+// reply. `ask(bytes,back)` sends that many bytes and waits for `back` bytes.
+export async function measureLink(ask,{small=10,large=3,bytes=0,now=()=>performance.now()}={}) {
+  const timed=async(up,down)=>{const t=now();await ask(up,down);return now()-t;};
+  const times=[],up=[],down=[];
+  for(let i=0;i<small;i++) times.push(await timed(0,0));
+  const base=Math.min(...times);
+  if(bytes) for(let i=0;i<large;i++) {
+    up.push(await timed(bytes,0));
+    down.push(await timed(0,bytes));
+  }
+  // The best of a few transfers. TCP is still opening its window, so the link
+  // can be faster than this, not slower.
+  const rate=values=>values.length?round(bytes*8/1000/Math.max(Math.min(...values)-base,.001),1):null;
+  return {rttMs:spread(times),batchBytes:bytes||null,upMbps:rate(up),downMbps:rate(down)};
+}
+
+export async function sendFrame(socket,kind,body,value,ms) {
+  await limit(send(socket,reportFrame(kind,body,value)),ms);
+}
+
+// Collects one site's side of a request where the timing lines are printed.
+// Every method is cheap: it stores numbers and does no input or output.
+export class RunRecorder {
+  constructor({id=null,site=0,role='coordinator',version=null,sampler,now=()=>new Date()}={}) {
+    Object.assign(this,{id,site,role,version,sampler,now,gpus:new Map(),options:{},software:{},links:new Map(),open:false,phase:'setup',timing:true});
+    this.#reset();
+  }
+  #reset() {
+    this.batches=[];this.gpuMs=new Map();this.origin=performance.now();this.started=this.now();
+    this.shaders=[];this.graphs=new Map();this.omitted=0;
+  }
+  set(fields) {Object.assign(this.options,fields);}
+  // Called for a request by the coordinator, and at position zero elsewhere.
+  begin(phase='request') {
+    this.#reset();
+    this.open=true;
+    this.phase=phase;
+    this.sampler?.begin();
+  }
+  gpu(index,fields) {
+    // Names from a driver. Keep plain words only.
+    for(const key of ['name','driver','arch','path']) if(typeof fields[key]==='string')
+      fields={...fields,[key]:fields[key].replace(/[^A-Za-z0-9 ()+.,_-]+/g,' ').trim().slice(0,64)||undefined};
+    this.gpus.set(index,{...this.gpus.get(index),index,...Object.fromEntries(Object.entries(fields).filter(([,v])=>v!==undefined))});
+  }
+  link(from,to,fields) {
+    const key=from+'>'+to,old=this.links.get(key);
+    this.links.set(key,{...old,from,to,...fields,rttMs:{...old?.rttMs,...fields.rttMs}});
+  }
+  batch(record) {
+    this.sampler?.touch();
+    // Keep the start of a very long prompt and everything recent.
+    if(this.batches.length>=maxBatches) {
+      this.batches.splice(maxBatches>>2,1024);
+      this.omitted+=1024;
+    }
+    this.batches.push({...record,startMs:record.at-this.origin});
+  }
+  // The worker prints these lines whether or not a report is made.
+  line(index,line) {
+    const m=/^MOENET_GPU_SEGMENT (\d+) (\d+) (\d+) (\d+(?:\.\d+)?)$/.exec(line);
+    if(m) {
+      this.gpuMs.set(index+'/'+m[1],Number(m[4]));
+      return;
+    }
+    const slice=/ WEIGHT_BYTES (\d+) CACHE_BYTES (\d+)$/.exec(line);
+    if(slice&&this.gpus.has(index)) this.gpu(index,{weightBytes:Number(slice[1]),stateBytes:Number(slice[2])});
+    const native=/^MOENET_GPU_MEMORY WEIGHTS (\d+) STATE (\d+) SCRATCH (\d+) /.exec(line);
+    if(native) this.gpu(index,{weightBytes:Number(native[1]),stateBytes:Number(native[2]),scratchBytes:Number(native[3])});
+    if(line.startsWith('MOENET_GPU_GRAPH ')) this.graphs.set(index,(this.graphs.get(index)??0)+1);
+    if(line.startsWith('MOENET_GPU_SHADERS {')) {
+      try {
+        const {pos,rows,count,shadercMs,driverMs}=JSON.parse(line.slice('MOENET_GPU_SHADERS '.length));
+        if([pos,rows,count].every(Number.isSafeInteger)) this.shaders.push({pos,rows,count,ms:round(shadercMs+driverMs,1),worker:index});
+      } catch { /* A diagnostic line cut short is not an error of the run. */ }
+    }
+  }
+  // Standard error can lag behind the last reply.
+  async settle(ms=250) {
+    if(!this.timing) return;
+    const until=performance.now()+ms,last=this.batches.at(-1);
+    const indexes=last?.workers?.map(w=>w.index)??[];
+    while(performance.now()<until&&indexes.some(i=>!this.gpuMs.has(i+'/'+last.seq))) await new Promise(r=>setTimeout(r,10));
+  }
+  // Ends the request and returns this site's part. Keeps loaded state for the next.
+  finish(status,{error,result,rounds,at=this.phase}={}) {
+    this.open=false;
+    const {gpus={},machine}=this.sampler?.finish()??{};
+    const slots=[...this.gpus.keys()].sort((a,b)=>a-b);
+    const pick=(b,name)=>b[name]===undefined?null:round(b[name]);
+    const columns=Object.fromEntries(batchColumns.map(name=>[name,this.batches.map(b=>pick(b,name))]));
+    slots.slice(0,8).forEach((index,i)=>{
+      for(const [key,name] of [['idleMs','idle'],['queueMs','queue'],['serviceMs','service']])
+        columns[name+i+'Ms']=this.batches.map(b=>round(b.workers?.find(w=>w.index===index)?.[key]));
+      columns['gpu'+i+'Ms']=this.batches.map(b=>this.gpuMs.get(index+'/'+b.seq)??null);
+    });
+    for(const name of Object.keys(columns)) if(columns[name].every(x=>x===null)&&!['seq','pos','rows'].includes(name)) delete columns[name];
+    const logged=process.env.MOENET_GPU_SHADERS==='1';
+    const shaders=logged?{count:this.shaders.reduce((s,x)=>s+x.count,0),ms:round(this.shaders.reduce((s,x)=>s+x.ms,0),1),events:this.shaders.slice(0,64)}:null;
+    const kept=rounds?.slice(-maxRounds);
+    return checkPart({kind:partKind,id:this.id,site:this.site,role:this.role,
+      platform:['win32','linux'].includes(process.platform)?process.platform:'other',status,
+      error:error?publicError(error,at):null,
+      started:this.started.toISOString(),ended:this.now().toISOString(),
+      software:{version:this.version,node:process.version.slice(1),...this.software},options:this.options,result,timing:this.timing,
+      gpus:slots.map(index=>({...this.gpus.get(index),...gpus[index],
+        ...(logged&&{lateShaders:this.shaders.filter(s=>s.worker===index).reduce((s,x)=>s+x.count,0),newGraphs:this.graphs.get(index)??0})})),
+      machine,links:[...this.links.values()],shaders,
+      batches:{omitted:this.omitted,columns},
+      ...(kept&&{rounds:{omitted:rounds.length-kept.length,columns:Object.fromEntries(roundColumns
+        .filter(name=>kept.some(r=>r[name]!==undefined&&r[name]!==null))
+        .map(name=>[name,kept.map(r=>r[name]===undefined?null:round(r[name]))]))}})
+    });
+  }
+}

@@ -38,9 +38,9 @@ PINNED = {
     CACHE / "linux-bundle-return/moenet-vulkan-info": "2fa3f50b96a4db97c5fb16634c498da0467bbbd305ce32f52d888c1c4839ceb7",
     # Any machine can reproduce these with runtime/backend/build-linux.sh.
     LINUX_NATIVE / "moenet-segment-native": "04a624de3f2d8626a17c4ee0cd75a13f243f5127de9884b50da0c4bb069266de",
-    LINUX_NATIVE / "moenet-native-check": "6e6d403284fcc1052e3770155f4abb00a2560c3b61ae50f632b564cee096a314",
-    LINUX_NATIVE / "libmoenet_cpu.so": "e2696251ea2d564c59f70ba3c8ae2cccce5c3b368f8d61f5a7f11b724ad51c61",
-    LINUX_NATIVE / "libmoenet_hip.so": "f95c4828fa210f90e77cbb96f0cc3938ce442380dcc712a4a961d62e3a901222",
+    LINUX_NATIVE / "moenet-native-check": "14b55ac5964c59acdbd622af3c1118dced9e7b7a9aa03be2cbcb34dfd524965c",
+    LINUX_NATIVE / "libmoenet_cpu.so": "856bb6562b0adc7afb3497162b41adc1d448b2c243f3501a48d3e301b122183c",
+    LINUX_NATIVE / "libmoenet_hip.so": "773e58324aa1d5ae4cdd418a509bf66d6576fc2a67e0f242097073892b7769a2",
     LINUX_SYCL / "libmoenet_sycl.so": "f641c9e6fbe2048e6d611737ee1fc059ab0542c129b80ea6bcb737527e4d28e8",
     LINUX_NATIVE / "LICENSE-hip": "b185aaa652b0bf066c37a0d6314ce4bf4521e4a3c9bf46edd2f6a777ac522223",
     LLAMA / "LICENSE": "94f29bbed6a22c35b992c5c6ebf0e7c92f13b836b90f36f461c9cf2f0f1d010d",
@@ -55,7 +55,7 @@ NATIVE_BUILD = ("moenet-segment-native.exe", "moenet-native-check.exe", "moenet_
 # Never copy the working tree, caches or local configurations wholesale.
 REQUIRED = {
     "LICENSE", "THIRD_PARTY_NOTICES.md", "package.json", "docs/gpu-quickstart.md", "docs/late-shaders.md",
-    "docs/native-windows.md", "docs/native-backends.md", "docs/native-sycl.md", "docs/linux-vulkan.md",
+    "docs/native-windows.md", "docs/native-backends.md", "docs/native-sycl.md", "docs/linux-vulkan.md", "docs/mi50.md",
     "packaging/moenet.cmd", "packaging/moenet", "runtime/text.mjs", "runtime/wan.mjs",
     "tools/compare-text.mjs", "tools/native-long.mjs", "tools/native-parity.mjs",
     "tools/paired-long.json", "tools/residential.json", "results/native-stage-16384.json",
@@ -65,7 +65,7 @@ REQUIRED = {
     "docs/gpu-depth-experiments.md", "docs/gpu-telemetry.md",
     "tools/gpu-cli.mjs", "tools/gpu-registration.mjs", "runtime/wan/gpu-transfer.mjs",
     "runtime/wan/wan-depth.mjs", "runtime/wan/wan-marginal.mjs", "runtime/wan/gpu-experiment.mjs", "runtime/wan/gpu-site.mjs", "runtime/wan/gpu-bin.mjs", "runtime/wan/gpu-env.mjs",
-    "runtime/wan/gpu-native.mjs", "runtime/wan/gpu-cards.mjs",
+    "runtime/wan/gpu-native.mjs", "runtime/wan/gpu-cards.mjs", "runtime/wan/run-report.mjs", "runtime/wan/run-sampler.mjs", "tools/gpu-report.mjs",
     "runtime/wan/lanes.mjs", "runtime/wan/gpu-memory.mjs", "runtime/wan/gpu-model.mjs", "runtime/wan/split.mjs",
     "examples/gpu-windows.json", "examples/gpu-linux.json",
     "examples/gpu-windows-2gpu.json", "examples/gpu-linux-2gpu.json",
@@ -98,8 +98,8 @@ def snapshot(oid):
         raise SystemExit("Source snapshot does not match the regular file allowlist")
     # The quickstart becomes the package README. Keep the native guides next
     # to each other and adjust their links back to the relocated quickstart.
-    files["README.md"] = files.pop("docs/gpu-quickstart.md").replace(b"](native-", b"](docs/native-")
-    for guide in ("docs/native-windows.md", "docs/native-backends.md", "docs/native-sycl.md", "docs/linux-vulkan.md"):
+    files["README.md"] = files.pop("docs/gpu-quickstart.md").replace(b"](native-", b"](docs/native-").replace(b"](mi50", b"](docs/mi50")
+    for guide in ("docs/native-windows.md", "docs/native-backends.md", "docs/native-sycl.md", "docs/linux-vulkan.md", "docs/mi50.md"):
         files[guide] = files[guide].replace(b"](gpu-quickstart.md", b"](../README.md")
     files["notices/LICENSE-llama.cpp"] = (LLAMA / "LICENSE").read_bytes()
     for name in ("jsonhpp", "shaderc"):

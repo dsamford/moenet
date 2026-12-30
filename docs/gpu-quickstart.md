@@ -71,6 +71,8 @@ On Windows, wait for `ready` with `allowInference` set to true, then choose one 
 
 The control command schedules one trial. Use `list` to see its last status, then inspect the saved report for the outcome. By default the session closes at completion. Reconnect before the next trial or use resident mode below. Either site can abort by stopping its process. Only one trial runs on the coordinator at a time.
 
+After the request both hosts also save the same [run report](gpu-telemetry.md) with timings only. Print it on either host with `report`, or start a site with `--no-report` to turn it off.
+
 Inspect the completion and the report's coverage and timing fields. The historical 16,384-token reference covers the original native CPU route. One two-site RTX 5090 and R9700 trial matched all 256 checkpoint choices and 16 generated tokens. Its FP32 logit hashes differed, so the report recorded `localParity: false`. Full-window GPU inference remains unverified. No matching million-token CPU reference ships with this release. See the [memory estimates and stage gates](https://github.com/dsamford/moenet/blob/v0.1.0-alpha.12/docs/gpu-sites.md#target-and-acceptance) before attempting a larger stage.
 
 ## GPU memory and prompt settings
@@ -93,13 +95,15 @@ The site compares estimated weights, context state and score scratch against the
 
 Windows `run` and direct `execute` default to **five in-flight prefill batches** and **16 prompt rows per batch** where supported. Use `--pipeline 1` for serial prefill or select depths 1 through 16. Both `--pipeline auto` and the default `--rows auto` use the largest supported value for that setting. Use `--rows 8` to force smaller batches. A registered worker running alpha.8 or earlier limits the request to eight rows and depth eight. At contexts above 524,288 positions, automatic selection uses eight rows and an explicit 16 is rejected. Manual sites must match row counts and depths above eight.
 
-Warm-up runs automatically before the first prompt on a fresh route. Use `--no-warm-up` for a cold start or `--warm-up` to request it explicitly. Compare hashes only for the same model, assignment, driver, kernels and batch shapes. Check `prefillRows`, `pipeline`, `warmup` and `draftMode` in the report.
+Warm-up runs automatically before the first prompt on a fresh route. Use `--no-warm-up` for a cold start or `--warm-up` to request it explicitly. Compare hashes only for the same model, assignment, driver, kernels and batch shapes. Check `prefillRows`, `pipeline`, `warmup`, `draftPolicy` and `rollbackWindow` in the report.
 
 ## Adaptive speculative decoding
 
 See [GPU depth experiments](https://github.com/dsamford/moenet/blob/v0.1.0-alpha.12/docs/gpu-depth-experiments.md) for the Windows coordinator, verified history drafting, fixed widths, measured costs, quality gates and numerical replay.
 
-Alpha.12 at both sites defaults to `--draft adaptive`. For generation the Windows MTP head starts with three proposals and may extend to seven using confidence gaps, recent acceptance and measured sweep and draft times. A stop token or the remaining output budget can shorten the draft. Each sequential WAN round verifies the pending token and all proposals together. The target accepts the matching prefix, replaces a rejected token with its own choice and discards the remaining proposal state. Frequent early misses shorten subsequent drafts. Deeper batches can save round trips but cost more compute and bytes.
+The source build defaults to `--draft fixed-4` on a seven-slot route. Each verification batch has one pending token and up to four proposals. `draftPolicy` identifies the policy. The session can still advertise `adaptive` to negotiate seven rollback slots. A registered legacy worker or an existing three-slot session uses up to three proposals. The published alpha.12 coordinator defaults to adaptive, so pass `--draft fixed-4` explicitly with that binary.
+
+Select `--draft adaptive` for dynamic depth. The Windows MTP head starts with three proposals and may extend to seven using confidence gaps, recent acceptance and measured sweep and draft times. A stop token or the remaining output budget can shorten the draft. Each sequential WAN round verifies the pending token and all proposals together. The target accepts the matching prefix, replaces a rejected token with its own choice and discards the remaining proposal state. Frequent early misses shorten subsequent drafts. Deeper batches can save round trips but cost more compute and bytes.
 
 * Use `--draft fixed` for the alpha.9 policy of up to three proposals. An older registered worker selects fixed mode automatically. An explicit adaptive request fails if the worker cannot roll back seven proposals. Check `limits.drafts` in `list`.
 * Manual sites must select the same draft mode. When connecting to an older direct worker, use `--draft fixed --rows 8` on the upgraded site and match the old worker's row count. Keep each package's binaries together.
@@ -225,6 +229,7 @@ The Linux kernel self-tests passed on an R9700 with HIP and an RTX 4090 with CUD
 | Site | In addition to the Vulkan driver | Check |
 |---|---|---|
 | Linux, R9700 | ROCm 10.1 runtime. The worker account needs access to `/dev/kfd` and the render nodes | `./moenet inventory` |
+| Linux, MI50 or another Vega 20 card | The same. Native workers only, and not tested on a real card yet: see [AMD MI50](mi50.md) | `./moenet inventory` |
 | Linux, Arc Pro B50 beside a second card | Intel's SYCL runtime, Level Zero loader and driver. See [the installation](native-sycl.md#installation-on-ubuntu-2404) | `./moenet inventory` |
 | Windows, RTX 5090 | NVIDIA driver 580 or newer. No CUDA toolkit | `.\moenet.cmd inventory` |
 

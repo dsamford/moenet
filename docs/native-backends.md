@@ -114,6 +114,11 @@ Every backend starts with one **baseline** path that runs the whole model and us
 Faster paths sit on top, are offered only when the capability query finds the features, and can always be replaced by
 the baseline with `MNB_PATH`. Tuning for a card waits until somebody can test on it, except RDNA4.
 
+HIP offers `dot-wave` next to `dot` wherever the dot product exists. It computes groups of up to four rows in blocks of 64
+threads instead of 256. On chips with 64-lane waves such a block is a single wave: it never waits for another one, and it has the
+loads of several parts of the sum under way at once. The partial sums and their order are the same, so the bits are too. It is
+meant for Vega 20, comes after `dot` in the list of a card and is therefore never chosen automatically.
+
 ## Numbers and storage
 
 - Weights are never rounded or requantized. A backend may repack a tensor if every value stays exact.
@@ -299,7 +304,7 @@ States: **tested** on that card, **path tested** (the same path ran correctly on
 | RDNA2 gfx1030-1032, 1034 | none | yes (`sdot4`) | ROCm: gfx1030 only | dot, baseline | baseline path tested, dot compiled only |
 | RDNA1 gfx1011, gfx1012 | none | yes (`sdot4`) | not listed | dot, baseline | baseline path tested, dot compiled only |
 | RDNA1 gfx1010 | none | **none** | not listed | baseline | path tested |
-| Vega 20 gfx906 | none | yes (`sdot4`) | not listed | dot, baseline | compiled only |
+| Vega 20 gfx906 | none | yes (`sdot4`) | not listed | dot, dot-wave, baseline | compiled only. [Guide](mi50.md) |
 | CDNA gfx908, 90a, 942, 950 | MFMA | yes (`sdot4`) | ROCm | dot, baseline | compiled only |
 | CUDA Ampere sm_80, sm_86 | tensor cores, int8 (`mma` 16x8x32) | yes (`dp4a`) | CUDA | matrix, dot, baseline | path tested: its code and the PTX ran on an RTX 4090. No Ampere card |
 | CUDA Ada sm_89 | tensor cores, int8 (`mma` 16x8x32) | yes (`dp4a`) | CUDA | matrix, dot, baseline | tested on an RTX 4090, see "CUDA backend" |

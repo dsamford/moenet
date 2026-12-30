@@ -21,7 +21,9 @@ export const engine=fileURLToPath(new URL('../../.cache/wan-engine/llama-server.
 export function reader(stream,segment=false) {
   const it=stream[Symbol.asyncIterator]();
   let buf=Buffer.alloc(0);
-  return async (size,allowEnd=false,onChunk)=>{
+  // `early` looks at the first 16 bytes. If it accepts them, only they are
+  // returned: the sender replaced this frame with another, shorter kind.
+  return async (size,allowEnd=false,onChunk,early)=>{
     if(!Number.isInteger(size)||size<1||size>(segment?16+64*segmentRowBytes:256*1024))
       throw Error('Invalid frame length');
     const result=Buffer.allocUnsafe(size);
@@ -39,6 +41,13 @@ export function reader(stream,segment=false) {
       const n=buf.copy(result,offset,0,Math.min(size-offset,buf.length));
       offset+=n;
       buf=buf.subarray(n);
+      if(early&&offset>=16) {
+        if(early(result)) {
+          buf=Buffer.concat([result.subarray(16,offset),buf]);
+          return result.subarray(0,16);
+        }
+        early=undefined;
+      }
     }
     return result;
   };
@@ -118,7 +127,7 @@ export function launch(owner,model,threads,options={}) {
 
 function openWorker(owner,model,threads,options) {
   const {index,device,blocks,segment=false,compact=false,chain=false,context,strictGpu=false,rows}=owner;
-  const {interop=false,demand=false,trace=false,longCheck=false,lab=false,native}=options;
+  const {interop=false,demand=false,trace=false,longCheck=false,lab=false,native,observe}=options;
   const args=workerArguments(owner,model,threads,options);
   const env=nativeEnvironment(strictGpu?device:undefined);
   const maxDraft=gpuDraftWindow(owner.maxDraft);
@@ -172,7 +181,9 @@ function openWorker(owner,model,threads,options) {
   const opened=Promise.withResolvers();
   if(strictGpu) createInterface({input:child.stderr}).on('close',()=>opened.resolve()).on('line',line=>{
     if(line.startsWith('MOENET_GPU_DEVICE ')) opened.resolve(line);
-    if(/^MOENET_GPU_/.test(line)) console.error('W'+(index??[3,12,20,29].indexOf(blocks[0])),line);
+    if(!/^MOENET_GPU_/.test(line)) return;
+    observe?.(line);
+    console.error('W'+(index??[3,12,20,29].indexOf(blocks[0])),line);
   });
   let diag='',metadata,traceLog='';
   const closed=new Promise(resolve=>child.once('close',resolve));
