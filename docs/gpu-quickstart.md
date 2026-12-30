@@ -326,7 +326,7 @@ Coordinator and worker are roles. Each runs on Windows or Linux, x64. The option
 
 | Part | Linux | Windows |
 |---|---|---|
-| Coordinator with the Vulkan decoder | in the package, **no session has run yet** | ran complete sessions |
+| Coordinator with the Vulkan decoder | ran complete sessions on an R9700, with Vulkan and with native workers on other cards | ran complete sessions |
 | CUDA decoder (`MOENET_COORDINATOR=cuda`) | missing | yes |
 | Vulkan worker | ran complete sessions | ran complete sessions beside the coordinator |
 | CUDA library | yes | yes |
