@@ -44,7 +44,7 @@ typedef struct mnb_device mnb_device;
 typedef struct mnb_segment mnb_segment;
 
 MNB_EXPORT uint32_t mnb_abi_version(void);
-MNB_EXPORT const char *mnb_backend_name(void); /* "cpu", "hip", "cuda", "sycl" */
+MNB_EXPORT const char *mnb_backend_name(void); /* "cpu", "hip", "cuda", "sycl", "metal" */
 
 /* ---- Capabilities ------------------------------------------------------- */
 /* Set a bit only for what the device or its compiled code object is known to

@@ -21,7 +21,7 @@ Added later the same day: the optional function `mnb_device_location`.
 |---|---|
 | `moenet-segment-native` | Pipe protocol, GGUF reader, position checks, choice of backend. Loads neither Vulkan nor llama.cpp |
 | `libmoenet_cpu` | Plain arithmetic. The reference for every device path |
-| `libmoenet_hip`, `_cuda`, `_sycl` | One library per vendor, each with a baseline path and faster paths |
+| `libmoenet_hip`, `_cuda`, `_sycl`, `_metal` | One library per vendor, each with a baseline path and faster paths |
 | `moenet-native-check` | Self-test for testers. Needs no model files |
 
 The worker keeps the RDG3 ready frame, the 16-byte headers and the float32 residuals of today's worker, so the
@@ -321,6 +321,8 @@ States: **tested** on that card, **path tested** (the same path ran correctly on
 | SYCL Xe2 Battlemage bmg_g31 (Arc Pro B70) | XMX | `dp4a` expected, not looked at | oneAPI | matrix, baseline | tested, also in a session as the only worker card, see [`native-sycl.md`](native-sycl.md) |
 | SYCL Xe2 Lunar Lake (lnl_m) | XMX | `dp4a` expected, not looked at | oneAPI | matrix, baseline | compiled only. The same two paths ran on bmg_g21 and bmg_g31 |
 | SYCL Xe-LP (tgl, dg1, rkl, adl) | none | yes (`dp4a`) | - | baseline | compiled only. The same path ran on bmg_g21 |
+| Metal, Apple family 10 (M5) | Metal 4 tensor operations | none | macOS | matrix, simd, baseline | **never run on a Mac**, emulated on Linux only |
+| Metal, Apple family 7-9 (M1-M4) | none; simdgroup matrices in binary32 | none | macOS | simd, matrix, baseline | **never run on a Mac**, emulated on Linux only |
 
 HIP self-test on an R9700, 2026-12-29, **passed on all three paths**: 438 checks with the small generated model, 342 with public
 blocks 20-22, 951 with calibrated blocks 12-19 and 192 with the calibrated last blocks 38-39. With the generated model at
@@ -498,6 +500,41 @@ GPU timestamps for 16 rows, 6.4 ms of kernels in total: expert products 2.2, den
 residual streams 0.4, float products 0.3, everything else about 1.3.
 
 The Windows RTX 5090 passed the generated small and full cases on all three int8 paths and hardware FP4. A live Windows session with the Linux workers remains unverified.
+
+## Metal backend
+
+**Never run on a Mac yet.** `runtime/backend/metal` needs macOS 14, an M1 or newer and the Command Line Tools. The shaders are
+part of the library as text, and macOS compiles them when the device is opened. To test a Mac, run
+`sh runtime/backend/metal/check-mac.sh` and send us the archive that it names.
+
+| Path | Products | Needs |
+|---|---|---|
+| `matrix` | One Metal 4 tensor operation (int8 x int8 -> int32) per block of 32 inputs, 4, 8 or 16 rows by 64 outputs. Runs on the matrix units of an M5's GPU cores, by shaders on older chips | macOS 26 |
+| `simd` | 8 x 8 simdgroup matrices in binary32 from 5 rows on, below that dot products in binary32. A block's sum is an integer of at most 2^19, so binary32 is exact | M1 |
+| `baseline` | 32-bit integers | M1 |
+
+Experts use dot products in binary32 on both faster paths. All three paths share one layout: tiles of 64 outputs, the 34 or
+17 bytes of every file block split into codes and scale, no value changed.
+
+- **Measured on an M5 Max** (40 cores, macOS 27.0.1, 2026-12-30) with a separate probe, not with this library: the tensor operation of
+  16 x 64 x 32 gives exact int32 sums, and with the scales of every 32 inputs it does 5.0e12 products per second against
+  0.68e12 with simdgroup matrices.
+- **Proof when opening.** The faster paths are compared with `baseline` on made-up codes, first with scales of 1, where every
+  result must be equal, then with other scales. A path that fails is not offered.
+- **Order.** `matrix` comes first only on GPUs of family 10 or later. We don't know yet which path is fastest on which chip.
+- **Safe math.** Metal compiles with fast math by default, whose division is not correctly rounded, so the codes would be wrong.
+- **Subnormal numbers.** Apple GPUs before family 11 may read them as zero. That affects only MXFP4 scales of 2^-127 and 2^-128.
+- **Identity.** Apple GPUs have no PCI address, so the library has no `mnb_device_location`.
+- **Memory.** The CPU and the GPU use the same memory. `memory_total` is what macOS recommends for the GPU, `memory_free` counts
+  only this process. Other programs need memory too.
+
+**Emulation.** `metal/emulate/build.sh` compiles the same shader files as C++ on Linux, with threads of a group as fibers, and puts
+them behind the same host code. The normal self-test then runs on it. This checks arithmetic, logic, address spaces and barriers
+that some threads miss. It can't check Metal's compiler, its math functions, memory ordering or speed, nor `engine_metal.mm`,
+which was only checked for syntax and types against declarations written from Apple's documentation.
+
+Results of 2026-12-30: the small model passes on all three paths, 0 of 146 checks failed on each. 29 of 29 errors planted in
+the kernels and the host code were found, four of them by the proof when opening.
 
 ## What can break a card we have not seen
 

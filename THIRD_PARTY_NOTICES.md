@@ -32,6 +32,10 @@ SOFTWARE.
 
 `runtime/backend/sycl/matrix.hpp` uses the tile layout and register blocking of the Glint Decision Server's SYCL kernels, rewritten and changed for per-block scales, 4-bit floating-point experts and 8-wide matrix units. Glint is licensed under the [Apache License, Version 2.0](https://www.apache.org/licenses/LICENSE-2.0). Its source tree contains no NOTICE file.
 
+## MLX
+
+The 8-bit products in `runtime/backend/metal/tensor.metal` follow the structure of [MLX](https://github.com/ml-explore/mlx)'s `quantized_nax.h` (one tensor operation per group of 32 inputs, then the scales of the group), written anew for Moenet's storage. MLX is copyright © 2023 Apple Inc. and licensed under the [MIT License](https://github.com/ml-explore/mlx/blob/main/LICENSE), whose text is the same as the MIT text above.
+
 ## Prebuilt runtime packages
 
 The Windows and Linux downloads contain modified llama.cpp and GGML binaries built for this trial, the [Node.js v22.23.2 distribution](https://nodejs.org/dist/v22.23.2/) and a copy of each upstream notice. The Windows download uses the GGML Vulkan backend from [llama.cpp b13735](https://github.com/ggml-org/llama.cpp/releases/tag/b13735) and includes the [MSYS2 UCRT64 OpenSSL package](https://repo.msys2.org/mingw/ucrt64/), version 4.1.1-3. The Linux server uses the host OpenSSL CLI to issue certificates.

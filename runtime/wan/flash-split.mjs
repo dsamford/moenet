@@ -55,12 +55,12 @@ function parseShard(b,pin,part) {
   return {meta:b.subarray(24,prefix),keys:keys-3,total,rows};
 }
 
-function layout(headers,spec) {
+function layout(headers,spec,layersOnly=false) {
   const {flashFiles:files,flashRouted:routed,flashLayerBytes,flashBlocks}=spec;
-  if(files.length!==4||headers.length!==4) throw Error('Flash needs three source shards and one MTP file');
+  if(files.length!==4||headers.length!==(layersOnly?3:4)) throw Error('Wrong number of Flash source headers');
   const shards=files.slice(0,3).map((f,i)=>parseShard(headers[i],f,i));
   const mtp=files[3],count=shards.reduce((n,s)=>n+s.rows.length,0);
-  if(headers[3].length!==mtp.headerBytes||digest(headers[3])!==mtp.headerSha256) throw Error('Wrong Flash MTP header');
+  if(!layersOnly&&(headers[3].length!==mtp.headerBytes||digest(headers[3])!==mtp.headerSha256)) throw Error('Wrong Flash MTP header');
   if(shards.some(s=>s.total!==count)) throw Error('Wrong total Flash tensor count');
   const spine={file:'flash-spine.gguf',blocks:[0,1,2],payload:spec.flashSpineBytes};
   const layers=routed.map((b,i)=>({file:'flash-layer-'+String(i+1).padStart(2,'0')+'.gguf',
@@ -103,12 +103,31 @@ function layout(headers,spec) {
     g.header=[prefix,meta,table];
     g.bytes=headerBytes+bytes;
   }
+  if(layersOnly) return {layers,shards};
   const entries=groups.map(({file,layer,routed,blocks,rows,bytes,payload})=>({
     file,...(layer&&{layer,routed}),blocks,tensors:rows.length,bytes,payload}));
   const manifest={kind:'moenet-flash-layout-v1',profile:spec.flashId,revision:spec.flashRevision,
     sources:files,license:{...spec.flashLicense,file:notice},spine:entries[0],layers:entries.slice(1,-1),
     tail:entries.at(-1),mtp,outputBytes:entries.reduce((n,e)=>n+e.bytes,mtp.bytes+spec.flashLicense.bytes)};
   return {manifest,groups,shards,entries};
+}
+
+// Build each standalone header exactly as the full splitter does, but use
+// only the three text headers. Consecutive tensor spans can share a GET.
+// The two expert matrices of block 24 are in different source files.
+export function flashLayerSources(headers) {
+  const {layers,shards}=layout(headers,pinned,true);
+  const sources=layers.map(({header})=>({header,ranges:[]}));
+  for(const [part,shard] of shards.entries()) {
+    for(const {owner,offset,span} of shard.rows) {
+      if(!owner.layer) continue;
+      const {ranges}=sources[owner.layer-1],last=ranges.at(-1);
+      const start=headers[part].length+offset;
+      if(last?.part===part&&last.start+last.bytes===start) last.bytes+=span;
+      else ranges.push({part,start,bytes:span});
+    }
+  }
+  return sources;
 }
 
 // Header-only planning explicitly does not attest to payload integrity.

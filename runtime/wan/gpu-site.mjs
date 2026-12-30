@@ -176,7 +176,7 @@ function boundary(sequence) {
 // How often each side of a longer chain shows that it is still there.
 const beat=reportFrame(frames.beat);
 // A machine of a longer chain that has to stop because of another one.
-const ended=()=>Error('The other GPU site failed');
+export const ended=()=>Error('The other GPU site failed');
 
 async function decide(channel,timeout) {
   const reload=await limit(channel.rebalance(),timeout);
@@ -428,12 +428,12 @@ export async function startGpuListener(manifest,site,dir,open=launch,channel) {
 }
 
 // How the two sites classified their connection, for the report.
-const linkFields=({class:kind,reason,by,own})=>({network:{class:kind,reason,by,own:own.class,ownReason:own.reason}});
+export const linkFields=({class:kind,reason,by,own})=>({network:{class:kind,reason,by,own:own?.class,ownReason:own?.reason}});
 
 // The coordinator asks once, after its last reply. This site answers with its
 // part and receives every site's part back.
-const reportMs=15000;
-async function answerReport(recorder,socket,read,cut=0,before) {
+export const reportMs=15000;
+export async function answerReport(recorder,socket,read,cut=0,before) {
   // With `cut` another machine ended the run, maybe before this one took part.
   if(cut&&!recorder.open) recorder.begin();
   else await before?.();
@@ -454,7 +454,7 @@ async function nextReport(read) {
 
 // The coordinator's half. `held` is a part that arrived unasked. The stream must
 // be idle, and is unusable after an error.
-async function takePart({kind,length},read,site=1) {
+export async function takePart({kind,length},read,site=1) {
   if(kind!==frames.part) throw Error('Unexpected run report frame');
   const body=await limit(readBody(read,length),reportMs);
   // Unreadable contents are the other site's problem. The stream is in step.
@@ -479,7 +479,7 @@ async function collectReport(recorder,socket,read,held) {
 
 // The same for a longer chain. Every machine is asked at once, and one that is
 // lost does not keep the others from getting the report.
-async function gatherReports(recorder,peers,{cut=false,ms}) {
+export async function gatherReports(recorder,peers,{cut=false,ms}) {
   const answers=await Promise.all(peers.map(async peer=>{
     if(!peer.shared) return {missing:'not-offered'};
     try {
@@ -498,7 +498,7 @@ async function gatherReports(recorder,peers,{cut=false,ms}) {
   }));
   return answers.find(a=>a.error)?.error??(answers.some(a=>a.lost)?Error('GPU site connection lost'):undefined);
 }
-const reasonFor=error=>/deadline/.test(error.message)?'timeout':'connection-lost';
+export const reasonFor=error=>/deadline/.test(error.message)?'timeout':'connection-lost';
 
 // For a site that fails before its route exists. The other one may still be
 // loading, so this waits only briefly.
