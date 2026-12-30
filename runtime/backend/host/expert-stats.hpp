@@ -25,6 +25,7 @@
 #include <sstream>
 #include <stdexcept>
 #include <string>
+#include <system_error>
 #include <thread>
 #include <tuple>
 #include <vector>
@@ -278,8 +279,7 @@ class ExpertStats {
     std::map<std::pair<std::string,int>,Service> batches;
     std::map<std::tuple<int,std::string,int>,Block> blocks;
     std::map<std::pair<int,std::string>,Pairs> pairs;
-    const std::filesystem::path target,temp;
-    bool created=false; // `temp` was created here, so a file of that name is ours
+    const std::filesystem::path target;
     const std::string metadata;
     const int moved,first;
     const int window; // the furthest a rollback reaches back
@@ -409,8 +409,9 @@ class ExpertStats {
         return name+=id+".tmp";
     }
     void publish(const std::string &json,bool probe=false) {
-        // Left behind by a write that could not even clean up, such as after a lost mount.
-        if(created) {std::error_code ec; std::filesystem::remove(temp,ec);}
+        // A previous successful rename gives up ownership of its temporary
+        // name. Never remove a path before this attempt's exclusive create.
+        const auto temp=own_name(target);
         std::FILE *file=nullptr;
 #ifdef _WIN32
         _wfopen_s(&file,temp.c_str(),L"wbx");
@@ -418,7 +419,6 @@ class ExpertStats {
         file=std::fopen(temp.c_str(),"wbx");
 #endif
         if(!file) throw std::runtime_error("cannot create private expert profile");
-        created=true;
         try {
 #ifndef _WIN32
             namespace fs=std::filesystem;
@@ -429,7 +429,24 @@ class ExpertStats {
             file=nullptr;
             if(bytes!=json.size() || closed) throw std::runtime_error("expert profile write failed");
             if(probe) check(std::filesystem::remove(temp));
-            else std::filesystem::rename(temp,target);
+            else {
+#ifdef _WIN32
+                // Concurrent replacement can briefly deny access on Windows.
+                // Only the file thread retries. Keep unrelated errors visible.
+                for (int attempt=0;;++attempt) {
+                    std::error_code ec;
+                    std::filesystem::rename(temp,target,ec);
+                    if (!ec) break;
+                    // Win32 ERROR_ACCESS_DENIED (5) or ERROR_SHARING_VIOLATION (32).
+                    if (attempt>=4 || ec.category()!=std::system_category() ||
+                        (ec.value()!=5 && ec.value()!=32))
+                        throw std::system_error(ec,"expert profile rename");
+                    std::this_thread::sleep_for(std::chrono::milliseconds(1<<attempt));
+                }
+#else
+                std::filesystem::rename(temp,target);
+#endif
+            }
         } catch(...) {
             if(file) std::fclose(file);
             std::error_code ec;
@@ -562,7 +579,7 @@ public:
     ExpertStats(const std::string &file,const std::string &model,const std::string &backend,
                 const std::string &arch,const std::string &path,int device,bool overlap,
                 int moved_block=-1,int first_moved=0,int peer_device=-1,int rollback=7,bool marks=false):
-        target(std::filesystem::u8path(file)),temp(own_name(target)),
+        target(std::filesystem::u8path(file)),
         metadata("\"model\":"+quote(model)+",\"backend\":"+quote(backend)+",\"arch\":"+quote(arch)+
                  ",\"path\":"+quote(path)+",\"device\":"+std::to_string(device)+",\"overlap\":"+(overlap?"true":"false")+
                  (moved_block<0?"":",\"helper\":{\"block\":"+std::to_string(moved_block)+
