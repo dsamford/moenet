@@ -82,7 +82,7 @@ export async function runChain({members,first,settings,options,relayed,coordinat
   for(;;) {
     const channel={...base,cache,placement,layerFiles:true,chain:{boxes,...(direct&&{hops})},returnMode:activeReturn,layerCounts:placement.layerCounts,
       socket:{destroy() {for(const {current} of members) current.socket.destroy();}},
-      peers:members.map(({current})=>({socket:current.socket,read:current.read,link:current.link,report:current.shareReports,beat:true,beating})),
+      peers:members.map(({current},i)=>({socket:current.socket,linkFormat:task.linkFormat[i],read:current.read,link:current.link,report:current.shareReports,beat:true,beating})),
       peerWorkers:members.flatMap(({current})=>current.workers),
       transfer:completed?null:members.map(({id,current})=>({machine:id,...current.transfer})),requestedAt,placementMs:performance.now()-requestedAt,
       capacity,warmPrefix,rows,pipeline,draftMode,resident,completed,review,nextRequest:resident?nextRequest:undefined};

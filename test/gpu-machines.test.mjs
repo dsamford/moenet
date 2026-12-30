@@ -607,6 +607,21 @@ test('a direct link has its own class and gets the usual format of it',async t=>
   assert.deepEqual([ends[far],ends[near]],['int8','float32']);
 });
 
+// The decoder warms up before the first request, already in the formats of it.
+test('a first session over direct internet links works with the usual format',async t=>{
+  const on={'peer-links':true,'internet-peer':[host]},l=await peerLab(t,[on,on],{'peer-links':true},{},true);
+  for(const [n,options] of [[1,{with:l.ids}],[2,{wanFormat:'float32'}]]) {
+    await l.run(n,options);
+    while(!await l.result(n).catch(()=>null)) {assert.notEqual(l.status(l.ids[0]).status,'offline',l.status(l.ids[0]).last);await delay(10);}
+    for(const id of l.ids) await l.until(id,'resident');
+  }
+  await control(l.state,{command:'release',id:l.ids[0]});
+  await limit(Promise.all(l.jobs),15000);
+  const reports=await l.reports('server');
+  for(const [i,format] of ['int8','float32'].entries())
+    for(const [from,to] of [[0,1],[1,2],[2,0]]) assert.equal(reports[i].links.find(x=>x.from===from&&x.to===to).format,format);
+});
+
 test('introduced neighbours exchange data directly, with the tokens of the relay, and forget each other afterwards',async t=>{
   const port=await freePort(),on={'peer-links':true};
   const l=await peerLab(t,[on,{...on,'peer-address':host+':'+port,'peer-listen':host+':'+port}],
