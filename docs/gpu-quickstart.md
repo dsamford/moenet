@@ -204,9 +204,11 @@ Reports give prompt throughput, throughput after the first token and a sustained
 
 ## Native GPU workers
 
-Releases after alpha.11 also contain workers with their own HIP kernels for AMD and CUDA kernels for NVIDIA. They replace llama.cpp's Vulkan kernels for the **routed layers** and, with `--tail`, for blocks 38 and 39. The decoder, the spine and the MTP head stay on Vulkan. Vulkan workers remain the default. Each site chooses for its own GPUs, so one side can use native workers while the other stays on Vulkan or on alpha.11.
+Native workers require a build that includes the HIP backend on AMD or the CUDA backend on NVIDIA. Check that `--backend` appears in the local help. Vulkan remains the default. Each site chooses its own workers, so a native site can connect to a Vulkan site running alpha.11 with the public `mxfp4` profile. Alpha.11 itself has no `--backend` option.
 
-**Status.** The HIP kernels passed their self-test on an R9700 and the CUDA kernels on an RTX 4090, both under Linux. Nobody has run the CUDA kernels on Windows or on a Blackwell card such as the RTX 5090. Follow [the Windows checks](https://github.com/dsamford/moenet/blob/main/docs/native-windows.md) before the first session. The [support table](https://github.com/dsamford/moenet/blob/main/docs/native-backends.md#support-table) lists all cards.
+A native worker runs the routed layers and, with `--tail` on the last worker, blocks 38 and 39. The decoder, the rest of the spine and the MTP head stay on Vulkan. Use the same explicit `--profile mxfp4` or `--profile mxfp4-q8` on both sites. IQ2 requires Vulkan.
+
+The Linux kernel self-tests passed on an R9700 with HIP and an RTX 4090 with CUDA. On Windows, the RTX 5090 passed both sizes of the standalone CUDA tests with int8 and hardware NVFP4. A live Windows CUDA session with Linux HIP workers remains unverified. Follow the [Windows checks](native-windows.md) before connecting. See the [support table](native-backends.md#support-table) for tested and compile-only targets.
 
 | Option | Values | Default |
 |---|---|---|
@@ -216,7 +218,7 @@ Releases after alpha.11 also contain workers with their own HIP kernels for AMD 
 `--server`, `--join` and `--worker` accept both options. They apply to one start and are not saved. A manual site file can contain the same strings as `"backend"` and `"experts"`.
 
 * `int8` widens the 4-bit expert weights to 8-bit integers inside the GPU. The inputs of every product have 8 bits.
-* `nvfp4` uses the FP4 matrix instructions of NVIDIA Blackwell and is refused on every other GPU. The worker converts the MXFP4 weights when it loads them. No weight changes its value. One of the 28,672 expert matrices cannot be converted exactly and stays on int8. **The expert inputs are rounded to 4 bits instead of 8, which costs accuracy.** In our simulation the answers moved measurably further from the original model than with int8, most of all when more layers used NVFP4. This has not been measured on real FP4 hardware yet. Leave out `--experts nvfp4` to stay on int8.
+* `nvfp4` requires an RTX 50 GPU and a CUDA build targeting `sm_120a`. Look for `fp4` under the selected card's native paths in `inventory`. The worker converts the MXFP4 weights when it loads them. No weight changes its value. One of the 28,672 expert matrices cannot be converted exactly and stays on int8. **The expert inputs are rounded to 4 bits instead of 8, which costs accuracy.** In our simulation the answers moved measurably further from the original model than with int8, most of all when more layers used NVFP4. The hardware self-test checks kernel arithmetic. Model quality with NVFP4 on the 5090 still needs evaluation. Leave out `--experts nvfp4` to stay on int8.
 
 ### What each side needs
 
@@ -239,14 +241,14 @@ sudo usermod -a -G render,video "$LOGNAME"   # then log in again
 
 ### Model files
 
-Native workers read the same files as the Vulkan workers. An existing MXFP4 installation needs no new download, except the tail if `--tail` was never synced. The source is the public [ggml-org repository](https://huggingface.co/ggml-org/NemoChonk-Nano-95B-A7B-Preview-GGUF/tree/f3fb9c7ea5b4f026692ac12c81666e7692a6ed2b) at the pinned commit.
+Native and Vulkan workers share the same MXFP4 files. An existing MXFP4 installation needs no new download, except the tail if `--tail` was never synced. The source is the public [ggml-org repository](https://huggingface.co/ggml-org/NemoChonk-Nano-95B-A7B-Preview-GGUF/tree/f3fb9c7ea5b4f026692ac12c81666e7692a6ed2b) at the pinned commit.
 
 | Profile `mxfp4` | Bytes | SHA-256 | Where it comes from | Needed on |
 |---|---:|---|---|---|
 | `NemoChonk-Nano-95B-A7B-Preview-MXFP4.gguf` | 53,382,640,032 | `ddd9c24d20d8d7b0d7c0a0f20a57f547eb09296ad45817645e0c3a2baa1d6347` | `tools/download_gguf.py --profile mxfp4` | Windows, only to make the split |
 | `mtp-NemoChonk-Nano-95B-A7B-Preview-MXFP4.gguf` | 3,530,462,432 | `36ce093d088dd22895b633231b15a126de621ebe18b4b9d68d5d222734b51b19` | `runtime/wan/fetch-mtp.ps1` | Windows |
 | `spine.gguf` | 2,380,282,368 | `93a5c54f4546a8dd092882c05869154ff1e02d10a07733ca4f21ffbdb36c29d7` | `runtime/wan/split.mjs` | Windows |
-| `segment-0.gguf` (blocks 3–10) | 12,786,216,512 | `099c5ebe37a9da4fc2182fcb7e7ed3ad4098c74391c0a63ca4b4d48f25717aee` | the same split | Windows. Linux only with `--full-cache` |
+| `segment-0.gguf` (blocks 3–11) | 12,786,216,512 | `099c5ebe37a9da4fc2182fcb7e7ed3ad4098c74391c0a63ca4b4d48f25717aee` | the same split | Windows. Linux only with `--full-cache` |
 | `segment-1.gguf` (blocks 12–19) | 12,720,437,568 | `df2ac36d0f3490da55060b4eec66fba41c4b9eeb1c987ae6741f18c633b9d85b` | the same split | Windows and Linux |
 | `segment-2.gguf` (blocks 20–28) | 12,786,216,704 | `698a3c4ce6cfc359217ffc240c5dd14f84e473e6ef2c488d34476d085fd93297` | the same split | Linux, and the Windows server that sends it |
 | `segment-3.gguf` (blocks 29–37) | 12,786,216,704 | `0e9ed7aab5f27b9abf946eb3f45c0a5e6926cc411fc80bc1b6c79e33d433c6b1` | the same split | Linux, and the Windows server that sends it |
@@ -278,7 +280,7 @@ These files are already split. Put all of them with `manifest.json` and `MISTRAL
 
 ### Start a native session
 
-Both sites need a release with this option, an approved [enrollment](#3-register-the-linux-host) with two Linux GPUs and the MXFP4 files. Begin with int8 on both sides. On Windows:
+The following example uses a native-capable package on each host, an approved [enrollment](#3-register-the-linux-host) with two Linux GPUs and the public MXFP4 files. Begin with int8 on both sides. Start the Windows coordinator.
 
 ~~~powershell
 .\moenet.cmd verify
@@ -287,10 +289,11 @@ Both sites need a release with this option, an approved [enrollment](#3-register
 .\moenet.cmd --server --bind 0.0.0.0 --port 18442 --profile mxfp4 --backend native
 ~~~
 
-On Linux:
+On Linux, sync segments 1–3 first if the cache is empty or incomplete. The separate `--sync-only --tail` command transfers only the tail. Skip each sync whose files are already cached.
 
 ~~~sh
 ./moenet verify && ./moenet inventory || exit 1
+./moenet --worker --profile mxfp4 --sync-only || exit 1
 ./moenet --worker --profile mxfp4 --sync-only --tail || exit 1
 ./moenet --worker --profile mxfp4 --allow-inference --cache-only --resident --tail --backend native 2>native-linux.log
 ~~~
@@ -301,17 +304,17 @@ On Linux:
 .\moenet.cmd run CODE --tokens 16384 --output-tokens 256 --rows 16 --pipeline 12 --return head --out native-int8.json
 ~~~
 
-For NVFP4 on the RTX 5090, restart the server with one more option. The Linux command does not change.
+For NVFP4 on the RTX 5090, stop the idle server and restart it with the additional option below. Reconnect the Linux worker using the same inference command.
 
 ~~~powershell
 .\moenet.cmd --server --bind 0.0.0.0 --port 18442 --profile mxfp4 --backend native --experts nvfp4
 ~~~
 
-The report's `workers` list has one entry per GPU: `backend`, kernel `path`, `experts`, GPU architecture, driver version and the SHA-256 of the worker and its library. A Linux site running alpha.11 is listed as `unreported`. Compare output hashes only between sessions with the same workers. Different kernels round differently, so a later token can differ.
+The updated coordinator's `workers` list identifies each GPU and its backend. Native entries also record kernel `path`, `experts`, GPU architecture, driver version and the SHA-256 of the worker and its library. A Linux site running alpha.11 is listed as `unreported`. Compare output hashes only between sessions with the same workers. Different kernels round differently, so a later token can differ.
 
 ### Back to Vulkan
 
-Start the site again without `--backend`. The enrollment, the model files and the caches stay the same. Alpha.11 can use them too.
+Start the site again without `--backend` or `--experts`. The enrollment, model files and caches stay the same. Alpha.11 can reuse the public `mxfp4` cache.
 
 A native worker never falls back to Vulkan by itself. A missing library, card or kernel path stops the site with a message.
 
