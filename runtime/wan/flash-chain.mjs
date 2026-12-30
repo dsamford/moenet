@@ -8,7 +8,7 @@ import {maxBoxes} from './layer-files.mjs';
 import {linkFormat,openHeader} from './link-format.mjs';
 import {reader,validateReply} from './transport.mjs';
 import {limit,send} from './peer.mjs';
-import {isBeat} from './run-report.mjs';
+import {isBeat,blame} from './run-report.mjs';
 import {flashCodec} from './flash-codec.mjs';
 import {flashAlpn} from './flash-enrolled.mjs';
 import {flashGeometry,flashId,flashRevision,flashMaxRemote} from './flash-model.mjs';
@@ -136,7 +136,7 @@ export const flashPipeReader=pipe=>reader({
 // prompt frames in flight. Only the final site normalizes the return stream.
 // Intermediate sites relay the encoded reply unchanged to avoid rounding twice.
 export async function serveFlashHop(session,index,links,stages,{pipe,timeout=600000}={}) {
-  const {up,down,readUp,readDown,leave,relays,before,after}=links,source=up??pipe;
+  const {up,down,readUp,readDown,leave,relays,before,after,control,recorder}=links,source=up??pipe;
   const queues=lanes(),cursor=flashCursor(session),reply=queues.lane();
   const input=before?.read??readUp??flashPipeReader(pipe),pending=new Set();
   const inputFormat=before?.format??(up?session.format:'float32');
@@ -165,15 +165,29 @@ export async function serveFlashHop(session,index,links,stages,{pipe,timeout=600
     [up,before?.socket,after?.socket,...peers.map(p=>p.socket)].filter(Boolean):[];
   const lost=()=>queues.fail(Error('Flash peer or coordinator link lost'));
   let aborted=false;
+  // For the run report. Every interval is measured on this site's own clock and has
+  // the meaning that it has for Nano. One meter per connection to another site.
+  const now=()=>performance.now(),first=session.sites.slice(0,index).reduce((n,s)=>n+s.cards.length,0),stageEnd=[];
+  const meters=links.traffic=(up?[upstream]:counters).map(counts=>({counts,packMs:0,unpackMs:0}));
+  if(before) meters.before={counts:direct.before,packMs:0,unpackMs:0};
+  if(after) meters.after={counts:direct.after,packMs:0,unpackMs:0};
+  let previous;
+  const packed=(key,format,meter,job)=>{
+    const start=now(),out=job();
+    if(format!=='float32') meter[key]+=now()-start;
+    return out;
+  };
   const abort=error=>{
     if(aborted) return;
     aborted=true;
     queues.fail(error);
-    source.destroy();
+    // Leave the enrollment socket open for the failure report.
+    if(!up||!control?.shared) source.destroy();
     before?.socket.destroy();
     after?.socket.destroy();
     if(leave) leave(error);else for(const p of peers) p.socket.destroy();
   };
+  if(control) control.abort=abort;
   // Which part of the coordinator failed, for the reason that the worker gets.
   const from=(part,job)=>job.catch(e=>{e.part??=part;throw e;});
   const wait=p=>limit(queues.guard(p),timeout);
@@ -188,30 +202,42 @@ export async function serveFlashHop(session,index,links,stages,{pipe,timeout=600
     end.catch(e=>queues.fail(e));
     return end;
   };
-  function exchange(output,head,info) {
+  function exchange(output,head,info,trace) {
+    const meter=peer=>meters[up?0:peers.indexOf(peer)];
     const submit=(peer,batch,previous)=>peer.uplink(async()=>{
       const result=await batch;
-      const request=previous?.format===peer.format?result:flashCodec.packFrame(result,info.rows,false,peer.format);
+      const dispatched=trace.ready;
+      const request=previous?.format===peer.format?result:packed('packMs',peer.format,meter(peer),()=>flashCodec.packFrame(result,info.rows,false,peer.format));
       await wait(send(peer.socket,request));
+      if(peer===peers[0]) Object.assign(trace,{dispatched,flushed:now()});
       sent+=request.length;
       downstream.sentBytes+=request.length;
       peer.wire.sentBytes+=request.length;
     });
     const collect=(peer,next,written)=>peer.downlink(async()=>{
       await written;
-      const header=await wait(peer.read(16)),ack=openHeader(header);
+      const header=await wait(peer.read(16)),answering=now(),ack=openHeader(header);
       if(!ack.head.equals(head)||ack.format!==peer.format) throw Error('Wrong Flash reply or order');
       const tail=!next;
       const n=flashCodec.wireSize(info.rows,tail,peer.format);
-      const data=await wait(peer.read(n-16));
+      const data=await wait(peer.read(n-16)),complete=now();
       received+=n;
       downstream.receivedBytes+=n;
       peer.wire.receivedBytes+=n;
       // Preserve packed frames across equal links. A private chain also
       // passes the tail reply upstream without quantizing a second time.
       if(up||next?.format===peer.format) return {reply:Buffer.concat([header,data])};
-      const result=flashCodec.unpackFrame(ack.head,data,info.rows,tail,peer.format);
+      const result=packed('unpackMs',peer.format,meter(peer),()=>flashCodec.unpackFrame(ack.head,data,info.rows,tail,peer.format));
       validateReply(head,result,flashCodec.wireSize(info.rows,tail,'float32'));
+      if(tail) {
+        const finished=now(),{arrived,dispatched,flushed}=trace;
+        // With several sites `replyMs` is the whole way through all of them.
+        recorder?.batch({seq:info.seq,pos:info.pos,rows:info.rows,at:arrived,workers:trace.workers,inFlight:trace.inFlight,
+          queueMs:trace.begun-arrived,localMs:dispatched-arrived,writeMs:flushed-dispatched,replyMs:complete-flushed,
+          tailMs:complete-answering,checkMs:finished-complete,
+          ...(previous!==undefined&&{gapMs:arrived-previous,cycleMs:finished-previous})});
+        previous=finished;
+      }
       return {reply:result};
     });
     // For direct A -> B there is no reply to collect from A and no frame to
@@ -220,10 +246,16 @@ export async function serveFlashHop(session,index,links,stages,{pipe,timeout=600
   }
   const local=stages.map((stage,i)=>{
     const run=queues.lane();
-    return (previous,info)=>run(async()=>{
+    return (previous,info,trace)=>run(async()=>{
       const frame=await previous;
       const expected=Buffer.from(frame.subarray(0,16));
-      const result=await from('stage',wait(stage.forward(frame,info)));
+      const start=now();
+      const result=await from('stage',wait(stage.forward(frame,info))).catch(e=>{throw blame(e,first+i);});
+      const end=now();
+      trace.workers.push({index:first+i,queueMs:start-trace.ready,serviceMs:end-start,
+        ...(stageEnd[i]!==undefined&&{idleMs:start-stageEnd[i]})});
+      if(!i) trace.begun=start;
+      trace.ready=stageEnd[i]=end;
       const tail=last&&i===stages.length-1;
       validateReply(expected,result,flashCodec.wireSize(info.rows,tail,'float32'));
       return result;
@@ -262,15 +294,27 @@ export async function serveFlashHop(session,index,links,stages,{pipe,timeout=600
       const info=cursor(head);
       const bytes=flashCodec.wireSize(info.rows,false,format);
       const body=await wait(input(bytes-16));
-      const frame=flashCodec.unpackFrame(head,body,info.rows,false,format);
+      const arrived=now(),trace={arrived,ready:arrived,inFlight:pending.size+1,workers:[]};
+      const unpack=()=>flashCodec.unpackFrame(head,body,info.rows,false,format);
+      const frame=up?packed('unpackMs',format,meters.before??meters[0],unpack):unpack();
       validateReply(head,frame,flashCodec.wireSize(info.rows,false,'float32'));
       received+=bytes;
       if(up) receivedFrom.receivedBytes+=bytes;
       frames++;
-      const output=local.reduce((p,stage)=>stage(p,info),Promise.resolve(frame));
-      const returning=relay&&exchange(output,head,info);
+      const output=local.reduce((p,stage)=>stage(p,info,trace),Promise.resolve(frame));
+      const returning=relay&&exchange(output,head,info,trace);
       const done=reply(async()=>{
-        const result=returning?(await returning).reply:flashCodec.packFrame(await output,info.rows,last,after?.format??session.format);
+        let result;
+        if(returning) result=(await returning).reply;
+        else {
+          const own=await output;
+          const format=after?.format??session.format;
+          result=packed('packMs',format,meters.after??meters[0],()=>flashCodec.packFrame(own,info.rows,last,format));
+          // Stop before the write. Its callback can overlap the way back.
+          const sending=now();
+          recorder?.batch({seq:info.seq,pos:info.pos,rows:info.rows,at:arrived,workers:trace.workers,
+            heldMs:sending-arrived,replyQueueMs:sending-trace.ready});
+        }
         await wait(send(after?.socket??source,result));
         sent+=result.length;
         if(up) sentTo.sentBytes+=result.length;
@@ -301,6 +345,7 @@ export async function serveFlashHop(session,index,links,stages,{pipe,timeout=600
     }};
   } catch(e) {abort(e); throw queues.error;}
   finally {
+    if(control) control.abort=undefined;
     for(const socket of watched) {
       socket.off('end',lost);
       socket.off('close',lost);

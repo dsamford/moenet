@@ -34,8 +34,8 @@ import {profiles} from '../runtime/wan/network.mjs';
 import {gpuPipeline} from '../runtime/wan/lanes.mjs';
 import {defaultRows,gpuWarmReserve} from '../runtime/wan/context.mjs';
 import {RunReporter} from './gpu-report.mjs';
-import {RunSampler} from '../runtime/wan/run-sampler.mjs';
-import {aheadStates} from '../runtime/wan/run-report.mjs';
+import {RunSampler,sampledCards} from '../runtime/wan/run-sampler.mjs';
+import {reportRounds} from '../runtime/wan/run-report.mjs';
 import {gpuTimingEnabled} from '../runtime/wan/gpu-env.mjs';
 import {pciAddress} from '../runtime/wan/gpu-memory.mjs';
 import {routed} from '../runtime/wan/network.mjs';
@@ -395,15 +395,8 @@ export function describeCards(recorder,{gpu,workers,owners}) {
     recorder.gpu(card.worker,{device:card.id,name:card.name,backend,path,experts,arch,driver,librarySha256:sha256?.library,workerSha256:sha256?.worker,tested,
       firstLayer,lastLayer:firstLayer+blocks.length-1,layers:blocks.length,totalBytes:card.totalBytes});
   }
-  recorder.attach(new RunSampler({cards:gpu.flatMap(({worker:index,deviceId,name})=>{
-    const bus=pciAddress(deviceId??''),vendor=/NVIDIA/i.test(name)?'nvidia':/AMD|Radeon/i.test(name)?'amd':null;
-    return bus&&vendor?[{index,bus,vendor}]:[];
-  })}));
+  recorder.attach(new RunSampler({cards:sampledCards(gpu.map(({worker:index,deviceId,name})=>({index,deviceId,name})))}));
 }
-
-const reportRounds=steps=>steps.map(({draft,accepted,committed,trimmed,ms,draftMs,targetMs,commitMs,headMs,submitMs,waitMs,tailMs,syncMs,hashMs,batch,ahead,discarded})=>
-  ({batch,draft,accepted,committed,trimmed,ms,draftMs,targetMs,commitMs,headMs,submitMs,waitMs,tailMs,syncMs,hashMs,
-    ahead:ahead===undefined?undefined:Math.max(0,aheadStates.indexOf(ahead)),discarded}));
 
 // Tests replace the parts that need a GPU.
 const parts={check:preflight,inventory:probeInventory,worker:undefined,decoder:openDecoder};

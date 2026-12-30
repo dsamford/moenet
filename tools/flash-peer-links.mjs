@@ -1,11 +1,12 @@
 // Use the same introductions, port observations and temporary TLS identities
-// as Nano. Only adjacent, consenting sites on this approved Flash route meet.
+// as Nano. Establish consenting peers early. A batch can cross only the
+// boundary between its current site and the next owner of the residual.
 import {createHash} from 'node:crypto';
 import {isIP} from 'node:net';
 import {PeerSite,introduceMachines} from './gpu-peer-links.mjs';
 import {flashLinkSession} from '../runtime/wan/flash-chain.mjs';
 import {plainAddress} from '../runtime/wan/link-class.mjs';
-import {isBeat} from '../runtime/wan/run-report.mjs';
+import {isBeat,spread} from '../runtime/wan/run-report.mjs';
 import {limit,send} from '../runtime/wan/peer.mjs';
 import {maxBoxes} from '../runtime/wan/layer-files.mjs';
 
@@ -32,31 +33,43 @@ async function readControl(path) {
 // Nano authenticated the session and both neighbouring enrollment IDs.
 // Confirm direction, approved model route and format on the new socket
 // before allowing either end to submit a single inference frame.
-async function confirm(link,session,index,other,format) {
+async function confirm(link,session,index,other,format,measure) {
   const mark=(from,to)=>createHash('sha256').update(JSON.stringify(
     ['moenet-flash-peer/1',session.fingerprint,from,to,format])).digest();
+  // Piggyback the dialer's existing five RTT samples on the confirmation.
+  // Old peers still see the original 32-byte confirmation.
+  const samples=measure?Buffer.alloc(40):undefined;
+  if(measure&&link.setupTimes) link.setupTimes.forEach((ms,i)=>samples.writeDoubleLE(ms,i*8));
+  let start;
   const read=async()=>{
     let head;
     do head=await link.read(16); while(isBeat(head));
-    if(!Buffer.concat([head,await link.read(16)]).equals(mark(other,index)))
+    const body=await link.read(measure?56:16);
+    if(!Buffer.concat([head,body.subarray(0,16)]).equals(mark(other,index)))
       throw Error('Direct Flash route mismatch');
+    if(measure) {
+      const times=link.setupTimes??Array.from({length:5},(_,i)=>body.readDoubleLE(16+8*i));
+      if(times.some(v=>!Number.isFinite(v)||v<0||v>60000)) throw Error('Invalid peer RTT');
+      start=spread(times);
+    }
   };
-  await limit(Promise.all([send(link.socket,mark(index,other)),read()]),6000);
+  const tag=mark(index,other);
+  await limit(Promise.all([send(link.socket,measure?Buffer.concat([tag,samples]):tag),read()]),6000);
   if(link.lost) throw Error('Lost direct Flash link');
-  return {socket:link.socket,read:link.read,format};
+  return {socket:link.socket,read:link.read,format,rttMs:link.rttMs,start};
 }
 
 async function prepare(site,session,index,edges) {
   const peers={};
   if(!Array.isArray(edges)||!edges.length||edges.length>2) throw Error('Invalid Flash neighbours');
-  await Promise.all(edges.map(async({id,other,kind,format})=>{
+  await Promise.all(edges.map(async({id,other,kind,format,measure,network})=>{
     const direction=other<index?'before':'after';
     const link=site.links.get(id);
     if(!Number.isInteger(other)||other<1||other>=session.sites.length||Math.abs(index-other)!==1||
        !link||link.lost||peers[direction]||!['local','internet'].includes(kind)||format!==formatOf(session,kind))
       throw Error('Invalid direct Flash edge');
     peers[direction]=true;
-    peers[direction]=await confirm(link,session,index,other,format);
+    peers[direction]={...await confirm(link,session,index,other,format,measure===true),measure:measure===true,network};
   }));
   return peers;
 }
@@ -77,8 +90,17 @@ export async function waitFlashPeers(path,session,index,settings,log) {
       const msg=await limit(readControl(path),left);
       if(msg.route!==session.fingerprint) throw Error('Wrong Flash introduction route');
       if(typeof msg.start==='boolean') {
-        if(!msg.start) close();
-        else if(!candidate) throw Error('Unconfirmed direct Flash link');
+        const spare=msg.standby??[];
+        if(!Array.isArray(spare)||spare.length>maxBoxes-1||new Set(spare.map(s=>s.other)).size!==spare.length)
+          throw Error('Invalid Flash standby peers');
+        path.standby=spare.flatMap(({id,other})=>{
+          if(!settings.mesh||!Number.isInteger(other)||other<1||other>=session.sites.length||Math.abs(index-other)<2)
+            throw Error('Invalid Flash standby peer');
+          const link=site.links.get(id);
+          return link&&!link.lost?[{other,rttMs:link.rttMs}]:[];
+        });
+        if(!msg.start&&!path.standby.length) close();
+        if(msg.start&&!candidate) throw Error('Unconfirmed direct Flash link');
         path.peers=msg.start?candidate:undefined;
         await writeControl(path,{ready:true});
         path.waitMs=Math.max(1,until-performance.now());
@@ -126,23 +148,40 @@ async function talk(entry,session,body) {
   } finally {delete entry.observed;}
 }
 
-export async function introduceFlash(group,session,log) {
+export async function primeFlash(group,session,log) {
   const ids=group.map(m=>m.id);
   if(group.length>maxBoxes||new Set(ids).size!==ids.length||group.length!==session.sites.length-1||
      group.some((m,i)=>m.site!==session.sites[i+1].id||m.fingerprint!==session.fingerprint))
     throw Error('Incorrect Flash peer membership');
-  const machines=group.map(m=>({id:m.id,host:m.socket.remoteAddress,enabled:m.peerLinks,
+  for(let i=1;i<group.length;i++) {
+    if(session.sites[i].cards.at(-1).last+1!==session.sites[i+1].cards[0].first)
+      throw Error('Discontinuous Flash peer layer boundary');
+  }
+  const machines=group.map(m=>({id:m.id,host:m.socket.remoteAddress,enabled:m.peerLinks,mesh:m.mesh,
     rttMs:m.path.link.rttMs,talk:peer=>talk(m,session,{peer})}));
-  const broker=await introduceMachines(machines,{formatOf:kind=>formatOf(session,kind)});
+  const broker=await introduceMachines(machines,{mesh:true,formatOf:kind=>formatOf(session,kind)});
   const edges=group.slice(1).map((b,i)=>broker.links.find(l=>l.ids.includes(ids[i])&&l.ids.includes(b.id)));
   const hops=edges.map(e=>e?'direct':'relay');
+  const kept=await broker.keep({ids,hops,standby:true});
+  // No model traffic or bulk measurement on idle links. Only activate a
+  // confirmed contiguous boundary once a request has been admitted.
+  return ()=>activateFlash({group,session,log,ids,broker,edges,hops,kept});
+}
+
+export async function introduceFlash(group,session,log) {
+  return (await primeFlash(group,session,log))();
+}
+
+async function activateFlash({group,session,log,ids,broker,edges,hops,kept}) {
   const neighbors=group.map(()=>[]);
-  let ok=await broker.keep({ids,hops});
+  let ok=kept;
   if(ok) {
     edges.forEach((edge,i)=>{
       if(!edge) return;
       for(const [a,b] of [[i,i+1],[i+1,i]])
-        neighbors[a].push({id:ids[b],other:b+1,kind:edge.link,format:edge.format});
+        neighbors[a].push({id:ids[b],other:b+1,kind:edge.link,format:edge.format,
+          measure:!!(group[a].mesh&&group[b].mesh&&group[a].path.shared&&group[b].path.shared),
+          network:edge.network?.[ids[a]]});
     });
     const checked=await Promise.all(group.map(async(m,i)=>!neighbors[i].length||
       (await talk(m,session,{edges:neighbors[i]})).ready===true));
@@ -152,7 +191,8 @@ export async function introduceFlash(group,session,log) {
   // to drop the candidate, including any healthy half of a failed pair.
   await Promise.all(group.map(async(m,i)=>{
     if(!m.peerLinks) return;
-    const ack=await talk(m,session,{start:ok&&neighbors[i].length>0});
+    const standby=ok&&m.mesh?broker.standby(ids[i]).map(id=>({id,other:ids.indexOf(id)+1})):[];
+    const ack=await talk(m,session,{start:ok&&neighbors[i].length>0,standby});
     if(ack?.ready!==true) throw Error('Missing Flash peer confirmation');
   }));
   const reasons=broker.relayed({ids,hops});

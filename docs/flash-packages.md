@@ -76,7 +76,7 @@ For first enrollment get the Windows host and 64-hex certificate pin over a trus
   --devices "$VK" --peer-links --fetch-layers --join "$HOST" --port 18442 --pin "$PIN"
 ~~~
 
-In another Windows shell, use `.\moenet.cmd watch --state "$STATE"` and compare the reported hostname (defaults to site alias) and code independently with the operator. Only then run `.\moenet.cmd approve CODE --state "$STATE"`. Connecting authorizes the pinned coordinator to schedule inference within the worker's limits. Use trusted operators and non-sensitive prompts. Workers see activations. [Direct links](mistral-5-flash.md#direct-worker-links) require `--peer-links` on the server and both adjacent workers, and may disclose network addresses to each other. Omit it to stay on the Windows relay. Linux needs no forwarded port.
+In another Windows shell, use `.\moenet.cmd watch --state "$STATE"` and compare the reported hostname (defaults to site alias) and code independently with the operator. Only then run `.\moenet.cmd approve CODE --state "$STATE"`. Connecting authorizes the pinned coordinator to schedule inference within the worker's limits. Use trusted operators and non-sensitive prompts. Workers see activations. [Direct links](mistral-5-flash.md#direct-worker-links) require `--peer-links` on the server and each participating worker. All consenting workers can learn each other's addresses, including those with standby links. Omit it to stay on the Windows relay. Linux needs no forwarded port.
 
 By default workers offer all supported visible cards and free dedicated VRAM subject to saved caps. Specify `--devices Vulkan0,Vulkan1` or `--exclude-devices Vulkan2` to narrow the offer. A worker can lower its budget with `--vram-limit Vulkan0=14GiB`. The context ceiling defaults to 32,768 total positions. Larger tests require explicit `--max-context N` on each worker, up to 1,048,576.
 
@@ -107,7 +107,7 @@ Check `flashOffers` for the intended aliases, enrollment codes and GPU counts be
 .\moenet.cmd flash auto local.json --settings policy.json --state "$STATE" --out coordinator.json --wait
 ~~~
 
-Use a new report path every time. Without `--wait`, the command returns after admission. Follow `flashRun` in `list`. Inspect `completed`, `automaticRoute`, `peerHops`, output quality and rollback before increasing context. Worker reports go under `$STATE/flash-reports`. Repeat with the same policy and ready workers to reuse the loaded route. For a new roster or policy, release each idle worker with `.\moenet.cmd release CODE --state "$STATE"` and reconnect to offer fresh capacity. Worker `--once` exits after one request.
+Use a new report path every time. Without `--wait`, the command returns after admission. Follow `flashRun` in `list`. Inspect `completed`, `automaticRoute`, `peerHops`, output quality and rollback before increasing context. Each reporting site saves the shared [run report](gpu-telemetry.md#flash-requests) in `$STATE/reports`. Use `./moenet report --state "$STATE"` to inspect the latest request. Workers keep separate private results in `$STATE/flash-reports`. Repeat with the same policy and ready workers to reuse the loaded route. For a new roster or policy, release each idle worker with `.\moenet.cmd release CODE --state "$STATE"` and reconnect to offer fresh capacity. Worker `--once` exits after one request.
 
 ### Download permissions
 

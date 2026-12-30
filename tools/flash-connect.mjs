@@ -10,7 +10,7 @@ import {connectFlash,control,defaultState,joinServer} from './gpu-registration.m
 const usage=[
   'flash connect --site NAME --model-dir DIR [--state DIR] [--join HOST --port N --pin SHA256 --hostname NAME]',
   '  [--devices Vulkan0,Vulkan1 | --exclude-devices Vulkan2] [--peer-links] [--fetch-layers]',
-  '  [--vram-limit LIMITS] [--threads N] [--max-context N] [--once]',
+  '  [--vram-limit LIMITS] [--threads N] [--max-context N] [--once] [--no-report]',
   'flash auto LOCAL.json --settings POLICY.json --out REPORT.json [--state DIR] [--wait]',
   'Only the coordinator starts requests. Workers keep their own paths, trust and GPU limits.',
 ].join('\n');
@@ -28,7 +28,7 @@ export async function flashConnectCommand([operation,...args],{joinWorker=joinSe
   const {values:v,positionals:files}=parseArgs({args,allowPositionals:true,options:{help:flag,state:str,
     ...auto?{settings:str,out:str,wait:flag}:{site:str,'model-dir':str,devices:str,'exclude-devices':str,
       'vram-limit':str,threads:str,'max-context':str,'peer-links':flag,'fetch-layers':flag,
-      join:str,pin:str,hostname:str,port:str,once:flag}}});
+      join:str,pin:str,hostname:str,port:str,once:flag,'no-report':flag}}});
   if(v.help) return console.log(usage);
   const state=resolve(v.state??defaultState);
   if(auto) {
@@ -70,7 +70,7 @@ export async function flashConnectCommand([operation,...args],{joinWorker=joinSe
     console.log(JSON.stringify({fingerprint:r.fingerprint,report:file}));
   }
   try {
-    const result=await connect({state,config,signal:stop.signal,keep:!v.once,onResult});
+    const result=await connect({state,config,signal:stop.signal,keep:!v.once,reports:!v['no-report'],onResult});
     if(v.once) await onResult(result);
   } finally {for(const s of signals) process.off(s,interrupt);}
 }

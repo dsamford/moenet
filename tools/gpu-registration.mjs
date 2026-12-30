@@ -17,7 +17,7 @@ import {runSite,placementDevices,localWorkers,cardMarks,nativeLaunchGuard} from 
 import {chooseChain,describeChain} from './gpu-chain-plan.mjs';
 import {chainParts,machineOf,runChain} from './gpu-chain-session.mjs';
 import {PeerSite,introduceMachines} from './gpu-peer-links.mjs';
-import {introduceFlash,waitFlashPeers} from './flash-peer-links.mjs';
+import {introduceFlash,primeFlash,waitFlashPeers} from './flash-peer-links.mjs';
 import {automaticProbe,flashDiscovery,receiveFlashAssignment} from './flash-discovery.mjs';
 import {isNative,layerTime,measuredLayers,peerWorkers,siteChoice,workerLabel,workerSummary} from '../runtime/wan/gpu-native.mjs';
 import {requireTimings} from '../runtime/wan/gpu-cards.mjs';
@@ -39,7 +39,8 @@ import {gpuModel,gpuProfiles,nativeExperts} from '../runtime/wan/gpu-model.mjs';
 import {installRoot} from '../runtime/wan/gpu-bin.mjs';
 import {agree,describeLink,ownView,peerLists,readView,siteBindings} from '../runtime/wan/link-class.mjs';
 import {phaseFormats,packedFormats,peerFormats,negotiatedFormat} from '../runtime/wan/link-format.mjs';
-import {frames,reportFrame,spread} from '../runtime/wan/run-report.mjs';
+import {frames,maxWorkerSlots,reportFrame,spread} from '../runtime/wan/run-report.mjs';
+import {RunReporter} from './gpu-report.mjs';
 import {heartbeat} from '../runtime/wan/heartbeat.mjs';
 import {lockWorker} from '../runtime/wan/worker-lock.mjs';
 import {flashAlpn,flashDesk,flashWaitMs,enrolledLink} from '../runtime/wan/flash-enrolled.mjs';
@@ -205,7 +206,7 @@ async function get(read,timeout=15000) {
 // Both ends classify the connection and tell each other the result. The
 // coordinator measures the round trip for both.
 const linkPings=5;
-async function classifyLink(socket,read,site,codes,coordinator) {
+async function classifyLink(socket,read,site,codes,coordinator,saveTiming=false) {
   const times=[];
   let rttMs;
   if(coordinator) {
@@ -226,7 +227,7 @@ async function classifyLink(socket,read,site,codes,coordinator) {
   if(coordinator) {
     const own=look();
     await put(socket,{link:own,rttMs});
-    return {...agree(own,readView((await get(read)).link)),rttMs};
+    return {...agree(own,readView((await get(read)).link)),rttMs,...(saveTiming&&{setupRtt:spread(times)})};
   }
   const theirs=await get(read);
   if(!Number.isFinite(theirs.rttMs)||theirs.rttMs<0) throw Error('Invalid link round trip');
@@ -296,12 +297,17 @@ export function approveFlash(session,config,coordinator) {
   if(config.approvedFingerprint!==session.fingerprint) throw Error('The site has not approved this route fingerprint');
 }
 
+const flashReporter=(state,site,sites,peer,log)=>{
+  const {dir,version}=runReports({},state,peer);
+  return new RunReporter({dir,version,peer,site,sites,role:site?'worker':'coordinator',slots:maxWorkerSlots,print:true,log});
+};
+
 // The worker's side of a Flash session. It needs an enrollment and nothing else:
 // same coordinator, port and certificate as for Nano. Loading takes minutes, so with
 // `keep` the cards stay loaded when a request ends or the connection is lost. The
 // worker then registers again with the same route, until `signal`, a failed stage or
 // an hour without a request ends it. `onResult` gets the outcome of each request.
-export async function joinFlash({state=defaultState,config,snapshot,options,keep=false,signal,onResult},{run=runFlashSite,beating,lock,marks=cardMarks,log=console.error,waitMs=flashWaitMs,retryMs=1000,peerOptions}={}) {
+export async function joinFlash({state=defaultState,config,snapshot,options,keep=false,signal,onResult,reports=true},{run=runFlashSite,beating,lock,marks=cardMarks,log=console.error,waitMs=flashWaitMs,retryMs=1000,peerOptions}={}) {
   const {session,plan}=flashRoute(snapshot,options);
   approveFlash(session,config,false);
   if((!session.relay&&session.sites.length!==2)||config.listen||config.next)
@@ -314,12 +320,14 @@ export async function joinFlash({state=defaultState,config,snapshot,options,keep
   let forceRelay=false,notified=false;
   const unlock=await lockWorker(state,'Flash',{log,...lock});
   const ended=()=>signal?.aborted;
-  let path,ownMarks,finished=0,closed=0,idleFrom,released=false;
-  const stop=()=>path?.socket.destroy();
+  let path,ownMarks,requests=0,finished=0,closed=0,idleFrom,released=false;
+  // During a request the coordinator is told first, and both sites save a report.
+  const stop=()=>path?.shared&&path.abort?path.abort(Error('GPU run stopped')):path?.socket.destroy();
   signal?.addEventListener('abort',stop);
+  const recorder=reports?flashReporter(resolve(state),session.sites.indexOf(site),session.sites.length,true,log):undefined;
   async function register(until=signal) {
     const id=workerId(request),operator={bindings:{},peers:await operatorPeers(state,{})};
-    const peerConfig=config.peerLinks&&{id,site:operator,address:config.peerAddress,listen:config.peerListen,
+    const peerConfig=config.peerLinks&&{id,site:operator,mesh:true,address:config.peerAddress,listen:config.peerListen,
       observe:async localPort=>observePort({host,port},pin,await credentials(join(state,'worker-tls'),'linux'),localPort),...peerOptions};
     if(peerConfig&&!notified) {log(new PeerSite(peerConfig).notice());notified=true;}
     // While reconnecting, path still names the previous connection. Cancel the
@@ -336,8 +344,8 @@ export async function joinFlash({state=defaultState,config,snapshot,options,keep
       ownMarks??=await marks({boundCards:site.cards},pin);
       closed++;
       const offer=peerConfig&&!forceRelay;
-      await put(socket,{id,site:config.site,fingerprint:session.fingerprint,version,marks:ownMarks,...(offer&&{peerLinks:1})});
-      const {accepted,reason,version:agreed,peerLinks}=await get(read);
+      await put(socket,{id,site:config.site,fingerprint:session.fingerprint,version,marks:ownMarks,...(recorder&&{report:1}),...(offer&&{peerLinks:1,mesh:1})});
+      const {accepted,reason,version:agreed,peerLinks,report}=await get(read);
       closed=0;
       if(accepted!==true) throw Error('Refused by the coordinator. '+String(reason??'').slice(0,300));
       if(agreed!==version) throw Error('Incompatible Flash enrollment protocol');
@@ -345,13 +353,14 @@ export async function joinFlash({state=defaultState,config,snapshot,options,keep
       const link=await classifyLink(socket,read,operator,[pin,pin.slice(0,16)],false);
       until?.throwIfAborted();
       log('Link to the coordinator: '+describeLink(link)+'.'+(idleFrom===undefined?' Loading the cards.':''));
-      path=enrolledLink({socket,read,link,beat,beating,ready:async()=>{
+      path=enrolledLink({socket,read,link,beat,beating,shared:Boolean(recorder)&&report===1,ready:async()=>{
         await put(socket,{ready:true});
         idleFrom??=performance.now();
         path.waitMs=Math.max(1,idleFrom+waitMs-performance.now());
         log('Ready. Waiting for the coordinator to start.');
         if(peerLinks===1) await waitFlashPeers(path,session,session.sites.indexOf(site),peerConfig,log);
       }});
+      path.recorder=recorder;
       return path;
     } catch(e) {socket?.destroy();throw e;}
     finally {until?.removeEventListener('abort',cancel);}
@@ -363,6 +372,7 @@ export async function joinFlash({state=defaultState,config,snapshot,options,keep
     if(failure&&path.peers) forceRelay=true;
     if(result) forceRelay=false;
     if(path.begun||idleFrom===undefined) idleFrom=performance.now();
+    if(path.begun) recorder?.set({request:++requests+1,reused:true});
     if(result) {
       finished++;
       // A full disk is no reason to unload the cards.
@@ -413,13 +423,14 @@ export async function joinFlash({state=defaultState,config,snapshot,options,keep
     signal?.removeEventListener('abort',stop);
     path?.closePeers?.();
     path?.socket.destroy();
+    await recorder?.close();
     await unlock();
   }
 }
 
 // Offering capacity authorizes just this enrolled coordinator to choose the
 // subset that fits. Local trust settings and the worker lock stay on this host.
-export async function connectFlash({state=defaultState,config,signal,keep=true,onResult},hooks={}) {
+export async function connectFlash({state=defaultState,config,signal,keep=true,reports=true,onResult},hooks={}) {
   const {probe=flashProbe,log=console.error,beating}=hooks;
   if(!config||config.coordinator!==false||!config.site||config.listen||config.next||config.approvedFingerprint)
     throw Error('Automatic Flash requires local worker settings without a fixed route');
@@ -441,7 +452,7 @@ export async function connectFlash({state=defaultState,config,signal,keep=true,o
   const {snapshot,options,fingerprint}=assignment;
   const assigned={...config,approvedFingerprint:fingerprint};
   if(snapshot.sites.length===2) assigned.peerLinks=false;
-  return joinFlash({state,config:assigned,snapshot,options,keep,signal,onResult},hooks);
+  return joinFlash({state,config:assigned,snapshot,options,keep,signal,onResult,reports},hooks);
 }
 
 export async function startServer(opts,{modelRoot=join(home,'models','phase0'),sendFiles=sendLayers,sendLayer=sendLayerFiles,run=runSite,probe=placementDevices,prepare=prepareCache,prepareLayers=prepareLayerCache,resolveLocal=localWorkers,marks=cardMarks,testLocal=testCards,beating,runFlash=runFlashSite,flashProbe:probeFlash=flashProbe,time=layerTime,log=console.log}={}) {
@@ -741,7 +752,10 @@ export async function startServer(opts,{modelRoot=join(home,'models','phase0'),s
   // so a loaded Nano session has to be released first, and Nano waits for Flash.
   const discovery=flashDiscovery({put,get,beat,beating,log,busy:id=>stopped||live.has(id)||flash.has(id)});
   const flash=flashDesk({put,get,beat,beating,log,offer:discovery.offer,introduce:opts['peer-links']?introduceFlash:undefined,
+    prime:opts['peer-links']?primeFlash:undefined,
     run:(config,snapshot,options,dependencies)=>runFlash(config,snapshot,options,{...dependencies,pool,owner:config.worker}),
+    // Asked once without a peer, for whether this site makes reports at all.
+    reports:(peer,sites)=>opts['no-report']?undefined:peer===undefined||flashReporter(state,0,sites,peer,log),
     prove(socket,id) {
       const cert=socket.authorized&&socket.getPeerX509Certificate();
       if(!cert||!cert.checkHost(clientName,{subject:'never',wildcards:false})||members.get(id)?.fingerprint!==sha(cert.raw))
@@ -749,7 +763,7 @@ export async function startServer(opts,{modelRoot=join(home,'models','phase0'),s
     },
     busy:(id,list)=>live.has(id)?'Release the Nano session first and end the Nano worker on this machine':
       discovery.has(id)?'Release the earlier Flash offer first':gpuConflict(list),
-    classify:(socket,read,id)=>classifyLink(socket,read,links,[id,members.get(id).fingerprint],true)});
+    classify:(socket,read,id)=>classifyLink(socket,read,links,[id,members.get(id).fingerprint],true,true)});
   // Keep the previous assignment for resident requests. A change in the
   // placement policy or worker identities needs a new set of live offers.
   let residentRoute;
@@ -769,6 +783,7 @@ export async function startServer(opts,{modelRoot=join(home,'models','phase0'),s
         const inventory=await automaticProbe(local,state,probeFlash,undefined,budget.vramLimitBytes);
         assignment=await discovery.assign(policy,local,inventory,run);
         residentRoute={key,assignment};
+        flash.preconnect(assignment);
       }
       const {route:{snapshot,options},ids,session}=assignment;
       const {plan}=flashRoute(snapshot,options);

@@ -22,12 +22,13 @@ import {limit,send} from '../runtime/wan/peer.mjs';
 import {gpuPlan,remoteCards,siteConfig,siteLayers} from '../tools/gpu-plan.mjs';
 import {chooseChain,describeChain,reviewChain} from '../tools/gpu-chain-plan.mjs';
 import {connectFlash,control,joinFlash,joinServer,startServer} from '../tools/gpu-registration.mjs';
-import {compare,readReport,render,reportFiles} from '../tools/gpu-report.mjs';
+import {compare,loadReport,readReport,render,reportFiles} from '../tools/gpu-report.mjs';
 import {runSite} from '../tools/gpu-sites.mjs';
 import {PeerSite} from '../tools/gpu-peer-links.mjs';
 import {calculator,standInDecoder} from './chain-fakes.mjs';
 import {duplexPair} from 'node:stream';
 import {flashCodec} from '../runtime/wan/flash-codec.mjs';
+import {isBeat} from '../runtime/wan/run-report.mjs';
 import {serveFlashHop} from '../runtime/wan/flash-chain.mjs';
 import {flashPins} from '../runtime/wan/flash-expert-pins.mjs';
 import {flashRoute,runFlashSite} from '../runtime/wan/flash-runtime.mjs';
@@ -643,12 +644,13 @@ function flashParts(calls,fault={},snapshot=flashSnapshot) {
       return {gpus,caps:{},workers:cards.map((d,i)=>({id:d.id,index:i,pci:d.pci,slots:String(i),path:'matrix',...d.worker})),
         inventory:{backends:['cuda','sycl','hip'].map(backend=>({backend,devices:gpus.map((g,i)=>({...g,index:i})).filter((_,i)=>cards[i].worker.backend===backend)}))}};
     },
-    async open(_bin,_spec,_session,d) {
+    async open(_bin,_spec,_session,d,_move,_signal,onExit) {
+      if(onExit) fault.exits?.push(onExit);
       calls.push(name+' opens '+d.deviceId);
       return {id:d.id,memory:{weights:1,cache:1,scratch:1,host:1},close:async()=>{calls.push(name+' closes '+d.deviceId);return 0;},
         // Numbers restart with each session. begin() announces that to the stage.
-        begin() {calls.push(name+' begins '+d.deviceId);},
-        async forward(b,{seq,pos,rows}) {await fault.stage?.(name,d,seq);assert.ok(Math.abs(b.readFloatLE(16)-seq-d.firstLayer+1)<.01);return frame(seq,pos,rows,d.tail,seq+d.lastLayer);}};
+        begin(report) {calls.push(name+' begins '+d.deviceId);this.report=report;},
+        async forward(b,{seq,pos,rows}) {await fault.stage?.(name,d,seq);this.report?.('MOENET_GPU_SEGMENT '+[seq,pos,rows,'0.250'].join(' '));assert.ok(Math.abs(b.readFloatLE(16)-seq-d.firstLayer+1)<.01);return frame(seq,pos,rows,d.tail,seq+d.lastLayer);}};
     },
     async drive(_config,_session,_manifest,connect,stages) {
       calls.push('coordinator loads the decoder');
@@ -672,9 +674,12 @@ function flashParts(calls,fault={},snapshot=flashSnapshot) {
         if(!i) await fault.pause?.();
       }
       decoder.end();
+      // 16 prompt tokens in two batches, then two rounds.
+      const step={draft:3,draftMs:1,targetMs:2,commitMs:1,headMs:.5,submitMs:.1,waitMs:1,tailMs:.4,syncMs:.5,hashMs:.1,ms:5,proposals:[7001,7002,7003]};
       const drained=await route;
       await fault.afterDrain?.();
-      return {route:drained,...(fault.coverage&&{coverage:fault.coverage})};
+      return {route:drained,...(fault.coverage&&{coverage:fault.coverage}),report:{promptTokens:16,generatedTokens:6,stop:'cap',firstTokenMs:20,wallMs:40,hashMs:.2,
+        tokens:[7000,7001,7002,7003,7004,7005],text:'private words',steps:[{...step,accepted:0,committed:1,trimmed:3},{...step,accepted:3,committed:4,trimmed:0}]}};
     }
   });
 }
@@ -708,7 +713,7 @@ async function flashLab(t,fault={},options={formats:{wan:'int8',lan:'float32'}},
     assert.fail('Flash worker did not get '+wanted+'\n'+l.logs.slice(-8).join('\n'));
   };
   const logged=async pattern=>{for(let i=0;i<1000;i++) {if(l.logs.some(x=>pattern.test(x))) return;await delay(10);}assert.fail('No line '+pattern+'\n'+l.logs.slice(-8).join('\n'));};
-  return {...l,id,calls,said,flashSocket,dropFlash,save,worker,runFlash:run,ready,logged,fingerprint,route,local};
+  return {...l,id,calls,said,fault,flashSocket,dropFlash,save,worker,runFlash:run,ready,logged,fingerprint,route,local};
 }
 
 function relaySnapshot() {
@@ -922,10 +927,63 @@ test('Flash peer links retain both stages on opt-out, failed rendezvous or faile
   }
 });
 
+async function checkAutoFlashReport(l,session,direct,seen) {
+  // Each host keeps its own filenames. Match complete reports by request ID,
+  // even when two requests have the same timestamp or both use a warm route.
+  const reports=await Promise.all(['server','p620','lab'].map(async name=>{
+    const all=await flashReports(l,name,seen.size+1);
+    assert.equal(all.length,seen.size+1,name);
+    const fresh=all.filter(r=>!seen.has(r.id));
+    assert.equal(fresh.length,1,name);
+    return fresh[0];
+  }));
+  const [r,first,last]=reports;
+  assert.equal(r.text,first.text);
+  assert.equal(r.text,last.text);
+  assert.match(r.id,/^[a-f0-9]{16}$/);
+  seen.add(r.id);
+  assert.deepEqual([r.status,r.complete,r.missing],['ok',true,[]]);
+  assert.deepEqual(r.sites.map(s=>[s.site,s.status,s.gpus.length]),
+    session.sites.map((s,i)=>[i,'ok',s.cards.length]));
+  assert.doesNotMatch(r.text,/private words|This prompt belongs only on the coordinator|127\.0\.0\.1/);
+  const {promptTokens,outputTokens,upBytes,downBytes}=r.sites[0].result;
+  assert.deepEqual([promptTokens,outputTokens],[16,6]);
+  const full=flashBytes(false,'float32'),head=flashBytes(true,'float32');
+  const edge=(from,to)=>r.links.find(e=>e.from===from&&e.to===to);
+  const bytes=(from,to)=>{
+    const link=edge(from,to);
+    assert.ok(link,from+' to '+to);
+    return [link.format,link.sentBytes,link.receivedBytes];
+  };
+  const relay=direct?0:full;
+  assert.deepEqual([bytes(0,1),bytes(1,0),bytes(0,2),bytes(2,0)],[
+    ['float32',full,relay],['float32',relay,full],['float32',relay,head],['float32',head,relay]]);
+  assert.deepEqual([upBytes,downBytes],[full+relay,head+relay]);
+  if(direct) {
+    assert.equal(r.links.length,6);
+    for(const link of [edge(1,2),edge(2,1)]) {
+      assert.equal(link.path,'direct');
+      const start=link.rttMs?.start;
+      assert.ok(start?.n>0&&Number.isFinite(start.p50)&&start.p50>=0);
+    }
+    assert.deepEqual([bytes(1,2),bytes(2,1)],[['float32',full,0],['float32',0,full]]);
+    assert.match(render(r),/direct connection/);
+  } else {
+    assert.equal(r.links.length,5);
+    assert.equal(edge(1,2).path,'relay');
+    assert.match(render(r),/through the coordinator/);
+  }
+  // Count each physical transmission once. The relay marker has no bytes
+  // of its own, and a direct hop never increments the coordinator totals.
+  const wire=2*full+head+relay;
+  for(const key of ['sentBytes','receivedBytes']) assert.equal(sum(r.links.map(e=>e[key]??0)),wire);
+}
+
 // A newly connected worker offers capacity on its enrolled socket, without
 // needing an operator to exchange probes or prepare a per-site route file.
 test('Flash auto assigns both enrolled sites in the requested order and runs with direct links or a relay',async t=>{
   const snapshot=relaySnapshot(),calls=[],probes=[],routes=[],jobs=[],stop=new AbortController();
+  const seenReports=new Set();
   let capacity=24*GiB;
   const parts=flashParts(calls,{},snapshot),beating={everyMs:20,silentMs:2000};
   const pin='c'.repeat(64),prompt='This prompt belongs only on the coordinator.';
@@ -997,6 +1055,7 @@ test('Flash auto assigns both enrolled sites in the requested order and runs wit
         assert.equal(r.fingerprint,routes.at(-1).fingerprint);
         assert.equal(r.residency.reused,n===2);
         checkFlashPeerTraffic(r,answers.p620.at(-1),answers.lab.at(-1),direct,'float32');
+        await checkAutoFlashReport(l,routes.at(-1),direct,seenReports);
         // The loaded stages serve the second request without a new offer,
         // a coordinator reprobe of now-occupied memory, or another load.
         const observed={fingerprint:r.fingerprint,probes:probes.length,opens:calls.filter(x=>x.includes(' opens ')).length};
@@ -1011,6 +1070,127 @@ test('Flash auto assigns both enrolled sites in the requested order and runs wit
     assert.ok(count(routes[0])>count(routes[1])&&count(routes[1])>0);
     for(const id of ['coordinator','lab','p620']) assert.ok(probes.filter(site=>site===id).length>=(id==='coordinator'?2:4));
     assert.equal(l.sent.length,0,'Flash registration must not start a Nano transfer');
+  } finally {
+    stop.abort();
+    await limit(Promise.allSettled(jobs),15000);
+  }
+});
+
+test('Flash automatic four-host TLS mesh prepares standby links before warm inference',async t=>{
+  const snapshot=relaySnapshot(),calls=[],jobs=[],stop=new AbortController();
+  snapshot.sites.push({id:'extra',devices:[{...snapshot.sites[1].devices.pop(),id:'Vulkan0'}]});
+  const names=['p620','extra','lab'],pin='c'.repeat(64),beating={everyMs:20,silentMs:3000};
+  const parts=flashParts(calls,{},snapshot);
+  const probe=async c=>({snapshot:{...snapshot.sites.find(s=>s.id===c.site),manifestSha256:pin}});
+  const runFlash=(c,s,o,x)=>runFlashSite(c,s,o,{...x,...parts(c.site)});
+  const l=await lab(t,{server:{'peer-links':true},fault:{beating,flashProbe:probe,runFlash}});
+  const ids=[],links=[],note=PeerSite.prototype.note;
+  // Observe writes after the real peer TLS handshake and initial RTT sample.
+  // Neither an unused link nor an idle, prepared mesh may receive bulk data.
+  t.mock.method(PeerSite.prototype,'note',function(id,link,reason) {
+    if(link) {
+      const from=ids.indexOf(this.id)+1,to=ids.indexOf(id)+1;
+      const writes=[],tags=[],write=link.socket.write.bind(link.socket);
+      t.mock.method(link.socket,'write',function(b,...args) {
+        if(!isBeat(b)) {
+          writes.push(b.length);
+          tags.push(b.toString('latin1',0,4));
+        }
+        return write(b,...args);
+      });
+      links.push({from,to,link,writes,tags});
+    }
+    return note.call(this,id,link,reason);
+  });
+  const settings=join(l.root,'local.json'),trial=join(l.root,'trial.json');
+  await writeFile(settings,JSON.stringify({site:'coordinator',coordinator:true,modelDir:l.root,bin:l.root,
+    prompt:'Hello',outputTokens:16,manifestSha256:pin}));
+  await writeFile(trial,JSON.stringify({epoch:1,context:32768,rows:8,pipeline:12,format:'float32',include:names}));
+  let failure;
+  const waitFor=async fn=>{
+    for(let i=0;i<2500;i++) {
+      if(failure) throw failure;
+      if(fn(l.server.status())) return;
+      await delay(10);
+    }
+    assert.fail('Flash mesh timeout\n'+l.logs.slice(-12).join('\n'));
+  };
+  const pairs=['12','13','21','23','31','32'];
+  const verifyMesh=(mesh,idle)=>{
+    assert.deepEqual(mesh.map(({from,to})=>''+from+to).sort(),pairs);
+    for(const {link,from,to,writes,tags} of mesh) {
+      if(idle) assert.equal(link.lost,false);
+      if(idle||Math.abs(from-to)>1) assert.deepEqual(writes,[],from+' to '+to);
+      else {
+        const drained=tags.indexOf('FLE1'),probe=tags.findIndex(t=>t==='FEP1'||t==='FEA1');
+        assert.ok(drained>=0&&probe>drained,'expected probes only after drain on '+from+' to '+to);
+        assert.ok(writes.slice(probe).some(n=>n>1000),'missing active probe on '+from+' to '+to);
+      }
+    }
+  };
+  try {
+    for(const site of names) ids.push(await l.enroll(site,'Vulkan0',{'sync-only':false,'enroll-only':true}));
+    for(const site of names) {
+      const state=join(l.root,site);
+      const config={site,coordinator:false,modelDir:state,bin:state,manifestSha256:pin,peerLinks:true};
+      const job=connectFlash({state,config,keep:true,signal:stop.signal},
+        {probe,run:runFlash,beating,marks:async()=>undefined,peerOptions:{address6:()=>undefined},log:x=>l.logs.push(x)});
+      job.catch(e=>{failure??=e;});
+      jobs.push(job);
+    }
+    await waitFor(s=>s.flashOffers?.length===3);
+    const seen=new Set();
+    for(const n of [1,2]) {
+      const out=join(l.root,'mesh-'+n+'.json');
+      const ticket=await control(l.state,{command:'flash-auto',settings,trial,out,track:true});
+      await waitFor(s=>s.flashRun?.id===ticket.id&&s.flashRun.status!=='running');
+      assert.equal(l.server.status().flashRun.status,'completed',l.logs.slice(-12).join('\n'));
+      const result=JSON.parse(await readFile(out,'utf8'));
+      assert.equal(result.residency.reused,n===2);
+      assert.deepEqual(result.peerHops.map(h=>[h.from,h.to,h.mode]),[['p620','extra','direct'],['extra','lab','direct']]);
+      // The next six endpoints are ready before another command. Checking
+      // the very same sockets after the second request detects re-dialing.
+      await waitFor(s=>s.flash?.length===3&&s.flash.every(w=>w.status==='ready'&&w.peerSetup==='prepared'));
+      assert.equal(links.length,(n+1)*6);
+      verifyMesh(links.slice((n-1)*6,n*6),false);
+      verifyMesh(links.slice(n*6),true);
+      const reports=await Promise.all(['server',...names].map(async name=>{
+        const saved=await flashReports(l,name,n);
+        assert.equal(saved.length,n);
+        return saved.find(r=>!seen.has(r.id));
+      }));
+      const [r]=reports;
+      for(const copy of reports) assert.equal(copy.text,r.text);
+      seen.add(r.id);
+      assert.deepEqual([r.status,r.complete,r.missing,r.sites.length],['ok',true,[],4]);
+      for(const e of r.links.filter(e=>!e.from)) {
+        assert.deepEqual([e.rttMs.start.n,e.rttMs.end.n],[5,3]);
+        if(e.to===2) {
+          assert.deepEqual([e.sentBytes,e.receivedBytes,e.batchBytes,e.upMbps,e.downMbps],[0,0,null,null,null]);
+        } else assert.ok(e.upMbps>0&&e.downMbps>0);
+      }
+      const edges=r.links.filter(e=>e.from&&e.to);
+      assert.deepEqual(edges.map(e=>''+e.from+e.to).sort(),pairs);
+      for(const e of edges) {
+        assert.equal(e.path,'direct');
+        assert.ok(Number.isFinite(e.rttMs.start.p50));
+        if(Math.abs(e.from-e.to)>1) {
+          assert.deepEqual([e.standby,e.sentBytes,e.receivedBytes,e.rttMs.start.n],[true,0,0,1]);
+          assert.deepEqual([e.rttMs.end,e.batchBytes,e.upMbps,e.downMbps],[null,null,null,null]);
+        } else {
+          assert.ok(!e.standby);
+          assert.deepEqual([e.rttMs.start.n,e.rttMs.end.n],[5,3]);
+          assert.ok(e.upMbps>0&&e.downMbps>0&&Number.isFinite(e.rttMs.end.p50));
+          assert.equal(e.batchBytes,flashCodec.wireSize(8,false,'float32'));
+          const full=flashBytes(false,'float32');
+          assert.deepEqual([e.sentBytes,e.receivedBytes],e.from<e.to?[full,0]:[0,full]);
+          const back=edges.find(other=>other.from===e.to&&other.to===e.from);
+          assert.deepEqual([e.rttMs,e.upMbps,e.downMbps],[back.rttMs,back.downMbps,back.upMbps]);
+        }
+      }
+    }
+    for(const id of ids) await control(l.state,{command:'release',id});
+    await limit(Promise.all(jobs),15000);
   } finally {
     stop.abort();
     await limit(Promise.allSettled(jobs),15000);
@@ -1648,4 +1828,219 @@ test('shutdown waits for Flash startup to release its resources',async t=>{
   await limit(closing,10000);
   assert.equal(l.server.status().flashRun.status,'failed');
   assert.ok(l.calls.some(x=>x.startsWith('coordinator closes')));
+});
+
+// ---- The end report of a Flash request ----
+const flashReports=async(l,name,wanted=1)=>{
+  const dir=join(l.root,name,'reports');
+  for(let i=0;i<500;i++) {
+    const found=await reportFiles(dir),all=await Promise.all(found.map(f=>loadReport(f).catch(()=>null)));
+    if(found.length>=wanted&&all.every(r=>r&&!r.missing.some(m=>m.reason==='pending'))) return Promise.all(found.map(async f=>({text:await readFile(f,'utf8'),...await loadReport(f)})));
+    await delay(10);
+  }
+  assert.fail('Missing Flash reports\n'+l.logs.slice(-8).join('\n')+(l.said??[]).slice(-8).join('\n'));
+};
+const coordinatorState=()=>'server';
+
+test('after a Flash request both sites save and print the same report, without text or token ids',async t=>{
+  const l=await flashLab(t,{stage:async(name,d,seq)=>{if(name==='lab'&&d.firstLayer>6&&seq===3) await delay(d.lastLayer===36?1100:1);}});
+  const stop=new AbortController(),job=l.worker({},'one',{keep:true,signal:stop.signal,onResult:async()=>{}});
+  for(const n of [1,2]) {
+    await l.ready();
+    const done=await l.runFlash();
+    await l.logged(/Finished Flash session/);
+    const [ours,theirs]=[(await flashReports(l,coordinatorState(l),n)).at(-1),(await flashReports(l,'one',n)).at(-1)];
+    assert.equal(ours.text,theirs.text);
+    assert.equal(ours.status,'ok');
+    assert.equal(ours.complete,true);
+    assert.doesNotMatch(ours.text,/private words|700\d|Hello|127\.0\.0\.1/);
+    // The local result of the coordinator keeps its tokens.
+    assert.match(JSON.stringify(await done()),/7005/);
+    const {speed,rounds,workers,pauses}=ours.summary;
+    assert.equal(speed.firstTokenMs,20);
+    assert.equal(speed.outputTokensPerSecond,250);
+    assert.equal(rounds.tokensPerRound,2.5);
+    assert.equal(rounds.p99Ms,5);
+    assert.deepEqual(rounds.acceptance.map(a=>[a.offered,a.accepted]),[[2,1],[2,1],[2,1]]);
+    // One card here and ten there, more than a Nano site can have.
+    assert.deepEqual(workers.map(w=>w.index),Array.from({length:11},(_,i)=>i));
+    for(const w of workers) for(const phase of ['prompt','output']) {
+      assert.equal(w[phase].batches,2);
+      assert.equal(w[phase].gpuMs.p50,.25);
+      assert.ok(w[phase].pipeMs.n===2&&w[phase].idleMs);
+    }
+    const slow=pauses.find(p=>p.seq===3);
+    assert.equal(slow.waitedFor,'pipe of W10');
+    assert.ok(slow.waitedMs>=1000&&slow.rows===4&&slow.output&&slow.firstWithRows);
+    const [link,back]=ours.links;
+    assert.deepEqual([link.format,link.network.class,back.from,back.to],['int8','internet',1,0]);
+    assert.ok(link.rttMs.start.n===5&&link.rttMs.end.n===3&&link.upMbps>0);
+    assert.equal(link.sentBytes,2*flashCodec.wireSize(8,false,'int8')+2*flashCodec.wireSize(4,false,'int8'));
+    assert.equal(back.sentBytes,link.receivedBytes);
+    const moved=ours.sites[1].gpus.filter(g=>g.moved);
+    assert.equal(ours.sites[1].options.request,n===1?null:2);
+    // The coordinator keeps its stage too, and still describes it.
+    const {resident,request,reused}=ours.sites[0].options;
+    assert.deepEqual([resident,request,reused],[true,n,n===2]);
+    assert.equal(ours.sites[0].gpus[0].totalBytes>0,true);
+    assert.equal(l.calls.filter(c=>/^coordinator opens/.test(c)).length,1);
+    assert.ok(moved.every(g=>g.moved.to!==g.index));
+    const printed=l.said.join('\n');
+    assert.ok(printed.includes(render(ours)),printed);
+    assert.ok(l.logs.join('\n').includes(render(ours)));
+    assert.match(render(ours),/First token after 0\.02 s[\s\S]*Pauses of 1 s or more: [\s\S]*Waited for pipe of W10/);
+  }
+  stop.abort();
+  await limit(job,15000);
+});
+
+test('a Flash request that fails on either site leaves a report with the reason on both',async t=>{
+  let where;
+  const l=await flashLab(t,{stage:(name,d,seq)=>{if(where==='worker'&&name==='lab'&&d.firstLayer>6&&seq===3) throw Error('Unexpected EOF in expert channel');},
+    drive:()=>{if(where==='decoder') throw Object.assign(Error('Decoder exited: secret words'),{part:'decoder'});}});
+  let job=l.worker({},'one',{keep:true});
+  await l.ready();
+  where='decoder';
+  await l.runFlash();
+  await l.logged(/Flash session failed. Decoder exited/);
+  let ours=(await flashReports(l,coordinatorState(l)))[0],theirs=(await flashReports(l,'one'))[0];
+  assert.equal(ours.text,theirs.text);
+  assert.deepEqual([ours.status,ours.complete,ours.sites[0].error.reason,ours.sites[1].status,ours.sites[1].error.reason],['failed',true,'decoder-exited','stopped','other-site']);
+  assert.doesNotMatch(ours.text,/secret/);
+  // The worker heard why, kept its cards and is back.
+  assert.ok(l.said.some(x=>/The decoder on the coordinator failed/.test(x)));
+  await l.ready();
+  where='worker';
+  await l.runFlash();
+  await assert.rejects(limit(job,15000),/Unexpected EOF/);
+  await l.logged(/Flash session failed. The other GPU site failed/);
+  [ours,theirs]=[(await flashReports(l,coordinatorState(l),2))[1],(await flashReports(l,'one',2))[1]];
+  assert.equal(ours.text,theirs.text);
+  assert.deepEqual([ours.sites[0].error.reason,ours.sites[1].error.reason],['other-site','worker-exited']);
+  assert.ok(ours.sites[1].error.worker>1);
+  assert.match(render(ours),/Error on site 1 .*worker exited, worker W\d/);
+  // Ctrl+C on the worker during a request.
+  where=undefined;
+  const pause=Promise.withResolvers(),stop=new AbortController();
+  l.fault.pause=()=>pause.promise;
+  l.fault.exits=[];
+  job=l.worker({},'one',{keep:true,signal:stop.signal});
+  await l.ready();
+  await l.runFlash();
+  await l.ready('running');
+  await delay(200);
+  stop.abort();
+  // In a terminal it reaches the native workers too. They exit while the report is on its way.
+  for(const ms of [1,3,10]) setTimeout(()=>l.fault.exits.forEach(exit=>exit()),ms);
+  setTimeout(()=>pause.resolve(),100);
+  await limit(job,15000);
+  [ours,theirs]=[(await flashReports(l,coordinatorState(l),3))[2],(await flashReports(l,'one',3))[2]];
+  assert.equal(ours.text,theirs.text);
+  assert.deepEqual([ours.sites[0].error.reason,ours.sites[1].status,ours.sites[1].error.reason],['other-site','stopped','stopped']);
+  // A revoked worker is on its way out before the report of its request is shared.
+  const held=Promise.withResolvers();
+  l.fault.pause=()=>held.promise;
+  for(let i=0;i<500&&l.server.status().flash?.length;i++) await delay(10);
+  job=l.worker({},'one',{keep:true});
+  const outcome=job.then(()=>null,e=>e);
+  await l.ready();
+  await l.runFlash();
+  await l.ready('running');
+  await delay(200);
+  const revoked=control(l.state,{command:'revoke',id:l.id});
+  await l.ready('leaving');
+  held.resolve();
+  assert.match(await limit(revoked,10000),/^Revoked/);
+  assert.match((await limit(outcome,15000)).message,/revoked this enrollment/);
+  [ours,theirs]=[(await flashReports(l,coordinatorState(l),4))[3],(await flashReports(l,'one',4))[3]];
+  assert.equal(ours.text,theirs.text);
+  assert.deepEqual([ours.complete,ours.sites.map(s=>[s.status,s.error.reason])],[true,[['stopped','stopped'],['stopped','other-site']]]);
+});
+
+test('a lost Flash connection, or a site without reports, leaves each its own report',async t=>{
+  const pause=Promise.withResolvers(),fault={};
+  const l=await flashLab(t,fault);
+  let stop=new AbortController(),job=l.worker({},'one',{keep:true,signal:stop.signal,reports:false});
+  await l.ready();
+  await l.runFlash();
+  await l.logged(/Finished Flash session/);
+  let [ours]=await flashReports(l,coordinatorState(l));
+  assert.deepEqual([ours.status,ours.missing],['ok',[{site:1,reason:'not-offered'}]]);
+  assert.deepEqual(await reportFiles(join(l.root,'one','reports')),[]);
+  stop.abort();
+  await limit(job,15000);
+  fault.pause=()=>pause.promise;
+  stop=new AbortController();
+  job=l.worker({},'one',{keep:true,signal:stop.signal});
+  await l.ready();
+  await l.runFlash();
+  await l.ready('running');
+  await delay(300);
+  l.dropFlash();
+  setTimeout(()=>pause.resolve(),100);
+  ours=(await flashReports(l,coordinatorState(l),2))[1];
+  const [theirs]=await flashReports(l,'one');
+  for(const [r,site] of [[ours,1],[theirs,0]]) assert.deepEqual([r.status,r.missing[0].site,r.missing[0].reason,r.sites[0].error.reason],['failed',site,'connection-lost','connection-lost']);
+  assert.ok(theirs.summary.workers.some(w=>w.prompt));
+  assert.match(render(theirs),/GPU workers, prompt and output/);
+  stop.abort();
+  await limit(job,15000);
+});
+
+test('with a Flash relay every site saves the same report, with the times and the link of each worker',async t=>{
+  let bad=false;
+  const l=await flashLab(t,{server:{'local-peer':host},stage:(name,d,seq)=>{if(bad&&name==='p620'&&seq===3) throw Error('Card lost');}},
+    {relay:true,formats:{lan:'float32',wan:'int8'}},{},relaySnapshot());
+  const two=await l.enroll('two','Vulkan0',{'internet-peer':host}),stop=new AbortController(),names=['one','two'];
+  const start=reports=>[l.worker({},'one',{keep:true,signal:stop.signal}),l.worker({site:'p620'},'two',{keep:true,signal:stop.signal,reports})];
+  const all=async n=>{
+    const found=await Promise.all(['server',...names].map(async name=>(await flashReports(l,name,n)).at(-1)));
+    for(const r of found) assert.equal(r.text,found[0].text);
+    assert.doesNotMatch(found[0].text,/private words|700\d|Hello|127\.0\.0\.1/);
+    return found[0];
+  };
+  let jobs=start();
+  try {
+    await Promise.all([l.ready(),l.ready('ready',two)]);
+    await l.runFlash();
+    await l.logged(/Finished Flash session/);
+    const r=await all(1),bytes=(tail,format)=>sum([8,8,4,4].map(rows=>flashCodec.wireSize(rows,tail,format)));
+    assert.deepEqual([r.status,r.complete,r.sites.map(p=>[p.site,p.role,p.status,p.gpus.length])],
+      ['ok',true,[[0,'coordinator','ok',1],[1,'worker','ok',9],[2,'worker','ok',1]]]);
+    assert.deepEqual(r.summary.workers.map(w=>[w.index,w.prompt.batches,w.output.batches]),Array.from({length:11},(_,i)=>[i,2,2]));
+    // Both ends count the same bytes. The middle site returns every row.
+    const link=(from,to)=>{const x=r.links.find(k=>k.from===from&&k.to===to);return [x.network.class,x.format,x.sentBytes,x.receivedBytes];};
+    const full=bytes(false,'float32'),packed=bytes(false,'int8'),head=bytes(true,'int8');
+    assert.deepEqual([link(0,1),link(1,0),link(0,2),link(2,0)],
+      [['local','float32',full,full],['local','float32',full,full],['internet','int8',packed,head],['internet','int8',head,packed]]);
+    assert.deepEqual([r.links.length,r.links.find(k=>k.from===1&&k.to===2).path],[5,'relay']);
+    for(const to of [1,2]) assert.ok(r.links.find(k=>k.from===0&&k.to===to).rttMs.end);
+    assert.deepEqual([r.sites[0].result.upBytes,r.sites[0].result.downBytes],[full+packed,full+head]);
+    for(const p of ['worker W1','worker W10','links']) assert.ok(Number.isFinite(r.summary.rounds.partsMs[p]),p);
+    assert.match(render(r),/through the coordinator/);
+    // A card of one worker fails: the coordinator and the other worker learn it.
+    bad=true;
+    await Promise.all([l.ready(),l.ready('ready',two)]);
+    await l.runFlash();
+    await l.logged(/Flash session failed/);
+    const failed=await all(2);
+    assert.deepEqual([failed.complete,failed.sites.map(p=>[p.status,p.error?.reason,p.error?.worker??null])],
+      [true,[['failed','other-site',null],['stopped','other-site',null],['failed','other',10]]]);
+    bad=false;
+    stop.abort();
+    await limit(Promise.allSettled(jobs),15000);
+  } finally {stop.abort();await limit(Promise.allSettled(jobs),15000);}
+});
+
+test('one Flash relay worker without reports is missing in the report of the others',async t=>{
+  const l=await flashLab(t,{},{relay:true,format:'float32'},{},relaySnapshot()),two=await l.enroll('two');
+  const jobs=[l.worker({},'one',{reports:false}),l.worker({site:'p620'},'two')];
+  await Promise.all([l.ready(),l.ready('ready',two)]);
+  await l.runFlash();
+  await limit(Promise.all(jobs),15000);
+  await l.logged(/Finished Flash session/);
+  const [[ours],[theirs]]=await Promise.all(['server','two'].map(n=>flashReports(l,n)));
+  assert.equal(ours.text,theirs.text);
+  assert.deepEqual([ours.status,ours.complete,ours.missing,ours.sites.map(p=>p.site)],['ok',false,[{site:1,reason:'not-offered'}],[0,2]]);
+  assert.deepEqual(await reportFiles(join(l.root,'one','reports')),[]);
 });

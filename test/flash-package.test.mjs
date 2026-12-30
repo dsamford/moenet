@@ -162,6 +162,8 @@ test('the listed files and their imports are enough to start the Flash command',
     if(name.endsWith('.mjs')) for(const [,to] of data.toString().matchAll(/(?:\bfrom\s*|\bimport\s*\(?\s*)['"](\.[^'"]+\.mjs)['"]/g))
       todo.push(posix.join(posix.dirname(name),to));
   }
+  for(const file of ['docs/gpu-telemetry.md','tools/gpu-report.mjs','runtime/wan/flash-report.mjs','runtime/wan/flash-edge-report.mjs'])
+    assert.ok(done.has(file),'missing report dependency '+file);
   const {stdout}=await promisify(execFile)(process.execPath,['tools/flash-trial.mjs','--help'],{cwd:root});
   assert.match(stdout,/flash-trial.mjs probe/);
   const cli=await promisify(execFile)(process.execPath,['tools/gpu-cli.mjs','flash','--help'],{cwd:root});
