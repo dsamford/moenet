@@ -318,7 +318,7 @@ The local list and the run report say `self-tested here` or `known card`. The se
 
 ### A 16 GB card
 
-An RTX 4090 with the rest of its memory occupied stood in for a 16 GB card. With 15,800 MiB free and 32,768 positions it ran 7 or 8 consecutive layers, and 9 were refused before loading. With 14,600 MiB free, as beside a desktop, it ran 7 and refused 8. The estimate for 7 layers is about 12.9 GiB, or 13.2 GiB with the tail. The planner uses the memory that is free when a session starts, so close other GPU programs first. One 16 GB card cannot be the only worker: it would have to hold 14 layers.
+An RTX 4090 with the rest of its memory occupied stood in for a 16 GB card. With 15,800 MiB free and 32,768 positions it ran 7 or 8 consecutive layers, and 9 were refused before loading. With 14,600 MiB free, as beside a desktop, it ran 7 and refused 8. The estimate for 7 layers is about 12.9 GiB, or 13.2 GiB with the tail. The planner uses the memory that is free when a session starts, so close other GPU programs first. With the four segment files one worker card has to hold 14 layers, so a 16 GB card needs a second one beside it. With [layer files](layer-files.md) it can hold as few as fit, but the coordinator's GPUs must have room for the rest: one 32 GB coordinator cannot hold 20 layers.
 
 ### A worker on Windows
 
