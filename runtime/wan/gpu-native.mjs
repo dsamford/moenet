@@ -237,7 +237,7 @@ export function peerWorkers(value,devices,profile) {
     if(!backends.includes(w.backend)||!word(w.path)||!['int8','nvfp4'].includes(w.experts)||!word(w.arch)||
        (w.driver!==''&&!word(w.driver))||!hash(w.sha256?.worker)||!hash(w.sha256?.library)) throw Error('Invalid native GPU worker');
     return workerSummary({...w,sha256:{worker:w.sha256.worker,library:w.sha256.library},
-      tested:Object.hasOwn(testedWords,w.tested)?w.tested:undefined});
+      tested:typeof w.tested==='string'&&Object.hasOwn(testedWords,w.tested)?w.tested:undefined});
   });
   return checkedWorkers(workers,profile);
 }

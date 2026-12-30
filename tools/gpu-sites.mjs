@@ -73,6 +73,8 @@ function inspectDevices(inventory,config,plan,platform,workers) {
     if(!budgets) return {id:device,card,freeBytes:gpu.freeBytes,totalBytes:gpu.totalBytes,...(vramLimitBytes!==null&&{vramLimitBytes})};
     // Now the chip is known, so its own reserve replaces the general one.
     const worker=workers?.find(w=>w.id===device);
+    if(worker?.pci&&(worker.pci!==pciAddress(gpu.deviceId)||worker.pciId!==gpu.pciId||worker.driverVersion!==gpu.driverVersion))
+      throw Error('Native GPU binding changed on '+device);
     const {index,runtimeBytes}=budgets[i],estimatedVramBytes=budgets[i].estimatedVramBytes+(runtimeBytes===undefined||!worker?0:runtimeReserve(worker)+(budgets[i].draftScratchBytes??0)-runtimeBytes);
     if(!Number.isSafeInteger(estimatedVramBytes)||estimatedVramBytes<1)
       throw Error('Invalid VRAM estimate on '+device);
@@ -158,6 +160,22 @@ async function probeInventory(config,plan,workers) {
 // missing library, card or kernel path is an error, never another worker.
 export function localWorkers(config) {
   return resolveWorkers(config,async()=>(await deviceMemory(await vulkanInventory())).devices);
+}
+
+// Keep the physical bindings local. The public worker summary cannot distinguish
+// two cards of the same model or an OS driver change. Re-resolve the native
+// ordinals after the peer handshake and shard checks, without running a test.
+export function nativeLaunchGuard(registered,file,resolve=localWorkers,check=testCards) {
+  const snapshot=list=>list.filter(isNative).map(({tested,...w})=>w);
+  const expected=registered&&snapshot(registered);
+  return async(config,natives)=>{
+    const planned=snapshot(Object.values(natives??{}));
+    if(expected&&!isDeepStrictEqual(expected,planned)) throw Error('Native GPU binding changed since this site connected');
+    if(!planned.length) return;
+    const current=snapshot(await resolve(config));
+    if(!isDeepStrictEqual(planned,current)) throw Error('Native GPU binding changed since preflight');
+    await check(current,file,{mayTest:false});
+  };
 }
 
 // Probe before deciding the partition. A valid split may exist even if the
@@ -419,7 +437,9 @@ async function siteRun(values,channel,recorder,use) {
   let localGpuAtLaunch;
   site.beforeLaunch=async()=>{
     await channel?.cache?.recheck();
-    localGpuAtLaunch=await use.inventory(config,plan,workers);
+    const verify=channel?.verifyLocal??nativeLaunchGuard(undefined,join(config.tls,'self-test.local.json'));
+    await verify(config,site.natives);
+    localGpuAtLaunch=await use.inventory(config,plan,workers.map(w=>site.natives?.[w.id]??w));
     if(channel?.localPci) bindPoolCards(site,localGpuAtLaunch,config.linuxDevices,channel.localPci);
     for(const g of localGpuAtLaunch) recorder?.gpu(g.worker,{freeAtLaunchBytes:g.freeBytes});
     console.error(JSON.stringify({site:config.site,gpu:localGpuAtLaunch,preLaunch:'passed'}));

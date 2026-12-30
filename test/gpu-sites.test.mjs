@@ -73,8 +73,13 @@ test('preflight rejects device substitutions and insufficient available memory',
   for(const site of ['windows','linux']) {
     const cfg={site,windowsDevice:'Vulkan0',linuxDevices:['Vulkan0']};
     const entry={id:'Vulkan0',name:plan.sites[site].gpu,type:'GPU',freeBytes:30*2**30,totalBytes:32*2**30};
-    const check=patch=>checkInventory({kind:'moenet-vulkan-info-v1',devices:[{...entry,...patch}]},cfg,plan,site==='windows'?'win32':'linux');
+    const check=(patch,workers)=>checkInventory({kind:'moenet-vulkan-info-v1',devices:[{...entry,...patch}]},cfg,plan,site==='windows'?'win32':'linux',workers);
     assert.equal(check({})[0].id,'Vulkan0');
+    const privateGpu={deviceId:'0000:05:00.0',pciId:'10de:2c02',driverVersion:'611.00'};
+    const native=[{id:entry.id,pci:privateGpu.deviceId,pciId:privateGpu.pciId,driverVersion:privateGpu.driverVersion}];
+    assert.equal(check(privateGpu,native)[0].id,'Vulkan0');
+    for(const change of [{deviceId:'0000:06:00.0'},{pciId:'10de:9999'},{driverVersion:'611.01'}])
+      assert.throws(()=>check({...privateGpu,...change},native),/binding changed/);
     for(const patch of [{name:'software'},{type:'IGPU'},{freeBytes:1024},{id:'Vulkan3'}])
       assert.throws(()=>check(patch));
   }

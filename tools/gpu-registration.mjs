@@ -13,7 +13,7 @@ import {join,relative,resolve} from 'node:path';
 import {createAuthority,createWorkerRequest,verifyWorkerRequest,approveWorker,installWorker} from './gpu-setup.mjs';
 import {siteConfig,gpuPlan,gpuRows,gpuDraftMode,gpuDraftSelection,localVramLimits,chooseGpuLayout} from './gpu-plan.mjs';
 import {qualitySuiteVersion,validateQualityCase} from './quality-cases.mjs';
-import {runSite,placementDevices,localWorkers} from './gpu-sites.mjs';
+import {runSite,placementDevices,localWorkers,nativeLaunchGuard} from './gpu-sites.mjs';
 import {isNative,layerTime,measuredLayers,peerWorkers,siteChoice,workerLabel,workerSummary} from '../runtime/wan/gpu-native.mjs';
 import {requireTimings} from '../runtime/wan/gpu-cards.mjs';
 import {testCards} from '../runtime/wan/gpu-selftest.mjs';
@@ -279,6 +279,7 @@ export async function startServer(opts,{modelRoot=join(home,'models','phase0'),s
     decoderDirectory(true);
     draftKernels();
   }
+  const verifyLocal=nativeLaunchGuard(resolved,join(state,'self-test.local.json'),resolveLocal,testLocal);
   const layerMs=await siteTimes(state,resolved,opts['layer-ms'],time,log);
   if(!existsSync(tls)) await createAuthority(tls);
   const keys=await credentials(tls,'coordinator');
@@ -619,7 +620,7 @@ export async function startServer(opts,{modelRoot=join(home,'models','phase0'),s
         return {...next,requestedAt:performance.now()};
       }
       for(;;) {
-        const channel={socket,read,cache,placement,choice:elastic?{...choice,linuxDevices:current.activeDevices}:choice,
+        const channel={socket,read,cache,verifyLocal,placement,choice:elastic?{...choice,linuxDevices:current.activeDevices}:choice,
           ...(elastic&&{linuxDevices:current.activeDevices}),...(layers&&{layerFiles:true,windowsWorkers}),workers,peerWorkers:remoteWorkers,returnMode:activeReturn,layerCounts:placement?.layerCounts,
           transfer:current.requests?null:current.transfer,requestedAt,placementMs:performance.now()-requestedAt,
           capacity,warmPrefix,rows,pipeline,draftMode,resident,completed:current.requests,review:current.review,
@@ -840,6 +841,7 @@ export async function joinServer(opts,{receiveFiles=receiveLayers,receiveLayer=r
   const local={site:'linux',profile,linuxDevices:request.linuxDevices,...choice};
   siteChoice(local);
   const resolved=opts['allow-inference']&&!elastic?await testLocal(await resolveLocal(local),join(state,'self-test.local.json'),{log}):undefined,workers=resolved?.map(workerSummary);
+  const verifyLocal=nativeLaunchGuard(resolved,join(state,'self-test.local.json'),resolveLocal,testLocal);
   const layerMs=await siteTimes(state,resolved,opts['layer-ms'],time,log);
   const capFile=join(state,'vram.local.json'),timesFile=join(state,'layer-ms.local.json');
   // A pool may include newly arrived or temporarily absent device IDs.
@@ -1018,7 +1020,7 @@ export async function joinServer(opts,{receiveFiles=receiveLayers,receiveLayer=r
         log('Routed layers '+layerCounts.join('/'));
       }
       const result=await run({config:file,execute:true,tokens:task.tokens},
-        {socket,read,cache,choice:selection?.choice??choice,workers:selection?.workers??workers,
+        {socket,read,cache,verifyLocal,choice:selection?.choice??choice,workers:selection?.workers??workers,
           ...(elastic&&{linuxDevices:active,localPci:selection.pci}),...(layers&&{layerFiles:true,windowsWorkers}),layerCounts,returnMode,capacity,warmPrefix,rows,pipeline,draftMode,resident,rebalance:reviewEnabled?rebalance:undefined,
           report:runReports(opts,state,accepted.report===1,true),link,legacyLinkReport:accepted.report===1&&accepted.link!==1});
       if(!result?.reload) break;
