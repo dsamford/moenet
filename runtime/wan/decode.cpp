@@ -24,6 +24,10 @@ extern "C" __declspec(dllimport) size_t moenet_cache_bytes(const llama_context *
 #include <stdexcept>
 #include <memory>
 #include <deque>
+#include <condition_variable>
+#include <mutex>
+#include <thread>
+#include "best-score.hpp"
 
 extern "C" __declspec(dllimport) void moenet_segments(int);
 extern "C" __declspec(dllimport) bool moenet_returns_head();
@@ -56,6 +60,7 @@ tokens propose(const tokens &history,int k) {
 
 #include "mtp.hpp"
 #include "wan-history.hpp"
+#include "digest.hpp"
 
 // Coordinator blocks before the chain, in their own context. Blocks after the
 // chain use the main context. Both advance through the same positions in order,
@@ -123,9 +128,10 @@ struct Engine {
     const llama_vocab *vocab;
     int n_vocab;
     Mtp *head;
-    std::ostringstream hashes;
+    Digests digests;
     Split *split=nullptr;
     bool audit=false;
+    double hash_ms=0;
     void decode(tokens &xs,bool all,int position) {
         if(split) split->submit(xs,position);
         finish(xs,all,position);
@@ -201,23 +207,15 @@ struct Engine {
     llama_token best(int i,std::ostringstream *prefix=nullptr) {
         const float *scores=llama_get_logits_ith(ctx,i);
         require(scores!=nullptr,"target logits unavailable");
-        int pick=0;
-        for(int i=0;i<n_vocab;i++){
-            require(std::isfinite(scores[i]),"non-finite target logit");
-            if(scores[i]>scores[pick]) pick=i;
-        }
+        const int pick=best_score(scores,n_vocab);
+        require(pick>=0,"non-finite target logit");
         // One full FP32 digest per committed output, including the correction
         // and the next pass after a rollback. Never hash the untrusted tail.
         if(audit) {
-            unsigned char digest[32];
-            auto data=reinterpret_cast<PUCHAR>(const_cast<float *>(scores));
-            require(BCryptHash(BCRYPT_SHA256_ALG_HANDLE,nullptr,0,data,ULONG(n_vocab*sizeof(float)),
-                               digest,sizeof(digest))>=0,"target logit hash failed");
-            auto &stream=prefix?*prefix:hashes;
-            if(!prefix && hashes.tellp()>0) hashes<<',';
-            stream<<'"'<<std::hex<<std::setfill('0');
-            for(auto v:digest) stream<<std::setw(2)<<unsigned(v);
-            stream<<'"'<<std::dec;
+            const auto start=Clock::now();
+            if(prefix) *prefix<<'"'<<score_digest(scores,n_vocab)<<'"';
+            else digests.add(scores,n_vocab);
+            hash_ms+=ms(start);
         }
         return pick;
     }
@@ -235,8 +233,8 @@ struct Engine {
         }
         require(probe?(int(oracle.size())==cap && cap==14):oracle.empty(),"invalid recovery fixture");
         audit=head!=nullptr;
-        hashes.str("");
-        hashes.clear();
+        double digest_ms=0;
+        digests.take(digest_ms);
         require(k>=0 && k<=16 && cap>=2 && cap<=4096 && !str.empty() &&
                 str.size()<=moenet_native::max_prompt_bytes && str.find_first_of("\r\n")==std::string::npos,
                 "invalid input");
@@ -313,6 +311,8 @@ struct Engine {
             const auto quote=responsive?estimator.responsive(cost):online?estimator.quote(cost):OnlineCost::Quote{};
             const auto *price=online?&quote.price:net?&cost:nullptr;
             const double prior_drafts=learned?head->draft_ms:0;
+            const double prior_parts[]={split?split->head_ms:0,split?split->submit_ms:0,split?split->wait_ms:0,
+                                        split?split->tail_ms:0,head?head->sync_ms:0,hash_ms};
             const auto *record=forced?&tape.at(step):nullptr;
             tokens guess;
             int64_t lookup_us=0;
@@ -424,6 +424,10 @@ struct Engine {
                 // rollback intervals. s.ms also includes scoring and hashing.
                 steps<<std::setprecision(12)<<"\"draftMs\":"<<(head->draft_ms-prior_drafts)
                      <<",\"targetMs\":"<<(target_us/1000.0)<<",\"commitMs\":"<<commit_ms<<",";
+                // Parts of targetMs (the first four), of commitMs, and of the rest of ms.
+                if(split) steps<<"\"headMs\":"<<(split->head_ms-prior_parts[0])<<",\"submitMs\":"<<(split->submit_ms-prior_parts[1])
+                     <<",\"waitMs\":"<<(split->wait_ms-prior_parts[2])<<",\"tailMs\":"<<(split->tail_ms-prior_parts[3])
+                     <<",\"syncMs\":"<<(head->sync_ms-prior_parts[4])<<",\"hashMs\":"<<(hash_ms-prior_parts[5])<<",";
             }
             if(online) {
                 const auto draft_us=std::llround(1000*(head->draft_ms-prior_drafts));
@@ -452,6 +456,7 @@ struct Engine {
                  <<std::setprecision(12)<<(elapsed_us/1000.0)<<"}";
             ++step;
         }
+        const auto hashes=digests.take(digest_ms);
         const double elapsed=ms(start);
         if(timing) std::fprintf(stderr,"MOENET_GPU_GENERATED %zu WALL_MS %.3f DRAFT_MS %.3f SYNC_MS %.3f\n",
             out.size(),elapsed,head->draft_ms,head->sync_ms);
@@ -465,11 +470,13 @@ struct Engine {
         require(length>=0,"detokenization failed");
         PROCESS_MEMORY_COUNTERS stats{};
         require(GetProcessMemoryInfo(GetCurrentProcess(),&stats,sizeof(stats))!=0,"memory accounting failed");
+        std::ostringstream listed;
+        for(size_t i=0;i<hashes.size();++i) listed<<(i?",":"")<<'"'<<hashes[i]<<'"';
         std::cout<<std::setprecision(10)<<"{";
         if(stage) std::cout<<"\"prefixes\":["<<prefixes.str()<<"],";
         if(net) std::cout<<"\"cost\":{\"fixedUs\":"<<cost.fixed_us<<",\"rowUs\":"<<cost.row_us
                         <<",\"baseUs\":"<<cost.base_us<<",\"extraUs\":"<<cost.extra_us<<"},";
-        if(head) std::cout<<"\"logitHashes\":["<<hashes.str()<<"],\"stop\":\""
+        if(head) std::cout<<"\"logitHashes\":["<<listed.str()<<"],\"hashMs\":"<<digest_ms<<",\"stop\":\""
             <<(llama_vocab_is_eog(vocab,out.back())?"eog":"cap")<<"\","
             <<"\"method\":\""<<(forced?"prefix-replay":use_history?"history":marginal?"marginal":wan?"wan":probe?"probe":responsive?"responsive":online?"online":net?"network":adaptive?"adaptive":learned?"mtp":"greedy")<<"\",\"draftMs\":"<<head->draft_ms
             <<",\"syncMs\":"<<head->sync_ms<<",\"syncRows\":"<<head->sync_rows<<",";

@@ -181,7 +181,7 @@ export function checkPrefill(ready,pipeline,warmup,rows) {
   if((ready.warmup??false)!==warmup) throw Error('Native decoder did not confirm the requested warm-up setting');
 }
 
-export async function openDecoder(file,threads,cluster,head,inputs=prompts,context=4096,{demand=false,longCheck=false,prefixCheck,strictDevice,pipeline=1,returnHead=false,warmup=false,warmPrefix=0,rows=defaultRows,maxDraft=mtp.width,headLimit=mtp.bytes}={}) {
+export async function openDecoder(file,threads,cluster,head,inputs=prompts,context=4096,{demand=false,longCheck=false,prefixCheck,strictDevice,pipeline=1,returnHead=false,warmup=false,warmPrefix=0,rows=defaultRows,maxDraft=mtp.width,headLimit=mtp.bytes,observe}={}) {
   contextSize(context);
   const strict=strictDevice!==undefined;
   if(gpuDraftWindow(maxDraft)!==mtp.width&&!strict) throw Error('Deep speculation needs strict GPU workers');
@@ -198,10 +198,14 @@ export async function openDecoder(file,threads,cluster,head,inputs=prompts,conte
       throw Error('Strict decoder needs an authenticated local coordinator pipe');
   }
   const exe=join(gpuBin('win32'),'moenet-decode.exe');
+  // Names the build in reports: the program, then the engine it loads.
+  const build=createHash('sha256');
   if(head) {
+    build.update(await readFile(exe));
     // A stale patched DLL can load the head but lack the reference-mode
     // switch. Check that this engine contains the CPU hook before timing it.
     const dll=await readFile(join(gpuBin('win32'),'llama.dll'));
+    build.update(dll);
     if(!dll.includes('MOENET_MTP_REF')||!dll.includes('ggml_backend_cpu_set_use_ref'))
       throw Error('Rebuild runtime/wan/build.ps1 for reference CPU arithmetic');
     if(strict&&!dll.includes('MOENET_PIPE'))
@@ -243,7 +247,10 @@ export async function openDecoder(file,threads,cluster,head,inputs=prompts,conte
   child.stderr.on('data',b=>{diag=(diag+b).slice(-2000);});
   let pendingDeadline,completed=0;
   if(longCheck) createInterface({input:child.stderr,crlfDelay:Infinity}).on('line',line=>{
-    if(strictDevice&&/^MOENET_(GPU_|WARMUP )/.test(line)) console.error('Coordinator',line);
+    if(strictDevice&&/^MOENET_(GPU_|WARMUP )/.test(line)) {
+      observe?.(line);
+      console.error('Coordinator',line);
+    }
     const match=/^MOENET_PREFILL (\d+)\/(\d+)$/.exec(line);
     if(!match) return;
     const pos=Number(match[1]),total=Number(match[2]);
@@ -285,7 +292,7 @@ export async function openDecoder(file,threads,cluster,head,inputs=prompts,conte
     if(!Number.isSafeInteger(ready.weightBytes)||ready.weightBytes<=0) throw Error('Bad model evidence');
     if(head && (!Number.isSafeInteger(ready.headBytes)||ready.headBytes<=0||ready.headBytes>headLimit||
         ready.rollbackWindow!==maxDraft||ready.reference!==(!strictDevice))) throw Error('Missing MTP sidecar or rollback support');
-    return {pid:child.pid,warmupBatches:ready.warmupBatches,warmupPrefix:ready.warmupPrefix??0,
+    return {pid:child.pid,sha256:head?build.digest('hex'):undefined,warmupBatches:ready.warmupBatches,warmupPrefix:ready.warmupPrefix??0,
       pipeline:ready.pipeline??1,warmup:ready.warmup??false,warmupMs:ready.warmupMs??null,weightBytes:ready.weightBytes,headBytes:ready.headBytes,cacheBytes:ready.cacheBytes,
       headCacheBytes:ready.headCacheBytes,cpuProfile:ready.cpuProfile,close,
       async run(workload,cap,k,profile,oracle,price) {
