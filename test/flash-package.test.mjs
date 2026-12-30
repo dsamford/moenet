@@ -24,7 +24,7 @@ async function fixture(t) {
   };
   const save=()=>write('bundle.json',JSON.stringify(bundle));
   const verify=()=>verifyBundle(root,source);
-  const files=['LICENSE','THIRD_PARTY_NOTICES.md','docs/mistral-5-flash.md','docs/flash-packages.md',
+  const files=['LICENSE','THIRD_PARTY_NOTICES.md','package.json','docs/mistral-5-flash.md','docs/flash-packages.md',
     'notices/LICENSE-node','notices/LICENSE-shaderc','notices/LICENSE-llama.cpp','notices/LICENSE-jsonhpp',
     'examples/flash-lab.json','tools/flash-plan.mjs','tools/flash-trial.mjs','tools/flash-split.mjs',
     'tools/watch-flash.mjs','tools/verify-flash.mjs','runtime/wan/plan.mjs','runtime/helper.mjs'];
@@ -34,6 +34,7 @@ async function fixture(t) {
   else files.push('notices/LICENSE-hip','bin/node','bin/moenet-segment-native','bin/moenet-native-check',
     'bin/moenet-vulkan-info','bin/libmoenet_cpu.so','bin/libmoenet_cuda.so','bin/libmoenet_sycl.so','bin/libmoenet_hip.so');
   const contents={
+    'package.json':'{"type":"module"}',
     'tools/verify-flash.mjs':await readFile(new URL('../tools/verify-flash.mjs',import.meta.url)),
     'tools/flash-plan.mjs':"import '../runtime/wan/plan.mjs';",
     'runtime/wan/plan.mjs':"await import('../helper.mjs');"
