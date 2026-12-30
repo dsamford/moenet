@@ -4,7 +4,7 @@ import {readFile} from 'node:fs/promises';
 import {join} from 'node:path';
 import {gpuPlan,gpuDraftMode,siteConfig} from '../tools/gpu-plan.mjs';
 import {routed,segmentRowBytes} from '../runtime/wan/network.mjs';
-import {gpuLayout} from '../runtime/wan/gpu-model.mjs';
+import * as models from '../runtime/wan/gpu-model.mjs';
 import {helloBytes} from '../runtime/wan/chain-protocol.mjs';
 
 const example=async site=>JSON.parse(await readFile(new URL('../examples/gpu-'+site+'.json',import.meta.url),'utf8'));
@@ -178,16 +178,27 @@ test('invalid GPU site options and extra listeners fail before startup',()=>{
 });
 
 test('every live split gives each GPU and each site consecutive routed layers',()=>{
-  const consecutive=list=>list.every((b,i)=>i===0||routed.indexOf(b)===routed.indexOf(list[i-1])+1);
-  let splits=0;
-  for(const profile of ['iq2','mxfp4']) for(const count of [1,2]) for(let w=1;w<28;w++) for(let n=1;n<=(count===1?1:27-w);n++) {
-    const counts=count===1?[w,28-w]:[w,n,28-w-n];
-    let layout;
-    try { layout=gpuLayout(count,profile,counts); } catch { continue; }
-    splits++;
-    for(const {blocks} of layout) assert.ok(blocks.length&&consecutive(blocks));
-    assert.ok(consecutive(layout.slice(1).flatMap(g=>g.blocks)));
-    assert.deepEqual(layout.flatMap(g=>g.blocks),routed);
+  // Alpha.11 predates the exported profile list.
+  for(const profile of models.gpuProfiles??['iq2','mxfp4']) for(const count of [1,2]) {
+    let splits=0;
+    const fixed=count===1||profile==='iq2';
+    for(let w=1;w<28;w++) for(let n=1;n<=(count===1?1:27-w);n++) {
+      const counts=count===1?[w,28-w]:[w,n,28-w-n];
+      const layout=()=>models.gpuLayout(count,profile,counts);
+      if(fixed?w!==14:w>14) {
+        assert.throws(layout,/cached Windows and Linux shard assignments/);
+        continue;
+      }
+      // A worker touching both the first and last seven-layer shards needs four files.
+      if(w<7&&(w+n<7||w+n>21)) {
+        assert.throws(layout,/more than three GGUF files/);
+        continue;
+      }
+      const parts=layout();
+      assert.deepEqual(parts.map(g=>g.blocks.length),counts);
+      assert.deepEqual(parts.flatMap(g=>g.blocks),routed);
+      splits++;
+    }
+    assert.equal(splits,count===1?1:fixed?13:222,profile+' with '+count+' Linux GPUs');
   }
-  assert.ok(splits>100,String(splits));
 });

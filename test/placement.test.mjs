@@ -49,6 +49,23 @@ test('nothing fits by one byte of cache, overhead or coordinator state',()=>{
   assert.equal(layout(null,search(prepare(problem({cards,links:[link('a','b',10)]})),'serial')),'a=2,b=2');
 });
 
+test('the capacity diagnostic accounts for forced returns to a system or site',()=>{
+  // All links and cuts exist. Only a and c fit the outer layers, only b the middle.
+  for(const kind of ['site','system']) {
+    const cards=['a','b','c'].map((id,i)=>card(id,1,11,{
+      site:'one-site',system:id,[kind]:i===1?'away':'home',formats:{[i===1?'inner':'outer']:{layerMs:1}}
+    }));
+    const input=problem({layers:3,cards,links:[link('a','b',2),link('b','c',2),link('a','c',2)],
+      formats:{outer:{layerBytes:[10,20,10]},inner:{layerBytes:[20,10,20]}}});
+    const p=prepare(input,{sharing:false});
+    assert.equal(search(p,'serial'),null);
+    assert.equal(search(p,'pipeline'),null);
+    assert.match(noFit(p),/revisit a system or site/);
+    const separate=cards.map(c=>({...c,[kind]:c.id}));
+    assert.ok(search(prepare({...input,cards:separate},{sharing:false}),'serial'));
+  }
+});
+
 test('a card without a usable format holds nothing and says so',()=>{
   const odd={id:'b',freeBytes:1000,formats:{other:{layerMs:.1}}},none={id:'c',freeBytes:1000,formats:{}};
   const p=prepare(problem({cards:[card('a',2,44),odd,none],links:[link('a','b',.1),link('a','c',.1)]}));
