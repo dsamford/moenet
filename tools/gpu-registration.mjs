@@ -33,7 +33,7 @@ import {heldRange,layerFile,maxCards,parseLayers} from '../runtime/wan/layer-fil
 import {gpuModel,gpuProfiles,nativeExperts} from '../runtime/wan/gpu-model.mjs';
 import {installRoot} from '../runtime/wan/gpu-bin.mjs';
 import {agree,describeLink,ownView,peerLists,readView,siteBindings} from '../runtime/wan/link-class.mjs';
-import {phaseFormats,packedFormats,peerFormats} from '../runtime/wan/link-format.mjs';
+import {phaseFormats,packedFormats,peerFormats,usualFormat} from '../runtime/wan/link-format.mjs';
 import {spread} from '../runtime/wan/run-report.mjs';
 
 const enroll='moenet-enroll/1',work='moenet-worker/1',cachedWork='moenet-cache/1';
@@ -370,7 +370,7 @@ export async function startServer(opts,{modelRoot=join(home,'models','phase0'),s
       throw Error('Head return requires a resident MXFP4 worker with --tail and pipeline depth > 1');
     const kind=current.link?.class==='local'?'lan':'wan';
     [wanFormat,lanFormat].forEach(f=>phaseFormats(f));
-    const {name:format,prefill,decode}=phaseFormats({wan:wanFormat,lan:lanFormat}[kind]??defaultFormats[kind]);
+    const {name:format,prefill,decode}=phaseFormats({wan:wanFormat,lan:lanFormat}[kind]??defaultFormats[kind]??usualFormat(kind,profile,current.formats));
     for(const f of [prefill,decode]) if(!current.formats.includes(f))
       throw Error('This worker cannot use link format '+f+'. Upgrade it, or choose --'+kind+'-format float32');
     const prime=warmup??current.session?.warmup??true;

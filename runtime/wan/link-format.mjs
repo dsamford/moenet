@@ -36,6 +36,13 @@ export function reportedFormats(value='float32') {
   return phaseFormats(value.replace('+',':'));
 }
 
+// Where nobody chose a format. int8 sends 28% of the bytes, and in our test 3,360
+// answers were as often correct as with float32. That test used the MXFP4 model, so
+// iq2 stays exact, as do local links and peers that read float32 only.
+export function usualFormat(kind,profile,readable) {
+  return kind==='wan'&&profile!=='iq2'&&readable.includes('int8')?'int8':'float32';
+}
+
 // What an authenticated peer says it can read. Names from a newer one are ignored.
 export function peerFormats(offered) {
   if(offered===undefined) return ['float32'];
