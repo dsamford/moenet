@@ -35,7 +35,9 @@ In each block bucket, `count` counts batches, `rows` gives the width of each bat
 
 Within one row, ten distinct expert IDs contribute 45 unordered pairs. `pairs` counts all such events, and `distinctPairs` counts distinct ID pairs. `top` contains at most 64 triples `[lowerID, higherID, count]`, sorted by descending count and then ascending IDs for ties. Pairs below the cutoff are omitted, so absence in this list says nothing about whether two experts ever ran together. Cross-row and cross-layer relationships are excluded.
 
-Both timing objects contain `sum`, `mean`, `min`, `max`, `p50` and `p95` in milliseconds. Percentiles are upper estimates from a fixed histogram with eight buckets per octave, capped at the maximum observation. The decode interval covers the host call into the backend. Routed event intervals can include fusion, waiting and helper traffic. Concurrent windows can overlap other GPU work. Compare decode wall time at matching input shapes and use routed intervals for diagnosis. Adding windows to decode time would double-count work.
+New profiles also include `batchPresence`, `rowMaxCounts`, `batchMaxCounts` and `batchMinCounts` for each block, phase and width. Together they cost 16 KiB of host counters per observed bucket. See [split estimation and workload stability](expert-routing-plan.md#estimate-a-split-locally) for exact definitions, legacy bounds and usage.
+
+Each timing object contains `sum`, `mean`, `min`, `max`, `p50` and `p95` in milliseconds. Percentiles are upper estimates from a fixed histogram with eight buckets per octave, capped at the maximum observation. The decode interval covers the host call into the backend. Routed event intervals can include fusion, waiting and helper traffic. Concurrent windows can overlap other GPU work. Compare decode wall time at matching input shapes and use routed intervals for diagnosis. Adding windows to decode time would double-count work.
 
 ## Snapshot lifecycle
 
