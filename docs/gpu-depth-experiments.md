@@ -30,19 +30,57 @@ On a registered internet route use `--wan-format int8:bf16` for INT8 prompt batc
 
 ## Sending ahead of the reply
 
-Normally the coordinator drafts, sends one batch and waits. Over the internet that wait costs a full round trip per batch. `--draft ahead` keeps going instead. The MTP head drafts on from its own predicted state, and the next batch leaves before the previous reply is back. It is off by default. Both sites need a build that supports it, and the request fails with a message if the other site doesn't. A session without it is unchanged on the wire.
+> **Experimental and off by default.** In one live trial it generated about 6% faster than `fixed-4`, but both send-ahead outputs failed copying and repetition checks. Without a long round trip it is much slower. See [what is not tested](#not-tested).
+
+Normally the coordinator drafts, sends one batch and waits. Over the internet that wait costs a full round trip per batch. `--draft ahead` keeps going. The MTP head drafts on from its own predicted state, and the next batch leaves before the previous reply is back.
+
+### Switching it on
 
 ~~~powershell
 .\moenet.cmd run CODE --tokens 16384 --output-tokens 4096 --extended-handover --pipeline 12 --draft ahead --out ahead.json
 .\moenet.cmd run CODE --tokens 16384 --output-tokens 4096 --extended-handover --pipeline 12 --draft ahead-1-4 --out ahead-1-4.json
-.\moenet.cmd run CODE --tokens 16384 --output-tokens 4096 --extended-handover --pipeline 12 --draft fixed-3 --out fixed.json
+.\moenet.cmd run CODE --tokens 16384 --output-tokens 4096 --extended-handover --pipeline 12 --draft fixed-4 --out fixed.json
 ~~~
 
-`ahead-FIRST-NEXT` sets the pattern. The first batch of a chain holds the last confirmed token and FIRST guesses, each later one NEXT guesses more. Plain `ahead` means `ahead-1-2`. FIRST and NEXT together can be at most 7, because no more than seven guesses may be unconfirmed. Up to four batches are under way, fewer with a smaller `--pipeline`, which must be at least 2. A session started with `ahead` can also serve explicit `fixed-4`, `cost`, `marginal`, `history` and `extend` requests. Release the route before switching to plain `adaptive`. A session started without `ahead` also needs a release before sending batches ahead.
+Both sites need a matching build with send-ahead support. A worker without it refuses an ahead session. Sessions started without it keep their existing wire format.
 
-Each reply confirms the guesses of its own batch and the first guess of the next one. At the first wrong guess the target's token is used, every later batch is thrown away and a new chain starts. No token is emitted before the target has confirmed it. The workers still compute the thrown-away batches: a cancel message would travel behind them in the same connection. Sending ahead therefore costs extra upload and GPU work, and helps only where the round trip is long compared with the computation. Compare it with `fixed-3` and `adaptive` on your own route.
+In a resident session, start with `--draft ahead` to reserve the extra rollback states. The same session accepts `fixed-3` through `fixed-7`, `cost`, `marginal`, `history` and `extend` without a reload. Omitting `--draft` in that session selects the default ahead pattern again. Release the route before switching to plain `adaptive` or legacy `fixed`, or before enabling send-ahead on a route that started without it.
 
-Measured in a lab on two R9700s, with the coordinator on the first one and a simulated round trip of 42 ms at 265 Mbit/s. Greedy chat answers of up to 300 tokens, in tokens per second:
+`ahead-FIRST-NEXT` sets the pattern. The first batch of a chain holds the last confirmed token and FIRST guesses, each later one NEXT guesses more. Plain `ahead` means `ahead-1-2`. FIRST and NEXT together can be at most 7, because no more than seven guesses may be unconfirmed. Up to four batches are under way, fewer with a smaller `--pipeline`, which must be at least 2.
+
+### How it works
+
+Each reply confirms the guesses of its own batch and the first guess of the next one. At the first wrong guess the target's token is used, every later batch is thrown away and a new chain starts. No token is emitted before the target has confirmed it.
+
+Workers still compute discarded batches because a cancellation would travel behind them on the same connection. The coordinator reads and drops their replies. Sending ahead therefore costs extra upload and GPU work.
+
+The pattern, pipeline depth and tokens determine batch grouping. The two repeats below reproduced the same hashes within each policy. Another pattern or policy groups the rows differently. On a GPU that can change the last bits of a logit, exactly as another draft length does.
+
+### Rollback over several batches
+
+A wrong guess can lie several batches back, but llama.cpp keeps the recurrent state it needs for a rollback only for its latest batch.
+
+- **Coordinator's first blocks and Vulkan workers.** `runtime/wan/state-ring.hpp` saves the recurrent state after each short batch, up to three copies. When a batch starts at an earlier position, the worker loads the matching copy, or uses llama.cpp's own rollback within the latest batch. Attention rows are addressed by position and need no copy. The plan counts this memory.
+- **HIP, CUDA and SYCL workers.** Their rollback window already spans batches, so they need no copies and no extra memory.
+- **Coordinator's last blocks.** They never compute a thrown-away batch, so they go back within one batch only.
+- **MTP head.** It keeps its draft rows until the chain ends. Then it drops them all and computes the confirmed rows again from the target's states.
+
+A position outside the kept batches stops the run with an error.
+
+### Measured
+
+**Live, over the internet.** Windows coordinator on an RTX 5090 with CUDA for its layers and the draft model, two R9700s with HIP workers, int8 expert inputs and `--wan-format int8` in every run. The extended handover used 16,384 prompt and 4,096 output tokens, 16 prefill rows, pipeline depth 12 and head returns. After a primer, the policies alternated twice. Speeds are generation tokens per second. Acceptance percentages use all retained rounds as the denominator.
+
+| Policy | Run 1 | Run 2 | Mean | Data per request, both ways | Rounds accepting at least 1, 2, 3, 4 guesses |
+|---|---:|---:|---:|---:|---|
+| `fixed-4` | 39.7 | 39.0 | 39.3 | 309 MB | 92%, 76%, 51%, 27% |
+| `ahead-1-2` | 42.4 | 41.0 | **41.7** | 381 MB | 74%, 54% |
+
+Generation was about 6% faster. Total traffic rose 23%, and generation traffic alone rose 88% (82.1 to 154.2 MB). Each `ahead` request transmitted 5,573 generation batches. It used 2,351 replies, 1,077 of them with a wrong guess, and discarded 3,222 batches.
+
+**Quality fell on this prompt.** All four runs completed but failed instruction compliance. Both send-ahead runs also failed prompt copying and repetition checks, with no complete readbacks versus 29 for fixed-4. Each policy produced one distinct answer across its two runs. The first different choice was at output 17. [Forced-prefix controls](verified-ahead.md#separate-send-ahead-diagnosis) reproduced it without concurrency. Keep fixed-4 as the default.
+
+**Lab.** On two R9700s, with a Linux coordinator using Vulkan on the first one and a simulated round trip of 42 ms at 265 Mbit/s. Greedy chat answers of up to 300 tokens, **one run each** on a busy machine. Speeds are in tokens per second.
 
 | Workers | Prompts | `fixed-3` | `adaptive` | `ahead-1-2` | `ahead-1-4` | `ahead-3-3` |
 |---|---:|---:|---:|---:|---:|---:|
@@ -50,13 +88,21 @@ Measured in a lab on two R9700s, with the coordinator on the first one and a sim
 | Vulkan | 2 | 24.3 | | **27.7** | | 24.5 |
 | HIP, no added delay | 2 | **72.5** | | 47.3 | | |
 
-Against `fixed-3` with HIP workers, `ahead-1-2` gained 6% overall and between -1% and +14% per prompt. It gained most where few guesses are right, and it computed 3.6 rows per token instead of 1.6. **Without a long round trip it is much slower.** The box was busy with other work, and no Windows coordinator or real internet route has been measured.
+- Against `fixed-3` with HIP workers, `ahead-1-2` gained 6% overall and between -1% and +14% per prompt. `fixed-4` was not part of this comparison.
+- It gained most where few guesses are right. It computed 3.6 rows per token instead of 1.6.
+- All settings gave the same tokens. Logit hashes differed only at the last token of some answers, where the final batch had another number of rows.
 
-Which rows share a batch depends only on the pattern and the tokens, never on timing, so repeats of a request give the same bits. Another pattern or policy groups the rows differently. On a GPU that can change the last bits of a logit, exactly as another draft length does.
+### Not tested
 
-HIP, CUDA and SYCL workers already keep a rollback window that spans batches and need no extra memory. A Vulkan worker, and the coordinator's own first blocks, keep the recurrent state of three earlier batches. The plan counts this memory.
+- Different kinds of text over a real internet route. The live trial used one.
+- Sampling. Every run was greedy.
+- SYCL workers in a session that sends ahead, and CUDA workers on the far side of the link.
+- A route with noticeable packet loss or a slow upload. Both could cost more here than with waiting.
+- The link format `bf16` together with sending ahead. The live trial used `int8`, the lab `float32`.
 
-In the report, `sendAhead` gives the pattern and the used and thrown-away batches and rows. Each step has `batch`, its place among all batches of the request, `ahead` (`none`, `used` or `discarded`, the last meaning that batches were thrown away just before it) and `discarded`, their number. The coordinator also records `rows` and `mtpDrafted` per step. Steps overlap, so their parts don't add up to `ms`.
+### In the report
+
+`sendAhead` records the pattern, used batches, discarded batches and discarded rows. Each step gives `batch` (one-based across prefill and generation), `ahead` (`none`, `used` or `discarded`) and `discarded` (batches thrown away just before it). The coordinator records the physical input width in `rows` and new projections in `mtpDrafted`. Steps overlap, so their parts do not add up to `ms`.
 
 ### Update a Linux native worker from source
 

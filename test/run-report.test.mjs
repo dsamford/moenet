@@ -22,6 +22,9 @@ import {RunReporter,combineParts,compare,readReport,render,reportFiles,reportMai
 import {runSite} from '../tools/gpu-sites.mjs';
 import {phaseFormats,wireSize} from '../runtime/wan/link-format.mjs';
 import {gpuTelemetry} from '../tools/gpu-telemetry.mjs';
+import {aheadPattern} from '../runtime/wan/context.mjs';
+import {validate} from '../runtime/wan/decoder.mjs';
+import {trace} from './ahead-trace.mjs';
 
 const sha=x=>createHash('sha256').update(x).digest('hex'),host='127.0.0.1',tokens=4096,rows=16,profile='mxfp4';
 const secret=103487,text='ORCHID LANTERN';
@@ -87,6 +90,24 @@ async function lab(t,{server:serverOptions={},worker:workerOptions={},fault={},r
           await collect(rows);
         }
         const firstTokenMs=performance.now()-start,steps=[];
+        const pattern=aheadPattern(k);
+        if(pattern) {
+          // Keep the decoder's issue windows. In particular, drain every
+          // discarded reply before submitting the corrected next chain.
+          const {row,report,submitted}=trace(pattern,cap,i=>i%3!==0,{prompt:tokens,tile:rows});
+          const sent=report.groupPositions.map((p,i)=>[p,report.groupRows[i]]).slice(tokens/rows);
+          assert.equal(submitted.length,sent.length);
+          for(let i=0,n=0;i<sent.length;i++) {
+            assert.ok(submitted[i]>i&&submitted[i]<=i+4&&submitted[i]>=n);
+            while(n<submitted[i]) submit(...sent[n++]);
+            await collect(sent[i][1]);
+          }
+          const done={...row,k,firstTokenMs,wallMs:firstTokenMs+cap,hashMs:1,hostMs:firstTokenMs+cap,text,
+            steps:row.steps.map(s=>({...s,draftMs:1,targetMs:1,commitMs:1})),prefixes:Array.from({length:tokens/64},(_,i)=>[64*(i+1),row.tokens[0],row.logitHashes[0]])};
+          Object.assign(done,validate(done,k,cap,7));
+          done.network=hub.end(done);
+          return done;
+        }
         let pos=tokens,left=cap-1;
         for(let i=0;left;i++) {
           const [d,a]=drafts[i%drafts.length],draft=Math.min(d,left-1,typeof k==='number'?k:7),accepted=Math.min(a,draft);
@@ -361,6 +382,27 @@ test('a report names the drafting policy that ran, also when nobody asked for on
   assert.match(out,/draft policy +fixed-4 +adaptive/);
   assert.match(out,/most guesses +4 +7/);
   assert.doesNotMatch(out,/rollback window|draftMode|maxDraft/);
+});
+
+test('one session sends ahead, waits with fixed-4 and sends ahead again',async t=>{
+  const x=await lab(t,{requests:4,drafting:[{draftMode:'ahead'},{draftMode:'adaptive',policy:'fixed-4'},{draftMode:'ahead',policy:'ahead-1-4'},{}]});
+  assert.deepEqual(x.failures,[]);
+  assert.deepEqual(x.worker,x.coordinator);
+  const reports=x.coordinator.map(s=>JSON.parse(s));
+  assert.deepEqual(reports.map(r=>[r.complete,r.status,r.sites[0].result.ahead?.pattern??null,r.sites[0].dropped]),
+    [[true,'ok','1-2',[]],[true,'ok',null,[]],[true,'ok','1-4',[]],[true,'ok','1-2',[]]]);
+  for(const [i,r] of reports.entries()) {
+    const out=JSON.parse(await readFile(join(x.root,'out'+i+'.json'),'utf8'));
+    assert.equal(out.draftPolicy,['ahead-1-2','fixed-4','ahead-1-4','ahead-1-2'][i]);
+    assert.equal(out.residency.request,i+1);
+    assert.equal(out.residency.reused,i>0);
+    // The other site saw the same batches, also those thrown away.
+    const [a,b]=r.sites.map(p=>p.batches.columns);
+    for(const name of ['seq','pos','rows']) assert.deepEqual(a[name],b[name]);
+    const {ahead}=r.sites[0].result,after=a.pos.length-tokens/rows;
+    assert.equal(ahead?ahead.batches:r.summary.rounds.rounds,after);
+    if(ahead) assert.equal(r.summary.rounds.ahead.batchesDiscarded,after-r.summary.rounds.rounds);
+  }
 });
 
 const minimal=(extra={})=>({kind:partKind,site:1,role:'worker',status:'ok',gpus:[],links:[],...extra});
