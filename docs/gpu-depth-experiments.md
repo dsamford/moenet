@@ -86,7 +86,7 @@ That is 6% more speed for 23% more data. Every run ended without an error. An `a
 - Sampling. Every run was greedy.
 - SYCL workers in a session that sends ahead, and CUDA workers on the far side of the link.
 - A route with noticeable packet loss or a slow upload. Both could cost more here than with waiting.
-- The link formats `bf16` and `int8+bf16` together with sending ahead. The live trial used `int8`, the lab `float32`.
+- The link format `bf16` together with sending ahead. The live trial used `int8`, the lab `float32`.
 
 ### In the report
 
