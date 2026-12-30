@@ -66,6 +66,11 @@ CPU reference and SYCL library come from the same revision. No model files or ne
 
 On x86-64 Linux, install a C++17 compiler with OpenMP, Intel oneAPI DPC++ (tested with 2026.2), an Intel GPU driver
 and `ocloc` for ahead-of-time compilation. Run these commands from the checkout root in a shell with oneAPI initialized.
+The library from `build.sh` finds Intel's runtime only in such a shell, so initialize each new one that runs the checker or worker,
+including after the build. The released library needs no such step. For a default Linux installation,
+run `source /opt/intel/oneapi/setvars.sh` once in that shell. Adjust the path for a custom installation. If the loader
+reports a missing library even though `libmoenet_sycl.so` is present, check its dependencies with
+`ldd .cache/intel/libmoenet_sycl.so` in the same shell.
 
 ~~~bash
 bash runtime/backend/build.sh .cache/intel
@@ -75,7 +80,8 @@ bash runtime/backend/sycl/build.sh .cache/intel
 ~~~
 
 For portable device code only, prefix the second command with `MNB_SYCL_TARGETS=spir64`. On Windows the equivalent
-build is experimental. Use a oneAPI x64 developer prompt with VS 2022 C++ tools and start PowerShell there.
+build is experimental. Use a oneAPI x64 developer prompt with VS 2022 C++ tools and start PowerShell there
+for both the build and subsequent runs so Windows can locate the oneAPI runtime DLLs.
 The first command builds only the CPU reference, checker and native host. The CUDA toolkit is unnecessary.
 
 ~~~powershell
@@ -160,7 +166,7 @@ and bmg_g21.
 
 | Card | State |
 |---|---|
-| Arc Pro B50 (bmg_g21), Linux, Level Zero driver 1.18.40196 | Both paths tested on the card |
+| Arc Pro B50 (bmg_g21), Linux, Level Zero driver 1.18.40196 | Both paths tested on the card. The matrix path also ran in a session beside an R9700 |
 | bmg_g31, Lunar Lake | Compiled only. The same two paths ran on the B50 |
 | Alchemist (dg2) | Compiled only. The baseline ran on the B50; the 8-wide matrix kernels have never run |
 | Xe-LP (tgl, rkl, adl, dg1) | Compiled only. The baseline ran on the B50 |
@@ -199,6 +205,24 @@ the baseline, 3 in the matrix path), such as a scale from the wrong block, rever
 snapshot. It found all 21, 20 of them with `--small`. The last one, in the selection past position 256, is out of the small model's
 reach, so **a result counts only without `--small`**. Opening the matrix path already refuses the 3 matrix errors, so that
 check was switched off for them.
+
+### A session with an R9700
+
+One lab session on 2026-12-30 with two R9700s and the B50 on one machine, without network delay, public files, a prompt of
+16,384 tokens in batches of 16 rows and `--tail`. One R9700 stood in for the coordinator's card with 14 layers. The Linux site
+had 7 layers on the other R9700 (HIP) and the last 7 with the tail on the B50 (SYCL, matrix path). moenet had timed both
+cards by itself. The library was built from the backend sources of commit 74cfe2e.
+
+- Compared with the same requests on the R9700s only (all HIP): the same token at all 256 checkpoints and in all outputs of 16 and
+  256 tokens. The logits differ slightly, as between any two kernels.
+- Both requests were repeated in the session: bit-identical. About 50 of the 77 drafting rounds rejected part of the draft, so
+  the rollback was in constant use.
+- The B50's batches took 18.1 ms for 4 rows, 19.6 for 5 and 33.6 for 16 (medians from position 2,048). The worker used 12.6 GiB
+  by the driver's count.
+- The connection was cut once in the prompt and once during the output. The worker ended within half a second, the card's memory
+  was free again and the small self-test passed.
+
+Not tested: a session over the internet, a B50 with more than 7 layers, several B50s, and a B50 next to an MI50.
 
 ### Speed
 

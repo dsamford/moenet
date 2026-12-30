@@ -63,9 +63,10 @@ an older worker is reported as `unreported`.
 `786,432 * (rollback + 2) + 67,584 * (rollback + rows + 4)` bytes, which is 8,902,656 with 7 positions and 16 rows. The
 formula is the HIP backend's allocation, and two R9700s in one session matched it to the byte. `MOENET_GPU_MEMORY` prints what
 a worker's backend allocated. The GPU runtime needs more around it. On an R9700 with 16 routed layers the total was up to
-656 MiB above the rest of the estimate, so the planner adds 768 MiB per native worker. With CUDA
+656 MiB above the rest of the estimate, so the planner adds 768 MiB for each. With CUDA
 the worker used up to 516 MiB beyond its own buffers on an RTX 4090 under Linux (7 layers). On Windows and on an RTX 5090
-this is unmeasured.
+this is unmeasured. With SYCL on an Arc Pro B50 the driver counted up to 255 MiB more than the estimate (7 layers, with and
+without the tail, 32,768 positions, 16 rows), and the planner adds 512 MiB. `gpu-cards.mjs` holds the figure of each card.
 
 ## Release files
 
@@ -312,7 +313,7 @@ States: **tested** on that card, **path tested** (the same path ran correctly on
 | CUDA Blackwell sm_100 | tensor cores, int8 (`mma` 16x8x32) | yes (`dp4a`) | CUDA | matrix, dot, baseline | compiled only |
 | CUDA Blackwell sm_120 (RTX 50) | tensor cores, int8 and FP4 | yes (`dp4a`) | CUDA | matrix, dot, baseline and explicit fp4 | **tested** on Windows RTX 5090 with synthetic blocks |
 | SYCL Xe1 Arc Alchemist (dg2) | XMX | yes (`dp4a`) | oneAPI | matrix, baseline | baseline: path tested on bmg_g21. matrix (8 outputs wide): compiled only |
-| SYCL Xe2 Battlemage bmg_g21 (Arc Pro B50) | XMX | yes (`dp4a`) | oneAPI | matrix, baseline | tested, see [`native-sycl.md`](native-sycl.md) |
+| SYCL Xe2 Battlemage bmg_g21 (Arc Pro B50) | XMX | yes (`dp4a`) | oneAPI | matrix, baseline | tested, also in a session next to an R9700, see [`native-sycl.md`](native-sycl.md) |
 | SYCL Xe2 bmg_g31, Lunar Lake (lnl_m) | XMX | `dp4a` expected, not looked at | oneAPI | matrix, baseline | both paths tested on bmg_g21 |
 | SYCL Xe-LP (tgl, dg1, rkl, adl) | none | yes (`dp4a`) | - | baseline | path tested on bmg_g21 |
 
