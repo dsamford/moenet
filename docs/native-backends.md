@@ -87,8 +87,9 @@ Measured on two R9700s with ROCm 10.1.0, one session with three requests per run
 
 All tokens and logit hashes were equal. This removes one reason for stopping the queues, not the fault in the driver when a
 stop fails. Flash, other AMD chips such as the MI50, and other ROCm versions were not tested. ROCm's source reads
-`HSA_USERPTR_FOR_PAGED_MEM` in every release we looked at from 3.5 to 10.1. `HSA_USE_SVM` is there in 5.7 and later, but not
-in 5.2 and earlier, where it has no effect.
+`HSA_USERPTR_FOR_PAGED_MEM` in every release we looked at from 3.5 to 10.1. `HSA_USE_SVM` is there in the
+releases we looked at from 5.6 on, but not in 5.5 and earlier. There it has no effect, and at least 5.5 can keep the queues'
+save areas in process memory.
 
 ## Release files
 
