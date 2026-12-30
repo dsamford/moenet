@@ -245,10 +245,13 @@ export async function startGpuListener(manifest,site,dir,open=launch,channel) {
         const raw=await next(header);
         if(!raw) {
           await next(Promise.all(pending));
-          // An older coordinator says nothing at the end of a request.
+          // An older coordinator says nothing at the end of a request, so for it
+          // a lost connection looks like a normal end.
           if(recorder?.open) {
+            const error=shared?Error('The connection ended before the report'):undefined;
             await tcpEnd();
-            await recorder.conclude(shared?'failed':'ended',{error:shared?Error('The connection ended before the report'):undefined});
+            await recorder.conclude(shared?'failed':'ended',{error});
+            if(error) throw error;
           }
           return;
         }
