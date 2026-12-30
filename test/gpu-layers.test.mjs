@@ -509,6 +509,25 @@ test('a new worker with three cards gets exactly its assigned layers, then only 
   assert.equal(sum(l.runs[0][3]),28);
 });
 
+test('a box with seven worker cards registers, is placed and starts without a transfer',async t=>{
+  const seven=[3,6,2,1,0,4,5].map(n=>'Vulkan'+n),l=await lab(t,{devices:seven.join()});
+  const dir=join(l.root,'own');
+  await files(dir,profile,all);
+  const id=await l.enroll('box',{'model-dir':dir,layers:'1-28'});
+  assert.deepEqual(l.sent.map(([,parts])=>parts),[all]);
+  const costs=[1.1,1.1,.9,2.6,5.2,1.1,1.1],job=limit(l.join('box',{'cache-only':true,'allow-inference':true,'model-dir':dir,
+    'layer-ms':seven.map((d,i)=>d+'='+costs[i]+':'+costs[i]).join()}),deadline);
+  for(let i=0;(await l.status())[0].status!=='ready';i++) {assert.ok(i<300);await pause(20);}
+  await control(l.state,{command:'run',id,tokens:16384,outputTokens:4096,rows:16,pipeline:12,out:join(l.root,'r.json')});
+  await job;
+  for(let i=0;l.runs.length<2;i++) {assert.ok(i<300);await pause(20);}
+  assert.deepEqual(l.runs[0].slice(1),l.runs[1].slice(1));
+  const counts=l.runs[0][3];
+  assert.equal(counts.length,8);
+  assert.equal(sum(counts),28);
+  assert.equal(counts[5],1);
+});
+
 test('several coordinator cards take part, and missing files limit the split',async t=>{
   const l=await lab(t,{devices:'Vulkan0',held:all.slice(0,20),server:{'windows-device':'Vulkan1,Vulkan0'}});
   await assert.rejects(l.enroll('box'),/closed|EOF|ECONNRESET|coordinator|frame/i);
