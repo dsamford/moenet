@@ -92,7 +92,7 @@ export class PeerSite {
           this.ports.set(id,{port,localAddress:own});
           // The own address leaves this machine only if the other one may be in the same home.
           return {id,seen,own:{host:own,port}};
-        } catch { /* The port is taken, or the coordinator sees no such connection. */ }
+        } catch(e) {if(!['EADDRINUSE','EACCES'].includes(e.code)) break;}
       }
       return {id};
     }));
