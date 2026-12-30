@@ -14,6 +14,7 @@ import {setupMain} from './gpu-setup.mjs';
 import {defaultGpuPipeline} from '../runtime/wan/lanes.mjs';
 import {runSite} from './gpu-sites.mjs';
 import {gpuDraftMode} from './gpu-plan.mjs';
+import {reportMain} from './gpu-report.mjs';
 
 const help=[
   'Moenet GPU trial. Use moenet.cmd on Windows or ./moenet on Linux.',
@@ -39,6 +40,9 @@ const help=[
   '  Registered runs accept --draft fixed-3 through fixed-7, marginal or history on a seven-slot session.',
   '  --draft ahead sends batches before earlier replies are back (pattern 1 guess, then 2 per batch). ahead-1-4 or ahead-3-3 choose another pattern. Both sites need support.',
   '  MXFP4 worker --tail with --sync-only downloads just the tail. Use --tail with --cache-only --resident to allow --return head.',
+  '  After each request both registered sites save the same run report (timings only, no text) in reports below --state.',
+  '  report [FILE] prints one, by default the newest. report --compare [FILE_A FILE_B] compares two. Add --json for data, --state DIR for another identity.',
+  '  --server, --join, --worker accept --no-report. Then neither site sends timings.',
   '  Direct sites must agree on --rows and --draft. Use --rows 8 --draft fixed with an older direct worker.',
   '  inventory | verify | setup --help',
   '  describe | check | execute  --config FILE --tokens N [--output-tokens N] [--pipeline 1-16|auto] [--rows 8|16|auto] [--draft adaptive|fixed|ahead]',
@@ -80,17 +84,19 @@ async function main([command,...args]) {
     return;
   }
   const commands={
-    '--server':['backend','experts','bind','port','profile','vram-limit','model-dir','head','windows-device','state'],
-    '--join':['backend','experts','port','hostname','pin','linux-devices','profile','vram-limit','model-dir','state','sync-only','allow-inference'],
-    '--worker':['backend','experts','tail','full-cache','resident','cache-only','layer-ms','profile','vram-limit','model-dir','state','sync-only','allow-inference'],
+    report:['state','compare','json'],
+    '--server':['no-report','backend','experts','bind','port','profile','vram-limit','model-dir','head','windows-device','state'],
+    '--join':['no-report','backend','experts','port','hostname','pin','linux-devices','profile','vram-limit','model-dir','state','sync-only','allow-inference'],
+    '--worker':['no-report','backend','experts','tail','full-cache','resident','cache-only','layer-ms','profile','vram-limit','model-dir','state','sync-only','allow-inference'],
     run:['return','tokens','output-tokens','extended-handover','replay-prefix','out','reference','pipeline','rows','draft','warm-up','no-warm-up','state'],watch:['state'],list:['state'],stop:['state'],
     release:['state'],approve:['state'],deny:['state'],revoke:['state'],
     check:['config','tokens','output-tokens','pipeline','rows','draft'],describe:['config','tokens','output-tokens','pipeline','rows','draft'],execute:['config','tokens','output-tokens','out','reference','pipeline','rows','draft','warm-up','no-warm-up']
   };
   if(!Object.hasOwn(commands,command)) throw Error('Unknown command. Run --help');
-  const positional=['--join','release','approve','deny','revoke','run'].includes(command);
-  const options=Object.fromEntries(commands[command].map(k=>[k,{type:['extended-handover','tail','full-cache','sync-only','allow-inference','warm-up','no-warm-up','cache-only','resident'].includes(k)?'boolean':'string'}]));
+  const files=command==='report',positional=files||['--join','release','approve','deny','revoke','run'].includes(command);
+  const options=Object.fromEntries(commands[command].map(k=>[k,{type:['extended-handover','tail','full-cache','sync-only','allow-inference','warm-up','no-warm-up','cache-only','resident','no-report','compare','json'].includes(k)?'boolean':'string'}]));
   const {values:v,positionals}=parseArgs({args,options,allowPositionals:positional});
+  if(files) return console.log(await reportMain({files:positionals.map(f=>resolve(f)),dir:join(resolve(v.state??defaultState),'reports'),json:v.json,compare:v.compare}));
   if(positionals.length!==Number(positional)) throw Error('Expected a single '+(command==='--join'?'hostname':'worker code'));
   if(v['warm-up']&&v['no-warm-up']) throw Error('Choose one warm-up setting');
   if(command!=='run'&&v.draft!==undefined) gpuDraftMode(v.draft);
