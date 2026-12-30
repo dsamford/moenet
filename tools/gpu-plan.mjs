@@ -250,28 +250,40 @@ export function gpuStageCosts(cards,counts,shared,local=1) {
 // whether a split within all limits so far exists. `cut(i,start)` says whether
 // card i may start with that layer, which limits the cuts between two boxes.
 export function chooseLayers(cards,cut,cost,vram,layers=routed.length) {
-  const n=cards.length;
-  const grid=f=>Array.from({length:n},(_,i)=>Array.from({length:layers},(_,start)=>
-    Array.from({length:layers-start+1},(_,count)=>count?f(i,start,count):0)));
-  const need=grid(vram),spare=(i,s,c)=>cards[i].budgetBytes-need[i][s][c];
+  const n=cards.length,width=layers+1;
+  // Flash solves this for up to 1,023 subsets of its cards, so everything the
+  // search asks repeatedly is read from flat tables.
+  const need=new Float64Array(n*layers*width),starts=[];
+  const at=(i,s,c)=>(i*layers+s)*width+c;
+  for(let i=0;i<n;i++) for(let s=0;s<layers;s++) {
+    starts.push(Boolean(cut(i,s)));
+    for(let c=1;c<=layers-s;c++) need[at(i,s,c)]=vram(i,s,c);
+  }
+  const spare=(i,s,c)=>cards[i].budgetBytes-need[at(i,s,c)];
+  const best=new Float64Array((n+1)*width),pick=new Int32Array(n*layers);
   // Smallest sum of the stage weights from card i and layer s to the end.
   function shortest(weight) {
-    const best=Array.from({length:n+1},()=>Array(layers+1).fill(Infinity)),pick=Array.from({length:n},()=>[]);
-    best[n][layers]=0;
+    best.fill(Infinity);
+    best[n*width+layers]=0;
     for(let i=n-1;i>=0;i--) for(let s=0;s<layers;s++) {
-      if(!cut(i,s)) continue;
+      if(!starts[i*layers+s]) continue;
+      let least=Infinity,count=0;
       for(let c=1;c<=layers-s;c++) {
-        const w=weight(i,s,c)+best[i+1][s+c];
-        if(w<best[i][s]) {best[i][s]=w;pick[i][s]=c;}
+        const rest=best[(i+1)*width+s+c];
+        if(rest===Infinity) continue;
+        const w=weight(i,s,c)+rest;
+        if(w<least) {least=w;count=c;}
       }
+      best[i*width+s]=least;
+      pick[i*layers+s]=count;
     }
-    if(best[0][0]===Infinity) return null;
+    if(best[0]===Infinity) return null;
     const counts=[];
-    for(let i=0,s=0;i<n;i++) {counts.push(pick[i][s]);s+=counts[i];}
-    return {total:best[0][0],counts};
+    for(let i=0,s=0;i<n;i++) {counts.push(pick[i*layers+s]);s+=counts[i];}
+    return {total:best[0],counts};
   }
   // Integers, so that equal sums compare as equal in any order.
-  const ms=(i,c)=>Math.round(cost(i)*1e6)*c;
+  const unit=cards.map((_,i)=>Math.round(cost(i)*1e6)),ms=(i,c)=>unit[i]*c;
   let most=Infinity,least=0,room=0;
   const within=()=>shortest((i,s,c)=>ms(i,c)<=most&&ms(i,c)>=least&&spare(i,s,c)>=room?ms(i,c):Infinity);
   if(!within()) {
@@ -294,7 +306,7 @@ export function chooseLayers(cards,cut,cost,vram,layers=routed.length) {
   const {total}=within();
   least=bound([0,...stages],v=>{least=v;return within()?.total===total;},true);
   const spares=new Set([0]);
-  need.forEach((card,i)=>card.forEach((row,s)=>row.forEach((_,c)=>{if(c&&spare(i,s,c)>0) spares.add(spare(i,s,c));})));
+  for(let i=0;i<n;i++) for(let s=0;s<layers;s++) for(let c=1;c<=layers-s;c++) if(spare(i,s,c)>0) spares.add(spare(i,s,c));
   room=bound([...spares].sort((a,b)=>a-b),v=>{room=v;return within()?.total===total;},true);
   return within();
 }
