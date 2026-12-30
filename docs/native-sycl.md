@@ -338,6 +338,9 @@ seconds after the last batch, so a resident worker without a request leaves the 
 - In four sessions with the B70 as the only worker card and `fixed-4` over the simulated 42 ms link (1,024 output tokens each, in the order off, on, on, off), the median 5-row batch of
   all 14 layers and the tail took 27.5, 18.9, 18.9 and 27.4 ms, and the output ran at 30.8, 32.7, 33.0 and 31.1 tokens per second. All four outputs
   and their logits are identical.
+- With the B70, B60 and B50 in one worker machine, the same setup gained 17%, see [below](#results-on-the-b60-2026-12-30).
+- In pauses of 30 to 40 seconds a loaded worker's card gets no work from the thread: where the driver's counters were compared, on all three cards, they stood still. Mean power in
+  these pauses with and without the thread: B70 5 and 9 W (2 runs each), B60 10.6 and 9.4 W (6), B50 9.5 and 7.8 W (5). Single runs scatter between 4 and 14 W.
 - With the new library the self-test had no failures. B70, both paths: generated weights, calibrated blocks 3 to 37 and block 22 with 2,304 rows. B50: generated weights only.
 - `MOENET_GPU_KEEP_AWAKE=0` before `moenet` starts turns it off on that site. Integrated graphics never use it.
 
@@ -355,11 +358,20 @@ The B60 has the B50's chip with more memory. The library from before the keep-aw
 
 moenet's timing gave 2.26 ms per routed layer for 8 rows and 3.68 for 16. With nothing else on the card, 21.09 of 22.45 GB were free.
 
-One session with the new library had three Arc cards in one worker machine, over the simulated 42 ms link: 9 routed layers on the coordinator's R9700, 9 on the B70, 6 on the B60 and 4 with
-the tail on the B50. With `fixed-4`, `int8` and the keep-awake thread off, the prompt ran at 713 tokens per second and 1,024 output tokens at 25.5. The tokens equal those of the B70-only
-sessions, and all 256 checkpoints equal the session on R9700s only.
+With the new library, three Arc cards ran in one worker machine over the simulated 42 ms link: 9 routed layers on the coordinator's R9700, 9 on the B70,
+6 on the B60 and 4 with the tail on the B50. `fixed-4`, `int8`, 16,384-token prompt, 1,024 output tokens:
 
-Not tested on the B60: blocks 12-19 and 29-37, the public file, the keep-awake thread, and a session with the B60 as the only worker card.
+| Order | Keep-awake | 5-row batch in the output, median ms, B70 / B60 / B50 | Prompt, tokens/s | Output, tokens/s | Average W, whole run, B70 / B60 / B50 |
+|---|---|---|---|---|---|
+| 1 | off | 19.7 / 17.5 / 16.9 | 712 | 25.3 | 43 / 31 / 23 |
+| 2 | on | 10.7 / 11.0 / 12.4 | 716 | 29.7 | 54 / 37 / 28 |
+| 3 | on | 10.7 / 11.0 / 12.4 | 719 | 29.6 | 55 / 37 / 27 |
+| 4 | off | 19.7 / 17.5 / 16.9 | 718 | 25.4 | 43 / 32 / 23 |
+
+The thread gains 17% output speed here, against 6% with the B70 alone. Tokens and logits are identical in all four runs. The
+tokens equal those of the B70-only sessions, and all 256 checkpoints equal the session on R9700s only.
+
+Not tested on the B60: the self-test with the new library, blocks 12-19 and 29-37, the public file, and a session with it as the only worker card.
 
 ### Speed on the B50
 
