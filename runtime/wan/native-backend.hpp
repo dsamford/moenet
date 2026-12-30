@@ -33,12 +33,28 @@ inline int gpu_rows() {
 }
 inline ggml_backend_dev_t strict_device(const char *name) {
     const std::string_view id(name);
-    if (moenet_gpu_guard_version()!=1 || id.substr(0,6)!="Vulkan" || id.size()<=6 ||
-        id.find_first_not_of("0123456789",6)!=std::string_view::npos)
+    size_t prefix=id.substr(0,6)=="Vulkan"?6:0;
+#ifdef _WIN32
+    if(id.substr(0,4)=="CUDA") prefix=4;
+#endif
+    if (moenet_gpu_guard_version()!=1 || !prefix || id.size()<=prefix ||
+        (id[prefix]=='0' && id.size()>prefix+1) ||
+        id.find_first_not_of("0123456789",prefix)!=std::string_view::npos)
         throw std::runtime_error("invalid strict GPU runtime or device identifier");
     auto dev=ggml_backend_dev_by_name(name);
-    if (!dev || ggml_backend_dev_type(dev)!=GGML_BACKEND_DEVICE_TYPE_GPU)
-        throw std::runtime_error("requested discrete Vulkan device unavailable");
+    if (!dev || ggml_backend_dev_type(dev)!=GGML_BACKEND_DEVICE_TYPE_GPU ||
+        id!=ggml_backend_dev_name(dev))
+        throw std::runtime_error("requested discrete GPU device unavailable");
+#ifdef _WIN32
+    if(prefix==4) {
+        const char *expected=std::getenv("MOENET_COORDINATOR_PCI");
+        ggml_backend_dev_props props{};
+        ggml_backend_dev_get_props(dev,&props);
+        if(!expected || !props.device_id || std::strlen(expected)!=12 ||
+           std::strcmp(expected,props.device_id)!=0 || std::getenv("GGML_CUDA_DEVICES"))
+            throw std::runtime_error("CUDA coordinator does not match the selected worker PCI address");
+    }
+#endif
     const char *description=ggml_backend_dev_description(dev);
 #ifdef _WIN32
     const char *required="RTX 5090";

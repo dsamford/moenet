@@ -71,11 +71,17 @@ function gpuBudget(index,{segments,blocks},context,model,weights,prefillRows,max
   // Each attention graph can reserve score scratch even when its worker
   // executes multiple contexts sequentially on a shared device.
   const oneScoreMatrixPerGraphBytes=(segments.length+Number(windows)+Number(tail))*context*prefillRows*16*4;
-  const runtimeBytes=native?nativeRuntimeBytes:0;
+  // The native draft nodes replace the sidecar's Q8 weights in place in
+  // the budget. Allow for projections, staging and CUDA graph allocations
+  // once on the coordinator, before scoring *each* possible cut.
+  const draftScratchBytes=windows && native && process.env.MOENET_COORDINATOR==='cuda' &&
+    process.env.MOENET_CUDA_DRAFT!=='ggml'?96*2**20:0;
+  const runtimeBytes=native?nativeRuntimeBytes+draftScratchBytes:0;
   const nominalVramBytes=32*2**30;
   return {
     index,segments,routedBlocks:blocks,
     nominalVramBytes,weightFileBytes,targetStateBytes,headStateBytes,estimatedWeightAndStateBytes,
+    ...(draftScratchBytes&&{draftScratchBytes}),
     remainingBeforeScratchBytes:nominalVramBytes-estimatedWeightAndStateBytes,
     oneScoreMatrixPerGraphBytes,...(native&&{runtimeBytes}),estimatedVramBytes:estimatedWeightAndStateBytes+oneScoreMatrixPerGraphBytes+runtimeBytes
   };

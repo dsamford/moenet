@@ -24,3 +24,18 @@ inline tokens history_proposal(const tokens &out,int width) {
     }
     return {};
 }
+
+// Extend four MTP guesses by three rows in the SAME target pass. The last
+// two emitted tokens and the four guesses form the query, never a source
+// for the suffix itself. The entire older match precedes that query.
+inline tokens ahead_suffix(const tokens &out,const tokens &draft,int width) {
+    constexpr int key=2, mtp=4, extra=3;
+    if(width<mtp+extra || int(draft.size())!=mtp) return {};
+    const int end=int(out.size());
+    for(int i=end-key-extra-mtp;i>=key;--i) {
+        if(std::equal(out.end()-key,out.end(),out.begin()+i-key) &&
+           std::equal(draft.begin(),draft.end(),out.begin()+i))
+            return {out.begin()+i+mtp,out.begin()+i+mtp+extra};
+    }
+    return {};
+}

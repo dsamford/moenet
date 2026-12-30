@@ -410,6 +410,7 @@ test('cache-only mTLS sessions negotiate per-card budgets without model transfer
     await assert.rejects(control(state,{...task,draftMode:'ahead'}),/upgraded worker/);
     // An older worker reads float32 only. Asking for more never falls back.
     await assert.rejects(control(state,{...task,wanFormat:'int8'}),/cannot use link format int8.*--wan-format float32/);
+    await assert.rejects(control(state,{...task,wanFormat:'float32:bf16'}),/cannot use link format bf16/);
     await assert.rejects(control(state,{...task,wanFormat:'fp8'}),/Unknown link format/);
     assert.deepEqual([(await waitFor('ready')).link.class,(await waitFor('ready')).link.reason],['internet','older-peer']);
     await control(state,task);
@@ -433,7 +434,7 @@ for(const {name,rows,depth,options,counts} of [
     rows:16,depth:16,options:{pipeline:'auto',draftMode:'ahead'},counts:[9,13,6]}
 ]) test(name,async t=>{
   const mode=options.draftMode??'adaptive';
-  const policies=mode==='adaptive'?['fixed-4','marginal',undefined,'fixed-4']:mode==='ahead'?['ahead-1-4','fixed-3']:[undefined,undefined];
+  const policies=mode==='adaptive'?['fixed-4','marginal',undefined,'fixed-4']:mode==='ahead'?['ahead-1-4','fixed-3','cost','extend',undefined]:[undefined,undefined];
   const root=await mkdtemp(join(tmpdir(),'moenet-resident-')),state=join(root,'server'),client=join(root,'worker');
   const port=await freePort(),log=()=>{},profile='mxfp4',trials=[],opens=[],checks=[];
   const prepare=async (cfg,head,flexible)=>{
@@ -453,7 +454,12 @@ for(const {name,rows,depth,options,counts} of [
       for(let task=args;task;task=await c.nextRequest(task.out)){
         trials.push(task['output-tokens']);
         assert.equal(task.policy,policies[trials.length-1]);
-        assert.equal(task.extendedHandover,rows===16);
+        const quality=mode==='ahead'&&trials.length>=3;
+        assert.equal(task.extendedHandover,rows===16&&!quality);
+        if(quality) {
+          assert.equal(task.qualityCase,'ledger');
+          assert.equal(task.linkFormat,'int8:bf16');
+        }
         assert.deepEqual([task.rows,task.pipeline,task.draftMode],[rows,depth,mode]);
         await send(c.socket,Buffer.from('go'));
         assert.equal(String(await c.read(2)),'ok');
@@ -514,11 +520,19 @@ for(const {name,rows,depth,options,counts} of [
     assert.equal((await waitFor('resident',3)).session.draftPolicy,'wan-v1');
     await control(state,{...task,out:join(root,'d.json')});
     assert.equal((await waitFor('resident',4)).session.draftPolicy,'fixed-4');
+  } else if(mode==='ahead') {
+    // Reuse one route for cost, fused extension, then true send-ahead.
+    const quality={...task,qualityCase:'ledger',extendedHandover:false,wanFormat:'int8:bf16',lanFormat:'int8:bf16'};
+    for(const [index,policy] of policies.entries()) {
+      if(index<2) continue;
+      await control(state,{...quality,out:join(root,'case-'+index+'.json'),draftMode:policy?'adaptive':'ahead',policy});
+      assert.equal((await waitFor('resident',index+1)).session.draftPolicy,policy??'ahead');
+    }
   }
   await control(state,{command:'release',id});
   await limit(job,deadline);
   await waitFor('offline');
-  assert.deepEqual(trials,mode==='adaptive'?[256,1024,256,256]:[256,1024]);
+  assert.deepEqual(trials,policies.map((_,i)=>i===1?1024:256));
   assert.deepEqual(opens.sort(),['linux','windows']);
   assert.deepEqual(checks.sort(),['linux','windows']);
 });

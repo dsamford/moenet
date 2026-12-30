@@ -2,14 +2,15 @@ import {gpuModel} from './gpu-model.mjs';
 import {spawn} from 'node:child_process';
 import {batchRows,contextSize,defaultRows,requestDeadline,gpuDraftWindow,gpuWarmReserve,maxGpuDraft,aheadPattern} from './context.mjs';
 import {wanMarginal} from './wan-marginal.mjs';
-import {lookupProposal} from './wan-history.mjs';
+import {aheadSuffix,lookupProposal} from './wan-history.mjs';
 import {validateTape,replaySummary} from './gpu-experiment.mjs';
 import {wanDepth} from './wan-depth.mjs';
+import {wanCost,wanCostFormat} from './wan-cost.mjs';
 export {maxGpuDraft};
 import {cpuProfile} from './native-profile.mjs';
 import {createInterface} from 'node:readline';
 import {join} from 'node:path';
-import {gpuBin} from './gpu-bin.mjs';
+import {decoderDirectory,checkCoordinator,checkDraftStats} from './cuda-coordinator.mjs';
 import {nativeEnvironment} from './gpu-env.mjs';
 import {readFile} from 'node:fs/promises';
 import {createHash} from 'node:crypto';
@@ -45,15 +46,18 @@ const {sha256,bytes}=gpuModel().head;
 export const mtp={sha256,bytes,width:3};
 export const calibrated=k=>k==='online'||k==='responsive';
 export const usesCost=k=>k==='net'||calibrated(k);
-const deep=k=>aheadPattern(k)!==null||k==='wan'||k==='marginal'||k==='history'||k==='prefix-replay';
+const deep=k=>aheadPattern(k)!==null||k==='cost'||k==='extend'||k==='wan'||k==='marginal'||k==='history'||k==='prefix-replay';
 export const methodFor=k=>aheadPattern(k)?'ahead':deep(k)||calibrated(k)?k:k==='net'?'network':k==='auto'?'adaptive':k==='probe'?'probe':k?'mtp':'greedy';
 export const maxDepth=k=>deep(k)?maxGpuDraft:calibrated(k)||['net','auto','probe'].includes(k)?mtp.width:k;
 
-export function validate(row,k,cap,rollback=mtp.width,returnHead=false) {
+export function validate(row,k,cap,rollback=mtp.width,returnHead=false,costFormat) {
   const {steps,tokens,generatedTokens:n}=row;
   const mode=methodFor(k);
-  const wan=mode==='wan'?wanDepth():mode==='marginal'||mode==='history'?wanMarginal(returnHead):null;
   const pattern=aheadPattern(k);
+  const extending=mode==='extend';
+  if(extending&&rollback!==maxGpuDraft) throw Error('Extend policy requires seven rollback slots');
+  if(mode==='cost'&&rollback!==maxGpuDraft) throw Error('Cost policy requires seven rollback slots');
+  const wan=mode==='cost'?wanCost(returnHead,costFormat):mode==='wan'?wanDepth():mode==='marginal'||mode==='history'?wanMarginal(returnHead):null;
   k=maxDepth(k);
   if(!Number.isInteger(k)||k<0||k>16||!Number.isInteger(cap)||cap<2||cap>4096||
      !Number.isInteger(row.promptTokens)||row.promptTokens<1||!Array.isArray(steps)||
@@ -67,7 +71,7 @@ export function validate(row,k,cap,rollback=mtp.width,returnHead=false) {
       row.draftMs+row.syncMs>row.wallMs+.01)) throw Error('Invalid learned decoder evidence');
   const audited=Boolean(row.logitHashes);
   const online=calibrated(mode),responsive=mode==='responsive';
-  if((wan||online||['ahead','adaptive','probe','network'].includes(mode))&&(!native||!audited)) throw Error('Missing target evidence');
+  if((wan||extending||online||['ahead','adaptive','probe','network'].includes(mode))&&(!native||!audited)) throw Error('Missing target evidence');
   if(mode==='network'||online) validateCost(row.cost);
   else if(row.cost!==undefined) throw Error('Unexpected network policy evidence');
   if(audited && (!Array.isArray(row.logitHashes)||row.logitHashes.length!==n||
@@ -84,6 +88,7 @@ export function validate(row,k,cap,rollback=mtp.width,returnHead=false) {
   let emitted=1,drafted=0,accepted=0,passes=0,replayRows=0,trimmed=0;
   for(const [i,s] of steps.entries()){
     const continuing=i<steps.length-1;
+    if(!extending&&(s.extendProposed!==undefined||s.extendAccepted!==undefined)) throw Error('Unexpected extending evidence');
     if(![s.draft,s.accepted,s.committed,s.replay].every(x=>Number.isInteger(x)&&x>=0)||
        s.draft>Math.min(k,cap-emitted-1)||s.accepted>s.draft||s.committed<1||
        (s.committed!==s.accepted+1 && !(i===steps.length-1 && s.committed===s.accepted))||
@@ -120,22 +125,30 @@ export function validate(row,k,cap,rollback=mtp.width,returnHead=false) {
                 s.lookupUs+s.draftUs+1000*s.targetMs>s.elapsedUs+1.01)
               throw Error('Invalid history lookup timing');
           } else if(s.source!==undefined||s.lookupUs!==undefined) throw Error('Unexpected history evidence');
-          if(!Array.isArray(s.gaps)||s.gaps.length!==(fromHistory?0:s.draft)||
+          const mtpRows=extending?Math.min(4,s.draft):s.draft;
+          if(extending) {
+            const prefix=guesses.slice(0,mtpRows);
+            const suffix=row.eog.includes(prefix.at(-1))?[]:aheadSuffix(tokens.slice(0,emitted),prefix,limit);
+            if(s.extendProposed!==suffix.length||s.extendAccepted!==Math.max(0,s.accepted-mtpRows)||
+               s.draft!==mtpRows+suffix.length||suffix.some((t,j)=>guesses[mtpRows+j]!==t))
+              throw Error('Draft inconsistent with verified extending suffix');
+          }
+          if(!Array.isArray(s.gaps)||s.gaps.length!==(fromHistory?0:mtpRows)||
               s.gaps.some(g=>!Number.isInteger(g)||g<0||g>100000)) throw Error('Invalid confidence gaps');
           for(const [j,g] of s.gaps.entries()) {
-            const stop=j+1===limit||row.eog.includes(guesses[j])||
+            const stop=j+1===(extending?Math.min(4,limit):limit)||row.eog.includes(guesses[j])||
               (wan&&!wan.extend(s.gaps.slice(0,j+1)))||
               (mode==='adaptive' && g<1500+300*j-250*trust[j])||
               (price && !(responsive?responsiveExtend(price,s.gaps.slice(0,j+1),trust,cap-emitted):
                 extend(price,s.gaps.slice(0,j+1),trust)));
-            if(Boolean(stop)!==(j+1===s.draft)) throw Error('Draft depth inconsistent with policy');
+            if(Boolean(stop)!==(j+1===mtpRows)) throw Error('Draft depth inconsistent with policy');
           }
-          if(wan) {
+          if(wan||extending) {
             if(!Number.isSafeInteger(s.elapsedUs)||!Number.isSafeInteger(s.draftUs)||s.elapsedUs<0||
                s.draftUs<0||s.draftUs>s.elapsedUs+1||Math.abs(s.elapsedUs-s.ms*1000)>1.01||
                !Number.isFinite(s.draftMs)||Math.abs(s.draftUs-s.draftMs*1000)>.51)
               throw Error('Invalid WAN depth timing evidence');
-            if(!fromHistory) wan.observe(s);
+            if(wan&&!fromHistory) wan.observe(s);
           } else if(mode!=='mtp') {
             for(let j=0;j<s.accepted;j++) trust[j]=Math.min(4,trust[j]+1);
             if(s.accepted<s.draft) trust[s.accepted]=Math.max(0,trust[s.accepted]-1);
@@ -149,9 +162,9 @@ export function validate(row,k,cap,rollback=mtp.width,returnHead=false) {
     passes+=1+Number(s.replay>0); replayRows+=s.replay;
   }
   if(emitted!==n) throw Error('Token count mismatch');
-  if((wan||online)&&Math.abs(steps.reduce((sum,s)=>sum+s.draftUs,0)-1000*row.draftMs)>steps.length*.5+1)
+  if((wan||extending||online)&&Math.abs(steps.reduce((sum,s)=>sum+s.draftUs,0)-1000*row.draftMs)>steps.length*.5+1)
     throw Error('Online draft clock does not reconcile');
-  if((wan||online)&&row.firstTokenMs+steps.reduce((sum,s)=>sum+s.elapsedUs,0)/1000>row.wallMs+.01)
+  if((wan||extending||online)&&row.firstTokenMs+steps.reduce((sum,s)=>sum+s.elapsedUs,0)/1000>row.wallMs+.01)
     throw Error('Online step clocks exceed request time');
   if(online&&row.draftMs+row.syncMs+steps.reduce((sum,s)=>sum+s.targetUs,0)/1000>row.wallMs+.01)
     throw Error('Online head and target clocks exceed request time');
@@ -218,7 +231,7 @@ export function checkPrefill(ready,pipeline,warmup,rows) {
   if((ready.warmup??false)!==warmup) throw Error('Native decoder did not confirm the requested warm-up setting');
 }
 
-export async function openDecoder(file,threads,cluster,head,inputs=prompts,context=4096,{demand=false,longCheck=false,prefixCheck,strictDevice,pipeline=1,returnHead=false,warmup=false,warmPrefix=0,rows=defaultRows,maxDraft=mtp.width,sendAhead=false,headLimit=mtp.bytes,observe}={}) {
+export async function openDecoder(file,threads,cluster,head,inputs=prompts,context=4096,{demand=false,longCheck=false,prefixCheck,strictDevice,cuda,pipeline=1,returnHead=false,warmup=false,warmPrefix=0,rows=defaultRows,maxDraft=mtp.width,sendAhead=false,headLimit=mtp.bytes,observe,replayLab=false}={}) {
   contextSize(context);
   const strict=strictDevice!==undefined;
   if(gpuDraftWindow(maxDraft)!==mtp.width&&!strict) throw Error('Deep speculation needs strict GPU workers');
@@ -234,21 +247,30 @@ export async function openDecoder(file,threads,cluster,head,inputs=prompts,conte
        typeof bridge.key!=='string'||!/^[0-9a-f]{32}$/.test(bridge.key))
       throw Error('Strict decoder needs an authenticated local coordinator pipe');
   }
-  const exe=join(gpuBin('win32'),'moenet-decode.exe');
+  if(cuda&&(!strict||!/^CUDA(0|[1-9]\d*)$/.test(cuda.device)||
+    !/^[a-f0-9]{4}:[a-f0-9]{2}:[a-f0-9]{2}\.[0-7]$/.test(cuda.pci)||typeof cuda.overlap!=='boolean'))
+    throw Error('Invalid CUDA coordinator binding');
+  const bin=decoderDirectory(cuda),exe=join(bin,replayLab?'moenet-replay.exe':'moenet-decode.exe');
   // Names the build in reports: the program, then the engine it loads.
   const build=createHash('sha256');
   if(head) {
     build.update(await readFile(exe));
     // A stale patched DLL can load the head but lack the reference-mode
     // switch. Check that this engine contains the CPU hook before timing it.
-    const dll=await readFile(join(gpuBin('win32'),'llama.dll'));
+    const dll=await readFile(join(bin,'llama.dll'));
     build.update(dll);
+    if(cuda) build.update(await readFile(join(bin,'ggml-cuda.dll')));
     if(!dll.includes('MOENET_MTP_REF')||!dll.includes('ggml_backend_cpu_set_use_ref'))
       throw Error('Rebuild runtime/wan/build.ps1 for reference CPU arithmetic');
     if(strict&&!dll.includes('MOENET_PIPE'))
       throw Error('Rebuild runtime/wan/build.ps1 for the local GPU coordinator pipe');
   }
-  const env=nativeEnvironment(strictDevice);
+  const env=nativeEnvironment(cuda?.device??strictDevice);
+  if(cuda) {
+    env.MOENET_COORDINATOR_PCI=cuda.pci;
+    if(cuda.draftKernels==='native-q8') env.MOENET_CUDA_DRAFT='native-q8';
+    if(cuda.overlap&&pipeline>1) env.MOENET_CUDA_OVERLAP='1';
+  }
   if(returnHead) {
     if(!strict||pipeline<=1||!cluster?.bridge?.chain) throw Error('Head return requires pipelined GPU inference');
     env.MOENET_RETURN_HEAD='1';
@@ -322,7 +344,8 @@ export async function openDecoder(file,threads,cluster,head,inputs=prompts,conte
   }
   try {
     const ready=await read();
-    if((ready.sendAhead??false)!==sendAhead) throw Error('Rebuild the native decoder to send batches ahead');
+    if((ready.sendAhead??false)!==sendAhead||(sendAhead&&ready.trueAheadVersion!==1)) throw Error('Rebuild the native decoder to send batches ahead');
+    checkCoordinator(ready,cuda,pipeline);
     if((ready.returnHead??false)!==returnHead) throw Error('Native decoder return mode mismatch');
     if(ready.context!==context) throw Error('Rebuild the decoder for the requested context');
     checkPrefill(ready,pipeline,warmup,strict?rows:undefined);
@@ -337,8 +360,14 @@ export async function openDecoder(file,threads,cluster,head,inputs=prompts,conte
     return {pid:child.pid,sha256:head?build.digest('hex'):undefined,warmupBatches:ready.warmupBatches,warmupPrefix:ready.warmupPrefix??0,
       pipeline:ready.pipeline??1,warmup:ready.warmup??false,warmupMs:ready.warmupMs??null,weightBytes:ready.weightBytes,headBytes:ready.headBytes,cacheBytes:ready.cacheBytes,
       headCacheBytes:ready.headCacheBytes,cpuProfile:ready.cpuProfile,close,
-      async run(workload,cap,k,profile,oracle,price) {
+      async run(workload,cap,k,profile,oracle,price,costFormat='float32') {
       const depth=maxDepth(k);
+      const shadow=k==='prefix-replay'&&oracle?.shadowDraft===true;
+      if(replayLab&&k!=='prefix-replay') throw Error('Replay probe requires a replay tape');
+      if(shadow&&ready.shadowReplayVersion!==1) throw Error('Rebuild the Windows decoder for shadow replay');
+      if(k==='extend'&&ready.extendPolicyVersion!==1) throw Error('Rebuild the Windows decoder for --draft extend');
+      if(k==='cost'&&ready.costPolicyVersion!==2)
+        throw Error('Rebuild the Windows decoder for --draft cost');
       if(busy||!Object.hasOwn(inputs,workload)||!Number.isInteger(depth)||depth<0||depth>(head?maxDraft:16)||
          (head&&!strict&&(deep(k)||depth>mtp.width))||(aheadPattern(k)&&!sendAhead)||
          (!head&&typeof k!=='number')||
@@ -351,17 +380,19 @@ export async function openDecoder(file,threads,cluster,head,inputs=prompts,conte
         if(k==='probe' && (cap!==14||!Array.isArray(oracle)||oracle.length!==cap||
            !oracle.every(t=>Number.isInteger(t)&&t>=0&&t<262144&&!ready.eog.includes(t))))
           throw Error('Invalid recovery oracle');
-        const pattern=aheadPattern(k),command=pattern?'-10':k==='history'?'-9':k==='prefix-replay'?'-8':k==='marginal'?'-7':k==='wan'?'-6':k==='responsive'?'-5':k==='online'?'-4':k==='net'?'-3':k==='auto'?'-1':k==='probe'?'-2':String(k);
+        const pattern=aheadPattern(k),command=pattern?'-12':k==='extend'?'-13':k==='cost'?'-10':k==='history'?'-9':k==='prefix-replay'?'-8':k==='marginal'?'-7':k==='wan'?'-6':k==='responsive'?'-5':k==='online'?'-4':k==='net'?'-3':k==='auto'?'-1':k==='probe'?'-2':String(k);
         let args='';
-        if(usesCost(k)) {
+        if(k==='cost') args=wanCostFormat(costFormat)+' ';
+        else if(usesCost(k)) {
           const {fixedUs,rowUs,baseUs,extraUs}=validateCost(price);
           args=[fixedUs,rowUs,baseUs,extraUs].join(' ')+' ';
         } else if(k==='prefix-replay') args=validateTape(oracle,cap,prefixCheck,context);
         else if(pattern) args=pattern.first+' '+pattern.next+' ';
         else if(k==='probe') args=oracle.join(' ')+' ';
-        const line=command+' '+cap+' '+args+inputs[workload]+'\n';
+        const line=(shadow?'-11':command)+' '+cap+' '+args+inputs[workload]+'\n';
         if(!child.stdin.write(line)) await once(child.stdin,'drain');
         const row=await read();
+        checkDraftStats(row,cuda);
         if(usesCost(k)&&Object.keys(price).some(key=>price[key]!==row.cost?.[key]))
           throw Error('Native cost input mismatch');
         if(Boolean(head)!==(row.method!==undefined)) throw Error('Decoder mode mismatch');
@@ -370,7 +401,7 @@ export async function openDecoder(file,threads,cluster,head,inputs=prompts,conte
           row.eog=ready.eog;
         }
         row.hostMs=performance.now()-start;
-        const stats=k==='prefix-replay'?{diagnostic:replaySummary(oracle,row)}:validate(row,k,cap,maxDraft,returnHead);
+        const stats=k==='prefix-replay'?{diagnostic:replaySummary(oracle,row)}:validate(row,k,cap,maxDraft,returnHead,costFormat);
         const network=cluster?.end(row);
         const {hex,...metrics}=row;
         return {...metrics,...stats,k,workload,cap,text:Buffer.from(hex,'hex').toString('utf8'),network};

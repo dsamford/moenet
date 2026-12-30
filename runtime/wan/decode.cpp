@@ -46,7 +46,7 @@ struct ForcedBatch {tokens rows; int keep;};
 // Guesses in a chain's first batch, and in each batch sent before earlier replies are back.
 struct AheadPattern {
     int first=0,next=0;
-    bool valid() const {return first>=1 && next>=1 && first+next<=moenet_native::gpu_max_drafts;}
+    bool valid() const {return first>=1 && next>=1 && first<=moenet_native::gpu_max_drafts-next;}
 };
 using Clock=std::chrono::steady_clock;
 double ms(Clock::time_point t) {return std::chrono::duration<double,std::milli>(Clock::now()-t).count();}
@@ -67,6 +67,7 @@ tokens propose(const tokens &history,int k) {
 
 #include "mtp.hpp"
 #include "wan-history.hpp"
+#include "wan-cost.hpp"
 #include "digest.hpp"
 
 // Coordinator blocks before the chain, in their own context. Blocks after the
@@ -173,6 +174,9 @@ struct Engine {
         batch.logits=logits.data();
         if(split) split->collect(position,batch.n_tokens);
         else if(std::getenv("MOENET_SEGMENTS")) moenet_batch(position,batch.n_tokens,nullptr,nullptr);
+        // The preceding MTP commit can overlap the next split head and ordered
+        // pipe receive. Fence before reusing the target output storage.
+        if(head) head->drain();
         const auto start=Clock::now();
         require(llama_decode(ctx,batch)==0,"target decode failed");
         llama_synchronize(ctx);
@@ -266,6 +270,9 @@ struct Engine {
         const auto spent=[&]{return std::array<double,6>{split->head_ms,split->submit_ms,split->wait_ms,split->tail_ms,head->sync_ms,hash_ms};};
         auto before=spent();
         while(!done()) {
+            // Includes projections for every batch submitted this step, even
+            // if a later rejection makes its reply stale.
+            int mtp_drafted=0;
             if(!head->chain.open) {
                 start=sent=int(history.size())-1;
                 head->open_chain(out.back(),start);
@@ -279,6 +286,7 @@ struct Engine {
                 if(!first && (size<1 || int(guesses.size())+pattern.next>window || sent-start+size>longest ||
                               llama_vocab_is_eog(vocab,head->chain.next))) break;
                 const auto drafted=head->extend_chain(size);
+                mtp_drafted+=int(drafted.size());
                 Flight f{{},sent,++number,!first};
                 if(first) f.xs.push_back(out.back());
                 f.xs.insert(f.xs.end(),drafted.begin(),drafted.end());
@@ -290,6 +298,7 @@ struct Engine {
             Flight f=std::move(flight.front());
             flight.pop_front();
             const int rows=int(f.xs.size()),checked=rows-1+int(!flight.empty());
+            require(checked>=0 && size_t(checked)<=guesses.size(),"incomplete draft chain");
             const tokens proposals(guesses.begin(),guesses.begin()+checked);
             const auto target_start=Clock::now();
             require(llama_memory_seq_pos_max(memory,0)==f.pos-1,"stale recurrent context");
@@ -331,7 +340,8 @@ struct Engine {
             if(steps.tellp()>0) steps<<',';
             // Steps overlap: the parts lie inside ms, but include other batches' work.
             steps<<std::setprecision(12)<<"{\"batch\":"<<f.number<<",\"ahead\":\""<<(f.ahead?"used":thrown?"discarded":"none")
-                 <<"\",\"discarded\":"<<thrown<<",\"rows\":"<<rows<<",\"draftMs\":"<<(head->draft_ms-drafts_before)
+                 <<"\",\"discarded\":"<<thrown<<",\"rows\":"<<rows<<",\"mtpDrafted\":"<<mtp_drafted
+                 <<",\"draftMs\":"<<(head->draft_ms-drafts_before)
                  <<",\"targetMs\":"<<target_ms<<",\"commitMs\":"<<ms(commit_start);
             const auto parts=spent();
             const char *names[]={"headMs","submitMs","waitMs","tailMs","syncMs","hashMs"};
@@ -349,17 +359,20 @@ struct Engine {
         split->drain();
         split->ahead=false;
     }
-    void run(int k,int cap,const std::string &str,const tokens &oracle,const DraftCost &cost,const std::vector<ForcedBatch> &tape,AheadPattern pattern={}) {
+    void run(int k,int cap,const std::string &str,const tokens &oracle,const DraftCost &cost,const std::vector<ForcedBatch> &tape,
+             int cost_format,AheadPattern pattern) {
         const bool adaptive=k==-1,probe=k==-2,responsive=k==-5,online=k==-4||responsive,net=k==-3||online;
-        const bool wan=k==-6,use_history=k==-9,marginal=k==-7||use_history,forced=k==-8,ahead=k==-10;
+        const bool shadow=k==-11,ahead=k==-12,extend=k==-13;
+        const bool priced=k==-10,wan=k==-6||priced,use_history=k==-9,marginal=k==-7||use_history,forced=k==-8||shadow;
+        WanCost controller(moenet_returns_head(),cost_format);
         WanMarginal learned_cost;
         if(moenet_returns_head()) learned_cost.extra_kib=48;
         WanDepth depth;
         OnlineCost estimator;
-        if(adaptive||probe||net||wan||marginal||forced) {
+        if(adaptive||probe||net||wan||marginal||forced||extend) {
             require(head!=nullptr,"adaptive and recovery modes require MTP");
-            require(!(wan||marginal||forced)||std::getenv("MOENET_STRICT_GPU"),"WAN depth requires GPU workers");
-            k=(wan||marginal||forced)?moenet_native::gpu_max_drafts:3;
+            require(!(wan||marginal||forced||extend)||std::getenv("MOENET_STRICT_GPU"),"WAN depth requires GPU workers");
+            k=(wan||marginal||forced||extend)?moenet_native::gpu_max_drafts:3;
         }
         if(ahead) {
             require(head && split && split->depth>1 && moenet_native::send_ahead() && pattern.valid(),"sending ahead was not negotiated");
@@ -409,7 +422,7 @@ struct Engine {
                 }
                 finish(p,false,i);
             } else decode(p,false,i);
-            if(learned) head->commit(ctx,p,i,int(p.size()));
+            if(learned) head->commit(ctx,p,i,int(p.size()),true);
             const int completed=i+int(p.size());
             // The final row of each prefill batch already has logits. Audit
             // that next-token decision without decoding or appending it.
@@ -425,12 +438,15 @@ struct Engine {
                 std::fprintf(stderr,"MOENET_PREFILL %d/%d\n",completed,n);
         }
         if(split) require(split->pending.empty() && submitted==n,"incomplete pipelined prefill");
+        if(head) head->drain();
         tokens out;
         auto emit=[&](llama_token t){out.push_back(t);history.push_back(t);};
         emit(best(-1));
         const double first=ms(start);
         const bool timing=stage && head && std::getenv("MOENET_GPU_TIMING");
         if(timing) std::fprintf(stderr,"MOENET_GPU_PREFILL_MS %.3f MTP_SYNC_MS %.3f\n",first,head->sync_ms);
+        if(timing && head->overlap) std::fprintf(stderr,"MOENET_GPU_MTP_OVERLAP COMMITS %d DRAIN_MS %.3f\n",
+            head->deferred,head->drain_ms);
         if(timing && split) std::fprintf(stderr,"MOENET_GPU_PIPELINE DEPTH %d BATCHES %d HEAD_MS %.3f SUBMIT_MS %.3f WAIT_MS %.3f TAIL_MS %.3f\n",
             split->depth,split->batches,split->head_ms,split->submit_ms,split->wait_ms,split->tail_ms);
         auto done=[&](){return int(out.size())>=cap || (!forced && llama_vocab_is_eog(vocab,out.back()));};
@@ -445,13 +461,21 @@ struct Engine {
             auto begin=Clock::now();
             const int remaining=cap-int(out.size());
             const int pos=int(history.size())-1;
-            const int width=std::min(k,remaining-1);
+            const int width=std::min(priced?controller.depth():k,remaining-1);
             const auto quote=responsive?estimator.responsive(cost):online?estimator.quote(cost):OnlineCost::Quote{};
             const auto *price=online?&quote.price:net?&cost:nullptr;
             const double prior_drafts=learned?head->draft_ms:0;
             const double prior_parts[]={split?split->head_ms:0,split?split->submit_ms:0,split?split->wait_ms:0,
                                         split?split->tail_ms:0,head?head->sync_ms:0,hash_ms};
             const auto *record=forced?&tape.at(step):nullptr;
+            // Exercise the real MTP prediction and cache rollback without
+            // letting it choose the target's inputs, width or retained rows.
+            // The pending token is from the tape even after an argmax differs.
+            tokens shadow_proposals;
+            if(shadow) {
+                shadow_proposals=head->predict(record->rows.front(),pos,int(record->rows.size())-1,
+                                               false,nullptr,remaining);
+            }
             tokens guess;
             int64_t lookup_us=0;
             if(use_history) {
@@ -466,8 +490,15 @@ struct Engine {
                 head->gaps.clear();
             } else {
                 guess=record?tokens(record->rows.begin()+1,record->rows.end()):
-                    learned?head->predict(out.back(),pos,width,adaptive,price,remaining,wan?&depth:nullptr,
+                    learned?head->predict(out.back(),pos,extend?std::min(width,4):width,adaptive,price,remaining,wan&&!priced?&depth:nullptr,
                                           marginal?&learned_cost:nullptr):propose(history,width);
+            }
+            // No second outstanding decode batch. A wrong prefix can discard
+            // all seven guesses using the existing one-batch rollback window.
+            const int mtp_rows=int(guess.size());
+            if(extend && mtp_rows==4 && !llama_vocab_is_eog(vocab,guess.back())) {
+                const auto suffix=ahead_suffix(out,guess,width);
+                guess.insert(guess.end(),suffix.begin(),suffix.end());
             }
             // Dedicated, untimed recovery challenge only. Supply a valid
             // prefix of length 0,1,2,3 then a deliberately incorrect suffix.
@@ -548,14 +579,19 @@ struct Engine {
             const auto elapsed_us=std::chrono::duration_cast<std::chrono::microseconds>(Clock::now()-begin).count();
             if(steps.tellp()>0) steps<<',';
             steps<<"{";
-            if(wan || marginal) {
+            if(extend) {
+                steps<<"\"extendProposed\":"<<(int(guess.size())-mtp_rows)
+                     <<",\"extendAccepted\":"<<std::max(0,accepted-mtp_rows)<<",";
+            }
+            if(wan || marginal || extend) {
                 const auto draft_us=std::llround(1000*(head->draft_ms-prior_drafts));
                 steps<<"\"elapsedUs\":"<<elapsed_us<<",\"draftUs\":"<<draft_us<<",";
                 if(use_history)
                     steps<<"\"source\":\""<<(from_history?"history":"mtp")<<"\",\"lookupUs\":"<<lookup_us<<",";
                 // Lookup hits provide no evidence of MTP cost or accuracy.
-                if(wan) depth.observe(int(guess.size()),accepted,committed,elapsed_us,draft_us);
-                else if(!from_history) learned_cost.observe(int(guess.size()),accepted,committed,elapsed_us,draft_us,target_us);
+                if(priced) controller.observe(int(guess.size()),accepted,elapsed_us,draft_us,target_us);
+                else if(wan) depth.observe(int(guess.size()),accepted,committed,elapsed_us,draft_us);
+                else if(marginal && !from_history) learned_cost.observe(int(guess.size()),accepted,committed,elapsed_us,draft_us,target_us);
             }
             if(gpu_steps) {
                 // Exclusive draft, target (including the WAN) and commit /
@@ -580,6 +616,11 @@ struct Engine {
             }
             if(head) {
                 if(forced) steps<<"\"ranking\":["<<ranking.str()<<"],";
+                if(shadow) {
+                    steps<<"\"shadowProposals\":[";
+                    for(size_t i=0;i<shadow_proposals.size();i++) steps<<(i?",":"")<<shadow_proposals[i];
+                    steps<<"],";
+                }
                 if(learned && !probe && !forced) {
                     steps<<"\"gaps\":[";
                     for(size_t i=0;i<head->gaps.size();i++) steps<<(i?",":"")<<head->gaps[i];
@@ -612,11 +653,12 @@ struct Engine {
         for(size_t i=0;i<hashes.size();++i) listed<<(i?",":"")<<'"'<<hashes[i]<<'"';
         std::cout<<std::setprecision(10)<<"{";
         if(stage) std::cout<<"\"prefixes\":["<<prefixes.str()<<"],";
+        if(head) head->native.evidence(std::cout,head->sync_rows);
         if(net) std::cout<<"\"cost\":{\"fixedUs\":"<<cost.fixed_us<<",\"rowUs\":"<<cost.row_us
                         <<",\"baseUs\":"<<cost.base_us<<",\"extraUs\":"<<cost.extra_us<<"},";
         if(head) std::cout<<"\"logitHashes\":["<<listed.str()<<"],\"hashMs\":"<<digest_ms<<",\"stop\":\""
             <<(llama_vocab_is_eog(vocab,out.back())?"eog":"cap")<<"\","
-            <<"\"method\":\""<<(ahead?"ahead":forced?"prefix-replay":use_history?"history":marginal?"marginal":wan?"wan":probe?"probe":responsive?"responsive":online?"online":net?"network":adaptive?"adaptive":learned?"mtp":"greedy")<<"\",\"draftMs\":"<<head->draft_ms
+            <<"\"method\":\""<<(ahead?"ahead":forced?"prefix-replay":extend?"extend":use_history?"history":marginal?"marginal":priced?"cost":wan?"wan":probe?"probe":responsive?"responsive":online?"online":net?"network":adaptive?"adaptive":learned?"mtp":"greedy")<<"\",\"draftMs\":"<<head->draft_ms
             <<",\"syncMs\":"<<head->sync_ms<<",\"syncRows\":"<<head->sync_rows<<",";
         if(ahead) std::cout<<"\"pattern\":["<<pattern.first<<","<<pattern.next<<"],\"abandoned\":"<<abandoned<<",";
         std::cout<<"\"promptTokens\":"<<n<<",\"generatedTokens\":"<<out.size()
@@ -688,6 +730,8 @@ int main(int argc,char **argv) {
         auto vocab=llama_model_get_vocab(model.get());
         std::unique_ptr<Mtp> head;
         if(argc==4) head=std::make_unique<Mtp>(argv[3],ctx.get(),mp,cp);
+        const bool cuda=strict && std::strncmp(strict,"CUDA",4)==0;
+        if(head) head->overlap=cuda && depth>1 && std::getenv("MOENET_CUDA_OVERLAP");
         std::unique_ptr<Split> split;
         if(depth>1) split=std::make_unique<Split>(model.get(),cp,depth);
         Engine engine{ctx.get(),vocab,llama_vocab_n_tokens(vocab),head.get()};
@@ -700,7 +744,11 @@ int main(int argc,char **argv) {
         const auto warm_ms=warmup?ms(warm_start):0.0;
         // Both coordinator contexts own target state. The MTP sidecar is separate.
         const auto target_cache=moenet_cache_bytes(ctx.get())+(split?moenet_cache_bytes(split->ctx.get()):0);
-        std::cout<<"{\"eog\":[";
+        std::cout<<"{";
+        if(cuda) std::cout<<"\"cudaDevice\":\""<<strict<<"\",\"cudaPci\":\""
+            <<std::getenv("MOENET_COORDINATOR_PCI")<<"\",\"cudaOverlap\":"<<(head->overlap?"true":"false")<<",";
+        if(cuda) std::cout<<"\"draftKernels\":\""<<(head->native.take?"native-q8":"ggml")<<"\",";
+        std::cout<<"\"eog\":[";
         bool first=true;
         for(int i=0;i<engine.n_vocab;i++) if(llama_vocab_is_eog(vocab,i)){
             std::cout<<(first?"":",")<<i; first=false;
@@ -712,6 +760,7 @@ int main(int argc,char **argv) {
                  <<",\"cpuProfile\":\""<<profile<<"\""
                  <<",\"headBytes\":"<<(head?llama_model_size(head->model.get()):0)
                  <<",\"sendAhead\":"<<(split && moenet_native::send_ahead()?"true":"false")
+                 <<",\"trueAheadVersion\":1,\"shadowReplayVersion\":1,\"extendPolicyVersion\":1,\"costPolicyVersion\":2"
                  <<",\"rollbackWindow\":"<<llama_n_rs_seq(ctx.get())
                  <<",\"returnHead\":"<<(return_head?"true":"false")
                  <<",\"gpuGuard\":"<<(strict?1:0)
@@ -727,6 +776,8 @@ int main(int argc,char **argv) {
             std::istringstream in(line);
             int k,cap;
             require(bool(in>>k>>cap),"expected K cap prompt");
+            int cost_format=0;
+            if(k==-10) require(bool(in>>cost_format) && cost_format>=1 && cost_format<=3,"invalid cost format");
             DraftCost cost;
             if(k==-3||k==-4||k==-5) require(bool(in>>cost.fixed_us>>cost.row_us>>cost.base_us>>cost.extra_us) &&
                               cost.valid(),"invalid sweep or row cost");
@@ -737,7 +788,7 @@ int main(int argc,char **argv) {
                 for(auto &t:oracle) require(bool(in>>t) && t>=0 && t<engine.n_vocab && !llama_vocab_is_eog(vocab,t),"invalid probe token");
             }
             std::vector<ForcedBatch> tape;
-            if(k==-8) {
+            if(k==-8||k==-11) {
                 require(strict && head && cap>=2 && cap<=4096,"invalid replay size");
                 int kept=0;
                 while(kept<cap-1) {
@@ -751,11 +802,11 @@ int main(int argc,char **argv) {
                 }
             }
             AheadPattern pattern;
-            if(k==-10) require(bool(in>>pattern.first>>pattern.next) && pattern.valid(),"invalid send-ahead pattern");
+            if(k==-12) require(bool(in>>pattern.first>>pattern.next) && pattern.valid(),"invalid send-ahead pattern");
             std::string prompt;
             std::getline(in,prompt);
             require(prompt.size()>1,"missing prompt");
-            engine.run(k,cap,prompt.substr(1),oracle,cost,tape,pattern);
+            engine.run(k,cap,prompt.substr(1),oracle,cost,tape,cost_format,pattern);
         }
         split.reset();
         head.reset();

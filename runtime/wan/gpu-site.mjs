@@ -17,7 +17,7 @@ import {gpuModel} from './gpu-model.mjs';
 import {launch,reader,validateReply} from './transport.mjs';
 import {gpuTimingEnabled} from './gpu-env.mjs';
 import {blame,frames,isReportFrame,measureLink,packPart,packParts,readBody,readPart,readReportHeader,reportFrame} from './run-report.mjs';
-import {linkFormat,linkMeter,openHeader,wireSize} from './link-format.mjs';
+import {phaseFormats,linkMeter,openHeader,wireSize} from './link-format.mjs';
 import {tcpCounters,tcpSince} from './run-sampler.mjs';
 
 // The hello includes a fresh nonce. Both operators can match their local
@@ -449,7 +449,7 @@ export async function connectGpuSite(manifest,site,dir,open=launch,channel,depth
   const timeout=endpoint.timeoutMs;
   const hello=gpuHello(manifest,owners);
   let socket,read,ledger,peerPart,halted=false,active=0,seq=0,checking=false,reload=false;
-  let tcpBefore,format=linkFormat(channel?.linkFormat);
+  let tcpBefore,format=phaseFormats(channel?.linkFormat);
   const meter=linkMeter();
   const sampleTcp=()=> (channel?.tcpCounters??tcpCounters)(socket);
   const flow=lanes();
@@ -492,7 +492,9 @@ export async function connectGpuSite(manifest,site,dir,open=launch,channel,depth
     const info=inspect(raw,++seq,owners[0]);
     info.downBytes=replySize(info.rows,owners[0].returnHead);
     if(frame.length!==info.upBytes) throw Error('Wrong GPU frame length');
-    const number=seq,inFlight=active,wireFormat=format,tail=owners[0].returnHead;
+    const number=seq,inFlight=active,tail=owners[0].returnHead;
+    // Capture the phase per frame before concurrent sends and replies.
+    const wireFormat=info.position<owners[0].promptTokens?format.prefill:format.decode;
     // Enter every stage now, before the first await, so that all of them see
     // the frames in the same order. Keep the decoder's header for the reply.
     let begun=started,dispatched=0,flushed=0;
@@ -621,7 +623,7 @@ export async function connectGpuSite(manifest,site,dir,open=launch,channel,depth
     // The format of the next request. Every frame names its own.
     useFormat(name) {
       if(active) throw Error('GPU request still active or route unavailable');
-      format=linkFormat(name);
+      format=phaseFormats(name);
     },
     begin(profile) {
       if(checking||reload||flow.error||active) throw Error('GPU request still active or route unavailable');
