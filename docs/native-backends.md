@@ -290,9 +290,10 @@ States: **tested** on that card, **path tested** (the same path ran correctly on
 | CUDA Hopper sm_90 | tensor cores, int8 (`mma` 16x8x32) | yes (`dp4a`) | CUDA | matrix, dot, baseline | compiled only |
 | CUDA Blackwell sm_100 | tensor cores, int8 (`mma` 16x8x32) | yes (`dp4a`) | CUDA | matrix, dot, baseline | compiled only |
 | CUDA Blackwell sm_120 (RTX 50) | tensor cores, int8 and FP4 | yes (`dp4a`) | CUDA | matrix, dot, baseline and explicit fp4 | **tested** on Windows RTX 5090 with synthetic blocks |
-| SYCL Xe1 Arc Alchemist (dg2) | XMX | see below | oneAPI | matrix, baseline | not built |
-| SYCL Xe2 Battlemage (bmg) | XMX | see below | oneAPI | matrix, baseline | not built |
-| SYCL Xe-LP (tgl, dg1, rkl, adl) | none | see below | - | baseline | not built |
+| SYCL Xe1 Arc Alchemist (dg2) | XMX | yes (`dp4a`) | oneAPI | matrix, baseline | baseline: path tested on bmg_g21. matrix (8 outputs wide): compiled only |
+| SYCL Xe2 Battlemage bmg_g21 (Arc Pro B50) | XMX | yes (`dp4a`) | oneAPI | matrix, baseline | tested, see [`native-sycl.md`](native-sycl.md) |
+| SYCL Xe2 bmg_g31, Lunar Lake (lnl_m) | XMX | `dp4a` expected, not looked at | oneAPI | matrix, baseline | both paths tested on bmg_g21 |
+| SYCL Xe-LP (tgl, dg1, rkl, adl) | none | yes (`dp4a`) | - | baseline | path tested on bmg_g21 |
 
 HIP self-test on an R9700, 2026-12-29, **passed on all three paths**: 438 checks with the small generated model, 342 with public
 blocks 20-22, 951 with calibrated blocks 12-19 and 192 with the calibrated last blocks 38-39. With the generated model at
@@ -376,7 +377,7 @@ Where this comes from:
   10.0. PTX ISA 9.5: the int8 form of `mma` with shape m16n8k32 requires sm_80 or higher, `dp4a` sm_61 or higher. Both were
   also compiled for sm_80, 86, 89, 90, 100, 103, 120 and 121 with toolkit 13.2: `dp4a` becomes one instruction
   (`IDP.4A.S8.S8`) on each.
-- Dot products on Intel cards were not looked up. Their author fills in those cells from vendor documents.
+- Dot products on Intel: read from the machine code Intel's compiler generated, see [`native-sycl.md`](native-sycl.md).
 
 ## CUDA backend
 

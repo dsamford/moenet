@@ -127,7 +127,14 @@ ${line}`],
   ['    GGML_ASSERT(n_outputs >= 1);\n\n    ggml_backend_sched_reset(sched.get());\n',
    line=>line+'    moenet_reset_graphs();\n'],
   ['        // reset the previous graph results to make sure that they won\'t be reused\n',
-   line=>line+'        moenet_reset_graphs();\n']
+   line=>line+'        moenet_reset_graphs();\n'],
+  // A reservation may replace the scheduler or change the graph size limit.
+  // Start again with one graph instead of keeping others made for old settings.
+  ['    gf_res_prev_active = nullptr;\n\n    gf_res_reserve->set_max_nodes(max_nodes);\n',
+   line=>`    // the other graphs were made for the old settings, and hold the old compute buffer
+    moenet_graphs.clear();
+    moenet_graph_key = {0, 0};
+${line}`]
 ];
 const rowGraphMembers=[
   ['    ggml_backend_sched_ptr sched;\n', line=>`${line}

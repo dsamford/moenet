@@ -6,8 +6,9 @@ import {setTimeout as delay} from 'node:timers/promises';
 import {join} from 'node:path';
 import {pathToFileURL} from 'node:url';
 import {parseArgs} from 'node:util';
-import {replySize,segmentRowBytes} from '../runtime/wan/network.mjs';
 import {maxGpuDraft} from '../runtime/wan/context.mjs';
+import {wireSize} from '../runtime/wan/link-format.mjs';
+import {linkName,reasonText} from '../runtime/wan/link-class.mjs';
 import {RunRecorder,aheadStates,checkParts,checkPart,maxReportBytes,maxSites,readParts,reportKind,round,spread} from '../runtime/wan/run-report.mjs';
 
 const sum=values=>values.reduce((s,x)=>s+x,0);
@@ -178,11 +179,11 @@ export function readReport(text) {
 // A scanner or reader can briefly deny a Windows rename or unlink. Keep the
 // pending report in place until the atomic replacement succeeds. Never fall
 // back to overwriting another request's file or retry a name collision.
-async function publishFile(operation) {
+async function publishFile(operation,maxDelay=160) {
   for(let wait=10;;wait*=2) {
     try {return await operation();}
     catch(error) {
-      if(wait>160||!['EBUSY','EACCES','EPERM'].includes(error.code)) throw error;
+      if(wait>maxDelay||!['EBUSY','EACCES','EPERM'].includes(error.code)) throw error;
       await delay(wait);
     }
   }
@@ -209,11 +210,17 @@ export class RunReporter extends RunRecorder {
     if(this.role==='coordinator') this.id=randomBytes(8).toString('hex');
     super.begin(phase);
   }
+  // An open request with its whole prompt, not a warm-up.
+  get whole() {
+    const {promptTokens,rows}=this.options;
+    // The bounded trace evicts batches from the middle of long prompts.
+    // Those rows still count at a resident boundary without a report frame.
+    return this.open&&this.batches.length+this.omitted>=Math.ceil(promptTokens/rows);
+  }
   // Position zero on a site that is not the coordinator: a new request, or the
   // first one after a warm-up, which is not a request of its own.
   async restart() {
-    const {promptTokens,rows}=this.options;
-    if(this.open&&this.batches.length>=Math.ceil(promptTokens/rows)) await this.conclude('ended');
+    if(this.whole) await this.conclude('ended');
     this.begin();
   }
   async conclude(status,details={}) {
@@ -227,6 +234,7 @@ export class RunReporter extends RunRecorder {
       this.options={};this.gpus.clear();this.links.clear();this.software={};this.batches=[];
       this.#part=this.finish(status,{at});
     }
+    for(const d of this.#part.dropped) this.log('Run report without '+leftOut(d));
     this.#file=undefined;
     await this.lacking(this.peer?'pending':'not-offered');
     return this.#part;
@@ -243,15 +251,11 @@ export class RunReporter extends RunRecorder {
     // Contents only: the frame itself was complete.
     let read;
     try {
-      read=readParts(body);
-      const {parts,missing}=read,own=parts.find(p=>p.site===this.site);
-      if(!parts[0].id||!parts[0].started||!own||parts.length+missing.length!==this.sites||
-        [...parts,...missing].some(p=>p.site>=this.sites)) return this.lacking('invalid');
-      // A report returned by the coordinator may omit the tables for size.
       // It must still describe this request and preserve our measurements.
-      const local=this.part();
-      if(!own.batches&&!own.rounds) local.batches=local.rounds=null;
-      if(JSON.stringify(own)!==JSON.stringify(local)) return this.lacking('invalid');
+      read=readParts(body,this.part());
+      const {parts,missing}=read;
+      if(!parts[0].id||!parts[0].started||parts.length+missing.length!==this.sites||
+        [...parts,...missing].some(p=>p.site>=this.sites)) return this.lacking('invalid');
     } catch {return this.lacking('invalid');}
     this.waiting=false;
     await this.#write(combineParts(read.parts,read.missing));
@@ -268,7 +272,9 @@ export class RunReporter extends RunRecorder {
       try {
         // Only replace a file we created for this request. A replayed id
         // and timestamp must never overwrite an earlier report.
-        if(path===this.#file) await publishFile(()=>fs.rename(temp,path));
+        // Give an open pending file up to 1.27 s of retry delays. A long
+        // scan must not leave only the incomplete copy on the coordinator.
+        if(path===this.#file) await publishFile(()=>fs.rename(temp,path),640);
         else await publishFile(()=>fs.link(temp,path));
       } finally {await publishFile(()=>fs.unlink(temp)).catch(()=>{});}
       if(this.#file&&this.#file!==path) await publishFile(()=>fs.unlink(this.#file)).catch(()=>{});
@@ -277,7 +283,7 @@ export class RunReporter extends RunRecorder {
         this.log('Run report '+(report.complete?'complete':'without '+report.missing.map(m=>'site '+m.site+' ('+m.reason+')').join(', '))+'. '+path);
     } catch(e) {
       if(e.code==='EEXIST'&&this.#file&&this.role==='worker'&&report.id) return this.lacking('invalid');
-      this.log('Run report not written. '+(e.code??e.message));
+      this.log('Run report not written. '+[e.syscall,e.code??e.message].filter(Boolean).join(' '));
     }
   }
   async close() {
@@ -296,13 +302,21 @@ function columns(rows) {
 }
 const siteName=p=>'site '+p.site+' ('+(p.role==='coordinator'?'coordinator, ':'')+(p.platform==='win32'?'Windows':p.platform==='linux'?'Linux':'other')+')';
 
+// The rollback window is what the session reserved. The policy may guess less.
+const guessLimit=o=>Number(/^fixed-(\d)$/.exec(o.policy??'')?.[1]??o.maxDraft)||null;
+const drafting=o=>(o.policy??o.draftMode??'-')+' (up to '+(guessLimit(o)??'-')+' guesses, rollback window '+(o.maxDraft??'-')+')';
+
+const leftOut=d=>'the '+d.table+' table'+(d.column?', impossible value in '+d.column:', unreadable');
+
 export function render(report) {
   const {summary:s,sites,links}=report,out=[],main=sites.find(p=>p.role==='coordinator');
   const o=(main??sites[0]).options??{},r=main?.result;
   out.push('Run '+(report.id??'without id')+', '+report.started+', '+report.status+(report.complete?'':'. INCOMPLETE'));
   for(const m of report.missing) out.push('  Missing: site '+m.site+' ('+m.reason+')');
-  for(const p of sites) if(p.error) out.push('  Error on '+siteName(p)+' in phase '+p.error.phase+': '+[p.error.code,p.error.message].filter(Boolean).join(' '));
-  out.push('  '+[o.profile,o.rows+' rows','pipeline '+o.pipeline,'draft '+(o.policy??o.draftMode)+' (max '+o.maxDraft+')','return '+(o.returnMode??'full'),
+  for(const p of sites) if(p.error) out.push('  Error on '+siteName(p)+' in phase '+p.error.phase+': '+[p.error.reason?.replaceAll('-',' ')??'no reason given',
+    p.error.worker===null?null:'worker W'+p.error.worker,p.error.code].filter(Boolean).join(', '));
+  for(const p of sites) for(const d of p.dropped) out.push('  Left out on '+siteName(p)+': '+leftOut(d));
+  out.push('  '+[o.profile,o.rows+' rows','pipeline '+o.pipeline,'draft '+drafting(o),'return '+(o.returnMode??'full'),
     'layers '+(o.layerCounts?.length?o.layerCounts:sites.flatMap(p=>p.gpus.map(g=>g.layers))).join('/'),'request '+(o.request??'-')].join(', '));
   if(r) out.push('Speed','  Prompt '+r.promptTokens+' tokens, '+f(s.speed.promptTokensPerSecond)+' tok/s (steady '+f(s.speed.promptSteadyTokensPerSecond)+')',
     '  Output '+r.outputTokens+' tokens, '+f(s.speed.outputTokensPerSecond)+' tok/s'+(r.stop?', stop '+r.stop:''),
@@ -336,6 +350,12 @@ export function render(report) {
   if(links.length) out.push('Links',...columns([['','round trip start','end','up Mb/s','down Mb/s','TCP RTT ms','TCP min ms','retransmits','data segments','out of order'],
     ...links.map(l=>[l.from+' to '+l.to,pair(l.rttMs?.start),pair(l.rttMs?.end),f(l.upMbps,0),f(l.downMbps,0),
       f(l.tcp?.rttMs),f(l.tcp?.minRttMs),l.tcp?.retransmits??'-',l.tcp?.segments??'-',l.tcp?.outOfOrder??'-'])]));
+  for(const {from,to,network:n} of links) if(n?.class) out.push('  '+from+' to '+to+': '+linkName(n.class)+', '+reasonText(n.reason)+(n.by&&n.reason!=='sites-differ'?' (decided by '+(n.by==='both'?'both sites':'site '+(n.by==='this'?from:to))+')':'')+
+    (n.reason==='sites-differ'&&n.own?'. Site '+from+' says '+linkName(n.own)+' ('+reasonText(n.ownReason)+')':''));
+  for(const {from,to,...l} of links) if(l.format) out.push('  '+from+' to '+to+': values as '+l.format+', '+f(l.sentBytes/1e6)+' MB sent, '+f(l.receivedBytes/1e6)+' MB received'+
+    (l.packMs||l.unpackMs?', '+f(l.packMs)+' ms packing, '+f(l.unpackMs)+' ms unpacking in all':''));
+  if(r&&typeof r.tokensMatch==='boolean'&&links.some(l=>l.format&&l.format!=='float32'))
+    out.push('  Reference: different link format, hashes not comparable. Tokens '+(r.tokensMatch?'match':'differ'));
   if(s.transitMs?.output||s.transitMs?.prompt) out.push('  Both ways together with a batch: prompt '+pair(s.transitMs.prompt)+' ms, output '+pair(s.transitMs.output)+' ms');
   out.push('Machines',...columns([['','version','processor busy','moenet part','memory free GiB'],
     ...sites.map(p=>[siteName(p),p.software?.version??'-',pair(p.machine?.cpuPercent,0)+'%',p.machine?.ownCpuPercent?pair(p.machine.ownCpuPercent,0)+'%':'-',gib(p.machine?.freeMemoryBytes?.low)])]));
@@ -351,6 +371,8 @@ export function workloadDifferences(a,b) {
     const out={profile:main.options?.profile,model:main.software?.modelSha256,'draft head':main.software?.headSha256};
     for(const g of r.sites.flatMap(p=>p.gpus)) Object.assign(out,{['W'+g.index+' backend']:g.backend,['W'+g.index+' kernel path']:g.path,
       ['W'+g.index+' expert format']:g.experts,['W'+g.index+' library']:g.librarySha256});
+    // Reports from before the choice existed used float32.
+    for(const l of r.links) out['link '+l.from+' to '+l.to+' format']=l.format??'float32';
     return out;
   };
   const [p,q]=[facts(a),facts(b)];
@@ -364,8 +386,9 @@ export function compare(a,b) {
   // No percentage between two values that are printed as zero.
   const row=(name,x,y,digits=1)=>[name,f(x,digits),f(y,digits),Number(f(x,digits))||Number(f(y,digits))?change(x,y):''];
   const rows=[['','A','B','B against A']],facts=r=>{
-    const main=r.sites.find(p=>p.role==='coordinator')??r.sites[0],o=main.options??{};
-    return {status:r.status,complete:r.complete,...Object.fromEntries(Object.entries(o).filter(([k])=>k!=='request').map(([k,v])=>[k,Array.isArray(v)?v.join('/'):v])),
+    const main=r.sites.find(p=>p.role==='coordinator')??r.sites[0],{draftMode,policy,maxDraft,request,...o}=main.options??{};
+    return {status:r.status,complete:r.complete,'draft policy':policy??draftMode,'most guesses':guessLimit({policy,maxDraft}),'rollback window':maxDraft,
+      ...Object.fromEntries(Object.entries(o).map(([k,v])=>[k,Array.isArray(v)?v.join('/'):v])),
       ...Object.fromEntries(r.sites.flatMap(p=>[['site '+p.site+' version',p.software?.version],['site '+p.site+' decoder',p.software?.decoderSha256?.slice(0,12)],
         ...p.gpus.map(g=>['W'+g.index,[g.name??g.device,g.backend,g.path,g.experts,g.layers+' layers',g.librarySha256?.slice(0,8)].filter(Boolean).join(' ')])]))};
   };
@@ -401,7 +424,7 @@ export function compare(a,b) {
   const [p,q]=[facts(a),facts(b)];
   const different=[...new Set([...Object.keys(p),...Object.keys(q)])].filter(k=>p[k]!==q[k]);
   const work=workloadDifferences(a,b);
-  return [...(work.length?['DIFFERENT MODELS OR KERNELS. Compare speed only. Output hashes of these runs do not have to match.',...work.map(w=>'  '+w)]:[]),
+  return [...(work.length?['DIFFERENT MODELS, KERNELS OR LINK FORMATS. Compare speed only. Output hashes of these runs do not have to match.',...work.map(w=>'  '+w)]:[]),
     'A  '+a.id+' '+a.started,'B  '+b.id+' '+b.started,
     different.length?'Different settings':'Same settings, versions and cards',
     ...(different.length?columns([['','A','B'],...different.map(k=>[k,p[k]??'-',q[k]??'-'])]):[]),
@@ -416,8 +439,9 @@ export function timingLines(report) {
   if(!report.complete||report.sites.length!==2||!main||!other) throw Error('Expected a complete report of two sites');
   const id='MOENET_GPU_TIMING_ID '+report.id.repeat(2);
   // The sizes follow from the row count. A report does not repeat them.
+  const format=report.links.find(l=>l.from===main.site)?.format??'float32';
   const windows=records(main.batches).map(b=>'MOENET_GPU_EXCHANGE '+JSON.stringify({...b,
-    bytes:16+segmentRowBytes*b.rows,replyBytes:replySize(b.rows,main.options.returnMode==='head')}));
+    bytes:wireSize(b.rows,false,format),replyBytes:wireSize(b.rows,main.options.returnMode==='head',format)}));
   const linux=batchesOf(other).flatMap(b=>[...b.workers.map(w=>'W'+w.index+' MOENET_GPU_SEGMENT '+[b.seq,b.pos,b.rows,w.gpu].join(' ')),
     'MOENET_GPU_REMOTE '+JSON.stringify({seq:b.seq,pos:b.pos,rows:b.rows,remoteMs:b.heldMs,replyQueueMs:b.replyQueueMs,
       workers:b.workers.map(w=>({index:w.index,queueMs:w.queue,serviceMs:w.service}))})]);

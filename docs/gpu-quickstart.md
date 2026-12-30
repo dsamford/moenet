@@ -167,6 +167,49 @@ A standard two-card MXFP4 Linux cache holds segments 1, 2 and 3. Windows must th
 
 This command verifies the original three files first. It resumes an incomplete segment 0 and skips a complete, verified copy. A repeat sends zero model bytes. For an empty cache, run the standard sync first. The expanded cache can store all 28 routed layers on Linux. Each GPU loads only its assigned span into VRAM. Inference never initiates a sync on a cache-only connection.
 
+## Local networks and link formats
+
+These options require a source build newer than the alpha.12 packages. For `bf16` or `int8`, both sites must support the format. An alpha.12 peer can still exchange `float32` frames.
+
+Every connection counts as either local network or internet. The class only selects link settings. It never changes TLS, certificates or approval. Both sites work out the class for themselves, in this order:
+
+1. **Peer override.** `--local-peer` and `--internet-peer` name a worker by its code, an address or a subnet. Repeat the option for several peers. On a worker, the coordinator's code is its certificate pin or the pin's first 16 characters. Use this for a machine with one network card that serves both local and remote peers.
+2. **Bound address.** `--bind-internal IP` and `--bind-external IP` name the addresses of two networks. The server then listens on each of them instead of `--bind`. A connection over the internal address is local, one over the external address is internet. On a worker with one of them, the outgoing connection starts from that address. With both, the operating system's route decides.
+3. **Automatic.** The link is local when both of its addresses are private and the median of five round trips is at most 5 ms.
+
+**When the two sites differ:**
+
+* A setting (1 or 2) on one site beats the automatic result of the other, in either direction. One site is enough to designate a peer.
+* If both sites have a setting and the two disagree, the link counts as internet.
+* If both are automatic, the link is local only when both find it local.
+
+Both consoles print the class, the reason and which site decided. The run report shows the same without any address. An older release on the other side cannot answer, so only your own setting counts there.
+
+~~~powershell
+.\moenet.cmd --server --bind-internal 192.168.1.10 --bind-external 203.0.113.5 --port 18442 --profile mxfp4
+.\moenet.cmd --server --bind 0.0.0.0 --port 18442 --profile mxfp4 --local-peer CODE --local-peer 192.168.1.0/24
+~~~
+
+~~~sh
+./moenet --worker --profile mxfp4 --allow-inference --cache-only --resident --local-peer SERVER_PIN
+~~~
+
+Each peer option replaces its own list in the private `--state` directory, where it survives a restart. Use `--local-peer auto` or `--internet-peer auto` to empty one. An exact code comes before an address, an address before a subnet, and a small subnet before a larger one. If equally specific aliases match opposite lists, the internet setting wins. The bound addresses are not saved. A container sees its own addresses, so name those.
+
+**Formats.** `--wan-format` applies to internet links and `--lan-format` to local ones. Set defaults with `--server` or choose per request with `run`. A new format needs no reload.
+
+| Format | Bytes per batch row, there / back with `--return head` | Values |
+|---|---:|---|
+| `float32` (default) | 36,864 / 12,288 | Exact |
+| `bf16` | 18,432 / 6,144 | Rounded to 16 bits |
+| `int8` | 10,368 / 3,456 | Rounded to 8 bits, with one float32 scale per 32 values |
+
+Replies use the format of their request. The worker lists the formats it can read when it connects. An older worker always gets `float32`, and a request for another format is refused. **`bf16` and `int8` change the arithmetic.** Output hashes then differ from a `float32` run, and a later token can differ too. A `--reference` comparison checks tokens only and leaves `localParity` as `null`.
+
+~~~powershell
+.\moenet.cmd run CODE --tokens 16384 --output-tokens 256 --wan-format int8 --lan-format float32 --out int8.json
+~~~
+
 ## Resident inference
 
 Upgrade both hosts to alpha.12. Reuse the two-card enrollment and its MXFP4 cache. Use the original state and model directory options if needed. Start the worker once from Linux.
@@ -175,7 +218,9 @@ Upgrade both hosts to alpha.12. Reuse the two-card enrollment and its MXFP4 cach
 ./moenet --worker --profile mxfp4 --allow-inference --cache-only --resident 2>resident-linux.log
 ~~~
 
-For shader diagnostics on Linux, prefix the worker command with `MOENET_GPU_SHADERS=1`. Use a fresh log path for each connection. The [shader guide](https://github.com/dsamford/moenet/blob/v0.1.0-alpha.12/docs/late-shaders.md) describes the pipeline records. The packaged Windows Vulkan library does not emit shader events. Normal GPU timings remain available on both platforms. `MOENET_ROW_GRAPHS=0` on either site turns off the [prepared graphs per row count](late-shaders.md#prepared-graphs-per-row-count) for a comparison.
+For shader diagnostics on Linux, prefix the worker command with `MOENET_GPU_SHADERS=1`. Use a fresh log path for each connection. The [shader guide](https://github.com/dsamford/moenet/blob/v0.1.0-alpha.12/docs/late-shaders.md) describes the pipeline records. The packaged Windows Vulkan library does not emit shader events. Normal GPU timings remain available on both platforms.
+
+On newer source builds, `MOENET_ROW_GRAPHS=0` turns off [prepared graphs per row count](late-shaders.md#prepared-graphs-per-row-count) for a comparison. The alpha.12 binaries predate this option.
 
 Run the following commands from Windows. Wait for `ready` before the first request. Check `list` after each submission and wait for `resident` with an incremented `requests` counter before issuing the next command.
 
