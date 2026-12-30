@@ -45,6 +45,44 @@ test('the enrolled inventory has a bounded, explicit GPU schema',()=>{
   }
 });
 
+test('a Metal intermediate owns real contiguous groups within its disk and memory offer',()=>{
+  const [coordinator,p620,lab]=probes();
+  const mac={id:'mac',manifestSha256,devices:[{id:'Vulkan0',pci:'metal:0',freeBytes:60*GiB,totalBytes:64*GiB,
+    worker:{backend:'metal',arch:'apple_gpu',expertIpc:false},fetchBudget:{groups:1,cached:[]}}]};
+  assert.deepEqual(sanitizeFlashProbe(mac),mac);
+  assert.throws(()=>sanitizeFlashProbe(mac,{coordinator:true}));
+  const wrong=structuredClone(p620);
+  wrong.devices[0].pci='metal:0';
+  assert.throws(()=>sanitizeFlashProbe(wrong));
+  for(const mutate of [
+    d=>d.worker.arch='../mac',d=>d.worker.expertIpc=true,d=>d.id='Vulkan1',d=>d.pci='0000:01:00.0',
+    d=>d.pci='metal:1',d=>d.fetchBudget.groups=-1,d=>d.fetchBudget.groups=1.5,
+    d=>d.fetchBudget.cached=[1],d=>d.fetchBudget.cached=[2,2],d=>d.fetchBudget.cached=[36],
+    d=>d.fetchBudget.path='private'
+  ]) {
+    const bad=structuredClone(mac);
+    mutate(bad.devices[0]);
+    assert.throws(()=>sanitizeFlashProbe(bad));
+  }
+  const hosts=[coordinator,p620,mac,lab];
+  const plan=()=>assembleFlash({...policy,include:['p620','mac','lab']},hosts);
+  const local={...config,site:'mac',fetchLayers:true};
+  const route=plan(),r=validateFlashAssignment(local,mac,route);
+  assert.deepEqual(r.session.sites.map(s=>s.id),[coordinator.id,'p620','mac','lab']);
+  const {first,last}=r.session.sites[2].cards[0];
+  assert.equal(first,last);
+  assert.equal(r.session.sites[1].cards.at(-1).last+1,first);
+  assert.equal(r.session.sites[3].cards[0].first,last+1);
+  for(const other of [p620,lab])
+    assert.deepEqual(validateFlashAssignment({...config,site:other.id},other,route).session,r.session);
+  const changed=structuredClone(route);
+  changed.snapshot.sites[2].devices[0].fetchBudget.groups++;
+  assert.throws(()=>validateFlashAssignment(local,mac,changed));
+  mac.devices[0].fetchBudget={groups:0,cached:[first]};
+  const reuse=validateFlashAssignment(local,mac,plan()).session.sites[2].cards[0];
+  assert.deepEqual([reuse.first,reuse.last],[first,last]);
+});
+
 test('manual and connected Flash plans use the same inventories, timings, caps and formats',()=>{
   const input=probes(),snapshot=structuredClone(input);
   const links={p620:{class:'internet',rttMs:45,upMbps:200,downMbps:1000}};

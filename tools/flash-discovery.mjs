@@ -6,7 +6,7 @@ import {heartbeat} from '../runtime/wan/heartbeat.mjs';
 import {savedFlashLimits} from '../runtime/wan/flash-budget.mjs';
 import {flashLayout,flashRoute} from '../runtime/wan/flash-runtime.mjs';
 import {assembleFlash,sanitizeFlashProbe,validateFlashAssignment} from './flash-auto.mjs';
-import {flashFetchLayoutSha256,ensureFlashLayers} from '../runtime/wan/flash-fetch.mjs';
+import {flashFetchBudget,flashFetchLayoutSha256,ensureFlashLayers} from '../runtime/wan/flash-fetch.mjs';
 import {maxBoxes} from '../runtime/wan/layer-files.mjs';
 
 const waitMs=3600000;
@@ -20,6 +20,8 @@ export async function automaticProbe(config,state,probe,signal,limits) {
     return {...d,...(cap!==undefined&&{vramLimitBytes:Math.min(cap,d.vramLimitBytes??Infinity)}),
       ...(config.flashLayerMs?.[d.id]&&{flashLayerMs:config.flashLayerMs[d.id]})};
   });
+  if(config.fetchLayers&&devices.length===1&&!config.coordinator)
+    devices[0].fetchBudget=await flashFetchBudget(config.modelDir);
   const manifestSha256=config.manifestSha256??(config.fetchLayers?flashFetchLayoutSha256:
     (await flashLayout(config.modelDir)).manifestSha256);
   if(snapshot.manifestSha256&&snapshot.manifestSha256!==manifestSha256) throw Error('Wrong local Flash split');

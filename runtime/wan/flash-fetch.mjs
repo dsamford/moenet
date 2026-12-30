@@ -2,12 +2,39 @@
 // operator selects the cache and opts in. A route can select layer numbers
 // only. It cannot select filenames, a network endpoint or different pins.
 import {populateFlashCache} from './flash-fetch-cache.mjs';
+import {lstat,mkdir,statfs} from 'node:fs/promises';
+import {join} from 'node:path';
 import {flashFiles,flashRevision,flashId} from './flash-model.mjs';
 import {flashLayerSources} from './flash-split.mjs';
 import {flashFetchMetadata,flashFetchLayoutSha256} from './flash-fetch-pins.mjs';
 import {fetchFlashRange,flashRangeBytes} from './flash-fetch-http.mjs';
 
 export {flashFetchLayoutSha256};
+
+// Offer a count of new files rather than the size of the local filesystem.
+// A size match is only a planning hint. populateFlashCache rehashes every
+// reused file and rechecks space before making any network request.
+export async function flashFetchBudget(dir,{space=statfs,inspect=lstat}={}) {
+  if(typeof dir!=='string'||!dir) throw Error('A local Flash cache directory is required');
+  await mkdir(dir,{recursive:true,mode:0o700});
+  if(!(await lstat(dir)).isDirectory()) throw Error('Expected a local Flash cache directory');
+  const {layout,manifest:m}=flashFetchMetadata();
+  const {bavail,bsize}=await space(dir);
+  const free=bavail*bsize;
+  if(!Number.isFinite(free)||free<0) throw Error('Cannot determine Flash cache space');
+  const usable=free-64*1024**2-layout.length-m.license.bytes;
+  const pins=m.layers.slice(1,-1);
+  const groups=Math.min(pins.length,Math.max(0,Math.floor(usable/Math.max(...pins.map(p=>p.bytes)))));
+  const cached=[];
+  for(const pin of pins) {
+    let st;
+    try {st=await inspect(join(dir,pin.file));}
+    catch(error) {if(error.code==='ENOENT') continue;throw error;}
+    if(st.isFile()&&st.size===pin.bytes) cached.push(pin.layer);
+  }
+  if(!groups&&!cached.length) throw Error('Insufficient space for a single Flash layer in the local cache');
+  return {groups,cached};
+}
 
 function assigned(session,index,m) {
   if(session?.manifestSha256!==flashFetchLayoutSha256||session.model!==flashId||

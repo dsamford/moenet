@@ -6,7 +6,7 @@ import {tmpdir} from 'node:os';
 import {join} from 'node:path';
 import {flashFiles,flashId,flashRepo,flashRevision} from '../runtime/wan/flash-model.mjs';
 import {flashLayerSources} from '../runtime/wan/flash-split.mjs';
-import {ensureFlashLayers,flashFetchLayoutSha256} from '../runtime/wan/flash-fetch.mjs';
+import {ensureFlashLayers,flashFetchBudget,flashFetchLayoutSha256} from '../runtime/wan/flash-fetch.mjs';
 import {flashFetchMetadata} from '../runtime/wan/flash-fetch-pins.mjs';
 import {fetchFlashRange,flashRangeBytes} from '../runtime/wan/flash-fetch-http.mjs';
 import {populateFlashCache} from '../runtime/wan/flash-fetch-cache.mjs';
@@ -21,6 +21,16 @@ async function temp(t) {
   t.after(()=>rm(dir,{recursive:true,force:true,maxRetries:3}));
   return dir;
 }
+
+test('a single-device cache advertises file capacity and reuse without exposing paths or disk size',async t=>{
+  const dir=await temp(t),{manifest}=flashFetchMetadata();
+  const space=async()=>({bavail:7*1024**2,bsize:1024});
+  assert.deepEqual(await flashFetchBudget(dir,{space}),{groups:1,cached:[]});
+  const full=async()=>({bavail:0,bsize:4096});
+  await assert.rejects(flashFetchBudget(dir,{space:full}),/Insufficient space/);
+  const inspect=async file=>({size:manifest.layers[2].bytes,isFile:()=>file.endsWith(manifest.layers[2].file)});
+  assert.deepEqual(await flashFetchBudget(dir,{space:full,inspect}),{groups:0,cached:[3]});
+});
 
 test('selective fetch reproduces the approved layout and license without weight data',()=>{
   const {layout,text,manifest}=flashFetchMetadata();

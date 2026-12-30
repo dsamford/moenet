@@ -160,6 +160,8 @@ For whole-layer candidates, `networkEstimate` ranks the combined pipeline cycle 
 
 ## Direct worker links
 
+In the [four-site Mac trial](https://github.com/dsamford/moenet/blob/main/docs/macos-worker.md#four-site-trial), Windows coordinates the MI50 host, the Mac and the Linux lab. Both intermediate sites can fetch their assigned layers. With all peer introductions successful, the MI50 sends residuals to the Mac, the Mac forwards them to the lab, and the MI50–lab socket stays on standby. Check the two boundaries independently because either can use the relay.
+
 With [automatic placement](flash-packages.md#automatic-placement), add `--peer-links` to the Windows **server** and each Linux `flash connect` command. Leave `flash auto` unchanged. Once the selected workers are ready, the coordinator introduces each consenting pair, including pairs that do not share a layer boundary. It prepares the next set of links when resident workers return between requests. No token waits for on-demand discovery. Initial placement and reconnects can still require setup before admission.
 
 **Address visibility.** Each participating worker can learn every other consenting worker's public IP and, on a shared network, a local address. Enable this only among trusted operators. Temporary TLS identities travel over the enrolled channels. Idle connections carry setup and heartbeat messages only. They receive no activation, weight transfer or bulk speed probe. Peers check direction, the assigned route and wire format before any activation is sent.

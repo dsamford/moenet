@@ -111,6 +111,10 @@ Use a new report path every time. Without `--wait`, the command returns after ad
 
 ### Download permissions
 
+For the four-site experiment, follow the [Apple Silicon worker guide](https://github.com/dsamford/moenet/blob/main/docs/macos-worker.md) from the matching checkout. Use `"include":["p620","mac","lab"]` to require both intermediate workers and the final lab site. Leave layer counts to the coordinator. The Windows and Linux archives do not run on macOS.
+
+When a single-GPU intermediate permits downloads, its offer includes the number of groups that fit in its cache and the indexes of reusable file candidates. The worker reserves space for metadata and 64 MiB of headroom, then prices new groups at the largest intermediate file size. Cached candidates still require full hash checks. A machine offering several GPUs performs the existing disk check after assignment. No filesystem paths or raw disk sizes are sent.
+
 Local files are the default. Only an **intermediate** worker with `--fetch-layers` can download missing assigned groups via HTTPS ranges from the pinned public Hugging Face revision. Use a private cache on a filesystem supporting hard links with room for the assigned files and at least 64 MiB extra. The worker supplies pinned layout and license metadata, verifies SHA-256 before publication and refuses conflicting files. Verified layers are reusable. Neither the server nor a peer supplies download URLs, credentials or weights. Windows and the final worker must have their required files locally.
 
 ## Serve a two-site trial

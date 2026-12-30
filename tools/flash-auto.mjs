@@ -2,7 +2,7 @@
 // model access or device allocation belongs in this module.
 import {isDeepStrictEqual} from 'node:util';
 import {flashRoute} from '../runtime/wan/flash-runtime.mjs';
-import {flashMaxRemote,flashGeometry} from '../runtime/wan/flash-model.mjs';
+import {flashMaxRemote,flashGeometry,flashRouted} from '../runtime/wan/flash-model.mjs';
 import {maxBoxes} from '../runtime/wan/layer-files.mjs';
 import {parseVramLimit,pciAddress} from '../runtime/wan/gpu-memory.mjs';
 import {linkFormat} from '../runtime/wan/link-format.mjs';
@@ -40,19 +40,36 @@ function projectProbe(probe,coordinator,strict) {
     if(!record(d)||typeof d.id!=='string'||!/^Vulkan(0|[1-9]\d{0,4})$/.test(d.id)||ids.has(d.id))
       throw Error('Invalid or duplicate Flash GPU ID');
     ids.add(d.id);
-    if(strict&&(!known(d,['id','pci','freeBytes','totalBytes','vramLimitBytes','worker','flashLayerMs'])||
+    if(strict&&(!known(d,['id','pci','freeBytes','totalBytes','vramLimitBytes','worker','flashLayerMs','fetchBudget'])||
        !known(d.worker,['backend','arch','expertIpc']))) throw Error('Unexpected Flash probe fields');
     const {freeBytes,totalBytes,vramLimitBytes,flashLayerMs}=d;
     const pci=typeof d.pci==='string'?pciAddress(d.pci):undefined;
-    if(!pci||parseInt(pci.slice(8,10),16)>31||slots.has(pci)) throw Error('Missing or duplicate Flash PCI binding');
+    if(!pci||(!pci.startsWith('metal:')&&parseInt(pci.slice(8,10),16)>31)||slots.has(pci)) throw Error('Missing or duplicate Flash PCI binding');
     slots.add(pci);
     if(!bytes(freeBytes)||(totalBytes!==undefined&&(!bytes(totalBytes)||totalBytes<freeBytes))||
        (vramLimitBytes!==undefined&&!bytes(vramLimitBytes))) throw Error('Invalid Flash GPU memory budget');
     const {backend,arch,expertIpc}=d.worker??{};
-    if(typeof backend!=='string'||!Object.hasOwn(architectures,backend)||!architectures[backend].includes(arch)||
-       (coordinator&&arch!=='sm_120')||(expertIpc!==undefined&&typeof expertIpc!=='boolean'))
+    const valid=backend==='metal'?
+      !coordinator&&probe.devices.length===1&&pci==='metal:0'&&d.id==='Vulkan0'&&expertIpc===false&&
+        typeof arch==='string'&&/^[A-Za-z0-9][A-Za-z0-9 ()+.,_-]{0,63}$/.test(arch):
+      !pci.startsWith('metal:')&&typeof backend==='string'&&Object.hasOwn(architectures,backend)&&
+        architectures[backend].includes(arch)&&(!coordinator||arch==='sm_120');
+    if(!valid||(expertIpc!==undefined&&typeof expertIpc!=='boolean'))
       throw Error('Invalid Flash GPU backend or architecture');
+    // One filesystem allowance belongs to one cache, never to each GPU
+    // independently. Only single-card intermediate offers carry this hint.
+    let fetchBudget;
+    if(d.fetchBudget!==undefined) {
+      const {groups,cached}=d.fetchBudget??{};
+      if(coordinator||probe.devices.length!==1||!known(d.fetchBudget,['groups','cached'])||
+         !Number.isInteger(groups)||groups<0||groups>flashRouted.length||
+         !Array.isArray(cached)||cached.length>flashRouted.length||cached.some((x,i)=>
+            !Number.isInteger(x)||x<2||x>=flashRouted.length||(i&&x<=cached[i-1]))||
+         (!groups&&!cached.length)) throw Error('Invalid Flash layer cache budget');
+      fetchBudget={groups,cached:[...cached]};
+    }
     return {id:d.id,pci,freeBytes,...(totalBytes!==undefined&&{totalBytes}),
+      ...(fetchBudget&&{fetchBudget}),
       ...(vramLimitBytes!==undefined&&{vramLimitBytes}),
       worker:{backend,arch,...(expertIpc!==undefined&&{expertIpc})},
       ...(flashLayerMs!==undefined&&{flashLayerMs:flashTimes(flashLayerMs)})};
