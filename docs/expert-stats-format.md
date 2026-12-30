@@ -4,7 +4,7 @@ Each profiling-enabled native process writes a private JSON snapshot with `kind`
 
 ## Enable recording
 
-Recording is off by default. Use a matching source build of the native worker and CUDA, HIP or SYCL backend. Set `MOENET_EXPERT_PROFILE` to a private local directory in the worker shell before launch. For example, in PowerShell use `$env:MOENET_EXPERT_PROFILE = Join-Path $env:LOCALAPPDATA 'moenet\profiles'`. On Linux use `export MOENET_EXPERT_PROFILE="$HOME/.local/state/moenet/profiles"`. Unset it before the next start to turn recording off. No coordinator or peer can turn on the local recorder. The launcher never shares the profiles.
+Recording is off by default. Use a matching source build of the native worker and CUDA, HIP, SYCL or Metal backend. Set `MOENET_EXPERT_PROFILE` to a private local directory in the worker shell before launch. For example, in PowerShell use `$env:MOENET_EXPERT_PROFILE = Join-Path $env:LOCALAPPDATA 'moenet\profiles'`. On Linux use `export MOENET_EXPERT_PROFILE="$HOME/.local/state/moenet/profiles"`. Unset it before the next start to turn recording off. No coordinator or peer can turn on the local recorder. The launcher never shares the profiles.
 
 The ordinary launcher uses position-based request boundaries. For a fixed Flash benchmark, set `MOENET_EXPERT_PROMPT_TOKENS` to the exact token count to separate prefill and verification. Clear it for variable inputs. Custom clients may use the stream marks below. Rollback and final-position accounting never affect model execution. Concurrent expert execution, network aggregation and placement experiments are separate.
 
@@ -51,7 +51,7 @@ Each timing object contains `sum`, `mean`, `min`, `max`, `p50` and `p95` in mill
 
 ## Choose what to record
 
-The worker reads two switches, both on by default. With `MNB_EXPERT_TIMING=0` it creates no timing events on the card, and blocks have no `routedMs`, `mainMs` or `overlapMs`. With `MNB_EXPERT_PAIRS=0` it counts no pairs, `pairs` is `false` and `coactivations` is empty. The expert counts are the same either way.
+The worker reads two switches, both on by default. With `MNB_EXPERT_TIMING=0` it creates no timing events on the card, and blocks have no `routedMs`, `mainMs` or `overlapMs`. With `MNB_EXPERT_PAIRS=0` it counts no pairs, `pairs` is `false` and `coactivations` is empty. The expert counts are the same either way. For a worker that moenet starts, set `MOENET_EXPERT_TIMING=0` or `MOENET_EXPERT_PAIRS=0` next to `MOENET_EXPERT_PROFILE`.
 
 The SYCL and Metal backends return the experts without times, so their blocks never have these three fields. Vulkan workers write no profile.
 

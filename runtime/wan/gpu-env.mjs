@@ -16,9 +16,14 @@ export function gpuTimingEnabled(source=process.env) {
 // Local policy on the process launching a segment. Never take paths from a
 // route or a peer, or pass the profile to qualification, MTP or the decoder.
 export function expertEnvironment({backend},source=process.env,fixedPrompt) {
-  if(backend!=='hip'&&backend!=='cuda') return {};
+  if(!['cuda','hip','sycl','metal'].includes(backend)) return {};
   const env={};
   if(source.MOENET_EXPERT_PROFILE) {
+    for(const name of ['TIMING','PAIRS']) {
+      const key='MOENET_EXPERT_'+name,value=source[key]??'1';
+      if(value!=='0'&&value!=='1') throw Error(key+' must be 0 or 1');
+      if(value==='0') env['MNB_EXPERT_'+name]='0';
+    }
     // Nano binds the prompt length for the lifetime of its resident workers.
     // Flash can reuse a stage for a different length, so it supplies no hint.
     const tokens=source.MOENET_EXPERT_PROMPT_TOKENS??(fixedPrompt===undefined?undefined:String(fixedPrompt));
