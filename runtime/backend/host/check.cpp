@@ -1030,7 +1030,12 @@ int main(int argc,char **argv) {
             else if(a=="--threads") o.threads=std::stoi(next());
             else if(a=="--dump") o.dump=next();
             else {
-                std::puts("moenet-native-check --backend cpu|hip|cuda|sycl [--path NAME[,NAME]] [--device N] [--small] [--flash] [--no-speed] [--threads N]\n"
+#ifdef __APPLE__
+#define MNB_CHOICES "cpu|metal"
+#else
+#define MNB_CHOICES "cpu|hip|cuda|sycl"
+#endif
+                std::puts("moenet-native-check --backend " MNB_CHOICES " [--path NAME[,NAME]] [--device N] [--small] [--flash] [--no-speed] [--threads N]\n"
                           "  with a model: --gguf FILE (repeatable) --blocks A-B [--input ROWS.bin] [--total N] [--rows N] [--dump PREFIX]\n"
                           "  --segment-only repeats just the last check, which never counts as a pass\n"
                           "  --layer-time only measures the time per routed layer, for the launcher");

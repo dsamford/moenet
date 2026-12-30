@@ -128,7 +128,12 @@ public:
     bool has(const std::string &key) const {return values.count("nemochonk."+key)>0;}
     void release(const Tensor &t) const { // drop the pages again after an upload
 #ifndef _WIN32
-        const uintptr_t page=4096,a=(uintptr_t(t.data)+page-1)/page*page,b=(uintptr_t(t.data)+t.bytes)/page*page;
+#ifdef __APPLE__
+        const uintptr_t page=uintptr_t(getpagesize()), // 16 KiB on Apple Silicon
+#else
+        const uintptr_t page=4096,
+#endif
+            a=(uintptr_t(t.data)+page-1)/page*page,b=(uintptr_t(t.data)+t.bytes)/page*page;
         if(b>a) madvise(reinterpret_cast<void *>(a),b-a,MADV_DONTNEED);
 #else
         (void)t;

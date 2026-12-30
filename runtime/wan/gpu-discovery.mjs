@@ -1,11 +1,8 @@
 // Local discovery reads the two device lists once per scan. It never enrolls a
 // host, loads weights or reserves a GPU. A fresh scan can observe load changes.
-import {execFile} from 'node:child_process';
-import {join} from 'node:path';
-import {promisify} from 'node:util';
-import {gpuBin} from './gpu-bin.mjs';
 import {admitCard} from './gpu-cards.mjs';
-import {deviceMemory,parseVramLimit,pciAddress} from './gpu-memory.mjs';
+import {gpuMemory,listGpus} from './gpu-list.mjs';
+import {parseVramLimit,pciAddress} from './gpu-memory.mjs';
 import {nativeExperts} from './gpu-model.mjs';
 import {nativeFiles,nativeInventory,peerWorkers,resolveWorkers,workerSummary} from './gpu-native.mjs';
 
@@ -15,17 +12,9 @@ const ordinal=id=>Number(id.slice(6));
 const validId=id=>typeof id==='string'&&/^Vulkan(0|[1-9]\d*)$/.test(id)&&ordinal(id)<65535;
 const positive=n=>Number.isSafeInteger(n)&&n>0;
 
-async function linuxVulkanInventory() {
-  if(process.platform!=='linux') throw Error('GPU discovery requires a Linux worker');
-  const file=join(gpuBin(),'moenet-vulkan-info');
-  try {
-    const {stdout}=await promisify(execFile)(file,[],{timeout:60000});
-    return JSON.parse(stdout);
-  } catch(error) {
-    // The inventory tool deliberately exits 2 if only integrated GPUs exist.
-    if(error.code===2&&error.stdout) return JSON.parse(error.stdout);
-    throw error;
-  }
+async function workerGpus() {
+  if(!['linux','darwin'].includes(process.platform)) throw Error('GPU discovery requires a worker on Linux or macOS');
+  return listGpus({integrated:true});
 }
 
 function limits(vramLimitBytes,value) {
@@ -55,7 +44,7 @@ export async function discoverLinuxGpus({
   profile='mxfp4',maxDevices=maxLinuxDevices,minFreeBytes=3*2**30,
   vramLimitBytes,vramLimit,experts='int8'
 }={},{
-  vulkan=linuxVulkanInventory,inventory=nativeInventory,memory=deviceMemory,files=nativeFiles
+  vulkan=workerGpus,inventory=nativeInventory,memory=gpuMemory,files=nativeFiles
 }={}) {
   if(!nativeExperts(profile)) throw Error('Native GPU discovery requires mxfp4 or mxfp4-q8');
   if(!positive(maxDevices)||maxDevices>maxLinuxDevices||!positive(minFreeBytes))

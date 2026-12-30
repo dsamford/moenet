@@ -4,6 +4,7 @@
 import {lookup} from 'node:dns/promises';
 import {isIP} from 'node:net';
 import {limit} from '../runtime/wan/peer.mjs';
+import {maxBoxes} from '../runtime/wan/layer-files.mjs';
 import {agree,isPrivate,ownView,plainAddress,readView} from '../runtime/wan/link-class.mjs';
 import {dialPeer,freshPort,isPublic6,listenPeers,meetPeer,newPeerSession,peerAddress,peerLimitMs,publicAddress6,readPeerCertificate,relayReasons,temporaryIdentity} from '../runtime/wan/peer-link.mjs';
 
@@ -29,32 +30,45 @@ export class PeerSite {
   // certificates that arrive in an introduction, that is all the trust there is.
   // `observe(port)` opens a short connection to the coordinator from that port
   // and returns {seen, own}: this machine's address as seen there and as it is here.
-  constructor({id,address,listen,site={},identity=temporaryIdentity,limitMs=peerLimitMs,brokerLimitMs=brokerMs,observe,address6=publicAddress6,meet=meetPeer}) {
+  constructor({id,address,listen,site={},mesh=false,identity=temporaryIdentity,limitMs=peerLimitMs,brokerLimitMs=brokerMs,observe,address6=publicAddress6,meet=meetPeer}) {
     Object.assign(this,{id,site,make:identity,limitMs,brokerLimitMs,observe,address6,meet,links:new Map(),ports:new Map()});
+    this.mesh=mesh===true;
+    this.introduced=new Set();
     this.address=address===undefined?undefined:peerAddress(address);
     this.listen=listen===undefined?this.address&&{host:isIP(this.address.host)===6?'::':'0.0.0.0',port:this.address.port}:peerAddress(listen);
     if(this.listen&&!this.address) throw Error('--peer-listen needs --peer-address');
   }
   // What the owner of this machine should know before anything is shared.
   notice() {
+    if(this.mesh) return 'Direct mesh links are on. All participating peers may learn the public address of this machine and peers on a shared network may learn a private address'+
+      (this.address?' and the configured address '+text(this.address):'');
     return 'Direct links to other workers are on. Neighbours may learn a private address on a shared network. The owners of neighbouring machines will learn the public address of this machine'+
       (this.address?' and this one: '+text(this.address):'');
   }
-  async handle({session,introduce,keep,prepare,meet}) {
+  async handle({session,introduce,keep,prepare,meet,skipWarm}) {
+    if(skipWarm!==undefined&&(!this.mesh||!Array.isArray(keep)||!Array.isArray(skipWarm)||
+       skipWarm.length>=maxBoxes||skipWarm.length>keep.length||skipWarm.some(id=>!keep.includes(id)))) throw Error('Invalid peer retention');
     if([introduce,keep,prepare,meet].every(x=>x===undefined)) {
       this.close();
       Object.assign(this,{session,own:this.make(session,this.id)});
-      return {certificate:this.own.cert,address:this.address,...(this.observe&&{broker:1,...(this.address6()&&{ipv6:true})})};
+      return {certificate:this.own.cert,address:this.address,...(this.mesh&&{mesh:1}),...(this.observe&&{broker:1,...(this.address6()&&{ipv6:true})})};
     }
     if(!this.own||session!==this.session) throw Error('Unknown peer session');
-    // A machine can have at most two distinct neighbours in this chain.
+    // A chain has at most two neighbours per worker. Mesh participants
+    // can see every other worker, bounded across all rounds of this session.
     const operations=[introduce,keep,prepare,meet].filter(x=>x!==undefined);
-    if(operations.length!==1||!Array.isArray(operations[0])||operations[0].length>2) throw Error('Invalid introduction');
+    if(operations.length!==1||!Array.isArray(operations[0])||operations[0].length>(this.mesh?maxBoxes-1:2)) throw Error('Invalid introduction');
     const ids=operations[0].map(item=>keep?item:item?.id);
     if(ids.some(id=>typeof id!=='string'||!/^[a-f0-9]{16}$/.test(id)||id===this.id)||new Set(ids).size!==ids.length) throw Error('Invalid introduction');
+    if(this.mesh) {
+      const all=new Set([...this.introduced,...ids]);
+      if(all.size>=maxBoxes) throw Error('Too many mesh peers');
+      this.introduced=all;
+    }
     if(keep) {
-      for(const [id,link] of this.links) if(!keep.includes(id)) {link.close();this.links.delete(id);}
-      await Promise.all([...this.links].map(([id,link])=>limit(link.warm(),20000).catch(()=>{link.close();this.links.delete(id);})));
+      for(const [id,link] of this.links) if(!keep.includes(id)||link.lost) {link.close();this.links.delete(id);}
+      await Promise.all([...this.links].filter(([id])=>!skipWarm?.includes(id))
+        .map(([id,link])=>limit(link.warm(),20000).catch(()=>{link.close();this.links.delete(id);})));
       return {kept:[...this.links].filter(([,l])=>!l.lost).map(([id])=>id)};
     }
     if(prepare) return {ports:await this.prepare(prepare)};
@@ -154,6 +168,7 @@ export class PeerSite {
     for(const link of this.links.values()) link.close();
     this.links.clear();
     this.ports.clear();
+    this.introduced.clear();
     this.own=this.session=undefined;
   }
 }
@@ -161,29 +176,44 @@ export class PeerSite {
 const both=(a,b)=>[a,b].sort().join(' ');
 // The coordinator's part. `machines` are {id, enabled, talk, up, down, rttMs}. `talk`
 // sends one message to a worker and returns its answer.
-export async function introduceMachines(machines,{formatOf,sessionId=newPeerSession()}) {
-  // Keep the chain order. Never bridge over a worker that opted out.
-  const adjacent=machines.slice(1).map((b,i)=>[machines[i],b]).filter(p=>p.every(m=>m.enabled));
-  const reasons=new Map(),links=[],able=[...new Set(adjacent.flat())],known=new Map();
+export async function introduceMachines(machines,{formatOf,sessionId=newPeerSession(),mesh=false}) {
+  if(mesh===true&&(machines.length>maxBoxes||new Set(machines.map(m=>m.id)).size!==machines.length))
+    throw Error('Invalid mesh roster');
+  // Do not compact the original order around opt-outs. Non-neighbours
+  // must both have negotiated mesh before they can exchange endpoints.
+  const candidate=m=>mesh===true&&m.mesh===true;
+  const eligible=[];
+  for(const [i,a] of machines.entries()) if(a.enabled) {
+    for(let j=i+1;j<machines.length;j++) {
+      const b=machines[j],adjacent=j===i+1;
+      if(b.enabled&&(adjacent||candidate(a)&&candidate(b))) eligible.push({a,b,adjacent});
+    }
+  }
+  const reasons=new Map(),links=[],able=[...new Set(eligible.flatMap(({a,b})=>[a,b]))],known=new Map();
   const talk=async(m,message)=>{try {return await m.talk({session:sessionId,...message});} catch {m.enabled=false;return undefined;}};
   if(able.length>1) await Promise.all(able.map(async m=>{
-    const {certificate,address,broker,ipv6}=await talk(m,{})??{};
+    const {certificate,address,broker,ipv6,mesh:advertised}=await talk(m,{})??{};
     try {
       readPeerCertificate(certificate,sessionId,m.id);
       if(address!==undefined&&address!==null) peerAddress(address.host.includes(':')?'['+address.host+']:'+address.port:address.host+':'+address.port);
-      known.set(m.id,{certificate,address:address??undefined,broker:broker===1,ipv6:ipv6===true});
+      known.set(m.id,{certificate,address:address??undefined,broker:broker===1,ipv6:ipv6===true,mesh:candidate(m)&&advertised===1});
     } catch { /* It stays behind the relay. */ }
   }));
-  const pairs=adjacent.filter(p=>p.every(m=>known.has(m.id)));
+  const meshPair=(a,b)=>known.get(a)?.mesh&&known.get(b)?.mesh;
+  const pairs=eligible.filter(({a,b,adjacent})=>known.has(a.id)&&known.has(b.id)&&
+    (adjacent||meshPair(a.id,b.id))).map(({a,b})=>[a,b]);
   const joined=(a,b,x,y)=>{
-    let kind,format;
+    let kind,format,network;
     try {
-      kind=agree(readView(x.view),readView(y.view)).class;
+      const u=readView(x.view),v=readView(y.view),forward=agree(u,v);
+      kind=forward.class;
+      if(meshPair(a.id,b.id)) network={[a.id]:forward,[b.id]:agree(v,u)};
       format=formatOf(kind,[a.id,b.id]);
     } catch {reasons.set(both(a.id,b.id),'refused');return;}
     const rates=[a.up,a.down,b.up,b.down].filter(Number.isFinite);
     reasons.delete(both(a.id,b.id));
-    links.push({ids:[a.id,b.id],rttMs:x.rttMs,link:kind,mbps:Math.max(kind==='local'?localMbps:0,rates.length?Math.min(...rates):0)||undefined,format});
+    links.push({ids:[a.id,b.id],rttMs:x.rttMs,link:kind,mbps:Math.max(kind==='local'?localMbps:0,rates.length?Math.min(...rates):0)||undefined,format,
+      ...(network&&{network})});
   };
   const good=(x,y)=>x?.ok===true&&y?.ok===true&&Number.isFinite(x.rttMs)&&x.rttMs>=0&&x.rttMs===y.rttMs;
   // Sends each machine its part of a list of [machine, entry], all at once.
@@ -243,8 +273,12 @@ export async function introduceMachines(machines,{formatOf,sessionId=newPeerSess
     }
     open=next;
   }
+  const spares=new Map();
   return {
     links,
+    // A healthy idle socket is not a model route. Only report confirmed
+    // links, and never expose the mutable internal list to a planner.
+    standby:id=>[...(spares.get(id)??[])],
     // Why each hop of a plan is not direct.
     relayed:({ids,hops})=>hops.map((way,i)=>{
       if(way==='direct') return undefined;
@@ -253,15 +287,29 @@ export async function introduceMachines(machines,{formatOf,sessionId=newPeerSess
       const reason=reasons.get(both(a,b));
       return relayReasons.includes(reason)?reason:'not-enabled';
     }),
-    // Only the links of the chosen chain stay open.
-    async keep({ids=[],hops=[]}={}) {
-      const wanted=new Map();
+    // Both ends of a mesh socket skip the bulk warm-up together. Active
+    // Flash neighbours confirm the route separately before model traffic.
+    async keep({ids=[],hops=[],standby=false}={}) {
+      spares.clear();
+      const wanted=new Map(),extras=new Map(),kept=new Map();
       hops.forEach((way,i)=>{if(way==='direct') for(const [a,b] of [[ids[i],ids[i+1]],[ids[i+1],ids[i]]]) wanted.set(a,[...(wanted.get(a)??[]),b]);});
+      if(standby===true) for(const {ids:[a,b]} of links) {
+        if(!meshPair(a,b)||!ids.includes(a)||!ids.includes(b)||wanted.get(a)?.includes(b)) continue;
+        extras.set(a,[...(extras.get(a)??[]),b]);
+        extras.set(b,[...(extras.get(b)??[]),a]);
+      }
       const ready=await Promise.all([...known.keys()].map(async id=>{
-        const m=machines.find(m=>m.id===id),keep=wanted.get(id)??[],answer=await talk(m,{keep});
-        return !keep.length||(Array.isArray(answer?.kept)&&keep.every(k=>answer.kept.includes(k)));
+        const m=machines.find(m=>m.id===id),active=wanted.get(id)??[],keep=[...active,...(extras.get(id)??[])];
+        const skipWarm=standby===true?keep.filter(other=>meshPair(id,other)):[];
+        const answer=await talk(m,{keep,...(skipWarm.length&&{skipWarm})});
+        const alive=Array.isArray(answer?.kept)?keep.filter(k=>answer.kept.includes(k)):[];
+        kept.set(id,alive);
+        return active.every(k=>alive.includes(k));
       }));
-      if(ready.every(Boolean)) return true;
+      if(ready.every(Boolean)) {
+        for(const [id,others] of extras) spares.set(id,others.filter(k=>kept.get(id).includes(k)&&kept.get(k).includes(id)));
+        return true;
+      }
       await Promise.all(able.map(m=>talk(m,{keep:[]})));
       for(const link of links) reasons.set(both(...link.ids),'unreachable');
       links.length=0;

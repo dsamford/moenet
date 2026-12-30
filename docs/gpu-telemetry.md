@@ -39,6 +39,7 @@ Each site writes its own part as soon as a request ends, for whatever reason, an
 * No clock of one machine is ever compared with another's. `links` in a round is the coordinator's wait for a batch minus the time the other site reports having held it. It covers both directions, TLS and the operating systems' buffers.
 * **One round.** The parts are means and add up to the mean round. `coordinator GPU worker` and `worker W1` are native segment times. `its pipe and queue` is what the supervisor adds around them. `first blocks`, `last blocks and head`, `decoder pipe`, `MTP sync`, `rollback` and `output hashes` need a decoder that reports them, otherwise they appear in combined lines. `output hashes` is the time a round spends handing the scores behind each output token to a side thread, which computes their SHA-256 for the parity checks. The line under `Speed` shows what one hash costs there. Rounds that sent a draft ahead of the previous reply overlap, so the breakdown leaves them out and counts them separately.
 * **Row counts.** Times are given for each number of rows, split into batches with the same number of rows as the batch before and batches where it changed. A gap between the two is time spent on switching.
+* **Pauses.** Every time of 1 s or more in which no batch came back to the coordinator is listed with its start, its length and what everyone waited for: a GPU worker, its queue or pipe, the links, or a step of the decoder. The name is the largest part of that time, and other large parts follow. `the first of this size` marks the first batch with that number of rows, which can include one-time preparation. A step of the decoder is taken from the round before and the round after the pause. A report without the coordinator's part can only name its own cards, or say that nothing came in. After a failure the time since the last batch is listed too.
 * **Idle before** is the time a GPU worker waited since its previous batch. Long gaps let a card lower its clock.
 * **Cards** are read about once a second, on Windows through `nvidia-smi` every two seconds. Memory is the whole card's, including other programs. A dash means the source was not readable.
 * **Processor busy** covers the whole machine. On Linux the part used by moenet is listed beside it.
@@ -47,6 +48,24 @@ Each site writes its own part as soon as a request ends, for whatever reason, an
 * `MOENET_GPU_TIMING=0` also removes the native GPU times from the report.
 
 The format is not limited to two sites. `sites` lists them in chain order and `links` has one entry per measured connection with `from` and `to`.
+
+### Flash requests
+
+A Flash request over the [registration port](flash-packages.md#automatic-placement) leaves the same report in the same folder on every reporting site. Read it with `moenet report` or `moenet report --compare`. These details apply to Flash.
+
+* A site can have more than eight GPUs, and all of them have their times. A Nano report keeps its eight slots per site.
+* The worker never learns the length of the prompt during a request. The combined report gets it from the coordinator. A worker's lone report shows prompt and output together.
+* When experts of a layer sit on another card, a line says which card keeps them and how much memory they take. Their computing time is part of the card that owns the layer. The native worker doesn't time them separately.
+* `Allocated by the native workers` lists weights, state and scratch memory of each card, also for cards without sensor readings. The decoder with its draft model is listed beside the coordinator's card.
+* The coordinator and direct peers reuse the setup handshake to report initial RTT. When the last model frame is acknowledged, the coordinator measures its links in parallel and then requests the workers' measurements. An active direct link uses three short round trips and two transfers in each direction. Probes run after generation, outside the decoder timing. This adds report collection time. The estimates include application overhead and vary with congestion.
+* Both sites can keep their loaded models between requests. `request` counts the requests of one load, and `reused` marks those that found everything loaded.
+* When the request fails before the handshake, only the coordinator writes a report. The workers had no part in it and keep waiting.
+* `links` lists each direction by site index, with the coordinator at 0. Active direct hops and coordinator links report RTT distributions, bandwidth estimates, link class and reason, format, model bytes, packing and unpacking times, and TCP counters where available. Missing readings stay unknown. A control-only coordinator connection measures RTT without a bandwidth probe. A prepared peer marked `standby` carries zero model bytes and reports only setup latency. Heartbeats, control and probes are excluded from model bytes.
+* `through the coordinator` identifies a relayed boundary. Its traffic is counted on the two physical links. Each round's `links` time includes transit and coordinator repacking across the whole path. A link's RTT is a separate round-trip measurement. Clocks on different machines are never subtracted to estimate one-way delays.
+* When one worker of a relay fails or is lost, the others still get each other's parts, and `missing` names the lost one. A worker without reports is listed there too.
+* Manual private chains outside enrollment do not exchange run reports. Enrolled direct peers do. For Flash use `moenet report`. The older `tools/gpu-telemetry.mjs --run` command accepts Nano reports only.
+
+The coordinator and the worker must both offer the report. With an older version on the other side the request runs as before, and each new site writes its own part. A worker started with `--no-report` neither writes nor sends one.
 
 ## Join two logs
 

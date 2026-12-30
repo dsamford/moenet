@@ -14,8 +14,9 @@ import {pciAddress} from './gpu-memory.mjs';
 import {nativeExperts} from './gpu-model.mjs';
 
 export const nativeWorker=(platform=process.platform)=>'moenet-segment-native'+(platform==='win32'?'.exe':'');
-export const libraryName=(backend,platform)=>platform==='win32'?'moenet_'+backend+'.dll':'libmoenet_'+backend+'.so';
-const backends=['hip','cuda','sycl'];
+export const libraryName=(backend,platform)=>platform==='win32'?'moenet_'+backend+'.dll':'libmoenet_'+backend+(platform==='darwin'?'.dylib':'.so');
+export const backends=['hip','cuda','sycl','metal'];
+const int8Paths=['matrix','dot','simd','baseline'];
 // Expert input formats. Only NVFP4 has a kernel path of its own. Its name in the
 // device's own list is the test for the hardware, never a product name.
 const nvfp4Path='fp4';
@@ -33,6 +34,15 @@ function perDevice(value,choices,devices,option) {
   return result;
 }
 
+// What the options of a start say about this machine's workers. macOS has no Vulkan worker.
+export function chosenWorkers({backend,experts},platform=process.platform) {
+  if(platform==='darwin') {
+    if(String(backend??'').includes('vulkan')) throw Error('A Mac runs only native Metal workers. Leave out --backend');
+    backend??='native';
+  }
+  return {...(backend!==undefined&&{backend}),...(experts!==undefined&&{experts})};
+}
+
 // Resolve --backend and --experts to one entry per local GPU, in device order.
 // Cards that a list omits keep the default worker.
 export function workerChoice({backend,experts},devices) {
@@ -48,7 +58,7 @@ export function workerChoice({backend,experts},devices) {
 // before probing a card or transferring weights, including the implicit IQ2 default.
 function checkedWorkers(workers,profile) {
   if(workers.some(isNative)&&!nativeExperts(profile))
-    throw Error('Native workers require --profile mxfp4 or --profile mxfp4-q8 on both sites. Use --backend vulkan for iq2.');
+    throw Error('Native workers require --profile mxfp4 or --profile mxfp4-q8 on both sites. '+(process.platform==='darwin'?'A Mac cannot run iq2.':'Use --backend vulkan for iq2.'));
   return workers;
 }
 
@@ -63,10 +73,11 @@ export function siteChoice(config) {
 export async function nativeInventory(bin=gpuBin(),signal) {
   signal?.throwIfAborted();
   const exe=join(bin,nativeWorker());
-  if(!existsSync(exe)) throw Error('This installation has no native GPU worker. Use --backend vulkan');
+  if(!existsSync(exe)) throw Error('This installation has no native GPU worker. '+(process.platform==='darwin'?'Run runtime/backend/build-macos.sh':'Use --backend vulkan'));
   const {stdout}=await promisify(execFile)(exe,['--devices'],{windowsHide:true,timeout:60000,env:nativeEnvironment(),signal});
   const info=JSON.parse(stdout);
   if(info?.kind!=='moenet-native-info-v1'||!Array.isArray(info.backends)) throw Error('Invalid native GPU inventory');
+  for(const b of info.backends) if(b?.backend==='metal') for(const d of b.devices??[]) d.deviceId='metal:'+d.index;
   return info;
 }
 
@@ -103,7 +114,8 @@ export const testFiles=({platform=process.platform,...where}={})=>
 // passing its runtime on, so releases do not contain it.
 const runtimes={cuda:'NVIDIA driver 580 or newer with its CUDA library, libcuda.so.1 on Linux',
   sycl:'the packages intel-oneapi-compiler-dpcpp-cpp-runtime-2026.2 (tested with 2026.2.2-5), libhwloc15, '+
-  'a Level Zero loader from 1.20.2 and the Intel GPU driver, see docs/native-sycl.md'};
+  'a Level Zero loader from 1.20.2 and the Intel GPU driver, see docs/native-sycl.md',
+  metal:'a Mac with Apple Silicon and macOS 14 or newer, see docs/macos-worker.md'};
 
 function candidates(inventory) {
   const found=[],problems=[];
@@ -146,9 +158,10 @@ export function matchNative(choice,vulkan,inventory) {
     if(native.length>1) throw Error('More than one native device matches '+id);
     const [{backend,paths,arch,driver,index}]=native;
     if(!Number.isSafeInteger(index)||index<0||index>=65535||!Array.isArray(paths)||
+       (backend==='metal'?(pci!=='metal:'+index||id!=='Vulkan'+index):pci.startsWith('metal:'))||
        !paths.every(p=>typeof p==='string')||found.some(d=>d!==native[0]&&d.backend===backend&&d.index===index))
       throw Error('Invalid native GPU inventory for '+id);
-    const path=experts==='nvfp4'?paths.find(p=>p===nvfp4Path):paths.find(p=>['matrix','dot','baseline'].includes(p));
+    const path=experts==='nvfp4'?paths.find(p=>p===nvfp4Path):paths.find(p=>int8Paths.includes(p));
     if(!path) throw Error(experts==='nvfp4'?
       'NVFP4 expert inputs need a Blackwell GPU with FP4 matrix units. '+id+' ('+name+', '+arch+') has none. Use --experts int8':
       'No int8 kernel path for '+id);
@@ -239,6 +252,7 @@ export function peerWorkers(value,devices,profile) {
     const tested=typeof w.tested==='string'&&Object.hasOwn(testedWords,w.tested)?w.tested:undefined;
     if(w.backend==='vulkan') return workerSummary({...w,tested});
     if(!backends.includes(w.backend)||!word(w.path)||!['int8','nvfp4'].includes(w.experts)||!word(w.arch)||
+       (w.backend==='metal'&&(w.experts!=='int8'||!['baseline','simd','matrix'].includes(w.path)))||
        (w.driver!==''&&!word(w.driver))||!hash(w.sha256?.worker)||!hash(w.sha256?.library)) throw Error('Invalid native GPU worker');
     return workerSummary({...w,sha256:{worker:w.sha256.worker,library:w.sha256.library},
       tested});

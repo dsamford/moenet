@@ -9,6 +9,16 @@
 #include <thread>
 #ifdef _OPENMP
 #include <omp.h>
+#define MNB_EACH(i,n) _Pragma("omp parallel for schedule(static)") for(int64_t i=0;i<int64_t(n);i++)
+#define MNB_EACH_DYNAMIC(i,n) _Pragma("omp parallel for schedule(dynamic)") for(int64_t i=0;i<int64_t(n);i++)
+#define MNB_NEXT continue
+#else
+// Apple's compiler has no OpenMP runtime. Every loop writes its own elements only, so
+// the number of threads and the order never change a result.
+#include "pool.hpp"
+#define MNB_EACH(i,n) mnb::Each{int64_t(n)}=[&](int64_t i)
+#define MNB_EACH_DYNAMIC(i,n) MNB_EACH(i,n)
+#define MNB_NEXT return
 #endif
 
 namespace {
@@ -144,9 +154,9 @@ float dot_row(const Weight &w,uint64_t matrix,uint64_t n,const Rounded &x) {
 }
 
 void products(const Weight &w,const float *x,uint64_t rows,uint64_t matrix,const std::vector<Codes> &c,Row &y) {
-    #pragma omp parallel for schedule(static)
-    for(int64_t n=0;n<int64_t(w.n);n++)
+    MNB_EACH(n,w.n) {
         for(uint64_t t=0;t<rows;t++) y[t*w.n+n]=dot_row(w,matrix,n,x+t*w.k,c.empty()?nullptr:&c[t]);
+    };
 }
 
 Row linear(const Weight &w,const float *x,uint64_t rows,uint64_t matrix=0) {
@@ -239,8 +249,7 @@ struct mnb_segment {
     Row scores(const Layer &l,const float *iq,const float *iw,uint32_t p) const {
         const uint64_t G=d.index_heads,I=d.index_dim;
         Row score(p+1);
-        #pragma omp parallel for schedule(static)
-        for(int64_t i=0;i<=int64_t(p);i++) {
+        MNB_EACH(i,int64_t(p)+1) {
             double s=0;
             for(uint64_t g=0;g<G;g++) {
                 double z=0;
@@ -248,7 +257,7 @@ struct mnb_segment {
                 s+=std::max(z,0.)*iw[g];
             }
             score[i]=float(s/std::sqrt(double(G*I)));
-        }
+        };
         return score;
     }
     // The positions row p attends to, ascending.
@@ -266,8 +275,7 @@ struct mnb_segment {
     }
     void attend(const Layer &l,const float *q,const std::vector<uint32_t> &c,float *out) const {
         const uint64_t D=d.head_dim;
-        #pragma omp parallel for schedule(static)
-        for(int64_t h=0;h<int64_t(d.heads);h++) {
+        MNB_EACH(h,d.heads) {
             const float *query=q+h*D;
             std::vector<double> s(c.size()),o(D);
             double top=-INFINITY,sum=0;
@@ -281,7 +289,7 @@ struct mnb_segment {
             for(size_t i=0;i<c.size();i++)
                 for(uint64_t e=0;e<D;e++) o[e]+=s[i]/sum*mnb::half_to_float(l.value[c[i]*D+e]);
             for(uint64_t e=0;e<D;e++) out[h*D+e]=float(o[e]);
-        }
+        };
     }
 
     Row attention(Layer &l,const Row &x,uint32_t pos,uint32_t rows) {
@@ -334,8 +342,7 @@ struct mnb_segment {
             }
             const Row &before=l.state[p%slots];
             Row &after=l.state[(p+1)%slots];
-            #pragma omp parallel for schedule(static)
-            for(int64_t h=0;h<int64_t(H);h++) {
+            MNB_EACH(h,H) {
                 const auto unit=[&](const float *z) {
                     std::vector<double> y(z,z+D);
                     double s=1e-6;
@@ -369,7 +376,7 @@ struct mnb_segment {
                     o[i]=float(s/std::sqrt(double(D))*silu(gate[(t*H+h)*V+i]));
                 }
                 rms_norm(o,V,&scale[h*V],d.rms_eps);
-            }
+            };
         }
         return out;
     }
@@ -416,15 +423,14 @@ struct mnb_segment {
         const Row pick=router(l,q,rows),latent=linear(l.w["ffn_latent_down.weight"],q,rows);
         const Weight &up=l.w["ffn_up_exps.weight"],&down=l.w["ffn_down_exps.weight"];
         Row part(rows*U*Z);
-        #pragma omp parallel for schedule(dynamic)
-        for(int64_t j=0;j<int64_t(rows*U);j++) {
+        MNB_EACH_DYNAMIC(j,rows*U) {
             const uint64_t t=j/U,e=uint64_t(pick[t*2*U+j%U]);
             if(dev->fp4) {
                 Row h=expert(up,e,&latent[t*Z]);
                 clamp_square(h);
                 const Row y=expert(down,e,h.data());
                 std::copy(y.begin(),y.end(),&part[j*Z]);
-                continue;
+                MNB_NEXT;
             }
             const Codes c(&latent[t*Z],up.codes()?Z:0);
             Row h(F);
@@ -432,7 +438,7 @@ struct mnb_segment {
             clamp_square(h);
             const Codes g(h.data(),down.codes()?F:0);
             for(uint64_t n=0;n<Z;n++) part[j*Z+n]=dot_row(down,e,n,h.data(),&g);
-        }
+        };
         Row z(rows*Z);
         for(uint32_t t=0;t<rows;t++) {
             for(uint64_t n=0;n<Z;n++) {
@@ -459,8 +465,7 @@ struct mnb_segment {
         const bool four=fp4(w,matrix);
         const Codes c(x,w.codes() && !four?w.k:0);
         const Rounded r(x,four?w.k:0);
-        #pragma omp parallel for schedule(static)
-        for(int64_t n=0;n<int64_t(w.n);n++) y[n]=four?dot_row(w,matrix,n,r):dot_row(w,matrix,n,x,&c);
+        MNB_EACH(n,w.n) {y[n]=four?dot_row(w,matrix,n,r):dot_row(w,matrix,n,x,&c);};
         return y;
     }
 
@@ -645,6 +650,8 @@ template<class F> int on(mnb_segment *s,F f) {
         need(s,"no segment");
 #ifdef _OPENMP
         omp_set_num_threads(s->dev->threads);
+#else
+        mnb::Pool::get().threads=s->dev->threads;
 #endif
         f();
     });
