@@ -53,7 +53,9 @@ for(const model of ['nano','flash']){
       MOENET_GPU_DRAFTS:'7',MOENET_CONTEXT:'32768',MOENET_GPU_TIMING:'1',...(flash&&{MNB_MODEL:'mistral-5-flash-mxfp4'}),
       ...expertEnvironment({backend},{MOENET_EXPERT_OVERLAP:overlap?'1':'0',
         ...(profile&&{MOENET_EXPERT_PROFILE:dir,MOENET_EXPERT_PROMPT_TOKENS:'16'})}),
-      ...(profile&&{MNB_EXPERT_TIMING:'1',MNB_EXPERT_PAIRS:'1'})};
+      // This synchronous fixture sends only MSG1 rows and resets at
+      // position zero. It cannot negotiate stream markers on stderr.
+      ...(profile&&{MNB_EXPERT_TIMING:'1',MNB_EXPERT_PAIRS:'1',MNB_EXPERT_FRAMES:'0'})};
     const proc=spawnSync(exe,[resolve(values[model]),'Vulkan0','2','3'],{cwd:dir,windowsHide:true,env,
       input:Buffer.concat(inputs),timeout:180000,maxBuffer:80*1024*1024});
     if(proc.error) throw proc.error;

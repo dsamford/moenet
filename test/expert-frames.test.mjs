@@ -89,7 +89,7 @@ function worker(t,flash=false) {
   const seen=[],sources=[];
   const recorder={expertSource:(index,source)=>sources.push({index,...source})};
   t.mock.method(console,'error',()=>{});
-  const mock=t.mock.method(childProcess,'spawn',()=>{
+  const mock=t.mock.method(childProcess,'spawn',(exe,args,{env})=>{
     const child=Object.assign(new EventEmitter(),{pid:123,exitCode:null,signalCode:null,
       stdin:new PassThrough(),stdout:new PassThrough(),stderr:new PassThrough()});
     child.stdin.on('data',b=>{
@@ -103,7 +103,8 @@ function worker(t,flash=false) {
     ready.writeUInt32LE(flash?1:7,4);ready.writeUInt32LE(4096,8);ready.writeUInt32LE(8,16);
     child.stdout.write(ready);
     child.stderr.write(['MOENET_GPU_DEVICE Vulkan0 test (native hip 0, path matrix)',
-      'MOENET_GPU_EXPERT_OPTIONS PROFILE 1 OVERLAP 0',frames,'MOENET_GPU_MEMORY WEIGHTS 1 STATE 8 SCRATCH 1 HOST 1',''].join('\n'));
+      'MOENET_GPU_EXPERT_OPTIONS PROFILE 1 OVERLAP 0',...(env.MNB_EXPERT_FRAMES==='1'?[frames]:[]),
+      'MOENET_GPU_MEMORY WEIGHTS 1 STATE 8 SCRATCH 1 HOST 1',''].join('\n'));
     return child;
   });
   // Flash imports the named spawn export, Nano uses the default export.
@@ -124,6 +125,12 @@ test('Nano sends markers around resident requests, excluding short warm-up',asyn
   const owner={index:0,device:native.id,strictGpu:true,segment:true,compact:true,chain:true,
     blocks:routed.slice(0,7),context:4096,promptTokens:100};
   const size=16+segmentRowBytes;
+  const privateWorker=launch(owner,'part',2,{native});
+  await privateWorker.ready();
+  await privateWorker.compute(frame(size,1),size);
+  await privateWorker.compute(frame(size,2),size);
+  await privateWorker.close();
+  assert.deepEqual(seen.map(m=>m[0]),['MSG1','MSG1']);
   for(const expertWarmup of [true,false,undefined]) {
     seen.length=sources.length=0;
     const w=launch(owner,'part',2,{native,expertWarmup,recorder});
@@ -143,7 +150,7 @@ test('Nano sends markers around resident requests, excluding short warm-up',asyn
 
 test('Flash starts only on forwarding, keeps resident frame IDs and uses a negotiated final position',async t=>{
   const {seen,sources,recorder}=worker(t,true);
-  const env={MNB_EXPERT_FILE:'private',MOENET_CONTEXT:'4096'};
+  const env={MNB_EXPERT_FILE:'private',MNB_EXPERT_FRAMES:'1',MOENET_CONTEXT:'4096'};
   const s=await openStage('bin',{args:[],blocks:[5],w:native,env},{context:4096,rows:8,rollback:3},
     {id:'site/0',firstLayer:3,lastLayer:3,tail:false,budgetBytes:100});
   s.begin(); // loading and warm-up are not inference

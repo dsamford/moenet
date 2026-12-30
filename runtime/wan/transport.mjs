@@ -198,6 +198,10 @@ function openWorker(owner,model,threads,options) {
   if(native) {
     if(!strictGpu||interop||lab) throw Error('A native backend requires a strict GPU worker');
     Object.assign(env,nativeVariables(native),expertEnvironment(native,process.env,owner.promptTokens));
+    // A standalone or legacy launch cannot reliably distinguish its first
+    // position-zero batch from a short warm-up. Preserve local counters
+    // using the native position-based mode when there is no report.
+    if(!options.recorder&&options.expertWarmup===undefined) delete env.MNB_EXPERT_FRAMES;
     exe=join(gpuBin(),nativeWorker());
   }
   else if(card) Object.assign(env,cardEnvironment(card));
