@@ -27,11 +27,7 @@ On the coordinator, with its server running, in a second terminal:
 
 Files arrive in the order spine, MTP head, layers from the first one up, tail. The complete Flash model is 243 GB, about 2 hours at 265 Mbit/s. The command shows the speed and the remaining time. Ctrl+C ends only this display, because the transfer belongs to the server.
 
-One connection fills a home link if the sender's TCP buffer is large enough. Linux allows 4 MB by default. On a simulated link with 42 ms and 265 Mbit/s that gave 208 Mbit/s with BBR and 228 with CUBIC, and 16 MB gave 246 with either, close to all the link can carry. The worker's owner can raise the limit until the next restart:
-
-```sh
-sudo sysctl -w net.ipv4.tcp_wmem="4096 16384 16777216"
-```
+One connection is enough. On a simulated link with 42 ms and 265 Mbit/s in each direction it moved 246 Mbit/s with BBR and 253 with CUBIC, about all that such a link carries.
 
 ## Interruptions
 
