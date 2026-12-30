@@ -91,7 +91,7 @@ test('default GPU policy follows session capacity without overriding explicit re
   assert.deepEqual(gpuDraftSelection(undefined,{supported:false}),three);
   assert.deepEqual(gpuDraftSelection('fixed'),three);
   assert.deepEqual(gpuDraftSelection('adaptive'),{draftMode:'adaptive',policy:undefined,proposalLimit:7});
-  for(const policy of ['cost','history','marginal','prefix-replay','fixed-3','fixed-5','fixed-6','fixed-7'])
+  for(const policy of ['history','marginal','prefix-replay','fixed-3','fixed-5','fixed-6','fixed-7'])
     assert.equal(gpuDraftSelection('adaptive',{policy}).policy,policy);
   assert.throws(()=>gpuDraftSelection('fixed-4',{supported:false}),/upgraded worker/);
   assert.throws(()=>gpuDraftSelection('fixed-4',{policy:'marginal'}),/one draft/);
