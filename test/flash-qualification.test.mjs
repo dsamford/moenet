@@ -33,7 +33,8 @@ async function fixture(t) {
     calls.push(args);
     const flash=args.includes('--flash')?'Flash logit router v1, synthetic layers\n':'';
     return {stdout:'hip device 0 (used): MI50, gfx906, driver HIP 7.2, 16.0 GB, paths dot,baseline\n'+
-      'hip device 1: MI50, gfx906, driver HIP 7.2, 16.0 GB, paths dot,baseline\n'+flash+'path dot\nPASSED: 0 of 143 checks failed\n'};
+      'hip device 1: MI50, gfx906, driver HIP 7.2, 16.0 GB, paths dot,baseline\n'+flash+
+      'features 0x705, subgroup sizes 0x40, int8 tile 0x0x0\npath dot\nPASSED: 0 of 143 checks failed\n'};
   }};
   const start=(args={},deps={})=>qualifyFlashSite({config,plan,probe,state:bin,log,...args},{...hooks,...deps});
   const launch=(qualification,args={})=>checkFlashQualification({config,workers,gpus,qualification,...args},hooks);
@@ -92,6 +93,14 @@ test('refuse wrong local device, non-Linux host and missing reference before the
   await rm(join(bin,'libmoenet_cpu.so'));
   await assert.rejects(start(),/Missing native GPU file libmoenet_cpu/);
   assert.equal(calls.length,0);
+});
+
+test('a passing Nano-only Vega check stops before the full-size run when the router feature bit is missing',async t=>{
+  const {start,calls,hooks,bin}=await fixture(t);
+  const run=async(...args)=>({stdout:(await hooks.run(...args)).stdout.replace('0x705','0x305')});
+  await assert.rejects(start({},{run}),/Missing Flash logit router.*0x400/);
+  assert.equal(calls.length,1);
+  await assert.rejects(readFile(join(bin,'flash-self-test.local.json')),/ENOENT/);
 });
 
 test('an aborted check, a failed full-size Flash check or a misleading success line cannot qualify',async t=>{

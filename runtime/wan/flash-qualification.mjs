@@ -43,6 +43,11 @@ async function qualify(cards,config,file,signal,{platform,run,log,mayTest}) {
       const label=(flash?'Flash':'Nano')+' on '+w.id;
       log('Testing generated '+label+' (HIP gfx906 dot).');
       checks+=await selfTest(w,{bin,platform,run,signal,log,flash,threads,validate(lines) {
+        // Nano-only HIP builds can pass the small test on this exact chip.
+        // Stop before the expensive full test if the worker ABI lacks Flash.
+        const features=lines.map(l=>/^features (0x[0-9a-f]+),/i.exec(l)).filter(Boolean);
+        if(features.length!==1||!(BigInt(features[0][1])&0x400n))
+          throw Error('Missing Flash logit router v1 (0x400). Rebuild the checker, CPU reference and gfx906 HIP library from the same Flash revision');
         const used=lines.filter(l=>l.includes(' (used): '));
         if(used.length!==1||!used[0].startsWith('hip device '+w.index+' (used): ')||
            !used[0].includes(', gfx906, driver '+w.driver+', ')||!lines.includes('path '+w.path)||
@@ -60,7 +65,7 @@ async function qualify(cards,config,file,signal,{platform,run,log,mayTest}) {
     return;
   }
   await testCards(cards.map(w=>({...w,sha256})),file,{
-    files:async()=>({...await testFiles({bin,platform}),suite:'nano-flash-v1'}),
+    files:async()=>({...await testFiles({bin,platform}),suite:'nano-flash-v2'}),
     trustKnown:false,driver,test,log,mayTest,limitMs:2*testLimitMs
   });
   signal?.throwIfAborted();
