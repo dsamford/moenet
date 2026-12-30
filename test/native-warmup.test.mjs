@@ -130,6 +130,14 @@ void check(int prefix,bool pipelined,int tile,int drafts) {
     assert(head.ctx->end==end && target.end==end && (!pipelined || split.ctx->end==end));
     assert(head.ctx->seeds==int(prefix!=0) && target.seeds==int(prefix!=0) &&
            split.ctx->seeds==int(prefix!=0 && pipelined));
+    // Both GPU supervisors apply the decode limit to warm-up frames at
+    // the prompt boundary. An extra 15-row frame here breaks 16K sessions.
+    if(prefix==16384 && tile==16) {
+        assert(e.positions.size()==size_t(drafts+4));
+        assert(e.positions[2]==prefix);
+        for(size_t i=0;i<e.positions.size();++i)
+            if(e.positions[i]>=prefix) assert(e.widths[i]<=drafts+1);
+    }
     for(unsigned i=0;i<pos.size();++i) {
         assert(e.verification[i]==(i>=1+unsigned(prefix!=0)));
         const bool seed=warm_seed(prefix,i,i+1,i?pos[i-1]+rows[i-1]:0,i?rows[i-1]:0,pos[i],rows[i],tile);

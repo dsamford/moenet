@@ -68,6 +68,90 @@ ${line}
         }`]
 ];
 
+// b13735 keeps one prepared graph per context and sets it up again whenever
+// the number of rows changes. Keep one per row and output count instead. The
+// extra schedulers are children of the first, so all graphs of a context use
+// the same compute buffer. A new reservation or memory update drops them all.
+const rowGraphs=[
+  ['    auto * res = get_gf_res_prev();\n    auto * gf  = res->get_gf();\n',
+   line=>'    moenet_select_graph(ubatch.n_tokens);\n'+line],
+  ['llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, llm_graph_type gtype, llama_memory_context_i * mctx, ggml_status & ret) {',
+   line=>`void llama_context::moenet_select_graph(uint32_t rows) {
+    if (!moenet_gpu::row_graphs() || moe_cache || !sched || sched_params_cur.parallel) {
+        return;
+    }
+    const std::pair<uint32_t, int32_t> key(rows, int32_t(n_outputs));
+    if (key == moenet_graph_key) {
+        return;
+    }
+    if (moenet_graph_key.first == 0) {
+        moenet_graph_key = key;
+        return;
+    }
+    // the previous graph may still use the shared compute buffer
+    ggml_backend_sched_synchronize(sched.get());
+    auto & next = moenet_graphs[key];
+    if (!next.sched) {
+        next.sched.reset(ggml_backend_sched_new_child(sched.get(), backend_ptrs.data(), backend_buft.data(), backend_ptrs.size(),
+                graph_max_nodes(), sched_params_cur.parallel, sched_params_cur.op_offload));
+        ggml_backend_sched_set_copy_callback(next.sched.get(), sched_copy_experts, this);
+        ggml_backend_sched_set_realloc_callback(next.sched.get(), sched_graph_realloc, this);
+        for (auto & res : next.results) {
+            res.reset(new llm_graph_result(graph_max_nodes()));
+        }
+        moenet_gpu::row_graph_added(next.sched.get(), rows, n_outputs, moenet_graphs.size());
+    }
+    auto & last = moenet_graphs[moenet_graph_key];
+    last.sched   = std::move(sched);
+    last.results = std::move(gf_res_prev);
+    last.active  = gf_res_prev_active;
+    sched              = std::move(next.sched);
+    gf_res_prev        = std::move(next.results);
+    gf_res_prev_active = next.active;
+    moenet_graph_key   = key;
+}
+
+// the entry of the current graph is empty while its parts are in use
+void llama_context::moenet_reset_graphs() {
+    for (auto & entry : moenet_graphs) {
+        entry.second.active = nullptr;
+        for (auto & res : entry.second.results) {
+            if (res) {
+                res->reset();
+            }
+        }
+    }
+}
+
+${line}`],
+  ['    GGML_ASSERT(n_outputs >= 1);\n\n    ggml_backend_sched_reset(sched.get());\n',
+   line=>line+'    moenet_reset_graphs();\n'],
+  ['        // reset the previous graph results to make sure that they won\'t be reused\n',
+   line=>line+'        moenet_reset_graphs();\n'],
+  // A reservation may replace the scheduler or change the graph size limit.
+  // Start again with one graph instead of keeping others made for old settings.
+  ['    gf_res_prev_active = nullptr;\n\n    gf_res_reserve->set_max_nodes(max_nodes);\n',
+   line=>`    // the other graphs were made for the old settings, and hold the old compute buffer
+    moenet_graphs.clear();
+    moenet_graph_key = {0, 0};
+${line}`]
+];
+const rowGraphMembers=[
+  ['    ggml_backend_sched_ptr sched;\n', line=>`${line}
+    // MOENET_ROW_GRAPHS: the prepared graphs that are not in use, by rows and outputs. The current one is in
+    // sched, gf_res_prev and gf_res_prev_active.
+    struct moenet_graph {
+        ggml_backend_sched_ptr sched;
+        std::array<llm_graph_result_ptr, 2> results;
+        llm_graph_result * active = nullptr;
+    };
+    std::map<std::pair<uint32_t, int32_t>, moenet_graph> moenet_graphs;
+    std::pair<uint32_t, int32_t> moenet_graph_key{0, 0};
+    void moenet_select_graph(uint32_t rows);
+    void moenet_reset_graphs();
+`]
+];
+
 function transform(input,edits,undo) {
   let source=input;
   for(const [anchor,insert] of edits) {
@@ -81,4 +165,5 @@ function transform(input,edits,undo) {
 
 export const gpuModel=(source,undo=false)=>transform(source,model,undo);
 export const gpuShaders=(source,undo=false)=>transform(source,shaders,undo);
-export const gpuContext=(source,undo=false)=>transform(source,context,undo);
+export const gpuContext=(source,undo=false)=>transform(source,[...context,...rowGraphs],undo);
+export const gpuContextHeader=(source,undo=false)=>transform(source,rowGraphMembers,undo);

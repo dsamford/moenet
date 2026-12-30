@@ -41,6 +41,11 @@ const help=[
   '  MXFP4 worker --tail with --sync-only downloads just the tail. Use --tail with --cache-only --resident to allow --return head.',
   '  After each request both registered sites save the same run report (timings only, no text) in reports below --state.',
   '  report [FILE] prints one, by default the newest. report --compare [FILE_A FILE_B] compares two. Add --json for data, --state DIR for another identity.',
+  '  --server accepts --bind-internal IP and --bind-external IP instead of --bind. A connection over the internal address counts as local network, over the external one as internet.',
+  '  --join and --worker accept them for their own side of the connection. Plain --bind decides automatically: private addresses at both ends and at most 5 ms.',
+  '  --server, --join, --worker accept --local-peer and --internet-peer CODE|ADDRESS|SUBNET, repeatable and before every other rule. The coordinator\'s code is its pin.',
+  '  Each saves its list in --state. Use auto to empty it. A peer option or bound address on one site beats the automatic result of the other. If two settings disagree, the link counts as internet. TLS and approval never change.',
+  '  --server and run accept --wan-format and --lan-format float32|bf16|int8 for the values sent over internet and local network links. bf16 and int8 round, float32 is the default.',
   '  --server, --join, --worker accept --no-report. Then neither site sends timings.',
   '  Direct sites must agree on --rows and --draft. Use --rows 8 --draft fixed with an older direct worker.',
   '  inventory | verify | setup --help',
@@ -84,16 +89,16 @@ async function main([command,...args]) {
   }
   const commands={
     report:['state','compare','json'],
-    '--server':['no-report','backend','experts','bind','port','profile','vram-limit','model-dir','head','windows-device','state'],
-    '--join':['no-report','backend','experts','port','hostname','pin','linux-devices','profile','vram-limit','model-dir','state','sync-only','allow-inference'],
-    '--worker':['no-report','backend','experts','tail','full-cache','resident','cache-only','layer-ms','profile','vram-limit','model-dir','state','sync-only','allow-inference'],
-    run:['return','tokens','output-tokens','extended-handover','replay-prefix','out','reference','pipeline','rows','draft','warm-up','no-warm-up','state'],watch:['state'],list:['state'],stop:['state'],
+    '--server':['wan-format','lan-format','bind-internal','bind-external','local-peer','internet-peer','no-report','backend','experts','bind','port','profile','vram-limit','model-dir','head','windows-device','state'],
+    '--join':['bind-internal','bind-external','local-peer','internet-peer','no-report','backend','experts','port','hostname','pin','linux-devices','profile','vram-limit','model-dir','state','sync-only','allow-inference'],
+    '--worker':['bind-internal','bind-external','local-peer','internet-peer','no-report','backend','experts','tail','full-cache','resident','cache-only','layer-ms','profile','vram-limit','model-dir','state','sync-only','allow-inference'],
+    run:['wan-format','lan-format','return','tokens','output-tokens','extended-handover','replay-prefix','out','reference','pipeline','rows','draft','warm-up','no-warm-up','state'],watch:['state'],list:['state'],stop:['state'],
     release:['state'],approve:['state'],deny:['state'],revoke:['state'],
     check:['config','tokens','output-tokens','pipeline','rows','draft'],describe:['config','tokens','output-tokens','pipeline','rows','draft'],execute:['config','tokens','output-tokens','out','reference','pipeline','rows','draft','warm-up','no-warm-up']
   };
   if(!Object.hasOwn(commands,command)) throw Error('Unknown command. Run --help');
   const files=command==='report',positional=files||['--join','release','approve','deny','revoke','run'].includes(command);
-  const options=Object.fromEntries(commands[command].map(k=>[k,{type:['extended-handover','tail','full-cache','sync-only','allow-inference','warm-up','no-warm-up','cache-only','resident','no-report','compare','json'].includes(k)?'boolean':'string'}]));
+  const options=Object.fromEntries(commands[command].map(k=>[k,{type:['extended-handover','tail','full-cache','sync-only','allow-inference','warm-up','no-warm-up','cache-only','resident','no-report','compare','json'].includes(k)?'boolean':'string',multiple:['local-peer','internet-peer'].includes(k)}]));
   const {values:v,positionals}=parseArgs({args,options,allowPositionals:positional});
   if(files) return console.log(await reportMain({files:positionals.map(f=>resolve(f)),dir:join(resolve(v.state??defaultState),'reports'),json:v.json,compare:v.compare}));
   if(positionals.length!==Number(positional)) throw Error('Expected a single '+(command==='--join'?'hostname':'worker code'));
@@ -119,7 +124,7 @@ async function main([command,...args]) {
   }
   const id=positionals[0]?.toLowerCase();
   const result=await control(state,{command,id,tokens:v.tokens&&Number(v.tokens),pipeline:v.pipeline,rows:v.rows,warmup:v['no-warm-up']?false:v['warm-up'],
-    returnMode:v.return,...experiment(v.draft,v['replay-prefix']&&resolve(v['replay-prefix'])),extendedHandover:v['extended-handover'],outputTokens:v['output-tokens']===undefined?undefined:Number(v['output-tokens']),
+    returnMode:v.return,wanFormat:v['wan-format'],lanFormat:v['lan-format'],...experiment(v.draft,v['replay-prefix']&&resolve(v['replay-prefix'])),extendedHandover:v['extended-handover'],outputTokens:v['output-tokens']===undefined?undefined:Number(v['output-tokens']),
     out:v.out&&resolve(v.out),reference:v.reference&&resolve(v.reference)});
   console.log(typeof result==='string'?result:JSON.stringify(result,null,2));
 }

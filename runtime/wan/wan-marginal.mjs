@@ -1,6 +1,7 @@
 // Integer replay of wan-marginal.hpp. A new request starts without samples.
-import {segmentRowBytes,headRowBytes,replySize} from './network.mjs';
+import {segmentRowBytes,headRowBytes} from './network.mjs';
 import {maxGpuDraft} from './context.mjs';
+import {wireSize} from './link-format.mjs';
 
 const increment=head=>segmentRowBytes+(head?headRowBytes:segmentRowBytes);
 const median=a=>{
@@ -88,18 +89,19 @@ export function wanMarginal(returnHead=false) {
 // MOENET_GPU_EXCHANGE records or joined gpuTelemetry frames are decode-only.
 // Their write + reply interval includes Linux processing and queueing.
 // Only joined detailed records separate remote service from transit.
-export function summarizeWanCosts(steps,exchanges=[],returnHead=false) {
-  const extraBytes=increment(returnHead);
+export function summarizeWanCosts(steps,exchanges=[],returnHead=false,linkFormat='float32') {
+  const size=(rows,head)=>wireSize(rows,head,linkFormat);
+  const extraBytes=size(1,false)+size(1,returnHead)-32;
   if(exchanges.length&&exchanges.length!==steps.length) throw Error('Wrong WAN exchange count');
   const joined=Array.isArray(exchanges[0]?.workers);
   const detailed=joined&&exchanges[0].remoteMs!==undefined;
   const groups=new Map();
   for(const [i,step] of steps.entries()) {
-    const s=sample(step),rows=s.draft+1,bytes=16+rows*segmentRowBytes;
+    const s=sample(step),rows=s.draft+1,bytes=size(rows,false);
     if(exchanges.length) {
       const x=exchanges[i];
       const times=joined?[x?.wanAndRemoteMs]:[x?.writeMs,x?.replyMs];
-      if(x?.rows!==rows||x.bytes!==bytes||((!joined||returnHead||x.replyBytes!==undefined)&&x.replyBytes!==replySize(rows,returnHead))||x.pos!==step.position||
+      if(x?.rows!==rows||x.bytes!==bytes||((!joined||returnHead||x.replyBytes!==undefined)&&x.replyBytes!==size(rows,returnHead))||x.pos!==step.position||
          !times.every(n=>Number.isFinite(n)&&n>=0)||
          (i&&x.seq!==exchanges[i-1].seq+1))
         throw Error('Misaligned WAN exchange evidence');
@@ -118,8 +120,8 @@ export function summarizeWanCosts(steps,exchanges=[],returnHead=false) {
   const byDraft=[];
   for(const [draft,group] of [...groups].sort(([a],[b])=>a-b)) {
     const row={draft,count:group.length,...(returnHead?
-        {requestBytes:replySize(draft+1,false),replyBytes:replySize(draft+1,true)}:
-        {bytesEachWay:replySize(draft+1,false)}),
+        {requestBytes:size(draft+1,false),replyBytes:size(draft+1,true)}:
+        {bytesEachWay:size(draft+1,false)}),
       medianDraftUs:median(group.map(s=>s.head)),medianTargetUs:median(group.map(s=>s.target)),
       medianRoundUs:median(group.map(s=>s.elapsed)),
       ...(exchanges.length&&{medianWanRemoteUs:median(group.map(s=>s.wanRemote))}),

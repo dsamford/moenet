@@ -3,7 +3,7 @@
 import {readFile} from 'node:fs/promises';
 import {pathToFileURL} from 'node:url';
 import {parseArgs} from 'node:util';
-import {segmentRowBytes,replySize} from '../runtime/wan/network.mjs';
+import {linkFormat as knownFormat,wireSize} from '../runtime/wan/link-format.mjs';
 import {summarizeWanCosts} from '../runtime/wan/wan-marginal.mjs';
 
 function check(ok,message) {
@@ -75,7 +75,7 @@ export function gpuTelemetry(report,windowsLog,linuxLog,{frames=false}={}) {
   const linux=logs(linuxLog,false);
   const paired=Boolean(win.id&&linux.id),detailed=linux.records.size>0;
   if(paired) check(win.id===linux.id,'Windows and Linux timing sessions differ');
-  const {promptTokens,prefillRows,steps,coverage,returnMode='full'}=report;
+  const {promptTokens,prefillRows,steps,coverage,returnMode='full'}=report,linkFormat=knownFormat(report.linkFormat);
   check(['full','head'].includes(returnMode),'Unknown GPU return mode');
   const returnHead=returnMode==='head';
   check(report.strictGpu&&Number.isSafeInteger(promptTokens)&&promptTokens>0&&[8,16].includes(prefillRows)&&
@@ -97,8 +97,8 @@ export function gpuTelemetry(report,windowsLog,linuxLog,{frames=false}={}) {
     const position=i<prefill?i*prefillRows:step.position;
     const width=i<prefill?Math.min(prefillRows,promptTokens-position):1+step.proposals.length;
     const same=f=>f?.pos===pos&&f.rows===rows;
-    check(seq===selected[0].seq+i&&pos===position&&rows===width&&bytes===16+segmentRowBytes*rows&&
-      replySize(rows,returnHead)===replyBytes&&ms(writeMs)&&ms(replyMs),'Windows sequence or frame disagrees with report at '+seq);
+    check(seq===selected[0].seq+i&&pos===position&&rows===width&&bytes===wireSize(rows,false,linkFormat)&&
+      wireSize(rows,returnHead,linkFormat)===replyBytes&&ms(writeMs)&&ms(replyMs),'Windows sequence or frame disagrees with report at '+seq);
     const detail=linux.records.get(seq);
     if(detailed) check(same(detail)&&ms(detail.remoteMs)&&ms(detail.replyQueueMs)&&
       detail.workers?.length===devices.length,'Missing or invalid Linux supervisor timing at '+seq);
@@ -139,7 +139,7 @@ export function gpuTelemetry(report,windowsLog,linuxLog,{frames=false}={}) {
     prefill:reduce(rows.slice(0,prefill)),decode:reduce(decode),
     byProposals:Object.fromEntries([...new Set(decode.map(f=>f.rows-1))].map(n=>
       [n,reduce(decode.filter(f=>f.rows===n+1))])),
-    ...(timed&&{marginalCosts:summarizeWanCosts(steps,decode,returnHead)}),
+    ...(timed&&{marginalCosts:summarizeWanCosts(steps,decode,returnHead,linkFormat)}),
     ...(frames&&{frames:rows})
   };
 }
