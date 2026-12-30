@@ -1,5 +1,8 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import {join} from 'node:path';
+import {gpuModel} from '../runtime/wan/gpu-model.mjs';
+import {layerIndex} from '../runtime/wan/layer-files.mjs';
 import {EventEmitter} from 'node:events';
 import {PassThrough} from 'node:stream';
 import {blockError,blockFiles,blockInput,blockLimit,blockSteps,blockTest,runBlock,testBlock} from '../runtime/wan/gpu-blocktest.mjs';
@@ -9,12 +12,15 @@ const width=segmentRowBytes/4;
 // What a block could return: its input plus a change.
 const outputs=(change=x=>x*.5)=>blockSteps.map(([pos,rows])=>blockInput(rows,pos+1).map(x=>x+change(x)));
 
-test('the block test takes the first routed block of either file layout',async()=>{
-  const find=(names,profile='mxfp4')=>testBlock('/m',profile,{list:async()=>names});
-  assert.deepEqual(await find(['layer-09.gguf','layer-10.gguf','segment-0.gguf']),{file:'/m/layer-09.gguf',block:13,layered:true});
-  assert.deepEqual(await find(['segment-2.gguf','segment-3.gguf']),{file:'/m/segment-2.gguf',block:20,layered:false});
-  assert.equal(await find([]),undefined);
-  assert.equal(await find(['segment-0.gguf'],'iq2'),undefined);
+test('the block test selects the assigned file and pinned digest for each layout',async()=>{
+  const find=(part,layered,profile='mxfp4')=>testBlock('/m',profile,{part,layered});
+  const {bytes,sha256}=layerIndex('mxfp4').layers[8];
+  assert.deepEqual(find(8,true),{file:join('/m','layer-09.gguf'),block:13,layered:true,bytes,sha256});
+  const [size,hash]=gpuModel('mxfp4').files[3];
+  assert.deepEqual(find(2,false),{file:join('/m','segment-2.gguf'),block:20,layered:false,bytes:size,sha256:hash});
+  for(const part of [undefined,-1,28]) for(const layered of [false,true])
+    assert.throws(()=>find(part,layered),/Invalid block-test assignment/);
+  assert.equal(find(0,false,'iq2'),undefined);
   assert.equal(await blockFiles({bin:'/none',platform:'linux'}),undefined);
 });
 
@@ -27,8 +33,13 @@ test('one bad row, a NaN and a missing batch fail the comparison',()=>{
   bad[1].copyWithin(2*width,0,width);
   assert.ok(blockError(bad,good)>blockLimit);
   const nan=outputs();
-  nan[3][5]=NaN;
-  assert.ok(Number.isNaN(blockError(nan,good)));
+  for(const index of [0,1,2,3]) {
+    const before=nan[index][5];
+    nan[index][5]=NaN;
+    assert.ok(Number.isNaN(blockError(nan,good)));
+    assert.ok(Number.isNaN(blockError(good,nan)));
+    nan[index][5]=before;
+  }
   assert.throws(()=>blockError(good.slice(0,3),good),/Incomplete/);
 });
 
@@ -37,9 +48,9 @@ test('the same block runs on the named card and on the CPU reference',async()=>{
   const run=(change)=>async r=>{runs.push(r);return outputs(runs.length%2?change:undefined);};
   assert.ok(await blockTest(card,block,{bin:'/b',platform:'linux',run:run(x=>x*.501)})<.01);
   const [gpu,cpu]=runs;
-  assert.deepEqual([gpu.exe,gpu.args],['/b/moenet-segment',['/m/layer-01.gguf','Vulkan1','2','3']]);
+  assert.deepEqual([gpu.exe,gpu.args],[join('/b','moenet-segment'),['/m/layer-01.gguf','Vulkan1','2','3']]);
   assert.deepEqual([gpu.env.MOENET_STRICT_GPU,gpu.env.MOENET_GPU_NAME,gpu.env.MOENET_GPU_PCI,gpu.env.MOENET_LAYER_FILES],['Vulkan1','Some card','0000:02:00.0','1']);
-  assert.deepEqual([cpu.exe,cpu.env.MNB_BACKEND,cpu.env.MOENET_GPU_NAME],['/b/moenet-segment-native','cpu',undefined]);
+  assert.deepEqual([cpu.exe,cpu.env.MNB_BACKEND,cpu.env.MOENET_GPU_NAME],[join('/b','moenet-segment-native'),'cpu',undefined]);
   await assert.rejects(blockTest(card,block,{bin:'/b',run:run(()=>NaN)}),/block 3 differs from the CPU reference by NaN%/);
 });
 

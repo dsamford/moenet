@@ -1,3 +1,4 @@
+import {vulkanBinding} from '../runtime/wan/gpu-selftest.mjs';
 import test from 'node:test';
 import {execFileSync} from 'node:child_process';
 import {fileURLToPath} from 'node:url';
@@ -80,6 +81,12 @@ test('preflight rejects device substitutions and insufficient available memory',
     assert.equal(check(privateGpu,native)[0].id,'Vulkan0');
     for(const change of [{deviceId:'0000:06:00.0'},{pciId:'10de:9999'},{driverVersion:'611.01'}])
       assert.throws(()=>check({...privateGpu,...change},native),/binding changed/);
+    const tested={...privateGpu,vulkanDriver:'radv 26.1'};
+    const vulkan=[{id:entry.id,expectedVulkan:vulkanBinding({...entry,...tested})}];
+    assert.equal(check(tested,vulkan)[0].id,'Vulkan0');
+    for(const change of [{deviceId:'0000:06:00.0'},{pciId:'10de:9999'},{name:'Other GPU'},
+      {driverVersion:'611.01'},{vulkanDriver:'radv 26.2'}])
+      assert.throws(()=>check({...tested,...change},vulkan),/Vulkan GPU binding changed/);
     for(const patch of [{type:'CPU'},{type:'IGPU'},{freeBytes:1024},{id:'Vulkan3'}])
       assert.throws(()=>check(patch));
   }

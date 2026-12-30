@@ -17,7 +17,7 @@ Download the Windows x64 ZIP or Linux x64 tar.gz from [alpha.12](https://github.
 | Windows x64 | Current Visual C++ x64 runtime with OpenMP and a working NVIDIA Vulkan driver | `.\moenet.cmd verify` then `.\moenet.cmd inventory` |
 | Linux x86-64 | Ubuntu 24.04 or compatible, glibc 2.38+, GLIBCXX_3.4.32, libgomp, libvulkan.so.1 and an AMD Vulkan driver | `./moenet verify` then `./moenet inventory` |
 
-Use x86-64 CPUs with AVX2, FMA, F16C and BMI2. Both packages include the same registration service. Running the service on Linux also needs the system OpenSSL 3 or 4 CLI. The Windows package includes OpenSSL. Only Windows hosts the strict decoder for this trial. Both sites use host buffers for IPC and TLS. Both operators see intermediate activations. Use trusted machines and public trial inputs.
+Use x86-64 CPUs with AVX2, FMA, F16C and BMI2. Both packages include the same registration service. Running the service on Linux also needs the system OpenSSL 3 or 4 CLI. The Windows package includes OpenSSL. Only Windows hosts the strict decoder in alpha.12. Current source builds also support the [Linux coordinator](#which-system-can-do-what). Both sites use host buffers for IPC and TLS. Both operators see intermediate activations. Use trusted machines and public trial inputs.
 
 ## 2. Start the coordinator once
 
@@ -317,7 +317,7 @@ A card, driver and library that have not run complete sessions with this release
 * **How long.** The processor's speed decides, because the CPU reference does most of the work. With an RTX 4090 and an EPYC 7532 the full size took 41 seconds with 16 threads, 87 with 6 and 241 with 2. It stops after 30 minutes. It used 1.1 GB of GPU memory and 0.7 GB of system memory.
 * **Result.** A pass is kept in `self-test.local.json` in the private state folder. Another PCI slot, driver, library or worker file repeats the test. After a failure the card is not used and the message names the failed check.
 
-A card that runs the Vulkan worker or the decoder has a shorter test. One model block runs on the card and in the CPU reference with the same made-up inputs, in batches of 8, 4, 3 and 1 rows with one rollback. It needs a verified model file, so it runs after the transfer, before weights load, and stops after 5 minutes. It finds a driver that computes garbage, not a small error. The profile `iq2` has no CPU reference. With it only the RTX 5090 and the R9700 are accepted, which ran complete sessions.
+A card that runs the Vulkan worker or the decoder has a shorter test. One model block runs on the card and in the CPU reference with the same made-up inputs, in batches of 8, 4, 3 and 1 rows with one rollback. After transfer, the launcher verifies the first assigned model file against its pinned size and SHA-256 before running the test. Each process has a five-minute timeout. A nonfinite result or a row with relative error over 5% fails the test. This check catches large errors and leaves room for rounding differences. The profile `iq2` has no CPU reference. With it only the RTX 5090 and the R9700 are accepted, which ran complete sessions.
 
 The local list and the run report say `self-tested here` or `known card`. The self-test compares arithmetic. It doesn't show how fast or stable long sessions are.
 

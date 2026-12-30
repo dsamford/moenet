@@ -7,7 +7,7 @@ import {release} from 'node:os';
 import {isDeepStrictEqual} from 'node:util';
 import {hasPassed,knownCard} from './gpu-cards.mjs';
 import {checkProgram,isNative,runCheck,testFiles} from './gpu-native.mjs';
-import {blockFiles,blockTest,testBlock} from './gpu-blocktest.mjs';
+import {blockFiles,blockLimit,blockTest,testBlock} from './gpu-blocktest.mjs';
 
 export const testLimitMs=1800000;
 export const testAdvice='Stop the worker and start it again to test the card before it connects, which can take several minutes';
@@ -92,14 +92,19 @@ export async function testCards(workers,file,{test=selfTest,files=testFiles,driv
   return result;
 }
 
+// Keep this private identity through the last device probe before launch.
+export function vulkanBinding({id,name,deviceId,pciId,driverVersion,vulkanDriver}) {
+  return {pci:deviceId||id,name,pciId:pciId??null,driverVersion:driverVersion??null,vulkanDriver:vulkanDriver??null};
+}
+
 // The same rule for cards that run llama.cpp's Vulkan backend, as a worker or for
 // the decoder. This test needs a verified model file, so it comes after the transfer.
 // Returns 'known' or 'here' for each device ID.
-export async function testVulkan(cards,{dir,profile,file},{test=blockTest,files=blockFiles,find=testBlock,driver=systemDriver,log=console.log}={}) {
+export async function testVulkan(cards,{dir,profile,file,part,layered,verify},{test=blockTest,files=blockFiles,find=testBlock,driver=systemDriver,log=console.log}={}) {
   const result={};
   if(!cards.length) return result;
-  const block=await find(dir,profile),hashes=block&&await files();
-  let passes;
+  const block=await find(dir,profile,{part,layered}),hashes=block&&await files();
+  let passes,verified=false;
   for(const card of cards) {
     const {id,name}=card,known=knownCard(card)?.vulkan===true;
     if(!hashes) {
@@ -110,10 +115,13 @@ export async function testVulkan(cards,{dir,profile,file},{test=blockTest,files=
       result[id]='known';
       continue;
     }
-    const identity={pci:card.deviceId??id,path:'vulkan',name,pciId:card.pciId??null,vulkanDriver:card.vulkanDriver??null,
-      system:await driver(card),profile,...hashes};
+    const identity={...vulkanBinding(card),path:'vulkan',system:await driver(card),profile,...hashes};
     passes??=await readPasses(file);
-    if(!passes.some(p=>isDeepStrictEqual(p?.identity,identity))) {
+    if(!passes.some(p=>isDeepStrictEqual(p?.identity,identity)&&Number.isFinite(p.error)&&p.error>=0&&p.error<=blockLimit)) {
+      if(!verified) {
+        if(await verify(block.file,block.bytes,block.sha256)!==true) throw Error('Unverified Vulkan self-test block');
+        verified=true;
+      }
       log('Testing '+id+' ('+name+', Vulkan) with one model block against the CPU reference. This runs once for each card, driver and program, '+
         'and usually takes less than a minute.');
       let error;

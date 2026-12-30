@@ -23,7 +23,7 @@ import {scoreHandover} from './gpu-quality.mjs';
 import {stageCap,stageContext,stageFixture,validatePrefixes,controlIdentity,validateControl,firstPrefixDifference} from './native-long.mjs';
 import {parity} from './native-parity.mjs';
 import {coordinatorDevices,isNative,peerWorkers,resolveWorkers,siteChoice,workerSummary} from '../runtime/wan/gpu-native.mjs';
-import {testCards,testVulkan} from '../runtime/wan/gpu-selftest.mjs';
+import {testCards,testVulkan,vulkanBinding} from '../runtime/wan/gpu-selftest.mjs';
 import {boxOwners,layerSession,validateGroups} from '../runtime/wan/chain-protocol.mjs';
 import {startGpuListener,connectGpuSite,shareFailure} from '../runtime/wan/gpu-site.mjs';
 import {startCluster} from '../runtime/wan/transport.mjs';
@@ -73,6 +73,8 @@ function inspectDevices(inventory,config,plan,workers) {
     if(!budgets) return {id:device,card,freeBytes:gpu.freeBytes,totalBytes:gpu.totalBytes,...(vramLimitBytes!==null&&{vramLimitBytes})};
     // Now the chip is known, so its own reserve replaces the general one.
     const worker=workers?.find(w=>w.id===device);
+    if(worker?.expectedVulkan&&!isDeepStrictEqual(worker.expectedVulkan,vulkanBinding(gpu)))
+      throw Error('Vulkan GPU binding changed on '+device);
     if(worker?.pci&&(worker.pci!==pciAddress(gpu.deviceId)||worker.pciId!==gpu.pciId||worker.driverVersion!==gpu.driverVersion))
       throw Error('Native GPU binding changed on '+device);
     const {index,runtimeBytes}=budgets[i],estimatedVramBytes=budgets[i].estimatedVramBytes+(runtimeBytes===undefined||!worker?0:runtimeReserve(worker)+(budgets[i].draftScratchBytes??0)-runtimeBytes);
@@ -132,6 +134,7 @@ export function describeSite(config,tokens,outputCap=stageCap,limits={}) {
 async function checkFile(path,bytes,hash) {
   const info=await stat(path);
   if(!info.isFile()||info.size!==bytes||await digest(path)!==hash) throw Error('Wrong model artifact '+path);
+  return true;
 }
 
 async function checkCert(paths,role) {
@@ -227,8 +230,11 @@ export async function preflight(config,tokens,checkingOnly,cache,outputCap=stage
   if(cuda) decoderDirectory(cuda);
   // The first coordinator card also runs the Vulkan decoder, whatever its worker is.
   const llama=workers.filter(w=>!isNative(w)||(windows&&!cuda&&w.id===config.windowsDevice)).map(w=>w.id);
-  const tested=await testVulkan(inventory.devices.filter(g=>llama.includes(g.id)),
-    {dir:config.dir,profile:plan.profile,file:join(config.network.server?dirname(config.tls):config.tls,'self-test.local.json')},{log:console.error});
+  const cards=inventory.devices.filter(g=>llama.includes(g.id));
+  site.vulkan=Object.fromEntries(cards.map(card=>[card.id,vulkanBinding(card)]));
+  const tested=await testVulkan(cards,{dir:config.dir,profile:plan.profile,
+    part:site.workers[0].segments[0],layered:isLayerIndex(manifest),verify:cache?.verify??checkFile,
+    file:join(config.network.server?dirname(config.tls):config.tls,'self-test.local.json')},{log:console.error});
   for(const w of workers) if(!isNative(w)) w.tested=tested[w.id];
   return {plan,site,gpu,manifest,workers:workers.map(workerSummary),cuda};
 }
@@ -450,7 +456,9 @@ async function siteRun(values,channel,recorder,use) {
     await channel?.cache?.recheck();
     const verify=channel?.verifyLocal??nativeLaunchGuard(undefined,join(config.tls,'self-test.local.json'));
     await verify(config,site.natives);
-    localGpuAtLaunch=await use.inventory(config,plan,workers.map(w=>site.natives?.[w.id]??w));
+    localGpuAtLaunch=await use.inventory(config,plan,workers.map(w=>({
+      ...(site.natives?.[w.id]??w),expectedVulkan:site.vulkan?.[w.id]
+    })));
     if(channel?.localPci) bindPoolCards(site,localGpuAtLaunch,config.linuxDevices,channel.localPci);
     for(const g of localGpuAtLaunch) recorder?.gpu(g.worker,{freeAtLaunchBytes:g.freeBytes});
     console.error(JSON.stringify({site:config.site,gpu:localGpuAtLaunch,preLaunch:'passed'}));

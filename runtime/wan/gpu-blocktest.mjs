@@ -4,7 +4,6 @@
 // every operation is right, and the limit leaves room for the rounding of a GPU.
 import {spawn} from 'node:child_process';
 import {existsSync} from 'node:fs';
-import {readdir} from 'node:fs/promises';
 import {join} from 'node:path';
 import {gpuBin} from './gpu-bin.mjs';
 import {cardEnvironment,nativeEnvironment} from './gpu-env.mjs';
@@ -18,7 +17,7 @@ import {reader} from './transport.mjs';
 // file is missing. On Windows the engine is in libraries of its own.
 export async function blockFiles({platform=process.platform,...where}={}) {
   const names={segment:segmentName(platform),worker:nativeWorker(platform),reference:libraryName('cpu',platform),
-    ...(platform==='win32'&&{vulkan:'ggml-vulkan.dll'})};
+    ...(platform==='win32'&&{vulkan:'ggml-vulkan.dll',engine:'llama.dll',ggml:'ggml.dll',base:'ggml-base.dll'})};
   const bin=where.bin??gpuBin(platform);
   if(Object.values(names).some(name=>!existsSync(join(bin,name)))) return undefined;
   return fileHashes(names,where);
@@ -30,14 +29,15 @@ export const blockLimit=0.05;
 // Position and rows. The third step takes back two positions, as a rejected draft does.
 export const blockSteps=[[0,8],[8,4],[10,3],[13,1]];
 
-// The first routed block found on this machine, or undefined. Sizes come from the pinned model.
-export async function testBlock(dir,profile,{list=readdir}={}) {
+// Pick an assigned file from the pinned layout. Other files in the directory
+// can belong to an earlier deployment and may never have been checked.
+export function testBlock(dir,profile,{part,layered}) {
   if(!nativeExperts(profile)) return undefined;
-  const names=new Set(await list(dir).catch(()=>[]));
-  const layer=layerIndex(profile).layers.find(l=>names.has(l.file));
-  if(layer) return {file:join(dir,layer.file),block:layer.blocks[0],layered:true};
-  const part=gpuModel(profile).files.slice(1).findIndex((_,i)=>names.has('segment-'+i+'.gguf'));
-  return part<0?undefined:{file:join(dir,'segment-'+part+'.gguf'),block:routed[part*7],layered:false};
+  const bank=layered?layerIndex(profile).layers[part]:gpuModel(profile).files[part+1];
+  if(!Number.isInteger(part)||part<0||!bank) throw Error('Invalid block-test assignment');
+  const {file,block,bytes,sha256}=layered?{...bank,block:bank.blocks[0]}:
+    {file:'segment-'+part+'.gguf',block:routed[part*7],bytes:bank[0],sha256:bank[1]};
+  return {file:join(dir,file),block,layered,bytes,sha256};
 }
 
 // Normal numbers from a fixed seed, the same on every machine.
@@ -106,7 +106,8 @@ export function blockError(outputs,reference) {
         change+=(b[j]-input[j])**2;
       }
       const error=Math.sqrt(off/change);
-      if(!(error<=worst)) worst=error;
+      // An early NaN must survive later good rows and fail the test.
+      worst=Math.max(worst,error);
     }
   }
   return worst;
