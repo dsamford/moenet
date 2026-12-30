@@ -667,7 +667,7 @@ async function flashLab(t,fault={},options={formats:{wan:'int8',lan:'float32'}},
   const settings={epoch:1,manifestSha256:'c'.repeat(64),rows:8,pipeline:4,...options};
   const {session:{fingerprint}}=flashRoute(flashSnapshot,settings);
   const route=join(l.root,'route.json'),local=join(l.root,'flash.json');
-  const save=async(extra={})=>writeFile(local,JSON.stringify({site:'coordinator',coordinator:true,modelDir:l.root,approvedFingerprint:fingerprint,...extra}));
+  const save=async(extra={})=>writeFile(local,JSON.stringify({site:'coordinator',coordinator:true,modelDir:l.root,prompt:'Hello',outputTokens:16,approvedFingerprint:fingerprint,...extra}));
   await writeFile(route,JSON.stringify({snapshot:flashSnapshot,options:settings}));
   await save();
   const worker=(extra={},name='one')=>{
@@ -783,6 +783,22 @@ test('the class of the link picks the Flash format, and one fixed format stays',
   await fixed.ready();
   await fixed.runFlash();
   assert.deepEqual((await limit(job,15000)).link.format,'bf16');
+});
+
+test('a load check needs no connection, and a private chain keeps its own rules',async t=>{
+  t.mock.method(console,'error',()=>{});
+  const calls=[],parts=flashParts(calls)('lab'),config={site:'lab',coordinator:false,modelDir:'local'};
+  const options={epoch:1,manifestSha256:'c'.repeat(64),formats:{wan:'int8',lan:'float32'}};
+  const loaded=await runFlashSite(config,flashSnapshot,options,{...parts,loadOnly:true});
+  assert.deepEqual([loaded.loadOnly,loaded.allocations.length,loaded.transferredBytes],[true,10,0]);
+  assert.equal(calls.filter(c=>/closes/.test(c)).length,10);
+  calls.length=0;
+  const listen={host,port:1,clientName:'coordinator.moenet.test'};
+  await assert.rejects(runFlashSite({...config,listen},flashSnapshot,options,parts),/Only the registration port measures/);
+  const fixed={epoch:1,manifestSha256:'c'.repeat(64),format:'float32'};
+  await assert.rejects(runFlashSite(config,flashSnapshot,fixed,parts),/Incorrect TLS endpoints/);
+  await assert.rejects(runFlashSite({...config,listen},flashSnapshot,fixed,parts),/Pin the exact Flash peer certificate/);
+  assert.deepEqual(calls,[]);
 });
 
 // The decoder warms up before the first request, already in the formats of it.
