@@ -1,20 +1,26 @@
 // The coordinator owns draft selection. All experimental policies negotiate
 // the same seven-slot rollback window as an alpha.10 adaptive session.
 import {createHash} from 'node:crypto';
+import {aheadPattern,defaultAhead} from './context.mjs';
 
 export function experiment(value,replay) {
   if(replay!==undefined) {
     if(typeof replay!=='string'||!replay||value!==undefined) throw Error('Choose either --draft or --replay-prefix');
     return {draftMode:'adaptive',policy:'prefix-replay',replay};
   }
+  if(value==='ahead'||aheadPattern(value)) return {draftMode:'ahead',...(value!=='ahead'&&{policy:value})};
   if(value==='marginal'||value==='history'||/^fixed-[3-7]$/.test(value)) return {draftMode:'adaptive',policy:value};
-  if(value!==undefined&&value!=='adaptive'&&value!=='fixed') throw Error('Choose adaptive, marginal, history, fixed or fixed-3 through fixed-7');
+  if(value!==undefined&&value!=='adaptive'&&value!=='fixed') throw Error('Choose adaptive, marginal, history, fixed, fixed-3 through fixed-7, ahead or a pattern such as ahead-1-4');
   return {draftMode:value};
 }
 
 export function decoderChoice(mode,policy) {
-  if(policy===undefined) return mode==='adaptive'?'wan':3;
-  if(mode!=='adaptive') throw Error('A seven-slot GPU route is required for this experiment');
+  if(policy===undefined) return mode==='ahead'?defaultAhead:mode==='adaptive'?'wan':3;
+  if(aheadPattern(policy)) {
+    if(mode!=='ahead') throw Error('Start the session with --draft ahead to send batches ahead');
+    return policy;
+  }
+  if(mode!=='adaptive'&&mode!=='ahead') throw Error('A seven-slot GPU route is required for this experiment');
   if(policy==='marginal'||policy==='history'||policy==='prefix-replay') return policy;
   if(typeof policy==='string'&&/^fixed-[3-7]$/.test(policy)) return Number(policy.slice(-1));
   throw Error('Invalid GPU experiment');

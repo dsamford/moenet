@@ -407,6 +407,7 @@ test('cache-only mTLS sessions negotiate per-card budgets without model transfer
     assert.equal((await waitFor('ready')).limits.drafts,3);
     const task={id,command:'run',tokens:16384,pipeline:'auto',out:join(root,'legacy.json')};
     await assert.rejects(control(state,{...task,draftMode:'adaptive'}),/upgraded worker/);
+    await assert.rejects(control(state,{...task,draftMode:'ahead'}),/upgraded worker/);
     // An older worker reads float32 only. Asking for more never falls back.
     await assert.rejects(control(state,{...task,wanFormat:'int8'}),/cannot use link format int8.*--wan-format float32/);
     await assert.rejects(control(state,{...task,wanFormat:'fp8'}),/Unknown link format/);
@@ -427,10 +428,12 @@ for(const {name,rows,depth,options,counts} of [
   {name:'resident worker reuses one authenticated route for 256 and 1024 and releases it explicitly',
     rows:8,depth:8,options:{rows:'8',pipeline:8,draftMode:'fixed'},counts:[9,9,10]},
   {name:'resident MXFP4 defaults to fixed-4, reuses seven slots across policies and places by 16-row timings',
-    rows:16,depth:16,options:{pipeline:'auto'},counts:[9,13,6]}
+    rows:16,depth:16,options:{pipeline:'auto'},counts:[9,13,6]},
+  {name:'a resident session that sends ahead changes its pattern or runs another policy between requests',
+    rows:16,depth:16,options:{pipeline:'auto',draftMode:'ahead'},counts:[9,13,6]}
 ]) test(name,async t=>{
   const mode=options.draftMode??'adaptive';
-  const policies=mode==='adaptive'?['fixed-4','marginal',undefined,'fixed-4']:[undefined,undefined];
+  const policies=mode==='adaptive'?['fixed-4','marginal',undefined,'fixed-4']:mode==='ahead'?['ahead-1-4','fixed-3']:[undefined,undefined];
   const root=await mkdtemp(join(tmpdir(),'moenet-resident-')),state=join(root,'server'),client=join(root,'worker');
   const port=await freePort(),log=()=>{},profile='mxfp4',trials=[],opens=[],checks=[];
   const prepare=async (cfg,head,flexible)=>{
@@ -496,15 +499,15 @@ for(const {name,rows,depth,options,counts} of [
   await assert.rejects(control(state,{...task,...options,policy:'fixed-8'}),/experiment|seven-slot/);
   await assert.rejects(control(state,{...task,draftMode:'fixed',policy:'fixed-4'}),/seven-slot/);
   await assert.rejects(control(state,{...task,draftMode:'adaptive',policy:'prefix-replay'}),/replay input/);
-  const start=await control(state,{...task,...options});
-  assert.ok(start.endsWith((mode==='adaptive'?'fixed-4':'fixed')+' drafting'));
+  const start=await control(state,{...task,...options,...(mode==='ahead'&&{policy:policies[0]})});
+  assert.ok(start.endsWith((policies[0]??'fixed')+' drafting'));
   const live=await waitFor('resident',1);
   assert.ok(live.idleUntil>Date.now());
   assert.deepEqual([live.session.rows,live.session.pipeline,live.session.draftMode],[rows,depth,mode]);
-  assert.equal(live.session.draftPolicy,mode==='adaptive'?'fixed-4':'fixed');
+  assert.equal(live.session.draftPolicy,policies[0]??'fixed');
   for(const bad of [{tokens:8192},{pipeline:5},{rows:rows===16?8:16},{warmup:false},{draftMode:mode==='fixed'?'adaptive':'fixed'}])
     await assert.rejects(control(state,{...task,...bad}),/Resident/);
-  await control(state,{...task,out:join(root,'b.json'),outputTokens:1024,...(mode==='adaptive'&&{policy:'marginal'})});
+  await control(state,{...task,out:join(root,'b.json'),outputTokens:1024,...(policies[1]&&{policy:policies[1]}),...(mode==='ahead'&&{draftMode:'adaptive'})});
   await waitFor('resident',2);
   if(mode==='adaptive') {
     await control(state,{...task,out:join(root,'c.json'),draftMode:'adaptive'});

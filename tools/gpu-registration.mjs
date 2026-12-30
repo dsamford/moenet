@@ -134,12 +134,14 @@ const chosenWorkers=({backend,experts})=>({...(backend!==undefined&&{backend}),.
 // Alpha.8 omitted batch limits. Alpha.9 added rows/depth but only supports
 // fixed drafts. Never infer rollback support from the prefill width.
 function peerLimits(batch) {
-  if(batch===undefined) return {rows:defaultRows,depth:legacyPipeline,drafts:mtp.width};
+  if(batch===undefined) return {rows:defaultRows,depth:legacyPipeline,drafts:mtp.width,ahead:false};
   if(!Number.isSafeInteger(batch?.rows)||batch.rows<defaultRows||!Number.isSafeInteger(batch.depth)||batch.depth<1||
      (batch.drafts!==undefined&&(!Number.isSafeInteger(batch.drafts)||batch.drafts<mtp.width)))
     throw Error('Invalid worker batch limits');
   return {rows:batch.rows<maxRows?defaultRows:maxRows,depth:Math.min(batch.depth,maxPipeline),
-    drafts:batch.drafts>=maxGpuDraft?maxGpuDraft:mtp.width};
+    drafts:batch.drafts>=maxGpuDraft?maxGpuDraft:mtp.width,
+    // Rollback over several batches, for a coordinator that doesn't wait for replies.
+    ahead:batch.ahead===1};
 }
 
 async function put(socket,msg) {
@@ -314,13 +316,14 @@ export async function startServer(opts,{sendFiles=sendLayers,run=runSite,probe=p
     // Both sites state their limits. The smaller one applies.
     const rows=gpuRows(askedRows??current.session?.rows,stageContext(tokens,outputTokens),current.limits.rows);
     const {draftMode,policy}=gpuDraftSelection(askedDraft,{policy:askedPolicy,
-      resident:current.session?.draftMode,supported:current.limits.drafts===maxGpuDraft});
+      resident:current.session?.draftMode,supported:current.limits.drafts===maxGpuDraft,ahead:current.limits.ahead});
     if(policy==='prefix-replay'?(typeof replay!=='string'||!existsSync(replay)||reference||outputTokens>4096):replay!==undefined)
       throw Error('Invalid replay input');
     const plan=gpuPlan(tokens,m.request.linuxDevices.length,profile,current.layerCounts,outputTokens,rows,draftMode);
     const depth=gpuPipeline(pipeline??current.session?.pipeline,current.limits.depth);
     const returnMode=requestedReturn??current.session?.returnMode??'full';
     if(!['full','head'].includes(returnMode)) throw Error('Choose --return full or head');
+    if(draftMode==='ahead'&&depth<=1) throw Error('Sending ahead needs --pipeline 2 or more');
     if(returnMode==='head'&&(!current.tail||depth<=1))
       throw Error('Head return requires a resident MXFP4 worker with --tail and pipeline depth > 1');
     const kind=current.link?.class==='local'?'lan':'wan';
@@ -334,7 +337,7 @@ export async function startServer(opts,{sendFiles=sendLayers,run=runSite,probe=p
     if(!out||existsSync(out)) throw Error('Specify a new report path with --out');
     running=id;
     current.session??=residentSettings(plan,depth,prime,current.resident);
-    current.session.draftPolicy=policy??(draftMode==='adaptive'?'wan-v1':'fixed');
+    current.session.draftPolicy=policy??(draftMode==='adaptive'?'wan-v1':draftMode);
     // A return-mode change forces a complete route reload at the next
     // request boundary, before any native frames use the new width.
     if(current.tail) current.session.returnMode=returnMode;
@@ -452,10 +455,10 @@ export async function startServer(opts,{sendFiles=sendLayers,run=runSite,probe=p
       current.status='running';
       let requestedAt=performance.now();
       const {capacity,context,warmup,rows,pipeline,draftMode}=current.session;
-      const warmReserve=gpuWarmReserve(draftMode==='adaptive'?maxGpuDraft:mtp.width);
+      const warmReserve=gpuWarmReserve(draftMode==='fixed'?mtp.width:maxGpuDraft);
       const warmPrefix=extended&&warmup&&task.tokens>2048?Math.min(task.tokens,context-warmReserve):0;
       await put(socket,{tokens:task.tokens,...(extended&&{capacity,warmPrefix}),
-        ...(draftMode==='adaptive'&&{draftMode}),
+        ...(draftMode!=='fixed'&&{draftMode}),
         ...((rows!==defaultRows||pipeline>legacyPipeline)&&{rows,pipeline})});
       let placement,activeReturn;
       async function resources() {
@@ -715,7 +718,7 @@ export async function joinServer(opts,{receiveFiles=receiveLayers,run=runSite,pr
     const allowInference=Boolean(opts['allow-inference']);
     await put(socket,{id,allowInference,syncOnly:Boolean(opts['sync-only']),profile,routing:1,sessionVersion:2,resident,rebalance:resident?1:0,fullSync,tail,...(workers&&{workers}),
       ...(!opts['no-report']&&{report:1}),...(allowInference&&{link:1,formats:packedFormats}),
-      batch:{rows:maxRows,depth:maxPipeline,drafts:maxGpuDraft}});
+      batch:{rows:maxRows,depth:maxPipeline,drafts:maxGpuDraft,ahead:1}});
     const accepted=await get(read);
     if((accepted.profile??'iq2')!==profile)
       throw Error('Profile mismatch. Start both server and worker with the same --profile');

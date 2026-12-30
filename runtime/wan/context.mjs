@@ -15,6 +15,16 @@ export function gpuDraftWindow(maxDraft=3) {
   if(maxDraft!==3&&maxDraft!==maxGpuDraft) throw Error('Invalid GPU rollback window');
   return maxDraft;
 }
+// Sending ahead: guesses in a chain's first batch and in each batch sent before
+// earlier replies are back. All unconfirmed guesses must fit the rollback window.
+export const defaultAhead='ahead-1-2';
+export function aheadPattern(name) {
+  const m=typeof name==='string'?/^ahead-([1-6])-([1-6])$/.exec(name):null;
+  if(!m) return null;
+  const [first,next]=[+m[1],+m[2]];
+  if(first+next>maxGpuDraft) throw Error('Send-ahead patterns allow '+maxGpuDraft+' unconfirmed guesses');
+  return {first,next};
+}
 export function gpuWarmReserve(maxDraft) {
   return gpuDraftWindow(maxDraft)===maxGpuDraft?40:16;
 }

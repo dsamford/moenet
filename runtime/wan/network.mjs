@@ -200,8 +200,43 @@ export function ledger(owners,profile,prefillGroups=profile.prefillGroups??1) {
   };
 }
 
+// Sending ahead: a step names the batch its result came from. The others were
+// thrown away. Batches of one chain follow each other, a new one starts right
+// after the last confirmed row, and no batch reaches past the rollback window.
+function aheadLedger(report,promptTokens,generatedTokens,steps,evaluated,segments,abandoned) {
+  if(!segments||report.prefillCalls+report.decodeCalls!==report.calls||report.prefillCalls+evaluated.length!==report.groupRows.length)
+    throw Error('Sending ahead needs one segment call per batch');
+  let batch=report.prefillCalls,position=promptTokens,thrown=abandoned;
+  const check=(number,wanted)=>{
+    if(report.groupPositions[number-1]!==wanted) throw Error('Unexpected position of a batch sent ahead');
+  };
+  // Thrown-away batches continue the chain that ended with the previous step.
+  const skip=n=>{
+    let next=report.groupPositions[batch-1]+report.groupRows[batch-1];
+    for(let i=0;i<n;i++) {
+      check(++batch,next);
+      next+=report.groupRows[batch-1];
+      if(next-position>8) throw Error('A batch sent ahead left the rollback window');
+    }
+  };
+  for(const s of steps) {
+    skip(s.discarded);
+    batch++;
+    thrown+=s.discarded;
+    if(s.batch!==batch||report.groupRows[batch-1]!==s.rows||s.committed>s.rows) throw Error('Worker trace does not match the reported batches');
+    check(batch,position);
+    position+=s.committed;
+  }
+  skip(abandoned);
+  if(position!==promptTokens+generatedTokens-1||thrown!==evaluated.length-steps.length) throw Error('Worker trace does not match the emitted tokens');
+  report.targetPasses=evaluated.length;
+  report.decodeRows=evaluated.reduce((a,b)=>a+b,0);
+  report.discardedBatches=thrown;
+  report.discardedRows=report.decodeRows-steps.reduce((sum,s)=>sum+s.rows,0);
+}
+
 // Shared by the per-site, segmented and direct worker transports.
-export function finishLedger(report,{promptTokens,generatedTokens,steps},callsPerPass,segments,
+export function finishLedger(report,{promptTokens,generatedTokens,steps,abandoned=0},callsPerPass,segments,
                              prefillGroups=report.profile.prefillGroups??1) {
   const {profile,workers}=report;
   if(!report.calls || report.calls%callsPerPass || !Number.isInteger(promptTokens) ||
@@ -224,7 +259,8 @@ export function finishLedger(report,{promptTokens,generatedTokens,steps},callsPe
   }
   if(profile.surge&&report.prefillCalls!==prefillGroups*callsPerPass)
     throw Error('Surge prefill group count does not match the prompt');
-  if(steps) {
+  if(steps?.[0]?.batch!==undefined) aheadLedger(report,promptTokens,generatedTokens,steps,evaluated,segments,abandoned);
+  else if(steps) {
     const expected=steps.flatMap(s=>s.replay?[s.draft+1,s.replay]:[s.draft+1]);
     if(evaluated.length!==expected.length || evaluated.some((n,i)=>n!==expected[i]) ||
        steps.reduce((a,s)=>a+s.committed,1)!==generatedTokens)
@@ -232,7 +268,7 @@ export function finishLedger(report,{promptTokens,generatedTokens,steps},callsPe
     report.targetPasses=evaluated.length;
     report.decodeRows=evaluated.reduce((a,b)=>a+b,0);
   }
-  if(segments) {
+  if(segments&&steps?.[0]?.batch===undefined) {
     // A verification can run past a later rollback. A checkpoint replay
     // starts at the same position. Only committed rows advance the KV.
     let i=report.prefillCalls/callsPerPass,position=promptTokens;

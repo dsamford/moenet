@@ -137,6 +137,12 @@ test('the planner reserves runtime memory for announced native workers only',()=
   const plan=native=>gpuPlan(16384,1,'mxfp4',[14,14],4096,16,'adaptive',true,native).sites.linux.gpus[0].estimatedVramBytes;
   assert.equal(plan([false,9])-plan([false,4]),5);
   assert.equal(plan([false,true])-plan([false,4]),768*2**20-4);
+  // Sending ahead adds state for llama.cpp's workers and leaves each card's own reserve in place.
+  const card=(native,mode)=>gpuPlan(16384,2,'mxfp4',[14,7,7],4096,16,mode,true,native).sites.linux.gpus.map(g=>g.estimatedVramBytes);
+  const reserve=[0,768*2**20,512*2**20],none=[0,4,4],own=mode=>card(reserve,mode).map((b,i)=>b-card(none,mode)[i]);
+  for(const mode of ['adaptive','ahead']) assert.deepEqual(own(mode),[768*2**20-4,512*2**20-4]);
+  assert.deepEqual(card(reserve,'ahead'),card(reserve,'adaptive'));
+  card([0,0,0],'ahead').forEach((bytes,i)=>assert.ok(bytes>card([0,0,0],'adaptive')[i]));
 });
 
 const b50={id:'Vulkan0',name:'Intel(R) Arc(tm) Pro B50 Graphics (BMG G21)',type:'GPU',pciId:'8086:e212',deviceId:'0000:04:00.0'};

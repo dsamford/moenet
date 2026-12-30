@@ -9,6 +9,7 @@
 #include "llama.h"
 #include "ggml-backend.h"
 #include "segment-context.hpp"
+#include "state-ring.hpp"
 #include "native-backend.hpp"
 #include "shader-log.hpp"
 extern "C" __declspec(dllimport) size_t moenet_cache_bytes(const llama_context *);
@@ -23,6 +24,7 @@ extern "C" __declspec(dllimport) size_t moenet_cache_bytes(const llama_context *
 #include <vector>
 #include <stdexcept>
 #include <memory>
+#include <array>
 #include <deque>
 #include <condition_variable>
 #include <mutex>
@@ -41,6 +43,11 @@ extern "C" __declspec(dllimport) void moenet_collect(int,int,float *);
 namespace {
 using tokens=std::vector<llama_token>;
 struct ForcedBatch {tokens rows; int keep;};
+// Guesses in a chain's first batch, and in each batch sent before earlier replies are back.
+struct AheadPattern {
+    int first=0,next=0;
+    bool valid() const {return first>=1 && next>=1 && first+next<=moenet_native::gpu_max_drafts;}
+};
 using Clock=std::chrono::steady_clock;
 double ms(Clock::time_point t) {return std::chrono::duration<double,std::milli>(Clock::now()-t).count();}
 void require(bool ok, const char *msg) {if(!ok) throw std::runtime_error(msg);}
@@ -66,7 +73,7 @@ tokens propose(const tokens &history,int k) {
 // chain use the main context. Both advance through the same positions in order,
 // the head up to depth batches earlier. Depth 1 never constructs this.
 struct Split {
-    struct Pending {int pos,rows;};
+    struct Pending {int pos,rows; bool stale=false;}; // stale: thrown away, reply still to come
     std::unique_ptr<llama_context,decltype(&llama_free)> ctx{nullptr,llama_free};
     int depth;
     std::deque<Pending> pending;
@@ -74,12 +81,16 @@ struct Split {
     // Prefill only. Where the coordinator's own time goes.
     double head_ms=0,submit_ms=0,wait_ms=0,tail_ms=0;
     int batches=0;
+    // Sending ahead only. The ring takes rollback over for the whole request.
+    bool ahead=false;
+    moenet_native::StateRing ring;
 
     Split(llama_model *model,const llama_context_params &cp,int n):depth(n) {
         moenet_phase(1);
         ctx.reset(llama_init_from_model(model,cp));
         require(ctx && llama_n_ctx(ctx.get())==cp.n_ctx && llama_n_rs_seq(ctx.get())==cp.n_rs_seq,
                 "cannot initialize split coordinator context");
+        if(moenet_native::send_ahead()) moenet_native::StateRing::reserve(ctx.get());
     }
     llama_memory_t memory() const {return llama_get_memory(ctx.get());}
     void reset() {
@@ -87,11 +98,24 @@ struct Split {
         llama_memory_clear(memory(),true);
         head_ms=submit_ms=wait_ms=tail_ms=0;
         batches=0;
+        ahead=false;
     }
+    void drop_reply() {
+        const auto p=pending.front();
+        const auto start=Clock::now();
+        moenet_collect(p.pos,p.rows,streams.data());
+        wait_ms+=ms(start);
+        pending.pop_front();
+    }
+    // Every reply must be read, but a stale one only when something waits behind it.
+    void discard() {for(auto &p:pending) p.stale=true;}
+    void drain() {while(!pending.empty()) {require(pending.front().stale,"unread reply");drop_reply();}}
     void submit(tokens &xs,int pos) {
+        while(int(pending.size())>=depth && pending.front().stale) drop_reply();
         require(int(pending.size())<depth,"pipeline depth exceeded");
         const int rows=int(xs.size());
         auto start=Clock::now();
+        if(ahead) ring.prepare(ctx.get(),pos);
         require(llama_memory_seq_pos_max(memory(),0)==pos-1,"stale coordinator head state");
         std::vector<int8_t> logits(xs.size(),0);
         llama_batch batch{};
@@ -103,6 +127,7 @@ struct Split {
         require(llama_decode(ctx.get(),batch)==0,"target head decode failed");
         llama_synchronize(ctx.get());
         require(moenet_captured() && llama_memory_seq_pos_max(memory(),0)==pos+rows-1,"target head incomplete");
+        if(ahead) ring.decoded(pos,rows);
         head_ms+=ms(start);
         moenet_native::shader_log.batch("head",pos,rows,true);
         start=Clock::now();
@@ -112,6 +137,7 @@ struct Split {
     }
     // Leaves the tail phase selected for the caller's decode.
     void collect(int pos,int rows) {
+        while(!pending.empty() && pending.front().stale) drop_reply();
         require(!pending.empty() && pending.front().pos==pos && pending.front().rows==rows,"pipeline order lost");
         const auto start=Clock::now();
         moenet_collect(pos,rows,streams.data());
@@ -213,9 +239,119 @@ struct Engine {
         }
         return pick;
     }
-    void run(int k,int cap,const std::string &str,const tokens &oracle,const DraftCost &cost,const std::vector<ForcedBatch> &tape) {
+    // A chain starts at the last confirmed token. Its first batch holds that token
+    // and `first` guesses, each later one `next` guesses more, sent without waiting.
+    // A reply confirms the guesses of its own batch and the first one of the next
+    // batch. The first wrong guess ends the chain: the target's token replaces it and
+    // every later batch is thrown away. Which rows form a batch depends only on the
+    // pattern and the tokens, never on timing. Nothing unconfirmed is emitted.
+    template<class Emit,class Done>
+    void generate_ahead(AheadPattern pattern,int cap,const tokens &out,const tokens &history,int prompt,int n,int tile,
+                        Emit emit,Done done,std::ostringstream &steps,int &abandoned) {
+        struct Flight {tokens xs; int pos,number; bool ahead;};
+        constexpr int window=moenet_native::gpu_max_drafts,longest=16; // longest: rows drafted from predicted states
+        const size_t limit=size_t(std::min(moenet_native::ahead_batches,split->depth));
+        std::deque<Flight> flight;
+        std::deque<llama_token> guesses; // sent or being sent, not confirmed
+        tokens confirmed;                // target inputs of this chain
+        std::vector<float> states;       // and the target's states for them
+        const size_t width=head->carry.size();
+        const auto memory=llama_get_memory(ctx);
+        int number=split->batches,start=0,sent=0,discarded=0;
+        require(split->pending.empty() && prompt==n,"incomplete prefill");
+        split->ahead=true;
+        split->ring.restart(n-((n-1)%tile+1),n);
+        auto last=Clock::now();
+        double drafts_before=head->draft_ms;
+        const auto spent=[&]{return std::array<double,6>{split->head_ms,split->submit_ms,split->wait_ms,split->tail_ms,head->sync_ms,hash_ms};};
+        auto before=spent();
+        while(!done()) {
+            if(!head->chain.open) {
+                start=sent=int(history.size())-1;
+                head->open_chain(out.back(),start);
+                confirmed.clear();
+                states.clear();
+            }
+            while(flight.size()<limit) {
+                const bool first=flight.empty();
+                const int left=cap-1-int(out.size())-int(guesses.size());
+                const int size=std::min(first?pattern.first:pattern.next,left);
+                if(!first && (size<1 || int(guesses.size())+pattern.next>window || sent-start+size>longest ||
+                              llama_vocab_is_eog(vocab,head->chain.next))) break;
+                const auto drafted=head->extend_chain(size);
+                Flight f{{},sent,++number,!first};
+                if(first) f.xs.push_back(out.back());
+                f.xs.insert(f.xs.end(),drafted.begin(),drafted.end());
+                guesses.insert(guesses.end(),drafted.begin(),drafted.end());
+                split->submit(f.xs,f.pos);
+                sent+=int(f.xs.size());
+                flight.push_back(std::move(f));
+            }
+            Flight f=std::move(flight.front());
+            flight.pop_front();
+            const int rows=int(f.xs.size()),checked=rows-1+int(!flight.empty());
+            const tokens proposals(guesses.begin(),guesses.begin()+checked);
+            const auto target_start=Clock::now();
+            require(llama_memory_seq_pos_max(memory,0)==f.pos-1,"stale recurrent context");
+            finish(f.xs,true,f.pos);
+            const double target_ms=ms(target_start);
+            const float *h=llama_get_embeddings_nextn(ctx);
+            require(h!=nullptr,"missing target states");
+            int accepted=0,committed=0;
+            bool over=false;
+            while(committed<rows && !over && !done()) {
+                const auto token=best(committed);
+                const bool hit=!guesses.empty() && token==guesses.front();
+                emit(token);
+                ++committed;
+                if(hit) {guesses.pop_front();++accepted;}
+                else over=true;
+            }
+            const int thrown=discarded;
+            discarded=0;
+            const auto commit_start=Clock::now();
+            confirmed.insert(confirmed.end(),f.xs.begin(),f.xs.begin()+committed);
+            states.insert(states.end(),h,h+size_t(committed)*width);
+            if(done()) {
+                abandoned=int(flight.size());
+            } else if(over) {
+                discarded=int(flight.size());
+                flight.clear();
+                guesses.clear();
+                split->discard();
+                head->close_chain();
+                for(int i=0;i<int(confirmed.size());i+=moenet_native::ahead_rows) {
+                    const int size=std::min(moenet_native::ahead_rows,int(confirmed.size())-i);
+                    head->commit_states(states.data()+size_t(i)*width,tokens(confirmed.begin()+i,confirmed.begin()+i+size),start+i,size);
+                }
+                if(committed<rows) require(llama_memory_seq_rm(memory,0,f.pos+committed,-1) &&
+                    llama_memory_seq_pos_max(memory,0)==f.pos+committed-1,"target rollback failed");
+            }
+            const auto now=Clock::now();
+            if(steps.tellp()>0) steps<<',';
+            // Steps overlap: the parts lie inside ms, but include other batches' work.
+            steps<<std::setprecision(12)<<"{\"batch\":"<<f.number<<",\"ahead\":\""<<(f.ahead?"used":thrown?"discarded":"none")
+                 <<"\",\"discarded\":"<<thrown<<",\"rows\":"<<rows<<",\"draftMs\":"<<(head->draft_ms-drafts_before)
+                 <<",\"targetMs\":"<<target_ms<<",\"commitMs\":"<<ms(commit_start);
+            const auto parts=spent();
+            const char *names[]={"headMs","submitMs","waitMs","tailMs","syncMs","hashMs"};
+            for(size_t i=0;i<parts.size();i++) steps<<",\""<<names[i]<<"\":"<<(parts[i]-before[i]);
+            before=parts;
+            steps<<",\"proposals\":[";
+            for(size_t i=0;i<proposals.size();i++) steps<<(i?",":"")<<proposals[i];
+            steps<<"],\"draft\":"<<checked<<",\"accepted\":"<<accepted<<",\"committed\":"<<committed<<",\"replay\":0,\"ms\":"
+                 <<std::chrono::duration<double,std::milli>(now-last).count()<<"}";
+            last=now;
+            drafts_before=head->draft_ms;
+        }
+        // The route must be idle before the result line.
+        split->discard();
+        split->drain();
+        split->ahead=false;
+    }
+    void run(int k,int cap,const std::string &str,const tokens &oracle,const DraftCost &cost,const std::vector<ForcedBatch> &tape,AheadPattern pattern={}) {
         const bool adaptive=k==-1,probe=k==-2,responsive=k==-5,online=k==-4||responsive,net=k==-3||online;
-        const bool wan=k==-6,use_history=k==-9,marginal=k==-7||use_history,forced=k==-8;
+        const bool wan=k==-6,use_history=k==-9,marginal=k==-7||use_history,forced=k==-8,ahead=k==-10;
         WanMarginal learned_cost;
         if(moenet_returns_head()) learned_cost.extra_kib=48;
         WanDepth depth;
@@ -224,6 +360,10 @@ struct Engine {
             require(head!=nullptr,"adaptive and recovery modes require MTP");
             require(!(wan||marginal||forced)||std::getenv("MOENET_STRICT_GPU"),"WAN depth requires GPU workers");
             k=(wan||marginal||forced)?moenet_native::gpu_max_drafts:3;
+        }
+        if(ahead) {
+            require(head && split && split->depth>1 && moenet_native::send_ahead() && pattern.valid(),"sending ahead was not negotiated");
+            k=moenet_native::gpu_max_drafts;
         }
         require(probe?(int(oracle.size())==cap && cap==14):oracle.empty(),"invalid recovery fixture");
         audit=head!=nullptr;
@@ -235,7 +375,7 @@ struct Engine {
         const bool learned=head && k>0;
         const bool gpu_steps=learned && std::getenv("MOENET_STRICT_GPU");
         if(head) {
-            require((k<=3||(gpu_steps&&k<=moenet_native::gpu_max_drafts)) && llama_n_rs_seq(ctx)>=unsigned(k),"MTP width exceeds rollback window");
+            require((k<=3||((gpu_steps||ahead)&&k<=moenet_native::gpu_max_drafts)) && llama_n_rs_seq(ctx)>=unsigned(k),"MTP width exceeds rollback window");
             llama_set_embeddings_nextn(ctx,learned,false);
             head->reset();
         }
@@ -297,6 +437,10 @@ struct Engine {
         std::ostringstream steps;
         size_t maxCheckpoint=0;
         int step=0;
+        int abandoned=0;
+        if(ahead) {
+            generate_ahead(pattern,cap,out,history,submitted,n,tile,emit,done,steps,abandoned);
+        } else
         while(!done()) {
             auto begin=Clock::now();
             const int remaining=cap-int(out.size());
@@ -472,8 +616,9 @@ struct Engine {
                         <<",\"baseUs\":"<<cost.base_us<<",\"extraUs\":"<<cost.extra_us<<"},";
         if(head) std::cout<<"\"logitHashes\":["<<listed.str()<<"],\"hashMs\":"<<digest_ms<<",\"stop\":\""
             <<(llama_vocab_is_eog(vocab,out.back())?"eog":"cap")<<"\","
-            <<"\"method\":\""<<(forced?"prefix-replay":use_history?"history":marginal?"marginal":wan?"wan":probe?"probe":responsive?"responsive":online?"online":net?"network":adaptive?"adaptive":learned?"mtp":"greedy")<<"\",\"draftMs\":"<<head->draft_ms
+            <<"\"method\":\""<<(ahead?"ahead":forced?"prefix-replay":use_history?"history":marginal?"marginal":wan?"wan":probe?"probe":responsive?"responsive":online?"online":net?"network":adaptive?"adaptive":learned?"mtp":"greedy")<<"\",\"draftMs\":"<<head->draft_ms
             <<",\"syncMs\":"<<head->sync_ms<<",\"syncRows\":"<<head->sync_rows<<",";
+        if(ahead) std::cout<<"\"pattern\":["<<pattern.first<<","<<pattern.next<<"],\"abandoned\":"<<abandoned<<",";
         std::cout<<"\"promptTokens\":"<<n<<",\"generatedTokens\":"<<out.size()
                  <<",\"firstTokenMs\":"<<first<<",\"wallMs\":"<<elapsed<<",\"checkpointBytes\":"<<maxCheckpoint
                  <<",\"peakWorkingSet\":"<<stats.PeakWorkingSetSize<<",\"steps\":["<<steps.str()
@@ -566,6 +711,7 @@ int main(int argc,char **argv) {
                  <<",\"headCacheBytes\":"<<(head?moenet_cache_bytes(head->ctx.get()):0)
                  <<",\"cpuProfile\":\""<<profile<<"\""
                  <<",\"headBytes\":"<<(head?llama_model_size(head->model.get()):0)
+                 <<",\"sendAhead\":"<<(split && moenet_native::send_ahead()?"true":"false")
                  <<",\"rollbackWindow\":"<<llama_n_rs_seq(ctx.get())
                  <<",\"returnHead\":"<<(return_head?"true":"false")
                  <<",\"gpuGuard\":"<<(strict?1:0)
@@ -604,10 +750,12 @@ int main(int argc,char **argv) {
                     kept+=keep;
                 }
             }
+            AheadPattern pattern;
+            if(k==-10) require(bool(in>>pattern.first>>pattern.next) && pattern.valid(),"invalid send-ahead pattern");
             std::string prompt;
             std::getline(in,prompt);
             require(prompt.size()>1,"missing prompt");
-            engine.run(k,cap,prompt.substr(1),oracle,cost,tape);
+            engine.run(k,cap,prompt.substr(1),oracle,cost,tape,pattern);
         }
         split.reset();
         head.reset();

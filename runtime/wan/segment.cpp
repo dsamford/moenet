@@ -5,6 +5,7 @@
 #include "llama.h"
 #include "ggml-backend.h"
 #include "segment-context.hpp"
+#include "state-ring.hpp"
 #include "native-backend.hpp"
 #include "shader-log.hpp"
 extern "C" __declspec(dllimport) size_t moenet_cache_bytes(const llama_context *);
@@ -88,7 +89,7 @@ struct Span {
             static_cast<unsigned long long>(moenet_cache_bytes(ctx.get())));
     }
 
-    void decode(int pos,int rows,int previous_end,float *input,float *output) const {
+    void decode(int pos,int rows,int previous_end,float *input,float *output,moenet_native::StateRing *ring=nullptr) const {
         // The selector and residual callbacks are process-global. Always finish
         // the previous context before switching the selector or reusing buffers.
         select();
@@ -97,7 +98,8 @@ struct Span {
             llama_memory_clear(memory,true);
         } else {
             require(llama_memory_seq_pos_max(memory,0)==previous_end-1,"stale segment state");
-            if(pos<previous_end) require(llama_memory_seq_rm(memory,0,pos,-1),"segment rollback failed");
+            if(ring) ring->prepare(ctx.get(),pos);
+            else if(pos<previous_end) require(llama_memory_seq_rm(memory,0,pos,-1),"segment rollback failed");
         }
         require(llama_memory_seq_pos_max(memory,0)==pos-1,"incorrect segment start");
 
@@ -137,8 +139,12 @@ void serve(const std::vector<Span> &spans,moenet_native::Slice assignment,bool c
     const uint32_t larger=strict && limit!=8?uint32_t(limit)<<8:0;
     const uint32_t history=strict && rollback_limit!=3?uint32_t(rollback_limit)<<16:0;
     const uint32_t hidden=normalized?moenet_native::normalized_reply:0;
+    // One ring per context: every span sees the same batches.
+    const bool ahead=strict && moenet_native::send_ahead();
+    std::vector<moenet_native::StateRing> rings(ahead?spans.size():0);
+    if(ahead) for(const auto &span:spans) moenet_native::StateRing::reserve(span.ctx.get());
     const uint32_t ready[]={strict?0x33474452u:0x32594452u,uint32_t(routed_count),uint32_t(capacity),
-                            uint32_t(cpu)|hidden|larger|history,uint32_t(bytes),uint32_t(bytes>>32)}; // RDG3 or RDY2
+                            uint32_t(cpu)|hidden|(ahead?moenet_native::cross_batch:0)|larger|history,uint32_t(bytes),uint32_t(bytes>>32)}; // RDG3 or RDY2
     send_all(ready,sizeof(ready));
     require(!std::fflush(stdout),"ready failed");
 
@@ -157,18 +163,23 @@ void serve(const std::vector<Span> &spans,moenet_native::Slice assignment,bool c
         require(rows<=limit,"strict GPU tile exceeded");
         const bool seed=moenet_native::warm_seed(prefix,last,h[1],previous_end,previous_rows,pos,rows,limit);
         const int rollback=previous_end-pos;
-        require(pos==0 || seed || (previous_rows>0 && rollback>=0 && rollback<=rollback_limit && rollback<previous_rows),
+        require(pos==0 || seed || (previous_rows>0 && rollback>=0 && rollback<=rollback_limit &&
+                (ahead?rings.front().reaches(pos):rollback<previous_rows)),
                 "segment position skips or exceeds retained history");
         const size_t count=size_t(rows)*row_width;
         require(std::fread(input.data(),sizeof(float),count,stdin)==count,"truncated segment payload");
         const auto start=timing?clock_type::now():clock_type::time_point{};
         for(size_t i=0;i<count;i++) require(std::isfinite(input[i]),"nonfinite segment input");
         size_t produced=count;
-        for(const auto &span:spans) {
+        for(size_t s=0;s<spans.size();++s) {
+            const auto &span=spans[s];
+            auto *ring=ahead?&rings[s]:nullptr;
+            if(ring && (seed || pos==0)) ring->restart(pos,pos);
             if(!span.part) produced=size_t(rows)*moenet_native::hidden_width;
             std::fill_n(output.data(),produced,std::numeric_limits<float>::quiet_NaN());
             if(seed) require(moenet_seed_prefix_rows(span.ctx.get(),pos,limit),"segment warm prefix failed");
-            span.decode(pos,rows,seed?pos:previous_end,input.data(),output.data());
+            span.decode(pos,rows,seed?pos:previous_end,input.data(),output.data(),seed?nullptr:ring);
+            if(ring) ring->decoded(pos,rows);
             for(size_t i=0;i<produced;i++) require(std::isfinite(output[i]),"invalid segment output");
             input.swap(output);
         }
