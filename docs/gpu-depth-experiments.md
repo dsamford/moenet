@@ -1,6 +1,6 @@
 # GPU depth and numerical replay experiments
 
-The alpha.11 Windows coordinator controls drafting. An alpha.10 Linux worker already understands the seven-proposal rollback window and 12 in-flight prompt batches. Keep both R9700s in a single resident session and use a coordinator built from this tree. The published alpha.10 Windows executable only supports the original `fixed` and `adaptive` choices.
+The Windows coordinator controls drafting. The default in this tree is fixed-4 for a seven-slot worker. Published alpha.12 binaries need an explicit `--draft fixed-4` to match it. An alpha.10 Linux worker already understands the seven-proposal rollback window and 12 in-flight prompt batches. Keep both R9700s in a single resident session and use a coordinator built from this tree. The published alpha.10 Windows executable only supports the original `fixed` and `adaptive` choices.
 
 ## Paired requests
 

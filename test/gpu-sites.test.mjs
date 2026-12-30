@@ -177,8 +177,11 @@ test('the CLI validates and describes the requested batch shape before GPU admis
     'tools/gpu-cli.mjs','describe','--config','examples/gpu-windows.json','--tokens',String(tokens),
     ...(rows?['--rows',rows]:[]),...(depth?['--pipeline',depth]:[]),...(draft?['--draft',draft]:[])],{cwd,encoding:'utf8'}));
   const defaults=describe(16384);
-  assert.deepEqual([defaults.prefillRows,defaults.prefillBatches,defaults.pipeline,defaults.draftMode,defaults.maxDraft],
-    [16,1024,5,'adaptive',7]);
+  assert.deepEqual([defaults.prefillRows,defaults.prefillBatches,defaults.pipeline,defaults.draftMode,defaults.maxDraft,
+    defaults.draftPolicy,defaults.rollbackWindow],[16,1024,5,'fixed',4,'fixed-4',7]);
+  assert.deepEqual(describe(16384,'16','5','fixed-4'),defaults);
+  const adaptive=describe(16384,'16','5','adaptive');
+  assert.deepEqual([adaptive.draftMode,adaptive.draftPolicy,adaptive.maxDraft,adaptive.rollbackWindow],['adaptive','wan-v1',7,7]);
   const legacy=describe(16384,'8','5','fixed');
   assert.deepEqual([legacy.prefillRows,legacy.draftMode,legacy.maxDraft],[8,'fixed',3]);
   const plan=describe(16384,'16','12');

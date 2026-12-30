@@ -21,11 +21,24 @@ class Digests {
     std::vector<std::string> done;
     size_t added=0;
     double spent=0;
-    bool stop=false,failed=false;
+    bool stop=false,failed=false,terminal=false;
     std::thread worker;
 
     void work() {
         std::unique_lock<std::mutex> held(lock);
+        try {
+            consume(held);
+        } catch(...) {
+            // Publishing a digest or recycling its row can itself run out of
+            // memory. Latch the error while still holding the queue lock so
+            // take() cannot accept a partially published batch. This thread
+            // cannot serve another request, even after the failure is read.
+            if(!held.owns_lock()) held.lock();
+            terminal=true;
+            changed.notify_all();
+        }
+    }
+    void consume(std::unique_lock<std::mutex> &held) {
         for(;;) {
             changed.wait(held,[&]{return stop||!waiting.empty();});
             if(stop) return;
@@ -37,7 +50,7 @@ class Digests {
             try {text=score_digest(row.data(),int(row.size()));} catch(...) {}
             const double took=ms(start);
             held.lock();
-            failed=failed||text.empty();
+            failed=failed||text.size()!=64;
             done.push_back(std::move(text));
             spare.push_back(std::move(row));
             spent+=took;
@@ -54,13 +67,15 @@ public:
     void add(const float *scores,int n) {
         std::unique_lock<std::mutex> held(lock);
         if(!worker.joinable()) worker=std::thread([this]{work();});
-        changed.wait(held,[&]{return failed||waiting.size()<limit;});
+        changed.wait(held,[&]{return terminal||failed||waiting.size()<limit;});
+        require(!terminal,"target logit hash worker stopped");
         require(!failed,"target logit hash failed");
         Row row;
         if(!spare.empty()) {row=std::move(spare.back()); spare.pop_back();}
         held.unlock();
         row.assign(scores,scores+n);
         held.lock();
+        require(!terminal,"target logit hash worker stopped");
         waiting.push_back(std::move(row));
         ++added;
         changed.notify_all();
@@ -68,7 +83,8 @@ public:
     // All digests since the last call, in the order of add(), and their time.
     std::vector<std::string> take(double &total) {
         std::unique_lock<std::mutex> held(lock);
-        changed.wait(held,[&]{return done.size()==added;});
+        changed.wait(held,[&]{return terminal||done.size()==added;});
+        require(!terminal,"target logit hash worker stopped");
         const bool bad=failed;
         auto all=std::move(done);
         done.clear();

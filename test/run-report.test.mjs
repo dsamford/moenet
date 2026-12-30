@@ -4,26 +4,26 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import {createHash} from 'node:crypto';
 import {once} from 'node:events';
-import {mkdir,mkdtemp,readFile,readdir,rm,writeFile} from 'node:fs/promises';
+import fs,{mkdir,mkdtemp,readFile,readdir,rm,truncate,writeFile} from 'node:fs/promises';
 import {createConnection,createServer} from 'node:net';
 import {hostname,tmpdir,userInfo} from 'node:os';
 import {join} from 'node:path';
 import {setTimeout as delay} from 'node:timers/promises';
-import {gzipSync} from 'node:zlib';
+import {gunzipSync,gzipSync} from 'node:zlib';
 import {gpuModel} from '../runtime/wan/gpu-model.mjs';
 import {profiles,replySize,routed,segmentRowBytes} from '../runtime/wan/network.mjs';
 import {limit} from '../runtime/wan/peer.mjs';
-import {RunRecorder,checkPart,measureLink,partKind,publicError,readPart,readParts,readReportHeader,reportFrame,frames,packPart} from '../runtime/wan/run-report.mjs';
+import {RunRecorder,checkPart,measureLink,partKind,publicError,readPart,readParts,readReportHeader,reportFrame,frames,packPart,packParts,maxReportBytes} from '../runtime/wan/run-report.mjs';
 import {RunSampler,amdSensors,nvidiaLine,tcpLine,tcpSince} from '../runtime/wan/run-sampler.mjs';
 import {reader} from '../runtime/wan/transport.mjs';
 import {gpuPlan,siteConfig} from '../tools/gpu-plan.mjs';
 import {control,joinServer,startServer} from '../tools/gpu-registration.mjs';
-import {combineParts,compare,readReport,render,reportFiles,reportMain,summarize,timingLines} from '../tools/gpu-report.mjs';
+import {RunReporter,combineParts,compare,readReport,render,reportFiles,reportMain,summarize,timingLines} from '../tools/gpu-report.mjs';
 import {runSite} from '../tools/gpu-sites.mjs';
 import {gpuTelemetry} from '../tools/gpu-telemetry.mjs';
 
 const sha=x=>createHash('sha256').update(x).digest('hex'),host='127.0.0.1',tokens=4096,rows=16,profile='mxfp4';
-const secret=4242,text='ORCHID LANTERN';
+const secret=103487,text='ORCHID LANTERN';
 const drafts=[[7,7],[7,2],[3,3],[3,0],[7,7],[4,1]];
 
 async function lab(t,{server:serverOptions={},worker:workerOptions={},fault={},requests=1}={}) {
@@ -75,7 +75,7 @@ async function lab(t,{server:serverOptions={},worker:workerOptions={},fault={},r
     const collect=width=>read(replySize(width,false)).catch(()=>{throw hub.error??Error('Decoder exited');});
     // A warm-up, which is not a request.
     submit(0,16);await collect(16);submit(16,8);await collect(8);
-    return {pid:process.pid,warmupMs:12,warmupBatches:hub.startupCalls,warmup:true,warmupPrefix:warmPrefix,pipeline:5,
+    return {pid:process.pid,sha256:sha('decoder'),warmupMs:12,warmupBatches:hub.startupCalls,warmup:true,warmupPrefix:warmPrefix,pipeline:5,
       async close(){socket.end();},
       async run(_name,cap) {
         hub.begin(profiles.loopback);
@@ -141,7 +141,8 @@ async function lab(t,{server:serverOptions={},worker:workerOptions={},fault={},r
   for(let i=0;i<requests;i++) {
     if(i) await until('resident');
     fault.stop&&=()=>void server.close();
-    await control(state,{command:'run',id,tokens,outputTokens:40,out:join(root,'out'+i+'.json')});
+    // The simulated decoder changes width and emits k=wan on every request.
+    await control(state,{command:'run',id,tokens,draftMode:'adaptive',outputTokens:40,out:join(root,'out'+i+'.json')});
     await until(fault.expect??'resident');
   }
   if(!fault.expect) await control(state,{command:'release',id});
@@ -167,6 +168,7 @@ test('after each request both sites hold the same complete report',async t=>{
     assert.equal(a.pos[0],0);
     assert.equal(a.pos.filter(p=>p<tokens).length,tokens/rows);
     assert.equal(r.sites[0].options.request,i+1);
+    assert.equal(r.sites[0].software.decoderSha256,sha('decoder'));
     assert.equal(r.sites[0].result.outputTokens,40);
     const n=r.summary.rounds;
     // The parts of a round add up to the round.
@@ -186,9 +188,21 @@ test('after each request both sites hold the same complete report',async t=>{
     assert.ok(link.upMbps>0&&link.downMbps>0);
     assert.ok(r.sites.every(p=>p.machine.cpus>0));
   }
-  // Nothing private: no text, token ids, names, paths or enrollment.
-  for(const s of x.coordinator) for(const bad of [text,String(secret),'secret-hostname',hostname(),'"'+userInfo().username+'",',x.root,tmpdir(),x.id,'127.0.0.1','logitHash'])
-    assert.ok(!s.includes(bad),bad);
+  // Inspect decoded values. A timestamp, timing fraction or hash may happen
+  // to contain a token's digits, and JSON escapes Windows path separators.
+  const privateStrings=[text,'secret-hostname',hostname(),x.root,tmpdir(),x.id,'127.0.0.1',sha('logits')],user=userInfo().username;
+  const inspect=value=>{
+    if(typeof value==='string') {
+      for(const bad of privateStrings) assert.ok(!value.includes(bad),bad);
+      assert.notEqual(value,user);
+      assert.notEqual(value,String(secret));
+    } else if(typeof value==='number') assert.notEqual(value,secret);
+    else if(value&&typeof value==='object') for(const [key,child] of Object.entries(value)) {
+      assert.doesNotMatch(key,/^(tokens|text|proposals|prefixes|logitHashes?|hostname|username)$/i);
+      inspect(child);
+    }
+  };
+  for(const r of reports) inspect(r);
   assert.ok(render(reports[0]).includes('worker W2'));
   const same=compare(...reports);
   assert.ok(!same.includes('DIFFERENT MODELS'));
@@ -268,8 +282,11 @@ test('another site\'s part is data: unknown fields vanish and bad values are ref
   checkPart(minimal(table({heldMs:[3]})));
   for(const bad of [{role:'boss'},{site:99},{status:'fine'},{options:{profile:'../../etc'}},{options:{rows:-1}},{options:{promptTokens:1.5}},
     {gpus:[{index:1,name:'\u001b[31mred'}]},{gpus:[{index:1},{index:1}]},{gpus:Array(65).fill({index:1})},{software:{modelSha256:'abc'}},
-    {error:{message:'line\nbreak'}},table({heldMs:[3,4]}),table({heldMs:['3']}),table({heldMs:[Infinity]}),table({seq:Array(20000).fill(1)}),
-    {batches:{omitted:0,columns:{pos:[1]}}},{links:[{from:0}]},{started:'yesterday'}])
+    {error:'raw failure'},table({heldMs:[3,4]}),table({heldMs:['3']}),table({heldMs:[Infinity]}),table({seq:Array(20000).fill(1)}),
+    table({seq:[0]}),table({seq:[1.5]}),table({pos:[1048575]}),table({rows:[0]}),table({rows:[65]}),table({rows:[null]}),
+    table({inFlight:[-1]}),{role:'coordinator'},{site:0},{result:{stop:'MY_SECRET'}},
+    {batches:{omitted:0,columns:{pos:[1]}}},{links:[{from:0}]},{links:[{from:0,to:1}]},{links:[{from:1,to:0},{from:1,to:0}]},
+    {options:{rows:0}},{options:{pipeline:0}},{started:'yesterday'}])
     assert.throws(()=>checkPart(minimal(bad)),/Invalid run report/,JSON.stringify(bad).slice(0,80));
   assert.throws(()=>readPart(packPart(minimal({site:2})),1),/Unexpected/);
   assert.throws(()=>readPart(Buffer.from('junk'),1));
@@ -282,17 +299,108 @@ test('another site\'s part is data: unknown fields vanish and bad values are ref
   assert.throws(()=>readReportHeader(huge),/frame/);
 });
 
-test('error text keeps its meaning and drops everything that could identify a machine',()=>{
-  const of=e=>publicError(e,'load');
-  assert.equal(of(Error('GPU worker W2 (Vulkan1, routed layers 19-28): Expert worker timed out')).message,
-    'GPU worker W2 (Vulkan1, routed layers 19-28): Expert worker timed out');
-  assert.equal(of(Error('Wrong model artifact C:\\Users\\Jane Q Doe\\m.gguf')).message,'Wrong model artifact ...');
-  assert.equal(of(Error('cannot reach 10.1.2.3 now')).message,'cannot reach ...');
-  assert.deepEqual(of(Object.assign(Error('getaddrinfo ENOTFOUND myhost'),{code:'ENOTFOUND',syscall:'getaddrinfo'})),
-    {phase:'load',code:'ENOTFOUND',message:null});
+test('only known failures cross the wire, including errors from older sites',()=>{
+  const fallback={phase:'load',code:null,message:'Failed during load'};
+  for(const e of [Error('GPU worker W2: Expert worker timed out'),Error('Wrong model artifact C:\\Users\\Jane Q Doe\\m.gguf'),
+    Error('cannot reach 10.1.2.3 now'),Error('user jane at myhost: ORCHID LANTERN 103487'),text,null,
+    {code:'SECRET_HOSTNAME',message:text},{get code(){throw Error(text);},get message(){throw Error(text);}}])
+    assert.deepEqual(publicError(e,'load'),fallback);
+  const os=Object.assign(Error('getaddrinfo ENOTFOUND myhost'),{code:'ENOTFOUND',syscall:'getaddrinfo'});
+  assert.deepEqual(publicError(os,'load'),{...fallback,code:'ENOTFOUND'});
   let assertion;
-  try {assert.equal('a secret','b');} catch(e) {assertion=e;}
-  assert.deepEqual(of(assertion),{phase:'load',code:'ERR_ASSERTION',message:null});
+  try {assert.equal(text,'b');} catch(e) {assertion=e;}
+  assert.deepEqual(publicError(assertion,'load'),{...fallback,code:'ERR_ASSERTION'});
+  const old=minimal({status:'failed',error:{phase:text,code:'SECRET_HOSTNAME',message:'myhost 103487 '+text+'\n'+text}});
+  const clean={phase:'request',code:null,message:'Failed during request'};
+  assert.deepEqual(readPart(gzipSync(JSON.stringify(old)),1).error,clean);
+  assert.deepEqual(JSON.parse(gunzipSync(packPart(old))).error,clean);
+  const main=minimal({role:'coordinator',site:0}),parts=[main,old];
+  assert.deepEqual(JSON.parse(gunzipSync(packParts(parts))).parts[1].error,clean);
+  assert.deepEqual(readReport(JSON.stringify(combineParts(parts))).sites[1].error,clean);
+});
+
+test('draft tables bound counts, preserve replay and reject impossible rounds',()=>{
+  const part=columns=>minimal({site:0,role:'coordinator',rounds:{columns:{draft:[3],accepted:[1],committed:[2],...columns}}});
+  for(const bad of [{draft:[null]},{draft:[1.5]},{draft:[8]},{draft:[1e15]},{accepted:[4]},{accepted:[-1]},
+    {committed:[0]},{committed:[5]},{trimmed:[3]},{ahead:[3]},{discarded:[-1]},{batch:[0]},{accepted:undefined}])
+    assert.throws(()=>checkPart(part(bad)),/Invalid run report/);
+  assert.throws(()=>summarize([part({draft:[1e15]})]),/Invalid run report draft/);
+  checkPart(part({draft:[0],accepted:[0],committed:[1]}));
+  checkPart(part({accepted:[0],committed:[4]})); // forced replay
+  checkPart(part({accepted:[2],committed:[2]})); // EOG matched
+});
+
+test('bound reports and reject duplicate, missing or misidentified sites',async t=>{
+  const main=minimal({role:'coordinator',site:0}),worker=minimal();
+  for(const [parts,missing] of [[[main,worker,worker],[]],[[main,worker],[{site:1,reason:'invalid'}]],
+    [[main],[{site:1,reason:'pending'},{site:1,reason:'invalid'}]],[[main,{...worker,role:'coordinator'}],[]]]) {
+    assert.throws(()=>readParts(gzipSync(JSON.stringify({parts,missing}))),/Invalid run report/);
+    assert.throws(()=>readReport(JSON.stringify(combineParts(parts,missing))),/Invalid run report/);
+  }
+  assert.throws(()=>readPart(Buffer.alloc(4*2**20+1),1),/size/);
+  assert.throws(()=>readParts(Buffer.alloc(16*2**20+1)),/size/);
+  const dir=await mkdtemp(join(tmpdir(),'moenet-oversize-')),file=join(dir,'report.json');
+  t.after(()=>rm(dir,{recursive:true,force:true}));
+  await writeFile(file,'');
+  await truncate(file,maxReportBytes+1);
+  await assert.rejects(reportMain({files:[file]}),/size/);
+});
+
+test('a transient Windows sharing violation does not strand a pending report',async t=>{
+  const dir=await mkdtemp(join(tmpdir(),'moenet-busy-'));
+  t.after(()=>rm(dir,{recursive:true,force:true}));
+  const main=new RunReporter({peer:true,dir,log:()=>{}});
+  main.begin('load');
+  const part=await main.conclude('failed',{error:Error('load failed')});
+  const [file]=await reportFiles(dir);
+  const original=fs.rename,errors=['EBUSY','EPERM','EACCES'];
+  let attempts=0;
+  t.mock.method(fs,'rename',async (from,to)=>{
+    if(to===file&&attempts++<errors.length) {
+      assert.equal(JSON.parse(await readFile(file,'utf8')).missing[0].reason,'pending');
+      throw Object.assign(Error('sharing violation'),{code:errors[attempts-1]});
+    }
+    return original(from,to);
+  });
+  await main.combine(packParts([part,checkPart(minimal({status:'failed'}))]));
+  await main.close();
+  assert.equal(attempts,4);
+  assert.equal((await readdir(dir)).length,1);
+  const report=readReport(await readFile(file,'utf8'));
+  assert.equal(report.complete,true);
+  assert.equal(report.status,'failed');
+});
+
+test('a combined report cannot substitute another request for our own part',async t=>{
+  const dir=await mkdtemp(join(tmpdir(),'moenet-received-'));
+  t.after(()=>rm(dir,{recursive:true,force:true}));
+  const worker=new RunReporter({site:1,role:'worker',peer:true,dir,log:()=>{},now:()=>new Date(0)});
+  const main=minimal({role:'coordinator',site:0,id:'0123456789abcdef',started:new Date(0).toISOString()});
+  worker.begin();
+  const one=await worker.conclude('ok');
+  await worker.combine(packParts([main,one]));
+  worker.begin();
+  const two=await worker.conclude('failed',{error:Error(text)});
+  await worker.combine(packParts([main,{...two,status:'ok'}]));
+  // A subsequent request with an exact local copy but an old coordinator
+  // id cannot overwrite the previously completed report either.
+  worker.begin();
+  const three=await worker.conclude('stopped');
+  await worker.combine(packParts([main,three]));
+  const reports=await Promise.all((await reportFiles(dir)).map(async p=>readReport(await readFile(p,'utf8'))));
+  assert.equal(reports.length,3);
+  assert.equal(reports.find(r=>r.complete).status,'ok');
+  const incomplete=reports.filter(r=>!r.complete);
+  assert.deepEqual(incomplete.map(r=>r.status).sort(),['failed','stopped']);
+  for(const r of incomplete) assert.deepEqual(r.missing,[{site:0,reason:'invalid'}]);
+});
+
+test('render distinguishes application round trips from Linux TCP metrics',()=>{
+  const main=checkPart(minimal({site:0,role:'coordinator'}));
+  const worker=checkPart(minimal({links:[{from:1,to:0,tcp:{rttMs:42.5,minRttMs:41.9,retransmits:0,segments:731,outOfOrder:2}}]}));
+  const out=render(combineParts([main,worker]));
+  assert.match(out,/round trip start.*TCP RTT ms.*retransmits/);
+  assert.match(out,/1 to 0\s+-\s+-\s+-\s+-\s+42\.5\s+41\.9\s+0\s+731\s+2/);
 });
 
 test('the format holds any number of sites and links',()=>{
@@ -333,6 +441,10 @@ test('comparing different models or kernels says so first',()=>{
     assert.match(s,word);
   }
   assert.ok(compare(base,base).startsWith('A  '));
+  assert.match(compare(base,base),/Same settings, versions and cards/);
+  // Another build of the decoder is a difference, but not another model or kernel.
+  const [a,b]=['a','b'].map(c=>combineParts([checkPart({...minimal(),site:0,role:'coordinator',software:{version:'0.1.0',decoderSha256:c.repeat(64)}})]));
+  assert.match(compare(a,b),/^A  [^]*Different settings[^]*site 0 decoder +a{12} +b{12}/);
 });
 
 test('a very long prompt keeps its start, everything recent and the count of what is left out',()=>{
@@ -346,9 +458,11 @@ test('a very long prompt keeps its start, everything recent and the count of wha
 });
 
 test('link rates come from batch-sized round trips beyond the small ones',async()=>{
-  const x=await measureLink((up,down)=>delay(5+(up+down)/20000),{small:4,large:2,bytes:400000});
+  // A simulated clock avoids the 15.6 ms Windows timer granularity.
+  let ms=0;
+  const x=await measureLink((up,down)=>{ms+=5+up/20000+down/10000;},{small:4,large:2,bytes:400000,now:()=>ms});
   assert.equal(x.rttMs.n,4);
-  assert.ok(x.upMbps>100&&x.upMbps<200,x.upMbps);
+  assert.deepEqual([x.rttMs.min,x.upMbps,x.downMbps],[5,160,80]);
 });
 
 test('card, processor and connection readings survive missing sources',async t=>{

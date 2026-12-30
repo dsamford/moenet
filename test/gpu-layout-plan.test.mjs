@@ -35,10 +35,10 @@ test('automatic balancing preserves the site boundary at 16K and 1M',()=>{
 
 test('longer outputs reserve the full target window and cost every possible verification sweep',async()=>{
   const cfg=await example('windows'),tokens=16384;
-  for(const [draftMode,width] of [['adaptive',8],['fixed',4]]) for(const cap of [2,3,4,5,8,9,16,256,1024,4096]) {
+  for(const [draftMode,width] of [[undefined,5],['fixed-4',5],['adaptive',8],['fixed',4]]) for(const cap of [2,3,4,5,8,9,16,256,1024,4096]) {
     const p=gpuPlan(tokens,1,'iq2',undefined,cap,undefined,draftMode);
     const site=siteConfig(cfg,tokens,cap,{draftMode});
-    assert.ok(site.owners.every(o=>o.maxDraft===(width===8?7:undefined)));
+    assert.ok(site.owners.every(o=>o.maxDraft===(width===4?undefined:7)));
     assert.equal(p.outputCap,cap);
     assert.equal(site.context,p.context);
     assert.equal(p.reservedPositions,tokens+cap);

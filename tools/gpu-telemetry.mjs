@@ -153,8 +153,8 @@ if(process.argv[1]&&pathToFileURL(process.argv[1]).href===import.meta.url) {
   let windows,linux;
   // A run report holds the same timings as both logs.
   if(v.run) {
-    const {readReport,timingLines}=await import('./gpu-report.mjs');
-    ({windows,linux}=timingLines(readReport(await readFile(v.run,'utf8'))));
+    const {loadReport,timingLines}=await import('./gpu-report.mjs');
+    ({windows,linux}=timingLines(await loadReport(v.run)));
   } else [windows,linux]=await Promise.all([v.windows,v.linux].map(path=>readFile(path,'utf8')));
   console.log(JSON.stringify(gpuTelemetry(JSON.parse(report),windows,linux,v),null,2));
 }

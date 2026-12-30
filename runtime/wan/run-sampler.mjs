@@ -79,15 +79,12 @@ export class RunSampler {
     this.before=undefined;
   }
   #add(card,sample) {
-    this.latest??=new Map();
-    this.latest.set(card.index,sample);
     if(this.active) this.gpu.get(card.index)?.push(sample);
   }
   begin() {
     this.#clear();
     this.active=true;
     this.touch();
-    for(const c of this.cards) if(this.latest?.has(c.index)) this.gpu.get(c.index).push(this.latest.get(c.index));
     if(!this.timer) {
       this.timer=setInterval(()=>void this.#tick(),this.everyMs);
       this.timer.unref();
@@ -104,10 +101,17 @@ export class RunSampler {
     if(!this.active||this.busy||performance.now()-this.last>10000) return;
     this.busy=true;
     try {
-      const wall=performance.now(),times=cpuTimes();
-      if(this.platform==='linux') for(const c of this.cards) if(c.vendor==='amd') this.#add(c,await amdSensors(c.root??amd(c.bus)));
+      // An asynchronous tick can finish after a resident request has changed.
+      // A short request with no fresh sample should say so.
+      const wall=performance.now(),times=cpuTimes(),samples=this.gpu;
+      if(this.platform==='linux') for(const c of this.cards) if(c.vendor==='amd') {
+        const sample=await amdSensors(c.root??amd(c.bus));
+        if(!this.active||samples!==this.gpu) return;
+        this.#add(c,sample);
+      }
       let ticks;
       if(this.platform==='linux') ticks=(await Promise.all([process.pid,...this.pids()].map(processTicks))).reduce((a,b)=>a+b,0);
+      if(!this.active||samples!==this.gpu) return;
       if(this.before&&times.all>this.before.times.all) {
         this.cpu.push(100*(times.busy-this.before.times.busy)/(times.all-this.before.times.all));
         // Share of the whole machine, as above.
@@ -139,6 +143,7 @@ export class RunSampler {
 
 // Counters of this one connection. Windows offers none without a slow query.
 export function tcpLine(text) {
+  text=' '+text.replace(/\s+/g,' ');
   const get=re=>{const m=re.exec(text);return m?Number(m[1]):null;};
   return {rttMs:get(/ rtt:([\d.]+)/),minRttMs:get(/ minrtt:([\d.]+)/),retransmits:get(/ retrans:\d+\/(\d+)/)??0,
     segments:get(/ data_segs_out:(\d+)/),outOfOrder:get(/ rcv_ooopack:(\d+)/)??0};
@@ -148,14 +153,14 @@ export async function tcpCounters(socket) {
   if(process.platform!=='linux'||!localPort||!remotePort) return null;
   try {
     const {stdout}=await promisify(execFile)('ss',['-tinH','sport = :'+localPort+' and dport = :'+remotePort],{timeout:1000});
-    const lines=stdout.split('\n').filter(l=>/ rtt:/.test(l));
+    const lines=stdout.split('\n').filter(l=>/(?:^|\s)rtt:/.test(l));
     return lines.length===1?tcpLine(lines[0]):null;
   } catch {return null;}
 }
 // Counts since an earlier reading. Round-trip times are the latest ones.
 export function tcpSince(now,before) {
-  if(!now) return null;
-  const less=key=>now[key]===null?null:Math.max(0,now[key]-(before?.[key]??0));
+  if(!now||!before) return null;
+  const less=key=>Number.isSafeInteger(now[key])&&Number.isSafeInteger(before[key])&&now[key]>=before[key]?now[key]-before[key]:null;
   return {rttMs:now.rttMs===null?null:round(now.rttMs),minRttMs:now.minRttMs===null?null:round(now.minRttMs),
     retransmits:less('retransmits'),segments:less('segments'),outOfOrder:less('outOfOrder')};
 }
