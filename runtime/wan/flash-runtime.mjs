@@ -14,6 +14,7 @@ import {checkFlashManifest,flashMoveEnv} from './flash-experts.mjs';
 import {flashCodec} from './flash-codec.mjs';
 import {flashSession,flashLinkSession,flashHandshake,serveFlashHop,flashPipeReader} from './flash-chain.mjs';
 import {flashWaitMs} from './flash-enrolled.mjs';
+import {checkFlashQualification} from './flash-qualification.mjs';
 import {planFlashDistributed} from './flash-placement.mjs';
 import {checkFiles,hashThreads} from './flash-hash.mjs';
 import {reader,validateReply} from './transport.mjs';
@@ -33,8 +34,17 @@ import {answerFlash,beginReport,describeDecoder,describeFlash,failedAlone,report
 const deadline=600000;
 const hash=b=>createHash('sha256').update(b).digest('hex');
 
+// FLE1 acknowledges only the local frame count. An enrolled relay worker
+// waits for FLC2 after *all* sites drain and the decoder checks the report.
+function relayCompletion(frames) {
+  const frame=Buffer.alloc(16);
+  frame.write('FLC2');
+  frame.writeUInt32LE(frames,4);
+  return frame;
+}
+
 export function flashRoute(snapshot,options) {
-  const plan=planFlashDistributed(snapshot);
+  const plan=planFlashDistributed(snapshot,options);
   if(!plan.fits) throw Error('No Flash route within budget. Check per-device shortages with flash-plan.');
   const session=flashSession(plan,options);
   return {plan,session};
@@ -488,10 +498,11 @@ async function admitted(config,snapshot,options,dependencies) {
   // ownership can impose different local memory ceilings.
   const key=flashReservationKey(owner,session,config,snapshot.sites[0]);
   return pool.use(owner,key,resident,
-    slot=>runSite(config,snapshot,options,dependencies,resident?slot:undefined));
+    slot=>runSite(config,snapshot,options,dependencies,resident?slot:undefined),
+    session.relay?Object.values(config.workers):undefined);
 }
 
-async function runSite(config,snapshot,options,{path,again,loadOnly=false,verify=verifyFlashSite,probe=flashProbe,open=openStage,drive=decode},resident) {
+async function runSite(config,snapshot,options,{path,paths,qualification,again,loadOnly=false,verify=verifyFlashSite,probe=flashProbe,open=openStage,drive=decode},resident) {
   const {plan,session}=flashRoute(snapshot,options);
   const index=session.sites.findIndex(s=>s.id===config.site);
   if(index<0) throw Error('This site has no assigned Flash stages');
@@ -499,19 +510,26 @@ async function runSite(config,snapshot,options,{path,again,loadOnly=false,verify
   const local=plan.devices.filter(d=>d.site===config.site);
   hashThreads(config.hashThreads);
   if(path) {
-    if(session.sites.length!==2||config.listen||config.next) throw Error('An enrolled Flash route has two sites and no TLS endpoints of its own');
+    if((!session.relay&&session.sites.length!==2)||config.listen||config.next)
+      throw Error('An enrolled Flash route has two sites or an approved relay and no TLS endpoints of its own');
+    if(session.relay&&!index&&(!Array.isArray(paths)||paths.length!==session.sites.length-1||paths[0]!==path||
+       new Set(paths.map(p=>p.socket)).size!==paths.length)) throw Error('Missing or duplicate enrolled Flash connections');
+  } else if(session.relay&&!loadOnly) {
+    throw Error('A Flash relay requires enrolled workers and the registration server');
   } else if(!loadOnly&&(Boolean(config.listen)!==(index>0)||Boolean(config.next)!==(index+1<session.sites.length)))
     throw Error('Incorrect TLS endpoints for this position');
   for(const peer of loadOnly?[]:[config.listen,config.next]) {
     if(/^(linux|coordinator)\.moenet\.test$/i.test(peer?.clientName??peer?.servername)&&!peer.peerSha256)
       throw Error('Pin the exact Flash peer certificate for a shared name');
   }
-  const signal=path?.signal,recorder=path?.recorder;
+  const signal=paths?AbortSignal.any(paths.map(p=>p.signal)):path?.signal,recorder=path?.recorder;
   const times={preflightMs:performance.now()};
   if(index===0) recorder?.begin('setup');
   const checkLink=()=>{
-    path?.signal?.throwIfAborted();
-    if(path?.socket.destroyed) throw Error('GPU site connection closed');
+    for(const p of paths??(path?[path]:[])) {
+      p.signal?.throwIfAborted();
+      if(p.socket.destroyed) throw Error('GPU site connection closed');
+    }
   };
   checkLink();
   // Reuse only the already checked, loaded allocation. Its VRAM is no
@@ -526,6 +544,7 @@ async function runSite(config,snapshot,options,{path,again,loadOnly=false,verify
     let inventory,caps;
     ({workers,gpus,inventory,caps}=await probe({...config,devices:local.map(d=>d.deviceId)},index===0,signal));
     budgets=checkFlashBudget(local,workers,gpus,inventory,caps);
+    await checkFlashQualification({config,workers,gpus,signal,qualification});
     if(index===0) binding=flashCoordinatorOptions(config,session,flashDecoderBinding(local[0],gpus),workers,gpus);
     specs=local.map(d=>flashStageSpec(plan,session,d,workers,manifest,config.modelDir,config.threads));
   }
@@ -582,45 +601,78 @@ async function runSite(config,snapshot,options,{path,again,loadOnly=false,verify
       console.error('Flash site listening for its authenticated predecessor');
       up=await limit(listener.accept(),3600000);
     }
+    // When all handshakes are over, before the first frame.
+    const observe=async links=>{
+      if(!recorder) return;
+      const all=paths??[path];
+      if(!index) {
+        observeStages(stages,observed);
+        let told;
+        // Every worker's connection waits for the same exchange before it closes.
+        const before=error=>told??=(path.abort?.(error),shareFailure(all,recorder,error));
+        for(const [i,p] of all.entries()) Object.assign(p,{site:i+1,before});
+      }
+      await beginReport(all,recorder,links,{index,sites:session.sites.length,rows:session.rows,formats:all.map(p=>flashLinkSession(session,p.kind).format)});
+    };
     const connect=async()=>{
       if(path) {
         checkLink();
         await path.ready?.();
+        if(paths) {
+          for(const p of paths) p.used=true;
+          const relays=await Promise.all(paths.map(async(p,i)=>{
+            await flashHandshake(session,0,null,p.socket,deadline,()=>p.read,i+1);
+            p.begun=true;
+            return {socket:p.socket,read:p.read,format:flashLinkSession(session,p.kind).format};
+          }));
+          active=flashLinkSession(session,path.kind);
+          const links={relays,leave:error=>Promise.all(paths.map(p=>p.leave(error.part,error)))};
+          await observe(links);
+          return {active,links};
+        }
         path.used=true;
         if(index) up=path.socket;else down=path.socket;
       } else if(config.next) down=await dialChain(config.next);
-      const links=await flashHandshake(session,index,up,down,...(path?[index?path.waitMs??flashWaitMs:undefined,()=>path.read]:[]));
+      const links=await flashHandshake(session,index,up,down,...(path?[index?path.waitMs??flashWaitMs:undefined,()=>path.read,index]:[]));
       if(path) path.begun=true;
       // Nobody measures a private link, so both ends keep the exact values there.
       active=path?flashLinkSession(session,path.kind):typeof session.format==='string'?session:{...session,format:'float32'};
       if(!path&&active!==session) console.error('Private link without a fixed format. Using float32');
       if(path&&!index) links.leave=error=>path.leave(error.part,error);
-      if(recorder) {
-        links.format=active.format;
-        if(!index) {
-          observeStages(stages,observed);
-          path.before=error=>{path.abort?.(error);return shareFailure(path,recorder,error);};
-        }
-        await beginReport(path,recorder,links,{coordinator:!index,batchBytes:flashCodec.wireSize(session.rows,false,active.format)});
-      }
+      await observe(links);
       return {links,active};
     };
     const linked=r=>{
       if(!path) return r;
-      const {class:kind,reason,rttMs}=path.link;
-      return {...r,link:{class:kind,reason,rttMs,format:active.format}};
+      const links=(paths??[path]).map(p=>{
+        const {class:kind,reason,rttMs}=p.link;
+        return {class:kind,reason,rttMs,format:flashLinkSession(session,p.kind).format};
+      });
+      return {...r,link:links[0],...(paths&&{links})};
     };
     if(!index) {
       const {decoderReadyMs,...done}=await drive(config,session,manifest,connect,stages,local,budgets,binding,signal,resident,recorder);
       result=linked(done);
-      if(recorder) await shareReport(path,recorder,{...done,times:{...times,decoderReadyMs}});
+      const short=paths&&flashShort(config,result);
+      if(paths) {
+        checkLink();
+        if(short) await Promise.all(paths.map(p=>p.leave('decoder',Error(short))));
+        else {
+          const ok=relayCompletion(result.route.frames);
+          await Promise.all(paths.map(p=>limit(send(p.socket,ok),deadline)));
+        }
+      }
+      if(recorder&&!short) await shareReport(paths??[path],recorder,{...done,times:{...times,decoderReadyMs}});
     } else do {
       const {stages:own,settle}=turn(stages,broken,observed);
       let failure;
       result=undefined;
       try {
         const {links}=await connect();
-        result=linked({allocations,route:await serveFlashHop(active,index,links,own)});
+        const route=await serveFlashHop(active,index,links,own);
+        if(session.relay&&!(await limit(path.read(16),deadline)).equals(relayCompletion(route.frames)))
+          throw Error('Missing Flash relay completion');
+        result=linked({allocations,route});
         if(recorder) await answerFlash(path,recorder);
         await path?.drain();
       } catch(e) {failure=recorder?await reportFailure(path,recorder,e):e;}
@@ -635,6 +687,7 @@ async function runSite(config,snapshot,options,{path,again,loadOnly=false,verify
     up?.destroy();
     // Before its handshake a worker keeps waiting, so it needs no reason.
     const left=down&&path&&problem?path.leave(problem.part,problem):down?.destroy();
+    if(paths) await Promise.all(paths.filter(p=>p.used).map(p=>problem?p.leave(problem.part,problem):p.socket.destroy()));
     await listener?.close();
     const exits=resident?[]:await Promise.all(stages.map(s=>s.close()));
     await left;

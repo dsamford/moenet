@@ -35,7 +35,8 @@ BIN = {
 SOURCES = {
     "LICENSE", "THIRD_PARTY_NOTICES.md", "package.json", "docs/mistral-5-flash.md", "docs/flash-packages.md",
     "tools/gpu-cli.mjs", "packaging/moenet", "packaging/moenet.cmd",
-    "examples/flash-lab.json", "tools/flash-plan.mjs", "tools/flash-trial.mjs",
+    "examples/flash-lab.json", "examples/flash-mi50.json", "docs/mi50.md",
+    "tools/flash-qualify.mjs", "tools/flash-plan.mjs", "tools/flash-trial.mjs",
     "tools/flash-split.mjs", "tools/watch-flash.mjs", "tools/verify-flash.mjs",
 }
 
@@ -108,8 +109,8 @@ def binary(path, platform):
         "ggml-cuda.dll": [b"moenet_flash_draft_width", b"moenet_draft_open", b"moenet_draft_counts",
                           b"moenet_draft_take", b"moenet_draft_close"],
         "moenet_cuda.dll": [b"sm_120"],
-        "libmoenet_cuda.so": [b"sm_89"],
-        "libmoenet_hip.so": [b"gfx1201"],
+        "libmoenet_cuda.so": [b"sm_86", b"sm_89"],
+        "libmoenet_hip.so": [b"gfx906", b"gfx1201"],
     }
     if any(m not in data for m in markers.get(path.name.removesuffix(".exe"), [])):
         raise SystemExit("Wrong Flash build: "+path.name)

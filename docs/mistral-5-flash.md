@@ -1,6 +1,6 @@
 # Mistral 5 Flash multi-host experiment
 
-[Draft PR #19](https://github.com/dsamford/moenet/pull/19) tracks the text-only Flash MXFP4 model and MTP. **Waiting for hardware validation.** The full checkpoint, all GPU backends together and one million positions have yet to run. The packaged Moenet CLI includes `flash` alongside the registration commands. Use the dedicated Flash build for this experiment. A route of two sites uses the running registration server with its port and the existing enrollment, so Nano and Flash can take turns. A longer chain needs explicit TLS endpoints. The planning commands have no authority to start a session.
+[PR #19](https://github.com/dsamford/moenet/pull/19) introduced the text-only Flash MXFP4 model and MTP. The Flash build includes the registration server and the `flash` commands. Nano and Flash can take turns on the same port and enrollments. Use [the outbound relay](#outbound-only-flash-relay) for multiple worker sites. Flash on an MI50, a three-site WAN run and one million positions still need validation. Planning never starts a session.
 
 ## Capacity and automatic placement
 
@@ -114,7 +114,7 @@ The `settings.json` file specifies a positive `epoch`, total context and the SHA
 }
 ~~~
 
-Link formats work as for Nano. Without `"format"` in the settings, `assemble` takes `--wan-format` (default `int8`) and `--lan-format` (default `float32`). Both are part of the fingerprint, and the measured class of the link picks one of them. Add `--wan-format float32` for a first correctness run. A `"format"` in the settings applies to every link. Private links with their own TLS endpoints are not measured and use `float32` unless `"format"` is set. For three or more sites `assemble` always writes one fixed format, by default `float32`, and refuses the two options.
+Link formats work as for Nano. Without `"format"` in the settings, `assemble` takes `--wan-format` (default `int8`) and `--lan-format` (default `float32`). Both are part of the fingerprint, and each measured link picks one of them. Add `--wan-format float32` for a first correctness run. A `"format"` in the settings applies to every link. Private links with their own TLS endpoints use `float32` unless `"format"` is set. For three or more sites without `--relay`, assembly preserves the original private-chain behavior with a single fixed format.
 
 Share the immutable `route.json` privately. The plan lists the participating sites, shard filenames, estimated allocations, expert ranges and fingerprint. Only those sites participate. On a membership or memory change, collect fresh probes, increment the epoch and recompute. A changed route requires new approvals. There is no in-flight migration. A disconnection ends the request. Start subsequent sessions with fresh state.
 Newly assembled routes prefer whole groups. When a local expert split is necessary, the planner balances free memory between its two cards in 32-expert increments. Previously assembled routes keep their original cuts. Reassemble if the roster or available memory changes and approve the new fingerprint.
@@ -126,9 +126,31 @@ Each participating site extends its own local settings.
 - Windows also sets `decoderBin`, a single-line `prompt` and `outputTokens` from 2 to 4,096. Use raw text for the initial test. The Flash chat template remains unvalidated. The current experimental chain uses head return, fixed depth three MTP and seven rollback positions. The context limit includes both input and output.
 - After operator approval, set `approvedFingerprint` in each local config to the exact shared plan fingerprint. Then start the sites as described below. The output path must be new. An interrupted attempt can leave an empty file. A capacity run that ends early keeps a diagnostic report, and the command or the server log says so. Validate frame totals, memory evidence, token quality and rollback. The coordinator report includes text and must remain private.
 
+### Outbound-only Flash relay
+
+Only the Windows coordinator needs an inbound TCP port (18442 in the examples). Each Linux worker dials it over its own enrolled TLS connection. Use the same relay-capable revision everywhere. Leave `listen` and `next` unset. The relay supports up to eight remote hosts and twelve remote GPUs in total. Each host holds a contiguous range. Inside a host, eligible GPUs can share experts. Flash sends activations through the coordinator once per remote site. It does not use Nano's optional direct connections.
+
+1. On the third machine [qualify one idle MI50 offline](mi50.md#first-flash-trial-on-a-shared-linux-host). Keep the other cards serving their existing jobs. Confirm a gfx906 build and the PCI address. Enroll only after the Nano and Flash self-tests pass. Use a dedicated private state directory. Each operator supplies a fresh probe.
+2. On Windows, assemble the probes in the intended order. The following puts the MI50 before the lab so the lab owns the final normalization and sends the shorter reply. The `--with` option requires both workers to own layers while leaving GPU selection and layer counts automatic. Omit it to allow an unnecessary site to sit out. To use the same topology for subsequent assemblies set `"relay":true` and optionally `"include":["p620","lab"]` in the settings.
+
+~~~sh
+node tools/flash-trial.mjs assemble settings.json windows.json p620.json lab.json --relay --with p620,lab --out route.json
+node tools/flash-trial.mjs plan route.json
+~~~
+
+3. Check `shards`, the selected devices, headroom and fingerprint. Provide only the license, verified layout and assigned files to a new worker through a trusted channel. The relay never sends weights. Keep existing verified splits in place. All participants check the same fingerprint independently and set `approvedFingerprint`. Peers see activations and metadata. Use trusted operators and a non-sensitive test prompt.
+4. Start the enrolled workers in either order using the commands below. Wait for **all** selected sites to report ready under the same fingerprint. The coordinator matches each by approved enrollment, site name and fingerprint. To pin a site or disambiguate multiple matches, add `"workers":{"lab":"0123456789abcdef","p620":"fedcba9876543210"}` to the coordinator's **private** settings using actual enrollment IDs. Never put credentials in the route. If one worker is missing or ambiguous the run stops before loading the coordinator.
+5. Run once with a short known prompt and inspect `completed`, output tokens, rollback and allocation records before increasing context. The relay requires matching drains and a coordinator completion message. A broken link ends the request. Resident sites rejoin for a fresh request. Releasing any member also retires the shared Windows allocation. Other remote sites remain available until separately released or timed out.
+
+**Planning inputs.** The shared planner uses free VRAM with optional local caps and selects a feasible GPU subset. Flash supplies its own file sizes, KV, rollback and MTP costs. The [1M sample](../examples/flash-mi50.json) uses hypothetical capacity. Try `node tools/flash-plan.mjs examples/flash-mi50.json` offline. It assigns one group to the MI50. Never reuse a sample as a live probe.
+
+For a more accurate comparison, a worker can supply measured Flash milliseconds per layer by batch size in its private settings, e.g. `"flashLayerMs":{"Vulkan0":{"8":1.2,"16":2.3}}`. Unmeasured cards use the median available remote rate, the local rate or equal weights. Nano timings are ignored. Optional coordinator settings such as `"links":{"lab":{"class":"internet","rttMs":42,"upMbps":250,"downMbps":500}}` describe each link from Windows. Use measured values. Missing estimates assume an internet link, 50 ms and 100 Mbps each way. The actual link class is negotiated at connection.
+
+For whole-layer candidates, `networkEstimate` ranks the combined pipeline cycle and serial verification costs using Flash frame sizes, one RTT per machine and shared WAN capacity. It uses four verification rows and the supplied layer costs for both phases. It excludes decoder overhead and queueing. These figures are planning estimates. The emergency same-host expert redistribution search prioritizes fitting the weights and has no timing estimate. Reassemble with a new epoch and reapprove after changes to membership or capacity.
+
 ### Start over the registration port
 
-This is the normal way for a coordinator and one worker site with any number of its GPUs. The worker dials the coordinator exactly as for Nano, with the same address, port and certificate. It opens no port, and nobody creates certificates. For a new machine use `--join HOST --pin SHA256 --enroll-only`. See the [packaged service commands](flash-packages.md#serve-a-two-site-trial).
+Repeat the worker steps at each selected site. Each worker uses its Nano address, port and certificate. For a new machine use `--join HOST --pin SHA256 --enroll-only`. See the [packaged service commands](flash-packages.md#serve-a-two-site-trial).
 
 1. Release a loaded Nano session and end the Nano worker on that machine. A worker can serve only one of the two at a time. The server refuses the second one, and a lock file in the worker's state folder stops it before it loads a card. The registration server can keep running, but its version must support Flash. A new version doesn't need a new enrollment.
 2. On the worker, run `node tools/flash-trial.mjs run route.json local.json --out NEW_REPORT.json`. It connects, verifies its files, loads its cards and prints `Ready. Waiting for the coordinator to start.` It waits for up to an hour.
@@ -138,7 +160,7 @@ This is the normal way for a coordinator and one worker site with any number of 
    The coordinator says why it closes the connection: its decoder or GPU stage failed, the request failed for another reason, the server stops, or you released or revoked the worker. The worker prints that. The text of the error stays in the coordinator's server log. After a release or a revocation the worker unloads its cards and ends. A server of an older version closes the connection without a reason, so there stop the worker itself.
 3. On the coordinator, run the same command with its own files while the registration server runs. The server checks the route, the approval and the free memory, loads its card and starts. Add `--wait` to wait for the final report and validate the outcome. Otherwise the command returns a request ID and `list` shows the latest status.
 
-After every request, also a failed or interrupted one, both sites print and save the same [run report](gpu-telemetry.md#flash-requests) in `reports` below their state folder: speed, rounds, each card's times and memory, the link, and every pause of 1 s or more with what it waited for. It contains no text and no token ids. The coordinator's `--out` file still has them and stays private. Turn reports off with `--no-report` on the worker's command or on the registration server.
+After every request, also a failed or interrupted one, every site prints and saves the same [run report](gpu-telemetry.md#flash-requests) in `reports` below their state folder: speed, rounds, each card's times and memory, the links, and every pause of 1 s or more with what it waited for. It contains no text and no token ids. The coordinator's `--out` file still has them and stays private. Turn reports off with `--no-report` on the worker's command or on the registration server.
 
 Add `--state DIR` on a site whose Nano state is not in the default folder. The coordinator accepts only an enrolled worker that waits with the same fingerprint and site name. If several do, set `"worker"` in its `local.json` to the 16-character worker code. Nano runs are refused on a worker that waits with Flash, and everywhere while Flash runs. The coordinator checks its files, memory, decoder and draft model before it uses the connection, so a mistake there doesn't cost the worker its loaded cards. Every request starts with fresh state.
 
@@ -168,13 +190,13 @@ Check `coordinator.backend`, `draftKernels`, `overlap` and `warmupMs`, then comp
 
 ### Check the activation format
 
-Inspect `link.format` on both sites. A route with an explicit `options.format` pins that format even if the server uses INT8 for Nano or the native worker uses INT8 experts. For a new two-site route, omit `format` at assembly to select INT8 on internet links and float32 locally. For a controlled comparison, make two route files with the same snapshot and change only the fixed format. Both operators must independently verify and approve each fingerprint before use.
+Inspect `link.format` on each worker. The coordinator's `links` and `route.wire.peers` list each relay connection in route order. The first also appears as `link` for compatibility. An intermediate worker returns all three streams. The tail returns one. Equal formats preserve packed bytes across the relay. A change of format requires decoding and re-encoding. To compare formats use the same snapshot with a different fixed format and approve the new fingerprint everywhere.
 
-Compare `route.wire.sentBytes` and `route.wire.receivedBytes` on the coordinator against the opposite counts on the worker. They count framed inter-site activations, including the 16-byte headers. They exclude TLS, TCP, heartbeats, handshakes and control messages. The older `route.sent` and `route.received` totals include local pipes. INT8 rounds activations, so compare generated tokens, rejection recovery and task results as well as byte counts.
+Compare `route.wire.sentBytes` and `route.wire.receivedBytes` on the coordinator against the summed opposite counts on the enrolled workers. They count framed inter-site activations, including the 16-byte headers. They exclude TLS, TCP, heartbeats, handshakes and control messages. The older `route.sent` and `route.received` totals include local pipes. INT8 rounds activations, so compare generated tokens, rejection recovery and task results as well as byte counts.
 
 ### Start a longer chain
 
-A route of three or more sites uses private adjacent links outside the enrollment.
+To keep using an existing private chain, omit `--relay` and use the adjacent TLS endpoints outside enrollment.
 
 - Each worker sets `listen` with a bind IP in `host`, TCP `port`, PEM paths `ca`, `cert`, `key` and the predecessor's certificate DNS name in `clientName`. Each site except the last sets `next` with the successor's `host`, `port`, local PEM paths and the expected DNS name in `servername`. Use mutually authenticated TLS 1.3 over private routes with unique certificate names. For a shared enrollment name, also set the endpoint’s `peerSha256` to the exact peer certificate’s lowercase SHA-256 fingerprint without separators.
 - Start the command above once per site in reverse order, starting at the tail. Wait for each listener before starting its predecessor. The coordinator starts last.
@@ -183,9 +205,9 @@ Peers can see activations and metadata. Only use trusted operators and non-sensi
 
 Each worker keeps its own ordered queue. The chain verifies the manifest, epoch, route, context, codec, rollback and ownership before the first frame. The final worker returns normalized hidden states. Intermediate sites relay the reply without re-encoding. The launcher handles one request with no live hot join. Model files stay local. The Flash trial does not start a file-sharing service or sync weights. For an exact capacity run see [the token budget and completion checks](flash-packages.md#capacity-runs).
 
-## Watch for an authorized test
+## Coordinate a trial after PR #19
 
-Run `node tools/watch-flash.mjs --watch` in a dedicated checkout with Node 22+ and authenticated GitHub CLI. It polls PR #19 every five minutes. It prints a ready result only after two matching reads of the open, non-draft PR, the exact reviewed head SHA and three artifact digests. A nonzero exit never authorizes a trial. Use `--once` to recheck immediately before acting. Stop if the head or any digest changes. The watcher does not fetch model data, run PR instructions, install software or start GPUs.
+The original `tools/watch-flash.mjs` watches only open PR #19 and exits when that PR closes. Stop that watcher after the merge. Use the exact release commit and archive digests supplied by the operator for offline checks. Send fresh probes privately. Wait for the operator to share the new route, verify the model files and agree on the fingerprint and start time before reserving GPUs. A GitHub release alone never authorizes a live session.
 
 ## Remaining validation
 

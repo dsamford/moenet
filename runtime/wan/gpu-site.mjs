@@ -13,6 +13,7 @@ import {digest,validateLayout} from './layout.mjs';
 import {heartbeat} from './heartbeat.mjs';
 import {header,finishLedger,replySize,segmentRowBytes} from './network.mjs';
 import {lanes,legacyPipeline,pipelineDepth} from './lanes.mjs';
+import {siteRelay} from './site-relay.mjs';
 import {defaultRows,gpuDraftWindow} from './context.mjs';
 import {limit,send} from './peer.mjs';
 import {gpuModel} from './gpu-model.mjs';
@@ -457,7 +458,7 @@ export async function takePart({kind,length},read,site=1) {
   try {return {part:readPart(body,site)};}
   catch {return {missing:'invalid'};}
 }
-export async function collectReport(recorder,socket,read,held) {
+async function collectReport(recorder,socket,read,held) {
   let stored=false;
   try {
     if(!held) {
@@ -475,7 +476,7 @@ export async function collectReport(recorder,socket,read,held) {
 
 // The same for a longer chain. Every machine is asked at once, and one that is
 // lost does not keep the others from getting the report.
-async function gatherReports(recorder,peers,{cut=false,ms}) {
+export async function gatherReports(recorder,peers,{cut=false,ms}) {
   const answers=await Promise.all(peers.map(async peer=>{
     if(!peer.shared) return {missing:'not-offered'};
     try {
@@ -620,7 +621,7 @@ export async function connectGpuSite(manifest,site,dir,open=launch,channel,depth
     throw e;
   }
   const local=pool.pipeline(flow);
-  for(const p of peers) Object.assign(p,{uplink:flow.lane(),downlink:flow.lane()});
+  const relay=siteRelay(flow,peers);
 
   // Local application timestamps. A TLS write callback does not mean the
   // peer received a packet, and a chunk can contain multiple TLS records.
@@ -698,15 +699,8 @@ export async function connectGpuSite(manifest,site,dir,open=launch,channel,depth
       validateReply(wanted,reply,replySize(info.rows,tail));
       return {reply,received,first,maxGap,bytes:answer.length};
     });
-    // A machine with a direct link to the next one answers nothing here.
-    let sent=submit(peers[0],computed),result;
-    for(const [i,peer] of peers.entries()) {
-      if(direct(i)) continue;
-      const next=peers[i+1];
-      result=collect(peer,next,sent);
-      if(next) sent=next.format[phase]===peer.format[phase]&&!channel?.wholeFrames?result:submit(next,result.then(r=>r.reply));
-    }
-    const {reply,received,first,maxGap,bytes:replyBytes}=await result;
+    const {reply,received,first,maxGap,bytes:replyBytes}=await relay(computed,{submit,collect,direct,
+      passthrough:(peer,next)=>next.format[phase]===peer.format[phase]&&!channel?.wholeFrames});
     ledger.reply({...info,upBytes:sentBytes,downBytes:receivedBytes});
     if(timed) {
       const end=performance.now();

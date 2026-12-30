@@ -11,9 +11,22 @@ import {savedFlashLimits} from '../runtime/wan/flash-budget.mjs';
 import {linkFormat} from '../runtime/wan/link-format.mjs';
 import {flashPins} from '../runtime/wan/flash-expert-pins.mjs';
 
-const usage='node tools/flash-trial.mjs probe LOCAL.json --out SNAPSHOT.json [--state DIR] | layout SPLIT_DIRECTORY | audit SPLIT_DIRECTORY [--hash-threads N] | assemble SETTINGS.json COORDINATOR.json WORKER.json ... --out ROUTE.json [--wan-format int8] [--lan-format float32] | plan ROUTE.json | verify ROUTE.json LOCAL.json | load ROUTE.json LOCAL.json --out NEW_REPORT.json | run ROUTE.json LOCAL.json --out NEW_REPORT.json [--state DIR] [--wait | --once] [--no-report]';
+const usage='node tools/flash-trial.mjs probe LOCAL.json --out SNAPSHOT.json [--state DIR] | layout SPLIT_DIRECTORY | audit SPLIT_DIRECTORY [--hash-threads N] | assemble SETTINGS.json COORDINATOR.json WORKER.json ... --out ROUTE.json [--relay] [--with SITE[,SITE...]] [--wan-format int8] [--lan-format float32] | plan ROUTE.json | verify ROUTE.json LOCAL.json | load ROUTE.json LOCAL.json --out NEW_REPORT.json | run ROUTE.json LOCAL.json --out NEW_REPORT.json [--state DIR] [--wait | --once] [--no-report]\n'+
+  'node tools/flash-trial.mjs qualify LOCAL.json --state DIR --pci PCI_ADDRESS (offline Linux gfx906)\n'+
+  'Assemble in route order. --relay uses outbound worker connections. Sites are chosen automatically. --with requires the named sites to own layers.\n'+
+  'The coordinator matches ready workers by site. To disambiguate, set "workers": {"p620":"ENROLLMENT_ID","lab":"ENROLLMENT_ID"} in its private LOCAL.json.';
 const load=async path=>JSON.parse((await readFile(path,'utf8')).replace(/^\uFEFF/,''));
 const save=(file,value)=>writeFile(file,JSON.stringify(value,null,2)+'\n',{flag:'wx',mode:0o600});
+
+// A Nano timing is for different kernels and a different block size. Accept
+// only explicitly identified Flash samples, per GPU and prefill batch size.
+function flashTimes(value) {
+  if(!value||typeof value!=='object'||Array.isArray(value)||!Object.keys(value).length||
+     Object.entries(value).some(([rows,ms])=>!['8','16'].includes(rows)||!Number.isFinite(ms)||ms<=0||ms>600000))
+    throw Error('Expected flashLayerMs per device in milliseconds per layer for 8 or 16 rows');
+  return value;
+}
+
 // report.json, report-2.json and so on. Never replaces an existing file.
 export async function writeNext(out,n,text) {
   const {dir,name,ext}=parse(resolve(out));
@@ -23,11 +36,12 @@ export async function writeNext(out,n,text) {
   }
 }
 export async function flashTrial(args) {
-  const {values,positionals}=parseArgs({args,allowPositionals:true,options:{wait:{type:'boolean'},once:{type:'boolean'},'no-report':{type:'boolean'},'hash-threads':{type:'string'},out:{type:'string'},state:{type:'string'},'wan-format':{type:'string'},'lan-format':{type:'string'},help:{type:'boolean'}}});
+  if(args[0]==='qualify') return (await import('./flash-qualify.mjs')).qualifyCommand(args.slice(1));
+  const {values,positionals}=parseArgs({args,allowPositionals:true,options:{wait:{type:'boolean'},once:{type:'boolean'},'no-report':{type:'boolean'},'hash-threads':{type:'string'},out:{type:'string'},state:{type:'string'},'wan-format':{type:'string'},'lan-format':{type:'string'},relay:{type:'boolean'},with:{type:'string',multiple:true},help:{type:'boolean'}}});
   const [mode,path,settings]=positionals;
   const formats=values['wan-format']!==undefined||values['lan-format']!==undefined;
   if(values.help) console.log(usage);
-  else if((formats&&mode!=='assemble')||(values.state!==undefined&&!['probe','run'].includes(mode))||((values.wait||values.once||values['no-report'])&&mode!=='run')||(values['hash-threads']!==undefined&&mode!=='audit')) throw Error(usage);
+  else if(((formats||values.relay||values.with)&&mode!=='assemble')||(values.state!==undefined&&!['probe','run'].includes(mode))||((values.wait||values.once||values['no-report'])&&mode!=='run')||(values['hash-threads']!==undefined&&mode!=='audit')) throw Error(usage);
   else if(mode==='layout'&&positionals.length===2&&!values.out) {
     const {manifestSha256,manifest:m}=await flashLayout(path);
     console.log(JSON.stringify({manifestSha256,revision:m.revision,routedGroups:m.layers.length,
@@ -38,6 +52,15 @@ export async function flashTrial(args) {
     const local=await load(path);
     if(typeof local.coordinator!=='boolean'||!local.site) throw Error('Specify site and coordinator for probe');
     const {snapshot}=await flashProbe(local,local.coordinator);
+    if(local.flashLayerMs!==undefined) {
+      if(!local.flashLayerMs||typeof local.flashLayerMs!=='object'||Array.isArray(local.flashLayerMs))
+        throw Error('Expected flashLayerMs keyed by GPU ID');
+      for(const [id,value] of Object.entries(local.flashLayerMs)) {
+        const card=snapshot.devices.find(d=>d.id===id);
+        if(!card) throw Error('Unknown flashLayerMs GPU '+id);
+        card.flashLayerMs=flashTimes(value);
+      }
+    }
     if(values.state!==undefined) {
       const caps=await savedFlashLimits(resolve(values.state));
       for(const d of snapshot.devices) if(Object.hasOwn(caps,d.id)) {
@@ -49,7 +72,11 @@ export async function flashTrial(args) {
     if(local.modelDir) snapshot.manifestSha256=(await flashLayout(local.modelDir)).manifestSha256;
     await save(values.out,snapshot);
   } else if(mode==='assemble'&&positionals.length>=4&&values.out) {
-    const {context,epoch,manifestSha256,rows=8,pipeline=5,format}=await load(path);
+    const {context,epoch,manifestSha256,rows=8,pipeline=5,format,include=[],relay=false,links}=await load(path);
+    if(!Array.isArray(include)||typeof relay!=='boolean') throw Error('Expected include as a list of site IDs and relay as a boolean');
+    const required=[...new Set([...include,...(values.with??[]).flatMap(list=>list.split(',').map(id=>id.trim()))])];
+    const relayed=values.relay||relay;
+    if(links!==undefined&&!relayed) throw Error('Flash link estimates require --relay');
     // Whitelist probe fields. Never copy local paths, prompts or TLS material.
     const sites=[];
     for(const file of positionals.slice(2)) {
@@ -57,23 +84,24 @@ export async function flashTrial(args) {
       if(localHash!==undefined&&localHash!==manifestSha256)
         throw Error('Site probe has a different Flash split. Compare flash-layout.json before assembling.');
       if(!Array.isArray(devices)) throw Error('Expected a site probe');
-      sites.push({id,devices:devices.map(({id,pci,freeBytes,totalBytes,vramLimitBytes,worker})=>{
+      sites.push({id,devices:devices.map(({id,pci,freeBytes,totalBytes,vramLimitBytes,worker,flashLayerMs})=>{
         if(!pci||!worker?.backend||!worker.arch) throw Error('Missing GPU binding in probe');
         const {backend,arch,expertIpc}=worker;
-        return {id,pci,freeBytes,totalBytes,vramLimitBytes,worker:{backend,arch,expertIpc}};
+        const layerMs=flashLayerMs===undefined?undefined:flashTimes(flashLayerMs)[rows];
+        return {id,pci,freeBytes,totalBytes,vramLimitBytes,layerMs,worker:{backend,arch,expertIpc}};
       })});
     }
     if(!Number.isSafeInteger(context)) throw Error('Set a context for this trial');
-    const snapshot={sites,context,rollback:7,returnHead:true,mtp:true,balancePeers:true};
+    const snapshot={sites,context,rollback:7,returnHead:true,mtp:true,balancePeers:true,...(required.length&&{include:required})};
     if(format!==undefined&&formats) throw Error('Remove "format" from the settings to choose one for each class of link');
-    // The usual formats of Nano: int8 over the internet, exact values at home. Only
-    // the registration port measures a link. A longer chain uses private ones and stays exact.
-    if(sites.length>2&&formats) throw Error('--wan-format and --lan-format need a route of two sites. Set "format" in the settings for a longer chain');
-    const options={epoch,manifestSha256,rows,pipeline,...(format!==undefined||sites.length>2?{format:format??'float32'}:
+    // Registration measures the links. Longer private chains stay exact.
+    const directChain=sites.length>2&&!relayed;
+    if(directChain&&formats) throw Error('--wan-format and --lan-format need a route of two sites or --relay. Set "format" in the settings for a longer private chain');
+    const options={epoch,manifestSha256,rows,pipeline,...(relayed&&{relay:true,links}),...(format!==undefined||directChain?{format:format??'float32'}:
       {formats:{wan:linkFormat(values['wan-format']??'int8'),lan:linkFormat(values['lan-format']??'float32')}})};
-    const {session}=flashRoute(snapshot,options);
+    const {plan,session}=flashRoute(snapshot,options);
     await save(values.out,{snapshot,options});
-    console.log(JSON.stringify({executionEnabled:false,fingerprint:session.fingerprint}));
+    console.log(JSON.stringify({executionEnabled:false,fingerprint:session.fingerprint,sites:session.sites.map(s=>s.id),omitted:plan.omitted}));
   } else if(['plan','verify','load','run'].includes(mode)&&positionals.length===(mode==='plan'?2:3)&&
             Boolean(values.out)===(mode==='run'||mode==='load')) {
     const {snapshot,options}=await load(path);
@@ -85,8 +113,9 @@ export async function flashTrial(args) {
         ...(i===plan.siteRanges.length-1?[flashPins.tail.file]:[])]}));
       console.log(JSON.stringify({executionEnabled:false,fingerprint:session.fingerprint,
         manifestSha256:session.manifestSha256,context:session.context,mtpDepth:session.mtpDepth,format:session.format,layerCounts:plan.layerCounts,expertMoves:plan.expertMoves,shards,
-        devices:plan.devices.map(({id,budgetBytes,estimatedVramBytes,spareBytes})=>
-          ({id,budgetBytes,estimatedVramBytes,spareBytes}))},null,2));
+        relay:options.relay===true,policy:plan.policy,omitted:plan.omitted,networkEstimate:plan.networkEstimate,
+        devices:plan.devices.map(({id,budgetBytes,estimatedVramBytes,spareBytes,stageMs})=>
+          ({id,budgetBytes,estimatedVramBytes,spareBytes,stageMs}))},null,2));
     } else {
       const local=await load(settings);
       const index=session.sites.findIndex(s=>s.id===local.site);
