@@ -341,12 +341,12 @@ seconds after the last batch, so a resident worker without a request leaves the 
 - With the B70, B60 and B50 in one worker machine, the same setup gained 17%, see [below](#results-on-the-b60-2026-12-30).
 - In pauses of 30 to 40 seconds a loaded worker's card gets no work from the thread: where the driver's counters were compared, on all three cards, they stood still. Mean power in
   these pauses with and without the thread: B70 5 and 9 W (2 runs each), B60 10.6 and 9.4 W (6), B50 9.5 and 7.8 W (5). Single runs scatter between 4 and 14 W.
-- With the new library the self-test had no failures. Both paths each: B70 generated weights, calibrated blocks 3 to 37, block 22 with 2,304 rows and public blocks 20 to 28 (4,014 checks); B50 generated weights and calibrated blocks 12 to 28 (1,884); B60 generated weights and calibrated blocks 20 to 28 (1,250).
+- With the new library the self-test had no failures. Both paths each: B70 generated weights, calibrated blocks 3 to 37, block 22 with 2,304 rows and public blocks 20 to 28 (4,014 checks); B50 generated weights and calibrated blocks 12 to 28 (1,884); B60 the same as the B70 (4,014).
 - `MOENET_GPU_KEEP_AWAKE=0` before `moenet` starts turns it off on that site. Integrated graphics never use it.
 
 ## Results on the B60, 2026-12-30
 
-The B60 has the B50's chip with more memory. The library from before the keep-awake thread, both paths, 128 rows unless noted:
+The B60 has the B50's chip with more memory. The library with the keep-awake thread, both paths, 128 rows unless noted:
 
 | Weights | Blocks | Rows | Checks failed |
 |---|---|---|---|
@@ -355,8 +355,11 @@ The B60 has the B50's chip with more memory. The library from before the keep-aw
 | calibrated | 3-11 | generated | 0 of 672 |
 | calibrated | 20-28 | recorded | 0 of 672 |
 | calibrated | 22 | recorded, 2,304 rows | 0 of 114 |
+| calibrated | 12-19 | recorded | 0 of 634 |
+| calibrated | 29-37 | generated | 0 of 672 |
+| public | 20-28 | recorded | 0 of 672 |
 
-moenet's timing gave 2.26 ms per routed layer for 8 rows and 3.68 for 16. With nothing else on the card, 21.09 of 22.45 GB were free.
+That is 4,014 checks without a failure. moenet's timing gave 2.26 ms per routed layer for 8 rows and 3.68 for 16. With nothing else on the card, 21.09 of 22.45 GB were free.
 
 With the new library, three Arc cards ran in one worker machine over the simulated 42 ms link: 9 routed layers on the coordinator's R9700, 9 on the B70,
 6 on the B60 and 4 with the tail on the B50. `fixed-4`, `int8`, 16,384-token prompt, 1,024 output tokens:
@@ -371,7 +374,7 @@ With the new library, three Arc cards ran in one worker machine over the simulat
 The thread gains 17% output speed here, against 6% with the B70 alone. Tokens and logits are identical in all four runs. The
 tokens equal those of the B70-only sessions, and all 256 checkpoints equal the session on R9700s only.
 
-Not tested on the B60: blocks 12-19 and 29-37, the public file, and a session with it as the only worker card.
+Not tested on the B60: a session with it as the only worker card.
 
 ### Speed on the B50
 
