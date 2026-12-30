@@ -63,7 +63,7 @@ REQUIRED = {
     "tools/compare-text.mjs", "tools/native-long.mjs", "tools/native-parity.mjs",
     "tools/paired-long.json", "tools/residential.json", "results/native-stage-16384.json",
     "tools/gpu-benchmark.mjs", "tools/gpu-quality.mjs",
-    "tools/quality-cases.mjs", "tools/gpu-quality-suite.mjs", "docs/gpu-quality-suite.md",
+    "tools/brief-renderer.mjs", "tools/compliant-handover.mjs", "tools/history-workloads.mjs", "tools/quality-cases.mjs", "tools/gpu-quality-suite.mjs", "docs/gpu-quality-suite.md",
     "tools/gpu-plan.mjs", "tools/gpu-sites.mjs", "tools/gpu-setup.mjs",
     "docs/gpu-return-comparison.md", "runtime/wan/wan-history.mjs", "tools/gpu-return-comparison.mjs",
     "docs/gpu-depth-experiments.md", "docs/gpu-telemetry.md",

@@ -12,7 +12,7 @@ const oid=git('rev-parse','--verify',ref+'^{commit}');
 if(git('rev-parse','HEAD')!==oid) throw Error('Check out the tag to package');
 if(JSON.parse(git('show',oid+':package.json')).version!==tag.slice(1)) throw Error('Release version mismatch');
 const paths=git('ls-tree','--name-only','-r',oid).split('\n');
-for(const name of ['tools/quality-cases.mjs','tools/gpu-quality-suite.mjs','docs/gpu-quality-suite.md',
+for(const name of ['tools/brief-renderer.mjs','tools/compliant-handover.mjs','tools/history-workloads.mjs','tools/quality-cases.mjs','tools/gpu-quality-suite.mjs','docs/gpu-quality-suite.md',
   'docs/verified-ahead.md','docs/wan-cost.md','tools/wan-fit.mjs',
   'LICENSE','THIRD_PARTY_NOTICES.md','README.md','docs/gpu-sites.md',
   'RELEASE.md','docs/linux-vulkan.md','docs/gpu-quickstart.md','docs/layer-files.md','docs/late-shaders.md','runtime/wan/shader-log.hpp','runtime/wan/state-ring.hpp','runtime/wan/digest.hpp','runtime/wan/best-score.hpp','tools/gpu-setup.mjs','tools/gpu-registration.mjs','tools/gpu-quality.mjs','tools/gpu-benchmark.mjs',

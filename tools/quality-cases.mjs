@@ -3,6 +3,9 @@
 import {isDeepStrictEqual} from 'node:util';
 import {publicPrompts} from '../runtime/wan/decoder.mjs';
 import {stageContext} from './native-long.mjs';
+import {compliantCases,compliantHandover,scoreCompliantHandover} from './compliant-handover.mjs';
+import {briefFactsCases,briefFactsFixture,scoreBriefFacts} from './brief-renderer.mjs';
+import {workloadIds,workloadFixture,scoreWorkload} from './history-workloads.mjs';
 
 export const qualitySuiteVersion=1;
 const cases=[
@@ -75,12 +78,20 @@ function find(id) {
 }
 export function validateQualityCase({qualityCase,tokens,outputTokens,extendedHandover,reference,replay}) {
   if(qualityCase===undefined) return;
+  if(compliantCases.includes(qualityCase)||briefFactsCases.includes(qualityCase)||workloadIds.includes(qualityCase)) {
+    if(![4096,16384].includes(tokens)||outputTokens!==4096||extendedHandover||
+        reference!==undefined||replay!==undefined) throw Error('Invalid quality case configuration');
+    return;
+  }
   find(qualityCase);
   if(![4096,16384].includes(tokens)||!Number.isInteger(outputTokens)||outputTokens<16||outputTokens>256||
       extendedHandover||reference!==undefined||replay!==undefined) throw Error('Invalid quality case configuration');
 }
 export function qualityFixture(id,tokens,cap) {
   validateQualityCase({qualityCase:id,tokens,outputTokens:cap});
+  if(briefFactsCases.includes(id)) return briefFactsFixture(tokens,cap,id);
+  if(compliantCases.includes(id)) return compliantHandover(tokens,cap,id);
+  if(workloadIds.includes(id)) return workloadFixture(id,tokens,cap);
   const [,,base,a,b,c,question]=find(id);
   // As for the standard handover, Nano tokenizes each numbered log as 22
   // tokens plus one optional word. Facts span the beginning, middle and end.
@@ -136,7 +147,11 @@ export function recordFormat({id,value,marked}) {
     default: throw Error('Unknown record format');
   }
 }
-export function scoreQualityCase(stage,{text}) {
+export function scoreQualityCase(stage,row) {
+  if(briefFactsCases.includes(stage.qualityCase)) return scoreBriefFacts(stage,row);
+  if(compliantCases.includes(stage.qualityCase)) return scoreCompliantHandover(stage,row);
+  if(workloadIds.includes(stage.qualityCase)) return scoreWorkload(stage,row);
+  const {text}=row;
   const [id,domain,,,,,,expected]=find(stage.qualityCase);
   if(typeof text!=='string') throw Error('Missing quality output');
   const end=text.indexOf('[END]'),value=(end<0?text:text.slice(0,end)).trim();

@@ -278,7 +278,7 @@ export async function startServer(opts,{sendFiles=sendLayers,sendLayer=sendLayer
   const config=(r,layers=r.linuxDevices.length>2)=>({site:'windows',...budget,profile,dir,head,tls,windowsDevice,...(layers&&{layerFiles:true,...several}),linuxDevices:r.linuxDevices,
     network:{server:{bind,advertise:r.linux.advertise}}});
   function status() {
-    return {bind,qualitySuite:qualitySuiteVersion,...(named.length&&{bindings}),localPeers:links.peers.local,internetPeers:links.peers.internet,pin,dir,profile,...budget,...(cuda&&{coordinator:'cuda',draftKernels:draftKernels()}),
+    return {bind,historyTrial:2,qualitySuite:qualitySuiteVersion,...(named.length&&{bindings}),localPeers:links.peers.local,internetPeers:links.peers.internet,pin,dir,profile,...budget,...(cuda&&{coordinator:'cuda',draftKernels:draftKernels()}),
       gpuWorkers:workers,pending:Array.from(pending.values(),p=>({...describe(p.request),ip:p.ip,expires:p.expires})),
       workers:Array.from(members,([id,m])=>({...describe(m.request),status:live.get(id)?.status??'offline',
         allowInference:live.get(id)?.allowInference??false,cacheOnly:live.get(id)?.cacheOnly,
