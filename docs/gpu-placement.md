@@ -51,7 +51,8 @@ npm run gpu:place -- examples/placement-mxfp4.json --no-sharing --set model.cutE
 * **Pipeline:** the busiest card or site line sets the speed. The output says how many batches must be in flight. This helps prompt processing or several sequences, where the next tokens are known. It does not speed up one sequence that generates one token after another.
 * **Shared layer:** one lead card does the work outside the experts. The time is the mean of the slowest card over random batches, including the exchange. Popular experts go to faster cards and rare ones to slower cards. Spare memory takes second copies of the hottest experts. The prediction leaves out the gain from copies.
 * **Expert counts:** older files decide the placement and newer files judge it.
-* **Search:** it tries all orders, pools and cuts, and says so if it had to stop early.
+* **Consecutive layers:** the layers on one card, one `system` and one `site` always form one consecutive range. There is no override. Only the coordinator's own work at the start and end of each batch is exempt.
+* **Search:** within that rule it tries all orders, pools and cuts, and says so if it had to stop early.
 
 The search compares predictions, and a wrong input gives a wrong placement. Measure `layerMs` and `coordinator.fixedMs` separately on each card before relying on a split.
 
@@ -63,4 +64,4 @@ Alpha.5 routing fixes the Windows count at seven for dual-GPU MXFP4 and can stil
 
 The registered planner uses current free memory, local operator caps, the context needed for prompt and output, and optional per-layer timings. It does not read the offline `gpu:place` JSON. To supply timings for both eight-row and 16-row batches in that order, append `--layer-ms Vulkan0=1.38:1.8,Vulkan1=1.38:1.8` to the Linux `--worker` command. Those values illustrate the syntax. Omit the option if comparable measurements are unavailable. Resident sessions recheck placement between requests. See [the Linux cache upgrade](gpu-quickstart.md#expand-the-linux-cache) for the 90 additional valid splits when Windows has less than seven layers of headroom.
 
-The trial keeps every routed layer intact. Sharing individual experts within a layer is an offline modeling option. Prompt processing defaults to five batches in flight with 16 rows per batch where supported. Generation verifies one batch at a time. The planner reserves rollback memory for up to seven proposals with adaptive drafting or three with fixed drafting. See the [mixed GPU placement plan](mixed-gpu-placement.md) for an example and memory estimates.
+The trial keeps every routed layer intact. Sharing individual experts within a layer is an offline modeling option. Prompt processing defaults to five batches in flight with 16 rows per batch where supported. Generation verifies one batch at a time. The planner reserves rollback memory for seven proposals with the default fixed-4 policy or adaptive drafting. The legacy `--draft fixed` route reserves three. See the [mixed GPU placement plan](mixed-gpu-placement.md) for an example and memory estimates.

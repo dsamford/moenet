@@ -2,8 +2,9 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import {readFile} from 'node:fs/promises';
 import {join} from 'node:path';
-import {gpuPlan,gpuDraftMode,siteConfig} from '../tools/gpu-plan.mjs';
+import {gpuPlan,gpuDraftMode,gpuDraftSelection,siteConfig} from '../tools/gpu-plan.mjs';
 import {routed,segmentRowBytes} from '../runtime/wan/network.mjs';
+import * as models from '../runtime/wan/gpu-model.mjs';
 import {helloBytes} from '../runtime/wan/chain-protocol.mjs';
 
 const example=async site=>JSON.parse(await readFile(new URL('../examples/gpu-'+site+'.json',import.meta.url),'utf8'));
@@ -67,8 +68,8 @@ test('one duplex WAN link carries one raw frame per direction independent of loc
   const {prefill,decodeAllAccepted,decodeAllRejected}=p.wan;
   assert.equal(segmentRowBytes,36864);
   assert.deepEqual([prefill.rows,prefill.sweeps],[1000000,125000]);
-  assert.deepEqual([decodeAllAccepted.rows,decodeAllAccepted.sweeps],[15,2]);
-  assert.deepEqual([decodeAllRejected.rows,decodeAllRejected.sweeps],[92,15]);
+  assert.deepEqual([decodeAllAccepted.rows,decodeAllAccepted.sweeps],[15,3]);
+  assert.deepEqual([decodeAllRejected.rows,decodeAllRejected.sweeps],[65,15]);
   for(const frame of [prefill,decodeAllAccepted,decodeAllRejected]) {
     const bytes=frame.rows*segmentRowBytes+frame.sweeps*16;
     assert.equal(frame.windowsToLinuxBytes,bytes);
@@ -80,6 +81,22 @@ test('one duplex WAN link carries one raw frame per direction independent of loc
   for(const n of [0,4097,'8192',1048561,1048576]) assert.throws(()=>gpuPlan(n),/prompt length/);
 });
 
+test('default GPU policy follows session capacity without overriding explicit requests',()=>{
+  const four={draftMode:'adaptive',policy:'fixed-4',proposalLimit:4};
+  const three={draftMode:'fixed',policy:undefined,proposalLimit:3};
+  assert.deepEqual(gpuDraftSelection(),four);
+  assert.deepEqual(gpuDraftSelection('fixed-4'),four);
+  assert.deepEqual(gpuDraftSelection(undefined,{resident:'adaptive'}),four);
+  assert.deepEqual(gpuDraftSelection(undefined,{resident:'fixed'}),three);
+  assert.deepEqual(gpuDraftSelection(undefined,{supported:false}),three);
+  assert.deepEqual(gpuDraftSelection('fixed'),three);
+  assert.deepEqual(gpuDraftSelection('adaptive'),{draftMode:'adaptive',policy:undefined,proposalLimit:7});
+  for(const policy of ['history','marginal','prefix-replay','fixed-3','fixed-5','fixed-6','fixed-7'])
+    assert.equal(gpuDraftSelection('adaptive',{policy}).policy,policy);
+  assert.throws(()=>gpuDraftSelection('fixed-4',{supported:false}),/upgraded worker/);
+  assert.throws(()=>gpuDraftSelection('fixed-4',{policy:'marginal'}),/one draft/);
+});
+
 test('GPU mode selection budgets the negotiated rollback depth on every recurrent layer',()=>{
   assert.equal(gpuDraftMode(), 'adaptive');
   assert.equal(gpuDraftMode(undefined,false),'fixed');
@@ -87,9 +104,13 @@ test('GPU mode selection budgets the negotiated rollback depth on every recurren
   assert.throws(()=>gpuDraftMode('adaptive',false),/upgraded worker/);
   for(const mode of ['auto','',null,3,true]) assert.throws(()=>gpuDraftMode(mode),/--draft/);
   const current=gpuPlan(16384,2,'mxfp4',[9,9,10],4096);
+  const adaptive=gpuPlan(16384,2,'mxfp4',[9,9,10],4096,16,'adaptive');
   const fixed=gpuPlan(16384,2,'mxfp4',[9,9,10],4096,16,'fixed');
-  assert.deepEqual([current.draftMode,current.maxDraft,current.prefillRows,current.wan.decodeAllAccepted.sweeps],
-    ['adaptive',7,16,512]);
+  assert.deepEqual(current,gpuPlan(16384,2,'mxfp4',[9,9,10],4096,16,'fixed-4'));
+  assert.deepEqual(current.sites,adaptive.sites);
+  assert.deepEqual([current.draftPolicy,current.proposalLimit,current.maxDraft,current.prefillRows,current.wan.decodeAllAccepted.sweeps],
+    ['fixed-4',4,7,16,819]);
+  assert.deepEqual([adaptive.draftMode,adaptive.maxDraft,adaptive.wan.decodeAllAccepted.sweeps],['adaptive',7,512]);
   assert.deepEqual([fixed.draftMode,fixed.maxDraft,fixed.prefillRows,fixed.wan.decodeAllAccepted.sweeps],
     ['fixed',3,16,1024]);
   const state=p=>p.sites.windows.targetStateBytes+p.sites.linux.targetStateBytes;
@@ -174,4 +195,30 @@ test('invalid GPU site options and extra listeners fail before startup',()=>{
   invalidLinux({extra:true});
   for(const key of ['bind','advertise']) for(const port of [0,65536,0.5,'9000',null,undefined])
     invalidLinux({[key]:{host:'127.0.0.1',port}});
+});
+
+test('every live split gives each GPU and each site consecutive routed layers',()=>{
+  // Alpha.11 predates the exported profile list.
+  for(const profile of models.gpuProfiles??['iq2','mxfp4']) for(const count of [1,2]) {
+    let splits=0;
+    const fixed=count===1||profile==='iq2';
+    for(let w=1;w<28;w++) for(let n=1;n<=(count===1?1:27-w);n++) {
+      const counts=count===1?[w,28-w]:[w,n,28-w-n];
+      const layout=()=>models.gpuLayout(count,profile,counts);
+      if(fixed?w!==14:w>14) {
+        assert.throws(layout,/cached Windows and Linux shard assignments/);
+        continue;
+      }
+      // A worker touching both the first and last seven-layer shards needs four files.
+      if(w<7&&(w+n<7||w+n>21)) {
+        assert.throws(layout,/more than three GGUF files/);
+        continue;
+      }
+      const parts=layout();
+      assert.deepEqual(parts.map(g=>g.blocks.length),counts);
+      assert.deepEqual(parts.flatMap(g=>g.blocks),routed);
+      splits++;
+    }
+    assert.equal(splits,count===1?1:fixed?13:222,profile+' with '+count+' Linux GPUs');
+  }
 });
