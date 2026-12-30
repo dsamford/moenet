@@ -950,8 +950,11 @@ export async function joinServer(opts,{receiveFiles=receiveLayers,receiveLayer=r
       await put(socket,{held,want,devices});
       const {assigned}=await get(read,600000);
       heldRange(assigned,true);
+      const requested=tailSync?[]:want;
+      if(requested&&(assigned.length!==requested.length||assigned.some((p,i)=>p!==requested[i])))
+        throw Error('Coordinator changed the requested layer range');
       log('Assigned layers '+layerRange(assigned)+'. Receiving the files that are missing here.');
-      result=await receiveLayer(socket,read,dir,{profile},progress());
+      result=await receiveLayer(socket,read,dir,{profile,assigned,held},progress());
       log('Synchronized '+id+'. Received '+result.transferredBytes+' bytes. Reused '+result.reusedBytes+'.');
     } else if(cacheOnly) {
       cache=await prepare(cfg,model.head,reviewEnabled,tail);

@@ -23,7 +23,7 @@ async function placeholder(path,bytes) {
 import assert from 'node:assert/strict';
 import {createHash} from 'node:crypto';
 import {once} from 'node:events';
-import {copyFile,mkdir,mkdtemp,open,readFile,readdir,rename,rm,truncate,unlink,writeFile} from 'node:fs/promises';
+import {copyFile,link,mkdir,mkdtemp,open,readFile,readdir,rename,rm,truncate,unlink,writeFile} from 'node:fs/promises';
 import {createConnection,createServer} from 'node:net';
 import {tmpdir} from 'node:os';
 import {join} from 'node:path';
@@ -303,6 +303,14 @@ test('an optional download resumes, uses only pinned names and rejects other byt
   damage=true;
   await assert.rejects(get([6]),/checksum/);
   assert.ok(!(await readdir(to)).some(f=>f.startsWith('layer-07')));
+  // Never truncate or append to a different file via a linked partial.
+  const keep=join(root,'keep'),partial=join(to,layerFile(6)+'.partial');
+  await writeFile(keep,'untouched');
+  await link(keep,partial);
+  const calls=asked.length;
+  await assert.rejects(get([6]),/Unsafe transfer file/);
+  assert.equal(asked.length,calls);
+  assert.equal(await readFile(keep,'utf8'),'untouched');
   for(const url of ['http://example.test/','https://user:pw@example.test/']) await assert.rejects(get([6],url),/https/);
 });
 
@@ -336,8 +344,16 @@ test('the coordinator sends single layer files and nothing that the worker alrea
   await assert.rejects(sendLayerFiles(null,null,dir,{profile:'iq2',parts:[1],index}),/license/);
   await writeFile(join(dir,license),text);
   const size=parts=>sum(parts.map(i=>index.layers[i].bytes));
+  await assert.rejects(run([20,21],{assigned:[21]}),/assigned layers/);
+  await assert.rejects(run([21],{assigned:[20,21]}),/assigned layers/);
   assert.deepEqual(await run([20,21]),{parts:[20,21],transferredBytes:size([20,21]),reusedBytes:0});
   assert.deepEqual((await readdir(to)).sort(),[license,'layer-21.gguf','layer-22.gguf','layers.json'].sort());
+  const indexFile=join(to,'layers.json'),goodIndex=await readFile(indexFile);
+  await writeFile(indexFile,'wrong profile');
+  await assert.rejects(run([19]),/Existing layer index/);
+  assert.ok(!(await readdir(to)).includes('layer-20.gguf'));
+  await writeFile(indexFile,goodIndex);
+  assert.equal((await run([21],{assigned:[20,21],held:[20]})).transferredBytes,0);
   // Two layers more: only those two are sent.
   assert.deepEqual(await run([18,19,20,21]),{parts:[18,19,20,21],transferredBytes:size([18,19]),reusedBytes:size([20,21])});
   for(const i of [18,19,20,21]) assert.deepEqual(await readFile(join(to,layerFile(i))),await readFile(join(dir,layerFile(i))));

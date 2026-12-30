@@ -36,9 +36,9 @@ PINNED = {
     DEPS / f"{NODE}-linux-x64.tar.xz": "d60acfe00a2932254bb0ad20e01b0d74397a0875595de719654b214f4b03f307",
     DEPS / OPENSSL: "1359ca71bb15cabd8104a0421eaf88af72e3fbaec56c8789fcb28678908e9a12",
     CACHE / "llama/ggml-vulkan.dll": "ddc60c5606c6018e32703955d93fe917952d634b434ca2e53d364125042e34a3",
-    CACHE / "linux-bundle-return/moenet-segment": "4ea44179854bf7479f33fb5a321d9716f830439b6c71ccc06f02ac18cee7a0b6",
-    CACHE / "linux-bundle-return/moenet-decode": "2feb8d096c0e4824a5443005140989fa8379c826f8784556bc7ce390b1e10a2b",
-    CACHE / "linux-bundle-return/moenet-vulkan-info": "a5d3ed9b4e850157d55d85af2a56797bc243412f7fed5b43d4d73c638772c5c9",
+    CACHE / "linux-bundle-return/moenet-segment": "000a2cf50f38224e919a3d1f6b4bebd7381a594069644dcfc0682005735c16bb",
+    CACHE / "linux-bundle-return/moenet-decode": "9105e1c45702eb4a2b758ca6d1b7aaf749e653067e3761fd11852f735f913a75",
+    CACHE / "linux-bundle-return/moenet-vulkan-info": "6ebde4b9fd2357a011477928851447e0e0181d119211ac860036d3ee604408d0",
     # Any machine can reproduce these with runtime/backend/build-linux.sh.
     LINUX_NATIVE / "moenet-segment-native": "c361ef34204e1f9d0815ddcecc833c282b48615078a64e69d07c99bf6069bac3",
     LINUX_NATIVE / "moenet-native-check": "14b55ac5964c59acdbd622af3c1118dced9e7b7a9aa03be2cbcb34dfd524965c",
@@ -60,6 +60,7 @@ NATIVE_BUILD = ("moenet-segment-native.exe", "moenet-native-check.exe", "moenet_
 REQUIRED = {
     "LICENSE", "THIRD_PARTY_NOTICES.md", "package.json", "docs/gpu-quickstart.md", "docs/late-shaders.md",
     "docs/native-windows.md", "docs/native-backends.md", "docs/native-sycl.md", "docs/linux-vulkan.md", "docs/mi50.md", "docs/layer-files.md",
+    "docs/elastic-host.md", "docs/mixed-gpu-placement.md",
     "packaging/moenet.cmd", "packaging/moenet", "runtime/text.mjs", "runtime/wan.mjs",
     "tools/compare-text.mjs", "tools/native-long.mjs", "tools/native-parity.mjs",
     "tools/paired-long.json", "tools/residential.json", "results/native-stage-16384.json",
@@ -105,9 +106,15 @@ def snapshot(oid):
         raise SystemExit("Source snapshot does not match the regular file allowlist")
     # The quickstart becomes the package README. Keep the native guides next
     # to each other and adjust their links back to the relocated quickstart.
-    files["README.md"] = files.pop("docs/gpu-quickstart.md").replace(b"](native-", b"](docs/native-").replace(b"](layer-files.md", b"](docs/layer-files.md").replace(b"](mi50", b"](docs/mi50")
-    for guide in ("docs/native-windows.md", "docs/native-backends.md", "docs/native-sycl.md", "docs/linux-vulkan.md", "docs/mi50.md", "docs/wan-cost.md"):
+    files["README.md"] = files.pop("docs/gpu-quickstart.md")
+    for guide in sorted(path for path in files if path.startswith("docs/") and path.endswith(".md")):
+        files["README.md"] = files["README.md"].replace(b"](" + Path(guide).name.encode(), b"](" + guide.encode())
         files[guide] = files[guide].replace(b"](gpu-quickstart.md", b"](../README.md")
+    # Keep references to source-only material pinned to the release commit.
+    for page in ("gpu-placement.md", "expert-layers.md", "gpu-sites.md"):
+        local = b"](" + page.encode()
+        remote = f"](https://github.com/dsamford/moenet/blob/{oid}/docs/{page}".encode()
+        files["docs/mixed-gpu-placement.md"] = files["docs/mixed-gpu-placement.md"].replace(local, remote)
     files["notices/LICENSE-llama.cpp"] = (LLAMA / "LICENSE").read_bytes()
     for name in ("jsonhpp", "shaderc"):
         files[f"notices/LICENSE-{name}"] = (LLAMA / f"licenses/LICENSE-{name}").read_bytes()
