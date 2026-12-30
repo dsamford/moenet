@@ -9,11 +9,12 @@ import {setTimeout as delay} from 'node:timers/promises';
 import {deviceMemory} from '../runtime/wan/gpu-memory.mjs';
 import {nativeInventory,nativeWorker} from '../runtime/wan/gpu-native.mjs';
 import {gpuBin,installRoot,bundleFile} from '../runtime/wan/gpu-bin.mjs';
-import {startServer,joinServer,watchElastic,control,defaultState,defaultPort} from './gpu-registration.mjs';
+import {startServer,joinServer,shareFolder,watchElastic,control,defaultState,defaultPort} from './gpu-registration.mjs';
 import {setupMain} from './gpu-setup.mjs';
 import {defaultGpuPipeline} from '../runtime/wan/lanes.mjs';
 import {runSite} from './gpu-sites.mjs';
 import {layerHelp,layersMain} from './gpu-layers.mjs';
+import {followFetch} from './gpu-share.mjs';
 import {reportMain} from './gpu-report.mjs';
 import {defaultGpuPolicy,gpuDraftSelection} from './gpu-plan.mjs';
 
@@ -61,6 +62,9 @@ const help=[
   layerHelp,
   '  --worker, --join accept --layers FIRST-LAST to keep that range here instead of the planned one. --full-cache keeps all 28.',
   '  --windows-device and --linux-devices are older names of --coordinator-device and --worker-devices. They say nothing about the operating system.',
+  '  fetch CODE --model flash|iq2|mxfp4|mxfp4-q8 [--parts all | spine,mtp,1-12,tail] --model-dir DIR [--max-mbps N] [--layout-sha256 HEX]',
+  '              gets model files from an enrolled worker that shares them. Each file is checked against the pinned SHA-256. Repeat the command to continue, --cancel to stop.',
+  '  --worker --share-model DIR [--max-mbps N] [--layout-sha256 HEX] lets this worker\'s coordinator read the known model files in DIR until you stop it. Runs beside --worker for inference.',
   '  Before its first session a native card runs a short self-test, unless this release was tested with the same card, driver version and library. The result is kept in --state.',
   '  --coordinator-device Vulkan0,Vulkan1 uses more coordinator GPUs. The first one also runs the decoder. Needs layer files on both sites.',
   '  inventory | verify | setup --help',
@@ -109,14 +113,14 @@ async function main([command,...args]) {
     report:['state','compare','json'],
     '--server':['peer-links','layer-ms','wan-format','lan-format','bind-internal','bind-external','local-peer','internet-peer','no-report','backend','experts','bind','port','profile','vram-limit','model-dir','head','windows-device','state'],
     '--join':['peer-links','peer-address','peer-listen','bind-internal','bind-external','local-peer','internet-peer','no-report','backend','experts','port','hostname','pin','linux-devices','profile','vram-limit','model-dir','state','layers','sync-only','allow-inference'],
-    '--worker':['peer-links','peer-address','peer-listen','auto-gpus','layers','bind-internal','bind-external','local-peer','internet-peer','no-report','backend','experts','tail','full-cache','resident','cache-only','layer-ms','profile','vram-limit','model-dir','state','sync-only','allow-inference'],
+    '--worker':['share-model','max-mbps','layout-sha256','peer-links','peer-address','peer-listen','auto-gpus','layers','bind-internal','bind-external','local-peer','internet-peer','no-report','backend','experts','tail','full-cache','resident','cache-only','layer-ms','profile','vram-limit','model-dir','state','sync-only','allow-inference'],
     run:['wan-format','lan-format','return','tokens','output-tokens','extended-handover','replay-prefix','out','reference','pipeline','rows','draft','warm-up','no-warm-up','with','without','state'],watch:['state'],list:['state'],stop:['state'],
-    release:['state'],approve:['state'],deny:['state'],revoke:['state'],
+    fetch:['model','parts','model-dir','max-mbps','layout-sha256','cancel','state'],release:['state'],approve:['state'],deny:['state'],revoke:['state'],
     check:['config','tokens','output-tokens','pipeline','rows','draft'],describe:['config','tokens','output-tokens','pipeline','rows','draft'],execute:['config','tokens','output-tokens','out','reference','pipeline','rows','draft','warm-up','no-warm-up']
   };
   if(!Object.hasOwn(commands,command)) throw Error('Unknown command. Run --help');
-  const files=command==='report',positional=files||['--join','release','approve','deny','revoke','run'].includes(command);
-  const options=Object.fromEntries(commands[command].map(k=>[k,{type:['auto-gpus','peer-links','extended-handover','tail','full-cache','sync-only','allow-inference','warm-up','no-warm-up','cache-only','resident','no-report','compare','json'].includes(k)?'boolean':'string',multiple:['local-peer','internet-peer','with','without'].includes(k)}]));
+  const files=command==='report',positional=files||['--join','fetch','release','approve','deny','revoke','run'].includes(command);
+  const options=Object.fromEntries(commands[command].map(k=>[k,{type:['auto-gpus','peer-links','extended-handover','tail','full-cache','sync-only','allow-inference','warm-up','no-warm-up','cache-only','resident','no-report','compare','json','cancel'].includes(k)?'boolean':'string',multiple:['local-peer','internet-peer','with','without'].includes(k)}]));
   // The older names stand for the two roles, not for an operating system.
   for(const [alias,key] of Object.entries(roleNames)) if(options[key]) options[alias]=options[key];
   const {values:v,positionals}=parseArgs({args,options,allowPositionals:positional});
@@ -135,6 +139,12 @@ async function main([command,...args]) {
     for(const sig of ['SIGINT','SIGTERM']) process.once(sig,()=>void server.close());
     return;
   }
+  if(command==='--worker'&&v['share-model']!==undefined) {
+    const extra=Object.keys(v).filter(k=>!['share-model','max-mbps','layout-sha256','state','bind-internal','bind-external'].includes(k));
+    if(extra.length) throw Error('--share-model is a separate program. Start it without --'+extra.join(', --')+', beside the worker for inference');
+    return shareFolder(v);
+  }
+  if(command==='--worker'&&(v['max-mbps']!==undefined||v['layout-sha256']!==undefined)) throw Error('--max-mbps and --layout-sha256 need --share-model');
   if(command==='--worker'&&v['auto-gpus']) return watchElastic(v);
   if(command==='--join'||command==='--worker') return joinServer({...v,join:positionals[0]});
   if(['describe','check','execute'].includes(command)) return runSite({...v,[command]:true});
@@ -150,6 +160,12 @@ async function main([command,...args]) {
     }
   }
   const id=positionals[0]?.toLowerCase();
+  if(command==='fetch') {
+    if(!v.cancel&&(!v.model||!v['model-dir'])) throw Error('fetch needs --model and --model-dir');
+    console.log(await control(state,{command,id,model:v.model,parts:v.parts,dir:v['model-dir']&&resolve(v['model-dir']),pin:v['layout-sha256'],maxMbps:v['max-mbps'],cancel:v.cancel}));
+    if(!v.cancel) await followFetch(()=>control(state,{command:'list'}));
+    return;
+  }
   const result=await control(state,{command,id,with:v.with?.map(x=>x.toLowerCase()),without:v.without?.map(x=>x.toLowerCase()),tokens:v.tokens&&Number(v.tokens),pipeline:v.pipeline,rows:v.rows,warmup:v['no-warm-up']?false:v['warm-up'],
     returnMode:v.return,wanFormat:v['wan-format'],lanFormat:v['lan-format'],...experiment(v.draft,v['replay-prefix']&&resolve(v['replay-prefix'])),extendedHandover:v['extended-handover'],outputTokens:v['output-tokens']===undefined?undefined:Number(v['output-tokens']),
     out:v.out&&resolve(v.out),reference:v.reference&&resolve(v.reference)});

@@ -107,7 +107,7 @@ async function fill(handle,buffer,position) {
   }
 }
 
-async function small(path) {
+export async function readSmall(path) {
   const file=await regular(path);
   if(!file) return null;
   try {
@@ -160,8 +160,8 @@ export async function cacheReceipt(files) {
 export async function prepareCache(config,head,flexible=false,tail=false) {
   if(tail&&!nativeExperts(config.profile)) throw Error('Tail cache requires MXFP4');
   const start=performance.now(),root=await directory(config.dir,false);
-  const raw=await small(join(root,manifestName));
-  const license=await small(join(root,licenseName));
+  const raw=await readSmall(join(root,manifestName));
+  const license=await readSmall(join(root,licenseName));
   const linuxCount=config.linuxDevices.length,profile=config.profile;
   const {manifest,banks}=decodeManifest(raw,license,checkLayout,{linuxCount,profile});
   const windows=config.site==='windows';
@@ -352,7 +352,7 @@ function selection({profile,parts,tail},index=layerIndex(profile)) {
 export async function sendLayerFiles(socket,read,dir,{profile,parts,tail=false,index,licenseSha=licenseHash},onProgress) {
   const files=selection({profile,parts,tail},index);
   const io=channel(socket,read),root=await directory(dir,false);
-  const license=await small(join(root,licenseName));
+  const license=await readSmall(join(root,licenseName));
   if(!license||digest(license).toString('hex')!==licenseSha) throw Error('Missing or unexpected Mistral license in '+dir);
   if(tail&&!index) await prepareGpuTail(root,profile);
   const raw=Buffer.from(JSON.stringify({profile,index:indexDigest(profile).toString('hex'),parts,tail}));
@@ -380,10 +380,10 @@ export async function receiveLayerFiles(socket,read,dir,{profile,index,assigned,
   if(assigned&&(offer.parts.some(p=>!assigned.includes(p))||
      assigned.some(p=>!held.includes(p)&&!offer.parts.includes(p))))
     throw Error('Transfer does not match the assigned layers');
-  const root=await directory(dir,true),existingIndex=await small(join(root,indexName));
+  const root=await directory(dir,true),existingIndex=await readSmall(join(root,indexName));
   if(existingIndex&&!existingIndex.equals(Buffer.from(indexText(profile))))
     throw Error('Existing layer index differs from coordinator');
-  const notice=await small(join(root,licenseName));
+  const notice=await readSmall(join(root,licenseName));
   if(notice&&!notice.equals(license)) throw Error('Existing Mistral license differs from coordinator');
   if(!notice) await publishSmall(join(root,licenseName),license);
   const {transferredBytes,reusedBytes}=await transfer(io,root,null,files,receiveBank,onProgress);
@@ -426,8 +426,8 @@ export async function sendLayers(socket,read,dir,verify=checkLayout,onProgress,o
   const tag=transferTag(options);
   const io=channel(socket,read);
   const root=await directory(dir,false);
-  const raw=await small(join(root,manifestName));
-  const license=await small(join(root,licenseName));
+  const raw=await readSmall(join(root,manifestName));
+  const license=await readSmall(join(root,licenseName));
   const {manifest,banks}=decodeManifest(raw,license,verify,options);
   if(options?.tailSync) await prepareGpuTail(root,options.profile);
   const header=Buffer.alloc(12);
@@ -451,11 +451,11 @@ export async function receiveLayers(socket,read,dir,verify=checkLayout,onProgres
   const {manifest,banks}=decodeManifest(raw,license,verify,options);
   const root=await directory(dir,true);
   const manifestPath=join(root,manifestName),licensePath=join(root,licenseName);
-  const previous=await small(manifestPath);
+  const previous=await readSmall(manifestPath);
   if(options?.tailSync&&!previous) throw Error('Sync the base model before the GPU tail');
   if(previous&&!isDeepStrictEqual(JSON.parse(previous),manifest))
     throw Error('Existing V4 manifest differs from coordinator');
-  const notice=await small(licensePath);
+  const notice=await readSmall(licensePath);
   if(notice&&!notice.equals(license)) throw Error('Existing Mistral license differs from coordinator');
   if(!notice) await publishSmall(licensePath,license);
   const result=await transfer(io,root,manifest,banks,receiveBank,onProgress);
