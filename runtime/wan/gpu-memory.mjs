@@ -12,7 +12,7 @@ export function pciAddress(value) {
 
 async function nvidia() {
   const bin=process.platform==='win32'?join(process.env.SystemRoot,'System32','nvidia-smi.exe'):'/usr/bin/nvidia-smi';
-  const {stdout}=await promisify(execFile)(bin,['--query-gpu=pci.bus_id,memory.free','--format=csv,noheader,nounits'],
+  const {stdout}=await promisify(execFile)(bin,['--query-gpu=pci.bus_id,memory.free,pci.device_id','--format=csv,noheader,nounits'],
     {windowsHide:true,timeout:5000});
   return stdout;
 }
@@ -29,12 +29,15 @@ async function identity(bus) {
 export async function deviceMemory(info,{smi=nvidia,read=sysfs,pciId=identity,platform=process.platform}={}) {
   const devices=info.devices;
   if(!Array.isArray(devices)) throw Error('Missing Vulkan inventory');
-  const counters=new Map();
+  const counters=new Map(),ids=new Map();
   if(devices.some(g=>/NVIDIA/i.test(g.name)&&pciAddress(g.deviceId))) {
     try {
       for(const line of (await smi()).trim().split(/\r?\n/)) {
-        const [id,mib,...extra]=line.split(',').map(s=>s.trim()),bus=pciAddress(id);
+        const [id,mib,chip,...extra]=line.split(',').map(s=>s.trim()),bus=pciAddress(id);
         if(!bus||extra.length) continue;
+        // The device is in the upper half and the vendor in the lower half.
+        const m=/^0x([a-f0-9]{4})([a-f0-9]{4})$/i.exec(chip??'');
+        if(m) ids.set(bus,(m[2]+':'+m[1]).toLowerCase());
         // Duplicate physical ids (including some virtual partitions) are ambiguous.
         counters.set(bus,counters.has(bus)||!/^\d+$/.test(mib)?null:Number(mib)*2**20);
       }
@@ -45,6 +48,7 @@ export async function deviceMemory(info,{smi=nvidia,read=sysfs,pciId=identity,pl
     if(bus&&platform==='linux') try {
       g.pciId=await pciId(bus);
     } catch { /* A container can hide it. A card that needs it is then refused. */ }
+    else if(ids.has(bus)) g.pciId=ids.get(bus);
     let driverFreeBytes,source='vulkan';
     if(bus&&/NVIDIA/i.test(g.name)) {
       driverFreeBytes=counters.get(bus);
