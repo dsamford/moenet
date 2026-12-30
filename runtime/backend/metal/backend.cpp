@@ -115,20 +115,18 @@ struct mnb_device {
     void product(way by, const mat &w, const acts &a, uint32_t rows, float *y, uint32_t stride) {
         const product_args p{w.k, a.sb, a.sr, a.db, a.dr, stride};
         const std::initializer_list<const void *> buffers = {w.code, w.scale, a.code, a.d, y};
-        if (by == way::tensor || (by == way::simd && rows % 8 == 0)) {  // one simdgroup per tile of 64 outputs
-            const uint32_t each = rows % 16 == 0 ? 16 : rows % 8 == 0 ? 8 : 4;
-            const char *name = by == way::simd ? each == 16 ? "product_simd_16" : "product_simd_8"
-                                               : each == 16 ? "product_tensor_16" : "product_tensor_8";
-            run(name, p, buffers, w.n / T * 32, rows / each, 32);
+        if (by == way::tensor) {  // one simdgroup per tile of 64 outputs
+            const uint32_t each = rows % 16 ? 8 : 16;
+            run(each == 16 ? "product_tensor_16" : "product_tensor_8", p, buffers, w.n / T * 32, rows / each, 32);
             return;
         }
         const uint32_t each = rows % 8 == 0 ? 8 : rows % 4 == 0 ? 4 : rows % 2 == 0 ? 2 : 1;
-        const std::string name = std::string(by == way::baseline ? "product_int_" : "product_float_") + std::to_string(each);
+        const std::string name = std::string(by == way::baseline ? "product_int_" : "product_simd_") + std::to_string(each);
         items(name.c_str(), p, buffers, w.n, rows / each);
     }
     // Pair i multiplies expert ids[i] with input row i / share.
     void expert_product(way by, const experts &w, const uint32_t *ids, uint32_t pairs, uint32_t share, const acts &a, float *y) {
-        items(by == way::baseline ? "expert_int" : "expert_float",
+        items(by == way::baseline ? "expert_int" : "expert_simd",
               expert_args{w.k, w.n, share, (uint32_t) w.blob_bytes(), (uint32_t) w.code_bytes(), a.sb, a.sr, a.db, a.dr}, {w.data, ids, a.code, a.d, y}, w.n, pairs);
     }
     void dense_product(const float *w, uint32_t k, uint32_t n, const float *x, uint32_t rows, float *part, float *y, uint32_t stride) {
