@@ -16,7 +16,8 @@ const scheduler=[
   '    auto * res = get_gf_res_prev();\n    auto * gf  = res->get_gf();\n',
   'llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, llm_graph_type gtype, llama_memory_context_i * mctx, ggml_status & ret) {',
   '    GGML_ASSERT(n_outputs >= 1);\n\n    ggml_backend_sched_reset(sched.get());\n',
-  '        // reset the previous graph results to make sure that they won\'t be reused\n'
+  '        // reset the previous graph results to make sure that they won\'t be reused\n',
+  '    gf_res_prev_active = nullptr;\n\n    gf_res_reserve->set_max_nodes(max_nodes);\n'
 ];
 const members=['    ggml_backend_sched_ptr sched;\n'];
 const source=name=>readFileSync(new URL('../runtime/wan/'+name,import.meta.url),'utf8');
@@ -63,6 +64,8 @@ test('each row and output count keeps its own graph in one shared compute buffer
   assert.doesNotMatch(patched,/ggml_backend_sched_new\(/);
   // Reservations and memory updates invalidate the graphs not in use as well.
   assert.equal(patched.match(/^ +moenet_reset_graphs\(\);$/gm).length,2);
+  // A new reservation drops them, before it can replace the scheduler.
+  assert.match(patched,/moenet_graphs\.clear\(\);\s+moenet_graph_key = \{0, 0\};\s+gf_res_prev_active = nullptr;/);
   const guard=source('gpu-guard.hpp');
   assert.match(guard,/return requested_device\(\) && !\(value && \*value == '0'\);/);
   const env=(value,device='Vulkan0')=>nativeEnvironment(device,value===undefined?{}:{MOENET_ROW_GRAPHS:value},'linux').MOENET_ROW_GRAPHS;
