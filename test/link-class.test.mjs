@@ -55,6 +55,31 @@ test('peer lists survive, move a peer that is named again and refuse nonsense',(
   assert.throws(()=>peerLists({},{local:code,internet:code}),/both/);
 });
 
+test('mapped IPv4 addresses and equally specific peer overrides are consistent',()=>{
+  const ip='10.23.4.5',pin=code.repeat(4);
+  for(const mapped of ['::ffff:10.23.4.5','::ffff:a17:405','0:0:0:0:0:ffff:0a17:0405']) {
+    assert.equal(plainAddress(mapped),ip);
+    assert.equal(ownView({...near,remoteAddress:mapped,peers:peerLists({},{internet:ip})}).class,'internet');
+  }
+  const view=(local,internet)=>ownView({...near,remoteAddress:ip,codes:[code,pin],peers:peerLists({},{local,internet})});
+  for(const [a,b] of [[pin,code],['10.23.4.0/24','10.23.4.5/24']]) {
+    assert.equal(view(a,b).class,'internet');
+    assert.equal(view(b,a).class,'internet');
+  }
+  assert.equal(view(ip,'10.23.4.0/24').class,'local');
+});
+
+test('only compatible reasons for one site are accepted from a peer',()=>{
+  for(const kind of ['local','internet']) {
+    for(const reason of ['peer-override','bound-address','private-near','private-far','public-address','sites-differ','older-peer']) {
+      const view={class:kind,reason};
+      const valid=['peer-override','bound-address',...(kind==='local'?['private-near']:['private-far','public-address'])];
+      if(valid.includes(reason)) assert.deepEqual(readView(view),view);
+      else assert.throws(()=>readView(view),/Invalid link class/);
+    }
+  }
+});
+
 test('a bound address must belong to this machine',()=>{
   const cards={eth0:[{address:'192.168.1.2'}],eth1:[{address:'198.51.100.9'}]};
   assert.deepEqual(siteBindings({'bind-internal':'192.168.1.2','bind-external':'198.51.100.9'},cards),{internal:'192.168.1.2',external:'198.51.100.9'});

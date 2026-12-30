@@ -239,6 +239,7 @@ export function evidence(row,fixture,plan,owners,reference,policy=plan.draftPoli
   });
   if(policy==='prefix-replay') return {
     kind:'moenet-prefix-replay-v1',strictGpu:true,context:plan.context,modelSha256:plan.modelSha256,
+    returnMode:owners[0].returnHead?'head':'full',linkFormat,
     headSha256:headByModel(plan.modelSha256).sha256,promptSha256:sha(fixture.inputs.check),promptTokens,coverage,prefixes,
     prefillRows:plan.prefillRows,logitHashes,predictions:tokens,diagnostic:row.diagnostic
   };

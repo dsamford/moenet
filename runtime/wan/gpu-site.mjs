@@ -171,6 +171,9 @@ async function decide(channel,timeout) {
 // only after all local workers complete the same position and sequence.
 export async function startGpuListener(manifest,site,dir,open=launch,channel) {
   const recorder=channel?.recorder,shared=recorder&&channel.report?.peer===true;
+  // Coordinators predating link negotiation can only echo the TCP counters.
+  // Send the common schema so the worker can still verify its entire part.
+  const legacyLinkReport=shared&&channel.legacyLinkReport===true;
   const pool=await localWorkers(manifest,site,dir,false,open,recorder);
   const {endpoint,owners}=site;
   const timeout=endpoint.timeoutMs;
@@ -196,7 +199,7 @@ export async function startGpuListener(manifest,site,dir,open=launch,channel) {
     async function tcpEnd() {
       const before=await tcpBefore,now=before?await sampleTcp():null;
       const tcp=tcpSince(now,before);
-      recorder.link(1,0,{...meter.fields(),...(tcp&&{tcp})});
+      if(!legacyLinkReport||tcp) recorder.link(1,0,{...(!legacyLinkReport&&meter.fields()),...(tcp&&{tcp})});
       tcpBefore=null;
     }
     async function tcpStart() {
@@ -204,7 +207,7 @@ export async function startGpuListener(manifest,site,dir,open=launch,channel) {
       if(recorder.whole) await tcpEnd();
       await recorder.restart();
       recorder.links.delete('1>0');
-      if(channel.link) recorder.link(1,0,linkFields(channel.link));
+      if(channel.link&&!legacyLinkReport) recorder.link(1,0,linkFields(channel.link));
       meter.reset();
       tcpBefore=sampleTcp();
     }
@@ -510,21 +513,31 @@ export async function connectGpuSite(manifest,site,dir,open=launch,channel,depth
     return downlink(async()=>{
       // A reply can overtake the local write callback, never the request.
       const bytes=await sent;
-      let first,last,maxGap=0;
+      // A wrong format can mean a shorter frame. Reject it at the header
+      // instead of waiting for bytes a resident worker will never send.
+      function replyHeader(bytes) {
+        const {format:returned,head}=openHeader(bytes.subarray(0,16));
+        if(returned!==wireFormat) throw Error('Wrong link format in a reply');
+        if(!head.equals(raw)) throw Error('Wrong expert reply or sequence');
+        return head;
+      }
+      let first,last,maxGap=0,checked;
       const answer=await read(wireSize(info.rows,tail,wireFormat),false,timed?()=>{
         const now=performance.now();
         first??=now;
         if(last!==undefined) maxGap=Math.max(maxGap,now-last);
         last=now;
-      }:undefined,shared?isReportFrame:undefined);
+      }:undefined,bytes=>{
+        if(shared&&isReportFrame(bytes)) return true;
+        checked=replyHeader(bytes);
+        return false;
+      });
       if(shared&&isReportFrame(answer)) {
         peerPart=await takePart(readReportHeader(answer),read);
         throw Error('The other GPU site failed');
       }
       const received=timed?performance.now():0;
-      const {format:returned,head}=openHeader(answer.subarray(0,16));
-      if(returned!==wireFormat) throw Error('Wrong link format in a reply');
-      const reply=meter.unpack(head,answer.subarray(16),returned,tail);
+      const reply=meter.unpack(checked??replyHeader(answer),answer.subarray(16),wireFormat,tail);
       validateReply(raw,reply,info.downBytes);
       ledger.reply({...info,upBytes:bytes,downBytes:answer.length});
       if(timed) {

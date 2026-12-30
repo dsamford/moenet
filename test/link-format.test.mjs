@@ -188,7 +188,8 @@ test('a frame names its format, and unknown numbers and names are refused',()=>{
   assert.deepEqual(openHeader(late),{format:'float32',head:late});
   for(const bad of [[0x4d,0x46,0x31,3],[0x4d,0x46,0x31,0],[0x4d,0x46,0x33,1]]) assert.throws(()=>openHeader(Buffer.concat([Buffer.from(bad),Buffer.alloc(12)])),/Unknown link format/);
   assert.equal(linkFormat(undefined),'float32');
-  for(const bad of ['fp8','toString','']) assert.throws(()=>linkFormat(bad),/Choose float32, bf16, int8/);
+  for(const bad of ['fp8','toString','',null,['int8'],['float32'],{toString:'bf16'}])
+    assert.throws(()=>linkFormat(bad),/Choose float32, bf16, int8/);
   assert.deepEqual(peerFormats(undefined),['float32']);
   assert.deepEqual(peerFormats(['int8','int4-zstd']),['float32','int8']);
   for(const bad of ['int8',[1],Array(33).fill('int8')]) assert.throws(()=>peerFormats(bad));
@@ -251,6 +252,22 @@ test('sites compute on the rounded values, and the format changes between reques
     assert.equal(ledger.finished,false);
   }
   assert.equal(x.loads(),3);
+});
+
+test('wrong format or sequence fails on the header even if the peer leaves the socket open',async t=>{
+  for(const wrongFormat of [true,false]) {
+    const x=await pair(t,(site,index,frame)=>frame);
+    x.route.begin(profiles.loopback);
+    const {write}=x.down;
+    x.down.write=(b,done)=>{
+      const raw=Buffer.from(b.subarray(0,16));
+      if(wrongFormat) raw.set([0x4d,0x46,0x31,2]);
+      else raw.writeUInt32LE(2,4);
+      return write.call(x.down,raw,done);
+    };
+    const frame=Buffer.concat([head(8),Buffer.from(values(8*3*E).buffer)]);
+    await assert.rejects(limit(x.route.compute(frame),2000),wrongFormat?/Wrong link format/:/Wrong expert reply or sequence/);
+  }
 });
 
 test('a damaged packed reply and a lost peer end the request on both sites',async t=>{

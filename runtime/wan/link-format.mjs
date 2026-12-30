@@ -18,7 +18,7 @@ const numbers={float32:0,bf16:1,int8:2};
 export const linkFormats=Object.keys(numbers);
 export const packedFormats=linkFormats.filter(f=>f!=='float32');
 export function linkFormat(value='float32') {
-  if(!Object.hasOwn(numbers,value)) throw Error('Unknown link format. Choose '+linkFormats.join(', '));
+  if(typeof value!=='string'||!Object.hasOwn(numbers,value)) throw Error('Unknown link format. Choose '+linkFormats.join(', '));
   return value;
 }
 // What an authenticated peer says it can read. Names from a newer one are ignored.

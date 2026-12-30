@@ -16,9 +16,12 @@ export const reasonText=r=>words[r]??'unknown reason';
 
 // Dual-stack sockets write IPv4 as ::ffff:a.b.c.d. Link-local ones add a zone.
 export function plainAddress(text) {
-  const address=String(text??'').replace(/^::ffff:(?=\d+\.)/i,'').replace(/%.*$/,'');
+  const address=String(text??'').replace(/%.*$/,'');
   const family=isIP(address);
-  return family?new SocketAddress({address,family:'ipv'+family}).address:null;
+  if(!family) return null;
+  // Canonicalize first so hexadecimal and expanded IPv4-mapped forms
+  // match the same peer as a dotted IPv4 address.
+  return new SocketAddress({address,family:'ipv'+family}).address.replace(/^::ffff:(?=\d+\.)/i,'');
 }
 const family=address=>'ipv'+isIP(address);
 const privateRanges=new BlockList();
@@ -70,7 +73,9 @@ function override(lists,codes,address) {
       if(!range.check(address,family(address))) continue;
       weight=item.includes('/')?Number(bits):500;
     } else continue;
-    if(best===undefined||weight>best) [best,found]=[weight,name];
+    // A full pin and its prefix, or two spellings of the same subnet,
+    // can name the same peer on opposite lists. Resolve ties as internet.
+    if(best===undefined||weight>best||(weight===best&&name==='internet')) [best,found]=[weight,name];
   }
   return found;
 }
@@ -103,7 +108,12 @@ export function ownView({peers={local:[],internet:[]},codes=[],bindings={},local
   return Number.isFinite(rttMs)&&rttMs<=nearMs?{class:'local',reason:'private-near'}:{class:'internet',reason:'private-far'};
 }
 export function readView(value) {
-  if(!linkClasses.includes(value?.class)||!linkReasons.includes(value.reason)) throw Error('Invalid link class');
+  // Only a site's own view travels here. Agreement reasons such as
+  // sites-differ and older-peer are derived locally, after this exchange.
+  if(!linkClasses.includes(value?.class)||!(
+    explicit(value)||(value.class==='local'?value.reason==='private-near':
+      value.reason==='private-far'||value.reason==='public-address')
+  )) throw Error('Invalid link class');
   return {class:value.class,reason:value.reason};
 }
 // An operator's own choice, against what the automatic rule found.

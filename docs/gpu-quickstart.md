@@ -169,6 +169,8 @@ This command verifies the original three files first. It resumes an incomplete s
 
 ## Local networks and link formats
 
+These options require a source build newer than the alpha.12 packages. For `bf16` or `int8`, both sites must support the format. An alpha.12 peer can still exchange `float32` frames.
+
 Every connection counts as either local network or internet. The class only selects link settings. It never changes TLS, certificates or approval. Both sites work out the class for themselves, in this order:
 
 1. **Peer override.** `--local-peer` and `--internet-peer` name a worker by its code, an address or a subnet. Repeat the option for several peers. On a worker, the coordinator's code is its certificate pin or the pin's first 16 characters. Use this for a machine with one network card that serves both local and remote peers.
@@ -192,7 +194,7 @@ Both consoles print the class, the reason and which site decided. The run report
 ./moenet --worker --profile mxfp4 --allow-inference --cache-only --resident --local-peer SERVER_PIN
 ~~~
 
-Each peer option replaces its own list in the private `--state` directory, where it survives a restart. Use `--local-peer auto` or `--internet-peer auto` to empty one. An exact code comes before an address, an address before a subnet, and a small subnet before a larger one. The bound addresses are not saved. A container sees its own addresses, so name those.
+Each peer option replaces its own list in the private `--state` directory, where it survives a restart. Use `--local-peer auto` or `--internet-peer auto` to empty one. An exact code comes before an address, an address before a subnet, and a small subnet before a larger one. If equally specific aliases match opposite lists, the internet setting wins. The bound addresses are not saved. A container sees its own addresses, so name those.
 
 **Formats.** `--wan-format` applies to internet links and `--lan-format` to local ones. Set defaults with `--server` or choose per request with `run`. A new format needs no reload.
 

@@ -789,7 +789,7 @@ export async function joinServer(opts,{receiveFiles=receiveLayers,run=runSite,pr
       }
       const result=await run({config:file,execute:true,tokens:task.tokens},
         {socket,read,cache,choice,workers,layerCounts,returnMode,capacity,warmPrefix,rows,pipeline,draftMode,resident,rebalance:reviewEnabled?rebalance:undefined,
-          report:runReports(opts,state,accepted.report===1,true),link});
+          report:runReports(opts,state,accepted.report===1,true),link,legacyLinkReport:accepted.report===1&&accepted.link!==1});
       if(!result?.reload) break;
       if(!reviewEnabled) throw Error('Unexpected placement restart');
     }

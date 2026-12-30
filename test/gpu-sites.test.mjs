@@ -271,6 +271,19 @@ for(const config of [single,dual]) test('offline audit separates parity from cov
   const rounded=evidence(row,fixture,plan,owners,ref,undefined,'int8');
   assert.deepEqual([rounded.localParity,rounded.linkFormat,rounded.comparison.hashesComparable,rounded.comparison.tokensMatch],[null,'int8',false,true]);
   assert.match(rounded.comparison.reason,/different link format/);
+  // Replays preserve the precision and return path independently of a
+  // shared timing report. Both are needed when comparing target hashes.
+  for(const returnHead of [false,true]) {
+    const replayPlan=gpuPlan(16384,config.linuxDevices.length,'mxfp4',undefined,16,8,'adaptive',returnHead);
+    const replaySite=siteConfig({...config,profile:'mxfp4'},16384,16,{rows:8,draftMode:'adaptive',returnHead});
+    const replay={...row,k:'prefix-replay',diagnostic:{},network:{...row.network,
+      workers:replaySite.owners.map(o=>({...o,calls:batches.length}))}};
+    for(const format of [undefined,'bf16','int8']) {
+      const forced=evidence(replay,fixture,replayPlan,replaySite.owners,null,'prefix-replay',format);
+      assert.equal(forced.kind,'moenet-prefix-replay-v1');
+      assert.deepEqual([forced.linkFormat,forced.returnMode],[format??'float32',returnHead?'head':'full']);
+    }
+  }
   row.prefixes[190][2]='b'.repeat(64);
   assert.equal(check(ref).localParity,false);
   // 16-row hashes are expected to differ, so tokens alone are compared.
