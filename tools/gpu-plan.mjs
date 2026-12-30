@@ -7,6 +7,7 @@ import {batchRows,defaultRows,largestRows,maxRows,maxGpuDraft} from '../runtime/
 import {legacyPipeline,pipelineDepth} from '../runtime/wan/lanes.mjs';
 import {helloBytes} from '../runtime/wan/chain-protocol.mjs';
 import {mtp} from '../runtime/wan/decoder.mjs';
+import {runtimeReserve} from '../runtime/wan/gpu-cards.mjs';
 import {isNative,siteChoice} from '../runtime/wan/gpu-native.mjs';
 import {maxContext,routed,segmentRowBytes,headRowBytes} from '../runtime/wan/network.mjs';
 import {stageCap,stageContext} from './native-long.mjs';
@@ -41,6 +42,7 @@ function layerWeights(model) {
 // Memory of the GPU runtime around a native worker's own buffers. Measured with
 // HIP on an R9700: up to 656 MiB above the rest of this estimate. With CUDA on an
 // RTX 4090 under Linux up to 516 MiB above its own buffers. Unmeasured on Windows.
+// This is for a native worker of an unknown card. gpu-cards.mjs has each card's own.
 const nativeRuntimeBytes=768*2**20;
 
 function gpuBudget(index,{segments,blocks},context,model,weights,prefillRows,maxDraft,returnHead,native) {
@@ -68,7 +70,7 @@ function gpuBudget(index,{segments,blocks},context,model,weights,prefillRows,max
   // Each attention graph can reserve score scratch even when its worker
   // executes multiple contexts sequentially on a shared device.
   const oneScoreMatrixPerGraphBytes=(segments.length+Number(windows)+Number(tail))*context*prefillRows*16*4;
-  const runtimeBytes=native?nativeRuntimeBytes:0;
+  const runtimeBytes=native===true?nativeRuntimeBytes:native||0;
   const nominalVramBytes=32*2**30;
   return {
     index,segments,routedBlocks:blocks,
@@ -123,7 +125,7 @@ export function gpuPlan(tokens=full,linuxCount=1,profile='iq2',counts,outputCap=
   const context=stageContext(tokens,outputCap),prefillRows=plannedRows(rows,context);
   const maxDraft=gpuDraftMode(draftMode)==='adaptive'?maxGpuDraft:mtp.width;
   const weights=layerWeights(model);
-  const gpus=gpuLayout(linuxCount,profile,counts).map((part,i)=>gpuBudget(i,part,context,model,weights,prefillRows,maxDraft,returnHead,native[i]===true));
+  const gpus=gpuLayout(linuxCount,profile,counts).map((part,i)=>gpuBudget(i,part,context,model,weights,prefillRows,maxDraft,returnHead,native[i]));
   const prefillBatches=Math.ceil(tokens/prefillRows);
   // Optimistic and pessimistic bounds at the maximum verification width.
   // Adaptive runs can shorten drafts and request fewer rows.
@@ -216,7 +218,7 @@ export function chooseGpuLayout({tokens=full,profile='iq2',devices,outputCap=sta
   const allTimed=timed&&cards[0].layerMs!==undefined;
   let best,shortfall=Infinity,shortage;
   for(const layerCounts of candidateSplits(linuxCount,first,last)) {
-    const {sites}=gpuPlan(tokens,linuxCount,profile,layerCounts,outputCap,rows,draftMode,returnHead,cards.map(c=>isNative(c.worker)));
+    const {sites}=gpuPlan(tokens,linuxCount,profile,layerCounts,outputCap,rows,draftMode,returnHead,cards.map(c=>runtimeReserve(c.worker)));
     const budgets=[...sites.windows.gpus,...sites.linux.gpus];
     const placement=cards.map((card,i)=>{
       const {estimatedVramBytes}=budgets[i];

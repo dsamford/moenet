@@ -88,7 +88,19 @@ cp .cache/linux-native/{moenet-segment-native,libmoenet_hip.so} "$HOME/.cache/mo
 The Windows files come from `runtime/backend/cuda/build.ps1` with `-Out .cache\windows-native`. They are not pinned, like the
 other Windows files built by the maintainer. The packager checks that worker and library are recent enough.
 
-At run time the Linux files need glibc 2.34, libstdc++ and the ROCm 10.1 runtime. The library looks for it in `/opt/rocm/lib`
+**Old CPUs.** The native programs, the CPU reference and `moenet-vulkan-info` run on any x86-64 CPU. Until alpha.12 the reference and
+`moenet-vulkan-info` needed AVX2 and stopped with "Illegal instruction" without it, for example on the small Celeron and Pentium
+CPUs in many mining rigs. The reference gives the same bits as before. The Vulkan worker still needs AVX2, because llama.cpp does.
+`check-old-cpu.sh` runs the programs on an emulated CPU of 2008. Run it on the unpacked archive before a release:
+
+~~~bash
+bash runtime/backend/check-old-cpu.sh moenet-*-linux-x64/bin
+~~~
+
+`moenet-vulkan-info` comes from the [Vulkan build](linux-vulkan.md), so that one must be built again too, and both sets of
+SHA-256 values updated.
+
+At run time the Linux files need glibc 2.38, libstdc++ and the ROCm 10.1 runtime. The library looks for it in `/opt/rocm/lib`
 and `/opt/rocm/core-10.1/lib`, because the runtime package alone does not create the first. In a container with only
 `amdrocm-runtime10.1`, without a GPU, the library loaded. The Windows library contains the CUDA runtime.
 
