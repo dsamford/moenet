@@ -20,14 +20,18 @@ inline ggml_backend_dev_t requested_device() {
     static const auto device = []() -> ggml_backend_dev_t {
         const char *name = std::getenv("MOENET_STRICT_GPU");
         if (!name) return nullptr;
-        if (std::strncmp(name, "Vulkan", 6) != 0 || !name[6] ||
-            name[6 + std::strspn(name + 6, "0123456789")] != '\0') {
-            throw std::runtime_error("MOENET_STRICT_GPU requires a Vulkan device name");
+        size_t prefix=std::strncmp(name,"Vulkan",6)==0?6:0;
+#ifdef _WIN32
+        if(std::strncmp(name,"CUDA",4)==0 && std::getenv("MOENET_COORDINATOR_PCI")) prefix=4;
+#endif
+        if (!prefix || !name[prefix] || (name[prefix]=='0' && name[prefix+1]) ||
+            name[prefix + std::strspn(name + prefix, "0123456789")] != '\0') {
+            throw std::runtime_error("MOENET_STRICT_GPU requires an exact GPU device name");
         }
         auto *dev = ggml_backend_dev_by_name(name);
         if (!dev || ggml_backend_dev_type(dev) != GGML_BACKEND_DEVICE_TYPE_GPU ||
             std::strcmp(ggml_backend_dev_name(dev), name) != 0) {
-            throw std::runtime_error("requested discrete Vulkan device unavailable");
+            throw std::runtime_error("requested discrete GPU device unavailable");
         }
         return dev;
     }();

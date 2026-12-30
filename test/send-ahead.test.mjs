@@ -19,6 +19,15 @@ const check=({row,report,cap},name)=>{
 };
 const rights={always:()=>true,never:()=>false,third:i=>i%3!==0,fifth:i=>i%5!==4,runs:i=>(i>>3)%2===0};
 
+test('the simulated pipe drains discarded replies before starting a new chain',()=>{
+  const {submitted,row,report}=trace(pattern('1-4'),24,rights.never);
+  // Only two batches fit the seven-guess window. A fixed queue depth of
+  // four would submit the corrected chain before detecting the rejection.
+  assert.deepEqual(submitted.slice(0,4),[2,2,4,4]);
+  assert.equal(row.steps[1].discarded,1);
+  assert.equal(submitted.length,report.calls-Math.ceil(row.promptTokens/16));
+});
+
 test('every pattern and every place of the first wrong guess passes the checks',()=>{
   for(const name of ['1-2','1-1','1-4','3-3','2-2','6-1','1-6'])
     for(const [kind,right] of Object.entries(rights)) for(const length of [2,3,5,31,48]) for(const stop of ['cap','eog']) {

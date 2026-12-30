@@ -11,8 +11,10 @@ import {homedir,hostname,tmpdir} from 'node:os';
 import {join,relative,resolve} from 'node:path';
 import {createAuthority,createWorkerRequest,verifyWorkerRequest,approveWorker,installWorker} from './gpu-setup.mjs';
 import {siteConfig,gpuPlan,gpuRows,gpuDraftMode,gpuDraftSelection,localVramLimits,chooseGpuLayout} from './gpu-plan.mjs';
+import {qualitySuiteVersion,validateQualityCase} from './quality-cases.mjs';
 import {runSite,placementDevices,localWorkers} from './gpu-sites.mjs';
 import {peerWorkers,siteChoice,workerLabel,workerSummary} from '../runtime/wan/gpu-native.mjs';
+import {draftKernels,decoderDirectory} from '../runtime/wan/cuda-coordinator.mjs';
 import {reader} from '../runtime/wan/transport.mjs';
 import {residentSettings,checkReuse,reviewResident,chooseAfterUnload} from './gpu-benchmark.mjs';
 import {stageCap,stageContext} from './native-long.mjs';
@@ -24,7 +26,7 @@ import {sendLayers,receiveLayers,prepareCache} from '../runtime/wan/gpu-transfer
 import {gpuModel,gpuProfiles,nativeExperts} from '../runtime/wan/gpu-model.mjs';
 import {installRoot} from '../runtime/wan/gpu-bin.mjs';
 import {agree,describeLink,ownView,peerLists,readView,siteBindings} from '../runtime/wan/link-class.mjs';
-import {linkFormat,packedFormats,peerFormats} from '../runtime/wan/link-format.mjs';
+import {phaseFormats,packedFormats,peerFormats} from '../runtime/wan/link-format.mjs';
 import {spread} from '../runtime/wan/run-report.mjs';
 
 const enroll='moenet-enroll/1',work='moenet-worker/1',cachedWork='moenet-cache/1';
@@ -239,8 +241,14 @@ export async function startServer(opts,{sendFiles=sendLayers,run=runSite,probe=p
   const links={bindings,peers:await operatorPeers(state,opts)};
   // One format for each class of link. A run can choose others.
   const defaultFormats={wan:opts['wan-format'],lan:opts['lan-format']};
-  for(const f of Object.values(defaultFormats)) linkFormat(f);
+  for(const f of Object.values(defaultFormats)) phaseFormats(f);
   const workers=(await resolveLocal(local)).map(workerSummary);
+  const cuda=process.env.MOENET_COORDINATOR==='cuda';
+  if(cuda) {
+    if(profile!=='mxfp4'||workers[0]?.backend!=='cuda') throw Error('CUDA coordinator requires a native CUDA worker and MXFP4');
+    decoderDirectory(true);
+    draftKernels();
+  }
   if(!existsSync(tls)) await createAuthority(tls);
   const keys=await credentials(tls,'coordinator');
   const pin=sha(new X509Certificate(keys.cert).raw);
@@ -257,14 +265,15 @@ export async function startServer(opts,{sendFiles=sendLayers,run=runSite,probe=p
   const config=r=>({site:'windows',...budget,profile,dir,head,tls,windowsDevice,linuxDevices:r.linuxDevices,
     network:{server:{bind,advertise:r.linux.advertise}}});
   function status() {
-    return {bind,...(named.length&&{bindings}),localPeers:links.peers.local,internetPeers:links.peers.internet,pin,dir,profile,...budget,gpuWorkers:workers,pending:Array.from(pending.values(),p=>({...describe(p.request),ip:p.ip,expires:p.expires})),
+    return {bind,qualitySuite:qualitySuiteVersion,...(named.length&&{bindings}),localPeers:links.peers.local,internetPeers:links.peers.internet,pin,dir,profile,...budget,...(cuda&&{coordinator:'cuda',draftKernels:draftKernels()}),
+      gpuWorkers:workers,pending:Array.from(pending.values(),p=>({...describe(p.request),ip:p.ip,expires:p.expires})),
       workers:Array.from(members,([id,m])=>({...describe(m.request),status:live.get(id)?.status??'offline',
         allowInference:live.get(id)?.allowInference??false,cacheOnly:live.get(id)?.cacheOnly,
         resident:live.get(id)?.resident,tail:live.get(id)?.tail,gpuWorkers:live.get(id)?.workers,limits:live.get(id)?.limits,link:live.get(id)?.link,linkFormats:live.get(id)?.formats,rebalance:live.get(id)?.review,session:live.get(id)?.session,requests:live.get(id)?.requests,
         idleUntil:live.get(id)?.idleUntil,transfer:live.get(id)?.transfer,layerCounts:live.get(id)?.layerCounts,progress:live.get(id)?.progress,last:last.get(id)}))};
   }
 
-  async function command({command,id,tokens,out,reference,pipeline,rows:askedRows,draftMode:askedDraft,policy:askedPolicy,replay,warmup,returnMode:requestedReturn,wanFormat,lanFormat,extendedHandover=false,outputTokens=stageCap}) {
+  async function command({command,id,tokens,out,qualityCase,reference,pipeline,rows:askedRows,draftMode:askedDraft,policy:askedPolicy,replay,warmup,returnMode:requestedReturn,wanFormat,lanFormat,extendedHandover=false,outputTokens=stageCap}) {
     if(command==='list') return status();
     if(command==='stop') return 'Stopping registration server';
     if(!/^[a-f0-9]{16}$/.test(id)) throw Error('Use the complete 16-character worker code');
@@ -309,6 +318,7 @@ export async function startServer(opts,{sendFiles=sendLayers,run=runSite,probe=p
     const reuse=current?.status==='resident'&&running===id;
     if(!current?.allowInference||(!reuse&&(current.status!=='ready'||running)))
       throw Error('Need an idle worker started with --allow-inference and an idle coordinator');
+    validateQualityCase({qualityCase,tokens,outputTokens,extendedHandover,reference,replay});
     if(typeof extendedHandover!=='boolean'||(extendedHandover&&outputTokens<=stageCap))
       throw Error('Extended handover needs more than 16 output tokens');
     if(!current.extended&&outputTokens!==stageCap) throw Error('Upgrade both sites to alpha.6 for long output');
@@ -326,10 +336,10 @@ export async function startServer(opts,{sendFiles=sendLayers,run=runSite,probe=p
     if(returnMode==='head'&&(!current.tail||depth<=1))
       throw Error('Head return requires a resident MXFP4 worker with --tail and pipeline depth > 1');
     const kind=current.link?.class==='local'?'lan':'wan';
-    [wanFormat,lanFormat].forEach(f=>linkFormat(f));
-    const format=linkFormat({wan:wanFormat,lan:lanFormat}[kind]??defaultFormats[kind]);
-    if(!current.formats.includes(format)) throw Error('This worker cannot use link format '+format+
-      '. Upgrade it, or choose --'+kind+'-format float32');
+    [wanFormat,lanFormat].forEach(f=>phaseFormats(f));
+    const {name:format,prefill,decode}=phaseFormats({wan:wanFormat,lan:lanFormat}[kind]??defaultFormats[kind]);
+    for(const f of [prefill,decode]) if(!current.formats.includes(f))
+      throw Error('This worker cannot use link format '+f+'. Upgrade it, or choose --'+kind+'-format float32');
     const prime=warmup??current.session?.warmup??true;
     if(typeof prime!=='boolean') throw Error('Invalid warm-up setting');
     if(reuse) checkReuse(current.session,tokens,outputTokens,depth,prime,rows,draftMode);
@@ -341,7 +351,7 @@ export async function startServer(opts,{sendFiles=sendLayers,run=runSite,probe=p
     // request boundary, before any native frames use the new width.
     if(current.tail) current.session.returnMode=returnMode;
     current.status='starting';
-    current.start({tokens,out,reference,...(policy&&{policy,replay}),linkFormat:format,extendedHandover,pipeline:depth,rows,draftMode,'output-tokens':outputTokens,
+    current.start({tokens,out,reference,...(qualityCase&&{qualityCase}),...(policy&&{policy,replay}),linkFormat:format,extendedHandover,pipeline:depth,rows,draftMode,'output-tokens':outputTokens,
       ...(prime?{'warm-up':true}:{'no-warm-up':true})});
     return 'Starting '+id+' with '+tokens+' input tokens, '+rows+' rows per batch and up to '+depth+' batches in flight, '+format+' over the '+(kind==='lan'?'local network':'internet')+', '+(policy??draftMode)+' drafting';
   }

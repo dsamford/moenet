@@ -7,7 +7,7 @@ import {isDeepStrictEqual as same} from 'node:util';
 import {gpuProfiles,gpuModel,nativeExperts} from '../runtime/wan/gpu-model.mjs';
 import {peerWorkers} from '../runtime/wan/gpu-native.mjs';
 import {routed} from '../runtime/wan/network.mjs';
-import {wireSize} from '../runtime/wan/link-format.mjs';
+import {phaseFormats,wireSize} from '../runtime/wan/link-format.mjs';
 import {lookupProposal} from '../runtime/wan/wan-history.mjs';
 import {validatePrefixes} from './native-long.mjs';
 import {gpuRates} from './gpu-benchmark.mjs';
@@ -109,12 +109,12 @@ function exchanges(r,log) {
   const prefill=r.promptTokens/r.prefillRows;
   check(sessions.length===1&&/^[a-f0-9]{32}$/.test(sessions[0])&&frames.length===prefill+r.steps.length,
     'Supply the timing log for exactly one measured request');
-  const first=frames[0].seq;
+  const first=frames[0].seq,formats=phaseFormats(r.linkFormat);
   for(const [i,f] of frames.entries()) {
     const s=r.steps[i-prefill],rows=s?s.proposals.length+1:r.prefillRows;
     check(Number.isSafeInteger(first)&&first>0&&f.seq===first+i&&f.depth===r.pipeline&&
-      f.pos===(s?s.position:i*r.prefillRows)&&f.rows===rows&&f.bytes===wireSize(rows,false,r.linkFormat??'float32')&&
-      f.replyBytes===wireSize(rows,r.returnMode==='head',r.linkFormat??'float32'),'Unexpected frame order, size or position at exchange '+i);
+      f.pos===(s?s.position:i*r.prefillRows)&&f.rows===rows&&f.bytes===wireSize(rows,false,s?formats.decode:formats.prefill)&&
+      f.replyBytes===wireSize(rows,r.returnMode==='head',s?formats.decode:formats.prefill),'Unexpected frame order, size or position at exchange '+i);
     if(s) {
       check(f.inFlight===1&&[f.workerMs,f.writeMs,f.replyMs,f.tailMs].every(ms)&&
         f.tailMs<=f.replyMs&&f.workerMs+f.writeMs+f.replyMs<=s.ms+.01,
