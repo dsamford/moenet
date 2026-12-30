@@ -12,13 +12,14 @@ import {setTimeout as pause} from 'node:timers/promises';
 import {gpuHello,verifyGpuHello} from '../runtime/wan/chain-protocol.mjs';
 import {connectGpuSite,startGpuListener} from '../runtime/wan/gpu-site.mjs';
 import {heldRuns,layerFile,layerIndex} from '../runtime/wan/layer-files.mjs';
-import {headRowBytes,profiles,routed,segmentRowBytes} from '../runtime/wan/network.mjs';
+import {profiles} from '../runtime/wan/network.mjs';
 import {reader} from '../runtime/wan/transport.mjs';
 import {siteConfig} from '../tools/gpu-plan.mjs';
 import {RunReporter} from '../tools/gpu-report.mjs';
+import {calculator,frame} from './chain-fakes.mjs';
 
 process.env.MOENET_GPU_TIMING='0';
-const index=layerIndex('mxfp4-q8'),values=segmentRowBytes/4;
+const index=layerIndex('mxfp4-q8');
 const example=async site=>JSON.parse(await readFile(new URL('../examples/gpu-'+site+'.json',import.meta.url),'utf8'));
 const [windows,linux]=[await example('windows'),await example('linux')];
 const ids=n=>Array.from({length:n},(_,i)=>'Vulkan'+i);
@@ -30,29 +31,7 @@ function sites(boxes,layerCounts,options) {
   return [make('windows'),...all.map((_,i)=>make('linux',i+1))];
 }
 
-// One layer adds a number that depends on itself, the position and all rows
-// before. State is kept per position, so a rollback has to truncate it.
-function calculator(owner,{tail,onFrame}={}) {
-  const past=[];
-  return {pid:undefined,ready(){},close(){},async compute(frame) {
-    const field=frame.readUInt32LE(12),rows=frame.toString('latin1',0,4)==='MSG1'?field&0xffff:0,pos=field>>>16;
-    await onFrame?.({seq:frame.readUInt32LE(4),pos,rows,owner});
-    assert.equal(frame.readUInt32LE(8),owner.blocks[0]);
-    assert.ok(past.length>=pos,'gap');
-    past.length=pos;
-    const x=new Float32Array(new Uint8Array(frame.subarray(16)).buffer),out=Float32Array.from(x);
-    for(let row=0;row<rows;row++) {
-      const carry=(past.at(-1)??0)*.5+out[row*values];
-      past.push(carry);
-      for(const b of owner.blocks) for(let i=row*values;i<(row+1)*values;i+=97) out[i]=Math.fround(out[i]*.75+b*.01+carry*.001);
-    }
-    if(!tail) return Buffer.concat([frame.subarray(0,16),Buffer.from(out.buffer)]);
-    const short=new Float32Array(rows*headRowBytes/4);
-    for(let row=0;row<rows;row++) for(let i=0;i<headRowBytes/4;i++) short[row*headRowBytes/4+i]=out[row*values+i*3];
-    return Buffer.concat([frame.subarray(0,16),Buffer.from(short.buffer)]);
-  }};
-}
-async function socketPair(t,delayMs=0) {
+async function socketPair(t) {
   const server=createServer().listen(0,'127.0.0.1');
   await once(server,'listening');
   const other=once(server,'connection'),a=connect(server.address().port,'127.0.0.1');
@@ -60,12 +39,6 @@ async function socketPair(t,delayMs=0) {
   server.close();
   for(const s of [a,b]) {s.setNoDelay(true);s.on('error',()=>{});t.after(()=>s.destroy());}
   return [a,b];
-}
-function frame(seq,pos,rows,seed=1) {
-  const f=Buffer.alloc(16+rows*segmentRowBytes);
-  f.write('MSG1');f.writeUInt32LE(seq,4);f.writeUInt32LE(3,8);f.writeUInt32LE(pos*65536+rows,12);
-  for(let i=16,n=0;i<f.length;i+=4,n++) f.writeFloatLE(Math.sin(n*.37+pos+seed),i);
-  return f;
 }
 async function chain(t,boxes,counts,{returnHead=false,formats=[],beat=boxes.length>1,beating,report=false,whole=false,onFrame,depth=4}={}) {
   const dir=await mkdtemp(join(tmpdir(),'moenet-chain-'));
@@ -190,7 +163,7 @@ for(const [name,lost] of [['first',0],['last',1]]) for(const [when,at] of [['in 
   await assert.rejects(request(c.route));
   await c.recorder.conclude('failed',{error:Error('GPU site connection lost')});
   assert.equal(await c.route.report(c.recorder,5000),null);
-  await limitDone(c.listeners[1-lost].done);
+  await Promise.all(c.listeners.map(l=>limitDone(l.done)));
   await pause(100);
   const all=await c.reports(),kept=[all[0],all[2-lost]];
   for(const r of kept) {

@@ -20,6 +20,7 @@ const roundOtherMs=10,cardMs=2.5,defaultLayerMs=1,defaultMbps=100,defaultRttMs=5
 const tokensPerRound={3:3.2,4:3.5};
 // A longer chain has to earn its place, and a loaded one keeps it.
 export const worthwhile=.1;
+const cushion=512*2**20;
 
 const mbps=(bytes,rate)=>bytes*8/1000/(rate??defaultMbps);
 const total=list=>list.reduce((a,b)=>a+b,0);
@@ -57,7 +58,7 @@ const holds=(range,has)=>range.every(p=>has.has(p));
 // layerMs,worker}], held: [layers], download: may it fetch others}. A machine
 // also has {rttMs,upMbps,downMbps,link,format,tail}, seen from the coordinator.
 export function chooseChain({tokens,profile,outputCap=stageCap,rows,draftMode,policy,depth=defaultGpuPipeline,returnMode,
-  coordinator,machines,include=[],exclude=[],current,most=maxBoxes}) {
+  coordinator,machines,include=[],exclude=[],current,order,spare=false,most=maxBoxes}) {
   const model=gpuModel(profile),context=stageContext(tokens,outputCap),prefillRows=plannedRows(rows,context);
   const draft=gpuDraftSelection(draftMode,{policy}),k=draft.proposalLimit;
   const maxDraft=draft.draftMode==='adaptive'?maxGpuDraft:mtp.width,weights=layerWeights(model,true);
@@ -77,7 +78,9 @@ export function chooseChain({tokens,profile,outputCap=stageCap,rows,draftMode,po
   const usable=new Map([coordinator,...machines].map(m=>[m,new Set([...m.held,...(m.download?source:[])])]));
   const wantsHead=returnMode!=='full'&&nativeExperts(profile);
   const options=()=>({rows:prefillRows,tile:Math.min(k+1,outputCap),depth,k});
-  const prepared=[...chains(machines.filter(m=>!exclude.includes(m.id)),include.map(id=>byId.get(id)),most)].map(chain=>{
+  // A loaded session keeps its machines and their order.
+  const candidates=order?[order.map(id=>byId.get(id))]:[...chains(machines.filter(m=>!exclude.includes(m.id)),include.map(id=>byId.get(id)),most)];
+  const prepared=candidates.map(chain=>{
     const cards=[coordinator,...chain].flatMap((m,box)=>m.cards.map(c=>({...c,machine:m,box,budgetBytes:Math.min(c.freeBytes,c.vramLimitBytes??c.freeBytes)})));
     const head=wantsHead&&chain.at(-1).tail===true;
     // The least time that this chain can take, before its layers are known.
@@ -89,27 +92,34 @@ export function chooseChain({tokens,profile,outputCap=stageCap,rows,draftMode,po
 
   const found=[];
   let closest;
-  function place({chain,cards,head}) {
+  // With `spare`, keep a half-GiB cushion on every card if a split allows it.
+  const place=c=>(spare&&attempt(c,cushion))||attempt(c,0);
+  function attempt({chain,cards:all,head},less) {
+    const cards=all.map(c=>({...c,budgetBytes:Math.max(0,c.budgetBytes-less)}));
     const need=(i,start,count)=>{
       const segments=Array.from({length:count},(_,j)=>start+j);
       if(!holds(segments,usable.get(cards[i].machine))) return Infinity;
       return gpuBudget(i,{segments,blocks:segments.map(p=>routed[p])},context,model,weights,prefillRows,maxDraft,head,isNative(cards[i].worker),true).estimatedVramBytes;
     };
+    const absent=(i,start,count)=>Array.from({length:count},(_,j)=>start+j).filter(p=>!cards[i].machine.held.includes(p)).length;
     const {counts,closest:near}=chooseLayers(cards,()=>true,i=>cards[i].layerMs??defaultLayerMs,need);
     const list=counts??near;
     if(!list) return;
-    let start=0;
+    let start=0,fetch=0;
     const devices=cards.map(({machine,box,...c},i)=>{
+      fetch+=absent(i,start,list[i]);
       const estimatedVramBytes=need(i,start,list[i]);
       start+=list[i];
-      return {...c,machine:machine.id,box,estimatedVramBytes,spareBytes:c.budgetBytes-estimatedVramBytes};
+      const budgetBytes=c.budgetBytes+less;
+      return {...c,budgetBytes,machine:machine.id,box,estimatedVramBytes,spareBytes:budgetBytes-estimatedVramBytes};
     });
+    if(!counts&&less) return;
     if(!counts) {
       const short=devices.filter(d=>d.spareBytes<0),missing=total(short.map(d=>-d.spareBytes));
       if(!closest||missing<closest.missing) closest={missing,layerCounts:list,text:short.map(d=>(d.box?'machine '+d.machine:'coordinator')+' '+d.id+' short by '+(-d.spareBytes)+' bytes').join(', ')};
       return;
     }
-    return {ids:chain.map(m=>m.id),boxes:chain.map(m=>m.cards.map(c=>c.id)),layerCounts:counts,devices,returnMode:head?'head':'full',
+    return {ids:chain.map(m=>m.id),boxes:chain.map(m=>m.cards.map(c=>c.id)),layerCounts:counts,devices,fetch,returnMode:head?'head':'full',
       ...estimateChain(chain,cards,counts,{...options(),head})};
   }
   let best=Infinity;
@@ -129,6 +139,8 @@ export function chooseChain({tokens,profile,outputCap=stageCap,rows,draftMode,po
   // First the output speed. Among chains that are nearly as fast, the prompt.
   const close=found.filter(p=>p.roundMs<=best*(1+worthwhile));
   let chosen=close.reduce((a,b)=>b.promptTokensPerSecond>a.promptTokensPerSecond*1.001||(Math.abs(b.promptTokensPerSecond/a.promptTokensPerSecond-1)<=.001&&b.roundMs<a.roundMs)?b:a);
+  // Equally good orders differ in what has to be downloaded.
+  chosen=close.filter(p=>p.roundMs<=chosen.roundMs*1.02&&p.promptTokensPerSecond>=chosen.promptTokensPerSecond*.98).reduce((a,b)=>b.fetch<a.fetch?b:a,chosen);
   const loaded=current&&found.find(p=>same(p.ids,current));
   if(loaded&&chosen.roundMs*(1+worthwhile)>loaded.roundMs) chosen=loaded;
   const speed=p=>Math.round(p.tokensPerSecond);
@@ -144,6 +156,26 @@ export function chooseChain({tokens,profile,outputCap=stageCap,rows,draftMode,po
   });
   const cards=[coordinator,...machines].flatMap(m=>m.cards);
   return {...chosen,route:'relay',unused,rough:cards.some(c=>c.layerMs===undefined)||machines.some(m=>m.upMbps===undefined)};
+}
+
+// Between two requests of a loaded session: does another cut help? The free
+// memory then excludes what this session itself uses.
+export function reviewChain(options,placement) {
+  const seen=[options.coordinator,...options.machines].flatMap(m=>m.cards);
+  if(seen.length!==placement.devices.length||seen.some((c,i)=>c.id!==placement.devices[i].id)) throw Error('GPU count changed while resident');
+  let i=0;
+  const unloaded=m=>({...m,cards:m.cards.map(c=>{
+    const old=placement.devices[i++];
+    if(!Number.isSafeInteger(c.freeBytes)||c.freeBytes<0) throw Error('Invalid resident GPU probe');
+    return {...c,freeBytes:Math.min(c.totalBytes??Number.MAX_SAFE_INTEGER,c.freeBytes+old.estimatedVramBytes)};
+  })});
+  const plan=chooseChain({...options,coordinator:unloaded(options.coordinator),machines:options.machines.map(unloaded),order:placement.ids,spare:true});
+  const from=placement.layerCounts,to=plan.layerCounts;
+  const capsChanged=seen.some((c,i)=>c.vramLimitBytes!==placement.devices[i].vramLimitBytes),pressured=seen.some(c=>c.freeBytes<cushion);
+  const slowest=counts=>Math.max(...seen.map((c,i)=>(c.layerMs??defaultLayerMs)*counts[i]));
+  const reload=to.some((n,i)=>n!==from[i])&&(capsChanged||pressured||slowest(to)<slowest(from));
+  return {from,to:reload?to:from,reload,reason:!reload?'keep':capsChanged?'limits':pressured?'memory-pressure':'balance',
+    freeBytes:seen.map(c=>c.freeBytes),marginBytes:cushion};
 }
 
 export function describeChain(plan) {

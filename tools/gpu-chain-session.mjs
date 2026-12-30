@@ -1,0 +1,106 @@
+// The coordinator's side of a session with two or more other machines. Each one
+// keeps the connection it opened, with its own identity, link and format. This
+// takes over the connections when a run starts and ends with all of them.
+import {gpuWarmReserve,maxGpuDraft} from '../runtime/wan/context.mjs';
+import {mtp} from '../runtime/wan/decoder.mjs';
+import {chooseChain,reviewChain} from './gpu-chain-plan.mjs';
+
+const everyPart=Array.from({length:28},(_,i)=>i);
+
+// Which layers each machine holds under a plan, in chain order.
+export function chainParts({layerCounts,boxes,devices}) {
+  let card=devices.filter(d=>d.box===0).length,at=layerCounts.slice(0,card).reduce((a,b)=>a+b,0);
+  return boxes.map(b=>{
+    const count=layerCounts.slice(card,card+b.length).reduce((a,n)=>a+n,0),parts=everyPart.slice(at,at+count);
+    card+=b.length;
+    at+=count;
+    return parts;
+  });
+}
+
+// What the planner needs to know of one connected machine.
+export const machineOf=(id,current,devices,format)=>({id,cards:devices.map((d,i)=>({...d,worker:current.workers[i]})),
+  held:current.held,download:!current.cacheOnly,rttMs:current.link?.rttMs,...current.speed,link:current.link?.class,format,tail:current.tail});
+
+export async function runChain({members,first,settings,options,coordinator,measure,deliver,run,base,io:{put},log,idleMs,finished}) {
+  // `members` are {id, current} in chain order. Everything that one machine
+  // decides in a two-machine session is decided once for all of them here.
+  const ids=members.map(m=>m.id),boxes=members.map(m=>m.current.devices.map(d=>d.id));
+  const {capacity,context,warmup,rows,pipeline,draftMode}=settings;
+  const resident=members.every(m=>m.current.resident);
+  const state=status=>{for(const {current} of members) current.status=status;};
+  let task=first,requestedAt=performance.now(),placement,activeReturn,completed=0,review,wake=()=>{};
+  const lost=()=>members.some(({current})=>current.disconnected||current.socket.destroyed);
+  for(const {current} of members) current.start=next=>wake(next);
+  const warmPrefix=warmup&&task.tokens>2048?Math.min(task.tokens,context-gpuWarmReserve(draftMode==='adaptive'?maxGpuDraft:mtp.width)):0;
+  state('running');
+  const all=job=>Promise.all(members.map((m,i)=>job(m.current,i,m.id)));
+  await all((c,i)=>put(c.socket,{tokens:task.tokens,capacity,warmPrefix,draftMode,rows,pipeline,chain:{box:i+1,boxes}}));
+
+  const plan=async()=>{
+    const [local,...devices]=await Promise.all([coordinator(),...members.map(({current})=>measure(current))]);
+    return {...options,returnMode:settings.returnMode,coordinator:local,order:ids,
+      machines:members.map(({id,current,format},i)=>machineOf(id,current,devices[i],format))};
+  };
+  async function place(reload) {
+    placement=chooseChain({...await plan(),spare:resident});
+    if(reload) review={...review,to:placement.layerCounts};
+    activeReturn=placement.returnMode;
+    log('Placement '+ids.join(', ')+' '+JSON.stringify(placement));
+    const parts=chainParts(placement);
+    // Each machine fetches only what it needs and does not have.
+    await all((c,i)=>{
+      c.layerCounts=placement.layerCounts;
+      return deliver(c,{layerCounts:placement.layerCounts,returnMode:activeReturn},parts[i]);
+    });
+  }
+  async function nextRequest(out) {
+    completed++;
+    for(const {current} of members) current.requests=completed;
+    finished(ids,out);
+    if(!resident||lost()) return null;
+    const {promise,resolve}=Promise.withResolvers();
+    wake=resolve;
+    const timer=setTimeout(()=>{state('releasing');resolve(null);},idleMs);
+    for(const {current} of members) current.idleUntil=Date.now()+idleMs;
+    state('resident');
+    let next;
+    try {next=await promise;}
+    finally {clearTimeout(timer);for(const {current} of members) delete current.idleUntil;}
+    if(!next||lost()) return null;
+    state('running');
+    return {...next,requestedAt:performance.now()};
+  }
+  const cache=members.find(m=>m.current.cache)?.current.cache;
+  await place(false);
+  for(;;) {
+    const channel={...base,cache,placement,layerFiles:true,chain:{boxes},returnMode:activeReturn,layerCounts:placement.layerCounts,
+      socket:{destroy() {for(const {current} of members) current.socket.destroy();}},
+      peers:members.map(({current})=>({socket:current.socket,read:current.read,link:current.link,report:current.shareReports,beat:true})),
+      peerWorkers:members.flatMap(({current})=>current.workers),
+      transfer:completed?null:members.map(({id,current})=>({machine:id,...current.transfer})),requestedAt,placementMs:performance.now()-requestedAt,
+      capacity,warmPrefix,rows,pipeline,draftMode,resident,completed,review,nextRequest:resident?nextRequest:undefined};
+    if(resident) channel.rebalance=async()=>{
+      const start=performance.now();
+      await cache.recheck?.();
+      review=reviewChain(await plan(),placement);
+      if(activeReturn!==settings.returnMode&&settings.returnMode) Object.assign(review,{reload:true,reason:'return-mode'});
+      await all(c=>put(c.socket,{reload:review.reload}));
+      review.probeMs=performance.now()-start;
+      channel.review=review;
+      for(const {current} of members) current.review=review;
+      log('Rebalance '+ids.join(', ')+' '+JSON.stringify(review));
+      return review.reload;
+    };
+    members[0].current.channel=channel;
+    const result=await run(task,channel);
+    if(!resident) finished(ids,task.out);
+    if(!result?.reload) return;
+    if(!review?.reload||!result.next) throw Error('Unexpected placement restart');
+    task=result.next;
+    requestedAt=task.requestedAt;
+    state('rebalancing');
+    await place(true);
+    state('running');
+  }
+}

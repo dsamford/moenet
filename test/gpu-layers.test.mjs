@@ -491,7 +491,7 @@ test('a new worker with three cards gets exactly its assigned layers, then only 
   assert.deepEqual(l.sent[1][1],all.slice(3));
   await limit(l.join('box',{'sync-only':true,'full-cache':true}),deadline);
   assert.deepEqual(l.sent[2][1],all);
-  await assert.rejects(l.join('box',{'sync-only':true,layers:'4-20'}),/--layers/);
+  await assert.rejects(l.join('box',{'sync-only':true,layers:'20-4'}),/--layers/);
   // A run on verified files places any split over all four cards.
   const job=limit(l.join('box',{'cache-only':true,'allow-inference':true}),deadline);
   for(let i=0;(await l.status())[0].status!=='ready';i++) {assert.ok(i<300);await pause(20);}

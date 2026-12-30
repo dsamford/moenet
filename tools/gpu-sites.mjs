@@ -19,7 +19,7 @@ import {scoreHandover} from './gpu-quality.mjs';
 import {stageCap,stageContext,stageFixture,validatePrefixes,controlIdentity,validateControl,firstPrefixDifference} from './native-long.mjs';
 import {parity} from './native-parity.mjs';
 import {coordinatorDevices,isNative,peerWorkers,resolveWorkers,siteChoice,workerSummary} from '../runtime/wan/gpu-native.mjs';
-import {boxOwners,layerSession,validateGroups} from '../runtime/wan/chain-protocol.mjs';
+import {boxOwners,lastBox,layerSession,validateGroups} from '../runtime/wan/chain-protocol.mjs';
 import {startGpuListener,connectGpuSite,shareFailure} from '../runtime/wan/gpu-site.mjs';
 import {startCluster} from '../runtime/wan/transport.mjs';
 import {openDecoder,mtp} from '../runtime/wan/decoder.mjs';
@@ -144,6 +144,17 @@ export function localWorkers(config) {
   return resolveWorkers(config,async()=>(await vulkanInventory()).devices);
 }
 
+// Marks that show whether two connected sites use the same card, without saying
+// which one. Containers of one host share its boot number. Other systems have no
+// such number here and get no marks.
+export async function cardMarks(config,salt) {
+  const boot=await readFile('/proc/sys/kernel/random/boot_id','utf8').catch(()=>null);
+  if(!boot) return undefined;
+  const {devices}=await vulkanInventory(),own=config.site==='windows'?coordinatorDevices(config):config.linuxDevices;
+  const buses=own.map(id=>pciAddress(devices.find(d=>d.id===id)?.deviceId??''));
+  return buses.every(Boolean)?buses.map(bus=>sha([salt,boot.trim(),bus].join('|')).slice(0,32)):undefined;
+}
+
 // Probe before deciding the partition. A valid split may exist even if the
 // legacy 7/7/14 assignment exceeds one card's current budget.
 export async function placementDevices(config) {
@@ -191,7 +202,12 @@ export function referenceFor(report,fixture,profile) {
 // The decoder independently validates every speculative prefix and rollback.
 // Require every scheduled position, including the full final prefill tile,
 // before recording a completed run. Do not infer parity from a successful run.
-export function evidence(row,fixture,plan,owners,reference,policy=plan.draftPolicy,linkFormat='float32') {
+// A longer chain has a link format per machine. A single name stands for all of
+// them if they are equal.
+export function evidence(row,fixture,plan,owners,reference,policy=plan.draftPolicy,formats='float32') {
+  const linkFormats=Array.isArray(formats)?formats:undefined;
+  const linkFormat=linkFormats?linkFormats.find(f=>f!=='float32')??'float32':formats;
+  const names={linkFormat,...(linkFormats&&{linkFormats})};
   validatePrefixes(row,plan.promptTokens);
   const {tokens,logitHashes,text,stop,promptTokens,k,network,steps,prefixes}=row;
   assert.equal(promptTokens,fixture.promptTokens);
@@ -240,11 +256,11 @@ export function evidence(row,fixture,plan,owners,reference,policy=plan.draftPoli
     assert.deepEqual(owners[i].segments,gpu.segments);
     assert.equal(device,owners[i].device);
     assert.deepEqual(blocks,owners[i].blocks);
-    return {site:i<local.length?'windows':'linux',index:i,segments:owners[i].segments,blocks,device,calls};
+    return {site:i<local.length?'windows':'linux',index:i,segments:owners[i].segments,blocks,device,calls,...(owners[i].box>0&&lastBox(owners)>1&&{box:owners[i].box})};
   });
   if(policy==='prefix-replay') return {
     kind:'moenet-prefix-replay-v1',strictGpu:true,context:plan.context,modelSha256:plan.modelSha256,
-    returnMode:owners[0].returnHead?'head':'full',linkFormat,
+    returnMode:owners[0].returnHead?'head':'full',...names,
     headSha256:headByModel(plan.modelSha256).sha256,promptSha256:sha(fixture.inputs.check),promptTokens,coverage,prefixes,
     prefillRows:plan.prefillRows,logitHashes,predictions:tokens,diagnostic:row.diagnostic
   };
@@ -268,8 +284,8 @@ export function evidence(row,fixture,plan,owners,reference,policy=plan.draftPoli
     outputTokens:plan.outputCap,generatedTokens:tokens.length,draftMode:typeof k==='number'?'fixed':plan.draftMode,maxDraft:typeof k==='number'?k:plan.maxDraft,
     ...(policy&&{rollbackWindow:plan.maxDraft}),
     ...(adaptive&&{draftPolicy:policy??'wan-v1'}),
-    returnMode:owners[0].returnHead?'head':'full',linkFormat,
-    ...(policy&&{costByDepth:summarizeWanCosts(steps,[],owners[0].returnHead,linkFormat)}),
+    returnMode:owners[0].returnHead?'head':'full',...names,
+    ...(policy&&!linkFormats&&{costByDepth:summarizeWanCosts(steps,[],owners[0].returnHead,linkFormat)}),
     decodeSweeps:steps.length,
     draftHistogram:Array.from({length:(typeof k==='number'?k:plan.maxDraft)+1},(_,d)=>steps.filter(s=>s.draft===d).length),
     steps:steps.map(({proposals,accepted,committed,trimmed,ms,targetMs,draftMs,commitMs,gaps,elapsedUs,draftUs,source,lookupUs},i)=>({
@@ -315,8 +331,9 @@ export async function runSite(values,channel,replaced) {
   const use={...parts,...replaced};
   if(!values.execute||!channel?.report) return siteRun(values,channel,undefined,use);
   const coordinator=!channel.report.join;
-  const recorder=channel.recorder=new RunReporter({dir:channel.report.dir,version:channel.report.version,peer:channel.report.peer,
-    site:coordinator?0:1,role:coordinator?'coordinator':'worker'});
+  const {chain}=channel;
+  const recorder=channel.recorder=new RunReporter({...(chain&&{sites:chain.boxes.length+1}),dir:channel.report.dir,version:channel.report.version,peer:channel.report.peer,
+    site:coordinator?0:chain?.box??1,role:coordinator?'coordinator':'worker'});
   recorder.timing=gpuTimingEnabled();
   recorder.begin('setup');
   try {return await siteRun(values,channel,recorder,use);}
@@ -337,6 +354,7 @@ async function siteRun(values,channel,recorder,use) {
   if(channel?.layerFiles) {
     config.layerFiles=true;
     if(channel.windowsWorkers) config.windowsWorkers=channel.windowsWorkers;
+    if(channel.chain) config.chain=channel.chain;
   }
   // A registered site chooses its workers at every start. They are not saved.
   Object.assign(config,channel?.choice);
@@ -351,7 +369,9 @@ async function siteRun(values,channel,recorder,use) {
   const rows=channel?.rows??gpuRows(values.rows,stageContext(tokens,capacity));
   const {draftMode,policy}=gpuDraftSelection(channel?.draftMode??values.draftMode??values.draft,{policy:values.policy});
   const returnHead=channel?.returnMode==='head';
-  if(returnHead&&(!channel.cache||pipeline<=1)) throw Error('Head return requires verified cache and pipelining');
+  // A machine before the last one never opens the tail.
+  const last=windows||!config.chain||config.chain.box===config.chain.boxes.length;
+  if(returnHead&&((last&&!channel.cache)||pipeline<=1)) throw Error('Head return requires verified cache and pipelining');
   const limits={rows,depth:pipeline,draftMode,policy,returnHead};
   const warmup=warmupEnabled(values);
   recorder?.set({profile:config.profile??'iq2',promptTokens:tokens,capacity,rows,pipeline,draftMode,returnMode:returnHead?'head':'full',
