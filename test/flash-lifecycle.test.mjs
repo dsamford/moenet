@@ -22,6 +22,29 @@ const options={epoch:1,manifestSha256:'a'.repeat(64)};
 const config={site:'lab',coordinator:false,modelDir:'local'};
 const beat=Buffer.alloc(16),link={class:'internet'};
 
+test('release and revocation block fresh and pending Flash starts before TLS close',async t=>{
+  const id='worker',site='lab',fingerprint=options.manifestSha256;
+  const session={sites:[{id:'coordinator'},{id:site}],fingerprint};
+  for(const reason of ['released','revoked']) {
+    const socket=new PassThrough(),ready=Promise.withResolvers();
+    t.after(()=>socket.destroy());
+    const desk=flashDesk({put(){},prove(){},busy(){},classify:()=>link,beat,
+      get:(_,timeout)=>timeout?{ready:true}:{id,site,fingerprint,version:1},
+      log:msg=>{if(msg.includes('is ready')) ready.resolve();},
+      run:()=>assert.fail('started a departing worker')});
+    const worker=desk.worker(socket);
+    await ready.promise;
+    const pending=desk.pick(session,{});
+    const leaving=desk.drop(id,reason);
+    assert.equal(desk.has(id),true);
+    assert.throws(()=>desk.pick(session,{}),/leaving/);
+    await assert.rejects(desk.start(pending),/no longer ready/);
+    socket.destroy();
+    await Promise.all([leaving,worker]);
+    assert.equal(desk.has(id),false);
+  }
+});
+
 test('heartbeats cannot extend the Flash loading deadline or retain a reservation', {timeout:3000}, async t=>{
   const socket=new PassThrough();
   t.after(()=>socket.destroy());

@@ -106,7 +106,7 @@ test('Flash sites use mutual TLS on loopback and ordered per-card lanes',async t
     assert.match(attempts[2].reason.message,/mismatch/);
   });
   const twoSites=planFlashDistributed(JSON.parse(readFileSync(new URL('../examples/flash-lab.json',import.meta.url))));
-  const routes=[...['float32','bf16','int8'].map(format=>route({format})),flashSession(twoSites,options)];
+  const routes=['float32','bf16','int8'].flatMap(format=>[route({format}),flashSession(twoSites,{...options,format})]);
   for(const s of routes) await t.test(s.sites.length+' sites, '+s.format+' prefill, rejection, tail and drain',async t=>{
     const {format}=s,{up,down}=await edges(t,lab,s.sites.length);
     if(s.sites.length===2) assert.deepEqual(s.sites.map(site=>site.cards.length),[1,10]);
@@ -150,6 +150,12 @@ test('Flash sites use mutual TLS on loopback and ordered per-card lanes',async t
       assert.equal(r.frames,batches.length);
       assert.equal(r.received,(i?forward:bytes(false,'float32'))+(last?0:back));
       assert.equal(r.sent,(last?0:forward)+(i?back:bytes(true,'float32')));
+      assert.deepEqual(r.wire,{
+        sentBytes:(last?0:forward)+(i?back:0),
+        receivedBytes:(i?forward:0)+(last?0:back),
+        upstream:{sentBytes:i?back:0,receivedBytes:i?forward:0},
+        downstream:{sentBytes:last?0:forward,receivedBytes:last?0:back}
+      });
     }
   });
 });

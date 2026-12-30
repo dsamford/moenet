@@ -43,6 +43,7 @@ import {heartbeat} from '../runtime/wan/heartbeat.mjs';
 import {lockWorker} from '../runtime/wan/worker-lock.mjs';
 import {flashAlpn,flashDesk,flashWaitMs,enrolledLink} from '../runtime/wan/flash-enrolled.mjs';
 import {flashRoute,flashShort,runFlashSite} from '../runtime/wan/flash-runtime.mjs';
+import {flashResident} from '../runtime/wan/flash-resident.mjs';
 import {enrolledFlashConfig,savedFlashLimits} from '../runtime/wan/flash-budget.mjs';
 
 const enroll='moenet-enroll/1',work='moenet-worker/1',cachedWork='moenet-cache/1',observed='moenet-observe/1';
@@ -315,11 +316,18 @@ export async function joinFlash({state=defaultState,config,snapshot,options,keep
   const stop=()=>path?.shared&&path.abort?path.abort(Error('GPU run stopped')):path?.socket.destroy();
   signal?.addEventListener('abort',stop);
   const recorder=reports?flashReporter(resolve(state),false,true,log):undefined;
-  async function register() {
-    const {socket,read}=await dial({host,port},pin,await credentials(join(state,'worker-tls'),'linux'),false,undefined,undefined,flashAlpn).catch(cause=>{
-      throw /application.protocol/i.test(cause.message+cause.code)?Error('The coordinator does not support Flash on its registration port',{cause}):cause;
-    });
+  async function register(until=signal) {
+    // While reconnecting, path still names the previous connection. Cancel the
+    // new socket even in TLS setup, before the first registration reply arrives.
+    const keys=await credentials(join(state,'worker-tls'),'linux');
+    until?.throwIfAborted();
+    const pending=new AbortController(),cancel=()=>pending.abort();
+    until?.addEventListener('abort',cancel,{once:true});
+    let socket,read;
     try {
+      ({socket,read}=await dial({host,port,signal:pending.signal},pin,keys,false,undefined,undefined,flashAlpn).catch(cause=>{
+        throw /application.protocol/i.test(cause.message+cause.code)?Error('The coordinator does not support Flash on its registration port',{cause}):cause;
+      }));
       ownMarks??=await marks({boundCards:session.sites[1].cards},pin);
       closed++;
       await put(socket,{id:workerId(request),site:config.site,fingerprint:session.fingerprint,version:1,marks:ownMarks,...(recorder&&{report:1})});
@@ -327,7 +335,7 @@ export async function joinFlash({state=defaultState,config,snapshot,options,keep
       closed=0;
       if(accepted!==true) throw Error('Refused by the coordinator. '+String(reason??'').slice(0,300));
       const link=await classifyLink(socket,read,{bindings:{},peers:await operatorPeers(state,{})},[pin,pin.slice(0,16)],false);
-      if(ended()) throw Error('Stopped');
+      until?.throwIfAborted();
       log('Link to the coordinator: '+describeLink(link)+'.'+(idleFrom===undefined?' Loading the cards.':''));
       path=enrolledLink({socket,read,link,beat,beating,shared:Boolean(recorder)&&report===1,ready:async()=>{
         await put(socket,{ready:true});
@@ -337,17 +345,17 @@ export async function joinFlash({state=defaultState,config,snapshot,options,keep
       }});
       path.recorder=recorder;
       return path;
-    } catch(e) {socket.destroy();throw e;}
+    } catch(e) {socket?.destroy();throw e;}
+    finally {until?.removeEventListener('abort',cancel);}
   }
   async function again({result,failure},broken) {
-    if(path.begun) {
-      idleFrom=performance.now();
-      recorder?.set({request:++requests+1,reused:true});
-    }
+    if(path.begun||idleFrom===undefined) idleFrom=performance.now();
+    if(path.begun) recorder?.set({request:++requests+1,reused:true});
     if(result) {
       finished++;
       // A full disk is no reason to unload the cards.
-      await onResult?.(result,finished).catch(e=>log('No report for request '+finished+'. '+format(e)));
+      try {await onResult?.(result,finished);}
+      catch(e) {log('No report for request '+finished+'. '+format(e));}
     }
     if(ended()) return;
     if(failure?.final) {
@@ -356,19 +364,19 @@ export async function joinFlash({state=defaultState,config,snapshot,options,keep
       released=true;
       return;
     }
-    const expired=()=>performance.now()-idleFrom>=waitMs;
-    if(!expired()) log((result?'Finished request '+finished+'.':'The connection to the coordinator ended. '+format(failure)+'.')+' The cards stay loaded. Registering again.');
-    const until=AbortSignal.any([broken,...(signal?[signal]:[])]);
+    const left=Math.max(0,Math.ceil(idleFrom+waitMs-performance.now()));
+    if(left) log((result?'Finished request '+finished+'.':'The connection to the coordinator ended. '+format(failure)+'.')+' The cards stay loaded. Registering again.');
+    const timeout=AbortSignal.timeout(left),until=AbortSignal.any([broken,timeout,...(signal?[signal]:[])]);
     let said;
     for(let wait=result?0:retryMs;;wait=Math.min(Math.max(retryMs,2*wait),15*retryMs)) {
       await pause(wait,undefined,{signal:until}).catch(()=>{});
-      if(until.aborted) return;
-      if(expired()) {
+      if(ended()||broken.aborted) return;
+      if(timeout.aborted||performance.now()-idleFrom>=waitMs) {
         log('No request for '+Math.round(waitMs/60000)+' minutes. Unloading the cards.');
         return;
       }
-      try {return await register();} catch(e) {
-        if(until.aborted) return;
+      try {return await register(until);} catch(e) {
+        if(until.aborted) continue;
         // Connected and closed without an answer: this enrollment is no longer valid.
         if(closed>=5) throw Error('The coordinator no longer accepts this worker',{cause:e});
         const now=format(e);
@@ -443,6 +451,7 @@ export async function startServer(opts,{modelRoot=join(home,'models','phase0'),s
   // The worker code of a session with one other machine, or a longer chain.
   let running,stopped=false,chain,flashTask,flashRun;
   const flashResults=new Map();
+  const pool=flashResident({log});
   for(const file of await readdir(store)) {
     if(!/^[0-9a-f]{16}\.json$/.test(file)) continue;
     const m=await json(join(store,file));
@@ -463,6 +472,7 @@ export async function startServer(opts,{modelRoot=join(home,'models','phase0'),s
         ...(live.get(id)?.chain&&{moreMachines:true,speed:live.get(id).speed}),...(live.get(id)?.peerLinks&&{peerLinks:true})})),
       ...(flash.status().length&&{flash:flash.status()}),
       ...(flashRun&&{flashRun:{...flashRun}}),
+      ...(pool.status()&&{flashResident:pool.status()}),
       ...(chain&&{chain:{machines:chain.ids,layerCounts:chain.plan.layerCounts,unused:chain.plan.unused}})};
   }
 
@@ -688,7 +698,8 @@ export async function startServer(opts,{modelRoot=join(home,'models','phase0'),s
 
   // Flash uses this port and the enrollment of the workers. Its cards must be free,
   // so a loaded Nano session has to be released first, and Nano waits for Flash.
-  const flash=flashDesk({put,get,beat,beating,run:runFlash,log,
+  const flash=flashDesk({put,get,beat,beating,log,
+    run:(config,snapshot,options,dependencies)=>runFlash(config,snapshot,options,{...dependencies,pool,owner:config.worker}),
     // Asked once without a peer, for whether this site makes reports at all.
     reports:peer=>opts['no-report']?undefined:peer===undefined||flashReporter(state,true,peer,log),
     prove(socket,id) {
@@ -708,6 +719,7 @@ export async function startServer(opts,{modelRoot=join(home,'models','phase0'),s
     if(cwd) for(const key of ['bin','decoderBin','modelDir']) if(local[key]) local[key]=resolve(cwd,local[key]);
     const config=enrolledFlashConfig(local,plan,budget.vramLimitBytes,resolved);
     const entry=flash.pick(session,config);
+    config.worker=entry.id;
     if(running) throw Error('Release the loaded session before a Flash session');
     running='flash';
     const run={id:fresh(),worker:entry.id,fingerprint:session.fingerprint,status:'running'};
@@ -750,6 +762,7 @@ export async function startServer(opts,{modelRoot=join(home,'models','phase0'),s
     }
     if(command==='run') {
       if(running==='flash') throw Error('A Flash session uses the cards');
+      if(pool.occupied) throw Error('Release the resident Flash coordinator before starting Nano');
       const waits=[id,...[message.with??[]].flat()].find(w=>flash.has(w));
       if(waits) throw Error('Worker '+waits+' waits with a Flash route. End that first');
     }
@@ -783,16 +796,21 @@ export async function startServer(opts,{modelRoot=join(home,'models','phase0'),s
     if(command==='revoke') {
       members.delete(id);
       live.get(id)?.socket.destroy();
-      void flash.drop(id,'revoked');
-      await save(file,{request:m.request,revoked:true});
+      await Promise.all([flash.drop(id,'revoked'),save(file,{request:m.request,revoked:true})]);
+      if(pool.status()?.worker===id) {
+        await flashTask;
+        await pool.release(id);
+      }
       return 'Revoked '+id;
     }
     if(command==='release') {
+      if(pool.status()?.worker===id&&running==='flash') throw Error('Flash session is running');
       if(flash.has(id)) {
         if(flash.status().some(w=>w.id===id&&w.status==='running')) throw Error('Flash session is running');
-        void flash.drop(id,'released');
+        await Promise.all([flash.drop(id,'released'),pool.release(id)]);
         return 'Releasing Flash worker '+id;
       }
+      if(await pool.release(id)) return 'Releasing Flash coordinator for '+id;
       const current=live.get(id);
       if(!current?.resident||current.status!=='resident') throw Error('Release requires an idle resident worker');
       current.status='releasing';
@@ -1231,6 +1249,7 @@ export async function startServer(opts,{modelRoot=join(home,'models','phase0'),s
     for(const s of clients) s.destroy();
     // Keep the control endpoint reserved until the decoder and stages exit.
     await flashTask;
+    await pool.release();
     for(const s of [...servers,admin]) if(s.listening) s.close();
     if((await json(ctl).catch(()=>null))?.token===token) await unlink(ctl);
   }

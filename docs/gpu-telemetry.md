@@ -58,6 +58,7 @@ A Flash request over the [registration port](mistral-5-flash.md#start-over-the-r
 * When experts of a layer sit on another card, a line says which card keeps them and how much memory they take. Their computing time is part of the card that owns the layer. The native worker doesn't time them separately.
 * `Allocated by the native workers` lists weights, state and scratch memory of each card, also for cards without sensor readings. The decoder with its draft model is listed beside the coordinator's card.
 * The coordinator measures the link before the first and after the last batch, while the decoder waits. The start takes about a dozen round trips once per request.
+* Both sites can keep their loaded models between requests. `request` counts the requests of one load, and `reused` marks those that found everything loaded.
 * When the request fails before the handshake, only the coordinator writes a report. The worker had no part in it and keeps waiting.
 * Direct Flash chains with private links write no run report. `tools/gpu-telemetry.mjs --run` doesn't accept Flash reports.
 

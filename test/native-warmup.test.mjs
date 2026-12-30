@@ -104,10 +104,162 @@ int main() {
         if(!rollback) {assert(!split && !head); continue;}
         assert(split && head);
         check(split->target.p);
+        assert(flash_seed_tile(context,tile,rollback,ctx->p.n_ubatch));
+        assert(!flash_seed_tile(context,tile,rollback,ctx->p.n_ubatch-1));
         const auto &p=head->params;
         const uint32_t expected=std::min(tile,(1u<<21)/context); // 256 MiB / 32 heads / FP32
         assert(p.n_ubatch==expected && p.n_batch==tile && p.n_rs_seq==0);
+        assert(flash_seed_tile(context,tile,0,p.n_ubatch));
+        assert(!flash_seed_tile(context,tile,0,p.n_ubatch+1));
     }
+}
+`);
+});
+
+// Run the real split, warm-up, submit/collect and end-marker code with a
+// loopback pipe and tiny stand-ins for llama contexts. No GPU or model.
+test('Flash warms locally and each drained resident request starts again at sequence 1',t=>{
+  const split=decode.slice(decode.indexOf('    llama_memory_t memory() const'),decode.indexOf('struct Engine {'));
+  const engine=decode.slice(decode.indexOf('    void decode(tokens &'),decode.indexOf('    llama_token best('));
+  const frames=bridge.slice(bridge.indexOf('extern "C" MOENET_EXPORT void moenet_submit'),bridge.indexOf('bool moenet_worker()'));
+  // Use C++ linkage for the error test. MSVC /EHsc treats extern C as
+  // non-throwing and the stand-in fail throws instead of exiting.
+  const marker=bridge.slice(bridge.indexOf('void moenet_flash_end_request'),bridge.indexOf('#endif',bridge.indexOf('void moenet_flash_end_request')));
+  compileAndRun(t,`
+#define MOENET_FLASH 1
+#define MOENET_EXPORT
+#include "segment-context.hpp"
+#include <algorithm>
+#include <cassert>
+#include <chrono>
+#include <cmath>
+#include <cstdio>
+#include <cstring>
+#include <deque>
+#include <memory>
+#include <mutex>
+#include <vector>
+using namespace moenet_native;
+using Clock=std::chrono::steady_clock;
+using llama_token=int;
+using tokens=std::vector<int>;
+double ms(Clock::time_point) {return 0;}
+void fail(const char *s) {throw std::runtime_error(s);}
+void require(bool ok,const char *s) {if(!ok) fail(s);}
+struct Sent {uint32_t header[4];};
+std::deque<Sent> sent;
+bool normalized=true,chain=true,coordinator=true;
+int phase=0,position=0;
+float *source_rows=nullptr,*result_rows=nullptr;
+struct Link {
+    std::mutex mutex;
+    unsigned seq=0;
+    int writes=0,ends=0;
+    void transfer(void *data,int n,bool write) {
+        if(write) {
+            ++writes;
+            if(n==16 && !std::memcmp(data,"FLE1",4)) {
+                const char expected[16]={'F','L','E','1'};
+                assert(!std::memcmp(data,expected,16));
+                ++ends;
+            } else if(n==16) assert(static_cast<uint32_t*>(data)[1]==1);
+        } else if(n==16) std::memcpy(data,sent.front().header,16);
+        else std::fill_n(static_cast<float*>(data),n/4,2.f);
+    }
+} pipe_link;
+Link &coordinator_link() {return pipe_link;}
+size_t window_bytes(int,int n) {return size_t(n)*stream_width*sizeof(float);}
+${frames}
+${marker}
+namespace moenet_native {struct {void batch(const char*,int,int,bool) {}} shader_log;}
+struct Context {int end=0,rollback=0,seeds=0;};
+using llama_memory_t=Context*;
+struct llama_batch {int n_tokens; int *token; int8_t *logits;};
+bool moenet_returns_head() {return true;}
+void moenet_phase(int p) {phase=p;}
+void moenet_batch(int pos,int,float *src,float *dst) {position=pos; source_rows=src; result_rows=dst;}
+bool moenet_captured() {source_rows=result_rows=nullptr; return true;}
+void llama_set_embeddings_nextn(Context*,bool,bool) {}
+void llama_synchronize(Context*) {}
+Context *llama_get_memory(Context *c) {return c;}
+void llama_memory_clear(Context *c,bool all) {assert(all); c->end=0;}
+int llama_memory_seq_pos_max(Context *c,int) {return c->end-1;}
+bool llama_memory_seq_rm(Context *c,int,int pos,int) {
+    assert(c->end-pos==3); c->end=pos; ++c->rollback; return true;
+}
+bool moenet_seed_prefix_rows(Context *c,int at,int tile) {
+    assert(tile==8 && c->end==tile && at>tile); c->end=at; ++c->seeds; return true;
+}
+std::vector<int> widths;
+int llama_decode(Context *c,llama_batch batch) {
+    assert(c->end==position);
+    c->end+=batch.n_tokens;
+    if(phase==1) {
+        assert(!source_rows && result_rows);
+        std::fill_n(result_rows,batch.n_tokens*stream_width,3.f);
+    } else {
+        assert(phase==2 && source_rows && !result_rows);
+        for(int i=0;i<batch.n_tokens*hidden_width;++i) assert(source_rows[i]==(pipe_link.seq?2.f:1.f));
+        widths.push_back(batch.n_tokens);
+    }
+    return 0;
+}
+struct Head {
+    std::unique_ptr<Context> ctx=std::make_unique<Context>();
+    std::vector<int> commits;
+    std::vector<float> carry=std::vector<float>(1);
+    void reset() {ctx->end=0; carry[0]=0;}
+    void drain() {}
+    void commit(Context*,const tokens&,int pos,int count) {
+        assert(ctx->end==pos); ctx->end+=count; commits.push_back(count); carry[0]=42;
+    }
+    void predict(int,int pos,int,bool,void*,int) {assert(ctx->end==pos);}
+};
+struct Split {
+    struct Pending {int pos,rows; bool stale=false;};
+    std::unique_ptr<Context> ctx=std::make_unique<Context>();
+    int depth=2,batches=0;
+    std::deque<Pending> pending;
+    std::vector<float> streams=std::vector<float>(8*stream_width);
+    double head_ms=0,submit_ms=0,wait_ms=0,tail_ms=0;
+    bool ahead=false;
+    struct {void prepare(Context*,int) {assert(false);} void decoded(int,int) {assert(false);}} ring;
+${split}
+struct Engine {
+    Context *ctx;
+    Head *head;
+    Split *split;
+${engine}
+};
+int main() {
+    for(int prefix:{0,16384,1000000}) {
+        Head head; Split split; Context target;
+        Engine e{&target,&head,&split};
+        widths.clear();
+        const int writes=pipe_link.writes;
+        e.warm(8,prefix);
+        std::vector<int> rows={8,4,4,3,2,1},commits={8,1,4,3,2,1};
+        if(prefix) { rows.insert(rows.begin(),8); commits.insert(commits.begin(),8); }
+        assert(widths==rows && head.commits==commits);
+        assert(target.rollback==1 && split.ctx->rollback==1);
+        for(auto *c:{&target,head.ctx.get(),split.ctx.get()}) assert(!c->end && c->seeds==int(prefix!=0));
+        assert(head.carry[0]==0 && split.pending.empty() && !split.batches);
+        assert(pipe_link.writes==writes && pipe_link.seq==0);
+        for(int i=0;i<2;++i) {
+            split.reset(); llama_memory_clear(&target,true);
+            tokens xs(8,1);
+            split.submit(xs,0);
+            assert(pipe_link.seq==1);
+            moenet_phase(2);
+            try {moenet_flash_end_request(); assert(false);} catch(const std::runtime_error&) {}
+            assert(pipe_link.seq==1 && sent.size()==1);
+            e.finish(xs,false,0);
+            assert(sent.empty() && split.pending.empty());
+            moenet_flash_end_request();
+            assert(!pipe_link.seq && pipe_link.writes==writes+3*(i+1));
+        }
+    }
+    assert(pipe_link.ends==6);
 }
 `);
 });
