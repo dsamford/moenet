@@ -25,7 +25,7 @@ const layouts = {
   21:[256,110], 22:[256,82], 23:[256,136], 29:[256,56], 30:[1,2], 39:[32,17]
 };
 
-function parseHeader(fd, size) {
+export function parseHeader(fd, size) {
   let data=Buffer.alloc(0), pos=0;
   function take(n) {
     const start=pos;
@@ -107,7 +107,7 @@ function parseHeader(fd, size) {
   return {data,kvEnd,base,a,countPos,tensors,meta};
 }
 
-function outputHeader(src, rows) {
+export function outputHeader(src, rows) {
   const n=src.kvEnd+rows.reduce((s,t)=>s+t.end-t.start,0);
   const b=Buffer.alloc(align(n,src.a));
   src.data.copy(b,0,0,src.kvEnd);
@@ -122,14 +122,14 @@ function outputHeader(src, rows) {
   return b;
 }
 
-async function writeAll(handle, chunk) {
+export async function writeAll(handle, chunk) {
   for(let i=0;i<chunk.length;) {
     const {bytesWritten}=await handle.write(chunk,i,chunk.length-i);
     if(!bytesWritten) throw Error('Short partition write');
     i+=bytesWritten;
   }
 }
-async function checkFile(file,bytes,sha256,buffer) {
+export async function checkFile(file,bytes,sha256,buffer) {
   const fd=await open(file,'r');
   try {
     if((await fd.stat()).size!==bytes) throw Error('Partition byte count mismatch: '+file);

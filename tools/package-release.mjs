@@ -15,7 +15,7 @@ const paths=git('ls-tree','--name-only','-r',oid).split('\n');
 for(const name of ['tools/quality-cases.mjs','tools/gpu-quality-suite.mjs','docs/gpu-quality-suite.md',
   'docs/verified-ahead.md','docs/wan-cost.md','tools/wan-fit.mjs',
   'LICENSE','THIRD_PARTY_NOTICES.md','README.md','docs/gpu-sites.md',
-  'RELEASE.md','docs/linux-vulkan.md','docs/gpu-quickstart.md','docs/late-shaders.md','runtime/wan/shader-log.hpp','runtime/wan/state-ring.hpp','runtime/wan/digest.hpp','runtime/wan/best-score.hpp','tools/gpu-setup.mjs','tools/gpu-registration.mjs','tools/gpu-quality.mjs','tools/gpu-benchmark.mjs',
+  'RELEASE.md','docs/linux-vulkan.md','docs/gpu-quickstart.md','docs/layer-files.md','docs/late-shaders.md','runtime/wan/shader-log.hpp','runtime/wan/state-ring.hpp','runtime/wan/digest.hpp','runtime/wan/best-score.hpp','tools/gpu-setup.mjs','tools/gpu-registration.mjs','tools/gpu-quality.mjs','tools/gpu-benchmark.mjs',
   'packaging/moenet','packaging/moenet.cmd','tools/package-binaries.py','tools/download_gguf.py','tools/mxfp4-reference.mjs',
   'runtime/wan/wan-history.hpp','runtime/wan/wan-history.mjs','tools/gpu-return-comparison.mjs','docs/gpu-return-comparison.md',
   'runtime/wan/wan-marginal.hpp','runtime/wan/wan-marginal.mjs','runtime/wan/gpu-experiment.mjs',
@@ -24,9 +24,9 @@ for(const name of ['tools/quality-cases.mjs','tools/gpu-quality-suite.mjs','docs
   'runtime/wan/cuda-draft-graph.mjs','runtime/backend/cuda/draft/native.cu',
   'runtime/backend/cuda/draft/head.cuh','runtime/backend/cuda/draft/input.cuh',
   'tools/cuda-lab/verify.mjs','tools/cuda-lab/compare.mjs',
-  'runtime/wan/gpu-native.mjs','runtime/backend/moenet_backend.h','runtime/backend/build-linux.sh','runtime/backend/linux.Dockerfile','runtime/backend/sycl/build-linux.sh','runtime/backend/sycl/linux.Dockerfile','docs/native-sycl.md','runtime/backend/cuda/build.ps1','docs/native-backends.md','docs/native-windows.md','docs/mi50.md','runtime/wan/gpu-cards.mjs',
+  'runtime/wan/gpu-native.mjs','runtime/backend/moenet_backend.h','runtime/backend/build-linux.sh','runtime/backend/linux.Dockerfile','runtime/backend/sycl/build-linux.sh','runtime/backend/sycl/linux.Dockerfile','docs/native-sycl.md','runtime/backend/cuda/build.ps1','runtime/backend/cuda/build.sh','runtime/backend/cuda/build-linux.sh','docs/native-backends.md','docs/native-windows.md','docs/mi50.md','runtime/wan/gpu-cards.mjs',
   'tools/gpu-replay.mjs','tools/gpu-replay-compare.mjs','tools/gpu-telemetry.mjs','tools/gpu-report.mjs','runtime/wan/run-report.mjs','runtime/wan/link-class.mjs','runtime/wan/link-format.mjs','runtime/wan/run-sampler.mjs','tools/gpu-draft-opportunities.mjs','docs/gpu-depth-experiments.md','docs/gpu-telemetry.md',
-  'runtime/wan/wan-depth.hpp','runtime/wan/wan-depth.mjs','runtime/wan/gpu-model.mjs','runtime/wan/lanes.mjs','docs/mixed-gpu-placement.md','tools/gpu-cli.mjs','runtime/wan/gpu-transfer.mjs','tools/gpu-sites.mjs','tools/gpu-plan.mjs',
+  'runtime/wan/wan-depth.hpp','runtime/wan/wan-depth.mjs','runtime/wan/gpu-model.mjs','runtime/wan/lanes.mjs','docs/mixed-gpu-placement.md','tools/gpu-cli.mjs','runtime/wan/gpu-transfer.mjs','tools/gpu-sites.mjs','tools/gpu-plan.mjs','tools/gpu-layers.mjs','runtime/wan/layer-files.mjs','runtime/wan/layer-hashes.mjs',
   'examples/gpu-linux.json','examples/gpu-windows.json','examples/gpu-linux-2gpu.json','examples/gpu-windows-2gpu.json']) {
   if(!paths.includes(name)) throw Error('Missing release file '+name);
 }

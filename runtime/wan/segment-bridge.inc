@@ -263,6 +263,15 @@ extern "C" __declspec(dllexport) void moenet_slice(int begin,int end) {
     worker_first=part.first();
     worker_last=part.last();
 }
+// Consecutive layers from files that hold one routed layer each. The files
+// contain nothing else, so the loader keeps its complete tensor check.
+extern "C" __declspec(dllexport) void moenet_layers(int begin,int end) {
+    if(begin<0 || begin>=end || end>moenet_native::route_count) fail("invalid layer range");
+    moenet_segments(moenet_native::routed[0]);
+    if(!chain || coordinator || !std::getenv("MOENET_STRICT_GPU")) fail("layer files require a strict V4 worker");
+    worker_first=moenet_native::routed[begin];
+    worker_last=moenet_native::routed[end]-1;
+}
 bool moenet_partial_shard() {
     return shard_first==moenet_native::spine_without_tail ||
            (shard_first>=0 && (worker_first!=shard_first || worker_last!=shard_last));

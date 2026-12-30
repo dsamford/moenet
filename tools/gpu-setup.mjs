@@ -232,7 +232,7 @@ export function verifyWorkerRequest(request) {
   if(hostname!==undefined&&(typeof hostname!=='string'||hostname.length>253||
       !hostname.split('.').every(s=>/^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/i.test(s))))
     throw Error('Invalid worker hostname');
-  siteConfig({site:'linux',dir:'.',tls:'.',network:{linux},linuxDevices,windowsDevice:'Vulkan0'});
+  siteConfig({site:'linux',dir:'.',tls:'.',network:{linux},linuxDevices,windowsDevice:'Vulkan0',...(linuxDevices?.length>2&&{layerFiles:true})});
   return verifyRequest(request,onlineKind);
 }
 

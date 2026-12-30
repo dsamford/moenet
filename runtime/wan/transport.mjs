@@ -78,12 +78,17 @@ async function limited(promise,ms) {
   } finally {clearTimeout(timeout);}
 }
 
-// A placement names routed layers. A GGUF is only a container for seven of
-// them, so two workers can read disjoint slices of the same file.
-export function workerArguments(owner,model,threads,{interop=false,secondModel,thirdModel}={}) {
+// Windows accepts at most 32,767 characters, including quotes and the program.
+const commandLimit=32000;
+
+// A placement names routed layers. Either a GGUF holds one of them, or it is a
+// container for seven and two workers can read disjoint slices of one file.
+export function workerArguments(owner,model,threads,{interop=false,secondModel,thirdModel,layerFiles}={}) {
   const {device,blocks,segments,layerCounts,index,strictGpu}=owner;
   if(gpuDraftWindow(owner.maxDraft)!==3&&strictGpu!==true) throw Error('Extended rollback needs a strict GPU worker');
-  const files=[model];
+  if((owner.box!==undefined)!==(layerFiles!==undefined)||(layerFiles&&(!strictGpu||layerFiles[0]!==model||secondModel!==undefined||thirdModel!==undefined)))
+    throw Error('Layer files and worker assignment do not match');
+  const files=layerFiles?[...layerFiles]:[model];
   if(secondModel!==undefined||thirdModel!==undefined) files.push(secondModel);
   if(thirdModel!==undefined) files.push(thirdModel);
   if(strictGpu) {
@@ -95,21 +100,24 @@ export function workerArguments(owner,model,threads,{interop=false,secondModel,t
     if(start<0||end>routed.length||routed.slice(start,end).some((b,i)=>b!==blocks[i]))
       throw Error('Expected contiguous routed GPU blocks');
     if(layerCounts!==undefined) {
-      if(!Array.isArray(layerCounts)||![2,3].includes(layerCounts.length)||!Number.isInteger(index)||index<0||
+      if(!Array.isArray(layerCounts)||(layerFiles?layerCounts.length<2:![2,3].includes(layerCounts.length))||!Number.isInteger(index)||index<0||
          Array.from(layerCounts).some(n=>!Number.isSafeInteger(n)||n<1)||layerCounts.reduce((a,b)=>a+b,0)!==routed.length||
          layerCounts[index]!==blocks.length||layerCounts.slice(0,index).reduce((a,b)=>a+b,0)!==start)
         throw Error('GPU worker does not match the explicit layer counts');
-    } else if(![7,14].includes(blocks.length)||start%blocks.length) {
+    } else if(layerFiles||![7,14].includes(blocks.length)||start%blocks.length) {
       throw Error('Partial GPU shards require explicit layer counts');
     }
-    const first=Math.floor(start/7),count=Math.ceil(end/7)-first;
+    const first=layerFiles?start:Math.floor(start/7),count=layerFiles?blocks.length:Math.ceil(end/7)-first;
     if(files.length!==count||files.some(f=>typeof f!=='string'||!f)||new Set(files).size!==count||
        (segments!==undefined&&(!Array.isArray(segments)||segments.length!==count||files.some((_,i)=>segments[i]!==first+i))))
-      throw Error('Expected one distinct GGUF per overlapping GPU shard');
+      throw Error(layerFiles?'Expected one distinct GGUF per routed layer':'Expected one distinct GGUF per overlapping GPU shard');
   } else if(files.length!==1||(owner.segment&&blocks.length!==7)||layerCounts!==undefined) {
     throw Error('Grouped GPU shards require a strict GPU chain');
   }
-  return [model,device,String(threads),blocks.join(','),...files.slice(1)];
+  const args=[model,device,String(threads),blocks.join(','),...files.slice(1)];
+  if(args.reduce((n,a)=>n+a.length+3,1024)>commandLimit)
+    throw Error('The paths of the model files are too long for one command. Use a shorter --model-dir');
+  return args;
 }
 
 // Two cards of the same model differ only in their ordinal, so also name the
@@ -145,6 +153,7 @@ function openWorker(owner,model,threads,options) {
     env.MOENET_RETURN_HEAD='1';
     env.MOENET_TAIL_GGUF=options.tailPath;
   }
+  if(options.layerFiles) env.MOENET_LAYER_FILES='1';
   if(strictGpu&&maxDraft!==3) env.MOENET_GPU_DRAFTS=String(maxDraft);
   if(owner.sendAhead) {
     if(!strictGpu||maxDraft!==maxGpuDraft) throw Error('Sending ahead needs a strict GPU worker with the deep rollback window');

@@ -188,7 +188,7 @@ void serve(const mnb::Session &s,const mnb_segment_desc &d,const Slice &part,boo
 
 int run(int argc,char **argv) {
     if(argc==2 && std::string_view(argv[1])=="--devices") return list_devices();
-    require(argc>=5 && argc<=8,"usage: moenet-segment GGUF Vulkan<N> threads blockList [moreGGUF ...]");
+    require(argc>=5,"usage: moenet-segment GGUF Vulkan<N> threads blockList [moreGGUF ...]");
     const std::string_view device(argv[2]);
     const std::string want=env("MNB_BACKEND");
     // Everything but a strict GPU worker belongs to the llama.cpp worker.
@@ -197,12 +197,14 @@ int run(int argc,char **argv) {
     const int vulkan=natural(device.substr(6),"invalid device");
     const int threads=natural(argv[3],"invalid thread count");
     const Slice part=parse_slice(argv[4]);
-    require(argc-4==part.files(),"expected one file per intersected V4 shard");
+    const bool layered=layer_files();
+    const int inputs=layered?part.end-part.begin:part.files();
+    require(argc-4==inputs,layered?"expected one file per routed layer":"expected one file per intersected V4 shard");
 
     const bool normalized=return_head();
     const char *tail=std::getenv("MOENET_TAIL_GGUF");
     require(normalized?part.end==route_count && tail && *tail:!tail,"return head requires a strict final worker and tail GGUF");
-    if(tail) for(int i=0;i<part.files();i++) require(std::string_view(tail)!=argv[i==0?1:4+i],"tail requires a separate GGUF");
+    if(tail) for(int i=0;i<inputs;i++) require(std::string_view(tail)!=argv[i==0?1:4+i],"tail requires a separate GGUF");
 
     std::unique_ptr<mnb::Library> lib;
     for(const std::string &name: want.empty()?std::vector<std::string>{"hip","cuda","sycl"}:std::vector<std::string>{want}) {
@@ -217,7 +219,7 @@ int run(int argc,char **argv) {
 
     std::vector<std::unique_ptr<mnb::Gguf>> files;
     std::vector<const mnb::Gguf *> views;
-    for(int i=0;i<part.files();i++) {
+    for(int i=0;i<inputs;i++) {
         files.push_back(std::make_unique<mnb::Gguf>(argv[i==0?1:4+i]));
         views.push_back(files.back().get());
     }
