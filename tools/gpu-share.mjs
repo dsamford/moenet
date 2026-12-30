@@ -11,7 +11,7 @@ const json=async file=>existsSync(file)?JSON.parse(await readFile(file,'utf8')):
 const plain=e=>String(e?.message??e).replace(/[\x00-\x1f\x7f-\x9f]/g,' ').slice(0,300);
 // Only a lost connection is worth another try. Everything else needs a person.
 const lost=e=>/Unexpected EOF|deadline exceeded/.test(e.message)||
-  ['ECONNRESET','EPIPE','ETIMEDOUT','ENETUNREACH','EHOSTUNREACH','ERR_STREAM_DESTROYED','ERR_STREAM_PREMATURE_CLOSE','ERR_STREAM_WRITE_AFTER_END'].includes(e.code);
+  ['ECONNRESET','ECONNABORTED','ECANCELED','EPIPE','ETIMEDOUT','ENETUNREACH','EHOSTUNREACH','ERR_STREAM_DESTROYED','ERR_STREAM_PREMATURE_CLOSE','ERR_STREAM_WRITE_AFTER_END'].includes(e.code);
 const time=s=>s>=5400?(s/3600).toFixed(1)+' h':s>=90?Math.round(s/60)+' min':Math.round(s)+' s';
 
 // The worker keeps the folder available until its owner stops it. A lost
@@ -39,6 +39,8 @@ export async function shareModel({dir,pin,maxMbps,id,connect,put,get},{log=conso
         if(step!==last) log(step);
         last=step;
       }});
+      log('The coordinator closed the transfer connection');
+      await sleep(delay);
     } catch(error) {
       if(signal?.aborted) return;
       if(error.final||error.code==='ERR_SSL_TLSV1_ALERT_NO_APPLICATION_PROTOCOL') throw error.final?error:Error('This coordinator cannot fetch files. Upgrade it',{cause:error});
@@ -194,7 +196,7 @@ export async function followFetch(ask,{log=console.log,sleep=pause}={}) {
   log('Ctrl+C ends this display only. Use fetch CODE --cancel to stop the transfer.');
   let last='',shown=-Infinity;
   for(;;) {
-    const {fetch:f}=await ask();
+    const {fetch:f}=await ask().catch(cause=>{throw Error('The server stopped. The transfer continues when it runs again and the worker is connected',{cause});});
     if(!f) return log('Transfer cancelled');
     if(f.error) throw Error('Transfer failed. '+f.error);
     if(f.finished) return log('Complete, '+gb(f.totalBytes)+' verified in '+f.dir);

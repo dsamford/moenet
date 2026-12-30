@@ -110,6 +110,11 @@ async function sizeOf(path) {
   } catch(e) {if(e.code!=='ENOENT') throw e;}
 }
 
+async function present(root,{files}) {
+  const have=[];
+  for(const [i,{file,bytes}] of files.entries()) if((await sizeOf(join(root,file)))?.size===BigInt(bytes)) have.push(i);
+  return have;
+}
 // What the owner of a folder shares: the known layouts of which it has files.
 export async function sharedLayouts(dir,pin) {
   const root=await transferDirectory(dir,false),found=[];
@@ -122,8 +127,7 @@ export async function sharedLayouts(dir,pin) {
   for(const profile of gpuProfiles) found.push(nano(profile));
   const shared=[];
   for(const layout of found) {
-    const have=[];
-    for(const [i,{file,bytes}] of layout.files.entries()) if((await sizeOf(join(root,file)))?.size===BigInt(bytes)) have.push(i);
+    const have=await present(root,layout);
     // The license alone is no model, and a file two profiles share is not either.
     if(have.some(i=>!['license','mtp'].includes(layout.files[i].part))) shared.push({layout,have});
   }
@@ -131,23 +135,33 @@ export async function sharedLayouts(dir,pin) {
   return {root,shared};
 }
 
-// Worker side of one connection. Requests are answered in order.
+// Sender side of one connection. Requests are answered in order:
+//   {open:LAYOUT_SHA256}    -> {layout:TEXT if the asker may not have it, have:[file indexes]}
+//   {file:INDEX,from,bytes} -> exactly that many raw bytes, of the layout opened last
+//   {beat:1}                -> {beat:1}, at least every few minutes while nothing is asked
+//   {done:1}                -> {done:1}, and this function returns
+// open, beat and done are sent only when no bytes are outstanding.
 export async function serveShare({socket,read,put,get},{root,shared},{maxMbps,log=()=>{},progress=()=>{}}={}) {
   const pace=pacer(maxMbps);
-  let current,file,handle;
+  let current,have,file,handle;
   try {
     for(;;) {
       const message=await get(read,silenceMs);
       if(message.beat) {await put(socket,{beat:1});continue;}
+      if(message.done) return void await put(socket,{done:1});
       if(message.open) {
+        // The same index is another file in another layout.
+        await handle?.close();
+        handle=file=undefined;
         current=shared.find(s=>s.layout.sha256===message.open);
         if(!current) throw Error('The coordinator asked for a model that is not shared');
+        have=await present(root,current.layout); // It may have changed since the connection began.
         log('The coordinator fetches files of '+current.layout.id+' from '+root);
-        await put(socket,{layout:current.layout.id===flash.id?current.layout.text:undefined,have:current.have});
+        await put(socket,{layout:current.layout.id===flash.id?current.layout.text:undefined,have});
         continue;
       }
       const {file:index,from,bytes}=message,entry=current?.layout.files[index];
-      if(!entry||!current.have.includes(index)||!Number.isSafeInteger(from)||from<0||!Number.isInteger(bytes)||bytes<1||bytes>pieceBytes||from+bytes>entry.bytes)
+      if(!entry||!have.includes(index)||!Number.isSafeInteger(from)||from<0||!Number.isInteger(bytes)||bytes<1||bytes>pieceBytes||from+bytes>entry.bytes)
         throw Error('Invalid request for a model file');
       if(file!==index) {
         await handle?.close();
@@ -172,6 +186,12 @@ export async function serveShare({socket,read,put,get},{root,shared},{maxMbps,lo
       progress(entry,from+bytes);
     }
   } finally {await handle?.close();}
+}
+
+// The asker's side of a clean end. The connection can then be used for something else.
+export async function endShare({socket,read,put,get}) {
+  await put(socket,{done:1});
+  if(!(await get(read,silenceMs)).done) throw Error('Unexpected answer from the worker');
 }
 
 // Verified files keep a receipt, so a later try doesn't hash hundreds of
@@ -211,7 +231,7 @@ export async function planFetch(dir,layout,files,receipts={},synced=new Map()) {
   const need=todo.reduce((n,f)=>n+(f.exists?0:f.bytes-f.allocated),0);
   const {bsize,bavail}=await statfs(root),free=bsize*bavail;
   if(need&&free<need+spareBytes) throw Error('Not enough space in '+dir+'. The transfer needs '+gb(need+spareBytes)+' and '+gb(free)+' are free');
-  if(need) await checkLinks(root);
+  if(!known||todo.some(f=>!f.exists)) await checkLinks(root);
   return {root,todo,need,synced};
 }
 export const gb=n=>(n/1e9).toFixed(1)+' GB';

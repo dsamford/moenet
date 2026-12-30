@@ -46,4 +46,17 @@ The transfer uses the certificates and the port of the enrollment, on a connecti
 
 The coordinator can only ask for ranges of files in a layout whose digest both sites know. It never sends a path, and the worker refuses everything else in the folder, links included. The worker cannot start a transfer or choose a name or place on the coordinator. Names that mean something special on Windows are refused.
 
+## Messages
+
+The connection has its own TLS protocol name, `moenet-share/1`. Messages have a 4-byte big-endian length and JSON, like the registration. After the offer `{id,share:1,models}` and the answer `{accepted:true}`, the receiver asks and the sender answers in order:
+
+| Question | Answer |
+| --- | --- |
+| `{open:SHA256}` selects a layout | `{layout:TEXT,have:[INDEX,...]}`, without `layout` for a Nano model |
+| `{file:INDEX,from:OFFSET,bytes:N}`, N at most 1 MiB, up to 16 at a time | exactly N raw bytes of that file in the open layout |
+| `{beat:1}`, every 20 s while nothing else is asked | `{beat:1}` |
+| `{done:1}` ends the exchange cleanly | `{done:1}`, after which either side may close or reuse the connection |
+
+`open`, `beat` and `done` are sent only when no bytes are outstanding. Either side gives up after 3 minutes of silence. The exchange itself works in both directions, whichever end opened the TLS connection.
+
 A coordinator without this feature refuses the connection. Ordinary sessions between old and new releases don't change.

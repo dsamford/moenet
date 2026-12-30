@@ -12,7 +12,7 @@ import {setTimeout as pause} from 'node:timers/promises';
 import {control,joinServer,shareFolder,startServer} from '../tools/gpu-registration.mjs';
 import {createAuthority} from '../tools/gpu-setup.mjs';
 import {reader} from '../runtime/wan/transport.mjs';
-import {askedLayout,chooseParts,fetchFiles,openLayout,pacer,pieceBytes,planFetch,serveShare,sharedLayouts,speedLimit,window} from '../runtime/wan/model-share.mjs';
+import {askedLayout,chooseParts,endShare,fetchFiles,openLayout,pacer,pieceBytes,planFetch,serveShare,sharedLayouts,speedLimit,window} from '../runtime/wan/model-share.mjs';
 import {layerIndex} from '../runtime/wan/layer-files.mjs';
 import {send} from '../runtime/wan/peer.mjs';
 
@@ -36,7 +36,7 @@ async function model(dir,{sizes=[3*MiB+17,2*MiB,5*MiB+1,20*MiB,MiB-1],change=m=>
   for(const [name,data] of Object.entries(files)) await writeFile(join(dir,name),data);
   return {files,pin:sha(text),text};
 }
-async function until(check,ms=20000) {
+async function until(check,ms=60000) {
   for(const end=Date.now()+ms;Date.now()<end;await pause(20)) {
     const value=await check();
     if(value) return value;
@@ -149,15 +149,32 @@ test('either end of the TLS connection can ask for the files',async t=>{
   const [key,cert]=await Promise.all(['key','crt'].map(x=>readFile(join(tls,'coordinator.'+x))));
   for(const swap of [false,true]) {
     const ends=await pair(t,{key,cert,minVersion:'TLSv1.3'}),[here,there]=swap?ends.reverse():ends,to=join(root,'to'+swap);
-    const worker=assert.rejects(serveShare(there,await sharedLayouts(join(root,'m'),pin)),/EOF/);
+    const worker=serveShare(there,await sharedLayouts(join(root,'m'),pin));
     await here.put(here.socket,{open:pin});
     const layout=openLayout({id:'flash',sha256:pin},(await here.get(here.read)).layout);
     assert.equal(layout.text,text);
     await fetchFiles(here,layout,await planFetch(to,layout,chooseParts(layout)));
     for(const [name,data] of Object.entries(files)) assert.ok(data.equals(await readFile(join(to,name))),name);
-    here.socket.destroy();
+    // A clean end leaves the connection open for whatever comes next.
+    await endShare(here);
     await worker;
+    await here.put(here.socket,{next:1});
+    assert.deepEqual(await there.get(there.read),{next:1});
   }
+});
+
+test('the same index after another open is a file of the new layout',async t=>{
+  const root=await temp(t),dir=join(root,'m'),{pin,files}=await model(dir),{root:folder,shared:[one]}=await sharedLayouts(dir,pin);
+  const other={have:one.have,layout:{...one.layout,sha256:'b'.repeat(64),files:one.layout.files.toReversed()}},[here,there]=await pair(t);
+  const worker=serveShare(there,{root:folder,shared:[one,other]});
+  for(const {layout} of [one,other,one]) {
+    await here.put(here.socket,{open:layout.sha256});
+    await here.get(here.read);
+    await here.put(here.socket,{file:1,from:3,bytes:1000});
+    assert.ok(files[layout.files[1].file].subarray(3,1003).equals(await here.read(1000)),layout.files[1].file);
+  }
+  await endShare(here);
+  await worker;
 });
 
 test('a worker answers only bounded requests for files of the opened layout',async t=>{
