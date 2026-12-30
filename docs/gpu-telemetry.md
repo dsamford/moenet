@@ -24,7 +24,9 @@ The exchange uses the existing mutually authenticated connection. It happens aft
 
 A report omits prompt and output text, token ids, output hashes, host and user names, addresses (also in the reason for a link's class), paths, GPU serial numbers and enrollment codes. A failure includes only a known phase, a reason from a fixed list, the number of the GPU worker behind it and a recognized error code when available. The reasons are `worker-exited`, `decoder-exited`, `device-lost`, `out-of-memory`, `connection-lost`, `timeout`, `protocol-error`, `wrong-file`, `assertion`, `stopped`, `other-site` and `other`. The original exception text stays on its own machine, where the console shows it. Reports do show request length, batch sizes, draft acceptance, card models, versions and load. Keep them in the private state directory and review them before publishing.
 
-Each site treats the other's part as untrusted data. It accepts only known fields within fixed limits: 4 MiB compressed per site, 12,288 batches and 8,192 rounds. A longer prompt keeps its start and its most recent batches and states how many are left out.
+Each site treats the other's part as untrusted data. It accepts only known fields within limits of 4 MiB compressed per site, 12,288 batches and 8,192 rounds. A longer prompt keeps its start and its most recent batches. Omitted batches still count toward prompt completion when a resident worker starts its next request.
+
+A worker checks its own measurements when the coordinator returns the combined report. It ignores unknown fields and accepts an older coordinator that omits the failure reason, worker number or dropped-table notices. The size limit can also cause the coordinator to omit both timing tables together. If a known measurement otherwise disappears or changes, the worker keeps its local report and marks the exchange incomplete.
 
 Start a site with `--no-report` to turn reports off. It then writes none and sends none. The other site still writes its own part and lists the missing one as `not-offered`. The same happens with an older release on the other side.
 

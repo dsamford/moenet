@@ -213,7 +213,9 @@ export class RunReporter extends RunRecorder {
   // An open request with its whole prompt, not a warm-up.
   get whole() {
     const {promptTokens,rows}=this.options;
-    return this.open&&this.batches.length>=Math.ceil(promptTokens/rows);
+    // The bounded trace evicts batches from the middle of long prompts.
+    // Those rows still count at a resident boundary without a report frame.
+    return this.open&&this.batches.length+this.omitted>=Math.ceil(promptTokens/rows);
   }
   // Position zero on a site that is not the coordinator: a new request, or the
   // first one after a warm-up, which is not a request of its own.

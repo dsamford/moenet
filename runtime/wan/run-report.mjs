@@ -168,16 +168,25 @@ const tables={
   }}
 };
 function readTables(value,part) {
+  // A peer may already have discarded a table. Compare names as strings
+  // without using a wire value as an object key. At most one reason per
+  // missing table survives, and a local validation error takes precedence.
+  const dropped=Array.isArray(value.dropped)?value.dropped.slice(0,16):[];
+  part.dropped=[];
   for(const [name,{names,read,check}] of Object.entries(tables)) {
     part[name]=null;
     try {
       const rows=read(Object.hasOwn(value,name)?value[name]:undefined,name);
       if(rows) check(rows.columns,part.options);
+      else {
+        const prior=dropped.find(d=>d?.table===name);
+        if(prior) part.dropped.push({table:name,column:names.includes(prior.column)?prior.column:null});
+      }
       part[name]=rows;
     } catch(e) {
       // Only fixed column names leave this site, not the value.
       const column=/ (?:batches|rounds)\.(\w+)$/.exec(e.message)?.[1];
-      if(!part.dropped.some(d=>d.table===name)) part.dropped.push({table:name,column:names.includes(column)?column:null});
+      part.dropped.push({table:name,column:names.includes(column)?column:null});
     }
   }
 }
@@ -199,10 +208,7 @@ const partFields=object({
   gpus:list(need(gpu),64),
   machine:object({cpus:int(4096),cpuPercent:span,ownCpuPercent:span,memoryBytes:int(),freeMemoryBytes:object({start:int(),low:int(),end:int()}),samples:int()}),
   links:list(need(link),maxSites*maxSites),
-  shaders:object({count:int(),ms:num(0),events:list(object({pos:int(),rows:int(64),count:int(),ms:num(0),worker:int(64)}),64)}),
-  // Tables left out because a value in them was impossible.
-  dropped:(v,at)=>v===null||v===undefined?[]:Array.isArray(v)&&v.length<=16?v.map(x=>
-    ({table:Object.hasOwn(tables,x?.table)?x.table:null,column:tables[x?.table]?.names.includes(x?.column)?x.column:null})).filter(x=>x.table):fail(at)
+  shaders:object({count:int(),ms:num(0),events:list(object({pos:int(),rows:int(64),count:int(),ms:num(0),worker:int(64)}),64)})
 });
 
 export function checkPart(value) {
@@ -279,23 +285,20 @@ export function checkParts(parts,missing,{local=false}={}) {
   if((!local&&clean[0].role!=='coordinator')||new Set(sites).size!==sites.length||sites.some(s=>s>=sites.length)) fail('order');
   return {parts:clean,missing:absent};
 }
-// Whether a returned part still says what this site sent. An older coordinator
-// drops fields it doesn't know and a newer one adds some, so compare only what
-// both have. A table may be left out for its size.
-function echoes(back,sent,name) {
-  if(back===null&&Object.hasOwn(tables,name)) return true;
-  if(Array.isArray(back)) return Array.isArray(sent)&&back.length===sent.length&&back.every((x,i)=>echoes(x,sent[i]));
-  if(back&&typeof back==='object') return Boolean(sent)&&typeof sent==='object'&&!Array.isArray(sent)&&
-    Object.keys(back).every(key=>key==='dropped'||!Object.hasOwn(sent,key)||echoes(back[key],sent[key],key));
-  return back===sent;
-}
-// `own` is this site's part. Its identity must be there and unchanged.
+// Compare both sides in the same schema. Unknown future fields disappear
+// during validation, but a known measurement cannot be added or removed.
+// Only explicitly versioned extensions may be absent on older coordinators.
 export function readParts(body,own) {
   const {parts,missing}=unpack(body,maxAll),clean=checkParts(parts,missing);
   if(own) {
-    const back=parts.find(p=>p.site===own.site);
-    if(!back||['kind','id','site','role','status','started'].some(key=>back[key]!==own[key])||
-      !echoes(back,JSON.parse(JSON.stringify(own)))) fail('own part');
+    const sent=checkPart(own),index=parts.findIndex(p=>p.site===sent.site),back=parts[index];
+    if(!back||['kind','id','site','role','status','started','ended'].some(key=>back[key]!==sent[key])) fail('own part');
+    if(!Object.hasOwn(back,'dropped')) sent.dropped=[];
+    if(sent.error&&back.error) for(const key of ['reason','worker'])
+      if(!Object.hasOwn(back.error,key)) sent.error[key]=null;
+    // The size fallback explicitly nulls both tables together.
+    if(back.batches===null&&back.rounds===null) sent.batches=sent.rounds=null;
+    if(JSON.stringify(clean.parts[index])!==JSON.stringify(sent)) fail('own part');
   }
   return clean;
 }
