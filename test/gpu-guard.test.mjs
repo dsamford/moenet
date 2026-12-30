@@ -1,7 +1,8 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {readFileSync} from 'node:fs';
-import {gpuContext,gpuModel} from '../runtime/wan/gpu-guard.mjs';
+import {nativeEnvironment} from '../runtime/wan/gpu-env.mjs';
+import {gpuContext,gpuContextHeader,gpuModel} from '../runtime/wan/gpu-guard.mjs';
 
 const loader=[
   '#include "llama-model.h"',
@@ -11,11 +12,17 @@ const loader=[
 ];
 const scheduler=[
   '#include "llama-context.h"',
-  '    auto status = ggml_backend_sched_graph_compute_async(sched.get(), gf);'
+  '    auto status = ggml_backend_sched_graph_compute_async(sched.get(), gf);',
+  '    auto * res = get_gf_res_prev();\n    auto * gf  = res->get_gf();\n',
+  'llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, llm_graph_type gtype, llama_memory_context_i * mctx, ggml_status & ret) {',
+  '    GGML_ASSERT(n_outputs >= 1);\n\n    ggml_backend_sched_reset(sched.get());\n',
+  '        // reset the previous graph results to make sure that they won\'t be reused\n',
+  '    gf_res_prev_active = nullptr;\n\n    gf_res_reserve->set_max_nodes(max_nodes);\n'
 ];
+const members=['    ggml_backend_sched_ptr sched;\n'];
 const source=name=>readFileSync(new URL('../runtime/wan/'+name,import.meta.url),'utf8');
 
-for(const [name,transform,lines] of [['loader',gpuModel,loader],['scheduler',gpuContext,scheduler]]) {
+for(const [name,transform,lines] of [['loader',gpuModel,loader],['scheduler',gpuContext,scheduler],['graph members',gpuContextHeader,members]]) {
   test('strict GPU '+name+' edits are reversible and refuse ambiguous upstream source',()=>{
     const raw=lines.join('\n')+'\n';
     const changed=transform(raw);
@@ -45,6 +52,27 @@ test('the first GPU checkpoint has no leading comma even after multiple prefill 
   const decoder=source('decode.cpp');
   assert.match(decoder,/if\(stage && \(completed%64==0 \|\| completed==n\)\)/);
   assert.match(decoder,/if\(prefixes\.tellp\(\)>0\) prefixes<<',';\s+prefixes<<'\['<<completed<<',';/);
+});
+
+test('each row and output count keeps its own graph in one shared compute buffer',()=>{
+  const patched=gpuContext(scheduler.join('\n'));
+  // Select before the graph is read, so reuse and allocation see one entry.
+  assert.match(patched,/moenet_select_graph\(ubatch\.n_tokens\);\s+auto \* res = get_gf_res_prev\(\);/);
+  assert.match(patched,/key\(rows, int32_t\(n_outputs\)\)/);
+  assert.match(patched,/ggml_backend_sched_synchronize\(sched\.get\(\)\);\s+auto & next = moenet_graphs\[key\];/);
+  assert.match(patched,/ggml_backend_sched_new_child\(sched\.get\(\)/);
+  assert.doesNotMatch(patched,/ggml_backend_sched_new\(/);
+  // Reservations and memory updates invalidate the graphs not in use as well.
+  assert.equal(patched.match(/^ +moenet_reset_graphs\(\);$/gm).length,2);
+  // A new reservation drops them, before it can replace the scheduler.
+  assert.match(patched,/moenet_graphs\.clear\(\);\s+moenet_graph_key = \{0, 0\};\s+gf_res_prev_active = nullptr;/);
+  const guard=source('gpu-guard.hpp');
+  assert.match(guard,/return requested_device\(\) && !\(value && \*value == '0'\);/);
+  const env=(value,device='Vulkan0')=>nativeEnvironment(device,value===undefined?{}:{MOENET_ROW_GRAPHS:value},'linux').MOENET_ROW_GRAPHS;
+  assert.equal(env(undefined),undefined);
+  assert.equal(env('0'),'0');
+  assert.equal(env('1'),undefined);
+  assert.equal(nativeEnvironment(undefined,{MOENET_ROW_GRAPHS:'0'},'linux').MOENET_ROW_GRAPHS,undefined);
 });
 
 test('the scheduler guard inspects every graph before dispatch and binds both patches to the bridge',()=>{

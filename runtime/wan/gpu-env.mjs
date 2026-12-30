@@ -17,6 +17,8 @@ export function nativeEnvironment(strictDevice,source=process.env,platform=proce
   Object.assign(env,{OMP_WAIT_POLICY:'PASSIVE',KMP_BLOCKTIME:'0'});
   if(strictDevice!==undefined) env.MOENET_STRICT_GPU=strictDevice;
   if(strictDevice!==undefined&&source.MOENET_GPU_SHADERS==='1') env.MOENET_GPU_SHADERS='1';
+  // Off switch for comparisons. b13735 then sets its graph up again on every new row count.
+  if(strictDevice!==undefined&&source.MOENET_ROW_GRAPHS==='0') env.MOENET_ROW_GRAPHS='0';
   if(preferVram) {
     env.GGML_VK_ENABLE_MEMORY_PRIORITY='1';
     env.GGML_VK_DISABLE_HOST_VISIBLE_VIDMEM='1';

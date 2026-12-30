@@ -177,6 +177,8 @@ Upgrade both hosts to alpha.12. Reuse the two-card enrollment and its MXFP4 cach
 
 For shader diagnostics on Linux, prefix the worker command with `MOENET_GPU_SHADERS=1`. Use a fresh log path for each connection. The [shader guide](https://github.com/dsamford/moenet/blob/v0.1.0-alpha.12/docs/late-shaders.md) describes the pipeline records. The packaged Windows Vulkan library does not emit shader events. Normal GPU timings remain available on both platforms.
 
+On newer source builds, `MOENET_ROW_GRAPHS=0` turns off [prepared graphs per row count](late-shaders.md#prepared-graphs-per-row-count) for a comparison. The alpha.12 binaries predate this option.
+
 Run the following commands from Windows. Wait for `ready` before the first request. Check `list` after each submission and wait for `resident` with an incremented `requests` counter before issuing the next command.
 
 ~~~powershell
