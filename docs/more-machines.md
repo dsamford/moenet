@@ -2,7 +2,7 @@
 
 A session can use the coordinator and up to eight other machines, each with one to eight GPUs. The coordinator runs the first layers and every other machine one consecutive range. A batch visits each machine once per round.
 
-All machines connect to the coordinator, as before. It passes each machine's result on to the next one. The machines never connect to each other and need no open port.
+All machines connect to the coordinator, as before. It passes each machine's result on to the next one. No machine but the coordinator needs an open port. With [`--peer-links`](#direct-links-between-workers) neighbouring workers send their results to each other directly instead.
 
 **Status.** The whole path, from joining to the lost connection of a machine, ran with the real model in three containers with one R9700 each, over simulated links. The coordinator was a Linux lab build there. Three separate computers and a Windows coordinator have not been tested yet.
 
@@ -37,13 +37,57 @@ The first lines of the answer name the chain, the layers of each machine and the
 
 The planner asks each ready machine for its free memory right before the run. It uses the measured round trip and speed of each connection, and the link format of each. Up to five candidates, it tries every order. With six to eight candidates, it tracks which layers each subset can cover and keeps promising orders ending at each machine. This preserves feasible splits while bounding planning time. It may miss a faster order. Each retained order uses the same detailed memory and layer timing checks.
 
-* **A machine that only slows the output stays unused.** The answer says so in one line. Each further machine adds a full round trip to every round, because the coordinator passes the data on. If one other machine can hold all remaining layers, that is usually faster.
+* **A machine that only slows the output stays unused.** The answer says so in one line. Each further machine adds a full round trip to every round, because the coordinator passes the data on. A direct link makes that shorter. If one other machine can hold all remaining layers, that is usually faster.
 * `--with` overrides this, but not the memory limit. If the layers do not fit, the run is refused and the message names the missing bytes of each GPU. Every machine stays ready.
-* The coordinator sends each prompt batch once per machine, so its upload speed limits long prompts sooner. `--wan-format bf16` or `--wan-format int8` sends less. Both change values slightly. See [link formats](gpu-quickstart.md#local-networks-and-link-formats).
+* With relaying, the coordinator uploads each batch once per worker machine. This can limit prompt speed. Compatible MXFP4 internet links default to INT8. BF16 and INT8 both reduce bytes and round values. See [link formats](gpu-quickstart.md#local-networks-and-link-formats).
 
 Use `--without` to narrow the candidate list to eight machines if more are ready. Excluded machines receive no placement probes. A worker started with an explicit `--layers` range can only use the files it already has and that initial range.
 
 A worker with a small GPU gets as many layers as its free memory allows. Limit it with `--vram-limit`. It only ever receives layers of its own range. Only the last machine needs the tail file for `--return head`.
+
+## Direct links between workers
+
+Without them, a result travels from one worker to the coordinator and from there to the next worker. With `--peer-links` it goes straight to the next worker. That saves up to one trip through the coordinator per round, and the coordinator's upload. Both paths preserve frame order. Rounding can change if the links negotiate different formats. The switch is off by default and has to be set by all three owners.
+
+~~~sh
+./moenet --server --peer-links ...                          # coordinator
+./moenet --worker --allow-inference --profile mxfp4 --peer-links   # each enrolled worker
+~~~
+
+For a resident session with all required files already cached, add `--cache-only --resident` on each worker. Every direct link negotiates a format supported by both ends. Compatible internet links default to INT8. Local links, IQ2 and peers without INT8 support default to float32. Use `--lan-format float32 --wan-format float32` for a comparison without transport rounding.
+
+The planner first chooses the machines and their order using the relay costs. Only adjacent workers in that order receive introductions. Before any layers load, they try the following paths and compare the measured direct connection with the relay. A failed warm-up falls back to the relay.
+
+1. **IPv6**, if both have a public address.
+2. **IPv4 through home routers.** Each worker opens a fresh port. The coordinator verifies the reported endpoint against a connection it observed from the enrolled worker for this attempt. Both workers then dial at the same moment. This can work without router changes. Workers seen behind the same public IP, or both beside the coordinator on private addresses, may use their private addresses.
+3. **An address that an owner named**: `--peer-address HOST:PORT` on a worker whose router forwards that port to it. `--peer-listen HOST:PORT` is the local side, if it differs. The port is open only while the machines are being connected, for a few seconds. Private destinations are restricted to peers seen on the same public IP or both on private addresses.
+4. **The coordinator passes the data on**, as without the switch. If one router uses a new public port for every destination, only way 3 or the relay remains.
+
+The answer of `run` and the run report name the path of each hop, and the reason if it is the relay. The path does not change during a session. If a direct link is lost, the session ends like after any lost connection.
+
+**What the other owner learns.** A neighbour can learn your public address, your private one on a shared network, and what you put into `--peer-address`, even if the relay wins. A shared public IP can represent several homes. The coordinator receives the private address during the IPv4 check. Reports omit the addresses.
+
+**Security.** Each worker makes a new key and certificate for every session. The coordinator hands over only the certificates on the enrolled connections. Private keys stay on their owners' machines. Each side accepts only the introduced certificate for this session. A direct link carries results between layers and nothing else: no commands, files or tokens. Enable this with a coordinator and workers you trust. The coordinator chooses whom each worker dials. Neighbours receive the intermediate model values in plaintext after TLS decryption.
+
+**Status.** Tested with stand-in GPUs across simulated home routers, and with the real model in three containers on one computer without routers. Windows loopback tests also cover direct links, relay fallback and disconnects with simulated GPUs. Separate homes, physical routers and a Windows coordinator driving multiple remote GPU hosts remain unverified.
+
+### Check two computers first
+
+`tools/link-check.mjs` finds out in about two minutes whether two computers can connect directly. It needs Node 22 or newer (moenet's own `bin` folder has it), but no model and no GPU.
+
+1. Where a TCP port is open, for example on the coordinator's computer while moenet is stopped:
+
+       .\bin\node.exe tools\link-check.mjs meet 18442
+
+   It prints a one-time phrase. On Linux use `./bin/node tools/link-check.mjs meet 18442`.
+2. On **both** computers, with the public address of step 1:
+
+       .\bin\node.exe tools\link-check.mjs go HOST 18442 PHRASE
+
+   If Windows asks about network access for Node, allow it for the network you are on. Note whether it asked.
+3. Each computer prints lines between two `----` marks. They contain no address and no name. Send both blocks back, and nothing outside the marks.
+
+The two computers must be in different homes. Step 1 may run on neither of them, or the results say little about the routers.
 
 ## During a session
 

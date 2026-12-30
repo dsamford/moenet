@@ -22,7 +22,7 @@ export function chainParts({layerCounts,boxes,devices}) {
 export const machineOf=(id,current,devices,format)=>({id,cards:devices.map((d,i)=>({...d,worker:current.workers[i]})),
   held:current.held,download:!current.cacheOnly&&!current.fixedLayers,rttMs:current.link?.rttMs,...current.speed,link:current.link?.class,format,tail:current.tail});
 
-export async function runChain({members,first,settings,options,coordinator,measure,deliver,run,base,io:{put},log,idleMs,finished}) {
+export async function runChain({members,first,settings,options,relayed,coordinator,measure,deliver,run,base,io:{put},log,idleMs,finished}) {
   // `members` are {id, current} in chain order. Everything that one machine
   // decides in a two-machine session is decided once for all of them here.
   const ids=members.map(m=>m.id),boxes=members.map(m=>m.current.devices.map(d=>d.id));
@@ -35,7 +35,12 @@ export async function runChain({members,first,settings,options,coordinator,measu
   const warmPrefix=warmup&&task.tokens>2048?Math.min(task.tokens,context-gpuWarmReserve(draftMode==='fixed'?mtp.width:maxGpuDraft)):0;
   state('running');
   const all=job=>Promise.all(members.map((m,i)=>job(m.current,i,m.id)));
-  await all((c,i)=>put(c.socket,{tokens:task.tokens,capacity,warmPrefix,draftMode,rows,pipeline,chain:{box:i+1,boxes}}));
+  // With a direct link in the chain, every machine learns its neighbours and the
+  // format of what it sends on. The ways stay as they are for the whole session.
+  const direct=options.hops?.includes('direct'),{hops}=options,way=i=>direct&&hops[i]==='direct';
+  const onward=(request,i)=>direct?{onward:way(i)?request.hopFormats[i]:request.linkFormat[i]}:{};
+  await all((c,i)=>put(c.socket,{tokens:task.tokens,capacity,warmPrefix,draftMode,rows,pipeline,
+    chain:{box:i+1,boxes,...(direct&&{hops}),...(way(i-1)&&{before:ids[i-1]}),...(way(i)&&{after:ids[i+1]}),...(relayed?.[i]&&{relayed:relayed[i]})}}));
 
   const plan=async()=>{
     const [local,...devices]=await Promise.all([coordinator(rows),...members.map(({current})=>measure(current))]);
@@ -51,7 +56,7 @@ export async function runChain({members,first,settings,options,coordinator,measu
     // Each machine fetches only what it needs and does not have.
     await all((c,i)=>{
       c.layerCounts=placement.layerCounts;
-      return deliver(c,{layerCounts:placement.layerCounts,returnMode:activeReturn},parts[i]);
+      return deliver(c,{layerCounts:placement.layerCounts,returnMode:activeReturn,...onward(task,i)},parts[i]);
     });
   }
   async function nextRequest(out) {
@@ -69,12 +74,13 @@ export async function runChain({members,first,settings,options,coordinator,measu
     finally {clearTimeout(timer);for(const {current} of members) delete current.idleUntil;}
     if(!next||lost()) return null;
     state('running');
+    task=next;
     return {...next,requestedAt:performance.now()};
   }
   const cache=members.find(m=>m.current.cache)?.current.cache;
   await place(false);
   for(;;) {
-    const channel={...base,cache,placement,layerFiles:true,chain:{boxes},returnMode:activeReturn,layerCounts:placement.layerCounts,
+    const channel={...base,cache,placement,layerFiles:true,chain:{boxes,...(direct&&{hops})},returnMode:activeReturn,layerCounts:placement.layerCounts,
       socket:{destroy() {for(const {current} of members) current.socket.destroy();}},
       peers:members.map(({current})=>({socket:current.socket,read:current.read,link:current.link,report:current.shareReports,beat:true})),
       peerWorkers:members.flatMap(({current})=>current.workers),
@@ -85,7 +91,7 @@ export async function runChain({members,first,settings,options,coordinator,measu
       await cache.recheck?.();
       review=reviewChain(await plan(),placement);
       if(activeReturn!==settings.returnMode&&settings.returnMode) Object.assign(review,{reload:true,reason:'return-mode'});
-      await all(c=>put(c.socket,{reload:review.reload}));
+      await all((c,i)=>put(c.socket,{reload:review.reload,...onward(task,i)}));
       review.probeMs=performance.now()-start;
       channel.review=review;
       for(const {current} of members) current.review=review;

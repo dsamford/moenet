@@ -1,7 +1,8 @@
 // Which machines take part in a session, in which order, and which layers each
 // one gets. Every machine is visited once per round and holds consecutive
-// layers. All frames pass through the coordinator, so a machine costs a whole
-// round trip and a second upload of each batch. Planning only: no sockets.
+// layers. Through the coordinator a machine costs a whole round trip and a second
+// upload of each batch. A direct link between two neighbours saves that detour.
+// Planning only: no sockets.
 import {maxGpuDraft} from '../runtime/wan/context.mjs';
 import {defaultGpuPipeline} from '../runtime/wan/lanes.mjs';
 import {mtp} from '../runtime/wan/decoder.mjs';
@@ -12,6 +13,7 @@ import {runtimeReserve} from '../runtime/wan/gpu-cards.mjs';
 import {routed} from '../runtime/wan/network.mjs';
 import {chooseLayers,gpuBudget,gpuDraftSelection,layerWeights,plannedRows} from './gpu-plan.mjs';
 import {stageCap,stageContext} from './native-long.mjs';
+import {relayText} from './gpu-report.mjs';
 
 // Rough figures from two-machine sessions, used to compare chains and to say what
 // a machine would change. Drafting, choosing tokens and the coordinator's own
@@ -31,25 +33,43 @@ function* chains(machines,need,most=maxBoxes,picked=[]) {
   if(picked.length<most) for(const m of machines) if(!picked.includes(m)) yield* chains(machines,need,most,[...picked,m]);
 }
 
-export function estimateChain(chain,cards,counts,{rows,tile,depth,head,k}) {
+// The direct link between two machines, in either direction.
+const between=(links,a,b)=>links?.find(l=>l.ids.includes(a.id)&&l.ids.includes(b.id));
+
+export function estimateChain(chain,cards,counts,{rows,tile,depth,head,k,links,hops:fixed}) {
   const cost=cards.map((c,i)=>(c.layerMs??defaultLayerMs)*counts[i]);
   // Bytes to and from one machine. Only the last one sends the short reply.
   const hop=(m,i,n,phase)=>{
     const format=phaseFormats(m.format)[phase],short=head&&i===chain.length-1;
     return {out:mbps(wireSize(n,false,format),m.upMbps),back:mbps(wireSize(n,short,format),m.downMbps)};
   };
-  const round=chain.map((m,i)=>({...hop(m,i,tile,'decode'),rtt:m.rttMs??defaultRttMs}));
-  const linkMs=total(round.map(h=>h.rtt+h.out+h.back));
+  // One batch around the chain. Every hop takes the shorter way, unless the
+  // session has settled that already.
+  const half=m=>(m.rttMs??defaultRttMs)/2;
+  const trip=(n,phase,hops)=>{
+    const each=chain.map((m,i)=>hop(m,i,n,phase)),last=chain.length-1;
+    const legs=chain.slice(1).map((m,i)=>{
+      const link=between(links,chain[i],m),relay=each[i].back+half(chain[i])+half(m)+each[i+1].out;
+      const send=link?mbps(wireSize(n,false,phaseFormats(link.format)[phase]),link.mbps):undefined,direct=link?link.rttMs/2+send:Infinity;
+      const way=hops?.[i]??(direct<relay?'direct':'relay');
+      return {way,ms:way==='direct'?direct:relay,send,local:link?.link==='local'};
+    });
+    const outs=[chain[0],...chain.slice(1).filter((_,i)=>legs[i].way==='relay')],backs=[...chain.slice(0,-1).filter((_,i)=>legs[i].way==='relay'),chain[last]];
+    const at=m=>each[chain.indexOf(m)],sum=(list,key,local)=>total(list.filter(m=>(m.link==='local')===local).map(m=>at(m)[key]));
+    return {hops:legs.map(l=>l.way),ms:half(chain[0])+each[0].out+total(legs.map(l=>l.ms))+each[last].back+half(chain[last]),
+      // Machines on the internet share the coordinator's connection, a local one
+      // has its own, and so has a direct link.
+      stages:[sum(outs,'out',false),sum(backs,'back',false),...outs.filter(m=>m.link==='local').map(m=>at(m).out),
+        ...backs.filter(m=>m.link==='local').map(m=>at(m).back),...legs.filter(l=>l.way==='direct').map(l=>l.send)]};
+  };
+  const round=trip(tile,'decode',fixed),{hops}=round,linkMs=round.ms;
   const roundMs=roundOtherMs+total(cost)+cards.length*cardMs+linkMs;
-  // The prompt runs as a pipeline: its slowest stage sets the pace. Machines on
-  // the internet share the coordinator's connection, a local one has its own.
-  const batch=chain.map((m,i)=>({...hop(m,i,rows,'prefill'),rtt:m.rttMs??defaultRttMs,local:m.link==='local'}));
-  const wan=batch.filter(h=>!h.local);
-  const stages=[...cost.map(ms=>ms+cardMs),total(wan.map(h=>h.out)),total(wan.map(h=>h.back)),
-    ...batch.filter(h=>h.local).flatMap(h=>[h.out,h.back])];
-  const loop=total(cost)+cards.length*cardMs+total(batch.map(h=>h.rtt+h.out+h.back));
+  // The prompt runs as a pipeline: its slowest stage sets the pace.
+  const batch=trip(rows,'prefill',hops);
+  const stages=[...cost.map(ms=>ms+cardMs),...batch.stages];
+  const loop=total(cost)+cards.length*cardMs+batch.ms;
   const batchMs=Math.max(...stages,loop/depth);
-  return {roundMs,linkMs,tokensPerSecond:(tokensPerRound[k]??3.5)*1000/roundMs,promptTokensPerSecond:rows*1000/batchMs};
+  return {hops,roundMs,linkMs,tokensPerSecond:(tokensPerRound[k]??3.5)*1000/roundMs,promptTokensPerSecond:rows*1000/batchMs};
 }
 
 const holds=(range,has)=>range.every(p=>has.has(p));
@@ -135,7 +155,7 @@ function largeOrders(coordinator,pool,{include,current,most,wantsHead,returnMode
 // layerMs,worker}], held: [layers], download: may it fetch others}. A machine
 // also has {rttMs,upMbps,downMbps,link,format,tail}, seen from the coordinator.
 export function chooseChain({tokens,profile,outputCap=stageCap,rows,draftMode,policy,depth=defaultGpuPipeline,returnMode,
-  coordinator,machines,include=[],exclude=[],current,order,spare=false,most=maxBoxes}) {
+  coordinator,machines,include=[],exclude=[],current,order,links,hops,spare=false,most=maxBoxes}) {
   const model=gpuModel(profile),context=stageContext(tokens,outputCap),prefillRows=plannedRows(rows,context);
   // Batches sent ahead carry about as many rows per round trip as fixed-3.
   const draft=gpuDraftSelection(draftMode,{policy}),k=draft.draftMode==='ahead'?3:draft.proposalLimit;
@@ -157,7 +177,7 @@ export function chooseChain({tokens,profile,outputCap=stageCap,rows,draftMode,po
   if(!order&&machines.filter(m=>!exclude.includes(m.id)).length>maxBoxes)
     throw Error('Choose at most '+maxBoxes+' machines with --without before planning');
   const wantsHead=depth>1&&returnMode!=='full'&&nativeExperts(profile);
-  const options=()=>({rows:prefillRows,tile:Math.min(k+1,outputCap),depth,k});
+  const options=()=>({rows:prefillRows,tile:Math.min(k+1,outputCap),depth,k,links,hops});
   // The same budget table serves the subset search and the final exact cut.
   // Only the first card owns the decoder. gpuBudget charges the tail only
   // for a range ending at the final layer of a short-return session.
@@ -253,7 +273,7 @@ export function chooseChain({tokens,profile,outputCap=stageCap,rows,draftMode,po
       (slower?', because every round makes one more trip':'')};
   });
   const cards=[coordinator,...machines].flatMap(m=>m.cards);
-  return {...chosen,route:'relay',unused,rough:cards.some(c=>c.layerMs===undefined)||machines.some(m=>m.upMbps===undefined)};
+  return {...chosen,unused,rough:cards.some(c=>c.layerMs===undefined)||machines.some(m=>m.upMbps===undefined)};
 }
 
 // Between two requests of a loaded session: does another cut help? The free
@@ -267,7 +287,7 @@ export function reviewChain(options,placement) {
     if(!Number.isSafeInteger(c.freeBytes)||c.freeBytes<0) throw Error('Invalid resident GPU probe');
     return {...c,freeBytes:Math.min(c.totalBytes??Number.MAX_SAFE_INTEGER,c.freeBytes+old.estimatedVramBytes)};
   })});
-  const plan=chooseChain({...options,coordinator:unloaded(options.coordinator),machines:options.machines.map(unloaded),order:placement.ids,spare:true});
+  const plan=chooseChain({...options,coordinator:unloaded(options.coordinator),machines:options.machines.map(unloaded),order:placement.ids,hops:placement.hops,spare:true});
   const from=placement.layerCounts,to=plan.layerCounts;
   const capsChanged=seen.some((c,i)=>c.vramLimitBytes!==placement.devices[i].vramLimitBytes),pressured=seen.some(c=>c.freeBytes<cushion);
   const slowest=counts=>Math.max(...seen.map((c,i)=>(c.layerMs??defaultLayerMs)*counts[i]));
@@ -288,5 +308,7 @@ export function describeChain(plan) {
   }
   const speed=', about '+Math.round(plan.tokensPerSecond)+' tokens per second for output and '+Math.round(plan.promptTokensPerSecond)+' for the prompt'+
     (plan.rough?' (a rough estimate, not every card and link has been measured)':'');
-  return ['Chain: '+parts.join(', ')+speed,...plan.unused.map(u=>'Machine '+u.id+' unused: '+u.reason)];
+  const ways=(plan.hops??[]).flatMap((way,i)=>way==='direct'?['Direct connection from machine '+plan.ids[i]+' to '+plan.ids[i+1]]:
+    plan.relayed?.[i]?['Machine '+plan.ids[i]+' to '+plan.ids[i+1]+': through the coordinator, because '+relayText(plan.relayed[i])]:[]);
+  return ['Chain: '+parts.join(', ')+speed,...ways,...plan.unused.map(u=>'Machine '+u.id+' unused: '+u.reason)];
 }

@@ -198,7 +198,10 @@ export async function startGpuListener(manifest,site,dir,open=launch,channel) {
   // first block, or the decoder's own header at the end of the chain.
   const answers=last?owners[0].blocks[0]:boxOwners(owners,box+1)[0].blocks[0];
   const framed=shared||channel?.beat===true;
-  let life;
+  // Direct connections to the machines before and after this one. Without them
+  // frames come from and go to the coordinator.
+  const {before:source,after:target}=channel?.neighbours??{};
+  let life,ended=false;
   const listener=channel?null:await listenChain(endpoint);
   const flow=lanes();
   let socket,reload=false,stopped=false;
@@ -206,14 +209,15 @@ export async function startGpuListener(manifest,site,dir,open=launch,channel) {
     // Closing the socket alone leaves a full queue waiting for its oldest reply.
     flow.fail(Error('GPU site listener closed'));
     life?.stop();
-    if(!reload) socket?.destroy();
+    ended=true;
+    if(!reload) for(const s of [socket,source?.socket,target?.socket]) s?.destroy();
     await Promise.all([listener?.close(),pool.close()]);
   }
   async function session() {
     // The read under way, so that a failing site can stay in step with the
     // stream while it hands over its part of the report.
-    let reading,tcpBefore;
-    const meter=linkMeter();
+    let reading,tcpBefore,targetBefore;
+    const meter=linkMeter(),inward=source?linkMeter():meter,onward=target?linkMeter():meter;
     // Linux ss counts packets sent by this worker. Every request gets a
     // new baseline, after warm-up and between resident requests. ss takes tens
     // of milliseconds, so it runs beside the first batch, whose reply waits for
@@ -224,6 +228,11 @@ export async function startGpuListener(manifest,site,dir,open=launch,channel) {
       const tcp=tcpSince(now,before);
       if(!legacyLinkReport||tcp) recorder.link(box,0,{...(!legacyLinkReport&&meter.fields()),...(tcp&&{tcp})});
       tcpBefore=null;
+      if(source) recorder.link(box,box-1,{path:'direct',...inward.fields()});
+      if(target) {
+        const start=await targetBefore,end=start?await (channel.tcpCounters??tcpCounters)(target.socket):null,tcp=tcpSince(end,start);
+        recorder.link(box,box+1,{path:'direct',...onward.fields(),...(tcp&&{tcp})});
+      }
     }
     async function tcpStart() {
       // Older coordinators may omit the report exchange between two requests.
@@ -231,8 +240,14 @@ export async function startGpuListener(manifest,site,dir,open=launch,channel) {
       await recorder.restart();
       recorder.links.delete(box+'>0');
       if(channel.link&&!legacyLinkReport) recorder.link(box,0,linkFields(channel.link));
-      meter.reset();
+      for(const m of new Set([meter,inward,onward])) m.reset();
       tcpBefore=sampleTcp();
+      const direct=l=>({path:'direct',rttMs:{start:{n:1,p50:Number(l.rttMs.toFixed(3))}}});
+      if(source) recorder.link(box,box-1,direct(source));
+      if(target) {
+        recorder.link(box,box+1,direct(target));
+        targetBefore=(channel.tcpCounters??tcpCounters)(target.socket);
+      } else if(channel.relayed) recorder.link(box,box+1,{path:'relay',fallback:channel.relayed});
     }
     try {
       socket=channel?.socket??await listener.accept();
@@ -267,12 +282,14 @@ export async function startGpuListener(manifest,site,dir,open=launch,channel) {
       // Frames come in on `input` and results leave on `output`. Everything else
       // belongs to the coordinator's connection. Without direct links all three
       // are that one connection, and each header tells what follows it.
-      const input={read},output={send:wire=>send(socket,wire)};
+      const input={read:source?.read??read},output={send:wire=>send(target?.socket??socket,wire)};
+      if(target) target.drain().then(()=>{throw Error('GPU machine link lost');}).catch(neighbourLost);
       // Handles what the coordinator sends besides frames. Returns the end of
       // this session, if it is one.
       async function control(raw) {
         if(isReportFrame(raw)) {
           const {kind,value,length}=readReportHeader(raw);
+          if(!shared&&kind!==frames.ping) throw Error('Unexpected run report frame');
           if(kind===frames.ask&&value===1&&channel.beat) {
             await flow.guard(answerReport(recorder,socket,read,value,()=>tcpEnd()));
             return {};
@@ -315,14 +332,15 @@ export async function startGpuListener(manifest,site,dir,open=launch,channel) {
         const body=await next(input.read(wireSize(info.rows,false,format)-16));
         const traced=detailed||recorder;
         const number=seq,arrived=traced?performance.now():0;
-        const frame=meter.unpack(head,body,format);
+        const frame=inward.unpack(head,body,format);
         const trace=traced?{ready:arrived,workers:[]}:undefined;
         const result=compute(frame,undefined,trace);
         pending.push(reply(async()=>{
           const response=await limit(result,timeout);
           if(response.length!==replySize(info.rows,tail)) throw Error('Wrong GPU return length');
           response.writeUInt32LE(answers,8);
-          const wire=meter.pack(response,format,tail);
+          // A machine with a neighbour is told how each of its own links packs.
+          const wire=onward.pack(response,channel?.onward?phaseFormats(channel.onward)[info.position<owners[0].promptTokens?'prefill':'decode']:format,tail);
           await baseline;
           // Stop before send. Its callback can overlap the return path.
           const sending=traced?performance.now():0;
@@ -336,6 +354,26 @@ export async function startGpuListener(manifest,site,dir,open=launch,channel) {
         }));
         if(pending.length===depth) await next(pending.shift());
       }
+      // The neighbour closes first when a session ends, or when it fails. The
+      // coordinator then says which of the two it was, so give it a moment.
+      function neighbourLost(error) {
+        const timer=setTimeout(()=>{if(!ended) flow.fail(error);},channel.graceMs??3000);
+        timer.unref();
+      }
+      // With a neighbour before this machine, its frames come beside the
+      // coordinator's control stream. The coordinator sends the next request only
+      // after this site has answered everything on that stream.
+      async function follow() {
+        for(;;) {
+          let raw;
+          try {raw=await source.header();} catch { /* Lost, as at the end. */ }
+          if(ended||flow.error) return;
+          if(!raw) return neighbourLost(Error('GPU machine link lost'));
+          source.taken();
+          if(!isBeat(raw)) await take(raw);
+        }
+      }
+      if(source) follow().catch(e=>flow.fail(e));
       for(;;) {
         const header=read(16,true);
         // The idle deadline starts once every earlier reply has been sent.
@@ -354,11 +392,12 @@ export async function startGpuListener(manifest,site,dir,open=launch,channel) {
           return;
         }
         if(channel?.beat&&isBeat(raw)) continue;
-        if((shared&&isReportFrame(raw))||raw.readUInt32LE()===rebalanceTag) {
+        if(((shared||channel?.beat)&&isReportFrame(raw))||raw.readUInt32LE()===rebalanceTag) {
           const end=await control(raw);
           if(!end) continue;
           return end.reload?end:undefined;
         }
+        if(source) throw Error('Unexpected frame from the coordinator');
         await take(raw);
       }
     } catch(error) {
@@ -538,6 +577,7 @@ export async function connectGpuSite(manifest,site,dir,open=launch,channel,depth
   const pool=await localWorkers(manifest,site,dir,0,open,recorder);
   const timeout=endpoint.timeoutMs;
   const hello=gpuHello(manifest,owners);
+  const direct=i=>owners[0].hops?.[i]==='direct';
   let peers=[],ledger,halted=false,active=0,seq=0,checking=false,reload=false;
   const flow=lanes();
   const reporting=()=>peers.some(p=>p.part);
@@ -655,9 +695,10 @@ export async function connectGpuSite(manifest,site,dir,open=launch,channel,depth
       validateReply(wanted,reply,replySize(info.rows,tail));
       return {reply,received,first,maxGap,bytes:answer.length};
     });
-    // The bytes of one request and its reply, as the first and last machine see them.
+    // A machine with a direct link to the next one answers nothing here.
     let sent=submit(peers[0],computed),result;
     for(const [i,peer] of peers.entries()) {
+      if(direct(i)) continue;
       const next=peers[i+1];
       result=collect(peer,next,sent);
       if(next) sent=next.format[phase]===peer.format[phase]&&!channel?.wholeFrames?result:submit(next,result.then(r=>r.reply));
@@ -727,11 +768,17 @@ export async function connectGpuSite(manifest,site,dir,open=launch,channel,depth
         throw Error('GPU rebalancing requires a completed request');
       checking=true;
       try {
+        await Promise.all(peers.map((p,i)=>direct(i)&&limit(p.settle(),timeout)));
         for(const p of peers) p.life?.stop();
         await Promise.all(peers.map(p=>limit(send(p.socket,boundary(seq)),timeout)));
         reload=await decide(channel,timeout);
         ledger=undefined;
-        if(!reload) for(const p of peers) p.listen();
+        if(!reload) {
+          for(const p of peers) p.listen();
+          // The next request reaches this machine through its neighbour, maybe
+          // sooner than the decision. Wait until it has taken the decision in.
+          await Promise.all(peers.map((p,i)=>direct(i-1)&&limit(p.settle(true),timeout)));
+        }
         return reload;
       } catch(e) {
         await close();
@@ -751,6 +798,7 @@ export async function connectGpuSite(manifest,site,dir,open=launch,channel,depth
       if(timing) console.error('MOENET_GPU_TIMING_ID',session);
       ledger=record(owners,profile);
       for(const p of peers) p.meter.reset();
+      for(const [i,p] of peers.entries()) if(direct(i)) p.watch(e=>flow.fail(e));
       recorder?.begin();
       for(const p of peers) {
         p.tcpBefore=p.shared&&(process.platform==='linux'||p.tcpCounters)?p.sampleTcp():null;
@@ -785,7 +833,9 @@ function remoteSite(conn,site,{recorder,first,tail=false}={}) {
   const shared=conn.report===true,framed=shared||conn.beat===true;
   const meter=linkMeter();
   // The read under way, and the bytes that a started frame still needs.
-  let reading,owed=0,frozen=false;
+  let reading,owed=0,frozen=false,held;
+  // The next header, also when `watch` already waits for it.
+  const head=()=>{const promise=held??read(16);held=undefined;return promise;};
   const peer={
     site,socket,read,link,first,shared,meter,tcpCounters:counters,format:phaseFormats(conn.linkFormat),
     flushed:Promise.resolve(),
@@ -829,7 +879,26 @@ function remoteSite(conn,site,{recorder,first,tail=false}={}) {
     // The run report's own frames. They need an idle route.
     async ask(kind,body,value) {
       await limit(send(socket,reportFrame(kind,body,value)),reportMs);
-      return limit(nextReport(read),reportMs);
+      return limit(nextReport(head),reportMs);
+    },
+    // A machine that answers to its neighbour says nothing here during a request,
+    // unless it fails.
+    watch(failed) {
+      const waiting=held??=read(16);
+      waiting.then(async raw=>{
+        if(held!==waiting) return;
+        held=undefined;
+        if(isBeat(raw)) return peer.watch(failed);
+        if(framed&&isReportFrame(raw)) peer.part=await takePart(readReportHeader(raw),read,site);
+        throw Error('The other GPU site failed');
+      }).catch(e=>{if(held!==waiting) failed(e);});
+      waiting.catch(failed);
+    },
+    // Both directions of the control stream are empty afterwards.
+    async settle(always=false) {
+      if(!always&&!held) return;
+      const {kind,length}=await peer.ask(frames.ping);
+      if(kind!==frames.pong||length) throw Error('Wrong run report answer');
     },
     async linkTimes(when,counts) {
       const {rttMs,...rest}=await measureLink(async(up,down)=>{
@@ -851,7 +920,7 @@ function remoteSite(conn,site,{recorder,first,tail=false}={}) {
       }
       await send(socket,reportFrame(frames.ask,undefined,Number(cut&&conn.beat===true)));
       for(;;) {
-        const {size,promise}=reading??{size:16,promise:read(16)};
+        const {size,promise}=reading??{size:16,promise:head()};
         reading=undefined;
         const raw=await promise;
         if(isReportFrame(raw)) {
