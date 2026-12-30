@@ -113,6 +113,25 @@ int main() {
         s.flush();
     }
     {
+        // No pause between batches, as during a long answer. The file has to keep up.
+        using clock=std::chrono::steady_clock;
+        ExpertStats s("live.json","nano","cuda","sm_120","matrix",0,false);
+        const auto start=clock::now();
+        std::filesystem::file_time_type last{};
+        int updates=0;
+        while(clock::now()-start<std::chrono::milliseconds(5500)) {
+            one(s);
+            std::this_thread::sleep_for(std::chrono::milliseconds(20));
+            std::error_code ec;
+            const auto at=std::filesystem::last_write_time("live.json",ec);
+            if(!ec && at!=last) {
+                last=at;
+                ++updates;
+            }
+        }
+        assert(updates==2); // after 2 s and after 4 s
+    }
+    {
         // Far faster than any model, so that some batches cannot be counted.
         ExpertStats s("flood.json","nano","cuda","sm_120","matrix",0,false);
         for(int i=0;i<200000;i++) one(s);

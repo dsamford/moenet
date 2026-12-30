@@ -282,13 +282,16 @@ class ExpertStats {
     bool stop=false,counted=false,busy=false,final=false; // final: `text` is the last try
     bool dirty=false,failed=false,warned_write=false,warned_drop=false; // dirty: the file misses something
     count sent=0,done=0,requested=0,offered=0,tried=0,dropped=0;
-    clock::time_point idle{},periodic{};
+    clock::time_point periodic{};
     std::thread counter,writer;
     static void warn(const char *what) {std::fprintf(stderr,"MOENET_GPU_EXPERT_WARNING %s\n",what);}
 
+    // How old the file may become while the model runs, also without a pause.
+    static constexpr std::chrono::milliseconds interval{2000};
+
     // These need the lock.
     void mark() {
-        if(!dirty) periodic=clock::now()+std::chrono::seconds(30);
+        if(!dirty) periodic=clock::now()+interval;
         dirty=true;
     }
     void give_up() {
@@ -297,13 +300,12 @@ class ExpertStats {
         queue.clear();
         done=sent;
         mark();
-        idle=clock::now();
+        periodic=clock::now();
         warn("COUNTING_STOPPED the profile is incomplete");
         changed.notify_all();
     }
     void not_written() {
         if(!final) mark(); // the next snapshot has everything
-        idle=clock::now()+std::chrono::seconds(2);
         if(warned_write) return;
         warned_write=true;
         warn("PROFILE_NOT_WRITTEN counting goes on, writing will be tried again");
@@ -315,8 +317,7 @@ class ExpertStats {
             const bool ending=stop && queue.empty();
             const auto now=clock::now();
             // A snapshot waits for the previous one to reach the disk.
-            if(dirty && !busy && (ending || (requested>offered && done>=requested) ||
-                                  now>=periodic || (queue.empty() && now>=idle))) {
+            if(dirty && !busy && (ending || (requested>offered && done>=requested) || now>=periodic)) {
                 const count lost=dropped,at=done;
                 const bool complete=!failed && !lost;
                 dirty=false;
@@ -334,7 +335,7 @@ class ExpertStats {
             if(queue.empty()) {
                 if(ending && !busy) return; // nothing dirty here
                 if(busy || !dirty) changed.wait(guard);
-                else changed.wait_until(guard,std::min(idle,periodic));
+                else changed.wait_until(guard,periodic);
                 continue;
             }
             const Batch b=std::move(queue.front());
@@ -347,7 +348,6 @@ class ExpertStats {
             if(failed) continue;
             ++done;
             mark();
-            idle=clock::now()+std::chrono::seconds(2);
         }
     }
     void store() {
