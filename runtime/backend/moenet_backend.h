@@ -233,7 +233,9 @@ typedef int (*mnb_expert_memory_v1_fn)(mnb_segment *,mnb_memory *);
  * backend warm-up. Otherwise call once after a synchronous decode. IDs
  * remain owned by the backend and are valid only within the callback.
  * Durations in ms are routed, main and their intersection. The last two
- * are -1 for serial execution. Intervals can include waits on the GPU. */
+ * are -1 for serial execution. Intervals can include waits on the GPU.
+ * All three are -1 if nothing was timed: with MNB_EXPERT_TIMING=0, or
+ * where the backend has ids only. */
 typedef int (*mnb_expert_sink_v2_fn)(void *,int32_t,uint32_t,uint32_t,const int32_t *,float,float,float);
 typedef int (*mnb_expert_read_v2_fn)(mnb_segment *,mnb_expert_sink_v2_fn,void *);
 
