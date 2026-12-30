@@ -154,6 +154,11 @@ test('a stranger at the other end is refused, and nobody there ends in time',asy
     meetPeer({...common,client:false,identity:third,expected:cert(A,session,a),connectTo:two})]);
   assert.equal(x.reason.refused,true);
   assert.equal(y.status,'rejected');
+  // The same with the stranger as the one that starts the handshake.
+  const [three,four]=await twins(t);
+  const [,z]=await Promise.allSettled([meetPeer({...common,client:true,identity:third,expected:cert(B,session,b),connectTo:three}),
+    meetPeer({...common,client:false,identity:B,expected:cert(A,session,a),connectTo:four})]);
+  assert.equal(z.reason?.refused,true);
   const start=performance.now();
   await assert.rejects(meetPeer({address:{host,port:1},port:0,client:true,identity:A,expected:cert(B,session,b),ms:300}),/No direct connection/);
   assert.ok(performance.now()-start<1500);
