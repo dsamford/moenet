@@ -226,7 +226,7 @@ export async function control(state,message) {
   } finally {socket.destroy();}
 }
 
-export async function startServer(opts,{sendFiles=sendLayers,sendLayer=sendLayerFiles,run=runSite,probe=placementDevices,prepare=prepareCache,prepareLayers=prepareLayerCache,resolveLocal=localWorkers,log=console.log}={}) {
+export async function startServer(opts,{modelRoot=join(home,'models','phase0'),sendFiles=sendLayers,sendLayer=sendLayerFiles,run=runSite,probe=placementDevices,prepare=prepareCache,prepareLayers=prepareLayerCache,resolveLocal=localWorkers,log=console.log}={}) {
   const model=gpuModel(opts.profile),{id:profile}=model;
   const state=resolve(opts.state??defaultState);
   await privateDir(state);
@@ -243,7 +243,7 @@ export async function startServer(opts,{sendFiles=sendLayers,sendLayer=sendLayer
   const choice=chosenWorkers(opts),local={site:'windows',profile,windowsDevice,...several,...choice};
   siteChoice(local);
   layerCosts(opts['layer-ms'],cards);
-  const dir=resolve(opts['model-dir']??join(home,'models','phase0',profile==='iq2'?'chain4':'chain4-'+profile));
+  const dir=resolve(opts['model-dir']??join(modelRoot,profile==='iq2'?'chain4':'chain4-'+profile));
   const head=resolve(opts.head??defaultHead(model,dir));
   const tls=join(state,'authority');
   const store=join(state,'workers');
@@ -853,8 +853,11 @@ export async function joinServer(opts,{receiveFiles=receiveLayers,receiveLayer=r
       await put(socket,{held,want,devices});
       const {assigned}=await get(read,600000);
       heldRange(assigned,true);
+      const requested=tailSync?[]:want;
+      if(requested&&(assigned.length!==requested.length||assigned.some((p,i)=>p!==requested[i])))
+        throw Error('Coordinator changed the requested layer range');
       log('Assigned layers '+layerRange(assigned)+'. Receiving the files that are missing here.');
-      result=await receiveLayer(socket,read,dir,{profile},progress());
+      result=await receiveLayer(socket,read,dir,{profile,assigned,held},progress());
       log('Synchronized '+id+'. Received '+result.transferredBytes+' bytes. Reused '+result.reusedBytes+'.');
     } else if(cacheOnly) {
       cache=await prepare(cfg,model.head,reviewEnabled,tail);
