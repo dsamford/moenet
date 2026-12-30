@@ -52,8 +52,10 @@ function checkedWorkers(workers,profile) {
   return workers;
 }
 
+export const coordinatorDevices=({windowsDevice,windowsWorkers=[]})=>[windowsDevice,...windowsWorkers];
+
 export function siteChoice(config) {
-  const devices=config.site==='windows'?[config.windowsDevice]:config.linuxDevices;
+  const devices=config.site==='windows'?coordinatorDevices(config):config.linuxDevices;
   return checkedWorkers(workerChoice(config,devices),config.profile);
 }
 
@@ -88,7 +90,8 @@ export async function nativeFiles(backend,{bin=gpuBin(),bundle=bundleFile,platfo
 
 // What a backend needs that is easily missing. Intel's licence sets terms for
 // passing its runtime on, so releases do not contain it.
-const runtimes={sycl:'the packages intel-oneapi-compiler-dpcpp-cpp-runtime-2026.2 (tested with 2026.2.2-5), libhwloc15, '+
+const runtimes={cuda:'NVIDIA driver 580 or newer with its CUDA library, libcuda.so.1 on Linux',
+  sycl:'the packages intel-oneapi-compiler-dpcpp-cpp-runtime-2026.2 (tested with 2026.2.2-5), libhwloc15, '+
   'a Level Zero loader from 1.20.2 and the Intel GPU driver, see docs/native-sycl.md'};
 
 function candidates(inventory) {
@@ -112,7 +115,7 @@ function candidates(inventory) {
 
 // Vulkan and native ordinals are unrelated. Join them by PCI address only, so
 // two cards of one model cannot be exchanged.
-export function matchNative(choice,vulkan,inventory,site) {
+export function matchNative(choice,vulkan,inventory,site,platform) {
   const {found,problems}=candidates(inventory);
   return choice.map(entry=>{
     if(entry.backend!=='native') return entry;
@@ -123,7 +126,7 @@ export function matchNative(choice,vulkan,inventory,site) {
     const native=found.filter(d=>d.pci===pci);
     if(!native.length) {
       // For a known card, name only its own backend, and Vulkan only where it may run.
-      const card=gpuCard(matches[0],site),why=card?problems.filter(p=>p.startsWith(card.backend+':')):problems;
+      const card=gpuCard(matches[0],site,platform),why=card?problems.filter(p=>p.startsWith(card.backend+':')):problems;
       throw Error(id+' ('+name+') is visible to Vulkan but not to a native backend'+
         (why.length?' ('+why.join(', ')+')':'')+'. Check its GPU runtime'+(!card||card.workers.includes('vulkan')?' or use --backend vulkan':''));
     }
@@ -142,12 +145,12 @@ export function matchNative(choice,vulkan,inventory,site) {
 
 // Everything a launch and a report need, for every local GPU of a site.
 // Sites without a native card run no extra program.
-export async function resolveWorkers(config,vulkan,{inventory=nativeInventory,files=nativeFiles}={}) {
+export async function resolveWorkers(config,vulkan,{inventory=nativeInventory,files=nativeFiles,platform}={}) {
   const choice=siteChoice(config);
   if(choice.every(w=>w.backend==='vulkan')) return choice;
-  const listed=await vulkan(),workers=matchNative(choice,listed,await inventory(),config.site),hashes={};
+  const listed=await vulkan(),workers=matchNative(choice,listed,await inventory(),config.site,platform),hashes={};
   for(const w of workers) if(isNative(w)) {
-    if(checkNative(listed.find(g=>g.id===w.id),config.site,w).measure) w.measure=true;
+    if(checkNative(listed.find(g=>g.id===w.id),config.site,w,platform).measure) w.measure=true;
   }
   for(const {backend} of workers) if(backend!=='vulkan') hashes[backend]??=await files(backend);
   return workers.map(w=>w.backend==='vulkan'?w:{...w,sha256:hashes[w.backend]});

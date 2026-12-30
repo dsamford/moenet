@@ -157,6 +157,16 @@ After the worker is ready, use a new output name. Long-output tests score facts 
 .\moenet.cmd run CODE --tokens 16384 --output-tokens 256 --out gpu-mxfp4-16384.json
 ~~~
 
+## One file per layer
+
+With [layer files](layer-files.md) on both sites, a split can cut between any two routed layers over one to eight GPUs per site, and a new worker receives only the layers assigned to it. Make them on the coordinator from the four segment files. An MXFP4 set needs 51,539,466,336 bytes more.
+
+~~~powershell
+.\moenet.cmd layers split --profile mxfp4 --from "$env:LOCALAPPDATA\Moenet\models\phase0\chain4-mxfp4"
+~~~
+
+Keep the segment files for sessions with alpha.12 or older. The rest of this guide describes the segment files.
+
 ## Expand the Linux cache
 
 A standard two-card MXFP4 Linux cache holds segments 1, 2 and 3. Windows must then handle at least seven routed layers. When Windows has limited free VRAM, upgrade both sites to alpha.12 and use the existing enrollment to add segment 0. Reserve **12,786,216,512 additional bytes** on Linux plus filesystem overhead. The four shards total 51,079,087,488 bytes. Keep the same state and model directories. This is a separate operation before inference.
@@ -275,8 +285,10 @@ The Linux kernel self-tests passed on an R9700 with HIP and an RTX 4090 with CUD
 |---|---|---|
 | Linux, R9700 | ROCm 10.1 runtime. The worker account needs access to `/dev/kfd` and the render nodes | `./moenet inventory` |
 | Linux, MI50 or another Vega 20 card | The same. Native workers only, and not tested on a real card yet: see [AMD MI50](mi50.md) | `./moenet inventory` |
-| Linux, Arc Pro B50 beside a second card | Intel's SYCL runtime, Level Zero loader and driver. See [the installation](native-sycl.md#installation-on-ubuntu-2404) | `./moenet inventory` |
+| Linux, Arc Pro B70, or Arc Pro B50 beside a second card | Intel's SYCL runtime, Level Zero loader and driver. See [the installation](native-sycl.md#installation-on-ubuntu-2404) | `./moenet inventory` |
 | Windows, RTX 5090 | NVIDIA driver 580 or newer. No CUDA toolkit | `.\moenet.cmd inventory` |
+| Linux, RTX 5080 or RTX 4090 | NVIDIA driver 580 or newer with its Vulkan and CUDA libraries. No CUDA toolkit. Native workers only. **No RTX 5080 has run this yet** | `./moenet inventory` |
+| Windows worker, RTX 5080 | The same driver. Not tested on Windows yet: see [a worker on Windows](#a-worker-on-windows) | `.\moenet.cmd inventory` |
 
 On Ubuntu 24.04 the runtime package is enough, about 300 MB to download. The commands follow [AMD's installation guide](https://rocm.docs.amd.com/en/docs-10.1.0/install/rocm.html), which also covers other distributions and the kernel driver.
 
@@ -289,6 +301,20 @@ sudo usermod -a -G render,video "$LOGNAME"   # then log in again
 ~~~
 
 `inventory` now has a `native` object. Every GPU that should run a native worker must appear there with the same PCI address (`deviceId`) as in the Vulkan list. Moenet matches cards by that address, because the two drivers may number them differently.
+
+### A 16 GB card
+
+An RTX 4090 with the rest of its memory occupied stood in for a 16 GB card. With 15,800 MiB free and 32,768 positions it ran 7 or 8 consecutive layers, and 9 were refused before loading. With 14,600 MiB free, as beside a desktop, it ran 7 and refused 8. The estimate for 7 layers is about 12.9 GiB, or 13.2 GiB with the tail. The planner uses the memory that is free when a session starts, so close other GPU programs first. With the four segment files one worker card has to hold 14 layers, so a 16 GB card needs a second one beside it. With [layer files](layer-files.md) it can hold as few as fit, but the coordinator's GPUs must have room for the rest: one 32 GB coordinator cannot hold 20 layers.
+
+### A worker on Windows
+
+The commands of a worker are the same on Windows, with `.\moenet.cmd` instead of `./moenet`: `--join`, then `--worker`. State goes to `%LOCALAPPDATA%\Moenet\trial`. The option `--linux-devices` and the certificate names keep the word linux, which means the worker role. The worker dials out, so it needs no open port. Choose a model directory whose path has only ASCII characters, and turn off automatic sleep in the Windows power settings, or the PC can fall asleep while the worker waits. **No worker has run on a Windows PC yet.** Registration, approval and an interrupted and resumed model download passed with Node.js for Windows under Wine.
+
+~~~powershell
+.\moenet.cmd inventory
+.\moenet.cmd --join HOST --pin SHA256 --profile mxfp4 --sync-only
+.\moenet.cmd --worker --profile mxfp4 --backend native --allow-inference --cache-only --resident
+~~~
 
 ### Model files
 

@@ -59,7 +59,8 @@ root="$HOME/.cache/moenet-phase0-vulkan/build/bin"
 out=.cache/linux-bundle-return
 mkdir -p "$out"
 for f in moenet-segment moenet-vulkan-info; do
-    strip --strip-unneeded -o "$out/$f" "$root/$f"
+    # Package the exact binaries produced by CMake. Stripping changes the pins.
+    cp "$root/$f" "$out/$f"
     sha256sum "$out/$f"
 done
 ~~~

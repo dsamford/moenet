@@ -12,7 +12,8 @@ import {coordinatorFor,decoderDirectory} from '../runtime/wan/cuda-coordinator.m
 import {checkLayout} from '../runtime/wan/gpu-transfer.mjs';
 export {checkLayout};
 import {pathToFileURL} from 'node:url';
-import {gpuPlan,gpuRows,gpuDraftSelection,localNatives,localVramLimits,siteConfig} from './gpu-plan.mjs';
+import {gpuPlan,gpuRows,gpuDraftSelection,localNatives,localVramLimits,siteConfig,siteLayers} from './gpu-plan.mjs';
+import {isLayerIndex,layerIndex,partFiles} from '../runtime/wan/layer-files.mjs';
 import {decoderChoice,checkReplay} from '../runtime/wan/gpu-experiment.mjs';
 import {phaseFormats} from '../runtime/wan/link-format.mjs';
 import {summarizeWanCosts} from '../runtime/wan/wan-marginal.mjs';
@@ -21,8 +22,8 @@ import {qualityFixture,scoreQualityCase} from './quality-cases.mjs';
 import {scoreHandover} from './gpu-quality.mjs';
 import {stageCap,stageContext,stageFixture,validatePrefixes,controlIdentity,validateControl,firstPrefixDifference} from './native-long.mjs';
 import {parity} from './native-parity.mjs';
-import {isNative,peerWorkers,resolveWorkers,siteChoice,workerSummary} from '../runtime/wan/gpu-native.mjs';
-import {validateGroups} from '../runtime/wan/chain-protocol.mjs';
+import {coordinatorDevices,isNative,peerWorkers,resolveWorkers,siteChoice,workerSummary} from '../runtime/wan/gpu-native.mjs';
+import {boxOwners,layerSession,validateGroups} from '../runtime/wan/chain-protocol.mjs';
 import {startGpuListener,connectGpuSite,shareFailure} from '../runtime/wan/gpu-site.mjs';
 import {startCluster} from '../runtime/wan/transport.mjs';
 import {openDecoder,mtp} from '../runtime/wan/decoder.mjs';
@@ -41,9 +42,9 @@ import {routed} from '../runtime/wan/network.mjs';
 const json=async path=>JSON.parse(await readFile(path,'utf8'));
 const sha=text=>createHash('sha256').update(text).digest('hex');
 
-function inspectDevices(inventory,config,plan) {
+function inspectDevices(inventory,config,plan,platform) {
   const win=config.site==='windows';
-  const devices=win?[config.windowsDevice]:config.linuxDevices;
+  const devices=win?coordinatorDevices(config):config.linuxDevices;
   const choice=siteChoice(config);
   const budgets=plan?.sites[config.site].gpus;
   const limits=localVramLimits(config);
@@ -55,7 +56,7 @@ function inspectDevices(inventory,config,plan) {
     const matches=inventory.devices.filter(d=>d.id===device);
     const gpu=matches[0];
     if(matches.length!==1) throw Error('Expected the correct discrete GPU at '+device);
-    const {card,reserve}=admitCard(gpu,config.site,device,choice.find(w=>w.id===device));
+    const {card,reserve}=admitCard(gpu,config.site,device,choice.find(w=>w.id===device),platform);
     if(devices.length>1) {
       const id=gpu.deviceId?.trim().toLowerCase();
       if(!id||physical.has(id)) throw Error('Two Linux GPUs require distinct physical device IDs');
@@ -84,9 +85,9 @@ function inspectDevices(inventory,config,plan) {
   });
 }
 
-export function checkInventory(inventory,config,plan) {
+export function checkInventory(inventory,config,plan,platform) {
   if(!plan) throw Error('Expected a GPU site plan');
-  return inspectDevices(inventory,config,plan);
+  return inspectDevices(inventory,config,plan,platform);
 }
 
 // Validate routing without loading weights, reading credentials, resolving
@@ -94,10 +95,11 @@ export function checkInventory(inventory,config,plan) {
 export function describeSite(config,tokens,outputCap=stageCap,limits={}) {
   const {owners,context}=siteConfig(config,tokens,outputCap,limits);
   validateGroups(owners,config.profile);
-  const plan=gpuPlan(tokens,config.linuxDevices.length,config.profile,config.layerCounts,outputCap,limits.rows,limits.draftMode,limits.returnHead,localNatives(config),limits.policy);
+  const plan=gpuPlan(tokens,config.linuxDevices.length,config.profile,config.layerCounts,outputCap,limits.rows,limits.draftMode,limits.returnHead,localNatives(config),limits.policy,siteLayers(config));
   const choice=siteChoice(config);
+  const windowsIndexes=new Set(boxOwners(owners,0).map(o=>o.index));
   const roles=owners.map(({index,device,segments,blocks})=>{
-    const site=index===0?'windows':'linux';
+    const site=windowsIndexes.has(index)?'windows':'linux';
     const budget=plan.sites[site].gpus.find(g=>g.index===index);
     const limit=site===config.site?config.vramLimitBytes?.[device]:undefined;
     const local=site===config.site?choice.find(w=>w.id===device):undefined;
@@ -138,13 +140,13 @@ async function vulkanInventory() {
 }
 
 async function probeInventory(config,plan) {
-  return inspectDevices(await deviceMemory(await vulkanInventory()),config,plan);
+  return inspectDevices(await deviceMemory(await vulkanInventory()),config,plan,process.platform);
 }
 
 // Resolve the chosen worker of every local GPU before any weights load. A
 // missing library, card or kernel path is an error, never another worker.
 export function localWorkers(config) {
-  return resolveWorkers(config,async()=>(await deviceMemory(await vulkanInventory())).devices);
+  return resolveWorkers(config,async()=>(await deviceMemory(await vulkanInventory())).devices,{platform:process.platform});
 }
 
 // Probe before deciding the partition. A valid split may exist even if the
@@ -154,15 +156,17 @@ export async function placementDevices(config) {
 }
 
 export async function preflight(config,tokens,checkingOnly,cache,outputCap=stageCap,limits={}) {
-  const site=siteConfig(config,tokens,outputCap,limits),plan=gpuPlan(tokens,config.linuxDevices.length,config.profile,config.layerCounts,outputCap,limits.rows,limits.draftMode,limits.returnHead,localNatives(config),limits.policy);
+  const site=siteConfig(config,tokens,outputCap,limits),plan=gpuPlan(tokens,config.linuxDevices.length,config.profile,config.layerCounts,outputCap,limits.rows,limits.draftMode,limits.returnHead,localNatives(config),limits.policy,siteLayers(config));
   validateGroups(site.owners,config.profile);
   const windows=config.site==='windows';
-  if(process.platform!==(windows?'win32':'linux')||process.arch!=='x64')
+  // The coordinator needs the Windows decoder. A worker may run on either system,
+  // and gpu-cards.mjs says which cards do.
+  if(!(windows?['win32']:['linux','win32']).includes(process.platform)||process.arch!=='x64')
     throw Error('Run each config on the matching x64 site');
   const bin=gpuBin();
-  const ext=windows?'.exe':'';
-  const manifest=await json(join(config.dir,'manifest.json'));
-  checkLayout(manifest,undefined,plan.profile);
+  const ext=process.platform==='win32'?'.exe':'';
+  const manifest=config.layerFiles?layerIndex(plan.profile):await json(join(config.dir,'manifest.json'));
+  if(!config.layerFiles) checkLayout(manifest,undefined,plan.profile);
   const workers=await localWorkers(config);
   if(workers.some(w=>!isNative(w))) await stat(join(bin,'moenet-segment'+ext));
   site.natives=Object.fromEntries(workers.filter(isNative).map(w=>[w.id,w]));
@@ -170,7 +174,7 @@ export async function preflight(config,tokens,checkingOnly,cache,outputCap=stage
   if(cache) site.verifyShard=(_part,path,bank)=>cache.verify(path,bank.bytes,bank.sha256);
   // The live supervisor verifies all local shards before opening the session.
   if(checkingOnly) for(const part of new Set(site.workers.flatMap(w=>w.segments))) {
-    const bank=manifest.banks[part];
+    const bank=partFiles(manifest)[part];
     await checkFile(join(config.dir,bank.file),bank.bytes,bank.sha256);
   }
   if(windows) {
@@ -240,14 +244,17 @@ export function evidence(row,fixture,plan,owners,reference,policy=plan.draftPoli
   assert.equal(owners[0].context,plan.context);
   assert.equal(owners[0].rows??defaultRows,plan.prefillRows,'GPU owners and plan disagree on batch size');
   assert.equal(workers.length,owners.length);
-  assert.equal(owners.length,1+plan.sites.linux.gpus.length);
+  const {windows:{gpus:local},linux:{gpus:remote}}=plan.sites;
+  assert.equal(owners.length,local.length+remote.length);
+  assert.equal(boxOwners(owners,0).length,local.length);
+  assert.equal(layerSession(owners),plan.layout==='layer-files');
   const coverage=workers.map(({blocks,device,calls},i)=>{
     assert.equal(calls,groupRows.length);
-    const gpu=plan.sites[i===0?'windows':'linux'].gpus.find(g=>g.index===i);
+    const gpu=[...local,...remote].find(g=>g.index===i);
     assert.deepEqual(owners[i].segments,gpu.segments);
     assert.equal(device,owners[i].device);
     assert.deepEqual(blocks,owners[i].blocks);
-    return {site:i===0?'windows':'linux',index:i,segments:owners[i].segments,blocks,device,calls};
+    return {site:i<local.length?'windows':'linux',index:i,segments:owners[i].segments,blocks,device,calls};
   });
   if(policy==='prefix-replay') return {
     kind:'moenet-prefix-replay-v1',strictGpu:true,context:plan.context,modelSha256:plan.modelSha256,
@@ -294,8 +301,8 @@ export function evidence(row,fixture,plan,owners,reference,policy=plan.draftPoli
 // Which worker computed which stage, in route order. A direct Linux site or
 // an older one does not say what it runs.
 export function sessionWorkers(windows,linux) {
-  return [...windows.map(({id,...w})=>({index:0,site:'windows',device:id,...w})),
-    ...linux.map(({id,...w},i)=>({index:i+1,site:'linux',device:id,...w}))];
+  return [...windows.map(({id,...w},i)=>({index:i,site:'windows',device:id,...w})),
+    ...linux.map(({id,...w},i)=>({index:windows.length+i,site:'linux',device:id,...w}))];
 }
 
 export function warmupEnabled(values) {
@@ -346,6 +353,10 @@ async function siteRun(values,channel,recorder,use) {
     throw Error('Supply --config FILE --tokens N and one of --describe, --check or --execute');
   const config=await json(path);
   if(channel?.layerCounts) config.layerCounts=channel.layerCounts;
+  if(channel?.layerFiles) {
+    config.layerFiles=true;
+    if(channel.windowsWorkers) config.windowsWorkers=channel.windowsWorkers;
+  }
   // A registered site chooses its workers at every start. They are not saved.
   Object.assign(config,channel?.choice);
   if(execute&&Boolean(config.network?.server)!==Boolean(channel)) throw Error('Registered trials execute through the server run command');
@@ -445,7 +456,7 @@ async function siteRun(values,channel,recorder,use) {
     while(task) {
       const reused=number>0;
       const stage=task.fixture;
-      const effective=gpuPlan(tokens,config.linuxDevices.length,config.profile,config.layerCounts,stage.cap,rows,draftMode,returnHead,localNatives(config),task.policy);
+      const effective=gpuPlan(tokens,config.linuxDevices.length,config.profile,config.layerCounts,stage.cap,rows,draftMode,returnHead,localNatives(config),task.policy,siteLayers(config));
       if(effective.context!==plan.context||stage.cap>capacity) throw Error('Incompatible resident context');
       inputs.check=stage.inputs.check;
       const k=decoderChoice(draftMode,task.policy);
