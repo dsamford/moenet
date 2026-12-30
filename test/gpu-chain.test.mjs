@@ -365,3 +365,17 @@ test('a machine on a direct link that fails sends its report at once',async t=>{
   const [r]=await c.reports();
   assert.equal(r.sites.find(p=>p.site===1)?.status,'failed');
 });
+
+test('a new request reaches the last machine directly before the coordinator does',async t=>{
+  const c=await chain(t,[1,1,1],[7,7,7,7],{hops:['direct','direct'],async rebalance() {return false;}}),first=await request(c.route);
+  // From now on everything from the coordinator to the last machine is late.
+  const socket=c.links[2][0],write=socket.write;
+  socket.write=(data,...rest)=>{
+    const late=Buffer.from(data);
+    setTimeout(()=>write.call(socket,late,...rest),200);
+    return true;
+  };
+  assert.equal(await c.route.rebalance(),false);
+  const second=await request(c.route,9);
+  for(const [i,b] of second.entries()) assert.ok(b.subarray(16).equals(first[i].subarray(16)),'frame '+i);
+});
