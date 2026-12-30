@@ -457,7 +457,9 @@ async function flashSite(config,snapshot,options,{path,again,loadOnly=false,veri
         const error=blame(Error('The Flash stage on '+local[i].id+' stopped'),observed?.first+i);
         broken.abort(error);
         // During a request the other site is told first.
-        if(path.shared&&path.abort) path.abort(error);else path.socket.destroy();
+        if(path.shared&&path.abort) path.abort(error);
+        // The report has its own time limit, and `broken` unloads the cards after it.
+        else if(!path.reporting) path.socket.destroy();
       }:undefined;
       const start=performance.now();
       stages.push(await open(config.bin,spec,session,local[i],move,signal,onExit));
