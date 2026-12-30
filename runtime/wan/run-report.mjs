@@ -81,7 +81,7 @@ const partFields=object({
   platform:oneOf('win32','linux','other'),status:need(oneOf(...statuses)),
   error:object({phase:oneOf('setup','load','warm-up','prompt','output','request'),code:match(/^[A-Z][A-Z0-9_]{0,39}$/),message:sentence}),
   started:time,ended:time,
-  software:object({version:word,node:word,modelSha256:hash,headSha256:hash}),
+  software:object({version:word,node:word,modelSha256:hash,headSha256:hash,decoderSha256:hash}),
   options:object({profile:word,context:int(),promptTokens:int(),outputCap:int(),capacity:int(),rows:int(64),pipeline:int(64),
     draftMode:word,policy:word,maxDraft:int(64),returnMode:oneOf('full','head'),warmup:flag,warmPrefix:int(),resident:flag,
     request:int(),reused:flag,layerCounts:list(int(64),64)}),

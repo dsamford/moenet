@@ -75,7 +75,7 @@ async function lab(t,{server:serverOptions={},worker:workerOptions={},fault={},r
     const collect=width=>read(replySize(width,false)).catch(()=>{throw hub.error??Error('Decoder exited');});
     // A warm-up, which is not a request.
     submit(0,16);await collect(16);submit(16,8);await collect(8);
-    return {pid:process.pid,warmupMs:12,warmupBatches:hub.startupCalls,warmup:true,warmupPrefix:warmPrefix,pipeline:5,
+    return {pid:process.pid,sha256:sha('decoder'),warmupMs:12,warmupBatches:hub.startupCalls,warmup:true,warmupPrefix:warmPrefix,pipeline:5,
       async close(){socket.end();},
       async run(_name,cap) {
         hub.begin(profiles.loopback);
@@ -167,6 +167,7 @@ test('after each request both sites hold the same complete report',async t=>{
     assert.equal(a.pos[0],0);
     assert.equal(a.pos.filter(p=>p<tokens).length,tokens/rows);
     assert.equal(r.sites[0].options.request,i+1);
+    assert.equal(r.sites[0].software.decoderSha256,sha('decoder'));
     assert.equal(r.sites[0].result.outputTokens,40);
     const n=r.summary.rounds;
     // The parts of a round add up to the round.
@@ -333,6 +334,10 @@ test('comparing different models or kernels says so first',()=>{
     assert.match(s,word);
   }
   assert.ok(compare(base,base).startsWith('A  '));
+  assert.match(compare(base,base),/Same settings, versions and cards/);
+  // Another build of the decoder is a difference, but not another model or kernel.
+  const [a,b]=['a','b'].map(c=>combineParts([checkPart({...minimal(),site:0,role:'coordinator',software:{version:'0.1.0',decoderSha256:c.repeat(64)}})]));
+  assert.match(compare(a,b),/^A  [^]*Different settings[^]*site 0 decoder +a{12} +b{12}/);
 });
 
 test('a very long prompt keeps its start, everything recent and the count of what is left out',()=>{

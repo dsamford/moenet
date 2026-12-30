@@ -324,11 +324,12 @@ export function workloadDifferences(a,b) {
 
 export function compare(a,b) {
   const change=(x,y)=>Number.isFinite(x)&&Number.isFinite(y)&&x?(y>=x?'+':'')+(100*(y-x)/x).toFixed(1)+'%':'';
-  const row=(name,x,y,digits=1)=>[name,f(x,digits),f(y,digits),change(x,y)];
+  // No percentage between two values that are printed as zero.
+  const row=(name,x,y,digits=1)=>[name,f(x,digits),f(y,digits),Number(f(x,digits))||Number(f(y,digits))?change(x,y):''];
   const rows=[['','A','B','B against A']],facts=r=>{
     const main=r.sites.find(p=>p.role==='coordinator')??r.sites[0],o=main.options??{};
     return {status:r.status,complete:r.complete,...Object.fromEntries(Object.entries(o).filter(([k])=>k!=='request').map(([k,v])=>[k,Array.isArray(v)?v.join('/'):v])),
-      ...Object.fromEntries(r.sites.flatMap(p=>[['site '+p.site+' version',p.software?.version],
+      ...Object.fromEntries(r.sites.flatMap(p=>[['site '+p.site+' version',p.software?.version],['site '+p.site+' decoder',p.software?.decoderSha256?.slice(0,12)],
         ...p.gpus.map(g=>['W'+g.index,[g.name??g.device,g.backend,g.path,g.experts,g.layers+' layers',g.librarySha256?.slice(0,8)].filter(Boolean).join(' ')])]))};
   };
   const x=a.summary,y=b.summary;
@@ -340,7 +341,11 @@ export function compare(a,b) {
   for(const name of new Set([x,y].flatMap(s=>Object.keys(s.rounds?.partsMs??{}))))
     rows.push(row('  '+name,x.rounds?.partsMs?.[name],y.rounds?.partsMs?.[name]));
   for(const {position} of (x.rounds?.acceptance.length??0)>=(y.rounds?.acceptance.length??0)?x.rounds?.acceptance??[]:y.rounds.acceptance)
-    rows.push(row('guess '+position+' accepted, %',100*x.rounds?.acceptance[position-1]?.rate,100*y.rounds?.acceptance[position-1]?.rate));
+  {
+    // Percentage points, with the number of tries: late guesses are often few.
+    const [p,q]=[x,y].map(s=>s.rounds?.acceptance[position-1]),show=v=>v?f(100*v.rate,0)+'% of '+v.offered:'-';
+    rows.push(['guess '+position+' accepted',show(p),show(q),p&&q?(q.rate>=p.rate?'+':'')+(100*(q.rate-p.rate)).toFixed(0)+' points':'']);
+  }
   for(const index of new Set([x,y].flatMap(s=>s.workers.map(w=>w.index)))) {
     const [p,q]=[x,y].map(s=>s.workers.find(w=>w.index===index));
     for(const phase of ['prompt','output']) {

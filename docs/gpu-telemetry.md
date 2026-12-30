@@ -16,7 +16,7 @@ Reports are on by default when both sites run a version that supports them. They
 
 Use `moenet.cmd` on Windows. Add `--state DIR` for another identity. From a source checkout, `node tools/gpu-report.mjs FILE` does the same. The file itself is JSON: `summary` first, then `links` and `sites`, where each site has its cards, settings and a table with one row per batch. The coordinator adds one row per round. An agent can answer new questions from these tables without another run.
 
-A comparison starts with a warning when the model, backend, kernel path, expert format or kernel library differs. Such runs do different arithmetic. Their speeds can be compared, their output hashes cannot. One run each proves little, so repeat both before trusting a small difference.
+A comparison starts with a warning when the model, backend, kernel path, expert format or kernel library differs. Such runs do different arithmetic. Their speeds can be compared, their output hashes cannot. A different build of the decoder is listed with the settings. One run each proves little, so repeat both before trusting a small difference.
 
 ### What is sent
 

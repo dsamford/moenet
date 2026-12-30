@@ -433,6 +433,7 @@ async function siteRun(values,channel,recorder,use) {
       const tape=k==='prefix-replay'?await json(task.replay):undefined;
       if(k==='prefix-replay') checkReplay(tape,stage,effective,headByModel(effective.modelSha256).sha256);
       recorder?.set({outputCap:stage.cap,policy:task.policy,request:(channel.completed??0)+number+1,reused});
+      if(recorder) recorder.software.decoderSha256=decoder.sha256;
       const row=await decoder.run('check',stage.cap,k,profiles.loopback,tape);
       const timings={placementMs:reused?0:channel?.placementMs??null,preflightMs:reused?0:preflightDone-started,
         routeStartupMs:reused?0:connected-preflightDone,decoderReadyMs:reused?0:ready-connected,
