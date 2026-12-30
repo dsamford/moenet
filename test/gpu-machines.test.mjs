@@ -463,6 +463,8 @@ test('introduced neighbours exchange data directly, with the tokens of the relay
     const link=r.links.find(x=>x.from===1&&x.to===2);
     assert.deepEqual([link.path,link.format],['direct',format]);
     assert.ok(link.sentBytes>1e6&&link.sentBytes===r.links.find(x=>x.from===2&&x.to===1).receivedBytes);
+    // A hop that only receives names what arrived.
+    for(const [from,to] of [[2,1],[0,2],[1,0]]) assert.equal(r.links.find(x=>x.from===from&&x.to===to).format,format);
     // Nothing of it went through the coordinator.
     assert.equal(r.links.find(x=>x.from===0&&x.to===2).sentBytes,0);
     assert.equal(r.links.find(x=>x.from===0&&x.to===1).receivedBytes,0);

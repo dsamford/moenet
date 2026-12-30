@@ -150,14 +150,15 @@ export function unpackFrame(head,body,format,tail=false) {
 
 // Counts one direction of one request, for the run report.
 export function linkMeter() {
-  let first,format,sent,received,pack,unpack;
+  let out,back,sent,received,pack,unpack;
+  // The first format, and the later one if it changed.
+  const name=(seen,to)=>{const [first]=seen?.split('+')??[to];return first===to?to:first+'+'+to;};
   function sending(to,bytes) {
-    first??=to;
-    format=first===to?to:first+'+'+to;
+    out=name(out,to);
     sent+=bytes;
   }
   const meter={
-    reset() {first=undefined;format='float32';sent=received=pack=unpack=0;},
+    reset() {out=back=undefined;sent=received=pack=unpack=0;},
     pack(frame,to,tail) {
       const start=performance.now(),wire=packFrame(frame,to,tail);
       if(to!=='float32') pack+=performance.now()-start;
@@ -168,14 +169,17 @@ export function linkMeter() {
       const start=performance.now(),frame=unpackFrame(head,body,from,tail);
       if(from!=='float32') unpack+=performance.now()-start;
       received+=16+body.length;
+      back=name(back,from);
       return frame;
     },
     // Bytes handed on unread between two links of the same format.
-    count(name,{sentBytes=0,receivedBytes=0}) {
-      if(sentBytes) sending(name,sentBytes);
+    count(format,{sentBytes=0,receivedBytes=0}) {
+      if(sentBytes) sending(format,sentBytes);
+      if(receivedBytes) back=name(back,format);
       received+=receivedBytes;
     },
-    fields:()=>({format,sentBytes:sent,receivedBytes:received,packMs:Number(pack.toFixed(3)),unpackMs:Number(unpack.toFixed(3))})
+    // A hop of a direct route may only receive.
+    fields:()=>({format:out??back??'float32',sentBytes:sent,receivedBytes:received,packMs:Number(pack.toFixed(3)),unpackMs:Number(unpack.toFixed(3))})
   };
   meter.reset();
   return meter;
