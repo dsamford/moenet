@@ -65,7 +65,7 @@ The answer of `run` and the run report name the path of each hop, and the reason
 
 **Security.** Each worker makes a new key and certificate for every session. The coordinator hands them over on the enrolled connections, and each side accepts only the certificate that it was given, only for this session. A direct link carries results between layers and nothing else: no commands, files or tokens. The two owners trust the coordinator to introduce the right machine.
 
-**Status.** Tested with stand-in GPUs across simulated home routers. No real router, two real homes or Windows PC has been tested yet.
+**Status.** Tested with stand-in GPUs across simulated home routers, and with the real model in three containers on one computer without routers. No real router, two real homes or Windows PC has been tested yet.
 
 ### Check two computers first
 
