@@ -93,6 +93,12 @@ struct mnb_device {
     std::unique_ptr<engine> gpu;
     std::string path, error;
     way products = way::baseline;
+    // With the option kernels=measure, warm() times every path and `best` names the fastest for 1, 2, 4, 8 and 16 rows. With
+    // kernels=change, for tests, every batch takes the next path. Both need paths that agree in every bit.
+    enum { fixed, measure, change } kernels = fixed;
+    std::vector<way> ways;
+    way best[5] = {};
+    uint32_t batches = 0;
     uint32_t fewest = 8;  // rows of the smallest tensor operation in use: 8 or 16
     bool profile = false;
     int threads = 1;
@@ -255,6 +261,7 @@ struct mnb_segment {
     std::vector<layer> layers;
     arena weights, state, scratch;
     bool finished = false, broken = false;
+    bool measuring = false;
     uint32_t end = 0, floor = 0, rows_cap = 0, top = 0, snaps = 0;
     uint32_t rec_width = 0;
 
@@ -716,6 +723,8 @@ struct mnb_segment {
         if (pos != end) fail("position %u does not continue at %u", pos, end);
         if (!rows || rows > d.max_rows || rows > d.capacity - pos) fail("bad row count %u at position %u", rows, pos);
         broken = true;
+        if (dev->kernels == mnb_device::change) dev->products = dev->ways[dev->batches++ % dev->ways.size()];
+        else if (dev->kernels == mnb_device::measure && !measuring) dev->products = dev->best[row_class(rows)];
         const size_t n = (size_t) rows * d.width * d.streams;
         timed(nullptr);
         send(in, x, n);
@@ -740,7 +749,47 @@ struct mnb_segment {
             run(0, n);
             if (d.capacity > top && n < d.capacity) run(std::min(top, d.capacity - n), n);
         }
+        if (dev->kernels == mnb_device::measure) measure(v);
         reset(0);
+    }
+
+    static uint32_t row_class(uint32_t rows) { return rows <= 1 ? 0 : rows <= 2 ? 1 : rows <= 4 ? 2 : rows <= 8 ? 3 : 4; }
+
+    // Times whole batches of this segment on every path and keeps the fastest for each row count. Which one that is depends
+    // on the chip, its number of cores and macOS, so no list of names could tell. A path has to be 5% faster to replace one
+    // that comes before it, so a near tie always ends the same way.
+    void measure(std::vector<float> &v) {
+        measuring = true;
+        std::vector<double> ms[5][3];
+        const double begin = now_ms();
+        for (int turn = 0; turn < 5; ++turn) {
+            if (turn && now_ms() - begin > (turn < 3 ? 3000 : 1500)) break;
+            for (uint32_t c = 0; c < 5 && 1u << c <= d.max_rows; ++c)
+                for (size_t w = 0; w < dev->ways.size(); ++w) {
+                    dev->products = dev->ways[w];
+                    std::fill(v.begin(), v.end(), 0.5f);
+                    reset(0);
+                    const double t = now_ms();
+                    decode(0, 1u << c, v.data(), v.data());
+                    ms[c][w].push_back(now_ms() - t);
+                }
+        }
+        measuring = false;
+        std::string text;
+        for (uint32_t c = 0; c < 5 && 1u << c <= d.max_rows; ++c) {
+            double least = 0;
+            text += (c ? "; " : "") + std::to_string(1u << c) + (c ? " rows" : " row");
+            for (size_t w = 0; w < dev->ways.size(); ++w) {
+                std::sort(ms[c][w].begin(), ms[c][w].end());
+                const double t = ms[c][w][ms[c][w].size() / 2];
+                if (!w || t < 0.95 * least) { least = t; dev->best[c] = dev->ways[w]; }
+                char figure[64];
+                std::snprintf(figure, sizeof figure, " %s %.2f", path_name(dev->ways[w]), t);
+                text += figure;
+            }
+            text += std::string(" -> ") + path_name(dev->best[c]);
+        }
+        std::fprintf(stderr, "MOENET_GPU_KERNELS median ms per batch: %s\n", text.c_str());
     }
 
     // ---- checks ----
@@ -997,7 +1046,8 @@ struct mnb_segment {
 // Runs the faster product kernels on made-up codes and compares them with the baseline kernels. With scales of 1 every sum is
 // an exact integer, so the results must be equal; with other scales only the last bits may differ. This catches a wrong
 // compiler, chip or system before any model is loaded.
-static void prove(mnb_device &dev, way by) {
+// True if all bits agree, as they should: every path adds the same integers, scaled in the same order.
+static bool prove(mnb_device &dev, way by) {
     constexpr uint32_t K = 96, N = 128, R = 16;
     arena m(&dev);
     mat w{K, N, m.get<uint32_t>(K * N / 4, "test"), m.get<uint16_t>(K / B * N, "test")};
@@ -1006,6 +1056,7 @@ static void prove(mnb_device &dev, way by) {
     uint32_t *code = m.get<uint32_t>(R * K / 4, "test"), *ids = m.get<uint32_t>(R, "test"), seed = 1;
     float *d = m.get<float>(R * K / B, "test"), *got = m.get<float>(2 * R * N, "test"), *want = m.get<float>(R * N, "test");
     auto next = [&] { seed = seed * 1664525u + 1013904223u; return seed ^ seed >> 15; };
+    bool same = true;
     for (const bool ones : {true, false}) {
         dev.wait();
         for (uint32_t i = 0; i < K * N / 4; ++i) w.code[i] = i / 8 % 5 ? next() : i / 8 % 2 ? 0x80808080u : 0x7f7f7f7fu;  // some rows of -128 and 127
@@ -1039,6 +1090,7 @@ static void prove(mnb_device &dev, way by) {
                     const float x = std::fabs(got[i] - want[i]);
                     if (!std::isfinite(x)) fail("the path \"%s\" produced a nonfinite test result", path_name(by));
                     off = std::max(off, x);
+                    same &= x == 0.0f;
                 }
                 for (uint32_t i = rows * N; i < 2 * R * N; ++i)
                     if (got[i] != -1.0f) fail("the path \"%s\" writes beyond its result on this device (%u rows%s)", path_name(by), rows, expert ? ", experts" : "");
@@ -1046,6 +1098,7 @@ static void prove(mnb_device &dev, way by) {
             }
         }
     }
+    return same;
 }
 
 // The paths that work on this device, best first. Each faster path is proved once per process.
@@ -1054,6 +1107,7 @@ struct choice {
     std::map<std::string, std::string> refused;  // why a path is missing
     uint32_t fewest = 8;
     std::string note;  // why the matrix path does without its smallest tensor operations
+    bool same = true;  // the paths agree in every bit
 };
 static const choice &usable(int index) {
     static std::map<int, choice> known;
@@ -1067,7 +1121,7 @@ static const choice &usable(int index) {
         try {
             std::string why;
             if (w == way::tensor && !dev.gpu->tensors(dev.fewest, why)) throw failure{why};
-            prove(dev, w);
+            c.same &= prove(dev, w);
             return true;
         } catch (const failure &e) { c.refused[path_name(w)] = e.text; }
         catch (const std::exception &e) { c.refused[path_name(w)] = e.what(); }
@@ -1181,12 +1235,16 @@ int mnb_open(const mnb_open_options *options, mnb_device **device) {
         for (const auto &kv : parse_options(o.options)) {
             if (kv.first == "max_alloc") dev->max_alloc = std::min<uint64_t>(dev->max_alloc, std::stoull(kv.second));
             else if (kv.first == "profile") dev->profile = kv.second != "0";
-            else fail("unknown option %.40s", kv.first.c_str());
+            else if (kv.first == "kernels" && (kv.second == "measure" || kv.second == "change")) {
+                if (list.same && list.paths.size() > 1) dev->kernels = kv.second == "change" ? mnb_device::change : mnb_device::measure;
+            } else fail("unknown option %.40s", kv.first.c_str());
         }
         dev->gpu = open(o.index);
         std::string why;
         dev->fewest = list.fewest;
-        if (dev->products == way::tensor && !dev->gpu->tensors(dev->fewest, why)) fail("%.300s", why.c_str());
+        dev->ways = list.paths;
+        const bool tensors = std::find(list.paths.begin(), list.paths.end(), way::tensor) != list.paths.end();
+        if (tensors && (dev->products == way::tensor || dev->kernels) && !dev->gpu->tensors(dev->fewest, why)) fail("%.300s", why.c_str());
         if (dev->products != way::baseline) prove(*dev, dev->products);
         if (dev->products == way::tensor) dev->error = list.note;  // no failure: a remark for the self-test
         *device = dev.release();

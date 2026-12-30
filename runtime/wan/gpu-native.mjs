@@ -260,9 +260,12 @@ export function peerWorkers(value,devices,profile) {
   return checkedWorkers(workers,profile);
 }
 
-// The launcher sets every variable, so the worker never chooses on its own.
-export function nativeVariables({backend,path,slots}) {
-  return {MNB_BACKEND:backend,MNB_PATH:path,MNB_DEVICE:slots};
+// The launcher sets every variable, so the worker never chooses on its own. The one exception: on Macs it times the paths
+// after loading and takes the fastest for each row count. All paths there give the same bits.
+// MOENET_GPU_FIXED_PATH=1 keeps the named path for every batch.
+export function nativeVariables({backend,path,slots},source=process.env) {
+  return {MNB_BACKEND:backend,MNB_PATH:path,MNB_DEVICE:slots,
+    ...(backend==='metal'&&source.MOENET_GPU_FIXED_PATH!=='1'&&{MNB_OPTIONS:'kernels=measure'})};
 }
 
 // The worker names what it opened before it loads weights.

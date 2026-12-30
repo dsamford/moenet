@@ -117,9 +117,10 @@ struct Session {
     const Library &lib;
     mnb_device *dev=nullptr;
     mnb_segment *seg=nullptr;
-    Session(const Library &l,int index,const char *path,int threads):lib(l) {
+    Session(const Library &l,int index,const char *path,int threads,const std::string &options={}):lib(l) {
         mnb_open_options o{};
         o.struct_size=sizeof(o); o.index=index; o.threads=threads; o.path=path;
+        if(!options.empty()) o.options=options.c_str();
         if(lib.open(&o,&dev)) throw std::runtime_error(lib.last_error(nullptr));
     }
     ~Session() {drop(); lib.close(dev);}
