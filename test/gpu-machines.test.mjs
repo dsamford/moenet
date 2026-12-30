@@ -141,7 +141,7 @@ async function lab(t,{free={},fault={},server:serverOptions={},segments=false}={
     inventory:async(config,plan)=>cardsOf(config,name).map((c,i)=>({...c,worker:plan.sites[config.site].gpus[i].index}))
   });
   const cache=async cfg=>({held:await heldLayers(cfg.dir,cfg.profile),verifyMs:1,reusedBytes:0,fullCache:false,async recheck(){}});
-  const hooks=name=>({log:line=>logs.push(name+': '+line),prepareLayers:cache,prepare:async()=>({reusedBytes:1,verifyMs:1,fullCache:false,async recheck(){}}),probe:async cfg=>cardsOf(cfg,name),marks:async cfg=>fault.marks?.(name),
+  const hooks=name=>({log:line=>logs.push(name+': '+line),prepareLayers:cache,prepare:async()=>({reusedBytes:1,verifyMs:1,fullCache:false,async recheck(){}}),probe:async cfg=>cardsOf(cfg,name).map((c,i)=>({...c,card:fault.card?.(name,i)})),marks:async cfg=>fault.marks?.(name),
     run:(args,channel)=>runSite(args,channel,fakes(name)),
     sendFiles:async()=>({transferredBytes:0,reusedBytes:0}),receiveFiles:async()=>({transferredBytes:0,reusedBytes:0}),
     async sendLayer(socket,read,_dir,o) {sent.push(o.parts);await send(socket,Buffer.from([o.parts.length,...o.parts]));return {transferredBytes:o.parts.length,reusedBytes:0};},
@@ -278,6 +278,19 @@ test('a shortage, a forced machine without room and a missing machine are refuse
   await l.until(ids[0],'resident');
   assert.equal(l.status(ids[1]).status,'ready');
   await control(l.state,{command:'release',id:ids[0]});
+});
+
+test('unequal cards without layer times are named, and a machine that would refuse them is left out',async t=>{
+  const fault={card:(name,i)=>name==='c'?'Card '+i:name},l=await lab(t,{fault}),ids=[];
+  for(const [name,devices] of [['a','Vulkan0'],['b','Vulkan0'],['c','Vulkan0,Vulkan1']]) {ids.push(await l.enroll(name,devices));await files(l.place(name),all);l.start(name);}
+  for(const id of ids) await l.until(id,'ready');
+  await assert.rejects(l.run(1,{with:[ids[2]]}),new RegExp('Machine '+ids[2]+': Different GPU models.*--layer-ms'));
+  const text=await l.run(1);
+  assert.match(text,new RegExp('Machine '+ids[2]+' unused: Different GPU models'));
+  assert.match(text,/general layer time for [a-f0-9]{16}, [a-f0-9]{16}\./);
+  const used=ids.find(id=>l.status(id).status!=='ready');
+  await l.until(used,'resident');
+  await control(l.state,{command:'release',id:used});
 });
 
 test('one card in two containers of a computer is refused',async t=>{

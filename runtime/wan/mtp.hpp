@@ -129,9 +129,55 @@ struct OnlineCost {
 #include "wan-depth.hpp"
 #include "wan-marginal.hpp"
 
+// Bind to the CUDA backend already selected by the strict PCI check. The
+// backend owns all buffers referenced by its captured MTP graphs.
+struct NativeDraft {
+    using Open=bool (*)(int,const char *);
+    using Take=bool (*)(int *,int *);
+    using Counts=bool (*)(unsigned *);
+    using Close=void (*)();
+    Take take=nullptr;
+    Counts counts=nullptr;
+    Close close=nullptr;
+    unsigned proposals=0;
+    explicit NativeDraft(const char *file) {
+        const char *mode=std::getenv("MOENET_CUDA_DRAFT");
+        if(!mode) return;
+#ifdef _WIN32
+        const char *device=std::getenv("MOENET_STRICT_GPU");
+        require(device && std::strncmp(device,"CUDA",4)==0 && std::getenv("MOENET_COORDINATOR_PCI")
+            && std::strcmp(mode,"native-q8")==0,"native draft requires a CUDA coordinator");
+        auto lib=GetModuleHandleW(L"ggml-cuda.dll");
+        require(lib!=nullptr,"CUDA draft module unavailable");
+        const auto open=reinterpret_cast<Open>(GetProcAddress(lib,"moenet_draft_open"));
+        take=reinterpret_cast<Take>(GetProcAddress(lib,"moenet_draft_take"));
+        counts=reinterpret_cast<Counts>(GetProcAddress(lib,"moenet_draft_counts"));
+        close=reinterpret_cast<Close>(GetProcAddress(lib,"moenet_draft_close"));
+        require(open && take && counts && close,"CUDA backend lacks native draft nodes");
+        require(open(std::stoi(device+4),file),"native draft load failed");
+#else
+        throw std::runtime_error("native CUDA draft requires the Windows coordinator");
+#endif
+    }
+    NativeDraft(const NativeDraft &)=delete;
+    ~NativeDraft() {if(close) close();}
+    void reset() {
+        proposals=0;
+        if(counts) require(counts(nullptr),"cannot reset CUDA draft evidence");
+    }
+    void evidence(std::ostream &out,int committed) const {
+        if(!counts) return;
+        unsigned n[2]{};
+        require(counts(n) && n[1]==proposals && n[0]==proposals+committed,
+            "CUDA projection counts disagree with committed and proposed rows");
+        out<<"\"cudaDraftStats\":{\"inputRows\":"<<n[0]<<",\"outputRows\":"<<n[1]<<"},";
+    }
+};
+
 // Single-sequence Nano MTP. The separate block has its own attention / indexer.
 // Hidden rows come from the last target decode, including unmasked prompt rows.
 struct Mtp {
+    NativeDraft native;
     using Model=std::unique_ptr<llama_model,decltype(&llama_model_free)>;
     using Context=std::unique_ptr<llama_context,decltype(&llama_free)>;
     using Batch=std::unique_ptr<llama_batch_ext,decltype(&llama_batch_ext_free)>;
@@ -142,6 +188,11 @@ struct Mtp {
     int n_vocab=0;
     double draft_ms=0, sync_ms=0;
     int sync_rows=0;
+    // Only the separate CUDA MTP context may have a pending prefill commit.
+    // Keep its batch and the target's output alive until the next tail pass.
+    bool overlap=false;
+    int pending_pos=0,pending_rows=0,deferred=0;
+    double drain_ms=0;
     // Bounded evidence per conditional proposal position. A tail hidden by an
     // earlier rejection is unobserved, never a training signal.
     int trust[3]={2,2,2};
@@ -151,7 +202,7 @@ struct Mtp {
         if(accepted<drafted) trust[accepted]=std::max(0,trust[accepted]-1);
     }
 
-    Mtp(const char *file, llama_context *target, llama_model_params mp, llama_context_params cp) {
+    Mtp(const char *file, llama_context *target, llama_model_params mp, llama_context_params cp) : native(file) {
         mp.load_mtp=true;
         model.reset(llama_model_load_from_file(file,mp));
         require(model && llama_model_n_layer_nextn(model.get())==1,"expected a single Nano MTP block");
@@ -176,7 +227,14 @@ struct Mtp {
         llama_set_embeddings_nextn(ctx.get(),true,true);
     }
 
+    ~Mtp() {
+        if(pending_rows) llama_synchronize(ctx.get());
+    }
     void reset() {
+        require(!pending_rows,"MTP commit pending across request boundary");
+        native.reset();
+        deferred=0;
+        drain_ms=0;
         llama_memory_clear(llama_get_memory(ctx.get()),true);
         std::fill(carry.begin(),carry.end(),0.f);
         draft_ms=sync_ms=0;
@@ -192,23 +250,49 @@ struct Mtp {
             llama_batch_ext_set_output_logits(b,i,logits) &&
             llama_batch_ext_set_embd_state(b,i,{h,1,carry.size()}),"invalid MTP input");
     }
-    void run() {
+    void run(bool asynchronous=false) {
+        require(!pending_rows,"MTP context reused before commit completed");
         require(llama_process(ctx.get(),LLAMA_PROCESS_TYPE_DECODE,batch.get())==0,"MTP decode failed");
+        if(!asynchronous) llama_synchronize(ctx.get());
+    }
+    void drain() {
+        if(!pending_rows) return;
+        const auto start=Clock::now();
         llama_synchronize(ctx.get());
+        moenet_native::shader_log.batch("commit",pending_pos,pending_rows);
+        require(llama_memory_seq_pos_max(llama_get_memory(ctx.get()),0)==pending_pos+pending_rows-1,
+                "deferred MTP commit mismatch");
+        sync_rows+=pending_rows;
+        pending_rows=0;
+        const double wait=ms(start);
+        drain_ms+=wait;
+        sync_ms+=wait;
     }
     // Only target-confirmed inputs enter the persistent cache. Pair token p
     // with target state p-1, including across prefill and verification batches.
-    void commit(llama_context *target,const tokens &xs,int pos,int count) {
-        commit_states(llama_get_embeddings_nextn(target),xs,pos,count);
+    void commit(llama_context *target,const tokens &xs,int pos,int count,bool prefill=false) {
+        commit_states(llama_get_embeddings_nextn(target),xs,pos,count,prefill);
     }
-    void commit_states(const float *h,const tokens &xs,int pos,int count) {
+    // Confirmed states from a chain are temporary host copies. Always finish
+    // those commits synchronously before their storage can be reused.
+    void commit_states(const float *h,const tokens &xs,int pos,int count,bool prefill=false) {
         const auto start=Clock::now();
+        require(!pending_rows && !chain.open,"overlapping MTP commits");
         auto mem=llama_get_memory(ctx.get());
         require(count>0 && count<=int(xs.size()) && llama_memory_seq_pos_max(mem,0)==pos-1,"MTP prefix mismatch");
         llama_batch_ext_clear(batch.get());
         require(h!=nullptr,"missing target states");
         for(int j=0;j<count;j++)
             add(xs[j],pos+j,j==0?carry.data():h+(j-1)*carry.size(),false);
+        if(prefill && overlap) {
+            run(true);
+            pending_pos=pos;
+            pending_rows=count;
+            ++deferred;
+            std::copy_n(h+(count-1)*carry.size(),carry.size(),carry.data());
+            sync_ms+=ms(start);
+            return;
+        }
         run();
         moenet_native::shader_log.batch("commit",pos,count);
         std::copy_n(h+(count-1)*carry.size(),carry.size(),carry.data());
@@ -216,18 +300,44 @@ struct Mtp {
         sync_ms+=ms(start);
         sync_rows+=count;
     }
+    // Both ordinary and chained predictions must consume the single native
+    // projection result before scheduling the next MTP row. The Q8 graph
+    // omits full logits, so there is no CPU fallback after a failed take.
+    llama_token prediction() {
+        llama_token token=0;
+        int gap=0;
+        if(native.take) {
+            require(native.take(&token,&gap) && token>=0 && token<n_vocab,"invalid CUDA MTP prediction");
+            ++native.proposals;
+        } else {
+            const auto *logits=llama_get_logits_ith(ctx.get(),0);
+            require(logits!=nullptr,"missing MTP logits");
+            float top=-INFINITY,second=-INFINITY;
+            for(int t=0;t<n_vocab;t++) {
+                const float score=logits[t];
+                require(std::isfinite(score),"nonfinite MTP prediction");
+                if(score>top){second=top;top=score;token=t;}
+                else if(score>second) second=score;
+            }
+            gap=int(std::lround(1000.0*std::min(100.0f,top-second)));
+        }
+        // Integer milli-logits make each decision reproducible offline.
+        gaps.push_back(gap);
+        return token;
+    }
     // Sending ahead: keep the draft rows in the cache and draft on from the head's
     // own predicted state, until a wrong guess ends the chain. Then discard them
     // and commit the confirmed rows with the target's states.
     struct Chain {bool open=false; int begin=0,pos=0; llama_token next=0; std::vector<float> h;} chain;
     void open_chain(llama_token pending,int pos) {
-        require(!chain.open && llama_memory_seq_pos_max(llama_get_memory(ctx.get()),0)==pos-1,"stale draft cache");
+        require(!pending_rows && !chain.open && llama_memory_seq_pos_max(llama_get_memory(ctx.get()),0)==pos-1,"stale draft cache");
         chain.open=true; chain.begin=chain.pos=pos; chain.next=pending; chain.h=carry;
     }
     tokens extend_chain(int k) {
         const auto start=Clock::now();
-        require(chain.open,"no open draft chain");
+        require(chain.open && k>=0,"invalid draft chain");
         gaps.clear();
+        if(k==0) return {};
         tokens result;
         for(int j=0;j<k;j++) {
             llama_batch_ext_clear(batch.get());
@@ -235,17 +345,9 @@ struct Mtp {
             run();
             moenet_native::shader_log.batch("draft",chain.pos,1);
             ++chain.pos;
-            const auto *logits=llama_get_logits_ith(ctx.get(),0);
+            chain.next=prediction();
             const auto *next=llama_get_embeddings_nextn_ith(ctx.get(),0);
-            require(logits!=nullptr && next!=nullptr,"missing MTP output");
-            float top=-INFINITY, second=-INFINITY;
-            for(int t=0;t<n_vocab;t++) {
-                const float score=logits[t];
-                require(std::isfinite(score),"nonfinite MTP prediction");
-                if(score>top){second=top;top=score;chain.next=t;}
-                else if(score>second) second=score;
-            }
-            gaps.push_back(int(std::lround(1000.0*std::min(100.0f,top-second))));
+            require(next!=nullptr,"missing MTP output");
             result.push_back(chain.next);
             std::copy_n(next,chain.h.size(),chain.h.data());
             if(llama_vocab_is_eog(llama_model_get_vocab(model.get()),chain.next)) break;
@@ -261,6 +363,7 @@ struct Mtp {
     }
     tokens predict(llama_token pending,int pos,int k,bool adaptive,const DraftCost *cost,int remaining,
                    const WanDepth *wan=nullptr,const WanMarginal *marginal=nullptr) {
+        require(!pending_rows && !chain.open,"MTP prediction before commit barrier");
         gaps.clear();
         if(k==0) return {};
         const auto start=Clock::now();
@@ -273,18 +376,8 @@ struct Mtp {
             add(pending,pos+j,h.data(),true);
             run();
             moenet_native::shader_log.batch("draft",pos+j,1);
-            const auto *logits=llama_get_logits_ith(ctx.get(),0);
-            require(logits!=nullptr,"missing MTP logits");
-            float top=-INFINITY, second=-INFINITY;
-            for(int t=0;t<n_vocab;t++) {
-                const float score=logits[t];
-                require(std::isfinite(score),"nonfinite MTP prediction");
-                if(score>top){second=top;top=score;pending=t;}
-                else if(score>second) second=score;
-            }
-            // Integer milli-logits make each decision reproducible offline.
-            const int gap=int(std::lround(1000.0*std::min(100.0f,top-second)));
-            gaps.push_back(gap);
+            pending=prediction();
+            const int gap=gaps.back();
             result.push_back(pending);
             if(llama_vocab_is_eog(llama_model_get_vocab(model.get()),pending) || j+1==k) break;
             if(wan && !wan->extend(gaps)) break;

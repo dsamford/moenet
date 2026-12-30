@@ -11,10 +11,13 @@ import {homedir,hostname,tmpdir} from 'node:os';
 import {join,relative,resolve} from 'node:path';
 import {createAuthority,createWorkerRequest,verifyWorkerRequest,approveWorker,installWorker} from './gpu-setup.mjs';
 import {siteConfig,gpuPlan,gpuRows,gpuDraftMode,gpuDraftSelection,localVramLimits,chooseGpuLayout} from './gpu-plan.mjs';
+import {qualitySuiteVersion,validateQualityCase} from './quality-cases.mjs';
 import {runSite,placementDevices,localWorkers,cardMarks} from './gpu-sites.mjs';
 import {chooseChain,describeChain} from './gpu-chain-plan.mjs';
 import {chainParts,machineOf,runChain} from './gpu-chain-session.mjs';
-import {peerWorkers,siteChoice,workerLabel,workerSummary} from '../runtime/wan/gpu-native.mjs';
+import {layerTime,measuredLayers,peerWorkers,siteChoice,workerLabel,workerSummary} from '../runtime/wan/gpu-native.mjs';
+import {requireTimings} from '../runtime/wan/gpu-cards.mjs';
+import {draftKernels,decoderDirectory} from '../runtime/wan/cuda-coordinator.mjs';
 import {reader} from '../runtime/wan/transport.mjs';
 import {residentSettings,checkReuse,reviewResident,chooseAfterUnload} from './gpu-benchmark.mjs';
 import {stageCap,stageContext} from './native-long.mjs';
@@ -27,7 +30,7 @@ import {heldRange,layerFile,maxBoxes,maxCards,parseLayers} from '../runtime/wan/
 import {gpuModel,gpuProfiles,nativeExperts} from '../runtime/wan/gpu-model.mjs';
 import {installRoot} from '../runtime/wan/gpu-bin.mjs';
 import {agree,describeLink,ownView,peerLists,readView,siteBindings} from '../runtime/wan/link-class.mjs';
-import {linkFormat,packedFormats,peerFormats} from '../runtime/wan/link-format.mjs';
+import {phaseFormats,packedFormats,peerFormats} from '../runtime/wan/link-format.mjs';
 import {frames,reportFrame,spread} from '../runtime/wan/run-report.mjs';
 
 const enroll='moenet-enroll/1',work='moenet-worker/1',cachedWork='moenet-cache/1';
@@ -285,8 +288,14 @@ export async function startServer(opts,{sendFiles=sendLayers,sendLayer=sendLayer
   const links={bindings,peers:await operatorPeers(state,opts)};
   // One format for each class of link. A run can choose others.
   const defaultFormats={wan:opts['wan-format'],lan:opts['lan-format']};
-  for(const f of Object.values(defaultFormats)) linkFormat(f);
+  for(const f of Object.values(defaultFormats)) phaseFormats(f);
   const workers=(await resolveLocal(local)).map(workerSummary);
+  const cuda=process.env.MOENET_COORDINATOR==='cuda';
+  if(cuda) {
+    if(profile!=='mxfp4'||workers[0]?.backend!=='cuda') throw Error('CUDA coordinator requires a native CUDA worker and MXFP4');
+    decoderDirectory(true);
+    draftKernels();
+  }
   if(!existsSync(tls)) await createAuthority(tls);
   const keys=await credentials(tls,'coordinator');
   const pin=sha(new X509Certificate(keys.cert).raw);
@@ -305,7 +314,8 @@ export async function startServer(opts,{sendFiles=sendLayers,sendLayer=sendLayer
   const config=(r,layers=r.linuxDevices.length>2)=>({site:'windows',...budget,profile,dir,head,tls,windowsDevice,...(layers&&{layerFiles:true,...several}),linuxDevices:r.linuxDevices,
     network:{server:{bind,advertise:r.linux.advertise}}});
   function status() {
-    return {bind,...(named.length&&{bindings}),localPeers:links.peers.local,internetPeers:links.peers.internet,pin,dir,profile,...budget,gpuWorkers:workers,pending:Array.from(pending.values(),p=>({...describe(p.request),ip:p.ip,expires:p.expires})),
+    return {bind,qualitySuite:qualitySuiteVersion,...(named.length&&{bindings}),localPeers:links.peers.local,internetPeers:links.peers.internet,pin,dir,profile,...budget,...(cuda&&{coordinator:'cuda',draftKernels:draftKernels()}),
+      gpuWorkers:workers,pending:Array.from(pending.values(),p=>({...describe(p.request),ip:p.ip,expires:p.expires})),
       workers:Array.from(members,([id,m])=>({...describe(m.request),status:live.get(id)?.status??'offline',
         allowInference:live.get(id)?.allowInference??false,cacheOnly:live.get(id)?.cacheOnly,
         resident:live.get(id)?.resident,tail:live.get(id)?.tail,gpuWorkers:live.get(id)?.workers,limits:live.get(id)?.limits,link:live.get(id)?.link,linkFormats:live.get(id)?.formats,rebalance:live.get(id)?.review,session:live.get(id)?.session,requests:live.get(id)?.requests,
@@ -315,8 +325,9 @@ export async function startServer(opts,{sendFiles=sendLayers,sendLayer=sendLayer
   }
 
   // Everything that a run asks for, checked against what the machines can do.
-  async function settle(connected,{tokens,out,reference,pipeline,rows:askedRows,draftMode:askedDraft,policy:askedPolicy,replay,warmup,wanFormat,lanFormat,extendedHandover=false,outputTokens=stageCap}) {
+  async function settle(connected,{tokens,out,qualityCase,reference,pipeline,rows:askedRows,draftMode:askedDraft,policy:askedPolicy,replay,warmup,wanFormat,lanFormat,extendedHandover=false,outputTokens=stageCap}) {
     const [{session,resident}]=connected;
+    validateQualityCase({qualityCase,tokens,outputTokens,extendedHandover,reference,replay});
     if(typeof extendedHandover!=='boolean'||(extendedHandover&&outputTokens<=stageCap))
       throw Error('Extended handover needs more than 16 output tokens');
     if(connected.some(c=>!c.extended)&&outputTokens!==stageCap) throw Error('Upgrade both sites to alpha.6 for long output');
@@ -329,19 +340,19 @@ export async function startServer(opts,{sendFiles=sendLayers,sendLayer=sendLayer
       throw Error('Invalid replay input');
     const depth=gpuPipeline(pipeline??session?.pipeline,least('depth'));
     if(draftMode==='ahead'&&depth<=1) throw Error('Sending ahead needs --pipeline 2 or more');
-    [wanFormat,lanFormat].forEach(f=>linkFormat(f));
+    [wanFormat,lanFormat].forEach(f=>phaseFormats(f));
     const formats=connected.map(c=>{
       const kind=c.link?.class==='local'?'lan':'wan';
-      const format=linkFormat({wan:wanFormat,lan:lanFormat}[kind]??defaultFormats[kind]);
-      if(!c.formats.includes(format)) throw Error('This worker cannot use link format '+format+
-        '. Upgrade it, or choose --'+kind+'-format float32');
+      const {name:format,prefill,decode}=phaseFormats({wan:wanFormat,lan:lanFormat}[kind]??defaultFormats[kind]);
+      for(const f of [prefill,decode]) if(!c.formats.includes(f))
+        throw Error('This worker cannot use link format '+f+'. Upgrade it, or choose --'+kind+'-format float32');
       return format;
     });
     const prime=warmup??session?.warmup??true;
     if(typeof prime!=='boolean') throw Error('Invalid warm-up setting');
     if(!out||existsSync(out)) throw Error('Specify a new report path with --out');
     return {rows,draftMode,policy,depth,formats,prime,
-      task:{tokens,out,reference,...(policy&&{policy,replay}),extendedHandover,pipeline:depth,rows,draftMode,'output-tokens':outputTokens,
+      task:{tokens,out,reference,...(qualityCase&&{qualityCase}),...(policy&&{policy,replay}),extendedHandover,pipeline:depth,rows,draftMode,'output-tokens':outputTokens,
         ...(prime?{'warm-up':true}:{'no-warm-up':true})}};
   }
   const overLink=(current,format)=>format+' over the '+(current.link?.class==='local'?'local network':'internet');
@@ -409,7 +420,7 @@ export async function startServer(opts,{sendFiles=sendLayers,sendLayer=sendLayer
     try {
       const asked=await settle(able.map(m=>m.current),message);
       const formatOf=new Map(able.map((m,i)=>[m.id,asked.formats[i]]));
-      const machines=(await Promise.all(able.map(async({id,current})=>{
+      const answered=(await Promise.all(able.map(async({id,current})=>{
         current.askedRows=asked.rows;
         try {return machineOf(id,current,await limit(measure(current),30000),formatOf.get(id));}
         catch(e) {
@@ -419,7 +430,19 @@ export async function startServer(opts,{sendFiles=sendLayers,sendLayer=sendLayer
           if(include.includes(id)) throw Error('Machine '+id+' did not answer');
         }
       }))).filter(Boolean);
-      if(!machines.length) throw Error('No machine answered');
+      // A machine with unequal cards refuses a session without their layer times.
+      const machines=answered.filter(m=>{
+        try {requireTimings(m.cards,asked.rows);return true;}
+        catch(e) {
+          if(include.includes(m.id)) throw Error('Machine '+m.id+': '+e.message);
+          notes.push('Machine '+m.id+' unused: '+e.message);
+        }
+      });
+      if(!machines.length) throw Error(answered.length?notes.join('\n'):'No machine answered');
+      // Between machines a missing time only makes the plan less exact.
+      const untimed=machines.filter(m=>m.cards.some(c=>c.layerMs===undefined));
+      if(untimed.length&&new Set(machines.flatMap(m=>m.cards.map(c=>c.card))).size>1)
+        notes.push('Planned with a general layer time for '+untimed.map(m=>m.id).join(', ')+'. --layer-ms on that worker makes the plan more exact');
       const options={tokens,profile,outputCap:outputTokens,rows:asked.rows,draftMode:asked.draftMode,policy:asked.policy,depth:asked.depth,returnMode};
       const local=await coordinator();
       const plan=chooseChain({...options,coordinator:local,machines,include,exclude,spare:true});
@@ -892,7 +915,7 @@ async function dial(target,pin,keys,cacheOnly=false,localAddress=undefined) {
   } catch(e) {socket.destroy();throw e;}
 }
 
-export async function joinServer(opts,{receiveFiles=receiveLayers,receiveLayer=receiveLayerFiles,run=runSite,probe=placementDevices,prepare=prepareCache,prepareLayers=prepareLayerCache,resolveLocal=localWorkers,marks=cardMarks,log=console.log}={}) {
+export async function joinServer(opts,{receiveFiles=receiveLayers,receiveLayer=receiveLayerFiles,run=runSite,probe=placementDevices,prepare=prepareCache,prepareLayers=prepareLayerCache,resolveLocal=localWorkers,marks=cardMarks,time=layerTime,log=console.log}={}) {
   const model=gpuModel(opts.profile),{id:profile}=model;
   const modelDir=opts['model-dir']===undefined?undefined:resolve(opts['model-dir']);
   const state=resolve(opts.state??defaultState);
@@ -948,7 +971,18 @@ export async function joinServer(opts,{receiveFiles=receiveLayers,receiveLayer=r
   // Resolve before connecting. A worker that only syncs needs no GPU.
   const local={site:'linux',profile,linuxDevices:request.linuxDevices,...choice};
   siteChoice(local);
-  const workers=opts['allow-inference']?(await resolveLocal(local)).map(workerSummary):undefined;
+  const resolved=opts['allow-inference']?await resolveLocal(local):undefined,workers=resolved?.map(workerSummary);
+  let layerMs=opts['layer-ms'];
+  if(resolved&&layerMs===undefined) {
+    const kept=join(state,'layer-ms.local.json');
+    if(resolved.some(w=>w.measure)) log('Checking the layer time of the local GPUs. The first time takes a few minutes.');
+    const measured=await measuredLayers(resolved,existsSync(kept)?await json(kept):{},time);
+    if(measured) {
+      await save(kept,measured.times);
+      layerMs=measured.value;
+      log('Measured ms per routed layer for 8:16 rows '+layerMs);
+    }
+  }
   const budget=await operatorBudget(state,opts['vram-limit'],{site:'linux',linuxDevices:request.linuxDevices});
   const links={bindings,peers:await operatorPeers(state,opts)};
   // With both addresses named, the system's own route decides which one is used.
@@ -1062,7 +1096,7 @@ export async function joinServer(opts,{receiveFiles=receiveLayers,receiveLayer=r
     // machines take part.
     while((task=await get(read,24*60*60*1000)).probe) {
       if(!canChain||!allowInference) throw Error('Unexpected GPU memory request');
-      const costs=layerCosts(opts['layer-ms'],request.linuxDevices,task.rows);
+      const costs=layerCosts(layerMs,request.linuxDevices,task.rows);
       await put(socket,{devices:(await probe({...cfg,...choice})).map(d=>({...d,layerMs:costs[d.id]}))});
     }
     if(!allowInference) throw Error('Inference requires local --allow-inference');
@@ -1079,12 +1113,13 @@ export async function joinServer(opts,{receiveFiles=receiveLayers,receiveLayer=r
     const remoteCount=chain?chain.boxes.flat().length:linuxCount;
     const last=!chain||chain.box===chain.boxes.length;
     const plan=gpuPlan(task.tokens,remoteCount,profile,undefined,capacity,rows,draftMode,false,[],undefined,layerOptions);
-    const costs=layerCosts(opts['layer-ms'],request.linuxDevices,rows);
-    if(opts['layer-ms']!==undefined&&!Object.keys(costs).length) log('No '+rows+'-row --layer-ms. Placing layers without timings.');
+    const costs=layerCosts(layerMs,request.linuxDevices,rows);
+    if(layerMs!==undefined&&!Object.keys(costs).length) log('No '+rows+'-row --layer-ms. Placing layers without timings.');
     if(warmPrefix!==0&&(!Number.isSafeInteger(warmPrefix)||warmPrefix<=2048||
        warmPrefix!==Math.min(task.tokens,plan.context-gpuWarmReserve(plan.maxDraft)))) throw Error('Invalid coordinator warm-up prefix');
     async function reportDevices() {
       const devices=(await probe({...cfg,...choice})).map(d=>({...d,layerMs:costs[d.id]}));
+      requireTimings(devices,rows);
       await put(socket,{devices});
     }
     async function rebalance() {

@@ -171,6 +171,30 @@ test('spoken readback errors and contradictory repeated dispatches fail independ
   assert.equal(duplicate.checks.instructionCompliance.ordered,false);
 });
 
+test('radio times can omit hours while retaining spoken fields and contradiction checks',()=>{
+  assert.equal(gate(brief.replace('zero six hundred hours','zero six hundred')).passed,true);
+  const second=answer+'\nDispatch 2, Bell Quarry. Radio readback: Bell Quarry, inspection at zero six fifteen, '+
+    'twenty-five passengers waiting, six open bays, recovery word ORCHID.';
+  for(const clock of ['zero six fifteen','zero six fifteen hours','six fifteen hrs']) {
+    const {instructionCompliance,contradictions}=gate(second.replace('zero six fifteen',clock)).checks;
+    assert.equal(instructionCompliance.readbacks,1);
+    assert.equal(contradictions.passed,true);
+  }
+  const wrong=gate(second.replace('zero six fifteen','zero six forty-five'));
+  assert.deepEqual(wrong.checks.contradictions.readbackConflicts,
+    [{id:2,field:'time',expected:'06:15',observed:['06:45'],source:'readback'}]);
+  for(const text of [second.replace('zero six fifteen','06:15'),second.replace('twenty-five','25')])
+    assert.equal(gate(text).checks.instructionCompliance.readbacks,0);
+});
+
+test('bare spoken times must be separate from passenger counts and unrelated numbers',()=>{
+  for(const phrase of ['zero six','six eight passengers','routes six fifteen']) {
+    const result=gate(brief.replace('inspection at zero six hundred hours',phrase));
+    assert.equal(result.checks.instructionCompliance.readbacks,0,phrase);
+    assert.equal(result.checks.contradictions.passed,true,phrase);
+  }
+});
+
 test('repetition gate detects non-overlapping long loops and repeated short windows',()=>{
   const block=Array.from({length:128},(_,i)=>i);
   const long=gate(brief,{tokens:[...block,...block]});

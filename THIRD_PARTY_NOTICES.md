@@ -38,7 +38,7 @@ The Windows and Linux downloads contain modified llama.cpp and GGML binaries bui
 
 See `notices/LICENSE-llama.cpp`, `notices/LICENSE-jsonhpp`, `notices/LICENSE-shaderc` and `notices/LICENSE-node` inside the binary archives. Windows additionally includes `notices/LICENSE-openssl`. Node's notices cover its bundled dependencies. GPU drivers and system runtime libraries are provided by the host.
 
-The native GPU libraries are Moenet code. `libmoenet_hip.so` was compiled with AMD's HIP headers, whose MIT license is in `notices/LICENSE-hip`. It loads the ROCm runtime that the host provides. `moenet_cuda.dll` contains NVIDIA's static CUDA runtime, `cudart_static.lib`, which [Attachment A of the CUDA Toolkit license](https://docs.nvidia.com/cuda/eula/index.html) permits to be distributed with applications. This software contains components of the NVIDIA CUDA Toolkit, which remain subject to that license.
+The native GPU libraries are Moenet code. `libmoenet_hip.so` was compiled with AMD's HIP headers, whose MIT license is in `notices/LICENSE-hip`. It loads the ROCm runtime that the host provides. `moenet_cuda.dll` and `libmoenet_cuda.so` contain NVIDIA's static CUDA runtime, `cudart_static.lib` and `libcudart_static.a`, which [Attachment A of the CUDA Toolkit license](https://docs.nvidia.com/cuda/eula/index.html) permits to be distributed with applications. `libmoenet_cuda.so` loads the CUDA driver library that the host provides. This software contains components of the NVIDIA CUDA Toolkit, which remain subject to that license.
 
 ## Models and runtimes
 

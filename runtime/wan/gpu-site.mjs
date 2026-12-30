@@ -19,7 +19,7 @@ import {gpuModel} from './gpu-model.mjs';
 import {launch,reader,validateReply} from './transport.mjs';
 import {gpuTimingEnabled} from './gpu-env.mjs';
 import {blame,frames,isBeat,isReportFrame,measureLink,packPart,packParts,readBody,readPart,readReportHeader,reportFrame} from './run-report.mjs';
-import {linkFormat,linkMeter,openHeader,wireSize} from './link-format.mjs';
+import {phaseFormats,linkMeter,openHeader,wireSize} from './link-format.mjs';
 import {tcpCounters,tcpSince} from './run-sampler.mjs';
 
 // The hello includes a fresh nonce. Both operators can match their local
@@ -343,10 +343,13 @@ export async function startGpuListener(manifest,site,dir,open=launch,channel) {
         const raw=await next(header);
         if(!raw) {
           await next(Promise.all(pending));
-          // An older coordinator says nothing at the end of a request.
+          // An older coordinator says nothing at the end of a request, so for it
+          // a lost connection looks like a normal end.
           if(recorder?.open) {
+            const error=shared?Error('The connection ended before the report'):undefined;
             await tcpEnd();
-            await recorder.conclude(shared?'failed':'ended',{error:shared?Error('The connection ended before the report'):undefined});
+            await recorder.conclude(shared?'failed':'ended',{error});
+            if(error) throw error;
           }
           return;
         }
@@ -589,6 +592,8 @@ export async function connectGpuSite(manifest,site,dir,open=launch,channel,depth
     info.downBytes=replySize(info.rows,owners[0].returnHead);
     if(frame.length!==info.upBytes) throw Error('Wrong GPU frame length');
     const number=seq,inFlight=active;
+    // Capture the phase per frame before concurrent sends and replies.
+    const phase=info.position<owners[0].promptTokens?'prefill':'decode';
     // Enter every stage now, before the first await, so that all of them see
     // the frames in the same order. Keep the decoder's header for the reply.
     let begun=started,dispatched=0,flushed=0,sentBytes=0,receivedBytes=0;
@@ -602,7 +607,7 @@ export async function connectGpuSite(manifest,site,dir,open=launch,channel,depth
       // block. Never let its first network write race that snapshot.
       if(peer.tcpBefore&&info.position===0) await peer.tcpBefore;
       request.writeUInt32LE(peer.first,8);
-      const wire=peer.meter.pack(request,peer.format);
+      const wire=peer.meter.pack(request,peer.format[phase]);
       await send(peer.socket,wire);
       if(timed&&peer===peers[0]) flushed=performance.now();
       sentBytes+=wire.length;
@@ -612,11 +617,11 @@ export async function connectGpuSite(manifest,site,dir,open=launch,channel,depth
     const collect=(peer,next,sent)=>peer.downlink(async()=>{
       // A reply can overtake the local write callback, never the request.
       await sent;
-      const tail=!next&&owners[0].returnHead,wireFormat=peer.format;
+      const tail=!next&&owners[0].returnHead,wireFormat=peer.format[phase];
       const wanted=Buffer.from(raw);
       if(next) wanted.writeUInt32LE(next.first,8);
       const size=wireSize(info.rows,tail,wireFormat);
-      const direct=next&&next.format===wireFormat&&!channel?.wholeFrames;
+      const direct=next&&next.format[phase]===wireFormat&&!channel?.wholeFrames;
       if(direct&&info.position===0) await next.tcpBefore;
       // A wrong format can mean a shorter frame. Reject it at the header
       // instead of waiting for bytes a resident worker will never send.
@@ -655,7 +660,7 @@ export async function connectGpuSite(manifest,site,dir,open=launch,channel,depth
     for(const [i,peer] of peers.entries()) {
       const next=peers[i+1];
       result=collect(peer,next,sent);
-      if(next) sent=next.format===peer.format&&!channel?.wholeFrames?result:submit(next,result.then(r=>r.reply));
+      if(next) sent=next.format[phase]===peer.format[phase]&&!channel?.wholeFrames?result:submit(next,result.then(r=>r.reply));
     }
     const {reply,received,first,maxGap,bytes:replyBytes}=await result;
     ledger.reply({...info,upBytes:sentBytes,downBytes:receivedBytes});
@@ -672,7 +677,7 @@ export async function connectGpuSite(manifest,site,dir,open=launch,channel,depth
           cycleMs:previous===undefined?null:ms(end-previous)}:{})
       };
       if(timing) console.error('MOENET_GPU_EXCHANGE',JSON.stringify({
-        seq:number,pos:info.position,rows:info.rows,bytes:wireSize(info.rows,false,peers[0].format),replyBytes,...times}));
+        seq:number,pos:info.position,rows:info.rows,bytes:wireSize(info.rows,false,peers[0].format[phase]),replyBytes,...times}));
       recorder?.batch({seq:number,pos:info.position,rows:info.rows,at:started,workers:trace.workers,
         ...times,localMs:times.workerMs,inFlight});
       previous=end;
@@ -738,7 +743,7 @@ export async function connectGpuSite(manifest,site,dir,open=launch,channel,depth
       if(active) throw Error('GPU request still active or route unavailable');
       const list=Array.isArray(names)?names:peers.map(()=>names);
       if(list.length!==peers.length) throw Error('Expected one link format per GPU machine');
-      for(const [i,p] of peers.entries()) p.format=linkFormat(list[i]);
+      for(const [i,p] of peers.entries()) p.format=phaseFormats(list[i]);
     },
     begin(profile) {
       if(checking||reload||flow.error||active) throw Error('GPU request still active or route unavailable');
@@ -782,7 +787,7 @@ function remoteSite(conn,site,{recorder,first,tail=false}={}) {
   // The read under way, and the bytes that a started frame still needs.
   let reading,owed=0,frozen=false;
   const peer={
-    site,socket,read,link,first,shared,meter,tcpCounters:counters,format:linkFormat(conn.linkFormat),
+    site,socket,read,link,first,shared,meter,tcpCounters:counters,format:phaseFormats(conn.linkFormat),
     flushed:Promise.resolve(),
     sampleTcp:()=>(counters??tcpCounters)(socket),
     listen() {if(conn.beat) peer.life=heartbeat(socket,beat,{...beating,idle:()=>owed===0});},

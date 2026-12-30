@@ -20,6 +20,7 @@ import {gpuPlan,siteConfig} from '../tools/gpu-plan.mjs';
 import {control,joinServer,startServer} from '../tools/gpu-registration.mjs';
 import {RunReporter,combineParts,compare,readReport,render,reportFiles,reportMain,summarize,timingLines} from '../tools/gpu-report.mjs';
 import {runSite} from '../tools/gpu-sites.mjs';
+import {phaseFormats,wireSize} from '../runtime/wan/link-format.mjs';
 import {gpuTelemetry} from '../tools/gpu-telemetry.mjs';
 
 const sha=x=>createHash('sha256').update(x).digest('hex'),host='127.0.0.1',tokens=4096,rows=16,profile='mxfp4';
@@ -56,6 +57,7 @@ async function lab(t,{server:serverOptions={},worker:workerOptions={},fault={},r
     if(pos>=tokens) await delay(nativeMs(owner.index)+1);
     if(fault.worker===owner.index&&pos>=tokens+8) throw Error('device lost at C:\\Users\\Somebody Else\\x.dll');
     if(fault.cut===owner.index&&pos>=tokens+8) fault.sockets();
+    if(fault.quiet&&owner.index===0&&pos>=tokens+8) await fault.quiet();
     observe?.('MOENET_GPU_SEGMENT '+[seq,pos,width,pos>=tokens?nativeMs(owner.index):.001].join(' '));
     return frame.subarray(0,n);
   }});
@@ -145,11 +147,12 @@ async function lab(t,{server:serverOptions={},worker:workerOptions={},fault={},r
     await until(fault.expect??'resident');
   }
   if(!fault.expect) await control(state,{command:'release',id});
-  await limit(joined.catch(()=>{}),15000);
+  // What the worker's command ends with. The launcher turns an error into exit code 1.
+  const ended=await limit(joined.then(()=>null,e=>e),15000);
   if(!fault.stopped) await until('offline');
   const load=async where=>Promise.all((await reportFiles(join(where,'reports'))).map(f=>readFile(f,'utf8')));
   assert.deepEqual(console.error.mock.calls.flatMap(c=>c.arguments).filter(l=>String(l).startsWith('Run report not written.')),[]);
-  return {root,state,client,id,failures,coordinator:await load(state),worker:await load(client)};
+  return {root,state,client,id,failures,ended,coordinator:await load(state),worker:await load(client)};
 }
 
 test('after each request both sites hold the same complete report',async t=>{
@@ -275,6 +278,24 @@ test('a lost connection leaves each site its own part, marked incomplete',async 
   }
 });
 
+test('the worker ends with an error when the connection is lost between two batches',async t=>{
+  // The coordinator holds the next batch back, so every reply is out and the
+  // connection ends exactly between two frames.
+  let end;
+  const x=await lab(t,{fault:{expect:'offline',sockets:undefined,async quiet(){
+    await delay(100);
+    if(!end) {end=true;this.sockets();}
+  }}});
+  assert.match(String(x.ended),/The connection ended before the report/);
+  const r=readReport(x.worker[0]);
+  assert.deepEqual([x.worker.length,r.status,r.complete],[1,'failed',false]);
+});
+
+test('the worker ends without an error after its requests, with and without reports',async t=>{
+  for(const options of [{requests:2},{server:{'no-report':true}},{worker:{'no-report':true}}])
+    await t.test(JSON.stringify(options),async t=>assert.equal((await lab(t,options)).ended,null));
+});
+
 test('a request chooses the link format without a reload, and both reports name it',async t=>{
   // Which class loopback gets depends on how busy this machine is.
   const both=f=>({wanFormat:f,lanFormat:f});
@@ -300,6 +321,31 @@ test('a request chooses the link format without a reload, and both reports name 
   }
   assert.match(render(reports[0]),/0 to 1: values as int8, [\d.]+ MB sent/);
   assert.match(compare(reports[0],reports[1]),/^DIFFERENT MODELS, KERNELS OR LINK FORMATS[\s\S]*link 0 to 1 format: int8 against bf16/);
+});
+
+test('phase formats follow absolute position across rollback and a resident format change',async t=>{
+  for(const bad of [null,[],false,'','int8:','fp8:bf16','int8:bf16:float32',':bf16','float32:fp8'])
+    assert.throws(()=>phaseFormats(bad),/Unknown link format/);
+  assert.equal(phaseFormats('bf16:bf16').name,'bf16');
+  const choices=['int8:bf16','bf16:float32','float32:int8'];
+  const labRun=await lab(t,{requests:choices.length,drafting:choices.map(f=>({wanFormat:f,lanFormat:f}))});
+  assert.deepEqual(labRun.failures,[]);
+  assert.deepEqual(labRun.coordinator,labRun.worker);
+  assert.equal(labRun.coordinator.length,choices.length);
+  for(const [i,raw] of labRun.coordinator.entries()){
+    const r=readReport(raw),[tx,rx]=r.links,cols=r.sites[0].batches.columns;
+    const out=JSON.parse(await readFile(join(labRun.root,'out'+i+'.json'),'utf8'));
+    assert.equal(out.residency.reused,i>0);
+    assert.equal(out.linkFormat,choices[i]);
+    assert.deepEqual([out.prefillFormat,out.decodeFormat],choices[i].split(':'));
+    assert.equal(tx.format,choices[i].replace(':','+'));
+    assert.equal(rx.format,tx.format);
+    const bytes=cols.rows.reduce((s,n,j)=>s+wireSize(n,false,cols.pos[j]<tokens?out.prefillFormat:out.decodeFormat),0);
+    assert.equal(tx.sentBytes,bytes);
+    assert.equal(rx.receivedBytes,bytes);
+    const {windows,linux}=timingLines(r);
+    assert.equal(gpuTelemetry(out,windows,linux).decode.count,out.steps.length);
+  }
 });
 
 test('a report names the drafting policy that ran, also when nobody asked for one',async t=>{
@@ -672,4 +718,22 @@ test('card, processor and connection readings survive missing sources',async t=>
   assert.equal(gpus[1].coreMHz.p50,3200);
   assert.ok(machine.samples>1&&machine.cpuPercent.n>0);
   assert.equal(stopped,1);
+});
+
+test('a resident session changes public quality cases without sharing answers or prompts',async t=>{
+  const {qualityFixture}=await import('../tools/quality-cases.mjs');
+  const ids=['meeting','ledger'];
+  const x=await lab(t,{requests:2,drafting:ids.map(qualityCase=>({qualityCase,policy:'fixed-4'}))});
+  assert.deepEqual(x.failures,[]);
+  assert.deepEqual(x.worker,x.coordinator);
+  for(const [i,id] of ids.entries()){
+    const r=JSON.parse(await readFile(join(x.root,'out'+i+'.json'),'utf8'));
+    assert.equal(r.promptSha256,sha(qualityFixture(id,tokens,40).inputs.check));
+    assert.equal(r.qualityCase,id);
+    assert.equal(r.workload,'quality-suite');
+    assert.equal(r.quality.id,id);
+    assert.equal(r.quality.gates.passed,false);
+    assert.equal(r.residency.reused,i===1);
+    assert.ok(!x.worker[i].includes('qualityCase')&&!x.worker[i].includes(text));
+  }
 });

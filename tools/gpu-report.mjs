@@ -7,7 +7,7 @@ import {join} from 'node:path';
 import {pathToFileURL} from 'node:url';
 import {parseArgs} from 'node:util';
 import {maxGpuDraft} from '../runtime/wan/context.mjs';
-import {wireSize} from '../runtime/wan/link-format.mjs';
+import {reportedFormats,wireSize} from '../runtime/wan/link-format.mjs';
 import {linkName,reasonText} from '../runtime/wan/link-class.mjs';
 import {RunRecorder,aheadStates,checkParts,checkPart,maxReportBytes,maxSites,readParts,reportKind,round,spread} from '../runtime/wan/run-report.mjs';
 
@@ -358,6 +358,11 @@ export function render(report) {
     (n.reason==='sites-differ'&&n.own?'. Site '+from+' says '+linkName(n.own)+' ('+reasonText(n.ownReason)+')':''));
   for(const {from,to,...l} of links) if(l.format) out.push('  '+from+' to '+to+': values as '+l.format+', '+f(l.sentBytes/1e6)+' MB sent, '+f(l.receivedBytes/1e6)+' MB received'+
     (l.packMs||l.unpackMs?', '+f(l.packMs)+' ms packing, '+f(l.unpackMs)+' ms unpacking in all':''));
+  for(const l of links) if(l.format?.includes('+')) {
+    const [prefill,decode]=l.format.split('+');
+    if(links.some(p=>p.from===l.to&&p.to===l.from&&p.format===decode))
+      out.push('  Site '+l.from+' recorded '+prefill+' prefill and '+decode+' generation. Site '+l.to+' reported only the final format.');
+  }
   if(r&&typeof r.tokensMatch==='boolean'&&links.some(l=>l.format&&l.format!=='float32'))
     out.push('  Reference: different link format, hashes not comparable. Tokens '+(r.tokensMatch?'match':'differ'));
   if(s.transitMs?.output||s.transitMs?.prompt) out.push('  Both ways together with a batch: prompt '+pair(s.transitMs.prompt)+' ms, output '+pair(s.transitMs.output)+' ms');
@@ -443,9 +448,12 @@ export function timingLines(report) {
   if(!report.complete||report.sites.length!==2||!main||!other) throw Error('Expected a complete report of two sites. A longer chain is in the report itself');
   const id='MOENET_GPU_TIMING_ID '+report.id.repeat(2);
   // The sizes follow from the row count. A report does not repeat them.
-  const format=report.links.find(l=>l.from===main.site)?.format??'float32';
-  const windows=records(main.batches).map(b=>'MOENET_GPU_EXCHANGE '+JSON.stringify({...b,
-    bytes:wireSize(b.rows,false,format),replyBytes:wireSize(b.rows,main.options.returnMode==='head',format)}));
+  const formats=reportedFormats(report.links.find(l=>l.from===main.site)?.format??'float32');
+  const windows=records(main.batches).map(b=>{
+    const format=b.pos<main.options.promptTokens?formats.prefill:formats.decode;
+    return 'MOENET_GPU_EXCHANGE '+JSON.stringify({...b,
+      bytes:wireSize(b.rows,false,format),replyBytes:wireSize(b.rows,main.options.returnMode==='head',format)});
+  });
   const linux=batchesOf(other).flatMap(b=>[...b.workers.map(w=>'W'+w.index+' MOENET_GPU_SEGMENT '+[b.seq,b.pos,b.rows,w.gpu].join(' ')),
     'MOENET_GPU_REMOTE '+JSON.stringify({seq:b.seq,pos:b.pos,rows:b.rows,remoteMs:b.heldMs,replyQueueMs:b.replyQueueMs,
       workers:b.workers.map(w=>({index:w.index,queueMs:w.queue,serviceMs:w.service}))})]);

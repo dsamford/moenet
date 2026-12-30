@@ -40,11 +40,12 @@ async function socketPair(t) {
   for(const s of [a,b]) {s.setNoDelay(true);s.on('error',()=>{});t.after(()=>s.destroy());}
   return [a,b];
 }
-async function chain(t,boxes,counts,{returnHead=false,formats=[],beat=boxes.length>1,beating,report=false,whole=false,onFrame,depth=4}={}) {
+async function chain(t,boxes,counts,{returnHead=false,formats=[],beat=boxes.length>1,beating,report=false,whole=false,onFrame,depth=4,promptTokens}={}) {
   const dir=await mkdtemp(join(tmpdir(),'moenet-chain-'));
   t.after(()=>rm(dir,{recursive:true,force:true}));
   for(const {file,bytes} of [...index.layers,index.tail]) {await writeFile(join(dir,file),'');await truncate(join(dir,file),bytes);}
   const [main,...others]=sites(boxes,counts,{returnHead}),links=[],listeners=[],recorders=[];
+  if(promptTokens) for(const s of [main,...others]) for(const o of s.owners) o.promptTokens=promptTokens;
   const used=others.map(()=>[]);
   const open=box=>(owner,file,threads,options)=>calculator(owner,{tail:Boolean(options.tailPath),onFrame});
   const recorderFor=async site=>{
@@ -119,6 +120,16 @@ test('packed formats per link: equal ones are handed on, different ones repacked
     // bf16 of a bf16 value is the value itself, so nothing may differ at all.
     if(formats[0]==='bf16') for(const [i,x] of direct.entries()) assert.ok(x.equals(whole[i]));
     assert.ok(direct.some((x,i)=>!x.equals(plain[i])));
+  }
+  // Prompt and output can differ, and then a link may be handed on in one phase only.
+  for(const formats of [['int8:bf16','int8:bf16'],['int8:float32','int8:bf16']]) {
+    const promptTokens=32,c=await chain(t,[1,1],[10,8,10],{formats,report:true,promptTokens});
+    const mixed=await request(c.route),whole=await request((await chain(t,[1,1],[10,8,10],{formats,whole:true,promptTokens})).route);
+    assert.deepEqual(mixed.map(x=>x.length),whole.map(x=>x.length));
+    await c.recorder.conclude('ok');
+    assert.equal(await c.route.report(c.recorder),null);
+    const [r]=await c.reports();
+    assert.deepEqual(r.links.filter(l=>l.from===0).map(l=>l.format),formats.map(f=>f.replace(':','+')));
   }
   for(const formats of [['float32','int8'],['int8','float32'],['bf16','int8']])
     assert.equal((await request((await chain(t,[1,1],[10,8,10],{formats})).route)).length,8);

@@ -6,9 +6,9 @@ import {maxGpuDraft} from '../runtime/wan/context.mjs';
 import {defaultGpuPipeline} from '../runtime/wan/lanes.mjs';
 import {mtp} from '../runtime/wan/decoder.mjs';
 import {maxBoxes,maxCards} from '../runtime/wan/layer-files.mjs';
-import {linkFormat,wireSize} from '../runtime/wan/link-format.mjs';
+import {phaseFormats,wireSize} from '../runtime/wan/link-format.mjs';
 import {gpuModel,nativeExperts} from '../runtime/wan/gpu-model.mjs';
-import {isNative} from '../runtime/wan/gpu-native.mjs';
+import {runtimeReserve} from '../runtime/wan/gpu-cards.mjs';
 import {routed} from '../runtime/wan/network.mjs';
 import {chooseLayers,gpuBudget,gpuDraftSelection,layerWeights,plannedRows} from './gpu-plan.mjs';
 import {stageCap,stageContext} from './native-long.mjs';
@@ -34,16 +34,16 @@ function* chains(machines,need,most=maxBoxes,picked=[]) {
 export function estimateChain(chain,cards,counts,{rows,tile,depth,head,k}) {
   const cost=cards.map((c,i)=>(c.layerMs??defaultLayerMs)*counts[i]);
   // Bytes to and from one machine. Only the last one sends the short reply.
-  const hop=(m,i,n)=>{
-    const format=linkFormat(m.format),short=head&&i===chain.length-1;
+  const hop=(m,i,n,phase)=>{
+    const format=phaseFormats(m.format)[phase],short=head&&i===chain.length-1;
     return {out:mbps(wireSize(n,false,format),m.upMbps),back:mbps(wireSize(n,short,format),m.downMbps)};
   };
-  const round=chain.map((m,i)=>({...hop(m,i,tile),rtt:m.rttMs??defaultRttMs}));
+  const round=chain.map((m,i)=>({...hop(m,i,tile,'decode'),rtt:m.rttMs??defaultRttMs}));
   const linkMs=total(round.map(h=>h.rtt+h.out+h.back));
   const roundMs=roundOtherMs+total(cost)+cards.length*cardMs+linkMs;
   // The prompt runs as a pipeline: its slowest stage sets the pace. Machines on
   // the internet share the coordinator's connection, a local one has its own.
-  const batch=chain.map((m,i)=>({...hop(m,i,rows),rtt:m.rttMs??defaultRttMs,local:m.link==='local'}));
+  const batch=chain.map((m,i)=>({...hop(m,i,rows,'prefill'),rtt:m.rttMs??defaultRttMs,local:m.link==='local'}));
   const wan=batch.filter(h=>!h.local);
   const stages=[...cost.map(ms=>ms+cardMs),total(wan.map(h=>h.out)),total(wan.map(h=>h.back)),
     ...batch.filter(h=>h.local).flatMap(h=>[h.out,h.back])];
@@ -100,7 +100,7 @@ export function chooseChain({tokens,profile,outputCap=stageCap,rows,draftMode,po
     const need=(i,start,count)=>{
       const segments=Array.from({length:count},(_,j)=>start+j);
       if(!holds(segments,usable.get(cards[i].machine))) return Infinity;
-      return gpuBudget(i,{segments,blocks:segments.map(p=>routed[p])},context,model,weights,prefillRows,maxDraft,head,isNative(cards[i].worker),draft.draftMode==='ahead',true).estimatedVramBytes;
+      return gpuBudget(i,{segments,blocks:segments.map(p=>routed[p])},context,model,weights,prefillRows,maxDraft,head,runtimeReserve(cards[i].worker),draft.draftMode==='ahead',true).estimatedVramBytes;
     };
     const absent=(i,start,count)=>Array.from({length:count},(_,j)=>start+j).filter(p=>!cards[i].machine.held.includes(p)).length;
     const {counts,closest:near}=chooseLayers(cards,()=>true,i=>cards[i].layerMs??defaultLayerMs,need);

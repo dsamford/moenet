@@ -1,6 +1,6 @@
 import childProcess from 'node:child_process';
 import {createInterface} from 'node:readline';
-import {homedir,tmpdir} from 'node:os';
+import {endianness,homedir,tmpdir} from 'node:os';
 import {join} from 'node:path';
 import {batchRows,contextSize,defaultRows,gpuDraftWindow,gpuWarmReserve,maxGpuDraft} from './context.mjs';
 import {segmentReady} from './native-profile.mjs';
@@ -62,9 +62,16 @@ function write(stream,buf) {
   return new Promise((resolve,reject)=>stream.write(buf,e=>e?reject(e):resolve()));
 }
 
+const littleEndian=endianness()==='LE';
 export function validateReply(h,reply,n) {
-  if(reply.length!==n || !reply.subarray(0,16).equals(h)) throw Error('Wrong expert reply or sequence');
-  for(let i=16;i<n;i+=4) if(!Number.isFinite(reply.readFloatLE(i))) throw Error('Nonfinite expert reply');
+  if(reply.length!==n || n<16 || n%4 || !reply.subarray(0,16).equals(h)) throw Error('Wrong expert reply or sequence');
+  // Check every float in place. Replies can be slices of larger pooled buffers.
+  if(littleEndian&&reply.byteOffset%4===0) {
+    const data=new Float32Array(reply.buffer,reply.byteOffset+16,(n-16)/4);
+    for(let i=0;i<data.length;i++) if(!Number.isFinite(data[i])) throw Error('Nonfinite expert reply');
+  } else {
+    for(let i=16;i<n;i+=4) if(!Number.isFinite(reply.readFloatLE(i))) throw Error('Nonfinite expert reply');
+  }
 }
 
 async function limited(promise,ms) {

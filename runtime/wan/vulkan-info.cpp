@@ -1,6 +1,9 @@
 // Report the worker's GGML Vulkan enumeration without loading any weights.
 // Build beside the worker and invoke with the same driver environment.
 #include "ggml-backend.h"
+#ifndef _WIN32
+#include "ggml-vulkan.h"
+#endif
 #include <exception>
 #include <iostream>
 #include <sstream>
@@ -31,12 +34,23 @@ int main(int argc, char **) {
         return 1;
     }
     try {
+#ifdef _WIN32
         ggml_backend_load_all();
+        const size_t count = ggml_backend_dev_count();
+        const auto device = [](size_t i) { return ggml_backend_dev_get(i); };
+#else
+        // Linked statically here. Asking the registry would also start the CPU
+        // backend, which needs AVX2. A native worker's host may not have it.
+        // NULL without a working Vulkan driver.
+        const ggml_backend_reg_t vulkan = ggml_backend_vk_reg();
+        const size_t count = vulkan ? ggml_backend_reg_dev_count(vulkan) : 0;
+        const auto device = [&](size_t i) { return ggml_backend_reg_dev_get(vulkan, i); };
+#endif
         std::ostringstream out;
         out << "{\"kind\":\"moenet-vulkan-info-v1\",\"devices\":[";
         bool first = true, discrete = false;
-        for (size_t i = 0; i < ggml_backend_dev_count(); ++i) {
-            auto *dev = ggml_backend_dev_get(i);
+        for (size_t i = 0; i < count; ++i) {
+            auto *dev = device(i);
             auto *reg = ggml_backend_dev_backend_reg(dev);
             if (std::string_view(ggml_backend_reg_name(reg)) != "Vulkan") continue;
             ggml_backend_dev_props p{};

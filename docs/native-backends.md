@@ -63,9 +63,11 @@ an older worker is reported as `unreported`.
 `786,432 * (rollback + 2) + 67,584 * (rollback + rows + 4)` bytes, which is 8,902,656 with 7 positions and 16 rows. The
 formula is the HIP backend's allocation, and two R9700s in one session matched it to the byte. `MOENET_GPU_MEMORY` prints what
 a worker's backend allocated. The GPU runtime needs more around it. On an R9700 with 16 routed layers the total was up to
-656 MiB above the rest of the estimate, so the planner adds 768 MiB per native worker. With CUDA
-the worker used up to 516 MiB beyond its own buffers on an RTX 4090 under Linux (7 layers). On Windows and on an RTX 5090
-this is unmeasured.
+656 MiB above the rest of the estimate, so the planner adds 768 MiB for a native worker on
+that card. With CUDA
+the worker used up to 516 MiB beyond its own buffers on an RTX 4090 under Linux (7 layers), and 366 to 419 MiB with only
+14,600 or 15,800 MiB of the card free (7 and 8 layers). On Windows and on an RTX 50 card this is unmeasured. With SYCL on an Arc Pro B50 the driver counted up to 255 MiB more than the estimate (7 layers, with and
+without the tail, 32,768 positions, 16 rows), and the planner adds 512 MiB. `gpu-cards.mjs` holds the figure of each card.
 
 ## Release files
 
@@ -77,26 +79,50 @@ with different job counts gave identical files. The packager compares them with 
 
 ~~~bash
 bash runtime/backend/build-linux.sh      # CPUS=8 limits the load
+bash runtime/backend/sycl/build-linux.sh # libmoenet_sycl.so, into .cache/linux-sycl
+bash runtime/backend/cuda/build-linux.sh # libmoenet_cuda.so, into .cache/linux-cuda
 ~~~
+
+The second script does the same for Intel cards, with oneAPI and `ocloc` at fixed versions in an image of its own. Two builds of
+it gave identical files too. The third builds for NVIDIA cards in NVIDIA's own CUDA 13.2.0 image, fixed by its digest, again with
+identical files from two builds.
 
 A source checkout looks for the worker next to its [Vulkan build](linux-vulkan.md). To use the native one there:
 
 ~~~bash
-cp .cache/linux-native/{moenet-segment-native,libmoenet_hip.so} "$HOME/.cache/moenet-phase0-vulkan/build/bin/"
+cp .cache/linux-native/{moenet-segment-native,libmoenet_hip.so} .cache/linux-sycl/libmoenet_sycl.so .cache/linux-cuda/libmoenet_cuda.so "$HOME/.cache/moenet-phase0-vulkan/build/bin/"
 ~~~
 
 The Windows files come from `runtime/backend/cuda/build.ps1` with `-Out .cache\windows-native`. They are not pinned, like the
 other Windows files built by the maintainer. The packager checks that worker and library are recent enough.
 
-At run time the Linux files need glibc 2.34, libstdc++ and the ROCm 10.1 runtime. The library looks for it in `/opt/rocm/lib`
+**Old CPUs.** The native programs, the CPU reference and `moenet-vulkan-info` run on any x86-64 CPU. Until alpha.12 the reference and
+`moenet-vulkan-info` needed AVX2 and stopped with "Illegal instruction" without it, for example on the small Celeron and Pentium
+CPUs in many mining rigs. The reference gives the same bits as before. The Vulkan worker still needs AVX2, because llama.cpp does.
+`check-old-cpu.sh` runs the programs on an emulated CPU of 2008. Run it on the unpacked archive before a release:
+
+~~~bash
+bash runtime/backend/check-old-cpu.sh moenet-*-linux-x64/bin
+~~~
+
+`moenet-vulkan-info` comes from the [Vulkan build](linux-vulkan.md), so that one must be built again too, and both sets of
+SHA-256 values updated.
+
+At run time the Linux files need glibc 2.38, libstdc++ and the ROCm 10.1 runtime. The library looks for it in `/opt/rocm/lib`
 and `/opt/rocm/core-10.1/lib`, because the runtime package alone does not create the first. In a container with only
-`amdrocm-runtime10.1`, without a GPU, the library loaded. The Windows library contains the CUDA runtime.
+`amdrocm-runtime10.1`, without a GPU, the library loaded. The CUDA libraries contain the CUDA runtime and need only NVIDIA's driver, 580 or newer:
+[NVIDIA's table](https://docs.nvidia.com/deploy/cuda-compatibility/minor-version-compatibility.html) names it for CUDA 13.x.
 
 ## Paths
 
 Every backend starts with one **baseline** path that runs the whole model and uses only what all its targets have.
 Faster paths sit on top, are offered only when the capability query finds the features, and can always be replaced by
 the baseline with `MNB_PATH`. Tuning for a card waits until somebody can test on it, except RDNA4.
+
+HIP offers `dot-wave` next to `dot` wherever the dot product exists. It computes groups of up to four rows in blocks of 64
+threads instead of 256. On chips with 64-lane waves such a block is a single wave: it never waits for another one, and it has the
+loads of several parts of the sum under way at once. The partial sums and their order are the same, so the bits are too. It is
+meant for Vega 20, comes after `dot` in the list of a card and is therefore never chosen automatically.
 
 ## Numbers and storage
 
@@ -283,17 +309,17 @@ States: **tested** on that card, **path tested** (the same path ran correctly on
 | RDNA2 gfx1030-1032, 1034 | none | yes (`sdot4`) | ROCm: gfx1030 only | dot, baseline | baseline path tested, dot compiled only |
 | RDNA1 gfx1011, gfx1012 | none | yes (`sdot4`) | not listed | dot, baseline | baseline path tested, dot compiled only |
 | RDNA1 gfx1010 | none | **none** | not listed | baseline | path tested |
-| Vega 20 gfx906 | none | yes (`sdot4`) | not listed | dot, baseline | compiled only |
+| Vega 20 gfx906 | none | yes (`sdot4`) | not listed | dot, dot-wave, baseline | compiled only. [Guide](mi50.md) |
 | CDNA gfx908, 90a, 942, 950 | MFMA | yes (`sdot4`) | ROCm | dot, baseline | compiled only |
 | CUDA Ampere sm_80, sm_86 | tensor cores, int8 (`mma` 16x8x32) | yes (`dp4a`) | CUDA | matrix, dot, baseline | path tested: its code and the PTX ran on an RTX 4090. No Ampere card |
 | CUDA Ada sm_89 | tensor cores, int8 (`mma` 16x8x32) | yes (`dp4a`) | CUDA | matrix, dot, baseline | tested on an RTX 4090, see "CUDA backend" |
 | CUDA Hopper sm_90 | tensor cores, int8 (`mma` 16x8x32) | yes (`dp4a`) | CUDA | matrix, dot, baseline | compiled only |
 | CUDA Blackwell sm_100 | tensor cores, int8 (`mma` 16x8x32) | yes (`dp4a`) | CUDA | matrix, dot, baseline | compiled only |
-| CUDA Blackwell sm_120 (RTX 50) | tensor cores, int8 and FP4 | yes (`dp4a`) | CUDA | matrix, dot, baseline and explicit fp4 | **tested** on Windows RTX 5090 with synthetic blocks |
-| SYCL Xe1 Arc Alchemist (dg2) | XMX | yes (`dp4a`) | oneAPI | matrix, baseline | baseline: path tested on bmg_g21. matrix (8 outputs wide): compiled only |
-| SYCL Xe2 Battlemage bmg_g21 (Arc Pro B50) | XMX | yes (`dp4a`) | oneAPI | matrix, baseline | tested, see [`native-sycl.md`](native-sycl.md) |
-| SYCL Xe2 bmg_g31, Lunar Lake (lnl_m) | XMX | `dp4a` expected, not looked at | oneAPI | matrix, baseline | both paths tested on bmg_g21 |
-| SYCL Xe-LP (tgl, dg1, rkl, adl) | none | yes (`dp4a`) | - | baseline | path tested on bmg_g21 |
+| CUDA Blackwell sm_120 (RTX 50) | tensor cores, int8 and FP4 | yes (`dp4a`) | CUDA | matrix, dot, baseline and explicit fp4 | **tested** on Windows RTX 5090 with synthetic blocks. No RTX 5080 yet |
+| SYCL Xe1 Arc Alchemist (dg2) | XMX | yes (`dp4a`) | oneAPI | matrix, baseline | compiled only. The baseline path ran on bmg_g21, the matrix path with 8 outputs nowhere |
+| SYCL Xe2 Battlemage bmg_g21 (Arc Pro B50) | XMX | yes (`dp4a`) | oneAPI | matrix, baseline | tested, also in a session next to an R9700, see [`native-sycl.md`](native-sycl.md) |
+| SYCL Xe2 bmg_g31, Lunar Lake (lnl_m) | XMX | `dp4a` expected, not looked at | oneAPI | matrix, baseline | compiled only. The same two paths ran on bmg_g21 |
+| SYCL Xe-LP (tgl, dg1, rkl, adl) | none | yes (`dp4a`) | - | baseline | compiled only. The same path ran on bmg_g21 |
 
 HIP self-test on an R9700, 2026-12-29, **passed on all three paths**: 438 checks with the small generated model, 342 with public
 blocks 20-22, 951 with calibrated blocks 12-19 and 192 with the calibrated last blocks 38-39. With the generated model at
@@ -383,7 +409,7 @@ Where this comes from:
 
 `runtime/backend/cuda/build.sh OUTPUT_DIR` builds one library with code for sm_80, 86, 89, 90, 100 and 120a, and PTX that the
 driver compiles for other cards. It needs CUDA toolkit 13.x in a container, and no card. `build.ps1` does the same on Windows
-and also builds the self-test. See the [Windows build and verification notes](native-windows.md).
+and also builds the self-test. `build-linux.sh` makes the release file for Linux. See the [Windows build and verification notes](native-windows.md).
 
 Paths: `matrix` (int8 `mma`, the default), `dot` (`dp4a`) and `baseline` (plain integer arithmetic). They share one weight
 layout and differ only in how the integer sums are formed. No path uses FP8.

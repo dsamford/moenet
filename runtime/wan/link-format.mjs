@@ -21,6 +21,21 @@ export function linkFormat(value='float32') {
   if(typeof value!=='string'||!Object.hasOwn(numbers,value)) throw Error('Unknown link format. Choose '+linkFormats.join(', '));
   return value;
 }
+// A policy selects one ordinary format per frame at the coordinator.
+export function phaseFormats(value='float32') {
+  if(typeof value!=='string') throw Error('Unknown link format');
+  const parts=value.split(':');
+  if(parts.length>2) throw Error('Unknown link format. Choose PREFILL:DECODE');
+  const prefill=linkFormat(parts[0]),decode=linkFormat(parts[1]??prefill);
+  return {prefill,decode,name:prefill===decode?prefill:prefill+':'+decode};
+}
+
+// '+' fits the shared report word schema on earlier releases.
+export function reportedFormats(value='float32') {
+  if(typeof value!=='string') throw Error('Unknown link format');
+  return phaseFormats(value.replace('+',':'));
+}
+
 // What an authenticated peer says it can read. Names from a newer one are ignored.
 export function peerFormats(offered) {
   if(offered===undefined) return ['float32'];
@@ -135,14 +150,18 @@ export function unpackFrame(head,body,format,tail=false) {
 
 // Counts one direction of one request, for the run report.
 export function linkMeter() {
-  let format,sent,received,pack,unpack;
+  let first,format,sent,received,pack,unpack;
+  function sending(to,bytes) {
+    first??=to;
+    format=first===to?to:first+'+'+to;
+    sent+=bytes;
+  }
   const meter={
-    reset() {format='float32';sent=received=pack=unpack=0;},
+    reset() {first=undefined;format='float32';sent=received=pack=unpack=0;},
     pack(frame,to,tail) {
       const start=performance.now(),wire=packFrame(frame,to,tail);
       if(to!=='float32') pack+=performance.now()-start;
-      format=to;
-      sent+=wire.length;
+      sending(to,wire.length);
       return wire;
     },
     unpack(head,body,from,tail) {
@@ -153,8 +172,7 @@ export function linkMeter() {
     },
     // Bytes handed on unread between two links of the same format.
     count(name,{sentBytes=0,receivedBytes=0}) {
-      format=name;
-      sent+=sentBytes;
+      if(sentBytes) sending(name,sentBytes);
       received+=receivedBytes;
     },
     fields:()=>({format,sentBytes:sent,receivedBytes:received,packMs:Number(pack.toFixed(3)),unpackMs:Number(unpack.toFixed(3))})

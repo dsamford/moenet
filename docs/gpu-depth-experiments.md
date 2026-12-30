@@ -1,5 +1,7 @@
 # GPU depth and numerical replay experiments
 
+See [cost-based adaptive depth](wan-cost.md) for the experimental `--draft cost` option and [GPU telemetry](gpu-telemetry.md) for prefill and worker timings.
+
 The Windows coordinator controls drafting. The default in this tree is fixed-4 for a seven-slot worker. Published alpha.12 binaries need an explicit `--draft fixed-4` to match it. An alpha.10 Linux worker already understands the seven-proposal rollback window and 12 in-flight prompt batches. Keep both R9700s in a single resident session and use a coordinator built from this tree. The published alpha.10 Windows executable only supports the original `fixed` and `adaptive` choices.
 
 ## Paired requests
@@ -12,13 +14,19 @@ Hold prompt, pipeline, row count, warm-up, placement and sampling constant. Use 
 .\moenet.cmd run CODE --tokens 16384 --output-tokens 4096 --extended-handover --pipeline 12 --draft fixed-4 --out four.json
 ~~~
 
-Repeat the measured request with `fixed-3`, `fixed-5`, `fixed-6`, `fixed-7`, `adaptive`, `marginal` or `history`. Use `release CODE` after the last report. All these choices share a seven-slot session. The legacy `fixed` reserves only three slots and needs its own session. Validate the report's draft policy, depth histogram, layer counts, model and prompt hashes, decoder PID, residency and transfer status. A fixed draft may shorten near an end token or the output cap. Prompt pipelining and generation depth are independent.
+Repeat the measured request with `fixed-3`, `fixed-5`, `fixed-6`, `fixed-7`, `adaptive`, `cost`, `marginal`, `history` or `extend`. Use `release CODE` after the last report. All these choices share a seven-slot session. The legacy `fixed` reserves only three slots and needs its own session. Validate the report's draft policy, depth histogram, layer counts, model and prompt hashes, decoder PID, residency and transfer status. A fixed draft may shorten near an end token or the output cap. Prompt pipelining and generation depth are independent.
 
-The `marginal` controller samples adjacent widths and estimates the incremental target cost from consecutive sweeps within a 64-round window. It uses pooled adjacent observations on sparse edges, a conservative starting estimate, and recent draft and committed-token times. One extra row adds 36 KiB outbound and 36 KiB back with full returns or 12 KiB back with head returns. The starting cost scales with this total. Target time already includes transmission and Linux execution. Charging transfer again would double count that cost. Occasional neighboring probes refresh the estimates. The report's `costByDepth` shows whole-request medians and signed differences, which can reflect workload and link variation. They are descriptive measurements. See [two-site telemetry](gpu-telemetry.md) for separating Windows and Linux times.
+The `marginal` controller samples adjacent widths and estimates the incremental target cost from consecutive sweeps within a 64-round window. It uses pooled adjacent observations on sparse edges, a conservative starting estimate, and recent draft and committed-token times. With float32 transport, one extra row adds 36 KiB outbound and 36 KiB back with full returns or 12 KiB back with head returns. The starting cost scales with this total. Target time already includes transmission and Linux execution. Charging transfer again would double count that cost. Occasional neighboring probes refresh the estimates. The report's `costByDepth` shows whole-request medians and signed differences, which can reflect workload and link variation. They are descriptive measurements. See [two-site telemetry](gpu-telemetry.md) for separating Windows and Linux times.
+
+## Varying the link format
+
+On a registered internet route use `--wan-format int8:bf16` for INT8 prompt batches and BF16 verification batches. For local links use `--lan-format`. The worker must support both formats. Compare against single-format runs of `float32`, `bf16` and `int8`. The coordinator saves `linkFormat` and, for mixed runs, `prefillFormat` and `decodeFormat`. Depth cost estimates use the verification format. Run the [paired quality suite](gpu-quality-suite.md) to score varied public cases on the same hardware.
 
 ## Verified history drafting
 
 `--draft history` uses the marginal controller unless two disjoint earlier matches for the current four-token suffix agree on at least four following tokens. It proposes up to seven from that shared continuation. Lookup reads only this request's committed output and reserves room for a target correction or bonus. No prompt, discarded proposal or earlier request supplies lookup text. A lookup skips the MTP prediction step. The same target still verifies the whole proposed batch, commits through the first correction, trims unused state and updates MTP from verified hidden rows. The report records `source` and `lookupUs`. Only MTP rounds update the MTP controller. Higher acceptance can accompany undesirable repetition, so compare quality alongside speed. See the [four-way comparison](gpu-return-comparison.md).
+
+[Verified history extension](verified-ahead.md) uses `--draft extend` to add up to three previously verified tokens after four MTP proposals in one batch. Every proposed token is verified by the target again.
 
 ## Sending ahead of the reply
 
@@ -30,7 +38,7 @@ Normally the coordinator drafts, sends one batch and waits. Over the internet th
 .\moenet.cmd run CODE --tokens 16384 --output-tokens 4096 --extended-handover --pipeline 12 --draft fixed-3 --out fixed.json
 ~~~
 
-`ahead-FIRST-NEXT` sets the pattern. The first batch of a chain holds the last confirmed token and FIRST guesses, each later one NEXT guesses more. Plain `ahead` means `ahead-1-2`. FIRST and NEXT together can be at most 7, because no more than seven guesses may be unconfirmed. Up to four batches are under way, fewer with a smaller `--pipeline`, which must be at least 2. The other seven-slot policies also run in a session started with `ahead`.
+`ahead-FIRST-NEXT` sets the pattern. The first batch of a chain holds the last confirmed token and FIRST guesses, each later one NEXT guesses more. Plain `ahead` means `ahead-1-2`. FIRST and NEXT together can be at most 7, because no more than seven guesses may be unconfirmed. Up to four batches are under way, fewer with a smaller `--pipeline`, which must be at least 2. A session started with `ahead` can also serve explicit `fixed-4`, `cost`, `marginal`, `history` and `extend` requests. Release the route before switching to plain `adaptive`. A session started without `ahead` also needs a release before sending batches ahead.
 
 Each reply confirms the guesses of its own batch and the first guess of the next one. At the first wrong guess the target's token is used, every later batch is thrown away and a new chain starts. No token is emitted before the target has confirmed it. The workers still compute the thrown-away batches: a cancel message would travel behind them in the same connection. Sending ahead therefore costs extra upload and GPU work, and helps only where the round trip is long compared with the computation. Compare it with `fixed-3` and `adaptive` on your own route.
 
@@ -48,7 +56,7 @@ Which rows share a batch depends only on the pattern and the tokens, never on ti
 
 HIP, CUDA and SYCL workers already keep a rollback window that spans batches and need no extra memory. A Vulkan worker, and the coordinator's own first blocks, keep the recurrent state of three earlier batches. The plan counts this memory.
 
-In the report, `sendAhead` gives the pattern and the used and thrown-away batches and rows. Each step has `batch`, its place among all batches of the request, `ahead` (`none`, `used` or `discarded`, the last meaning that batches were thrown away just before it) and `discarded`, their number. Steps overlap, so their parts don't add up to `ms`.
+In the report, `sendAhead` gives the pattern and the used and thrown-away batches and rows. Each step has `batch`, its place among all batches of the request, `ahead` (`none`, `used` or `discarded`, the last meaning that batches were thrown away just before it) and `discarded`, their number. The coordinator also records `rows` and `mtpDrafted` per step. Steps overlap, so their parts don't add up to `ms`.
 
 ### Update a Linux native worker from source
 
@@ -82,6 +90,44 @@ node tools/gpu-replay.mjs --history fixed.json --tail adaptive.json --prefix 21 
 ~~~
 
 Verify `diagnostic.prefixSha256` is equal across all four traces. Inspect `firstMismatch` within the forced history and `finalRow` as winner token, winner logit, runner-up token and runner-up logit. Confirm the two original shapes reproduce the source logits before interpreting crossed results. A change under a different final width with identical earlier history implicates batch-dependent arithmetic. A change under different histories with an identical final batch implicates accumulated state. Neither result alone attributes the difference to a specific GPU or kernel.
+
+## Isolate a send-ahead difference
+
+For a first different choice at output 17, force 16 inputs. Choose a common
+committed boundary (11 here) so that either schedule can supply the rest.
+Use free-generation reports from one route and the same coordinator build.
+The tape keeps the proposals actually in each consumed batch. A look-ahead
+guess for the next batch is excluded, as are abandoned in-flight batches.
+This isolates the verified target path. The replay does not reproduce the
+timing of speculative work.
+
+~~~powershell
+$sources = @{ F = 'fixed.json'; A = 'ahead.json' }
+foreach ($pair in 'FF','AA','FA','AF') {
+  $history = $sources[$pair.Substring(0,1)]
+  $tail = $sources[$pair.Substring(1,1)]
+  node tools/gpu-replay.mjs --history $history --tail $tail --prefix 16 --split-at 11 --out "$pair.tape.json"
+  if ($LASTEXITCODE) { throw 'Tape creation failed' }
+  node tools/gpu-cli.mjs run CODE --tokens 16384 --extended-handover --output-tokens 17 --pipeline 12 --rows 16 --return head --wan-format int8 --replay-prefix "$pair.tape.json" --out "$pair.json"
+  if ($LASTEXITCODE) { throw 'Replay request failed' }
+  # Wait for the report before reusing the resident worker.
+  $deadline = (Get-Date).AddMinutes(10)
+  do {
+    Start-Sleep -Seconds 2
+    $state = node tools/gpu-cli.mjs list | ConvertFrom-Json
+    $worker = $state.workers | Where-Object id -eq 'CODE'
+    if (!$worker -or (Get-Date) -gt $deadline) { throw 'Check worker connection and last report' }
+  } until ($worker.status -eq 'resident' -and (Test-Path "$pair.json"))
+}
+node tools/gpu-replay-compare.mjs --split-at 11 fixed.json ahead.json FF.json AA.json FA.json AF.json
+~~~
+
+Replace both instances of `CODE` with the worker enrollment. Use fresh output paths.
+Require both controls to match all source predictions and hashes, including
+output 17. Then compare FF with FA and AF with AA to test the later grouping.
+Compare FF with AF and FA with AA to test earlier history. A single-row
+control helps check whether speculative execution is necessary to reproduce
+the decision. Never use forced tokens to score answer quality.
 
 ## Quality checks
 
