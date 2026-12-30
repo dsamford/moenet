@@ -19,7 +19,8 @@ const cards=[
   // MI50, MI60, Radeon VII, Radeon Pro VII. The kernels depend on the chip only.
   // The reserve is the R9700's, not measured here.
   {card:'Vega 20',site:'linux',pci:/^1002:66a[0-47f]$/,workers:['native'],backend:'hip',arch:'gfx906',reserve:768,measure:true},
-  {card:'Arc Pro B50',site:'linux',pci:/^8086:e212$/,workers:['native'],backend:'sycl',arch:'intel_gpu_bmg_g21',reserve:512,measure:true}
+  {card:'Arc Pro B50',site:'linux',pci:/^8086:e212$/,workers:['native'],backend:'sycl',arch:'intel_gpu_bmg_g21',reserve:512,measure:true},
+  {card:'Arc Pro B70',site:'linux',pci:/^8086:e223$/,workers:['native'],backend:'sycl',arch:'intel_gpu_bmg_g31',reserve:512,measure:true}
 ];
 const defaultReserve=768;
 
