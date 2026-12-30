@@ -74,13 +74,13 @@ export function reviewResident(options,placement) {
 
 // Keep a half-GiB cushion when reloading a busy device if a split fits.
 // Never relax the operator's cap or the actual free-memory limit.
-export function chooseAfterUnload(options) {
+export function chooseAfterUnload(options,place=chooseGpuLayout) {
   const devices=options.devices.map(d=>({...d,freeBytes:Math.max(0,d.freeBytes-margin)}));
   let plan;
-  try {plan=chooseGpuLayout({...options,devices});}
+  try {plan=place({...options,devices});}
   catch(error) {
     if(!error.message.startsWith('Insufficient GPU memory')) throw error;
-    return chooseGpuLayout(options);
+    return place(options);
   }
   plan.devices=plan.devices.map((d,i)=>{
     const freeBytes=options.devices[i].freeBytes;

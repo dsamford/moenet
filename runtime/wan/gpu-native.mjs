@@ -60,10 +60,11 @@ export function siteChoice(config) {
 }
 
 // List native devices without loading a model.
-export async function nativeInventory(bin=gpuBin()) {
+export async function nativeInventory(bin=gpuBin(),signal) {
+  signal?.throwIfAborted();
   const exe=join(bin,nativeWorker());
   if(!existsSync(exe)) throw Error('This installation has no native GPU worker. Use --backend vulkan');
-  const {stdout}=await promisify(execFile)(exe,['--devices'],{windowsHide:true,timeout:60000,env:nativeEnvironment()});
+  const {stdout}=await promisify(execFile)(exe,['--devices'],{windowsHide:true,timeout:60000,env:nativeEnvironment(),signal});
   const info=JSON.parse(stdout);
   if(info?.kind!=='moenet-native-info-v1'||!Array.isArray(info.backends)) throw Error('Invalid native GPU inventory');
   return info;
@@ -176,13 +177,15 @@ export async function resolveWorkers(config,vulkan,{inventory=nativeInventory,fi
 }
 
 // Runs the check program with a time limit.
-export async function runCheck(args,{bin=gpuBin(),platform=process.platform,run=promisify(execFile),timeout=600000}={}) {
+export async function runCheck(args,{bin=gpuBin(),platform=process.platform,run=promisify(execFile),timeout=600000,signal}={}) {
+  signal?.throwIfAborted();
   let timer;
   // A driver that hangs can also keep a killed process from ending. Never wait for that.
   const late=new Promise((_,reject)=>{timer=setTimeout(()=>reject(Object.assign(Error('no result after '+timeout/1000+' s'),{killed:true})),timeout+2000);});
   try {
     const {stdout}=await Promise.race([late,run(join(bin,checkProgram(platform)),args,
-      {windowsHide:true,timeout,killSignal:'SIGKILL',maxBuffer:16*2**20,env:nativeEnvironment()})]);
+      {windowsHide:true,timeout,killSignal:'SIGKILL',maxBuffer:16*2**20,env:nativeEnvironment(),signal})]);
+    signal?.throwIfAborted();
     return stdout;
   } finally {clearTimeout(timer);}
 }

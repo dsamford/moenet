@@ -1,4 +1,4 @@
-// Two Nano MTP nodes in ggml-cuda's own stream. The target model never uses
+// Two MTP nodes in ggml-cuda's own stream. The target model never uses
 // these nodes. The decoder process owns exactly one MTP context.
 #include "input.cuh"
 #include <cstdio>
@@ -24,6 +24,13 @@ struct Draft {
 Draft *draft = nullptr;
 __global__ void record(unsigned *counter, int n) { *counter += unsigned(n); }
 }
+
+// GGML's support predicates and the projection kernels must agree even if
+// a launcher accidentally mixes models or coordinator directories.
+int moenet_draft_width() noexcept { return mnc::draft::hidden_width; }
+#ifdef MOENET_FLASH
+extern "C" __declspec(dllexport) int moenet_flash_draft_width() noexcept { return moenet_draft_width(); }
+#endif
 
 extern "C" __declspec(dllexport) bool moenet_draft_open(int device, const char *path) noexcept {
     try {

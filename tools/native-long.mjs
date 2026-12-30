@@ -2,7 +2,8 @@ import {createHash} from 'node:crypto';
 import {readFile,writeFile} from 'node:fs/promises';
 import {isDeepStrictEqual} from 'node:util';
 import {cpuProfile} from '../runtime/wan/native-profile.mjs';
-import {publicPrompts} from '../runtime/wan/decoder.mjs';
+import {publicPrompts,validatePrefixes} from '../runtime/wan/decoder.mjs';
+export {validatePrefixes};
 import {headByModel} from '../runtime/wan/gpu-model.mjs';
 import {pinned} from '../runtime/wan/suite.mjs';
 import {maxContext} from '../runtime/wan/network.mjs';
@@ -69,20 +70,6 @@ export async function stageFixture(promptTokens,cap=stageCap,extended=false) {
   const text=check.replace(' Dispatch 22,',logs.slice(0,mid).join('')+' Dispatch 22,')
                   .replace(' Dispatch 45,',logs.slice(mid).join('')+' Dispatch 45,');
   return {promptTokens,context,cap,...(extended&&{extended:true}),inputs:publicPrompts({check:text})};
-}
-
-export function validatePrefixes(row,n) {
-  if(row.promptTokens!==n||!Array.isArray(row.prefixes)||row.prefixes.length!==Math.ceil(n/64))
-    throw Error('Incomplete prefill checkpoints');
-  for(const [i,entry] of row.prefixes.entries()) {
-    if(!Array.isArray(entry)||entry.length!==3||entry[0]!==Math.min(64*(i+1),n)||
-       !Number.isInteger(entry[1])||entry[1]<0||entry[1]>=262144||
-       typeof entry[2]!=='string'||!/^[a-f0-9]{64}$/.test(entry[2]))
-      throw Error('Bad prefill checkpoint at batch '+i);
-  }
-  const [,token,digest]=row.prefixes.at(-1);
-  if(token!==row.tokens[0]||digest!==row.logitHashes[0])
-    throw Error('Last prefix does not match first generated token');
 }
 
 export function firstPrefixDifference(local,mixed,n) {

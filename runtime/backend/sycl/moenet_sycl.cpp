@@ -714,7 +714,8 @@ struct mnb_segment {
 
     void router(layer &l, uint32_t rows) {  // r -> ids, expert_w
         linear(l.gate, r, d.width, rows, logits);
-        base::route(q(), logits, l.gate.w.n, l.vectors.at("exp_probs_b.bias"), rows, d.experts, d.experts_used, d.expert_scale, gate_p, score_e, pick, ids, expert_w);
+        base::route(q(), logits, l.gate.w.n, l.vectors.at("exp_probs_b.bias"), rows, d.experts, d.experts_used, d.expert_scale, gate_p, score_e, pick, ids, expert_w,
+                    (d.parts & MNB_PART_LOGIT_ROUTER_V1) != 0);
         timed("router");
     }
 
@@ -1168,6 +1169,7 @@ int mnb_device_query(int index, mnb_device_info *info) {
         const sycl::device &d = device_at(index);
         mnb_device_info v{};
         const uint32_t columns = matrix_columns(d);
+        v.flags |= MNB_HAS_LOGIT_ROUTER_V1;
         if (d.has(sycl::aspect::fp16)) v.flags |= MNB_HAS_FP16;
         if (d.has(sycl::aspect::fp64)) v.flags |= MNB_HAS_FP64;
         if (d.has(sycl::aspect::atomic64)) v.flags |= MNB_HAS_ATOMIC_I64;

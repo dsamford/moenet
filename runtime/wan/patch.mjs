@@ -68,7 +68,7 @@ const body=clean.replace('            l.ffn_up_exps ',guard+'            l.ffn_u
   .replace('            l.ffn_up_shexp ',end+'            l.ffn_up_shexp ');
 if(!body.includes(guard)||!body.includes(end)) throw Error('Missing expert tensor anchors');
 const next=cudaDraftGraph(signature+sliceWeights(localState(compactLoader(segmentGraph(body)))));
-if(cuda) await cuda.patchDraftCuda(root);
+if(cuda) await cuda.patchDraftCuda(root,process.argv.includes('--flash-cuda'));
 await patchCpu(root);
 // Lightweight correctness runs touch only the expert pages they route to.
 // Full deployment and throughput runs retain llama.cpp's prefetch policy.

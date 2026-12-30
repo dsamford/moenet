@@ -576,6 +576,7 @@ struct mnb_segment {
         a.part = epart.as<float>(); a.norm = l.vec("ffn_routed_norm.weight"); a.out = z;
         a.N = int(d.experts); a.used = int(d.experts_used); a.L = int(d.latent); a.rows = rows; a.width = 8;
         a.scale = d.expert_scale; a.eps = d.rms_eps;
+        a.logit_bias = (d.parts & MNB_PART_LOGIT_ROUTER_V1) != 0;
         run({{&l.w.at("ffn_gate_inp.weight"), q, router.as<float>(), a.N}}, rows);
         route_kernel<<<rows, 512, unsigned(a.N) * 4 + 256, q_()>>>(a);
         cu(cudaGetLastError(), "router");
@@ -979,7 +980,7 @@ MNB_EXPORT int mnb_device_query(int index, mnb_device_info *info) {
         i.struct_size = info->struct_size;
         const int cc = p.major * 10 + p.minor;
         // NVIDIA's CUDA Programming Guide, "Input Data Types Supported by Tensor Core Acceleration", and PTX ISA.
-        i.flags = MNB_HAS_FP16 | MNB_HAS_DOT_I8 | MNB_HAS_MATRIX_I8 | MNB_HAS_MATRIX_BF16 | MNB_HAS_MATRIX_FP16 | MNB_HAS_ATOMIC_I64 | MNB_HAS_FP64;
+        i.flags = MNB_HAS_LOGIT_ROUTER_V1 | MNB_HAS_FP16 | MNB_HAS_DOT_I8 | MNB_HAS_MATRIX_I8 | MNB_HAS_MATRIX_BF16 | MNB_HAS_MATRIX_FP16 | MNB_HAS_ATOMIC_I64 | MNB_HAS_FP64;
         if (cc >= 90) i.flags |= MNB_HAS_BF16;
         if (cc >= 89) i.flags |= MNB_HAS_MATRIX_FP8;
         if (cc >= 100) i.flags |= MNB_HAS_MATRIX_FP4;
