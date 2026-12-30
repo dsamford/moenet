@@ -8,6 +8,8 @@ import {setTimeout as delay} from 'node:timers/promises';
 import {enrolledLink,flashDesk} from '../runtime/wan/flash-enrolled.mjs';
 import {flashPins} from '../runtime/wan/flash-expert-pins.mjs';
 import {openStage,runFlashSite} from '../runtime/wan/flash-runtime.mjs';
+import {createHash} from 'node:crypto';
+import {checkFiles} from '../runtime/wan/flash-hash.mjs';
 import {writeNext} from '../tools/flash-trial.mjs';
 import {flashCodec} from '../runtime/wan/flash-codec.mjs';
 import {nativeWorker} from '../runtime/wan/gpu-native.mjs';
@@ -145,4 +147,28 @@ test('the later reports of a worker never replace a file',async t=>{
   await writeNext(out,3,'third');
   assert.deepEqual((await readdir(dir)).sort(),['report-2.json','report-3.json','report-4.json']);
   assert.deepEqual(await Promise.all([2,3,4].map(n=>readFile(join(dir,'report-'+n+'.json'),'utf8'))),['old','second','third']);
+});
+
+test('several threads check the Flash files and stop at the first bad one',async t=>{
+  const dir=await mkdtemp(join(tmpdir(),'moenet-hash-'));
+  t.after(()=>rm(dir,{recursive:true,force:true}));
+  const files=await Promise.all(Array.from({length:7},async(_,i)=>{
+    const data=Buffer.alloc(1+i*300000,i+1),file=i+'.bin';
+    await writeFile(join(dir,file),data);
+    return {file,bytes:data.length,sha256:createHash('sha256').update(data).digest('hex')};
+  }));
+  const changed=(i,extra)=>files.map((f,j)=>i===j?{...f,...extra}:f);
+  for(const threads of [undefined,1,3,16]) {
+    await checkFiles(dir,files,{threads});
+    await assert.rejects(checkFiles(dir,changed(4,{sha256:'0'.repeat(64)}),{threads}),/checksum mismatch.*4\.bin/);
+    await assert.rejects(checkFiles(dir,changed(6,{bytes:5}),{threads}),/byte count mismatch.*6\.bin/);
+    await assert.rejects(checkFiles(dir,changed(2,{file:'none'}),{threads}),/ENOENT/);
+    await assert.rejects(checkFiles(dir,files,{threads,signal:AbortSignal.abort(Error('Link lost'))}),/Link lost/);
+    if(threads!==1) {
+      const lost=new AbortController(),job=checkFiles(dir,files,{threads,signal:lost.signal});
+      lost.abort(Error('Link lost'));
+      await assert.rejects(job,/Link lost/);
+    }
+  }
+  for(const threads of [0,17,1.5,'4',null]) await assert.rejects(checkFiles(dir,files,{threads}),/hashThreads/);
 });

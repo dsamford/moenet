@@ -11,7 +11,7 @@ import {savedFlashLimits} from '../runtime/wan/flash-budget.mjs';
 import {linkFormat} from '../runtime/wan/link-format.mjs';
 import {flashPins} from '../runtime/wan/flash-expert-pins.mjs';
 
-const usage='node tools/flash-trial.mjs probe LOCAL.json --out SNAPSHOT.json [--state DIR] | layout SPLIT_DIRECTORY | audit SPLIT_DIRECTORY | assemble SETTINGS.json COORDINATOR.json WORKER.json ... --out ROUTE.json [--wan-format int8] [--lan-format float32] | plan ROUTE.json | verify ROUTE.json LOCAL.json | load ROUTE.json LOCAL.json --out NEW_REPORT.json | run ROUTE.json LOCAL.json --out NEW_REPORT.json [--state DIR] [--wait | --once]';
+const usage='node tools/flash-trial.mjs probe LOCAL.json --out SNAPSHOT.json [--state DIR] | layout SPLIT_DIRECTORY | audit SPLIT_DIRECTORY [--hash-threads N] | assemble SETTINGS.json COORDINATOR.json WORKER.json ... --out ROUTE.json [--wan-format int8] [--lan-format float32] | plan ROUTE.json | verify ROUTE.json LOCAL.json | load ROUTE.json LOCAL.json --out NEW_REPORT.json | run ROUTE.json LOCAL.json --out NEW_REPORT.json [--state DIR] [--wait | --once]';
 const load=async path=>JSON.parse((await readFile(path,'utf8')).replace(/^\uFEFF/,''));
 const save=(file,value)=>writeFile(file,JSON.stringify(value,null,2)+'\n',{flag:'wx',mode:0o600});
 // report.json, report-2.json and so on. Never replaces an existing file.
@@ -23,17 +23,17 @@ export async function writeNext(out,n,text) {
   }
 }
 export async function flashTrial(args) {
-  const {values,positionals}=parseArgs({args,allowPositionals:true,options:{wait:{type:'boolean'},once:{type:'boolean'},out:{type:'string'},state:{type:'string'},'wan-format':{type:'string'},'lan-format':{type:'string'},help:{type:'boolean'}}});
+  const {values,positionals}=parseArgs({args,allowPositionals:true,options:{wait:{type:'boolean'},once:{type:'boolean'},'hash-threads':{type:'string'},out:{type:'string'},state:{type:'string'},'wan-format':{type:'string'},'lan-format':{type:'string'},help:{type:'boolean'}}});
   const [mode,path,settings]=positionals;
   const formats=values['wan-format']!==undefined||values['lan-format']!==undefined;
   if(values.help) console.log(usage);
-  else if((formats&&mode!=='assemble')||(values.state!==undefined&&!['probe','run'].includes(mode))||((values.wait||values.once)&&mode!=='run')) throw Error(usage);
+  else if((formats&&mode!=='assemble')||(values.state!==undefined&&!['probe','run'].includes(mode))||((values.wait||values.once)&&mode!=='run')||(values['hash-threads']!==undefined&&mode!=='audit')) throw Error(usage);
   else if(mode==='layout'&&positionals.length===2&&!values.out) {
     const {manifestSha256,manifest:m}=await flashLayout(path);
     console.log(JSON.stringify({manifestSha256,revision:m.revision,routedGroups:m.layers.length,
       blocks:m.layers.map(l=>l.routed),outputBytes:m.outputBytes,mtpSha256:m.mtp.sha256,payloadsVerified:false}));
   } else if(mode==='audit'&&positionals.length===2&&!values.out)
-    console.log(JSON.stringify(await auditFlashSplit(path)));
+    console.log(JSON.stringify(await auditFlashSplit(path,values['hash-threads']===undefined?undefined:Number(values['hash-threads']))));
   else if(mode==='probe'&&positionals.length===2&&values.out) {
     const local=await load(path);
     if(typeof local.coordinator!=='boolean'||!local.site) throw Error('Specify site and coordinator for probe');
@@ -92,7 +92,7 @@ export async function flashTrial(args) {
       const index=session.sites.findIndex(s=>s.id===local.site);
       if(index<0||local.coordinator!==(index===0)) throw Error('Incorrect site or coordinator role');
       if(mode==='verify') {
-        const m=await verifyFlashSite(local.modelDir,session,index);
+        const m=await verifyFlashSite(local.modelDir,session,index,undefined,local.hashThreads);
         const assigned=flashFilesForSite(m,session,index);
         console.log(JSON.stringify({filesVerified:true,fingerprint:session.fingerprint,manifestSha256:session.manifestSha256,
           assignedFiles:assigned.length,localBytes:assigned.reduce((n,f)=>n+f.bytes,0),transferredBytes:0}));

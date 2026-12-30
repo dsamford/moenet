@@ -15,7 +15,7 @@ import {flashCodec} from './flash-codec.mjs';
 import {flashSession,flashLinkSession,flashHandshake,serveFlashHop,flashPipeReader} from './flash-chain.mjs';
 import {flashWaitMs} from './flash-enrolled.mjs';
 import {planFlashDistributed} from './flash-placement.mjs';
-import {checkFile} from './split.mjs';
+import {checkFiles,hashThreads} from './flash-hash.mjs';
 import {reader,validateReply} from './transport.mjs';
 import {nativeEnvironment} from './gpu-env.mjs';
 import {deviceMemory,parseVramLimit,pciAddress} from './gpu-memory.mjs';
@@ -44,11 +44,10 @@ export async function flashLayout(dir) {
   return {manifestSha256:hash(bytes),manifest:m};
 }
 
-export async function auditFlashSplit(dir) {
+export async function auditFlashSplit(dir,threads) {
   const {manifestSha256,manifest:m}=await flashLayout(dir);
-  const buf=Buffer.allocUnsafe(8*1024*1024);
   const files=[m.license,m.mtp,m.spine,...m.layers,m.tail];
-  for(const f of files) await checkFile(join(dir,f.file),f.bytes,f.sha256,buf);
+  await checkFiles(dir,files,{threads});
   return {manifestSha256,revision:m.revision,verifiedFiles:files.length,
     outputBytes:m.outputBytes,routedGroups:m.layers.length,mtpSha256:m.mtp.sha256};
 }
@@ -60,13 +59,11 @@ export function flashFilesForSite(m,session,index) {
 }
 
 // The separately shared SHA pins partition digests, not just source headers.
-export async function verifyFlashSite(dir,session,index,signal) {
+export async function verifyFlashSite(dir,session,index,signal,threads) {
   const bytes=await readFile(join(dir,'flash-layout.json'),{signal});
   if(hash(bytes)!==session.manifestSha256) throw Error('Flash manifest does not match the trusted hash');
   const m=checkFlashManifest(JSON.parse(bytes));
-  const files=flashFilesForSite(m,session,index);
-  const buf=Buffer.allocUnsafe(8*1024*1024);
-  for(const f of files) await checkFile(join(dir,f.file),f.bytes,f.sha256,buf,signal);
+  await checkFiles(dir,flashFilesForSite(m,session,index),{signal,threads});
   return m;
 }
 
@@ -388,6 +385,7 @@ export async function runFlashSite(config,snapshot,options,{path,again,loadOnly=
   if(index<0) throw Error('This site has no assigned Flash stages');
   if(!loadOnly&&index===0) flashPrefix(config,session.context);
   const local=plan.devices.filter(d=>d.site===config.site);
+  hashThreads(config.hashThreads);
   if(path) {
     if(session.sites.length!==2||config.listen||config.next) throw Error('An enrolled Flash route has two sites and no TLS endpoints of its own');
   } else if(!loadOnly&&(Boolean(config.listen)!==(index>0)||Boolean(config.next)!==(index+1<session.sites.length)))
@@ -402,7 +400,7 @@ export async function runFlashSite(config,snapshot,options,{path,again,loadOnly=
     if(path?.socket.destroyed) throw Error('GPU site connection closed');
   };
   checkLink();
-  const manifest=await verify(config.modelDir,session,index,signal);
+  const manifest=await verify(config.modelDir,session,index,signal,config.hashThreads);
   checkLink();
   const {workers,gpus,inventory,caps}=await probe({...config,devices:local.map(d=>d.deviceId)},index===0,signal);
   const budgets=checkFlashBudget(local,workers,gpus,inventory,caps);
