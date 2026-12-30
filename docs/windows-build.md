@@ -1,6 +1,6 @@
 # Windows build and test guide
 
-Choose the target first. The alpha.11 Windows package uses GGML Vulkan. The native CUDA checker in [PR #7](https://github.com/dsamford/moenet/pull/7) runs on synthetic blocks without model files, network access or enrollment. Building the checker does not switch a running site to CUDA.
+Alpha.12 packages include the Vulkan worker and the native worker for each platform. The Windows decoder uses Vulkan. Choosing `--backend native` switches the routed layers to CUDA on Windows or HIP on Linux. The default stays Vulkan. The standalone checker runs on synthetic blocks without model files, network access or enrollment. See the [native trial instructions](gpu-quickstart.md#start-a-native-session) for deployment.
 
 | Task | Toolchain | Entry point |
 |---|---|---|
@@ -92,4 +92,8 @@ The RTX 5090 run on PR #7 at `559cad0` plus the MSVC ownership fix used MSVC 14.
 
 ## Release checks
 
-For the alpha.11 Vulkan workflow, run `npm.cmd test`, verify the [Linux Vulkan build](linux-vulkan.md) at the same revision and check the pinned inputs in `tools/package-binaries.py`. The Linux inputs live under `.cache/linux-bundle-return/`. `python tools/package-binaries.py --preview` uses the Git index. Review `git diff --cached` first. Smoke-test both artifacts. For a requested release, check out the matching version tag and run `node tools/package-release.mjs <tag>` and `python tools/package-binaries.py <tag>`. Keep local compiler archives, models, configurations, keys and raw logs out of release assets. The standalone native build is separate from these Vulkan packages.
+1. Run `npm.cmd test` and `python test/test_native_cuda.py`. Use the same source revision for both platforms. Build the Windows Vulkan runtime and the [Linux Vulkan worker](linux-vulkan.md). The Linux Vulkan inputs go in `.cache/linux-bundle-return/`.
+2. Build all CUDA targets with `powershell.exe -NoProfile -ExecutionPolicy Bypass -File runtime\backend\cuda\build.ps1 -Out .cache\windows-native`. Leave `-Arch` unset for a release. Verify the architecture list with `cuobjdump` and test the exact DLL you will ship.
+3. On Linux, run `bash runtime/backend/build-linux.sh` from the repository root with `TARGETS` unset. The container needs both `runtime/backend` and the shared headers in `runtime/wan`. Copy all five outputs, including `LICENSE-hip`, into `.cache/linux-native/` on the packaging host. Verify the pinned SHA-256 values in `tools/package-binaries.py` before publication.
+4. For a preview, check `git diff --cached` and run `python tools/package-binaries.py --preview`. For a release, check out the matching version tag, then run `node tools/package-release.mjs <tag>` and `python tools/package-binaries.py <tag>`. The release packagers use the tagged Git snapshot. Keep models, credentials, compiler archives, local settings and raw logs out of the package.
+5. Verify every download against `SHA256SUMS`, extract into fresh directories and run the packaged `verify` and `inventory` commands. Confirm native workers match Vulkan GPUs by PCI address and use the requested path. If a GPU model is unavailable, record that limit and have the operator verify it before inference.
