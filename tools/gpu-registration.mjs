@@ -40,7 +40,7 @@ import {phaseFormats,packedFormats,peerFormats,negotiatedFormat} from '../runtim
 import {frames,reportFrame,spread} from '../runtime/wan/run-report.mjs';
 import {heartbeat} from '../runtime/wan/heartbeat.mjs';
 import {lockWorker} from '../runtime/wan/worker-lock.mjs';
-import {flashAlpn,flashDesk,enrolledLink} from '../runtime/wan/flash-enrolled.mjs';
+import {flashAlpn,flashDesk,flashWaitMs,enrolledLink} from '../runtime/wan/flash-enrolled.mjs';
 import {flashRoute,flashShort,runFlashSite} from '../runtime/wan/flash-runtime.mjs';
 import {enrolledFlashConfig,savedFlashLimits} from '../runtime/wan/flash-budget.mjs';
 
@@ -293,33 +293,86 @@ export function approveFlash(session,config,coordinator) {
 }
 
 // The worker's side of a Flash session. It needs an enrollment and nothing else:
-// same coordinator, port and certificate as for Nano.
-export async function joinFlash({state=defaultState,config,snapshot,options},{run=runFlashSite,beating,lock,marks=cardMarks,log=console.error}={}) {
+// same coordinator, port and certificate as for Nano. Loading takes minutes, so with
+// `keep` the cards stay loaded when a request ends or the connection is lost. The
+// worker then registers again with the same route, until `signal`, a failed stage or
+// an hour without a request ends it. `onResult` gets the outcome of each request.
+export async function joinFlash({state=defaultState,config,snapshot,options,keep=false,signal,onResult},{run=runFlashSite,beating,lock,marks=cardMarks,log=console.error,waitMs=flashWaitMs,retryMs=1000}={}) {
   const {session,plan}=flashRoute(snapshot,options);
   approveFlash(session,config,false);
   if(session.sites.length!==2||config.listen||config.next) throw Error('The registration port serves a Flash route of two sites');
   const {request,host,port,pin}=await json(join(state,'enrollment.json')).catch(cause=>{throw Error('Enroll this machine first, as for Nano',{cause});});
   const unlock=await lockWorker(state,'Flash',{log,...lock});
-  let socket,read;
+  const ended=()=>signal?.aborted;
+  let path,ownMarks,finished=0,closed=0,idleFrom;
+  const stop=()=>path?.socket.destroy();
+  signal?.addEventListener('abort',stop);
+  async function register() {
+    const {socket,read}=await dial({host,port},pin,await credentials(join(state,'worker-tls'),'linux'),false,undefined,undefined,flashAlpn).catch(cause=>{
+      throw /application.protocol/i.test(cause.message+cause.code)?Error('The coordinator does not support Flash on its registration port',{cause}):cause;
+    });
+    try {
+      ownMarks??=await marks({boundCards:session.sites[1].cards},pin);
+      closed++;
+      await put(socket,{id:workerId(request),site:config.site,fingerprint:session.fingerprint,version:1,marks:ownMarks});
+      const {accepted,reason}=await get(read);
+      closed=0;
+      if(accepted!==true) throw Error('Refused by the coordinator. '+String(reason??'').slice(0,300));
+      const link=await classifyLink(socket,read,{bindings:{},peers:await operatorPeers(state,{})},[pin,pin.slice(0,16)],false);
+      if(ended()) throw Error('Stopped');
+      log('Link to the coordinator: '+describeLink(link)+'.'+(idleFrom===undefined?' Loading the cards.':''));
+      path=enrolledLink({socket,read,link,beat,beating,ready:async()=>{
+        await put(socket,{ready:true});
+        idleFrom??=performance.now();
+        path.waitMs=Math.max(1,idleFrom+waitMs-performance.now());
+        log('Ready. Waiting for the coordinator to start.');
+      }});
+      return path;
+    } catch(e) {socket.destroy();throw e;}
+  }
+  async function again({result,failure},broken) {
+    if(path.begun) idleFrom=performance.now();
+    if(result) {
+      finished++;
+      // A full disk is no reason to unload the cards.
+      await onResult?.(result,finished).catch(e=>log('No report for request '+finished+'. '+format(e)));
+    }
+    if(ended()) return;
+    const expired=()=>performance.now()-idleFrom>=waitMs;
+    if(!expired()) log((result?'Finished request '+finished+'.':'The connection to the coordinator ended. '+format(failure)+'.')+' The cards stay loaded. Registering again.');
+    const until=AbortSignal.any([broken,...(signal?[signal]:[])]);
+    let said;
+    for(let wait=result?0:retryMs;;wait=Math.min(Math.max(retryMs,2*wait),15*retryMs)) {
+      await pause(wait,undefined,{signal:until}).catch(()=>{});
+      if(until.aborted) return;
+      if(expired()) {
+        log('No request for '+Math.round(waitMs/60000)+' minutes. Unloading the cards.');
+        return;
+      }
+      try {return await register();} catch(e) {
+        if(until.aborted) return;
+        // Connected and closed without an answer: this enrollment is no longer valid.
+        if(closed>=5) throw Error('The coordinator no longer accepts this worker',{cause:e});
+        const now=format(e);
+        if(now!==said) log('Not registered yet. '+now+'. Trying again.');
+        said=now;
+      }
+    }
+  }
   try {
     config=enrolledFlashConfig(config,plan,await savedFlashLimits(state));
-    ({socket,read}=await dial({host,port},pin,await credentials(join(state,'worker-tls'),'linux'),false,undefined,undefined,flashAlpn).catch(cause=>{
-      throw /application.protocol/i.test(cause.message+cause.code)?Error('The coordinator does not support Flash on its registration port',{cause}):cause;
-    }));
-    const id=workerId(request);
-    const ownMarks=await marks({boundCards:session.sites[1].cards},pin);
-    await put(socket,{id,site:config.site,fingerprint:session.fingerprint,version:1,marks:ownMarks});
-    const {accepted,reason}=await get(read);
-    if(accepted!==true) throw Error('Refused by the coordinator. '+String(reason??'').slice(0,300));
-    const link=await classifyLink(socket,read,{bindings:{},peers:await operatorPeers(state,{})},[pin,pin.slice(0,16)],false);
-    log('Link to the coordinator: '+describeLink(link)+'. Loading the cards.');
-    const path=enrolledLink({socket,read,link,beat,beating,ready:async()=>{
-      await put(socket,{ready:true});
-      log('Ready. Waiting for the coordinator to start.');
-    }});
-    return await run(config,snapshot,options,{path});
+    await register();
+    const result=await run(config,snapshot,options,{path,...(keep&&{again})});
+    if(!keep) return result;
+    if(!finished&&!ended()) throw Error('No Flash request was finished');
+    return {finished};
+  } catch(e) {
+    // Ctrl+C in a terminal reaches the native workers too.
+    if(keep&&ended()) return {finished};
+    throw e;
   } finally {
-    socket?.destroy();
+    signal?.removeEventListener('abort',stop);
+    path?.socket.destroy();
     await unlock();
   }
 }
