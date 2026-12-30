@@ -148,6 +148,7 @@ async function lab(t,{server:serverOptions={},worker:workerOptions={},fault={},r
   await limit(joined.catch(()=>{}),15000);
   if(!fault.stopped) await until('offline');
   const load=async where=>Promise.all((await reportFiles(join(where,'reports'))).map(f=>readFile(f,'utf8')));
+  assert.deepEqual(console.error.mock.calls.flatMap(c=>c.arguments).filter(l=>String(l).startsWith('Run report not written.')),[]);
   return {root,state,client,id,failures,coordinator:await load(state),worker:await load(client)};
 }
 
@@ -272,6 +273,33 @@ test('a lost connection leaves each site its own part, marked incomplete',async 
     assert.deepEqual([r.complete,r.status,r.missing[0].site,r.sites.length],[false,'failed',other,1]);
     assert.ok(r.sites[0].batches.columns.seq.length>tokens/rows,JSON.stringify(r.sites[0].error));
   }
+});
+
+test('a request chooses the link format without a reload, and both reports name it',async t=>{
+  // Which class loopback gets depends on how busy this machine is.
+  const both=f=>({wanFormat:f,lanFormat:f});
+  const x=await lab(t,{server:{'wan-format':'bf16','lan-format':'bf16'},requests:3,drafting:[both('int8'),{},both('float32')]});
+  assert.deepEqual(x.failures,[]);
+  assert.deepEqual(x.worker,x.coordinator);
+  const reports=x.coordinator.map(readReport);
+  const bytes=[0,1].map(side=>reports.map(r=>r.links[side]));
+  for(const links of bytes) assert.deepEqual(links.map(l=>l.format),['int8','bf16','float32']);
+  for(const [i,r] of reports.entries()) {
+    const [a,b]=r.links;
+    assert.deepEqual([a.sentBytes,a.receivedBytes],[b.receivedBytes,b.sentBytes]);
+    assert.ok(['local','internet'].includes(a.network.class));
+    assert.equal(a.network.class,b.network.class);
+    const rows=r.sites[0].batches.columns.rows,values=rows.reduce((s,n)=>s+n,0)*segmentRowBytes;
+    assert.equal(a.sentBytes,rows.length*16+values*[.28125,.5,1][i]);
+    assert.equal(i<2,a.packMs>0);
+    const out=JSON.parse(await readFile(join(x.root,'out'+i+'.json'),'utf8'));
+    assert.equal(out.linkFormat,a.format);
+    assert.equal(out.residency.reused,i>0);
+    const {windows,linux}=timingLines(r);
+    assert.equal(gpuTelemetry(out,windows,linux).decode.count,out.steps.length);
+  }
+  assert.match(render(reports[0]),/0 to 1: values as int8, [\d.]+ MB sent/);
+  assert.match(compare(reports[0],reports[1]),/^DIFFERENT MODELS, KERNELS OR LINK FORMATS[\s\S]*link 0 to 1 format: int8 against bf16/);
 });
 
 test('a report names the drafting policy that ran, also when nobody asked for one',async t=>{
@@ -410,7 +438,7 @@ test('a transient Windows sharing violation does not strand a pending report',as
   main.begin('load');
   const part=await main.conclude('failed',{error:Error('load failed')});
   const [file]=await reportFiles(dir);
-  const original=fs.rename,errors=['EBUSY','EPERM','EACCES'];
+  const original=fs.rename,errors=['EBUSY','EPERM','EACCES','EBUSY','EPERM','EACCES'];
   let attempts=0;
   t.mock.method(fs,'rename',async (from,to)=>{
     if(to===file&&attempts++<errors.length) {
@@ -421,7 +449,7 @@ test('a transient Windows sharing violation does not strand a pending report',as
   });
   await main.combine(packParts([part,checkPart(minimal({status:'failed'}))]));
   await main.close();
-  assert.equal(attempts,4);
+  assert.equal(attempts,errors.length+1);
   assert.equal((await readdir(dir)).length,1);
   const report=readReport(await readFile(file,'utf8'));
   assert.equal(report.complete,true);
@@ -477,6 +505,7 @@ async function handover(t,{sent=p=>p,returned=p=>p,rounds}={}) {
   await main.combine(packed);
   await worker.combine(packed);
   const load=async role=>readReport(await readFile((await reportFiles(join(dir,role))).at(-1),'utf8'));
+  assert.deepEqual(log.filter(l=>l.startsWith('Run report not written.')),[]);
   return {main:await load('coordinator'),worker:await load('worker'),log};
 }
 
@@ -576,7 +605,7 @@ test('comparing different models or kernels says so first',()=>{
     [make('mxfp4',{backend:'vulkan'}),/backend: cuda against vulkan/],[make('mxfp4',{backend:'cuda',path:'dot',experts:'int8'}),/kernel path/],
     [make('mxfp4',{backend:'cuda',path:'matrix',experts:'nvfp4'}),/expert format: int8 against nvfp4/]]) {
     const s=compare(base,other);
-    assert.ok(s.startsWith('DIFFERENT MODELS OR KERNELS'));
+    assert.ok(s.startsWith('DIFFERENT MODELS, KERNELS OR LINK FORMATS'));
     assert.match(s,word);
   }
   assert.ok(compare(base,base).startsWith('A  '));

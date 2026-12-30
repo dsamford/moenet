@@ -5,6 +5,7 @@ import {mkdtemp,readFile,rm,writeFile} from 'node:fs/promises';
 import {tmpdir} from 'node:os';
 import {join} from 'node:path';
 import {PassThrough} from 'node:stream';
+import {gzipSync,gunzipSync} from 'node:zlib';
 import {gpuModel} from '../runtime/wan/gpu-model.mjs';
 import {connectGpuSite,startGpuListener} from '../runtime/wan/gpu-site.mjs';
 import {profiles,routed,segmentRowBytes} from '../runtime/wan/network.mjs';
@@ -74,7 +75,7 @@ async function sites(dir) {
   return {manifest,config};
 }
 
-test('resident reports attribute fresh TCP deltas to the worker and retain coordinator probes',async t=>{
+for(const legacy of [false,true]) test('resident reports retain TCP deltas and probes with '+(legacy?'an older':'a current')+' coordinator',async t=>{
   const dir=await mkdtemp(join(tmpdir(),'moenet-tcp-'));
   t.after(()=>rm(dir,{recursive:true,force:true}));
   const {manifest,config}=await sites(dir);
@@ -85,11 +86,25 @@ test('resident reports attribute fresh TCP deltas to the worker and retain coord
     recorder.set({promptTokens:16384,rows:16});
     const reports=[];
     recorder.lacking=async()=>{};
-    recorder.combine=async body=>reports.push(readParts(body));
+    recorder.combine=async body=>{
+      if(site===1) {
+        // Earlier coordinators strip unrecognised link fields before echoing a worker's part.
+        const echo=JSON.parse(gunzipSync(body));
+        for(const link of echo.parts[1].links)
+          for(const key of ['network','format','sentBytes','receivedBytes','packMs','unpackMs']) delete link[key];
+        const stripped=gzipSync(JSON.stringify(echo));
+        if(legacy) body=stripped;
+        else assert.throws(()=>readParts(stripped,recorder.part()),/own part/);
+      }
+      reports.push(readParts(body,recorder.part()));
+    };
     return {reports,recorder,report:{peer:true},read:reader(input,true),
       socket:{write:(b,done)=>output.write(b,done),destroy:()=>output.end()}};
   };
   const win=channel(0,down,up),linux=channel(1,up,down);
+  const own={class:'internet',reason:'peer-override'};
+  linux.link={...own,own,by:'this'};
+  linux.legacyLinkReport=legacy;
   const sample=(segments,retransmits)=>({segments,retransmits,outOfOrder:3,rttMs:42,minRttMs:40});
   // Warm-up, first request, idle gap, second request, missing third baseline.
   const readings=[sample(100,2),sample(150,3),sample(190,5),sample(500,10),sample(570,11),null];
@@ -122,9 +137,12 @@ test('resident reports attribute fresh TCP deltas to the worker and retain coord
     assert.deepEqual([probe.from,probe.to,probe.rttMs.start.n,probe.rttMs.end.n],[0,1,10,3]);
     if(i===2) assert.equal(probe.tcp,null);
     else assert.deepEqual([probe.tcp.segments,probe.tcp.retransmits],[60,i?1:0]);
-    if(i===2) assert.deepEqual(worker.links,[]);
+    const [link]=worker.links;
+    if(legacy&&i===2) {assert.equal(worker.links.length,0);continue;}
+    if(legacy) assert.deepEqual([link.network,link.format,link.receivedBytes,link.sentBytes],[null,null,null,null]);
+    else assert.deepEqual([link.format,link.receivedBytes,link.sentBytes],['float32',16+16*segmentRowBytes,16+16*segmentRowBytes]);
+    if(i===2) assert.equal(link.tcp,null);
     else {
-      const [link]=worker.links;
       assert.deepEqual([link.from,link.to,link.tcp.segments,link.tcp.retransmits],[1,0,i?70:40,i?1:2]);
     }
   }

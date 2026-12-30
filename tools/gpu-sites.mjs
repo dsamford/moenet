@@ -189,7 +189,7 @@ export function referenceFor(report,fixture,profile) {
 // The decoder independently validates every speculative prefix and rollback.
 // Require every scheduled position, including the full final prefill tile,
 // before recording a completed run. Do not infer parity from a successful run.
-export function evidence(row,fixture,plan,owners,reference,policy=plan.draftPolicy) {
+export function evidence(row,fixture,plan,owners,reference,policy=plan.draftPolicy,linkFormat='float32') {
   validatePrefixes(row,plan.promptTokens);
   const {tokens,logitHashes,text,stop,promptTokens,k,network,steps,prefixes}=row;
   assert.equal(promptTokens,fixture.promptTokens);
@@ -239,19 +239,21 @@ export function evidence(row,fixture,plan,owners,reference,policy=plan.draftPoli
   });
   if(policy==='prefix-replay') return {
     kind:'moenet-prefix-replay-v1',strictGpu:true,context:plan.context,modelSha256:plan.modelSha256,
+    returnMode:owners[0].returnHead?'head':'full',linkFormat,
     headSha256:headByModel(plan.modelSha256).sha256,promptSha256:sha(fixture.inputs.check),promptTokens,coverage,prefixes,
     prefillRows:plan.prefillRows,logitHashes,predictions:tokens,diagnostic:row.diagnostic
   };
   // References use the arithmetic of 8-row batches. Another batch size rounds
   // differently, so compare its tokens only and claim no parity either way.
-  const comparable=!adaptive&&plan.prefillRows===defaultRows;
+  // So does a link format that rounds.
+  const comparable=!adaptive&&plan.prefillRows===defaultRows&&linkFormat==='float32';
   let comparison=null;
   if(reference) {
     const result=parity(reference,row);
     if(comparable) comparison={...result,firstPrefixDifference:firstPrefixDifference(reference,row,promptTokens)};
     else {
       const firstPrefixTokenDifference=reference.prefixes.find(([,token],i)=>token!==prefixes[i][1])?.[0]??null;
-      comparison={equal:null,hashesComparable:false,firstTokenDifference:result.firstTokenDifference,
+      comparison={equal:null,hashesComparable:false,...(linkFormat!=='float32'&&{reason:'different link format, hashes not comparable'}),firstTokenDifference:result.firstTokenDifference,
         firstPrefixTokenDifference,tokensMatch:result.firstTokenDifference===null&&firstPrefixTokenDifference===null};
     }
   }
@@ -261,8 +263,8 @@ export function evidence(row,fixture,plan,owners,reference,policy=plan.draftPoli
     outputTokens:plan.outputCap,generatedTokens:tokens.length,draftMode:typeof k==='number'?'fixed':plan.draftMode,maxDraft:typeof k==='number'?k:plan.maxDraft,
     ...(policy&&{rollbackWindow:plan.maxDraft}),
     ...(adaptive&&{draftPolicy:policy??'wan-v1'}),
-    returnMode:owners[0].returnHead?'head':'full',
-    ...(policy&&{costByDepth:summarizeWanCosts(steps,[],owners[0].returnHead)}),
+    returnMode:owners[0].returnHead?'head':'full',linkFormat,
+    ...(policy&&{costByDepth:summarizeWanCosts(steps,[],owners[0].returnHead,linkFormat)}),
     decodeSweeps:steps.length,
     draftHistogram:Array.from({length:(typeof k==='number'?k:plan.maxDraft)+1},(_,d)=>steps.filter(s=>s.draft===d).length),
     steps:steps.map(({proposals,accepted,committed,trimmed,ms,targetMs,draftMs,commitMs,gaps,elapsedUs,draftUs,source,lookupUs},i)=>({
@@ -423,7 +425,7 @@ async function siteRun(values,channel,recorder,use) {
     const ready=performance.now();
     if(decoder.warmupBatches!==undefined&&decoder.warmupBatches!==hub.startupCalls)
       throw Error('Incomplete native GPU warm-up');
-    let number=0,review=channel?.review,task={out,fixture,ref,policy,replay:values.replay,requestedAt:channel?.requestedAt??started};
+    let number=0,review=channel?.review,task={out,fixture,ref,policy,replay:values.replay,linkFormat:values.linkFormat,requestedAt:channel?.requestedAt??started};
     while(task) {
       const reused=number>0;
       const stage=task.fixture;
@@ -435,13 +437,14 @@ async function siteRun(values,channel,recorder,use) {
       if(k==='prefix-replay') checkReplay(tape,stage,effective,headByModel(effective.modelSha256).sha256);
       recorder?.set({outputCap:stage.cap,policy:task.policy,request:(channel.completed??0)+number+1,reused});
       if(recorder) recorder.software.decoderSha256=decoder.sha256;
+      route.useFormat(task.linkFormat);
       const row=await decoder.run('check',stage.cap,k,profiles.loopback,tape);
       const timings={placementMs:reused?0:channel?.placementMs??null,preflightMs:reused?0:preflightDone-started,
         routeStartupMs:reused?0:connected-preflightDone,decoderReadyMs:reused?0:ready-connected,
         warmupMs:reused?0:decoder.warmupMs,startupBatches:reused?0:hub.startupCalls,
         inferenceMs:row.hostMs,nativeMs:row.wallMs,firstTokenMs:row.firstTokenMs,
         requestMs:performance.now()-task.requestedAt};
-      const report={...evidence(row,stage,effective,owners,task.ref,task.policy),localGpuAtLaunch,workers:sessionWorkers(workers,channel?.peerWorkers??peerWorkers(undefined,config.linuxDevices)),
+      const report={...evidence(row,stage,effective,owners,task.ref,task.policy,task.linkFormat),localGpuAtLaunch,workers:sessionWorkers(workers,channel?.peerWorkers??peerWorkers(undefined,config.linuxDevices)),
         pipeline:decoder.pipeline,warmup:decoder.warmup,warmupPrefix:decoder.warmupPrefix,
         residency:{enabled:Boolean(channel?.resident),request:(channel?.completed??0)+(++number),reused,decoderPid:decoder.pid,capacity},
         ...(review&&{rebalance:review}),
@@ -471,7 +474,7 @@ async function siteRun(values,channel,recorder,use) {
       }
       const nextStage=await stageFixture(tokens,next['output-tokens'],next.extendedHandover);
       const nextRef=next.reference?referenceFor(await json(next.reference),nextStage,config.profile):null;
-      task={out:next.out,fixture:nextStage,policy:next.policy,replay:next.replay,ref:nextRef,requestedAt:next.requestedAt};
+      task={out:next.out,fixture:nextStage,policy:next.policy,replay:next.replay,linkFormat:next.linkFormat,ref:nextRef,requestedAt:next.requestedAt};
     }
   } catch(error) {
     // The other site can still answer if only this one failed.
