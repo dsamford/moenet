@@ -130,7 +130,7 @@ double quantile(std::vector<double> v,double q) {
 struct Options {
     std::string backend="cpu",path,input,dump,options;
     std::vector<std::string> gguf;
-    int device=0,first=-1,last=-1,rows=16,total=256,threads=0;
+    int device=0,first=-1,last=-1,rows=16,total=256,threads=0,pauses=0;
     bool full=true,speed=true,segment_only=false,layer_time=false,flash=false,check_stats=false;
 };
 
@@ -145,7 +145,7 @@ struct Check {
     Row recorded; // residual rows
     Row next;     // the reference's output of the last block: the real input of the next
     size_t failures=0,checks=0;
-    struct Times {std::string path; std::vector<double> busy,idle,late; bool failed;};
+    struct Times {std::string path; std::vector<double> busy,idle,pause,late; bool failed;};
     mutable std::vector<Times> times;
     std::string name;   // the path under test
     bool many=false;    // several paths: each writes its own dump
@@ -778,17 +778,18 @@ struct Check {
             s.decode(p,rows,x.data(),y.data());
             if(late) *late=p+rows;
             ms.push_back(std::chrono::duration<double,std::milli>(clock::now()-t).count());
-            if(clock::now()-begin>std::chrono::seconds(3) && ms.size()>=3) break;
+            if(clock::now()-begin>std::chrono::seconds(3) && ms.size()>=(gap?9u:3u)) break;
         }
         return quantile(ms,0.5);
     }
     void speed(const mnb::Session &s) const {
-        std::printf("speed, %u blocks, median ms per batch\n  rows  back to back  after 40 ms idle\n",d.n_layers);
-        Times x{name,{},{},{},false};
+        std::printf("speed, %u blocks, median ms per batch\n  rows  back to back  after 40 ms idle  after 300 ms idle\n",d.n_layers);
+        Times x{name,{},{},{},{},false};
         for(const uint32_t rows: speed_rows) if(rows<=d.max_rows) {
             x.busy.push_back(timed(s,rows,0));
             x.idle.push_back(timed(s,rows,40));
-            std::printf("  %4u  %12.2f  %16.2f\n",rows,x.busy.back(),x.idle.back());
+            x.pause.push_back(timed(s,rows,300));
+            std::printf("  %4u  %12.2f  %16.2f  %17.2f\n",rows,x.busy.back(),x.idle.back(),x.pause.back());
         }
         // Attention searches every position held, so a long text costs more. The positions
         // are really decoded: cleared ones would all score the same.
@@ -810,17 +811,32 @@ struct Check {
         }
         times.push_back(x);
     }
+    // 4 rows every 300 ms, as in an output between machines: time to watch the clock or the power.
+    void pauses(const mnb::Session &s) const {
+        const Row x=residuals(0,4);
+        Row y(x.size());
+        std::vector<double> ms;
+        s.ok(s.lib.segment_reset(s.seg));
+        const auto end=std::chrono::steady_clock::now()+std::chrono::seconds(o.pauses);
+        for(uint32_t p=0;std::chrono::steady_clock::now()<end && p+4<=d.capacity;p+=4) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(300));
+            const auto t=std::chrono::steady_clock::now();
+            s.decode(p,4,x.data(),y.data());
+            ms.push_back(std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-t).count());
+        }
+        std::printf("4 rows after 300 ms idle, %zu batches: median %.2f ms, 90%% within %.2f ms\n",ms.size(),quantile(ms,0.5),quantile(ms,0.9));
+    }
     static constexpr uint32_t speed_rows[]={1,2,4,8,16};
     void table() const {
-        const char *const kinds[]={"back to back","after 40 ms idle","back to back, late in a long text"};
-        for(int kind=0;kind<3;kind++) {
-            if(kind==2 && std::all_of(times.begin(),times.end(),[](const Times &x) {return x.late.empty();})) continue;
+        const char *const kinds[]={"back to back","after 40 ms idle","after 300 ms idle","back to back, late in a long text"};
+        for(int kind=0;kind<4;kind++) {
+            if(kind==3 && std::all_of(times.begin(),times.end(),[](const Times &x) {return x.late.empty();})) continue;
             std::printf("all paths, %u blocks, median ms per batch %s\n  %-20s",d.n_layers,kinds[kind],"rows");
             for(const uint32_t rows: speed_rows) if(rows<=d.max_rows) std::printf(" %8u",rows);
             std::puts("");
             for(const auto &x: times) {
                 std::printf("  %-20s",x.path.c_str());
-                const auto &v=kind==0?x.busy:kind==1?x.idle:x.late;
+                const auto &v=kind==0?x.busy:kind==1?x.idle:kind==2?x.pause:x.late;
                 for(const double ms: v) std::printf(" %8.2f",ms);
                 if(v.empty()) std::printf(" not timed");
                 std::puts(x.failed?"  FAILED ITS CHECKS":x.path.find("-decoded")!=std::string::npos?"  emulated, no speed figure":"");
@@ -1135,6 +1151,7 @@ struct Check {
             if(emulated) std::printf("  FP4 IS EMULATED HERE, FOR CHECKING ONLY. The speed means nothing.\n");
             std::printf("  reference: 4-bit expert inputs decoded on the CPU (%s), NOT the int8 reference\n",reference.c_str());
         }
+        if(o.pauses) {load(dev,d); dev.ok(lib->segment_warm(dev.seg)); pauses(dev); return;}
         mnb::Session ref(cpu,0,reference.c_str(),o.threads);
         require(path==lib->path(dev.dev),"path "+path+" was asked for, but "+lib->path(dev.dev)+" opened");
         next.clear();
@@ -1180,6 +1197,7 @@ int main(int argc,char **argv) {
             else if(a=="--check-expert-stats") o.check_stats=true;
             else if(a=="--segment-only") o.segment_only=true;
             else if(a=="--layer-time") o.layer_time=true;
+            else if(a=="--pauses") {o.pauses=std::stoi(next()); o.segment_only=true;}
             else if(a=="--gguf") o.gguf.push_back(next());
             else if(a=="--blocks") {const auto v=next(); o.first=std::stoi(v); o.last=std::stoi(v.substr(v.find('-')+1));}
             else if(a=="--input") o.input=next();
@@ -1199,6 +1217,7 @@ int main(int argc,char **argv) {
                           "  --segment-only repeats just the last check, which never counts as a pass\n"
                           "  --check-expert-stats checks generated layers with one native int8 --path, --no-speed and MNB_EXPERT_FILE\n"
                           "  --layer-time only measures the time per routed layer, for the launcher\n"
+                          "  --pauses SECONDS only runs 4 rows every 300 ms and prints the times, which never counts as a pass\n"
                           "  --options KEY=VALUE[;KEY=VALUE] goes to the backend, such as kernels=measure on a Mac");
                 return a=="--help"?0:1;
             }

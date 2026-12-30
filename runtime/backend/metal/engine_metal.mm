@@ -6,11 +6,14 @@
 #include "engine.hpp"
 
 #include <algorithm>
+#include <chrono>
+#include <condition_variable>
 #include <cstring>
 #include <iterator>
 #include <map>
 #include <mutex>
 #include <stdexcept>
+#include <thread>
 #include <vector>
 
 // Runtime availability alone cannot hide unknown identifiers from the 14.x SDK.
@@ -45,6 +48,93 @@ NSArray<id<MTLDevice>> *devices() {
 
 struct buffer { id<MTLBuffer> metal; size_t bytes; };
 
+// macOS lowers the GPU's clock in every pause, already within 40 ms, and a batch of a few rows then takes twice as long or
+// more. In longer pauses, of 2 seconds for example, it also takes back the residency of the buffers, and the next batch
+// waits for that. In an output that travels between machines every round has a pause. Apple documents no way to ask for a
+// higher clock, and work with gaps of 1 ms between it did not help. So this thread keeps one simdgroup counting, without gaps, from the end of a
+// batch to the next one, for at most `hold`. Not in Low Power Mode or when the Mac is hot. It repeats the request for
+// residency for as long as `resident`. It has its own queue and buffer, so it cannot change a result.
+class keep_awake {
+    using clock = std::chrono::steady_clock;
+    static constexpr std::chrono::milliseconds hold{900}, request{500};
+    static constexpr std::chrono::minutes resident{3};
+    id<MTLComputePipelineState> count;  // nil: only residency
+    id<MTLCommandQueue> queue;
+    id<MTLBuffer> word;
+    void (^ask)(void);
+    std::mutex mutex;
+    std::condition_variable changed;
+    clock::time_point batch{};
+    bool busy = false, armed = false, stop = false;
+    std::thread thread;
+
+    static bool allowed() {
+        NSProcessInfo *info = [NSProcessInfo processInfo];
+        return ![info isLowPowerModeEnabled] && [info thermalState] < NSProcessInfoThermalStateSerious;
+    }
+    id<MTLCommandBuffer> start() {
+        id<MTLCommandBuffer> c = [queue commandBuffer];
+        id<MTLComputeCommandEncoder> e = [c computeCommandEncoder];
+        if (!e) return nil;
+        [e setComputePipelineState:count];
+        [e setBuffer:word offset:0 atIndex:0];
+        [e dispatchThreads:MTLSizeMake(32, 1, 1) threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
+        [e endEncoding];
+        [c commit];
+        return c;
+    }
+    void run() {
+        clock::time_point asked{};
+        std::unique_lock<std::mutex> lock(mutex);
+        while (!stop) {
+            if (busy || !armed) { changed.wait(lock); continue; }
+            const auto end = batch;
+            const auto now = clock::now();
+            if (now >= end + resident) { armed = false; continue; }
+            lock.unlock();
+            @autoreleasepool {
+                if (now >= std::max(asked, end) + request) { ask(); asked = clock::now(); }
+                if (count && now < end + hold && allowed()) {
+                    // Two at a time: the next one waits on the GPU when one ends.
+                    id<MTLCommandBuffer> first = start(), second = start();
+                    lock.lock();
+                    while (!stop && !busy && first && second && clock::now() < end + hold && clock::now() < std::max(asked, end) + request) {
+                        lock.unlock();
+                        [first waitUntilCompleted];
+                        first = [first status] == MTLCommandBufferStatusCompleted ? second : nil;
+                        second = first ? start() : nil;
+                        lock.lock();
+                    }
+                    if (!first || !second) count = nil;  // only slower without it; a real fault shows up in the next batch
+                    continue;
+                }
+            }
+            lock.lock();
+            if (!stop && !busy) changed.wait_until(lock, std::max(asked, end) + request);
+        }
+    }
+
+public:
+    keep_awake(id<MTLComputePipelineState> p, id<MTLCommandQueue> q, id<MTLBuffer> b, void (^residency)(void))
+        : count(p), queue(q), word(b), ask(residency), thread([this] { run(); }) {}
+    ~keep_awake() {
+        { std::lock_guard<std::mutex> lock(mutex); stop = true; }
+        changed.notify_all();
+        thread.join();
+    }
+    void begin() { std::lock_guard<std::mutex> lock(mutex); busy = true; }
+    void end() {
+        { std::lock_guard<std::mutex> lock(mutex); busy = false; armed = true; batch = clock::now(); }
+        changed.notify_all();
+    }
+};
+const char *const text_count =
+    "kernel void moenet_count(device uint *out [[buffer(0)]], uint t [[thread_position_in_grid]]) {\n"
+    "    uint x = t + out[0];\n"
+    "    for (uint i = 0; i < 300000u; ++i) x = x * 1664525u + 1013904223u;\n"
+    "    out[t] = x;\n"
+    "}\n";
+
 struct metal_engine : mmt::engine {
     id<MTLDevice> device;
     id<MTLCommandQueue> queue;
@@ -57,7 +147,9 @@ struct metal_engine : mmt::engine {
 #if MNB_METAL_RESIDENCY
     id<NSObject> residency;                  // MTLResidencySet on macOS 15 and later
 #endif
+    std::mutex residency_lock;               // the thread below uses the set too
     uint32_t recorded = 0;
+    std::unique_ptr<keep_awake> awake;       // from keep() on
 
     explicit metal_engine(id<MTLDevice> d) : device(d) {
         queue = [device newCommandQueue];
@@ -75,6 +167,7 @@ struct metal_engine : mmt::engine {
 #endif
     }
     ~metal_engine() override {
+        awake.reset();
         @autoreleasepool {
             try { wait(); } catch (...) {}
 #if MNB_METAL_RESIDENCY
@@ -147,7 +240,10 @@ struct metal_engine : mmt::engine {
             if (!b || ![b contents]) throw std::runtime_error(std::string("out of memory for ") + what + " (" + std::to_string(bytes) + " bytes)");
             buffers[(uintptr_t) [b contents]] = {b, bytes};
 #if MNB_METAL_RESIDENCY
-            if (@available(macOS 15.0, *)) [(id<MTLResidencySet>) residency addAllocation:b];
+            if (@available(macOS 15.0, *)) {
+                std::lock_guard<std::mutex> lock(residency_lock);
+                [(id<MTLResidencySet>) residency addAllocation:b];
+            }
 #endif
             return [b contents];
         }
@@ -158,6 +254,7 @@ struct metal_engine : mmt::engine {
             if (it == buffers.end()) return;
 #if MNB_METAL_RESIDENCY
             if (@available(macOS 15.0, *)) {
+                std::lock_guard<std::mutex> lock(residency_lock);
                 id<MTLResidencySet> set = (id<MTLResidencySet>) residency;
                 [set removeAllocation:it->second.metal];
                 if (it->second.bytes >= 1u << 20) [set commit];  // until then the set holds the memory
@@ -172,6 +269,7 @@ struct metal_engine : mmt::engine {
             id<MTLComputePipelineState> p = pipeline(kernel);
             if (!x || !y || !group || group > [p maxTotalThreadsPerThreadgroup]) throw std::runtime_error(std::string("the kernel ") + kernel + " cannot run with this group size");
             if (!encoder) {
+                if (awake && sent.empty()) awake->begin();
                 commands = [queue commandBuffer];
                 encoder = [commands computeCommandEncoder];  // serial: every run sees the results of the ones before
                 if (!encoder) {
@@ -215,20 +313,44 @@ struct metal_engine : mmt::engine {
                 if (wrong.empty() && ([c status] == MTLCommandBufferStatusError || [c error])) wrong = "the GPU reported an error: " + mmt::first_error(text([c error]));
             }
             sent.clear();
+            if (awake) awake->end();
             if (!wrong.empty()) throw std::runtime_error(wrong);
         }
     }
 
-    void keep() override {
+    void stay() {
 #if MNB_METAL_RESIDENCY
-        @autoreleasepool {
-            if (@available(macOS 15.0, *)) {
-                id<MTLResidencySet> set = (id<MTLResidencySet>) residency;
-                [set commit];
-                [set requestResidency];
-            }
+        if (@available(macOS 15.0, *)) {
+            std::lock_guard<std::mutex> lock(residency_lock);
+            [(id<MTLResidencySet>) residency requestResidency];
         }
 #endif
+    }
+
+    void keep(bool busy) override {
+        @autoreleasepool {
+#if MNB_METAL_RESIDENCY
+            if (@available(macOS 15.0, *)) {
+                std::lock_guard<std::mutex> lock(residency_lock);
+                [(id<MTLResidencySet>) residency commit];
+            }
+#endif
+            stay();
+            if (awake) return;
+            id<MTLComputePipelineState> count = nil;
+            id<MTLCommandQueue> other = nil;
+            id<MTLBuffer> word = nil;
+            if (busy) {
+                NSError *error = nil;
+                id<MTLFunction> f = [compile(text_count, 0) newFunctionWithName:@"moenet_count"];
+                if (f) count = [device newComputePipelineStateWithFunction:f error:&error];
+                other = [device newCommandQueue];
+                word = [device newBufferWithLength:128 options:MTLResourceStorageModeShared];
+                if (!other || !word) count = nil;
+                if (count) std::memset([word contents], 0, 128);
+            }
+            awake = std::make_unique<keep_awake>(count, other, word, ^{ stay(); });
+        }
     }
 };
 

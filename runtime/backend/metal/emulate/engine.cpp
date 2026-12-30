@@ -202,7 +202,7 @@ struct emulated : engine {
     }
     void flush() override {}
     void wait() override {}
-    void keep() override {}
+    void keep(bool) override {}
     // For tests: MNB_EMULATE_NO_TENSORS=ROWS[:TEXT] refuses to compile tensor operations of fewer than ROWS rows.
     bool tensors(uint32_t fewest, std::string &why) override {
         const char *refuse = std::getenv("MNB_EMULATE_NO_TENSORS");
