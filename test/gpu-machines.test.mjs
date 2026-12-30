@@ -411,10 +411,13 @@ test('a run on either operating system reaches the real start of the coordinator
   for(const name of ['one','two']) await files(l.place(name),all);
   l.start('two');
   for(const request of [{id:ids[0]},{with:ids}]) {
-    l.start('one');
+    const first=l.start('one');
     for(const id of ids) await l.until(id,'ready');
     assert.match(await l.run(1,request),/Starting/);
     for(const id of request.with??[ids[0]]) {await l.until(id,'offline');assert.match(l.status(id).last,reached);}
+    // Offline marks the coordinator's socket close. The worker can still be
+    // releasing its state lock before this test starts it again.
+    await limit(Promise.allSettled([first]),15000);
   }
 });
 
@@ -861,7 +864,7 @@ test('a Flash worker keeps its loaded cards after a request, a failed one and a 
   let fail=false;
   const l=await flashLab(t,{drive:()=>{if(fail) throw Error('Decoder failed');}});
   const stop=new AbortController(),results=[];
-  const job=l.worker({},'one',{keep:true,signal:stop.signal,onResult:async(r,n)=>{results.push([n,r.route.frames,r.fingerprint,r.link.format]);if(n===1) throw Error('Disk full');}});
+  const job=l.worker({},'one',{keep:true,signal:stop.signal,onResult:(r,n)=>{results.push([n,r.route.frames,r.fingerprint,r.link.format]);if(n===1) throw Error('Disk full');}});
   const again=async n=>{for(let i=0;i<1000&&l.said.filter(x=>/^Ready/.test(x)).length<n;i++) await delay(10);await l.ready();};
   await again(1);
   for(const n of [1,2]) {
@@ -892,6 +895,29 @@ test('a Flash worker keeps its loaded cards after a request, a failed one and a 
   assert.deepEqual(await limit(job,15000),{finished:3});
   assert.equal(count(/^lab closes/),10);
   await l.logged(/Flash worker .* left/);
+});
+
+test('a stop during a stalled Flash reconnect releases all cards and the worker lock',async t=>{
+  const l=await flashLab(t),stop=new AbortController();
+  // Simulate a coordinator that accepts TCP while TLS is still unavailable.
+  const retry=Promise.withResolvers(),listener=createServer(socket=>{
+    socket.on('error',()=>{});
+    socket.once('data',()=>retry.resolve());
+  });
+  t.after(()=>{stop.abort();if(listener.listening) listener.close();});
+  const job=l.worker({},'one',{keep:true,signal:stop.signal,async onResult() {
+    // Replace the endpoint between requests, before the first retry.
+    await l.server.close();
+    listener.listen(l.port,host);
+    await once(listener,'listening');
+  }});
+  await l.ready();
+  await l.runFlash();
+  await limit(Promise.race([retry.promise,job.then(()=>assert.fail('worker exited before reconnect'))]),15000);
+  stop.abort();
+  assert.deepEqual(await limit(job,5000),{finished:1});
+  assert.equal(l.calls.filter(c=>/^lab closes/.test(c)).length,10);
+  await assert.rejects(readFile(join(l.root,'one','worker.lock')),{code:'ENOENT'});
 });
 
 test('a failed Flash stage, a stop during a request and an hour without one unload the cards',async t=>{
