@@ -1,25 +1,7 @@
 // One GGUF per routed layer: contents, exact splitting, every consecutive
 // split, placement, transfer, hello and sessions. No model or GPU is needed.
-import test,{after} from 'node:test';
-import fs from 'node:fs/promises';
-import {syncBuiltinESMExports} from 'node:module';
-
-// On NTFS truncate() can allocate the full 51.5 GB per pretend cache.
-// Use real empty files for all existence and unlink checks. Override only
-// their advertised sizes in these mocked GPU sessions, never real GGUF I/O.
-const pretend=new Map();
-const actual={stat:fs.stat,lstat:fs.lstat};
-for(const [name,fn] of Object.entries(actual)) fs[name]=async (path,...args)=>{
-  const info=await fn(path,...args);
-  if(info.size===0&&info.isFile()&&pretend.has(path)) info.size=pretend.get(path);
-  return info;
-};
-syncBuiltinESMExports();
-after(()=>{Object.assign(fs,actual);syncBuiltinESMExports();});
-async function placeholder(path,bytes) {
-  await writeFile(path,'');
-  pretend.set(path,bytes);
-}
+import test from 'node:test';
+import {placeholder} from './gpu-placeholder.mjs';
 import assert from 'node:assert/strict';
 import {createHash} from 'node:crypto';
 import {once} from 'node:events';
@@ -344,6 +326,7 @@ test('the coordinator sends single layer files and nothing that the worker alrea
   await assert.rejects(sendLayerFiles(null,null,dir,{profile:'iq2',parts:[1],index}),/license/);
   await writeFile(join(dir,license),text);
   const size=parts=>sum(parts.map(i=>index.layers[i].bytes));
+  await assert.rejects(run([20,21],{tail:true}),/Unexpected tail transfer/);
   await assert.rejects(run([20,21],{assigned:[21]}),/assigned layers/);
   await assert.rejects(run([21],{assigned:[20,21]}),/assigned layers/);
   assert.deepEqual(await run([20,21]),{parts:[20,21],transferredBytes:size([20,21]),reusedBytes:0});
@@ -531,7 +514,7 @@ test('a new worker with three cards gets exactly its assigned layers, then only 
   assert.deepEqual(l.sent[1][1],all.slice(3));
   await limit(l.join('box',{'sync-only':true,'full-cache':true}),deadline);
   assert.deepEqual(l.sent[2][1],all);
-  await assert.rejects(l.join('box',{'sync-only':true,layers:'4-20'}),/--layers/);
+  await assert.rejects(l.join('box',{'sync-only':true,layers:'20-4'}),/--layers/);
   // A run on verified files places any split over all four cards.
   const job=limit(l.join('box',{'cache-only':true,'allow-inference':true}),deadline);
   for(let i=0;(await l.status())[0].status!=='ready';i++) {assert.ok(i<300);await pause(20);}

@@ -39,6 +39,8 @@ const help=[
   '  --worker --profile mxfp4 --auto-gpus --cache-only --resident --allow-inference --tail',
   '  --auto-gpus lets an enrolled Linux host change the GPU list between requests. Omit it to keep the enrolled list.',
   '  run CODE --tokens 16384 [--output-tokens 2-4096] [--extended-handover] --out FILE [--reference FILE] [--pipeline 1-16|auto] [--rows 8|16|auto] [--draft adaptive|fixed|fixed-3..7|cost|marginal|history|extend|ahead[-F-N] | --replay-prefix FILE] [--return full|head] [--warm-up | --no-warm-up]',
+  '  run without CODE plans over all ready machines: which take part, in which order, and the layers of each. --with CODE forces one in, --without CODE leaves one out, both repeatable.',
+  '  Every machine beside the coordinator needs layer files and this release for a session of three or more. A machine that would only slow the output stays unused, and the reason is shown.',
   '  Windows run and execute default to warm-up, --pipeline '+defaultGpuPipeline+' and --rows auto (16 prompt tokens per batch, 8 for large contexts or legacy registered workers).',
   '  Drafting defaults to --draft '+defaultGpuPolicy+' in a seven-slot session, or fixed (3) with older registered workers. Release to change the rollback window.',
   '  Registered runs accept --draft fixed-3 through fixed-7, cost, marginal, history or extend on a seven-slot session.',
@@ -56,7 +58,7 @@ const help=[
   '  --server, --join, --worker accept --no-report. Then neither site sends timings.',
   '  Direct sites must agree on --rows and --draft. Use --rows 8 --draft fixed with an older direct worker.',
   layerHelp,
-  '  --worker, --join accept --layers FIRST-28 to keep that range here instead of the planned one. --full-cache keeps all 28.',
+  '  --worker, --join accept --layers FIRST-LAST to keep that range here instead of the planned one. --full-cache keeps all 28.',
   '  --windows-device and --linux-devices are older names of --coordinator-device and --worker-devices. They say nothing about the operating system.',
   '  Before its first session a native card runs a short self-test, unless this release was tested with the same card, driver version and library. The result is kept in --state.',
   '  --coordinator-device Vulkan0,Vulkan1 uses more coordinator GPUs. The first one also runs the decoder. Needs layer files on both sites.',
@@ -107,13 +109,13 @@ async function main([command,...args]) {
     '--server':['layer-ms','wan-format','lan-format','bind-internal','bind-external','local-peer','internet-peer','no-report','backend','experts','bind','port','profile','vram-limit','model-dir','head','windows-device','state'],
     '--join':['bind-internal','bind-external','local-peer','internet-peer','no-report','backend','experts','port','hostname','pin','linux-devices','profile','vram-limit','model-dir','state','layers','sync-only','allow-inference'],
     '--worker':['auto-gpus','layers','bind-internal','bind-external','local-peer','internet-peer','no-report','backend','experts','tail','full-cache','resident','cache-only','layer-ms','profile','vram-limit','model-dir','state','sync-only','allow-inference'],
-    run:['wan-format','lan-format','return','tokens','output-tokens','extended-handover','replay-prefix','out','reference','pipeline','rows','draft','warm-up','no-warm-up','state'],watch:['state'],list:['state'],stop:['state'],
+    run:['wan-format','lan-format','return','tokens','output-tokens','extended-handover','replay-prefix','out','reference','pipeline','rows','draft','warm-up','no-warm-up','with','without','state'],watch:['state'],list:['state'],stop:['state'],
     release:['state'],approve:['state'],deny:['state'],revoke:['state'],
     check:['config','tokens','output-tokens','pipeline','rows','draft'],describe:['config','tokens','output-tokens','pipeline','rows','draft'],execute:['config','tokens','output-tokens','out','reference','pipeline','rows','draft','warm-up','no-warm-up']
   };
   if(!Object.hasOwn(commands,command)) throw Error('Unknown command. Run --help');
   const files=command==='report',positional=files||['--join','release','approve','deny','revoke','run'].includes(command);
-  const options=Object.fromEntries(commands[command].map(k=>[k,{type:['auto-gpus','extended-handover','tail','full-cache','sync-only','allow-inference','warm-up','no-warm-up','cache-only','resident','no-report','compare','json'].includes(k)?'boolean':'string',multiple:['local-peer','internet-peer'].includes(k)}]));
+  const options=Object.fromEntries(commands[command].map(k=>[k,{type:['auto-gpus','extended-handover','tail','full-cache','sync-only','allow-inference','warm-up','no-warm-up','cache-only','resident','no-report','compare','json'].includes(k)?'boolean':'string',multiple:['local-peer','internet-peer','with','without'].includes(k)}]));
   // The older names stand for the two roles, not for an operating system.
   for(const [alias,key] of Object.entries(roleNames)) if(options[key]) options[alias]=options[key];
   const {values:v,positionals}=parseArgs({args,options,allowPositionals:positional});
@@ -123,7 +125,8 @@ async function main([command,...args]) {
     delete v[alias];
   }
   if(files) return console.log(await reportMain({files:positionals.map(f=>resolve(f)),dir:join(resolve(v.state??defaultState),'reports'),json:v.json,compare:v.compare}));
-  if(positionals.length!==Number(positional)) throw Error('Expected a single '+(command==='--join'?'hostname':'worker code'));
+  // A run without a code chooses among all ready machines.
+  if(positionals.length!==Number(positional)&&!(command==='run'&&!positionals.length)) throw Error('Expected a single '+(command==='--join'?'hostname':'worker code'));
   if(v['warm-up']&&v['no-warm-up']) throw Error('Choose one warm-up setting');
   if(command!=='run'&&v.draft!==undefined) gpuDraftSelection(v.draft);
   if(command==='--server') {
@@ -146,7 +149,7 @@ async function main([command,...args]) {
     }
   }
   const id=positionals[0]?.toLowerCase();
-  const result=await control(state,{command,id,tokens:v.tokens&&Number(v.tokens),pipeline:v.pipeline,rows:v.rows,warmup:v['no-warm-up']?false:v['warm-up'],
+  const result=await control(state,{command,id,with:v.with?.map(x=>x.toLowerCase()),without:v.without?.map(x=>x.toLowerCase()),tokens:v.tokens&&Number(v.tokens),pipeline:v.pipeline,rows:v.rows,warmup:v['no-warm-up']?false:v['warm-up'],
     returnMode:v.return,wanFormat:v['wan-format'],lanFormat:v['lan-format'],...experiment(v.draft,v['replay-prefix']&&resolve(v['replay-prefix'])),extendedHandover:v['extended-handover'],outputTokens:v['output-tokens']===undefined?undefined:Number(v['output-tokens']),
     out:v.out&&resolve(v.out),reference:v.reference&&resolve(v.reference)});
   console.log(typeof result==='string'?result:JSON.stringify(result,null,2));

@@ -479,7 +479,7 @@ export function compare(a,b) {
 // existing analysis can read it: node tools/gpu-telemetry.mjs --run FILE.
 export function timingLines(report) {
   const [main,other]=[report.sites.find(p=>p.role==='coordinator'),report.sites.find(p=>p.site===1)];
-  if(!report.complete||report.sites.length!==2||!main||!other) throw Error('Expected a complete report of two sites');
+  if(!report.complete||report.sites.length!==2||!main||!other) throw Error('Expected a complete report of two sites. A longer chain is in the report itself');
   if([main,other].some(p=>!p.batches||p.batches.omitted))
     throw Error('Expected all batches for timing export');
   const id='MOENET_GPU_TIMING_ID '+report.id.repeat(2);

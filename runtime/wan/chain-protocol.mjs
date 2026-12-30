@@ -63,6 +63,7 @@ function rate(mbps) {
 // Sessions with one file per layer name the box of every worker. The boxes form
 // a chain, so the workers of a box are adjacent and hold consecutive layers.
 export const layerSession=owners=>Array.isArray(owners)&&owners.some(o=>o?.box!==undefined);
+export const lastBox=owners=>owners.at(-1).box??1;
 export const boxOwners=(owners,box)=>owners.filter((o,i)=>(o.box??Number(i>0))===box);
 function validateBoxes(owners) {
   const devices=new Map();
@@ -118,7 +119,7 @@ export function validateGroups(owners,profile) {
     throw Error('Linux GPU workers must use distinct devices');
 }
 
-function groupedHello(manifest,owners,nonce) {
+function groupedHello(manifest,owners,nonce,box) {
   validateGroups(owners,targetByHash(manifest.modelSha256).id);
   const layers=layerSession(owners);
   if(layers!==isLayerIndex(manifest)) throw Error('Layer files and worker assignment do not match');
@@ -141,6 +142,13 @@ function groupedHello(manifest,owners,nonce) {
   if(maxDraft!==3) roles.push({maxDraft});
   if(owners[0].returnHead) roles.push({returnHead:true});
   if(owners[0].sendAhead) roles.push({sendAhead:true});
+  // A longer chain also names the box that is addressed, and how frames get
+  // from each box to the next one. `relay` means through the coordinator.
+  const boxes=lastBox(owners);
+  if(boxes>1) {
+    if(!Number.isInteger(box)||box<1||box>boxes) throw Error('Invalid GPU box');
+    roles.push({hops:Array(boxes-1).fill('relay'),box});
+  }
   createHash('sha256').update(JSON.stringify(roles)).digest().copy(b,56);
   // Zero means 8 rows and at most 8 batches in flight, as in alpha.8.
   const {rows=0,depth=0}=owners[0];
@@ -149,11 +157,11 @@ function groupedHello(manifest,owners,nonce) {
   return b;
 }
 
-export function gpuHello(manifest,owners) {
-  return groupedHello(manifest,owners,randomBytes(16));
+export function gpuHello(manifest,owners,box=1,nonce=randomBytes(16)) {
+  return groupedHello(manifest,owners,nonce,box);
 }
 
-export function verifyGpuHello(b,manifest,owners) {
+export function verifyGpuHello(b,manifest,owners,box=1) {
   if(!Buffer.isBuffer(b)||b.length!==helloBytes||b.subarray(8,24).every(v=>v===0))
     throw Error('Malformed GPU site hello');
   const {rows=defaultRows,depth=legacyPipeline}=owners[0];
@@ -161,7 +169,7 @@ export function verifyGpuHello(b,manifest,owners) {
   if(theirs[0]!==rows||theirs[1]!==depth)
     throw Error('The coordinator uses '+theirs[0]+' rows and up to '+theirs[1]+' batches in flight, this site '+
       rows+' and '+depth+'. Set the same --rows and --pipeline on both sites');
-  if(!b.equals(groupedHello(manifest,owners,b.subarray(8,24))))
+  if(!b.equals(groupedHello(manifest,owners,b.subarray(8,24),box)))
     throw Error('GPU site deployment or stage mismatch');
 }
 
