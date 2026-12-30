@@ -315,11 +315,18 @@ export async function joinFlash({state=defaultState,config,snapshot,options,keep
   const stop=()=>path?.shared&&path.abort?path.abort(Error('GPU run stopped')):path?.socket.destroy();
   signal?.addEventListener('abort',stop);
   const recorder=reports?flashReporter(resolve(state),false,true,log):undefined;
-  async function register() {
-    const {socket,read}=await dial({host,port},pin,await credentials(join(state,'worker-tls'),'linux'),false,undefined,undefined,flashAlpn).catch(cause=>{
-      throw /application.protocol/i.test(cause.message+cause.code)?Error('The coordinator does not support Flash on its registration port',{cause}):cause;
-    });
+  async function register(until=signal) {
+    // While reconnecting, path still names the previous connection. Cancel the
+    // new socket even in TLS setup, before the first registration reply arrives.
+    const keys=await credentials(join(state,'worker-tls'),'linux');
+    until?.throwIfAborted();
+    const pending=new AbortController(),cancel=()=>pending.abort();
+    until?.addEventListener('abort',cancel,{once:true});
+    let socket,read;
     try {
+      ({socket,read}=await dial({host,port,signal:pending.signal},pin,keys,false,undefined,undefined,flashAlpn).catch(cause=>{
+        throw /application.protocol/i.test(cause.message+cause.code)?Error('The coordinator does not support Flash on its registration port',{cause}):cause;
+      }));
       ownMarks??=await marks({boundCards:session.sites[1].cards},pin);
       closed++;
       await put(socket,{id:workerId(request),site:config.site,fingerprint:session.fingerprint,version:1,marks:ownMarks,...(recorder&&{report:1})});
@@ -327,7 +334,7 @@ export async function joinFlash({state=defaultState,config,snapshot,options,keep
       closed=0;
       if(accepted!==true) throw Error('Refused by the coordinator. '+String(reason??'').slice(0,300));
       const link=await classifyLink(socket,read,{bindings:{},peers:await operatorPeers(state,{})},[pin,pin.slice(0,16)],false);
-      if(ended()) throw Error('Stopped');
+      until?.throwIfAborted();
       log('Link to the coordinator: '+describeLink(link)+'.'+(idleFrom===undefined?' Loading the cards.':''));
       path=enrolledLink({socket,read,link,beat,beating,shared:Boolean(recorder)&&report===1,ready:async()=>{
         await put(socket,{ready:true});
@@ -337,17 +344,17 @@ export async function joinFlash({state=defaultState,config,snapshot,options,keep
       }});
       path.recorder=recorder;
       return path;
-    } catch(e) {socket.destroy();throw e;}
+    } catch(e) {socket?.destroy();throw e;}
+    finally {until?.removeEventListener('abort',cancel);}
   }
   async function again({result,failure},broken) {
-    if(path.begun) {
-      idleFrom=performance.now();
-      recorder?.set({request:++requests+1,reused:true});
-    }
+    if(path.begun||idleFrom===undefined) idleFrom=performance.now();
+    if(path.begun) recorder?.set({request:++requests+1,reused:true});
     if(result) {
       finished++;
       // A full disk is no reason to unload the cards.
-      await onResult?.(result,finished).catch(e=>log('No report for request '+finished+'. '+format(e)));
+      try {await onResult?.(result,finished);}
+      catch(e) {log('No report for request '+finished+'. '+format(e));}
     }
     if(ended()) return;
     if(failure?.final) {
@@ -356,19 +363,19 @@ export async function joinFlash({state=defaultState,config,snapshot,options,keep
       released=true;
       return;
     }
-    const expired=()=>performance.now()-idleFrom>=waitMs;
-    if(!expired()) log((result?'Finished request '+finished+'.':'The connection to the coordinator ended. '+format(failure)+'.')+' The cards stay loaded. Registering again.');
-    const until=AbortSignal.any([broken,...(signal?[signal]:[])]);
+    const left=Math.max(0,Math.ceil(idleFrom+waitMs-performance.now()));
+    if(left) log((result?'Finished request '+finished+'.':'The connection to the coordinator ended. '+format(failure)+'.')+' The cards stay loaded. Registering again.');
+    const timeout=AbortSignal.timeout(left),until=AbortSignal.any([broken,timeout,...(signal?[signal]:[])]);
     let said;
     for(let wait=result?0:retryMs;;wait=Math.min(Math.max(retryMs,2*wait),15*retryMs)) {
       await pause(wait,undefined,{signal:until}).catch(()=>{});
-      if(until.aborted) return;
-      if(expired()) {
+      if(ended()||broken.aborted) return;
+      if(timeout.aborted||performance.now()-idleFrom>=waitMs) {
         log('No request for '+Math.round(waitMs/60000)+' minutes. Unloading the cards.');
         return;
       }
-      try {return await register();} catch(e) {
-        if(until.aborted) return;
+      try {return await register(until);} catch(e) {
+        if(until.aborted) continue;
         // Connected and closed without an answer: this enrollment is no longer valid.
         if(closed>=5) throw Error('The coordinator no longer accepts this worker',{cause:e});
         const now=format(e);
@@ -783,14 +790,13 @@ export async function startServer(opts,{modelRoot=join(home,'models','phase0'),s
     if(command==='revoke') {
       members.delete(id);
       live.get(id)?.socket.destroy();
-      void flash.drop(id,'revoked');
-      await save(file,{request:m.request,revoked:true});
+      await Promise.all([flash.drop(id,'revoked'),save(file,{request:m.request,revoked:true})]);
       return 'Revoked '+id;
     }
     if(command==='release') {
       if(flash.has(id)) {
         if(flash.status().some(w=>w.id===id&&w.status==='running')) throw Error('Flash session is running');
-        void flash.drop(id,'released');
+        await flash.drop(id,'released');
         return 'Releasing Flash worker '+id;
       }
       const current=live.get(id);

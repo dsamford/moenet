@@ -192,6 +192,7 @@ export function flashDesk({put,get,prove,classify,busy,beat,beating,run,log,load
       // Apply a single deadline to the whole confirmation, even on a busy link.
       const confirmation=await limit(get(read,loadTimeoutMs),loadTimeoutMs);
       entry.path.signal.throwIfAborted();
+      if(entry.status!=='loading') throw Error('Flash worker is leaving');
       if(confirmation.ready!==true) throw Error('Missing Flash confirmation');
       entry.status='ready';
       log('Flash worker '+id+' is ready for route '+fingerprint);
@@ -210,6 +211,7 @@ export function flashDesk({put,get,prove,classify,busy,beat,beating,run,log,load
       (config.worker===undefined||e.id===config.worker));
     if(!found.length) throw Error('No enrolled worker waits with this Flash route');
     if(found.length>1) throw Error('Several workers wait with this Flash route. Name one as "worker": '+found.map(e=>e.id).join(', '));
+    if(found[0].status==='leaving') throw Error('Flash worker is leaving');
     if(found[0].status!=='ready') throw Error('Worker '+found[0].id+' is still loading its cards');
     return found[0];
   }
@@ -226,14 +228,19 @@ export function flashDesk({put,get,prove,classify,busy,beat,beating,run,log,load
     } catch(e) {
       // A mistake on this side before the handshake doesn't cost the worker its
       // loaded cards. Afterwards the connection is closed and it has to return.
-      if(!entry.socket.destroyed&&!entry.path.used) entry.status='ready';
+      if(entry.status==='running'&&!entry.socket.destroyed&&!entry.path.used) entry.status='ready';
       throw e;
     } finally {await recorder?.close();}
   }
   async function drop(id,code) {
     const entry=waiting.get(id);
-    if(entry?.path) await entry.path.leave(code);
-    else entry?.socket.destroy();
+    if(!entry) return;
+    // Withdraw admission synchronously, including a pick waiting for its report
+    // file to open. Keep the reservation until the TLS close has finished.
+    entry.status='leaving';
+    if(entry.path) await entry.path.leave(code);
+    else entry.socket.destroy();
+    entry.done.resolve();
   }
   return {worker,pick,start,has:id=>waiting.has(id),drop,
     leave:code=>Promise.all(Array.from(waiting.keys(),id=>drop(id,code))),
