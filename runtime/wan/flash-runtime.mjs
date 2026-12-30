@@ -284,9 +284,11 @@ export function flashCoverage(report,session,prefixCheck) {
 
 // An authenticated local pipe connects the Windows decoder to its local
 // worker. Its input is tokenized only by the coordinator, never a remote peer.
-async function decode(config,session,manifest,links,stages,local,budgets,binding) {
+// `connect` reaches the next site. That waits until the decoder and draft model are
+// loaded and fit. Without it this is a load check.
+async function decode(config,session,manifest,connect,stages,local,budgets,binding) {
   const {prompt,outputTokens,decoderBin,modelDir}=config;
-  const loadOnly=links===null;
+  const loadOnly=connect===null;
   const prefixCheck=loadOnly?undefined:flashPrefix(config,session.context);
   if(process.platform!=='win32'||!decoderBin||(!loadOnly&&(typeof prompt!=='string'||!prompt.trim()||
      /[\r\n\0]/.test(prompt)||Buffer.byteLength(prompt)>16*2**20||
@@ -298,6 +300,8 @@ async function decode(config,session,manifest,links,stages,local,budgets,binding
   let decoder,connection;
   const result=Promise.withResolvers();
   result.promise.catch(()=>{});
+  const joined=Promise.withResolvers();
+  joined.promise.catch(()=>{});
   const server=createServer({allowHalfOpen:true},async socket=>{
     if(connection) return socket.destroy();
     connection=socket;
@@ -306,7 +310,8 @@ async function decode(config,session,manifest,links,stages,local,budgets,binding
       // The key and first native header may arrive in the same pipe read.
       const readUp=flashPipeReader(socket);
       if(!timingSafeEqual(await limit(readUp(32),30000),Buffer.from(key))) throw Error('Bad Flash pipe identity');
-      result.resolve(await serveFlashHop(session,0,{...links,readUp},stages,{pipe:socket}));
+      const {links,active}=await joined.promise;
+      result.resolve(await serveFlashHop(active,0,{...links,readUp},stages,{pipe:socket}));
     } catch(e) {socket.destroy();result.reject(e);}
   });
   server.on('error',e=>result.reject(e));
@@ -320,6 +325,7 @@ async function decode(config,session,manifest,links,stages,local,budgets,binding
     allocations[0].computeBytes=decoder.computeBytes;
     allocations[0].mtpRows=decoder.mtpRows;
     if(loadOnly) return {allocations};
+    joined.resolve(await connect());
     const report=await Promise.race([decoder.run('flash',outputTokens,session.mtpDepth,{}),
       result.promise.then(()=>{throw Error('Flash decoder pipe closed early');})]);
     await decoder.close();decoder=undefined;
@@ -327,7 +333,7 @@ async function decode(config,session,manifest,links,stages,local,budgets,binding
     if(route.frames!==Math.ceil(report.promptTokens/session.rows)+report.steps.length)
       throw Error('Incomplete Flash prefill or generation frame count');
     return {report,route,allocations,coverage:flashCoverage(report,session,prefixCheck)};
-  } finally {connection?.destroy();if(server.listening) server.close();await decoder?.close();}
+  } finally {joined.reject(Error('Flash decoder closed'));connection?.destroy();if(server.listening) server.close();await decoder?.close();}
 }
 
 // A capacity run that ended early. Its report is still worth reading.
@@ -344,8 +350,7 @@ export async function runFlashSite(config,snapshot,options,{path,loadOnly=false,
   const local=plan.devices.filter(d=>d.site===config.site);
   if(path) {
     if(session.sites.length!==2||config.listen||config.next) throw Error('An enrolled Flash route has two sites and no TLS endpoints of its own');
-  } else if(!loadOnly&&typeof session.format!=='string') throw Error('Only the registration port measures its link. Set one "format" for this route');
-  else if(!loadOnly&&(Boolean(config.listen)!==(index>0)||Boolean(config.next)!==(index+1<session.sites.length)))
+  } else if(!loadOnly&&(Boolean(config.listen)!==(index>0)||Boolean(config.next)!==(index+1<session.sites.length)))
     throw Error('Incorrect TLS endpoints for this position');
   for(const peer of loadOnly?[]:[config.listen,config.next]) {
     if(/^(linux|coordinator)\.moenet\.test$/i.test(peer?.clientName??peer?.servername)&&!peer.peerSha256)
@@ -357,7 +362,7 @@ export async function runFlashSite(config,snapshot,options,{path,loadOnly=false,
   const binding=index===0?flashDecoderBinding(local[0],gpus):undefined;
   const specs=local.map(d=>flashStageSpec(plan,session,d,workers,manifest,config.modelDir,config.threads));
   const stages=[];
-  let listener,up,down,result;
+  let listener,up,down,active,result;
   try {
     // Start from the tail. Only open a listener after all local GPUs are ready.
     for(const [i,spec] of specs.entries()) {
@@ -369,7 +374,7 @@ export async function runFlashSite(config,snapshot,options,{path,loadOnly=false,
     if(loadOnly) {
       // Exercise the real startup and memory checks without contacting a
       // neighbour, registering a listener or passing any token to the model.
-      result=index===0?await decode(config,session,manifest,null,stages,local,budgets,binding):{allocations};
+      result=index===0?await drive(config,session,manifest,null,stages,local,budgets,binding):{allocations};
       return {...result,loadOnly:true,context:session.context,mtpDepth:session.mtpDepth,
         fingerprint:session.fingerprint,transferredBytes:0};
     }
@@ -383,16 +388,22 @@ export async function runFlashSite(config,snapshot,options,{path,loadOnly=false,
       console.error('Flash site listening for its authenticated predecessor');
       up=await limit(listener.accept(),3600000);
     }
-    if(config.next) down=await dialChain(config.next);
-    if(path) {
-      await path.ready?.();
-      path.used=true;
-      if(index) up=path.socket;else down=path.socket;
-    }
-    const links=await flashHandshake(session,index,up,down,...(path?[index?flashWaitMs:undefined,()=>path.read]:[]));
-    const active=path?flashLinkSession(session,path.kind):session;
-    result=index===0?await drive(config,active,manifest,links,stages,local,budgets,binding):
-      {allocations,route:await serveFlashHop(active,index,links,stages)};
+    const connect=async()=>{
+      if(path) {
+        await path.ready?.();
+        path.used=true;
+        if(index) up=path.socket;else down=path.socket;
+      } else if(config.next) down=await dialChain(config.next);
+      const links=await flashHandshake(session,index,up,down,...(path?[index?flashWaitMs:undefined,()=>path.read]:[]));
+      // Nobody measures a private link, so both ends keep the exact values there.
+      active=path?flashLinkSession(session,path.kind):typeof session.format==='string'?session:{...session,format:'float32'};
+      if(!path&&active!==session) console.error('Private link without a fixed format. Using float32');
+      return {links,active};
+    };
+    if(index) {
+      const {links}=await connect();
+      result={allocations,route:await serveFlashHop(active,index,links,stages)};
+    } else result=await drive(config,session,manifest,connect,stages,local,budgets,binding);
     if(path) {
       const {class:kind,reason,rttMs}=path.link;
       result.link={class:kind,reason,rttMs,format:active.format};

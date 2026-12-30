@@ -6,8 +6,8 @@ import {placeholder} from './gpu-placeholder.mjs';
 import assert from 'node:assert/strict';
 import {createHash} from 'node:crypto';
 import {once} from 'node:events';
-import {mkdir,mkdtemp,readFile,rm,writeFile} from 'node:fs/promises';
-import {createConnection,createServer} from 'node:net';
+import {cp,mkdir,mkdtemp,readFile,rm,writeFile} from 'node:fs/promises';
+import {createConnection,createServer,Server,Socket} from 'node:net';
 import {tmpdir} from 'node:os';
 import {join} from 'node:path';
 import {connect as connectTls} from 'node:tls';
@@ -642,7 +642,11 @@ function flashParts(calls,fault={}) {
       return {id:d.id,memory:{weights:1,cache:1,scratch:1,host:1},close:async()=>{calls.push(name+' closes '+d.deviceId);return 0;},
         async forward(b,{seq,pos,rows}) {assert.ok(Math.abs(b.readFloatLE(16)-seq-d.firstLayer+1)<.01);return frame(seq,pos,rows,d.tail,seq+d.lastLayer);}};
     },
-    async drive(_config,session,_manifest,links,stages) {
+    async drive(_config,_session,_manifest,connect,stages) {
+      calls.push('coordinator loads the decoder');
+      if(connect===null) return {allocations:[1]};
+      await fault.admit?.();
+      const {links,active:session}=await connect();
       await fault.drive?.();
       const pair=duplexPair({allowHalfOpen:true});
       for(const s of pair) s.on('error',()=>{});
@@ -697,12 +701,22 @@ test('Nano and Flash take turns on one server, port and enrollment, without a re
     return {job};
   };
   let {job}=await nano(1);
-  const flash=l.worker();
-  await l.ready();
+  // Neither side lets Flash in beside a loaded Nano session. No card is opened.
+  await cp(join(l.root,'one'),join(l.root,'copy'),{recursive:true,filter:f=>!/worker\.lock$/.test(f)});
+  await assert.rejects(l.worker(),/already runs a Nano worker.*Release the Nano session first/);
+  await assert.rejects(l.worker({},'copy'),/Refused by the coordinator. Release the Nano session first/);
   await assert.rejects(l.runFlash(),/Release the loaded session/);
+  assert.deepEqual(l.calls,[]);
   await control(l.state,{command:'release',id:l.id});
   await limit(job,15000);
   await l.until(l.id,'offline');
+  const flash=l.worker();
+  await l.ready();
+  // And the other way round.
+  await assert.rejects(l.start('one'),/already runs a Flash worker/);
+  await assert.rejects(l.start('copy',{...resident,'model-dir':l.place('one')}),/waits with a Flash route/);
+  await assert.rejects(l.run(3,{id:l.id}),/waits with a Flash route/);
+  await assert.rejects(l.run(3,{with:[l.id]}),/waits with a Flash route/);
   const report=await l.runFlash();
   const theirs=await limit(flash,15000);
   await l.logged(/Finished Flash session/);
@@ -717,17 +731,61 @@ test('Nano and Flash take turns on one server, port and enrollment, without a re
   await limit(job,15000);
 });
 
+test('no Flash start while the coordinator holds a Nano session with another worker',async t=>{
+  const l=await flashLab(t),two=await l.enroll('two');
+  await files(l.place('two'),all);
+  const nano=l.start('two'),flash=l.worker();
+  await l.ready();
+  await l.until(two,'ready');
+  await l.run(1,{id:two});
+  await assert.rejects(l.runFlash(),/Release the loaded session/);
+  await l.until(two,'resident');
+  await assert.rejects(l.runFlash(),/Release the loaded session/);
+  assert.ok(!l.calls.some(c=>/^coordinator/.test(c)));
+  await control(l.state,{command:'release',id:two});
+  await limit(nano,15000);
+  await l.runFlash();
+  assert.equal((await limit(flash,15000)).route.frames,4);
+});
+
+test('of Nano and Flash that arrive at once, one gets the worker',async t=>{
+  let hold;
+  const l=await flashLab(t,{verify:()=>hold.promise});
+  await files(l.place('one'),all);
+  for(let i=0;i<8;i++) {
+    hold=Promise.withResolvers();
+    // With the same folder the lock decides, with a copy of it only the server.
+    const name=i%2?'copy':'one';
+    if(name==='copy') await cp(join(l.root,'one'),join(l.root,'copy'),{recursive:true,force:true});
+    const nano=()=>l.start(name,{...resident,'model-dir':l.place('one')}),flash=()=>l.worker();
+    const jobs=i%4<2?[nano(),flash()]:[flash(),nano()].reverse();
+    const won=()=>[l.status(l.id)?.status==='ready',Boolean(l.server.status().flash)];
+    const lost=await Promise.any(jobs.map((job,k)=>job.then(()=>k,()=>k)));
+    for(let n=0;n<500&&!won().some(Boolean);n++) await delay(10);
+    assert.deepEqual(won(),[lost===1,lost===0],'round '+i);
+    assert.match(await jobs[lost].then(()=>'',e=>e.message),/already runs a|Release the Nano session first|waits with a Flash route/);
+    for(const s of l.server.status().flash??[]) assert.equal(s.status,'loading');
+    if(lost===1) {
+      await l.run(i,{id:l.id});
+      await l.until(l.id,'resident');
+      await control(l.state,{command:'release',id:l.id});
+    } else hold.reject(Error('Enough'));
+    await jobs[1-lost].catch(()=>{});
+    for(let n=0;n<500&&won().some(Boolean);n++) await delay(10);
+  }
+});
+
 test('Flash needs an approval on each side and an enrolled worker, and Nano waits for it',async t=>{
   const pause=Promise.withResolvers();
-  let short=true;
-  const l=await flashLab(t,{pause:()=>pause.promise,short:name=>name==='coordinator'&&short});
+  let short=true,refuse=true;
+  const l=await flashLab(t,{admit:()=>{if(refuse) throw Error('Missing Flash decoder memory evidence');},pause:()=>pause.promise,short:name=>name==='coordinator'&&short});
   await assert.rejects(l.worker({approvedFingerprint:'0'.repeat(64)}),/not approved/);
   await assert.rejects(l.worker({},'stranger'),/Enroll this machine first/);
   await assert.rejects(l.runFlash(),/No enrolled worker waits/);
   assert.deepEqual(l.calls,[]);
   const job=l.worker();
   await l.ready();
-  await assert.rejects(l.worker(),/EOF|closed|reset/i);
+  await assert.rejects(l.worker(),/already runs a Flash worker/);
   await l.save({approvedFingerprint:undefined});
   await assert.rejects(l.runFlash(),/not approved/);
   await l.save({worker:'0'.repeat(16)});
@@ -737,8 +795,19 @@ test('Flash needs an approval on each side and an enrolled worker, and Nano wait
   await l.runFlash();
   await l.logged(/Flash session failed. Replan Flash for changed memory/);
   await l.ready();
-  assert.equal(l.calls.filter(c=>/^lab closes/.test(c)).length,0);
+  assert.ok(!l.calls.includes('coordinator loads the decoder'));
+  // So are a wrong output budget and a decoder that doesn't fit with its draft model.
+  await l.save({worker:l.id,outputTokens:3,fillContextFromPrefix:true});
+  await l.runFlash();
+  await l.logged(/Flash session failed. Invalid Flash output budget/);
+  await l.ready();
   short=false;
+  await l.save({worker:l.id});
+  await l.runFlash();
+  await l.logged(/Flash session failed. Missing Flash decoder memory evidence/);
+  await l.ready();
+  assert.equal(l.calls.filter(c=>/^lab closes/.test(c)).length,0);
+  refuse=false;
   // The connection carries signs of life while the decoder has nothing to send.
   const report=await l.runFlash();
   await l.ready('running');
@@ -785,19 +854,26 @@ test('the class of the link picks the Flash format, and one fixed format stays',
   assert.deepEqual((await limit(job,15000)).link.format,'bf16');
 });
 
-test('a load check needs no connection, and a private chain keeps its own rules',async t=>{
+test('a load check opens no connection, and a private chain keeps its own rules',async t=>{
   t.mock.method(console,'error',()=>{});
-  const calls=[],parts=flashParts(calls)('lab'),config={site:'lab',coordinator:false,modelDir:'local'};
+  const calls=[],parts=flashParts(calls),config={site:'lab',coordinator:false,modelDir:'local'};
+  const listen={host,port:1,clientName:'coordinator.moenet.test'},next={host,port:1,servername:'linux.moenet.test'};
   const options={epoch:1,manifestSha256:'c'.repeat(64),formats:{wan:'int8',lan:'float32'}};
-  const loaded=await runFlashSite(config,flashSnapshot,options,{...parts,loadOnly:true});
+  const opened=[];
+  const guards=[t.mock.method(Socket.prototype,'connect',()=>{opened.push('connect');throw Error('No connection');}),
+    t.mock.method(Server.prototype,'listen',()=>{opened.push('listen');throw Error('No listener');})];
+  const loaded=await runFlashSite({...config,listen},flashSnapshot,options,{...parts('lab'),loadOnly:true});
   assert.deepEqual([loaded.loadOnly,loaded.allocations.length,loaded.transferredBytes],[true,10,0]);
-  assert.equal(calls.filter(c=>/closes/.test(c)).length,10);
+  const first=await runFlashSite({site:'coordinator',coordinator:true,modelDir:'local',next},flashSnapshot,options,{...parts('coordinator'),loadOnly:true});
+  assert.deepEqual([first.loadOnly,first.allocations],[true,[1]]);
+  assert.deepEqual(opened,[]);
+  for(const g of guards) g.mock.restore();
+  assert.equal(calls.filter(c=>/closes/.test(c)).length,11);
   calls.length=0;
-  const listen={host,port:1,clientName:'coordinator.moenet.test'};
-  await assert.rejects(runFlashSite({...config,listen},flashSnapshot,options,parts),/Only the registration port measures/);
-  const fixed={epoch:1,manifestSha256:'c'.repeat(64),format:'float32'};
-  await assert.rejects(runFlashSite(config,flashSnapshot,fixed,parts),/Incorrect TLS endpoints/);
-  await assert.rejects(runFlashSite({...config,listen},flashSnapshot,fixed,parts),/Pin the exact Flash peer certificate/);
+  for(const o of [options,{epoch:1,manifestSha256:'c'.repeat(64),format:'float32'}]) {
+    await assert.rejects(runFlashSite(config,flashSnapshot,o,parts('lab')),/Incorrect TLS endpoints/);
+    await assert.rejects(runFlashSite({...config,listen},flashSnapshot,o,parts('lab')),/Pin the exact Flash peer certificate/);
+  }
   assert.deepEqual(calls,[]);
 });
 

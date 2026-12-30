@@ -114,7 +114,7 @@ The `settings.json` file specifies a positive `epoch`, total context and the SHA
 }
 ~~~
 
-Link formats work as for Nano. Without `"format"` in the settings, `assemble` takes `--wan-format` (default `int8`) and `--lan-format` (default `float32`). Both are part of the fingerprint, and the measured class of the link picks one of them. Add `--wan-format float32` for a first correctness run. A `"format"` in the settings applies to every link, and a chain with its own TLS endpoints requires it.
+Link formats work as for Nano. Without `"format"` in the settings, `assemble` takes `--wan-format` (default `int8`) and `--lan-format` (default `float32`). Both are part of the fingerprint, and the measured class of the link picks one of them. Add `--wan-format float32` for a first correctness run. A `"format"` in the settings applies to every link. Private links with their own TLS endpoints are not measured and use `float32` unless `"format"` is set. For three or more sites `assemble` always writes one fixed format, by default `float32`, and refuses the two options.
 
 Share the immutable `route.json` privately. The plan lists the participating sites, shard filenames, estimated allocations, expert ranges and fingerprint. Only those sites participate. On a membership or memory change, collect fresh probes, increment the epoch and recompute. A changed route requires new approvals. There is no in-flight migration. A disconnection ends the request. Start subsequent sessions with fresh state. 
 Each participating site extends its own local settings.
@@ -127,11 +127,11 @@ Each participating site extends its own local settings.
 
 This is the normal way for a coordinator and one worker site with any number of its GPUs. The worker dials the coordinator exactly as for Nano, with the same address, port and certificate. It opens no port, and nobody creates certificates. A machine that is not enrolled yet joins once as for Nano.
 
-1. Release a loaded Nano session. The registration server can keep running, but its version must support Flash. A new version doesn't need a new enrollment.
+1. Release a loaded Nano session and end the Nano worker on that machine. A worker can serve only one of the two at a time. The server refuses the second one, and a lock file in the worker's state folder stops it before it loads a card. The registration server can keep running, but its version must support Flash. A new version doesn't need a new enrollment.
 2. On the worker, run `node tools/flash-trial.mjs run route.json local.json --out NEW_REPORT.json`. It connects, verifies its files, loads its cards and prints `Ready. Waiting for the coordinator to start.` It waits for up to an hour.
 3. On the coordinator, run the same command with its own files while the registration server runs. The server checks the route, the approval and the free memory, loads its card and starts. The command returns at once. The server log names the finished report or the error.
 
-Add `--state DIR` on a site whose Nano state is not in the default folder. The coordinator accepts only an enrolled worker that waits with the same fingerprint and site name. If several do, set `"worker"` in its `local.json` to the 16-character worker code. Nano requests are refused while Flash runs. A mistake found on the coordinator before the handshake doesn't cost the worker its loaded cards. After a finished or interrupted session, start the worker again.
+Add `--state DIR` on a site whose Nano state is not in the default folder. The coordinator accepts only an enrolled worker that waits with the same fingerprint and site name. If several do, set `"worker"` in its `local.json` to the 16-character worker code. Nano runs are refused on a worker that waits with Flash, and everywhere while Flash runs. The coordinator checks its files, memory, decoder and draft model before it uses the connection, so a mistake there doesn't cost the worker its loaded cards. After a finished or interrupted session, start the worker again.
 
 ### Start a longer chain
 

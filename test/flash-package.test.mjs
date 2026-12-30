@@ -4,7 +4,7 @@ import {createHash} from 'node:crypto';
 import {execFile} from 'node:child_process';
 import {link,mkdir,mkdtemp,readFile,rename,rm,symlink,writeFile} from 'node:fs/promises';
 import {tmpdir} from 'node:os';
-import {dirname,join} from 'node:path';
+import {dirname,join,posix} from 'node:path';
 import {promisify} from 'node:util';
 import {smokeChecks,verifyBundle} from '../tools/verify-flash.mjs';
 
@@ -98,6 +98,24 @@ test('Flash verifier rejects injected executables, hard links and linked directo
   await rename(join(root,'runtime'),join(root,'redirected'));
   await symlink(join(root,'redirected'),join(root,'runtime'),windows?'junction':'dir');
   await assert.rejects(verify(),/regular directory/);
+});
+
+test('the listed files and their imports are enough to start the Flash command',options,async t=>{
+  const repo=new URL('../',import.meta.url),root=await mkdtemp(join(tmpdir(),'moenet-flash-files-'));
+  t.after(()=>rm(root,{recursive:true,force:true}));
+  const script=await readFile(new URL('tools/package-flash.py',repo),'utf8');
+  const todo=[...script.match(/^SOURCES = \{([^}]*)\}/m)[1].matchAll(/"([^"]+)"/g)].map(m=>m[1]),done=new Set();
+  for(const name of todo) {
+    if(done.has(name)) continue;
+    done.add(name);
+    const data=await readFile(new URL(name,repo));
+    await mkdir(dirname(join(root,name)),{recursive:true});
+    await writeFile(join(root,name),data);
+    if(name.endsWith('.mjs')) for(const [,to] of data.toString().matchAll(/(?:\bfrom\s*|\bimport\s*\(?\s*)['"](\.[^'"]+\.mjs)['"]/g))
+      todo.push(posix.join(posix.dirname(name),to));
+  }
+  const {stdout}=await promisify(execFile)(process.execPath,['tools/flash-trial.mjs','--help'],{cwd:root});
+  assert.match(stdout,/flash-trial.mjs probe/);
 });
 
 test('Flash smoke checks are limited to offline CPU, placement and CLI help',()=>{

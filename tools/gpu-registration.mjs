@@ -39,6 +39,7 @@ import {agree,describeLink,ownView,peerLists,readView,siteBindings} from '../run
 import {phaseFormats,packedFormats,peerFormats,negotiatedFormat} from '../runtime/wan/link-format.mjs';
 import {frames,reportFrame,spread} from '../runtime/wan/run-report.mjs';
 import {heartbeat} from '../runtime/wan/heartbeat.mjs';
+import {lockWorker} from '../runtime/wan/worker-lock.mjs';
 import {flashAlpn,flashDesk,enrolledLink} from '../runtime/wan/flash-enrolled.mjs';
 import {flashRoute,flashShort,runFlashSite} from '../runtime/wan/flash-runtime.mjs';
 
@@ -292,18 +293,21 @@ export function approveFlash(session,config,coordinator) {
 
 // The worker's side of a Flash session. It needs an enrollment and nothing else:
 // same coordinator, port and certificate as for Nano.
-export async function joinFlash({state=defaultState,config,snapshot,options},{run=runFlashSite,beating,log=console.error}={}) {
+export async function joinFlash({state=defaultState,config,snapshot,options},{run=runFlashSite,beating,lock,log=console.error}={}) {
   const {session}=flashRoute(snapshot,options);
   approveFlash(session,config,false);
   if(session.sites.length!==2||config.listen||config.next) throw Error('The registration port serves a Flash route of two sites');
   const {request,host,port,pin}=await json(join(state,'enrollment.json')).catch(cause=>{throw Error('Enroll this machine first, as for Nano',{cause});});
-  const {socket,read}=await dial({host,port},pin,await credentials(join(state,'worker-tls'),'linux'),false,undefined,undefined,flashAlpn).catch(cause=>{
-    throw /application.protocol/i.test(cause.message+cause.code)?Error('The coordinator does not support Flash on its registration port',{cause}):cause;
-  });
+  const unlock=await lockWorker(state,'Flash',{log,...lock});
+  let socket,read;
   try {
+    ({socket,read}=await dial({host,port},pin,await credentials(join(state,'worker-tls'),'linux'),false,undefined,undefined,flashAlpn).catch(cause=>{
+      throw /application.protocol/i.test(cause.message+cause.code)?Error('The coordinator does not support Flash on its registration port',{cause}):cause;
+    }));
     const id=workerId(request);
     await put(socket,{id,site:config.site,fingerprint:session.fingerprint,version:1});
-    if((await get(read)).accepted!==true) throw Error('Refused by the coordinator');
+    const {accepted,reason}=await get(read);
+    if(accepted!==true) throw Error('Refused by the coordinator. '+String(reason??'').slice(0,300));
     const link=await classifyLink(socket,read,{bindings:{},peers:await operatorPeers(state,{})},[pin,pin.slice(0,16)],false);
     log('Link to the coordinator: '+describeLink(link)+'. Loading the cards.');
     const path=enrolledLink({socket,read,link,beat,beating,ready:async()=>{
@@ -311,7 +315,10 @@ export async function joinFlash({state=defaultState,config,snapshot,options},{ru
       log('Ready. Waiting for the coordinator to start.');
     }});
     return await run(config,snapshot,options,{path});
-  } finally {socket.destroy();}
+  } finally {
+    socket?.destroy();
+    await unlock();
+  }
 }
 
 export async function startServer(opts,{modelRoot=join(home,'models','phase0'),sendFiles=sendLayers,sendLayer=sendLayerFiles,run=runSite,probe=placementDevices,prepare=prepareCache,prepareLayers=prepareLayerCache,resolveLocal=localWorkers,marks=cardMarks,testLocal=testCards,beating,runFlash=runFlashSite,time=layerTime,log=console.log}={}) {
@@ -598,6 +605,7 @@ export async function startServer(opts,{modelRoot=join(home,'models','phase0'),s
       if(!cert||!cert.checkHost(clientName,{subject:'never',wildcards:false})||members.get(id)?.fingerprint!==sha(cert.raw))
         throw Error('Unregistered worker');
     },
+    busy:id=>live.has(id)?'Release the Nano session first and end the Nano worker on this machine':undefined,
     classify:(socket,read,id)=>classifyLink(socket,read,links,[id,members.get(id).fingerprint],true)});
   async function startFlash({route,settings,out}) {
     if(running) throw Error('Release the loaded session before a Flash session');
@@ -625,7 +633,11 @@ export async function startServer(opts,{modelRoot=join(home,'models','phase0'),s
     if(command==='list') return status();
     if(command==='stop') return 'Stopping registration server';
     if(command==='flash') return startFlash(message);
-    if(command==='run'&&running==='flash') throw Error('A Flash session uses the cards');
+    if(command==='run') {
+      if(running==='flash') throw Error('A Flash session uses the cards');
+      const waits=[id,...[message.with??[]].flat()].find(w=>flash.has(w));
+      if(waits) throw Error('Worker '+waits+' waits with a Flash route. End that first');
+    }
     if(command==='run'&&(!id||message.with?.length||message.without?.length)) {
       if(id) throw Error('Name one worker code, or choose machines with --with and --without');
       return runMachines(message);
@@ -817,6 +829,15 @@ export async function startServer(opts,{modelRoot=join(home,'models','phase0'),s
     if(resident&&(!extended||!cacheOnly)) throw Error('Resident worker needs a verified cache-only session');
     const shareReports=offers===1&&!opts['no-report'];
     const gone=Promise.withResolvers();
+    // Reading the folder took a moment. Only this check, right before the entry, counts.
+    if(live.has(id)) throw Error('Unregistered or already connected worker');
+    if(flash.has(id)) {
+      const reason='This worker waits with a Flash route. End that first';
+      last.set(id,reason);
+      log('Refused '+id+'. '+reason);
+      await put(socket,{accepted:false,profile,reason});
+      return;
+    }
     const current={elastic,gone:gone.promise,socket,limits,formats,workers:remoteWorkers,cacheOnly,extended,resident,tail,requests:0,status:cacheOnly?'verifying':'syncing',allowInference:allowInference===true&&!syncOnly,start,...(layers&&{layers}),
       id,read,enrolled:member.request.linuxDevices,shareReports,syncOnly:syncOnly===true,held:[],...(theirMarks&&allowInference===true&&{marks:theirMarks}),
       // It understands a session with other machines, probes and late layers.
@@ -1153,7 +1174,18 @@ export async function watchElastic(opts,{join=joinServer,sleep=pause,log=console
   }
 }
 
-export async function joinServer(opts,{receiveFiles=receiveLayers,receiveLayer=receiveLayerFiles,run=runSite,probe=placementDevices,prepare=prepareCache,prepareLayers=prepareLayerCache,resolveLocal=localWorkers,marks=cardMarks,testLocal=testCards,beating,time=layerTime,peerOptions,discover=discoverLinuxGpus,log=console.log}={}) {
+// A worker that may use the cards holds the lock of its state folder. Loading Nano
+// and Flash side by side would fill them, and fail only after minutes.
+export async function joinServer(opts,hooks={}) {
+  if(!opts['allow-inference']) return joinWorker(opts,hooks);
+  const state=resolve(opts.state??defaultState);
+  await privateDir(state);
+  const unlock=await lockWorker(state,'Nano',{log:hooks.log??console.log,...hooks.lock});
+  try {return await joinWorker(opts,hooks);}
+  finally {await unlock();}
+}
+
+async function joinWorker(opts,{receiveFiles=receiveLayers,receiveLayer=receiveLayerFiles,run=runSite,probe=placementDevices,prepare=prepareCache,prepareLayers=prepareLayerCache,resolveLocal=localWorkers,marks=cardMarks,testLocal=testCards,beating,time=layerTime,peerOptions,discover=discoverLinuxGpus,log=console.log}={}) {
   const model=gpuModel(opts.profile),{id:profile}=model;
   const modelDir=opts['model-dir']===undefined?undefined:resolve(opts['model-dir']);
   const state=resolve(opts.state??defaultState);

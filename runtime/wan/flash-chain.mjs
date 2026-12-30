@@ -42,6 +42,7 @@ export function flashSession(plan,{manifestSha256,rows=8,pipeline=5,format='floa
       arch:d.worker?.arch??null,pci:d.pci??null});
   }
   if(sites.length<2||sites[0].cards.length!==1) throw Error('Expected coordinator and worker sites');
+  if(formats!==undefined&&sites.length>2) throw Error('Only a route of two sites can measure its link. Set one "format" for a longer chain');
   // Validate every split, coverage and site-qualified device before committing.
   const ranges=Array.from({length:count},(_,i)=>expertRanges(plan,i+1).map(r=>[r.device,r.firstExpert,r.experts]));
   const route={version:1,model:flashId,revision:flashRevision,manifestSha256,epoch,context,

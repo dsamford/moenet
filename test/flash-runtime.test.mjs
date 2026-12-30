@@ -148,6 +148,32 @@ test('CLI determines which files each site needs and fails before a GPU probe on
   const check=JSON.parse((await run('plan',destination)).stdout);
   assert.equal(check.fingerprint,assembled.fingerprint);
   assert.equal(check.devices.length,11);
+  // Five sites: one fixed format, exact unless the settings name another.
+  const written=async()=>JSON.parse(await readFile(destination,'utf8')).options;
+  assert.equal((await written()).format,'float32');
+  await rm(destination);
+  await assert.rejects(run('assemble',config,...probes,'--out',destination,'--wan-format','int8'),/need a route of two sites/);
+  await writeFile(config,JSON.stringify({...options,context:1048576,format:'bf16'}));
+  await run('assemble',config,...probes,'--out',destination);
+  assert.equal((await written()).format,'bf16');
+  // Two sites: one format for each class of link, unless the settings fix one.
+  const lab=JSON.parse(await readFile(new URL('../examples/flash-lab.json',import.meta.url))).sites,two=[];
+  for(const [n,site] of lab.entries()) {
+    for(const [i,d] of site.devices.entries()) d.pci='0000:'+n+i+':00.0';
+    two.push(join(dir,'two-'+site.id+'.json'));
+    await writeFile(two.at(-1),JSON.stringify(site));
+  }
+  const pair=async(extra,...flags)=>{
+    await rm(destination,{force:true});
+    await writeFile(config,JSON.stringify({...options,context:32768,...extra}));
+    await run('assemble',config,...two,'--out',destination,...flags);
+    const {format,formats}=await written();
+    return format??formats;
+  };
+  assert.deepEqual(await pair({}),{wan:'int8',lan:'float32'});
+  assert.deepEqual(await pair({},'--wan-format','float32'),{wan:'float32',lan:'float32'});
+  assert.equal(await pair({format:'float32'}),'float32');
+  await assert.rejects(pair({format:'float32'},'--wan-format','int8'),/Remove "format"/);
   const mismatched=JSON.parse(await readFile(probes[1],'utf8'));
   await writeFile(probes[1],JSON.stringify({...mismatched,manifestSha256:'0'.repeat(64)}));
   await assert.rejects(run('assemble',config,...probes,'--out',join(dir,'bad-route.json')),/different Flash split/);

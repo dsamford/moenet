@@ -47,8 +47,10 @@ try {
     if(!Number.isSafeInteger(context)) throw Error('Set a context for this trial');
     const snapshot={sites,context,rollback:7,returnHead:true,mtp:true};
     if(format!==undefined&&formats) throw Error('Remove "format" from the settings to choose one for each class of link');
-    // The usual formats of Nano: int8 over the internet, exact values at home.
-    const options={epoch,manifestSha256,rows,pipeline,...(format!==undefined?{format}:
+    // The usual formats of Nano: int8 over the internet, exact values at home. Only
+    // the registration port measures a link. A longer chain uses private ones and stays exact.
+    if(sites.length>2&&formats) throw Error('--wan-format and --lan-format need a route of two sites. Set "format" in the settings for a longer chain');
+    const options={epoch,manifestSha256,rows,pipeline,...(format!==undefined||sites.length>2?{format:format??'float32'}:
       {formats:{wan:linkFormat(values['wan-format']??'int8'),lan:linkFormat(values['lan-format']??'float32')}})};
     const {session}=flashRoute(snapshot,options);
     await save(values.out,{snapshot,options});

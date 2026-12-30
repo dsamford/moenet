@@ -34,14 +34,20 @@ export function enrolledLink({socket,read,link,beat,beating,ready}) {
 const site=/^[A-Za-z0-9][A-Za-z0-9._-]{0,62}$/,digest=/^[a-f0-9]{64}$/;
 
 // The coordinator's side: which enrolled machines wait with a loaded Flash route.
-export function flashDesk({put,get,prove,classify,beat,beating,run,log}) {
+export function flashDesk({put,get,prove,classify,busy,beat,beating,run,log}) {
   const waiting=new Map();
   async function worker(socket,read) {
     const {id,site:name,fingerprint,version}=await get(read);
     prove(socket,id);
     if(version!==1||typeof name!=='string'||!site.test(name)||typeof fingerprint!=='string'||!digest.test(fingerprint))
       throw Error('Invalid Flash request');
-    if(waiting.has(id)) throw Error('This worker already waits for a Flash session');
+    // No await between this check and the entry below: a Nano connection that
+    // arrives at the same moment sees one of the two.
+    const reason=waiting.has(id)?'This worker already waits with a Flash route':busy(id);
+    if(reason) {
+      log('Refused Flash worker '+id+'. '+reason);
+      return put(socket,{accepted:false,reason});
+    }
     const done=Promise.withResolvers(),entry={id,site:name,fingerprint,socket,status:'loading',done};
     waiting.set(id,entry);
     socket.once('close',()=>done.resolve());
@@ -80,6 +86,6 @@ export function flashDesk({put,get,prove,classify,beat,beating,run,log}) {
       throw e;
     }
   }
-  return {worker,pick,start,drop:id=>waiting.get(id)?.socket.destroy(),
+  return {worker,pick,start,has:id=>waiting.has(id),drop:id=>waiting.get(id)?.socket.destroy(),
     status:()=>Array.from(waiting.values(),({id,site,fingerprint,status,path})=>({id,site,fingerprint,status,link:path?.link}))};
 }
