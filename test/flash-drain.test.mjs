@@ -1,12 +1,42 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import {PassThrough} from 'node:stream';
+import {Duplex,PassThrough} from 'node:stream';
 import {enrolledLink,flashDesk} from '../runtime/wan/flash-enrolled.mjs';
 import {flashCodec} from '../runtime/wan/flash-codec.mjs';
 import {frames,reportFrame} from '../runtime/wan/run-report.mjs';
 import {reader} from '../runtime/wan/transport.mjs';
 
 const beat=reportFrame(frames.beat),link={class:'internet'};
+test('a successful Flash report half-closes and drains late heartbeats before destroying the socket',async t=>{
+  const writes=[],ended=Promise.withResolvers();
+  const socket=new Duplex({read(){},write(b,_,done){writes.push(b);done();},final(done){ended.resolve();done();}});
+  t.after(()=>socket.destroy());
+  const path=enrolledLink({socket,read:reader(socket,true),link,beat,shared:true});
+  path.freeze();
+  const report=reportFrame(frames.reports,Buffer.from('all sites'));
+  socket.write(report);
+  const closing=path.finish();
+  assert.equal(path.finish(),closing);
+  await ended.promise;
+  socket.push(beat);
+  await new Promise(resolve=>setImmediate(resolve));
+  assert.equal(socket.readableLength,0);
+  assert.equal(socket.destroyed,false);
+  socket.push(null);
+  await closing;
+  assert.equal(socket.destroyed,true);
+  assert.deepEqual(writes,[report]);
+});
+
+test('a worker that never closes cannot hold the coordinator after reporting',{timeout:6000},async t=>{
+  const socket=new Duplex({read(){},write(b,_,done){done();}});
+  t.after(()=>socket.destroy());
+  const path=enrolledLink({socket,read:reader(socket,true),link,beat,shared:true});
+  path.freeze();
+  await path.finish();
+  assert.equal(socket.destroyed,true);
+});
+
 function reply(seq,rows,tail,format) {
   const raw=Buffer.alloc(flashCodec.wireSize(rows,tail,'float32'));
   raw.write('MSG1');

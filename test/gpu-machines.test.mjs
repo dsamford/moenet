@@ -1860,6 +1860,15 @@ const flashReports=async(l,name,wanted=1)=>{
   assert.fail('Missing Flash reports\n'+l.logs.slice(-8).join('\n')+(l.said??[]).slice(-8).join('\n'));
 };
 const coordinatorState=()=>'server';
+// Match the fixture's token IDs as values. Free-memory counters, timestamps
+// and random run IDs can legitimately contain the same sequence of digits.
+const flashPrivate=/private words|Hello|127\.0\.0\.1|"(?:tokens|proposals)"\s*:|[:,\[]\s*"?700[0-5]"?(?=\s*[,}\]])/;
+
+test('Flash privacy checks distinguish fixture token IDs from digits inside telemetry',()=>{
+  assert.doesNotMatch(JSON.stringify({freeMemoryBytes:65139970048,time:1.7003,id:'a70052f'}),flashPrivate);
+  for(const leak of [{a:[7001]},{a:[0,7004]},{b:'7003'},{tokens:[1]},{proposals:[2]}])
+    assert.match(JSON.stringify(leak),flashPrivate);
+});
 
 test('after a Flash request both sites save and print the same report, without text or token ids',async t=>{
   const l=await flashLab(t,{stage:async(name,d,seq)=>{if(name==='lab'&&d.firstLayer>6&&seq===3) await delay(d.lastLayer===36?1100:1);}});
@@ -1872,7 +1881,7 @@ test('after a Flash request both sites save and print the same report, without t
     assert.equal(ours.text,theirs.text);
     assert.equal(ours.status,'ok');
     assert.equal(ours.complete,true);
-    assert.doesNotMatch(ours.text,/private words|700\d|Hello|127\.0\.0\.1/);
+    assert.doesNotMatch(ours.text,flashPrivate);
     // The local result of the coordinator keeps its tokens.
     assert.match(JSON.stringify(await done()),/7005/);
     const {speed,rounds,workers,pauses}=ours.summary;
@@ -2015,7 +2024,7 @@ test('with a Flash relay every site saves the same report, with the times and th
   const all=async n=>{
     const found=await Promise.all(['server',...names].map(async name=>(await flashReports(l,name,n)).at(-1)));
     for(const r of found) assert.equal(r.text,found[0].text);
-    assert.doesNotMatch(found[0].text,/private words|700\d|Hello|127\.0\.0\.1/);
+    assert.doesNotMatch(found[0].text,flashPrivate);
     return found[0];
   };
   let jobs=start();
