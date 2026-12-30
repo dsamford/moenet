@@ -59,7 +59,7 @@ NATIVE_BUILD = ("moenet-segment-native.exe", "moenet-native-check.exe", "moenet_
 # Never copy the working tree, caches or local configurations wholesale.
 REQUIRED = {
     "LICENSE", "THIRD_PARTY_NOTICES.md", "package.json", "docs/gpu-quickstart.md", "docs/late-shaders.md",
-    "docs/native-windows.md", "docs/native-backends.md", "docs/native-sycl.md", "docs/linux-vulkan.md", "docs/mi50.md", "docs/layer-files.md", "docs/more-machines.md", "tools/link-check.mjs",
+    "docs/native-windows.md", "docs/native-backends.md", "docs/native-sycl.md", "docs/linux-vulkan.md", "docs/macos-worker.md", "docs/mi50.md", "docs/layer-files.md", "docs/more-machines.md", "tools/link-check.mjs",
     "docs/elastic-host.md", "docs/mixed-gpu-placement.md",
     "packaging/moenet.cmd", "packaging/moenet", "runtime/text.mjs", "runtime/wan.mjs",
     "tools/compare-text.mjs", "tools/native-long.mjs", "tools/native-parity.mjs",
@@ -70,6 +70,7 @@ REQUIRED = {
     "docs/gpu-return-comparison.md", "runtime/wan/wan-history.mjs", "tools/gpu-return-comparison.mjs",
     "docs/gpu-depth-experiments.md", "docs/gpu-telemetry.md",
     "tools/gpu-cli.mjs", "tools/flash-trial.mjs", "tools/flash-qualify.mjs", "tools/gpu-registration.mjs", "runtime/wan/gpu-transfer.mjs",
+    "tools/flash-peer-links.mjs", "tools/flash-discovery.mjs", "tools/flash-auto.mjs", "tools/flash-connect.mjs",
     "runtime/wan/wan-depth.mjs", "runtime/wan/wan-marginal.mjs", "runtime/wan/gpu-experiment.mjs", "runtime/wan/gpu-site.mjs", "runtime/wan/gpu-bin.mjs", "runtime/wan/gpu-env.mjs",
     "runtime/wan/gpu-discovery.mjs","runtime/wan/elastic-placement.mjs","runtime/wan/elastic-pool.mjs","runtime/wan/gpu-native.mjs", "runtime/wan/gpu-cards.mjs", "runtime/wan/gpu-selftest.mjs", "runtime/wan/gpu-blocktest.mjs", "runtime/wan/run-report.mjs", "runtime/wan/run-sampler.mjs", "tools/gpu-report.mjs",
     "runtime/wan/wan-cost.mjs", "runtime/wan/cuda-coordinator.mjs", "docs/wan-cost.md", "docs/verified-ahead.md", "tools/wan-fit.mjs",

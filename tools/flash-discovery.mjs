@@ -1,0 +1,161 @@
+// Enrolled Flash workers offer capacity. The coordinator refreshes selected
+// inventories, sends a canonical placement and waits for worker-side validation.
+// Only enrollment sockets carry this exchange. No paths or prompts cross it.
+import {limit} from '../runtime/wan/peer.mjs';
+import {heartbeat} from '../runtime/wan/heartbeat.mjs';
+import {savedFlashLimits} from '../runtime/wan/flash-budget.mjs';
+import {flashLayout,flashRoute} from '../runtime/wan/flash-runtime.mjs';
+import {assembleFlash,sanitizeFlashProbe,validateFlashAssignment} from './flash-auto.mjs';
+import {flashFetchBudget,flashFetchLayoutSha256,ensureFlashLayers} from '../runtime/wan/flash-fetch.mjs';
+import {maxBoxes} from '../runtime/wan/layer-files.mjs';
+
+const waitMs=3600000;
+export async function automaticProbe(config,state,probe,signal,limits) {
+  const {snapshot}=await probe(config,config.coordinator,signal);
+  if(snapshot.id!==config.site) throw Error('Unexpected local Flash site');
+  const caps=limits??await savedFlashLimits(state);
+  const devices=snapshot.devices.filter(d=>!config.excludeDevices?.includes(d.id)).map(d=>{
+    const cap=caps[d.id];
+    if(cap!==undefined&&(!Number.isSafeInteger(cap)||cap<=0)) throw Error('Invalid saved VRAM limit');
+    return {...d,...(cap!==undefined&&{vramLimitBytes:Math.min(cap,d.vramLimitBytes??Infinity)}),
+      ...(config.flashLayerMs?.[d.id]&&{flashLayerMs:config.flashLayerMs[d.id]})};
+  });
+  if(config.fetchLayers&&devices.length===1&&!config.coordinator)
+    devices[0].fetchBudget=await flashFetchBudget(config.modelDir);
+  const manifestSha256=config.manifestSha256??(config.fetchLayers?flashFetchLayoutSha256:
+    (await flashLayout(config.modelDir)).manifestSha256);
+  if(snapshot.manifestSha256&&snapshot.manifestSha256!==manifestSha256) throw Error('Wrong local Flash split');
+  // Match the wire representation even when optional properties are undefined.
+  return sanitizeFlashProbe(JSON.parse(JSON.stringify({id:config.site,devices,manifestSha256})),{coordinator:config.coordinator});
+}
+
+export function flashDiscovery({put,get,beat,beating,log,busy}) {
+  const offers=new Map();
+  async function offer(socket,read,{id,inventory,intermediate=false}) {
+    const probe=sanitizeFlashProbe(inventory);
+    if(typeof intermediate!=='boolean') throw Error('Invalid Flash site role');
+    if(busy(id)||offers.has(id)) throw Error('Flash enrollment already in use');
+    if(offers.size>=maxBoxes) throw Error('Flash capacity offers full');
+    const done=Promise.withResolvers(),entry={id,site:probe.id,probe,socket,read,done,intermediate};
+    offers.set(id,entry);
+    const closed=()=>done.resolve();
+    socket.once('close',closed);socket.once('end',closed);
+    const life=heartbeat(socket,beat,beating);
+    try {
+      await put(socket,{offered:true});
+      log('Flash capacity available from '+entry.site+' ('+probe.devices.length+' GPUs)');
+      await done.promise;
+    } finally {
+      life.stop();
+      if(offers.get(id)===entry) offers.delete(id);
+    }
+  }
+  async function ask(e,msg,timeout=60000) {
+    if(offers.get(e.id)!==e||e.socket.destroyed) throw Error('Lost Flash site '+e.site);
+    try {
+      await put(e.socket,msg);
+      const reply=await limit(get(e.read,timeout),timeout);
+      if(reply?.failed) throw Error('Worker refused '+msg.op);
+      return reply;
+    } catch(cause) {
+      e.socket.destroy();
+      throw Error('Flash '+msg.op+' failed at '+e.site+'. Check the worker log.',{cause});
+    }
+  }
+  function select(trial,config) {
+    const pins=config.workers??{};
+    const names=trial.include?.length?trial.include:[...new Set(Array.from(offers.values(),e=>e.site))].sort();
+    if(!Array.isArray(names)||!names.length||new Set(names).size!==names.length) throw Error('Expected available Flash worker sites');
+    const selected=names.map(name=>{
+      const matches=[...offers.values()].filter(e=>e.site===name&&(!Object.hasOwn(pins,name)||pins[name]===e.id));
+      if(matches.length!==1) throw Error('Expected a single connected Flash offer from '+name);
+      return matches[0];
+    });
+    // A public range cache does not provide the output head. Give a full
+    // split the final slot regardless of which machine connected first.
+    if(!trial.include?.length) selected.sort((a,b)=>Number(b.intermediate)-Number(a.intermediate));
+    if(selected.at(-1).intermediate) throw Error('The last Flash site requires a local split with the tail');
+    return selected;
+  }
+  async function assign(trial,config,coordinator,run) {
+    const selected=select(trial,config);
+    const remote=await Promise.all(selected.map(async e=>{
+      const {inventory}=await ask(e,{op:'refresh'});
+      const p=sanitizeFlashProbe(inventory);
+      if(p.id!==e.site||p.manifestSha256!==coordinator.manifestSha256) throw Error('Wrong Flash site or split at '+e.site);
+      return e.probe=p;
+    }));
+    if(trial.manifestSha256&&trial.manifestSha256!==coordinator.manifestSha256) throw Error('Wrong coordinator model');
+    const route=assembleFlash({...trial,epoch:trial.epoch??Date.now(),relay:true,
+      manifestSha256:coordinator.manifestSha256},[coordinator,...remote]);
+    const {session}=flashRoute(route.snapshot,route.options);
+    const group=session.sites.slice(1).map(s=>selected.find(e=>e.site===s.id));
+    if(group.at(-1).intermediate) throw Error('The last Flash site requires a local split with the tail');
+    const ids=Object.fromEntries(group.map(e=>[e.site,e.id]));
+    run.fingerprint=session.fingerprint;run.phase='provisioning';
+    run.sites=session.sites.map(s=>({site:s.id,groups:[s.cards[0].first,s.cards.at(-1).last],devices:s.cards.length}));
+    log('Flash automatic placement '+run.sites.map(s=>s.site+' '+s.groups.join('-')).join(', '));
+    try {
+      await Promise.all(group.map(async e=>{
+        const ack=await ask(e,{op:'assign',route,fingerprint:session.fingerprint},waitMs);
+        if(ack.accepted!==session.fingerprint) throw Error('Assignment refused by '+e.site);
+      }));
+      // Release the offer reservation before the ordinary worker redials.
+      for(const e of group) offers.delete(e.id);
+      await Promise.all(group.map(async e=>{
+        await put(e.socket,{op:'load',fingerprint:session.fingerprint});
+        e.done.resolve();
+      }));
+    } catch(e) {
+      for(const m of group) m.socket.destroy();
+      throw e;
+    }
+    return {route,ids,session};
+  }
+  return {offer,assign,has:id=>offers.has(id),drop(id){offers.get(id)?.socket.destroy();},
+    status:()=>Array.from(offers.values(),e=>({id:e.id,site:e.site,devices:e.probe.devices.length}))};
+}
+
+// The worker trusts only its pinned coordinator, local model identity,
+// device envelope and operator-set permissions. A server can't enable
+// outbound downloads or direct links through its placement message.
+export async function receiveFlashAssignment({config,state,id,socket,read,probe,signal,log,put,get,beat,beating,inventory}) {
+  const life=heartbeat(socket,beat,beating),gone=new AbortController();
+  const closed=()=>gone.abort(Error('Flash offer ended'));
+  socket.once('end',closed);socket.once('close',closed);
+  const until=signal?AbortSignal.any([signal,gone.signal]):gone.signal;
+  const discover=()=>automaticProbe(config,state,probe,until);
+  try {
+    await put(socket,{offer:1,id,inventory,intermediate:config.fetchLayers===true});
+    if((await get(read)).offered!==true) throw Error('The coordinator refused Flash discovery');
+    log('Connected as '+inventory.id+'. Waiting for automatic placement.');
+    for(;;) {
+      const msg=await get(read,waitMs);
+      if(msg.op==='refresh') {
+        const next=await discover();
+        // A re-enumeration must not switch to a GPU the operator had excluded
+        // or substitute an unqualified device between offer and assignment.
+        if(next.devices.some(d=>!inventory.devices.some(old=>old.id===d.id&&old.pci===d.pci&&
+          old.worker.backend===d.worker.backend&&old.worker.arch===d.worker.arch)))
+          throw Error('Local Flash device identity changed. Reconnect with the new inventory.');
+        inventory=next;
+        await put(socket,{inventory});continue;
+      }
+      if(msg.op!=='assign') throw Error('Expected Flash placement');
+      const {session}=validateFlashAssignment(config,inventory,msg.route);
+      if(msg.fingerprint!==session.fingerprint) throw Error('Flash assignment fingerprint mismatch');
+      const index=session.sites.findIndex(s=>s.id===config.site);
+      const cards=session.sites[index].cards;
+      log('Local assignment '+config.site+' groups '+cards[0].first+'-'+cards.at(-1).last);
+      if(config.fetchLayers===true) await ensureFlashLayers({dir:config.modelDir,session,index,signal:until,log});
+      until.throwIfAborted();
+      await put(socket,{accepted:session.fingerprint});
+      const start=await get(read,waitMs);
+      if(start.op!=='load'||start.fingerprint!==session.fingerprint) throw Error('Flash assignment was withdrawn');
+      return {...msg.route,fingerprint:session.fingerprint};
+    }
+  } catch(e) {
+    if(!socket.destroyed&&socket.writable) await put(socket,{failed:true}).catch(()=>{});
+    throw e;
+  } finally {life.stop();socket.destroy();}
+}

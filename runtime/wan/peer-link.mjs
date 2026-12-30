@@ -130,7 +130,7 @@ async function greet(socket,read) {
   }
   const rttMs=times.sort((a,b)=>a-b)[pings>>1];
   await send(socket,mark('MNP3',rttMs));
-  return rttMs;
+  return {rttMs,times};
 }
 async function answer(socket,read) {
   for(;;) {
@@ -151,7 +151,10 @@ export async function dialPeer({address,raw,identity,expected,ms=peerLimitMs,bea
       await once(socket,'secureConnect');
       if(!same(shown(socket),expected.raw)) throw Object.assign(Error('Another certificate than introduced'),{refused:true});
       const read=reader(socket,true);
-      return new PeerLink(socket,read,await greet(socket,read),beating);
+      const {rttMs,times}=await greet(socket,read);
+      // Keep the five setup samples. Flash can report them without adding
+      // another round trip to the first token. The greeting is unchanged.
+      return Object.assign(new PeerLink(socket,read,rttMs,beating),{setupTimes:times});
     })(),ms);
   } catch(e) {
     socket.destroy();
