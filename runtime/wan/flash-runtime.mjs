@@ -244,7 +244,12 @@ async function openStage(bin,spec,session,d,move,signal,onExit) {
     memory=flashMemory(evidence,header.readBigUInt64LE(16),move);
     if(child.exitCode!==null||child.signalCode!==null) throw Error('Native worker exited while loading');
     if(onExit) child.once('exit',onExit);
-  } catch(e) {await close();throw Error('Flash startup failed on '+d.id+' '+e.message+' '+diag);}
+  } catch(e) {
+    await close();
+    // The card isn't at fault when the link was lost.
+    signal?.throwIfAborted();
+    throw Error('Flash startup failed on '+d.id+' '+e.message+' '+diag);
+  }
   finally {signal?.removeEventListener('abort',cancel);}
   return {id:d.id,memory,close,async forward(frame,{rows}) {
     const input=Buffer.from(frame);
