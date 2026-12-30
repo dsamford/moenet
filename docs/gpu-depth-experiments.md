@@ -59,14 +59,14 @@ A position outside the kept batches stops the run with an error.
 
 ### Measured
 
-**Live, over the internet.** Windows coordinator on an RTX 5090 with CUDA for its layers and the draft model, two R9700s with HIP workers, int8 expert inputs. 16,384 prompt and 4,096 output tokens, the extended handover text, two alternating runs each in tokens per second:
+**Live, over the internet.** Windows coordinator on an RTX 5090 with CUDA for its layers and the draft model, two R9700s with HIP workers, int8 expert inputs and `--wan-format int8` in every run. 16,384 prompt and 4,096 output tokens, the extended handover text, two alternating runs each in tokens per second:
 
-| Policy | Run 1 | Run 2 | Mean |
-|---|---:|---:|---:|
-| `fixed-4` | 39.7 | 39.0 | 39.4 |
-| `ahead-1-2` | 42.4 | 41.0 | **41.7** |
+| Policy | Run 1 | Run 2 | Mean | Data per request, both ways | Guesses accepted, by place in the batch |
+|---|---:|---:|---:|---:|---|
+| `fixed-4` | 39.7 | 39.0 | 39.4 | 309 MB | 92%, 76%, 51%, 27% |
+| `ahead-1-2` | 42.4 | 41.0 | **41.7** | 381 MB | 74%, 54% |
 
-That is 6% more. Every run ended without an error. An `ahead` request used 2,351 replies, 1,077 of them with a wrong guess, and threw 3,222 batches away. This is one text and two runs, so other texts can gain more, less or nothing.
+That is 6% more speed for 23% more data. Every run ended without an error. An `ahead` request used 2,351 replies, 1,077 of them with a wrong guess, and threw 3,222 batches away. Both repeats had the same counts. This is one text and two runs, so other texts can gain more, less or nothing.
 
 **Lab.** On two R9700s, with a Linux coordinator using Vulkan on the first one and a simulated round trip of 42 ms at 265 Mbit/s. Greedy chat answers of up to 300 tokens, **one run each** on a busy machine, in tokens per second:
 
@@ -86,7 +86,7 @@ That is 6% more. Every run ended without an error. An `ahead` request used 2,351
 - Sampling. Every run was greedy.
 - SYCL workers in a session that sends ahead, and CUDA workers on the far side of the link.
 - A route with noticeable packet loss or a slow upload. Both could cost more here than with waiting.
-- The packed link formats together with sending ahead.
+- The link formats `bf16` and `int8+bf16` together with sending ahead. The live trial used `int8`, the lab `float32`.
 
 ### In the report
 
