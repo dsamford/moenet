@@ -10,6 +10,7 @@
 #include <limits>
 
 #define MNB_EMULATE 1
+#define MNB_FEWEST_ROWS 4
 
 namespace emu {
 // Called by every thread of a group at the same places; see engine.cpp.
@@ -138,6 +139,7 @@ template <class T, int M, int N> struct result {
     bool is_valid_element(uint32_t) const { return true; }
     msl::array<int, 2> get_multidimensional_index(uint32_t i) const { const int e = (int) (i * 32 + msl::tensor_lane); return {{e % N, e / N}}; }
     T operator[](uint32_t i) const { return v[i]; }
+    T &operator[](uint32_t i) { return v[i]; }
 };
 template <matmul2d_descriptor D, class S> struct matmul2d {  // C++20
     static_assert(D.tb && !D.ta && D.k > 0, "only the form used here");
@@ -147,7 +149,7 @@ template <matmul2d_descriptor D, class S> struct matmul2d {  // C++20
             const auto at = c.get_multidimensional_index(i);
             int s = 0;
             for (int k = 0; k < D.k; ++k) s += a.at(k, at[1]) * b.at(k, at[0]);
-            c.v[i] = s;
+            c.v[i] += s;  // on purpose: finds a result that was not cleared before
         }
     }
 };

@@ -188,7 +188,7 @@ struct emulated : engine {
     void flush() override {}
     void wait() override {}
     void keep() override {}
-    bool tensors(std::string &) override { return true; }
+    bool tensors(uint32_t, std::string &) override { return true; }
 };
 
 int count() { return 1; }

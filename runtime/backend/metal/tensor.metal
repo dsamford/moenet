@@ -21,20 +21,21 @@ inline void product_tensor_body(constant product_args &p, device uint *code, dev
     float sum[M * MNB_TILE / 32];
     for (uint i = 0; i < M * MNB_TILE / 32; ++i) sum[i] = 0.0f;
     // More elements than this per thread would not fit; the test at opening then finds missing outputs.
-    const uint held = min(uint(s.get_capacity()), uint(M * MNB_TILE / 32));
+    const int held = int(min(uint(s.get_capacity()), uint(M * MNB_TILE / 32)));
     for (uint b = 0; b < blocks; ++b) {
+        for (int i = 0; i < held; ++i) s[i] = 0;
         code_matrix a((device char *) (in + (ulong(b) * p.sb + ulong(r0) * p.sr)), dextents<int, 2>(MNB_BLOCK, M), array<int, 2>{1, int(p.sr * 4)});
         code_matrix w((device char *) (code + b * (MNB_TILE * 8)), dextents<int, 2>(MNB_BLOCK, MNB_TILE), array<int, 2>{1, MNB_BLOCK});
         multiply.run(a, w, s);
-        for (uint i = 0; i < held; ++i) {
+        for (int i = 0; i < held; ++i) {
             if (!s.is_valid_element(i)) continue;
-            const auto at = s.get_multidimensional_index(i);  // [0] the output, [1] the row
+            auto at = s.get_multidimensional_index(i);  // [0] the output, [1] the row
             sum[i] = fma(float(s[i]), half_to_float(scale[b * MNB_TILE + uint(at[0])]) * d[ulong(b) * p.db + ulong(r0 + uint(at[1])) * p.dr], sum[i]);
         }
     }
-    for (uint i = 0; i < held; ++i) {
+    for (int i = 0; i < held; ++i) {
         if (!s.is_valid_element(i)) continue;
-        const auto at = s.get_multidimensional_index(i);
+        auto at = s.get_multidimensional_index(i);
         y[ulong(r0 + uint(at[1])) * p.stride + tile * MNB_TILE + uint(at[0])] = sum[i];
     }
 }
@@ -44,6 +45,11 @@ inline void product_tensor_body(constant product_args &p, device uint *code, dev
                      device uint *in [[buffer(3)]], device const float *d [[buffer(4)]], device float *y [[buffer(5)]], AT) {           \
         product_tensor_body<M>(p, code, scale, in, d, y, group);                                                                        \
     }
+// Only 16 rows are proven on an M5 so far, so the host can leave the smaller shapes out.
+#if MNB_FEWEST_ROWS <= 4
 PRODUCT_TENSOR(product_tensor_4, 4)
+#endif
+#if MNB_FEWEST_ROWS <= 8
 PRODUCT_TENSOR(product_tensor_8, 8)
+#endif
 PRODUCT_TENSOR(product_tensor_16, 16)

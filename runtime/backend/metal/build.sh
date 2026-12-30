@@ -6,6 +6,7 @@ set -eu
 here=$(cd "$(dirname "$0")" && pwd)
 out=${1:-$here/build}
 cxx=${CXX:-$(xcrun -f clang++)}
+export SDKROOT="${SDKROOT:-$(xcrun --show-sdk-path)}"
 mkdir -p "$out"
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
@@ -15,7 +16,7 @@ for name in params.h common.metal baseline.metal simd.metal tensor.metal; do
     printf ')MNBSHADER";\n'
 done > "$tmp/shaders.inc"
 # Some installations of the Command Line Tools keep outdated C++ headers beside the compiler: use the SDK's.
-headers="$(xcrun --show-sdk-path)/usr/include/c++/v1"
+headers="$SDKROOT/usr/include/c++/v1"
 flags="-O2 -fPIC -fvisibility=hidden -Wall -Wextra -mmacosx-version-min=14.0"
 if [ -d "$headers" ]; then flags="$flags -nostdinc++ -isystem $headers"; fi
 # shellcheck disable=SC2086

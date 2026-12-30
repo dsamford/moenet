@@ -53,7 +53,7 @@ struct metal_engine : mmt::engine {
     explicit metal_engine(id<MTLDevice> d) : device(d) {
         queue = [device newCommandQueue];
         if (!queue) throw std::runtime_error("Metal gave no command queue");
-        library = compile(std::string(text_params) + text_common + text_baseline + text_simd, false);
+        library = compile(std::string(text_params) + text_common + text_baseline + text_simd, 0);
         if (@available(macOS 15.0, *)) {
             NSError *error = nil;
             id<MTLResidencySet> set = [device newResidencySetWithDescriptor:[MTLResidencySetDescriptor new] error:&error];
@@ -77,7 +77,10 @@ struct metal_engine : mmt::engine {
     }
 
     // Safe math: the codes need correctly rounded division, and infinities are used. Metal's default is fast math.
-    id<MTLLibrary> compile(const std::string &source, bool tensors) {
+    id<MTLLibrary> compile(const std::string &kernels, uint32_t tensors) {
+        std::string source = "#include <metal_stdlib>\nusing namespace metal;\n";
+        if (tensors) source += "#define MNB_FEWEST_ROWS " + std::to_string(tensors) + "\n";
+        source += kernels;
         MTLCompileOptions *options = [MTLCompileOptions new];
         if (@available(macOS 15.0, *)) options.mathMode = MTLMathModeSafe;
         else {
@@ -101,11 +104,11 @@ struct metal_engine : mmt::engine {
         return made;
     }
 
-    bool tensors(std::string &why) override {
+    bool tensors(uint32_t fewest, std::string &why) override {
         @autoreleasepool {
-            if (tensor_library) return true;
             try {
-                tensor_library = compile(std::string(text_params) + text_common + text_tensor, true);
+                tensor_library = compile(std::string(text_params) + text_common + text_tensor, fewest);
+                for (const char *old : {"product_tensor_4", "product_tensor_8", "product_tensor_16"}) pipelines.erase(old);
                 return true;
             } catch (const std::exception &e) { why = e.what(); }
             return false;
