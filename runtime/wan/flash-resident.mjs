@@ -5,9 +5,9 @@ import {flashWaitMs} from './flash-enrolled.mjs';
 // one request. The weights, named pipe and process pair can span many sockets.
 // Never key on, or retain, a prompt. A fill request fixes its native prefix
 // length at startup so it also binds the output budget.
-export function flashReservationKey(owner,session,config) {
+export function flashReservationKey(owner,session,config,site) {
   const {prompt,outputTokens,...local}=config;
-  return createHash('sha256').update(JSON.stringify([owner,session.fingerprint,local,
+  return createHash('sha256').update(JSON.stringify([owner,session.fingerprint,site,local,
     config.fillContextFromPrefix?outputTokens:null])).digest('hex');
 }
 

@@ -48,6 +48,7 @@ test('resident identity changes with route, operator limits, engine and fill sha
   assert.equal(key(),key({prompt:'second',outputTokens:80}));
   assert.notEqual(key(),key({},'two'));
   assert.notEqual(key(),key({},'one','g'));
+  assert.notEqual(key(),flashReservationKey('one',{fingerprint:'f'},config,{devices:[{freeBytes:1}]}));
   assert.notEqual(key({fillContextFromPrefix:true}),key({fillContextFromPrefix:true,outputTokens:80}));
   for(const change of [{bin:'new'},{modelDir:'other'},{vramLimit:'new'},{warmPrefix:12000},
     {coordinatorBackend:'cuda'},{draftKernels:'native-q8'}]) assert.notEqual(key(),key(change));

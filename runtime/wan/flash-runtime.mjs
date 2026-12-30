@@ -446,7 +446,10 @@ export async function runFlashSite(config,snapshot,options,dependencies={}) {
   const {resident=true}=config;
   if(!owner||!dependencies.path||config.site!==session.sites[0].id||typeof resident!=='boolean')
     throw Error('Invalid Flash coordinator reservation');
-  return pool.use(owner,flashReservationKey(owner,session,config),resident,
+  // Route identity binds layer ownership, but two snapshots with the same
+  // ownership can impose different local memory ceilings.
+  const key=flashReservationKey(owner,session,config,snapshot.sites[0]);
+  return pool.use(owner,key,resident,
     slot=>runSite(config,snapshot,options,dependencies,resident?slot:undefined));
 }
 
