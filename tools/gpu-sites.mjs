@@ -7,6 +7,7 @@ import {readFile,writeFile,stat,lstat} from 'node:fs/promises';
 import {join} from 'node:path';
 import {deviceMemory} from '../runtime/wan/gpu-memory.mjs';
 import {gpuBin} from '../runtime/wan/gpu-bin.mjs';
+import {admitCard} from '../runtime/wan/gpu-cards.mjs';
 import {checkLayout} from '../runtime/wan/gpu-transfer.mjs';
 export {checkLayout};
 import {pathToFileURL} from 'node:url';
@@ -34,7 +35,7 @@ const sha=text=>createHash('sha256').update(text).digest('hex');
 function inspectDevices(inventory,config,plan) {
   const win=config.site==='windows';
   const devices=win?[config.windowsDevice]:config.linuxDevices;
-  const pattern=win?/RTX 5090(?!\d)/:/R9700(?!\d)/;
+  const choice=siteChoice(config);
   const budgets=plan?.sites[config.site].gpus;
   const limits=localVramLimits(config);
   if(inventory.kind!=='moenet-vulkan-info-v1'||!Array.isArray(inventory.devices)||
@@ -44,8 +45,8 @@ function inspectDevices(inventory,config,plan) {
   return devices.map((device,i)=>{
     const matches=inventory.devices.filter(d=>d.id===device);
     const gpu=matches[0];
-    if(matches.length!==1||gpu.type!=='GPU'||!pattern.test(gpu.name)||/Laptop/.test(gpu.name))
-      throw Error('Expected the correct discrete GPU at '+device);
+    if(matches.length!==1) throw Error('Expected the correct discrete GPU at '+device);
+    const {card,reserve}=admitCard(gpu,config.site,device,choice.find(w=>w.id===device));
     if(devices.length>1) {
       const id=gpu.deviceId?.trim().toLowerCase();
       if(!id||physical.has(id)) throw Error('Two Linux GPUs require distinct physical device IDs');
@@ -58,15 +59,16 @@ function inspectDevices(inventory,config,plan) {
       'Reported free VRAM equals total VRAM. The driver may be reporting capacity instead of available memory.':null;
     const vramLimitBytes=limits[device]??null;
     const budgetBytes=Math.min(gpu.freeBytes,vramLimitBytes??gpu.freeBytes);
-    if(!budgets) return {id:device,freeBytes:gpu.freeBytes,totalBytes:gpu.totalBytes,...(vramLimitBytes!==null&&{vramLimitBytes})};
-    const {index,estimatedVramBytes}=budgets[i];
+    if(!budgets) return {id:device,card,freeBytes:gpu.freeBytes,totalBytes:gpu.totalBytes,...(vramLimitBytes!==null&&{vramLimitBytes})};
+    // Now the card is known, so its own reserve replaces the general one.
+    const {index,runtimeBytes}=budgets[i],estimatedVramBytes=budgets[i].estimatedVramBytes+(runtimeBytes===undefined?0:reserve*2**20-runtimeBytes);
     if(!Number.isSafeInteger(estimatedVramBytes)||estimatedVramBytes<1)
       throw Error('Invalid VRAM estimate on '+device);
     const slackBytes=budgetBytes-estimatedVramBytes;
     if(slackBytes<0) throw Error(`Insufficient GPU memory on ${device} for weights, state and score buffers. `+
       `Need ${estimatedVramBytes} bytes, budget ${budgetBytes} bytes, short by ${-slackBytes} byte${slackBytes===-1?'':'s'} `+
       `(free ${gpu.freeBytes}, vramLimitBytes ${vramLimitBytes??'unset'}).`+(memoryWarning?' '+memoryWarning:''));
-    return {worker:index,id:device,name:gpu.name,deviceId:gpu.deviceId,
+    return {worker:index,id:device,card,name:gpu.name,deviceId:gpu.deviceId,
       ...(gpu.memorySource&&{memorySource:gpu.memorySource,vulkanFreeBytes:gpu.vulkanFreeBytes,driverFreeBytes:gpu.driverFreeBytes}),
       freeBytes:gpu.freeBytes,totalBytes:gpu.totalBytes,vramLimitBytes,budgetBytes,estimatedVramBytes,slackBytes,
       remainingAfterEstimate:slackBytes,...(memoryWarning&&{memoryWarning})};
@@ -132,7 +134,7 @@ async function probeInventory(config,plan) {
 // Resolve the chosen worker of every local GPU before any weights load. A
 // missing library, card or kernel path is an error, never another worker.
 export function localWorkers(config) {
-  return resolveWorkers(config,async()=>(await vulkanInventory()).devices);
+  return resolveWorkers(config,async()=>(await deviceMemory(await vulkanInventory())).devices);
 }
 
 // Probe before deciding the partition. A valid split may exist even if the

@@ -1,0 +1,99 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import {admitCard,checkNative,gpuCard,requireTimings,runtimeReserve} from '../runtime/wan/gpu-cards.mjs';
+import {deviceMemory} from '../runtime/wan/gpu-memory.mjs';
+import {gpuPlan} from '../tools/gpu-plan.mjs';
+import {checkInventory} from '../tools/gpu-sites.mjs';
+import {layerTime,measuredLayers,resolveWorkers} from '../runtime/wan/gpu-native.mjs';
+import {layerCosts} from '../tools/gpu-registration.mjs';
+
+const vega=(id,pciId,name='AMD Radeon Graphics (RADV VEGA20)')=>({id,name,type:'GPU',pciId,deviceId:'0000:0'+(+id.slice(6)+1)+':00.0'});
+const r9700={id:'Vulkan1',name:'AMD Radeon AI PRO R9700 (RADV GFX1201)',type:'GPU',pciId:'1002:7551',deviceId:'0000:09:00.0'};
+
+test('cards are known by product name or PCI ID, and others are refused',()=>{
+  for(const pci of ['1002:66a0','1002:66a1','1002:66a7','1002:66af'])
+    assert.equal(gpuCard(vega('Vulkan0',pci),'linux').card,'Vega 20');
+  assert.equal(gpuCard(r9700,'linux').card,'R9700');
+  for(const [gpu,site] of [[vega('Vulkan0','1002:687f'),'linux'],[vega('Vulkan0','10de:66a1'),'linux'],[vega('Vulkan0',undefined),'linux'],
+    [vega('Vulkan0','1002:66a1'),'windows'],[{...vega('Vulkan0','1002:66a1'),type:'IGPU'},'linux'],
+    [vega('Vulkan0',undefined,'AMD Instinct MI60 / MI50'),'linux'],[r9700,'windows'],[{...r9700,name:'AMD Radeon AI PRO R97000'},'linux']])
+    assert.throws(()=>admitCard(gpu,site,gpu.id,{backend:'native'}),/correct discrete GPU/);
+});
+
+test('Vega 20 has native kernels only, and the choice is never changed for the operator',()=>{
+  const gpu=vega('Vulkan0','1002:66a1');
+  assert.throws(()=>admitCard(gpu,'linux','Vulkan0',{backend:'vulkan'}),/needs --backend native/);
+  assert.equal(admitCard(gpu,'linux','Vulkan0',{backend:'native'}).arch,'gfx906');
+  assert.equal(admitCard(r9700,'linux','Vulkan1',{backend:'vulkan'}).card,'R9700');
+  assert.throws(()=>checkNative(gpu,'linux',{backend:'hip',arch:'gfx900'}),/Expected hip gfx906/);
+  assert.throws(()=>checkNative(gpu,'linux',{backend:'sycl',arch:'gfx906'}),/Expected hip gfx906/);
+  assert.throws(()=>checkNative({...gpu,pciId:undefined},'linux',{backend:'hip',arch:'gfx906'}),/correct discrete GPU/);
+  assert.equal(checkNative(gpu,'linux',{backend:'hip',arch:'gfx906'}).card,'Vega 20');
+});
+
+test('Linux reads the PCI ID of the listed card, and a hidden one is no error',async()=>{
+  const info={devices:[{id:'Vulkan0',name:'AMD Radeon Graphics (RADV VEGA20)',type:'GPU',deviceId:'0000:0a:00.0',freeBytes:3,totalBytes:9}]};
+  const read=async()=>{throw Error('hidden');};
+  const seen=[];
+  const known=await deviceMemory(info,{platform:'linux',read,pciId:async bus=>{seen.push(bus);return '1002:66a1';}});
+  assert.deepEqual([seen,known.devices[0].pciId],[['0000:0a:00.0'],'1002:66a1']);
+  assert.equal('pciId' in (await deviceMemory(info,{platform:'linux',read,pciId:read})).devices[0],false);
+  assert.equal('pciId' in (await deviceMemory(info,{platform:'win32',read,pciId:async()=>'1002:66a1'})).devices[0],false);
+});
+
+const site=(linuxDevices,extra={})=>({site:'linux',profile:'mxfp4',windowsDevice:'Vulkan0',linuxDevices,backend:'native',...extra});
+const inventory=(...devices)=>({kind:'moenet-vulkan-info-v1',devices});
+test('32 GB holds the 14 layers of a single card, 16 GB holds half of them',()=>{
+  const native=[true,true,true],gib=2**30;
+  const card=(id,free)=>({...vega(id,'1002:66a1'),freeBytes:free*gib,totalBytes:Math.ceil(free)*gib});
+  const one=gpuPlan(16384,1,'mxfp4',[14,14],4096,16,'adaptive',true,native),two=gpuPlan(16384,2,'mxfp4',[14,7,7],4096,16,'adaptive',true,native);
+  assert.equal(checkInventory(inventory(card('Vulkan0',31.5)),site(['Vulkan0']),one)[0].card,'Vega 20');
+  assert.throws(()=>checkInventory(inventory(card('Vulkan0',15.5)),site(['Vulkan0']),one),/Insufficient GPU memory/);
+  assert.equal(checkInventory(inventory(card('Vulkan0',15.5),card('Vulkan1',15.5)),site(['Vulkan0','Vulkan1']),two).length,2);
+  assert.throws(()=>checkInventory(inventory(card('Vulkan0',31.5)),{...site(['Vulkan0']),backend:undefined},one),/--backend native/);
+});
+
+test('a mixed site needs times for every card',()=>{
+  const cards=[{id:'Vulkan0',card:'Vega 20'},{id:'Vulkan1',card:'R9700'}];
+  assert.throws(()=>requireTimings(cards,16),/Vulkan0 Vega 20, Vulkan1 R9700.*--layer-ms.*16-row/);
+  assert.throws(()=>requireTimings([{...cards[0],layerMs:3},cards[1]],8),/--layer-ms/);
+  requireTimings(cards.map((c,i)=>({...c,layerMs:i+1})),16);
+  requireTimings([cards[0],{...cards[0],id:'Vulkan1'}],16);
+});
+
+test('a mixed site matches each card to its own native device and chip',async()=>{
+  const devices=[vega('Vulkan0','1002:66a1'),r9700];
+  const hip=(index,arch,deviceId,paths)=>({index,name:'x',arch,driver:'HIP 7.16',paths,deviceId});
+  const list=second=>async()=>({backends:[{backend:'hip',error:null,devices:[hip(0,'gfx1201','0000:09:00.0',['matrix','dot','baseline']),hip(1,second,'0000:01:00.0',['dot','baseline'])]}]});
+  const files=async()=>({worker:'a',library:'b'}),run=arch=>resolveWorkers(site(['Vulkan0','Vulkan1']),async()=>devices,{inventory:list(arch),files});
+  assert.deepEqual((await run('gfx906')).map(w=>[w.id,w.arch,w.index,w.path]),[['Vulkan0','gfx906',1,'dot'],['Vulkan1','gfx1201',0,'matrix']]);
+  await assert.rejects(run('gfx900'),/Expected hip gfx906/);
+});
+
+test('a card of unknown speed is timed once per library, with every card of the site',async()=>{
+  const worker=(id,arch,extra)=>({id,backend:'hip',arch,path:'dot',driver:'HIP 7.16',index:0,pci:id,sha256:{library:'ab'},...extra});
+  const workers=()=>[worker('Vulkan0','gfx906',{measure:true}),worker('Vulkan1','gfx1201')];
+  let runs=0;
+  const time=async w=>{runs++;return w.arch==='gfx906'?{ms8:2.5,ms16:4}:{ms8:1,ms16:1.5};};
+  const first=await measuredLayers(workers(),{},time);
+  assert.equal(first.value,'Vulkan0=2.5:4,Vulkan1=1:1.5');
+  assert.deepEqual(layerCosts(first.value,['Vulkan0','Vulkan1'],16),{Vulkan0:4,Vulkan1:1.5});
+  assert.equal((await measuredLayers(workers(),first.times,time)).value,first.value);
+  assert.equal(runs,2);
+  await measuredLayers(workers().map(w=>({...w,sha256:{library:'cd'}})),first.times,time);
+  assert.equal(runs,4);
+  // Known cards keep today's placement, and a Vulkan card can't be timed this way.
+  assert.equal(await measuredLayers([worker('Vulkan0','gfx1201')],{},time),undefined);
+  assert.equal(await measuredLayers([workers()[0],{id:'Vulkan1',backend:'vulkan'}],{},time),undefined);
+  const run=async(exe,args)=>({stdout:args.includes('--layer-time')?'{"kind":"moenet-layer-time-v1","ms8":2,"ms16":0}\n':''});
+  await assert.rejects(layerTime(workers()[0],{bin:'/x',platform:'linux',run}),/Invalid layer time/);
+});
+
+test('the planner reserves runtime memory for announced native workers only',()=>{
+  assert.deepEqual([undefined,{backend:'vulkan'},{backend:'unreported'}].map(w=>runtimeReserve(w)),[0,0,0]);
+  for(const w of [{backend:'hip',arch:'gfx906'},{backend:'hip',arch:'gfx1201'},{backend:'cuda',arch:'compute 12.0'},{backend:'sycl',arch:'new'}])
+    assert.equal(runtimeReserve(w),768*2**20);
+  const plan=native=>gpuPlan(16384,1,'mxfp4',[14,14],4096,16,'adaptive',true,native).sites.linux.gpus[0].estimatedVramBytes;
+  assert.equal(plan([false,9])-plan([false,4]),5);
+  assert.equal(plan([false,true])-plan([false,4]),768*2**20-4);
+});

@@ -20,7 +20,8 @@
 
 // What the compiled code object can use. Taken from the target the compiler was
 // given and reported by probe_kernel, never derived from a product name.
-#if defined(__gfx1200__) || defined(__gfx1201__)
+// MNB_NO_MATRIX is for tests: a build with 64-lane waves on a card that also has 32.
+#if (defined(__gfx1200__) || defined(__gfx1201__)) && !defined(MNB_NO_MATRIX)
 #define MNB_WMMA 1
 #else
 #define MNB_WMMA 0
