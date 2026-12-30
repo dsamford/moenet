@@ -249,6 +249,12 @@ struct mnb_segment {
     float *logits = nullptr, *expert_w = nullptr, *latent = nullptr, *mid = nullptr, *low = nullptr, *z = nullptr, *shared = nullptr;
     uint32_t *pick = nullptr, *ids = nullptr;
     float *gate_p = nullptr, *score_e = nullptr;
+    // Private expert counts: the router's choices of the last decode, [routed block][rows][experts_used].
+    // Without MNB_EXPERT_FILE there is no list and no copy.
+    int32_t *chosen = nullptr;
+    size_t chosen_at = 0;       // ids copied in this decode
+    uint32_t chosen_rows = 0;   // rows of a finished decode that nobody has read yet
+    bool listing = false;       // on from the first read, so warm-up is never listed
     float *iq_in = nullptr, *iq = nullptr, *iw = nullptr, *ik = nullptr, *score = nullptr, *prob = nullptr, *att = nullptr;
     uint32_t *picked = nullptr;
     float *t = nullptr, *lens = nullptr, *o = nullptr, *gated = nullptr;
@@ -523,6 +529,8 @@ struct mnb_segment {
             low = floats(std::max(pairs, R) * d.latent, "scratch");
             z = floats(R * d.latent, "scratch");
             shared = floats(R * E, "scratch");
+            const char *profile = std::getenv("MNB_EXPERT_FILE");
+            if (profile && *profile) chosen = scratch.host<int32_t>(pairs * routed_blocks());
         }
         if (any_att) {
             iq_in = floats(R * E, "scratch");
@@ -656,6 +664,11 @@ struct mnb_segment {
         if (l.desc.ffn == MNB_FFN_ROUTED) {
             router(l, rows);
             const uint32_t pairs = rows * d.experts_used;
+            if (listing) {
+                // The queue runs in order, so this reads the ids before the next block replaces them.
+                q().memcpy(chosen + chosen_at, ids, (size_t) pairs * 4);
+                chosen_at += pairs;
+            }
             linear(l.latent_down, r, d.width, rows, latent);
             timed("latent");
             acts c = row_major(codes, scales, d.latent / B);
@@ -716,6 +729,32 @@ struct mnb_segment {
         std::memcpy(out, host_io, n * 4);
     }
 
+    size_t routed_blocks() const {
+        size_t n = 0;
+        for (const layer &l : layers) n += l.desc.ffn == MNB_FFN_ROUTED;
+        return n;
+    }
+
+    // Ids only, no times. Reading ends with the values of one decode, each once.
+    int read_experts(mnb_expert_sink_v2_fn sink, void *context) {
+        if (!sink) {
+            if (listing || !chosen) return -1;
+            listing = true;
+            chosen_rows = 0;
+            return 0;
+        }
+        if (!chosen_rows) return -1;
+        const uint32_t rows = chosen_rows;
+        chosen_rows = 0;
+        const int32_t *at = chosen;
+        for (const layer &l : layers) {
+            if (l.desc.ffn != MNB_FFN_ROUTED) continue;
+            if (sink(context, l.desc.block, rows, d.experts_used, at, -1, -1, -1)) return -1;
+            at += (size_t) rows * d.experts_used;
+        }
+        return 0;
+    }
+
     void decode(uint32_t pos, uint32_t rows, const float *in, float *out) {
         need_ready();
         if (broken) fail("a decode failed: reset the segment first");
@@ -723,11 +762,14 @@ struct mnb_segment {
         if (pos != end) fail("position %u does not continue at %u", pos, end);
         if (!rows || rows > d.max_rows || rows > d.capacity - pos) fail("bad row count %u at position %u", rows, pos);
         broken = true;
+        chosen_at = 0;
+        chosen_rows = 0;
         const size_t n = (size_t) rows * d.width * d.streams;
         timed(nullptr);
         send(in, x, n);
         for (layer &l : layers) block(l, pos, rows);
-        receive(x, out, n);
+        receive(x, out, n);  // waits for the ids as well
+        if (listing) chosen_rows = rows;
         end = pos + rows;
         floor = std::max(floor, end > d.max_rollback ? end - d.max_rollback : 0);
         broken = false;
@@ -1207,6 +1249,9 @@ int mnb_segment_decode(mnb_segment *s, uint32_t pos, uint32_t rows, const float 
 int mnb_segment_rollback(mnb_segment *s, uint32_t pos) { return s ? guard(s->dev, [&] { s->rollback(pos); }) : -1; }
 int mnb_segment_seek(mnb_segment *s, uint32_t pos) { return s ? guard(s->dev, [&] { s->reset(pos); }) : -1; }
 int mnb_segment_warm(mnb_segment *s) { return s ? guard(s->dev, [&] { s->warm(); }) : -1; }
+MNB_EXPORT int mnb_expert_read_v2(mnb_segment *s, mnb_expert_sink_v2_fn sink, void *context) {
+    return s ? guard(s->dev, [&] { if (s->read_experts(sink, context)) fail("no expert list to read"); }) : -1;
+}
 int mnb_segment_memory(mnb_segment *s, mnb_memory *memory) {
     if (!s) return -1;
     return guard(s->dev, [&] {
