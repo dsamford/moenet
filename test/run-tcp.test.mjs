@@ -175,5 +175,6 @@ test('the TCP baseline runs beside the first batch, before anything is sent back
   await route.compute(frame);
   assert.deepEqual(order,['baseline','compute W1','compute W2','counted','write '+frame.length]);
   await route.close();
-  await listener.done;
+  // This coordinator leaves without asking for the report.
+  await assert.rejects(listener.done,/The connection ended before the report/);
 });
