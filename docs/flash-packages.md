@@ -6,7 +6,7 @@ These text-only trial packages include Node 22, the Moenet CLI and registration 
 
 1. Get both archive SHA-256 values and the full 40-character Git commit from the trusted operator. Check the archive **before** extracting or running its Node executable. Use `Get-FileHash -Algorithm SHA256` on Windows or `sha256sum` on Linux. Extract into a fresh directory.
 2. From inside the package run the verifier with the expected commit. It checks the script and binary inventory, runs a small synthetic CPU check, plans 1,048,576 positions with the example inventory, and checks the CLI. It opens no listener and allocates no GPU.
-3. Use the same bundled Node for the remaining commands. Set `bin` to the absolute path to the package's bin directory. On Windows also set `decoderBin` to that directory.
+3. Use the same bundled Node for the remaining commands. Set `bin` to the absolute path to the package's bin directory. On Windows also set `decoderBin` to that directory for the default Vulkan coordinator.
 
 ~~~powershell
 .\bin\node.exe tools\verify-flash.mjs --source COMMIT --smoke
@@ -17,6 +17,21 @@ These text-only trial packages include Node 22, the Moenet CLI and registration 
 ~~~
 
 The Windows x64 coordinator uses the MSVC x64 runtime, Vulkan and the native CUDA worker for SM 120. Linux x64 needs Ubuntu 24.04 or a compatible runtime, libgomp, a Vulkan loader with working device enumeration and a matching vendor runtime for each selected device. This experiment targets SM 89, gfx1201 and Battlemage G21/G31. Install compatible NVIDIA drivers, ROCm and Intel Level Zero plus Intel oneAPI 2026.2, UMF and libhwloc15 as applicable. Only the plugins are bundled. Verify the driver, physical PCI identity, free VRAM and active kernel path on the machine running each card. WSL checks cannot establish hardware support in the lab.
+
+### Optional Windows CUDA coordinator
+
+If the verified package includes `bin/cuda`, an RTX 5090 can run the coordinator and MTP on CUDA. Install the matching CUDA 13 runtime and cuBLAS separately and ensure the registration server can find their DLLs on PATH. Keep Vulkan available for device discovery. Use the following fields in the Windows site's private `local.json`, replacing the example paths with absolute paths to the installation.
+
+~~~json
+{
+  "bin": "C:/moenet/bin",
+  "decoderBin": "C:/moenet/bin/cuda",
+  "coordinatorBackend": "cuda",
+  "draftKernels": "native-q8"
+}
+~~~
+
+The worker stays in `bin`. The coordinator uses its own six files in `bin/cuda`. Select `"draftKernels": "ggml"` for standard CUDA MTP. To return to Vulkan, point `decoderBin` at `bin` and remove both `coordinatorBackend` and `draftKernels`. No Linux setting changes. Run the offline allocation check before requesting a session. Check the report's `coordinator.backend` and `coordinator.draftKernels`. Package verification checks the file set and compatibility markers. Only a real request tests GPU execution and output quality.
 
 ## Serve a two-site trial
 
@@ -92,5 +107,7 @@ Build the Flash-specific Windows coordinator and native workers using the guides
 python tools/package-flash.py --windows WIN_BIN --linux LINUX_BIN --cache CACHE --lock INPUTS.json --record
 python tools/package-flash.py --windows WIN_BIN --linux LINUX_BIN --cache CACHE --lock INPUTS.json --out NEW_OUTPUT
 ~~~
+
+To include CUDA alongside Vulkan, build both Flash coordinators from the same revision. In a Windows x64 PowerShell 7 session with Visual Studio 2022 C++ and a full CUDA 13 toolkit, build the extra coordinator with `pwsh -File runtime/wan/build-flash.ps1 -CudaCoordinator -Jobs 3`. Pass its printed output directory as `--coordinator CUDA_BIN` to **both** commands above. The Windows input lock then includes `bin/cuda/moenet-decode.exe`, `llama.dll`, `ggml.dll`, `ggml-base.dll`, `ggml-cpu.dll` and `ggml-cuda.dll` under the same subdirectory. The packager excludes NVIDIA runtime DLLs and all other build outputs. The verifier rejects partial sets, unlisted DLLs, stale Flash decoders and CUDA backends missing the Flash draft entry points. The Linux binary inventory stays unchanged.
 
 Between commands, compare the recorded digests with the independently tested binaries and check the native sources against the recorded Git revision. Recording an input lock does not establish provenance. The second command rejects a changed lock, revision, dependency or executable. Repeat it into another new directory and compare SHA256SUMS. Extract both archives and smoke-test them on their respective platforms. Package verification, PR readiness, release publication and deployment are separate steps.
