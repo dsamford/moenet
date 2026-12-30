@@ -2,6 +2,8 @@
 
 Moenet is a Phase 0 research runtime for splitting mixture-of-experts inference across trusted operators. The project is [MIT licensed](LICENSE). Model files and drivers are provided separately. See [third-party notices](THIRD_PARTY_NOTICES.md).
 
+**Mistral 5 Flash development** · [Offline capacity planner, three independent workers and port plan](docs/mistral-5-flash.md). Flash execution is still under development.
+
 **Prebuilt GPU trial** · [Windows and Linux downloads](https://github.com/dsamford/moenet/releases/tag/v0.1.0-alpha.12) · [Registration and layer transfer](docs/gpu-quickstart.md) · [Full-window plan](docs/gpu-sites.md#target-and-acceptance)
 
 Alpha.12 adds native CUDA workers on Windows and HIP workers on Linux. Vulkan stays the default. With a public MXFP4 cache, [run native int8 on the RTX 5090 and both R9700s](docs/gpu-quickstart.md#start-a-native-session) and [compare fixed three against adaptive drafting](docs/gpu-quickstart.md#compare-fixed-three-with-adaptive) in one warm session. The NVIDIA worker also supports optional NVFP4 expert inputs on compatible RTX 50 GPUs.

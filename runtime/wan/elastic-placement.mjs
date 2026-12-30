@@ -29,11 +29,11 @@ const score=(peak,work)=>Math.log(peak)+Math.log(work);
 // Every active stage needs one layer. The rest can do no better than
 // the fastest rate. At least one stage gets ceil(layers / stages) layers.
 // A suboptimal bound only costs extra planning, never a missed optimum.
-function lowerBound(rates) {
+function lowerBound(rates,layerCount) {
   const min=Math.min(...rates);
-  const work=rates.reduce((n,r)=>n+r,0)+(routed.length-rates.length)*min;
-  const peak=Math.max(...rates,Math.ceil(routed.length/rates.length)*min,
-    routed.length/rates.reduce((n,r)=>n+1/r,0));
+  const work=rates.reduce((n,r)=>n+r,0)+(layerCount-rates.length)*min;
+  const peak=Math.max(...rates,Math.ceil(layerCount/rates.length)*min,
+    layerCount/rates.reduce((n,r)=>n+1/r,0));
   return score(peak,work);
 }
 
@@ -77,15 +77,22 @@ function priorSplit(plan,{previous,tokens,profile,outputCap,rows,draftMode,retur
 // Prefer the existing cuts, then the existing roster, only within a
 // single tolerance of the best current option. Never stack tolerances.
 export function chooseElastic(options) {
-  const {devices,previous,layers,profile}=options;
+  const {layers,profile}=options;
   // Registration verifies both full caches before granting the layer-file
   // capability. Never widen a partial range or fall back to segment files.
   if(!nativeExperts(profile)||layers?.localCards!==1||
      (layers.remoteFrom!==undefined&&layers.remoteFrom!==0)||
      (layers.localTo!==undefined&&layers.localTo!==routed.length))
     throw Error('Elastic placement requires one local GPU and all 28 MXFP4 layer files on both sites');
-  if(!Array.isArray(devices)||devices.length<2||devices.length>maxCards+1)
-    throw Error('Expected one local GPU followed by one to '+maxCards+' remote GPUs');
+  return rankGpuSubsets(options,routed.length,chooseAfterUnload,priorSplit);
+}
+
+// Reuse the subset search, lower bound and stability policy for offline
+// model adapters. Only chooseElastic admits the registered Nano protocol.
+export function rankGpuSubsets(options,layerCount,place,reprice,limit=maxCards) {
+  const {devices,previous}=options;
+  if(!Array.isArray(devices)||devices.length<2||devices.length>limit+1)
+    throw Error('Expected one local GPU followed by one to '+limit+' remote GPUs');
   for(const card of devices) {
     if(!Number.isSafeInteger(card?.freeBytes)||card.freeBytes<0)
       throw Error('Invalid freeBytes on '+card?.id);
@@ -106,9 +113,9 @@ export function chooseElastic(options) {
     if(mask!==all&&cards.some(c=>c.freeBytes===0)) continue;
     // A card is labelled memory-constrained only after all its possible
     // rosters have failed admission. Do not prune away that evidence.
-    if(!same&&best?.safe&&(possible&mask)===mask&&lowerBound(rates)>best.score+1e-10) continue;
+    if(!same&&best?.safe&&(possible&mask)===mask&&lowerBound(rates,layerCount)>best.score+1e-10) continue;
     let plan;
-    try {plan=chooseAfterUnload({...options,devices:cards});}
+    try {plan=place({...options,devices:cards});}
     catch(error) {
       if(!error.message.startsWith('Insufficient GPU memory')) throw error;
       capacityError??=error;
@@ -125,7 +132,7 @@ export function chooseElastic(options) {
     const candidate=evaluate(plan);
     if(same) {
       incumbent=candidate;
-      const prior=priorSplit(plan,options);
+      const prior=reprice(plan,options);
       if(prior) existing=evaluate(prior);
     }
     if(prefer(candidate,best)) best=candidate;

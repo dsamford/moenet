@@ -244,8 +244,8 @@ export function gpuStageCosts(cards,counts,shared,local=1) {
 // the slowest stage, total work, the spread between stages, spare memory on
 // the tightest card, then the earliest cut. Each step fixes one limit and asks
 // whether a split within all limits so far exists.
-function chooseLayers(cards,local,cost,vram,[first,last]) {
-  const layers=routed.length,n=cards.length;
+export function chooseLayers(cards,local,cost,vram,[first,last],layers=routed.length) {
+  const n=cards.length;
   const grid=f=>Array.from({length:n},(_,i)=>Array.from({length:layers},(_,start)=>
     Array.from({length:layers-start+1},(_,count)=>count?f(i,start,count):0)));
   const need=grid(vram),spare=(i,s,c)=>cards[i].budgetBytes-need[i][s][c];
