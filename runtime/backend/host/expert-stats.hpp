@@ -103,6 +103,10 @@ class ExpertStats {
     struct Block {
         Times time,main_time,overlap_time;
         std::array<count,experts> activations{};
+        // For any contiguous high-ID split at k, the sum over maxima
+        // >= k gives exactly how many rows or batches would use a helper.
+        // No row order or per-token routing list leaves the aggregator.
+        std::array<count,experts> row_max{},batch_max{},batch_min{},presence{};
         count slots=0,distinct=0,helper_slots=0,helper_batches=0,helper_rows=0;
     };
     struct Pairs {
@@ -152,19 +156,27 @@ class ExpertStats {
                 block.overlap_time.add(r.overlap_ms);
             }
             std::bitset<experts> ids;
-            int helper=0;
+            int helper=0,batch_max=0,batch_min=experts;
             for(int t=0;t<b.rows;t++) {
                 const int32_t *row=r.ids.data()+t*r.k;
                 const int before=helper;
+                int row_max=0;
                 for(int i=0;i<r.k;i++) {
                     const auto e=size_t(row[i]);
                     ++block.activations[e];
+                    row_max=std::max(row_max,int(row[i]));
+                    batch_min=std::min(batch_min,int(row[i]));
+                    if(!ids.test(e)) ++block.presence[e];
                     ids.set(e);
                     if(r.block==moved && row[i]>=first) ++helper;
                     for(int j=0;j<i;j++) co.add(row[j],row[i]);
                 }
+                ++block.row_max[size_t(row_max)];
+                batch_max=std::max(batch_max,row_max);
                 if(helper>before) ++block.helper_rows;
             }
+            ++block.batch_max[size_t(batch_max)];
+            ++block.batch_min[size_t(batch_min)];
             block.slots+=count(b.rows*r.k);
             block.distinct+=ids.count();
             block.helper_slots+=count(helper);
@@ -200,9 +212,17 @@ class ExpertStats {
                 out<<",\"overlapMs\":";
                 b.overlap_time.print(out);
             }
-            out<<",\"activationCounts\":[";
-            for(size_t i=0;i<b.activations.size();i++) out<<(i?",":"")<<b.activations[i];
-            out<<"]}";
+            const auto histogram=[&](const char *name,const std::array<count,experts> &values) {
+                out<<",\""<<name<<"\":[";
+                for(size_t i=0;i<values.size();i++) out<<(i?",":"")<<values[i];
+                out<<"]";
+            };
+            histogram("activationCounts",b.activations);
+            histogram("rowMaxCounts",b.row_max);
+            histogram("batchMaxCounts",b.batch_max);
+            histogram("batchMinCounts",b.batch_min);
+            histogram("batchPresence",b.presence);
+            out<<"}";
             comma=true;
         }
         out<<"],\"coactivations\":[";

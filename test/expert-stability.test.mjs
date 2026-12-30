@@ -1,0 +1,93 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import {compareDemand} from '../tools/expert-stability.mjs';
+
+// Every entry describes repeated identical rows in one width bucket.
+// Co-activation exports share counters across widths, like the native writer.
+function profile(entries=[{}],model='mistral-5-nano-mxfp4',k=10) {
+  const ms={mean:1,p50:1,p95:1};
+  const batches=new Map(),blocks=[],pairGroups=new Map();
+  for(const {block=3,phase='verify',rows=1,count=1,first=0} of entries) {
+    batches.set(phase+'/'+rows,{phase,rows,count,rolledBackRows:0,decodeMs:ms});
+    const activationCounts=Array(512).fill(0);
+    activationCounts.fill(rows*count,first,first+k);
+    blocks.push({block,phase,rows,count,routedMs:ms,selections:count*rows*k,distinctExpertSum:count*k,
+      activationCounts,helperRows:0,helperBatches:0,helperSelections:0});
+    const key=block+'/'+phase;
+    if(!pairGroups.has(key)) pairGroups.set(key,{block,phase,pairs:0,hits:new Map()});
+    const p=pairGroups.get(key);
+    for(let i=first;i<first+k;i++) for(let j=i+1;j<first+k;j++){
+      const code=i*512+j;
+      p.hits.set(code,(p.hits.get(code)??0)+rows*count);
+      p.pairs+=rows*count;
+    }
+  }
+  const coactivations=Array.from(pairGroups.values(),({block,phase,pairs,hits})=>({
+    block,phase,pairs,distinctPairs:hits.size,
+    top:Array.from(hits,([code,n])=>[Math.floor(code/512),code%512,n])
+      .sort((a,b)=>b[2]-a[2]||a[0]-b[0]||a[1]-b[1]).slice(0,64)}));
+  return {kind:'moenet-expert-stats-v1',model,backend:'hip',arch:'private-arch',path:'matrix',device:42,
+    overlap:true,batches:[...batches.values()],blocks,coactivations,hostname:'private-host',prompt:'private-prompt'};
+}
+
+test('independent distributions normalize to zero divergence even at different volumes',()=>{
+  const a=profile([{count:128}]),b=profile([{count:512,rows:8}]);
+  const r=compareDemand(a,b),[x]=r.blocks;
+  assert.deepEqual([r.complete,r.unmatchedA,r.unmatchedB,r.experts,r.topK],[true,0,0,512,10]);
+  assert.deepEqual([x.rowsA,x.rowsB,x.selectionsA,x.selectionsB],[128,4096,1280,40960]);
+  assert.deepEqual([x.jsBits,x.overlap,x.retained,x.oracle,x.retention,x.smallSample],[0,1,1,1,1,false]);
+  assert.doesNotMatch(JSON.stringify(r),/private|device|backend|activationCounts|hostname|prompt|arch|mistral|routedMs/);
+  assert.match(r.cautions.join(' '),/Cumulative/);
+});
+
+test('Jensen-Shannon divergence in bits uses all IDs and no padding in underfilled rankings',()=>{
+  const a=profile(),b=profile([{first:10}]);
+  const r=compareDemand(a,b,512),[x]=r.blocks;
+  assert.deepEqual([x.k,x.shared,x.jsBits,x.overlap,x.retained,x.oracle,x.retention],[10,0,1,0,0,1,0]);
+  assert.equal(x.smallSample,true);
+  assert.match(r.cautions.join(' '),/Small samples/);
+  const partial=profile([{first:5}]);
+  const [left]=compareDemand(a,partial,5).blocks;
+  const [right]=compareDemand(partial,a,5).blocks;
+  assert.ok(Math.abs(left.jsBits-.5)<1e-12);
+  assert.equal(right.jsBits,left.jsBits);
+  assert.deepEqual([left.tieA,left.tieB,left.shared,left.retained,left.oracle],[true,true,0,0,.5]);
+  // Both top-five rankings resolve ties toward lower IDs. In reverse,
+  // all five IDs selected from 5..14 are present in the 0..9 distribution.
+  assert.deepEqual([right.shared,right.retained,right.oracle,right.retention],[0,.5,.5,1]);
+});
+
+test('multi-width demand evaluates the ranking learned from A on B, not the reverse',()=>{
+  const a=profile([{rows:2},{rows:1,first:10}]),b=profile([{rows:1},{rows:3,first:10}]);
+  const orig=structuredClone(a);
+  const [x]=compareDemand(a,b).blocks;
+  assert.equal(x.k,10);
+  assert.deepEqual([x.usedA,x.usedB,x.covered,x.oracleCovered,x.retained,x.oracle,x.retention],[20,20,10,30,.25,.75,1/3]);
+  assert.ok(x.jsBits>0&&x.jsBits<1);
+  assert.equal(x.tieA||x.tieB,false);
+  assert.equal(compareDemand(b,a).blocks[0].retention,.5);
+  assert.deepEqual(a,orig);
+});
+
+test('matching uses block and phase, excludes unmatched work, and flags partial coverage',()=>{
+  const model='mistral-5-flash-mxfp4';
+  const a=profile([{block:4},{phase:'prefill'},{},{phase:'warmup'}],model);
+  const b=profile([{phase:'prefill',first:10},{},{block:5}],model);
+  const r=compareDemand(a,b);
+  assert.deepEqual([r.complete,r.unmatchedA,r.unmatchedB],[false,2,1]);
+  assert.deepEqual(r.blocks.map(x=>[x.block,x.phase,x.retained]),[[3,'prefill',0],[3,'verify',1]]);
+  assert.match(r.cautions.join(' '),/Only matching/);
+});
+
+test('invalid inputs cannot become stability claims or disclose arbitrary values',()=>{
+  const a=profile();
+  for(const n of [0,1.5,513,-1,'10',NaN,Infinity]) assert.throws(()=>compareDemand(a,a,n),/ranking size/);
+  assert.throws(()=>compareDemand(a,profile([{}],'mistral-5-flash-mxfp4')),/same model/);
+  assert.throws(()=>compareDemand(a,profile([{block:4}])),/No shared/);
+  assert.throws(()=>compareDemand(a,profile([{phase:'prefill'}])),/No shared/);
+  const small=profile([{}],'synthetic-nano',4);
+  assert.throws(()=>compareDemand(small,profile([{}],'synthetic-nano')),/geometry/);
+  assert.throws(()=>compareDemand(small,small,97),/ranking size/);
+  a.blocks[0].activationCounts[0]++;
+  assert.throws(()=>compareDemand(a,profile()),/Invalid native/);
+});

@@ -98,10 +98,20 @@ int main() {
   const concurrent=flash.blocks.find(b=>b.block===3&&b.phase==='prefill');
   assert.equal(concurrent.mainMs.mean,0.25);
   assert.equal(concurrent.overlapMs.mean,0.125);
+  assert.equal(concurrent.rowMaxCounts[18],1);
+  assert.equal(concurrent.rowMaxCounts[511],1);
+  assert.equal(concurrent.batchMaxCounts[511],1);
+  assert.equal(concurrent.batchMaxCounts[18],0);
+  assert.equal(concurrent.batchMinCounts[0],1);
+  assert.equal(concurrent.batchPresence[18],1);
   assert.equal(nano.blocks[0].overlapMs,undefined);
   for(const stats of [flash,nano]){
     for(const b of stats.blocks){
       assert.equal(b.activationCounts.length,512);
+      assert.equal(b.rowMaxCounts.reduce((s,n)=>s+n),b.count*b.rows);
+      assert.equal(b.batchMaxCounts.reduce((s,n)=>s+n),b.count);
+      assert.equal(b.batchMinCounts.reduce((s,n)=>s+n),b.count);
+      assert.equal(b.batchPresence.reduce((s,n)=>s+n),b.distinctExpertSum);
       assert.equal(b.activationCounts.reduce((a,v)=>a+v,0),b.selections);
       assert.equal(b.selections,b.rows*b.count*10);
       assert.equal(b.helperSelections,b.block===3?b.count:0);

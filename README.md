@@ -1,6 +1,7 @@
 # Moenet | Mistral 5 Nano and Flash
 
 [Experimental native expert profiling and concurrency](docs/expert-execution.md) for Nano and Flash are local opt-ins. Existing workers retain their normal execution policy.
+See the [expert routing plan and counter interface](docs/expert-routing-plan.md) for how to extend the experiment.
 
 Moenet is a Phase 0 research runtime for splitting mixture-of-experts inference across trusted operators. The project is [MIT licensed](LICENSE). Model files and drivers are provided separately. See [third-party notices](THIRD_PARTY_NOTICES.md).
 
