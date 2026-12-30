@@ -9,8 +9,15 @@ export function gpuTimingEnabled(source=process.env) {
   return source.MOENET_GPU_TIMING!=='0';
 }
 
+// The Linux kernel moves pages when it compacts memory, whoever caused that. If a page
+// belongs to a buffer that AMD's runtime maps for the GPU, the driver first stops all
+// queues of that process, and a stop that fails can take the card down until a reboot.
+// With these settings the driver owns such buffers and its pages stay in place.
+const steadyQueues={HSA_USE_SVM:'0',HSA_USERPTR_FOR_PAGED_MEM:'0'};
+
 export function nativeEnvironment(strictDevice,source=process.env,platform=process.platform) {
-  const env={...source};
+  // Whoever sets one of these decides about both.
+  const env={...(platform==='linux'&&!Object.keys(steadyQueues).some(k=>source[k]!==undefined)&&steadyQueues),...source};
   const windowsGpu=strictDevice!==undefined&&platform==='win32';
   const preferVram=windowsGpu&&source.MOENET_GPU_VRAM!=='0';
   for(const key of Object.keys(env)) {
