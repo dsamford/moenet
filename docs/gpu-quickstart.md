@@ -298,7 +298,7 @@ An RTX 4090 with the rest of its memory occupied stood in for a 16 GB card. With
 
 ### A worker on Windows
 
-The commands of a worker are the same on Windows, with `.\moenet.cmd` instead of `./moenet`: `--join`, then `--worker`. State goes to `%LOCALAPPDATA%\Moenet\trial`. The option `--linux-devices` and the certificate names keep the word linux, which means the worker role. The worker dials out, so it needs no open port. **This has not run on a Windows PC yet**, only its platform-independent parts on Linux.
+The commands of a worker are the same on Windows, with `.\moenet.cmd` instead of `./moenet`: `--join`, then `--worker`. State goes to `%LOCALAPPDATA%\Moenet\trial`. The option `--linux-devices` and the certificate names keep the word linux, which means the worker role. The worker dials out, so it needs no open port. Choose a model directory whose path has only ASCII characters, and turn off automatic sleep in the Windows power settings, or the PC can fall asleep while the worker waits. **No worker has run on a Windows PC yet.** Registration, approval and an interrupted and resumed model download passed with Node.js for Windows under Wine.
 
 ~~~powershell
 .\moenet.cmd inventory
