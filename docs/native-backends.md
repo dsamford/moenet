@@ -210,6 +210,9 @@ The rules since then:
   products and residual writes are each moved by one binary32 step had 0.5 such rows a run, like the reference on the same
   inputs (0.5; 24 runs). The binary32 copy, whose running sums are off by up to 2e-5, had 4.2 (48 runs). So clearly more
   jumps than the reference has are a hint of inaccurate sums, but not proof of a mistake.
+  HIP on an R9700, on the same 24 inputs: `matrix` 1.2 rows a run, in 12 of 24 runs, and `dot` 1.8, in 14 runs, against
+  0.5 in 8 runs for the reference. That is far from the binary32 copy, but probably above the reference. The rows are not
+  independent, so 24 runs cannot settle it.
 
 So at full size the proof consists of the single products, the steps, each block on real inputs, single rows against
 larger batches, rollbacks, and the wiring check. A first run on a new kind of card should also compare a whole session's
@@ -293,7 +296,7 @@ States: **tested** on that card, **path tested** (the same path ran correctly on
 
 HIP self-test on an R9700, 2026-12-29, **passed on all three paths**: 438 checks with the small generated model, 342 with public
 blocks 20-22, 951 with calibrated blocks 12-19 and 192 with the calibrated last blocks 38-39. With the generated model at
-full size `matrix` and `dot` passed all checks; the run on `baseline` was cut off before the last block and the segment. All
+full size `matrix` and `dot` passed as well, and `baseline` passed its 143 checks in a run of its own. All
 22 errors planted in the HIP kernels were found, two of them only at full size.
 
 HIP attention searches every position held. Fourteen routed layers, 16 rows, moenet's Node client, back to back, median ms
@@ -304,6 +307,26 @@ per batch, one run each on a busy machine:
 | 0 | 20.8 | 19.6 |
 | 8,192 | 25.1 | 20.3 |
 | 14,336 | 28.1 | 18.3 |
+
+**HIP against the Vulkan worker of alpha.11.** The same fourteen layers plus the last blocks (`--tail`), a window of 32,768
+positions, moenet's Node client, one R9700. Two runs each in the order Vulkan, HIP, HIP, Vulkan, no other work on the AMD
+cards, but the CPU was busy with other jobs. Median ms per batch, both runs:
+
+| Rows | From position | HIP, back to back | Vulkan, back to back | HIP, after 40 ms idle | Vulkan, after 40 ms idle |
+|---|---|---|---|---|---|
+| 1 | 2,325 | 8.4, 8.5 | 7.8, 9.6 | 9.8, 9.8 | 13.5, 14.5 |
+| 4 | 2,025 | 11.0, 11.0 | 11.9, 12.6 | 12.0, 12.3 | 17.2, 19.6 |
+| 4 | 18,409 | 11.4, 12.1 | 13.6, 14.5 | 12.6, 12.7 | 22.1, 23.3 |
+| 4 | 30,697 | 11.1, 12.0 | 15.6, 19.9 | 12.2, 13.1 | 24.1, 24.5 |
+| 16 | 0 | 18.3, 18.8 | 24.5, 25.0 | 19.5, 20.2 | 32.9, 32.9 |
+| 16 | 16,384 | 18.7, 19.0 | 25.2, 25.3 | 20.1, 20.2 | 33.9, 34.9 |
+| 16 | 28,672 | 19.6, 19.6 | 26.2, 38.3 | 21.0, 21.2 | 35.1, 37.8 |
+
+So with one row back to back and a short text HIP is not faster. Generation has pauses between batches, so there the
+columns after idle time count. An earlier pair of runs gave the same picture.
+
+**One hour of repeated requests** on one R9700: 360 requests, 163,215 batches with prompts of 4,096 and 14,000 rows and
+rollbacks. Every request gave the same bits as the first of its length. The memory of the card and of the process did not grow.
 
 **Whole sessions with the release files.** Two R9700s served as the Linux site, with registration, `--resident`, `--tail`,
 16,384 prompt tokens, 16 rows and depth 12, over a simulated link of 42 ms and 265 Mbit/s. The coordinator and its first
@@ -324,6 +347,12 @@ and by up to 2.7, while the closest choice in these texts had a gap of 0.3. No h
 differently after a close choice. Repeating both prompts in a resident `mxfp4` session gave identical bits.
 Without `--tail` the tokens were the same again, with 416 (HIP) and 402 tok/s (Vulkan) for the prompt, because full replies fill
 this link, and 26.0 and 18.5 tok/s for the output.
+
+**An unmodified alpha.11 coordinator with HIP workers** (same set-up, `mxfp4`, two requests each with 16 and 256 output tokens
+in one resident session): the same tokens and the same bits as with the new coordinator, and the same tokens as its own
+Vulkan session. HIP reached 615-630 tok/s for the prompt and 27.0-27.9 for the output, Vulkan 409-442 and 18.9-19.3. The
+Vulkan session ran later, with other jobs on the neighbouring cards. The Windows program itself was not part of this test:
+its JavaScript ran on Linux with a Linux build of the decoder.
 
 The AMD paths ran only on an R9700, with 32 lanes per wave. Targets whose dot product is another instruction (`sdot4`)
 count as compiled only for that path, and so do Vega 20 and CDNA altogether, because they have only 64-lane waves.
