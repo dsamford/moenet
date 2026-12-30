@@ -1,8 +1,56 @@
-# Two-site GPU timing
+# Run reports and GPU timing
 
-Both sites keep telemetry on their own machine. The inference connection carries no additional bytes. The Linux operator can supply a filtered log after the run. Only share it with a trusted operator. Sequence numbers, positions and batch sizes reveal request lengths and draft activity.
+After each request both registered sites save the same report: speed, a breakdown of a round, each GPU worker's times, the link, the cards and errors. Nobody has to copy a log. The separate log analysis [below](#join-two-logs) remains for direct sites and older releases.
 
-## Record a session
+## The run report
+
+Reports are on by default when both sites run a version that supports them. They are written to `reports` in the private state directory, `%LOCALAPPDATA%\Moenet\trial\reports` on Windows and `~/.local/share/moenet/trial/reports` on Linux, or below `--state`. The file name holds the start time in UTC and a random id, and is the same on every site.
+
+~~~sh
+./moenet report                       # print the newest report
+./moenet report FILE
+./moenet report --compare             # compare the last two
+./moenet report --compare FILE_A FILE_B
+./moenet report --json FILE           # the summary as data
+~~~
+
+Use `moenet.cmd` on Windows. Add `--state DIR` for another identity. From a source checkout, `node tools/gpu-report.mjs FILE` does the same. The file itself is JSON: `summary` first, then `links` and `sites`, where each site has its cards, settings and a table with one row per batch. The coordinator adds one row per round. An agent can answer new questions from these tables without another run.
+
+A comparison starts with a warning when the model, backend, kernel path, expert format or kernel library differs. Such runs do different arithmetic. Their speeds can be compared, their output hashes cannot. A different build of the decoder is listed with the settings. One run each proves little, so repeat both before trusting a small difference.
+
+### What is sent
+
+The exchange uses the existing mutually authenticated connection. It happens after the last reply of a request and before the next request, never during a round. The coordinator asks for the other site's part, adds its own and returns all parts. Before the first request it also measures the link with 10 small round trips and 3 transfers in batch size each way.
+
+A report omits prompt and output text, token ids, output hashes, host and user names, addresses, paths, GPU serial numbers and enrollment codes. A failure includes only a known phase, a fixed message for that phase and a recognized error code when available. The original exception text stays off the wire. Reports do show request length, batch sizes, draft acceptance, card models, versions and load. Keep them in the private state directory and review them before publishing.
+
+Each site treats the other's part as untrusted data. It accepts only known fields within fixed limits: 4 MiB compressed per site, 12,288 batches and 8,192 rounds. A longer prompt keeps its start and its most recent batches and states how many are left out.
+
+Start a site with `--no-report` to turn reports off. It then writes none and sends none. The other site still writes its own part and lists the missing one as `not-offered`. The same happens with an older release on the other side.
+
+### Failed and stopped runs
+
+Each site writes its own part as soon as a request ends, for whatever reason, and then tries the exchange for a few seconds. When one site fails and the connection still works, both sites get both parts. When the connection is lost, each site keeps its own part, `complete` is `false` and `missing` gives the reason. A process that is killed writes nothing.
+
+### Read the numbers
+
+* No clock of one machine is ever compared with another's. `links` in a round is the coordinator's wait for a batch minus the time the other site reports having held it. It covers both directions, TLS and the operating systems' buffers.
+* **One round.** The parts are means and add up to the mean round. `coordinator GPU worker` and `worker W1` are native segment times. `its pipe and queue` is what the supervisor adds around them. `first blocks`, `last blocks and head`, `decoder pipe`, `MTP sync`, `rollback` and `output hashes` need a decoder that reports them, otherwise they appear in combined lines. `output hashes` is the time a round spends handing the scores behind each output token to a side thread, which computes their SHA-256 for the parity checks. The line under `Speed` shows what one hash costs there. Rounds that sent a draft ahead of the previous reply overlap, so the breakdown leaves them out and counts them separately.
+* **Row counts.** Times are given for each number of rows, split into batches with the same number of rows as the batch before and batches where it changed. A gap between the two is time spent on switching.
+* **Idle before** is the time a GPU worker waited since its previous batch. Long gaps let a card lower its clock.
+* **Cards** are read about once a second, on Windows through `nvidia-smi` every two seconds. Memory is the whole card's, including other programs. A dash means the source was not readable.
+* **Processor busy** covers the whole machine. On Linux the part used by moenet is listed beside it.
+* **Links** give application round trips at the start and end. With `ss` installed, each Linux site reports its outbound TCP retransmits and segments, inbound out-of-order packets and TCP round trips. Counts are per request and include the three end probes. Missing readings show a dash. Windows provides the application measurements only. The bandwidth figure is the best of three short transfers on a new connection, so the link can be faster.
+* **Late shaders** are counted only with `MOENET_GPU_SHADERS=1`. See [late shaders](late-shaders.md).
+* `MOENET_GPU_TIMING=0` also removes the native GPU times from the report.
+
+The format is not limited to two sites. `sites` lists them in chain order and `links` has one entry per measured connection with `from` and `to`.
+
+## Join two logs
+
+Direct sites do not exchange reports. Their timing lines stay on each machine, and the Linux operator can supply a filtered log after the run. Only share it with a trusted operator. Sequence numbers, positions and batch sizes reveal request lengths and draft activity.
+
+### Record a session
 
 Start the Windows registration server with its default timing enabled and capture stderr. The server process writes the timing lines. The separate `run` command only submits a request. Save the lines for one measured request in `request.log`, including its `MOENET_GPU_TIMING_ID` line. For an existing trial use its per-request `stderr-4096.txt`. Keep the inference JSON from the same request.
 
@@ -17,7 +65,7 @@ grep -E '^(MOENET_GPU_(TIMING_ID|REMOTE) |W[12] MOENET_GPU_SEGMENT )' \
 
 Keep one Linux route per log. A resident primer may precede the measured request. If placement changes and workers reload, split the log at the new timing ID. The worker records queue and service durations on its monotonic clock. Host clocks need no synchronization. Set `MOENET_GPU_TIMING=0` to disable timings.
 
-## Combine the logs
+### Combine the logs
 
 Run this from the repository root on Windows after receiving the filtered Linux file.
 
@@ -25,9 +73,11 @@ Run this from the repository root on Windows after receiving the filtered Linux 
 node tools/gpu-telemetry.mjs --report trial.json --windows request.log --linux linux-timing.log
 ~~~
 
+With a complete run report of two sites, `--run REPORT` replaces both logs: `node tools/gpu-telemetry.mjs --report trial.json --run REPORT`.
+
 Add `--frames` to include per-exchange data. In a prebuilt Windows package use `.\bin\node.exe` in place of `node`. The command prints JSON. It checks sequence, worker index, position, row count and byte counts against the inference report. When both logs carry timing IDs, it also checks the ID derived from the shared route handshake. Alpha.10 logs lack this ID. Verify the operator supplied the right session if `sessionIdMatched` is false.
 
-## Read the measurements
+### Read the joined logs
 
 * `wanAndRemoteMs` is the window between completion of the Windows worker and receipt of the complete reply. It includes socket scheduling and both directions of transfer.
 * Each worker's `nativeMs` covers native segment computation, including host validation and synchronization. It measures elapsed time in the worker. Isolating GPU kernels requires a device profiler.

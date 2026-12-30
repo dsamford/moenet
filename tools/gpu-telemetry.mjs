@@ -146,9 +146,15 @@ export function gpuTelemetry(report,windowsLog,linuxLog,{frames=false}={}) {
 
 if(process.argv[1]&&pathToFileURL(process.argv[1]).href===import.meta.url) {
   const {values:v}=parseArgs({options:{report:{type:'string'},windows:{type:'string'},
-    linux:{type:'string'},frames:{type:'boolean'}}});
-  check(v.report&&v.windows&&v.linux,
-    'Usage: node tools/gpu-telemetry.mjs --report inference.json --windows request.log --linux worker.log [--frames]');
-  const [report,windows,linux]=await Promise.all([v.report,v.windows,v.linux].map(path=>readFile(path,'utf8')));
+    linux:{type:'string'},run:{type:'string'},frames:{type:'boolean'}}});
+  check(v.report&&(v.run?!v.windows&&!v.linux:v.windows&&v.linux),
+    'Usage: node tools/gpu-telemetry.mjs --report inference.json (--run run-report.json | --windows request.log --linux worker.log) [--frames]');
+  const report=await readFile(v.report,'utf8');
+  let windows,linux;
+  // A run report holds the same timings as both logs.
+  if(v.run) {
+    const {loadReport,timingLines}=await import('./gpu-report.mjs');
+    ({windows,linux}=timingLines(await loadReport(v.run)));
+  } else [windows,linux]=await Promise.all([v.windows,v.linux].map(path=>readFile(path,'utf8')));
   console.log(JSON.stringify(gpuTelemetry(JSON.parse(report),windows,linux,v),null,2));
 }
