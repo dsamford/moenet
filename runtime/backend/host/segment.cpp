@@ -3,6 +3,7 @@
 // backend library instead of llama.cpp.
 #include "flash.hpp"
 #include "library.hpp"
+#include "expert-stats.hpp"
 #include "../../wan/segment-context.hpp"
 #include "../../wan/handoff.hpp"
 #include <chrono>
@@ -63,7 +64,7 @@ bool finite(const std::vector<float> &v,size_t n) {
     return true;
 }
 
-std::string quoted(const std::string &s) {
+std::string json_quoted(const std::string &s) {
     std::string q="\"";
     for(const char c: s) if(c=='"' || c=='\\') {q+='\\'; q+=c;} else q+=uint8_t(c)<32 || uint8_t(c)>126?'?':c;
     return q+"\"";
@@ -82,12 +83,12 @@ int list_devices() {
                 const bool known=lib.device_location && !lib.device_location(i,at,sizeof(at));
                 std::string paths;
                 for(const char c: std::string(d.paths)) paths+=c==','?std::string("\",\""):std::string(1,c);
-                devices+=(i?",":"")+std::string("{\"index\":")+std::to_string(i)+",\"name\":"+quoted(d.name)+",\"arch\":"+quoted(d.arch)+
-                    ",\"driver\":"+quoted(d.driver)+",\"paths\":[\""+paths+"\"],\"deviceId\":"+(known?quoted(at):"null")+
+                devices+=(i?",":"")+std::string("{\"index\":")+std::to_string(i)+",\"name\":"+json_quoted(d.name)+",\"arch\":"+json_quoted(d.arch)+
+                    ",\"driver\":"+json_quoted(d.driver)+",\"paths\":[\""+paths+"\"],\"deviceId\":"+(known?json_quoted(at):"null")+
                     ",\"freeBytes\":"+std::to_string(d.memory_free)+",\"totalBytes\":"+std::to_string(d.memory_total)+"}";
             }
         } catch(const std::exception &e) {error=e.what(); devices.clear();}
-        out+=comma+"{\"backend\":\""+name+"\",\"error\":"+(error.empty()?"null":quoted(error))+",\"devices\":["+devices+"]}";
+        out+=comma+"{\"backend\":\""+name+"\",\"error\":"+(error.empty()?"null":json_quoted(error))+",\"devices\":["+devices+"]}";
         comma=",";
     }
     std::puts((out+"]}").c_str());
@@ -134,16 +135,39 @@ struct Final {
     }
 };
 
-void serve(const mnb::Session &s,const mnb_segment_desc &d,int first,int next,int layer_count,bool cpu,const Final *tail) {
+// Local-only callback. No backend-owned memory may escape a completed decode.
+struct ProfileBatch {
+    mnb::ExpertStats *stats;
+    int rows;
+    const char *phase;
+    static int record(void *context,int32_t block,uint32_t n,uint32_t k,const int32_t *ids,float ms,float main_ms,float overlap_ms) noexcept {
+        auto &b=*static_cast<ProfileBatch *>(context);
+        if(n!=uint32_t(b.rows)) return -1;
+        try {b.stats->record(block,b.rows,int(k),ids,ms,b.phase,main_ms,overlap_ms);}
+        catch(...) {return -1;}
+        return 0;
+    }
+};
+
+void serve(const mnb::Session &s,const mnb_segment_desc &d,int first,int next,int layer_count,bool cpu,const Final *tail,
+           mnb::ExpertStats *stats) {
     const int rows_limit=int(d.max_rows),drafts=int(d.max_rollback),capacity=int(d.capacity);
     const int prefix=warm_prefix(capacity);
+    const auto prompt=env("MNB_EXPERT_PROMPT_TOKENS");
+    const int prefill=stats && !prompt.empty()?natural(prompt,"invalid expert prompt length"):0;
+    require(prefill<=capacity,"expert prompt length exceeds capacity");
+    // With marks, everything outside a marked stream is warm-up. Older launchers send none.
+    const bool marks=stats && env("MNB_EXPERT_FRAMES")=="1";
+    constexpr uint32_t mark=0x31535845u; // EXS1
+    mnb::ExpertPhases phases(prefix!=0,prefill,marks);
+    int prompt_length=prefill;
     const size_t width=size_t(d.width)*d.streams;
     std::vector<float> in(rows_limit*width),out(rows_limit*width);
     const uint64_t bytes=s.memory().state;
     Handoff handoff;
     const bool ahead=send_ahead(); // the backend's rollback window spans batches by itself
     const uint32_t flags=uint32_t(cpu)|(ahead?cross_batch:0)|(tail?normalized_reply:0)|(rows_limit!=8?uint32_t(rows_limit)<<8:0)|(drafts!=3?uint32_t(drafts)<<16:0)|
-        handoff.offer(first,next,rows_limit*width*sizeof(float));
+        (marks?0:handoff.offer(first,next,rows_limit*width*sizeof(float))); // marks arrive on standard input
     // Flash uses RDG4 so the supervisor can reject a stale or mismatched worker before the first frame.
     const uint32_t magic=(d.parts & MNB_PART_LOGIT_ROUTER_V1)?0x34474452u:0x33474452u;
     const uint32_t ready[]={magic,uint32_t(layer_count),d.capacity,flags,uint32_t(bytes),uint32_t(bytes>>32)};
@@ -163,9 +187,33 @@ void serve(const mnb::Session &s,const mnb_segment_desc &d,int first,int next,in
     for(;;) {
         uint32_t h[4];
         size_t n=sizeof(h);
-        if(!handoff.receives()) n=std::fread(h,1,sizeof(h),stdin);
-        else if(!handoff.header(h)) return;
-        if(!n && std::feof(stdin) && !std::ferror(stdin)) return;
+        bool over=false;
+        if(handoff.receives()) over=!handoff.header(h);
+        else {
+            n=std::fread(h,1,sizeof(h),stdin);
+            over=!n && std::feof(stdin) && !std::ferror(stdin);
+        }
+        if(over) {
+            if(stats) stats->flush();
+            return;
+        }
+        if(marks && n==sizeof(h) && h[0]==mark) {
+            // [EXS1, 1 = start, prompt tokens or 0] or [EXS1, 2 = end, final position], then 0. No reply.
+            require((h[1]==1 || h[1]==2) && h[2]<=uint32_t(capacity) && !h[3],"invalid expert stream mark");
+            if(h[1]==1) {prompt_length=int(h[2]); phases.start(prompt_length);}
+            else phases.end();
+            if(stats) {
+                try {
+                    if(h[1]==1) stats->stream_start(prompt_length);
+                    else stats->stream_end(int(h[2]));
+                } catch(const std::exception &) {
+                    // A failed diagnostic enqueue must not stop inference.
+                    stats->abandon();
+                    stats=nullptr;
+                }
+            }
+            continue;
+        }
         if(n==sizeof(h) && !last && handoff.start(h)) continue;
         stamp(0);
         int pos=0,rows=0;
@@ -188,8 +236,10 @@ void serve(const mnb::Session &s,const mnb_segment_desc &d,int first,int next,in
         if(pos==0) s.ok(s.lib.segment_reset(s.seg));
         else if(seed) s.ok(s.lib.segment_seek(s.seg,uint32_t(pos)));
         else if(back) s.ok(s.lib.segment_rollback(s.seg,uint32_t(pos)));
+        const auto decode_start=stats?std::chrono::steady_clock::now():start;
         s.decode(uint32_t(pos),uint32_t(rows),in.data(),out.data());
         stamp(3);
+        const double decode_ms=stats?std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-decode_start).count():0;
         // A hand-off checks every value while it copies.
         require(handoff.sends() || finite(out,count),"invalid segment output");
         size_t produced=count;
@@ -207,6 +257,19 @@ void serve(const mnb::Session &s,const mnb_segment_desc &d,int first,int next,in
         require(!std::fflush(stdout),"reply failed");
         stamp(5);
         if(trace) std::fprintf(stderr,"MOENET_GPU_HOP %u %d %lld %lld %lld %lld %lld %lld\n",h[1],rows,at[0],at[1],at[2],at[3],at[4],at[5]);
+        if(stats) {
+            // Only classify a batch when the prompt boundary is known.
+            const char *phase=phases.next(!last,pos,rows);
+            ProfileBatch b{stats,rows,phase};
+            // The reply is out already. Counting may stop here, the session may not.
+            try {
+                require(!s.lib.expert_read_v2(s.seg,ProfileBatch::record,&b),"no expert windows");
+                stats->batch(rows,decode_ms,pos>0 && !seed?back:0,phase,pos,prompt_length);
+            } catch(const std::exception &) {
+                stats->abandon();
+                stats=nullptr;
+            }
+        }
         end=pos+rows;
         previous=rows;
         last=h[1];
@@ -256,6 +319,9 @@ int run(int argc,char **argv) {
     const bool cpu=want=="cpu";
     const int index=cpu?0:native_device(vulkan,lib->device_count());
     const auto info=mnb::query(*lib,index);
+    const std::string stats_file=env("MNB_EXPERT_FILE");
+    if(!stats_file.empty())
+        require(lib->expert_read_v2,"expert profiling requires matching host and native library");
     require(!flash || (info.flags & MNB_HAS_LOGIT_ROUTER_V1),"Flash logit routing unavailable");
 
     std::vector<std::unique_ptr<mnb::Gguf>> files;
@@ -316,13 +382,23 @@ int run(int argc,char **argv) {
             static_cast<unsigned long long>(moved.scratch),static_cast<unsigned long long>(moved.host));
     }
     s.ok(lib->segment_warm(s.seg));
+    std::unique_ptr<mnb::ExpertStats> stats;
+    if(!stats_file.empty()) {
+        require(!lib->expert_read_v2(s.seg,nullptr,nullptr),"failed to arm native expert profiling");
+        stats=std::make_unique<mnb::ExpertStats>(stats_file,flash?model:"mistral-5-nano-mxfp4",
+            lib->backend_name(),info.arch,lib->path(s.dev),index,false,
+            peer?split.block:-1,peer?split.first:0,peer?split.target:-1,
+            int(d.max_rollback),env("MNB_EXPERT_FRAMES")=="1");
+    }
+    if(stats) std::fprintf(stderr,"MOENET_GPU_EXPERT_OPTIONS PROFILE 1 OVERLAP 0\n");
+    if(stats && env("MNB_EXPERT_FRAMES")=="1") std::fprintf(stderr,"MOENET_GPU_EXPERT_FRAMES 1\n");
     const auto m=s.memory();
     std::fprintf(stderr,"MOENET_GPU_SLICE %d %d WEIGHT_BYTES %llu CACHE_BYTES %llu\n",first,last,
         static_cast<unsigned long long>(m.weights),static_cast<unsigned long long>(m.state));
     std::fprintf(stderr,"MOENET_GPU_MEMORY WEIGHTS %llu STATE %llu SCRATCH %llu HOST %llu\n",static_cast<unsigned long long>(m.weights),
         static_cast<unsigned long long>(m.state),static_cast<unsigned long long>(m.scratch),static_cast<unsigned long long>(m.host));
     const int next=part.end>=(flash?mnb::flash_count:route_count)?0:flash?mnb::flash_blocks[part.end]:routed[part.end];
-    serve(s,d,first,next,part.end-part.begin,cpu,final_step.get());
+    serve(s,d,first,next,part.end-part.begin,cpu,final_step.get(),stats.get());
     return 0;
 }
 }
