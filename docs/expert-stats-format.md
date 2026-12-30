@@ -11,9 +11,11 @@ node tools/expert-profile.mjs results/local/card-a.json results/local/card-b.jso
 node tools/expert-profile.mjs --top 3 --json results/local/card-a.json
 ```
 
-The offline command prints one summary per file in input order. JSON output is an array. It keeps files separate even if native device numbers match. Decode and routed timings retain their phase and batch width. The activation ranking combines widths within each block and phase. An expert counts as hot if it received at least twice the mean selections across all 512 experts. Unused means zero selections in this sample. Both labels are descriptive, especially for small samples. Neither determines placement.
+The offline command prints one summary per file in input order. JSON output is an array. It keeps files separate even if native device numbers match. Decode and routed timings retain their phase and batch width. The activation ranking combines widths within each block and phase. For a real layer, compare each ID's count with the mean across all 512 experts. Hot means at least twice the mean. Cold means at least one selection and at most half the mean. Unused means zero observed selections. When the mean is below two, no observed expert can qualify as cold. These are descriptive labels for this sample. They do not determine placement. The small checker uses four of 96 synthetic experts and the larger checker uses ten of 24.
 
-`--top` selects 1 to 64 entries per ranking, default 5. The two rankings show the most frequently selected expert IDs and the strongest same-row pairs by absolute count, including repeat selections on speculative work. In JSON, `mostUsed` contains ID and count pairs, and `strongest` contains the two IDs followed by the count. The summary still contains private routing statistics. Do not publish it.
+`--top` selects 1 to 64 entries per ranking, default 5. The rankings include repeat selections on speculative work. In JSON, `mostUsed` and `coldest` contain ID and count pairs, and `strongest` contains two IDs followed by the count. Each block's `devices` attributes disjoint ranges of expert IDs to the owner and any same-host HIP helper. Use the same block-wide mean for both ranges. The summary still contains private routing statistics. Do not publish it.
+
+The `coactivation` summary shows the number of pairs and events covered by the exported list, whether it is truncated and the two device ordinals for each top pair. Jaccard similarity divides rows selecting both IDs by rows selecting at least one of them. Look at the count as well. A pair observed together once can score 1.0 without supporting a placement decision.
 
 ## Identify the run
 
@@ -24,7 +26,7 @@ Use `model`, `backend`, `arch`, `path`, `device` and `overlap` to distinguish pr
 | Collection | Grouped by | Measurements |
 | --- | --- | --- |
 | `batches` | Phase, row width | Completed decode calls, host `decodeMs` and `rolledBackRows` |
-| `blocks` | Native block, phase, row width | Routing demand, helper dispatches and GPU `routedMs` |
+| `blocks` | Native block, phase, row width | Routing demand, helper dispatches, GPU `routedMs` and optional `mainMs` and `overlapMs` |
 | `coactivations` | Native block, phase | Exact unordered pair counts across batch widths |
 
 `prefill` and `verify` indicate known prompt and output work. `inference` covers an unknown or mixed boundary. `warmup` identifies explicitly classified startup work. Keep workloads and phases separate when comparing demand. A rejected proposal still consumed GPU work. `rolledBackRows` counts the rollback observed when the next batch arrived. It cannot identify the rejected slots, and a discarded terminal suffix may have no following rollback.
@@ -52,7 +54,7 @@ node tools/expert-service.mjs --json results/local/candidate.json
 
 Each input produces a separate table in order, or one entry in the JSON array. Site and worker numbers belong to that run. Match them against the placement before comparing cards. Compare like workloads, phases, row counts and group assignments. A group here means one assigned routed layer.
 
-The command validates the report and recomputes statistics from each worker’s recorded service intervals. It shows the mean, median and 95th percentile in milliseconds per batch and per assigned group. Service includes the local worker pipe, backend work and any extra blocks on that stage. It measures elapsed time, so it cannot establish GPU utilization or the cost of a single expert. Per-group values divide the interval by the assigned count, including any fixed overhead.
+The command validates the report and recomputes statistics from each worker’s recorded service intervals. It shows the mean, median and 95th percentile in milliseconds per batch and per assigned group. Service includes the local worker pipe, backend work and any extra blocks on that stage. GPU worker and queue intervals have separate sample counts. Missing GPU or queue values stay unavailable. A GPU worker interval includes host checks and synchronization. It cannot establish GPU utilization or the cost of a single expert. Per-group values divide the service interval by the assigned count, including any fixed overhead.
 
 `prefill` and `verify` use the coordinator’s prompt length when available. Unknown or mixed boundaries use `inference`. Sample counts show usable intervals over retained batches in each bucket. Missing and negative intervals are excluded. Zero is a valid measurement. A partial report flags missing sites, incomplete tables, sequence gaps, unmatched batches or missing service times. Gaps may already be explained by omitted batches. Avoid adding those counts together.
 
