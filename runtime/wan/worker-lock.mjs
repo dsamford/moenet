@@ -11,7 +11,7 @@ const mine=new Set();
 const gone=e=>{if(e.code!=='ENOENT') throw e;};
 // Containers can share a host name but not their processes, and a restarted one
 // gives its new process the old number. Linux tells both apart.
-const proc=async(name,read=readFile)=>read('/proc/'+name,'utf8').catch(()=>null);
+const proc=async(name,read=readFile)=>process.platform==='linux'?read('/proc/'+name,'utf8').catch(()=>null):null;
 const started=async pid=>(await proc(pid+'/stat'))?.replace(/^.*\) /s,'').split(' ')[19]??null;
 async function place() {
   const boot=await proc('sys/kernel/random/boot_id'),space=await proc('self/ns/pid',readlink);
@@ -19,7 +19,11 @@ async function place() {
 }
 async function alive({pid,start},touchedMs) {
   try {process.kill(pid,0);} catch(e) {if(e.code==='ESRCH') return false;}
-  if(start) return await started(pid)===start;
+  if(start) {
+    // A restricted /proc or a transient read error cannot prove PID reuse.
+    const current=await started(pid);
+    return current===null||current===start;
+  }
   // Windows reuses numbers too. Nobody who last touched the file before this
   // computer started still runs, nor anyone who had our number before us.
   return touchedMs>=Date.now()-(pid===process.pid?process.uptime()*1000+1000:uptime()*1000+60000);
