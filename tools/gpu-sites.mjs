@@ -456,7 +456,7 @@ async function siteRun(values,channel,recorder,use) {
       if(!channel&&(report.localParity===false||report.comparison?.tokensMatch===false)) process.exitCode=2;
       if(recorder) await share('ok',{rounds:reportRounds(row.steps),result:{...(report.sendAhead&&{ahead:{pattern:report.sendAhead.pattern.join('-'),batches:row.network.targetPasses,rows:row.network.decodeRows,
         discardedBatches:report.sendAhead.discarded,discardedRows:report.sendAhead.discardedRows}}),promptTokens:row.promptTokens,outputTokens:row.tokens.length,stop:row.stop,
-        firstTokenMs:row.firstTokenMs,wallMs:row.wallMs,requestMs:timings.requestMs,preflightMs:timings.preflightMs,routeStartupMs:timings.routeStartupMs,
+        firstTokenMs:row.firstTokenMs,wallMs:row.wallMs,hashMs:row.hashMs,requestMs:timings.requestMs,preflightMs:timings.preflightMs,routeStartupMs:timings.routeStartupMs,
         decoderReadyMs:timings.decoderReadyMs,warmupMs:timings.warmupMs,checkpoints:report.prefixes.length,
         localParity:report.localParity,tokensMatch:report.comparison?.tokensMatch??report.comparison?.equal,upBytes:row.network?.upBytes,downBytes:row.network?.downBytes}});
       // Keep the validated route, model weights, compiled kernels and contexts.
