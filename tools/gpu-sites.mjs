@@ -166,6 +166,14 @@ export async function placementDevices(config) {
   return probeInventory(config);
 }
 
+// The workers of this request must be those that the site announced. Native cards
+// were tested before that, Vulkan cards only in this preflight.
+export function sameWorkers(announced,checked) {
+  const plain=list=>list.map(({tested,...w})=>w);
+  if(!isDeepStrictEqual(plain(announced),plain(checked))) throw Error('Native GPU workers changed since this site connected');
+  return announced.map((w,i)=>({...checked[i],...w}));
+}
+
 export async function preflight(config,tokens,checkingOnly,cache,outputCap=stageCap,limits={}) {
   const site=siteConfig(config,tokens,outputCap,limits),plan=gpuPlan(tokens,config.linuxDevices.length,config.profile,config.layerCounts,outputCap,limits.rows,limits.draftMode,limits.returnHead,localNatives(config),limits.policy,siteLayers(config));
   validateGroups(site.owners,config.profile);
@@ -404,8 +412,7 @@ async function siteRun(values,channel,recorder,use) {
     qualityFixture(values.qualityCase,tokens,outputCap);
   const ref=reference?referenceFor(await json(reference),fixture,config.profile):null;
   const checked=await use.check(config,tokens,check,channel?.cache,capacity,limits),{plan,site,gpu,manifest,cuda}=checked;
-  if(channel?.workers&&!isDeepStrictEqual(channel.workers.map(({tested,...w})=>w),checked.workers)) throw Error('Native GPU workers changed since this site connected');
-  const workers=channel?.workers??checked.workers;
+  const workers=channel?.workers?sameWorkers(channel.workers,checked.workers):checked.workers;
   const warmPrefix=channel?.warmPrefix??(warmup&&outputCap>stageCap&&tokens>2048?
     Math.min(tokens,site.context-gpuWarmReserve(plan.maxDraft)):0);
   if(warmPrefix) for(const owner of site.owners) owner.warmPrefix=warmPrefix;

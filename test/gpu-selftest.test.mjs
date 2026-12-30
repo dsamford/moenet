@@ -5,6 +5,7 @@ import {tmpdir} from 'node:os';
 import {join} from 'node:path';
 import {hasPassed} from '../runtime/wan/gpu-cards.mjs';
 import {peerWorkers,resolveWorkers,workerLabel,workerSummary} from '../runtime/wan/gpu-native.mjs';
+import {sameWorkers} from '../tools/gpu-sites.mjs';
 import {selfTest,systemDriver,testCards,testVulkan} from '../runtime/wan/gpu-selftest.mjs';
 
 const hash=c=>c.repeat(64),files=async()=>({worker:hash('a'),library:hash('b')});
@@ -136,4 +137,11 @@ test('without a CPU reference only a Vulkan card that ran complete sessions is a
     assert.deepEqual(await run([known]),{Vulkan0:'known'});
     await assert.rejects(run([known,other]),why);
   }
+});
+
+test('a request keeps both results: native cards tested before connecting, Vulkan cards afterwards',()=>{
+  const native={id:'Vulkan0',backend:'hip',path:'dot'},vulkan={id:'Vulkan1',backend:'vulkan'};
+  assert.deepEqual(sameWorkers([{...native,tested:'known'},vulkan],[native,{...vulkan,tested:'here'}]),
+    [{...native,tested:'known'},{...vulkan,tested:'here'}]);
+  assert.throws(()=>sameWorkers([native],[{...native,path:'matrix'}]),/changed since/);
 });
