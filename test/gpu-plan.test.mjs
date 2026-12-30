@@ -4,6 +4,7 @@ import {readFile} from 'node:fs/promises';
 import {join} from 'node:path';
 import {gpuPlan,gpuDraftMode,siteConfig} from '../tools/gpu-plan.mjs';
 import {routed,segmentRowBytes} from '../runtime/wan/network.mjs';
+import {gpuLayout} from '../runtime/wan/gpu-model.mjs';
 import {helloBytes} from '../runtime/wan/chain-protocol.mjs';
 
 const example=async site=>JSON.parse(await readFile(new URL('../examples/gpu-'+site+'.json',import.meta.url),'utf8'));
@@ -174,4 +175,19 @@ test('invalid GPU site options and extra listeners fail before startup',()=>{
   invalidLinux({extra:true});
   for(const key of ['bind','advertise']) for(const port of [0,65536,0.5,'9000',null,undefined])
     invalidLinux({[key]:{host:'127.0.0.1',port}});
+});
+
+test('every live split gives each GPU and each site consecutive routed layers',()=>{
+  const consecutive=list=>list.every((b,i)=>i===0||routed.indexOf(b)===routed.indexOf(list[i-1])+1);
+  let splits=0;
+  for(const profile of ['iq2','mxfp4']) for(const count of [1,2]) for(let w=1;w<28;w++) for(let n=1;n<=(count===1?1:27-w);n++) {
+    const counts=count===1?[w,28-w]:[w,n,28-w-n];
+    let layout;
+    try { layout=gpuLayout(count,profile,counts); } catch { continue; }
+    splits++;
+    for(const {blocks} of layout) assert.ok(blocks.length&&consecutive(blocks));
+    assert.ok(consecutive(layout.slice(1).flatMap(g=>g.blocks)));
+    assert.deepEqual(layout.flatMap(g=>g.blocks),routed);
+  }
+  assert.ok(splits>100,String(splits));
 });
