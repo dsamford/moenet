@@ -1,4 +1,4 @@
-// Standalone smoke test. Requires the local Nano MTP GGUF, not a live session.
+// Standalone smoke test. Requires the matching local MTP GGUF.
 // Compile from a VS x64 shell with the CUDA 13 toolkit on PATH:
 // nvcc -std=c++17 -O3 -arch=sm_120a --prec-div=true --ftz=false -Xcompiler /EHsc,/O2,/MT,/arch:AVX2 check.cu -o check.exe
 #include "input.cuh"
@@ -84,11 +84,11 @@ void check_inputs(const mnb::Gguf &g, cudaStream_t stream) {
     constexpr int rows = 16, width = hidden_width;
     InputProjection stage(g);
     const auto &embedding = g.tensors.at("token_embd.weight");
-    const auto &project = g.tensors.at("blk.40.nextn.eh_proj.weight");
-    const auto &enorm = g.tensors.at("blk.40.nextn.enorm.weight");
-    const auto &hnorm = g.tensors.at("blk.40.nextn.hnorm.weight");
+    const auto &project = g.tensors.at(nextn("eh_proj.weight"));
+    const auto &enorm = g.tensors.at(nextn("enorm.weight"));
+    const auto &hnorm = g.tensors.at(nextn("hnorm.weight"));
     const double eps = g.values.at("nemochonk.attention.layer_norm_rms_epsilon").at(0);
-    require(eps == double(1.e-5f), "unexpected public Nano MTP RMS epsilon");
+    require(eps == double(1.e-5f), "unexpected public MTP RMS epsilon");
     Choice ids[rows]{};
     std::vector<float> carry(rows * width), inputs(rows * width * 2), output(rows * width), saved;
     for (int row = 0; row < rows; ++row) {
@@ -188,9 +188,9 @@ void run(const char *path, int device) {
     check(cudaGetDeviceProperties(&prop, device), "query CUDA device");
     require(prop.major >= 8, "INT8 matrix test requires Ampere or newer");
     mnb::Gguf g(path);
-    require(g.tensors.count("blk.40.nextn.shared_head_norm.weight"), "expected Nano MTP head");
+    require(g.tensors.count(nextn("shared_head_norm.weight")), "expected matching MTP head");
     const auto &w = g.tensors.at("output.weight");
-    std::printf("Nano MTP output.weight Q8_0 [%d,%d] %llu bytes, sm_%d%d, INT8 matrix, synthetic states\n",
+    std::printf("MTP output.weight Q8_0 [%d,%d] %llu bytes, sm_%d%d, INT8 matrix, synthetic states\n",
         hidden_width, vocabulary, (unsigned long long)w.bytes, prop.major, prop.minor);
 
     Stream owner;

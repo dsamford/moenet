@@ -1,0 +1,13 @@
+{
+  "context": 1048576,
+  "devices": [
+    {"id":"Vulkan0","freeBytes":24696061952,"worker":{"backend":"cuda","arch":"sm_120"}},
+    {"id":"Vulkan3","freeBytes":34359738368,"worker":{"backend":"hip","arch":"gfx1201"}},
+    {"id":"Vulkan6","freeBytes":34359738368,"worker":{"backend":"hip","arch":"gfx1201"}},
+    {"id":"Vulkan2","freeBytes":25769803776,"worker":{"backend":"cuda","arch":"sm_89"}},
+    {"id":"Vulkan1","freeBytes":34359738368,"worker":{"backend":"sycl","arch":"intel_gpu_bmg_g31"}},
+    {"id":"Vulkan0","freeBytes":17179869184,"worker":{"backend":"sycl","arch":"intel_gpu_bmg_g21"}},
+    {"id":"Vulkan4","freeBytes":34359738368,"worker":{"backend":"hip","arch":"gfx1201"}},
+    {"id":"Vulkan5","freeBytes":34359738368,"worker":{"backend":"hip","arch":"gfx1201"}}
+  ]
+}

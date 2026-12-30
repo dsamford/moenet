@@ -5,6 +5,7 @@ import {spawnSync} from 'node:child_process';
 import {join} from 'node:path';
 import {tmpdir} from 'node:os';
 import {fileURLToPath} from 'node:url';
+import {flashRouted} from '../runtime/wan/flash-model.mjs';
 import {routed} from '../runtime/wan/network.mjs';
 import {sliceWeights} from '../runtime/wan/compact-loader.mjs';
 
@@ -20,8 +21,8 @@ test('a cached Nano graph can gain and reverse shard filtering without relaxing 
   assert.throws(()=>sliceWeights(filtered.replace('--ml.n_tensors;',''),true),/shard filter/);
   assert.match(filtered,/!ml.load_mtp && moenet_partial_shard\(\)/);
   assert.doesNotMatch(filtered,/n_created|done_getting_tensors/);
-  const ids=source('segment-context.hpp').match(/constexpr int routed\[\] = \{([^}]+)\}/);
-  assert.deepEqual(ids[1].split(',').map(Number),[...routed,38]);
+  const profiles=[...source('segment-context.hpp').matchAll(/constexpr int routed\[\] = \{([^}]+)\}/g)];
+  assert.deepEqual(profiles.map(m=>m[1].split(',').map(Number)),[[...flashRouted,50],[...routed,38]]);
 });
 
 // Compile only the pure slice parser, tensor selector and injected loader

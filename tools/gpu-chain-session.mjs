@@ -22,7 +22,7 @@ export function chainParts({layerCounts,boxes,devices}) {
 export const machineOf=(id,current,devices,format)=>({id,cards:devices.map((d,i)=>({...d,worker:current.workers[i]})),
   held:current.held,download:!current.cacheOnly&&!current.fixedLayers,rttMs:current.link?.rttMs,...current.speed,link:current.link?.class,format,tail:current.tail});
 
-export async function runChain({members,first,settings,options,relayed,coordinator,measure,deliver,run,base,io:{put},log,idleMs,finished}) {
+export async function runChain({members,first,settings,options,relayed,coordinator,measure,deliver,run,beating,base,io:{put},log,idleMs,finished}) {
   // `members` are {id, current} in chain order. Everything that one machine
   // decides in a two-machine session is decided once for all of them here.
   const ids=members.map(m=>m.id),boxes=members.map(m=>m.current.devices.map(d=>d.id));
@@ -82,7 +82,7 @@ export async function runChain({members,first,settings,options,relayed,coordinat
   for(;;) {
     const channel={...base,cache,placement,layerFiles:true,chain:{boxes,...(direct&&{hops})},returnMode:activeReturn,layerCounts:placement.layerCounts,
       socket:{destroy() {for(const {current} of members) current.socket.destroy();}},
-      peers:members.map(({current})=>({socket:current.socket,read:current.read,link:current.link,report:current.shareReports,beat:true})),
+      peers:members.map(({current},i)=>({socket:current.socket,linkFormat:task.linkFormat[i],read:current.read,link:current.link,report:current.shareReports,beat:true,beating})),
       peerWorkers:members.flatMap(({current})=>current.workers),
       transfer:completed?null:members.map(({id,current})=>({machine:id,...current.transfer})),requestedAt,placementMs:performance.now()-requestedAt,
       capacity,warmPrefix,rows,pipeline,draftMode,resident,completed,review,nextRequest:resident?nextRequest:undefined};

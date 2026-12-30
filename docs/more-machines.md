@@ -1,5 +1,7 @@
 # Sessions with several machines
 
+Nano and Flash share worker enrollment, the ordered relay, VRAM and machine selection rules, and the pipeline cost model. For Flash use [the outbound relay guide](mistral-5-flash.md#outbound-only-flash-relay). The commands, eight-card host limit, Nano file sync and optional direct links below apply to Nano.
+
 A session can use the coordinator and up to eight other machines, each with one to eight GPUs. The coordinator runs the first layers and every other machine one consecutive range. A batch visits each machine once per round.
 
 All machines connect to the coordinator, as before. It passes each machine's result on to the next one. No machine but the coordinator needs an open port. With [`--peer-links`](#direct-links-between-workers) neighbouring workers send their results to each other directly instead.

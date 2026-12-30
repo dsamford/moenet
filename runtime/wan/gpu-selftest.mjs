@@ -25,14 +25,17 @@ export async function systemDriver({name,driverVersion},{platform=process.platfo
 // The test compares single operations, blocks and a rollback. The small model finds
 // most errors in seconds. Only the full size runs every part of the kernels, such as
 // the search in long contexts, so only that counts.
-export async function selfTest({id,name,backend,path,index},{platform=process.platform,limitMs=testLimitMs,log=()=>{},now=()=>performance.now(),...options}={}) {
+export async function selfTest({id,name,backend,path,index},{platform=process.platform,limitMs=testLimitMs,log=()=>{},now=()=>performance.now(),
+  flash=false,threads,validate,...options}={}) {
   const end=now()+limitMs;
   let checks=0;
   for(const size of ['small','full']) {
-    const args=['--backend',backend,'--path',path,'--device',String(index),...(size==='small'?['--small']:[]),'--no-speed'];
+    const args=['--backend',backend,'--path',path,'--device',String(index),...(flash?['--flash']:[]),
+      ...(threads?['--threads',String(threads)]:[]),...(size==='small'?['--small']:[]),'--no-speed'];
     let output='',error;
     try {output=await runCheck(args,{...options,platform,timeout:Math.max(1,Math.floor(end-now()))});}
     catch(e) {error=e;output=String(e.stdout??'');}
+    options.signal?.throwIfAborted();
     const lines=output.split(/\r?\n/).filter(l=>l.trim()),last=clean(lines.at(-1)??'');
     const passed=/^PASSED: 0 of ([1-9]\d*) checks failed$/.exec(last);
     if(error||!passed) {
@@ -42,6 +45,7 @@ export async function selfTest({id,name,backend,path,index},{platform=process.pl
       throw Error('Self-test failed on '+id+' ('+name+', '+backend+') with the '+(size==='small'?'small model':'model of full size')+
         ', so this card is not used. '+why+'. Repeat it with '+checkProgram(platform)+' '+args.join(' '));
     }
+    validate?.(lines);
     checks+=Number(passed[1]);
     if(size==='small') log('The small model passed on '+id+', '+passed[1]+' checks. Now the full size, which takes a few minutes on a slow processor.');
   }
@@ -68,12 +72,12 @@ async function readPasses(file) {
 // Returns the workers with `tested`: 'known' for a combination that the release
 // itself was tested with, 'here' for one that passed on this machine. With
 // `mayTest` false, as during a connection, an untested card is only named.
-export async function testCards(workers,file,{test=selfTest,files=testFiles,driver=systemDriver,mayTest=true,limitMs=testLimitMs,log=console.log}={}) {
+export async function testCards(workers,file,{test=selfTest,files=testFiles,driver=systemDriver,mayTest=true,trustKnown=true,limitMs=testLimitMs,log=console.log}={}) {
   const result=[];
   let passes,hashes;
   for(const w of workers) {
     if(!isNative(w)) {result.push(w);continue;}
-    if(hasPassed(w,w)) {result.push({...w,tested:'known'});continue;}
+    if(trustKnown&&hasPassed(w,w)) {result.push({...w,tested:'known'});continue;}
     hashes??=await files();
     const identity={pci:w.pci,pciId:w.pciId??null,backend:w.backend,arch:w.arch,path:w.path,driver:w.driver,system:await driver(w),
       ...w.sha256,...hashes};

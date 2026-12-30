@@ -137,10 +137,10 @@ public:
 };
 
 // The model sizes and blocks first..last. `layers` must outlive the result.
-inline mnb_segment_desc describe(const Gguf &g,int first,int last,std::vector<mnb_layer> &layers) {
+inline mnb_segment_desc describe(const Gguf &g,int first,int last,std::vector<mnb_layer> &layers,bool flash=false) {
     const auto arch=g.strings.find("general.architecture"),space=g.strings.find("nemochonk.router_bias_space");
     if(arch==g.strings.end() || arch->second!="nemochonk") throw std::runtime_error("expected a NemoChonk GGUF");
-    if(space==g.strings.end() || space->second!="score" || g.value("expert_gating_func")!=2 ||
+    if(space==g.strings.end() || space->second!=(flash?"logit":"score") || g.value("expert_gating_func")!=2 ||
        g.value("expert_shared_count")!=1 || g.value("expert_weights_norm")!=1)
         throw std::runtime_error("unsupported NemoChonk router");
     const auto u=[&](const char *key) {
@@ -151,7 +151,7 @@ inline mnb_segment_desc describe(const Gguf &g,int first,int last,std::vector<mn
     layers.clear();
     mnb_segment_desc d{};
     d.struct_size=sizeof(d);
-    d.parts=MNB_PART_LAYERS;
+    d.parts=MNB_PART_LAYERS|(flash?MNB_PART_LOGIT_ROUTER_V1:0);
     d.width=u("embedding_length"); d.streams=u("hyper_connection.count");
     d.heads=uint32_t(g.value("attention.head_count",first)); d.head_dim=u("attention.key_length");
     if(g.value("attention.value_length")!=d.head_dim) throw std::runtime_error("unsupported attention sizes");

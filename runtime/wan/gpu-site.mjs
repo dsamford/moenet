@@ -13,6 +13,7 @@ import {digest,validateLayout} from './layout.mjs';
 import {heartbeat} from './heartbeat.mjs';
 import {header,finishLedger,replySize,segmentRowBytes} from './network.mjs';
 import {lanes,legacyPipeline,pipelineDepth} from './lanes.mjs';
+import {siteRelay} from './site-relay.mjs';
 import {defaultRows,gpuDraftWindow} from './context.mjs';
 import {limit,send} from './peer.mjs';
 import {gpuModel} from './gpu-model.mjs';
@@ -264,7 +265,10 @@ export async function startGpuListener(manifest,site,dir,open=launch,channel) {
         throw Error('The coordinator stopped before the run');
       }
       verifyGpuHello(hello,manifest,owners,box);
-      const listen=()=>{if(channel?.beat) life=heartbeat(socket,beat,channel.beating);};
+      const listen=()=>{
+        channel?.started?.();
+        if(channel?.beat) life=heartbeat(socket,beat,channel.beating);
+      };
       listen();
       const timing=gpuTimingEnabled();
       const detailed=timing&&process.env.MOENET_GPU_REMOTE_TIMING==='1';
@@ -617,7 +621,7 @@ export async function connectGpuSite(manifest,site,dir,open=launch,channel,depth
     throw e;
   }
   const local=pool.pipeline(flow);
-  for(const p of peers) Object.assign(p,{uplink:flow.lane(),downlink:flow.lane()});
+  const relay=siteRelay(flow,peers);
 
   // Local application timestamps. A TLS write callback does not mean the
   // peer received a packet, and a chunk can contain multiple TLS records.
@@ -695,15 +699,8 @@ export async function connectGpuSite(manifest,site,dir,open=launch,channel,depth
       validateReply(wanted,reply,replySize(info.rows,tail));
       return {reply,received,first,maxGap,bytes:answer.length};
     });
-    // A machine with a direct link to the next one answers nothing here.
-    let sent=submit(peers[0],computed),result;
-    for(const [i,peer] of peers.entries()) {
-      if(direct(i)) continue;
-      const next=peers[i+1];
-      result=collect(peer,next,sent);
-      if(next) sent=next.format[phase]===peer.format[phase]&&!channel?.wholeFrames?result:submit(next,result.then(r=>r.reply));
-    }
-    const {reply,received,first,maxGap,bytes:replyBytes}=await result;
+    const {reply,received,first,maxGap,bytes:replyBytes}=await relay(computed,{submit,collect,direct,
+      passthrough:(peer,next)=>next.format[phase]===peer.format[phase]&&!channel?.wholeFrames});
     ledger.reply({...info,upBytes:sentBytes,downBytes:receivedBytes});
     if(timed) {
       const end=performance.now();
