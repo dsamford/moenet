@@ -110,8 +110,7 @@ void check(int prefix,bool pipelined,int tile,int drafts) {
     Context target;
     Split split;
     Engine e{&target,&head,pipelined?&split:nullptr};
-    const int widest=warm_widest(tile,prefix,drafts,max_context);
-    e.warm(tile,prefix,drafts,widest);
+    e.warm(tile,prefix,drafts);
     int n=prefix?prefix:tile;
     std::vector<int> pos={0,n,n+1,n+5,n+8,n+10},rows={tile,4,4,3,2,1},commits={tile,1,4,3,2,1};
     if(drafts==7) {
@@ -119,19 +118,6 @@ void check(int prefix,bool pipelined,int tile,int drafts) {
         rows={tile,8,8,7,6,5,4,3,2,1};
         commits={tile,1,8,7,6,5,4,3,2,1};
     }
-    // Last prompt batches wider than a draft come before the verification.
-    std::vector<int> wide_pos,wide_rows;
-    int at=n;
-    for(int width=widest;width>drafts+1;--width) {
-        wide_pos.push_back(at);
-        wide_rows.push_back(width);
-        at+=width;
-    }
-    for(unsigned i=1;i<pos.size();++i) pos[i]+=at-n;
-    pos.insert(pos.begin()+1,wide_pos.begin(),wide_pos.end());
-    rows.insert(rows.begin()+1,wide_rows.begin(),wide_rows.end());
-    commits.insert(commits.begin()+1,wide_rows.begin(),wide_rows.end());
-    assert(int(pos.size())+int(prefix!=0)==warm_batches(tile,prefix,drafts,max_context));
     if(prefix) {
         pos.insert(pos.begin()+1,n-tile);
         rows.insert(rows.begin()+1,tile);
@@ -140,14 +126,20 @@ void check(int prefix,bool pipelined,int tile,int drafts) {
     assert(e.positions==pos && e.widths==rows && head.commits==commits);
     auto expected=drafts==7?std::vector<int>{7,7,6,5,4,3,2,1,0}:std::vector<int>{3,3,2,1,0};
     assert(head.drafts==expected);
-    int end=at+(drafts==7?37:11);
-    assert(end<=max_context);
-    assert(wide_rows.empty()==(tile<=drafts+2 || n+1+tile*(tile-1)/2>max_context));
+    int end=n+(drafts==7?37:11);
     assert(head.ctx->end==end && target.end==end && (!pipelined || split.ctx->end==end));
     assert(head.ctx->seeds==int(prefix!=0) && target.seeds==int(prefix!=0) &&
            split.ctx->seeds==int(prefix!=0 && pipelined));
+    // Both GPU supervisors apply the decode limit to warm-up frames at
+    // the prompt boundary. An extra 15-row frame here breaks 16K sessions.
+    if(prefix==16384 && tile==16) {
+        assert(e.positions.size()==size_t(drafts+4));
+        assert(e.positions[2]==prefix);
+        for(size_t i=0;i<e.positions.size();++i)
+            if(e.positions[i]>=prefix) assert(e.widths[i]<=drafts+1);
+    }
     for(unsigned i=0;i<pos.size();++i) {
-        assert(e.verification[i]==(i>=1+unsigned(prefix!=0)+wide_rows.size()));
+        assert(e.verification[i]==(i>=1+unsigned(prefix!=0)));
         const bool seed=warm_seed(prefix,i,i+1,i?pos[i-1]+rows[i-1]:0,i?rows[i-1]:0,pos[i],rows[i],tile);
         assert(seed==(prefix!=0 && i==1));
         assert(valid_window(pos[i],rows[i],max_context));
@@ -155,7 +147,6 @@ void check(int prefix,bool pipelined,int tile,int drafts) {
 }
 int main() {
     for(int drafts:{3,7}) for(int tile:{8,16}) for(int n:{0,2049,16384,1000000,
-            max_context-121,
             max_context-(drafts==7?deep_warm_reserve:warm_reserve)}) {
         check(n,false,tile,drafts);
         check(n,true,tile,drafts);

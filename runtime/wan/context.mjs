@@ -18,13 +18,6 @@ export function gpuDraftWindow(maxDraft=3) {
 export function gpuWarmReserve(maxDraft) {
   return gpuDraftWindow(maxDraft)===maxGpuDraft?40:16;
 }
-// Fill, long prefix, one rollback and one commit per width. Widths above a
-// full draft are last prompt batches, visited when they fit after the prefix.
-// Matches segment-context.hpp. The peer only sees more or fewer batches.
-export function gpuWarmBatches({rows,maxDraft,warmPrefix,context}) {
-  const wide=rows>maxDraft+2&&warmPrefix+1+rows*(rows-1)/2<=context;
-  return 3+(wide?rows-1:gpuDraftWindow(maxDraft)+1);
-}
 export function largestRows(context) {
   return maxRows*contextSize(context)<=defaultRows*maxContext?maxRows:defaultRows;
 }
