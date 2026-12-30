@@ -15,9 +15,14 @@ import {connect,createServer} from 'node:tls';
 
 const [,,role,...rest]=process.argv,rounds=3,dialMs=5000,bulk=4<<20,quiet=Number(process.env.LINK_CHECK_IDLE_S??45)*1000;
 const say=(...a)=>console.log(...a),median=a=>[...a].sort((x,y)=>x-y)[a.length>>1];
+const waitMs=Number(process.env.LINK_CHECK_WAIT_MS??8000);
+// An error message can contain an address, so the results use only these words
+// and Node's error codes.
+const fail=(word,message=word)=>Object.assign(Error(message),{word});
+const wordOf=e=>e.word??(/^[A-Z][A-Z0-9_]{2,40}$/.test(e.code)?e.code:'other error');
 const limit=async(work,ms,what)=>{
   let timer;
-  try {return await Promise.race([work,new Promise((_,no)=>{timer=setTimeout(()=>no(Error('No answer: '+what)),ms);})]);}
+  try {return await Promise.race([work,new Promise((_,no)=>{timer=setTimeout(()=>no(fail('timeout','No answer: '+what)),ms);})]);}
   finally {clearTimeout(timer);}
 };
 // Both ends know the phrase. It gives them the key, so no certificate is needed.
@@ -26,6 +31,7 @@ const psk={ciphers:'ECDHE-PSK-CHACHA20-POLY1305',minVersion:'TLSv1.2',maxVersion
 const caller=key=>({...psk,checkServerIdentity:()=>undefined,pskCallback:()=>({psk:key,identity:'moenet'})});
 const answerer=key=>({...psk,pskIdentityHint:'moenet',pskCallback:()=>key});
 
+const parse=line=>{try {return JSON.parse(line);} catch {throw fail('unexpected data');}};
 // One JSON value per line, then raw bytes on request.
 function talk(socket) {
   let held=Buffer.alloc(0),wake=()=>{},over;
@@ -35,7 +41,7 @@ function talk(socket) {
     for(;;) {
       const found=ready();
       if(found!==undefined) return found;
-      if(over) throw Error('The other side closed the connection');
+      if(over) throw fail('closed by the other side');
       await new Promise(r=>{wake=r;});
     }
   };
@@ -43,10 +49,10 @@ function talk(socket) {
     put:value=>socket.write(JSON.stringify(value)+'\n'),
     get:(ms=60000,what='the other side')=>limit(until(()=>{
       const at=held.indexOf(10);
-      if(at<0) {if(held.length>4096) throw Error('Unexpected data');return undefined;}
+      if(at<0) {if(held.length>4096) throw fail('unexpected data');return undefined;}
       const line=held.subarray(0,at).toString();
       held=held.subarray(at+1);
-      return JSON.parse(line);
+      return parse(line);
     }),ms,what),
     skip:n=>limit(until(()=>{
       const part=Math.min(n,held.length);
@@ -60,14 +66,14 @@ async function secure(raw,key,client) {
   if(client) {
     const s=connect({...caller(key),socket:raw});
     s.on('error',()=>{});
-    await limit(once(s,'secureConnect'),8000,'encryption');
+    await limit(once(s,'secureConnect'),waitMs,'encryption');
     return talk(s);
   }
   const server=createServer(answerer(key)),done=Promise.withResolvers();
   server.on('secureConnection',s=>{s.on('error',()=>{});done.resolve(talk(s));});
   server.on('tlsClientError',done.reject);
   server.emit('connection',raw);
-  return await limit(done.promise,8000,'encryption');
+  return await limit(done.promise,waitMs,'encryption');
 }
 const plain=address=>address.replace(/^::ffff:/,'');
 
@@ -124,15 +130,15 @@ async function go(host,port,phrase) {
   const open=async options=>{
     const raw=tcp({host,port,family:4,noDelay:true,...options});
     raw.on('error',()=>{});
-    await limit(once(raw,'connect'),8000,host+':'+port+'. Is the port open and "meet" running');
+    await limit(once(raw,'connect'),waitMs,host+':'+port+'. Is the port open and "meet" running');
     return {raw,t:await secure(raw,key,true)};
   };
   const six=Object.values(networkInterfaces()).flat().find(x=>!x.internal&&/^[23][0-9a-f]{3}:/i.test(x.address))?.address;
   const {t}=await open(),out=[];
   t.put({six:Boolean(six)});
   say('Connected. Waiting for the other computer.');
-  let shown=false,kept=0,moved=0;
-  for(;;) {
+  let shown=false,kept=0,moved=0,early;
+  try {for(;;) {
     const m=await t.get(20*60000,'the meeting point');
     if(m.ping) {t.put({pong:1});continue;}
     if(m.end) break;
@@ -144,7 +150,7 @@ async function go(host,port,phrase) {
         const o=await open({localPort:mine});
         raw=o.raw;
         o.t.put({look:code});
-        const seen=await o.t.get(8000);
+        const seen=await o.t.get(waitMs,'the meeting point');
         own=raw.localAddress;
         if(!shown) say('Only for you: your public address is '+seen.host);
         shown=true;
@@ -156,7 +162,8 @@ async function go(host,port,phrase) {
         break;
       } catch(e) {
         raw?.destroy();
-        errors['look '+(e.code??e.message)]=(errors['look '+(e.code??e.message)]??0)+1;
+        const word='look '+wordOf(e);
+        errors[word]=(errors[word]??0)+1;
         if(i===2) break;
         mine=freshPort();
       }
@@ -173,13 +180,13 @@ async function go(host,port,phrase) {
         const s=tcp({host:plan.dial.host,port:plan.dial.port,localPort:mine,localAddress:own,noDelay:true});
         const timer=setTimeout(()=>{s.destroy();resolve();},Math.max(1,dialMs-(performance.now()-start)));
         s.once('connect',()=>{clearTimeout(timer);resolve(s);});
-        s.on('error',e=>{errors[e.code]=(errors[e.code]??0)+1;clearTimeout(timer);resolve();});
+        s.on('error',e=>{errors[wordOf(e)]=(errors[wordOf(e)]??0)+1;clearTimeout(timer);resolve();});
       });
       if(!raw) await pause(20+Math.random()*60);
     }
     const connected=performance.now()-start;
     try {
-      if(!raw) throw Error('no connection within '+dialMs/1000+' s');
+      if(!raw) throw fail('no connection within '+dialMs/1000+' s');
       const p=await secure(raw,key,plan.client),times=[];
       const ping=async()=>{const at=performance.now();p.put({ping:1});await p.get(10000);times.push(performance.now()-at);};
       const pong=async()=>{await p.get(10000);p.put({pong:1});};
@@ -199,18 +206,22 @@ async function go(host,port,phrase) {
       p.socket.destroy();
     } catch(e) {
       raw?.destroy();
-      line=(line?line+', then ':'')+'FAILED: '+e.message;
+      line=(line?line+', then ':'')+'FAILED: '+wordOf(e);
       t.put({ok:false});
     }
     out.push('IPv'+family+' try '+round+': '+line+'. Dials '+tries+(plan.sameHome?', both behind the same public address':'')+(Object.keys(errors).length?', errors '+JSON.stringify(errors):''));
     say(out.at(-1));
-  }
+  }} catch(e) {early=e;}
   t.socket.destroy();
   const os={win32:'Windows',linux:'Linux',darwin:'macOS'}[platform()]??platform();
   say('\nPlease send back these lines. They contain no address and no name.\n----');
   say('moenet link check 1, '+os+' '+(platform()==='win32'?release():'')+' Node '+process.version+', IPv6 '+(six?'yes':'no')+', router keeps the port '+kept+' of '+(kept+moved)+' times');
-  for(const l of out) say(l);
+  // A second lock: nothing that looks like an address leaves, whatever went wrong.
+  const hidden=text=>text.replaceAll(host,'(removed)').replace(/\b\d{1,3}(?:\.\d{1,3}){3}\b|(?:[0-9a-f]{0,4}:){2,}[0-9a-f.]*/gi,'(removed)');
+  for(const l of out) say(hidden(l));
+  if(early) say('Ended early: '+wordOf(early));
   say('----');
+  if(early) throw early;
 }
 try {
   if(role==='meet') await meet(Number(rest[0]));

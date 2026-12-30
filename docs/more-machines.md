@@ -79,7 +79,7 @@ The answer of `run` and the run report name the path of each hop, and the reason
        .\bin\node.exe tools\link-check.mjs go HOST 18442 PHRASE
 
    If Windows asks about network access for Node, allow it for the network you are on. Note whether it asked.
-3. Each computer prints lines between two `----` marks. They contain no address and no name. Send both blocks back.
+3. Each computer prints lines between two `----` marks. They contain no address and no name. Send both blocks back, and nothing outside the marks.
 
 The two computers must be in different homes. Step 1 may run on neither of them, or the results say little about the routers.
 
