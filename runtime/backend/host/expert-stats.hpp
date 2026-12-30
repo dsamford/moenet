@@ -21,6 +21,7 @@
 #include <locale>
 #include <map>
 #include <mutex>
+#include <random>
 #include <sstream>
 #include <stdexcept>
 #include <string>
@@ -100,6 +101,7 @@ class ExpertStats {
     struct Batch {
         std::string phase;
         int rows=0,rollback=0;
+        count revision=0; // of the recorder when this batch was queued
         double decode_ms=0;
         std::vector<Route> routes;
     };
@@ -143,7 +145,8 @@ class ExpertStats {
     std::map<std::pair<std::string,int>,Service> batches;
     std::map<std::tuple<int,std::string,int>,Block> blocks;
     std::map<std::pair<int,std::string>,Pairs> pairs;
-    const std::filesystem::path target;
+    const std::filesystem::path target,temp;
+    bool created=false; // `temp` was created here, so a file of that name is ours
     const std::string metadata;
     const int moved,first;
     void aggregate(const Batch &b) {
@@ -241,11 +244,20 @@ class ExpertStats {
         if(!out) throw std::runtime_error("expert profile serialization failed");
         return out.str();
     }
-    void publish(const std::string &json,bool probe=false) const {
-        auto temp=target;
-        temp+=".tmp";
+    // A name of our own in the same folder, so that the rename stays atomic. Other files
+    // are never touched, whatever they are called.
+    static std::filesystem::path own_name(std::filesystem::path name) {
+        std::random_device source;
+        std::string id=".";
+        for(int i=0;i<4;i++) {
+            const auto word=uint32_t(source());
+            for(int shift=28;shift>=0;shift-=4) id+="0123456789abcdef"[(word>>shift)&15];
+        }
+        return name+=id+".tmp";
+    }
+    void publish(const std::string &json,bool probe=false) {
         // Left behind by a write that could not even clean up, such as after a lost mount.
-        if(!probe) {std::error_code ec; std::filesystem::remove(temp,ec);}
+        if(created) {std::error_code ec; std::filesystem::remove(temp,ec);}
         std::FILE *file=nullptr;
 #ifdef _WIN32
         _wfopen_s(&file,temp.c_str(),L"wbx");
@@ -253,6 +265,7 @@ class ExpertStats {
         file=std::fopen(temp.c_str(),"wbx");
 #endif
         if(!file) throw std::runtime_error("cannot create private expert profile");
+        created=true;
         try {
 #ifndef _WIN32
             namespace fs=std::filesystem;
@@ -281,12 +294,17 @@ class ExpertStats {
     std::string text; // the snapshot that the file thread should write next
     bool stop=false,counted=false,busy=false,final=false; // final: `text` is the last try
     bool dirty=false,failed=false,warned_write=false,warned_drop=false; // dirty: the file misses something
-    count sent=0,done=0,requested=0,offered=0,tried=0,dropped=0;
+    // Every change that the file should show raises the revision: a queued batch, a batch
+    // left out, the end of counting, a failed write. The others are revisions as well:
+    // what a flush asked for, what the newest snapshot has, what the disk was given.
+    count revision=0,requested=0,offered=0,tried=0,dropped=0;
     clock::time_point idle{},periodic{};
     std::thread counter,writer;
     static void warn(const char *what) {std::fprintf(stderr,"MOENET_GPU_EXPERT_WARNING %s\n",what);}
 
     // These need the lock.
+    // What a snapshot taken now would have: all changes before the oldest waiting batch.
+    count counted_to() const {return queue.empty()?revision:queue.front().revision-1;}
     void mark() {
         if(!dirty) periodic=clock::now()+std::chrono::seconds(30);
         dirty=true;
@@ -295,14 +313,17 @@ class ExpertStats {
         if(failed) return;
         failed=true;
         queue.clear();
-        done=sent;
+        ++revision;
         mark();
         idle=clock::now();
         warn("COUNTING_STOPPED the profile is incomplete");
         changed.notify_all();
     }
     void not_written() {
-        if(!final) mark(); // the next snapshot has everything
+        if(!final) { // the next snapshot has everything
+            ++revision;
+            mark();
+        }
         idle=clock::now()+std::chrono::seconds(2);
         if(warned_write) return;
         warned_write=true;
@@ -315,9 +336,9 @@ class ExpertStats {
             const bool ending=stop && queue.empty();
             const auto now=clock::now();
             // A snapshot waits for the previous one to reach the disk.
-            if(dirty && !busy && (ending || (requested>offered && done>=requested) ||
+            if(dirty && !busy && (ending || (requested>offered && counted_to()>=requested) ||
                                   now>=periodic || (queue.empty() && now>=idle))) {
-                const count lost=dropped,at=done;
+                const count lost=dropped,at=counted_to();
                 const bool complete=!failed && !lost;
                 dirty=false;
                 final=ending;
@@ -345,7 +366,6 @@ class ExpertStats {
             guard.lock();
             if(!ok) give_up();
             if(failed) continue;
-            ++done;
             mark();
             idle=clock::now()+std::chrono::seconds(2);
         }
@@ -371,7 +391,7 @@ public:
     ExpertStats(const std::string &file,const std::string &model,const std::string &backend,
                 const std::string &arch,const std::string &path,int device,bool overlap,
                 int moved_block=-1,int first_moved=0,int peer_device=-1):
-        target(std::filesystem::u8path(file)),
+        target(std::filesystem::u8path(file)),temp(own_name(target)),
         metadata("\"model\":"+quote(model)+",\"backend\":"+quote(backend)+",\"arch\":"+quote(arch)+
                  ",\"path\":"+quote(path)+",\"device\":"+std::to_string(device)+",\"overlap\":"+(overlap?"true":"false")+
                  (moved_block<0?"":",\"helper\":{\"block\":"+std::to_string(moved_block)+
@@ -459,6 +479,7 @@ public:
         // Never wait here: this thread runs the model.
         if(queue.size()>=32) {
             ++dropped;
+            ++revision;
             mark();
             if(!warned_drop) {
                 warned_drop=true;
@@ -466,16 +487,18 @@ public:
             }
             return;
         }
+        next.revision=++revision;
         queue.push_back(std::move(next));
-        ++sent;
         changed.notify_all();
     }
-    // Waits until the file has been written once more, or could not be.
+    // Waits until the file shows everything that happened before this call, or one more
+    // attempt to write it has failed.
     void flush() {
         std::unique_lock<std::mutex> guard(lock);
-        requested=sent;
+        const count wanted=revision;
+        requested=wanted;
         changed.notify_all();
-        changed.wait(guard,[&]{return tried>=requested || counted;});
+        changed.wait(guard,[&]{return tried>=wanted || counted;});
     }
 };
 } // namespace mnb
