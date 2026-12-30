@@ -822,6 +822,69 @@ struct Check {
         return x;
     }
     uint32_t segment_rows() const {return views.empty()?std::min(128u,d.capacity):uint32_t(o.total);}
+    // ---- the experts that the router chose, as the counters get them ----
+    using Ids=std::vector<int32_t>;
+    std::map<int32_t,Ids> seen_ids; // by block, from the whole observed segment
+    void verdict(const std::string &what,bool ok,const std::string &how) {
+        checks++;
+        failures+=!ok;
+        std::printf("  %-34s %s\n",what.c_str(),ok?how.c_str():"FAIL");
+    }
+    // Each routed block alone, on the input that it had in the segment. Its list must equal
+    // the one from the whole segment, and the router check on that input. The check starts
+    // from separately computed inputs, whose last bits can differ, so a rare near tie may
+    // fall the other way. Lists of another block or row share far fewer ids.
+    void observed_choices(mnb::Session &dev) {
+        const size_t U=d.experts_used;
+        const uint32_t total=segment_rows();
+        Row in=residuals(0,total);
+        std::printf("chosen experts\n");
+        for(const auto &l: layers) {
+            auto part=d;
+            part.layers=&l; part.n_layers=1;
+            load(dev,part);
+            const Row out=run(dev,in,d.max_rows);
+            if(l.ffn==MNB_FFN_ROUTED) {
+                struct List {Ids ids; int32_t block; uint32_t rows,k;} list{{},l.block,0,d.experts_used};
+                const auto sink=[](void *context,int32_t block,uint32_t n,uint32_t k,const int32_t *ids,float,float,float) noexcept {
+                    auto &to=*static_cast<List *>(context);
+                    if(!ids || block!=to.block || n!=to.rows || k!=to.k) return -1;
+                    try {to.ids.insert(to.ids.end(),ids,ids+size_t(n)*k);} catch(...) {return -1;}
+                    return 0;
+                };
+                size_t other=0;
+                for(uint32_t p=0;p<total;p+=d.max_rows) {
+                    const uint32_t n=std::min(d.max_rows,total-p);
+                    const Row q=check(dev,MNB_CHECK_NORM,l.block,"ffn_pre_exp_norm.weight",0,n,
+                        check(dev,MNB_CHECK_READ,l.block,"hc_moe_read.weight",0,n,slice(in,p*width(),n*width()),n*d.width),n*d.width);
+                    const Row pick=check(dev,MNB_CHECK_ROUTER,l.block,nullptr,0,n,q,n*2*U);
+                    const auto &from=seen_ids[l.block];
+                    require(from.size()>=(p+n)*U,"the observed segment returned too few experts");
+                    for(uint32_t t=0;t<n;t++) for(size_t i=0;i<U;i++) {
+                        const auto row=from.begin()+ptrdiff_t((p+t)*U);
+                        other+=std::find(row,row+ptrdiff_t(U),int32_t(pick[t*2*U+i]))==row+ptrdiff_t(U);
+                    }
+                }
+                dev.ok(lib->segment_reset(dev.seg));
+                require(!lib->expert_read_v2(dev.seg,nullptr,nullptr),"expert observer did not arm");
+                Row y(in.size());
+                for(uint32_t p=0;p<total;p+=d.max_rows) {
+                    list.rows=std::min(d.max_rows,total-p);
+                    dev.decode(p,list.rows,&in[p*width()],&y[p*width()]);
+                    require(!lib->expert_read_v2(dev.seg,sink,&list),"expert observer did not return a full batch");
+                    require(list.ids.size()==(p+list.rows)*U,"missing or duplicated single-block expert list");
+                }
+                std::printf("  block %d\n",l.block);
+                same("block alone, observed",y,out);
+                // The segment has four extra rows from the rollback replay.
+                const auto &all=seen_ids.at(l.block);
+                require(all.size()==(total+4)*U && list.ids.size()==total*U,"wrong observed expert count");
+                verdict("same ids as in the segment",std::equal(list.ids.begin(),list.ids.end(),all.begin()),std::to_string(list.ids.size())+" identical");
+                report("ids against the router check",double(other)/double(total*U),0.01);
+            }
+            in=out;
+        }
+    }
     // Replay only generated data, after all unobserved checks. The observer
     // remains armed afterwards, so this must be the final use of this segment.
     void observed_segment(const mnb::Session &dev,const Row &in,const Row &plain) {
@@ -829,13 +892,22 @@ struct Check {
         const char *file=std::getenv("MNB_EXPERT_FILE"),*flag=std::getenv("MOENET_EXPERT_OVERLAP");
         require(file && *file && read,"expert stats require MNB_EXPERT_FILE and a supporting backend");
         const auto info=mnb::query(*lib,o.device);
+        const char *pairs=std::getenv("MNB_EXPERT_PAIRS");
         mnb::ExpertStats stats(file,o.flash?"synthetic-flash":"synthetic-nano",lib->backend_name(),
-            info.arch,lib->path(dev.dev),o.device,flag && !std::strcmp(flag,"1"));
-        struct Batch {mnb::ExpertStats *stats; uint32_t rows,k; const char *phase;};
+            info.arch,lib->path(dev.dev),o.device,flag && !std::strcmp(flag,"1"),
+            -1,0,-1,int(d.max_rollback),false,!pairs || std::strcmp(pairs,"0"));
+        seen_ids.clear();
+        for(const auto &l:layers) if(l.ffn==MNB_FFN_ROUTED) seen_ids.emplace(l.block,Ids{});
+        require(!seen_ids.empty(),"no routed blocks to check");
+        struct Batch {mnb::ExpertStats *stats; std::map<int32_t,Ids> *ids; uint32_t rows,k; const char *phase;};
         const auto sink=[](void *context,int32_t block,uint32_t n,uint32_t k,const int32_t *ids,float ms,float main_ms,float overlap_ms) noexcept {
             const auto &b=*static_cast<Batch *>(context);
-            if(n!=b.rows || k!=b.k) return -1;
-            try {b.stats->record(block,int(n),int(k),ids,ms,b.phase,main_ms,overlap_ms);}
+            if(!ids || n!=b.rows || k!=b.k || !b.ids->count(block)) return -1;
+            try {
+                b.stats->record(block,int(n),int(k),ids,ms,b.phase,main_ms,overlap_ms);
+                auto &to=(*b.ids)[block];
+                to.insert(to.end(),ids,ids+size_t(n)*k);
+            }
             catch(...) {return -1;}
             return 0;
         };
@@ -843,11 +915,13 @@ struct Check {
         require(!read(dev.seg,nullptr,nullptr),"expert observer did not arm");
         Row output(in.size());
         const auto decode=[&](uint32_t pos,uint32_t rows,int back,const char *phase) {
-            Batch b{&stats,rows,d.experts_used,phase};
+            Batch b{&stats,&seen_ids,rows,d.experts_used,phase};
             const auto start=std::chrono::steady_clock::now();
             dev.decode(pos,rows,&in[pos*width()],&output[pos*width()]);
             const double ms=std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-start).count();
             require(!read(dev.seg,sink,&b),"expert observer did not return a full batch");
+            for(const auto &entry:seen_ids)
+                require(entry.second.size()==size_t(pos+rows+back)*d.experts_used,"missing or duplicated routed block");
             stats.batch(int(rows),ms,back,phase);
         };
         const auto total=segment_rows();
@@ -857,7 +931,7 @@ struct Check {
         dev.ok(lib->segment_rollback(dev.seg,total-4));
         decode(total-4,4,4,"verify");
         same("observed rollback replay",output,plain);
-        stats.flush();
+        require(stats.flush(),"expert profile incomplete or not written");
     }
     void segment(mnb::Session &ref,const mnb::Session &dev) {
         const uint32_t total=segment_rows(),rows=d.max_rows;
@@ -923,15 +997,18 @@ struct Check {
 
     int main() {
         if(o.check_stats) require(!o.layer_time && !o.speed && !o.segment_only && o.gguf.empty() &&
-            (o.backend=="cuda" || o.backend=="hip") && (o.path=="matrix" ||
-            (o.backend=="hip" && (o.path=="dot" || o.path=="dot-wave" || o.path=="baseline"))),
-            "--check-expert-stats requires generated layers, CUDA or HIP, one explicit int8 path and --no-speed");
+            (o.backend=="cuda" || o.backend=="hip" || o.backend=="sycl") && (o.path=="matrix" ||
+            (o.backend=="hip" && (o.path=="dot" || o.path=="dot-wave")) || (o.backend!="cuda" && o.path=="baseline")),
+            "--check-expert-stats requires generated layers, CUDA, HIP or SYCL, one explicit int8 path and --no-speed");
         require(!o.flash || !o.layer_time,"Flash timing cannot be substituted for Nano calibration");
         if(o.layer_time) return layer_time();
         require(bool(cpu),"CPU reference: "+cpu.why);
         lib=std::make_unique<mnb::Library>(o.backend);
         require(bool(*lib),o.backend+" backend: "+lib->why);
         if(o.check_stats) {
+            const char *overlap=std::getenv("MOENET_EXPERT_OVERLAP");
+            require(!overlap || std::strcmp(overlap,"1") || o.backend=="cuda" || o.backend=="hip",
+                    "concurrent experts need CUDA or HIP");
             const char *file=std::getenv("MNB_EXPERT_FILE");
             require(file && *file && lib->expert_read_v2,"expert stats require MNB_EXPERT_FILE and a supporting backend");
         }
@@ -1048,6 +1125,8 @@ struct Check {
         segment(ref,dev);
         if(o.speed) {dev.ok(lib->segment_warm(dev.seg)); speed(dev);}
         const auto m=dev.memory();
+        // The per-block check replaces the full segment with one layer at a time.
+        if(o.check_stats) observed_choices(dev);
         std::printf("memory: weights %.2f GB, state %.2f GB, scratch %.2f GB\n",double(m.weights)/1e9,double(m.state)/1e9,double(m.scratch)/1e9);
     }
 };
@@ -1086,7 +1165,7 @@ int main(int argc,char **argv) {
                 std::puts("moenet-native-check --backend " MNB_CHOICES " [--path NAME[,NAME]] [--device N] [--small] [--flash] [--no-speed] [--threads N]\n"
                           "  with a model: --gguf FILE (repeatable) --blocks A-B [--input ROWS.bin] [--total N] [--rows N] [--dump PREFIX]\n"
                           "  --segment-only repeats just the last check, which never counts as a pass\n"
-                          "  --check-expert-stats checks generated CUDA/HIP layers with one int8 --path, --no-speed and MNB_EXPERT_FILE\n"
+                          "  --check-expert-stats checks generated layers on CUDA, HIP or SYCL with one int8 --path, --no-speed and MNB_EXPERT_FILE\n"
                           "  --layer-time only measures the time per routed layer, for the launcher");
                 return a=="--help"?0:1;
             }
