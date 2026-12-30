@@ -2,8 +2,24 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import {createHash} from 'node:crypto';
 import {qualityFixture,scoreQualityCase} from '../tools/quality-cases.mjs';
-import {schedule,auditRounds,summarize} from '../tools/history-trial.mjs';
+import {schedule,auditRounds,summarize,validateTimingStart,acceptance} from '../tools/history-trial.mjs';
 import {workloadIds} from '../tools/history-workloads.mjs';
+
+test('discarded extra guesses count against precision and row cost',()=>{
+  const rows=[{accepted:3,proposals:Array(7)},{accepted:6,proposals:Array(7)},{accepted:1,proposals:[1]}];
+  assert.deepEqual(acceptance(rows),{mtpOffered:9,mtpAccepted:8,extendedRounds:2,reachedRounds:1,
+    unreachable:3,eligible:3,conditionalPrecision:2/3,rows:18});
+  assert.equal(acceptance([rows[2]]).conditionalPrecision,null);
+});
+
+test('timing reports use ISO UTC strings and request numbers',()=>{
+  const start=Date.parse('2026-01-01T00:00:00.123Z');
+  const report={started:new Date(start).toISOString(),sites:[{options:{request:3}}]};
+  validateTimingStart(report,start,3);
+  assert.throws(()=>validateTimingStart(report,start+1,3));
+  assert.throws(()=>validateTimingStart(report,start,2));
+  assert.throws(()=>validateTimingStart({...report,started:'invalid'},start,3));
+});
 
 test('paired trial keeps the case constant and alternates who goes first',()=>{
   assert.deepEqual(schedule(['original','stock-json']).map(x=>x.label),['primer','original-fixed-4','original-extend','stock-json-extend','stock-json-fixed-4']);

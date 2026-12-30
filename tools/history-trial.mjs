@@ -24,7 +24,7 @@ import {routed} from '../runtime/wan/network.mjs';
 const sha=text=>createHash('sha256').update(text).digest('hex');
 const save=(dir,name,data)=>writeFile(join(dir,name),JSON.stringify(data)+'\n',{flag:'wx'});
 const read=async path=>JSON.parse(await readFile(path,'utf8'));
-const mean=a=>a.reduce((s,x)=>s+x,0)/a.length;
+const mean=a=>a.length?a.reduce((s,x)=>s+x,0)/a.length:null;
 const sum=(rows,key)=>rows.reduce((s,x)=>s+x[key],0);
 const base='fixed-4',variant='extend',n=16384;
 export const historyCases=['original','handover-briefs',...workloadIds,'brief-facts','ledger','python','revision','unknown'];
@@ -81,6 +81,22 @@ export function auditRounds(r,policy) {
   assert.equal(start,r.generatedTokens);
   return {proposed,hits};
 }
+// Price extension hits against all proposed rows, including extensions
+// discarded when one of the four MTP guesses is wrong. Also record the
+// precision conditional on the target reaching the first history guess.
+export function acceptance(steps){
+  const extra=steps.filter(s=>s.proposals.length>4);
+  const reached=extra.filter(s=>s.accepted>=4);
+  const sumBy=(rows,fn)=>rows.reduce((n,s)=>n+fn(s),0);
+  const proposed=sumBy(extra,s=>s.proposals.length-4);
+  const eligible=sumBy(reached,s=>s.proposals.length-4);
+  const hits=sumBy(reached,s=>s.accepted-4);
+  return {mtpOffered:sumBy(steps,s=>Math.min(4,s.proposals.length)),
+    mtpAccepted:sumBy(steps,s=>Math.min(4,s.accepted)),extendedRounds:extra.length,
+    reachedRounds:reached.length,unreachable:proposed-eligible,eligible,
+    conditionalPrecision:eligible?hits/eligible:null,
+    rows:sumBy(steps,s=>1+s.proposals.length)};
+}
 export async function audit(entry,r,t){
   const {label,id,policy,cap}=entry;
   const quality=await scoreAnswer(id,r);
@@ -119,7 +135,10 @@ export async function audit(entry,r,t){
     generated:r.generatedTokens,stop:r.stop,firstMs:site.result.firstTokenMs,decodeMs,
     tps:1000*(r.generatedTokens-1)/decodeMs,rounds:r.steps.length,
     meanMs:mean(ms),p95Ms:ms[Math.ceil(ms.length*0.95)-1],rtt:link.rttMs.start?.p50,
-    bytes:timeBytes(rows,false)+timeBytes(rows,true),...extensions,quality:quality.gates.passed,
+    bytes:timeBytes(rows,false)+timeBytes(rows,true),...extensions,acceptance:acceptance(r.steps),
+    verificationMs:mean(r.steps.map(s=>s.targetMs)),draftMs:mean(r.steps.map(s=>s.draftMs)),
+    commitMs:mean(r.steps.map(s=>s.commitMs)),rttEnd:link.rttMs.end?.p50,
+    quality:quality.gates.passed,
     failures:quality.gates.failed,continued:quality.continuation??false};
 }
 export function summarize(rows){
@@ -132,7 +151,8 @@ export function summarize(rows){
     const rounds=sum(data,'rounds'),bytes=sum(data,'bytes'),proposed=sum(data,'proposed'),hits=sum(data,'hits');
     pooled[mode]={generated,rounds,bytes,decodeMs,tps:1000*(generated-data.length)/decodeMs,
       passes:data.filter(r=>r.quality).length,rawPasses:data.filter(r=>r.quality&&!r.continued).length,
-      proposed,hits,precision:proposed?hits/proposed:null};
+      proposed,hits,precision:proposed?hits/proposed:null,
+      roundsPerThousand:1000*rounds/(generated-data.length),bytesPerToken:bytes/(generated-data.length)};
   }
   return {pooled,gain:pooled[variant].tps/pooled[base].tps-1};
 }
@@ -160,9 +180,20 @@ export async function scoreDirectory(dir){
         qualityDelta:Number(extend.quality.gates.passed)-Number(fixed.quality.gates.passed)});
     }else left.set(row.id,r);
   }
-  return {...summarize(rows),pairs,rows};
+  const sameOutput=new Set(pairs.filter(p=>p.sameTokens).map(p=>p.id));
+  const identical=rows.filter(r=>sameOutput.has(r.id));
+  const noExtras=new Set(rows.filter(r=>r.policy===variant&&!r.proposed).map(r=>r.id));
+  const controls=rows.filter(r=>noExtras.has(r.id));
+  return {...summarize(rows),pairs,rows,identical:identical.length?summarize(identical):null,
+    noExtension:controls.length?summarize(controls):null};
 }
-export async function runTrial(dir,worker,cases,keep=false){
+export function validateTimingStart(t,start,count) {
+  // Combined reports store ISO timestamps. The harness uses epoch milliseconds.
+  assert.ok(Number.isFinite(start)&&Date.parse(t.started)>=start&&t.sites[0].options.request===count,
+    'Timing report does not belong to the current request');
+}
+
+export async function runTrial(dir,worker,cases,keep=false,resume=false){
   const order=schedule(cases);
   const status=async()=>{
     const server=await control(defaultState,{command:'list'});
@@ -171,11 +202,28 @@ export async function runTrial(dir,worker,cases,keep=false){
     return w;
   };
   const initial=await status();
-  assert.equal(initial.status,'ready');
-  await mkdir(dir);
-  await save(dir,'plan.json',{cases,order});
-  let count=initial.requests,last,decoder;
-  for(const entry of order){
+  let count=initial.requests,last,decoder,skip=0;
+  if(resume){
+    assert.equal(initial.status,'resident');
+    assert.ok(count>=1&&count<=order.length);
+    assert.deepEqual(await read(join(dir,'plan.json')),{cases,order});
+    for(const entry of order.slice(0,count)){
+      const stem=join(dir,entry.label),r=await read(stem+'.json');
+      await audit(entry,r,await loadReport(stem+'.timing.json'));
+      assert.equal(await readFile(stem+'.txt','utf8'),r.text);
+      assert.equal(r.residency.request,++skip);
+      decoder??=r.residency.decoderPid;
+      assert.equal(r.residency.decoderPid,decoder);
+      last='Report written to '+stem+'.json';
+    }
+    assert.equal(initial.last,last);
+  } else {
+    assert.equal(initial.status,'ready');
+    assert.equal(count,0);
+    await mkdir(dir);
+    await save(dir,'plan.json',{cases,order});
+  }
+  for(const entry of order.slice(skip)){
     const {id,policy,cap,label}=entry;
     const w=await status();
     assert.equal(w.status,last?'resident':'ready');
@@ -199,7 +247,7 @@ export async function runTrial(dir,worker,cases,keep=false){
     const r=await read(out);
     const file=(await reportFiles(join(defaultState,'reports'))).at(-1);
     const t=await loadReport(file);
-    assert.ok(t.started>=start&&t.sites[0].options.request===count);
+    validateTimingStart(t,start,count);
     await writeFile(join(dir,label+'.timing.json'),await readFile(file),{flag:'wx'});
     await writeFile(join(dir,label+'.txt'),r.text,{flag:'wx'});
     const row=await audit(entry,r,t);
@@ -216,8 +264,8 @@ export async function runTrial(dir,worker,cases,keep=false){
   return summary;
 }
 if(process.argv[1]&&import.meta.url===pathToFileURL(process.argv[1]).href){
-  const {values:v}=parseArgs({options:{worker:{type:'string'},cases:{type:'string'},out:{type:'string'},score:{type:'string'},keep:{type:'boolean'}}});
-  if(!v.score&&(!v.worker||!v.out))throw Error('Use --worker ID --out NEW_DIRECTORY [--cases ID,ID] or --score DIRECTORY');
-  const report=v.score?await scoreDirectory(resolve(v.score)):await runTrial(resolve(v.out),v.worker,v.cases?.split(',')??historyCases,v.keep);
+  const {values:v}=parseArgs({options:{worker:{type:'string'},cases:{type:'string'},out:{type:'string'},score:{type:'string'},keep:{type:'boolean'},resume:{type:'boolean'}}});
+  if(!v.score&&(!v.worker||!v.out))throw Error('Use --worker ID --out NEW_DIRECTORY [--cases ID,ID] [--resume] or --score DIRECTORY');
+  const report=v.score?await scoreDirectory(resolve(v.score)):await runTrial(resolve(v.out),v.worker,v.cases?.split(',')??historyCases,v.keep,v.resume);
   console.log(JSON.stringify(report.pooled));
 }
