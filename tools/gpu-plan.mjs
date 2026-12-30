@@ -6,7 +6,7 @@ import {fitsGpuFileLimit,gpuLayout,gpuModel,gpuProfiles,nativeExperts,windowsRan
 import {batchRows,defaultRows,largestRows,maxRows,maxGpuDraft} from '../runtime/wan/context.mjs';
 import {legacyPipeline,pipelineDepth} from '../runtime/wan/lanes.mjs';
 import {helloBytes} from '../runtime/wan/chain-protocol.mjs';
-import {evenCounts,layerFile,layerLayout,maxCards} from '../runtime/wan/layer-files.mjs';
+import {evenCounts,layerFile,layerLayout,maxBoxes,maxCards} from '../runtime/wan/layer-files.mjs';
 import {mtp} from '../runtime/wan/decoder.mjs';
 import {decoderChoice} from '../runtime/wan/gpu-experiment.mjs';
 import {coordinatorDevices,isNative,siteChoice} from '../runtime/wan/gpu-native.mjs';
@@ -33,7 +33,7 @@ const mxfp4LayerBytes=routed.map((b,i)=>(attention.has(b)?1779910880:1815127456)
 // memory, but the estimate keeps charging it once per file set.
 const headerBytes=model=>model.files[2][0]-(model.id==='iq2'?iq2LayerBytes:mxfp4LayerBytes).slice(7,14).reduce((a,b)=>a+b,0);
 
-function layerWeights(model,layerFiles=false) {
+export function layerWeights(model,layerFiles=false) {
   if(layerFiles) return model.id==='iq2'?iq2LayerBytes:mxfp4LayerBytes;
   const sizes=[...(model.id==='iq2'?iq2LayerBytes:mxfp4LayerBytes)];
   // Preserve the original conservative file budgets, charging the header
@@ -50,7 +50,7 @@ function layerWeights(model,layerFiles=false) {
 // RTX 4090 under Linux up to 516 MiB above its own buffers. Unmeasured on Windows.
 const nativeRuntimeBytes=768*2**20;
 
-function gpuBudget(index,{segments,blocks},context,model,weights,prefillRows,maxDraft,returnHead,native,layerFiles=false) {
+export function gpuBudget(index,{segments,blocks},context,model,weights,prefillRows,maxDraft,returnHead,native,layerFiles=false) {
   const windows=index===0;
   const first=routed.indexOf(blocks[0]),end=first+blocks.length;
   // Reserve the extra file, recurrent states and context scratch on the
@@ -114,7 +114,7 @@ function wanTraffic(rows,sweeps,returnHead) {
 
 // Prefer 16 rows when the context fits. The implicit wire value must stay
 // eight for older peers, so resolve the planning default before serialization.
-function plannedRows(rows,context) {
+export function plannedRows(rows,context) {
   return rows===undefined?largestRows(context):batchRows(rows,context);
 }
 
@@ -148,11 +148,14 @@ export function gpuPlan(tokens=full,linuxCount=1,profile='iq2',counts,outputCap=
   const maxDraft=draftMode==='adaptive'?maxGpuDraft:mtp.width;
   // One file per layer: any split over any number of cards in each box.
   const local=layers?.localCards??1;
-  if(layers) checkCards(local,linuxCount);
+  if(layers) checkCards(local,linuxCount,layers.boxes);
   const weights=layerWeights(model,Boolean(layers));
   const layout=layers?layerLayout(counts??evenCounts(local+linuxCount)):gpuLayout(linuxCount,profile,counts);
   if(layout.length!==local+linuxCount) throw Error('Expected one layer count per GPU');
   const gpus=layout.map((part,i)=>gpuBudget(i,part,context,model,weights,prefillRows,maxDraft,returnHead,native[i]===true,Boolean(layers)));
+  // A machine of a longer chain budgets its own cards, the coordinator all.
+  const from=layers?.box?local+layers.boxes.slice(0,layers.box-1).reduce((a,b)=>a+b,0):local;
+  const remote=layers?.box?gpus.slice(from,from+layers.boxes[layers.box-1]):gpus.slice(local);
   const prefillBatches=Math.ceil(tokens/prefillRows);
   // Budget VRAM for the rollback window, but WAN traffic for the selected policy.
   const remaining=outputCap-1;
@@ -163,7 +166,7 @@ export function gpuPlan(tokens=full,linuxCount=1,profile='iq2',counts,outputCap=
     promptTokens:tokens,outputCap,context,reservedPositions:tokens+outputCap,
     prefillRows,prefillBatches,draftMode,maxDraft,...(draftPolicy&&{draftPolicy}),proposalLimit,checkpointRows,checkpoints:Math.ceil(tokens/checkpointRows),
     routedLayers:routed.length,layerCounts:gpus.map(g=>g.routedBlocks.length),
-    sites:{windows:siteBudget(true,gpus.slice(0,local),model.head,Boolean(layers)),linux:siteBudget(false,gpus.slice(local),undefined,Boolean(layers))},
+    sites:{windows:siteBudget(true,gpus.slice(0,local),model.head,Boolean(layers)),linux:siteBudget(false,remote,undefined,Boolean(layers))},
     wan:{
       crossingsPerSweep:2,links:['Windows -> Linux','Linux -> Windows'],
       helloBytes:2*helloBytes,
@@ -181,8 +184,9 @@ export function gpuPlan(tokens=full,linuxCount=1,profile='iq2',counts,outputCap=
   };
 }
 
-function checkCards(local,remote) {
-  for(const n of [local,remote]) if(!Number.isInteger(n)||n<1||n>maxCards) throw Error('Expected 1 to '+maxCards+' GPUs per box');
+function checkCards(local,remote,boxes=[remote]) {
+  if(boxes.reduce((a,b)=>a+b,0)!==remote) throw Error('Expected the GPU count of every machine');
+  for(const n of [local,...boxes]) if(!Number.isInteger(n)||n<1||n>maxCards) throw Error('Expected 1 to '+maxCards+' GPUs per box');
 }
 
 function checkKeys(value,keys,name) {
@@ -228,19 +232,19 @@ export function gpuStageCosts(cards,counts,shared,local=1) {
 // (8 + 8 cards have millions). The order of preference is the same as below:
 // the slowest stage, total work, the spread between stages, spare memory on
 // the tightest card, then the earliest cut. Each step fixes one limit and asks
-// whether a split within all limits so far exists.
-function chooseLayers(cards,local,cost,vram,[first,last]) {
+// whether a split within all limits so far exists. `cut(i,start)` says whether
+// card i may start with that layer, which limits the cuts between two boxes.
+export function chooseLayers(cards,cut,cost,vram) {
   const layers=routed.length,n=cards.length;
   const grid=f=>Array.from({length:n},(_,i)=>Array.from({length:layers},(_,start)=>
     Array.from({length:layers-start+1},(_,count)=>count?f(i,start,count):0)));
   const need=grid(vram),spare=(i,s,c)=>cards[i].budgetBytes-need[i][s][c];
-  const boundary=(i,start)=>i!==local||(start>=first&&start<=last);
   // Smallest sum of the stage weights from card i and layer s to the end.
   function shortest(weight) {
     const best=Array.from({length:n+1},()=>Array(layers+1).fill(Infinity)),pick=Array.from({length:n},()=>[]);
     best[n][layers]=0;
     for(let i=n-1;i>=0;i--) for(let s=0;s<layers;s++) {
-      if(!boundary(i,s)) continue;
+      if(!cut(i,s)) continue;
       for(let c=1;c<=layers-s;c++) {
         const w=weight(i,s,c)+best[i+1][s+c];
         if(w<best[i][s]) {best[i][s]=w;pick[i][s]=c;}
@@ -314,10 +318,10 @@ export function chooseGpuLayout({tokens=full,profile='iq2',devices,outputCap=sta
     const model=gpuModel(profile),context=stageContext(tokens,outputCap),prefillRows=plannedRows(rows,context);
     const maxDraft=gpuDraftSelection(draftMode).draftMode==='adaptive'?maxGpuDraft:mtp.width,weights=layerWeights(model,true);
     const unit=gpuStageCosts(cards,Array(cards.length).fill(1),true,local);
-    const {counts,closest}=chooseLayers(cards,local,i=>unit[i],(i,start,count)=>{
+    const {counts,closest}=chooseLayers(cards,(i,start)=>i!==local||(start>=first&&start<=last),i=>unit[i],(i,start,count)=>{
       const segments=Array.from({length:count},(_,k)=>start+k);
       return gpuBudget(i,{segments,blocks:segments.map(k=>routed[k])},context,model,weights,prefillRows,maxDraft,returnHead,natives[i],true).estimatedVramBytes;
-    },[first,last]);
+    });
     candidates=[counts??closest];
   } else candidates=candidateSplits(linuxCount,first,last);
   for(const layerCounts of candidates) {
@@ -357,12 +361,26 @@ export function chooseGpuLayout({tokens=full,profile='iq2',devices,outputCap=sta
 
 // Further GPUs of the coordinator run layers only. The first one also has the
 // decoder. They need one file per layer.
-export const siteLayers=config=>config.layerFiles?{localCards:coordinatorDevices(config).length}:undefined;
+// A session with several other machines lists the cards of each in chain order.
+// `box` is this machine's own place in it, from 1. The coordinator has none.
+export const siteLayers=config=>config.layerFiles?{localCards:coordinatorDevices(config).length,
+  ...(config.chain&&{boxes:config.chain.boxes.map(b=>b.length),box:config.chain.box})}:undefined;
+export const remoteCards=({chain,linuxDevices})=>chain?chain.boxes.flat().length:linuxDevices.length;
+function checkChain({site,layerFiles,linuxDevices,chain}) {
+  checkKeys(chain,['boxes','box'],'chain');
+  const {boxes,box}=chain;
+  if(!layerFiles) throw Error('More than two machines need one file per layer (layerFiles)');
+  if(!Array.isArray(boxes)||boxes.length<2||boxes.length>maxBoxes||boxes.some(b=>!Array.isArray(b)||!b.length||b.length>maxCards||new Set(b).size!==b.length))
+    throw Error('Expected the distinct GPUs of 2 to '+maxBoxes+' other machines');
+  if(site==='windows'?box!==undefined:!Number.isInteger(box)||boxes[box-1]?.join()!==linuxDevices.join())
+    throw Error('Wrong place of this machine in the chain');
+}
 
 // Only the local site's choice of worker is known before a session.
 export function localNatives(config) {
   const chosen=siteChoice(config).map(isNative);
-  return config.site==='windows'?chosen:[...coordinatorDevices(config).map(()=>false),...chosen];
+  const before=[...coordinatorDevices(config),...(config.chain?.boxes.slice(0,config.chain.box-1).flat()??[])];
+  return config.site==='windows'?chosen:[...before.map(()=>false),...chosen];
 }
 
 // Vulkan ordinals are host-local. Never attach a local limit to the shared
@@ -430,7 +448,7 @@ export function siteConfig(config,tokens=full,outputCap=stageCap,{rows,depth=leg
   const windows=site==='windows';
   const paths=windows?['dir','tls','head']:['dir','tls'];
   if('linuxHost' in config||'linuxDevice' in config) throw Error('Replace linuxHost and linuxDevice with network and linuxDevices');
-  checkKeys(config,['site','profile','network','windowsDevice','linuxDevices','vramLimitBytes','layerCounts','backend','experts','layerFiles','windowsWorkers',...paths],'GPU site');
+  checkKeys(config,['site','profile','network','windowsDevice','linuxDevices','vramLimitBytes','layerCounts','backend','experts','layerFiles','windowsWorkers','chain',...paths],'GPU site');
   for(const name of paths) {
     const value=config[name];
     if(typeof value!=='string'||!value.trim()||/[\x00-\x1f]/.test(value)) throw Error('Missing or invalid '+name+' path');
@@ -438,11 +456,12 @@ export function siteConfig(config,tokens=full,outputCap=stageCap,{rows,depth=leg
   if(!Array.isArray(linuxDevices)) throw Error('Expected linuxDevices array');
   if(config.layerFiles!==undefined&&typeof config.layerFiles!=='boolean') throw Error('Expected layerFiles to be true or false');
   if(config.windowsWorkers!==undefined&&(!config.layerFiles||!Array.isArray(config.windowsWorkers))) throw Error('Several coordinator GPUs require one file per layer (layerFiles)');
-  const layers=siteLayers(config);
-  const layout=layers?gpuPlan(tokens,linuxDevices.length,config.profile,config.layerCounts,outputCap,prefillRows,draftMode,returnHead,[],undefined,layers):undefined;
+  if(config.chain!==undefined) checkChain(config);
+  const layers=siteLayers(config),boxes=config.chain?.boxes??[linuxDevices];
+  const layout=layers?gpuPlan(tokens,remoteCards(config),config.profile,config.layerCounts,outputCap,prefillRows,draftMode,returnHead,[],undefined,layers):undefined;
   const parts=layers?layerLayout(layout.layerCounts):gpuLayout(linuxDevices.length,config.profile,config.layerCounts);
   const coordinator=coordinatorDevices(config);
-  const devices=[...coordinator,...linuxDevices];
+  const devices=[...coordinator,...boxes.flat()],boxOf=[coordinator,...boxes].flatMap((b,i)=>b.map(()=>i));
   for(const id of devices) {
     if(typeof id!=='string'||!/^Vulkan(0|[1-9]\d*)$/.test(id)||Number(id.slice(6))>=0xffffffff)
       throw Error('Expected an explicit Vulkan device per worker');
@@ -455,7 +474,7 @@ export function siteConfig(config,tokens=full,outputCap=stageCap,{rows,depth=leg
   const layerCounts=layers?layout.layerCounts:config.layerCounts;
   const owners=parts.map(({segments,blocks},index)=>({
     index,segments,blocks,device:devices[index],...(returnHead&&{returnHead:true}),
-    ...(layers&&{box:Number(index>=coordinator.length)}),
+    ...(layers&&{box:boxOf[index]}),
     ...(layerCounts!==undefined?{layerCounts:[...layerCounts]}:{}),
     ...(outputCap!==stageCap&&{outputCap}),
     ...(adaptive&&{maxDraft:maxGpuDraft}),
@@ -464,7 +483,7 @@ export function siteConfig(config,tokens=full,outputCap=stageCap,{rows,depth=leg
     strictGpu:true,chain:true,compact:true,segment:true,context,promptTokens:tokens
   }));
 
-  const workers=windows?owners.slice(0,coordinator.length):owners.slice(coordinator.length);
+  const box=windows?0:config.chain?.box??1,workers=owners.filter((_,i)=>boxOf[i]===box);
   const role=windows?'coordinator':'linux';
   const source=network.windows?.bind;
   const endpoint={
@@ -475,7 +494,7 @@ export function siteConfig(config,tokens=full,outputCap=stageCap,{rows,depth=leg
       {...network.linux.bind,clientName:'coordinator.moenet.test'}),
     ...(windows&&source?{localAddress:source.host,localPort:source.port}:{})
   };
-  return {workers,endpoint,owners,devices,context,profile:gpuModel(config.profile).id};
+  return {workers,endpoint,owners,devices,...(box>1&&{box}),context,profile:gpuModel(config.profile).id};
 }
 
 if(process.argv[1]&&pathToFileURL(process.argv[1]).href===import.meta.url) {

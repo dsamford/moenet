@@ -224,7 +224,9 @@ export function checkPart(value) {
 // Frames of the report exchange. Each has the size of a native header, so both
 // kinds can share the stream between two requests. Never sent unless negotiated.
 const tag=Buffer.from('MNT1').readUInt32LE();
-export const frames={ping:1,pong:2,ask:3,part:4,reports:5};
+// `beat` is a sign of life and `ask` with value 1 ends a failed run. Only sites
+// that can be part of a longer chain get either.
+export const frames={ping:1,pong:2,ask:3,part:4,reports:5,beat:6};
 export function reportFrame(kind,body=Buffer.alloc(0),value=0) {
   const b=Buffer.alloc(16);
   b.writeUInt32LE(tag);
@@ -234,11 +236,12 @@ export function reportFrame(kind,body=Buffer.alloc(0),value=0) {
   return body.length?Buffer.concat([b,body]):b;
 }
 export const isReportFrame=raw=>raw.length>=16&&raw.readUInt32LE()===tag;
+export const isBeat=raw=>isReportFrame(raw)&&raw.readUInt32LE(4)===frames.beat;
 export function readReportHeader(raw) {
   if(!isReportFrame(raw)) throw Error('Expected a run report frame');
   const [kind,value,length]=[4,8,12].map(at=>raw.readUInt32LE(at));
-  const most={[frames.ping]:maxEcho,[frames.pong]:maxEcho,[frames.ask]:0,[frames.part]:maxPart,[frames.reports]:maxAll}[kind];
-  if(most===undefined||length>most||value>(kind===frames.ping?maxEcho:0)) throw Error('Invalid run report frame');
+  const most={[frames.ping]:maxEcho,[frames.pong]:maxEcho,[frames.ask]:0,[frames.beat]:0,[frames.part]:maxPart,[frames.reports]:maxAll}[kind];
+  if(most===undefined||length>most||value>(kind===frames.ping?maxEcho:Number(kind===frames.ask))) throw Error('Invalid run report frame');
   return {kind,value,length};
 }
 

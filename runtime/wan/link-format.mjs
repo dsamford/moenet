@@ -151,6 +151,12 @@ export function linkMeter() {
       received+=16+body.length;
       return frame;
     },
+    // Bytes handed on unread between two links of the same format.
+    count(name,{sentBytes=0,receivedBytes=0}) {
+      format=name;
+      sent+=sentBytes;
+      received+=receivedBytes;
+    },
     fields:()=>({format,sentBytes:sent,receivedBytes:received,packMs:Number(pack.toFixed(3)),unpackMs:Number(unpack.toFixed(3))})
   };
   meter.reset();

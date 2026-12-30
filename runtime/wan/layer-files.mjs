@@ -11,6 +11,7 @@ import {layerHashes} from './layer-hashes.mjs';
 export const indexName='layers.json';
 export const licenseName='MISTRAL-LICENSE.md';
 export const maxCards=8; // per box
+export const maxBoxes=8; // beside the coordinator
 const tailStart=38;
 
 // Numbered from 1, like the routed layers in every report and log line.
@@ -75,6 +76,15 @@ export function heldRange(held,remote) {
   let end=0;
   while(have.has(end)) end++;
   return end;
+}
+
+// All unbroken runs as [first,end), for a machine between two others.
+export function heldRuns(held) {
+  heldRange(held,false); // The same checks.
+  const runs=[];
+  for(const p of held) if(runs.at(-1)?.[1]===p) runs.at(-1)[1]++;
+  else runs.push([p,p+1]);
+  return runs;
 }
 
 // "8-28" or "5", counted from 1.

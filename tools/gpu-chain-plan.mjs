@@ -1,0 +1,162 @@
+// Which machines take part in a session, in which order, and which layers each
+// one gets. Every machine is visited once per round and holds consecutive
+// layers. All frames pass through the coordinator, so a machine costs a whole
+// round trip and a second upload of each batch. Planning only: no sockets.
+import {maxGpuDraft} from '../runtime/wan/context.mjs';
+import {defaultGpuPipeline} from '../runtime/wan/lanes.mjs';
+import {mtp} from '../runtime/wan/decoder.mjs';
+import {maxBoxes,maxCards} from '../runtime/wan/layer-files.mjs';
+import {linkFormat,wireSize} from '../runtime/wan/link-format.mjs';
+import {gpuModel,nativeExperts} from '../runtime/wan/gpu-model.mjs';
+import {isNative} from '../runtime/wan/gpu-native.mjs';
+import {routed} from '../runtime/wan/network.mjs';
+import {chooseLayers,gpuBudget,gpuDraftSelection,layerWeights,plannedRows} from './gpu-plan.mjs';
+import {stageCap,stageContext} from './native-long.mjs';
+
+// Rough figures from two-machine sessions, used to compare chains and to say what
+// a machine would change. Drafting, choosing tokens and the coordinator's own
+// blocks take about this long in every round, whatever the chain.
+const roundOtherMs=10,cardMs=2.5,defaultLayerMs=1,defaultMbps=100,defaultRttMs=50;
+const tokensPerRound={3:3.2,4:3.5};
+// A longer chain has to earn its place, and a loaded one keeps it.
+export const worthwhile=.1;
+
+const mbps=(bytes,rate)=>bytes*8/1000/(rate??defaultMbps);
+const total=list=>list.reduce((a,b)=>a+b,0);
+
+// Every ordered choice of machines that has all of `need` in it.
+function* chains(machines,need,most=maxBoxes,picked=[]) {
+  if(picked.length&&need.every(m=>picked.includes(m))) yield picked;
+  if(picked.length<most) for(const m of machines) if(!picked.includes(m)) yield* chains(machines,need,most,[...picked,m]);
+}
+
+export function estimateChain(chain,cards,counts,{rows,tile,depth,head,k}) {
+  const cost=cards.map((c,i)=>(c.layerMs??defaultLayerMs)*counts[i]);
+  // Bytes to and from one machine. Only the last one sends the short reply.
+  const hop=(m,i,n)=>{
+    const format=linkFormat(m.format),short=head&&i===chain.length-1;
+    return {out:mbps(wireSize(n,false,format),m.upMbps),back:mbps(wireSize(n,short,format),m.downMbps)};
+  };
+  const round=chain.map((m,i)=>({...hop(m,i,tile),rtt:m.rttMs??defaultRttMs}));
+  const linkMs=total(round.map(h=>h.rtt+h.out+h.back));
+  const roundMs=roundOtherMs+total(cost)+cards.length*cardMs+linkMs;
+  // The prompt runs as a pipeline: its slowest stage sets the pace. Machines on
+  // the internet share the coordinator's connection, a local one has its own.
+  const batch=chain.map((m,i)=>({...hop(m,i,rows),rtt:m.rttMs??defaultRttMs,local:m.link==='local'}));
+  const wan=batch.filter(h=>!h.local);
+  const stages=[...cost.map(ms=>ms+cardMs),total(wan.map(h=>h.out)),total(wan.map(h=>h.back)),
+    ...batch.filter(h=>h.local).flatMap(h=>[h.out,h.back])];
+  const loop=total(cost)+cards.length*cardMs+total(batch.map(h=>h.rtt+h.out+h.back));
+  const batchMs=Math.max(...stages,loop/depth);
+  return {roundMs,linkMs,tokensPerSecond:(tokensPerRound[k]??3.5)*1000/roundMs,promptTokensPerSecond:rows*1000/batchMs};
+}
+
+const holds=(range,has)=>range.every(p=>has.has(p));
+
+// `coordinator` and every machine: {id, cards: [{id,freeBytes,vramLimitBytes,
+// layerMs,worker}], held: [layers], download: may it fetch others}. A machine
+// also has {rttMs,upMbps,downMbps,link,format,tail}, seen from the coordinator.
+export function chooseChain({tokens,profile,outputCap=stageCap,rows,draftMode,policy,depth=defaultGpuPipeline,returnMode,
+  coordinator,machines,include=[],exclude=[],current,most=maxBoxes}) {
+  const model=gpuModel(profile),context=stageContext(tokens,outputCap),prefillRows=plannedRows(rows,context);
+  const draft=gpuDraftSelection(draftMode,{policy}),k=draft.proposalLimit;
+  const maxDraft=draft.draftMode==='adaptive'?maxGpuDraft:mtp.width,weights=layerWeights(model,true);
+  const byId=new Map(machines.map(m=>[m.id,m]));
+  if(byId.size!==machines.length||!machines.length) throw Error('Expected one or more different machines');
+  for(const id of [...include,...exclude]) if(!byId.has(id)) throw Error('Machine '+id+' is not ready');
+  if(include.some(id=>exclude.includes(id))) throw Error('A machine cannot be both included and excluded');
+  for(const m of [coordinator,...machines]) {
+    if(!Array.isArray(m.cards)||!m.cards.length||m.cards.length>maxCards) throw Error('Expected 1 to '+maxCards+' GPUs per machine');
+    for(const c of m.cards) {
+      if(!Number.isSafeInteger(c.freeBytes)||c.freeBytes<0) throw Error('Invalid freeBytes on '+c.id);
+      if(c.vramLimitBytes!==undefined&&(!Number.isSafeInteger(c.vramLimitBytes)||c.vramLimitBytes<=0)) throw Error('Invalid vramLimitBytes on '+c.id);
+      if(c.layerMs!==undefined&&!(Number.isFinite(c.layerMs)&&c.layerMs>0)) throw Error('Invalid layerMs on '+c.id);
+    }
+  }
+  const source=new Set(coordinator.held);
+  const usable=new Map([coordinator,...machines].map(m=>[m,new Set([...m.held,...(m.download?source:[])])]));
+  const wantsHead=returnMode!=='full'&&nativeExperts(profile);
+  const options=()=>({rows:prefillRows,tile:Math.min(k+1,outputCap),depth,k});
+  const prepared=[...chains(machines.filter(m=>!exclude.includes(m.id)),include.map(id=>byId.get(id)),most)].map(chain=>{
+    const cards=[coordinator,...chain].flatMap((m,box)=>m.cards.map(c=>({...c,machine:m,box,budgetBytes:Math.min(c.freeBytes,c.vramLimitBytes??c.freeBytes)})));
+    const head=wantsHead&&chain.at(-1).tail===true;
+    // The least time that this chain can take, before its layers are known.
+    const fastest=Math.min(...cards.map(c=>c.layerMs??defaultLayerMs));
+    const least=estimateChain(chain,cards.map(c=>({...c,layerMs:fastest})),cards.map(()=>routed.length/cards.length),{...options(),head}).roundMs;
+    return {chain,cards,head,least};
+  }).filter(c=>(returnMode!=='head'||c.head)&&c.cards.length<=routed.length).sort((a,b)=>a.least-b.least);
+  if(!prepared.length) throw Error(returnMode==='head'?'No machine can be the last one with --tail':'No machine is left for this session');
+
+  const found=[];
+  let closest;
+  function place({chain,cards,head}) {
+    const need=(i,start,count)=>{
+      const segments=Array.from({length:count},(_,j)=>start+j);
+      if(!holds(segments,usable.get(cards[i].machine))) return Infinity;
+      return gpuBudget(i,{segments,blocks:segments.map(p=>routed[p])},context,model,weights,prefillRows,maxDraft,head,isNative(cards[i].worker),true).estimatedVramBytes;
+    };
+    const {counts,closest:near}=chooseLayers(cards,()=>true,i=>cards[i].layerMs??defaultLayerMs,need);
+    const list=counts??near;
+    if(!list) return;
+    let start=0;
+    const devices=cards.map(({machine,box,...c},i)=>{
+      const estimatedVramBytes=need(i,start,list[i]);
+      start+=list[i];
+      return {...c,machine:machine.id,box,estimatedVramBytes,spareBytes:c.budgetBytes-estimatedVramBytes};
+    });
+    if(!counts) {
+      const short=devices.filter(d=>d.spareBytes<0),missing=total(short.map(d=>-d.spareBytes));
+      if(!closest||missing<closest.missing) closest={missing,layerCounts:list,text:short.map(d=>(d.box?'machine '+d.machine:'coordinator')+' '+d.id+' short by '+(-d.spareBytes)+' bytes').join(', ')};
+      return;
+    }
+    return {ids:chain.map(m=>m.id),boxes:chain.map(m=>m.cards.map(c=>c.id)),layerCounts:counts,devices,returnMode:head?'head':'full',
+      ...estimateChain(chain,cards,counts,{...options(),head})};
+  }
+  let best=Infinity;
+  const same=(a,b)=>a.length===b.length&&a.every((x,i)=>x===b[i]);
+  for(const c of prepared) {
+    const loaded=current&&same(current,c.chain.map(m=>m.id));
+    // The list is in order of the least time. Nothing behind this one can win.
+    if(!loaded&&c.least>best*(1+worthwhile)) continue;
+    const plan=place(c);
+    if(!plan) continue;
+    found.push(plan);
+    best=Math.min(best,plan.roundMs);
+  }
+  if(!found.length) throw Error(closest?
+    'Insufficient GPU memory for '+tokens+' prompt and '+outputCap+' output tokens on '+(include.length?'any chain with the requested machines':'all ready machines')+'. Closest split '+closest.layerCounts.join('/')+': '+closest.text:
+    'No layer split fits the layer files of these machines. Let one of them download layers, without --cache-only');
+  // First the output speed. Among chains that are nearly as fast, the prompt.
+  const close=found.filter(p=>p.roundMs<=best*(1+worthwhile));
+  let chosen=close.reduce((a,b)=>b.promptTokensPerSecond>a.promptTokensPerSecond*1.001||(Math.abs(b.promptTokensPerSecond/a.promptTokensPerSecond-1)<=.001&&b.roundMs<a.roundMs)?b:a);
+  const loaded=current&&found.find(p=>same(p.ids,current));
+  if(loaded&&chosen.roundMs*(1+worthwhile)>loaded.roundMs) chosen=loaded;
+  const speed=p=>Math.round(p.tokensPerSecond);
+  const unused=machines.filter(m=>!chosen.ids.includes(m.id)).map(m=>{
+    if(exclude.includes(m.id)) return {id:m.id,reason:'left out by --without'};
+    // The best chain that has everything chosen and this machine too.
+    const all=[...chosen.ids,m.id];
+    const longer=prepared.filter(c=>c.chain.length===all.length&&all.every(id=>c.chain.some(x=>x.id===id))).map(place).filter(Boolean).sort((a,b)=>a.roundMs-b.roundMs)[0];
+    if(!longer) return {id:m.id,reason:'the layers fit without it, and no split that includes it fits'};
+    const slower=speed(longer)<speed(chosen);
+    return {id:m.id,estimate:longer.tokensPerSecond,reason:'with it about '+speed(longer)+' instead of '+speed(chosen)+' tokens per second'+
+      (slower?', because every round makes one more trip':'')};
+  });
+  const cards=[coordinator,...machines].flatMap(m=>m.cards);
+  return {...chosen,route:'relay',unused,rough:cards.some(c=>c.layerMs===undefined)||machines.some(m=>m.upMbps===undefined)};
+}
+
+export function describeChain(plan) {
+  const parts=[];
+  let at=0,card=0;
+  const boxes=[['coordinator',plan.devices.filter(d=>d.box===0).length],...plan.ids.map((id,i)=>['machine '+id,plan.boxes[i].length])];
+  for(const [name,n] of boxes) {
+    const count=total(plan.layerCounts.slice(card,card+n));
+    parts.push(name+' layers '+(at+1)+'-'+(at+count));
+    at+=count;
+    card+=n;
+  }
+  const speed=', about '+Math.round(plan.tokensPerSecond)+' tokens per second for output and '+Math.round(plan.promptTokensPerSecond)+' for the prompt'+
+    (plan.rough?' (a rough estimate, not every card and link has been measured)':'');
+  return ['Chain: '+parts.join(', ')+speed,...plan.unused.map(u=>'Machine '+u.id+' unused: '+u.reason)];
+}

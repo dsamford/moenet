@@ -10,7 +10,7 @@ import {gpuBin} from '../runtime/wan/gpu-bin.mjs';
 import {checkLayout} from '../runtime/wan/gpu-transfer.mjs';
 export {checkLayout};
 import {pathToFileURL} from 'node:url';
-import {gpuPlan,gpuRows,gpuDraftSelection,localNatives,localVramLimits,siteConfig,siteLayers} from './gpu-plan.mjs';
+import {gpuPlan,gpuRows,gpuDraftSelection,localNatives,localVramLimits,remoteCards,siteConfig,siteLayers} from './gpu-plan.mjs';
 import {isLayerIndex,layerIndex,partFiles} from '../runtime/wan/layer-files.mjs';
 import {decoderChoice,checkReplay} from '../runtime/wan/gpu-experiment.mjs';
 import {summarizeWanCosts} from '../runtime/wan/wan-marginal.mjs';
@@ -90,7 +90,7 @@ export function checkInventory(inventory,config,plan) {
 export function describeSite(config,tokens,outputCap=stageCap,limits={}) {
   const {owners,context}=siteConfig(config,tokens,outputCap,limits);
   validateGroups(owners,config.profile);
-  const plan=gpuPlan(tokens,config.linuxDevices.length,config.profile,config.layerCounts,outputCap,limits.rows,limits.draftMode,limits.returnHead,localNatives(config),limits.policy,siteLayers(config));
+  const plan=gpuPlan(tokens,remoteCards(config),config.profile,config.layerCounts,outputCap,limits.rows,limits.draftMode,limits.returnHead,localNatives(config),limits.policy,siteLayers(config));
   const choice=siteChoice(config);
   const windowsIndexes=new Set(boxOwners(owners,0).map(o=>o.index));
   const roles=owners.map(({index,device,segments,blocks})=>{
@@ -151,7 +151,7 @@ export async function placementDevices(config) {
 }
 
 export async function preflight(config,tokens,checkingOnly,cache,outputCap=stageCap,limits={}) {
-  const site=siteConfig(config,tokens,outputCap,limits),plan=gpuPlan(tokens,config.linuxDevices.length,config.profile,config.layerCounts,outputCap,limits.rows,limits.draftMode,limits.returnHead,localNatives(config),limits.policy,siteLayers(config));
+  const site=siteConfig(config,tokens,outputCap,limits),plan=gpuPlan(tokens,remoteCards(config),config.profile,config.layerCounts,outputCap,limits.rows,limits.draftMode,limits.returnHead,localNatives(config),limits.policy,siteLayers(config));
   validateGroups(site.owners,config.profile);
   const windows=config.site==='windows';
   if(process.platform!==(windows?'win32':'linux')||process.arch!=='x64')
@@ -438,7 +438,7 @@ async function siteRun(values,channel,recorder,use) {
     while(task) {
       const reused=number>0;
       const stage=task.fixture;
-      const effective=gpuPlan(tokens,config.linuxDevices.length,config.profile,config.layerCounts,stage.cap,rows,draftMode,returnHead,localNatives(config),task.policy,siteLayers(config));
+      const effective=gpuPlan(tokens,remoteCards(config),config.profile,config.layerCounts,stage.cap,rows,draftMode,returnHead,localNatives(config),task.policy,siteLayers(config));
       if(effective.context!==plan.context||stage.cap>capacity) throw Error('Incompatible resident context');
       inputs.check=stage.inputs.check;
       const k=decoderChoice(draftMode,task.policy);

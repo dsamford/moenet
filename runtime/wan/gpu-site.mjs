@@ -6,10 +6,11 @@ import {stat} from 'node:fs/promises';
 import {freemem} from 'node:os';
 import {join} from 'node:path';
 import {isDeepStrictEqual} from 'node:util';
-import {boxOwners,gpuHello,verifyGpuHello,helloBytes,layerSession,validateGroups} from './chain-protocol.mjs';
+import {boxOwners,gpuHello,verifyGpuHello,helloBytes,lastBox,layerSession,validateGroups} from './chain-protocol.mjs';
 import {isLayerIndex,partFiles} from './layer-files.mjs';
 import {listenChain,dialChain} from './chain-tls.mjs';
 import {digest,validateLayout} from './layout.mjs';
+import {heartbeat} from './heartbeat.mjs';
 import {header,finishLedger,replySize,segmentRowBytes} from './network.mjs';
 import {lanes,legacyPipeline,pipelineDepth} from './lanes.mjs';
 import {defaultRows,gpuDraftWindow} from './context.mjs';
@@ -17,7 +18,7 @@ import {limit,send} from './peer.mjs';
 import {gpuModel} from './gpu-model.mjs';
 import {launch,reader,validateReply} from './transport.mjs';
 import {gpuTimingEnabled} from './gpu-env.mjs';
-import {blame,frames,isReportFrame,measureLink,packPart,packParts,readBody,readPart,readReportHeader,reportFrame} from './run-report.mjs';
+import {blame,frames,isBeat,isReportFrame,measureLink,packPart,packParts,readBody,readPart,readReportHeader,reportFrame} from './run-report.mjs';
 import {linkFormat,linkMeter,openHeader,wireSize} from './link-format.mjs';
 import {tcpCounters,tcpSince} from './run-sampler.mjs';
 
@@ -33,12 +34,10 @@ async function blamed(worker,job) {
   catch(e) {throw blame(e,worker);}
 }
 
-async function localWorkers(manifest,site,dir,windows,open,recorder) {
+async function localWorkers(manifest,site,dir,box,open,recorder) {
   validateGroups(site.owners,site.profile);
-  // The protocol can describe more boxes. This transport connects two.
-  if(layerSession(site.owners)&&site.owners.at(-1).box!==1) throw Error('Expected GPU workers on two boxes');
-  const local=boxOwners(site.owners,windows?0:1);
-  if(!isDeepStrictEqual(local,site.workers)) throw Error('Wrong GPU workers for this site');
+  const local=boxOwners(site.owners,box);
+  if(!local.length||!isDeepStrictEqual(local,site.workers)) throw Error('Wrong GPU workers for this site');
   const layers=isLayerIndex(manifest);
   if(layers!==layerSession(site.owners)) throw Error('Layer files and worker assignment do not match');
   if(!layers) {
@@ -69,7 +68,7 @@ async function localWorkers(manifest,site,dir,windows,open,recorder) {
   }
 
   let tailPath;
-  if(!windows&&local.at(-1).returnHead) {
+  if(box===lastBox(site.owners)&&local.at(-1).returnHead) {
     const {tail}=gpuModel(site.profile);
     tailPath=join(dir,tail.file);
     if((await stat(tailPath)).size!==tail.bytes||
@@ -170,6 +169,11 @@ function boundary(sequence) {
   return b;
 }
 
+// How often each side of a longer chain shows that it is still there.
+const beat=reportFrame(frames.beat);
+// A machine of a longer chain that has to stop because of another one.
+const ended=()=>Error('The other GPU site failed');
+
 async function decide(channel,timeout) {
   const reload=await limit(channel.rebalance(),timeout);
   if(typeof reload!=='boolean') throw Error('Invalid GPU rebalance decision');
@@ -183,15 +187,25 @@ export async function startGpuListener(manifest,site,dir,open=launch,channel) {
   // Coordinators predating link negotiation can only echo the TCP counters.
   // Send the common schema so the worker can still verify its entire part.
   const legacyLinkReport=shared&&channel.legacyLinkReport===true;
-  const pool=await localWorkers(manifest,site,dir,false,open,recorder);
+  // This machine's place in the chain. Only the last one owns the final layers
+  // and the short reply.
+  const box=site.box??1,last=box===lastBox(site.owners);
+  const pool=await localWorkers(manifest,site,dir,box,open,recorder);
   const {endpoint,owners}=site;
-  const timeout=endpoint.timeoutMs;
+  const timeout=endpoint.timeoutMs,tail=last&&owners[0].returnHead===true;
+  const mine=boxOwners(owners,box)[0];
+  // A reply carries the header that its next reader expects: the next machine's
+  // first block, or the decoder's own header at the end of the chain.
+  const answers=last?owners[0].blocks[0]:boxOwners(owners,box+1)[0].blocks[0];
+  const framed=shared||channel?.beat===true;
+  let life;
   const listener=channel?null:await listenChain(endpoint);
   const flow=lanes();
   let socket,reload=false,stopped=false;
   async function close() {
     // Closing the socket alone leaves a full queue waiting for its oldest reply.
     flow.fail(Error('GPU site listener closed'));
+    life?.stop();
     if(!reload) socket?.destroy();
     await Promise.all([listener?.close(),pool.close()]);
   }
@@ -200,7 +214,7 @@ export async function startGpuListener(manifest,site,dir,open=launch,channel) {
     // stream while it hands over its part of the report.
     let reading,tcpBefore;
     const meter=linkMeter();
-    // Linux ss counts packets sent by the worker (site 1). Every request gets a
+    // Linux ss counts packets sent by this worker. Every request gets a
     // new baseline, after warm-up and between resident requests. ss takes tens
     // of milliseconds, so it runs beside the first batch, whose reply waits for
     // it. This site sends nothing before that, so the counts are the same.
@@ -208,32 +222,35 @@ export async function startGpuListener(manifest,site,dir,open=launch,channel) {
     async function tcpEnd() {
       const before=await tcpBefore,now=before?await sampleTcp():null;
       const tcp=tcpSince(now,before);
-      if(!legacyLinkReport||tcp) recorder.link(1,0,{...(!legacyLinkReport&&meter.fields()),...(tcp&&{tcp})});
+      if(!legacyLinkReport||tcp) recorder.link(box,0,{...(!legacyLinkReport&&meter.fields()),...(tcp&&{tcp})});
       tcpBefore=null;
     }
     async function tcpStart() {
       // Older coordinators may omit the report exchange between two requests.
       if(recorder.whole) await tcpEnd();
       await recorder.restart();
-      recorder.links.delete('1>0');
-      if(channel.link&&!legacyLinkReport) recorder.link(1,0,linkFields(channel.link));
+      recorder.links.delete(box+'>0');
+      if(channel.link&&!legacyLinkReport) recorder.link(box,0,linkFields(channel.link));
       meter.reset();
       tcpBefore=sampleTcp();
     }
     try {
       socket=channel?.socket??await listener.accept();
       const stream=channel?.read??reader(socket,true);
-      const read=shared?(size,end,early)=>{
+      const read=framed?(size,end,early)=>{
         const promise=stream(size,end,undefined,early);
         reading={size,promise};
         return promise;
       }:stream;
-      const hello=await limit(read(helloBytes,false,shared?isReportFrame:undefined),timeout);
-      if(shared&&isReportFrame(hello)) {
-        if(readReportHeader(hello).kind===frames.ask) await answerReport(recorder,socket,read);
+      const hello=await limit(read(helloBytes,false,framed?isReportFrame:undefined),timeout);
+      if(framed&&isReportFrame(hello)) {
+        const {kind,value}=readReportHeader(hello);
+        if(shared&&kind===frames.ask) await answerReport(recorder,socket,read,value);
         throw Error('The coordinator stopped before the run');
       }
-      verifyGpuHello(hello,manifest,owners);
+      verifyGpuHello(hello,manifest,owners,box);
+      const listen=()=>{if(channel?.beat) life=heartbeat(socket,beat,channel.beating);};
+      listen();
       const timing=gpuTimingEnabled();
       const detailed=timing&&process.env.MOENET_GPU_REMOTE_TIMING==='1';
       if(timing) console.error('MOENET_GPU_TIMING_ID',timingId(hello));
@@ -261,8 +278,13 @@ export async function startGpuListener(manifest,site,dir,open=launch,channel) {
           }
           return;
         }
+        if(channel?.beat&&isBeat(raw)) continue;
         if(shared&&isReportFrame(raw)) {
           const {kind,value,length}=readReportHeader(raw);
+          if(kind===frames.ask&&value===1&&channel.beat) {
+            await flow.guard(answerReport(recorder,socket,read,value,()=>tcpEnd()));
+            return;
+          }
           await next(Promise.all(pending));
           pending.length=0;
           if(length) await next(readBody(read,length));
@@ -285,11 +307,14 @@ export async function startGpuListener(manifest,site,dir,open=launch,channel) {
             await recorder.conclude('ended');
           }
           checked=seq;
+          // Control messages follow, which have another form.
+          life?.stop();
           reload=await decide(channel,timeout);
           if(reload) return {reload:true};
+          listen();
           continue;
         }
-        const {format,head}=openHeader(raw),info=inspect(head,++seq,boxOwners(owners,1)[0]);
+        const {format,head}=openHeader(raw),info=inspect(head,++seq,mine);
         if(checked&&seq===checked+1&&info.position!==0) throw Error('GPU request must restart at zero');
         let baseline;
         if(recorder&&info.position===0) {
@@ -304,9 +329,9 @@ export async function startGpuListener(manifest,site,dir,open=launch,channel) {
         const result=compute(frame,undefined,trace);
         pending.push(reply(async()=>{
           const response=await limit(result,timeout);
-          if(response.length!==replySize(info.rows,owners[0].returnHead)) throw Error('Wrong GPU return length');
-          response.writeUInt32LE(owners[0].blocks[0],8);
-          const wire=meter.pack(response,format,owners[0].returnHead);
+          if(response.length!==replySize(info.rows,tail)) throw Error('Wrong GPU return length');
+          response.writeUInt32LE(answers,8);
+          const wire=meter.pack(response,format,tail);
           await baseline;
           // Stop before send. Its callback can overlap the return path.
           const sending=traced?performance.now():0;
@@ -346,21 +371,32 @@ const linkFields=({class:kind,reason,by,own})=>({network:{class:kind,reason,by,o
 // The coordinator asks once, after its last reply. This site answers with its
 // part and receives every site's part back.
 const reportMs=15000;
-async function answerReport(recorder,socket,read) {
-  const part=await recorder.conclude('ok');
+async function answerReport(recorder,socket,read,cut=0,before) {
+  // With `cut` another machine ended the run, maybe before this one took part.
+  if(cut&&!recorder.open) recorder.begin();
+  else await before?.();
+  const part=await (cut?recorder.conclude('stopped',{error:ended()}):recorder.conclude('ok'));
   await limit(send(socket,reportFrame(frames.part,packPart(part))),reportMs);
-  const {kind,length}=readReportHeader(await limit(read(16),reportMs));
+  const {kind,length}=await limit(nextReport(read),reportMs);
   if(kind!==frames.reports) throw Error('Expected the combined run report');
   await recorder.combine(await limit(readBody(read,length),reportMs));
 }
 
+// The next header of the report exchange, past any sign of life.
+async function nextReport(read) {
+  for(;;) {
+    const raw=await read(16);
+    if(!isBeat(raw)) return readReportHeader(raw);
+  }
+}
+
 // The coordinator's half. `held` is a part that arrived unasked. The stream must
 // be idle, and is unusable after an error.
-async function takePart({kind,length},read) {
+async function takePart({kind,length},read,site=1) {
   if(kind!==frames.part) throw Error('Unexpected run report frame');
   const body=await limit(readBody(read,length),reportMs);
   // Unreadable contents are the other site's problem. The stream is in step.
-  try {return {part:readPart(body,1)};}
+  try {return {part:readPart(body,site)};}
   catch {return {missing:'invalid'};}
 }
 async function collectReport(recorder,socket,read,held) {
@@ -378,11 +414,37 @@ async function collectReport(recorder,socket,read,held) {
     return {stored};
   } catch(error) {return {stored,error};}
 }
+
+// The same for a longer chain. Every machine is asked at once, and one that is
+// lost does not keep the others from getting the report.
+async function gatherReports(recorder,peers,{cut=false,ms}) {
+  const answers=await Promise.all(peers.map(async peer=>{
+    if(!peer.shared) return {missing:'not-offered'};
+    try {
+      if(peer.part) return peer.part;
+      if(peer.socket.destroyed) return {missing:'connection-lost',lost:true};
+      return await limit(peer.collect(cut),ms);
+    } catch(error) {return {missing:reasonFor(error),lost:true,error};}
+  }));
+  const parts=answers.flatMap(a=>a.part?[a.part]:[]);
+  const missing=answers.flatMap((a,i)=>a.part?[]:[{site:peers[i].site,reason:a.missing}]);
+  const body=packParts([recorder.part(),...parts],missing);
+  await recorder.combine(body);
+  await Promise.all(peers.map(async(peer,i)=>{
+    if(!peer.shared||answers[i].lost) return;
+    await limit(send(peer.socket,reportFrame(frames.reports,body)),ms).catch(error=>{answers[i].error=error;});
+  }));
+  return answers.find(a=>a.error)?.error??(answers.some(a=>a.lost)?Error('GPU site connection lost'):undefined);
+}
 const reasonFor=error=>/deadline/.test(error.message)?'timeout':'connection-lost';
 
 // For a site that fails before its route exists. The other one may still be
 // loading, so this waits only briefly.
-export async function shareFailure(recorder,part,{socket,read,report}) {
+export async function shareFailure(recorder,part,{socket,read,report,peers}) {
+  if(peers?.length>1) {
+    const all=peers.map((conn,i)=>remoteSite(conn,i+1));
+    return limit(gatherReports(recorder,all,{cut:true,ms:4000}),9000).catch(()=>recorder.lacking('timeout'));
+  }
   if(!report.peer) return recorder.lacking('not-offered');
   const job=recorder.role==='coordinator'?collectReport(recorder,socket,read).then(({stored,error})=>stored?null:recorder.lacking(reasonFor(error))):
     offerReport(recorder,part,socket,{size:0,promise:Promise.resolve(true)},read);
@@ -397,7 +459,7 @@ async function offerReport(recorder,part,socket,reading,read) {
     const raw=await next.promise;
     if(!raw) return;
     if(next.size!==16) continue;
-    if(raw.toString('latin1',0,4)==='MNG1') {
+    if(/^MNG[12]$/.test(raw.toString('latin1',0,4))) {
       await read(helloBytes-16);
       continue;
     }
@@ -452,157 +514,185 @@ export async function connectGpuSite(manifest,site,dir,open=launch,channel,depth
   const advertised=site.owners?.[0]?.depth??legacyPipeline;
   if((depth>legacyPipeline||advertised>legacyPipeline)&&depth!==advertised)
     throw Error('GPU pipeline depth does not match the site handshake');
-  const recorder=channel?.recorder,shared=recorder&&channel.report?.peer===true;
-  const pool=await localWorkers(manifest,site,dir,true,open,recorder);
-  const {endpoint,owners}=site;
+  const recorder=channel?.recorder;
+  const {endpoint,owners}=site,boxes=lastBox(owners),chain=boxes>1;
+  // One machine shares its fields with the channel, as it always did.
+  const conns=channel?.peers??[{...channel,report:channel?.report?.peer===true}];
+  if(conns.length!==boxes) throw Error('Expected one connection per GPU machine');
+  const pool=await localWorkers(manifest,site,dir,0,open,recorder);
   const timeout=endpoint.timeoutMs;
   const hello=gpuHello(manifest,owners);
-  const [remote]=boxOwners(owners,1);
-  let socket,read,ledger,peerPart,halted=false,active=0,seq=0,checking=false,reload=false;
-  let tcpBefore,format=linkFormat(channel?.linkFormat);
-  const meter=linkMeter();
-  const sampleTcp=()=> (channel?.tcpCounters??tcpCounters)(socket);
+  let peers=[],ledger,halted=false,active=0,seq=0,checking=false,reload=false;
   const flow=lanes();
+  const reporting=()=>peers.some(p=>p.part);
   async function close() {
     flow.fail(Error('GPU site connection closed'));
-    if(!reload) socket?.destroy();
+    for(const p of peers) {
+      p.life?.stop();
+      if(!reload) p.socket.destroy();
+    }
     await pool.close();
   }
   try {
-    socket=channel?.socket??await dialChain(endpoint);
-    read=channel?.read??reader(socket,true);
-    await limit(send(socket,hello),timeout);
-    const [ack]=await limit(Promise.all([read(helloBytes,false,undefined,shared?isReportFrame:undefined),pool.start()]),timeout);
-    if(shared&&isReportFrame(ack)) {
-      peerPart=await takePart(readReportHeader(ack),read);
-      throw Error('The other GPU site failed');
+    if(!conns[0].socket) {
+      const socket=await dialChain(endpoint);
+      conns[0]={...conns[0],socket,read:reader(socket,true)};
     }
-    if(!ack.equals(hello)) throw Error('Wrong GPU deployment or session');
-    if(recorder&&channel.link) recorder.link(0,1,linkFields(channel.link));
-    if(shared) await linkTimes('start',{bytes:(owners[0].rows??defaultRows)*segmentRowBytes});
+    peers=conns.map((conn,i)=>remoteSite(conn,i+1,{recorder,first:boxOwners(owners,i+1)[0].blocks[0],tail:i+1===boxes&&owners[0].returnHead===true}));
+    const hellos=peers.map(p=>chain?gpuHello(manifest,owners,p.site,hello.subarray(8,24)):hello);
+    if(chain) for(const p of peers) p.socket.once('close',()=>flow.fail(Error('GPU site connection lost')));
+    // Every machine loads at the same time.
+    await Promise.all(peers.map((p,i)=>limit(send(p.socket,hellos[i]),timeout)));
+    for(const p of peers) p.listen();
+    const acks=Promise.all([...peers.map(p=>p.receive(helloBytes)),pool.start()]);
+    const got=await limit(chain?flow.guard(acks):acks,timeout);
+    if(hellos.some((h,i)=>!got[i].equals(h))) throw Error('Wrong GPU deployment or session');
+    for(const p of peers) {
+      if(recorder&&p.link) recorder.link(0,p.site,linkFields(p.link));
+      if(p.shared) await p.linkTimes('start',{bytes:(owners[0].rows??defaultRows)*segmentRowBytes});
+    }
   } catch(e) {
-    if(peerPart) {
+    if(recorder&&(chain||reporting())) {
       await recorder.conclude('failed',{error:e});
-      await limit(collectReport(recorder,socket,read,peerPart),5000).catch(()=>{});
+      flow.fail(e);
+      await limit(chain?gatherReports(recorder,peers,{cut:true,ms:4000}):collectReport(recorder,peers[0].socket,peers[0].read,peers[0].part),chain?9000:5000).catch(()=>{});
     }
     await close();
     throw e;
   }
-  const local=pool.pipeline(flow),uplink=flow.lane(),downlink=flow.lane();
+  const local=pool.pipeline(flow);
+  for(const p of peers) Object.assign(p,{uplink:flow.lane(),downlink:flow.lane()});
 
   // Local application timestamps. A TLS write callback does not mean the
   // peer received a packet, and a chunk can contain multiple TLS records.
   const timing=gpuTimingEnabled();
   const session=timing?timingId(hello):undefined;
+  const timed=timing||recorder;
   let previous;
   async function exchange(frame) {
-    const timed=timing||recorder;
     const started=timed?performance.now():0;
     const raw=Buffer.from(frame.subarray(0,16));
     const info=inspect(raw,++seq,owners[0]);
     info.downBytes=replySize(info.rows,owners[0].returnHead);
     if(frame.length!==info.upBytes) throw Error('Wrong GPU frame length');
-    const number=seq,inFlight=active,wireFormat=format,tail=owners[0].returnHead;
+    const number=seq,inFlight=active;
     // Enter every stage now, before the first await, so that all of them see
     // the frames in the same order. Keep the decoder's header for the reply.
-    let begun=started,dispatched=0,flushed=0;
+    let begun=started,dispatched=0,flushed=0,sentBytes=0,receivedBytes=0;
     const trace=recorder?{ready:started,workers:[]}:undefined;
     const computed=local(Buffer.from(frame),timed?()=>{begun=performance.now();}:undefined,trace);
     if(timed) computed.then(()=>{dispatched=performance.now();},()=>{});
-    const sent=uplink(async()=>{
-      const request=await computed;
+    // Sends a whole batch to one machine.
+    const submit=(peer,batch)=>peer.uplink(async()=>{
+      const request=await batch;
       // On a Linux coordinator the baseline runs alongside the first local
       // block. Never let its first network write race that snapshot.
-      if(tcpBefore&&info.position===0) await tcpBefore;
-      request.writeUInt32LE(remote.blocks[0],8);
-      const wire=meter.pack(request,wireFormat);
-      await send(socket,wire);
-      if(timed) flushed=performance.now();
-      return wire.length;
+      if(peer.tcpBefore&&info.position===0) await peer.tcpBefore;
+      request.writeUInt32LE(peer.first,8);
+      const wire=peer.meter.pack(request,peer.format);
+      await send(peer.socket,wire);
+      if(timed&&peer===peers[0]) flushed=performance.now();
+      sentBytes+=wire.length;
     });
-    return downlink(async()=>{
+    // Takes one machine's reply. A machine before the last one addresses it to
+    // the next. With one format on both links the bytes go on as they arrive.
+    const collect=(peer,next,sent)=>peer.downlink(async()=>{
       // A reply can overtake the local write callback, never the request.
-      const bytes=await sent;
+      await sent;
+      const tail=!next&&owners[0].returnHead,wireFormat=peer.format;
+      const wanted=Buffer.from(raw);
+      if(next) wanted.writeUInt32LE(next.first,8);
+      const size=wireSize(info.rows,tail,wireFormat);
+      const direct=next&&next.format===wireFormat&&!channel?.wholeFrames;
+      if(direct&&info.position===0) await next.tcpBefore;
       // A wrong format can mean a shorter frame. Reject it at the header
       // instead of waiting for bytes a resident worker will never send.
       function replyHeader(bytes) {
         const {format:returned,head}=openHeader(bytes.subarray(0,16));
         if(returned!==wireFormat) throw Error('Wrong link format in a reply');
-        if(!head.equals(raw)) throw Error('Wrong expert reply or sequence');
+        if(!head.equals(wanted)) throw Error('Wrong expert reply or sequence');
         return head;
       }
       let first,last,maxGap=0,checked;
-      const answer=await read(wireSize(info.rows,tail,wireFormat),false,timed?()=>{
-        const now=performance.now();
-        first??=now;
-        if(last!==undefined) maxGap=Math.max(maxGap,now-last);
-        last=now;
-      }:undefined,bytes=>{
-        if(shared&&isReportFrame(bytes)) return true;
-        checked=replyHeader(bytes);
-        return false;
+      const answer=await peer.receive(size,{
+        onChunk:timed&&!next?()=>{
+          const now=performance.now();
+          first??=now;
+          if(last!==undefined) maxGap=Math.max(maxGap,now-last);
+          last=now;
+        }:undefined,
+        check:bytes=>{checked=replyHeader(bytes);},
+        pass:direct?next.forward(size):undefined
       });
-      if(shared&&isReportFrame(answer)) {
-        peerPart=await takePart(readReportHeader(answer),read);
-        throw Error('The other GPU site failed');
+      receivedBytes+=answer.length;
+      if(direct) {
+        await next.flushed;
+        sentBytes+=answer.length;
+        peer.meter.count(wireFormat,{receivedBytes:answer.length});
+        next.meter.count(wireFormat,{sentBytes:answer.length});
+        return;
       }
       const received=timed?performance.now():0;
-      const reply=meter.unpack(checked??replyHeader(answer),answer.subarray(16),wireFormat,tail);
-      validateReply(raw,reply,info.downBytes);
-      ledger.reply({...info,upBytes:bytes,downBytes:answer.length});
-      if(timed) {
-        const end=performance.now();
-        const ms=milliseconds;
-        // Each interval has one definition at every depth. Batches in flight
-        // overlap, so only cycleMs adds up to the elapsed time.
-        const times={
-          gapMs:previous===undefined?null:ms(started-previous),workerMs:ms(dispatched-started),
-          writeMs:ms(flushed-dispatched),replyMs:ms(received-flushed),
-          tailMs:first===undefined?null:ms(received-first),maxGapMs:ms(maxGap),checkMs:ms(end-received),
-          ...(depth>1?{depth,inFlight,queueMs:ms(begun-started),
-            cycleMs:previous===undefined?null:ms(end-previous)}:{})
-        };
-        if(timing) console.error('MOENET_GPU_EXCHANGE',JSON.stringify({
-          seq:number,pos:info.position,rows:info.rows,bytes,replyBytes:answer.length,...times}));
-        recorder?.batch({seq:number,pos:info.position,rows:info.rows,at:started,workers:trace.workers,
-          ...times,localMs:times.workerMs,inFlight});
-        previous=end;
-      }
-      return reply;
+      const reply=peer.meter.unpack(checked??replyHeader(answer),answer.subarray(16),wireFormat,tail);
+      validateReply(wanted,reply,replySize(info.rows,tail));
+      return {reply,received,first,maxGap,bytes:answer.length};
     });
-  }
-  // The run report's own frames. They need an idle route.
-  async function ask(kind,body,value) {
-    await limit(send(socket,reportFrame(kind,body,value)),reportMs);
-    return readReportHeader(await limit(read(16),reportMs));
-  }
-  async function linkTimes(when,counts) {
-    const {rttMs,...rest}=await measureLink(async(up,down)=>{
-      const {kind,length}=await ask(frames.ping,Buffer.alloc(up),down);
-      if(kind!==frames.pong||length!==down) throw Error('Wrong run report answer');
-      await limit(readBody(read,length),reportMs);
-    },counts);
-    const tcp=when==='end'&&tcpBefore?tcpSince(await sampleTcp(),await tcpBefore):null;
-    recorder.link(0,1,{...(when==='start'?rest:{tcp}),rttMs:{[when]:rttMs}});
+    // The bytes of one request and its reply, as the first and last machine see them.
+    let sent=submit(peers[0],computed),result;
+    for(const [i,peer] of peers.entries()) {
+      const next=peers[i+1];
+      result=collect(peer,next,sent);
+      if(next) sent=next.format===peer.format&&!channel?.wholeFrames?result:submit(next,result.then(r=>r.reply));
+    }
+    const {reply,received,first,maxGap,bytes:replyBytes}=await result;
+    ledger.reply({...info,upBytes:sentBytes,downBytes:receivedBytes});
+    if(timed) {
+      const end=performance.now();
+      const ms=milliseconds;
+      // Each interval has one definition at every depth. Batches in flight
+      // overlap, so only cycleMs adds up to the elapsed time.
+      const times={
+        gapMs:previous===undefined?null:ms(started-previous),workerMs:ms(dispatched-started),
+        writeMs:ms(flushed-dispatched),replyMs:ms(received-flushed),
+        tailMs:first===undefined?null:ms(received-first),maxGapMs:ms(maxGap),checkMs:ms(end-received),
+        ...(depth>1?{depth,inFlight,queueMs:ms(begun-started),
+          cycleMs:previous===undefined?null:ms(end-previous)}:{})
+      };
+      if(timing) console.error('MOENET_GPU_EXCHANGE',JSON.stringify({
+        seq:number,pos:info.position,rows:info.rows,bytes:wireSize(info.rows,false,peers[0].format),replyBytes,...times}));
+      recorder?.batch({seq:number,pos:info.position,rows:info.rows,at:started,workers:trace.workers,
+        ...times,localMs:times.workerMs,inFlight});
+      previous=end;
+    }
+    return reply;
   }
   return {
     // Frames already sent still finish. No new one is accepted.
     halt() {halted=true;},
-    // Collects the other site's part after the last reply, then hands every
-    // part to both sites. Returns why one is missing, or null.
+    // Collects the other sites' parts after the last reply, then hands every
+    // part to all sites. Returns why one is missing, or null.
     async report(recorder,ms=2*reportMs) {
-      recorder.link(0,1,meter.fields());
-      if(!shared) return 'not-offered';
+      for(const p of peers) recorder.link(0,p.site,p.meter.fields());
+      if(!peers.some(p=>p.shared)) return 'not-offered';
       const until=performance.now()+ms;
       checking=true;
       try {
         while(active&&!flow.error&&performance.now()<until) await new Promise(r=>setTimeout(r,10));
-        if(!peerPart) {
-          if(flow.error||active) return 'connection-lost';
-          await limit(linkTimes('end',{small:3}),ms);
+        if(chain) {
+          const cut=Boolean(flow.error||active||halted||reporting());
+          if(!cut) for(const p of peers) if(p.shared) await limit(p.linkTimes('end',{small:3}),ms).catch(e=>{flow.fail(e);});
+          const error=await gatherReports(recorder,peers,{cut:cut||Boolean(flow.error),ms:Math.max(1000,(until-performance.now())/2)});
+          // One lost machine or one stream out of step ends the session.
+          if(error||cut) flow.fail(error??Error('GPU run stopped'));
+          return null;
         }
-        const {stored,error}=await limit(collectReport(recorder,socket,read,peerPart),Math.max(1000,until-performance.now()));
-        peerPart=undefined;
+        const [peer]=peers;
+        if(!peer.part) {
+          if(flow.error||active) return 'connection-lost';
+          await limit(peer.linkTimes('end',{small:3}),ms);
+        }
+        const {stored,error}=await limit(collectReport(recorder,peer.socket,peer.read,peer.part),Math.max(1000,until-performance.now()));
+        peer.part=undefined;
         // Bytes may be missing or left over, so the stream cannot be reused.
         if(error) flow.fail(error);
         return stored?null:reasonFor(error);
@@ -619,29 +709,35 @@ export async function connectGpuSite(manifest,site,dir,open=launch,channel,depth
         throw Error('GPU rebalancing requires a completed request');
       checking=true;
       try {
-        await limit(send(socket,boundary(seq)),timeout);
+        for(const p of peers) p.life?.stop();
+        await Promise.all(peers.map(p=>limit(send(p.socket,boundary(seq)),timeout)));
         reload=await decide(channel,timeout);
         ledger=undefined;
+        if(!reload) for(const p of peers) p.listen();
         return reload;
       } catch(e) {
         await close();
         throw e;
       } finally {checking=false;}
     },
-    // The format of the next request. Every frame names its own.
-    useFormat(name) {
+    // The format of the next request, or one per machine. Every frame names its own.
+    useFormat(names) {
       if(active) throw Error('GPU request still active or route unavailable');
-      format=linkFormat(name);
+      const list=Array.isArray(names)?names:peers.map(()=>names);
+      if(list.length!==peers.length) throw Error('Expected one link format per GPU machine');
+      for(const [i,p] of peers.entries()) p.format=linkFormat(list[i]);
     },
     begin(profile) {
       if(checking||reload||flow.error||active) throw Error('GPU request still active or route unavailable');
       previous=undefined;
       if(timing) console.error('MOENET_GPU_TIMING_ID',session);
       ledger=record(owners,profile);
-      meter.reset();
+      for(const p of peers) p.meter.reset();
       recorder?.begin();
-      tcpBefore=shared&&(process.platform==='linux'||channel?.tcpCounters)?sampleTcp():null;
-      if(shared) recorder.link(0,1,{tcp:null,rttMs:{end:null}});
+      for(const p of peers) {
+        p.tcpBefore=p.shared&&(process.platform==='linux'||p.tcpCounters)?p.sampleTcp():null;
+        if(p.shared) recorder.link(0,p.site,{tcp:null,rttMs:{end:null}});
+      }
       return ledger;
     },
     async compute(frame) {
@@ -652,12 +748,107 @@ export async function connectGpuSite(manifest,site,dir,open=launch,channel,depth
       try {return await limit(exchange(frame),timeout);}
       catch(e) {
         const error=flow.fail(e);
-        // A failed site waits for the combined report. The caller closes the route.
-        if(!peerPart) await close();
+        // A failed site waits for the combined report, and so do the other
+        // machines of a chain. The caller closes the route.
+        if(!reporting()&&!(chain&&recorder)) await close();
         throw error;
       }
       finally {active--;}
     },
     close
   };
+}
+
+// The coordinator's end of one connection. A machine before the last one sends
+// its reply to the next through here.
+const relayQueue=256*1024;
+function remoteSite(conn,site,{recorder,first,tail=false}={}) {
+  const {socket,read,link,tcpCounters:counters,beating}=conn;
+  const shared=conn.report===true,framed=shared||conn.beat===true;
+  const meter=linkMeter();
+  // The read under way, and the bytes that a started frame still needs.
+  let reading,owed=0,frozen=false;
+  const peer={
+    site,socket,read,link,first,shared,meter,tcpCounters:counters,format:linkFormat(conn.linkFormat),
+    flushed:Promise.resolve(),
+    sampleTcp:()=>(counters??tcpCounters)(socket),
+    listen() {if(conn.beat) peer.life=heartbeat(socket,beat,{...beating,idle:()=>owed===0});},
+    // One frame of a known size, past any sign of life. A failed site sends its
+    // part of the report instead.
+    async receive(size,{onChunk,check,pass}={}) {
+      for(;;) {
+        const promise=read(size,false,onChunk,framed||check?bytes=>{
+          if(framed&&isReportFrame(bytes)) return true;
+          check?.(bytes);
+          return false;
+        }:undefined,pass);
+        reading={size,promise};
+        const bytes=await promise;
+        reading=undefined;
+        if(!framed||!isReportFrame(bytes)) return bytes;
+        if(conn.beat&&isBeat(bytes)) continue;
+        peer.part=await takePart(readReportHeader(bytes),read,site);
+        throw Error('The other GPU site failed');
+      }
+    },
+    // Hands on a frame of `size` bytes in pieces. It waits while the socket holds
+    // more than a small queue, so a slow link also slows the machine before it.
+    forward(size) {
+      return async piece=>{
+        if(frozen) return;
+        if(owed===0) owed=size;
+        const written=send(socket,piece);
+        written.catch(()=>{});
+        owed-=piece.length;
+        peer.flushed=written;
+        if(socket.writableLength>relayQueue) await written;
+      };
+    },
+    // The run report's own frames. They need an idle route.
+    async ask(kind,body,value) {
+      await limit(send(socket,reportFrame(kind,body,value)),reportMs);
+      return limit(nextReport(read),reportMs);
+    },
+    async linkTimes(when,counts) {
+      const {rttMs,...rest}=await measureLink(async(up,down)=>{
+        const {kind,length}=await peer.ask(frames.ping,Buffer.alloc(up),down);
+        if(kind!==frames.pong||length!==down) throw Error('Wrong run report answer');
+        await limit(readBody(read,length),reportMs);
+      },counts);
+      const tcp=when==='end'&&peer.tcpBefore?tcpSince(await peer.sampleTcp(),await peer.tcpBefore):null;
+      recorder.link(0,site,{...(when==='start'?rest:{tcp}),rttMs:{[when]:rttMs}});
+    },
+    // This machine's part of the report. After a failure elsewhere (`cut`) its
+    // stream can hold replies that nobody wants, and half a request that it
+    // still waits for. Fill that up: the run is over, so its result is dropped.
+    async collect(cut) {
+      if(cut) {
+        frozen=true;
+        if(owed) await send(socket,Buffer.alloc(owed));
+        owed=0;
+      }
+      await send(socket,reportFrame(frames.ask,undefined,Number(cut&&conn.beat===true)));
+      for(;;) {
+        const {size,promise}=reading??{size:16,promise:read(16)};
+        reading=undefined;
+        const raw=await promise;
+        if(isReportFrame(raw)) {
+          const head=readReportHeader(raw);
+          if(head.kind===frames.beat) continue;
+          if(head.kind===frames.pong) await readBody(read,head.length);
+          else return takePart(head,read,site);
+        } else if(!cut) throw Error('Expected a run report frame');
+        else if(size===16) {
+          if(/^MNG[12]$/.test(raw.toString('latin1',0,4))) await read(helloBytes-16);
+          else {
+            const {format,head}=openHeader(raw);
+            // Only the last machine sends the short form.
+            const {rows}=header(head,head.readUInt32LE(4),head.readUInt32LE(8));
+            await read(wireSize(rows,tail,format)-16);
+          }
+        }
+      }
+    }
+  };
+  return peer;
 }
