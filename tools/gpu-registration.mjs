@@ -40,7 +40,7 @@ import {phaseFormats,packedFormats,peerFormats,negotiatedFormat} from '../runtim
 import {frames,reportFrame,spread} from '../runtime/wan/run-report.mjs';
 import {heartbeat} from '../runtime/wan/heartbeat.mjs';
 import {flashAlpn,flashDesk,enrolledLink} from '../runtime/wan/flash-enrolled.mjs';
-import {flashRoute,runFlashSite} from '../runtime/wan/flash-runtime.mjs';
+import {flashRoute,flashShort,runFlashSite} from '../runtime/wan/flash-runtime.mjs';
 
 const enroll='moenet-enroll/1',work='moenet-worker/1',cachedWork='moenet-cache/1',observed='moenet-observe/1';
 const fresh=()=>randomBytes(16).toString('hex');
@@ -612,7 +612,7 @@ export async function startServer(opts,{modelRoot=join(home,'models','phase0'),s
     catch(e) {running=undefined;throw e;}
     flash.start(entry,config,snapshot,options).then(async result=>{
       await fd.writeFile(JSON.stringify(result,null,2)+'\n');
-      log('Finished Flash session, report '+out);
+      log((flashShort(config,result)??'Finished Flash session')+', report '+out);
     }).catch(e=>log('Flash session failed. '+format(e))).finally(async()=>{
       running=undefined;
       await fd.close();

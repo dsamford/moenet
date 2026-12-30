@@ -40,7 +40,7 @@ The two older examples exercise tight budgets with a historical 23 GiB free read
 | Original eight cards, 223 GiB budget | Whole layers exceed individual budgets by a combined 33.38 GiB |
 | Eleven cards, nominal remote memory, 295 GiB total | Whole layers exceed one R9700 by 0.734 GiB |
 | Same eleven, local expert redistribution | Fits on paper by moving 128 expert pairs in the lab |
-| Windows 24.84–25.44 GiB, each R9700 about 31.35 GiB, other remotes 1 GiB below nominal | Fits on paper by moving 192 expert pairs within the lab |
+| Windows 24.84â€“25.44 GiB, each R9700 about 31.35 GiB, other remotes 1 GiB below nominal | Fits on paper by moving 192 expert pairs within the lab |
 | Same remote assumptions with 30,000 MiB free on Windows | Windows takes two routed groups and the whole-layer plan fits |
 
 In the fourth example the chosen counts are `1 / 5 4 3 4 2 4 4 / 3 / 3 / 3` in host order. The estimated 5090 footprint is 22.83 GiB, including MTP. The B50 has only 0.38 GiB spare after allowances. These counts are outputs, never configuration. The examples do not establish actual hardware residency. Use a new probe before each layout. The native startup rechecks free memory after hashing the files and validates reported weights, state, scratch and any expert move before inference. Confirm dedicated residency independently during the run.
@@ -81,7 +81,7 @@ Budget 1,280 bytes per token per sparse layer for FP16 K, V and index keys, incl
 
 ## Build and prepare the chain
 
-Build from the exact same reviewed revision on each machine. Follow [Windows setup](windows-build.md), [CUDA](native-windows.md) and the [Linux worker instructions](gpu-quickstart.md). The Windows coordinator requires a separate Vulkan build with `MOENET_FLASH`, plus the native CUDA worker. Run `powershell.exe -NoProfile -ExecutionPolicy Bypass -File runtime/wan/build-flash.ps1 -Jobs 4` from the repo root after preparing the pinned llama.cpp archive and Windows DLLs. Use the printed fresh directory as `decoderBin`. The native worker directory `bin` must contain the matching `moenet-vulkan-info`, `moenet-segment-native` and backend libraries for that site. Old Nano executables cannot provide the Flash handshake. No Flash packages are released yet.
+Build from the exact same reviewed revision on each machine. Follow [Windows setup](windows-build.md), [CUDA](native-windows.md) and the [Linux worker instructions](gpu-quickstart.md). The Windows coordinator requires a separate Vulkan build with `MOENET_FLASH`, plus the native CUDA worker. Run `powershell.exe -NoProfile -ExecutionPolicy Bypass -File runtime/wan/build-flash.ps1 -Jobs 4` from the repo root after preparing the pinned llama.cpp archive and Windows DLLs. Use the printed fresh directory as `decoderBin`. The native worker directory `bin` must contain the matching `moenet-vulkan-info`, `moenet-segment-native` and backend libraries for that site. Old Nano executables cannot provide the Flash handshake. See [Flash trial packages](flash-packages.md) for matched binaries, local split verification and exact context coverage.
 
 Keep probes, manifests, model data, endpoint addresses, keys, prompts and reports in private storage outside Git. Use absolute local paths for the files below. An operator creates a separate `local.json` per site. The minimal probe example is for Windows.
 
@@ -119,9 +119,9 @@ Link formats work as for Nano. Without `"format"` in the settings, `assemble` ta
 Share the immutable `route.json` privately. The plan lists the participating sites, shard filenames, estimated allocations, expert ranges and fingerprint. Only those sites participate. On a membership or memory change, collect fresh probes, increment the epoch and recompute. A changed route requires new approvals. There is no in-flight migration. A disconnection ends the request. Start subsequent sessions with fresh state. 
 Each participating site extends its own local settings.
 
-- Set `modelDir` to the directory containing the approved manifest, license and assigned files. Independently verify the manifest digest and binary checksums. Then run `node tools/flash-trial.mjs verify route.json local.json` and compare the fingerprint at every site.
+- Prefer existing local splits at both sites. Set `modelDir` before probing to include the SHA-256 of the verified layout in each snapshot. Each directory must contain the approved manifest, license and assigned files. Independently verify the manifest digest and binary checksums. Then run `node tools/flash-trial.mjs verify route.json local.json` and compare the fingerprint at every site.
 - Windows also sets `decoderBin`, a single-line `prompt` and `outputTokens` from 2 to 4,096. Use raw text for the initial test. The Flash chat template remains unvalidated. The current experimental chain uses head return, fixed depth three MTP and seven rollback positions. The context limit includes both input and output.
-- After operator approval, set `approvedFingerprint` in each local config to the exact shared plan fingerprint. Then start the sites as described below. The output path must be new. An interrupted attempt can leave an empty file. Only successful completion produces a valid report. Validate frame totals, memory evidence, token quality and rollback. The coordinator report includes text and must remain private.
+- After operator approval, set `approvedFingerprint` in each local config to the exact shared plan fingerprint. Then start the sites as described below. The output path must be new. An interrupted attempt can leave an empty file. A capacity run that ends early keeps a diagnostic report, and the command or the server log says so. Validate frame totals, memory evidence, token quality and rollback. The coordinator report includes text and must remain private.
 
 ### Start over the registration port
 
@@ -137,10 +137,12 @@ Add `--state DIR` on a site whose Nano state is not in the default folder. The c
 
 A route of three or more sites uses private adjacent links outside the enrollment.
 
-- Each worker sets `listen` with a bind IP in `host`, TCP `port`, PEM paths `ca`, `cert`, `key` and the predecessor's certificate DNS name in `clientName`. Each site except the last sets `next` with the successor's `host`, `port`, local PEM paths and the expected DNS name in `servername`. Use mutually authenticated TLS 1.3 over private routes.
+- Each worker sets `listen` with a bind IP in `host`, TCP `port`, PEM paths `ca`, `cert`, `key` and the predecessor's certificate DNS name in `clientName`. Each site except the last sets `next` with the successor's `host`, `port`, local PEM paths and the expected DNS name in `servername`. Use mutually authenticated TLS 1.3 over private routes with unique certificate names. For a shared enrollment name, also set the endpoint’s `peerSha256` to the exact peer certificate’s lowercase SHA-256 fingerprint without separators.
 - Start the command above once per site in reverse order, starting at the tail. Wait for each listener before starting its predecessor. The coordinator starts last.
 
-Peers can see activations and metadata. Only use trusted operators and non-sensitive prompts. Each worker keeps its own ordered queue. The chain verifies the manifest, epoch, route, context, codec, rollback and ownership before the first frame. The final worker returns normalized hidden states. Intermediate sites relay the reply without re-encoding. The current launcher handles one request, with no live hot join or automatic model sync.
+Peers can see activations and metadata. Only use trusted operators and non-sensitive prompts.
+
+Each worker keeps its own ordered queue. The chain verifies the manifest, epoch, route, context, codec, rollback and ownership before the first frame. The final worker returns normalized hidden states. Intermediate sites relay the reply without re-encoding. The launcher handles one request with no live hot join. Model files stay local. The Flash trial does not start a file-sharing service or sync weights. For an exact capacity run see [the token budget and completion checks](flash-packages.md#capacity-runs).
 
 ## Watch for an authorized test
 

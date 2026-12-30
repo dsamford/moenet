@@ -1,0 +1,115 @@
+import {test} from 'node:test';
+import assert from 'node:assert/strict';
+import {createHash} from 'node:crypto';
+import {execFile} from 'node:child_process';
+import {link,mkdir,mkdtemp,readFile,rename,rm,symlink,writeFile} from 'node:fs/promises';
+import {tmpdir} from 'node:os';
+import {dirname,join} from 'node:path';
+import {promisify} from 'node:util';
+import {smokeChecks,verifyBundle} from '../tools/verify-flash.mjs';
+
+const source='abc12345'.repeat(5),windows=process.platform==='win32';
+const supported=process.arch==='x64'&&(windows||process.platform==='linux');
+const options={skip:!supported&&'The Flash trial targets Windows and Linux x64'};
+const sha=data=>createHash('sha256').update(data).digest('hex');
+
+async function fixture(t) {
+  const root=await mkdtemp(join(tmpdir(),'moenet-flash-bundle-'));
+  t.after(()=>rm(root,{recursive:true,force:true}));
+  const bundle={kind:'moenet-flash-trial-v1',platform:process.platform,arch:'x64',source,sha256:{}};
+  const write=async(name,data)=>{
+    const file=join(root,name);
+    await mkdir(dirname(file),{recursive:true});
+    await writeFile(file,data);
+  };
+  const save=()=>write('bundle.json',JSON.stringify(bundle));
+  const verify=()=>verifyBundle(root,source);
+  const files=['LICENSE','THIRD_PARTY_NOTICES.md','docs/mistral-5-flash.md','docs/flash-packages.md',
+    'notices/LICENSE-node','notices/LICENSE-shaderc','notices/LICENSE-llama.cpp','notices/LICENSE-jsonhpp',
+    'examples/flash-lab.json','tools/flash-plan.mjs','tools/flash-trial.mjs','tools/flash-split.mjs',
+    'tools/watch-flash.mjs','tools/verify-flash.mjs','runtime/wan/plan.mjs','runtime/helper.mjs'];
+  if(windows) files.push('bin/node.exe','bin/moenet-segment-native.exe','bin/moenet-native-check.exe',
+    'bin/moenet-vulkan-info.exe','bin/moenet-decode.exe','bin/moenet_cpu.dll','bin/moenet_cuda.dll',
+    'bin/ggml.dll','bin/ggml-base.dll','bin/ggml-cpu.dll','bin/ggml-vulkan.dll','bin/llama.dll');
+  else files.push('notices/LICENSE-hip','bin/node','bin/moenet-segment-native','bin/moenet-native-check',
+    'bin/moenet-vulkan-info','bin/libmoenet_cpu.so','bin/libmoenet_cuda.so','bin/libmoenet_sycl.so','bin/libmoenet_hip.so');
+  const contents={
+    'tools/verify-flash.mjs':await readFile(new URL('../tools/verify-flash.mjs',import.meta.url)),
+    'tools/flash-plan.mjs':"import '../runtime/wan/plan.mjs';",
+    'runtime/wan/plan.mjs':"await import('../helper.mjs');"
+  };
+  for(const name of files) {
+    const data=contents[name]??'fixture';
+    bundle.sha256[name]=sha(data);
+    await write(name,data);
+  }
+  await save();
+  return {root,bundle,write,save,verify};
+}
+
+test('Flash verifier checks the extracted package and ignores private site files outside code directories',options,async t=>{
+  const {root,bundle,write}=await fixture(t);
+  await write('private/site.json','private');
+  await write('report.json','private');
+  const args=['tools/verify-flash.mjs','--source',source];
+  const {stdout}=await promisify(execFile)(process.execPath,args,{cwd:root});
+  assert.deepEqual(JSON.parse(stdout),{source,platform:process.platform,arch:'x64',files:Object.keys(bundle.sha256).length});
+});
+
+test('Flash verifier requires the pinned host and source before any smoke test',options,async t=>{
+  const {root,bundle,save,verify}=await fixture(t);
+  await assert.rejects(verifyBundle(root,source.slice(0,12)),/FULL_GIT_SHA/);
+  await assert.rejects(promisify(execFile)(process.execPath,['tools/verify-flash.mjs','--smoke','--source','0'.repeat(40)],{cwd:root}),
+    /revision mismatch/);
+  for(const [field,bad] of [['platform',windows?'linux':'win32'],['arch','arm64'],['kind','other']]) {
+    const before=bundle[field];
+    bundle[field]=bad;
+    await save();
+    await assert.rejects(verify(),/type, platform or architecture/);
+    bundle[field]=before;
+  }
+});
+
+test('Flash verifier checks hashes and imported modules, and rejects paths outside the inventory',options,async t=>{
+  const {bundle,save,verify,write}=await fixture(t);
+  await write('runtime/helper.mjs','changed');
+  await assert.rejects(verify(),/SHA-256 mismatch for runtime\/helper/);
+  await write('runtime/helper.mjs','fixture');
+  bundle.sha256['../outside']=sha('fixture');
+  await save();
+  await assert.rejects(verify(),/Unexpected manifest entry/);
+  delete bundle.sha256['../outside'];
+  delete bundle.sha256['runtime/helper.mjs'];
+  await save();
+  await assert.rejects(verify(),/invalid SHA-256 for runtime\/helper/);
+});
+
+test('Flash verifier rejects injected executables, hard links and linked directories',options,async t=>{
+  const {root,verify,write}=await fixture(t);
+  for(const name of ['bin/extra.dll','tools/extra.mjs','runtime/wan/extra.mjs']) {
+    await write(name,'unexpected');
+    await assert.rejects(verify(),/Unexpected package entry/);
+    await rm(join(root,name));
+  }
+  await link(join(root,'LICENSE'),join(root,'other'));
+  await assert.rejects(verify(),/regular file/);
+  await rm(join(root,'other'));
+  await rename(join(root,'runtime'),join(root,'redirected'));
+  await symlink(join(root,'redirected'),join(root,'runtime'),windows?'junction':'dir');
+  await assert.rejects(verify(),/regular directory/);
+});
+
+test('Flash smoke checks are limited to offline CPU, placement and CLI help',()=>{
+  const calls=[];
+  const outputs=['Flash logit router v1, synthetic layers\r\nPASSED: 0 of 146 checks failed\r\n',
+    JSON.stringify({model:'mistral-5-flash-mxfp4',executionEnabled:false,context:1048576,mtp:true,fits:true,
+      layerCounts:[1,5,5,5,5,5,5,5]}),'node tools/flash-trial.mjs probe LOCAL.json'];
+  const result=smokeChecks((...args)=>{calls.push(args);return outputs.shift();});
+  assert.deepEqual(calls,[
+    ['moenet-native-check','--backend','cpu','--flash','--small','--no-speed','--threads','2'],
+    ['node','tools/flash-plan.mjs','examples/flash-lab.json'],
+    ['node','tools/flash-trial.mjs','--help']
+  ]);
+  assert.deepEqual(result,{cpuChecks:146,plannedContext:1048576,trialHelp:true});
+  assert.throws(()=>smokeChecks(()=>'PASSED: 0 of 146 checks failed'),/CPU smoke check failed/);
+});

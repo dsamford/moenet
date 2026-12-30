@@ -125,9 +125,11 @@ test('CLI determines which files each site needs and fails before a GPU probe on
   assert.equal(result.shards.flatMap(s=>s.files).filter(x=>x.startsWith('flash-layer-')).length,36);
   assert.ok(result.shards[0].files.includes(flashPins.mtp.file));
   assert.ok(result.shards.at(-1).files.includes(flashPins.tail.file));
-  await assert.rejects(run('run',route,config,'--out',join(dir,'result.json')),/not approved/);
+  for(const mode of ['load','run'])
+    await assert.rejects(run(mode,route,config,'--out',join(dir,'result.json')),/not approved/);
   await writeFile(config,JSON.stringify({site:'worker-b',coordinator:false,modelDir:dir,approvedFingerprint:result.fingerprint}));
   await assert.rejects(run('run',route,config,'--out',route),/EEXIST/);
+  await assert.rejects(run('load',route,config,'--out',join(dir,'load.json')),/trusted hash/);
   assert.deepEqual(JSON.parse(await readFile(route)),{snapshot,options});
   const probes=[],destination=join(dir,'assembled.json');
   await writeFile(config,JSON.stringify({...options,context:1048576,key:'SECRET'}));
@@ -146,4 +148,7 @@ test('CLI determines which files each site needs and fails before a GPU probe on
   const check=JSON.parse((await run('plan',destination)).stdout);
   assert.equal(check.fingerprint,assembled.fingerprint);
   assert.equal(check.devices.length,11);
+  const mismatched=JSON.parse(await readFile(probes[1],'utf8'));
+  await writeFile(probes[1],JSON.stringify({...mismatched,manifestSha256:'0'.repeat(64)}));
+  await assert.rejects(run('assemble',config,...probes,'--out',join(dir,'bad-route.json')),/different Flash split/);
 });

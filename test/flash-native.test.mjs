@@ -83,7 +83,10 @@ int main() {
         fails([&]{flash_slice(bad);});
     const auto move=flash_move("9,320,1,0000:44:00.0",4,9);
     assert(move.block==9 && move.first==320 && move.target==1 && move.pci=="0000:44:00.0");
-    for(const char *bad: {"","3,320,1,0000:44:00.0","6,320,1,0000:44:00.0","9,512,1,0000:44:00.0",
+    for(int first=32;first<=480;first+=32)
+        assert(flash_move("9,"+std::to_string(first)+",1,0000:44:00.0",4,9).first==first);
+    for(const char *bad: {"9,250,1,0000:44:00.0","9,31,1,0000:44:00.0","9,481,1,0000:44:00.0",
+                         "","3,320,1,0000:44:00.0","6,320,1,0000:44:00.0","9,512,1,0000:44:00.0",
                          "9,0,1,0000:44:00.0","9,320,1,0000:zz:00.0","9,320,1,0000:44:00.0,extra"})
         fails([&]{flash_move(bad,4,9);});
     std::vector<uint8_t> bytes(17*32*512);

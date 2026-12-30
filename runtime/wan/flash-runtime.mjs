@@ -21,7 +21,7 @@ import {nativeEnvironment} from './gpu-env.mjs';
 import {deviceMemory,parseVramLimit,pciAddress} from './gpu-memory.mjs';
 import {knownCard} from './gpu-cards.mjs';
 import {nativeInventory,nativeVariables,nativeWorker,matchNative,confirmNative} from './gpu-native.mjs';
-import {openDecoder} from './decoder.mjs';
+import {openDecoder,validatePrefixes} from './decoder.mjs';
 import {limit,send} from './peer.mjs';
 import {listenChain,dialChain} from './chain-tls.mjs';
 
@@ -35,15 +35,36 @@ export function flashRoute(snapshot,options) {
   return {plan,session};
 }
 
+// Check a completed local split before distributing its manifest digest.
+// This establishes consistency with the manifest. Source authenticity comes
+// from the splitter checking all input payloads against the pinned revision.
+export async function flashLayout(dir) {
+  const bytes=await readFile(join(dir,'flash-layout.json'));
+  const m=checkFlashManifest(JSON.parse(bytes));
+  return {manifestSha256:hash(bytes),manifest:m};
+}
+
+export async function auditFlashSplit(dir) {
+  const {manifestSha256,manifest:m}=await flashLayout(dir);
+  const buf=Buffer.allocUnsafe(8*1024*1024);
+  const files=[m.license,m.mtp,m.spine,...m.layers,m.tail];
+  for(const f of files) await checkFile(join(dir,f.file),f.bytes,f.sha256,buf);
+  return {manifestSha256,revision:m.revision,verifiedFiles:files.length,
+    outputBytes:m.outputBytes,routedGroups:m.layers.length,mtpSha256:m.mtp.sha256};
+}
+
+export function flashFilesForSite(m,session,index) {
+  const {cards}=session.sites[index];
+  return [m.license,...m.layers.slice(cards[0].first-1,cards.at(-1).last),
+    ...(!index?[m.spine,m.mtp]:[]),...(index===session.sites.length-1?[m.tail]:[])];
+}
+
 // The separately shared SHA pins partition digests, not just source headers.
 export async function verifyFlashSite(dir,session,index) {
   const bytes=await readFile(join(dir,'flash-layout.json'));
   if(hash(bytes)!==session.manifestSha256) throw Error('Flash manifest does not match the trusted hash');
   const m=checkFlashManifest(JSON.parse(bytes));
-  const {cards}=session.sites[index];
-  const files=[m.license,...m.layers.slice(cards[0].first-1,cards.at(-1).last)];
-  if(index===0) files.push(m.spine,m.mtp);
-  if(index===session.sites.length-1) files.push(m.tail);
+  const files=flashFilesForSite(m,session,index);
   const buf=Buffer.allocUnsafe(8*1024*1024);
   for(const f of files) await checkFile(join(dir,f.file),f.bytes,f.sha256,buf);
   return m;
@@ -241,13 +262,35 @@ export function flashDecoderBinding(device,gpus) {
   return {strictDevice:card.id,card:{name:card.name,deviceId:card.deviceId}};
 }
 
+// Only opt-in capacity trials take a token prefix. Normal requests retain
+// their complete input and stop at the model's natural end of generation.
+export function flashPrefix({outputTokens,fillContextFromPrefix=false},context) {
+  if(typeof fillContextFromPrefix!=='boolean'||!Number.isInteger(outputTokens)||
+     outputTokens<(fillContextFromPrefix?5:2)||outputTokens>4096||outputTokens>=context)
+    throw Error('Invalid Flash output budget or prefix setting');
+  return fillContextFromPrefix?context-outputTokens:undefined;
+}
+
+export function flashCoverage(report,session,prefixCheck) {
+  const {promptTokens,generatedTokens}=report;
+  const used=promptTokens+generatedTokens;
+  if(report.k!==session.mtpDepth||report.method!=='mtp'||!Number.isSafeInteger(used)||used>session.context)
+    throw Error('Invalid Flash MTP coverage');
+  if(prefixCheck!==undefined) validatePrefixes(report,prefixCheck);
+  return {context:session.context,promptTokens,generatedTokens,used,evaluatedPositions:used-1,
+    filled:used===session.context,mtpDepth:session.mtpDepth,drafted:report.drafted,accepted:report.accepted,
+    mtpExercised:report.drafted>0,checkpoints:report.prefixes?.length??0};
+}
+
 // An authenticated local pipe connects the Windows decoder to its local
 // worker. Its input is tokenized only by the coordinator, never a remote peer.
 async function decode(config,session,manifest,links,stages,local,budgets,binding) {
   const {prompt,outputTokens,decoderBin,modelDir}=config;
-  if(process.platform!=='win32'||!decoderBin||typeof prompt!=='string'||!prompt.trim()||
+  const loadOnly=links===null;
+  const prefixCheck=loadOnly?undefined:flashPrefix(config,session.context);
+  if(process.platform!=='win32'||!decoderBin||(!loadOnly&&(typeof prompt!=='string'||!prompt.trim()||
      /[\r\n\0]/.test(prompt)||Buffer.byteLength(prompt)>16*2**20||
-     !Number.isInteger(outputTokens)||outputTokens<2||outputTokens>4096)
+     prompt!==Buffer.from(prompt).toString('utf8'))))
     throw Error('Expected a single-line Windows Flash prompt and 2 to 4096 output positions');
   const key=randomBytes(16).toString('hex'),pipe='\\\\.\\pipe\\moenet-'+randomBytes(16).toString('hex');
   const bridge={key,pipe,segments:true,compact:true,chain:true};
@@ -268,36 +311,46 @@ async function decode(config,session,manifest,links,stages,local,budgets,binding
   });
   server.on('error',e=>result.reject(e));
   try {
-    server.listen(pipe);await once(server,'listening');
+    if(!loadOnly) {server.listen(pipe);await once(server,'listening');}
     decoder=await openDecoder(join(modelDir,manifest.spine.file),config.threads??2,cluster,
       join(modelDir,manifest.mtp.file),{flash:prompt},session.context,{
-        ...binding,pipeline:session.pipeline,returnHead:true,
+        ...binding,pipeline:session.pipeline,returnHead:true,prefixCheck,
         maxDraft:session.rollback,rows:session.rows,flashBin:decoderBin,headLimit:manifest.mtp.bytes,longCheck:true});
     const allocations=flashAllocations(local,stages,budgets,decoder);
     allocations[0].computeBytes=decoder.computeBytes;
     allocations[0].mtpRows=decoder.mtpRows;
+    if(loadOnly) return {allocations};
     const report=await Promise.race([decoder.run('flash',outputTokens,session.mtpDepth,{}),
       result.promise.then(()=>{throw Error('Flash decoder pipe closed early');})]);
     await decoder.close();decoder=undefined;
     const route=await limit(result.promise,deadline);
     if(route.frames!==Math.ceil(report.promptTokens/session.rows)+report.steps.length)
       throw Error('Incomplete Flash prefill or generation frame count');
-    return {report,route,allocations};
-  } finally {connection?.destroy();server.close();await decoder?.close();}
+    return {report,route,allocations,coverage:flashCoverage(report,session,prefixCheck)};
+  } finally {connection?.destroy();if(server.listening) server.close();await decoder?.close();}
 }
+
+// A capacity run that ended early. Its report is still worth reading.
+export const flashShort=(config,{coverage})=>config.coordinator&&config.fillContextFromPrefix&&(!coverage.filled||!coverage.mtpExercised)?
+  'Flash did not exercise MTP across the requested capacity. The partial report is diagnostic only.':undefined;
 
 // `path` is the connection of an enrolled worker. Without it the site dials and
 // listens as its own settings say.
-export async function runFlashSite(config,snapshot,options,{path,verify=verifyFlashSite,probe=flashProbe,open=openStage,drive=decode}={}) {
+export async function runFlashSite(config,snapshot,options,{path,loadOnly=false,verify=verifyFlashSite,probe=flashProbe,open=openStage,drive=decode}={}) {
   const {plan,session}=flashRoute(snapshot,options);
   const index=session.sites.findIndex(s=>s.id===config.site);
   if(index<0) throw Error('This site has no assigned Flash stages');
+  if(!loadOnly&&index===0) flashPrefix(config,session.context);
   const local=plan.devices.filter(d=>d.site===config.site);
   if(path) {
     if(session.sites.length!==2||config.listen||config.next) throw Error('An enrolled Flash route has two sites and no TLS endpoints of its own');
-  } else if(typeof session.format!=='string') throw Error('Only the registration port measures its link. Set one "format" for this route');
-  else if(Boolean(config.listen)!==(index>0)||Boolean(config.next)!==(index+1<session.sites.length))
+  } else if(!loadOnly&&typeof session.format!=='string') throw Error('Only the registration port measures its link. Set one "format" for this route');
+  else if(!loadOnly&&(Boolean(config.listen)!==(index>0)||Boolean(config.next)!==(index+1<session.sites.length)))
     throw Error('Incorrect TLS endpoints for this position');
+  for(const peer of loadOnly?[]:[config.listen,config.next]) {
+    if(/^(linux|coordinator)\.moenet\.test$/i.test(peer?.clientName??peer?.servername)&&!peer.peerSha256)
+      throw Error('Pin the exact Flash peer certificate for a shared name');
+  }
   const manifest=await verify(config.modelDir,session,index);
   const {workers,gpus,inventory,caps}=await probe({...config,devices:local.map(d=>d.deviceId)},index===0);
   const budgets=checkFlashBudget(local,workers,gpus,inventory,caps);
@@ -313,6 +366,13 @@ export async function runFlashSite(config,snapshot,options,{path,verify=verifyFl
       stages.push(await open(config.bin,spec,session,local[i],move));
     }
     const allocations=flashAllocations(local,stages,budgets);
+    if(loadOnly) {
+      // Exercise the real startup and memory checks without contacting a
+      // neighbour, registering a listener or passing any token to the model.
+      result=index===0?await decode(config,session,manifest,null,stages,local,budgets,binding):{allocations};
+      return {...result,loadOnly:true,context:session.context,mtpDepth:session.mtpDepth,
+        fingerprint:session.fingerprint,transferredBytes:0};
+    }
     if(config.listen) {
       // The port can be open to the internet for up to an hour with the model
       // loaded, so a stranger's connection must not end the wait.
