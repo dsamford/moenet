@@ -11,7 +11,7 @@ import {cpuProfile} from './native-profile.mjs';
 import {createInterface} from 'node:readline';
 import {join} from 'node:path';
 import {decoderDirectory,decoderProgram,checkCoordinator,checkDraftStats} from './cuda-coordinator.mjs';
-import {cardEnvironment,nativeEnvironment} from './gpu-env.mjs';
+import {cardEnvironment,coordinatorEnvironment,nativeEnvironment} from './gpu-env.mjs';
 import {readFile} from 'node:fs/promises';
 import {createHash} from 'node:crypto';
 import {once} from 'node:events';
@@ -303,7 +303,7 @@ export async function openDecoder(file,threads,cluster,head,inputs=prompts,conte
       throw Error('Rebuild the decoder for the local GPU coordinator pipe');
   }
   const env=nativeEnvironment(cuda?.device??strictDevice);
-  if(strict&&!cuda&&card) Object.assign(env,cardEnvironment(card));
+  if(strict&&!cuda&&card) Object.assign(env,cardEnvironment(card),coordinatorEnvironment(card));
   if(cuda) {
     env.MOENET_COORDINATOR_PCI=cuda.pci;
     if(cuda.draftKernels==='native-q8') env.MOENET_CUDA_DRAFT='native-q8';

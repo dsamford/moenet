@@ -82,6 +82,14 @@ export function expertConfirmation(env) {
   };
 }
 
+// NVIDIA's Linux driver can fill the kernel log with mapping errors when Vulkan
+// maps card memory directly. Loading takes as long without that. The Windows
+// settings below cover the same switch there.
+export function coordinatorEnvironment({name},source=process.env,platform=process.platform) {
+  const key='GGML_VK_DISABLE_HOST_VISIBLE_VIDMEM';
+  return platform==='linux'&&/nvidia/i.test(name)&&source.MOENET_GPU_VRAM!=='0'&&!Object.hasOwn(source,key)?{[key]:'1'}:{};
+}
+
 export function nativeEnvironment(strictDevice,source=process.env,platform=process.platform) {
   const env={...source};
   const windowsGpu=strictDevice!==undefined&&platform==='win32';
