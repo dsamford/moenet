@@ -425,7 +425,9 @@ test('cache-only mTLS sessions negotiate per-card budgets without model transfer
   });
 });
 
-for(const {name,rows,depth,options,counts,extended=false} of [
+for(const {name,rows,depth,options,counts,extended=false,offeredRows=1024} of [
+  {name:'resident Nano sends a small negotiated eight-row window explicitly and reuses the capped depth',
+    rows:8,depth:4,options:{rows:'8',pipeline:12,draftMode:'fixed'},counts:[9,9,10],extended:true,offeredRows:32},
   {name:'resident Nano negotiates a 1024-row window with a capable decoder and keeps it across requests',
     rows:16,depth:64,options:{pipeline:'auto'},counts:[9,13,6],extended:true},
   {name:'resident worker reuses one authenticated route for 256 and 1024 and releases it explicitly',
@@ -471,7 +473,7 @@ for(const {name,rows,depth,options,counts,extended=false} of [
       }
     }});
   t.after(async()=>{await server.close();await rm(root,{recursive:true,maxRetries:3});});
-  const hooks={log,prepare,probe,receiveFiles:transfer,offerWindow:()=>({v:1,rows:1024}),async run(args,c){
+  const hooks={log,prepare,probe,receiveFiles:transfer,offerWindow:()=>({v:1,rows:offeredRows}),async run(args,c){
     opens.push('linux');
     assert.equal(c.prefill,extended?1:undefined);
     assert.equal(c.report.joinedBatches,extended?true:undefined);
@@ -518,9 +520,9 @@ for(const {name,rows,depth,options,counts,extended=false} of [
   assert.ok(live.idleUntil>Date.now());
   assert.deepEqual([live.session.rows,live.session.pipeline,live.session.draftMode],[rows,depth,mode]);
   assert.equal(live.session.draftPolicy,policies[0]??'fixed');
-  for(const bad of [{tokens:8192},{pipeline:5},{rows:rows===16?8:16},{warmup:false},{draftMode:mode==='fixed'?'adaptive':'fixed'}])
+  for(const bad of [{tokens:8192},{pipeline:depth===4?2:5},{rows:rows===16?8:16},{warmup:false},{draftMode:mode==='fixed'?'adaptive':'fixed'}])
     await assert.rejects(control(state,{...task,...bad}),/Resident/);
-  await control(state,{...task,out:join(root,'b.json'),outputTokens:1024,...(policies[1]&&{policy:policies[1]}),...(mode==='ahead'&&{draftMode:'adaptive'})});
+  await control(state,{...task,...(offeredRows===32&&{pipeline:12}),out:join(root,'b.json'),outputTokens:1024,...(policies[1]&&{policy:policies[1]}),...(mode==='ahead'&&{draftMode:'adaptive'})});
   await waitFor('resident',2);
   if(mode==='adaptive') {
     await control(state,{...task,out:join(root,'c.json'),draftMode:'adaptive'});

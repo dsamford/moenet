@@ -41,6 +41,13 @@ import {pciAddress} from '../runtime/wan/gpu-memory.mjs';
 import {routed} from '../runtime/wan/network.mjs';
 
 const json=async path=>JSON.parse(await readFile(path,'utf8'));
+
+// Capability checks and launch must select the same executable, including
+// a Vulkan tape played from a CUDA server with the replay lab enabled.
+export async function nanoDecoderTarget(cuda,replay,lab=process.env.MOENET_REPLAY_LAB) {
+  const backend=cuda&&lab==='1'&&replay?(await json(replay)).labBackend:undefined;
+  return {cuda:!!cuda&&backend!=='vulkan',replayLab:backend!==undefined};
+}
 const sha=text=>createHash('sha256').update(text).digest('hex');
 
 function inspectDevices(inventory,config,plan,workers) {
@@ -540,8 +547,7 @@ async function siteRun(values,channel,recorder,use) {
     // Only a locally opted-in source build may alternate decoder probes.
     // Keep the worker chain alive, and open a new authenticated pipe for
     // each decoder. Its first real batch at position zero resets the chain.
-    const lab=policy==='prefix-replay'&&cuda&&process.env.MOENET_REPLAY_LAB==='1'&&
-      (await json(values.replay)).labBackend!==undefined;
+    const {replayLab:lab}=await nanoDecoderTarget(cuda,policy==='prefix-replay'?values.replay:undefined);
     const attach=lab?(await import('../runtime/wan/replay-lab.mjs')).replayRoute(route):()=>route;
     const inputs={check:fixture.inputs.check};
     let connected,ready,activeCuda=cuda;

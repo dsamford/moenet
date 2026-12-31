@@ -191,6 +191,30 @@ export function flashDiscovery({offerWindow=prefillOffer,pipelineLimit=decoderPi
       if(p.id!==e.site||p.manifestSha256!==coordinator.manifestSha256) throw Error('Wrong Flash site or split at '+e.site);
       return e.probe=p;
     }));
+    // Optional idle sites must not prevent a smaller roster from running.
+    // Keep their registrations available for a later refresh. Named sites
+    // and slots in a fixed expert map are binding.
+    const omitted=new Set();
+    for(let i=selected.length-1;i>=0;--i) {
+      const {site,prefill}=selected[i];
+      if(!prefill||prefill.rows>=2*scope.rows) continue;
+      if(trial.include?.includes(site)||exact?.fixed?.some(m=>m.site===site))
+        throw Error('Insufficient prefill queue memory at required Flash site '+site);
+      omitted.add(site);
+      selected.splice(i,1);
+      remote.splice(i,1);
+      log('Skipping '+site+' with insufficient Flash prefill queue memory.');
+    }
+    if(omitted.size) {
+      if(!selected.length||selected.at(-1).intermediate) throw Error('No Flash tail site with sufficient prefill queue memory');
+      trial={...trial};
+      if(trial.links) {
+        trial.links={...trial.links};
+        for(const site of omitted) delete trial.links[site];
+      }
+      if(Array.isArray(trial.peerCosts))
+        trial.peerCosts=trial.peerCosts.filter(m=>!Array.isArray(m?.ids)||!m.ids.some(id=>omitted.has(id)));
+    }
     const windows=selected.map(e=>e.prefill);
     const window=prefillWindow({model:'flash',rows:scope.rows,requested:trial.pipeline,offers:windows,
       local:offerWindow('flash',{cards:coordinator.devices.length,relays:selected.length-1}),

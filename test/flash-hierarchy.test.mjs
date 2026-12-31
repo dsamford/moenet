@@ -103,6 +103,32 @@ for(const extended of [false,true]) test('four enrolled Flash workers check a la
   assert.equal(approved.length,4);
 });
 
+test('an idle site with no queue memory stays enrolled without blocking automatic Flash',async t=>{
+  const [home,ready,low]=hosts([8,1],48),messages=new Map(),sockets=new Map();
+  const discovery=flashDiscovery({beat:Buffer.alloc(16),log(){},busy:()=>false,
+    put:async(socket,msg)=>messages.set(socket,msg),
+    get:async socket=>{
+      const msg=messages.get(socket),inventory=sockets.get(socket);
+      if(msg.op==='refresh') return {inventory,prefill:{v:1,rows:inventory===low?0:1024}};
+      assert.equal(inventory,ready);
+      assert.equal(msg.op,'assign');
+      return {accepted:msg.fingerprint};
+    }});
+  const offers=[ready,low].map(inventory=>{
+    const [a,b]=duplexPair();
+    t.after(()=>{a.destroy();b.destroy();});
+    sockets.set(a,inventory);
+    return discovery.offer(a,a,{id:inventory.id,inventory});
+  });
+  const trial={context:32768,epoch:1,links:{[low.id]:{rttMs:42}}};
+  await assert.rejects(discovery.assign({...trial,include:[ready.id,low.id]},{},home,{}),/required Flash site/);
+  const {session}=await discovery.assign(trial,{},home,{});
+  assert.deepEqual(session.sites.map(s=>s.id),[home.id,ready.id]);
+  assert.equal(discovery.has(low.id),true);
+  discovery.drop(low.id);
+  await Promise.all(offers);
+});
+
 test('Flash large capacity rescue rechecks actual same-host budgets',()=>{
   const sites=hosts([18]);
   for(const d of sites[1].devices.slice(0,3)) d.vramLimitBytes=13*GiB;

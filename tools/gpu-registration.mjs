@@ -13,7 +13,7 @@ import {join,relative,resolve} from 'node:path';
 import {createAuthority,createWorkerRequest,verifyWorkerRequest,approveWorker,installWorker} from './gpu-setup.mjs';
 import {siteConfig,gpuPlan,gpuRows,gpuDraftMode,gpuDraftSelection,nanoCalibration,nanoVerifyRows,localVramLimits,chooseGpuLayout} from './gpu-plan.mjs';
 import {qualitySuiteVersion,validateQualityCase} from './quality-cases.mjs';
-import {runSite,placementDevices,localWorkers,cardMarks,nativeLaunchGuard} from './gpu-sites.mjs';
+import {runSite,nanoDecoderTarget,placementDevices,localWorkers,cardMarks,nativeLaunchGuard} from './gpu-sites.mjs';
 import {chooseChain as rankChain,describeChain} from './gpu-chain-plan.mjs';
 import {nanoAdmission,nanoOwner,nextNanoMessage,privateMode} from './private-nano.mjs';
 import {loadResidentPricing,priceRoster} from './resident-planner.mjs';
@@ -39,10 +39,9 @@ import {residentSettings,checkReuse,reviewResident,chooseAfterUnload,BalanceCool
 import {stageCap,stageContext} from './native-long.mjs';
 import {gpuPipeline,legacyPipeline,maxPipeline} from '../runtime/wan/lanes.mjs';
 import {checkWindow,prefillOffer,prefillWindow,readOffer} from '../runtime/wan/prefill-capacity.mjs';
-import {decoderPipelineLimit} from '../runtime/wan/decoder.mjs';
 import {defaultRows,maxRows,maxGpuDraft,gpuWarmReserve} from '../runtime/wan/context.mjs';
 import {send,limit} from '../runtime/wan/peer.mjs';
-import {mtp} from '../runtime/wan/decoder.mjs';
+import {decoderPipelineLimit,mtp} from '../runtime/wan/decoder.mjs';
 import {sendLayers,receiveLayers,prepareCache,sendLayerFiles,receiveLayerFiles,prepareLayerCache,heldLayers} from '../runtime/wan/gpu-transfer.mjs';
 import {heldRange,layerFile,maxBoxes,maxCards,maxOffers,parseLayers} from '../runtime/wan/layer-files.mjs';
 import {gpuModel,gpuProfiles,nativeExperts} from '../runtime/wan/gpu-model.mjs';
@@ -628,11 +627,13 @@ export async function startServer(opts,{offerWindow=prefillOffer,pipelineLimit=d
     if(policy==='prefix-replay'?(typeof replay!=='string'||!existsSync(replay)||reference||outputTokens>4096):replay!==undefined)
       throw Error('Invalid replay input');
     const offers=connected.map(c=>c.prefillOffer);
-    const {depth,prefill}=session?{depth:pipeline===undefined||pipeline==='auto'?session.pipeline:
-      gpuPipeline(pipeline,session.prefill?Math.max(session.pipeline,least('depth')):least('depth'),rows),prefill:session.prefill}:
+    const {depth,prefill,maxDepth}=session?{
+      depth:pipeline===undefined||pipeline==='auto'?session.pipeline:
+        gpuPipeline(pipeline,session.maxDepth??least('depth'),session.prefill?rows:undefined),
+      prefill:session.prefill,maxDepth:session.maxDepth}:
       prefillWindow({model:'nano',rows,requested:pipeline,offers,legacy:least('depth'),
         local:offerWindow('nano',{cards:workers.length||1,relays:connected.length-1}),
-        decoder:offers.every(Boolean)?await pipelineLimit(rows,{cuda,replayLab:!!replay}):maxPipeline});
+        decoder:offers.every(Boolean)?await pipelineLimit(rows,await nanoDecoderTarget(cuda,replay)):maxPipeline});
     if(draftMode==='ahead'&&depth<=1) throw Error('Sending ahead needs --pipeline 2 or more');
     [wanFormat,lanFormat].forEach(f=>phaseFormats(f));
     const linkFormatOf=(network,ends)=>{
@@ -644,7 +645,7 @@ export async function startServer(opts,{offerWindow=prefillOffer,pipelineLimit=d
     const prime=warmup??session?.warmup??true;
     if(typeof prime!=='boolean') throw Error('Invalid warm-up setting');
     if(!out||existsSync(out)) throw Error('Specify a new report path with --out');
-    return {rows,draftMode,policy,depth,prefill,formats,linkFormatOf,prime,
+    return {rows,draftMode,policy,depth,prefill,maxDepth,formats,linkFormatOf,prime,
       task:{tokens,out,reference,...(prefill&&{prefill}),...(qualityCase&&{qualityCase}),...(policy&&{policy,replay}),extendedHandover,pipeline:depth,rows,draftMode,'output-tokens':outputTokens,
         ...(prime?{'warm-up':true}:{'no-warm-up':true})}};
   }
@@ -724,7 +725,16 @@ export async function startServer(opts,{offerWindow=prefillOffer,pipelineLimit=d
     if(!ready.length) throw Error('Need an idle worker started with --allow-inference and an idle coordinator');
     for(const id of [...include,...exclude]) if(!ready.some(m=>m.id===id)) throw Error('Machine '+id+' is not ready');
     // Excluded machines must not be probed, constrain the session or receive its files.
-    const left=ready.filter(m=>!exclude.includes(m.id));
+    const left=ready.filter(({id,current})=>{
+      if(exclude.includes(id)) return false;
+      if(!current.prefillOffer) return true;
+      const rows=gpuRows(message.rows,stageContext(tokens,outputTokens),current.limits.rows);
+      const frames=returnMode==='head'||message.draftMode==='ahead'?2:1;
+      if(current.prefillOffer.rows>=frames*rows) return true;
+      if(include.includes(id)) throw Error('Insufficient prefill queue memory at required Nano worker '+id);
+      log('Skipping '+id+' with insufficient Nano prefill queue memory.');
+      return false;
+    });
     if(!left.length) throw Error('No machine is left for this session');
     const able=left.filter(m=>m.current.chain),notes=left.filter(m=>!m.current.chain).map(m=>'Machine '+m.id+' unused: it can only be the single other machine of a session. '+(m.current.elastic?'Its GPU list is automatic. Start it without --auto-gpus to join others.':'It needs this version and one file per layer.')+' Name it alone in run '+m.id);
     const single=id=>command({...message,command:'run',id,with:undefined,without:undefined});
@@ -820,7 +830,7 @@ export async function startServer(opts,{offerWindow=prefillOffer,pipelineLimit=d
       const resident=chosen.every(m=>m.current.resident);
       const memory=gpuPlan(tokens,plan.boxes.flat().length,profile,plan.layerCounts,outputTokens,asked.rows,asked.draftMode,false,[],undefined,{localCards:cards.length,boxes:plan.boxes.map(b=>b.length)});
       const settings=residentSettings(memory,asked.depth,asked.prime,resident);
-      if(asked.prefill) settings.prefill=asked.prefill;
+      if(asked.prefill) Object.assign(settings,{prefill:asked.prefill,maxDepth:asked.maxDepth});
       settings.draftPolicy=asked.policy??(asked.draftMode==='adaptive'?'wan-v1':asked.draftMode);
       settings.returnMode=returnMode;
       const file=join(store,'chain.local.json');
@@ -1062,7 +1072,7 @@ export async function startServer(opts,{offerWindow=prefillOffer,pipelineLimit=d
     const reuse=current?.status==='resident'&&running===id;
     if(!current?.allowInference||(!reuse&&(current.status!=='ready'||running)))
       throw Error('Need an idle worker started with --allow-inference and an idle coordinator');
-    const {rows,draftMode,policy,depth,formats:[format],prime,task}=await settle([current],message);
+    const {rows,draftMode,policy,depth,maxDepth,formats:[format],prime,task}=await settle([current],message);
     const plan=gpuPlan(tokens,current.activeDevices?.length??m.request.linuxDevices.length,profile,current.layerCounts,outputTokens,rows,draftMode,false,[],undefined,current.layers);
     const returnMode=requestedReturn??current.session?.returnMode??'full';
     if(!['full','head'].includes(returnMode)) throw Error('Choose --return full or head');
@@ -1071,7 +1081,7 @@ export async function startServer(opts,{offerWindow=prefillOffer,pipelineLimit=d
     if(reuse) checkReuse(current.session,tokens,outputTokens,depth,prime,rows,draftMode);
     running=id;
     current.session??=residentSettings(plan,depth,prime,current.resident);
-    if(task.prefill) current.session.prefill=task.prefill;
+    if(task.prefill) Object.assign(current.session,{prefill:task.prefill,maxDepth});
     current.session.draftPolicy=policy??(draftMode==='adaptive'?'wan-v1':draftMode);
     // A return-mode change forces a complete route reload at the next
     // request boundary, before any native frames use the new width.
@@ -1364,7 +1374,7 @@ export async function startServer(opts,{offerWindow=prefillOffer,pipelineLimit=d
       await put(socket,{tokens:task.tokens,...(extended&&{capacity,warmPrefix}),...(shareReports&&{reportSlots}),
         ...(current.expertFrames&&{expertWarmup:!!warmup}),...(task.prefill&&{prefill:task.prefill}),
         ...(draftMode!=='fixed'&&{draftMode}),
-        ...((rows!==defaultRows||pipeline>legacyPipeline)&&{rows,pipeline})});
+        ...((task.prefill||rows!==defaultRows||pipeline>legacyPipeline)&&{rows,pipeline})});
       let placement,activeReturn,pool,learned,pendingCosts,automaticPeer=false,onPhaseSample,nextPolicy=task.policy;
       const privatePlacement=admission();
       const memory=new ResidentMemory(),cooldown=new BalanceCooldown();

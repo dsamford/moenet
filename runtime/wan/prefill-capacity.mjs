@@ -42,7 +42,7 @@ export function prefillWindow({model,rows,requested,offers,local,decoder,legacy=
   if(most<(model==='flash'?2:1)) throw Error('Insufficient prefill queue memory for '+model);
   const depth=gpuPipeline(requested??(upgraded?'auto':defaultGpuPipeline),most,upgraded?rows:undefined);
   if(model==='flash'&&depth<2) throw Error('Flash requires a pipeline of at least two frames');
-  return {depth,...(upgraded&&{prefill:1})};
+  return {depth,...(upgraded&&{prefill:1,maxDepth:most})};
 }
 
 export function joinScope(rows,depth,version) {

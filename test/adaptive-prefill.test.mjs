@@ -1,6 +1,10 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {checkWindow,joinScope,nativeWindow,prefillOffer,prefillWindow,readOffer} from '../runtime/wan/prefill-capacity.mjs';
+import {mkdtemp,writeFile,rm} from 'node:fs/promises';
+import {tmpdir} from 'node:os';
+import {join} from 'node:path';
+import {nanoDecoderTarget} from '../tools/gpu-sites.mjs';
 import {pipelineDepth} from '../runtime/wan/lanes.mjs';
 
 const ample={available:64*2**30,queueMiB:2048};
@@ -8,7 +12,7 @@ for(const model of ['nano','flash']) for(const rows of [8,16]) {
   test(model+' adaptive queue at '+rows+' rows respects all endpoints and decoder',()=>{
     const local=prefillOffer(model,ample),decoder=1024/rows;
     const plan=opts=>prefillWindow({model,rows,offers:[local],local,decoder,...opts});
-    assert.deepEqual(plan({}),{prefill:1,depth:decoder});
+    assert.deepEqual(plan({}),{prefill:1,depth:decoder,maxDepth:decoder});
     assert.equal(plan({requested:12}).depth,12);
     assert.deepEqual(plan({decoder:16}),{depth:5});
     assert.deepEqual(plan({requested:'auto',offers:[local,undefined]}),{depth:16});
@@ -29,6 +33,18 @@ for(const model of ['nano','flash']) for(const rows of [8,16]) {
     assert.deepEqual(joinScope(rows,decoder,undefined),{});
   });
 }
+test('normal replay uses the ordinary decoder and lab tapes select their actual backend',async t=>{
+  const dir=await mkdtemp(join(tmpdir(),'prefill-replay-')),file=join(dir,'tape.json');
+  t.after(()=>rm(dir,{recursive:true,force:true}));
+  for(const backend of ['vulkan','native-q8']) {
+    await writeFile(file,JSON.stringify({labBackend:backend}));
+    assert.deepEqual(await nanoDecoderTarget(true,file,'1'),{cuda:backend!=='vulkan',replayLab:true});
+  }
+  assert.deepEqual(await nanoDecoderTarget(true,'unused','0'),{cuda:true,replayLab:false});
+  assert.deepEqual(await nanoDecoderTarget(false,'unused','1'),{cuda:false,replayLab:false});
+  assert.deepEqual(await nanoDecoderTarget(true,new URL('../package.json',import.meta.url),'1'),{cuda:true,replayLab:false});
+});
+
 test('queue budgets include copies at local GPUs and relayed links',()=>{
   const cap=opts=>prefillOffer('flash',{...ample,queueMiB:64,...opts}).rows;
   assert.ok(cap({cards:2})<cap({cards:1}));
