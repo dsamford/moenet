@@ -12,7 +12,7 @@ export function frameLimit(rows) {
 // Peers that do not state their own limits accept this depth and 8 rows.
 export const legacyPipeline=8;
 // Both direct and registered GPU trials use this prompt policy.
-export const defaultGpuPipeline=5;
+export const defaultGpuPipeline='auto';
 export function gpuPipeline(value=defaultGpuPipeline,most=maxPipeline,rows) {
   const depth=pipelineDepth(value==='auto'?most:typeof value==='string'?Number(value):value,rows);
   return Math.min(depth,most);

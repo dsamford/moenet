@@ -6,8 +6,8 @@ import {checkPrefill} from '../runtime/wan/decoder.mjs';
 import {gpuPipeline} from '../runtime/wan/lanes.mjs';
 import {maxContext} from '../runtime/wan/network.mjs';
 
-test('GPU trials pipeline five prompt batches by default and honor serial and bounded overrides',()=>{
-  assert.equal(gpuPipeline(),5);
+test('GPU trials default to automatic pipeline depth and honor serial and bounded overrides',()=>{
+  assert.equal(gpuPipeline(),gpuPipeline('auto'));
   for(const n of [1,2,5,8,16]) {
     assert.equal(gpuPipeline(n),n);
     assert.equal(gpuPipeline(String(n)),n);
@@ -16,7 +16,8 @@ test('GPU trials pipeline five prompt batches by default and honor serial and bo
   // The peer's limit wins, whether the depth is explicit or automatic.
   assert.equal(gpuPipeline('auto'),16);
   for(const n of ['auto',16,'12']) assert.equal(gpuPipeline(n,8),8);
-  assert.equal(gpuPipeline(undefined,8),5);
+  assert.equal(gpuPipeline(undefined,8),8);
+  assert.equal(gpuPipeline(undefined,128,16),128);
 });
 import assert from 'node:assert/strict';
 import {readFile} from 'node:fs/promises';

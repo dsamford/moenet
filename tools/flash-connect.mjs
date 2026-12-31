@@ -12,6 +12,7 @@ const usage=[
   '  [--devices Vulkan0,Vulkan1 | --exclude-devices Vulkan2] [--peer-links] [--fetch-layers]',
   '  [--vram-limit LIMITS] [--threads N] [--max-context N] [--once] [--no-report]',
   'flash auto LOCAL.json --settings POLICY.json --out REPORT.json [--state DIR] [--wait]',
+  'The Flash policy defaults to automatic pipeline depth. Set pipeline to a frame count for a fixed limit.',
   'Only the coordinator starts requests. Workers keep their own paths, trust and GPU limits.',
 ].join('\n');
 const str={type:'string'},flag={type:'boolean'};

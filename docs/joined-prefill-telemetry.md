@@ -8,9 +8,10 @@ establish that a GPU combined any frames.
 
 ## Choosing the window
 
-For registered Nano use `--pipeline auto`. For automatic Flash set
-`"pipeline": "auto"` in the trial. Omitting the setting enables automatic
-capacity when the decoder and all participants support this version.
+Nano `run` and `execute` default to `--pipeline auto`. Automatic Flash
+sessions use the same policy when `pipeline` is omitted from the trial JSON
+or set to `"auto"`. The coordinator resolves the window once per session.
+Omission and explicit auto both reuse that window on a resident session.
 An explicit depth is a count of frames, capped at the negotiated capacity.
 Flash requires at least two frames. Use a fixed depth such as 12 for a
 matched comparison. Release a resident session before changing depth.
@@ -23,9 +24,11 @@ retains a 64-frame ceiling at 16 rows. Worker
 offers are measured in rows and rounded down to whole frames. The
 coordinator checks the decoder binary before scheduling and its ready
 message at startup. If any site lacks the new capability, the old limits
-apply, typically five frames by default and 16 with explicit auto, or
-eight for older Nano registrations. Existing manual configurations
-continue to use the original limits.
+apply. Direct Nano uses 16 frames. Registered sites without extended
+prefill support allow up to 16 frames, or eight for older Nano workers.
+A smaller memory offer can lower the limit further. For a mixed-version
+direct Nano pair, specify the same supported depth on both ends.
+Existing manually approved Flash routes keep their recorded settings.
 
 Each host budgets at most 1/16 of available host memory and by default at
 most 2,048 MiB for queued activations. `MOENET_PREFILL_QUEUE_MIB` sets that
