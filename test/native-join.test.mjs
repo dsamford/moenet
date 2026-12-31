@@ -50,7 +50,13 @@ int main(int argc,char **argv) try {
     std::unique_ptr<mnb::ExpertStats> stats;
     if(profile) stats=std::make_unique<mnb::ExpertStats>(profile,"test","cpu","test","baseline",0,false,-1,0,-1,3,true);
     const char *first=std::getenv("FIRST"),*next=std::getenv("NEXT");
-    serve(s,d,first?std::atoi(first):3,next?std::atoi(next):0,1,true,nullptr,stats.get(),nullptr,16);
+    mnb::Helpers helpers;
+    // The refusal comes before anything looks at the border layer.
+    alignas(64) static char room[std::max(sizeof(mnb::border::First),sizeof(mnb::border::Second))];
+    const char *border=std::getenv("BORDER");
+    auto *border_next=border && *border=='1'?reinterpret_cast<mnb::border::First *>(room):nullptr;
+    auto *border_here=border && *border=='2'?reinterpret_cast<mnb::border::Second *>(room):nullptr;
+    serve(s,d,first?std::atoi(first):3,next?std::atoi(next):0,1,true,nullptr,stats.get(),std::getenv("HELPERS")?&helpers:nullptr,border_next,border_here,16);
     return 0;
 } catch(const std::exception &e) {std::fprintf(stderr,"%s\\n",e.what()); return 1;}
 `;
@@ -238,4 +244,17 @@ test('Joining works through shared memory between three workers, with fewer slot
   const rows=list=>JSON.stringify(list,(k,v)=>/start|update|time/i.test(k)?undefined:v);
   assert.equal(rows(counted[1]),rows(counted[0]));
   assert.equal(rows(counted[2]),rows(counted[0]));
+});
+
+test('A worker with experts or a border layer elsewhere refuses larger batches than one frame',t=>{
+  const exe=build(t);
+  if(!exe) return;
+  const run=(rows,env)=>spawnSync(exe,[String(rows)],{input:Buffer.alloc(0),env:{...process.env,...env},encoding:'latin1'});
+  for(const env of [{HELPERS:'1'},{BORDER:'1'},{BORDER:'2'}]) {
+    const large=run(32,env);
+    assert.equal(large.status,1);
+    assert.match(large.stderr,/joined frames with experts elsewhere/);
+  }
+  assert.equal(run(16,{HELPERS:'1'}).status,0);
+  assert.equal(run(32,{}).status,0);
 });

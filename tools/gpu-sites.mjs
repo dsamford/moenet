@@ -6,8 +6,6 @@ import {readFile,writeFile,stat,lstat} from 'node:fs/promises';
 import {dirname,join} from 'node:path';
 import {gpuMemory,listGpus} from '../runtime/wan/gpu-list.mjs';
 import {gpuBin} from '../runtime/wan/gpu-bin.mjs';
-import {joinedRows} from '../runtime/wan/joined-rows.mjs';
-import {segmentRowBytes} from '../runtime/wan/network.mjs';
 import {admitCard,runtimeReserve} from '../runtime/wan/gpu-cards.mjs';
 import {coordinatorFor,decoderDirectory,decoderProgram} from '../runtime/wan/cuda-coordinator.mjs';
 import {checkLayout} from '../runtime/wan/gpu-transfer.mjs';
@@ -497,10 +495,6 @@ async function siteRun(values,channel,recorder,use) {
       const budget=plan.sites[config.site].gpus.find(b=>b.index===g.worker);
       return [g.worker,nanoSegmentLimit(plan,budget,site.natives[g.id],returnHead,g.budgetBytes)];
     }));
-    for(const g of localGpuAtLaunch) {
-      const owner=site.owners.find(o=>o.index===g.worker);
-      owner.joinedRows=joinedRows({worker:site.natives?.[g.id],rows,depth:pipeline,spareBytes:g.slackBytes,split:Boolean(site.nanoSplits?.size),rowBytes:segmentRowBytes});
-    }
     for(const g of localGpuAtLaunch) recorder?.gpu(g.worker,{freeAtLaunchBytes:g.freeBytes,
       ...(site.nanoSplits?.has(g.id)&&{splits:nanoReportSplits(channel.nanoSplit,site.nanoSplits,g.id)})});
     console.error(JSON.stringify({site:config.site,gpu:localGpuAtLaunch,preLaunch:'passed'}));

@@ -72,7 +72,16 @@ test('cache integrity checks precede any provisioning and never replace existing
   const folder=join(root,'directory');
   await mkdir(join(folder,m.layers[1].file),{recursive:true});
   await assert.rejects(ensureFlashLayers({dir:folder,session,index:1}),/regular cache file/);
+  // The first machine of a border layer also needs that layer's file. The second one doesn't, and nobody
+  // does without a border: then the damaged file isn't even looked at.
+  const next=join(root,'next'),file=m.layers[2].file,sites=[...session.sites.slice(0,2),{cards:[{first:3,last:3}]},{cards:[{first:4,last:36}]}];
+  await mkdir(next);
+  await writeFile(join(next,file),'damaged');
+  const stage=borders=>ensureFlashLayers({dir:next,index:1,session:{...session,sites,borders}});
+  await assert.rejects(stage([{first:1,second:2,layer:3}]),e=>/mismatch/.test(e.message)&&e.message.includes(file));
   assert.equal(mock.mock.callCount(),0);
+  for(const borders of [undefined,[{first:0,second:1,layer:2}]])
+    await assert.rejects(stage(borders),e=>!e.message.includes(file));
 });
 
 test('retry incomplete provisioning, preserve verified layers and never overwrite a racing writer',async t=>{

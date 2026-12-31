@@ -11,7 +11,6 @@ import {header,ledger,shape,profiles,routed,segmentRowBytes,replySize} from './n
 import {encodeResidual,decodeResidual} from './residual.mjs';
 import {gpuBin} from './gpu-bin.mjs';
 import {cardEnvironment,closeSegment,expertConfirmation,expertEnvironment,gpuTimingEnabled,nativeEnvironment} from './gpu-env.mjs';
-import {joinedEnvironment} from './joined-rows.mjs';
 import {confirmNative,nativeVariables,nativeWorker,workerSummary} from './gpu-native.mjs';
 import {nanoAllocation,nanoMove,nanoWorkerSource,offersNanoExact,offersNanoSplit} from './nano-split.mjs';
 import {ownCards} from './hip-view.mjs';
@@ -206,7 +205,7 @@ function openWorker(owner,model,threads,options) {
   if(native) {
     if(!strictGpu||interop||lab) throw Error('A native backend requires a strict GPU worker');
     const source=nanoWorkerSource(native,options.nanoSplitHost);
-    Object.assign(env,nativeVariables(native),expertEnvironment(native,source,owner.promptTokens,options.modelSha256),joinedEnvironment(owner.joinedRows??0));
+    Object.assign(env,nativeVariables(native),expertEnvironment(native,source,owner.promptTokens,options.modelSha256));
     if(binding?.exact&&binding.env) Object.assign(env,binding.env);
     Object.assign(env,nanoMove(binding));
     // A standalone or legacy launch cannot reliably distinguish its first
