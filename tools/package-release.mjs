@@ -24,6 +24,8 @@ for(const name of ['tools/brief-renderer.mjs','tools/compliant-handover.mjs','to
   'runtime/wan/resident-experts.mjs','tools/resident-planner.mjs','tools/resident-demand.mjs',
   'runtime/wan/nano-split.mjs','runtime/wan/nano-split-layout.mjs','runtime/wan/expert-pool.mjs',
   'runtime/wan/flash-pools.mjs', 'runtime/wan/resident-exact.mjs', 'tools/resident-exact.mjs',
+  'runtime/wan/hierarchical-placement.mjs',
+  'runtime/wan/border-cost.mjs','docs/hierarchical-placement.md','runtime/wan/placement-topology.mjs','runtime/wan/flash-assignment.mjs','runtime/wan/private-price-cost.mjs',
   'tools/expert-place.mjs', 'docs/expert-pools.md',
   'tools/expert-inspect.mjs','tools/expert-profile.mjs','tools/expert-pairs.mjs','tools/expert-stability.mjs',
   'tools/nano-profile.json','docs/resident-experts.md',

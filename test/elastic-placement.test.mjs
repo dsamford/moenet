@@ -152,7 +152,8 @@ test('invalid or duplicate evidence cannot be hidden by subset selection',()=>{
     assert.throws(()=>choose(devices));
   }
   assert.throws(()=>choose(cards(1)));
-  assert.throws(()=>choose(cards(...Array(10).fill(1))));
+  assert.equal(choose(cards(...Array(10).fill(1))).layerCounts.reduce((s,n)=>s+n,0),28);
+  assert.throws(()=>choose(cards(...Array(30).fill(1))),/remote GPUs/);
   assert.deepEqual(choose(cards(1,1)).layerCounts,[14,14]);
   assert.throws(()=>chooseElastic({...options,devices:cards(1,1),fullCache:'true'}));
 });

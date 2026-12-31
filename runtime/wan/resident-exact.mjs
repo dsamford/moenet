@@ -95,9 +95,9 @@ export function validateExact(x,model,cards) {
       seen.add(s.phase+'/'+s.rows);
     }
   }
-  requireExact(keys(x,fields)&&(x.version===1||x.version===2)&&integer(x.maxHelpers,1,12)&&integer(x.maxExperts,1,480)&&
+  requireExact(keys(x,fields)&&(x.version===1||x.version===2)&&integer(x.maxHelpers,1,count-1)&&integer(x.maxExperts,1,480)&&
     Array.isArray(x.rates)&&x.rates.length===cards.length&&Array.isArray(x.edges)&&x.edges.length<=512&&
-    Array.isArray(x.blocks)&&integer(x.blocks.length,1,count)&&Array.isArray(x.fixed)&&x.fixed.length<=count*12,'policy');
+    Array.isArray(x.blocks)&&integer(x.blocks.length,1,count)&&Array.isArray(x.fixed)&&x.fixed.length<=count*x.maxHelpers,'policy');
   for(const r of x.rates) requireExact(Array.isArray(r)&&r.length===2&&positive(r[0])&&positive(r[1]),'card rates');
   const links=new Set(),blocks=new Map();
   for(const edge of x.edges) {

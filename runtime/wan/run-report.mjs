@@ -5,16 +5,16 @@
 import {gunzipSync,gzipSync} from 'node:zlib';
 import {limit,send} from './peer.mjs';
 import {maxContext} from './network.mjs';
+import {maxBoxes,maxCards} from './layer-files.mjs';
 import {maxGpuDraft} from './context.mjs';
 import {linkClasses,linkDeciders,linkReasons} from './link-class.mjs';
 import {cleanExpertSite} from '../../tools/expert-report.mjs';
 
 export const partKind='moenet-run-part-v1',reportKind='moenet-run-report-v1';
-export const maxSites=16,maxBatches=12288,maxRounds=8192;
-// A Nano site has at most eight GPUs, and an older Nano peer reads only these
-// eight timing slots. A Flash site can have more. It sends them only to a peer
-// that offered a Flash report, so that peer reads all of them.
-export const reportWorkerSlots=8,maxWorkerSlots=16;
+export const maxSites=maxBoxes+1,maxBatches=12288,maxRounds=8192;
+// Older reports had eight guaranteed timing slots. Additional indexed
+// columns are optional and ignored by readers that don't know them.
+export const reportWorkerSlots=8,maxWorkerSlots=Math.max(maxCards,maxBoxes);
 const maxPart=4*2**20,maxAll=16*2**20;
 // Allow room for derived summaries in saved, uncompressed reports.
 export const maxReportBytes=maxAll*4+8*2**20;
@@ -384,7 +384,7 @@ export async function sendFrame(socket,kind,body,value,ms) {
 // Collects one site's side of a request where the timing lines are printed.
 // Every method is cheap: it stores numbers and does no input or output.
 export class RunRecorder {
-  constructor({id=null,site=0,role='coordinator',version=null,sampler,slots=reportWorkerSlots,now=()=>new Date()}={}) {
+  constructor({id=null,site=0,role='coordinator',version=null,sampler,slots=maxWorkerSlots,now=()=>new Date()}={}) {
     Object.assign(this,{id,site,role,version,sampler,slots,now,gpus:new Map(),options:{},software:{},links:new Map(),open:false,phase:'setup',timing:true});
     this.#reset();
   }

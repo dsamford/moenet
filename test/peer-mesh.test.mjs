@@ -99,8 +99,17 @@ test('without mesh the broker still introduces only consecutive peers and closes
 
 test('mesh bounds apply to the whole roster and across rounds of a peer session',async t=>{
   await assert.rejects(homes(t,{n:maxBoxes+1}),/Invalid mesh roster/);
-  const {broker,sites,ids}=await homes(t,{n:maxBoxes});
+  const {broker,sites,ids,calls}=await homes(t,{n:maxBoxes});
   assert.equal(broker.links.length,maxBoxes*(maxBoxes-1)/2);
+  assert.equal(new Set(pairs(broker).map(x=>x.join('/'))).size,broker.links.length);
+  for(const {msg} of calls) {
+    const entries=msg.prepare??msg.meet??msg.introduce;
+    if(entries) assert.ok(entries.length<=7);
+    assert.ok(Buffer.byteLength(JSON.stringify({peer:msg}))<65536);
+  }
+  assert.equal(calls.filter(c=>c.id===a&&c.msg.meet).flatMap(c=>c.msg.meet).length,maxBoxes-1);
+  assert.ok(await broker.keep({ids,hops:Array(maxBoxes-1).fill('direct'),standby:true}));
+  assert.equal(broker.standby(a).length,maxBoxes-2);
   assert.ok(await broker.keep({ids:ids.slice(0,4),hops:['direct','direct','direct'],standby:true}));
   assert.deepEqual(broker.standby(a),[c,d]);
   assert.equal(sites.get(e).links.size,0);

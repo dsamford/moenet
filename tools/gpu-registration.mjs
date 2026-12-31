@@ -20,7 +20,9 @@ import {nanoAssignment,offersNanoExact,offersNanoSplit,publicNanoPlacement} from
 import {chainParts,machineOf,runChain} from './gpu-chain-session.mjs';
 import {PeerSite,introduceMachines} from './gpu-peer-links.mjs';
 import {introduceFlash,primeFlash,waitFlashPeers} from './flash-peer-links.mjs';
+import {placementHistory} from '../runtime/wan/placement-topology.mjs';
 import {automaticProbe,flashDiscovery,receiveFlashAssignment} from './flash-discovery.mjs';
+import {registrationFrames} from '../runtime/wan/flash-assignment.mjs';
 import {chosenWorkers,isNative,layerTime,measuredLayers,peerWorkers,siteChoice,workerLabel,workerSummary} from '../runtime/wan/gpu-native.mjs';
 import {requireTimings} from '../runtime/wan/gpu-cards.mjs';
 import {testCards} from '../runtime/wan/gpu-selftest.mjs';
@@ -36,7 +38,7 @@ import {defaultRows,maxRows,maxGpuDraft,gpuWarmReserve} from '../runtime/wan/con
 import {send,limit} from '../runtime/wan/peer.mjs';
 import {mtp} from '../runtime/wan/decoder.mjs';
 import {sendLayers,receiveLayers,prepareCache,sendLayerFiles,receiveLayerFiles,prepareLayerCache,heldLayers} from '../runtime/wan/gpu-transfer.mjs';
-import {heldRange,layerFile,maxBoxes,maxCards,parseLayers} from '../runtime/wan/layer-files.mjs';
+import {heldRange,layerFile,maxBoxes,maxCards,maxOffers,parseLayers} from '../runtime/wan/layer-files.mjs';
 import {gpuModel,gpuProfiles,nativeExperts} from '../runtime/wan/gpu-model.mjs';
 import {installRoot} from '../runtime/wan/gpu-bin.mjs';
 import {agree,describeLink,ownView,peerLists,readView,siteBindings} from '../runtime/wan/link-class.mjs';
@@ -186,24 +188,7 @@ const layerRange=parts=>parts.length?(parts[0]+1)+'-'+(parts.at(-1)+1):'none';
 const assignmentRun={tokens:16384,outputCap:4096};
 
 const beat=reportFrame(frames.beat);
-async function put(socket,msg) {
-  const body=Buffer.from(JSON.stringify(msg));
-  if(body.length>65536) throw Error('Registration message too large');
-  const len=Buffer.alloc(4);
-  len.writeUInt32BE(body.length);
-  await limit(send(socket,Buffer.concat([len,body])),15000);
-}
-async function get(read,timeout=15000) {
-  let start=await limit(read(4),timeout);
-  // A sign of life that crossed the end of a request. No length looks like one.
-  while(start.equals(beat.subarray(0,4))) {
-    if(!(await limit(read(12),15000)).equals(beat.subarray(4))) throw Error('Invalid registration frame');
-    start=await limit(read(4),timeout);
-  }
-  const length=start.readUInt32BE();
-  if(length<2||length>65536) throw Error('Invalid registration frame');
-  return JSON.parse(await limit(read(length),15000));
-}
+const {put,get,flashWorker,flashServer}=registrationFrames(beat);
 // Both ends classify the connection and tell each other the result. The
 // coordinator measures the round trip for both.
 const linkPings=5;
@@ -452,7 +437,8 @@ export async function connectFlash({state=defaultState,config,signal,keep=true,r
     const keys=await credentials(join(state,'worker-tls'),'linux');
     const link=await dial({host,port,signal},pin,keys,false,undefined,undefined,flashAlpn);
     socket=link.socket;
-    assignment=await receiveFlashAssignment({config,state,id:workerId(request),...link,inventory,probe,signal,log,put,get,beat,beating});
+    assignment=await receiveFlashAssignment({config,state,id:workerId(request),...link,inventory,probe,signal,log,
+      ...flashWorker(link),beat,beating});
   } finally {socket?.destroy();await unlock();}
   const {snapshot,options,fingerprint}=assignment;
   const assigned={...config,approvedFingerprint:fingerprint};
@@ -463,6 +449,7 @@ export async function connectFlash({state=defaultState,config,signal,keep=true,r
 export async function startServer(opts,{modelRoot=join(home,'models','phase0'),sendFiles=sendLayers,sendLayer=sendLayerFiles,run=runSite,probe=placementDevices,prepare=prepareCache,prepareLayers=prepareLayerCache,resolveLocal=localWorkers,marks=cardMarks,testLocal=testCards,beating,runFlash=runFlashSite,flashProbe:probeFlash=flashProbe,time=layerTime,log=console.log}={}) {
   const model=gpuModel(opts.profile),{id:profile}=model;
   const pricing=await loadResidentPricing(opts['resident-experts']);
+  const nanoHistory=placementHistory(),flashHistory=placementHistory();
   const splitPricing=!!pricing.nano?.plan.splits.length;
   const exactPricing=pricing.nano?.plan.exact;
   if(pricing.nano&&(!model.tail||pricing.nano.plan.modelSha256!==model.sha256))
@@ -662,7 +649,7 @@ export async function startServer(opts,{modelRoot=join(home,'models','phase0'),s
     if(left.length===1) return single(left[0].id);
     const older=include.find(id=>!able.some(m=>m.id===id));
     if(older) throw Error('Machine '+older+' needs this version and one file per layer to join a session with other machines');
-    if(able.length>maxBoxes) throw Error('Choose at most '+maxBoxes+' machines with --without before planning');
+    if(able.length>maxOffers) throw Error('Choose at most '+maxOffers+' candidates with --without before planning');
     if(!able.length) throw Error('These machines cannot share a session without this version and one file per layer. Name one: run '+left[0].id);
     running='chain';
     const release=()=>{if(running==='chain') running=undefined;chain=undefined;};
@@ -702,7 +689,12 @@ export async function startServer(opts,{modelRoot=join(home,'models','phase0'),s
       // Decide which machines will handle the request before exchanging any
       // addresses. Only neighbours of that chain need to meet each other.
       const placement={...options,coordinator:local,machines,include,spare:true};
-      const relay=chooseChain(placement);
+      // Previous introductions rank the initial order, never authorize an
+      // execution hop. Price the same order again for the all-relay backup.
+      const hints=nanoHistory.samples(machines.filter(m=>live.get(m.id)?.peerLinks))
+        .map(l=>({...l,format:asked.linkFormatOf(l.link,l.ids.map(id=>live.get(id)))}));
+      const ranked=chooseChain(hints.length?{...placement,links:hints}:placement);
+      const relay=hints.length?{...chooseChain({...placement,order:ranked.ids}),unused:ranked.unused}:ranked;
       peers=opts['peer-links']&&relay.ids.length>1?await introduceMachines(relay.ids.map(id=>{
         const current=live.get(id);
         return {id,enabled:current?.peerLinks===true,host:current?.socket.remoteAddress,
@@ -726,6 +718,7 @@ export async function startServer(opts,{modelRoot=join(home,'models','phase0'),s
         // still allows the relay, as no layers or inference frames were sent.
         if(peers.links.length) plan={...chooseChain({...placement,order:relay.ids,links:peers.links}),unused:relay.unused};
         if(!await peers.keep(plan)) plan=relay;
+        nanoHistory.record(peers.links);
         plan.relayed=peers.relayed(plan);
       }
       const text=[...describeChain(plan),...notes].join('\n');
@@ -788,10 +781,11 @@ export async function startServer(opts,{modelRoot=join(home,'models','phase0'),s
 
   // Flash uses this port and the enrollment of the workers. Its cards must be free,
   // so a loaded Nano session has to be released first, and Nano waits for Flash.
-  const discovery=flashDiscovery({put,get,beat,beating,log,pricing:pricing.flash,busy:id=>stopped||live.has(id)||flash.has(id)});
-  const flash=flashDesk({put,get,beat,beating,log,offer:discovery.offer,introduce:opts['peer-links']?introduceFlash:undefined,
+  const assignment=flashServer();
+  const discovery=flashDiscovery({put:assignment.put,get,beat,beating,log,pricing:pricing.flash,busy:id=>stopped||live.has(id)||flash.has(id)});
+  const flash=flashDesk({put,get,beat,beating,log,offer:assignment.offer(discovery.offer),introduce:opts['peer-links']?introduceFlash:undefined,
     requireStartupProbe:process.env.MOENET_FLASH_REQUIRE_PROBES==='1',
-    prime:opts['peer-links']?primeFlash:undefined,
+    prime:opts['peer-links']?(group,session,log)=>primeFlash(group,session,log,flashHistory.record):undefined,
     run:(config,snapshot,options,dependencies)=>runFlash(config,snapshot,options,{...dependencies,pool,owner:config.worker}),
     // Asked once without a peer, for whether this site makes reports at all.
     reports:(peer,sites)=>opts['no-report']?undefined:peer===undefined||flashReporter(state,0,sites,peer,log),
@@ -820,7 +814,10 @@ export async function startServer(opts,{modelRoot=join(home,'models','phase0'),s
       if(!assignment||matches(assignment).length!==Object.keys(assignment.ids).length) {
         if(flash.status().length||pool.occupied) throw Error('Release the previous Flash session before replanning');
         const inventory=await automaticProbe(local,state,probeFlash,undefined,budget.vramLimitBytes);
-        assignment=await discovery.assign(policy,local,inventory,run);
+        const history=flashHistory.samples(discovery.status());
+        const trial=history.length&&!policy.peerCosts&&!policy.include?.length&&!policy.privateExperts?
+          {...policy,peerCosts:history}:policy;
+        assignment=await discovery.assign(trial,local,inventory,run);
         residentRoute={key,assignment};
         flash.preconnect(assignment);
       }
@@ -1030,7 +1027,7 @@ export async function startServer(opts,{modelRoot=join(home,'models','phase0'),s
       await put(socket,member?{response:member.response,windowsDevice,bind}:{denied:true});
     }
     if(existing&&existing.request.signature===request.signature) return reply(existing);
-    if(existing||pending.has(id)||existsSync(join(store,id+'.json'))||pending.size>=16||members.size>=64)
+    if(existing||pending.has(id)||existsSync(join(store,id+'.json'))||pending.size>=16||members.size+pending.size>=maxOffers)
       return reply(null);
     const {promise,resolve}=Promise.withResolvers();
     const expires=Date.now()+ttl;
@@ -1380,7 +1377,8 @@ export async function startServer(opts,{modelRoot=join(home,'models','phase0'),s
   });
   const servers=binds.map(listen);
   for(const server of servers) {
-    server.maxConnections=48;
+    // Resident offers, bounded IPv4 observations (28 pairs) and controls.
+    server.maxConnections=maxOffers+2*28+16;
     server.on('connection',s=>{
       clients.add(s);
       s.once('close',()=>clients.delete(s));

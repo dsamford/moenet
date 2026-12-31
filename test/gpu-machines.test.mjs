@@ -63,7 +63,8 @@ test('a machine that only slows the output stays unused, with a reason, and can 
   assert.throws(()=>choose({coordinator:main(),machines,include:['bbbb'],exclude:['bbbb']}),/both/);
   assert.throws(()=>choose({coordinator:main(),machines,include:['dddd']}),/not ready/);
   assert.equal(choose({coordinator:main(),machines,depth:1}).returnMode,'full');
-  assert.throws(()=>choose({coordinator:main(),machines:Array.from({length:9},(_,i)=>machine(String(i),[31]))}),/at most 8/);
+  const larger=choose({coordinator:main(),machines:Array.from({length:9},(_,i)=>machine(String(i),[31]))});
+  assert.equal(larger.ids.length+larger.unused.length,9);
   // Not even a forced machine may exceed its memory.
   assert.throws(()=>choose({coordinator:main(),machines:[machine('aaaa',[31,31]),machine('bbbb',[1])],include:['bbbb']}),/Insufficient.*requested machines.*machine bbbb Vulkan0 short by \d+ bytes/);
 });

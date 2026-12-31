@@ -63,6 +63,103 @@ function chainStages(expertPlan,profile,coordinator,pool) {
   return costs;
 }
 
+// The exact subset table below is only for a small, unmeasured pool. A
+// larger offer set must not allocate 2^N entries. The bounded search keeps
+// a few distinct machine orders per endpoint in the layer chain, in two
+// passes (serial cost and prompt bottleneck). Full placements are always
+// checked by chooseNanoLayers and priced by estimateChain afterwards.
+const subsetWidth=8,beamWidth=12;
+
+// Use the pipeline's format, bandwidth and hop selection during search.
+// Index a mesh once rather than scanning every measured pair for each
+// edge of every provisional route. Only adjacent links can affect it.
+function routeTiming({links,...options}) {
+  const neighbours=new Map();
+  for(const link of links??[]) for(const id of link.ids) {
+    if(!neighbours.has(id)) neighbours.set(id,new Map());
+    const edges=neighbours.get(id);
+    for(const peer of link.ids) if(peer!==id&&!edges.has(peer)) edges.set(peer,link);
+  }
+  return (chain,head)=>{
+    const edges=[];
+    if(neighbours.size) for(let i=1;i<chain.length;i++) {
+      const link=neighbours.get(chain[i-1].id)?.get(chain[i].id);
+      if(link) edges.push(link);
+    }
+    return estimatePipeline(chain,[],{...options,links:edges,wireSize,head});
+  };
+}
+
+function boundedOrders(coordinator,pool,{advance,required,most,head,endsShort,timing,balance,better,remember}) {
+  const n=routed.length,seed={order:[],short:0,cost:0,peak:0,fetch:0};
+  const pending=pool.filter(m=>required.has(m.id));
+  const reserved=total(pending.map(m=>m.cards.length));
+  const terminals=pool.filter(m=>endsShort(m)===head);
+  const rows=Array.from({length:n+1},()=>[]);
+  // A cheap optional peer must not crowd a slower required site out of
+  // every prefix. Keep an additional small beam for mandatory progress.
+  const progress=Array.from({length:n+1},()=>[]);
+  const closer=(a,b)=>a.pending!==b.pending?a.pending<b.pending:better(a,b);
+  for(const [end,p] of advance(coordinator,[seed]).entries()) if(p&&end<n&&n-end>=reserved)
+    rows[end].push({...p,key:'',pending:pending.length,reserved,gpus:coordinator.cards.length});
+  function retain(list,next,compare,width) {
+    if(list.length===width&&!compare(next,list.at(-1))) return;
+    // Several cuts can yield the same machine order at this endpoint.
+    // Keep one so that the other beam slots still explore different peers.
+    const same=list.findIndex(p=>p.key===next.key);
+    if(same>=0) {
+      if(!compare(next,list[same])) return;
+      list.splice(same,1);
+    }
+    let at=list.length;
+    while(at&&compare(next,list[at-1])) at--;
+    list.splice(at,0,next);
+    if(list.length>width) list.pop();
+  }
+  for(let start=1;start<n;start++) {
+    for(const p of progress[start]) if(!rows[start].some(row=>row.key===p.key)) rows[start].push(p);
+    if(!rows[start].length) continue;
+    const local=[];
+    local[start]=seed;
+    for(const [i,m] of pool.entries()) {
+      // Solve one site's ordered GPU intervals once for all incoming
+      // prefixes at this cut. Cache ownership and fixed helpers are binding.
+      const intervals=advance(m,local);
+      if(!intervals.length) continue;
+      const needed=required.has(m.id);
+      for(const prev of rows[start]) {
+        if(prev.order.includes(m)) continue;
+        const left=prev.pending-Number(needed);
+        const reserve=prev.reserved-(needed?m.cards.length:0);
+        if(prev.order.length+1+left>most||start+m.cards.length+reserve>n) continue;
+        const order=[...prev.order,m],key=prev.key+','+i;
+        const gpus=prev.gpus+m.cards.length;
+        const final=left===0&&endsShort(m)===head;
+        const more=order.length<most&&terminals.some(t=>!order.includes(t));
+        if(!more&&!final) continue;
+        let full,tail;
+        for(let end=start+m.cards.length;end<=n-reserve;end++) {
+          const next=intervals[end];
+          if(!next||(end===n?!final:!more)) continue;
+          // Intermediate trips use a full reply. Only the actual tail
+          // can send the short head vector. Include measured peer hops
+          // while pruning, before the final exact pipeline comparison.
+          const net=end===n&&head?(tail??=timing(order,true)):(full??=timing(order,false));
+          const cost=prev.cost+next.cost,peak=Math.max(prev.peak,next.peak);
+          const round=cost+gpus*cardMs+net.linkMs;
+          const batch=Math.max(peak+cardMs,net.batchMs);
+          const candidate={order,key,gpus,pending:left,reserved:reserve,cost,peak,
+            short:prev.short+next.short,fetch:prev.fetch+next.fetch,
+            first:balance?batch:round,second:balance?round:batch};
+          retain(rows[end],candidate,better,beamWidth);
+          if(end<n&&left<pending.length) retain(progress[end],candidate,closer,4);
+        }
+      }
+    }
+  }
+  for(const p of rows[n]) remember(p.order);
+}
+
 // At eight machines even a forced set has 40,320 orders. At a given subset
 // and next layer every possible continuation sees exactly the same free
 // cards and remaining files. Keep a best prefix at EVERY such position,
@@ -70,8 +167,8 @@ function chainStages(expertPlan,profile,coordinator,pool) {
 // Relay cost for a subset depends on its final machine, so retain each
 // possible ending separately. The shortlist is exact for whole-layer fit.
 // Helper-only alternatives are evaluated on the shortlisted orders.
-function largeOrders(coordinator,pool,{include,current,most,wantsHead,returnMode,spare,demand,stages,forced}) {
-  const n=routed.length,required=pool.reduce((mask,m,i)=>include.includes(m.id)?mask|1<<i:mask,0);
+function largeOrders(coordinator,pool,{include,current,most,wantsHead,returnMode,spare,demand,stages,forced,timing}) {
+  const n=routed.length;
   const endsShort=m=>wantsHead&&m.tail===true;
   const modes=new Set(pool.map(endsShort));
   if(returnMode==='head') modes.delete(false);
@@ -114,6 +211,12 @@ function largeOrders(coordinator,pool,{include,current,most,wantsHead,returnMode
       }
       return from;
     }
+    if(timing) {
+      boundedOrders(coordinator,pool,{advance,required:new Set(include),most,head,endsShort,timing,balance,better,remember});
+      continue;
+    }
+    // Only the small-pool branch indexes subsets by bit mask.
+    const required=pool.reduce((mask,m,i)=>include.includes(m.id)?mask|1<<i:mask,0);
     const states=Array(1<<pool.length);
     states[0]=advance(coordinator,[{order:[],short:0,cost:0,peak:0,fetch:0}]);
     for(let used=0;used<states.length;used++) {
@@ -168,8 +271,13 @@ export function chooseChain({tokens,profile,outputCap=stageCap,rows,draftMode,po
   }
   const source=new Set(coordinator.held);
   const usable=new Map([coordinator,...machines].map(m=>[m,new Set([...m.held,...(m.download?source:[])])]));
-  if(!order&&pool.length>maxBoxes)
-    throw Error('Choose at most '+maxBoxes+' machines with --without before planning');
+  // Offers are candidates. Only active cards consume layers. A chain
+  // always reserves at least one routed layer per coordinator GPU.
+  if(!Number.isSafeInteger(most)||most<1) throw Error('Invalid active machine count');
+  most=Math.min(most,maxBoxes,routed.length-coordinator.cards.length);
+  const required=[...new Set(order??include)].map(id=>byId.get(id));
+  if(most<1||required.length>most||coordinator.cards.length+total(required.map(m=>m.cards.length))>routed.length)
+    throw Error('Too many required machines or GPUs for '+routed.length+' routed layers');
   const wantsHead=depth>1&&returnMode!=='full'&&nativeExperts(profile);
   const options=()=>({rows:prefillRows,tile:Math.min(k+1,outputCap),depth,k,links,hops});
   // The same budget table serves the subset search and the final exact cut.
@@ -201,8 +309,10 @@ export function chooseChain({tokens,profile,outputCap=stageCap,rows,draftMode,po
     }
     return pinnedCosts.get(key);
   }:undefined;
-  const candidates=fixed?[fixed]:pool.length<6?[...chains(pool,include.map(id=>byId.get(id)),most)]:
-    largeOrders(coordinator,pool,{include,current,most,wantsHead,returnMode,spare,demand,stages,forced});
+  const bounded=!fixed&&(pool.length>subsetWidth||pool.length>=6&&links?.length);
+  const timing=bounded?routeTiming(options()):undefined;
+  const candidates=fixed?[fixed]:pool.length<6?[...chains(pool,required,most)]:
+    largeOrders(coordinator,pool,{include,current,most,wantsHead,returnMode,spare,demand,stages,forced,timing});
   const prepared=candidates.map(chain=>{
     const cards=[coordinator,...chain].flatMap((m,box)=>m.cards.map(c=>({...c,machine:m,box,budgetBytes:budget(c)})));
     const head=wantsHead&&chain.at(-1).tail===true;
@@ -298,7 +408,8 @@ export function chooseChain({tokens,profile,outputCap=stageCap,rows,draftMode,po
     // The best chain that has everything chosen and this machine too.
     const all=[...chosen.ids,m.id];
     const longer=prepared.filter(c=>c.chain.length===all.length&&all.every(id=>c.chain.some(x=>x.id===id))).map(place).filter(Boolean).sort((a,b)=>a.roundMs-b.roundMs)[0];
-    if(!longer) return {id:m.id,reason:'the layers fit without it, and no split that includes it fits'};
+    if(!longer) return {id:m.id,reason:bounded?'not selected by bounded route search':
+      'the layers fit without it, and no split that includes it fits'};
     const slower=speed(longer)<speed(chosen);
     return {id:m.id,estimate:longer.tokensPerSecond,reason:'with it about '+speed(longer)+' instead of '+speed(chosen)+' tokens per second'+
       (slower?', because every round makes one more trip':'')};

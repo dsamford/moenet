@@ -12,7 +12,7 @@ import {residentDemand} from './resident-demand.mjs';
 import {compileExact,selectExact} from './resident-exact.mjs';
 import {phaseWeights} from '../runtime/wan/resident-exact.mjs';
 import {poolPair} from '../runtime/wan/expert-pool.mjs';
-import {fitsResidentFrame,validResidentUs,validateExpertPlan} from '../runtime/wan/resident-experts.mjs';
+import {fitsResidentFrame,priceCardLimit,validResidentUs,validateExpertPlan} from '../runtime/wan/resident-experts.mjs';
 
 function check(ok,what) {
   if(!ok) throw Error('Invalid resident expert '+what);
@@ -69,7 +69,7 @@ export function compileResidentPlan(model,settings,profiles,reference=[],poolSpl
     (settings.inexact===undefined||typeof settings.inexact==='boolean'),'settings');
   const {cards,links=[],modelSha256,minBatches=20}=settings;
   check(Number.isSafeInteger(minBatches)&&minBatches>=1,'minBatches');
-  check(Array.isArray(cards)&&cards.length>=2&&cards.length<=72&&Array.isArray(links)&&links.length<=512,'hardware inventory');
+  check(Array.isArray(cards)&&cards.length>=2&&cards.length<=priceCardLimit(model)&&Array.isArray(links)&&links.length<=512,'hardware inventory');
   const demand=residentDemand(model,modelSha256,profiles);
   const plan=compilePrices(model,settings,profiles,demand,reference,poolSplits);
   // At admission the serving width is known. Keep variants private to
@@ -204,7 +204,7 @@ export function priceRoster(source,modelSha256,sites,{single,log=()=>{},rows}={}
     if(!source.poolSplits?.[i]||!poolPair(a,b)) return s;
     return {...s,deltaUs:source.poolSplits[i]};
   });
-  const priced={...plan,cards:selected,splits:subset(splits),links:subset(plan.links)};
+  const priced={...plan,cards:selected,splits:subset(splits),links:subset(plan.links??[])};
   if(plan.exact) priced.exact=selectExact(plan,selected,siteName,bindingIndices);
   // The source passed validation at compile time. A live residual may push
   // either a price or the control frame past its limit. Do not partly price it.

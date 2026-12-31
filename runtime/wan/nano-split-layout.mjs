@@ -1,5 +1,6 @@
 // Each owner keeps its router and state. A helper serves whole layers of
 // its own as well as selected experts. No peer opens another file.
+import {largePoolPairs} from './hierarchical-placement.mjs';
 import {routed} from './network.mjs';
 import {isDeepStrictEqual} from 'node:util';
 import {exactLayout} from './resident-exact.mjs';
@@ -119,9 +120,8 @@ function slot(card,i,end,need,reserved) {
   return {card,i,end,short:spare<0,min,max};
 }
 
-// For a fixed cut solve each site's matching exactly. The bit mask covers
-// only that site's (at most eight) GPUs. A short card cannot be left alone.
-// On ties keep existing pairs, then move the least weight.
+const exactSiteLimit=8;
+// On small sites preserve the exact matching, including tie-breaking.
 function match(slots,stages,previous,retain) {
   const old=Array.isArray(previous?.expertMoves)?previous.expertMoves:[];
   const edges=slots.map(()=>[]);
@@ -142,9 +142,14 @@ function match(slots,stages,previous,retain) {
       if(better(option,best)) best=option;
     }
     if(!best) continue;
-    const edge={...best,a,b,mask:(1<<i)|(1<<j)};
+    const edge={...best,source:a,target:b};
+    if(slots.length<=exactSiteLimit) edge.mask=(1<<i)|(1<<j);
     edges[i].push(edge);
     edges[j].push(edge);
+  }
+  if(slots.length>exactSiteLimit) {
+    const pairs=largePoolPairs(slots,edges,{short:s=>s.short,retain});
+    return pairs&&{pairs:pairs.sort((a,b)=>Math.min(a.source.i,a.target.i)-Math.min(b.source.i,b.target.i))};
   }
   const memo=new Map([[0,{us:0,units:0,kept:0,pairs:[]}]]);
   function solve(mask) {
@@ -184,7 +189,7 @@ export function nanoSplits({devices,layerCounts,stages,previous,retain=false,res
   for(const slots of groups.values()) {
     const result=match(slots,stages,previous,retain);
     if(!result) return;
-    for(const {a,b,us,units} of result.pairs) {
+    for(const {source:a,target:b,us,units} of result.pairs) {
       const bytes=units*unit,n=units*tile;
       expertMoves.push({site:a.card.site,from:a.card.id,to:b.card.id,layer:a.end,firstExpert:experts-n,experts:n,bytes,
         ...kernelPolicy(a.card.worker,b.card.worker,stages.inexact)});
@@ -227,10 +232,12 @@ export function nanoSplitCuts({cards,stages,cut,vram,previous,reserved=0}) {
   for(let begin=0;begin<cards.length;) {
     let last=begin;
     while(last+1<cards.length&&cards[last+1].site===cards[begin].site) last++;
-    // At a site boundary only the next layer matters. Inside the site
-    // search depth first with a bounded memo, never dropping a feasible
-    // branch when that cache fills. At most eight cards share a site.
+    // At a site boundary only the next layer matters. Preserve exhaustive
+    // search on small sites. For larger sites cap the number of distinct
+    // partial allocations retained for each reachable end layer.
     const next=new Map(),memo=new Map();
+    const bounded=last-begin+1>exactSiteLimit;
+    let partial;
     function visit(i,path,slots) {
       for(const s of options[i][path.end]) {
         const group=[...slots,s];
@@ -242,18 +249,30 @@ export function nanoSplitCuts({cards,stages,cut,vram,previous,reserved=0}) {
           const key=s.end+'|'+group.map(x=>x.short?(-x.end*(maxTiles+1)-x.min):Math.max(0,x.max)).join();
           if(memo.get(key)<=cost) continue;
           if(memo.size<8192) memo.set(key,cost);
-          visit(i+1,{end:s.end,cost,counts},group);
+          const candidate={end:s.end,cost,counts};
+          if(bounded) {
+            if(!partial.has(s.end)) partial.set(s.end,[]);
+            partial.get(s.end).push({path:candidate,slots:group,short});
+          } else visit(i+1,candidate,group);
           continue;
         }
         if(short) {
           const fit=match(group,stages,previous,false);
           if(!fit) continue;
-          for(const {a,us} of fit.pairs) cost+=(a.ms+us/1000)**2-a.ms**2;
+          for(const {source:a,us} of fit.pairs) cost+=(a.ms+us/1000)**2-a.ms**2;
         }
         if(!next.has(s.end)||next.get(s.end).cost>cost) next.set(s.end,{end:s.end,cost,counts});
       }
     }
-    for(const path of paths) visit(begin,path,[]);
+    if(bounded) {
+      let frontier=Array.from(paths,path=>({path,slots:[]}));
+      for(let i=begin;i<=last&&frontier.length;i++) {
+        partial=new Map();
+        memo.clear();
+        for(const {path,slots} of frontier) visit(i,path,slots);
+        frontier=[...partial.values()].flatMap(list=>list.sort((a,b)=>a.path.cost-b.path.cost||a.short-b.short).slice(0,32));
+      }
+    } else for(const path of paths) visit(begin,path,[]);
     if(!next.size) return;
     paths=next.values();
     begin=last+1;
