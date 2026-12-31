@@ -13,6 +13,15 @@ typedef unsigned int uint;
 namespace msl { extern uint tensor_slots; }
 
 int main() {
+    // Refusals appear in device inventory and in the shareable Mac check archive.
+    if (mmt::first_error("note\n/Users/test/a.metal:3: error: bad type\nmore") != "a.metal:3: error: bad type" ||
+        mmt::first_error("error: failed to read /Users/Private Data/x").find("Private") != std::string::npos ||
+        mmt::first_error("cannot read C:\\Private\\x").find("Private") != std::string::npos ||
+        mmt::first_error("a\rb") != "a b" ||
+        mmt::first_error(std::string(236, 'a') + "\xe2\x82\xac more") != std::string(236, 'a') + "...") {
+        std::fprintf(stderr, "unsafe Metal diagnostic\n");
+        return 1;
+    }
     const uint K = 96, N = 128, B = 32, T = 64, most = 32, stride = N + 5, guard = 64;
     const auto gpu = mmt::open(0);
     auto *code = (int8_t *) gpu->alloc(K * N, "test"), *in = (int8_t *) gpu->alloc(K * most, "test");

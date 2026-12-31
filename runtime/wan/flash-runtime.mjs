@@ -306,6 +306,7 @@ export async function openStage(bin,spec,session,d,move,signal,onExit,handoff) {
   finally {signal?.removeEventListener('abort',cancel);}
   const stage={id:d.id,pid:child.pid,memory,bell,close,
     diagnostics:()=>diag,
+    canMark:expert?.framesEnabled===true,
     canReceive:Boolean(can&receives),canSend:Boolean(can&sends),
     // The reply is only a header: the batch itself went to the next worker.
     get handsOn() {return next!==undefined&&!check;},
@@ -374,10 +375,16 @@ export async function openStage(bin,spec,session,d,move,signal,onExit,handoff) {
   return stage;
 }
 
-// Neighbours that both opened their shared memory use it. Every other pair stays on the
-// pipes, and the log and the report say so.
+// Only the first worker of each shared chain reads stream marks from its parent.
+// If that worker cannot start marks, the first recorder needs its own pipe.
+// Once started, marks pass through intermediate workers even without a recorder.
 export async function joinStages(stages,mode) {
-  const shared=stages.map((s,i)=>i>0&&stages[i-1].canSend===true&&s.canReceive===true);
+  let marked=false;
+  const shared=stages.map((s,i)=>{
+    const use=mode!=='pipe'&&i>0&&stages[i-1].canSend===true&&s.canReceive===true&&(!s.canMark||marked);
+    if(!use) marked=s.canMark===true;
+    return use;
+  });
   for(const [i,s] of stages.entries()) if(shared[i]||shared[i+1])
     await s.join(shared[i],shared[i+1]?stages[i+1]:undefined,mode==='check');
   if(mode!=='pipe') for(const [i,s] of stages.entries()) if(i&&!shared[i])
@@ -434,6 +441,17 @@ export function flashRequestReader(read) {
 export function forwardFlashDecoder(session,links,stages,{socket,readUp}) {
   links.readUp=readUp;
   return serveFlashHop(session,0,links,stages,{pipe:socket});
+}
+
+// The draft model uses other shaders past 2,048 positions. Without this prefix
+// their first use stops a request, on some drivers for more than half a minute.
+export function automaticWarmPrefix(config,{context,rollback,rows=8}) {
+  // The native prefill starts at prefix - rows. Put the entire tile on
+  // the long-context side, including the 16-row configuration.
+  const longWarmPrefix=2048+rows;
+  if(config.warmPrefix!==undefined||config.warmup===false||config.fillContextFromPrefix||
+     context-gpuWarmReserve(rollback)<longWarmPrefix) return config;
+  return {...config,warmPrefix:longWarmPrefix};
 }
 
 export function flashCoordinatorOptions(config,session,binding,workers,gpus) {

@@ -99,6 +99,7 @@ struct mnb_device {
     enum { fixed, measure, change } kernels = fixed;
     std::vector<way> ways;
     way best[5] = {};
+    bool measured = false;
     uint32_t batches = 0;
     uint32_t fewest = 8;  // rows of the smallest tensor operation in use: 8 or 16
     bool profile = false;
@@ -808,24 +809,27 @@ struct mnb_segment {
     void measure(std::vector<float> &v) {
         measuring = true;
         std::vector<double> ms[5][3];
+        // A width limit such as 5 or 12 still uses the next row class.
+        const uint32_t last = row_class(d.max_rows);
+        const auto width = [&](uint32_t c) { return std::min(1u << c, d.max_rows); };
         const double begin = now_ms();
         for (int turn = 0; turn < 5; ++turn) {
             if (turn && now_ms() - begin > (turn < 3 ? 3000 : 1500)) break;
-            for (uint32_t c = 0; c < 5 && 1u << c <= d.max_rows; ++c)
+            for (uint32_t c = 0; c <= last; ++c)
                 for (size_t w = 0; w < dev->ways.size(); ++w) {
                     dev->products = dev->ways[w];
                     std::fill(v.begin(), v.end(), 0.5f);
                     reset(0);
                     const double t = now_ms();
-                    decode(0, 1u << c, v.data(), v.data());
+                    decode(0, width(c), v.data(), v.data());
                     ms[c][w].push_back(now_ms() - t);
                 }
         }
         measuring = false;
         std::string text;
-        for (uint32_t c = 0; c < 5 && 1u << c <= d.max_rows; ++c) {
+        for (uint32_t c = 0; c <= last; ++c) {
             double least = 0;
-            text += (c ? "; " : "") + std::to_string(1u << c) + (c ? " rows" : " row");
+            text += (c ? "; " : "") + std::to_string(width(c)) + (c ? " rows" : " row");
             for (size_t w = 0; w < dev->ways.size(); ++w) {
                 std::sort(ms[c][w].begin(), ms[c][w].end());
                 const double t = ms[c][w][ms[c][w].size() / 2];
@@ -836,6 +840,7 @@ struct mnb_segment {
             }
             text += std::string(" -> ") + path_name(dev->best[c]);
         }
+        dev->measured = true;
         std::fprintf(stderr, "MOENET_GPU_KERNELS median ms per batch: %s\n", text.c_str());
     }
 
@@ -1288,6 +1293,8 @@ int mnb_open(const mnb_open_options *options, mnb_device **device) {
             else if (kv.first == "profile") dev->profile = kv.second != "0";
             else if (kv.first == "kernels" && (kv.second == "measure" || kv.second == "change")) {
                 if (list.same && list.paths.size() > 1) dev->kernels = kv.second == "change" ? mnb_device::change : mnb_device::measure;
+                else std::fprintf(stderr, "MOENET_GPU_KERNELS fixed %s: %s\n", dev->path.c_str(),
+                                  list.same ? "only one usable path" : "paths differ in the opening check");
             } else fail("unknown option %.40s", kv.first.c_str());
         }
         dev->gpu = open(o.index);
@@ -1309,7 +1316,14 @@ void mnb_close(mnb_device *device) {
         for (const auto &t : device->times) std::fprintf(stderr, "moenet_metal profile: %-16s %10.3f ms %8llu calls\n", t.first.c_str(), t.second.first, (unsigned long long) t.second.second);
     try { delete device; } catch (...) {}
 }
-const char *mnb_path(mnb_device *device) { return device ? device->path.c_str() : ""; }
+// Opening handshakes use the requested path. Profiles taken after warm-up
+// describe the actual selection policy, including fallback to a fixed path.
+const char *mnb_path(mnb_device *device) {
+    if (!device) return "";
+    if (device->measured) return "auto";
+    if (device->kernels == mnb_device::change && device->batches) return "change";
+    return device->path.c_str();
+}
 const char *mnb_last_error(mnb_device *device) { return device ? device->error.c_str() : g_error.c_str(); }
 
 int mnb_segment_create(mnb_device *device, const mnb_segment_desc *desc, mnb_segment **segment) {

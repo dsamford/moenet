@@ -404,8 +404,7 @@ int run(int argc,char **argv) {
     if(!stats_file.empty()) {
         require(!lib->expert_read_v2(s.seg,nullptr,nullptr),"failed to arm native expert profiling");
         stats=std::make_unique<mnb::ExpertStats>(stats_file,flash?model:"mistral-5-nano-mxfp4",
-            lib->backend_name(),info.arch,want=="metal" && env("MNB_OPTIONS")=="kernels=measure" ?
-                "auto" : lib->path(s.dev),index,overlap,
+            lib->backend_name(),info.arch,lib->path(s.dev),index,overlap,
             peer?split.block:-1,peer?split.first:0,peer?split.target:-1,
             int(d.max_rollback),env("MNB_EXPERT_FRAMES")=="1",env("MNB_EXPERT_PAIRS")!="0",identity);
     }

@@ -254,18 +254,37 @@ test('requests are marked and numbered alike with pipes and with shared memory',
   assert.deepEqual(runs[2],runs[0]);
 });
 
+test('a shared Flash chain starts a new pipe only if a recorder needs a source of marks',async t=>{
+  t.mock.method(console,'error',()=>{});
+  const stages=[false,false,true,false,true,false,true].map((canMark,i)=>({
+    id:i,canMark,canSend:true,canReceive:i!==5,join(receive,to){this.input=receive;this.output=to?.id;}
+  }));
+  assert.deepEqual(await joinStages(stages,'shared'),[undefined,'shared','pipe','shared','shared','pipe','pipe']);
+  assert.deepEqual(stages.map(s=>s.output),[1,undefined,3,4,undefined,undefined,undefined]);
+  assert.deepEqual(stages.map(s=>!!s.input),[false,true,false,true,true,false,false]);
+});
+
 test('a Flash worker that records nothing does not shift the numbers behind it',native,async t=>{
-  const plain=await pipes(t),on={MNB_EXPERT_FILE:'private',MNB_EXPERT_FRAMES:'1'},numbers=[[],[],[],[]];
-  const s=await site(t,{env:[on,on,{},on]}),sources=[];
-  const observed={first:1,promptTokens:224,recorder:{line(){},expertSource(i,source){numbers[i-1].push(source.stream);sources[i-1]=source;}}};
-  for(let i=0;i<3;i++) {
-    same(await session(s,{observed}),plain);
-    for(const x of sources) x?.finish({status:'ok',finalPosition:243});
+  const plain=await pipes(t),on={MNB_EXPERT_FILE:'private',MNB_EXPERT_FRAMES:'1'};
+  for(const {env,paths,starts,mode,wrap} of [
+    {env:[on,on,{},on],paths:['shared','shared','shared'],starts:[3,3,3,3]},
+    {env:[{},on,{},on],paths:['pipe','shared','shared'],starts:[0,3,3,3]},
+    // No shared receiver on stage two. A new chain starts there without a recorder.
+    {env:[on,{},on,on],paths:['pipe','pipe','shared'],starts:[3,0,3,3],mode:'check',
+      wrap:(h,i)=>i===1?{send:h.send}:h}
+  ]) {
+    const s=await site(t,{env,mode,wrap}),sources=[],numbers=env.map(()=>[]);
+    assert.deepEqual(s.paths,[undefined,...paths]);
+    const observed={first:1,promptTokens:224,recorder:{line(){},expertSource(i,source){numbers[i-1].push(source.stream);sources[i-1]=source;}}};
+    for(let i=0;i<3;i++) {
+      same(await session(s,{observed}),plain);
+      for(const x of sources) x?.finish({status:'ok',finalPosition:243});
+    }
+    assert.deepEqual(await s.close(),[0,0,0,0]);
+    assert.deepEqual(numbers,env.map(e=>e===on?[1,2,3]:[]));
+    const seen=s.stages.map(x=>x.diagnostics().split('\n').filter(l=>l.startsWith('MARK 1 ')).length);
+    assert.deepEqual(seen,starts);
   }
-  await s.close();
-  assert.deepEqual(numbers,[[1,2,3],[1,2,3],[],[1,2,3]]);
-  const starts=s.stages.map(x=>x.diagnostics().split('\n').filter(l=>l.startsWith('MARK 1 ')).length);
-  assert.deepEqual(starts,[3,3,3,3]);
 });
 
 test('the check mode compares both ends of every hand-off',native,async t=>{
