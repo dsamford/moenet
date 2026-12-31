@@ -37,7 +37,7 @@ PINNED = {
     DEPS / OPENSSL: "1359ca71bb15cabd8104a0421eaf88af72e3fbaec56c8789fcb28678908e9a12",
     CACHE / "llama/ggml-vulkan.dll": "ddc60c5606c6018e32703955d93fe917952d634b434ca2e53d364125042e34a3",
     CACHE / "linux-bundle-return/moenet-segment": "000a2cf50f38224e919a3d1f6b4bebd7381a594069644dcfc0682005735c16bb",
-    CACHE / "linux-bundle-return/moenet-decode": "9105e1c45702eb4a2b758ca6d1b7aaf749e653067e3761fd11852f735f913a75",
+    CACHE / "linux-bundle-return/moenet-decode": "67b91b0de6f90f90b51f521b948cb5542c82e268a7601ea32b0849a90d44674b",
     CACHE / "linux-bundle-return/moenet-vulkan-info": "6ebde4b9fd2357a011477928851447e0e0181d119211ac860036d3ee604408d0",
     # Any machine can reproduce these with runtime/backend/build-linux.sh.
     LINUX_NATIVE / "moenet-segment-native": "00020d10418bff68d729719f60d57f1bfca0dd4de40f1b1512d9ca762ab527c9",
