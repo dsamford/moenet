@@ -265,7 +265,8 @@ for(const [where,steps] of [
   ['first named direction',['named']],
   ['first named direction on retry',['named','named','named']],
   ['IPv6 before IPv4 and named addresses',[6]],
-  ['IPv4 before named addresses',[6,4]]
+  ['IPv4 before named addresses',[6,4]],
+  ['IPv4 on retry before named addresses',[6,4,'named','named',4]]
 ]) test('either endpoint can stop introductions on refusal at '+where,async()=>{
   const attempts=[[],[]];
   const machines=[a,b].map((id,i)=>({id,enabled:true,host,talk:async m=>{
