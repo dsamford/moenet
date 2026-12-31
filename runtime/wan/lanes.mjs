@@ -1,13 +1,15 @@
 // Bounded, ordered pipelining for one session. Every stage handles frames one
 // at a time and in admission order. The first failure is final: nothing queued
 // behind it may start or complete, so a stage never sees a gap.
-export const maxPipeline=16;
+export const maxPipeline=64;
+// What 'auto' takes at most. A deeper queue also needs a decoder that accepts it.
+export const autoPipeline=16;
 // Peers that do not state their own limits accept this depth and 8 rows.
 export const legacyPipeline=8;
 // Both direct and registered GPU trials use this prompt policy.
 export const defaultGpuPipeline=5;
 export function gpuPipeline(value=defaultGpuPipeline,most=maxPipeline) {
-  const depth=pipelineDepth(value==='auto'?most:typeof value==='string'?Number(value):value);
+  const depth=pipelineDepth(value==='auto'?Math.min(most,autoPipeline):typeof value==='string'?Number(value):value);
   return Math.min(depth,most);
 }
 export function pipelineDepth(value=1) {

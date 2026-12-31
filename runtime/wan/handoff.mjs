@@ -53,20 +53,29 @@ export class Neighbours {
   #area;#bell;
   constructor(mode,batchBytes,blocks,dir) {Object.assign(this,{mode,batchBytes,blocks,dir});}
   // `start` gets the descriptors of worker i and has to spawn it before it first waits.
-  // It returns the worker, whose `bell` is the parent's end of the pair to the next one.
-  async open(i,start) {
-    const {blocks}=this,area=this.#area,bell=this.#bell;
-    const fd=this.mode==='pipe'||i===blocks.length-1?null:openArea(this.batchBytes,blocks[i],blocks[i+1],this.dir);
+  // `full` counts the pairs that had no room and stay on the pipes.
+  #start(i,start) {
+    const {blocks}=this,area=this.#area,bell=this.#bell,wanted=this.mode!=='pipe'&&i<blocks.length-1;
+    const fd=wanted?openArea(this.batchBytes,blocks[i],blocks[i+1],this.dir):null;
+    if(wanted&&fd===null) this.full=(this.full??0)+1;
     const receive=area!==undefined&&bell&&!bell.destroyed?{fd:area,bell}:undefined;
     this.#area=fd??undefined;
     this.#bell=undefined;
-    let opening;
-    try {opening=start(receive||fd!==null?{receive,send:fd===null?undefined:{fd}}:undefined);} finally {
+    try {return start(receive||fd!==null?{receive,send:fd===null?undefined:{fd}}:undefined);} finally {
       // The workers hold their own copies now. Ours would hide a dead one.
       if(area!==undefined) closeSync(area);
       bell?.destroy();
     }
-    const worker=await opening;
+  }
+  // It returns the worker, whose `bell` is the parent's end of the pair to the next one.
+  async open(i,start) {
+    const worker=await this.#start(i,start);
+    this.#bell=worker.bell;
+    return worker;
+  }
+  // The same for workers that load side by side: `start` returns the worker at once.
+  launch(i,start) {
+    const worker=this.#start(i,start);
     this.#bell=worker.bell;
     return worker;
   }
@@ -75,6 +84,23 @@ export class Neighbours {
     this.#bell?.destroy();
     this.#area=this.#bell=undefined;
   }
+}
+
+// Only the first worker of each shared chain reads stream marks from its parent.
+// If that worker cannot start marks, the first recorder needs its own pipe.
+// Once started, marks pass through intermediate workers even without a recorder.
+export async function joinStages(stages,mode) {
+  let marked=false;
+  const shared=stages.map((s,i)=>{
+    const use=mode!=='pipe'&&i>0&&stages[i-1].canSend===true&&s.canReceive===true&&(!s.canMark||marked);
+    if(!use) marked=s.canMark===true;
+    return use;
+  });
+  for(const [i,s] of stages.entries()) if(shared[i]||shared[i+1])
+    await s.join(shared[i],shared[i+1]?stages[i+1]:undefined,mode==='check');
+  if(mode!=='pipe') for(const [i,s] of stages.entries()) if(i&&!shared[i])
+    console.error('No shared memory between '+stages[i-1].id+' and '+s.id+'. Their batches go through the pipes');
+  return shared.map((v,i)=>i?v?'shared':'pipe':undefined);
 }
 
 export function startFrame(flags) {

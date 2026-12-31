@@ -117,10 +117,10 @@ test('native coordinator confirms depth and warm-up before accepting a trial',()
   for(const stale of [{},{batchRows:8}]) assert.throws(()=>checkPrefill(stale,1,false,16),/16 prompt rows/);
 });
 
-test('pipeline depth is an integer from 1 through 16',()=>{
+test('pipeline depth is an integer from 1 through 64',()=>{
   assert.equal(pipelineDepth(),1);
-  assert.equal(pipelineDepth(maxPipeline),16);
-  for(const bad of [0,17,1.5,'2',NaN,null]) assert.throws(()=>pipelineDepth(bad),/depth/);
+  assert.equal(pipelineDepth(maxPipeline),64);
+  for(const bad of [0,65,1.5,'2',NaN,null]) assert.throws(()=>pipelineDepth(bad),/depth/);
 });
 
 test('a lane keeps order and the first failure stops everything behind it',async()=>{
@@ -513,7 +513,7 @@ test('warm-up is limited to Windows execution and both sites check the pipeline 
     await writeFile(file,JSON.stringify(config));
     const base={config:file,tokens:'16384',execute:true,...(site==='windows'?{out:join(dir,'x.json')}:{})};
     if(site==='linux') await assert.rejects(runSite({...base,'warm-up':true}),/Only Windows/);
-    for(const bad of ['0','17','two']) await assert.rejects(runSite({...base,pipeline:bad}),/depth/);
+    for(const bad of ['0','65','two']) await assert.rejects(runSite({...base,pipeline:bad}),/depth/);
   }
 });
 

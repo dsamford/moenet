@@ -8,7 +8,9 @@ export function segmentReady(frame,owner) {
   if(frame.length!==24||frame.toString('latin1',0,4)!==(owner.strictGpu?'RDG3':'RDY2')||
      frame.readUInt32LE(4)!==owner.blocks.length||frame.readUInt32LE(8)!==contextSize(owner.context))
     throw Error('Wrong segment worker, context or version. Rebuild both native targets.');
-  const profile=frame.readUInt32LE(12),cacheBytes=Number(frame.readBigUInt64LE(16));
+  // A worker says which ends of a hand-off it can use, and only if it was offered them.
+  const announced=frame.readUInt32LE(12),handoff=announced&(owner.handoff??0);
+  const profile=announced-handoff,cacheBytes=Number(frame.readBigUInt64LE(16));
   // RDG3 bytes 13 and 14 are zero for legacy 8-row / 3-draft workers.
   const rows=owner.strictGpu?batchRows(owner.rows,owner.context):defaultRows;
   const maxDraft=gpuDraftWindow(owner.maxDraft);
@@ -18,5 +20,5 @@ export function segmentReady(frame,owner) {
   const flags=Number(owner.device==='CPU')|(owner.returnHead?2:0)|(owner.sendAhead?4:0)|(rows===defaultRows?0:rows<<8)|(history<<16);
   if(profile!==flags||!Number.isSafeInteger(cacheBytes)||cacheBytes<=0)
     throw Error('Invalid worker arithmetic, row limit or cache metadata. Rebuild the native worker.');
-  return {cacheBytes,cpuProfile:owner.strictGpu?owner.native?'native-'+owner.native.backend+'-v1':'vulkan-strict-v1':profile?cpuProfile:'automatic'};
+  return {cacheBytes,...(owner.handoff&&{handoff}),cpuProfile:owner.strictGpu?owner.native?'native-'+owner.native.backend+'-v1':'vulkan-strict-v1':profile?cpuProfile:'automatic'};
 }

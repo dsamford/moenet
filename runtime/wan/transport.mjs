@@ -15,6 +15,7 @@ import {confirmNative,nativeVariables,nativeWorker,workerSummary} from './gpu-na
 import {nanoAllocation,nanoMove,nanoWorkerSource,offersNanoExact,offersNanoSplit} from './nano-split.mjs';
 import {ownCards} from './hip-view.mjs';
 import {lanes} from './lanes.mjs';
+import {echo,handoffStdio,receives,sends,startFrame} from './handoff.mjs';
 // Also the Windows program that a WSL worker can start.
 const segmentBinary=join(gpuBin('win32'),'moenet-segment.exe');
 
@@ -66,8 +67,11 @@ function write(stream,buf) {
 }
 
 const littleEndian=endianness()==='LE';
-export function validateReply(h,reply,n) {
+export function checkReply(h,reply,n) {
   if(reply.length!==n || n<16 || n%4 || !reply.subarray(0,16).equals(h)) throw Error('Wrong expert reply or sequence');
+}
+export function validateReply(h,reply,n) {
+  checkReply(h,reply,n);
   // Check every float in place. Replies can be slices of larger pooled buffers.
   if(littleEndian&&reply.byteOffset%4===0) {
     const data=new Float32Array(reply.buffer,reply.byteOffset+16,(n-16)/4);
@@ -153,7 +157,8 @@ function openWorker(owner,model,threads,options) {
   const {interop=false,demand=false,trace=false,longCheck=false,lab=false,native,view,card,observe}=options;
   const args=workerArguments(owner,model,threads,options);
   const env=nativeEnvironment(strictGpu?device:undefined);
-  const binding=options.nanoSplit;
+  const binding=options.nanoSplit,{handoff}=options;
+  if(handoff&&!native) throw Error('A hand-off requires a native worker');
   if(binding&&(!strictGpu||!options.layerFiles||!offersNanoSplit(native)||index!==binding.index||
      (binding.exact&&(!offersNanoExact(native)||binding.move||binding.placements.some(p=>!blocks.includes(p.block))))||
      (binding.move&&blocks.at(-1)!==binding.block))) throw Error('Invalid Nano split launch');
@@ -216,7 +221,12 @@ function openWorker(owner,model,threads,options) {
   }
   else if(card) Object.assign(env,cardEnvironment(card));
   const seen=native?ownCards(env,native,view):{env};
-  const child=childProcess.spawn(exe,args,{env:seen.env,windowsHide:true,stdio:'pipe'});
+  if(handoff?.receive) seen.env.MOENET_HANDOFF_IN='1';
+  if(handoff?.send) seen.env.MOENET_HANDOFF_OUT='1';
+  const child=childProcess.spawn(exe,args,{env:seen.env,windowsHide:true,stdio:handoffStdio(handoff)});
+  // This side's copy of the bell. It belongs to the next worker.
+  const bell=handoff?.send?child.stdio[6]:undefined;
+  bell?.on('error',()=>{});
   if(strictGpu&&env.MOENET_GPU_TIMING)
     console.error('MOENET_GPU_WORKER',JSON.stringify({index,device,blocks,segments:owner.segments,pid:child.pid,
       ...(native&&{native:workerSummary(native)})}));
@@ -235,8 +245,33 @@ function openWorker(owner,model,threads,options) {
   child.on('error',e=>{diag=e.message;});
   child.stderr.on('data',b=>{diag=(diag+b).slice(-1024);if(trace)traceLog=(traceLog+b).slice(-512*1024);});
   child.stdin.on('error',e=>{diag+=' '+e.message;});
-  const read=reader(child.stdout,segment);
-  return {
+  const read=reader(child.stdout,segment),computeMs=strictGpu?600000:longCheck?300000:60000;
+  // Batches written ahead, answered in order. With a hand-off the worker before gives
+  // this one its batches, and a reply is only a header if the batch went on to the next.
+  let taking=false,next,previous,check=false;
+  // Only MSG1 can start at zero. The first such frame can be the
+  // decoder warming up. Older peers do not distinguish short
+  // warm-ups, so leave an ambiguous first pass unlabelled.
+  const opens=frame=>frame.readUInt32LE()===0x3147534d&&(frame.readUInt32LE(12)>>>16)===0&&
+    (frame.readUInt32LE(4)>1||(!owner.warmPrefix&&options.expertWarmup===false));
+  // Not `closed`, which also waits until its output has been read.
+  const silent=Promise.all([new Promise(resolve=>child.once('exit',resolve)),new Promise(resolve=>child.stderr.once('close',resolve))]);
+  // The error of a job on this worker. If the process is gone, wait for its last words.
+  // It can also have ended only because a neighbour did, which then has the reason.
+  // `from` is the neighbour that asks.
+  async function failure(cause,from) {
+    if(from||cause.code||/EOF/.test(cause.message)) {
+      await limited(silent,1000).catch(()=>{});
+      if(next&&next!==from&&/the next worker ended/.test(diag)) return next.failure(cause,worker);
+      if(taking&&previous&&previous!==from&&child.exitCode===0) return previous.failure(cause,worker);
+    }
+    const error=workerFailure(owner,cause,diag);
+    error.gpuWorker=index;
+    return error;
+  }
+  const worker={
+    id:workerName(owner),bell,failure,
+    follows(other) {previous=other;},
     pid:child.pid,
     get cacheBytes() {return metadata?.cacheBytes;},
     get nanoMemory() {return nanoMemory;},
@@ -248,7 +283,8 @@ function openWorker(owner,model,threads,options) {
         if(segment) {
           if(b.toString('latin1',0,4)!==(strictGpu?'RDG3':'RDY2')) throw Error('Rebuild the native segment worker');
           const extra=await limited(read(16),10000);
-          metadata=segmentReady(Buffer.concat([b,extra]),{blocks,context,device,strictGpu,rows,maxDraft,returnHead,sendAhead:owner.sendAhead,native});
+          metadata=segmentReady(Buffer.concat([b,extra]),{blocks,context,device,strictGpu,rows,maxDraft,returnHead,sendAhead:owner.sendAhead,native,
+            handoff:(handoff?.receive?receives:0)|(handoff?.send?sends:0)});
           // Standard error can lag briefly behind the ready frame.
           if(native) confirmNative(await limited(opened.promise,10000),device,{...native,index:seen.index});
           if(expert) await expert.check(limited);
@@ -260,24 +296,57 @@ function openWorker(owner,model,threads,options) {
           throw Error('Invalid worker readiness frame');
       } catch(cause) {throw workerFailure(owner,cause,diag);}
     },
-    async compute(frame,n) {
+    get canMark() {return profiled&&expert?.framesEnabled===true;},
+    get canReceive() {return Boolean(metadata?.handoff&receives);},
+    get canSend() {return Boolean(metadata?.handoff&sends);},
+    // Whether batches come from the worker before instead of from submit().
+    get takes() {return taking;},
+    // Once, after every worker is ready and before the first batch.
+    async join(receive,to,compare) {
+      taking=receive;next=to;check=compare;
+      next?.follows(worker);
+      const flags=(taking?receives:0)|(next?sends:0);
+      if(flags) await limited(write(child.stdin,startFrame(flags|(check?echo:0))),10000);
+    },
+    // The first batch of a request follows. A worker that gets its batches from the
+    // one before gets the mark of the stream from there as well.
+    stream(passed) {
+      const marked=profiled&&expert.begin(options.recorder,index,owner.promptTokens,passed);
+      if(passed||marked) next?.stream(true);
+    },
+    // Writes one batch, also while the worker still computes the ones before.
+    async submit(frame) {
       try {
-        // Only MSG1 can start at zero. The first such frame can be the
-        // decoder warming up. Older peers do not distinguish short
-        // warm-ups, so leave an ambiguous first pass unlabelled.
-        if(profiled&&frame.readUInt32LE()===0x3147534d&&(frame.readUInt32LE(12)>>>16)===0&&
-           (frame.readUInt32LE(4)>1||(!owner.warmPrefix&&options.expertWarmup===false)))
-          expert.begin(options.recorder,index,owner.promptTokens);
-        const reply=await limited(write(child.stdin,frame).then(()=>read(n)),strictGpu?600000:longCheck?300000:60000);
-        validateReply(frame.subarray(0,16),reply,n);
+        if(opens(frame)) worker.stream(false);
+        await limited(write(child.stdin,frame),computeMs);
+      } catch(cause) {throw await failure(cause);}
+    },
+    // The reply to the oldest batch without one. `frame` is that batch, or its header.
+    async receive(frame,n) {
+      try {
+        const head=frame.subarray(0,16);
+        const given=taking&&check?await limited(read(16+(frame.readUInt32LE(12)&0xffff)*segmentRowBytes),computeMs):undefined;
+        if(given&&!given.equals(frame)) throw Error('Hand-off changed a batch');
+        const size=next&&!check?16:n,reply=await limited(read(size),computeMs);
+        // A native worker refuses values that are not finite before it answers.
+        (native?checkReply:validateReply)(head,reply,size);
         return reply;
-      } catch(cause) {throw workerFailure(owner,cause,diag);}
+      } catch(cause) {throw await failure(cause);}
+    },
+    async compute(frame,n) {
+      await worker.submit(frame);
+      return worker.receive(frame,n);
     },
     async close() {
       expert?.finish();
+      // Nobody waits for replies any more, but with batches on their way some still
+      // come. Unread output would keep the worker from ending, so throw it away.
+      child.stdout.removeAllListeners('readable');
+      child.stdout.resume();
       await closeSegment(child,closed,2000,profiled);
     }
   };
+  return worker;
 }
 
 export async function startCluster(owners,model,threads,connect=null,peerClock=null,route=null) {
@@ -355,7 +424,7 @@ export async function startCluster(owners,model,threads,connect=null,peerClock=n
       result.catch(flow.fail);
       reply(async()=>{
         const frame=await result;
-        validateReply(raw,frame,route.returnHead?replySize(info.rows,true):info.downBytes);
+        (route.verified?checkReply:validateReply)(raw,frame,route.returnHead?replySize(info.rows,true):info.downBytes);
         // The decoder may submit its next batch as soon as this arrives.
         active--;
         await write(socket,frame);

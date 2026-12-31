@@ -20,7 +20,8 @@ import {planFlashDistributed} from './flash-placement.mjs';
 import {planPrivateFlash} from './flash-private-plan.mjs';
 import {checkFiles,hashThreads} from './flash-hash.mjs';
 import {clock,hopTracing} from './flash-hops.mjs';
-import {echo,handoffMode,handoffStdio,Neighbours,receives,sends,startFrame} from './handoff.mjs';
+import {echo,handoffMode,handoffStdio,joinStages,Neighbours,receives,sends,startFrame} from './handoff.mjs';
+export {joinStages};
 import {reader} from './transport.mjs';
 import {closeSegment,expertConfirmation,expertEnvironment,gpuTimingEnabled,nativeEnvironment} from './gpu-env.mjs';
 import {hipHelpers,hipView,ownCards} from './hip-view.mjs';
@@ -437,23 +438,6 @@ export async function openStage(bin,spec,session,d,move,signal,onExit,handoff) {
     }
   };
   return stage;
-}
-
-// Only the first worker of each shared chain reads stream marks from its parent.
-// If that worker cannot start marks, the first recorder needs its own pipe.
-// Once started, marks pass through intermediate workers even without a recorder.
-export async function joinStages(stages,mode) {
-  let marked=false;
-  const shared=stages.map((s,i)=>{
-    const use=mode!=='pipe'&&i>0&&stages[i-1].canSend===true&&s.canReceive===true&&(!s.canMark||marked);
-    if(!use) marked=s.canMark===true;
-    return use;
-  });
-  for(const [i,s] of stages.entries()) if(shared[i]||shared[i+1])
-    await s.join(shared[i],shared[i+1]?stages[i+1]:undefined,mode==='check');
-  if(mode!=='pipe') for(const [i,s] of stages.entries()) if(i&&!shared[i])
-    console.error('No shared memory between '+stages[i-1].id+' and '+s.id+'. Their batches go through the pipes');
-  return shared.map((v,i)=>i?v?'shared':'pipe':undefined);
 }
 
 // Use the local probe that matched the native worker. A route snapshot

@@ -19,6 +19,7 @@ import {limit,send} from './peer.mjs';
 import {gpuModel} from './gpu-model.mjs';
 import {launch,reader,validateReply} from './transport.mjs';
 import {gpuTimingEnabled} from './gpu-env.mjs';
+import {handoffMode,joinStages,Neighbours} from './handoff.mjs';
 import {hipHelpers,hipView} from './hip-view.mjs';
 import {confirmNanoAllocations,nanoMove,offersNanoSplit} from './nano-split.mjs';
 import {askReport,blame,frames,isBeat,isReportFrame,measureLink,packPart,packParts,readBody,readPart,readReportHeader,reportFrame} from './run-report.mjs';
@@ -79,7 +80,7 @@ async function localWorkers(manifest,site,dir,box,open,recorder,expertWarmup) {
       throw Error('Wrong MXFP4 output stage');
   }
   const workers=[],ended=[];
-  let closing;
+  let closing,neighbours;
   return {
     async start() {
       // Shard verification and the peer handshake may take long enough for
@@ -93,6 +94,10 @@ async function localWorkers(manifest,site,dir,box,open,recorder,expertWarmup) {
       if(closing) throw Error('GPU site stopped');
       const timing=gpuTimingEnabled(),started=[];
       const nanoSplitHost=layers&&local.filter(w=>offersNanoSplit(site.natives?.[w.device])).length>=2;
+      // Two native workers side by side hand their batches on through shared memory.
+      const native=o=>o!==undefined&&open===launch&&site.natives?.[o.device]!==undefined;
+      const mode=local.some((o,i)=>native(o)&&native(local[i+1]))?handoffMode():'pipe';
+      neighbours=new Neighbours(mode,(local[0].rows??defaultRows)*segmentRowBytes,local.map(o=>o.blocks[0]));
       // Start in pipeline order, but let the two GPUs load concurrently.
       // Demand mapping avoids two simultaneous whole-file prefetches.
       for(const [i,owner] of local.entries()) {
@@ -100,11 +105,11 @@ async function localWorkers(manifest,site,dir,box,open,recorder,expertWarmup) {
         const more=layers?{layerFiles:paths[i]}:{secondModel,thirdModel};
         started.push({ms:performance.now(),freeBytes:freemem()});
         // No await between two launches, or close() could miss a worker.
-        try {workers.push(open(owner,model,2,{...more,demand:local.length>1,...(site.natives?.[owner.device]&&{native:site.natives[owner.device],view:views[i]}),...(site.cards?.[owner.device]&&{card:site.cards[owner.device]}),...(tailPath&&owner===local.at(-1)&&{tailPath}),
+        try {workers.push(neighbours.launch(i,handoff=>open(owner,model,2,{...more,...(handoff&&native(owner)&&{handoff}),demand:local.length>1,...(site.natives?.[owner.device]&&{native:site.natives[owner.device],view:views[i]}),...(site.cards?.[owner.device]&&{card:site.cards[owner.device]}),...(tailPath&&owner===local.at(-1)&&{tailPath}),
           ...(nanoSplitHost&&{nanoSplitHost:true}),
           ...(site.nanoSplits?.has(owner.device)&&{nanoSplit:site.nanoSplits.get(owner.device)}),
           ...(recorder&&{observe:line=>recorder.line(owner.index,line)}),
-          ...(process.env.MOENET_EXPERT_PROFILE&&{recorder,expertWarmup,modelSha256:manifest.modelSha256})}));}
+          ...(process.env.MOENET_EXPERT_PROFILE&&{recorder,expertWarmup,modelSha256:manifest.modelSha256})})));}
         catch(e) {throw blame(e,owner.index);}
         recorder?.process(workers.at(-1).pid);
       }
@@ -119,37 +124,54 @@ async function localWorkers(manifest,site,dir,box,open,recorder,expertWarmup) {
         }));
       }));
       confirmNanoAllocations(site,local,workers,recorder);
+      if(closing) throw Error('GPU site stopped');
+      if(local.length>1&&workers.every(w=>w.join)) {
+        const paths=await joinStages(workers,mode);
+        for(const [i,path] of paths.entries()) if(path) recorder?.gpu(local[i].index,{handoff:path});
+      }
       // Long loads can race a cache replacement. Recheck before acknowledging.
       await site.afterLaunch?.();
       if(closing) throw Error('GPU site stopped');
     },
     // One queue per GPU, so a second local GPU can serve the previous frame
-    // while the first computes the next one. Order is the same on each.
+    // while the first computes the next one. Order is the same on each. A worker
+    // gets each frame as soon as its input is there, also while it still computes.
+    // Replies are matched in order.
     pipeline(flow) {
-      const queues=workers.map(()=>flow.lane());
+      const queues=workers.map(()=>({send:flow.lane(),reply:flow.lane()}));
       return (frame,onStart,trace)=>{
+        const rows=frame.readUInt32LE(12)&0xffff;
         let result=Promise.resolve(frame);
         for(const [i,worker] of workers.entries()) {
-          const input=result;
-          result=queues[i](async()=>{
+          const input=result,run=job=>blamed(local[i].index,job);
+          const size=replySize(rows,Boolean(tailPath)&&i===workers.length-1);
+          let started;
+          const sent=queues[i].send(async()=>{
             const request=await input;
-            if(i===0) onStart?.();
+            started=performance.now();
             // Each IPC span can begin inside a shared GGUF file.
             request.writeUInt32LE(local[i].blocks[0],8);
-            const size=tailPath&&i===workers.length-1?replySize((request.length-16)/segmentRowBytes,true):request.length;
-            const compute=()=>blamed(local[i].index,()=>worker.compute(request,size));
-            if(!trace) return compute();
+            // Not if the worker before has handed the frame over already.
+            if(worker.submit&&!worker.takes) await run(()=>worker.submit(request));
+            return request;
+          });
+          result=queues[i].reply(async()=>{
+            const request=await sent;
+            const output=await run(()=>worker.submit?worker.receive(request,size):worker.compute(request,size));
+            const end=performance.now(),before=ended[i];
+            ended[i]=end;
+            // The worker serves one frame at a time, so this one also waited in its pipe.
+            if(before>started) started=before;
+            if(i===0) onStart?.(started);
             // Charge each queue only after its input is available. A
             // downstream lane may have been reserved before then.
-            const started=performance.now();
-            const output=await compute();
-            const end=performance.now();
-            trace.workers.push({index:local[i].index,queueMs:milliseconds(started-trace.ready),
-              serviceMs:milliseconds(end-started),
-              // Since this worker finished the batch before.
-              ...(ended[i]!==undefined&&{idleMs:milliseconds(started-ended[i])})});
-            ended[i]=end;
-            trace.ready=end;
+            if(trace) {
+              trace.workers.push({index:local[i].index,queueMs:milliseconds(started-trace.ready),
+                serviceMs:milliseconds(end-started),
+                // Since this worker finished the batch before.
+                ...(before!==undefined&&{idleMs:milliseconds(started-before)})});
+              trace.ready=end;
+            }
             return output;
           });
         }
@@ -157,6 +179,7 @@ async function localWorkers(manifest,site,dir,box,open,recorder,expertWarmup) {
       };
     },
     close() {
+      if(!closing) neighbours?.close();
       return closing??=Promise.allSettled(workers.map(async w=>w.close()));
     }
   };
@@ -654,7 +677,7 @@ export async function connectGpuSite(manifest,site,dir,open=launch,channel,depth
     // the frames in the same order. Keep the decoder's header for the reply.
     let begun=started,dispatched=0,flushed=0,sentBytes=0,receivedBytes=0;
     const trace=recorder?{ready:started,workers:[]}:undefined;
-    const computed=local(Buffer.from(frame),timed?()=>{begun=performance.now();}:undefined,trace);
+    const computed=local(Buffer.from(frame),timed?at=>{begun=at;}:undefined,trace);
     if(timed) computed.then(()=>{dispatched=performance.now();},()=>{});
     // Sends a whole batch to one machine.
     const submit=(peer,batch)=>peer.uplink(async()=>{
@@ -770,6 +793,8 @@ export async function connectGpuSite(manifest,site,dir,open=launch,channel,depth
       } finally {checking=false;}
     },
     localPipe:true,returnHead:owners[0].returnHead===true,
+    // Every value was checked when it arrived here or by the worker that computed it.
+    verified:true,
     depth,
     async rebalance() {
       if(typeof channel?.rebalance!=='function') throw Error('GPU rebalancing was not negotiated');

@@ -47,12 +47,13 @@ function measure(device,columns,slot,groups,shared) {
   for(const [phase,rows,indices] of groups) {
     const native=indices.map(i=>gpu?.[i]);
     const allNative=native.every(timed);
-    // With a shared handoff the previous worker can start this GPU before
-    // JS begins waiting for its reply. Never learn that shorter wait as
+    // A GPU can start on a batch that is already waiting before JS has read
+    // the reply before it. With a shared handoff the previous worker can even
+    // start this GPU before JS knows of the batch. Never learn that shorter wait as
     // the cost of the work. No idle, queue or network columns enter either
     // median. Keep the native observation distinct from worker service.
     if(!indices.every(i=>timed(service[i]))||shared&&!allNative) return false;
-    const elapsed=indices.map((i,k)=>shared?Math.max(service[i],native[k]):service[i]);
+    const elapsed=indices.map((i,k)=>allNative?Math.max(service[i],native[k]):service[i]);
     device[phase].push({rows,batches:indices.length,serviceMs:spread(elapsed).p50,
       // Pair by sequence before taking the median. Service and native
       // time can have different outliers in the same request.
