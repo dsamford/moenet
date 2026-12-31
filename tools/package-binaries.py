@@ -40,7 +40,7 @@ PINNED = {
     CACHE / "linux-bundle-return/moenet-decode": "9105e1c45702eb4a2b758ca6d1b7aaf749e653067e3761fd11852f735f913a75",
     CACHE / "linux-bundle-return/moenet-vulkan-info": "6ebde4b9fd2357a011477928851447e0e0181d119211ac860036d3ee604408d0",
     # Any machine can reproduce these with runtime/backend/build-linux.sh.
-    LINUX_NATIVE / "moenet-segment-native": "40a88cbb702caa582f799eb70ab7aa588a90295725ea32e4d9b702981838fd1a",
+    LINUX_NATIVE / "moenet-segment-native": "8267994dd47f8ea8a360532fa268fe5b4589dad61e505ff3b1ef2d827430a812",
     LINUX_NATIVE / "moenet-native-check": "ac7208984842dc28c4a846dd96424d8ff0a551bd56109640720af7f5d78bba16",
     LINUX_NATIVE / "libmoenet_cpu.so": "9ec5db69fb5412b5df4448a28b0d38d3a2250012b1fa412419ce679e27a718b2",
     LINUX_NATIVE / "libmoenet_hip.so": "1fcf9fbb08851f31d3c1707769b81bba6d18c11c29ffbf736c98289ca90ba70d",
@@ -71,6 +71,7 @@ REQUIRED = {
     "docs/gpu-depth-experiments.md", "docs/gpu-telemetry.md",
     "tools/expert-report.mjs", "tools/expert-totals.mjs", "docs/expert-coordinator.md",
     "runtime/wan/resident-experts.mjs", "tools/resident-planner.mjs", "tools/resident-demand.mjs",
+    "runtime/wan/phase-costs.mjs", "runtime/wan/phase-samples.mjs",
     "runtime/wan/nano-split.mjs", "runtime/wan/nano-split-layout.mjs", "runtime/wan/expert-pool.mjs",
   "runtime/wan/flash-pools.mjs", "runtime/wan/resident-exact.mjs", "tools/resident-exact.mjs",
   "runtime/wan/hierarchical-placement.mjs",

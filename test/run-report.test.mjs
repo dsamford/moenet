@@ -753,7 +753,10 @@ test('card, processor and connection readings survive missing sources',async t=>
   line(nvidiaLine('00000000:01:00.0, 100, 50, 2000, 40, 100'));
   line(nvidiaLine('00000000:01:00.0, 300, 50, 2000, 40, 100'));
   line(nvidiaLine('00000000:01:00.0, 200, 50, 2000, 40, 100'));
-  await delay(120);
+  // Each tick awaits several filesystem reads. On a busy host the first
+  // tick can take longer than an entire fixed 120 ms sampling window.
+  const deadline=performance.now()+5000;
+  while(!sampler.cpu.length&&performance.now()<deadline) await delay(20);
   const {gpus,machine}=sampler.finish();
   sampler.close();
   assert.deepEqual(gpus[0].usedBytes,{start:100*2**20,peak:300*2**20,end:200*2**20});
