@@ -185,22 +185,28 @@ test('timing lines keep their depth 1 fields and add overlap fields only when pi
   const base=['seq','pos','rows','bytes','replyBytes','gapMs','workerMs','writeMs','replyMs','tailMs','maxGapMs','checkMs'];
   for(const depth of [1,3]) {
     delete process.env.MOENET_GPU_TIMING;
-    const lab=await deployment(t),lines=[];
+    const lab=await deployment(t),lines=[],ends=[];
+    // The route reads the clock at the end of a batch and then prints its line in the same step.
+    // So the last reading is that end, however late a busy machine resumes this test.
+    const now=performance.now.bind(performance);
+    let reading;
+    const clock=t.mock.method(performance,'now',()=>reading=now());
     const mock=t.mock.method(console,'error',(tag,data)=>{
-      if(tag==='MOENET_GPU_EXCHANGE') lines.push(JSON.parse(data));
+      if(tag!=='MOENET_GPU_EXCHANGE') return;
+      ends.push(reading);
+      lines.push(JSON.parse(data));
     });
     const listener=await startGpuListener(lab.manifest,lab.linux,lab.dir,stage({},{ms:20}));
     t.after(()=>listener.close());
     lab.windows.endpoint.port=listener.port;
     const route=await connectGpuSite(lab.manifest,lab.windows,lab.dir,stage({},{ms:10}),undefined,depth);
     t.after(()=>route.close());
-    const ends=[];
     for(const start of [0,6]) {
       route.begin(profiles.loopback);
-      for(let i=0;i<6;i+=depth) await Promise.all(Array.from({length:depth},(_,j)=>
-        route.compute(frame(start+i+j+1)).then(()=>ends.push(performance.now()))));
+      for(let i=0;i<6;i+=depth) await Promise.all(Array.from({length:depth},(_,j)=>route.compute(frame(start+i+j+1))));
     }
     mock.mock.restore();
+    clock.mock.restore();
     assert.deepEqual(lines.map(l=>l.seq),Array.from({length:12},(_,i)=>i+1));
     for(const [i,l] of lines.entries()) {
       assert.deepEqual(Object.keys(l),depth===1?base:[...base,'depth','inFlight','queueMs','cycleMs']);
@@ -218,7 +224,7 @@ test('timing lines keep their depth 1 fields and add overlap fields only when pi
       if(i%3) assert.ok(l.gapMs<0,'overlapping batches have a negative gap');
       const elapsed=l.gapMs+l.workerMs+l.writeMs+l.replyMs+l.checkMs;
       assert.ok(Math.abs(l.cycleMs-elapsed)<0.01,'one definition at every depth');
-      assert.ok(Math.abs(l.cycleMs-(ends[i]-ends[i-1]))<10);
+      assert.ok(Math.abs(l.cycleMs-(ends[i]-ends[i-1]))<0.01,'cycleMs is the time between two ends');
     }
     await route.close();
     await limit(listener.done,timeoutMs);
