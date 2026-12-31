@@ -1,3 +1,7 @@
+import {randomUUID} from 'node:crypto';
+import {mkdirSync} from 'node:fs';
+import {join,resolve} from 'node:path';
+
 // The card that the launcher checked. A llama.cpp program opens no other one, even
 // if the device numbers changed in between.
 export function cardEnvironment({name,deviceId}) {
@@ -7,6 +11,75 @@ export function cardEnvironment({name,deviceId}) {
 
 export function gpuTimingEnabled(source=process.env) {
   return source.MOENET_GPU_TIMING!=='0';
+}
+
+// Local policy on the process launching a segment. Never take paths from a
+// route or a peer, or pass the profile to qualification, MTP or the decoder.
+export function expertEnvironment({backend},source=process.env,fixedPrompt,modelSha256) {
+  if(!['cuda','hip','sycl','metal'].includes(backend)) return {};
+  const env={};
+  if(source.MOENET_EXPERT_PROFILE) {
+    // Use the validated deployment pin, never an inherited environment hint
+    // or a hash of a single shard. Standalone tools may have no pin.
+    if(modelSha256!==undefined) {
+      if(typeof modelSha256!=='string'||!/^[0-9a-f]{64}$/.test(modelSha256))
+        throw Error('Invalid expert profile model digest');
+      env.MNB_MODEL_SHA256=modelSha256;
+    }
+    for(const name of ['TIMING','PAIRS']) {
+      const key='MOENET_EXPERT_'+name,value=source[key]??'1';
+      if(value!=='0'&&value!=='1') throw Error(key+' must be 0 or 1');
+      if(value==='0') env['MNB_EXPERT_'+name]='0';
+    }
+    // Nano binds the prompt length for the lifetime of its resident workers.
+    // Flash can reuse a stage for a different length, so it supplies no hint.
+    const tokens=source.MOENET_EXPERT_PROMPT_TOKENS??(fixedPrompt===undefined?undefined:String(fixedPrompt));
+    if(tokens!==undefined) {
+      if(!/^[1-9]\d*$/.test(tokens)||Number(tokens)>1048576)
+        throw Error('Invalid MOENET_EXPERT_PROMPT_TOKENS');
+      if(fixedPrompt!==undefined&&fixedPrompt!==Number(tokens))
+        throw Error('MOENET_EXPERT_PROMPT_TOKENS differs from the fixed Nano prompt length');
+      env.MNB_EXPERT_PROMPT_TOKENS=tokens;
+    }
+    const dir=resolve(source.MOENET_EXPERT_PROFILE);
+    try {mkdirSync(dir,{recursive:true,mode:0o700});}
+    catch {throw Error('Cannot create private expert profile directory');}
+    env.MNB_EXPERT_FILE=join(dir,'expert-'+randomUUID()+'.json');
+  }
+  return env;
+}
+
+// A profiled worker flushes a bounded queue and publishes its last snapshot
+// on EOF. Only allow extra time after successful startup. Otherwise a stale
+// binary could delay cancellation while the next site waits to acquire a GPU.
+export async function closeSegment(child,exited,timeoutMs,profiled) {
+  child.stdin.end();
+  const timer=setTimeout(()=>child.kill(),profiled?30000:timeoutMs);
+  try {
+    const code=await exited;
+    // Nano closes workers with allSettled(), so a thrown error alone would
+    // leave the operator unaware of an incomplete profile. Keep it local.
+    if(profiled&&code!==0)
+      console.error('Native worker did not exit cleanly. Its expert profile may be incomplete.');
+    return code;
+  } finally {clearTimeout(timer);}
+}
+
+// stderr can arrive behind the binary ready frame. Older segments emit
+// MEMORY without confirming their switches. Fail the experiment explicitly.
+export function expertConfirmation(env) {
+  if(!env.MNB_EXPERT_FILE) return;
+  const expected='MOENET_GPU_EXPERT_OPTIONS PROFILE 1 OVERLAP 0';
+  const proof=Promise.withResolvers();
+  return {
+    observe(line) {
+      if(/^MOENET_GPU_(EXPERT_OPTIONS|MEMORY) /.test(line)) proof.resolve(line);
+    },
+    async check(limit) {
+      if(await limit(proof.promise,10000)!==expected)
+        throw Error('Rebuild the native segment and GPU library to use the requested expert options');
+    }
+  };
 }
 
 export function nativeEnvironment(strictDevice,source=process.env,platform=process.platform) {

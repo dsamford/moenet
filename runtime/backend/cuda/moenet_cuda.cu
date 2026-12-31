@@ -10,6 +10,8 @@
 #include "../tensors.hpp"
 #include "ops.cuh"
 #include "fp4.cuh"
+#define MNB_OBSERVE_CUDA 1
+#include "../expert-observer.hpp"
 #include <algorithm>
 #include <cstdio>
 #include <map>
@@ -135,6 +137,7 @@ struct mnb_segment {
     memory rm, ro;                         // recurrent: convolved inputs, read-out
     memory iq, iw, found, pick, aw, part;  // attention
     memory router, ids, idw, order, groups, n_groups, epart;
+    mutable mnb::ExpertObserver observer;
 
     ~mnb_segment() {
         if (dev) cudaStreamSynchronize(dev->stream);
@@ -216,6 +219,8 @@ struct mnb_segment {
             router = device(R * N * 4); ids = device(J * 4); idw = device(J * 4); order = device(J * 4);
             groups = device(J * sizeof(expert_group)); n_groups = device(4);
         }
+        observer.setup(d, false);
+        host += observer.host_bytes();
         for (auto &l : L) {
             if (l.l.mixer == MNB_MIXER_ATTENTION) {
                 l.key = memory(uint64_t(d.capacity) * d.head_dim * 2, state_bytes);
@@ -593,7 +598,10 @@ struct mnb_segment {
             return nullptr;
         }
         const weight &up = l.w.at("ffn_up_exps.weight"), &down = l.w.at("ffn_down_exps.weight"), &shared = l.w.at("ffn_down_shexp.weight");
+        // Only decode supplies the precomputed latent, never isolated FFN checks.
+        if (latent_ready) observer.begin(l.l.block, q_());
         const route_args a = route(l, rows);
+        if (latent_ready) observer.routes(l.l.block, ids.as<int32_t>(), rows, q_());
         group_kernel<<<1, 512, unsigned(rows * a.used) * 8, q_()>>>(a);
         cu(cudaGetLastError(), "router");
         std::vector<product> p = {{&l.w.at("ffn_up_shexp.weight"), f, nullptr, 0, &shared, h}};
@@ -602,6 +610,7 @@ struct mnb_segment {
         if (up.int8()) quantize(latent, rows, a.L);
         run({{&up, latent, nullptr, 0, &down, expert}}, rows, MAP_ROW);
         run({{&down, expert, epart.as<float>(), a.L}}, rows, MAP_JOB);
+        if (latent_ready) observer.end(l.l.block, q_());
         combine_kernel<<<rows, 256, 0, q_()>>>(a);
         cu(cudaGetLastError(), "experts");
         run({{&shared, h, y, E}, {&l.w.at("ffn_latent_up.weight"), z, more, E}}, rows);
@@ -1099,3 +1108,5 @@ MNB_EXPORT int mnb_segment_check(mnb_segment *s, const mnb_check_args *a) {
     return on(s, [&] { need(a, "invalid check"); s->check(*a); });
 }
 }
+
+MNB_EXPERT_OBSERVER_EXPORT()
