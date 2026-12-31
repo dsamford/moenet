@@ -596,8 +596,14 @@ export function render(report) {
   for(const {from,to,network:n} of links) if(n?.class) out.push('  '+from+' to '+to+': '+linkName(n.class)+', '+reasonText(n.reason)+(n.by&&n.reason!=='sites-differ'?' (decided by '+(n.by==='both'?'both sites':'site '+(n.by==='this'?from:to))+')':'')+
     (n.reason==='sites-differ'&&n.own?'. Site '+from+' says '+linkName(n.own)+' ('+reasonText(n.ownReason)+')':''));
   for(const l of links) if(l.path&&l.from<l.to) out.push('  '+l.from+' to '+l.to+': '+(l.standby?'standby connection, no activation traffic':l.path==='direct'?'direct connection':'through the coordinator'+(l.fallback?', because '+relayText(l.fallback):'')));
-  for(const {from,to,...l} of links) if(l.format) out.push('  '+from+' to '+to+': values as '+l.format+', '+f(l.sentBytes/1e6)+' MB sent, '+f(l.receivedBytes/1e6)+' MB received'+
+  for(const {from,to,...l} of links) if(l.format) out.push('  '+from+' to '+to+': '+(l.border?'activation ':'')+'values as '+l.format+', '+f(l.sentBytes/1e6)+' MB sent, '+f(l.receivedBytes/1e6)+' MB received'+
     (l.packMs||l.unpackMs?', '+f(l.packMs)+' ms packing, '+f(l.unpackMs)+' ms unpacking in all':''));
+  for(const {from,to,border:b} of links) if(b) {
+    const t=b.timing,outgoing=b.side==='first';
+    out.push('  Site '+from+' border layer '+b.layer+(outgoing?' sent to ':' received from ')+to+' (rounded): '+
+      b.phases.map(p=>p.phase+' '+p.bytes+' bytes in '+p.batches+' batches').join(', ')+
+      (t?', '+t.samples+' timed batches, '+(outgoing?f(t.routeMs)+' ms routing, '+f(t.expertsMs)+' ms experts':f(t.waitMs)+' ms waiting')+' in all':''));
+  }
   for(const l of links) if(l.format?.includes('+')) {
     const [prefill,decode]=l.format.split('+');
     if(links.some(p=>p.from===l.to&&p.to===l.from&&p.format===decode))

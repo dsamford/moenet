@@ -11,6 +11,7 @@ import {savedFlashLimits} from '../runtime/wan/flash-budget.mjs';
 import {assembleFlash,flashTimes} from './flash-auto.mjs';
 import {flashPins} from '../runtime/wan/flash-expert-pins.mjs';
 import {publicMoves} from '../runtime/wan/private-experts.mjs';
+import {siteBorders} from '../runtime/wan/border.mjs';
 
 const usage='node tools/flash-trial.mjs probe LOCAL.json --out SNAPSHOT.json [--state DIR] | layout SPLIT_DIRECTORY | audit SPLIT_DIRECTORY [--hash-threads N] | assemble SETTINGS.json COORDINATOR.json WORKER.json ... --out ROUTE.json [--relay] [--with SITE[,SITE...]] [--wan-format int8] [--lan-format float32] | plan ROUTE.json | verify ROUTE.json LOCAL.json | load ROUTE.json LOCAL.json --out NEW_REPORT.json | run ROUTE.json LOCAL.json --out NEW_REPORT.json [--state DIR] [--wait | --once] [--no-report]\n'+
   'node tools/flash-trial.mjs qualify LOCAL.json --state DIR --pci PCI_ADDRESS (offline, Linux gfx906 or a Mac with metal:0)\n'+
@@ -83,12 +84,14 @@ export async function flashTrial(args) {
     const {snapshot,options}=await load(path);
     const {plan,session}=flashRoute(snapshot,options);
     if(mode==='plan') {
+      // The first machine of a border layer also needs that layer's file.
+      const more=i=>siteBorders(session,i).first?1:0;
       const shards=plan.siteRanges.map((range,i)=>({...range,files:['flash-layout.json','MISTRAL-LICENSE.md',
         ...(!i?[flashPins.spine.file,flashPins.mtp.file]:[]),
-        ...flashPins.layers.slice(range.firstLayer-1,range.lastLayer).map(d=>d.file),
+        ...flashPins.layers.slice(range.firstLayer-1,range.lastLayer+more(i)).map(d=>d.file),
         ...(i===plan.siteRanges.length-1?[flashPins.tail.file]:[])]}));
       console.log(JSON.stringify({executionEnabled:false,fingerprint:session.fingerprint,
-        manifestSha256:session.manifestSha256,context:session.context,mtpDepth:session.mtpDepth,format:session.format,layerCounts:plan.layerCounts,expertMoves:publicMoves(plan.expertMoves),shards,
+        manifestSha256:session.manifestSha256,context:session.context,mtpDepth:session.mtpDepth,format:session.format,layerCounts:plan.layerCounts,expertMoves:publicMoves(plan.expertMoves),...(plan.borders&&{borders:publicMoves(plan.borders)}),shards,
         relay:options.relay===true,policy:plan.policy,omitted:plan.omitted,networkEstimate:plan.networkEstimate,
         devices:plan.devices.map(({id,budgetBytes,estimatedVramBytes,spareBytes,stageMs})=>
           ({id,budgetBytes,estimatedVramBytes,spareBytes,stageMs}))},null,2));
