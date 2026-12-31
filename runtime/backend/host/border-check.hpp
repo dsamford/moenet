@@ -349,12 +349,11 @@ template<class C> void run_check(C &c) {
             {"for the other border",[](std::vector<Bytes> &m){put(m[0],18,uint16_t(2));}},
             {"with another expert of the first machine",[&](std::vector<Bytes> &m){ // one product more than sent
                 const auto id=[&](size_t k){return uint32_t(get<uint16_t>(m[0].data(),header+2*k));};
-                const auto chosen=[&](uint32_t e){for(size_t k=0;k<d.experts_used;k++) if(id(k)==e) return true; return false;};
-                size_t k=0;
-                while(k<d.experts_used && std::count(last.begin(),last.end(),id(k))) k++;
-                const auto e=std::find_if(last.begin(),last.end(),[&](uint32_t e){return !chosen(e);});
-                need(k<d.experts_used && e!=last.end(),"no such expert in this row");
-                put(m[0],header+2*k,uint16_t(*e));
+                // In order, so only the missing product gives it away.
+                for(size_t k=0;k<d.experts_used;k++) for(const uint32_t e: last)
+                    if(!std::count(last.begin(),last.end(),id(k)) && (!k || e>id(k-1)) && (k+1==d.experts_used || e<id(k+1)))
+                        return put(m[0],header+2*k,uint16_t(e));
+                need(false,"no such expert in this row");
             }},
         };
         many->at_border=1;
