@@ -57,6 +57,8 @@ import {automaticWarmPrefix,flashProbe,flashRoute,flashShort,runFlashSite} from 
 import {qualifyFlashSite} from '../runtime/wan/flash-qualification.mjs';
 import {flashResident} from '../runtime/wan/flash-resident.mjs';
 import {enrolledFlashConfig,savedFlashLimits} from '../runtime/wan/flash-budget.mjs';
+import {shareProtocol} from '../runtime/wan/model-share.mjs';
+import {fetchDesk,shareModel} from './gpu-share.mjs';
 
 const enroll='moenet-enroll/1',work='moenet-worker/1',cachedWork='moenet-cache/1',observed='moenet-observe/1';
 const fresh=()=>randomBytes(16).toString('hex');
@@ -581,6 +583,13 @@ export async function startServer(opts,{modelRoot=join(home,'models','phase0'),s
   }
   const config=(r,layers=r.linuxDevices.length>2)=>({site:'windows',...budget,profile,dir,head,tls,windowsDevice,...(layers&&{layerFiles:true,...several}),linuxDevices:r.linuxDevices,
     network:{server:{bind,advertise:r.linux.advertise}}});
+  // A session that computes or loads has the link to itself. An idle loaded one doesn't need it.
+  const computing=()=>{
+    if(!running) return false;
+    const current=running==='chain'?chain?.members[0].current:live.get(running);
+    return current?.status!=='resident';
+  };
+  const desk=await fetchDesk({state,save,put,get,busy:computing,enrolled:id=>members.has(id),log});
   function status() {
     return {bind,elasticPool:1,historyTrial:2,qualitySuite:qualitySuiteVersion,...(named.length&&{bindings}),localPeers:links.peers.local,internetPeers:links.peers.internet,pin,dir,profile,...budget,...(cuda&&{coordinator:'cuda',draftKernels:draftKernels()}),
       gpuWorkers:workers,...(layerMs!==undefined&&{layerTiming:{source:opts['layer-ms']===undefined?'auto':'override',value:layerMs}}),pending:Array.from(pending.values(),p=>({...describe(p.request),ip:p.ip,expires:p.expires})),
@@ -594,6 +603,7 @@ export async function startServer(opts,{modelRoot=join(home,'models','phase0'),s
       ...(discovery.status().length&&{flashOffers:discovery.status()}),
       ...(flashRun&&{flashRun:{...flashRun}}),
       ...(pool.status()&&{flashResident:pool.status()}),
+      ...(desk.shares().length&&{shares:desk.shares()}),...(desk.describe()&&{fetch:desk.describe()}),
       ...(chain&&{chain:{machines:chain.ids,layerCounts:chain.plan.layerCounts,unused:chain.plan.unused}})};
   }
 
@@ -1007,11 +1017,13 @@ export async function startServer(opts,{modelRoot=join(home,'models','phase0'),s
     }
     const m=members.get(id);
     if(!m) throw Error('Unknown worker');
+    if(command==='fetch') return desk.command(message);
     if(command==='revoke') {
       members.delete(id);
       discovery.drop(id);
       live.get(id)?.socket.destroy();
-      await Promise.all([flash.drop(id,'revoked'),save(file,{request:m.request,revoked:true})]);
+      sharing.get(id)?.destroy();
+      await Promise.all([desk.revoke(id),flash.drop(id,'revoked'),save(file,{request:m.request,revoked:true})]);
       if(pool.owns(id)) {
         await flashTask;
         await pool.release(id);
@@ -1125,11 +1137,28 @@ export async function startServer(opts,{modelRoot=join(home,'models','phase0'),s
     await limit(once(socket,'close').catch(()=>{}),5000).catch(()=>{});
   }
 
-  async function worker(socket,read) {
+  function workerProof(socket) {
     if(!socket.authorized) throw Error('Worker certificate required');
     const peer=socket.getPeerX509Certificate();
     if(!peer?.checkHost(clientName,{subject:'never',wildcards:false})) throw Error('Wrong worker role');
-    const proof=sha(peer.raw);
+    return sha(peer.raw);
+  }
+
+  // An enrolled worker offers model files. Nothing moves until the operator of
+  // this server asks for them with fetch.
+  const sharing=new Map();
+  async function sharer(socket,read) {
+    const proof=workerProof(socket),hello=await get(read),{id}=hello;
+    if(members.get(id)?.fingerprint!==proof) throw Error('Unregistered worker');
+    if(!sharing.has(id)) {
+      sharing.set(id,socket);
+      socket.once('close',()=>sharing.delete(id));
+    }
+    await desk.session(id,socket,read,hello);
+  }
+
+  async function worker(socket,read) {
+    const proof=workerProof(socket);
     // Older peers omit the profile. That only authorizes the original IQ2 model.
     const {id,allowInference,syncOnly,profile:requested='iq2',routing,sessionVersion,resident:keep,rebalance:canReview,fullSync=false,tail=false,batch,workers:announced,layerFiles,report:offers,expertFrames:expertOffer,link:linked,formats:offeredFormats,chain:canChain,elastic:poolVersion,peerLinks:canPeer,marks:theirMarks,nanoSplit:splitOffer,nanoExact:exactOffer,nanoPrivate:privateOffer,privatePlacement:privateVersion,privatePrices:quoteOffer}=await get(read);
     const limits=peerLimits(batch),formats=peerFormats(offeredFormats);
@@ -1486,11 +1515,11 @@ export async function startServer(opts,{modelRoot=join(home,'models','phase0'),s
   // request approval only. All model bytes require a fresh authenticated
   // session AND an exact match in the locally approved certificate list.
   const listen=()=>createTls({...tlsSettings,...keys,requestCert:true,rejectUnauthorized:false,
-    ALPNProtocols:[enroll,work,cachedWork,flashAlpn,...(opts['peer-links']?[observed]:[])],handshakeTimeout:10000},socket=>{
+    ALPNProtocols:[enroll,work,cachedWork,flashAlpn,shareProtocol,...(opts['peer-links']?[observed]:[])],handshakeTimeout:10000},socket=>{
     socketOptions(socket);
     if(stopped) return socket.destroy();
     const read=reader(socket,true);
-    const session=socket.alpnProtocol===enroll?registration:[work,cachedWork].includes(socket.alpnProtocol)?worker:socket.alpnProtocol===flashAlpn?flash.worker:
+    const session=socket.alpnProtocol===enroll?registration:[work,cachedWork].includes(socket.alpnProtocol)?worker:socket.alpnProtocol===flashAlpn?flash.worker:socket.alpnProtocol===shareProtocol?sharer:
       socket.alpnProtocol===observed&&opts['peer-links']?look:null;
     if(!session) return socket.destroy();
     session(socket,read).then(()=>socket.end(),e=>{
@@ -1523,6 +1552,7 @@ export async function startServer(opts,{modelRoot=join(home,'models','phase0'),s
   async function close() {
     if(stopped) return;
     stopped=true;
+    desk.close();
     for(const p of pending.values()) p.resolve(null);
     // Let a running request hand its report to the other site first.
     const busy=[...live.values()].filter(c=>c.channel?.stop);
@@ -1584,6 +1614,17 @@ async function observePort(target,pin,keys,localPort,localAddress) {
     raw.resetAndDestroy();
     await closed;
   }
+}
+
+// Offer the files of one folder to the coordinator of an existing enrollment.
+export async function shareFolder(opts,{log=console.log,...rest}={}) {
+  const state=resolve(opts.state??defaultState);
+  await privateDir(state);
+  if(!existsSync(join(state,'site.local.json'))) throw Error('--share-model needs an approved enrollment. Use --join first');
+  const {request,host,port,pin}=await json(join(state,'enrollment.json'));
+  const named=Object.values(siteBindings(opts)),keys=await credentials(join(state,'worker-tls'),'linux');
+  return shareModel({dir:resolve(opts['share-model']),pin:opts['layout-sha256'],maxMbps:opts['max-mbps'],id:workerId(request),put,get,
+    connect:()=>dial({host,port},pin,keys,false,named.length===1?named[0]:undefined,undefined,shareProtocol)},{log,...rest});
 }
 
 // A failed request is never replayed. Reconnect only an already enrolled
