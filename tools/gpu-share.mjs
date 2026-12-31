@@ -6,6 +6,7 @@ import {readFile,unlink} from 'node:fs/promises';
 import {join,resolve} from 'node:path';
 import {setTimeout as pause} from 'node:timers/promises';
 import {askedLayout,chooseParts,fetchFiles,gb,openLayout,planFetch,serveShare,sharedLayouts,shareModels,silenceMs,speedLimit} from '../runtime/wan/model-share.mjs';
+import {isDigest} from '../runtime/wan/custom-model.mjs';
 
 const json=async file=>existsSync(file)?JSON.parse(await readFile(file,'utf8')):undefined;
 const plain=e=>String(e?.message??e).replace(/[\x00-\x1f\x7f-\x9f]/g,' ').slice(0,300);
@@ -145,7 +146,7 @@ export async function fetchDesk({state,save,put,get,busy,enrolled=()=>true,log=c
   async function session(id,socket,read,hello) {
     if(shares.has(id)) return put(socket,{accepted:false,retry:true,reason:'An earlier connection of this worker still shares a folder'});
     if(hello.share!==1||!Array.isArray(hello.models)||!hello.models.length||hello.models.length>shareModels.length+1||
-       hello.models.some(m=>typeof m?.sha256!=='string'||!/^[a-f0-9]{64}$/.test(m.sha256)||!shareModels.includes(m.model)||!Number.isSafeInteger(m.files)||m.files<1)) throw Error('Invalid offer of model files');
+       hello.models.some(m=>typeof m?.sha256!=='string'||!/^[a-f0-9]{64}$/.test(m.sha256)||(!shareModels.includes(m.model)&&!(isDigest(m.model)&&m.model===m.sha256))||!Number.isSafeInteger(m.files)||m.files<1)) throw Error('Invalid offer of model files');
     const link={socket,read},share={offers:hello.models,models:hello.models.map(({model,files})=>({model,files}))};
     shares.set(id,share);
     try {

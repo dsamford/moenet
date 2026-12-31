@@ -6,8 +6,9 @@ import {createHash,randomBytes} from 'node:crypto';
 import {link,lstat,open,statfs,unlink} from 'node:fs/promises';
 import {join} from 'node:path';
 import {limit,send} from './peer.mjs';
-import {gpuModel,gpuProfiles} from './gpu-model.mjs';
-import {layerIndex,indexName,indexText} from './layer-files.mjs';
+import {customModels,gpuModel,gpuProfiles} from './gpu-model.mjs';
+import {layerIndex,indexFile,indexName,indexText} from './layer-files.mjs';
+import {isDigest,manifestName} from './custom-model.mjs';
 import {publishSmall,readSmall,transferDirectory,transferFile} from './gpu-transfer.mjs';
 
 export const shareProtocol='moenet-share/1';
@@ -50,7 +51,7 @@ function parseFlash(raw,sha256) {
 
 function nano(profile) {
   const index=layerIndex(profile),text=indexText(profile),model=gpuModel(profile);
-  return layoutOf(profile,sha(text),indexName,text,[license,{part:'spine',file:index.spine,bytes:index.spineBytes,sha256:index.spineSha256},
+  return layoutOf(profile,sha(text),indexFile(profile),text,[license,{part:'spine',file:index.spine,bytes:index.spineBytes,sha256:index.spineSha256},
     {...model.head,part:'mtp'},...index.layers.map(l=>({...l,part:l.layer})),...(index.tail?[{...index.tail,part:'tail'}]:[])]);
 }
 
@@ -60,7 +61,8 @@ function pinOf(value) {
   return value.toLowerCase();
 }
 export function askedLayout(model,pin) {
-  if(!shareModels.includes(model)) throw Error('Expected --model '+shareModels.join(', '));
+  if(isDigest(model)&&!customModels().some(m=>m.id===model)) throw Error('Custom model '+model+' is not approved here. Get its '+manifestName+' from its owner and run model approve FILE');
+  if(!shareModels.includes(model)&&!isDigest(model)) throw Error('Expected --model '+shareModels.join(', ')+' or the digest of an approved custom model');
   if(model===flash.id) return {id:model,sha256:pinOf(pin)};
   if(pin!==undefined) throw Error('--layout-sha256 belongs to --model flash');
   return nano(model);
@@ -144,13 +146,21 @@ export async function sharedLayouts(dir,pin) {
     if(digest===pinOf(pin)) found.push(parseFlash(raw,digest));
     else throw Error(flash.file+' in this folder has SHA-256 '+digest+'. Name it with --layout-sha256 on both sites if you trust it');
   } else if(pin!==undefined) throw Error('No '+flash.file+' in '+dir);
+  // A custom model has the same names and often the same sizes as its base, so
+  // its manifest decides alone.
+  const manifest=await readSmall(join(root,manifestName));
+  if(manifest) {
+    const digest=sha(manifest);
+    if(!customModels().some(m=>m.id===digest)) throw Error('The custom model in this folder is not approved here. Run model approve '+dir);
+    found.push(nano(digest));
+  }
   const shared=[];
   for(const layout of found) {
     const have=await present(root,layout);
     // The license alone is no model, and a file two profiles share is not either.
     if(have.some(i=>!['license','mtp'].includes(layout.files[i].part))) shared.push({layout,have});
   }
-  const offer=await nanoOffer(root);
+  const offer=manifest?undefined:await nanoOffer(root);
   if(offer) shared.push(offer);
   if(!shared.length) throw Error('No complete file of a known model in '+dir);
   return {root,shared};

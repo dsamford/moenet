@@ -161,7 +161,7 @@ After the worker is ready, use a new output name. Long-output tests score facts 
 
 ## One file per layer
 
-With [layer files](layer-files.md) on both sites, a split can cut between any two routed layers across the [selected GPUs](hierarchical-placement.md), and a new worker receives only the layers assigned to it. Make them on the coordinator from the four segment files. An MXFP4 set needs 51,539,466,336 bytes more. Such sessions can also use [several machines](more-machines.md). If only a worker has the files, the coordinator can [fetch them from it](fetch-models.md).
+With [layer files](layer-files.md) on both sites, a split can cut between any two routed layers across the [selected GPUs](hierarchical-placement.md), and a new worker receives only the layers assigned to it. Make them on the coordinator from the four segment files. An MXFP4 set needs 51,539,466,336 bytes more. Such sessions can also use [several machines](more-machines.md). If only a worker has the files, the coordinator can [fetch them from it](fetch-models.md). A fine-tune of Nano runs the same way once both owners have [approved it](custom-models.md).
 
 ~~~powershell
 .\moenet.cmd layers split --profile mxfp4 --from "$env:LOCALAPPDATA\Moenet\models\phase0\chain4-mxfp4"

@@ -219,7 +219,9 @@ const partFields=object({
   platform:oneOf('win32','linux','other'),status:need(oneOf(...statuses)),
   error:failure,
   started:time,ended:time,
-  software:object({version:word,node:word,modelSha256:hash,headSha256:hash,decoderSha256:hash}),
+  software:object({version:word,node:word,modelSha256:hash,headSha256:hash,decoderSha256:hash,
+    // A fine-tune that both owners approved. Its modelSha256 is that of its manifest.
+    customModel:word,baseModel:word}),
   options:object({profile:word,context:int(maxContext),promptTokens:int(maxContext),outputCap:int(maxContext),capacity:int(maxContext),rows:int(64),pipeline:int(64),
     draftMode:word,policy:word,maxDraft:int(maxGpuDraft),returnMode:oneOf('full','head'),warmup:flag,warmPrefix:int(),resident:flag,
     request:int(),reused:flag,layerCounts:list(int(64),64)}),
@@ -242,6 +244,8 @@ export function checkPart(value) {
   if((part.site===0)!==(part.role==='coordinator')) fail('site role');
   if(part.options?.rows===0||part.options?.pipeline===0) fail('options');
   if(part.links.some(l=>l.from!==part.site||l.to===part.site)||new Set(part.links.map(l=>l.to)).size!==part.links.length) fail('links');
+  // Reports of pinned models stay exactly as they were.
+  for(const key of ['customModel','baseModel']) if(part.software?.[key]===null) delete part.software[key];
   readTables(value,part);
   if(new Set(part.gpus.map(g=>g.index)).size!==part.gpus.length) fail('gpus');
   return part;

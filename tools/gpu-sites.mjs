@@ -29,6 +29,7 @@ import {startCluster} from '../runtime/wan/transport.mjs';
 import {openDecoder,mtp} from '../runtime/wan/decoder.mjs';
 import {digest} from '../runtime/wan/layout.mjs';
 import {gpuModel,headByModel} from '../runtime/wan/gpu-model.mjs';
+import {checkCustomFile} from '../runtime/wan/custom-model.mjs';
 import {profiles} from '../runtime/wan/network.mjs';
 import {gpuPipeline} from '../runtime/wan/lanes.mjs';
 import {defaultRows,gpuWarmReserve} from '../runtime/wan/context.mjs';
@@ -238,7 +239,10 @@ export async function preflight(config,tokens,checkingOnly,cache,outputCap=stage
   }
   if(windows) {
     await stat(join(bin,decoderProgram()));
-    const verify=cache?.verify??checkFile;
+    const verify=cache?.verify??(async(path,bytes,sha256)=>{
+      await checkFile(path,bytes,sha256);
+      await checkCustomFile(plan.profile,path,sha256);
+    });
     await verify(join(config.dir,manifest.spine),manifest.spineBytes,manifest.spineSha256);
     const {head}=gpuModel(plan.profile);
     await verify(config.head,head.bytes,head.sha256);
@@ -473,7 +477,8 @@ async function siteRun(values,channel,recorder,use) {
   if(warmPrefix) for(const owner of site.owners) owner.warmPrefix=warmPrefix;
   if(recorder) {
     recorder.set({context:site.context,maxDraft:plan.maxDraft,layerCounts:plan.layerCounts??config.layerCounts});
-    recorder.software={modelSha256:plan.modelSha256,headSha256:headByModel(plan.modelSha256).sha256};
+    const {custom,name,base}=gpuModel(plan.profile);
+    recorder.software={modelSha256:plan.modelSha256,headSha256:headByModel(plan.modelSha256).sha256,...(custom&&{customModel:name,baseModel:base})};
     describeCards(recorder,{gpu,workers,owners:site.owners});
     recorder.phase='load';
   }

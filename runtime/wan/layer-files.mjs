@@ -36,7 +36,7 @@ const indexes=new Map();
 export function layerIndex(profile) {
   const model=gpuModel(profile),{id}=model;
   if(indexes.has(id)) return indexes.get(id);
-  const pins=layerHashes[id];
+  const pins=model.custom?model.layers.map(l=>[l.bytes,l.sha256]):layerHashes[id];
   if(pins?.length!==routed.length) throw Error('Profile '+id+' has no layer files');
   const [spineBytes,spineSha256]=model.files[0];
   const index={kind:'moenet-layers-v1',profile:id,modelSha256:model.sha256,modelBytes:model.bytes,license:licenseName,
@@ -47,7 +47,10 @@ export function layerIndex(profile) {
   indexes.set(id,index);
   return index;
 }
-export const indexText=profile=>JSON.stringify(layerIndex(profile),null,1)+'\n';
+// The description that lies beside the files. For a custom model it is the
+// manifest that its owner approved.
+export const indexFile=profile=>gpuModel(profile).custom?'moenet-model.json':indexName;
+export const indexText=profile=>gpuModel(profile).manifest??JSON.stringify(layerIndex(profile),null,1)+'\n';
 export const indexDigest=profile=>createHash('sha256').update(indexText(profile)).digest();
 export const isLayerIndex=manifest=>manifest?.kind==='moenet-layers-v1';
 // A worker's segments are positions in one of the two kinds of list.
