@@ -73,6 +73,31 @@ export function compileOwnerPrices(model,settings,profiles,reference) {
   return compile(model,settings,profiles,reference,undefined,undefined,validateLocalPrices);
 }
 
+const phaseKey=(rows,verifyRows)=>'phases/'+rows+'/'+verifyRows;
+
+// Keep only compiled prices after startup. A tagged phase must have been
+// observed at the requested width. Adaptive verification (zero) uses the
+// recorded mix of verification widths, never the prompt distribution.
+function compilePhases(byRows,model,settings,profiles,demand) {
+  const prefill=new Set(),verify=new Set();
+  for(const samples of demand.values()) for(const b of samples) {
+    if(b.count<(settings.minBatches??20)) continue;
+    if(b.phase==='prefill'&&(b.rows===8||b.rows===16)) prefill.add(b.rows);
+    if(b.phase==='verify') verify.add(b.rows);
+  }
+  if(!verify.size) return;
+  if(verify.size>1) verify.add(0);
+  for(const rows of prefill) for(const verifyRows of verify) {
+    const selected=new Map([...demand].map(([block,xs])=>[block,xs.filter(x=>
+      x.phase==='prefill'&&x.rows===rows||x.phase==='verify'&&(!verifyRows||x.rows===verifyRows))]));
+    const reference=[],poolSplits=[],poolPrefillSplits=[];
+    const plan=compilePrices(model,settings,profiles,selected,reference,poolSplits,poolPrefillSplits);
+    const entry={plan,bindings:settings.cards,reference,poolSplits,poolPrefillSplits};
+    byRows.set(phaseKey(rows,verifyRows),entry);
+    if(verify.size===1) byRows.set(phaseKey(rows,0),entry);
+  }
+}
+
 function compile(model,settings,profiles,reference,poolSplits,byRows,validate) {
   check(['flash','nano'].includes(model)&&keys(settings,['modelSha256','profiles','cards','links','minBatches','exact','inexact'])&&
     (settings.inexact===undefined||typeof settings.inexact==='boolean'),'settings');
@@ -92,6 +117,7 @@ function compile(model,settings,profiles,reference,poolSplits,byRows,validate) {
     const priced=compilePrices(model,settings,profiles,selected,ref);
     byRows.set(rows,{plan:validateExpertPlan(priced,model,modelSha256),reference:ref,bindings:cards});
   }
+  if(byRows) compilePhases(byRows,model,settings,profiles,demand);
   // A coordinator that has both serving widths never sends the combined
   // table. Keep an independently validated default for discovery instead
   // of failing on the size of an unused, all-width control frame.
@@ -103,11 +129,11 @@ function compile(model,settings,profiles,reference,poolSplits,byRows,validate) {
   return validate(plan,model,modelSha256);
 }
 
-function compilePrices(model,settings,profiles,demand,reference,poolSplits) {
+function compilePrices(model,settings,profiles,demand,reference,poolSplits,poolPrefillSplits) {
   const {cards,links=[],modelSha256,minBatches=20}=settings;
   const {blocks,execution,transfer,staging}=geometry(model);
   const shapes=workload(demand,minBatches),loads=blocks.map(shapes);
-  const multi=settings.exact&&loads[0].length>1;
+  const multi=(settings.exact||poolPrefillSplits)&&loads[0].length>1;
   const gen=multi&&phaseWeights(loads[0],'verify'),prompt=multi&&phaseWeights(loads[0],'prefill');
   const average=(xs,fn,w)=>w?sum(xs.map((x,k)=>fn(x)*w[k])):mean(xs,fn);
   const devices=new Map();
@@ -151,9 +177,10 @@ function compilePrices(model,settings,profiles,demand,reference,poolSplits) {
       if(xs.some(x=>!x.cuts)) continue;
       // Keep both sets of prices private until the roster is known. Send
       // exactly one price per cut, for the kernel the site will actually use.
-      const before=micros(mean(xs,x=>execution(a,x.distinct,x.jobs)));
-      const deltas=pool=>xs[0].cuts.map((_,k)=>{
-        const combined=mean(xs,x=>{
+      const before=w=>micros(average(xs,x=>execution(a,x.distinct,x.jobs),w));
+      const serial=before(gen),prefill=multi&&before(prompt);
+      const deltas=(pool,w,base)=>xs[0].cuts.map((_,k)=>{
+        const combined=average(xs,x=>{
           const part=x.cuts[k];
           const local=execution(a,x.distinct-part.distinct,x.jobs-part.jobs);
           const helper=execution(b,part.distinct,part.jobs);
@@ -162,11 +189,13 @@ function compilePrices(model,settings,profiles,demand,reference,poolSplits) {
           // that switch on the owner, so allow for a fence after each side.
           const compute=pool||model==='nano'?Math.max(local,helper):local+helper;
           return compute+copy(staging(x.rows,pool?part.jobs:undefined))+part.touch*latencyUs/1000;
-        });
-        return micros(combined)-before;
+        },w);
+        return micros(combined)-base;
       });
-      plan.splits.push({site,from,to,layer:i+1,deltaUs:deltas(false)});
-      poolSplits?.push(deltas(true));
+      plan.splits.push({site,from,to,layer:i+1,deltaUs:deltas(false,gen,serial),
+        ...(multi&&{prefillDeltaUs:deltas(false,prompt,prefill)})});
+      poolSplits?.push(deltas(true,gen,serial));
+      poolPrefillSplits?.push(deltas(true,prompt,prefill));
     }
   }
   if(settings.exact!==undefined&&settings.exact!==false) plan.exact=compileExact(model,settings,profiles,demand);
@@ -175,9 +204,15 @@ function compilePrices(model,settings,profiles,demand,reference,poolSplits) {
 
 // Hardware identity and private paths never come from the network. Never
 // apply a two-site alias to a different named machine in a multi-host plan.
-export function priceRoster(source,modelSha256,sites,{single,log=()=>{},rows}={}) {
+export function priceRoster(source,modelSha256,sites,{single,log=()=>{},rows,verifyRows,phaseCosts=false}={}) {
   if(!source) return;
-  if(source.plan.exact) source=source.byRows?.get(rows)??source;
+  const original=source;
+  const variant=phaseCosts===true&&Number.isInteger(rows)&&Number.isInteger(verifyRows)&&
+    source.byRows?.get(phaseKey(rows,verifyRows));
+  // Negotiation can remove exact support for an older worker. A local
+  // variant must never re-enable it.
+  if(variant&&!!variant.plan.exact===!!source.plan.exact) source=variant;
+  else if(source.plan.exact) source=source.byRows?.get(rows)??source;
   const {plan,bindings}=source;
   check(plan.modelSha256===modelSha256,'calibration for the active model digest');
   const selected=[],ids=new Map(),bindingIndices=[];
@@ -211,15 +246,24 @@ export function priceRoster(source,modelSha256,sites,{single,log=()=>{},rows}={}
   const splits=plan.splits.map((s,i)=>{
     const a=ids.get(s.site+'/'+s.from),b=ids.get(s.site+'/'+s.to);
     if(!source.poolSplits?.[i]||!poolPair(a,b)) return s;
-    return {...s,deltaUs:source.poolSplits[i]};
+    return {...s,deltaUs:source.poolSplits[i],...(source.poolPrefillSplits?.[i]&&{prefillDeltaUs:source.poolPrefillSplits[i]})};
   });
   const priced={...plan,cards:selected,splits:subset(splits),links:subset(plan.links??[])};
   if(plan.exact) priced.exact=selectExact(plan,selected,siteName,bindingIndices);
   // The source passed validation at compile time. A live residual may push
   // either a price or the control frame past its limit. Do not partly price it.
-  const byId=new Map(selected.map(c=>[c.site+'/'+c.id,c.us]));
+  const byId=new Map(selected.map(c=>[c.site+'/'+c.id,c]));
+  const invalid=s=>{
+    const owner=byId.get(s.site+'/'+s.from),bad=(xs,base)=>xs.some(delta=>!validResidentUs(base[s.layer-1]+delta));
+    return bad(s.deltaUs,owner.us)||owner.prefillUs&&bad(s.prefillDeltaUs??s.deltaUs,owner.prefillUs);
+  };
   if(!fitsResidentFrame(priced)||selected.some(c=>!c.us.every(validResidentUs)||c.prefillUs&&!c.prefillUs.every(validResidentUs))||
-    priced.splits.some(s=>s.deltaUs.some(delta=>!validResidentUs(byId.get(s.site+'/'+s.from)[s.layer-1]+delta)))) {
+    (priced.links??[]).some(l=>!validResidentUs(l.us)||l.prefillUs!==undefined&&!validResidentUs(l.prefillUs))||
+    priced.splits.some(invalid)) {
+    if(source===variant) {
+      log('Phase-specific prices exceed the supported range or frame. Using the original resident prices.');
+      return priceRoster(original,modelSha256,sites,{single,log,rows});
+    }
     check(!plan.exact?.fixed.length,'fixed map exceeds price or control frame range');
     log('Live expert prices exceeded the supported range. Using standard automatic placement.');
     return;
