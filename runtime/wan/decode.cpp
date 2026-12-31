@@ -428,8 +428,10 @@ struct Engine {
         split->ahead=false;
         split->first->end_ahead();
     }
+    // With `given`, the prompt is a list of token ids. It has no checkpoints and
+    // any length that fits. Otherwise `str` is the built-in text.
     void run(int k,int cap,const std::string &str,const tokens &oracle,const DraftCost &cost,const std::vector<ForcedBatch> &tape,
-             int cost_format,AheadPattern pattern) {
+             int cost_format,AheadPattern pattern,const tokens *given=nullptr) {
         const bool adaptive=k==-1,probe=k==-2,responsive=k==-5,online=k==-4||responsive,net=k==-3||online;
         const bool shadow=k==-11,ahead=k==-12,extend=k==-13;
         const bool priced=k==-10,wan=k==-6||priced,use_history=k==-9,marginal=k==-7||use_history,forced=k==-8||shadow;
@@ -451,8 +453,8 @@ struct Engine {
         audit=head!=nullptr;
         double digest_ms=0;
         digests.take(digest_ms);
-        require(k>=0 && k<=16 && cap>=2 && cap<=4096 && !str.empty() &&
-                str.size()<=moenet_native::max_prompt_bytes && str.find_first_of("\r\n")==std::string::npos,
+        require(k>=0 && k<=16 && cap>=2 && cap<=4096 && (given || (!str.empty() &&
+                str.size()<=moenet_native::max_prompt_bytes && str.find_first_of("\r\n")==std::string::npos)),
                 "invalid input");
         const bool learned=head && k>0;
         const bool gpu_steps=learned && std::getenv("MOENET_STRICT_GPU");
@@ -464,11 +466,16 @@ struct Engine {
         tokens history(llama_n_ctx(ctx));
         // Only the explicitly templated Nano instruction fixtures use control tokens.
         const bool instructed=str.rfind("[MODEL_SETTINGS]",0)==0;
-        int n=llama_tokenize(vocab,str.data(),int(str.size()),history.data(),int(history.size()),true,instructed);
+        int n;
+        if(given) {
+            require(given->size()<=history.size(),"prompt plus output cap exceeds context");
+            n=int(given->size());
+            std::copy(given->begin(),given->end(),history.begin());
+        } else n=llama_tokenize(vocab,str.data(),int(str.size()),history.data(),int(history.size()),true,instructed);
 #ifdef MOENET_FLASH
         // An explicit capacity trial takes an exact token prefix, including
         // any BOS. Never truncate normal requests or guess a byte boundary.
-        if (std::getenv("MOENET_FLASH_FILL")) {
+        if (!given && std::getenv("MOENET_FLASH_FILL")) {
             const int target=int(llama_n_ctx(ctx))-cap;
             require(target>0 && std::getenv("MOENET_PREFIX_CHECK") &&
                     target==std::stoi(std::getenv("MOENET_PREFIX_CHECK")),
@@ -485,7 +492,7 @@ struct Engine {
 #endif
         require(n>0 && n<=int(llama_n_ctx(ctx))-cap,"prompt plus output cap exceeds context or tokenization failed");
         history.resize(n);
-        const char *stage=std::getenv("MOENET_PREFIX_CHECK");
+        const char *stage=given?nullptr:std::getenv("MOENET_PREFIX_CHECK");
         if(stage) require(audit && n==std::stoi(stage),"unexpected prefix-check token count");
         std::ostringstream prefixes;
         llama_memory_t memory=llama_get_memory(ctx);
@@ -540,7 +547,7 @@ struct Engine {
 #ifdef MOENET_FLASH
         const bool timing=head && std::getenv("MOENET_GPU_TIMING");
 #else
-        const bool timing=stage && head && std::getenv("MOENET_GPU_TIMING");
+        const bool timing=(stage || given) && head && std::getenv("MOENET_GPU_TIMING");
 #endif
         if(timing) std::fprintf(stderr,"MOENET_GPU_PREFILL_MS %.3f MTP_SYNC_MS %.3f\n",first,head->sync_ms);
         if(timing && head->overlap) std::fprintf(stderr,"MOENET_GPU_MTP_OVERLAP COMMITS %d DRAIN_MS %.3f\n",
@@ -737,7 +744,10 @@ struct Engine {
         if(timing) std::fprintf(stderr,"MOENET_GPU_GENERATED %zu WALL_MS %.3f DRAFT_MS %.3f SYNC_MS %.3f\n",
             out.size(),elapsed,head->draft_ms,head->sync_ms);
         std::vector<char> text(32768);
-        const auto detokenize=[&](){return llama_detokenize(vocab,out.data(),int(out.size()),text.data(),int(text.size()),true,false);};
+        // Show markers such as [THINK] in the answer to a given prompt, but
+        // not the token that ends it. The token list keeps that one.
+        const int shown=int(out.size())-int(given && llama_vocab_is_eog(vocab,out.back()));
+        const auto detokenize=[&](){return llama_detokenize(vocab,out.data(),shown,text.data(),int(text.size()),!given,given!=nullptr);};
         int length=detokenize();
         if(length<0 && length!=INT32_MIN) {
             text.resize(size_t(-length));
@@ -777,6 +787,79 @@ struct Engine {
         std::cout<<std::dec<<"\"}"<<std::endl;
     }
 };
+
+// `moenet-decode --tokenize MODEL` turns a prompt into token ids on the CPU. It
+// loads the vocabulary only. Every input line is one piece in order:
+//   id N        one token id, checked against the vocabulary
+//   control HEX the name of one control token, such as [INST]
+//   text HEX    UTF-8 text, in which such a name is ordinary text
+// The text must come back from its tokens byte for byte.
+std::string unhex(const std::string &hex) {
+    require(!hex.empty() && hex.size()%2==0 && hex.size()<=2*size_t(moenet_native::max_prompt_bytes),"bad piece length");
+    std::string out(hex.size()/2,'\0');
+    for(size_t i=0;i<out.size();++i) {
+        unsigned value=0;
+        const auto *at=hex.data()+2*i;
+        const auto parsed=std::from_chars(at,at+2,value,16);
+        require(parsed.ec==std::errc{} && parsed.ptr==at+2,"bad piece encoding");
+        out[i]=char(value);
+    }
+    return out;
+}
+
+void tokenize_prompt(const char *file) {
+    llama_backend_init();
+    auto mp=llama_model_default_params();
+    mp.vocab_only=true;
+    std::unique_ptr<llama_model,decltype(&llama_model_free)> model(llama_model_load_from_file(file,mp),llama_model_free);
+    require(model!=nullptr,"cannot load the vocabulary");
+    const auto *vocab=llama_model_get_vocab(model.get());
+    const int n_vocab=llama_vocab_n_tokens(vocab);
+    const auto pieces=[&](const std::string &text,bool special) {
+        tokens ids(text.size()+8);
+        const int n=llama_tokenize(vocab,text.data(),int(text.size()),ids.data(),int(ids.size()),false,special);
+        require(n>=0,"tokenization failed");
+        ids.resize(n);
+        return ids;
+    };
+    tokens all;
+    std::string line;
+    while(std::getline(std::cin,line)) {
+        const auto space=line.find(' ');
+        require(space!=std::string::npos,"bad piece");
+        const std::string kind=line.substr(0,space),value=line.substr(space+1);
+        if(kind=="id") {
+            int id=-1;
+            const auto end=value.data()+value.size();
+            const auto parsed=std::from_chars(value.data(),end,id);
+            require(parsed.ec==std::errc{} && parsed.ptr==end && id>=0 && id<n_vocab,"token id outside the vocabulary");
+            all.push_back(id);
+        } else if(kind=="control") {
+            const auto ids=pieces(unhex(value),true);
+            require(ids.size()==1 && llama_vocab_is_control(vocab,ids[0]),"the model has no such control token");
+            all.push_back(ids[0]);
+        } else {
+            require(kind=="text","bad piece");
+            const auto text=unhex(value);
+            const auto ids=pieces(text,false);
+            std::string back;
+            for(const auto id:ids) {
+                char piece[4096]; // The longest token has 2,048 bytes.
+                const int n=llama_token_to_piece(vocab,id,piece,int(sizeof(piece)),0,true);
+                require(n>=0 && !llama_vocab_is_control(vocab,id),"unexpected token in the text");
+                back.append(piece,size_t(n));
+            }
+            require(back==text,"the vocabulary cannot represent this text exactly");
+            all.insert(all.end(),ids.begin(),ids.end());
+        }
+    }
+    const char *chat=llama_model_chat_template(model.get(),nullptr);
+    std::cout<<"{\"tokenizer\":1,\"vocabulary\":"<<n_vocab<<",\"chatTemplate\":\""<<std::hex<<std::setfill('0');
+    for(const char *c=chat;c && *c;++c) std::cout<<std::setw(2)<<int((unsigned char)*c);
+    std::cout<<std::dec<<"\",\"tokens\":[";
+    for(size_t i=0;i<all.size();++i) std::cout<<(i?",":"")<<all[i];
+    std::cout<<"]}"<<std::endl;
+}
 }
 
 #ifdef MOENET_FLASH
@@ -784,6 +867,14 @@ extern "C" MOENET_IMPORT int moenet_flash_width();
 #endif
 int main(int argc,char **argv) {
     try {
+        if(argc==3 && !std::strcmp(argv[1],"--tokenize")) {
+            try {tokenize_prompt(argv[2]);}
+            catch(const std::exception &e) {
+                std::cerr<<"moenet-tokenize: "<<e.what()<<std::endl;
+                return 1;
+            }
+            return 0;
+        }
         moenet_native::shader_log.start();
         require(argc==3 || argc==4,"usage: moenet-decode MODEL THREADS [MTP.gguf]");
 #ifdef MOENET_FLASH
@@ -912,6 +1003,7 @@ int main(int argc,char **argv) {
                  <<",\"pipeline\":"<<depth
                  <<",\"prefillWindowRows\":"<<tile*moenet_native::pipeline_limit(tile)
                  <<",\"batchRows\":"<<tile
+                 <<",\"promptIds\":1"
                  <<",\"coordinatorRows\":"<<wide
                  <<",\"targetMicroRows\":"<<llama_n_ubatch(ctx.get())
                  <<",\"warmup\":"<<(warmup?"true":"false")
@@ -921,7 +1013,9 @@ int main(int argc,char **argv) {
                  <<",\"reference\":"<<(head && !strict?"true":"false")<<"}"<<std::endl;
         std::string line;
         while(std::getline(std::cin,line)){
-            std::istringstream in(line);
+            // `ids K CAP ... COUNT ID...` instead of `K CAP ... TEXT`.
+            const bool listed=line.rfind("ids ",0)==0;
+            std::istringstream in(listed?line.substr(4):line);
             int k,cap;
             require(bool(in>>k>>cap),"expected K cap prompt");
             int cost_format=0;
@@ -951,6 +1045,18 @@ int main(int argc,char **argv) {
             }
             AheadPattern pattern;
             if(k==-12) require(bool(in>>pattern.first>>pattern.next) && pattern.valid(),"invalid send-ahead pattern");
+            if(listed) {
+                int count=0;
+                require(strict && head && (k>=0 || k==-6 || k==-7 || k==-9 || k==-10 || k==-12 || k==-13),
+                        "token ids require the strict GPU decoder and a free generation");
+                require(bool(in>>count) && count>0 && count<=context,"invalid prompt length");
+                tokens ids(count);
+                for(auto &t:ids) require(bool(in>>t) && t>=0 && t<engine.n_vocab,"invalid prompt token");
+                std::string rest;
+                require(!(in>>rest),"unexpected data after the prompt");
+                engine.run(k,cap,{},oracle,cost,tape,cost_format,pattern,&ids);
+                continue;
+            }
             std::string prompt;
             std::getline(in,prompt);
             require(prompt.size()>1,"missing prompt");

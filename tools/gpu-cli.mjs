@@ -53,6 +53,9 @@ const help=[
   '  run without CODE plans over all ready machines: which take part, in which order, and the layers of each. --with CODE forces one in, --without CODE leaves one out, both repeatable.',
   '  --peer-links on --server and on two workers lets those two exchange data directly. A worker that can be reached names --peer-address HOST:PORT, and --peer-listen IP:PORT if it differs. Off by default.',
   '  Every machine beside the coordinator needs layer files and this release for a session of three or more. A machine that would only slow the output stays unused, and the reason is shown.',
+  '  run CODE --prompt-file FILE [--reasoning low|high|max] --out FILE [--answer FILE] sends your own UTF-8 text as one user message in the chat format. --reasoning defaults to high.',
+  '  run CODE --prompt-ids FILE --out FILE [--answer FILE] uses token ids exactly as given, for example a whole conversation.',
+  '  Both generate until the model ends or --output-tokens (4096 by default). --tokens reserves a session size for longer prompts later. --answer NAME.json also saves the token ids.',
   '  Registered run uses memory-aware prefill with upgraded sites (up to 128 frames, 1024 joined rows).',
   '  Direct execute and older registered runs default to --pipeline '+defaultGpuPipeline+'. Both default to warm-up and --rows auto.',
   '  Drafting defaults to --draft '+defaultGpuPolicy+' in a seven-slot session, or fixed (3) with older registered workers. Release to change the rollback window.',
@@ -130,7 +133,7 @@ async function main([command,...args]) {
     '--server':['resident-experts','private-experts','private-placement','peer-links','layer-ms','wan-format','lan-format','bind-internal','bind-external','local-peer','internet-peer','no-report','backend','experts','bind','port','profile','vram-limit','model-dir','head','windows-device','state'],
     '--join':['enroll-only','peer-links','peer-address','peer-listen','bind-internal','bind-external','local-peer','internet-peer','no-report','backend','experts','port','hostname','pin','linux-devices','profile','vram-limit','model-dir','state','layers','sync-only','allow-inference'],
     '--worker':['share-model','max-mbps','layout-sha256','peer-links','peer-address','peer-listen','auto-gpus','layers','bind-internal','bind-external','local-peer','internet-peer','no-report','backend','experts','tail','full-cache','resident','cache-only','layer-ms','profile','vram-limit','model-dir','state','sync-only','allow-inference'],
-    run:['wan-format','lan-format','return','tokens','output-tokens','extended-handover','replay-prefix','out','reference','pipeline','rows','draft','warm-up','no-warm-up','with','without','state'],watch:['state'],list:['state'],stop:['state'],
+    run:['prompt-ids','prompt-file','reasoning','answer','wan-format','lan-format','return','tokens','output-tokens','extended-handover','replay-prefix','out','reference','pipeline','rows','draft','warm-up','no-warm-up','with','without','state'],watch:['state'],list:['state'],stop:['state'],
     fetch:['model','parts','model-dir','max-mbps','layout-sha256','cancel','state'],release:['state'],approve:['state'],deny:['state'],revoke:['state'],
     check:['config','tokens','output-tokens','pipeline','rows','draft'],describe:['config','tokens','output-tokens','pipeline','rows','draft'],execute:['config','tokens','output-tokens','out','reference','pipeline','rows','draft','warm-up','no-warm-up']
   };
@@ -189,6 +192,7 @@ async function main([command,...args]) {
   }
   const result=await control(state,{command,id,with:v.with?.map(x=>x.toLowerCase()),without:v.without?.map(x=>x.toLowerCase()),tokens:v.tokens&&Number(v.tokens),pipeline:v.pipeline,rows:v.rows,warmup:v['no-warm-up']?false:v['warm-up'],
     returnMode:v.return,wanFormat:v['wan-format'],lanFormat:v['lan-format'],...experiment(v.draft,v['replay-prefix']&&resolve(v['replay-prefix'])),extendedHandover:v['extended-handover'],outputTokens:v['output-tokens']===undefined?undefined:Number(v['output-tokens']),
+    promptIds:v['prompt-ids']&&resolve(v['prompt-ids']),promptFile:v['prompt-file']&&resolve(v['prompt-file']),reasoning:v.reasoning,answer:v.answer&&resolve(v.answer),
     out:v.out&&resolve(v.out),reference:v.reference&&resolve(v.reference)});
   console.log(typeof result==='string'?result:JSON.stringify(result,null,2));
 }

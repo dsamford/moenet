@@ -319,7 +319,12 @@ function decodeFormat(formats) {
 export function evidence(row,fixture,plan,owners,reference,policy=plan.draftPolicy,formats='float32') {
   const linkFormats=Array.isArray(formats)?formats:undefined;
   const linkFormat=linkFormats?linkFormats.find(f=>f!=='float32')??'float32':formats;
-  validatePrefixes(row,plan.promptTokens);
+  // An own prompt has no checkpoints and nothing to compare with. It can be
+  // shorter than the size that the session reserved.
+  const own=fixture.prompt;
+  if(own) assert.ok(row.prefixes===undefined&&!reference&&policy!=='prefix-replay'&&fixture.promptTokens<=plan.promptTokens);
+  else validatePrefixes(row,plan.promptTokens);
+  const prefillBatches=own?Math.ceil(fixture.promptTokens/plan.prefillRows):plan.prefillBatches;
   const {tokens,logitHashes,text,stop,promptTokens,k,network,steps,prefixes}=row;
   const {prefill:prefillFormat,decode:decodeFormat}=phaseFormats(linkFormat);
   const names={linkFormat,...(linkFormats?{linkFormats}:prefillFormat!==decodeFormat&&{prefillFormat,decodeFormat})};
@@ -328,7 +333,7 @@ export function evidence(row,fixture,plan,owners,reference,policy=plan.draftPoli
   if(policy==='prefix-replay') {
     assert.equal(tokens.length,plan.outputCap);
     assert.ok(row.diagnostic);
-  } else if(stop==='eog'&&(plan.outputCap>stageCap||fixture.qualityCase)) {
+  } else if(stop==='eog'&&(own||plan.outputCap>stageCap||fixture.qualityCase)) {
     assert.ok(tokens.length>0&&tokens.length<=plan.outputCap&&row.eog.includes(tokens.at(-1)));
   } else {
     assert.equal(tokens.length,plan.outputCap);
@@ -339,7 +344,7 @@ export function evidence(row,fixture,plan,owners,reference,policy=plan.draftPoli
   assert.equal(owners[0].maxDraft??mtp.width,plan.maxDraft,'GPU owners and plan disagree on rollback');
   assert.equal(logitHashes.length,tokens.length);
   const {groupPositions,groupRows,workers}=network;
-  assert.equal(groupPositions.length,plan.prefillBatches+steps.length+(ahead?row.sendAhead.discarded:0));
+  assert.equal(groupPositions.length,prefillBatches+steps.length+(ahead?row.sendAhead.discarded:0));
   assert.equal(groupRows.length,groupPositions.length);
   let i=0;
   for(let p=0;p<promptTokens;p+=plan.prefillRows,i++) {
@@ -379,6 +384,8 @@ export function evidence(row,fixture,plan,owners,reference,policy=plan.draftPoli
     headSha256:headByModel(plan.modelSha256).sha256,promptSha256:sha(fixture.inputs.check),promptTokens,coverage,prefixes,
     prefillRows:plan.prefillRows,logitHashes,predictions:tokens,diagnostic:row.diagnostic
   };
+  const kindOfPrompt=own?{kind:'moenet-own-prompt-v1',promptSha256:own.sha256,promptSource:own.source,...(own.reasoning&&{reasoning:own.reasoning}),sessionTokens:plan.promptTokens}:
+    {kind:'moenet-strict-gpu-v2',promptSha256:sha(fixture.inputs.check)};
   // References use the arithmetic of 8-row batches. Another batch size rounds
   // differently, so compare its tokens only and claim no parity either way.
   // So does a link format that rounds.
@@ -393,13 +400,13 @@ export function evidence(row,fixture,plan,owners,reference,policy=plan.draftPoli
         firstPrefixTokenDifference,tokensMatch:result.firstTokenDifference===null&&firstPrefixTokenDifference===null};
     }
   }
-  return {kind:'moenet-strict-gpu-v2',context:plan.context,strictGpu:true,modelSha256:plan.modelSha256,
+  return {...kindOfPrompt,context:plan.context,strictGpu:true,modelSha256:plan.modelSha256,
     ...(row.cudaDraftStats&&{cudaDraftStats:row.cudaDraftStats}),
-    headSha256:headByModel(plan.modelSha256).sha256,promptSha256:sha(fixture.inputs.check),promptTokens,
+    headSha256:headByModel(plan.modelSha256).sha256,promptTokens,
     ...(row.extendPolicyVersion&&{extendPolicyVersion:row.extendPolicyVersion}),
     ...(row.instructionTemplateVersion&&{instructionTemplateVersion:row.instructionTemplateVersion}),
     ...(fixture.qualityCase&&{workload:'quality-suite',qualityCase:fixture.qualityCase}),
-    ...(fixture.extended&&!fixture.qualityCase&&{workload:'extended-handover'}),prefillRows:plan.prefillRows,coverage,prefixes,tokens,logitHashes,text,stop,
+    ...(fixture.extended&&!fixture.qualityCase&&{workload:'extended-handover'}),prefillRows:plan.prefillRows,coverage,...(!own&&{prefixes,tokens,text}),logitHashes,stop,
     outputTokens:plan.outputCap,generatedTokens:tokens.length,draftMode:typeof k==='number'?'fixed':plan.draftMode,maxDraft:typeof k==='number'?k:plan.maxDraft,
     ...(policy&&{rollbackWindow:plan.maxDraft}),
     ...(adaptive&&{draftPolicy:policy??(ahead?k:'wan-v1')}),
@@ -409,7 +416,7 @@ export function evidence(row,fixture,plan,owners,reference,policy=plan.draftPoli
     decodeSweeps:steps.length,
     draftHistogram:Array.from({length:(typeof k==='number'?k:plan.maxDraft)+1},(_,d)=>steps.filter(s=>s.draft===d).length),
     steps:steps.map(({proposals,accepted,committed,trimmed,ms,targetMs,draftMs,commitMs,gaps,elapsedUs,draftUs,source,lookupUs,extendProposed,extendAccepted,batch,ahead:sent,discarded,rows,mtpDrafted},i)=>({
-      position:groupPositions[ahead?batch-1:i+plan.prefillBatches],...(ahead&&{batch,ahead:sent,discarded,rows,mtpDrafted}),proposals,accepted,committed,trimmed,
+      position:groupPositions[ahead?batch-1:i+prefillBatches],...(ahead&&{batch,ahead:sent,discarded,rows,mtpDrafted}),...(own?{drafted:proposals.length}:{proposals}),accepted,committed,trimmed,
       ...(adaptive&&!ahead&&{gaps,elapsedUs,draftUs}),...(policy==='history'&&{source,lookupUs}),
       ...(policy==='extend'&&{extendProposed,extendAccepted}),
       ms,targetMs,draftMs,commitMs})),
@@ -422,6 +429,15 @@ export function sessionWorkers(windows,linux) {
   return [...windows.map(({id,...w},i)=>({index:i,site:'windows',device:id,...w})),
     ...linux.map(({id,...w},i)=>({index:windows.length+i,site:'linux',device:id,...w}))];
 }
+
+// The answer to an own prompt goes only where the operator asked for it.
+async function saveAnswer(file,{tokens,text,stop,answer}) {
+  await writeFile(file,/\.json$/i.test(file)?JSON.stringify({tokens,text,stop})+'\n':answer,{flag:'wx',mode:0o600});
+}
+const ownFixture=(prompt,tokens,cap)=>({prompt,promptTokens:prompt.ids.length,context:stageContext(tokens,cap),cap});
+// The built-in text, one case of the quality suite or the operator's own prompt.
+const fixtureFor=(values,tokens,cap)=>values.prompt?ownFixture(values.prompt,tokens,cap):
+  values.qualityCase===undefined?stageFixture(tokens,cap,values.extendedHandover):qualityFixture(values.qualityCase,tokens,cap);
 
 export function warmupEnabled(values) {
   if(values['warm-up']&&values['no-warm-up']) throw Error('Choose one warm-up setting');
@@ -489,7 +505,7 @@ async function siteRun(values,channel,recorder,use) {
   if(returnHead&&((last&&!channel.cache)||pipeline<=1)) throw Error('Head return requires verified cache and pipelining');
   const limits={rows,depth:pipeline,draftMode,policy,returnHead,...(channel?.nanoSplit!==undefined&&{nanoSplit:channel.nanoSplit})};
   const warmup=warmupEnabled(values);
-  recorder?.set({profile:config.profile??'iq2',promptTokens:tokens,capacity,rows,pipeline,draftMode,returnMode:returnHead?'head':'full',
+  recorder?.set({profile:config.profile??'iq2',promptTokens:values.prompt?.ids.length??tokens,sessionTokens:values.prompt&&tokens,capacity,rows,pipeline,draftMode,returnMode:returnHead?'head':'full',
     warmup:windows?warmup:undefined,warmPrefix:channel.warmPrefix,resident:Boolean(channel.resident)});
   if(((!execute||!windows)&&(out||reference))||(execute&&windows&&!out))
     throw Error('Only Windows execution requires --out and accepts --reference');
@@ -498,8 +514,7 @@ async function siteRun(values,channel,recorder,use) {
     return;
   }
   if(out&&await lstat(out).catch(e=>{if(e.code!=='ENOENT') throw e;})) throw Error('Choose a new report filename');
-  const fixture=values.qualityCase===undefined?await stageFixture(tokens,outputCap,values.extendedHandover):
-    qualityFixture(values.qualityCase,tokens,outputCap);
+  const fixture=await fixtureFor(values,tokens,outputCap);
   const ref=reference?referenceFor(await json(reference),fixture,config.profile):null;
   const checked=await use.check(config,tokens,check,channel?.cache,capacity,limits),{plan,site,gpu,manifest,cuda}=checked;
   const workers=channel?.workers?sameWorkers(channel.workers,checked.workers):checked.workers;
@@ -577,15 +592,16 @@ async function siteRun(values,channel,recorder,use) {
     // each decoder. Its first real batch at position zero resets the chain.
     const {replayLab:lab}=await nanoDecoderTarget(cuda,policy==='prefix-replay'?values.replay:undefined);
     const attach=lab?(await import('../runtime/wan/replay-lab.mjs')).replayRoute(route):()=>route;
-    const inputs={check:fixture.inputs.check};
+    const inputs={check:fixture.inputs?.check??''};
     let connected,ready,activeCuda=cuda;
-    let number=0,review=channel?.review,task={out,fixture,ref,policy,replay:values.replay,linkFormat:values.linkFormat,requestedAt:channel?.requestedAt??started};
+    let number=0,review=channel?.review,task={out,answer:values.answer,fixture,ref,policy,replay:values.replay,linkFormat:values.linkFormat,requestedAt:channel?.requestedAt??started};
     while(task) {
       const reused=number>0;
       const stage=task.fixture;
       const effective=gpuPlan(tokens,remoteCards(config),config.profile,config.layerCounts,stage.cap,rows,draftMode,returnHead,localNatives(config),task.policy,siteLayers(config));
       if(effective.context!==plan.context||stage.cap>capacity) throw Error('Incompatible resident context');
-      inputs.check=stage.inputs.check;
+      const own=stage.prompt;
+      if(!own) inputs.check=stage.inputs.check;
       const k=decoderChoice(draftMode,task.policy);
       const tape=k==='prefix-replay'?await json(task.replay):undefined;
       if(k==='prefix-replay') checkReplay(tape,stage,effective,headByModel(effective.modelSha256).sha256);
@@ -614,10 +630,10 @@ async function siteRun(values,channel,recorder,use) {
         if(decoder.warmupBatches!==undefined&&decoder.warmupBatches!==hub.startupCalls)
           throw Error('Incomplete native GPU warm-up');
       }
-      recorder?.set({outputCap:stage.cap,policy:task.policy,request:(channel.completed??0)+number+1,reused});
+      recorder?.set({promptTokens:stage.promptTokens,sessionTokens:own?tokens:undefined,outputCap:stage.cap,policy:task.policy,request:(channel.completed??0)+number+1,reused});
       if(recorder) recorder.software.decoderSha256=decoder.sha256;
       route.useFormat(task.linkFormat);
-      const row=await decoder.run('check',stage.cap,k,profiles.loopback,tape,undefined,decodeFormat(task.linkFormat));
+      const row=await decoder.run('check',stage.cap,k,profiles.loopback,tape,undefined,decodeFormat(task.linkFormat),own?.ids);
       const timings={placementMs:reused?0:channel?.placementMs??null,preflightMs:reused?0:preflightDone-started,
         routeStartupMs:reused?0:connected-preflightDone,decoderReadyMs:reused&&!lab?0:ready-connected,
         warmupMs:reused?0:decoder.warmupMs,startupBatches:reused?0:hub.startupCalls,
@@ -632,18 +648,19 @@ async function siteRun(values,channel,recorder,use) {
           ...(lab&&{decoderReused:false})},
         ...(review&&{rebalance:review}),
         placement:publicNanoPlacement(channel?.placement)??null,transfer:reused?null:channel?.transfer??null,timings,rates:tape?null:gpuRates(row),
-        quality:stage.qualityCase?scoreQualityCase(stage,row):!tape&&stage.cap>stageCap?scoreHandover(stage,row):null};
+        quality:own?null:stage.qualityCase?scoreQualityCase(stage,row):!tape&&stage.cap>stageCap?scoreHandover(stage,row):null};
+      if(task.answer) await saveAnswer(task.answer,row);
       await writeFile(task.out,JSON.stringify(report)+'\n',{flag:'wx'});
       console.log({timings,workers:report.workers,residency:report.residency,rates:report.rates,placement:report.placement?.layerCounts,
         prefillRows:report.prefillRows,pipeline:report.pipeline,draftMode:report.draftMode,decodeSweeps:report.decodeSweeps,
-        draftHistogram:report.draftHistogram,warmup:report.warmup,promptTokens:tokens,generated:report.tokens?.length??0,policy:task.policy,
-        stop:row.stop,checkpoints:report.prefixes.length,localParity:report.localParity,
+        draftHistogram:report.draftHistogram,warmup:report.warmup,promptTokens:stage.promptTokens,generated:row.tokens.length,policy:task.policy,
+        stop:row.stop,checkpoints:report.prefixes?.length??null,localParity:report.localParity,
         comparison:report.comparison,recovery:report.quality?.recovery,coverage:report.quality?.coverage?.mentioned});
       if(!channel&&(report.localParity===false||report.comparison?.tokensMatch===false)) process.exitCode=2;
       if(recorder) await share('ok',{rounds:reportRounds(row.steps),result:{...(report.sendAhead&&{ahead:{pattern:report.sendAhead.pattern.join('-'),batches:row.network.targetPasses,rows:row.network.decodeRows,
         discardedBatches:report.sendAhead.discarded,discardedRows:report.sendAhead.discardedRows}}),promptTokens:row.promptTokens,outputTokens:row.tokens.length,stop:row.stop,
         firstTokenMs:row.firstTokenMs,wallMs:row.wallMs,hashMs:row.hashMs,requestMs:timings.requestMs,preflightMs:timings.preflightMs,routeStartupMs:timings.routeStartupMs,
-        decoderReadyMs:timings.decoderReadyMs,warmupMs:timings.warmupMs,checkpoints:report.prefixes.length,
+        decoderReadyMs:timings.decoderReadyMs,warmupMs:timings.warmupMs,checkpoints:report.prefixes?.length,
         localParity:report.localParity,tokensMatch:report.comparison?.tokensMatch??report.comparison?.equal,upBytes:row.network?.upBytes,downBytes:row.network?.downBytes}});
       // Keep the validated route, model weights, compiled kernels and contexts.
       // Each decoder command clears its own KV, MTP and recurrent state. The
@@ -656,10 +673,9 @@ async function siteRun(values,channel,recorder,use) {
         if(await route.rebalance()) return {reload:true,next};
         review=channel.review;
       }
-      const nextStage=next.qualityCase===undefined?await stageFixture(tokens,next['output-tokens'],next.extendedHandover):
-        qualityFixture(next.qualityCase,tokens,next['output-tokens']);
+      const nextStage=await fixtureFor(next,tokens,next['output-tokens']);
       const nextRef=next.reference?referenceFor(await json(next.reference),nextStage,config.profile):null;
-      task={out:next.out,fixture:nextStage,policy:next.policy,replay:next.replay,linkFormat:next.linkFormat,ref:nextRef,requestedAt:next.requestedAt};
+      task={out:next.out,answer:next.answer,fixture:nextStage,policy:next.policy,replay:next.replay,linkFormat:next.linkFormat,ref:nextRef,requestedAt:next.requestedAt};
     }
   } catch(error) {
     // The other site can still answer if only this one failed.

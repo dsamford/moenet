@@ -37,7 +37,8 @@ import {coordinatorRows as configuredRows} from '../runtime/wan/context.mjs';
 import {draftKernels,decoderDirectory,cudaPrefillRows,localCoordinatorRows} from '../runtime/wan/cuda-coordinator.mjs';
 import {reader} from '../runtime/wan/transport.mjs';
 import {residentSettings,checkReuse,reviewResident,chooseAfterUnload,BalanceCooldown,reviewInventory} from './gpu-benchmark.mjs';
-import {stageCap,stageContext} from './native-long.mjs';
+import {stageCap,stageContext,stages,maxStageOutput} from './native-long.mjs';
+import {loadPrompt,reserveFor} from '../runtime/wan/own-prompt.mjs';
 import {gpuPipeline,legacyPipeline,maxPipeline} from '../runtime/wan/lanes.mjs';
 import {checkWindow,prefillOffer,prefillWindow,readOffer} from '../runtime/wan/prefill-capacity.mjs';
 import {defaultRows,maxRows,maxGpuDraft,gpuWarmReserve} from '../runtime/wan/context.mjs';
@@ -496,7 +497,7 @@ export async function connectFlash({state=defaultState,config,signal,keep=true,r
   return joinFlash({state,config:assigned,snapshot,options,keep,signal,onResult,reports},hooks);
 }
 
-export async function startServer(opts,{offerWindow=prefillOffer,pipelineLimit=decoderPipelineLimit,modelRoot=join(home,'models','phase0'),sendFiles=sendLayers,sendLayer=sendLayerFiles,run=runSite,probe:probeHook,prepare=prepareCache,prepareLayers=prepareLayerCache,resolveLocal=localWorkers,marks=cardMarks,testLocal=testCards,beating,runFlash=runFlashSite,flashProbe:probeFlash=flashProbe,time=layerTime,log=console.log}={}) {
+export async function startServer(opts,{offerWindow=prefillOffer,pipelineLimit=decoderPipelineLimit,modelRoot=join(home,'models','phase0'),sendFiles=sendLayers,sendLayer=sendLayerFiles,run=runSite,probe:probeHook,prepare=prepareCache,prepareLayers=prepareLayerCache,resolveLocal=localWorkers,marks=cardMarks,testLocal=testCards,readPrompt=loadPrompt,beating,runFlash=runFlashSite,flashProbe:probeFlash=flashProbe,time=layerTime,log=console.log}={}) {
   const model=gpuModel(opts.profile),{id:profile}=model;
   const pricing=await loadResidentPricing(opts['resident-experts']);
   const nanoHistory=placementHistory(),flashHistory=placementHistory();
@@ -1020,7 +1021,9 @@ export async function startServer(opts,{offerWindow=prefillOffer,pipelineLimit=d
   }
 
   async function command(message) {
-    const {command,id,tokens,pipeline,returnMode:requestedReturn,outputTokens=stageCap}=message;
+    const {command,id,pipeline,returnMode:requestedReturn,promptIds,promptFile,reasoning,answer}=message;
+    let {tokens,outputTokens}=message;
+    const own=promptIds!==undefined||promptFile!==undefined;
     if(command==='list') return status();
     if(command==='stop') return 'Stopping registration server';
     if(stopped) throw Error('The registration server is stopping');
@@ -1037,6 +1040,7 @@ export async function startServer(opts,{offerWindow=prefillOffer,pipelineLimit=d
       if(waits) throw Error('Worker '+waits+' waits with a Flash route. End that first');
     }
     if(command==='run'&&(!id||message.with?.length||message.without?.length)) {
+      if(own) throw Error('Your own prompt needs one worker code');
       if(id) throw Error('Name one worker code, or choose machines with --with and --without');
       return runMachines(message);
     }
@@ -1092,11 +1096,26 @@ export async function startServer(opts,{offerWindow=prefillOffer,pipelineLimit=d
       return 'Releasing '+id;
     }
     if(command!=='run') throw Error('Unknown control command');
+    let prompt;
+    if(own) {
+      if(message.reference||message.replay!==undefined||message.extendedHandover||message.qualityCase!==undefined)
+        throw Error('--reference, --replay-prefix and --extended-handover need the built-in prompt');
+      for(const path of [answer,message.out]) if(path!==undefined&&existsSync(path)) throw Error('Choose new names for --out and --answer');
+      if(answer!==undefined&&answer===message.out) throw Error('--out and --answer need different files');
+      const {spine}=await json(join(dir,'manifest.json'));
+      prompt=await readPrompt({idsFile:promptIds,textFile:promptFile,reasoning},join(dir,spine));
+    } else if(reasoning!==undefined||answer!==undefined) throw Error('--reasoning and --answer need --prompt-file or --prompt-ids');
     const current=live.get(id);
+    if(own) {
+      const session=current?.session;
+      outputTokens??=Math.min(maxStageOutput,session?.capacity??maxStageOutput);
+      tokens=reserveFor(prompt.ids.length,outputTokens,stages,{asked:tokens,session:session?.tokens});
+    }
+    outputTokens??=stageCap;
     const reuse=current?.status==='resident'&&running===id;
     if(!current?.allowInference||(!reuse&&(current.status!=='ready'||running)))
       throw Error('Need an idle worker started with --allow-inference and an idle coordinator');
-    const {rows,draftMode,policy,depth,maxDepth,formats:[format],prime,task}=await settle([current],message);
+    const {rows,draftMode,policy,depth,maxDepth,formats:[format],prime,task}=await settle([current],{...message,tokens,outputTokens});
     const plan=gpuPlan(tokens,current.activeDevices?.length??m.request.linuxDevices.length,profile,current.layerCounts,outputTokens,rows,draftMode,false,[],undefined,current.layers);
     const returnMode=requestedReturn??current.session?.returnMode??'full';
     if(!['full','head'].includes(returnMode)) throw Error('Choose --return full or head');
@@ -1111,8 +1130,8 @@ export async function startServer(opts,{offerWindow=prefillOffer,pipelineLimit=d
     // request boundary, before any native frames use the new width.
     if(current.tail) current.session.returnMode=returnMode;
     current.status='starting';
-    current.start({...task,linkFormat:format});
-    return 'Starting '+id+' with '+tokens+' input tokens, '+rows+' rows per batch and up to '+depth+' batches in flight, '+overLink(current,format)+', '+(policy??draftMode)+' drafting';
+    current.start({...task,...(prompt&&{prompt,answer}),linkFormat:format});
+    return 'Starting '+id+' with '+(prompt?prompt.ids.length+' input tokens of your own in a session for up to '+tokens:tokens+' input tokens')+', '+rows+' rows per batch and up to '+depth+' batches in flight, '+overLink(current,format)+', '+(policy??draftMode)+' drafting';
   }
 
   // Plan with the free memory of both sites, as a run would.
