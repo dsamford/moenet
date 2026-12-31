@@ -7,6 +7,7 @@ import {duplexPair} from 'node:stream';
 import {mkdtempSync,rmSync,writeFileSync} from 'node:fs';
 import {tmpdir} from 'node:os';
 import {join} from 'node:path';
+import {writeListFile} from '../runtime/wan/private-list-file.mjs';
 import {limit} from '../runtime/wan/peer.mjs';
 import {reader} from '../runtime/wan/transport.mjs';
 import {frames,reportFrame} from '../runtime/wan/run-report.mjs';
@@ -15,7 +16,7 @@ import {serveFlashHop} from '../runtime/wan/flash-chain.mjs';
 import {flashRouted} from '../runtime/wan/flash-model.mjs';
 import {nativeWorker} from '../runtime/wan/gpu-native.mjs';
 import {flashFilesForSite,flashRoute,openStage} from '../runtime/wan/flash-runtime.mjs';
-import {expertBytes} from '../runtime/wan/flash-private-plan.mjs';
+import {borderExtraBytes,expertBytes} from '../runtime/wan/flash-private-plan.mjs';
 import {borderWireBytes} from '../runtime/wan/border-cost.mjs';
 import {localBorders,localMoves,newPrivateKey,privateListKind,privateSet,validatePrivateRoute} from '../runtime/wan/private-experts.mjs';
 import {borderFlags,borderLine,borderMemory,borderMeter,cardBorders,checkBorderLinks,receive,rounded,seal,siteBorders,takeFromWorker,toWorker} from '../runtime/wan/border.mjs';
@@ -37,7 +38,7 @@ const planned=(...args)=>{const r=assembled(...args);return flashRoute(r.snapsho
 function list(t,sets,own=key) {
   const dir=mkdtempSync(join(tmpdir(),'moenet-border-')),file=join(dir,'list.json');
   t.after(()=>rmSync(dir,{recursive:true,force:true}));
-  writeFileSync(file,JSON.stringify({kind:privateListKind,modelSha256:model,key:own,sets}),{mode:0o600});
+  writeListFile(file,JSON.stringify({kind:privateListKind,modelSha256:model,key:own,sets}));
   return {MOENET_EXPERT_PRIVATE:file};
 }
 
@@ -73,7 +74,7 @@ test('the plan charges a border layer to both cards and leaves every other part 
   const each=both.plan.borders[0].bytes,pair=16*2**20;
   assert.equal(each,4*expertBytes);
   assert.deepEqual(change('b/Vulkan0'),[-each,pair-each,each-pair]);
-  assert.deepEqual(change('a/Vulkan1'),[each,pair+each,-each-pair]);
+  assert.deepEqual(change('a/Vulkan1'),[each,pair+each+borderExtraBytes,-each-pair-borderExtraBytes]);
   assert.deepEqual(change('a/Vulkan0'),[0,0,0]);
   assert.deepEqual(both.plan.expertMoves,[]);
   assert.equal('borders' in plain.plan||'borders' in plain.session,false);
@@ -358,7 +359,7 @@ test('a site names its border cards only when asked',async t=>{
   const answers=async more=>{
     const [socket,b]=duplexPair(),sent=[],queue=[{offered:true},{op:'refresh',prices:1,pools:1,exact:exactPlanner,...more},{op:'stop'}];
     t.after(()=>{socket.destroy();b.destroy();});
-    await assert.rejects(receiveFlashAssignment({beat:Buffer.alloc(16),log:()=>{},config:{site:'a',coordinator:false,manifestSha256:model},id:'w',
+    await assert.rejects(receiveFlashAssignment({beat:Buffer.alloc(16),log:()=>{},config:{site:'a',coordinator:false,manifestSha256:model,peerLinks:true},id:'w',
       inventory:lab,probe:async()=>({snapshot:lab,workers}),state:import.meta.filename+'.unused',socket,read:socket,pricer:()=>undefined,
       put:async(_,m)=>{sent.push(m);},get:async()=>queue.shift()}),/Expected Flash placement/);
     return sent;

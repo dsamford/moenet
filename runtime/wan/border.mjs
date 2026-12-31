@@ -32,6 +32,14 @@ export function sessionBorders(borders,sites,format) {
 
 // Which sides a card or a whole site has in a session.
 export const siteBorders=(session,index)=>({first:session.borders?.find(b=>b.first===index),second:session.borders?.find(b=>b.second===index)});
+// A resident worker may reconnect after a failed request. A border cannot
+// move to the coordinator's relay, even for the next, independent request.
+export function requiresDirectBorder(session,index,peerLinks) {
+  const {first,second}=siteBorders(session,index);
+  if(!first&&!second) return false;
+  need(peerLinks===true,'this site needs --peer-links to share a layer');
+  return true;
+}
 export function cardBorders(session,id) {
   const index=session.sites.findIndex(s=>s.cards.some(c=>c.id===id)),{first,second}=siteBorders(session,index),cards=session.sites[index]?.cards;
   return {...(first&&cards.at(-1).id===id&&{first}),...(second&&cards[0].id===id&&{second})};
@@ -105,11 +113,31 @@ export const sendMessage=(socket,message)=>send(socket,message);
 export function borderMeter(border,side,peer) {
   const phases={prefill:{batches:0,empty:0,bytes:0},decode:{batches:0,empty:0,bytes:0}};
   return {border,side,phases,
-    add(phase,{message,products}) {const p=phases[phase];p.batches++;p.bytes+=message.length;if(!products) p.empty++;},
+    add(phase,{message,products}) {const p=phases[phase]??={batches:0,empty:0,bytes:0};p.batches++;p.bytes+=message.length;if(!products) p.empty++;},
     shared:()=>Object.entries(phases).filter(([,p])=>p.batches).map(([phase,p])=>({layer:border.layer,side,peer,phase,
       batches:p.batches,emptyPercent:rounded(100*p.empty/p.batches),bytes:rounded(p.bytes)}))};
 }
 export const rounded=v=>v===0?0:Number(v.toPrecision(2));
+
+// Native timing lines are asynchronous. Reset the totals with each resident
+// request and ignore late lines from its predecessor. A worker with both
+// roles measures outgoing computation and incoming wait on the same line.
+export function borderTiming(base) {
+  let last=base,samples=0,routeMs=0,expertsMs=0,waitMs=0;
+  return {
+    line(text,through) {
+      const m=/^MOENET_GPU_BORDER (\d+) ROUTE ([\d.]+) EXPERTS ([\d.]+) WAIT ([\d.]+)$/.exec(text);
+      if(!m) return;
+      const [seq,route,experts,wait]=m.slice(1).map(Number);
+      if(!Number.isSafeInteger(seq)||seq<=last||seq>through||![route,experts,wait].every(n=>Number.isFinite(n)&&n<=86400000)) return;
+      last=seq;samples++;routeMs+=route;expertsMs+=experts;waitMs+=wait;
+    },
+    shared(side) {
+      if(!samples) return;
+      return {samples,...(side==='first'?{routeMs:rounded(routeMs),expertsMs:rounded(expertsMs)}:{waitMs:rounded(waitMs)})};
+    }
+  };
+}
 
 const evidence={
   first:/^MOENET_BORDER FIRST LAYER (\d+) BLOCK (\d+) EXPERTS (\d+) PAYLOAD (\d+) WEIGHTS (\d+) SCRATCH (\d+) HOST (\d+)$/,

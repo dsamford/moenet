@@ -17,6 +17,7 @@ import {localPricer} from './private-prices.mjs';
 import {logHelperPressure} from '../runtime/wan/phase-costs.mjs';
 import {automaticCosts,automaticHistory} from '../runtime/wan/automatic-costs.mjs';
 import {flashGeometry} from '../runtime/wan/flash-model.mjs';
+import {requiresDirectBorder} from '../runtime/wan/border.mjs';
 
 const waitMs=3600000;
 
@@ -179,7 +180,7 @@ export function flashDiscovery({put,get,beat,beating,log,busy,pricing:prices,pri
       const {inventory,prices,pools:confirmed,exact:ack,borders,stageCosts,splitCosts}=await ask(e,{op:'refresh',...((pricing||closed)&&{prices:1}),
         ...(pools&&{pools:1}),...(negotiate&&{exact:exactPlanner}),...(shared.length&&{borders:1}),...(automatic&&{stageCosts:1,splitCosts:1})});
       for(const [site,card] of shared) if(site===e.site&&!(Array.isArray(borders)&&borders.includes(card)))
-        throw Error(site+'/'+card+' cannot share a layer with another machine. Update the site or choose another card');
+        throw Error(site+'/'+card+' cannot share a layer with another machine. Check --peer-links and the worker version or choose another card');
       // Every participant replays the planner, including peers without fixed costs of their own.
       if(stageCosts!==1) stageReady=false;
       if(stageCosts!==1||splitCosts!==1) splitReady=false;
@@ -305,7 +306,8 @@ export async function receiveFlashAssignment({config,state,id,socket,read,probe,
           throw Error('Local Flash device identity changed. Reconnect with the new inventory.');
         inventory=pools?next:legacyProbe(next);
         await put(socket,{inventory,...(msg.prices===1&&{prices:1}),...(pools&&{pools:1}),...(exact&&{exact:exactPlanner}),
-          ...(exact&&msg.borders===1&&{borders:next.devices.filter(d=>d.worker.expertPoolV1&&workers?.find(w=>w.id===d.id)?.borderV1===true).map(d=>d.id)}),
+          ...(exact&&msg.borders===1&&{borders:config.peerLinks===true?
+            next.devices.filter(d=>d.worker.expertPoolV1&&workers?.find(w=>w.id===d.id)?.borderV1===true).map(d=>d.id):[]}),
           ...(msg.stageCosts===1&&{stageCosts:1}),...(splitCosts&&{splitCosts:1})});continue;
       }
       if(msg.op==='pricePing'&&Number.isInteger(msg.ping)&&msg.ping>=1&&msg.ping<=3) {
@@ -330,6 +332,7 @@ export async function receiveFlashAssignment({config,state,id,socket,read,probe,
       const {session}=validateFlashAssignment(config,msg.pools===1?inventory:legacyProbe(inventory),msg.route,
         {fingerprint:msg.fingerprint,saveSets});
       const index=session.sites.findIndex(s=>s.id===config.site);
+      requiresDirectBorder(session,index,config.peerLinks);
       const cards=session.sites[index].cards;
       log('Local assignment '+config.site+' groups '+cards[0].first+'-'+cards.at(-1).last);
       if(config.fetchLayers===true) await ensureFlashLayers({dir:config.modelDir,session,index,signal:until,log});

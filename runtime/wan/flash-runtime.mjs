@@ -35,7 +35,7 @@ import {coordinatorFor} from './cuda-coordinator.mjs';
 import {gpuWarmReserve} from './context.mjs';
 import {flashReservationKey} from './flash-resident.mjs';
 import {limit,send} from './peer.mjs';
-import {borderFlags,borderLine,borderMemory,cardBorders,checkBorderLinks,isBorderLine,siteBorders,takeFromWorker,toWorker} from './border.mjs';
+import {borderFlags,borderLine,borderMemory,borderTiming,cardBorders,checkBorderLinks,isBorderLine,siteBorders,takeFromWorker,toWorker} from './border.mjs';
 import {listenChain,dialChain} from './chain-tls.mjs';
 import {blame} from './run-report.mjs';
 import {answerFlash,beginReport,describeDecoder,describeFlash,failedAlone,incomingFlashMemory,probeFlashPaths,reportFailure,shareFailure,shareReport} from './flash-report.mjs';
@@ -327,7 +327,7 @@ export async function openStage(bin,spec,session,d,move,signal,onExit,handoff) {
   let diag='',memory,can=0;
   // Every session counts its frames from 1, but the native worker wants numbers that
   // rise as long as it runs. It resets its state at position 0, where each one starts.
-  let base=0,last=0,observe,source,hops;
+  let base=0,last=0,observe,source,hops,timing;
   // With a hand-off the worker before starts this one, so its replies are read in order
   // from the moment that the first worker of the row gets a batch.
   // That goes on after a lost session, so the next one never gets an old reply.
@@ -351,7 +351,7 @@ export async function openStage(bin,spec,session,d,move,signal,onExit,handoff) {
       return;
     }
     if(line.startsWith('MOENET_GPU_HOP ')) {hops?.line(d.id,line);return;}
-    if(line.startsWith('MOENET_GPU_BORDER ')) return;
+    if(line.startsWith('MOENET_GPU_BORDER ')) {timing?.line(line,last);return;}
     if(isBorderLine(line)) confirmed.push(line);
     if(/^MOENET_GPU_(SHADERS|GRAPH) /.test(line)) observe?.(line);
     if(line.startsWith('MOENET_GPU_DEVICE ')) opened.resolve(line);
@@ -405,7 +405,11 @@ export async function openStage(bin,spec,session,d,move,signal,onExit,handoff) {
       if(flags) await limit(send(child.stdin,startFrame(flags|(check?echo:0))),10000);
     },
     // Workers that hand on share one number for a batch: they count the same ones.
-    begin(report,profile) {base=last;observe=report;source=profile;due.clear();},
+    begin(report,profile) {
+      base=last;observe=report;source=profile;due.clear();
+      if(sides.first||sides.second) timing=borderTiming(base);
+    },
+    borderTiming:side=>timing?.shared(side),
     // The first batch of a request follows. A worker that gets its batches from the one
     // before gets the mark of the stream from there as well, so only the first writes it.
     stream(passed) {
@@ -873,7 +877,10 @@ async function runSite(config,snapshot,options,{path,paths,preparePeers,qualific
       } else if(config.next) down=await dialChain(config.next);
       const links=await flashHandshake(session,index,up,down,...(path?[index?path.waitMs??flashWaitMs:undefined,()=>path.read,index]:[]));
       if(path?.peers) Object.assign(links,path.peers);
-      if(index&&session.borders) Object.defineProperty(links,'promptTokens',{get:()=>path?.expertTokens});
+      if(index&&session.borders) {
+        Object.defineProperty(links,'promptTokens',{get:()=>path?.expertTokens});
+        links.borderTiming=side=>stages.at(side==='first'?-1:0).borderTiming?.(side);
+      }
       if(path) path.begun=true;
       // Nobody measures a private link, so both ends keep the exact values there.
       active=path?flashLinkSession(session,path.kind):typeof session.format==='string'?session:{...session,format:'float32'};

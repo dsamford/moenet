@@ -149,7 +149,18 @@ export const reportRounds=steps=>steps.map(({draft,accepted,committed,trimmed,ms
   ({batch,draft,accepted,committed,trimmed,ms,draftMs,targetMs,commitMs,headMs,submitMs,waitMs,tailMs,syncMs,hashMs,
     ahead:ahead===undefined?undefined:Math.max(0,aheadStates.indexOf(ahead)),discarded}));
 
-const link=object({from:need(int(maxSites-1)),to:need(int(maxSites-1)),
+// Border telemetry is separate from activation bytes. Keep it optional
+// so old sessions and direct links without a shared layer stay unchanged.
+const coarse=check=>(v,at)=>{
+  const n=check(v,at);
+  return n===null?null:Number(n.toPrecision(2));
+};
+const borderSummary=object({
+  layer:positive(64),side:need(oneOf('first','second')),
+  phases:list(need(object({phase:need(oneOf('prefill','decode','unknown')),batches:positive(maxContext),bytes:need(coarse(int(1e13)))})),2),
+  timing:object({samples:positive(maxContext),routeMs:coarse(num(0)),expertsMs:coarse(num(0)),waitMs:coarse(num(0))})
+});
+const linkFields=object({from:need(int(maxSites-1)),to:need(int(maxSites-1)),
   rttMs:object({start:span,end:span}),
   startup:object({upMbps:need(num(0)),downMbps:need(num(0)),batchBytes:positive(16+16*67584)}),
   upMbps:num(0),downMbps:num(0),batchBytes:int(),
@@ -160,6 +171,17 @@ const link=object({from:need(int(maxSites-1)),to:need(int(maxSites-1)),
   // Values and headers of model frames only. A newer site can name a newer format.
   format:word,sentBytes:int(),receivedBytes:int(),packMs:num(0),unpackMs:num(0),
   tcp:object({rttMs:num(0),minRttMs:num(0),retransmits:int(),segments:int(),outOfOrder:int()})});
+function link(v,at) {
+  const clean=linkFields(v,at);
+  if(clean?.path==='direct'&&v.border!=null) {
+    const b=borderSummary(v.border,at+'.border');
+    if(!b.phases.length||new Set(b.phases.map(p=>p.phase)).size!==b.phases.length||
+       (b.phases.length>1&&b.phases.some(p=>p.phase==='unknown'))||
+       (b.side==='first'?clean.to!==clean.from+1:clean.from!==clean.to+1)) fail(at+'.border');
+    clean.border=b;
+  }
+  return clean;
+}
 const gpu=object({index:need(int(64)),device:match(/^(Vulkan\d{1,3}|CPU)$/),name:word,backend:word,path:word,experts:word,
   arch:word,driver:word,librarySha256:hash,workerSha256:hash,tested:oneOf('known','here'),firstLayer:int(64),lastLayer:int(64),layers:int(64),
   loadMs:num(0),weightBytes:int(),stateBytes:int(),scratchBytes:int(),totalBytes:int(),freeAtLaunchBytes:int(),
