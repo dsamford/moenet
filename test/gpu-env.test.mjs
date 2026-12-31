@@ -52,6 +52,18 @@ test('a llama.cpp program is told which card was checked',()=>{
   assert.throws(()=>cardEnvironment({}),/Missing GPU name/);
 });
 
+test('on Linux AMD buffers belong to the driver unless the user chose otherwise',()=>{
+  const at=(source,platform='linux')=>{
+    const {HSA_USE_SVM,HSA_USERPTR_FOR_PAGED_MEM}=nativeEnvironment(undefined,source,platform);
+    return [HSA_USE_SVM,HSA_USERPTR_FOR_PAGED_MEM];
+  };
+  assert.deepEqual(at({}),['0','0']);
+  // One of them alone would move more memory to the kind that stops the queues.
+  assert.deepEqual(at({HSA_USE_SVM:'1'}),['1',undefined]);
+  assert.deepEqual(at({HSA_USERPTR_FOR_PAGED_MEM:'1'}),[undefined,'1']);
+  assert.deepEqual(at({},'win32'),[undefined,undefined]);
+});
+
 test('a Linux coordinator on an NVIDIA card does not map card memory directly',()=>{
   const nvidia={name:'NVIDIA GeForce RTX 4090'},key='GGML_VK_DISABLE_HOST_VISIBLE_VIDMEM';
   assert.deepEqual(coordinatorEnvironment(nvidia,{},'linux'),{[key]:'1'});
