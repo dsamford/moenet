@@ -10,7 +10,7 @@ import {planFlash} from '../runtime/wan/flash-placement.mjs';
 import {rankGpuSubsets} from '../runtime/wan/elastic-placement.mjs';
 import {estimatePipeline} from '../runtime/wan/site-cost.mjs';
 import {flashPins,expertMatrixBytes} from '../runtime/wan/flash-expert-pins.mjs';
-import {flashAllocations,flashMemory,flashRoute,flashStageSpec} from '../runtime/wan/flash-runtime.mjs';
+import {flashAllocations,flashMemory,flashRoute,confineStage,flashStageSpec} from '../runtime/wan/flash-runtime.mjs';
 import {flashSession} from '../runtime/wan/flash-chain.mjs';
 import {expertRanges,runFlashExperts} from '../runtime/wan/flash-experts.mjs';
 
@@ -253,21 +253,25 @@ test('exact native launch checks each block and accounts for independent process
   assert.throws(()=>flashAllocations(local,stages,budgets),/exceed/);
 });
 
-test('each worker sees its own HIP card and all its HIP helpers, also helpers with several owners',{skip:process.platform!=='linux'},()=>{
+test('each worker sees its own HIP card and all its HIP helpers, also helpers with several owners',async()=>{
   const launch=(...args)=>{
     const {route,workers}=setup(...args),{plan,session}=flashRoute(route.snapshot,route.options);
-    return plan.devices.slice(1).map(d=>{
-      const {env,index,placed}=flashStageSpec(plan,session,d,workers,flashPins,'local');
+    // Cards without unique ids, and a native list that leaves out none.
+    const hip=workers.filter(w=>w.backend==='hip'),id=async()=>undefined;
+    const list=async(_bin,_signal,env)=>({backends:[{backend:'hip',error:null,devices:env.HIP_VISIBLE_DEVICES.split(',')
+      .map((n,index)=>({index,deviceId:hip.find(w=>w.index===+n)?.pci}))}]});
+    return Promise.all(plan.devices.slice(1).map(async d=>{
+      const {env,index,placed}=await confineStage(flashStageSpec(plan,session,d,workers,flashPins,'local'),{source:{},platform:'linux',id,list});
       // The worker finds a helper by PCI address, so its list stays as it was.
       for(const p of placed??[]) assert.ok(env.MOENET_EXPERT_ADMISSION.includes(p.backend+'/'+p.pci));
       return [env.HIP_VISIBLE_DEVICES,env.MNB_DEVICE.split(',').at(-1),index];
-    });
+    }));
   };
   // Vulkan 0, 1, 2 are HIP 5, 3, 4. Card 0 has two helpers, and card 2 helps two owners.
   const hip=['gfx1201','gfx1201','gfx1201'].map(arch=>['hip',arch]),index=id=>[5,3,4][id.slice(6)];
-  assert.deepEqual(launch(fixed,hip,index),[['3,4,5','2',2],['3,4','0',0],['4','0',0]]);
+  assert.deepEqual(await launch(fixed,hip,index),[['4,3,5','2',2],['4,3','1',1],['4','0',0]]);
   // Owner CUDA with one HIP and one SYCL helper, owner HIP with a SYCL helper, owner SYCL alone.
-  assert.deepEqual(launch(),[['0','0',0],['0','0',0],[undefined,'0',0]]);
+  assert.deepEqual(await launch(),[['0','0',0],['0','0',0],[undefined,'0',0]]);
 });
 
 // Only the compact price and policy may cross enrollment. Exercise the

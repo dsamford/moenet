@@ -51,10 +51,7 @@ test('Flash places the ten GPU lab behind one WAN hop and matches physical devic
   for(const card of local) {
     const {env,w}=flashStageSpec(plan,session,card,info.workers,flashPins,'local');
     const ordinal=Number(card.deviceId.slice(6));
-    // On Linux a HIP worker sees only its own card, as number 0.
-    const own=w.backend==='hip'&&process.platform==='linux';
-    assert.equal(env.MNB_DEVICE.split(',')[ordinal],String(own?0:w.index));
-    assert.equal(env.HIP_VISIBLE_DEVICES,own?String(w.index):undefined);
+    assert.equal(env.MNB_DEVICE.split(',')[ordinal],String(w.index));
     assert.equal(w.pci,card.pci);
     assert.equal(w.index,[2,1,0,0,5,4,3,2,1,0][ordinal]);
     assert.equal(env.MNB_HIP_EXPERT_MOVE,undefined);

@@ -148,27 +148,6 @@ export function coordinatorEnvironment({name,pciId},source=process.env,platform=
   return platform==='linux'&&nvidia&&source.MOENET_GPU_VRAM!=='0'&&!Object.hasOwn(source,key)?{[key]:'1'}:{};
 }
 
-// An AMD card has few hardware slots for compute queues, and a HIP process opens
-// queues on every card it sees. Several workers then fill each other's slots, and some
-// starts run at half speed. So a worker sees only its own card and the helper of its
-// split. HIP numbers the visible cards from 0. Someone who chose the visible cards
-// already keeps that choice. Returns the worker's variables and its new device number.
-const hipFilters=['HIP_VISIBLE_DEVICES','CUDA_VISIBLE_DEVICES','GPU_DEVICE_ORDINAL'];
-// `helpers` are the pool helpers of an expert list: {backend, pci, index}.
-export function ownCards(env,{backend,index},helpers=[],platform=process.platform) {
-  const move=env.MNB_HIP_EXPERT_MOVE?.split(','),pool=env.MNB_EXPERT_POOL_MOVE?.split(',');
-  const poolHip=pool?.[4]==='hip',listed=helpers.filter(p=>p.backend==='hip');
-  const cards=[...(backend==='hip'?[index]:[]),...(move?[Number(move[2])]:[]),...(poolHip?[Number(pool[2])]:[]),...listed.map(p=>p.index)];
-  if(!cards.length||platform!=='linux'||hipFilters.some(k=>env[k]!==undefined)) return {env,index};
-  if(!cards.every(i=>Number.isSafeInteger(i)&&i>=0)) throw Error('Invalid HIP device number');
-  const visible=[...new Set(cards)].sort((a,b)=>a-b),seen=i=>visible.indexOf(Number(i));
-  const own=backend==='hip'?seen(index):index;
-  if(move) move[2]=seen(move[2]);
-  if(poolHip) pool[2]=seen(pool[2]);
-  return {index:own,env:{...env,HIP_VISIBLE_DEVICES:visible.join(','),MNB_DEVICE:env.MNB_DEVICE.replace(/\d+$/,own),
-    ...(move&&{MNB_HIP_EXPERT_MOVE:move.join(',')}),...(pool&&{MNB_EXPERT_POOL_MOVE:pool.join(',')})}};
-}
-
 export function nativeEnvironment(strictDevice,source=process.env,platform=process.platform) {
   const env={...source};
   const windowsGpu=strictDevice!==undefined&&platform==='win32';

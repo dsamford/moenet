@@ -69,12 +69,12 @@ export function siteChoice(config) {
   return checkedWorkers(workerChoice(config,devices),config.profile);
 }
 
-// List native devices without loading a model.
-export async function nativeInventory(bin=gpuBin(),signal) {
+// List native devices without loading a model. `source` is the environment to list them in.
+export async function nativeInventory(bin=gpuBin(),signal,source=process.env) {
   signal?.throwIfAborted();
   const exe=join(bin,nativeWorker());
   if(!existsSync(exe)) throw Error('This installation has no native GPU worker. '+(process.platform==='darwin'?'Run runtime/backend/build-macos.sh':'Use --backend vulkan'));
-  const {stdout}=await promisify(execFile)(exe,['--devices'],{windowsHide:true,timeout:60000,env:nativeEnvironment(),signal});
+  const {stdout}=await promisify(execFile)(exe,['--devices'],{windowsHide:true,timeout:60000,env:nativeEnvironment(undefined,source),signal});
   const info=JSON.parse(stdout);
   if(info?.kind!=='moenet-native-info-v1'||!Array.isArray(info.backends)) throw Error('Invalid native GPU inventory');
   for(const b of info.backends) if(b?.backend==='metal') for(const d of b.devices??[]) d.deviceId='metal:'+d.index;
