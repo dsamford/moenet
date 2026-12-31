@@ -2,8 +2,17 @@
 // SPDX-License-Identifier: MIT
 #include "shim.hpp"
 
+#include <cstdio>
+#include <cstdlib>
+
 namespace msl {
 thread_local uint tensor_lane = 0;
+// MNB_EMULATE_SLOTS changes how elements are dealt to the threads, for tests.
+uint tensor_slots = std::getenv("MNB_EMULATE_SLOTS") ? std::min(128, std::max(0, std::atoi(std::getenv("MNB_EMULATE_SLOTS")))) : 32;
+void invalid_element() {
+    std::fprintf(stderr, "an invalid element of a cooperative tensor was used\n");
+    std::abort();
+}
 #include "../params.h"
 #include "../common.metal"
 #include "../baseline.metal"
@@ -20,8 +29,6 @@ thread_local uint tensor_lane = 0;
 #include "../engine.hpp"
 
 #include <atomic>
-#include <cstdio>
-#include <cstdlib>
 #include <functional>
 #include <map>
 #include <stdexcept>
@@ -136,7 +143,7 @@ const std::map<std::string, entry> &kernels() {
         K(route_score), K(route_rank), K(route_list), K(mix_experts), K(add), K(store_half), K(scores_1_2), K(scores_4_2), K(scores_1_4), K(scores_4_4),
         K(scores_1_8), K(scores_4_8), G(select_top), K(attend_dot_4), G(attend_softmax_4), K(attend_sum_4), K(attend_dot_16), G(attend_softmax_16),
         K(attend_sum_16), K(attend_dot_32), G(attend_softmax_32), K(attend_sum_32), K(head_norm), K(recur_conv), K(recur_keep), K(recur_length),
-        G(recur_update), G(product_simd_8), G(product_simd_16), G(product_tensor_4), G(product_tensor_8), G(product_tensor_16)};
+        G(recur_update), G(product_simd_8), G(product_simd_16), G(product_tensor_8), G(product_tensor_16)};
     return all;
 }
 
@@ -188,7 +195,14 @@ struct emulated : engine {
     void flush() override {}
     void wait() override {}
     void keep() override {}
-    bool tensors(uint32_t, std::string &) override { return true; }
+    // For tests: MNB_EMULATE_NO_TENSORS=ROWS[:TEXT] refuses to compile tensor operations of fewer than ROWS rows.
+    bool tensors(uint32_t fewest, std::string &why) override {
+        const char *refuse = std::getenv("MNB_EMULATE_NO_TENSORS");
+        if (!refuse || fewest >= (uint32_t) std::atoi(refuse)) return true;
+        const char *text = std::strchr(refuse, ':');
+        why = "Metal could not compile the shaders: " + first_error(text ? text + 1 : "refused by the test");
+        return false;
+    }
 };
 
 int count() { return 1; }

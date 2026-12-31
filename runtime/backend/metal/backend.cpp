@@ -10,6 +10,7 @@
 #include <cmath>
 #include <cstdarg>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <limits>
 #include <map>
@@ -93,7 +94,7 @@ struct mnb_device {
     std::unique_ptr<engine> gpu;
     std::string path, error;
     way products = way::baseline;
-    uint32_t fewest = 4;  // rows of the smallest tensor operation in use: 4, 8 or 16
+    uint32_t fewest = 8;  // rows of the smallest tensor operation in use: 8 or 16
     bool profile = false;
     int threads = 1;
     uint64_t max_alloc = 0;
@@ -118,7 +119,7 @@ struct mnb_device {
         if (by == way::tensor || (by == way::simd && rows % 8 == 0)) {  // one simdgroup per tile of 64 outputs
             const uint32_t each = rows % 16 == 0 ? 16 : rows % 8 == 0 ? 8 : 4;
             const char *name = by == way::simd ? each == 16 ? "product_simd_16" : "product_simd_8"
-                                               : each == 16 ? "product_tensor_16" : each == 8 ? "product_tensor_8" : "product_tensor_4";
+                                               : each == 16 ? "product_tensor_16" : "product_tensor_8";
             run(name, p, buffers, w.n / T * 32, rows / each, 32);
             return;
         }
@@ -267,6 +268,11 @@ struct mnb_segment {
     float *logits = nullptr, *expert_w = nullptr, *latent = nullptr, *mid = nullptr, *low = nullptr, *z = nullptr, *shared = nullptr;
     uint32_t *pick = nullptr, *ids = nullptr;
     float *gate_p = nullptr, *score_e = nullptr;
+    // Private expert counts. With MNB_EXPERT_FILE each routed block of a batch has its own
+    // part of `ids`, so that the choices outlive the block. The host reads the same memory.
+    uint32_t *chosen = nullptr;  // where `ids` starts, or null without a list
+    uint32_t chosen_rows = 0;    // rows of a finished decode that nobody has read yet
+    bool listing = false;        // on from the first read, so warm-up is never listed
     float *iq_in = nullptr, *iq = nullptr, *iw = nullptr, *ik = nullptr, *score = nullptr, *prob = nullptr, *att = nullptr;
     uint32_t *picked = nullptr;
     float *t = nullptr, *lens = nullptr, *o = nullptr, *gated = nullptr;
@@ -514,7 +520,10 @@ struct mnb_segment {
             pick = scratch.get<uint32_t>(R * d.experts, "scratch");
             gate_p = floats(R * d.experts, "scratch");
             score_e = floats(R * d.experts, "scratch");
-            ids = scratch.get<uint32_t>(std::max(pairs, R), "scratch");
+            const char *profile = std::getenv("MNB_EXPERT_FILE");
+            const bool list = profile && *profile;
+            ids = scratch.get<uint32_t>(std::max(pairs * (list ? routed_blocks() : 1), R), "scratch");
+            if (list) chosen = ids;
             expert_w = floats(pairs, "scratch");
             latent = floats(R * d.latent, "scratch");
             mid = floats(std::max(pairs, R) * d.expert_width, "scratch");
@@ -551,6 +560,8 @@ struct mnb_segment {
         need_ready();
         if (pos > d.capacity) fail("position %u is beyond the capacity %u", pos, d.capacity);
         dev->wait();
+        chosen_rows = 0;
+        if (chosen) ids = chosen;
         for (layer &l : layers) {
             if (l.desc.mixer == MNB_MIXER_ATTENTION) {
                 if (!pos) continue;  // positions at and after the end are never read before they are written
@@ -577,7 +588,7 @@ struct mnb_segment {
     // ---- computing ----
 
     uint32_t padded(uint32_t rows) const {
-        if (dev->products == way::tensor) return rows <= 4 && dev->fewest <= 4 ? 4 : rows <= 8 && dev->fewest <= 8 ? 8 : up(rows, 16);
+        if (dev->products == way::tensor) return rows <= 8 && dev->fewest <= 8 ? 8 : up(rows, 16);
         return rows <= 2 ? rows : rows <= 4 ? 4 : up(rows, 8);
     }
 
@@ -711,6 +722,34 @@ struct mnb_segment {
     void send(const float *in, float *to, size_t n) { dev->wait(); std::memcpy(to, in, n * 4); }
     void receive(const float *from, float *out, size_t n) { dev->wait(); std::memcpy(out, from, n * 4); }
 
+    size_t routed_blocks() const {
+        size_t n = 0;
+        for (const layer &l : layers) n += l.desc.ffn == MNB_FFN_ROUTED;
+        return n;
+    }
+
+    // Ids only, no times. Each decode can be read once.
+    int read_experts(mnb_expert_sink_v2_fn sink, void *context) {
+        if (!sink) {
+            if (listing || !chosen) return -1;
+            listing = true;
+            chosen_rows = 0;
+            return 0;
+        }
+        if (!chosen_rows) return -1;
+        const uint32_t rows = chosen_rows;
+        chosen_rows = 0;
+        std::vector<int32_t> row((size_t) rows * d.experts_used);
+        const uint32_t *at = chosen;
+        for (const layer &l : layers) {
+            if (l.desc.ffn != MNB_FFN_ROUTED) continue;
+            std::copy_n(at, row.size(), row.begin());
+            if (sink(context, l.desc.block, rows, d.experts_used, row.data(), -1, -1, -1)) return -1;
+            at += row.size();
+        }
+        return 0;
+    }
+
     void decode(uint32_t pos, uint32_t rows, const float *in, float *out) {
         need_ready();
         if (broken) fail("a decode failed: reset the segment first");
@@ -718,11 +757,19 @@ struct mnb_segment {
         if (pos != end) fail("position %u does not continue at %u", pos, end);
         if (!rows || rows > d.max_rows || rows > d.capacity - pos) fail("bad row count %u at position %u", rows, pos);
         broken = true;
+        chosen_rows = 0;
+        if (chosen) ids = chosen;
         const size_t n = (size_t) rows * d.width * d.streams;
         timed(nullptr);
         send(in, x, n);
-        for (layer &l : layers) { block(l, pos, rows); dev->gpu->flush(); }
+        for (layer &l : layers) {
+            block(l, pos, rows);
+            dev->gpu->flush();
+            if (listing && l.desc.ffn == MNB_FFN_ROUTED) ids += (size_t) rows * d.experts_used;
+        }
+        if (chosen) ids = chosen;
         receive(x, out, n);
+        if (listing) chosen_rows = rows;
         end = pos + rows;
         floor = std::max(floor, end > d.max_rollback ? end - d.max_rollback : 0);
         broken = false;
@@ -750,6 +797,10 @@ struct mnb_segment {
     void check(const mnb_check_args &c) {
         need_ready();
         if (!c.rows || c.rows > d.max_rows || !c.in || !c.out) fail("bad check arguments");
+        // Diagnostic kernels reuse the ID workspace. Never publish their
+        // values as an unread decode, including after a failed batch.
+        chosen_rows = 0;
+        if (chosen) ids = chosen;
         layer *l = nullptr;
         for (layer &v : layers) if (v.desc.block == c.block) l = &v;
         if (!l) fail("block %d is not in this segment", c.block);
@@ -1006,7 +1057,7 @@ static void prove(mnb_device &dev, way by) {
     experts e{K, N, 2, nullptr};
     e.data = m.get<uint8_t>(e.count * e.blob_bytes(), "test");
     uint32_t *code = m.get<uint32_t>(R * K / 4, "test"), *ids = m.get<uint32_t>(R, "test"), seed = 1;
-    float *d = m.get<float>(R * K / B, "test"), *got = m.get<float>(R * N, "test"), *want = m.get<float>(R * N, "test");
+    float *d = m.get<float>(R * K / B, "test"), *got = m.get<float>(2 * R * N, "test"), *want = m.get<float>(R * N, "test");
     auto next = [&] { seed = seed * 1664525u + 1013904223u; return seed ^ seed >> 15; };
     for (const bool ones : {true, false}) {
         dev.wait();
@@ -1024,7 +1075,7 @@ static void prove(mnb_device &dev, way by) {
             if (by == way::tensor && rows < dev.fewest) continue;
             for (const bool expert : {false, true}) {
                 dev.wait();
-                std::fill_n(got, R * N, -1.0f);
+                std::fill_n(got, 2 * R * N, -1.0f);
                 std::fill_n(want, R * N, -2.0f);
                 const acts a = expert ? row_major(code, d, K / B) : block_major(code, d, rows);
                 if (expert) {
@@ -1042,6 +1093,8 @@ static void prove(mnb_device &dev, way by) {
                     if (!std::isfinite(x)) fail("the path \"%s\" produced a nonfinite test result", path_name(by));
                     off = std::max(off, x);
                 }
+                for (uint32_t i = rows * N; i < 2 * R * N; ++i)
+                    if (got[i] != -1.0f) fail("the path \"%s\" writes beyond its result on this device (%u rows%s)", path_name(by), rows, expert ? ", experts" : "");
                 if (!(most > 0.0f) || !(off <= (ones ? 0.0f : 1e-6f * most))) fail("the path \"%s\" gives wrong results on this device (%u rows%s)", path_name(by), rows, expert ? ", experts" : "");
             }
         }
@@ -1049,7 +1102,12 @@ static void prove(mnb_device &dev, way by) {
 }
 
 // The paths that work on this device, best first. Each faster path is proved once per process.
-struct choice { std::vector<way> paths; std::string refused; uint32_t fewest = 4; };
+struct choice {
+    std::vector<way> paths;
+    std::map<std::string, std::string> refused;  // why a path is missing
+    uint32_t fewest = 8;
+    std::string note;  // why the matrix path does without its smallest tensor operations
+};
 static const choice &usable(int index) {
     static std::map<int, choice> known;
     const auto it = known.find(index);
@@ -1064,14 +1122,20 @@ static const choice &usable(int index) {
             if (w == way::tensor && !dev.gpu->tensors(dev.fewest, why)) throw failure{why};
             prove(dev, w);
             return true;
-        } catch (const failure &e) { c.refused += std::string(path_name(w)) + ": " + e.text + "\n"; }
-        catch (const std::exception &e) { c.refused += std::string(path_name(w)) + ": " + e.what() + "\n"; }
+        } catch (const failure &e) { c.refused[path_name(w)] = e.text; }
+        catch (const std::exception &e) { c.refused[path_name(w)] = e.what(); }
         return false;
     };
     bool tensor = false;
-    for (const uint32_t rows : {4u, 8u, 16u}) {
+    for (const uint32_t rows : {8u, 16u}) {
         c.fewest = dev.fewest = rows;
         if ((tensor = works(way::tensor))) break;
+        if (c.note.empty()) c.note = c.refused[path_name(way::tensor)];
+    }
+    if (!tensor) c.note.clear();
+    else {
+        c.refused.erase(path_name(way::tensor));
+        if (!c.note.empty()) c.note = "no tensor operations below " + std::to_string(c.fewest) + " rows: " + c.note;
     }
     const bool simd = works(way::simd), first = query(index).matrix_unit;
     if (tensor && first) list.push_back(way::tensor);
@@ -1160,7 +1224,10 @@ int mnb_open(const mnb_open_options *options, mnb_device **device) {
         bool found = false;
         for (const way w : list.paths)
             if (!found && (path.empty() || path == path_name(w))) { dev->products = w; found = true; }
-        if (!found) fail("this device cannot run the path \"%.40s\"%s%.300s", path.c_str(), list.refused.empty() ? "" : ". ", list.refused.c_str());
+        if (!found) {
+            const auto why = list.refused.find(path);
+            fail("this device cannot run the path \"%.40s\"%s%.300s", path.c_str(), why == list.refused.end() ? "" : ": ", why == list.refused.end() ? "" : why->second.c_str());
+        }
         dev->path = path_name(dev->products);
         dev->max_alloc = query(o.index).max_allocation;
         dev->threads = o.threads > 0 ? std::min(o.threads, 64) : (int) std::min(8u, std::max(1u, std::thread::hardware_concurrency()));
@@ -1174,6 +1241,7 @@ int mnb_open(const mnb_open_options *options, mnb_device **device) {
         dev->fewest = list.fewest;
         if (dev->products == way::tensor && !dev->gpu->tensors(dev->fewest, why)) fail("%.300s", why.c_str());
         if (dev->products != way::baseline) prove(*dev, dev->products);
+        if (dev->products == way::tensor) dev->error = list.note;  // no failure: a remark for the self-test
         *device = dev.release();
     });
 }
@@ -1214,6 +1282,9 @@ int mnb_segment_decode(mnb_segment *s, uint32_t pos, uint32_t rows, const float 
 int mnb_segment_rollback(mnb_segment *s, uint32_t pos) { return s ? guard(s->dev, [&] { s->rollback(pos); }) : -1; }
 int mnb_segment_seek(mnb_segment *s, uint32_t pos) { return s ? guard(s->dev, [&] { s->reset(pos); }) : -1; }
 int mnb_segment_warm(mnb_segment *s) { return s ? guard(s->dev, [&] { s->warm(); }) : -1; }
+MNB_EXPORT int mnb_expert_read_v2(mnb_segment *s, mnb_expert_sink_v2_fn sink, void *context) {
+    return s ? guard(s->dev, [&] { if (s->read_experts(sink, context)) fail("no expert list to read"); }) : -1;
+}
 int mnb_segment_memory(mnb_segment *s, mnb_memory *memory) {
     if (!s) return -1;
     return guard(s->dev, [&] {
