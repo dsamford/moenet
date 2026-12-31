@@ -125,6 +125,8 @@ export class PeerSite {
     const {localAddress,remoteAddress}=link.socket;
     return {id,ok:true,rttMs:link.rttMs,view:ownView({...this.site,codes:[id],localAddress,remoteAddress,rttMs:link.rttMs})};
   }
+  // A port that just served another look-up binds, but then fails to connect
+  // with EADDRNOTAVAIL. Another port helps there too.
   // A new port for each neighbour and try. Its public address is what the
   // coordinator sees, or for IPv6, where no router changes it, the own one.
   async prepare(list) {
@@ -144,7 +146,7 @@ export class PeerSite {
           this.ports.set(id,{port,localAddress:own});
           // The coordinator shares this with a neighbour only on a shared network.
           return {id,seen,own:{host:own,port}};
-        } catch(e) {if(!['EADDRINUSE','EACCES'].includes(e.code)) break;}
+        } catch(e) {if(!['EADDRINUSE','EADDRNOTAVAIL','EACCES'].includes(e.code)) break;}
       }
       return {id};
     }));
