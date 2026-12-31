@@ -40,7 +40,7 @@ PINNED = {
     CACHE / "linux-bundle-return/moenet-decode": "67b91b0de6f90f90b51f521b948cb5542c82e268a7601ea32b0849a90d44674b",
     CACHE / "linux-bundle-return/moenet-vulkan-info": "6ebde4b9fd2357a011477928851447e0e0181d119211ac860036d3ee604408d0",
     # Any machine can reproduce these with runtime/backend/build-linux.sh.
-    LINUX_NATIVE / "moenet-segment-native": "00020d10418bff68d729719f60d57f1bfca0dd4de40f1b1512d9ca762ab527c9",
+    LINUX_NATIVE / "moenet-segment-native": "8a2390306bccfbd4bb121380d5d4b91a247a99d4b5bd2291049643fac58fe75f",
     LINUX_NATIVE / "moenet-native-check": "a33b037b41bbeb3fc3d2f8df3ec7ca3dab660fdd8d6be1140cfd39c943831aea",
     LINUX_NATIVE / "libmoenet_cpu.so": "729f9219c01663eb5930112d8c3f8c8aa06fe7d474d7c924e72b5e2cc5559738",
     LINUX_NATIVE / "libmoenet_hip.so": "88dec03f91bfb08826088a84b2f82bda9bc3bd9e9dee2cb029ca643fe704bd8e",
