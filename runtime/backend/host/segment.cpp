@@ -314,7 +314,14 @@ void serve(const mnb::Session &s,const mnb_segment_desc &d,int first,int next,in
         }
         if(timing) std::fprintf(stderr,"MOENET_GPU_SEGMENT %u %d %d %.3f\n",h[1],pos,rows,
             std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-start).count());
-        if(handoff.sends()) handoff.give(h,out.data(),produced);
+        if(handoff.sends()) {
+            try {handoff.give(h,out.data(),produced);}
+            catch(const std::exception &) {
+                // A stop of the whole site can end the next worker first. Nobody waits for this batch then.
+                if(!stopping) throw;
+                break;
+            }
+        }
         stamp(4);
         send_all(h,sizeof(h));
         if(!handoff.sends() || handoff.echoes()) send_all(out.data(),produced*sizeof(float));

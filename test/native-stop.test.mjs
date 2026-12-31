@@ -36,17 +36,25 @@ int main(int argc,char **) try {
 } catch(const std::exception &e) {std::fprintf(stderr,"%s",e.what()); return 1;}
 `;
 
-test('SIGTERM during a partial segment payload drains cleanly, ordinary truncation remains an error',t=>{
+function build(t,text,flags) {
   const compiler=process.env.CXX||'c++';
-  if(process.platform!=='linux'||spawnSync(compiler,['--version']).status!==0)
-    return t.skip('Needs Linux and a C++17 compiler');
+  if(process.platform!=='linux'||spawnSync(compiler,['--version']).status!==0) {
+    t.skip('Needs Linux and a C++17 compiler');
+    return;
+  }
   const cwd=mkdtempSync(join(tmpdir(),'moenet-stop-'));
   t.after(()=>rmSync(cwd,{recursive:true,force:true}));
-  writeFileSync(join(cwd,'stop.cpp'),source);
+  writeFileSync(join(cwd,'stop.cpp'),text);
   const include=fileURLToPath(new URL('../runtime/backend/host/',import.meta.url));
   const exe=join(cwd,'stop');
-  const built=spawnSync(compiler,['-std=c++17','-pthread','-I',include,'stop.cpp','-Wl,--wrap=fread','-ldl','-o',exe],{cwd,encoding:'utf8'});
+  const built=spawnSync(compiler,['-std=c++17','-D_GNU_SOURCE','-pthread','-I',include,'stop.cpp',...flags,'-ldl','-o',exe],{cwd,encoding:'utf8'});
   assert.equal(built.status,0,built.stderr);
+  return exe;
+}
+
+test('SIGTERM during a partial segment payload drains cleanly, ordinary truncation remains an error',t=>{
+  const exe=build(t,source,['-Wl,--wrap=fread']);
+  if(!exe) return;
   const input=Buffer.alloc(20);
   input.write('MSG1');input.writeUInt32LE(1,4);input.writeUInt32LE(3,8);input.writeUInt32LE(1,12);
   for(const stop of [false,true]) {
@@ -54,5 +62,59 @@ test('SIGTERM during a partial segment payload drains cleanly, ordinary truncati
     assert.equal(run.status,stop?0:1,run.stderr.toString());
     assert.equal(run.stdout.length,24); // RDG3 only
     assert.equal(run.stderr.toString(),stop?'':'truncated segment payload');
+  }
+});
+
+// Two workers of one machine get SIGTERM together. The next one is idle and ends at once,
+// this one is still computing and then has nobody to give its batch to.
+const handoffSource=`
+#include <fcntl.h>
+#include <sys/mman.h>
+#include <sys/socket.h>
+#define main segment_entry
+#include "segment.cpp"
+#undef main
+static bool interrupt=false;
+int main(int argc,char **) try {
+    interrupt=argc>1;
+    const uint32_t bytes=8*512*3*4,area[]={handoff_magic,handoff_slots,bytes,3,5};
+    const int file=memfd_create("area",0);
+    int bell[2];
+    require(file>=0 && !socketpair(AF_UNIX,SOCK_STREAM,0,bell) && !ftruncate(file,4096+handoff_slots*bytes) &&
+            pwrite(file,area,sizeof(area),0)==sizeof(area),"no test area");
+    const int out=fcntl(bell[0],F_DUPFD,20),next=fcntl(bell[1],F_DUPFD,20),shared=fcntl(file,F_DUPFD,20);
+    require(dup2(shared,5)==5 && dup2(out,6)==6 && dup2(next,21)==21,"no test descriptors");
+    for(int fd=3;fd<64;fd++) if(fd!=5 && fd!=6 && fd!=21) close(fd);
+    setenv("MOENET_HANDOFF_OUT","1",1);
+    finish_batches();
+    mnb::Library lib("");
+    lib.open=[](const mnb_open_options *,mnb_device **){return 0;};
+    lib.close=[](mnb_device *){};
+    lib.segment_memory=[](mnb_segment *,mnb_memory *){return 0;};
+    lib.segment_reset=[](mnb_segment *){return 0;};
+    lib.segment_decode=[](mnb_segment *,uint32_t,uint32_t,const float *,float *) {
+        close(21);
+        if(interrupt) std::raise(SIGTERM);
+        return 0;
+    };
+    mnb::Session s(lib,0,"",1);
+    mnb_segment_desc d{};
+    d.width=512; d.streams=3; d.capacity=4096; d.max_rows=8; d.max_rollback=3;
+    serve(s,d,3,5,1,true,nullptr,nullptr,nullptr);
+    return 0;
+} catch(const std::exception &e) {std::fprintf(stderr,"%s",e.what()); return 1;}
+`;
+
+test('SIGTERM for two workers at once is a clean stop, a next worker that dies alone remains an error',t=>{
+  const exe=build(t,handoffSource,[]);
+  if(!exe) return;
+  const input=Buffer.alloc(32+512*3*4);
+  input.write('MHO1');input.writeUInt32LE(16,4);
+  input.write('MSG1',16);input.writeUInt32LE(1,20);input.writeUInt32LE(3,24);input.writeUInt32LE(1,28);
+  for(const stop of [false,true]) {
+    const run=spawnSync(exe,stop?['stop']:[],{input,timeout:5000,killSignal:'SIGKILL',env:{}});
+    assert.equal(run.status,stop?0:1,run.stderr.toString());
+    assert.equal(run.stdout.length,24); // no reply for the lost batch
+    assert.equal(run.stderr.toString(),stop?'':'the next worker ended');
   }
 });
