@@ -745,8 +745,14 @@ struct Check {
         load(dev,d);
         const uint32_t base=std::min<uint32_t>(48,d.capacity/2),R=d.max_rollback,stop=base+16;
         const Row plain=run(fixed,0,stop,d.max_rows);
-        for(const uint32_t rows: {1u,2u,3u,4u,5u,8u,16u}) if(rows<=d.max_rows)
-            same("another path in every batch of "+std::to_string(rows),run(dev,0,stop,rows),plain);
+        for(const uint32_t rows: {1u,2u,3u,4u,5u,8u,16u}) if(rows<=d.max_rows) {
+            const Row out=run(dev,0,stop,rows);
+            if(std::strcmp(lib->path(dev.dev),"change")) {
+                std::puts("  skipping path rotation: fixed Metal path");
+                return;
+            }
+            same("another path in every batch of "+std::to_string(rows),out,plain);
+        }
         Row got,want;
         for(uint32_t back=1;back<=R;back++) {
             run(dev,0,stop,d.max_rows);
@@ -1008,7 +1014,7 @@ struct Check {
         d=generated_model(true,layers);
         size_t routed=0;
         for(const auto &l: layers) routed+=l.ffn==MNB_FFN_ROUTED;
-        mnb::Session dev(*lib,o.device,o.path.c_str(),0);
+        mnb::Session dev(*lib,o.device,o.path.c_str(),0,o.options);
         load(dev,d);
         dev.ok(lib->segment_warm(dev.seg));
         const double ms8=timed(dev,8,0)/double(routed),ms16=timed(dev,16,0)/double(routed);

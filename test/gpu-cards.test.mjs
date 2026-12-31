@@ -133,6 +133,31 @@ test('native cards are timed once per physical device and kernel, including homo
   await assert.rejects(layerTime(workers()[0],{bin:'/x',platform:'linux',run}),/Invalid layer time/);
 });
 
+test('Metal placement times the worker kernel policy and caches fixed and measured paths separately',async t=>{
+  const old=process.env.MOENET_GPU_FIXED_PATH;
+  t.after(()=>{if(old===undefined) delete process.env.MOENET_GPU_FIXED_PATH;else process.env.MOENET_GPU_FIXED_PATH=old;});
+  const card={id:'Vulkan0',backend:'metal',path:'simd',arch:'apple',driver:'Metal',index:0,pci:'0',sha256:{library:'ab'}};
+  const calls=[];
+  const time=w=>layerTime(w,{platform:'darwin',bin:'/mock',run:async(_,args)=>{
+    calls.push(args);
+    return {stdout:JSON.stringify({kind:'moenet-layer-time-v1',ms8:2,ms16:args.includes('kernels=measure')?3:5})};
+  }});
+  process.env.MOENET_GPU_FIXED_PATH='1';
+  const fixed=await measuredLayers([card],{},time);
+  assert.equal(fixed.value,'Vulkan0=2:5');
+  assert.deepEqual(Object.keys(fixed.times),['ab apple Metal simd 0']);
+  delete process.env.MOENET_GPU_FIXED_PATH;
+  const auto=await measuredLayers([card],fixed.times,time);
+  assert.equal(auto.value,'Vulkan0=2:3');
+  assert.equal((await measuredLayers([card],auto.times,time)).value,auto.value);
+  assert.equal(calls.length,2);
+  assert.ok(!calls[0].includes('--options'));
+  assert.deepEqual(calls[1],[...calls[0],'--options','kernels=measure']);
+  process.env.MOENET_GPU_FIXED_PATH='1';
+  assert.equal((await measuredLayers([card],{...auto.times,...fixed.times},time)).value,fixed.value);
+  assert.equal(calls.length,2);
+});
+
 test('the planner reserves runtime memory for announced native workers only',()=>{
   assert.deepEqual([undefined,{backend:'vulkan'},{backend:'unreported'}].map(w=>runtimeReserve(w)),[0,0,0]);
   for(const w of [{backend:'hip',arch:'gfx906'},{backend:'hip',arch:'gfx1201'},{backend:'cuda',arch:'compute 12.0'},{backend:'sycl',arch:'new'}])
