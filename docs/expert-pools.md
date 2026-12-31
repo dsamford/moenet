@@ -26,7 +26,7 @@ The launcher compares the whole list with the approved split before it starts an
 
 There are two kinds of route.
 
-**The planner's own splits.** Two HIP cards of the same architecture, one helper per card, the owner's last routed block. The planner chooses the number, in steps of 32. A list replaces the highest expert numbers by others.
+**The planner's own splits.** One helper per card, the owner's last routed block, a number in steps of 32. See [resident experts](resident-experts.md#native-backend-pairs). A list replaces the highest expert numbers by others.
 
 **`expertPools` in the settings of a route.** You name the split: several blocks per owner, several helpers per block, several owners per helper. The planner then uses exactly this layout, or refuses it if a card lacks memory.
 
@@ -84,7 +84,7 @@ For every goal the tool prints the extra time by the measured table. It names bl
 
 ## Measured
 
-Extra time of one real Flash block on an R9700 for a batch of 4 rows after a pause of 40 ms, against no split. The rarest experts are on the second card, overlap on. Mean and 95% interval over separate starts.
+Extra time of one real Flash block on an R9700 for a batch of 4 rows after a pause of 40 ms, against no split. The rarest experts are on the second card, `MOENET_EXPERT_OVERLAP=1`. Mean and 95% interval over separate starts.
 
 | Second card | Starts | 64 experts there | 256 there | 448 there |
 | --- | ---: | ---: | ---: | ---: |
@@ -102,4 +102,4 @@ The block takes 1.65 to 1.74 ms without a split. The tool counts gains as 0. In 
 
 ## Not supported
 
-Splits chosen by the planner itself beyond one pair of HIP cards, helpers without layers of their own, owners other than HIP, NVIDIA helpers, helpers in another machine, and replicas of busy experts.
+`expertPools` for Nano, splits chosen by the planner itself beyond one pair of cards, helpers without layers of their own, helpers in another machine, and replicas of busy experts.

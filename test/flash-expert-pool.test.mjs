@@ -1,6 +1,8 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {tmpdir} from 'node:os';
+import {join} from 'node:path';
+import {mkdtemp,rm,writeFile} from 'node:fs/promises';
 import {duplexPair} from 'node:stream';
 import {flashDiscovery,receiveFlashAssignment} from '../tools/flash-discovery.mjs';
 import {assembleFlash,sanitizeFlashProbe,validateFlashAssignment} from '../tools/flash-auto.mjs';
@@ -8,6 +10,7 @@ import {checkFlashBudget,flashInventory,flashMemory,flashStageSpec,flashRoute} f
 import {planFlashDistributed} from '../runtime/wan/flash-placement.mjs';
 import {flashRouted} from '../runtime/wan/flash-model.mjs';
 import {flashPins} from '../runtime/wan/flash-expert-pins.mjs';
+import {expertRouteRevision} from '../runtime/wan/flash-pools.mjs';
 import {expertRanges,flashMoveEnv} from '../runtime/wan/flash-experts.mjs';
 
 const GiB=2**30,manifestSha256='a'.repeat(64),trial={manifestSha256,epoch:1,context:32768,relay:true};
@@ -74,6 +77,29 @@ test('Flash binds all nine HIP/CUDA/SYCL pair directions to local device indices
     assert.deepEqual(flashMoveEnv(plan,helper.id,workers),{});
     assert.deepEqual(expertRanges(plan,layer).map(r=>r.experts),[384,128]);
     assert.equal(plan.expertCostMs[1],whole.expertCostMs[1]-.1);
+  }
+});
+
+test('a list replaces the suffix of a priced pair on any backend',async t=>{
+  const dir=await mkdtemp(join(tmpdir(),'pool-list-')),old=process.env.MOENET_EXPERT_PLACEMENT,file=join(dir,'list');
+  t.after(async()=>{
+    if(old===undefined) delete process.env.MOENET_EXPERT_PLACEMENT; else process.env.MOENET_EXPERT_PLACEMENT=old;
+    await rm(dir,{recursive:true,force:true});
+  });
+  for(const kinds of [['cuda','sycl'],['sycl','hip'],['hip','hip']]) {
+    const {plan,session,workers,layer}=mixed(kinds),[,own,helper]=plan.devices;
+    const spec=(d=own)=>flashStageSpec(plan,session,d,workers,flashPins,dir).env;
+    const vars=e=>[e.MNB_HIP_EXPERT_MOVE,e.MNB_EXPERT_POOL_MOVE].filter(Boolean).length;
+    delete process.env.MOENET_EXPERT_PLACEMENT;
+    assert.equal(vars(spec()),1);
+    const ids=Array.from({length:128},(_,i)=>3*i);
+    await writeFile(file,['model '+manifestSha256,'route '+expertRouteRevision(plan,session,'lab',workers),
+      [flashRouted[layer-1],kinds[1]+'/'+workers[1].pci,ids].join(' ')].join('\n')+'\n');
+    process.env.MOENET_EXPERT_PLACEMENT=file;
+    assert.equal(vars(spec()),0);
+    assert.equal(spec().MOENET_EXPERT_PLACEMENT,file);
+    assert.match(spec().MOENET_EXPERT_ADMISSION,new RegExp(' '+kinds[0]+'/'+workers[0].pci+' '));
+    assert.equal(spec(helper).MOENET_EXPERT_PLACEMENT,undefined);
   }
 });
 

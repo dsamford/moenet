@@ -187,9 +187,10 @@ export function flashStageSpec(plan,session,d,workers,manifest,dir,threads=2) {
     const {path,text}=readExpertList(process.env.MOENET_EXPERT_PLACEMENT);
     placed=admitExpertList(text,{plan,session,device:d.id,workers});
     if(placed) {
-      if(!pooled&&!env.MNB_HIP_EXPERT_MOVE) throw Error('Expert list: '+d.id+' cannot leave experts to another card');
+      if(!pooled&&!env.MNB_HIP_EXPERT_MOVE&&!env.MNB_EXPERT_POOL_MOVE) throw Error('Expert list: '+d.id+' cannot leave experts to another card');
       Object.assign(env,{MOENET_EXPERT_PLACEMENT:path,MOENET_EXPERT_ADMISSION:placed.admission});
       delete env.MNB_HIP_EXPERT_MOVE;
+      delete env.MNB_EXPERT_POOL_MOVE;
       if(process.env.MOENET_EXPERT_TIMES==='1') env.MOENET_EXPERT_TIMES='1';
     }
   }
