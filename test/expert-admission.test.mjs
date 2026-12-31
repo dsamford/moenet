@@ -25,7 +25,10 @@ static void log(const char *what,int i) {FILE *f=std::fopen(std::getenv("STUB_LO
 API uint32_t mnb_abi_version() {return MNB_ABI_VERSION;}
 API const char *mnb_backend_name() {return "hip";}
 API int mnb_device_count() {return 3;}
-API int mnb_device_query(int,mnb_device_info *i) {i->flags=MNB_HAS_LOGIT_ROUTER_V1; std::strcpy(i->arch,"gfx1201"); return 0;}
+API int mnb_device_query(int index,mnb_device_info *i) {
+    if(std::getenv("STUB_TRACE_QUERY")) log("query",index);
+    i->flags=MNB_HAS_LOGIT_ROUTER_V1; std::strcpy(i->arch,"gfx1201"); return 0;
+}
 API int mnb_device_location(int i,char *out,size_t n) {std::snprintf(out,n,"0000:0%d:00.0",i); return 0;}
 API int mnb_open(const mnb_open_options *o,mnb_device **d) {log("open",o->index); *d=new mnb_device{o->index}; return 0;}
 API void mnb_close(mnb_device *d) {delete d;}
@@ -103,9 +106,20 @@ test('a worker refuses every list that was not approved before it opens any card
     return {status:r.status,err:r.stderr,log:readFileSync(log,'utf8').replace(/\r\n/g,'\n')};
   };
   const MOENET_EXPERT_ADMISSION=admit();
+  // HIP's free-memory query selects the device. Reject changed ordinals first.
+  for(const [overrides,why] of [
+    [{MNB_DEVICE_PCI:'0000:02:00.0'},/native device number/],
+    [{MNB_DEVICE_PCI:'0000:00:00.0',MNB_HIP_EXPERT_MOVE:'9,384,1,0000:02:00.0'},/expert helper is another card/]
+  ]) {
+    const r=run('',{MOENET_EXPERT_PLACEMENT:'',STUB_TRACE_QUERY:'1',...overrides});
+    assert.notEqual(r.status,0);
+    assert.match(r.err,why);
+    assert.doesNotMatch(r.err,/0000:02:00/);
+    assert.equal(r.log,'','a device was queried or opened before the PCI check');
+  }
   // An approved list opens the owner, then the helper. It ends at the tensors that this file lacks.
   for(const env of [{MOENET_EXPERT_ADMISSION},{MOENET_EXPERT_STANDALONE:'1'}]) {
-    const ok=run(text(),env);
+    const ok=run(text(),{...env,MNB_DEVICE_PCI:'0000:00:00.0'});
     assert.match(ok.err,/MOENET_EXPERT_PLACED BLOCK 9 TO hip 0000:01:00\.0 EXPERTS 3/);
     assert.match(ok.err,/missing tensor/);
     assert.equal(ok.log,'open 0\nopen 1\npool 1\nplace 9\n');
