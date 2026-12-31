@@ -14,7 +14,8 @@ import {validatePrivateRoute} from '../runtime/wan/private-experts.mjs';
 import {choosePrivateFlash} from '../runtime/wan/private-search.mjs';
 import {orderFlashSites} from '../runtime/wan/placement-topology.mjs';
 import {localPricer} from './private-prices.mjs';
-import {phaseHistory,logHelperPressure} from '../runtime/wan/phase-costs.mjs';
+import {logHelperPressure} from '../runtime/wan/phase-costs.mjs';
+import {automaticCosts,automaticHistory} from '../runtime/wan/automatic-costs.mjs';
 import {flashGeometry} from '../runtime/wan/flash-model.mjs';
 
 const waitMs=3600000;
@@ -60,7 +61,7 @@ export async function automaticProbe(config,state,probe,signal,limits,exact=fals
 }
 
 export function flashDiscovery({put,get,beat,beating,log,busy,pricing:prices,pricer=localPricer}) {
-  const phases=phaseHistory();
+  const phases=automaticHistory();
   const offers=new Map();
   let lastPrivate; // the route of the last private choice, which wins against a small gain
   async function offer(socket,read,{id,inventory,intermediate=false,pools,exact,privateExperts,privatePrices}) {
@@ -166,14 +167,17 @@ export function flashDiscovery({put,get,beat,beating,log,busy,pricing:prices,pri
     // to this enrolment, local PCI inventory, manifest and serving widths.
     const scope={model:'flash',profile:'flash-mxfp4',digest:coordinator.manifestSha256,
       rows:trial.rows??8,verifyRows:flashGeometry.mtpDepth+1,context:trial.context};
-    const automatic=!closed&&!pricing&&selected.every(e=>e.exact);
+    const automatic=!closed&&selected.every(e=>e.exact);
     const bind=site=>({...site,binding:selected.find(e=>e.site===site.id)?.id});
     const pools=Boolean(closed||exact||pricing?.plan?.splits?.length)&&selected.every(e=>e.pools);
     const negotiate=pools&&Boolean(closed||exact)&&selected.every(e=>e.exact);
-    let supported=true,poolReady=pools,exactReady=negotiate;
+    let supported=true,poolReady=pools,exactReady=negotiate,stageReady=automatic,splitReady=automatic;
     const remote=await Promise.all(selected.map(async e=>{
-      const {inventory,prices,pools:confirmed,exact:ack}=await ask(e,{op:'refresh',...((pricing||closed)&&{prices:1}),
-        ...(pools&&{pools:1}),...(negotiate&&{exact:exactPlanner})});
+      const {inventory,prices,pools:confirmed,exact:ack,stageCosts,splitCosts}=await ask(e,{op:'refresh',...((pricing||closed)&&{prices:1}),
+        ...(pools&&{pools:1}),...(negotiate&&{exact:exactPlanner}),...(automatic&&{stageCosts:1,splitCosts:1})});
+      // Every participant replays the planner, including peers without fixed costs of their own.
+      if(stageCosts!==1) stageReady=false;
+      if(stageCosts!==1||splitCosts!==1) splitReady=false;
       if(prices!==1) supported=false;
       if(prices!==1||confirmed!==1) poolReady=false;
       if(ack!==exactPlanner) exactReady=false;
@@ -199,10 +203,12 @@ export function flashDiscovery({put,get,beat,beating,log,busy,pricing:prices,pri
         source={...source,plan:{...plan,cards:cards.map(legacy),links:links?.map(legacy)}};
       }
     }
-    const capture=automatic&&sites.every(s=>s.devices.every(d=>!d.flashLayerMs));
-    const measured=capture&&phases.prices(scope,sites.map(bind));
-    const expertPlan=measured||priceRoster(source,coordinator.manifestSha256,sites,{log,rows:trial.rows??8});
-    if(measured) log('Flash Automatic using confirmed prefill and generation measurements.');
+    const configured=priceRoster(source,coordinator.manifestSha256,sites,
+      {log,rows:scope.rows,verifyRows:scope.verifyRows,phaseCosts:splitReady});
+    const capture=automatic&&(!pricing||configured&&splitReady)&&sites.every(s=>s.devices.every(d=>!d.flashLayerMs));
+    const expertPlan=capture?automaticCosts(phases,scope,sites.map(bind),
+      {fixed:stageReady,partial:splitReady,expertPlan:configured}):configured;
+    if(expertPlan&&expertPlan!==configured) log('Flash Automatic using confirmed prefill and generation measurements.');
     if(exact?.fixed?.length&&!expertPlan?.exact) throw Error('Missing fixed Flash expert prices for this roster');
     // Probe before admission on the already authenticated control sockets.
     // The later bandwidth probes still belong to the actual execution links.
@@ -274,12 +280,13 @@ export async function receiveFlashAssignment({config,state,id,socket,read,probe,
     await put(socket,{offer:1,id,inventory,intermediate:config.fetchLayers===true,startupProbe:1,pools:1,exact:exactPlanner,privateExperts:1,...(own&&{privatePrices:1})});
     if((await get(read)).offered!==true) throw Error('The coordinator refused Flash discovery');
     log('Connected as '+inventory.id+'. Waiting for automatic placement.');
-    let exact=false;
+    let exact=false,splitCosts=false;
     for(;;) {
       const msg=await get(read,waitMs);
       if(msg.op==='refresh') {
         const pools=msg.prices===1&&msg.pools===1;
         exact=pools&&msg.exact===exactPlanner;
+        splitCosts=msg.stageCosts===1&&msg.splitCosts===1;
         const next=await automaticProbe(config,state,probe,until,undefined,exact);
         // A re-enumeration must not switch to a GPU the operator had excluded
         // or substitute an unqualified device between offer and assignment.
@@ -287,7 +294,8 @@ export async function receiveFlashAssignment({config,state,id,socket,read,probe,
           old.worker.backend===d.worker.backend&&old.worker.arch===d.worker.arch)))
           throw Error('Local Flash device identity changed. Reconnect with the new inventory.');
         inventory=pools?next:legacyProbe(next);
-        await put(socket,{inventory,...(msg.prices===1&&{prices:1}),...(pools&&{pools:1}),...(exact&&{exact:exactPlanner})});continue;
+        await put(socket,{inventory,...(msg.prices===1&&{prices:1}),...(pools&&{pools:1}),...(exact&&{exact:exactPlanner}),
+          ...(msg.stageCosts===1&&{stageCosts:1}),...(splitCosts&&{splitCosts:1})});continue;
       }
       if(msg.op==='pricePing'&&Number.isInteger(msg.ping)&&msg.ping>=1&&msg.ping<=3) {
         await put(socket,{pong:msg.ping});continue;
@@ -296,6 +304,12 @@ export async function receiveFlashAssignment({config,state,id,socket,read,probe,
         await put(socket,{price:own.answer(msg.request)});continue;
       }
       if(msg.op!=='assign') throw Error('Expected Flash placement');
+      // Every participant replays the chosen route. An older coordinator
+      // may send exact price tables or whole-layer intercepts separately.
+      const plan=msg.route?.snapshot?.expertPlan,card=plan?.cards?.[0];
+      if(!splitCosts&&(plan?.splitCosts===1||(plan?.exact?card?.fixedUs!==undefined:
+        card?.prefillUs!==undefined&&(plan?.splits?.length||plan?.links?.length))))
+        throw Error('Unnegotiated Flash split costs');
       if(msg.route?.snapshot?.expertPlan?.exact&&(!exact||msg.pools!==1||msg.exact!==exactPlanner))
         throw Error('Unnegotiated Flash exact expert map');
       if(msg.route?.snapshot?.privateExperts&&(!exact||msg.pools!==1||msg.exact!==exactPlanner))

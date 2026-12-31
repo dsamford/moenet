@@ -99,7 +99,7 @@ function priorSplit(plan,options,devices) {
 
 // Prefer the existing cuts, then the existing roster, only within a
 // single tolerance of the best current option. Never stack tolerances.
-export function chooseElastic(options) {
+export function chooseElastic(options,checkPrevious) {
   const {layers,profile}=options;
   // Registration verifies both full caches before granting the layer-file
   // capability. Never widen a partial range or fall back to segment files.
@@ -110,12 +110,12 @@ export function chooseElastic(options) {
   const priced=options.expertPlan&&nanoResidentStages(options,options.devices);
   if(options.expertPlan?.exact?.fixed.length&&!priced) throw Error('Fixed Nano expert placement needs matching card prices');
   return rankGpuSubsets(options.expertPlan&&!priced?{...options,expertPlan:undefined}:options,
-    routed.length,chooseAfterUnload,priorSplit,maxCards,{exhaustive:8});
+    routed.length,chooseAfterUnload,priorSplit,maxCards,{exhaustive:8,checkPrevious});
 }
 
 // Reuse the subset search, lower bound and stability policy for offline
 // model adapters. Only chooseElastic admits the registered Nano protocol.
-export function rankGpuSubsets(options,layerCount,place,reprice,limit=maxCards,{eligible,estimateCost,requiredIds,requiredSites,exhaustive=exhaustiveRemote}={}) {
+export function rankGpuSubsets(options,layerCount,place,reprice,limit=maxCards,{eligible,estimateCost,requiredIds,requiredSites,exhaustive=exhaustiveRemote,checkPrevious}={}) {
   const {devices,previous}=options;
   if(!Array.isArray(devices)||devices.length<2||devices.length>limit+1)
     throw Error('Expected one local GPU followed by one to '+limit+' remote GPUs');
@@ -177,6 +177,9 @@ export function rankGpuSubsets(options,layerCount,place,reprice,limit=maxCards,{
     if(prefer(candidate,best)) best=candidate;
   }
   if(!best) throw capacityError??Error('Insufficient GPU memory or no eligible GPU roster in the bounded placement search');
+  // Only the independently repriced previous cut can justify deferring
+  // a change of selected GPUs. Its replacement may fit when it cannot.
+  checkPrevious?.(existing?.safe===true);
   const keep=[existing,incumbent].find(c=>c&&c.safe===best.safe&&c.score<=best.score+Math.log(residentKeepRatio));
   const {indices,plan,estimate:timing}=keep??best;
   if(timing) plan.networkEstimate=timing;

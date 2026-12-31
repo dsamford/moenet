@@ -167,6 +167,24 @@ Nothing is recomputed, so rollback is bit-identical by construction. With 7 posi
 recurrent layer. Repeated rollbacks share one window: a target more than `max_rollback` below the largest end since the
 last reset is refused. Part of a batch can be rolled back, so a row's result may not depend on the size of its batch.
 
+## Large prompt batches
+
+A sparse routed layer is slow in small batches: 16 rows use about 128 of 512 experts, most of them for one row. So the native
+worker computes prompt frames that are already waiting as one batch. Nothing changes for its neighbours: frames keep their 16
+rows, and every frame gets its own reply, in order.
+
+- **What is joined:** consecutive, full 16-row prompt frames that are in the worker when the card becomes free. It never waits
+  for more. Rounds of the output phase, marks between requests and a jump in position always end a batch.
+- **How many rows:** the launcher sizes the batch after the layout is chosen, from the memory left on each card: at most 1,024
+  rows and half of the rows in flight, so 128 with a pipeline of 16. With less memory it halves this, down to 16. A layout that
+  fits without large batches is therefore never refused or changed because of them. The worker checks the free memory again.
+- **Not with experts on a second card:** that exchange holds 16 rows. Such workers compute every frame alone.
+- **Switching it off:** `MOENET_GPU_JOIN_ROWS=16` in the launcher's environment. A higher power of two sets another maximum.
+- **Timing:** with `MOENET_GPU_TIMING=1` the worker prints one line per run of the card, before the lines of its frames:
+  `MOENET_GPU_BATCH ID FRAMES ROWS MS DECODE_MS WAIT_MS QUEUED_MS`. ID is the first frame's sequence number, MS the whole run,
+  DECODE_MS the backend's decode call with its copies, WAIT_MS the time from when the first frame could have started until it
+  did, and QUEUED_MS the time since that frame arrived. All are host times, not timestamps of the GPU.
+
 ## Small cards and testers
 
 `mnb_segment_create` takes any number of consecutive blocks from one. One routed block needs about 1.8 GB of weights
@@ -219,9 +237,18 @@ The rule since then:
 - The proof is checked below 1e-3 too, because a small mistake in the wiring shows up only there.
 
 **Batches above 16 rows** exist only for prompts and only on backends with `mnb_rows_v1`. `moenet-native-check --rows N` checks
-one of N rows, up to 4,096 (`--small --rows N` for the generated model alone):
+one of N rows, up to 4,096 (`--small --rows N` for the generated model alone). Use at least 512: the small model has only 4
+experts per row, so its smaller batches never reach HIP's grouping for large batches. Backends that split the attention of a
+large batch do so only with a long context, so one more check decodes 4,096 rows through a full-size attention block, in
+batches of 1,024 and of 16.
 
-- All limits above hold unchanged. They were fixed before the first large batch ran.
+- All limits above hold unchanged, with one exception that was **added after a finding, 2026-12-31**: a row whose result is
+  smaller than a tenth of the typical (median) row of its batch counts as that tenth when its error is judged. The first
+  large batches on Intel cards missed 1e-5 in one row of 64: its two outputs nearly cancel to 0.7% of the typical row, so an
+  ordinary absolute error of 3e-7 typical rows became 3.9e-5 of the row itself. The same row, computed in a batch of 16, had
+  the same bits and the same error: more rows only make such a row likely. The limit stays 1e-5, and batches of up to 16
+  rows are judged as before. The self-test prints how many rows used this and the worst error without it. An error planted
+  only in such rows, 1e-5 of a typical row, is found.
 - The same rows go through batches of 16 and through every larger size. A backend with `MNB_ROWS_EXACT` must give the same
   bits. Without it, 90% of the rows must stay within twice the reference's own last-bit spread, or 1e-5 if that is more.
 - Repeats, and rollbacks after and into a large batch, must be bit-identical on every backend.

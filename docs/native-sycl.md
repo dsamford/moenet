@@ -97,6 +97,16 @@ Stop on a failed command. Use `--device N` to select a native ordinal and `--pat
 path. Without a path filter the checker exercises all advertised Intel paths. Record the complete full-size output, device,
 driver, compiler and revision. A small run only checks basic operation.
 
+### Before a changed kernel runs on a card
+
+On a card, one wrong address resets the engine and leaves the process hanging. `runtime/backend/sycl/tools/check-stand-in.sh` finds
+it on a CPU device first. It runs the self-test with the real matrix kernels at batches of up to 2,048 rows. The ESIMD operations
+are plain C++ there, and every buffer lies between two unreadable pages, so an access outside of it ends the program.
+
+It was written after a test kernel read past the end of a table and reset two cards on 2026-12-31. With that error put back, the
+stand-in crashes in the same test. It doesn't cover the compiler's ESIMD code, the matrix unit itself, or a wrong address
+inside another valid buffer.
+
 ### Optional recorded-row tools
 
 These tools use device zero. On Linux, build next to the libraries and substitute the paths to a compatible MXFP4

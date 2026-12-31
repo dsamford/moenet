@@ -28,6 +28,7 @@ import {poolSource,poolWorker} from './expert-pool.mjs';
 import {gpuInventory,gpuMemory} from './gpu-list.mjs';
 import {parseVramLimit,pciAddress} from './gpu-memory.mjs';
 import {knownCard} from './gpu-cards.mjs';
+import {joinedEnvironment,joinedRows} from './joined-rows.mjs';
 import {backends,nativeVariables,nativeWorker,matchNative,confirmNative} from './gpu-native.mjs';
 import {openDecoder,validatePrefixes} from './decoder.mjs';
 import {coordinatorFor} from './cuda-coordinator.mjs';
@@ -182,7 +183,9 @@ export function flashStageSpec(plan,session,d,workers,manifest,dir,threads=2) {
   const env={...nativeEnvironment(w.id),...nativeVariables(w),...expertEnvironment(w,poolSource(w,mixed),undefined,session.manifestSha256),
     MNB_MODEL:flashId,MOENET_CONTEXT:String(session.context),
     MOENET_LAYER_FILES:'1',MOENET_CHAIN:'1',MOENET_COMPACT:'1',MOENET_GPU_ROWS:String(session.rows),
-    ...(exact?.env??flashMoveEnv(plan,d.id,workers))};
+    ...(exact?.env??flashMoveEnv(plan,d.id,workers)),
+    ...joinedEnvironment(joinedRows({worker:w,rows:session.rows,depth:session.pipeline,spareBytes:d.budgetBytes-d.estimatedVramBytes,
+      split:Boolean(d.ipcBytes||process.env.MOENET_EXPERT_PLACEMENT||plan.expertMoves?.some(m=>m.from===d.id||m.to===d.id)),rowBytes:flashCodec.wireSize(1,false,'float32')-16}))};
   // Experiment: a list may choose which experts this machine's approved moves carry.
   // It changes neither the block, their number nor the card.
   let placed;
