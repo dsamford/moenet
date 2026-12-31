@@ -803,7 +803,16 @@ struct Check {
         same("the largest batches again",run(dev,0,total,most),out);
         // Two batches, the second one odd, then short ones as in generation.
         const uint32_t base=total-3;
+        // Other rows go through all positions first. Rows that a batch forgot to keep
+        // would else still be there, unchanged from the prompt before.
         const auto prompt=[&](uint32_t wrong,uint32_t end) {
+            dev.ok(dev.lib.segment_reset(dev.seg));
+            for(uint32_t p=0;p<total;p+=16) { // small batches keep every row
+                Row x=residuals(p,std::min(16u,total-p));
+                for(auto &v: x) v=-v;
+                Row y(x.size());
+                dev.decode(p,std::min(16u,total-p),x.data(),y.data());
+            }
             dev.ok(dev.lib.segment_reset(dev.seg));
             Row y;
             for(uint32_t p=0;p<end;) {
