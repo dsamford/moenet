@@ -1,6 +1,6 @@
 # Expert pools: chosen experts of a block on another card
 
-A Flash worker can leave chosen experts of its routed blocks to other cards in the same machine. The router, the expert numbers and the order of the final sum stay the same. The aim is memory: one Flash expert is 11,698,176 bytes, so 256 of a block's 512 free 2.79 GiB on the owner. Everything here is off by default.
+A Flash worker can keep chosen experts of its routed blocks on a second card in the same machine. The split is fixed: every card loads its experts once, at the start, and no weights travel during a run. The router, the expert numbers and the order of the final sum stay the same. The aim is memory: one Flash expert is 11,698,176 bytes, so 256 of a block's 512 free 2.79 GiB on the owner. Everything here is off by default.
 
 An R9700 (HIP) owns the block. A helper is another R9700 or an Arc Pro B50, B60 or B70 (SYCL). Owner and helper exchange rows through pinned host memory. No card reads another card's memory.
 
@@ -20,11 +20,11 @@ route SHA256
 
 ### With the launcher
 
-The route decides which card gives up experts of which block, how many, and to which card. The list only says which ones. `model` is the SHA-256 of the Flash manifest. `route` is the number that the launcher prints for this machine, as `Expert route on SITE SHA256`. It covers the model, the context, the layers of every card, the moves and the PCI addresses of this machine's cards, but no free memory or times.
+The route decides which card keeps experts of which block on a second card, how many, and on which card. The list only says which ones. `model` is the SHA-256 of the Flash manifest. `route` is the number that the launcher prints for this machine, as `Expert route on SITE SHA256`. It covers the model, the context, the layers of every card, the fixed split and the PCI addresses of this machine's cards, but no free memory or times.
 
-The launcher compares the whole list with the approved moves before it starts any worker: one line per move and nothing else. It passes the owner's line on in `MOENET_EXPERT_ADMISSION`. The worker compares that with the file and with its own card before it opens any device. The worker then reports the bytes of the experts that it handed over, and separately everything the helper card allocated. The first must equal the approved move. The second counts against the card's budget: address tables, work buffers and all. After a change of cards, layers or context the list needs a new `route`, and should be chosen again.
+The launcher compares the whole list with the approved split before it starts any worker: one line per entry and nothing else. It passes the owner's line on in `MOENET_EXPERT_ADMISSION`. The worker compares that with the file and with its own card before it opens any device. The worker then reports the bytes of the experts loaded on the second card, and separately everything the helper card allocated. The first must equal the approved split. The second counts against the card's budget: address tables, work buffers and all. After a change of cards, layers or context the list needs a new `route`, and should be chosen again.
 
-A route can move experts only between two HIP cards of the same architecture, to one helper per card, and only from the owner's last routed block. **Arc helpers, several helpers and several split blocks per owner therefore work standalone only.**
+A route can split a block only between two HIP cards of the same architecture, to one helper per card, and only from the owner's last routed block. **Arc helpers, several helpers and several split blocks per owner therefore work standalone only.**
 
 ### Standalone
 
@@ -34,7 +34,7 @@ Start `moenet-segment-native` yourself with `MOENET_EXPERT_STANDALONE=1`. It ign
 
 Record which experts your prompts use. Set `MOENET_EXPERT_PROFILE` and `MOENET_EXPERT_ROWS=1`. The worker then writes every selection in order to a `.rows` file beside its profile, without the warm-up. The file names the model and the run, and nobody else can read it. It stays on this machine. It says something about the prompts, so treat it like them.
 
-For a route that the launcher approved, give one `--move` for each of its moves. The tool then takes exactly that many experts, the rarest, and prints a digest of every set:
+For a route that the launcher approved, give one `--move` for each entry of its split. The tool then takes exactly that many experts, the rarest, and prints a digest of every set:
 
 ```sh
 node tools/expert-place.mjs SAMPLE.rows --holdout OTHER.rows --cards CARDS.json --blocks 9 \
@@ -58,7 +58,7 @@ node tools/expert-place.mjs SAMPLE.rows --holdout OTHER.rows --cards CARDS.json 
 
 | Goal | Rule |
 | --- | --- |
-| `cheap` (default) | Nothing moves if the owner has room. Whole blocks come first: while a helper has room for one, the tool says so and stops, unless you add `--split-anyway`. For the rest exactly as many as are lacking, the rarest experts of as few blocks as possible. An R9700 or B70 takes up to 256 experts of a block, a B60 or B50 up to 128. |
+| `cheap` (default) | No split if the owner has room. Whole blocks come first: while a helper has room for one, the tool says so and stops, unless you add `--split-anyway`. For the rest exactly as many as are lacking, the rarest experts of as few blocks as possible. An R9700 or B70 takes up to 256 experts of a block, a B60 or B50 up to 128. |
 | `near` | The rarest experts go to the slowest card, except those often used with frequent ones. The rest stays as near as possible. |
 | `balance` | Experts that are used together go to different cards. |
 
@@ -66,9 +66,9 @@ For every goal the tool prints the extra time by the measured table. It names bl
 
 ## Measured
 
-Extra time of one real Flash block on an R9700 for a batch of 4 rows after a pause of 40 ms, against no split. The rarest experts moved, overlap on. Mean and 95% interval over separate starts.
+Extra time of one real Flash block on an R9700 for a batch of 4 rows after a pause of 40 ms, against no split. The rarest experts are on the second card, overlap on. Mean and 95% interval over separate starts.
 
-| Helper | Starts | 64 moved | 256 moved | 448 moved |
+| Second card | Starts | 64 experts there | 256 there | 448 there |
 | --- | ---: | ---: | ---: | ---: |
 | R9700 | 16 | +0.008 ± 0.018 ms | -0.016 ± 0.016 | -0.076 ± 0.021 |
 | Arc Pro B70 | 6 | +0.014 ± 0.029 ms | -0.010 ± 0.036 | +0.122 ± 0.026 |
@@ -79,7 +79,7 @@ The block takes 1.65 to 1.74 ms without a split. The tool counts gains as 0. In 
 
 ## Output
 
-* **R9700 helper:** bit-identical to no split in every test, with up to 448 of 512 experts moved, four split blocks in one worker and two owners sharing one helper.
+* **R9700 helper:** bit-identical to no split in every test, with up to 448 of 512 experts on the second card, four split blocks in one worker and two owners sharing one helper.
 * **Arc helper:** not bit-identical, and the worker says so when it starts. Largest relative difference of an output row in the tests: 8.4e-4. The quality of whole answers has not been tested.
 
 ## Not supported
