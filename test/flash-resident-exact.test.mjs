@@ -21,12 +21,13 @@ const move=(i,j,layer,ids)=>({site:'lab',from:'Vulkan'+i,to:'Vulkan'+j,layer,ids
 const fixed=[move(0,1,12,[1,5]),move(0,2,12,[2,4]),move(0,1,16,[0,9]),move(1,2,23,[0,6])];
 const logical=i=>'lab/Vulkan'+i;
 
-function setup(assignments=fixed) {
-  const devices=[['cuda','sm_89'],['hip','gfx1201'],['sycl','intel_gpu_bmg_g21']].map(([backend,arch],i)=>({
+const mixed=[['cuda','sm_89'],['hip','gfx1201'],['sycl','intel_gpu_bmg_g21']];
+function setup(assignments=fixed,makers=mixed,index=()=>0) {
+  const devices=makers.map(([backend,arch],i)=>({
     id:'Vulkan'+i,pci:'0000:0'+(i+1)+':00.0',freeBytes:128*GiB,
     worker:{backend,arch,expertIpc:true,expertPoolV1:true,path:'matrix',experts:'int8'}
   }));
-  const workers=devices.map(({worker,id,pci})=>({...worker,id,pci,index:0,slots:'0',expertAdmissionV2:true}));
+  const workers=devices.map(({worker,id,pci})=>({...worker,id,pci,index:index(id),slots:String(index(id)),expertAdmissionV2:true}));
   const sites=[{id:'win',manifestSha256,devices:[{id:'Vulkan0',pci:'0000:01:00.0',freeBytes:128*GiB,
     worker:{backend:'cuda',arch:'sm_120',expertIpc:false}}]},{id:'lab',manifestSha256,devices}];
   const cards=sites.flatMap(s=>s.devices.map(d=>({site:s.id,id:d.id,us:Array(36).fill(1000)})));
@@ -250,6 +251,23 @@ test('exact native launch checks each block and accounts for independent process
   assert.equal(flashAllocations(local,stages,budgets)[2].limit,budgets.get(helper.id));
   budgets.set(helper.id,budgets.get(helper.id)-1);
   assert.throws(()=>flashAllocations(local,stages,budgets),/exceed/);
+});
+
+test('each worker sees its own HIP card and all its HIP helpers, also helpers with several owners',{skip:process.platform!=='linux'},()=>{
+  const launch=(...args)=>{
+    const {route,workers}=setup(...args),{plan,session}=flashRoute(route.snapshot,route.options);
+    return plan.devices.slice(1).map(d=>{
+      const {env,index,placed}=flashStageSpec(plan,session,d,workers,flashPins,'local');
+      // The worker finds a helper by PCI address, so its list stays as it was.
+      for(const p of placed??[]) assert.ok(env.MOENET_EXPERT_ADMISSION.includes(p.backend+'/'+p.pci));
+      return [env.HIP_VISIBLE_DEVICES,env.MNB_DEVICE.split(',').at(-1),index];
+    });
+  };
+  // Vulkan 0, 1, 2 are HIP 5, 3, 4. Card 0 has two helpers, and card 2 helps two owners.
+  const hip=['gfx1201','gfx1201','gfx1201'].map(arch=>['hip',arch]),index=id=>[5,3,4][id.slice(6)];
+  assert.deepEqual(launch(fixed,hip,index),[['3,4,5','2',2],['3,4','0',0],['4','0',0]]);
+  // Owner CUDA with one HIP and one SYCL helper, owner HIP with a SYCL helper, owner SYCL alone.
+  assert.deepEqual(launch(),[['0','0',0],['0','0',0],[undefined,'0',0]]);
 });
 
 // Only the compact price and policy may cross enrollment. Exercise the
