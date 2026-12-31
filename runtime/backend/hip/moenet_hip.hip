@@ -78,11 +78,31 @@ struct ExpertLane {
 struct Pinned { // host memory the card can copy from
     void *p=nullptr;
     uint64_t bytes=0;
-    explicit Pinned(uint64_t n):bytes(n) {hip(hipHostMalloc(&p,n,hipHostMallocDefault),"cannot allocate pinned memory");}
+    // Kernels may access coherent memory themselves.
+    explicit Pinned(uint64_t n,unsigned flags=hipHostMallocDefault):bytes(n) {hip(hipHostMalloc(&p,n,flags),"cannot allocate pinned memory");}
     ~Pinned() {if(p) (void)hipHostFree(p);}
     Pinned(const Pinned &)=delete;
     Pinned &operator=(const Pinned &)=delete;
 };
+
+// Points in time on a queue, for measurements only.
+struct Marks {
+    std::vector<hipEvent_t> e;
+    void open(size_t n) {for(size_t i=0;i<n;i++) {hipEvent_t v=nullptr; hip(hipEventCreate(&v),"cannot create a time mark"); e.push_back(v);}}
+    void set(size_t i,hipStream_t q) const {if(!e.empty()) hip(hipEventRecord(e[i],q),"cannot set a time mark");}
+    double between(size_t a,size_t b) const {float ms=0; hip(hipEventElapsedTime(&ms,e[a],e[b]),"cannot read a time mark"); return ms;}
+    Marks()=default;
+    Marks(const Marks &)=delete;
+    Marks &operator=(const Marks &)=delete;
+    ~Marks() {for(auto v: e) (void)hipEventDestroy(v);}
+};
+// Waits without sleeping: the waits here are far below a millisecond.
+constexpr unsigned coherent=hipHostMallocCoherent|hipHostMallocMapped,to_host=hipEventDisableTiming|hipEventReleaseToSystem;
+void spin(hipEvent_t e) {
+    hipError_t r;
+    while((r=hipEventQuery(e))==hipErrorNotReady) {}
+    hip(r,"device failure");
+}
 
 struct Weight {
     uint32_t type=0;
@@ -165,6 +185,25 @@ struct mnb_segment {
     uint32_t first_moved=0;
     mutable mnb::ExpertObserver observer;
     std::unique_ptr<Pinned> split_ids;
+    // Experts of some blocks on other cards, see mnb_place_experts_v1.
+    struct Place {
+        std::vector<int32_t> slots;
+        Memory table;
+        Marks marks; // start, sent, own experts done, all products there
+        uint32_t rows=0;
+    };
+    mutable std::map<int32_t,Place> places;
+    mnb_helpers helpers{};
+    struct Exchange {
+        Pinned ids,latent,numbers,products;
+        hipEvent_t sent=nullptr,back=nullptr;
+        bool pending=false; // `products` may still be read
+        Exchange(uint64_t J,uint64_t T,uint64_t D):ids(J*4,coherent),latent(T*D*4,coherent),numbers(J*4,coherent),products(J*D*4,coherent) {
+            for(auto *e: {&sent,&back}) hip(hipEventCreateWithFlags(e,to_host),"cannot create an event");
+        }
+        ~Exchange() {for(auto e: {sent,back}) if(e) (void)hipEventDestroy(e);}
+    };
+    std::unique_ptr<Exchange> exchange;
     std::unique_ptr<ExpertLane> lane;
     mutable bool report_overlap=false;
 
@@ -281,6 +320,15 @@ struct mnb_segment {
             if(o.bytes<T*A*4) o=Memory(T*A*4);
         }
         host=std::make_unique<Pinned>(T*E*d.streams*4);
+        if(!places.empty()) {
+            exchange=std::make_unique<Exchange>(J,T,d.latent);
+            const bool timed=std::getenv("MOENET_EXPERT_TIMES")!=nullptr;
+            for(auto &p: places) {
+                p.second.table=Memory(d.experts*4);
+                hip(hipMemcpy(p.second.table.p,p.second.slots.data(),d.experts*4,hipMemcpyHostToDevice),"cannot write to the device");
+                if(timed) p.second.marks.open(4);
+            }
+        }
     }
 
     // ---- launching ----
@@ -501,6 +549,41 @@ struct mnb_segment {
         fence(); // permit reusing the same pinned staging area
     }
 
+    // `part` gets the products of all jobs: the local ones from this card, the others through
+    // host memory from the helpers, which work at the same time.
+    void placed_products(const Layer &l,Place &p,uint32_t rows) const {
+        const uint32_t N=d.experts_used,jobs=rows*N;
+        auto &x=*exchange;
+        const auto q=queue();
+        p.marks.set(0,q);
+        launch(mk::exchange_kernel,blocks(uint64_t(rows)*d.latent),256,ids.as<int32_t>(),static_cast<int32_t *>(x.ids.p),jobs,
+               low.f(),static_cast<float *>(x.latent.p),rows*d.latent);
+        hip(hipEventRecord(x.sent,q),"cannot record an event");
+        p.marks.set(1,q);
+        const auto &up=l.at("ffn_up_exps.weight"),&down=l.at("ffn_down_exps.weight");
+        if(up.m) {
+            const auto *g=groups.as<mk::Groups>();
+            const auto *rank=order.as<int32_t>();
+            launch(mk::group_local_kernel,dim3(1),256,ids.as<int32_t>(),p.table.as<int32_t>(),groups.as<mk::Groups>(),order.as<int32_t>(),jobs);
+            product({{&up,jobs_h.f(),up.n,nullptr,quantize(low.f(),rows,d.latent)}},g,jobs,rank,N);
+            product({{&down,part.f(),down.n,nullptr,quantize(jobs_h.f(),jobs,d.expert_width,true)}},g,jobs,rank,1);
+        }
+        p.marks.set(2,q);
+        spin(x.sent);
+        if(x.pending) {spin(x.back); x.pending=false;} // of the block before; `sent` comes after it
+        const int n=helpers.start(helpers.context,l.l.block,rows,static_cast<const int32_t *>(x.ids.p),static_cast<const float *>(x.latent.p));
+        need(n>=0,"an expert helper did not start");
+        if(n) {
+            need(helpers.finish(helpers.context,static_cast<int32_t *>(x.numbers.p),static_cast<float *>(x.products.p))==n,"an expert helper failed");
+            const uint64_t v=uint64_t(n)*d.latent;
+            launch(mk::place_kernel,blocks(v),256,static_cast<const float *>(x.products.p),static_cast<const int32_t *>(x.numbers.p),part.f(),uint32_t(n),d.latent);
+            hip(hipEventRecord(x.back,q),"cannot record an event");
+            x.pending=true;
+        }
+        p.marks.set(3,q);
+        p.rows=rows;
+    }
+
     // Return the last projection, so serial decode may still fuse it with
     // the shared expert. ready: `low` holds the latent rows already.
     Out expert_products(const Layer &l,const float *x,Codes xc,float *out,uint32_t rows,bool ready,bool observe) const {
@@ -514,6 +597,9 @@ struct mnb_segment {
         if(peer && l.l.block==moved_block) {
             if(!ready) linear(rows,{latent_down(l,x,xc)});
             split_routed(l,rows);
+        } else if(const auto place=places.find(l.l.block);place!=places.end()) {
+            if(!ready) linear(rows,{latent_down(l,x,xc)});
+            placed_products(l,place->second,rows);
         } else {
             launch(mk::group_kernel,dim3(1),256,ids.as<int32_t>(),groups.as<mk::Groups>(),order.as<int32_t>(),jobs);
             if(!ready) linear(rows,{latent_down(l,x,xc)});
@@ -551,7 +637,7 @@ struct mnb_segment {
             act_down(l.at("ffn_down_shexp.weight"),y.f(),rows);
             observer.end_main(l.l.block,dev->stream);
         };
-        const bool split=peer && l.l.block==moved_block;
+        const bool split=(peer && l.l.block==moved_block) || places.count(l.l.block);
         observer.fork(l.l.block,dev->stream);
         hip(hipEventRecord(barrier.input,dev->stream),"cannot record HIP expert input");
         mnb::enqueue_experts(split,lane->issuing,main_path,[&] {
@@ -658,8 +744,15 @@ struct mnb_segment {
             hip(hipMemcpy(to.as<uint8_t>()+at*unit,piece.p,n*unit,hipMemcpyHostToDevice),"cannot write to the device");
         }
     }
-    Weight load(const mnb_tensor &t,bool quantized) const {
+    // ids: only these matrices of the tensor, in this order.
+    Weight load(const mnb_tensor &full,bool quantized,const std::vector<uint32_t> *ids=nullptr) const {
         Weight w;
+        mnb_tensor t=full;
+        if(ids) {
+            need(mnb::projection(t.name) && t.type==MNB_MXFP4,"only MXFP4 experts can be placed");
+            t.m=uint32_t(ids->size());
+            t.bytes=full.bytes/full.m*t.m;
+        }
         w.k=t.k; w.n=t.n; w.m=t.m; w.type=t.type;
         const uint8_t *src=static_cast<const uint8_t *>(t.data);
         const uint64_t row=mnb::row_bytes(t.type,t.k);
@@ -683,9 +776,10 @@ struct mnb_segment {
         const bool q8=t.type==MNB_Q8_0;
         const uint64_t kb=t.k/32,lane=q8?16:8,size=q8?34:17,s=q8?2:1;
         const auto block=[&](uint64_t tile,uint64_t c,uint64_t b) -> const uint8_t * {
-            const uint64_t matrix=tile/w.tiles,n=(tile%w.tiles)*16+c;
+            const uint64_t at=tile/w.tiles,matrix=ids?(*ids)[at]:at,n=(tile%w.tiles)*16+c;
             return n<t.n?src+(matrix*t.n+n)*row+b*size:nullptr;
         };
+        if(!t.m) return w; // no expert of this block here
         std::vector<char> bad(1,0);
         w.data=Memory(t.m*w.tiles*kb*lane*32);
         upload(w.data,kb*lane*32,[&](uint64_t tile,uint8_t *p) {
@@ -864,6 +958,146 @@ MNB_EXPORT int mnb_expert_memory_v1(mnb_segment *s,mnb_memory *m) {
         scope.restore();
     });
 }
+MNB_EXPORT int mnb_place_experts_v1(mnb_segment *s,int32_t block,const int32_t *slots,const mnb_helpers *h) {
+    return on(s,[&]{
+        need(!s->ready && !s->peer && slots && h && h->start && h->finish,"invalid expert placement");
+        const auto &l=s->layer(block);
+        need(l.l.ffn==MNB_FFN_ROUTED && l.w.empty() && !s->places.count(block),"place experts of a routed block once, before uploading");
+        int32_t next=0;
+        for(uint32_t i=0;i<s->d.experts;i++) if(slots[i]>=0) need(slots[i]==next++,"slots must ascend without gaps");
+        s->places[block].slots.assign(slots,slots+s->d.experts);
+        s->helpers=*h;
+    });
+}
+MNB_EXPORT int mnb_place_times_v1(mnb_segment *s,mnb_place_times *t,uint32_t count) {
+    return on(s,[&]{
+        need(s->ready && t && count==s->places.size(),"invalid time query");
+        for(const auto &p: s->places) {
+            const auto &m=p.second.marks;
+            need(!m.e.empty(),"times are not measured");
+            *t++={p.first,p.second.rows,m.between(0,1),m.between(1,2),m.between(2,3)};
+        }
+    });
+}
+}
+// Experts of other segments' blocks on this card. Uses the products of a segment, nothing else of it.
+struct mnb_pool {
+    mnb_segment s;
+    std::unique_ptr<Pinned> in,slots,out;
+    Marks marks; // start, rows there, products done, copied
+    hipEvent_t done=nullptr;
+    uint32_t count=0;
+    bool busy=false;
+    ~mnb_pool() {
+        (void)hipSetDevice(s.dev->index);
+        (void)hipStreamSynchronize(s.dev->stream);
+        if(done) (void)hipEventDestroy(done);
+    }
+};
+namespace {
+// The caller may be in the middle of its own card's work.
+template<class F> int elsewhere(mnb_device *dev,F f) {
+    return guard(dev,[&]{
+        need(dev,"no expert pool");
+        int before=0;
+        hip(hipGetDevice(&before),"cannot read the device");
+        PeerScope scope(before,dev->index);
+        f();
+        scope.restore();
+    });
+}
+template<class F> int on_pool(mnb_pool *p,F f) {return elsewhere(p?p->s.dev:nullptr,[&]{f(p->s);});}
+}
+extern "C" {
+MNB_EXPORT int mnb_pool_create_v1(mnb_device *dev,const mnb_pool_desc *desc,mnb_pool **pool) {
+    return elsewhere(dev,[&]{
+        need(desc && pool && desc->struct_size>=sizeof(*desc),"invalid expert pool");
+        *pool=nullptr;
+        need(desc->latent && desc->latent%32==0 && desc->latent<=mk::MAX_ROW && desc->expert_width && desc->expert_width%32==0 &&
+             desc->max_jobs && desc->max_jobs<=mk::MAX_JOBS,"unsupported expert pool");
+        auto p=std::make_unique<mnb_pool>();
+        p->s.dev=dev;
+        auto &d=p->s.d;
+        d.latent=desc->latent; d.expert_width=desc->expert_width; d.relu_clamp=desc->relu_clamp;
+        d.max_rows=desc->max_jobs; d.experts_used=1;
+        p->s.allocate_products();
+        const uint64_t J=desc->max_jobs;
+        p->in=std::make_unique<Pinned>(J*d.latent*4,coherent); p->slots=std::make_unique<Pinned>(J*4,coherent); p->out=std::make_unique<Pinned>(J*d.latent*4,coherent);
+        hip(hipEventCreateWithFlags(&p->done,to_host),"cannot create an event");
+        if(std::getenv("MOENET_EXPERT_TIMES")) p->marks.open(4);
+        *pool=p.release();
+    });
+}
+MNB_EXPORT void mnb_pool_destroy_v1(mnb_pool *p) {
+    if(!p) return;
+    int before=0;
+    const bool known=hipGetDevice(&before)==hipSuccess;
+    delete p;
+    if(known) (void)hipSetDevice(before);
+}
+MNB_EXPORT int mnb_pool_tensor_v1(mnb_pool *p,const mnb_tensor *t,const uint32_t *ids,uint32_t count) {
+    return on_pool(p,[&](mnb_segment &s) {
+        need(t && t->struct_size>=sizeof(*t) && t->name && t->data && ids && count && !p->busy,"invalid expert tensor");
+        const bool up=!std::strcmp(t->name,"ffn_up_exps.weight");
+        need((up || !std::strcmp(t->name,"ffn_down_exps.weight")) && t->type==MNB_MXFP4 && t->k==(up?s.d.latent:s.d.expert_width) &&
+             t->n==(up?s.d.expert_width:s.d.latent) && t->bytes==mnb::row_bytes(t->type,t->k)*t->n*t->m,"unsupported expert tensor");
+        for(uint32_t i=0;i<count;i++) need(ids[i]<t->m,"no such expert");
+        mnb_segment::Layer *l=nullptr;
+        for(auto &k: s.L) if(k.l.block==t->block) l=&k;
+        if(!l) {s.L.emplace_back(); l=&s.L.back(); l->l.block=t->block;}
+        need(!l->w.count(t->name),"tensor loaded twice");
+        const std::vector<uint32_t> list(ids,ids+count);
+        l->w.emplace(t->name,s.load(*t,true,&list));
+    });
+}
+MNB_EXPORT int mnb_pool_start_v1(mnb_pool *p,int32_t block,const mnb_pool_job *jobs,uint32_t count,const float *latent) {
+    return on_pool(p,[&](mnb_segment &s) {
+        const auto &d=s.d;
+        need(jobs && latent && count && count<=d.max_rows && !p->busy,"invalid expert jobs");
+        const auto &l=s.layer(block);
+        const auto &up=l.at("ffn_up_exps.weight"),&down=l.at("ffn_down_exps.weight");
+        need(up.m==down.m,"expert projections differ");
+        auto *slot=static_cast<int32_t *>(p->slots->p);
+        auto *in=static_cast<float *>(p->in->p);
+        for(uint32_t i=0;i<count;i++) {
+            need(jobs[i].slot<up.m,"no such expert here");
+            slot[i]=int32_t(jobs[i].slot);
+            std::copy_n(latent+uint64_t(jobs[i].row)*d.latent,d.latent,in+uint64_t(i)*d.latent);
+        }
+        const auto q=s.dev->stream;
+        p->marks.set(0,q);
+        s.launch(mk::exchange_kernel,s.blocks(uint64_t(count)*d.latent),256,static_cast<const int32_t *>(slot),s.ids.as<int32_t>(),count,
+                 static_cast<const float *>(in),s.part.f(),count*d.latent);
+        p->marks.set(1,q);
+        s.launch(mk::group_kernel,dim3(1),256,s.ids.as<int32_t>(),s.groups.as<mk::Groups>(),s.order.as<int32_t>(),count);
+        const auto *g=s.groups.as<mk::Groups>();
+        const auto *rank=s.order.as<int32_t>();
+        s.product({{&up,s.jobs_h.f(),up.n,nullptr,s.quantize(s.part.f(),count,d.latent)}},g,count,rank,1);
+        s.product({{&down,s.part.f(),down.n,nullptr,s.quantize(s.jobs_h.f(),count,d.expert_width,true)}},g,count,rank,1);
+        p->marks.set(2,q);
+        s.launch(mk::exchange_kernel,s.blocks(uint64_t(count)*d.latent),256,s.ids.as<int32_t>(),s.ids.as<int32_t>(),0u,s.part.f(),static_cast<float *>(p->out->p),count*d.latent);
+        p->marks.set(3,q);
+        hip(hipEventRecord(p->done,q),"cannot record an event");
+        p->count=count;
+        p->busy=true;
+    });
+}
+MNB_EXPORT int mnb_pool_finish_v1(mnb_pool *p,const float **products,mnb_pool_times *t) {
+    return on_pool(p,[&](mnb_segment &) {
+        need(p->busy && products,"no expert jobs");
+        spin(p->done);
+        p->busy=false;
+        *products=static_cast<const float *>(p->out->p);
+        if(t) *t={};
+        if(t && !p->marks.e.empty()) *t={p->marks.between(0,1),p->marks.between(1,2),p->marks.between(2,3)};
+    });
+}
+MNB_EXPORT int mnb_pool_memory_v1(mnb_pool *p,mnb_memory *m) {
+    return on_pool(p,[&](mnb_segment &s) {
+        need(mnb_segment_memory(&s,m)==0,"cannot read the memory of an expert pool");
+        m->host+=p->in->bytes+p->slots->bytes+p->out->bytes;
+    });
+}
 int mnb_segment_tensor(mnb_segment *s,const mnb_tensor *t) {
     return on(s,[&]{
         need(!s->ready,"segment already finished");
@@ -879,6 +1113,11 @@ int mnb_segment_tensor(mnb_segment *s,const mnb_tensor *t) {
             PeerScope scope(s->dev->index,s->peer->dev->index);
             s->peer->L.front().w.emplace(t->name,s->peer->load(b,shape.quantized));
             scope.restore();
+        } else if(s->places.count(t->block) && mnb::projection(t->name)) {
+            std::vector<uint32_t> ids;
+            const auto &slots=s->places.at(t->block).slots;
+            for(uint32_t i=0;i<slots.size();i++) if(slots[i]>=0) ids.push_back(i);
+            l.w.emplace(t->name,s->load(*t,shape.quantized,&ids));
         } else l.w.emplace(t->name,s->load(*t,shape.quantized));
     });
 }
@@ -966,6 +1205,7 @@ int mnb_segment_memory(mnb_segment *s,mnb_memory *m) {
             m->state+=l.key.bytes+l.value.bytes+l.index.bytes+l.state.bytes+l.ring.bytes;
         }
         for(const auto *b: s->scratch()) m->scratch+=b->bytes;
+        for(const auto &p: s->places) m->scratch+=p.second.table.bytes;
         if(s->lane) m->scratch+=s->lane->codes.bytes+s->lane->scales.bytes;
         m->host=(s->host?s->host->bytes:0)+(s->split_ids?s->split_ids->bytes:0)+s->observer.host_bytes();
     });
@@ -1011,7 +1251,13 @@ int mnb_segment_check(mnb_segment *s,const mnb_check_args *a) {
             }
             const Weight &w=l.at(name);
             const bool given=a->op==MNB_CHECK_LINEAR_CODES;
-            need(a->index<w.m && (!given || w.codes()),"invalid matrix");
+            const auto place=mnb::projection(name.c_str())?s->places.find(a->block):s->places.end();
+            uint64_t index=a->index;
+            if(place!=s->places.end()) {
+                need(index<d.experts && place->second.slots[index]>=0,"this expert is on a helper");
+                index=uint64_t(place->second.slots[index]);
+            }
+            need(index<w.m && (!given || w.codes()),"invalid matrix");
             sizes(given?w.k+w.k/32:w.k,w.n);
             Memory in(R*w.k*4),out(R*w.n*4),big,scale;
             if(!given) {s->put(a->in,in.p,R*w.k); s->dev->wait();}
@@ -1023,7 +1269,7 @@ int mnb_segment_check(mnb_segment *s,const mnb_check_args *a) {
                 std::vector<uint8_t> table(s->groups_bytes((R+15)/16));
                 g=reinterpret_cast<mk::Groups *>(table.data());
                 g->count=int32_t((R+15)/16);
-                for(int i=0;i<g->count;i++) g->g[i]={int32_t(a->index),i*16,int32_t(std::min<uint64_t>(16,R-uint64_t(i)*16))};
+                for(int i=0;i<g->count;i++) g->g[i]={int32_t(index),i*16,int32_t(std::min<uint64_t>(16,R-uint64_t(i)*16))};
                 Memory groups(table.size());
                 try {
                     hip(hipMemcpy(groups.p,table.data(),table.size(),hipMemcpyHostToDevice),"cannot write to the device");
