@@ -41,7 +41,7 @@ The 8-bit products in `runtime/backend/metal/tensor.metal` follow the structure 
 `state_ahead_kernel` in `runtime/backend/hip/kernels.h` is written for Moenet and contains no source code of either project. It follows two of their ideas:
 
 - The layout of a thread block follows `gdp_update` in `libr4d/r4d_gdp.hip` of [Radiance](https://codeberg.org/StillDeadcode/radiance) v2.12.0. Copyright 2026 Deadcode and the radiance contributors, licensed under the Apache License, Version 2.0 (text below).
-- Reading rows ahead into shared memory follows `gdp_scan_prompt_kernel` in `src/models/mistral5/kernels/gdp_scan.cuh` of Basalt. Copyright (c) 2026 Jesús Gulfo, licensed under the MIT License, whose text is the same as the MIT text above.
+- Reading rows ahead into shared memory follows `gdp_scan_prompt_kernel` in `src/models/mistral5/kernels/gdp_scan.cuh` of [Basalt](https://github.com/jesdga95/basalt). Copyright (c) 2026 Jesús Gulfo, licensed under the MIT License, whose text is the same as the MIT text above.
 
 ## Prebuilt runtime packages
 
