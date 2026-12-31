@@ -73,6 +73,7 @@ if [ "$(power)" != "AC Power" ]; then echo "Please plug the Mac in first."; exit
 } 2>&1 | tee "$out/power-raw.txt"
 # The lines must say: mains, then "off, battery", then "on". The first times after each change don't count.
 awk '
+BEGIN { phase = 0 }
 /MOENET_GPU_KEEP_AWAKE/ { said = said (/off, battery/ ? "off " : (/ on$/ ? "on " : "other ")); phase++; skip = 1; next }
 / s  median of/ { if (skip) { skip = 0; next } sum[phase] += $(NF-1); n[phase]++ }
 END {
