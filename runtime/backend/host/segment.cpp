@@ -544,7 +544,10 @@ int run(int argc,char **argv) {
         mnb_memory m{}; m.struct_size=sizeof(m);
         c.ok(c.lib->pool_memory_v1(c.pool,&m));
         require(m.weights>=c.payload && !m.state,"incorrect expert pool allocation");
-        if(!list.empty()) require(m.weights==c.payload && m.scratch && m.scratch<=(16ull<<20),"expert pool exceeds approved allocation");
+        // A backend can account for its index tables in either weights
+        // or scratch. The extra allocation shares the one IPC allowance.
+        if(!list.empty()) require(m.scratch && m.scratch<=(16ull<<20) &&
+                                  m.weights-c.payload<=(16ull<<20)-m.scratch,"expert pool exceeds approved allocation");
         std::fprintf(stderr,"MOENET_EXPERT_HELPER_MEMORY %s %s PAYLOAD %llu WEIGHTS %llu SCRATCH %llu HOST %llu\n",c.backend.c_str(),c.pci.c_str(),static_cast<unsigned long long>(c.payload),static_cast<unsigned long long>(m.weights),
             static_cast<unsigned long long>(m.scratch),static_cast<unsigned long long>(m.host));
     }

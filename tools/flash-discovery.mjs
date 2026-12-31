@@ -9,21 +9,23 @@ import {assembleFlash,sanitizeFlashProbe,validateFlashAssignment} from './flash-
 import {flashFetchBudget,flashFetchLayoutSha256,ensureFlashLayers} from '../runtime/wan/flash-fetch.mjs';
 import {maxBoxes} from '../runtime/wan/layer-files.mjs';
 import {priceRoster} from './resident-planner.mjs';
+import {poolWorker} from '../runtime/wan/expert-pool.mjs';
 
 const waitMs=3600000;
 
 // The initial offer and any refresh with an older participant use the
 // original strict schema. Every site replays the entire inventory, even
 // the ones without a local split. Never transmit native device indices.
-function legacyProbe(probe) {
-  return {...probe,devices:probe.devices.map(d=>{
-    if(!d.worker.expertPoolV1) return d;
-    const {backend,arch}=d.worker;
-    return {...d,worker:{backend,arch,expertIpc:backend==='hip'}};
-  })};
+function withoutPool(d) {
+  if(!d.worker.expertPoolV1) return d;
+  const {backend,arch}=d.worker;
+  return {...d,worker:{backend,arch,expertIpc:backend==='hip'}};
 }
-export async function automaticProbe(config,state,probe,signal,limits) {
-  const {snapshot}=await probe(config,config.coordinator,signal);
+function legacyProbe(probe) {
+  return {...probe,devices:probe.devices.map(withoutPool)};
+}
+export async function automaticProbe(config,state,probe,signal,limits,exact=false) {
+  const {snapshot,workers}=await probe(config,config.coordinator,signal);
   if(snapshot.id!==config.site) throw Error('Unexpected local Flash site');
   const caps=limits??await savedFlashLimits(state);
   const devices=snapshot.devices.filter(d=>!config.excludeDevices?.includes(d.id)).map(d=>{
@@ -38,7 +40,17 @@ export async function automaticProbe(config,state,probe,signal,limits) {
     (await flashLayout(config.modelDir)).manifestSha256);
   if(snapshot.manifestSha256&&snapshot.manifestSha256!==manifestSha256) throw Error('Wrong local Flash split');
   // Match the wire representation even when optional properties are undefined.
-  return sanitizeFlashProbe(JSON.parse(JSON.stringify({id:config.site,devices,manifestSha256})),{coordinator:config.coordinator});
+  const clean=sanitizeFlashProbe(JSON.parse(JSON.stringify({id:config.site,devices,manifestSha256})),{coordinator:config.coordinator});
+  if(!exact) return clean;
+  // The protocol acknowledgement means this supervisor can replay exact
+  // routes. Only a current native host can open inline lists. Keep older
+  // cards available for whole layers without advertising them as helpers
+  // or owners on this refresh. V1-only refreshes retain their wire format.
+  return {...clean,devices:clean.devices.map(d=>{
+    const w=workers?.find(w=>w.id===d.id);
+    return w?.expertAdmissionV2===true&&poolWorker(w)&&w.pci===d.pci&&
+      w.backend===d.worker.backend&&w.arch===d.worker.arch&&w.path===d.worker.path?d:withoutPool(d);
+  })};
 }
 
 export function flashDiscovery({put,get,beat,beating,log,busy,pricing}) {
@@ -178,7 +190,6 @@ export async function receiveFlashAssignment({config,state,id,socket,read,probe,
   const closed=()=>gone.abort(Error('Flash offer ended'));
   socket.once('end',closed);socket.once('close',closed);
   const until=signal?AbortSignal.any([signal,gone.signal]):gone.signal;
-  const discover=()=>automaticProbe(config,state,probe,until);
   try {
     inventory=legacyProbe(inventory);
     await put(socket,{offer:1,id,inventory,intermediate:config.fetchLayers===true,startupProbe:1,pools:1,exact:1});
@@ -188,14 +199,14 @@ export async function receiveFlashAssignment({config,state,id,socket,read,probe,
     for(;;) {
       const msg=await get(read,waitMs);
       if(msg.op==='refresh') {
-        const next=await discover();
+        const pools=msg.prices===1&&msg.pools===1;
+        exact=pools&&msg.exact===1;
+        const next=await automaticProbe(config,state,probe,until,undefined,exact);
         // A re-enumeration must not switch to a GPU the operator had excluded
         // or substitute an unqualified device between offer and assignment.
         if(next.devices.some(d=>!inventory.devices.some(old=>old.id===d.id&&old.pci===d.pci&&
           old.worker.backend===d.worker.backend&&old.worker.arch===d.worker.arch)))
           throw Error('Local Flash device identity changed. Reconnect with the new inventory.');
-        const pools=msg.prices===1&&msg.pools===1;
-        exact=pools&&msg.exact===1;
         inventory=pools?next:legacyProbe(next);
         await put(socket,{inventory,...(msg.prices===1&&{prices:1}),...(pools&&{pools:1}),...(exact&&{exact:1})});continue;
       }

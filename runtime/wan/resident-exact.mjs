@@ -11,6 +11,11 @@ const requireExact=(ok,why)=>{if(!ok) throw Error('Invalid exact expert placemen
 const device=(s,id)=>s+'/'+id;
 const sum=xs=>xs.reduce((a,b)=>a+b,0);
 const units=1e6;
+// Bound the local native launch text before promising a layout. Reserve
+// room for the digest header and one block/backend/PCI prefix per record.
+// Include a separator for every ID, even the last one on a line.
+const maxText=30000,header=180,prefix=44;
+const idBytes=ids=>ids.reduce((n,id)=>n+(id<10?2:id<100?3:4),0);
 export function exactExpertBytes(model) {
   if(model==='nano') return 2*768*4096*17/32;
   if(model==='flash') return 2*1536*7168*17/32;
@@ -119,9 +124,12 @@ export function exactLayout({model,cards,plan,partial=false}) {
   }
   const zeros=()=>cards.map(()=>0),deltas=zeros(),ipc=zeros(),costUs=zeros();
   const owned=cards.map(()=>new Map()),partners=cards.map(()=>new Set());
+  const text=cards.map(()=>header);
   const room=i=>cards[i].spareBytes-deltas[i]-ipc[i]-(ipc[i]?margin:0);
   const add=(i,j,layer,p)=>{
     const bank=owned[i].get(layer)??new Map();
+    const charge=(bank.has(j)?0:prefix)+idBytes(p.ids);
+    if(text[i]+charge>maxText) return false;
     if(!partners[i].has(j)) {
       if(partners[i].size>=x.maxHelpers) return false;
       ipc[i]+=ipcBytes;ipc[j]+=ipcBytes;
@@ -130,6 +138,7 @@ export function exactLayout({model,cards,plan,partial=false}) {
     const group=bank.get(j)??{ids:[],distinct:0,jobs:0};
     group.ids.push(...p.ids);group.jobs+=p.jobs;group.distinct+=p.distinct;
     bank.set(j,group);owned[i].set(layer,bank);
+    text[i]+=charge;
     deltas[i]-=p.ids.length*bytes;deltas[j]+=p.ids.length*bytes;
     return true;
   };
@@ -144,44 +153,76 @@ export function exactLayout({model,cards,plan,partial=false}) {
     // Consider a range of tile counts per edge, including several layers
     // on the same pair. Re-evaluate contention after each allocation.
     const next=new Map();
-    function choose(i,required) {
+    function choice(i,required,{minimum=0,via,credit=0}={}) {
       let best;
       for(const [layer,b] of blocks) {
         if(layer<cards[i].firstLayer||layer>cards[i].lastLayer) continue;
         const start=next.get(layer)??0,bank=owned[i].get(layer)??new Map(),prior=price(i,b,bank);
         if((start+1)*32>x.maxExperts) continue;
         for(const j of links[i].keys()) {
+          if(via!==undefined&&j!==via) continue;
           const fresh=!partners[i].has(j);
           if(fresh&&partners[i].size>=x.maxHelpers) continue;
-          const free=room(j)-(fresh?ipcBytes:0)-(ipc[j]?0:margin);
+          const free=room(j)+credit-(fresh?ipcBytes:0)-(ipc[j]?0:margin);
           const limit=Math.min(Math.floor(x.maxExperts/32)-start,Math.floor(free/(32*bytes)));
           if(limit<1) continue;
-          const old=bank.get(j),rows={ids:[],jobs:0,distinct:0};
+          const old=bank.get(j),rows={jobs:0,distinct:0};
+          let length=text[i]+(old?0:prefix);
           const trial=new Map(bank);
           for(let size=1;size<=limit;size++) {
             const t=b.groups[start+size-1];
+            length+=idBytes(t.ids);
+            if(length>maxText) break;
             rows.jobs+=t.jobs;rows.distinct+=t.distinct;
             trial.set(j,{jobs:(old?.jobs??0)+rows.jobs,distinct:(old?.distinct??0)+rows.distinct});
             const us=price(i,b,trial)-prior;
             if(!required&&us>=0) continue;
             const relief=size*32*bytes-(fresh?ipcBytes:0);
-            const need=-room(i)+(ipc[i]?0:margin);
-            if(!required&&relief<need) continue;
+            const need=minimum||-room(i)+(ipc[i]?0:margin);
+            if(relief<minimum||!required&&relief<need) continue;
             const score=required&&us>=0?us/Math.min(need,relief):us;
             if(!best||score<best.score||score===best.score&&size<best.size)
-              best={score,size,j,layer,start,jobs:rows.jobs,distinct:rows.distinct};
+              best={score,size,j,layer,start,relief,jobs:rows.jobs,distinct:rows.distinct};
           }
         }
       }
-      if(!best) return false;
+      return best;
+    }
+    function apply(i,best) {
       const {j,layer,start,size,jobs,distinct}=best;
       next.set(layer,start+size);
       const ids=blocks.get(layer).groups.slice(start,start+size).flatMap(t=>t.ids);
       return add(i,j,layer,{ids,jobs,distinct});
     }
+    // One extra hop, only after direct placement stalls. For A -> B,
+    // move B's own experts to C if that makes room for at least one
+    // more tile on B. There is no recursion, and each accepted choice
+    // consumes a new tile. C cannot be A because A is over budget.
+    function makeRoom(i) {
+      let best;
+      for(const j of links[i].keys()) {
+        const fresh=!partners[i].has(j);
+        if(fresh&&partners[i].size>=x.maxHelpers) continue;
+        const minimum=32*bytes+(fresh?ipcBytes:0)+(ipc[j]?0:margin)-room(j);
+        if(minimum<=0) continue;
+        const move=choice(j,true,{minimum});
+        if(!move) continue;
+        const incoming=choice(i,true,{via:j,credit:move.relief});
+        if(!incoming) continue;
+        const score=move.score+incoming.score;
+        if(!best||score<best.score) best={score,j,move,incoming};
+      }
+      return best&&apply(best.j,best.move)&&apply(i,best.incoming);
+    }
     const order=cards.map((_,i)=>i).sort((a,b)=>room(a)-room(b)||a-b);
-    for(const i of order) while(room(i)<0) if(!choose(i,true)) return failed;
-    for(const i of order) while(choose(i,false)) { /* finite number of tiles */ }
+    for(const i of order) while(room(i)<0) {
+      const move=choice(i,true);
+      if(!(move?apply(i,move):makeRoom(i))) return failed;
+    }
+    for(const i of order) {
+      let move;
+      while((move=choice(i,false))) if(!apply(i,move)) return failed;
+    }
   }
   if(cards.some((_,i)=>room(i)<0)) return failed;
   const moves=[];

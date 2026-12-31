@@ -24,6 +24,7 @@ for(const name of ['tools/brief-renderer.mjs','tools/compliant-handover.mjs','to
   'runtime/wan/resident-experts.mjs','tools/resident-planner.mjs','tools/resident-demand.mjs',
   'runtime/wan/nano-split.mjs','runtime/wan/nano-split-layout.mjs','runtime/wan/expert-pool.mjs',
   'runtime/wan/flash-pools.mjs', 'runtime/wan/resident-exact.mjs', 'tools/resident-exact.mjs',
+  'tools/expert-place.mjs', 'docs/expert-pools.md',
   'tools/expert-inspect.mjs','tools/expert-profile.mjs','tools/expert-pairs.mjs','tools/expert-stability.mjs',
   'tools/nano-profile.json','docs/resident-experts.md',
   'runtime/wan/cuda-coordinator.mjs','runtime/wan/build-coordinator.ps1','docs/cuda-coordinator.md',

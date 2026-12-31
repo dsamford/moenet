@@ -36,6 +36,43 @@ function profile(model,uniform=false) {
 
 for(const model of ['nano','flash']) {
   const bytes=exactExpertBytes(model);
+  test(model+' frees space on a helper through a second local placement only when necessary',()=>{
+    const cards=devices(),count=224,links=[edge(1),{...edge(2),from:'Vulkan1'}];
+    cards[0].lastLayer=1;
+    cards[1].firstLayer=cards[1].lastLayer=2;
+    cards[0].spareBytes=528*MiB-count*bytes;
+    cards[1].spareBytes=600*MiB; // too little for one tile after margin + IPC
+    cards[2].spareBytes=528*MiB+count*bytes;
+    const run=connections=>exactLayout({model,cards,plan:compileResidentPlan(model,
+      {...cfg,links:connections,exact:{maxExperts:count,maxHelpers:1}},[profile(model)])});
+    const placed=run(links);
+    assert.ok(placed.fits);
+    assert.deepEqual(placed.moves.map(m=>[m.from,m.to,m.layer,m.experts]),[
+      ['Vulkan0','Vulkan1',1,count],['Vulkan1','Vulkan2',2,count]]);
+    assert.deepEqual(placed.ipc,[16*MiB,32*MiB,16*MiB]);
+    assert.deepEqual(placed.deltas,[-count*bytes,0,count*bytes]);
+    assert.deepEqual(run(links),placed);
+    assert.deepEqual(run([...links,edge(2)]).moves.map(m=>m.to),['Vulkan2']);
+    cards[2].spareBytes--;
+    assert.equal(run(links).fits,false);
+    assert.equal(run([edge(1),{...edge(0),from:'Vulkan1'}]).fits,false);
+  });
+  test(model+' bounds exact native launch text per owner across many banks',()=>{
+    const cards=devices(),p=profile(model),entries=model==='nano'?routed:flashRouted;
+    p.blocks=entries.slice(0,17).map(block=>({...p.blocks[0],block}));
+    const plan=compileResidentPlan(model,{...cfg,links:[edge(1)],exact:true},[p]);
+    cards[0].lastLayer=17;
+    cards[1].firstLayer=cards[1].lastLayer=18;
+    cards[2].firstLayer=cards[2].lastLayer=19;
+    cards[1].spareBytes=528*MiB+17*480*bytes;
+    cards[0].spareBytes=528*MiB-15*480*bytes;
+    assert.ok(exactLayout({model,cards,plan}).fits);
+    cards[0].spareBytes=528*MiB-17*480*bytes;
+    assert.equal(exactLayout({model,cards,plan}).fits,false);
+    plan.exact.fixed=p.blocks.map((_,i)=>({site:'lab',from:'Vulkan0',to:'Vulkan1',layer:i+1,
+      ids:Array.from({length:480},(_,j)=>j+32),jobs:0,distinct:0}));
+    assert.equal(exactLayout({model,cards,plan}).fits,false);
+  });
   test(model+' selects rare IDs, shares two helpers and reserves a single scratch area per directed pair',()=>{
     const cards=devices(),plan=compileResidentPlan(model,cfg,[profile(model)]);
     cards[0].spareBytes=544*MiB-256*bytes;

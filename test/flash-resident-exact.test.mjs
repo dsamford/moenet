@@ -160,8 +160,15 @@ test('exact native launch checks each block and accounts for independent process
 
 // Only the compact price and policy may cross enrollment. Exercise the
 // initial capability, the fresh acknowledgement, and an older peer.
-for(const mode of ['exact','old-offer','lost-ack','strict-old']) test('Flash expert maps negotiate '+mode,{timeout:15000},async t=>{
-  const {sites:[coordinator,inventory],expertPlan}=setup(mode==='exact'||mode==='strict-old'?fixed:[]);
+for(const mode of ['exact','old-offer','lost-ack','strict-old','strict-v1-native','mixed-native','v1-native'])
+test('Flash expert maps negotiate '+mode,{timeout:15000},async t=>{
+  const strict=mode.startsWith('strict-');
+  const assignments=mode==='mixed-native'?[move(0,2,12,[1,5])]:mode==='exact'||strict?fixed:[];
+  const {sites:[coordinator,inventory],workers,expertPlan}=setup(assignments);
+  // The public v1 snapshot is identical with either build. Only the
+  // freshly resolved native workers can confirm inline list admission.
+  if(mode==='strict-v1-native'||mode==='mixed-native') workers[1].expertAdmissionV2=false;
+  if(mode==='v1-native') for(const w of workers) delete w.expertAdmissionV2;
   const [a,b]=duplexPair();
   t.after(()=>{a.destroy();b.destroy();});
   const queues=new Map([[a,[]],[b,[]]]),waiting=new Map();
@@ -177,10 +184,10 @@ for(const mode of ['exact','old-offer','lost-ack','strict-old']) test('Flash exp
   const io={put,get,beat:Buffer.alloc(16),log(){}};
   const server=flashDiscovery({...io,busy:()=>false,pricing:{plan:expertPlan,bindings:expertPlan.cards}});
   const worker=receiveFlashAssignment({...io,config,id:'w',socket:b,read:b,inventory,
-    probe:async()=>({snapshot:inventory}),state:tmpdir()});
+    probe:async()=>({snapshot:inventory,workers}),state:tmpdir()});
   const offer=server.offer(a,a,await get(a));
-  if(mode==='strict-old') {
-    await assert.rejects(server.assign(trial,{},coordinator,{}),/support fixed/);
+  if(strict) {
+    await assert.rejects(server.assign(trial,{},coordinator,{}),mode==='strict-old'?/support fixed/:/qualified local pool/);
     await put(a,{op:'cancel'});
     await assert.rejects(worker,/Expected Flash placement/);
     a.destroy();
@@ -188,8 +195,16 @@ for(const mode of ['exact','old-offer','lost-ack','strict-old']) test('Flash exp
     const {session}=await server.assign(trial,{},coordinator,{});
     const accepted=await worker;
     assert.equal(accepted.fingerprint,session.fingerprint);
-    assert.equal(Boolean(accepted.snapshot.expertPlan.exact),mode==='exact');
-    assert.doesNotMatch(JSON.stringify(accepted),/"index"|"slots"|"activationCounts"|"batchPresence"/);
+    assert.equal(Boolean(accepted.snapshot.expertPlan.exact),!['old-offer','lost-ack'].includes(mode));
+    assert.doesNotMatch(JSON.stringify(accepted),/"index"|"slots"|"activationCounts"|"batchPresence"|"expertAdmissionV2"/);
+    if(mode==='mixed-native'||mode==='v1-native') {
+      const cards=accepted.snapshot.sites[1].devices;
+      assert.deepEqual(cards.map(c=>Boolean(c.worker.expertPoolV1)),
+        mode==='mixed-native'?[true,false,true]:[false,false,false]);
+      const {plan}=flashRoute(accepted.snapshot,accepted.options);
+      assert.deepEqual(plan.expertMoves.map(m=>m.to),mode==='mixed-native'?[logical(2)]:[]);
+      assert.equal(inventory.devices[1].worker.expertPoolV1,true);
+    }
   }
   await offer;
 });
