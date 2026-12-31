@@ -8,9 +8,13 @@
 #pragma once
 #include "common.hpp"
 
-#include <sycl/ext/intel/esimd.hpp>
-#include <sycl/ext/intel/esimd/xmx/dpas.hpp>
-#include <sycl/ext/intel/experimental/esimd/math.hpp>
+#ifdef MSY_STAND_IN
+#  include "tools/stand_in.hpp"
+#else
+#  include <sycl/ext/intel/esimd.hpp>
+#  include <sycl/ext/intel/esimd/xmx/dpas.hpp>
+#  include <sycl/ext/intel/experimental/esimd/math.hpp>
+#endif
 
 // The matrix width a device code image is compiled for: 16, 8, 0 for targets without the unit, -1 for portable code
 // (compiled on the user's machine, only for the kernels that are used).
@@ -28,9 +32,15 @@
 
 namespace msy::mx {
 
+#ifdef MSY_STAND_IN
+namespace es = esimd_stand_in;
+namespace xes = esimd_stand_in;
+namespace xmx = esimd_stand_in::xmx;
+#else
 namespace es = sycl::ext::intel::esimd;
 namespace xes = sycl::ext::intel::experimental::esimd;
 namespace xmx = sycl::ext::intel::esimd::xmx;
+#endif
 using queue = sycl::queue;
 
 template <int N> inline constexpr bool compiled = MSY_MATRIX_WIDTH == -1 || MSY_MATRIX_WIDTH == N;

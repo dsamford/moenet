@@ -52,6 +52,9 @@ bool loader_usable() {
 
 const std::vector<sycl::device> &devices() {
     static const std::vector<sycl::device> list = [] {
+#ifdef MSY_STAND_IN
+        return sycl::device::get_devices(sycl::info::device_type::cpu);
+#endif
         std::vector<sycl::device> found, other;
         if (!loader_usable()) return found;
         for (const auto &d : sycl::device::get_devices(sycl::info::device_type::gpu)) {
@@ -64,10 +67,30 @@ const std::vector<sycl::device> &devices() {
     return list;
 }
 
+// Every buffer comes from here.
+void *take(size_t size, bool host, sycl::queue &q) {
+#ifdef MSY_STAND_IN
+    return esimd_stand_in::guard_get(size, host ? 16 : 64);
+#else
+    return host ? sycl::malloc_host(size, q) : sycl::aligned_alloc_device(64, size, q);
+#endif
+}
+void give_back(void *p, sycl::queue &q) {
+#ifdef MSY_STAND_IN
+    esimd_stand_in::guard_free(p);
+#else
+    sycl::free(p, q);
+#endif
+}
+
 namespace syclex = sycl::ext::oneapi::experimental;
 
 // int8 tile of the matrix unit, only from the device's own answer: 8 rows, `columns` outputs, 32 inputs.
 uint32_t matrix_columns(const sycl::device &d) {
+#ifdef MSY_STAND_IN
+    const char *width = std::getenv("STAND_IN_WIDTH");
+    return width && !std::strcmp(width, "8") ? 8 : 16;
+#endif
     if (!d.has(sycl::aspect::ext_intel_matrix) || !d.has(sycl::aspect::ext_intel_esimd)) return 0;
     try {
         for (const auto &c : d.get_info<syclex::info::device::matrix_combinations>())
@@ -176,21 +199,21 @@ struct arena {
         // release USM still in use or throw while unwinding a C ABI call.
         try { q->wait(); } catch (...) { return; }
         for (void *p : all) if (p) {
-            try { sycl::free(p, *q); } catch (...) {}
+            try { give_back(p, *q); } catch (...) {}
         }
     }
     template <class T> T *get(size_t n, const char *what) {
         const size_t size = std::max<size_t>(n * sizeof(T), 64);
         if (limit && size > limit) fail("%s needs %zu bytes in one allocation, the device allows %zu", what, size, limit);
         all.push_back(nullptr);
-        void *p = all.back() = sycl::aligned_alloc_device(64, size, *q);
+        void *p = all.back() = take(size, false, *q);
         if (!p) fail("out of device memory for %s (%zu bytes)", what, size);
         bytes += size;
         return (T *) p;
     }
     template <class T> T *host(size_t n) {
         all.push_back(nullptr);
-        void *p = all.back() = sycl::malloc_host(n * sizeof(T), *q);
+        void *p = all.back() = take(n * sizeof(T), true, *q);
         if (!p) fail("out of host memory (%zu bytes)", n * sizeof(T));
         host_bytes += n * sizeof(T);
         return (T *) p;
