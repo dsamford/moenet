@@ -275,9 +275,12 @@ export function peerWorkers(value,devices,profile) {
 // The launcher sets every variable, so the worker never chooses on its own. The one exception: on Macs it times the paths
 // after loading if they passed the bitwise agreement check.
 // MOENET_GPU_FIXED_PATH=1 keeps the named path for every batch.
-export function nativeVariables({backend,path,slots},source=process.env) {
+export function nativeVariables({backend,path,slots,pci},source=process.env) {
   const kernels=kernelOptions(backend,source);
+  // A HIP number counts only the usable cards that the process sees, so the worker checks the card.
+  const address=backend==='hip'?pciAddress(pci):undefined;
   return {MNB_BACKEND:backend,MNB_PATH:path,MNB_DEVICE:slots,
+    ...(address&&{MNB_DEVICE_PCI:address}),
     ...(kernels&&{MNB_OPTIONS:kernels})};
 }
 
