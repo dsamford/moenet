@@ -110,7 +110,7 @@ export function assembleFlash(trial,probes) {
     throw Error('Expected a Flash coordinator followed by worker sites');
   if(!Number.isSafeInteger(context)) throw Error('Set a context for this trial');
   batchRows(rows,contextSize(context));
-  if(!digest(manifestSha256)||!Number.isSafeInteger(epoch)||epoch<1||pipelineDepth(pipeline)<2)
+  if(!digest(manifestSha256)||!Number.isSafeInteger(epoch)||epoch<1||pipelineDepth(pipeline,rows)<2)
     throw Error('Invalid Flash manifest, epoch or pipeline');
   const required=[...new Set(include)];
   const sites=probes.map((raw,i)=>{
@@ -153,7 +153,7 @@ export function assembleFlash(trial,probes) {
   const directChain=sites.length>2&&!relay;
   if(directChain&&formats!==undefined) throw Error('--wan-format and --lan-format need a route of two sites or --relay. Set "format" in the settings for a longer private chain');
   if(formats!==undefined&&!known(formats,['wan','lan'])) throw Error('Invalid Flash link formats');
-  const options={epoch,manifestSha256,rows,pipeline,...(relay&&{relay:true}),...(links!==undefined&&{links:structuredClone(links)}),
+  const options={epoch,manifestSha256,rows,pipeline,...(trial.prefill===1&&{prefill:1}),...(relay&&{relay:true}),...(links!==undefined&&{links:structuredClone(links)}),
     ...(format!==undefined||directChain?{format:linkFormat(format)}:
       {formats:{wan:linkFormat(formats?.wan??'int8'),lan:linkFormat(formats?.lan??'float32')}})};
   // Peer costs rank orders. A faster path may put a cache-only GPU at

@@ -15,7 +15,7 @@ import {flashCodec} from '../runtime/wan/flash-codec.mjs';
 import {serveFlashHop} from '../runtime/wan/flash-chain.mjs';
 import {flashRouted} from '../runtime/wan/flash-model.mjs';
 import {nativeWorker} from '../runtime/wan/gpu-native.mjs';
-import {flashFilesForSite,flashRoute,openStage} from '../runtime/wan/flash-runtime.mjs';
+import {flashFilesForSite,flashRoute,flashStageSpec,openStage} from '../runtime/wan/flash-runtime.mjs';
 import {borderExtraBytes,expertBytes} from '../runtime/wan/flash-private-plan.mjs';
 import {borderWireBytes} from '../runtime/wan/border-cost.mjs';
 import {localBorders,localMoves,newPrivateKey,privateListKind,privateSet,validatePrivateRoute} from '../runtime/wan/private-experts.mjs';
@@ -114,6 +114,30 @@ test('both machines need the set, each launch gets exactly its part, and the fir
   const manifest={license:'l',spine:'s',mtp:'m',tail:'t',layers:Array.from({length:36},(_,i)=>i+1)};
   assert.deepEqual(flashFilesForSite(manifest,session,1),['l',2,3,4,5,6,7,8,9,10,11,12]);
   assert.deepEqual(flashFilesForSite(manifest,session,2),['l',12,13,14,15,16,17,18,19,20,21,22,23]);
+});
+
+test('a negotiated window joins only cards with no border traffic',t=>{
+  const {session,plan}=planned([border],2,{rows:16,pipeline:128,prefill:1});
+  assert.equal(session.prefill,1);
+  assert.equal(session.borders.length,1);
+  assert.equal(session.pipeline,128);
+  const manifest={layers:flashRouted.map((routed,i)=>({routed,file:i+'.gguf'}))};
+  const settings=list(t,[{layer:12,ids}]),saved=process.env.MOENET_EXPERT_PRIVATE;
+  process.env.MOENET_EXPERT_PRIVATE=settings.MOENET_EXPERT_PRIVATE;
+  try {
+    for(const [siteName,cards] of [['a',2],['b',1]]) {
+      const workers=site(siteName,cards).devices.map(({id,pci,worker},index)=>({id,pci,index,...worker,borderV1:true}));
+      for(const d of plan.devices.filter(d=>d.site===siteName)) {
+        const {env}=flashStageSpec(plan,session,{...d,ipcBytes:0},workers,manifest,'.',2,d.budgetBytes);
+        const participating=d.id!=='a/Vulkan0';
+        assert.equal(Boolean(env.MNB_BORDER_FIRST||env.MNB_BORDER_SECOND),participating);
+        assert.equal(env.MOENET_GPU_JOIN_ROWS,participating?undefined:'1024');
+      }
+    }
+  } finally {
+    if(saved===undefined) delete process.env.MOENET_EXPERT_PRIVATE;
+    else process.env.MOENET_EXPERT_PRIVATE=saved;
+  }
 });
 
 test('a session without a border keeps its fingerprint and its bytes',()=>{
@@ -331,11 +355,11 @@ test('a missing link stops both machines before a frame, a damaged message the w
 });
 
 test('only a route with a border asks sites for it, and a card without it is refused before the assignment',async t=>{
-  const run=async(moves,version,borders)=>{
+  const run=async(moves,version,borders,limit=2048)=>{
     const asked=[],last=new Map(),io={beat:Buffer.alloc(16),log:()=>{},busy:()=>false};
-    const server=flashDiscovery({...io,put:async(s,m)=>last.set(s,m),get:async s=>{
+    const server=flashDiscovery({...io,pipelineLimit:async()=>128,offerWindow:()=>({v:1,rows:2048}),put:async(s,m)=>last.set(s,m),get:async s=>{
       const m=last.get(s);asked.push(m);
-      return m.op==='refresh'?{inventory:s.inventory,prices:1,pools:1,exact:m.exact,...(borders&&{borders:borders[s.inventory.id]})}:{accepted:m.fingerprint};
+      return m.op==='refresh'?{inventory:s.inventory,prices:1,pools:1,exact:m.exact,prefill:{v:1,rows:limit},...(borders&&{borders:borders[s.inventory.id]})}:{accepted:m.fingerprint};
     }});
     const pending=[site('a',2),site('b'),site('c')].map(inventory=>{
       const [a,b]=duplexPair();t.after(()=>{a.destroy();b.destroy();});
@@ -343,14 +367,20 @@ test('only a route with a border asks sites for it, and a card without it is ref
       return server.offer(a,a,{id:inventory.id,inventory,pools:1,exact:exactPlanner,privateExperts:1});
     });
     pending.forEach(p=>p.catch(()=>{}));
-    try {await server.assign({context:32768,epoch:1,format:'float32',privateExperts:route(moves,version)},{},home,{});}
+    try {
+      const chosen=await server.assign({context:32768,epoch:1,rows:16,format:'float32',privateExperts:route(moves,version)},{decoderBin:'stand-in'},home,{});
+      assert.equal(chosen.session.prefill,1);
+      assert.equal(chosen.session.pipeline,128);
+      assert.equal(typeof chosen.onPhaseSample,version===2?'function':'undefined');
+    }
     finally {asked.sort((x,y)=>x.op<y.op?1:-1);}
     return asked;
   };
   const all={a:['Vulkan0','Vulkan1'],b:['Vulkan0'],c:[]};
-  assert.ok((await run([border],2,all)).filter(m=>m.op==='refresh').every(m=>m.borders===1));
+  assert.ok((await run([border],2,all)).filter(m=>m.op==='refresh').every(m=>m.borders===1&&m.prefill===1));
   assert.ok((await run([],1)).every(m=>!('borders' in m)));
   await assert.rejects(run([border],2),/cannot share a layer with another machine/);
+  await assert.rejects(run([border],2,all,16),/Insufficient prefill queue memory at required Flash site/);
   await assert.rejects(run([border],2,{...all,a:['Vulkan0']}),/a\/Vulkan1 cannot share/);
 });
 
@@ -368,6 +398,9 @@ test('a site names its border cards only when asked',async t=>{
   assert.equal('borders' in plain[1]||JSON.stringify(plain).includes('order'),false);
   assert.deepEqual(asked[1],{...plain[1],borders:['Vulkan1']});
   assert.deepEqual(asked[0],plain[0]);
+  const both=await answers({borders:1,prefill:1});
+  assert.deepEqual(both[1].borders,['Vulkan1']);
+  assert.equal(both[1].prefill.v,1);
 });
 
 // A worker with both parts, as the middle machine has it. It keeps the native worker's own rules: its own

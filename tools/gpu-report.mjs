@@ -34,7 +34,7 @@ function records(table) {
 function slotted(part) {
   const columns=part.batches?.columns;
   let end=part.gpus.length;
-  while(end>reportWorkerSlots&&!['service','gpu','idle','queue'].some(k=>columns?.[k+(end-1)+'Ms'])) end--;
+  while(end>reportWorkerSlots&&!['service','gpu','idle','queue','join'].some(k=>columns?.[k+(end-1)+'Ms'])) end--;
   return part.gpus.slice(0,end);
 }
 
@@ -48,9 +48,16 @@ function batchesOf(part,promptTokens=part.options?.promptTokens) {
 }
 
 function workerTimes(batches,k) {
+  const key='join'+k;
+  // A joined execution repeats its width on each wire frame. Its segment
+  // GPU time is a share, and waiting on earlier frames can inflate service.
+  // Preserve the wire timeline while keeping these out of single-frame stats.
+  const invalid=batches.some(b=>b[key+'Invalid']);
   const of=(items,key)=>spread(items.map(b=>b.workers[k][key]??NaN));
   const phase=items=>{
     if(!items.length) return null;
+    const single=items.filter(b=>b[key+'Rows']!=null?b[key+'Rows']===b.rows:b.output||!invalid);
+    const filtered=single.length!==items.length;
     const first=items[0],last=items.at(-1),busy=sum(items.map(b=>b.workers[k].service??0));
     // Downstream GPUs start later than batch arrival. Measure utilization
     // on each GPU's own pipe timeline when the whole phase was sampled.
@@ -58,14 +65,23 @@ function workerTimes(batches,k) {
       (!i||b.seq===items[i-1].seq+1&&Number.isFinite(b.workers[k].idle)));
     const elapsed=contiguous?busy+sum(items.slice(1).map(b=>b.workers[k].idle)):
       last.startMs-first.startMs+(last.workers[k].service??0);
-    return {batches:items.length,gpuMs:of(items,'gpu'),
-      pipeMs:spread(items.map(b=>b.workers[k].gpu===null||b.workers[k].service===null?NaN:b.workers[k].service-b.workers[k].gpu)),
-      queueMs:of(items,'queue'),idleMs:of(items,'idle'),busyPercent:elapsed>0?round(Math.min(100,100*busy/elapsed),1):null,
-      byRows:[...group(items,b=>b.rows)].sort(([a],[b])=>a-b).map(([rows,list])=>({rows,gpuMs:of(list,'gpu'),
+    return {batches:items.length,...(filtered&&{singleFrames:single.length}),gpuMs:of(single,'gpu'),
+      pipeMs:spread(single.map(b=>b.workers[k].gpu===null||b.workers[k].service===null?NaN:b.workers[k].service-b.workers[k].gpu)),
+      queueMs:of(items,'queue'),idleMs:of(items,'idle'),busyPercent:!filtered&&elapsed>0?round(Math.min(100,100*busy/elapsed),1):null,
+      byRows:[...group(single,b=>b.rows)].sort(([a],[b])=>a-b).map(([rows,list])=>({rows,gpuMs:of(list,'gpu'),
         // A row count that differs from the batch before can cost extra time.
         unchangedMs:of(list.filter(b=>b.changed===false),'gpu'),changedMs:of(list.filter(b=>b.changed),'gpu')}))};
   };
-  return {prompt:phase(batches.filter(b=>!b.output)),output:phase(batches.filter(b=>b.output))};
+  const promptFrames=batches.filter(b=>!b.output),prompt=phase(promptFrames);
+  // Count a native execution once, even when it spans several wire frames.
+  // A remote Flash report may learn the prompt boundary only at this point.
+  const last=promptFrames.at(-1);
+  const heads=promptFrames.filter(b=>b[key+'Seq']===b.seq&&b.pos+b[key+'Rows']<=last.pos+last.rows);
+  if(heads.length) prompt.joined=[...group(heads,b=>b[key+'Rows'])].sort(([a],[b])=>a-b)
+    .map(([rows,list])=>({rows,groups:list.length,gpuMs:spread(list.map(b=>b[key+'Ms'])),
+      serviceMs:spread(list.map(b=>b[key+'ServiceMs'])),waitMs:spread(list.map(b=>b[key+'WaitMs'])),
+      queuedMs:spread(list.map(b=>b[key+'QueuedMs']))}));
+  return {prompt,output:phase(batches.filter(b=>b.output))};
 }
 
 // Split a round into parts that add up. Every part is a difference on one
@@ -334,6 +350,8 @@ export function promptLayerSample(report) {
       if(c.rows?.[i]!==rows||c.pos?.[i]!==i*rows||c.seq?.[i]!==report.sites[0].batches.columns.seq?.[i]) return;
     }
     for(const [k,g] of part.gpus.entries()) {
+      // Only the phase-aware observer knows how to price combined batches.
+      if(c['join'+k+'Seq']||c['join'+k+'Invalid']) return;
       const values=c['service'+k+'Ms']?.slice(0,count);
       if(g.index!==devices.length||!Number.isSafeInteger(g.layers)||g.layers<1||values?.length!==count||
          !values.every(x=>Number.isFinite(x)&&x>0&&x<600000)) return;
@@ -560,7 +578,14 @@ export function render(report) {
     const w=s.workers.filter(x=>x[phase]);
     if(!w.length) continue;
     out.push('GPU workers, '+(length===null?'prompt and output':phase)+', ms per batch (median / p95)',...columns([['','GPU','pipe','queue','idle before','busy'],
-      ...w.map(x=>['W'+x.index,pair(x[phase].gpuMs),pair(x[phase].pipeMs,2),pair(x[phase].queueMs,2),pair(x[phase].idleMs),f(x[phase].busyPercent,0)+'%'])]));
+      ...w.map(x=>['W'+x.index,pair(x[phase].gpuMs),pair(x[phase].pipeMs,2),pair(x[phase].queueMs,2),pair(x[phase].idleMs),x[phase].busyPercent==null?'-':f(x[phase].busyPercent,0)+'%'])]));
+    if(w.some(x=>x[phase].singleFrames!==undefined))
+      out.push('  GPU and pipe times include only single-frame executions. Busy percentage is unavailable for overlapping frames.');
+    if(phase==='prompt'&&w.some(x=>x.prompt.joined))
+      out.push('Joined prompt batches and single-frame runs, ms per execution (median / p95)',
+        ...columns([['','rows','runs','service','decode','wait','queued incl. wait'],
+          ...w.flatMap(x=>(x.prompt.joined??[]).map(j=>['W'+x.index,j.rows,j.groups,pair(j.serviceMs),
+            pair(j.gpuMs),pair(j.waitMs),pair(j.queuedMs)]))]));
     if(phase==='output') out.push('GPU ms by row count (same as before | changed)',...columns([['rows',...w.map(x=>'W'+x.index)],
       ...[...new Set(w.flatMap(x=>x.output.byRows.map(b=>b.rows)))].sort((a,b)=>a-b).map(rows=>[rows,...w.map(x=>{
         const b=x.output.byRows.find(y=>y.rows===rows);

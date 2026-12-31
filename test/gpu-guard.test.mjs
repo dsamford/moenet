@@ -50,8 +50,8 @@ test('the first GPU checkpoint has no leading comma even after multiple prefill 
   // At position 64 the first checkpoint starts with i=56 on the GPU, i=0 on
   // the CPU. Only an already written entry should trigger a separator.
   const decoder=source('decode.cpp');
-  assert.match(decoder,/if\(stage && \(completed%64==0 \|\| completed==n\)\)/);
-  assert.match(decoder,/if\(prefixes\.tellp\(\)>0\) prefixes<<',';\s+prefixes<<'\['<<completed<<',';/);
+  assert.match(decoder,/if\(stage\) for\(int at=i\+1;at<=completed;at\+\+\) if\(at%64==0 \|\| at==n\)/);
+  assert.match(decoder,/if\(prefixes\.tellp\(\)>0\) prefixes<<',';\s+prefixes<<'\['<<at<<',';/);
 });
 
 test('each row and output count keeps its own graph in one shared compute buffer',()=>{

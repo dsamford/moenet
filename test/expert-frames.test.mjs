@@ -86,7 +86,7 @@ function frame(size,seq,pos=0) {
 
 // A native pipe stand-in. Only model frames receive a reply. An extra
 // read, a missing marker or a consumed model sequence number fails the test.
-function worker(t,flash=false) {
+function worker(t,flash=false,joining=false) {
   const seen=[],sources=[];
   const recorder={expertSource:(index,source)=>sources.push({index,...source})};
   t.mock.method(console,'error',()=>{});
@@ -106,8 +106,10 @@ function worker(t,flash=false) {
     const ready=Buffer.alloc(24);
     ready.write(flash?'RDG4':'RDG3');
     ready.writeUInt32LE(flash?1:7,4);ready.writeUInt32LE(4096,8);ready.writeUInt32LE(8,16);
+    if(joining) ready.writeUInt32LE((16<<8)|(flash?7<<16:0),12);
     child.stdout.write(ready);
     child.stderr.write(['MOENET_GPU_DEVICE Vulkan0 test (native hip 0, path matrix)',
+      ...(joining?['MOENET_GPU_JOIN_ROWS 32']:[]),
       'MOENET_GPU_EXPERT_OPTIONS PROFILE 1 OVERLAP 0',...(env.MNB_EXPERT_FRAMES==='1'?[frames]:[]),
       'MOENET_GPU_MEMORY WEIGHTS 1 STATE 8 SCRATCH 1 HOST 1',''].join('\n'));
     return child;
@@ -117,6 +119,38 @@ function worker(t,flash=false) {
   t.after(()=>{mock.mock.restore();syncBuiltinESMExports();});
   return {recorder,sources,seen};
 }
+
+for(const flash of [false,true]) test((flash?'Flash':'Nano')+' drains joined frames before an interrupted stream ends',async t=>{
+  const dir=directory(t);
+  for(const [name,value] of Object.entries({MOENET_EXPERT_PROFILE:dir,MOENET_GPU_JOIN_ROWS:'32'})) {
+    const old=process.env[name];
+    t.after(()=>{if(old===undefined) delete process.env[name];else process.env[name]=old;});
+    process.env[name]=value;
+  }
+  const {seen,sources,recorder}=worker(t,flash,true);
+  const env={MNB_EXPERT_FILE:'private',MNB_EXPERT_FRAMES:'1',MOENET_GPU_JOIN_ROWS:'32'};
+  const w=flash?await openStage('bin',{args:[],blocks:[5],w:native,env},{context:4096,rows:16,rollback:7},
+    {id:'site/0',firstLayer:3,lastLayer:3,tail:false,budgetBytes:100}):
+    launch({index:0,device:native.id,strictGpu:true,segment:true,compact:true,chain:true,rows:16,
+      blocks:routed.slice(0,7),context:4096,promptTokens:256},'part',2,
+      {native,expertWarmup:false,recorder,prefill:1,depth:16,slackBytes:4*2**30});
+  if(flash) w.begin(undefined,{recorder,index:0,promptTokens:256});
+  else await w.ready();
+  assert.equal(w.joining,true);
+  const size=flash?flashCodec.wireSize(16,false,'float32'):16+16*segmentRowBytes;
+  const pending=Array.from({length:8},(_,i)=>{
+    const b=frame(size,i+1,i*16);
+    b.writeUInt32LE(i*16*65536+16,12);
+    return flash?w.forward(b,{seq:i+1,rows:16}):w.compute(b,size);
+  });
+  // A lost network link can conclude the report before even the first reply.
+  sources[0].finish({status:'failed'});
+  await Promise.all(pending);
+  await w.close();
+  assert.deepEqual(seen.map(m=>m.slice(0,2)),[['EXS1',1],
+    ...pending.map((_,i)=>['MSG1',i+1]),['EXS1',2]]);
+  assert.equal(seen.at(-1)[2],0);
+});
 
 test('Nano sends markers around resident requests, excluding short warm-up',async t=>{
   const dir=directory(t);

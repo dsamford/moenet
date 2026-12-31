@@ -1,7 +1,7 @@
 // Only the coordinator keeps this history. Split observations cannot
 // identify an ordinary layer rate. They can still measure dispatch and,
 // with a matched control, the extra work at the end of the chain.
-import {phaseHistory,phaseIdentity} from './phase-costs.mjs';
+import {phaseHistory,phaseIdentity,phasePoints} from './phase-costs.mjs';
 import {fitsResidentFrame,validResidentUs,validateExpertPlan} from './resident-experts.mjs';
 
 function median(a) {
@@ -22,23 +22,23 @@ function exposure(d,devices) {
 
 export function automaticHistory() {
   const recent=new Map();
-  const key=(scope,binding,d,phase)=>phaseIdentity(scope,binding,d)+'/'+phase;
+  const key=(scope,binding,d,phase)=>phaseIdentity(scope,binding,d,phase)+'/'+phase;
   function observe(scope,sites,{devices}) {
     const roster=sites.flatMap(({id,binding,devices})=>devices.map(d=>({d,binding:binding??id})));
     // Waiting for a neighbour's products and preparing a remote router
     // are not local dispatch or tail costs, even on identical hardware.
     const exposed=devices.filter(d=>!d.border&&(d.splits.length||d.helperOwners.length));
     if(!exposed.length) return;
-    for(const [phase,field,width] of [['gen','generation',scope.verifyRows],['prompt','prefill',scope.rows]]) {
+    for(const [phase,field,width] of [['gen','generation',scope.verifyRows],['prompt','prefill',scope.joinRows?0:scope.rows]]) {
       const controls=new Map(),rows=[];
       for(const d of exposed) {
         const card=roster[d.index],w=card.d.worker;
-        const points=d[field].filter(p=>!width||p.rows===width);
+        const points=phasePoints(d,field).filter(p=>!width||p.rows===width);
         const batches=points.reduce((n,p)=>n+p.batches,0);
-        if(batches<8||points.some(p=>p.dispatchMs==null||p.dispatchMs<0||!(p.serviceMs>p.dispatchMs))) continue;
+        if(batches<8||points.some(p=>!p.workerRun&&(p.dispatchMs==null||p.dispatchMs<0||!(p.serviceMs>p.dispatchMs)))) continue;
         const shape=exposure(d,devices);
         const keys=points.map(p=>JSON.stringify([d.site,hardware(w),shape,p.rows]));
-        const body=points.map(p=>Math.round(1000*(p.serviceMs-p.dispatchMs)));
+        const body=points.map(p=>Math.round(1000*(p.serviceMs-(p.dispatchMs??0))));
         if(!body.every(validResidentUs)) continue;
         if(!d.tail&&!d.coordinator&&w.arch&&w.backend) keys.forEach((k,i)=>{
           if(!controls.has(k)) controls.set(k,[]);
@@ -48,8 +48,11 @@ export function automaticHistory() {
       }
       for(const {d,card,points,batches,shape,keys,body} of rows) {
         const k=key(scope,card.binding,card.d,phase),old=recent.get(k);
-        const mean=fn=>Math.round(points.reduce((s,p,i)=>s+p.batches*fn(p,i),0)/batches);
-        const fixedUs=mean(p=>1000*p.dispatchMs);
+        // Match the physical GPU width before amortizing a single dispatch
+        // and the observed tail over the original wire frames.
+        const frames=points.reduce((s,p)=>s+(p.frames??p.batches),0);
+        const mean=fn=>Math.round(points.reduce((s,p,i)=>s+p.batches*fn(p,i),0)/frames);
+        const fixedUs=mean(p=>1000*(p.dispatchMs??0));
         const tailUs=d.tail&&keys.every(k=>controls.has(k))?
           mean((p,i)=>Math.max(0,body[i]-median(controls.get(keys[i])))):undefined;
         if(!valid(fixedUs)||tailUs!==undefined&&!valid(tailUs)) continue;
@@ -92,7 +95,7 @@ function calibratedRoster(history,scope,sites,{expertPlan,head=true,single},norm
       // A solitary head measurement spreads the final work across all
       // layers. Subtracting the first price from the last would produce
       // a false zero once the configured layer curve replaces that rate.
-      if(point?.bundled||point?.headOnly&&!row.tail) return;
+      if(point?.bundled||point?.nativeOnly||point?.headOnly&&!row.tail) return;
       const measured=known?{fixedUs:known[fixed],tailUs:known[vector].at(-1)-known[vector][0]}:
         point??history.extras?.(scope,binding,d,phase);
       if(!measured||!valid(measured.fixedUs)) return;
