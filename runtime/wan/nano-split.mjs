@@ -7,6 +7,10 @@ import {routed} from './network.mjs';
 import {mixedKernel,poolAllowed,poolMove,poolPair,poolWorker} from './expert-pool.mjs';
 import {exactPoolEnv,parsePoolMemory} from './flash-pools.mjs';
 import {localMoves} from './private-experts.mjs';
+
+// The variable that tells the owner's worker about its helper.
+export const nanoMove=split=>split?.move?{[split.pool?'MNB_EXPERT_POOL_MOVE':'MNB_HIP_EXPERT_MOVE']:split.move}:{};
+
 export {poolSource as nanoWorkerSource} from './expert-pool.mjs';
 
 export const nanoExpertBytes=2*768*4096*17/32;
@@ -37,8 +41,8 @@ export function offersNanoExact(worker,source=process.env) {
 // Keep workload-derived ID sets out of reports and ordinary coordinator
 // logs. The exact assignment is only for that host's control channel.
 export function publicNanoPlacement(plan) {
-  if(!plan?.expertMoves?.some(m=>m.ids)) return plan;
-  return {...plan,expertMoves:plan.expertMoves.map(({ids,...m})=>m)};
+  if(!plan?.expertMoves?.some(m=>m.ids||m.set)) return plan;
+  return {...plan,expertMoves:plan.expertMoves.map(({ids,set,...m})=>m)};
 }
 
 // One scoped envelope for one host, even when several hosts have Vulkan0.
@@ -195,8 +199,10 @@ export function bindNanoSplits(plan,site,role,assignment,source=process.env) {
 export function nanoReportSplits(assignment,bindings,device) {
   return assignment.moves.filter(m=>m.from===device).map(({to,layer,ids,experts,firstExpert,set,inexact})=>{
     const n=ids?.length??experts??512-firstExpert;
+    // The whole chain receives this report. Only the private assignment
+    // needs the stable digest that identifies this set across requests.
     return {to:bindings.get(to).index,layer,experts:n,bytes:n*nanoExpertBytes,kind:set!==undefined?'private':ids?'list':'suffix',
-      ...(set!==undefined&&{set}),sameKernel:inexact!==true};
+      sameKernel:inexact!==true};
   });
 }
 

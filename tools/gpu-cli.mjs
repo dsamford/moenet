@@ -37,6 +37,7 @@ const help=[
   '  --server and fixed --worker can override ms per layer for all local GPUs, e.g. --layer-ms Vulkan0=1.38:1.8 for 8:16 rows.',
   '  --server --resident-experts FILE reads private Nano/Flash hardware and profile settings at startup for automatic placement.',
   '  --server --private-experts FILE uses a finished Nano layout whose expert numbers stay on the machine that owns them. See docs/private-experts.md.',
+  '  --server --private-placement exact|inexact plans Nano from owner-approved private prices. Only inexact allows mixed native kernels.',
   '  --server, --join, --worker accept --vram-limit Vulkan0=23GB,Vulkan1=24GiB',
   '  --server, --join, --worker accept --backend vulkan|native and --experts int8|nvfp4, or a list such as Vulkan0=native,Vulkan1=vulkan.',
   '  Each site chooses for its own GPUs at every start. Vulkan is the default and required for iq2. A Mac is a worker only and always uses Metal.',
@@ -121,7 +122,7 @@ async function main([command,...args]) {
   const commands={
     report:['state','compare','json'],
     experts:['state','json'],
-    '--server':['resident-experts','private-experts','peer-links','layer-ms','wan-format','lan-format','bind-internal','bind-external','local-peer','internet-peer','no-report','backend','experts','bind','port','profile','vram-limit','model-dir','head','windows-device','state'],
+    '--server':['resident-experts','private-experts','private-placement','peer-links','layer-ms','wan-format','lan-format','bind-internal','bind-external','local-peer','internet-peer','no-report','backend','experts','bind','port','profile','vram-limit','model-dir','head','windows-device','state'],
     '--join':['enroll-only','peer-links','peer-address','peer-listen','bind-internal','bind-external','local-peer','internet-peer','no-report','backend','experts','port','hostname','pin','linux-devices','profile','vram-limit','model-dir','state','layers','sync-only','allow-inference'],
     '--worker':['peer-links','peer-address','peer-listen','auto-gpus','layers','bind-internal','bind-external','local-peer','internet-peer','no-report','backend','experts','tail','full-cache','resident','cache-only','layer-ms','profile','vram-limit','model-dir','state','sync-only','allow-inference'],
     run:['wan-format','lan-format','return','tokens','output-tokens','extended-handover','replay-prefix','out','reference','pipeline','rows','draft','warm-up','no-warm-up','with','without','state'],watch:['state'],list:['state'],stop:['state'],

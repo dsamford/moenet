@@ -93,7 +93,7 @@ const selections=c=>({evaluated:c.evaluatedRows*topK,kept:c.keptRows*topK,
 // no separate vote for the donor's block. Exclude *all* ambiguous owners.
 export function summarizeExpertTotals(totalsList,model) {
   const expected=routes(model);
-  check(expected&&array(totalsList,256)); // 16 report sites x 16 worker slots.
+  check(expected&&array(totalsList,256)); // Bound decoded entries even for incomplete reports.
   const owners=new Map();
   let missingWorkers=0,incompleteWorkers=0;
   for(const worker of totalsList) {

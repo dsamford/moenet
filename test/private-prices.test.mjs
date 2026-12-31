@@ -1,6 +1,7 @@
 // Prices for private expert sets. Made-up profiles, no card.
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import {existsSync} from 'node:fs';
 import {mkdtemp,readFile,rm,stat,writeFile} from 'node:fs/promises';
 import {tmpdir} from 'node:os';
 import {join} from 'node:path';
@@ -10,12 +11,13 @@ import {routed} from '../runtime/wan/network.mjs';
 import {exactLayout} from '../runtime/wan/resident-exact.mjs';
 import {privateSet,readPrivateList} from '../runtime/wan/private-experts.mjs';
 import {maxSessionSplits,phaseUs,priceCounts,validatePriceAnswer,validatePriceRequest} from '../runtime/wan/private-prices.mjs';
+import {privateQuotes} from '../runtime/wan/private-quotes.mjs';
 import {planPrivateFlash} from '../runtime/wan/flash-private-plan.mjs';
 import {choosePrivateFlash} from '../runtime/wan/private-search.mjs';
 import {sanitizeFlashProbe,validateFlashAssignment} from '../tools/flash-auto.mjs';
 import {flashDiscovery,receiveFlashAssignment} from '../tools/flash-discovery.mjs';
 import {compileResidentPlan} from '../tools/resident-planner.mjs';
-import {keepSets,privatePricer} from '../tools/private-prices.mjs';
+import {keepSets,localPricer,privatePricer} from '../tools/private-prices.mjs';
 
 const sha='a'.repeat(64),key='5c'.repeat(32),site='lab',shapes=[['prefill',8,400],['verify',1,60],['verify',4,240]];
 // Some experts are far more popular than others, and different ones in every layer.
@@ -52,6 +54,49 @@ const cut=(layer,a,...helpers)=>({layer,from:'Vulkan'+a,helpers:helpers.map(([b,
 
 for(const model of ['nano','flash']) {
   const data=[profile(model)],pricer=privatePricer(model,settings,data,{key});
+  // The hierarchical planner is a sibling PR. Exercise its independent
+  // pricing adapter as soon as both are present in the same checkout.
+  const adapter=new URL('../runtime/wan/private-price-cost.mjs',import.meta.url);
+  test(model+': hierarchical planner agrees with cached owner quotes for a shared helper',
+    {skip:!existsSync(adapter)&&'Requires the hierarchical placement branch'},async()=>{
+      const {privatePriceCosts}=await import(adapter);
+      const cards=settings.cards.map(c=>c.id);
+      const request=ask([cut(1,0,[1,128],[2,64]),cut(2,2,[1,256])],cards);
+      const seen=[],answer=await privateQuotes({site,model,...request,ask:async(id,q)=>{
+        assert.equal(id,site);
+        seen.push([q.cards.length,q.splits.length]);
+        return pricer.answer(q);
+      }});
+      assert.deepEqual(seen,[[3,0],[0,2]]);
+      for(const rows of [8,16]) {
+        const terms=privatePriceCosts({model,modelSha256:sha,cards,request,answer,selected:[0,1],rows});
+        const {shapes,whole,splits}=answer;
+        const cost=(i,col,phase='prefill')=>phaseUs(shapes,splits[i].us.map(s=>s[col]),phase,rows);
+        const base=(i,phase='prefill')=>phaseUs(shapes,whole[i*2].us[i],phase,rows);
+        const delta=(i,phase)=>Math.round(cost(i,0,phase)-base(i,phase))||0;
+        assert.deepEqual(terms.costUs,[delta(0,'verify'),0,delta(1,'verify')]);
+        assert.deepEqual(terms.prefillUs,[delta(0),0,delta(1)]);
+        assert.deepEqual(terms.serviceDeltaUs,[cost(0,1)-base(0),cost(0,2)+cost(1,2),cost(0,3)+cost(1,1)-base(1)].map(x=>Math.round(x)||0));
+      }
+    });
+  test(model+': only enrolled cards and quoted combinations can be persisted',async t=>{
+    const root=await mkdtemp(join(tmpdir(),'moenet-quotes-'));
+    t.after(()=>rm(root,{recursive:true,force:true}));
+    const file=join(root,'list.json'),config=join(root,'prices.json');
+    await writeFile(config,JSON.stringify({[model]:{...settings,profiles:['profile.json']}}));
+    await writeFile(join(root,'profile.json'),JSON.stringify(data[0]));
+    const source={MOENET_EXPERT_PRIVATE_PRICES:config,MOENET_EXPERT_PRIVATE:file};
+    const own=localPricer({id:site,manifestSha256:sha,devices:settings.cards.slice(0,2)},{source,model});
+    assert.throws(()=>own.answer(ask([cut(1,0,[2,64])])),/outside this offer/);
+    const q=ask([cut(1,0,[1,64])]);
+    const [set]=own.answer(q).splits[0].sets;
+    const m={site,layer:1,from:'Vulkan0',to:'Vulkan1',experts:64,set};
+    for(const change of [{to:'Vulkan2'},{from:'Vulkan1'},{layer:2},{experts:128},{set:'e'.repeat(64)}])
+      assert.throws(()=>own.keep([{...m,...change}],file),/not offered/);
+    await assert.rejects(stat(file),{code:'ENOENT'});
+    own.keep([m],file);
+    assert.ok(readPrivateList(file,model,sha).has(set));
+  });
   test(model+': the three times agree with the planner for shared numbers',()=>{
     const request=ask([cut(1,0,[1,64]),cut(1,0,[1,256]),cut(2,0,[2,384]),cut(3,0,[1,128],[2,256]),cut(4,2,[1,128])],['Vulkan0','Vulkan1','Vulkan2']);
     const a=validatePriceAnswer(pricer.answer(request),request,model);
@@ -87,6 +132,12 @@ for(const model of ['nano','flash']) {
   });
 }
 
+test('unmarked widths retain their shares when prefill has no tagged measurement',()=>{
+  const unmarked=[{phase:'inference',rows:8,share:.25},{phase:'inference',rows:16,share:.75}];
+  assert.equal(phaseUs(unmarked,[100,300],'prefill',8),250);
+  assert.equal(phaseUs(unmarked,[100,300],'verify',16),250);
+});
+
 test('a request may only name known cards, the fixed counts and one model',()=>{
   const pricer=privatePricer('flash',settings,[profile('flash')],{key});
   for(const wrong of [{...ask(),modelSha256:'b'.repeat(64)},{...ask(),file:'x'},ask([cut(37,0,[1,64])]),ask([cut(1,0,[0,64])]),ask([cut(1,0)]),
@@ -113,7 +164,22 @@ test('chosen sets go into the private list, with one key',async t=>{
   keepSets(file,'flash',sha,key,[one]);
   keepSets(file,'flash',sha,key,[one,two]);
   assert.deepEqual([...readPrivateList(file,'flash',sha).values()],[one,two]);
-  assert.equal((await stat(file)).mode&0o777,0o600);
+  if(process.platform==='win32') {
+    const {execFileSync}=await import('node:child_process');
+    const script=`
+      $ErrorActionPreference='Stop'
+      $acl=[IO.File]::GetAccessControl($env:LIST_FILE)
+      $user=[Security.Principal.WindowsIdentity]::GetCurrent().User
+      $sid=[Security.Principal.SecurityIdentifier]
+      $rules=$acl.GetAccessRules($true,$true,$sid)
+      if (!$acl.AreAccessRulesProtected -or !$acl.GetOwner($sid).Equals($user) -or
+          $rules.Count -ne 1 -or !$rules[0].IdentityReference.Equals($user) -or
+          $rules[0].IsInherited -or $rules[0].AccessControlType -ne 'Allow' -or
+          $rules[0].FileSystemRights -ne 'FullControl') { exit 1 }
+    `;
+    execFileSync(join(process.env.SystemRoot,'System32/WindowsPowerShell/v1.0/powershell.exe'),
+      ['-NoProfile','-NonInteractive','-Command',script],{windowsHide:true,env:{SystemRoot:process.env.SystemRoot,LIST_FILE:file}});
+  } else assert.equal((await stat(file)).mode&0o777,0o600);
   assert.equal(JSON.parse(await readFile(file,'utf8')).sets.length,2);
   assert.throws(()=>keepSets(file,'flash',sha,'d'.repeat(64),[two]),/another key/);
 });

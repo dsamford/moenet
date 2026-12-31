@@ -12,6 +12,7 @@ import {decoderChoice} from '../runtime/wan/gpu-experiment.mjs';
 import {runtimeReserve} from '../runtime/wan/gpu-cards.mjs';
 import {residentPeak,residentPeaks,residentPrices,residentStages,validateExpertPlan} from '../runtime/wan/resident-experts.mjs';
 import {nanoFixedCosts,nanoSplitCuts,nanoSplits} from '../runtime/wan/nano-split-layout.mjs';
+import {bindResidentLayout} from '../runtime/wan/resident-memory.mjs';
 import {coordinatorDevices,isNative,siteChoice} from '../runtime/wan/gpu-native.mjs';
 import {maxContext,routed,segmentRowBytes,headRowBytes} from '../runtime/wan/network.mjs';
 import {stageCap,stageContext} from './native-long.mjs';
@@ -384,9 +385,9 @@ export function chooseNanoLayers(cards,cut,unit,vram,stages,previous,reserved) {
     const peak=(i,s,n)=>residentPeak(stages,i,s,n,terms[i]);
     return chooseLayers(cards,cut,unit,need,routed.length,peak,serial);
   }
-  const exact=stages?.plan?.exact;
-  const peak=exact?(i,s,n)=>residentPeak(stages,i,s,n):stages?.cost;
-  const result=chooseLayers(cards,cut,unit,vram,routed.length,peak,exact&&stages.cost);
+  const phased=stages?.plan?.exact||stages?.wholePhases;
+  const peak=phased?(i,s,n)=>residentPeak(stages,i,s,n):stages?.cost;
+  const result=chooseLayers(cards,cut,unit,vram,routed.length,peak,phased&&stages.cost);
   if(!result.counts&&stages?.split)
     result.counts=nanoSplitCuts({cards,stages,cut,vram,previous,reserved});
   return result;
@@ -509,12 +510,12 @@ export function chooseGpuLayout({tokens=full,profile='iq2',devices,outputCap=sta
     if(better(score,best?.score)) best={score,linuxBottleneckMs,layerCounts,devices:placement,prices,expertMoves:paired?.expertMoves};
   }
   if(!best) throw Error('Insufficient GPU memory for any cached layer split. Closest split: '+shortage);
-  return {layerCounts:best.layerCounts,devices:best.devices,linuxBottleneckMs:best.linuxBottleneckMs,
+  return bindResidentLayout({layerCounts:best.layerCounts,devices:best.devices,linuxBottleneckMs:best.linuxBottleneckMs,
     ...(resident&&best.prices),
     ...(best.expertMoves&&{expertMoves:best.expertMoves}),
     policy:resident?'resident-experts':shared?(allTimed?'all-layer-ms':timed?'linux-layer-ms-windows-midpoint':'equal-stage-speed'):
       (timed?'linux-layer-ms':'equal-linux-speed'),
-    ...(shared&&{windowsRange:[first,last],bottleneckMs:allTimed?Math.max(...best.devices.map(c=>c.stageMs)):null})};
+    ...(shared&&{windowsRange:[first,last],bottleneckMs:allTimed?Math.max(...best.devices.map(c=>c.stageMs)):null})},devices);
 }
 
 // Further GPUs of the coordinator run layers only. The first one also has the

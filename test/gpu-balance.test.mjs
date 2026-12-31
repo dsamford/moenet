@@ -1,4 +1,5 @@
 import {chooseAfterUnload,reviewResident} from '../tools/gpu-benchmark.mjs';
+import {ResidentMemory} from '../runtime/wan/resident-memory.mjs';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {readFile} from 'node:fs/promises';
@@ -126,20 +127,23 @@ test('a tighter spread cannot evict a warm route when the slowest stage is uncha
   const devices=cards().map((d,i)=>({...d,freeBytes:[2882535424,11551862784,11557036032][i]}));
   const cold=devices.map((d,i)=>({...d,freeBytes:d.freeBytes+start.devices[i].estimatedVramBytes}));
   assert.deepEqual(chooseAfterUnload({...base,devices:cold}).layerCounts,[5,11,12]);
-  const keep=reviewResident({...base,devices},start);
+  const memory=new ResidentMemory();
+  const keep=reviewResident({...base,devices},start,memory);
   assert.equal(keep.reload,false);
   assert.deepEqual(keep.to,start.layerCounts);
   // A single Linux timing cannot be compared against untimed layer counts.
   const partial=devices.map((d,i)=>i===1?{...d,layerMs:3}:d);
-  assert.equal(reviewResident({...base,devices:partial},start).reload,false);
-  // With both Linux timings, moving one layer off the slower GPU helps.
+  assert.equal(reviewResident({...base,devices:partial},start,memory).reload,false);
+  // With both Linux timings, moving one layer off the slower GPU helps. The
+  // coordinator needs memory for it that a cold start would find as well.
+  partial[0]={...partial[0],freeBytes:partial[0].freeBytes+1e9};
   partial[2].layerMs=2.9;
-  const timed=reviewResident({...base,devices:partial},start);
+  const timed=reviewResident({...base,devices:partial},start,memory);
   assert.equal(timed.reload,true);
   assert.deepEqual(timed.to,[5,11,12]);
   // More headroom now improves the actual limiting stage.
-  devices[0].freeBytes=5e9;
-  const faster=reviewResident({...base,devices},start);
+  devices[0].freeBytes=6e9;
+  const faster=reviewResident({...base,devices},start,memory);
   assert.equal(faster.reload,true);
   assert.equal(faster.reason,'balance');
   assert.deepEqual(faster.to,[6,11,11]);

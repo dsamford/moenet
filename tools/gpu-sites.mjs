@@ -71,13 +71,15 @@ function inspectDevices(inventory,config,plan,workers) {
       'Reported free VRAM equals total VRAM. The driver may be reporting capacity instead of available memory.':null;
     const vramLimitBytes=limits[device]??null;
     const budgetBytes=Math.min(gpu.freeBytes,vramLimitBytes??gpu.freeBytes);
-    if(!budgets) return {id:device,card,freeBytes:gpu.freeBytes,totalBytes:gpu.totalBytes,...(vramLimitBytes!==null&&{vramLimitBytes})};
-    // Now the chip is known, so its own reserve replaces the general one.
+    // Fixed rosters must still match on a resident review. Check on the host
+    // that owns the GPU so the budget probe never needs to send a PCI address.
     const worker=workers?.find(w=>w.id===device);
     if(worker?.expectedVulkan&&!isDeepStrictEqual(worker.expectedVulkan,vulkanBinding(gpu)))
       throw Error('Vulkan GPU binding changed on '+device);
     if(worker?.pci&&(worker.pci!==pciAddress(gpu.deviceId)||worker.pciId!==gpu.pciId||worker.driverVersion!==gpu.driverVersion))
       throw Error('Native GPU binding changed on '+device);
+    if(!budgets) return {id:device,card,freeBytes:gpu.freeBytes,totalBytes:gpu.totalBytes,...(vramLimitBytes!==null&&{vramLimitBytes})};
+    // Now the chip is known, so its own reserve replaces the general one.
     const {index,runtimeBytes}=budgets[i],estimatedVramBytes=budgets[i].estimatedVramBytes+(runtimeBytes===undefined||!worker?0:runtimeReserve(worker)+(budgets[i].draftScratchBytes??0)-runtimeBytes);
     if(!Number.isSafeInteger(estimatedVramBytes)||estimatedVramBytes<1)
       throw Error('Invalid VRAM estimate on '+device);
@@ -197,8 +199,8 @@ export function nativeLaunchGuard(registered,file,resolve=localWorkers,check=tes
 
 // Probe before deciding the partition. A valid split may exist even if the
 // legacy 7/7/14 assignment exceeds one card's current budget.
-export async function placementDevices(config) {
-  return probeInventory(config);
+export async function placementDevices(config,workers,read=readGpus) {
+  return inspectDevices(await read(),config,undefined,workers);
 }
 
 // The workers of this request must be those that the site announced. Native cards
@@ -410,7 +412,7 @@ export async function runSite(values,channel,replaced) {
   const coordinator=!channel.report.join;
   const {chain}=channel;
   const recorder=channel.recorder=new RunReporter({...(chain&&{sites:chain.boxes.length+1}),dir:channel.report.dir,version:channel.report.version,peer:channel.report.peer,
-    site:coordinator?0:chain?.box??1,role:coordinator?'coordinator':'worker'});
+    slots:channel.report.slots,site:coordinator?0:chain?.box??1,role:coordinator?'coordinator':'worker'});
   recorder.timing=gpuTimingEnabled();
   recorder.begin('setup');
   try {return await siteRun(values,channel,recorder,use);}

@@ -6,6 +6,7 @@ import {pciAddress} from './gpu-memory.mjs';
 import {isNative,peerWorkers,workerSummary,measuredLayers} from './gpu-native.mjs';
 import {chooseElastic} from './elastic-placement.mjs';
 import {offersNanoExact,offersNanoSplit} from './nano-split.mjs';
+import {ResidentMemory} from './resident-memory.mjs';
 
 export function validateInventory(devices,summaries,profile) {
   if(!Array.isArray(devices)||devices.length<1||devices.length>maxLinuxGpus||!Array.isArray(summaries))
@@ -87,14 +88,15 @@ export async function inventory({discover,profile,limits,test,time,saved,refused
 }
 
 const same=(a,b)=>a.id===b.id&&a.pci===b.pci&&isDeepStrictEqual(a.worker,b.worker);
-export function planInventory(options,previous,resident=false) {
+export function planInventory(options,previous,resident=false,memory=new ResidentMemory()) {
   // Only add back memory owned by the same physical device. Never use
-  // this estimate for loading. A changed route first drains both sites.
-  const devices=options.devices.map((d,i)=>{
-    const old=previous?.active.find((a,j)=>(i===0)===(j===0)&&same(a,d));
-    if(!resident||!old) return d;
-    return {...d,freeBytes:Math.min(d.totalBytes??Number.MAX_SAFE_INTEGER,d.freeBytes+old.estimatedVramBytes)};
-  });
+  // this value for loading. A changed route first drains both sites.
+  let {devices}=options;
+  if(resident&&previous) {
+    const loaded=devices.map((d,i)=>previous.active.find((a,j)=>(i===0)===(j===0)&&same(a,d)));
+    const available=memory.unloaded(previous.plan,devices,loaded,previous.active);
+    devices=devices.map((d,i)=>loaded[i]?{...d,freeBytes:available[i]}:d);
+  }
   const plan=chooseElastic({...options,devices,previous:previous?.plan});
   const active=plan.devices.map((p,i)=>{
     const d=i===0?devices[0]:devices.slice(1).find(d=>d.id===p.id);

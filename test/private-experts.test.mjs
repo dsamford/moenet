@@ -1,7 +1,8 @@
 // Fixed expert sets that only their own machine knows. Made-up machines, no card.
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import {chmod,mkdtemp,rm,writeFile} from 'node:fs/promises';
+import {chmod,mkdtemp,rm} from 'node:fs/promises';
+import {writeListFile} from '../runtime/wan/private-list-file.mjs';
 import {tmpdir} from 'node:os';
 import {join} from 'node:path';
 import {duplexPair} from 'node:stream';
@@ -36,7 +37,7 @@ const config={coordinator:false,site:'lab'};
 async function listFile(t,value=list()) {
   const dir=await mkdtemp(join(tmpdir(),'moenet-private-')),file=join(dir,'list.json');
   t.after(()=>rm(dir,{recursive:true,force:true}));
-  await writeFile(file,typeof value==='string'?value:JSON.stringify(value),{mode:0o600});
+  writeListFile(file,typeof value==='string'?value:JSON.stringify(value));
   return file;
 }
 function environment(t,values) {

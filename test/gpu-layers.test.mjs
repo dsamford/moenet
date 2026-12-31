@@ -106,14 +106,14 @@ test('every split over 1 to 4 cards per box is accepted by layout, planner, prot
   assert.equal(seen,27+351*2+2925*3+17550);
 });
 
-test('any number of cards up to eight per box works, more or none is refused',()=>{
-  for(let local=1;local<=8;local++) for(let remote=1;remote<=8;remote++) {
+test('one through 27 cards per box work when every active GPU has at least one layer',()=>{
+  for(let local=1;local<routed.length;local++) for(let remote=1;local+remote<=routed.length;remote++) {
     const counts=evenCounts(local+remote),{owners}=site('linux',local,remote,counts);
     validateGroups(owners,'mxfp4-q8');
     assert.equal(sum(counts),28);
     assert.equal(boxOwners(owners,1).length,remote);
   }
-  for(const [local,remote] of [[9,1],[1,9],[1,0]]) assert.throws(()=>site('linux',local,remote,evenCounts(local+remote)));
+  for(const [local,remote] of [[28,1],[1,28],[1,0]]) assert.throws(()=>site('linux',local,remote,evenCounts(local+remote)));
   for(const bad of [[28],[0,28],[14,13],[14,15],[13.5,14.5],['14',14],[14,,14]]) assert.throws(()=>layerLayout(bad));
   // The older sessions keep their own limits.
   assert.throws(()=>siteConfig({...linux,profile:'mxfp4',linuxDevices:ids(3)},16384),/one or two/);
@@ -409,7 +409,8 @@ test('worker launch refuses swapped, repeated, missing or foreign layer files an
   assert.throws(()=>args(long,deep(1300)),/too long/);
 });
 
-for(const [local,counts] of [[1,[12,16]],[1,[5,9,6,8]],[2,[3,4,10,11]],[1,[1,1,1,1,1,1,1,1,20]],[8,[1,1,1,1,1,1,1,1,20]]])
+for(const [local,counts] of [[1,[12,16]],[1,[5,9,6,8]],[2,[3,4,10,11]],[1,[1,1,1,1,1,1,1,1,20]],[8,[1,1,1,1,1,1,1,1,20]],
+  [1,Array(28).fill(1)],[14,Array(28).fill(1)]])
   test('a session with '+local+' + '+(counts.length-local)+' cards and layers '+counts.join('/')+' visits every layer in order',async t=>{
   const dir=await folder(t),index=layerIndex('mxfp4-q8'),remote=counts.length-local;
   for(const {file,bytes} of index.layers) await placeholder(join(dir,file),bytes);
@@ -623,6 +624,53 @@ test('Nano registration passes digests of private sets on, and never runs withou
   await limit(job,deadline);
   assert.deepEqual(received.layerCounts,[10,9,9]);
   assert.deepEqual(received.nanoSplit,{version:3,modelSha256,moves:[{...move,inexact:true}]});
+});
+
+for(const count of [1,2]) test('automatic private Nano placement over '+(count+1)+' registered sites',async t=>{
+  const before=process.env.MOENET_EXPERT_OVERLAP;
+  t.after(()=>{if(before===undefined) delete process.env.MOENET_EXPERT_OVERLAP;else process.env.MOENET_EXPERT_OVERLAP=before;});
+  process.env.MOENET_EXPERT_OVERLAP='1';
+  const l=await lab(t,{devices:'Vulkan0,Vulkan1'}),peers=[];
+  for(let i=0;i<count;i++) peers.push({id:await l.enroll('box'+i,{layers:'1-28'}),name:'box'+i});
+  await l.restart({'private-placement':'exact','layer-ms':'Vulkan0=1:1'});
+  const jobs=peers.map(p=>l.join(p.name,{'allow-inference':true,'cache-only':true,backend:'native'},{
+    resolveLocal:async cfg=>cfg.linuxDevices.map((id,index)=>({id,path:'matrix',experts:'int8',driver:'test',pci:'0000:0'+(index+1)+':00.0',
+      sha256:{worker:'b'.repeat(64),library:'c'.repeat(64)},index,backend:'hip',arch:'gfx1201',expertPoolV1:true,expertAdmissionV2:true})),
+    testLocal:async workers=>workers,time:async()=>({ms8:1,ms16:1}),marks:async()=>undefined,
+    privateSource:{MOENET_EXPERT_PRIVATE_PRICES:'local',MOENET_EXPERT_PRIVATE:'only-here'},
+    privatePricer({id,manifestSha256},{model}) {
+      assert.equal(id,p.id);
+      assert.equal(model,'nano');
+      p.asks=0;
+      return {answer(q) {
+        p.asks++;
+        assert.equal(q.modelSha256,manifestSha256);
+        assert.ok(!p.started);
+        return {version:1,modelSha256:manifestSha256,shapes:[{phase:'verify',rows:5,share:1},{phase:'prefill',rows:16,share:1}],
+          whole:q.cards.map(card=>({card,us:Array.from({length:28},()=>[1000,1000])})),
+          splits:q.splits.map(s=>s.from==='Vulkan0'&&s.helpers.length===1&&s.helpers[0][1]===64?
+            {sets:[s.layer.toString(16).padStart(64,'0')],us:[[100,80,50],[150,100,90]]}:null)};
+      },keep(moves,file) {assert.equal(file,'only-here');p.kept=moves;}};
+    },
+    async run(_args,channel) {p.started=true;p.received=channel.nanoSplit;}
+  }));
+  for(const j of jobs) j.catch(()=>{});
+  for(let i=0;!(await l.status()).every(p=>p.status==='ready');i++) {
+    assert.ok(i<300,'worker failed to reach ready');
+    await Promise.race([pause(20),...jobs]);
+  }
+  const ids=peers.map(p=>p.id);
+  await control(l.state,{command:'run',...(count===1?{id:ids[0]}:{with:ids}),tokens:16384,out:join(l.root,'run.json')});
+  await limit(Promise.all(jobs),deadline);
+  assert.ok(peers.some(p=>p.received));
+  for(const p of peers) {
+    assert.ok(p.started&&p.asks>0);
+    if(p.received) {
+      assert.equal(p.received.version,3);
+      assert.deepEqual(p.kept,p.received.moves.map(m=>({...m,site:p.id})));
+      assert.ok(p.kept.every(m=>m.set&&m.experts===64&&!m.ids));
+    }
+  }
 });
 
 test('a box with seven worker cards registers, is placed and starts without a transfer',async t=>{

@@ -1,7 +1,10 @@
 import {validateExact} from './resident-exact.mjs';
+import {maxOffers,maxCards} from './layer-files.mjs';
+import {flashMaxOffers} from './flash-model.mjs';
 // A cost record cannot change a budget, native binding or file range.
 // Integer microseconds keep independent Flash assignments reproducible.
 export const residentKeepRatio=1.03;
+export const priceCardLimit=model=>model==='flash'?flashMaxOffers+1:(maxOffers+1)*maxCards;
 const size={flash:36,nano:28};
 // Both profiles have 512 routed experts. Leave at least one 32-expert
 // tile on each device. Each price vector is indexed by the number moved.
@@ -29,13 +32,17 @@ export function validateExpertPlan(plan,model,digest) {
     (model==='flash'||model==='nano')&&plan.model===model&&
     typeof plan.modelSha256==='string'&&/^[a-f0-9]{64}$/.test(plan.modelSha256)&&
     (digest===undefined||digest===plan.modelSha256));
-  requireCost(Array.isArray(plan.cards)&&plan.cards.length>0&&plan.cards.length<=(model==='flash'?13:72)&&
+  requireCost(Array.isArray(plan.cards)&&plan.cards.length>0&&plan.cards.length<=priceCardLimit(model)&&
     Array.isArray(plan.splits)&&plan.splits.length<=(model==='flash'?1024:maxLinks*size.nano)&&
     (plan.links===undefined||Array.isArray(plan.links)&&plan.links.length<=maxLinks));
   const cards=new Map(),seen=new Set();
+  // Private Nano admission supplies a complete whole-layer table without
+  // exporting the profile needed for a public exact expert plan.
+  const wholePhases=model==='nano'&&!plan.splits.length&&!plan.links?.length&&
+    plan.cards.every(c=>c?.prefillUs!==undefined);
   for(const c of plan.cards) {
     requireCost(hasOnly(c,['site','id','us','prefillUs'])&&name(c.site)&&name(c.id)&&
-      (c.prefillUs===undefined||!!plan.exact&&vector(c.prefillUs,size[model],validResidentUs))&&
+      (c.prefillUs===undefined||(!!plan.exact||wholePhases)&&vector(c.prefillUs,size[model],validResidentUs))&&
       vector(c.us,size[model],validResidentUs)&&!cards.has(key(c.site,c.id)));
     cards.set(key(c.site,c.id),c.us);
   }
@@ -95,6 +102,7 @@ export function residentStages(plan,cards,model) {
   // Index only on demand so whole-layer searches never scan the split table.
   let splits;
   return {cost,inexact:plan.inexact===true,...(plan.exact&&{plan}),
+    ...(model==='nano'&&!plan.exact&&data.every(c=>c.prefillUs)&&{wholePhases:true}),
     costs:byCut(cost),prefillCost,prefillCosts:byCut(prefillCost),serviceCost,serviceCosts:byCut(serviceCost),
     split(i,j,layer,experts) {
       const a=data[i],b=data[j];
@@ -111,7 +119,7 @@ export function residentStages(plan,cards,model) {
 // stage time and the physical GPU's work, including all incoming jobs.
 // Generation has one serial critical path and already waits for helpers.
 export function residentPeak(stages,i,start,count,fixed) {
-  if(!stages.plan?.exact) return stages.cost(i,start,count);
+  if(!stages.plan?.exact&&!stages.wholePhases) return stages.cost(i,start,count);
   return Math.max(stages.prefillCost(i,start,count)+(fixed?.prefillMs??0),
     stages.serviceCost(i,start,count)+(fixed?.serviceMs??0));
 }
@@ -120,7 +128,7 @@ export function residentPrices(stages,counts,charge) {
   if(!stages) return {};
   const shifted=(values,delta)=>delta?values.map((ms,i)=>(Math.round(ms*1000)+delta[i])/1000):values;
   return {expertCostMs:shifted(stages.costs(counts),charge?.costUs),
-    ...(stages.plan?.exact&&{
+    ...((stages.plan?.exact||stages.wholePhases)&&{
       expertPrefillMs:shifted(stages.prefillCosts(counts),charge?.prefillUs),
       expertServiceMs:shifted(stages.serviceCosts(counts),charge?.serviceDeltaUs)})};
 }

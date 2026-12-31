@@ -14,10 +14,10 @@ const maxShapes=16,maxCards=64,maxUs=600000000,most=480;
 const layersOf={flash:flashRouted.length,nano:routed.length};
 const need=(ok,why)=>{if(!ok) throw Error('Private expert prices: '+why);};
 const only=(v,keys)=>v!==null&&typeof v==='object'&&!Array.isArray(v)&&Object.keys(v).length===keys.length&&keys.every(k=>Object.hasOwn(v,k));
-const card=v=>typeof v==='string'&&/^Vulkan(0|[1-9]\d{0,4})$/.test(v);
+const card=v=>typeof v==='string'&&/^Vulkan(0|[1-9]\d{0,4})$/.test(v)&&Number(v.slice(6))<65535;
 const hex=v=>typeof v==='string'&&/^[a-f0-9]{64}$/.test(v);
 const whole=(v,lo,hi)=>Number.isSafeInteger(v)&&v>=lo&&v<=hi;
-const list=(v,lo,hi)=>Array.isArray(v)&&v.length>=lo&&v.length<=hi;
+const list=(v,lo,hi)=>Array.isArray(v)&&v.length>=lo&&v.length<=hi&&Object.keys(v).length===v.length;
 
 export const splitKey=q=>[q.layer,q.from,...q.helpers.flat()].join(' ');
 
@@ -25,7 +25,7 @@ export const splitKey=q=>[q.layer,q.from,...q.helpers.flat()].join(' ');
 // `cards` asks for the times of whole layers. The first helper gets the rarest experts, the
 // next one those that follow. `layer` counts routed layers from 1.
 export function validatePriceRequest(q,model,modelSha256) {
-  need(only(q,['version','modelSha256','cards','splits'])&&q.version===1&&q.modelSha256===modelSha256,'the request is for another model or version');
+  need(Object.hasOwn(layersOf,model)&&hex(modelSha256)&&only(q,['version','modelSha256','cards','splits'])&&q.version===1&&q.modelSha256===modelSha256,'the request is for another model or version');
   need(list(q.cards,0,maxCards)&&q.cards.every(card)&&new Set(q.cards).size===q.cards.length,'invalid cards');
   need(list(q.splits,0,maxPriceSplits),'the request is too long');
   const seen=new Set();
@@ -50,7 +50,7 @@ export function validatePriceAnswer(a,request,model) {
   need(list(a.shapes,1,maxShapes),'invalid batch shapes');
   const shares=new Map(),named=new Set();
   for(const s of a.shapes) {
-    need(only(s,['phase','rows','share'])&&['verify','prefill','inference'].includes(s.phase)&&whole(s.rows,0,16)&&
+    need(only(s,['phase','rows','share'])&&['verify','prefill','inference'].includes(s.phase)&&whole(s.rows,s.phase==='inference'?0:1,16)&&
       Number.isFinite(s.share)&&s.share>=0&&s.share<=1&&!named.has(s.phase+s.rows),'invalid batch shapes');
     named.add(s.phase+s.rows);
     shares.set(s.phase,(shares.get(s.phase)??0)+s.share);
@@ -69,8 +69,14 @@ export function validatePriceAnswer(a,request,model) {
 }
 
 // One number per phase. A phase that was never seen takes the unmarked batches, or all.
-export function phaseUs(shapes,values,phase) {
+export function phaseUs(shapes,values,phase,rows) {
   const tag=[phase,'inference'].find(t=>shapes.some(s=>s.phase===t));
+  // A prompt has a configured batch width. Verification instead uses the
+  // observed distribution of accepted and rejected proposals.
+  if(phase==='prefill'&&tag==='prefill'&&(rows===8||rows===16)) {
+    const match=shapes.findIndex(s=>s.phase===tag&&s.rows===rows&&s.share>0);
+    if(match>=0) return values[match];
+  }
   const weights=shapes.map(s=>!tag||s.phase===tag?s.share:0),sum=weights.reduce((a,b)=>a+b,0);
   return weights.reduce((n,w,i)=>n+w*values[i],0)/sum;
 }
