@@ -66,9 +66,10 @@ public:
 #ifdef __linux__
     // Closing stdin can race the final stream mark arriving from the worker
     // before. Drain the notices in order and require EOF from both sources.
-    bool header(uint32_t *h) {
+    // `stopped` ends the wait early, for a worker that was told to stop.
+    template<class Stopped> bool header(uint32_t *h,Stopped stopped) {
         for(bool gone=false;;) {
-            if(gone && parent_closed) return false;
+            if((gone && parent_closed) || stopped()) return false;
             pollfd wait[2]={{gone?-1:in.bell,POLLIN,0},{parent_closed?-1:0,POLLIN,0}};
             if(poll(wait,2,-1)<0) {
                 if(errno==EINTR) continue;
@@ -90,6 +91,7 @@ public:
             }
         }
     }
+    bool header(uint32_t *h) {return header(h,[] {return false;});}
     // Copies the batch that header() announced and checks every value. The slot
     // is free again on return, so the sender can never change a batch in use.
     void take(float *data,size_t count) {
@@ -219,6 +221,7 @@ private:
         return true;
     }
 #else
+    template<class Stopped> bool header(uint32_t *,Stopped) {return false;}
     bool header(uint32_t *) {return false;}
     void take(float *,size_t) {}
     void give(const uint32_t *,const float *,size_t) {}
