@@ -27,6 +27,7 @@ import {testCards} from '../runtime/wan/gpu-selftest.mjs';
 import {parseVramLimit} from '../runtime/wan/gpu-memory.mjs';
 import {discoverLinuxGpus} from '../runtime/wan/gpu-discovery.mjs';
 import {inventory,validateInventory,selectInventory,planInventory} from '../runtime/wan/elastic-pool.mjs';
+import {ResidentMemory} from '../runtime/wan/resident-memory.mjs';
 import {draftKernels,decoderDirectory} from '../runtime/wan/cuda-coordinator.mjs';
 import {reader} from '../runtime/wan/transport.mjs';
 import {residentSettings,checkReuse,reviewResident,chooseAfterUnload} from './gpu-benchmark.mjs';
@@ -1236,6 +1237,7 @@ export async function startServer(opts,{modelRoot=join(home,'models','phase0'),s
         ...(draftMode!=='fixed'&&{draftMode}),
         ...((rows!==defaultRows||pipeline>legacyPipeline)&&{rows,pipeline})});
       let placement,activeReturn,pool,learned;
+      const memory=new ResidentMemory();
       async function resources(residentProbe=false) {
         const [local,remote]=await Promise.all([probe({...cfg,...choice}),get(read,elastic?600000:120000)]);
         if(elastic){
@@ -1323,12 +1325,12 @@ export async function startServer(opts,{modelRoot=join(home,'models','phase0'),s
           const snapshot=await resources(true);
           let review;
           if(elastic){
-            const trial=planInventory(snapshot,pool,true);
+            const trial=planInventory(snapshot,pool,true,memory);
             current.omitted=trial.plan.omitted;
             review={from:placement.layerCounts,to:trial.plan.layerCounts,reload:trial.moved,
               reason:trial.changed?'membership':trial.moved?'balance':'keep',
               freeBytes:snapshot.devices.map(d=>d.freeBytes)};
-          } else review=reviewResident(snapshot,placement);
+          } else review=reviewResident(snapshot,placement,memory);
           if(activeReturn!==current.session.returnMode) {
             review.reload=true;
             review.reason='return-mode';
