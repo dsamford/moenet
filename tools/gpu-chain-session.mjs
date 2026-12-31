@@ -5,6 +5,7 @@ import {gpuWarmReserve,maxGpuDraft} from '../runtime/wan/context.mjs';
 import {mtp} from '../runtime/wan/decoder.mjs';
 import {chooseChain,reviewChain} from './gpu-chain-plan.mjs';
 import {nanoAssignment,publicNanoPlacement} from '../runtime/wan/nano-split.mjs';
+import {ResidentMemory} from '../runtime/wan/resident-memory.mjs';
 
 const everyPart=Array.from({length:28},(_,i)=>i);
 
@@ -30,6 +31,7 @@ export async function runChain({members,first,settings,options,relayed,coordinat
   const {capacity,context,warmup,rows,pipeline,draftMode}=settings;
   const resident=members.every(m=>m.current.resident);
   const state=status=>{for(const {current} of members) current.status=status;};
+  const memory=new ResidentMemory();
   let task=first,requestedAt=performance.now(),placement,activeReturn,completed=0,review,wake=()=>{};
   const lost=()=>members.some(({current})=>current.disconnected||current.socket.destroyed);
   for(const {current} of members) current.start=next=>wake(next);
@@ -94,7 +96,7 @@ export async function runChain({members,first,settings,options,relayed,coordinat
     if(resident) channel.rebalance=async()=>{
       const start=performance.now();
       await cache.recheck?.();
-      review=reviewChain(await plan(),placement);
+      review=reviewChain(await plan(),placement,memory);
       if(activeReturn!==settings.returnMode&&settings.returnMode) Object.assign(review,{reload:true,reason:'return-mode'});
       await all((c,i)=>put(c.socket,{reload:review.reload,...onward(task,i)}));
       review.probeMs=performance.now()-start;

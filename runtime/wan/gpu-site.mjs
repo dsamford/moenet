@@ -19,7 +19,8 @@ import {limit,send} from './peer.mjs';
 import {gpuModel} from './gpu-model.mjs';
 import {launch,reader,validateReply} from './transport.mjs';
 import {gpuTimingEnabled} from './gpu-env.mjs';
-import {confirmNanoAllocations,offersNanoSplit} from './nano-split.mjs';
+import {hipHelpers,hipView} from './hip-view.mjs';
+import {confirmNanoAllocations,nanoMove,offersNanoSplit} from './nano-split.mjs';
 import {askReport,blame,frames,isBeat,isReportFrame,measureLink,packPart,packParts,readBody,readPart,readReportHeader,reportFrame} from './run-report.mjs';
 import {phaseFormats,linkMeter,openHeader,wireSize} from './link-format.mjs';
 import {tcpCounters,tcpSince} from './run-sampler.mjs';
@@ -84,6 +85,11 @@ async function localWorkers(manifest,site,dir,box,open,recorder,expertWarmup) {
       // Shard verification and the peer handshake may take long enough for
       // local VRAM availability to change. Check before loading any worker.
       await site.beforeLaunch?.();
+      // A worker sees only its own HIP cards. Prove which ones these are before it loads.
+      const views=await Promise.all(local.map(async o=>{
+        const native=site.natives?.[o.device],split=site.nanoSplits?.get(o.device);
+        return native&&open===launch?blamed(o.index,()=>hipView(native,hipHelpers(nanoMove(split),split?.placements))):undefined;
+      }));
       if(closing) throw Error('GPU site stopped');
       const timing=gpuTimingEnabled(),started=[];
       const nanoSplitHost=layers&&local.filter(w=>offersNanoSplit(site.natives?.[w.device])).length>=2;
@@ -94,7 +100,7 @@ async function localWorkers(manifest,site,dir,box,open,recorder,expertWarmup) {
         const more=layers?{layerFiles:paths[i]}:{secondModel,thirdModel};
         started.push({ms:performance.now(),freeBytes:freemem()});
         // No await between two launches, or close() could miss a worker.
-        try {workers.push(open(owner,model,2,{...more,demand:local.length>1,...(site.natives?.[owner.device]&&{native:site.natives[owner.device]}),...(site.cards?.[owner.device]&&{card:site.cards[owner.device]}),...(tailPath&&owner===local.at(-1)&&{tailPath}),
+        try {workers.push(open(owner,model,2,{...more,demand:local.length>1,...(site.natives?.[owner.device]&&{native:site.natives[owner.device],view:views[i]}),...(site.cards?.[owner.device]&&{card:site.cards[owner.device]}),...(tailPath&&owner===local.at(-1)&&{tailPath}),
           ...(nanoSplitHost&&{nanoSplitHost:true}),
           ...(site.nanoSplits?.has(owner.device)&&{nanoSplit:site.nanoSplits.get(owner.device)}),
           ...(recorder&&{observe:line=>recorder.line(owner.index,line)}),

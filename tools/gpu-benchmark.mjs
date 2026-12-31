@@ -1,6 +1,7 @@
 import {isDeepStrictEqual} from 'node:util';
 import {chooseGpuLayout,gpuStageCosts,nanoResidentStages,repriceNanoLayout} from './gpu-plan.mjs';
 import {residentKeepRatio,residentPeaks,residentPrices} from '../runtime/wan/resident-experts.mjs';
+import {ResidentMemory} from '../runtime/wan/resident-memory.mjs';
 
 // Native durations exclude process startup. Prefill produces the first output.
 // Count whole verification sweeps only so the reported tail never splits a batch.
@@ -46,20 +47,18 @@ export function checkReuse(settings,tokens,outputCap,pipeline,warmup,rows=settin
 }
 
 // Between requests the free counter excludes this session's own allocations.
-// Use estimates only to decide whether a reload is worth attempting. A move
+// Use what it holds only to decide whether a reload is worth attempting. A move
 // always requires a second, unadjusted measurement after unloading both sites.
 const margin=512*2**20;
 
-export function reviewResident(options,placement) {
+export function reviewResident(options,placement,memory=new ResidentMemory()) {
   if(options.devices.length!==placement.devices.length) throw Error('GPU count changed while resident');
-  const cards=options.devices.map((d,i)=>{
-    const old=placement.devices[i];
-    if(d.id!==old.id||!Number.isSafeInteger(d.freeBytes)||d.freeBytes<0||
+  for(const [i,d] of options.devices.entries())
+    if(d.id!==placement.devices[i].id||!Number.isSafeInteger(d.freeBytes)||d.freeBytes<0||
        (d.totalBytes!==undefined&&(!Number.isSafeInteger(d.totalBytes)||d.totalBytes<d.freeBytes)))
       throw Error('Invalid resident GPU probe');
-    const available=Math.min(d.totalBytes??Number.MAX_SAFE_INTEGER,d.freeBytes+old.estimatedVramBytes);
-    return {...d,freeBytes:available};
-  });
+  const available=memory.unloaded(placement,options.devices,placement.devices);
+  const cards=options.devices.map((d,i)=>({...d,freeBytes:available[i]}));
   const capsChanged=cards.some((d,i)=>d.vramLimitBytes!==placement.devices[i].vramLimitBytes);
   const pressured=options.devices.some(d=>d.freeBytes<margin);
   const candidate=chooseAfterUnload({...options,devices:cards,previous:placement});
