@@ -251,11 +251,7 @@ void serve(const mnb::Session &s,const mnb_segment_desc &d,int first,int next,in
             n=std::fread(h,1,sizeof(h),stdin);
             over=stopping || (!n && std::feof(stdin) && !std::ferror(stdin));
         }
-        if(over) {
-            handoff.finish();
-            if(stats) stats->flush();
-            return;
-        }
+        if(over) break;
         if(n==sizeof(h) && h[0]==mark && (marks || handoff.receives())) {
             // [EXS1, 1 = start, prompt tokens or 0] or [EXS1, 2 = end, final position or 0], then 0. No reply.
             require((h[1]==1 || h[1]==2) && h[2]<=uint32_t(capacity) && !h[3],"invalid expert stream mark");
@@ -291,7 +287,12 @@ void serve(const mnb::Session &s,const mnb_segment_desc &d,int first,int next,in
         if(handoff.receives()) {
             handoff.take(in.data(),count);
             if(handoff.echoes()) {send_all(h,sizeof(h)); send_all(in.data(),count*sizeof(float));}
-        } else require(std::fread(in.data(),sizeof(float),count,stdin)==count,"truncated segment payload");
+        } else if(std::fread(in.data(),sizeof(float),count,stdin)!=count) {
+            // SIGTERM can close the input between the header and the last row.
+            // No work has started for this batch. Drain earlier work as on EOF.
+            require(stopping,"truncated segment payload");
+            break;
+        }
         stamp(1);
         const auto start=std::chrono::steady_clock::now();
         require(handoff.receives() || finite(in,count),"nonfinite segment input");
@@ -338,6 +339,8 @@ void serve(const mnb::Session &s,const mnb_segment_desc &d,int first,int next,in
         previous=rows;
         last=h[1];
     }
+    handoff.finish();
+    if(stats) stats->flush();
 }
 
 // Libraries and devices of the helper cards, for as long as their pools.
