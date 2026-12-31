@@ -122,7 +122,7 @@ test('only legacy Flash assumes serial work when the owner overlap setting is un
   }
 });
 
-test('live roster prices helper-only pool copies without changing legacy HIP traffic or the plan schema',()=>{
+test('live roster prices helper-only pool copies and keeps the staging price of pairs without the pool',()=>{
   for(const [model,block,digest,latent] of [['nano',routed[0],nano,768],['flash',flashRouted[0],sha,1536]]) {
     const config={...settings,modelSha256:digest,links:[{...link,bandwidthGBps:.004}]};
     const poolSplits=[],plan=compileResidentPlan(model,config,[snapshot(model,[block])],[],poolSplits);
@@ -130,8 +130,7 @@ test('live roster prices helper-only pool copies without changing legacy HIP tra
     const hardware=structuredClone(lab);
     const [a,b]=hardware.devices.map(d=>Object.assign(d.worker,{path:'matrix',expertPoolV1:true,experts:'int8'}));
     const live=()=>priceRoster(source,digest,[owner,hardware]);
-    assert.deepEqual(live().splits,plan.splits);
-    for(const [backend,arch] of [['sycl','bmg'],['cuda','sm_120'],['hip','gfx906']]) {
+    for(const [backend,arch] of [['hip',a.arch],['sycl','bmg'],['cuda','sm_120'],['hip','gfx906']]) {
       Object.assign(b,{backend,arch});
       const priced=live();
       assert.equal(priced.splits.length,1);

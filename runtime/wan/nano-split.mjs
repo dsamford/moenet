@@ -170,10 +170,13 @@ export function bindNanoSplits(plan,site,role,assignment,source=process.env) {
       g.estimatedVramBytes+=change+nanoIpcBytes;
       local.estimatedVramBytes+=nanoIpcBytes;
     }
-    const direct=directHip(a.worker,b.worker)&&a.worker.nanoExpertSplit&&b.worker.nanoExpertSplit;
+    // The pool also serves two equal HIP cards. Only a pair without the
+    // pool ABI on both sides still needs the older HIP kernel.
+    const pool=poolPair(a.worker,b.worker);
+    requireSplit(pool||directHip(a.worker,b.worker)&&a.worker.nanoExpertSplit&&b.worker.nanoExpertSplit);
     bindings.set(a.id,{index:a.owner.index,to:b.owner.index,layer,block,firstExpert,bytes,
-      ...(direct?{move:[block,firstExpert,b.worker.index,b.worker.pci].join(',')}:
-        {pool:true,move:poolMove(block,firstExpert,b.worker,a.worker,m.inexact)})});
+      ...(pool?{pool:true,move:poolMove(block,firstExpert,b.worker,a.worker,m.inexact)}:
+        {move:[block,firstExpert,b.worker.index,b.worker.pci].join(',')})});
     bindings.set(b.id,{index:b.owner.index});
   }
   return bindings;

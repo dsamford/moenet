@@ -166,8 +166,6 @@ export function priceRoster(source,modelSha256,sites,{single,log=()=>{},rows}={}
   const splits=plan.splits.map((s,i)=>{
     const a=ids.get(s.site+'/'+s.from),b=ids.get(s.site+'/'+s.to);
     if(!source.poolSplits?.[i]||!poolPair(a,b)) return s;
-    if(a.backend==='hip'&&b.backend==='hip'&&a.arch===b.arch&&a.path===b.path&&
-       (plan.model==='nano'||a.path!=='dot-wave')) return s;
     return {...s,deltaUs:source.poolSplits[i]};
   });
   const priced={...plan,cards:selected,splits:subset(splits),links:subset(plan.links)};
