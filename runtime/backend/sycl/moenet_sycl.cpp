@@ -1232,7 +1232,7 @@ static void prove_matrix(mnb_device *dev) {
     q.memcpy(got.data(), y, got.size() * 4);
     dev->wait();
     // Runs of every width that run_product has code for, against the same jobs one by one.
-    constexpr uint32_t E = 8, J = 48;
+    constexpr uint32_t E = 16, J = 48;
     const uint32_t counts[] = {1, 2, 3, 6, 12, 24};
     experts all{K, N, dev->tile, E, m.get<uint64_t>(E, "test")};
     runs s;
@@ -1249,6 +1249,7 @@ static void prove_matrix(mnb_device *dev) {
     uint32_t from = 0;
     for (uint32_t c : counts)
         for (uint32_t k = 0; k < c; k += mx::RUN) { cut.push_back({(uint32_t) cut.size(), from, std::min(c - k, mx::RUN)}); from += cut.back().count; }
+    if (cut.size() > E) fail("the matrix test needs more experts");
     const uint32_t total = (uint32_t) cut.size();
     dev->copy(s.run, cut.data(), total * sizeof cut[0]);
     dev->copy(s.total, &total, 4);

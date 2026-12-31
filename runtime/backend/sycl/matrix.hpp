@@ -255,13 +255,7 @@ ESIMD_INLINE void run_tiles(const experts &w, const run_of &g, uint32_t t0, cons
 
 // Runs of up to RUN rows. Input and output rows are in sorted order. Shorter runs also read the rows after their end, so the
 // inputs need RUN rows of room behind the last job.
-#ifndef MSY_RUN
-#  define MSY_RUN 32
-#endif
-#ifndef MSY_RUN_TILES
-#  define MSY_RUN_TILES 1
-#endif
-inline constexpr uint32_t RUN = MSY_RUN;
+inline constexpr uint32_t RUN = 32;
 
 template <int N, int NB> struct run_kernel {
     experts w;
@@ -280,13 +274,13 @@ template <int N, int NB> struct run_kernel {
             else if (g.count <= 4) run_tiles<N, 4, 1, NB>(w, g, t0, in, y);
             else if (g.count <= 8) run_tiles<N, 8, 1, NB>(w, g, t0, in, y);
             else if (g.count <= 16) run_tiles<N, 8, 2, NB>(w, g, t0, in, y);
-            else if constexpr (RUN > 16) run_tiles<N, 8, 4, NB>(w, g, t0, in, y);
+            else run_tiles<N, 8, 4, NB>(w, g, t0, in, y);
         }
     }
 };
 
 inline void run_product(queue &q, const experts &w, const runs &s, uint32_t jobs, const acts &in, float *y) {
-    constexpr int NB = MSY_RUN_TILES;
+    constexpr int NB = 1;
     const size_t most = runs::most(jobs, w.count, RUN);
     if (w.nt == 16) q.parallel_for(sycl::nd_range<2>({most, w.n / (16 * NB)}, {1, 1}), run_kernel<16, NB>{w, s.run, s.total, in, y});
     else q.parallel_for(sycl::nd_range<2>({most, w.n / (8 * NB)}, {1, 1}), run_kernel<8, NB>{w, s.run, s.total, in, y});

@@ -130,7 +130,19 @@ card, or a driver that computes something else, gives an error that names the ba
 
 `MNB_PATH` or `mnb_open_options.path` chooses a path. Options (`key=value;key=value`): `max_alloc` (bytes, to test the splitting
 of experts), `staging` (bytes copied per loading step), `profile=1` (times per step on stderr; it waits after every step, so
-the total is slower than normal).
+the total is slower than normal), `sort_from` (rows from which the jobs are sorted by expert) and `scores` (bytes of attention scores
+per piece). The last two never change a result.
+
+## Large batches
+
+The backend takes up to 2,048 rows per batch, for prompts. A row's result and state have the same bits at every batch size.
+
+- **Experts:** the jobs of a batch are sorted by expert. One kernel then multiplies up to 32 rows of an expert and reads its weights
+  once for all of them. The matrix instruction takes 8 rows at a time.
+- **Attention:** scores and probabilities are computed in pieces of at most 64 MB, but at least 16 rows.
+- **Recurrent blocks:** the convolution state keeps only the rows that a rollback or the next batch can need.
+
+A block with experts on a second card still takes at most 16 rows.
 
 ## Storage
 
