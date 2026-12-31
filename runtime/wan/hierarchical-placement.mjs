@@ -82,11 +82,14 @@ export function* gpuRosters(inventory,layers,{requiredSites=new Set(),requiredId
     if(expertPlan.model==='flash') fixed.add(site+'/'+id);
     else if(site==='remote') fixed.add(id);
   }
-  const costs=new Map((expertPlan?.cards??[]).map(c=>[c.site+'/'+c.id,c.prefillUs??c.us]));
+  const costs=new Map((expertPlan?.cards??[]).map(c=>[c.site+'/'+c.id,c]));
+  // Approximate the fixed component only for shortlisting. The interval
+  // solver charges it once at the actual cut for every candidate.
+  const share=Math.max(1,layers/inventory.length);
   for(const i of all) {
     const d=inventory[i],site=d.site??'remote';
-    const prices=costs.get(site+'/'+(d.deviceId??d.id));
-    const ms=prices?total(prices)/(1000*prices.length):d.layerMs??1;
+    const card=costs.get(site+'/'+(d.deviceId??d.id)),prices=card?.prefillUs??card?.us;
+    const ms=prices?total(prices)/(1000*prices.length)+(card.prefillFixedUs??0)/(1000*share):d.layerMs??1;
     const capacity=Math.min(d.freeBytes,d.vramLimitBytes??Infinity)/GiB;
     const speed=capacity?1/ms:0;
     if(!groups.has(site)) groups.set(site,[]);

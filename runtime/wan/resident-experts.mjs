@@ -47,8 +47,11 @@ export function validateLocalPrices(plan,model,digest) {
   // Phase-only tables carry complete whole-layer costs for both models.
   const wholePhases=!plan.splits.length&&!plan.links?.length&&
     plan.cards.every(c=>c?.prefillUs!==undefined);
+  const fixed=plan.cards.some(c=>c?.fixedUs!==undefined||c?.prefillFixedUs!==undefined);
+  if(fixed) requireCost(wholePhases&&!plan.exact);
   for(const c of plan.cards) {
-    requireCost(hasOnly(c,['site','id','us','prefillUs'])&&name(c.site)&&name(c.id)&&
+    requireCost(hasOnly(c,['site','id','us','prefillUs','fixedUs','prefillFixedUs'])&&name(c.site)&&name(c.id)&&
+      (!fixed||[c.fixedUs,c.prefillFixedUs].every(v=>v===0||validResidentUs(v)))&&
       (c.prefillUs===undefined||(!!plan.exact||wholePhases)&&vector(c.prefillUs,size[model],validResidentUs))&&
       vector(c.us,size[model],validResidentUs)&&!cards.has(key(c.site,c.id)));
     cards.set(key(c.site,c.id),c.us);
@@ -88,7 +91,8 @@ export function residentStages(plan,cards,model) {
     const prior=data[i-1];
     const handoff=prior?.site===c.site?plan.links?.find(l=>l.site===c.site&&l.from===prior.id&&l.to===c.id):undefined;
     const p=accumulate(c.us);
-    return {p,extra:handoff?.us??0,batch:c.prefillUs?accumulate(c.prefillUs):p,
+    return {p,extra:c.fixedUs??handoff?.us??0,batch:c.prefillUs?accumulate(c.prefillUs):p,
+      fixed:c.prefillFixedUs??0,
       copy:handoff?.prefillUs??handoff?.us??0};
   });
   const cost=(i,start,n)=>{
@@ -96,8 +100,8 @@ export function residentStages(plan,cards,model) {
     return n?(p[start+n]-p[start]+extra)/1000:0;
   };
   const serviceCost=(i,start,n)=>{
-    const {batch}=prefix[i];
-    return (batch[start+n]-batch[start])/1000;
+    const {batch,fixed}=prefix[i];
+    return n?(batch[start+n]-batch[start]+fixed)/1000:0;
   };
   const prefillCost=(i,start,n)=>serviceCost(i,start,n)+(n?prefix[i].copy/1000:0);
   const byCut=fn=>counts=>{
@@ -108,6 +112,7 @@ export function residentStages(plan,cards,model) {
   // Index only on demand so whole-layer searches never scan the split table.
   let splits;
   return {cost,inexact:plan.inexact===true,...(plan.exact&&{plan}),
+    ...(data.length&&data.every(c=>c.fixedUs!==undefined)&&{measuredService:true}),
     ...(!plan.exact&&data.every(c=>c.prefillUs)&&{wholePhases:true}),
     costs:byCut(cost),prefillCost,prefillCosts:byCut(prefillCost),serviceCost,serviceCosts:byCut(serviceCost),
     split(i,j,layer,experts) {
