@@ -83,8 +83,9 @@ export function expertConfirmation(env,stdin) {
   // stdin as model batches and have no reply or effect on batch numbers.
   const valid=n=>Number.isSafeInteger(n)&&n>0&&n<=Math.min(Number(env.MOENET_CONTEXT??1048576),1048576);
   let frames=false,stream=0,end;
-  function send(kind,value) {
+  function send(kind,value,passed) {
     if(!frames||stdin.destroyed||stdin.writableEnded) return false;
+    if(passed) return true;
     const frame=Buffer.alloc(16);
     frame.write('EXS1');
     frame.writeUInt32LE(kind,4);
@@ -97,17 +98,19 @@ export function expertConfirmation(env,stdin) {
     }
   }
   return {
+    get framesEnabled() {return frames;},
     observe(line) {
       if(line==='MOENET_GPU_EXPERT_FRAMES 1'&&env.MNB_EXPERT_FILE) frames=true;
       if(line.startsWith('MOENET_GPU_MEMORY ')) capabilities.resolve();
       if(/^MOENET_GPU_(EXPERT_OPTIONS|MEMORY) /.test(line)) proof.resolve(line);
     },
-    begin(recorder,index,promptTokens) {
-      if(!frames) return;
+    // `passed`: the worker before hands the marks on, together with its batches.
+    begin(recorder,index,promptTokens,passed=false) {
+      if(!frames) return false;
       // The previous request may have ended without a shared report.
       end?.();
       const prompt=promptTokens??Number(env.MNB_EXPERT_PROMPT_TOKENS);
-      if(!send(1,valid(prompt)?prompt:0)) return;
+      if(!send(1,valid(prompt)?prompt:0,passed)) return false;
       const finish=({status,result,options,finalPosition}={})=>{
         if(end!==finish) return; // delayed/repeated completion of an older request
         end=undefined;
@@ -115,12 +118,13 @@ export function expertConfirmation(env,stdin) {
         const position=finalPosition??(valid(n)&&valid(result?.outputTokens)?n+result.outputTokens-1:0);
         // A speculative batch can extend beyond the last committed row.
         // Never guess from its width, an output cap or the last position.
-        send(2,status==='ok'&&valid(position)?position:0);
+        send(2,status==='ok'&&valid(position)?position:0,passed);
       };
       end=finish;
       stream++;
       try {recorder?.expertSource?.(index,{file:env.MNB_EXPERT_FILE,stream,finish});}
       catch {console.error('Could not register this local expert stream for reporting.');}
+      return true;
     },
     finish(details) {end?.(details);},
     async check(limit) {
@@ -131,6 +135,15 @@ export function expertConfirmation(env,stdin) {
       if(stdin&&env.MNB_EXPERT_FRAMES==='1'&&!frames) await limit(capabilities.promise,10000);
     }
   };
+}
+
+// NVIDIA's Linux driver can fill the kernel log with mapping errors when Vulkan
+// maps card memory directly. Loading takes as long without that. The Windows
+// settings below cover the same switch there.
+export function coordinatorEnvironment({name,pciId},source=process.env,platform=process.platform) {
+  const key='GGML_VK_DISABLE_HOST_VISIBLE_VIDMEM';
+  const nvidia=/^[\da-f]{4}:[\da-f]{4}$/i.test(pciId)?/^10de:/i.test(pciId):/\bnvidia\b/i.test(name);
+  return platform==='linux'&&nvidia&&source.MOENET_GPU_VRAM!=='0'&&!Object.hasOwn(source,key)?{[key]:'1'}:{};
 }
 
 export function nativeEnvironment(strictDevice,source=process.env,platform=process.platform) {

@@ -44,7 +44,7 @@ import {RunReporter} from './gpu-report.mjs';
 import {heartbeat} from '../runtime/wan/heartbeat.mjs';
 import {lockWorker} from '../runtime/wan/worker-lock.mjs';
 import {flashAlpn,flashDesk,flashWaitMs,enrolledLink} from '../runtime/wan/flash-enrolled.mjs';
-import {flashProbe,flashRoute,flashShort,runFlashSite} from '../runtime/wan/flash-runtime.mjs';
+import {automaticWarmPrefix,flashProbe,flashRoute,flashShort,runFlashSite} from '../runtime/wan/flash-runtime.mjs';
 import {qualifyFlashSite} from '../runtime/wan/flash-qualification.mjs';
 import {flashResident} from '../runtime/wan/flash-resident.mjs';
 import {enrolledFlashConfig,savedFlashLimits} from '../runtime/wan/flash-budget.mjs';
@@ -791,7 +791,7 @@ export async function startServer(opts,{modelRoot=join(home,'models','phase0'),s
       }
       const {route:{snapshot,options},ids,session}=assignment;
       const {plan}=flashRoute(snapshot,options);
-      const config=enrolledFlashConfig({...local,workers:ids,approvedFingerprint:session.fingerprint},plan,budget.vramLimitBytes,resolved);
+      const config=enrolledFlashConfig({...automaticWarmPrefix(local,session),workers:ids,approvedFingerprint:session.fingerprint},plan,budget.vramLimitBytes,resolved);
       run.fingerprint=session.fingerprint;
       run.workers=Object.values(ids);
       run.phase='loading';

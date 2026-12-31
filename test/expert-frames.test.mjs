@@ -93,7 +93,11 @@ function worker(t,flash=false) {
   const mock=t.mock.method(childProcess,'spawn',(exe,args,{env})=>{
     const child=Object.assign(new EventEmitter(),{pid:123,exitCode:null,signalCode:null,
       stdin:new PassThrough(),stdout:new PassThrough(),stderr:new PassThrough()});
+    let head;
     child.stdin.on('data',b=>{
+      // The header of a batch can come on its own.
+      if(head) {b=Buffer.concat([head,b]);head=undefined;}
+      else if(b.length===16&&b.toString('latin1',0,4)==='MSG1') {head=b;return;}
       seen.push(control(b));
       if(b.toString('latin1',0,4)==='MSG1') child.stdout.write(b);
       else assert.equal(b.length,16);
