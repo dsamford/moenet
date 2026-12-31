@@ -54,6 +54,9 @@ function measure(device,columns,slot,groups,shared) {
     if(!indices.every(i=>timed(service[i]))||shared&&!allNative) return false;
     const elapsed=indices.map((i,k)=>shared?Math.max(service[i],native[k]):service[i]);
     device[phase].push({rows,batches:indices.length,serviceMs:spread(elapsed).p50,
+      // Pair by sequence before taking the median. Service and native
+      // time can have different outliers in the same request.
+      dispatchMs:allNative?spread(elapsed.map((ms,k)=>Math.max(0,ms-native[k]))).p50:null,
       gpuMs:allNative?spread(native).p50:null});
   }
   return true;
@@ -100,7 +103,7 @@ export function phaseSamples(report,{minBatches=3}={}) {
        !Array.isArray(part.gpus)||!part.gpus.length) return;
     const ids=new Set();
     for(const [slot,g] of part.gpus.entries()) {
-      const {index,device:id,arch,path,backend,layers,lastLayer,moved}=g??{};
+      const {index,device:id,arch,path,backend,experts,librarySha256,layers,lastLayer,moved}=g??{};
       if(index!==devices.length||!id||ids.has(id)||!positive(layers)||g.firstLayer!==firstLayer||
          lastLayer!==firstLayer+layers-1||lastLayer>count) return;
       ids.add(id);
@@ -108,7 +111,7 @@ export function phaseSamples(report,{minBatches=3}={}) {
       if(!splits.length&&moved) splits.push({layer:moved.layer,to:moved.to,experts:512-moved.firstExpert});
       // In full-return Nano the decoder executes the final blocks outside
       // every worker's service interval. Only head return adds a tail here.
-      const device={index,site,id,arch,path,backend,layers,firstLayer,lastLayer,coordinator:index===0,
+      const device={index,site,id,arch,path,backend,experts,librarySha256,layers,firstLayer,lastLayer,coordinator:index===0,
         tail:returnMode==='head'&&lastLayer===count,helperOwners:[],splits,prefill:[],generation:[]};
       if(!measure(device,c,slot,groups,g.handoff==='shared')) return;
       devices.push(device);
