@@ -292,6 +292,8 @@ typedef int (*mnb_place_times_v1_fn)(mnb_segment *,mnb_place_times *,uint32_t co
  *          backend refuses ids that are out of range or not ascending, and
  *          weights that are negative or not finite. A nonzero return fails the
  *          decode. The mixer may already have started, so the state is lost.
+ *          mnb_segment_warm may run decodes of its own and then calls the host as
+ *          well: any valid choice will do.
  *  The products of the first machine arrive through mnb_place_experts_v1.
  * One segment can be the second machine at its first block and the first one
  * behind its last block. */

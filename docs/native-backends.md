@@ -146,8 +146,8 @@ last reset is refused. Part of a batch can be rolled back, so a row's result may
 
 ## Border layers
 
-A border layer is one routed layer shared by two neighbouring machines. **So far only the CPU reference has it, and no worker
-uses it.** The second machine owns the layer: attention or recurrent part, state, rollback, shared expert and the final sum.
+A border layer is one routed layer shared by two neighbouring machines. **So far the CPU reference and HIP have it, and no
+worker uses it.** The second machine owns the layer: attention or recurrent part, state, rollback, shared expert and the final sum.
 The first machine holds some of the experts. Behind its last layer it runs the layer's router and its own chosen experts, and
 sends the choice and these products after the ordinary frame. That is one trip, as before.
 
@@ -161,7 +161,7 @@ sends the choice and these products after the ordinary frame. That is one trip, 
 - **Message:** `host/border.hpp`. A wrong, missing, repeated or late message ends the request on both sides. The checks
   cover form and identity. They can't show that the first machine calculated correctly.
 
-`moenet-native-check --backend cpu --path baseline --small --check-border` compares shared layers with uncut ones, with all
+`moenet-native-check --backend cpu --path baseline --small --check-border` (or `--backend hip --path matrix`) compares shared layers with uncut ones, with all
 machines on one device. It covers 1 to 16 rows, several shares, three machines, rollback, rebuilt frames, damaged messages and
 planted errors. It says nothing about speed or a network. Add `--flash` for the other model's layer sizes,
 and leave out `--small` for full-size layers with 64 experts (several minutes on a CPU).
