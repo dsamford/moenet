@@ -23,13 +23,13 @@ check="$out/moenet-native-check --backend metal"
 # nothing but this figure may be kept.
 watts() { ioreg -rn AppleSmartBattery | tr ',' '\n' | sed -n 's/.*"SystemPowerIn"=\([0-9]*\).*/\1/p' | head -1; }
 gpu() { ioreg -r -c IOAccelerator -d 1 | sed -n 's/.*"Device Utilization %"=\([0-9]*\).*/\1/p' | head -1; }
-# Exit code 3 means that nothing but the times was asked for.
+# Every path is timed and the fastest used, whichever --path names. Exit code 3: nothing but the times was asked for.
 measure() {
     code=0
     options="kernels=measure;awake=$1"
     shift
     # shellcheck disable=SC2086
-    $check --options "$options" "$@" > "$out/idle-run.txt" 2>&1 || code=$?
+    $check --path simd --options "$options" "$@" > "$out/idle-run.txt" 2>&1 || code=$?
     if [ $code != 3 ]; then tail -5 "$out/idle-run.txt"; fi
 }
 
@@ -58,7 +58,8 @@ measure() {
     done
     sleep 2
     echo "GPU use in percent after the program has ended: $(gpu) $(sleep 1; gpu) $(sleep 1; gpu)"
-} 2>&1 | sed "s|$HOME|~|g" | tee "$report"
-rm -f "$out/idle-run.txt" "$out/idle-build.txt"
+} 2>&1 | tee "$out/idle-raw.txt"
+sed "s|$HOME|~|g" "$out/idle-raw.txt" > "$report"
+rm -f "$out/idle-raw.txt" "$out/idle-run.txt" "$out/idle-build.txt"
 echo
 echo "please send us $report"
