@@ -1,6 +1,6 @@
 # One file per routed layer
 
-The model used to be cut into four segment files of seven routed layers. That made seven a hidden rule for placement. Now each of the 28 routed layers can have its own GGUF file. Any consecutive split works over one to eight GPUs per site, limited by memory and speed. Layers on one GPU, and on one site, are always consecutive.
+The model used to be cut into four segment files of seven routed layers. That made seven a hidden rule for placement. Now each of the 28 routed layers can have its own GGUF file. The [planner](hierarchical-placement.md) chooses consecutive cuts across the selected GPUs, limited by memory and speed. Layers on one GPU, and on one site, are always consecutive.
 
 The four segment files keep working. Sessions with releases up to alpha.12 use them unchanged.
 

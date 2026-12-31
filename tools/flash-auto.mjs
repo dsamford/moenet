@@ -1,8 +1,11 @@
 // One route format for local files and enrolled workers. No network I/O,
 // model access or device allocation belongs in this module.
 import {isDeepStrictEqual} from 'node:util';
+import {orderFlashSites} from '../runtime/wan/placement-topology.mjs';
+import {planFlashDistributed} from '../runtime/wan/flash-placement.mjs';
 import {flashRoute} from '../runtime/wan/flash-runtime.mjs';
-import {flashMaxRemote,flashGeometry,flashRouted} from '../runtime/wan/flash-model.mjs';
+import {assignmentBytes} from '../runtime/wan/flash-assignment.mjs';
+import {flashMaxOffers,flashMaxRemote,flashGeometry,flashRouted} from '../runtime/wan/flash-model.mjs';
 import {maxBoxes} from '../runtime/wan/layer-files.mjs';
 import {parseVramLimit,pciAddress} from '../runtime/wan/gpu-memory.mjs';
 import {linkFormat} from '../runtime/wan/link-format.mjs';
@@ -12,6 +15,7 @@ import {validateExpertPlan,residentStages} from '../runtime/wan/resident-experts
 import {poolWorker} from '../runtime/wan/expert-pool.mjs';
 import {localMoves,validatePrivateRoute} from '../runtime/wan/private-experts.mjs';
 
+
 const siteId=id=>typeof id==='string'&&/^[A-Za-z0-9][A-Za-z0-9._-]{0,62}$/.test(id);
 const digest=x=>typeof x==='string'&&/^[a-f0-9]{64}$/.test(x);
 const bytes=n=>Number.isSafeInteger(n)&&n>0;
@@ -20,6 +24,10 @@ const known=(v,keys)=>record(v)&&Object.keys(v).every(k=>keys.includes(k));
 const architectures={
   cuda:['sm_120','sm_89'],hip:['gfx906','gfx1201'],sycl:['intel_gpu_bmg_g21','intel_gpu_bmg_g31']
 };
+
+// Exact layouts are recomputed on every participating site. Version 3
+// includes the preference for one distinct owner per HIP helper.
+export const exactPlanner=3;
 
 // Never interpret a Nano sample or a measurement at another batch size
 // as a Flash layer time.
@@ -114,14 +122,15 @@ export function assembleFlash(trial,probes) {
       return layerMs===undefined?card:{...card,layerMs};
     })};
   });
-  if(new Set(sites.map(s=>s.id)).size!==sites.length||sites.slice(1).reduce((n,s)=>n+s.devices.length,0)>flashMaxRemote)
+  if(new Set(sites.map(s=>s.id)).size!==sites.length||sites.slice(1).reduce((n,s)=>n+s.devices.length,0)>flashMaxOffers)
     throw Error('Duplicate Flash site or too many remote GPUs');
   if(links!==undefined&&!relay) throw Error('Flash link estimates require --relay');
   if(links!==undefined&&(!record(links)||Object.entries(links).some(([id,sample])=>
       !sites.slice(1).some(s=>s.id===id)||!known(sample,['class','rttMs','upMbps','downMbps'])||
       Object.entries(sample).some(([k,v])=>k==='class'?!['local','internet'].includes(v):!Number.isFinite(v)))))
     throw Error('Invalid Flash link estimates');
-  const snapshot={sites,context,rollback:7,returnHead:true,mtp:true,balancePeers:true,...(required.length&&{include:required})};
+  const snapshot={sites,context,rollback:7,returnHead:true,mtp:true,balancePeers:true,
+    ...(required.length&&{include:required})};
   // Every participant reproduces the cuts from the same compact prices.
   // Keep private profiles, calibration paths and device budgets separate.
   if(trial.expertPlan!==undefined) {
@@ -147,7 +156,24 @@ export function assembleFlash(trial,probes) {
   const options={epoch,manifestSha256,rows,pipeline,...(relay&&{relay:true}),...(links!==undefined&&{links:structuredClone(links)}),
     ...(format!==undefined||directChain?{format:linkFormat(format)}:
       {formats:{wan:linkFormat(formats?.wan??'int8'),lan:linkFormat(formats?.lan??'float32')}})};
-  return {snapshot,options};
+  // Peer costs rank orders. A faster path may put a cache-only GPU at
+  // the wrong layer. Keep the original feasible order in that case.
+  const ordered=orderFlashSites(sites,trial);
+  if(ordered!==sites) {
+    try {
+      if(planFlashDistributed({...snapshot,sites:ordered},options).fits) snapshot.sites=ordered;
+    } catch(error) {
+      // A cache with no legal interval can leave no candidate to score.
+      // Only capacity failures are advisory here. A bad input still fails.
+      if(!error.message.startsWith('Insufficient GPU memory')) throw error;
+    }
+  }
+  const route={snapshot,options};
+  // Registration still enforces 64 KiB for peers without negotiated support.
+  if(relay&&Buffer.byteLength(JSON.stringify({op:'assign',route,fingerprint:'0'.repeat(64),pools:1,exact:exactPlanner,
+    ...(trial.privatePlacement&&{privatePlacement:1})}))>assignmentBytes)
+    throw Error('Flash assignment exceeds the registration frame. Narrow the inventory or pricing table.');
+  return route;
 }
 
 // A remote assignment only supplies planner inputs. Reconstruct that input

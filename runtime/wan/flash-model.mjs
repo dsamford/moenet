@@ -1,9 +1,5 @@
 // Source identities and aligned tensor payloads, not live GPU profiles.
 // Derivation and the pinned primary sources are in docs/mistral-5-flash.md.
-// One Windows coordinator plus at most 12 remote GPUs across all sites.
-// The subset solver may consider up to 2^12 - 1 nonempty rosters. Flash
-// uses one process per GPU and does not use Nano's registration slots.
-export const flashMaxRemote=12;
 export const flashId='mistral-5-flash-mxfp4';
 export const flashRepo='ggml-org/NemoChonk-Flash-422B-A24B-Preview-GGUF';
 export const flashRevision='0ae3ff0111b4c61970dbc979d863cb626a465179';
@@ -39,6 +35,10 @@ export const flashFiles=Object.freeze([
   }
 ].map(Object.freeze));
 export const flashRouted=Object.freeze([3,4,5,7,8,9,11,12,13,15,16,17,19,20,21,23,24,25,27,28,29,30,32,33,34,36,37,38,40,41,42,44,45,46,48,49]);
+// The coordinator and each active GPU own at least one routed layer.
+// Admission considers a wider bounded inventory before selecting that chain.
+export const flashMaxRemote=flashRouted.length-1;
+export const flashMaxOffers=128;
 export const flashSparse=Object.freeze([3,7,11,15,19,23,27,32,36,40,44,48]);
 const blockBytes=Object.freeze([
   470226432,470226432,200588704,6213381344,6305812000,6305812000,

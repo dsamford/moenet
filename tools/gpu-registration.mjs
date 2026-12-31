@@ -22,13 +22,17 @@ import {loadPrivateNano,planPrivateNano} from '../runtime/wan/nano-private-plan.
 import {chainParts,machineOf,runChain} from './gpu-chain-session.mjs';
 import {PeerSite,introduceMachines} from './gpu-peer-links.mjs';
 import {introduceFlash,primeFlash,waitFlashPeers} from './flash-peer-links.mjs';
+import {placementHistory} from '../runtime/wan/placement-topology.mjs';
+import {confirmNanoRoute} from './gpu-chain-plan.mjs';
 import {automaticProbe,flashDiscovery,receiveFlashAssignment} from './flash-discovery.mjs';
+import {registrationFrames} from '../runtime/wan/flash-assignment.mjs';
 import {chosenWorkers,isNative,layerTime,measuredLayers,peerWorkers,siteChoice,workerLabel,workerSummary} from '../runtime/wan/gpu-native.mjs';
 import {requireTimings} from '../runtime/wan/gpu-cards.mjs';
 import {testCards} from '../runtime/wan/gpu-selftest.mjs';
 import {parseVramLimit} from '../runtime/wan/gpu-memory.mjs';
 import {discoverLinuxGpus} from '../runtime/wan/gpu-discovery.mjs';
 import {inventory,validateInventory,selectInventory,planInventory} from '../runtime/wan/elastic-pool.mjs';
+import {ResidentMemory} from '../runtime/wan/resident-memory.mjs';
 import {draftKernels,decoderDirectory} from '../runtime/wan/cuda-coordinator.mjs';
 import {reader} from '../runtime/wan/transport.mjs';
 import {residentSettings,checkReuse,reviewResident,chooseAfterUnload} from './gpu-benchmark.mjs';
@@ -38,12 +42,12 @@ import {defaultRows,maxRows,maxGpuDraft,gpuWarmReserve} from '../runtime/wan/con
 import {send,limit} from '../runtime/wan/peer.mjs';
 import {mtp} from '../runtime/wan/decoder.mjs';
 import {sendLayers,receiveLayers,prepareCache,sendLayerFiles,receiveLayerFiles,prepareLayerCache,heldLayers} from '../runtime/wan/gpu-transfer.mjs';
-import {heldRange,layerFile,maxBoxes,maxCards,parseLayers} from '../runtime/wan/layer-files.mjs';
+import {heldRange,layerFile,maxBoxes,maxCards,maxOffers,parseLayers} from '../runtime/wan/layer-files.mjs';
 import {gpuModel,gpuProfiles,nativeExperts} from '../runtime/wan/gpu-model.mjs';
 import {installRoot} from '../runtime/wan/gpu-bin.mjs';
 import {agree,describeLink,ownView,peerLists,readView,siteBindings} from '../runtime/wan/link-class.mjs';
 import {phaseFormats,packedFormats,peerFormats,negotiatedFormat} from '../runtime/wan/link-format.mjs';
-import {frames,maxWorkerSlots,reportFrame,spread} from '../runtime/wan/run-report.mjs';
+import {frames,maxWorkerSlots,nanoReportSlots,reportFrame,spread} from '../runtime/wan/run-report.mjs';
 import {RunReporter} from './gpu-report.mjs';
 import {heartbeat} from '../runtime/wan/heartbeat.mjs';
 import {lockWorker} from '../runtime/wan/worker-lock.mjs';
@@ -68,8 +72,8 @@ const pipeName=()=>join(windows?'\\\\.\\pipe':tmpdir(),'moenet-admin-'+fresh());
 const tlsSettings={minVersion:'TLSv1.3',maxVersion:'TLSv1.3'};
 const ttl=300000,residentIdleMs=300000;
 // Both sites must offer it. Reports stay in the private state directory.
-const runReports=(opts,state,peer,join=false)=>opts['no-report']?undefined:
-  {dir:resolve(state,'reports'),peer,join,version:pkg.version};
+const runReports=(opts,state,peer,join=false,slots)=>opts['no-report']?undefined:
+  {dir:resolve(state,'reports'),peer,join,version:pkg.version,slots:peer?slots:maxWorkerSlots};
 
 async function privateDir(dir) {
   if(!existsSync(dir)) {
@@ -188,24 +192,7 @@ const layerRange=parts=>parts.length?(parts[0]+1)+'-'+(parts.at(-1)+1):'none';
 const assignmentRun={tokens:16384,outputCap:4096};
 
 const beat=reportFrame(frames.beat);
-async function put(socket,msg) {
-  const body=Buffer.from(JSON.stringify(msg));
-  if(body.length>65536) throw Error('Registration message too large');
-  const len=Buffer.alloc(4);
-  len.writeUInt32BE(body.length);
-  await limit(send(socket,Buffer.concat([len,body])),15000);
-}
-async function get(read,timeout=15000) {
-  let start=await limit(read(4),timeout);
-  // A sign of life that crossed the end of a request. No length looks like one.
-  while(start.equals(beat.subarray(0,4))) {
-    if(!(await limit(read(12),15000)).equals(beat.subarray(4))) throw Error('Invalid registration frame');
-    start=await limit(read(4),timeout);
-  }
-  const length=start.readUInt32BE();
-  if(length<2||length>65536) throw Error('Invalid registration frame');
-  return JSON.parse(await limit(read(length),15000));
-}
+const {put,get,flashWorker,flashServer}=registrationFrames(beat);
 // Both ends classify the connection and tell each other the result. The
 // coordinator measures the round trip for both.
 const linkPings=5;
@@ -454,7 +441,8 @@ export async function connectFlash({state=defaultState,config,signal,keep=true,r
     const keys=await credentials(join(state,'worker-tls'),'linux');
     const link=await dial({host,port,signal},pin,keys,false,undefined,undefined,flashAlpn);
     socket=link.socket;
-    assignment=await receiveFlashAssignment({config,state,id:workerId(request),...link,inventory,probe,signal,log,put,get,beat,beating});
+    assignment=await receiveFlashAssignment({config,state,id:workerId(request),...link,inventory,probe,signal,log,
+      ...flashWorker(link),beat,beating});
   } finally {socket?.destroy();await unlock();}
   const {snapshot,options,fingerprint}=assignment;
   const assigned={...config,approvedFingerprint:fingerprint};
@@ -465,6 +453,7 @@ export async function connectFlash({state=defaultState,config,signal,keep=true,r
 export async function startServer(opts,{modelRoot=join(home,'models','phase0'),sendFiles=sendLayers,sendLayer=sendLayerFiles,run=runSite,probe=placementDevices,prepare=prepareCache,prepareLayers=prepareLayerCache,resolveLocal=localWorkers,marks=cardMarks,testLocal=testCards,beating,runFlash=runFlashSite,flashProbe:probeFlash=flashProbe,time=layerTime,log=console.log}={}) {
   const model=gpuModel(opts.profile),{id:profile}=model;
   const pricing=await loadResidentPricing(opts['resident-experts']);
+  const nanoHistory=placementHistory(),flashHistory=placementHistory();
   const splitPricing=!!pricing.nano?.plan.splits.length;
   // A finished layout with digests replaces the planner for Nano. There is no fallback.
   const privateNano=loadPrivateNano(opts['private-experts'],model);
@@ -680,7 +669,7 @@ export async function startServer(opts,{modelRoot=join(home,'models','phase0'),s
     if(left.length===1) return single(left[0].id);
     const older=include.find(id=>!able.some(m=>m.id===id));
     if(older) throw Error('Machine '+older+' needs this version and one file per layer to join a session with other machines');
-    if(able.length>maxBoxes) throw Error('Choose at most '+maxBoxes+' machines with --without before planning');
+    if(able.length>maxOffers) throw Error('Choose at most '+maxOffers+' candidates with --without before planning');
     if(!able.length) throw Error('These machines cannot share a session without this version and one file per layer. Name one: run '+left[0].id);
     running='chain';
     const release=()=>{if(running==='chain') running=undefined;chain=undefined;};
@@ -722,8 +711,13 @@ export async function startServer(opts,{modelRoot=join(home,'models','phase0'),s
       // Decide which machines will handle the request before exchanging any
       // addresses. Only neighbours of that chain need to meet each other.
       const placement={...options,coordinator:local,machines,include,spare:true};
+      // Preserve the best independent relay roster, even if the last
+      // session used a different set of machines and a different order.
+      const hints=nanoHistory.samples(machines.filter(m=>live.get(m.id)?.peerLinks))
+        .map(l=>({...l,format:asked.linkFormatOf(l.link,l.ids.map(id=>live.get(id)))}));
       const relay=chooseChain(placement);
-      peers=opts['peer-links']&&relay.ids.length>1?await introduceMachines(relay.ids.map(id=>{
+      const ranked=hints.length?chooseChain({...placement,links:hints}):relay;
+      peers=opts['peer-links']&&ranked.ids.length>1?await introduceMachines(ranked.ids.map(id=>{
         const current=live.get(id);
         return {id,enabled:current?.peerLinks===true,host:current?.socket.remoteAddress,
           up:current?.speed?.upMbps,down:current?.speed?.downMbps,rttMs:current?.link?.rttMs,
@@ -740,14 +734,9 @@ export async function startServer(opts,{modelRoot=join(home,'models','phase0'),s
             finally {delete current.observed;}
           }};
       }),{formatOf:(kind,ids)=>asked.linkFormatOf(kind,ids.map(id=>live.get(id)))}):undefined;
-      let plan=relay;
-      if(peers) {
-        // Price the adjacent hops with measured RTTs. A lost link at warm-up
-        // still allows the relay, as no layers or inference frames were sent.
-        if(peers.links.length) plan={...chooseChain({...placement,order:relay.ids,links:peers.links}),unused:relay.unused};
-        if(!await peers.keep(plan)) plan=relay;
-        plan.relayed=peers.relayed(plan);
-      }
+      const plan=await confirmNanoRoute(relay,peers,links=>({
+        ...chooseChain({...placement,order:ranked.ids,links}),unused:ranked.unused}));
+      nanoHistory.record(peers?.links??[]);
       const text=[...describeChain(plan),...notes].join('\n');
       for(const line of text.split('\n')) log(line);
       if(plan.ids.length===1) {
@@ -775,7 +764,7 @@ export async function startServer(opts,{modelRoot=join(home,'models','phase0'),s
       for(const {current} of chosen) {current.session=settings;current.start({joined:joined.promise});}
       const done=runChain({members:chosen,settings,privatePlacement,options:{...options,outputCap:settings.capacity,links:peers?.links,hops:plan.hops},relayed:plan.relayed,coordinator,measure,deliver,
         run:(task,channel)=>{chain.plan={...chain.plan,layerCounts:channel.layerCounts};return run({...task,config:file,execute:true},channel);},
-        beating,base:{choice,verifyLocal,...(windowsWorkers.length&&{windowsWorkers}),workers,report:runReports(opts,state,chosen.some(m=>m.current.shareReports))},
+        beating,base:{choice,verifyLocal,...(windowsWorkers.length&&{windowsWorkers}),workers,report:runReports(opts,state,chosen.some(m=>m.current.shareReports),false,nanoReportSlots(chosen.map(m=>m.current)))},
         first:{...asked.task,linkFormat:chosen.map(m=>m.format),hopFormats:hopFormats?.(asked.linkFormatOf)},io:{put},log,idleMs:residentIdleMs,
         finished(ids,out) {for(const id of ids) last.set(id,'Report written to '+out);log('Finished '+ids.join(', ')+' report '+out);}});
       done.then(()=>{release();joined.resolve();},e=>{
@@ -808,10 +797,11 @@ export async function startServer(opts,{modelRoot=join(home,'models','phase0'),s
 
   // Flash uses this port and the enrollment of the workers. Its cards must be free,
   // so a loaded Nano session has to be released first, and Nano waits for Flash.
-  const discovery=flashDiscovery({put,get,beat,beating,log,pricing:pricing.flash,busy:id=>stopped||live.has(id)||flash.has(id)});
-  const flash=flashDesk({put,get,beat,beating,log,offer:discovery.offer,introduce:opts['peer-links']?introduceFlash:undefined,
+  const assignment=flashServer();
+  const discovery=flashDiscovery({put:assignment.put,get,beat,beating,log,pricing:pricing.flash,busy:id=>stopped||live.has(id)||flash.has(id)});
+  const flash=flashDesk({put,get,beat,beating,log,offer:assignment.offer(discovery.offer),introduce:opts['peer-links']?introduceFlash:undefined,
     requireStartupProbe:process.env.MOENET_FLASH_REQUIRE_PROBES==='1',
-    prime:opts['peer-links']?primeFlash:undefined,
+    prime:opts['peer-links']?(group,session,log)=>primeFlash(group,session,log,flashHistory.record):undefined,
     run:(config,snapshot,options,dependencies)=>runFlash(config,snapshot,options,{...dependencies,pool,owner:config.worker}),
     // Asked once without a peer, for whether this site makes reports at all.
     reports:(peer,sites)=>opts['no-report']?undefined:peer===undefined||flashReporter(state,0,sites,peer,log),
@@ -840,7 +830,10 @@ export async function startServer(opts,{modelRoot=join(home,'models','phase0'),s
       if(!assignment||matches(assignment).length!==Object.keys(assignment.ids).length) {
         if(flash.status().length||pool.occupied) throw Error('Release the previous Flash session before replanning');
         const inventory=await automaticProbe(local,state,probeFlash,undefined,budget.vramLimitBytes);
-        assignment=await discovery.assign(policy,local,inventory,run);
+        const history=flashHistory.samples(discovery.status());
+        const trial=history.length&&!policy.peerCosts&&!policy.include?.length&&!policy.privateExperts?
+          {...policy,peerCosts:history}:policy;
+        assignment=await discovery.assign(trial,local,inventory,run);
         residentRoute={key,assignment};
         flash.preconnect(assignment);
       }
@@ -1050,7 +1043,7 @@ export async function startServer(opts,{modelRoot=join(home,'models','phase0'),s
       await put(socket,member?{response:member.response,windowsDevice,bind}:{denied:true});
     }
     if(existing&&existing.request.signature===request.signature) return reply(existing);
-    if(existing||pending.has(id)||existsSync(join(store,id+'.json'))||pending.size>=16||members.size>=64)
+    if(existing||pending.has(id)||existsSync(join(store,id+'.json'))||pending.size>=16||members.size+pending.size>=maxOffers)
       return reply(null);
     const {promise,resolve}=Promise.withResolvers();
     const expires=Date.now()+ttl;
@@ -1160,6 +1153,7 @@ export async function startServer(opts,{modelRoot=join(home,'models','phase0'),s
     if(cacheOnly&&(!automatic||syncOnly||allowInference!==true)) throw Error('Invalid cache-only session');
     if(resident&&(!extended||!cacheOnly)) throw Error('Resident worker needs a verified cache-only session');
     const shareReports=offers===1&&!opts['no-report'];
+    const reportSlots=nanoReportSlots([{shareReports,reportSlots:batch?.reportSlots}]);
     const gone=Promise.withResolvers();
     // Reading the folder took a moment. Only this check, right before the entry, counts.
     if(live.has(id)) throw Error('Unregistered or already connected worker');
@@ -1171,7 +1165,7 @@ export async function startServer(opts,{modelRoot=join(home,'models','phase0'),s
       return;
     }
     const current={elastic,gone:gone.promise,socket,limits,formats,workers:remoteWorkers,cacheOnly,extended,resident,tail,requests:0,status:cacheOnly?'verifying':'syncing',allowInference:allowInference===true&&!syncOnly,start,...(layers&&{layers}),
-      id,read,enrolled:member.request.linuxDevices,shareReports,expertFrames:shareReports&&expertOffer===1,syncOnly:syncOnly===true,held:[],...(theirMarks&&allowInference===true&&{marks:theirMarks}),
+      id,read,enrolled:member.request.linuxDevices,shareReports,reportSlots,expertFrames:shareReports&&expertOffer===1,syncOnly:syncOnly===true,held:[],...(theirMarks&&allowInference===true&&{marks:theirMarks}),
       nanoSplit:Boolean(layers&&!exactPricing&&splitPricing&&allowInference&&!syncOnly&&splitOffer===1),
       nanoExact:Boolean(layers&&exactPricing&&allowInference&&!syncOnly&&exactOffer===1&&(!(privateNano||autoPrivate)||privateOffer===1)),
       ...(autoPrivate&&allowInference&&!syncOnly&&{privatePrices:quoteOffer===1,priceCache:{whole:new Map(),splits:new Map()}}),
@@ -1272,12 +1266,13 @@ export async function startServer(opts,{modelRoot=join(home,'models','phase0'),s
       const {capacity,context,warmup,rows,pipeline,draftMode}=current.session;
       const warmReserve=gpuWarmReserve(draftMode==='fixed'?mtp.width:maxGpuDraft);
       const warmPrefix=extended&&warmup&&task.tokens>2048?Math.min(task.tokens,context-warmReserve):0;
-      await put(socket,{tokens:task.tokens,...(extended&&{capacity,warmPrefix}),
+      await put(socket,{tokens:task.tokens,...(extended&&{capacity,warmPrefix}),...(shareReports&&{reportSlots}),
         ...(current.expertFrames&&{expertWarmup:!!warmup}),
         ...(draftMode!=='fixed'&&{draftMode}),
         ...((rows!==defaultRows||pipeline>legacyPipeline)&&{rows,pipeline})});
       let placement,activeReturn,pool,learned;
       const privatePlacement=admission();
+      const memory=new ResidentMemory();
       async function resources(residentProbe=false) {
         const [local,remote]=await Promise.all([probe({...cfg,...choice}),get(read,elastic?600000:120000)]);
         if(elastic){
@@ -1354,7 +1349,7 @@ export async function startServer(opts,{modelRoot=join(home,'models','phase0'),s
           ...(elastic&&{linuxDevices:current.activeDevices}),...(layers&&{layerFiles:true,windowsWorkers}),workers,peerWorkers:remoteWorkers,returnMode:activeReturn,layerCounts:placement?.layerCounts,
           transfer:current.requests?null:current.transfer,requestedAt,placementMs:performance.now()-requestedAt,
           capacity,warmPrefix,rows,pipeline,draftMode,resident,completed:current.requests,review:current.review,
-          report:runReports(opts,state,shareReports),expertFrames:current.expertFrames,link:current.link,linkFormat:task.linkFormat,
+          report:runReports(opts,state,shareReports,false,reportSlots),expertFrames:current.expertFrames,link:current.link,linkFormat:task.linkFormat,
           nextRequest:resident?nextRequest:undefined};
         if(reviewEnabled) channel.rebalance=async()=>{
           const start=performance.now();
@@ -1368,13 +1363,13 @@ export async function startServer(opts,{modelRoot=join(home,'models','phase0'),s
           const snapshot=await resources(true);
           let review;
           if(elastic){
-            const trial=planInventory(snapshot,pool,true);
+            const trial=planInventory(snapshot,pool,true,memory);
             current.omitted=trial.plan.omitted;
             review={from:placement.layerCounts,to:trial.plan.layerCounts,reload:trial.moved,
               reason:trial.changed?'membership':trial.moved?'balance':'keep',
               freeBytes:snapshot.devices.map(d=>d.freeBytes)};
           } else if(privateNano||autoPrivate) review={from:placement.layerCounts,to:placement.layerCounts,reload:false,reason:'keep',freeBytes:snapshot.devices.map(d=>d.freeBytes)};
-          else review=reviewResident(snapshot,placement);
+          else review=reviewResident(snapshot,placement,memory);
           if(activeReturn!==current.session.returnMode) {
             review.reload=true;
             review.reason='return-mode';
@@ -1426,7 +1421,8 @@ export async function startServer(opts,{modelRoot=join(home,'models','phase0'),s
   });
   const servers=binds.map(listen);
   for(const server of servers) {
-    server.maxConnections=48;
+    // Resident offers, bounded IPv4 observations (28 pairs) and controls.
+    server.maxConnections=maxOffers+2*28+16;
     server.on('connection',s=>{
       clients.add(s);
       s.once('close',()=>clients.delete(s));
@@ -1687,7 +1683,7 @@ async function joinWorker(opts,{receiveFiles=receiveLayers,receiveLayer=receiveL
       ...(offered&&{layerFiles:1}),...(!opts['no-report']&&{report:1,...(process.env.MOENET_EXPERT_PROFILE&&{expertFrames:1})}),...(allowInference&&{link:1,formats:packedFormats}),
       // A session of three or more plans with fixed GPUs per machine.
       ...(offered&&!elastic&&{chain:1}),...(peers&&{peerLinks:1}),...(ownMarks&&{marks:ownMarks}),
-      batch:{rows:maxRows,depth:maxPipeline,drafts:maxGpuDraft,ahead:1}});
+      batch:{rows:maxRows,depth:maxPipeline,drafts:maxGpuDraft,ahead:1,reportSlots:maxWorkerSlots}});
     const accepted=await get(read);
     if((accepted.profile??'iq2')!==profile)
       throw Error('Profile mismatch. Start both server and worker with the same --profile');
@@ -1876,7 +1872,8 @@ async function joinWorker(opts,{receiveFiles=receiveLayers,receiveLayer=receiveL
           ...(nanoSplit!==undefined&&{nanoSplit}),
           ...(elastic&&{linuxDevices:active,localPci:selection.pci}),...(layers&&{layerFiles:true,windowsWorkers}),...(chain&&{chain:{boxes:chain.boxes,box:chain.box,...(hops&&{hops})},beat:true,beating,started:waiting.stop,relayed}),...(neighbours&&{neighbours,onward}),layerCounts,returnMode,capacity,warmPrefix,rows,pipeline,draftMode,resident,rebalance:reviewEnabled?rebalance:undefined,
           ...(typeof task.expertWarmup==='boolean'&&{warmup:task.expertWarmup}),
-          report:runReports(opts,state,accepted.report===1,true),link,legacyLinkReport:accepted.report===1&&accepted.link!==1};
+          report:runReports(opts,state,accepted.report===1,true,
+            nanoReportSlots([{shareReports:true,reportSlots:task.reportSlots}])),link,legacyLinkReport:accepted.report===1&&accepted.link!==1};
       let result;
       try {result=await run({config:file,execute:true,tokens:task.tokens},channel);}
       finally {waiting?.stop();}

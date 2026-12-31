@@ -166,3 +166,18 @@ test('eight-card search handles directed capacity relief in both directions with
   cards[6].budgetBytes--;
   assert.equal(nanoSplitCuts({cards,stages,cut:()=>true,vram:(i,s,n)=>n*2*GiB}),undefined);
 });
+
+test('large sites can reassign a contested recipient before choosing optional suffixes',()=>{
+  const devices=Array.from({length:14},(_,i)=>({...gpu(i),site:'lab',estimatedVramBytes:4*GiB,
+    budgetBytes:4*GiB+reserve+(i<3?-6:6)*unit}));
+  const prices={'0/3':.01,'0/4':.1,'1/3':.01,'1/5':.02,'2/3':.01,'2/5':.04,'6/4':-.9,'6/7':-.1};
+  const stages={costs:counts=>counts.slice(),cost:(i,s,n)=>n,split:(i,j)=>prices[i+'/'+j]};
+  const layerCounts=nanoSplitCuts({cards:devices,stages,cut:()=>true,vram:(i,s,n)=>n*2*GiB});
+  assert.deepEqual(layerCounts,Array(14).fill(2));
+  const plan=nanoSplits({devices,layerCounts,stages});
+  assert.deepEqual(plan.expertMoves.map(m=>[m.from,m.to]),
+    [['Vulkan0','Vulkan4'],['Vulkan1','Vulkan5'],['Vulkan2','Vulkan3'],['Vulkan6','Vulkan7']]);
+  assert.deepEqual(nanoSplits({devices,layerCounts,stages,retain:true,previous:plan}),plan);
+  delete prices['0/4'];
+  assert.equal(nanoSplits({devices,layerCounts,stages}),undefined);
+});

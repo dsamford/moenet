@@ -10,7 +10,7 @@ import {planFlash} from '../runtime/wan/flash-placement.mjs';
 import {rankGpuSubsets} from '../runtime/wan/elastic-placement.mjs';
 import {estimatePipeline} from '../runtime/wan/site-cost.mjs';
 import {flashPins,expertMatrixBytes} from '../runtime/wan/flash-expert-pins.mjs';
-import {flashAllocations,flashMemory,flashRoute,flashStageSpec} from '../runtime/wan/flash-runtime.mjs';
+import {flashAllocations,flashMemory,flashRoute,confineStage,flashStageSpec} from '../runtime/wan/flash-runtime.mjs';
 import {flashSession} from '../runtime/wan/flash-chain.mjs';
 import {expertRanges,runFlashExperts} from '../runtime/wan/flash-experts.mjs';
 
@@ -21,12 +21,13 @@ const move=(i,j,layer,ids)=>({site:'lab',from:'Vulkan'+i,to:'Vulkan'+j,layer,ids
 const fixed=[move(0,1,12,[1,5]),move(0,2,12,[2,4]),move(0,1,16,[0,9]),move(1,2,23,[0,6])];
 const logical=i=>'lab/Vulkan'+i;
 
-function setup(assignments=fixed) {
-  const devices=[['cuda','sm_89'],['hip','gfx1201'],['sycl','intel_gpu_bmg_g21']].map(([backend,arch],i)=>({
+const mixed=[['cuda','sm_89'],['hip','gfx1201'],['sycl','intel_gpu_bmg_g21']];
+function setup(assignments=fixed,makers=mixed,index=()=>0) {
+  const devices=makers.map(([backend,arch],i)=>({
     id:'Vulkan'+i,pci:'0000:0'+(i+1)+':00.0',freeBytes:128*GiB,
     worker:{backend,arch,expertIpc:true,expertPoolV1:true,path:'matrix',experts:'int8'}
   }));
-  const workers=devices.map(({worker,id,pci})=>({...worker,id,pci,index:0,expertAdmissionV2:true}));
+  const workers=devices.map(({worker,id,pci})=>({...worker,id,pci,index:index(id),slots:String(index(id)),expertAdmissionV2:true}));
   const sites=[{id:'win',manifestSha256,devices:[{id:'Vulkan0',pci:'0000:01:00.0',freeBytes:128*GiB,
     worker:{backend:'cuda',arch:'sm_120',expertIpc:false}}]},{id:'lab',manifestSha256,devices}];
   const cards=sites.flatMap(s=>s.devices.map(d=>({site:s.id,id:d.id,us:Array(36).fill(1000)})));
@@ -252,9 +253,30 @@ test('exact native launch checks each block and accounts for independent process
   assert.throws(()=>flashAllocations(local,stages,budgets),/exceed/);
 });
 
+test('each worker sees its own HIP card and all its HIP helpers, also helpers with several owners',async()=>{
+  const launch=(...args)=>{
+    const {route,workers}=setup(...args),{plan,session}=flashRoute(route.snapshot,route.options);
+    // Cards without unique ids, and a native list that leaves out none.
+    const hip=workers.filter(w=>w.backend==='hip'),id=async()=>undefined;
+    const list=async(_bin,_signal,env)=>({backends:[{backend:'hip',error:null,devices:env.HIP_VISIBLE_DEVICES.split(',')
+      .map((n,index)=>({index,deviceId:hip.find(w=>w.index===+n)?.pci}))}]});
+    return Promise.all(plan.devices.slice(1).map(async d=>{
+      const {env,index,placed}=await confineStage(flashStageSpec(plan,session,d,workers,flashPins,'local'),{source:{},platform:'linux',id,list});
+      // The worker finds a helper by PCI address, so its list stays as it was.
+      for(const p of placed??[]) assert.ok(env.MOENET_EXPERT_ADMISSION.includes(p.backend+'/'+p.pci));
+      return [env.HIP_VISIBLE_DEVICES,env.MNB_DEVICE.split(',').at(-1),index];
+    }));
+  };
+  // Vulkan 0, 1, 2 are HIP 5, 3, 4. Card 0 has two helpers, and card 2 helps two owners.
+  const hip=['gfx1201','gfx1201','gfx1201'].map(arch=>['hip',arch]),index=id=>[5,3,4][id.slice(6)];
+  assert.deepEqual(await launch(fixed,hip,index),[['4,3,5','2',2],['4,3','1',1],['4','0',0]]);
+  // Owner CUDA with one HIP and one SYCL helper, owner HIP with a SYCL helper, owner SYCL alone.
+  assert.deepEqual(await launch(),[['0','0',0],['0','0',0],[undefined,'0',0]]);
+});
+
 // Only the compact price and policy may cross enrollment. Exercise the
 // initial capability, the fresh acknowledgement, and an older peer.
-for(const mode of ['exact','old-offer','prior-planner','lost-ack','strict-old','strict-v1-native','mixed-native','v1-native'])
+for(const mode of ['exact','old-offer','prior-planner','v2-offer','v2-refresh','lost-ack','strict-old','strict-v2','strict-v1-native','mixed-native','v1-native'])
 test('Flash expert maps negotiate '+mode,{timeout:15000},async t=>{
   const strict=mode.startsWith('strict-');
   const assignments=mode==='mixed-native'?[move(0,2,12,[1,5])]:mode==='exact'||strict?fixed:[];
@@ -273,7 +295,12 @@ test('Flash expert maps negotiate '+mode,{timeout:15000},async t=>{
   const get=socket=>queues.get(socket).length?queues.get(socket).shift():new Promise(resolve=>waiting.set(socket,resolve));
   const put=async(socket,message)=>{
     const to=socket===a?b:a,data=JSON.parse(JSON.stringify(message));
+    if(data.offer) assert.equal(data.exact,3);
     if(data.offer&&mode==='prior-planner') data.exact=1;
+    if(data.offer&&['v2-offer','strict-v2'].includes(mode)) data.exact=2;
+    if(data.op==='refresh'&&mode==='v2-refresh') data.exact=2;
+    if(data.op==='refresh'&&mode==='v2-offer'||data.inventory&&data.prices&&mode==='v2-refresh')
+      assert.equal(data.exact,undefined);
     if(data.offer&&['strict-old','old-offer'].includes(mode)||data.inventory&&data.prices&&mode==='lost-ack')
       delete data.exact;
     const next=waiting.get(to);
@@ -286,7 +313,7 @@ test('Flash expert maps negotiate '+mode,{timeout:15000},async t=>{
     probe:async()=>({snapshot:inventory,workers}),state:tmpdir()});
   const offer=server.offer(a,a,await get(a));
   if(strict) {
-    await assert.rejects(server.assign(trial,{},coordinator,{}),mode==='strict-old'?/support fixed/:/qualified local pool/);
+    await assert.rejects(server.assign(trial,{},coordinator,{}),mode==='strict-v1-native'?/qualified local pool/:/support fixed/);
     await put(a,{op:'cancel'});
     await assert.rejects(worker,/Expected Flash placement/);
     a.destroy();
@@ -294,7 +321,7 @@ test('Flash expert maps negotiate '+mode,{timeout:15000},async t=>{
     const {session}=await server.assign(trial,{},coordinator,{});
     const accepted=await worker;
     assert.equal(accepted.fingerprint,session.fingerprint);
-    assert.equal(Boolean(accepted.snapshot.expertPlan.exact),!['old-offer','prior-planner','lost-ack'].includes(mode));
+    assert.equal(Boolean(accepted.snapshot.expertPlan.exact),!['old-offer','prior-planner','v2-offer','v2-refresh','lost-ack'].includes(mode));
     if(mode==='prior-planner') assert.doesNotMatch(JSON.stringify(accepted.snapshot.expertPlan),/prefillUs/);
     assert.doesNotMatch(JSON.stringify(accepted),/"index"|"slots"|"activationCounts"|"batchPresence"|"expertAdmissionV2"/);
     if(mode==='mixed-native'||mode==='v1-native') {

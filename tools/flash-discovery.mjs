@@ -5,7 +5,7 @@ import {limit} from '../runtime/wan/peer.mjs';
 import {heartbeat} from '../runtime/wan/heartbeat.mjs';
 import {savedFlashLimits} from '../runtime/wan/flash-budget.mjs';
 import {flashLayout,flashRoute} from '../runtime/wan/flash-runtime.mjs';
-import {assembleFlash,sanitizeFlashProbe,validateFlashAssignment} from './flash-auto.mjs';
+import {assembleFlash,exactPlanner,sanitizeFlashProbe,validateFlashAssignment} from './flash-auto.mjs';
 import {flashFetchBudget,flashFetchLayoutSha256,ensureFlashLayers} from '../runtime/wan/flash-fetch.mjs';
 import {maxBoxes} from '../runtime/wan/layer-files.mjs';
 import {priceRoster} from './resident-planner.mjs';
@@ -14,10 +14,6 @@ import {validatePrivateRoute} from '../runtime/wan/private-experts.mjs';
 import {choosePrivateFlash} from '../runtime/wan/private-search.mjs';
 import {orderFlashSites} from '../runtime/wan/placement-topology.mjs';
 import {localPricer} from './private-prices.mjs';
-
-// Even a single-width map can produce a different cut once shared GPU
-// service is priced. Every site replaying the search needs that rule.
-const exactPlanner=2;
 
 const waitMs=3600000;
 

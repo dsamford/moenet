@@ -5,6 +5,7 @@ import {gpuWarmReserve,maxGpuDraft} from '../runtime/wan/context.mjs';
 import {mtp} from '../runtime/wan/decoder.mjs';
 import {chooseChain,reviewChain} from './gpu-chain-plan.mjs';
 import {nanoAssignment,publicNanoPlacement} from '../runtime/wan/nano-split.mjs';
+import {ResidentMemory} from '../runtime/wan/resident-memory.mjs';
 
 const everyPart=Array.from({length:28},(_,i)=>i);
 
@@ -30,6 +31,7 @@ export async function runChain({members,first,settings,options,privatePlacement,
   const {capacity,context,warmup,rows,pipeline,draftMode}=settings;
   const resident=members.every(m=>m.current.resident);
   const state=status=>{for(const {current} of members) current.status=status;};
+  const memory=new ResidentMemory();
   let task=first,requestedAt=performance.now(),placement,activeReturn,completed=0,review,wake=()=>{};
   const lost=()=>members.some(({current})=>current.disconnected||current.socket.destroyed);
   for(const {current} of members) current.start=next=>wake(next);
@@ -42,6 +44,7 @@ export async function runChain({members,first,settings,options,privatePlacement,
   const onward=(request,i)=>direct?{onward:way(i)?request.hopFormats[i]:request.linkFormat[i]}:{};
   await all((c,i)=>put(c.socket,{tokens:task.tokens,capacity,warmPrefix,draftMode,rows,pipeline,
     ...(c.expertFrames&&{expertWarmup:!!warmup}),
+    ...(c.shareReports&&{reportSlots:base.report?.slots}),
     chain:{box:i+1,boxes,...(direct&&{hops}),...(way(i-1)&&{before:ids[i-1]}),...(way(i)&&{after:ids[i+1]}),...(relayed?.[i]&&{relayed:relayed[i]})}}));
 
   const plan=async()=>{
@@ -95,7 +98,7 @@ export async function runChain({members,first,settings,options,privatePlacement,
       const start=performance.now();
       await cache.recheck?.();
       const snapshot=await plan();
-      review=privatePlacement?{from:placement.layerCounts,to:placement.layerCounts,reload:false,reason:'keep'}:reviewChain(snapshot,placement);
+      review=privatePlacement?{from:placement.layerCounts,to:placement.layerCounts,reload:false,reason:'keep'}:reviewChain(snapshot,placement,memory);
       if(activeReturn!==settings.returnMode&&settings.returnMode) Object.assign(review,{reload:true,reason:'return-mode'});
       await all((c,i)=>put(c.socket,{reload:review.reload,...onward(task,i)}));
       review.probeMs=performance.now()-start;
