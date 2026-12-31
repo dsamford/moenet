@@ -723,7 +723,11 @@ async function flashLab(t,fault={},options={formats:{wan:'int8',lan:'float32'}},
   let n=0;
   const run=async()=>{const out=join(l.root,'flash'+(++n)+'.json');await control(l.state,{command:'flash',route,settings:local,out});return async()=>JSON.parse(await readFile(out,'utf8'));};
   const ready=async(wanted='ready',who=id)=>{
-    for(let i=0;i<1000;i++) {if(l.server.status().flash?.find(w=>w.id===who)?.status===wanted) return;await delay(10);}
+    for(let i=0;i<1000;i++) {
+      const entry=l.server.status().flash?.find(w=>w.id===who);
+      if(wanted==='offline'?!entry:entry?.status===wanted) return;
+      await delay(10);
+    }
     assert.fail('Flash worker did not get '+wanted+'\n'+l.logs.slice(-8).join('\n'));
   };
   const logged=async pattern=>{for(let i=0;i<1000;i++) {if(l.logs.some(x=>pattern.test(x))) return;await delay(10);}assert.fail('No line '+pattern+'\n'+l.logs.slice(-8).join('\n'));};
@@ -1501,6 +1505,7 @@ test('a failed Flash stage, a stop during a request and an hour without one unlo
   await assert.rejects(limit(job,15000),/GPU lost/);
   assert.equal(closes(),10);
   await l.logged(/Flash session failed/);
+  await l.ready('offline');
   // The frame that a card still computes ends before its stage closes.
   let done=false;
   fault.stage=async(name,d)=>{if(name==='lab'&&!d.tail) {inside.resolve();await release.promise;done=true;}};
@@ -1515,6 +1520,9 @@ test('a failed Flash stage, a stop during a request and an hour without one unlo
   release.resolve();
   assert.deepEqual(await limit(job,15000),{finished:0});
   assert.deepEqual([closes(),done],[20,true]);
+  // The local worker can exit before the coordinator drains the report and
+  // removes the old route. Reusing its enrollment while still listed is refused.
+  await l.ready('offline');
   // Idle time counts across connections.
   fault.stage=undefined;
   fault.waitMs=600;
@@ -1972,7 +1980,7 @@ test('a Flash request that fails on either site leaves a report with the reason 
   // A revoked worker is on its way out before the report of its request is shared.
   const held=Promise.withResolvers();
   l.fault.pause=()=>held.promise;
-  for(let i=0;i<500&&l.server.status().flash?.length;i++) await delay(10);
+  await l.ready('offline');
   job=l.worker({},'one',{keep:true});
   const outcome=job.then(()=>null,e=>e);
   await l.ready();
