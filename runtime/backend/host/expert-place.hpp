@@ -114,11 +114,12 @@ struct Helpers {
         mnb_device *dev=nullptr;
         mnb_pool *pool=nullptr;
         bool started=false;
+        uint64_t payload=0; // packed experts handed over, without anything the helper adds
         std::string backend,pci;
         std::vector<mnb_pool_job> jobs;
         std::vector<int32_t> numbers;
         Card()=default;
-        Card(Card &&o) noexcept:lib(o.lib),dev(o.dev),pool(o.pool),backend(std::move(o.backend)),pci(std::move(o.pci)) {o.pool=nullptr;}
+        Card(Card &&o) noexcept:lib(o.lib),dev(o.dev),pool(o.pool),payload(o.payload),backend(std::move(o.backend)),pci(std::move(o.pci)) {o.pool=nullptr;}
         ~Card() {if(pool) lib->pool_destroy_v1(pool);}
         void ok(int status) const {if(status) throw std::runtime_error("expert helper "+backend+": "+lib->last_error(dev));}
     };

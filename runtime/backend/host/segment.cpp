@@ -336,7 +336,8 @@ void open_helpers(OpenHelpers &h,const std::vector<mnb::Placed> &list,const mnb:
         std::fprintf(stderr,"MOENET_EXPERT_HELPER %s %s path %s%s\n",p.backend.c_str(),p.pci.c_str(),lib->path(dev),same?"":" NOT BIT-IDENTICAL");
     }
     h.at.used=d.experts_used; h.at.latent=d.latent;
-    h.at.measure=!env("MOENET_EXPERT_TIMES").empty();
+    h.at.measure=!env("MOENET_EXPERT_TIMES").empty() && own.place_times_v1;
+    if(!env("MOENET_EXPERT_TIMES").empty() && !h.at.measure) std::fprintf(stderr,"MOENET_GPU_EXPERT_WARNING EXCHANGE_TIMES this library cannot measure them\n");
     h.at.add(list,d.experts);
     const auto calls=h.at.callbacks();
     for(const auto &b: h.at.blocks) s.ok(own.place_experts_v1(s.seg,b.first,mnb::local_slots(list,b.first,d.experts).data(),&calls));
@@ -470,7 +471,10 @@ int run(int argc,char **argv) {
         for(auto &l:identity.layers) if(l.block==t.block) l.add(t.name,t.type,t.data,t.bytes);
         if(flash && t.m>1) require(t.type==MNB_MXFP4,"Flash requires MXFP4 routed experts");
         if(t.m>1) for(const auto &p: placed) if(p.block==t.block) for(auto &c: helpers.at.cards)
-            if(c.backend==p.backend && c.pci==p.pci) c.ok(c.lib->pool_tensor_v1(c.pool,&t,p.ids.data(),uint32_t(p.ids.size())));
+            if(c.backend==p.backend && c.pci==p.pci) {
+                c.ok(c.lib->pool_tensor_v1(c.pool,&t,p.ids.data(),uint32_t(p.ids.size())));
+                c.payload+=t.bytes/t.m*p.ids.size();
+            }
         s.ok(lib->segment_tensor(s.seg,&t));
     });
     s.ok(lib->segment_finish(s.seg));
@@ -487,17 +491,20 @@ int run(int argc,char **argv) {
     for(const auto &c: helpers.at.cards) {
         mnb_memory m{}; m.struct_size=sizeof(m);
         c.ok(c.lib->pool_memory_v1(c.pool,&m));
-        std::fprintf(stderr,"MOENET_EXPERT_HELPER_MEMORY %s %s WEIGHTS %llu SCRATCH %llu HOST %llu\n",c.backend.c_str(),c.pci.c_str(),static_cast<unsigned long long>(m.weights),
+        require(m.weights>=c.payload,"incorrect expert pool allocation");
+        std::fprintf(stderr,"MOENET_EXPERT_HELPER_MEMORY %s %s PAYLOAD %llu WEIGHTS %llu SCRATCH %llu HOST %llu\n",c.backend.c_str(),c.pci.c_str(),static_cast<unsigned long long>(c.payload),static_cast<unsigned long long>(m.weights),
             static_cast<unsigned long long>(m.scratch),static_cast<unsigned long long>(m.host));
     }
     helpers.at.batches.clear();
     std::unique_ptr<mnb::ExpertStats> stats;
     if(!stats_file.empty()) {
         require(!lib->expert_read_v2(s.seg,nullptr,nullptr),"failed to arm native expert profiling");
+        std::vector<mnb::ExpertPlace> away;
+        for(const auto &p: placed) away.push_back({p.block,p.backend,p.ids});
         stats=std::make_unique<mnb::ExpertStats>(stats_file,flash?model:"mistral-5-nano-mxfp4",
             lib->backend_name(),info.arch,lib->path(s.dev),index,overlap,
             peer?split.block:-1,peer?split.first:0,peer?split.target:-1,
-            int(d.max_rollback),env("MNB_EXPERT_FRAMES")=="1",env("MNB_EXPERT_PAIRS")!="0",identity);
+            int(d.max_rollback),env("MNB_EXPERT_FRAMES")=="1",env("MNB_EXPERT_PAIRS")!="0",identity,away);
     }
     if(stats || overlap) std::fprintf(stderr,"MOENET_GPU_EXPERT_OPTIONS PROFILE %d OVERLAP %d\n",int(bool(stats)),int(overlap));
     if(stats && env("MNB_EXPERT_FRAMES")=="1") std::fprintf(stderr,"MOENET_GPU_EXPERT_FRAMES 1\n");

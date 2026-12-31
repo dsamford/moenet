@@ -78,6 +78,13 @@ struct ExpertIdentity {
     std::vector<Layer> layers;
 };
 
+// Experts of one block on one helper card.
+struct ExpertPlace {
+    int block;
+    std::string backend;
+    std::vector<uint32_t> experts;
+};
+
 class ExpertStats {
     using clock=std::chrono::steady_clock;
     using count=uint64_t;
@@ -148,6 +155,8 @@ class ExpertStats {
         // No row order or per-token routing list leaves the aggregator.
         std::array<count,experts> row_max{},batch_max{},batch_min{},presence{};
         count batches=0,slots=0,distinct=0,helper_slots=0,helper_batches=0,helper_rows=0;
+        struct Part {count slots=0,batches=0,rows=0;};
+        std::vector<Part> parts; // per helper of an expert list
     };
     struct Pairs {
         // A packed lower triangle per observed block/phase, shared by all row widths.
@@ -311,32 +320,53 @@ class ExpertStats {
     std::map<std::pair<int,std::string>,Pairs> pairs;
     const std::filesystem::path target;
     const std::string metadata;
-    const int moved,first;
+    // The helper that holds an expert, -1 on the owner. Only blocks with experts elsewhere.
+    std::map<int,std::array<int8_t,experts>> away;
+    std::map<int,size_t> helpers; // blocks of an expert list, and how many helpers each has
     const int window; // the furthest a rollback reaches back
     const bool marked; // the launcher marks where every stream starts and ends
     const bool pairing;
     // Opt-in: every selection in order, for studies of which experts are used together.
-    // Little-endian records of int32 kind (0 batch, 1 start, 2 end), position or value,
-    // rows and blocks. Per block follow int16 block and IDs per row, then the int16 IDs.
-    std::ofstream rows_out;
+    // "MOEROWS2", int32 length and that much JSON (the same identity as the profile), then
+    // little-endian records of int32 kind, value, rows, blocks and phase. Kind 0: a batch at
+    // position `value`. Per block follow int16 block and IDs per row, then the int16 IDs.
+    // 1: a stream starts, with its prompt length. 2: it ends, with its final position.
+    // 3: batches are missing here. 4: the last record, with the number of batches. A file
+    // without it is not complete. Warm-up is left out.
+    std::FILE *rows_out=nullptr;
+    int32_t sampled=0;
+    void put(const void *data,size_t bytes) {
+        if(rows_out && std::fwrite(data,1,bytes,rows_out)!=bytes) close_rows(false);
+    }
+    void put(int kind,int value,int rows=0,int parts=0,int phase=0) {
+        const int32_t head[5]={kind,value,rows,parts,phase};
+        put(head,sizeof(head));
+    }
+    void close_rows(bool whole) {
+        if(!rows_out) return;
+        std::FILE *file=rows_out;
+        if(whole) put(4,sampled);
+        if(!rows_out) return; // that write failed and closed it
+        rows_out=nullptr;
+        if(std::fclose(file)) whole=false;
+        if(!whole) warn("ROWS_INCOMPLETE the sample of selections cannot be used");
+    }
     void sample(const Batch &b) {
-        if(!rows_out.is_open()) return;
-        const int32_t head[4]={b.kind==Batch::START?1:b.kind==Batch::END?2:0,
-            b.kind==Batch::START || b.kind==Batch::END?b.value:b.pos,b.rows,int32_t(b.routes.size())};
-        rows_out.write(reinterpret_cast<const char *>(head),sizeof(head));
+        if(!rows_out) return;
+        if(b.gap) put(3,0);
+        if(b.kind==Batch::START || b.kind==Batch::END) return put(b.kind==Batch::START?1:2,b.value);
+        if(b.phase=="warmup") return;
+        put(0,b.pos,b.rows,int(b.routes.size()),b.phase=="prefill"?PREFILL:b.phase=="verify"?VERIFY:INFERENCE);
         for(const auto &r:b.routes) {
             std::array<int16_t,2+max_slots> out;
             out[0]=int16_t(r.block);
             out[1]=int16_t(r.k);
             const int n=b.rows*r.k;
             for(int i=0;i<n;i++) out[size_t(2+i)]=int16_t(r.ids[size_t(i)]);
-            rows_out.write(reinterpret_cast<const char *>(out.data()),std::streamsize(size_t(2+n)*sizeof(int16_t)));
+            put(out.data(),size_t(2+n)*sizeof(int16_t));
         }
-        rows_out.flush();
-        if(!rows_out) {
-            rows_out.close();
-            warn("ROWS_NOT_WRITTEN the sample of selections ends here");
-        }
+        ++sampled;
+        if(rows_out && std::fflush(rows_out)) close_rows(false);
     }
     void aggregate(const Batch &b) {
         sample(b);
@@ -356,12 +386,17 @@ class ExpertStats {
                 block.main_time.add(r.main_ms);
                 block.overlap_time.add(r.overlap_ms);
             }
+            const auto split=away.find(r.block);
+            const auto count_of=helpers.find(r.block);
+            if(count_of!=helpers.end()) block.parts.resize(count_of->second);
+            std::bitset<32> touched;
             std::bitset<experts> ids;
             int helper=0,batch_max=0,batch_min=experts;
             for(int t=0;t<b.rows;t++) {
                 const int32_t *row=r.ids.data()+t*r.k;
                 const int before=helper;
                 int row_max=0;
+                std::bitset<32> row_touched;
                 for(int i=0;i<r.k;i++) {
                     const auto e=size_t(row[i]);
                     ++block.activations[e];
@@ -369,12 +404,18 @@ class ExpertStats {
                     batch_min=std::min(batch_min,int(row[i]));
                     if(!ids.test(e)) ++block.presence[e];
                     ids.set(e);
-                    if(r.block==moved && row[i]>=first) ++helper;
+                    if(const int at=split==away.end()?-1:split->second[e]; at>=0) {
+                        ++helper;
+                        row_touched.set(size_t(at));
+                        if(!block.parts.empty()) ++block.parts[size_t(at)].slots;
+                    }
                     if(co) for(int j=0;j<i;j++) co->add(row[j],row[i]);
                 }
                 ++block.row_max[size_t(row_max)];
                 batch_max=std::max(batch_max,row_max);
                 if(helper>before) ++block.helper_rows;
+                touched|=row_touched;
+                for(size_t h=0;h<block.parts.size();h++) if(row_touched.test(h)) ++block.parts[h].rows;
             }
             ++block.batch_max[size_t(batch_max)];
             ++block.batch_min[size_t(batch_min)];
@@ -382,6 +423,7 @@ class ExpertStats {
             block.distinct+=ids.count();
             block.helper_slots+=count(helper);
             if(helper) ++block.helper_batches;
+            for(size_t h=0;h<block.parts.size();h++) if(touched.test(h)) ++block.parts[h].batches;
         }
     }
     std::string snapshot(count lost,bool complete) const {
@@ -406,6 +448,12 @@ class ExpertStats {
                <<",\"count\":"<<b.batches<<",\"selections\":"<<b.slots<<",\"distinctExpertSum\":"<<b.distinct
                <<",\"helperSelections\":"<<b.helper_slots<<",\"helperBatches\":"<<b.helper_batches
                <<",\"helperRows\":"<<b.helper_rows;
+            if(!b.parts.empty()) {
+                out<<",\"placed\":[";
+                for(size_t h=0;h<b.parts.size();h++) out<<(h?",":"")<<"{\"selections\":"<<b.parts[h].slots
+                    <<",\"batches\":"<<b.parts[h].batches<<",\"rows\":"<<b.parts[h].rows<<"}";
+                out<<"]";
+            }
             if(b.time.n) {
                 check(b.time.n==b.batches);
                 out<<",\"routedMs\":";
@@ -490,6 +538,37 @@ class ExpertStats {
         }
         return out+"]";
     }
+    static std::string describe(const std::vector<ExpertPlace> &placed) {
+        std::string out;
+        for(const auto &p:placed) {
+            out+=(out.empty()?",\"placed\":[":",")+std::string("{\"block\":")+std::to_string(p.block)+",\"backend\":"+quote(p.backend)+",\"experts\":[";
+            for(size_t i=0;i<p.experts.size();i++) out+=(i?",":"")+std::to_string(p.experts[i]);
+            out+="]}";
+        }
+        return out.empty()?out:out+"]";
+    }
+    // Creates a file that nobody else has or can read. Null, and why, if that fails.
+    static std::FILE *create(const std::filesystem::path &name,int &error) {
+        std::FILE *file=nullptr;
+#ifdef _WIN32
+        error=_wfopen_s(&file,name.c_str(),L"wbx");
+#else
+        file=std::fopen(name.c_str(),"wbx");
+        error=file?0:errno;
+        if(file) {
+            namespace fs=std::filesystem;
+            std::error_code ec;
+            fs::permissions(name,fs::perms::owner_read|fs::perms::owner_write,ec);
+            if(ec) {
+                std::fclose(file);
+                fs::remove(name,ec);
+                file=nullptr;
+                error=EACCES;
+            }
+        }
+#endif
+        return file;
+    }
     void publish(const std::string &json,bool probe=false) {
         // A previous successful rename gives up ownership of its temporary
         // name. Never remove a path before this attempt's exclusive create.
@@ -497,20 +576,12 @@ class ExpertStats {
         std::FILE *file=nullptr;
         for(int attempt=0;attempt<8;attempt++) {
             temp=own_name(target);
-#ifdef _WIN32
-            const auto error=_wfopen_s(&file,temp.c_str(),L"wbx");
-#else
-            file=std::fopen(temp.c_str(),"wbx");
-            const auto error=errno;
-#endif
+            int error=0;
+            file=create(temp,error);
             if(file || error!=EEXIST) break;
         }
         if(!file) throw std::runtime_error("cannot create private expert profile");
         try {
-#ifndef _WIN32
-            namespace fs=std::filesystem;
-            fs::permissions(temp,fs::perms::owner_read|fs::perms::owner_write);
-#endif
             const auto bytes=std::fwrite(json.data(),1,json.size(),file);
             const int closed=std::fclose(file);
             file=nullptr;
@@ -667,15 +738,28 @@ public:
     ExpertStats(const std::string &file,const std::string &model,const std::string &backend,
                 const std::string &arch,const std::string &path,int device,bool overlap,
                 int moved_block=-1,int first_moved=0,int peer_device=-1,int rollback=7,bool marks=false,
-                bool pair_counts=true,const ExpertIdentity &identity={}):
+                bool pair_counts=true,const ExpertIdentity &identity={},const std::vector<ExpertPlace> &placed={}):
         target(std::filesystem::u8path(file)),
         metadata("\"model\":"+quote(model)+",\"backend\":"+quote(backend)+",\"arch\":"+quote(arch)+
                  ",\"path\":"+quote(path)+",\"device\":"+std::to_string(device)+",\"overlap\":"+(overlap?"true":"false")+",\"pairs\":"+(pair_counts?"true":"false")+
                  (moved_block<0?"":",\"helper\":{\"block\":"+std::to_string(moved_block)+
-                  ",\"firstExpert\":"+std::to_string(first_moved)+",\"device\":"+std::to_string(peer_device)+"}")+describe(identity)),
-        moved(moved_block),first(first_moved),window(rollback),marked(marks),pairing(pair_counts) {
+                  ",\"firstExpert\":"+std::to_string(first_moved)+",\"device\":"+std::to_string(peer_device)+"}")+describe(placed)+describe(identity)),
+        window(rollback),marked(marks),pairing(pair_counts) {
         check(rollback>=0 && rollback<64);
-        check(!file.empty() && device>=0 && (moved<0 || (moved<64 && first>0 && first<experts && peer_device>=0 && peer_device!=device)));
+        check(!file.empty() && device>=0 && (moved_block<0 || (placed.empty() && moved_block<64 && first_moved>0 && first_moved<experts && peer_device>=0 && peer_device!=device)));
+        if(moved_block>=0) {
+            auto &at=away[moved_block];
+            for(int e=0;e<experts;e++) at[size_t(e)]=int8_t(e<first_moved?-1:0);
+        }
+        for(const auto &p:placed) {
+            check(p.block>=0 && p.block<64 && !p.experts.empty() && helpers[p.block]<32);
+            if(!away.count(p.block)) away[p.block].fill(-1);
+            const auto h=int8_t(helpers[p.block]++);
+            for(const uint32_t e:p.experts) {
+                check(e<uint32_t(experts) && away[p.block][e]<0);
+                away[p.block][e]=h;
+            }
+        }
         if(std::filesystem::exists(target)) throw std::runtime_error("expert profile already exists");
         // Check the same exclusive create and cleanup path before reporting
         // worker readiness. No empty JSON snapshot is exposed to readers.
@@ -683,9 +767,14 @@ public:
         if(const char *on=std::getenv("MNB_EXPERT_ROWS"); on && *on=='1') {
             auto name=target;
             name+=".rows";
-            if(std::filesystem::exists(name)) throw std::runtime_error("expert sample already exists");
-            rows_out.open(name,std::ios::binary);
-            if(!rows_out) throw std::runtime_error("cannot write the expert sample");
+            int error=0;
+            rows_out=create(name,error);
+            if(!rows_out) throw std::runtime_error(error==EEXIST?"expert sample already exists":"cannot write the expert sample");
+            const std::string about="{\"kind\":\"moenet-expert-rows-v2\","+metadata+",\"window\":"+std::to_string(window)+",\"marked\":"+(marked?"true":"false")+"}";
+            const auto length=int32_t(about.size());
+            put("MOEROWS2",8);
+            put(&length,sizeof(length));
+            put(about.data(),about.size());
         }
         counter=std::thread([this] {
             consume();
@@ -701,6 +790,7 @@ public:
                 changed.notify_all();
             }
             counter.join();
+            close_rows(false);
             throw;
         }
     }
@@ -712,6 +802,7 @@ public:
         }
         counter.join();
         writer.join();
+        close_rows(!failed && !lost_rows);
     }
     // Something about this batch cannot be trusted: keep what was counted before it,
     // mark the profile incomplete and ignore everything that follows.

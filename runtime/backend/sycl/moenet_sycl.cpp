@@ -368,6 +368,14 @@ struct mnb_segment {
         raw_size = size;
     }
 
+    // The staging copies are not needed any more. Waits for the queue.
+    void end_loading() {
+        loading.~arena();
+        new (&loading) arena{dev->q.get(), dev->max_alloc};
+        raw = raw_host = nullptr;
+        raw_size = 0;
+    }
+
     // Copies `row`-byte rows to the device in pieces and calls put(first row, count) for each.
     template <class F> void stream(const uint8_t *data, size_t row, uint64_t rows, F put) {
         begin_loading(row);
@@ -503,10 +511,7 @@ struct mnb_segment {
             }
             if (l.desc.ffn == MNB_FFN_ROUTED) any_moe = true;
         }
-        loading.~arena();  // the staging copies are not needed any more
-        new (&loading) arena{dev->q.get(), dev->max_alloc};
-        raw = raw_host = nullptr;
-        raw_size = 0;
+        end_loading();
         const size_t R = rows_cap, E = d.width;
         auto floats = [&](size_t n, const char *what) { return scratch.get<float>(n, what); };
         const size_t pairs = any_moe ? R * d.experts_used : 0;
@@ -1329,6 +1334,7 @@ MNB_EXPORT int mnb_pool_tensor_v1(mnb_pool *p, const mnb_tensor *tensor, const u
         if (w.count) fail("block %d: %s was given twice", t.block, name.c_str());
         w = {k, n, p->s.dev->tile, count, nullptr};
         p->s.load_experts(w, (const uint8_t *) t.data, "experts", ids);
+        p->s.end_loading();  // a pool has no last tensor to wait for
     }) : -1;
 }
 MNB_EXPORT int mnb_pool_start_v1(mnb_pool *p, int32_t block, const mnb_pool_job *jobs, uint32_t count, const float *latent) {

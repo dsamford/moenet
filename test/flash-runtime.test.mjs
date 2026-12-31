@@ -70,9 +70,13 @@ test('Flash accounts for native state and expert buffers on the correct physical
   // An expert list may choose others, but never more, of another block or on another card.
   const pci='0000:01:00.0',at={block:9,backend:'hip',pci};
   const chosen='MOENET_EXPERT_PLACED BLOCK 9 TO hip '+pci+' EXPERTS '+m.experts;
-  const pool='MOENET_EXPERT_HELPER_MEMORY hip '+pci+' WEIGHTS '+m.bytes+' SCRATCH 300 HOST 400';
+  const pool='MOENET_EXPERT_HELPER_MEMORY hip '+pci+' PAYLOAD '+m.bytes+' WEIGHTS '+m.bytes+' SCRATCH 300 HOST 400';
   assert.deepEqual(flashMemory([chosen,pool,line],400n,m,at),starter);
-  for(const [lines,move,where] of [[[chosen,pool,line],m,{...at,pci:'0000:02:00.0'}],[[chosen,pool.replace(m.bytes,m.bytes+1),line],m,at],
+  // A helper's tables are not experts, but they take its memory.
+  const tables=pool.replace('WEIGHTS '+m.bytes,'WEIGHTS '+(m.bytes+2048));
+  assert.equal(flashMemory([chosen,tables,line],400n,m,at).peer.weights,m.bytes+2048);
+  for(const [lines,move,where] of [[[chosen,pool,line],m,{...at,pci:'0000:02:00.0'}],[[chosen,pool.replace('PAYLOAD '+m.bytes,'PAYLOAD '+(m.bytes-1)),line],m,at],
+    [[chosen,tables.replace('PAYLOAD '+m.bytes,'PAYLOAD '+(m.bytes+2048)),line],m,at],[[chosen,pool.replace('WEIGHTS '+m.bytes,'WEIGHTS '+(m.bytes-1)),line],m,at],
     [[chosen.replace('BLOCK 9','BLOCK 8'),pool,line],m,at],[[chosen.replace('BLOCK 9','BLOCK 8'),pool,line],m,{...at,block:8}],
     [[chosen.replace('EXPERTS '+m.experts,'EXPERTS '+(m.experts-1)),pool,line],m,at],[[chosen,pool.replace('hip','sycl'),line],m,at],
     [[chosen,pool.replace(pci,'0000:02:00.0'),line],m,at],[[chosen,line],m,at],[[pool,line],m,at],[[chosen,chosen,pool,line],m,at],
@@ -83,6 +87,8 @@ test('Flash accounts for native state and expert buffers on the correct physical
   const result=flashAllocations(local,stages,budgets);
   assert.equal(result[0].allocated,1000);
   assert.equal(result[1].allocated,1300+m.bytes);
+  const wider=flashAllocations(local,[{id:local[0].id,memory:flashMemory([chosen,tables,line],400n,m,at)},stages[1]],budgets);
+  assert.equal(wider[1].allocated,result[1].allocated+2048);
   budgets.set(local[1].id,result[1].allocated+result[1].reserve-1);
   assert.throws(()=>flashAllocations(local,stages,budgets),/exceed/);
   const [first]=plan.devices;
@@ -133,6 +139,12 @@ test('an expert list only chooses the experts of an approved move, and binds eve
   assert.equal(owner.env.MOENET_EXPERT_ADMISSION,
     'moenet-expert-admission-v1 '+session.manifestSha256+' '+route+' hip/0000:00:00.0 9 hip/'+pci+' 128 '+ids.join(','));
   assert.deepEqual([owner.placed.block,owner.placed.pci,owner.placed.experts,owner.placed.bytes],[9,pci,128,m.bytes]);
+  // Times of every exchange, only for the owner of an approved list.
+  const timed=process.env.MOENET_EXPERT_TIMES;
+  process.env.MOENET_EXPERT_TIMES='1';
+  assert.deepEqual([(await launch(text())).env.MOENET_EXPERT_TIMES,(await launch(text(),lab[1])).env.MOENET_EXPERT_TIMES],['1',undefined]);
+  if(timed===undefined) delete process.env.MOENET_EXPERT_TIMES;else process.env.MOENET_EXPERT_TIMES=timed;
+  assert.equal((await launch(text())).env.MOENET_EXPERT_TIMES,timed==='1'?'1':undefined);
   // The helper and all other workers never see the list.
   for(const d of lab.slice(1)) {
     const other=await launch(text(),d);

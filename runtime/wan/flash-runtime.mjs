@@ -178,6 +178,7 @@ export function flashStageSpec(plan,session,d,workers,manifest,dir,threads=2) {
       if(w.backend!=='hip'||!env.MNB_HIP_EXPERT_MOVE) throw Error('Expert list: '+d.id+' cannot leave experts to another card');
       Object.assign(env,{MOENET_EXPERT_PLACEMENT:path,MOENET_EXPERT_ADMISSION:placed.admission});
       delete env.MNB_HIP_EXPERT_MOVE;
+      if(process.env.MOENET_EXPERT_TIMES==='1') env.MOENET_EXPERT_TIMES='1';
     }
   }
   // One line per batch, for the run report.
@@ -210,7 +211,7 @@ export function flashMemory(lines,state,move,placed) {
     return values;
   }
   const chosen=/^MOENET_EXPERT_PLACED BLOCK (\d+) TO (hip|cuda|sycl) (\S+) EXPERTS (\d+)$/;
-  const pooled=/^MOENET_EXPERT_HELPER_MEMORY (hip|cuda|sycl) (\S+) WEIGHTS (\d+) SCRATCH (\d+) HOST (\d+)$/;
+  const pooled=/^MOENET_EXPERT_HELPER_MEMORY (hip|cuda|sycl) (\S+) PAYLOAD (\d+) WEIGHTS (\d+) SCRATCH (\d+) HOST (\d+)$/;
   if(lines.length!==(move?placed?3:2:1)) throw Error('Unexpected Flash allocation count');
   const [weights,cache,scratch,host]=fields(memory,lines.at(-1));
   if(!weights||!cache||BigInt(cache)!==state) throw Error('Incorrect Flash worker allocation');
@@ -220,10 +221,12 @@ export function flashMemory(lines,state,move,placed) {
     // what it did must still name the approved block, card and number.
     const [,block,backend,pci,experts]=chosen.exec(lines[0])??[];
     const [,kind,at,...rest]=pooled.exec(lines[1])??[];
-    const [bytes,work,pinned]=rest.map(Number);
+    const [payload,bytes,work,pinned]=rest.map(Number);
+    // The experts must be exactly those approved. What the helper adds to them, such as the
+    // address tables of an Arc card, counts against its budget in flashAllocations.
     if(Number(block)!==flashRouted[move.layer-1]||placed.block!==Number(block)||Number(experts)!==move.experts||
        [backend,kind].some(b=>b!==placed.backend)||[pci,at].some(p=>!placed.pci||p!==placed.pci)||
-       ![bytes,work,pinned].every(Number.isSafeInteger)||bytes!==move.bytes)
+       ![payload,bytes,work,pinned].every(Number.isSafeInteger)||payload!==move.bytes||bytes<payload)
       throw Error('The worker placed other experts than approved: '+lines[0]+' '+lines[1]);
     result.peer={device:move.to,weights:bytes,scratch:work,host:pinned};
   } else if(move) {
@@ -295,7 +298,7 @@ export async function openStage(bin,spec,session,d,move,signal,onExit,handoff) {
     if(line.startsWith('MOENET_GPU_HOP ')) {hops?.line(d.id,line);return;}
     if(/^MOENET_GPU_(SHADERS|GRAPH) /.test(line)) observe?.(line);
     if(line.startsWith('MOENET_GPU_DEVICE ')) opened.resolve(line);
-    if(/^MOENET_(GPU_(EXPERT_WARNING|KERNELS)|EXPERT_PLACED|EXPERT_HELPER_MEMORY) /.test(line)) console.error(w.id,line);
+    if(/^MOENET_(GPU_(EXPERT_WARNING|KERNELS)|EXPERT_PLACED|EXPERT_HELPER|EXPERT_HELPER_MEMORY|EXPERT_EXCHANGE) /.test(line)) console.error(w.id,line);
     if(/^MOENET_(GPU_(EXPERT_MOVE|MEMORY)|EXPERT_PLACED|EXPERT_HELPER_MEMORY) /.test(line)) {
       evidence.push(line);
       if(line.startsWith('MOENET_GPU_MEMORY ')) allocated.resolve();

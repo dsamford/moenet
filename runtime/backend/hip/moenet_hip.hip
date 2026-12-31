@@ -1208,6 +1208,7 @@ int mnb_segment_memory(mnb_segment *s,mnb_memory *m) {
         for(const auto &p: s->places) m->scratch+=p.second.table.bytes;
         if(s->lane) m->scratch+=s->lane->codes.bytes+s->lane->scales.bytes;
         m->host=(s->host?s->host->bytes:0)+(s->split_ids?s->split_ids->bytes:0)+s->observer.host_bytes();
+        if(const auto *e=s->exchange.get()) m->host+=e->ids.bytes+e->latent.bytes+e->numbers.bytes+e->products.bytes;
     });
 }
 int mnb_segment_check(mnb_segment *s,const mnb_check_args *a) {
