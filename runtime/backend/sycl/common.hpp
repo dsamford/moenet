@@ -34,6 +34,15 @@ struct acts {
     float *d = nullptr;
     uint32_t sb = 0, sr = 0, db = 0, dr = 0;
 };
+// Jobs (row, expert) sorted by expert, for reading each expert once per run of rows. order[j] is the job at place j and
+// place its inverse; group g covers the places first .. first+count of one expert.
+struct run_of { uint32_t expert, first, count; };
+struct runs {
+    uint32_t *order = nullptr, *place = nullptr, *bits = nullptr, *start = nullptr, *total = nullptr;
+    run_of *run = nullptr;
+    static size_t most(size_t jobs, uint32_t experts, uint32_t rows) { return jobs < experts ? jobs : experts + jobs / rows; }
+};
+
 inline acts block_major(uint32_t *c, float *d, uint32_t rows) { return {c, d, rows * 8, 8, rows, 1}; }
 inline acts row_major(uint32_t *c, float *d, uint32_t blocks) { return {c, d, 8, blocks * 8, 1, blocks}; }
 

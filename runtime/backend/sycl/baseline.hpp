@@ -56,7 +56,9 @@ inline void repack_mxfp4(queue &q, const uint8_t *raw, experts w, uint32_t e, ui
 // ---- quantizer ----
 
 // One run-time scale per 32 inputs. Rows from `rows` to `padded` get zero codes. With clamp > 0, act() comes first.
-inline void quantize(queue &q, const float *x, uint32_t rows, uint32_t padded, uint32_t stride, uint32_t k, acts a, float clamp = 0.0f) {
+// With `order`, row r comes from input row order[r] / share.
+inline void quantize(queue &q, const float *x, uint32_t rows, uint32_t padded, uint32_t stride, uint32_t k, acts a, float clamp = 0.0f,
+                     const uint32_t *order = nullptr, uint32_t share = 1) {
     q.parallel_for(range<2>(padded, k / B), [=](sycl::id<2> id) {
         const uint32_t r = (uint32_t) id[0], b = (uint32_t) id[1];
         uint32_t *out = a.code + (size_t) b * a.sb + (size_t) r * a.sr;
@@ -66,7 +68,7 @@ inline void quantize(queue &q, const float *x, uint32_t rows, uint32_t padded, u
             *scale = 0.0f;
             return;
         }
-        const float *in = x + (size_t) r * stride + b * B;
+        const float *in = x + (size_t) (order ? order[r] / share : r) * stride + b * B;
         float v[B], top = 0.0f;
         for (uint32_t j = 0; j < B; ++j) {
             v[j] = clamp > 0.0f ? act(in[j], clamp) : in[j];
@@ -140,6 +142,95 @@ inline void expert_product(queue &q, experts w, const uint32_t *ids, uint32_t pa
             sum = sycl::fma((float) s, expert_scale(exps[b * w.nt]) * a.d[(size_t) b * a.db + (size_t) row * a.dr], sum);
         }
         y[(size_t) i * w.n + n] = sum;
+    });
+}
+
+// Sorts `jobs` = rows * used jobs by expert, by row within an expert, and cuts every expert's jobs into runs of up to `most`.
+// The time grows with the jobs, not with their square: an expert occurs at most once per row, so one bit per expert and
+// row holds the batch, and the bits before a job's row give its place among its expert's jobs. n: up to 512 experts.
+inline void sort_jobs(queue &q, const uint32_t *ids, uint32_t rows, uint32_t used, uint32_t n, uint32_t most, const runs &s, uint32_t local) {
+    const runs c = s;
+    const uint32_t words = (rows + 31) / 32, jobs = rows * used;
+    q.parallel_for(range<1>((size_t) n * words), [=](sycl::id<1> i) { c.bits[i] = 0; });
+    q.parallel_for(range<1>(jobs), [=](sycl::id<1> i) {
+        const uint32_t row = (uint32_t) i[0] / used;
+        sycl::atomic_ref<uint32_t, sycl::memory_order::relaxed, sycl::memory_scope::device, sycl::access::address_space::global_space>(
+            c.bits[(size_t) ids[i] * words + row / 32]) |= 1u << (row % 32);
+    });
+    q.submit([&](sycl::handler &h) {
+        sycl::local_accessor<uint32_t, 1> count(n, h), group(n, h);
+        h.parallel_for(nd_range<1>(local, local), [=](nd_item<1> it) {
+            const uint32_t l = (uint32_t) it.get_local_id(0);
+            for (uint32_t e = l; e < n; e += local) {
+                uint32_t v = 0;
+                for (uint32_t w = 0; w < words; ++w) v += sycl::popcount(c.bits[(size_t) e * words + w]);
+                count[e] = v;
+            }
+            sycl::group_barrier(it.get_group());
+            if (l == 0) {
+                uint32_t j = 0, g = 0;
+                for (uint32_t e = 0; e < n; ++e) {
+                    c.start[e] = j;
+                    group[e] = g;
+                    j += count[e];
+                    g += (count[e] + most - 1) / most;
+                }
+                *c.total = g;
+            }
+            sycl::group_barrier(it.get_group(), sycl::memory_scope::device);
+            for (uint32_t e = l; e < n; e += local)
+                for (uint32_t k = 0, g = group[e]; k < count[e]; k += most, ++g) c.run[g] = {e, c.start[e] + k, sycl::min(count[e] - k, most)};
+        });
+    });
+    q.parallel_for(range<1>(jobs), [=](sycl::id<1> i) {
+        const uint32_t e = ids[i], row = (uint32_t) i[0] / used;
+        const uint32_t *b = c.bits + (size_t) e * words;
+        uint32_t at = c.start[e] + sycl::popcount(b[row / 32] & ((1u << (row % 32)) - 1u));
+        for (uint32_t w = 0; w < row / 32; ++w) at += sycl::popcount(b[w]);
+        c.order[at] = (uint32_t) i[0];
+        c.place[i] = at;
+    });
+}
+
+// R rows of one run by one output. The weights are read and widened once for all of them.
+template <int R> inline void run_output(const experts &w, const run_of &g, uint32_t n, const acts &a, float *y) {
+    const uint32_t blocks = w.k / B;
+    const size_t tile = n / w.nt, lane = n % w.nt;
+    const uint64_t blob = w.table[g.expert];
+    const uint32_t *code = (const uint32_t *) blob + tile * blocks * 4 * w.nt + lane;
+    const uint8_t *exps = (const uint8_t *) blob + w.code_bytes() + tile * blocks * w.nt + lane;
+    float sum[R];
+    for (int r = 0; r < R; ++r) sum[r] = 0.0f;
+    for (uint32_t b = 0; b < blocks; ++b) {
+        int s[R];
+        for (int r = 0; r < R; ++r) s[r] = 0;
+        for (uint32_t j = 0; j < 4; ++j) {
+            const uint32_t c = code[(b * 4 + j) * w.nt], c0 = widen(c & 0x0f0f0f0fu), c1 = widen((c >> 4) & 0x0f0f0f0fu);
+            for (int r = 0; r < R; ++r) {
+                const uint32_t *in = a.code + (size_t) b * a.sb + (size_t) (g.first + r) * a.sr;
+                s[r] += dot4(c0, in[j * 2]) + dot4(c1, in[j * 2 + 1]);
+            }
+        }
+        const float f = expert_scale(exps[b * w.nt]);
+        for (int r = 0; r < R; ++r) sum[r] = sycl::fma((float) s[r], f * a.d[(size_t) b * a.db + (size_t) (g.first + r) * a.dr], sum[r]);
+    }
+    for (uint32_t r = 0; r < g.count; ++r) y[(size_t) (g.first + r) * w.n + n] = sum[r];
+}
+
+// The product of every run. Input and output rows are in sorted order. Shorter runs also read the rows after their end, so
+// the inputs need RUN rows of room behind the last job.
+inline constexpr uint32_t RUN = 8;
+inline void run_product(queue &q, experts w, const runs &s, uint32_t jobs, acts a, float *y) {
+    const run_of *run = s.run;
+    const uint32_t *total = s.total;
+    q.parallel_for(nd_range<2>({runs::most(jobs, w.count, RUN), w.n}, {1, B}), [=](nd_item<2> it) {
+        const uint32_t i = (uint32_t) it.get_global_id(0), n = (uint32_t) it.get_global_id(1);
+        if (i >= *total) return;
+        const run_of g = run[i];
+        if (g.count > 4) run_output<8>(w, g, n, a, y);
+        else if (g.count > 2) run_output<4>(w, g, n, a, y);
+        else if (g.count == 2) run_output<2>(w, g, n, a, y);
+        else run_output<1>(w, g, n, a, y);
     });
 }
 
@@ -269,11 +360,14 @@ inline void route(queue &q, const float *logits, uint32_t ls, const float *bias,
     });
 }
 
-// z = sum_i weights[i] y[i]
-inline void mix_experts(queue &q, const float *y, const float *weights, uint32_t rows, uint32_t used, uint32_t n, float *z) {
+// z = sum_i weights[i] y[i]. With `place`, the product of job j is at place[j].
+inline void mix_experts(queue &q, const float *y, const float *weights, uint32_t rows, uint32_t used, uint32_t n, float *z, const uint32_t *place = nullptr) {
     q.parallel_for(range<2>(rows, n), [=](sycl::id<2> id) {
         float sum = 0.0f;
-        for (uint32_t i = 0; i < used; ++i) sum = sycl::fma(weights[id[0] * used + i], y[(id[0] * used + i) * n + id[1]], sum);
+        for (uint32_t i = 0; i < used; ++i) {
+            const size_t job = id[0] * used + i;
+            sum = sycl::fma(weights[job], y[(place ? place[job] : job) * n + id[1]], sum);
+        }
         z[id[0] * n + id[1]] = sum;
     });
 }
@@ -498,8 +592,11 @@ inline void recur(queue &q, const recurrent &s, const float *y, uint32_t ys, uin
         }
         t[id[0] * c.width + id[1]] = silu(sum);
     });
-    q.parallel_for(range<2>(rows, c.width), [=](sycl::id<2> id) {
-        c.u[(size_t) ((pos + id[0]) % c.slots) * c.width + id[1]] = y[id[0] * ys + id[1]];
+    // The ring only holds the rows that a rollback and the next convolution can still need.
+    const uint32_t old = rows > c.slots ? rows - c.slots : 0;
+    q.parallel_for(range<2>(rows - old, c.width), [=](sycl::id<2> id) {
+        const size_t r = old + id[0];
+        c.u[(size_t) ((pos + r) % c.slots) * c.width + id[1]] = y[r * ys + id[1]];
     });
     q.parallel_for(range<2>(rows, vecs), [=](sycl::id<2> id) {
         const float *v = t + id[0] * c.width + id[1] * c.key;

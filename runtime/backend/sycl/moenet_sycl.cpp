@@ -138,7 +138,8 @@ struct mnb_device {
     std::string path, error;
     bool matrix = false, profile = false;
     uint32_t tile = 16, local = 256;
-    size_t max_alloc = 0, staging = 64u << 20;
+    uint32_t sort_from = 16;    // rows from which sorting the jobs by expert pays; it never changes a bit
+    size_t max_alloc = 0, staging = 64u << 20, scores = 64u << 20;
     std::map<std::string, std::pair<double, uint64_t>> times;
 
     void check_async() {
@@ -230,6 +231,8 @@ double elapsed_ms(uint64_t start, uint64_t end) {
     return end >= start ? double(end - start) / 1e6 : 0.0;
 }
 
+constexpr uint32_t most_rows = 2048;  // of one decode
+
 struct layer {
     mnb_layer desc{};
     std::map<std::string, tensor_slot> slots;
@@ -275,6 +278,8 @@ struct mnb_segment {
     float *logits = nullptr, *expert_w = nullptr, *latent = nullptr, *mid = nullptr, *low = nullptr, *z = nullptr, *shared = nullptr;
     uint32_t *pick = nullptr, *ids = nullptr;
     float *gate_p = nullptr, *score_e = nullptr;
+    runs sorted;                // jobs of a decode by expert
+    uint32_t attention_rows = 0;  // rows whose scores and probabilities fit in the scratch memory
     // Private expert counts: the router's choices of the last decode, [routed block][rows][experts_used].
     // Without MNB_EXPERT_FILE there is no list and no copy.
     int32_t *chosen = nullptr;
@@ -310,7 +315,7 @@ struct mnb_segment {
     }
 
     void create(const mnb_segment_desc &desc) {
-        mnb::check_desc(&desc);
+        mnb::check_desc(&desc, most_rows);
         d = desc;
         if (d.streams > 4) fail("unsupported stream count");
         rows_cap = up(d.max_rows, 8);
@@ -352,7 +357,7 @@ struct mnb_segment {
                 want(l, "ssm_dt.bias", H);
                 want(l, "ssm_norm.weight", H * V);
                 base::recurrent &c = l.rec;
-                c = {H, D, V, R, d.rnn_conv, rec_width, d.rnn_conv + d.max_rollback + d.max_rows, snaps, d.decay_min};
+                c = {H, D, V, R, d.rnn_conv, rec_width, d.rnn_conv + d.max_rollback, snaps, d.decay_min};
                 c.u = state.get<float>((size_t) c.slots * rec_width, "convolution state");
                 c.m = state.get<float>((size_t) snaps * H * V * D, "recurrent state");
             } else fail("block %d: unknown mixer", l.desc.block);
@@ -552,7 +557,8 @@ struct mnb_segment {
         auto floats = [&](size_t n, const char *what) { return scratch.get<float>(n, what); };
         const size_t pairs = any_moe ? R * d.experts_used : 0;
         size_t code_bytes = R * k_max;
-        if (any_moe) code_bytes = std::max(code_bytes, pairs * d.expert_width);
+        // Behind the last job there is room for one run, see run_product.
+        if (any_moe) code_bytes = std::max(code_bytes, (pairs + run_rows()) * std::max(d.expert_width, d.latent));
         x = floats(R * E * d.streams, "streams");
         a = floats(R * E, "scratch");
         f = floats(R * E, "scratch");
@@ -574,6 +580,13 @@ struct mnb_segment {
             latent = floats(R * d.latent, "scratch");
             mid = floats(std::max(pairs, R) * d.expert_width, "scratch");
             low = floats(std::max(pairs, R) * d.latent, "scratch");
+            const size_t most = runs::most(pairs, d.experts, run_rows());
+            sorted.order = scratch.get<uint32_t>(pairs, "scratch");
+            sorted.place = scratch.get<uint32_t>(pairs, "scratch");
+            sorted.bits = scratch.get<uint32_t>((size_t) d.experts * ((R + 31) / 32), "scratch");
+            sorted.start = scratch.get<uint32_t>(d.experts, "scratch");
+            sorted.total = scratch.get<uint32_t>(1, "scratch");
+            sorted.run = scratch.get<run_of>(most, "scratch");
             z = floats(R * d.latent, "scratch");
             shared = floats(R * E, "scratch");
             const char *profile = std::getenv("MNB_EXPERT_FILE");
@@ -592,9 +605,14 @@ struct mnb_segment {
             iq = floats(R * up(d.index_heads * d.index_dim, B), "scratch");
             iw = floats(R * up(d.index_heads, B), "scratch");
             ik = floats(R * d.index_dim, "scratch");
-            if (d.capacity > top) score = floats(R * d.capacity + 3, "index scores");
+            // Every row scores the whole context and keeps one probability per head and picked position. Large batches do
+            // that in pieces of at most `scores` bytes, but never less than 16 rows, so small batches stay in one piece.
+            const size_t each = std::max<size_t>(d.capacity > top ? d.capacity : 0, (size_t) d.heads * top) * 4;
+            attention_rows = (uint32_t) std::min<size_t>(R, std::max<size_t>(16, dev->scores / each / 4 * 4));
+            const size_t P = attention_rows;
+            if (d.capacity > top) score = floats(P * d.capacity + 3, "index scores");
             picked = scratch.get<uint32_t>(R * top, "scratch");
-            prob = floats(R * d.heads * top, "scratch");
+            prob = floats(P * d.heads * top, "scratch");
             att = floats(R * d.heads * d.head_dim, "scratch");
         }
         if (any_rec) {
@@ -688,12 +706,18 @@ struct mnb_segment {
                 base::norm(q(), a, d.width, l.vectors.at("indexer.q_norm.weight"), l.vectors.at("indexer.q_norm.bias"), rows, d.width, d.norm_eps, iq_in, dev->local);
                 linear(l.index_query, iq_in, d.width, rows, iq);
                 linear(l.index_weight, a, d.width, rows, iw);
-                base::index_scores(q(), iq, l.index_query.w.n, iw, l.index_weight.w.n, l.index, pos, rows, d.index_heads, d.index_dim, score, d.capacity);
             }
-            base::select_top(q(), score, d.capacity, pos, rows, top, picked, dev->local);
-            timed("attention index");
-            base::attend(q(), y, ys, l.keys, l.values, picked, top, pos, rows, d.heads, d.head_dim, prob, att, dev->local);
-            timed("attention");
+            for (uint32_t r = 0; r < rows; r += attention_rows) {
+                const uint32_t n = std::min(attention_rows, rows - r), at = pos + r;
+                uint32_t *to = picked + (size_t) r * top;
+                if (at + n > top)
+                    base::index_scores(q(), iq + (size_t) r * l.index_query.w.n, l.index_query.w.n, iw + (size_t) r * l.index_weight.w.n, l.index_weight.w.n,
+                                       l.index, at, n, d.index_heads, d.index_dim, score, d.capacity);
+                base::select_top(q(), score, d.capacity, at, n, top, to, dev->local);
+                timed("attention index");
+                base::attend(q(), y + (size_t) r * ys, ys, l.keys, l.values, to, top, at, n, d.heads, d.head_dim, prob, att + (size_t) r * hd, dev->local);
+                timed("attention");
+            }
             linear(l.output, att, hd, rows, mix);
         } else {
             const uint32_t kept = rows > d.max_rollback ? rows - d.max_rollback : 1;
@@ -715,6 +739,26 @@ struct mnb_segment {
     void expert_product(const experts &w, uint32_t pairs, uint32_t share, const acts &in, float *out) {
         if (dev->matrix) mx::expert_product<sparse>(q(), w, ids, pairs, share, in, out);
         else base::expert_product<sparse>(q(), w, ids, pairs, share, in, out);
+    }
+
+    uint32_t run_rows() const { return dev->matrix ? mx::RUN : base::RUN; }
+    void run_product(const experts &w, uint32_t jobs, const acts &in, float *out) {
+        if (dev->matrix) mx::run_product(q(), w, sorted, jobs, in, out);
+        else base::run_product(q(), w, sorted, jobs, in, out);
+    }
+
+    // The same products and bits as products(), in sorted order: job j is at sorted.place[j] of low.
+    void sorted_products(layer &l, uint32_t rows) {
+        const uint32_t jobs = rows * d.experts_used;
+        base::sort_jobs(q(), ids, rows, d.experts_used, d.experts, run_rows(), sorted, dev->local);
+        timed("experts sort");
+        const acts c = block_major(codes, scales, jobs);
+        base::quantize(q(), latent, jobs, jobs, l.latent_down.w.n, d.latent, c, 0.0f, sorted.order, d.experts_used);
+        run_product(l.up, jobs, c, mid);
+        timed("experts up");
+        base::quantize(q(), mid, jobs, jobs, d.expert_width, d.expert_width, c, d.relu_clamp);
+        run_product(l.down, jobs, c, low);
+        timed("experts down");
     }
 
     template <bool sparse>
@@ -776,8 +820,9 @@ struct mnb_segment {
             linear(l.latent_down, r, d.width, rows, latent);
             timed("latent");
             if (l.placement) placed_products(l, rows);
+            else if (rows >= dev->sort_from) sorted_products(l, rows);
             else products<false>(l, rows);
-            base::mix_experts(q(), low, expert_w, rows, d.experts_used, d.latent, z);
+            base::mix_experts(q(), low, expert_w, rows, d.experts_used, d.latent, z, !l.placement && rows >= dev->sort_from ? sorted.place : nullptr);
             base::rms(q(), z, 1, sycl::float4(1.0f), l.vectors.at("ffn_routed_norm.weight"), rows, d.latent, d.rms_eps, z, dev->local);
             linear(l.latent_up, z, d.latent, rows, shared);
             timed("latent");
@@ -883,7 +928,8 @@ struct mnb_segment {
             decode(pos, n, v.data(), v.data());
             std::fill(v.begin(), v.end(), 0.5f);
         };
-        for (uint32_t n = 1; n <= d.max_rows; ++n) {
+        // Above 16 rows the kernels stay the same, so powers of two and the largest batch are enough.
+        for (uint32_t n = 1; n <= d.max_rows; n = n < 16 || n == d.max_rows ? n + 1 : std::min(n * 2, d.max_rows)) {
             run(0, n);
             if (d.capacity > top && n < d.capacity) run(std::min(top, d.capacity - n), n);
         }
@@ -1126,7 +1172,10 @@ struct mnb_segment {
                     if (wanted) id[(size_t) r * top + i] = (uint32_t) p;
                 }
                 dev->copy(picked, id.data(), id.size() * 4);
-                base::attend(q(), put(tmp, c.in, R * n), n, l.keys, l.values, picked, top, end, rows, d.heads, D, prob, att, dev->local);
+                const float *v = put(tmp, c.in, R * n);
+                for (uint32_t r = 0; r < rows; r += attention_rows)
+                    base::attend(q(), v + (size_t) r * n, n, l.keys, l.values, picked + (size_t) r * top, top, end + r, std::min(attention_rows, rows - r), d.heads, D, prob,
+                                 att + (size_t) r * hd, dev->local);
                 return get(att, c.out, R * hd);
             }
             case MNB_CHECK_UPDATE: {
@@ -1182,6 +1231,37 @@ static void prove_matrix(mnb_device *dev) {
     std::vector<float> got(4 * R * N);
     q.memcpy(got.data(), y, got.size() * 4);
     dev->wait();
+    // Runs of every width that run_product has code for, against the same jobs one by one.
+    constexpr uint32_t E = 8, J = 48;
+    const uint32_t counts[] = {1, 2, 3, 6, 12, 24};
+    experts all{K, N, dev->tile, E, m.get<uint64_t>(E, "test")};
+    runs s;
+    s.total = m.get<uint32_t>(1, "test");
+    s.run = m.get<run_of>(E, "test");
+    uint32_t *many = m.get<uint32_t>((J + mx::RUN) * K / 4, "test"), *first = m.get<uint32_t>(J, "test");
+    float *scale = m.get<float>((J + mx::RUN) * K / B, "test"), *z = m.get<float>(2 * J * N, "test");
+    fill(all.table, E, [&] { return at; });
+    fill(many, (J + mx::RUN) * K / 4, next);
+    fill(scale, (J + mx::RUN) * K / B, [&] { return 0.01f + (float) (next() >> 16) * 0x1p-16f; });
+    fill(first, J, [] { return 0u; });
+    fill(z, 2 * J * N, [] { return -1.0f; });
+    std::vector<run_of> cut;
+    uint32_t from = 0;
+    for (uint32_t c : counts)
+        for (uint32_t k = 0; k < c; k += mx::RUN) { cut.push_back({(uint32_t) cut.size(), from, std::min(c - k, mx::RUN)}); from += cut.back().count; }
+    const uint32_t total = (uint32_t) cut.size();
+    dev->copy(s.run, cut.data(), total * sizeof cut[0]);
+    dev->copy(s.total, &total, 4);
+    const acts sorted = block_major(many, scale, J);
+    mx::run_product(q, all, s, J, sorted, z);
+    base::expert_product(q, all, first, J, 1, sorted, z + J * N);
+    std::vector<float> runs_got(2 * J * N);
+    q.memcpy(runs_got.data(), z, runs_got.size() * 4);
+    dev->wait();
+    float top = 0.0f;
+    for (uint32_t i = 0; i < J * N; ++i) top = std::max(top, std::fabs(runs_got[J * N + i]));
+    for (uint32_t i = 0; i < J * N; ++i)
+        if (!(std::fabs(runs_got[i] - runs_got[J * N + i]) <= 1e-6f * top) || !(top > 0.0f)) fail("the matrix path gives wrong results on this device: use the path \"baseline\"");
     for (uint32_t part : {0u, 2 * R * N}) {
         float most = 0.0f;
         for (uint32_t i = 0; i < R * N; ++i) most = std::max(most, std::fabs(got[part + R * N + i]));
@@ -1302,6 +1382,8 @@ int mnb_open(const mnb_open_options *options, mnb_device **device) {
         for (const auto &kv : parse_options(o.options)) {
             if (kv.first == "max_alloc") dev->max_alloc = std::min<size_t>(dev->max_alloc, std::stoull(kv.second));
             else if (kv.first == "staging") dev->staging = std::stoull(kv.second);
+            else if (kv.first == "scores") dev->scores = std::stoull(kv.second);
+            else if (kv.first == "sort_from") dev->sort_from = (uint32_t) std::stoul(kv.second);
             else if (kv.first == "profile") dev->profile = kv.second != "0";
             else fail("unknown option %.40s", kv.first.c_str());
         }
@@ -1322,6 +1404,20 @@ void mnb_close(mnb_device *device) {
 }
 const char *mnb_path(mnb_device *device) { return device ? device->path.c_str() : ""; }
 const char *mnb_last_error(mnb_device *device) { return device ? device->error.c_str() : g_error.c_str(); }
+
+// Every kernel gives a row the same bits at any batch size, and memory is the only thing that grows with the rows.
+MNB_EXPORT int mnb_rows_v1(mnb_device *device, const mnb_segment_desc *desc, mnb_rows *rows) {
+    return guard(device, [&] {
+        if (!device || !rows || rows->struct_size < 8) fail("missing device or place for the answer");
+        mnb_segment_desc d = read_struct(desc);
+        d.max_rows = 1;
+        mnb::check_desc(&d);
+        mnb_rows v{};
+        v.max_rows = most_rows;
+        v.flags = MNB_ROWS_EXACT;
+        write_struct(rows, v);
+    });
+}
 
 int mnb_segment_create(mnb_device *device, const mnb_segment_desc *desc, mnb_segment **segment) {
     return guard(device, [&] {
