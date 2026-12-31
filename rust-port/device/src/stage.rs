@@ -45,6 +45,9 @@ mod upload_bounds;
 use split::Split;
 use std::collections::{BTreeMap, BTreeSet};
 
+/// Free device bytes that no budget may claim.
+const HEADROOM: u64 = 2 << 30;
+
 #[derive(Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Card {
@@ -67,6 +70,11 @@ impl Card {
         self.check(&gpu, multi, seen)?;
         Ok(gpu)
     }
+    /// Free bytes that a budget may use now, when the driver reports them.
+    fn room(&self) -> Result<Option<u64>> {
+        let free = Gpu::open(&self.backend, self.index)?.free_bytes();
+        Ok(free.map(|n| n.saturating_sub(HEADROOM)))
+    }
     fn check(&self, gpu: &Gpu, multi: bool, seen: &mut BTreeSet<Pci>) -> Result<()> {
         if self.product.is_empty() || self.product != gpu.name() {
             return Err("physical GPU product mismatch".into());
@@ -80,7 +88,7 @@ impl Card {
             return Err("multi-device plans require explicit physical bindings".into());
         }
         if let Some(free) = gpu.free_bytes() {
-            if self.budget()? > free.saturating_sub(2 << 30) {
+            if self.budget()? > free.saturating_sub(HEADROOM) {
                 return Err("GPU budget leaves insufficient headroom".into());
             }
         }

@@ -138,18 +138,36 @@ pub fn run(path: &Path, output: &Path) -> Result<()> {
         max_bytes: u64::MAX,
     };
     let head_bytes = load::global_bytes(&files, "output.weight", [cfg.width, VOCAB, 1])?;
-    if p.tile == 0 {
+    let automatic = p.tile == 0;
+    if automatic {
         let local = family == Family::Nano
             && remote.is_empty()
             && pipeline.is_none()
             && setting.is_none()
             && p.stages.iter().all(Stage::is_hip)
             && draft.as_ref().is_none_or(|d| d.backend() == "hip");
+        let shared = match &draft {
+            Some(d) if local => d.room(&p.stages)?,
+            _ => None,
+        };
+        let admit = |rows| -> Result<()> {
+            let target = price(&p.stages, family, &files, limits(rows), head_bytes)?;
+            if let Some((i, room)) = shared {
+                if target[i] > room {
+                    return Err(format!(
+                        "stage {i} needs {} device bytes, {room} are left beside the draft budget",
+                        target[i]
+                    ));
+                }
+            }
+            draft
+                .as_ref()
+                .map_or(Ok(()), |d| d.fits(family, p.capacity, rows as u32))
+        };
         p.tile = target_prefill::choose(local, |rows| {
-            price(&p.stages, family, &files, limits(rows), head_bytes).is_ok()
-                && draft
-                    .as_ref()
-                    .is_none_or(|d| d.fits(family, p.capacity, rows as u32))
+            admit(rows)
+                .inspect_err(|e| eprintln!("prompt_rows_refused,{rows},{e}"))
+                .is_ok()
         });
         eprintln!("prompt_rows,{},automatic", p.tile);
     }
@@ -376,7 +394,7 @@ pub fn run(path: &Path, output: &Path) -> Result<()> {
         stage.audit()?;
     }
     let mut report = json!({"family":p.family,"prompt_tokens":p.tokens.len(),"generated":tokens.len(),"cap":cap,"eog":stopped,
-        "batchRows":policy.frame,"coordinatorRows":policy.width,"pipeline":policy.depth,
+        "batchRows":policy.frame,"batchRowsAutomatic":automatic,"coordinatorRows":policy.width,"pipeline":policy.depth,
         "last_input_exclusive":pos,"token_sha256":format!("{:x}",sha.finalize()),"capacity":p.capacity,"device_bytes":estimates,
         "setup_ms":opened,"prefill_ms":prefilled.as_millis()-opened,"decode_ns":(decoded-prefilled).as_nanos(),"ttft_ns":prefilled.as_nanos(),"wall_ms":start.elapsed().as_millis()});
     if !exchanges.is_empty() {

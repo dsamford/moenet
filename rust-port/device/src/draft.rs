@@ -310,14 +310,16 @@ impl Session {
     fn open(f: Family, p: &Plan) -> Result<Self> {
         Self::load(f, p, Engine::open)
     }
-    /// Whether the budgets admit this plan. Stops before opening a device.
-    fn fits(f: Family, p: &Plan) -> bool {
-        let mut priced = false;
-        let _ = Self::load(f, p, |_, _, _, _| {
-            priced = true;
+    /// Check the budgets of this plan. Stops before opening a device.
+    fn price(f: Family, p: &Plan) -> Result<()> {
+        let mut admitted = false;
+        match Self::load(f, p, |_, _, _, _| {
+            admitted = true;
             Err("price only".into())
-        });
-        priced
+        }) {
+            Err(e) if !admitted => Err(e),
+            _ => Ok(()),
+        }
     }
     fn load(
         f: Family,

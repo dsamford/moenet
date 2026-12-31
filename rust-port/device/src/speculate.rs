@@ -56,9 +56,25 @@ impl Options {
     }
 
     /// DFlash2 feeds itself in 16-row steps, so only MTP grows with the tile.
-    pub(crate) fn fits(&self, family: Family, capacity: usize, tile: u32) -> bool {
-        self.plan(family, capacity, tile)
-            .is_ok_and(|p| p.strategy == Strategy::Dflash2 || Session::fits(family, &p))
+    pub(crate) fn fits(&self, family: Family, capacity: usize, tile: u32) -> Result<()> {
+        let p = self.plan(family, capacity, tile)?;
+        if p.strategy == Strategy::Dflash2 {
+            return Ok(());
+        }
+        Session::price(family, &p)
+    }
+
+    /// The draft opens after the target has loaded. On a shared device its
+    /// whole budget must still be free then.
+    pub(crate) fn room(&self, stages: &[Stage]) -> Result<Option<(usize, u64)>> {
+        let same = |s: &Stage| {
+            s.device.backend == self.device.backend && s.device.index == self.device.index
+        };
+        let Some(i) = stages.iter().position(same) else {
+            return Ok(None);
+        };
+        let budget = self.device.budget()?;
+        Ok(self.device.room()?.map(|n| (i, n.saturating_sub(budget))))
     }
 }
 
