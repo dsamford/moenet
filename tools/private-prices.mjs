@@ -10,7 +10,7 @@ import {routed} from '../runtime/wan/network.mjs';
 import {exactExpertBytes} from '../runtime/wan/resident-exact.mjs';
 import {newPrivateKey,privateListKind,privateSet,readPrivateDocument,writePrivateDocument} from '../runtime/wan/private-experts.mjs';
 import {maxPriceAnswer,maxSessionSplits,splitKey,validatePriceRequest} from '../runtime/wan/private-prices.mjs';
-import {compileResidentPlan} from './resident-planner.mjs';
+import {compileOwnerPrices} from './resident-planner.mjs';
 import nano from './nano-profile.json' with {type:'json'};
 
 const need=(ok,why)=>{if(!ok) throw Error('Private expert prices: '+why);};
@@ -27,17 +27,33 @@ export function privatePricer(model,settings,profiles,{key=newPrivateKey(),layer
   const [first]=local.cards,site=first.site,alone=!local.links?.some(l=>l.split),extra='stand-in';
   const full=alone?{...local,cards:[...local.cards,{site,id:extra,memoryGBps:first.memoryGBps,computeTops:first.computeTops}],
     links:[...local.links??[],{site,from:first.id,to:extra,latencyUs:0,bandwidthGBps:1,split:true}]}:local;
-  const plan=compileResidentPlan(model,{...full,exact:true},profiles,reference),x=plan.exact;
+  const plan=compileOwnerPrices(model,{...full,exact:true},profiles,reference),x=plan.exact;
   const shapes=x.shapes??[{phase:'inference',rows:0,count:1}],bytes=exactExpertBytes(model);
   need(x.blocks.length===blocks.length,'the usage profile does not cover every layer');
   const total=phase=>shapes.reduce((n,s)=>n+(s.phase===phase?s.count:0),0);
   const at=new Map(local.cards.map((c,i)=>[c.id,i])),links=new Map(x.edges.map(([a,b,latency,bandwidth])=>[a+'/'+b,{latency,bandwidth}]));
   // Time around the experts, which no split changes: given, or what a measured layer leaves.
-  const base=local.cards.map((c,i)=>shapes.map(({rows})=>{
-    if(c.baseMs!==undefined) return c.baseMs*1000;
-    const seen=layerMs[c.id]?.[rows],known=reference[i]?.get(rows);
-    return seen>0&&known!==undefined?Math.max(0,(seen-known)*1000):0;
-  }));
+  const base=local.cards.map((c,i)=>{
+    // Prefer a matched measurement. Widths 1..7 often have no benchmark.
+    // Carry over the nearest measured non-expert residual, never the
+    // entire layer time (which would charge the experts a second time).
+    const seen=Object.entries(layerMs[c.id]??{}).filter(([,ms])=>Number.isFinite(ms)&&ms>0);
+    const residuals=seen.flatMap(([width,ms])=>{
+      const floor=reference[i].get(Number(width));
+      return floor===undefined?[]:[{width:Number(width),us:Math.max(0,Math.round((ms-floor)*1000))}];
+    });
+    return shapes.map(({rows})=>{
+      if(c.baseMs!==undefined) return c.baseMs*1000;
+      const distance=w=>Math.abs(w-rows);
+      if(residuals.length) return residuals.reduce((a,b)=>distance(a.width)<=distance(b.width)?a:b).us;
+      // Single-shape v1 quotes use rows=0. The compiler still knows the
+      // observed shape. Anchor that subtotal to the closest whole sample.
+      if(!seen.length) return 0;
+      const [,ms]=seen.reduce((a,b)=>distance(a[0])<=distance(b[0])?a:b);
+      const floor=reference[i].get(rows)??reference[i].values().next().value;
+      return Math.max(0,Math.round((ms-floor)*1000));
+    });
+  });
   const layers=x.blocks.map(b=>{
     const packed=Buffer.from(b.tiles,'base64'),raw=Buffer.from(b.usage,'base64'),use=x.shapes?inflateRawSync(raw):raw;
     const tiles=Array.from({length:16},(_,t)=>({ids:[],jobs:shapes.map((_,k)=>use.readUInt32LE(128*k+8*t)/1e6),

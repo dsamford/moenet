@@ -263,11 +263,14 @@ function placeExact({model,cards,plan,partial=false,diagnostics=false},hip) {
     // Resolve memory deficits before considering speed-only improvements.
     // Consider a range of tile counts per edge, including several layers
     // on the same pair. Re-evaluate contention after each allocation.
-    const next=new Map();
-    let ceiling,skippedHip=false;
-    function choice(i,required,{minimum=0,via,credit=0}={}) {
+    const next=new Map(),blocked=hipDiagnostics&&new Set();
+    let skippedHip=false;
+    function choice(i,required,{minimum=0,via,credit=0,audit=false}={}) {
       let best,blockedSaving=0;
-      const limitUs=required?peak():ceiling;
+      // Earlier cuts can lower the bottleneck. Price each new owner
+      // against the remaining prefill capacity, even on backends that
+      // permit multiple owners of a helper.
+      const limitUs=peak();
       for(const [layer,b] of blocks) {
         if(layer<cards[i].firstLayer||layer>cards[i].lastLayer) continue;
         const start=next.get(layer)??0,bank=owned[i].get(layer)??new Map(),prior=price(i,layer,b,bank);
@@ -277,8 +280,10 @@ function placeExact({model,cards,plan,partial=false,diagnostics=false},hip) {
           const fresh=!partners[i].has(j);
           if(fresh&&partners[i].size>=x.maxHelpers) continue;
           const shared=fresh&&cards[j].worker.backend==='hip'&&partners.some(targets=>targets.has(j));
-          if(shared&&(required?hip==='avoid':!hipDiagnostics)) {
-            skippedHip=true;
+          if(audit&&!shared) continue;
+          if(shared&&(required?hip==='avoid':!audit)) {
+            if(required) skippedHip=true;
+            else blocked?.add(i);
             continue;
           }
           const extraOwners=Number(shared&&hip==='prefer');
@@ -298,13 +303,13 @@ function placeExact({model,cards,plan,partial=false,diagnostics=false},hip) {
             const after=price(i,layer,b,trial),us=after.serial-prior.serial;
             if(!required&&us>=0) continue;
             const incoming=after.helpers.get(j)-(prior.helpers.get(j)??0);
-            const projected=Math.max(elapsed[i]+prefillUs[i]+after.prefill-prior.prefill,
-              service[j]+Math.round(serviceDeltaUs[j]+incoming));
+            const helperUs=service[j]+Math.round(serviceDeltaUs[j]+incoming);
+            const projected=Math.max(elapsed[i]+prefillUs[i]+after.prefill-prior.prefill,helperUs);
             if(!required&&projected>limitUs) continue;
             const relief=size*32*bytes-(fresh?ipcBytes:0);
             const need=minimum||-room(i)+(ipc[i]?0:margin);
             if(relief<minimum||!required&&relief<need) continue;
-            if(!required&&shared) {
+            if(audit) {
               blockedSaving=Math.max(blockedSaving,-us);
               continue;
             }
@@ -312,16 +317,15 @@ function placeExact({model,cards,plan,partial=false,diagnostics=false},hip) {
             // Penalize a new throughput bottleneck only while ranking cuts.
             const penalty=us+Math.max(0,projected-limitUs);
             const score=required&&penalty>=0?penalty/Math.min(need,relief):penalty;
+            // At equal cost and tile count leave headroom on busy helpers.
+            // Their work is already included in the owner's serial time.
             if(!best||extraOwners<best.extraOwners||extraOwners===best.extraOwners&&
-              (score<best.score||score===best.score&&size<best.size))
-              best={extraOwners,score,size,j,layer,start,relief,jobs:[...rows.jobs],distinct:[...rows.distinct]};
+              (score<best.score||score===best.score&&(size<best.size||size===best.size&&helperUs<best.helperUs)))
+              best={extraOwners,score,size,helperUs,j,layer,start,relief,jobs:[...rows.jobs],distinct:[...rows.distinct]};
           }
         }
       }
-      // Optional diagnostic on the owner's last pass. Measure one marginal
-      // saving subject to current memory and pipeline constraints. Do not
-      // add incompatible choices or treat it as a counterfactual full run.
-      if(!best&&blockedSaving) {
+      if(blockedSaving) {
         hipDiagnostics.blockedOwners++;
         hipDiagnostics.bestSingleSavingUs=Math.max(hipDiagnostics.bestSingleSavingUs,blockedSaving);
       }
@@ -362,13 +366,16 @@ function placeExact({model,cards,plan,partial=false,diagnostics=false},hip) {
         apply(via.j,via.move)&&apply(i,via.incoming):move&&apply(i,move);
       if(!placed) return skippedHip&&hip==='avoid'?{retrySharedHip:true}:failed;
     }
-    // Optional generation gains can consume spare prefill capacity up to
-    // the bottleneck of the feasible memory layout, never above it.
-    ceiling=peak();
+    // Optional generation gains may use spare prefill capacity, but
+    // cannot unwind a previous cut's reduction in the pipeline period.
     for(const i of order) {
       let move;
       while((move=choice(i,false))) if(!apply(i,move)) return failed;
     }
+    // Later cuts can consume the headroom that would have allowed a
+    // second HIP owner. Reprice skipped candidates on the final layout.
+    // Report the largest single saving, never a sum of alternatives.
+    if(blocked) for(const i of blocked) choice(i,false,{audit:true});
   }
   if(cards.some((_,i)=>room(i)<0)) return failed;
   const moves=[];
