@@ -8,6 +8,7 @@
 #include "border-worker.hpp"
 #include "../../wan/segment-context.hpp"
 #include "../../wan/handoff.hpp"
+#include <algorithm>
 #include <cerrno>
 #include <chrono>
 #include <cmath>
@@ -199,8 +200,7 @@ struct ProfileBatch {
 
 // One line per placed block. OWN: device times of the owner. HOST: from the first look at the
 // numbers to the start of the helpers, then the owner's wait for them. HELPER: its device times.
-void print_exchange(const mnb::Session &s,mnb::Helpers &h,uint32_t sequence) {
-    std::vector<mnb_place_times> own(h.blocks.size());
+void print_exchange(const mnb::Session &s,mnb::Helpers &h,uint32_t sequence,std::vector<mnb_place_times> &own) {
     s.ok(s.lib.place_times_v1(s.seg,own.data(),uint32_t(own.size())));
     for(const auto &b: h.batches) for(const auto &o: own) if(o.block==b.block)
         std::fprintf(stderr,"MOENET_EXPERT_EXCHANGE %u BLOCK %d ROWS %u JOBS %u OWN SEND %.4f EXPERTS %.4f WAIT %.4f HOST %.4f %.4f HELPER %.4f %.4f %.4f\n",
@@ -211,6 +211,15 @@ void print_exchange(const mnb::Session &s,mnb::Helpers &h,uint32_t sequence) {
 void serve(const mnb::Session &s,const mnb_segment_desc &d,int first,int next,int layer_count,bool cpu,const Final *tail,
            mnb::ExpertStats *stats,mnb::Helpers *helpers,mnb::border::First *border_next=nullptr,mnb::border::Second *border_here=nullptr) {
     const int rows_limit=int(d.max_rows),drafts=int(d.max_rollback),capacity=int(d.capacity);
+    // The backend times every placed block. A received border registers one
+    // too, even when only the other blocks have helpers on this machine.
+    std::vector<mnb_place_times> exchange;
+    if(helpers) {
+        const auto &blocks=helpers->blocks;
+        const bool extra=border_here && std::none_of(blocks.begin(),blocks.end(),
+            [&](const auto &b){return border_here->owns(b.first);});
+        exchange.resize(blocks.size()+extra);
+    }
     const int prefix=warm_prefix(capacity);
     const auto prompt=env("MNB_EXPERT_PROMPT_TOKENS");
     const int prefill=stats && !prompt.empty()?natural(prompt,"invalid expert prompt length"):0;
@@ -352,7 +361,7 @@ void serve(const mnb::Session &s,const mnb_segment_desc &d,int first,int next,in
             border_next?border_next->route_ms:0,border_next?border_next->experts_ms:0,border_here?border_here->wait_ms:0);
         stamp(5);
         if(trace) std::fprintf(stderr,"MOENET_GPU_HOP %u %d %lld %lld %lld %lld %lld %lld\n",h[1],rows,at[0],at[1],at[2],at[3],at[4],at[5]);
-        if(helpers) print_exchange(s,*helpers,h[1]);
+        if(helpers) print_exchange(s,*helpers,h[1],exchange);
         if(stats) {
             // Only classify a batch when the prompt boundary is known.
             const char *phase=phases.next(!last,pos,rows);

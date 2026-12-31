@@ -961,7 +961,10 @@ MNB_EXPORT int mnb_pool_start_v1(mnb_pool *p,int32_t block,const mnb_pool_job *j
         need(p && !p->started && jobs && latent && count && count<=p->d.max_jobs,"invalid expert jobs");
         const auto b=p->banks.find(block);
         need(b!=p->banks.end() && b->second.up.data && b->second.down.data,"no experts of this block");
-        for(uint32_t i=0;i<count;i++) need(jobs[i].slot<b->second.ids.size(),"invalid expert slot");
+        // The helper ABI uses 8- or 16-row frames, even when a segment can
+        // join more prompt rows. Check the whole job list before computing.
+        for(uint32_t i=0;i<count;i++)
+            need(jobs[i].slot<b->second.ids.size() && jobs[i].row<16,"invalid expert slot or row");
 #ifdef _OPENMP
         omp_set_num_threads(p->dev->threads);
 #else

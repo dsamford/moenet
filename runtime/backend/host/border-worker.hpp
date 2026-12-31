@@ -181,8 +181,8 @@ class Second {
 public:
     double wait_ms=0; // reading and checking the message, with the wait for it
 
-    // Before any upload. `near` are helpers of this machine for the same block, already open.
-    Second(const Session &s,const mnb_segment_desc &desc,int first,const Share &share,const std::vector<Placed> &placed,Helpers &near,std::function<bool(void *,size_t)> source):
+    // Before any upload. `localShare` are helpers of this machine for the same block, already open.
+    Second(const Session &s,const mnb_segment_desc &desc,int first,const Share &share,const std::vector<Placed> &placed,Helpers &localShare,std::function<bool(void *,size_t)> source):
         d(desc),part(share),form(shape(share,desc)),read(std::move(source)),in(form,part.ids) {
         need(s.lib.has_border(),"this backend cannot be the second machine");
         need(part.block==first && d.n_layers && d.layers[0].block==first && d.layers[0].ffn==MNB_FFN_ROUTED,"the segment does not begin with the block");
@@ -197,7 +197,7 @@ public:
         int32_t next=0;
         for(auto &v: slots) if(v>=0) v=next++;
         need(next>0,"the second machine keeps no expert");
-        for(const auto &p: placed) if(p.block==part.block) joined.local=near.callbacks();
+        for(const auto &p: placed) if(p.block==part.block) joined.local=localShare.callbacks();
         const auto calls=joined.callbacks();
         s.ok(s.lib.border_choice_v1(s.seg,part.block,choice,this));
         s.ok(s.lib.place_experts_v1(s.seg,part.block,slots.data(),&calls));

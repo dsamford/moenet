@@ -54,7 +54,7 @@ struct Machine {
     std::vector<Bytes> parts;      // the messages of this batch, taken as the block asks for them
     size_t taken=0;
     std::unique_ptr<Session> beside; // a second card for the same layer
-    std::unique_ptr<Helpers> near;
+    std::unique_ptr<Helpers> localShare;
     int32_t split=-1;                // another block of this machine with experts on the second card
     std::unique_ptr<Helpers> own;
     // towards the machine behind
@@ -66,7 +66,7 @@ struct Machine {
 
     ~Machine() {
         if(card) card->drop(); // before its helpers
-        near.reset(); own.reset(); held.reset();
+        localShare.reset(); own.reset(); held.reset();
     }
     void take(Part part) {
         const auto there=[&]{return part==CHOICE?in.has_choice():in.has_products();};
@@ -116,7 +116,7 @@ struct Machine {
 
 struct Cut {
     std::vector<uint32_t> away; // experts in the machine before the cut
-    std::vector<uint32_t> near; // on a second card of the machine behind it
+    std::vector<uint32_t> localShare; // on a second card of the machine behind it
 };
 
 // The layers of `all`, cut into neighbouring machines in front of the blocks named in `at`.
@@ -150,12 +150,12 @@ template<class C> struct Chain {
                 x.joined.away.assign(all.experts,0);
                 std::vector<int32_t> slots(all.experts,0);
                 for(uint32_t id: cut.away) {x.joined.away[id]=1; slots[id]=-1;}
-                if(!cut.near.empty()) {
+                if(!cut.localShare.empty()) {
                     x.beside=session();
-                    x.near=std::make_unique<Helpers>();
-                    hold(*x.near,*x.beside,all,block,cut.near);
-                    x.joined.local=x.near->callbacks();
-                    for(uint32_t id: cut.near) slots[id]=-1;
+                    x.localShare=std::make_unique<Helpers>();
+                    hold(*x.localShare,*x.beside,all,block,cut.localShare);
+                    x.joined.local=x.localShare->callbacks();
+                    for(uint32_t id: cut.localShare) slots[id]=-1;
                 }
                 int32_t next=0;
                 for(auto &s: slots) if(s>=0) s=next++;
@@ -193,7 +193,7 @@ template<class C> struct Chain {
                 }
             }
             c.tensors(x.d,[&](const mnb_tensor &t) {
-                if(x.near && projection(t.name) && t.block==x.d.layers[0].block) upload(*x.near,t,cuts[i-1].near);
+                if(x.localShare && projection(t.name) && t.block==x.d.layers[0].block) upload(*x.localShare,t,cuts[i-1].localShare);
                 if(x.own && projection(t.name) && t.block==x.split) upload(*x.own,t,own);
                 x.card->ok(lib.segment_tensor(x.card->seg,&t));
             });
@@ -318,11 +318,11 @@ template<class C> void run_check(C &c) {
         c.verdict("  both machines have such a block",two.m[0]->split==1 && two.m[1]->split==4,"yes");
     }
     // 2. Several borders at once. The machine in the middle has one block and both roles.
-    std::vector<uint32_t> near;
+    std::vector<uint32_t> localShare;
     {
         const auto away=spread_set(N,H);
-        for(uint32_t id: spread_set(N,H,true)) if(near.size()<N/4) near.push_back(id);
-        Chain<C> three(c,d,{1,2},{{away,near},cut(N/4,true)});
+        for(uint32_t id: spread_set(N,H,true)) if(localShare.size()<N/4) localShare.push_back(id);
+        Chain<C> three(c,d,{1,2},{{away,localShare},cut(N/4,true)});
         c.same("three machines, one with two roles",three.run(rows,mixed),want);
         three.split=true;
         c.same("the same in two parts",three.run(rows,mixed),want);
@@ -331,12 +331,12 @@ template<class C> void run_check(C &c) {
         // its last block it is the first machine of the next border. Every share is another set.
         const auto beside=spread_set(N,N/8);
         std::vector<uint32_t> last=cut(N/8,true).away;
-        const auto make=[&](Padding p) {return std::make_unique<Chain<C>>(c,d,std::vector<uint32_t>{1,4},std::vector<Cut>{{away,near},{last,{}}},p,beside);};
+        const auto make=[&](Padding p) {return std::make_unique<Chain<C>>(c,d,std::vector<uint32_t>{1,4},std::vector<Cut>{{away,localShare},{last,{}}},p,beside);};
         for(const Padding p: {Padding::none,Padding::steps,Padding::full}) for(const bool split: {false,true}) {
             auto many=make(p);
             many->split=split;
             const auto &x=*many->m[1];
-            c.verdict("the middle one has all three shares",x.second && x.near && x.own && x.split==2 && x.first && x.held && x.block==4,"yes");
+            c.verdict("the middle one has all three shares",x.second && x.localShare && x.own && x.split==2 && x.first && x.held && x.block==4,"yes");
             c.same(std::string("  ")+(p==Padding::none?"plain":p==Padding::steps?"in steps":"in full")+(split?", two parts":""),many->run(rows,mixed),want);
         }
         auto many=make(Padding::steps);
