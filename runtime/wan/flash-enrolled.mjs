@@ -131,7 +131,23 @@ export function enrolledLink({socket,read,link,beat,beating,ready,shared=false})
   socket.once('close',closed);
   if(socket.destroyed||socket.readableEnded) closed();
   let leaving;
+  async function drain(next,ms) {
+    life.stop();
+    await limit((async()=>{while(await next(16,true));})(),ms).catch(()=>{});
+  }
   const path={socket,raw:read,shared,receivesTail:false,link,kind:link.class==='local'?'lan':'wan',ready,signal:lost.signal,
+    // A local write callback does not mean the worker has read the combined
+    // report. Half-close and consume trailing heartbeats until its EOF. The
+    // model reader is frozen during reporting, so use the underlying reader.
+    finish() {
+      return leaving??=(async()=>{
+        try {
+          if(socket.destroyed||!socket.writable) return;
+          socket.end();
+          await drain(read,leaveMs);
+        } finally {socket.destroy();}
+      })();
+    },
     // The coordinator's end. Each request frame is one write, so this one stands
     // between two of them. The other site closes when it has read the reason.
     leave(code='failed',error) {
@@ -153,10 +169,7 @@ export function enrolledLink({socket,read,link,beat,beating,ready,shared=false})
     },
     // The worker leaves last. Closing with unread data could take the end of the
     // reply with it.
-    async drain() {
-      life.stop();
-      await limit((async()=>{while(await path.read(16,true));})(),drainMs).catch(()=>{});
-    }};
+    drain() {return drain(path.read,drainMs);}};
   const {next,...rest}=framing(path,read);
   return Object.assign(path,rest,{read:next});
 }

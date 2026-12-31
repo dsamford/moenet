@@ -347,6 +347,17 @@ export function forwardFlashDecoder(session,links,stages,{socket,readUp}) {
   return serveFlashHop(session,0,links,stages,{pipe:socket});
 }
 
+// The draft model uses other shaders past 2,048 positions. Without this prefix
+// their first use stops a request, on some drivers for more than half a minute.
+export function automaticWarmPrefix(config,{context,rollback,rows=8}) {
+  // The native prefill starts at prefix - rows. Put the entire tile on
+  // the long-context side, including the 16-row configuration.
+  const longWarmPrefix=2048+rows;
+  if(config.warmPrefix!==undefined||config.warmup===false||config.fillContextFromPrefix||
+     context-gpuWarmReserve(rollback)<longWarmPrefix) return config;
+  return {...config,warmPrefix:longWarmPrefix};
+}
+
 export function flashCoordinatorOptions(config,session,binding,workers,gpus) {
   const {warmup=true,warmPrefix=0,coordinatorBackend='vulkan',draftKernels='ggml'}=config;
   if(typeof warmup!=='boolean'||!Number.isSafeInteger(warmPrefix)||warmPrefix<0||
@@ -709,8 +720,9 @@ async function runSite(config,snapshot,options,{path,paths,preparePeers,qualific
   } catch(e) {problem=e;throw e;} finally {
     up?.destroy();
     // Before its handshake a worker keeps waiting, so it needs no reason.
-    const left=down&&path&&problem?path.leave(problem.part,problem):down?.destroy();
-    if(paths) await Promise.all(paths.filter(p=>p.used).map(p=>problem?p.leave(problem.part,problem):p.socket.destroy()));
+    const closePath=p=>problem?p.leave(problem.part,problem):p.shared&&recorder?p.finish():p.socket.destroy();
+    const left=down&&path?closePath(path):down?.destroy();
+    if(paths) await Promise.all(paths.filter(p=>p.used).map(closePath));
     await listener?.close();
     const exits=resident?[]:await Promise.all(stages.map(s=>s.close()));
     await left;

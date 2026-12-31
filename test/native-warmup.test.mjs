@@ -188,7 +188,7 @@ bool llama_memory_seq_rm(Context *c,int,int pos,int) {
     assert(c->end-pos==3); c->end=pos; ++c->rollback; return true;
 }
 bool moenet_seed_prefix_rows(Context *c,int at,int tile) {
-    assert(tile==8 && c->end==tile && at>tile); c->end=at; ++c->seeds; return true;
+    assert((tile==8 || tile==16) && c->end==tile && at>=2048); c->end=at; ++c->seeds; return true;
 }
 std::vector<int> widths;
 int llama_decode(Context *c,llama_batch batch) {
@@ -220,7 +220,7 @@ struct Split {
     std::unique_ptr<Context> ctx=std::make_unique<Context>();
     int depth=2,batches=0;
     std::deque<Pending> pending;
-    std::vector<float> streams=std::vector<float>(8*stream_width);
+    std::vector<float> streams=std::vector<float>(16*stream_width);
     double head_ms=0,submit_ms=0,wait_ms=0,tail_ms=0;
     bool ahead=false;
     struct {void prepare(Context*,int) {assert(false);} void decoded(int,int) {assert(false);}} ring;
@@ -232,14 +232,15 @@ struct Engine {
 ${engine}
 };
 int main() {
-    for(int prefix:{0,16384,1000000}) {
+    for(int tile:{8,16}) for(int prefix:{0,2048+tile,16384,1000000}) {
+        if(tile==16 && prefix==1000000) continue;
         Head head; Split split; Context target;
         Engine e{&target,&head,&split};
         widths.clear();
         const int writes=pipe_link.writes;
-        e.warm(8,prefix);
-        std::vector<int> rows={8,4,4,3,2,1},commits={8,1,4,3,2,1};
-        if(prefix) { rows.insert(rows.begin(),8); commits.insert(commits.begin(),8); }
+        e.warm(tile,prefix);
+        std::vector<int> rows={tile,4,4,3,2,1},commits={tile,1,4,3,2,1};
+        if(prefix) { rows.insert(rows.begin(),tile); commits.insert(commits.begin(),tile); }
         assert(widths==rows && head.commits==commits);
         assert(target.rollback==1 && split.ctx->rollback==1);
         for(auto *c:{&target,head.ctx.get(),split.ctx.get()}) assert(!c->end && c->seeds==int(prefix!=0));
@@ -247,7 +248,7 @@ int main() {
         assert(pipe_link.writes==writes && pipe_link.seq==0);
         for(int i=0;i<2;++i) {
             split.reset(); llama_memory_clear(&target,true);
-            tokens xs(8,1);
+            tokens xs(tile,1);
             split.submit(xs,0);
             assert(pipe_link.seq==1);
             moenet_phase(2);
@@ -259,7 +260,7 @@ int main() {
             assert(!pipe_link.seq && pipe_link.writes==writes+3*(i+1));
         }
     }
-    assert(pipe_link.ends==6);
+    assert(pipe_link.ends==14); // two drained requests for each of seven supported shapes
 }
 `);
 });
