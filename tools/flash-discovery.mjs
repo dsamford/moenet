@@ -11,6 +11,8 @@ import {maxBoxes} from '../runtime/wan/layer-files.mjs';
 import {priceRoster} from './resident-planner.mjs';
 import {poolWorker} from '../runtime/wan/expert-pool.mjs';
 import {validatePrivateRoute} from '../runtime/wan/private-experts.mjs';
+import {choosePrivateFlash} from '../runtime/wan/private-search.mjs';
+import {localPricer} from './private-prices.mjs';
 
 // Even a single-width map can produce a different cut once shared GPU
 // service is priced. Every site replaying the search needs that rule.
@@ -58,14 +60,17 @@ export async function automaticProbe(config,state,probe,signal,limits,exact=fals
   })};
 }
 
-export function flashDiscovery({put,get,beat,beating,log,busy,pricing:prices}) {
+export function flashDiscovery({put,get,beat,beating,log,busy,pricing:prices,pricer=localPricer}) {
   const offers=new Map();
-  async function offer(socket,read,{id,inventory,intermediate=false,pools,exact,privateExperts}) {
+  let lastPrivate; // the route of the last private choice, which wins against a small gain
+  async function offer(socket,read,{id,inventory,intermediate=false,pools,exact,privateExperts,privatePrices}) {
     const probe=sanitizeFlashProbe(inventory);
     if(typeof intermediate!=='boolean') throw Error('Invalid Flash site role');
     if(busy(id)||offers.has(id)) throw Error('Flash enrollment already in use');
     if(offers.size>=maxBoxes) throw Error('Flash capacity offers full');
-    const done=Promise.withResolvers(),entry={id,site:probe.id,probe,socket,read,done,intermediate,pools:pools===1,exact:exact===exactPlanner,privateExperts:privateExperts===1};
+    const done=Promise.withResolvers(),entry={id,site:probe.id,probe,socket,read,done,intermediate,pools:pools===1,exact:exact===exactPlanner,privateExperts:privateExperts===1,
+      // Its own capability: a machine can hold private sets without telling what they cost.
+      privatePrices:privatePrices===1,priceCache:{whole:new Map(),splits:new Map()}};
     offers.set(id,entry);
     const closed=()=>done.resolve();
     socket.once('close',closed);socket.once('end',closed);
@@ -106,6 +111,22 @@ export function flashDiscovery({put,get,beat,beating,log,busy,pricing:prices}) {
     if(selected.at(-1).intermediate) throw Error('The last Flash site requires a local split with the tail');
     return selected;
   }
+  // Chooses layers and private sets from the prices of their owners. This happens before
+  // anything loads. Prices are asked in full frames and kept as long as a machine is connected.
+  async function choosePrivate(trial,{inexact},sites,selected,links) {
+    const byName=new Map(selected.map(e=>[e.site,e])),home=sites[0].id,own=pricer(sites[0]),mine={whole:new Map(),splits:new Map()};
+    const {formats,format,context,rows,pipeline}=trial;
+    const machines=selected.map(({site})=>{
+      const {class:link='internet',...sample}=links[site]??{};
+      return {id:site,link,...sample,format:format??formats?.[link==='local'?'lan':'wan']??(link==='local'?'float32':'int8')};
+    });
+    const r=await choosePrivateFlash({sites,include:trial.include,modelSha256:sites[0].manifestSha256,inexact,context,rows,pipeline,machines,previous:lastPrivate,
+      priced:id=>id===home?!!own:byName.get(id).privatePrices,cache:id=>id===home?mine:byName.get(id).priceCache,
+      ask:async(site,request)=>site===home?own.answer(request):(await ask(byName.get(site),{op:'price',request})).price});
+    log('Private Flash placement estimate '+r.batchMs+' ms per prompt batch, '+r.roundMs+' ms per round'+
+      (r.wholeRoundMs===null?'':' ('+r.wholeRoundMs+' with whole layers)')+', '+r.route.moves.length+' private sets'+(r.kept?', unchanged':''));
+    return r.route;
+  }
   async function assign(trial,config,coordinator,run) {
     // A private route names its sites itself, in order. All of them have to take part, and
     // each has to understand it. It is never replaced by shared numbers or another split.
@@ -116,15 +137,18 @@ export function flashDiscovery({put,get,beat,beating,log,busy,pricing:prices}) {
       for(const id of trial.include??[]) if(!named.includes(id)) throw Error('The private expert route does not include '+id);
       trial={...trial,include:named.slice(1)};
     }
-    const pricing=fixed?undefined:prices,selected=select(trial,config);
-    const old=fixed&&selected.find(e=>!e.privateExperts);
+    const auto=trial.privatePlacement;
+    if(auto!==undefined&&(fixed||auto===null||typeof auto!=='object'||Array.isArray(auto)||Object.keys(auto).some(k=>k!=='inexact')||
+      ![undefined,true,false].includes(auto.inexact))) throw Error('Expected privatePlacement as {} or {"inexact":true}, without privateExperts');
+    const closed=Boolean(fixed||auto),pricing=closed?undefined:prices,selected=select(trial,config);
+    const old=closed&&selected.find(e=>!e.privateExperts);
     if(old) throw Error('Flash site '+old.site+' is too old for private expert sets. Update it');
     const exact=pricing?.plan?.exact;
-    const pools=Boolean(fixed||exact||pricing?.plan?.splits?.length)&&selected.every(e=>e.pools);
-    const negotiate=pools&&Boolean(fixed||exact)&&selected.every(e=>e.exact);
+    const pools=Boolean(closed||exact||pricing?.plan?.splits?.length)&&selected.every(e=>e.pools);
+    const negotiate=pools&&Boolean(closed||exact)&&selected.every(e=>e.exact);
     let supported=true,poolReady=pools,exactReady=negotiate;
     const remote=await Promise.all(selected.map(async e=>{
-      const {inventory,prices,pools:confirmed,exact:ack}=await ask(e,{op:'refresh',...((pricing||fixed)&&{prices:1}),
+      const {inventory,prices,pools:confirmed,exact:ack}=await ask(e,{op:'refresh',...((pricing||closed)&&{prices:1}),
         ...(pools&&{pools:1}),...(negotiate&&{exact:exactPlanner})});
       if(prices!==1) supported=false;
       if(prices!==1||confirmed!==1) poolReady=false;
@@ -141,7 +165,7 @@ export function flashDiscovery({put,get,beat,beating,log,busy,pricing:prices}) {
     // Even a site without helpers independently verifies all other sites'
     // assignments. Never send it an exact map unless it confirmed support.
     let source=supported?pricing:undefined;
-    if(fixed&&(!exactReady||!poolReady)) throw Error('Every Flash site must confirm the private expert route');
+    if(closed&&(!exactReady||!poolReady)) throw Error('Every Flash site must confirm the private expert route');
     if(exact&&(!exactReady||!poolReady)) {
       if(exact.fixed?.length) throw Error('Every Flash site must support fixed expert maps');
       log('An older Flash site cannot replay exact expert maps. Using compatible placement.');
@@ -155,8 +179,8 @@ export function flashDiscovery({put,get,beat,beating,log,busy,pricing:prices}) {
     if(exact?.fixed?.length&&!expertPlan?.exact) throw Error('Missing fixed Flash expert prices for this roster');
     // Probe before admission on the already authenticated control sockets.
     // The later bandwidth probes still belong to the actual execution links.
-    const links=expertPlan?{...trial.links}:trial.links;
-    if(expertPlan) await Promise.all(selected.map(async e=>{
+    const links=expertPlan||auto?{...trial.links}:trial.links;
+    if(expertPlan||auto) await Promise.all(selected.map(async e=>{
       if(Object.hasOwn(links,e.site)&&links[e.site].rttMs!==undefined) return;
       const samples=[];
       for(let ping=1;ping<=3;ping++) {
@@ -168,6 +192,7 @@ export function flashDiscovery({put,get,beat,beating,log,busy,pricing:prices}) {
       const rttMs=Math.round(samples.sort((a,b)=>a-b)[1]*1000)/1000;
       links[e.site]={...links[e.site],rttMs};
     }));
+    if(auto) trial={...trial,privateExperts:await choosePrivate(trial,auto,sites,selected,links)};
     const route=assembleFlash({...trial,links,expertPlan,epoch:trial.epoch??Date.now(),relay:true,
       manifestSha256:coordinator.manifestSha256},sites);
     const {session,plan}=flashRoute(route.snapshot,route.options);
@@ -183,7 +208,7 @@ export function flashDiscovery({put,get,beat,beating,log,busy,pricing:prices}) {
     try {
       await Promise.all(group.map(async e=>{
         const ack=await ask(e,{op:'assign',route,fingerprint:session.fingerprint,...(poolReady&&{pools:1}),
-          ...((fixed||expertPlan?.exact)&&{exact:exactPlanner})},waitMs);
+          ...((closed||expertPlan?.exact)&&{exact:exactPlanner})},waitMs);
         if(ack.accepted!==session.fingerprint) throw Error('Assignment refused by '+e.site);
       }));
       // Release the offer reservation before the ordinary worker redials.
@@ -196,6 +221,7 @@ export function flashDiscovery({put,get,beat,beating,log,busy,pricing:prices}) {
       for(const m of group) m.socket.destroy();
       throw e;
     }
+    if(auto) lastPrivate=trial.privateExperts;
     return {route,ids,session};
   }
   return {offer,assign,has:id=>offers.has(id),drop(id){offers.get(id)?.socket.destroy();},
@@ -205,14 +231,15 @@ export function flashDiscovery({put,get,beat,beating,log,busy,pricing:prices}) {
 // The worker trusts only its pinned coordinator, local model identity,
 // device envelope and operator-set permissions. A server can't enable
 // outbound downloads or direct links through its placement message.
-export async function receiveFlashAssignment({config,state,id,socket,read,probe,signal,log,put,get,beat,beating,inventory}) {
+export async function receiveFlashAssignment({config,state,id,socket,read,probe,signal,log,put,get,beat,beating,inventory,pricer=localPricer}) {
   const life=heartbeat(socket,beat,beating),gone=new AbortController();
   const closed=()=>gone.abort(Error('Flash offer ended'));
   socket.once('end',closed);socket.once('close',closed);
   const until=signal?AbortSignal.any([signal,gone.signal]):gone.signal;
   try {
+    const own=pricer(inventory);
     inventory=legacyProbe(inventory);
-    await put(socket,{offer:1,id,inventory,intermediate:config.fetchLayers===true,startupProbe:1,pools:1,exact:exactPlanner,privateExperts:1});
+    await put(socket,{offer:1,id,inventory,intermediate:config.fetchLayers===true,startupProbe:1,pools:1,exact:exactPlanner,privateExperts:1,...(own&&{privatePrices:1})});
     if((await get(read)).offered!==true) throw Error('The coordinator refused Flash discovery');
     log('Connected as '+inventory.id+'. Waiting for automatic placement.');
     let exact=false;
@@ -233,11 +260,17 @@ export async function receiveFlashAssignment({config,state,id,socket,read,probe,
       if(msg.op==='pricePing'&&Number.isInteger(msg.ping)&&msg.ping>=1&&msg.ping<=3) {
         await put(socket,{pong:msg.ping});continue;
       }
+      if(msg.op==='price'&&own) {
+        await put(socket,{price:own.answer(msg.request)});continue;
+      }
       if(msg.op!=='assign') throw Error('Expected Flash placement');
       if(msg.route?.snapshot?.expertPlan?.exact&&(!exact||msg.pools!==1||msg.exact!==exactPlanner))
         throw Error('Unnegotiated Flash exact expert map');
       if(msg.route?.snapshot?.privateExperts&&(!exact||msg.pools!==1||msg.exact!==exactPlanner))
         throw Error('Unnegotiated private expert route');
+      // Sets that this machine priced go into its private list first. The check below reads it.
+      if(own&&msg.route?.snapshot?.privateExperts)
+        own.keep(validatePrivateRoute(msg.route.snapshot.privateExperts,'flash',inventory.manifestSha256).moves,process.env.MOENET_EXPERT_PRIVATE);
       const {session}=validateFlashAssignment(config,msg.pools===1?inventory:legacyProbe(inventory),msg.route);
       if(msg.fingerprint!==session.fingerprint) throw Error('Flash assignment fingerprint mismatch');
       const index=session.sites.findIndex(s=>s.id===config.site);

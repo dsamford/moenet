@@ -1,9 +1,10 @@
 // Prices for private expert sets. Made-up profiles, no card.
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import {mkdtemp,readFile,rm,stat} from 'node:fs/promises';
+import {mkdtemp,readFile,rm,stat,writeFile} from 'node:fs/promises';
 import {tmpdir} from 'node:os';
 import {join} from 'node:path';
+import {duplexPair} from 'node:stream';
 import {flashRouted} from '../runtime/wan/flash-model.mjs';
 import {routed} from '../runtime/wan/network.mjs';
 import {exactLayout} from '../runtime/wan/resident-exact.mjs';
@@ -11,6 +12,8 @@ import {privateSet,readPrivateList} from '../runtime/wan/private-experts.mjs';
 import {maxSessionSplits,phaseUs,priceCounts,validatePriceAnswer,validatePriceRequest} from '../runtime/wan/private-prices.mjs';
 import {planPrivateFlash} from '../runtime/wan/flash-private-plan.mjs';
 import {choosePrivateFlash} from '../runtime/wan/private-search.mjs';
+import {sanitizeFlashProbe,validateFlashAssignment} from '../tools/flash-auto.mjs';
+import {flashDiscovery,receiveFlashAssignment} from '../tools/flash-discovery.mjs';
 import {compileResidentPlan} from '../tools/resident-planner.mjs';
 import {keepSets,privatePricer} from '../tools/private-prices.mjs';
 
@@ -191,4 +194,53 @@ test('a machine without prices takes whole layers at its measured time, or none'
 test('an answer with anything else in it stops the choice',async()=>{
   const net=network(Array(7).fill(45));
   await assert.rejects(choosePrivateFlash({sites:net.sites,modelSha256:sha,ask:async(site,q)=>({...net.lab.answer({...q}),ids:[1]})}),/unknown answer/);
+});
+
+// Coordinator and worker over a pair of sockets, with the settings files of a real start.
+async function connect(t,{consent=true,free=[31,31,31,31,31,31,36]}={}) {
+  const dir=await mkdtemp(join(tmpdir(),'moenet-prices-')),list=join(dir,'list.json'),[windows,lab]=network(free).sites.map(s=>({...s,manifestSha256:sha}));
+  const n=free.length,settings={...machine(n,every(n)),profiles:['usage.json']};
+  settings.cards=settings.cards.map((c,i)=>({...c,pci:lab.devices[i].pci,arch:'gfx1201'}));
+  await writeFile(join(dir,'prices.json'),JSON.stringify({flash:settings}));
+  await writeFile(join(dir,'usage.json'),JSON.stringify(usage));
+  for(const d of windows.devices) {d.flashLayerMs={8:.9};d.worker={backend:'cuda',arch:'sm_120',expertIpc:false};}
+  const values={MOENET_EXPERT_PRIVATE:list,MOENET_EXPERT_PRIVATE_PRICES:consent?join(dir,'prices.json'):undefined,MOENET_EXPERT_PLACEMENT:undefined};
+  const before=Object.keys(values).map(k=>[k,process.env[k]]),set=(k,v)=>{if(v===undefined) delete process.env[k];else process.env[k]=v;};
+  for(const [k,v] of Object.entries(values)) set(k,v);
+  const [a,b]=duplexPair(),queues=new Map([[a,[]],[b,[]]]),waiting=new Map(),sent=[],said=[];
+  t.after(()=>{a.destroy();b.destroy();before.forEach(([k,v])=>set(k,v));return rm(dir,{recursive:true,force:true});});
+  const get=socket=>{const m=queues.get(socket).shift();return m?Promise.resolve(m):new Promise(resolve=>waiting.set(socket,resolve));};
+  const put=async(socket,m)=>{
+    const to=socket===a?b:a,data=JSON.parse(JSON.stringify(m)),ready=waiting.get(to);
+    sent.push(data);
+    if(ready) {waiting.delete(to);ready(data);} else queues.get(to).push(data);
+  };
+  const io={put,get,beat:Buffer.alloc(16),log:x=>said.push(x)},site={coordinator:false,site:'lab',manifestSha256:sha,modelDir:'unused'};
+  const workers=lab.devices.map(d=>({id:d.id,pci:d.pci,...d.worker,expertAdmissionV2:true}));
+  const server=flashDiscovery({...io,busy:()=>false,pricer:()=>undefined});
+  const worker=receiveFlashAssignment({...io,config:site,id:'worker',socket:b,read:b,inventory:sanitizeFlashProbe(lab),probe:async()=>({snapshot:lab,workers}),state:dir});
+  worker.catch(()=>{});
+  const offered=server.offer(a,a,await get(a));
+  offered.catch(()=>{});
+  return {server,worker,offered,windows,lab,list,site,sent,said,dir};
+}
+
+test('a session chooses private sets by itself, and only the owner learns the numbers',async t=>{
+  const c=await connect(t),{session,route}=await c.server.assign({context:32768,epoch:1,privatePlacement:{}},{},c.windows,{}),got=await c.worker;
+  await c.offered;
+  const {moves}=route.snapshot.privateExperts,{sets,key:secret}=JSON.parse(await readFile(c.list,'utf8'));
+  assert.ok(moves.length>0);
+  assert.equal(validateFlashAssignment(c.site,sanitizeFlashProbe(c.lab),got).session.fingerprint,session.fingerprint);
+  assert.deepEqual(moves.map(m=>m.set).sort(),sets.map(s=>privateSet(secret,sha,s.layer,s.ids)).sort());
+  const everything=JSON.stringify([c.sent,c.said,session,got]);
+  for(const hidden of [secret,c.dir,'"ids"','usage.json',...sets.map(s=>s.ids.slice(0,4).join())]) assert.equal(everything.includes(hidden),false);
+  assert.ok(c.sent.filter(m=>m.op==='price').length<=20);
+  assert.match(c.said.join(' '),/Private Flash placement estimate/);
+});
+
+test('without consent nobody is asked for a price, and nothing falls back to shared numbers',async t=>{
+  const c=await connect(t,{consent:false});
+  await assert.rejects(c.server.assign({context:32768,epoch:1,privatePlacement:{ids:[1]}},{},c.windows,{}),/Expected privatePlacement/);
+  await assert.rejects(c.server.assign({context:32768,epoch:1,privatePlacement:{}},{},c.windows,{}),/lab gives no prices/);
+  assert.equal(c.sent.some(m=>m.op==='price'||m.op==='assign'||m.privatePrices),false);
 });

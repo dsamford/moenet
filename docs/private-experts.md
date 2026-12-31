@@ -4,7 +4,7 @@ A machine can keep chosen experts of its layers on a second card without telling
 
 This is the form to use as soon as not every machine belongs to people you trust. The [shared lists](expert-pools.md) of `exact` send the numbers to the coordinator and, with Flash, to every site. The two forms can't be combined in one route. A private route never falls back to shared numbers: if something is missing, the session does not start.
 
-Today this works for Flash, and for Nano with one worker machine and a fixed GPU list, with sets that you choose yourself. The placement of layers is part of the route. Nothing is optimized, and no price is estimated.
+There are two ways to use it. With a **fixed route** you choose the sets and the layers yourself. This works for Flash, and for Nano with one worker machine and a fixed GPU list. With **automatic placement** the coordinator chooses them from prices that each machine calculates for itself. This works for Flash only.
 
 ## On the machine that owns the cards
 
@@ -51,6 +51,36 @@ Both sites need one file per layer. The machine that owns a set also needs `MOEN
 
 `--auto-gpus`, sessions with three or more machines, and Nano prices in `--resident-experts` can't be combined with it. A worker that can't take its part of the route is refused with the reason. It never gets another placement instead. Between requests the layout stays as it is.
 
+## Automatic placement, for Flash
+
+The coordinator picks the layers of every card and the number of experts on a second card. It never learns which experts these are. Put this into the trial settings of `flash auto`, instead of `privateExperts`:
+
+```json
+{"context":32768,"epoch":1,"privatePlacement":{}}
+```
+
+Write `{"inexact":true}` instead of `{}` to allow owner and helper with different kernels. Prices from `--resident-experts` are not used.
+
+**On each machine that may split layers,** describe its cards and links as in the `flash` part of the [resident settings](resident-experts.md), with a usage profile of your own. List only the cards of this machine, and give it the site name of its Flash settings. Then start the worker with two variables:
+
+```
+MOENET_EXPERT_PRIVATE_PRICES=private/prices.json
+MOENET_EXPERT_PRIVATE=private/experts.json
+```
+
+The first one is your consent to give prices. The second names the private list. It may be missing at first: the worker creates it with a new key, and adds the sets that a route uses. A machine without the first variable is never asked for a price. It still takes whole layers if its Flash settings have measured times (`flashLayerMs`). The same goes for the coordinator's card.
+
+**What happens at the start of a session**
+
+1. The coordinator asks for the times of whole layers, then for splits it may need: this layer, from this card to that one, with 64, 128, 256 or 384 experts. The rarest experts always go first.
+2. For every kind of batch the machine answers with three times: the owner's elapsed time with its wait for the helpers, the GPU time left on the owner, and the GPU time on each helper. It adds the digest of each set.
+3. The coordinator compares layouts. If several owners use one helper, its GPU times add up. Whole layers always take part, and win unless a split is needed or shortens the estimate by more than 3%.
+4. The result is an ordinary private route, and every check below applies to it.
+
+Prices are only asked before a session loads, many in one message, and are kept while the machine is connected. The layout doesn't change during a request. If a price or a layout is missing, the session doesn't start.
+
+The search gives each layer one helper at most, and it doesn't try every layout. The times are estimates from your profile and the speeds in the settings, so compare them with a real run.
+
 ## What each machine checks
 
 - Every site checks the finished layout itself against the inventory that it offered: its own cards, `--vram-limit`, free memory, context and room for downloads. A layout that exceeds one of them, or names a card that wasn't offered, is refused before anything loads. The coordinator can't raise a limit.
@@ -65,12 +95,13 @@ Both sites need one file per layer. The machine that owns a set also needs `MOEN
 | Expert numbers and key | yes | no | no |
 | Which cards share a layer, how many experts, bytes, digest | yes | yes | yes (Flash) |
 | Counts per expert | yes | no | no |
+| Times per layer and split (automatic placement only) | yes | yes | no |
 
 The digest is HMAC-SHA256 over the model, the layer and the numbers. Without the key, guesses can't be tested. The same set under the same key gives the same digest, so others can see that a set was used again. Make a new file for a new key.
 
 Owner and helper are two cards of one machine today, so one file is enough. If a helper in another machine of the same local network becomes possible, only those two machines would exchange the numbers and a key of their own, over their direct encrypted link. Everyone else would still see just the digest.
 
-Two things remain visible. The number of experts is part of the route, because the memory check needs it. And the coordinator sees how long each machine takes for a batch, as in any session.
+Some things remain visible. The number of experts is part of the route, because the memory check needs it. The coordinator sees how long each machine takes for a batch, as in any session. With automatic placement, the prices also show roughly how unevenly the experts of a layer are used. That's why only four sizes can be asked, and at most 2,400 different splits per connection.
 
 While `MOENET_EXPERT_PRIVATE` is set, `MOENET_EXPERT_SHARE=1` alone does not send counts per expert. That needs `MOENET_EXPERT_SHARE_PRIVATE=1` as well, and gives away much of what the digest hides.
 

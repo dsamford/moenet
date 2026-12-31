@@ -76,7 +76,7 @@ export function privatePricer(model,settings,profiles,{key=newPrivateKey(),layer
     })};
   }
   return {
-    site,key,
+    site,key,cards:new Map(local.cards.map(c=>[c.id,{pci:c.pci,arch:c.arch}])),
     // Every name in a request is checked here, on the machine that answers. A question may be
     // repeated, but the number of different ones is limited for the life of this offer.
     answer(request) {
@@ -90,6 +90,11 @@ export function privatePricer(model,settings,profiles,{key=newPrivateKey(),layer
         whole:cards.map(id=>({card:id,us:layers.map((_,i)=>whole(at.get(id),i+1))})),splits:splits.map(split)};
       need(Buffer.byteLength(JSON.stringify(answer))<=maxPriceAnswer,'the answer would be too long. Ask for fewer splits at once');
       return answer;
+    },
+    // Remembers the sets of a route that came from these prices. Others may be in the list already.
+    keep(moves,file) {
+      const mine=moves.filter(m=>m.site===site&&offered.has(m.set));
+      if(mine.length) keepSets(file,model,local.modelSha256,key,this.sets(mine));
     },
     // The numbers behind the digests of a route, for the private list of this machine.
     sets(moves) {
@@ -138,4 +143,20 @@ export function loadPricer(file,listFile,model,modelSha256,options={}) {
     key=JSON.parse(readFileSync(listFile,'utf8')).key;
   }
   return privatePricer(model,settings,profiles,{...options,key});
+}
+
+// The prices of this machine, if its owner set MOENET_EXPERT_PRIVATE_PRICES to the settings
+// file. They have to describe every card that this machine offers.
+export function localPricer({id:site,manifestSha256,devices},{source=process.env}={}) {
+  const file=source.MOENET_EXPERT_PRIVATE_PRICES;
+  if(!file) return;
+  const pricer=loadPricer(file,source.MOENET_EXPERT_PRIVATE,'flash',manifestSha256,{
+    layerMs:Object.fromEntries(devices.filter(d=>d.flashLayerMs).map(d=>[d.id,d.flashLayerMs]))});
+  need(pricer.site===site,'the settings are for the site '+pricer.site+', not '+site);
+  for(const d of devices) {
+    const c=pricer.cards.get(d.id);
+    need(c&&(c.pci===undefined||c.pci===d.pci)&&(c.arch===undefined||c.arch===d.worker?.arch),
+      'the settings do not describe '+d.id+' as it is now');
+  }
+  return pricer;
 }
