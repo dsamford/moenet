@@ -252,16 +252,27 @@ export async function serveFlashHop(session,index,links,stages,{pipe,timeout=600
       const frame=await previous;
       const expected=Buffer.from(frame.subarray(0,16));
       const start=now();
-      const result=await from('stage',wait(stage.forward(frame,info))).catch(e=>{throw blame(e,first+i);});
+      // A link can fail before a worker finishes. Check its reply even then,
+      // so a damaged stage cannot stay resident for the next request.
+      const job=stage.forward(frame,info).then(result=>{
+        const tail=last&&i===stages.length-1;
+        try {
+          // Shared stages return only a header. Both native workers check the values.
+          if(stage.handsOn&&i===stages.length-1) throw Error('The last Flash stage cannot hand on');
+          validateReply(expected,result,stage.handsOn?16:flashCodec.wireSize(info.rows,tail,'float32'));
+        } catch(e) {
+          e.part='stage';
+          stage.invalidate?.(blame(e,first+i));
+          throw e;
+        }
+        return result;
+      });
+      const result=await from('stage',wait(job)).catch(e=>{throw blame(e,first+i);});
       const end=now();
       trace.workers.push({index:first+i,queueMs:start-trace.ready,serviceMs:end-start,
         ...(stageEnd[i]!==undefined&&{idleMs:start-stageEnd[i]})});
       if(!i) trace.begun=start;
       trace.ready=stageEnd[i]=end;
-      const tail=last&&i===stages.length-1;
-      // A stage that handed its batch on returns the header alone. Both workers checked the values.
-      if(stage.handsOn&&i===stages.length-1) throw Error('The last Flash stage cannot hand on');
-      validateReply(expected,result,stage.handsOn?16:flashCodec.wireSize(info.rows,tail,'float32'));
       return result;
     });
   });

@@ -570,7 +570,7 @@ export function turn(stages,broken,observed) {
       const job=s.forward(frame,info);
       busy.add(job);
       try {return await job;} catch(e) {broken.abort(e);throw e;} finally {busy.delete(job);}
-    }})),
+    },invalidate(error) {broken.abort(error);}})),
     async settle() {
       over=true;
       await limit(Promise.all(busy),deadline).catch(e=>broken.abort(e));
