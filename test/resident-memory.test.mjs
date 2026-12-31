@@ -129,6 +129,23 @@ test('two loads confirm each other only on the same cards',()=>{
   assert.deepEqual(load([d('Vulkan0','a',{machine:'x'}),two]),[70,70],'the same address on another machine');
 });
 
+test('two fixed sites never credit a replacement at the same ordinal for a prior load',()=>{
+  const memory=new ResidentMemory(),base=pair([31*GiB,31*GiB]);
+  const options=(deviceId,machine='host-b')=>({...base,devices:base.devices.map((d,i)=>({
+    ...d,totalBytes:32*GiB,layerMs:1,...(i?{deviceId,machine}:{pci:'0000:01:00.0',machine:'host-a'})
+  }))});
+  const first=options('0000:02:00.0'),next=options('0000:03:00.0');
+  function load(snapshot) {
+    const plan=chooseAfterUnload(snapshot);
+    assert.deepEqual(plan.layerCounts,[14,14]);
+    assert.doesNotMatch(JSON.stringify(plan),/0000:0|host-[ab]/);
+    const probe=snapshot.devices.map((d,i)=>({...d,freeBytes:d.freeBytes-plan.devices[i].estimatedVramBytes-GiB}));
+    return memory.unloaded(plan,probe,plan.devices)[1]/GiB;
+  }
+  assert.deepEqual([load(first),load(first),load(next),load(next),load(options('0000:03:00.0','host-c'))],[30,31,30,31,30]);
+  assert.throws(()=>reviewResident(next,chooseAfterUnload(first),memory),/Invalid resident GPU probe/);
+});
+
 test('an active card that the first review misses is measured when it is back',()=>{
   const memory=new ResidentMemory(),plan={layerCounts:[2,2]},[a,b]=['a','b'].map(pci=>({id:pci,pci,freeBytes:100,estimatedVramBytes:60}));
   const free=(...list)=>memory.unloaded(plan,list.map(c=>({id:c.id,freeBytes:50})),list,[a,b]);
