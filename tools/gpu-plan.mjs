@@ -9,6 +9,7 @@ import {helloBytes} from '../runtime/wan/chain-protocol.mjs';
 import {evenCounts,layerFile,layerLayout,maxBoxes,maxCards} from '../runtime/wan/layer-files.mjs';
 import {mtp} from '../runtime/wan/decoder.mjs';
 import {decoderChoice} from '../runtime/wan/gpu-experiment.mjs';
+import {automaticCosts} from '../runtime/wan/automatic-costs.mjs';
 import {runtimeReserve} from '../runtime/wan/gpu-cards.mjs';
 import {residentPeak,residentPeaks,residentPrices,residentStages,validateExpertPlan} from '../runtime/wan/resident-experts.mjs';
 import {nanoFixedCosts,nanoSplitCuts,nanoSplits} from '../runtime/wan/nano-split-layout.mjs';
@@ -174,17 +175,21 @@ export function gpuDraftSelection(requested,{policy,resident,supported=true,ahea
   return {draftMode,policy,proposalLimit:typeof k==='number'?k:maxGpuDraft};
 }
 
+export function nanoVerifyRows(draftMode,policy) {
+  // A finished report represents an unspecified CLI policy as null.
+  const choice=decoderChoice(draftMode,policy??undefined);
+  return typeof choice==='number'?choice+1:0;
+}
+
 // The rollback window stays fixed in a resident session. The draft
 // policy can change between requests, even for the same loaded route.
 export function nanoCalibration(history,sites,{profile,digest,rows,tokens,draftMode,policy},options) {
   const scope=p=>{
-    // The report schema represents an unspecified CLI policy as null.
-    const choice=decoderChoice(draftMode,p??undefined);
-    return {model:'nano',digest,profile,rows,verifyRows:typeof choice==='number'?choice+1:0,
+    return {model:'nano',digest,profile,rows,verifyRows:nanoVerifyRows(draftMode,p),
       draftMode,draft:p??draftMode,context:Math.ceil(Math.log2(Math.max(1,tokens)))};
   };
   return {
-    expertPlan:history.prices(scope(policy),sites,options),
+    expertPlan:automaticCosts(history,scope(policy),sites,options),
     onPhaseSample:(sample,active)=>{
       if(sample.draftMode!==draftMode) return;
       // A two-site elastic pool may omit GPUs. Preserve the binding of

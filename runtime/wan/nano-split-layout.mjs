@@ -4,7 +4,7 @@ import {largePoolPairs} from './hierarchical-placement.mjs';
 import {routed} from './network.mjs';
 import {isDeepStrictEqual} from 'node:util';
 import {exactLayout} from './resident-exact.mjs';
-import {residentPeak,residentPeaks,residentPrices} from './resident-experts.mjs';
+import {applyResidentSplit,residentPeak,residentPeaks,residentPrices} from './resident-experts.mjs';
 import {kernelPolicy} from './expert-pool.mjs';
 import {compatibleNanoPair,nanoExpertBytes,nanoIpcBytes,nanoMargin} from './nano-split.mjs';
 
@@ -180,7 +180,7 @@ export function nanoSplits({devices,layerCounts,stages,previous,retain=false,res
       ...(hipDiagnostics?.blockedOwners&&{hipDiagnostics}),
       ...(result.moves.length&&{expertMoves:result.moves})};
   }
-  const groups=new Map(),expertCostMs=stages.costs(layerCounts),expertMoves=[];
+  const groups=new Map(),prices=residentPrices(stages,layerCounts),expertMoves=[];
   let end=0;
   const adjusted=devices.map((d,i)=>{
     if(!groups.has(d.site)) groups.set(d.site,[]);
@@ -191,11 +191,11 @@ export function nanoSplits({devices,layerCounts,stages,previous,retain=false,res
   for(const slots of groups.values()) {
     const result=match(slots,stages,previous,retain);
     if(!result) return;
-    for(const {source:a,target:b,us,units} of result.pairs) {
+    for(const {source:a,target:b,units} of result.pairs) {
       const bytes=units*unit,n=units*tile;
       expertMoves.push({site:a.card.site,from:a.card.id,to:b.card.id,layer:a.end,firstExpert:experts-n,experts:n,bytes,
         ...kernelPolicy(a.card.worker,b.card.worker,stages.inexact)});
-      expertCostMs[a.i]=(Math.round(expertCostMs[a.i]*1000)+us)/1000;
+      applyResidentSplit(prices,stages,a.i,b.i,a.end,n);
       for(const [i,delta] of [[a.i,-bytes],[b.i,bytes]]) {
         const d=adjusted[i];
         d.ipcBytes=nanoIpcBytes;
@@ -206,7 +206,7 @@ export function nanoSplits({devices,layerCounts,stages,previous,retain=false,res
     }
   }
   if(retain&&expertMoves.length!==(previous?.expertMoves?.length??0)) return;
-  return {devices:adjusted,expertCostMs,...(expertMoves.length&&{expertMoves})};
+  return {devices:adjusted,...prices,...(expertMoves.length&&{expertMoves})};
 }
 
 // Only called when no whole-layer route fits. A closest cut can be short
@@ -227,7 +227,7 @@ export function nanoSplitCuts({cards,stages,cut,vram,previous,reserved=0}) {
       if(!Number.isFinite(need)) continue;
       const s=slot(cards[i],i,end,need,reserved);
       if(s.short&&(s.min>maxTiles||!peers[i].some(j=>stages.split(i,j,end,s.min*tile)!==undefined))) continue;
-      options[i][start].push({...s,ms:stages.cost(i,start,end-start)});
+      options[i][start].push({...s,ms:residentPeak(stages,i,start,end-start)});
     }
   }
   let paths=[{end:0,cost:0,counts:[]}];
@@ -261,7 +261,10 @@ export function nanoSplitCuts({cards,stages,cut,vram,previous,reserved=0}) {
         if(short) {
           const fit=match(group,stages,previous,false);
           if(!fit) continue;
-          for(const {source:a,us} of fit.pairs) cost+=(a.ms+us/1000)**2-a.ms**2;
+          for(const {source:a,target:b,units,us} of fit.pairs) {
+            const delta=stages.wholePhases?stages.split(a.i,b.i,a.end,units*tile,'prefill'):us/1000;
+            cost+=(a.ms+delta)**2-a.ms**2;
+          }
         }
         if(!next.has(s.end)||next.get(s.end).cost>cost) next.set(s.end,{end:s.end,cost,counts});
       }

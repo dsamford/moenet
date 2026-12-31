@@ -246,14 +246,16 @@ test('Flash discovery reapplies local phase history on a fresh offer only for a 
   const [home,remote]=sitesFor('flash',5);
   const aux={...remote,id:'aux',devices:[remote.devices.pop()]};
   const messages=new Map(),workers=new Map();
-  let upgradedLab=false,expectStage;
+  let upgradedLab=false,splitReady=false,expectStage;
   const server=flashDiscovery({beat:Buffer.alloc(16),log(){},busy:()=>false,
     put:async(socket,msg)=>messages.set(socket,msg),
     get:async socket=>{
       const msg=messages.get(socket),inventory=workers.get(socket);
       if(msg.op==='refresh') {
         assert.equal(msg.stageCosts,expectStage);
-        return {inventory,...((inventory===aux||upgradedLab)&&msg.stageCosts===1&&{stageCosts:1})};
+        assert.equal(msg.splitCosts,expectStage);
+        return {inventory,...((inventory===aux||upgradedLab)&&msg.stageCosts===1&&{stageCosts:1}),
+          ...(splitReady&&msg.splitCosts===1&&{splitCosts:1})};
       }
       assert.equal(msg.op,'assign');
       const {session}=validateFlashAssignment({site:inventory.id,coordinator:false},inventory,msg.route);
@@ -286,6 +288,15 @@ test('Flash discovery reapplies local phase history on a fresh offer only for a 
   first.onPhaseSample(request);
   first.onPhaseSample(structuredClone(request));
   assert.equal((await assign()).route.snapshot.expertPlan,undefined);
+  upgradedLab=true;
+  assert.equal((await assign()).route.snapshot.expertPlan,undefined);
+  splitReady=true;
+  const partial=(await assign()).route.snapshot.expertPlan;
+  assert.equal(partial.splitCosts,1);
+  assert.equal(partial.cards.length,5);
+  assert.ok(partial.cards.every(c=>c.us[0]===1000&&c.prefillUs[0]===2000));
+  splitReady=false;
+  upgradedLab=false;
   // Reoffer the measured cards alone. An unmeasured fifth GPU must
   // neither inherit a neighbour's observations nor shift sample indices.
   remote.devices=remote.devices.filter(d=>plan.devices.some(v=>v.site===remote.id&&v.deviceId===d.id));
