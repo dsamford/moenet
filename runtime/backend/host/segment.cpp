@@ -465,6 +465,25 @@ int run(int argc,char **argv) {
     const bool cpu=want=="cpu";
     finish_batches();
     const int index=cpu?0:native_device(vulkan,lib->device_count());
+    // Even the free-memory query can select a HIP device. Check the launcher's
+    // ordinals before that query, mapping weights, or opening a session.
+    const auto card=[&](int i) {
+        char at[32]={};
+        return lib->device_location && i>=0 && i<lib->device_count() && !lib->device_location(i,at,sizeof(at))?std::string(at):std::string();
+    };
+    const std::string expected=env("MNB_DEVICE_PCI");
+    require(expected.empty() || (!cpu && card(index)==expected),
+            "the native device number names another card than the launcher chose. Nothing was loaded");
+    mnb::PoolMove choice{};
+    if(!pool.empty()) choice=flash?mnb::pool_move(pool,first,last,mnb::flash_blocks):mnb::pool_move(pool,first,last,routed);
+    mnb::ExpertMove split{};
+    if(!move.empty()) split=flash?mnb::flash_move(move,first,last):mnb::expert_move(move,first,last,routed);
+    // A helper from another maker is checked against its own library at binding.
+    if(!move.empty() || (!pool.empty() && choice.backend==want)) {
+        const auto &helped=move.empty()?choice.move:split;
+        require(helped.target!=index && card(helped.target)==helped.pci,
+                "the expert helper is another card than the launcher chose. Nothing was loaded");
+    }
     const auto info=mnb::query(*lib,index);
     const std::string stats_file=env("MNB_EXPERT_FILE");
     const bool overlap=env("MOENET_EXPERT_OVERLAP")=="1";
@@ -502,9 +521,7 @@ int run(int argc,char **argv) {
     // The owner's segment drops its peer allocations before either device closes.
     std::unique_ptr<mnb::Session> peer;
     std::unique_ptr<mnb::ResidentPool> helper;
-    mnb::PoolMove choice{};
     if(!pool.empty()) {
-        choice=flash?mnb::pool_move(pool,first,last,mnb::flash_blocks):mnb::pool_move(pool,first,last,routed);
         require(choice.move.block==(flash?mnb::flash_blocks[part.end-1]:routed[part.end-1]),
                 "expert pool requires the final routed block of the segment");
         mnb::check_move_weights(choice.move,d,views);
@@ -542,10 +559,8 @@ int run(int argc,char **argv) {
     if(!list.empty()) require(path==lib->path(s.dev),"expert owner path mismatch");
     std::fprintf(stderr,"MOENET_GPU_DEVICE %s %s (native %s %d, path %s)\n",argv[2],info.name,lib->backend_name(),index,lib->path(s.dev));
     s.create(d);
-    mnb::ExpertMove split{};
     if(!move.empty()) {
         require(lib->bind_experts_v1 && lib->expert_memory_v1 && lib->device_location,"HIP expert partition unavailable");
-        split=flash?mnb::flash_move(move,first,last):mnb::expert_move(move,first,last,routed);
         require(split.target!=index && split.target<lib->device_count(),"invalid expert move device");
         mnb::check_move_weights(split,d,views);
         const auto candidate=mnb::query(*lib,split.target);
