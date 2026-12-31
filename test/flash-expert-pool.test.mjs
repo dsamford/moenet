@@ -55,7 +55,7 @@ test('Flash binds all nine HIP/CUDA/SYCL pair directions to local device indices
     assert.equal(plan.expertMoves.length,1);
     const [move]=plan.expertMoves;
     assert.equal(move.experts,128);
-    assert.equal(move.pool,a==='hip'&&b==='hip'?undefined:1);
+    assert.equal(move.pool,1);
     const {plan:replay,session:again}=validateFlashAssignment(config,sites[1],route);
     assert.deepEqual(replay,plan);
     assert.equal(again.fingerprint,session.fingerprint);
@@ -66,15 +66,23 @@ test('Flash binds all nine HIP/CUDA/SYCL pair directions to local device indices
     assert.equal(helper.ipcBytes,16*2**20);
     const index=a===b?1:0,block=flashRouted[layer-1];
     const vars=flashMoveEnv(plan,own.id,workers);
-    if(move.pool) {
-      assert.deepEqual(vars,{MNB_EXPERT_POOL_MOVE:
-        [block,384,index,workers[1].pci,b,'matrix',workers[0].pci].join(',')});
-      assert.ok(session.sites[1].cards.every(c=>c.expertPoolV1&&c.path==='matrix'));
-    } else assert.deepEqual(vars,{MNB_HIP_EXPERT_MOVE:[block,384,index,workers[1].pci].join(',')});
+    assert.deepEqual(vars,{MNB_EXPERT_POOL_MOVE:
+      [block,384,index,workers[1].pci,b,'matrix',workers[0].pci].join(',')});
+    assert.ok(session.sites[1].cards.every(c=>c.expertPoolV1&&c.path==='matrix'));
     assert.deepEqual(flashMoveEnv(plan,helper.id,workers),{});
     assert.deepEqual(expertRanges(plan,layer).map(r=>r.experts),[384,128]);
     assert.equal(plan.expertCostMs[1],whole.expertCostMs[1]-.1);
   }
+});
+
+test('Flash keeps the older HIP kernel for equal cards when one of them lacks the pool',()=>{
+  const {sites,expertPlan,workers,layer}=mixed(['hip','hip']);
+  delete sites[1].devices[1].worker.expertPoolV1;
+  const plan=planFlashDistributed({sites,expertPlan});
+  assert.equal(plan.expertMoves.length,1);
+  assert.equal(plan.expertMoves[0].pool,undefined);
+  assert.deepEqual(flashMoveEnv(plan,plan.devices[1].id,workers),
+    {MNB_HIP_EXPERT_MOVE:[flashRouted[layer-1],384,1,workers[1].pci].join(',')});
 });
 
 test('Flash keeps mixed or same-backend pool jobs behind an explicit price and both capabilities',()=>{

@@ -19,18 +19,19 @@ function pin(layer) {
   return flashPins.layers[layer-1];
 }
 
-// Keep the legacy HIP kernel when a pair can use it. Other pairs must
-// advertise the pool ABI and an explicit path on both physical devices.
+// Every pair that advertises the pool ABI and an explicit path on both
+// physical devices uses the pool, two equal HIP cards included: it stages
+// only the delegated jobs. The older HIP kernel serves the other HIP pairs.
 // A compatible price for the exact direction is checked by the planner.
 export function flashPair(a,b) {
   const x=a.worker,y=b.worker;
   if(a===b||a.site!==b.site||a.expertIpc===false||b.expertIpc===false||
      !x||!y||x.expertIpc===false||y.expertIpc===false) return;
+  const from=pciAddress(a.pci),to=pciAddress(b.pci);
+  if(from&&to&&from!==to&&!from.startsWith('metal:')&&!to.startsWith('metal:')&&poolPair(x,y)) return 'pool';
   if(x.backend==='hip'&&y.backend==='hip'&&x.arch&&x.arch===y.arch&&x.path===y.path&&
      (x.path===undefined||['matrix','dot','baseline'].includes(x.path))&&
      [x,y].every(w=>w.experts===undefined||w.experts==='int8')) return 'hip';
-  const from=pciAddress(a.pci),to=pciAddress(b.pci);
-  if(from&&to&&from!==to&&!from.startsWith('metal:')&&!to.startsWith('metal:')&&poolPair(x,y)) return 'pool';
 }
 
 // A move changes only a suffix of one routed group. A GPU may take part
