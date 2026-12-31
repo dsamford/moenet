@@ -5,13 +5,18 @@
 // the tail.
 import {createHash} from 'node:crypto';
 import {gpuModel} from './gpu-model.mjs';
+import {flashMaxRemote} from './flash-model.mjs';
 import {routed} from './network.mjs';
 import {layerHashes} from './layer-hashes.mjs';
 
 export const indexName='layers.json';
 export const licenseName='MISTRAL-LICENSE.md';
-export const maxCards=8; // per box
-export const maxBoxes=8; // beside the coordinator
+// An active stage owns at least one routed layer. Bound an inventory
+// independently of the old subset search and its bit masks. Flash has 36
+// routed layers, one or more of which must run on the coordinator.
+export const maxCards=routed.length; // Nano inventory per box
+export const maxBoxes=Math.max(routed.length-1,flashMaxRemote); // active remote sites
+export const maxOffers=128; // connected candidates, including idle sites
 const tailStart=38;
 
 // Numbered from 1, like the routed layers in every report and log line.

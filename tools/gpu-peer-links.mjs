@@ -9,6 +9,24 @@ import {agree,isPrivate,ownView,plainAddress,readView} from '../runtime/wan/link
 import {dialPeer,freshPort,isPublic6,listenPeers,meetPeer,newPeerSession,peerAddress,peerLimitMs,publicAddress6,readPeerCertificate,relayReasons,temporaryIdentity} from '../runtime/wan/peer-link.mjs';
 
 const localMbps=1000,brokerMs=3000;
+// Keep the per-round resource use of an eight-site mesh. A dial can
+// require an observer connection from each end as well as the peer socket.
+// Bound the introductions, not the links that stay open after setup.
+const peersPerRound=7,pairsPerRound=28;
+function introductionRounds(pairs) {
+  const groups=[];
+  for(const [a,b] of pairs) {
+    let next=groups.find(g=>g.pairs.length<pairsPerRound&&
+      (g.loads.get(a)??0)<peersPerRound&&(g.loads.get(b)??0)<peersPerRound);
+    if(!next) {
+      next={pairs:[],loads:new Map()};
+      groups.push(next);
+    }
+    next.pairs.push([a,b]);
+    for(const m of [a,b]) next.loads.set(m,(next.loads.get(m)??0)+1);
+  }
+  return groups;
+}
 const text=a=>(a.host.includes(':')?'['+a.host+']':a.host)+':'+a.port;
 const okAddress=a=>a&&typeof a.host==='string'&&isIP(a.host)&&Number.isInteger(a.port)&&a.port>0&&a.port<65536;
 
@@ -57,7 +75,8 @@ export class PeerSite {
     // A chain has at most two neighbours per worker. Mesh participants
     // can see every other worker, bounded across all rounds of this session.
     const operations=[introduce,keep,prepare,meet].filter(x=>x!==undefined);
-    if(operations.length!==1||!Array.isArray(operations[0])||operations[0].length>(this.mesh?maxBoxes-1:2)) throw Error('Invalid introduction');
+    const allowed=this.mesh?(keep?maxBoxes-1:peersPerRound):2;
+    if(operations.length!==1||!Array.isArray(operations[0])||operations[0].length>allowed) throw Error('Invalid introduction');
     const ids=operations[0].map(item=>keep?item:item?.id);
     if(ids.some(id=>typeof id!=='string'||!/^[a-f0-9]{16}$/.test(id)||id===this.id)||new Set(ids).size!==ids.length) throw Error('Invalid introduction');
     if(this.mesh) {
@@ -189,6 +208,8 @@ export async function introduceMachines(machines,{formatOf,sessionId=newPeerSess
       if(b.enabled&&(adjacent||candidate(a)&&candidate(b))) eligible.push({a,b,adjacent});
     }
   }
+  // Pairs that dialed each other over IPv4 and didn't meet.
+  const apart=new Set();
   const reasons=new Map(),links=[],able=[...new Set(eligible.flatMap(({a,b})=>[a,b]))],known=new Map();
   const talk=async(m,message)=>{try {return await m.talk({session:sessionId,...message});} catch {m.enabled=false;return undefined;}};
   if(able.length>1) await Promise.all(able.map(async m=>{
@@ -212,6 +233,7 @@ export async function introduceMachines(machines,{formatOf,sessionId=newPeerSess
     } catch {reasons.set(both(a.id,b.id),'refused');return;}
     const rates=[a.up,a.down,b.up,b.down].filter(Number.isFinite);
     reasons.delete(both(a.id,b.id));
+    apart.delete(both(a.id,b.id));
     links.push({ids:[a.id,b.id],rttMs:x.rttMs,link:kind,mbps:Math.max(kind==='local'?localMbps:0,rates.length?Math.min(...rates):0)||undefined,format,
       ...(network&&{network})});
   };
@@ -223,60 +245,70 @@ export async function introduceMachines(machines,{formatOf,sessionId=newPeerSess
     const answers=new Map(await Promise.all([...asks].map(async([m,list])=>[m,await talk(m,{[kind]:list})])));
     return field=>(m,other)=>Array.isArray(answers.get(m)?.[field])?answers.get(m)[field].find(l=>l?.id===other.id):undefined;
   };
-  // Two machines dial each other at the same moment. First over IPv6, where only
-  // firewalls are in the way, then over IPv4. A meeting has only seconds, so one busy
-  // machine would leave the pair on the relay for the whole session: IPv4 gets a second
-  // try. A wrong certificate doesn't.
-  let rest=pairs;
-  const met=new Set();
-  for(const [family,again] of [[6],[4],[4,true]]) {
-    const able=rest.filter(p=>p.every(m=>known.get(m.id).broker&&(family===4||known.get(m.id).ipv6))&&
-      (!again||met.has(both(...p.map(m=>m.id)))&&reasons.get(both(...p.map(m=>m.id)))!=='refused'));
-    if(!able.length) continue;
-    const said=(await spread('prepare',able.flatMap(([a,b])=>[[a,{id:b.id,family}],[b,{id:a.id,family}]])))('ports');
-    const entries=[],tried=[];
-    for(const [a,b] of able) {
-      let [x,y]=[said(a,b),said(b,a)];
-      if(!okAddress(x?.seen)||!okAddress(y?.seen)||(family===6&&![x,y].every(z=>isPublic6(z.seen.host)))) continue;
-      // Behind one router, or both beside the coordinator, their own addresses work.
-      const near=family===4&&sameNetwork(x.seen.host,y.seen.host)&&[x,y].every(z=>okAddress(z.own)&&isIP(z.own.host)===4&&isPrivate(z.own.host));
-      if(!near&&[x,y].some(z=>isPrivate(z.seen.host))) continue;
-      const slow=Math.max(a.rttMs||0,b.rttMs||0),wait=m=>Math.min(2000,(slow-(m.rttMs||0))/2),at=z=>near?z.own:z.seen;
-      tried.push([a,b]);
-      if(family===4) met.add(both(a.id,b.id));
-      entries.push([a,{id:b.id,certificate:known.get(b.id).certificate,address:at(y),client:true,delayMs:wait(a),near}],
-        [b,{id:a.id,certificate:known.get(a.id).certificate,address:at(x),client:false,delayMs:wait(b),near}]);
-    }
-    if(!tried.length) continue;
-    const result=(await spread('meet',entries))('links'),done=new Set();
-    for(const [a,b] of tried) {
-      const x=result(a,b),y=result(b,a);
-      if(good(x,y)) {joined(a,b,x,y);done.add(both(a.id,b.id));}
-      else reasons.set(both(a.id,b.id),[x,y].find(z=>z?.reason==='refused')?.reason??[x,y].find(z=>relayReasons.includes(z?.reason))?.reason??'unreachable');
-    }
-    rest=rest.filter(([a,b])=>!done.has(both(a.id,b.id)));
-  }
-  // Then the addresses that owners named. First one direction for every pair,
-  // then the other for those that failed.
-  let open=rest.map(([a,b])=>known.get(b.id).address?[a,b]:[b,a]);
-  for(let round=0;round<2&&open.length;round++) {
-    const tries=open.filter(([,to])=>known.get(to.id).address),entries=[];
-    for(const [from,to] of open) if(!known.get(to.id).address&&!reasons.has(both(from.id,to.id))) reasons.set(both(from.id,to.id),'no-address');
-    for(const [from,to] of tries) {
-      entries.push([from,{id:to.id,certificate:known.get(to.id).certificate,address:known.get(to.id).address,near:sameNetwork(plainAddress(from.host),plainAddress(to.host))}],[to,{id:from.id,certificate:known.get(from.id).certificate}]);
-    }
-    if(!tries.length) break;
-    const said=(await spread('introduce',entries))('links');
-    const next=[];
-    for(const [from,to] of tries) {
-      const a=said(from,to),b=said(to,from),key=both(from.id,to.id);
-      if(good(a,b)) joined(from,to,a,b);
-      else {
-        reasons.set(key,[a,b].some(x=>x?.reason==='refused')?'refused':'unreachable');
-        next.push([to,from]);
+  // Keep both endpoints and the IPv4 observation and dial together. Otherwise
+  // a port could be stale by the time its peer receives the introduction.
+  for(const group of introductionRounds(pairs)) await connect(group.pairs);
+  // A busy machine can miss its few seconds, and the pair would stay on the relay for the
+  // whole session. Once all others are done, such a pair tries again: over IPv4 from new
+  // ports, and both directions of an address that an owner named. A wrong certificate doesn't.
+  const missed=pairs.filter(p=>{
+    const key=both(...p.map(m=>m.id)),why=reasons.get(key);
+    return why!=='refused'&&(apart.has(key)||why==='unreachable'&&p.some(m=>known.get(m.id).address));
+  });
+  const again=new Set(apart);
+  for(const group of introductionRounds(missed)) await connect(group.pairs,[4],again);
+  async function connect(rest,families=[6,4],only) {
+    // Two machines dial each other at the same moment. First over IPv6, where only
+    // firewalls are in the way, then over IPv4.
+    for(const family of families) {
+      const able=rest.filter(p=>p.every(m=>known.get(m.id).broker&&(family===4||known.get(m.id).ipv6))&&
+        (!only||only.has(both(...p.map(m=>m.id)))));
+      if(!able.length) continue;
+      const said=(await spread('prepare',able.flatMap(([a,b])=>[[a,{id:b.id,family}],[b,{id:a.id,family}]])))('ports');
+      const entries=[],tried=[];
+      for(const [a,b] of able) {
+        let [x,y]=[said(a,b),said(b,a)];
+        if(!okAddress(x?.seen)||!okAddress(y?.seen)||(family===6&&![x,y].every(z=>isPublic6(z.seen.host)))) continue;
+        // Behind one router, or both beside the coordinator, their own addresses work.
+        const near=family===4&&sameNetwork(x.seen.host,y.seen.host)&&[x,y].every(z=>okAddress(z.own)&&isIP(z.own.host)===4&&isPrivate(z.own.host));
+        if(!near&&[x,y].some(z=>isPrivate(z.seen.host))) continue;
+        const slow=Math.max(a.rttMs||0,b.rttMs||0),wait=m=>Math.min(2000,(slow-(m.rttMs||0))/2),at=z=>near?z.own:z.seen;
+        tried.push([a,b]);
+        if(family===4) apart.add(both(a.id,b.id));
+        entries.push([a,{id:b.id,certificate:known.get(b.id).certificate,address:at(y),client:true,delayMs:wait(a),near}],
+          [b,{id:a.id,certificate:known.get(a.id).certificate,address:at(x),client:false,delayMs:wait(b),near}]);
       }
+      if(!tried.length) continue;
+      const result=(await spread('meet',entries))('links'),done=new Set();
+      for(const [a,b] of tried) {
+        const x=result(a,b),y=result(b,a);
+        if(good(x,y)) {joined(a,b,x,y);done.add(both(a.id,b.id));}
+        else reasons.set(both(a.id,b.id),[x,y].find(z=>z?.reason==='refused')?.reason??[x,y].find(z=>relayReasons.includes(z?.reason))?.reason??'unreachable');
+      }
+      rest=rest.filter(([a,b])=>!done.has(both(a.id,b.id)));
     }
-    open=next;
+    // Then the addresses that owners named. First one direction for every pair,
+    // then the other for those that failed.
+    let open=rest.map(([a,b])=>known.get(b.id).address?[a,b]:[b,a]);
+    for(let round=0;round<2&&open.length;round++) {
+      const tries=open.filter(([,to])=>known.get(to.id).address),entries=[];
+      for(const [from,to] of open) if(!known.get(to.id).address&&!reasons.has(both(from.id,to.id))) reasons.set(both(from.id,to.id),'no-address');
+      for(const [from,to] of tries) {
+        entries.push([from,{id:to.id,certificate:known.get(to.id).certificate,address:known.get(to.id).address,near:sameNetwork(plainAddress(from.host),plainAddress(to.host))}],[to,{id:from.id,certificate:known.get(from.id).certificate}]);
+      }
+      if(!tries.length) break;
+      const said=(await spread('introduce',entries))('links');
+      const next=[];
+      for(const [from,to] of tries) {
+        const a=said(from,to),b=said(to,from),key=both(from.id,to.id);
+        if(good(a,b)) joined(from,to,a,b);
+        else {
+          reasons.set(key,[a,b].some(x=>x?.reason==='refused')?'refused':'unreachable');
+          next.push([to,from]);
+        }
+      }
+      open=next;
+    }
   }
   const spares=new Map();
   return {

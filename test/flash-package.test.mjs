@@ -7,6 +7,7 @@ import {tmpdir} from 'node:os';
 import {dirname,join,posix} from 'node:path';
 import {promisify} from 'node:util';
 import {smokeChecks,verifyBundle} from '../tools/verify-flash.mjs';
+import {wanted as macIncludes} from '../tools/package-macos.mjs';
 
 const source='abc12345'.repeat(5),windows=process.platform==='win32';
 const supported=process.arch==='x64'&&(windows||process.platform==='linux');
@@ -15,6 +16,12 @@ const sha=data=>createHash('sha256').update(data).digest('hex');
 const decoder='MOENET_FLASH_RESIDENT flashLocalWarmupVersion';
 const llama='moenet_flash_width moenet_flash_end_request';
 const nativeQ8='moenet_flash_draft_width moenet_draft_open moenet_draft_counts moenet_draft_take moenet_draft_close';
+const nanoSplitFiles=['runtime/wan/nano-split.mjs','runtime/wan/nano-split-layout.mjs','runtime/wan/expert-pool.mjs',
+  'runtime/wan/flash-pools.mjs', 'runtime/wan/resident-exact.mjs', 'tools/resident-exact.mjs',
+  'tools/expert-place.mjs', 'docs/expert-pools.md'];
+const residentFiles=['docs/resident-experts.md','tools/nano-profile.json','tools/resident-planner.mjs',
+  'tools/resident-demand.mjs','runtime/wan/resident-experts.mjs',...nanoSplitFiles];
+const residentImports=['tools/expert-inspect.mjs','tools/expert-profile.mjs','tools/expert-pairs.mjs','tools/expert-stability.mjs'];
 
 async function fixture(t) {
   const root=await mkdtemp(join(tmpdir(),'moenet-flash-bundle-'));
@@ -28,6 +35,8 @@ async function fixture(t) {
   const save=()=>write('bundle.json',JSON.stringify(bundle));
   const verify=()=>verifyBundle(root,source);
   const files=[windows?'moenet.cmd':'moenet','tools/gpu-cli.mjs','LICENSE','THIRD_PARTY_NOTICES.md','package.json','docs/mistral-5-flash.md','docs/flash-packages.md',
+    'docs/flash-compression.md','tools/flash-compression.mjs','docs/expert-coordinator.md',
+    ...residentFiles,
     'examples/flash-mi50.json','docs/mi50.md','docs/gpu-telemetry.md','tools/flash-qualify.mjs',
     'notices/LICENSE-node','notices/LICENSE-shaderc','notices/LICENSE-llama.cpp','notices/LICENSE-jsonhpp',
     'examples/flash-lab.json','tools/flash-plan.mjs','tools/flash-trial.mjs','tools/flash-split.mjs',
@@ -146,6 +155,41 @@ test('Flash verifier checks hashes and imported modules, and rejects paths outsi
   await assert.rejects(verify(),/invalid SHA-256 for runtime\/helper/);
 });
 
+test('Flash requires the public Nano geometry and rejects unrelated profiles even with matching hashes',options,async t=>{
+  const {bundle,save,verify,write}=await fixture(t);
+  const geometry='tools/nano-profile.json',privateFile='tools/activation-profile.json';
+  delete bundle.sha256[geometry];
+  await save();
+  await assert.rejects(verify(),/invalid SHA-256 for tools\/nano-profile/);
+  bundle.sha256[geometry]=sha('fixture');
+  await write(privateFile,'{}');
+  bundle.sha256[privateFile]=sha('{}');
+  await save();
+  await assert.rejects(verify(),/Unexpected manifest entry tools\/activation-profile/);
+});
+
+test('resident placement modules and public geometry ship in source, binary and Mac packages',async()=>{
+  const script=name=>readFile(new URL('../tools/'+name,import.meta.url),'utf8');
+  const binaries=await script('package-binaries.py'),source=await script('package-release.mjs');
+  const required=binaries.match(/^REQUIRED = \{([^}]*)\}/m)[1];
+  for(const file of [...residentFiles,...residentImports]) {
+    assert.ok(required.includes('"'+file+'"'),file);
+    assert.ok(source.includes("'"+file+"'"),file);
+    assert.ok(macIncludes(file),file);
+  }
+});
+
+test('Flash requires the shared Nano assignment and layout modules even without a split in use',options,async t=>{
+  const {bundle,save,verify}=await fixture(t);
+  for(const file of nanoSplitFiles) {
+    const hash=bundle.sha256[file];
+    delete bundle.sha256[file];
+    await save();
+    await assert.rejects(verify(),e=>e.message.endsWith('invalid SHA-256 for '+file));
+    bundle.sha256[file]=hash;
+  }
+});
+
 test('Flash verifier rejects injected executables, hard links and linked directories',options,async t=>{
   const {root,verify,write}=await fixture(t);
   for(const name of ['bin/extra.dll','tools/extra.mjs','runtime/wan/extra.mjs']) {
@@ -169,6 +213,7 @@ test('the listed files and their imports are enough to start the Flash command',
   const {bundle}=await fixture(t);
   const docs=names=>names.filter(name=>name.startsWith('docs/')).sort();
   assert.deepEqual(docs(todo),docs(Object.keys(bundle.sha256)),'packager and verified docs must agree');
+  assert.deepEqual(todo.filter(s=>s.startsWith('tools/')&&s.endsWith('.json')),['tools/nano-profile.json']);
   for(const name of todo) {
     if(done.has(name)) continue;
     done.add(name);
@@ -178,8 +223,9 @@ test('the listed files and their imports are enough to start the Flash command',
     if(name.endsWith('.mjs')) for(const [,to] of data.toString().matchAll(/(?:\bfrom\s*|\bimport\s*\(?\s*)['"](\.[^'"]+\.mjs)['"]/g))
       todo.push(posix.join(posix.dirname(name),to));
   }
-  for(const file of ['docs/gpu-telemetry.md','tools/gpu-report.mjs','runtime/wan/flash-report.mjs','runtime/wan/flash-edge-report.mjs'])
+  for(const file of ['docs/gpu-telemetry.md','docs/flash-compression.md','tools/flash-compression.mjs','tools/gpu-report.mjs','runtime/wan/flash-report.mjs','runtime/wan/flash-edge-report.mjs','docs/expert-coordinator.md','tools/expert-report.mjs','tools/expert-totals.mjs'])
     assert.ok(done.has(file),'missing report dependency '+file);
+  for(const file of [...residentFiles,...residentImports]) assert.ok(done.has(file),'missing placement dependency '+file);
   const {stdout}=await promisify(execFile)(process.execPath,['tools/flash-trial.mjs','--help'],{cwd:root});
   assert.match(stdout,/flash-trial.mjs probe/);
   const cli=await promisify(execFile)(process.execPath,['tools/gpu-cli.mjs','flash','--help'],{cwd:root});

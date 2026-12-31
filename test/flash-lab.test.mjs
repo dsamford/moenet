@@ -1,11 +1,10 @@
 import {test} from 'node:test';
 import assert from 'node:assert/strict';
 import {readFileSync} from 'node:fs';
-import {flashMaxRemote} from '../runtime/wan/flash-model.mjs';
+import {flashMaxRemote,flashMaxOffers} from '../runtime/wan/flash-model.mjs';
 import {flashInventory,flashRoute,checkFlashBudget,flashStageSpec} from '../runtime/wan/flash-runtime.mjs';
 import {flashPins} from '../runtime/wan/flash-expert-pins.mjs';
 import {planFlashDistributed} from '../runtime/wan/flash-placement.mjs';
-import {maxCards} from '../runtime/wan/layer-files.mjs';
 
 const fixture=()=>JSON.parse(readFileSync(new URL('../examples/flash-lab.json',import.meta.url)));
 const settings={epoch:1,manifestSha256:'a'.repeat(64)};
@@ -32,7 +31,6 @@ test('Flash places the ten GPU lab behind one WAN hop and matches physical devic
   const info=discovery().probe(),input=fixture();
   input.sites[1]=info.snapshot;
   const {session,plan}=flashRoute(input,settings);
-  assert.equal(maxCards,8); // Nano registration is unchanged.
   assert.deepEqual(session.sites.map(s=>s.cards.length),[1,10]);
   assert.equal(session.context,1048576);
   assert.equal(session.mtpDepth,3);
@@ -94,6 +92,10 @@ test('B60 needs E211 and a matching G21 SYCL device at the same PCI address',()=
   }
   assert.throws(()=>discovery().probe({devices:Array.from({length:flashMaxRemote+1},(_,i)=>'Vulkan'+i)}),/list/);
   const input=fixture();
-  input.sites.push({id:'excess',devices:input.sites[1].devices.slice(0,3)});
+  const {devices}=input.sites[1];
+  input.sites.push({id:'extra',devices:devices.slice(0,3)});
+  assert.equal(planFlashDistributed(input).fits,true);
+  for(let n=0;n<Math.ceil(flashMaxOffers/devices.length);n++)
+    input.sites.push({id:'worker'+n,devices});
   assert.throws(()=>planFlashDistributed(input),/remote GPUs/);
 });

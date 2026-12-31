@@ -235,3 +235,26 @@ test('a remote named address may not resolve to a private destination',async()=>
   await assert.rejects(site.handle({session,keep:[b,c,a]}),/Invalid introduction/);
   site.close();
 });
+
+test('a named address gets a second try when a machine was too busy for the first, a wrong certificate does not',async t=>{
+  const limitMs=1000;
+  for(const wrong of [false,true]) {
+    const [open,listen,closed]=[await freePort(),await freePort(),await freePort()];
+    const sites=[[a,open,open],[b,closed,listen]].map(([id,port,own])=>
+      new PeerSite({id,address:host+':'+port,listen:host+':'+own,limitMs,address6:()=>undefined}));
+    t.after(()=>sites.forEach(s=>s.close()));
+    // Only `b` can reach `a`. It is busy for longer than `a` waits the first time.
+    let calls=0;
+    const machines=sites.map(site=>({id:site.id,enabled:true,host,talk:async m=>{
+      if(site.id===b&&m.introduce&&++calls===2) {
+        if(wrong) return {links:[{id:a,ok:false,reason:'refused'}]};
+        await pause(1.5*limitMs);
+      }
+      return site.handle(m);
+    }}));
+    const peers=await introduceMachines(machines,{formatOf:()=>'float32'});
+    assert.equal(calls,wrong?2:4);
+    assert.equal(peers.links.length,wrong?0:1);
+    if(wrong) assert.deepEqual(peers.relayed({ids:[a,b],hops:['relay']}),['refused']);
+  }
+});

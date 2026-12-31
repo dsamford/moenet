@@ -82,6 +82,13 @@ test('a pair that misses each other once meets on the second try, one that never
   assert.deepEqual(pairs(never.broker),[[a,c],[b,c]]);
   assert.equal(never.asked(a).length,2);
   assert.equal(never.hops[0],'routers');
+  // In a large mesh the second try waits until every other pair has had its first.
+  let left=2;
+  const large=await homes(t,{n:12,miss:(id,address)=>{if(pair(id,address)&&left-->0) throw late();}});
+  const asks=large.calls.filter(r=>r.msg.prepare);
+  assert.equal(large.broker.links.length,66);
+  assert.deepEqual(asks.slice(-2).map(r=>[r.id,r.msg.prepare.map(p=>p.id)]),[[a,[b]],[b,[a]]]);
+  assert.equal(asks.flatMap(r=>r.msg.prepare).length,2*67);
   // A wrong certificate is no reason to try again.
   const wrong=await run(9,()=>Object.assign(Error('Another certificate than introduced'),{refused:true}));
   assert.equal(wrong.asked(a).length,1);
@@ -123,8 +130,17 @@ test('without mesh the broker still introduces only consecutive peers and closes
 
 test('mesh bounds apply to the whole roster and across rounds of a peer session',async t=>{
   await assert.rejects(homes(t,{n:maxBoxes+1}),/Invalid mesh roster/);
-  const {broker,sites,ids}=await homes(t,{n:maxBoxes});
+  const {broker,sites,ids,calls}=await homes(t,{n:maxBoxes});
   assert.equal(broker.links.length,maxBoxes*(maxBoxes-1)/2);
+  assert.equal(new Set(pairs(broker).map(x=>x.join('/'))).size,broker.links.length);
+  for(const {msg} of calls) {
+    const entries=msg.prepare??msg.meet??msg.introduce;
+    if(entries) assert.ok(entries.length<=7);
+    assert.ok(Buffer.byteLength(JSON.stringify({peer:msg}))<65536);
+  }
+  assert.equal(calls.filter(c=>c.id===a&&c.msg.meet).flatMap(c=>c.msg.meet).length,maxBoxes-1);
+  assert.ok(await broker.keep({ids,hops:Array(maxBoxes-1).fill('direct'),standby:true}));
+  assert.equal(broker.standby(a).length,maxBoxes-2);
   assert.ok(await broker.keep({ids:ids.slice(0,4),hops:['direct','direct','direct'],standby:true}));
   assert.deepEqual(broker.standby(a),[c,d]);
   assert.equal(sites.get(e).links.size,0);
