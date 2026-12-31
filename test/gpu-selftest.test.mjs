@@ -156,6 +156,17 @@ test('the system driver is named without running a program',async()=>{
   assert.equal(await systemDriver({name:'AMD Radeon'},{platform:'linux',read:missing,system}),'linux 7.0.0');
 });
 
+test('only a Linux NVIDIA coordinator uses its Vulkan mapping policy for qualification and cache reuse',async t=>{
+  const file=await store(t),seen=[],card={id:'Vulkan0',name:'RTX 4090',pciId:'10de:2684'};
+  const site={dir:'/m',profile:'mxfp4',file,verify:async()=>true};
+  const hooks={find:async()=>({file:'block',block:3}),files:async()=>({segment:hash('e')}),
+    test:async(c,b,o)=>{seen.push(!!o.disableHostVisibleVidmem);return .01;},
+    driver:async()=>'linux 7',platform:'linux',source:{},log:()=>{}};
+  for(const coordinator of [undefined,'Vulkan1','Vulkan0','Vulkan0',undefined])
+    await testVulkan([card],{...site,coordinator},hooks);
+  assert.deepEqual(seen,[false,true]);
+});
+
 test('an unknown Vulkan card runs one block against the CPU reference, once per driver and program',async t=>{
   const file=await store(t),lines=[],seen=[],card={id:'Vulkan0',name:'AMD Radeon RX 7999',type:'GPU',pciId:'1002:7999',deviceId:'0000:01:00.0',vulkanDriver:'radv 26.1'};
   const site={dir:'/m',profile:'mxfp4',file,verify:async()=>true},hooks={find:async()=>({file:'/m/layer-01.gguf',block:3,layered:true}),files:async()=>({segment:hash('e')}),

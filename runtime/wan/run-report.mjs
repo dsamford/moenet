@@ -89,7 +89,7 @@ const clues=[
   ['timeout',/timed out|deadline exceeded/i],
   ['decoder-exited',/^Decoder exited|^Flash decoder pipe closed/],
   ['wrong-file',/wrong (?:GPU shard|model artifact|MXFP4 output stage)|checksum mismatch|hash mismatch/i],
-  ['protocol-error',/wrong expert reply|nonfinite|(?:wrong|invalid|incomplete|unexpected) Flash (?:request|reply|sequence|frame|drain|prefill)|wrong GPU (?:return|frame) length|wrong GPU deployment|(?:wrong|unknown|invalid|nonfinite) (?:value for the )?link|unexpected GPU|unexpected run report|expected a run report|invalid run report|wrong run report|mismatched peer|stale peer/i],
+  ['protocol-error',/wrong expert reply|hand-off|nonfinite|(?:wrong|invalid|incomplete|unexpected) Flash (?:request|reply|sequence|frame|drain|prefill)|wrong GPU (?:return|frame) length|wrong GPU deployment|(?:wrong|unknown|invalid|nonfinite) (?:value for the )?link|unexpected GPU|unexpected run report|expected a run report|invalid run report|wrong run report|mismatched peer|stale peer/i],
   ['connection-lost',/unexpected EOF|connection (?:ended|closed)|listener closed/i]
 ];
 const lostCodes=new Set(['ECONNRESET','ECONNREFUSED','EHOSTUNREACH','ENETUNREACH','EPIPE','ERR_STREAM_DESTROYED','ERR_STREAM_PREMATURE_CLOSE']);
@@ -162,7 +162,8 @@ const gpu=object({index:need(int(64)),device:match(/^(Vulkan\d{1,3}|CPU)$/),name
   lateShaders:int(),newGraphs:int(),
   // Flash only. The decoder with its draft model on this card, and experts of one
   // of its layers that another card of the site holds and computes.
-  decoderBytes:int(),moved:object({to:int(64),layer:int(64),firstExpert:int(4096),weightBytes:int(),scratchBytes:int()})});
+  // `handoff` is how batches reach this worker: from its parent, or from the worker before.
+  handoff:oneOf('pipe','shared'),decoderBytes:int(),moved:object({to:int(64),layer:int(64),firstExpert:int(4096),weightBytes:int(),scratchBytes:int()})});
 // The large tables. One bad value costs its own table, never the whole part.
 const tables={
   batches:{names:batchColumns,read:table(batchColumns,maxBatches),check(b) {
@@ -321,6 +322,7 @@ export function readParts(body,own) {
     if(!Object.hasOwn(back,'dropped')) sent.dropped=[];
     if(sent.error&&back.error) for(const key of ['reason','worker'])
       if(!Object.hasOwn(back.error,key)) sent.error[key]=null;
+    sent.gpus.forEach((g,i)=>{if(back.gpus?.[i]&&!Object.hasOwn(back.gpus[i],'handoff')) g.handoff=null;});
     // The size fallback explicitly nulls both tables together.
     if(back.batches===null&&back.rounds===null) sent.batches=sent.rounds=null;
     if(JSON.stringify(clean.parts[index])!==JSON.stringify(sent)) fail('own part');

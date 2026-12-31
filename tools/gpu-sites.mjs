@@ -243,7 +243,7 @@ export async function preflight(config,tokens,checkingOnly,cache,outputCap=stage
     await verify(config.head,head.bytes,head.sha256);
   }
   const inventory=await readGpus(),gpu=inspectDevices(inventory,config,plan,workers);
-  site.cards=Object.fromEntries(gpu.map(g=>[g.id,g]));
+  site.cards=Object.fromEntries(gpu.map(g=>[g.id,{...g,pciId:inventory.devices.find(d=>d.id===g.id)?.pciId}]));
   // Only the private, locally resolved worker objects carry the physical CUDA index.
   const cuda=config.site==='windows'?coordinatorFor(config.windowsDevice,workers,gpu):undefined;
   if(cuda) decoderDirectory(cuda);
@@ -251,7 +251,10 @@ export async function preflight(config,tokens,checkingOnly,cache,outputCap=stage
   const llama=workers.filter(w=>!isNative(w)||(windows&&!cuda&&w.id===config.windowsDevice)).map(w=>w.id);
   const cards=inventory.devices.filter(g=>llama.includes(g.id));
   site.vulkan=Object.fromEntries(cards.map(card=>[card.id,vulkanBinding(card)]));
-  const tested=await testVulkan(cards,{dir:config.dir,profile:plan.profile,
+  // If the worker itself runs native kernels, this block qualifies only
+  // the Vulkan coordinator. Match its driver policy without changing workers.
+  const coordinator=windows&&!cuda&&site.natives[config.windowsDevice]?config.windowsDevice:undefined;
+  const tested=await testVulkan(cards,{dir:config.dir,profile:plan.profile,coordinator,
     part:site.workers[0].segments[0],layered:isLayerIndex(manifest),verify:cache?.verify??checkFile,
     file:join(config.network.server?dirname(config.tls):config.tls,'self-test.local.json')},{log:console.error});
   for(const w of workers) if(!isNative(w)) w.tested=tested[w.id];

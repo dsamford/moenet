@@ -13,6 +13,7 @@ const usage='node tools/verify-flash.mjs --source FULL_GIT_SHA [--smoke]';
 const host=['node','moenet-native-check','moenet-segment-native','moenet-vulkan-info'];
 const coordinator=['moenet-decode.exe','llama.dll','ggml.dll','ggml-base.dll','ggml-cpu.dll','ggml-cuda.dll'];
 const requiredMarkers=new Map([
+  ['moenet-segment-native',['MOENET_HANDOFF_IN','MOENET_HANDOFF_OUT']],
   ['libmoenet_cuda.so',['sm_86','sm_89']],
   ['libmoenet_hip.so',['gfx906','gfx1201']],
   ['moenet-decode.exe',['MOENET_FLASH_RESIDENT','flashLocalWarmupVersion']],
