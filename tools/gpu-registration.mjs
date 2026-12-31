@@ -150,16 +150,41 @@ async function siteTimes(state,workers,override,time,log) {
 }
 
 // The linked reporter retains only this request's sample. Restrict it to
-// the exact, ordered native route without reported peer costs.
-export function residentCosts(placement,sample,rows,local) {
-  if(placement?.policy!=='equal-stage-speed'||sample?.rows!==rows||
+// the exact, ordered native route.
+function measuredPrompt(placement,sample,rows) {
+  if(sample?.rows!==rows||!Array.isArray(sample?.devices)||
      sample.devices.length!==placement.devices.length) return;
   for(const [i,d] of placement.devices.entries()) {
     const m=sample.devices[i];
-    if(!isNative(d.worker)||(i>=local&&d.layerMs!==undefined)||d.id!==m.id||
+    if(!isNative(d.worker)||!m||d.id!==m.id||
        placement.layerCounts[i]!==m.layers||!Number.isFinite(m.layerMs)||m.layerMs<=0) return;
   }
   return sample.devices.map(d=>d.layerMs);
+}
+
+export function residentCosts(placement,sample,rows,local) {
+  if(placement?.policy!=='equal-stage-speed'||placement.devices.slice(local).some(d=>d.layerMs!==undefined)) return;
+  return measuredPrompt(placement,sample,rows);
+}
+
+// Synthetic startup blocks can miss steady-state service costs, including
+// the final card's tail. Require two complete, consecutive reports of the
+// same placement. A noisy card cannot change the price of its neighbours.
+export function confirmPromptCosts(placement,sample,rows,pending) {
+  if(placement?.policy!=='all-layer-ms'||placement.expertMoves?.length) return {};
+  const measured=measuredPrompt(placement,sample,rows);
+  if(!measured) return {};
+  const prior=pending?.placement===placement&&pending.rows===rows?pending.measured:undefined;
+  let changed=false;
+  const costs=placement.devices.map(({layerMs},i)=>{
+    const a=prior?.[i],b=measured[i];
+    if(!Number.isFinite(layerMs)||layerMs<=0||!a||
+       Math.max(a,b)>1.10*Math.min(a,b)||
+       !(Math.min(a,b)>1.10*layerMs||Math.max(a,b)<0.90*layerMs)) return layerMs;
+    changed=true;
+    return (a+b)/2;
+  });
+  return changed?{costs}:{pending:{placement,rows,measured}};
 }
 
 // Each target keeps its own split. The names of the first two are older.
@@ -1230,9 +1255,9 @@ export async function startServer(opts,{modelRoot=join(home,'models','phase0'),s
         ...(current.expertFrames&&{expertWarmup:!!warmup}),
         ...(draftMode!=='fixed'&&{draftMode}),
         ...((rows!==defaultRows||pipeline>legacyPipeline)&&{rows,pipeline})});
-      let placement,activeReturn,pool,learned;
+      let placement,activeReturn,pool,learned,pendingCosts,automaticPeer=false;
       const memory=new ResidentMemory();
-      async function resources(residentProbe=false) {
+      async function resources(residentProbe=false,sample) {
         const [local,remote]=await Promise.all([probe({...cfg,...choice}),get(read,elastic?600000:120000)]);
         if(elastic){
           const host=splitCards(validateInventory(remote.devices,remote.workers,profile),current);
@@ -1255,7 +1280,21 @@ export async function startServer(opts,{modelRoot=join(home,'models','phase0'),s
           .map((d,i)=>({...d,worker:[...workers,...remoteWorkers][i]}));
         // A fresh memory probe after unloading must use the same calibration
         // that justified the move. It is scoped to this fixed connection.
-        if(remote.devices.some(d=>d.layerMs!==undefined)) learned=undefined;
+        const auto=remote.timingSource==='auto'&&remote.devices.every(d=>Number.isFinite(d.layerMs)&&d.layerMs>0);
+        const sameReturn=activeReturn===current.session.returnMode;
+        if(!sameReturn||auto!==automaticPeer||(!auto&&remote.devices.some(d=>d.layerMs!==undefined))) learned=undefined;
+        if(residentProbe&&sameReturn&&!learned&&!pricing.nano&&!exactPricing&&opts['layer-ms']===undefined) {
+          if(auto&&automaticPeer) {
+            const update=confirmPromptCosts(placement,sample,rows,pendingCosts);
+            pendingCosts=update.pending;
+            learned=update.costs;
+          } else if(!auto&&!automaticPeer&&remote.timingSource===undefined&&remote.devices.every(d=>d.layerMs===undefined)) {
+            learned=residentCosts(placement,sample,rows,workers.length);
+          }
+          if(learned) log('Automatic resident prompt ms per routed layer '+JSON.stringify(learned));
+        }
+        if(!auto||!automaticPeer||!sameReturn||!residentProbe) pendingCosts=undefined;
+        automaticPeer=auto;
         if(learned) devices.forEach((d,i)=>{d.layerMs=learned[i];});
         return singlePricing({tokens:task.tokens,profile,devices,outputCap:capacity,rows,draftMode,flexible:extended,fullCache,...(layers&&{layers}),returnHead:current.session.returnMode==='head'},id);
       }
@@ -1310,13 +1349,8 @@ export async function startServer(opts,{modelRoot=join(home,'models','phase0'),s
         if(reviewEnabled) channel.rebalance=async()=>{
           const start=performance.now();
           await cache.recheck?.();
-          // One calibration at most. Never revise a supplied timing vector,
-          // extrapolate across memberships or retain a previous client's data.
-          if(!elastic&&!learned&&opts['layer-ms']===undefined) {
-            learned=residentCosts(placement,channel.recorder?.promptSample,rows,workers.length);
-            if(learned) log('Automatic resident prompt ms per routed layer '+JSON.stringify(learned));
-          }
-          const snapshot=await resources(true);
+          // Calibrate only on this session's fixed roster and return mode.
+          const snapshot=await resources(true,channel.recorder?.promptSample);
           let review;
           if(elastic){
             const trial=planInventory(snapshot,pool,true,memory);
@@ -1769,7 +1803,7 @@ async function joinWorker(opts,{receiveFiles=receiveLayers,receiveLayer=receiveL
       }
       const devices=announce(await probe({...cfg,...choice})).map(d=>({...d,layerMs:costs[d.id]}));
       requireTimings(devices,rows);
-      await put(socket,{devices});
+      await put(socket,{devices,...(layerMs!==undefined&&{timingSource:opts['layer-ms']===undefined?'auto':'override'})});
     }
     async function rebalance() {
       await cache.recheck?.();

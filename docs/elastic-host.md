@@ -35,6 +35,8 @@ Check `placement.policy` and `placement.devices[].layerMs` in the first run repo
 
 ### Linux automatic mode
 
+Automatic placement remains the default. In a two-site Nano session where both sides automatically measured every native card, the coordinator can refine the startup estimates once for the current return mode. It uses two consecutive complete prompt reports at the same row count and on the same layout. A card's two service times per layer must agree within 10% and both differ from its startup estimate by more than 10% in the same direction. Other cards retain their startup estimate. The normal memory and balance checks still decide whether to reload between requests. A missing report or a changed layout breaks the pair. Manual rates, separately priced expert placements, and elastic workers bypass this refinement. Older workers that supply timings without specifying their source keep their supplied rates.
+
 Use `--auto-gpus` only when the Linux host may add or drop GPUs between requests. This mode measures each available card and accepts no manual `--layer-ms` on Linux.
 
 ```sh
