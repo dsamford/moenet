@@ -1,6 +1,8 @@
 // Experiment, off by default: MOENET_EXPERT_PLACEMENT names a file that puts
 // chosen experts of a block on other cards of this machine. The router, the
 // logical expert numbers and the order of the final sum stay the same.
+//   model SHA256                     what the list was made for. The launcher needs
+//   route SHA256                     both, a standalone worker ignores them
 //   block backend/pci id,id,...      one line per block and helper
 //   # comment
 // Everything a list leaves out stays with the owner of the block.
@@ -17,7 +19,9 @@
 namespace mnb {
 struct Placed {int32_t block; std::string backend,pci; std::vector<uint32_t> ids;};
 
-inline std::vector<Placed> placement(std::istream &in,uint32_t experts) {
+struct MadeFor {std::string model,route;};
+
+inline std::vector<Placed> placement(std::istream &in,uint32_t experts,MadeFor *made=nullptr) {
     const auto check=[](bool ok,const char *why) {if(!ok) throw std::runtime_error(std::string("expert placement: ")+why);};
     std::vector<Placed> list;
     std::string line;
@@ -25,6 +29,14 @@ inline std::vector<Placed> placement(std::istream &in,uint32_t experts) {
         if(line.empty() || line[0]=='#') continue;
         std::istringstream words(line);
         std::string block,where,ids,more;
+        if(line.rfind("model ",0)==0 || line.rfind("route ",0)==0) {
+            check(bool(words>>block>>where) && !(words>>more) && where.size()==64 && where.find_first_not_of("0123456789abcdef")==std::string::npos,"invalid SHA256");
+            MadeFor ignored;
+            auto &to=block=="model"?(made?made->model:ignored.model):(made?made->route:ignored.route);
+            check(to.empty(),"named twice");
+            to=where;
+            continue;
+        }
         check(bool(words>>block>>where>>ids) && !(words>>more),"expected: block backend/pci ids");
         Placed p{};
         const auto number=[&](std::string_view &t) {
@@ -57,6 +69,33 @@ inline std::vector<Placed> placement(std::istream &in,uint32_t experts) {
     }
     check(!list.empty(),"empty list");
     return list;
+}
+
+// What the launcher approved for this worker, in one line:
+//   moenet-expert-admission-v1 MODEL ROUTE owner-backend/pci block helper-backend/pci count id,id,...
+// Returns the lines of a list for the blocks loaded here. Throws unless they are exactly the
+// approved one. The caller has opened no helper yet.
+inline std::vector<Placed> admitted(std::istream &list,const std::string &admission,const std::string &owner,const std::vector<int32_t> &loaded,uint32_t experts) {
+    const auto check=[](bool ok,const char *why) {if(!ok) throw std::runtime_error(std::string("expert placement refused: ")+why);};
+    std::istringstream words(admission);
+    std::string kind,model,route,from,block,to,count,ids,more;
+    check(bool(words>>kind>>model>>route>>from>>block>>to>>count>>ids) && !(words>>more) && kind=="moenet-expert-admission-v1","no approved move");
+    MadeFor made;
+    auto placed=placement(list,experts,&made);
+    check(made.model==model && model.size()==64,"made for another model");
+    check(made.route==route && route.size()==64,"made for another route");
+    check(from==owner,"approved for another card");
+    placed.erase(std::remove_if(placed.begin(),placed.end(),[&](const Placed &p) {
+        return std::find(loaded.begin(),loaded.end(),p.block)==loaded.end();
+    }),placed.end());
+    check(placed.size()==1 && std::to_string(placed[0].block)==block,"another block than approved");
+    const auto &p=placed[0];
+    check(p.backend+"/"+p.pci==to && to!=owner,"another helper than approved");
+    check(std::to_string(p.ids.size())==count,"another number of experts than approved");
+    std::string text;
+    for(const uint32_t id: p.ids) text+=(text.empty()?"":",")+std::to_string(id);
+    check(text==ids,"other experts than approved");
+    return placed;
 }
 
 // Slots of the experts that stay: ascending without gaps, -1 for the others.

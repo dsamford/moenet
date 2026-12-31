@@ -253,8 +253,14 @@ export function judge(batches,where,c) {
     slowestShare:w.busiest/w.distinct}));
 }
 
-export function listFile(where,c) {
-  const lines=['# block backend/pci experts'];
+// `made` names the model and the route the list is for. The launcher refuses a list without them.
+export function listFile(where,c,made={}) {
+  const lines=[];
+  for(const key of ['model','route']) if(made[key]!==undefined) {
+    need(/^[a-f0-9]{64}$/.test(made[key]),'--'+key+' needs a SHA-256 in lower case');
+    lines.push(key+' '+made[key]);
+  }
+  lines.push('# block backend/pci experts');
   for(const [block,at] of [...where].sort((a,b)=>a[0]-b[0])) for(const [k,card] of c.cards.entries()) {
     const ids=[...at.keys()].filter(e=>at[e]===k);
     if(!ids.length) continue;
@@ -266,9 +272,9 @@ export function listFile(where,c) {
 
 if(process.argv[1]===fileURLToPath(import.meta.url)) {
   const {values:o,positionals}=parseArgs({allowPositionals:true,options:{cards:{type:'string'},holdout:{type:'string',multiple:true},blocks:{type:'string'},
-    goal:{type:'string',default:'cheap'},rare:{type:'string',default:'0.05'},lift:{type:'string',default:'4'},out:{type:'string'},json:{type:'boolean'},help:{type:'boolean'}}});
+    goal:{type:'string',default:'cheap'},rare:{type:'string',default:'0.05'},lift:{type:'string',default:'4'},out:{type:'string'},model:{type:'string'},route:{type:'string'},json:{type:'boolean'},help:{type:'boolean'}}});
   if(o.help||!positionals.length||!o.cards) {
-    console.log('node tools/expert-place.mjs SAMPLE.rows... --cards CARDS.json [--holdout OTHER.rows] [--blocks 29,30] [--goal cheap|near|balance] [--rare 0.05] [--lift 4] [--out LIST]\n'+
+    console.log('node tools/expert-place.mjs SAMPLE.rows... --cards CARDS.json [--holdout OTHER.rows] [--blocks 29,30] [--goal cheap|near|balance] [--rare 0.05] [--lift 4] [--out LIST --model SHA256 --route SHA256]\n'+
       'CARDS.json: {"expertBytes":11698176,"owner":{"freeBytes":N,"speed":500},"cards":[{"where":"hip/0000:cc:00.0","level":"box|lan|internet","freeBytes":N,"speed":500,"exchangeMs":0.1}]}\n'+
       'Goal cheap also needs, per helper in this machine, "card" ('+Object.keys(measured).join(', ')+')\n'+
       '  or your own "cost":{"rows":4,"most":256,"points":[[moved, extra ms of a batch without a trip, with one],...]}\n'+
@@ -294,5 +300,5 @@ if(process.argv[1]===fileURLToPath(import.meta.url)) {
       r.levels.filter(l=>l.jobs).map(l=>`; ${l.level} ${(100*l.jobs).toFixed(1)}% of jobs in ${(100*l.touched).toFixed(1)}% of batches`).join('')+
       `; exchanges ${r.exchangeMsPerRound.toFixed(2)} ms per round (calculated); slowest card reads ${(100*r.slowestShare).toFixed(0)}%`);
   }
-  if(o.out) writeFileSync(o.out,listFile(p.where,c),{flag:'wx',mode:0o600});
+  if(o.out) writeFileSync(o.out,listFile(p.where,c,{model:o.model,route:o.route}),{flag:'wx',mode:0o600});
 }

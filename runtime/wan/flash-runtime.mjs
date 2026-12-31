@@ -7,9 +7,10 @@ import {readFile} from 'node:fs/promises';
 import {createServer} from 'node:net';
 import {once} from 'node:events';
 import {createInterface} from 'node:readline';
-import {join,resolve} from 'node:path';
+import {join} from 'node:path';
 import {flashId,flashRouted,flashMaxRemote} from './flash-model.mjs';
 import {checkFlashManifest,flashMoveEnv} from './flash-experts.mjs';
+import {admitExpertList,expertRouteRevision,readExpertList} from './flash-pools.mjs';
 import {flashCodec} from './flash-codec.mjs';
 import {flashSession,flashLinkSession,flashHandshake,serveFlashHop,flashPipeReader} from './flash-chain.mjs';
 import {flashWaitMs} from './flash-enrolled.mjs';
@@ -167,14 +168,17 @@ export function flashStageSpec(plan,session,d,workers,manifest,dir,threads=2) {
     MNB_MODEL:flashId,MOENET_CONTEXT:String(session.context),
     MOENET_LAYER_FILES:'1',MOENET_CHAIN:'1',MOENET_COMPACT:'1',MOENET_GPU_ROWS:String(session.rows),
     ...flashMoveEnv(plan,d.id,workers)};
-  // Experiment: the same list for every owner. Each keeps the lines of its own blocks.
-  // The route still says how much every owner moves and to which card, so that the
-  // approved memory plan holds. Only the choice of experts comes from the list.
+  // Experiment: a list may choose which experts this machine's approved moves carry.
+  // It changes neither the block, their number nor the card.
   let placed;
-  if(w.backend==='hip'&&process.env.MOENET_EXPERT_PLACEMENT) {
-    env.MOENET_EXPERT_PLACEMENT=resolve(process.env.MOENET_EXPERT_PLACEMENT);
-    placed={pci:env.MNB_HIP_EXPERT_MOVE?.split(',')[3]};
-    delete env.MNB_HIP_EXPERT_MOVE;
+  if(process.env.MOENET_EXPERT_PLACEMENT) {
+    const {path,text}=readExpertList(process.env.MOENET_EXPERT_PLACEMENT);
+    placed=admitExpertList(text,{plan,session,device:d.id,workers});
+    if(placed) {
+      if(w.backend!=='hip'||!env.MNB_HIP_EXPERT_MOVE) throw Error('Expert list: '+d.id+' cannot leave experts to another card');
+      Object.assign(env,{MOENET_EXPERT_PLACEMENT:path,MOENET_EXPERT_ADMISSION:placed.admission});
+      delete env.MNB_HIP_EXPERT_MOVE;
+    }
   }
   // One line per batch, for the run report.
   if(gpuTimingEnabled()) env.MOENET_GPU_TIMING='1';
@@ -205,16 +209,22 @@ export function flashMemory(lines,state,move,placed) {
     if(!values||!values.every(Number.isSafeInteger)) throw Error('Bad Flash allocation report');
     return values;
   }
-  const pooled=/^MOENET_EXPERT_HELPER_MEMORY (\S+) WEIGHTS (\d+) SCRATCH (\d+) HOST (\d+)$/;
-  if(lines.length!==(move?2:1)) throw Error('Unexpected Flash allocation count');
+  const chosen=/^MOENET_EXPERT_PLACED BLOCK (\d+) TO (hip|cuda|sycl) (\S+) EXPERTS (\d+)$/;
+  const pooled=/^MOENET_EXPERT_HELPER_MEMORY (hip|cuda|sycl) (\S+) WEIGHTS (\d+) SCRATCH (\d+) HOST (\d+)$/;
+  if(lines.length!==(move?placed?3:2:1)) throw Error('Unexpected Flash allocation count');
   const [weights,cache,scratch,host]=fields(memory,lines.at(-1));
   if(!weights||!cache||BigInt(cache)!==state) throw Error('Incorrect Flash worker allocation');
   const result={weights,cache,scratch,host};
   if(move&&placed) {
-    const [,pci,...rest]=pooled.exec(lines[0])??[];
+    // The worker checked the list itself before it opened the helper. Its own account of
+    // what it did must still name the approved block, card and number.
+    const [,block,backend,pci,experts]=chosen.exec(lines[0])??[];
+    const [,kind,at,...rest]=pooled.exec(lines[1])??[];
     const [bytes,work,pinned]=rest.map(Number);
-    if(!pci||![bytes,work,pinned].every(Number.isSafeInteger)||pciAddress(pci)!==pciAddress(placed.pci)||bytes!==move.bytes)
-      throw Error('The expert list does not match the planned move: '+lines[0]);
+    if(Number(block)!==flashRouted[move.layer-1]||placed.block!==Number(block)||Number(experts)!==move.experts||
+       [backend,kind].some(b=>b!==placed.backend)||[pci,at].some(p=>!placed.pci||p!==placed.pci)||
+       ![bytes,work,pinned].every(Number.isSafeInteger)||bytes!==move.bytes)
+      throw Error('The worker placed other experts than approved: '+lines[0]+' '+lines[1]);
     result.peer={device:move.to,weights:bytes,scratch:work,host:pinned};
   } else if(move) {
     const [block,first,bytes,work,pinned]=fields(peer,lines[0]);
@@ -286,7 +296,7 @@ export async function openStage(bin,spec,session,d,move,signal,onExit,handoff) {
     if(/^MOENET_GPU_(SHADERS|GRAPH) /.test(line)) observe?.(line);
     if(line.startsWith('MOENET_GPU_DEVICE ')) opened.resolve(line);
     if(/^MOENET_(GPU_(EXPERT_WARNING|KERNELS)|EXPERT_PLACED|EXPERT_HELPER_MEMORY) /.test(line)) console.error(w.id,line);
-    if(/^MOENET_(GPU_(EXPERT_MOVE|MEMORY)|EXPERT_HELPER_MEMORY) /.test(line)) {
+    if(/^MOENET_(GPU_(EXPERT_MOVE|MEMORY)|EXPERT_PLACED|EXPERT_HELPER_MEMORY) /.test(line)) {
       evidence.push(line);
       if(line.startsWith('MOENET_GPU_MEMORY ')) allocated.resolve();
     }
@@ -688,6 +698,8 @@ async function runSite(config,snapshot,options,{path,paths,preparePeers,qualific
     budgets=checkFlashBudget(local,workers,gpus,inventory,caps);
     await checkFlashQualification({config,workers,gpus,signal,qualification});
     if(index===0) binding=flashCoordinatorOptions(config,session,flashDecoderBinding(local[0],gpus),workers,gpus);
+    if(plan.expertMoves.some(m=>m.site===config.site))
+      console.error('Expert route on '+config.site+' '+expertRouteRevision(plan,session,config.site,workers));
     specs=local.map(d=>flashStageSpec(plan,session,d,workers,manifest,config.modelDir,config.threads));
   }
   const mode=handoffMode();

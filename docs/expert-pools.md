@@ -6,23 +6,36 @@ An R9700 (HIP) owns the block. A helper is another R9700 or an Arc Pro B50, B60 
 
 ## Use
 
-`MOENET_EXPERT_PLACEMENT=FILE` names a list. One line per block and helper, with ascending expert numbers. A list can serve every owner of a machine: each keeps the lines of the blocks it loaded.
+`MOENET_EXPERT_PLACEMENT=FILE` names a list. It has one line per block and helper, with ascending expert numbers.
 
 ```
+model SHA256
+route SHA256
 # block backend/pci experts
 29 hip/0000:03:00.0 7,19,23
 ```
 
 * Set `MOENET_EXPERT_OVERLAP=1` as well. Owner and helper then compute at the same time.
-* The Flash launcher passes the list to its HIP workers. The approved plan still fixes how many bytes an owner moves and to which card. A worker that reports anything else is refused.
-* `MOENET_EXPERT_TIMES=1` prints the parts of every exchange.
+* `MOENET_EXPERT_TIMES=1` prints the parts of every exchange of a worker that you start yourself.
+
+### With the launcher
+
+The route decides which card gives up experts of which block, how many, and to which card. The list only says which ones. `model` is the SHA-256 of the Flash manifest. `route` is the number that the launcher prints for this machine, as `Expert route on SITE SHA256`. It covers the model, the context, the layers of every card, the moves and the PCI addresses of this machine's cards, but no free memory or times.
+
+The launcher compares the whole list with the approved moves before it starts any worker: one line per move and nothing else. It passes the owner's line on in `MOENET_EXPERT_ADMISSION`. The worker compares that with the file and with its own card before it opens any device. After a change of cards, layers or context the list needs a new `route`, and should be chosen again.
+
+A route can move experts only between two HIP cards of the same architecture, to one helper per card, and only from the owner's last routed block. **Arc helpers, several helpers and several split blocks per owner therefore work standalone only.**
+
+### Standalone
+
+Start `moenet-segment-native` yourself with `MOENET_EXPERT_STANDALONE=1`. It ignores `model` and `route` and keeps the lines of the blocks that it loads, so one list can serve every owner of a machine. You are responsible for the memory of every card. The launcher never passes this variable on.
 
 ## Choose the experts
 
 Record which experts your prompts use. Set `MOENET_EXPERT_PROFILE` and `MOENET_EXPERT_ROWS=1`. The worker then writes every selection in order to a `.rows` file beside its profile. The file stays on this machine. It says something about the prompts, so treat it like them.
 
 ```sh
-node tools/expert-place.mjs SAMPLE.rows --cards CARDS.json --holdout OTHER.rows --blocks 29,30 --out LIST
+node tools/expert-place.mjs SAMPLE.rows --cards CARDS.json --holdout OTHER.rows --blocks 29,30 --out LIST --model SHA256 --route SHA256
 ```
 
 `CARDS.json` holds the memory each card has for experts of these blocks. `card` selects a built-in measured cost. `cost` replaces it with your own.
@@ -60,4 +73,4 @@ The block takes 1.65 to 1.74 ms without a split. The tool counts gains as 0. In 
 
 ## Not supported
 
-Owners other than HIP, NVIDIA helpers, helpers in another machine, and replicas of busy experts.
+Arc helpers, several helpers or several split blocks through the launcher, owners other than HIP, NVIDIA helpers, helpers in another machine, and replicas of busy experts.

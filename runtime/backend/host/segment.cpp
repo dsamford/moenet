@@ -422,6 +422,24 @@ int run(int argc,char **argv) {
     std::unique_ptr<mnb::Session> peer;
     const std::string place=env("MOENET_EXPERT_PLACEMENT");
     std::vector<mnb::Placed> placed;
+    if(!place.empty()) {
+        // Before any card is opened. Without a launcher the user must say so.
+        require(move.empty() && lib->place_experts_v1 && lib->device_location,"expert placement unavailable");
+        std::ifstream in(place);
+        require(bool(in),"cannot read MOENET_EXPERT_PLACEMENT");
+        std::vector<int32_t> loaded;
+        for(uint32_t i=0;i<d.n_layers;i++) if(d.layers[i].ffn==MNB_FFN_ROUTED) loaded.push_back(d.layers[i].block);
+        char at[32]={};
+        require(!lib->device_location(index,at,sizeof(at)) && at[0],"unknown location of the owner's card");
+        if(env("MOENET_EXPERT_STANDALONE")=="1") {
+            // One list can serve all owners of a machine: keep the lines of the blocks loaded here.
+            placed=mnb::placement(in,d.experts);
+            placed.erase(std::remove_if(placed.begin(),placed.end(),[&](const auto &p) {
+                return std::find(loaded.begin(),loaded.end(),p.block)==loaded.end();
+            }),placed.end());
+        } else placed=mnb::admitted(in,env("MOENET_EXPERT_ADMISSION"),std::string(lib->backend_name())+"/"+at,loaded,d.experts);
+        for(const auto &p: placed) std::fprintf(stderr,"MOENET_EXPERT_PLACED BLOCK %d TO %s %s EXPERTS %zu\n",p.block,p.backend.c_str(),p.pci.c_str(),p.ids.size());
+    }
     OpenHelpers helpers; // outlives the segment that calls it
     mnb::Session s(*lib,index,path.c_str(),cpu?0:threads,cpu?"":env("MNB_OPTIONS"));
     std::fprintf(stderr,"MOENET_GPU_DEVICE %s %s (native %s %d, path %s)\n",argv[2],info.name,lib->backend_name(),index,lib->path(s.dev));
@@ -439,18 +457,7 @@ int run(int argc,char **argv) {
         peer=std::make_unique<mnb::Session>(*lib,split.target,lib->path(s.dev),threads);
         s.ok(lib->bind_experts_v1(s.seg,peer->dev,split.block,uint32_t(split.first)));
     }
-    if(!place.empty()) {
-        require(move.empty() && lib->place_experts_v1 && lib->device_location,"expert placement unavailable");
-        std::ifstream in(place);
-        require(bool(in),"cannot read MOENET_EXPERT_PLACEMENT");
-        placed=mnb::placement(in,d.experts);
-        // One list can serve all owners of a machine: keep the lines of the blocks loaded here.
-        placed.erase(std::remove_if(placed.begin(),placed.end(),[&](const auto &p) {
-            return std::none_of(d.layers,d.layers+d.n_layers,[&](const auto &l) {return l.block==p.block;});
-        }),placed.end());
-        for(const auto &p: placed) std::fprintf(stderr,"MOENET_EXPERT_PLACED BLOCK %d TO %s %s EXPERTS %zu\n",p.block,p.backend.c_str(),p.pci.c_str(),p.ids.size());
-        if(!placed.empty()) open_helpers(helpers,placed,*lib,s,index,info,d,threads);
-    }
+    if(!placed.empty()) open_helpers(helpers,placed,*lib,s,index,info,d,threads);
     mnb::ExpertIdentity identity;
     if(!stats_file.empty()) {
         identity.model_sha256=env("MNB_MODEL_SHA256");
@@ -480,7 +487,7 @@ int run(int argc,char **argv) {
     for(const auto &c: helpers.at.cards) {
         mnb_memory m{}; m.struct_size=sizeof(m);
         c.ok(c.lib->pool_memory_v1(c.pool,&m));
-        std::fprintf(stderr,"MOENET_EXPERT_HELPER_MEMORY %s WEIGHTS %llu SCRATCH %llu HOST %llu\n",c.pci.c_str(),static_cast<unsigned long long>(m.weights),
+        std::fprintf(stderr,"MOENET_EXPERT_HELPER_MEMORY %s %s WEIGHTS %llu SCRATCH %llu HOST %llu\n",c.backend.c_str(),c.pci.c_str(),static_cast<unsigned long long>(m.weights),
             static_cast<unsigned long long>(m.scratch),static_cast<unsigned long long>(m.host));
     }
     helpers.at.batches.clear();

@@ -1,5 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import {parseExpertList} from '../runtime/wan/flash-pools.mjs';
 import {cheapest,judge,listFile,measured,place,price,readBatches,usage,wholeBlocks} from '../tools/expert-place.mjs';
 
 const E=16,card=(where,level,experts,speed,exchangeMs)=>({where,level,freeBytes:experts*100+50,speed,exchangeMs});
@@ -67,6 +68,9 @@ test('every expert is placed once and the list names each of them',()=>{
   assert.equal(new Set(listed).size,listed.length);
   assert.equal(listed.length+on(where,-1).length,E);
   assert(lines.every(l=>/^3 (hip|sycl)\/0000:..:00\.0 \d+(,\d+)*$/.test(l)));
+  const made={model:'a'.repeat(64),route:'b'.repeat(64)},full=parseExpertList(listFile(where,c,made),E);
+  assert.deepEqual([full.model,full.route,full.lines.flatMap(l=>l.ids)],[made.model,made.route,listed]);
+  assert.throws(()=>listFile(where,c,{model:'latest'}),/SHA-256/);
   const total=judge(sample(),where,c)[0];
   assert(Math.abs(total.ownJobs+total.levels.reduce((s,l)=>s+l.jobs,0)-1)<1e-12);
 });

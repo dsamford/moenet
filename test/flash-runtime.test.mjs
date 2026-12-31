@@ -6,6 +6,8 @@ import {tmpdir} from 'node:os';
 import {execFile} from 'node:child_process';
 import {promisify} from 'node:util';
 import {fileURLToPath} from 'node:url';
+import {flashRouted} from '../runtime/wan/flash-model.mjs';
+import {expertRouteRevision} from '../runtime/wan/flash-pools.mjs';
 import {flashPins} from '../runtime/wan/flash-expert-pins.mjs';
 import {flashDecoderExit} from '../runtime/wan/decoder.mjs';
 import {flashDecoderBinding,flashMemory,flashAllocations,flashInventory,flashRoute,flashStageSpec,checkFlashStage,checkFlashBudget,verifyFlashSite} from '../runtime/wan/flash-runtime.mjs';
@@ -65,11 +67,16 @@ test('Flash accounts for native state and expert buffers on the correct physical
   assert.throws(()=>flashMemory([line],400n,m),/count/);
   assert.throws(()=>flashMemory([header.replace('384','320'),line],400n,m),/expert/);
   assert.throws(()=>flashMemory([line],300n),/allocation/);
-  // An expert list may choose others, but never more, or on another card.
-  const pool='MOENET_EXPERT_HELPER_MEMORY 0000:01:00.0 WEIGHTS '+m.bytes+' SCRATCH 300 HOST 400',at={pci:'0000:01:00.0'};
-  assert.deepEqual(flashMemory([pool,line],400n,m,at),starter);
-  for(const [lines,move,where] of [[[pool,line],m,{pci:'0000:02:00.0'}],[[pool.replace(m.bytes,m.bytes+1),line],m,at],
-    [[header,line],m,at],[[line],m,at],[[pool,line],undefined,at]]) assert.throws(()=>flashMemory(lines,400n,move,where));
+  // An expert list may choose others, but never more, of another block or on another card.
+  const pci='0000:01:00.0',at={block:9,backend:'hip',pci};
+  const chosen='MOENET_EXPERT_PLACED BLOCK 9 TO hip '+pci+' EXPERTS '+m.experts;
+  const pool='MOENET_EXPERT_HELPER_MEMORY hip '+pci+' WEIGHTS '+m.bytes+' SCRATCH 300 HOST 400';
+  assert.deepEqual(flashMemory([chosen,pool,line],400n,m,at),starter);
+  for(const [lines,move,where] of [[[chosen,pool,line],m,{...at,pci:'0000:02:00.0'}],[[chosen,pool.replace(m.bytes,m.bytes+1),line],m,at],
+    [[chosen.replace('BLOCK 9','BLOCK 8'),pool,line],m,at],[[chosen.replace('BLOCK 9','BLOCK 8'),pool,line],m,{...at,block:8}],
+    [[chosen.replace('EXPERTS '+m.experts,'EXPERTS '+(m.experts-1)),pool,line],m,at],[[chosen,pool.replace('hip','sycl'),line],m,at],
+    [[chosen,pool.replace(pci,'0000:02:00.0'),line],m,at],[[chosen,line],m,at],[[pool,line],m,at],[[chosen,chosen,pool,line],m,at],
+    [[header,line],m,at],[[line],m,at],[[chosen,pool,line],undefined,at]]) assert.throws(()=>flashMemory(lines,400n,move,where));
   const local=lab.slice(0,2);
   const stages=local.map(({id},i)=>({id,memory:i?other:starter}));
   const budgets=new Map(local.map(d=>[d.id,d.budgetBytes]));
@@ -102,16 +109,60 @@ test('launch binds Flash layers and the moved suffix to the correct HIP peer',()
   assert.deepEqual(tail.blocks,[46,48,49]);
 });
 
-test('an expert list replaces the planned range but keeps its card',t=>{
-  const before=process.env.MOENET_EXPERT_PLACEMENT;
-  t.after(()=>{if(before===undefined) delete process.env.MOENET_EXPERT_PLACEMENT;else process.env.MOENET_EXPERT_PLACEMENT=before;});
+test('an expert list only chooses the experts of an approved move, and binds everything else',async t=>{
+  const before=process.env.MOENET_EXPERT_PLACEMENT,dir=await mkdtemp(join(tmpdir(),'moenet-list-'));
+  t.after(async()=>{
+    if(before===undefined) delete process.env.MOENET_EXPERT_PLACEMENT;else process.env.MOENET_EXPERT_PLACEMENT=before;
+    await rm(dir,{recursive:true,force:true});
+  });
+  delete process.env.MOENET_EXPERT_PLACEMENT;
   assert.equal(flashStageSpec(plan,session,lab[0],workers,flashPins,'local').placed,undefined);
-  process.env.MOENET_EXPERT_PLACEMENT='/lists/a';
-  const owner=flashStageSpec(plan,session,lab[0],workers,flashPins,'local');
+  const file=join(dir,'a.list'),pci='0000:01:00.0',[m]=plan.expertMoves;
+  assert.deepEqual([plan.expertMoves.length,m.experts,flashRouted[m.layer-1]],[1,128,9]);
+  const ids=Array.from({length:m.experts},(_,i)=>i*4),route=expertRouteRevision(plan,session,'lab',workers);
+  const text=({model=session.manifestSha256,revision=route,block=9,to='hip/'+pci,list=ids}={})=>
+    ['# rarest first','model '+model,'route '+revision,block+' '+to+' '+list.join(',')].join('\n')+'\n';
+  const launch=async(content,device=lab[0],p=plan,s=session)=>{
+    await writeFile(file,content);
+    process.env.MOENET_EXPERT_PLACEMENT=file;
+    return flashStageSpec(p,s,device,workers,flashPins,'local');
+  };
+  const owner=await launch(text());
   assert.equal(owner.env.MNB_HIP_EXPERT_MOVE,undefined);
-  assert.match(owner.env.MOENET_EXPERT_PLACEMENT,/a$/);
-  assert.deepEqual(owner.placed,{pci:'0000:01:00.0'});
-  assert.deepEqual(flashStageSpec(plan,session,lab[1],workers,flashPins,'local').placed,{pci:undefined});
+  assert.equal(owner.env.MOENET_EXPERT_PLACEMENT,file);
+  assert.equal(owner.env.MOENET_EXPERT_ADMISSION,
+    'moenet-expert-admission-v1 '+session.manifestSha256+' '+route+' hip/0000:00:00.0 9 hip/'+pci+' 128 '+ids.join(','));
+  assert.deepEqual([owner.placed.block,owner.placed.pci,owner.placed.experts,owner.placed.bytes],[9,pci,128,m.bytes]);
+  // The helper and all other workers never see the list.
+  for(const d of lab.slice(1)) {
+    const other=await launch(text(),d);
+    assert.deepEqual([other.placed,other.env.MOENET_EXPERT_PLACEMENT,other.env.MOENET_EXPERT_ADMISSION],[undefined,undefined,undefined]);
+  }
+  for(const [content,why] of [
+    // The same number of bytes from a neighbouring block, or from one this card doesn't hold.
+    [text({block:8}),/block 9/],[text({block:4}),/block 9/],[text()+'8 hip/'+pci+' 1\n',/does not split/],
+    [text({model:'0'.repeat(64)}),/another model/],[text().replace(/^model.*\n/m,''),/another model/],
+    [text({revision:'0'.repeat(64)}),/another route/],[text().replace(/^route.*\n/m,''),/another route/],
+    [text({to:'hip/0000:02:00.0'}),/belongs on/],[text({to:'sycl/'+pci}),/belongs on/],[text({to:'hip/0000:00:00.0'}),/belongs on/],
+    [text({list:ids.slice(1)}),/not 127/],[text({list:[...ids,511]}),/not 129/],
+    [text({list:[0,...ids.slice(0,-1)]}),/ascend/],[text({list:[...ids].reverse()}),/ascend/],[text({list:[...ids.slice(0,-1),512]}),/exist/],
+    [text()+'9 hip/'+pci+' 1\n',/named twice/],['',/empty/],['9\n',/expected/]])
+    // Refused for every worker of the machine, so none of them starts.
+    for(const d of lab.slice(0,2)) await assert.rejects(launch(content,d),why);
+  // The roster changed after the list was made: another card, layout, context or split.
+  const swapped=workers.map((w,i)=>i===1?{...w,pci:workers[2].pci}:i===2?{...w,pci:workers[1].pci}:w);
+  assert.notEqual(expertRouteRevision(plan,session,'lab',swapped),route);
+  const fewer=structuredClone(plan);
+  Object.assign(fewer.expertMoves[0],{firstExpert:416,experts:96,bytes:m.bytes/128*96});
+  await assert.rejects(launch(text(),lab[0],fewer),/another route/);
+  await assert.rejects(launch(text(),lab[0],plan,{...session,context:session.context/2}),/another route/);
+  // Without an approved move there is nothing to choose.
+  const none={...structuredClone(plan),expertMoves:[]};
+  await assert.rejects(launch(text({revision:expertRouteRevision(none,session,'lab',workers)}),lab[0],none),/moves no experts/);
+  // Free memory and times may change between two starts of the same layout.
+  const later=structuredClone(plan);
+  for(const d of later.devices) d.budgetBytes-=2**20;
+  assert.equal(expertRouteRevision(later,session,'lab',workers),route);
 });
 
 test('Flash startup refuses stale workers, insufficient memory, wrong card and rollback state',()=>{
