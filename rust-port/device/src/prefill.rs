@@ -241,9 +241,9 @@ pub(super) fn serve(path: &Path) -> Result<()> {
     let start = std::time::Instant::now();
     let borders = plan.borders(family)?;
     let bordered = plan.border.is_some();
-    settings.flags = u32::from(borders.incoming.is_some()) * 64
-        | u32::from(plan.sends()) * 32
-        | u32::from(plan.local_slots) * 128;
+    settings.flags = (u32::from(borders.incoming.is_some()) * 64)
+        | (u32::from(plan.sends()) * 32)
+        | (u32::from(plan.local_slots) * 128);
     let mut files = open_shards(&plan.shards)?;
     eprintln!("authenticated_files_ns,{}", start.elapsed().as_nanos());
     let stage = &plan.stage;

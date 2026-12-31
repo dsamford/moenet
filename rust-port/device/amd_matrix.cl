@@ -1,6 +1,6 @@
 // Native signed INT8 matrix instructions. Each CTA runs four waves, each
-// producing sixteen output columns and at most eight jobs. The same group
-// record can be reused across every expert bank and both projections.
+// producing sixteen output columns. On gfx1201 p[19] == 16 enables both
+// eight-row halves of the WMMA result. All other plans keep eight jobs.
 #if !defined(__gfx906__) && !defined(MN_AMD_RDNA_DOT)
 #if defined(__gfx1200__) || defined(__gfx1201__)
 #define AMD_WMMA4
@@ -25,12 +25,19 @@
 #define AMD_OUTPUT(i) (part * AMD_M_ROWS + (i))
 #endif
 
-static inline uint amd_job(__global const uint *a, uint mode, uint batch,
+static inline uint amd_job(__global const uint *a, uint mode, uint first_job,
                            uint record, uint count, uint i) {
     // Every lane must participate in the matrix instruction. Short batches
     // repeat a valid activation. Only original slots are ever stored.
     uint slot = i < count ? i : 0u;
-    return mode == 0u ? batch * 8u + slot : a[record + 2u + slot];
+    if (mode == 0u) return first_job + slot;
+#if defined(__gfx1201__)
+    // The second group of eight starts after another (expert,count) pair.
+    // Apply the tail substitution above before deciding which group to read.
+    return a[record + 2u + slot + (slot >= 8u ? 2u : 0u)];
+#else
+    return a[record + 2u + slot];
+#endif
 }
 
 MN_ENTRY void matrix_project(__global uint *a, __global const uint *w, mn_parameters params) {
@@ -38,17 +45,38 @@ MN_ENTRY void matrix_project(__global uint *a, __global const uint *w, mn_parame
     uint tid = MN_LANE, gid = (uint)get_group_id(0), dim = MN_WIDTH;
     uint lane = tid & MN_WAVE_MASK, part = lane >> 4, col = lane & 15u;
     uint n = p[5], tiles = (n + 63u) / 64u, batch = gid / tiles, mode = p[8];
+#if defined(__gfx1201__)
+    uint live = p[19] == 16u ? 16u : 8u;
+#else
+    const uint live = 8u;
+#endif
+    uint first_job = batch * live;
+    if (mode == 0u && first_job >= p[13]) return;
     uint record = p[14] + batch * 10u;
-    uint count = mode == 0u ? min(p[13] - batch * 8u, 8u) : a[record + 1u];
+    uint count = mode == 0u ? min(p[13] - first_job, live) : a[record + 1u];
     if (count == 0u) return;
     uint expert = mode == 0u ? 0u : a[record];
     if (expert < p[10] || expert >= p[11]) return;
+#if defined(__gfx1201__)
+    // Only group_prefix/group_scatter produce consecutive same-expert
+    // records. Keep their existing grid, including the zero-count suffix.
+    // Leaders are even relative to the expert, never the global grid.
+    if (mode != 0u && live == 16u) {
+        uint start = a[p[17] + expert];
+        uint rank = batch - start;
+        if (batch < start || (rank & 1u) != 0u) return;
+        uint total = a[p[17] + 512u + expert];
+        uint used = rank * 8u;
+        if (used >= total) return;
+        count = min(16u, total - used);
+    }
+#endif
     uint first = (gid % tiles) * 64u + (tid / (MN_WAVE_MASK + 1u)) * 16u;
     if (first >= n) return;
 
     // A is activation[job,k], B is weight[k,column]. K16 targets use
     // two exact signed integer operations per scale. CDNA3/4 use one K32.
-    uint slot = amd_job(a, mode, batch, record, count, col);
+    uint slot = amd_job(a, mode, first_job, record, count, col);
     uint row = mode == 1u ? slot / 10u : slot;
     uint blocks = p[4] / 32u;
     uint index = (expert - p[10]) * n + min(first + col, n - 1u);
@@ -78,6 +106,18 @@ MN_ENTRY void matrix_project(__global uint *a, __global const uint *w, mn_parame
         uint sub = (part & 1u) * 8u;
 #endif
         float d;
+#if defined(__gfx1201__)
+        if (p[16] != 0u) {
+            // Contiguous wave reads. One 272-byte panel supplies every
+            // K32 code and exponent without widening the stored weights.
+            uint tile = ((index / 16u) * blocks + b) * 68u;
+            uint e = (w[tile + 64u + col / 4u] >> (8u * (col & 3u))) & 255u;
+            d = as_float(e < 2u ? 2097152u << e : (e - 1u) << 23);
+            uint2 pair = vload2(lane, w + tile);
+            weights = as_int2((uint2)(AMD_MX(pair.x), AMD_MX(pair.y)));
+            upper = as_int2((uint2)(AMD_MX(pair.x >> 4), AMD_MX(pair.y >> 4)));
+        } else
+#endif
         if (p[7] == 39u) {
             uint off = addr * 17u;
             uint e = AMD_WORD(off) & 255u;
@@ -167,8 +207,20 @@ MN_ENTRY void matrix_project(__global uint *a, __global const uint *w, mn_parame
 #pragma unroll
     for (uint i = 0; i < AMD_M_ROWS; ++i) {
         uint job = AMD_OUTPUT(i);
+#if defined(__gfx1201__)
+        // Lanes 0..15 already hold the original flattened jobs. Reuse them
+        // instead of reading eight record entries per lane after the dot.
+        // Shuffle before the store mask so edge columns still participate.
+        uint reuse = mode != 0u && live == 16u;
+        uint shuffled = reuse ?
+            as_uint(__builtin_amdgcn_ds_bpermute(job * 4u, as_int(slot))) : 0u;
+#endif
         if (job < count && first + col < n) {
-            uint dst = amd_job(a, mode, batch, record, count, job);
+#if defined(__gfx1201__)
+            uint dst = reuse ? shuffled : amd_job(a, mode, first_job, record, count, job);
+#else
+            uint dst = amd_job(a, mode, first_job, record, count, job);
+#endif
             float value = p[12] == 0u ? accum[i] : mn_act(accum[i]);
             a[p[1] + dst * p[6] + first + col] = as_uint(value);
         }

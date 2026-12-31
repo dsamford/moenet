@@ -216,6 +216,8 @@ fn native_resident_experts() -> Result<()> {
         arena,
         dummy,
         s,
+        #[cfg(feature = "qualification")]
+        taps: None,
         ggml: false,
         dispatches: 0,
         matrix: false,

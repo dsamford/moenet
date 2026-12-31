@@ -140,6 +140,8 @@ impl Stage {
 #[serde(deny_unknown_fields)]
 pub struct Helper {
     #[serde(default)]
+    tensor_parallel: bool,
+    #[serde(default)]
     transfer: split::Transfer,
     device: Card,
     blocks: BTreeMap<usize, Vec<usize>>,
@@ -183,6 +185,7 @@ struct Bank {
     end: u32,
 }
 struct Matrix {
+    amd_packed: bool,
     k: u32,
     n: u32,
     kind: u32,
@@ -191,6 +194,7 @@ struct Matrix {
 struct Layer {
     block: Block,
     split: Option<Split>,
+    parallel: Option<split::Parallel>,
     resident: Option<resident::Resident>,
     persistent: [u32; 3],
     vectors: BTreeMap<&'static str, u32>,
@@ -315,6 +319,7 @@ fn layout_for(
         layers.push(Layer {
             block,
             split: None,
+            parallel: None,
             resident: None,
             persistent,
             vectors,
@@ -355,6 +360,9 @@ fn plan_segment(
     for layer in &mut owner.layers {
         let b = layer.block.id;
         layer.split = splits.remove(&b);
+        if !edges.sends(b) {
+            layer.parallel = split::Parallel::plan(&stage.helpers)?;
+        }
         for t in edges.shapes(&f.config(), layer.block)? {
             if !t.linear {
                 continue;
@@ -368,6 +376,11 @@ fn plan_segment(
             dtype(file.tensor_shape(&name)?.0)?;
             if !size.is_multiple_of(t.m as u64) || !(size / t.m as u64).is_multiple_of(4) {
                 return Err("invalid native weight alignment".into());
+            }
+            if let Some(p) = &layer.parallel {
+                if p.charge(&t, size, &mut bytes)? {
+                    continue;
+                }
             }
             if t.m == 512 {
                 if let Some(split) = &layer.split {
@@ -436,6 +449,8 @@ fn all_finite(x: &[f32]) -> bool {
 }
 
 struct Engine {
+    #[cfg(feature = "qualification")]
+    taps: Option<Vec<draft::speculate::Tap>>,
     gpu: Gpu,
     arena: u32,
     dummy: u32,
@@ -476,6 +491,8 @@ impl Engine {
             arena,
             dummy,
             s: plan.s,
+            #[cfg(feature = "qualification")]
+            taps: None,
             ggml: false,
             dispatches: 0,
             matrix,
@@ -499,6 +516,7 @@ impl Engine {
             .map_err(|_| "oversized matrix count")?;
         let transfer = resident::Upload::new(self, t, kind, size, false)?;
         let mut m = Matrix {
+            amd_packed: transfer.amd_packed(),
             k: t.k as u32,
             n: t.n as u32,
             kind,
@@ -510,7 +528,14 @@ impl Engine {
                 bank_chunk(size as u64, total - first, self.gpu.max_allocation() as u64)
                     .ok_or("unsupported allocation or alignment")?;
             let end = first + count;
-            let buffer = self.gpu.alloc_weight(n as usize)?;
+            // A device repack writes the final allocation by kernel.
+            // Use an initialized buffer to preserve the driver's full
+            // contiguous host-write rule for ordinary static allocations.
+            let buffer = if m.amd_packed {
+                self.gpu.alloc(n as usize)?
+            } else {
+                self.gpu.alloc_weight(n as usize)?
+            };
             let mut written = 0;
             let mut upload = |offset: usize, source: &[u8]| -> Result<()> {
                 let next = upload_bounds::bank_advance(n as usize, written, offset, source.len())
@@ -678,6 +703,12 @@ impl Segment {
                         continue;
                     }
                 }
+                if let Some(p) = &mut layer.parallel {
+                    if let Some(local) = p.upload(&mut engines, &t, kind, data)? {
+                        layer.matrices.insert(t.name, local);
+                        continue;
+                    }
+                }
                 layer
                     .matrices
                     .insert(t.name, engines[0].upload(&t, kind, data, None)?);
@@ -738,6 +769,9 @@ impl Segment {
             );
         }
         for layer in self.layers.iter().chain(&self.sender) {
+            if let Some(p) = &layer.parallel {
+                p.audit(layer.block.id);
+            }
             if let Some(s) = &layer.split {
                 s.audit(layer.block.id);
             }
@@ -1087,6 +1121,8 @@ mod tests {
             arena,
             dummy,
             s,
+            #[cfg(feature = "qualification")]
+            taps: None,
             ggml: false,
             dispatches: 0,
             matrix: false,

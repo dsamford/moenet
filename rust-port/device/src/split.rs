@@ -1,6 +1,9 @@
 //! Shard whole experts. Keep routing and combination on the owner. Transfer
 //! raw bytes only, without re-quantizing intermediate values on the CPU.
 use super::*;
+#[path = "tensor.rs"]
+mod tensor;
+pub(super) use tensor::Parallel;
 
 const ABSENT: u32 = u32::MAX;
 const REMOTE: usize = usize::MAX;
@@ -129,7 +132,7 @@ impl Split {
     fn place(helpers: &[Helper], allowed: impl Fn(usize) -> bool) -> Result<BTreeMap<usize, Self>> {
         let mut splits = BTreeMap::new();
         for (i, h) in helpers.iter().enumerate() {
-            if h.blocks.is_empty() {
+            if h.blocks.is_empty() && !h.tensor_parallel {
                 return Err("empty helper plan".into());
             }
             for (&b, ids) in &h.blocks {
@@ -529,6 +532,8 @@ mod tests {
                 arena,
                 dummy,
                 s: plan.s,
+                #[cfg(feature = "qualification")]
+                taps: None,
                 ggml: false,
                 dispatches: 0,
                 matrix: false,

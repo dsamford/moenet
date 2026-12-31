@@ -212,6 +212,24 @@ pub fn verified_rows(draft: &[u32], target: &[u32]) -> (r: Option<usize>)
     Some(matched(prefix,target)+1)
 }
 
+/// DFlash2 verification is limited by its 16-row anchor and mask frame.
+pub fn verified_block(draft: &[u32], target: &[u32]) -> (r: Option<usize>)
+    ensures
+        r.is_some() == (draft.len() <= 15 && 1 <= target.len() <= draft.len() + 1),
+        r.is_some() ==> {
+            let k = r.unwrap() as int;
+            &&& 1 <= k <= target.len()
+            &&& forall|i:int| 0 <= i < k-1 ==> draft@[i] == target@[i]
+            &&& k < target.len() ==> draft@[k-1] != target@[k-1]
+        }
+{
+    if draft.len() > 15 || target.len() == 0 || target.len() > draft.len() + 1 {
+        return None;
+    }
+    let prefix = &draft[..target.len()-1];
+    Some(matched(prefix,target)+1)
+}
+
 // Flash data frames after header/tag and session validation. A rollback
 // moves the evaluated end but never reuses a physical sequence number.
 pub struct Cursor {

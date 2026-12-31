@@ -66,6 +66,90 @@ pub fn matrix_grid(n:u32,jobs:u32,mode:u32,columns:u32,threads:u32) -> (out:Opti
     work_grid(n,batches,columns,threads)
 }
 
+/// gfx1201 wave32 uses both register halves. One workgroup issues
+/// four independent 16x16 tiles over 64 output columns.
+#[allow(clippy::manual_div_ceil)]
+pub fn wmma16_grid(n:u32, jobs:u32) -> (out:Option<u32>)
+    ensures ({
+        let batches=(jobs as int+15)/16;
+        &&& out.is_some() == (1<=jobs<=4096 && grid_ok(n as int,batches,64,128))
+        &&& out.is_some() ==> covers_grid(n as int,batches,64,128,out.unwrap() as int)
+        &&& out.is_some() ==> (batches-1)*16 < jobs <= batches*16
+    }),
+{
+    if jobs==0 || jobs>4096 {return None;}
+    work_grid(n,(jobs+15)/16,64,128)
+}
+
+/// Two independent accumulator sets may share a single 16-column
+/// weight panel. The group count covers the tail without padding reads.
+#[allow(clippy::manual_div_ceil,clippy::manual_is_multiple_of)]
+pub fn packed_grid(n:u32, rows:u32, reuse:bool) -> (out:Option<u32>)
+    ensures ({
+        let batches=if reuse {(rows as int+31)/32} else {(rows as int+15)/16};
+        &&& out.is_some() == (n%16==0 && 1<=rows<=4096 && grid_ok(n as int,batches,64,128))
+        &&& out.is_some() ==> covers_grid(n as int,batches,64,128,out.unwrap() as int)
+        &&& out.is_some() && reuse ==> (batches-1)*32 < rows <= batches*32
+        &&& out.is_some() && !reuse ==> (batches-1)*16 < rows <= batches*16
+    }),
+{
+    if n%16!=0 || rows==0 || rows>4096 {return None;}
+    if reuse { work_grid(n,(rows+31)/32,64,128) } else { wmma16_grid(n,rows) }
+}
+
+/// Every Q8 code byte is recovered by the same column and K position
+/// the WMMA reader uses. The 16 half scales occupy the disjoint suffix.
+pub proof fn q8_panel(col:int,k:int)
+    requires 0<=col<16, 0<=k<32,
+    ensures ({
+        let lane=col+16*((k/8)%2);
+        let addr=(k/16)*256+lane*8+k%8;
+        let word=addr/4;
+        &&& 0<=lane<32 && 0<=addr<512<=512+2*col<544
+        &&& (word/2)%16==col
+        &&& (word/64)*16+((word/2)%32)/16*8+(word%2)*4+addr%4==k
+        &&& ((512+2*col)/4-128)*2+col%2==col
+    }),
+{
+    if k<8 {} else if k<16 {} else if k<24 {} else {}
+}
+
+/// Low and high MXFP4 codes share a byte. Its lane and K16
+/// position remain recoverable, independently of the sign nibble.
+pub proof fn mx_panel(col:int, k:int)
+    requires 0<=col<16, 0<=k<32,
+    ensures ({
+        let addr=(k%16)/8*128 + col*8 + k%8;
+        &&& 0<=addr<256<=256+col<272
+        &&& (addr/8)%16==col
+        &&& addr/128*8 + addr%8 + k/16*16==k
+        &&& ((256+col)/4-64)*4+col%4==col
+    }),
+{
+    if k<8 {} else if k<16 {} else if k<24 {} else {}
+}
+
+/// A live expert rank belongs to an even *relative* record. Prove
+/// the paired read stays in this expert's own records, including tails.
+pub proof fn wmma16_pair(first:int, total:int, rank:int, records:int)
+    requires
+        0<=rank<total<=40960,
+        0<=first, first+(total+7)/8<=records<=5568,
+    ensures ({
+        let leader=first+2*(rank/16);
+        let slot=rank%16;
+        let addr=leader*10+2+slot+(if slot>=8 {2int} else {0int});
+        &&& first<=leader<first+(total+7)/8
+        &&& (leader-first)%2==0
+        &&& (leader-first)*8+slot==rank
+        &&& slot<total-(leader-first)*8
+        &&& addr==(first+rank/8)*10+2+rank%8
+        &&& first*10+2<=addr<(first+(total+7)/8)*10<=records*10
+    }),
+{
+    if rank%16>=8 {} else {}
+}
+
 pub open spec fn record_limit(jobs:int,experts:int) -> int {
     let padded = (jobs + 7*experts)/8;
     if jobs < padded {jobs} else {padded}

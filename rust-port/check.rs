@@ -1052,6 +1052,16 @@ fn check_attention() {
 }
 
 fn check_prompt_groups() {
+    for rows in 1..=4096u32 {
+        for n in [16u32,48,64,80,3072,5632,262144] {
+            for reuse in [false,true] {
+                let span = if reuse {32} else {16};
+                assert_eq!(matrix_bounds::packed_grid(n,rows,reuse),Some(n.div_ceil(64)*rows.div_ceil(span)));
+            }
+        }
+    }
+    assert!(matrix_bounds::packed_grid(15,16,true).is_none());
+    assert!(matrix_bounds::packed_grid(64,4097,false).is_none());
     use matrix_bounds::{grouped_grid,grouped_layout,grouped_limit,matrix_grid};
     let mut grids=0;
     let mut rejected=0;

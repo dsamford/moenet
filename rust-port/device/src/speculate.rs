@@ -1,0 +1,227 @@
+//! Local speculative coordination for the qualification generator. The
+//! target owns every emitted decision, including corrections and EOG.
+use super::*;
+pub(crate) type Tap = (usize, usize, Vec<f32>);
+pub(crate) const BLOCKS: [usize; 4] = [3, 12, 22, 32];
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct Options {
+    #[serde(default)]
+    strategy: Strategy,
+    #[serde(default)]
+    checkpoint: PathBuf,
+    dflash2: Option<PathBuf>,
+    device: Card,
+    depth: u32,
+}
+
+pub(crate) struct Coordinator {
+    active: Active,
+    width: usize,
+    depth: u32,
+    guesses: usize,
+    accepted: usize,
+    rounds: usize,
+    rollback: usize,
+    nanos: u64,
+}
+
+impl Coordinator {
+    pub(crate) fn open(
+        o: Options,
+        family: Family,
+        files: &mut [Gguf],
+        stages: &mut [Segment],
+        capacity: usize,
+        tile: u32,
+    ) -> Result<Self> {
+        if !(1..=7).contains(&o.depth) || !matches!(tile, 16 | 64 | 128 | 256) {
+            return Err("use depth 1..7 and 16/64/128/256 target rows".into());
+        }
+        let mut p = Plan {
+            family: String::new(),
+            strategy: o.strategy,
+            checkpoint: o.checkpoint,
+            dflash2: o.dflash2.map(|checkpoint| dflash::Model {
+                checkpoint,
+                target: vec![],
+            }),
+            device: o.device,
+            capacity: u32::try_from(capacity).map_err(|_| "invalid draft capacity")?,
+            ggml: false,
+            fork_native_q8: false,
+            state_digest: false,
+            pipeline: None,
+            prompt_rows: tile,
+            helpers: vec![],
+            rounds: vec![],
+        };
+        p.select(family)?;
+        let active = if p.strategy == Strategy::Dflash2 {
+            for s in stages {
+                s.ctx.taps = Some(vec![]);
+            }
+            let path = &p.dflash2.as_ref().ok_or("missing DFlash2 file")?.checkpoint;
+            Active::Dflash(Box::new(dflash::Session::load(&p, path, files)?))
+        } else {
+            Active::open(family, &p)?
+        };
+        Ok(Self {
+            active,
+            width: p.width(family),
+            depth: o.depth,
+            guesses: 0,
+            accepted: 0,
+            rounds: 0,
+            rollback: 0,
+            nanos: 0,
+        })
+    }
+
+    /// Called with exactly the prefix retained by every target stage.
+    pub(crate) fn commit(
+        &mut self,
+        stages: &mut [Segment],
+        tokens: &[u32],
+        last: Vec<f32>,
+        pending: u32,
+        remaining: usize,
+    ) -> Result<Vec<u32>> {
+        let (pos, _, _) = self.active.cursor();
+        if stages
+            .iter()
+            .any(|s| s.window.end as usize != pos as usize + tokens.len())
+        {
+            return Err("draft and target cursors differ".into());
+        }
+        let states = if self.width == dflash::FEATURES {
+            let parts = stages
+                .iter_mut()
+                .flat_map(|s| s.ctx.taps.iter_mut().flat_map(|v| v.drain(..)));
+            combine(parts, pos as usize, tokens.len(), &last)?
+        } else {
+            last
+        };
+        let depth = self.depth.min(remaining.saturating_sub(1) as u32);
+        let result = self.active.round(&Round {
+            tokens: tokens.to_vec(),
+            states,
+            pending,
+            depth,
+        })?;
+        self.nanos += result["timing_ns"].as_u64().ok_or("invalid draft timing")?;
+        let proposal = self.active.cursor().2.ok_or("missing proposal")?;
+        if proposal.tokens.len() != depth as usize {
+            return Err("incorrect proposal depth".into());
+        }
+        Ok(proposal.tokens.clone())
+    }
+    pub(crate) fn verify(
+        &mut self,
+        stages: &mut [Segment],
+        proposal: &[u32],
+        target: &[u32],
+        pos: usize,
+    ) -> Result<usize> {
+        let keep = moenet_reference::verified_rows(proposal, target)
+            .ok_or("invalid target verification")?;
+        let rewind = proposal.len() + 1 - keep;
+        if rewind > 0 {
+            for stage in stages {
+                stage.rollback(pos + keep)?;
+            }
+        }
+        self.rounds += 1;
+        self.guesses += proposal.len();
+        // A matching EOG can stop verification before a bonus row.
+        self.accepted += proposal
+            .iter()
+            .zip(target)
+            .take_while(|(a, b)| a == b)
+            .count();
+        self.rollback += rewind;
+        Ok(keep)
+    }
+    pub(crate) fn report(&self) -> Value {
+        let bytes = match &self.active {
+            Active::Mtp(s) => s.device_bytes,
+            Active::Dflash(s) => s.device_bytes,
+        };
+        json!({"draft_device_bytes_upper_bound":bytes,"drafter":if self.width==dflash::FEATURES{"dflash2"}else{"mtp"},"depth":self.depth,"guesses":self.guesses,"accepted":self.accepted,"rounds":self.rounds,"rewound":self.rollback,"draft_ns":self.nanos})
+    }
+}
+
+fn combine(
+    parts: impl Iterator<Item = Tap>,
+    pos: usize,
+    n: usize,
+    last: &[f32],
+) -> Result<Vec<f32>> {
+    if n == 0 || n > 256 || last.len() != n * 3072 {
+        return Err("invalid final readout".into());
+    }
+    let mut states = vec![f32::NAN; n * dflash::FEATURES];
+    for (i, x) in last.chunks_exact(3072).enumerate() {
+        let end = (i + 1) * dflash::FEATURES;
+        states[end - 3072..end].copy_from_slice(x);
+    }
+    for (block, at, data) in parts {
+        let slot = BLOCKS
+            .iter()
+            .position(|&b| b == block)
+            .ok_or("invalid readout layer")?;
+        if at < pos || !data.len().is_multiple_of(3072) {
+            return Err("invalid readout extent".into());
+        }
+        for (i, x) in data.chunks_exact(3072).enumerate() {
+            let row = at - pos + i;
+            if row >= n {
+                break;
+            } // rejected target suffix
+            let base = row * dflash::FEATURES + slot * 3072;
+            if !states[base].is_nan() {
+                return Err("duplicate readout".into());
+            }
+            states[base..base + 3072].copy_from_slice(x);
+        }
+    }
+    if !all_finite(&states) {
+        return Err("missing or invalid DFlash2 target readouts".into());
+    }
+    Ok(states)
+}
+
+#[test]
+fn nano_normalized_mixer_readouts_follow_the_flattened_target() {
+    let mut sublayers = 0;
+    let mut offsets = vec![];
+    for i in 0..Family::Nano.blocks() {
+        if BLOCKS.contains(&i) {
+            offsets.push(sublayers);
+        }
+        sublayers += 1 + usize::from(Family::Nano.block(i).unwrap().ffn != Ffn::None);
+    }
+    offsets.push(sublayers);
+    assert_eq!(offsets, [5, 21, 39, 57, 72]);
+}
+#[test]
+fn assemble_taps_across_stages_and_discard_rejected_rows() {
+    let mut parts = vec![];
+    for b in BLOCKS.into_iter().rev() {
+        parts.push((b, 21, vec![b as f32; 3072 * 4]));
+        parts.push((b, 20, vec![1.; 3072]));
+    }
+    let last = vec![2.; 6144];
+    let combined = combine(parts.clone().into_iter(), 20, 2, &last).unwrap();
+    assert_eq!(combined.len(), 2 * dflash::FEATURES);
+    for (i, b) in BLOCKS.iter().enumerate() {
+        assert_eq!(combined[3072 * i], 1.);
+        assert_eq!(combined[3072 * i + dflash::FEATURES], *b as f32);
+    }
+    assert_eq!(combined.last(), Some(&2.));
+    parts.push(parts[0].clone());
+    assert!(combine(parts.clone().into_iter(), 20, 2, &last).is_err());
+    parts.truncate(7);
+    assert!(combine(parts.into_iter(), 20, 2, &last).is_err());
+}
