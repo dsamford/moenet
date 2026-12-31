@@ -5,6 +5,7 @@
 #include "gguf.hpp"
 #include "library.hpp"
 #include "expert-stats.hpp"
+#include "expert-pool.hpp"
 #include <chrono>
 #include <cmath>
 #include <cstdio>
@@ -131,7 +132,7 @@ struct Options {
     std::string backend="cpu",path,input,dump,options;
     std::vector<std::string> gguf;
     int device=0,first=-1,last=-1,rows=16,total=256,threads=0;
-    bool full=true,speed=true,segment_only=false,layer_time=false,flash=false,check_stats=false;
+    bool full=true,speed=true,segment_only=false,layer_time=false,flash=false,check_stats=false,check_pool=false;
 };
 
 struct Check {
@@ -199,9 +200,13 @@ struct Check {
         return x;
     }
 
-    void load(mnb::Session &s,const mnb_segment_desc &part) {
+    void load(mnb::Session &s,const mnb_segment_desc &part,mnb::ResidentPool *pool=nullptr) {
         s.create(part);
-        const auto add=[&](const mnb_tensor &t) {s.ok(s.lib.segment_tensor(s.seg,&t));};
+        if(pool) pool->install(s,part,part.layers[0].block,256,"synthetic");
+        const auto add=[&](const mnb_tensor &t) {
+            if(pool) pool->upload(t);
+            s.ok(s.lib.segment_tensor(s.seg,&t));
+        };
         if(!views.empty()) mnb::each_tensor(views,part,add);
         else for(uint32_t i=0;i<part.n_layers;i++) {
             const int32_t block=part.layers[i].block;
@@ -918,12 +923,12 @@ struct Check {
     // remains armed afterwards, so this must be the final use of this segment.
     void observed_segment(const mnb::Session &dev,const Row &in,const Row &plain) {
         const auto read=lib->expert_read_v2;
-        const char *file=std::getenv("MNB_EXPERT_FILE");
+        const char *file=std::getenv("MNB_EXPERT_FILE"),*flag=std::getenv("MOENET_EXPERT_OVERLAP");
         require(file && *file && read,"expert stats require MNB_EXPERT_FILE and a supporting backend");
         const auto info=mnb::query(*lib,device);
         const char *pairs=std::getenv("MNB_EXPERT_PAIRS");
         mnb::ExpertStats stats(file,o.flash?"synthetic-flash":"synthetic-nano",o.backend,
-            info.arch,lib->path(dev.dev),o.device,false,
+            info.arch,lib->path(dev.dev),o.device,flag && !std::strcmp(flag,"1"),
             -1,0,-1,int(d.max_rollback),false,!pairs || std::strcmp(pairs,"0"));
         seen_ids.clear();
         for(const auto &l:layers) if(l.ffn==MNB_FFN_ROUTED) seen_ids.emplace(l.block,Ids{});
@@ -1030,7 +1035,46 @@ struct Check {
         return 0;
     }
 
+    // Exercise both halves of the actual pool ABI on a single card.
+    // This is a kernel check, not evidence of cross-device performance.
+    void pool_check() {
+        // Not pool_capable(): a card before Ampere can be tested here, although its worker doesn't offer this yet.
+        require(lib->has_pool() && lib->place_experts_v1,"missing expert pool ABI");
+        d.layers=&layers.at(1); d.n_layers=1; d.experts=512; d.capacity=256;
+        std::printf("single-device pool check: two sessions, 512 experts, first helper ID 256, %u x %u, top %u\n",
+                    d.latent,d.expert_width,d.experts_used);
+        mnb::ResidentPool pool;
+        mnb::Session dev(*lib,device,o.path.c_str(),o.threads);
+        load(dev,d);
+        const auto whole=dev.memory();
+        const auto expected=run(dev,0,64,16);
+        require(std::all_of(expected.begin(),expected.end(),[](float x){return std::isfinite(x);}),"non-finite unsplit output");
+        dev.drop();
+        pool.session=std::make_unique<mnb::Session>(*lib,device,o.path.c_str(),o.threads);
+        load(dev,d,&pool);
+        mnb_memory moved{}; moved.struct_size=sizeof(moved);
+        pool.memory(moved);
+        require(moved.weights==2ull*256*d.latent*d.expert_width/32*17 && !moved.state &&
+                moved.scratch>0 && moved.scratch<=16*1024*1024 && dev.memory().weights+moved.weights==whole.weights,
+                "pool accounting mismatch");
+        std::printf("helper weights %llu bytes, scratch %llu bytes\n",
+                    static_cast<unsigned long long>(moved.weights),static_cast<unsigned long long>(moved.scratch));
+        dev.ok(lib->segment_warm(dev.seg));
+        pool.helpers.measure=true;
+        for(const auto n:{16u,8u,5u,4u,1u})
+            same("whole vs split, rows "+std::to_string(n),run(dev,0,64,n),expected);
+        uint64_t jobs=0,total=0;
+        for(const auto &b:pool.helpers.batches) {jobs+=b.jobs; total+=b.rows*d.experts_used;}
+        require(total==5*64*d.experts_used && jobs>0 && jobs<total,"did not exercise both partitions");
+        std::printf("helper jobs %llu of %llu\n",static_cast<unsigned long long>(jobs),static_cast<unsigned long long>(total));
+        pool.helpers.measure=false;
+        rollback(dev);
+    }
+
     int main() {
+        if(o.check_pool) require(o.full && !o.layer_time && !o.check_stats && !o.segment_only && o.gguf.empty() &&
+            o.input.empty() && o.dump.empty() && o.options.empty() && mnb::pool_path(o.backend,o.path),
+            "--check-expert-pool needs one native int8 backend/path and generated full-sized tensors");
         if(o.check_stats) require(!o.layer_time && !o.speed && !o.segment_only && o.gguf.empty() &&
             (o.backend=="cuda" || o.backend=="hip" || o.backend=="sycl" || o.backend=="metal" || o.backend=="cpu") && ((o.backend!="cpu" && o.path=="matrix") ||
             (o.backend=="metal" && o.path=="simd") ||
@@ -1041,6 +1085,9 @@ struct Check {
         require(bool(cpu),"CPU reference: "+cpu.why);
         open_backend();
         if(o.check_stats) {
+            const char *overlap=std::getenv("MOENET_EXPERT_OVERLAP");
+            require(!overlap || std::strcmp(overlap,"1") || o.backend=="cuda" || o.backend=="hip",
+                    "concurrent experts need CUDA or HIP");
             const char *file=std::getenv("MNB_EXPERT_FILE");
             require(file && *file && lib->expert_read_v2,"expert stats require MNB_EXPERT_FILE and a supporting backend");
         }
@@ -1084,6 +1131,11 @@ struct Check {
                     d.latent=1536; d.expert_width=7168;
                 }
             }
+        }
+        if(o.check_pool) {
+            pool_check();
+            std::printf("%s: %zu of %zu checks failed\n",failures?"FAILED":"PASSED",failures,checks);
+            return failures?2:0;
         }
         require(d.max_rows>d.max_rollback,"--rows must be at least 8");
         if(!o.input.empty()) {
@@ -1187,6 +1239,7 @@ int main(int argc,char **argv) {
             else if(a=="--flash") o.flash=true;
             else if(a=="--no-speed") o.speed=false;
             else if(a=="--check-expert-stats") o.check_stats=true;
+            else if(a=="--check-expert-pool") o.check_pool=true;
             else if(a=="--segment-only") o.segment_only=true;
             else if(a=="--layer-time") o.layer_time=true;
             else if(a=="--gguf") o.gguf.push_back(next());
@@ -1207,6 +1260,7 @@ int main(int argc,char **argv) {
                           "  with a model: --gguf FILE (repeatable) --blocks A-B [--input ROWS.bin] [--total N] [--rows N] [--dump PREFIX]\n"
                           "  --segment-only repeats just the last check, which never counts as a pass\n"
                           "  --check-expert-stats checks generated layers with one native int8 --path, --no-speed and MNB_EXPERT_FILE\n"
+                          "  --check-expert-pool compares whole and split 512-expert synthetic layers on one GPU with one int8 --path\n"
                           "  --layer-time only measures the time per routed layer, for the launcher\n"
                           "  --options KEY=VALUE[;KEY=VALUE] goes to the backend, such as kernels=measure on a Mac");
                 return a=="--help"?0:1;

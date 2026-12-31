@@ -9,7 +9,7 @@
 #include <string>
 
 namespace mnc {
-constexpr int WARP_LINES = 1000, WARP_FILES = 3;             // linear.cuh, ops.cuh, fp4.cuh
+constexpr int WARP_LINES = 1000, WARP_FILES = 4;             // linear.cuh, ops.cuh, fp4.cuh, expert-pool.cuh
 __device__ unsigned warp_seen[WARP_FILES * WARP_LINES], warp_broken[WARP_FILES * WARP_LINES];
 __device__ __forceinline__ void warp_check(int at) {
     const unsigned active = __activemask();
@@ -27,7 +27,7 @@ __global__ void warp_mistake(int *out) {
 // Reads the counters and clears them. Empty if all shuffles since the last call had their whole warps.
 inline std::string warp_report(bool seen, cudaStream_t q) {
     static unsigned lines[WARP_FILES * WARP_LINES];
-    static const char *const files[] = {"linear.cuh", "ops.cuh", "fp4.cuh"};
+    static const char *const files[] = {"linear.cuh", "ops.cuh", "fp4.cuh", "expert-pool.cuh"};
     std::string list;
     cudaStreamSynchronize(q);
     if (seen ? cudaMemcpyFromSymbol(lines, warp_seen, sizeof(lines)) : cudaMemcpyFromSymbol(lines, warp_broken, sizeof(lines))) return "cannot read the warp check";
@@ -41,3 +41,4 @@ inline std::string warp_report(bool seen, cudaStream_t q) {
 // A macro is not expanded again inside its own text, so these call the real functions.
 #define __shfl_xor_sync(mask, v, lane) (::mnc::warp_check(MNB_WARP_FILE * ::mnc::WARP_LINES + __LINE__), __shfl_xor_sync(mask, v, lane))
 #define __shfl_sync(mask, v, lane) (::mnc::warp_check(MNB_WARP_FILE * ::mnc::WARP_LINES + __LINE__), __shfl_sync(mask, v, lane))
+#define __ballot_sync(mask, v) (::mnc::warp_check(MNB_WARP_FILE * ::mnc::WARP_LINES + __LINE__), __ballot_sync(mask, v))

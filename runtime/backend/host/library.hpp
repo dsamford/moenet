@@ -55,6 +55,15 @@ struct Library {
     mnb_bind_experts_v1_fn bind_experts_v1=nullptr;
     mnb_expert_memory_v1_fn expert_memory_v1=nullptr;
     mnb_expert_read_v2_fn expert_read_v2=nullptr;
+    mnb_pool_create_v1_fn pool_create_v1=nullptr;
+    mnb_pool_destroy_v1_fn pool_destroy_v1=nullptr;
+    mnb_pool_tensor_v1_fn pool_tensor_v1=nullptr;
+    mnb_pool_start_v1_fn pool_start_v1=nullptr;
+    mnb_pool_finish_v1_fn pool_finish_v1=nullptr;
+    mnb_pool_memory_v1_fn pool_memory_v1=nullptr;
+    mnb_place_experts_v1_fn place_experts_v1=nullptr;
+    mnb_place_times_v1_fn place_times_v1=nullptr;
+    bool has_pool() const {return pool_create_v1 && pool_destroy_v1 && pool_tensor_v1 && pool_start_v1 && pool_finish_v1 && pool_memory_v1 && device_location;}
     std::string why; // the reason when it did not load
 
     explicit Library(const std::string &name) {
@@ -86,6 +95,14 @@ struct Library {
         bind_experts_v1=reinterpret_cast<mnb_bind_experts_v1_fn>(find("mnb_bind_experts_v1"));
         expert_memory_v1=reinterpret_cast<mnb_expert_memory_v1_fn>(find("mnb_expert_memory_v1"));
         expert_read_v2=reinterpret_cast<mnb_expert_read_v2_fn>(find("mnb_expert_read_v2"));
+        pool_create_v1=reinterpret_cast<mnb_pool_create_v1_fn>(find("mnb_pool_create_v1"));
+        pool_destroy_v1=reinterpret_cast<mnb_pool_destroy_v1_fn>(find("mnb_pool_destroy_v1"));
+        pool_tensor_v1=reinterpret_cast<mnb_pool_tensor_v1_fn>(find("mnb_pool_tensor_v1"));
+        pool_start_v1=reinterpret_cast<mnb_pool_start_v1_fn>(find("mnb_pool_start_v1"));
+        pool_finish_v1=reinterpret_cast<mnb_pool_finish_v1_fn>(find("mnb_pool_finish_v1"));
+        pool_memory_v1=reinterpret_cast<mnb_pool_memory_v1_fn>(find("mnb_pool_memory_v1"));
+        place_experts_v1=reinterpret_cast<mnb_place_experts_v1_fn>(find("mnb_place_experts_v1"));
+        place_times_v1=reinterpret_cast<mnb_place_times_v1_fn>(find("mnb_place_times_v1"));
         if(abi_version()!=MNB_ABI_VERSION) why="wrong interface version";
         else if(name!=backend_name()) why="wrong library";
     }

@@ -16,11 +16,13 @@ import {setupMain} from './gpu-setup.mjs';
 import {defaultGpuPipeline} from '../runtime/wan/lanes.mjs';
 import {runSite} from './gpu-sites.mjs';
 import {layerHelp,layersMain} from './gpu-layers.mjs';
-import {reportMain} from './gpu-report.mjs';
+import {reportFiles,reportMain} from './gpu-report.mjs';
+import {expertsMain} from './expert-report.mjs';
 import {defaultGpuPolicy,gpuDraftSelection} from './gpu-plan.mjs';
 
 const help=[
   'Moenet GPU trial. Use moenet.cmd on Windows or ./moenet on Linux.',
+  '  experts [RUN_REPORT.json] [--state DIR] [--json] shows private expert totals for the coordinator request.',
   '  --server --bind IP [--port N] [--profile iq2|mxfp4|mxfp4-q8] [--model-dir DIR] [--head FILE] [--coordinator-device Vulkan0]',
   '  flash connect --site NAME --model-dir DIR [--peer-links] | flash auto LOCAL.json --settings POLICY.json --out REPORT.json [--wait]',
   '  flash --help | flash run ROUTE.json LOCAL.json --out NEW_REPORT.json [--state DIR] [--wait | --once] [--peer-links]',
@@ -33,6 +35,7 @@ const help=[
   '  --resident checks both sites between runs and reloads if the layer split needs to change. Use release CODE or wait 5 minutes idle.',
   '  Fully native sites automatically time each GPU at 8 and 16 rows and cache the results in --state.',
   '  --server and fixed --worker can override ms per layer for all local GPUs, e.g. --layer-ms Vulkan0=1.38:1.8 for 8:16 rows.',
+  '  --server --resident-experts FILE reads private Nano/Flash hardware and profile settings at startup for automatic placement.',
   '  --server, --join, --worker accept --vram-limit Vulkan0=23GB,Vulkan1=24GiB',
   '  --server, --join, --worker accept --backend vulkan|native and --experts int8|nvfp4, or a list such as Vulkan0=native,Vulkan1=vulkan.',
   '  Each site chooses for its own GPUs at every start. Vulkan is the default and required for iq2. A Mac is a worker only and always uses Metal.',
@@ -119,7 +122,8 @@ async function main([command,...args]) {
   }
   const commands={
     report:['state','compare','json'],
-    '--server':['peer-links','layer-ms','wan-format','lan-format','bind-internal','bind-external','local-peer','internet-peer','no-report','backend','experts','bind','port','profile','vram-limit','model-dir','head','windows-device','state'],
+    experts:['state','json'],
+    '--server':['resident-experts','peer-links','layer-ms','wan-format','lan-format','bind-internal','bind-external','local-peer','internet-peer','no-report','backend','experts','bind','port','profile','vram-limit','model-dir','head','windows-device','state'],
     '--join':['enroll-only','peer-links','peer-address','peer-listen','bind-internal','bind-external','local-peer','internet-peer','no-report','backend','experts','port','hostname','pin','linux-devices','profile','vram-limit','model-dir','state','layers','sync-only','allow-inference'],
     '--worker':['peer-links','peer-address','peer-listen','auto-gpus','layers','bind-internal','bind-external','local-peer','internet-peer','no-report','backend','experts','tail','full-cache','resident','cache-only','layer-ms','profile','vram-limit','model-dir','state','sync-only','allow-inference'],
     run:['wan-format','lan-format','return','tokens','output-tokens','extended-handover','replay-prefix','out','reference','pipeline','rows','draft','warm-up','no-warm-up','with','without','state'],watch:['state'],list:['state'],stop:['state'],
@@ -127,7 +131,7 @@ async function main([command,...args]) {
     check:['config','tokens','output-tokens','pipeline','rows','draft'],describe:['config','tokens','output-tokens','pipeline','rows','draft'],execute:['config','tokens','output-tokens','out','reference','pipeline','rows','draft','warm-up','no-warm-up']
   };
   if(!Object.hasOwn(commands,command)) throw Error('Unknown command. Run --help');
-  const files=command==='report',positional=files||['--join','release','approve','deny','revoke','run'].includes(command);
+  const files=command==='report',positional=files||['experts','--join','release','approve','deny','revoke','run'].includes(command);
   const options=Object.fromEntries(commands[command].map(k=>[k,{type:['enroll-only','auto-gpus','peer-links','extended-handover','tail','full-cache','sync-only','allow-inference','warm-up','no-warm-up','cache-only','resident','no-report','compare','json'].includes(k)?'boolean':'string',multiple:['local-peer','internet-peer','with','without'].includes(k)}]));
   // The older names stand for the two roles, not for an operating system.
   for(const [alias,key] of Object.entries(roleNames)) if(options[key]) options[alias]=options[key];
@@ -136,6 +140,11 @@ async function main([command,...args]) {
     if(v[key]!==undefined) throw Error('--'+alias+' is another name for --'+key+'. Use one of them');
     v[key]=v[alias];
     delete v[alias];
+  }
+  if(command==='experts') {
+    if(positionals.length>1) throw Error('Specify one coordinator run report');
+    const file=positionals.length?resolve(positionals[0]):(await reportFiles(join(resolve(v.state??defaultState),'reports'))).at(-1);
+    return console.log(await expertsMain({file,json:v.json}));
   }
   if(files) return console.log(await reportMain({files:positionals.map(f=>resolve(f)),dir:join(resolve(v.state??defaultState),'reports'),json:v.json,compare:v.compare}));
   // A run without a code chooses among all ready machines.

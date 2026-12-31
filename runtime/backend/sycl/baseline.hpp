@@ -116,6 +116,7 @@ inline void product(queue &q, mat w, uint32_t n0, uint32_t n, acts a, uint32_t r
 }
 
 // Pair i multiplies expert ids[i] with input row i / share.
+template <bool placed = false>
 inline void expert_product(queue &q, experts w, const uint32_t *ids, uint32_t pairs, uint32_t share, acts a, float *y) {
     const uint32_t blocks = w.k / B;
     const size_t code_bytes = w.code_bytes();
@@ -123,6 +124,9 @@ inline void expert_product(queue &q, experts w, const uint32_t *ids, uint32_t pa
         const uint32_t i = (uint32_t) it.get_global_id(0), n = (uint32_t) it.get_global_id(1), row = i / share;
         const size_t tile = n / w.nt, lane = n % w.nt;
         const uint64_t blob = w.table[ids[i]];
+        // A placed bank has no allocation for a helper's matrices. Initialize
+        // even the intermediate rows since the next quantizer reads them all.
+        if constexpr (placed) if (!blob) { y[(size_t) i * w.n + n] = 0.0f; return; }
         const uint32_t *code = (const uint32_t *) blob + tile * blocks * 4 * w.nt + lane;
         const uint8_t *exps = (const uint8_t *) blob + code_bytes + tile * blocks * w.nt + lane;
         float sum = 0.0f;
