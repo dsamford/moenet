@@ -57,9 +57,11 @@ test('the same block runs on the named card and on the CPU reference',async()=>{
   await assert.rejects(blockTest(card,block,{bin:'/b',run:run(()=>NaN)}),/block 3 differs from the CPU reference by NaN%/);
 });
 
-// A worker that echoes its frames, or misbehaves.
-function worker(behave) {
-  const child=Object.assign(new EventEmitter(),{stdin:new PassThrough(),stdout:new PassThrough(),stderr:new PassThrough(),kill(){this.killed=true;}});
+// A worker that echoes its frames, or misbehaves. It ends with its input, or when it is killed.
+function worker(behave,hangs=false) {
+  const child=Object.assign(new EventEmitter(),{stdin:new PassThrough(),stdout:new PassThrough(),stderr:new PassThrough(),signals:[],
+    kill(signal='SIGTERM'){this.signals.push(signal);if(signal==='SIGKILL') this.emit('close',null);}});
+  child.stdin.once('finish',()=>{child.ended=true;if(!hangs) setImmediate(()=>child.emit('close',0));});
   setImmediate(()=>behave(child));
   return child;
 }
@@ -67,13 +69,16 @@ const ready=child=>{const b=Buffer.alloc(24);b.write('RDG3');child.stdout.write(
 
 test('a worker that hangs, exits or answers wrongly ends the test with a reason',async()=>{
   let child;
-  const run=(behave,limitMs=5000)=>runBlock({exe:'x',args:[],env:{},block:3,limitMs,start:()=>child=worker(behave)});
+  const run=(behave,limitMs=5000,hangs=false)=>runBlock({exe:'x',args:[],env:{},block:3,limitMs,start:()=>child=worker(behave,hangs)});
   const result=await run(c=>{ready(c);c.stdin.pipe(c.stdout);});
   assert.equal(blockError(result,outputs())>0,true);
   assert.deepEqual(result.map(r=>r.length),blockSteps.map(([,rows])=>rows*width));
-  assert.ok(child.killed);
+  assert.ok(child.ended);
+  assert.deepEqual(child.signals,[]);
   await assert.rejects(run(()=>{},20),/no result after 0.02 s/);
-  assert.ok(child.killed);
+  assert.deepEqual(child.signals,[]);
+  await assert.rejects(run(()=>{},20,true),/no result after 0.02 s/);
+  assert.deepEqual(child.signals,['SIGTERM','SIGKILL']);
   await assert.rejects(run(c=>{c.stderr.write('no such device\n');c.stdout.end();setTimeout(()=>c.emit('close',1),5);}),/exit 1\. no such device/);
   await assert.rejects(run(c=>c.stdout.write(Buffer.alloc(24))),/Rebuild/);
 });
