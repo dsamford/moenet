@@ -174,7 +174,7 @@ struct mnb_segment {
     uint64_t U=0; // values of one recurrent row before the convolution
 
     // Scratch. Named by what they hold in a decode.
-    Memory X,a,q,f,y,h,z,low,part,jobs_h,codes,scales,ids,weights,groups,order,given; // see allocate()
+    Memory X,a,q,f,y,h,z,low,part,jobs_h,codes,scales,ids,weights,groups,order,bits,starts,given; // see allocate()
     Memory a_codes,a_scales,q_codes,q_scales,f_codes,f_scales;
     Memory u,m,gate,alpha,beta,o,keys,values,index_keys,iq,iw,score,chosen,counts,logit,share;
     std::unique_ptr<Pinned> host;
@@ -227,7 +227,7 @@ struct mnb_segment {
 
     void bind_peer(mnb_device *other,int32_t block,uint32_t first) {
         need(!ready && !peer && other && other->index!=dev->index && dev->path==other->path,"invalid HIP peer");
-        need(mnb::split_geometry(d,first),"unsupported HIP split geometry");
+        need(mnb::split_geometry(d,first) && uint64_t(d.experts_used)*d.max_rows<=mk::MAX_JOBS,"unsupported HIP split geometry");
         for(const auto &l: L) need(l.w.empty(),"bind the HIP peer before uploading");
         const auto &desc=layer(block).l;
         need(desc.ffn==MNB_FFN_ROUTED,"cannot split a dense layer");
@@ -254,7 +254,7 @@ struct mnb_segment {
         throw std::runtime_error("unknown block");
     }
     std::vector<Memory *> scratch() {
-        return {&X,&a,&q,&f,&y,&h,&z,&low,&a_codes,&a_scales,&q_codes,&q_scales,&f_codes,&f_scales,&part,&jobs_h,&codes,&scales,&ids,&weights,&groups,&order,&given,
+        return {&X,&a,&q,&f,&y,&h,&z,&low,&a_codes,&a_scales,&q_codes,&q_scales,&f_codes,&f_scales,&part,&jobs_h,&codes,&scales,&ids,&weights,&groups,&order,&bits,&starts,&given,
                 &u,&m,&gate,&alpha,&beta,&o,&keys,&values,&index_keys,&iq,&iw,&score,&chosen,&counts,&logit,&share};
     }
 
@@ -305,6 +305,7 @@ struct mnb_segment {
             // In parallel mode reuse the dead router logits for latent_up.
             z=Memory(T*std::max({d.latent,d.experts,lane?d.width:0u})*4); part=Memory(J*d.latent*4); jobs_h=Memory(J*d.expert_width*4);
             ids=Memory(J*4); weights=Memory(J*4); order=Memory(J*4); groups=Memory(groups_bytes(J));
+            if(J>mk::MAX_JOBS) {bits=Memory(uint64_t(d.experts)*((T+31)/32)*4); starts=Memory(uint64_t(d.experts)*4);}
         }
         if(recurrent) {
             const uint64_t H=d.rnn_heads,V=d.rnn_value;
@@ -488,6 +489,18 @@ struct mnb_segment {
         linear(rows,{{&w,z.f(),w.n,x,{}}});
         launch(mk::router_kernel,dim3(rows),256,z.f(),l.f("exp_probs_b.bias"),ids.as<int32_t>(),weights.f(),d.experts,d.experts_used,d.expert_scale,(d.parts & MNB_PART_LOGIT_ROUTER_V1)!=0);
     }
+    // Jobs sorted by expert, for products that read each expert's weights once per group.
+    void group(uint32_t jobs,uint32_t N) const {
+        if(jobs<=mk::MAX_JOBS) {
+            launch(mk::group_kernel,dim3(1),256,ids.as<int32_t>(),groups.as<mk::Groups>(),order.as<int32_t>(),jobs);
+            return;
+        }
+        const uint32_t words=(jobs/N+31)/32;
+        hip(hipMemsetAsync(bits.p,0,uint64_t(d.experts)*words*4,queue()),"cannot clear expert marks");
+        launch(mk::mark_kernel,blocks(jobs),256,ids.as<int32_t>(),bits.as<uint32_t>(),jobs,N,words);
+        launch(mk::plan_kernel,dim3(1),256,bits.as<uint32_t>(),starts.as<int32_t>(),groups.as<mk::Groups>(),d.experts,words);
+        launch(mk::place_jobs_kernel,blocks(jobs),256,ids.as<int32_t>(),bits.as<uint32_t>(),starts.as<int32_t>(),order.as<int32_t>(),jobs,N,words);
+    }
     // to = down act(h)
     void act_down(const Weight &down,float *to,uint32_t rows) const {
         if(down.codes()) linear(rows,{{&down,to,down.n,nullptr,quantize(h.f(),rows,down.k,true)}});
@@ -614,7 +627,7 @@ struct mnb_segment {
             if(!ready) linear(rows,{latent_down(l,x,xc)});
             placed_products(l,place->second,rows);
         } else {
-            launch(mk::group_kernel,dim3(1),256,ids.as<int32_t>(),groups.as<mk::Groups>(),order.as<int32_t>(),jobs);
+            group(jobs,N);
             if(!ready) linear(rows,{latent_down(l,x,xc)});
             product({{&up,jobs_h.f(),up.n,nullptr,quantize(low.f(),rows,d.latent)}},g,jobs,rank,N);
             product({{&down,part.f(),down.n,nullptr,quantize(jobs_h.f(),jobs,d.expert_width,true)}},g,jobs,rank,1);
@@ -922,11 +935,19 @@ void mnb_close(mnb_device *device) {delete device;}
 const char *mnb_path(mnb_device *device) {return device?path_name[device->path]:"";}
 const char *mnb_last_error(mnb_device *device) {return (device?device->error:global_error).c_str();}
 
+MNB_EXPORT int mnb_rows_v1(mnb_device *dev,const mnb_segment_desc *desc,mnb_rows *rows) {
+    return guard(dev,[&]{
+        need(dev && desc && rows && rows->struct_size>=sizeof(*rows),"invalid row query");
+        rows->max_rows=MNB_MAX_PROMPT_ROWS;
+        rows->best_rows=0;
+        rows->flags=MNB_ROWS_EXACT;
+    });
+}
 int mnb_segment_create(mnb_device *dev,const mnb_segment_desc *desc,mnb_segment **segment) {
     return guard(dev,[&]{
         need(dev && segment,"invalid segment");
         *segment=nullptr;
-        mnb::check_desc(desc);
+        mnb::check_desc(desc,MNB_MAX_PROMPT_ROWS);
         const auto &d=*desc;
         need(d.streams<=mk::MAX_STREAMS,"too many residual streams");
         need(d.width<=mk::FLASH_ROW,"residual rows are too wide");
@@ -936,7 +957,7 @@ int mnb_segment_create(mnb_device *dev,const mnb_segment_desc *desc,mnb_segment 
             if(d.layers[i].mixer==MNB_MIXER_ATTENTION)
                 need(d.head_dim%32==0 && d.head_dim<=mk::KEY && d.index_dim%32==0 && d.index_dim<=mk::KEY && d.index_heads<=8,"unsupported attention sizes");
             if(d.layers[i].ffn==MNB_FFN_ROUTED) {
-                need(d.experts<=mk::MAX_EXPERTS && uint64_t(d.experts_used)*d.max_rows<=mk::MAX_JOBS,"too many experts or rows");
+                need(d.experts<=mk::MAX_EXPERTS,"too many experts");
                 need(d.latent%32==0 && d.latent<=mk::MAX_ROW,"unsupported latent width");
             }
         }
@@ -974,6 +995,7 @@ MNB_EXPORT int mnb_expert_memory_v1(mnb_segment *s,mnb_memory *m) {
 MNB_EXPORT int mnb_place_experts_v1(mnb_segment *s,int32_t block,const int32_t *slots,const mnb_helpers *h) {
     return on(s,[&]{
         need(!s->ready && !s->peer && slots && h && h->start && h->finish,"invalid expert placement");
+        need(uint64_t(s->d.experts_used)*s->d.max_rows<=mk::MAX_JOBS,"too many rows for experts on another card");
         const auto &l=s->layer(block);
         need(l.l.ffn==MNB_FFN_ROUTED && l.w.empty() && !s->places.count(block),"place experts of a routed block once, before uploading");
         int32_t next=0;
@@ -1215,8 +1237,8 @@ int mnb_segment_warm(mnb_segment *s) {
     return on(s,[&]{
         need(s->ready,"segment not finished");
         std::vector<float> x(size_t(s->d.max_rows)*s->d.width*s->d.streams,1.f);
-        for(const uint32_t at: {0u,s->d.index_top_k}) for(uint32_t rows=1;rows<=s->d.max_rows;rows++) {
-            if(at+rows>s->d.capacity) continue;
+        for(const uint32_t at: {0u,s->d.index_top_k}) for(uint32_t rows=1;rows<=s->d.max_rows;rows=rows<16?rows+1:rows*2) {
+            if(uint64_t(at)+rows>s->d.capacity) continue;
             s->clear(at);
             s->decode(rows,x.data(),x.data());
             std::fill(x.begin(),x.end(),1.f);

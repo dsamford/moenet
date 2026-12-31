@@ -557,6 +557,45 @@ __global__ __launch_bounds__(256) void group_kernel(const int32_t *__restrict__ 
         groups->count=count;
     }
 }
+// Large batches: the same order and groups as group_kernel for any number of rows, in time
+// proportional to the jobs. An expert occurs at most once per row, so one bit per expert and
+// row holds a batch, and the bits before a job's row give its place among its expert's jobs.
+__global__ __launch_bounds__(256) void mark_kernel(const int32_t *__restrict__ ids,uint32_t *__restrict__ bits,uint32_t jobs,uint32_t U,uint32_t words) {
+    for(uint32_t i=blockIdx.x*256+threadIdx.x;i<jobs;i+=gridDim.x*256) atomicOr(&bits[uint32_t(ids[i])*words+i/U/32],1u<<(i/U%32));
+}
+__global__ __launch_bounds__(256) void plan_kernel(const uint32_t *__restrict__ bits,int32_t *__restrict__ start,Groups *__restrict__ groups,uint32_t N,uint32_t words) {
+    __shared__ int32_t count[MAX_EXPERTS],job[MAX_EXPERTS],group[MAX_EXPERTS];
+    const uint32_t me=threadIdx.x;
+    for(uint32_t e=me;e<N;e+=256) {
+        int32_t c=0;
+        for(uint32_t w=0;w<words;w++) c+=__popc(bits[e*words+w]);
+        count[e]=c;
+    }
+    __syncthreads();
+    if(me==0) {
+        int32_t j=0,g=0;
+        for(uint32_t e=0;e<N;e++) {job[e]=j; group[e]=g; j+=count[e]; g+=(count[e]+int32_t(TILE)-1)/int32_t(TILE);}
+        groups->count=g;
+    }
+    __syncthreads();
+    for(uint32_t e=me;e<N;e+=256) {
+        start[e]=job[e];
+        for(int32_t k=0,g=group[e];k<count[e];k+=int32_t(TILE),g++) {
+            const int32_t left=count[e]-k;
+            groups->g[g]={int32_t(e),job[e]+k,left<int32_t(TILE)?left:int32_t(TILE)};
+        }
+    }
+}
+__global__ __launch_bounds__(256) void place_jobs_kernel(const int32_t *__restrict__ ids,const uint32_t *__restrict__ bits,const int32_t *__restrict__ start,int32_t *__restrict__ order,
+        uint32_t jobs,uint32_t U,uint32_t words) {
+    for(uint32_t i=blockIdx.x*256+threadIdx.x;i<jobs;i+=gridDim.x*256) {
+        const uint32_t e=uint32_t(ids[i]),row=i/U;
+        const uint32_t *b=bits+e*words;
+        uint32_t rank=__popc(b[row/32] & ((1u<<(row%32))-1));
+        for(uint32_t w=0;w<row/32;w++) rank+=__popc(b[w]);
+        order[uint32_t(start[e])+rank]=int32_t(i);
+    }
+}
 // The same for a block with experts on other cards: only jobs with a slot >= 0 here.
 __global__ __launch_bounds__(256) void group_local_kernel(const int32_t *__restrict__ ids,const int32_t *__restrict__ slots,Groups *__restrict__ groups,int32_t *__restrict__ order,uint32_t jobs) {
     __shared__ int32_t slot[MAX_JOBS],sorted[MAX_JOBS],first[MAX_JOBS];
