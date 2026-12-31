@@ -12,7 +12,7 @@ const micros=ms=>Math.round(1000*ms);
 const widthKey=(phase,rows)=>phase+'/'+rows;
 const peerKey=(d,worker=d)=>JSON.stringify([d.site,d.backend,d.arch,d.path,
   worker.experts??d.experts,worker.sha256?.library??d.librarySha256]);
-const clean=d=>!d.splits.length&&!d.helperOwners.length;
+const clean=d=>!d.border&&!d.splits.length&&!d.helperOwners.length;
 const positive=x=>Number.isFinite(x)&&x>0;
 
 // Keep wire-frame observations and native execution summaries separate
@@ -234,6 +234,9 @@ export function phaseHistory({observe}={}) {
          ['backend','arch','path'].some(k=>w[k]&&w[k]!==v[k])||
          (v.experts&&w.experts&&v.experts!==w.experts)||
          (v.librarySha256&&w.sha256?.library&&v.librarySha256!==w.sha256.library)) return;
+      // Validate the binding of every participant. Border stages cannot
+      // join frames, so their execution markers supply no cost evidence.
+      if(v.border) continue;
       if(v.prefill.some(p=>p.rows!==scope.rows||p.frames!==undefined)) return;
       const widths=new Set();
       for(const p of v.executions??[]) {
@@ -250,6 +253,14 @@ export function phaseHistory({observe}={}) {
     // is not an idle spare. A replacement needs fresh samples as well.
     for(const [i,{id,binding,d}] of roster.entries()) {
       const k=slot(scope,binding??id,d);
+      if(sample.devices[i].border) {
+        // A forced singleton on this route must not reweight earlier
+        // clean launches. Nor is a new endpoint an unmeasured spare
+        // that could inherit a neighbouring card's joined throughput.
+        if(!observed.has(k)) observed.set(k,{eligible:false});
+        if(observed.size>4096) observed.delete(observed.keys().next().value);
+        continue;
+      }
       // Retain only the identity of a consistently split-exposed slot,
       // never any of its timings as a whole-layer estimate.
       const exposed=clean(sample.devices[i])?false:phaseIdentity(scope,binding??id,d);

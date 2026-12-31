@@ -164,12 +164,23 @@ function measure(device,columns,slot,groups,shared,prompt,minBatches) {
 // An owner pays for the split in its measured service. Its helper also
 // sees contention. Mark both roles, once per distinct owner, without
 // retaining private set commitments, expert IDs or per-batch observations.
-function exposure(devices) {
+function exposure(devices,model) {
   for(const d of devices) {
+    let border=false;
     for(const {layer,to,experts} of d.splits) {
       const helper=devices[to];
-      if(!Number.isInteger(to)||!helper||helper===d||helper.site!==d.site||
+      if(!Number.isInteger(to)||!helper||helper===d||
          !positive(layer)||layer<d.firstLayer||layer>d.lastLayer||!positive(experts)||experts>=512) return false;
+      if(helper.site!==d.site) {
+        // Only a Flash worker's first layer can put experts on the last
+        // card at the preceding worker site. Retain their timing for
+        // diagnostics, but neither side is a local split control.
+        if(model!=='flash'||border||!helper.site||helper.site+1!==d.site||to+1!==d.index||
+           layer!==d.firstLayer||helper.lastLayer!==layer-1||
+           d.splits.reduce((n,s)=>s.layer===layer?n+s.experts:n,0)>480) return false;
+        border=true;
+        d.border=helper.border=true;
+      }
       if(!helper.helperOwners.includes(d.index)) helper.helperOwners.push(d.index);
     }
   }
@@ -207,7 +218,11 @@ export function phaseSamples(report,{minBatches=3}={}) {
          lastLayer!==firstLayer+layers-1||lastLayer>count) return;
       ids.add(id);
       const splits=(g.splits??[]).map(({layer,to,experts})=>({layer,to,experts}));
-      if(!splits.length&&moved) splits.push({layer:moved.layer,to:moved.to,experts:512-moved.firstExpert});
+      if(!splits.length&&moved) {
+        // The legacy pair field predates cross-site sharing.
+        if(moved.to<index&&devices[moved.to]?.site!==site) return;
+        splits.push({layer:moved.layer,to:moved.to,experts:512-moved.firstExpert});
+      }
       // In full-return Nano the decoder executes the final blocks outside
       // every worker's service interval. Only head return adds a tail here.
       const device={index,site,id,arch,path,backend,experts,librarySha256,layers,firstLayer,lastLayer,coordinator:index===0,
@@ -218,7 +233,7 @@ export function phaseSamples(report,{minBatches=3}={}) {
     }
   }
   const layers=devices.map(d=>d.layers);
-  if(firstLayer!==count+1||!exposure(devices)||
+  if(firstLayer!==count+1||!exposure(devices,model)||
      report.sites.some(({options:o})=>o.layerCounts?.length&&!same(o.layerCounts,layers))) return;
   const {draftMode,policy}=main.options;
   return {model,profile,modelSha256,rows,returnMode,devices,...(model==='nano'&&{draftMode,policy})};

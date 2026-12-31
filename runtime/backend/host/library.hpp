@@ -62,6 +62,11 @@ struct Library {
     mnb_pool_memory_v1_fn pool_memory_v1=nullptr;
     mnb_place_experts_v1_fn place_experts_v1=nullptr;
     mnb_place_times_v1_fn place_times_v1=nullptr;
+    mnb_border_bind_v1_fn border_bind_v1=nullptr;
+    mnb_border_route_v1_fn border_route_v1=nullptr;
+    mnb_border_choice_v1_fn border_choice_v1=nullptr;
+    bool has_border() const {return border_bind_v1 && border_route_v1 && border_choice_v1 && place_experts_v1 &&
+        pool_create_v1 && pool_destroy_v1 && pool_tensor_v1 && pool_start_v1 && pool_finish_v1 && pool_memory_v1;}
     bool has_pool() const {return pool_create_v1 && pool_destroy_v1 && pool_tensor_v1 && pool_start_v1 && pool_finish_v1 && pool_memory_v1 && device_location;}
     std::string why; // the reason when it did not load
 
@@ -102,6 +107,9 @@ struct Library {
         pool_memory_v1=reinterpret_cast<mnb_pool_memory_v1_fn>(find("mnb_pool_memory_v1"));
         place_experts_v1=reinterpret_cast<mnb_place_experts_v1_fn>(find("mnb_place_experts_v1"));
         place_times_v1=reinterpret_cast<mnb_place_times_v1_fn>(find("mnb_place_times_v1"));
+        border_bind_v1=reinterpret_cast<mnb_border_bind_v1_fn>(find("mnb_border_bind_v1"));
+        border_route_v1=reinterpret_cast<mnb_border_route_v1_fn>(find("mnb_border_route_v1"));
+        border_choice_v1=reinterpret_cast<mnb_border_choice_v1_fn>(find("mnb_border_choice_v1"));
         if(abi_version()!=MNB_ABI_VERSION) why="wrong interface version";
         else if(name!=backend_name()) why="wrong library";
     }

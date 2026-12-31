@@ -55,6 +55,7 @@ import {automaticHistory} from '../runtime/wan/automatic-costs.mjs';
 import {heartbeat} from '../runtime/wan/heartbeat.mjs';
 import {lockWorker} from '../runtime/wan/worker-lock.mjs';
 import {flashAlpn,flashDesk,flashWaitMs,enrolledLink} from '../runtime/wan/flash-enrolled.mjs';
+import {requiresDirectBorder} from '../runtime/wan/border.mjs';
 import {automaticWarmPrefix,flashProbe,flashRoute,flashShort,runFlashSite} from '../runtime/wan/flash-runtime.mjs';
 import {qualifyFlashSite} from '../runtime/wan/flash-qualification.mjs';
 import {flashResident} from '../runtime/wan/flash-resident.mjs';
@@ -322,6 +323,22 @@ const flashReporter=(state,site,sites,peer,log)=>{
   return new RunReporter({dir,version,peer,site,sites,role:site?'worker':'coordinator',slots:maxWorkerSlots,print:true,log});
 };
 
+// Each follow-up is a new request with fresh connections. One successful
+// relay run normally resets a failed direct link. A shared border may never
+// travel on the relay, so its participants always negotiate peers again.
+export function flashWorkerLinks(session,index,peerLinks,profile=process.env.MOENET_EXPERT_PROFILE) {
+  const required=requiresDirectBorder(session,index,peerLinks);
+  let forceRelay=false;
+  return {
+    required,promptHint:required||Boolean(profile),
+    get offer(){return peerLinks===true&&!forceRelay;},
+    finish({result,failure},peers) {
+      if(failure&&peers&&!required) forceRelay=true;
+      if(result) forceRelay=false;
+    }
+  };
+}
+
 // The worker's side of a Flash session. It needs an enrollment and nothing else:
 // same coordinator, port and certificate as for Nano. Loading takes minutes, so with
 // `keep` the cards stay loaded when a request ends or the connection is lost. The
@@ -334,10 +351,11 @@ export async function joinFlash({state=defaultState,config,snapshot,options,keep
     throw Error('The registration port serves a Flash route of two sites or an approved relay, without private endpoints');
   const site=session.sites.find(s=>s.id===config.site),version=session.relay?2:1;
   if(config.peerLinks!==undefined&&typeof config.peerLinks!=='boolean') throw Error('Expected boolean peerLinks');
+  const links=flashWorkerLinks(session,session.sites.indexOf(site),config.peerLinks);
   if(config.peerLinks&&(!session.relay||session.sites.length<3)) throw Error('Flash peer links need two or more enrolled remote sites');
   if(!config.peerLinks&&(config.peerAddress!==undefined||config.peerListen!==undefined)) throw Error('Flash peer addresses need --peer-links');
   const {request,host,port,pin}=await json(join(state,'enrollment.json')).catch(cause=>{throw Error('Enroll this machine first, as for Nano',{cause});});
-  let forceRelay=false,notified=false;
+  let notified=false;
   const unlock=await lockWorker(state,'Flash',{log,...lock});
   const ended=()=>signal?.aborted;
   let path,ownMarks,requests=0,finished=0,closed=0,idleFrom,released=false;
@@ -363,14 +381,14 @@ export async function joinFlash({state=defaultState,config,snapshot,options,keep
       }));
       ownMarks??=await marks({boundCards:site.cards},pin);
       closed++;
-      const offer=peerConfig&&!forceRelay;
       await put(socket,{id,site:config.site,fingerprint:session.fingerprint,version,marks:ownMarks,
-        ...(recorder&&{report:1,startupProbe:1,...(process.env.MOENET_EXPERT_PROFILE&&{expertFrames:1,expertPrompt:1})}),...(offer&&{peerLinks:1,mesh:1})});
+        ...(recorder&&{report:1,startupProbe:1,...(links.promptHint&&{expertFrames:1,expertPrompt:1})}),...(links.offer&&{peerLinks:1,mesh:1})});
       const {accepted,reason,version:agreed,peerLinks,report,startupProbe}=await get(read);
       closed=0;
       if(accepted!==true) throw Error('Refused by the coordinator. '+String(reason??'').slice(0,300));
       if(agreed!==version) throw Error('Incompatible Flash enrollment protocol');
-      if(peerLinks!==undefined&&(!offer||peerLinks!==1)) throw Error('Unrequested Flash peer negotiation');
+      if(peerLinks!==undefined&&(!links.offer||peerLinks!==1)) throw Error('Unrequested Flash peer negotiation');
+      if(links.required&&peerLinks!==1) throw Error('A border layer requires --peer-links on the Flash coordinator');
       const shared=Boolean(recorder)&&report===1;
       if(startupProbe!==undefined&&(!shared||startupProbe!==1)) throw Error('Unrequested Flash startup probe');
       const link=await classifyLink(socket,read,operator,[pin,pin.slice(0,16)],false);
@@ -383,7 +401,7 @@ export async function joinFlash({state=defaultState,config,snapshot,options,keep
         log('Ready. Waiting for the coordinator to start.');
         if(peerLinks===1) await waitFlashPeers(path,session,session.sites.indexOf(site),peerConfig,log);
       }});
-      if(shared&&process.env.MOENET_EXPERT_PROFILE) path.expertContext=session.context;
+      if(shared&&links.promptHint) path.expertContext=session.context;
       path.recorder=recorder;
       return path;
     } catch(e) {socket?.destroy();throw e;}
@@ -391,10 +409,7 @@ export async function joinFlash({state=defaultState,config,snapshot,options,keep
   }
   async function again({result,failure},broken) {
     path.closePeers?.();
-    // Never replay a partially applied KV update. On a broken direct run
-    // require a fresh request over the relay before trying peers again.
-    if(failure&&path.peers) forceRelay=true;
-    if(result) forceRelay=false;
+    links.finish({failure,result},path.peers);
     if(path.begun||idleFrom===undefined) idleFrom=performance.now();
     if(path.begun) recorder?.set({request:++requests+1,reused:true});
     if(result) {
@@ -903,6 +918,8 @@ export async function startServer(opts,{offerWindow=prefillOffer,pipelineLimit=d
   async function startAutomatic({settings,trial,out,cwd}) {
     if(running) throw Error('Release the loaded session before a Flash session');
     const [local,policy]=await Promise.all([settings,trial].map(localJson));
+    if(!opts['peer-links']&&policy?.privateExperts?.version===2)
+      throw Error('A border layer requires --peer-links on the Flash coordinator');
     if(!local?.site||local.coordinator!==true||local.listen||local.next||local.worker||local.approvedFingerprint)
       throw Error('Automatic Flash requires coordinator settings without a fixed route');
     if(cwd) for(const key of ['bin','decoderBin','modelDir']) if(local[key]) local[key]=resolve(cwd,local[key]);
@@ -951,6 +968,7 @@ export async function startServer(opts,{offerWindow=prefillOffer,pipelineLimit=d
     const [{snapshot,options},local]=await Promise.all([route,settings].map(localJson));
     const {session,plan}=flashRoute(snapshot,options);
     approveFlash(session,local,true);
+    if(session.borders?.length&&!opts['peer-links']) throw Error('A border layer requires --peer-links on the Flash coordinator');
     if(stopped) throw Error('The registration server is stopping');
     // The control client and server may have different working directories.
     if(cwd) for(const key of ['bin','decoderBin','modelDir']) if(local[key]) local[key]=resolve(cwd,local[key]);

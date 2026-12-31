@@ -103,6 +103,10 @@ Keep request, generation, rollback and warm-up boundaries separate.
 These times use the host clock. Neither wait enters the service price.
 The difference between service and decode can include final blocks.
 The ordinary segment timings divide `MS` across the constituent frames.
+The report keeps those frame columns for diagnostics. The GPU and pipe
+distributions include only single-frame executions. The report omits busy
+percentage when overlapping service intervals make it unreliable. Read
+the execution table for full GPU batch costs, including collection time.
 
 A JavaScript worker can provide the equivalent `joined` object on every
 member of the group in its frame’s `workers` array.
