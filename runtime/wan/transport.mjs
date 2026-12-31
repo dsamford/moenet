@@ -12,6 +12,7 @@ import {encodeResidual,decodeResidual} from './residual.mjs';
 import {gpuBin} from './gpu-bin.mjs';
 import {cardEnvironment,closeSegment,expertConfirmation,expertEnvironment,gpuTimingEnabled,nativeEnvironment} from './gpu-env.mjs';
 import {confirmNative,nativeVariables,nativeWorker,workerSummary} from './gpu-native.mjs';
+import {ownCards} from './hip-view.mjs';
 import {lanes} from './lanes.mjs';
 // Also the Windows program that a WSL worker can start.
 const segmentBinary=join(gpuBin('win32'),'moenet-segment.exe');
@@ -148,7 +149,7 @@ export function launch(owner,model,threads,options={}) {
 
 function openWorker(owner,model,threads,options) {
   const {index,device,blocks,segment=false,compact=false,chain=false,context,strictGpu=false,rows}=owner;
-  const {interop=false,demand=false,trace=false,longCheck=false,lab=false,native,card,observe}=options;
+  const {interop=false,demand=false,trace=false,longCheck=false,lab=false,native,view,card,observe}=options;
   const args=workerArguments(owner,model,threads,options);
   const env=nativeEnvironment(strictGpu?device:undefined);
   const maxDraft=gpuDraftWindow(owner.maxDraft);
@@ -201,7 +202,8 @@ function openWorker(owner,model,threads,options) {
     exe=join(gpuBin(),nativeWorker());
   }
   else if(card) Object.assign(env,cardEnvironment(card));
-  const child=childProcess.spawn(exe,args,{env,windowsHide:true,stdio:'pipe'});
+  const seen=native?ownCards(env,native,view):{env};
+  const child=childProcess.spawn(exe,args,{env:seen.env,windowsHide:true,stdio:'pipe'});
   if(strictGpu&&env.MOENET_GPU_TIMING)
     console.error('MOENET_GPU_WORKER',JSON.stringify({index,device,blocks,segments:owner.segments,pid:child.pid,
       ...(native&&{native:workerSummary(native)})}));
@@ -233,7 +235,7 @@ function openWorker(owner,model,threads,options) {
           const extra=await limited(read(16),10000);
           metadata=segmentReady(Buffer.concat([b,extra]),{blocks,context,device,strictGpu,rows,maxDraft,returnHead,sendAhead:owner.sendAhead,native});
           // Standard error can lag briefly behind the ready frame.
-          if(native) confirmNative(await limited(opened.promise,10000),device,native);
+          if(native) confirmNative(await limited(opened.promise,10000),device,{...native,index:seen.index});
           if(expert) await expert.check(limited);
           profiled=Boolean(env.MNB_EXPERT_FILE);
           return;

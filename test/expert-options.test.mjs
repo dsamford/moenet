@@ -49,7 +49,7 @@ test('Nano and Flash assign separate private profiles without changing the model
     blocks:routed.slice(0,7),context:32768,rows:16};
   let nano;
   t.mock.method(childProcess,'spawn',(_exe,_args,{env})=>{ nano=env;throw Error('mock launch'); });
-  assert.throws(()=>launch(owner,'test.gguf',2,{native:{backend:'hip',slots:'0',path:'dot'},modelSha256:'e'.repeat(64)}),/mock launch/);
+  assert.throws(()=>launch(owner,'test.gguf',2,{native:{backend:'hip',index:0,slots:'0',path:'dot'},modelSha256:'e'.repeat(64)}),/mock launch/);
   assert.equal(nano.MNB_MODEL_SHA256,'e'.repeat(64));
   assert.equal(nano.MNB_BACKEND,'hip');
   assert.equal(nano.MNB_MODEL,undefined);
@@ -65,7 +65,7 @@ test('Nano and Flash assign separate private profiles without changing the model
   // Nano enforces the same prompt length for every resident request. Flash
   // can serve different lengths and needs an explicit fixed workload hint.
   owner.promptTokens=8192;
-  const launchNano=()=>launch(owner,'test.gguf',2,{native:{backend:'hip',slots:'0',path:'dot'}});
+  const launchNano=()=>launch(owner,'test.gguf',2,{native:{backend:'hip',index:0,slots:'0',path:'dot'}});
   assert.throws(launchNano,/differs from the fixed Nano prompt/);
   delete process.env.MOENET_EXPERT_PROMPT_TOKENS;
   assert.throws(launchNano,/mock launch/);

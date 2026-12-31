@@ -20,6 +20,7 @@ import {clock,hopTracing} from './flash-hops.mjs';
 import {echo,handoffMode,handoffStdio,Neighbours,receives,sends,startFrame} from './handoff.mjs';
 import {reader} from './transport.mjs';
 import {closeSegment,expertConfirmation,expertEnvironment,gpuTimingEnabled,nativeEnvironment} from './gpu-env.mjs';
+import {hipHelpers,hipView,ownCards} from './hip-view.mjs';
 import {gpuInventory,gpuMemory} from './gpu-list.mjs';
 import {parseVramLimit,pciAddress} from './gpu-memory.mjs';
 import {knownCard} from './gpu-cards.mjs';
@@ -175,6 +176,11 @@ export function flashStageSpec(plan,session,d,workers,manifest,dir,threads=2) {
   return {w,env,blocks,args:[paths[0],w.id,String(threads),blocks.join(','),...paths.slice(1)]};
 }
 
+// Shows the worker only its own HIP cards. `index` is then its card's number among them.
+export async function confineStage(spec,options) {
+  return {...spec,...ownCards(spec.env,spec.w,await hipView(spec.w,hipHelpers(spec.env),options))};
+}
+
 // `offered` are the hand-offs that the worker may accept. Returns the ones it does.
 export function checkFlashStage(buffer,session,d,offered=0) {
   const flags=(session.rows===16?4096:0)|(session.rollback===7?7<<16:0)|(d.tail?2:0);
@@ -233,7 +239,7 @@ export function flashAllocations(cards,stages,budgets,decoder) {
 
 // `handoff` holds the descriptors that the worker shares with its neighbours.
 export async function openStage(bin,spec,session,d,move,signal,onExit,handoff) {
-  const {args,env,w,blocks}=spec;
+  const {args,env,w,index=w.index,blocks}=spec;
   signal?.throwIfAborted();
   const child=spawn(join(bin,nativeWorker()),args,{env:{...env,...(handoff?.receive&&{MOENET_HANDOFF_IN:'1'}),
     ...(handoff?.send&&{MOENET_HANDOFF_OUT:'1'})},windowsHide:true,stdio:handoffStdio(handoff)});
@@ -290,7 +296,7 @@ export async function openStage(bin,spec,session,d,move,signal,onExit,handoff) {
   try {
     const header=await limit(read(24),deadline);
     can=checkFlashStage(header,session,d,(handoff?.receive?receives:0)|(handoff?.send?sends:0));
-    confirmNative(await limit(opened.promise,10000),w.id,w);
+    confirmNative(await limit(opened.promise,10000),w.id,{...w,index});
     await limit(allocated.promise,10000);
     if(expert) await expert.check(limit);
     memory=flashMemory(evidence,header.readBigUInt64LE(16),move);
@@ -604,7 +610,7 @@ async function admitted(config,snapshot,options,dependencies) {
     session.relay?Object.values(config.workers):undefined);
 }
 
-async function runSite(config,snapshot,options,{path,paths,preparePeers,qualification,again,loadOnly=false,verify=verifyFlashSite,probe=flashProbe,open=openStage,drive=decode},resident) {
+async function runSite(config,snapshot,options,{path,paths,preparePeers,qualification,again,loadOnly=false,verify=verifyFlashSite,probe=flashProbe,open=openStage,confine=open===openStage?confineStage:async s=>s,drive=decode},resident) {
   const {plan,session}=flashRoute(snapshot,options);
   const index=session.sites.findIndex(s=>s.id===config.site);
   if(index<0) throw Error('This site has no assigned Flash stages');
@@ -649,6 +655,7 @@ async function runSite(config,snapshot,options,{path,paths,preparePeers,qualific
     await checkFlashQualification({config,workers,gpus,signal,qualification});
     if(index===0) binding=flashCoordinatorOptions(config,session,flashDecoderBinding(local[0],gpus),workers,gpus);
     specs=local.map(d=>flashStageSpec(plan,session,d,workers,manifest,config.modelDir,config.threads));
+    specs=await Promise.all(specs.map(s=>confine(s,{bin:config.bin,signal})));
   }
   const mode=handoffMode();
   const neighbours=new Neighbours(mode,flashCodec.wireSize(session.rows,false,'float32')-16,specs.map(s=>s.blocks[0]));
