@@ -10,6 +10,7 @@ import {evenCounts,layerFile,layerLayout,maxBoxes,maxCards} from '../runtime/wan
 import {mtp} from '../runtime/wan/decoder.mjs';
 import {decoderChoice} from '../runtime/wan/gpu-experiment.mjs';
 import {runtimeReserve} from '../runtime/wan/gpu-cards.mjs';
+import {bindResidentLayout} from '../runtime/wan/resident-memory.mjs';
 import {coordinatorDevices,isNative,siteChoice} from '../runtime/wan/gpu-native.mjs';
 import {maxContext,routed,segmentRowBytes,headRowBytes} from '../runtime/wan/network.mjs';
 import {stageCap,stageContext} from './native-long.mjs';
@@ -380,10 +381,10 @@ export function chooseGpuLayout({tokens=full,profile='iq2',devices,outputCap=sta
     if(better(score,best?.score)) best={score,linuxBottleneckMs,layerCounts,devices:placement};
   }
   if(!best) throw Error('Insufficient GPU memory for any cached layer split. Closest split: '+shortage);
-  return {layerCounts:best.layerCounts,devices:best.devices,linuxBottleneckMs:best.linuxBottleneckMs,
+  return bindResidentLayout({layerCounts:best.layerCounts,devices:best.devices,linuxBottleneckMs:best.linuxBottleneckMs,
     policy:shared?(allTimed?'all-layer-ms':timed?'linux-layer-ms-windows-midpoint':'equal-stage-speed'):
       (timed?'linux-layer-ms':'equal-linux-speed'),
-    ...(shared&&{windowsRange:[first,last],bottleneckMs:allTimed?best.score[0]:null})};
+    ...(shared&&{windowsRange:[first,last],bottleneckMs:allTimed?best.score[0]:null})},devices);
 }
 
 // Further GPUs of the coordinator run layers only. The first one also has the

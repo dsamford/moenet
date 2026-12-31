@@ -1,3 +1,20 @@
+// A fixed two-site plan only publishes ordinals and budgets. Keep a snapshot of
+// the probe's physical bindings off the plan and out of reports, even when the
+// free-memory cushion replaces the device rows. Every host starts at Vulkan0.
+const bindings=new WeakMap();
+const scalar=value=>typeof value==='string'||Number.isSafeInteger(value)?value:null;
+const slot=d=>JSON.stringify([d?.machine,d?.box,d?.site,d?.pci??d?.deviceId,d?.id].map(scalar));
+
+export function bindResidentLayout(plan,devices) {
+  bindings.set(plan,devices.map(slot));
+  return plan;
+}
+
+export function matchesResidentSlot(plan,i,device) {
+  const slots=bindings.get(plan);
+  return !slots||slots[i]===slot(device);
+}
+
 // What a loaded session really holds on each GPU. The planner's estimate can be
 // too high or too low, and the next cold start measures again. A review that adds
 // the estimate to the free bytes can therefore ask for a layout which the cold
@@ -20,7 +37,7 @@ export class ResidentMemory {
     if(this.#plan!==plan) {
       // Two loads are comparable only with the same layers on the same physical GPUs.
       // Every machine counts its Vulkan devices from 0.
-      const layout=JSON.stringify([plan.layerCounts,placed.map(d=>[d?.machine,d?.box,d?.pci??d?.deviceId,d?.id])]);
+      const layout=JSON.stringify([plan.layerCounts,bindings.get(plan)??placed.map(slot)]);
       this.#before=this.#last?.layout===layout?this.#last.used:[];
       this.#plan=plan;
       this.#held=[];

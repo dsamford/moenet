@@ -1,5 +1,5 @@
 import {chooseGpuLayout,gpuStageCosts} from './gpu-plan.mjs';
-import {ResidentMemory} from '../runtime/wan/resident-memory.mjs';
+import {matchesResidentSlot,ResidentMemory} from '../runtime/wan/resident-memory.mjs';
 
 // Native durations exclude process startup. Prefill produces the first output.
 // Count whole verification sweeps only so the reported tail never splits a batch.
@@ -52,7 +52,7 @@ const margin=512*2**20;
 export function reviewResident(options,placement,memory=new ResidentMemory()) {
   if(options.devices.length!==placement.devices.length) throw Error('GPU count changed while resident');
   for(const [i,d] of options.devices.entries())
-    if(d.id!==placement.devices[i].id||!Number.isSafeInteger(d.freeBytes)||d.freeBytes<0||
+    if(d.id!==placement.devices[i].id||!matchesResidentSlot(placement,i,d)||!Number.isSafeInteger(d.freeBytes)||d.freeBytes<0||
        (d.totalBytes!==undefined&&(!Number.isSafeInteger(d.totalBytes)||d.totalBytes<d.freeBytes)))
       throw Error('Invalid resident GPU probe');
   const available=memory.unloaded(placement,options.devices,placement.devices);
