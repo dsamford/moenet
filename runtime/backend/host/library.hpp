@@ -104,7 +104,8 @@ public:
         why=libs[0]->why;
         if(name!="cuda") return;
         auto old=std::make_unique<Library>("cuda_legacy");
-        if(!*old || old->device_count()<1) return;
+        // Alone and without a card it still counts, so that the reason is the card or driver and not a missing library.
+        if(!*old || (*libs[0] && old->device_count()<1)) return;
         if(!*libs[0]) libs.clear();
         libs.push_back(std::move(old));
         why.clear();
