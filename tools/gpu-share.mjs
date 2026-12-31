@@ -175,10 +175,12 @@ export async function fetchDesk({state,save,put,get,busy,enrolled=()=>true,log=c
             if(!lost(e)) {
               await change(async()=>{
                 if(mine!==job) return;
+                // The error shows last. Whoever sees it earlier still finds the
+                // offer of this ending connection, and the next fetch is refused.
+                await unlink(jobFile);
                 mine.error=plain(e);
                 mine.state='failed';
                 log('Transfer failed. '+mine.error);
-                await unlink(jobFile);
               });
             } else {
               mine.state='waiting for the worker';
