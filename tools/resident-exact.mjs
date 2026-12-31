@@ -1,6 +1,7 @@
 // Coordinator only. No paths, row traces, or per-expert counts travel to
 // a worker. The tile map is workload-derived, so sharing it is opt-in.
 import {routed} from '../runtime/wan/network.mjs';
+import {deflateRawSync} from 'node:zlib';
 import {flashRouted} from '../runtime/wan/flash-model.mjs';
 import {residentDemand} from './resident-demand.mjs';
 import {validateExact} from '../runtime/wan/resident-exact.mjs';
@@ -28,6 +29,11 @@ export function compileExact(model,config,profiles,demand=residentDemand(model,c
   const shapes=new Map(),key=x=>x.phase+'/'+x.rows;
   for(const entries of demand.values()) for(const b of entries)
     if(b.count>=minBatches) shapes.set(key(b),(shapes.get(key(b))??0)+b.count);
+  const mix=[...shapes].map(([key,count])=>{
+    const [phase,rows]=key.split('/');
+    return {phase,rows:Number(rows),count};
+  });
+  const multi=mix.length>1,indexOf=new Map([...shapes.keys()].map((k,i)=>[k,i]));
   const total=[...shapes.values()].reduce((a,b)=>a+b,0),blocks=[],chosen=[];
   for(const [at,block] of native.entries()) {
     const layer=at+1;
@@ -36,31 +42,40 @@ export function compileExact(model,config,profiles,demand=residentDemand(model,c
     const counts=new Map();
     for(const b of samples) counts.set(key(b),(counts.get(key(b))??0)+b.count);
     if(!total||samples.some(b=>!b.batchPresence)||[...shapes.keys()].some(k=>!(counts.get(k)>=minBatches))) continue;
+    // One stable ranking per resident bank. Preserve the joint owner/helper
+    // demand at each width for pricing; the slower branch can change sides.
+    const loads=mix.map(()=>({jobs:new Float64Array(512),reads:new Float64Array(512)}));
     const jobs=new Float64Array(512),reads=new Float64Array(512);
     for(const b of samples) {
-      const scale=shapes.get(key(b))/total/counts.get(key(b));
+      const n=counts.get(key(b)),load=loads[indexOf.get(key(b))];
+      const scale=shapes.get(key(b))/total/n;
       for(let i=0;i<512;i++) {
         jobs[i]+=b.activationCounts[i]*scale;
         reads[i]+=b.batchPresence[i]*scale;
+        load.jobs[i]+=b.activationCounts[i]/n;
+        load.reads[i]+=b.batchPresence[i]/n;
       }
     }
     // Four bits per ID encode its rank group, not a lossy count or a
     // numerical ID interval. Equal counts break ties by model ID.
     const order=Array.from(jobs.keys()).sort((a,b)=>jobs[a]-jobs[b]||reads[a]-reads[b]||a-b);
-    const tiles=Buffer.alloc(256),usage=Buffer.alloc(16*8);
+    const tiles=Buffer.alloc(256),usage=Buffer.alloc(128*mix.length);
     for(let i=0;i<16;i++) {
       const group=order.slice(i*32,i*32+32);
       for(const id of group) tiles[id>>1]|=i<<((id&1)*4);
-      usage.writeUInt32LE(Math.round(sum(group,jobs)*1e6),8*i);
-      usage.writeUInt32LE(Math.round(sum(group,reads)*1e6),8*i+4);
+      for(const [k,load] of loads.entries()) {
+        usage.writeUInt32LE(Math.round(sum(group,load.jobs)*1e6),128*k+8*i);
+        usage.writeUInt32LE(Math.round(sum(group,load.reads)*1e6),128*k+8*i+4);
+      }
     }
-    blocks.push({layer,tiles:tiles.toString('base64'),usage:usage.toString('base64')});
+    blocks.push({layer,tiles:tiles.toString('base64'),usage:(multi?deflateRawSync(usage):usage).toString('base64')});
+    const totals=(ids,field)=>multi?loads.map(load=>sum(ids,load[field])):sum(ids,loads[0][field]);
     for(const m of fixed) if(m.layer===layer)
-      chosen.push({...m,jobs:sum(m.ids,jobs),distinct:sum(m.ids,reads)});
+      chosen.push({...m,jobs:totals(m.ids,'jobs'),distinct:totals(m.ids,'reads')});
   }
   need(blocks.length&&chosen.length===fixed.length&&(!layers||layers.every(l=>blocks.some(b=>b.layer===l))),
     'missing layer or insufficient activation and batch-presence coverage');
-  const exact={version:1,maxExperts,maxHelpers,rates,edges,blocks,fixed:chosen};
+  const exact={version:multi?2:1,...(multi&&{shapes:mix}),maxExperts,maxHelpers,rates,edges,blocks,fixed:chosen};
   validateExact(exact,model,cards);
   return exact;
 }

@@ -6,6 +6,9 @@ import {compileExact} from '../tools/resident-exact.mjs';
 import {assembleFlash,validateFlashAssignment} from '../tools/flash-auto.mjs';
 import {flashDiscovery,receiveFlashAssignment} from '../tools/flash-discovery.mjs';
 import {flashId,flashGeometry,flashRouted} from '../runtime/wan/flash-model.mjs';
+import {planFlash} from '../runtime/wan/flash-placement.mjs';
+import {rankGpuSubsets} from '../runtime/wan/elastic-placement.mjs';
+import {estimatePipeline} from '../runtime/wan/site-cost.mjs';
 import {flashPins,expertMatrixBytes} from '../runtime/wan/flash-expert-pins.mjs';
 import {flashAllocations,flashMemory,flashRoute,flashStageSpec} from '../runtime/wan/flash-runtime.mjs';
 import {flashSession} from '../runtime/wan/flash-chain.mjs';
@@ -49,6 +52,63 @@ function setup(assignments=fixed) {
   const route=assembleFlash({...trial,expertPlan},sites);
   return {sites,workers,expertPlan,route};
 }
+
+test('pipelining separates GPU service demand from the serial and loop times',()=>{
+  const chain=[{id:'lab',rttMs:0}],cost=[2,3,4];
+  const estimate=depth=>estimatePipeline(chain,cost,{rows:8,tile:5,depth,wireSize:()=>0,cardMs:1,
+    expertPrefillMs:[10,15,13],expertServiceMs:[7,14,20]});
+  assert.equal(estimate(12).roundMs,12);
+  assert.equal(estimate(12).batchMs,20);
+  assert.equal(estimate(1).batchMs,41);
+});
+
+test('elastic ranking rejects a serial win that saturates the shared helper',()=>{
+  const devices=['local','one','two'].map(id=>({id,freeBytes:2*GiB,estimatedVramBytes:GiB,spareBytes:GiB}));
+  const choose=service=>rankGpuSubsets({devices,expertPlan:{}},6,({devices})=>devices.length===3?
+    {devices,layerCounts:[2,2,2],expertCostMs:[1,2,2],expertPrefillMs:[2,2,2],expertServiceMs:[1,1,service]}:
+    {devices,layerCounts:[3,3],expertCostMs:[3,3],expertPrefillMs:[3,3],expertServiceMs:[3,3]});
+  assert.deepEqual(choose(3).layerCounts,[2,2,2]);
+  assert.deepEqual(choose(4).layerCounts,[3,3]);
+});
+
+test('Flash whole-layer cuts balance prefill and exclude handoffs from physical demand',()=>{
+  const {sites,expertPlan}=setup([]);
+  expertPlan.cards[0].prefillUs=Array(36).fill(2000);
+  expertPlan.links=[{site:'lab',from:'Vulkan0',to:'Vulkan1',us:50,prefillUs:250}];
+  const plan=planFlash({sites,expertPlan},trial);
+  const counts=plan.layerCounts;
+  assert.equal(counts.length,4);
+  assert.ok(counts[0]<9);
+  assert.deepEqual(plan.expertCostMs,counts.map((n,i)=>i===2?n+.05:n));
+  assert.deepEqual(plan.expertPrefillMs,counts.map((n,i)=>i===0?2*n:i===2?n+.25:n));
+  assert.deepEqual(plan.expertServiceMs,counts.map((n,i)=>i===0?2*n:n));
+  assert.equal(plan.networkEstimate.batchMs,Math.max(...plan.expertPrefillMs));
+  assert.ok(Math.abs(plan.networkEstimate.roundMs-plan.networkEstimate.linkMs-36.05)<1e-9);
+});
+
+test('Flash recuts a feasible fixed roster when two owners saturate the same helper',()=>{
+  const ids=Array.from({length:10},(_,i)=>i);
+  const {route}=setup([move(0,2,12,ids),move(1,2,23,ids)]);
+  const {snapshot,options}=route;
+  snapshot.expertPlan.exact.rates[3]=[100,80];
+  const {plan}=flashRoute(snapshot,options);
+  const helper=3;
+  assert.deepEqual(plan.layerCounts,[10,9,9,8]);
+  assert.equal(plan.expertPrefillMs[helper],8);
+  // Each owner routes ten distinct experts to the 100 GB/s helper.
+  const helperUs=Math.round(2*10*(2*expertMatrixBytes)/(100*1000));
+  assert.equal(plan.expertServiceMs[helper],(8000+helperUs)/1000);
+  assert.equal(plan.networkEstimate.batchMs,plan.expertServiceMs[helper]);
+  assert.equal(plan.expertCostMs[helper],8);
+  const serial=plan.expertCostMs.reduce((a,b)=>a+b,0);
+  assert.ok(Math.abs(plan.networkEstimate.roundMs-plan.networkEstimate.linkMs-serial)<1e-9);
+  // When the WAN dominates either cut, keep the original placement.
+  // Leave room for both cuts but not for dropping a device.
+  for(const [i,d] of snapshot.sites.flatMap(s=>s.devices).entries())
+    d.freeBytes=plan.devices[i].estimatedVramBytes+(i===helper?8:2)*GiB;
+  const slow={...options,links:{lab:{...trial.links.lab,rttMs:1200}}};
+  assert.deepEqual(flashRoute(snapshot,slow).plan.layerCounts,[9,9,9,9]);
+});
 
 test('a separate expertPools route never falls through to an unrelated automatic plan',()=>{
   const {sites,route}=setup(),expertPools={version:1,layers:[],moves:[]};
@@ -194,11 +254,15 @@ test('exact native launch checks each block and accounts for independent process
 
 // Only the compact price and policy may cross enrollment. Exercise the
 // initial capability, the fresh acknowledgement, and an older peer.
-for(const mode of ['exact','old-offer','lost-ack','strict-old','strict-v1-native','mixed-native','v1-native'])
+for(const mode of ['exact','old-offer','prior-planner','lost-ack','strict-old','strict-v1-native','mixed-native','v1-native'])
 test('Flash expert maps negotiate '+mode,{timeout:15000},async t=>{
   const strict=mode.startsWith('strict-');
   const assignments=mode==='mixed-native'?[move(0,2,12,[1,5])]:mode==='exact'||strict?fixed:[];
   const {sites:[coordinator,inventory],workers,expertPlan}=setup(assignments);
+  if(mode==='prior-planner') {
+    for(const card of expertPlan.cards) card.prefillUs=card.us.map(n=>n+5);
+    for(const link of expertPlan.links) link.prefillUs=link.us+1;
+  }
   // The public v1 snapshot is identical with either build. Only the
   // freshly resolved native workers can confirm inline list admission.
   if(mode==='strict-v1-native'||mode==='mixed-native') workers[1].expertAdmissionV2=false;
@@ -209,6 +273,7 @@ test('Flash expert maps negotiate '+mode,{timeout:15000},async t=>{
   const get=socket=>queues.get(socket).length?queues.get(socket).shift():new Promise(resolve=>waiting.set(socket,resolve));
   const put=async(socket,message)=>{
     const to=socket===a?b:a,data=JSON.parse(JSON.stringify(message));
+    if(data.offer&&mode==='prior-planner') data.exact=1;
     if(data.offer&&['strict-old','old-offer'].includes(mode)||data.inventory&&data.prices&&mode==='lost-ack')
       delete data.exact;
     const next=waiting.get(to);
@@ -229,7 +294,8 @@ test('Flash expert maps negotiate '+mode,{timeout:15000},async t=>{
     const {session}=await server.assign(trial,{},coordinator,{});
     const accepted=await worker;
     assert.equal(accepted.fingerprint,session.fingerprint);
-    assert.equal(Boolean(accepted.snapshot.expertPlan.exact),!['old-offer','lost-ack'].includes(mode));
+    assert.equal(Boolean(accepted.snapshot.expertPlan.exact),!['old-offer','prior-planner','lost-ack'].includes(mode));
+    if(mode==='prior-planner') assert.doesNotMatch(JSON.stringify(accepted.snapshot.expertPlan),/prefillUs/);
     assert.doesNotMatch(JSON.stringify(accepted),/"index"|"slots"|"activationCounts"|"batchPresence"|"expertAdmissionV2"/);
     if(mode==='mixed-native'||mode==='v1-native') {
       const cards=accepted.snapshot.sites[1].devices;

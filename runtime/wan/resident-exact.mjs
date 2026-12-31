@@ -1,5 +1,6 @@
 // Fixed expert sets for the lifetime of a resident assignment. Prices are
 // microseconds per observed batch. This module never opens a file or a GPU.
+import {inflateRawSync} from 'node:zlib';
 import {kernelPolicy,poolAllowed,poolPair} from './expert-pool.mjs';
 
 const MiB=2**20,margin=512*MiB,ipcBytes=16*MiB;
@@ -28,22 +29,73 @@ function bytesOf(text,n) {
   requireExact(bytes.length===n&&bytes.toString('base64')===text,'malformed cost data');
   return bytes;
 }
-function unpack(b) {
-  const packed=bytesOf(b.tiles,256),use=bytesOf(b.usage,128);
-  const groups=Array.from({length:16},(_,i)=>({ids:[],jobs:use.readUInt32LE(8*i)/units,distinct:use.readUInt32LE(8*i+4)/units}));
+// A missing phase in an older trace falls back to unmarked inference,
+// then to the available observations. Never weight verification by prompt length.
+export function phaseWeights(shapes,phase) {
+  const tag=[phase,'inference'].find(t=>shapes.some(s=>s.phase===t));
+  const counts=shapes.map(s=>!tag||s.phase===tag?s.count:0),total=sum(counts);
+  return counts.map(n=>n/total);
+}
+
+const decoded=new WeakMap();
+function unpack(b,shapes) {
+  const widths=shapes?.map(s=>s.rows)??[0],key=widths.join(',');
+  const cached=decoded.get(b);
+  if(cached&&cached.key===key&&cached.tiles===b.tiles&&cached.usage===b.usage) return cached.value;
+  const packed=bytesOf(b.tiles,256);
+  let use;
+  if(!shapes) use=bytesOf(b.usage,128);
+  else {
+    const n=128*widths.length;
+    requireExact(typeof b.usage==='string'&&b.usage.length<=4*Math.ceil((n+128)/3),'malformed width data');
+    const data=Buffer.from(b.usage,'base64');
+    requireExact(data.toString('base64')===b.usage,'malformed width data');
+    let result;
+    try {result=inflateRawSync(data,{maxOutputLength:n,info:true});} catch {requireExact(false,'invalid width data');}
+    requireExact(result.buffer.length===n&&result.engine.bytesWritten===data.length,'invalid width data');
+    use=result.buffer;
+  }
+  const groups=Array.from({length:16},(_,i)=>({ids:[],
+    jobs:widths.map((_,k)=>use.readUInt32LE(128*k+8*i)/units),
+    distinct:widths.map((_,k)=>use.readUInt32LE(128*k+8*i+4)/units)}));
   for(let i=0;i<512;i++) groups[(packed[i>>1]>>((i&1)*4))&15].ids.push(i);
-  const jobs=sum(groups.map(x=>x.jobs)),distinct=sum(groups.map(x=>x.distinct));
-  requireExact(groups.every(g=>g.ids.length===32&&g.distinct<=g.jobs&&g.distinct<=32)&&
-    jobs>=9.99999&&jobs<=160.00001&&distinct>=9.99999&&distinct<=jobs+1e-5,'invalid group counts');
-  return {groups,jobs,distinct};
+  const jobs=widths.map((_,k)=>sum(groups.map(x=>x.jobs[k])));
+  const distinct=widths.map((_,k)=>sum(groups.map(x=>x.distinct[k])));
+  for(const [k,rows] of widths.entries()) {
+    requireExact(groups.every(g=>g.ids.length===32&&g.distinct[k]<=g.jobs[k]&&g.distinct[k]<=32&&
+      (!rows||g.jobs[k]<=rows*g.distinct[k]+1e-5))&&jobs[k]>=9.99999&&jobs[k]<=160.00001&&
+      (!rows||Math.abs(jobs[k]-10*rows)<=1e-5)&&distinct[k]>=9.99999&&distinct[k]<=jobs[k]+1e-5,'invalid group counts');
+  }
+  const value={groups,jobs,distinct};
+  decoded.set(b,{key,tiles:b.tiles,usage:b.usage,value});
+  return value;
+}
+function fixedLoad(m,shapes) {
+  const jobs=shapes?m.jobs:[m.jobs],distinct=shapes?m.distinct:[m.distinct];
+  const n=shapes?.length??1;
+  requireExact(Array.isArray(jobs)&&Array.isArray(distinct)&&jobs.length===n&&distinct.length===n,'fixed widths');
+  for(let k=0;k<n;k++) requireExact(Number.isFinite(jobs[k])&&Number.isFinite(distinct[k])&&
+    jobs[k]>=distinct[k]-1e-8&&distinct[k]>=0&&distinct[k]<=m.ids.length+1e-8&&
+    (!shapes||jobs[k]<=shapes[k].rows*distinct[k]+1e-8),'fixed group');
+  return {ids:m.ids,jobs,distinct};
 }
 
 // Every Flash site reconstructs the same map. Validate all nested input
 // before evaluating costs, including maps from a remote coordinator.
 export function validateExact(x,model,cards) {
   const count=model==='flash'?36:28;
-  requireExact(keys(x,['version','maxHelpers','maxExperts','rates','edges','blocks','fixed'])&&
-    x.version===1&&integer(x.maxHelpers,1,12)&&integer(x.maxExperts,1,480)&&
+  const fields=['version','maxHelpers','maxExperts','rates','edges','blocks','fixed'];
+  if(x?.version===2) {
+    fields.push('shapes');
+    requireExact(Array.isArray(x.shapes)&&integer(x.shapes.length,2,48),'shapes');
+    const seen=new Set();
+    for(const s of x.shapes) {
+      requireExact(keys(s,['phase','rows','count'])&&['verify','prefill','inference'].includes(s.phase)&&
+        integer(s.rows,1,16)&&integer(s.count,1,Number.MAX_SAFE_INTEGER)&&!seen.has(s.phase+'/'+s.rows),'shape');
+      seen.add(s.phase+'/'+s.rows);
+    }
+  }
+  requireExact(keys(x,fields)&&(x.version===1||x.version===2)&&integer(x.maxHelpers,1,12)&&integer(x.maxExperts,1,480)&&
     Array.isArray(x.rates)&&x.rates.length===cards.length&&Array.isArray(x.edges)&&x.edges.length<=512&&
     Array.isArray(x.blocks)&&integer(x.blocks.length,1,count)&&Array.isArray(x.fixed)&&x.fixed.length<=count*12,'policy');
   for(const r of x.rates) requireExact(Array.isArray(r)&&r.length===2&&positive(r[0])&&positive(r[1]),'card rates');
@@ -57,17 +109,17 @@ export function validateExact(x,model,cards) {
   }
   for(const b of x.blocks) {
     requireExact(keys(b,['layer','tiles','usage'])&&integer(b.layer,1,count)&&!blocks.has(b.layer),'layer');
-    blocks.set(b.layer,unpack(b));
+    blocks.set(b.layer,unpack(b,x.shapes));
   }
   const owners=new Map(),targets=new Map();
   for(const m of x.fixed) {
     requireExact(keys(m,['site','from','to','layer','ids','jobs','distinct'])&&blocks.has(m.layer)&&
-      Array.isArray(m.ids)&&integer(m.ids.length,1,x.maxExperts)&&Number.isFinite(m.jobs)&&Number.isFinite(m.distinct)&&
-      m.jobs>=m.distinct-1e-8&&m.distinct>=0&&m.distinct<=m.ids.length+1e-8,'fixed group');
+      Array.isArray(m.ids)&&integer(m.ids.length,1,x.maxExperts),'fixed group');
+    const load=fixedLoad(m,x.shapes);
     const index=id=>cards.findIndex(c=>c.site===m.site&&c.id===id);
     const i=index(m.from),j=index(m.to);
     requireExact(links.has(i+'/'+j),'missing fixed link');
-    if(!owners.has(m.layer)) owners.set(m.layer,{i,ids:new Set(),helpers:new Set(),jobs:0,distinct:0});
+    if(!owners.has(m.layer)) owners.set(m.layer,{i,ids:new Set(),helpers:new Set(),jobs:load.jobs.map(()=>0),distinct:load.jobs.map(()=>0)});
     const o=owners.get(m.layer),b=blocks.get(m.layer);
     requireExact(o.i===i&&!o.helpers.has(j),'ambiguous owner or helper');
     o.helpers.add(j);
@@ -77,9 +129,11 @@ export function validateExact(x,model,cards) {
       requireExact(integer(id,0,511)&&(!k||m.ids[k-1]<id)&&!o.ids.has(id),'duplicate or unordered ID');
       o.ids.add(id);
     }
-    o.jobs+=m.jobs;o.distinct+=m.distinct;
-    requireExact(o.ids.size<=x.maxExperts&&targets.get(i).size<=x.maxHelpers&&o.jobs<=b.jobs+1e-5&&
-      o.distinct<=b.distinct+1e-5,'fixed assignments exceed policy');
+    for(let k=0;k<b.jobs.length;k++) {
+      o.jobs[k]+=load.jobs[k];o.distinct[k]+=load.distinct[k];
+      requireExact(o.ids.size<=x.maxExperts&&targets.get(i).size<=x.maxHelpers&&o.jobs[k]<=b.jobs[k]+1e-5&&
+        o.distinct[k]<=b.distinct[k]+1e-5,'fixed assignments exceed policy');
+    }
   }
 }
 
@@ -105,25 +159,59 @@ export function exactLayout({model,cards,plan,partial=false}) {
       model==='nano'&&(!from.nanoSplit||!to.nanoSplit)) continue;
     links[i].set(j,{latency,bandwidth});
   }
-  const blocks=new Map(x.blocks.map(b=>[b.layer,unpack(b)]));
+  const blocks=new Map(x.blocks.map(b=>[b.layer,unpack(b,x.shapes)]));
   const work=(i,distinct,jobs)=>{
     const [bw,tops]=x.rates[idx[i]];
     return Math.max(distinct*bytes/(1000*bw),jobs*bytes*(64/17)/(1e6*tops));
   };
-  function price(i,b,groups) {
-    if(!groups.size) return 0;
-    let jobs=b.jobs,reads=b.distinct,helper=0,transfer=0,slowest=Infinity;
-    for(const [j,p] of groups) {
-      const {latency,bandwidth}=links[i].get(j);
-      jobs-=p.jobs;reads-=p.distinct;
-      helper=Math.max(helper,work(j,p.distinct,p.jobs));
-      transfer+=Math.min(1,p.distinct)*latency+4*p.jobs*(3*latent+2)/(1000*bandwidth);
-      slowest=Math.min(slowest,bandwidth);
+  const shapes=x.shapes??[{phase:'inference',count:1}];
+  const gen=phaseWeights(shapes,'verify'),prompt=phaseWeights(shapes,'prefill');
+  const rates=idx.map(i=>plan.cards[i]),batch=rates.map(c=>c.prefillUs??c.us);
+  // Keep queue occupancy separate from owner elapsed time. A helper can
+  // serve several owners and can itself delegate some of its own work.
+  const service=cards.map((c,i)=>sum(batch[i].slice(c.firstLayer-1,c.lastLayer)));
+  const elapsed=service.map((us,i)=>{
+    const a=rates[i-1],b=rates[i];
+    const link=a?.site===b.site&&plan.links?.find(l=>l.site===b.site&&l.from===a.id&&l.to===b.id);
+    return us+(link?.prefillUs??link?.us??0);
+  });
+  function price(i,layer,b,groups) {
+    const result={serial:0,prefill:0,retained:0,helpers:new Map()};
+    if(!groups.size) return result;
+    for(let k=0;k<shapes.length;k++) {
+      let jobs=b.jobs[k],reads=b.distinct[k],helper=0,transfer=0,slowest=Infinity;
+      for(const [j,p] of groups) {
+        const {latency,bandwidth}=links[i].get(j);
+        jobs-=p.jobs[k];reads-=p.distinct[k];
+        const use=work(j,p.distinct[k],p.jobs[k]);
+        result.helpers.set(j,(result.helpers.get(j)??0)+prompt[k]*use);
+        helper=Math.max(helper,use);
+        transfer+=Math.min(1,p.distinct[k])*latency+4*p.jobs[k]*(3*latent+2)/(1000*bandwidth);
+        slowest=Math.min(slowest,bandwidth);
+      }
+      transfer+=4*(b.jobs[k]/10)*(latent+10)/(1000*slowest);
+      const own=work(i,Math.max(0,reads),Math.max(0,jobs)),before=work(i,b.distinct[k],b.jobs[k]);
+      // Which branch finishes last may change with width. Combine queues
+      // before averaging, and charge the common staging copy just once.
+      const delta=Math.max(own,helper)+transfer-before;
+      result.serial+=gen[k]*delta;
+      result.prefill+=prompt[k]*delta;
+      result.retained+=prompt[k]*(own-before);
     }
-    transfer+=4*(b.jobs/10)*(latent+10)/(1000*slowest);
-    return Math.round(Math.max(work(i,reads,jobs),helper)+transfer-work(i,b.distinct,b.jobs));
+    result.serial=Math.max(1-rates[i].us[layer-1],Math.round(result.serial));
+    result.prefill=Math.max(1-batch[i][layer-1],Math.round(result.prefill));
+    result.retained=Math.max(-batch[i][layer-1],result.retained);
+    return result;
   }
-  const zeros=()=>cards.map(()=>0),deltas=zeros(),ipc=zeros(),costUs=zeros();
+  const zeros=()=>cards.map(()=>0),deltas=zeros(),ipc=zeros(),costUs=zeros(),prefillUs=zeros(),serviceDeltaUs=zeros();
+  const peak=()=>Math.max(...cards.map((_,i)=>Math.max(elapsed[i]+prefillUs[i],service[i]+Math.round(serviceDeltaUs[i]))));
+  const empty=()=>({jobs:shapes.map(()=>0),distinct:shapes.map(()=>0)});
+  function accumulate(group,p) {
+    for(let k=0;k<shapes.length;k++) {
+      group.jobs[k]+=p.jobs[k];
+      group.distinct[k]+=p.distinct[k];
+    }
+  }
   const owned=cards.map(()=>new Map()),partners=cards.map(()=>new Set());
   const text=cards.map(()=>header);
   const room=i=>cards[i].spareBytes-deltas[i]-ipc[i]-(ipc[i]?margin:0);
@@ -136,9 +224,17 @@ export function exactLayout({model,cards,plan,partial=false}) {
       ipc[i]+=ipcBytes;ipc[j]+=ipcBytes;
       partners[i].add(j);
     }
-    const group=bank.get(j)??{ids:[],distinct:0,jobs:0};
-    group.ids.push(...p.ids);group.jobs+=p.jobs;group.distinct+=p.distinct;
+    const block=blocks.get(layer),prior=price(i,layer,block,bank);
+    const group=bank.get(j)??{ids:[],...empty()};
+    group.ids.push(...p.ids);
+    accumulate(group,p);
     bank.set(j,group);owned[i].set(layer,bank);
+    const after=price(i,layer,block,bank);
+    if(![after.serial,after.prefill].every(n=>Number.isSafeInteger(n)&&Math.abs(n)<=600000000)) return false;
+    costUs[i]+=after.serial-prior.serial;
+    prefillUs[i]+=after.prefill-prior.prefill;
+    serviceDeltaUs[i]+=after.retained-prior.retained;
+    serviceDeltaUs[j]+=after.helpers.get(j)-(prior.helpers.get(j)??0);
     text[i]+=charge;
     deltas[i]-=p.ids.length*bytes;deltas[j]+=p.ids.length*bytes;
     return true;
@@ -149,18 +245,20 @@ export function exactLayout({model,cards,plan,partial=false}) {
       const i=cards.findIndex(c=>c.site===m.site&&c.id===m.from),j=cards.findIndex(c=>c.site===m.site&&c.id===m.to);
       if(i>=0&&j>=0&&poolPair(cards[i].worker,cards[j].worker)&&!poolAllowed(cards[i].worker,cards[j].worker,plan.inexact))
         throw Error('Fixed mixed expert kernels require inexact:true in resident pricing');
-      if(i<0||!links[i].has(j)||cards[i].firstLayer>m.layer||cards[i].lastLayer<m.layer||!add(i,j,m.layer,m)) return failed;
+      if(i<0||!links[i].has(j)||cards[i].firstLayer>m.layer||cards[i].lastLayer<m.layer||!add(i,j,m.layer,fixedLoad(m,x.shapes))) return failed;
     }
   } else {
     // Resolve memory deficits before considering speed-only improvements.
     // Consider a range of tile counts per edge, including several layers
     // on the same pair. Re-evaluate contention after each allocation.
     const next=new Map();
+    let ceiling;
     function choice(i,required,{minimum=0,via,credit=0}={}) {
       let best;
+      const limitUs=required?peak():ceiling;
       for(const [layer,b] of blocks) {
         if(layer<cards[i].firstLayer||layer>cards[i].lastLayer) continue;
-        const start=next.get(layer)??0,bank=owned[i].get(layer)??new Map(),prior=price(i,b,bank);
+        const start=next.get(layer)??0,bank=owned[i].get(layer)??new Map(),prior=price(i,layer,b,bank);
         if((start+1)*32>x.maxExperts) continue;
         for(const j of links[i].keys()) {
           if(via!==undefined&&j!==via) continue;
@@ -169,23 +267,31 @@ export function exactLayout({model,cards,plan,partial=false}) {
           const free=room(j)+credit-(fresh?ipcBytes:0)-(ipc[j]?0:margin);
           const limit=Math.min(Math.floor(x.maxExperts/32)-start,Math.floor(free/(32*bytes)));
           if(limit<1) continue;
-          const old=bank.get(j),rows={jobs:0,distinct:0};
+          const old=bank.get(j),rows=empty(),total=empty();
+          if(old) accumulate(total,old);
           let length=text[i]+(old?0:prefix);
           const trial=new Map(bank);
+          trial.set(j,total);
           for(let size=1;size<=limit;size++) {
             const t=b.groups[start+size-1];
             length+=idBytes(t.ids);
             if(length>maxText) break;
-            rows.jobs+=t.jobs;rows.distinct+=t.distinct;
-            trial.set(j,{jobs:(old?.jobs??0)+rows.jobs,distinct:(old?.distinct??0)+rows.distinct});
-            const us=price(i,b,trial)-prior;
+            accumulate(rows,t);accumulate(total,t);
+            const after=price(i,layer,b,trial),us=after.serial-prior.serial;
             if(!required&&us>=0) continue;
+            const incoming=after.helpers.get(j)-(prior.helpers.get(j)??0);
+            const projected=Math.max(elapsed[i]+prefillUs[i]+after.prefill-prior.prefill,
+              service[j]+Math.round(serviceDeltaUs[j]+incoming));
+            if(!required&&projected>limitUs) continue;
             const relief=size*32*bytes-(fresh?ipcBytes:0);
             const need=minimum||-room(i)+(ipc[i]?0:margin);
             if(relief<minimum||!required&&relief<need) continue;
-            const score=required&&us>=0?us/Math.min(need,relief):us;
+            // A saturated helper is still valid for mandatory VRAM relief.
+            // Penalize a new throughput bottleneck only while ranking cuts.
+            const penalty=us+Math.max(0,projected-limitUs);
+            const score=required&&penalty>=0?penalty/Math.min(need,relief):penalty;
             if(!best||score<best.score||score===best.score&&size<best.size)
-              best={score,size,j,layer,start,relief,jobs:rows.jobs,distinct:rows.distinct};
+              best={score,size,j,layer,start,relief,jobs:[...rows.jobs],distinct:[...rows.distinct]};
           }
         }
       }
@@ -222,6 +328,9 @@ export function exactLayout({model,cards,plan,partial=false}) {
       const move=choice(i,true);
       if(!(move?apply(i,move):makeRoom(i))) return failed;
     }
+    // Optional generation gains can consume spare prefill capacity up to
+    // the bottleneck of the feasible memory layout, never above it.
+    ceiling=peak();
     for(const i of order) {
       let move;
       while((move=choice(i,false))) if(!apply(i,move)) return failed;
@@ -230,12 +339,11 @@ export function exactLayout({model,cards,plan,partial=false}) {
   if(cards.some((_,i)=>room(i)<0)) return failed;
   const moves=[];
   for(const [i,layers] of owned.entries()) for(const [layer,groups] of layers) {
-    const us=price(i,blocks.get(layer),groups);
-    if(!Number.isSafeInteger(us)||Math.abs(us)>600000000) return failed;
-    costUs[i]+=Math.max(us,1-plan.cards[idx[i]].us[layer-1]);
     for(const [j,p] of groups) moves.push({site:cards[i].site,from:cards[i].id,to:cards[j].id,layer,
       ...kernelPolicy(cards[i].worker,cards[j].worker,plan.inexact),
       ids:p.ids.sort((a,b)=>a-b),experts:p.ids.length,bytes:bytes*p.ids.length});
   }
-  return {fits:true,moves,deltas,ipc,costUs};
+  for(const field of [costUs,prefillUs,serviceDeltaUs])
+    if(field.some(us=>!Number.isFinite(us)||Math.abs(us)>600000000*blocks.size)) return failed;
+  return {fits:true,moves,deltas,ipc,costUs,prefillUs,serviceDeltaUs:serviceDeltaUs.map(v=>Math.round(v)||0)};
 }
