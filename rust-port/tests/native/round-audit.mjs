@@ -1,6 +1,7 @@
 // Compare outputs of generate with identical requests apart from the
 // drafter, GPU layout and coordinator width. Supply each matching plan.
 import assert from 'node:assert/strict';
+import {auditTransfer} from './transfer-audit.mjs';
 import {createHash} from 'node:crypto';
 import {readFileSync} from 'node:fs';
 import {resolve} from 'node:path';
@@ -56,26 +57,50 @@ export function audit(plan, result, log) {
     const eogMatch=s.accepted+s.rewound-s.guesses;
     assert(eogMatch===0 || (eogMatch===1 && result.eog));
   }
-  const entries = log.trim().split(/\r?\n/).filter(line=>line.startsWith('column_parallel,'));
+  const records=log.trim().split(/\r?\n/);
+  const entries=records.filter(line=>line.startsWith('column_parallel,'));
+  const relays=records.filter(line=>line.startsWith('stage_exchange,'));
+  const experts=records.filter(line=>line.startsWith('expert_exchange,'));
+  assert.equal(relays.length,stages.length-1,'missing or extra stage transfer');
+  let assignments=0;
   const blocks=new Set();
-  for (const stage of stages) {
+  for (const [i,stage] of stages.entries()) {
+    if(i>0){
+      const relay=/^stage_exchange,first,(\d+),peer_bytes,(\d+),staged_bytes,(\d+)$/.exec(relays[i-1]);
+      assert(relay,'malformed stage transfer');
+      const [,first,peer,staged]=relay.map(Number);
+      assert(first===stage.first && integer(peer+staged),'invalid stage transfer');
+      auditTransfer(stages[i-1].device.backend,stage.device.backend,stage.transfer,peer,staged);
+    }
     const helpers = stage.helpers ?? [];
+    for(const [h,helper] of helpers.entries()){
+      for(const block of Object.keys(helper.blocks??{})){
+        const evidence=experts.filter(s=>s.startsWith('expert_exchange,block,'+block+',helper,'+h+','));
+        assert.equal(evidence.length,1,'missing or duplicate expert transfer');
+        const counters=/^expert_exchange,block,\d+,helper,\d+,tiles,(\d+),peer_bytes,(\d+),staged_bytes,(\d+),product_bytes_saved,\d+$/.exec(evidence[0]);
+        assert(counters,'malformed expert transfer');
+        const [,tiles,peer,staged]=counters.map(Number);
+        assert.equal(tiles>0,peer+staged>0,'inconsistent expert activity');
+        auditTransfer(stage.device.backend,helper.device.backend,helper.transfer,peer,staged);
+        assignments++;
+      }
+    }
     const index=helpers.findIndex(h=>h.tensor_parallel);
     if(index<0)continue;
     for(let i=stage.first;i<stage.end;i++){
       const lines=entries.filter(x=>x.startsWith('column_parallel,block,'+i+','));
       assert.equal(lines.length,1,'missing or duplicate tensor-parallel block '+i);
-      const row=lines[0].split(',');
-      assert.equal(+row[4],index);
-      assert(integer(+row[6])&&integer(+row[8])&&+row[8]>=+row[6]);
-      const direct=+row[10],staged=+row[12];
-      assert(direct>=0 && staged>=0 && integer(direct+staged));
-      if(helpers[index].transfer==='peer')assert.equal(staged,0,'unexpected host staging');
-      if(helpers[index].transfer==='staged')assert.equal(direct,0);
+      const row=/^column_parallel,block,\d+,helper,(\d+),matrices,(\d+),calls,(\d+),peer_bytes,(\d+),staged_bytes,(\d+)$/.exec(lines[0]);
+      assert(row,'malformed tensor transfer');
+      const [,helper,matrices,calls,direct,staged]=row.map(Number);
+      assert.equal(helper,index);
+      assert(integer(matrices)&&integer(calls)&&calls>=matrices&&integer(direct+staged));
+      auditTransfer(stage.device.backend,helpers[index].device.backend,helpers[index].transfer,direct,staged);
       blocks.add(i);
     }
   }
   assert.equal(entries.length,blocks.size);
+  assert.equal(experts.length,assignments,'unexpected expert transfer');
   return {family,shards:shards.map(x=>x.sha256),prompt:plan.prompt,cap:result.cap,
     sampling:plan.sampling,promptTokens:result.prompt_tokens,generated:result.generated,
     eog:result.eog,tokenSha:result.token_sha256,logitSha:result.decode_logits_sha256,prefixes:result.prefixes};

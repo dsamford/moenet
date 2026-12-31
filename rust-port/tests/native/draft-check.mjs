@@ -10,6 +10,7 @@
 // Confirmed states are synthetic. The reference covers the two projections
 // and token/gap choice only. This does not score end-to-end model quality.
 import assert from 'node:assert/strict';
+import {auditTransfer} from './transfer-audit.mjs';
 import {spawnSync} from 'node:child_process';
 import {createHash} from 'node:crypto';
 import {mkdirSync,readFileSync,realpathSync,statSync,statfsSync,writeFileSync} from 'node:fs';
@@ -93,9 +94,7 @@ function audit(log,owner,helper,rounds){
   const [id,tiles,peer,staged,saved]=counts;
   assert.equal(id,block);
   assert([peer,staged,saved].every(n=>n%unit===0),'Misaligned MTP payload');
-  if(helper.transfer==='peer')assert.equal(staged,0,'Unexpected host staging');
-  if(helper.transfer==='staged'||owner.backend!==helper.device.backend)
-    assert.equal(peer,0,'Unexpected direct transfer');
+  auditTransfer(owner.backend,helper.device.backend,helper.transfer,peer,staged);
   const launches=rounds.flatMap(r=>[r.tokens.length,...Array(r.depth).fill(1)]);
   assert(tiles>0&&tiles<=launches.length,'Missing or excessive helper activity');
   const activeRows=(peer+staged+saved)/(11*unit);
@@ -415,6 +414,12 @@ if(process.argv.length===3&&process.argv[2]==='--self-test'){
     assert.equal(check(evidence(144,0)).jobs,120);
     assert.equal(check(evidence(0,144),'staged').activeRows,24);
     assert.equal(check(evidence(72,72),'auto').jobs,120);
+    const hipOwner={...owner,backend:'hip'};
+    const hipHelper=splitPlan(hipOwner,family,{...card,backend:'hip'},'auto');
+    assert.equal(audit(evidence(0,144),hipOwner,hipHelper,rounds).jobs,120);
+    assert.throws(()=>audit(evidence(72,72),hipOwner,hipHelper,rounds),/unexpected direct/);
+    delete hipHelper.transfer;
+    assert.throws(()=>audit(evidence(144,0),hipOwner,hipHelper,rounds),/unexpected direct/);
     assert.equal(check(evidence(4,0,1,7)).activeRows,1);
     assert.throws(()=>check(evidence(144,0),'staged'));
     assert.throws(()=>check(evidence(0,144)));

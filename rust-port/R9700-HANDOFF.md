@@ -1,5 +1,7 @@
 # R9700 kernel qualification
 
+**Keep AMD sessions staged.** The default and `"auto"` bypass all HIP peer probes. Verify zero direct bytes on each AMD link. Run the [separate no-model qualification](HIP-SAFETY.md) only on a reserved pair. A passing transfer test does not promote peer DMA to session use.
+
 Use a clean worktree at the published Rust commit. Follow [the end-to-end qualification plan](NATIVE-ROUND.md) for column-parallel projections, drafting and sampling. Use the existing fork only as a separate process. The Rust tree before the patch is identical at `ae7f8fd`, `da5ac22` and `03ee533` (tree `2eebd3049ecf6e7261129f73049c135bdcd01ec4`). Preserve the clean integrated worker for a separate comparison. Record the source commit and any patch hash, HIP compiler, driver, device PCI identity, power limit, model digests and load with each result. Keep the Windows registration service and active workers unchanged.
 
 ## What the lab has established

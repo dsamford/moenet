@@ -9,6 +9,7 @@ mod device_bounds;
 mod gpu_bounds;
 mod cuda_matrix_bounds;
 mod dma_bounds;
+mod hip_peer_bounds;
 mod exchange_bounds;
 mod upload_bounds;
 mod matrix_bounds;
@@ -1364,6 +1365,7 @@ fn main() {
     check_cuda_pack();
     check_cuda_bundle();
     check_dma();
+    hip_peer_bounds::check();
     check_exchange();
     check_admission();
     assert_eq!(gpu_bounds::slot(0,0,u64::MAX),None);
