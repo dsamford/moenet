@@ -99,7 +99,8 @@ row of this table with moenet. Check with `.\moenet.cmd inventory`: the card mus
 - On Windows a session needs a driver mode with Vulkan: see [Windows driver modes](#windows-driver-modes).
 - `sm_61` code cannot run on newer cards. We ran the driver's translation of the same intermediate code (PTX) on an RTX 4090.
   It passed the self-test at small and full size, with the layer shapes of Nano and Flash, on both paths. At full size every printed
-  result equals that of the CUDA 13 library. The warp test found no violation, and errors planted in the source were found. One
+  result equals that of the CUDA 13 library. Two blocks of the calibrated Nano model with recorded inputs passed as well. The warp
+  test found no violation. All 11 errors planted in the source were found, one only at full size and one only by the warp test. One
   complete Nano session (10 layers on that card, two Radeon AI PRO R9700s for the rest) gave the same 256 tokens as an earlier
   session with the CUDA 13 library. For these runs a test build let the library accept a newer card. The released one refuses it.
 - That tests the source and the compiler's first stage. It does not test the P40's real instructions, its memory limits, its
