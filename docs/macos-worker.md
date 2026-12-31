@@ -32,6 +32,8 @@ node tools/gpu-cli.mjs inventory
 * The programs go to `.cache/macos-native`. Metal compiles the kernels when a program opens the GPU, which can take a moment the first time.
 * The script ends with a small self-test against the CPU reference. It must print `PASSED: 0 of ... checks failed`.
 
+The worker reports its opening path when connecting. During warm-up it times the paths that passed the bitwise check on its own layers. The local `MOENET_GPU_KERNELS` line shows the selection for each batch width or the reason for a fixed fallback. Placement measures generated layers under the same policy and keeps separate cached timings for fixed and automatic mode. To keep one path throughout, set `MOENET_GPU_FIXED_PATH=1` before starting the worker.
+
 Then test every advertised kernel path on small and full-size synthetic Nano layers. This needs no model files and can take several minutes.
 
 ~~~sh
