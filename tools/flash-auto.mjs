@@ -13,6 +13,7 @@ import {batchRows,contextSize} from '../runtime/wan/context.mjs';
 import {pipelineDepth} from '../runtime/wan/lanes.mjs';
 import {validateExpertPlan,residentStages} from '../runtime/wan/resident-experts.mjs';
 import {poolWorker} from '../runtime/wan/expert-pool.mjs';
+import {localMoves,validatePrivateRoute} from '../runtime/wan/private-experts.mjs';
 
 
 const siteId=id=>typeof id==='string'&&/^[A-Za-z0-9][A-Za-z0-9._-]{0,62}$/.test(id);
@@ -24,9 +25,9 @@ const architectures={
   cuda:['sm_120','sm_89'],hip:['gfx906','gfx1201'],sycl:['intel_gpu_bmg_g21','intel_gpu_bmg_g31']
 };
 
-// Exact layouts are recomputed on every participating site. Version 3
-// includes the preference for one distinct owner per HIP helper.
-export const exactPlanner=3;
+// Every site replays the search. Version 4 prices shared helper load
+// against the current pipeline peak and accepts phase-only tables.
+export const exactPlanner=4;
 
 // Never interpret a Nano sample or a measurement at another batch size
 // as a Flash layer time.
@@ -100,6 +101,8 @@ export function sanitizeFlashProbe(probe,{coordinator=false}={}) {
 export function assembleFlash(trial,probes) {
   if(trial.expertPools!==undefined)
     throw Error('Unsupported expertPools route. Supply exact.fixed in the resident expert settings.');
+  if(trial.privateExperts!==undefined&&trial.expertPlan!==undefined)
+    throw Error('A private expert route already names every card and layer. Remove the resident expert prices');
   const {context,epoch,manifestSha256,rows=8,pipeline=5,format,formats,include=[],relay=false,links}=trial;
   if(!Array.isArray(include)||typeof relay!=='boolean') throw Error('Expected include as a list of site IDs and relay as a boolean');
   if(!include.every(siteId)) throw Error('Expected a list of machine IDs');
@@ -141,6 +144,10 @@ export function assembleFlash(trial,probes) {
     }
     snapshot.expertPlan=structuredClone(plan);
   }
+  // The finished layout with keyed digests. Every site checks it against the same budgets,
+  // and none has to plan it again.
+  if(trial.privateExperts!==undefined)
+    snapshot.privateExperts=structuredClone(validatePrivateRoute(trial.privateExperts,'flash',manifestSha256));
   if(format!==undefined&&formats!==undefined) throw Error('Remove "format" from the settings to choose one for each class of link');
   // Registration measures the links. Longer private chains stay exact.
   const directChain=sites.length>2&&!relay;
@@ -173,7 +180,7 @@ export function assembleFlash(trial,probes) {
 // with our own probe in its original slot, then require an exact match before
 // replanning. In particular, no scratch-memory override or TLS endpoint can
 // come from a coordinator's JSON. Live PCI and VRAM are rechecked at launch.
-export function validateFlashAssignment(config,probe,route) {
+export function validateFlashAssignment(config,probe,route,{source=process.env,fingerprint,saveSets}={}) {
   const local=sanitizeFlashProbe(probe);
   if(config?.coordinator!==false||config.site!==local.id||config.listen!==undefined||config.next!==undefined)
     throw Error('Expected the enrolled Flash worker site without private endpoints');
@@ -194,11 +201,11 @@ export function validateFlashAssignment(config,probe,route) {
     return {id:s.id,devices:s.devices.map(({layerMs,...d})=>layerMs===undefined?d:
       {...d,flashLayerMs:{[options.rows]:layerMs}})};
   });
-  const expected=assembleFlash({...options,context:snapshot.context,include:snapshot.include,expertPlan:snapshot.expertPlan},probes);
+  const expected=assembleFlash({...options,context:snapshot.context,include:snapshot.include,expertPlan:snapshot.expertPlan,privateExperts:snapshot.privateExperts},probes);
   if(!isDeepStrictEqual(expected,{snapshot,options})) throw Error('Flash assignment differs from advertised inventory or includes unexpected fields');
   const {session,plan}=flashRoute(snapshot,options);
-  for(const fingerprint of [route.fingerprint,config.approvedFingerprint])
-    if(fingerprint!==undefined&&fingerprint!==session.fingerprint) throw Error('Flash assignment fingerprint mismatch');
+  for(const expectedHash of [fingerprint,route.fingerprint,config.approvedFingerprint])
+    if(expectedHash!==undefined&&expectedHash!==session.fingerprint) throw Error('Flash assignment fingerprint mismatch');
   const assigned=plan.devices.filter(d=>d.site===local.id);
   if(!assigned.length) throw Error('No active Flash assignment for this worker');
   const caps=parseVramLimit(config.vramLimit??'auto');
@@ -209,5 +216,9 @@ export function validateFlashAssignment(config,probe,route) {
     const need=d.estimatedVramBytes+(d.ipcBytes?512*2**20:0);
     if(need>Math.min(d.budgetBytes,caps[d.deviceId]??Infinity)) throw Error('Flash assignment exceeds the local VRAM limit');
   }
+  // Only a checked automatic assignment may commit a price answer.
+  // Fixed lists and ordinary replays are strictly read-only.
+  if(snapshot.privateExperts) saveSets?.(snapshot.privateExperts.moves);
+  localMoves(plan,local.id,'flash',local.manifestSha256,{source});
   return {session,plan};
 }

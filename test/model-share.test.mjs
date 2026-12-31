@@ -15,6 +15,7 @@ import {reader} from '../runtime/wan/transport.mjs';
 import {askedLayout,chooseParts,endShare,fetchFiles,openLayout,pacer,pieceBytes,planFetch,serveShare,sharedLayouts,speedLimit,window} from '../runtime/wan/model-share.mjs';
 import {layerIndex} from '../runtime/wan/layer-files.mjs';
 import {send} from '../runtime/wan/peer.mjs';
+import {fetchDesk} from '../tools/gpu-share.mjs';
 
 const host='127.0.0.1',MiB=1024*1024;
 const sha=b=>createHash('sha256').update(b).digest('hex');
@@ -108,6 +109,26 @@ test('the plan refuses foreign files and too little space before anything moves'
   await assert.rejects(planFetch(join(root,'b'),layout,files),/Another flash-layout/);
   assert.equal((await planFetch(join(root,'c'),layout,files)).need,files.reduce((n,f)=>n+f.bytes,0));
   assert.deepEqual(await readdir(join(root,'c')),[]);
+});
+
+test('a conflicting layout created while fetching prevents completion',async t=>{
+  const root=await temp(t),{pin,text}=await model(join(root,'m'),{sizes:[2,2,2,2,2]});
+  const layout=openLayout(askedLayout('flash',pin),text),plan=await planFetch(root,layout,[]);
+  const path=join(root,layout.name);
+  await writeFile(path,'{}');
+  await assert.rejects(fetchFiles({},layout,plan),/appeared during the transfer/);
+  assert.equal(await readFile(path,'utf8'),'{}');
+});
+
+test('a saved request fails once if a worker returns sharing a different layout',async t=>{
+  const state=await temp(t),path=join(state,'fetch.local.json'),sent=[];
+  await writeFile(path,JSON.stringify({id:'w',model:'flash',dir:state,parts:'all',pin:'a'.repeat(64)}));
+  const desk=await fetchDesk({state,put:async(_,message)=>sent.push(message),log:()=>{}});
+  await assert.rejects(desk.session('w',{},null,{share:1,models:[]}),/Invalid offer/);
+  await assert.rejects(desk.session('w',{},null,{share:1,models:[{model:'flash',files:6,sha256:'b'.repeat(64)}]}),/different layout/);
+  assert.deepEqual(sent,[{accepted:true}]);
+  assert.match(desk.describe().error,/different layout/);
+  await assert.rejects(readFile(path),/ENOENT/);
 });
 
 // Both ends of a local socket with the framing of the registration. The first
@@ -217,6 +238,8 @@ test('an enrolled worker shares a folder, and a fetch survives lost connections 
   const shared=()=>until(async()=>(await list()).shares);
   let sharing=begin({'max-mbps':'200'});
   assert.deepEqual((await shared()).map(s=>s.models),[[{model:'flash',files:6}]]);
+  await assert.rejects(fetch({pin:'a'.repeat(64)}),/different layout/);
+  assert.equal((await list()).fetch,undefined);
   await assert.rejects(fetch({model:'mxfp4',pin:undefined}),/shares only flash/);
   await assert.rejects(fetch({parts:'9-10'}).then(()=>until(async()=>{const {error}=(await list()).fetch;if(error) throw Error(error);})),/no part 9, 10/);
   await shared();
@@ -289,7 +312,20 @@ test('an enrolled worker shares a folder, and a fetch survives lost connections 
   await fetch({parts:'spine'});
   await until(async()=>(await list()).fetch.finished);
   assert.ok(spine.equals(await readFile(join(to,'flash-spine.gguf'))));
+  // A transfer from a revoked worker must not occupy the only slot forever.
+  const saved=join(state,'fetch.local.json');
+  await fetch({parts:'2',dir:join(root,'revoked'),maxMbps:'1'});
+  await until(async()=>(await list()).fetch.state==='receiving');
+  const pending=await readFile(saved);
   await control(state,{command:'revoke',id});
   await until(async()=>!(await list()).shares);
+  assert.equal((await list()).fetch,undefined);
+  await assert.rejects(readFile(saved),/ENOENT/);
   await assert.rejects(fetch(),/Unknown worker/);
+  // Also release an orphan left by an older server or an interrupted revoke.
+  await server.close();
+  await writeFile(saved,pending);
+  server=await startServer(options,hooks);
+  assert.equal((await list()).fetch,undefined);
+  await assert.rejects(readFile(saved),/ENOENT/);
 });

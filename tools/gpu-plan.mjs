@@ -174,6 +174,27 @@ export function gpuDraftSelection(requested,{policy,resident,supported=true,ahea
   return {draftMode,policy,proposalLimit:typeof k==='number'?k:maxGpuDraft};
 }
 
+// The rollback window stays fixed in a resident session. The draft
+// policy can change between requests, even for the same loaded route.
+export function nanoCalibration(history,sites,{profile,digest,rows,tokens,draftMode,policy},options) {
+  const scope=p=>{
+    // The report schema represents an unspecified CLI policy as null.
+    const choice=decoderChoice(draftMode,p??undefined);
+    return {model:'nano',digest,profile,rows,verifyRows:typeof choice==='number'?choice+1:0,
+      draftMode,draft:p??draftMode,context:Math.ceil(Math.log2(Math.max(1,tokens)))};
+  };
+  return {
+    expertPlan:history.prices(scope(policy),sites,options),
+    onPhaseSample:(sample,active)=>{
+      if(sample.draftMode!==draftMode) return;
+      // A two-site elastic pool may omit GPUs. Preserve the binding of
+      // its offer, but index the report by the actual loaded workers.
+      const observed=active?[{...sites[0],devices:active.slice(0,1)},{...sites[1],devices:active.slice(1)}]:sites;
+      history.record(scope(sample.policy),observed,sample);
+    }
+  };
+}
+
 export function gpuPlan(tokens=full,linuxCount=1,profile='iq2',counts,outputCap=stageCap,rows,requested,returnHead=false,native=[],policy,layers) {
   if(typeof returnHead!=='boolean'||(returnHead&&!nativeExperts(profile))) throw Error('Head return requires MXFP4');
   const model=gpuModel(profile);
@@ -385,9 +406,9 @@ export function chooseNanoLayers(cards,cut,unit,vram,stages,previous,reserved) {
     const peak=(i,s,n)=>residentPeak(stages,i,s,n,terms[i]);
     return chooseLayers(cards,cut,unit,need,routed.length,peak,serial);
   }
-  const exact=stages?.plan?.exact;
-  const peak=exact?(i,s,n)=>residentPeak(stages,i,s,n):stages?.cost;
-  const result=chooseLayers(cards,cut,unit,vram,routed.length,peak,exact&&stages.cost);
+  const phased=stages?.plan?.exact||stages?.wholePhases;
+  const peak=phased?(i,s,n)=>residentPeak(stages,i,s,n):stages?.cost;
+  const result=chooseLayers(cards,cut,unit,vram,routed.length,peak,phased&&stages.cost);
   if(!result.counts&&stages?.split)
     result.counts=nanoSplitCuts({cards,stages,cut,vram,previous,reserved});
   return result;
@@ -507,12 +528,14 @@ export function chooseGpuLayout({tokens=full,profile='iq2',devices,outputCap=sta
     const score=[slowest,total];
     if(shared) score.push(Math.max(...costs)-Math.min(...costs),
       -Math.min(...placement.map(d=>d.spareBytes)));
-    if(better(score,best?.score)) best={score,linuxBottleneckMs,layerCounts,devices:placement,prices,expertMoves:paired?.expertMoves};
+    if(better(score,best?.score)) best={score,linuxBottleneckMs,layerCounts,devices:placement,prices,
+      expertMoves:paired?.expertMoves,hipDiagnostics:paired?.hipDiagnostics};
   }
   if(!best) throw Error('Insufficient GPU memory for any cached layer split. Closest split: '+shortage);
   return bindResidentLayout({layerCounts:best.layerCounts,devices:best.devices,linuxBottleneckMs:best.linuxBottleneckMs,
     ...(resident&&best.prices),
     ...(best.expertMoves&&{expertMoves:best.expertMoves}),
+    ...(best.hipDiagnostics&&{hipDiagnostics:best.hipDiagnostics}),
     policy:resident?'resident-experts':shared?(allTimed?'all-layer-ms':timed?'linux-layer-ms-windows-midpoint':'equal-stage-speed'):
       (timed?'linux-layer-ms':'equal-linux-speed'),
     ...(shared&&{windowsRange:[first,last],bottleneckMs:allTimed?Math.max(...best.devices.map(c=>c.stageMs)):null})},devices);

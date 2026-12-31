@@ -9,6 +9,8 @@ import {parseArgs} from 'node:util';
 import {maxGpuDraft} from '../runtime/wan/context.mjs';
 import {reportedFormats,wireSize} from '../runtime/wan/link-format.mjs';
 import {linkName,reasonText} from '../runtime/wan/link-class.mjs';
+import {phaseSamples} from '../runtime/wan/phase-samples.mjs';
+import {phaseRates} from '../runtime/wan/phase-costs.mjs';
 import {finishExperts,saveExperts,shareExpertCounts} from './expert-report.mjs';
 import {RunRecorder,aheadStates,checkParts,checkPart,maxReportBytes,maxSites,p99,readParts,reportKind,reportWorkerSlots,round,spread} from '../runtime/wan/run-report.mjs';
 
@@ -347,13 +349,14 @@ export class RunReporter extends RunRecorder {
   #pids=new Set();
   #sources=new Map();
   #localExperts;
+  #phaseObserved=false;
   #received=[];
   #file;
   #part;
-  constructor({dir,log=console.error,sites=2,peer=false,print=false,...options}) {
+  constructor({dir,log=console.error,sites=2,peer=false,print=false,onPhaseSample,...options}) {
     super(options);
     // With `print` the finished report also goes to the log.
-    Object.assign(this,{dir,log,sites,peer,print,waiting:false});
+    Object.assign(this,{dir,log,sites,peer,print,onPhaseSample,waiting:false});
   }
   attach(sampler) {
     this.sampler?.close();
@@ -370,6 +373,8 @@ export class RunReporter extends RunRecorder {
     this.#localExperts=undefined;
     this.#received=[];
     this.promptSample=undefined;
+    this.phaseSample=undefined;
+    this.#phaseObserved=false;
     if(this.role==='coordinator') this.id=randomBytes(8).toString('hex');
     super.begin(phase);
   }
@@ -413,6 +418,7 @@ export class RunReporter extends RunRecorder {
   part() {return checkPart({...this.#part,links:[...this.links.values()]});}
   // Says why the other parts are missing.
   async lacking(reason) {
+    this.phaseSample=undefined;
     const missing=Array.from({length:this.sites},(_,site)=>site).filter(s=>s!==this.site).map(site=>({site,reason}));
     this.waiting=reason==='pending';
     await this.#write(combineParts([this.part()],missing));
@@ -432,6 +438,17 @@ export class RunReporter extends RunRecorder {
     if(this.role==='coordinator') {
       this.promptSample=promptLayerSample(report);
       this.#received=received;
+      // Calibration is local and optional. A bad sample or an observer
+      // failure cannot prevent publication of the report to the workers.
+      this.phaseSample=undefined;
+      try {
+        this.phaseSample=phaseSamples(report);
+        // Repeating a report exchange is still one request.
+        if(this.phaseSample&&!this.#phaseObserved) {
+          this.#phaseObserved=true;
+          this.onPhaseSample?.(this.phaseSample);
+        }
+      } catch {this.log('Automatic phase calibration unavailable for this request.');}
     }
     await this.#write(report);
   }
@@ -489,6 +506,24 @@ const drafting=o=>(o.policy??o.draftMode??'-')+' (up to '+(guessLimit(o)??'-')+'
 
 const leftOut=d=>'the '+d.table+' table'+(d.column?', impossible value in '+d.column:', unreadable');
 
+// One report is evidence, not a decision to recalibrate. Show even
+// short windows with the sample count. Do not normalize a split owner's
+// elapsed time or an assisting GPU's service into a whole-layer price.
+function placementRows(report) {
+  const sample=phaseSamples(report,{minBatches:1});
+  if(!sample) return [];
+  const rates=new Map(phaseRates(sample).map(r=>[[r.index,r.phase,r.rows].join('/'),r]));
+  const rows=[['','phase','rows','batches','stage','dispatch','per layer','final extra','split owner','owners helped']];
+  for(const d of sample.devices) for(const phase of ['prefill','generation']) for(const p of d[phase]) {
+    const r=rates.get([d.index,phase,p.rows].join('/'));
+    rows.push(['W'+d.index,phase,p.rows,p.batches,f(p.serviceMs,3),
+      p.dispatchMs===null?'-':f(p.dispatchMs,3),
+      r?.isolated?f(r.layerUs/1000,3):'-',r?.isolated&&d.tail?f(r.tailUs/1000,3):'-',
+      d.splits.length?'yes':'no',d.helperOwners.length]);
+  }
+  return ['Placement observations in ms, one request. Final extra is estimated from local peers.',...columns(rows)];
+}
+
 export function render(report) {
   const {summary:s,sites,links}=report,out=[],main=sites.find(p=>p.role==='coordinator');
   // A lone part of a Flash worker can't tell the prompt from the output.
@@ -534,6 +569,7 @@ export function render(report) {
         return b?f(b.unchangedMs?.p50)+' | '+f(b.changedMs?.p50):'-';
       })])]));
   }
+  out.push(...placementRows(report));
   const cards=sites.flatMap(p=>p.gpus.map(g=>({p,g})));
   if(cards.length) out.push('Cards, memory in GiB (request start / peak / end), sensors as medians',...columns([['','site','worker','checked','layers','memory','MHz','C','W','busy','late shaders'],
     ...cards.map(({p,g})=>['W'+g.index+' '+(g.name??g.device),p.site,g.backend?g.backend+(g.path?' '+g.path:''):'-',{known:'known card',here:'self-tested here'}[g.tested]??'-',g.layers??'-',
@@ -543,8 +579,12 @@ export function render(report) {
   if(paths.length) out.push('Hand-over from the card before: '+paths.map(({g})=>'W'+g.index+' '+(g.handoff==='shared'?'shared memory':'pipes')).join(', '));
   for(const {g} of cards) {
     if(Number.isFinite(g.decoderBytes)) out.push('  W'+g.index+' also holds the decoder with its draft model, '+gib(g.decoderBytes)+' GiB');
-    if(g.moved) out.push('  W'+g.index+' keeps '+gib(g.moved.weightBytes)+' GiB of its experts of layer '+g.moved.layer+' on W'+g.moved.to+'. Their time is part of W'+g.index);
+    if(g.moved&&!g.splits?.length) out.push('  W'+g.index+' keeps '+gib(g.moved.weightBytes)+' GiB of its experts of layer '+g.moved.layer+' on W'+g.moved.to+'. Their time is part of W'+g.index);
   }
+  const splits=cards.flatMap(({g})=>(g.splits??[]).map(m=>['W'+g.index,'W'+m.to,m.layer,m.experts,gib(m.bytes),
+    {suffix:'highest numbers',list:'list',private:'private list'}[m.kind],m.sameKernel?'yes':'no, may differ slightly']));
+  if(splits.length) out.push('Experts on a second card, fixed at the start. Their time is part of the owner\'s',
+    ...columns([['','on','layer','experts','GiB','chosen by','same arithmetic'],...splits]));
   const allocated=cards.filter(({g})=>Number.isFinite(g.scratchBytes));
   if(allocated.length) out.push('Allocated by the native workers, GiB',...columns([['','weights','state','scratch','of'],
     ...allocated.map(({g})=>['W'+g.index,gib(g.weightBytes),gib(g.stateBytes),gib(g.scratchBytes),gib(g.totalBytes)])]));

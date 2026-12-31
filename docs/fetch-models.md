@@ -29,6 +29,18 @@ Files arrive in the order spine, MTP head, layers from the first one up, tail. T
 
 One connection is enough. On a simulated link with 42 ms and 265 Mbit/s in each direction it moved 246 Mbit/s with BBR and 253 with CUBIC, about all that such a link carries.
 
+## Sharing Nano layers
+
+Keep the original `layers.json` beside the worker's GGUF files, even when sharing only a few layers. MXFP4 and MXFP4-Q8 use the same layer names and sizes. Without the index, Moenet can distinguish them if the folder contains a matching spine or tail. If the choice is ambiguous, restore `layers.json` from the matching split before sharing.
+
+Fetching `mtp` writes the draft head inside the coordinator's `--model-dir`. For `iq2` and `mxfp4`, the server normally looks for this file in a shared models directory. To use the fetched copy, include `--head` when you next start the server. For example, with MXFP4 on Windows, use
+
+```powershell
+.\moenet.cmd --server --profile mxfp4 --model-dir D:\models\nano --head D:\models\nano\mtp-NemoChonk-Nano-95B-A7B-Preview-MXFP4.gguf
+```
+
+Keep your usual server options. For `mxfp4-q8` the default head is already `mtp.gguf` inside `--model-dir`.
+
 ## Interruptions
 
 - A lost connection, or a restart of either side, continues the same file. The worker dials again by itself, and the server keeps the unfinished job in its state directory. After a crash up to 512 MiB are fetched again, because the end of a partial file may not have reached the disk.

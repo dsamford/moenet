@@ -1,5 +1,10 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import {mkdtemp,rm,writeFile} from 'node:fs/promises';
+import {tmpdir} from 'node:os';
+import {join} from 'node:path';
+import {privateListKind,privateSet,writePrivateDocument} from '../runtime/wan/private-experts.mjs';
+import {loadPrivateNano,planPrivateNano} from '../runtime/wan/nano-private-plan.mjs';
 import {gpuModel} from '../runtime/wan/gpu-model.mjs';
 import {routed} from '../runtime/wan/network.mjs';
 import {compileExact} from '../tools/resident-exact.mjs';
@@ -8,7 +13,7 @@ import {chooseAfterUnload} from '../tools/gpu-benchmark.mjs';
 import {chooseElastic} from '../runtime/wan/elastic-placement.mjs';
 import {chooseChain} from '../tools/gpu-chain-plan.mjs';
 import {bindNanoSplits,confirmNanoAllocations,nanoAllocation,nanoAssignment,nanoExpertBytes,
-  nanoIpcBytes,nanoMargin,offersNanoExact,publicNanoPlacement} from '../runtime/wan/nano-split.mjs';
+  nanoIpcBytes,nanoMargin,nanoReportSplits,offersNanoExact,publicNanoPlacement} from '../runtime/wan/nano-split.mjs';
 
 const profile='mxfp4',modelSha256=gpuModel(profile).sha256,GiB=2**30;
 const enabled={MOENET_EXPERT_OVERLAP:'1'},id=i=>'Vulkan'+i;
@@ -175,4 +180,68 @@ test('Nano exact preflight rejects mismatched owner, duplicate or unordered IDs,
     change(assignment,site);
     assert.throws(()=>bindNanoSplits(plan,site,'linux',assignment,enabled),/Nano expert placement/);
   }
+});
+
+const key='5c'.repeat(32),hide=({ids,...m})=>({...m,experts:ids.length,set:privateSet(key,modelSha256,m.layer,ids)});
+
+test('a private Nano route has the memory and layers of the same shared list',()=>{
+  const worker='0123456789abcdef',opts=setup(),shared=chooseGpuLayout(opts),{expertPlan,...plain}=opts;
+  const route={version:1,modelSha256,inexact:true,layers:shared.devices.map((d,i)=>[(i?worker:'coordinator')+'/'+d.id,shared.layerCounts[i]]),
+    moves:fixed(worker).map(hide)};
+  const plan=(change=x=>x,o=plain,id=worker)=>planPrivateNano({route:change(structuredClone(route)),worker},id,o),mine=plan();
+  assert.deepEqual(mine.layerCounts,shared.layerCounts);
+  assert.deepEqual(mine.devices,shared.devices);
+  assert.deepEqual(mine.expertMoves,shared.expertMoves.map(({ids,...m})=>({...m,set:route.moves[0].set})));
+  assert.doesNotMatch(JSON.stringify([mine,nanoAssignment(mine,'remote',profile)]),/"ids"/);
+  assert.throws(()=>plan(undefined,plain,'f'.repeat(16)),/is for machine/);
+  assert.throws(()=>plan(undefined,{...plain,layers:undefined}),/one file per layer/);
+  assert.throws(()=>plan(undefined,{...plain,layers:{localCards:1,remoteFrom:11}}),/lacks layer files/);
+  assert.throws(()=>plan(undefined,{...plain,devices:plain.devices.slice(0,2)}),/other cards/);
+  assert.throws(()=>plan(r=>({...r,inexact:false})),/inexact:true/);
+  const less=(i,d)=>({...plain,devices:plain.devices.map((x,j)=>i===j?{...x,...d}:x)});
+  assert.throws(()=>plan(undefined,less(2,{vramLimitBytes:mine.devices[2].estimatedVramBytes+nanoMargin-1})),/Vulkan1 lacks 1 bytes/);
+  assert.throws(()=>plan(undefined,less(1,{nanoSplit:undefined})),/needs native INT8 pools/);
+});
+
+test('version 3 binds the numbers of this machine exactly like version 2',async t=>{
+  const dir=await mkdtemp(join(tmpdir(),'moenet-nano-private-')),file=join(dir,'list.json');
+  t.after(()=>rm(dir,{recursive:true,force:true}));
+  const list=(change={})=>writePrivateDocument(file,'nano',{kind:privateListKind,modelSha256,key,sets:records.map(({layer,ids})=>({layer,ids})),...change});
+  await list();
+  const open=fixture(),env={...enabled,MOENET_EXPERT_PRIVATE:file};
+  const assignment=nanoAssignment({expertMoves:records.map(m=>({...hide(m),site:'lab',inexact:true}))},'lab',profile).nanoSplit;
+  assert.equal(assignment.version,3);
+  assert.doesNotMatch(JSON.stringify(assignment),/"ids"/);
+  const bind=(a=assignment,source=env)=>{const f=fixture();return [bindNanoSplits(f.plan,f.site,'linux',a,source),f.plan];};
+  const [bindings,plan]=bind();
+  assert.deepEqual([bindings,plan],[bindNanoSplits(open.plan,open.site,'linux',open.assignment,enabled),open.plan]);
+  assert.deepEqual(nanoReportSplits(assignment,bindings,id(0)).map(({to,layer,experts,kind,sameKernel})=>[to,layer,experts,kind,sameKernel]),
+    [[2,9,2,'private',false],[3,9,2,'private',false],[3,11,3,'private',false]]);
+  for(const change of [a=>{a.moves[0].experts=3;},a=>{a.moves[0].layer=10;},a=>{a.moves[0].set='b'.repeat(64);}]) {
+    const a=structuredClone(assignment);
+    change(a);
+    assert.throws(()=>bind(a),/Private experts/);
+  }
+  const mixed=structuredClone(assignment);
+  mixed.moves[0].ids=[3,8];
+  assert.throws(()=>bind(mixed),/Nano expert placement/);
+  assert.throws(()=>bind(assignment,enabled),/MOENET_EXPERT_PRIVATE/);
+  await list({key:'00'.repeat(32)});
+  assert.throws(()=>bind(),/no set that matches layer 9/);
+});
+
+test('the coordinator reads a private Nano route only in its own form',async t=>{
+  const dir=await mkdtemp(join(tmpdir(),'moenet-nano-route-')),file=join(dir,'route.json');
+  t.after(()=>rm(dir,{recursive:true,force:true}));
+  const model=gpuModel(profile),worker='0123456789abcdef',load=async(site=worker,more={})=>{
+    await writeFile(file,JSON.stringify({version:1,modelSha256,layers:[['coordinator/Vulkan0',10],[site+'/Vulkan0',18]],moves:[{...hide(fixed()[0]),site:'coordinator',layer:3,to:'Vulkan1'}],...more}));
+    return loadPrivateNano(file,model);
+  };
+  assert.equal(loadPrivateNano(undefined,model),undefined);
+  await assert.rejects(load(),/outside the route/);
+  const layers=[['coordinator/Vulkan0',5],['coordinator/Vulkan1',5],[worker+'/Vulkan0',18]];
+  assert.equal((await load(worker,{layers})).worker,worker);
+  await assert.rejects(load('x',{layers:[...layers.slice(0,2),['lab/Vulkan0',18]]}),/16-character/);
+  await writeFile(file,'{"ids":[457');
+  assert.throws(()=>loadPrivateNano(file,model),e=>/not valid JSON/.test(e.message)&&!e.message.includes('457'));
 });

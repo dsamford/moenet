@@ -20,13 +20,54 @@ Nano computes a separate relay route over the full eligible roster before introd
 
 An offline Flash experiment may supply `peerCosts` on the trial object, for example `[{"ids":["a","b"],"directed":true,"link":"internet","rttMs":20,"mbps":500}]`. Omit `directed` for a symmetric observation. Use the IDs in the probes. The coordinator keeps this evidence out of the assignment.
 
+### Measured phases in Automatic
+
+Run `moenet report` after a request. The placement table shows worker service, dispatch, estimated cost per routed layer, final work and the number of owners each GPU helped. It describes that request alone. A dash means the value cannot be isolated or does not apply. A single report can show observations below the threshold for changing a layout.
+
+The coordinator learns from complete joined reports while it runs. No new flag is required. Use the normal layer-file path for MXFP4 Nano with automatically timed workers, or enrolled Flash Automatic with matching planner versions. Keep reporting enabled. The coordinator keeps a bounded history in memory and never scans the report directory. A restart clears the history. A manual layer time, a private route or a resident pricing configuration keeps its own cost policy.
+
+* Prefill uses the configured width. Verification uses the actual row count of each verified batch, including rejected proposals. Discarded send-ahead work and partial prefill batches are excluded. A Nano fixed-4 verification has five rows. Flash currently verifies four.
+* The measurement is median worker service in milliseconds. It excludes network transit, queue wait and idle time. With a shared handoff, native execution can already be underway when the receiver starts timing, so native time is a lower bound.
+* Reports must agree on the batch positions, widths, chain and layer coverage. Missing or truncated data, a changed device binding or a different model cannot supply a calibration. A split owner and its helpers do not train whole-layer rates. The coordinator requires two consistent requests with at least eight samples at each required width. The rate and stage estimates must agree within 10% of the larger value. With incomplete coverage Automatic retains its previous planning method.
+
+### Fixed worker costs and terminal work
+
+For each phase and width, the planner estimates `worker service = fixed cost + routed layers × marginal layer cost + terminal work`. Inactive cards cost zero. Only the GPU running the final blocks pays the terminal term.
+
+1. With one layer count, Automatic uses the median nonnegative difference between service and native time for **the same batch** as a dispatch estimate. Without native times the whole observed service stays in the rate until more evidence arrives. Native time is a worker timer and can include host operations. Dispatch is an estimate. It does not measure CPU utilization.
+2. Two stable layer counts on the same GPU can separate other fixed work. The coordinator keeps up to six confirmed points per GPU, phase and width. It takes the median slope between points with the same terminal role and estimates separate intercepts with and without the final blocks. Nonpositive slopes, negative fixed costs, slopes below half the observed unit rate, or predictions outside the 10% agreement band cause a fallback to the most recent stable single-count estimate. A changing mix of verification widths uses the observed batch weights without fitting a slope across mixes.
+3. With two matching worker cards, the GPU handling the final blocks can use its own previous plain cost or one unsplit peer on the same host. The estimate floors extra work at zero. Clock and layer mix can affect it. When only the coordinator and a single remote GPU participate, the remote estimate can include inseparable terminal work. This combined estimate is restricted to the same two-GPU head-return route until a plain observation becomes available. Full-return data alone cannot price head return.
+4. A measured Nano chain already includes worker dispatch. It skips the nominal 2.5 ms per card while retaining coordinator and link costs. Legacy and manually priced chains retain their existing allowance. Flash uses `fixedUs` and `prefillFixedUs` only if every selected worker echoes `stageCosts: 1` on refresh. Older compatible workers receive a per-layer approximation at the last confirmed layer count.
+
+### When the placement changes
+
+An ordinary Nano session can apply new costs between requests. An elastic Nano pool records the selected devices and requires evidence for the full offer before ranking subsets with measured costs. A chain uses its confirmed prices at admission. A loaded Flash route stays fixed until release. Keep the coordinator process running, repeat a representative workload and look for `Automatic using confirmed prefill and generation measurements`. On systems without stable GPU marks, Nano limits reuse to the current connection. No reload is triggered just to collect a second layer count.
+
+Nano applies the first worthwhile balance change immediately. Repeated changes solely for balance wait 2, 4, 8 and then 16 request boundaries. A review marked `balance-cooldown` keeps the loaded layout. Probes and validation continue during the wait. Memory pressure, revised limits, invalid placements, return-mode changes and membership changes bypass the wait. A mandatory reload, 16 quiet reviews or a new session reset the backoff.
+
+For elastic Nano, selecting a different subset of the same physical offer for speed also counts as a balance change. The previous placement must still pass the current memory and cost checks before it can stay loaded. The worker list and omitted-card report continue to describe the loaded subset during a wait.
+
 ### HIP helper queues
 
-Flash exact placement uses planner version 3. Every worker must confirm the same version on refresh. If any worker uses an older planner, the coordinator falls back to compatible automatic placement. A fixed expert map instead requires all workers to agree before assignment.
+Flash exact placement uses planner version 4. Every worker must confirm the same version on refresh. If any worker uses an older planner, the coordinator falls back to compatible automatic placement. A fixed expert map requires all workers to agree before assignment.
 
-Automatic exact placement first tries one distinct owner per HIP helper. A second owner's process can add enough queues to slow the helper's own worker. Several layers from the same owner reuse the relationship. A failed capacity search may retry with sharing for mandatory relief. Explicit maps still take precedence. This is a provisional scheduling preference based on the lab's R9700 observations. The two-owner queue count and slowdown remain unmeasured. No timing penalty is fabricated.
+Automatic exact placement first tries one distinct owner per HIP helper. Several layers from the same owner reuse the relationship. A failed capacity search may retry with sharing for mandatory relief. Explicit maps still take precedence. With overlap enabled, the lab observed 4, 7 and 10 queues on an R9700 with zero, one and two owners respectively on #60. The proposed library change reduced them to 3, 5 and 7. These counts do not determine the latency penalty on another device.
 
-During a capacity retry, an owner uses an unshared or already assigned helper first. If that strands another owner the planner retries without that preference. To inspect the tradeoff in a local planner test, call `exactLayout` with `diagnostics: true`. Its `hipDiagnostics` reports the number of owners blocked from an optional gain and the largest single estimated saving in microseconds. The candidates may compete for the same memory. Their gains cannot be added together or treated as measured throughput.
+With the proposed library, the [lab's paused-batch measurements](../test/fixtures/automatic-lab.json) on three R9700s showed that adding a second owner increased the helper's own layer time from 1.08 to 1.57 ms for Nano at five rows and from 1.80 to 2.22 ms for Flash at four rows. A second layer from the same owner took the figures to 1.06 and 1.81 ms respectively. These were two starts per setting with overlap enabled. They support limiting distinct owners. They do not establish a whole-round speedup.
+
+During a capacity retry, an owner uses an unshared or already assigned helper first. If that strands another owner the planner retries without that preference. Each optional split must fit the current prefill bottleneck. The helper's own work and all incoming jobs share its service budget. Generation pays for each owner's elapsed time once, including its wait. On public exact plans the coordinator logs the number of owners held back by the HIP rule and the largest single estimated saving still feasible in the final layout. This estimate omits new queue overhead. The candidates can compete for the same memory, so their gains cannot be added.
+
+### Replay checks
+
+Run `node --test test/phase-costs.test.mjs test/phase-samples.test.mjs test/automatic-fit.test.mjs test/resident-cooldown.test.mjs test/chain-stage-cost.test.mjs test/resident-contention.test.mjs`. The saved fixtures contain only aggregate timings and workload sizes.
+
+The [two-worker fixture](../test/fixtures/nano-two-worker-replay.json) covers seven 16K fixed-4 Nano requests with a 5090 and two R9700s at 9/9/10 layers. The first two requests establish the initial calibration. Each later request is scored before updating. Mean absolute stage errors on those five requests were 0.815 ms for prefill and 0.187 ms for generation, compared with 0.874 and 0.226 ms when keeping the first calibration. A single layout cannot validate the slope across cuts. The synthetic tests vary the layer counts while holding fixed service and final-block work constant.
+
+The [four-worker fixture](../test/fixtures/nano-phase-replay.json) has service times without paired dispatch samples. The first two 16K fixed-4 Nano runs on a 5090 and four R9700s calibrate the model. Three later runs test it across two layouts. Mean absolute stage error was 0.453 ms for prefill and 0.199 ms for generation. Reusing the measured prefill rate for generation gave 2.475 ms. Removing the final-block term from the same rate model raised terminal generation error from 0.038 to 0.838 ms.
+
+The [separate Nano lab comparison](https://github.com/dsamford/moenet/pull/35#issuecomment-8246559786) used a 4090 and four R9700s. Adding the median terminal residual from the 5090 runs to the original generation predictions yields 4.488 ms for layout A and 3.788 ms for W. Both are inside the lab's ranges with queues isolated. The ranges cannot establish per-card accuracy. The same correction alone leaves W prefill 0.813 ms below the observed range. Measure the routed layers separately at the prompt width.
+
+On the short four-site Flash report, the final R9700 exceeded matched peers by 0.862 ms for prefill and 1.634 ms for four-row generation. Only two full prompt batches were recorded. This is a diagnostic observation below the calibration threshold. None of these comparisons measures a throughput gain from deploying this change.
 
 ## Transport and review boundaries
 

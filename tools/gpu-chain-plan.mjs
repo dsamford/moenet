@@ -39,9 +39,11 @@ function* chains(machines,need,most=maxBoxes,picked=[]) {
   if(picked.length<most) for(const m of machines) if(!picked.includes(m)) yield* chains(machines,need,most,[...picked,m]);
 }
 
-export function estimateChain(chain,cards,counts,{rows,k,expertCostMs,expertPrefillMs,expertServiceMs,...options}) {
+export function estimateChain(chain,cards,counts,{rows,k,expertCostMs,expertPrefillMs,expertServiceMs,measuredService,...options}) {
   const cost=expertCostMs??cards.map((c,i)=>(c.layerMs??defaultLayerMs)*counts[i]);
-  const {hops,roundMs,linkMs,batchMs}=estimatePipeline(chain,cost,{...options,rows,wireSize,roundOtherMs,cardMs,
+  // Measured worker service already includes dispatch. Keep the nominal
+  // allowance for stand-alone layer benchmarks and legacy prices only.
+  const {hops,roundMs,linkMs,batchMs}=estimatePipeline(chain,cost,{...options,rows,wireSize,roundOtherMs,cardMs:measuredService?0:cardMs,
     expertPrefillMs,expertServiceMs});
   return {hops,roundMs,linkMs,tokensPerSecond:(tokensPerRound[k]??3.5)*1000/roundMs,promptTokensPerSecond:rows*1000/batchMs};
 }
@@ -91,7 +93,7 @@ function routeTiming({links,...options}) {
   };
 }
 
-function boundedOrders(coordinator,pool,{advance,required,most,head,endsShort,timing,balance,better,remember}) {
+function boundedOrders(coordinator,pool,{advance,required,most,head,endsShort,timing,balance,better,remember,overhead}) {
   const n=routed.length,seed={order:[],short:0,cost:0,peak:0,fetch:0};
   const pending=pool.filter(m=>required.has(m.id));
   const reserved=total(pending.map(m=>m.cards.length));
@@ -147,8 +149,8 @@ function boundedOrders(coordinator,pool,{advance,required,most,head,endsShort,ti
           // while pruning, before the final exact pipeline comparison.
           const net=end===n&&head?(tail??=timing(order,true)):(full??=timing(order,false));
           const cost=prev.cost+next.cost,peak=Math.max(prev.peak,next.peak);
-          const round=cost+gpus*cardMs+net.linkMs;
-          const batch=Math.max(peak+cardMs,net.batchMs);
+          const round=cost+gpus*overhead+net.linkMs;
+          const batch=Math.max(peak+overhead,net.batchMs);
           const candidate={order,key,gpus,pending:left,reserved:reserve,cost,peak,
             short:prev.short+next.short,fetch:prev.fetch+next.fetch,
             first:balance?batch:round,second:balance?round:batch};
@@ -201,7 +203,7 @@ function largeOrders(coordinator,pool,{include,current,most,wantsHead,returnMode
             if(!machine.held.includes(end-1)) fetch++;
             if(fixed&&!fixed[i].fits(start,count)) continue;
             const elapsed=price?price.cost(i,start,count)+(fixed?.[i].ms??0):count*ms;
-            const load=price?.plan?.exact?residentPeak(price,i,start,count,fixed?.[i]):elapsed;
+            const load=price?.plan?.exact||price?.wholePhases?residentPeak(price,i,start,count,fixed?.[i]):elapsed;
             const cost=prefix.cost+elapsed,peak=Math.max(prefix.peak,load);
             const next={order:prefix.order,short:prefix.short+Math.max(0,need+(fixed?.[i].bytes??0)-room),cost,peak,
               first:balance?peak:cost,second:balance?cost:peak,fetch};
@@ -213,7 +215,8 @@ function largeOrders(coordinator,pool,{include,current,most,wantsHead,returnMode
       return from;
     }
     if(timing) {
-      boundedOrders(coordinator,pool,{advance,required:new Set(include),most,head,endsShort,timing,balance,better,remember});
+      boundedOrders(coordinator,pool,{advance,required:new Set(include),most,head,endsShort,timing,balance,better,remember,
+        overhead:stages?.get(coordinator)?.measuredService?0:cardMs});
       continue;
     }
     // Only the small-pool branch indexes subsets by bit mask.
@@ -280,7 +283,6 @@ export function chooseChain({tokens,profile,outputCap=stageCap,rows,draftMode,po
   if(most<1||required.length>most||coordinator.cards.length+total(required.map(m=>m.cards.length))>routed.length)
     throw Error('Too many required machines or GPUs for '+routed.length+' routed layers');
   const wantsHead=depth>1&&returnMode!=='full'&&nativeExperts(profile);
-  const options=()=>({rows:prefillRows,tile:Math.min(k+1,outputCap),depth,k,links,hops});
   // The same budget table serves the subset search and the final exact cut.
   // Only the first card owns the decoder. gpuBudget charges the tail only
   // for a range ending at the final layer of a short-return session.
@@ -299,6 +301,8 @@ export function chooseChain({tokens,profile,outputCap=stageCap,rows,draftMode,po
   // A loaded session keeps its machines and their order.
   const fixed=order?.map(id=>byId.get(id));
   const stages=chainStages(expertPlan,profile,coordinator,fixed??pool);
+  const options=()=>({rows:prefillRows,tile:Math.min(k+1,outputCap),depth,k,links,hops,
+    measuredService:stages?.get(coordinator)?.measuredService});
   if(pinned?.length&&!stages) throw Error('Fixed Nano expert placement needs matching card prices');
   const pinnedCosts=new Map();
   const forced=pinned?.length?(machine,less)=>{
@@ -328,6 +332,10 @@ export function chooseChain({tokens,profile,outputCap=stageCap,rows,draftMode,po
 
   const found=[];
   let closest;
+  // Only the private price adapter can retry whole-layer near misses with
+  // same-host expert quotes. Preserve bounded, file-compatible orders from
+  // this search, including the selection, tail and GPU count constraints.
+  const retries=stages?.get(coordinator)?.wholePhases?[]:undefined;
   // With `spare`, keep a half-GiB cushion on every card if a split allows it.
   const results=new Map();
   function place(c) {
@@ -362,6 +370,11 @@ export function chooseChain({tokens,profile,outputCap=stageCap,rows,draftMode,po
     if(!counts&&less) return;
     if(!counts) {
       const short=devices.filter(d=>d.spareBytes<0),missing=total(short.map(d=>-d.spareBytes));
+      if(retries&&Number.isFinite(missing)) {
+        retries.push({missing,ids:chain.map(m=>m.id)});
+        retries.sort((a,b)=>a.missing-b.missing);
+        if(retries.length>8) retries.pop();
+      }
       if(!closest||missing<closest.missing) closest={missing,layerCounts:list,text:short.map(d=>(d.box?'machine '+d.machine:'coordinator')+' '+d.id+' short by '+(-d.spareBytes)+' bytes').join(', ')};
       return;
     }
@@ -379,6 +392,7 @@ export function chooseChain({tokens,profile,outputCap=stageCap,rows,draftMode,po
     const prices=expertCostMs?{expertCostMs,...(expertPrefillMs&&{expertPrefillMs,expertServiceMs})}:{};
     return {ids:chain.map(m=>m.id),boxes:chain.map(m=>m.cards.map(c=>c.id)),layerCounts:counts,devices,fetch,returnMode:head?'head':'full',
       ...(expertMoves&&{expertMoves}),
+      ...(placed?.hipDiagnostics&&{hipDiagnostics:placed.hipDiagnostics}),
       ...prices,...estimateChain(chain,cards,counts,{...options(),head,...prices})};
   }
   let best=Infinity;
@@ -393,9 +407,13 @@ export function chooseChain({tokens,profile,outputCap=stageCap,rows,draftMode,po
     best=Math.min(best,plan.roundMs);
   }
   if(!found.length&&pinned?.length) throw Error('Insufficient GPU memory, eligible workers or cached layers for fixed Nano expert placement');
-  if(!found.length) throw Error(closest?
-    'Insufficient GPU memory for '+tokens+' prompt and '+outputCap+' output tokens on '+(include.length?'any chain with the requested machines':'all ready machines')+'. Closest split '+closest.layerCounts.join('/')+': '+closest.text:
-    'No layer split fits the layer files of these machines. Let one of them download layers, without --cache-only');
+  if(!found.length) {
+    const error=Error(closest?
+      'Insufficient GPU memory for '+tokens+' prompt and '+outputCap+' output tokens on '+(include.length?'any chain with the requested machines':'all ready machines')+'. Closest split '+closest.layerCounts.join('/')+': '+closest.text:
+      'No layer split fits the layer files of these machines. Let one of them download layers, without --cache-only');
+    if(retries?.length) Object.defineProperty(error,'shortOrders',{value:retries.map(r=>r.ids)});
+    throw error;
+  }
   // First the output speed. Among chains that are nearly as fast, the prompt.
   const close=found.filter(p=>p.roundMs<=best*(1+worthwhile));
   let chosen=close.reduce((a,b)=>b.promptTokensPerSecond>a.promptTokensPerSecond*1.001||(Math.abs(b.promptTokensPerSecond/a.promptTokensPerSecond-1)<=.001&&b.roundMs<a.roundMs)?b:a);
@@ -446,7 +464,7 @@ export function reviewChain(options,placement,memory=new ResidentMemory()) {
   // costs already include any resident suffix and its transfer overhead.
   const reload=changed&&(invalid||capsChanged||pressured||
     slowest(to,residentPeaks(plan))*(stages?residentKeepRatio:1)<slowest(from,placement.expertMoves&&residentPeaks(placement)));
-  return {from,to:reload?to:from,reload,reason:!reload?'keep':capsChanged?'limits':pressured?'memory-pressure':'balance',
+  return {from,to:reload?to:from,reload,reason:!reload?'keep':capsChanged?'limits':pressured?'memory-pressure':invalid?'invalid-placement':'balance',
     freeBytes:seen.map(c=>c.freeBytes),marginBytes:cushion};
 }
 

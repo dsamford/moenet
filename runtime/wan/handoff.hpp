@@ -28,6 +28,10 @@ constexpr uint32_t handoff_receives=8,handoff_sends=16; // RDG3 and RDG4 flags: 
 constexpr uint32_t handoff_echo=4; // start frame: also show the parent every batch
 constexpr uint32_t handoff_slots=4; // batches that can wait for the next worker
 
+// Only for a next worker that has certainly closed its end. A stop of the whole site may cause
+// that, so its caller can treat it differently from wrong data or a damaged area.
+struct PeerEnded: std::runtime_error {using std::runtime_error::runtime_error;};
+
 class Handoff {
 public:
     // Called once before the ready frame. Returns the flags to announce. `first` is this
@@ -66,9 +70,10 @@ public:
 #ifdef __linux__
     // Closing stdin can race the final stream mark arriving from the worker
     // before. Drain the notices in order and require EOF from both sources.
-    bool header(uint32_t *h) {
+    // `stopped` ends the wait early, for a worker that was told to stop.
+    template<class Stopped> bool header(uint32_t *h,Stopped stopped) {
         for(bool gone=false;;) {
-            if(gone && parent_closed) return false;
+            if((gone && parent_closed) || stopped()) return false;
             pollfd wait[2]={{gone?-1:in.bell,POLLIN,0},{parent_closed?-1:0,POLLIN,0}};
             if(poll(wait,2,-1)<0) {
                 if(errno==EINTR) continue;
@@ -90,6 +95,7 @@ public:
             }
         }
     }
+    bool header(uint32_t *h) {return header(h,[] {return false;});}
     // Copies the batch that header() announced and checks every value. The slot
     // is free again on return, so the sender can never change a batch in use.
     void take(float *data,size_t count) {
@@ -109,15 +115,31 @@ public:
     // Copies and checks one batch, then rings. `header` names the next worker's
     // first block, as its parent would.
     void give(const uint32_t *h,const float *data,size_t count) {
+        if(count*sizeof(float)>out.bytes) fail("hand-off exceeds its slot");
         const uint32_t ticket=++out.count,before=ticket>handoff_slots?ticket-handoff_slots:0;
+        const uint32_t earlier=before>handoff_slots?before-handoff_slots:0;
         Slot &slot=out.slot(ticket);
+        const auto untouched=[&] {
+            if(slot.written.load(std::memory_order_relaxed)!=before) fail("hand-off slot changed owner");
+        };
         // Reuse a slot only after the next worker finished reading it.
         while(slot.taken.load(std::memory_order_acquire)!=before) {
             pollfd bell{out.bell,0,0};
-            if(poll(&bell,1,1)>0) fail("the next worker ended");
+            const bool closed=poll(&bell,1,1)>0;
+            const uint32_t taken=slot.taken.load(std::memory_order_acquire);
+            if(taken!=before && taken!=earlier) fail("hand-off slot changed owner");
+            untouched();
+            if(!closed) continue;
+            // Wrong data counts more than the end of the next worker.
+            for(size_t i=0;i<count;i++) {
+                uint32_t bits;
+                std::memcpy(&bits,data+i,sizeof(bits));
+                if((bits&0x7f800000u)==0x7f800000u) fail("invalid segment output");
+            }
+            if(bell.revents&POLLHUP) throw PeerEnded("the next worker ended");
+            fail("cannot wait for the next worker");
         }
-        if(slot.written.load(std::memory_order_relaxed)!=before) fail("hand-off slot changed owner");
-        if(count*sizeof(float)>out.bytes) fail("hand-off exceeds its slot");
+        untouched();
         Ring next{{h[0],h[1],out.to,h[3]},ticket,0};
         std::memcpy(slot.header,next.header,sizeof(next.header));
         const Copy copy=transfer(out.data(ticket),data,count);
@@ -172,7 +194,8 @@ private:
             if(n>0) {sent+=size_t(n); continue;}
             if(n<0 && errno==EINTR) continue;
             if(n<0 && (errno==EAGAIN || errno==EWOULDBLOCK)) {pollfd bell{out.bell,POLLOUT,0}; poll(&bell,1,-1); continue;}
-            fail("the next worker ended");
+            if(n<0 && (errno==EPIPE || errno==ECONNRESET)) throw PeerEnded("the next worker ended");
+            fail("cannot ring the next worker");
         }
     }
     // One pass copies, looks for a value that is not finite and adds up every
@@ -219,6 +242,7 @@ private:
         return true;
     }
 #else
+    template<class Stopped> bool header(uint32_t *,Stopped) {return false;}
     bool header(uint32_t *) {return false;}
     void take(float *,size_t) {}
     void give(const uint32_t *,const float *,size_t) {}

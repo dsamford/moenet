@@ -6,11 +6,13 @@ import {randomUUID} from 'node:crypto';
 import {setTimeout as sleep} from 'node:timers/promises';
 import {extractExpertTotals,validateExpertTotals,summarizeExpertTotals,renderExpertTotals} from './expert-totals.mjs';
 import {routed} from '../runtime/wan/network.mjs';
+import {sharesCounts} from '../runtime/wan/private-experts.mjs';
 import {flashRouted} from '../runtime/wan/flash-model.mjs';
 
 const kind='moenet-expert-report-v1';
 const modelOf=part=>part.options?.profile==='flash-mxfp4'?'flash':'nano';
-export const shareExpertCounts=(env=process.env)=>!!env.MOENET_EXPERT_PROFILE&&env.MOENET_EXPERT_SHARE==='1';
+// A machine with a private expert list also needs MOENET_EXPERT_SHARE_PRIVATE=1.
+export const shareExpertCounts=(env=process.env)=>!!env.MOENET_EXPERT_PROFILE&&sharesCounts(env);
 
 // An atomic rename can expose a previous snapshot. Never substitute the
 // latest stream or use process totals for an absent per-request stream.

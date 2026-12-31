@@ -7,7 +7,7 @@ import {link,lstat,open,statfs,unlink} from 'node:fs/promises';
 import {join} from 'node:path';
 import {limit,send} from './peer.mjs';
 import {customModels,gpuModel,gpuProfiles} from './gpu-model.mjs';
-import {layerIndex,indexFile,indexText} from './layer-files.mjs';
+import {layerIndex,indexFile,indexName,indexText} from './layer-files.mjs';
 import {isDigest,manifestName} from './custom-model.mjs';
 import {publishSmall,readSmall,transferDirectory,transferFile} from './gpu-transfer.mjs';
 
@@ -117,6 +117,26 @@ async function present(root,{files}) {
   for(const [i,{file,bytes}] of files.entries()) if((await sizeOf(join(root,file)))?.size===BigInt(bytes)) have.push(i);
   return have;
 }
+
+// MXFP4 and MXFP4-Q8 have the same layer names and lengths, but different
+// contents. Trust only a pinned index, never paths or sizes supplied by it.
+async function nanoOffer(root) {
+  const index=await readSmall(join(root,indexName));
+  const profiles=index?gpuProfiles.filter(id=>index.equals(Buffer.from(indexText(id)))):gpuProfiles;
+  if(!profiles.length) throw Error('Unknown '+indexName+' in '+root+'. Restore the original Nano layer index');
+  const offers=[];
+  for(const id of profiles) {
+    const layout=nano(id),have=await present(root,layout);
+    if(have.some(i=>!['license','mtp'].includes(layout.files[i].part))) offers.push({layout,have});
+  }
+  if(offers.length<=1) return offers[0];
+  // A partial cache without the index can still have a distinctive spine or
+  // tail. Avoid reading gigabytes to guess the profile on every reconnect.
+  const identified=offers.filter(({layout,have})=>have.some(i=>['spine','tail'].includes(layout.files[i].part)));
+  if(identified.length!==1) throw Error('Ambiguous Nano profiles in '+root+'. Restore '+indexName+' from the matching split');
+  return identified[0];
+}
+
 // What the owner of a folder shares: the known layouts of which it has files.
 export async function sharedLayouts(dir,pin) {
   const root=await transferDirectory(dir,false),found=[];
@@ -126,19 +146,22 @@ export async function sharedLayouts(dir,pin) {
     if(digest===pinOf(pin)) found.push(parseFlash(raw,digest));
     else throw Error(flash.file+' in this folder has SHA-256 '+digest+'. Name it with --layout-sha256 on both sites if you trust it');
   } else if(pin!==undefined) throw Error('No '+flash.file+' in '+dir);
-  // A custom model has the same names and often the same sizes as its base.
+  // A custom model has the same names and often the same sizes as its base, so
+  // its manifest decides alone.
   const manifest=await readSmall(join(root,manifestName));
   if(manifest) {
     const digest=sha(manifest);
     if(!customModels().some(m=>m.id===digest)) throw Error('The custom model in this folder is not approved here. Run model approve '+dir);
     found.push(nano(digest));
-  } else for(const profile of gpuProfiles) found.push(nano(profile));
+  }
   const shared=[];
   for(const layout of found) {
     const have=await present(root,layout);
     // The license alone is no model, and a file two profiles share is not either.
     if(have.some(i=>!['license','mtp'].includes(layout.files[i].part))) shared.push({layout,have});
   }
+  const offer=manifest?undefined:await nanoOffer(root);
+  if(offer) shared.push(offer);
   if(!shared.length) throw Error('No complete file of a known model in '+dir);
   return {root,shared};
 }
@@ -204,7 +227,7 @@ export async function endShare({socket,read,put,get}) {
 
 // Verified files keep a receipt, so a later try doesn't hash hundreds of
 // gigabytes again. Any change of the file makes the receipt worthless.
-const stamp=(st,sha256)=>[sha256,st.dev,st.ino,st.size,st.mtimeNs].join(':');
+const stamp=(st,sha256)=>[sha256,st.dev,st.ino,st.size,st.mtimeNs,st.ctimeNs].join(':');
 
 async function hashFile(path,bytes,tick) {
   const {handle,size}=await transferFile(path);
@@ -333,11 +356,15 @@ export async function fetchFiles({socket,read,put,get},layout,plan,{busy=()=>fal
         if(!start) throw Error('The worker has a damaged '+entry.file+'. Its checksum is wrong');
         progress({entry,received:0,again:true});
       }
+      await tick();
       await link(entry.path+'.partial',entry.path);
       await unlink(entry.path+'.partial');
     }
     await receipt(entry.path,stamp(await sizeOf(entry.path),entry.sha256));
     progress({entry,finished:true});
   }
-  if(!await readSmall(join(plan.root,layout.name))) await publishSmall(join(plan.root,layout.name),layout.text);
+  await tick();
+  const path=join(plan.root,layout.name),known=await readSmall(path);
+  if(known&&!known.equals(Buffer.from(layout.text))) throw Error('Another '+layout.name+' appeared during the transfer');
+  if(!known) await publishSmall(path,layout.text);
 }

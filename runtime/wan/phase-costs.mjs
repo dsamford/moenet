@@ -1,0 +1,237 @@
+// Coordinator-local, request-bound calibration. Nothing is read from
+// reports on disk. Only public whole-layer microsecond vectors can go on
+// the wire, through the normal version and frame checks.
+import {fitsResidentFrame,validResidentUs,validateExpertPlan} from './resident-experts.mjs';
+
+const median=xs=>{
+  const a=[...xs].sort((a,b)=>a-b),mid=a.length>>1;
+  return (a[mid]+a[a.length-1-mid])/2;
+};
+const micros=ms=>Math.round(1000*ms);
+const widthKey=(phase,rows)=>phase+'/'+rows;
+const peerKey=(d,worker=d)=>JSON.stringify([d.site,d.backend,d.arch,d.path,
+  worker.experts??d.experts,worker.sha256?.library??d.librarySha256]);
+const clean=d=>!d.splits.length&&!d.helperOwners.length;
+const positive=x=>Number.isFinite(x)&&x>0;
+
+// Estimate the cost of the final two blocks independently at each width.
+// The strongest control is the same card without the tail. Otherwise use
+// the median of comparable, unsplit workers at this site. Estimate the
+// dispatch component from paired observations, even with only one cut.
+export function phaseRates(sample,prior=()=>undefined,group=peerKey) {
+  const peers=new Map(),results=[];
+  const observations=[];
+  for(const d of sample.devices) {
+    if(!clean(d)) continue;
+    for(const phase of ['prefill','generation']) for(const point of d[phase]) {
+      const {rows,serviceMs,batches,dispatchMs}=point;
+      if(!positive(serviceMs)||!validResidentUs(micros(serviceMs))) continue;
+      const fixedUs=positive(dispatchMs)&&micros(dispatchMs)<micros(serviceMs)?micros(dispatchMs):0;
+      const bodyUs=micros(serviceMs)-fixedUs;
+      const key=group(d)+'/'+widthKey(phase,rows),rate=bodyUs/d.layers;
+      observations.push({d,phase,rows,batches,fixedUs,bodyUs,key});
+      if(!d.tail&&!d.coordinator&&d.backend&&d.arch) {
+        if(!peers.has(key)) peers.set(key,[]);
+        peers.get(key).push(rate);
+      }
+    }
+  }
+  for(const {d,phase,rows,batches,fixedUs,bodyUs,key} of observations) {
+    const controls=peers.get(key);
+    const control=d.tail&&(prior(d,phase,rows)??(controls?.length?median(controls)/1000:undefined));
+    const tailUs=positive(control)?Math.max(0,Math.round(bodyUs-1000*control*d.layers)):0;
+    const layerUs=Math.round((bodyUs-tailUs)/d.layers);
+    if(validResidentUs(layerUs)&&validResidentUs(layerUs+tailUs))
+      results.push({index:d.index,phase,rows,batches,layerUs,tailUs,fixedUs,bodyUs,
+        layers:d.layers,tail:d.tail,isolated:!d.tail||positive(control)});
+  }
+  return results;
+}
+
+function identity(scope,site,d) {
+  const w=d.worker??{};
+  return JSON.stringify([scope,site,d.deviceId??d.id,d.pci??w.pci,w.backend,w.arch,w.path,w.experts,w.driver,w.sha256]);
+}
+
+// Adaptive drafting has no single verification width. Estimate one
+// request's mix from verified batches after fitting each width's tail.
+// The proposed tokens that were rejected still consumed GPU service.
+function variableRates(rates) {
+  const byDevice=new Map();
+  for(const r of rates) if(r.phase==='generation') {
+    if(!byDevice.has(r.index)) byDevice.set(r.index,[]);
+    byDevice.get(r.index).push(r);
+  }
+  const combined=[];
+  for(const widths of byDevice.values()) {
+    const batches=widths.reduce((n,v)=>n+v.batches,0);
+    const mean=k=>Math.round(widths.reduce((n,v)=>n+v.batches*v[k],0)/batches);
+    combined.push({...widths[0],rows:0,batches,isolated:widths.every(w=>w.isolated),
+      bodyUs:mean('bodyUs'),fixedUs:mean('fixedUs'),layerUs:mean('layerUs'),tailUs:mean('tailUs')});
+  }
+  return combined;
+}
+
+const close=(a,b)=>Math.abs(a-b)<=0.10*Math.max(a,b);
+const sameCut=(a,b)=>a.layers===b.layers&&a.tail===b.tail;
+const stable=(a,b)=>close(a.bodyUs+a.fixedUs,b.bodyUs+b.fixedUs)&&close(a.layerUs,b.layerUs);
+
+// Differences between cuts with the same terminal role cancel the
+// worker's fixed work and the final blocks. Never fit across roles.
+function marginal(points) {
+  const slopes=[];
+  for(const a of points) for(const b of points) if(a.tail===b.tail&&a.layers>b.layers)
+    slopes.push((a.bodyUs-b.bodyUs)/(a.layers-b.layers));
+  if(!slopes.length) return;
+  const layerUs=Math.round(median(slopes));
+  // Small differences between noisy clocks can produce an implausible
+  // slope or a negative intercept. Keep the latest single-cut estimate
+  // if the fit would reclassify most of the work as fixed overhead.
+  if(!validResidentUs(layerUs)||points.some(p=>layerUs<p.layerUs/2)) return;
+  const intercept=tail=>{
+    const residuals=points.filter(p=>p.tail===tail).map(p=>p.bodyUs-layerUs*p.layers);
+    if(residuals.length) return Math.round(median(residuals));
+  };
+  const plain=intercept(false),terminal=intercept(true);
+  if(plain<0||terminal<(plain??0)||points.some(p=>
+    !close(p.bodyUs,layerUs*p.layers+(p.tail?terminal:plain)))) return;
+  return {layerUs,plain,terminal};
+}
+
+function confirm(old,row,prev,peerFixed) {
+  const avg=k=>Math.round((prev[k]+row[k])/2);
+  const point={...row,bodyUs:avg('bodyUs'),layerUs:avg('layerUs'),fixedUs:avg('fixedUs'),tailUs:avg('tailUs')};
+  const prior=old.points??[];
+  const changed=prior.some(p=>sameCut(p,point)&&!stable(p,point));
+  // Different mixes of draft widths cannot establish a reliable slope.
+  const keep=changed||!point.rows?[]:prior.filter(p=>!sameCut(p,point)).slice(-5);
+  const points=[...keep,point],fit=marginal(points);
+  let {layerUs,fixedUs}=point;
+  let tailUs=point.tail?point.tailUs:old.confirmed?.tailUs;
+  if(!point.tail&&old.confirmed?.bundled) {
+    // A previous solitary head stage was never a measurement of zero
+    // tail work. Match the plain cut or wait for a separable fit.
+    const match=prior.find(p=>p.tail&&p.layers===point.layers);
+    tailUs=match?Math.max(0,match.bodyUs-point.bodyUs):undefined;
+  }
+  if(fit) {
+    layerUs=fit.layerUs;
+    // With neither a plain cut nor a comparable peer, keep the
+    // terminal intercept together for this head-only route.
+    const base=fit.plain??Math.min(peerFixed??fit.terminal,fit.terminal);
+    fixedUs+=base;
+    if(fit.terminal!==undefined) tailUs=fit.terminal-base;
+  }
+  return {points,confirmed:{layerUs,fixedUs,tailUs,layers:point.layers,
+    bodyFixedUs:fixedUs-point.fixedUs,bundled:!point.isolated}};
+}
+
+// Two independent completed requests must agree before they influence a
+// cold placement. Keep a rolling pair so a sustained change can replace a
+// stale measurement. Short last batches don't count as full-width work.
+export function phaseHistory() {
+  const recent=new Map();
+  function key(scope,site,d,phase,rows) {
+    return identity(scope,site,d)+'/'+widthKey(phase,rows);
+  }
+  function record(scope,sites,sample) {
+    const roster=sites.flatMap(({id,binding,devices},site)=>devices.map(d=>({id,binding,d,site})));
+    if(!sample||roster.length!==sample.devices.length||sample.model!==scope.model||
+       sample.profile!==scope.profile||sample.rows!==scope.rows||sample.modelSha256!==scope.digest) return;
+    for(const [i,{d,site}] of roster.entries()) {
+      const v=sample.devices[i],w=d.worker;
+      if(v.index!==i||v.site!==site||v.id!==(d.deviceId??d.id)||!w||
+         ['backend','arch','path'].some(k=>w[k]&&w[k]!==v[k])||
+         (v.experts&&w.experts&&v.experts!==w.experts)||
+         (v.librarySha256&&w.sha256?.library&&v.librarySha256!==w.sha256.library)) return;
+    }
+    const lookup=(i,phase,rows)=>key(scope,roster[i].binding??roster[i].id,roster[i].d,phase,rows);
+    const group=d=>peerKey(d,roster[d.index].d.worker);
+    const rates=phaseRates(sample,(d,phase,rows)=>{
+      const own=recent.get(lookup(d.index,phase,rows))?.plain;
+      if(own) return (own.layerUs+own.bodyFixedUs/d.layers)/1000;
+    },group);
+    if(scope.verifyRows===0) rates.push(...variableRates(rates));
+    // Plain cards precede the terminal card. Use only matching, confirmed
+    // controls from this request to separate a fitted terminal intercept.
+    const bases=new Map();
+    for(const row of rates) {
+      if(row.batches<8||!row.isolated&&roster.length!==2) continue;
+      const k=lookup(row.index,row.phase,row.rows),old=recent.get(k),prev=old?.last;
+      const next={...old,last:row};
+      if(prev&&sameCut(prev,row)&&prev.isolated===row.isolated&&stable(prev,row)) {
+        const device=sample.devices[row.index],control=group(device)+'/'+widthKey(row.phase,row.rows);
+        const peers=bases.get(control);
+        Object.assign(next,confirm(old,row,prev,peers?.length?Math.round(median(peers)):undefined));
+        if(!row.tail) {
+          next.plain=next.confirmed;
+          if(!device.coordinator&&device.arch&&device.backend) {
+            if(!peers) bases.set(control,[]);
+            bases.get(control).push(next.confirmed.bodyFixedUs);
+          }
+        }
+      }
+      recent.delete(k);
+      recent.set(k,next);
+      if(recent.size>4096) recent.delete(recent.keys().next().value);
+    }
+  }
+  function prices(scope,sites,{single,head=true,fixed=true}={}) {
+    const cards=[],n=scope.model==='nano'?28:36,roster=[];
+    for(const {id:site,devices,tail=true,binding} of sites) for(const d of devices) {
+      const at=(phase,rows)=>recent.get(key(scope,binding??site,d,phase,rows))?.confirmed;
+      const gen=at('generation',scope.verifyRows),prompt=at('prefill',scope.rows);
+      // Never mix uncorrected prompt rates into a calibrated generation
+      // comparison. Keep the ordinary automatic plan on a partial roster.
+      if(!gen||!prompt) return;
+      roster.push({d,site,tail,gen,prompt});
+    }
+    // A solitary worker has no independent control. Its combined
+    // estimate can only be replayed as the same two-GPU head route.
+    if(roster.some((r,i)=>(r.gen.bundled||r.prompt.bundled)&&
+        (!head||!r.tail||i!==1||roster.length!==2))) return;
+    // In full-return sessions the decoder ran the final blocks. Keep
+    // ordinary pricing for head return until both widths have observed
+    // those blocks on a worker. A measured zero is still evidence.
+    if(head&&roster.some(c=>c.tail)&&['gen','prompt'].some(phase=>
+      !roster.some(r=>r[phase].tailUs!==undefined))) return;
+    // The cut can make another GPU the terminal stage. Don't reward
+    // an unobserved terminal just because it didn't run the final blocks
+    // in the calibration requests. Transfer only the fixed term, scaling
+    // by relative speed if a different architecture has to host it.
+    const carry=(card,phase)=>{
+      const point=card[phase];
+      if(!head||!card.tail) return 0;
+      if(point.tailUs!==undefined) return point.tailUs;
+      const sources=roster.filter(r=>!r[phase].bundled&&r[phase].tailUs!==undefined);
+      const group=peerKey(card.d.worker);
+      const peers=sources.filter(r=>r.site===card.site&&peerKey(r.d.worker)===group);
+      if(peers.length) return Math.round(median(peers.map(r=>r[phase].tailUs)));
+      return sources.length?Math.round(point.layerUs*median(sources.map(r=>r[phase].tailUs/r[phase].layerUs))):0;
+    };
+    for(const card of roster) {
+      const {site,d}=card;
+      const vector=phase=>{
+        const {layerUs,fixedUs,layers}=card[phase];
+        // Older Flash workers replay the previous per-layer format,
+        // anchored at the most recently confirmed layer count.
+        const v=Array(n).fill(layerUs+(fixed?0:Math.round(fixedUs/layers)));
+        v[n-1]+=carry(card,phase);
+        return v;
+      };
+      const us=vector('gen'),prefillUs=vector('prompt');
+      if(!validResidentUs(us.at(-1))||!validResidentUs(prefillUs.at(-1))) return;
+      cards.push({site:site===single?'remote':site,id:d.deviceId??d.id,us,prefillUs,
+        ...(fixed&&{fixedUs:card.gen.fixedUs,prefillFixedUs:card.prompt.fixedUs})});
+    }
+    const plan={model:scope.model,modelSha256:scope.digest,cards,splits:[],links:[]};
+    if(cards.length&&fitsResidentFrame(plan)) return validateExpertPlan(plan,scope.model,scope.digest);
+  }
+  return {record,prices};
+}
+
+export function logHelperPressure(plan,log) {
+  const d=plan?.hipDiagnostics;
+  if(d) log('HIP helper sharing limited. Best skipped single change could save '+
+    d.bestSingleSavingUs+' µs per round before queue contention ('+d.blockedOwners+' blocked).');
+}
