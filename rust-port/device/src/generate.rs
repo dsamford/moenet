@@ -68,6 +68,33 @@ fn greedy(logits: &[u8]) -> Result<u32> {
     Ok(id)
 }
 
+/// Device bytes of every stage, checked against its budget. The last stage
+/// also holds the vocabulary head.
+fn price(
+    stages: &[Stage],
+    family: Family,
+    files: &[Gguf],
+    limits: Limits,
+    head: u64,
+) -> Result<Vec<u64>> {
+    let mut estimates = Vec::new();
+    for (i, s) in stages.iter().enumerate() {
+        let mut bytes = preflight(s, family, files, limits)?;
+        if i + 1 == stages.len() {
+            bytes = bytes
+                .checked_add(head)
+                .ok_or("target head budget overflow")?;
+        }
+        if bytes > s.device.budget()? {
+            return Err(format!(
+                "target including vocabulary requires {bytes} bytes on stage {i}"
+            ));
+        }
+        estimates.push(bytes);
+    }
+    Ok(estimates)
+}
+
 pub fn run(path: &Path, output: &Path) -> Result<()> {
     let input = File::open(path).map_err(|e| e.to_string())?;
     let Request {
@@ -91,7 +118,7 @@ pub fn run(path: &Path, output: &Path) -> Result<()> {
     if p.shards.is_empty()
         || !p.tokens.is_empty()
         || p.input.is_some()
-        || p.tile < 8
+        || (p.tile != 0 && p.tile < 8)
         || !p.logits
         || prompt.is_empty()
     {
@@ -100,14 +127,33 @@ pub fn run(path: &Path, output: &Path) -> Result<()> {
                 .into(),
         );
     }
-    let policy = target_prefill::Prompt::new(
-        family,
-        p.tile,
-        pipeline,
-        option("MOENET_COORDINATOR_ROWS")?.as_deref(),
-    )?;
+    let setting = option("MOENET_COORDINATOR_ROWS")?;
     let start = Instant::now();
     let mut files = open_shards(&p.shards)?;
+    let cfg = family.config();
+    let limits = |rows| Limits {
+        capacity: p.capacity,
+        max_rows: rows,
+        max_rollback: 7,
+        max_bytes: u64::MAX,
+    };
+    let head_bytes = load::global_bytes(&files, "output.weight", [cfg.width, VOCAB, 1])?;
+    if p.tile == 0 {
+        let local = family == Family::Nano
+            && remote.is_empty()
+            && pipeline.is_none()
+            && setting.is_none()
+            && p.stages.iter().all(Stage::is_hip)
+            && draft.as_ref().is_none_or(|d| d.backend() == "hip");
+        p.tile = target_prefill::choose(local, |rows| {
+            price(&p.stages, family, &files, limits(rows), head_bytes).is_ok()
+                && draft
+                    .as_ref()
+                    .is_none_or(|d| d.fits(family, p.capacity, rows as u32))
+        });
+        eprintln!("prompt_rows,{},automatic", p.tile);
+    }
+    let policy = target_prefill::Prompt::new(family, p.tile, pipeline, setting.as_deref())?;
     let tok = Tokenizer::open(&p.shards[0].file)?;
     p.tokens = tok.prompt(&prompt)?;
     topology(&p, family)?;
@@ -117,7 +163,6 @@ pub fn run(path: &Path, output: &Path) -> Result<()> {
     if !valid(p.tokens.len(), cap, p.capacity) {
         return Err("reserve the complete generation window".into());
     }
-    let cfg = family.config();
     let limits = Limits {
         capacity: p.capacity,
         max_rows: policy.width as usize,
@@ -132,22 +177,7 @@ pub fn run(path: &Path, output: &Path) -> Result<()> {
     ] {
         load::global_bytes(&files, name, [k, n, 1])?;
     }
-    let head_bytes = load::global_bytes(&files, "output.weight", [cfg.width, VOCAB, 1])?;
-    let mut estimates = Vec::new();
-    for (i, s) in p.stages.iter().enumerate() {
-        let mut bytes = preflight(s, family, &files, limits)?;
-        if i + 1 == p.stages.len() {
-            bytes = bytes
-                .checked_add(head_bytes)
-                .ok_or("target head budget overflow")?;
-        }
-        if bytes > s.device.budget()? {
-            return Err(format!(
-                "target including vocabulary requires {bytes} bytes on stage {i}"
-            ));
-        }
-        estimates.push(bytes);
-    }
+    let estimates = price(&p.stages, family, &files, limits, head_bytes)?;
     eprintln!("generation_allocations,{estimates:?}");
     let embedding = load::global(&mut files, "token_embd.weight", 4 << 30)?;
     let read = load::global(&mut files, "hc_head_read.weight", 1 << 20)?.floats()?;

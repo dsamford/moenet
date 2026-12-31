@@ -45,7 +45,7 @@ mod upload_bounds;
 use split::Split;
 use std::collections::{BTreeMap, BTreeSet};
 
-#[derive(Deserialize)]
+#[derive(Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Card {
     backend: String,
@@ -112,6 +112,11 @@ pub(crate) struct Probe {
     gpu: Gpu,
 }
 impl Stage {
+    pub(crate) fn is_hip(&self) -> bool {
+        let mut cards = std::iter::once(&self.device).chain(self.helpers.iter().map(|h| &h.device));
+        cards.all(|card| card.backend == "hip")
+    }
+
     // An externally supplied remainder can only lower the local budget.
     // Without that measurement, require a fresh device reading. Engine::open
     // checks binding and headroom once more before committing any allocation.

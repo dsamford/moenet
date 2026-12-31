@@ -5,6 +5,22 @@ use super::*;
 use moenet_reference::prefill::{coordinator_rows, CoordinatorBatch, MAX_DEPTH};
 use std::ops::Range;
 
+/// Prompt rows for a plan without a tile. Every block of a local AMD target
+/// then runs at the widest tile that fits all device budgets. Remote stages,
+/// an explicit pipeline or coordinator width, Flash and other backends keep
+/// the 16-row frame. The last candidate is not tried, so that its own error
+/// reaches the user.
+pub(super) fn choose(candidate: bool, mut fits: impl FnMut(usize) -> bool) -> usize {
+    const FRAME: usize = 16;
+    if !candidate {
+        return FRAME;
+    }
+    [256, 128, 64]
+        .into_iter()
+        .find(|&rows| fits(rows))
+        .unwrap_or(FRAME)
+}
+
 #[derive(Clone, Copy)]
 pub(super) struct Prompt {
     pub(super) frame: u32,
@@ -219,6 +235,24 @@ pub(super) fn wide(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn automatic_rows_take_the_widest_tile_that_fits() {
+        for (largest, want) in [(4096, 256), (255, 128), (64, 64), (63, 16), (0, 16)] {
+            assert_eq!(choose(true, |rows| rows <= largest), want);
+        }
+        assert_eq!(choose(false, |_| unreachable!()), 16);
+    }
+
+    #[test]
+    fn a_plan_without_a_tile_is_only_for_generation() {
+        let plan: Plan = serde_json::from_str(
+            r#"{"family":"nano","shards":[{"file":"a","sha256":"b"}],"stages":[],"tokens":[1]}"#,
+        )
+        .unwrap();
+        assert_eq!(plan.tile, 0);
+        assert!(topology(&plan, Family::Nano).is_err());
+    }
 
     #[test]
     fn require_an_explicit_nano_window_for_wider_prompts() -> Result<()> {

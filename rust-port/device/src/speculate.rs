@@ -27,6 +27,41 @@ pub(crate) struct Coordinator {
     nanos: u64,
 }
 
+impl Options {
+    fn plan(&self, family: Family, capacity: usize, tile: u32) -> Result<Plan> {
+        let mut p = Plan {
+            family: String::new(),
+            strategy: self.strategy,
+            checkpoint: self.checkpoint.clone(),
+            dflash2: self.dflash2.clone().map(|checkpoint| dflash::Model {
+                checkpoint,
+                target: vec![],
+            }),
+            device: self.device.clone(),
+            capacity: u32::try_from(capacity).map_err(|_| "invalid draft capacity")?,
+            ggml: false,
+            fork_native_q8: false,
+            state_digest: false,
+            pipeline: None,
+            prompt_rows: tile,
+            helpers: vec![],
+            rounds: vec![],
+        };
+        p.select(family)?;
+        Ok(p)
+    }
+
+    pub(crate) fn backend(&self) -> &str {
+        &self.device.backend
+    }
+
+    /// DFlash2 feeds itself in 16-row steps, so only MTP grows with the tile.
+    pub(crate) fn fits(&self, family: Family, capacity: usize, tile: u32) -> bool {
+        self.plan(family, capacity, tile)
+            .is_ok_and(|p| p.strategy == Strategy::Dflash2 || Session::fits(family, &p))
+    }
+}
+
 impl Coordinator {
     pub(crate) fn open(
         o: Options,
@@ -39,25 +74,7 @@ impl Coordinator {
         if !(1..=7).contains(&o.depth) || !matches!(tile, 16 | 64 | 128 | 256) {
             return Err("use depth 1..7 and 16/64/128/256 target rows".into());
         }
-        let mut p = Plan {
-            family: String::new(),
-            strategy: o.strategy,
-            checkpoint: o.checkpoint,
-            dflash2: o.dflash2.map(|checkpoint| dflash::Model {
-                checkpoint,
-                target: vec![],
-            }),
-            device: o.device,
-            capacity: u32::try_from(capacity).map_err(|_| "invalid draft capacity")?,
-            ggml: false,
-            fork_native_q8: false,
-            state_digest: false,
-            pipeline: None,
-            prompt_rows: tile,
-            helpers: vec![],
-            rounds: vec![],
-        };
-        p.select(family)?;
+        let p = o.plan(family, capacity, tile)?;
         let active = if p.strategy == Strategy::Dflash2 {
             for s in stages {
                 s.ctx.taps = Some(vec![]);
