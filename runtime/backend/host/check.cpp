@@ -780,6 +780,36 @@ struct Check {
         if(kept) same("continue after two rollbacks",run(dev,stop-R,stop,batch),slice(plain,(stop-R)*width(),R*width()));
     }
 
+    // The same rows in batches of another size
+    void other_size(const std::string &what,const Row &a,const Row &b,bool exact) {
+        if(exact || !std::memcmp(a.data(),b.data(),a.size()*4)) {same(what,a,b); return;}
+        std::vector<double> e;
+        for(size_t t=0;t<a.size();t+=width()) e.push_back(error(&a[t],&b[t],width()));
+        // Twice what last-bit changes do to the reference. Without a judged segment only gross errors count.
+        report(what+", 90%",quantile(e,0.9),usual>0?std::max(1e-5,2*usual):gross);
+        std::printf("    not bit-identical, median %.2e, worst row %.2e\n",quantile(e,0.5),quantile(e,1));
+    }
+
+    // Backends may split the attention of a large batch to save memory. The test models are too small for that,
+    // or too short for the index to leave out any row. So this is one block of full size, past its top 2,048.
+    // Batches of 16 rows are never split, and they were compared with the reference before.
+    void split_attention(const std::string &path,bool exact) {
+        const auto kept=d;
+        const auto kept_layers=layers;
+        d=generated_model(true,layers);
+        d.n_layers=1; d.max_rows=1024;
+        const uint32_t total=4*d.max_rows;
+        {
+            mnb::Session dev(*lib,o.device,path.c_str(),0,o.options);
+            load(dev,d);
+            const Row plain=run(dev,0,total,16);
+            other_size("long attention, 1024 rows against 16",run(dev,0,total,d.max_rows),plain,exact);
+        }
+        layers=kept_layers;
+        d=kept;
+        d.layers=layers.data();
+    }
+
     // Batches of more than 16 rows: any size, an odd rest, and rollbacks after and into one.
     // Bit for bit where the backend promises it for every size. Elsewhere the last bits may
     // differ from small batches, but repeats and rollbacks still leave no difference.
@@ -787,14 +817,7 @@ struct Check {
         const uint32_t most=d.max_rows,total=std::min(2*most,d.capacity-16),R=d.max_rollback;
         std::printf("batches of up to %u rows%s\n",most,exact?", bit-identical at every size":"");
         const Row plain=run(dev,0,total,16);
-        const auto compare=[&](const std::string &what,const Row &a,const Row &b) {
-            if(exact || !std::memcmp(a.data(),b.data(),a.size()*4)) {same(what,a,b); return;}
-            std::vector<double> e;
-            for(size_t t=0;t<a.size();t+=width()) e.push_back(error(&a[t],&b[t],width()));
-            // Twice what last-bit changes do to the reference. Without a judged segment only gross errors count.
-            report(what+", 90%",quantile(e,0.9),usual>0?std::max(1e-5,2*usual):gross);
-            std::printf("    not bit-identical, median %.2e, worst row %.2e\n",quantile(e,0.5),quantile(e,1));
-        };
+        const auto compare=[&](const std::string &what,const Row &a,const Row &b) {other_size(what,a,b,exact);};
         std::vector<uint32_t> sizes{17,most-1};
         for(uint32_t n=32;n<most;n*=2) sizes.push_back(n);
         sizes.push_back(most);
@@ -1326,6 +1349,8 @@ struct Check {
         if(!o.segment_only && o.backend=="metal" && views.empty()) changing(dev);
         segment(ref,dev);
         if(!o.segment_only && d.max_rows>16) large_batches(dev,(most.flags & MNB_ROWS_EXACT)!=0);
+        if(!o.segment_only && d.max_rows>16 && views.empty() && !o.flash && o.backend!="cpu" && most.max_rows>=1024)
+            split_attention(path,(most.flags & MNB_ROWS_EXACT)!=0);
         if(o.speed) {dev.ok(lib->segment_warm(dev.seg)); speed(dev);}
         const auto m=dev.memory();
         // The per-block check replaces the full segment with one layer at a time.
