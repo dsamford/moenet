@@ -6,6 +6,9 @@ import {pciAddress} from './gpu-memory.mjs';
 import {routed} from './network.mjs';
 import {mixedKernel,poolAllowed,poolMove,poolPair,poolWorker} from './expert-pool.mjs';
 import {exactPoolEnv,parsePoolMemory} from './flash-pools.mjs';
+// The variable that tells the owner's worker about its helper.
+export const nanoMove=split=>split?.move?{[split.pool?'MNB_EXPERT_POOL_MOVE':'MNB_HIP_EXPERT_MOVE']:split.move}:{};
+
 export {poolSource as nanoWorkerSource} from './expert-pool.mjs';
 
 export const nanoExpertBytes=2*768*4096*17/32;
