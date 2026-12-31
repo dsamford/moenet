@@ -6,6 +6,7 @@ import {randomBytes} from 'node:crypto';
 import {release} from 'node:os';
 import {isDeepStrictEqual} from 'node:util';
 import {hasPassed,knownCard,supportNote} from './gpu-cards.mjs';
+import {nvidiaName} from './gpu-memory.mjs';
 import {checkProgram,isNative,runCheck,testFiles} from './gpu-native.mjs';
 import {blockFiles,blockLimit,blockTest,testBlock} from './gpu-blocktest.mjs';
 import {coordinatorEnvironment} from './gpu-env.mjs';
@@ -16,7 +17,7 @@ const clean=s=>s.replace(/[^\x20-\x7e]/g,' ').trim().slice(0,300);
 
 // Linux names the version of NVIDIA's module. Other drivers come with the kernel.
 export async function systemDriver({name,driverVersion},{platform=process.platform,read=path=>readFile(path,'utf8'),system=release}={}) {
-  if(/NVIDIA/i.test(name)) {
+  if(nvidiaName(name)) {
     if(driverVersion) return driverVersion;
     if(platform==='linux') try {return 'module '+(await read('/sys/module/nvidia/version')).trim();} catch { /* hidden */ }
   }

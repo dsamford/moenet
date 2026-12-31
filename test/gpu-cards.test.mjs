@@ -227,3 +227,11 @@ test('a missing Intel runtime is named, and never affects another card',async()=
     /sycl: library missing.*intel-oneapi-compiler-dpcpp-cpp-runtime-2026\.2/.test(e.message)&&!/cuda/.test(e.message));
   assert.equal((await resolveWorkers(site(['Vulkan1']),async()=>[r9700],{inventory,files}))[0].backend,'hip');
 });
+
+test('a Tesla P40, whose name leaves out NVIDIA, gets the driver\'s free memory, PCI ID and driver version',async()=>{
+  const listed={id:'Vulkan0',name:'Tesla P40',type:'GPU',deviceId:'0000:03:00.0',freeBytes:24*2**30,totalBytes:24*2**30};
+  const smi=async()=>'00000000:03:00.0, 22000, 0x1B3810DE, 582.70\n';
+  const {devices:[g]}=await deviceMemory({devices:[listed]},{smi,platform:'win32'});
+  assert.deepEqual([g.freeBytes,g.pciId,g.driverVersion,g.memorySource],[22000*2**20,'10de:1b38','582.70','vulkan+nvidia-smi']);
+  assert.equal(knownCard(g).card,'Tesla P40');
+});

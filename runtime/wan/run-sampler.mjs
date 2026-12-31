@@ -6,7 +6,7 @@ import {cpus,freemem,totalmem} from 'node:os';
 import {join} from 'node:path';
 import {createInterface} from 'node:readline';
 import {promisify} from 'node:util';
-import {pciAddress} from './gpu-memory.mjs';
+import {nvidiaName,pciAddress} from './gpu-memory.mjs';
 import {round,spread} from './run-report.mjs';
 
 const amd=bus=>'/sys/bus/pci/devices/'+bus;
@@ -70,7 +70,7 @@ async function processTicks(pid) {
 
 // The cards that it can read. Intel cards offer no such file or program.
 export const sampledCards=cards=>cards.flatMap(({index,deviceId,name})=>{
-  const bus=pciAddress(deviceId??''),vendor=/NVIDIA/i.test(name)?'nvidia':/AMD|Radeon/i.test(name)?'amd':null;
+  const bus=pciAddress(deviceId??''),vendor=nvidiaName(name)?'nvidia':/AMD|Radeon/i.test(name)?'amd':null;
   return bus&&vendor?[{index,bus,vendor}]:[];
 });
 

@@ -32,6 +32,9 @@ export function pciAddress(value) {
   return m?.[1].toLowerCase();
 }
 
+// NVIDIA's own names of older Tesla cards leave out the maker: "Tesla P40".
+export const nvidiaName=name=>/NVIDIA|^Tesla /i.test(name);
+
 async function nvidia() {
   const bin=process.platform==='win32'?join(process.env.SystemRoot,'System32','nvidia-smi.exe'):'/usr/bin/nvidia-smi';
   const {stdout}=await promisify(execFile)(bin,['--query-gpu=pci.bus_id,memory.free,pci.device_id,driver_version','--format=csv,noheader,nounits'],
@@ -53,7 +56,7 @@ export async function deviceMemory(info,{smi=nvidia,read=sysfs,pciId=identity,pl
   const devices=info.devices;
   if(!Array.isArray(devices)) throw Error('Missing Vulkan inventory');
   const counters=new Map(),ids=new Map(),versions=new Map();
-  if(devices.some(g=>/NVIDIA/i.test(g.name)&&pciAddress(g.deviceId))) {
+  if(devices.some(g=>nvidiaName(g.name)&&pciAddress(g.deviceId))) {
     try {
       for(const line of (await smi()).trim().split(/\r?\n/)) {
         const [id,mib,chip,version,...extra]=line.split(',').map(s=>s.trim()),bus=pciAddress(id);
@@ -75,7 +78,7 @@ export async function deviceMemory(info,{smi=nvidia,read=sysfs,pciId=identity,pl
     else if(ids.has(bus)) g.pciId=ids.get(bus);
     if(versions.has(bus)) g.driverVersion=versions.get(bus);
     let driverFreeBytes,source='vulkan';
-    if(bus&&/NVIDIA/i.test(g.name)) {
+    if(bus&&nvidiaName(g.name)) {
       driverFreeBytes=counters.get(bus);
       source='nvidia-smi';
     } else if(bus&&platform==='linux'&&/AMD|Radeon|Instinct/i.test(g.name)) {
