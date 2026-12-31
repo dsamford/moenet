@@ -19,7 +19,8 @@ import {checkFiles,hashThreads} from './flash-hash.mjs';
 import {clock,hopTracing} from './flash-hops.mjs';
 import {echo,handoffMode,handoffStdio,Neighbours,receives,sends,startFrame} from './handoff.mjs';
 import {reader} from './transport.mjs';
-import {closeSegment,expertConfirmation,expertEnvironment,gpuTimingEnabled,nativeEnvironment,ownCards} from './gpu-env.mjs';
+import {closeSegment,expertConfirmation,expertEnvironment,gpuTimingEnabled,nativeEnvironment} from './gpu-env.mjs';
+import {hipHelpers,hipView,ownCards} from './hip-view.mjs';
 import {gpuInventory,gpuMemory} from './gpu-list.mjs';
 import {parseVramLimit,pciAddress} from './gpu-memory.mjs';
 import {knownCard} from './gpu-cards.mjs';
@@ -172,8 +173,12 @@ export function flashStageSpec(plan,session,d,workers,manifest,dir,threads=2) {
   if(hopTracing()) env.MOENET_HOP_TRACE='1';
   if(session.rollback===7) env.MOENET_GPU_DRAFTS='7';
   if(d.tail) Object.assign(env,{MOENET_TAIL_GGUF:join(dir,manifest.tail.file),MOENET_RETURN_HEAD:'1'});
-  // `index` is the card's number among those that the worker sees.
-  return {w,...ownCards(env,w),blocks,args:[paths[0],w.id,String(threads),blocks.join(','),...paths.slice(1)]};
+  return {w,env,blocks,args:[paths[0],w.id,String(threads),blocks.join(','),...paths.slice(1)]};
+}
+
+// Shows the worker only its own HIP cards. `index` is then its card's number among them.
+export async function confineStage(spec,options) {
+  return {...spec,...ownCards(spec.env,spec.w,await hipView(spec.w,hipHelpers(spec.env),options))};
 }
 
 // `offered` are the hand-offs that the worker may accept. Returns the ones it does.
@@ -605,7 +610,7 @@ async function admitted(config,snapshot,options,dependencies) {
     session.relay?Object.values(config.workers):undefined);
 }
 
-async function runSite(config,snapshot,options,{path,paths,preparePeers,qualification,again,loadOnly=false,verify=verifyFlashSite,probe=flashProbe,open=openStage,drive=decode},resident) {
+async function runSite(config,snapshot,options,{path,paths,preparePeers,qualification,again,loadOnly=false,verify=verifyFlashSite,probe=flashProbe,open=openStage,confine=open===openStage?confineStage:async s=>s,drive=decode},resident) {
   const {plan,session}=flashRoute(snapshot,options);
   const index=session.sites.findIndex(s=>s.id===config.site);
   if(index<0) throw Error('This site has no assigned Flash stages');
@@ -650,6 +655,7 @@ async function runSite(config,snapshot,options,{path,paths,preparePeers,qualific
     await checkFlashQualification({config,workers,gpus,signal,qualification});
     if(index===0) binding=flashCoordinatorOptions(config,session,flashDecoderBinding(local[0],gpus),workers,gpus);
     specs=local.map(d=>flashStageSpec(plan,session,d,workers,manifest,config.modelDir,config.threads));
+    specs=await Promise.all(specs.map(s=>confine(s,{bin:config.bin,signal})));
   }
   const mode=handoffMode();
   const neighbours=new Neighbours(mode,flashCodec.wireSize(session.rows,false,'float32')-16,specs.map(s=>s.blocks[0]));
