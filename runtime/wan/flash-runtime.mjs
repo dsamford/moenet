@@ -16,7 +16,7 @@ import {flashWaitMs} from './flash-enrolled.mjs';
 import {checkFlashQualification} from './flash-qualification.mjs';
 import {planFlashDistributed} from './flash-placement.mjs';
 import {checkFiles,hashThreads} from './flash-hash.mjs';
-import {reader,validateReply} from './transport.mjs';
+import {reader} from './transport.mjs';
 import {closeSegment,expertConfirmation,expertEnvironment,gpuTimingEnabled,nativeEnvironment} from './gpu-env.mjs';
 import {gpuInventory,gpuMemory} from './gpu-list.mjs';
 import {parseVramLimit,pciAddress} from './gpu-memory.mjs';
@@ -283,14 +283,18 @@ export async function openStage(bin,spec,session,d,move,signal,onExit) {
   }
   finally {signal?.removeEventListener('abort',cancel);}
   return {id:d.id,pid:child.pid,memory,close,begin(report) {base=last;observe=report;},async forward(frame,{seq,rows}) {
-    const input=Buffer.from(frame);
+    // The body goes out as it is. Only the header differs for this worker.
+    const head=Buffer.from(frame.subarray(0,16));
     last=base+seq;
-    input.writeUInt32LE(last,4);
-    input.writeUInt32LE(blocks[0],8);
-    const bytes=flashCodec.wireSize(rows,d.tail,'float32');
-    await send(child.stdin,input);
-    const out=await read(bytes);
-    validateReply(input.subarray(0,16),out,bytes);
+    head.writeUInt32LE(last,4);
+    head.writeUInt32LE(blocks[0],8);
+    child.stdin.cork();
+    const sent=Promise.all([send(child.stdin,head),send(child.stdin,frame.subarray(16))]);
+    child.stdin.uncork();
+    await sent;
+    const out=await read(flashCodec.wireSize(rows,d.tail,'float32'));
+    // serveFlashHop checks every value of the reply before anything uses it.
+    if(!out.subarray(0,16).equals(head)) throw Error('Wrong Flash reply or sequence');
     frame.copy(out,0,0,16);
     return out;
   }};
@@ -481,7 +485,7 @@ function observeStages(stages,observed) {
 // The stages of one session. They can outlive it: a frame that is still being computed
 // finishes first, because the native worker can't drop one. A stage that failed once
 // is never used again.
-function turn(stages,broken,observed) {
+export function turn(stages,broken,observed) {
   const busy=new Set();
   let over=false;
   observeStages(stages,observed);
@@ -492,7 +496,7 @@ function turn(stages,broken,observed) {
       const job=s.forward(frame,info);
       busy.add(job);
       try {return await job;} catch(e) {broken.abort(e);throw e;} finally {busy.delete(job);}
-    }})),
+    },invalidate(error) {broken.abort(error);}})),
     async settle() {
       over=true;
       await limit(Promise.all(busy),deadline).catch(e=>broken.abort(e));
