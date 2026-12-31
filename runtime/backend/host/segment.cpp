@@ -5,6 +5,7 @@
 #include "library.hpp"
 #include "expert-pool.hpp"
 #include "expert-stats.hpp"
+#include "border-worker.hpp"
 #include "../../wan/segment-context.hpp"
 #include "../../wan/handoff.hpp"
 #include <chrono>
@@ -92,6 +93,7 @@ int list_devices() {
                     ",\"driver\":"+json_quoted(d.driver)+",\"paths\":[\""+paths+"\"]"+(absent.empty()?"":",\"missingPaths\":["+absent+"]")+",\"deviceId\":"+(known?json_quoted(at):"null")+
                     (nano_split?",\"nanoExpertSplit\":true":"")+
                     (known && at[0] && mnb::pool_capable(lib)?",\"expertPoolV1\":true,\"expertAdmissionV2\":true":"")+
+                    (known && at[0] && mnb::pool_capable(lib) && lib.has_border()?",\"borderV1\":true":"")+
                     ",\"freeBytes\":"+std::to_string(d.memory_free)+",\"totalBytes\":"+std::to_string(d.memory_total)+"}";
             }
         } catch(const std::exception &e) {error=e.what(); devices.clear();}
@@ -168,7 +170,7 @@ void print_exchange(const mnb::Session &s,mnb::Helpers &h,uint32_t sequence) {
 }
 
 void serve(const mnb::Session &s,const mnb_segment_desc &d,int first,int next,int layer_count,bool cpu,const Final *tail,
-           mnb::ExpertStats *stats,mnb::Helpers *helpers) {
+           mnb::ExpertStats *stats,mnb::Helpers *helpers,mnb::border::First *border_next,mnb::border::Second *border_here) {
     const int rows_limit=int(d.max_rows),drafts=int(d.max_rollback),capacity=int(d.capacity);
     const int prefix=warm_prefix(capacity);
     const auto prompt=env("MNB_EXPERT_PROMPT_TOKENS");
@@ -185,6 +187,7 @@ void serve(const mnb::Session &s,const mnb_segment_desc &d,int first,int next,in
     Handoff handoff;
     const bool ahead=send_ahead(); // the backend's rollback window spans batches by itself
     const uint32_t flags=uint32_t(cpu)|(ahead?cross_batch:0)|(tail?normalized_reply:0)|(rows_limit!=8?uint32_t(rows_limit)<<8:0)|(drafts!=3?uint32_t(drafts)<<16:0)|
+        (border_next?mnb::border::sends_border:0)|(border_here?mnb::border::expects_border:0)|
         handoff.offer(first,next,rows_limit*width*sizeof(float));
     // Flash uses RDG4 so the supervisor can reject a stale or mismatched worker before the first frame.
     const uint32_t magic=(d.parts & MNB_PART_LOGIT_ROUTER_V1)?0x34474452u:0x33474452u;
@@ -253,6 +256,9 @@ void serve(const mnb::Session &s,const mnb_segment_desc &d,int first,int next,in
             if(handoff.echoes()) {send_all(h,sizeof(h)); send_all(in.data(),count*sizeof(float));}
         } else require(std::fread(in.data(),sizeof(float),count,stdin)==count,"truncated segment payload");
         stamp(1);
+        // The neighbours of a border layer are other machines.
+        require(!(border_here && handoff.receives()) && !(border_next && handoff.sends()),"border layer beside a hand-off");
+        if(border_here) border_here->expect(h[1],uint32_t(pos),uint32_t(rows));
         const auto start=std::chrono::steady_clock::now();
         require(handoff.receives() || finite(in,count),"nonfinite segment input");
         stamp(2);
@@ -260,7 +266,12 @@ void serve(const mnb::Session &s,const mnb_segment_desc &d,int first,int next,in
         else if(seed) s.ok(s.lib.segment_seek(s.seg,uint32_t(pos)));
         else if(back) s.ok(s.lib.segment_rollback(s.seg,uint32_t(pos)));
         const auto decode_start=stats?std::chrono::steady_clock::now():start;
-        s.decode(uint32_t(pos),uint32_t(rows),in.data(),out.data());
+        try {s.decode(uint32_t(pos),uint32_t(rows),in.data(),out.data());}
+        catch(const std::exception &) {
+            if(border_here && !border_here->error().empty()) throw std::runtime_error(border_here->error());
+            throw;
+        }
+        if(border_here) border_here->done();
         stamp(3);
         const double decode_ms=stats?std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-decode_start).count():0;
         // A hand-off checks every value while it copies.
@@ -278,6 +289,14 @@ void serve(const mnb::Session &s,const mnb_segment_desc &d,int first,int next,in
         send_all(h,sizeof(h));
         if(!handoff.sends() || handoff.echoes()) send_all(out.data(),produced*sizeof(float));
         require(!std::fflush(stdout),"reply failed");
+        if(border_next) {
+            // The frame is on its way already. The next machine starts the block's mixer with it.
+            const auto message=border_next->message(h[1],uint32_t(pos),uint32_t(rows));
+            send_all(message.data(),message.size());
+            require(!std::fflush(stdout),"reply failed");
+        }
+        if(timing && (border_next || border_here)) std::fprintf(stderr,"MOENET_GPU_BORDER %u ROUTE %.3f EXPERTS %.3f WAIT %.3f\n",h[1],
+            border_next?border_next->route_ms:0,border_next?border_next->experts_ms:0,border_here?border_here->wait_ms:0);
         stamp(5);
         if(trace) std::fprintf(stderr,"MOENET_GPU_HOP %u %d %lld %lld %lld %lld %lld %lld\n",h[1],rows,at[0],at[1],at[2],at[3],at[4],at[5]);
         if(helpers) print_exchange(s,*helpers,h[1]);
@@ -307,7 +326,7 @@ struct OpenHelpers {
     mnb::Helpers at; // first to go
 };
 void open_helpers(OpenHelpers &h,const std::vector<mnb::Placed> &list,const mnb::Library &own,mnb::Session &s,int index,
-                  const mnb_device_info &info,const mnb_segment_desc &d,int threads) {
+                  const mnb_device_info &info,const mnb_segment_desc &d,int threads,int32_t border) {
     char owner[32]={};
     require(!own.device_location(index,owner,sizeof(owner)) && owner[0],"unknown location of the owner's card");
     for(const auto &p: list) {
@@ -356,7 +375,8 @@ void open_helpers(OpenHelpers &h,const std::vector<mnb::Placed> &list,const mnb:
     if(!env("MOENET_EXPERT_TIMES").empty() && !h.at.measure) std::fprintf(stderr,"MOENET_GPU_EXPERT_WARNING EXCHANGE_TIMES this library cannot measure them\n");
     h.at.add(list,d.experts);
     const auto calls=h.at.callbacks();
-    for(const auto &b: h.at.blocks) s.ok(own.place_experts_v1(s.seg,b.first,mnb::local_slots(list,b.first,d.experts).data(),&calls));
+    // The border layer joins its helpers with the products of the other machine.
+    for(const auto &b: h.at.blocks) if(b.first!=border) s.ok(own.place_experts_v1(s.seg,b.first,mnb::local_slots(list,b.first,d.experts).data(),&calls));
 }
 
 int run(int argc,char **argv) {
@@ -369,6 +389,11 @@ int run(int argc,char **argv) {
     const std::string list=env("MNB_EXPERT_LIST"),approval=env("MOENET_EXPERT_ADMISSION");
     const bool standalone=env("MOENET_EXPERT_STANDALONE")=="1";
     require(!move.empty()+!pool.empty()+!place.empty()+!list.empty()<=1,"conflicting expert placement directives");
+    const std::string border_first=env("MNB_BORDER_FIRST"),border_second=env("MNB_BORDER_SECOND"),border_file=env("MNB_BORDER_GGUF");
+    require(border_first.empty()==border_file.empty(),"the first machine of a border layer needs its file");
+    const bool bordered=!border_first.empty() || !border_second.empty();
+    if(bordered) require(!env("MOENET_STRICT_GPU").empty() && !want.empty() && want!="vulkan" && !env("MNB_PATH").empty() && layer_files() &&
+                         move.empty() && pool.empty() && place.empty(),"invalid border layer launch");
     require(!standalone || (!place.empty() && approval.empty()),"standalone requires an unadmitted placement file");
     require(approval.empty() || !place.empty() || !list.empty(),"expert admission without a placement");
     if(!pool.empty() || !list.empty())
@@ -443,6 +468,17 @@ int run(int argc,char **argv) {
     d.max_rows=rows=="16"?16:8;
     d.max_rollback=uint32_t(gpu_drafts());
 
+    // Both parts are checked before any card is opened.
+    mnb::border::Share next_part,here_part;
+    if(!border_first.empty()) {
+        require(!tail,"nothing follows the output stage");
+        next_part=mnb::border::share(border_first,env("MNB_MODEL_SHA256"),d.experts);
+        files.push_back(std::make_unique<mnb::Gguf>(border_file.c_str())); // not one of `views`
+        if(flash) mnb::validate_flash(*files.back());
+    }
+    const mnb::Gguf *border_layer=border_first.empty()?nullptr:files.back().get();
+    if(!border_second.empty()) here_part=mnb::border::share(border_second,env("MNB_MODEL_SHA256"),d.experts);
+
     // The CPU reference needs more than the launcher's two threads.
     const std::string path=env("MNB_PATH");
     // The owner's segment drops its peer allocations before either device closes.
@@ -484,6 +520,7 @@ int run(int argc,char **argv) {
         if(!list.empty()) for(const auto &p:placed) mnb::check_expert_projections(p.block,d,views);
     }
     OpenHelpers helpers; // outlives the segment that calls it
+    std::unique_ptr<mnb::border::Second> border_here; // this too
     mnb::Session s(*lib,index,path.c_str(),cpu?0:threads,cpu?"":env("MNB_OPTIONS"));
     if(!list.empty()) require(path==lib->path(s.dev),"expert owner path mismatch");
     std::fprintf(stderr,"MOENET_GPU_DEVICE %s %s (native %s %d, path %s)\n",argv[2],info.name,lib->backend_name(),index,lib->path(s.dev));
@@ -508,7 +545,13 @@ int run(int argc,char **argv) {
         std::fprintf(stderr,"MOENET_GPU_EXPERT_POOL OWNER %s HELPER %s PATH %s\n",
                      want.c_str(),choice.backend.c_str(),choice.path.c_str());
     }
-    if(!placed.empty()) open_helpers(helpers,placed,*lib,s,index,info,d,threads);
+    if(!placed.empty()) open_helpers(helpers,placed,*lib,s,index,info,d,threads,here_part.block);
+    std::unique_ptr<mnb::border::First> border_next; // its pool belongs to the card of `s`
+    if(bordered) require(path==lib->path(s.dev),"border layer path mismatch");
+    if(!border_first.empty()) border_next=std::make_unique<mnb::border::First>(s,d,last,next_part);
+    if(!border_second.empty()) border_here=std::make_unique<mnb::border::Second>(s,d,first,here_part,placed,helpers.at,[](void *to,size_t bytes) {
+        require(std::fread(to,1,bytes,stdin)==bytes,"border message missing");
+    });
     mnb::ExpertIdentity identity;
     if(!stats_file.empty()) {
         identity.model_sha256=env("MNB_MODEL_SHA256");
@@ -528,6 +571,7 @@ int run(int argc,char **argv) {
             }
         s.ok(lib->segment_tensor(s.seg,&t));
     });
+    if(border_next) border_next->load(*border_layer,flash);
     s.ok(lib->segment_finish(s.seg));
     if(peer || helper) {
         mnb_memory moved{}; moved.struct_size=sizeof(moved);
@@ -540,6 +584,8 @@ int run(int argc,char **argv) {
             static_cast<unsigned long long>(moved.scratch),static_cast<unsigned long long>(moved.host));
     }
     s.ok(lib->segment_warm(s.seg));
+    if(border_next) border_next->report();
+    if(border_here) border_here->ready();
     for(const auto &c: helpers.at.cards) {
         mnb_memory m{}; m.struct_size=sizeof(m);
         c.ok(c.lib->pool_memory_v1(c.pool,&m));
@@ -570,7 +616,7 @@ int run(int argc,char **argv) {
     std::fprintf(stderr,"MOENET_GPU_MEMORY WEIGHTS %llu STATE %llu SCRATCH %llu HOST %llu\n",static_cast<unsigned long long>(m.weights),
         static_cast<unsigned long long>(m.state),static_cast<unsigned long long>(m.scratch),static_cast<unsigned long long>(m.host));
     const int next=part.end>=(flash?mnb::flash_count:route_count)?0:flash?mnb::flash_blocks[part.end]:routed[part.end];
-    serve(s,d,first,next,part.end-part.begin,cpu,final_step.get(),stats.get(),helpers.at.measure?&helpers.at:nullptr);
+    serve(s,d,first,next,part.end-part.begin,cpu,final_step.get(),stats.get(),helpers.at.measure?&helpers.at:nullptr,border_next.get(),border_here.get());
     return 0;
 }
 }
