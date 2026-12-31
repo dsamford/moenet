@@ -256,3 +256,32 @@ test('a named address gets a second try when a machine was too busy for the firs
     if(wrong) assert.deepEqual(peers.relayed({ids:[a,b],hops:['relay']}),['refused']);
   }
 });
+
+// Exercise the coordinator with one endpoint reporting a refusal and
+// the other reporting a timeout. No sockets are opened for these cases.
+for(const [where,steps] of [
+  ['first named direction',['named']],
+  ['first named direction on retry',['named','named','named']],
+  ['IPv6 before IPv4 and named addresses',[6]],
+  ['IPv4 before named addresses',[6,4]]
+]) test('either endpoint can stop introductions on refusal at '+where,async()=>{
+  const attempts=[[],[]];
+  const machines=[a,b].map((id,i)=>({id,enabled:true,host,talk:async m=>{
+    const other=i?a:b;
+    if(m.prepare) {
+      const ip=m.prepare[0].family===6?'2001:db8::'+(i+1):'203.0.113.'+(i+1);
+      return {ports:[{id:other,seen:{host:ip,port:5600+i}}]};
+    }
+    if(m.introduce||m.meet) {
+      const step=m.introduce?'named':m.meet[0].address.host.includes(':')?6:4;
+      const stop=attempts[i].push(step)===steps.length&&i===steps.length%2;
+      return {links:[{id:other,ok:false,reason:stop?'refused':'unreachable'}]};
+    }
+    return {certificate:temporaryIdentity(m.session,id).cert,address:{host,port:5700+i},
+      ...(steps[0]===6&&{broker:1,ipv6:true})};
+  }}));
+  const peers=await introduceMachines(machines,{formatOf:()=>'float32'});
+  assert.deepEqual(attempts,[steps,steps]);
+  assert.deepEqual(peers.links,[]);
+  assert.deepEqual(peers.relayed({ids:[a,b],hops:['relay']}),['refused']);
+});
