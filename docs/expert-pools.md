@@ -97,8 +97,9 @@ The block takes 1.65 to 1.74 ms without a split. The tool counts gains as 0. In 
 
 ## Output
 
-* **R9700 helper:** bit-identical to no split in every test, with up to 448 of 512 experts on the second card, four split blocks in one worker and two owners sharing one helper.
-* **Arc helper:** not bit-identical, and the worker says so when it starts. Largest relative difference of an output row in the tests: 8.4e-4. The quality of whole answers has not been tested.
+* **Same kind of card** (tested with R9700s): bit-identical to no split in every test, with up to 448 of 512 experts on the second card, four split blocks in one worker, two owners sharing one helper, and two cards that are owner and helper for each other.
+* **Another kind of card** (tested: an R9700 with Arc helpers, an Arc B70 with R9700 and Arc B50 helpers): not bit-identical, and the worker says so when it starts. Repeated runs give the same output. Most rows were equal to no split. Largest relative difference of an output row in the tests: 8.4e-4. The quality of whole answers has not been tested.
+* CUDA cards use the same interface, but lists have not run on one.
 
 ## Not supported
 
