@@ -165,14 +165,14 @@ Prompt rows per second for blocks 3 to 5 (3 routed layers, public file, generate
 
 | Rows per batch | B50 | B60 | B70 |
 |---|---|---|---|
-| 16 | 1,309 | 1,867 | 2,464 |
-| 32 | 1,721 | 2,574 | 3,453 |
-| 64 | 2,215 | 3,428 | 4,711 |
-| 128 | 2,899 | 4,494 | 6,384 |
-| 256 | 3,705 | 5,446 | 8,182 |
-| 512 | 4,356 | 6,182 | 9,479 |
-| 1,024 | 4,682 | 6,552 | 9,884 |
-| 2,048 | 4,646 | 6,353 | 9,873 |
+| 16 | 1,384 | 2,012 | 2,615 |
+| 32 | 1,853 | 2,840 | 3,725 |
+| 64 | 2,449 | 3,910 | 5,260 |
+| 128 | 3,326 | 5,377 | 7,388 |
+| 256 | 4,454 | 6,870 | 9,918 |
+| 512 | 5,612 | 8,299 | 11,978 |
+| 1,024 | 6,357 | 9,298 | 13,398 |
+| 2,048 | 6,756 | 9,785 | 14,260 |
 
 Outputs are bit-identical over all sizes and on all three cards. Real text chooses other experts, so its speed can differ. Sorting
 starts at 16 rows (`sort_from`): below 12 rows it takes longer than it saves, 3 to 7% at 5 rows, and at 16 rows it saves 4 to 7%.
