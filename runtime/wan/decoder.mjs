@@ -1,6 +1,6 @@
 import {gpuModel} from './gpu-model.mjs';
 import {spawn} from 'node:child_process';
-import {batchRows,contextSize,defaultRows,requestDeadline,gpuDraftWindow,gpuWarmReserve,maxGpuDraft,aheadPattern} from './context.mjs';
+import {batchRows,contextSize,coordinatorRows,defaultRows,requestDeadline,gpuDraftWindow,gpuWarmReserve,maxGpuDraft,aheadPattern} from './context.mjs';
 import {wanMarginal} from './wan-marginal.mjs';
 import {aheadSuffix,lookupProposal} from './wan-history.mjs';
 import {validateTape,replaySummary} from './gpu-experiment.mjs';
@@ -302,6 +302,8 @@ export async function openDecoder(file,threads,cluster,head,inputs=prompts,conte
   if(cuda&&(!strict||!/^CUDA(0|[1-9]\d*)$/.test(cuda.device)||
     !/^[a-f0-9]{4}:[a-f0-9]{2}:[a-f0-9]{2}\.[0-7]$/.test(cuda.pci)||typeof cuda.overlap!=='boolean'))
     throw Error('Invalid CUDA coordinator binding');
+  const wide=strict?coordinatorRows(rows,pipeline):undefined;
+  if(wide&&flashBin) throw Error('MOENET_COORDINATOR_ROWS exists only for Nano');
   if(flashResident&&!flashBin) throw Error('Flash residency requires a Flash decoder');
   if(flashBin!==undefined&&(!strict||!returnHead||!head||!flashBin||sendAhead||replayLab))
     throw Error('Flash requires a strict head-return MTP chain');
@@ -312,6 +314,7 @@ export async function openDecoder(file,threads,cluster,head,inputs=prompts,conte
     const program=await readFile(exe);
     if(pipeline>maxPipeline&&pipeline>decoderLimit(rows,program))
       throw Error('Rebuild the native decoder for the extended prefill window');
+    if(wide&&!program.includes('MOENET_COORDINATOR_ROWS')) throw Error('Rebuild the decoder for MOENET_COORDINATOR_ROWS');
     if(flashBin&&(warmup||flashResident)&&!program.includes('MOENET_FLASH_RESIDENT'))
       throw Error('Rebuild Flash for local warm-up and resident requests');
     if(flashBin&&prefixCheck!==undefined&&!program.includes('MOENET_FLASH_FILL'))
@@ -371,6 +374,7 @@ export async function openDecoder(file,threads,cluster,head,inputs=prompts,conte
   }
   if(pipeline>1) env.MOENET_PIPELINE=String(pipeline);
   if(rows!==defaultRows) env.MOENET_GPU_ROWS=String(rows);
+  if(wide) env.MOENET_COORDINATOR_ROWS=String(wide);
   signal?.throwIfAborted();
   const child=spawn(exe,[file,String(threads),...(head?[head]:[])],{env,stdio:'pipe',windowsHide:true,signal});
   let diag='',busy=false;
@@ -442,6 +446,7 @@ export async function openDecoder(file,threads,cluster,head,inputs=prompts,conte
     if((ready.returnHead??false)!==returnHead) throw Error('Native decoder return mode mismatch');
     if(ready.context!==context) throw Error('Rebuild the decoder for the requested context');
     checkPrefill(ready,pipeline,warmup,strict?rows:undefined);
+    if(wide&&ready.coordinatorRows!==wide) throw Error('Native decoder did not confirm its coordinator rows');
     if(warmPrefix&&(ready.warmupPrefix!==warmPrefix||(!flashBin&&ready.warmupBatches!==maxDraft+4)))
       throw Error('Native decoder did not confirm the long warm-up prefix');
     if(strictDevice&&(ready.gpuGuard!==1||ready.cpuProfile!=='automatic'||ready.reference!==false))
@@ -452,7 +457,7 @@ export async function openDecoder(file,threads,cluster,head,inputs=prompts,conte
         ready.rollbackWindow!==maxDraft||ready.reference!==(!strictDevice))) throw Error('Missing MTP sidecar or rollback support');
     return {pid:child.pid,...(flashBin&&{computeBytes:ready.computeBytes,mtpRows:ready.mtpRows,closed}),
       sha256:head?build.digest('hex'):undefined,warmupBatches:ready.warmupBatches,warmupPrefix:ready.warmupPrefix??0,
-      pipeline:ready.pipeline??1,warmup:ready.warmup??false,warmupMs:ready.warmupMs??null,weightBytes:ready.weightBytes,headBytes:ready.headBytes,cacheBytes:ready.cacheBytes,
+      pipeline:ready.pipeline??1,coordinatorRows:wide,warmup:ready.warmup??false,warmupMs:ready.warmupMs??null,weightBytes:ready.weightBytes,headBytes:ready.headBytes,cacheBytes:ready.cacheBytes,
       headCacheBytes:ready.headCacheBytes,cpuProfile:ready.cpuProfile,close,
       async run(workload,cap,k,profile,oracle,price,costFormat='float32') {
       const depth=maxDepth(k);

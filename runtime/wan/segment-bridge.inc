@@ -47,7 +47,8 @@ extern "C" MOENET_EXPORT bool moenet_seed_prefix_rows(llama_context *ctx,int cou
 #ifdef MOENET_FLASH
     if(!moenet_native::flash_seed_tile(llama_n_ctx(ctx),tile,llama_n_rs_seq(ctx),llama_n_ubatch(ctx))) return false;
 #else
-    if(tile!=int(llama_n_ubatch(ctx))) return false;
+    // A coordinator with larger prompt batches also warms the usual tile.
+    if(tile<1 || tile>int(llama_n_ubatch(ctx))) return false;
 #endif
     if(mem->seq_pos_max(0)!=tile-1) return false;
     llama_synchronize(ctx);
@@ -329,7 +330,7 @@ bool moenet_skip_tensor(const char *name) {
     return layer<worker_first || layer>worker_last;
 }
 extern "C" MOENET_EXPORT void moenet_batch(int pos,int rows,float *input,float *output) {
-    if(!moenet_native::valid_window(pos,rows,segment_capacity)) fail("invalid segment position");
+    if(rows<1 || rows>moenet_native::max_coordinator_rows || pos<0 || pos>segment_capacity-rows) fail("invalid segment position");
     position=pos;
     batch_rows=rows;
     source_rows=input;

@@ -86,6 +86,22 @@ inline int pipeline_depth(const char *value,int rows) {
     return depth;
 }
 
+// Prompt rows that the coordinator's own blocks, last blocks and draft model compute together.
+// The chain still carries frames of `frame` rows, and later batches are not affected.
+constexpr int max_coordinator_rows=256;
+inline int coordinator_rows(int frame,int depth) {
+    const char *value=std::getenv("MOENET_COORDINATOR_ROWS");
+    if(!value) return frame;
+    const std::string_view digits(value);
+    const int rows=digits=="64" ? 64 : digits=="128" ? 128 : digits=="256" ? 256 : 0;
+    if(!rows || frame!=16) throw std::runtime_error("MOENET_COORDINATOR_ROWS must be 64, 128 or 256 with 16-row frames");
+#ifdef MOENET_FLASH
+    throw std::runtime_error("MOENET_COORDINATOR_ROWS exists only for Nano");
+#endif
+    if(depth*frame<rows) throw std::runtime_error("MOENET_COORDINATOR_ROWS is larger than the prefill window");
+    return rows;
+}
+
 // The prefix counts positions including the long prefill tile. Reserve space
 // for all verification shapes and rollback, independent of the requested cap.
 constexpr int warm_threshold=2048;

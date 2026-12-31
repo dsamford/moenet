@@ -47,3 +47,14 @@ export function requestDeadline(context) {
 export function nextHeaderDeadline(timeoutMs,context,paired) {
   return paired===true?2*requestDeadline(context)+60000:timeoutMs;
 }
+
+// Prompt rows that the coordinator computes together, MOENET_COORDINATOR_ROWS. The frames to the workers keep
+// 16 rows. undefined: one frame, as always.
+export function coordinatorRows(rows,pipeline,env=process.env) {
+  const value=env.MOENET_COORDINATOR_ROWS;
+  if(value===undefined) return undefined;
+  if(!['64','128','256'].includes(value)) throw Error('Choose MOENET_COORDINATOR_ROWS=64, 128 or 256');
+  if(rows!==16) throw Error('MOENET_COORDINATOR_ROWS needs --rows 16');
+  if(pipeline<=1||pipeline*rows<Number(value)) throw Error('MOENET_COORDINATOR_ROWS='+value+' needs --pipeline '+Number(value)/rows+' or more');
+  return Number(value);
+}

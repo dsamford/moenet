@@ -591,7 +591,8 @@ async function siteRun(values,channel,recorder,use) {
         inferenceMs:row.hostMs,nativeMs:row.wallMs,firstTokenMs:row.firstTokenMs,
         requestMs:performance.now()-task.requestedAt};
       const report={...evidence(row,stage,effective,owners,task.ref,task.policy,task.linkFormat),localGpuAtLaunch,workers:sessionWorkers(workers,channel?.peerWorkers??peerWorkers(undefined,config.linuxDevices)),
-        coordinator:activeCuda?{backend:'cuda',...activeCuda,overlap:activeCuda.overlap&&pipeline>1}:{backend:'vulkan',device:config.windowsDevice},
+        coordinator:{...(activeCuda?{backend:'cuda',...activeCuda,overlap:activeCuda.overlap&&pipeline>1}:{backend:'vulkan',device:config.windowsDevice}),
+          ...(decoder.coordinatorRows&&{rows:decoder.coordinatorRows})},
         ...(lab&&{replayDecoderSha256:decoder.sha256}),
         pipeline:decoder.pipeline,warmup:decoder.warmup,warmupPrefix:decoder.warmupPrefix,
         residency:{enabled:Boolean(channel?.resident),request:(channel?.completed??0)+(++number),reused,decoderPid:decoder.pid,capacity,

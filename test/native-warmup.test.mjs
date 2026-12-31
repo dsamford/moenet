@@ -5,6 +5,7 @@ import {spawnSync} from 'node:child_process';
 import {join} from 'node:path';
 import {tmpdir} from 'node:os';
 import {fileURLToPath} from 'node:url';
+import {coordinatorRows} from '../runtime/wan/context.mjs';
 
 const include=fileURLToPath(new URL('../runtime/wan/',import.meta.url));
 const source=name=>readFileSync(join(include,name),'utf8');
@@ -79,7 +80,7 @@ struct LlamaFirst {
 };
 struct Split {
     std::unique_ptr<LlamaFirst> first;
-    Split(std::unique_ptr<LlamaFirst> blocks,int):first(std::move(blocks)) {}
+    Split(std::unique_ptr<LlamaFirst> blocks,int,int,int):first(std::move(blocks)) {}
 };
 struct LlamaDraft {
     Params params;
@@ -101,7 +102,7 @@ int main() {
     for(uint32_t tile:{8u,16u}) for(uint32_t rollback:{0u,3u,7u}) {
         if(tile==16 && context>max_context/2) continue;
         Params cp{context,tile,tile,rollback};
-        const int argc=rollback?4:3,depth=rollback?5:1;
+        const int argc=rollback?4:3,depth=rollback?5:1,wide=tile;
         ${setup}
         assert(cp.n_batch==tile && cp.n_ubatch==tile && cp.n_rs_seq==rollback);
         const auto check=[&](const Params &p) {
@@ -199,7 +200,7 @@ bool llama_memory_seq_rm(Context *c,int,int pos,int) {
     assert(c->end-pos==3); c->end=pos; ++c->rollback; return true;
 }
 bool moenet_seed_prefix_rows(Context *c,int at,int tile) {
-    assert((tile==8 || tile==16) && c->end==tile && at>=2048); c->end=at; ++c->seeds; return true;
+    assert((tile==8 || tile==16 || tile==64) && c->end==tile && at>=1984); c->end=at; ++c->seeds; return true;
 }
 std::vector<int> widths;
 int llama_decode(Context *c,llama_batch batch) {
@@ -242,9 +243,9 @@ ${first}
 struct Split {
     struct Pending {int pos,rows; bool stale=false;};
     std::unique_ptr<FirstBlocks> first;
-    int depth,batches=0;
+    int depth,frame,frames=0,batches=0;
     std::deque<Pending> pending;
-    std::vector<float> streams=std::vector<float>(16*stream_width);
+    std::vector<float> streams;
     double head_ms=0,submit_ms=0,wait_ms=0,tail_ms=0;
     bool ahead=false;
 ${split}
@@ -252,6 +253,8 @@ struct Engine {
     Context *ctx;
     Head *head;
     Split *split;
+    int rows=0;
+    bool audit=false;
 ${engine}
 };
 int main() {
@@ -259,7 +262,7 @@ int main() {
         if(tile==16 && prefix==1000000) continue;
         auto blocks=std::make_unique<LlamaFirst>();
         Context *before=blocks->ctx.get();
-        Head head; Split split(std::move(blocks),2); Context target;
+        Head head; Split split(std::move(blocks),2,tile,tile); Context target;
         Engine e{&target,&head,&split};
         widths.clear();
         const int writes=pipe_link.writes;
@@ -289,7 +292,7 @@ int main() {
     // The split stores only headers and positions. Fill the whole prompt
     // window before consuming the first reply, then drain in order.
     for(int tile:{8,16}) {
-        Split split(std::make_unique<LlamaFirst>(),pipeline_depth("128",tile));
+        Split split(std::make_unique<LlamaFirst>(),pipeline_depth("128",tile),tile,tile);
         const int window=tile*128;
         tokens xs(tile,1);
         for(int i=0;i<window;i+=tile) split.submit(xs,i);
@@ -300,6 +303,32 @@ int main() {
             assert(moenet_captured());
         }
         assert(sent.empty() && split.pending.empty() && split.batches==split.depth);
+        moenet_flash_end_request();
+    }
+    // Four frames per coordinator batch. The window still counts frames, and a last short batch
+    // leaves only the frames it needs. The local warm-up sends nothing.
+    {
+        auto blocks=std::make_unique<LlamaFirst>();
+        Context target,*before=blocks->ctx.get();
+        Head head; Split split(std::move(blocks),12,16,64);
+        Engine e{&target,&head,&split}; e.rows=64; e.audit=true;
+        const int writes=pipe_link.writes;
+        for(int prefix:{0,2056}) {
+            widths.clear(); head.commits.clear();
+            e.warm_wide(prefix);
+            assert(widths==std::vector<int>(prefix?2:1,64) && head.commits==widths && pipe_link.writes==writes);
+            assert(target.end==(prefix?prefix:64) && before->end==target.end);
+        }
+        split.reset(); target.end=0;
+        tokens xs(64,1),tail(24,1);
+        for(int i=0;i<128;i+=64) split.submit(xs,i);
+        assert(sent.size()==8 && split.frames==8);
+        split.submit(tail,128);
+        assert(sent.size()==10 && split.frames==10 && split.pending.size()==3);
+        try {split.submit(xs,152); assert(false);} catch(const std::runtime_error&) {}
+        for(int i=0;i<128;i+=64) e.finish(xs,false,i);
+        e.finish(tail,false,128);
+        assert(sent.empty() && !split.frames && split.batches==10 && target.end==152);
         moenet_flash_end_request();
     }
 }
@@ -464,4 +493,38 @@ int main() {
     assert(!warm_seed(16384,1,2,8,8,16376,8,16));
 }
 `);
+});
+
+test('the coordinator rows are an explicit option with 16-row frames inside the window',t=>{
+  compileAndRun(t,`
+#include "segment-context.hpp"
+#include <cassert>
+#include <cstdlib>
+using namespace moenet_native;
+int main() {
+    const auto with=[](const char *value,int frame,int depth) {
+#ifdef _WIN32
+        if(value && !*value) return -1; // Windows removes an empty variable
+        _putenv_s("MOENET_COORDINATOR_ROWS",value?value:"");
+#else
+        if(value) setenv("MOENET_COORDINATOR_ROWS",value,1); else unsetenv("MOENET_COORDINATOR_ROWS");
+#endif
+        try {return coordinator_rows(frame,depth);} catch(const std::runtime_error&) {return -1;}
+    };
+    assert(with(nullptr,16,1)==16 && with(nullptr,8,12)==8);
+    assert(with("64",16,4)==64 && with("128",16,12)==128 && with("256",16,16)==256);
+    assert(with("256",16,12)==-1 && with("64",8,12)==-1);
+    for(const char *bad:{"","0","16","32","96","512","128 "}) assert(with(bad,16,128)==-1);
+}
+`);
+});
+
+test('the launcher accepts coordinator rows only with a matching prompt window',()=>{
+  const at=(value,rows,pipeline)=>coordinatorRows(rows,pipeline,{MOENET_COORDINATOR_ROWS:value});
+  assert.equal(coordinatorRows(16,12,{}),undefined);
+  assert.equal(at('128',16,12),128);
+  assert.equal(at('256',16,16),256);
+  for(const bad of ['','16','512','128 ']) assert.throws(()=>at(bad,16,128),/Choose MOENET_COORDINATOR_ROWS/);
+  assert.throws(()=>at('64',8,128),/--rows 16/);
+  assert.throws(()=>at('256',16,12),/--pipeline 16/);
 });

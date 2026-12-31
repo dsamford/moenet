@@ -77,15 +77,26 @@ tokens propose(const tokens &history,int k) {
 struct Split {
     struct Pending {int pos,rows; bool stale=false;}; // stale: thrown away, reply still to come
     std::unique_ptr<moenet_native::FirstBlocks> first;
-    int depth;
+    int depth; // in frames
     std::deque<Pending> pending;
-    std::vector<float> streams=std::vector<float>(64*moenet_native::stream_width);
+    // A batch crosses the chain in frames of at most this many rows.
+    int frame,frames=0; // frames: sent and not read
+    std::vector<float> streams;
     // Prefill only. Where the coordinator's own time goes.
     double head_ms=0,submit_ms=0,wait_ms=0,tail_ms=0;
-    int batches=0;
+    int batches=0; // frames read
     bool ahead=false; // sending ahead
 
-    Split(std::unique_ptr<moenet_native::FirstBlocks> blocks,int n):first(std::move(blocks)),depth(n) {}
+    Split(std::unique_ptr<moenet_native::FirstBlocks> blocks,int n,int frame_rows,int most_rows)
+        :first(std::move(blocks)),depth(n),frame(frame_rows),streams(size_t(most_rows)*moenet_native::stream_width) {}
+    int parts(int rows) const {return (rows+frame-1)/frame;}
+    template<class F> void each_frame(int pos,int rows,size_t width,F f) {
+        for(int i=0;i<rows;i+=frame) f(pos+i,std::min(frame,rows-i),streams.data()+size_t(i)*width);
+    }
+    void read(int pos,int rows) {
+        each_frame(pos,rows,moenet_returns_head()?moenet_native::hidden_width:moenet_native::stream_width,moenet_collect);
+        frames-=parts(rows);
+    }
     void reset() {
         require(pending.empty(),"pipelined batches left from a previous request");
         first->clear();
@@ -96,7 +107,7 @@ struct Split {
     void drop_reply() {
         const auto p=pending.front();
         const auto start=Clock::now();
-        moenet_collect(p.pos,p.rows,streams.data());
+        read(p.pos,p.rows);
         wait_ms+=ms(start);
         pending.pop_front();
     }
@@ -114,12 +125,13 @@ struct Split {
         // A deeper prompt queue must not let discarded send-ahead replies
         // accumulate beyond the original verification window.
         const int limit=ahead?std::min(depth,16):depth;
-        while(int(pending.size())>=limit && pending.front().stale) drop_reply();
-        require(int(pending.size())<limit,"pipeline depth exceeded");
-        prepare_head(xs,pos);
         const int rows=int(xs.size());
+        while(!pending.empty() && frames+parts(rows)>limit && pending.front().stale) drop_reply();
+        require(frames+parts(rows)<=limit,"pipeline depth exceeded");
+        prepare_head(xs,pos);
         const auto start=Clock::now();
-        moenet_submit(pos,rows,streams.data());
+        each_frame(pos,rows,moenet_native::stream_width,moenet_submit);
+        frames+=parts(rows);
         submit_ms+=ms(start);
         pending.push_back({pos,rows});
     }
@@ -128,12 +140,12 @@ struct Split {
         while(!pending.empty() && pending.front().stale) drop_reply();
         require(!pending.empty() && pending.front().pos==pos && pending.front().rows==rows,"pipeline order lost");
         const auto start=Clock::now();
-        moenet_collect(pos,rows,streams.data());
+        read(pos,rows);
         pending.pop_front();
         wait_ms+=ms(start);
         moenet_phase(2);
         moenet_batch(pos,rows,streams.data(),nullptr);
-        ++batches;
+        batches+=parts(rows);
     }
 };
 
@@ -144,6 +156,7 @@ struct Engine {
     Mtp *head;
     Digests digests;
     Split *split=nullptr;
+    int rows=0; // prompt rows computed together
 #ifdef MOENET_FLASH
     bool resident=false;
 #endif
@@ -155,7 +168,7 @@ struct Engine {
     }
     // With a split coordinator this takes the oldest submitted batch.
     void finish(tokens &xs,bool all,int position) {
-        require(!xs.empty() && xs.size()<=64,"invalid target batch");
+        require(!xs.empty() && int(xs.size())<=std::max(64,rows),"invalid target batch");
         if(split) split->collect(position,int(xs.size()));
         else if(std::getenv("MOENET_SEGMENTS")) moenet_batch(position,int(xs.size()),nullptr,nullptr);
         project(xs,all,position);
@@ -163,6 +176,8 @@ struct Engine {
     void project(tokens &xs,bool all,int position) {
         std::vector<int8_t> logits(xs.size(),all?1:0);
         logits.back()=1;
+        // Checkpoints inside a longer prompt batch need their scores too.
+        if(audit && !all && xs.size()>64) for(size_t i=0;i<xs.size();i++) if((position+int(i)+1)%64==0) logits[i]=1;
         llama_batch batch{};
         batch.n_tokens=int(xs.size());
         batch.token=xs.data();
@@ -178,6 +193,35 @@ struct Engine {
             require(moenet_captured(),"target tail incomplete");
             split->tail_ms+=ms(start);
         }
+    }
+    // Prompt batches of more than one frame: run each local graph once at the start and once at the
+    // long prefix. No frame enters the chain, so the workers see the usual warm-up only.
+    void warm_wide(int prefix) {
+        require(head!=nullptr && split && split->pending.empty(),"warm-up requires MTP and a split head");
+        const auto start=Clock::now();
+        const auto memory=llama_get_memory(ctx);
+        llama_set_embeddings_nextn(ctx,true,false);
+        llama_memory_clear(memory,true);
+        split->reset();
+        head->reset();
+        tokens xs(rows,1);
+        const auto run=[&](int pos) {
+            split->prepare_head(xs,pos);
+            std::fill(split->streams.begin(),split->streams.end(),1.f);
+            moenet_phase(2);
+            moenet_batch(pos,rows,split->streams.data(),nullptr);
+            project(xs,false,pos);
+            head->commit(ctx,xs,pos,rows);
+        };
+        run(0);
+        if(prefix) {
+            const int at=prefix-rows;
+            require(moenet_seed_prefix_rows(ctx,at,rows) && head->model->seed(at,rows) && split->first->seed(at,rows),
+                    "coordinator warm prefix failed");
+            std::fill(head->carry.begin(),head->carry.end(),0.f);
+            run(at);
+        }
+        std::fprintf(stderr,"MOENET_WARMUP_ROWS %d %.0f ms\n",rows,ms(start));
     }
     // Warm the short tile, then the same tile at the actual prompt boundary.
     // The MTP head sees every commit width and a target rollback as well as
@@ -444,7 +488,7 @@ struct Engine {
                 (!split || split->first->end()==0) && (!head || head->model->end()==0),
                 "request did not start with empty memory");
         const auto start=Clock::now();
-        const int tile=std::getenv("MOENET_STRICT_GPU")?moenet_native::gpu_rows():64;
+        const int tile=rows;
         // The first batches enter the chain ahead of their predecessors' replies.
         // The tail, prediction head and checkpoints still run strictly in order.
         int submitted=0;
@@ -452,7 +496,7 @@ struct Engine {
         for(int i=0;i<n;i+=tile) {
             tokens p=tokens_at(i);
             if(split) {
-                while(submitted<n && int(split->pending.size())<split->depth) {
+                while(submitted<n && split->frames+split->parts(std::min(tile,n-submitted))<=split->depth) {
                     tokens q=tokens_at(submitted);
                     split->submit(q,submitted);
                     submitted+=int(q.size());
@@ -463,12 +507,12 @@ struct Engine {
             const int completed=i+int(p.size());
             // The final row of each prefill batch already has logits. Audit
             // that next-token decision without decoding or appending it.
-            if(stage && (completed%64==0 || completed==n)) {
+            if(stage) for(int at=i+1;at<=completed;at++) if(at%64==0 || at==n) {
                 // GPU tiles before the first checkpoint have written no entries yet.
                 if(prefixes.tellp()>0) prefixes<<',';
-                prefixes<<'['<<completed<<',';
+                prefixes<<'['<<at<<',';
                 std::ostringstream digest;
-                const int next=best(-1,&digest);
+                const int next=best(at==completed?-1:at-i-1,&digest);
                 prefixes<<next<<','<<digest.str()<<']';
             }
             if(std::getenv("MOENET_LONG_CHECK") && (completed%512==0 || completed==n))
@@ -749,6 +793,9 @@ int main(int argc,char **argv) {
         const int depth=moenet_native::pipeline_depth(std::getenv("MOENET_PIPELINE"),tile);
         require(depth==1 || (argc==4 && std::getenv("MOENET_SEGMENTS") && std::getenv("MOENET_CHAIN")),
                 "pipelining requires the MTP chain");
+        // Rows of a prompt batch on the coordinator. One frame unless the operator chooses more.
+        const int wide=strict && depth>1?moenet_native::coordinator_rows(tile,depth):tile;
+        require(wide!=tile || !std::getenv("MOENET_COORDINATOR_ROWS"),"MOENET_COORDINATOR_ROWS requires a pipelined strict GPU decoder");
         const auto profile=moenet_native::init_backend(argc==4 && !strict);
         auto mp=llama_model_default_params();
         ggml_backend_dev_t devices[]={strict?moenet_native::strict_device(strict):nullptr,nullptr};
@@ -763,7 +810,7 @@ int main(int argc,char **argv) {
         require(llama_model_n_layer(model.get())==moenet_native::trunk_blocks && llama_model_n_embd(model.get())==moenet_native::hidden_width,"unexpected model geometry");
         auto cp=llama_context_default_params();
         cp.n_ctx=context;
-        cp.n_batch=cp.n_ubatch=tile;
+        cp.n_batch=cp.n_ubatch=wide;
         cp.n_threads=cp.n_threads_batch=threads;
         cp.offload_kqv=cp.op_offload=strict!=nullptr;
         const int drafts=strict?moenet_native::gpu_drafts():3;
@@ -793,9 +840,10 @@ int main(int argc,char **argv) {
         const bool cuda=strict && std::strncmp(strict,"CUDA",4)==0;
         if(head) head->overlap=cuda && depth>1 && std::getenv("MOENET_CUDA_OVERLAP");
         std::unique_ptr<Split> split;
-        if(depth>1) split=std::make_unique<Split>(std::make_unique<LlamaFirst>(model.get(),target_cp),depth);
+        if(depth>1) split=std::make_unique<Split>(std::make_unique<LlamaFirst>(model.get(),target_cp),depth,tile,std::max(64,wide));
         Engine engine{ctx.get(),vocab,llama_vocab_n_tokens(vocab),head.get()};
         engine.split=split.get();
+        engine.rows=wide;
 #ifdef MOENET_FLASH
         if(const auto *mode=std::getenv("MOENET_FLASH_RESIDENT")) {
             require(std::strcmp(mode,"1")==0,"invalid MOENET_FLASH_RESIDENT");
@@ -811,7 +859,8 @@ int main(int argc,char **argv) {
         const int warm_prefix=warmup && strict?moenet_native::warm_prefix(context):0;
         const int warm_batches=warmup?1+int(warm_prefix!=0)+warm_drafts+2:0;
         const auto warm_start=Clock::now();
-        if(warmup) engine.warm(int(cp.n_batch),warm_prefix,warm_drafts);
+        if(warmup && wide!=tile) engine.warm_wide(warm_prefix);
+        if(warmup) engine.warm(tile,warm_prefix,warm_drafts);
         const auto warm_ms=warmup?ms(warm_start):0.0;
         // Both coordinator contexts own target state. The MTP sidecar is separate.
         const auto target_cache=moenet_cache_bytes(ctx.get())+(split?split->first->cache_bytes():0);
@@ -844,7 +893,8 @@ int main(int argc,char **argv) {
                  <<",\"gpuGuard\":"<<(strict?1:0)
                  <<",\"pipeline\":"<<depth
                  <<",\"prefillWindowRows\":"<<tile*moenet_native::pipeline_limit(tile)
-                 <<",\"batchRows\":"<<cp.n_batch
+                 <<",\"batchRows\":"<<tile
+                 <<",\"coordinatorRows\":"<<wide
                  <<",\"warmup\":"<<(warmup?"true":"false")
                  <<",\"warmupMs\":"<<warm_ms
                  <<",\"warmupPrefix\":"<<warm_prefix
