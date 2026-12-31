@@ -20,7 +20,7 @@ import {checkFiles,hashThreads} from './flash-hash.mjs';
 import {clock,hopTracing} from './flash-hops.mjs';
 import {echo,handoffMode,handoffStdio,Neighbours,receives,sends,startFrame} from './handoff.mjs';
 import {reader} from './transport.mjs';
-import {closeSegment,expertConfirmation,expertEnvironment,gpuTimingEnabled,nativeEnvironment} from './gpu-env.mjs';
+import {closeSegment,expertConfirmation,expertEnvironment,gpuTimingEnabled,nativeEnvironment,ownCards} from './gpu-env.mjs';
 import {poolSource,poolWorker} from './expert-pool.mjs';
 import {gpuInventory,gpuMemory} from './gpu-list.mjs';
 import {parseVramLimit,pciAddress} from './gpu-memory.mjs';
@@ -205,7 +205,8 @@ export function flashStageSpec(plan,session,d,workers,manifest,dir,threads=2) {
   if(hopTracing()) env.MOENET_HOP_TRACE='1';
   if(session.rollback===7) env.MOENET_GPU_DRAFTS='7';
   if(d.tail) Object.assign(env,{MOENET_TAIL_GGUF:join(dir,manifest.tail.file),MOENET_RETURN_HEAD:'1'});
-  return {w,env,blocks,placed:exact?.placements??placed,args:[paths[0],w.id,String(threads),blocks.join(','),...paths.slice(1)]};
+  // `index` is the card's number among those that the worker sees.
+  return {w,...ownCards(env,w),blocks,placed:exact?.placements??placed,args:[paths[0],w.id,String(threads),blocks.join(','),...paths.slice(1)]};
 }
 
 // `offered` are the hand-offs that the worker may accept. Returns the ones it does.
@@ -287,7 +288,7 @@ export function flashAllocations(cards,stages,budgets,decoder) {
 
 // `handoff` holds the descriptors that the worker shares with its neighbours.
 export async function openStage(bin,spec,session,d,move,signal,onExit,handoff) {
-  const {args,env,w,blocks}=spec;
+  const {args,env,w,index=w.index,blocks}=spec;
   signal?.throwIfAborted();
   const child=spawn(join(bin,nativeWorker()),args,{env:{...env,...(handoff?.receive&&{MOENET_HANDOFF_IN:'1'}),
     ...(handoff?.send&&{MOENET_HANDOFF_OUT:'1'})},windowsHide:true,stdio:handoffStdio(handoff)});
@@ -345,7 +346,7 @@ export async function openStage(bin,spec,session,d,move,signal,onExit,handoff) {
   try {
     const header=await limit(read(24),deadline);
     can=checkFlashStage(header,session,d,(handoff?.receive?receives:0)|(handoff?.send?sends:0));
-    confirmNative(await limit(opened.promise,10000),w.id,w);
+    confirmNative(await limit(opened.promise,10000),w.id,{...w,index});
     await limit(allocated.promise,10000);
     if(expert) await expert.check(limit);
     memory=flashMemory(evidence,header.readBigUInt64LE(16),move,spec.placed);

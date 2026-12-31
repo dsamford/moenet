@@ -195,6 +195,14 @@ test('the launcher sets the native variables itself and requires the worker to c
     await wrong.close();
   }
 
+  // The worker counts only the cards that it sees, so it reports its own as 0 on Linux.
+  const second=open({native:{...native,index:1,slots:'65535,1'}}),linux=process.platform==='linux';
+  assert.deepEqual([call.env.HIP_VISIBLE_DEVICES,call.env.MNB_DEVICE],linux?['1','65535,0']:[undefined,'65535,1']);
+  child.stderr.write((linux?announcement:announcement.replace('hip 0','hip 1'))+'\n');
+  child.stdout.write(ready);
+  await second.ready();
+  await second.close();
+
   // Without a native choice nothing about the Vulkan worker changes.
   const plain=open({});
   assert.match(basename(call.exe),/^moenet-segment(\.exe)?$/);

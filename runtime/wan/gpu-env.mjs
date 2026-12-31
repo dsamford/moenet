@@ -148,6 +148,23 @@ export function coordinatorEnvironment({name,pciId},source=process.env,platform=
   return platform==='linux'&&nvidia&&source.MOENET_GPU_VRAM!=='0'&&!Object.hasOwn(source,key)?{[key]:'1'}:{};
 }
 
+// An AMD card has few hardware slots for compute queues, and a HIP process opens
+// queues on every card it sees. Several workers then fill each other's slots, and some
+// starts run at half speed. So a worker sees only its own card and the helper of its
+// split. HIP numbers the visible cards from 0. Someone who chose the visible cards
+// already keeps that choice. Returns the worker's variables and its new device number.
+const hipFilters=['HIP_VISIBLE_DEVICES','CUDA_VISIBLE_DEVICES','GPU_DEVICE_ORDINAL'];
+export function ownCards(env,{backend,index},platform=process.platform) {
+  if(backend!=='hip'||platform!=='linux'||hipFilters.some(k=>env[k]!==undefined)) return {env,index};
+  const move=env.MNB_HIP_EXPERT_MOVE?.split(',');
+  const cards=[...new Set([index,...(move?[Number(move[2])]:[])])].sort((a,b)=>a-b);
+  if(!cards.every(i=>Number.isSafeInteger(i)&&i>=0)) throw Error('Invalid HIP device number');
+  const seen=i=>cards.indexOf(i);
+  if(move) move[2]=seen(Number(move[2]));
+  return {index:seen(index),env:{...env,HIP_VISIBLE_DEVICES:cards.join(','),
+    MNB_DEVICE:env.MNB_DEVICE.replace(/\d+$/,seen(index)),...(move&&{MNB_HIP_EXPERT_MOVE:move.join(',')})}};
+}
+
 export function nativeEnvironment(strictDevice,source=process.env,platform=process.platform) {
   const env={...source};
   const windowsGpu=strictDevice!==undefined&&platform==='win32';
