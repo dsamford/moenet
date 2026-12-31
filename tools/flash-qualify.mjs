@@ -18,7 +18,7 @@ export async function flashQualify(args,{platform=process.platform,probe=flashPr
   if(values.help) return usage;
   const pci=pciAddress(values.pci);
   if(!pci||!values.state||positionals.length!==1) throw Error(usage);
-  if(platform!==(pci.startsWith('metal:')?'darwin':'linux')) throw Error('Flash qualification requires Linux with a gfx906 card or a Tesla P40, or macOS with Metal and --pci metal:0');
+  if(platform!==(pci.startsWith('metal:')?'darwin':'linux')) throw Error('Flash qualification requires Linux HIP with gfx906, Linux CUDA with a Tesla P40, or macOS with Metal and --pci metal:0');
   const config=JSON.parse((await readFile(positionals[0],'utf8')).replace(/^\uFEFF/,''));
   if(config?.coordinator!==false||!config.site||typeof config.bin!=='string'||!isAbsolute(config.bin)||
      !Array.isArray(config.devices)||config.devices.length!==1||!/^Vulkan(0|[1-9]\d*)$/.test(config.devices[0]))
