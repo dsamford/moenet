@@ -124,7 +124,7 @@ test('a priced homogeneous HIP pool still accepts the original local ID override
   }
 });
 
-test('Flash keeps the older HIP kernel for equal cards when one of them lacks the pool',()=>{
+test('Flash keeps the older HIP kernel for a locally verified equal-path pair without two pools',()=>{
   const {sites,expertPlan,workers,layer}=mixed(['hip','hip']);
   delete sites[1].devices[1].worker.expertPoolV1;
   const plan=planFlashDistributed({sites,expertPlan});
@@ -132,6 +132,29 @@ test('Flash keeps the older HIP kernel for equal cards when one of them lacks th
   assert.equal(plan.expertMoves[0].pool,undefined);
   assert.deepEqual(flashMoveEnv(plan,plan.devices[1].id,workers),
     {MNB_HIP_EXPERT_MOVE:[flashRouted[layer-1],384,1,workers[1].pci].join(',')});
+});
+
+test('enrolled Flash probes preserve the all-legacy HIP control and skip unconfirmed path matches',()=>{
+  for(const legacy of [[0,1],[0],[1]]) {
+    const {sites,expertPlan,workers,layer}=mixed(['hip','hip']);
+    for(const index of legacy) {
+      const {backend,arch,expertIpc}=sites[1].devices[index].worker;
+      // This is the full wire shape of an older HIP worker. It does
+      // not advertise the kernel path or the expert input format.
+      sites[1].devices[index].worker={backend,arch,expertIpc};
+    }
+    const route=assembleFlash({...trial,expertPlan},sites);
+    const {plan}=validateFlashAssignment(config,sites[1],route);
+    if(legacy.length===1) {
+      assert.deepEqual(plan.expertMoves,[]);
+      continue;
+    }
+    assert.equal(plan.expertMoves.length,1);
+    assert.deepEqual(flashMoveEnv(plan,plan.devices[1].id,workers),
+      {MNB_HIP_EXPERT_MOVE:[flashRouted[layer-1],384,1,workers[1].pci].join(',')});
+    workers[1].path='baseline';
+    assert.throws(()=>flashMoveEnv(plan,plan.devices[1].id,workers),/paths differ/);
+  }
 });
 
 test('Flash keeps mixed or same-backend pool jobs behind an explicit price and both capabilities',()=>{

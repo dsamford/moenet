@@ -105,6 +105,24 @@ test('Flash exact maps replay interleaved helpers on two layers and account for 
   assert.deepEqual(seen.get(logical(0)),[0,3,6,7,8,9]);
 });
 
+test('a fixed expert list preserves a third required site when the cut changes',()=>{
+  const {sites,expertPlan}=setup([move(0,1,20,[0,1,2])]);
+  const third=structuredClone(sites[1]);
+  third.id='third';
+  third.devices=third.devices.slice(0,1);
+  sites.push(third);
+  expertPlan.cards.push({site:'third',id:'Vulkan0',us:Array(36).fill(20000)});
+  expertPlan.exact.rates.push([...expertPlan.exact.rates[1]]);
+  const {snapshot,options}=assembleFlash({...trial,links:undefined,include:['third'],expertPlan},sites);
+  const {plan,session}=flashRoute(snapshot,options);
+  assert.deepEqual(session.sites.map(s=>s.id),['win','lab','third']);
+  assert.equal(plan.expertMoves.length,1);
+  assert.equal(plan.expertMoves[0].layer,20);
+  third.devices[0].freeBytes=GiB;
+  const tight=assembleFlash({...trial,links:undefined,include:['third'],expertPlan},sites);
+  assert.throws(()=>flashRoute(tight.snapshot,tight.options),/fixed Flash|No Flash route|Insufficient/);
+});
+
 test('fixed Flash layouts recut on demand, reject unavailable helpers and cannot weaken a VRAM cap',()=>{
   const {route}=setup([move(0,1,8,[1,5])]);
   const {plan}=flashRoute(route.snapshot,route.options);
