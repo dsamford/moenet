@@ -8,6 +8,7 @@ import {parseVramLimit,pciAddress} from '../runtime/wan/gpu-memory.mjs';
 import {linkFormat} from '../runtime/wan/link-format.mjs';
 import {batchRows,contextSize} from '../runtime/wan/context.mjs';
 import {pipelineDepth} from '../runtime/wan/lanes.mjs';
+import {validateExpertPlan,residentStages} from '../runtime/wan/resident-experts.mjs';
 
 const siteId=id=>typeof id==='string'&&/^[A-Za-z0-9][A-Za-z0-9._-]{0,62}$/.test(id);
 const digest=x=>typeof x==='string'&&/^[a-f0-9]{64}$/.test(x);
@@ -110,6 +111,15 @@ export function assembleFlash(trial,probes) {
       Object.entries(sample).some(([k,v])=>k==='class'?!['local','internet'].includes(v):!Number.isFinite(v)))))
     throw Error('Invalid Flash link estimates');
   const snapshot={sites,context,rollback:7,returnHead:true,mtp:true,balancePeers:true,...(required.length&&{include:required})};
+  // Every participant reproduces the cuts from the same compact prices.
+  // Keep private profiles, calibration paths and device budgets separate.
+  if(trial.expertPlan!==undefined) {
+    const plan=validateExpertPlan(trial.expertPlan,'flash',manifestSha256);
+    const cards=sites.flatMap(s=>s.devices.map(c=>({...c,site:s.id})));
+    if(cards.length!==plan.cards.length||!residentStages(plan,cards,'flash'))
+      throw Error('Resident expert costs disagree with the Flash inventory');
+    snapshot.expertPlan=structuredClone(plan);
+  }
   if(format!==undefined&&formats!==undefined) throw Error('Remove "format" from the settings to choose one for each class of link');
   // Registration measures the links. Longer private chains stay exact.
   const directChain=sites.length>2&&!relay;
@@ -146,7 +156,7 @@ export function validateFlashAssignment(config,probe,route) {
     return {id:s.id,devices:s.devices.map(({layerMs,...d})=>layerMs===undefined?d:
       {...d,flashLayerMs:{[options.rows]:layerMs}})};
   });
-  const expected=assembleFlash({...options,context:snapshot.context,include:snapshot.include},probes);
+  const expected=assembleFlash({...options,context:snapshot.context,include:snapshot.include,expertPlan:snapshot.expertPlan},probes);
   if(!isDeepStrictEqual(expected,{snapshot,options})) throw Error('Flash assignment differs from advertised inventory or includes unexpected fields');
   const {session,plan}=flashRoute(snapshot,options);
   for(const fingerprint of [route.fingerprint,config.approvedFingerprint])

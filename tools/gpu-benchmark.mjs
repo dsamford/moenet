@@ -1,4 +1,5 @@
-import {chooseGpuLayout,gpuStageCosts} from './gpu-plan.mjs';
+import {chooseGpuLayout,gpuStageCosts,nanoResidentStages} from './gpu-plan.mjs';
+import {residentKeepRatio} from '../runtime/wan/resident-experts.mjs';
 
 // Native durations exclude process startup. Prefill produces the first output.
 // Count whole verification sweeps only so the reported tail never splits a batch.
@@ -65,8 +66,10 @@ export function reviewResident(options,placement) {
   const different=to.some((n,i)=>n!==from[i]);
   // Spread and spare bytes break cold-placement ties. They cannot justify
   // paying for a reload and another full long-context warm-up.
-  const worst=layout=>Math.max(...gpuStageCosts(cards,layout,Boolean(candidate.windowsRange),options.layers?.localCards));
-  const better=worst(to)<worst(from);
+  const stages=candidate.expertCostMs&&nanoResidentStages(options,cards);
+  const worst=layout=>Math.max(...(stages?stages.costs(layout).slice(candidate.windowsRange?0:1):
+    gpuStageCosts(cards,layout,Boolean(candidate.windowsRange),options.layers?.localCards)));
+  const better=worst(to)*(stages?residentKeepRatio:1)<worst(from);
   const reload=different&&(pressured||capsChanged||better);
   return {from,to:reload?to:from,reload,reason:!reload?'keep':capsChanged?'limits':pressured?'memory-pressure':'balance',
     freeBytes:options.devices.map(d=>d.freeBytes),marginBytes:margin};

@@ -1,8 +1,10 @@
 # Nano and Flash expert routing experiment
 
-The current router remains authoritative. The immediate goal is to measure how often a different placement would need another card, how much memory it would free, and how much traffic it would add. The coordinator still places whole layers and, where supported, a suffix of Flash experts on another local HIP device. The experiment leaves model decisions and weight placement unchanged. [Coordinator totals](expert-coordinator.md) require local operator opt-in. Detailed profiles stay on the host.
+The model's router remains authoritative. Counting alone leaves weight placement unchanged. An optional coordinator policy uses the measured workload to place whole layers and, where supported, a suffix of Flash experts on another local HIP device. [Coordinator totals](expert-coordinator.md) require local operator opt-in. Detailed profiles stay on the host unless an operator supplies them privately to the planner.
 
 ## Placement before inference
+
+See the [resident optimizer guide](resident-experts.md) for the opt-in implementation, deployment limits and configuration.
 
 The design target is a stable, preloaded map from each logical expert to one or more physical GPU locations. Separate the two decisions.
 
@@ -19,9 +21,18 @@ There is no periodic expert migration. A change in demand can inform the next pl
 4. Compare feasible plans on the critical path. Include gather, transfer, queue, service, return and ordered reduction. Account for overlap using the slowest required parallel branch and add serialized dependencies, including contention on a shared bus. Prefer local placement. Price any proposed inter-site dependency with the measured round trip and payload sizes for the chosen format. A peer link by itself does not make remote per-layer dispatch economical.
 5. Compare whole layers against a small number of larger splits at equal memory relief. Include a 256-expert half-layer as a candidate where supported. Keep replicas only when a measured benefit or explicit availability requirement justifies their memory. Validate on held-out prompts with p50 and p95 latency, prefill throughput, output quality, rollback, peak memory and traffic. A periodic popularity reshuffle is an offline comparison only.
 
-The current Flash implementation can place a contiguous suffix of experts on a compatible local HIP helper at load time. `--move` below evaluates a hypothetical split offline. General multi-layer pools, arbitrary expert sets, replica selection and a bandwidth-aware placement optimizer are design targets. The Linux shared-memory path in #47 passes batches between consecutive local workers. It does not relocate expert weights.
+The current Flash implementation can place a contiguous suffix of experts on a compatible local HIP helper at load time. `--move` below evaluates a hypothetical split offline. General multi-layer pools, arbitrary expert sets and replica selection are separate extensions. The Linux shared-memory path in #47 passes batches between consecutive local workers. It does not relocate expert weights.
 
-For the first implementation, reuse the existing [placement search](../tools/placement-search.mjs) and [expert balance simulator](../tools/expert-balance.mjs) for offline comparisons. Bridge validated native counts to their inputs and treat simulated rankings as proposals. Score only layouts that the live allocator can represent. Start with a fixed owner/helper cut per pair, evaluated across both prefill and generation on held-out workloads. Keep the prior feasible assignment on missing evidence or a tie. Record a separate reason for a forced capacity change.
+The opt-in allocator uses native counts to score supported ranges and hardware-compatible Flash splits. The existing [placement search](../tools/placement-search.mjs) and [expert balance simulator](../tools/expert-balance.mjs) can compare alternative ownership rules offline. Treat simulated rankings as proposals. Score only layouts that the live allocator can represent. Use a fixed owner/helper cut per pair across prefill and generation and evaluate it on held-out workloads. Keep the prior feasible assignment on a tie.
+
+### Integrating explicit expert sets
+
+The [pool experiment in #52](https://github.com/dsamford/moenet/pull/52) proposes local lists of expert IDs. These lists need an admission step before they can replace a suffix.
+
+1. Price each candidate against the IDs it actually delegates. A suffix histogram gives exact batch counts only for that suffix. For a different set, measure distinct weights, jobs and the fraction of batches needing each helper at each width. Include transfer setup, traffic even on misses and simultaneous work on the helper. Keep ordered selections local.
+2. Let the automatic planner choose the lowest expected round cost among feasible candidates. Prefer the current placement within measurement uncertainty. If no placement exists yet, favor fewer split blocks and preserve scarce fast capacity on a tie. Card speed alone cannot determine whether the helper will stall a batch.
+3. Bind the chosen mapping to the model, placement revision, owner, native block, helper backend and PCI identity, exact ID set and memory reservation. Verify the entire assignment locally before opening helpers. Account separately for packed weights, tables, workspace and peak loading buffers. A stale list requires new admission.
+4. Report actual helper touches and bytes against that mapping. Check isolated and shared-memory sessions, rejected drafts, interrupted requests, and whole-answer quality on mixed backends. Repeat on independent prompts before changing defaults.
 
 ## Counter interface for collaborators
 
