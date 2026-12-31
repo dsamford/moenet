@@ -135,9 +135,16 @@ export function priceRoster(source,modelSha256,sites,{single,log=()=>{},rows}={}
   for(const {id,devices} of sites) for(const d of devices) {
     const site=single&&id===single&&!namedWorker?'remote':id;
     const i=bindings.findIndex(c=>c.site===site&&c.id===d.id),binding=bindings[i];
-    if(!binding||binding.pci!==undefined&&binding.pci!==(d.pci??d.worker?.pci)||
+    const pci=d.pci??d.worker?.pci;
+    if(!binding||binding.pci!==undefined&&binding.pci!==pci||
        binding.arch!==undefined&&binding.arch!==d.worker?.arch) {
-      log('Resident expert placement unavailable for this roster. Using standard automatic placement.');
+      // Name the field, never its value: an address stays in the local file.
+      const why=!binding?'has no entry in the price file':
+        binding.pci===undefined||binding.pci===pci?'has another architecture than in the price file':
+        pci===undefined?'reports no PCI address, but the price file names one. Remove "pci" from its entry':
+        'has another PCI address than in the price file';
+      log('Resident expert placement unavailable for this roster: '+site+'/'+d.id+' '+why+
+        '. Using standard automatic placement.');
       return;
     }
     // A full-layer measurement already includes its expert work. Use only

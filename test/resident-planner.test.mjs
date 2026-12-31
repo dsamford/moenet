@@ -160,6 +160,26 @@ test('Nano admission reads profiles relative to the private settings and keeps a
   assert.deepEqual(await loadResidentPricing(),{});
 });
 
+test('an unusable price file entry is named with its reason, but without the address',()=>{
+  const sites=[owner,{id:'lab',devices:[device(0)]}];
+  delete sites[1].devices[0].pci; // an enrolled Nano worker
+  const why=change=>{
+    const source=flash(),messages=[];
+    source.bindings=structuredClone(source.bindings);
+    change(source.bindings);
+    const plan=priceRoster(source,sha,sites,{log:x=>messages.push(x)});
+    assert.equal(plan===undefined,messages.length===1);
+    return messages[0];
+  };
+  assert.equal(why(()=>{}),undefined);
+  const missing=why(cards=>cards[1].pci='0000:0a:00.0');
+  assert.match(missing,/lab\/Vulkan0 reports no PCI address.*Remove "pci".*standard automatic placement/);
+  assert.doesNotMatch(missing,/0a:00/);
+  assert.match(why(cards=>cards[1].arch='gfx906'),/lab\/Vulkan0 has another architecture/);
+  assert.match(why(cards=>cards.splice(1,1)),/lab\/Vulkan0 has no entry/);
+  assert.match(why(cards=>cards[0].pci='0000:0a:00.0'),/coordinator\/Vulkan0 has another PCI address/);
+});
+
 test('oversize live timings fall back for the entire roster without changing the saved costs',()=>{
   const source=flash(),sites=structuredClone([owner,lab]),messages=[];
   const saved=structuredClone(source.plan);
