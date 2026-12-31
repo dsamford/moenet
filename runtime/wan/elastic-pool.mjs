@@ -97,7 +97,8 @@ export function planInventory(options,previous,resident=false,memory=new Residen
     const available=memory.unloaded(previous.plan,devices,loaded,previous.active);
     devices=devices.map((d,i)=>loaded[i]?{...d,freeBytes:available[i]}:d);
   }
-  const plan=chooseElastic({...options,devices,previous:previous?.plan});
+  let retainable=false;
+  const plan=chooseElastic({...options,devices,previous:previous?.plan},safe=>{retainable=safe;});
   const active=plan.devices.map((p,i)=>{
     const d=i===0?devices[0]:devices.slice(1).find(d=>d.id===p.id);
     return {...d,estimatedVramBytes:p.estimatedVramBytes};
@@ -105,5 +106,8 @@ export function planInventory(options,previous,resident=false,memory=new Residen
   const changed=!previous||active.length!==previous.active.length||active.some((d,i)=>!same(d,previous.active[i]));
   const moved=changed||!isDeepStrictEqual(previous.plan.layerCounts,plan.layerCounts)||
     !isDeepStrictEqual(previous.plan.expertMoves,plan.expertMoves);
-  return {plan,active,moved,changed};
+  // Distinguish a real change to the offer from the optimizer selecting
+  // a different subset of the very same physical cards.
+  const sameOffer=previous?.inventory?.length===devices.length&&devices.every((d,i)=>same(d,previous.inventory[i]));
+  return {plan,active,moved,changed,inventory:devices,sameOffer,retainable};
 }
