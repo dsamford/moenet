@@ -162,8 +162,8 @@ const gpu=object({index:need(int(64)),device:match(/^(Vulkan\d{1,3}|CPU)$/),name
   loadMs:num(0),weightBytes:int(),stateBytes:int(),scratchBytes:int(),totalBytes:int(),freeAtLaunchBytes:int(),
   usedBytes:object({start:int(),peak:int(),end:int()}),coreMHz:span,celsius:span,watts:span,busyPercent:span,
   lateShaders:int(),newGraphs:int(),
-  // Flash only. The decoder with its draft model on this card, and experts of one
-  // of its layers that another card of the site holds and computes.
+  // Flash decoder with its draft model. A moved suffix on either model is
+  // described on its owner, and charged to the card that holds it.
   // `handoff` is how batches reach this worker: from its parent, or from the worker before.
   handoff:oneOf('pipe','shared'),decoderBytes:int(),moved:object({to:int(64),layer:int(64),firstExpert:int(4096),weightBytes:int(),scratchBytes:int()})});
 // The large tables. One bad value costs its own table, never the whole part.

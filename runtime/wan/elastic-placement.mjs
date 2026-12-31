@@ -3,8 +3,7 @@
 // cards stay enrolled and can be reconsidered on the next fresh probe.
 import {nativeExperts} from './gpu-model.mjs';
 import {maxCards} from './layer-files.mjs';
-import {runtimeReserve} from './gpu-cards.mjs';
-import {gpuPlan,nanoResidentStages} from '../../tools/gpu-plan.mjs';
+import {nanoResidentStages,repriceNanoLayout} from '../../tools/gpu-plan.mjs';
 import {residentKeepRatio} from './resident-experts.mjs';
 import {routed} from './network.mjs';
 import {chooseAfterUnload} from '../../tools/gpu-benchmark.mjs';
@@ -71,25 +70,19 @@ function prefer(a,b) {
 // A roster can stay constant while the optimizer swaps two cuts for a
 // single byte of extra slack. Reprice the actual previous split against
 // this probe, including current caps, worker reserves, KV and output head.
-function priorSplit(plan,{previous,tokens,profile,outputCap,rows,draftMode,returnHead,layers,expertPlan}) {
+function priorSplit(plan,options,devices) {
+  const {previous}=options;
   const counts=previous.layerCounts;
   const [first,last]=plan.windowsRange??[plan.layerCounts[0],plan.layerCounts[0]];
   if(!Array.isArray(counts)||counts.length!==plan.devices.length||counts[0]<first||counts[0]>last||
      plan.devices.some((_,i)=>!Number.isSafeInteger(counts[i])||counts[i]<1)||
      counts.reduce((s,n)=>s+n,0)!==routed.length) return;
-  if(counts.every((n,i)=>n===plan.layerCounts[i])) return plan;
-  const {sites,layerCounts}=gpuPlan(tokens,counts.length-1,profile,counts,outputCap,rows,draftMode,
-    returnHead,plan.devices.map(d=>runtimeReserve(d.worker)),undefined,layers);
-  const budgets=[...sites.windows.gpus,...sites.linux.gpus];
-  const devices=plan.devices.map((d,i)=>{
-    const {estimatedVramBytes}=budgets[i];
-    const stageMs=d.layerMs===undefined?null:d.layerMs*counts[i];
-    return {...d,estimatedVramBytes,spareBytes:d.budgetBytes-estimatedVramBytes,stageMs};
-  });
-  if(devices.some(d=>d.spareBytes<0)) return;
-  const times=devices.map(d=>d.stageMs);
-  const pricing=plan.expertCostMs&&nanoResidentStages({profile,layers,expertPlan},devices);
-  return {...plan,layerCounts,devices,...(pricing&&{expertCostMs:pricing.costs(layerCounts)}),
+  const {expertMoves,...whole}=plan;
+  if(!expertMoves&&!previous.expertMoves&&counts.every((n,i)=>n===plan.layerCounts[i])) return plan;
+  const incumbent=repriceNanoLayout({...options,devices},plan,previous);
+  if(!incumbent) return;
+  const times=incumbent.devices.map(d=>d.stageMs);
+  return {...whole,layerCounts:counts,...incumbent,
     ...(plan.linuxBottleneckMs!==null&&{linuxBottleneckMs:Math.max(...times.slice(1))}),
     ...(plan.bottleneckMs!=null&&{bottleneckMs:Math.max(...times)})};
 }
@@ -162,7 +155,7 @@ export function rankGpuSubsets(options,layerCount,place,reprice,limit=maxCards,{
     const candidate=evaluate(plan);
     if(same) {
       incumbent=candidate;
-      const prior=reprice(plan,options);
+      const prior=reprice(plan,options,cards);
       if(prior) existing=evaluate(prior);
     }
     if(prefer(candidate,best)) best=candidate;

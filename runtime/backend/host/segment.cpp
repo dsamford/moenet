@@ -81,12 +81,15 @@ int list_devices() {
                 const auto d=mnb::query(lib,i);
                 char at[32]={};
                 const bool known=lib.device_location && !lib.device_location(i,at,sizeof(at));
+                const bool nano_split=known && at[0] && std::string_view(name)=="hip" &&
+                    lib.bind_experts_v1 && lib.expert_memory_v1 && (d.flags & MNB_HAS_NANO_EXPERT_SPLIT_V1);
                 std::string paths;
                 for(const char c: std::string(d.paths)) paths+=c==','?std::string("\",\""):std::string(1,c);
                 std::string absent;
                 for(const auto &m: mnb::missing(lib,i,d.paths)) absent+=(absent.empty()?"":",")+std::string("{\"path\":")+json_quoted(m.path)+",\"reason\":"+json_quoted(m.why)+"}";
                 devices+=(i?",":"")+std::string("{\"index\":")+std::to_string(i)+",\"name\":"+json_quoted(d.name)+",\"arch\":"+json_quoted(d.arch)+
                     ",\"driver\":"+json_quoted(d.driver)+",\"paths\":[\""+paths+"\"]"+(absent.empty()?"":",\"missingPaths\":["+absent+"]")+",\"deviceId\":"+(known?json_quoted(at):"null")+
+                    (nano_split?",\"nanoExpertSplit\":true":"")+
                     ",\"freeBytes\":"+std::to_string(d.memory_free)+",\"totalBytes\":"+std::to_string(d.memory_total)+"}";
             }
         } catch(const std::exception &e) {error=e.what(); devices.clear();}
@@ -291,7 +294,7 @@ int run(int argc,char **argv) {
     const std::string model=env("MNB_MODEL"),move=env("MNB_HIP_EXPERT_MOVE");
     const bool flash=model=="mistral-5-flash-mxfp4";
     require(model.empty() || flash,"unknown MNB_MODEL");
-    require(move.empty() || (flash && want=="hip"),"expert moves require native Flash HIP");
+    require(move.empty() || (want=="hip" && !env("MOENET_STRICT_GPU").empty()),"expert moves require strict native HIP");
 #ifdef __APPLE__
     if(flash) require(!env("MOENET_STRICT_GPU").empty() && want=="metal",
 #else
@@ -364,16 +367,17 @@ int run(int argc,char **argv) {
     mnb::Session s(*lib,index,path.c_str(),cpu?0:threads,cpu?"":env("MNB_OPTIONS"));
     std::fprintf(stderr,"MOENET_GPU_DEVICE %s %s (native %s %d, path %s)\n",argv[2],info.name,lib->backend_name(),index,lib->path(s.dev));
     s.create(d);
-    mnb::FlashMove split{};
+    mnb::ExpertMove split{};
     if(!move.empty()) {
         require(lib->bind_experts_v1 && lib->expert_memory_v1 && lib->device_location,"HIP expert partition unavailable");
-        split=mnb::flash_move(move,first,last);
+        split=flash?mnb::flash_move(move,first,last):mnb::expert_move(move,first,last,routed);
         require(split.target!=index && split.target<lib->device_count(),"invalid expert move device");
+        mnb::check_move_weights(split,d,views);
         const auto candidate=mnb::query(*lib,split.target);
         char pci[32]={},owner[32]={};
-        require(!lib->device_location(split.target,pci,sizeof(pci)) && split.pci==pci &&
-                !lib->device_location(index,owner,sizeof(owner)) && owner[0] && split.pci!=owner &&
-                info.arch[0] && std::string(info.arch)==candidate.arch,"expert move GPU identity mismatch");
+        require(!lib->device_location(split.target,pci,sizeof(pci)) && !lib->device_location(index,owner,sizeof(owner)),
+                "expert move GPU identity unavailable");
+        mnb::check_move_devices(split,flash,info,candidate,lib->path(s.dev),owner,pci);
         peer=std::make_unique<mnb::Session>(*lib,split.target,lib->path(s.dev),threads);
         s.ok(lib->bind_experts_v1(s.seg,peer->dev,split.block,uint32_t(split.first)));
     }

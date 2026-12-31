@@ -3,7 +3,10 @@
 // layers. Through the coordinator a machine costs a whole round trip and a second
 // upload of each batch. A direct link between two neighbours saves that detour.
 // Planning only: no sockets.
+import {isDeepStrictEqual} from 'node:util';
 import {maxGpuDraft} from '../runtime/wan/context.mjs';
+import {nanoSplits,nanoSplitCuts} from '../runtime/wan/nano-split-layout.mjs';
+import {nanoMargin} from '../runtime/wan/nano-split.mjs';
 import {defaultGpuPipeline} from '../runtime/wan/lanes.mjs';
 import {mtp} from '../runtime/wan/decoder.mjs';
 import {maxBoxes,maxCards} from '../runtime/wan/layer-files.mjs';
@@ -74,7 +77,8 @@ function chainPrices(stages,coordinator,chain,counts) {
 // cards and remaining files. Keep a best prefix at EVERY such position,
 // including a least-short prefix for the diagnostic when nothing fits.
 // Relay cost for a subset depends on its final machine, so retain each
-// possible ending separately. The shortlist is exact for fit, not speed.
+// possible ending separately. The shortlist is exact for whole-layer fit.
+// Helper-only alternatives are evaluated on the shortlisted orders.
 function largeOrders(coordinator,pool,{include,current,most,wantsHead,returnMode,spare,demand,stages}) {
   const n=routed.length,required=pool.reduce((mask,m,i)=>include.includes(m.id)?mask|1<<i:mask,0);
   const endsShort=m=>wantsHead&&m.tail===true;
@@ -150,7 +154,7 @@ function largeOrders(coordinator,pool,{include,current,most,wantsHead,returnMode
 // layerMs,worker}], held: [layers], download: may it fetch others}. A machine
 // also has {rttMs,upMbps,downMbps,link,format,tail}, seen from the coordinator.
 export function chooseChain({tokens,profile,outputCap=stageCap,rows,draftMode,policy,depth=defaultGpuPipeline,returnMode,
-  coordinator,machines,include=[],exclude=[],current,order,links,hops,spare=false,most=maxBoxes,expertPlan}) {
+  coordinator,machines,include=[],exclude=[],current,order,links,hops,spare=false,most=maxBoxes,expertPlan,previous}) {
   const model=gpuModel(profile),context=stageContext(tokens,outputCap),prefillRows=plannedRows(rows,context);
   // Batches sent ahead carry about as many rows per round trip as fixed-3.
   const draft=gpuDraftSelection(draftMode,{policy}),k=draft.draftMode==='ahead'?3:draft.proposalLimit;
@@ -218,8 +222,14 @@ export function chooseChain({tokens,profile,outputCap=stageCap,rows,draftMode,po
     const need=(i,start,count)=>grids[i][start][count];
     const absent=(i,start,count)=>Array.from({length:count},(_,j)=>start+j).filter(p=>!cards[i].machine.held.includes(p)).length;
     const prices=stages&&[coordinator,...chain].flatMap(m=>stages.get(m));
-    const {counts,closest:near}=chooseLayers(cards,()=>true,i=>cards[i].layerMs??defaultLayerMs,need,
+    let {counts,closest:near}=chooseLayers(cards,()=>true,i=>cards[i].layerMs??defaultLayerMs,need,
       routed.length,prices&&((i,start,count)=>prices[i](start,count)));
+    // Scope both ordinals and directional prices to the actual machine.
+    // A HIP helper needs no files from the other end of a WAN link.
+    const scoped=stages&&expertPlan.splits.length&&cards.some(c=>c.nanoSplit===true)?
+      cards.map(c=>({...c,site:c.box?c.machine.id:'coordinator'})):undefined;
+    const pricing=scoped&&residentStages(expertPlan,scoped,'nano');
+    if(!counts&&pricing) counts=nanoSplitCuts({cards:scoped,stages:pricing,cut:()=>true,vram:need,reserved:less,previous});
     const list=counts??near;
     if(!list) return;
     let start=0,fetch=0;
@@ -236,8 +246,19 @@ export function chooseChain({tokens,profile,outputCap=stageCap,rows,draftMode,po
       if(!closest||missing<closest.missing) closest={missing,layerCounts:list,text:short.map(d=>(d.box?'machine '+d.machine:'coordinator')+' '+d.id+' short by '+(-d.spareBytes)+' bytes').join(', ')};
       return;
     }
-    const expertCostMs=stages&&chainPrices(stages,coordinator,chain,counts);
+    let expertCostMs=stages&&chainPrices(stages,coordinator,chain,counts),expertMoves;
+    if(pricing) {
+      const placed=nanoSplits({devices:scoped.map((c,i)=>({...c,estimatedVramBytes:devices[i].estimatedVramBytes})),
+        layerCounts:counts,stages:pricing,previous,reserved:less});
+      if(!placed) return;
+      ({expertCostMs,expertMoves}=placed);
+      for(const [i,d] of placed.devices.entries()) if(d.ipcBytes) {
+        Object.assign(devices[i],{ipcBytes:d.ipcBytes,estimatedVramBytes:d.estimatedVramBytes,
+          spareBytes:devices[i].budgetBytes-d.estimatedVramBytes});
+      }
+    }
     return {ids:chain.map(m=>m.id),boxes:chain.map(m=>m.cards.map(c=>c.id)),layerCounts:counts,devices,fetch,returnMode:head?'head':'full',
+      ...(expertMoves&&{expertMoves}),
       ...(expertCostMs&&{expertCostMs}),...estimateChain(chain,cards,counts,{...options(),head,expertCostMs})};
   }
   let best=Infinity;
@@ -289,14 +310,20 @@ export function reviewChain(options,placement) {
     if(!Number.isSafeInteger(c.freeBytes)||c.freeBytes<0) throw Error('Invalid resident GPU probe');
     return {...c,freeBytes:Math.min(c.totalBytes??Number.MAX_SAFE_INTEGER,c.freeBytes+old.estimatedVramBytes)};
   })});
-  const plan=chooseChain({...options,coordinator:unloaded(options.coordinator),machines:options.machines.map(unloaded),order:placement.ids,hops:placement.hops,spare:true});
+  const coordinator=unloaded(options.coordinator),machines=options.machines.map(unloaded);
+  const plan=chooseChain({...options,coordinator,machines,order:placement.ids,hops:placement.hops,spare:true,previous:placement});
   const from=placement.layerCounts,to=plan.layerCounts;
   const capsChanged=seen.some((c,i)=>c.vramLimitBytes!==placement.devices[i].vramLimitBytes),pressured=seen.some(c=>c.freeBytes<cushion);
-  const {coordinator,machines}=options;
   const stages=plan.expertCostMs&&chainStages(options.expertPlan,options.profile,coordinator,machines);
-  const slowest=counts=>Math.max(...(stages?chainPrices(stages,coordinator,machines,counts):
-    seen.map((c,i)=>(c.layerMs??defaultLayerMs)*counts[i])));
-  const reload=to.some((n,i)=>n!==from[i])&&(capsChanged||pressured||slowest(to)*(stages?residentKeepRatio:1)<slowest(from));
+  const slowest=(counts,priced)=>Math.max(...(priced??(stages?chainPrices(stages,coordinator,machines,counts):
+    seen.map((c,i)=>(c.layerMs??defaultLayerMs)*counts[i]))));
+  const changed=to.some((n,i)=>n!==from[i])||!isDeepStrictEqual(plan.expertMoves,placement.expertMoves);
+  const invalid=placement.expertMoves?.length&&(!stages||placement.devices.some((d,i)=>d.ipcBytes&&
+    (!seen[i].nanoSplit||budget(plan.devices[i])-d.estimatedVramBytes<nanoMargin)));
+  // Pricing is frozen for the lifetime of this chain. The original stage
+  // costs already include any resident suffix and its transfer overhead.
+  const reload=changed&&(invalid||capsChanged||pressured||
+    slowest(to,plan.expertCostMs)*(stages?residentKeepRatio:1)<slowest(from,placement.expertMoves&&placement.expertCostMs));
   return {from,to:reload?to:from,reload,reason:!reload?'keep':capsChanged?'limits':pressured?'memory-pressure':'balance',
     freeBytes:seen.map(c=>c.freeBytes),marginBytes:cushion};
 }

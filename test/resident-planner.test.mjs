@@ -73,6 +73,49 @@ test('the compiler distinguishes repeated expert weights, GPU throughput and dir
   assert.equal(costly.cards[0].us[1],costly.cards[0].us[0]);
 });
 
+test('both HIP geometries account for exact host traffic on misses and dispatch only on hits',()=>{
+  for(const [model,blocks,digest,bytes] of [['nano',routed,nano,95312],['flash',flashRouted,sha,190544]]) {
+    const p=snapshot(model,blocks);
+    // At 4 bytes/us a four-row batch costs one microsecond per byte/row.
+    // The top 32 IDs never occur. Half of the bank receives five jobs/row.
+    const compile=latencyUs=>compileResidentPlan(model,{...settings,modelSha256:digest,
+      links:[{...link,bandwidthGBps:.004,latencyUs}]},[p]);
+    const slow=compile(150),fast=compile(0);
+    assert.deepEqual(slow.splits.map(s=>s.layer),blocks.map((_,i)=>i+1));
+    for(const [i,split] of slow.splits.entries()) {
+      assert.equal(split.deltaUs.length,15);
+      assert.equal(split.deltaUs[0],bytes);
+      assert.equal(split.deltaUs[0],fast.splits[i].deltaUs[0]);
+      assert.equal(split.deltaUs[7]-fast.splits[i].deltaUs[7],150);
+    }
+  }
+});
+
+test('Nano prices only observed widths and local directed suffixes, including the final routed layer',()=>{
+  const p=snapshot('nano',[routed[0],routed.at(-1)]);
+  const config={...settings,modelSha256:nano};
+  const compile=()=>compileResidentPlan('nano',config,[p]);
+  assert.deepEqual(compile().splits.map(s=>s.layer),[1,28]);
+  for(const key of ['batchPresence','batchMinCounts','batchMaxCounts','rowMaxCounts']) delete p.blocks[0][key];
+  const plan=compile();
+  assert.deepEqual(plan.splits.map(s=>s.layer),[28]);
+  const remote=priceRoster({plan,bindings:config.cards},nano,[owner,lab],{single:'lab'});
+  assert.equal(remote.splits[0].site,'remote');
+  const {split}=residentStages(remote,remote.cards,'nano');
+  assert.ok(split(1,2,28,256)<0);
+  for(const args of [[1,2,1,256],[2,1,28,256],[0,2,28,256],[1,2,28,0],[1,2,28,33],[1,2,28,512]])
+    assert.equal(split(...args),undefined);
+  for(const alter of [
+    p=>p.splits[0].layer=29,p=>p.splits[0].layer=0,p=>p.splits[0].deltaUs.pop(),
+    p=>delete p.splits[0].deltaUs[4],p=>delete p.cards[0].us[1],p=>p.splits[0].deltaUs[7]=0.5,
+    p=>p.splits[0].deltaUs[0]=-p.cards[1].us[27],p=>p.splits[0].deltaUs[0]=600000000,
+    p=>p.splits[0].site='coordinator',p=>p.splits[0].file='private',p=>p.splits.push(p.splits[0])
+  ]) {
+    const bad=structuredClone(plan);alter(bad);
+    assert.throws(()=>validateExpertPlan(bad,'nano',nano),/Invalid resident/);
+  }
+});
+
 test('Nano admission reads profiles relative to the private settings and keeps all 28 banks resident',async t=>{
   const dir=await mkdtemp(join(tmpdir(),'resident-nano-'));
   t.after(()=>rm(dir,{recursive:true,force:true}));

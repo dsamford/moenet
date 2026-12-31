@@ -1,4 +1,5 @@
-import {chooseGpuLayout,gpuStageCosts,nanoResidentStages} from './gpu-plan.mjs';
+import {isDeepStrictEqual} from 'node:util';
+import {chooseGpuLayout,gpuStageCosts,nanoResidentStages,repriceNanoLayout} from './gpu-plan.mjs';
 import {residentKeepRatio} from '../runtime/wan/resident-experts.mjs';
 
 // Native durations exclude process startup. Prefill produces the first output.
@@ -61,16 +62,18 @@ export function reviewResident(options,placement) {
   });
   const capsChanged=cards.some((d,i)=>d.vramLimitBytes!==placement.devices[i].vramLimitBytes);
   const pressured=options.devices.some(d=>d.freeBytes<margin);
-  const candidate=chooseAfterUnload({...options,devices:cards});
+  const candidate=chooseAfterUnload({...options,devices:cards,previous:placement});
   const from=placement.layerCounts,to=candidate.layerCounts;
-  const different=to.some((n,i)=>n!==from[i]);
+  const different=to.some((n,i)=>n!==from[i])||!isDeepStrictEqual(candidate.expertMoves,placement.expertMoves);
   // Spread and spare bytes break cold-placement ties. They cannot justify
   // paying for a reload and another full long-context warm-up.
   const stages=candidate.expertCostMs&&nanoResidentStages(options,cards);
-  const worst=layout=>Math.max(...(stages?stages.costs(layout).slice(candidate.windowsRange?0:1):
+  const incumbent=placement.expertMoves&&repriceNanoLayout({...options,devices:cards},candidate,placement);
+  const invalid=Boolean(placement.expertMoves&&!incumbent);
+  const worst=(layout,costs)=>Math.max(...(stages?(costs??stages.costs(layout)).slice(candidate.windowsRange?0:1):
     gpuStageCosts(cards,layout,Boolean(candidate.windowsRange),options.layers?.localCards)));
-  const better=worst(to)*(stages?residentKeepRatio:1)<worst(from);
-  const reload=different&&(pressured||capsChanged||better);
+  const better=worst(to,candidate.expertCostMs)*(stages?residentKeepRatio:1)<worst(from,incumbent?.expertCostMs);
+  const reload=different&&(invalid||pressured||capsChanged||better);
   return {from,to:reload?to:from,reload,reason:!reload?'keep':capsChanged?'limits':pressured?'memory-pressure':'balance',
     freeBytes:options.devices.map(d=>d.freeBytes),marginBytes:margin};
 }
@@ -79,8 +82,12 @@ export function reviewResident(options,placement) {
 // Never relax the operator's cap or the actual free-memory limit.
 export function chooseAfterUnload(options,place=chooseGpuLayout) {
   const devices=options.devices.map(d=>({...d,freeBytes:Math.max(0,d.freeBytes-margin)}));
+  const budget=d=>Math.min(d.freeBytes,d.vramLimitBytes??d.freeBytes);
+  // A tighter configured cap can absorb some or all of the physical
+  // cushion. Never double-charge it or assume it was fully withheld.
+  const reserved=devices.map((d,i)=>budget(options.devices[i])-budget(d));
   let plan;
-  try {plan=place({...options,devices});}
+  try {plan=place({...options,devices,reserved});}
   catch(error) {
     if(!error.message.startsWith('Insufficient GPU memory')) throw error;
     return place(options);

@@ -186,10 +186,7 @@ struct mnb_segment {
 
     void bind_peer(mnb_device *other,int32_t block,uint32_t first) {
         need(!ready && !peer && other && other->index!=dev->index && dev->path==other->path,"invalid HIP peer");
-        need((d.parts & MNB_PART_LOGIT_ROUTER_V1) && first && first<d.experts &&
-             d.latent%32==0 && d.expert_width%32==0 && d.max_rows<=16 &&
-             d.latent==1536 && d.expert_width==7168 && d.experts==512 && d.experts_used==10,
-             "unsupported HIP split geometry");
+        need(mnb::split_geometry(d,first),"unsupported HIP split geometry");
         for(const auto &l: L) need(l.w.empty(),"bind the HIP peer before uploading");
         const auto &desc=layer(block).l;
         need(desc.ffn==MNB_FFN_ROUTED,"cannot split a dense layer");
@@ -765,7 +762,7 @@ int mnb_device_query(int index,mnb_device_info *info) {
         hip(hipGetDeviceProperties(&p,c.first),"cannot query the device");
         mnb_device_info i{};
         i.struct_size=info->struct_size;
-        i.flags=MNB_HAS_LOGIT_ROUTER_V1|MNB_HAS_FP16|MNB_HAS_FP64|MNB_HAS_ATOMIC_I64;
+        i.flags=MNB_HAS_LOGIT_ROUTER_V1|MNB_HAS_NANO_EXPERT_SPLIT_V1|MNB_HAS_FP16|MNB_HAS_FP64|MNB_HAS_ATOMIC_I64;
         if(c.second.features&1) i.flags|=MNB_HAS_DOT_I8;
         if(c.second.features&2) {
             i.flags|=MNB_HAS_MATRIX_I8;

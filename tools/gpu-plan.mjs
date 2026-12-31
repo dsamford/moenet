@@ -11,6 +11,7 @@ import {mtp} from '../runtime/wan/decoder.mjs';
 import {decoderChoice} from '../runtime/wan/gpu-experiment.mjs';
 import {runtimeReserve} from '../runtime/wan/gpu-cards.mjs';
 import {residentStages,validateExpertPlan} from '../runtime/wan/resident-experts.mjs';
+import {nanoSplitCuts,nanoSplits} from '../runtime/wan/nano-split-layout.mjs';
 import {coordinatorDevices,isNative,siteChoice} from '../runtime/wan/gpu-native.mjs';
 import {maxContext,routed,segmentRowBytes,headRowBytes} from '../runtime/wan/network.mjs';
 import {stageCap,stageContext} from './native-long.mjs';
@@ -53,6 +54,24 @@ export function layerWeights(model,layerFiles=false) {
 // This is for a native worker of an unknown card. gpu-cards.mjs has each card's own.
 const nativeRuntimeBytes=768*2**20;
 
+const spineStates=returnHead=>returnHead?3:5;
+const recurrentState=(maxDraft,ahead)=>(2343168+(maxDraft-3)*141888)*(ahead?4:1);
+const scoreBuffer=(context,rows)=>context*rows*16*4;
+
+// A segment reports only its own buffers. Preserve the same runtime,
+// coordinator, head and draft allowances as the admission estimate when
+// reconciling those reports against the device's launch budget.
+export function nanoSegmentLimit(plan,g,worker,returnHead,budget) {
+  let available=budget-runtimeReserve(worker)-(g.draftScratchBytes??0);
+  if(g.index===0) {
+    const model=gpuModel(plan.profile);
+    available-=model.files[0][0]+model.head.bytes+g.headStateBytes+
+      spineStates(returnHead)*recurrentState(plan.maxDraft,plan.draftMode==='ahead')+
+      scoreBuffer(plan.context,plan.prefillRows);
+  }
+  return available;
+}
+
 export function gpuBudget(index,{segments,blocks},context,model,weights,prefillRows,maxDraft,returnHead,native,ahead=false,layerFiles=false) {
   const windows=index===0;
   const first=routed.indexOf(blocks[0]),end=first+blocks.length;
@@ -64,13 +83,13 @@ export function gpuBudget(index,{segments,blocks},context,model,weights,prefillR
   // Five more recurrent blocks live on the spine and the head has its own KV.
   const kv=1280*context;
   const attn=blocks.filter(b=>attention.has(b)).length;
-  const spine=windows?(returnHead?3:5):0;
+  const spine=windows?spineStates(returnHead):0;
   const recurrence=(routed[end]??38)-blocks[0]-attn+(tail?2:0);
   // Nano rs_replay retains one recurrent state plus pending conv/GDN rows.
   // Each additional rollback position costs 141,888 bytes per recurrent layer.
   // Sending ahead, llama.cpp also keeps this state for three earlier batches.
   // A native worker's own window spans batches and needs nothing more.
-  const recurrentBytes=(2343168+(maxDraft-3)*141888)*(ahead?4:1);
+  const recurrentBytes=recurrentState(maxDraft,ahead);
   // A native worker keeps a snapshot of the update state after each row that
   // can be rolled back, and the convolution inputs of a batch.
   const segmentRecurrentBytes=native?786432*(maxDraft+2)+67584*(maxDraft+prefillRows+4):recurrentBytes;
@@ -80,7 +99,7 @@ export function gpuBudget(index,{segments,blocks},context,model,weights,prefillR
   // Each attention graph can reserve score scratch even when its worker
   // executes multiple contexts sequentially on a shared device. All layer
   // files of a worker share one context.
-  const oneScoreMatrixPerGraphBytes=((layerFiles?1:segments.length)+Number(windows)+Number(tail))*context*prefillRows*16*4;
+  const oneScoreMatrixPerGraphBytes=((layerFiles?1:segments.length)+Number(windows)+Number(tail))*scoreBuffer(context,prefillRows);
   // The native draft nodes replace the sidecar's Q8 weights in place in
   // the budget. Allow for projections, staging and CUDA graph allocations
   // once on the coordinator, before scoring *each* possible cut.
@@ -343,9 +362,41 @@ export function nanoResidentStages({profile,expertPlan,layers},devices) {
   return residentStages(expertPlan,devices.map((d,i)=>({...d,site:i<local?'coordinator':'remote'})),'nano');
 }
 
+const nanoCards=(cards,source,local)=>cards.map((c,i)=>({...c,site:i<local?'coordinator':'remote',nanoSplit:source[i].nanoSplit===true}));
+
+// Do not put capability flags, profiles or guessed native ordinals in a plan.
+function assignNano(devices,source,local,options) {
+  const result=nanoSplits({...options,devices:nanoCards(devices,source,local)});
+  if(!result) return;
+  result.devices=result.devices.map(({site,nanoSplit,...d})=>d);
+  return result;
+}
+
+// Rebuild whole-layer memory from scratch before testing the exact incumbent.
+// This avoids adding IPC buffers twice or inheriting a candidate's helper.
+export function repriceNanoLayout(options,plan,previous) {
+  const {tokens,profile,outputCap,rows,draftMode,returnHead,layers,devices:source}=options;
+  const layerCounts=previous.layerCounts,local=layers?.localCards??1;
+  const {sites}=gpuPlan(tokens,layerCounts.length-local,profile,layerCounts,outputCap,rows,draftMode,
+    returnHead,plan.devices.map(d=>runtimeReserve(d.worker)),undefined,layers);
+  const budgets=[...sites.windows.gpus,...sites.linux.gpus];
+  const devices=plan.devices.map(({ipcBytes,...d},i)=>{
+    const {estimatedVramBytes}=budgets[i];
+    const stageMs=d.layerMs===undefined?null:d.layerMs*layerCounts[i];
+    return {...d,estimatedVramBytes,spareBytes:d.budgetBytes-estimatedVramBytes,stageMs};
+  });
+  const stages=plan.expertCostMs&&nanoResidentStages(options,devices);
+  if(previous.expertMoves?.length) {
+    if(!layers||!stages||!options.expertPlan.splits.length) return;
+    return assignNano(devices,source,local,{stages,layerCounts,previous,retain:true});
+  }
+  if(devices.some(d=>d.spareBytes<0)) return;
+  return {devices,...(stages&&{expertCostMs:stages.costs(layerCounts)})};
+}
+
 // A single WAN request and response carries the same residual for every
 // cut. Search the overlap of the two caches only after both peers opt in.
-export function chooseGpuLayout({tokens=full,profile='iq2',devices,outputCap=stageCap,rows,draftMode,returnHead=false,flexible=false,fullCache=false,layers,expertPlan}) {
+export function chooseGpuLayout({tokens=full,profile='iq2',devices,outputCap=stageCap,rows,draftMode,returnHead=false,flexible=false,fullCache=false,layers,expertPlan,previous,reserved}) {
   if(layers?!Array.isArray(devices)||devices.length<2:!Array.isArray(devices)||![2,3].includes(devices.length))
     throw Error('Expected one Windows GPU followed by one or two Linux GPUs');
   const local=layers?.localCards??1,linuxCount=devices.length-local;
@@ -371,6 +422,7 @@ export function chooseGpuLayout({tokens=full,profile='iq2',devices,outputCap=sta
   const timed=cards.slice(local).every(c=>c.layerMs!==undefined);
   const allTimed=timed&&cards.slice(0,local).every(c=>c.layerMs!==undefined);
   const resident=nanoResidentStages({profile,expertPlan,layers},devices);
+  const split=resident&&layers&&expertPlan.splits.length&&devices.some(d=>d.nanoSplit===true);
   let best,shortfall=Infinity,shortage;
   const natives=cards.map(c=>runtimeReserve(c.worker));
   let candidates;
@@ -378,20 +430,27 @@ export function chooseGpuLayout({tokens=full,profile='iq2',devices,outputCap=sta
     const model=gpuModel(profile),context=stageContext(tokens,outputCap),prefillRows=plannedRows(rows,context);
     const mode=gpuDraftSelection(draftMode).draftMode,maxDraft=mode==='fixed'?mtp.width:maxGpuDraft,weights=layerWeights(model,true);
     const unit=gpuStageCosts(cards,Array(cards.length).fill(1),true,local);
-    const {counts,closest}=chooseLayers(cards,(i,start)=>i!==local||(start>=first&&start<=last),i=>unit[i],(i,start,count)=>{
+    const cut=(i,start)=>i!==local||(start>=first&&start<=last);
+    const vram=(i,start,count)=>{
       const segments=Array.from({length:count},(_,k)=>start+k);
       return gpuBudget(i,{segments,blocks:segments.map(k=>routed[k])},context,model,weights,prefillRows,maxDraft,returnHead,natives[i],mode==='ahead',true).estimatedVramBytes;
-    },routed.length,resident?.cost);
-    candidates=[counts??closest];
+    };
+    const {counts,closest}=chooseLayers(cards,cut,i=>unit[i],vram,routed.length,resident?.cost);
+    // Keep viable whole cuts. If no such cut exists, search the allowed
+    // cache ranges again with directed, disjoint expert capacity included.
+    const relief=!counts&&split&&nanoSplitCuts({cards:nanoCards(cards,devices,local),stages:resident,cut,vram,previous,reserved});
+    candidates=[counts??(relief||closest)];
   } else candidates=candidateSplits(linuxCount,first,last);
   for(const layerCounts of candidates) {
     const {sites}=gpuPlan(tokens,linuxCount,profile,layerCounts,outputCap,rows,draftMode,returnHead,natives,undefined,layers);
     const budgets=[...sites.windows.gpus,...sites.linux.gpus];
-    const placement=cards.map((card,i)=>{
+    const whole=cards.map((card,i)=>{
       const {estimatedVramBytes}=budgets[i];
       const stageMs=card.layerMs===undefined?null:card.layerMs*layerCounts[i];
       return {...card,estimatedVramBytes,spareBytes:card.budgetBytes-estimatedVramBytes,stageMs};
     });
+    const paired=split&&assignNano(whole,devices,local,{layerCounts,stages:resident,previous,reserved});
+    const placement=paired?.devices??whole;
     const missing=placement.reduce((n,c)=>n+Math.max(0,-c.spareBytes),0);
     if(missing>0) {
       if(missing<shortfall) {
@@ -402,7 +461,7 @@ export function chooseGpuLayout({tokens=full,profile='iq2',devices,outputCap=sta
       continue;
     }
     const measured=gpuStageCosts(cards,layerCounts,shared,local);
-    const expertCostMs=resident?.costs(layerCounts);
+    const expertCostMs=paired?.expertCostMs??resident?.costs(layerCounts);
     const costs=expertCostMs?.slice(shared?0:local)??measured;
     const linuxBottleneckMs=timed?Math.max(...measured.slice(shared?local:0)):null;
     const slowest=Math.max(...costs),total=costs.reduce((a,b)=>a+b,0);
@@ -412,11 +471,12 @@ export function chooseGpuLayout({tokens=full,profile='iq2',devices,outputCap=sta
     const score=[slowest,total];
     if(shared) score.push(Math.max(...costs)-Math.min(...costs),
       -Math.min(...placement.map(d=>d.spareBytes)));
-    if(better(score,best?.score)) best={score,linuxBottleneckMs,layerCounts,devices:placement,expertCostMs};
+    if(better(score,best?.score)) best={score,linuxBottleneckMs,layerCounts,devices:placement,expertCostMs,expertMoves:paired?.expertMoves};
   }
   if(!best) throw Error('Insufficient GPU memory for any cached layer split. Closest split: '+shortage);
   return {layerCounts:best.layerCounts,devices:best.devices,linuxBottleneckMs:best.linuxBottleneckMs,
     ...(resident&&{expertCostMs:best.expertCostMs}),
+    ...(best.expertMoves&&{expertMoves:best.expertMoves}),
     policy:resident?'resident-experts':shared?(allTimed?'all-layer-ms':timed?'linux-layer-ms-windows-midpoint':'equal-stage-speed'):
       (timed?'linux-layer-ms':'equal-linux-speed'),
     ...(shared&&{windowsRange:[first,last],bottleneckMs:allTimed?Math.max(...best.devices.map(c=>c.stageMs)):null})};

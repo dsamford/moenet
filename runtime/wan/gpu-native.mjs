@@ -169,7 +169,8 @@ export function matchNative(choice,vulkan,inventory) {
     if(!/^Vulkan(0|[1-9]\d*)$/.test(id)||Number(id.slice(6))>=65535) throw Error('Invalid Vulkan device ordinal');
     const ordinal=Number(id.slice(6)),slots=Array(ordinal+1).fill(65535);
     slots[ordinal]=index;
-    return {id,backend,path,experts,arch,driver,index,pci,slots:slots.join(',')};
+    return {id,backend,path,experts,arch,driver,index,pci,slots:slots.join(','),
+      ...(backend==='hip'&&native[0].nanoExpertSplit===true&&{nanoExpertSplit:true})};
   });
 }
 

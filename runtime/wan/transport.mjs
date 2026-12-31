@@ -12,6 +12,7 @@ import {encodeResidual,decodeResidual} from './residual.mjs';
 import {gpuBin} from './gpu-bin.mjs';
 import {cardEnvironment,closeSegment,expertConfirmation,expertEnvironment,gpuTimingEnabled,nativeEnvironment} from './gpu-env.mjs';
 import {confirmNative,nativeVariables,nativeWorker,workerSummary} from './gpu-native.mjs';
+import {nanoAllocation,nanoWorkerSource,offersNanoSplit} from './nano-split.mjs';
 import {lanes} from './lanes.mjs';
 // Also the Windows program that a WSL worker can start.
 const segmentBinary=join(gpuBin('win32'),'moenet-segment.exe');
@@ -151,6 +152,10 @@ function openWorker(owner,model,threads,options) {
   const {interop=false,demand=false,trace=false,longCheck=false,lab=false,native,card,observe}=options;
   const args=workerArguments(owner,model,threads,options);
   const env=nativeEnvironment(strictGpu?device:undefined);
+  const binding=options.nanoSplit;
+  if(binding&&(!strictGpu||!options.layerFiles||!offersNanoSplit(native)||index!==binding.index||
+     (binding.move&&blocks.at(-1)!==binding.block))) throw Error('Invalid Nano split launch');
+  const allocation=binding&&nanoAllocation(binding);
   const maxDraft=gpuDraftWindow(owner.maxDraft);
   const returnHead=options.tailPath!==undefined;
   if(returnHead) {
@@ -197,7 +202,9 @@ function openWorker(owner,model,threads,options) {
   }
   if(native) {
     if(!strictGpu||interop||lab) throw Error('A native backend requires a strict GPU worker');
-    Object.assign(env,nativeVariables(native),expertEnvironment(native,process.env,owner.promptTokens,options.modelSha256));
+    const source=nanoWorkerSource(native,options.nanoSplitHost);
+    Object.assign(env,nativeVariables(native),expertEnvironment(native,source,owner.promptTokens,options.modelSha256));
+    if(binding?.move) env.MNB_HIP_EXPERT_MOVE=binding.move;
     // A standalone or legacy launch cannot reliably distinguish its first
     // position-zero batch from a short warm-up. Preserve local counters
     // using the native position-based mode when there is no report.
@@ -213,12 +220,13 @@ function openWorker(owner,model,threads,options) {
   const expert=expertConfirmation(env,child.stdin);
   if(strictGpu) createInterface({input:child.stderr}).on('close',()=>opened.resolve()).on('line',line=>{
     expert?.observe(line);
+    allocation?.observe(line);
     if(line.startsWith('MOENET_GPU_DEVICE ')) opened.resolve(line);
     if(!/^MOENET_GPU_/.test(line)) return;
     observe?.(line);
     console.error('W'+(index??[3,12,20,29].indexOf(blocks[0])),line);
   });
-  let diag='',metadata,traceLog='',profiled=false;
+  let diag='',metadata,traceLog='',profiled=false,nanoMemory;
   const closed=new Promise(resolve=>child.once('close',resolve));
   child.on('error',e=>{diag=e.message;});
   child.stderr.on('data',b=>{diag=(diag+b).slice(-1024);if(trace)traceLog=(traceLog+b).slice(-512*1024);});
@@ -227,6 +235,7 @@ function openWorker(owner,model,threads,options) {
   return {
     pid:child.pid,
     get cacheBytes() {return metadata?.cacheBytes;},
+    get nanoMemory() {return nanoMemory;},
     get cpuProfile() {return metadata?.cpuProfile;},
     get ops() {return traceLog.split(/\r?\n/).filter(s=>s.startsWith('MOENET_OP '));},
     async ready() {
@@ -239,6 +248,7 @@ function openWorker(owner,model,threads,options) {
           // Standard error can lag briefly behind the ready frame.
           if(native) confirmNative(await limited(opened.promise,10000),device,native);
           if(expert) await expert.check(limited);
+          if(allocation) nanoMemory=await allocation.check(limited);
           profiled=Boolean(env.MNB_EXPERT_FILE);
           return;
         }

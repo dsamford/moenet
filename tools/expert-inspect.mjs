@@ -91,21 +91,22 @@ function profileWindow(profile,block,phase) {
 }
 
 function estimate(w,first,isFlash,copyGbps,ranking) {
+  const geometry=isFlash?flash:nano;
   const byWidth=w.widths.map((b,i)=>{
     const e=ranking?rankedExposure(b,ranking,first):exposure(b,first,w.firstExpert===first,w.histograms[i]);
     return {width:b.rows,count:b.count,...e,
       distinctHelperTouches:ranking?e.distinctHelperTouches:w.histograms[i]?sum(b.batchPresence.slice(first)):null,
-      hipStaging:isFlash?staging(b.rows*b.count,e.jobs,copyGbps):null};
+      hipStaging:staging(geometry,b.rows*b.count,e.jobs,copyGbps)};
   });
   const bounds=key=>range(sum(byWidth.map(e=>e[key].lo)),sum(byWidth.map(e=>e[key].hi)));
   const jobs=sum(byWidth.map(e=>e.jobs)),batches=bounds('batches'),rows=bounds('rows');
   // Counterfactual helper input only. One FP32 latent per affected row,
   // one expert ID and one row index per job. Returns stay in routing order.
-  const indexedBytes=n=>n*flash.latent*4+jobs*8;
+  const indexedBytes=n=>n*geometry.latent*4+jobs*8;
   return {jobs,jobFraction:jobs/w.selections,rows,batches,
     batchFraction:{lo:batches.lo/w.batches,hi:batches.hi/w.batches},
-    helperInput:isFlash?{expandedBytes:sum(byWidth.map(e=>e.hipStaging.helperH2D)),
-      indexedBytes:range(indexedBytes(rows.lo),indexedBytes(rows.hi))}:null,
+    helperInput:{expandedBytes:sum(byWidth.map(e=>e.hipStaging.helperH2D)),
+      indexedBytes:range(indexedBytes(rows.lo),indexedBytes(rows.hi))},
     mixedBatches:byWidth.every(e=>e.mixedBatches)?bounds('mixedBatches'):null,
     distinctHelperTouches:byWidth.every(e=>e.distinctHelperTouches!==null)?sum(byWidth.map(e=>e.distinctHelperTouches)):null,
     byWidth};
@@ -118,11 +119,11 @@ function scoreRanking(w,first,isFlash,copyGbps,ranking,byId) {
   return estimate(w,first,isFlash,copyGbps,ranking);
 }
 
-// Current Flash HIP split_routed() reads ALL latents and IDs, expands by
+// Current HIP split_routed() reads ALL latents and IDs, expands by
 // job, gathers both sides' products and writes the whole merged matrix.
 // These are host/device payloads, excluding observer copies and control.
-function staging(rows,jobs,copyGbps){
-  const bytes=4*flash.latent,total=rows*flash.topK,owner=total-jobs;
+function staging(geometry,rows,jobs,copyGbps){
+  const bytes=4*geometry.latent,total=rows*geometry.topK,owner=total-jobs;
   const ownerD2H=rows*bytes+4*total+owner*bytes,ownerH2D=owner*(bytes+4)+total*bytes;
   const helperD2H=jobs*bytes,helperH2D=jobs*(bytes+4);
   const totalBytes=ownerD2H+ownerH2D+helperD2H+helperH2D;
@@ -176,7 +177,7 @@ export function inspectDemand(p,{move,top=5,copyGbps,holdout,keep=32}={}) {
   check(blocks.length>0);
   return {model:summary.model,backend:summary.backend,device:summary.device,keep,weightBytes,opsPerJob,
     complete:summary.complete,droppedBatches:summary.droppedBatches,
-    split:isFlash?'same-host Flash HIP cost model':'hypothetical Nano split',copyGbps:copyGbps??null,
+    split:isFlash?'same-host Flash HIP cost model':'same-host Nano HIP cost model',copyGbps:copyGbps??null,
     blocks,stability};
 }
 

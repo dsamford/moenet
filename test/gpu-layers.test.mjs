@@ -527,6 +527,59 @@ test('a new worker with three cards gets exactly its assigned layers, then only 
   assert.equal(sum(l.runs[0][3]),28);
 });
 
+test('Nano registration sends the approved local split only to an eligible HIP pair',async t=>{
+  const prior=process.env.MOENET_EXPERT_OVERLAP;
+  t.after(()=>{
+    if(prior===undefined) delete process.env.MOENET_EXPERT_OVERLAP;
+    else process.env.MOENET_EXPERT_OVERLAP=prior;
+  });
+  // A measured workload with half of every row's selections on each
+  // side of the cut. The local coordinator also has a Vulkan0.
+  const root=await folder(t),file=join(root,'calibration.json'),modelSha256=gpuModel(profile).sha256;
+  const count=32,phase='verify',rows=1;
+  const bins=(...ids)=>Array.from({length:512},(_,id)=>ids.includes(id)?count:0);
+  const hits=bins(0,1,2,3,4,256,257,258,259,260);
+  await writeFile(join(root,'sample.json'),JSON.stringify({
+    kind:'moenet-expert-stats-v1',model:'mistral-5-nano-mxfp4',modelSha256,runId:'a'.repeat(32),
+    complete:true,droppedBatches:0,device:0,backend:'hip',arch:'gfx1201',path:'matrix',overlap:true,pairs:false,
+    batches:[{count,phase,rows,rolledBackRows:0}],
+    blocks:routed.map(block=>({block,count,phase,rows,selections:10*count,distinctExpertSum:10*count,
+      activationCounts:hits,batchPresence:hits,batchMinCounts:bins(0),rowMaxCounts:bins(260),batchMaxCounts:bins(260),
+      helperRows:0,helperSelections:0,helperBatches:0}))
+  }));
+  const card=(site,id)=>({site,id,memoryGBps:100,computeTops:50});
+  const from='Vulkan0',to='Vulkan1';
+  await writeFile(file,JSON.stringify({nano:{modelSha256,profiles:['sample.json'],
+    cards:[card('coordinator',from),card('remote',from),card('remote',to)],
+    links:[{site:'remote',from,to,bandwidthGBps:32,latencyUs:5,split:true}]}}));
+  const l=await lab(t,{devices:from+','+to,server:{'resident-experts':file}});
+  const id=await l.enroll('pair',{layers:'1-28'});
+  for(const [capable,overlap] of [[true,true],[false,true],[true,false]]) {
+    process.env.MOENET_EXPERT_OVERLAP=overlap?'1':'0';
+    let received;
+    const job=l.join('pair',{'allow-inference':true,'cache-only':true,backend:'native'},{
+      resolveLocal:async cfg=>cfg.linuxDevices.map((id,index)=>({id,index,backend:'hip',path:'matrix',
+        experts:'int8',arch:'gfx1201',driver:'test',pci:'0000:0'+(index+1)+':00.0',
+        sha256:{worker:'b'.repeat(64),library:'c'.repeat(64)},...(capable&&{nanoExpertSplit:true})})),
+      testLocal:async workers=>workers,time:async()=>({ms8:1,ms16:1.5}),marks:async()=>undefined,
+      async run(_args,channel) {received=channel;}
+    });
+    job.catch(()=>{});
+    for(let i=0;(await l.status())[0].status!=='ready';i++) {
+      assert.ok(i<300,'worker failed to reach ready');
+      await Promise.race([pause(20),job.then(()=>assert.fail('worker ended before placement'))]);
+    }
+    await control(l.state,{command:'run',id,tokens:16384,out:join(l.root,'run.json')});
+    await limit(job,deadline);
+    assert.equal(sum(received.layerCounts),28);
+    const layer=received.layerCounts[0]+received.layerCounts[1];
+    assert.deepEqual(received.nanoSplit,capable&&overlap?
+      {version:1,modelSha256,moves:[{from,to,layer,firstExpert:256}]}:undefined);
+    for(let i=0;(await l.status())[0].status!=='offline';i++) {assert.ok(i<300);await pause(20);}
+  }
+  assert.equal(l.sent.length,1,'reconnecting should reuse the cached files');
+});
+
 test('a box with seven worker cards registers, is placed and starts without a transfer',async t=>{
   const seven=[3,6,2,1,0,4,5].map(n=>'Vulkan'+n),l=await lab(t,{devices:seven.join()});
   const dir=join(l.root,'own');
