@@ -6,6 +6,7 @@ import {lstat,mkdir,statfs} from 'node:fs/promises';
 import {join} from 'node:path';
 import {flashFiles,flashRevision,flashId} from './flash-model.mjs';
 import {flashLayerSources} from './flash-split.mjs';
+import {siteBorders} from './border.mjs';
 import {flashFetchMetadata,flashFetchLayoutSha256} from './flash-fetch-pins.mjs';
 import {fetchFlashRange,flashRangeBytes} from './flash-fetch-http.mjs';
 
@@ -51,7 +52,8 @@ function assigned(session,index,m) {
     next=last+1;
   }
   if(sites[index+1]?.cards?.[0]?.first!==next) throw Error('Invalid Flash layer boundary');
-  return m.layers.slice(cards[0].first-1,next-1);
+  // The first machine of a border layer runs experts of the next machine's first layer.
+  return m.layers.slice(cards[0].first-1,next-1+(siteBorders(session,index).first?1:0));
 }
 
 // The full-source splitter authenticates all three text headers before

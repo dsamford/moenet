@@ -42,9 +42,10 @@ export function describeFlash(recorder,{config,plan,session,manifest,local,worke
     recorder.gpu(index,{device:d.deviceId,name:g.name,backend:w.backend,path:w.path,experts:w.experts,arch:w.arch,driver:w.driver,
       firstLayer:d.firstLayer,lastLayer:d.lastLayer,layers:d.lastLayer-d.firstLayer+1,totalBytes:g.totalBytes,freeAtLaunchBytes:g.freeBytes,
       handoff:handovers[i],
-      weightBytes:memory.weights+incoming.weights,stateBytes:memory.cache,
-      scratchBytes:memory.scratch+incoming.scratch,loadMs:loadMs[i],
-      splits:publicMoves(plan.expertMoves.filter(m=>m.from===d.id)).map(m=>({...m,to:cardIndex(plan,m.to)})),
+      weightBytes:memory.weights+incoming.weights+(memory.border?.weights??0),stateBytes:memory.cache,
+      scratchBytes:memory.scratch+incoming.scratch+(memory.border?.scratch??0),loadMs:loadMs[i],
+      // A border layer stands here too, with a card of another machine.
+      splits:publicMoves([...plan.expertMoves,...plan.borders??[]].filter(m=>m.from===d.id)).map(m=>({...m,to:cardIndex(plan,m.to)})),
       ...(peer&&{moved:{to:cardIndex(plan,peer.device),layer:move.layer,firstExpert:move.firstExpert,weightBytes:peer.weights,scratchBytes:peer.scratch}})});
     recorder.process(pid);
     return {index,deviceId:g.deviceId,name:g.name};
