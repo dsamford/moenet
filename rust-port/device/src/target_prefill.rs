@@ -1,0 +1,327 @@
+//! Local target path for the Nano coordinator. Head and tail operate on
+//! the whole prompt tile. The middle sees the original 16-row frames,
+//! including when all three regions reside in a single device arena.
+use super::*;
+use moenet_reference::prefill::{coordinator_rows, CoordinatorBatch, MAX_DEPTH};
+use std::ops::Range;
+
+#[derive(Clone, Copy)]
+pub(super) struct Prompt {
+    pub(super) frame: u32,
+    pub(super) depth: u32,
+    pub(super) width: u32,
+}
+
+impl Prompt {
+    pub(super) fn new(
+        f: Family,
+        tile: usize,
+        pipeline: Option<u32>,
+        setting: Option<&str>,
+    ) -> Result<Self> {
+        let frame = u32::try_from(tile).map_err(|_| "generation tile overflow")?;
+        let depth = pipeline.unwrap_or(1);
+        if !(1..=MAX_DEPTH).contains(&depth) {
+            return Err("invalid coordinator pipeline depth".into());
+        }
+        let width = if setting.is_some() {
+            if pipeline.is_none() {
+                return Err("MOENET_COORDINATOR_ROWS requires an explicit pipeline".into());
+            }
+            coordinator_rows(f, frame, depth, setting)?
+        } else {
+            // Existing local target plans can also have non-wire tiles.
+            frame
+        };
+        Ok(Self {
+            frame,
+            depth,
+            width,
+        })
+    }
+
+    pub(super) fn batch(&self, pos: usize, rows: usize) -> Result<Option<CoordinatorBatch>> {
+        if self.width == self.frame {
+            return Ok(None);
+        }
+        let pos = u32::try_from(pos).map_err(|_| "position overflow")?;
+        let rows = u32::try_from(rows).map_err(|_| "prompt length overflow")?;
+        Ok(Some(CoordinatorBatch::new(
+            pos, rows, self.width, self.frame,
+        )?))
+    }
+}
+
+// The fork audits absolute prefix lengths. A short final prompt still gets
+// its own checkpoint, and the next-token decision never advances a cursor.
+pub(super) fn checkpoints(
+    batch: Option<&CoordinatorBatch>,
+    pos: usize,
+    rows: usize,
+    total: usize,
+) -> Vec<usize> {
+    let wanted = |at: &usize| at.is_multiple_of(64) || *at == total;
+    match batch {
+        Some(b) => b
+            .checkpoints()
+            .map(|at| at as usize)
+            .filter(wanted)
+            .collect(),
+        None => (pos + 1..=pos + rows).filter(wanted).collect(),
+    }
+}
+
+// Return local layer indices, absolute positions and row counts. A stage
+// may start or end anywhere, even partway through the first or last blocks.
+fn schedule(
+    span: Range<usize>,
+    batch: &CoordinatorBatch,
+    mut run: impl FnMut(Range<usize>, u32, u32) -> Result<()>,
+) -> Result<()> {
+    let head = Family::Nano.routed()[0].clamp(span.start, span.end) - span.start;
+    let tail = (Family::Nano.blocks() - 2).clamp(span.start, span.end) - span.start;
+    if head > 0 {
+        run(0..head, batch.position(), batch.rows())?;
+    }
+    if head < tail {
+        for (at, n) in batch.frames() {
+            run(head..tail, at, n)?;
+        }
+    }
+    if tail < span.len() {
+        run(tail..span.len(), batch.position(), batch.rows())?;
+    }
+    Ok(())
+}
+
+struct Tile<'a> {
+    batch: &'a CoordinatorBatch,
+    stride: usize,
+}
+
+impl Tile<'_> {
+    fn fits(&self, s: Scratch) -> bool {
+        let rows = u64::from(self.batch.rows());
+        // s.x, s.ids and s.latent are the next allocations in the arena.
+        // The peer check consumes one full u32 status per row, not a mask.
+        u64::from(s.residual) + rows * self.stride as u64 <= u64::from(s.x)
+            && u64::from(s.logits) + rows <= u64::from(s.ids)
+            && u64::from(s.hidden) + VOCAB as u64 <= u64::from(s.latent)
+    }
+
+    fn run(&self, stage: &mut Segment, d: &Config) -> Result<()> {
+        let span = stage.layers[0].block.id..stage.layers.last().unwrap().block.id + 1;
+        let base = stage.ctx.s.residual;
+        // Only the residual is sliced. Every other scratch allocation is
+        // reused from its start, and each layer retains its own full history.
+        let result = schedule(span, self.batch, |range, at, rows| {
+            stage.ctx.s.residual = base + (at - self.batch.position()) * self.stride as u32;
+            for layer in &stage.layers[range] {
+                lifetime::boundary()?;
+                stage
+                    .ctx
+                    .block(layer, d, at, rows, &mut stage.helpers, None)?;
+            }
+            Ok(())
+        });
+        stage.ctx.s.residual = base;
+        result
+    }
+
+    fn relay(&self, src: &mut Segment, dst: &mut Segment) -> Result<()> {
+        let (from, src_offset) = src.residual();
+        let (to, dst_offset) = dst.residual();
+        for (at, rows) in self.batch.frames() {
+            lifetime::boundary()?;
+            let offset = (at - self.batch.position()) as usize * self.stride * 4;
+            let bytes = rows as usize * self.stride * 4;
+            let input = (from, src_offset + offset);
+            let output = (to, dst_offset + offset);
+            match dst.incoming {
+                split::Transfer::Peer => {
+                    if !dst
+                        .ctx
+                        .gpu
+                        .try_peer_copy(output, &mut src.ctx.gpu, input, bytes)?
+                    {
+                        return Err("admitted coordinator peer link disappeared".into());
+                    }
+                }
+                split::Transfer::Staged => {
+                    let frame = src.ctx.read_floats((input.1 / 4) as u32, bytes / 4)?;
+                    dst.ctx.gpu.write(output.0, output.1, raw(&frame))?;
+                }
+                split::Transfer::Auto => return Err("coordinator link was not admitted".into()),
+            }
+            dst.relay_bytes += bytes as u64;
+        }
+        if dst.incoming == split::Transfer::Peer {
+            src.submit_check(self.batch.rows() as usize, self.stride)?;
+        }
+        Ok(())
+    }
+}
+
+pub(super) fn wide(
+    stages: &mut [Segment],
+    input: &[f32],
+    batch: &CoordinatorBatch,
+) -> Result<Vec<f32>> {
+    let d = Family::Nano.config();
+    let stride = d.width * d.streams;
+    let rows = batch.rows() as usize;
+    let tile = Tile { batch, stride };
+    if rows == 0
+        || input.len() != rows * stride
+        || !all_finite(input)
+        || stages.iter().any(|stage| {
+            stage.family != Family::Nano
+                || stage.borders.active()
+                || !tile.fits(stage.ctx.s)
+                || rows > stage.max_rows
+                || batch.position() != stage.window.end
+                || rows > (stage.window.capacity - stage.window.end) as usize
+        })
+    {
+        return Err("invalid coordinator input or window".into());
+    }
+    let (mut src, tail) = stages
+        .split_first_mut()
+        .ok_or("missing coordinator stage")?;
+    let (arena, offset) = src.residual();
+    src.ctx.gpu.write(arena, offset, raw(input))?;
+    tile.run(src, &d)?;
+    for dst in tail {
+        tile.relay(src, dst)?;
+        tile.run(dst, &d)?;
+        if dst.incoming == split::Transfer::Peer && src.status(rows)?.iter().any(|&v| v != 0) {
+            return Err("nonfinite coordinator frame".into());
+        }
+        src = dst;
+    }
+    let output = src.download(input.len())?;
+    for stage in stages {
+        if !stage.window.append(batch.position(), batch.rows()) {
+            return Err("inconsistent coordinator cursor".into());
+        }
+    }
+    Ok(output)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn require_an_explicit_nano_window_for_wider_prompts() -> Result<()> {
+        for f in [Family::Nano, Family::Flash] {
+            for tile in [8, 16, 64, 512] {
+                let default = Prompt::new(f, tile, None, None)?;
+                assert_eq!(default.width, tile as u32);
+                assert!(default.batch(0, tile)?.is_none());
+            }
+        }
+        for setting in ["64", "128", "256"] {
+            let width = setting.parse::<u32>().unwrap();
+            let n = width / 16;
+            assert!(Prompt::new(Family::Nano, 16, None, Some(setting)).is_err());
+            assert!(Prompt::new(Family::Nano, 16, Some(n - 1), Some(setting)).is_err());
+            assert!(Prompt::new(Family::Nano, 8, Some(n), Some(setting)).is_err());
+            assert!(Prompt::new(Family::Flash, 16, Some(n), Some(setting)).is_err());
+            let p = Prompt::new(Family::Nano, 16, Some(n), Some(setting))?;
+            assert_eq!(p.width, width);
+            assert!(p.batch(0, width as usize + 1).is_err());
+        }
+        assert!(Prompt::new(Family::Nano, 16, Some(16), Some("16")).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn complete_layers_advance_once_for_every_possible_stage_cut() -> Result<()> {
+        for rows in [1, 15, 16, 17, 63, 64, 125, 255, 256] {
+            let batch = CoordinatorBatch::new(512, rows, 256, 16)?;
+            for cut in 0..=40 {
+                let mut ends = [512u32; 40];
+                for span in [0..cut, cut..40] {
+                    let start = span.start;
+                    schedule(span, &batch, |layers, at, n| {
+                        assert!(n > 0 && !layers.is_empty());
+                        for local in layers {
+                            let layer = local + start;
+                            if (3..38).contains(&layer) {
+                                assert_eq!(n, (512 + rows - at).min(16));
+                            } else {
+                                assert_eq!((at, n), (512, rows));
+                            }
+                            assert_eq!(ends[layer], at);
+                            ends[layer] += n;
+                        }
+                        Ok(())
+                    })?;
+                }
+                assert_eq!(ends, [512 + rows; 40]);
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn prefix_rows_are_identical_at_all_prompt_widths() -> Result<()> {
+        for total in [1, 63, 64, 65, 128, 192, 256, 257, 531, 4095] {
+            let mut expected = (64..=total).step_by(64).collect::<Vec<_>>();
+            if expected.last() != Some(&total) {
+                expected.push(total);
+            }
+            for setting in [None, Some("64"), Some("128"), Some("256")] {
+                let plan = Prompt::new(Family::Nano, 16, Some(16), setting)?;
+                let width = plan.width as usize;
+                let mut positions = Vec::new();
+                for pos in (0..total).step_by(width) {
+                    let rows = (total - pos).min(width);
+                    let batch = plan.batch(pos, rows)?;
+                    let chunk = checkpoints(batch.as_ref(), pos, rows, total);
+                    for &at in &chunk {
+                        assert!((pos + 1..=pos + rows).contains(&at));
+                    }
+                    positions.extend(chunk);
+                }
+                assert_eq!(positions, expected);
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn wide_residual_and_status_fit_only_in_the_admitted_arena() -> Result<()> {
+        let family = Family::Nano;
+        let d = family.config();
+        let mut previous = 0;
+        for rows in [16, 64, 128, 256] {
+            let batch = CoordinatorBatch::new(0, rows, 256, 16)?;
+            let tile = Tile {
+                batch: &batch,
+                stride: d.width * d.streams,
+            };
+            let plan = layout(
+                0..40,
+                family,
+                Limits {
+                    capacity: 4096,
+                    max_rows: rows as usize,
+                    max_rollback: 7,
+                    max_bytes: u64::MAX,
+                },
+            )?;
+            assert!(plan.words > previous);
+            previous = plan.words;
+            assert!(tile.fits(plan.s));
+            let mut short = plan.s;
+            short.ids = short.logits + rows - 1;
+            assert!(!tile.fits(short));
+            short = plan.s;
+            short.x = short.residual + tile.stride as u32 * rows - 1;
+            assert!(!tile.fits(short));
+        }
+        Ok(())
+    }
+}

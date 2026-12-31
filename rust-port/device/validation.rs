@@ -155,11 +155,7 @@ fn run(case: Case, out: &Path) -> Result<()> {
     let mut output = File::create_new(out).map_err(|_| "expected a new logits file")?;
     let mut files = vec![];
     for (i, artifact) in case.shards.iter().enumerate() {
-        verify(&artifact.file, &artifact.sha256)?;
-        #[cfg(windows)]
-        files.push(Gguf::open_mapped(&artifact.file)?);
-        #[cfg(not(windows))]
-        files.push(Gguf::open(&artifact.file)?);
+        files.extend(open_shards(std::slice::from_ref(artifact))?);
         println!(
             "{}",
             json!({"verified_shard":i,"sha256":artifact.sha256,"elapsed_ms":start.elapsed().as_millis()})

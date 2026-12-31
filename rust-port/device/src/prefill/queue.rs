@@ -317,6 +317,50 @@ mod tests {
     use super::*;
     use crate::prefill::tests::{message, settings};
     use std::io::Cursor;
+    // The reader owns only the pipe and its frame credit. A GPU failure
+    // must surface even with a live parent blocked halfway through MSG1.
+    #[test]
+    fn partial_next_handoff_does_not_hide_compute_error() {
+        struct Partial {
+            data: Cursor<Vec<u8>>,
+            started: SyncSender<()>,
+            release: Receiver<()>,
+        }
+        impl Read for Partial {
+            fn read(&mut self, out: &mut [u8]) -> std::io::Result<usize> {
+                let n = self.data.read(out)?;
+                if n == 0 {
+                    let _ = self.started.send(());
+                    let _ = self.release.recv_timeout(Duration::from_secs(8));
+                }
+                Ok(n)
+            }
+        }
+        let mut data = message(1, 0, 16);
+        data.extend_from_slice(&message(2, 16, 16)[..7]);
+        let (started, blocked) = sync_channel(1);
+        let (release, hold) = sync_channel(1);
+        let input = Partial {
+            data: Cursor::new(data),
+            started,
+            release: hold,
+        };
+        let (done, result) = sync_channel(1);
+        let task = thread::spawn(move || {
+            let error = run(settings(), 4, input, std::io::sink(), |_, _, _| {
+                blocked
+                    .recv_timeout(Duration::from_secs(3))
+                    .map_err(|_| "reader never blocked")?;
+                Err("original decode error".into())
+            });
+            let _ = done.send(error);
+        });
+        let response = result.recv_timeout(Duration::from_secs(5));
+        drop(release);
+        task.join().unwrap();
+        assert_eq!(response.unwrap().unwrap_err(), "original decode error");
+    }
+
     #[test]
     fn only_ready_consecutive_frames_belong_to_a_group() {
         let s = Settings {

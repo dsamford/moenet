@@ -1,4 +1,4 @@
-//! Native MTP session. A caller supplies only target-confirmed
+//! Native DFlash2 and MTP sessions. A caller supplies only target-confirmed
 //! tokens and states. Draft KV writes after the cursor are never committed.
 use super::*;
 use serde_json::{json, Value};
@@ -10,18 +10,47 @@ use std::{
     time::Instant,
 };
 
+#[path = "dflash.rs"]
+mod dflash;
+#[cfg(feature = "qualification")]
+#[path = "speculate.rs"]
+pub(crate) mod speculate;
+
+#[derive(Deserialize, Default, PartialEq, Eq, Clone, Copy, Debug)]
+#[serde(rename_all = "lowercase")]
+enum Strategy {
+    #[default]
+    Auto,
+    Dflash2,
+    Mtp,
+}
+
 const VOCAB: u32 = 262144;
+// Verification, projection qualification and the wire frame stay at 16.
+// Only confirmed prompt input can use the wider native graph.
 const ROWS: u32 = 16;
 const PLAN_BYTES: u64 = 512 << 20;
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Plan {
+    #[serde(default)]
+    strategy: Strategy,
+    dflash2: Option<dflash::Model>,
     family: String,
     #[serde(default)]
     ggml: bool,
+    #[serde(default)]
+    fork_native_q8: bool,
     #[serde(default = "default_capacity")]
     capacity: u32,
+    #[serde(default)]
+    pipeline: Option<u32>,
+    #[serde(skip)]
+    prompt_rows: u32,
+    #[serde(default)]
+    state_digest: bool,
+    #[serde(default)]
     checkpoint: PathBuf,
     device: Card,
     #[serde(default)]
@@ -40,11 +69,42 @@ struct Round {
 fn default_capacity() -> u32 {
     4096
 }
+
+fn prompt_rows(f: Family, pipeline: Option<u32>, setting: Option<&str>, ggml: bool) -> Result<u32> {
+    if setting.is_some() && pipeline.is_none() {
+        return Err("MOENET_COORDINATOR_ROWS requires an explicit draft plan pipeline".into());
+    }
+    let depth = pipeline.unwrap_or(1);
+    if !(1..=moenet_reference::prefill::MAX_DEPTH).contains(&depth) {
+        return Err("invalid draft pipeline depth".into());
+    }
+    let rows = moenet_reference::prefill::coordinator_rows(f, ROWS, depth, setting)?;
+    if rows > ROWS && ggml {
+        return Err("GGML draft qualification does not cover wide prompt commits".into());
+    }
+    Ok(rows)
+}
+
+fn request_limit(rows: u32, width: usize) -> u64 {
+    // A wide Nano commit can contain 256 * 3072 serialized target states.
+    // Keep the original stream cap for both families once decoding starts.
+    (4 << 20).max(u64::from(rows) * width as u64 * 32 + 4096)
+}
+
 impl Round {
     fn end(&self, pos: u32, width: usize, capacity: u32) -> Result<u32> {
+        self.advance(pos, width, capacity, ROWS).map(|(end, _)| end)
+    }
+    fn advance(&self, pos: u32, width: usize, capacity: u32, limit: u32) -> Result<(u32, u32)> {
         let rows = u32::try_from(self.tokens.len()).map_err(|_| "invalid draft rows")?;
-        let next = exchange_bounds::draft_window(pos, rows, self.depth, capacity)
-            .ok_or("draft exceeds context or batch")?;
+        let next = if width == dflash::FEATURES {
+            exchange_bounds::dflash_commit(pos, rows, self.depth, capacity, limit)
+        } else if limit == ROWS {
+            exchange_bounds::draft_window(pos, rows, self.depth, capacity)
+        } else {
+            exchange_bounds::draft_commit(pos, rows, self.depth, capacity, limit)
+        }
+        .ok_or("draft exceeds context or batch")?;
         if self.pending >= VOCAB
             || self.tokens.iter().any(|&t| t >= VOCAB)
             || self.states.len() != width * rows as usize
@@ -52,7 +112,53 @@ impl Round {
         {
             return Err("invalid confirmed tokens, states or pending token".into());
         }
-        Ok(next)
+        // An initial prompt can span multiple commits. The final commit
+        // may immediately propose. Never reopen the wide path on rollback.
+        Ok((next, if self.depth == 0 { limit } else { ROWS }))
+    }
+}
+
+fn primary(family: Family, strategy: Strategy, available: bool) -> Result<bool> {
+    let compatible = family == Family::Nano && available;
+    match strategy {
+        Strategy::Auto => Ok(compatible),
+        Strategy::Dflash2 if !compatible => {
+            Err("DFlash2 requires pinned Nano weights and target readouts".into())
+        }
+        Strategy::Dflash2 => Ok(true),
+        Strategy::Mtp => Ok(false),
+    }
+}
+impl Plan {
+    fn select(&mut self, family: Family) -> Result<()> {
+        if !(4096..=1048576).contains(&self.capacity) {
+            return Err("invalid draft context".into());
+        }
+        let enabled = primary(family, self.strategy, self.dflash2.is_some())?;
+        if enabled && (self.ggml || self.fork_native_q8 || !self.helpers.is_empty()) {
+            return Err(
+                "DFlash2 uses one native GPU. Select mtp explicitly for MTP-only profiles".into(),
+            );
+        }
+        if !enabled && self.checkpoint.as_os_str().is_empty() {
+            return Err("supply an MTP checkpoint for this target".into());
+        }
+        self.strategy = if enabled {
+            Strategy::Dflash2
+        } else {
+            Strategy::Mtp
+        };
+        if self.device.path.is_none() && !self.ggml && !self.fork_native_q8 {
+            self.device.path = Some("auto".into());
+        }
+        Ok(())
+    }
+    fn width(&self, f: Family) -> usize {
+        if self.strategy == Strategy::Dflash2 {
+            dflash::FEATURES
+        } else {
+            f.config().width
+        }
     }
 }
 
@@ -61,13 +167,33 @@ fn plan(path: &Path) -> Result<(Family, Plan)> {
     if f.metadata().map_err(|_| "cannot stat draft plan")?.len() > PLAN_BYTES {
         return Err("oversized draft plan".into());
     }
-    let p: Plan = serde_json::from_reader(f.take(PLAN_BYTES + 1))
+    let mut p: Plan = serde_json::from_reader(f.take(PLAN_BYTES + 1))
         .map_err(|e| format!("invalid draft plan: {e}"))?;
     let family = match p.family.as_str() {
         "nano" => Family::Nano,
         "flash" => Family::Flash,
         _ => return Err("invalid MTP family".into()),
     };
+    p.select(family)?;
+    let setting = std::env::var_os("MOENET_COORDINATOR_ROWS")
+        .map(|value| {
+            value
+                .into_string()
+                .map_err(|_| "invalid MOENET_COORDINATOR_ROWS")
+        })
+        .transpose()?;
+    if p.fork_native_q8
+        && (p.ggml
+            || family != Family::Nano
+            || !p.helpers.is_empty()
+            || p.device.backend != "cuda"
+            || p.device.path.as_deref() != Some("direct"))
+    {
+        return Err(
+            "fork_native_q8 requires one direct CUDA Nano draft without another profile".into(),
+        );
+    }
+    p.prompt_rows = prompt_rows(family, p.pipeline, setting.as_deref(), p.ggml)?;
     Ok((family, p))
 }
 fn choice(data: &[u8]) -> Result<(u32, u32)> {
@@ -112,8 +238,12 @@ impl Verification {
         capacity: u32,
         proposal: &Proposal,
     ) -> Result<(Round, Vec<u32>)> {
-        let keep = moenet_reference::verified_rows(&proposal.tokens, &self.target)
-            .ok_or("invalid target batch length")?;
+        let keep = if width == dflash::FEATURES {
+            moenet_reference::verified_block(&proposal.tokens, &self.target)
+        } else {
+            moenet_reference::verified_rows(&proposal.tokens, &self.target)
+        }
+        .ok_or("invalid target batch length")?;
         if self.position != pos
             || self.target.iter().any(|&id| id >= VOCAB)
             || self.states.len() != width * self.target.len()
@@ -138,13 +268,19 @@ impl Verification {
 }
 
 struct Session {
+    #[cfg(feature = "qualification")]
+    device_bytes: u64,
     proposal: Option<Proposal>,
+    fork_native_q8: bool,
+    commit_limit: u32,
+    state_digest: bool,
     ctx: Engine,
     helpers: Vec<Engine>,
     layer: Layer,
     config: Config,
     pos: u32,
     embeddings: u32,
+    bf16_embedding: bool,
     tokens: u32,
     carry: u32,
     hidden: u32,
@@ -153,12 +289,17 @@ struct Session {
 }
 impl Drop for Session {
     fn drop(&mut self) {
-        if let Some(split) = &self.layer.split {
+        if !self.helpers.is_empty() {
             let _ = self.ctx.gpu.finish();
             for h in &mut self.helpers {
                 let _ = h.gpu.finish();
             }
-            split.audit(self.layer.block.id);
+            if let Some(split) = &self.layer.split {
+                split.audit(self.layer.block.id);
+            }
+            if let Some(q) = &self.layer.parallel {
+                q.audit(self.layer.block.id);
+            }
         }
     }
 }
@@ -183,7 +324,7 @@ impl Session {
             f,
             Limits {
                 capacity: p.capacity as usize,
-                max_rows: ROWS as usize,
+                max_rows: p.prompt_rows as usize,
                 max_rollback: 7,
                 max_bytes: u64::MAX,
             },
@@ -199,14 +340,17 @@ impl Session {
             plan.words = end;
             Ok(start)
         };
-        let tokens = alloc(ROWS)?;
-        let carry = alloc((ROWS + 1) * width)?;
-        let hidden = alloc(ROWS * width)?;
+        let tokens = alloc(p.prompt_rows)?;
+        let carry = alloc((p.prompt_rows + 1) * width)?;
+        let hidden = alloc(p.prompt_rows * width)?;
+        // Wide commits only update the draft KV. Vocabulary projection
+        // is still singleton during speculation and <=16 in draft-check.
         let totals = alloc(ROWS * 3)?;
         let logits = alloc(ROWS * VOCAB)?;
         let mut layer = Layer {
             block: draft_weights::block(f),
             split,
+            parallel: split::Parallel::plan(&p.helpers)?,
             resident: None,
             persistent: [
                 alloc(p.capacity * 128)?,
@@ -228,6 +372,11 @@ impl Session {
             } else {
                 let size = file.tensor_bytes(&draft_weights::name(f, t.name))?;
                 max_tensor = max_tensor.max(size);
+                if let Some(q) = &layer.parallel {
+                    if q.charge(t, size, &mut sizes)? {
+                        continue;
+                    }
+                }
                 if t.m == 512 {
                     if let Some(split) = &layer.split {
                         for (dev, n) in split.shares() {
@@ -260,7 +409,7 @@ impl Session {
                 &mut pci,
             )?);
         }
-        if p.ggml {
+        if p.ggml || p.fork_native_q8 {
             for e in &mut engines {
                 if e.matrix || e.gpu.matrix_info().is_none() {
                     return Err("GGML diagnostic profile requires the direct CUDA path".into());
@@ -269,6 +418,7 @@ impl Session {
             }
         }
         Engine::admit_helpers(&mut engines, &p.helpers)?;
+        let bf16_embedding = file.tensor_shape("token_embd.weight")?.0 == DType::BF16;
         let mut embeddings = None;
         for t in &shapes {
             lifetime::boundary()?;
@@ -277,6 +427,14 @@ impl Session {
                 if let Some(split) = &mut layer.split {
                     split.upload(&mut engines, t, dtype(w.kind())?, w.encoded())?;
                     continue;
+                }
+            }
+            if t.linear {
+                if let Some(q) = &mut layer.parallel {
+                    if let Some(m) = q.upload(&mut engines, t, dtype(w.kind())?, w.encoded())? {
+                        layer.matrices.insert(t.name, m);
+                        continue;
+                    }
                 }
             }
             let ctx = &mut engines[0];
@@ -307,13 +465,22 @@ impl Session {
             .write(ctx.arena, carry as usize * 4, &vec![0; config.width * 4])?;
         ctx.gpu.finish()?;
         eprintln!("native_draft,block,{},device_bytes,{bytes}", layer.block.id);
+        if p.prompt_rows > ROWS {
+            eprintln!("draft_prefill,rows,{},frame,{ROWS}", p.prompt_rows);
+        }
         Ok(Self {
+            #[cfg(feature = "qualification")]
+            device_bytes: bytes,
             proposal: None,
+            fork_native_q8: p.fork_native_q8,
+            commit_limit: p.prompt_rows,
+            state_digest: p.state_digest,
             ctx,
             helpers: engines,
             layer,
             config,
             pos: 0,
+            bf16_embedding,
             embeddings: embeddings.ok_or("missing embedding")?,
             tokens,
             carry,
@@ -337,6 +504,18 @@ impl Session {
             .read(self.ctx.arena, offset as usize * 4, &mut data)?;
         Ok(data)
     }
+    // The fork's native-q8 option changes just the input projection and
+    // vocabulary head. Keep GGML's middle operators and their rounding.
+    fn projection(&mut self, f: impl FnOnce(&mut Self) -> Result<()>) -> Result<()> {
+        let previous = self.ctx.ggml;
+        if self.fork_native_q8 {
+            self.ctx.ggml = false;
+        }
+        let result = f(self);
+        self.ctx.ggml = previous;
+        result
+    }
+
     fn pair(&mut self, rows: u32, carry: u32) -> Result<()> {
         let s = self.ctx.s;
         let v = &self.layer.vectors;
@@ -352,6 +531,7 @@ impl Session {
                 v["nextn.hnorm.weight"],
                 s.residual,
                 self.config.width as u32,
+                u32::from(self.bf16_embedding),
             ],
         )?;
         self.ctx.linear(
@@ -362,8 +542,8 @@ impl Session {
             rows,
         )
     }
-    fn step(&mut self, rows: u32, pos: u32, carry: u32, out: u32) -> Result<()> {
-        self.pair(rows, carry)?;
+    fn input(&mut self, rows: u32, carry: u32) -> Result<()> {
+        self.projection(|session| session.pair(rows, carry))?;
         let l = &self.layer;
         let v = &l.vectors;
         let ctx = &mut self.ctx;
@@ -374,6 +554,16 @@ impl Session {
             rows,
             &[s.more, 0, 0, v["attn_norm.weight"], s.x, e, 0, 0],
         )?;
+        Ok(())
+    }
+
+    fn step(&mut self, rows: u32, pos: u32, carry: u32, out: u32) -> Result<()> {
+        self.input(rows, carry)?;
+        let l = &self.layer;
+        let v = &l.vectors;
+        let ctx = &mut self.ctx;
+        let s = ctx.s;
+        let e = self.config.width as u32;
         let mut flash_route = s.q;
         if let Some(&norm) = v.get("ffn_pre_exp_norm.weight") {
             ctx.op("draft_norm", rows, &[s.more, 0, 0, norm, s.q, e, 0, 0])?;
@@ -389,7 +579,7 @@ impl Session {
                     Some(split.submit(ctx, &mut self.helpers, rows, self.config.latent as u32)?);
             }
         }
-        ctx.attention(l, &self.config, pos, rows)?;
+        ctx.attention(l, &self.config, pos, rows, &mut self.helpers)?;
         ctx.op(
             "draft_norm",
             rows,
@@ -439,8 +629,15 @@ impl Session {
         self.ctx.op("draft_pick", rows, &[tmp, dst, 1, self.tokens])
     }
     fn round(&mut self, r: &Round) -> Result<Value> {
-        let pos = r.end(self.pos, self.config.width, self.ctx.s.capacity)?;
-        if self.ctx.ggml && pos+r.depth>2048 {return Err("GGML qualification does not cover sparse draft attention".into())}
+        let (pos, limit) = r.advance(
+            self.pos,
+            self.config.width,
+            self.ctx.s.capacity,
+            self.commit_limit,
+        )?;
+        if self.ctx.ggml && pos + r.depth > 2048 {
+            return Err("GGML qualification does not cover sparse draft attention".into());
+        }
         let rows = r.tokens.len() as u32;
         let width = self.config.width as u32;
         let start = Instant::now();
@@ -454,7 +651,14 @@ impl Session {
         // The last confirmed carry from the previous round occupies row zero.
         // For p=0 it was initialized to zero. State p belongs to token p+1.
         self.write(self.carry + width, raw(&r.states))?;
-        self.step(rows, self.pos, self.carry, self.hidden)?;
+        if self.ctx.ggml && !self.fork_native_q8 {
+            // The GGML trace oracle captures every intermediate tensor.
+            self.step(rows, self.pos, self.carry, self.hidden)?;
+        } else {
+            self.input(rows, self.carry)?;
+            self.ctx
+                .commit_attention(&self.layer, &self.config, self.pos, rows)?;
+        }
         self.write(
             self.carry,
             raw(&r.states[r.states.len() - self.config.width..]),
@@ -465,7 +669,7 @@ impl Session {
             lifetime::boundary()?;
             let output = self.hidden + i * width;
             self.step(1, pos + i, src, output)?;
-            self.head(1, output, self.totals + i * 3)?;
+            self.projection(|session| session.head(1, output, session.totals + i * 3))?;
             src = output;
         }
         self.ctx.gpu.finish()?;
@@ -483,15 +687,20 @@ impl Session {
         }
         let mut hash = Sha256::new();
         hash.update(choices);
-        hash.update(states);
+        hash.update(&states);
         self.proposal = Some(Proposal {
             pending: r.pending,
             tokens: tokens.clone(),
         });
         self.pos = pos; // discard the whole speculative suffix, including pending
-        Ok(
-            json!({"position":pos,"tokens":tokens,"gaps":gaps,"sha256":format!("{:x}",hash.finalize()),"timing_ns":timing}),
-        )
+        self.commit_limit = limit;
+        let mut result = json!({"position":pos,"tokens":tokens,"gaps":gaps,"sha256":format!("{:x}",hash.finalize()),"timing_ns":timing});
+        // The fork native-Q8 picker exposes integer decisions only, so its
+        // hidden states can be compared independently of the score bits.
+        if self.state_digest {
+            result["stateSha256"] = json!(format!("{:x}", Sha256::digest(&states)));
+        }
+        Ok(result)
     }
 }
 fn finite(bytes: &[u8]) -> bool {
@@ -504,16 +713,53 @@ fn output(path: &Path, data: &[u8]) -> Result<()> {
         .and_then(|mut f| f.write_all(data))
         .map_err(|_| "cannot create draft output".into())
 }
+enum Active {
+    Mtp(Box<Session>),
+    Dflash(Box<dflash::Session>),
+}
+impl Active {
+    fn open(family: Family, p: &Plan) -> Result<Self> {
+        let active = if p.strategy == Strategy::Dflash2 {
+            Self::Dflash(Box::new(dflash::Session::open(
+                p,
+                p.dflash2.as_ref().ok_or("missing DFlash2 configuration")?,
+            )?))
+        } else {
+            Self::Mtp(Box::new(Session::open(family, p)?))
+        };
+        eprintln!(
+            "draft_selected,{:?},features,{}",
+            p.strategy,
+            p.width(family)
+        );
+        Ok(active)
+    }
+    fn round(&mut self, r: &Round) -> Result<Value> {
+        match self {
+            Self::Mtp(s) => s.round(r),
+            Self::Dflash(s) => s.round(r),
+        }
+    }
+    fn cursor(&self) -> (u32, u32, Option<&Proposal>) {
+        match self {
+            Self::Mtp(s) => (s.pos, s.commit_limit, s.proposal.as_ref()),
+            Self::Dflash(s) => (s.pos, s.limit, s.proposal.as_ref()),
+        }
+    }
+}
+
 pub(crate) fn run(path: &Path, out: &Path) -> Result<()> {
     let (family, p) = plan(path)?;
     if p.rounds.is_empty() {
         return Err("no draft rounds".into());
     }
-    let width = family.config().width;
+    let width = p.width(family);
     p.rounds
         .iter()
-        .try_fold(0, |pos, r| r.end(pos, width, p.capacity))?;
-    let mut session = Session::open(family, &p)?;
+        .try_fold((0, p.prompt_rows), |(pos, limit), r| {
+            r.advance(pos, width, p.capacity, limit)
+        })?;
+    let mut session = Active::open(family, &p)?;
     let rounds = p
         .rounds
         .iter()
@@ -529,32 +775,33 @@ pub(crate) fn serve(path: &Path) -> Result<()> {
     if !p.rounds.is_empty() {
         return Err("streamed plan cannot include rounds".into());
     }
-    let mut session = Session::open(family, &p)?;
+    let mut session = Active::open(family, &p)?;
     let mut input = std::io::stdin().lock();
     let mut out = std::io::stdout().lock();
     loop {
         let mut line = Vec::new();
+        let (position, limit, proposal) = session.cursor();
+        let limit = request_limit(limit, p.width(family));
         let n = Read::by_ref(&mut input)
-            .take(4 << 20)
+            .take(limit)
             .read_until(b'\n', &mut line)
             .map_err(|_| "read draft round")?;
         if n == 0 {
             return Ok(());
         }
-        if n == 4 << 20 {
+        if n as u64 == limit {
             return Err("oversized draft request".into());
         }
         let request = serde_json::from_slice(&line).map_err(|_| "invalid draft request")?;
         let result = match request {
             Request::Confirm(r) => session.round(&r)?,
             Request::Verify(v) => {
-                let proposed = session.proposal.as_ref().ok_or("missing previous draft")?;
-                let (next, emitted) = v.accept(
-                    session.pos,
-                    session.config.width,
-                    session.ctx.s.capacity,
-                    proposed,
-                )?;
+                let proposed = proposal.ok_or("missing previous draft")?;
+                let (next, emitted) = v.accept(position, p.width(family), p.capacity, proposed)?;
+                match &mut session {
+                    Active::Mtp(s) => s.commit_limit = ROWS,
+                    Active::Dflash(s) => s.limit = ROWS,
+                }
                 let mut result = session.round(&next)?;
                 result["emitted"] = json!(emitted);
                 result
@@ -571,6 +818,14 @@ pub(crate) fn serve(path: &Path) -> Result<()> {
 #[cfg(feature = "qualification")]
 pub(crate) fn check(path: &Path, input: &Path, out: &Path, repeats: &str) -> Result<()> {
     let (family, p) = plan(path)?;
+    if p.strategy != Strategy::Mtp {
+        return Err("draft-check is MTP-only".into());
+    }
+    if p.prompt_rows != ROWS {
+        return Err(
+            "draft-check qualifies projections up to 16 rows, unset MOENET_COORDINATOR_ROWS".into(),
+        );
+    }
     let repeats = repeats
         .parse::<u32>()
         .ok()
@@ -640,6 +895,223 @@ pub(crate) fn check(path: &Path, input: &Path, out: &Path, repeats: &str) -> Res
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn prompt_width_requires_nano_frames_and_explicit_depth() {
+        for family in [Family::Nano, Family::Flash] {
+            assert_eq!(prompt_rows(family, None, None, false), Ok(ROWS));
+            assert_eq!(prompt_rows(family, Some(16), None, true), Ok(ROWS));
+            for depth in [0, moenet_reference::prefill::MAX_DEPTH + 1, u32::MAX] {
+                assert!(prompt_rows(family, Some(depth), None, false).is_err());
+            }
+        }
+        for setting in ["", "0", "16", "32", " 64", "064", "512", "auto"] {
+            assert!(prompt_rows(Family::Nano, Some(16), Some(setting), false).is_err());
+        }
+        for n in [64, 128, 256] {
+            let depth = n / ROWS;
+            let text = n.to_string();
+            let setting = Some(text.as_str());
+            assert_eq!(
+                prompt_rows(Family::Nano, Some(depth), setting, false),
+                Ok(n)
+            );
+            assert!(prompt_rows(Family::Nano, None, setting, false).is_err());
+            assert!(prompt_rows(Family::Nano, Some(depth - 1), setting, false).is_err());
+            assert!(prompt_rows(Family::Nano, Some(depth), setting, true).is_err());
+            assert!(prompt_rows(Family::Flash, Some(depth), setting, false).is_err());
+            assert!(request_limit(n, 3072) > u64::from(n) * 3072 * 24);
+        }
+        assert_eq!(request_limit(ROWS, 3072), 4 << 20);
+    }
+
+    #[test]
+    fn dflash_precedes_mtp_only_for_compatible_targets() {
+        for available in [false, true] {
+            for family in [Family::Nano, Family::Flash] {
+                let compatible = family == Family::Nano && available;
+                assert_eq!(primary(family, Strategy::Auto, available), Ok(compatible));
+                assert_eq!(primary(family, Strategy::Mtp, available), Ok(false));
+                assert_eq!(
+                    primary(family, Strategy::Dflash2, available).is_ok(),
+                    compatible
+                );
+            }
+        }
+        let mut p: Plan = serde_json::from_value(json!({
+            "family":"nano","checkpoint":"mtp",
+            "dflash2":{"checkpoint":"dflash","target":[]},
+            "device":{"backend":"intel","product":"Arc","index":0,"budget_mib":4000}
+        }))
+        .unwrap();
+        p.select(Family::Nano).unwrap();
+        assert_eq!(p.strategy, Strategy::Dflash2);
+        assert_eq!(p.device.path.as_deref(), Some("auto"));
+        assert_eq!(p.width(Family::Nano), 15360);
+        p.ggml = true;
+        assert!(p.select(Family::Nano).is_err());
+    }
+
+    #[test]
+    fn masked_frame_verification_retains_only_confirmed_features() {
+        let width = dflash::FEATURES;
+        let ids: Vec<_> = (0..15).collect();
+        let proposal = Proposal {
+            pending: 88,
+            tokens: ids.clone(),
+        };
+        for matched in 0..=15 {
+            let mut target = ids.clone();
+            target.push(99);
+            target[matched] = 999;
+            let v = Verification {
+                position: 80,
+                target,
+                states: vec![1.; 16 * width],
+                depth: 15,
+            };
+            let (next, emitted) = v.accept(80, width, 4096, &proposal).unwrap();
+            assert_eq!(next.states.len(), (matched + 1) * width);
+            assert_eq!(next.tokens[1..], ids[..matched]);
+            assert_eq!(next.pending, 999);
+            assert_eq!(emitted[matched], 999);
+        }
+        assert!(moenet_reference::verified_rows(&ids, &[1]).is_none());
+        assert!(moenet_reference::verified_block(&[1; 16], &[1]).is_none());
+        let mut r = Round {
+            tokens: vec![1],
+            states: vec![1.; width],
+            pending: 0,
+            depth: 15,
+        };
+        assert_eq!(r.end(4079, width, 4096), Ok(4080));
+        assert!(r.end(4080, width, 4096).is_err());
+        r.depth = 16;
+        assert!(r.end(0, width, 4096).is_err());
+        r.depth = 0;
+        assert_eq!(r.end(4095, width, 4096), Ok(4096));
+        r.states.truncate(3072);
+        assert!(r.end(0, width, 4096).is_err());
+    }
+
+    #[test]
+    fn initial_prompt_commits_close_on_first_proposal() {
+        for limit in [64u32, 128, 256] {
+            for n in [1, 16, 17, limit - 1, limit, limit + 1] {
+                let mut r = Round {
+                    tokens: vec![42; n as usize],
+                    states: vec![0.5; n as usize * 4],
+                    pending: 17,
+                    depth: 0,
+                };
+                let first = r.advance(0, 4, 4096, limit);
+                if n > limit {
+                    assert!(first.is_err());
+                    continue;
+                }
+                assert_eq!(first, Ok((n, limit)));
+                r.depth = 7;
+                let (pos, reduced) = r.advance(n, 4, 4096, limit).unwrap();
+                assert_eq!((pos, reduced), (2 * n, ROWS));
+                assert_eq!(r.advance(4096 - n - 7, 4, 4096, limit), Ok((4089, ROWS)));
+                assert!(r.advance(4096 - n - 6, 4, 4096, limit).is_err());
+                assert!(r.advance(u32::MAX, 4, 4096, limit).is_err());
+                r.depth = 0;
+                assert_eq!(r.advance(pos, 4, 4096, reduced).is_ok(), n <= ROWS);
+                *r.states.last_mut().unwrap() = f32::NAN;
+                assert!(r.advance(0, 4, 4096, limit).is_err());
+            }
+        }
+    }
+
+    // Keep the synthetic input invariant under repartitioning. At position
+    // 2048 the sparse indexer becomes live. The final 19 confirmed tokens
+    // also exercise a partial tile and the subsequent proposal rollback.
+    fn fixture_round(begin: u32, end: u32, depth: u32) -> Round {
+        let token = |i: u32| (177 * i + 41) % VOCAB;
+        Round {
+            tokens: (begin..end).map(token).collect(),
+            states: (begin * 3072..end * 3072)
+                .map(|k| (((k * 17 + 23) % 2039) as f32 - 1019.0) / 512.0)
+                .collect(),
+            pending: token(end),
+            depth,
+        }
+    }
+
+    #[test]
+    fn wide_fixture_preserves_token_and_state_boundaries() {
+        let full = fixture_round(0, 275, 7);
+        for n in [16u32, 64, 128, 256] {
+            let mut pos = 0;
+            while pos < 275 {
+                let end = 275.min(pos + n);
+                let r = fixture_round(pos, end, if end == 275 { 7 } else { 0 });
+                assert_eq!(r.tokens, full.tokens[pos as usize..end as usize]);
+                assert_eq!(
+                    r.states,
+                    full.states[pos as usize * 3072..end as usize * 3072]
+                );
+                assert_eq!(r.advance(pos, 3072, 4096, n).unwrap().0, end);
+                pos = end;
+            }
+        }
+    }
+
+    #[test]
+    #[ignore = "requires an idle native GPU and MOENET_DRAFT_FIXTURE with a Nano direct.plan.json"]
+    fn wide_draft_matches_frames() -> Result<()> {
+        let root =
+            PathBuf::from(std::env::var_os("MOENET_DRAFT_FIXTURE").ok_or("missing fixture")?);
+        let (family, mut p) = plan(&root.join("direct.plan.json"))?;
+        if family != Family::Nano || p.ggml || p.prompt_rows != ROWS {
+            return Err("use a native Nano fixture with MOENET_COORDINATOR_ROWS unset".into());
+        }
+        p.state_digest = true;
+        let mut control = None;
+        for n in [16u32, 64, 128, 256] {
+            let setting = (n > ROWS).then(|| n.to_string());
+            p.pipeline = Some(n / ROWS);
+            p.prompt_rows = prompt_rows(family, p.pipeline, setting.as_deref(), false)?;
+            let mut session = Session::open(family, &p)?;
+            let mut times = 0u64;
+            let mut result = Vec::new();
+            let mut begin = 0;
+            while begin < 2070 {
+                let end = if begin == 2067 {
+                    2070
+                } else {
+                    (begin + n).min(2067)
+                };
+                let depth = match end {
+                    2067 => 7,
+                    2070 => 3,
+                    _ => 0,
+                };
+                let r = fixture_round(begin, end, depth);
+                let mut record = session.round(&r)?;
+                assert_eq!(record["position"], end);
+                times += record["timing_ns"].as_u64().unwrap();
+                if depth != 0 {
+                    record.as_object_mut().unwrap().remove("timing_ns");
+                    assert!(record["stateSha256"].is_string());
+                    result.push(record);
+                }
+                begin = end;
+            }
+            eprintln!(
+                "wide_draft,rows,{n},committed,2070,proposals,10,round_ns,{times},results,{}",
+                json!(result)
+            );
+            if let Some(expected) = &control {
+                assert_eq!(&result, expected, "{n}-row draft differs from 16-row mode");
+            } else {
+                control = Some(result);
+            }
+        }
+        Ok(())
+    }
+
     // This test alone opens two contexts on the same physical GPU. The
     // production loader still requires distinct, bound PCI addresses.
     #[cfg(feature = "cuda")]
@@ -658,7 +1130,7 @@ mod tests {
         .map_err(|_| "bad result")?;
         let helper=serde_json::from_value(json!({
             "device":{"backend":"cuda","product":p.device.product,"pci":p.device.pci,"index":p.device.index,"path":"matrix","budget_mib":6144},
-            "transfer":"auto","blocks":{(family.blocks().to_string()):(1..512).step_by(2).collect::<Vec<_>>()}
+            "transfer":"auto","tensor_parallel":true,"blocks":{(family.blocks().to_string()):(1..512).step_by(2).collect::<Vec<_>>()}
         })).map_err(|e|e.to_string())?;
         p.helpers.push(helper);
         p.device.path = Some("matrix".into());

@@ -2,6 +2,7 @@
 //! in-order queue for complete decoder kernels.
 use super::{Driver, Launch, Result, BYTES, QUEUE, RESERVE};
 use libloading::Library;
+mod awake;
 #[cfg(all(target_arch = "x86_64", any(target_os = "linux", windows)))]
 mod peer;
 use std::{collections::BTreeMap, ops::Range};
@@ -415,6 +416,7 @@ fn xmx_geometry_matches_the_guarded_kernel() {
 }
 
 pub(super) struct Host {
+    awake: awake::Policy,
     api: &'static Api,
     name: String,
     device: H,
@@ -433,6 +435,8 @@ pub(super) struct Host {
 }
 impl Drop for Host {
     fn drop(&mut self) {
+        // Stop the independent timer before draining the decoder queue.
+        self.awake = awake::Policy::Off;
         // SAFETY: drain every submitted command before releasing its storage.
         unsafe {
             (self.api.clFinish)(self.queue.0);
@@ -447,6 +451,7 @@ impl Host {
             return Err("invalid OpenCL string".into());
         }
         let (d, architecture, capable) = Device::select(ordinal)?;
+        let awake = awake::Policy::from_env(&d, architecture)?;
         let mut xmx = xmx_source(capable, src);
         let (api, device) = (d.0, d.1);
         let mut rc = 0;
@@ -502,6 +507,7 @@ impl Host {
             }
 
             let mut host = Self {
+                awake,
                 api,
                 device,
                 ctx,
@@ -615,6 +621,8 @@ impl Driver for Host {
         if self.device == src.device {
             return Ok(false);
         }
+        self.awake.pause();
+        src.awake.pause();
         // Root device handles are stable. A reopened source can use the
         // same handle with a new context. Never address an old import on it.
         if !self.links.contains_key(&src.device)
@@ -660,6 +668,7 @@ impl Driver for Host {
         self.limit
     }
     fn allocate(&mut self, bytes: usize, clear: bool) -> Result<()> {
+        self.awake.pause();
         if bytes > self.limit || bytes > self.remaining {
             return Err(format!(
                 "Intel GPU buffer too large, allocation limit {} remaining {}",
@@ -699,6 +708,7 @@ impl Driver for Host {
         Ok(())
     }
     fn write(&mut self, id: usize, region: Range<usize>, data: &[u8]) -> Result<()> {
+        self.awake.pause();
         // SAFETY: checked host and GPU byte extents. CL_TRUE completes the
         // transfer and all earlier work before the source borrow expires.
         status(
@@ -721,6 +731,7 @@ impl Driver for Host {
         Ok(())
     }
     fn read(&mut self, id: usize, region: Range<usize>, dst: &mut [u8]) -> Result<()> {
+        let previous_batch = self.awake.pause_for_read();
         // SAFETY: CL_TRUE read into a checked, exclusive host slice.
         status(
             unsafe {
@@ -738,6 +749,12 @@ impl Driver for Host {
             },
             "readback",
         )?;
+        if self.queued != 0 {
+            self.awake.idle();
+        } else if let Some(batch) = previous_batch {
+            // Further transfers must not renew the 900 ms window.
+            self.awake.resume(batch);
+        }
         self.queued = 0;
         Ok(())
     }
@@ -746,7 +763,11 @@ impl Driver for Host {
             return Err("Intel XMX unavailable or incorrect workgroup size".into());
         }
         if self.queued == QUEUE {
-            self.finish()?;
+            // Internal backpressure is not a completed batch.
+            self.drain()?;
+        }
+        if self.queued == 0 {
+            self.awake.begin(self.api, self.ctx.0, self.device);
         }
         let entry = self.entry(call.name)?;
         let local = call.threads as usize;
@@ -796,6 +817,17 @@ impl Driver for Host {
         }
     }
     fn finish(&mut self) -> Result<()> {
+        let had_work = self.queued != 0;
+        self.drain()?;
+        if had_work {
+            self.awake.idle();
+        }
+        Ok(())
+    }
+}
+
+impl Host {
+    fn drain(&mut self) -> Result<()> {
         // SAFETY: the queue and referenced buffers remain live.
         status(unsafe { (self.api.clFinish)(self.queue.0) }, "finish")?;
         self.queued = 0;

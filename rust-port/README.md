@@ -1,5 +1,7 @@
 # Moenet Rust port
 
+See [native DFlash2 and MTP](DFLASH2.md), [the multi-card and sampling test plan](NATIVE-ROUND.md), [authenticated transport](transport/README.md), the [R9700 kernel and accuracy handoff](R9700-HANDOFF.md) and [wide Nano and Flash worker results](WIDE-COORDINATOR.md) for the current qualification paths.
+
 ## Testing from main
 
 This directory is a separate Cargo project. Nothing in the production launcher selects it. From the repository root with Rust 1.97.1, run the following smoke tests without weights or a GPU. Put build output under an unused directory in `.cache/`.

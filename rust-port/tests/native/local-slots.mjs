@@ -20,7 +20,7 @@ export class LocalSlots {
   #depth;
   constructor(plan,depth,payload){
     assert(Number.isInteger(depth)&&depth>=1&&depth<=128);
-    assert(Number.isInteger(payload)&&payload>0&&payload+16<=2097152);
+    assert(Number.isInteger(payload)&&payload>0&&payload%16===0&&payload+16<=2097152);
     this.#depth=depth;
     this.#width=16+payload;
     this.#fd=openSync(plan+'.slots','r+');
@@ -31,6 +31,12 @@ export class LocalSlots {
   }
   #offset(h,seq,payload){
     assert(h.length===16&&h.readUInt32LE(4)===seq&&payload.length>0&&payload.length<=this.#width-16,'Invalid local frame');
+    const tag=h.readUInt32LE(0),word=h.readUInt32LE(12);
+    const rows=tag===0x3147534d?word&65535:
+      tag===0x3247534d&&word>>>6>=65536?1+(word&63):0;
+    // This adapter negotiates a 16-row tile. Never publish a tag after
+    // writing only a prefix of a previously occupied slot.
+    assert(rows>=1&&rows<=16&&payload.length===rows*(this.#width-16)/16,'Wrong local payload size');
     return ((seq-1)%this.#depth)*this.#width;
   }
   submit(h,payload){

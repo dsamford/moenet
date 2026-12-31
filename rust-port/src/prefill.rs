@@ -274,6 +274,103 @@ impl Window {
     }
 }
 
+/// Match the launcher's exact strings. Explicit 16, leading zeros and
+/// unsupported widths must not silently select another numerical graph.
+pub fn coordinator_rows(f: Family, frame: u32, depth: u32, setting: Option<&str>) -> Result<u32> {
+    let request = match setting {
+        None => 0,
+        Some("64") => 64,
+        Some("128") => 128,
+        Some("256") => 256,
+        _ => return Err("MOENET_COORDINATOR_ROWS must be 64, 128 or 256".into()),
+    };
+    bounds::coordinator(f == Family::Nano, frame, depth, request).ok_or_else(|| {
+        "invalid frame or pipeline for coordinator width (wide requires Nano and 16-row frames)"
+            .into()
+    })
+}
+
+/// One coordinator call. Neither the network nor verification inherits its width.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CoordinatorBatch {
+    position: u32,
+    end: u32,
+    frame: u32,
+}
+
+impl CoordinatorBatch {
+    pub fn new(position: u32, rows: u32, width: u32, frame: u32) -> Result<Self> {
+        let end = position
+            .checked_add(rows)
+            .ok_or("coordinator position overflow")?;
+        if !(width == frame || (frame == 16 && matches!(width, 64 | 128 | 256)))
+            || rows > width
+            || bounds::frame_step(position, end, frame).is_none()
+        {
+            return Err("invalid coordinator batch".into());
+        }
+        Ok(Self {
+            position,
+            end,
+            frame,
+        })
+    }
+    pub fn rows(&self) -> u32 {
+        self.end - self.position
+    }
+    pub fn position(&self) -> u32 {
+        self.position
+    }
+    pub fn frames(&self) -> impl Iterator<Item = (u32, u32)> {
+        let Self {
+            mut position,
+            end,
+            frame,
+        } = *self;
+        std::iter::from_fn(move || {
+            let first = position;
+            let (n, next) = bounds::frame_step(first, end, frame)?;
+            position = next;
+            Some((first, n))
+        })
+    }
+    /// Absolute exclusive prefixes, without duplicating aligned final rows.
+    pub fn checkpoints(&self) -> impl Iterator<Item = u32> {
+        let end = self.end;
+        ((self.position / 64 + 1) * 64..end)
+            .step_by(64)
+            .chain(std::iter::once(end))
+    }
+    /// Produce the exact MSG1/2 headers and scalar ranges for transport.
+    /// Width is per row (three streams forward, one for a normalized return).
+    pub fn split(
+        &self,
+        first: u32,
+        block: u32,
+        stride: usize,
+    ) -> Result<Vec<([u8; 16], std::ops::Range<usize>)>> {
+        if stride == 0 || stride.checked_mul(self.rows() as usize).is_none() {
+            return Err("invalid coordinator stride".into());
+        }
+        self.frames()
+            .enumerate()
+            .map(|(i, (position, rows))| {
+                let seq = first
+                    .checked_add(i as u32)
+                    .ok_or("coordinator sequence exhausted")?;
+                let start = (position - self.position) as usize * stride;
+                let h = Frame {
+                    seq,
+                    position,
+                    rows,
+                }
+                .header(block)?;
+                Ok((h, start..start + rows as usize * stride))
+            })
+            .collect()
+    }
+}
+
 /// One local worker's prompt stream. Keep the coordinator's numerical
 /// width unchanged. Only a confirmed worker may receive several complete
 /// frames before earlier replies arrive. A new request needs a new stream.
@@ -387,11 +484,287 @@ impl Prompt {
     }
 }
 
+/// Sender for an acknowledged worker. One local batch at a time, with
+/// multiple independent wire frames in flight. Caller supplies the existing
+/// authenticated transport, its send queue and its cancellation deadline.
+pub struct NanoCoordinator {
+    prompt: Prompt,
+    width: u32,
+    block: u32,
+    row_bytes: usize,
+    return_bytes: usize,
+}
+
+impl NanoCoordinator {
+    #[allow(clippy::too_many_arguments)]
+    pub fn new(
+        window: Window,
+        offered: u32,
+        confirmed: Option<u32>,
+        setting: Option<&str>,
+        first: u32,
+        tokens: u32,
+        capacity: u32,
+        block: u32,
+        normalized: bool,
+    ) -> Result<Self> {
+        let width = coordinator_rows(Family::Nano, window.rows, window.depth, setting)?;
+        let prompt = Prompt::new(window, offered, confirmed, first, tokens, capacity)?;
+        let d = Family::Nano.config();
+        let row_bytes = d.width * d.streams * 4;
+        let return_bytes = if normalized { d.width * 4 } else { row_bytes };
+        Ok(Self {
+            prompt,
+            width,
+            block,
+            row_bytes,
+            return_bytes,
+        })
+    }
+
+    pub fn next_batch(&self) -> Result<Option<CoordinatorBatch>> {
+        if self.prompt.failed {
+            return Err("failed coordinator stream".into());
+        }
+        let Some(f) = self.prompt.frame(self.prompt.credits.retired) else {
+            return Ok(None);
+        };
+        let rows = self.width.min(self.prompt.tokens - f.position);
+        CoordinatorBatch::new(f.position, rows, self.width, self.prompt.rows).map(Some)
+    }
+
+    /// Call send only with a bounded, duplex sender. It must consume/copy
+    /// the provided bytes before returning. Receive fills one entire reply
+    /// before returning its header. Any error poisons the entire stream.
+    pub fn exchange(
+        &mut self,
+        input: &[u8],
+        output: &mut [u8],
+        mut send: impl FnMut([u8; 16], &[u8]) -> Result<()>,
+        mut receive: impl FnMut(&mut [u8]) -> Result<[u8; 16]>,
+    ) -> Result<()> {
+        let result = (|| {
+            let b = self.next_batch()?.ok_or("completed coordinator stream")?;
+            if input.len() != b.rows() as usize * self.row_bytes
+                || output.len() != b.rows() as usize * self.return_bytes
+            {
+                return Err("incorrect coordinator payload size".into());
+            }
+            let seq = self.prompt.first + self.prompt.credits.retired;
+            let requests = b.split(seq, self.block, self.row_bytes)?;
+            let replies = b.split(seq, self.block, self.return_bytes)?;
+            let mut sent = 0;
+            for (expected, range) in &replies {
+                while sent < requests.len() {
+                    let Some(frame) = self.prompt.submit()? else {
+                        break;
+                    };
+                    let (header, span) = &requests[sent];
+                    if frame.header(self.block)? != *header {
+                        return Err("coordinator submit order changed".into());
+                    }
+                    send(*header, &input[span.clone()])?;
+                    sent += 1;
+                }
+                let h = receive(&mut output[range.clone()])?;
+                if h != *expected {
+                    return Err("coordinator reply mismatch".into());
+                }
+                self.prompt.collect(self.block, &h)?;
+            }
+            Ok(())
+        })();
+        self.prompt.failed |= result.is_err();
+        result
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use Family::{Flash, Nano};
     use Pipeline::{Auto, Default, Fixed};
+
+    #[test]
+    fn coordinator_width_is_local_and_explicit() {
+        for family in [Nano, Flash] {
+            for frame in [8, 16] {
+                assert_eq!(coordinator_rows(family, frame, 1, None), Ok(frame));
+                for depth in [1, 3, 4, 7, 8, 15, 16, 128, 129] {
+                    for (value, n) in [("64", 64), ("128", 128), ("256", 256)] {
+                        let got = coordinator_rows(family, frame, depth, Some(value));
+                        assert_eq!(
+                            got.ok(),
+                            (family == Nano && frame == 16 && depth <= 128 && depth * 16 >= n)
+                                .then_some(n)
+                        );
+                    }
+                }
+            }
+        }
+        for value in ["", "016", "16", "32", " 64", "064", "+128", "512"] {
+            assert!(coordinator_rows(Nano, 16, 128, Some(value)).is_err());
+        }
+    }
+
+    #[test]
+    fn coordinator_covers_every_frame_and_prefix_once() {
+        for start in [0, 65408, 65520, 1048320] {
+            for rows in 1..=256 {
+                let batch = CoordinatorBatch::new(start, rows, 256, 16).unwrap();
+                let mut end = start;
+                let spans = batch.split(5, 3, 3).unwrap();
+                let back = batch.split(5, 3, 1).unwrap();
+                assert_eq!(spans.len() as u32, rows.div_ceil(16));
+                for (i, (pos, n)) in batch.frames().enumerate() {
+                    assert_eq!(pos, end);
+                    assert_eq!(
+                        spans[i].0,
+                        Frame {
+                            seq: 5 + i as u32,
+                            position: pos,
+                            rows: n
+                        }
+                        .header(3)
+                        .unwrap()
+                    );
+                    assert_eq!(spans[i].0, back[i].0);
+                    assert_eq!(spans[i].1, back[i].1.start * 3..back[i].1.end * 3);
+                    assert_eq!(
+                        back[i].1,
+                        (pos - start) as usize..(pos - start + n) as usize
+                    );
+                    end += n;
+                }
+                assert_eq!(end, start + rows);
+                assert!(batch
+                    .checkpoints()
+                    .eq((start + 1..=end).filter(|x| x % 64 == 0 || *x == end)));
+            }
+        }
+        let b = CoordinatorBatch::new(0, 256, 256, 16).unwrap();
+        assert!(b.split(u32::MAX, 3, 1).is_err());
+        assert!(b.split(0, 3, 1).is_err());
+        assert!(b.split(1, 3, usize::MAX).is_err());
+        assert!(CoordinatorBatch::new(1048570, 7, 64, 16).is_err());
+        assert!(CoordinatorBatch::new(0, 65, 64, 16).is_err());
+        assert!(CoordinatorBatch::new(0, 64, 64, 8).is_err());
+    }
+
+    #[test]
+    fn coordinator_frames_are_credited_and_reassembled_in_order() -> Result<()> {
+        use std::cell::RefCell;
+        use std::collections::VecDeque;
+        let window = negotiate(Nano, 16, Fixed(16), &[FULL], FULL, 2048, 16)?;
+        let d = Nano.config();
+        let stride = d.streams * d.width * 4;
+        for (wide, normalized, confirmed) in [
+            ("256", false, Some(128)),
+            ("64", true, None),
+            ("128", true, Some(128)),
+        ] {
+            let mut coordinator = NanoCoordinator::new(
+                window,
+                128,
+                confirmed,
+                Some(wide),
+                1,
+                273,
+                4096,
+                3,
+                normalized,
+            )?;
+            let queue = RefCell::new(VecDeque::new());
+            let returning = if normalized { d.width * 4 } else { stride };
+            let mut high = 0;
+            let mut seq = 1;
+            while let Some(batch) = coordinator.next_batch()? {
+                let mut request = vec![0; batch.rows() as usize * stride];
+                for (row, data) in request.chunks_mut(stride).enumerate() {
+                    data.fill(((batch.position() as usize + row) % 251) as u8);
+                }
+                let mut result = vec![0; batch.rows() as usize * returning];
+                coordinator.exchange(
+                    &request,
+                    &mut result,
+                    |h, data| {
+                        let frame_rows = (273 - (seq - 1) * 16).min(16);
+                        assert_eq!(
+                            h,
+                            Frame {
+                                seq,
+                                position: (seq - 1) * 16,
+                                rows: frame_rows
+                            }
+                            .header(3)?
+                        );
+                        assert_eq!(data.len(), frame_rows as usize * stride);
+                        let mut q = queue.borrow_mut();
+                        if frame_rows < 16 {
+                            assert!(q.is_empty());
+                        }
+                        q.push_back((
+                            h,
+                            data.chunks(stride)
+                                .flat_map(|r| r[..returning].iter().copied())
+                                .collect::<Vec<_>>(),
+                        ));
+                        high = high.max(q.len());
+                        seq += 1;
+                        Ok(())
+                    },
+                    |dst| {
+                        let (h, data) = queue.borrow_mut().pop_front().unwrap();
+                        dst.copy_from_slice(&data);
+                        Ok(h)
+                    },
+                )?;
+                for (x, y) in request.chunks(stride).zip(result.chunks(returning)) {
+                    assert_eq!(y, &x[..returning]);
+                }
+            }
+            assert_eq!(seq, 19);
+            assert_eq!(
+                high,
+                if confirmed.is_some() {
+                    wide.parse::<usize>().unwrap() / 16
+                } else {
+                    1
+                }
+            );
+            assert!(queue.borrow().is_empty());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn bad_response_or_incomplete_delivery_ends_the_coordinator_stream() -> Result<()> {
+        let w = negotiate(Nano, 16, Fixed(16), &[FULL], FULL, 2048, 16)?;
+        let open = || NanoCoordinator::new(w, 128, Some(128), Some("256"), 42, 1, 4096, 3, false);
+        let x = vec![0; 3 * 3072 * 4];
+        for mode in 0..4 {
+            let mut c = open()?;
+            let mut y = vec![0; x.len() - usize::from(mode == 3)];
+            assert!(c
+                .exchange(
+                    &x,
+                    &mut y,
+                    |_, _| if mode == 0 {
+                        Err("closed".into())
+                    } else {
+                        Ok(())
+                    },
+                    |_| if mode == 1 {
+                        Err("incomplete".into())
+                    } else {
+                        Ok([0; 16])
+                    }
+                )
+                .is_err());
+            assert!(c.next_batch().is_err());
+        }
+        Ok(())
+    }
 
     const FULL: Offer = Offer { v: 1, rows: 2048 };
     const MIB: u64 = 1 << 20;
