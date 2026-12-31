@@ -1,0 +1,126 @@
+// Reorder one entire GGUF matrix into m16n8k32 operand-A fragments.
+// Launch rows*cols/2048 blocks of 128 threads. The host checks the
+// matrix geometry, non-overlapping buffers and packed vector alignment.
+// Each warp writes 16 rows x 32 columns, with scales after all codes.
+.visible .entry retile(
+    .param .u64 raw, .param .u64 packed,
+    .param .u32 cols, .param .u32 rows, .param .u32 format
+) {
+    .reg .b64 src, dst, base0, base8, codes, scales, off;
+    .reg .b32 k, n, fmt, tid, tile, g, t, blocks, band, index, step, count;
+    .reg .b32 a0, a1, a2, a3, b0, b1, b2, b3;
+    .reg .b32 even0, odd0, even8, odd8, w0, w1, w2, w3;
+    .reg .b16 h<8>;
+    .reg .pred q8, owner;
+
+    ld.param.u64 src, [raw];
+    ld.param.u64 dst, [packed];
+    ld.param.u32 k, [cols];
+    ld.param.u32 n, [rows];
+    ld.param.u32 fmt, [format];
+    setp.eq.u32 q8, fmt, 3;
+    mov.u32 tid, %ctaid.x;
+    shl.b32 tid, tid, 7;
+    mov.u32 t, %tid.x;
+    add.u32 tid, tid, t;
+    shr.u32 tile, tid, 5;
+    shr.u32 g, tid, 2;
+    and.b32 g, g, 7;
+    and.b32 t, tid, 3;
+    setp.eq.u32 owner, t, 0;
+
+    // tile = band*blocks + kb. Row 16*band+g starts its kb block
+    // at tile + (15*band+g)*blocks. The other row is eight strides away.
+    shr.u32 blocks, k, 5;
+    div.u32 band, tile, blocks;
+    mad.lo.u32 index, band, 15, g;
+    mad.lo.u32 index, index, blocks, tile;
+    selp.u32 step, 34, 17, q8;
+    mul.wide.u32 off, index, step;
+    add.u64 base0, src, off;
+    shl.b32 index, blocks, 3;
+    mul.wide.u32 off, index, step;
+    add.u64 base8, base0, off;
+
+    // One scale per row. Only t=0 stores the two raw scale fields.
+    mul.lo.u32 count, k, n;
+    mad.lo.u32 index, tile, 16, g;
+    shl.b32 t, t, 2;
+    @q8 bra retile_q8;
+
+    shr.u32 count, count, 1;
+    add.u32 index, index, count;
+    cvt.u64.u32 off, index;
+    add.u64 scales, dst, off;
+    @owner ld.global.u8 a0, [base0];
+    @owner ld.global.u8 b0, [base8];
+    @owner st.global.u8 [scales], a0;
+    @owner st.global.u8 [scales+8], b0;
+
+    // A 17-byte block has no alignment guarantee. Read two quartets.
+    cvt.u64.u32 off, t;
+    add.u64 base0, base0, off;
+    add.u64 base8, base8, off;
+    ld.global.u8 a0, [base0+1];
+    ld.global.u8 a1, [base0+2];
+    ld.global.u8 a2, [base0+3];
+    ld.global.u8 a3, [base0+4];
+    ld.global.u8 b0, [base8+1];
+    ld.global.u8 b1, [base8+2];
+    ld.global.u8 b2, [base8+3];
+    ld.global.u8 b3, [base8+4];
+
+    // Combine bytes 0,2 and 1,3 separately. Place the low nibbles
+    // in bits 0..15 and high nibbles in bits 16..31 of each word.
+    mad.lo.u32 even0, a2, 256, a0;
+    mad.lo.u32 odd0,  a3, 256, a1;
+    mad.lo.u32 even8, b2, 256, b0;
+    mad.lo.u32 odd8,  b3, 256, b1;
+    shl.b32 a0, even0, 12;
+    shl.b32 a1, odd0, 16;
+    shl.b32 a3, odd0, 4;
+    shl.b32 b0, even8, 12;
+    shl.b32 b1, odd8, 16;
+    shl.b32 b3, odd8, 4;
+    or.b32 even0, even0, a0;
+    or.b32 odd0, a1, a3;
+    or.b32 even8, even8, b0;
+    or.b32 odd8, b1, b3;
+    lop3.b32 w0, 0x0f0f0f0f, even0, odd0, 0xca;
+    lop3.b32 w1, 0x0f0f0f0f, even8, odd8, 0xca;
+    mul.wide.u32 off, tid, 8;
+    add.u64 codes, dst, off;
+    st.global.v2.u32 [codes], {w0,w1};
+    ret;
+
+retile_q8:
+    mad.lo.u32 index, index, 2, count;
+    cvt.u64.u32 off, index;
+    add.u64 scales, dst, off;
+    @owner ld.global.b16 h0, [base0];
+    @owner ld.global.b16 h1, [base8];
+    @owner st.global.b16 [scales], h0;
+    @owner st.global.b16 [scales+16], h1;
+
+    // Q8_0 blocks are 34 bytes, so a quartet can be only halfword
+    // aligned. Keep signed bytes unchanged in register order.
+    cvt.u64.u32 off, t;
+    add.u64 base0, base0, off;
+    add.u64 base8, base8, off;
+    ld.global.b16 h0, [base0+2];
+    ld.global.b16 h1, [base0+4];
+    ld.global.b16 h2, [base8+2];
+    ld.global.b16 h3, [base8+4];
+    ld.global.b16 h4, [base0+18];
+    ld.global.b16 h5, [base0+20];
+    ld.global.b16 h6, [base8+18];
+    ld.global.b16 h7, [base8+20];
+    mov.b32 w0, {h0,h1};
+    mov.b32 w1, {h2,h3};
+    mov.b32 w2, {h4,h5};
+    mov.b32 w3, {h6,h7};
+    mul.wide.u32 off, tid, 16;
+    add.u64 codes, dst, off;
+    st.global.v4.u32 [codes], {w0,w1,w2,w3};
+    ret;
+}

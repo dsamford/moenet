@@ -1,0 +1,1239 @@
+//! Device memory is persistent across all tiles, rewinds and replays.
+//! Unsplit stages keep residuals on device. Optional expert paging also
+//! exchanges route IDs and uploads the encoded weights of cache misses.
+use crate::{
+    device_bounds::{bank_chunk, history, reserve},
+    driver::Gpu,
+    lifetime,
+};
+use moenet_reference::Shape;
+use moenet_reference::{
+    binding::Pci,
+    gguf::Gguf,
+    load::{self, Limits},
+    weights::DType,
+    Block, Config, Family, Ffn, MixerKind, Result, Window,
+};
+use serde::Deserialize;
+#[path = "../../attention_bounds.rs"]
+mod attention_bounds;
+#[path = "border.rs"]
+mod border;
+pub(crate) use border::Borders;
+use moenet_reference::border::Message;
+#[path = "draft.rs"]
+pub(crate) mod draft;
+#[path = "draft_weights.rs"]
+mod draft_weights;
+#[path = "../../exchange_bounds.rs"]
+mod exchange_bounds;
+#[cfg(feature = "qualification")]
+#[path = "generate.rs"]
+pub(crate) mod generate;
+#[path = "operators.rs"]
+pub(crate) mod operators;
+#[path = "resident.rs"]
+mod resident;
+#[path = "split.rs"]
+mod split;
+#[allow(clippy::manual_is_multiple_of)]
+#[path = "../../upload_bounds.rs"]
+mod upload_bounds;
+use split::Split;
+use std::collections::{BTreeMap, BTreeSet};
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Card {
+    backend: String,
+    index: usize,
+    product: String,
+    pci: Option<String>,
+    budget_mib: u64,
+    path: Option<String>,
+}
+impl Card {
+    fn budget(&self) -> Result<u64> {
+        self.budget_mib
+            .checked_mul(1 << 20)
+            .filter(|x| *x > 0)
+            .ok_or("invalid device budget".into())
+    }
+    fn open(&self, multi: bool, seen: &mut BTreeSet<Pci>) -> Result<Gpu> {
+        let gpu = Gpu::open(&self.backend, self.index)?;
+        self.check(&gpu, multi, seen)?;
+        Ok(gpu)
+    }
+    fn check(&self, gpu: &Gpu, multi: bool, seen: &mut BTreeSet<Pci>) -> Result<()> {
+        if self.product.is_empty() || self.product != gpu.name() {
+            return Err("physical GPU product mismatch".into());
+        }
+        if let Some(address) = &self.pci {
+            let found = Pci::parse(&gpu.pci().ok_or("device has no PCI binding")?)?;
+            if Pci::parse(address)? != found || !seen.insert(found) {
+                return Err("duplicate or mismatched PCI address".into());
+            }
+        } else if multi {
+            return Err("multi-device plans require explicit physical bindings".into());
+        }
+        if let Some(free) = gpu.free_bytes() {
+            if self.budget()? > free.saturating_sub(2 << 30) {
+                return Err("GPU budget leaves insufficient headroom".into());
+            }
+        }
+        Ok(())
+    }
+}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Stage {
+    pub first: usize,
+    pub end: usize,
+    device: Card,
+    #[serde(default)]
+    transfer: split::Transfer,
+    #[serde(default)]
+    pub helpers: Vec<Helper>,
+    /// GPU slots per unsplit layer or border owner's share. Helpers are static.
+    #[serde(default)]
+    expert_slots: Option<usize>,
+}
+/// A live prefill probe is single use. Only the same backend and ordinal
+/// can consume it. Product, PCI uniqueness and free memory are checked again.
+pub(crate) struct Probe {
+    backend: String,
+    index: usize,
+    gpu: Gpu,
+}
+impl Stage {
+    // An externally supplied remainder can only lower the local budget.
+    // Without that measurement, require a fresh device reading. Engine::open
+    // checks binding and headroom once more before committing any allocation.
+    pub(crate) fn prefill_probe(&self, probe: bool) -> Result<(&str, u64, Option<Probe>)> {
+        let mut budget = self.device.budget()?;
+        let mut live = None;
+        if probe {
+            let gpu = self.device.open(false, &mut BTreeSet::new())?;
+            budget = budget.min(gpu.free_bytes().unwrap_or(0).saturating_sub(2 << 30));
+            live = Some(Probe {
+                backend: self.device.backend.clone(),
+                index: self.device.index,
+                gpu,
+            });
+        }
+        Ok((&self.device.backend, budget, live))
+    }
+
+    pub fn validate_incoming(&self, prev: Option<&Self>) -> Result<()> {
+        if self.transfer == split::Transfer::Peer {
+            let from = prev.ok_or("first stage has no incoming peer")?;
+            if from.device.backend != self.device.backend
+                || !matches!(self.device.backend.as_str(), "cuda" | "hip" | "intel")
+            {
+                return Err("required peer link needs matching native backends".into());
+            }
+        }
+        Ok(())
+    }
+}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Helper {
+    #[serde(default)]
+    transfer: split::Transfer,
+    device: Card,
+    blocks: BTreeMap<usize, Vec<usize>>,
+}
+
+#[derive(Clone, Copy)]
+struct Scratch {
+    residual: u32,
+    x: u32,
+    f: u32,
+    q: u32,
+    out: u32,
+    y: u32,
+    more: u32,
+    hidden: u32,
+    latent: u32,
+    logits: u32,
+    ids: u32,
+    probs: u32,
+    products: u32,
+    combined: u32,
+    codes: u32,
+    scales: u32,
+    groups: u32,
+    mix: u32,
+    mid: u32,
+    norm: u32,
+    attn: [u32; 6],
+    scores: u32,
+    picks: u32,
+    found: u32,
+    partials: u32,
+    partial_words: u32,
+    capacity: u32,
+    slots: u32,
+    columns: u32,
+}
+struct Bank {
+    buffer: u32,
+    first: u32,
+    end: u32,
+}
+struct Matrix {
+    k: u32,
+    n: u32,
+    kind: u32,
+    banks: Vec<Bank>,
+}
+struct Layer {
+    block: Block,
+    split: Option<Split>,
+    resident: Option<resident::Resident>,
+    persistent: [u32; 3],
+    vectors: BTreeMap<&'static str, u32>,
+    matrices: BTreeMap<&'static str, Matrix>,
+}
+struct Layout {
+    words: u32,
+    s: Scratch,
+    layers: Vec<Layer>,
+    state: Vec<(u32, u32)>,
+}
+fn layout(span: std::ops::Range<usize>, family: Family, limits: Limits) -> Result<Layout> {
+    layout_for(span, family, limits, &Borders::default())
+}
+fn layout_for(
+    span: std::ops::Range<usize>,
+    family: Family,
+    limits: Limits,
+    edges: &Borders,
+) -> Result<Layout> {
+    let d = family.config();
+    let r = u32::try_from(limits.max_rows).map_err(|_| "tile too large")?;
+    let (slots, columns) = history(
+        r,
+        u32::try_from(limits.max_rollback).map_err(|_| "rollback")?,
+    )
+    .ok_or("invalid history")?;
+    let (capacity, attention_rows) =
+        crate::device_bounds::context(limits.capacity, r).ok_or("unsupported context or tile")?;
+    let e = d.width as u32;
+    let h = d.rnn_heads as u32;
+    let heads = d.heads as u32;
+    let g = d.index_heads as u32;
+    let l = d.latent as u32;
+    let a = d.expert_width as u32;
+    let j = r * 10;
+    let max_k = r * (10 * a).max(4 * e);
+    let mut cursor = 0;
+    let mut alloc = |n: u32| -> Result<u32> {
+        let (start, end) =
+            reserve(cursor, u64::from(n)).ok_or("GPU arena exceeds 32-bit word index")?;
+        cursor = end;
+        Ok(start)
+    };
+    let group_words = if j > 160 {
+        let (_, scratch, records) =
+            crate::matrix_bounds::grouped_layout(j).ok_or("invalid wide expert layout")?;
+        scratch + records
+    } else {
+        j * 10
+    };
+    let s = Scratch {
+        residual: alloc(r * e * 3)?,
+        x: alloc(r * e)?,
+        f: alloc(r * e)?,
+        q: alloc(r * e)?,
+        out: alloc(r * e)?,
+        y: alloc(r * e)?,
+        more: alloc(r * e)?,
+        hidden: alloc(max_k)?,
+        latent: alloc(r * l)?,
+        logits: alloc(r * 512)?,
+        ids: alloc(j)?,
+        probs: alloc(j)?,
+        combined: alloc(r * l)?,
+        codes: alloc(max_k / 4)?,
+        scales: alloc(max_k / 32)?,
+        groups: alloc(group_words)?,
+        mix: alloc(r * h * 772)?,
+        mid: alloc(r * h * 704)?,
+        norm: alloc(r * e)?,
+        attn: [
+            alloc(r * heads * 256)?,
+            alloc(r * 256)?,
+            alloc(r * 256)?,
+            alloc(r * 128)?,
+            alloc(r * g * 128)?,
+            alloc(r * g)?,
+        ],
+        scores: alloc(attention_rows * heads * 2048)?,
+        picks: alloc(attention_rows * 2048)?,
+        found: alloc(attention_rows * capacity)?,
+        partials: alloc(attention_rows * heads * 32 * 256)?,
+        partial_words: attention_rows * heads * 32 * 256,
+        // Preserve zero-initialized inactive expert slots. The CUDA repacker
+        // borrows the prefix ending before partials during initialization.
+        products: alloc(j * l)?,
+        capacity,
+        slots,
+        columns,
+    };
+    let mut layers = vec![];
+    let mut state = vec![];
+    for id in span.chain(edges.outgoing.iter().map(|s| s.block())) {
+        let block = family.block(id)?;
+        let persistent = if edges.sends(id) {
+            // The next worker owns this block's mixer and rollback state.
+            [0; 3]
+        } else {
+            match block.mixer {
+                MixerKind::Recurrent => {
+                    let ring = alloc(h * 704 * columns)?;
+                    let slot = alloc(h * 64 * 128 * slots)?;
+                    // Initial state at position zero. Convolution explicitly masks
+                    // input before the base, stale later snapshots are inaccessible.
+                    state.push((slot, h * 64 * 128));
+                    [ring, slot, 0]
+                }
+                MixerKind::Attention => [
+                    alloc(capacity * 128)?,
+                    alloc(capacity * 128)?,
+                    alloc(capacity * 64)?,
+                ],
+            }
+        };
+        let mut vectors = BTreeMap::new();
+        for shape in edges.shapes(&d, block)? {
+            if !shape.linear {
+                vectors.insert(shape.name, alloc((shape.k * shape.n * shape.m) as u32)?);
+            }
+        }
+        layers.push(Layer {
+            block,
+            split: None,
+            resident: None,
+            persistent,
+            vectors,
+            matrices: BTreeMap::new(),
+        });
+    }
+    Ok(Layout {
+        words: cursor,
+        s,
+        layers,
+        state,
+    })
+}
+
+// Validate the entire placement and exact device allocations before opening
+// any context. Widened vectors already live in each layer's arena.
+fn plan_segment(
+    stage: &Stage,
+    f: Family,
+    files: &[Gguf],
+    limits: Limits,
+    edges: &Borders,
+) -> Result<(Layout, u64)> {
+    if stage.expert_slots.is_some_and(|n| !(1..=512).contains(&n)) {
+        return Err("expert_slots must be between 1 and 512".into());
+    }
+    edges.check(stage, f)?;
+    if edges.active() && limits.max_rows > 16 {
+        return Err("Flash borders require unjoined batches of at most 16 rows".into());
+    }
+    let extra = usize::from(edges.outgoing.is_some());
+    load::segment_bytes(f, files, stage.first..stage.end + extra, limits)?;
+    let mut splits = Split::prepare(stage, f, edges)?;
+    let scratch = layout(0..0, f, limits)?;
+    let mut owner = layout_for(stage.first..stage.end, f, limits, edges)?;
+    let mut bytes = vec![4 + 4 * u64::from(scratch.words); stage.helpers.len() + 1];
+    bytes[0] = 4 + 4 * u64::from(owner.words);
+    for layer in &mut owner.layers {
+        let b = layer.block.id;
+        layer.split = splits.remove(&b);
+        for t in edges.shapes(&f.config(), layer.block)? {
+            if !t.linear {
+                continue;
+            }
+            let name = format!("blk.{b}.{}", t.name);
+            let file = files
+                .iter()
+                .find(|file| file.tensor_bytes(&name).is_ok())
+                .ok_or("missing planned tensor")?;
+            let size = file.tensor_bytes(&name)?;
+            dtype(file.tensor_shape(&name)?.0)?;
+            if !size.is_multiple_of(t.m as u64) || !(size / t.m as u64).is_multiple_of(4) {
+                return Err("invalid native weight alignment".into());
+            }
+            if t.m == 512 {
+                if let Some(split) = &layer.split {
+                    for (dev, n) in split.shares() {
+                        bytes[dev] = bytes[dev]
+                            .checked_add(size / 512 * n as u64)
+                            .ok_or("helper size overflow")?;
+                    }
+                    continue;
+                }
+                if let Some(n) = stage.expert_slots {
+                    bytes[0] = bytes[0]
+                        .checked_add(size / 512 * n as u64)
+                        .ok_or("paged expert size overflow")?;
+                    continue;
+                }
+            }
+            bytes[0] = bytes[0].checked_add(size).ok_or("segment size overflow")?;
+        }
+    }
+    for (size, card) in bytes
+        .iter()
+        .zip(std::iter::once(&stage.device).chain(stage.helpers.iter().map(|h| &h.device)))
+    {
+        if *size > card.budget()? {
+            return Err("insufficient device budget".into());
+        }
+    }
+    Ok((owner, bytes[0]))
+}
+pub fn preflight(stage: &Stage, f: Family, files: &[Gguf], limits: Limits) -> Result<u64> {
+    border_preflight(stage, f, files, limits, &Borders::default())
+}
+pub(crate) fn border_preflight(
+    stage: &Stage,
+    f: Family,
+    files: &[Gguf],
+    limits: Limits,
+    edges: &Borders,
+) -> Result<u64> {
+    Ok(plan_segment(stage, f, files, limits, edges)?.1)
+}
+fn dtype(t: DType) -> Result<u32> {
+    match t {
+        DType::F32 => Ok(0),
+        DType::F16 => Ok(1),
+        DType::BF16 => Ok(30),
+        DType::Q8_0 => Ok(8),
+        DType::MxFp4 => Ok(39),
+        _ => Err("unsupported native matrix".into()),
+    }
+}
+fn raw(x: &[f32]) -> &[u8] {
+    // SAFETY: binary32 has no padding. The borrowed bytes never escape x.
+    unsafe { std::slice::from_raw_parts(x.as_ptr().cast(), std::mem::size_of_val(x)) }
+}
+// A signless binary32 with all exponent bits set sorts above every
+// finite number. Integer max is associative, so LLVM may vectorize this
+// check without changing the treatment of NaN, infinity or signed zero.
+fn all_finite(x: &[f32]) -> bool {
+    x.iter()
+        .map(|v| v.to_bits() & 0x7fff_ffff)
+        .max()
+        .unwrap_or(0)
+        < 0x7f80_0000
+}
+
+struct Engine {
+    gpu: Gpu,
+    arena: u32,
+    dummy: u32,
+    s: Scratch,
+    ggml: bool,
+    dispatches: u64,
+    matrix: bool,
+}
+impl Engine {
+    fn open(card: &Card, plan: &Layout, multi: bool, pci: &mut BTreeSet<Pci>) -> Result<Self> {
+        Self::open_probed(card, plan, multi, pci, None)
+    }
+    fn open_probed(
+        card: &Card,
+        plan: &Layout,
+        multi: bool,
+        pci: &mut BTreeSet<Pci>,
+        probe: Option<Probe>,
+    ) -> Result<Self> {
+        let mut gpu = match probe {
+            Some(p) if p.backend == card.backend && p.index == card.index => {
+                card.check(&p.gpu, multi, pci)?;
+                p.gpu
+            }
+            Some(_) => return Err("prefill probe device mismatch".into()),
+            None => card.open(multi, pci)?,
+        };
+        eprintln!("rust_gpu,{},{},{}", card.backend, card.index, gpu.name());
+        let matrix = gpu.select_path(card.path.as_deref().unwrap_or("direct"))?;
+        if matrix {
+            let (label, columns, threads) = gpu.matrix_info().ok_or("missing matrix path")?;
+            eprintln!("matrix_path,{label},{columns},{threads}");
+        }
+        let arena = gpu.alloc(plan.words as usize * 4)?;
+        let dummy = gpu.alloc(4)?;
+        Ok(Self {
+            gpu,
+            arena,
+            dummy,
+            s: plan.s,
+            ggml: false,
+            dispatches: 0,
+            matrix,
+        })
+    }
+    fn upload(
+        &mut self,
+        t: &Shape,
+        kind: u32,
+        data: &[u8],
+        subset: Option<&[usize]>,
+    ) -> Result<Matrix> {
+        if t.m == 0
+            || !data.len().is_multiple_of(t.m)
+            || subset.is_some_and(|ids| ids.iter().any(|id| *id >= t.m))
+        {
+            return Err("invalid expert upload extent".into());
+        }
+        let size = data.len() / t.m;
+        let total = u32::try_from(subset.map_or(t.m, <[usize]>::len))
+            .map_err(|_| "oversized matrix count")?;
+        let transfer = resident::Upload::new(self, t, kind, size, false)?;
+        let mut m = Matrix {
+            k: t.k as u32,
+            n: t.n as u32,
+            kind,
+            banks: vec![],
+        };
+        let mut first = 0;
+        while first < total {
+            let (count, n) =
+                bank_chunk(size as u64, total - first, self.gpu.max_allocation() as u64)
+                    .ok_or("unsupported allocation or alignment")?;
+            let end = first + count;
+            let buffer = self.gpu.alloc_weight(n as usize)?;
+            let mut written = 0;
+            let mut upload = |offset: usize, source: &[u8]| -> Result<()> {
+                let next = upload_bounds::bank_advance(n as usize, written, offset, source.len())
+                    .ok_or("non-contiguous weight bank")?;
+                written = transfer.write(self, buffer, n as usize, written, source)?;
+                if written != next {
+                    return Err("weight upload length mismatch".into());
+                }
+                Ok(())
+            };
+            if let Some(ids) = subset {
+                for (i, &id) in ids[first as usize..end as usize].iter().enumerate() {
+                    upload(i * size, &data[id * size..(id + 1) * size])?;
+                }
+            } else {
+                upload(0, &data[first as usize * size..end as usize * size])?;
+            }
+            if written != n as usize {
+                return Err("incomplete weight bank".into());
+            }
+            m.banks.push(Bank { buffer, first, end });
+            first = end;
+        }
+        Ok(m)
+    }
+}
+pub struct Segment {
+    borders: Borders,
+    sender: Option<Layer>,
+    helpers: Vec<Engine>,
+    multi: bool,
+    incoming: split::Transfer,
+    relay_bytes: u64,
+    rollback: u32,
+    ctx: Engine,
+    layers: Vec<Layer>,
+    family: Family,
+    state: Vec<(u32, u32)>,
+    window: Window,
+    max_rows: usize,
+    bytes: u64,
+}
+impl Drop for Segment {
+    fn drop(&mut self) {
+        // Peer drivers order source reuse after DMA. Drain that queue even
+        // on early exit, including owners with no expert helpers.
+        if self.multi {
+            let _ = self.ctx.gpu.finish();
+            for h in &mut self.helpers {
+                let _ = h.gpu.finish();
+            }
+        }
+    }
+}
+impl Segment {
+    /// Exact persistent mixer bytes for RDG3/RDG4. This excludes weights,
+    /// transient buffers and the extra slot in the CPU reference layout.
+    pub(crate) fn state_bytes(&self) -> u64 {
+        let h = self.family.config().rnn_heads as u64;
+        let s = &self.ctx.s;
+        self.layers
+            .iter()
+            .map(|layer| match layer.block.mixer {
+                MixerKind::Attention => 4 * u64::from(s.capacity) * (128 + 128 + 64),
+                MixerKind::Recurrent => {
+                    4 * h * (704 * u64::from(s.columns) + 64 * 128 * u64::from(s.slots))
+                }
+            })
+            .sum()
+    }
+
+    pub fn new(
+        stage: &Stage,
+        f: Family,
+        files: &mut [Gguf],
+        limits: Limits,
+        multi: bool,
+        pci: &mut BTreeSet<Pci>,
+    ) -> Result<Self> {
+        Self::new_probed(
+            stage,
+            f,
+            files,
+            limits,
+            multi,
+            pci,
+            Borders::default(),
+            None,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn new_probed(
+        stage: &Stage,
+        f: Family,
+        files: &mut [Gguf],
+        limits: Limits,
+        multi: bool,
+        pci: &mut BTreeSet<Pci>,
+        borders: Borders,
+        probe: Option<Probe>,
+    ) -> Result<Self> {
+        let d = f.config();
+        let (mut plan, bytes) = plan_segment(stage, f, files, limits, &borders)?;
+        let open = std::time::Instant::now();
+        let mut engines = vec![Engine::open_probed(
+            &stage.device,
+            &plan,
+            multi,
+            pci,
+            probe,
+        )?];
+        let scratch = layout(0..0, f, limits)?;
+        for h in &stage.helpers {
+            engines.push(Engine::open(&h.device, &scratch, true, pci)?);
+        }
+        if borders.active() && engines.iter().any(|engine| !engine.matrix) {
+            return Err("border requires an admitted native matrix path".into());
+        }
+        Engine::admit_helpers(&mut engines, &stage.helpers)?;
+        let ready = std::time::Instant::now();
+        for layer in &mut plan.layers {
+            if layer.block.ffn == Ffn::Routed && layer.split.is_none() {
+                if let Some(slots) = stage.expert_slots {
+                    layer.resident = Some(resident::Resident::new(slots)?);
+                }
+            }
+            for t in borders.shapes(&d, layer.block)? {
+                lifetime::boundary()?;
+                let name = format!("blk.{}.{}", layer.block.id, t.name);
+                let file = files
+                    .iter_mut()
+                    .find(|file| file.tensor_bytes(&name).is_ok())
+                    .ok_or("missing planned tensor")?;
+                if t.m == 512 {
+                    if let Some(pager) = &mut layer.resident {
+                        pager.add(&mut engines[0], file, &name, &t)?;
+                        continue;
+                    }
+                    if let Some(split) = &mut layer.split {
+                        if split.add_paged(&mut engines[0], file, &name, &t)? {
+                            continue;
+                        }
+                    }
+                }
+                let weight = file.load_tensor(&name, limits.max_bytes)?;
+                if weight.shape() != (t.k, t.n, t.m) {
+                    return Err(format!("invalid shape for {name}"));
+                }
+                if !t.linear {
+                    let values = weight.floats()?;
+                    let owner = &mut engines[0];
+                    owner.gpu.write(
+                        owner.arena,
+                        4 * layer.vectors[t.name] as usize,
+                        raw(&values),
+                    )?;
+                    continue;
+                }
+                let kind = dtype(weight.kind())?;
+                let data = weight.encoded();
+                if t.m == 512 {
+                    if let Some(split) = &mut layer.split {
+                        split.upload(&mut engines, &t, kind, data)?;
+                        continue;
+                    }
+                }
+                layer
+                    .matrices
+                    .insert(t.name, engines[0].upload(&t, kind, data, None)?);
+            }
+        }
+        let submitted = std::time::Instant::now();
+        for engine in &mut engines {
+            engine.gpu.finish()?;
+        }
+        eprintln!(
+            "stage_load_ns,{},{},{}",
+            (ready - open).as_nanos(),
+            (submitted - ready).as_nanos(),
+            submitted.elapsed().as_nanos()
+        );
+        #[cfg(feature = "cuda")]
+        for engine in &mut engines {
+            if let Some(device) = engine.gpu.cuda_mut() {
+                device.report_uploads();
+            }
+        }
+        let ctx = engines.remove(0);
+        let rollback = limits.max_rollback as u32;
+        let sender = if borders.outgoing.is_some() {
+            Some(plan.layers.pop().ok_or("missing border route")?)
+        } else {
+            None
+        };
+        Ok(Self {
+            borders,
+            sender,
+            ctx,
+            helpers: engines,
+            multi,
+            incoming: stage.transfer,
+            relay_bytes: 0,
+            rollback,
+            layers: plan.layers,
+            family: f,
+            state: plan.state,
+            window: Window::seek(0, limits.capacity as u32, rollback),
+            max_rows: limits.max_rows,
+            bytes,
+        })
+    }
+
+    pub fn audit(&self) -> Result<()> {
+        if self.relay_bytes != 0 {
+            let direct = if self.incoming == split::Transfer::Peer {
+                self.relay_bytes
+            } else {
+                0
+            };
+            eprintln!(
+                "stage_exchange,first,{},peer_bytes,{direct},staged_bytes,{}",
+                self.layers[0].block.id,
+                self.relay_bytes - direct
+            );
+        }
+        for layer in self.layers.iter().chain(&self.sender) {
+            if let Some(s) = &layer.split {
+                s.audit(layer.block.id);
+            }
+            if let Some(pager) = &layer.resident {
+                pager.audit(layer.block.id);
+            }
+        }
+        if let Some([a, b, c]) = self.ctx.gpu.tile_counts() {
+            eprintln!("cuda_tiles,{a},{b},{c}");
+        }
+        eprintln!(
+            "native_rust_segment,{},{},dispatches,{},device_bytes,{}",
+            self.layers[0].block.id,
+            self.layers.last().unwrap().block.id,
+            self.ctx.dispatches,
+            self.bytes
+        );
+        for (i, h) in self.helpers.iter().enumerate() {
+            if let Some([a, b, c]) = h.gpu.tile_counts() {
+                eprintln!("cuda_helper_tiles,{i},{a},{b},{c}");
+            }
+            eprintln!("native_rust_helper,{i},dispatches,{}", h.dispatches);
+        }
+        Ok(())
+    }
+    pub fn reset(&mut self) -> Result<()> {
+        self.ctx.gpu.finish()?;
+        for &(offset, n) in &self.state {
+            self.ctx.gpu.write(
+                self.ctx.arena,
+                offset as usize * 4,
+                &vec![0; n as usize * 4],
+            )?;
+        }
+        self.window = Window::seek(0, self.window.capacity, self.rollback);
+        Ok(())
+    }
+    pub fn rollback(&mut self, pos: usize) -> Result<()> {
+        if !self
+            .window
+            .rewind(u32::try_from(pos).map_err(|_| "position overflow")?)
+        {
+            return Err("rollback exceeds window".into());
+        }
+        Ok(())
+    }
+    fn residual(&self) -> (u32, usize) {
+        (self.ctx.arena, 4 * self.ctx.s.residual as usize)
+    }
+
+    fn peer_from(&mut self, src: &mut Self, bytes: usize) -> Result<bool> {
+        let to = self.residual();
+        let from = src.residual();
+        self.ctx
+            .gpu
+            .try_peer_copy(to, &mut src.ctx.gpu, from, bytes)
+    }
+
+    fn submit_check(&mut self, rows: usize, stride: usize) -> Result<()> {
+        self.ctx.op(
+            "resid_check",
+            rows as u32,
+            &[self.ctx.s.residual, self.ctx.s.logits, stride as u32],
+        )?;
+        self.ctx.gpu.flush()
+    }
+
+    fn status(&mut self, rows: usize) -> Result<Vec<u8>> {
+        let mut flags = vec![0xff; rows * 4];
+        self.ctx
+            .gpu
+            .read_output(self.ctx.arena, self.ctx.s.logits as usize * 4, &mut flags)?;
+        Ok(flags)
+    }
+
+    // Probe the actual directed path, including bit preservation and the
+    // finite-value reduction. Only dead scratch is touched before the first
+    // upload. A queue error or incorrect bytes always abort admission.
+    fn probe(&mut self, src: &mut Self) -> Result<bool> {
+        let marker: Vec<_> = [
+            0x8000_0000u32,
+            1,
+            0x007f_ffff,
+            0x7f7f_ffff,
+            0x7f80_0000,
+            0xff80_0000,
+            0x7f80_0001,
+            0,
+        ]
+        .into_iter()
+        .flat_map(u32::to_le_bytes)
+        .collect();
+        let (a, x) = src.residual();
+        let (b, y) = self.residual();
+        let mut received = [0; 32];
+        src.ctx.gpu.write(a, x, &marker)?;
+        self.ctx.gpu.write(b, y, &received)?;
+        if !self.peer_from(src, marker.len())? {
+            return Ok(false);
+        }
+        src.submit_check(2, 4)?;
+        self.ctx.gpu.read_output(b, y, &mut received)?;
+        if received != marker.as_slice() || src.status(2)? != [0, 0, 0, 0, 3, 0, 0, 0] {
+            return Err("peer residual probe failed".into());
+        }
+        Ok(true)
+    }
+
+    fn resolve(
+        policy: split::Transfer,
+        probe: impl FnOnce() -> Result<bool>,
+    ) -> Result<split::Transfer> {
+        use split::Transfer::*;
+        match policy {
+            Staged => Ok(Staged),
+            _ if probe()? => Ok(Peer),
+            Peer => Err("required stage peer transfer unavailable".into()),
+            Auto => Ok(Staged),
+        }
+    }
+
+    pub fn connect(stages: &mut [Self]) -> Result<()> {
+        let (mut src, tail) = stages.split_first_mut().ok_or("missing stage")?;
+        for dst in tail {
+            lifetime::boundary()?;
+            if src.family != dst.family || src.max_rows != dst.max_rows {
+                return Err("incompatible residual geometry".into());
+            }
+            dst.incoming = Self::resolve(dst.incoming, || dst.probe(src))?;
+            src = dst;
+        }
+        Ok(())
+    }
+
+    fn run_layers(
+        &mut self,
+        pos: usize,
+        rows: usize,
+        mut incoming: Option<&Message>,
+    ) -> Result<()> {
+        let d = self.family.config();
+        for layer in &self.layers {
+            lifetime::boundary()?;
+            self.ctx.block(
+                layer,
+                &d,
+                pos as u32,
+                rows as u32,
+                &mut self.helpers,
+                incoming.take(),
+            )?;
+        }
+        Ok(())
+    }
+
+    fn download(&mut self, words: usize) -> Result<Vec<f32>> {
+        self.ctx.read_floats(self.ctx.s.residual, words)
+    }
+}
+
+impl Engine {
+    fn read_floats(&mut self, base: u32, words: usize) -> Result<Vec<f32>> {
+        let mut out = vec![f32::NAN; words];
+        // SAFETY: every f32 bit pattern is valid and padding-free. The
+        // transfer borrows the vector exclusively until read finishes.
+        let dst = unsafe { std::slice::from_raw_parts_mut(out.as_mut_ptr().cast(), words * 4) };
+        self.gpu.read_output(self.arena, base as usize * 4, dst)?;
+        #[cfg(target_endian = "big")]
+        for v in &mut out {
+            *v = f32::from_bits(v.to_bits().swap_bytes());
+        }
+        if !all_finite(&out) {
+            return Err("nonfinite GPU output".into());
+        }
+        Ok(out)
+    }
+}
+
+impl Segment {
+    #[cfg(feature = "qualification")]
+    #[allow(dead_code)] // one-block comparison binary
+    pub fn decode(&mut self, pos: usize, input: &[f32]) -> Result<Vec<f32>> {
+        Self::pipeline(std::slice::from_mut(self), pos, input)
+    }
+
+    pub fn pipeline(stages: &mut [Self], pos: usize, input: &[f32]) -> Result<Vec<f32>> {
+        if stages.iter().any(|stage| stage.borders.active()) {
+            return Err("border pipeline requires a framed exchange".into());
+        }
+        Ok(Self::border_pipeline(stages, pos, input, None)?.0)
+    }
+
+    pub(crate) fn border_pipeline(
+        stages: &mut [Self],
+        pos: usize,
+        input: &[f32],
+        incoming: Option<&Message>,
+    ) -> Result<(Vec<f32>, Option<Message>)> {
+        let family = stages.first().ok_or("missing stage")?.family;
+        let d = family.config();
+        let stride = d.width * d.streams;
+        let rows = input.len() / stride;
+        if !input.len().is_multiple_of(stride)
+            || rows == 0
+            || stages.iter().any(|s| {
+                s.family != family
+                    || rows > s.max_rows
+                    || pos != s.window.end as usize
+                    || rows > (s.window.capacity - s.window.end) as usize
+            })
+            || !all_finite(input)
+        {
+            return Err("invalid device input or cursor".into());
+        }
+        // Reject a missing, malformed or misplaced message before modifying
+        // any persistent state. Only the first and last local cards can
+        // participate in an inter-worker border exchange.
+        for (i, stage) in stages.iter().enumerate() {
+            stage
+                .borders
+                .check_position(i == 0, i + 1 == stages.len())?;
+        }
+        stages[0].borders.check_message(rows, incoming)?;
+        let bytes = std::mem::size_of_val(input);
+        let (mut src, tail) = stages.split_first_mut().ok_or("missing stage")?;
+        let (arena, offset) = src.residual();
+        src.ctx.gpu.write(arena, offset, raw(input))?;
+        src.run_layers(pos, rows, incoming)?;
+        for dst in tail {
+            lifetime::boundary()?;
+            match dst.incoming {
+                split::Transfer::Peer => {
+                    if !dst.peer_from(src, bytes)? {
+                        return Err("admitted peer link disappeared".into());
+                    }
+                    // The source can inspect its residual while the receiver
+                    // runs. Never publish or relay the result on failure.
+                    src.submit_check(rows, stride)?;
+                    dst.run_layers(pos, rows, None)?;
+                    if src.status(rows)?.iter().any(|&b| b != 0) {
+                        return Err("nonfinite intermediate residual".into());
+                    }
+                }
+                split::Transfer::Staged => {
+                    let host = src.download(input.len())?;
+                    let (arena, offset) = dst.residual();
+                    dst.ctx.gpu.write(arena, offset, raw(&host))?;
+                    dst.run_layers(pos, rows, None)?;
+                }
+                split::Transfer::Auto => return Err("stage link was not admitted".into()),
+            }
+            dst.relay_bytes += bytes as u64;
+            src = dst;
+        }
+        let outgoing = match (&src.borders.outgoing, &src.sender) {
+            (Some(session), Some(sender)) => {
+                lifetime::boundary()?;
+                Some(src.ctx.send_border(sender, &d, rows as u32, session)?)
+            }
+            (None, None) => None,
+            _ => return Err("inconsistent sender layer".into()),
+        };
+        let result = src.download(input.len())?;
+        for stage in stages {
+            if !stage.window.append(pos as u32, rows as u32) {
+                return Err("inconsistent stage cursor".into());
+            }
+        }
+        Ok((result, outgoing))
+    }
+}
+
+#[path = "graph.rs"]
+mod graph;
+
+#[cfg(test)]
+mod tests {
+    use super::{all_finite, layout, Family, Limits};
+
+    #[test]
+    fn incoming_policy_only_falls_back_on_unsupported_links() {
+        use super::{split::Transfer::*, Segment};
+        assert_eq!(Segment::resolve(Staged, || panic!()), Ok(Staged));
+        assert_eq!(Segment::resolve(Auto, || Ok(false)), Ok(Staged));
+        assert!(Segment::resolve(Peer, || Ok(false)).is_err());
+        for requested in [Auto, Peer] {
+            assert_eq!(Segment::resolve(requested, || Ok(true)), Ok(Peer));
+            assert!(Segment::resolve(requested, || Err("queue failed".into())).is_err());
+        }
+    }
+
+    #[test]
+    fn required_incoming_peer_needs_a_matching_predecessor() {
+        use super::{split::Transfer, Stage};
+        let stage = |backend, transfer| {
+            serde_json::from_value::<Stage>(serde_json::json!({
+                "first": 1, "end": 2, "transfer": transfer,
+                "device": {"backend": backend, "index": 0, "product": "GPU", "budget_mib": 512}
+            }))
+        };
+        for backend in ["cuda", "hip", "intel"] {
+            let mut dest = stage(backend, "peer").unwrap();
+            let mut src = stage(backend, "auto").unwrap();
+            src.first = 0;
+            src.end = 1;
+            assert!(dest.validate_incoming(None).is_err());
+            assert!(dest.validate_incoming(Some(&src)).is_ok());
+            src.device.backend = "metal".into();
+            assert!(dest.validate_incoming(Some(&src)).is_err());
+            dest.transfer = Transfer::Auto;
+            assert!(dest.validate_incoming(Some(&src)).is_ok());
+        }
+        assert!(stage("cuda", "unsupported").is_err());
+    }
+
+    // Covers all DPAS row counts, both packed weight layouts, unaligned
+    // tails and tiny CUDA grids. The direct control is on the same GPU.
+    #[test]
+    #[ignore = "requires idle native matrix GPU"]
+    fn native_projection_tails() -> super::Result<()> {
+        use super::{raw, Engine, Gpu, Shape};
+        let backend =
+            std::env::var("MOENET_TEST_BACKEND").map_err(|_| "set MOENET_TEST_BACKEND")?;
+        let index = std::env::var("MOENET_TEST_DEVICE")
+            .unwrap_or_else(|_| "0".into())
+            .parse()
+            .map_err(|_| "invalid device")?;
+        let mut gpu = Gpu::open(&backend, index)?;
+        if !gpu.select_path("auto")? {
+            return Err("requires native matrix path".into());
+        }
+        let plan = layout(
+            0..0,
+            Family::Nano,
+            Limits {
+                capacity: 4096,
+                max_rows: 16,
+                max_rollback: 7,
+                max_bytes: u64::MAX,
+            },
+        )?;
+        let s = plan.s;
+        let arena = gpu.alloc(plan.words as usize * 4)?;
+        let dummy = gpu.alloc(4)?;
+        let mut e = Engine {
+            gpu,
+            arena,
+            dummy,
+            s,
+            ggml: false,
+            dispatches: 0,
+            matrix: false,
+        };
+        let x: Vec<_> = (0..16 * 128)
+            .map(|i| ((i * 137 % 89) as f32 - 38.0) / 32.0)
+            .collect();
+        let guard = [0xa5; 16 * 128 * 4];
+        for n in [72, 77, 80] {
+            let shape = Shape {
+                name: "tail",
+                k: 128,
+                n,
+                m: 1,
+                linear: true,
+            };
+            for (kind, block) in [(8, 34), (39, 17)] {
+                let mut bytes: Vec<u8> = (0..4 * n * block)
+                    .map(|i| (i * 193 + i / 31) as u8)
+                    .collect();
+                for (i, b) in bytes.chunks_exact_mut(block).enumerate() {
+                    if kind == 8 {
+                        b[..2].copy_from_slice(&(0x3000u16 + (i % 101) as u16).to_le_bytes());
+                    } else {
+                        b[0] = 121 + (i % 7) as u8;
+                    }
+                }
+                e.matrix = false;
+                let direct = e.upload(&shape, kind, &bytes, None)?;
+                e.matrix = true;
+                let matrix = e.upload(&shape, kind, &bytes, None)?;
+                e.gpu.write(arena, s.latent as usize * 4, raw(&x))?;
+                for rows in 1..=9 {
+                    let mut reference = guard;
+                    let mut actual = guard;
+                    for (use_matrix, m, out) in [
+                        (false, &direct, &mut reference),
+                        (true, &matrix, &mut actual),
+                    ] {
+                        e.matrix = use_matrix;
+                        e.gpu.write(arena, s.products as usize * 4, &guard)?;
+                        e.project(m, s.latent, s.products, 128, rows, 0, false)?;
+                        e.gpu.read(arena, s.products as usize * 4, out)?;
+                    }
+                    assert_eq!(
+                        actual.iter().zip(reference).position(|(&a, b)| a != b),
+                        None,
+                        "kind={kind} n={n} rows={rows}"
+                    );
+                    for (i, v) in actual.chunks_exact(4).enumerate() {
+                        assert_eq!(v == [0xa5; 4], i / 128 >= rows as usize || i % 128 >= n);
+                    }
+                }
+            }
+        }
+        e.gpu.finish()?;
+        if let Some(tiles) = e.gpu.tile_counts() {
+            assert_eq!(tiles.iter().sum::<u64>(), 54);
+            eprintln!("cuda_tiles,{},{},{}", tiles[0], tiles[1], tiles[2]);
+        }
+        // Validate the live GPU sort independently of projection values.
+        // Reuse the arena without clearing across a shrinking sequence, so
+        // any leaked record counts would activate jobs from an earlier run.
+        let (_, scratch, records) = crate::matrix_bounds::grouped_layout(40960).unwrap();
+        e.s.ids = 0;
+        e.s.groups = 40960;
+        e.arena = e.gpu.alloc((40960 + scratch + records) as usize * 4)?;
+        for rows in [4096, 2048, 1024, 513, 512, 257, 128, 64, 33, 17] {
+            let jobs = rows * 10;
+            let limit = crate::matrix_bounds::grouped_limit(jobs, 512).unwrap();
+            for pattern in 0..4 {
+                let mut bins = vec![Vec::new(); 512];
+                let mut ids = Vec::new();
+                for j in 0..jobs {
+                    let expert = match pattern {
+                        0 => (j * 173) % 512,
+                        1 => j % 10,
+                        2 if j % 5 == 0 => (j * 199) % 512,
+                        _ => u32::MAX,
+                    };
+                    ids.extend_from_slice(&expert.to_le_bytes());
+                    if expert < 512 {
+                        bins[expert as usize].push(j);
+                    }
+                }
+                e.gpu.write(e.arena, 0, &ids)?;
+                e.group(rows)?;
+                let mut output = vec![0; limit as usize * 40];
+                e.gpu.read(e.arena, e.s.groups as usize * 4, &mut output)?;
+                let mut records = output.chunks_exact(40);
+                for (id, bin) in bins.iter().enumerate() {
+                    for expected in bin.chunks(8) {
+                        let mut record = records
+                            .next()
+                            .unwrap()
+                            .chunks_exact(4)
+                            .map(|v| u32::from_le_bytes(v.try_into().unwrap()));
+                        assert_eq!(record.next(), Some(id as u32));
+                        assert_eq!(record.next(), Some(expected.len() as u32));
+                        assert!(record.take(expected.len()).eq(expected.iter().copied()));
+                    }
+                }
+                assert!(records.all(|v| v[4..8] == [0; 4]));
+            }
+        }
+        e.gpu.finish()?;
+        Ok(())
+    }
+
+    #[test]
+    fn upload_prefix_never_covers_inactive_products_or_state() {
+        for family in [Family::Nano, Family::Flash] {
+            for max_rows in 1..=16 {
+                let plan = layout(
+                    0..1,
+                    family,
+                    Limits {
+                        capacity: 4096,
+                        max_rows,
+                        max_rollback: 7,
+                        max_bytes: u64::MAX,
+                    },
+                )
+                .unwrap();
+                let s = plan.s;
+                assert!(s.products >= s.partials);
+                let end = s.products + (max_rows * 10 * family.config().latent) as u32;
+                for layer in plan.layers {
+                    assert!(layer.persistent.iter().all(|&x| x == 0 || x >= end));
+                    assert!(layer.vectors.values().all(|&x| x >= end));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn finite_reduction_matches_ieee_for_every_exponent_and_tail() {
+        for exp in 0..=255 {
+            for sign_and_fraction in [0, 1, 0x7f_ffff, 0x8000_0000, 0x8040_0001, 0x807f_ffff] {
+                let mut x = [f32::MIN; 33];
+                let v = f32::from_bits(exp << 23 | sign_and_fraction);
+                for i in [0, 15, 31, 32] {
+                    x[i] = v;
+                    assert_eq!(all_finite(&x), v.is_finite());
+                    x[i] = -0.;
+                }
+            }
+        }
+    }
+}

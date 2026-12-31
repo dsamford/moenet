@@ -1,0 +1,355 @@
+use super::{
+    queue,
+    wire::{Action, Reader},
+    *,
+};
+use std::{
+    io::Cursor,
+    sync::{Arc, Mutex},
+};
+
+pub(super) fn settings() -> Settings {
+    Settings {
+        block: 3,
+        capacity: 1048576,
+        tile: 16,
+        rollback: 7,
+        cross_batch: false,
+        prompt: 64,
+        marks: false,
+        stride: 3,
+        cap: 64,
+        timing: false,
+        flags: 0,
+    }
+}
+
+pub(super) fn message(seq: u32, pos: u32, rows: u32) -> Vec<u8> {
+    let (tag, packed) = if pos < 65536 {
+        (0x3147534d, pos << 16 | rows)
+    } else {
+        (0x3247534d, pos << 6 | (rows - 1))
+    };
+    let mut b = words([tag, seq, 3, packed]);
+    for k in 0..rows * 3 {
+        b.extend(((seq * 100 + k) as f32).to_le_bytes());
+    }
+    b
+}
+fn words(a: [u32; 4]) -> Vec<u8> {
+    a.into_iter().flat_map(u32::to_le_bytes).collect()
+}
+
+#[derive(Clone, Default)]
+struct Capture(Arc<Mutex<Vec<u8>>>);
+impl Write for Capture {
+    fn write(&mut self, b: &[u8]) -> io::Result<usize> {
+        self.0.lock().unwrap().extend(b);
+        Ok(b.len())
+    }
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+#[test]
+fn readiness_keeps_original_tile_and_layer_count() {
+    let s = settings();
+    let h = s.ready(Family::Flash, 3, 0xabcd12345678);
+    assert_eq!(&h[..16], words([0x34474452, 3, 1048576, 7 << 16 | 16 << 8]));
+    assert_eq!(
+        u64::from_le_bytes(h[16..].try_into().unwrap()),
+        0xabcd12345678
+    );
+    let old = Settings {
+        tile: 8,
+        rollback: 3,
+        cross_batch: true,
+        ..s
+    };
+    assert_eq!(
+        &old.ready(Family::Nano, 4, 0)[..16],
+        words([0x33474452, 4, 1048576, 4])
+    );
+}
+
+#[test]
+fn admission_shrinks_to_real_arena_and_propagates_baseline_failures() {
+    let mut calls = vec![];
+    assert_eq!(
+        fit(1024, 16, |w| {
+            calls.push(w);
+            if w > 128 {
+                Err("arena".into())
+            } else {
+                Ok(123)
+            }
+        })
+        .unwrap(),
+        (128, 123)
+    );
+    assert_eq!(calls, [1024, 512, 256, 128]);
+    assert_eq!(fit(32, 16, |_| Err("OOM".into())), Err("OOM".into()));
+}
+
+#[test]
+fn reject_invalid_shapes_and_inconsistent_plans() {
+    for (family, end, files) in [("nano", 5, 1), ("flash", 4, 3)] {
+        let mut v = serde_json::json!({"family":family,"shards":vec![serde_json::json!({"file":"a","sha256":"b"});files],
+            "stage":{"first":3,"end":end,"device":{"backend":"cuda","index":0,"product":"GPU","budget_mib":9000}},
+            "capacity":4096,"rows":16,"rollback":7,"prompt_tokens":2048,
+            "prefillWindowRows":2048,"depth":"auto","available_bytes":1u64<<36,"peers":[{"v":1,"rows":1024}]});
+        let negotiate = |v: serde_json::Value| {
+            serde_json::from_value::<Admission>(v)
+                .unwrap()
+                .negotiate(2048)
+        };
+        let (_, w, _, n) = negotiate(v.clone()).unwrap();
+        assert_eq!((w.depth, n), (64, end - 3));
+        for (key, bad) in [
+            ("capacity", 4097),
+            ("rows", 64),
+            ("rollback", 9),
+            ("prompt_tokens", 4097),
+        ] {
+            let mut other = v.clone();
+            other[key] = bad.into();
+            assert!(negotiate(other).is_err());
+        }
+        v["stream_marks"] = true.into();
+        assert!(negotiate(v).is_err());
+    }
+}
+
+#[test]
+fn strict_sequence_window_finiteness_and_truncation() {
+    let first = message(1, 0, 16);
+    for bad in [
+        message(1, 16, 16),
+        message(2, 17, 1),
+        message(2, 8, 3),
+        message(2, 16, 17),
+        words([0x3247534d, 2, 3, 16 << 6]),
+        words([0x3147534d, 2, 3, 16 << 16]),
+        words([0x3147534d, 2, 4, 16 << 16 | 1]),
+        vec![1],
+        words([0x3147534d, 2, 3, 16 << 16 | 1]),
+        {
+            let mut b = message(2, 16, 1);
+            b[16..20].copy_from_slice(&f32::NAN.to_le_bytes());
+            b
+        },
+    ] {
+        let mut reader = Reader::new(Cursor::new([first.clone(), bad].concat()), settings());
+        assert!(reader.next(vec![]).unwrap().is_some());
+        assert!(reader.next(vec![]).is_err());
+    }
+}
+
+#[test]
+fn long_positions_and_context_overrun() {
+    let mut bytes = Vec::new();
+    for k in 0..4097 {
+        bytes.extend(message(k + 1, k * 16, 16));
+    }
+    let mut reader = Reader::new(
+        Cursor::new(bytes),
+        Settings {
+            capacity: 65536,
+            ..settings()
+        },
+    );
+    for _ in 0..4096 {
+        assert!(reader.next(vec![]).unwrap().is_some());
+    }
+    assert!(reader.next(vec![]).is_err());
+    let mut bytes = Vec::new();
+    for k in 0..4097 {
+        bytes.extend(message(k + 1, k * 16, 16));
+    }
+    let mut reader = Reader::new(Cursor::new(bytes), settings());
+    for k in 0..4097 {
+        assert_eq!(reader.next(vec![]).unwrap().unwrap().pos, 16 * k);
+    }
+}
+
+#[test]
+fn data_control_and_resident_boundaries_keep_replies_ordered() {
+    let s = Settings {
+        marks: true,
+        prompt: 0,
+        ..settings()
+    };
+    let mut stream = Vec::new();
+    let mut expected = Vec::new();
+    let start = |len| words([0x31535845, 1, len, 0]);
+    let end = || words([0x31535845, 2, 0, 0]);
+    for (i, (p, n)) in [
+        (0, 16),
+        (0, 16),
+        (16, 16),
+        (32, 3),
+        (35, 16),
+        (44, 7),
+        (0, 16),
+        (16, 16),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        if i == 1 {
+            stream.extend(start(35));
+        }
+        if i == 6 {
+            stream.extend(end());
+            stream.extend(start(32));
+        }
+        let frame = message(i as u32 + 1, p, n);
+        stream.extend(&frame);
+        expected.extend(frame);
+    }
+    stream.extend(end());
+    let output = Capture::default();
+    let mut calls = vec![];
+    queue::run(
+        s,
+        8,
+        Cursor::new(stream),
+        output.clone(),
+        |action, pos, input| {
+            calls.push((action, pos, input.len() / 3));
+            Ok(input.to_vec())
+        },
+    )
+    .unwrap();
+    assert_eq!(expected, *output.0.lock().unwrap());
+    assert_eq!(calls.iter().filter(|c| c.0 == Action::Reset).count(), 3);
+    assert_eq!(calls[0], (Action::Reset, 0, 16));
+    assert!(calls.contains(&(Action::Append, 32, 3)));
+    assert!(calls.contains(&(Action::Append, 35, 16)));
+    assert!(calls.contains(&(Action::Rewind, 44, 7)));
+    assert!(calls.iter().all(|c| c.2 <= 32));
+}
+
+#[test]
+fn rejected_draft_ends_eligibility_and_failure_stops_work() {
+    let input = [message(1, 0, 16), message(2, 15, 16), message(3, 31, 16)].concat();
+    let mut r = Reader::new(Cursor::new(&input), settings());
+    assert!(r.next(vec![]).unwrap().unwrap().join);
+    assert!(!r.next(vec![]).unwrap().unwrap().join);
+    assert!(!r.next(vec![]).unwrap().unwrap().join);
+    let mut calls = 0;
+    assert!(queue::run(
+        settings(),
+        4,
+        Cursor::new(input),
+        Capture::default(),
+        |_, _, _| {
+            calls += 1;
+            Err("poisoned".into())
+        }
+    )
+    .is_err());
+    assert_eq!(calls, 1);
+}
+
+#[test]
+fn no_lookahead_through_unmarked_or_ambiguous_streams() {
+    let s = Settings {
+        marks: true,
+        prompt: 0,
+        ..settings()
+    };
+    for marks in [vec![[2, 0]], vec![[1, 16], [1, 16]], vec![[1, 128]]] {
+        let payload: Vec<u8> = marks
+            .into_iter()
+            .flat_map(|[kind, n]| words([0x31535845, kind, n, 0]))
+            .collect();
+        assert!(Reader::new(Cursor::new(payload), s).next(vec![]).is_err());
+    }
+    let mut r = Reader::new(Cursor::new(message(1, 0, 16)), s);
+    assert!(!r.next(vec![]).unwrap().unwrap().join);
+}
+
+#[test]
+fn rust_sender_and_resident_worker_drain_before_next_request() {
+    use std::{
+        io::Read,
+        sync::mpsc::{sync_channel, Receiver, SyncSender},
+        time::Duration,
+    };
+    struct Sink(SyncSender<Vec<u8>>);
+    impl Write for Sink {
+        fn write(&mut self, b: &[u8]) -> io::Result<usize> {
+            self.0.send(b.to_vec()).unwrap();
+            Ok(b.len())
+        }
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+    struct Source(Receiver<Vec<u8>>, Cursor<Vec<u8>>);
+    impl Read for Source {
+        fn read(&mut self, bytes: &mut [u8]) -> io::Result<usize> {
+            if self.1.position() == self.1.get_ref().len() as u64 {
+                match self.0.recv_timeout(Duration::from_secs(5)) {
+                    Ok(v) => self.1 = Cursor::new(v),
+                    Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => return Ok(0),
+                    Err(_) => return Err(io::ErrorKind::TimedOut.into()),
+                }
+            }
+            self.1.read(bytes)
+        }
+    }
+    for (family, tile, cap) in [
+        (Family::Nano, 16, 64),
+        (Family::Flash, 16, 128),
+        (Family::Flash, 8, 8),
+    ] {
+        let s = Settings {
+            marks: true,
+            prompt: 0,
+            tile,
+            cap,
+            ..settings()
+        };
+        let local = Offer { v: 1, rows: 2048 };
+        let window =
+            prefill::negotiate(family, tile, Pipeline::Fixed(16), &[local], local, 2048, 16)
+                .unwrap();
+        window.check_decoder(tile, 16, 2048).unwrap();
+        let (tx, rx) = sync_channel(32);
+        let (out, reply) = sync_channel(32);
+        let job = std::thread::spawn(move || {
+            queue::run(
+                s,
+                window.depth,
+                Source(rx, Cursor::default()),
+                Sink(out),
+                |_, _, x| Ok(x.to_vec()),
+            )
+        });
+        let mut first = 1;
+        for n in [2065, 64, 35] {
+            let mut p = prefill::Prompt::new(window, cap, Some(cap), first, n, 4096).unwrap();
+            tx.send(words([0x31535845, 1, n, 0])).unwrap();
+            while !p.complete() {
+                while let Some(f) = p.submit().unwrap() {
+                    let mut data = f.header(s.block).unwrap().to_vec();
+                    data.extend_from_slice(&message(f.seq, f.position, f.rows)[16..]);
+                    tx.send(data).unwrap();
+                }
+                let h = reply.recv_timeout(Duration::from_secs(5)).unwrap();
+                let payload = reply.recv_timeout(Duration::from_secs(5)).unwrap();
+                let f = p
+                    .collect(s.block, h.as_slice().try_into().unwrap())
+                    .unwrap();
+                assert_eq!(payload, message(f.seq, f.position, f.rows)[16..]);
+                first += 1;
+            }
+            tx.send(words([0x31535845, 2, n, 0])).unwrap();
+        }
+        drop(tx);
+        job.join().unwrap().unwrap();
+    }
+}

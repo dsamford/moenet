@@ -1,0 +1,277 @@
+use super::*;
+
+#[test]
+fn waves_cover_each_job_once_and_reuse_all_active_hits() -> Result<()> {
+    for slots in [1, 7, 10, 27, 128, 511, 512] {
+        let mut cache = Cache::new(slots)?;
+        let mut pairs = vec![ABSENT; slots];
+        for rows in [1usize, 16, 17, 256, 512, 3, 1] {
+            let ids: Vec<_> = (0..rows * 10)
+                .map(|j| ((j * 197 + j / 71 + rows) % 512) as u32)
+                .collect();
+            let expected: BTreeSet<_> = ids.iter().copied().collect();
+            let misses = expected.iter().filter(|id| !pairs.contains(id)).count();
+            let mut filled = BTreeSet::new();
+            let mut products = vec![None; ids.len()];
+            let before = cache.waves;
+            cache.submit(&ids, |uploads, mapped| {
+                for &(id, slot) in uploads {
+                    assert!(filled.insert(id));
+                    pairs[slot as usize] = id as u32;
+                }
+                for (j, bytes) in mapped.chunks_exact(4).enumerate() {
+                    let slot = u32::from_le_bytes(bytes.try_into().unwrap());
+                    if slot != ABSENT {
+                        assert!(products[j].replace(pairs[slot as usize]).is_none());
+                    }
+                }
+                Ok(())
+            })?;
+            assert_eq!(products, ids.iter().map(|&v| Some(v)).collect::<Vec<_>>());
+            assert_eq!(pairs, cache.tags);
+            assert_eq!(misses, filled.len());
+            assert_eq!(cache.waves - before, expected.len().div_ceil(slots) as u64);
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn invalid_ids_fail_before_upload_and_partial_pairs_are_invalidated() -> Result<()> {
+    assert!(Cache::new(0).is_err() && Cache::new(513).is_err());
+    let mut cache = Cache::new(2)?;
+    cache.submit(&[0, 1, 0], |_, _| Ok(()))?;
+    cache.submit(&[2], |fills, _| {
+        assert_eq!(fills.len(), 1);
+        Ok(())
+    })?;
+    assert!(cache.tags.contains(&0) && cache.tags.contains(&2));
+    for bad in [&[][..], &[1, 512], &[3, ABSENT]] {
+        assert!(cache.submit(bad, |_, _| panic!()).is_err());
+    }
+    assert_eq!(cache.clock, 4);
+    assert!(cache
+        .submit(&[0, 3], |_, _| Err("down upload".into()))
+        .is_err());
+    assert_eq!(cache.tags, [ABSENT, ABSENT]);
+    cache.submit(&[0, 3], |fills, _| {
+        assert_eq!(fills.len(), 2);
+        Ok(())
+    })?;
+    assert_eq!(upload_bounds::wave_slot(0, 1, &[0, 3]), None);
+    assert_eq!(upload_bounds::wave_slot(0, ABSENT, &[0, 3]), Some(ABSENT));
+    Ok(())
+}
+
+#[test]
+fn runtime_pack_is_disjoint_from_all_live_ffn_buffers() -> Result<()> {
+    for f in [Family::Nano, Family::Flash] {
+        for max_rows in [1, 16, 17, 256, 512] {
+            let s = layout(
+                0..0,
+                f,
+                Limits {
+                    capacity: 1048576,
+                    max_rows,
+                    max_rollback: 7,
+                    max_bytes: u64::MAX,
+                },
+            )?
+            .s;
+            let room = upload_bounds::paging_room(s.partials, s.partial_words, s.products).unwrap();
+            assert_eq!(
+                upload_bounds::paging_room(s.partials, s.partial_words + 1, s.products),
+                None
+            );
+            let d = f.config();
+            for (base, width) in [
+                (s.residual, d.width * 3),
+                (s.y, d.width),
+                (s.latent, d.latent),
+                (s.ids, 10),
+                (s.probs, 10),
+                (s.hidden, d.expert_width * 10),
+            ] {
+                assert!(base as usize + width * max_rows <= s.partials as usize);
+            }
+            assert!(room >= d.expert_width / 32 * 544);
+            assert!(s.partials as usize * 4 + room <= s.products as usize * 4);
+        }
+    }
+    Ok(())
+}
+
+/// Small real GGUF file with independent up/down banks and nontrivial
+/// per-expert data. Test the production bank reader after the directory
+/// has been dropped, including a later hit and forced evictions.
+fn fixture(kind: u32) -> Result<(Gguf, std::path::PathBuf)> {
+    use std::io::Write;
+    let root = std::env::var_os("MOENET_TEST_DIR")
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(std::env::temp_dir);
+    let path = root.join(format!(
+        "moenet-resident-{}-{:?}-{kind}.gguf",
+        std::process::id(),
+        std::thread::current().id()
+    ));
+    let mut bytes = b"GGUF".to_vec();
+    bytes.extend(3u32.to_le_bytes());
+    bytes.extend(2u64.to_le_bytes());
+    bytes.extend(0u64.to_le_bytes());
+    let block = match kind {
+        39 => 17,
+        8 => 34,
+        _ => 64,
+    };
+    let size = 512 * 64 * 2 * block;
+    for (index, name) in [UP, DOWN].into_iter().enumerate() {
+        bytes.extend((name.len() as u64).to_le_bytes());
+        bytes.extend(name.as_bytes());
+        bytes.extend(3u32.to_le_bytes());
+        for dim in [64u64, 64, 512] {
+            bytes.extend(dim.to_le_bytes());
+        }
+        bytes.extend(kind.to_le_bytes());
+        bytes.extend(((size * index) as u64).to_le_bytes());
+    }
+    let start = bytes.len().next_multiple_of(32);
+    bytes.resize(start + 2 * size, 0);
+    let mut seed = 937u32;
+    for chunk in bytes[start..].chunks_exact_mut(block) {
+        for b in chunk.iter_mut() {
+            seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+            *b = (seed >> 24) as u8;
+        }
+        match kind {
+            39 => chunk[0] = 121 + (chunk[0] % 4),
+            8 => chunk[..2].copy_from_slice(&0x2000u16.to_le_bytes()),
+            _ => {
+                for v in chunk.chunks_exact_mut(2) {
+                    v[1] = 0x28 | (v[1] & 0x83);
+                }
+            }
+        }
+    }
+    let mut file = std::fs::File::create_new(&path).map_err(|e| e.to_string())?;
+    file.write_all(&bytes).map_err(|e| e.to_string())?;
+    drop(file);
+    #[cfg(windows)]
+    let gguf = Gguf::open_mapped(&path)?;
+    #[cfg(not(windows))]
+    let gguf = Gguf::open(&path)?;
+    Ok((gguf, path))
+}
+
+#[test]
+fn paged_source_matches_eager_encoded_bytes() -> Result<()> {
+    for kind in [8, 39, 1] {
+        let (mut file, path) = fixture(kind)?;
+        let full = file.load_tensor(UP, u64::MAX)?;
+        let bank = file.device_bank(UP)?;
+        drop(file);
+        let size = full.encoded().len() / 512;
+        let mut scratch = Vec::new();
+        for i in [511, 13, 0, 121, 511] {
+            assert_eq!(
+                bank.encoded(i, &mut scratch)?,
+                &full.encoded()[i * size..(i + 1) * size]
+            );
+        }
+        assert!(bank.encoded(512, &mut scratch).is_err());
+        drop((bank, full));
+        std::fs::remove_file(path).map_err(|e| e.to_string())?;
+    }
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires an available native GPU"]
+fn native_resident_experts() -> Result<()> {
+    let backend = std::env::var("MOENET_TEST_BACKEND").unwrap_or_else(|_| "cuda".into());
+    let index = std::env::var("MOENET_TEST_DEVICE")
+        .unwrap_or_else(|_| "0".into())
+        .parse()
+        .map_err(|_| "invalid ordinal")?;
+    let mut gpu = Gpu::open(&backend, index)?;
+    let accelerated = gpu.select_path("auto")?;
+    eprintln!(
+        "resident experts on {} accelerated={accelerated}",
+        gpu.name()
+    );
+    let plan = layout(
+        0..0,
+        Family::Nano,
+        Limits {
+            capacity: 4096,
+            max_rows: 17,
+            max_rollback: 7,
+            max_bytes: u64::MAX,
+        },
+    )?;
+    let s = plan.s;
+    let arena = gpu.alloc(plan.words as usize * 4)?;
+    let dummy = gpu.alloc(4)?;
+    let mut e = Engine {
+        gpu,
+        arena,
+        dummy,
+        s,
+        ggml: false,
+        dispatches: 0,
+        matrix: false,
+    };
+    for kind in [8, 39, 1] {
+        let (mut file, path) = fixture(kind)?;
+        for matrix in [false, true] {
+            if matrix && !accelerated {
+                continue;
+            }
+            e.matrix = matrix;
+            let mut pager = Resident::new(11)?;
+            let mut full = Vec::new();
+            for name in [UP, DOWN] {
+                let shape = Shape {
+                    name,
+                    k: 64,
+                    n: 64,
+                    m: 512,
+                    linear: true,
+                };
+                pager.add(&mut e, &file, name, &shape)?;
+                full.push(e.upload(
+                    &shape,
+                    kind,
+                    file.load_tensor(name, u64::MAX)?.encoded(),
+                    None,
+                )?);
+            }
+            for rows in [1u32, 1, 16, 17, 3] {
+                let ids: Vec<_> = (0..rows * 10)
+                    .flat_map(|j| ((j * 37 + 503) % if rows == 1 { 512 } else { 29 }).to_le_bytes())
+                    .collect();
+                let latent: Vec<_> = (0..rows * 64)
+                    .map(|i| ((i * 137 % 89) as f32 - 38.0) / 32.0)
+                    .collect();
+                e.gpu.write(arena, s.latent as usize * 4, raw(&latent))?;
+                e.gpu.write(arena, s.ids as usize * 4, &ids)?;
+                e.experts(&full[0], &full[1], rows)?;
+                let mut expected = vec![0; rows as usize * 10 * 64 * 4];
+                e.gpu
+                    .read_output(arena, s.products as usize * 4, &mut expected)?;
+                assert!(expected.iter().any(|&v| v != 0));
+                let mut actual = vec![0xa5; expected.len()];
+                e.gpu.write(arena, s.products as usize * 4, &actual)?;
+                pager.run(&mut e, rows)?;
+                e.gpu
+                    .read_output(arena, s.products as usize * 4, &mut actual)?;
+                if let Some(i) = actual.iter().zip(&expected).position(|(a, b)| a != b) {
+                    panic!("kind={kind} matrix={matrix} rows={rows} mismatch at byte {i}");
+                }
+            }
+            assert!(pager.cache.borrow().hits >= 10);
+        }
+        drop(file);
+        std::fs::remove_file(path).map_err(|e| e.to_string())?;
+    }
+    e.gpu.finish()
+}
