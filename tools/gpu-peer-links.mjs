@@ -208,6 +208,8 @@ export async function introduceMachines(machines,{formatOf,sessionId=newPeerSess
       if(b.enabled&&(adjacent||candidate(a)&&candidate(b))) eligible.push({a,b,adjacent});
     }
   }
+  // Pairs that dialed each other over IPv4 and didn't meet.
+  const apart=new Set();
   const reasons=new Map(),links=[],able=[...new Set(eligible.flatMap(({a,b})=>[a,b]))],known=new Map();
   const talk=async(m,message)=>{try {return await m.talk({session:sessionId,...message});} catch {m.enabled=false;return undefined;}};
   if(able.length>1) await Promise.all(able.map(async m=>{
@@ -231,10 +233,19 @@ export async function introduceMachines(machines,{formatOf,sessionId=newPeerSess
     } catch {reasons.set(both(a.id,b.id),'refused');return;}
     const rates=[a.up,a.down,b.up,b.down].filter(Number.isFinite);
     reasons.delete(both(a.id,b.id));
+    apart.delete(both(a.id,b.id));
     links.push({ids:[a.id,b.id],rttMs:x.rttMs,link:kind,mbps:Math.max(kind==='local'?localMbps:0,rates.length?Math.min(...rates):0)||undefined,format,
       ...(network&&{network})});
   };
-  const good=(x,y)=>x?.ok===true&&y?.ok===true&&Number.isFinite(x.rttMs)&&x.rttMs>=0&&x.rttMs===y.rttMs;
+  // A refusal from either end is final for this pair. A timeout on
+  // another path must never replace it or schedule another introduction.
+  const settled=(a,b,x,y)=>{
+    if(x?.reason==='refused'||y?.reason==='refused') reasons.set(both(a.id,b.id),'refused');
+    else if(x?.ok===true&&y?.ok===true&&Number.isFinite(x.rttMs)&&x.rttMs>=0&&x.rttMs===y.rttMs)
+      joined(a,b,x,y);
+    else return false;
+    return true;
+  };
   // Sends each machine its part of a list of [machine, entry], all at once.
   const spread=async(kind,entries)=>{
     const asks=new Map();
@@ -245,11 +256,21 @@ export async function introduceMachines(machines,{formatOf,sessionId=newPeerSess
   // Keep both endpoints and the IPv4 observation and dial together. Otherwise
   // a port could be stale by the time its peer receives the introduction.
   for(const group of introductionRounds(pairs)) await connect(group.pairs);
-  async function connect(rest) {
+  // A busy machine can miss its few seconds, and the pair would stay on the relay for the
+  // whole session. Once all others are done, such a pair tries again: over IPv4 from new
+  // ports, and both directions of an address that an owner named. A wrong certificate doesn't.
+  const missed=pairs.filter(p=>{
+    const key=both(...p.map(m=>m.id)),why=reasons.get(key);
+    return why!=='refused'&&(apart.has(key)||why==='unreachable'&&p.some(m=>known.get(m.id).address));
+  });
+  const again=new Set(apart);
+  for(const group of introductionRounds(missed)) await connect(group.pairs,[4],again);
+  async function connect(rest,families=[6,4],only) {
     // Two machines dial each other at the same moment. First over IPv6, where only
     // firewalls are in the way, then over IPv4.
-    for(const family of [6,4]) {
-      const able=rest.filter(p=>p.every(m=>known.get(m.id).broker&&(family===4||known.get(m.id).ipv6)));
+    for(const family of families) {
+      const able=rest.filter(p=>p.every(m=>known.get(m.id).broker&&(family===4||known.get(m.id).ipv6))&&
+        (!only||only.has(both(...p.map(m=>m.id)))));
       if(!able.length) continue;
       const said=(await spread('prepare',able.flatMap(([a,b])=>[[a,{id:b.id,family}],[b,{id:a.id,family}]])))('ports');
       const entries=[],tried=[];
@@ -261,6 +282,7 @@ export async function introduceMachines(machines,{formatOf,sessionId=newPeerSess
         if(!near&&[x,y].some(z=>isPrivate(z.seen.host))) continue;
         const slow=Math.max(a.rttMs||0,b.rttMs||0),wait=m=>Math.min(2000,(slow-(m.rttMs||0))/2),at=z=>near?z.own:z.seen;
         tried.push([a,b]);
+        if(family===4) apart.add(both(a.id,b.id));
         entries.push([a,{id:b.id,certificate:known.get(b.id).certificate,address:at(y),client:true,delayMs:wait(a),near}],
           [b,{id:a.id,certificate:known.get(a.id).certificate,address:at(x),client:false,delayMs:wait(b),near}]);
       }
@@ -268,8 +290,8 @@ export async function introduceMachines(machines,{formatOf,sessionId=newPeerSess
       const result=(await spread('meet',entries))('links'),done=new Set();
       for(const [a,b] of tried) {
         const x=result(a,b),y=result(b,a);
-        if(good(x,y)) {joined(a,b,x,y);done.add(both(a.id,b.id));}
-        else reasons.set(both(a.id,b.id),[x,y].find(z=>z?.reason==='refused')?.reason??[x,y].find(z=>relayReasons.includes(z?.reason))?.reason??'unreachable');
+        if(settled(a,b,x,y)) done.add(both(a.id,b.id));
+        else reasons.set(both(a.id,b.id),[x,y].find(z=>relayReasons.includes(z?.reason))?.reason??'unreachable');
       }
       rest=rest.filter(([a,b])=>!done.has(both(a.id,b.id)));
     }
@@ -287,9 +309,8 @@ export async function introduceMachines(machines,{formatOf,sessionId=newPeerSess
       const next=[];
       for(const [from,to] of tries) {
         const a=said(from,to),b=said(to,from),key=both(from.id,to.id);
-        if(good(a,b)) joined(from,to,a,b);
-        else {
-          reasons.set(key,[a,b].some(x=>x?.reason==='refused')?'refused':'unreachable');
+        if(!settled(from,to,a,b)) {
+          reasons.set(key,'unreachable');
           next.push([to,from]);
         }
       }
