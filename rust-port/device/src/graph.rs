@@ -496,6 +496,36 @@ impl Engine {
         }
         Ok(())
     }
+    /// Four products of s.x as one matrix. Each output is dense at its own
+    /// place, with the column ends given in the order of the matrix.
+    fn project_joined(
+        &mut self,
+        m: &Matrix,
+        rows: u32,
+        ends: [u32; 4],
+        dst: [u32; 4],
+    ) -> Result<()> {
+        let s = self.s;
+        if ends[3] != m.n || ends.iter().any(|n| !n.is_multiple_of(16)) || !ends.is_sorted() {
+            return Err("joined projection layout mismatch".into());
+        }
+        let reuse = rows > 16 && self.gpu.gfx1201(r9700::REUSE);
+        let groups = crate::matrix_bounds::packed_grid(m.n, rows, reuse)
+            .ok_or("invalid packed Q8 extent")?;
+        let blocks = rows * (m.k / 32);
+        self.op(
+            "pack_codes",
+            blocks.div_ceil(8),
+            &[s.x, s.codes, s.scales, blocks],
+        )?;
+        let mut p = [0; 28];
+        p[..7].copy_from_slice(&[s.x, 0, s.codes, s.scales, m.k, m.n, 0]);
+        p[13] = rows;
+        p[19] = if reuse { 32 } else { 16 };
+        p[20..24].copy_from_slice(&ends);
+        p[24..].copy_from_slice(&dst);
+        self.launch("amd_dense_joined", groups, 128, m.banks[0].buffer, &p)
+    }
     fn recurrent(
         &mut self,
         l: &Layer,
@@ -508,25 +538,26 @@ impl Engine {
         let v = &l.vectors;
         let h = d.rnn_heads as u32;
         let stride = h * 772;
-        let mut off = 0;
-        let pieces = [
-            "attn_q.weight",
-            "attn_k.weight",
-            "attn_v.weight",
-            "attn_gate.weight",
-            "ssm_alpha.weight",
-            "ssm_beta.weight",
-        ]
-        .map(|name| {
-            let m = &l.matrices[name];
-            let dst = s.mix + off;
-            off += m.n;
-            (m, dst)
-        });
-        if off != stride {
-            return Err("recurrent projection layout mismatch".into());
+        if let Some(m) = &l.joined {
+            // The six outputs of a row are adjacent. One matrix with all
+            // columns writes the same words with the same arithmetic.
+            if m.n != stride {
+                return Err("joined projection layout mismatch".into());
+            }
+            self.project(m, s.x, s.mix, stride, rows, 0, false)?;
+        } else {
+            let mut off = 0;
+            let pieces = RECURRENT_MIXER.map(|name| {
+                let m = &l.matrices[name];
+                let dst = s.mix + off;
+                off += m.n;
+                (m, dst)
+            });
+            if off != stride {
+                return Err("recurrent projection layout mismatch".into());
+            }
+            self.mixer(&pieces, rows, stride)?;
         }
-        self.mixer(&pieces, rows, stride)?;
         let p = [
             s.mix,
             l.persistent[0],
@@ -624,14 +655,17 @@ impl Engine {
         let e = d.width as u32;
         let [q, k, value, ik, iq, iw] = s.attn;
         let [kc, vc, ic] = l.persistent;
-        let pieces = [
-            ("attn_q.weight", q),
-            ("attn_k.weight", k),
-            ("attn_v.weight", value),
-            ("indexer.attn_k.weight", ik),
-        ]
-        .map(|(name, dst)| (&l.matrices[name], dst));
-        self.mixer(&pieces[usize::from(commit_only)..], rows, 0)?;
+        if let Some(m) = &l.joined {
+            let ends = [h * 256, h * 256 + 256, h * 256 + 512, h * 256 + 640];
+            self.project_joined(m, rows, ends, [q, k, value, ik])?;
+        } else {
+            let mut i = 0;
+            let pieces = ATTENTION_MIXER.map(|name| {
+                i += 1;
+                (&l.matrices[name], s.attn[i - 1])
+            });
+            self.mixer(&pieces[usize::from(commit_only)..], rows, 0)?;
+        }
         let held = pos + rows;
         let top = 2048;
         let chunks = held.min(top).div_ceil(64);

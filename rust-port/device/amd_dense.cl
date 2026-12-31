@@ -31,8 +31,8 @@ static inline __attribute__((always_inline)) float8 amd_dense_step(
 // Four wave32s per workgroup cover 64 columns. At p[19] == 32 a wave
 // keeps a second 16-row accumulator, sharing both weight fragments and
 // their scale. All lanes take the same branch, even on a partial tile.
-MN_ENTRY void amd_dense(__global uint *a, __global const uint *w, mn_parameters params) {
-    __private const uint *p = params.words;
+static inline __attribute__((always_inline)) void amd_dense_run(
+    __global uint *a, __global const uint *w, __private const uint *p, uint joined) {
     uint tid = MN_LANE, gid = (uint)get_group_id(0);
     uint lane = tid & 31u, part = lane >> 4, col = lane & 15u;
     uint tiles = (p[5] + 63u) / 64u;
@@ -63,19 +63,36 @@ MN_ENTRY void amd_dense(__global uint *a, __global const uint *w, mn_parameters 
         }
     }
 
-    uint dst = p[1] + panel * 16u + col;
+    uint column = panel * 16u + col, dst = p[1] + column, stride = p[6];
+    if (joined) {
+        // p[20..23] are the exclusive column ends of up to four outputs,
+        // p[24..27] their dense destinations. No panel crosses an end.
+        uint i = 0u, start = 0u;
+        while (i < 3u && column >= p[20u + i]) { start = p[20u + i]; ++i; }
+        stride = p[20u + i] - start;
+        dst = p[24u + i] + column - start;
+    }
 #pragma unroll
     for (uint i = 0u; i < 8u; ++i) {
         uint row = first + part * 8u + i;
         if (row < rows) {
             float value = p[12] == 0u ? acc0[i] : mn_act(acc0[i]);
-            a[dst + row * p[6]] = as_uint(value);
+            a[dst + row * stride] = as_uint(value);
         }
         if (paired && row + 16u < rows) {
             float value = p[12] == 0u ? acc1[i] : mn_act(acc1[i]);
-            a[dst + (row + 16u) * p[6]] = as_uint(value);
+            a[dst + (row + 16u) * stride] = as_uint(value);
         }
     }
+}
+
+MN_ENTRY void amd_dense(__global uint *a, __global const uint *w, mn_parameters params) {
+    amd_dense_run(a, w, params.words, 0u);
+}
+
+// Four products of one input, packed as adjacent columns of one matrix.
+MN_ENTRY void amd_dense_joined(__global uint *a, __global const uint *w, mn_parameters params) {
+    amd_dense_run(a, w, params.words, 1u);
 }
 
 // One wave for 16 vocabulary columns. Put even verification rows in
