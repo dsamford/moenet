@@ -91,3 +91,47 @@ test('what a session holds is measured once per load and never exceeds the card'
   assert.equal(split(),100);
   assert.equal(memory.unloaded({layerCounts:[4]},[{id:'x',freeBytes:7}],[undefined])[0],7,'nothing of ours on this card');
 });
+
+// A resident pool lists its idle cards too, and that list can change between requests.
+const spare=(id,bus)=>({id,pci:'0000:'+bus+':00.0',freeBytes:GiB,totalBytes:32*GiB,layerMs:1,worker});
+const active=[31,31,31].map((n,i)=>({...card(i,n*GiB),totalBytes:32*GiB,pci:'0000:0'+(i+1)+':00.0',worker,layerMs:1,...(i&&{id:'Vulkan'+i})}));
+const small=(devices)=>({...pair([0,0,0]),devices});
+const held=(old,gap=0)=>old.active.map(d=>({...d,freeBytes:d.freeBytes-d.estimatedVramBytes-gap}));
+for(const [name,first,second] of [
+  ['a spare that appears ahead of an active card',c=>c,c=>[c[0],c[1],spare('Vulkan0','09'),c[2]]],
+  ['a spare that goes away',c=>[c[0],c[1],spare('Vulkan0','09'),c[2]],c=>c],
+  ['a spare that changes its place',c=>[c[0],spare('Vulkan0','09'),c[1],c[2]],c=>[c[0],c[1],c[2],spare('Vulkan0','09')]],
+  ['active cards that change places',c=>[c[0],c[1],spare('Vulkan0','09'),c[2]],c=>[c[0],c[2],c[1],spare('Vulkan0','09')]]
+]) test('resident memory follows the card, not its place in the list: '+name,()=>{
+  const old=planInventory(small(active)),memory=new ResidentMemory(),loaded=held(old);
+  assert.equal(old.active.length,3);
+  assert.equal(planInventory(small(first(loaded)),old,true,memory).moved,false);
+  const {plan,active:now}=planInventory(small(second(loaded)),old,true,memory);
+  assert.deepEqual([...now].map(d=>[d.pci,d.freeBytes]).sort(),active.map(d=>[d.pci,d.freeBytes]).sort());
+  assert.equal(plan.layerCounts.reduce((a,b)=>a+b),28);
+});
+
+test('a spare with little free memory beside two active cards keeps the 14/14 layout',()=>{
+  const two=[active[0],{...active[1],id:'Vulkan2'}],old=planInventory(small(two)),memory=new ResidentMemory(),loaded=held(old,-300*MiB);
+  assert.deepEqual(old.plan.layerCounts,[14,14]);
+  for(const list of [loaded,[loaded[0],spare('Vulkan1','09'),loaded[1]],[loaded[0],loaded[1],spare('Vulkan3','09')],loaded])
+    assert.equal(planInventory(small(list),old,true,memory).moved,false);
+});
+
+test('two loads confirm each other only on the same cards',()=>{
+  const memory=new ResidentMemory(),d=(id,pci,extra)=>({id,pci,freeBytes:100,estimatedVramBytes:20,...extra});
+  const one=d('Vulkan0','a'),two=d('Vulkan0','b');
+  const load=(placed,order=placed)=>memory.unloaded({layerCounts:[2,2]},order.map(c=>({id:c?.id??'spare',freeBytes:50})),order,placed);
+  assert.deepEqual(load([one,two]),[70,70]);
+  // The second card is the same Vulkan number on another machine. Order and spares don't matter.
+  assert.deepEqual(load([one,two],[two,undefined,one]),[100,50,100]);
+  assert.deepEqual(load([one,d('Vulkan0','c')]),[70,70],'another card in the same place');
+  assert.deepEqual(load([d('Vulkan0','a',{machine:'x'}),two]),[70,70],'the same address on another machine');
+});
+
+test('an active card that the first review misses is measured when it is back',()=>{
+  const memory=new ResidentMemory(),plan={layerCounts:[2,2]},[a,b]=['a','b'].map(pci=>({id:pci,pci,freeBytes:100,estimatedVramBytes:60}));
+  const free=(...list)=>memory.unloaded(plan,list.map(c=>({id:c.id,freeBytes:50})),list,[a,b]);
+  assert.deepEqual(free(a),[100]);
+  assert.deepEqual(free(b,a),[100,100]);
+});

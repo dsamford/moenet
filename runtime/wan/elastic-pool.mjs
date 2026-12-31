@@ -94,7 +94,7 @@ export function planInventory(options,previous,resident=false,memory=new Residen
   let {devices}=options;
   if(resident&&previous) {
     const loaded=devices.map((d,i)=>previous.active.find((a,j)=>(i===0)===(j===0)&&same(a,d)));
-    const available=memory.unloaded(previous.plan,devices,loaded);
+    const available=memory.unloaded(previous.plan,devices,loaded,previous.active);
     devices=devices.map((d,i)=>loaded[i]?{...d,freeBytes:available[i]}:d);
   }
   const plan=chooseElastic({...options,devices,previous:previous?.plan});
