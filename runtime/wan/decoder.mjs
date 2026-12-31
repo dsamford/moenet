@@ -394,7 +394,9 @@ export async function openDecoder(file,threads,cluster,head,inputs=prompts,conte
   }
   async function close(){
     child.stdin.end();
-    const t=setTimeout(()=>child.kill(),3000);
+    // The Flash CUDA decoder can take over three seconds to release the
+    // spine and MTP on a 5090, even with long-prefix warm-up disabled.
+    const t=setTimeout(()=>child.kill(),flashBin&&cuda?10000:3000);
     try{await closed;}finally{clearTimeout(t);}
   }
   try {
