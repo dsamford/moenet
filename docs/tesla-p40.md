@@ -1,7 +1,10 @@
 # NVIDIA Tesla P40 as a worker
 
-> **Compiled, never run on a P40.** The code below passed only on newer cards. Nothing here promises that the card works
+> **Linux: compiled, never run on a P40.** The code below passed only on newer cards. Nothing here promises that the card works
 > or how fast it is, until somebody has sent the output of the test.
+>
+> **Windows: theoretically supported, but untested.** The source is the same, but no such card has run it on Windows. In the
+> card's usual driver mode we expect only the self-test to run, and no moenet session: see [Windows driver modes](#windows-driver-modes).
 
 The P40 is a Pascal card (chip GP102, compute capability 6.1, `sm_61`) with 24 GB. It has no matrix units, but one instruction for
 four int8 products, `dp4a`. moenet uses that in its path `dot`. The path `baseline` needs no special instruction and is slower.
@@ -33,7 +36,7 @@ reference and is busy for most of the time.
 With several cards: `./test.sh 1` tests the second one that the self-test lists. `THREADS=4 ./test.sh` leaves processor threads
 free.
 
-**Windows.** There is no finished package yet. Build it once from the repository folder, then run the test:
+**Windows, theoretically supported but untested.** The test needs a build from the repository folder, on this or another PC:
 
 ~~~powershell
 powershell -ExecutionPolicy Bypass -File runtime\backend\cuda\build.ps1 -Out C:\moenet-p40 -Legacy
@@ -76,10 +79,24 @@ Nano model with 16 rows, without the first layers and the draft model:
 The last layers of the model take up to 0.6 GiB more. At first use moenet runs the full self-test by itself and
 admits the card only after a pass.
 
+## Windows driver modes
+
+`nvidia-smi --query-gpu=name,driver_model.current --format=csv` shows the mode. The self-test needs only CUDA. The launcher lists cards
+through Vulkan, which belongs to the graphics driver, so a session needs both.
+
+| Mode | Self-test | moenet session |
+|---|---|---|
+| TCC, the usual mode of a Tesla card | should run | we expect none: no Vulkan device |
+| MCDM, `nvidia-smi -i 0 -dm 2` as administrator, then restart | should run | we expect none either: this mode is for computing only |
+| WDDM, `nvidia-smi -i 0 -dm 0` as administrator, then restart | should run | should start, if Vulkan lists the card |
+
+Owners report that `-dm 0` answers `Not Supported` on a Tesla card, and that NVIDIA wants a vGPU (GRID) licence for that mode. We don't
+recommend registry changes: they have made cards disappear. **So for a session, use Linux on that computer for now.** Nobody has tried any
+row of this table with moenet. Check with `.\moenet.cmd inventory`: the card must be under `devices`, not only under `native`.
+
 ## Limits
 
-- The launcher finds cards through Vulkan. In **TCC mode** on Windows we expect no Vulkan device, so the self-test would run and a moenet
-  session would not. Not tried.
+- On Windows a session needs a driver mode with Vulkan: see [Windows driver modes](#windows-driver-modes).
 - `sm_61` code cannot run on newer cards. We ran the driver's translation of the same intermediate code (PTX) on an RTX 4090.
   It passed the self-test at small and full size, with the layer shapes of Nano and Flash, on both paths. At full size every printed
   result equals that of the CUDA 13 library. The warp test found no violation, and errors planted in the source were found. One

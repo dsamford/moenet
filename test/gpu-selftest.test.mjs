@@ -226,3 +226,19 @@ test('a request keeps both results: native cards tested before connecting, Vulka
     [{...native,tested:'known'},{...vulkan,tested:'here'}]);
   assert.throws(()=>sameWorkers([native],[{...native,path:'matrix'}]),/changed since/);
 });
+
+test('every start names a card of the second CUDA library as never tested, on Windows as only theoretically supported',async t=>{
+  const file=await store(t),card={id:'Vulkan0',name:'Tesla P40',pci:'0000:01:00.0',pciId:'10de:1b38',backend:'cuda',library:'cuda_legacy',arch:'sm_61',path:'dot',
+    driver:'CUDA 13.0',sha256:{worker:hash('a'),library:hash('b')}};
+  const start=async(platform,w=card)=>{
+    const lines=[];
+    await testCards([w],file,{platform,test:async()=>146,files:async()=>({check:hash('c'),reference:hash('d')}),driver:async()=>'system',log:l=>lines.push(l)});
+    return lines;
+  };
+  assert.match((await start('win32'))[0],/^Vulkan0 \(Tesla P40\): .*theoretically supported on Windows, but untested/);
+  const again=await start('win32'); // passed here before, so only the note is left
+  assert.deepEqual([again.length,/theoretically/.test(again[0])],[1,true]);
+  assert.match((await start('linux'))[0],/compiled, but never run on a real one/);
+  const {library,...ordinary}=card;
+  assert.deepEqual(await start('win32',ordinary),[]);
+});

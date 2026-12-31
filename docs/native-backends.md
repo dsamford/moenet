@@ -311,7 +311,7 @@ States: **tested** on that card, **path tested** (the same path ran correctly on
 | RDNA1 gfx1010 | none | **none** | not listed | baseline | path tested |
 | Vega 20 gfx906 | none | yes (`sdot4`) | not listed | dot, dot-wave, baseline | compiled only. [Guide](mi50.md) |
 | CDNA gfx908, 90a, 942, 950 | MFMA | yes (`sdot4`) | ROCm | dot, baseline | compiled only |
-| CUDA Pascal sm_61 (Tesla P40) | none | yes (`dp4a`) | CUDA up to 12.9 | dot, baseline | compiled, **never run on a P40**. [Guide](tesla-p40.md) |
+| CUDA Pascal sm_61 (Tesla P40) | none | yes (`dp4a`) | CUDA up to 12.9 | dot, baseline | Linux: compiled, **never run on a P40**. Windows: theoretically supported, but untested. [Guide](tesla-p40.md) |
 | CUDA Volta sm_70, Turing sm_75 | none for int8 at this shape | yes (`dp4a`) | CUDA up to 12.9, Turing also 13 | dot, baseline | compiled only, through the PTX for sm_61. Never run |
 | CUDA Ampere sm_80, sm_86 | tensor cores, int8 (`mma` 16x8x32) | yes (`dp4a`) | CUDA | matrix, dot, baseline | path tested: its code and the PTX ran on an RTX 4090. No Ampere card |
 | CUDA Ada sm_89 | tensor cores, int8 (`mma` 16x8x32) | yes (`dp4a`) | CUDA | matrix, dot, baseline | tested on an RTX 4090, see "CUDA backend" |

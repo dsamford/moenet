@@ -31,6 +31,14 @@ const cards=[
 // other site knows a worker's chip but not its card, and must reserve the same.
 const reserves={intel_gpu_bmg_g21:512,intel_gpu_bmg_g31:512},defaultReserve=768;
 
+// Said at every start on a card of the second CUDA library. Remove the Linux line
+// after a real card's result, the Windows line only after one on Windows.
+export function supportNote({library},platform=process.platform) {
+  if(library!=='cuda_legacy') return;
+  return platform==='win32'?'NVIDIA cards before Ampere are theoretically supported on Windows, but untested: no such card has run this there. See docs/tesla-p40.md':
+    'The code for NVIDIA cards before Ampere was compiled, but never run on a real one. See docs/tesla-p40.md';
+}
+
 export function knownCard(gpu) {
   return cards.find(c=>c.pci?c.pci.test(gpu?.pciId):c.name.test(gpu?.name));
 }

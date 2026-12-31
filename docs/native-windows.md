@@ -37,7 +37,7 @@ contains `moenet_cuda.dll`, `moenet_cpu.dll`, `moenet-native-check.exe` and `moe
 Use `cuobjdump -lelf` on the CUDA DLL to verify `sm_120a` code. The device name at run time still says `sm_120`.
 `-OnlyHost` builds the CPU reference, checker and worker without CUDA.
 `-Legacy` builds `moenet_cuda_legacy.dll` for cards before Ampere instead. It needs CUDA toolkit 12.9 and Visual Studio 2022, and
-does not work with Visual Studio 2026. See [Tesla P40](tesla-p40.md).
+does not work with Visual Studio 2026. These cards are theoretically supported on Windows, but untested. See [Tesla P40](tesla-p40.md).
 
 ## Test
 

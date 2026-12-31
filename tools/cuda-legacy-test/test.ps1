@@ -1,4 +1,5 @@
 # Tests one NVIDIA card before Ampere, such as a Tesla P40, with moenet's kernels. Needs no model files and no network.
+# Theoretically supported on Windows, but untested: no such card has run this here yet.
 #   powershell -ExecutionPolicy Bypass -File test.ps1 -Bin FOLDER [-Device 0]
 # FOLDER is the output folder of build.ps1 -Legacy. Device counts the cards that moenet's self-test lists.
 # Everything goes into result.txt, which has no computer names, addresses, user names, serial numbers or folder names.

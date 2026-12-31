@@ -29,6 +29,7 @@ LINUX_SYCL = CACHE / "linux-sycl"
 LINUX_CUDA = CACHE / "linux-cuda"
 WINDOWS_NATIVE = CACHE / "windows-native"
 # For NVIDIA cards before Ampere. The Windows file is optional, because it takes a second toolkit (build.ps1 -Legacy).
+# There these cards are theoretically supported, but untested, and a package need not wait for a test.
 WINDOWS_LEGACY = "moenet_cuda_legacy.dll"
 LINUX_LEGACY = "libmoenet_cuda_legacy.so"
 NODE = "node-v22.23.2"
@@ -155,6 +156,8 @@ def check_native(name, data):
 def windows(files):
     release = CACHE / "wan-build/bin/Release"
     native = NATIVE_BUILD + (WINDOWS_LEGACY,) * (WINDOWS_NATIVE / WINDOWS_LEGACY).exists()
+    if WINDOWS_LEGACY not in native:
+        print(f"Without {WINDOWS_LEGACY}: this Windows package cannot use NVIDIA cards before Ampere")
     for name in WINDOWS_BUILD + native:
         data = ((WINDOWS_NATIVE if name in native else release) / name).read_bytes()
         offset = int.from_bytes(data[60:64], "little")
