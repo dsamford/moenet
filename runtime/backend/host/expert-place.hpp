@@ -78,8 +78,8 @@ inline std::vector<Placed> placement(std::istream &in,uint32_t experts,MadeFor *
 inline std::vector<Placed> admitted(std::istream &list,const std::string &admission,const std::string &owner,const std::vector<int32_t> &loaded,uint32_t experts) {
     const auto check=[](bool ok,const char *why) {if(!ok) throw std::runtime_error(std::string("expert placement refused: ")+why);};
     std::istringstream words(admission);
-    std::string kind,model,route,from,block,to,count,ids,more;
-    check(bool(words>>kind>>model>>route>>from>>block>>to>>count>>ids) && !(words>>more) && kind=="moenet-expert-admission-v1","no approved move");
+    std::string kind,model,route,from,block,to,count,ids;
+    check(bool(words>>kind>>model>>route>>from) && kind=="moenet-expert-admission-v2","no approved split");
     MadeFor made;
     auto placed=placement(list,experts,&made);
     check(made.model==model && model.size()==64,"made for another model");
@@ -88,13 +88,24 @@ inline std::vector<Placed> admitted(std::istream &list,const std::string &admiss
     placed.erase(std::remove_if(placed.begin(),placed.end(),[&](const Placed &p) {
         return std::find(loaded.begin(),loaded.end(),p.block)==loaded.end();
     }),placed.end());
-    check(placed.size()==1 && std::to_string(placed[0].block)==block,"another block than approved");
-    const auto &p=placed[0];
-    check(p.backend+"/"+p.pci==to && to!=owner,"another helper than approved");
-    check(std::to_string(p.ids.size())==count,"another number of experts than approved");
-    std::string text;
-    for(const uint32_t id: p.ids) text+=(text.empty()?"":",")+std::to_string(id);
-    check(text==ids,"other experts than approved");
+    // Then "block helper count ids" for each entry. Every one of them must be in the list, and nothing else.
+    std::vector<char> approved(placed.size());
+    while(words>>block) {
+        check(bool(words>>to>>count>>ids),"no approved split");
+        const auto at=std::find_if(placed.begin(),placed.end(),[&](const Placed &p) {return std::to_string(p.block)==block;});
+        check(at!=placed.end(),"another block than approved");
+        const auto p=std::find_if(at,placed.end(),[&](const Placed &p) {return std::to_string(p.block)==block && p.backend+"/"+p.pci==to;});
+        check(p!=placed.end() && to!=owner,"another helper than approved");
+        check(std::to_string(p->ids.size())==count,"another number of experts than approved");
+        std::string text;
+        for(const uint32_t id: p->ids) text+=(text.empty()?"":",")+std::to_string(id);
+        check(text==ids,"other experts than approved");
+        auto &once=approved[size_t(p-placed.begin())];
+        check(!once,"approved twice");
+        once=1;
+    }
+    check(!placed.empty(),"another block than approved");
+    check(std::find(approved.begin(),approved.end(),0)==approved.end(),"another block or helper than approved");
     return placed;
 }
 

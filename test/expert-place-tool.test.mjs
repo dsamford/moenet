@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {expertSetDigest,parseExpertList} from '../runtime/wan/flash-pools.mjs';
-import {cheapest,checkSamples,exactly,judge,listFile,mappings,measured,place,price,readSample,usage,wholeBlocks} from '../tools/expert-place.mjs';
+import {cheapest,checkSamples,exactly,judge,listFile,mappings,measured,place,price,readSample,routeEntries,usage,wholeBlocks} from '../tools/expert-place.mjs';
 
 const E=16,card=(where,level,experts,speed,exchangeMs)=>({where,level,freeBytes:experts*100+50,speed,exchangeMs});
 const cards=(own,...list)=>({expertBytes:100,owner:{freeBytes:own*100,speed:500},cards:list});
@@ -113,7 +113,7 @@ test('the cheap goal matches trying every choice, keeps to the measured range an
   const priced=(c,points)=>({...c,cost:{rows:4,points}}),use=usage(batches,E);
   for(const [own,a,b] of [[38,16,0],[30,16,6],[24,12,16]]) {
     const points=[[[2,.05,.2],[12,.05,.3]],[[1,.02,.5],[16,.02,.9]]],lack=48-own;
-    const got=cheapest(batches,use,cards(own,priced(card('hip/a','box',a,500,.1),points[0]),priced(card('sycl/b','box',b,175,.2),points[1])),{step:1});
+    const got=cheapest(batches,use,cards(own,priced(card('hip/a','box',a,500,.1),points[0]),priced(card('sycl/b','box',b,175,.2),points[1])),{step:1,limitMs:Infinity});
     const line=([p,q],n)=>[1,2].map(k=>n<=p[0]?p[k]:p[k]+(n-p[0])/(q[0]-p[0])*(q[k]-p[k]));
     // Every number for every block on one of the two helpers.
     const price=(block,k,n)=>{
@@ -134,7 +134,11 @@ test('the cheap goal matches trying every choice, keeps to the measured range an
     assert(total(0)<=a&&total(1)<=b&&total(0)+total(1)===lack);
   }
   assert.throws(()=>cheapest(batches,use,cards(38,card('hip/a','box',16,500,.1))),/measured "cost"/);
-  assert.throws(()=>cheapest(batches,use,cards(2,priced(card('hip/a','box',99,500,.1),[[2,.1,.2],[12,.1,.2]]))),/do not fit/);
+  assert.throws(()=>cheapest(batches,use,cards(2,priced(card('hip/a','box',99,500,.1),[[2,.1,.2],[12,.1,.2]])),{limitMs:Infinity}),/do not fit/);
+  // The figures decide how many a helper takes from one block: here 7 cost 0.1 ms.
+  const slope=cards(34,priced(card('hip/a','box',99,500,.1),[[2,.05,.05],[12,.15,.15]]));
+  assert.deepEqual([3,4,5].map(b=>on(cheapest(batches,use,slope,{step:7}).where,0,b).length).sort(),[0,7,7]);
+  assert.throws(()=>cheapest(batches,use,{...slope,owner:cards(26).owner},{step:1}),/at most 0.1 ms/);
 });
 
 test('the default takes the rarest of few blocks, fast helpers first, slow ones only for little',()=>{
@@ -151,9 +155,9 @@ test('the default takes the rarest of few blocks, fast helpers first, slow ones 
   assert.deepEqual(price(batches,p.where,c),{ms:0,unknown:[]});
   // Only a slow card has room: never more than its limit from one block.
   const slow=cards(3*N-256,is('sycl/b50','Arc Pro B50',N)),q=cheapest(batches,use,slow,{step:32});
-  assert.deepEqual(total(q,0).toSorted((a,b)=>b-a),[128,128,0]);
+  assert.deepEqual(total(q,0).toSorted((a,b)=>b-a),[160,96,0]);
   assert(Math.abs(price(batches,q.where,slow).ms-q.ms)<1e-12&&q.ms>.1);
-  assert.throws(()=>cheapest(batches,use,cards(3*N-400,is('sycl/b50','Arc Pro B50',N)),{step:32}),/do not fit/);
+  assert.throws(()=>cheapest(batches,use,cards(3*N-500,is('sycl/b50','Arc Pro B50',N)),{step:32}),/do not fit/);
   // The other rule stays, and says what it costs or that nobody measured it.
   const near=place(use,c,{rare:.02});
   assert(total(near,0).every(n=>n>0)&&price(batches,near.where,c).ms>p.ms);
@@ -161,7 +165,7 @@ test('the default takes the rarest of few blocks, fast helpers first, slow ones 
   assert.deepEqual(price(batches,crowd,c),{ms:0,unknown:[{block:1,helper:'sycl/b50',moved:N}]});
   assert.equal(price(batches,crowd,cards(9,card('hip/x','box',N,500,.1))).unknown.length,1);
   assert.deepEqual([wholeBlocks(use,c),wholeBlocks(use,cards(N-5,is('hip/a','R9700',N))),wholeBlocks(use,cards(N-5,is('hip/a','R9700',N-1)))],[0,1,0]);
-  for(const m of Object.values(measured)) assert(m.points.every(([,idle,trip])=>idle>=0&&trip>=idle)&&m.most<=m.points.at(-1)[0]);
+  for(const m of Object.values(measured)) assert(m.points.every(([,idle,trip])=>idle>=0&&trip>=idle));
 });
 
 // The cases of torrefaction's review of the first version.
@@ -171,7 +175,9 @@ test('a split moves exactly what the owner lacks, with the remainder in one bloc
   const sizes=p=>p.picks.map(x=>x.n).sort((a,b)=>b-a);
   for(const step of [8,1]) {
     assert.deepEqual(sizes(cheapest(batches,use,c(32,256),{step})),[32]);
-    const p=cheapest(batches,use,c(257,257),{step});
+    const far=c(257,257);
+    far.cards[0].cost={...measured.R9700,most:256};
+    const p=cheapest(batches,use,far,{step});
     assert.equal(sizes(p).reduce((a,b)=>a+b,0),257);
     assert.equal(p.picks.length,2);
   }
@@ -194,6 +200,13 @@ test('fixed moves take the rarest, exactly as many as approved, and name them by
   assert.match(a.digest,/^[a-f0-9]{64}$/);
   assert.notEqual(a.digest,b.digest);
   assert.equal(a.digest,expertSetDigest(3,a.helper,on(p.where,0)));
+  // The same split as entries of a route: digests, no expert numbers.
+  assert.throws(()=>routeEntries(p.where,c),/needs "id"/);
+  const named={...c,owner:{...c.owner,id:'lab/Vulkan0'},cards:c.cards.map((x,i)=>({...x,id:'lab/Vulkan'+(i+1)}))};
+  assert.deepEqual(routeEntries(p.where,named),[{site:'lab',from:'lab/Vulkan0',to:'lab/Vulkan1',layer:1,experts:3,set:a.digest},
+    {site:'lab',from:'lab/Vulkan0',to:'lab/Vulkan2',layer:1,experts:2,set:b.digest}]);
+  named.cards[0].id='other/Vulkan1';
+  assert.throws(()=>routeEntries(p.where,named),/same machine/);
   const move=(o={})=>[{block:3,where:'hip/0000:01:00.0',experts:3,...o}];
   for(const bad of [move({block:9}),move({where:'hip/0000:09:00.0'}),move({where:'hip/net'}),move({experts:0}),move({experts:E+1}),move({experts:E}),[...move(),...move()]])
     assert.throws(()=>exactly(u,c,bad));

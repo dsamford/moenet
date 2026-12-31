@@ -8,7 +8,7 @@
 //  2. A whole layer on another card first: the tool stops there while a helper has room for one.
 //  3. For the rest the rarest experts of as few blocks as possible. The share of batches that need
 //     a trip rises fast and then flattens, so many experts of one block beat a few of every block.
-//  4. Each kind of helper only up to the number that cost little when measured (see `measured`).
+//  4. Each helper only up to the number that costs at most --limit-ms per batch by its figures.
 // Goal "near": rare experts on slow cards, whatever that costs. The cost is printed.
 //  1. The rarest experts go to the slowest card with room, up to --rare of all jobs.
 //  2. Except a rare expert that is often used together with frequent ones: it stays with them.
@@ -22,6 +22,7 @@ import {closeSync,openSync,readFileSync,readSync,writeFileSync} from 'node:fs';
 import {parseArgs} from 'node:util';
 import {fileURLToPath} from 'node:url';
 import {expertSetDigest} from '../runtime/wan/flash-pools.mjs';
+import {flashRouted} from '../runtime/wan/flash-model.mjs';
 
 const LEVELS=['box','lan','internet'];
 const need=(ok,why)=>{if(!ok) throw Error(why);};
@@ -30,15 +31,27 @@ const need=(ok,why)=>{if(!ok) throw Error(why);};
 // Owner: Radeon AI PRO R9700, one real Flash block, its rarest experts moved, both cards at work at the
 // same time (MOENET_EXPERT_OVERLAP=1). Means of 16 starts for the R9700, 6 for the others. The tests
 // didn't separate the two kinds of batch, so both have the same number. Gains count as 0: whether they
-// hold elsewhere is not known. `most` is a choice: beyond it a slower helper holds the batch up, and
-// prompts, where the helper has layers of its own to compute, were not measured.
+// hold elsewhere is not known. Prompts, where the helper has layers of its own to compute, were not measured.
 const same=(...p)=>p.map(([n,ms])=>[n,ms,ms]);
 export const measured={
-  'R9700':{rows:4,most:256,points:same([64,.008],[256,0],[448,0])},
-  'Arc Pro B70':{rows:4,most:256,points:same([64,.014],[256,0],[448,.122])},
-  'Arc Pro B60':{rows:4,most:128,points:same([64,.038],[256,.058],[448,.391])},
-  'Arc Pro B50':{rows:4,most:128,points:same([64,.063],[256,.134],[448,.748])},
+  'R9700':{rows:4,points:same([64,.008],[256,0],[448,0])},
+  'Arc Pro B70':{rows:4,points:same([64,.014],[256,0],[448,.122])},
+  'Arc Pro B60':{rows:4,points:same([64,.038],[256,.058],[448,.391])},
+  'Arc Pro B50':{rows:4,points:same([64,.063],[256,.134],[448,.748])},
 };
+// By default no helper may hold up a batch by more than this, however the sum comes out.
+export const tolerableMs=.1;
+// The largest number of experts within that, between the measured points on a straight line.
+function tolerable({points,most},limit) {
+  let n=0;
+  for(const [i,p] of points.entries()) {
+    const at=Math.max(p[1],p[2]),before=i?Math.max(points[i-1][1],points[i-1][2]):0,from=i?points[i-1][0]:0;
+    if(at<=limit) {n=p[0];continue;}
+    if(before<limit) n=Math.floor(from+(p[0]-from)*(limit-before)/(at-before));
+    break;
+  }
+  return Math.min(n,most??Infinity);
+}
 const costOf=x=>x.cost??(x.card===undefined?undefined:measured[x.card]);
 
 const PHASES=['prefill','verify','inference'];
@@ -147,7 +160,7 @@ function extra(points,moved) {
   return [1,2].map(k=>a[k]+f*(b[k]-a[k]));
 }
 // Returns the same as place(), plus the expected ms per round and the choice for each block.
-export function cheapest(batches,use,c,{step=8,work=2e7}={}) {
+export function cheapest(batches,use,c,{step=8,work=2e7,limitMs=tolerableMs}={}) {
   checkCards(c);
   const nowhere=()=>new Map([...use].map(([b,u])=>[b,new Int16Array(u.count.length).fill(-1)]));
   if(lacking(use,c)===0) return {where:nowhere(),exempt:0,ms:0,picks:[],step};
@@ -170,7 +183,7 @@ export function cheapest(batches,use,c,{step=8,work=2e7}={}) {
     for(const ids of rows) for(const e of ids) low=Math.min(low,a.rank[e]);
     a.trips[low+1]++;a.batches++;
   }
-  const most=k=>Math.min(room[k],costOf(c.cards[k]).most??Infinity,costOf(c.cards[k]).points.at(-1)[0],experts);
+  const limits=c.cards.map((x,k)=>helpers.includes(k)?Math.min(room[k],tolerable(costOf(x),limitMs),experts-1):0),most=k=>limits[k];
   // Every state is a number of experts per helper, together at most what is lacking. With several
   // helpers larger steps keep the search short.
   const effort=()=>{
@@ -207,7 +220,7 @@ export function cheapest(batches,use,c,{step=8,work=2e7}={}) {
   }
   let plan;
   for(const state of best.values()) if(state.used.reduce((x,y)=>x+y,0)===lack&&(!plan||better(state,plan))) plan=state;
-  need(plan,'The experts do not fit (in steps of '+step+')');
+  need(plan,'The experts do not fit (in steps of '+step+', with at most '+limitMs+' ms per batch and helper)');
   const where=nowhere();
   for(const {block,k,n} of plan.picks) for(const e of all.get(block).order.slice(0,n)) where.get(block)[e]=k;
   return {where,exempt:0,ms:plan.ms,picks:plan.picks,step};
@@ -357,6 +370,17 @@ export function judge(batches,where,c) {
     slowestShare:w.busiest/w.distinct}));
 }
 
+// The entries of `expertPools.moves` in the settings of a route. Only digests, no expert numbers.
+export function routeEntries(where,c) {
+  const site=c.owner.id?.split('/')[0];
+  need(site&&c.owner.id.includes('/'),'--entries needs "id":"SITE/VulkanN" for the owner and every helper in CARDS.json');
+  return mappings(where,c).map(({block,helper,ids,digest})=>{
+    const to=c.cards.find(x=>x.where===helper).id,layer=flashRouted.indexOf(block)+1;
+    need(to?.startsWith(site+'/')&&layer>0,'No "id" on the same machine for '+helper+', or an unknown block');
+    return {site,from:c.owner.id,to,layer,experts:ids.length,set:digest};
+  });
+}
+
 // `made` names the model and the route the list is for. The launcher refuses a list without them.
 export function listFile(where,c,made={}) {
   const lines=[];
@@ -374,14 +398,15 @@ export function listFile(where,c,made={}) {
 
 if(process.argv[1]===fileURLToPath(import.meta.url)) {
   const {values:o,positionals}=parseArgs({allowPositionals:true,options:{cards:{type:'string'},holdout:{type:'string',multiple:true},blocks:{type:'string'},
-    goal:{type:'string',default:'cheap'},rare:{type:'string',default:'0.05'},lift:{type:'string',default:'4'},out:{type:'string'},model:{type:'string'},route:{type:'string'},move:{type:'string',multiple:true},phase:{type:'string'},'split-anyway':{type:'boolean'},json:{type:'boolean'},help:{type:'boolean'}}});
+    goal:{type:'string',default:'cheap'},rare:{type:'string',default:'0.05'},lift:{type:'string',default:'4'},out:{type:'string'},model:{type:'string'},route:{type:'string'},move:{type:'string',multiple:true},phase:{type:'string'},'split-anyway':{type:'boolean'},json:{type:'boolean'},entries:{type:'boolean'},'limit-ms':{type:'string',default:String(tolerableMs)},help:{type:'boolean'}}});
   if(o.help||!positionals.length||!o.cards) {
     console.log('node tools/expert-place.mjs SAMPLE.rows... --cards CARDS.json [--holdout OTHER.rows] [--blocks 29,30] [--goal cheap|near|balance] [--rare 0.05] [--lift 4]\n'+
-      '  [--move BLOCK:HELPER:EXPERTS ...] [--phase prefill|verify|inference] [--split-anyway] [--out LIST] [--model SHA256 --route SHA256]\n'+
+      '  [--move BLOCK:HELPER:EXPERTS ...] [--phase prefill|verify|inference] [--split-anyway] [--limit-ms 0.1] [--out LIST] [--model SHA256 --route SHA256] [--entries]\n'+
       'A list for the launcher needs --model, --route and one --move for each move of that route.\n'+
+      '--entries prints the split as entries for "expertPools" in the settings of a route. It needs an "id" per card in CARDS.json.\n'+
       'CARDS.json: {"expertBytes":11698176,"owner":{"freeBytes":N,"speed":500},"cards":[{"where":"hip/0000:cc:00.0","level":"box|lan|internet","freeBytes":N,"speed":500,"exchangeMs":0.1}]}\n'+
       'Goal cheap also needs, per helper in this machine, "card" ('+Object.keys(measured).join(', ')+')\n'+
-      '  or your own "cost":{"rows":4,"most":256,"points":[[moved, extra ms of a batch without a trip, with one],...]}\n'+
+      '  or your own "cost":{"rows":4,"points":[[moved, extra ms of a batch without a trip, with one],...]}\n'+
       'freeBytes: memory for experts of these blocks. speed: GB/s that the expert kernels read.');
     process.exit(o.help?0:1);
   }
@@ -395,17 +420,20 @@ if(process.argv[1]===fileURLToPath(import.meta.url)) {
   // The outer colons separate. A PCI address has its own.
   const moves=o.move?.map(m=>{const [,block,where,experts]=/^(\d+):(.+):(\d+)$/.exec(m)??[];need(where,'--move needs BLOCK:HELPER:EXPERTS');return {block:Number(block),where,experts:Number(experts)};});
   need(o.route===undefined||(moves&&o.model),'A list for the launcher needs --model and one --move for each move of the route');
+  const limitMs=Number(o['limit-ms']);
+  need(limitMs>=0,'--limit-ms needs a time in ms');
   const use=usage(first),whole=moves?0:wholeBlocks(use,c);
   if(whole&&o.goal==='cheap'&&!o['split-anyway']) {
     if(o.json) console.log(JSON.stringify({goal:o.goal,wholeBlocksFirst:whole}));
     else console.log(`Move ${whole} whole block${whole>1?'s':''} to another card first. That needs no exchange inside a block. No list was made; --split-anyway makes one.`);
     process.exit(o.out?1:0);
   }
-  const p=moves?exactly(use,c,moves):o.goal==='cheap'?cheapest(first.filter(b=>b.phase!=='prefill'),use,c):place(use,c,{goal:o.goal,rare:Number(o.rare),lift:Number(o.lift)});
+  const p=moves?exactly(use,c,moves):o.goal==='cheap'?cheapest(first.filter(b=>b.phase!=='prefill'),use,c,{limitMs}):place(use,c,{goal:o.goal,rare:Number(o.rare),lift:Number(o.lift)});
   const goal=moves?'exact moves':o.goal,cost=price(first.filter(b=>b.phase!=='prefill'),p.where,c);
   const result={goal,wholeBlocksFirst:whole,expectedMsPerRound:cost.ms,withoutFigure:cost.unknown,...(p.step&&{step:p.step}),...(p.picks&&{picks:p.picks.map(({k,...x})=>({...x,helper:c.cards[k].where}))}),
     mappings:mappings(p.where,c).map(({ids,level,...x})=>({...x,experts:ids.length})),keptWithFrequent:p.exempt,chosenOn:judge(first,p.where,c),...(second&&{judgedOn:judge(second,p.where,c)})};
-  if(o.json) console.log(JSON.stringify(result));
+  if(o.entries) console.log(JSON.stringify(routeEntries(p.where,c),null,1));
+  else if(o.json) console.log(JSON.stringify(result));
   else {
     if(!result.mappings.length) console.log('The owner has room for everything. Nothing moves.');
     for(const x of result.mappings) console.log(`block ${x.block}: ${x.experts} experts to ${x.helper}, digest ${x.digest}`);
@@ -413,7 +441,7 @@ if(process.argv[1]===fileURLToPath(import.meta.url)) {
     console.log(`extra time ${cost.ms.toFixed(3)} ms per round of 4 rows (calculated from measured single blocks)`+
       (cost.unknown.length?', without '+cost.unknown.map(x=>`block ${x.block}: ${x.moved} experts on ${x.helper}`).join(', ')+' (never measured)':''));
   }
-  if(!o.json) for(const [name,rows] of [['chosen on',result.chosenOn],['judged on',result.judgedOn]]) if(rows) {
+  if(!o.json&&!o.entries) for(const [name,rows] of [['chosen on',result.chosenOn],['judged on',result.judgedOn]]) if(rows) {
     console.log(name+' '+(name==='chosen on'?'these batches':'other batches')+', goal '+goal+', kept with frequent experts: '+p.exempt);
     for(const r of rows) console.log(`  ${r.phase?r.phase+', ':''}${r.rows} rows, ${r.batches} batches: own card ${(100*r.ownJobs).toFixed(1)}% of jobs`+
       r.levels.filter(l=>l.jobs).map(l=>`; ${l.level} ${(100*l.jobs).toFixed(1)}% of jobs in ${(100*l.touched).toFixed(1)}% of batches`).join('')+

@@ -68,19 +68,21 @@ test('Flash accounts for native state and expert buffers on the correct physical
   assert.throws(()=>flashMemory([header.replace('384','320'),line],400n,m),/expert/);
   assert.throws(()=>flashMemory([line],300n),/allocation/);
   // An expert list may choose others, but never more, of another block or on another card.
-  const pci='0000:01:00.0',at={block:9,backend:'hip',pci};
+  const pci='0000:01:00.0',entry={to:m.to,block:9,backend:'hip',pci,experts:m.experts,bytes:m.bytes},at={moves:[entry]};
+  const but=change=>({moves:[{...entry,...change}]});
   const chosen='MOENET_EXPERT_PLACED BLOCK 9 TO hip '+pci+' EXPERTS '+m.experts;
   const pool='MOENET_EXPERT_HELPER_MEMORY hip '+pci+' PAYLOAD '+m.bytes+' WEIGHTS '+m.bytes+' SCRATCH 300 HOST 400';
-  assert.deepEqual(flashMemory([chosen,pool,line],400n,m,at),starter);
+  const {peer,...own}=starter;
+  assert.deepEqual(flashMemory([chosen,pool,line],400n,m,at),{...own,peers:[peer]});
   // A helper's tables are not experts, but they take its memory.
   const tables=pool.replace('WEIGHTS '+m.bytes,'WEIGHTS '+(m.bytes+2048));
-  assert.equal(flashMemory([chosen,tables,line],400n,m,at).peer.weights,m.bytes+2048);
-  for(const [lines,move,where] of [[[chosen,pool,line],m,{...at,pci:'0000:02:00.0'}],[[chosen,pool.replace('PAYLOAD '+m.bytes,'PAYLOAD '+(m.bytes-1)),line],m,at],
+  assert.equal(flashMemory([chosen,tables,line],400n,m,at).peers[0].weights,m.bytes+2048);
+  for(const [lines,move,where] of [[[chosen,pool,line],m,but({pci:'0000:02:00.0'})],[[chosen,pool.replace('PAYLOAD '+m.bytes,'PAYLOAD '+(m.bytes-1)),line],m,at],
     [[chosen,tables.replace('PAYLOAD '+m.bytes,'PAYLOAD '+(m.bytes+2048)),line],m,at],[[chosen,pool.replace('WEIGHTS '+m.bytes,'WEIGHTS '+(m.bytes-1)),line],m,at],
-    [[chosen.replace('BLOCK 9','BLOCK 8'),pool,line],m,at],[[chosen.replace('BLOCK 9','BLOCK 8'),pool,line],m,{...at,block:8}],
+    [[chosen.replace('BLOCK 9','BLOCK 8'),pool,line],m,at],[[chosen.replace('BLOCK 9','BLOCK 8'),pool,line],m,but({bytes:m.bytes-1})],
     [[chosen.replace('EXPERTS '+m.experts,'EXPERTS '+(m.experts-1)),pool,line],m,at],[[chosen,pool.replace('hip','sycl'),line],m,at],
     [[chosen,pool.replace(pci,'0000:02:00.0'),line],m,at],[[chosen,line],m,at],[[pool,line],m,at],[[chosen,chosen,pool,line],m,at],
-    [[header,line],m,at],[[line],m,at],[[chosen,pool,line],undefined,at]]) assert.throws(()=>flashMemory(lines,400n,move,where));
+    [[header,line],m,at],[[line],m,at]]) assert.throws(()=>flashMemory(lines,400n,move,where),lines.join(' '));
   const local=lab.slice(0,2);
   const stages=local.map(({id},i)=>({id,memory:i?other:starter}));
   const budgets=new Map(local.map(d=>[d.id,d.budgetBytes]));
@@ -137,8 +139,8 @@ test('an expert list only chooses the experts of an approved move, and binds eve
   assert.equal(owner.env.MNB_HIP_EXPERT_MOVE,undefined);
   assert.equal(owner.env.MOENET_EXPERT_PLACEMENT,file);
   assert.equal(owner.env.MOENET_EXPERT_ADMISSION,
-    'moenet-expert-admission-v1 '+session.manifestSha256+' '+route+' hip/0000:00:00.0 9 hip/'+pci+' 128 '+ids.join(','));
-  assert.deepEqual([owner.placed.block,owner.placed.pci,owner.placed.experts,owner.placed.bytes],[9,pci,128,m.bytes]);
+    'moenet-expert-admission-v2 '+session.manifestSha256+' '+route+' hip/0000:00:00.0 9 hip/'+pci+' 128 '+ids.join(','));
+  assert.deepEqual(owner.placed.moves.map(({digest,...v})=>v),[{to:m.to,block:9,backend:'hip',pci,experts:128,bytes:m.bytes}]);
   // Times of every exchange, only for the owner of an approved list.
   const timed=process.env.MOENET_EXPERT_TIMES;
   process.env.MOENET_EXPERT_TIMES='1';
@@ -170,7 +172,7 @@ test('an expert list only chooses the experts of an approved move, and binds eve
   await assert.rejects(launch(text(),lab[0],plan,{...session,context:session.context/2}),/another route/);
   // Without an approved move there is nothing to choose.
   const none={...structuredClone(plan),expertMoves:[]};
-  await assert.rejects(launch(text({revision:expertRouteRevision(none,session,'lab',workers)}),lab[0],none),/moves no experts/);
+  await assert.rejects(launch(text({revision:expertRouteRevision(none,session,'lab',workers)}),lab[0],none),/splits no block/);
   // Free memory and times may change between two starts of the same layout.
   const later=structuredClone(plan);
   for(const d of later.devices) d.budgetBytes-=2**20;

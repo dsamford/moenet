@@ -158,7 +158,7 @@ function fromSites(sites) {
   });
 }
 
-function siteRanges(devices) {
+export function siteRanges(devices) {
   const ranges=[];
   for(const {site,firstLayer,lastLayer,estimatedVramBytes,spareBytes} of devices) {
     if(site!==ranges.at(-1)?.site) ranges.push({site,firstLayer,gpus:0,estimatedVramBytes:0,shortageBytes:0});
@@ -268,6 +268,21 @@ export function planFlash({devices,sites,include=[],context=32768,rollback=7,mtp
     }
     return {...base,fits:false,closest,...(!multi&&{extraCard:extraCard(options)})};
   }
+}
+
+// One given layout, [[card, routed layers],...] in route order. The caller judges the
+// memory: a card can come out short here, with negative spareBytes.
+export function fixedFlash(input,layers) {
+  const {closest,siteRanges:_,extraCard:_e,...base}=planFlash(input),all=fromSites(input.sites);
+  const at=layers.map(([id])=>all.findIndex(d=>d.id===id));
+  if(at[0]!==0||at.some((v,i)=>i&&v<=at[i-1])) throw Error('A fixed Flash layout starts with the coordinator and names cards in route order');
+  const {context,rollback,mtp,returnHead,scratchBytes}=base,counts=layers.map(l=>l[1]);
+  let placed;
+  try {placed=assign({context,rollback,mtp,returnHead,scratchBytes,devices:at.map(i=>all[i])},counts);}
+  catch(e) {if(!e.closest) throw e;placed=e.closest;}
+  const {model,executionEnabled,weightBytes,availableBytes}=base;
+  return {model,executionEnabled,context,rollback,mtp,returnHead,scratchBytes,weightBytes,availableBytes,
+    devices:placed.devices,layerCounts:counts,omitted:all.filter((_d,i)=>!at.includes(i)).map(d=>({id:d.id,reason:'fixed layout'}))};
 }
 
 // A single, synchronous peer exchange per GPU. One end transfers up to

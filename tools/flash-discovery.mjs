@@ -94,19 +94,22 @@ export function flashDiscovery({put,get,beat,beating,log,busy,pricing}) {
     const pools=Boolean(pricing?.plan?.splits?.length)&&selected.every(e=>e.pools);
     let supported=true,poolReady=pools;
     const remote=await Promise.all(selected.map(async e=>{
-      const {inventory,prices,pools:confirmed}=await ask(e,{op:'refresh',...(pricing&&{prices:1}),...(pools&&{pools:1})});
+      const {inventory,prices,pools:confirmed,expertLists}=await ask(e,{op:'refresh',...(pricing&&{prices:1}),...(pools&&{pools:1}),
+        ...(trial.expertPools&&{expertLists:1})});
       if(prices!==1) supported=false;
       if(prices!==1||confirmed!==1) poolReady=false;
+      // Never replaced by another layout: the machine may have no room for one.
+      if(trial.expertPools&&expertLists!==1) throw Error('Flash site '+e.site+' is too old for expert pools. Update it or remove expertPools');
       const p=sanitizeFlashProbe(inventory);
-      if(!pools&&p.devices.some(d=>d.worker.expertPoolV1))
+      if(!pools&&!trial.expertPools&&p.devices.some(d=>d.worker.expertPoolV1))
         throw Error('Unnegotiated Flash expert pool inventory at '+e.site);
       if(p.id!==e.site||p.manifestSha256!==coordinator.manifestSha256) throw Error('Wrong Flash site or split at '+e.site);
       return e.probe=p;
     }));
     if(trial.manifestSha256&&trial.manifestSha256!==coordinator.manifestSha256) throw Error('Wrong coordinator model');
-    const sites=[coordinator,...(poolReady?remote:remote.map(legacyProbe))];
+    const sites=[coordinator,...(poolReady||trial.expertPools?remote:remote.map(legacyProbe))];
     if(pricing&&!supported) log('An older Flash site needs standard automatic placement.');
-    const expertPlan=priceRoster(supported?pricing:undefined,coordinator.manifestSha256,sites,{log,rows:trial.rows??8});
+    const expertPlan=priceRoster(supported&&!trial.expertPools?pricing:undefined,coordinator.manifestSha256,sites,{log,rows:trial.rows??8});
     // Probe before admission on the already authenticated control sockets.
     // The later bandwidth probes still belong to the actual execution links.
     const links=expertPlan?{...trial.links}:trial.links;
@@ -176,15 +179,15 @@ export async function receiveFlashAssignment({config,state,id,socket,read,probe,
         if(next.devices.some(d=>!inventory.devices.some(old=>old.id===d.id&&old.pci===d.pci&&
           old.worker.backend===d.worker.backend&&old.worker.arch===d.worker.arch)))
           throw Error('Local Flash device identity changed. Reconnect with the new inventory.');
-        const pools=msg.prices===1&&msg.pools===1;
-        inventory=pools?next:legacyProbe(next);
-        await put(socket,{inventory,...(msg.prices===1&&{prices:1}),...(pools&&{pools:1})});continue;
+        const pools=msg.prices===1&&msg.pools===1,lists=msg.expertLists===1;
+        inventory=pools||lists?next:legacyProbe(next);
+        await put(socket,{inventory,...(msg.prices===1&&{prices:1}),...(pools&&{pools:1}),...(lists&&{expertLists:1})});continue;
       }
       if(msg.op==='pricePing'&&Number.isInteger(msg.ping)&&msg.ping>=1&&msg.ping<=3) {
         await put(socket,{pong:msg.ping});continue;
       }
       if(msg.op!=='assign') throw Error('Expected Flash placement');
-      const {session}=validateFlashAssignment(config,msg.pools===1?inventory:legacyProbe(inventory),msg.route);
+      const {session}=validateFlashAssignment(config,msg.pools===1||msg.route?.snapshot?.expertPools?inventory:legacyProbe(inventory),msg.route);
       if(msg.fingerprint!==session.fingerprint) throw Error('Flash assignment fingerprint mismatch');
       const index=session.sites.findIndex(s=>s.id===config.site);
       const cards=session.sites[index].cards;

@@ -10,6 +10,7 @@ import {batchRows,contextSize} from '../runtime/wan/context.mjs';
 import {pipelineDepth} from '../runtime/wan/lanes.mjs';
 import {validateExpertPlan,residentStages} from '../runtime/wan/resident-experts.mjs';
 import {poolWorker} from '../runtime/wan/expert-pool.mjs';
+import {validateExpertPools} from '../runtime/wan/flash-pools.mjs';
 
 const siteId=id=>typeof id==='string'&&/^[A-Za-z0-9][A-Za-z0-9._-]{0,62}$/.test(id);
 const digest=x=>typeof x==='string'&&/^[a-f0-9]{64}$/.test(x);
@@ -126,6 +127,8 @@ export function assembleFlash(trial,probes) {
       throw Error('Resident expert costs disagree with the Flash inventory');
     snapshot.expertPlan=structuredClone(plan);
   }
+  // Which experts these are stays with their machine. The route only carries a digest per entry.
+  if(trial.expertPools!==undefined) snapshot.expertPools=structuredClone(validateExpertPools(trial.expertPools,manifestSha256));
   if(format!==undefined&&formats!==undefined) throw Error('Remove "format" from the settings to choose one for each class of link');
   // Registration measures the links. Longer private chains stay exact.
   const directChain=sites.length>2&&!relay;
@@ -162,7 +165,7 @@ export function validateFlashAssignment(config,probe,route) {
     return {id:s.id,devices:s.devices.map(({layerMs,...d})=>layerMs===undefined?d:
       {...d,flashLayerMs:{[options.rows]:layerMs}})};
   });
-  const expected=assembleFlash({...options,context:snapshot.context,include:snapshot.include,expertPlan:snapshot.expertPlan},probes);
+  const expected=assembleFlash({...options,context:snapshot.context,include:snapshot.include,expertPlan:snapshot.expertPlan,expertPools:snapshot.expertPools},probes);
   if(!isDeepStrictEqual(expected,{snapshot,options})) throw Error('Flash assignment differs from advertised inventory or includes unexpected fields');
   const {session,plan}=flashRoute(snapshot,options);
   for(const fingerprint of [route.fingerprint,config.approvedFingerprint])

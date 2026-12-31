@@ -2,7 +2,7 @@
 
 A Flash worker can keep chosen experts of its routed blocks on a second card in the same machine. The split is fixed: every card loads its experts once, at the start, and no weights travel during a run. The router, the expert numbers and the order of the final sum stay the same. The aim is memory: one Flash expert is 11,698,176 bytes, so 256 of a block's 512 free 2.79 GiB on the owner. Everything here is off by default.
 
-An R9700 (HIP) owns the block. A helper is another R9700 or an Arc Pro B50, B60 or B70 (SYCL). Owner and helper exchange rows through pinned host memory. No card reads another card's memory.
+Owner and helper can each be a HIP, CUDA or SYCL worker. Measured so far: an R9700 as the owner, with another R9700 or an Arc Pro B50, B60 or B70 as the helper. Owner and helper exchange rows through pinned host memory. No card reads another card's memory.
 
 ## Use
 
@@ -15,16 +15,34 @@ route SHA256
 29 hip/0000:03:00.0 7,19,23
 ```
 
-* Set `MOENET_EXPERT_OVERLAP=1` as well. Owner and helper then compute at the same time.
+* `MOENET_EXPERT_OVERLAP=1` lets a HIP or CUDA owner compute at the same time as its helper. Leave it off for Flash: in a nine-card session with splits between R9700s it made output rounds up to 5% slower and never faster.
 * `MOENET_EXPERT_TIMES=1` prints the parts of every exchange. The launcher passes it on to the owner of an approved list only.
 
 ### With the launcher
 
 The route decides which card keeps experts of which block on a second card, how many, and on which card. The list only says which ones. `model` is the SHA-256 of the Flash manifest. `route` is the number that the launcher prints for this machine, as `Expert route on SITE SHA256`. It covers the model, the context, the layers of every card, the fixed split and the PCI addresses of this machine's cards, but no free memory or times.
 
-The launcher compares the whole list with the approved split before it starts any worker: one line per entry and nothing else. It passes the owner's line on in `MOENET_EXPERT_ADMISSION`. The worker compares that with the file and with its own card before it opens any device. The worker then reports the bytes of the experts loaded on the second card, and separately everything the helper card allocated. The first must equal the approved split. The second counts against the card's budget: address tables, work buffers and all. After a change of cards, layers or context the list needs a new `route`, and should be chosen again.
+The launcher compares the whole list with the approved split before it starts any worker: one line per entry and nothing else. It passes the owner's lines on in `MOENET_EXPERT_ADMISSION`. The worker compares that with the file and with its own card before it opens any device. The worker then reports the bytes of the experts loaded on the second card, and separately everything the helper card allocated. The first must equal the approved split. The second counts against the card's budget: address tables, work buffers and all. After a change of cards, layers or context the list needs a new `route`, and should be chosen again.
 
-A route can split a block only between two HIP cards of the same architecture, to one helper per card, and only from the owner's last routed block. **Arc helpers, several helpers and several split blocks per owner therefore work standalone only.**
+There are two kinds of route.
+
+**The planner's own splits.** Two HIP cards of the same architecture, one helper per card, the owner's last routed block. The planner chooses the number, in steps of 32. A list replaces the highest expert numbers by others.
+
+**`expertPools` in the settings of a route.** You name the split: several blocks per owner, several helpers per block, several owners per helper. The planner then uses exactly this layout, or refuses it if a card lacks memory.
+
+```json
+{"context":32768,"expertPools":{"version":1,"modelSha256":"MANIFEST_SHA256","inexact":true,
+  "layers":[["windows/Vulkan0",9],["lab/Vulkan0",14],["lab/Vulkan1",13]],
+  "moves":[{"site":"lab","from":"lab/Vulkan0","to":"lab/Vulkan1","layer":12,"experts":128,"set":"SET_SHA256"}]}}
+```
+
+* `layers` gives every card in the order of the route and its number of routed layers. The figures above only show the format.
+* `layer` counts the routed layers from 1. `tools/expert-place.mjs --entries` prints the entries, with the digest `set` of the chosen experts. The expert numbers stay on the machine of the owner.
+* `"inexact":true` is needed as soon as a helper is not the same kind of card as the owner (backend, architecture, kernel path). The output is then no longer bit-identical to that of an unsplit block. It says nothing about who made the card.
+* Memory is counted per physical card: all experts that it holds for others, 16 MiB of buffers for each partner, and 512 MiB that must stay free on every card that takes part.
+* The entries are part of the route's fingerprint. Every machine builds the route again for itself and compares. A machine with an older version is refused, and the split is never replaced by another one.
+* Owner and helper can each be a HIP, CUDA or SYCL worker with int8 products. `moenet-segment-native --devices` prints `expertPoolV1` for a card that can take part. A helper needs routed layers of its own in the same route.
+* At the first start the launcher prints the `route` number and refuses the list without it. Add it and start again.
 
 ### Standalone
 
@@ -58,7 +76,7 @@ node tools/expert-place.mjs SAMPLE.rows --holdout OTHER.rows --cards CARDS.json 
 
 | Goal | Rule |
 | --- | --- |
-| `cheap` (default) | No split if the owner has room. Whole blocks come first: while a helper has room for one, the tool says so and stops, unless you add `--split-anyway`. For the rest exactly as many as are lacking, the rarest experts of as few blocks as possible. An R9700 or B70 takes up to 256 experts of a block, a B60 or B50 up to 128. |
+| `cheap` (default) | No split if the owner has room. Whole blocks come first: while a helper has room for one, the tool says so and stops, unless you add `--split-anyway`. For the rest exactly as many as are lacking, the rarest experts of as few blocks as possible. From one block a helper takes at most as many as cost 0.1 ms per batch by its measured figures (`--limit-ms`). By the table below that is 448 on an R9700, 413 on a B70, 280 on a B60 and 164 on a B50. |
 | `near` | The rarest experts go to the slowest card, except those often used with frequent ones. The rest stays as near as possible. |
 | `balance` | Experts that are used together go to different cards. |
 
@@ -84,4 +102,4 @@ The block takes 1.65 to 1.74 ms without a split. The tool counts gains as 0. In 
 
 ## Not supported
 
-Arc helpers, several helpers or several split blocks through the launcher, owners other than HIP, NVIDIA helpers, helpers in another machine, and replicas of busy experts.
+Splits chosen by the planner itself beyond one pair of HIP cards, helpers without layers of their own, owners other than HIP, NVIDIA helpers, helpers in another machine, and replicas of busy experts.

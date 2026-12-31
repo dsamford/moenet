@@ -42,7 +42,7 @@ export function flashSession(plan,{manifestSha256,rows=8,pipeline=5,format='floa
       sites.push({id:d.site,cards:[]});
     }
     const cards=sites.at(-1).cards;
-    const pooled=plan.expertMoves?.some(m=>m.pool===1&&(m.from===d.id||m.to===d.id));
+    const pooled=[...(plan.expertMoves?.filter(m=>m.pool===1)??[]),...(plan.expertPools?.moves??[])].some(m=>m.from===d.id||m.to===d.id);
     cards.push({id:d.id,first:d.firstLayer,last:d.lastLayer,backend:d.worker?.backend??null,
       arch:d.worker?.arch??null,pci:d.pci??null,...(pooled&&{expertPoolV1:true,path:d.worker.path})});
   }
@@ -52,7 +52,7 @@ export function flashSession(plan,{manifestSha256,rows=8,pipeline=5,format='floa
   // Validate every split, coverage and site-qualified device before committing.
   const ranges=Array.from({length:count},(_,i)=>expertRanges(plan,i+1).map(r=>[r.device,r.firstExpert,r.experts]));
   const route={version:1,model:flashId,revision:flashRevision,manifestSha256,epoch,context,
-    rows,pipeline,format,rollback,mtpDepth:flashGeometry.mtpDepth,sites,ranges,...(relay&&{relay:true})};
+    rows,pipeline,format,rollback,mtpDepth:flashGeometry.mtpDepth,sites,ranges,...(relay&&{relay:true}),...(plan.expertPools&&{expertPools:plan.expertPools})};
   return {...route,fingerprint:hash(JSON.stringify(route)).toString('hex')};
 }
 

@@ -92,7 +92,7 @@ test('a worker refuses every list that was not approved before it opens any card
   const ids=[3,64,511],owner='hip/0000:00:00.0',helper='hip/0000:01:00.0';
   const text=({m=model,r=route,block=9,to=helper,list=ids}={})=>'model '+m+'\nroute '+r+'\n'+block+' '+to+' '+list.join(',')+'\n';
   const admit=({m=model,r=route,from=owner,block=9,to=helper,count=ids.length,list=ids}={})=>
-    ['moenet-expert-admission-v1',m,r,from,block,to,count,list.join(',')].join(' ');
+    ['moenet-expert-admission-v2',m,r,from,block,to,count,list.join(',')].join(' ');
   const run=(list,env)=>{
     writeFileSync(file,list);
     writeFileSync(log,'');
@@ -110,10 +110,14 @@ test('a worker refuses every list that was not approved before it opens any card
     assert.match(ok.err,/missing tensor/);
     assert.equal(ok.log,'open 0\nopen 1\npool 1\nplace 9\n');
   }
+  // One block on two helpers. The library here has three cards.
+  const two=run(text()+'9 hip/0000:02:00.0 5\n',{MOENET_EXPERT_ADMISSION:MOENET_EXPERT_ADMISSION+' 9 hip/0000:02:00.0 1 5'});
+  assert.match(two.err,/missing tensor/);
+  assert.equal(two.log,'open 0\nopen 1\npool 1\nopen 2\npool 2\nplace 9\n');
   for(const [list,env,why] of [
-    [text(),{},/no approved move/],
-    [text(),{MOENET_EXPERT_ADMISSION:'yes'},/no approved move/],
-    [text(),{MOENET_EXPERT_ADMISSION:admit().replace('-v1','-v2')},/no approved move/],
+    [text(),{},/no approved split/],
+    [text(),{MOENET_EXPERT_ADMISSION:'yes'},/no approved split/],
+    [text(),{MOENET_EXPERT_ADMISSION:admit().replace('-v2','-v1')},/no approved split/],
     [text({m:'c'.repeat(64)}),{MOENET_EXPERT_ADMISSION},/another model/],
     [text().replace(/^model.*\n/,''),{MOENET_EXPERT_ADMISSION},/another model/],
     [text({r:'c'.repeat(64)}),{MOENET_EXPERT_ADMISSION},/another route/],
@@ -126,6 +130,11 @@ test('a worker refuses every list that was not approved before it opens any card
     [text({to:'sycl/0000:01:00.0'}),{MOENET_EXPERT_ADMISSION},/another helper/],
     [text({to:owner}),{MOENET_EXPERT_ADMISSION:admit({to:owner})},/another helper/],
     [text()+'9 hip/0000:02:00.0 5\n',{MOENET_EXPERT_ADMISSION},/another block/],
+    // Approved twice, cut off, or with an entry that the list lacks.
+    [text(),{MOENET_EXPERT_ADMISSION:MOENET_EXPERT_ADMISSION+' 9 '+helper+' 3 3,64,511'},/approved twice/],
+    [text(),{MOENET_EXPERT_ADMISSION:MOENET_EXPERT_ADMISSION+' 9 hip/0000:02:00.0'},/no approved split/],
+    [text(),{MOENET_EXPERT_ADMISSION:MOENET_EXPERT_ADMISSION+' 9 hip/0000:02:00.0 1 5'},/another helper/],
+    [text(),{MOENET_EXPERT_ADMISSION:MOENET_EXPERT_ADMISSION.split(' ').slice(0,4).join(' ')},/another block/],
     [text({list:[3,64]}),{MOENET_EXPERT_ADMISSION},/another number/],
     [text({list:[3,65,511]}),{MOENET_EXPERT_ADMISSION},/other experts/],
     [text({list:[3,3,511]}),{MOENET_EXPERT_ADMISSION},/ascend/],

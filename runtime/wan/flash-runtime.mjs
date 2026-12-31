@@ -10,7 +10,7 @@ import {createInterface} from 'node:readline';
 import {join} from 'node:path';
 import {flashId,flashRouted,flashMaxRemote} from './flash-model.mjs';
 import {checkFlashManifest,flashMoveEnv} from './flash-experts.mjs';
-import {admitExpertList,expertRouteRevision,readExpertList} from './flash-pools.mjs';
+import {admitExpertList,expertRouteRevision,incomingExperts,placedMemory,planExpertPools,readExpertList} from './flash-pools.mjs';
 import {flashCodec} from './flash-codec.mjs';
 import {flashSession,flashLinkSession,flashHandshake,serveFlashHop,flashPipeReader} from './flash-chain.mjs';
 import {flashWaitMs} from './flash-enrolled.mjs';
@@ -48,7 +48,7 @@ function relayCompletion(frames) {
 }
 
 export function flashRoute(snapshot,options) {
-  const plan=planFlashDistributed(snapshot,options);
+  const plan=(snapshot.expertPools===undefined?planFlashDistributed:planExpertPools)(snapshot,options);
   if(!plan.fits) throw Error('No Flash route within budget. Check per-device shortages with flash-plan.');
   const session=flashSession(plan,options);
   return {plan,session};
@@ -172,7 +172,7 @@ export function flashStageSpec(plan,session,d,workers,manifest,dir,threads=2) {
   const paths=layers.map(l=>join(dir,l.file));
   // A site-wide overlap setting applies only to its HIP/CUDA mixers.
   // SYCL executes pool jobs independently, without the mixer switch.
-  const mixed=plan.expertMoves?.some(m=>m.site===d.site)||
+  const mixed=[...(plan.expertMoves??[]),...(plan.expertPools?.moves??[])].some(m=>m.site===d.site)||
     workers.some(v=>poolWorker(v)&&['cuda','hip'].includes(v.backend));
   const env={...nativeEnvironment(w.id),...nativeVariables(w),...expertEnvironment(w,poolSource(w,mixed),undefined,session.manifestSha256),
     MNB_MODEL:flashId,MOENET_CONTEXT:String(session.context),
@@ -180,12 +180,14 @@ export function flashStageSpec(plan,session,d,workers,manifest,dir,threads=2) {
     ...flashMoveEnv(plan,d.id,workers)};
   // Experiment: a list may choose which experts this machine's approved moves carry.
   // It changes neither the block, their number nor the card.
+  const pooled=plan.expertPools?.moves.some(m=>m.from===d.id);
+  if(pooled&&!process.env.MOENET_EXPERT_PLACEMENT) throw Error('This route keeps experts of '+d.id+' on another card. Name them with MOENET_EXPERT_PLACEMENT');
   let placed;
   if(process.env.MOENET_EXPERT_PLACEMENT) {
     const {path,text}=readExpertList(process.env.MOENET_EXPERT_PLACEMENT);
     placed=admitExpertList(text,{plan,session,device:d.id,workers});
     if(placed) {
-      if(w.backend!=='hip'||!env.MNB_HIP_EXPERT_MOVE) throw Error('Expert list: '+d.id+' cannot leave experts to another card');
+      if(!pooled&&!env.MNB_HIP_EXPERT_MOVE) throw Error('Expert list: '+d.id+' cannot leave experts to another card');
       Object.assign(env,{MOENET_EXPERT_PLACEMENT:path,MOENET_EXPERT_ADMISSION:placed.admission});
       delete env.MNB_HIP_EXPERT_MOVE;
       if(process.env.MOENET_EXPERT_TIMES==='1') env.MOENET_EXPERT_TIMES='1';
@@ -220,26 +222,12 @@ export function flashMemory(lines,state,move,placed) {
     if(!values||!values.every(Number.isSafeInteger)) throw Error('Bad Flash allocation report');
     return values;
   }
-  const chosen=/^MOENET_EXPERT_PLACED BLOCK (\d+) TO (hip|cuda|sycl) (\S+) EXPERTS (\d+)$/;
-  const pooled=/^MOENET_EXPERT_HELPER_MEMORY (hip|cuda|sycl) (\S+) PAYLOAD (\d+) WEIGHTS (\d+) SCRATCH (\d+) HOST (\d+)$/;
-  if(lines.length!==(move?placed?3:2:1)) throw Error('Unexpected Flash allocation count');
+  if(!lines.length||(!placed&&lines.length!==(move?2:1))) throw Error('Unexpected Flash allocation count');
   const [weights,cache,scratch,host]=fields(memory,lines.at(-1));
   if(!weights||!cache||BigInt(cache)!==state) throw Error('Incorrect Flash worker allocation');
   const result={weights,cache,scratch,host};
-  if(move&&placed) {
-    // The worker checked the list itself before it opened the helper. Its own account of
-    // what it did must still name the approved block, card and number.
-    const [,block,backend,pci,experts]=chosen.exec(lines[0])??[];
-    const [,kind,at,...rest]=pooled.exec(lines[1])??[];
-    const [payload,bytes,work,pinned]=rest.map(Number);
-    // The experts must be exactly those approved. What the helper adds to them, such as the
-    // address tables of an Arc card, counts against its budget in flashAllocations.
-    if(Number(block)!==flashRouted[move.layer-1]||placed.block!==Number(block)||Number(experts)!==move.experts||
-       [backend,kind].some(b=>b!==placed.backend)||[pci,at].some(p=>!placed.pci||p!==placed.pci)||
-       ![payload,bytes,work,pinned].every(Number.isSafeInteger)||payload!==move.bytes||bytes<payload)
-      throw Error('The worker placed other experts than approved: '+lines[0]+' '+lines[1]);
-    result.peer={device:move.to,weights:bytes,scratch:work,host:pinned};
-  } else if(move) {
+  if(placed) result.peers=placedMemory(lines.slice(0,-1),placed);
+  else if(move) {
     const [block,first,bytes,work,pinned]=fields(peer,lines[0]);
     if(block!==flashRouted[move.layer-1]||first!==move.firstExpert||bytes!==move.bytes||
        (move.pool===1&&(!work||work>16*2**20)))
@@ -254,8 +242,7 @@ export function flashAllocations(cards,stages,budgets,decoder) {
     throw Error('Incomplete Flash memory evidence');
   return cards.map((d,i)=>{
     const {memory}=stages[i];
-    const peer=stages.find(s=>s.memory.peer?.device===d.id)?.memory.peer;
-    const native=memory.weights+memory.cache+memory.scratch+(peer?peer.weights+peer.scratch:0);
+    const native=memory.weights+memory.cache+memory.scratch+incomingExperts(stages,d.id).reduce((sum,p)=>sum+p.weights+p.scratch,0);
     let coordinator=0;
     if(d.coordinator&&decoder) {
       const entries=[decoder.weightBytes,decoder.headBytes,decoder.cacheBytes,decoder.headCacheBytes,decoder.computeBytes];
@@ -712,7 +699,7 @@ async function runSite(config,snapshot,options,{path,paths,preparePeers,qualific
     budgets=checkFlashBudget(local,workers,gpus,inventory,caps);
     await checkFlashQualification({config,workers,gpus,signal,qualification});
     if(index===0) binding=flashCoordinatorOptions(config,session,flashDecoderBinding(local[0],gpus),workers,gpus);
-    if(plan.expertMoves.some(m=>m.site===config.site))
+    if([...plan.expertMoves,...plan.expertPools?.moves??[]].some(m=>m.site===config.site))
       console.error('Expert route on '+config.site+' '+expertRouteRevision(plan,session,config.site,workers));
     specs=local.map(d=>flashStageSpec(plan,session,d,workers,manifest,config.modelDir,config.threads));
   }

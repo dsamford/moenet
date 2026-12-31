@@ -1,6 +1,7 @@
 // The run report of a Flash request between enrolled sites. The recorder, the
 // parts, their checks and the frames are Nano's. This is only the Flash session's
 // side of it: what to record, and how to exchange it after success or failure.
+import {incomingExperts} from './flash-pools.mjs';
 import {performance} from 'node:perf_hooks';
 import {askReport,frames,maxEcho,measureLink,packPart,publicError,readBody,readReportHeader,reportFrame,reportRounds,round} from './run-report.mjs';
 import {answerReport,ended,gatherReports,linkFields,reasonFor,reportMs,takePart} from './gpu-site.mjs';
@@ -22,15 +23,15 @@ export function describeFlash(recorder,{config,plan,session,manifest,local,worke
   recorder.software={modelSha256:session.manifestSha256,headSha256:manifest.mtp?.sha256};
   const cards=local.map((d,i)=>{
     const index=cardIndex(plan,d.id),w=workers.find(w=>w.id===d.deviceId),g=gpus.find(g=>g.id===d.deviceId);
-    const {memory,pid}=stages[i],{peer}=memory,move=plan.expertMoves.find(m=>m.from===d.id);
+    const {memory,pid}=stages[i],move=plan.expertMoves.find(m=>m.from===d.id),peer=move&&(memory.peer??memory.peers?.[0]);
     // The sender reports the move. As in flashAllocations, charge its
     // separate expert buffers to the card that physically holds them.
-    const incoming=stages.find(s=>s.memory.peer?.device===d.id)?.memory.peer;
+    const incoming=incomingExperts(stages,d.id),held=key=>incoming.reduce((sum,p)=>sum+p[key],0);
     recorder.gpu(index,{device:d.deviceId,name:g.name,backend:w.backend,path:w.path,experts:w.experts,arch:w.arch,driver:w.driver,
       firstLayer:d.firstLayer,lastLayer:d.lastLayer,layers:d.lastLayer-d.firstLayer+1,totalBytes:g.totalBytes,freeAtLaunchBytes:g.freeBytes,
       handoff:handovers[i],
-      weightBytes:memory.weights+(incoming?.weights??0),stateBytes:memory.cache,
-      scratchBytes:memory.scratch+(incoming?.scratch??0),loadMs:loadMs[i],
+      weightBytes:memory.weights+held('weights'),stateBytes:memory.cache,
+      scratchBytes:memory.scratch+held('scratch'),loadMs:loadMs[i],
       ...(peer&&{moved:{to:cardIndex(plan,peer.device),layer:move.layer,firstExpert:move.firstExpert,weightBytes:peer.weights,scratchBytes:peer.scratch}})});
     recorder.process(pid);
     return {index,deviceId:g.deviceId,name:g.name};
