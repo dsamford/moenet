@@ -11,6 +11,7 @@ import {limit,send} from './peer.mjs';
 import {isBeat,blame} from './run-report.mjs';
 import {flashCodec} from './flash-codec.mjs';
 import {flashAlpn} from './flash-enrolled.mjs';
+import {clock,hopTrace,hopTracing} from './flash-hops.mjs';
 import {flashGeometry,flashId,flashRevision,flashMaxRemote} from './flash-model.mjs';
 import {expertRanges} from './flash-experts.mjs';
 
@@ -151,6 +152,7 @@ export async function serveFlashHop(session,index,links,stages,{pipe,timeout=600
   const direct={};
   if(before) direct.before=meter(index-1,before.format);
   if(after) direct.after=meter(index+1,after.format);
+  const hops=links.hops??(hopTracing()?hopTrace():undefined);
   linkFormat(session.format);
   let frames=0,sent=0,received=0;
   // sent/received include the decoder pipe for compatibility. Count only
@@ -250,14 +252,27 @@ export async function serveFlashHop(session,index,links,stages,{pipe,timeout=600
       const frame=await previous;
       const expected=Buffer.from(frame.subarray(0,16));
       const start=now();
-      const result=await from('stage',wait(stage.forward(frame,info))).catch(e=>{throw blame(e,first+i);});
+      // A link can fail before a worker finishes. Check its reply even then,
+      // so a damaged stage cannot stay resident for the next request.
+      const job=stage.forward(frame,info).then(result=>{
+        const tail=last&&i===stages.length-1;
+        try {
+          // Shared stages return only a header. Both native workers check the values.
+          if(stage.handsOn&&i===stages.length-1) throw Error('The last Flash stage cannot hand on');
+          validateReply(expected,result,stage.handsOn?16:flashCodec.wireSize(info.rows,tail,'float32'));
+        } catch(e) {
+          e.part='stage';
+          stage.invalidate?.(blame(e,first+i));
+          throw e;
+        }
+        return result;
+      });
+      const result=await from('stage',wait(job)).catch(e=>{throw blame(e,first+i);});
       const end=now();
       trace.workers.push({index:first+i,queueMs:start-trace.ready,serviceMs:end-start,
         ...(stageEnd[i]!==undefined&&{idleMs:start-stageEnd[i]})});
       if(!i) trace.begun=start;
       trace.ready=stageEnd[i]=end;
-      const tail=last&&i===stages.length-1;
-      validateReply(expected,result,flashCodec.wireSize(info.rows,tail,'float32'));
       return result;
     });
   });
@@ -292,6 +307,7 @@ export async function serveFlashHop(session,index,links,stages,{pipe,timeout=600
       const {head,format}=openHeader(raw);
       if(format!==inputFormat) throw Error('Wrong Flash request format');
       const info=cursor(head);
+      if(hops) info.trace={hops,stages:[]};
       const bytes=flashCodec.wireSize(info.rows,false,format);
       const body=await wait(input(bytes-16));
       const arrived=now(),trace={arrived,ready:arrived,inFlight:pending.size+1,workers:[]};
@@ -307,15 +323,20 @@ export async function serveFlashHop(session,index,links,stages,{pipe,timeout=600
         let result;
         if(returning) result=(await returning).reply;
         else {
-          const own=await output;
+          const own=await output,start=hops&&clock();
           const format=after?.format??session.format;
           result=packed('packMs',format,meters.after??meters[0],()=>flashCodec.packFrame(own,info.rows,last,format));
+          if(hops) info.trace.send=[start,clock()];
           // Stop before the write. Its callback can overlap the way back.
           const sending=now();
           recorder?.batch({seq:info.seq,pos:info.pos,rows:info.rows,at:arrived,workers:trace.workers,
             heldMs:sending-arrived,replyQueueMs:sending-trace.ready});
         }
         await wait(send(after?.socket??source,result));
+        if(hops) {
+          if(info.trace.send) info.trace.send.push(clock());
+          hops.batch({rows:info.rows,stages:info.trace.stages,send:info.trace.send});
+        }
         sent+=result.length;
         if(up) sentTo.sentBytes+=result.length;
       });
@@ -338,6 +359,7 @@ export async function serveFlashHop(session,index,links,stages,{pipe,timeout=600
       await wait(send(before.socket,end));
     }
     if(up) await wait(send(up,end));
+    if(hops&&hops!==links.hops) console.error('MOENET_FLASH_HOPS',JSON.stringify(hops.summary()));
     return {frames,sent,received,wire:{
       sentBytes:sentTo.sentBytes+downstream.sentBytes,
       receivedBytes:receivedFrom.receivedBytes+downstream.receivedBytes,
