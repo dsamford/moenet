@@ -58,7 +58,8 @@ test('native devices are joined by PCI address, also for identical cards in anot
   const workers=matchNative(choice,vulkan,swapped);
   assert.deepEqual(workers.map(w=>[w.id,w.backend,w.index,w.path]),[['Vulkan0','hip',1,'matrix'],['Vulkan1','hip',0,'matrix']]);
   assert.deepEqual(workers.map(w=>nativeVariables(w)),[
-    {MNB_BACKEND:'hip',MNB_PATH:'matrix',MNB_DEVICE:'1'},{MNB_BACKEND:'hip',MNB_PATH:'matrix',MNB_DEVICE:'65535,0'}]);
+    {MNB_BACKEND:'hip',MNB_PATH:'matrix',MNB_DEVICE:'1',MNB_DEVICE_PCI:'0000:03:00.0'},
+    {MNB_BACKEND:'hip',MNB_PATH:'matrix',MNB_DEVICE:'65535,0',MNB_DEVICE_PCI:'0000:07:00.0'}]);
   // Only a Mac times its paths itself, unless one is fixed.
   const mac={backend:'metal',path:'simd',slots:'0'},fixed={MNB_BACKEND:'metal',MNB_PATH:'simd',MNB_DEVICE:'0'};
   assert.deepEqual(nativeVariables(mac,{}),{...fixed,MNB_OPTIONS:'kernels=measure'});

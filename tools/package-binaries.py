@@ -40,7 +40,7 @@ PINNED = {
     CACHE / "linux-bundle-return/moenet-decode": "9105e1c45702eb4a2b758ca6d1b7aaf749e653067e3761fd11852f735f913a75",
     CACHE / "linux-bundle-return/moenet-vulkan-info": "6ebde4b9fd2357a011477928851447e0e0181d119211ac860036d3ee604408d0",
     # Any machine can reproduce these with runtime/backend/build-linux.sh.
-    LINUX_NATIVE / "moenet-segment-native": "51b16b16043aecc70e6a9f9c35483a832b7bf3806b933b492f9589c6107ca3ad",
+    LINUX_NATIVE / "moenet-segment-native": "dd0f8b941ab9fbdad6ef36d2140119f9d1f7c5cf9ca6cda10fdc9ce0b558e97a",
     LINUX_NATIVE / "moenet-native-check": "e5a2f8986d86282ccaeec1b81819fb4a13f70b7810c29a810154d187d502cf58",
     LINUX_NATIVE / "libmoenet_cpu.so": "9ec5db69fb5412b5df4448a28b0d38d3a2250012b1fa412419ce679e27a718b2",
     LINUX_NATIVE / "libmoenet_hip.so": "1fcf9fbb08851f31d3c1707769b81bba6d18c11c29ffbf736c98289ca90ba70d",
@@ -144,7 +144,7 @@ def check_native(name, data):
         "moenet-decode": (b"MOENET_GPU_NAME", b"costPolicyVersion", b"extendPolicyVersion", b"trueAheadVersion", b"MOENET_RETURN_HEAD", b"invalid replay batch", b"MOENET_WARMUP", b"MOENET_PIPELINE", b"warmup", b"MOENET_GPU_ROWS", b"MOENET_GPU_DRAFTS", b"MOENET_MTP_REF", b"MOENET_PIPE"),
         "moenet-segment.exe": (b"MOENET_GPU_NAME", b"MOENET_LAYER_FILES", b"MOENET_SEND_AHEAD", b"MOENET_TAIL_GGUF", b"MOENET_GPU_ROWS", b"MOENET_GPU_DRAFTS",),
         "llama.dll": (b"moenet_returns_head", b"moenet_submit", b"moenet_collect", b"moenet_phase", b"moenet_seed_prefix_rows", b"moenet_layers"),
-        "moenet-segment-native": (b"MOENET_LAYER_FILES", b"MOENET_SEND_AHEAD", b"--devices", b"MOENET_TAIL_GGUF", b"MOENET_GPU_MEMORY"),
+        "moenet-segment-native": (b"MOENET_LAYER_FILES", b"MOENET_SEND_AHEAD", b"--devices", b"MOENET_TAIL_GGUF", b"MOENET_GPU_MEMORY", b"MNB_DEVICE_PCI"),
         "moenet-segment-native.exe": (b"MOENET_LAYER_FILES", b"MOENET_SEND_AHEAD", b"--devices", b"MOENET_TAIL_GGUF", b"MOENET_GPU_MEMORY"),
         # The launcher matches cards by the location function. NVFP4 experts need the FP4 path.
         "libmoenet_hip.so": (b"mnb_device_location",),

@@ -483,6 +483,20 @@ int run(int argc,char **argv) {
         for(const auto &p: placed) std::fprintf(stderr,"MOENET_EXPERT_PLACED BLOCK %d TO %s %s EXPERTS %zu\n",p.block,p.backend.c_str(),p.pci.c_str(),p.ids.size());
         if(!list.empty()) for(const auto &p:placed) mnb::check_expert_projections(p.block,d,views);
     }
+    // The launcher found these numbers in a list. Prove that they still name the chosen
+    // cards before anything is allocated on one.
+    const auto card=[&](int i) {
+        char at[32]={};
+        return lib->device_location && i<lib->device_count() && !lib->device_location(i,at,sizeof(at))?std::string(at):std::string();
+    };
+    const std::string expected=env("MNB_DEVICE_PCI");
+    require(expected.empty() || (!cpu && card(index)==expected),
+            "the native device number names another card than the launcher chose. Nothing was loaded");
+    const auto helped=!move.empty()?flash?mnb::flash_move(move,first,last):mnb::expert_move(move,first,last,routed):choice.move;
+    // A helper from another maker has its own library, which checks the card when it opens.
+    if(!move.empty() || (!pool.empty() && choice.backend==want))
+        require(helped.target!=index && card(helped.target)==helped.pci,
+                "the expert helper is another card than the launcher chose. Nothing was loaded");
     OpenHelpers helpers; // outlives the segment that calls it
     mnb::Session s(*lib,index,path.c_str(),cpu?0:threads,cpu?"":env("MNB_OPTIONS"));
     if(!list.empty()) require(path==lib->path(s.dev),"expert owner path mismatch");
