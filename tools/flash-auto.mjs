@@ -14,7 +14,7 @@ import {batchRows,contextSize} from '../runtime/wan/context.mjs';
 import {pipelineDepth} from '../runtime/wan/lanes.mjs';
 import {validateExpertPlan,residentStages} from '../runtime/wan/resident-experts.mjs';
 import {poolWorker} from '../runtime/wan/expert-pool.mjs';
-import {localMoves,validatePrivateRoute} from '../runtime/wan/private-experts.mjs';
+import {localBorders,localMoves,validatePrivateRoute} from '../runtime/wan/private-experts.mjs';
 
 
 const siteId=id=>typeof id==='string'&&/^[A-Za-z0-9][A-Za-z0-9._-]{0,62}$/.test(id);
@@ -221,5 +221,6 @@ export function validateFlashAssignment(config,probe,route,{source=process.env,f
   // Fixed lists and ordinary replays are strictly read-only.
   if(snapshot.privateExperts) saveSets?.(snapshot.privateExperts.moves);
   localMoves(plan,local.id,'flash',local.manifestSha256,{source});
+  localBorders(plan,local.id,'flash',local.manifestSha256,{source});
   return {session,plan};
 }

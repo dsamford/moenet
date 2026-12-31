@@ -167,6 +167,46 @@ Nothing is recomputed, so rollback is bit-identical by construction. With 7 posi
 recurrent layer. Repeated rollbacks share one window: a target more than `max_rollback` below the largest end since the
 last reset is refused. Part of a batch can be rolled back, so a row's result may not depend on the size of its batch.
 
+## Border layers
+
+A border layer is one routed layer shared by two neighbouring machines. **So far the CPU reference and HIP have it, and Flash
+routes can name such a layer.** Complete Flash sessions with one shared layer gave the same tokens and logits as without it, on R9700s and with a simulated 42 ms link.
+The Linux lab also reported matching tokens, hashes and rollbacks with a middle worker sharing two layers at `18c9f23`. That run used a separate coordinator patch and a simulated link. The second machine owns the attention or recurrent part, state, rollback, shared expert and final sum.
+The first machine holds some of the experts. Behind its last layer it runs the layer's router and its own chosen experts, and
+sends the choice and these products after the ordinary frame. That is one trip, as before.
+
+- This works because router and experts read the residuals before the layer's attention changes them.
+- **Calls:** `mnb_border_bind_v1` and `mnb_border_route_v1` in the first machine, `mnb_border_choice_v1` in the second. The
+  experts use the existing pools and `mnb_place_experts_v1`, so either machine may spread its share over several cards.
+- **First version:** float32 frames and products, one message per batch. Compressed frames and a message in two parts are tested
+  here but need a comparison of whole requests first. With a compressed frame the first machine has to calculate from the values
+  that the second one will rebuild. Otherwise the two would start from different inputs.
+- A segment can be second at its first layer and first behind its last one, even with a single layer. Its own layers can have
+  experts on another card at the same time. Every layer keeps its own helpers.
+- **Message:** `host/border.hpp`. A wrong, missing, repeated or late message ends the request on both sides. The checks
+  cover form and identity. They can't show that the first machine calculated correctly.
+
+**In the segment worker** (`host/border-worker.hpp`) the launcher names each part in one line:
+
+| Variable | Machine |
+|---|---|
+| `MNB_BORDER_FIRST`, with the layer's file in `MNB_BORDER_GGUF` | the first one, in the worker of its last card |
+| `MNB_BORDER_SECOND` | the second one, in the worker of its first card |
+
+The line is `moenet-border-v1 MODEL-SHA256 ROUTE LAYER BLOCK PADDING id,id,...`, with the experts of the first machine. Flags 32
+(sends) and 64 (expects) in the ready frame confirm the parts. On the pipes a message follows the frame of its batch:
+
+- The first machine's worker writes the frame, then runs router and experts, then writes the message.
+- The second machine's worker gets the frame and starts. It reads the message when the block asks for the choice.
+- The native worker leaves request and route at zero and counts its own batches. The launcher fills in the numbers of the
+  session before the message goes to the other machine, and checks and removes them there.
+- SIGTERM inside a message ends the worker as at the end of its input. That batch has no reply.
+
+`moenet-native-check --backend cpu --path baseline --small --check-border` (or `--backend hip --path matrix`) compares shared layers with uncut ones, with all
+machines on one device. It covers 1 to 16 rows, several shares, three machines with a middle one that has every kind of share, rollback, rebuilt frames, damaged messages and
+planted errors. It says nothing about speed or a network. Add `--flash` for the other model's layer sizes,
+and leave out `--small` for full-size layers with 64 experts (several minutes on a CPU).
+
 ## Small cards and testers
 
 `mnb_segment_create` takes any number of consecutive blocks from one. One routed block needs about 1.8 GB of weights
