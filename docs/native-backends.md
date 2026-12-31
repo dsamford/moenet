@@ -237,7 +237,8 @@ The rule since then:
 - The proof is checked below 1e-3 too, because a small mistake in the wiring shows up only there.
 
 **Batches above 16 rows** exist only for prompts and only on backends with `mnb_rows_v1`. `moenet-native-check --rows N` checks
-one of N rows, up to 4,096 (`--small --rows N` for the generated model alone):
+one of N rows, up to 4,096 (`--small --rows N` for the generated model alone). Use at least 512: the small model has only 4
+experts per row, so its smaller batches never reach HIP's grouping for large batches, and attention in pieces needs the full size.
 
 - All limits above hold unchanged, with one exception that was **added after a finding, 2026-12-31**: a row whose result is
   smaller than a tenth of the typical (median) row of its batch counts as that tenth when its error is judged. The first
