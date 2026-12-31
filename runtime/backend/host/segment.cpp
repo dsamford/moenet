@@ -410,6 +410,7 @@ void serve(const mnb::Session &s,const mnb_segment_desc &d,int first,int next,in
     };
     uint32_t last=0;
     int end=0,previous=0;
+    long long finished=0; // the batch before
     // Room for the batch being computed and the next one.
     Input input(handoff,first,capacity,rows_limit,width,marks,most>rows_limit?2*size_t(most/rows_limit):1,trace || timing);
     for(bool open=true;open;) {
@@ -466,10 +467,10 @@ void serve(const mnb::Session &s,const mnb_segment_desc &d,int first,int next,in
         }
         const double ms=std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-start).count();
         // One line per run of the card, before those of its frames: ID (the first frame's sequence number), frames, rows,
-        // ms as in the frames' lines, ms of the backend's decode call, ms spent waiting for more frames, and ms the
-        // first frame had been here, because the card was busy. Nothing waits for more frames today.
+        // ms as in the frames' lines, ms of the backend's decode call, ms from when the first frame could have started
+        // until it did, and ms since that frame arrived. The worker takes only frames that are here, so the wait is about 0.
         if(timing && most>rows_limit) std::fprintf(stderr,"MOENET_GPU_BATCH %u %zu %d %.3f %.3f %.3f %.3f\n",
-            head.h[1],run.size(),rows,ms,double(decoded-called)*1e-6,0.0,double(std::max(0ll,started-head.at[1]))*1e-6);
+            head.h[1],run.size(),rows,ms,double(decoded-called)*1e-6,double(std::max(0ll,started-std::max(head.at[1],finished)))*1e-6,double(std::max(0ll,started-head.at[1]))*1e-6);
         // One reply per frame, in order, as if each had been computed alone.
         for(size_t i=0;i<run.size() && open;i++) {
             const auto &f=run[i];
@@ -485,6 +486,7 @@ void serve(const mnb::Session &s,const mnb_segment_desc &d,int first,int next,in
             if(trace) std::fprintf(stderr,"MOENET_GPU_HOP %u %d %lld %lld %lld %lld %lld %lld\n",f.h[1],f.rows,f.at[0],f.at[1],started,decoded,given,now());
         }
         input.release(run);
+        finished=now();
         if(!open) break;
         if(helpers) print_exchange(s,*helpers,head.h[1]);
         if(stats) {
