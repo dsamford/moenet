@@ -18,6 +18,10 @@ These are admission bounds. Each active stage owns at least one routed layer. Ea
 
 An offline Flash experiment may supply `peerCosts` on the trial object, for example `[{"ids":["a","b"],"directed":true,"link":"internet","rttMs":20,"mbps":500}]`. Omit `directed` for a symmetric observation. Use the IDs in the probes. The coordinator keeps this evidence out of the assignment.
 
+### HIP helper queues
+
+Automatic exact placement first tries one distinct owner per HIP helper. A second owner's process can add enough queues to slow the helper's own worker. Several layers from the same owner reuse the relationship. A failed capacity search may retry with sharing for mandatory relief. Explicit maps still take precedence. This is a provisional scheduling preference based on the lab's R9700 observations. The two-owner queue count and slowdown remain unmeasured. No timing penalty is fabricated.
+
 ## Transport and review boundaries
 
 Normal registration frames remain at 65,536 bytes. An enrolled Flash offer and acknowledgment can negotiate one assignment up to 1,048,576 bytes on the same socket. Older peers keep the small limit. Large meshes introduce peers in waves under the existing deadline. An idle standby link is available for a later boundary without receiving that batch's activations. Compare the saved reports for per-site queues, device times, directed links, probe rates and bytes. The two-site Nano timing export remains a two-site diagnostic.

@@ -30,7 +30,7 @@ function profile(model,rotate) {
     batches:[{phase,rows,count,rolledBackRows:0}],blocks};
 }
 
-function layout(model,baseByDevice,edges,{fixed,shortOwner}={}) {
+function layout(model,baseByDevice,edges,{fixed,shortOwner,backend='hip'}={}) {
   // Memory-bound at 20 us per distinct expert. Eight jobs per active
   // expert transfer in 1 us. The common outgoing tensor adds < 0.5 us.
   const memoryGBps=exactExpertBytes(model)/(20*1000),latent=model==='nano'?768:1536;
@@ -38,8 +38,8 @@ function layout(model,baseByDevice,edges,{fixed,shortOwner}={}) {
   const links=edges.map(([from,to,latencyUs=1])=>({site,from:id(from),to:id(to),latencyUs,bandwidthGBps,split:true}));
   const prices=baseByDevice.map((baseMs,i)=>({site,id:id(i),baseMs,memoryGBps,computeTops:50}));
   const cards=prices.map(({site,id},i)=>({site,id,nanoSplit:true,firstLayer:i+1,lastLayer:i+1,spareBytes:8*2**30,
-    worker:{backend:'hip',arch:'gfx1201',path:'matrix',experts:'int8',expertPoolV1:true}}));
-  if(shortOwner!==undefined) cards[shortOwner].spareBytes=528*2**20-256*exactExpertBytes(model);
+    worker:{backend,arch:backend==='hip'?'gfx1201':'sm_120',path:'matrix',experts:'int8',expertPoolV1:true}}));
+  for(const i of [shortOwner].flat()) if(i!==undefined) cards[i].spareBytes=528*2**20-256*exactExpertBytes(model);
   const plan=compileResidentPlan(model,{modelSha256,cards:prices,links,
     exact:{maxExperts:256,maxHelpers:1,fixed}},[profile(model,!fixed)]);
   const result=exactLayout({model,cards,plan});
@@ -48,6 +48,18 @@ function layout(model,baseByDevice,edges,{fixed,shortOwner}={}) {
 }
 
 for(const model of ['nano','flash']) {
+  test(model+' avoids a second HIP owner even with idle service capacity and preserves other backends',()=>{
+    const edges=[[0,2],[1,2]];
+    const r=layout(model,[.5,.5,0],edges);
+    assert.equal(r.moves.length,1);
+    assert.equal(layout(model,[.5,.5,0],edges,{backend:'cuda'}).moves.length,2);
+    const alternate=layout(model,[.5,.5,0,0],[...edges,[1,3,5]]);
+    assert.deepEqual(alternate.moves.map(m=>m.to),[id(2),id(3)]);
+  });
+  test(model+' can still fit two mandatory owners on a single HIP helper',()=>{
+    const r=layout(model,[.5,.5,0],[[0,2],[1,2]],{shortOwner:[0,1]});
+    assert.deepEqual(r.moves.map(m=>[m.from,m.to,m.experts]),[[id(0),id(2),256],[id(1),id(2),256]]);
+  });
   test(model+' charges two owners to one helper without charging their serial rounds twice',()=>{
     const r=layout(model,[0,0,0],[[0,2],[1,2]],{fixed:[move(0,2,128,4),move(1,2,256,6)]});
     assert.equal(r.deltas[2],384*exactExpertBytes(model));

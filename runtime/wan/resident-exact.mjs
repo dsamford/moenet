@@ -140,7 +140,15 @@ export function validateExact(x,model,cards) {
 // Models owner work and each helper queue as parallel; host transfers
 // contend. Batch presence sums bound the chance of needing a helper.
 // Never use the suffix histogram for a different set of experts.
-export function exactLayout({model,cards,plan,partial=false}) {
+export function exactLayout(options) {
+  // The R9700 lab saw a queue cliff with several processes on a device.
+  // Avoid creating a second owner for a HIP helper. If that prevents a
+  // memory fit, retry from scratch with sharing allowed for capacity only.
+  // Fixed maps are binding. No synthetic milliseconds enter reported costs.
+  const trial=placeExact(options,false);
+  return trial?.retrySharedHip?placeExact(options,true):trial;
+}
+function placeExact({model,cards,plan,partial=false},allowSharedHip) {
   const x=plan?.exact;
   if(!x) return;
   const failed={fits:false};
@@ -252,7 +260,7 @@ export function exactLayout({model,cards,plan,partial=false}) {
     // Consider a range of tile counts per edge, including several layers
     // on the same pair. Re-evaluate contention after each allocation.
     const next=new Map();
-    let ceiling;
+    let ceiling,skippedHip=false;
     function choice(i,required,{minimum=0,via,credit=0}={}) {
       let best;
       const limitUs=required?peak():ceiling;
@@ -264,6 +272,11 @@ export function exactLayout({model,cards,plan,partial=false}) {
           if(via!==undefined&&j!==via) continue;
           const fresh=!partners[i].has(j);
           if(fresh&&partners[i].size>=x.maxHelpers) continue;
+          if(fresh&&cards[j].worker.backend==='hip'&&(!required||!allowSharedHip)&&
+              partners.some(targets=>targets.has(j))) {
+            skippedHip=true;
+            continue;
+          }
           const free=room(j)+credit-(fresh?ipcBytes:0)-(ipc[j]?0:margin);
           const limit=Math.min(Math.floor(x.maxExperts/32)-start,Math.floor(free/(32*bytes)));
           if(limit<1) continue;
@@ -326,7 +339,7 @@ export function exactLayout({model,cards,plan,partial=false}) {
     const order=cards.map((_,i)=>i).sort((a,b)=>room(a)-room(b)||a-b);
     for(const i of order) while(room(i)<0) {
       const move=choice(i,true);
-      if(!(move?apply(i,move):makeRoom(i))) return failed;
+      if(!(move?apply(i,move):makeRoom(i))) return skippedHip&&!allowSharedHip?{retrySharedHip:true}:failed;
     }
     // Optional generation gains can consume spare prefill capacity up to
     // the bottleneck of the feasible memory layout, never above it.
