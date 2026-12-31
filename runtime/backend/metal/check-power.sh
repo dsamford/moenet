@@ -73,11 +73,12 @@ if [ "$(power)" != "AC Power" ]; then echo "Please plug the Mac in first."; exit
 } 2>&1 | tee "$out/power-raw.txt"
 # The lines must say: mains, then "off, battery", then "on". The first times after each change don't count.
 awk '
-/MOENET_GPU_KEEP_AWAKE/ { said = said (/off, battery/ ? "off " : / on$/ ? "on " : "other "); phase++; skip = 1; next }
+/MOENET_GPU_KEEP_AWAKE/ { said = said (/off, battery/ ? "off " : (/ on$/ ? "on " : "other ")); phase++; skip = 1; next }
 / s  median of/ { if (skip) { skip = 0; next } sum[phase] += $(NF-1); n[phase]++ }
 END {
-    for (i = 0; i <= phase; i++) if (n[i]) printf "%s: %.1f ms per batch, %d values\n", i == 0 ? "mains" : i == 1 ? "battery" : i == 2 ? "mains again" : "later", sum[i] / n[i], n[i]
-    print said == "off on " && n[0] && n[1] && n[2] ? "PASSED: off on battery, on again on mains power" : "NOT SEEN: expected one change to battery and one back, got: " said
+    for (i = 0; i <= phase; i++) if (n[i]) printf "%s: %.1f ms per batch, %d values\n", (i == 0 ? "mains" : (i == 1 ? "battery" : (i == 2 ? "mains again" : "later"))), sum[i] / n[i], n[i]
+    if (said == "off on " && n[0] && n[1] && n[2]) print "PASSED: off on battery, on again on mains power"
+    else print "NOT SEEN: expected one change to battery and one back, got: " said
 }' "$out/power-raw.txt" | tee -a "$out/power-raw.txt"
 sed "s|$HOME|~|g" "$out/power-raw.txt" > "$report"
 rm -f "$out/power-raw.txt" "$out/power-build.txt" "$state"
