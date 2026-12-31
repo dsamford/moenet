@@ -36,6 +36,13 @@ SOFTWARE.
 
 The 8-bit products in `runtime/backend/metal/tensor.metal` follow the structure of [MLX](https://github.com/ml-explore/mlx)'s `quantized_nax.h` (one tensor operation per group of 32 inputs, then the scales of the group), written anew for Moenet's storage. MLX is copyright © 2023 Apple Inc. and licensed under the [MIT License](https://github.com/ml-explore/mlx/blob/main/LICENSE), whose text is the same as the MIT text above.
 
+## Radiance and Basalt
+
+`state_ahead_kernel` in `runtime/backend/hip/kernels.h` is written for Moenet and contains no source code of either project. It follows two of their ideas:
+
+- The layout of a thread block follows `gdp_update` in `libr4d/r4d_gdp.hip` of [Radiance](https://codeberg.org/StillDeadcode/radiance) v2.12.0. Copyright 2026 Deadcode and the radiance contributors, licensed under the Apache License, Version 2.0 (text below).
+- Reading rows ahead into shared memory follows `gdp_scan_prompt_kernel` in `src/models/mistral5/kernels/gdp_scan.cuh` of Basalt. Copyright (c) 2026 Jesús Gulfo, licensed under the MIT License, whose text is the same as the MIT text above.
+
 ## Prebuilt runtime packages
 
 The Windows and Linux downloads contain modified llama.cpp and GGML binaries built for this trial, the [Node.js v22.23.2 distribution](https://nodejs.org/dist/v22.23.2/) and a copy of each upstream notice. The Windows download uses the GGML Vulkan backend from [llama.cpp b13735](https://github.com/ggml-org/llama.cpp/releases/tag/b13735) and includes the [MSYS2 UCRT64 OpenSSL package](https://repo.msys2.org/mingw/ucrt64/), version 4.1.1-3. The Linux server uses the host OpenSSL CLI to issue certificates.

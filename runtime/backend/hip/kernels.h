@@ -961,6 +961,9 @@ __global__ __launch_bounds__(STATE_THREADS) void state_kernel(const float *__res
 template<int ORDER> __device__ __forceinline__ float quad_swap(float x) {return __int_as_float(__builtin_amdgcn_mov_dpp(__float_as_int(x),ORDER,0xf,0xf,true));}
 // state_kernel for D = 128 and three steps, with the same bits. A block has 32 state rows of one head and reads each key
 // once into shared memory, AHEAD rows at a time and while it calculates the rows before.
+// Origin: written for moenet. The layout of a block (32 state rows, a wave per vector, keys in shared memory, sums over
+// four lanes with DPP) follows gdp_update of Radiance v2.12.0 (libr4d/r4d_gdp.hip, Apache License 2.0). Reading rows ahead
+// follows the idea of gdp_scan_prompt_kernel of Basalt (MIT). See THIRD_PARTY_NOTICES.md.
 constexpr uint32_t AHEAD=8,AHEAD_THREADS=128,AHEAD_ROWS=32;
 __host__ __device__ inline bool ahead_fits(uint32_t D,uint32_t V,uint32_t R) {return D==128 && R==3 && V && V%AHEAD_ROWS==0;}
 __global__ __launch_bounds__(AHEAD_THREADS) void state_ahead_kernel(const float *__restrict__ m,const float *__restrict__ gate,const float *__restrict__ alpha,const float *__restrict__ beta,
