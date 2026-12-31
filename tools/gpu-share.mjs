@@ -19,13 +19,16 @@ const time=s=>s>=5400?(s/3600).toFixed(1)+' h':s>=90?Math.round(s/60)+' min':Mat
 export async function shareModel({dir,pin,maxMbps,id,connect,put,get},{log=console.log,sleep=pause,signal}={}) {
   const limitMbps=speedLimit(maxMbps);
   let delay=1000;
-  for(;;) {
+  while(!signal?.aborted) {
     const found=await sharedLayouts(dir,pin);
     let socket,accepted=false;
+    const stop=()=>socket?.destroy();
     try {
+      if(signal?.aborted) return;
       const link=await connect();
       ({socket}=link);
-      signal?.addEventListener('abort',()=>socket.destroy(),{once:true});
+      if(signal?.aborted) return;
+      signal?.addEventListener('abort',stop,{once:true});
       await put(socket,{id,share:1,models:found.shared.map(({layout,have})=>({model:layout.id,sha256:layout.sha256,files:have.length}))});
       const reply=await get(link.read,30000);
       if(reply.accepted!==true) throw Object.assign(Error('Refused by the coordinator. '+plain(reply.reason??'')),{final:reply.retry!==true});
@@ -47,16 +50,29 @@ export async function shareModel({dir,pin,maxMbps,id,connect,put,get},{log=conso
       log((accepted?'Connection ended. ':'No connection. ')+plain(error)+'. Next try in '+Math.round(delay/1000)+' s');
       await sleep(delay);
       delay=Math.min(30000,delay*2);
-    } finally {socket?.destroy();}
+    } finally {signal?.removeEventListener('abort',stop);socket?.destroy();}
   }
 }
 
 // One transfer at a time. It survives lost connections and restarts of either
 // side, because the job is saved and every file continues where it stopped.
-export async function fetchDesk({state,save,put,get,busy,log=console.log,sleep=pause}) {
+export async function fetchDesk({state,save,put,get,busy,enrolled=()=>true,log=console.log,sleep=pause}) {
   const jobFile=join(state,'fetch.local.json'),receiptFile=join(state,'fetched.local.json');
   const shares=new Map();
-  let job,closed=false;
+  let job,closed=false,writing=false,changes=Promise.resolve();
+
+  // Serialize changes to the saved job without holding up cancellation while a
+  // transfer is waiting for bytes. A new job can queue while the old one drains.
+  function change(fn) {
+    const result=changes.then(fn);
+    changes=result.catch(()=>{});
+    return result;
+  }
+  function checkOffer(share,{id,model,asked}) {
+    if(!share) throw Error('Worker '+id+' does not share a folder now. Its owner starts --worker --share-model DIR');
+    if(!share.models.some(m=>m.model===model)) throw Error('Worker '+id+' shares only '+share.models.map(m=>m.model).join(', '));
+    if(!share.offers.some(m=>m.model===model&&m.sha256===asked.sha256)) throw Error('Worker '+id+' shares a different layout for '+model);
+  }
 
   function start({id,model,pin,parts,dir,maxMbps}) {
     const asked=askedLayout(model,pin);
@@ -67,6 +83,7 @@ export async function fetchDesk({state,save,put,get,busy,log=console.log,sleep=p
   const saved=await json(jobFile);
   if(saved) {
     try {
+      if(!enrolled(saved.id)) throw Error('Worker is no longer enrolled');
       job=start(saved);
       log('The transfer of '+job.model+' from '+job.id+' continues when that worker shares its folder again');
     } catch(e) {log('Dropped the saved transfer. '+plain(e));await unlink(jobFile);}
@@ -106,8 +123,7 @@ export async function fetchDesk({state,save,put,get,busy,log=console.log,sleep=p
     }
   }
 
-  async function transfer(link) {
-    const mine=job;
+  async function transfer(link,mine) {
     await put(link.socket,{open:mine.asked.sha256});
     const {layout:text,have}=await get(link.read,silenceMs);
     const layout=openLayout(mine.asked,text),files=chooseParts(layout,mine.parts);
@@ -122,42 +138,54 @@ export async function fetchDesk({state,save,put,get,busy,log=console.log,sleep=p
     log('Fetching '+plan.todo.length+' of '+files.length+' files of '+layout.id+' from '+mine.id+' to '+plan.root+', '+gb(plan.need)+' to receive');
     await fetchFiles({...link,put,get},layout,plan,{busy,stopped:()=>closed||mine!==job||mine.cancelled,maxMbps:mine.maxMbps,progress:p=>note(mine,p),
       async receipt(path,value) {receipts[path]=value;await save(receiptFile,receipts);}});
-    mine.finished=true;
-    mine.state='complete';
-    log('Complete: '+files.length+' files of '+layout.id+' ('+gb(mine.total)+') in '+plan.root);
+    return 'Complete: '+files.length+' files of '+layout.id+' ('+gb(mine.total)+') in '+plan.root;
   }
 
   // Runs as long as the worker is connected.
   async function session(id,socket,read,hello) {
     if(shares.has(id)) return put(socket,{accepted:false,retry:true,reason:'An earlier connection of this worker still shares a folder'});
-    if(hello.share!==1||!Array.isArray(hello.models)||hello.models.length>shareModels.length+1||
-       hello.models.some(m=>typeof m?.sha256!=='string'||!shareModels.includes(m.model)||!Number.isSafeInteger(m.files))) throw Error('Invalid offer of model files');
-    const link={socket,read},share={models:hello.models.map(({model,files})=>({model,files}))};
+    if(hello.share!==1||!Array.isArray(hello.models)||!hello.models.length||hello.models.length>shareModels.length+1||
+       hello.models.some(m=>typeof m?.sha256!=='string'||!/^[a-f0-9]{64}$/.test(m.sha256)||!shareModels.includes(m.model)||!Number.isSafeInteger(m.files)||m.files<1)) throw Error('Invalid offer of model files');
+    const link={socket,read},share={offers:hello.models,models:hello.models.map(({model,files})=>({model,files}))};
     shares.set(id,share);
-    socket.once('close',()=>{if(shares.get(id)===share) shares.delete(id);});
     try {
       await put(socket,{accepted:true});
       log('Worker '+id+' shares '+share.models.map(m=>m.model+' ('+m.files+' files)').join(', ')+'. Fetch with: fetch '+id+' --model '+share.models[0].model+' --parts all --model-dir DIR');
       let spoke=performance.now();
       while(!socket.destroyed&&!closed) {
-        if(job&&job.id===id&&!job.finished&&!job.error) {
+        if(!writing&&job&&job.id===id&&!job.finished&&!job.error) {
           const mine=job;
-          try {await transfer(link);}
+          writing=true;
+          try {
+            checkOffer(share,mine);
+            const message=await transfer(link,mine);
+            await change(async()=>{
+              if(mine!==job) return;
+              await unlink(jobFile);
+              mine.finished=true;
+              mine.state='complete';
+              log(message);
+            });
+          }
           catch(e) {
             // Nothing is outstanding after a cancellation, so the worker can stay.
             if(mine.cancelled&&!socket.destroyed&&/cancelled/.test(e.message)) continue;
             if(mine.cancelled||closed) throw e;
             mine.rates=[];
             if(!lost(e)) {
-              mine.error=plain(e);
-              mine.state='failed';
-              log('Transfer failed. '+mine.error);
+              await change(async()=>{
+                if(mine!==job) return;
+                mine.error=plain(e);
+                mine.state='failed';
+                log('Transfer failed. '+mine.error);
+                await unlink(jobFile);
+              });
             } else {
               mine.state='waiting for the worker';
               log('Transfer interrupted. '+plain(e)+'. It continues when '+id+' is back');
             }
             throw e;
-          } finally {if((mine.finished||mine.error)&&mine===job) await unlink(jobFile).catch(()=>{});}
+          } finally {writing=false;}
           spoke=performance.now();
         }
         if(performance.now()-spoke>=20000) {
@@ -175,19 +203,22 @@ export async function fetchDesk({state,save,put,get,busy,log=console.log,sleep=p
       if(!job||job.id!==id||job.finished||job.error) throw Error('No transfer from '+id);
       job.cancelled=true;
       job=undefined;
-      await unlink(jobFile).catch(()=>{});
+      await unlink(jobFile);
       return 'Cancelled. Files received so far stay, and the same fetch continues with them';
     }
     if(job&&!job.finished&&!job.error) throw Error('A transfer from '+job.id+' is not finished. Follow it with watch, or use fetch '+job.id+' --cancel');
     if(typeof dir!=='string'||!dir) throw Error('Name the destination with --model-dir');
     const next=start({id,model,pin,parts,dir:resolve(dir),maxMbps});
-    if(!shares.has(id)) throw Error('Worker '+id+' does not share a folder now. Its owner starts --worker --share-model DIR');
-    if(!shares.get(id).models.some(m=>m.model===model)) throw Error('Worker '+id+' shares only '+shares.get(id).models.map(m=>m.model).join(', '));
+    checkOffer(shares.get(id),next);
     await save(jobFile,{id,model,pin,parts,dir:next.dir,maxMbps});
     job=next;
     return 'Fetching '+parts+' of '+model+' from '+id;
   }
-  return {session,command,describe,shares:()=>Array.from(shares,([id,{models}])=>({id,models})),close(){closed=true;}};
+  const revoke=id=>change(()=>{
+    if(job?.id===id&&!job.finished&&!job.error) return command({id,cancel:true});
+  });
+  return {session,command:message=>change(()=>command(message)),revoke,describe,
+    shares:()=>Array.from(shares,([id,{models}])=>({id,models})),close(){closed=true;}};
 }
 
 // The command stays until the transfer ends. Stopping it does not stop the

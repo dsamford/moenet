@@ -563,7 +563,7 @@ export async function startServer(opts,{modelRoot=join(home,'models','phase0'),s
     const current=running==='chain'?chain?.members[0].current:live.get(running);
     return current?.status!=='resident';
   };
-  const desk=await fetchDesk({state,save,put,get,busy:computing,log});
+  const desk=await fetchDesk({state,save,put,get,busy:computing,enrolled:id=>members.has(id),log});
   function status() {
     return {bind,elasticPool:1,historyTrial:2,qualitySuite:qualitySuiteVersion,...(named.length&&{bindings}),localPeers:links.peers.local,internetPeers:links.peers.internet,pin,dir,profile,...budget,...(cuda&&{coordinator:'cuda',draftKernels:draftKernels()}),
       gpuWorkers:workers,...(layerMs!==undefined&&{layerTiming:{source:opts['layer-ms']===undefined?'auto':'override',value:layerMs}}),pending:Array.from(pending.values(),p=>({...describe(p.request),ip:p.ip,expires:p.expires})),
@@ -976,7 +976,7 @@ export async function startServer(opts,{modelRoot=join(home,'models','phase0'),s
       discovery.drop(id);
       live.get(id)?.socket.destroy();
       sharing.get(id)?.destroy();
-      await Promise.all([flash.drop(id,'revoked'),save(file,{request:m.request,revoked:true})]);
+      await Promise.all([desk.revoke(id),flash.drop(id,'revoked'),save(file,{request:m.request,revoked:true})]);
       if(pool.owns(id)) {
         await flashTask;
         await pool.release(id);
