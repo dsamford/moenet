@@ -107,6 +107,21 @@ test("the operator's choice of cards stays and is checked too",async()=>{
   }
 });
 
+test('operator masks still require unique and usable HIP ordinals for owners and helpers',async()=>{
+  const {native:[a,b],view}=host([card(1),card(2)]);
+  const source={GPU_DEVICE_ORDINAL:'0,1,2'};
+  const check=(...devices)=>view(a,[b],{source,list:async()=>({backends:[{backend:'hip',devices}]})});
+  const at=(index,n)=>({index,deviceId:pci(n)});
+  assert.equal((await check(at(0,1),at(1,2),at(2,3))).index.get(pci(2)),1);
+  for(const other of [0,1])
+    await assert.rejects(check(at(0,1),at(1,2),at(other,3)),/did not confirm/);
+  for(const bad of [2,65535])
+    await assert.rejects(check(at(0,1),at(bad,2)),/did not confirm/);
+  const hip={backend:'hip',devices:[at(0,1)]};
+  await assert.rejects(view(a,[],{source,list:async()=>({backends:[hip,hip]})}),/ambiguous HIP/);
+  await assert.rejects(view({...a,pci:'metal:0'}),/Missing PCI/);
+});
+
 test('a card that is missing, doubled or not alone stops the launch',async()=>{
   const {native:[a,b],view,cards}=host([card(1),card(2)]);
   cards[1].ok=false; // It fails after the first list.

@@ -33,7 +33,7 @@ export async function hipView(worker,helpers=[],{bin,signal,source=process.env,p
   // would not exist, so the worker could not open another card in its place.
   for(const c of [...helpers,worker]) if(c.backend==='hip') {
     const pci=pciAddress(c.pci);
-    if(!pci) throw Error('Missing PCI address of a HIP card');
+    if(!pci||pci.startsWith('metal:')) throw Error('Missing PCI address of a HIP card');
     cards.delete(pci);
     cards.set(pci,c.index);
   }
@@ -52,7 +52,9 @@ export async function hipView(worker,helpers=[],{bin,signal,source=process.env,p
     let found;
     try {
       const {backends}=await list(bin,signal,visible===undefined?source:{...source,HIP_VISIBLE_DEVICES:visible});
-      const hip=backends.find(b=>b?.backend==='hip');
+      const records=backends.filter(b=>b?.backend==='hip');
+      if(records.length>1) throw Error('ambiguous HIP device lists');
+      const [hip]=records;
       if(!hip||hip.error||!Array.isArray(hip.devices)) throw Error(hip?.error||'no HIP device list');
       found=hip.devices;
     } catch(error) {
@@ -65,7 +67,10 @@ export async function hipView(worker,helpers=[],{bin,signal,source=process.env,p
       return [pci,same.length===1?same[0].index:undefined];
     }));
     const numbers=[...index.values()];
-    if(numbers.every(i=>Number.isSafeInteger(i)&&i>=0)&&new Set(numbers).size===numbers.length&&
+    // An operator filter may leave extra cards visible. Even an unselected
+    // card must not claim the ordinal we are about to give to the worker.
+    if(numbers.every(i=>Number.isSafeInteger(i)&&i>=0&&i<65535&&i<found.length&&
+         found.filter(d=>d?.index===i).length===1)&&
        (visible===undefined||found.length===cards.size&&numbers.every((n,i)=>n===i))) return {visible,index};
     problem='';
   }
