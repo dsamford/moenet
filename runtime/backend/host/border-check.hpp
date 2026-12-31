@@ -126,7 +126,8 @@ template<class C> struct Chain {
     Frame frame=Frame::float32;
     bool split=false,exact=false; // exact: the first machine ignores a compressed frame
     uint32_t batch=0,request=1,end=0;
-    std::function<void(std::vector<Bytes> &)> tamper; // changes the messages of the first border
+    std::function<void(std::vector<Bytes> &)> tamper; // changes the messages of border `at_border`
+    size_t at_border=0;
 
     Chain(C &check,const mnb_segment_desc &all,const std::vector<uint32_t> &at,const std::vector<Cut> &cuts,Padding padding=Padding::none,const std::vector<uint32_t> &own={}):c(check) {
         const auto session=[&]{return std::make_unique<Session>(*c.lib,c.o.device,c.o.path.c_str(),c.o.threads);};
@@ -233,7 +234,7 @@ template<class C> struct Chain {
             if(i+1==m.size()) break;
             const Row seen=rebuilt(x,frame);
             auto parts=m[i]->message(b,frame==Frame::float32 || exact?nullptr:&seen,split);
-            if(!i && tamper) tamper(parts);
+            if(i==at_border && tamper) tamper(parts);
             m[i+1]->parts=std::move(parts);
             x=seen;
         }
@@ -325,7 +326,64 @@ template<class C> void run_check(C &c) {
         c.same("three machines, one with two roles",three.run(rows,mixed),want);
         three.split=true;
         c.same("the same in two parts",three.run(rows,mixed),want);
+        // The usual machine in the middle: several blocks, a second card, and three shares at once. Its first
+        // block belongs to it and has experts before it and beside it, a later one only beside it. Behind
+        // its last block it is the first machine of the next border. Every share is another set.
+        const auto beside=spread_set(N,N/8);
+        std::vector<uint32_t> last=cut(N/8,true).away;
+        const auto make=[&](Padding p) {return std::make_unique<Chain<C>>(c,d,std::vector<uint32_t>{1,4},std::vector<Cut>{{away,near},{last,{}}},p,beside);};
+        for(const Padding p: {Padding::none,Padding::steps,Padding::full}) for(const bool split: {false,true}) {
+            auto many=make(p);
+            many->split=split;
+            const auto &x=*many->m[1];
+            c.verdict("the middle one has all three shares",x.second && x.near && x.own && x.split==2 && x.first && x.held && x.block==4,"yes");
+            c.same(std::string("  ")+(p==Padding::none?"plain":p==Padding::steps?"in steps":"in full")+(split?", two parts":""),many->run(rows,mixed),want);
+        }
+        auto many=make(Padding::steps);
+        for(uint32_t n=1;n<=16;n++) c.same(text("  rows",n),many->run(rows,{n}),want);
+        // Faults at the second border. The first one already did its part of the batch.
+        std::vector<Bytes> other;
+        const std::vector<std::pair<const char *,std::function<void(std::vector<Bytes> &)>>> faults={
+            {"missing",[](std::vector<Bytes> &m){m.clear();}},
+            {"of the batch before",[&](std::vector<Bytes> &m){m=other;}},
+            {"for the other border",[](std::vector<Bytes> &m){put(m[0],18,uint16_t(2));}},
+            {"with another expert of the first machine",[&](std::vector<Bytes> &m){ // one product more than sent
+                const auto id=[&](size_t k){return uint32_t(get<uint16_t>(m[0].data(),header+2*k));};
+                const auto chosen=[&](uint32_t e){for(size_t k=0;k<d.experts_used;k++) if(id(k)==e) return true; return false;};
+                size_t k=0;
+                while(k<d.experts_used && std::count(last.begin(),last.end(),id(k))) k++;
+                const auto e=std::find_if(last.begin(),last.end(),[&](uint32_t e){return !chosen(e);});
+                need(k<d.experts_used && e!=last.end(),"no such expert in this row");
+                put(m[0],header+2*k,uint16_t(*e));
+            }},
+        };
+        many->at_border=1;
+        for(const auto &x: faults) {
+            many->tamper=nullptr;
+            many->reset();
+            many->tamper=[&](std::vector<Bytes> &m){other=m;};
+            many->decode(c.residuals(0,16),16);
+            many->tamper=x.second;
+            bool refused=false,ended=false;
+            std::string why;
+            try {many->decode(c.residuals(16,16),16);} catch(const std::exception &e) {refused=true; why=e.what();}
+            many->tamper=nullptr;
+            try {many->end=16; many->decode(c.residuals(16,16),16);} catch(const std::exception &) {ended=true;}
+            c.verdict(std::string("second border, message ")+x.first,refused && ended,why);
+        }
+        c.same("  a new request after errors",many->run(rows,mixed),want);
+        for(size_t border=0;border<2;border++) {
+            many->at_border=border;
+            many->tamper=[&](std::vector<Bytes> &m) {
+                const size_t n=get<uint16_t>(m[0].data(),20),at=header+size_t(m[0][16])*d.experts_used*6+place_bytes(n);
+                if(n) std::fill_n(m[0].begin()+ptrdiff_t(at),size_t(d.latent)*4,uint8_t(0));
+            };
+            c.verdict(text("planted: one product is zero at border",border+1),many->run(rows,mixed)!=want,"found");
+        }
+        many->tamper=nullptr;
         // 3. Rollback, also of a part of a batch. Then go on, with other rows in between.
+        for(Chain<C> *chain: {&three,many.get()}) {
+        auto &three=*chain;
         Row got,expected;
         for(uint32_t back=1;back<=d.max_rollback;back++) for(const uint32_t kept: {0u,3u}) {
             three.reset();
@@ -343,7 +401,8 @@ template<class C> void run_check(C &c) {
             }
             expected.insert(expected.end(),want.begin()+ptrdiff_t((16+kept)*c.width()),want.begin()+ptrdiff_t(32*c.width()));
         }
-        c.same("rollback on three machines",got,expected);
+        c.same(chain==many.get()?"rollback with all three shares":"rollback on three machines",got,expected);
+        }
         auto &a=*three.m[0]->card;
         std::vector<int32_t> ids(16*d.experts_used);
         Row w(ids.size()),l(16*d.latent);

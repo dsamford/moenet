@@ -10,7 +10,10 @@ import {isBeat} from './run-report.mjs';
 
 export const borderRoute=2; // the version of a private route that can name one
 export const borderAbility=Object.freeze({versions:[1],sides:['first','second'],parts:['whole'],products:['float32'],input:['exact'],
-  paths:['direct'],padding:['none'],models:['flash'],rows:16});
+  paths:['direct'],padding:['bucket16','none'],models:['flash'],rows:16});
+// The number of products in a batch says something about its text. In steps of 16 an observer of the
+// encrypted link sees less of it. 'none' is for comparisons.
+export const borderPadding='bucket16';
 export const sendsBorder=32,expectsBorder=64; // flags of a worker's ready frame
 const head=48,used=10,magic=Buffer.from('MBL1');
 const need=(ok,why)=>{if(!ok) throw Error('Border layer: '+why);};
@@ -19,11 +22,11 @@ const need=(ok,why)=>{if(!ok) throw Error('Border layer: '+why);};
 export function sessionBorders(borders,sites,format) {
   if(!borders?.length) return;
   need([format].flatMap(f=>typeof f==='string'?f:Object.values(f)).every(f=>f==='float32'),'the first version needs float32 frames on every link');
-  return borders.map(({from,to,layer,experts,set,inexact})=>{
+  return borders.map(({from,to,layer,experts,set,inexact,padding=borderPadding})=>{
     const second=sites.findIndex(s=>s.cards[0].id===from),first=second-1;
     need(first>0&&sites[first].cards.at(-1).id===to&&sites[second].cards[0].first===layer&&sites[first].cards.at(-1).last===layer-1,
       'layer '+layer+' does not lie between two neighbouring workers');
-    return {first,second,layer,experts,set,version:1,parts:'whole',products:'float32',input:'exact',path:'direct',padding:'none',sameKernel:inexact!==true};
+    return {first,second,layer,experts,set,version:1,parts:'whole',products:'float32',input:'exact',path:'direct',padding,sameKernel:inexact!==true};
   });
 }
 

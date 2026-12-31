@@ -29,7 +29,7 @@ const home={id:'home',manifestSha256:model,devices:[{...gpu(0),worker:{backend:'
 const site=(id,cards=1,worker)=>({id,manifestSha256:model,devices:Array.from({length:cards},(_,i)=>gpu(i,worker))});
 const layers=[['home/Vulkan0',1],['a/Vulkan0',5],['a/Vulkan1',5],['b/Vulkan0',12],['c/Vulkan0',13]];
 const ids=[3,7,100,511],set=(layer,list=ids)=>privateSet(key,model,layer,list);
-const border={site:'b',from:'Vulkan0',to:'Vulkan1',toSite:'a',layer:12,experts:4,set:set(12)};
+const border={site:'b',from:'Vulkan0',to:'Vulkan1',toSite:'a',layer:12,experts:4,padding:'none',set:set(12)};
 const route=(moves=[border],version=2)=>({version,modelSha256:model,layers,moves});
 const assembled=(moves,version,more={},sites=[home,site('a',2),site('b'),site('c')])=>assembleFlash({manifestSha256:model,epoch:1,context:32768,relay:true,
   format:'float32',privateExperts:route(moves,version),...more},sites);
@@ -55,6 +55,9 @@ test('version 2 of a private route names layers between two neighbouring machine
   refused({toSite:'nobody'},/outside the route/);
   refused({ids},/invalid set/);
   refused({copies:1},/invalid set/);
+  for(const padding of ['full','steps','',null,16]) refused({padding},/invalid set/);
+  ok([{...border,padding:'bucket16'}]);
+  assert.throws(()=>validatePrivateRoute(route([{site:'a',from:'Vulkan0',to:'Vulkan1',layer:3,experts:1,set:set(3),padding:'none'}],1),'flash',model),/invalid set/);
   refused({experts:481},/invalid set/);
   refused({site:'a',from:'Vulkan0',toSite:'home',to:'Vulkan0',layer:2},/coordinator/);
   assert.throws(()=>ok([border,{...border,set:set(12,[1])}]),/helper twice/);
@@ -142,10 +145,10 @@ test('a border session never starts without its direct link',()=>{
 });
 
 // What a native worker writes behind a frame
-function native(number,pos,rows,products,fill=.5) {
-  const m=Buffer.alloc(borderWireBytes({model:'flash',rows,path:'direct'},products));
+function native(number,pos,rows,products,fill=.5,layer=12,padding='none') {
+  const m=Buffer.alloc(borderWireBytes({model:'flash',rows,path:'direct',padding},products));
   m.write('MBL1');m.writeUInt32LE(m.length-48,4);m.writeUInt32LE(number,8);m.writeUInt32LE(pos,12);
-  m[16]=rows;m[17]=10;m.writeUInt16LE(12,18);m.writeUInt16LE(products,20);
+  m[16]=rows;m[17]=10;m.writeUInt16LE(layer,18);m.writeUInt16LE(products,20);
   for(let at=48;at<m.length;at+=4) m.writeFloatLE(fill,at);
   return m;
 }
@@ -191,7 +194,7 @@ function pair(t) {
   return sockets;
 }
 function chain(t,session,edges,{late=0,change=m=>m}={}) {
-  const [decoder,pipe]=pair(t),links=[{relays:[]}],seen=[],order=[];
+  const [decoder,pipe]=pair(t),links=[{relays:[]}],seen=[],owners=[],order=[];
   for(let i=1;i<session.sites.length;i++) {
     const [socket,up]=pair(t);
     links.push({up,readUp:reader(up,true),promptTokens:19});
@@ -209,15 +212,16 @@ function chain(t,session,edges,{late=0,change=m=>m}={}) {
       order.push('frame '+seq);
       const {message}=await info.border;
       order.push('message '+seq);
-      seen.push(toWorker(Buffer.from(message),seq));
+      seen.push(toWorker(Buffer.from(message),seq));owners.push(index);
     }
     if(sides.first&&i===s.cards.length-1) info.borderOut=(async()=>{
       if(late) await new Promise(r=>setTimeout(r,late));
-      return {message:change(native(seq,pos,rows,products[seq-1]),seq),products:products[seq-1]};
+      const {layer,padding}=sides.first;
+      return {message:change(native(seq,pos,rows,products[seq-1],.5,layer,padding),seq,index),products:products[seq-1]};
     })();
     return frame(seq,pos,rows,last===36,seq+last);
   }})));
-  return {decoder,links,seen,order,run:()=>links.map((l,i)=>serveFlashHop({...session,format:'float32'},i,l,stages[i],{pipe:i?undefined:pipe,timeout:deadline}))};
+  return {decoder,links,seen,owners,order,run:()=>links.map((l,i)=>serveFlashHop({...session,format:'float32'},i,l,stages[i],{pipe:i?undefined:pipe,timeout:deadline}))};
 }
 async function whole(t,session,edges,options) {
   const c=chain(t,session,edges,options),workers=c.run(),read=reader(c.decoder,true),got=[];
@@ -258,6 +262,56 @@ test('two borders in a row, the middle machine has both parts',()=>{
   assert.deepEqual(session.borders.map(b=>[b.first,b.second,b.layer]),[[1,2,12],[2,3,24]]);
   assert.deepEqual(cardBorders(session,'b/Vulkan0'),{first:session.borders[1],second:session.borders[0]});
   assert.equal(borderFlags(cardBorders(session,'b/Vulkan0')),96);
+});
+
+// Machine b owns layer 12 together with a, and holds experts of c's layer 24.
+const row=(more={})=>[{...border,...more},{...border,...more,site:'c',to:'Vulkan0',toSite:'b',layer:24,set:set(24)}];
+
+test('without another choice the messages are padded, and that is part of the route',()=>{
+  const {padding,...open}=border,sessions=[[open],[{...open,padding:'bucket16'}],[border]].map(m=>planned(m).session);
+  assert.equal(padding,'none');
+  assert.deepEqual(sessions.map(s=>s.borders[0].padding),['bucket16','bucket16','none']);
+  assert.equal(sessions[0].fingerprint,sessions[1].fingerprint);
+  assert.notEqual(sessions[0].fingerprint,sessions[2].fingerprint);
+  assert.match(borderLine(sessions[0],sessions[0].borders[0],15,ids),/ 12 15 bucket16 3,7,100,511$/);
+});
+
+test('the middle machine of two borders takes one message and sends the other in every batch',async t=>{
+  const plain=await whole(t,planned([],1).session,[1,2]);
+  for(const padding of ['none','bucket16']) for(const late of [0,20]) {
+    const {session}=planned(row({padding})),{seen,owners,order,got,results}=await whole(t,session,[1,2],{late});
+    for(const [site,layer] of [[2,12],[3,24]])
+      assert.deepEqual(seen.filter((_,i)=>owners[i]===site),batches.map(([pos,n],i)=>native(i+1,pos,n,products[i],.5,layer,padding)));
+    assert.equal(order.filter(l=>l.startsWith('message')).length,2*batches.length);
+    assert.deepEqual(got,plain.got);
+    assert.deepEqual(results.slice(0,4).map(r=>r.wire),plain.results.slice(0,4).map(r=>r.wire));
+    assert.deepEqual(results.slice(0,4).map(r=>(r.borders??[]).map(b=>[b.layer,b.side,b.peer,b.phase].join(' '))),[[],
+      ['12 first 2 prefill','12 first 2 decode'],['12 second 1 prefill','12 second 1 decode','24 first 3 prefill','24 first 3 decode'],
+      ['24 second 2 prefill','24 second 2 decode']]);
+  }
+});
+
+test('with two borders a fault at either one ends the whole session',async t=>{
+  const {session}=planned(row({padding:'bucket16'}));
+  for(const edges of [[1],[2]]) {
+    const c=chain(t,session,edges),all=Promise.allSettled(c.run());
+    c.decoder.end(frame(1,0,1));
+    const results=await limit(all,deadline),blind=edges[0]===1?[2,3]:[1,2];
+    for(const i of blind) assert.match(results[i].reason.message,/no direct link. Nothing was sent/);
+    assert.deepEqual(c.seen,[]);
+  }
+  // The second batch is damaged. A message for the other border, of the batch before, or of another length.
+  for(const site of [1,2]) for(const [what,damage] of [
+    ['the other border',m=>{m.writeUInt16LE(site===1?24:12,18);return m;}],
+    ['another position',m=>{m.writeUInt32LE(0,12);return m;}],
+    ['one bucket less',m=>{const b=Buffer.from(m.subarray(0,m.length-6144));b.writeUInt32LE(b.length-48,4);return b;}],
+  ]) {
+    const c=chain(t,session,[1,2],{change:(m,seq,index)=>seq===2&&index===site?damage(m):m}),all=Promise.allSettled(c.run());
+    c.decoder.end(Buffer.concat(batches.map(([pos,n],i)=>frame(i+1,pos,n))));
+    const results=await limit(all,deadline);
+    assert.ok(results.every(r=>r.status==='rejected'),what+' from '+site);
+    assert.ok(c.seen.filter((_,i)=>c.owners[i]===site+1).length<=1,what+' reached the owner');
+  }
 });
 
 test('a missing link stops both machines before a frame, a damaged message the whole session',async t=>{

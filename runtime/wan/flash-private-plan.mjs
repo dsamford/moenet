@@ -71,7 +71,7 @@ export function planPrivateFlash({privateExperts,expertPlan,sites,include=[],con
     return {...d,budgetBytes,...b,spareBytes:budgetBytes-b.estimatedVramBytes,stageMs:null};
   });
   const cards=new Map(devices.map(d=>[d.id,d])),pairs=new Set();
-  const moves=privateExperts.moves.map(({site,from,to,toSite,layer,experts,set})=>{
+  const moves=privateExperts.moves.map(({site,from,to,toSite,padding,layer,experts,set})=>{
     const a=cards.get(site+'/'+from),b=cards.get((toSite??site)+'/'+to),bytes=experts*expertBytes,pair=a.id+' '+b.id;
     if(!poolWorker(a.worker)||!poolWorker(b.worker)) throw Error('A private expert set needs a native INT8 pool on '+a.id+' and '+b.id);
     const mixed=kernelPolicy(a.worker,b.worker,privateExperts.inexact);
@@ -86,7 +86,7 @@ export function planPrivateFlash({privateExperts,expertPlan,sites,include=[],con
       d.spareBytes-=delta+ipc;
     }
     pairs.add(pair);
-    return {site,from:a.id,to:b.id,...(toSite!==undefined&&{toSite}),layer,experts,bytes,pool:1,set,...mixed};
+    return {site,from:a.id,to:b.id,...(toSite!==undefined&&{toSite}),...(padding!==undefined&&{padding}),layer,experts,bytes,pool:1,set,...mixed};
   });
   const expertMoves=moves.filter(m=>m.toSite===undefined),borders=moves.filter(m=>m.toSite!==undefined);
   const siteRanges=[];

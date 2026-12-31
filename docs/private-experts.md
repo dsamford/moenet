@@ -113,6 +113,8 @@ Use `"version": 2` and add `toSite` to the move. `site` and `from` are the owner
 - The first machine also needs the file of the shared layer.
 - The coordinator and both machines start with `--peer-links`, and every link uses `float32`. If the direct link fails, the session stops before the first batch. Nothing goes through the coordinator instead.
 - The coordinator's own card can't share a layer this way yet, and neither can Nano.
+- Messages are padded to a multiple of 16 products (`bucket16`). `"padding": "none"` in the move turns that off for comparisons. It saves some traffic, but then the size of every message tells an observer of the link how many of the shared experts a batch used.
+- A machine in the middle can share its first layer with the machine before and hold experts for the machine after it.
 - A layer can have experts on the machine before and on other cards of its owner at the same time, 480 in all.
 
 The first machine sees which of its experts a batch uses, and the second machine gets the whole choice of the layer, as it does anyway. The run writes only rounded totals of these messages to the log. With exact sizes and the prompt, others could work out which experts the first machine holds.

@@ -65,6 +65,7 @@ export function writePrivateDocument(file,model,value) {
 //  moves:[{site,from,to,layer,experts,set},...]}
 // `to` is a card of `site`. Version 2, for Flash, also has moves with `toSite`: `to` is then the last card of
 // the machine right before, and `layer` the first of `from`, the two halves of a border layer.
+// `padding` belongs to such a move only: 'bucket16', also without it, or 'none'.
 // The digest covers neither machine nor card, so both machines keep the set with the same key.
 export function validatePrivateRoute(route,model,modelSha256) {
   need(only(route,['version','modelSha256','inexact','layers','moves'])&&(route.version===1||(route.version===2&&model==='flash'))&&
@@ -86,8 +87,8 @@ export function validatePrivateRoute(route,model,modelSha256) {
   for(const m of moves) {
     // Nothing else may travel. In particular this refuses `ids`.
     const far=route.version===2&&m?.toSite!==undefined,helper=far?m.toSite+'/'+m.to:m?.to;
-    need(only(m,['site','from','to','layer','experts','set',...(far?['toSite']:[])])&&text(name,m.site)&&text(device,m.from)&&text(device,m.to)&&
-      (far?text(name,m.toSite)&&m.toSite!==m.site:m.from!==m.to)&&
+    need(only(m,['site','from','to','layer','experts','set',...(far?['toSite','padding']:[])])&&text(name,m.site)&&text(device,m.from)&&text(device,m.to)&&
+      (far?text(name,m.toSite)&&m.toSite!==m.site&&(m.padding===undefined||m.padding==='bucket16'||m.padding==='none'):m.from!==m.to)&&
       count(m.layer,last)&&count(m.experts,most)&&text(hex,m.set),'the route holds an invalid set');
     const own=range.get(m.site+'/'+m.from);
     need(own&&range.has(far?helper:m.site+'/'+m.to),'a set names a card outside the route');
