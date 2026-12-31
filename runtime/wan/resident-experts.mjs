@@ -1,0 +1,130 @@
+import {validateExact} from './resident-exact.mjs';
+// A cost record cannot change a budget, native binding or file range.
+// Integer microseconds keep independent Flash assignments reproducible.
+export const residentKeepRatio=1.03;
+const size={flash:36,nano:28};
+// Both profiles have 512 routed experts. Leave at least one 32-expert
+// tile on each device. Each price vector is indexed by the number moved.
+const tile=32,cuts=512/tile-1,maxLinks=512;
+function vector(xs,length,accept) {
+  if(!Array.isArray(xs)||xs.length!==length) return false;
+  for(const x of xs) if(!accept(x)) return false; // reject sparse arrays too
+  return true;
+}
+const name=x=>typeof x==='string'&&/^[A-Za-z0-9_.:-]{1,96}$/.test(x);
+const hasOnly=(x,list)=>x&&typeof x==='object'&&!Array.isArray(x)&&Object.keys(x).every(k=>list.includes(k));
+export const validResidentUs=x=>Number.isSafeInteger(x)&&x>=1&&x<=600000000;
+export const fitsResidentFrame=plan=>plan.model!=='flash'||Buffer.byteLength(JSON.stringify(plan))<=48000;
+const key=(site,id)=>site+'/'+id;
+const edge=(site,from,to)=>site+'/'+from+'/'+to;
+function requireCost(ok) {
+  if(!ok) throw Error('Invalid resident expert placement costs');
+}
+
+// Explicit whitelist at the worker boundary. Never accept filenames, free memory,
+// ordinals to launch, profiling records, or replacement device IDs here.
+export function validateExpertPlan(plan,model,digest) {
+  requireCost(hasOnly(plan,['model','modelSha256','cards','splits','links','exact','inexact'])&&
+    (plan.inexact===undefined||typeof plan.inexact==='boolean')&&
+    (model==='flash'||model==='nano')&&plan.model===model&&
+    typeof plan.modelSha256==='string'&&/^[a-f0-9]{64}$/.test(plan.modelSha256)&&
+    (digest===undefined||digest===plan.modelSha256));
+  requireCost(Array.isArray(plan.cards)&&plan.cards.length>0&&plan.cards.length<=(model==='flash'?13:72)&&
+    Array.isArray(plan.splits)&&plan.splits.length<=(model==='flash'?1024:maxLinks*size.nano)&&
+    (plan.links===undefined||Array.isArray(plan.links)&&plan.links.length<=maxLinks));
+  const cards=new Map(),seen=new Set();
+  for(const c of plan.cards) {
+    requireCost(hasOnly(c,['site','id','us','prefillUs'])&&name(c.site)&&name(c.id)&&
+      (c.prefillUs===undefined||!!plan.exact&&vector(c.prefillUs,size[model],validResidentUs))&&
+      vector(c.us,size[model],validResidentUs)&&!cards.has(key(c.site,c.id)));
+    cards.set(key(c.site,c.id),c.us);
+  }
+  for(const list of [plan.splits,plan.links??[]]) for(const c of list) {
+    const split=list===plan.splits;
+    requireCost(hasOnly(c,split?['site','from','to','layer','deltaUs']:['site','from','to','us','prefillUs'])&&
+      name(c.site)&&name(c.from)&&name(c.to)&&c.from!==c.to&&cards.has(key(c.site,c.from))&&cards.has(key(c.site,c.to)));
+    if(split) requireCost(Number.isInteger(c.layer)&&c.layer>=1&&c.layer<=size[model]);
+    const id=edge(c.site,c.from,c.to)+'/'+(split?c.layer:'handoff');
+    requireCost(!seen.has(id));
+    seen.add(id);
+    if(split) {
+      const base=cards.get(key(c.site,c.from))[c.layer-1];
+      requireCost(vector(c.deltaUs,cuts,x=>Number.isSafeInteger(x)&&validResidentUs(base+x)));
+    } else requireCost(validResidentUs(c.us)&&(c.prefillUs===undefined||!!plan.exact&&validResidentUs(c.prefillUs)));
+  }
+  if(plan.exact!==undefined) {
+    requireCost(!plan.splits.length);
+    validateExact(plan.exact,model,plan.cards);
+  }
+  if(!fitsResidentFrame(plan)) throw Error('Invalid resident expert placement costs: Flash exceeds 48000 bytes. Supply fewer split links.');
+  return plan;
+}
+
+export function residentStages(plan,cards,model) {
+  if(!plan||plan.model!==model) return;
+  const data=cards.map(c=>plan.cards.find(e=>e.site===c.site&&e.id===(model==='nano'?c.id:c.deviceId??c.id)));
+  if(data.some(c=>!c)) return;
+  // One directed local hand-off per boundary. Never apply a local copy
+  // model to a WAN edge, which is already priced by estimatePipeline().
+  function accumulate(us) {
+    const p=[0];
+    for(const n of us) p.push(p.at(-1)+n);
+    return p;
+  }
+  const prefix=data.map((c,i)=>{
+    const prior=data[i-1];
+    const handoff=prior?.site===c.site?plan.links?.find(l=>l.site===c.site&&l.from===prior.id&&l.to===c.id):undefined;
+    const p=accumulate(c.us);
+    return {p,extra:handoff?.us??0,batch:c.prefillUs?accumulate(c.prefillUs):p,
+      copy:handoff?.prefillUs??handoff?.us??0};
+  });
+  const cost=(i,start,n)=>{
+    const {p,extra}=prefix[i];
+    return n?(p[start+n]-p[start]+extra)/1000:0;
+  };
+  const serviceCost=(i,start,n)=>{
+    const {batch}=prefix[i];
+    return (batch[start+n]-batch[start])/1000;
+  };
+  const prefillCost=(i,start,n)=>serviceCost(i,start,n)+(n?prefix[i].copy/1000:0);
+  const byCut=fn=>counts=>{
+    let start=0;
+    return counts.map((n,i)=>{const v=fn(i,start,n);start+=n;return v;});
+  };
+  // Nano prices stay on the coordinator and can cover several machines.
+  // Index only on demand so whole-layer searches never scan the split table.
+  let splits;
+  return {cost,inexact:plan.inexact===true,...(plan.exact&&{plan}),
+    costs:byCut(cost),prefillCost,prefillCosts:byCut(prefillCost),serviceCost,serviceCosts:byCut(serviceCost),
+    split(i,j,layer,experts) {
+      const a=data[i],b=data[j];
+      if(!a||!b||a.site!==b.site||!Number.isInteger(layer)||layer<1||layer>size[model]||
+        !Number.isInteger(experts)||experts<tile||experts>tile*cuts||experts%tile) return;
+      splits??=new Map(plan.splits.map(s=>[edge(s.site,s.from,s.to)+'/'+s.layer,s.deltaUs]));
+      const delta=splits.get(edge(a.site,a.id,b.id)+'/'+layer);
+      if(delta) return delta[experts/tile-1]/1000;
+    }
+  };
+}
+
+// A split has two different limits on prefill throughput: the elapsed
+// stage time and the physical GPU's work, including all incoming jobs.
+// Generation has one serial critical path and already waits for helpers.
+export function residentPeak(stages,i,start,count,fixed) {
+  if(!stages.plan?.exact) return stages.cost(i,start,count);
+  return Math.max(stages.prefillCost(i,start,count)+(fixed?.prefillMs??0),
+    stages.serviceCost(i,start,count)+(fixed?.serviceMs??0));
+}
+
+export function residentPrices(stages,counts,charge) {
+  if(!stages) return {};
+  const shifted=(values,delta)=>delta?values.map((ms,i)=>(Math.round(ms*1000)+delta[i])/1000):values;
+  return {expertCostMs:shifted(stages.costs(counts),charge?.costUs),
+    ...(stages.plan?.exact&&{
+      expertPrefillMs:shifted(stages.prefillCosts(counts),charge?.prefillUs),
+      expertServiceMs:shifted(stages.serviceCosts(counts),charge?.serviceDeltaUs)})};
+}
+
+export function residentPeaks({expertCostMs,expertPrefillMs,expertServiceMs}) {
+  return expertPrefillMs?expertPrefillMs.map((ms,i)=>Math.max(ms,expertServiceMs[i])):expertCostMs;
+}

@@ -4,6 +4,7 @@
 import {gpuWarmReserve,maxGpuDraft} from '../runtime/wan/context.mjs';
 import {mtp} from '../runtime/wan/decoder.mjs';
 import {chooseChain,reviewChain} from './gpu-chain-plan.mjs';
+import {nanoAssignment,publicNanoPlacement} from '../runtime/wan/nano-split.mjs';
 import {ResidentMemory} from '../runtime/wan/resident-memory.mjs';
 
 const everyPart=Array.from({length:28},(_,i)=>i);
@@ -42,6 +43,7 @@ export async function runChain({members,first,settings,options,relayed,coordinat
   const direct=options.hops?.includes('direct'),{hops}=options,way=i=>direct&&hops[i]==='direct';
   const onward=(request,i)=>direct?{onward:way(i)?request.hopFormats[i]:request.linkFormat[i]}:{};
   await all((c,i)=>put(c.socket,{tokens:task.tokens,capacity,warmPrefix,draftMode,rows,pipeline,
+    ...(c.expertFrames&&{expertWarmup:!!warmup}),
     chain:{box:i+1,boxes,...(direct&&{hops}),...(way(i-1)&&{before:ids[i-1]}),...(way(i)&&{after:ids[i+1]}),...(relayed?.[i]&&{relayed:relayed[i]})}}));
 
   const plan=async()=>{
@@ -50,15 +52,16 @@ export async function runChain({members,first,settings,options,relayed,coordinat
       machines:members.map(({id,current,format},i)=>machineOf(id,current,devices[i],format))};
   };
   async function place(reload) {
-    placement=chooseChain({...await plan(),spare:resident});
+    placement=chooseChain({...await plan(),spare:resident,previous:placement});
     if(reload) review={...review,to:placement.layerCounts};
     activeReturn=placement.returnMode;
-    log('Placement '+ids.join(', ')+' '+JSON.stringify(placement));
+    log('Placement '+ids.join(', ')+' '+JSON.stringify(publicNanoPlacement(placement)));
     const parts=chainParts(placement);
     // Each machine fetches only what it needs and does not have.
     await all((c,i)=>{
       c.layerCounts=placement.layerCounts;
-      return deliver(c,{layerCounts:placement.layerCounts,returnMode:activeReturn,...onward(task,i)},parts[i]);
+      return deliver(c,{layerCounts:placement.layerCounts,returnMode:activeReturn,
+        ...nanoAssignment(placement,ids[i],options.profile),...onward(task,i)},parts[i]);
     });
   }
   async function nextRequest(out) {
@@ -83,8 +86,9 @@ export async function runChain({members,first,settings,options,relayed,coordinat
   await place(false);
   for(;;) {
     const channel={...base,cache,placement,layerFiles:true,chain:{boxes,...(direct&&{hops})},returnMode:activeReturn,layerCounts:placement.layerCounts,
+      ...nanoAssignment(placement,'coordinator',options.profile),
       socket:{destroy() {for(const {current} of members) current.socket.destroy();}},
-      peers:members.map(({current},i)=>({socket:current.socket,linkFormat:task.linkFormat[i],read:current.read,link:current.link,report:current.shareReports,beat:true,beating})),
+      peers:members.map(({current},i)=>({socket:current.socket,linkFormat:task.linkFormat[i],read:current.read,link:current.link,report:current.shareReports,expertFrames:current.expertFrames,beat:true,beating})),
       peerWorkers:members.flatMap(({current})=>current.workers),
       transfer:completed?null:members.map(({id,current})=>({machine:id,...current.transfer})),requestedAt,placementMs:performance.now()-requestedAt,
       capacity,warmPrefix,rows,pipeline,draftMode,resident,completed,review,nextRequest:resident?nextRequest:undefined};

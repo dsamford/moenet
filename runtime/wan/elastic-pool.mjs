@@ -5,6 +5,7 @@ import {maxCards as maxLinuxGpus} from './layer-files.mjs';
 import {pciAddress} from './gpu-memory.mjs';
 import {isNative,peerWorkers,workerSummary,measuredLayers} from './gpu-native.mjs';
 import {chooseElastic} from './elastic-placement.mjs';
+import {offersNanoExact,offersNanoSplit} from './nano-split.mjs';
 import {ResidentMemory} from './resident-memory.mjs';
 
 export function validateInventory(devices,summaries,profile) {
@@ -21,6 +22,8 @@ export function validateInventory(devices,summaries,profile) {
       throw Error('Invalid host GPU inventory');
     ids.add(id); addresses.add(pci);
     return {id,pci,freeBytes:d.freeBytes,totalBytes:d.totalBytes,layerMs:d.layerMs,
+      ...(d.nanoSplit===true&&{nanoSplit:true}),
+      ...(d.nanoExact===true&&{nanoExact:true}),
       ...(d.vramLimitBytes!==undefined&&{vramLimitBytes:d.vramLimitBytes})};
   });
   const workers=peerWorkers(summaries,[...ids],profile);
@@ -73,7 +76,8 @@ export async function inventory({discover,profile,limits,test,time,saved,refused
       const {ms8,ms16}=Object.values(result.times)[0];
       if(![ms8,ms16].every(x=>Number.isFinite(x)&&x>0)) throw Error('Bad device timing');
       Object.assign(saved,result.times);
-      devices.push({...d,pci,layerMs:rows===16?ms16:ms8});
+      devices.push({...d,pci,layerMs:rows===16?ms16:ms8,...(offersNanoSplit(checked)&&{nanoSplit:true}),
+        ...(offersNanoExact(checked)&&{nanoExact:true})});
       workers.push(workerSummary(checked));
     } catch(error) {
       if(running) refused.set(key,error.message);
@@ -99,6 +103,7 @@ export function planInventory(options,previous,resident=false,memory=new Residen
     return {...d,estimatedVramBytes:p.estimatedVramBytes};
   });
   const changed=!previous||active.length!==previous.active.length||active.some((d,i)=>!same(d,previous.active[i]));
-  const moved=changed||!isDeepStrictEqual(previous.plan.layerCounts,plan.layerCounts);
+  const moved=changed||!isDeepStrictEqual(previous.plan.layerCounts,plan.layerCounts)||
+    !isDeepStrictEqual(previous.plan.expertMoves,plan.expertMoves);
   return {plan,active,moved,changed};
 }

@@ -86,6 +86,14 @@ test('several helpers, one shared helper and workers of other makers',async()=>{
   const cuda={backend:'cuda',pci:'0000:09:00.0',index:2},only=await view(cuda,[d]);
   assert.deepEqual(plain(only),['GPU-'+uid(5),{[pci(5)]:0}]);
   assert.deepEqual(ownCards({MNB_DEVICE:'2'},cuda,only),{index:2,env:{MNB_DEVICE:'2',HIP_VISIBLE_DEVICES:'GPU-'+uid(5)}});
+  // A pool names its helper in another variable, together with the maker.
+  const pool=(index,n,backend)=>({MNB_DEVICE:'2',MNB_EXPERT_POOL_MOVE:['9,256',index,pci(n),backend,'matrix',pci(9)].join(',')});
+  for(const [owner,env,want] of [[a,pool(3,5,'hip'),['1','GPU-'+uid(5)+',GPU-'+uid(2),'0']],[a,pool(0,8,'cuda'),['0','GPU-'+uid(2),'0']],
+    [cuda,pool(3,5,'hip'),['2','GPU-'+uid(5),'0']],[cuda,pool(7,8,'sycl'),['2',undefined,'7']]]) {
+    const {env:e}=ownCards(env,owner,await view(owner,hipHelpers(env)));
+    assert.deepEqual([e.MNB_DEVICE,e.HIP_VISIBLE_DEVICES,e.MNB_EXPERT_POOL_MOVE.split(',')[2]],want);
+  }
+  assert.deepEqual(hipHelpers({},[d]),[d]);
   // No HIP card, or another system: nothing changes, and nothing is listed.
   const never={list:()=>assert.fail('listed')};
   assert.equal(await view(cuda,[{backend:'sycl',index:0,pci:pci(9)}],never),undefined);

@@ -19,8 +19,9 @@ import {limit,send} from './peer.mjs';
 import {gpuModel} from './gpu-model.mjs';
 import {launch,reader,validateReply} from './transport.mjs';
 import {gpuTimingEnabled} from './gpu-env.mjs';
-import {hipView} from './hip-view.mjs';
-import {blame,frames,isBeat,isReportFrame,measureLink,packPart,packParts,readBody,readPart,readReportHeader,reportFrame} from './run-report.mjs';
+import {hipHelpers,hipView} from './hip-view.mjs';
+import {confirmNanoAllocations,nanoMove,offersNanoSplit} from './nano-split.mjs';
+import {askReport,blame,frames,isBeat,isReportFrame,measureLink,packPart,packParts,readBody,readPart,readReportHeader,reportFrame} from './run-report.mjs';
 import {phaseFormats,linkMeter,openHeader,wireSize} from './link-format.mjs';
 import {tcpCounters,tcpSince} from './run-sampler.mjs';
 
@@ -36,7 +37,7 @@ async function blamed(worker,job) {
   catch(e) {throw blame(e,worker);}
 }
 
-async function localWorkers(manifest,site,dir,box,open,recorder) {
+async function localWorkers(manifest,site,dir,box,open,recorder,expertWarmup) {
   validateGroups(site.owners,site.profile);
   const local=boxOwners(site.owners,box);
   if(!local.length||!isDeepStrictEqual(local,site.workers)) throw Error('Wrong GPU workers for this site');
@@ -86,11 +87,12 @@ async function localWorkers(manifest,site,dir,box,open,recorder) {
       await site.beforeLaunch?.();
       // A worker sees only its own HIP cards. Prove which ones these are before it loads.
       const views=await Promise.all(local.map(async o=>{
-        const native=site.natives?.[o.device];
-        return native&&open===launch?blamed(o.index,()=>hipView(native)):undefined;
+        const native=site.natives?.[o.device],split=site.nanoSplits?.get(o.device);
+        return native&&open===launch?blamed(o.index,()=>hipView(native,hipHelpers(nanoMove(split),split?.placements))):undefined;
       }));
       if(closing) throw Error('GPU site stopped');
       const timing=gpuTimingEnabled(),started=[];
+      const nanoSplitHost=layers&&local.filter(w=>offersNanoSplit(site.natives?.[w.device])).length>=2;
       // Start in pipeline order, but let the two GPUs load concurrently.
       // Demand mapping avoids two simultaneous whole-file prefetches.
       for(const [i,owner] of local.entries()) {
@@ -99,8 +101,10 @@ async function localWorkers(manifest,site,dir,box,open,recorder) {
         started.push({ms:performance.now(),freeBytes:freemem()});
         // No await between two launches, or close() could miss a worker.
         try {workers.push(open(owner,model,2,{...more,demand:local.length>1,...(site.natives?.[owner.device]&&{native:site.natives[owner.device],view:views[i]}),...(site.cards?.[owner.device]&&{card:site.cards[owner.device]}),...(tailPath&&owner===local.at(-1)&&{tailPath}),
-          ...(process.env.MOENET_EXPERT_PROFILE&&{modelSha256:manifest.modelSha256}),
-          ...(recorder&&{observe:line=>recorder.line(owner.index,line)})}));}
+          ...(nanoSplitHost&&{nanoSplitHost:true}),
+          ...(site.nanoSplits?.has(owner.device)&&{nanoSplit:site.nanoSplits.get(owner.device)}),
+          ...(recorder&&{observe:line=>recorder.line(owner.index,line)}),
+          ...(process.env.MOENET_EXPERT_PROFILE&&{recorder,expertWarmup,modelSha256:manifest.modelSha256})}));}
         catch(e) {throw blame(e,owner.index);}
         recorder?.process(workers.at(-1).pid);
       }
@@ -114,6 +118,7 @@ async function localWorkers(manifest,site,dir,box,open,recorder) {
           hostFreeBytesBefore:started[i].freeBytes,hostFreeBytesAfter:freemem()
         }));
       }));
+      confirmNanoAllocations(site,local,workers,recorder);
       // Long loads can race a cache replacement. Recheck before acknowledging.
       await site.afterLaunch?.();
       if(closing) throw Error('GPU site stopped');
@@ -198,7 +203,7 @@ export async function startGpuListener(manifest,site,dir,open=launch,channel) {
   // This machine's place in the chain. Only the last one owns the final layers
   // and the short reply.
   const box=site.box??1,last=box===lastBox(site.owners);
-  const pool=await localWorkers(manifest,site,dir,box,open,recorder);
+  const pool=await localWorkers(manifest,site,dir,box,open,recorder,channel?.warmup);
   const {endpoint,owners}=site;
   const timeout=endpoint.timeoutMs,tail=last&&owners[0].returnHead===true;
   const mine=boxOwners(owners,box)[0];
@@ -299,7 +304,7 @@ export async function startGpuListener(manifest,site,dir,open=launch,channel) {
       // this session, if it is one.
       async function control(raw) {
         if(isReportFrame(raw)) {
-          const {kind,value,length}=readReportHeader(raw);
+          const {kind,value,length,finalPosition}=readReportHeader(raw);
           if(!shared&&kind!==frames.ping) throw Error('Unexpected run report frame');
           if(kind===frames.ask&&value===1&&channel.beat) {
             await flow.guard(answerReport(recorder,socket,read,value,()=>tcpEnd()));
@@ -313,7 +318,7 @@ export async function startGpuListener(manifest,site,dir,open=launch,channel) {
             if(kind!==frames.ask||seq===reported) throw Error('Unexpected run report frame');
             reported=seq;
             await tcpEnd();
-            await flow.guard(answerReport(recorder,socket,read));
+            await flow.guard(answerReport(recorder,socket,read,0,undefined,finalPosition));
           }
           return;
         }
@@ -437,11 +442,11 @@ export const linkFields=({class:kind,reason,by,own})=>({network:{class:kind,reas
 // The coordinator asks once, after its last reply. This site answers with its
 // part and receives every site's part back.
 export const reportMs=15000;
-export async function answerReport(recorder,socket,read,cut=0,before) {
+export async function answerReport(recorder,socket,read,cut=0,before,finalPosition) {
   // With `cut` another machine ended the run, maybe before this one took part.
   if(cut&&!recorder.open) recorder.begin();
   else await before?.();
-  const part=await (cut?recorder.conclude('stopped',{error:ended()}):recorder.conclude('ok'));
+  const part=await (cut?recorder.conclude('stopped',{error:ended()}):recorder.conclude('ok',{finalPosition}));
   await limit(send(socket,reportFrame(frames.part,packPart(part))),reportMs);
   const {kind,length}=await limit(nextReport(read),reportMs);
   if(kind!==frames.reports) throw Error('Expected the combined run report');
@@ -465,16 +470,16 @@ export async function takePart({kind,length},read,site=1) {
   try {return {part:readPart(body,site)};}
   catch {return {missing:'invalid'};}
 }
-async function collectReport(recorder,socket,read,held) {
+async function collectReport(recorder,socket,read,held,expertFrames=false) {
   let stored=false;
   try {
     if(!held) {
-      await limit(send(socket,reportFrame(frames.ask)),reportMs);
+      await limit(send(socket,askReport(expertFrames?recorder.part():null,expertFrames)),reportMs);
       held=await takePart(readReportHeader(await limit(read(16),reportMs)),read);
     }
     const {part,missing}=held;
     const body=packParts([recorder.part(),...(part?[part]:[])],missing?[{site:1,reason:missing}]:[]);
-    await recorder.combine(body);
+    await recorder.combine(body,part?[part]:[]);
     stored=true;
     await limit(send(socket,reportFrame(frames.reports,body)),reportMs);
     return {stored};
@@ -495,7 +500,7 @@ export async function gatherReports(recorder,peers,{cut=false,ms}) {
   const parts=answers.flatMap(a=>a.part?[a.part]:[]);
   const missing=answers.flatMap((a,i)=>a.part?[]:[{site:peers[i].site,reason:a.missing}]);
   const body=packParts([recorder.part(),...parts],missing);
-  await recorder.combine(body);
+  await recorder.combine(body,parts);
   await Promise.all(peers.map(async(peer,i)=>{
     if(!peer.shared||answers[i].lost) return;
     await limit(send(peer.socket,reportFrame(frames.reports,body)),ms).catch(error=>{answers[i].error=error;});
@@ -585,7 +590,7 @@ export async function connectGpuSite(manifest,site,dir,open=launch,channel,depth
   // One machine shares its fields with the channel, as it always did.
   const conns=channel?.peers??[{...channel,report:channel?.report?.peer===true}];
   if(conns.length!==boxes) throw Error('Expected one connection per GPU machine');
-  const pool=await localWorkers(manifest,site,dir,0,open,recorder);
+  const pool=await localWorkers(manifest,site,dir,0,open,recorder,recorder?.options?.warmup);
   const timeout=endpoint.timeoutMs;
   const hello=gpuHello(manifest,owners);
   const direct=i=>owners[0].hops?.[i]==='direct';
@@ -754,7 +759,7 @@ export async function connectGpuSite(manifest,site,dir,open=launch,channel,depth
           if(flow.error||active) return 'connection-lost';
           await limit(peer.linkTimes('end',{small:3}),ms);
         }
-        const {stored,error}=await limit(collectReport(recorder,peer.socket,peer.read,peer.part),Math.max(1000,until-performance.now()));
+        const {stored,error}=await limit(collectReport(recorder,peer.socket,peer.read,peer.part,peer.expertFrames),Math.max(1000,until-performance.now()));
         peer.part=undefined;
         // Bytes may be missing or left over, so the stream cannot be reused.
         if(error) flow.fail(error);
@@ -841,7 +846,7 @@ function remoteSite(conn,site,{recorder,first,tail=false}={}) {
   // The next header, also when `watch` already waits for it.
   const head=()=>{const promise=held??read(16);held=undefined;return promise;};
   const peer={
-    site,socket,read,link,first,shared,meter,tcpCounters:counters,format:phaseFormats(conn.linkFormat),
+    site,socket,read,link,first,shared,meter,expertFrames:conn.expertFrames===true,tcpCounters:counters,format:phaseFormats(conn.linkFormat),
     flushed:Promise.resolve(),
     sampleTcp:()=>(counters??tcpCounters)(socket),
     listen() {if(conn.beat) peer.life=heartbeat(socket,beat,{...beating,idle:()=>owed===0});},
@@ -922,7 +927,7 @@ function remoteSite(conn,site,{recorder,first,tail=false}={}) {
         if(owed) await send(socket,Buffer.alloc(owed));
         owed=0;
       }
-      await send(socket,reportFrame(frames.ask,undefined,Number(cut&&conn.beat===true)));
+      await send(socket,askReport(conn.expertFrames&&!cut?recorder?.part():null,conn.expertFrames,cut&&conn.beat===true));
       for(;;) {
         const {size,promise}=reading??{size:16,promise:head()};
         reading=undefined;

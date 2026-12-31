@@ -8,10 +8,28 @@ import {flashLayout,flashRoute} from '../runtime/wan/flash-runtime.mjs';
 import {assembleFlash,sanitizeFlashProbe,validateFlashAssignment} from './flash-auto.mjs';
 import {flashFetchBudget,flashFetchLayoutSha256,ensureFlashLayers} from '../runtime/wan/flash-fetch.mjs';
 import {maxBoxes} from '../runtime/wan/layer-files.mjs';
+import {priceRoster} from './resident-planner.mjs';
+import {poolWorker} from '../runtime/wan/expert-pool.mjs';
+
+// Even a single-width map can produce a different cut once shared GPU
+// service is priced. Every site replaying the search needs that rule.
+const exactPlanner=2;
 
 const waitMs=3600000;
-export async function automaticProbe(config,state,probe,signal,limits) {
-  const {snapshot}=await probe(config,config.coordinator,signal);
+
+// The initial offer and any refresh with an older participant use the
+// original strict schema. Every site replays the entire inventory, even
+// the ones without a local split. Never transmit native device indices.
+function withoutPool(d) {
+  if(!d.worker.expertPoolV1) return d;
+  const {backend,arch}=d.worker;
+  return {...d,worker:{backend,arch,expertIpc:backend==='hip'}};
+}
+function legacyProbe(probe) {
+  return {...probe,devices:probe.devices.map(withoutPool)};
+}
+export async function automaticProbe(config,state,probe,signal,limits,exact=false) {
+  const {snapshot,workers}=await probe(config,config.coordinator,signal);
   if(snapshot.id!==config.site) throw Error('Unexpected local Flash site');
   const caps=limits??await savedFlashLimits(state);
   const devices=snapshot.devices.filter(d=>!config.excludeDevices?.includes(d.id)).map(d=>{
@@ -26,17 +44,27 @@ export async function automaticProbe(config,state,probe,signal,limits) {
     (await flashLayout(config.modelDir)).manifestSha256);
   if(snapshot.manifestSha256&&snapshot.manifestSha256!==manifestSha256) throw Error('Wrong local Flash split');
   // Match the wire representation even when optional properties are undefined.
-  return sanitizeFlashProbe(JSON.parse(JSON.stringify({id:config.site,devices,manifestSha256})),{coordinator:config.coordinator});
+  const clean=sanitizeFlashProbe(JSON.parse(JSON.stringify({id:config.site,devices,manifestSha256})),{coordinator:config.coordinator});
+  if(!exact) return clean;
+  // The protocol acknowledgement means this supervisor can replay exact
+  // routes. Only a current native host can open inline lists. Keep older
+  // cards available for whole layers without advertising them as helpers
+  // or owners on this refresh. V1-only refreshes retain their wire format.
+  return {...clean,devices:clean.devices.map(d=>{
+    const w=workers?.find(w=>w.id===d.id);
+    return w?.expertAdmissionV2===true&&poolWorker(w)&&w.pci===d.pci&&
+      w.backend===d.worker.backend&&w.arch===d.worker.arch&&w.path===d.worker.path?d:withoutPool(d);
+  })};
 }
 
-export function flashDiscovery({put,get,beat,beating,log,busy}) {
+export function flashDiscovery({put,get,beat,beating,log,busy,pricing}) {
   const offers=new Map();
-  async function offer(socket,read,{id,inventory,intermediate=false}) {
+  async function offer(socket,read,{id,inventory,intermediate=false,pools,exact}) {
     const probe=sanitizeFlashProbe(inventory);
     if(typeof intermediate!=='boolean') throw Error('Invalid Flash site role');
     if(busy(id)||offers.has(id)) throw Error('Flash enrollment already in use');
     if(offers.size>=maxBoxes) throw Error('Flash capacity offers full');
-    const done=Promise.withResolvers(),entry={id,site:probe.id,probe,socket,read,done,intermediate};
+    const done=Promise.withResolvers(),entry={id,site:probe.id,probe,socket,read,done,intermediate,pools:pools===1,exact:exact===exactPlanner};
     offers.set(id,entry);
     const closed=()=>done.resolve();
     socket.once('close',closed);socket.once('end',closed);
@@ -79,16 +107,60 @@ export function flashDiscovery({put,get,beat,beating,log,busy}) {
   }
   async function assign(trial,config,coordinator,run) {
     const selected=select(trial,config);
+    const exact=pricing?.plan?.exact;
+    const pools=Boolean(exact||pricing?.plan?.splits?.length)&&selected.every(e=>e.pools);
+    const negotiate=pools&&!!exact&&selected.every(e=>e.exact);
+    let supported=true,poolReady=pools,exactReady=negotiate;
     const remote=await Promise.all(selected.map(async e=>{
-      const {inventory}=await ask(e,{op:'refresh'});
+      const {inventory,prices,pools:confirmed,exact:ack}=await ask(e,{op:'refresh',...(pricing&&{prices:1}),
+        ...(pools&&{pools:1}),...(negotiate&&{exact:exactPlanner})});
+      if(prices!==1) supported=false;
+      if(prices!==1||confirmed!==1) poolReady=false;
+      if(ack!==exactPlanner) exactReady=false;
       const p=sanitizeFlashProbe(inventory);
+      if(!pools&&p.devices.some(d=>d.worker.expertPoolV1))
+        throw Error('Unnegotiated Flash expert pool inventory at '+e.site);
       if(p.id!==e.site||p.manifestSha256!==coordinator.manifestSha256) throw Error('Wrong Flash site or split at '+e.site);
       return e.probe=p;
     }));
     if(trial.manifestSha256&&trial.manifestSha256!==coordinator.manifestSha256) throw Error('Wrong coordinator model');
-    const route=assembleFlash({...trial,epoch:trial.epoch??Date.now(),relay:true,
-      manifestSha256:coordinator.manifestSha256},[coordinator,...remote]);
-    const {session}=flashRoute(route.snapshot,route.options);
+    const sites=[coordinator,...(poolReady?remote:remote.map(legacyProbe))];
+    if(pricing&&!supported) log('An older Flash site needs standard automatic placement.');
+    // Even a site without helpers independently verifies all other sites'
+    // assignments. Never send it an exact map unless it confirmed support.
+    let source=supported?pricing:undefined;
+    if(exact&&(!exactReady||!poolReady)) {
+      if(exact.fixed?.length) throw Error('Every Flash site must support fixed expert maps');
+      log('An older Flash site cannot replay exact expert maps. Using compatible placement.');
+      if(source) {
+        const {exact:ignored,cards,links,...plan}=source.plan;
+        const legacy=({prefillUs,us,...record})=>({...record,us:prefillUs??us});
+        source={...source,plan:{...plan,cards:cards.map(legacy),links:links?.map(legacy)}};
+      }
+    }
+    const expertPlan=priceRoster(source,coordinator.manifestSha256,sites,{log,rows:trial.rows??8});
+    if(exact?.fixed?.length&&!expertPlan?.exact) throw Error('Missing fixed Flash expert prices for this roster');
+    // Probe before admission on the already authenticated control sockets.
+    // The later bandwidth probes still belong to the actual execution links.
+    const links=expertPlan?{...trial.links}:trial.links;
+    if(expertPlan) await Promise.all(selected.map(async e=>{
+      if(Object.hasOwn(links,e.site)&&links[e.site].rttMs!==undefined) return;
+      const samples=[];
+      for(let ping=1;ping<=3;ping++) {
+        const before=performance.now();
+        const reply=await ask(e,{op:'pricePing',ping},10000);
+        if(reply?.pong!==ping) throw Error('Unexpected Flash pricing reply');
+        samples.push(performance.now()-before);
+      }
+      const rttMs=Math.round(samples.sort((a,b)=>a-b)[1]*1000)/1000;
+      links[e.site]={...links[e.site],rttMs};
+    }));
+    const route=assembleFlash({...trial,links,expertPlan,epoch:trial.epoch??Date.now(),relay:true,
+      manifestSha256:coordinator.manifestSha256},sites);
+    const {session,plan}=flashRoute(route.snapshot,route.options);
+    if(plan.expertCostMs) log('Flash resident expert estimates (ms) '+plan.expertCostMs.join(', ')+' local splits '+plan.expertMoves.length);
+    if(plan.expertPrefillMs) log('Flash estimated prefill stages (ms) '+plan.expertPrefillMs.join(', ')+
+      ' GPU service (ms) '+plan.expertServiceMs.join(', '));
     const group=session.sites.slice(1).map(s=>selected.find(e=>e.site===s.id));
     if(group.at(-1).intermediate) throw Error('The last Flash site requires a local split with the tail');
     const ids=Object.fromEntries(group.map(e=>[e.site,e.id]));
@@ -97,7 +169,8 @@ export function flashDiscovery({put,get,beat,beating,log,busy}) {
     log('Flash automatic placement '+run.sites.map(s=>s.site+' '+s.groups.join('-')).join(', '));
     try {
       await Promise.all(group.map(async e=>{
-        const ack=await ask(e,{op:'assign',route,fingerprint:session.fingerprint},waitMs);
+        const ack=await ask(e,{op:'assign',route,fingerprint:session.fingerprint,...(poolReady&&{pools:1}),
+          ...(expertPlan?.exact&&{exact:exactPlanner})},waitMs);
         if(ack.accepted!==session.fingerprint) throw Error('Assignment refused by '+e.site);
       }));
       // Release the offer reservation before the ordinary worker redials.
@@ -124,25 +197,33 @@ export async function receiveFlashAssignment({config,state,id,socket,read,probe,
   const closed=()=>gone.abort(Error('Flash offer ended'));
   socket.once('end',closed);socket.once('close',closed);
   const until=signal?AbortSignal.any([signal,gone.signal]):gone.signal;
-  const discover=()=>automaticProbe(config,state,probe,until);
   try {
-    await put(socket,{offer:1,id,inventory,intermediate:config.fetchLayers===true});
+    inventory=legacyProbe(inventory);
+    await put(socket,{offer:1,id,inventory,intermediate:config.fetchLayers===true,startupProbe:1,pools:1,exact:exactPlanner});
     if((await get(read)).offered!==true) throw Error('The coordinator refused Flash discovery');
     log('Connected as '+inventory.id+'. Waiting for automatic placement.');
+    let exact=false;
     for(;;) {
       const msg=await get(read,waitMs);
       if(msg.op==='refresh') {
-        const next=await discover();
+        const pools=msg.prices===1&&msg.pools===1;
+        exact=pools&&msg.exact===exactPlanner;
+        const next=await automaticProbe(config,state,probe,until,undefined,exact);
         // A re-enumeration must not switch to a GPU the operator had excluded
         // or substitute an unqualified device between offer and assignment.
         if(next.devices.some(d=>!inventory.devices.some(old=>old.id===d.id&&old.pci===d.pci&&
           old.worker.backend===d.worker.backend&&old.worker.arch===d.worker.arch)))
           throw Error('Local Flash device identity changed. Reconnect with the new inventory.');
-        inventory=next;
-        await put(socket,{inventory});continue;
+        inventory=pools?next:legacyProbe(next);
+        await put(socket,{inventory,...(msg.prices===1&&{prices:1}),...(pools&&{pools:1}),...(exact&&{exact:exactPlanner})});continue;
+      }
+      if(msg.op==='pricePing'&&Number.isInteger(msg.ping)&&msg.ping>=1&&msg.ping<=3) {
+        await put(socket,{pong:msg.ping});continue;
       }
       if(msg.op!=='assign') throw Error('Expected Flash placement');
-      const {session}=validateFlashAssignment(config,inventory,msg.route);
+      if(msg.route?.snapshot?.expertPlan?.exact&&(!exact||msg.pools!==1||msg.exact!==exactPlanner))
+        throw Error('Unnegotiated Flash exact expert map');
+      const {session}=validateFlashAssignment(config,msg.pools===1?inventory:legacyProbe(inventory),msg.route);
       if(msg.fingerprint!==session.fingerprint) throw Error('Flash assignment fingerprint mismatch');
       const index=session.sites.findIndex(s=>s.id===config.site);
       const cards=session.sites[index].cards;

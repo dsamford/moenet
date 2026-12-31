@@ -87,14 +87,17 @@ export function ownCards(env,{backend,pci,index},view) {
     if(n===undefined) throw Error('The HIP card '+address+' was not confirmed for this worker');
     return n;
   };
-  const own=backend==='hip'?seen(pci):index,move=env.MNB_HIP_EXPERT_MOVE?.split(',');
+  const own=backend==='hip'?seen(pci):index,move=env.MNB_HIP_EXPERT_MOVE?.split(','),pool=env.MNB_EXPERT_POOL_MOVE?.split(',');
   if(move) move[2]=seen(move[3]);
+  if(pool?.[4]==='hip') pool[2]=seen(pool[3]);
   return {index:own,env:{...env,...(view.visible!==undefined&&{HIP_VISIBLE_DEVICES:view.visible}),
-    MNB_DEVICE:env.MNB_DEVICE.replace(/\d+$/,own),...(move&&{MNB_HIP_EXPERT_MOVE:move.join(',')})}};
+    MNB_DEVICE:env.MNB_DEVICE.replace(/\d+$/,own),...(move&&{MNB_HIP_EXPERT_MOVE:move.join(',')}),
+    ...(pool&&{MNB_EXPERT_POOL_MOVE:pool.join(',')})}};
 }
 
-// The helper of a split, from the worker's variables.
-export function hipHelpers(env) {
-  const move=env.MNB_HIP_EXPERT_MOVE?.split(',');
-  return move?[{backend:'hip',index:Number(move[2]),pci:move[3]}]:[];
+// The helpers of a worker, from its variables and its expert list: {backend,pci,index}.
+export function hipHelpers(env,placements=[]) {
+  const move=env.MNB_HIP_EXPERT_MOVE?.split(','),pool=env.MNB_EXPERT_POOL_MOVE?.split(',');
+  return [...(move?[{backend:'hip',index:Number(move[2]),pci:move[3]}]:[]),
+    ...(pool?[{backend:pool[4],index:Number(pool[2]),pci:pool[3]}]:[]),...placements];
 }

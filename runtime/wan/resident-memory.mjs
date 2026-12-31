@@ -35,9 +35,9 @@ export class ResidentMemory {
   // Returns the free bytes to expect after unloading.
   unloaded(plan,cards,loaded,placed=loaded) {
     if(this.#plan!==plan) {
-      // Two loads are comparable only with the same layers on the same physical GPUs.
+      // Two loads are comparable only with the same layers and experts on the same physical GPUs.
       // Every machine counts its Vulkan devices from 0.
-      const layout=JSON.stringify([plan.layerCounts,bindings.get(plan)??placed.map(slot)]);
+      const layout=JSON.stringify([plan.layerCounts,plan.expertMoves,bindings.get(plan)??placed.map(slot)]);
       this.#before=this.#last?.layout===layout?this.#last.used:[];
       this.#plan=plan;
       this.#held=[];

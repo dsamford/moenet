@@ -11,7 +11,7 @@ import {coordinatorFor,decoderDirectory,decoderProgram} from '../runtime/wan/cud
 import {checkLayout} from '../runtime/wan/gpu-transfer.mjs';
 export {checkLayout};
 import {pathToFileURL} from 'node:url';
-import {gpuPlan,gpuRows,gpuDraftSelection,localNatives,localVramLimits,remoteCards,siteConfig,siteLayers} from './gpu-plan.mjs';
+import {gpuPlan,gpuRows,gpuDraftSelection,localNatives,localVramLimits,nanoSegmentLimit,remoteCards,siteConfig,siteLayers} from './gpu-plan.mjs';
 import {isLayerIndex,layerIndex,partFiles} from '../runtime/wan/layer-files.mjs';
 import {decoderChoice,checkReplay} from '../runtime/wan/gpu-experiment.mjs';
 import {phaseFormats} from '../runtime/wan/link-format.mjs';
@@ -36,6 +36,7 @@ import {RunReporter} from './gpu-report.mjs';
 import {RunSampler,sampledCards} from '../runtime/wan/run-sampler.mjs';
 import {reportRounds} from '../runtime/wan/run-report.mjs';
 import {gpuTimingEnabled} from '../runtime/wan/gpu-env.mjs';
+import {bindNanoSplits,nanoMargin,publicNanoPlacement} from '../runtime/wan/nano-split.mjs';
 import {pciAddress} from '../runtime/wan/gpu-memory.mjs';
 import {routed} from '../runtime/wan/network.mjs';
 
@@ -82,7 +83,7 @@ function inspectDevices(inventory,config,plan,workers) {
     const {index,runtimeBytes}=budgets[i],estimatedVramBytes=budgets[i].estimatedVramBytes+(runtimeBytes===undefined||!worker?0:runtimeReserve(worker)+(budgets[i].draftScratchBytes??0)-runtimeBytes);
     if(!Number.isSafeInteger(estimatedVramBytes)||estimatedVramBytes<1)
       throw Error('Invalid VRAM estimate on '+device);
-    const slackBytes=budgetBytes-estimatedVramBytes;
+    const slackBytes=budgetBytes-estimatedVramBytes-(budgets[i].expertIpcBytes?nanoMargin:0);
     if(slackBytes<0) throw Error(`Insufficient GPU memory on ${device} for weights, state and score buffers. `+
       `Need ${estimatedVramBytes} bytes, budget ${budgetBytes} bytes, short by ${-slackBytes} byte${slackBytes===-1?'':'s'} `+
       `(free ${gpu.freeBytes}, vramLimitBytes ${vramLimitBytes??'unset'}).`+(memoryWarning?' '+memoryWarning:''));
@@ -226,6 +227,8 @@ export async function preflight(config,tokens,checkingOnly,cache,outputCap=stage
   const local=await localWorkers(config),workers=config.network.server?local:await testCards(local,join(config.tls,'self-test.local.json'),{log:console.error});
   if(workers.some(w=>!isNative(w))) await stat(join(bin,'moenet-segment'+ext));
   site.natives=Object.fromEntries(workers.filter(isNative).map(w=>[w.id,w]));
+  if(limits.nanoSplit!==undefined)
+    site.nanoSplits=bindNanoSplits(plan,site,config.site,limits.nanoSplit);
   await checkCert(site.endpoint,windows?'coordinator':'linux');
   if(cache) site.verifyShard=(_part,path,bank)=>cache.verify(path,bank.bytes,bank.sha256);
   // The live supervisor verifies all local shards before opening the session.
@@ -448,7 +451,7 @@ async function siteRun(values,channel,recorder,use) {
   // A machine before the last one never opens the tail.
   const last=windows||!config.chain||config.chain.box===config.chain.boxes.length;
   if(returnHead&&((last&&!channel.cache)||pipeline<=1)) throw Error('Head return requires verified cache and pipelining');
-  const limits={rows,depth:pipeline,draftMode,policy,returnHead};
+  const limits={rows,depth:pipeline,draftMode,policy,returnHead,...(channel?.nanoSplit!==undefined&&{nanoSplit:channel.nanoSplit})};
   const warmup=warmupEnabled(values);
   recorder?.set({profile:config.profile??'iq2',promptTokens:tokens,capacity,rows,pipeline,draftMode,returnMode:returnHead?'head':'full',
     warmup:windows?warmup:undefined,warmPrefix:channel.warmPrefix,resident:Boolean(channel.resident)});
@@ -487,6 +490,10 @@ async function siteRun(values,channel,recorder,use) {
       ...(site.natives?.[w.id]??w),expectedVulkan:site.vulkan?.[w.id]
     })));
     if(channel?.localPci) bindPoolCards(site,localGpuAtLaunch,config.linuxDevices,channel.localPci);
+    if(site.nanoSplits) site.nanoBudgets=new Map(localGpuAtLaunch.filter(g=>site.nanoSplits.has(g.id)).map(g=>{
+      const budget=plan.sites[config.site].gpus.find(b=>b.index===g.worker);
+      return [g.worker,nanoSegmentLimit(plan,budget,site.natives[g.id],returnHead,g.budgetBytes)];
+    }));
     for(const g of localGpuAtLaunch) recorder?.gpu(g.worker,{freeAtLaunchBytes:g.freeBytes});
     console.error(JSON.stringify({site:config.site,gpu:localGpuAtLaunch,preLaunch:'passed'}));
   };
@@ -581,7 +588,7 @@ async function siteRun(values,channel,recorder,use) {
         residency:{enabled:Boolean(channel?.resident),request:(channel?.completed??0)+(++number),reused,decoderPid:decoder.pid,capacity,
           ...(lab&&{decoderReused:false})},
         ...(review&&{rebalance:review}),
-        placement:channel?.placement??null,transfer:reused?null:channel?.transfer??null,timings,rates:tape?null:gpuRates(row),
+        placement:publicNanoPlacement(channel?.placement)??null,transfer:reused?null:channel?.transfer??null,timings,rates:tape?null:gpuRates(row),
         quality:stage.qualityCase?scoreQualityCase(stage,row):!tape&&stage.cap>stageCap?scoreHandover(stage,row):null};
       await writeFile(task.out,JSON.stringify(report)+'\n',{flag:'wx'});
       console.log({timings,workers:report.workers,residency:report.residency,rates:report.rates,placement:report.placement?.layerCounts,

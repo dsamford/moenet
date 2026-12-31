@@ -2,8 +2,8 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import {mkdtempSync,readFileSync,rmSync} from 'node:fs';
 import {tmpdir} from 'node:os';
-import {fileURLToPath} from 'node:url';
 import {dirname,join} from 'node:path';
+import {fileURLToPath} from 'node:url';
 import childProcess from 'node:child_process';
 import {closeSegment,expertEnvironment,expertConfirmation,nativeEnvironment} from '../runtime/wan/gpu-env.mjs';
 import {launch} from '../runtime/wan/transport.mjs';
@@ -13,24 +13,51 @@ import {flashRoute,flashStageSpec} from '../runtime/wan/flash-runtime.mjs';
 
 test('expert options are local and off by default, including inherited MNB controls',()=>{
   const env={MOENET_EXPERT_OVERLAP:'1',MOENET_EXPERT_PROFILE:'private',MNB_EXPERT_FILE:'unsafe',MNB_CHECK_CUDA_OVERLAP:'1'};
-  for(const backend of ['cuda','hip','sycl','metal']) {
+  for(const backend of ['cuda','hip']) {
     assert.deepEqual(expertEnvironment({backend},{}),{});
     assert.deepEqual(expertEnvironment({backend},{MOENET_EXPERT_OVERLAP:'0',MNB_EXPERT_FILE:'x'}),{});
-    assert.deepEqual(expertEnvironment({backend},{MOENET_EXPERT_OVERLAP:'1'}),{});
-    assert.deepEqual(expertEnvironment({backend},{MOENET_EXPERT_OVERLAP:'on'}),{});
+    assert.deepEqual(expertEnvironment({backend},{MOENET_EXPERT_OVERLAP:'1'}),{MOENET_EXPERT_OVERLAP:'1'});
+    assert.throws(()=>expertEnvironment({backend},{MOENET_EXPERT_OVERLAP:'on'}),/OVERLAP/);
     for(const bad of ['0','-1','1e3','1048577','']) {
       assert.throws(()=>expertEnvironment({backend},{...env,MOENET_EXPERT_PROMPT_TOKENS:bad}),/TOKENS/);
     }
+  }
+  for(const backend of ['sycl','metal']) {
+    assert.deepEqual(expertEnvironment({backend},{}),{});
+    assert.throws(()=>expertEnvironment({backend},env),/OVERLAP requires CUDA or HIP/);
   }
   for(const backend of ['vulkan','cpu']) assert.deepEqual(expertEnvironment({backend},env),{});
   for(const id of [undefined,'Vulkan0']) for(const platform of ['linux','win32'])
     assert.ok(!Object.keys(nativeEnvironment(id,env,platform)).some(k=>/EXPERT|MNB_/.test(k)));
 });
 
+test('Intel and Metal counts-only settings use a validated pin only when profiling',t=>{
+  const dir=mkdtempSync(join(tmpdir(),'moenet-private-'));
+  t.after(()=>rmSync(dir,{recursive:true,force:true}));
+  const source={MOENET_EXPERT_PROFILE:dir,MNB_MODEL_SHA256:'f'.repeat(64)};
+  for(const backend of ['sycl','metal']) {
+    const options=(more={},pin)=>expertEnvironment({backend},{...source,...more},undefined,pin);
+    const pin='1'.repeat(64);
+    assert.deepEqual(options({MOENET_EXPERT_PROFILE:''},pin),{});
+    assert.equal(options().MNB_MODEL_SHA256,undefined);
+    const {MNB_EXPERT_FILE:file,...env}=options({MOENET_EXPERT_TIMING:'0',MOENET_EXPERT_PAIRS:'0'},pin);
+    assert.equal(dirname(file),dir);
+    assert.deepEqual(env,{MNB_MODEL_SHA256:pin,MNB_EXPERT_TIMING:'0',MNB_EXPERT_PAIRS:'0',MNB_EXPERT_FRAMES:'1'});
+    assert.throws(()=>options({MOENET_EXPERT_PAIRS:'off'}),/PAIRS must be 0 or 1/);
+    for(const invalid of [null,'',[],pin.slice(1),'A'.repeat(64)]) assert.throws(()=>options({},invalid),/digest/);
+  }
+});
+
+test('profile startup failure does not disclose the operator path',()=>{
+  const file=fileURLToPath(import.meta.url);
+  assert.throws(()=>expertEnvironment({backend:'cuda'},{MOENET_EXPERT_PROFILE:file}),
+    {message:'Cannot create private expert profile directory'});
+});
+
 test('Nano and Flash assign separate private profiles without changing the model or routing',t=>{
   const dir=mkdtempSync(join(tmpdir(),'moenet-private-'));
   const policy={MOENET_EXPERT_PROFILE:dir,MOENET_EXPERT_PROMPT_TOKENS:'16384',MOENET_EXPERT_OVERLAP:'1',
-    MNB_EXPERT_FILE:'untrusted',MNB_CHECK_CUDA_OVERLAP:'1',MNB_EXPERT_FRAMES:'1',MNB_MODEL_SHA256:'a'.repeat(64)};
+    MNB_EXPERT_FILE:'untrusted',MNB_CHECK_CUDA_OVERLAP:'1',MNB_MODEL_SHA256:'a'.repeat(64)};
   const prior={...process.env};
   t.after(()=>{
     for(const k in policy) if(prior[k]===undefined) delete process.env[k]; else process.env[k]=prior[k];
@@ -57,8 +84,7 @@ test('Nano and Flash assign separate private profiles without changing the model
   for(const env of [nano,flash]) {
     assert.equal(dirname(env.MNB_EXPERT_FILE),dir);
     assert.equal(env.MNB_EXPERT_PROMPT_TOKENS,'16384');
-    assert.equal(env.MOENET_EXPERT_OVERLAP,undefined);
-    assert.equal(env.MNB_EXPERT_FRAMES,undefined);
+    assert.equal(env.MOENET_EXPERT_OVERLAP,'1');
     assert.equal(env.MOENET_EXPERT_PROFILE,undefined);
     assert.equal(env.MNB_CHECK_CUDA_OVERLAP,undefined);
   }
@@ -75,43 +101,6 @@ test('Nano and Flash assign separate private profiles without changing the model
   delete process.env.MOENET_EXPERT_PROFILE;
   assert.throws(launchNano,/mock launch/);
   assert.equal(nano.MNB_EXPERT_PROMPT_TOKENS,undefined);
-});
-
-test('counts can go without timing events and pairs',t=>{
-  const dir=mkdtempSync(join(tmpdir(),'moenet-private-'));
-  t.after(()=>rmSync(dir,{recursive:true,force:true}));
-  const options=more=>{
-    const {MNB_EXPERT_FILE:file,...env}=expertEnvironment({backend:'sycl'},{MOENET_EXPERT_PROFILE:dir,...more});
-    assert.equal(dirname(file),dir);
-    return env;
-  };
-  assert.deepEqual(options({}),{});
-  assert.deepEqual(options({MOENET_EXPERT_TIMING:'1',MOENET_EXPERT_PAIRS:'1'}),{});
-  assert.deepEqual(options({MOENET_EXPERT_TIMING:'0'}),{MNB_EXPERT_TIMING:'0'});
-  assert.deepEqual(options({MOENET_EXPERT_TIMING:'0',MOENET_EXPERT_PAIRS:'0'}),{MNB_EXPERT_TIMING:'0',MNB_EXPERT_PAIRS:'0'});
-  assert.throws(()=>options({MOENET_EXPERT_PAIRS:'off'}),/PAIRS must be 0 or 1/);
-});
-
-test('Intel and Metal counters use only a validated deployment pin',t=>{
-  const dir=mkdtempSync(join(tmpdir(),'moenet-private-'));
-  t.after(()=>rmSync(dir,{recursive:true,force:true}));
-  for(const backend of ['sycl','metal']) {
-    const source={MOENET_EXPERT_PROFILE:dir,MNB_MODEL_SHA256:'a'.repeat(64),MOENET_EXPERT_TIMING:'0',MOENET_EXPERT_PAIRS:'0'};
-    const options=pin=>expertEnvironment({backend},source,undefined,pin);
-    const pin='1'.repeat(64);
-    assert.deepEqual(expertEnvironment({backend},{},undefined,pin),{});
-    assert.equal(options().MNB_MODEL_SHA256,undefined);
-    const {MNB_EXPERT_FILE:file,...env}=options(pin);
-    assert.equal(dirname(file),dir);
-    assert.deepEqual(env,{MNB_MODEL_SHA256:pin,MNB_EXPERT_TIMING:'0',MNB_EXPERT_PAIRS:'0'});
-    for(const invalid of [null,'',[],pin.slice(1),'A'.repeat(64)]) assert.throws(()=>options(invalid),/digest/);
-  }
-});
-
-test('profile startup failure does not disclose the operator path',()=>{
-  const file=fileURLToPath(import.meta.url);
-  assert.throws(()=>expertEnvironment({backend:'cuda'},{MOENET_EXPERT_PROFILE:file}),
-    {message:'Cannot create private expert profile directory'});
 });
 
 test('only an active profile extends clean shutdown and flags a lost snapshot',async t=>{
@@ -147,16 +136,28 @@ test('only an active profile extends clean shutdown and flags a lost snapshot',a
 test('requested native modes must be confirmed before processing requests',async()=>{
   assert.equal(expertConfirmation({}),undefined);
   const limit=p=>p;
-  const env={MNB_EXPERT_FILE:'secret'};
-  const proof=expertConfirmation(env);
-  proof.observe('MOENET_GPU_DEVICE Vulkan0');
-  proof.observe('MOENET_GPU_EXPERT_OPTIONS PROFILE 1 OVERLAP 0');
-  proof.observe('MOENET_GPU_MEMORY WEIGHTS 1');
-  await proof.check(limit);
-  for(const line of ['MOENET_GPU_EXPERT_OPTIONS PROFILE 0 OVERLAP 0','MOENET_GPU_EXPERT_OPTIONS PROFILE 1 OVERLAP 1',
-    'MOENET_GPU_MEMORY WEIGHTS 1']) {
-    const old=expertConfirmation(env);
-    old.observe(line);
-    await assert.rejects(old.check(limit),/Rebuild/);
+  for(const [p,o] of [[1,0],[0,1],[1,1]]) {
+    const env={...(p&&{MNB_EXPERT_FILE:'secret'}),...(o&&{MOENET_EXPERT_OVERLAP:'1'})};
+    const proof=expertConfirmation(env);
+    proof.observe('MOENET_GPU_DEVICE Vulkan0');
+    proof.observe('MOENET_GPU_EXPERT_OPTIONS PROFILE '+p+' OVERLAP '+o);
+    proof.observe('MOENET_GPU_MEMORY WEIGHTS 1');
+    await proof.check(limit);
+    for(const line of ['MOENET_GPU_EXPERT_OPTIONS PROFILE 0 OVERLAP 0','MOENET_GPU_MEMORY WEIGHTS 1']) {
+      const old=expertConfirmation(env);
+      old.observe(line);
+      await assert.rejects(old.check(limit),/Rebuild/);
+    }
   }
+});
+
+test('the ordered sample of selections needs its own switch beside the profile',t=>{
+  const dir=mkdtempSync(join(tmpdir(),'moenet-expert-rows-'));
+  t.after(()=>rmSync(dir,{recursive:true,force:true}));
+  const profile={MOENET_EXPERT_PROFILE:dir};
+  assert.equal(expertEnvironment({backend:'hip'},profile).MNB_EXPERT_ROWS,undefined);
+  assert.equal(expertEnvironment({backend:'hip'},{...profile,MNB_EXPERT_ROWS:'1'}).MNB_EXPERT_ROWS,undefined);
+  assert.equal(expertEnvironment({backend:'hip'},{...profile,MOENET_EXPERT_ROWS:'1'}).MNB_EXPERT_ROWS,'1');
+  assert.ok(expertEnvironment({backend:'sycl'},profile).MNB_EXPERT_FILE);
+  assert.deepEqual(expertEnvironment({backend:'hip'},{MOENET_EXPERT_ROWS:'1'}),{});
 });

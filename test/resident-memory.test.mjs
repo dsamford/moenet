@@ -85,6 +85,10 @@ test('what a session holds is measured once per load and never exceeds the card'
   assert.equal(heavy(),70);
   assert.equal(heavy(),100);
   assert.equal(free(10,110,{layerCounts:[4]}),70,'another layout starts again');
+  // The same layer counts with experts on a second card are another layout too.
+  const split=()=>free(10,110,{layerCounts:[4],expertMoves:[{from:'x',to:'y',layer:4,firstExpert:256}]});
+  assert.equal(split(),70);
+  assert.equal(split(),100);
   assert.equal(memory.unloaded({layerCounts:[4]},[{id:'x',freeBytes:7}],[undefined])[0],7,'nothing of ours on this card');
 });
 

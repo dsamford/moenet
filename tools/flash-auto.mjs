@@ -8,6 +8,8 @@ import {parseVramLimit,pciAddress} from '../runtime/wan/gpu-memory.mjs';
 import {linkFormat} from '../runtime/wan/link-format.mjs';
 import {batchRows,contextSize} from '../runtime/wan/context.mjs';
 import {pipelineDepth} from '../runtime/wan/lanes.mjs';
+import {validateExpertPlan,residentStages} from '../runtime/wan/resident-experts.mjs';
+import {poolWorker} from '../runtime/wan/expert-pool.mjs';
 
 const siteId=id=>typeof id==='string'&&/^[A-Za-z0-9][A-Za-z0-9._-]{0,62}$/.test(id);
 const digest=x=>typeof x==='string'&&/^[a-f0-9]{64}$/.test(x);
@@ -41,7 +43,7 @@ function projectProbe(probe,coordinator,strict) {
       throw Error('Invalid or duplicate Flash GPU ID');
     ids.add(d.id);
     if(strict&&(!known(d,['id','pci','freeBytes','totalBytes','vramLimitBytes','worker','flashLayerMs','fetchBudget'])||
-       !known(d.worker,['backend','arch','expertIpc']))) throw Error('Unexpected Flash probe fields');
+       !known(d.worker,['backend','arch','expertIpc','expertPoolV1','path','experts']))) throw Error('Unexpected Flash probe fields');
     const {freeBytes,totalBytes,vramLimitBytes,flashLayerMs}=d;
     const pci=typeof d.pci==='string'?pciAddress(d.pci):undefined;
     if(!pci||(!pci.startsWith('metal:')&&parseInt(pci.slice(8,10),16)>31)||slots.has(pci)) throw Error('Missing or duplicate Flash PCI binding');
@@ -56,6 +58,10 @@ function projectProbe(probe,coordinator,strict) {
         architectures[backend].includes(arch)&&(!coordinator||arch==='sm_120');
     if(!valid||(expertIpc!==undefined&&typeof expertIpc!=='boolean'))
       throw Error('Invalid Flash GPU backend or architecture');
+    const pool=d.worker.expertPoolV1===true;
+    if(pool?(coordinator||!poolWorker(d.worker)||expertIpc!==true):
+       d.worker.expertPoolV1!==undefined||strict&&(d.worker.path!==undefined||d.worker.experts!==undefined))
+      throw Error('Invalid Flash worker expert pool capability');
     // One filesystem allowance belongs to one cache, never to each GPU
     // independently. Only single-card intermediate offers carry this hint.
     let fetchBudget;
@@ -71,7 +77,8 @@ function projectProbe(probe,coordinator,strict) {
     return {id:d.id,pci,freeBytes,...(totalBytes!==undefined&&{totalBytes}),
       ...(fetchBudget&&{fetchBudget}),
       ...(vramLimitBytes!==undefined&&{vramLimitBytes}),
-      worker:{backend,arch,...(expertIpc!==undefined&&{expertIpc})},
+      worker:{backend,arch,...(expertIpc!==undefined&&{expertIpc}),
+        ...(pool&&{expertPoolV1:true,path:d.worker.path,experts:d.worker.experts})},
       ...(flashLayerMs!==undefined&&{flashLayerMs:flashTimes(flashLayerMs)})};
   });
   return {id,devices,...(manifestSha256!==undefined&&{manifestSha256})};
@@ -83,6 +90,8 @@ export function sanitizeFlashProbe(probe,{coordinator=false}={}) {
 }
 
 export function assembleFlash(trial,probes) {
+  if(trial.expertPools!==undefined)
+    throw Error('Unsupported expertPools route. Supply exact.fixed in the resident expert settings.');
   const {context,epoch,manifestSha256,rows=8,pipeline=5,format,formats,include=[],relay=false,links}=trial;
   if(!Array.isArray(include)||typeof relay!=='boolean') throw Error('Expected include as a list of site IDs and relay as a boolean');
   if(!include.every(siteId)) throw Error('Expected a list of machine IDs');
@@ -110,6 +119,19 @@ export function assembleFlash(trial,probes) {
       Object.entries(sample).some(([k,v])=>k==='class'?!['local','internet'].includes(v):!Number.isFinite(v)))))
     throw Error('Invalid Flash link estimates');
   const snapshot={sites,context,rollback:7,returnHead:true,mtp:true,balancePeers:true,...(required.length&&{include:required})};
+  // Every participant reproduces the cuts from the same compact prices.
+  // Keep private profiles, calibration paths and device budgets separate.
+  if(trial.expertPlan!==undefined) {
+    const plan=validateExpertPlan(trial.expertPlan,'flash',manifestSha256);
+    const cards=sites.flatMap(s=>s.devices.map(c=>({...c,site:s.id})));
+    if(cards.length!==plan.cards.length||!residentStages(plan,cards,'flash'))
+      throw Error('Resident expert costs disagree with the Flash inventory');
+    for(const {site,from,to} of plan.exact?.fixed??[]) {
+      for(const id of [from,to]) if(!poolWorker(cards.find(c=>c.site===site&&c.id===id)?.worker))
+        throw Error('Fixed Flash expert placement requires a qualified local pool at both endpoints');
+    }
+    snapshot.expertPlan=structuredClone(plan);
+  }
   if(format!==undefined&&formats!==undefined) throw Error('Remove "format" from the settings to choose one for each class of link');
   // Registration measures the links. Longer private chains stay exact.
   const directChain=sites.length>2&&!relay;
@@ -146,7 +168,7 @@ export function validateFlashAssignment(config,probe,route) {
     return {id:s.id,devices:s.devices.map(({layerMs,...d})=>layerMs===undefined?d:
       {...d,flashLayerMs:{[options.rows]:layerMs}})};
   });
-  const expected=assembleFlash({...options,context:snapshot.context,include:snapshot.include},probes);
+  const expected=assembleFlash({...options,context:snapshot.context,include:snapshot.include,expertPlan:snapshot.expertPlan},probes);
   if(!isDeepStrictEqual(expected,{snapshot,options})) throw Error('Flash assignment differs from advertised inventory or includes unexpected fields');
   const {session,plan}=flashRoute(snapshot,options);
   for(const fingerprint of [route.fingerprint,config.approvedFingerprint])
