@@ -7,6 +7,23 @@ import {maxPriceAnswer,maxPriceSplits,maxSessionSplits,splitKey,validatePriceAns
 const need=(ok,why)=>{if(!ok) throw Error('Private expert prices: '+why);};
 const empty=()=>({whole:new Map(),splits:new Map()});
 
+// One search can consider a split more than once. Count skipped attempts,
+// not distinct expert sets. Record nothing about the affected layers or
+// cards, and never treat a full cache hit as a truncated search.
+export function privateQuoteBudget(model,log) {
+  const limited=new Set();
+  let skippedAttempts=0;
+  return {
+    skip(site) {limited.add(site);skippedAttempts++;},
+    summary() {
+      if(!skippedAttempts) return {};
+      const quoteBudget={limitedSites:limited.size,limitPerSite:maxSessionSplits,skippedAttempts};
+      log?.('Private '+model+' search reached the split quote limit. '+JSON.stringify(quoteBudget));
+      return {quoteBudget};
+    }
+  };
+}
+
 // Return the raw vectors in the requested order. The combined result stays
 // local, and can be larger than a single permitted wire answer.
 export async function privateQuotes({model,modelSha256,site,cards=[],splits=[],ask,cache=empty,probe}) {

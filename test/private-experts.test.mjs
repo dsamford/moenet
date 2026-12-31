@@ -1,6 +1,8 @@
 // Fixed expert sets that only their own machine knows. Made-up machines, no card.
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import {execFileSync} from 'node:child_process';
+import {fileURLToPath} from 'node:url';
 import {chmod,mkdtemp,rm} from 'node:fs/promises';
 import {writeListFile} from '../runtime/wan/private-list-file.mjs';
 import {tmpdir} from 'node:os';
@@ -229,7 +231,19 @@ test('counts stay local with a private list, and reports never carry numbers',()
   assert.equal(sharesCounts({MOENET_EXPERT_SHARE:'1',MOENET_EXPERT_PRIVATE:'x',MOENET_EXPERT_SHARE_PRIVATE:'1'}),true);
   const base={site:'lab',from:'a',to:'b',layer:3,experts:2,bytes:9};
   assert.deepEqual(publicMoves([{...base,ids:[4,457]},{...base,firstExpert:510,inexact:true},{...base,set:key}]),
-    [{...base,kind:'list',sameKernel:true},{...base,kind:'suffix',sameKernel:false},{...base,kind:'private',set:key,sameKernel:true}]);
+    [{...base,kind:'list',sameKernel:true},{...base,kind:'suffix',sameKernel:false},{...base,kind:'private',sameKernel:true}]);
+});
+
+test('flash plan preserves the route fingerprint without printing private set digests',async t=>{
+  const {snapshot,options,session,plan}=route();
+  const file=await listFile(t,{snapshot,options});
+  const cli=fileURLToPath(new URL('../tools/flash-trial.mjs',import.meta.url));
+  const output=execFileSync(process.execPath,[cli,'plan',file],{encoding:'utf8'});
+  const printed=JSON.parse(output);
+  assert.equal(printed.fingerprint,session.fingerprint);
+  assert.deepEqual(printed.expertMoves,publicMoves(plan.expertMoves));
+  assert.equal(printed.expertMoves.length,all.length);
+  for(const {m} of all) assert.ok(!output.includes(m.set));
 });
 
 // Real discovery and worker validation. Only transport, probes and files are stand-ins.
