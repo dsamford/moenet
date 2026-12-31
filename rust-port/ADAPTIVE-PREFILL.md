@@ -2,6 +2,8 @@
 
 This is an opt-in path for the Rust Nano and Flash residual worker. It implements the prefill part of the [convergence review](FORK-CONVERGENCE.md). The old file replay command, decoder, draft math, placement policy, fork and deployed workers are unchanged.
 
+[Distributed Nano DFlash2](DISTRIBUTED-DFLASH2.md) adds an opt-in pinned readiness extension and per-frame training readouts. Include the extra worker response buffers in the local row offer.
+
 ## Boundaries
 
 The coordinator keeps its normal numerical width. Transport frames carry 8 or 16 rows. Only full 16-row **prompt** frames can share a GPU invocation. Each stage can make a different choice from frames already available when it dispatches. There is no timer to fill a batch. No wider verification, altered expert ranking, lower precision, KV eviction or prefix caching is necessary.

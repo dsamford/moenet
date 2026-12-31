@@ -21,6 +21,8 @@ For an initial two-card test, insert the following array as `plan.stages[0].help
 
 One `moenet-gpu generate REQUEST.json RESULT.json` invocation runs prompt processing, draft commits, proposals, target verification, correction, rewind and further generation through EOG or the cap. Build with `qualification` and the device feature. Generation uses up to seven guesses because the target rollback history is seven. A standalone DFlash2 proposal can use all fifteen masks. The per-layer compute, batched vocabulary projection, argmax and stochastic selector run on the GPU. The coordinator still owns control flow, tokenization, target embedding lookup and the established FP64 final readout. The qualification path stages readouts between the target and drafter. It is not a single captured GPU command. Outside audit mode, the target decision transfers four bytes per evaluated row instead of 262,144 logits.
 
+For [distributed Nano DFlash2](DISTRIBUTED-DFLASH2.md), use the same request and add pinned remote intervals at the top level. Use one fresh listener per interval. The round audit checks the remote row and rollback counters as well as the local layout.
+
 Greedy decoding is the default. To use temperature, top-k and nucleus sampling, add this top-level entry to the **same** control and candidate requests.
 
 ```json

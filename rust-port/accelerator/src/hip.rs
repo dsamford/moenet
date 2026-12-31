@@ -5,6 +5,7 @@ mod faults;
 mod fence;
 #[path = "../../amd_targets.rs"]
 mod targets;
+mod verify;
 pub(crate) mod watch;
 use super::{Driver, Launch, PeerCopy, Result, RESERVE, WORDS};
 use fence::Queue;
@@ -220,6 +221,7 @@ pub(super) struct Host {
     kernels: BTreeMap<String, Ptr>,
     allocations: Vec<Ptr>,
     peer_access: BTreeMap<i32, bool>,
+    verifier: verify::Verifier,
     // Keep an aligned backing image alive for lazy module initialization.
     image: Vec<u64>,
 }
@@ -319,6 +321,7 @@ impl Host {
             limit: 0,
             allocations: vec![],
             peer_access: BTreeMap::new(),
+            verifier: verify::Verifier::default(),
             kernels: BTreeMap::new(),
             image: vec![0u64; source.len().div_ceil(8)],
         };
@@ -420,6 +423,10 @@ impl Host {
             for ptr in self.allocations.drain(..) {
                 self.api.check("free", (self.api.free)(ptr))?;
             }
+            if !self.verifier.status.is_null() {
+                self.api
+                    .check("free peer status", (self.api.free)(self.verifier.status))?;
+            }
             if !self.module.is_null() {
                 self.api.check("unload", (self.api.unload)(self.module))?;
             }
@@ -517,6 +524,7 @@ impl Driver for Host {
         if !self.allow_peer(src.ordinal)? {
             return Ok(false);
         }
+        let check = self.prepare_check(copy.src_at.len())?;
         self.queue.link(&src.queue);
         let submitted = (|| {
             self.wait_for(src)?;
@@ -532,6 +540,7 @@ impl Driver for Host {
                     self.queue.stream,
                 )
             })?;
+            self.compare_peer(src, &copy, &check)?;
             src.wait_for(self)
         })();
         if let Err(error) = submitted {
@@ -541,6 +550,10 @@ impl Driver for Host {
                 Err(cleanup) => Err(format!("{error}; peer drain failed: {cleanup}")),
             };
         }
+        // Neither endpoint can consume or overwrite the copied range
+        // until verification has completed. An error poisons both devices.
+        self.finish()?;
+        self.read_check(check)?;
         Ok(true)
     }
     fn architecture(&self) -> Option<&'static str> {
@@ -631,6 +644,9 @@ impl Driver for Host {
     fn enqueue(&mut self, call: Launch<'_>) -> Result<()> {
         let _guard = self.watch.arm();
         self.select()?;
+        if call.name == verify::ENTRY {
+            return Err("private HIP peer verification entry".into());
+        }
         if (call.name == "matrix_project" && self.matrix_info().is_none_or(|m| call.threads != m.2))
             || (call.name == "matrix_group" && self.matrix_info().is_none())
         {
@@ -649,6 +665,21 @@ impl Driver for Host {
             params: *call.params,
         };
         args.params[WORDS - 1] = call.threads;
+        self.launch_native(f, args, call.groups, call.threads)
+    }
+    fn flush(&mut self) -> Result<()> {
+        self.queue.ready()
+    }
+
+    fn finish(&mut self) -> Result<()> {
+        let _guard = self.watch.arm();
+        self.drain()?;
+        self.queue.ready()
+    }
+}
+
+impl Host {
+    fn launch_native(&self, f: Ptr, mut args: Arguments, groups: u32, threads: u32) -> Result<()> {
         let mut bytes = size_of_val(&args);
         let mut extra = [
             1usize as Ptr,
@@ -666,10 +697,10 @@ impl Driver for Host {
                 "launch",
                 (self.api.launch)(
                     f,
-                    call.groups,
+                    groups,
                     1,
                     1,
-                    call.threads,
+                    threads,
                     1,
                     1,
                     0,
@@ -679,15 +710,6 @@ impl Driver for Host {
                 ),
             )
         }
-    }
-    fn flush(&mut self) -> Result<()> {
-        self.queue.ready()
-    }
-
-    fn finish(&mut self) -> Result<()> {
-        let _guard = self.watch.arm();
-        self.queue.ready()?;
-        self.drain()
     }
 }
 

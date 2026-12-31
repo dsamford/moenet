@@ -119,7 +119,7 @@ pub fn compile(input: &Path, output: &Path, target: &str) {
     let symbols = if !arch.has_matrix() {
         "--disassemble-symbols=quant_project"
     } else if target == "gfx1201" {
-        "--disassemble-symbols=quant_project,matrix_project,amd_dense"
+        "--disassemble-symbols=quant_project,matrix_project,amd_dense,amd_vocab_short"
     } else {
         "--disassemble-symbols=quant_project,matrix_project"
     };
@@ -157,14 +157,16 @@ pub fn compile(input: &Path, output: &Path, target: &str) {
         Isa::Wmma3 | Isa::Wmma4 => ("v_wmma_i32_16x16x16_iu8", 2),
     };
     if target == "gfx1201" {
-        let mut dense = body("amd_dense")
-            .lines()
-            .map(str::trim_start)
-            .filter(|l| l.starts_with(opcode));
-        assert!(
-            dense.clone().count() >= 4 && dense.all(signed),
-            "missing paired signed WMMA operations in {target} amd_dense"
-        );
+        for name in ["amd_dense", "amd_vocab_short"] {
+            let mut dense = body(name)
+                .lines()
+                .map(str::trim_start)
+                .filter(|l| l.starts_with(opcode));
+            assert!(
+                dense.clone().count() >= 4 && dense.all(signed),
+                "missing paired signed WMMA operations in {target} {name}"
+            );
+        }
     }
     let mut ops = body("matrix_project")
         .lines()

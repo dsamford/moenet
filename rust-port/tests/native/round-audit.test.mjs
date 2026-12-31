@@ -71,3 +71,19 @@ test('private completions must be requested and match the emitted token hash',()
   delete result.completion;
   assert.throws(()=>audit(request,result,log));
 });
+
+test('remote taps, rollback and local matrix evidence must partition the target',()=>{
+  const {request,result,log}=example();
+  request.plan.stages[0].end=5;
+  request.remote=[{first:3,end:5}];
+  const lines=[0,1,2].map(n=>log.replace('block,0','block,'+n)).join('\n');
+  const r={first:3,end:5,tap_mask:1,frames:6,rows:68,retained:67,rewound:1,discarded:0,
+           feature_bytes:68*3072*4,depth:1};
+  assert.throws(()=>audit(request,result,lines));
+  result.remote=[r];
+  audit(request,result,lines);
+  assert.throws(()=>audit(request,result,lines+'\n'+log.replace('block,0','block,3')));
+  for(const bad of [{tap_mask:5},{frames:1},{depth:8},{feature_bytes:0},{retained:68},{discarded:1},{end:7}]){
+    assert.throws(()=>audit(request,{...result,remote:[{...r,...bad}]},lines));
+  }
+});

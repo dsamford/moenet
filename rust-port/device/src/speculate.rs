@@ -152,7 +152,7 @@ impl Coordinator {
     }
 }
 
-fn combine(
+pub(crate) fn combine(
     parts: impl Iterator<Item = Tap>,
     pos: usize,
     n: usize,
@@ -171,7 +171,13 @@ fn combine(
             .iter()
             .position(|&b| b == block)
             .ok_or("invalid readout layer")?;
-        if at < pos || !data.len().is_multiple_of(3072) {
+        if at < pos
+            || data.is_empty()
+            || !data.len().is_multiple_of(3072)
+            || at - pos > n + 7
+            || data.len() / 3072 > n + 7 - (at - pos)
+            || !all_finite(&data)
+        {
             return Err("invalid readout extent".into());
         }
         for (i, x) in data.chunks_exact(3072).enumerate() {

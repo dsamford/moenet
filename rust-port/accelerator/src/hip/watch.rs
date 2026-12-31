@@ -44,6 +44,10 @@ struct Timer {
     deadline: AtomicU64,
 }
 
+// A stop closes admission immediately. Existing GPU work gets the rest
+// of its original budget, capped at 20 s. The independent hard backstop
+// gives the poller two more seconds to report timeout and quarantine.
+pub(super) const STOP_DRAIN: Duration = Duration::from_secs(20);
 const GRACE_MS: u64 = 2_000;
 const TICK: Duration = Duration::from_millis(25);
 
@@ -60,7 +64,7 @@ impl Timer {
         let next = if now >= deadline {
             0
         } else if cancel {
-            deadline.min(now.saturating_add(GRACE_MS))
+            deadline.min(now.saturating_add(STOP_DRAIN.as_millis() as u64 + GRACE_MS))
         } else {
             return false;
         };
@@ -174,9 +178,16 @@ mod tests {
         let outer = w.arm();
         drop(w.arm());
         assert!(!t.expired(12, true));
-        assert_eq!(t.deadline.load(Ordering::Acquire), 2012);
-        assert!(!t.expired(2011, true));
-        assert!(t.expired(2012, true));
+        assert_eq!(t.deadline.load(Ordering::Acquire), 22_012);
+        assert!(!t.expired(512, true));
+        assert!(!t.expired(2012, true));
+        assert!(!t.expired(22_011, true));
+        assert!(t.expired(22_012, true));
+        // A stop cannot extend an earlier watchdog deadline.
+        t.deadline.store(2500, Ordering::Release);
+        assert!(!t.expired(200, true));
+        assert_eq!(t.deadline.load(Ordering::Acquire), 2500);
+        assert!(t.expired(2500, true));
         drop(outer);
         let guard = w.arm();
         drop(guard);

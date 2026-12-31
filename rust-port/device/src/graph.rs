@@ -207,6 +207,12 @@ impl Engine {
                 {
                     return Err("invalid packed Q8 projection".into());
                 }
+                if self.gpu.gfx1201(r9700::SHORT) {
+                    if let Some((groups, threads)) = r9700::vocab_bounds::grid(&p) {
+                        self.launch("amd_vocab_short", groups, threads, bank.buffer, &p)?;
+                        continue;
+                    }
+                }
                 let reuse = rows > 16 && self.gpu.gfx1201(r9700::REUSE);
                 let groups = crate::matrix_bounds::packed_grid(m.n, rows, reuse)
                     .ok_or("invalid packed Q8 extent")?;

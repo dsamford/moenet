@@ -80,15 +80,23 @@ impl Queue {
             return Err(format!("HIP queue {} quarantined", self.ordinal));
         }
         let start = Instant::now();
+        let mut budget = timeout;
+        let mut stopping = false;
         let mut wait = |q: &Queue| {
             let mut polls = 0u32;
-            let check = || {
-                if cancel() {
-                    Err(format!("HIP wait cancelled on device {}", q.ordinal))
-                } else if start.elapsed() >= timeout {
+            let mut check = || {
+                let elapsed = start.elapsed();
+                if !stopping && cancel() {
+                    // A cancellation requests shutdown. It says nothing
+                    // about whether a DMA reader is still active. Drain
+                    // every linked queue under the same bounded grace.
+                    stopping = true;
+                    budget = budget.min(elapsed.saturating_add(super::watch::STOP_DRAIN));
+                }
+                if elapsed >= budget {
                     Err(format!(
                         "HIP wait timed out after {} ms on device {}",
-                        timeout.as_millis(),
+                        budget.as_millis(),
                         q.ordinal
                     ))
                 } else {
@@ -132,7 +140,7 @@ impl Queue {
     }
 }
 
-// The HIP 6/7 enum has only one retryable stream-query result.
+// HIP 6, 7 and 10.1 have only one retryable stream-query result.
 pub(super) fn query_status(device: i32, status: i32) -> Result<bool> {
     match status {
         0 => Ok(true),
@@ -219,42 +227,76 @@ mod tests {
     }
 
     #[test]
-    fn cancellation_covers_transitive_readers_and_prevents_late_success() {
+    fn stop_during_last_query_allows_confirmed_group_release() {
         let [a, b] = pair();
         let c = Queue::new(2, std::ptr::null_mut());
         c.link(&b);
         b.link(&c);
         let cancelled = Cell::new(false);
-        let result = a.drain(
+        a.drain(
             LIMIT,
             |s| {
                 cancelled.set(s.ordinal == 2);
                 Ok(true)
             },
             || cancelled.get(),
-        );
-        assert!(result.unwrap_err().contains("cancelled"));
+        )
+        .unwrap();
+        assert!(cancelled.get());
         for s in [a, b, c] {
-            assert!(s.quarantined.get());
+            assert!(!s.quarantined.get());
+            assert!(!s.failed.get());
             assert_eq!(Rc::strong_count(&s), 1);
         }
     }
 
     #[test]
-    fn cancellation_between_polls_stops_an_unlinked_stream() {
-        let q = Queue::new(1, std::ptr::null_mut());
-        let count = Cell::new(0);
-        assert!(q
-            .drain(
-                LIMIT,
-                |_| {
-                    count.set(count.get() + 1);
-                    Ok(false)
-                },
-                || count.get() >= 3
-            )
-            .is_err());
-        assert_eq!(count.get(), 3);
-        assert!(q.quarantined.get());
+    fn stop_waits_for_half_second_of_healthy_inflight_work() {
+        let [a, b] = pair();
+        let stopped = Cell::new(false);
+        let mut observed = [false; 2];
+        let start = Instant::now();
+        let running = Duration::from_millis(500);
+        a.drain(
+            Duration::from_secs(10),
+            |q| {
+                stopped.set(true);
+                let idle = q.ordinal == 0 || start.elapsed() >= running;
+                observed[q.ordinal as usize] = idle;
+                Ok(idle)
+            },
+            || stopped.get(),
+        )
+        .unwrap();
+        assert!(stopped.get() && start.elapsed() >= running);
+        assert_eq!(observed, [true; 2]);
+        for q in [a, b] {
+            assert!(!q.quarantined.get() && !q.failed.get());
+            assert!(q.peers.borrow().is_empty());
+        }
+    }
+
+    #[test]
+    fn stopped_queue_still_quarantines_on_real_timeout_or_fault() {
+        for code in [600, 700] {
+            let [a, b] = pair();
+            let limit = if code == 600 {
+                Duration::from_millis(3)
+            } else {
+                LIMIT
+            };
+            let err = a
+                .drain(limit, |q| query_status(q.ordinal, code), || true)
+                .unwrap_err();
+            assert!(err.contains(if code == 600 {
+                "timed out"
+            } else {
+                "query failed"
+            }));
+            for q in [a, b] {
+                assert!(q.failed.get() && q.quarantined.get());
+                assert!(q.drain(LIMIT, |_| panic!("unsafe retry"), || true).is_err());
+            }
+        }
     }
 }

@@ -353,3 +353,49 @@ fn rust_sender_and_resident_worker_drain_before_next_request() {
         job.join().unwrap().unwrap();
     }
 }
+
+#[cfg(feature = "qualification")]
+#[test]
+#[ignore = "requires disposable pinned TLS plans and the transport binary"]
+fn distributed_dflash2_loopback() {
+    use stage::remote_wire::{Batch, FLAG, STRIDE, WIDTH};
+    stage::generate::remote::fixture::exercise(|input, mut output, contract| {
+        let s = Settings {
+            stride: STRIDE as u32,
+            flags: FLAG,
+            ..settings()
+        };
+        output
+            .write_all(&s.ready(Family::Nano, contract.layers(), 123))
+            .and_then(|_| output.write_all(&contract.hello(s.prompt, 4)))
+            .and_then(|_| output.flush())
+            .map_err(|_| "readiness")?;
+        let mut rewound = false;
+        // This listener bridges process stdio (no child). Unlike a spawned
+        // worker's pipe, its stdout only closes after both peers finish.
+        // Signal end of test input at the exact final request boundary.
+        let input = std::io::Read::take(input, (6 * 16 + 72 * STRIDE * 4) as u64);
+        queue::serve(s, 4, input, output, queue::Links::default(), |f, x| {
+            if f.pos == 66 {
+                assert_eq!(f.action, Action::Rewind);
+                rewound = true;
+            }
+            let n = x.len() / STRIDE;
+            let taps = contract
+                .blocks()
+                .map(|b| {
+                    let data = (0..n)
+                        .flat_map(|i| {
+                            std::iter::repeat_n((b * 1000 + f.pos as usize + i) as f32, WIDTH)
+                        })
+                        .collect();
+                    (b, f.pos as usize, data)
+                })
+                .collect();
+            let batch = Batch::capture(contract, f.pos, n as u32, taps)?;
+            Ok((x.to_vec(), Some(queue::Extra::Taps(batch))))
+        })?;
+        assert!(rewound);
+        Ok(())
+    })
+}

@@ -57,6 +57,30 @@ export function audit(plan, result, log) {
     const eogMatch=s.accepted+s.rewound-s.guesses;
     assert(eogMatch===0 || (eogMatch===1 && result.eog));
   }
+  const planned=plan.remote??[], replies=result.remote??[];
+  assert(Array.isArray(planned)&&Array.isArray(replies));
+  assert.equal(replies.length,planned.length,'remote evidence missing or unexpected');
+  const routes=[3,4,5,7,8,9,10,12,13,14,15,17,18,19,20,22,23,24,25,27,28,29,30,32,33,34,36,37];
+  const offloaded=new Set();
+  let endOfLast=0;
+  for(const [i,{first,end}] of planned.entries()){
+    const r=replies[i];
+    assert(family==='nano' && tile===16 && routes.includes(first) && (end===38||routes.includes(end)));
+    assert(first>=endOfLast && first<end && stages.some(s=>s.first<=first && end<=s.end));
+    endOfLast=end;
+    assert(r.first===first && r.end===end && r.retained===result.last_input_exclusive);
+    const taps=[3,12,22,32].map(b=>first<=b && b<end);
+    const mask=taps.reduce((m,live,k)=>live ? m|(1<<k) : m,0);
+    assert.equal(r.tap_mask,mask);
+    assert(integer(r.depth) && r.depth<=128 && r.depth<=(result.pipeline??1));
+    assert(integer(r.rows) && integer(r.frames) && r.frames<=r.rows && r.rows<=16*r.frames);
+    assert(Number.isSafeInteger(r.rewound)&&r.rewound>=0);
+    assert(Number.isSafeInteger(r.discarded)&&r.discarded>=0&&r.discarded<=7);
+    assert.equal(r.rewound+r.discarded,result.speculation?.rewound??0);
+    assert.equal(r.rows,r.retained+r.rewound+r.discarded);
+    assert.equal(r.feature_bytes,r.rows*3072*4*taps.filter(Boolean).length);
+    for(let b=first;b<end;b++)offloaded.add(b);
+  }
   const records=log.trim().split(/\r?\n/);
   const entries=records.filter(line=>line.startsWith('column_parallel,'));
   const relays=records.filter(line=>line.startsWith('stage_exchange,'));
@@ -88,6 +112,7 @@ export function audit(plan, result, log) {
     const index=helpers.findIndex(h=>h.tensor_parallel);
     if(index<0)continue;
     for(let i=stage.first;i<stage.end;i++){
+      if(offloaded.has(i))continue;
       const lines=entries.filter(x=>x.startsWith('column_parallel,block,'+i+','));
       assert.equal(lines.length,1,'missing or duplicate tensor-parallel block '+i);
       const row=/^column_parallel,block,\d+,helper,(\d+),matrices,(\d+),calls,(\d+),peer_bytes,(\d+),staged_bytes,(\d+)$/.exec(lines[0]);
