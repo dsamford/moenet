@@ -13,6 +13,7 @@ The card never gets the paths `matrix` or `fp4`: asking for one is an error, not
 |---|---|---|
 | Driver | NVIDIA's **580 branch**, with the *proprietary* kernel module. NVIDIA's open module does not support Pascal | NVIDIA's data center driver of the 580 branch |
 | Why 580 | It is the last branch for this card. 590 and newer do not support it, and moenet needs at least 580 for newer NVIDIA cards | the same |
+| System | Ubuntu 24.04, Debian 13 or newer (glibc 2.38), with the package `libgomp1` | Windows 10 or 11, or a server version that the driver supports |
 | CUDA toolkit | not needed | only to build: 12.9 and Visual Studio 2022 with C++ (not 2026) |
 
 The card draws up to 250 W, takes the 8-pin plug of a processor and not that of a graphics card, and **has no fan**. In an

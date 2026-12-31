@@ -9,6 +9,7 @@ here=$(cd -- "$(dirname -- "$0")" && pwd)
 card=${1:-0} limit=${MAX_C:-77} out=$PWD/result.txt log=$PWD/.part.txt failed=0
 case $card in ''|*[!0-9]*) echo "Expected a device number" >&2; exit 2;; esac
 command -v nvidia-smi >/dev/null || { echo "nvidia-smi is missing. Install NVIDIA's driver, branch 580" >&2; exit 2; }
+PATH=$PATH:/usr/sbin:/sbin ldconfig -p 2>/dev/null | grep -q 'libgomp\.so\.1' || { echo "libgomp is missing. On Ubuntu or Debian: sudo apt install libgomp1" >&2; exit 2; }
 say() { printf '%s\n' "$*" | tee -a "$out"; }
 : > "$out"
 say "moenet legacy CUDA test, $(cat "$here/VERSION" 2>/dev/null || echo 'unknown version')"
