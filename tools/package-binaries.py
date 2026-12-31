@@ -59,7 +59,7 @@ NATIVE_BUILD = ("moenet-segment-native.exe", "moenet-native-check.exe", "moenet_
 # Never copy the working tree, caches or local configurations wholesale.
 REQUIRED = {
     "LICENSE", "THIRD_PARTY_NOTICES.md", "package.json", "docs/gpu-quickstart.md", "docs/late-shaders.md",
-    "docs/native-windows.md", "docs/native-backends.md", "docs/native-sycl.md", "docs/linux-vulkan.md", "docs/macos-worker.md", "docs/mi50.md", "docs/layer-files.md", "docs/more-machines.md", "tools/link-check.mjs",
+    "docs/native-windows.md", "docs/native-backends.md", "docs/native-sycl.md", "docs/linux-vulkan.md", "docs/macos-worker.md", "docs/mi50.md", "docs/layer-files.md", "docs/more-machines.md", "docs/fetch-models.md", "tools/link-check.mjs",
     "docs/elastic-host.md", "docs/mixed-gpu-placement.md",
     "packaging/moenet.cmd", "packaging/moenet", "runtime/text.mjs", "runtime/wan.mjs",
     "tools/compare-text.mjs", "tools/native-long.mjs", "tools/native-parity.mjs",
@@ -71,7 +71,7 @@ REQUIRED = {
     "docs/gpu-depth-experiments.md", "docs/gpu-telemetry.md",
     "tools/expert-report.mjs", "tools/expert-totals.mjs", "docs/expert-coordinator.md",
     "runtime/wan/resident-experts.mjs", "tools/resident-planner.mjs", "tools/resident-demand.mjs",
-    "runtime/wan/phase-costs.mjs", "runtime/wan/phase-samples.mjs",
+    "runtime/wan/phase-costs.mjs", "runtime/wan/phase-samples.mjs", "runtime/wan/automatic-costs.mjs",
     "runtime/wan/nano-split.mjs", "runtime/wan/nano-split-layout.mjs", "runtime/wan/expert-pool.mjs",
   "runtime/wan/flash-pools.mjs", "runtime/wan/resident-exact.mjs", "tools/resident-exact.mjs",
   "runtime/wan/hierarchical-placement.mjs",
@@ -83,7 +83,7 @@ REQUIRED = {
     "tools/private-nano.mjs", "runtime/wan/placement-topology.mjs",
     "tools/expert-inspect.mjs", "tools/expert-profile.mjs", "tools/expert-pairs.mjs", "tools/expert-stability.mjs",
     "tools/nano-profile.json", "docs/resident-experts.md",
-    "tools/gpu-cli.mjs", "tools/flash-trial.mjs", "tools/flash-qualify.mjs", "tools/gpu-registration.mjs", "runtime/wan/gpu-transfer.mjs",
+    "tools/gpu-cli.mjs", "tools/flash-trial.mjs", "tools/flash-qualify.mjs", "tools/gpu-registration.mjs", "runtime/wan/gpu-transfer.mjs", "runtime/wan/model-share.mjs", "tools/gpu-share.mjs",
     "tools/flash-peer-links.mjs", "tools/flash-discovery.mjs", "tools/flash-auto.mjs", "tools/flash-connect.mjs",
     "runtime/wan/wan-depth.mjs", "runtime/wan/wan-marginal.mjs", "runtime/wan/gpu-experiment.mjs", "runtime/wan/gpu-site.mjs", "runtime/wan/gpu-bin.mjs", "runtime/wan/gpu-env.mjs",
     "runtime/wan/gpu-discovery.mjs","runtime/wan/elastic-placement.mjs","runtime/wan/elastic-pool.mjs","runtime/wan/resident-memory.mjs","runtime/wan/gpu-native.mjs", "runtime/wan/gpu-cards.mjs", "runtime/wan/gpu-selftest.mjs", "runtime/wan/gpu-blocktest.mjs", "runtime/wan/run-report.mjs", "runtime/wan/run-sampler.mjs", "tools/gpu-report.mjs",

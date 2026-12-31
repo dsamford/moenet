@@ -181,7 +181,8 @@ function placeExact({model,cards,plan,partial=false,diagnostics=false},hip) {
   const rates=idx.map(i=>plan.cards[i]),batch=rates.map(c=>c.prefillUs??c.us);
   // Keep queue occupancy separate from owner elapsed time. A helper can
   // serve several owners and can itself delegate some of its own work.
-  const service=cards.map((c,i)=>sum(batch[i].slice(c.firstLayer-1,c.lastLayer)));
+  const service=cards.map((c,i)=>sum(batch[i].slice(c.firstLayer-1,c.lastLayer))+
+    (c.firstLayer<=c.lastLayer?rates[i].prefillFixedUs??0:0));
   const elapsed=service.map((us,i)=>{
     const a=rates[i-1],b=rates[i];
     const link=a?.site===b.site&&plan.links?.find(l=>l.site===b.site&&l.from===a.id&&l.to===b.id);
