@@ -1345,7 +1345,10 @@ test('no Flash start while the coordinator holds a Nano session with another wor
 
 test('of Nano and Flash that arrive at once, one gets the worker',async t=>{
   let hold;
-  const l=await flashLab(t,{verify:()=>hold.promise});
+  // The server can report loading before the worker reaches verify.
+  // Raise the simulated failure inside that worker, even when the test
+  // has already released the gate by the time it starts verification.
+  const l=await flashLab(t,{verify:async()=>{await hold.promise;throw Error('Enough');}});
   await files(l.place('one'),all);
   for(let i=0;i<8;i++) {
     hold=Promise.withResolvers();
@@ -1364,7 +1367,7 @@ test('of Nano and Flash that arrive at once, one gets the worker',async t=>{
       await l.run(i,{id:l.id});
       await l.until(l.id,'resident');
       await control(l.state,{command:'release',id:l.id});
-    } else hold.reject(Error('Enough'));
+    } else hold.resolve();
     await jobs[1-lost].catch(()=>{});
     for(let n=0;n<500&&won().some(Boolean);n++) await delay(10);
   }

@@ -51,6 +51,16 @@ function chain() {
 const rapid=(site,{from,helpers})=>from==='Vulkan0'&&helpers.length===1&&helpers[0][1]===64?
   [[100,90,40],[100,80,50],[200,150,90]]:null;
 const costly=[[1100,900,400],[1500,800,500],[2600,1500,900]];
+
+test('Nano private and whole-only sites compare at a common width',async()=>{
+  const options=chain();
+  for(const m of [options.coordinator,...options.machines]) for(const c of m.cards) c.layerMs=1.4;
+  const make=async allow=>(await privateNanoRoster({options,...fixture({allow,whole:()=>[700,950,1400]})})).expertPlan;
+  const mixed=await make(id=>id==='lab');
+  assert.ok(mixed.cards.every(c=>c.us.every(v=>v===1400)&&c.prefillUs.every(v=>v===1400)));
+  const full=await make(()=>true);
+  assert.ok(full.cards.every(c=>c.us.every(v=>v===700)&&c.prefillUs.every(v=>v===1400)));
+});
 const plan=(options,f,extra)=>choosePrivateNano({worker,options,machine,pipeline:12,...f,...extra});
 const close=(actual,expected)=>assert.ok(Math.abs(actual-expected)<1e-8,actual+' != '+expected);
 
@@ -68,7 +78,9 @@ test('private Nano two-site uses exact active widths, scopes digests and recheck
   assert.doesNotMatch(JSON.stringify([a.route,sent,a.placement]),/"(?:ids|whole|us|sets|expertCostMs|expertPrefillMs|expertServiceMs)"/);
   assert.equal(a.placement.devices[1].ipcBytes,nanoIpcBytes);
   assert.equal(a.placement.devices[2].ipcBytes,nanoIpcBytes);
-  close(a.wholeRoundMs-a.roundMs,9*.9);
+  // The coordinator supplies only a 16-row measurement. Use the same
+  // width for both the whole and split alternatives on the worker.
+  close(a.wholeRoundMs-a.roundMs,9*(2.5-.2));
   close(a.costs.expertPrefillMs[1],9*.2);
   close(a.costs.expertServiceMs[1],9*.15);
   close(a.costs.expertServiceMs[2],9*(2.5+.09));
@@ -158,7 +170,7 @@ test('private Nano reprices an ordered four-site chain with direct and relay lin
   assert.equal(f.calls.length,1);
   assert.equal(f.calls[0].q.splits.length,0);
   const coarse=chooseChain(options);
-  assert.deepEqual(coarse.expertCostMs,[8,5,5,5,5]);
+  assert.deepEqual(coarse.expertCostMs,[8,12.5,12.5,5,5]);
   assert.deepEqual(coarse.expertPrefillMs,[8,12.5,12.5,5,5]);
   const narrow=await privateNanoRoster({options:{...chain(),rows:8},...f});
   assert.deepEqual(chooseChain(narrow).expertPrefillMs,[8,7.5,7.5,5,5]);

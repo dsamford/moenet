@@ -1,0 +1,70 @@
+{
+  "nano": {
+    "source": "https://github.com/dsamford/moenet/pull/35#issuecomment-8246123326",
+    "timingSource": "https://github.com/dsamford/moenet/pull/35#issuecomment-8246559786",
+    "revision": "daa8a065",
+    "conditions": "One RTX 4090 and four R9700s on one host. Fixed-4, overlap on, float32. Isolated runs used the lab wrapper. Times are ranges across cards, not paired samples.",
+    "generationRows": 5,
+    "prefillRows": 16,
+    "promptTokens": 16384,
+    "pipeline": 12,
+    "layouts": {
+      "A": {"layers":[8,5,5,5,5],"isolated":{"prefillTps":998,"generationTps":86.1,"roundP50Ms":41.9,"roundP95Ms":47.8}},
+      "B": {"layers":[7,6,5,5,5],"isolated":{"prefillTps":1065,"generationTps":85.9,"roundP50Ms":41.9,"roundP95Ms":47.2}},
+      "W": {"layers":[9,5,5,5,4],"isolated":{"prefillTps":936,"generationTps":86.9,"roundP50Ms":41.7,"roundP95Ms":47.1}},
+      "X": {"layers":[9,5,5,5,4],"isolated":{"prefillTps":937,"generationTps":86.3,"roundP50Ms":42.0,"roundP95Ms":47.1},
+            "splits":[{"layer":14,"experts":256},{"layer":24,"experts":224}]}
+    },
+    "r9700": [
+      {"layout":"A","queues":10,"generation":{"planMs":[3.7,3.7],"measuredMs":[6.3,7.3]},"prefill":{"planMs":[5.0,5.1],"measuredMs":[7.8,8.9]}},
+      {"layout":"A","queues":4,"generation":{"planMs":[3.7,3.7],"measuredMs":[3.5,4.5]},"prefill":{"planMs":[5.0,5.1],"measuredMs":[5.5,6.8]}},
+      {"layout":"W","queues":10,"generation":{"planMs":[3.0,3.7],"measuredMs":[6.2,6.6]},"prefill":{"planMs":[4.1,5.1],"measuredMs":[7.9,8.2]}},
+      {"layout":"W","queues":4,"generation":{"planMs":[3.0,3.7],"measuredMs":[3.6,4.0]},"prefill":{"planMs":[4.1,5.1],"measuredMs":[5.5,5.9]}}
+    ],
+    "errorPct": {
+      "note": "Approximate signed prediction errors with isolated cards. Negative means underestimation. The last card includes final blocks.",
+      "rtx4090": {"generation":[31,37],"prefill":[-40,-37]},
+      "r9700Final": {"generation":[-25,-18]},
+      "r9700Other": {"generationAbsMax":4,"prefill":[-13,-8]}
+    }
+  },
+  "flash": {
+    "source": "Local four-site Flash MXFP4 relay trial, expert-service report. R9700 subset only. generationMs and prefillMs are median GPU times. ServiceMs includes worker IPC. Neither includes queue time.",
+    "conditions": "Four groups per card without splits. The last stage includes final blocks. Short run, no isolated measurement of those blocks.",
+    "generationRows": 4,
+    "prefillRows": 8,
+    "generationSamples": 13,
+    "prefillSamples": 2,
+    "r9700": [
+      {"firstLayer":13,"lastLayer":16,"generationMs":6.893,"prefillMs":9.261,"generationServiceMs":8.121,"prefillServiceMs":11.619},
+      {"firstLayer":17,"lastLayer":20,"generationMs":7.471,"prefillMs":9.633,"generationServiceMs":8.771,"prefillServiceMs":12.240},
+      {"firstLayer":21,"lastLayer":24,"generationMs":7.490,"prefillMs":9.676,"generationServiceMs":8.544,"prefillServiceMs":12.184},
+      {"firstLayer":25,"lastLayer":28,"generationMs":8.021,"prefillMs":10.123,"generationServiceMs":9.057,"prefillServiceMs":12.556},
+      {"firstLayer":29,"lastLayer":32,"generationMs":7.587,"prefillMs":9.857,"generationServiceMs":8.578,"prefillServiceMs":11.583},
+      {"firstLayer":33,"lastLayer":36,"generationMs":9.689,"prefillMs":12.223,"generationServiceMs":10.212,"prefillServiceMs":13.046}
+    ]
+  },
+  "amd": {
+    "source": "Linux lab hardware report supplied by the operator for #60 with and without the proposed HIP library change. R9700, overlap on.",
+    "queuesByHelperOwners": [
+      {"owners":0,"pr60":4,"withLibraryChange":3},
+      {"owners":1,"pr60":7,"withLibraryChange":5},
+      {"owners":2,"pr60":10,"withLibraryChange":7}
+    ],
+    "pausedHelper": {
+      "conditions": "Three R9700s, overlap enabled, two starts per value. Helper's own layer time after a pause in ms, in order of zero owners, one owner, one owner with two layers, two owners.",
+      "nano": {"rows":5,"pr60":[1.07,1.40,1.77,1.54],"withLibraryChange":[1.10,1.08,1.06,1.57]},
+      "flash": {"rows":4,"pr60":[1.92,2.39,2.38,2.43],"withLibraryChange":[1.95,1.80,1.81,2.22]}
+    },
+    "singleBlock": {
+      "source": "https://github.com/dsamford/moenet/pull/35#issuecomment-8241828851",
+      "conditions": "R9700 pair, half the experts on the helper, consecutive batches. Signed changes relative to the unsplit block, not helper occupancy.",
+      "deltaMs": [
+        {"model":"flash","rows":4,"overlapOff":0.56,"overlapOn":-0.12},
+        {"model":"flash","rows":16,"overlapOff":1.26,"overlapOn":-0.35},
+        {"model":"nano","rows":4,"overlapOff":0.38,"overlapOn":0.09},
+        {"model":"nano","rows":16,"overlapOff":0.60,"overlapOn":0.02}
+      ]
+    }
+  }
+}

@@ -66,10 +66,11 @@ function assign(options,fixed) {
   const rates=gpuStageCosts(cards,cards.map(()=>1),true);
   const requirements=costs(options,cards);
   const range=[1,n-cards.length+1];
-  const peak=stages?.plan?.exact?(i,s,k)=>residentPeak(stages,i,s,k):stages?.cost;
+  const phased=stages?.plan?.exact||stages?.wholePhases;
+  const peak=phased?(i,s,k)=>residentPeak(stages,i,s,k):stages?.cost;
   const result=fixed?{counts:fixed}:chooseLayers(cards,
     (i,start)=>i!==1||(start>=range[0]&&start<=range[1]),i=>rates[i],requirements,n,
-    peak,stages?.plan?.exact&&stages.cost);
+    peak,phased&&stages.cost);
   const layerCounts=result.counts??result.closest;
   if(!layerCounts) throw Error('Insufficient GPU memory or Flash cache space for this placement');
   let cursor=0;
@@ -599,9 +600,9 @@ function applyExact(devices,base,plan) {
   const stages=residentStages(plan,devices,'flash');
   if(!stages) return;
   const cards=devices.map(d=>({...d,id:d.deviceId}));
-  const result=exactLayout({model:'flash',cards,plan});
+  const result=exactLayout({model:'flash',cards,plan,diagnostics:!plan.exact.fixed.length});
   if(!result?.fits) return;
-  const {deltas,ipc,moves}=result;
+  const {deltas,ipc,moves,hipDiagnostics}=result;
   const layerCounts=devices.map(d=>d.lastLayer-d.firstLayer+1);
   const expertMoves=moves.map(m=>({...m,from:m.site+'/'+m.from,to:m.site+'/'+m.to,pool:1}));
   devices=devices.map((d,i)=>{
@@ -613,6 +614,7 @@ function applyExact(devices,base,plan) {
      !Number.isSafeInteger(d.spareBytes)||d.spareBytes<(d.ipcBytes?peerReserve-ipcBytes:0)))
     throw Error('Invalid exact Flash expert budget');
   return {devices,layerCounts,...residentPrices(stages,layerCounts,result),expertMoves,siteRanges:siteRanges(devices),
+    ...(hipDiagnostics?.blockedOwners&&{hipDiagnostics}),
     policy:'same-host-experts',bottleneckMs:null,linuxBottleneckMs:null};
 }
 
@@ -734,7 +736,7 @@ export function planFlashDistributed(input={},trial={}) {
   }
   const inventory=fromSites(input.sites).map(d=>({...d,budgetBytes:cardBudget(d)}));
   const priced=residentStages(input.expertPlan,inventory,'flash');
-  const legacy=peerPools(inventory,!!priced); // also validates the entire PCI inventory
+  const legacy=peerPools(inventory,!!priced&&!priced.wholePhases); // phase timings never change split eligibility
   const required=new Set(input.include);
   if(input.expertPlan?.exact) {
     if(!priced) throw Error('Missing Flash exact placement prices');

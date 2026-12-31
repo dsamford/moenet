@@ -15,19 +15,19 @@ import {poolPair,poolAllowed,kernelPolicy} from './expert-pool.mjs';
 import {nanoExpertBytes,nanoIpcBytes,nanoMargin} from './nano-split.mjs';
 import {validatePrivateRoute} from './private-experts.mjs';
 import {planPrivateNano} from './nano-private-plan.mjs';
-import {privateQuotes} from './private-quotes.mjs';
+import {privateQuotes,privateQuoteBudget} from './private-quotes.mjs';
 import {priceCounts,phaseUs,maxHelpers,maxSessionSplits,splitKey} from './private-prices.mjs';
 
 const n=routed.length,all=routed.map((_,i)=>i),keep=Math.log(residentKeepRatio);
 const sum=a=>a.reduce((x,y)=>x+y,0);
 const requirePlan=(ok,why)=>{if(!ok) throw Error('Private Nano prices: '+why);};
-const requireCapacity=(ok,why)=>{
-  if(!ok) throw Object.assign(Error('Private Nano prices: '+why),{code:'NANO_PRIVATE_CAPACITY'});
+const requireCapacity=(ok,why,limits)=>{
+  if(!ok) throw Object.assign(Error('Private Nano prices: '+why),{code:'NANO_PRIVATE_CAPACITY',...limits});
 };
 const canShare=(a,b,inexact)=>a.site===b.site&&a.nanoSplit===true&&b.nanoSplit===true&&
   poolPair(a.worker,b.worker)&&poolAllowed(a.worker,b.worker,inexact);
 
-async function quotes({options,ask,priced,cache},machines) {
+async function quotes({options,ask,priced,cache,log},machines) {
   const {profile,tokens,outputCap=stageCap}=options,modelSha256=gpuModel(profile).sha256;
   requirePlan(nativeExperts(profile)&&!options.expertPlan?.exact,'expected MXFP4 without fixed expert prices');
   const rows=plannedRows(options.rows,stageContext(tokens,outputCap));
@@ -41,8 +41,11 @@ async function quotes({options,ask,priced,cache},machines) {
       Number.isSafeInteger(c.freeBytes)&&c.freeBytes>=0&&(c.vramLimitBytes===undefined||
         Number.isSafeInteger(c.vramLimitBytes)&&c.vramLimitBytes>0),'invalid device or memory budget');
   }
+  const owners=new Set(sites.filter(s=>priced?.(s.id)===true).map(s=>s.id));
+  const mixed=owners.size>0&&owners.size!==sites.length;
+  if(mixed) log?.('Nano mixed price coverage. Comparing whole and split stages at the common prompt width.');
   await Promise.all(sites.map(async({id:site,cards})=>{
-    if(priced?.(site)!==true) {
+    if(!owners.has(site)) {
       for(const c of cards) {
         requirePlan(Number.isFinite(c.layerMs)&&c.layerMs>0&&c.layerMs<=600000,'a whole-only card lacks a measured layer time');
         whole.set(site+'/'+c.id,Array(n).fill({gen:c.layerMs,prompt:c.layerMs}));
@@ -57,7 +60,7 @@ async function quotes({options,ask,priced,cache},machines) {
         return ask(id,q);
       }});
     const {shapes,whole:list}=await query({cards:cards.map(c=>c.id)});
-    const ms=(v,phase)=>phaseUs(shapes,v,phase,rows)/1000;
+    const ms=(v,phase)=>phaseUs(shapes,v,mixed?'prefill':phase,rows)/1000;
     for(const w of list) whole.set(site+'/'+w.card,w.us.map(l=>({gen:ms(l,'verify'),prompt:ms(l,'prefill')})));
     terms.set(site,{ms,query,cached});
   }));
@@ -189,7 +192,7 @@ export async function choosePrivateNanoChain(input) {
   // Ask for each shape at most once per connection. Reserve scarce quote
   // slots for short cards first, then for speed-only improvements. A group
   // is always a single quote: never combine independent sets of rare IDs.
-  const wanted=new Map(),prices=cards.map(()=>new Map());
+  const wanted=new Map(),prices=cards.map(()=>new Map()),budgetCheck=privateQuoteBudget('Nano',input.log);
   function request(i,layer,helpers) {
     const {site,id}=cards[i],{cached}=terms.get(site);
     if(!wanted.has(site)) wanted.set(site,{list:new Map(),left:maxSessionSplits-cached.splits.size});
@@ -197,7 +200,7 @@ export async function choosePrivateNanoChain(input) {
     const key=splitKey(q);
     if(bucket.list.has(key)) return;
     if(!cached.splits.has(key)) {
-      if(!bucket.left) return;
+      if(!bucket.left) return budgetCheck.skip(site);
       bucket.left--;
     }
     bucket.list.set(key,{i,helpers,q});
@@ -335,7 +338,9 @@ export async function choosePrivateNanoChain(input) {
   }
   let result=select();
   if(!result&&options.spare) {cushion=false;result=select();}
-  requireCapacity(result,'no private layout fits the approved budgets');
+  const limits=budgetCheck.summary();
+  requireCapacity(result,limits.quoteBudget?'split quote limit reached without finding a feasible layout':
+    'no private layout fits the approved budgets',limits);
   const {chosen:{layout,parts,layerCounts,ipc,spare,timing},kept,wholeRoundMs}=result;
   const moves=[...parts.values()].sort((a,b)=>a.layer-b.layer).flatMap(({i,layer,helpers})=>
     helpers.map(({j,experts,set})=>({site:cards[i].site,from:cards[i].id,to:cards[j].id,layer,experts,set})));
@@ -352,5 +357,5 @@ export async function choosePrivateNanoChain(input) {
   const placement={ids:order,boxes,layerCounts,devices,expertMoves,fetch:layout.fetch,returnMode:head?'head':'full',
     ...estimates,unused:[],rough:true,policy:'private-experts'};
   return {route,placement,costs,network:{rows,k,tile:net.tile,depth,head},
-    roundMs:timing.roundMs,batchMs:timing.batchMs,wholeRoundMs,kept,...counts()};
+    roundMs:timing.roundMs,batchMs:timing.batchMs,wholeRoundMs,kept,...counts(),...limits};
 }
