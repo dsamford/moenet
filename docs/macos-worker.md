@@ -101,8 +101,8 @@ It is read again before each session. Close large programs first, and set a limi
 ## Speed and power
 
 After loading, the worker times its kernels for a few seconds and takes the fastest for each batch size. While a request runs it also keeps the GPU
-busy with a tiny task between batches, until 0.9 seconds after the last one. Otherwise macOS lowers the GPU's clock and every short batch takes up to twice as long.
-That costs some power: about 3 W on an M4 MacBook Air. The worker leaves it out in Low Power Mode and when the Mac is hot. `MOENET_GPU_KEEP_AWAKE=0`
+busy with a tiny task between batches, until 0.9 seconds after the last one. Otherwise macOS lowers the GPU's clock and every short batch takes up to three times as long.
+That costs some power: about 3 W on an M4 MacBook Air and 20 to 23 W on an M5 Max. The worker leaves it out in Low Power Mode and when the Mac is hot. `MOENET_GPU_KEEP_AWAKE=0`
 turns it off and `MOENET_GPU_FIXED_PATH=1` skips the timing. Set them before `moenet` starts. See [Metal backend](native-backends.md#metal-backend).
 
 ## A package from someone else

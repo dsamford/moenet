@@ -562,7 +562,8 @@ smaller operations. All three paths share one layout: tiles of 64 outputs, the 3
   for at most 0.9 seconds after a batch. It has its own queue and buffer. Work with gaps of 1 ms or more in between made batches slower instead,
   and a higher thread priority changed nothing. The thread does not do this in Low Power Mode or when macOS reports a serious thermal state.
   With batches of 4 rows every 300 ms, the whole MacBook Air drew about 4 to 5 W instead of 1.5 W by its own slow sensor (one reading above 20 W in
-  each of the two runs without the thread is left out, cause unknown). This has not run on an M5 yet, and the cost on a chip with more GPU cores has not been measured.
+  each of the two runs without the thread is left out, cause unknown). On the M5 Max the same batches took 4.0 ms
+  with it and 12.0 without, and 5.9 instead of 14.8 ms at 16 rows. The whole Mac then drew about 60 to 64 W instead of 37 to 41 W, with other programs running.
   `MOENET_GPU_KEEP_AWAKE=0` before `moenet` starts turns it off, `awake=0` in `MNB_OPTIONS` does the same for the library.
   `sh runtime/backend/metal/check-idle.sh` measures times and power with and without it in about 12 minutes.
 - **Long pauses.** With 10 GiB of extra buffers on the M4, a batch after 2 seconds of idle waited about 230 ms before the GPU started, but
