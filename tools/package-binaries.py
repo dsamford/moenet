@@ -40,7 +40,7 @@ PINNED = {
     CACHE / "linux-bundle-return/moenet-decode": "9105e1c45702eb4a2b758ca6d1b7aaf749e653067e3761fd11852f735f913a75",
     CACHE / "linux-bundle-return/moenet-vulkan-info": "6ebde4b9fd2357a011477928851447e0e0181d119211ac860036d3ee604408d0",
     # Any machine can reproduce these with runtime/backend/build-linux.sh.
-    LINUX_NATIVE / "moenet-segment-native": "8267994dd47f8ea8a360532fa268fe5b4589dad61e505ff3b1ef2d827430a812",
+    LINUX_NATIVE / "moenet-segment-native": "3dad6b609dbaa228809ff4621b6f285215b29a653e31fa81d90a3ed03e090d74",
     LINUX_NATIVE / "moenet-native-check": "e5a2f8986d86282ccaeec1b81819fb4a13f70b7810c29a810154d187d502cf58",
     LINUX_NATIVE / "libmoenet_cpu.so": "9ec5db69fb5412b5df4448a28b0d38d3a2250012b1fa412419ce679e27a718b2",
     LINUX_NATIVE / "libmoenet_hip.so": "1fcf9fbb08851f31d3c1707769b81bba6d18c11c29ffbf736c98289ca90ba70d",
@@ -59,7 +59,7 @@ NATIVE_BUILD = ("moenet-segment-native.exe", "moenet-native-check.exe", "moenet_
 # Never copy the working tree, caches or local configurations wholesale.
 REQUIRED = {
     "LICENSE", "THIRD_PARTY_NOTICES.md", "package.json", "docs/gpu-quickstart.md", "docs/late-shaders.md",
-    "docs/native-windows.md", "docs/native-backends.md", "docs/native-sycl.md", "docs/linux-vulkan.md", "docs/macos-worker.md", "docs/mi50.md", "docs/layer-files.md", "docs/more-machines.md", "tools/link-check.mjs",
+    "docs/native-windows.md", "docs/native-backends.md", "docs/native-sycl.md", "docs/linux-vulkan.md", "docs/macos-worker.md", "docs/mi50.md", "docs/layer-files.md", "docs/more-machines.md", "docs/fetch-models.md", "tools/link-check.mjs",
     "docs/elastic-host.md", "docs/mixed-gpu-placement.md",
     "packaging/moenet.cmd", "packaging/moenet", "runtime/text.mjs", "runtime/wan.mjs",
     "tools/compare-text.mjs", "tools/native-long.mjs", "tools/native-parity.mjs",
@@ -71,7 +71,7 @@ REQUIRED = {
     "docs/gpu-depth-experiments.md", "docs/gpu-telemetry.md",
     "tools/expert-report.mjs", "tools/expert-totals.mjs", "docs/expert-coordinator.md",
     "runtime/wan/resident-experts.mjs", "tools/resident-planner.mjs", "tools/resident-demand.mjs",
-    "runtime/wan/phase-costs.mjs", "runtime/wan/phase-samples.mjs",
+    "runtime/wan/phase-costs.mjs", "runtime/wan/phase-samples.mjs", "runtime/wan/automatic-costs.mjs",
     "runtime/wan/nano-split.mjs", "runtime/wan/nano-split-layout.mjs", "runtime/wan/expert-pool.mjs",
   "runtime/wan/flash-pools.mjs", "runtime/wan/resident-exact.mjs", "tools/resident-exact.mjs",
   "runtime/wan/hierarchical-placement.mjs",
@@ -83,7 +83,7 @@ REQUIRED = {
     "tools/private-nano.mjs", "runtime/wan/placement-topology.mjs",
     "tools/expert-inspect.mjs", "tools/expert-profile.mjs", "tools/expert-pairs.mjs", "tools/expert-stability.mjs",
     "tools/nano-profile.json", "docs/resident-experts.md",
-    "tools/gpu-cli.mjs", "tools/flash-trial.mjs", "tools/flash-qualify.mjs", "tools/gpu-registration.mjs", "runtime/wan/gpu-transfer.mjs",
+    "tools/gpu-cli.mjs", "tools/flash-trial.mjs", "tools/flash-qualify.mjs", "tools/gpu-registration.mjs", "runtime/wan/gpu-transfer.mjs", "runtime/wan/model-share.mjs", "tools/gpu-share.mjs",
     "tools/flash-peer-links.mjs", "tools/flash-discovery.mjs", "tools/flash-auto.mjs", "tools/flash-connect.mjs",
     "runtime/wan/wan-depth.mjs", "runtime/wan/wan-marginal.mjs", "runtime/wan/gpu-experiment.mjs", "runtime/wan/gpu-site.mjs", "runtime/wan/gpu-bin.mjs", "runtime/wan/gpu-env.mjs",
     "runtime/wan/gpu-discovery.mjs","runtime/wan/elastic-placement.mjs","runtime/wan/elastic-pool.mjs","runtime/wan/resident-memory.mjs","runtime/wan/gpu-native.mjs", "runtime/wan/gpu-cards.mjs", "runtime/wan/gpu-selftest.mjs", "runtime/wan/gpu-blocktest.mjs", "runtime/wan/run-report.mjs", "runtime/wan/run-sampler.mjs", "tools/gpu-report.mjs",
@@ -145,7 +145,7 @@ def check_native(name, data):
         "moenet-decode": (b"MOENET_GPU_NAME", b"costPolicyVersion", b"extendPolicyVersion", b"trueAheadVersion", b"MOENET_RETURN_HEAD", b"invalid replay batch", b"MOENET_WARMUP", b"MOENET_PIPELINE", b"warmup", b"MOENET_GPU_ROWS", b"MOENET_GPU_DRAFTS", b"MOENET_MTP_REF", b"MOENET_PIPE"),
         "moenet-segment.exe": (b"MOENET_GPU_NAME", b"MOENET_LAYER_FILES", b"MOENET_SEND_AHEAD", b"MOENET_TAIL_GGUF", b"MOENET_GPU_ROWS", b"MOENET_GPU_DRAFTS",),
         "llama.dll": (b"moenet_returns_head", b"moenet_submit", b"moenet_collect", b"moenet_phase", b"moenet_seed_prefix_rows", b"moenet_layers"),
-        "moenet-segment-native": (b"MOENET_LAYER_FILES", b"MOENET_SEND_AHEAD", b"--devices", b"MOENET_TAIL_GGUF", b"MOENET_GPU_MEMORY"),
+        "moenet-segment-native": (b"MOENET_LAYER_FILES", b"MOENET_SEND_AHEAD", b"--devices", b"MOENET_TAIL_GGUF", b"MOENET_GPU_MEMORY", b"MNB_DEVICE_PCI"),
         "moenet-segment-native.exe": (b"MOENET_LAYER_FILES", b"MOENET_SEND_AHEAD", b"--devices", b"MOENET_TAIL_GGUF", b"MOENET_GPU_MEMORY"),
         # The launcher matches cards by the location function. NVFP4 experts need the FP4 path.
         "libmoenet_hip.so": (b"mnb_device_location",),
