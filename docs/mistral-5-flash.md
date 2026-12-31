@@ -37,7 +37,7 @@ node tools/flash-plan.mjs --run saved-private-run.json --context 1048576
 
 With all ten remote cards, whole groups fit. The example assigns the 5090 one routed group plus the spine and draft model. The B50 gets one group, B70 four, RTX 4090 three, B60 three and each R9700 four. The solver chooses these ranges from the snapshot. With the B60 omitted this particular order instead moves 192 and 160 expert pairs between local HIP cards. Both are capacity estimates. Neither proves residency or quality. Test the whole-group layout first.
 
-Linux exposes **one authenticated link** for all ten workers. They exchange intermediate rows locally through the host process. Flash permits up to 12 remote GPUs total, on one or several machines. Nano registration retains its own limits. Intel lists the B60 as [PCI device E211](https://dgpu-docs.intel.com/overview/support-matrix.html). Flash requires a matching Intel SYCL G21 device at the same PCI address. A Nano self-test does not establish Flash support. Check the native library with `moenet-native-check --backend sycl --device INDEX --path matrix --flash --small --no-speed`, then without `--small`, using the native index and path from that machine. Confirm the device line and independently check a real block before authorizing the route.
+Linux exposes **one authenticated link** for all ten workers. Neighbours [hand them on through shared memory](#hand-over-between-local-cards). Flash permits up to 12 remote GPUs total, on one or several machines. Nano registration retains its own limits. Intel lists the B60 as [PCI device E211](https://dgpu-docs.intel.com/overview/support-matrix.html). Flash requires a matching Intel SYCL G21 device at the same PCI address. A Nano self-test does not establish Flash support. Check the native library with `moenet-native-check --backend sycl --device INDEX --path matrix --flash --small --no-speed`, then without `--small`, using the native index and path from that machine. Confirm the device line and independently check a real block before authorizing the route.
 
 ### Other capacity examples
 
@@ -230,6 +230,15 @@ To keep using an existing private chain, omit `--relay` and use the adjacent TLS
 Peers can see activations and metadata. Only use trusted operators and non-sensitive prompts.
 
 Each worker keeps its own ordered queue. The chain verifies the manifest, epoch, route, context, codec, rollback and ownership before the first frame. The final worker returns normalized hidden states. Intermediate sites relay the reply without re-encoding. The launcher handles one request with no live hot join. Model files stay local. The Flash trial does not start a file-sharing service or sync weights. For an exact capacity run see [the token budget and completion checks](flash-packages.md#capacity-runs).
+
+## Hand-over between local cards
+
+Neighbouring workers on a Linux machine pass batches through shared memory. The first worker copies its result into one of four slots and wakes the next one directly. The site process gets only a 16-byte notice from it, in order, for the timings and errors. No card reads another card's memory, so CUDA, HIP and SYCL workers can be neighbours in any combination. Cards that hold experts for a neighbour aren't affected.
+
+* **Checks.** The sender checks every value for infinities and NaN. The receiver copies the batch, checks every value again and compares a sum over the whole batch, the slot number, sequence, position, row count and first block. A stale, repeated, damaged or misdirected batch ends the session with an error, as does the death of either worker. The site process still checks everything that leaves the machine.
+* **Memory.** Each pair of neighbours needs 4.1 MiB in `/dev/shm` with 16 rows and 2.1 MiB with 8. A container has 64 MiB there by default. The area belongs to the worker account only. Its name is removed before a worker starts, so nothing stays behind after a crash.
+* **Fallback.** A pair keeps the pipes through the site process if there is no room or if one of its workers is older. The log and the run report then say so. Windows always uses the pipes.
+* **Comparison.** Set `MOENET_HANDOFF=0` for the site process to use the pipes everywhere. `MOENET_HANDOFF=check` also sends both ends of every hand-over to the site process, which compares them byte by byte. That is slower than the pipes.
 
 ## Coordinate a trial after PR #19
 

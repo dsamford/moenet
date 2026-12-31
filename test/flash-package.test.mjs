@@ -38,6 +38,7 @@ async function fixture(t) {
   else files.push('notices/LICENSE-hip','bin/node','bin/moenet-segment-native','bin/moenet-native-check',
     'bin/moenet-vulkan-info','bin/libmoenet_cpu.so','bin/libmoenet_cuda.so','bin/libmoenet_sycl.so','bin/libmoenet_hip.so');
   const contents={
+    'bin/moenet-segment-native':'MOENET_HANDOFF_IN MOENET_HANDOFF_OUT',
     'bin/moenet-decode.exe':decoder,'bin/llama.dll':llama,
     'bin/libmoenet_cuda.so':'sm_86 sm_89','bin/libmoenet_hip.so':'gfx906 gfx1201',
     'package.json':'{"type":"module"}',
@@ -62,6 +63,18 @@ test('Flash verifier checks the extracted package and ignores private site files
   const {stdout}=await promisify(execFile)(process.execPath,args,{cwd:root});
   assert.deepEqual(JSON.parse(stdout),{source,platform:process.platform,arch:'x64',files:Object.keys(bundle.sha256).length});
 });
+
+test('Flash Linux workers must include both hand-off endpoints even with matching hashes',
+  {skip:!supported||windows},async t=>{
+    const {bundle,write,save,verify}=await fixture(t);
+    const file='bin/moenet-segment-native';
+    for(const one of ['MOENET_HANDOFF_IN','MOENET_HANDOFF_OUT']) {
+      await write(file,one);
+      bundle.sha256[file]=sha(one);
+      await save();
+      await assert.rejects(verify(),/Wrong Flash build/);
+    }
+  });
 
 test('Flash Linux bundles require both HIP and both CUDA targets even with matching file hashes',
   {skip:!supported||windows},async t=>{
