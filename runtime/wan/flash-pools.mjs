@@ -132,7 +132,7 @@ export function exactPoolEnv({model='flash',plan,session,device,workers}) {
     need(seen.size<=480,'insufficient experts remaining on owner');
     lines.push([block,where(to),m.ids.join(',')].join(' '));
     records.push([block,where(to),m.experts,m.ids.join(','),to.path].join(' '));
-    return {block,backend:to.backend,pci:to.pci,device:m.to,bytes:m.bytes,experts:m.experts,
+    return {block,backend:to.backend,pci:to.pci,index:to.index,device:m.to,bytes:m.bytes,experts:m.experts,
       digest:expertSetDigest(block,where(to),m.ids)};
   });
   const text=lines.join('\n')+'\n';
