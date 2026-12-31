@@ -185,8 +185,12 @@ export function nanoCalibration(history,sites,{profile,digest,rows,tokens,draftM
   };
   return {
     expertPlan:history.prices(scope(policy),sites,options),
-    onPhaseSample:sample=>{
-      if(sample.draftMode===draftMode) history.record(scope(sample.policy),sites,sample);
+    onPhaseSample:(sample,active)=>{
+      if(sample.draftMode!==draftMode) return;
+      // A two-site elastic pool may omit GPUs. Preserve the binding of
+      // its offer, but index the report by the actual loaded workers.
+      const observed=active?[{...sites[0],devices:active.slice(0,1)},{...sites[1],devices:active.slice(1)}]:sites;
+      history.record(scope(sample.policy),observed,sample);
     }
   };
 }
