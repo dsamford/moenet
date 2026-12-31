@@ -51,6 +51,25 @@ test('each site chooses its workers for all local GPUs or card by card',()=>{
   assert.throws(()=>choose('Vulkan1=native','Vulkan0=int8'),/on Vulkan0/);
 });
 
+test('an old NVIDIA card uses its own library file, and peers see an ordinary CUDA worker',async()=>{
+  const cards=[rtx[0],{id:'Vulkan1',name:'Tesla P40',type:'GPU',deviceId:'0000:02:00.0',pciId:'10de:1b38'}];
+  const device=(index,arch,paths,deviceId,more)=>({index,name:'NVIDIA',arch,driver:'CUDA 13.0',paths,deviceId,...more});
+  const list=(library='cuda_legacy',paths=['dot','baseline'])=>inventory({backend:'cuda',error:null,devices:[
+    device(0,'sm_120',int8Paths,'0000:01:00.0'),device(1,'sm_61',paths,'0000:02:00.0',{library})]});
+  const choice=workerChoice({backend:'native'},both);
+  const workers=matchNative(choice,cards,list());
+  assert.deepEqual(workers.map(w=>[w.backend,w.library,w.index,w.path,w.arch]),
+    [['cuda',undefined,0,'matrix','sm_120'],['cuda','cuda_legacy',1,'dot','sm_61']]);
+  assert.deepEqual(nativeVariables(workers[1]),{MNB_BACKEND:'cuda',MNB_PATH:'dot',MNB_DEVICE:'65535,1'});
+  for(const bad of ['cuda','hip','','../cuda',null]) assert.throws(()=>matchNative(choice,cards,list(bad)),/Invalid native GPU inventory for Vulkan1/);
+  assert.throws(()=>matchNative(workerChoice({backend:'native',experts:'nvfp4'},both),cards,list()));
+  const read=[],resolved=await resolveWorkers({...linux,profile:'mxfp4',backend:'native'},async()=>cards,
+    {inventory:async()=>list(),files:async name=>(read.push(name),{worker:hash('a'),library:hash(name==='cuda'?'b':'c')})});
+  assert.deepEqual(read,['cuda','cuda_legacy']);
+  assert.deepEqual(resolved.map(w=>w.sha256.library),[hash('b'),hash('c')]);
+  assert.ok(!JSON.stringify(workerSummary(resolved)).includes('legacy'));
+});
+
 test('native devices are joined by PCI address, also for identical cards in another order',()=>{
   const vulkan=[amd('Vulkan0','0000:03:00.0'),amd('Vulkan1','0000:07:00.0')];
   const choice=workerChoice({backend:'native'},both);

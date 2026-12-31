@@ -80,17 +80,17 @@ with different job counts gave identical files. The packager compares them with 
 ~~~bash
 bash runtime/backend/build-linux.sh      # CPUS=8 limits the load
 bash runtime/backend/sycl/build-linux.sh # libmoenet_sycl.so, into .cache/linux-sycl
-bash runtime/backend/cuda/build-linux.sh # libmoenet_cuda.so, into .cache/linux-cuda
+bash runtime/backend/cuda/build-linux.sh # libmoenet_cuda.so and libmoenet_cuda_legacy.so, into .cache/linux-cuda
 ~~~
 
 The second script does the same for Intel cards, with oneAPI and `ocloc` at fixed versions in an image of its own. Two builds of
 it gave identical files too. The third builds for NVIDIA cards in NVIDIA's own CUDA 13.2.0 image, fixed by its digest, again with
-identical files from two builds.
+identical files from two builds. It also builds the library for older NVIDIA cards with the CUDA 12.9.2 image.
 
 A source checkout looks for the worker next to its [Vulkan build](linux-vulkan.md). To use the native one there:
 
 ~~~bash
-cp .cache/linux-native/{moenet-segment-native,libmoenet_hip.so} .cache/linux-sycl/libmoenet_sycl.so .cache/linux-cuda/libmoenet_cuda.so "$HOME/.cache/moenet-phase0-vulkan/build/bin/"
+cp .cache/linux-native/{moenet-segment-native,libmoenet_hip.so} .cache/linux-sycl/libmoenet_sycl.so .cache/linux-cuda/libmoenet_cuda{,_legacy}.so "$HOME/.cache/moenet-phase0-vulkan/build/bin/"
 ~~~
 
 The Windows files come from `runtime/backend/cuda/build.ps1` with `-Out .cache\windows-native`. They are not pinned, like the
@@ -311,6 +311,8 @@ States: **tested** on that card, **path tested** (the same path ran correctly on
 | RDNA1 gfx1010 | none | **none** | not listed | baseline | path tested |
 | Vega 20 gfx906 | none | yes (`sdot4`) | not listed | dot, dot-wave, baseline | compiled only. [Guide](mi50.md) |
 | CDNA gfx908, 90a, 942, 950 | MFMA | yes (`sdot4`) | ROCm | dot, baseline | compiled only |
+| CUDA Pascal sm_61 (Tesla P40) | none | yes (`dp4a`) | CUDA up to 12.9 | dot, baseline | compiled, **never run on a P40**. [Guide](tesla-p40.md) |
+| CUDA Volta sm_70, Turing sm_75 | none for int8 at this shape | yes (`dp4a`) | CUDA up to 12.9, Turing also 13 | dot, baseline | compiled only, through the PTX for sm_61. Never run |
 | CUDA Ampere sm_80, sm_86 | tensor cores, int8 (`mma` 16x8x32) | yes (`dp4a`) | CUDA | matrix, dot, baseline | path tested: its code and the PTX ran on an RTX 4090. No Ampere card |
 | CUDA Ada sm_89 | tensor cores, int8 (`mma` 16x8x32) | yes (`dp4a`) | CUDA | matrix, dot, baseline | tested on an RTX 4090, see "CUDA backend" |
 | CUDA Hopper sm_90 | tensor cores, int8 (`mma` 16x8x32) | yes (`dp4a`) | CUDA | matrix, dot, baseline | compiled only |
@@ -413,6 +415,12 @@ Where this comes from:
 `runtime/backend/cuda/build.sh OUTPUT_DIR` builds one library with code for sm_80, 86, 89, 90, 100 and 120a, and PTX that the
 driver compiles for other cards. It needs CUDA toolkit 13.x in a container, and no card. `build.ps1` does the same on Windows
 and also builds the self-test. `build-linux.sh` makes the release file for Linux. See the [Windows build and verification notes](native-windows.md).
+
+**Cards before Ampere** have no int8 matrix units of this shape, and CUDA 13 cannot build for Pascal or Volta. They get a second
+library from the same source, `cuda_legacy`, built with CUDA 12.9.2, the last toolkit for them
+(`MNB_CUDA_LEGACY=1` for `build.sh`, `-Legacy` for `build.ps1`). It accepts compute capability 6.1 to 7.5 and the first library
+8.0 and up, so no card appears twice. The worker lists the cards of both under `cuda`. The second library offers `dot`, its
+default, and `baseline`, and refuses `matrix` and `fp4`. See [Tesla P40](tesla-p40.md).
 
 Paths: `matrix` (int8 `mma`, the default), `dot` (`dp4a`) and `baseline` (plain integer arithmetic). They share one weight
 layout and differ only in how the integer sums are formed. No path uses FP8.

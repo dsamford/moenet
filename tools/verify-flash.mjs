@@ -15,6 +15,8 @@ const coordinator=['moenet-decode.exe','llama.dll','ggml.dll','ggml-base.dll','g
 const requiredMarkers=new Map([
   ['moenet-segment-native',['MOENET_HANDOFF_IN','MOENET_HANDOFF_OUT']],
   ['libmoenet_cuda.so',['sm_86','sm_89']],
+  ['libmoenet_cuda_legacy.so',['sm_61']],
+  ['moenet_cuda_legacy.dll',['sm_61']],
   ['libmoenet_hip.so',['gfx906','gfx1201']],
   ['moenet-decode.exe',['MOENET_FLASH_RESIDENT','flashLocalWarmupVersion']],
   ['llama.dll',['moenet_flash_width','moenet_flash_end_request']],
@@ -25,6 +27,8 @@ const native={
     'ggml-base.dll','ggml-cpu.dll','ggml.dll','ggml-vulkan.dll'],
   linux:[...host,'libmoenet_cpu.so','libmoenet_cuda.so','libmoenet_hip.so','libmoenet_sycl.so']
 };
+// Not in every package: NVIDIA cards before Ampere.
+const legacy={win32:'bin/moenet_cuda_legacy.dll',linux:'bin/libmoenet_cuda_legacy.so'};
 const common=['LICENSE','THIRD_PARTY_NOTICES.md','package.json','docs/mistral-5-flash.md','docs/flash-packages.md',
   'examples/flash-mi50.json','docs/mi50.md','docs/gpu-telemetry.md','tools/flash-qualify.mjs',
   'tools/gpu-cli.mjs','examples/flash-lab.json','tools/flash-plan.mjs','tools/flash-trial.mjs','tools/flash-split.mjs',
@@ -50,6 +54,7 @@ export async function verifyBundle(root,source) {
   if(m.source!==source) throw Error('Flash source revision mismatch');
   if(!m.sha256||typeof m.sha256!=='object'||Array.isArray(m.sha256)) throw Error('Missing Flash file inventory');
   const expected=new Set([...common,m.platform==='win32'?'moenet.cmd':'moenet',...native[m.platform].map(name=>'bin/'+name)]);
+  if(Object.hasOwn(m.sha256,legacy[m.platform])) expected.add(legacy[m.platform]);
   if(m.platform==='linux') expected.add('notices/LICENSE-hip');
   else if(Object.keys(m.sha256).some(name=>name.startsWith('bin/cuda/')))
     for(const name of coordinator) expected.add('bin/cuda/'+name);

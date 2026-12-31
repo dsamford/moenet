@@ -28,6 +28,9 @@ LINUX_SYCL = CACHE / "linux-sycl"
 # Output folder of runtime/backend/cuda/build-linux.sh.
 LINUX_CUDA = CACHE / "linux-cuda"
 WINDOWS_NATIVE = CACHE / "windows-native"
+# For NVIDIA cards before Ampere. The Windows file is optional, because it takes a second toolkit (build.ps1 -Legacy).
+WINDOWS_LEGACY = "moenet_cuda_legacy.dll"
+LINUX_LEGACY = "libmoenet_cuda_legacy.so"
 NODE = "node-v22.23.2"
 TAG = re.compile(r"v[0-9]+\.[0-9]+\.[0-9]+(?:-[a-z]+\.[0-9]+)?")
 OPENSSL = "mingw-w64-ucrt-x86_64-openssl-4.1.1-3-any.pkg.tar.zst"
@@ -59,7 +62,7 @@ NATIVE_BUILD = ("moenet-segment-native.exe", "moenet-native-check.exe", "moenet_
 # Never copy the working tree, caches or local configurations wholesale.
 REQUIRED = {
     "LICENSE", "THIRD_PARTY_NOTICES.md", "package.json", "docs/gpu-quickstart.md", "docs/late-shaders.md",
-    "docs/native-windows.md", "docs/native-backends.md", "docs/native-sycl.md", "docs/linux-vulkan.md", "docs/macos-worker.md", "docs/mi50.md", "docs/layer-files.md", "docs/more-machines.md", "tools/link-check.mjs",
+    "docs/native-windows.md", "docs/native-backends.md", "docs/native-sycl.md", "docs/linux-vulkan.md", "docs/macos-worker.md", "docs/mi50.md", "docs/tesla-p40.md", "docs/layer-files.md", "docs/more-machines.md", "tools/link-check.mjs",
     "docs/elastic-host.md", "docs/mixed-gpu-placement.md",
     "packaging/moenet.cmd", "packaging/moenet", "runtime/text.mjs", "runtime/wan.mjs",
     "tools/compare-text.mjs", "tools/native-long.mjs", "tools/native-parity.mjs",
@@ -139,6 +142,8 @@ def check_native(name, data):
         "libmoenet_sycl.so": (b"mnb_device_location", b"/opt/intel/oneapi/umf/", b"zeInitDrivers"),
         "moenet_cuda.dll": (b"mnb_device_location", b"fp4"),
         "libmoenet_cuda.so": (b"mnb_device_location", b"fp4"),
+        "moenet_cuda_legacy.dll": (b"mnb_device_location", b"cuda_legacy", b"sm_61"),
+        "libmoenet_cuda_legacy.so": (b"mnb_device_location", b"cuda_legacy", b"sm_61"),
         "moenet-segment": (b"MOENET_SEND_AHEAD", b"MOENET_TAIL_GGUF", b"MOENET_GPU_SHADERS", b"MOENET_GPU_ROWS", b"MOENET_GPU_DRAFTS", b"MOENET_LAYER_FILES", b"MOENET_GPU_NAME"),
     }
     for marker in required.get(name, ()):
@@ -148,8 +153,9 @@ def check_native(name, data):
 
 def windows(files):
     release = CACHE / "wan-build/bin/Release"
-    for name in WINDOWS_BUILD + NATIVE_BUILD:
-        data = ((WINDOWS_NATIVE if name in NATIVE_BUILD else release) / name).read_bytes()
+    native = NATIVE_BUILD + (WINDOWS_LEGACY,) * (WINDOWS_NATIVE / WINDOWS_LEGACY).exists()
+    for name in WINDOWS_BUILD + native:
+        data = ((WINDOWS_NATIVE if name in native else release) / name).read_bytes()
         offset = int.from_bytes(data[60:64], "little")
         if not data.startswith(b"MZ") or data[offset:offset + 6] != b"PE\0\0\x64\x86":
             raise SystemExit(f"Expected x64 PE file: {name}")
@@ -172,9 +178,10 @@ def linux(files):
         files["bin/" + name] = (LINUX_NATIVE / name).read_bytes()
     # Intel's runtime is not bundled: its licence sets terms for passing it on. docs/native-sycl.md has the installation.
     files["bin/libmoenet_sycl.so"] = (LINUX_SYCL / "libmoenet_sycl.so").read_bytes()
-    files["bin/libmoenet_cuda.so"] = (LINUX_CUDA / "libmoenet_cuda.so").read_bytes()
+    for name in ("libmoenet_cuda.so", LINUX_LEGACY):
+        files["bin/" + name] = (LINUX_CUDA / name).read_bytes()
     files["notices/LICENSE-hip"] = (LINUX_NATIVE / "LICENSE-hip").read_bytes()
-    for name in ("moenet-segment", "moenet-decode", "moenet-segment-native", "libmoenet_hip.so", "libmoenet_sycl.so", "libmoenet_cuda.so"):
+    for name in ("moenet-segment", "moenet-decode", "moenet-segment-native", "libmoenet_hip.so", "libmoenet_sycl.so", "libmoenet_cuda.so", LINUX_LEGACY):
         check_native(name, files["bin/" + name])
     # Stream past npm, headers and all other entries. Never extract a tarball onto disk.
     wanted = {f"{NODE}-linux-x64/bin/node": "bin/node", f"{NODE}-linux-x64/LICENSE": "notices/LICENSE-node"}

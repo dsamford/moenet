@@ -36,6 +36,8 @@ Omitting `-Arch` builds all supported targets. Use `-Arch "89,120a"` for a 4090 
 contains `moenet_cuda.dll`, `moenet_cpu.dll`, `moenet-native-check.exe` and `moenet-segment-native.exe`.
 Use `cuobjdump -lelf` on the CUDA DLL to verify `sm_120a` code. The device name at run time still says `sm_120`.
 `-OnlyHost` builds the CPU reference, checker and worker without CUDA.
+`-Legacy` builds `moenet_cuda_legacy.dll` for cards before Ampere instead. It needs CUDA toolkit 12.9 and Visual Studio 2022, and
+does not work with Visual Studio 2026. See [Tesla P40](tesla-p40.md).
 
 ## Test
 
@@ -94,7 +96,7 @@ architecture and driver. Inspect the output before sharing it. Build messages an
 | `Install Visual Studio 2022 or 2026` | add the workload named above |
 | `Cannot find ... nvcc.exe` | toolkit missing, or the window is older than the installation |
 | `library missing, or its GPU runtime is not installed` | `moenet_cuda.dll` or `moenet_cpu.dll` is not next to the program, or a DLL it needs is missing |
-| `no supported device` | driver too old, or a card before Ampere |
+| `no supported device` | driver too old, or a card before Ampere without `moenet_cuda_legacy.dll` next to the program |
 | `FAIL` in a line, or `FAILED` at the end | a real finding: please send the whole output |
 
 Stop if Windows resets the display driver. Record which command was running and inspect the error before trying again.

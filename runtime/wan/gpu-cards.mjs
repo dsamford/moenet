@@ -22,6 +22,8 @@ const cards=[
   // https://download.nvidia.com/XFree86/Linux-x86_64/610.57.04/README/supportedchips.html
   {card:'RTX 5080',pci:/^10de:2c02$/,backend:'cuda',arch:'sm_120'},
   {card:'RTX 4090',pci:/^10de:2684$/,backend:'cuda',arch:'sm_89',passed:[['CUDA 13',linux.cuda]]},
+  // Pascal. Compiled, never run on this card: the self-test at first use decides.
+  {card:'Tesla P40',pci:/^10de:1b38$/,backend:'cuda',arch:'sm_61'},
   {card:'Arc Pro B50',pci:/^8086:e212$/,backend:'sycl',arch:'intel_gpu_bmg_g21',passed:[['1.18',linux.sycl]]},
   {card:'Arc Pro B70',pci:/^8086:e223$/,backend:'sycl',arch:'intel_gpu_bmg_g31',passed:[['1.18',linux.sycl]]}
 ];

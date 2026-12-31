@@ -60,6 +60,10 @@ test('NVIDIA cards are told apart by PCI ID',()=>{
     assert.equal(admitCard(gpu,'Vulkan0').card,card);
   for(const gpu of [nvidia('RTX 4090 D','10de:2685'),nvidia('RTX 5080',undefined)]) assert.equal(knownCard(gpu),undefined);
   assert.throws(()=>checkNative(rtx5080,{backend:'cuda',arch:'sm_89'}),/Expected cuda sm_120/);
+  const p40=nvidia('Tesla P40','10de:1b38');
+  assert.equal(admitCard(p40,'Vulkan0').card,'Tesla P40');
+  assert.equal(admitCard(p40,'Vulkan0').passed,undefined); // no result from a real card yet
+  assert.throws(()=>checkNative(p40,{backend:'cuda',arch:'sm_89'}),/Expected cuda sm_61/);
   assert.equal(runtimeReserve({backend:'cuda',arch:'sm_120'}),768*2**20);
 });
 

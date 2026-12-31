@@ -17,6 +17,10 @@
 #include <cuda_fp16.h>
 #include <cfloat>
 #include <cstdint>
+#ifdef MNB_CUDA_CHECK_WARPS
+#define MNB_WARP_FILE 0
+#include "warps.cuh"
+#endif
 
 namespace mnc {
 enum : int { Q8 = 0, MX4 = 1 };                 // coded weights

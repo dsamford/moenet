@@ -15,7 +15,7 @@ const bytes=n=>Number.isSafeInteger(n)&&n>0;
 const record=v=>v!==null&&typeof v==='object'&&!Array.isArray(v);
 const known=(v,keys)=>record(v)&&Object.keys(v).every(k=>keys.includes(k));
 const architectures={
-  cuda:['sm_120','sm_89'],hip:['gfx906','gfx1201'],sycl:['intel_gpu_bmg_g21','intel_gpu_bmg_g31']
+  cuda:['sm_120','sm_89','sm_61'],hip:['gfx906','gfx1201'],sycl:['intel_gpu_bmg_g21','intel_gpu_bmg_g31']
 };
 
 // Never interpret a Nano sample or a measurement at another batch size

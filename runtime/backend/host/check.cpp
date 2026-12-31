@@ -137,7 +137,9 @@ struct Options {
 struct Check {
     Options o;
     mnb::Library cpu{"cpu"};
-    std::unique_ptr<mnb::Library> lib;
+    std::unique_ptr<mnb::Backend> all;
+    mnb::Library *lib=nullptr;
+    int device=0; // o.device as its library counts it
     std::vector<mnb_layer> layers;
     mnb_segment_desc d{};
     std::vector<std::unique_ptr<mnb::Gguf>> files;
@@ -741,7 +743,7 @@ struct Check {
     // bit, or the text would depend on timing. Here every batch takes the next path. This also covers the kernels of the
     // paths that the launcher doesn't test by name.
     void changing(const mnb::Session &fixed) {
-        mnb::Session dev(*lib,o.device,name.c_str(),0,"kernels=change");
+        mnb::Session dev(*lib,device,name.c_str(),0,"kernels=change");
         load(dev,d);
         const uint32_t base=std::min<uint32_t>(48,d.capacity/2),R=d.max_rollback,stop=base+16;
         const Row plain=run(fixed,0,stop,d.max_rows);
@@ -918,9 +920,9 @@ struct Check {
         const auto read=lib->expert_read_v2;
         const char *file=std::getenv("MNB_EXPERT_FILE");
         require(file && *file && read,"expert stats require MNB_EXPERT_FILE and a supporting backend");
-        const auto info=mnb::query(*lib,o.device);
+        const auto info=mnb::query(*lib,device);
         const char *pairs=std::getenv("MNB_EXPERT_PAIRS");
-        mnb::ExpertStats stats(file,o.flash?"synthetic-flash":"synthetic-nano",lib->backend_name(),
+        mnb::ExpertStats stats(file,o.flash?"synthetic-flash":"synthetic-nano",o.backend,
             info.arch,lib->path(dev.dev),o.device,false,
             -1,0,-1,int(d.max_rollback),false,!pairs || std::strcmp(pairs,"0"));
         seen_ids.clear();
@@ -1005,16 +1007,22 @@ struct Check {
         }
     }
 
+    void open_backend() {
+        all=std::make_unique<mnb::Backend>(o.backend);
+        require(bool(*all),o.backend+" backend: "+all->why);
+        device=o.device;
+        lib=&all->pick(device);
+    }
+
     // One line for the launcher, which shares layers out by speed: the generated full-size
     // blocks, back to back, per routed layer. Nothing is checked here.
     int layer_time() {
-        lib=std::make_unique<mnb::Library>(o.backend);
-        require(bool(*lib),o.backend+" backend: "+lib->why);
+        open_backend();
         require(!o.path.empty(),"--layer-time needs --path");
         d=generated_model(true,layers);
         size_t routed=0;
         for(const auto &l: layers) routed+=l.ffn==MNB_FFN_ROUTED;
-        mnb::Session dev(*lib,o.device,o.path.c_str(),0,o.options);
+        mnb::Session dev(*lib,device,o.path.c_str(),0,o.options);
         load(dev,d);
         dev.ok(lib->segment_warm(dev.seg));
         const double ms8=timed(dev,8,0)/double(routed),ms16=timed(dev,16,0)/double(routed);
@@ -1026,26 +1034,27 @@ struct Check {
         if(o.check_stats) require(!o.layer_time && !o.speed && !o.segment_only && o.gguf.empty() &&
             (o.backend=="cuda" || o.backend=="hip" || o.backend=="sycl" || o.backend=="metal" || o.backend=="cpu") && ((o.backend!="cpu" && o.path=="matrix") ||
             (o.backend=="metal" && o.path=="simd") ||
-            (o.backend=="hip" && (o.path=="dot" || o.path=="dot-wave")) || (o.backend!="cuda" && o.path=="baseline")),
+            ((o.backend=="hip" || o.backend=="cuda") && (o.path=="dot" || o.path=="dot-wave")) || (o.backend!="cuda" && o.path=="baseline")),
             "--check-expert-stats requires generated layers, a native backend, one explicit int8 path and --no-speed");
         require(!o.flash || !o.layer_time,"Flash timing cannot be substituted for Nano calibration");
         if(o.layer_time) return layer_time();
         require(bool(cpu),"CPU reference: "+cpu.why);
-        lib=std::make_unique<mnb::Library>(o.backend);
-        require(bool(*lib),o.backend+" backend: "+lib->why);
+        open_backend();
         if(o.check_stats) {
             const char *file=std::getenv("MNB_EXPERT_FILE");
             require(file && *file && lib->expert_read_v2,"expert stats require MNB_EXPERT_FILE and a supporting backend");
         }
-        const int count=lib->device_count();
+        const int count=all->device_count();
         require(count>0,"no supported device");
         for(int i=0;i<count;i++) {
-            const auto f=mnb::query(*lib,i);
+            int at=i;
+            const mnb::Library &its=all->pick(at);
+            const auto f=mnb::query(its,at);
             std::printf("%s device %d%s: %s, %s, driver %s, %.1f GB, paths %s\n",o.backend.c_str(),i,i==o.device?" (used)":"",
                 f.name,f.arch,*f.driver?f.driver:"unknown",double(f.memory_total)/1e9,f.paths);
-            for(const auto &m: mnb::missing(*lib,i,f.paths)) std::printf("  path %s is NOT offered: %s\n",m.path.c_str(),m.why.c_str());
+            for(const auto &m: mnb::missing(its,at,f.paths)) std::printf("  path %s is NOT offered: %s\n",m.path.c_str(),m.why.c_str());
         }
-        const auto info=mnb::query(*lib,o.device);
+        const auto info=mnb::query(*lib,device);
         if(o.flash) {
             require((info.flags & MNB_HAS_LOGIT_ROUTER_V1) && (mnb::query(cpu,0).flags & MNB_HAS_LOGIT_ROUTER_V1),
                     "Flash requires logit routing in both backends");
@@ -1128,7 +1137,7 @@ struct Check {
         fp4=path.rfind("fp4",0)==0;
         const bool emulated=fp4 && path.size()>decoded.size() && !path.compare(path.size()-decoded.size(),decoded.size(),decoded);
         const std::string reference=!fp4?"":emulated?path:path+decoded;
-        mnb::Session dev(*lib,o.device,path.c_str(),0,o.options);
+        mnb::Session dev(*lib,device,path.c_str(),0,o.options);
         const std::string note=fp4 || o.backend=="metal"?lib->last_error(dev.dev):"";
         if(!note.empty()) std::printf("  %s\n",note.c_str());
         if(fp4) {

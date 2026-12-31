@@ -16,6 +16,9 @@ import {nativeExperts} from './gpu-model.mjs';
 export const nativeWorker=(platform=process.platform)=>'moenet-segment-native'+(platform==='win32'?'.exe':'');
 export const libraryName=(backend,platform)=>platform==='win32'?'moenet_'+backend+'.dll':'libmoenet_'+backend+(platform==='darwin'?'.dylib':'.so');
 export const backends=['hip','cuda','sycl','metal'];
+// NVIDIA cards before Ampere have a library of their own, built with the last toolkit for them. The worker lists its cards
+// under "cuda" and names the library, which matters only for the file check here. Peers see an ordinary CUDA worker.
+const extraLibraries={cuda:['cuda_legacy']};
 const int8Paths=['matrix','dot','simd','baseline'];
 // Expert input formats. Only NVFP4 has a kernel path of its own. Its name in the
 // device's own list is the test for the hardware, never a product name.
@@ -112,7 +115,7 @@ export const testFiles=({platform=process.platform,...where}={})=>
 
 // What a backend needs that is easily missing. Intel's licence sets terms for
 // passing its runtime on, so releases do not contain it.
-const runtimes={cuda:'NVIDIA driver 580 or newer with its CUDA library, libcuda.so.1 on Linux',
+const runtimes={cuda:'NVIDIA driver 580 or newer (for cards before the GTX 16 and RTX 20 series exactly the 580 branch) with its CUDA library, libcuda.so.1 on Linux',
   sycl:'the packages intel-oneapi-compiler-dpcpp-cpp-runtime-2026.2 (tested with 2026.2.2-5), libhwloc15, '+
   'a Level Zero loader from 1.20.2 and the Intel GPU driver, see docs/native-sycl.md',
   metal:'a Mac with Apple Silicon and macOS 14 or newer, see docs/macos-worker.md'};
@@ -156,8 +159,8 @@ export function matchNative(choice,vulkan,inventory) {
         (why.length?' ('+why.join(', ')+')':'')+'. Check its GPU runtime');
     }
     if(native.length>1) throw Error('More than one native device matches '+id);
-    const [{backend,paths,arch,driver,index}]=native;
-    if(!Number.isSafeInteger(index)||index<0||index>=65535||!Array.isArray(paths)||
+    const [{backend,library,paths,arch,driver,index}]=native;
+    if((library!==undefined&&!extraLibraries[backend]?.includes(library))||!Number.isSafeInteger(index)||index<0||index>=65535||!Array.isArray(paths)||
        (backend==='metal'?(pci!=='metal:'+index||id!=='Vulkan'+index):pci.startsWith('metal:'))||
        !paths.every(p=>typeof p==='string')||found.some(d=>d!==native[0]&&d.backend===backend&&d.index===index))
       throw Error('Invalid native GPU inventory for '+id);
@@ -169,7 +172,7 @@ export function matchNative(choice,vulkan,inventory) {
     if(!/^Vulkan(0|[1-9]\d*)$/.test(id)||Number(id.slice(6))>=65535) throw Error('Invalid Vulkan device ordinal');
     const ordinal=Number(id.slice(6)),slots=Array(ordinal+1).fill(65535);
     slots[ordinal]=index;
-    return {id,backend,path,experts,arch,driver,index,pci,slots:slots.join(',')};
+    return {id,backend,...(library&&{library}),path,experts,arch,driver,index,pci,slots:slots.join(',')};
   });
 }
 
@@ -185,8 +188,9 @@ export async function resolveWorkers(config,vulkan,{inventory=nativeInventory,fi
     // For the self-test on this site. workerSummary keeps them out of messages.
     Object.assign(w,{name:gpu.name,pciId:gpu.pciId,driverVersion:gpu.driverVersion});
   }
-  for(const {backend} of workers) if(backend!=='vulkan') hashes[backend]??=await files(backend);
-  return workers.map(w=>w.backend==='vulkan'?w:{...w,sha256:hashes[w.backend]});
+  const file=w=>w.library??w.backend;
+  for(const w of workers) if(isNative(w)) hashes[file(w)]??=await files(file(w));
+  return workers.map(w=>isNative(w)?{...w,sha256:hashes[file(w)]}:w);
 }
 
 // Runs the check program with a time limit.

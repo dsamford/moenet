@@ -159,3 +159,24 @@ test('an approved relay route cannot test an excluded MI50 or dial before local 
   await assert.rejects(joinFlash({state:bin,config,snapshot,options}),/Unapproved Flash gfx906 device/);
   await assert.rejects(readFile(join(bin,'worker.lock')),/ENOENT/);
 });
+
+test('a Tesla P40 on Linux passes the same local tests with the file hash of its own library',async t=>{
+  const bin=await mkdtemp(join(tmpdir(),'moenet-qualification-'));
+  t.after(()=>rm(bin,{recursive:true,maxRetries:3}));
+  for(const name of ['moenet-segment-native','libmoenet_cuda_legacy.so','moenet-native-check','libmoenet_cpu.so']) await writeFile(join(bin,name),name);
+  const gpus=[{id:'Vulkan0',type:'GPU',name:'Tesla P40',deviceId:'0000:01:00.0',freeBytes:22*2**30,totalBytes:22*2**30,pciId:'10de:1b38',vulkanDriver:'580'}];
+  const inventory={backends:[{backend:'cuda',devices:[{index:0,library:'cuda_legacy',deviceId:'0000:01:00.0',freeBytes:22*2**30,
+    arch:'sm_61',paths:['dot','baseline'],driver:'CUDA 13.0'}]}]};
+  const config={site:'old',bin,devices:['Vulkan0']},calls=[];
+  const plan={devices:[{site:'old',deviceId:'Vulkan0',pci:'0000:01:00.0',worker:{arch:'sm_61',backend:'cuda'}}]};
+  const probe=async local=>flashInventory(local,false,gpus,inventory,'linux');
+  const pass=await qualifyFlashSite({config,plan,probe,state:bin,log:()=>{}},{platform:'linux',run:async(exe,args)=>{
+    calls.push(args);
+    return {stdout:'cuda device 0 (used): Tesla P40, sm_61, driver CUDA 13.0, 24.0 GB, paths dot,baseline\n'+
+      (args.includes('--flash')?'Flash logit router v1, synthetic layers\n':'')+
+      'features 0x705, subgroup sizes 0x20, int8 tile 0x0x0\npath dot\nPASSED: 0 of 143 checks failed\n'};
+  }});
+  assert.deepEqual(calls.map(a=>[a[1],a[3],a.includes('--flash'),a.includes('--small')]),
+    [['cuda','dot',false,true],['cuda','dot',false,false],['cuda','dot',true,true],['cuda','dot',true,false]]);
+  assert.equal(pass.cards[0].library,'cuda_legacy');
+});

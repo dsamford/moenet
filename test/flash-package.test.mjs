@@ -88,6 +88,20 @@ test('Flash Linux bundles require both HIP and both CUDA targets even with match
     }
   });
 
+test('the library for NVIDIA cards before Ampere is optional, and must be the right one',options,async t=>{
+  const {bundle,save,verify,write}=await fixture(t);
+  const file=windows?'bin/moenet_cuda_legacy.dll':'bin/libmoenet_cuda_legacy.so',{files}=await verify();
+  await write(file,'sm_61');
+  await assert.rejects(verify(),/Unexpected package entry/);
+  for(const data of ['sm_61','sm_89']) {
+    await write(file,data);
+    bundle.sha256[file]=sha(data);
+    await save();
+    if(data==='sm_61') assert.equal((await verify()).files,files+1);
+    else await assert.rejects(verify(),/Wrong Flash build/);
+  }
+});
+
 test('Flash CUDA coordinator is optional, Windows-only, complete and isolated from the default decoder',options,async t=>{
   const {bundle,save,verify,write}=await fixture(t);
   const add=async(name,data)=>{

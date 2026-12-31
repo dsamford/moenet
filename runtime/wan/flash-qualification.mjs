@@ -1,5 +1,5 @@
 // Keep inventory and route assembly free of model allocations. Before an
-// enrolled site with Vega 20 or Metal cards dials out, qualify just its approved cards locally.
+// enrolled site with Vega 20, Pascal or Metal cards dials out, qualify just its approved cards locally.
 // A Nano pass alone cannot certify Flash's shapes or logit router.
 import {readFile} from 'node:fs/promises';
 import {join} from 'node:path';
@@ -12,9 +12,10 @@ import {selfTest,systemDriver,testCards,testLimitMs,vulkanBinding} from './gpu-s
 // Never timed or tested by us, so the owner's machine has to prove them.
 const kinds={
   gfx906:{platform:'linux',backend:'hip',system:'Linux HIP',paths:['dot'],driver:/^HIP \d+/,arch:a=>a==='gfx906'},
+  sm_61:{platform:'linux',backend:'cuda',system:'Linux CUDA',paths:['dot'],driver:/^CUDA \d+/,arch:a=>a==='sm_61'},
   Metal:{platform:'darwin',backend:'metal',system:'macOS',paths:['matrix','simd','baseline'],driver:/^macOS \d+/,arch:()=>true}
 };
-const kindOf=w=>w?.backend==='metal'?'Metal':w?.arch==='gfx906'?'gfx906':undefined;
+const kindOf=w=>w?.backend==='metal'?'Metal':['gfx906','sm_61'].includes(w?.arch)?w.arch:undefined;
 
 async function driver(w) {
   const system=await systemDriver(w);
@@ -43,7 +44,7 @@ async function qualify(cards,kind,config,file,signal,{platform,run,log,mayTest})
   const {bin,threads=2}=config;
   if(!Number.isSafeInteger(threads)||threads<1||threads>64) throw Error('Invalid Flash self-test thread limit');
   signal?.throwIfAborted();
-  const sha256=await nativeFiles(kinds[kind].backend,{bin,platform});
+  const sha256=await nativeFiles(cards[0]?.library??kinds[kind].backend,{bin,platform});
   const test=async w=>{
     let checks=0;
     for(const flash of [false,true]) {
@@ -102,7 +103,7 @@ export async function checkFlashQualification({config,workers,gpus,signal,qualif
   {platform=process.platform,run,log=console.error}={}) {
   const targets=workers.filter(kindOf);
   if(!targets.length&&!qualification) return;
-  // Neither kind can share a machine with the other, so one covers all.
+  // All cards here must be of one kind. A machine that mixes them is refused below.
   const kind=kindOf(targets[0]??qualification.cards?.[0])??'gfx906',cards=selected(config,targets,gpus,platform,kind);
   if(qualification&&(!qualification.file||!isDeepStrictEqual(qualification.cards,cards)))
     throw Error('Flash '+kind+' assignment changed after its self-test');
