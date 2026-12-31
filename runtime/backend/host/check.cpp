@@ -9,6 +9,8 @@
 #include <chrono>
 #include <cmath>
 #include <cstdio>
+#include <functional>
+#include <map>
 #include <memory>
 #include <thread>
 
@@ -164,7 +166,8 @@ struct Check {
     // done step by step on the device, where every step agrees with the reference on the
     // inputs that really occurred, and the last step gives the device's own result. The
     // proof is checked below 1e-3 too: small mistakes in the wiring show up only there.
-    static constexpr double plain=1e-3,highest=1e-2;
+    static constexpr double plain=1e-3,highest=1e-2,gross=0.1;
+    double usual=0; // 90% of the errors that last-bit changes make in the judged segment
     struct Proof {double step=INFINITY,end=INFINITY;};
     template<class F> void composite(const std::string &what,double error,F chain) {
         const Proof p=chain();
@@ -382,7 +385,7 @@ struct Check {
             }
             both("feed-forward, "+std::to_string(n)+" rows",MNB_CHECK_FFN,n,in);
         }
-        const uint32_t total=std::min<uint32_t>(64,d.capacity);
+        const uint32_t total=std::min(std::max(64u,2*rows),d.capacity);
         const Row in=recorded.empty() || next.empty()?residuals(0,total):next,a=run(dev,in,rows),b=run(ref,in,rows);
         next=b;
         std::vector<double> e;
@@ -520,15 +523,22 @@ struct Check {
         }
         const Row pick=s(MNB_CHECK_ROUTER,nullptr,0,rows,q,2*U),latent=s.linear("ffn_latent_down.weight",rows,q,Z);
         Row up,part;
-        for(size_t j=0;j<rows*U;j++) {
-            const Row y=s(MNB_CHECK_LINEAR,"ffn_up_exps.weight",uint32_t(pick[j/U*2*U+j%U]),1,slice(latent,j/U*Z,Z),F);
-            up.insert(up.end(),y.begin(),y.end());
-        }
-        up=s.act(up,F);
-        for(size_t j=0;j<rows*U;j++) {
-            const Row y=s(MNB_CHECK_LINEAR,"ffn_down_exps.weight",uint32_t(pick[j/U*2*U+j%U]),1,slice(up,j*F,F),Z);
-            part.insert(part.end(),y.begin(),y.end());
-        }
+        // All rows of an expert in one call. Job j is choice j % U of row j / U.
+        std::map<uint32_t,std::vector<size_t>> jobs;
+        for(size_t j=0;j<rows*U;j++) jobs[uint32_t(pick[j/U*2*U+j%U])].push_back(j);
+        const auto experts=[&](const char *name,size_t k,size_t n,const std::function<const float *(size_t)> &from) {
+            Row to(rows*U*n);
+            for(const auto &e: jobs) for(size_t at=0;at<e.second.size();at+=rows) {
+                const size_t count=std::min<size_t>(rows,e.second.size()-at);
+                Row x;
+                for(size_t i=0;i<count;i++) {const float *v=from(e.second[at+i]); x.insert(x.end(),v,v+k);}
+                const Row y=s(MNB_CHECK_LINEAR,name,e.first,uint32_t(count),x,n);
+                for(size_t i=0;i<count;i++) std::copy_n(&y[i*n],n,&to[e.second[at+i]*n]);
+            }
+            return to;
+        };
+        up=s.act(experts("ffn_up_exps.weight",Z,F,[&](size_t j) {return &latent[j/U*Z];}),F);
+        part=experts("ffn_down_exps.weight",F,Z,[&](size_t j) {return &up[j*F];});
         const Row shared=s.linear("ffn_down_shexp.weight",rows,s.act(s.linear("ffn_up_shexp.weight",rows,f,F),F),E);
         // The weighted sum over the experts is no step of its own. Devices may fuse it in
         // binary32 or use a wider type, and the last bit matters for the next product.
@@ -712,34 +722,99 @@ struct Check {
 
     void rollback(const mnb::Session &dev) {
         std::printf("state and rollback\n");
-        const uint32_t base=std::min<uint32_t>(48,d.capacity/2),R=d.max_rollback,stop=base+16;
-        const Row plain=run(dev,0,stop,d.max_rows);
-        same("repeated run",run(dev,0,stop,d.max_rows),plain);
+        const uint32_t small=std::min(d.max_rows,16u),base=std::min<uint32_t>(48,d.capacity/2),R=d.max_rollback,stop=base+16;
+        const Row plain=run(dev,0,stop,small);
+        same("repeated run",run(dev,0,stop,small),plain);
         same("one row at a time",run(dev,0,stop,1),plain);
         // Decode wrong rows after `kept` right ones, roll them back and continue.
         Row got,want;
         for(uint32_t back=1;back<=R;back++) for(const uint32_t kept: {0u,R+1-back}) {
-            run(dev,0,base,d.max_rows);
+            run(dev,0,base,small);
             Row x=kept?residuals(base,kept):Row();
             const Row wrong=residuals(base+40,back);
             x.insert(x.end(),wrong.begin(),wrong.end());
             Row y(x.size());
             dev.decode(base,kept+back,x.data(),y.data());
             dev.ok(dev.lib.segment_rollback(dev.seg,base+kept));
-            const Row next=run(dev,base+kept,stop,d.max_rows);
+            const Row next=run(dev,base+kept,stop,small);
             got.insert(got.end(),next.begin(),next.end());
             want.insert(want.end(),plain.begin()+ptrdiff_t((base+kept)*width()),plain.end());
         }
         same("rollback by 1 to "+std::to_string(R)+" rows",got,want);
         // Repeated rollbacks share one window. Beyond it they must be refused.
-        run(dev,0,stop,d.max_rows);
+        run(dev,0,stop,small);
         dev.ok(dev.lib.segment_rollback(dev.seg,stop-R+2));
         const bool refused=dev.lib.segment_rollback(dev.seg,stop-R-1)!=0;
         const bool kept=dev.lib.segment_rollback(dev.seg,stop-R)==0;
         checks++;
         failures+=!(refused && kept);
         std::printf("  %-34s %s\n","rollback beyond the window",refused&&kept?"refused":"FAIL");
-        if(kept) same("continue after two rollbacks",run(dev,stop-R,stop,d.max_rows),slice(plain,(stop-R)*width(),R*width()));
+        if(kept) same("continue after two rollbacks",run(dev,stop-R,stop,small),slice(plain,(stop-R)*width(),R*width()));
+    }
+
+    // Batches of more than 16 rows: any size, an odd rest, and rollbacks after and into one.
+    // Bit for bit where the backend promises it for every size. Elsewhere the last bits may
+    // differ from small batches, but repeats and rollbacks still leave no difference.
+    void large_batches(const mnb::Session &dev,bool exact) {
+        const uint32_t most=d.max_rows,total=std::min(2*most,d.capacity-16),R=d.max_rollback;
+        std::printf("batches of up to %u rows%s\n",most,exact?", bit-identical at every size":"");
+        const Row plain=run(dev,0,total,16);
+        const auto compare=[&](const std::string &what,const Row &a,const Row &b) {
+            if(exact || !std::memcmp(a.data(),b.data(),a.size()*4)) {same(what,a,b); return;}
+            std::vector<double> e;
+            for(size_t t=0;t<a.size();t+=width()) e.push_back(error(&a[t],&b[t],width()));
+            // Twice what last-bit changes do to the reference. Without a judged segment only gross errors count.
+            report(what+", 90%",quantile(e,0.9),usual>0?std::max(1e-5,2*usual):gross);
+            std::printf("    not bit-identical, median %.2e, worst row %.2e\n",quantile(e,0.5),quantile(e,1));
+        };
+        std::vector<uint32_t> sizes{17,most-1};
+        for(uint32_t n=32;n<most;n*=2) sizes.push_back(n);
+        sizes.push_back(most);
+        Row out;
+        for(const uint32_t n: sizes) if(n>16) compare(std::to_string(n)+" rows against 16",out=run(dev,0,total,n),plain);
+        same("the largest batches again",run(dev,0,total,most),out);
+        // Two batches, the second one odd, then short ones as in generation.
+        const uint32_t base=total-3;
+        const auto prompt=[&](uint32_t wrong,uint32_t end) {
+            dev.ok(dev.lib.segment_reset(dev.seg));
+            Row y;
+            for(uint32_t p=0;p<end;) {
+                const uint32_t n=std::min(most,end-p);
+                Row x=residuals(p,n);
+                if(p+n==end && wrong) {const Row z=residuals(base+40,wrong); std::copy(z.begin(),z.end(),x.end()-ptrdiff_t(z.size()));}
+                y.resize(x.size());
+                dev.decode(p,n,x.data(),y.data());
+                p+=n;
+            }
+        };
+        prompt(0,base);
+        const Row tail=run(dev,base,base+12,4);
+        Row after,into,shorter,want;
+        for(uint32_t back=1;back<=R;back++) {
+            prompt(0,base);
+            const Row x=residuals(base+40,back);
+            Row y(x.size());
+            dev.decode(base,back,x.data(),y.data());
+            dev.ok(dev.lib.segment_rollback(dev.seg,base));
+            y=run(dev,base,base+12,4);
+            after.insert(after.end(),y.begin(),y.end());
+            // Wrong rows at the end of the large batch itself: as if it had been shorter.
+            prompt(back,base);
+            dev.ok(dev.lib.segment_rollback(dev.seg,base-back));
+            y=run(dev,base-back,base+12,4);
+            into.insert(into.end(),y.begin(),y.end());
+            prompt(0,base-back);
+            y=run(dev,base-back,base+12,4);
+            shorter.insert(shorter.end(),y.begin(),y.end());
+            want.insert(want.end(),tail.begin(),tail.end());
+        }
+        same("rollback after a large batch",after,want);
+        same("rollback into a large batch",into,shorter);
+        checks++;
+        prompt(0,base);
+        const bool refused=dev.lib.segment_rollback(dev.seg,base-R-1)!=0;
+        failures+=!refused;
+        std::printf("  %-34s %s\n","more rows than the window",refused?"refused":"FAIL");
     }
 
     // The Metal worker takes the fastest path for each row count, so paths change between batches. That must not show in any
@@ -777,7 +852,7 @@ struct Check {
         if(!late) s.ok(s.lib.segment_reset(s.seg));
         std::vector<double> ms;
         const auto begin=clock::now();
-        for(uint32_t p=late?*late:0;p+rows<=d.capacity && ms.size()<(late?40u:200u);p+=rows) {
+        for(uint32_t p=late?*late:0;p+rows<=d.capacity && ms.size()<(!late?200u:rows>16?2u:40u);p+=rows) {
             if(gap) std::this_thread::sleep_for(std::chrono::milliseconds(gap));
             const auto t=clock::now();
             s.decode(p,rows,x.data(),y.data());
@@ -808,14 +883,14 @@ struct Check {
                 s.decode(at,d.max_rows,&in[at/d.max_rows%8*d.max_rows*width()],y.data());
             const bool full=at+d.max_rows>held;
             std::printf(full?"  the same back to back, %u positions held\n":"  late positions not timed: only %u reached in a minute\n",at);
-            if(full) for(const uint32_t rows: speed_rows) if(rows<=d.max_rows) {
+            if(full) for(const uint32_t rows: speed_rows) if(rows<=std::min(d.max_rows,512u)) {
                 x.late.push_back(timed(s,rows,0,&at));
                 std::printf("  %4u  %12.2f\n",rows,x.late.back());
             }
         }
         times.push_back(x);
     }
-    static constexpr uint32_t speed_rows[]={1,2,4,8,16};
+    static constexpr uint32_t speed_rows[]={1,2,4,8,16,32,64,128,256,512,1024,2048,4096};
     void table() const {
         const char *const kinds[]={"back to back","after 40 ms idle","back to back, late in a long text"};
         for(int kind=0;kind<3;kind++) {
@@ -844,6 +919,8 @@ struct Check {
     // fail too often, so there the figures are for information.
     // Never judged: the median, which jumps when about half of the rows hold a flipped code.
     static constexpr int spread_runs=8;
+    // Large batches of full-size blocks take the reference minutes per run, for information only.
+    int spreads() const {return d.max_rows>16 && (o.full || !views.empty())?1:spread_runs;}
     static constexpr double spread_factor=1.5,cosine_factor=2;
     std::map<std::string,std::vector<Row>> spread; // the reference's outputs, by its path
     Row chain; // the device's output of the last block it ran alone
@@ -853,7 +930,7 @@ struct Check {
         for(float &v: x) v=std::nextafter(v,r.next()&1?INFINITY:-INFINITY);
         return x;
     }
-    uint32_t segment_rows() const {return views.empty()?std::min(128u,d.capacity):uint32_t(o.total);}
+    uint32_t segment_rows() const {return views.empty()?std::min(std::max(128u,2*d.max_rows),d.capacity):uint32_t(o.total);}
     // ---- the experts that the router chose, as the counters get them ----
     using Ids=std::vector<int32_t>;
     std::map<int32_t,Ids> seen_ids; // by block, from the whole observed segment
@@ -972,7 +1049,7 @@ struct Check {
         if(y.empty()) {
             load(ref,d);
             y.push_back(run(ref,in,rows));
-            for(int i=0;i<spread_runs;i++) y.push_back(run(ref,changed(in,i),rows));
+            for(int i=0;i<spreads();i++) y.push_back(run(ref,changed(in,i),rows));
         }
         const Row &b=y[0];
         Row a;
@@ -984,13 +1061,14 @@ struct Check {
             }
         };
         double single=0;
-        for(int i=0;i<=spread_runs;i++) {
+        for(int i=0;i<=spreads();i++) {
             const Row z=run(dev,i?changed(in,i-1):in,rows);
             add(device,z,y[size_t(i)]);
             if(i) add(normal,y[size_t(i)],b);
             else {a=z; single=quantile(device.error,0.5);}
         }
         const bool judged=views.empty() && !o.full;
+        usual=judged?quantile(normal.error,0.9):0;
         std::printf("whole segment, %u blocks, %u rows%s\n",d.n_layers,total,judged?"":", sizes of errors for information only");
         if(!o.segment_only) same("same as its blocks one by one",a,chain);
         const auto judge=[&](const char *what,double got,double usual,double factor,double least) {
@@ -1105,12 +1183,15 @@ struct Check {
                 views.push_back(files.back().get());
             }
             require(o.first>=0 && o.last>=o.first,"--gguf needs --blocks A-B");
-            require(o.total>=64,"--total must be at least 64");
+            require(o.total>=64 && o.total>=(o.rows>16?2*o.rows:0),"--total must be at least 64, and two batches of more than 16 rows");
             d=mnb::describe(*views[0],o.first,o.last,layers,o.flash);
             d.max_rows=uint32_t(o.rows); d.max_rollback=7;
             for(d.capacity=32768;d.capacity<uint32_t(o.total)+64;) d.capacity*=2;
         } else {
             d=generated_model(o.full,layers);
+            require((!o.check_stats && !o.check_pool) || o.rows==16,"--rows is not available for this check");
+            d.max_rows=uint32_t(o.rows);
+            while(d.capacity<4*d.max_rows) d.capacity*=2;
             if(o.flash) {
                 // Exercise the Flash mixer and router even in the small test.
                 // Retain a reduced expert count and context for synthetic data.
@@ -1127,7 +1208,7 @@ struct Check {
             std::printf("%s: %zu of %zu checks failed\n",failures?"FAILED":"PASSED",failures,checks);
             return failures?2:0;
         }
-        require(d.max_rows>d.max_rollback,"--rows must be at least 8");
+        require(o.rows>int(d.max_rollback) && o.rows<=MNB_MAX_PROMPT_ROWS,"--rows must be 8 to 4096");
         if(!o.input.empty()) {
             require(!views.empty(),"--input needs --gguf");
             FILE *f=std::fopen(o.input.c_str(),"rb");
@@ -1187,6 +1268,8 @@ struct Check {
             std::printf("  reference: 4-bit expert inputs decoded on the CPU (%s), NOT the int8 reference\n",reference.c_str());
         }
         mnb::Session ref(cpu,0,reference.c_str(),o.threads);
+        const auto most=mnb::most_rows(*lib,dev.dev,d);
+        require(d.max_rows<=most.max_rows,"this backend takes at most "+std::to_string(most.max_rows)+" rows per batch");
         require(path==lib->path(dev.dev),"path "+path+" was asked for, but "+lib->path(dev.dev)+" opened");
         next.clear();
         if(!o.segment_only) {
@@ -1205,6 +1288,7 @@ struct Check {
         // allocation of a real model to check synthetic path switching.
         if(!o.segment_only && o.backend=="metal" && views.empty()) changing(dev);
         segment(ref,dev);
+        if(!o.segment_only && d.max_rows>16) large_batches(dev,(most.flags & MNB_ROWS_EXACT)!=0);
         if(o.speed) {dev.ok(lib->segment_warm(dev.seg)); speed(dev);}
         const auto m=dev.memory();
         // The per-block check replaces the full segment with one layer at a time.
@@ -1246,8 +1330,9 @@ int main(int argc,char **argv) {
 #else
 #define MNB_CHOICES "cpu|hip|cuda|sycl"
 #endif
-                std::puts("moenet-native-check --backend " MNB_CHOICES " [--path NAME[,NAME]] [--device N] [--small] [--flash] [--no-speed] [--threads N]\n"
-                          "  with a model: --gguf FILE (repeatable) --blocks A-B [--input ROWS.bin] [--total N] [--rows N] [--dump PREFIX]\n"
+                std::puts("moenet-native-check --backend " MNB_CHOICES " [--path NAME[,NAME]] [--device N] [--small] [--rows N] [--flash] [--no-speed] [--threads N]\n"
+                          "  with a model: --gguf FILE (repeatable) --blocks A-B [--input ROWS.bin] [--total N] [--dump PREFIX]\n"
+                          "  --rows N also checks batches of N rows, up to what the backend takes\n"
                           "  --segment-only repeats just the last check, which never counts as a pass\n"
                           "  --check-expert-stats checks generated layers with one native int8 --path, --no-speed and MNB_EXPERT_FILE\n"
                           "  --check-expert-pool compares whole and split 512-expert synthetic layers on one GPU with one int8 --path\n"

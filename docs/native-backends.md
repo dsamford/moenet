@@ -218,6 +218,16 @@ The rule since then:
 - Even with proof, never above 1e-2. **This cap was chosen after seeing the results above.**
 - The proof is checked below 1e-3 too, because a small mistake in the wiring shows up only there.
 
+**Batches above 16 rows** exist only for prompts and only on backends with `mnb_rows_v1`. `moenet-native-check --rows N` checks
+one of N rows, up to 4,096 (`--small --rows N` for the generated model alone):
+
+- All limits above hold unchanged. They were fixed before the first large batch ran.
+- The same rows go through batches of 16 and through every larger size. A backend with `MNB_ROWS_EXACT` must give the same
+  bits. Without it, 90% of the rows must stay within twice the reference's own last-bit spread, or 1e-5 if that is more.
+- Repeats, and rollbacks after and into a large batch, must be bit-identical on every backend.
+
+Up to 16 rows the result never depends on the batch size, in any bit.
+
 The self-test was itself tested with 26 errors planted one at a time in copies of the CPU reference: wrong experts,
 scales, ties, norms and stale states, and eight mistakes in the wiring of a block. It found all of them. Two of the
 wiring mistakes change a block by less than 1e-2, and for those only the proof tells them from flipped codes. Errors of
