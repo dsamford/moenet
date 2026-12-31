@@ -51,6 +51,8 @@ export function expertEnvironment({backend},source=process.env,fixedPrompt,model
     // Explicitly marked streams start at 1. An unmarked warm-up must not
     // consume a stream number or be attributed to the first real prompt.
     env.MNB_EXPERT_FRAMES='1';
+    // Every selection in order, beside the counts. Local and opt-in like them.
+    if(source.MOENET_EXPERT_ROWS==='1') env.MNB_EXPERT_ROWS='1';
   }
   return env;
 }

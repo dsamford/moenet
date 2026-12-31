@@ -150,3 +150,14 @@ test('requested native modes must be confirmed before processing requests',async
     }
   }
 });
+
+test('the ordered sample of selections needs its own switch beside the profile',t=>{
+  const dir=mkdtempSync(join(tmpdir(),'moenet-expert-rows-'));
+  t.after(()=>rmSync(dir,{recursive:true,force:true}));
+  const profile={MOENET_EXPERT_PROFILE:dir};
+  assert.equal(expertEnvironment({backend:'hip'},profile).MNB_EXPERT_ROWS,undefined);
+  assert.equal(expertEnvironment({backend:'hip'},{...profile,MNB_EXPERT_ROWS:'1'}).MNB_EXPERT_ROWS,undefined);
+  assert.equal(expertEnvironment({backend:'hip'},{...profile,MOENET_EXPERT_ROWS:'1'}).MNB_EXPERT_ROWS,'1');
+  assert.ok(expertEnvironment({backend:'sycl'},profile).MNB_EXPERT_FILE);
+  assert.deepEqual(expertEnvironment({backend:'hip'},{MOENET_EXPERT_ROWS:'1'}),{});
+});

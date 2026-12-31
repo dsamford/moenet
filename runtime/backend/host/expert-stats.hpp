@@ -19,6 +19,7 @@
 #include <cstddef>
 #include <deque>
 #include <filesystem>
+#include <fstream>
 #include <functional>
 #include <locale>
 #include <map>
@@ -314,7 +315,31 @@ class ExpertStats {
     const int window; // the furthest a rollback reaches back
     const bool marked; // the launcher marks where every stream starts and ends
     const bool pairing;
+    // Opt-in: every selection in order, for studies of which experts are used together.
+    // Little-endian records of int32 kind (0 batch, 1 start, 2 end), position or value,
+    // rows and blocks. Per block follow int16 block and IDs per row, then the int16 IDs.
+    std::ofstream rows_out;
+    void sample(const Batch &b) {
+        if(!rows_out.is_open()) return;
+        const int32_t head[4]={b.kind==Batch::START?1:b.kind==Batch::END?2:0,
+            b.kind==Batch::START || b.kind==Batch::END?b.value:b.pos,b.rows,int32_t(b.routes.size())};
+        rows_out.write(reinterpret_cast<const char *>(head),sizeof(head));
+        for(const auto &r:b.routes) {
+            std::array<int16_t,2+max_slots> out;
+            out[0]=int16_t(r.block);
+            out[1]=int16_t(r.k);
+            const int n=b.rows*r.k;
+            for(int i=0;i<n;i++) out[size_t(2+i)]=int16_t(r.ids[size_t(i)]);
+            rows_out.write(reinterpret_cast<const char *>(out.data()),std::streamsize(size_t(2+n)*sizeof(int16_t)));
+        }
+        rows_out.flush();
+        if(!rows_out) {
+            rows_out.close();
+            warn("ROWS_NOT_WRITTEN the sample of selections ends here");
+        }
+    }
     void aggregate(const Batch &b) {
+        sample(b);
         if(auto *s=b.gap?running():nullptr) s->complete=false;
         if(b.kind==Batch::START) return begin(b.value);
         if(b.kind==Batch::END) return finish(b.value);
@@ -655,6 +680,13 @@ public:
         // Check the same exclusive create and cleanup path before reporting
         // worker readiness. No empty JSON snapshot is exposed to readers.
         publish({},true);
+        if(const char *on=std::getenv("MNB_EXPERT_ROWS"); on && *on=='1') {
+            auto name=target;
+            name+=".rows";
+            if(std::filesystem::exists(name)) throw std::runtime_error("expert sample already exists");
+            rows_out.open(name,std::ios::binary);
+            if(!rows_out) throw std::runtime_error("cannot write the expert sample");
+        }
         counter=std::thread([this] {
             consume();
             std::lock_guard<std::mutex> guard(lock);
