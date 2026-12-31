@@ -520,7 +520,9 @@ struct mnb_segment {
             launch(mk::ring_kernel,blocks(uint64_t(kept)*U),256,u.f(),l.ring.f(),r,kept);
         }
         launch(mk::unit_kernel,blocks(uint64_t(rows)*r.H*(1+r.R)),256,m.f(),r);
-        launch(mk::state_kernel,dim3((r.H*r.V*(r.D/mk::PART)+mk::STATE_THREADS-1)/mk::STATE_THREADS),mk::STATE_THREADS,m.f(),gate.f(),alpha.f(),beta.f(),
+        if(mk::ahead_fits(r.D,r.V,r.R)) launch(mk::state_ahead_kernel,dim3(r.H*(r.V/mk::AHEAD_ROWS)),mk::AHEAD_THREADS,m.f(),gate.f(),alpha.f(),beta.f(),
+               l.f("ssm_a.weight"),l.f("ssm_dt.bias"),l.state.f(),o.f(),r,d.decay_min);
+        else launch(mk::state_kernel,dim3((r.H*r.V*(r.D/mk::PART)+mk::STATE_THREADS-1)/mk::STATE_THREADS),mk::STATE_THREADS,m.f(),gate.f(),alpha.f(),beta.f(),
                l.f("ssm_a.weight"),l.f("ssm_dt.bias"),l.state.f(),o.f(),r,d.decay_min);
         launch(mk::head_norm_kernel,blocks(uint64_t(rows)*r.H),256,o.f(),l.f("ssm_norm.weight"),codes.as<int8_t>(),scales.f(),rows,r.H,r.V,d.rms_eps);
     }

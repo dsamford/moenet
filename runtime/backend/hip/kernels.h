@@ -885,6 +885,19 @@ __global__ __launch_bounds__(256) void unit_kernel(float *m,Rnn r) {
     const uint32_t vectors=r.H*(1+r.R);
     for(uint64_t i=blockIdx.x*256ull+threadIdx.x;i<uint64_t(r.rows)*vectors;i+=gridDim.x*256ull) {
         float *v=m+(i/vectors)*r.U+(i%vectors)*r.D,part[4]={0,0,0,0};
+        if(r.D==128) { // read once, sixteen bytes at a time: the threads of a block share too little cache for two passes
+            float4 *f=reinterpret_cast<float4 *>(v),x[32];
+#pragma unroll
+            for(int e=0;e<32;e++) x[e]=f[e];
+#pragma unroll
+            for(int e=0;e<32;e++) {
+                part[0]=fmaf(x[e].x,x[e].x,part[0]); part[1]=fmaf(x[e].y,x[e].y,part[1]); part[2]=fmaf(x[e].z,x[e].z,part[2]); part[3]=fmaf(x[e].w,x[e].w,part[3]);
+            }
+            const float s=1.f/sqrtf(((part[0]+part[1])+(part[2]+part[3]))+1e-6f);
+#pragma unroll
+            for(int e=0;e<32;e++) f[e]=make_float4(x[e].x*s,x[e].y*s,x[e].z*s,x[e].w*s);
+            continue;
+        }
         for(uint32_t e=0;e<r.D;e++) part[e&3]=fmaf(v[e],v[e],part[e&3]);
         const float s=1.f/sqrtf(((part[0]+part[1])+(part[2]+part[3]))+1e-6f);
         for(uint32_t e=0;e<r.D;e++) v[e]*=s;
@@ -941,6 +954,97 @@ __global__ __launch_bounds__(STATE_THREADS) void state_kernel(const float *__res
 #pragma unroll
             for(uint32_t e=0;e<PART;e+=4) *reinterpret_cast<float4 *>(to+e)=make_float4(M[e],M[e+1],M[e+2],M[e+3]);
         }
+    }
+}
+// The value of another lane in the same four: 0xB1 swaps neighbours, 0x4E the pairs. Like __shfl_xor with 1 and 2,
+// which goes through the shared memory unit and takes far longer.
+template<int ORDER> __device__ __forceinline__ float quad_swap(float x) {return __int_as_float(__builtin_amdgcn_mov_dpp(__float_as_int(x),ORDER,0xf,0xf,true));}
+// state_kernel for D = 128 and three steps, with the same bits. A block has 32 state rows of one head and reads each key
+// once into shared memory, AHEAD rows at a time and while it calculates the rows before.
+constexpr uint32_t AHEAD=8,AHEAD_THREADS=128,AHEAD_ROWS=32;
+__host__ __device__ inline bool ahead_fits(uint32_t D,uint32_t V,uint32_t R) {return D==128 && R==3 && V && V%AHEAD_ROWS==0;}
+__global__ __launch_bounds__(AHEAD_THREADS) void state_ahead_kernel(const float *__restrict__ m,const float *__restrict__ gate,const float *__restrict__ alpha,const float *__restrict__ beta,
+        const float *__restrict__ a,const float *__restrict__ bias,float *state,float *__restrict__ o,Rnn r,float decay_min) {
+    constexpr uint32_t D=128,R=3;
+    __shared__ float4 keys[AHEAD][R+1][D/4]; // q first
+    __shared__ float value[AHEAD][R+1][AHEAD_ROWS],factor[AHEAD][R+1]; // of q: silu(gate) and the decay
+    const uint32_t me=threadIdx.x,wave=me/32,lane=me%32,per=r.V/AHEAD_ROWS;
+    const uint32_t h=blockIdx.x/per,first=blockIdx.x%per*AHEAD_ROWS,mine=me/4,row=h*r.V+first+mine,off=me%4*PART;
+    float M[PART];
+    const auto dot=[&](const float4 *k) {
+        float part[4]={0,0,0,0};
+#pragma unroll
+        for(uint32_t e=0;e<PART;e+=4) {
+            const float4 v=k[e/4];
+            part[0]=fmaf(M[e],v.x,part[0]); part[1]=fmaf(M[e+1],v.y,part[1]); part[2]=fmaf(M[e+2],v.z,part[2]); part[3]=fmaf(M[e+3],v.w,part[3]);
+        }
+        float s=(part[0]+part[1])+(part[2]+part[3]);
+        s+=quad_swap<0xB1>(s);
+        s+=quad_swap<0x4E>(s);
+        return s;
+    };
+    const uint64_t size=uint64_t(r.H)*r.V*D,at=uint64_t(row)*D+off;
+    const float *from=state+(r.pos%r.slots)*size+at;
+#pragma unroll
+    for(uint32_t e=0;e<PART;e+=4) {
+        const float4 v=*reinterpret_cast<const float4 *>(from+e);
+        M[e]=v.x; M[e+1]=v.y; M[e+2]=v.z; M[e+3]=v.w;
+    }
+    float k[4*AHEAD],v[AHEAD],f=0;
+    // This thread's share of the rows from t0 on: a wave has one of the four vectors.
+    const auto read=[&](uint32_t t0) {
+#pragma unroll
+        for(uint32_t j=0;j<AHEAD;j++) { // no branch, so that all of it is on its way at once; rows past the end are not used
+            const uint64_t t=min(t0+j,r.rows-1);
+            const float *mt=m+t*r.U;
+            const float4 x=reinterpret_cast<const float4 *>(mt+(r.H*wave+h)*D)[lane];
+            k[4*j]=x.x; k[4*j+1]=x.y; k[4*j+2]=x.z; k[4*j+3]=x.w;
+            v[j]=*(wave?mt+r.H*D*(1+R)+((wave-1)*r.H+h)*r.V+first+lane:gate+(t*r.H+h)*r.V+first+lane);
+        }
+        const uint64_t t=t0+lane;
+        if(lane<AHEAD && t<r.rows) f=wave?beta[(t*R+wave-1)*r.H+h]:alpha[t*r.H+h];
+    };
+    read(0);
+    for(uint32_t t0=0;t0<r.rows;t0+=AHEAD) {
+#pragma unroll
+        for(uint32_t j=0;j<AHEAD;j++) {keys[j][wave][lane]=make_float4(k[4*j],k[4*j+1],k[4*j+2],k[4*j+3]); value[j][wave][lane]=wave?v[j]:silu(v[j]);}
+        if(lane<AHEAD) {
+            if(wave) factor[lane][wave]=sigmoid(f);
+            else {
+                const float z=f+bias[h];
+                float g=(z>20.f?z:log1pf(expf(z)))*a[h];
+                if(decay_min<0) g=fminf(fmaxf(g,decay_min),0.f);
+                factor[lane][0]=expf(g);
+            }
+        }
+        __syncthreads();
+        if(t0+AHEAD<r.rows) read(t0+AHEAD);
+        for(uint32_t j=0;j<AHEAD && t0+j<r.rows;j++) {
+            const uint32_t t=t0+j;
+            const float decay=factor[j][0];
+#pragma unroll
+            for(uint32_t e=0;e<PART;e++) M[e]*=decay;
+#pragma unroll
+            for(uint32_t s=1;s<=R;s++) {
+                float4 key[PART/4]; // once for both uses
+#pragma unroll
+                for(uint32_t e=0;e<PART/4;e++) key[e]=keys[j][s][off/4+e];
+                const float delta=factor[j][s]*(value[j][s][mine]-dot(key));
+#pragma unroll
+                for(uint32_t e=0;e<PART;e+=4) {
+                    const float4 x=key[e/4];
+                    M[e]=fmaf(delta,x.x,M[e]); M[e+1]=fmaf(delta,x.y,M[e+1]); M[e+2]=fmaf(delta,x.z,M[e+2]); M[e+3]=fmaf(delta,x.w,M[e+3]);
+                }
+            }
+            const float out=dot(keys[j][0]+off/4)/sqrtf(float(D))*value[j][0][mine];
+            if(off==0) o[uint64_t(t)*r.H*r.V+row]=out;
+            if(r.rows-1-t<=r.keep) { // only states a rollback can still reach
+                float *to=state+uint64_t((r.pos+t+1)%r.slots)*size+at;
+#pragma unroll
+                for(uint32_t e=0;e<PART;e+=4) *reinterpret_cast<float4 *>(to+e)=make_float4(M[e],M[e+1],M[e+2],M[e+3]);
+            }
+        }
+        __syncthreads();
     }
 }
 // Per-head rms norm and its codes, if V is a multiple of 32. One thread per head and row.
