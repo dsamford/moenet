@@ -75,7 +75,8 @@ test('an incomplete or impossible private route is refused, and so are open numb
   assert.throws(()=>validatePrivateRoute(record([{m:{...all[1].m,experts:300}},{m:{...all[2].m,experts:212}}]),'flash',sha),/keeps too few/);
   assert.throws(()=>validatePrivateRoute(record(),'flash','b'.repeat(64)),/another model/);
   assert.throws(()=>validatePrivateRoute(record(all,{layers:layers.slice(1)}),'flash',sha),/add up to 34/);
-  assert.throws(()=>validatePrivateRoute(record(all,{version:2}),'flash',sha),/unknown route/);
+  assert.throws(()=>validatePrivateRoute(record(all,{version:2}),'flash',sha),/version 2 needs a layer between two machines/);
+  assert.throws(()=>validatePrivateRoute(record(all,{version:3}),'flash',sha),/unknown route/);
   assert.throws(()=>validatePrivateRoute(record(all,{path:'/x'}),'flash',sha),/unknown route/);
   assert.throws(()=>assembleFlash(trial(record(),{expertPlan:{}}),probes()),/Remove the resident/);
 });

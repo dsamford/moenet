@@ -168,8 +168,8 @@ last reset is refused. Part of a batch can be rolled back, so a row's result may
 
 ## Border layers
 
-A border layer is one routed layer shared by two neighbouring machines. **So far the CPU reference and HIP have it, and no
-worker uses it.** The second machine owns the layer: attention or recurrent part, state, rollback, shared expert and the final sum.
+A border layer is one routed layer shared by two neighbouring machines. **So far the CPU reference and HIP have it. The segment
+worker can take both parts, and Flash routes can name such a layer. No complete session has run with one yet.** The second machine owns the layer: attention or recurrent part, state, rollback, shared expert and the final sum.
 The first machine holds some of the experts. Behind its last layer it runs the layer's router and its own chosen experts, and
 sends the choice and these products after the ordinary frame. That is one trip, as before.
 
@@ -182,6 +182,22 @@ sends the choice and these products after the ordinary frame. That is one trip, 
 - A segment can be second at its first layer and first behind its last one, even with a single layer.
 - **Message:** `host/border.hpp`. A wrong, missing, repeated or late message ends the request on both sides. The checks
   cover form and identity. They can't show that the first machine calculated correctly.
+
+**In the segment worker** (`host/border-worker.hpp`) the launcher names each part in one line:
+
+| Variable | Machine |
+|---|---|
+| `MNB_BORDER_FIRST`, with the layer's file in `MNB_BORDER_GGUF` | the first one, in the worker of its last card |
+| `MNB_BORDER_SECOND` | the second one, in the worker of its first card |
+
+The line is `moenet-border-v1 MODEL-SHA256 ROUTE LAYER BLOCK PADDING id,id,...`, with the experts of the first machine. Flags 32
+(sends) and 64 (expects) in the ready frame confirm the parts. On the pipes a message follows the frame of its batch:
+
+- The first machine's worker writes the frame, then runs router and experts, then writes the message.
+- The second machine's worker gets the frame and starts. It reads the message when the block asks for the choice.
+- The native worker leaves request and route at zero and counts its own batches. The launcher fills in the numbers of the
+  session before the message goes to the other machine, and checks and removes them there.
+- SIGTERM inside a message ends the worker as at the end of its input. That batch has no reply.
 
 `moenet-native-check --backend cpu --path baseline --small --check-border` (or `--backend hip --path matrix`) compares shared layers with uncut ones, with all
 machines on one device. It covers 1 to 16 rows, several shares, three machines, rollback, rebuilt frames, damaged messages and

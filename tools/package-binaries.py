@@ -76,7 +76,7 @@ REQUIRED = {
   "runtime/wan/hierarchical-placement.mjs",
   "runtime/wan/border-cost.mjs", "docs/hierarchical-placement.md", "runtime/wan/placement-topology.mjs", "runtime/wan/flash-assignment.mjs", "runtime/wan/private-price-cost.mjs",
   "tools/expert-place.mjs", "docs/expert-pools.md",
-  "runtime/wan/private-experts.mjs", "runtime/wan/flash-private-plan.mjs", "runtime/wan/nano-private-plan.mjs", "tools/private-experts.mjs",
+  "runtime/wan/border.mjs", "runtime/wan/private-experts.mjs", "runtime/wan/flash-private-plan.mjs", "runtime/wan/nano-private-plan.mjs", "tools/private-experts.mjs",
   "runtime/wan/private-prices.mjs", "runtime/wan/private-search.mjs", "tools/private-prices.mjs", "docs/private-experts.md",
     "runtime/wan/private-list-file.mjs", "runtime/wan/private-quotes.mjs", "runtime/wan/nano-private-search.mjs",
     "tools/private-nano.mjs", "runtime/wan/placement-topology.mjs",

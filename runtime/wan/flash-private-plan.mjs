@@ -71,11 +71,13 @@ export function planPrivateFlash({privateExperts,expertPlan,sites,include=[],con
     return {...d,budgetBytes,...b,spareBytes:budgetBytes-b.estimatedVramBytes,stageMs:null};
   });
   const cards=new Map(devices.map(d=>[d.id,d])),pairs=new Set();
-  const expertMoves=privateExperts.moves.map(({site,from,to,layer,experts,set})=>{
-    const a=cards.get(site+'/'+from),b=cards.get(site+'/'+to),bytes=experts*expertBytes,pair=a.id+' '+b.id;
+  const moves=privateExperts.moves.map(({site,from,to,toSite,layer,experts,set})=>{
+    const a=cards.get(site+'/'+from),b=cards.get((toSite??site)+'/'+to),bytes=experts*expertBytes,pair=a.id+' '+b.id;
     if(!poolWorker(a.worker)||!poolWorker(b.worker)) throw Error('A private expert set needs a native INT8 pool on '+a.id+' and '+b.id);
     const mixed=kernelPolicy(a.worker,b.worker,privateExperts.inexact);
-    if(flashPair(a,b,mixed.inexact)!=='pool') throw Error(a.id+' and '+b.id+' cannot share experts');
+    // The two machines of a border layer never open each other's cards. The first one holds the
+    // experts in a pool on its own last card, with the layer's router and buffers in `pairBytes`.
+    if(toSite===undefined&&flashPair(a,b,mixed.inexact)!=='pool') throw Error(a.id+' and '+b.id+' cannot share experts');
     for(const [d,delta] of [[a,-bytes],[b,bytes]]) {
       const ipc=pairs.has(pair)?0:pairBytes;
       d.weightBytes+=delta;
@@ -84,8 +86,9 @@ export function planPrivateFlash({privateExperts,expertPlan,sites,include=[],con
       d.spareBytes-=delta+ipc;
     }
     pairs.add(pair);
-    return {site,from:a.id,to:b.id,layer,experts,bytes,pool:1,set,...mixed};
+    return {site,from:a.id,to:b.id,...(toSite!==undefined&&{toSite}),layer,experts,bytes,pool:1,set,...mixed};
   });
+  const expertMoves=moves.filter(m=>m.toSite===undefined),borders=moves.filter(m=>m.toSite!==undefined);
   const siteRanges=[];
   for(const d of devices) {
     const lack=(d.ipcBytes?margin:0)-d.spareBytes;
@@ -98,7 +101,7 @@ export function planPrivateFlash({privateExperts,expertPlan,sites,include=[],con
   }
   return {model:flashId,executionEnabled:false,...settings,fits:true,
     weightBytes:flashSpineBytes+sum(flashLayerBytes)+flashTailBytes+(mtp?flashFiles[3].bytes-flashFiles[3].headerBytes:0),
-    availableBytes:sum(all.map(cardBudget)),devices,layerCounts,expertMoves,siteRanges,
+    availableBytes:sum(all.map(cardBudget)),devices,layerCounts,expertMoves,...(borders.length&&{borders}),siteRanges,
     omitted:all.filter((_d,i)=>!at.includes(i)).map(({id})=>({id,reason:'private expert route'})),
     // Not priced, and no estimate that would look as if it were.
     policy:'private-experts',bottleneckMs:null,linuxBottleneckMs:null};
