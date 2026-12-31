@@ -21,6 +21,7 @@ import {chainParts,machineOf,runChain} from './gpu-chain-session.mjs';
 import {PeerSite,introduceMachines} from './gpu-peer-links.mjs';
 import {introduceFlash,primeFlash,waitFlashPeers} from './flash-peer-links.mjs';
 import {placementHistory} from '../runtime/wan/placement-topology.mjs';
+import {confirmNanoRoute} from './gpu-chain-plan.mjs';
 import {automaticProbe,flashDiscovery,receiveFlashAssignment} from './flash-discovery.mjs';
 import {registrationFrames} from '../runtime/wan/flash-assignment.mjs';
 import {chosenWorkers,isNative,layerTime,measuredLayers,peerWorkers,siteChoice,workerLabel,workerSummary} from '../runtime/wan/gpu-native.mjs';
@@ -689,13 +690,13 @@ export async function startServer(opts,{modelRoot=join(home,'models','phase0'),s
       // Decide which machines will handle the request before exchanging any
       // addresses. Only neighbours of that chain need to meet each other.
       const placement={...options,coordinator:local,machines,include,spare:true};
-      // Previous introductions rank the initial order, never authorize an
-      // execution hop. Price the same order again for the all-relay backup.
+      // Preserve the best independent relay roster, even if the last
+      // session used a different set of machines and a different order.
       const hints=nanoHistory.samples(machines.filter(m=>live.get(m.id)?.peerLinks))
         .map(l=>({...l,format:asked.linkFormatOf(l.link,l.ids.map(id=>live.get(id)))}));
-      const ranked=chooseChain(hints.length?{...placement,links:hints}:placement);
-      const relay=hints.length?{...chooseChain({...placement,order:ranked.ids}),unused:ranked.unused}:ranked;
-      peers=opts['peer-links']&&relay.ids.length>1?await introduceMachines(relay.ids.map(id=>{
+      const relay=chooseChain(placement);
+      const ranked=hints.length?chooseChain({...placement,links:hints}):relay;
+      peers=opts['peer-links']&&ranked.ids.length>1?await introduceMachines(ranked.ids.map(id=>{
         const current=live.get(id);
         return {id,enabled:current?.peerLinks===true,host:current?.socket.remoteAddress,
           up:current?.speed?.upMbps,down:current?.speed?.downMbps,rttMs:current?.link?.rttMs,
@@ -712,15 +713,9 @@ export async function startServer(opts,{modelRoot=join(home,'models','phase0'),s
             finally {delete current.observed;}
           }};
       }),{formatOf:(kind,ids)=>asked.linkFormatOf(kind,ids.map(id=>live.get(id)))}):undefined;
-      let plan=relay;
-      if(peers) {
-        // Price the adjacent hops with measured RTTs. A lost link at warm-up
-        // still allows the relay, as no layers or inference frames were sent.
-        if(peers.links.length) plan={...chooseChain({...placement,order:relay.ids,links:peers.links}),unused:relay.unused};
-        if(!await peers.keep(plan)) plan=relay;
-        nanoHistory.record(peers.links);
-        plan.relayed=peers.relayed(plan);
-      }
+      const plan=await confirmNanoRoute(relay,peers,links=>({
+        ...chooseChain({...placement,order:ranked.ids,links}),unused:ranked.unused}));
+      nanoHistory.record(peers?.links??[]);
       const text=[...describeChain(plan),...notes].join('\n');
       for(const line of text.split('\n')) log(line);
       if(plan.ids.length===1) {

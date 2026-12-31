@@ -451,6 +451,26 @@ export function reviewChain(options,placement) {
     freeBytes:seen.map(c=>c.freeBytes),marginBytes:cushion};
 }
 
+// Historical links only choose whom to introduce. The no-link plan is
+// computed over the entire eligible roster, independently of that choice.
+export async function confirmNanoRoute(relay,peers,reprice) {
+  if(!peers) return relay;
+  let plan=relay;
+  if(peers.links.length) {
+    const direct=reprice(peers.links);
+    // Apply the same output-speed band as chooseChain, then prefer prefill.
+    const close=direct.roundMs<=relay.roundMs*(1+worthwhile);
+    if(direct.hops.includes('direct')&&close&&(
+      relay.roundMs>direct.roundMs*(1+worthwhile)||
+      direct.promptTokensPerSecond>relay.promptTokensPerSecond*1.001||
+      direct.roundMs<relay.roundMs&&direct.promptTokensPerSecond>=relay.promptTokensPerSecond*.999)) plan=direct;
+  }
+  // keep closes unselected sockets, including all introductions if a
+  // different relay roster won. A failed warm-up closes every direct edge.
+  if(!await peers.keep(plan)) plan=relay;
+  return {...plan,relayed:peers.relayed(plan)};
+}
+
 export function describeChain(plan) {
   const parts=[];
   let at=0,card=0;

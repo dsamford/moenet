@@ -24,6 +24,10 @@ const architectures={
   cuda:['sm_120','sm_89'],hip:['gfx906','gfx1201'],sycl:['intel_gpu_bmg_g21','intel_gpu_bmg_g31']
 };
 
+// Exact layouts are recomputed on every participating site. Version 3
+// includes the preference for one distinct owner per HIP helper.
+export const exactPlanner=3;
+
 // Never interpret a Nano sample or a measurement at another batch size
 // as a Flash layer time.
 export function flashTimes(value) {
@@ -148,11 +152,19 @@ export function assembleFlash(trial,probes) {
   // Peer costs rank orders. A faster path may put a cache-only GPU at
   // the wrong layer. Keep the original feasible order in that case.
   const ordered=orderFlashSites(sites,trial);
-  if(ordered!==sites&&planFlashDistributed({...snapshot,sites:ordered},options).fits)
-    snapshot.sites=ordered;
+  if(ordered!==sites) {
+    try {
+      if(planFlashDistributed({...snapshot,sites:ordered},options).fits) snapshot.sites=ordered;
+    } catch(error) {
+      // A cache with no legal interval can leave no candidate to score.
+      // Only capacity failures are advisory here. A bad input still fails.
+      if(!error.message.startsWith('Insufficient GPU memory')) throw error;
+    }
+  }
   const route={snapshot,options};
   // Registration still enforces 64 KiB for peers without negotiated support.
-  if(relay&&Buffer.byteLength(JSON.stringify({op:'assign',route,fingerprint:'0'.repeat(64),pools:1,exact:2}))>assignmentBytes)
+  if(relay&&Buffer.byteLength(JSON.stringify({op:'assign',route,fingerprint:'0'.repeat(64),pools:1,exact:exactPlanner,
+    ...(trial.privatePlacement&&{privatePlacement:1})}))>assignmentBytes)
     throw Error('Flash assignment exceeds the registration frame. Narrow the inventory or pricing table.');
   return route;
 }

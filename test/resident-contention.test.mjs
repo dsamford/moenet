@@ -12,7 +12,7 @@ const move=(owner,helper,n,active)=>({site,from:id(owner),to:id(helper),layer:ow
 
 // All rows of a batch use the same ten experts. For fixed layouts these
 // are IDs 0..9. For automatic placement rotate them for equal popularity.
-function profile(model,rotate) {
+function profile(model,rotate,layers) {
   const bins=()=>Array(512).fill(0);
   const batchPresence=bins(),batchMinCounts=bins(),batchMaxCounts=bins();
   for(let i=0;i<count;i++) {
@@ -22,7 +22,7 @@ function profile(model,rotate) {
     batchMaxCounts[Math.max(...ids)]++;
   }
   const native=model==='nano'?routed:flashRouted;
-  const blocks=native.slice(0,2).map(block=>({block,phase,rows,count,batchPresence,batchMinCounts,batchMaxCounts,
+  const blocks=native.slice(0,layers).map(block=>({block,phase,rows,count,batchPresence,batchMinCounts,batchMaxCounts,
     activationCounts:batchPresence.map(n=>n*rows),rowMaxCounts:batchMaxCounts.map(n=>n*rows),
     selections:count*rows*10,distinctExpertSum:count*10,helperBatches:0,helperRows:0,helperSelections:0}));
   return {kind:'moenet-expert-stats-v1',model:'mistral-5-'+model+'-mxfp4',modelSha256,runId:'1'.repeat(32),
@@ -30,7 +30,7 @@ function profile(model,rotate) {
     batches:[{phase,rows,count,rolledBackRows:0}],blocks};
 }
 
-function layout(model,baseByDevice,edges,{fixed,shortOwner,backend='hip'}={}) {
+function layout(model,baseByDevice,edges,{fixed,shortOwner,backend='hip',spare={},diagnostics}={}) {
   // Memory-bound at 20 us per distinct expert. Eight jobs per active
   // expert transfer in 1 us. The common outgoing tensor adds < 0.5 us.
   const memoryGBps=exactExpertBytes(model)/(20*1000),latent=model==='nano'?768:1536;
@@ -40,9 +40,11 @@ function layout(model,baseByDevice,edges,{fixed,shortOwner,backend='hip'}={}) {
   const cards=prices.map(({site,id},i)=>({site,id,nanoSplit:true,firstLayer:i+1,lastLayer:i+1,spareBytes:8*2**30,
     worker:{backend,arch:backend==='hip'?'gfx1201':'sm_120',path:'matrix',experts:'int8',expertPoolV1:true}}));
   for(const i of [shortOwner].flat()) if(i!==undefined) cards[i].spareBytes=528*2**20-256*exactExpertBytes(model);
+  for(const [i,bytes] of Object.entries(spare)) cards[i].spareBytes=bytes;
+  const layers=Math.max(2,...edges.map(([from])=>from+1));
   const plan=compileResidentPlan(model,{modelSha256,cards:prices,links,
-    exact:{maxExperts:256,maxHelpers:1,fixed}},[profile(model,!fixed)]);
-  const result=exactLayout({model,cards,plan});
+    exact:{maxExperts:256,maxHelpers:1,fixed}},[profile(model,!fixed,layers)]);
+  const result=exactLayout({model,cards,plan,diagnostics});
   assert.equal(result.fits,true);
   return result;
 }
@@ -68,6 +70,36 @@ for(const model of ['nano','flash']) {
     assert.deepEqual(r.costUs,[-75,-73,0]);
     assert.deepEqual(r.prefillUs,[-75,-73,0]);
     assert.deepEqual(r.serviceDeltaUs,[-80,-120,200]);
+  });
+  test(model+' a mandatory HIP share leaves the other owner on its slower available helper',()=>{
+    const r=layout(model,[.5,.5,.5,0,0],[[0,3],[1,3],[1,4,25],[2,3]],
+      {shortOwner:[0,1,2],spare:{3:16*2**30}});
+    assert.deepEqual(r.moves.map(m=>[m.from,m.to]),[[id(0),id(3)],[id(1),id(4)],[id(2),id(3)]]);
+  });
+  test(model+' HIP retry can make room on an unused helper instead of a third direct share',()=>{
+    // 0 and 1 must share 4. Card 2 could share it too, but 3 can
+    // accommodate it by first giving some of its own layer to 5.
+    const r=layout(model,[.5,.5,.5,.5,0,0],[[0,4],[1,4],[2,4],[2,3,5],[3,4],[3,5,10]],
+      {shortOwner:[0,1,2],spare:{3:544*2**20,4:16*2**30}});
+    assert.deepEqual(r.moves.map(m=>[m.from,m.to]),
+      [[id(0),id(4)],[id(1),id(4)],[id(2),id(3)],[id(3),id(5)]]);
+  });
+  test(model+' HIP retry keeps the original fit if greedy preference strands a later owner',()=>{
+    // If owner 1 takes helper 4, owner 2 cannot place any experts.
+    const r=layout(model,[.5,.5,.5,0,0],[[0,3],[1,3],[1,4,25],[2,4]],
+      {shortOwner:[0,1,2],spare:{4:528*2**20+256*exactExpertBytes(model)}});
+    assert.deepEqual(r.moves.map(m=>[m.from,m.to]),[[id(0),id(3)],[id(1),id(3)],[id(2),id(4)]]);
+  });
+  test(model+' optional HIP diagnostic measures one skipped saving without changing placement or prices',()=>{
+    const edges=[[0,2],[1,2]],costs=[.5,.5,0];
+    const baseline=layout(model,costs,edges),unrestricted=layout(model,costs,edges,{backend:'cuda'});
+    const {hipDiagnostics,...observed}=layout(model,costs,edges,{diagnostics:true});
+    assert.deepEqual(observed,baseline);
+    assert.ok(unrestricted.costUs[1]<0);
+    assert.deepEqual(hipDiagnostics,{blockedOwners:1,bestSingleSavingUs:-unrestricted.costUs[1]});
+    const fixed=[move(0,2,128,4),move(1,2,256,6)];
+    assert.deepEqual(layout(model,costs,edges,{fixed,diagnostics:true}).hipDiagnostics,
+      {blockedOwners:0,bestSingleSavingUs:0});
   });
 
   test(model+' combines incoming and retained work when a helper itself delegates',()=>{

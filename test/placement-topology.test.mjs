@@ -33,6 +33,35 @@ test('Flash never trades a feasible cache-only placement for a faster unavailabl
   assert.equal(flashRoute(snapshot,options).session.sites.length,6);
 });
 
+test('an infeasible Flash order with no legal cache interval falls back to the original order',()=>{
+  const fixed=structuredClone(sites);
+  fixed[0].devices[0].freeBytes=22*2**30;
+  fixed[1].devices[0].fetchBudget={groups:0,cached:[2,3,4]};
+  for(const s of fixed.slice(2)) s.devices[0].freeBytes=50*2**30;
+  const trial={...policy,peerCosts:[sample('b','c'),sample('c','d'),sample('d','a'),sample('a','tail')]};
+  assert.deepEqual(ids(orderFlashSites(fixed,trial)),['win','b','c','d','a','tail']);
+  const route=assembleFlash(trial,fixed);
+  assert.deepEqual(route,assembleFlash({...trial,peerCosts:undefined},fixed));
+  const {session}=flashRoute(route.snapshot,route.options);
+  assert.deepEqual(ids(session.sites),ids(fixed));
+  const {first,last}=session.sites[1].cards[0];
+  assert.deepEqual([first,last],[2,4]);
+});
+
+test('Flash enumerates every legacy roster in the original order through 12 remote GPUs',()=>{
+  const inventory=Array.from({length:14},(_,i)=>({id:'gpu'+i,site:'s'+Math.ceil(i/4),
+    layerMs:i%3+1,freeBytes:32*2**30}));
+  for(const n of [9,10,11,12]) {
+    let mask=(1<<n)-1;
+    for(const indices of gpuRosters(inventory.slice(0,n+1),36)) {
+      assert.equal(indices[0],0);
+      assert.equal(indices.slice(1).reduce((m,i)=>m|(1<<(i-1)),0),mask--);
+    }
+    assert.equal(mask,0);
+  }
+  assert.ok([...gpuRosters(inventory,36)].length<128);
+});
+
 test('site order preserves operator and private routes, disallows invalid evidence, ignores slower direct links',()=>{
   assert.throws(()=>orderFlashSites(sites,{...policy,peerCosts:{}}),/peer cost/);
   for(const extra of [{relay:false},{include:['b']},{privateExperts:{}},{expertPlan:{exact:{fixed:[{}]}}},

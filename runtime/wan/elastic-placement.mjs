@@ -110,12 +110,12 @@ export function chooseElastic(options) {
   const priced=options.expertPlan&&nanoResidentStages(options,options.devices);
   if(options.expertPlan?.exact?.fixed.length&&!priced) throw Error('Fixed Nano expert placement needs matching card prices');
   return rankGpuSubsets(options.expertPlan&&!priced?{...options,expertPlan:undefined}:options,
-    routed.length,chooseAfterUnload,priorSplit);
+    routed.length,chooseAfterUnload,priorSplit,maxCards,{exhaustive:8});
 }
 
 // Reuse the subset search, lower bound and stability policy for offline
 // model adapters. Only chooseElastic admits the registered Nano protocol.
-export function rankGpuSubsets(options,layerCount,place,reprice,limit=maxCards,{eligible,estimateCost,requiredIds,requiredSites}={}) {
+export function rankGpuSubsets(options,layerCount,place,reprice,limit=maxCards,{eligible,estimateCost,requiredIds,requiredSites,exhaustive=exhaustiveRemote}={}) {
   const {devices,previous}=options;
   if(!Array.isArray(devices)||devices.length<2||devices.length>limit+1)
     throw Error('Expected one local GPU followed by one to '+limit+' remote GPUs');
@@ -134,8 +134,8 @@ export function rankGpuSubsets(options,layerCount,place,reprice,limit=maxCards,{
   const fallback=estimate(devices);
   const inventory=devices.map(d=>({...d,layerMs:d.layerMs===undefined?fallback:d.layerMs}));
   const prior=previous?.devices?.slice(1).map(c=>c.id);
-  const possible=new Set(),bounded=inventory.length-1>exhaustiveRemote;
-  const rosters=gpuRosters(inventory,layerCount,{requiredSites,requiredIds,estimateCost,
+  const possible=new Set(),bounded=inventory.length-1>exhaustive;
+  const rosters=gpuRosters(inventory,layerCount,{requiredSites,requiredIds,estimateCost,exhaustive,
     previous:prior,expertPlan:options.expertPlan});
   let best,incumbent,existing,capacityError;
   for(const indices of rosters) {

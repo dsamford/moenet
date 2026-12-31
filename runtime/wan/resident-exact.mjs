@@ -143,15 +143,19 @@ export function validateExact(x,model,cards) {
 export function exactLayout(options) {
   // The R9700 lab saw a queue cliff with several processes on a device.
   // Avoid creating a second owner for a HIP helper. If that prevents a
-  // memory fit, retry from scratch with sharing allowed for capacity only.
-  // Fixed maps are binding. No synthetic milliseconds enter reported costs.
-  const trial=placeExact(options,false);
-  return trial?.retrySharedHip?placeExact(options,true):trial;
+  // memory fit, allow sharing for capacity but prefer a new helper. Greedy
+  // relief can consume the only helper reachable by a later owner. Retain
+  // the original unrestricted capacity retry as a last resort.
+  const trial=placeExact(options,'avoid');
+  if(!trial?.retrySharedHip) return trial;
+  const preferred=placeExact(options,'prefer');
+  return preferred.fits?preferred:placeExact(options,'capacity');
 }
-function placeExact({model,cards,plan,partial=false},allowSharedHip) {
+function placeExact({model,cards,plan,partial=false,diagnostics=false},hip) {
   const x=plan?.exact;
   if(!x) return;
   const failed={fits:false};
+  const hipDiagnostics=diagnostics===true?{blockedOwners:0,bestSingleSavingUs:0}:undefined;
   const bytes=exactExpertBytes(model),latent=model==='nano'?768:1536;
   const ids=new Map(plan.cards.map((c,i)=>[device(c.site,c.id),i]));
   const idx=cards.map(d=>ids.get(device(d.site,d.id)));
@@ -262,7 +266,7 @@ function placeExact({model,cards,plan,partial=false},allowSharedHip) {
     const next=new Map();
     let ceiling,skippedHip=false;
     function choice(i,required,{minimum=0,via,credit=0}={}) {
-      let best;
+      let best,blockedSaving=0;
       const limitUs=required?peak():ceiling;
       for(const [layer,b] of blocks) {
         if(layer<cards[i].firstLayer||layer>cards[i].lastLayer) continue;
@@ -272,11 +276,12 @@ function placeExact({model,cards,plan,partial=false},allowSharedHip) {
           if(via!==undefined&&j!==via) continue;
           const fresh=!partners[i].has(j);
           if(fresh&&partners[i].size>=x.maxHelpers) continue;
-          if(fresh&&cards[j].worker.backend==='hip'&&(!required||!allowSharedHip)&&
-              partners.some(targets=>targets.has(j))) {
+          const shared=fresh&&cards[j].worker.backend==='hip'&&partners.some(targets=>targets.has(j));
+          if(shared&&(required?hip==='avoid':!hipDiagnostics)) {
             skippedHip=true;
             continue;
           }
+          const extraOwners=Number(shared&&hip==='prefer');
           const free=room(j)+credit-(fresh?ipcBytes:0)-(ipc[j]?0:margin);
           const limit=Math.min(Math.floor(x.maxExperts/32)-start,Math.floor(free/(32*bytes)));
           if(limit<1) continue;
@@ -299,14 +304,26 @@ function placeExact({model,cards,plan,partial=false},allowSharedHip) {
             const relief=size*32*bytes-(fresh?ipcBytes:0);
             const need=minimum||-room(i)+(ipc[i]?0:margin);
             if(relief<minimum||!required&&relief<need) continue;
+            if(!required&&shared) {
+              blockedSaving=Math.max(blockedSaving,-us);
+              continue;
+            }
             // A saturated helper is still valid for mandatory VRAM relief.
             // Penalize a new throughput bottleneck only while ranking cuts.
             const penalty=us+Math.max(0,projected-limitUs);
             const score=required&&penalty>=0?penalty/Math.min(need,relief):penalty;
-            if(!best||score<best.score||score===best.score&&size<best.size)
-              best={score,size,j,layer,start,relief,jobs:[...rows.jobs],distinct:[...rows.distinct]};
+            if(!best||extraOwners<best.extraOwners||extraOwners===best.extraOwners&&
+              (score<best.score||score===best.score&&size<best.size))
+              best={extraOwners,score,size,j,layer,start,relief,jobs:[...rows.jobs],distinct:[...rows.distinct]};
           }
         }
+      }
+      // Optional diagnostic on the owner's last pass. Measure one marginal
+      // saving subject to current memory and pipeline constraints. Do not
+      // add incompatible choices or treat it as a counterfactual full run.
+      if(!best&&blockedSaving) {
+        hipDiagnostics.blockedOwners++;
+        hipDiagnostics.bestSingleSavingUs=Math.max(hipDiagnostics.bestSingleSavingUs,blockedSaving);
       }
       return best;
     }
@@ -331,15 +348,19 @@ function placeExact({model,cards,plan,partial=false},allowSharedHip) {
         if(!move) continue;
         const incoming=choice(i,true,{via:j,credit:move.relief});
         if(!incoming) continue;
-        const score=move.score+incoming.score;
-        if(!best||score<best.score) best={score,j,move,incoming};
+        const score=move.score+incoming.score,extraOwners=move.extraOwners+incoming.extraOwners;
+        if(!best||extraOwners<best.extraOwners||extraOwners===best.extraOwners&&score<best.score)
+          best={extraOwners,score,j,move,incoming};
       }
-      return best&&apply(best.j,best.move)&&apply(i,best.incoming);
+      return best;
     }
     const order=cards.map((_,i)=>i).sort((a,b)=>room(a)-room(b)||a-b);
     for(const i of order) while(room(i)<0) {
       const move=choice(i,true);
-      if(!(move?apply(i,move):makeRoom(i))) return skippedHip&&!allowSharedHip?{retrySharedHip:true}:failed;
+      const via=(!move||move.extraOwners)&&makeRoom(i);
+      const placed=via&&(!move||via.extraOwners<move.extraOwners)?
+        apply(via.j,via.move)&&apply(i,via.incoming):move&&apply(i,move);
+      if(!placed) return skippedHip&&hip==='avoid'?{retrySharedHip:true}:failed;
     }
     // Optional generation gains can consume spare prefill capacity up to
     // the bottleneck of the feasible memory layout, never above it.
@@ -358,5 +379,6 @@ function placeExact({model,cards,plan,partial=false},allowSharedHip) {
   }
   for(const field of [costUs,prefillUs,serviceDeltaUs])
     if(field.some(us=>!Number.isFinite(us)||Math.abs(us)>600000000*blocks.size)) return failed;
-  return {fits:true,moves,deltas,ipc,costUs,prefillUs,serviceDeltaUs:serviceDeltaUs.map(v=>Math.round(v)||0)};
+  return {fits:true,moves,deltas,ipc,costUs,prefillUs,serviceDeltaUs:serviceDeltaUs.map(v=>Math.round(v)||0),
+    ...(hipDiagnostics&&{hipDiagnostics})};
 }

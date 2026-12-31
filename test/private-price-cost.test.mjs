@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import {privatePriceCosts,validatePrivatePrices} from '../runtime/wan/private-price-cost.mjs';
+import {privatePriceCosts,privatePriceSession,validatePrivatePrices} from '../runtime/wan/private-price-cost.mjs';
 import {residentPrices} from '../runtime/wan/resident-experts.mjs';
 
 const a='Vulkan0',b='Vulkan1',c='Vulkan2';
@@ -41,7 +41,7 @@ for(const model of ['nano','flash']) {
     opts.selected=[0];
     request.splits.length=answer.splits.length=1;
     request.cards=[a];
-    answer.shapes=[['verify',1,.1],['verify',4,.3],['prefill',8,.2],['prefill',16,.4]]
+    answer.shapes=[['verify',1,.25],['verify',4,.75],['prefill',8,1/3],['prefill',16,2/3]]
       .map(([phase,rows,share])=>({phase,rows,share}));
     const us=matrix(model==='nano'?28:36,[500,500,500,500]);
     us[11]=[1000,2000,3000,4000];
@@ -53,6 +53,22 @@ for(const model of ['nano','flash']) {
     }
     answer.shapes[2].phase=answer.shapes[3].phase='inference';
     assert.deepEqual(privatePriceCosts({...opts,rows:8}).serviceDeltaUs,[130,650,-700]);
+  });
+
+  test(model+' split-only quotes use the earlier whole answer on this connection',()=>{
+    const opts=fixture(model);
+    const session=privatePriceSession(opts),{request,answer,selected}=opts;
+    const split={request:{...request,cards:[]},answer:{...answer,whole:[]},selected};
+    assert.throws(()=>session(split),/missing whole/);
+    session({request:{...request,splits:[]},answer:{...answer,splits:[]}});
+    const expected=privatePriceCosts(opts);
+    answer.whole[1].us[11][0]++;
+    assert.deepEqual(session(split),expected);
+    assert.throws(()=>privatePriceSession(opts)(split),/missing whole/);
+    const width=structuredClone(split);
+    width.answer.shapes[0]={phase:'inference',rows:0,share:1};
+    assert.throws(()=>session(width),/changed batch/);
+    assert.equal(validatePrivatePrices({...opts,...width}),true);
   });
 
   test(model+' accepts unavailable private split prices only when they are not selected',()=>{
@@ -101,6 +117,9 @@ test('private pricing validates every request, answer and time vector before any
     o=>o.answer.shapes[1].phase='warmup',
     o=>o.answer.shapes[1]=o.answer.shapes[0],
     o=>o.answer.shapes[1].rows=17,
+    o=>o.answer.shapes[0].rows=0,
+    o=>o.answer.shapes[0].share=.2,
+    o=>o.answer.splits[0].us[0][1]=0,
     o=>o.answer.shapes[1].share=0,
     o=>o.answer.shapes[1].share=NaN,
     o=>o.answer.shapes[1].share=1.001,

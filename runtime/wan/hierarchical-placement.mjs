@@ -1,7 +1,9 @@
 // Shortlist rosters, never admit them. Both models run their actual
 // interval solver, memory checks and expert placement on each candidate.
 // Input order is canonical on both ends of a Flash assignment.
-export const exhaustiveRemote=8;
+// Flash assignments are replayed independently. Keep the old descending
+// subset order through the full inventory supported by earlier workers.
+export const exhaustiveRemote=12;
 const GiB=2**30;
 const compare=(a,b)=>a-b;
 const total=values=>values.reduce((s,n)=>s+n,0);
@@ -54,9 +56,9 @@ function localOptions(cards,required,slots,transit) {
 // the number of bits in a JS integer. Retain at most four states per
 // count, then let the model decide between them using actual layer costs.
 export function* gpuRosters(inventory,layers,{requiredSites=new Set(),requiredIds=new Set(),
-  previous,expertPlan,estimateCost}={}) {
+  previous,expertPlan,estimateCost,exhaustive=exhaustiveRemote}={}) {
   const n=inventory.length-1,slots=layers-1;
-  if(n<=exhaustiveRemote) {
+  if(n<=exhaustive) {
     yield* smallRosters(n,slots);
     return;
   }

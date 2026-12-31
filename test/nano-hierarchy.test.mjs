@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import {chooseChain} from '../tools/gpu-chain-plan.mjs';
+import {chooseChain,confirmNanoRoute} from '../tools/gpu-chain-plan.mjs';
 import {gpuModel} from '../runtime/wan/gpu-model.mjs';
 import {routed} from '../runtime/wan/network.mjs';
 import {maxOffers} from '../runtime/wan/layer-files.mjs';
@@ -12,6 +12,22 @@ const machine=(id,extra={})=>({id,cards:[gpu()],held:all,download:true,rttMs:42,
 const roster=n=>Array.from({length:n},(_,i)=>machine('m'+i));
 const choose=o=>chooseChain({tokens:16384,outputCap:4096,rows:16,profile,depth:12,coordinator:machine('coordinator'),...o});
 const path=ids=>ids.slice(1).map((next,i)=>({ids:[ids[i],next],rttMs:1,mbps:2000,format:'int8'}));
+
+test('lost or degraded Nano introductions can drop machines from an earlier direct route',async()=>{
+  const relay={ids:['m0'],hops:[],roundMs:97,promptTokensPerSecond:500};
+  const ids=['m1','m2','m3','m4'],hops=['direct','direct','direct'];
+  for(const [links,roundMs,warm,chosen] of [[[],310,true,false],[path(ids),310,true,false],
+    [path(ids),63,false,false],[path(ids),63,true,true]]) {
+    const kept=[];
+    const peers={links,keep:async p=>{kept.push(p.ids);return warm;},relayed:p=>p.hops.map(()=>undefined)};
+    const result=await confirmNanoRoute(relay,peers,current=>{
+      assert.ok(current.length);
+      return {ids,hops,roundMs,promptTokensPerSecond:700};
+    });
+    assert.deepEqual(result.ids,chosen?ids:relay.ids);
+    assert.deepEqual(kept,[links.length&&roundMs<97?ids:relay.ids]);
+  }
+});
 
 test('Nano distinguishes offers beyond 32 peers and respects exclusions, required sites and the incumbent',()=>{
   const machines=roster(maxOffers);
