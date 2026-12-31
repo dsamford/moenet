@@ -105,6 +105,26 @@ A **whole-layer control** has an empty `placement.expertMoves`. If the model can
 
 ## Reading a choice
 
+### Shared helpers in exact mode
+
+Nano and Flash use the same accounting for the [exact policy](expert-pools.md). This applies to automatic and fixed lists. The unpriced and original suffix paths keep their previous behavior.
+
+The planner first compares the owner's retained work with each helper's work at **each recorded batch width**. It takes the longest of these concurrent branches and adds staging once. It then averages elapsed times by observed batch count separately for verification and prefill. Averaging loads first would underprice a layer when the slower card changes with the width. The coordinator selects the measured 8- or 16-row prefill width when available. Otherwise it uses the observed prefill mix. A missing phase uses unmarked inference, then the available phase. Warm-up stays out. Live layer timings add only the residual above modeled expert work.
+
+| Planner output | Meaning in milliseconds per batch |
+| --- | --- |
+| `expertCostMs` | Elapsed verification time for each stage. Sum once for generation. |
+| `expertPrefillMs` | Elapsed prompt time for each stage including its handoff and waits for helpers. |
+| `expertServiceMs` | Prefill work on each physical GPU, including its retained layers and jobs from **all** owners. Excludes transfers and waiting on other GPUs. |
+
+For example, a GPU with 200 µs of its own work and two incoming jobs of 80 and 120 µs needs 400 µs per prompt batch. If its own split saves 60 µs of physical work, the demand falls to 340 µs. The owners already wait for those incoming jobs, so adding them again to a generation round would overstate latency.
+
+When link timings are available, the prefill period is the largest of the slowest elapsed stage, busiest GPU, busiest link and elapsed loop time divided by pipeline depth. The loop includes stage and network time once. Mandatory VRAM relief can still use a busy helper. Optional speed splits must improve generation without raising the prefill compute bottleneck above the feasible memory layout. Fixed lists keep their approved owners and IDs while the layer planner can rebalance surrounding whole layers. Weights stay resident throughout the request.
+
+The Flash exact planner negotiates version 2 for consistent replay, independently of the native pool ABI. Older sites can use compatible whole layers. Fixed maps require matching planners. Single-shape prices keep their original storage format. Multi-shape prices use bounded compressed usage vectors and still have to fit the 48,000-byte Flash pricing limit. These are estimates from aggregates. Bursty arrivals and overlap within one width still need validation on the target machines. Use fresh directed link rates that exclude kernel time, and keep the existing trust restrictions on sharing workload-derived data.
+
+### Common assumptions and suffix splits
+
 Each native block is priced by phase and batch width. Estimate the time to read both MXFP4 projections once per distinct expert and the operations needed for every selected row including rejected drafts. Use the larger time. This approximation assumes overlap between compute and memory and is sensitive to cache behavior. The estimator pools samples by batch count and uses a common shape mix across cards. The default `minBatches` excludes shapes with fewer than 20 observed batches per block. A missing block uses the observed mean at the corresponding shape. Missing split histograms never imply zero helper traffic.
 
 Both models price all 15 legal suffixes from observed helper selections, distinct expert touches and the fraction of batches that activate the helper. The original HIP path stages 95,312 bytes per Nano row or 190,544 bytes per Flash row even on helper misses. Pool v1 stages the latent and top-10 IDs for every row and only expands delegated jobs. Estimated bytes are `4 × (rows × (latent + 10) + helperJobs × (3 × latent + 2))`. A miss still costs 3,112 bytes per Nano row or 6,184 bytes per Flash row. The coordinator charges the slowest concurrent branch for pools. Nano offers the original HIP split only with mixer overlap enabled. Flash does not advertise the remote overlap setting, so the original HIP Flash estimate conservatively adds owner and helper execution times. This may overestimate a legacy worker running with overlap enabled. Do not add a serial-execution penalty a second time to link measurements. Measured service can differ because of contention, synchronization and idle clocks. A fixed layout uses exact matching of disjoint helper pairs. The overall search is a heuristic. It chooses whole-layer cuts first, searches for capacity relief when needed, and reserves 16 MiB for IPC and a 512 MiB margin on both split devices. Larger chains shortlist candidate machine orders and can miss a feasible order.

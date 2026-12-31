@@ -14,7 +14,7 @@ import {wireSize} from '../runtime/wan/link-format.mjs';
 import {estimatePipeline} from '../runtime/wan/site-cost.mjs';
 import {gpuModel,nativeExperts} from '../runtime/wan/gpu-model.mjs';
 import {runtimeReserve} from '../runtime/wan/gpu-cards.mjs';
-import {residentKeepRatio,residentStages,validateExpertPlan} from '../runtime/wan/resident-experts.mjs';
+import {residentKeepRatio,residentPeak,residentPeaks,residentPrices,residentStages,validateExpertPlan} from '../runtime/wan/resident-experts.mjs';
 import {selectMachines,cardBudget as budget} from '../runtime/wan/elastic-placement.mjs';
 import {routed} from '../runtime/wan/network.mjs';
 import {chooseNanoLayers,gpuBudget,gpuDraftSelection,layerWeights,plannedRows} from './gpu-plan.mjs';
@@ -38,9 +38,10 @@ function* chains(machines,need,most=maxBoxes,picked=[]) {
   if(picked.length<most) for(const m of machines) if(!picked.includes(m)) yield* chains(machines,need,most,[...picked,m]);
 }
 
-export function estimateChain(chain,cards,counts,{rows,k,expertCostMs,...options}) {
+export function estimateChain(chain,cards,counts,{rows,k,expertCostMs,expertPrefillMs,expertServiceMs,...options}) {
   const cost=expertCostMs??cards.map((c,i)=>(c.layerMs??defaultLayerMs)*counts[i]);
-  const {hops,roundMs,linkMs,batchMs}=estimatePipeline(chain,cost,{...options,rows,wireSize,roundOtherMs,cardMs});
+  const {hops,roundMs,linkMs,batchMs}=estimatePipeline(chain,cost,{...options,rows,wireSize,roundOtherMs,cardMs,
+    expertPrefillMs,expertServiceMs});
   return {hops,roundMs,linkMs,tokensPerSecond:(tokensPerRound[k]??3.5)*1000/roundMs,promptTokensPerSecond:rows*1000/batchMs};
 }
 
@@ -57,19 +58,9 @@ function chainStages(expertPlan,profile,coordinator,pool) {
     const site=m===coordinator?'coordinator':m.id;
     const stages=residentStages(expertPlan,m.cards.map(c=>({...c,site})),'nano');
     if(!stages) return;
-    costs.set(m,m.cards.map((_,i)=>(start,count)=>stages.cost(i,start,count)));
+    costs.set(m,stages);
   }
   return costs;
-}
-
-function chainPrices(stages,coordinator,chain,counts) {
-  const prices=[coordinator,...chain].flatMap(m=>stages.get(m));
-  let start=0;
-  return counts.map((n,i)=>{
-    const ms=prices[i](start,n);
-    start+=n;
-    return ms;
-  });
 }
 
 // At eight machines even a forced set has 40,320 orders. At a given subset
@@ -100,7 +91,7 @@ function largeOrders(coordinator,pool,{include,current,most,wantsHead,returnMode
       for(const [i,card] of machine.cards.entries()) {
         const grid=demand(machine,card,machine===coordinator&&i===0,head);
         const room=Math.max(0,budget(card)-less),ms=card.layerMs??defaultLayerMs;
-        const price=stages?.get(machine)[i];
+        const price=stages?.get(machine);
         const to=[];
         for(let start=0;start<n;start++) {
           const prefix=from[start];
@@ -111,8 +102,9 @@ function largeOrders(coordinator,pool,{include,current,most,wantsHead,returnMode
             if(need===Infinity) break; // every longer cut also lacks this file
             if(!machine.held.includes(end-1)) fetch++;
             if(fixed&&!fixed[i].fits(start,count)) continue;
-            const elapsed=(price?price(start,count):count*ms)+(fixed?.[i].ms??0);
-            const cost=prefix.cost+elapsed,peak=Math.max(prefix.peak,elapsed);
+            const elapsed=price?price.cost(i,start,count)+(fixed?.[i].ms??0):count*ms;
+            const load=price?.plan?.exact?residentPeak(price,i,start,count,fixed?.[i]):elapsed;
+            const cost=prefix.cost+elapsed,peak=Math.max(prefix.peak,load);
             const next={order:prefix.order,short:prefix.short+Math.max(0,need+(fixed?.[i].bytes??0)-room),cost,peak,
               first:balance?peak:cost,second:balance?cost:peak,fetch};
             if(better(next,to[end])) to[end]=next;
@@ -236,15 +228,15 @@ export function chooseChain({tokens,profile,outputCap=stageCap,rows,draftMode,po
     const grids=all.map((c,i)=>demand(c.machine,c,i===0,head));
     const need=(i,start,count)=>grids[i][start][count];
     const absent=(i,start,count)=>Array.from({length:count},(_,j)=>start+j).filter(p=>!cards[i].machine.held.includes(p)).length;
-    const prices=stages&&[coordinator,...chain].flatMap(m=>stages.get(m));
     // Scope both ordinals and directional prices to the actual machine.
-    // A HIP helper needs no files from the other end of a WAN link.
-    const scoped=stages&&(expertPlan.splits.length||expertPlan.exact)&&cards.some(c=>c.nanoSplit===true)?
-      cards.map(c=>({...c,site:c.box?c.machine.id:'coordinator'})):undefined;
+    // Whole layers still have separate prefill and generation prices when
+    // no participating GPU can share expert work.
+    const scoped=stages&&cards.map(c=>({...c,site:c.box?c.machine.id:'coordinator'}));
     const pricing=scoped&&residentStages(expertPlan,scoped,'nano');
-    if(pinned?.length&&!pricing) return;
+    const split=pricing&&(expertPlan.splits.length||expertPlan.exact)&&cards.some(c=>c.nanoSplit===true);
+    if(pinned?.length&&!split) return;
     const {counts,closest:near}=chooseNanoLayers(scoped??cards,()=>true,i=>cards[i].layerMs??defaultLayerMs,
-      need,pricing??(prices&&{cost:(i,start,count)=>prices[i](start,count)}),previous,less);
+      need,split?pricing:pricing&&{...pricing,split:undefined},previous,less);
     if(!counts&&pinned?.length) return;
     const list=counts??near;
     if(!list) return;
@@ -262,20 +254,21 @@ export function chooseChain({tokens,profile,outputCap=stageCap,rows,draftMode,po
       if(!closest||missing<closest.missing) closest={missing,layerCounts:list,text:short.map(d=>(d.box?'machine '+d.machine:'coordinator')+' '+d.id+' short by '+(-d.spareBytes)+' bytes').join(', ')};
       return;
     }
-    let expertCostMs=stages&&chainPrices(stages,coordinator,chain,counts),expertMoves;
-    if(pricing) {
-      const placed=nanoSplits({devices:scoped.map((c,i)=>({...c,estimatedVramBytes:devices[i].estimatedVramBytes})),
+    let placed;
+    if(split) {
+      placed=nanoSplits({devices:scoped.map((c,i)=>({...c,estimatedVramBytes:devices[i].estimatedVramBytes})),
         layerCounts:counts,stages:pricing,previous,reserved:less});
       if(!placed) return;
-      ({expertCostMs,expertMoves}=placed);
       for(const [i,d] of placed.devices.entries()) if(d.ipcBytes) {
         Object.assign(devices[i],{ipcBytes:d.ipcBytes,estimatedVramBytes:d.estimatedVramBytes,
           spareBytes:devices[i].budgetBytes-d.estimatedVramBytes});
       }
     }
+    const {expertCostMs,expertPrefillMs,expertServiceMs,expertMoves}=placed??residentPrices(pricing,counts);
+    const prices=expertCostMs?{expertCostMs,...(expertPrefillMs&&{expertPrefillMs,expertServiceMs})}:{};
     return {ids:chain.map(m=>m.id),boxes:chain.map(m=>m.cards.map(c=>c.id)),layerCounts:counts,devices,fetch,returnMode:head?'head':'full',
       ...(expertMoves&&{expertMoves}),
-      ...(expertCostMs&&{expertCostMs}),...estimateChain(chain,cards,counts,{...options(),head,expertCostMs})};
+      ...prices,...estimateChain(chain,cards,counts,{...options(),head,...prices})};
   }
   let best=Infinity;
   const same=(a,b)=>a.length===b.length&&a.every((x,i)=>x===b[i]);
@@ -331,8 +324,9 @@ export function reviewChain(options,placement) {
   const plan=chooseChain({...options,coordinator,machines,order:placement.ids,hops:placement.hops,spare:true,previous:placement});
   const from=placement.layerCounts,to=plan.layerCounts;
   const capsChanged=seen.some((c,i)=>c.vramLimitBytes!==placement.devices[i].vramLimitBytes),pressured=seen.some(c=>c.freeBytes<cushion);
-  const stages=plan.expertCostMs&&chainStages(options.expertPlan,options.profile,coordinator,machines);
-  const slowest=(counts,priced)=>Math.max(...(priced??(stages?chainPrices(stages,coordinator,machines,counts):
+  const stages=plan.expertCostMs&&residentStages(options.expertPlan,[coordinator,...machines].flatMap(m=>
+    m.cards.map(c=>({...c,site:m===coordinator?'coordinator':m.id}))),'nano');
+  const slowest=(counts,priced)=>Math.max(...(priced??(stages?residentPeaks(residentPrices(stages,counts)):
     seen.map((c,i)=>(c.layerMs??defaultLayerMs)*counts[i]))));
   const changed=to.some((n,i)=>n!==from[i])||!isDeepStrictEqual(plan.expertMoves,placement.expertMoves);
   const invalid=placement.expertMoves?.length&&(!stages||
@@ -341,7 +335,7 @@ export function reviewChain(options,placement) {
   // Pricing is frozen for the lifetime of this chain. The original stage
   // costs already include any resident suffix and its transfer overhead.
   const reload=changed&&(invalid||capsChanged||pressured||
-    slowest(to,plan.expertCostMs)*(stages?residentKeepRatio:1)<slowest(from,placement.expertMoves&&placement.expertCostMs));
+    slowest(to,residentPeaks(plan))*(stages?residentKeepRatio:1)<slowest(from,placement.expertMoves&&residentPeaks(placement)));
   return {from,to:reload?to:from,reload,reason:!reload?'keep':capsChanged?'limits':pressured?'memory-pressure':'balance',
     freeBytes:seen.map(c=>c.freeBytes),marginBytes:cushion};
 }

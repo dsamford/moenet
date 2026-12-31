@@ -1,8 +1,9 @@
-// One owner keeps its router, state and a prefix of the last routed layer.
-// The helper always owns whole layers as well. No peer opens another file.
+// Each owner keeps its router and state. A helper serves whole layers of
+// its own as well as selected experts. No peer opens another file.
 import {routed} from './network.mjs';
 import {isDeepStrictEqual} from 'node:util';
 import {exactLayout} from './resident-exact.mjs';
+import {residentPeak,residentPeaks,residentPrices} from './resident-experts.mjs';
 import {kernelPolicy} from './expert-pool.mjs';
 import {compatibleNanoPair,nanoExpertBytes,nanoIpcBytes,nanoMargin} from './nano-split.mjs';
 
@@ -27,7 +28,7 @@ export function nanoFixedCosts(cards,plan,reserved=0,partial=false) {
     const first=Math.min(...layers),last=Math.max(...layers);
     return {fits:(start,count)=>start<first&&start+count>=last,
       bytes:priced.deltas[i]+priced.ipc[i]+(priced.ipc[i]?reserve(reserved,i)-nanoIpcBytes:0),
-      ms:priced.costUs[i]/1000};
+      ms:priced.costUs[i]/1000,prefillMs:priced.prefillUs[i]/1000,serviceMs:priced.serviceDeltaUs[i]/1000};
   });
 }
 
@@ -49,7 +50,7 @@ function exactPlacement(devices,layerCounts,plan,reserved) {
     return {...d,estimatedVramBytes,spareBytes:d.budgetBytes-estimatedVramBytes,...(ipcBytes&&{ipcBytes})};
   });
   if(adjusted.some((d,i)=>d.spareBytes<(d.ipcBytes?reserve(reserved,i)-nanoIpcBytes:0))) return;
-  return {devices:adjusted,delta:result.costUs,moves:result.moves};
+  return {devices:adjusted,charge:result,moves:result.moves};
 }
 
 // Auto only. Several cards can share the same helper, so the disjoint
@@ -73,13 +74,13 @@ function exactCuts(cards,stages,cut,vram,reserved) {
       if(i===cards.length-1?end!==n:!choices[i+1][end]?.length) continue;
       const count=end-s,bytes=vram(i,s,count),spare=cards[i].budgetBytes-bytes;
       if(!Number.isFinite(bytes)||spare<0&&(!enabled[i]||spare+relief[end]-relief[s]<reserve(reserved,i))) continue;
-      choices[i][s].push({count,end,bytes,spare,cost:stages.cost(i,s,count)**2});
+      choices[i][s].push({count,end,bytes,spare,peak:residentPeak(stages,i,s,count),cost:stages.cost(i,s,count)});
     }
   }
   // Within a machine the sum of the released bytes is zero. No amount
   // of splitting can repair an aggregate shortfall in this address space.
-  const rank=(a,b)=>a.cost-b.cost||a.short-b.short;
-  let paths=[[{counts:[],needs:[],cost:0,short:0,room:0}]];
+  const rank=(a,b)=>a.peak-b.peak||a.cost-b.cost||a.short-b.short;
+  let paths=[[{counts:[],needs:[],peak:0,cost:0,short:0,room:0}]];
   for(const [i,card] of cards.entries()) {
     const next=[],last=card.site!==cards[i+1]?.site;
     for(const [s,from] of paths.entries()) if(from) for(const choice of choices[i][s]) {
@@ -87,16 +88,28 @@ function exactCuts(cards,stages,cut,vram,reserved) {
         const room=p.room+choice.spare;
         if(last&&room<0) continue;
         (next[choice.end]??=[]).push({counts:[...p.counts,choice.count],needs:[...p.needs,choice.bytes],
-          cost:p.cost+choice.cost,short:p.short+Math.max(0,-choice.spare),room:last?0:room});
+          peak:Math.max(p.peak,choice.peak),cost:p.cost+choice.cost,
+          short:p.short+Math.max(0,-choice.spare),room:last?0:room});
       }
     }
     paths=next.map(group=>group.sort(rank).slice(0,96));
     if(!paths.length) return;
   }
-  for(const {counts,needs} of paths[n]??[]) {
+  // The unsplit ranking cannot see the incoming demand required for
+  // capacity relief. Compare actual loads on a bounded set of feasible
+  // alternatives. Still search the full shortlist for the first fit.
+  let best,feasible=0;
+  for(const {counts,needs,short} of paths[n]??[]) {
     const devices=cards.map((d,i)=>({...d,estimatedVramBytes:needs[i]}));
-    if(exactPlacement(devices,counts,plan,reserved)) return counts;
+    const result=exactPlacement(devices,counts,plan,reserved);
+    if(!result) continue;
+    const priced=residentPrices(stages,counts,result.charge);
+    const candidate={counts,short,peak:Math.max(...residentPeaks(priced)),
+      cost:priced.expertCostMs.reduce((s,v)=>s+v,0)};
+    if(!best||rank(candidate,best)<0) best=candidate;
+    if(++feasible===4) break;
   }
+  return best?.counts;
 }
 
 function slot(card,i,end,need,reserved) {
@@ -154,13 +167,13 @@ function match(slots,stages,previous,retain) {
 // Input estimates are the original whole-layer budgets, never an already
 // adjusted plan. retain revalidates the exact incumbent for hysteresis.
 export function nanoSplits({devices,layerCounts,stages,previous,retain=false,reserved=0}) {
-  const groups=new Map(),expertCostMs=stages.costs(layerCounts),expertMoves=[];
   if(stages.plan?.exact) {
     const result=exactPlacement(devices,layerCounts,stages.plan,reserved);
     if(!result||retain&&!isDeepStrictEqual(previous?.expertMoves??[],result.moves)) return;
-    return {devices:result.devices,expertCostMs:expertCostMs.map((ms,i)=>(Math.round(ms*1000)+result.delta[i])/1000),
+    return {devices:result.devices,...residentPrices(stages,layerCounts,result.charge),
       ...(result.moves.length&&{expertMoves:result.moves})};
   }
+  const groups=new Map(),expertCostMs=stages.costs(layerCounts),expertMoves=[];
   let end=0;
   const adjusted=devices.map((d,i)=>{
     if(!groups.has(d.site)) groups.set(d.site,[]);

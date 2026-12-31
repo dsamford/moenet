@@ -34,13 +34,14 @@ export function validateExpertPlan(plan,model,digest) {
     (plan.links===undefined||Array.isArray(plan.links)&&plan.links.length<=maxLinks));
   const cards=new Map(),seen=new Set();
   for(const c of plan.cards) {
-    requireCost(hasOnly(c,['site','id','us'])&&name(c.site)&&name(c.id)&&
+    requireCost(hasOnly(c,['site','id','us','prefillUs'])&&name(c.site)&&name(c.id)&&
+      (c.prefillUs===undefined||!!plan.exact&&vector(c.prefillUs,size[model],validResidentUs))&&
       vector(c.us,size[model],validResidentUs)&&!cards.has(key(c.site,c.id)));
     cards.set(key(c.site,c.id),c.us);
   }
   for(const list of [plan.splits,plan.links??[]]) for(const c of list) {
     const split=list===plan.splits;
-    requireCost(hasOnly(c,split?['site','from','to','layer','deltaUs']:['site','from','to','us'])&&
+    requireCost(hasOnly(c,split?['site','from','to','layer','deltaUs']:['site','from','to','us','prefillUs'])&&
       name(c.site)&&name(c.from)&&name(c.to)&&c.from!==c.to&&cards.has(key(c.site,c.from))&&cards.has(key(c.site,c.to)));
     if(split) requireCost(Number.isInteger(c.layer)&&c.layer>=1&&c.layer<=size[model]);
     const id=edge(c.site,c.from,c.to)+'/'+(split?c.layer:'handoff');
@@ -49,7 +50,7 @@ export function validateExpertPlan(plan,model,digest) {
     if(split) {
       const base=cards.get(key(c.site,c.from))[c.layer-1];
       requireCost(vector(c.deltaUs,cuts,x=>Number.isSafeInteger(x)&&validResidentUs(base+x)));
-    } else requireCost(validResidentUs(c.us));
+    } else requireCost(validResidentUs(c.us)&&(c.prefillUs===undefined||!!plan.exact&&validResidentUs(c.prefillUs)));
   }
   if(plan.exact!==undefined) {
     requireCost(!plan.splits.length);
@@ -65,25 +66,36 @@ export function residentStages(plan,cards,model) {
   if(data.some(c=>!c)) return;
   // One directed local hand-off per boundary. Never apply a local copy
   // model to a WAN edge, which is already priced by estimatePipeline().
+  function accumulate(us) {
+    const p=[0];
+    for(const n of us) p.push(p.at(-1)+n);
+    return p;
+  }
   const prefix=data.map((c,i)=>{
     const prior=data[i-1];
     const handoff=prior?.site===c.site?plan.links?.find(l=>l.site===c.site&&l.from===prior.id&&l.to===c.id):undefined;
-    const p=[0];
-    for(const n of c.us) p.push(p.at(-1)+n);
-    return {p,extra:handoff?.us??0};
+    const p=accumulate(c.us);
+    return {p,extra:handoff?.us??0,batch:c.prefillUs?accumulate(c.prefillUs):p,
+      copy:handoff?.prefillUs??handoff?.us??0};
   });
   const cost=(i,start,n)=>{
     const {p,extra}=prefix[i];
     return n?(p[start+n]-p[start]+extra)/1000:0;
   };
+  const serviceCost=(i,start,n)=>{
+    const {batch}=prefix[i];
+    return (batch[start+n]-batch[start])/1000;
+  };
+  const prefillCost=(i,start,n)=>serviceCost(i,start,n)+(n?prefix[i].copy/1000:0);
+  const byCut=fn=>counts=>{
+    let start=0;
+    return counts.map((n,i)=>{const v=fn(i,start,n);start+=n;return v;});
+  };
   // Nano prices stay on the coordinator and can cover several machines.
   // Index only on demand so whole-layer searches never scan the split table.
   let splits;
   return {cost,inexact:plan.inexact===true,...(plan.exact&&{plan}),
-    costs(counts) {
-      let start=0;
-      return counts.map((n,i)=>{const v=cost(i,start,n);start+=n;return v;});
-    },
+    costs:byCut(cost),prefillCost,prefillCosts:byCut(prefillCost),serviceCost,serviceCosts:byCut(serviceCost),
     split(i,j,layer,experts) {
       const a=data[i],b=data[j];
       if(!a||!b||a.site!==b.site||!Number.isInteger(layer)||layer<1||layer>size[model]||
@@ -93,4 +105,26 @@ export function residentStages(plan,cards,model) {
       if(delta) return delta[experts/tile-1]/1000;
     }
   };
+}
+
+// A split has two different limits on prefill throughput: the elapsed
+// stage time and the physical GPU's work, including all incoming jobs.
+// Generation has one serial critical path and already waits for helpers.
+export function residentPeak(stages,i,start,count,fixed) {
+  if(!stages.plan?.exact) return stages.cost(i,start,count);
+  return Math.max(stages.prefillCost(i,start,count)+(fixed?.prefillMs??0),
+    stages.serviceCost(i,start,count)+(fixed?.serviceMs??0));
+}
+
+export function residentPrices(stages,counts,charge) {
+  if(!stages) return {};
+  const shifted=(values,delta)=>delta?values.map((ms,i)=>(Math.round(ms*1000)+delta[i])/1000):values;
+  return {expertCostMs:shifted(stages.costs(counts),charge?.costUs),
+    ...(stages.plan?.exact&&{
+      expertPrefillMs:shifted(stages.prefillCosts(counts),charge?.prefillUs),
+      expertServiceMs:shifted(stages.serviceCosts(counts),charge?.serviceDeltaUs)})};
+}
+
+export function residentPeaks({expertCostMs,expertPrefillMs,expertServiceMs}) {
+  return expertPrefillMs?expertPrefillMs.map((ms,i)=>Math.max(ms,expertServiceMs[i])):expertCostMs;
 }

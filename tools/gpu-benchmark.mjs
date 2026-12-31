@@ -1,6 +1,6 @@
 import {isDeepStrictEqual} from 'node:util';
 import {chooseGpuLayout,gpuStageCosts,nanoResidentStages,repriceNanoLayout} from './gpu-plan.mjs';
-import {residentKeepRatio} from '../runtime/wan/resident-experts.mjs';
+import {residentKeepRatio,residentPeaks,residentPrices} from '../runtime/wan/resident-experts.mjs';
 
 // Native durations exclude process startup. Prefill produces the first output.
 // Count whole verification sweeps only so the reported tail never splits a batch.
@@ -70,9 +70,9 @@ export function reviewResident(options,placement) {
   const stages=candidate.expertCostMs&&nanoResidentStages(options,cards);
   const incumbent=placement.expertMoves&&repriceNanoLayout({...options,devices:cards},candidate,placement);
   const invalid=Boolean(placement.expertMoves&&!incumbent);
-  const worst=(layout,costs)=>Math.max(...(stages?(costs??stages.costs(layout)).slice(candidate.windowsRange?0:1):
+  const worst=(layout,plan)=>Math.max(...(stages?residentPeaks(plan??residentPrices(stages,layout)).slice(candidate.windowsRange?0:1):
     gpuStageCosts(cards,layout,Boolean(candidate.windowsRange),options.layers?.localCards)));
-  const better=worst(to,candidate.expertCostMs)*(stages?residentKeepRatio:1)<worst(from,incumbent?.expertCostMs);
+  const better=worst(to,candidate)*(stages?residentKeepRatio:1)<worst(from,incumbent);
   const reload=different&&(invalid||pressured||capsChanged||better);
   return {from,to:reload?to:from,reload,reason:!reload?'keep':capsChanged?'limits':pressured?'memory-pressure':'balance',
     freeBytes:options.devices.map(d=>d.freeBytes),marginBytes:margin};

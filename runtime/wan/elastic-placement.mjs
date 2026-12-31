@@ -44,6 +44,13 @@ function estimate(devices) {
 // The log form keeps the product finite across different time scales.
 const score=(peak,work)=>Math.log(peak)+Math.log(work);
 
+// Compare prefill throughput against serial generation. A helper's incoming
+// jobs can limit throughput, but their elapsed time is already in the owner.
+export function layoutScore(plan,estimate,costs=plan.expertCostMs) {
+  return score(estimate?.batchMs??Math.max(...(plan.expertPrefillMs??costs),...(plan.expertServiceMs??[])),
+    estimate?.roundMs??costs.reduce((n,v)=>n+v,0));
+}
+
 // Every active stage needs one layer. The rest can do no better than
 // the fastest rate. At least one stage gets ceil(layers / stages) layers.
 // A suboptimal bound only costs extra planning, never a missed optimum.
@@ -77,7 +84,9 @@ function priorSplit(plan,options,devices) {
   if(!Array.isArray(counts)||counts.length!==plan.devices.length||counts[0]<first||counts[0]>last||
      plan.devices.some((_,i)=>!Number.isSafeInteger(counts[i])||counts[i]<1)||
      counts.reduce((s,n)=>s+n,0)!==routed.length) return;
-  const {expertMoves,...whole}=plan;
+  // Repricing may return a different move set or just whole layers. Never
+  // retain another cut's prices when comparing against the incumbent.
+  const {expertMoves,expertCostMs,expertPrefillMs,expertServiceMs,...whole}=plan;
   if(!expertMoves&&!previous.expertMoves&&counts.every((n,i)=>n===plan.layerCounts[i])) return plan;
   const incumbent=repriceNanoLayout({...options,devices},plan,previous);
   if(!incumbent) return;
@@ -149,9 +158,8 @@ export function rankGpuSubsets(options,layerCount,place,reprice,limit=maxCards,{
       // Pipeline time cannot be less than the slowest stage, and a serial
       // decode round includes all GPU work. The CPU-only lower bound still
       // applies when adding transport and remote queues.
-      const estimate=estimateCost?.(cards,costs);
-      return {indices,mask,plan,safe,spare,work,estimate,
-        score:score(estimate?.batchMs??Math.max(...costs),estimate?.roundMs??work)};
+      const estimate=estimateCost?.(cards,costs,plan);
+      return {indices,mask,plan,safe,spare,work,estimate,score:layoutScore(plan,estimate,costs)};
     };
     const candidate=evaluate(plan);
     if(same) {
