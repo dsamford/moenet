@@ -66,7 +66,7 @@ test('a Linux coordinator on an NVIDIA card does not map card memory directly',(
 });
 
 test('a HIP worker on Linux sees only its own card and the helper of its split',()=>{
-  const own=(env,backend,index,platform='linux')=>ownCards({PATH:'x',MNB_DEVICE:'65535,'+index,...env},{backend,index},platform);
+  const own=(env,backend,index,platform='linux')=>ownCards({PATH:'x',MNB_DEVICE:'65535,'+index,...env},{backend,index},[],platform);
   assert.deepEqual(own({},'hip',3),{index:0,env:{PATH:'x',MNB_DEVICE:'65535,0',HIP_VISIBLE_DEVICES:'3'}});
   // Owner and helper keep their order, and the helper keeps its PCI address.
   assert.deepEqual(own({MNB_HIP_EXPERT_MOVE:'9,384,1,0000:01:00.0'},'hip',4),
@@ -80,4 +80,17 @@ test('a HIP worker on Linux sees only its own card and the helper of its split',
   }
   assert.equal(own({ROCR_VISIBLE_DEVICES:'2,3'},'hip',1).env.HIP_VISIBLE_DEVICES,'1'); // HIP counts within this list
   assert.throws(()=>own({MNB_HIP_EXPERT_MOVE:'9,384'},'hip',1),/device number/);
+});
+
+test('HIP helpers of expert pools stay visible, for an owner of any maker',()=>{
+  const pool=(index,backend)=>({MNB_DEVICE:'2',MNB_EXPERT_POOL_MOVE:'9,256,'+index+',0000:01:00.0,'+backend+',matrix,0000:02:00.0'});
+  const own=(env,w,helpers)=>{const r=ownCards(env,w,helpers,'linux');return [r.index,r.env.MNB_DEVICE,r.env.HIP_VISIBLE_DEVICES,r.env.MNB_EXPERT_POOL_MOVE?.split(',')[2]];};
+  assert.deepEqual(own(pool(5,'hip'),{backend:'hip',index:2}),[0,'0','2,5','1']);
+  assert.deepEqual(own(pool(0,'cuda'),{backend:'hip',index:2}),[0,'0','2','0']);
+  assert.deepEqual(own(pool(5,'hip'),{backend:'cuda',index:2}),[2,'2','5','0']);
+  assert.deepEqual(own(pool(5,'cuda'),{backend:'sycl',index:2}),[2,'2',undefined,'5']);
+  const listed=[{backend:'hip',index:4,pci:'a'},{backend:'hip',index:0,pci:'b'},{backend:'sycl',index:1,pci:'c'},{backend:'hip',index:4,pci:'a'}];
+  assert.deepEqual(own({MNB_DEVICE:'2'},{backend:'hip',index:2},listed),[1,'1','0,2,4',undefined]);
+  assert.deepEqual(own({MNB_DEVICE:'2'},{backend:'cuda',index:2},listed),[2,'2','0,4',undefined]);
+  assert.throws(()=>own({MNB_DEVICE:'2'},{backend:'hip',index:2},[{backend:'hip',pci:'a'}]),/device number/);
 });

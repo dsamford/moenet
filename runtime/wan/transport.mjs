@@ -214,7 +214,7 @@ function openWorker(owner,model,threads,options) {
     exe=join(gpuBin(),nativeWorker());
   }
   else if(card) Object.assign(env,cardEnvironment(card));
-  const seen=native?ownCards(env,native):{env};
+  const seen=native?ownCards(env,native,binding?.placements):{env};
   const child=childProcess.spawn(exe,args,{env:seen.env,windowsHide:true,stdio:'pipe'});
   if(strictGpu&&env.MOENET_GPU_TIMING)
     console.error('MOENET_GPU_WORKER',JSON.stringify({index,device,blocks,segments:owner.segments,pid:child.pid,

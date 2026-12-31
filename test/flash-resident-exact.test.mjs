@@ -26,7 +26,7 @@ function setup(assignments=fixed) {
     id:'Vulkan'+i,pci:'0000:0'+(i+1)+':00.0',freeBytes:128*GiB,
     worker:{backend,arch,expertIpc:true,expertPoolV1:true,path:'matrix',experts:'int8'}
   }));
-  const workers=devices.map(({worker,id,pci})=>({...worker,id,pci,index:0,expertAdmissionV2:true}));
+  const workers=devices.map(({worker,id,pci})=>({...worker,id,pci,index:0,slots:'0',expertAdmissionV2:true}));
   const sites=[{id:'win',manifestSha256,devices:[{id:'Vulkan0',pci:'0000:01:00.0',freeBytes:128*GiB,
     worker:{backend:'cuda',arch:'sm_120',expertIpc:false}}]},{id:'lab',manifestSha256,devices}];
   const cards=sites.flatMap(s=>s.devices.map(d=>({site:s.id,id:d.id,us:Array(36).fill(1000)})));

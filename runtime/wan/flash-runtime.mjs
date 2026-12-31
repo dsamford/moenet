@@ -206,7 +206,8 @@ export function flashStageSpec(plan,session,d,workers,manifest,dir,threads=2) {
   if(session.rollback===7) env.MOENET_GPU_DRAFTS='7';
   if(d.tail) Object.assign(env,{MOENET_TAIL_GGUF:join(dir,manifest.tail.file),MOENET_RETURN_HEAD:'1'});
   // `index` is the card's number among those that the worker sees.
-  return {w,...ownCards(env,w),blocks,placed:exact?.placements??placed,args:[paths[0],w.id,String(threads),blocks.join(','),...paths.slice(1)]};
+  const helpers=[exact?.placements??placed??[]].flat().map(p=>({...p,index:workers.find(v=>v.backend===p.backend&&v.pci===p.pci)?.index}));
+  return {w,...ownCards(env,w,helpers),blocks,placed:exact?.placements??placed,args:[paths[0],w.id,String(threads),blocks.join(','),...paths.slice(1)]};
 }
 
 // `offered` are the hand-offs that the worker may accept. Returns the ones it does.
