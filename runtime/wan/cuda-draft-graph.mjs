@@ -71,7 +71,7 @@ void moenet_draft_project(int, cudaStream_t, const int *, const float *, void *,
 static bool moenet_q8_pair_ok(const ggml_tensor * op) {
     const auto * ids=op->src[0], * h=op->src[1];
     return ids && h && ids->type==GGML_TYPE_I32 && h->type==GGML_TYPE_F32 &&
-        op->type==GGML_TYPE_F32 && op->ne[0]==moenet_draft_width() && ggml_nrows(op)>=1 && ggml_nrows(op)<=16 &&
+        op->type==GGML_TYPE_F32 && op->ne[0]==moenet_draft_width() && ggml_nrows(op)>=1 && ggml_nrows(op)<=256 &&
         ggml_nelements(ids)==ggml_nrows(op) && ggml_are_same_shape(h,op) &&
         ggml_is_contiguous(ids) && ggml_is_contiguous(h) && ggml_is_contiguous(op);
 }
@@ -137,7 +137,13 @@ export async function patchDraftCuda(root,flash=false) {
     const former=file==='internal-ops.cu'?
       after.replace('int moenet_draft_width() noexcept;\n','').replaceAll('moenet_draft_width()','3072'):
       after.replace(/    if\(MOENET_FLASH\)\n.*\n    endif\(\)\n/,'');
-    const raw=old.replace(old.includes(after)?after:former,before);
+    // A parked build may still contain the 16-row input dispatch.
+    // Undo only a known patch, then require the pristine upstream digest.
+    const candidates=[after,former];
+    if(file==='internal-ops.cu') for(const patch of [after,former])
+      candidates.push(patch.replace('ggml_nrows(op)<=256','ggml_nrows(op)<=16'));
+    const applied=candidates.find(patch=>old.includes(patch));
+    const raw=applied?old.replace(applied,before):old;
     if(createHash('sha256').update(raw).digest('hex')!==hash) throw Error('Unexpected b13735 CUDA source '+file);
     const next=before?raw.replace(before,after):raw+after;
     if(old!==next) await writeFile(url,next);

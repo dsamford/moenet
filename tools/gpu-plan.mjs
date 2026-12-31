@@ -7,7 +7,9 @@ import {batchRows,defaultRows,largestRows,maxRows,maxGpuDraft} from '../runtime/
 import {legacyPipeline,pipelineDepth} from '../runtime/wan/lanes.mjs';
 import {helloBytes} from '../runtime/wan/chain-protocol.mjs';
 import {evenCounts,layerFile,layerLayout,maxBoxes,maxCards} from '../runtime/wan/layer-files.mjs';
+import {joinScope} from '../runtime/wan/prefill-capacity.mjs';
 import {mtp} from '../runtime/wan/decoder.mjs';
+import {coordinatorScratchBytes,cudaPrefillRows} from '../runtime/wan/cuda-coordinator.mjs';
 import {decoderChoice} from '../runtime/wan/gpu-experiment.mjs';
 import {automaticCosts} from '../runtime/wan/automatic-costs.mjs';
 import {runtimeReserve} from '../runtime/wan/gpu-cards.mjs';
@@ -60,17 +62,19 @@ const spineStates=returnHead=>returnHead?3:5;
 const recurrentState=(maxDraft,ahead)=>(2343168+(maxDraft-3)*141888)*(ahead?4:1);
 const scoreBuffer=(context,rows)=>context*rows*16*4;
 
+export function nanoDecoderReserve(plan,g,returnHead) {
+  const model=gpuModel(plan.profile);
+  return model.files[0][0]+model.head.bytes+g.headStateBytes+
+    spineStates(returnHead)*recurrentState(plan.maxDraft,plan.draftMode==='ahead')+
+    scoreBuffer(plan.context,plan.prefillRows);
+}
+
 // A segment reports only its own buffers. Preserve the same runtime,
 // coordinator, head and draft allowances as the admission estimate when
 // reconciling those reports against the device's launch budget.
 export function nanoSegmentLimit(plan,g,worker,returnHead,budget) {
   let available=budget-runtimeReserve(worker)-(g.draftScratchBytes??0);
-  if(g.index===0) {
-    const model=gpuModel(plan.profile);
-    available-=model.files[0][0]+model.head.bytes+g.headStateBytes+
-      spineStates(returnHead)*recurrentState(plan.maxDraft,plan.draftMode==='ahead')+
-      scoreBuffer(plan.context,plan.prefillRows);
-  }
+  if(g.index===0) available-=nanoDecoderReserve(plan,g,returnHead);
   return available;
 }
 
@@ -105,14 +109,17 @@ export function gpuBudget(index,{segments,blocks},context,model,weights,prefillR
   // The native draft nodes replace the sidecar's Q8 weights in place in
   // the budget. Allow for projections, staging and CUDA graph allocations
   // once on the coordinator, before scoring *each* possible cut.
-  const draftScratchBytes=windows && native && process.env.MOENET_COORDINATOR==='cuda' &&
-    process.env.MOENET_CUDA_DRAFT!=='ggml'?96*2**20:0;
+  const cuda=windows&&native&&process.env.MOENET_COORDINATOR==='cuda';
+  const wideScratchBytes=cuda?coordinatorScratchBytes('nano',context,cudaPrefillRows()):0;
+  // The pinned spine and MTP sizes already include both BF16 embeddings
+  // for mxfp4-q8. This reserve covers temporary allocations only.
+  const draftScratchBytes=(cuda&&process.env.MOENET_CUDA_DRAFT!=='ggml'?96*2**20:0)+wideScratchBytes;
   const runtimeBytes=(native===true?nativeRuntimeBytes:native||0)+draftScratchBytes;
   const nominalVramBytes=32*2**30;
   return {
     index,segments,routedBlocks:blocks,
     nominalVramBytes,weightFileBytes,targetStateBytes,headStateBytes,estimatedWeightAndStateBytes,
-    ...(draftScratchBytes&&{draftScratchBytes}),
+    ...(draftScratchBytes&&{draftScratchBytes}),...(wideScratchBytes&&{wideScratchBytes}),
     remainingBeforeScratchBytes:nominalVramBytes-estimatedWeightAndStateBytes,
     oneScoreMatrixPerGraphBytes,...(native&&{runtimeBytes}),estimatedVramBytes:estimatedWeightAndStateBytes+oneScoreMatrixPerGraphBytes+runtimeBytes
   };
@@ -183,9 +190,9 @@ export function nanoVerifyRows(draftMode,policy) {
 
 // The rollback window stays fixed in a resident session. The draft
 // policy can change between requests, even for the same loaded route.
-export function nanoCalibration(history,sites,{profile,digest,rows,tokens,draftMode,policy},options) {
+export function nanoCalibration(history,sites,{profile,digest,rows,tokens,draftMode,policy,prefill,depth},options) {
   const scope=p=>{
-    return {model:'nano',digest,profile,rows,verifyRows:nanoVerifyRows(draftMode,p),
+    return {model:'nano',digest,profile,rows,...joinScope(rows,depth,prefill),verifyRows:nanoVerifyRows(draftMode,p),
       draftMode,draft:p??draftMode,context:Math.ceil(Math.log2(Math.max(1,tokens)))};
   };
   return {
@@ -630,7 +637,7 @@ export function siteConfig(config,tokens=full,outputCap=stageCap,{rows,depth=leg
   const context=stageContext(tokens,outputCap);
   const prefillRows=plannedRows(rows,context);
   const deep=gpuDraftSelection(draftMode).draftMode!=='fixed';
-  pipelineDepth(depth);
+  pipelineDepth(depth,prefillRows);
   if(!config||!['windows','linux'].includes(config.site)) throw Error('Expected a windows or linux site');
   const {site,tls,windowsDevice,linuxDevices,network}=config;
   const windows=site==='windows';

@@ -67,7 +67,7 @@ test('Flash suffix pricing can choose disjoint endpoints beyond an integer mask'
   assert.deepEqual(plan.expertMoves.map(m=>[m.from,m.to,m.experts]),[['s1/Vulkan32','s1/Vulkan34',32]]);
 });
 
-test('a large Flash assignment is negotiated and checked by all four enrolled workers',{timeout:20000},async t=>{
+for(const extended of [false,true]) test('four enrolled Flash workers check a large assignment, extended window '+extended,{timeout:20000},async t=>{
   const sites=hosts([32,32,32,32],11);
   for(const {devices} of sites) for(const d of devices) d.totalBytes=d.vramLimitBytes=d.freeBytes;
   const cards=sites.flatMap(s=>s.devices.map(d=>({site:s.id,id:d.id,us:Array(36).fill(1000000)})));
@@ -77,7 +77,7 @@ test('a large Flash assignment is negotiated and checked by all four enrolled wo
   // synthetic hardware, and a stand-in for credential verification.
   const beat=Buffer.from('HB01............'),verified=new Set();
   const {put,get,flashWorker,flashServer}=registrationFrames(beat),service=flashServer();
-  const discovery=flashDiscovery({put:service.put,get,beat,log(){},busy:()=>false,pricing:{plan:expertPlan,bindings:cards}});
+  const discovery=flashDiscovery({offerWindow:()=>({v:1,rows:1024}),pipelineLimit:async()=>128,put:service.put,get,beat,log(){},busy:()=>false,pricing:{plan:expertPlan,bindings:cards}});
   const desk=flashDesk({put,get,beat,offer:service.offer(discovery.offer),prove(_,id){verified.add(id);}});
   const offers=[],assignments=[],ready=[];
   for(const inventory of sites.slice(1)) {
@@ -85,19 +85,50 @@ test('a large Flash assignment is negotiated and checked by all four enrolled wo
     t.after(()=>{a.destroy();b.destroy();});
     const started=Promise.withResolvers();
     const config={site:id,coordinator:false,maxContext:1048576,manifestSha256};
-    const task=receiveFlashAssignment({config,id,...link,...flashWorker(link),inventory,state:tmpdir(),
+    const task=receiveFlashAssignment({offerWindow:()=>({v:1,rows:id===sites[2].id?384:1024}),config,id,...link,...flashWorker(link),inventory,state:tmpdir(),
       probe:async()=>({snapshot:inventory}),beat,log:()=>started.resolve()});
     assignments.push(task);
     offers.push(desk.worker(a,reader(a)));
     ready.push(started.promise);
   }
-  const trial={context:1048576,epoch:1,pipeline:12,include:sites.slice(1).map(s=>s.id)};
-  const run=Promise.all(ready).then(()=>discovery.assign(trial,{},sites[0],{}));
+  const trial={context:1048576,epoch:1,pipeline:extended?'auto':12,include:sites.slice(1).map(s=>s.id)};
+  const run=Promise.all(ready).then(()=>discovery.assign(trial,extended?{decoderBin:'fixture'}:{},sites[0],{}));
   const [{route,session},approved]=await Promise.all([run,Promise.all(assignments),Promise.all(offers)]);
   assert.equal(verified.size,4);
+  assert.equal(session.prefill,extended?1:undefined);
+  if(extended) assert.equal(session.pipeline*session.rows,384);
+  else assert.equal(session.pipeline,12);
   assert.ok(Buffer.byteLength(JSON.stringify(route))>65536);
   assert.ok(approved.every(r=>r.fingerprint===session.fingerprint));
   assert.equal(approved.length,4);
+});
+
+test('an idle site with no queue memory stays enrolled without blocking automatic Flash',async t=>{
+  const [home,ready,low]=hosts([8,1],48),messages=new Map(),sockets=new Map();
+  const discovery=flashDiscovery({beat:Buffer.alloc(16),log(){},busy:()=>false,
+    put:async(socket,msg)=>messages.set(socket,msg),
+    get:async socket=>{
+      const msg=messages.get(socket),inventory=sockets.get(socket);
+      if(msg.op==='refresh') return {inventory,prefill:{v:1,rows:inventory===low?0:1024}};
+      assert.equal(inventory,ready);
+      assert.equal(msg.op,'assign');
+      return {accepted:msg.fingerprint};
+    }});
+  const offers=[ready,low].map(inventory=>{
+    const [a,b]=duplexPair();
+    t.after(()=>{a.destroy();b.destroy();});
+    sockets.set(a,inventory);
+    return discovery.offer(a,a,{id:inventory.id,inventory});
+  });
+  const trial={context:32768,epoch:1,links:{[low.id]:{rttMs:42}}};
+  await assert.rejects(discovery.assign({...trial,include:[ready.id,low.id]},{},home,{}),/required Flash site/);
+  const {session}=await discovery.assign(trial,{},home,{});
+  assert.deepEqual(session.sites.map(s=>s.id),[home.id,ready.id]);
+  assert.equal(session.pipeline,16);
+  assert.equal(session.prefill,undefined);
+  assert.equal(discovery.has(low.id),true);
+  discovery.drop(low.id);
+  await Promise.all(offers);
 });
 
 test('Flash large capacity rescue rechecks actual same-host budgets',()=>{

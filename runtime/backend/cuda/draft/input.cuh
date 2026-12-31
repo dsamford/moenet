@@ -6,12 +6,17 @@
 
 namespace mnc::draft {
 namespace detail {
+inline const mnb::Gguf::Tensor &embedding_tensor(const mnb::Gguf &g) {
+    const auto found = g.tensors.find("token_embd.weight");
+    const auto type = found != g.tensors.end() && found->second.type == MNB_BF16 ? MNB_BF16 : MNB_Q8_0;
+    return tensor(g, "token_embd.weight", type, hidden_width, vocabulary);
+}
 // One CTA per token and source. The token embedding and hidden state have
 // independent normalization denominators and affine weights. The input to
 // nextn.eh_proj is contiguous [E | H] per row.
 template<class Token>
 __global__ void pair_norm(const Token *tokens, const float *carry, const uint8_t *embedding,
-                          const float *enorm, const float *hnorm, float eps, float *paired) {
+                          bool bf16, const float *enorm, const float *hnorm, float eps, float *paired) {
     const int row = blockIdx.x / 2, source = blockIdx.x & 1, lane = threadIdx.x;
     int id;
     if constexpr (std::is_same_v<Token, Choice>) id = tokens[row].token;
@@ -24,8 +29,11 @@ __global__ void pair_norm(const Token *tokens, const float *carry, const uint8_t
         float value;
         if (source) value = carry[row * hidden_width + k];
         else if (!valid) value = CUDART_NAN_F;
-        else {
-            const uint8_t *b = embedding + (id * groups + k / 32) * 34;
+        else if (bf16) {
+            // Flash's BF16 table exceeds 2 GiB. Keep offsets wide.
+            value = bf16_bits(reinterpret_cast<const uint16_t *>(embedding)[size_t(id) * hidden_width + k]);
+        } else {
+            const uint8_t *b = embedding + (size_t(id) * groups + k / 32) * 34;
             value = half_bits(b[0] | (b[1] << 8)) * float(int8_t(b[2+(k & 31)]));
         }
         values[i] = value;
@@ -48,7 +56,8 @@ __global__ void pair_norm(const Token *tokens, const float *carry, const uint8_t
 class InputProjection {
     const int capacity;
     const float epsilon;
-    detail::Projection<2 * hidden_width, hidden_width> matrix;
+    const bool bf16;
+    detail::Projection<2 * hidden_width, hidden_width, detail::max_input_rows> matrix;
     detail::Device<uint8_t> embedding;
     detail::Device<float> enorm, hnorm, pair;
     static float read_epsilon(const mnb::Gguf &g) {
@@ -56,13 +65,11 @@ class InputProjection {
         if (!(value > 0.f) || !std::isfinite(value)) throw std::runtime_error("invalid Nano RMS epsilon");
         return value;
     }
-public:
-    explicit InputProjection(const mnb::Gguf &g, int max_rows = 16)
-        : capacity(detail::limit(max_rows)), epsilon(read_epsilon(g)),
+    InputProjection(const mnb::Gguf &g, const mnb::Gguf::Tensor &e, int max_rows)
+        : capacity(detail::limit(max_rows, detail::max_input_rows)), epsilon(read_epsilon(g)), bf16(e.type == MNB_BF16),
           matrix(g, nextn("eh_proj.weight").c_str(), capacity),
-          embedding(size_t(vocabulary) * detail::groups * 34),
+          embedding(size_t(e.bytes)),
           enorm(hidden_width), hnorm(hidden_width), pair(capacity * 2 * hidden_width) {
-        const auto &e = detail::tensor(g, "token_embd.weight", MNB_Q8_0, hidden_width, vocabulary);
         const auto &a = detail::tensor(g, nextn("enorm.weight").c_str(), MNB_F32, hidden_width, 1);
         const auto &b = detail::tensor(g, nextn("hnorm.weight").c_str(), MNB_F32, hidden_width, 1);
         detail::check(cudaMemcpy(embedding.p, e.data, e.bytes, cudaMemcpyHostToDevice), "upload MTP embeddings");
@@ -70,6 +77,9 @@ public:
         detail::check(cudaMemcpy(hnorm.p, b.data, b.bytes, cudaMemcpyHostToDevice), "upload MTP hidden norm");
         detail::check(cudaStreamSynchronize(nullptr), "finish MTP inputs");
     }
+public:
+    explicit InputProjection(const mnb::Gguf &g, int max_rows = 16)
+        : InputProjection(g, detail::embedding_tensor(g), max_rows) {}
     const float *normalized() const { return pair.p; }
     const float *hidden() const { return matrix.output(); }
     // Invalid token IDs are never dereferenced and poison just their own
@@ -81,7 +91,7 @@ public:
         if (!device_tokens || !device_carry || rows < 1 || rows > capacity)
             throw std::runtime_error("invalid MTP input batch");
         detail::pair_norm<<<2 * rows, detail::threads, 0, stream>>>(
-            device_tokens, device_carry, embedding.p, enorm.p, hnorm.p, epsilon, pair.p);
+            device_tokens, device_carry, embedding.p, bf16, enorm.p, hnorm.p, epsilon, pair.p);
         detail::check(cudaGetLastError(), "MTP token and carry normalization");
         matrix.project(pair.p, rows, stream, destination);
     }

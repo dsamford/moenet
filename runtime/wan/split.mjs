@@ -25,7 +25,7 @@ const layouts = {
   21:[256,110], 22:[256,82], 23:[256,136], 29:[256,56], 30:[1,2], 39:[32,17]
 };
 
-export function parseHeader(fd, size) {
+export function parseHeader(fd, size, {mtp=false}={}) {
   let data=Buffer.alloc(0), pos=0;
   function take(n) {
     const start=pos;
@@ -95,7 +95,9 @@ export function parseHeader(fd, size) {
     if(!Number.isSafeInteger(bytes) || offset!==cursor) throw Error('Invalid GGUF tensor span '+name);
     const match=/^blk\.(\d+)\.ffn_(up|down)_exps\.weight$/.exec(name);
     if(!match && name.includes('_exps.')) throw Error('Unsupported auxiliary expert tensor '+name);
-    if(match && (!routed.includes(+match[1]) || dims.length<3 || (dims[3]??1)!==1))
+    // Only the standalone MTP sidecar has routed block 40. Never accept
+    // that block in a normal target or segment split.
+    if(match && ((mtp?match[1]!=='40':!routed.includes(+match[1])) || dims.length<3 || (dims[3]??1)!==1))
       throw Error('Invalid Nano expert shape or layer '+name);
     const span=align(bytes,a);
     tensors.push({name,start,end:pos,offset,span,dims,block:match?Number(match[1]):null});
