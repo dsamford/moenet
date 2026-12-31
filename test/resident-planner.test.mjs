@@ -91,6 +91,28 @@ test('both HIP geometries account for exact host traffic on misses and dispatch 
   }
 });
 
+test('live roster prices helper-only pool copies without changing legacy HIP traffic or the plan schema',()=>{
+  for(const [model,block,digest,latent] of [['nano',routed[0],nano,768],['flash',flashRouted[0],sha,1536]]) {
+    const config={...settings,modelSha256:digest,links:[{...link,bandwidthGBps:.004}]};
+    const poolSplits=[],plan=compileResidentPlan(model,config,[snapshot(model,[block])],[],poolSplits);
+    const source={plan,bindings:config.cards,poolSplits};
+    const hardware=structuredClone(lab);
+    const [a,b]=hardware.devices.map(d=>Object.assign(d.worker,{path:'matrix',expertPoolV1:true,experts:'int8'}));
+    const live=()=>priceRoster(source,digest,[owner,hardware]);
+    assert.deepEqual(live().splits,plan.splits);
+    for(const [backend,arch] of [['sycl','bmg'],['cuda','sm_120'],['hip','gfx906']]) {
+      Object.assign(b,{backend,arch});
+      const priced=live();
+      assert.equal(priced.splits.length,1);
+      assert.equal(priced.splits[0].deltaUs[0],4*(latent+10));
+      assert.equal(plan.splits[0].deltaUs[7]-priced.splits[0].deltaUs[7],4*(5*(2+3*latent)-10));
+      assert.ok(!('poolSplits' in priced));
+    }
+    a.expertPoolV1=false;
+    assert.deepEqual(live().splits,plan.splits);
+  }
+});
+
 test('Nano prices only observed widths and local directed suffixes, including the final routed layer',()=>{
   const p=snapshot('nano',[routed[0],routed.at(-1)]);
   const config={...settings,modelSha256:nano};

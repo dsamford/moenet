@@ -6,7 +6,7 @@ import {tmpdir} from 'node:os';
 import {join} from 'node:path';
 import {fileURLToPath} from 'node:url';
 
-test('native Nano HIP suffix checks geometry, mapped weights and helper identity before dispatch',t=>{
+test('native HIP and mixed expert suffixes check geometry, mapped weights, pool ABI and helper identity',t=>{
   const win=process.platform==='win32',compiler=process.env.CXX||(win?'cl.exe':'c++');
   if(spawnSync(compiler,[win?'/?':'--version'],{windowsHide:true}).error?.code==='ENOENT')
     return t.skip('Needs a C++17 compiler');
@@ -20,13 +20,90 @@ test('native Nano HIP suffix checks geometry, mapped weights and helper identity
   writeFileSync(join(cwd,'empty.gguf'),header);
   writeFileSync(join(cwd,'test.cpp'),`
 #include "host/flash.hpp"
+#include "host/expert-pool.hpp"
 #include "../wan/segment-context.hpp"
 #include <cassert>
 using namespace mnb;
 using namespace moenet_native;
 template<class F> void fails(F f) {try {f();assert(false);} catch(const std::runtime_error &) {}}
 
+// Use no dynamic libraries or GPU. Exercise the host side of the actual
+// owner/helper ABI including rebasing and scattering non-contiguous jobs.
+void test_pool() {
+    const auto parse=[](const std::string &line){return pool_move(line,9,12,routed);};
+    const auto choice=parse("10,384,0,0000:44:00.0,sycl,matrix,0000:33:00.0");
+    assert(choice.owner=="0000:33:00.0" && choice.move.pci=="0000:44:00.0" && choice.move.target==0);
+    assert(choice.path=="matrix" && choice.backend=="sycl");
+    assert(pool_move("11,256,0,0000:44:00.0,cuda,dot,0000:33:00.0",9,12,flash_blocks).move.first==256);
+    assert(parse("10,32,1,0000:44:00.0,hip,dot-wave,0000:33:00.0").move.first==32);
+    for(const char *bad: {"","sycl,matrix","sycl,matrix,0000:44:00.0","sycl,matrix,0000:33:00.8",
+                          "sycl,dot,0000:33:00.0","cuda,dot-wave,0000:33:00.0","cpu,matrix,0000:33:00.0"})
+        fails([&]{parse(std::string("10,384,0,0000:44:00.0,")+bad);});
+    fails([&]{pool_move("10,384,0,0000:44:00.0,sycl,matrix,0000:33:00.0",9,12,flash_blocks);});
+    fails([&]{parse("10,383,0,0000:44:00.0,sycl,matrix,0000:33:00.0");});
+
+    Library lib(""); // empty name skips dlopen
+    lib.backend_name=[](){return "sycl";};
+    lib.open=[](const mnb_open_options *,mnb_device **){return 0;};
+    lib.close=[](mnb_device *){};
+    lib.device_location=[](int,char *,size_t){return 0;};
+    lib.last_error=[](mnb_device *){return "helper failed";};
+    lib.pool_create_v1=[](mnb_device *,const mnb_pool_desc *spec,mnb_pool **){
+        assert(spec->struct_size==sizeof(*spec) && spec->latent==2 && spec->max_jobs==4);
+        return 0;
+    };
+    lib.pool_destroy_v1=[](mnb_pool *){};
+    lib.pool_memory_v1=[](mnb_pool *,mnb_memory *){return 0;};
+    lib.pool_tensor_v1=[](mnb_pool *,const mnb_tensor *,const uint32_t *,uint32_t){return 0;};
+    lib.pool_start_v1=[](mnb_pool *,int32_t block,const mnb_pool_job *jobs,uint32_t n,const float *){
+        assert(block==10 && n==2 && jobs[0].row==0 && jobs[0].slot==127 && jobs[1].row==1 && jobs[1].slot==0);
+        return 0;
+    };
+    lib.pool_finish_v1=[](mnb_pool *,const float **products,mnb_pool_times *){
+        static const float result[]={11,12,13,14};
+        *products=result;
+        return 0;
+    };
+    static mnb_helpers hooks{};
+    assert(!pool_capable(lib)); // helper ABI without the owner's hook
+    lib.place_experts_v1=[](mnb_segment *,int32_t block,const int32_t *slots,const mnb_helpers *calls){
+        assert(block==10);
+        for(int i=0;i<512;i++) assert(slots[i]==(i<384?i:-1));
+        hooks=*calls;
+        return 0;
+    };
+    assert(pool_capable(lib));
+    Library own=lib;
+    own.backend_name=[](){return "cuda";};
+    own.device_location=nullptr;
+    assert(!pool_capable(own));
+    own.device_location=lib.device_location;
+    Session primary(own,0,"matrix",1);
+    ResidentPool pool;
+    pool.session=std::make_unique<Session>(lib,0,"matrix",1);
+    mnb_segment_desc spec{};
+    spec.latent=2; spec.max_rows=2; spec.experts_used=2; spec.experts=512;
+    pool.install(primary,spec,10,384,choice.move.pci);
+    const float latent[]={1,2,3,4};
+    int32_t ids[]={0,511,384,383}, order[2]{};
+    float out[4]{};
+    assert(hooks.start(hooks.context,10,2,ids,latent)==2);
+    assert(hooks.finish(hooks.context,order,out)==2);
+    assert(order[0]==1 && order[1]==2 && out[0]==11 && out[3]==14);
+    assert(hooks.start(hooks.context,9,2,ids,latent)<0);
+    ids[1]=512;
+    assert(hooks.start(hooks.context,10,2,ids,latent)<0);
+    ids[1]=1;
+    assert(hooks.start(hooks.context,10,1,ids,latent)==0);
+    assert(hooks.finish(hooks.context,order,out)==0);
+    ids[1]=511;
+    lib.pool_finish_v1=[](mnb_pool *,const float **,mnb_pool_times *){return 1;};
+    assert(hooks.start(hooks.context,10,2,ids,latent)==2);
+    assert(hooks.finish(hooks.context,order,out)<0 && pool.helpers.error.find("helper failed")!=std::string::npos);
+}
+
 int main() {
+    test_pool();
     const auto parse=[](const std::string &line){return expert_move(line,9,12,routed);};
     const auto move=parse("10,384,1,0000:44:00.0");
     assert(move.block==10 && move.first==384 && move.target==1 && move.pci=="0000:44:00.0");
@@ -107,7 +184,7 @@ int main() {
 }`);
   const exe=join(cwd,win?'test.exe':'test');
   const flags=win?['/nologo','/std:c++17','/EHsc','/I'+include,'test.cpp']:
-    ['-std=c++17','-Wall','-Wextra','-I'+include,'test.cpp','-o',exe];
+    ['-std=c++17','-Wall','-Wextra','-I'+include,'test.cpp','-o',exe,...(process.platform==='linux'?['-ldl']:[])];
   for(const [bin,args] of [[compiler,flags],[exe,[]]]) {
     const r=spawnSync(bin,args,{cwd,encoding:'utf8',windowsHide:true,timeout:60000});
     assert.ifError(r.error);

@@ -1,6 +1,6 @@
 # Nano and Flash expert routing experiment
 
-The model's router remains authoritative. Counting alone leaves weight placement unchanged. An optional coordinator policy uses the measured workload to place whole layers and, where supported, a suffix of Flash experts on another local HIP device. [Coordinator totals](expert-coordinator.md) require local operator opt-in. Detailed profiles stay on the host unless an operator supplies them privately to the planner.
+The model's router remains authoritative. Counting alone leaves weight placement unchanged. An optional coordinator policy uses the measured workload to place whole layers and, where supported, a suffix of Nano or Flash experts on another local HIP, CUDA or Intel SYCL device. [Coordinator totals](expert-coordinator.md) require local operator opt-in. Detailed profiles stay on the host unless an operator supplies them privately to the planner.
 
 ## Placement before inference
 

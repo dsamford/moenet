@@ -1,9 +1,11 @@
 // Nano uses the same native suffix binding as Flash. Only the enrolled host
-// resolves a logical worker to a HIP ordinal and PCI address. Never accept
+// resolves a logical worker to a native ordinal and PCI address. Never accept
 // either of those (or a byte allowance) from a remote coordinator.
 import {gpuModel,nativeExperts} from './gpu-model.mjs';
 import {pciAddress} from './gpu-memory.mjs';
 import {routed} from './network.mjs';
+import {poolMove,poolPair,poolWorker} from './expert-pool.mjs';
+export {poolSource as nanoWorkerSource} from './expert-pool.mjs';
 
 export const nanoExpertBytes=2*768*4096*17/32;
 export const nanoIpcBytes=16*2**20;
@@ -12,25 +14,18 @@ const validId=id=>typeof id==='string'&&/^Vulkan(0|[1-9]\d{0,4})$/.test(id)&&+id
 const eligible=w=>w?.backend==='hip'&&w.experts==='int8'&&typeof w.arch==='string'&&w.arch.trim()&&
   ['matrix','dot','dot-wave','baseline'].includes(w.path);
 
+const directHip=(a,b)=>eligible(a)&&eligible(b)&&a.arch===b.arch&&a.path===b.path;
 export function compatibleNanoPair(a,b) {
   return a.nanoSplit===true&&b.nanoSplit===true&&typeof a.site==='string'&&a.site.length>0&&a.site===b.site&&
-    validId(a.id)&&validId(b.id)&&a.id!==b.id&&!!eligible(a.worker)&&!!eligible(b.worker)&&
-    a.worker.arch===b.worker.arch&&a.worker.path===b.worker.path;
+    validId(a.id)&&validId(b.id)&&a.id!==b.id&&
+    (directHip(a.worker,b.worker)||poolPair(a.worker,b.worker));
 }
 
 // Only advertise the concurrent path we actually priced. A host without
 // the matching binary and HIP library continues offering ordinary layers.
 export function offersNanoSplit(worker,source=process.env) {
-  return source.MOENET_EXPERT_OVERLAP==='1'&&worker?.nanoExpertSplit===true&&!!eligible(worker);
-}
-
-// The local operator enables overlap for the host. On a mixed Nano host
-// only the HIP/CUDA workers can execute it. Preserve profile options on
-// the other workers and the usual error on an unsupported-only host.
-export function nanoWorkerSource(worker,splitHost,source=process.env) {
-  if(splitHost&&source.MOENET_EXPERT_OVERLAP==='1'&&['sycl','metal'].includes(worker.backend))
-    return {...source,MOENET_EXPERT_OVERLAP:'0'};
-  return source;
+  return source.MOENET_EXPERT_OVERLAP==='1'&&
+    ((worker?.nanoExpertSplit===true&&!!eligible(worker))||poolWorker(worker));
 }
 
 // One scoped envelope for one host, even when several hosts have Vulkan0.
@@ -68,7 +63,7 @@ export function bindNanoSplits(plan,site,role,assignment,source=process.env) {
     requireSplit(budget&&Number.isInteger(worker.index)&&worker.index>=0&&worker.index<65535&&
       worker.pci&&pciAddress(worker.pci)===worker.pci&&!worker.pci.startsWith('metal:')&&
       !Object.values(site.natives).some(w=>w!==worker&&
-        (pciAddress(w.pci)===worker.pci||w.backend==='hip'&&w.index===worker.index)));
+        (pciAddress(w.pci)===worker.pci||w.backend===worker.backend&&w.index===worker.index)));
     return {id,site:role,nanoSplit:true,owner,worker,budget};
   }
   for(const m of assignment.moves) {
@@ -88,8 +83,10 @@ export function bindNanoSplits(plan,site,role,assignment,source=process.env) {
       g.estimatedVramBytes+=change+nanoIpcBytes;
       local.estimatedVramBytes+=nanoIpcBytes;
     }
+    const direct=directHip(a.worker,b.worker)&&a.worker.nanoExpertSplit&&b.worker.nanoExpertSplit;
     bindings.set(a.id,{index:a.owner.index,to:b.owner.index,layer,block,firstExpert,bytes,
-      move:[block,firstExpert,b.worker.index,b.worker.pci].join(',')});
+      ...(direct?{move:[block,firstExpert,b.worker.index,b.worker.pci].join(',')}:
+        {pool:true,move:poolMove(block,firstExpert,b.worker,a.worker)})});
     bindings.set(b.id,{index:b.owner.index});
   }
   return bindings;

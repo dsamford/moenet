@@ -204,7 +204,7 @@ function openWorker(owner,model,threads,options) {
     if(!strictGpu||interop||lab) throw Error('A native backend requires a strict GPU worker');
     const source=nanoWorkerSource(native,options.nanoSplitHost);
     Object.assign(env,nativeVariables(native),expertEnvironment(native,source,owner.promptTokens,options.modelSha256));
-    if(binding?.move) env.MNB_HIP_EXPERT_MOVE=binding.move;
+    if(binding?.move) env[binding.pool?'MNB_EXPERT_POOL_MOVE':'MNB_HIP_EXPERT_MOVE']=binding.move;
     // A standalone or legacy launch cannot reliably distinguish its first
     // position-zero batch from a short warm-up. Preserve local counters
     // using the native position-based mode when there is no report.

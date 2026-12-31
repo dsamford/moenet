@@ -230,6 +230,43 @@ MNB_EXPORT int mnb_segment_memory(mnb_segment *segment, mnb_memory *memory);
 typedef int (*mnb_bind_experts_v1_fn)(mnb_segment *,mnb_device *,int32_t block,uint32_t first);
 typedef int (*mnb_expert_memory_v1_fn)(mnb_segment *,mnb_memory *);
 
+/* Optional expert pools: a set of experts on another card, of any vendor.
+ * A pool only sees host memory, so owner and helper may use different
+ * libraries. One batch at a time: start, then finish. Slots count the
+ * experts of a block in the order of `ids` when its matrices were loaded. */
+typedef struct mnb_pool mnb_pool;
+typedef struct mnb_pool_desc {
+    size_t struct_size;
+    uint32_t latent, expert_width, max_jobs;
+    float relu_clamp;
+} mnb_pool_desc;
+typedef struct mnb_pool_job {uint32_t slot, row;} mnb_pool_job;
+typedef struct mnb_pool_times {double in_ms, work_ms, out_ms;} mnb_pool_times; /* 0 when not measured */
+typedef int (*mnb_pool_create_v1_fn)(mnb_device *,const mnb_pool_desc *,mnb_pool **);
+typedef void (*mnb_pool_destroy_v1_fn)(mnb_pool *);
+/* full: one of the two expert projections with all matrices. Call for up and down with the same ids. */
+typedef int (*mnb_pool_tensor_v1_fn)(mnb_pool *,const mnb_tensor *full,const uint32_t *ids,uint32_t count);
+/* latent [rows][latent] and jobs may be reused when start returns. */
+typedef int (*mnb_pool_start_v1_fn)(mnb_pool *,int32_t block,const mnb_pool_job *jobs,uint32_t count,const float *latent);
+/* products [count][latent], valid until the next start. */
+typedef int (*mnb_pool_finish_v1_fn)(mnb_pool *,const float **products,mnb_pool_times *times);
+typedef int (*mnb_pool_memory_v1_fn)(mnb_pool *,mnb_memory *);
+
+/* The owner's side. slots[experts]: the slot of a local expert, or -1 for one
+ * on a helper. Bind before upload. The segment calls start once per batch and
+ * placed block with all ids [rows][used] and latent rows, then finish: it
+ * returns the number of helper jobs, their numbers row * used + i, and
+ * copies their products to `to`. Both return a negative number on failure. */
+typedef struct mnb_helpers {
+    void *context;
+    int (*start)(void *,int32_t block,uint32_t rows,const int32_t *ids,const float *latent);
+    int (*finish)(void *,int32_t *jobs,float *to);
+} mnb_helpers;
+typedef int (*mnb_place_experts_v1_fn)(mnb_segment *,int32_t block,const int32_t *slots,const mnb_helpers *);
+/* Device time of the last decode per placed block, in ms, when MOENET_EXPERT_TIMES is set. */
+typedef struct mnb_place_times {int32_t block; uint32_t rows; double send_ms, experts_ms, wait_ms;} mnb_place_times;
+typedef int (*mnb_place_times_v1_fn)(mnb_segment *,mnb_place_times *,uint32_t count);
+
 /* Optional mnb_expert_read_v2. A NULL sink enables collection after
  * backend warm-up. Otherwise call once after a synchronous decode. IDs
  * remain owned by the backend and are valid only within the callback.

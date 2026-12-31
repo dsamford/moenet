@@ -71,7 +71,9 @@ export function summarizeProfile(p,top=5) {
   const synthetic=model==='synthetic-nano'||model==='synthetic-flash',firstBlock=p.blocks[0];
   const topK=synthetic&&firstBlock?.selections===4*firstBlock?.count*firstBlock?.rows?4:10;
   const experts=synthetic?(topK===4?96:24):512,pairsPerRow=topK*(topK-1)/2;
-  if(helper!==undefined) check(nat(helper?.block)&&helper.block<64&&nat(helper.device)&&helper.device!==device&&
+  const mixed=helper?.backend!==undefined;
+  if(mixed) check(['cuda','hip','sycl'].includes(helper.backend)&&['cuda','hip','sycl'].includes(backend)&&helper.backend!==backend);
+  if(helper!==undefined) check(nat(helper?.block)&&helper.block<64&&nat(helper.device)&&(mixed||helper.device!==device)&&
     nat(helper.firstExpert)&&helper.firstExpert>0&&helper.firstExpert<experts);
   const shapes=new Map(),groups=new Map();
   for(const {phase,rows,count,rolledBackRows,decodeMs} of p.batches) {
@@ -131,17 +133,18 @@ export function summarizeProfile(p,top=5) {
     const used=Array.from(counts,(n,id)=>[id,n]).filter(([,n])=>n>0).sort((a,b)=>b[1]-a[1]||a[0]-b[0]);
     const mean=selections/experts,first=helper?.block===block?helper.firstExpert:experts;
     const owner=id=>id<first?device:helper.device;
-    const range=(lo,hi)=>({device:owner(lo),firstExpert:lo,lastExpert:hi-1,
+    const runtime=id=>id<first?backend:helper.backend;
+    const range=(lo,hi)=>({device:owner(lo),...(mixed&&{backend:runtime(lo)}),firstExpert:lo,lastExpert:hi-1,
       ...demand(used.filter(([id])=>id>=lo&&id<hi),hi-lo,mean,top)});
     const devices=[range(0,first)];
     if(first<experts) devices.push(range(first,experts));
-    if(coactivation) coactivation.top=strongest.map(([a,b,count])=>({experts:[a,b],devices:[owner(a),owner(b)],count,
+    if(coactivation) coactivation.top=strongest.map(([a,b,count])=>({experts:[a,b],devices:[owner(a),owner(b)],count,...(mixed&&{backends:[runtime(a),runtime(b)]}),
       // Jaccard similarity across observed rows, including speculative rows.
       jaccard:count/(counts[a]+counts[b]-count)}));
     return {block,phase,observedRows:selections/topK,meanSelections:mean,...demand(used,experts,mean,top),strongest,coactivation,devices,
       widths:widths.sort((a,b)=>a.rows-b.rows)};
   });
-  return {...header,experts,topK,...(helper&&{helper:{device:helper.device,block:helper.block,firstExpert:helper.firstExpert}}),
+  return {...header,experts,topK,...(helper&&{helper:{device:helper.device,...(mixed&&{backend:helper.backend}),block:helper.block,firstExpert:helper.firstExpert}}),
     batches:[...shapes.values()],blocks};
 }
 
@@ -159,16 +162,16 @@ export function renderProfile(p) {
       '  mean/expert '+b.meanSelections.toFixed(3)+'  hot (>=2x mean) '+b.hot+'  cold (>0 to half mean) '+b.cold+'  unused '+b.unused,
       '  Most used  '+ranking(b.mostUsed),'  Coldest observed  '+ranking(b.coldest));
     if(b.meanSelections<2) lines.push('  Too few observations to classify any selected expert as cold.');
-    if(b.devices.length>1) for(const d of b.devices) lines.push('  GPU '+d.device+'  experts '+d.firstExpert+'-'+d.lastExpert+
+    if(b.devices.length>1) for(const d of b.devices) lines.push('  GPU '+(d.backend?d.backend+' ':'')+d.device+'  experts '+d.firstExpert+'-'+d.lastExpert+
       '  selections '+d.selections+'  hot '+d.hot+'  cold '+d.cold+'  unused '+d.unused+
       '  most used '+ranking(d.mostUsed)+'  coldest '+ranking(d.coldest));
     if(!co) lines.push('  Same-row pairs unavailable');
     else lines.push('  Exported pairs '+co.exportedPairs+'/'+co.distinctPairs+'  events '+co.exportedEvents+'/'+co.pairs+
-      (co.truncated?'  truncated':''),'  Same-row pairs  '+co.top.map(({experts,count,jaccard,devices})=>
-        experts.join('+')+' × '+count+' (Jaccard '+jaccard.toFixed(3)+(devices[0]!==devices[1]?', split':'')+')').join(', '));
+      (co.truncated?'  truncated':''),'  Same-row pairs  '+co.top.map(({experts,count,jaccard,devices,backends})=>
+        experts.join('+')+' × '+count+' (Jaccard '+jaccard.toFixed(3)+(devices[0]!==devices[1]||backends?.[0]!==backends?.[1]?', split':'')+')').join(', '));
     for(const w of b.widths) lines.push('  '+w.rows+' rows  routed ms (mean/p50/p95) '+times(w.routedMs)+
       (w.mainMs?'  main ms '+times(w.mainMs)+'  overlap ms '+times(w.overlapMs):'')+
-      '  distinct/batch '+w.meanDistinct.toFixed(2)+(p.helper?.block===b.block?'  helper GPU '+p.helper.device+
+      '  distinct/batch '+w.meanDistinct.toFixed(2)+(p.helper?.block===b.block?'  helper GPU '+(p.helper.backend?p.helper.backend+' ':'')+p.helper.device+
         '  calls '+w.helperBatches+'/'+w.count+'  rows '+w.helperRows+'  products '+w.helperSelections:''));
   }
   return lines.join('\n');

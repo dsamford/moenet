@@ -4,10 +4,10 @@ An optional coordinator policy for MXFP4 Nano and Flash. It uses the existing au
 
 | Model | What the live optimizer can place |
 | --- | --- |
-| Nano | All 28 expert banks in contiguous layer ranges, with optional local HIP splits on the last routed layer of an owner. Works with two-site layouts, automatic GPU subsets and multi-machine chains. |
-| Flash | All 36 banks as contiguous routed groups. A compatible local HIP pair can also split the last routed group of an owner. The helper stores the highest 32 through 480 expert IDs in steps of 32. |
+| Nano | All 28 expert banks in contiguous layer ranges, with optional local native splits on the last routed layer of an owner. Works with two-site layouts, automatic GPU subsets and multi-machine chains. |
+| Flash | All 36 banks as contiguous routed groups. A compatible local native pair can also split the last routed group of an owner. The helper stores the highest 32 through 480 expert IDs in steps of 32. |
 
-For either model a GPU can participate in at most one split. The owner keeps attention, the router, shared computation and KV. Native HIP validates the PCI identities, architecture and kernel path again at load time. The helper holds the last 32 to 480 experts by ID, in steps of 32. Expert IDs stay in model order. Each helper also serves its own layers. No replication, inter-site expert calls or weight movement during generation.
+For either model a GPU can participate in at most one split. The owner keeps attention, the router, shared computation and KV. The site validates capabilities against its current inventory. Native code checks the PCI identities and kernel paths again before loading. The helper holds the last 32 to 480 experts by ID, in steps of 32. Expert IDs stay in model order. Each helper also serves its own layers. No replication, inter-site expert calls or weight movement during generation.
 
 ## Use it
 
@@ -56,20 +56,39 @@ Flash workers signal pricing support on the cold inventory refresh. A legacy wor
 * Use effective decimal GB/s for GPU weight reads and host staging. Use effective trillion operations per second for the expert shape and path. Count multiply-add as two operations. Prefer measurements at representative batch widths. `baseMs` optionally adds measured per-group nonexpert time. If omitted, the planner uses the positive residual of an available whole-layer timing over average predicted expert service. Without either, GPU pricing covers routed work only.
 * Each directed local link charges one startup plus the bytes of a batch between adjacent stages. Supply reverse entries separately where needed. Set `split:true` on measured owner-to-helper paths to enable per-layer split pricing. Use effective aggregate staging bandwidth and round-trip overhead for those paths. Missing link evidence leaves that local hand-off unpriced. The existing WAN pipeline model separately prices remote links, transfer formats and relay costs when available.
 
+## Native backend pairs
+
+A fixed split loads weights once. Both Nano and Flash can place one contiguous suffix of one layer per disjoint pair. A card may own or help on that pair and still execute its ordinary layers. Multiple layers per owner, multiple helpers for one owner and arbitrary ID lists are separate work in [#52](https://github.com/dsamford/moenet/pull/52). Both experiments share the pool v1 ABI.
+
+Use matching native host and backend builds on the same machine. Owners and helpers may use HIP, CUDA or Intel SYCL with the INT8 expert path and MXFP4 weights. Both endpoints must advertise `expertPoolV1` for the new path. The established compatible HIP pair can still use its original kernel. CUDA NVFP4, Metal, CPU and Vulkan are outside this pool. A GPU ordinal is local to a backend. Two different devices can both be device 0. The site pins physical PCI identities independently and rejects self-pairing. No direct vendor-to-vendor DMA is required. Compact inputs and returned products pass through host memory. Weights stay on the assigned GPU.
+
+For Flash, opt into resident pricing and set `split:true` on each measured direction. Keep local expert IPC enabled. The Flash site and coordinator negotiate pool support during cold placement. Unpriced automatic Flash retains its existing HIP capacity policy. On a mixed pool host, `MOENET_EXPERT_OVERLAP=1` enables mixer overlap only on supported CUDA and HIP workers. SYCL runs its own queue without that setting. Pool placement and mixer overlap are separate features. Compare runs with identical overlap settings.
+
 ## Enable a local Nano split
 
-1. Use `mxfp4` or `mxfp4-q8` with one file per layer. Rebuild the native segment and HIP library together from this branch. On Linux run `bash runtime/backend/build-linux.sh` from the repository root and use the rebuilt worker directory in the normal deployment. The HIP pair needs the same architecture and native INT8 path. Other backends can keep their own whole layers in this session.
+1. Use `mxfp4` or `mxfp4-q8` with one file per layer. Build the native segment and all required libraries from this branch. Put the matching libraries alongside the segment. Other workers can keep their own whole layers.
 2. Set `MOENET_EXPERT_OVERLAP=1` on a host offering a pair before starting its normal native worker or coordinator. Both cards must advertise split capability. Leave the variable unset for the default execution path. The coordinator also needs the pricing file, an enabled directed link and sufficient profile coverage. Omit `--resident-experts` to return to standard automatic placement.
 3. Reconnect and use the normal automatic run command. A worker that lacks the capability continues with whole layers. The coordinator scopes each assignment to the receiving machine. It sends logical device IDs, the layer number and first helper expert with a model digest. Only that host resolves native ordinals and PCI addresses. The owner reads both partitions from its existing layer file. No extra files are fetched for a helper.
 4. Check `expertMoves` on the placement and the owner's `MOENET_GPU_EXPERT_MOVE` startup record. For example, `firstExpert:256` assigns IDs 256 through 511, or 816 MiB of packed weights. Memory reporting charges these bytes to the helper. Each process must confirm its allocation before the first prompt. If a binding changes or exceeds its launch budget, admission fails. Correct the roster or limits before retrying.
 
-For a hardware comparison, first run whole layers with overlap enabled and no split links. Then enable only the measured link, with the same prompt, layer files, fixed draft policy, pipeline and rows. Record the chosen layout in both cases. Confirm the helper is actually used, compare checkpoint and generated tokens, exercise rejected drafts, and measure peak VRAM and staging costs. A native host build and CPU tests alone cannot qualify an AMD pair.
+## Validate the execution path
+
+The native checker can exercise both halves of the pool on one idle GPU with two sessions. Use a fresh matching build and allow for the full generated expert bank in host and device memory. For example, on CUDA run the following from the binary directory.
+
+```sh
+./moenet-native-check --backend cuda --device 0 --path matrix --check-expert-pool --threads 2 --no-speed
+./moenet-native-check --backend cuda --device 0 --path matrix --check-expert-pool --threads 2 --no-speed --flash
+```
+
+The checker compares a generated layer against itself with half the experts delegated, including rollback and continued execution. It cannot qualify interconnects or mixed-vendor output. For an actual pair, check the owner's `MOENET_GPU_EXPERT_POOL` line for the intended backend and helper, confirm nonzero helper selections, then measure peak VRAM and staging costs on both cards.
+
+A **whole-layer control** has an empty `placement.expertMoves`. If the model cannot fit, report that control as infeasible. Save the normal automatic plan as a **fixed-split capacity control** and record every split. Verify zero live weight migration in both control and candidate. Reuse the same revision, model, prompts, context, rows, draft policy, pipeline and overlap setting. Compare checkpoint and generated tokens, rejected drafts and rollback, then alternate warm measurements. Report the actual layout and helper counts, including any unused or unsupported pair.
 
 ## Reading a choice
 
 Each native block is priced by phase and batch width. Estimate the time to read both MXFP4 projections once per distinct expert and the operations needed for every selected row including rejected drafts. Use the larger time. This approximation assumes overlap between compute and memory and is sensitive to cache behavior. The estimator pools samples by batch count and uses a common shape mix across cards. The default `minBatches` excludes shapes with fewer than 20 observed batches per block. A missing block uses the observed mean at the corresponding shape. Missing split histograms never imply zero helper traffic.
 
-Both models price all 15 legal suffixes from observed helper selections, distinct expert touches and the fraction of batches that activate the helper. Host staging copies 95,312 bytes per Nano row or 190,544 bytes per Flash row even on helper misses. The estimate charges that traffic and the slower of the two simultaneous branches. Measured service can differ because of contention, synchronization and idle clocks. A fixed layout uses exact matching of disjoint helper pairs. The overall search is a heuristic. It chooses whole-layer cuts first, searches for capacity relief when needed, and reserves 16 MiB for IPC and a 512 MiB margin on both split devices. Larger chains shortlist candidate machine orders and can miss a feasible order.
+Both models price all 15 legal suffixes from observed helper selections, distinct expert touches and the fraction of batches that activate the helper. The original HIP path stages 95,312 bytes per Nano row or 190,544 bytes per Flash row even on helper misses. Pool v1 stages the latent and top-10 IDs for every row and only expands delegated jobs. Estimated bytes are `4 × (rows × (latent + 10) + helperJobs × (3 × latent + 2))`. A miss still costs 3,112 bytes per Nano row or 6,184 bytes per Flash row. The coordinator selects the matching price for the live devices and charges the slower concurrent branch. Measured service can differ because of contention, synchronization and idle clocks. A fixed layout uses exact matching of disjoint helper pairs. The overall search is a heuristic. It chooses whole-layer cuts first, searches for capacity relief when needed, and reserves 16 MiB for IPC and a 512 MiB margin on both split devices. Larger chains shortlist candidate machine orders and can miss a feasible order.
 
 The normal pipeline and memory planners remain authoritative. Estimates use integer microseconds for agreement across machines. Only derived prices for the roster are included in the Flash assignment. These prices can reveal workload characteristics. Use trusted enrolled sites. Private activation vectors, histograms, raw profiles and paths stay on the coordinator. Flash prices are capped at 48,000 serialized bytes within the existing control frame. Supply a smaller set of candidate local links if that limit is reached.
 

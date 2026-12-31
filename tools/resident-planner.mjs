@@ -9,6 +9,7 @@ import {flashCodec} from '../runtime/wan/flash-codec.mjs';
 import {wireSize} from '../runtime/wan/link-format.mjs';
 import {routed} from '../runtime/wan/network.mjs';
 import {residentDemand} from './resident-demand.mjs';
+import {poolPair} from '../runtime/wan/expert-pool.mjs';
 import {fitsResidentFrame,validResidentUs,validateExpertPlan} from '../runtime/wan/resident-experts.mjs';
 
 function check(ok,what) {
@@ -31,11 +32,11 @@ function geometry(model) {
   return {
     blocks:flash?flashRouted:routed,
     transfer:rows=>(flash?flashCodec.wireSize:wireSize)(rows,false,'float32'),
-    // HIP split_routed reads a latent row and topK IDs. Each job on
-    // either device then sends an ID and an expanded latent, reads a
-    // product and uploads that product again as part of the merged row.
-    // Both float and ID are 4 bytes. This includes traffic on a miss.
-    staging:rows=>4*rows*(latent+topK*(2+3*latent)),
+    // The legacy HIP split stages all jobs. The pool stages only helper
+    // jobs (ID, input, product, return slot and product). Both read the
+    // owner's latent and topK IDs once per row, even on a miss.
+    staging:(rows,jobs)=>jobs===undefined?4*rows*(latent+topK*(2+3*latent)):
+      4*(rows*(latent+topK)+jobs*(2+3*latent)),
     execution:(card,distinct,jobs)=>Math.max(bytes*distinct/(card.memoryGBps*1e6),ops*jobs/(card.computeTops*1e9))
   };
 }
@@ -61,7 +62,7 @@ function workload(demand,minimum) {
   });
 }
 
-export function compileResidentPlan(model,settings,profiles,reference=[]) {
+export function compileResidentPlan(model,settings,profiles,reference=[],poolSplits) {
   check(['flash','nano'].includes(model)&&keys(settings,['modelSha256','profiles','cards','links','minBatches']),'settings');
   const {cards,links=[],modelSha256,minBatches=20}=settings;
   check(Number.isSafeInteger(minBatches)&&minBatches>=1,'minBatches');
@@ -103,19 +104,20 @@ export function compileResidentPlan(model,settings,profiles,reference=[]) {
     if(!link.split) continue;
     for(const [i,xs] of loads.entries()) {
       if(xs.some(x=>!x.cuts)) continue;
-      // The parallel HIP path submits owner and helper work before joining
-      // either result. This overlap estimate is not a serial execution time.
+      // Keep both sets of prices private until the roster is known. Send
+      // exactly one price per cut, for the kernel the site will actually use.
       const before=micros(mean(xs,x=>execution(a,x.distinct,x.jobs)));
-      const deltaUs=xs[0].cuts.map((_,k)=>{
+      const deltas=pool=>xs[0].cuts.map((_,k)=>{
         const combined=mean(xs,x=>{
           const part=x.cuts[k];
           const local=execution(a,x.distinct-part.distinct,x.jobs-part.jobs);
           const helper=execution(b,part.distinct,part.jobs);
-          return Math.max(local,helper)+copy(staging(x.rows))+part.touch*latencyUs/1000;
+          return Math.max(local,helper)+copy(staging(x.rows,pool?part.jobs:undefined))+part.touch*latencyUs/1000;
         });
         return micros(combined)-before;
       });
-      plan.splits.push({site,from,to,layer:i+1,deltaUs});
+      plan.splits.push({site,from,to,layer:i+1,deltaUs:deltas(false)});
+      poolSplits?.push(deltas(true));
     }
   }
   return validateExpertPlan(plan,model,modelSha256);
@@ -127,7 +129,7 @@ export function priceRoster(source,modelSha256,sites,{single,log=()=>{},rows}={}
   if(!source) return;
   const {plan,bindings}=source;
   check(plan.modelSha256===modelSha256,'calibration for the active model digest');
-  const selected=[],ids=new Set();
+  const selected=[],ids=new Map();
   const siteName=site=>single&&site===single?'remote':site;
   const namedWorker=single&&bindings.some(c=>c.site===single);
   for(const {id,devices} of sites) for(const d of devices) {
@@ -145,11 +147,18 @@ export function priceRoster(source,modelSha256,sites,{single,log=()=>{},rows}={}
     const base=binding.baseMs===undefined&&positive(observed)&&reference!==undefined?
       Math.max(0,Math.round((observed-reference)*1000)):0;
     selected.push({...plan.cards[i],site:siteName(site),us:us.map(v=>v+base)});
-    ids.add(site+'/'+d.id);
+    ids.set(site+'/'+d.id,d.worker);
   }
   const subset=xs=>xs.filter(x=>ids.has(x.site+'/'+x.from)&&ids.has(x.site+'/'+x.to))
     .map(x=>({...x,site:siteName(x.site)}));
-  const priced={...plan,cards:selected,splits:subset(plan.splits),links:subset(plan.links)};
+  const splits=plan.splits.map((s,i)=>{
+    const a=ids.get(s.site+'/'+s.from),b=ids.get(s.site+'/'+s.to);
+    if(!source.poolSplits?.[i]||!poolPair(a,b)) return s;
+    if(a.backend==='hip'&&b.backend==='hip'&&a.arch===b.arch&&a.path===b.path&&
+       (plan.model==='nano'||a.path!=='dot-wave')) return s;
+    return {...s,deltaUs:source.poolSplits[i]};
+  });
+  const priced={...plan,cards:selected,splits:subset(splits),links:subset(plan.links)};
   // The source passed validation at compile time. A live residual may push
   // either a price or the control frame past its limit. Do not partly price it.
   const byId=new Map(selected.map(c=>[c.site+'/'+c.id,c.us]));
@@ -173,9 +182,9 @@ export async function loadResidentPricing(file) {
       config.profiles.every(s=>typeof s==='string'&&s.trim()),'profile paths');
     const profiles=[];
     for(const path of config.profiles) profiles.push(await json(resolve(dirname(file),path)));
-    const reference=[];
-    const plan=compileResidentPlan(model,config,profiles,reference);
-    out[model]={plan,bindings:config.cards,reference};
+    const reference=[],poolSplits=[];
+    const plan=compileResidentPlan(model,config,profiles,reference,poolSplits);
+    out[model]={plan,bindings:config.cards,reference,poolSplits};
   }
   return out;
 }
