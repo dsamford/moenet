@@ -37,7 +37,32 @@ impl Upload {
             && t.n.is_multiple_of(8);
         #[cfg(not(feature = "cuda"))]
         let packed = false;
-        if !packed {
+        // Dense and vocabulary Q8_0 share the exact checked CUDA upload
+        // extents. Only the byte permutation and group width differ.
+        let profile = if t.name == "output.weight" {
+            crate::driver::r9700::VOCAB
+        } else {
+            crate::driver::r9700::DENSE
+        };
+        let amd_q8 = engine.matrix
+            && engine.gpu.gfx1201(profile)
+            && kind == 8
+            && !paging
+            && t.m == 1
+            && t.k > 0
+            && t.k.is_multiple_of(512)
+            && t.n > 0
+            && t.n.is_multiple_of(16);
+        let amd_mx = engine.matrix
+            && engine.gpu.gfx1201(crate::driver::r9700::EXPERTS)
+            && matches!(t.name, UP | DOWN)
+            && kind == 39
+            && t.k > 0
+            && t.k.is_multiple_of(256)
+            && t.n > 0
+            && t.n.is_multiple_of(16);
+        let amd = amd_q8 || amd_mx;
+        if !packed && !amd {
             return Ok(Self {
                 group: 1,
                 available: 32 << 20,
@@ -66,19 +91,24 @@ impl Upload {
             || !t.k.is_multiple_of(32)
             || group.checked_mul(t.n / tile_rows) != Some(size)
         {
-            return Err("invalid CUDA matrix upload geometry".into());
+            return Err("invalid matrix upload geometry".into());
         }
         let mut p = [0; 32];
         p[1] = (t.k / 32) as u32;
         p[3] = kind;
         p[4] = tile_rows as u32;
         p[5] = base;
+        p[6] = u32::from(amd);
         Ok(Self {
             group,
             available,
             pack: Some(p),
             tile_bytes,
         })
+    }
+
+    pub(super) fn amd_packed(&self) -> bool {
+        self.pack.as_ref().is_some_and(|p| p[6] == 1)
     }
 
     pub(super) fn write(
@@ -104,14 +134,22 @@ impl Upload {
                 p[0] = tiles;
                 p[2] = base;
                 engine.gpu.write(engine.arena, p[5] as usize * 4, chunk)?;
-                engine.gpu.launch(
-                    "matrix_pack",
-                    tiles.div_ceil(8),
-                    256,
-                    buffer,
-                    engine.arena,
-                    &p,
-                )?;
+                let (name, groups) = if self.amd_packed() && p[3] == 39 {
+                    if !tiles.is_multiple_of(8) || !base.is_multiple_of(8) {
+                        return Err("misaligned packed MXFP4 upload".into());
+                    }
+                    ("amd_pack_mx", tiles / 8)
+                } else if self.amd_packed() {
+                    if !tiles.is_multiple_of(16) || !base.is_multiple_of(16) || p[5] != 0 {
+                        return Err("misaligned packed Q8 upload".into());
+                    }
+                    ("amd_pack_q8", tiles / 16)
+                } else {
+                    ("matrix_pack", tiles.div_ceil(8))
+                };
+                engine
+                    .gpu
+                    .launch(name, groups, 256, buffer, engine.arena, &p)?;
             } else {
                 engine.gpu.write(buffer, offset + pos, chunk)?;
             }
@@ -294,6 +332,7 @@ impl Resident {
         let mut matrix = Matrix {
             k: k as u32,
             n: n as u32,
+            amd_packed: upload.amd_packed(),
             kind,
             banks: vec![],
         };

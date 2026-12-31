@@ -1,5 +1,6 @@
 //! All attention, convolution, state, routing and reductions stay on device.
 use super::*;
+use crate::driver::r9700;
 
 // One immutable input over consecutive projections on the same queue.
 // pack_codes depends only on the contiguous 32-value blocks, not on the
@@ -196,6 +197,25 @@ impl Engine {
                 s.groups,
                 0,
             ];
+            if m.amd_packed && m.kind == 8 {
+                if !self.matrix
+                    || self.ggml
+                    || mode != 0
+                    || m.kind != 8
+                    || bank.first != 0
+                    || bank.end != 1
+                {
+                    return Err("invalid packed Q8 projection".into());
+                }
+                let reuse = rows > 16 && self.gpu.gfx1201(r9700::REUSE);
+                let groups = crate::matrix_bounds::packed_grid(m.n, rows, reuse)
+                    .ok_or("invalid packed Q8 extent")?;
+                let mut params = [0; 20];
+                params[..16].copy_from_slice(&p);
+                params[19] = if reuse { 32 } else { 16 };
+                self.launch("amd_dense", groups, 128, bank.buffer, &params)?;
+                continue;
+            }
             if mx120 {
                 self.launch("ggml_mx120_project", jobs * (m.n / 16), 32, bank.buffer, &p)?;
                 continue;
@@ -223,7 +243,6 @@ impl Engine {
                 )?;
                 continue;
             }
-            #[cfg(feature = "cuda")]
             if !self.ggml
                 && m.kind == 0
                 && mode == 0
@@ -234,16 +253,28 @@ impl Engine {
                 && matches!(m.k, 3072 | 5632)
                 && bank.first == 0
                 && bank.end == 1
-                && matches!(&self.gpu, Gpu::Cuda(_))
             {
-                self.launch(
-                    "router_project",
-                    jobs.div_ceil(4) * 128,
-                    128,
-                    bank.buffer,
-                    &p,
-                )?;
-                continue;
+                if self.gpu.gfx1201(r9700::ROUTER) {
+                    self.launch(
+                        "amd_router_project",
+                        jobs.div_ceil(4) * 128,
+                        128,
+                        bank.buffer,
+                        &p,
+                    )?;
+                    continue;
+                }
+                #[cfg(feature = "cuda")]
+                if matches!(&self.gpu, Gpu::Cuda(_)) {
+                    self.launch(
+                        "router_project",
+                        jobs.div_ceil(4) * 128,
+                        128,
+                        bank.buffer,
+                        &p,
+                    )?;
+                    continue;
+                }
             }
             if self.matrix && coded {
                 #[cfg(feature = "cuda")]
@@ -264,6 +295,27 @@ impl Engine {
                     .gpu
                     .project_tile(m.n, batches, mode)
                     .ok_or("native matrix path unavailable")?;
+                let paired =
+                    self.gpu.gfx1201(r9700::MATRIX) && (compact || (mode == 0 && rows > 8));
+                if paired || m.amd_packed {
+                    let mut wide = [0; 20];
+                    wide[..16].copy_from_slice(&p);
+                    wide[16] = u32::from(m.amd_packed);
+                    wide[19] = if paired { 16 } else { 0 };
+                    let grid = if compact {
+                        let (hist, _, records) = crate::matrix_bounds::grouped_layout(jobs)
+                            .ok_or("invalid WMMA histogram geometry")?;
+                        wide[17] = s.groups + records + hist;
+                        crate::matrix_bounds::grouped_grid(m.n, jobs, 512, columns, threads)
+                    } else if mode == 0 {
+                        crate::matrix_bounds::wmma16_grid(m.n, jobs)
+                    } else {
+                        crate::matrix_bounds::matrix_grid(m.n, jobs, mode, columns, threads)
+                    }
+                    .ok_or("invalid WMMA dispatch")?;
+                    self.launch("matrix_project", grid, threads, bank.buffer, &wide)?;
+                    continue;
+                }
                 let groups = if compact {
                     crate::matrix_bounds::grouped_grid(m.n, jobs, 512, columns, threads)
                 } else {
@@ -351,7 +403,14 @@ impl Engine {
         }
         Ok(())
     }
-    fn recurrent(&mut self, l: &Layer, d: &Config, pos: u32, rows: u32) -> Result<()> {
+    fn recurrent(
+        &mut self,
+        l: &Layer,
+        d: &Config,
+        pos: u32,
+        rows: u32,
+        helpers: &mut [Engine],
+    ) -> Result<()> {
         let s = self.s;
         let v = &l.vectors;
         let h = d.rnn_heads as u32;
@@ -395,14 +454,69 @@ impl Engine {
             0,
         ];
         self.op("rnn_conv", (rows * h * 704).div_ceil(256), &p)?;
-        if rows > 16 {
+        let paired = self.gpu.gfx1201(r9700::RECURRENT);
+        if paired || rows > 16 {
             self.op("rnn_prepare", rows * h / 2, &p)?;
         }
-        self.op("rnn_update", h * 8, &p)?;
+        if paired {
+            self.op("amd_rnn_update", h * 4, &p)?;
+        } else {
+            self.op("rnn_update", h * 8, &p)?;
+        }
         self.op("rnn_norm", rows * h / 8, &p)?;
-        self.linear(l, "attn_output.weight", s.norm, s.out, rows)
+        self.distribute(l, "attn_output.weight", s.norm, s.out, rows, false, helpers)
     }
-    pub(super) fn attention(&mut self, l: &Layer, d: &Config, pos: u32, rows: u32) -> Result<()> {
+    pub(super) fn attention(
+        &mut self,
+        l: &Layer,
+        d: &Config,
+        pos: u32,
+        rows: u32,
+        helpers: &mut [Engine],
+    ) -> Result<()> {
+        self.attention_impl(l, d, pos, rows, false)?;
+        self.distribute(
+            l,
+            "attn_output.weight",
+            self.s.mid,
+            self.s.out,
+            rows,
+            false,
+            helpers,
+        )
+    }
+
+    // A confirmed MTP row consumes a target carry. No next row ever reads
+    // its draft output. Only K, V and the index cache survive the commit.
+    pub(super) fn commit_attention(
+        &mut self,
+        l: &Layer,
+        d: &Config,
+        pos: u32,
+        rows: u32,
+    ) -> Result<()> {
+        // GGML uses different K/V dot reductions for a short final frame.
+        // Preserve that frame's arithmetic without splitting complete tiles.
+        let full = exchange_bounds::commit_cut(rows);
+        if !self.ggml || full == 0 || full == rows {
+            return self.attention_impl(l, d, pos, rows, true);
+        }
+        self.attention_impl(l, d, pos, full, true)?;
+        let base = self.s.x;
+        self.s.x = base + full * d.width as u32;
+        let result = self.attention_impl(l, d, pos + full, rows - full, true);
+        self.s.x = base;
+        result
+    }
+
+    fn attention_impl(
+        &mut self,
+        l: &Layer,
+        d: &Config,
+        pos: u32,
+        rows: u32,
+        commit_only: bool,
+    ) -> Result<()> {
         let s = self.s;
         let v = &l.vectors;
         let h = d.heads as u32;
@@ -417,7 +531,7 @@ impl Engine {
             ("indexer.attn_k.weight", ik),
         ]
         .map(|(name, dst)| (&l.matrices[name], dst));
-        self.mixer(&pieces, rows, 0)?;
+        self.mixer(&pieces[usize::from(commit_only)..], rows, 0)?;
         let held = pos + rows;
         let top = 2048;
         let chunks = held.min(top).div_ceil(64);
@@ -440,6 +554,9 @@ impl Engine {
             ],
         )?;
         self.op("attn_cache", rows, &p)?;
+        if commit_only {
+            return Ok(());
+        }
         if held > top {
             self.op(
                 "layernorm",
@@ -476,9 +593,14 @@ impl Engine {
                     && end >= 4096;
                 #[cfg(not(feature = "cuda"))]
                 let wide = false;
-                if wide && count >= 8 {
+                let amd = self.gpu.gfx1201(r9700::INDEX);
+                if (wide || amd) && count >= 8 {
                     self.op(
-                        "attn_find_eight",
+                        if amd {
+                            "amd_attn_find"
+                        } else {
+                            "attn_find_eight"
+                        },
                         count.div_ceil(8) * end.div_ceil(8),
                         &tile,
                     )?;
@@ -486,7 +608,13 @@ impl Engine {
                     self.op("attn_find", count * end.div_ceil(8), &tile)?;
                 }
                 self.op(
-                    if wide { "attn_pick_radix" } else { "attn_pick" },
+                    if amd {
+                        "amd_attn_pick"
+                    } else if wide {
+                        "attn_pick_radix"
+                    } else {
+                        "attn_pick"
+                    },
                     count,
                     &tile,
                 )?;
@@ -513,6 +641,18 @@ impl Engine {
                 self.launch("ggml_attention", groups(256), threads, self.dummy, &a)?;
                 continue;
             }
+            if self.gpu.gfx1201(r9700::ATTENTION) && count >= 8 {
+                // 8 heads reuse each key. Four heads share the 64-key
+                // value chains. The final ordered gather stays in registers.
+                self.op(
+                    "amd_attn_score",
+                    count * h / 8 * end.min(top).div_ceil(8),
+                    &tile,
+                )?;
+                self.op("attn_softmax", count * h, &tile)?;
+                self.op("amd_attn_value", count * h / 4, &tile)?;
+                continue;
+            }
             let (score, value, units) = if rows > 16 {
                 ("attn_score_four", "attn_value_four", count * h / 4)
             } else {
@@ -525,7 +665,7 @@ impl Engine {
                 self.op("attn_gather", count * h, &tile)?;
             }
         }
-        self.linear(l, "attn_output.weight", s.mid, s.out, rows)
+        Ok(())
     }
     pub(super) fn experts(&mut self, up: &Matrix, down: &Matrix, rows: u32) -> Result<()> {
         let s = self.s;
@@ -540,9 +680,12 @@ impl Engine {
         let gate = &l.matrices["ffn_gate_inp.weight"];
         self.project_input(gate, &mut q, s.logits, gate.n, 0, false)?;
         // Routing writes only ids/probs and does not invalidate q or its pack.
-        self.op(
-            "route",
+        let fast = self.gpu.gfx1201(r9700::ROUTER);
+        self.launch(
+            if fast { "amd_route" } else { "route" },
             rows,
+            if fast { 32 } else { 256 },
+            self.dummy,
             &[
                 s.logits,
                 v["exp_probs_b.bias"],
@@ -584,9 +727,8 @@ impl Engine {
         } else {
             ("ffn_up.weight", "ffn_down.weight")
         };
-        let m = &l.matrices[up];
-        self.project(m, s.f, s.hidden, m.n, rows, 0, true)?;
-        self.linear(l, down, s.hidden, s.y, rows)?;
+        self.distribute(l, up, s.f, s.hidden, rows, true, helpers)?;
+        self.distribute(l, down, s.hidden, s.y, rows, false, helpers)?;
         if routed {
             if let Some(split) = &l.split {
                 split.collect(self, helpers, pending.ok_or("missing split submission")?)?;
@@ -613,7 +755,15 @@ impl Engine {
                     d.latent as u32,
                 ],
             )?;
-            self.linear(l, "ffn_latent_up.weight", s.combined, s.more, rows)?;
+            self.distribute(
+                l,
+                "ffn_latent_up.weight",
+                s.combined,
+                s.more,
+                rows,
+                false,
+                helpers,
+            )?;
         }
         Ok(())
     }
@@ -641,6 +791,13 @@ impl Engine {
                 e,
             ],
         )?;
+        #[cfg(feature = "qualification")]
+        if self.taps.is_some() && draft::speculate::BLOCKS.contains(&l.block.id) {
+            let x = self.read_floats(s.x, (rows * e) as usize)?;
+            if let Some(taps) = &mut self.taps {
+                taps.push((l.block.id, pos as usize, x));
+            }
+        }
         if routed {
             self.moe_read(l, e, rows)?;
         }
@@ -653,8 +810,8 @@ impl Engine {
             None
         };
         match l.block.mixer {
-            MixerKind::Recurrent => self.recurrent(l, d, pos, rows)?,
-            MixerKind::Attention => self.attention(l, d, pos, rows)?,
+            MixerKind::Recurrent => self.recurrent(l, d, pos, rows, helpers)?,
+            MixerKind::Attention => self.attention(l, d, pos, rows, helpers)?,
         }
         self.op(
             "resid_write",

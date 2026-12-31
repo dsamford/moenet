@@ -3,17 +3,22 @@
 //! The reference engine is not loaded or called by this executable.
 use super::{layout, lifetime, DType, Engine, Family, Gpu, Limits, Result, Shape};
 use moenet_reference::weights::row_bytes;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{
     fs::File,
     io::{Read, Write},
+    path::Path,
     time::Instant,
 };
 
 const USAGE: &str =
-    "check BACKEND FAMILY direct|matrix|auto ROWS USED EXPERTS REPEATS INPUT NEW_OUTPUT ORDINAL DTYPE [BATCH_ROWS]";
+    "check BACKEND FAMILY direct|matrix|auto ROWS USED EXPERTS REPEATS INPUT NEW_OUTPUT ORDINAL DTYPE [BATCH_ROWS] [--mx-reference DIR]";
 const SLOTS: usize = 10;
+
+#[cfg(feature = "qualification")]
+#[path = "../../tests/native/operator-trace.rs"]
+mod trace;
 
 #[derive(Deserialize)]
 struct Controls {
@@ -54,7 +59,7 @@ fn digest(bytes: &[u8]) -> String {
 
 // Read the exact bytes that will be uploaded. A changed fixture, even with the
 // right dimensions, must fail before opening a device or creating an output.
-fn read_fixture(path: &str, len: usize, expected: &str) -> Result<Vec<u8>> {
+fn read_fixture(path: impl AsRef<Path>, len: usize, expected: &str) -> Result<Vec<u8>> {
     let mut f = io(File::open(path))?;
     if io(f.metadata())?.len() != len as u64 {
         return Err("wrong fixture length".into());
@@ -68,6 +73,105 @@ fn read_fixture(path: &str, len: usize, expected: &str) -> Result<Vec<u8>> {
         return Err("fixture differs from the pinned input".into());
     }
     Ok(data)
+}
+
+fn options<'a>(
+    backend: &str,
+    dtype: &str,
+    rows: usize,
+    rest: &'a [String],
+) -> Result<(usize, Option<&'a Path>)> {
+    let (width, reference) = match rest {
+        [args @ .., flag, dir] if flag == "--mx-reference" => {
+            if !matches!(backend, "hip" | "intel" | "metal") || dtype != "mxfp4" || dir.is_empty() {
+                return Err(
+                    "--mx-reference requires non-CUDA MXFP4 and a reference directory".into(),
+                );
+            }
+            (args, Some(Path::new(dir)))
+        }
+        _ => (rest, None),
+    };
+    let batch_rows = match width {
+        [] => rows,
+        [n] => number(n, rows, 4096)?,
+        _ => return Err(USAGE.into()),
+    };
+    if !batch_rows.is_multiple_of(rows) {
+        return Err("batch must contain whole pinned inputs".into());
+    }
+    Ok((batch_rows, reference))
+}
+
+fn finite(bytes: &[u8]) -> bool {
+    bytes
+        .chunks_exact(4)
+        .all(|x| f32::from_le_bytes(x.try_into().unwrap()).is_finite())
+}
+
+fn reference_products(dir: &Path, c: &Case, latent: usize) -> Result<Vec<u8>> {
+    let file = dir.join(format!(
+        "{}-{}-{}-{}-{}.f32",
+        c.family, c.dtype, c.rows, c.used, c.experts
+    ));
+    let bytes = read_fixture(file, c.rows * c.used * latent * 4, &c.result)
+        .map_err(|e| format!("invalid pinned MXFP4 reference: {e}"))?;
+    if !finite(&bytes) {
+        return Err("nonfinite MXFP4 reference".into());
+    }
+    Ok(bytes)
+}
+
+#[derive(Default, Serialize)]
+struct Metrics {
+    max_abs: f64,
+    max_relative_l2: f64,
+}
+
+impl Metrics {
+    fn passes(&self) -> bool {
+        self.max_abs <= 1e-3 && self.max_relative_l2 <= 1e-5
+    }
+}
+
+// Compare each routed expert's full unweighted latent vector separately.
+// A large product in a different slot must never hide a relative outlier.
+fn metrics(actual: &[u8], reference: &[u8], latent: usize) -> Result<Metrics> {
+    if latent == 0
+        || actual.is_empty()
+        || actual.len() != reference.len()
+        || !actual.len().is_multiple_of(latent * 4)
+        || !finite(actual)
+        || !finite(reference)
+    {
+        return Err("invalid MXFP4 product vectors".into());
+    }
+    let value = |x: &[u8]| f32::from_le_bytes(x.try_into().unwrap()) as f64;
+    let mut worst = Metrics::default();
+    for (a, r) in actual
+        .chunks_exact(latent * 4)
+        .zip(reference.chunks_exact(latent * 4))
+    {
+        let (mut error, mut norm) = (0., 0.);
+        for (x, y) in a.chunks_exact(4).zip(r.chunks_exact(4)) {
+            let y = value(y);
+            let diff = value(x) - y;
+            worst.max_abs = worst.max_abs.max(diff.abs());
+            error += diff * diff;
+            norm += y * y;
+        }
+        if error != 0. {
+            // A changed all-zero vector has infinite relative error and fails.
+            worst.max_relative_l2 = worst.max_relative_l2.max((error / norm).sqrt());
+        }
+    }
+    Ok(worst)
+}
+
+fn save(output: &str, data: &[u8]) -> Result<()> {
+    let mut file = io(File::create_new(output))?;
+    io(file.write_all(data))?;
+    io(file.flush())
 }
 
 // Production uses ten slots per row. The controls also exercise one or
@@ -103,10 +207,7 @@ fn products(padded: &[u8], c: &Case, latent: usize) -> Result<Vec<u8>> {
         }
         out.extend_from_slice(&row[..width]);
     }
-    if !out
-        .chunks_exact(4)
-        .all(|x| f32::from_le_bytes(x.try_into().unwrap()).is_finite())
-    {
+    if !finite(&out) {
         return Err("nonfinite expert output".into());
     }
     Ok(out)
@@ -119,14 +220,7 @@ pub(crate) fn run(backend: &str, args: &[String]) -> Result<()> {
         return Err(USAGE.into());
     };
     let rows = number(rows, 1, 16)?;
-    let batch_rows = match rest {
-        [] => rows,
-        [width] => number(width, rows, 4096)?,
-        _ => return Err(USAGE.into()),
-    };
-    if !batch_rows.is_multiple_of(rows) {
-        return Err("batch must contain whole pinned inputs".into());
-    }
+    let (batch_rows, reference_dir) = options(backend, dtype, rows, rest)?;
     let copies = batch_rows / rows;
     let used = number(used, 1, SLOTS)?;
     let experts = number(experts, used, 512)?;
@@ -159,6 +253,9 @@ pub(crate) fn run(backend: &str, args: &[String]) -> Result<()> {
         .ok_or("no pinned operator control for this shape")?;
     let d = model.config();
     let (l, h) = (d.latent, d.expert_width);
+    let reference = reference_dir
+        .map(|dir| reference_products(dir, c, l))
+        .transpose()?;
     let weights = 2 * row_bytes(ty, l)? * h * experts;
     let len = weights + 4 * rows * (l + used);
     let data = read_fixture(input, len, &c.fixture)?;
@@ -196,6 +293,8 @@ pub(crate) fn run(backend: &str, args: &[String]) -> Result<()> {
         dummy,
         s,
         matrix,
+        #[cfg(feature = "qualification")]
+        taps: None,
         ggml: false,
         dispatches: 0,
     };
@@ -239,18 +338,43 @@ pub(crate) fn run(backend: &str, args: &[String]) -> Result<()> {
         let mut parts = padded.chunks_exact(rows * SLOTS * l * 4);
         let control = parts.next().ok_or("missing operator batch")?;
         if parts.any(|part| part != control) {
+            save(output, &padded)?;
             return Err("wide expert batch changed product bits".into());
         }
-        let out = products(control, c, l)?;
+        let out = match products(control, c, l) {
+            Ok(out) => out,
+            Err(e) => {
+                save(output, control)?;
+                return Err(e);
+            }
+        };
         if batch == 0 {
             first = out;
             hash = digest(&first);
-            if hash != c.result {
-                break;
-            }
         } else if out != first {
+            save(output, &out)?;
             return Err(format!("warm replay {batch} differs from first run"));
         }
+    }
+    // Retain the compact raw output even if the cross-device gate fails.
+    save(output, &first)?;
+    let error = reference
+        .as_ref()
+        .map(|r| metrics(&first, r, l))
+        .transpose()?;
+    let exact = hash == c.result;
+    let status = if exact {
+        "exact"
+    } else if error.as_ref().is_some_and(Metrics::passes) {
+        "numerical-only"
+    } else {
+        "failed"
+    };
+    if let Some(m) = &error {
+        eprintln!(
+            "mx_reference,max_abs={},max_relative_l2={}",
+            m.max_abs, m.max_relative_l2
+        );
     }
     let kernel = if kind == 1 {
         "float_project"
@@ -270,14 +394,19 @@ pub(crate) fn run(backend: &str, args: &[String]) -> Result<()> {
             "matrix":if kernel=="matrix_project" {ctx.gpu.matrix_info()}else{None},
             "family":family, "dtype":dtype, "rows":rows, "used":used, "experts":experts, "slots":SLOTS,
             "source":controls.source, "fixture":c.fixture, "result":hash, "expected":c.result,
-            "exact":hash == c.result
+            "exact":exact, "status":status, "metrics":error
         })
     );
-    // Keep mismatching products for diagnosis. Never overwrite a prior run.
-    let mut file = io(File::create_new(output))?;
-    io(file.write_all(&first))?;
-    io(file.flush())?;
-    if hash != c.result {
+    #[cfg(feature = "qualification")]
+    if std::env::var_os("MOENET_OPERATOR_TRACE").is_some() {
+        if std::env::var("MOENET_OPERATOR_TRACE").as_deref() != Ok("1") || copies != 1 {
+            return Err(
+                "operator trace requires MOENET_OPERATOR_TRACE=1 and a single fixture".into(),
+            );
+        }
+        trace::capture(&mut ctx, &up, &down, c, &first, backend, output)?;
+    }
+    if status == "failed" {
         return Err("operator result differs from the pinned fork".into());
     }
     println!("load_ns,{load_ns}\nfirst_ns,{}", timings[0]);
@@ -290,6 +419,53 @@ pub(crate) fn run(backend: &str, args: &[String]) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn numerical_checks_are_opt_in_for_non_cuda_mxfp4_only() {
+        let flag = ["--mx-reference".to_string(), "controls".to_string()];
+        assert_eq!(options("cuda", "mxfp4", 8, &[]).unwrap(), (8, None));
+        assert!(options("cuda", "mxfp4", 8, &flag).is_err());
+        for backend in ["hip", "intel", "metal"] {
+            for exact in ["q8_0", "f16"] {
+                assert!(options(backend, exact, 8, &flag).is_err());
+            }
+            let mut wide = vec!["64".to_string()];
+            wide.extend_from_slice(&flag);
+            assert_eq!(
+                options(backend, "mxfp4", 8, &wide).unwrap(),
+                (64, Some(Path::new("controls")))
+            );
+            assert_eq!(
+                options(backend, "mxfp4", 8, &flag).unwrap(),
+                (8, Some(Path::new("controls")))
+            );
+            assert!(options(backend, "mxfp4", 8, &flag[..1]).is_err());
+            wide[0] = "65".to_string();
+            assert!(options(backend, "mxfp4", 8, &wide).is_err());
+        }
+    }
+
+    #[test]
+    fn both_bounds_apply_to_every_expert() {
+        let bytes = |x: [f32; 4]| x.into_iter().flat_map(f32::to_le_bytes).collect::<Vec<_>>();
+        let r = bytes([1e6, 0., 1., 0.]);
+        let tiny = bytes([1e6, 0., 1., 1e-6]);
+        assert!(metrics(&tiny, &r, 2).unwrap().passes());
+        let outlier = bytes([1e6, 0., 1., 1e-4]);
+        assert!(metrics(&outlier, &r, 4).unwrap().passes());
+        assert!(!metrics(&outlier, &r, 2).unwrap().passes());
+        let large = bytes([1e6, 0.002, 1., 0.]);
+        assert!(!metrics(&large, &r, 2).unwrap().passes());
+        let zero = bytes([0.; 4]);
+        assert!(metrics(&zero, &zero, 2).unwrap().passes());
+        assert!(!metrics(&bytes([1e-8; 4]), &zero, 2).unwrap().passes());
+        assert!(metrics(&r, &r[..12], 2).is_err());
+        assert!(metrics(&r, &r, 3).is_err());
+        for bad in [f32::INFINITY, f32::NAN] {
+            assert!(metrics(&r, &bytes([bad; 4]), 2).is_err());
+            assert!(metrics(&bytes([bad; 4]), &r, 2).is_err());
+        }
+    }
 
     #[test]
     fn changed_fixture_or_length_cannot_pass() {
@@ -323,6 +499,22 @@ mod tests {
             assert_eq!(products(&padded, &c, 1).unwrap(), ids);
             assert!(padded_ids(&ids[4..], &c).is_err());
         }
+    }
+
+    #[test]
+    fn checker_bounds_before_allocation() {
+        for bad in [
+            "-1",
+            "+16",
+            "0",
+            "4097",
+            "18446744073709551615",
+            "4294967296",
+            "3.5",
+        ] {
+            assert!(number(bad, 8, 4096).is_err());
+        }
+        assert_eq!(number("4096", 8, 4096).unwrap(), 4096);
     }
 
     #[test]
