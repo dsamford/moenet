@@ -1,7 +1,7 @@
 // Checked native-only Flash geometry. Keep the released Nano Slice and
 // llama.cpp build independent of the additional GGUF block map.
 #pragma once
-#include "gguf.hpp"
+#include "expert-move.hpp"
 #include <charconv>
 #include <string_view>
 
@@ -64,28 +64,8 @@ inline void validate_flash(const Gguf &g) {
     describe(g,3,49,layers,true); // reject other architectures and score-space selection
 }
 
-struct FlashMove {
-    int block,first,target;
-    std::string pci;
-};
+using FlashMove=ExpertMove;
 inline FlashMove flash_move(std::string_view encoded,int begin,int end) {
-    const auto field=[&]{
-        int v=-1;
-        const auto r=std::from_chars(encoded.data(),encoded.data()+encoded.size(),v);
-        if(r.ec!=std::errc{} || v<0 || encoded.front()=='-' || r.ptr==encoded.data()+encoded.size() || *r.ptr!=',')
-            throw std::runtime_error("invalid MNB_HIP_EXPERT_MOVE");
-        encoded.remove_prefix(size_t(r.ptr-encoded.data())+1);
-        return v;
-    };
-    const int block=field(),first=field(),target=field();
-    if(block<begin || block>end || !std::binary_search(flash_blocks,flash_blocks+flash_count,block) ||
-       first<=0 || first>=512 || first%32!=0 || encoded.size()!=12)
-        throw std::runtime_error("invalid Flash expert move");
-    for(size_t i=0;i<encoded.size();i++) {
-        const char c=encoded[i];
-        if(i==4 || i==7 ? c!=':' : i==10 ? c!='.' : !((c>='0'&&c<='9') || (c>='a'&&c<='f')))
-            throw std::runtime_error("invalid Flash move device identity");
-    }
-    return {block,first,target,std::string(encoded)};
+    return expert_move(encoded,begin,end,flash_blocks);
 }
 } // namespace mnb

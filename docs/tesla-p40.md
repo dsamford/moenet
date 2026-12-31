@@ -107,3 +107,5 @@ row of this table with moenet. Check with `.\moenet.cmd inventory`: the card mus
   handling of warps, or its speed.
 - Volta and Turing cards take the same PTX. That is compiled only. No such card has run it.
 - The card cannot be the coordinator of a Mistral 5 Flash run, only a worker.
+- The card runs whole layers only. It neither gives experts of a layer to another card nor computes them for one, and the worker
+  doesn't report it as able to. The code for that compiles for `sm_61` and has not run yet, not even on a newer card.

@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {promptLayerSample} from '../tools/gpu-report.mjs';
-import {residentCosts} from '../tools/gpu-registration.mjs';
+import {confirmPromptCosts,residentCosts} from '../tools/gpu-registration.mjs';
 import {chooseAfterUnload,reviewResident} from '../tools/gpu-benchmark.mjs';
 
 const split=[5,5,6,6,6],unit=[1,1.6,1.6,1.6,1.6];
@@ -55,4 +55,36 @@ test('ignore short, incomplete, misaligned or nonphysical samples',()=>{
     change(report,report.sites[1]);
     assert.equal(promptLayerSample(report),undefined);
   }
+});
+
+test('Automatic corrects a repeatable prefill error without a fixed cut or a VRAM override',()=>{
+  const timed={...options,devices:devices.map(d=>({...d,layerMs:1.6}))};
+  const plan=chooseAfterUnload(timed),sample=promptLayerSample(fixture());
+  assert.equal(plan.policy,'all-layer-ms');
+  assert.deepEqual(plan.layerCounts,split);
+  const first=confirmPromptCosts(plan,sample,16);
+  assert.equal(first.costs,undefined);
+  const {costs}=confirmPromptCosts(plan,sample,16,first.pending);
+  assert.ok(costs.every((v,i)=>Math.abs(v-unit[i])<1e-9));
+  const adjusted={...timed,devices:timed.devices.map((d,i)=>({...d,layerMs:costs[i]}))};
+  assert.deepEqual(reviewResident(adjusted,plan).to,[8,5,5,5,5]);
+  assert.equal(reviewResident(adjusted,chooseAfterUnload(adjusted)).reload,false);
+  assert.deepEqual(plan.devices.map(d=>d.layerMs),devices.map(()=>1.6));
+});
+
+test('prompt confirmation is scoped to the same placement, phase and stable devices',()=>{
+  const timed={...options,devices:devices.map(d=>({...d,layerMs:1.6}))};
+  const plan=chooseAfterUnload(timed),sample=promptLayerSample(fixture());
+  const {pending}=confirmPromptCosts(plan,sample,16);
+  const noisy=structuredClone(sample);
+  noisy.devices[1].layerMs=3;
+  assert.equal(confirmPromptCosts(plan,noisy,16,pending).costs[1],1.6);
+  for(const value of [0.65,1.38,1.59,2.1]) {
+    noisy.devices[0].layerMs=value;
+    assert.equal(confirmPromptCosts(plan,noisy,16,pending).costs,undefined);
+  }
+  assert.equal(confirmPromptCosts(chooseAfterUnload(timed),sample,16,pending).costs,undefined);
+  for(const args of [[plan,sample,8],[plan,undefined,16],[{...plan,policy:'resident-experts'},sample,16],
+     [{...plan,expertMoves:[{}]},sample,16],[plan,{...sample,devices:sample.devices.slice(1)},16]])
+    assert.deepEqual(confirmPromptCosts(...args,pending),{});
 });

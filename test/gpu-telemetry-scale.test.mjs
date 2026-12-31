@@ -6,17 +6,25 @@ import {join} from 'node:path';
 import {setTimeout as delay} from 'node:timers/promises';
 import {maxCards} from '../runtime/wan/layer-files.mjs';
 import {RunSampler} from '../runtime/wan/run-sampler.mjs';
-import {RunRecorder,maxBatches,packPart,packParts,readPart,readParts} from '../runtime/wan/run-report.mjs';
-import {combineParts,readReport,render,timingLines} from '../tools/gpu-report.mjs';
+import {RunRecorder,maxBatches,maxSites,maxWorkerSlots,nanoReportSlots,packPart,packParts,readPart,readParts} from '../runtime/wan/run-report.mjs';
+import {combineParts,readReport,render,summarize,timingLines} from '../tools/gpu-report.mjs';
 import {gpuTelemetry} from '../tools/gpu-telemetry.mjs';
+
+test('Nano uses a wide table only if every participating reader supports it',()=>{
+  const newer={shareReports:true,reportSlots:maxWorkerSlots},older={shareReports:true};
+  assert.equal(nanoReportSlots([older]),8);
+  assert.equal(nanoReportSlots([newer,newer,older]),8);
+  assert.equal(nanoReportSlots([newer,{...newer,reportSlots:1e6}]),8);
+  assert.equal(nanoReportSlots([newer,{shareReports:false},newer]),maxWorkerSlots);
+});
 
 const indexes=(n,start=1)=>Array.from({length:n},(_,i)=>i+start);
 const id='fedcba9876543210',promptTokens=16;
 const measured=index=>({index,queueMs:.25,serviceMs:index+.5,idleMs:index+.5});
 function simulated(count,{ahead=false,skew=0,windowsCount=1}={}) {
   const ids=indexes(count,windowsCount),localIds=indexes(windowsCount,0);
-  const local=new RunRecorder({id});
-  const peer=new RunRecorder({id,role:'worker',site:1});
+  const local=new RunRecorder({id,slots:maxWorkerSlots});
+  const peer=new RunRecorder({id,role:'worker',site:1,slots:maxWorkerSlots});
   const format='int8';
   for(const recorder of [local,peer]) {
     recorder.set({promptTokens,rows:16,maxDraft:7,returnMode:'head',pipeline:12});
@@ -53,8 +61,8 @@ function simulated(count,{ahead=false,skew=0,windowsCount=1}={}) {
   return {saved,inference,...logs};
 }
 
-test('one link reports every local worker slot, including the last of eight Linux cards',()=>{
-  assert.equal(maxCards,8);
+test('one link reports every local worker slot through the Nano inventory limit',()=>{
+  assert.ok(maxCards>8);
   for(const n of indexes(maxCards)) {
     const {saved,inference,windows,linux}=simulated(n);
     assert.equal(saved.links.length,2);
@@ -86,7 +94,7 @@ test('allow accumulated microsecond rounding while rejecting inconsistent stages
   assert.throws(()=>gpuTelemetry({...inference,coverage:inference.coverage.toReversed()},windows,linux),/worker count/);
 });
 
-test('all eight workers count rejected chains and abandoned batches without treating them as accepted steps',()=>{
+test('all workers count rejected chains and abandoned batches without treating them as accepted steps',()=>{
   const {inference,windows,linux}=simulated(maxCards,{ahead:true});
   const report=gpuTelemetry(inference,windows,linux,{frames:true});
   assert.equal(report.decode.count,4);
@@ -100,7 +108,7 @@ test('all eight workers count rejected chains and abandoned batches without trea
 });
 
 test('native timing retention obeys the batch bound on long prompts, even for late stderr',()=>{
-  const remote=new RunRecorder({id,role:'worker',site:1}),workers=indexes(maxCards).map(measured);
+  const remote=new RunRecorder({id,role:'worker',site:1,slots:maxWorkerSlots}),workers=indexes(maxCards).map(measured);
   remote.begin();
   for(const {index} of workers) remote.gpu(index,{device:'Vulkan'+(index-1)});
   for(let seq=1;seq<=maxBatches+1;seq++) {
@@ -113,12 +121,13 @@ test('native timing retention obeys the batch bound on long prompts, even for la
   assert.equal(remote.gpuMs.size,maxCards*remote.batches.length);
   const b=readPart(packPart(remote.finish('ok')),1);
   assert.equal(b.batches.columns.gpu7Ms.at(-1),8);
+  assert.equal(b.batches.columns['gpu'+(maxCards-1)+'Ms'].at(-1),maxCards);
   assert.equal(b.batches.columns.seq.length+b.batches.omitted,maxBatches+1);
   assert.ok(!b.batches.columns.seq.includes(gone));
   assert.throws(()=>timingLines({complete:true,sites:[{role:'coordinator',site:0,batches:{}},b]}),/all batches/);
 });
 
-test('sensor samples remain paired with their own card across an eight-GPU Linux host',async t=>{
+test('sensor samples remain paired with their own card across a full Linux inventory',async t=>{
   const root=await mkdtemp(join(tmpdir(),'moenet-8gpu-'));
   t.after(()=>rm(root,{recursive:true,force:true}));
   const cards=indexes(maxCards).toReversed().map(index=>({index,root:join(root,'card'+index),vendor:'amd'}));
@@ -139,12 +148,40 @@ test('multiple local GPUs keep their slots and shift Linux worker indices withou
     const {saved,inference,windows,linux}=simulated(maxCards,{windowsCount});
     const last=windowsCount+maxCards-1;
     assert.equal(saved.summary.workers.length,last+1);
-    assert.equal(saved.sites[1].batches.columns.gpu7Ms.at(-1),last+.25);
-    assert.equal(saved.sites[1].batches.columns.gpu8Ms,undefined);
+    assert.equal(saved.sites[1].batches.columns['gpu'+(maxCards-1)+'Ms'].at(-1),last+.25);
+    assert.equal(saved.sites[1].batches.columns['gpu'+maxCards+'Ms'],undefined);
     const report=gpuTelemetry(inference,windows,linux);
     assert.equal(report.decode.workers[0].index,windowsCount);
     assert.equal(report.decode.workers.at(-1).index,last);
     assert.equal(report.decode.workers.at(-1).nativeMs.mean,last+.25);
     assert.throws(()=>gpuTelemetry(inference,windows,linux.replace('W'+last+' ','W1 ')),/extra Linux worker/);
   }
+});
+
+test('missing timing slots after the eighth worker do not shift another card’s samples',()=>{
+  const {saved}=simulated(10);
+  const {columns}=saved.sites[1].batches;
+  for(const name of ['service','gpu','idle','queue']) delete columns[name+'8Ms'];
+  const {workers}=summarize(saved.sites);
+  assert.equal(workers[9].output.gpuMs,null);
+  assert.equal(workers[10].output.gpuMs.p50,10.25);
+});
+
+test('large Flash reports cover every active site and GPU, preserving site and slot checks',()=>{
+  const sitePart=(site,n)=>{
+    const r=new RunRecorder({id,role:site?'worker':'coordinator',site,slots:maxWorkerSlots});
+    r.begin();
+    const workers=indexes(n,site).map(measured);
+    for(const {index} of workers) r.gpu(index,{device:'Vulkan'+index});
+    r.batch({seq:1,pos:0,rows:1,at:0,workers});
+    const part=r.finish('ok');
+    return site?readPart(packPart(part),site):part;
+  };
+  const parts=indexes(maxSites,0).map(i=>sitePart(i,1));
+  const last=parts.at(-1),payload=packParts(parts);
+  assert.equal(readParts(payload,last).parts.length,maxSites);
+  assert.throws(()=>sitePart(maxSites,1),/site/);
+  const big=sitePart(1,maxWorkerSlots);
+  assert.equal(big.batches.columns['service'+(maxWorkerSlots-1)+'Ms'][0],maxWorkerSlots+.5);
+  assert.deepEqual(readParts(packParts([parts[0],big]),big).parts[1],big);
 });
