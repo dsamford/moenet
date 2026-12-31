@@ -704,6 +704,7 @@ MNB_EXPORT int mnb_rows_v1(mnb_device *dev,const mnb_segment_desc *desc,mnb_rows
         need(dev && desc && rows && rows->struct_size>=sizeof(*rows),"invalid row query");
         rows->max_rows=MNB_MAX_PROMPT_ROWS;
         rows->best_rows=0;
+        rows->flags=MNB_ROWS_EXACT;
     });
 }
 int mnb_segment_create(mnb_device *dev,const mnb_segment_desc *desc,mnb_segment **segment) {

@@ -121,7 +121,7 @@ inline mnb_device_info query(const Library &lib,int index) {
 inline mnb_rows most_rows(const Library &lib,mnb_device *dev,const mnb_segment_desc &d) {
     mnb_rows r{};
     r.struct_size=sizeof(r);
-    if(!lib.rows_v1) {r.max_rows=MNB_MAX_ROWS; return r;}
+    if(!lib.rows_v1) {r.max_rows=MNB_MAX_ROWS; r.flags=MNB_ROWS_EXACT; return r;} // the rule for ABI v1
     if(lib.rows_v1(dev,&d,&r)) throw std::runtime_error(lib.last_error(dev));
     if(r.max_rows<MNB_MAX_ROWS || r.max_rows>MNB_MAX_PROMPT_ROWS || r.best_rows>r.max_rows) throw std::runtime_error("invalid answer to the row query");
     return r;

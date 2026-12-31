@@ -235,12 +235,15 @@ MNB_EXPORT int mnb_segment_memory(mnb_segment *segment, mnb_memory *memory);
  * the last bits may differ from small batches, because chunked or fused products
  * round differently. What still holds for every size, bit for bit: the same calls
  * give the same results, and rows decoded after a batch and rolled back leave no
- * trace. Rows of a large batch itself may be rolled back too (max_rollback). */
+ * trace. Rows of a large batch itself may be rolled back too (max_rollback).
+ * A backend whose rows don't depend on the batch size at any size sets
+ * MNB_ROWS_EXACT, and the self-test then demands it. */
+#define MNB_ROWS_EXACT 1u
 typedef struct mnb_rows {
     uint32_t struct_size;
     uint32_t max_rows;          /* MNB_MAX_ROWS..MNB_MAX_PROMPT_ROWS */
     uint32_t best_rows;         /* prompt rows per batch worth using, by measurement; 0: unknown */
-    uint32_t reserved;
+    uint32_t flags;             /* MNB_ROWS_* */
 } mnb_rows;
 typedef int (*mnb_rows_v1_fn)(mnb_device *,const mnb_segment_desc *,mnb_rows *);
 
