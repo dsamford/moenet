@@ -2,7 +2,7 @@
 
 Nano and Flash share worker enrollment, the ordered relay, VRAM and machine selection rules, and the pipeline cost model. For Flash use [the outbound relay guide](mistral-5-flash.md#outbound-only-flash-relay). The commands, eight-card host limit, Nano file sync and optional direct links below apply to Nano.
 
-A session can use the coordinator and up to eight other machines, each with one to eight GPUs. The coordinator runs the first layers and every other machine one consecutive range. A batch visits each machine once per round.
+Each active GPU must own a routed layer. The [hierarchical planner](hierarchical-placement.md) allows up to 28 active stages for Nano or 36 for Flash, including the coordinator. The coordinator runs the first layers and every other machine one consecutive range. A batch visits each machine once per round.
 
 All machines connect to the coordinator, as before. It passes each machine's result on to the next one. No machine but the coordinator needs an open port. With [`--peer-links`](#direct-links-between-workers) neighbouring workers send their results to each other directly instead.
 
@@ -37,13 +37,13 @@ The first lines of the answer name the chain, the layers of each machine and the
 
 ## How the machines are chosen
 
-The planner asks each ready machine for its free memory right before the run. It uses the measured round trip and speed of each connection, and the link format of each. Up to five candidates, it tries every order. With six to eight candidates, it tracks which layers each subset can cover and keeps promising orders ending at each machine. This preserves feasible splits while bounding planning time. It may miss a faster order. Each retained order uses the same detailed memory and layer timing checks.
+The planner asks each ready machine for its free memory right before the run. It uses the measured round trip and speed of each connection, and the link format of each. Up to five candidates, it tries every order. Nano uses subset search for six to eight candidates without peer samples. With larger rosters or six or more candidates with peer samples it retains a bounded selection of promising orders and layer cuts. It may miss a feasible order or a faster one. Each retained order uses the same detailed memory and layer timing checks.
 
 * **A machine that only slows the output stays unused.** The answer says so in one line. Each further machine adds a full round trip to every round, because the coordinator passes the data on. A direct link makes that shorter. If one other machine can hold all remaining layers, that is usually faster.
 * `--with` overrides this, but not the memory limit. If the layers do not fit, the run is refused and the message names the missing bytes of each GPU. Every machine stays ready.
 * With relaying, the coordinator uploads each batch once per worker machine. This can limit prompt speed. Compatible MXFP4 internet links default to INT8. BF16 and INT8 both reduce bytes and round values. See [link formats](gpu-quickstart.md#local-networks-and-link-formats).
 
-Use `--without` to narrow the candidate list to eight machines if more are ready. Excluded machines receive no placement probes. A worker started with an explicit `--layers` range can only use the files it already has and that initial range.
+Use `--without` to exclude machines from an automatic run. Excluded machines receive no placement probes. A worker started with an explicit `--layers` range can only use the files it already has and that initial range.
 
 A worker with a small GPU gets as many layers as its free memory allows. Limit it with `--vram-limit`. It only ever receives layers of its own range. Only the last machine needs the tail file for `--return head`.
 

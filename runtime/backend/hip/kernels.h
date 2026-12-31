@@ -557,6 +557,47 @@ __global__ __launch_bounds__(256) void group_kernel(const int32_t *__restrict__ 
         groups->count=count;
     }
 }
+// The same for a block with experts on other cards: only jobs with a slot >= 0 here.
+__global__ __launch_bounds__(256) void group_local_kernel(const int32_t *__restrict__ ids,const int32_t *__restrict__ slots,Groups *__restrict__ groups,int32_t *__restrict__ order,uint32_t jobs) {
+    __shared__ int32_t slot[MAX_JOBS],sorted[MAX_JOBS],first[MAX_JOBS];
+    const uint32_t me=threadIdx.x;
+    for(uint32_t i=me;i<jobs;i+=256) slot[i]=slots[ids[i]];
+    __syncthreads();
+    uint32_t local=0;
+    for(uint32_t j=0;j<jobs;j++) local+=slot[j]>=0;
+    for(uint32_t i=me;i<jobs;i+=256) {
+        if(slot[i]<0) continue;
+        uint32_t less=0,same=0;
+        for(uint32_t j=0;j<jobs;j++) if(slot[j]>=0) {less+=slot[j]<slot[i]; same+=slot[j]==slot[i] && j<i;}
+        sorted[less+same]=int32_t(i);
+        first[less+same]=int32_t(less);
+    }
+    __syncthreads();
+    for(uint32_t k=me;k<local;k+=256) {
+        order[k]=sorted[k];
+        if((k-uint32_t(first[k]))%TILE) continue;
+        int32_t at=0,rows=0;
+        for(uint32_t j=0;j<k;j++) at+=(j-uint32_t(first[j]))%TILE==0;
+        for(uint32_t j=k;j<local && j<k+TILE && first[j]==first[k];j++) rows++;
+        groups->g[at]={slot[sorted[k]],int32_t(k),rows};
+    }
+    if(me==0) {
+        int32_t count=0;
+        for(uint32_t j=0;j<local;j++) count+=(j-uint32_t(first[j]))%TILE==0;
+        groups->count=count;
+    }
+}
+// Small arrays to or from coherent host memory. One launch costs less than two copy commands.
+__global__ __launch_bounds__(256) void exchange_kernel(const int32_t *__restrict__ numbers,int32_t *__restrict__ to_numbers,uint32_t count,
+                                                       const float *__restrict__ x,float *__restrict__ to,uint32_t n) {
+    const uint32_t me=blockIdx.x*256+threadIdx.x,step=gridDim.x*256;
+    for(uint32_t i=me;i<count;i+=step) to_numbers[i]=numbers[i];
+    for(uint32_t i=me;i<n;i+=step) to[i]=x[i];
+}
+// Rows that came back from other cards to their places. `from` and `numbers` are host memory.
+__global__ __launch_bounds__(256) void place_kernel(const float *__restrict__ from,const int32_t *__restrict__ numbers,float *__restrict__ to,uint32_t rows,uint32_t n) {
+    for(uint64_t i=blockIdx.x*256ull+threadIdx.x;i<uint64_t(rows)*n;i+=gridDim.x*256ull) to[uint64_t(numbers[i/n])*n+i%n]=from[i];
+}
 // ---- attention ------------------------------------------------------------
 // Rows [rows][n] to binary16 at position pos.. of a cache.
 __global__ __launch_bounds__(256) void cache_kernel(const float *__restrict__ x,uint16_t *__restrict__ cache,uint32_t pos,uint32_t rows,uint32_t n) {

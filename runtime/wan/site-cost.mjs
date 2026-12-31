@@ -8,7 +8,8 @@ const total=list=>list.reduce((a,b)=>a+b,0);
 // The direct link between two machines, in either direction.
 const between=(links,a,b)=>links?.find(l=>l.ids.includes(a.id)&&l.ids.includes(b.id));
 
-export function estimatePipeline(chain,cost,{rows,tile,depth,head,links,hops:fixed,wireSize,roundOtherMs=0,cardMs=0}) {
+export function estimatePipeline(chain,cost,{rows,tile,depth,head,links,hops:fixed,wireSize,roundOtherMs=0,cardMs=0,
+  expertPrefillMs=cost,expertServiceMs=[]}) {
   // Bytes to and from one machine. Only the last one sends the short reply.
   const hop=(m,i,n,phase)=>{
     const format=phaseFormats(m.format)[phase],short=head&&i===chain.length-1;
@@ -35,10 +36,12 @@ export function estimatePipeline(chain,cost,{rows,tile,depth,head,links,hops:fix
   };
   const round=trip(tile,'decode',fixed),{hops}=round,linkMs=round.ms;
   const roundMs=roundOtherMs+total(cost)+cost.length*cardMs+linkMs;
-  // The prompt runs as a pipeline: its slowest stage sets the pace.
+  // Each stage already waits for helpers. Count that elapsed time once
+  // around the loop. A GPU can also service jobs for several other stages,
+  // so its aggregate device work bounds the period independently.
   const batch=trip(rows,'prefill',hops);
-  const stages=[...cost.map(ms=>ms+cardMs),...batch.stages];
-  const loop=total(cost)+cost.length*cardMs+batch.ms;
+  const stages=[...expertPrefillMs.map(ms=>ms+cardMs),...expertServiceMs,...batch.stages];
+  const loop=total(expertPrefillMs)+cost.length*cardMs+batch.ms;
   const batchMs=Math.max(...stages,loop/depth);
   return {hops,roundMs,linkMs,batchMs};
 }

@@ -69,12 +69,12 @@ export function siteChoice(config) {
   return checkedWorkers(workerChoice(config,devices),config.profile);
 }
 
-// List native devices without loading a model.
-export async function nativeInventory(bin=gpuBin(),signal) {
+// List native devices without loading a model. `source` is the environment to list them in.
+export async function nativeInventory(bin=gpuBin(),signal,source=process.env) {
   signal?.throwIfAborted();
   const exe=join(bin,nativeWorker());
   if(!existsSync(exe)) throw Error('This installation has no native GPU worker. '+(process.platform==='darwin'?'Run runtime/backend/build-macos.sh':'Use --backend vulkan'));
-  const {stdout}=await promisify(execFile)(exe,['--devices'],{windowsHide:true,timeout:60000,env:nativeEnvironment(),signal});
+  const {stdout}=await promisify(execFile)(exe,['--devices'],{windowsHide:true,timeout:60000,env:nativeEnvironment(undefined,source),signal});
   const info=JSON.parse(stdout);
   if(info?.kind!=='moenet-native-info-v1'||!Array.isArray(info.backends)) throw Error('Invalid native GPU inventory');
   for(const b of info.backends) if(b?.backend==='metal') for(const d of b.devices??[]) d.deviceId='metal:'+d.index;
@@ -169,7 +169,10 @@ export function matchNative(choice,vulkan,inventory) {
     if(!/^Vulkan(0|[1-9]\d*)$/.test(id)||Number(id.slice(6))>=65535) throw Error('Invalid Vulkan device ordinal');
     const ordinal=Number(id.slice(6)),slots=Array(ordinal+1).fill(65535);
     slots[ordinal]=index;
-    return {id,backend,path,experts,arch,driver,index,pci,slots:slots.join(',')};
+    return {id,backend,path,experts,arch,driver,index,pci,slots:slots.join(','),
+      ...(backend==='hip'&&native[0].nanoExpertSplit===true&&{nanoExpertSplit:true}),
+      ...(backend!=='metal'&&experts==='int8'&&native[0].expertPoolV1===true&&
+        {expertPoolV1:true,expertAdmissionV2:native[0].expertAdmissionV2===true})};
   });
 }
 
@@ -239,8 +242,9 @@ export async function measuredLayers(workers,saved={},time=layerTime) {
 export const isNative=worker=>worker?.backend==='native'||backends.includes(worker?.backend);
 
 // The public part, sent to the coordinator and written into reports.
-export function workerSummary({id,backend,path,experts,arch,driver,sha256,tested}) {
-  return backend==='vulkan'?{id,backend,...(tested&&{tested})}:{id,backend,path,experts,arch,driver,sha256,...(tested&&{tested})};
+export function workerSummary({id,backend,path,experts,arch,driver,sha256,tested,expertPoolV1}) {
+  return backend==='vulkan'?{id,backend,...(tested&&{tested})}:{id,backend,path,experts,arch,driver,sha256,...(tested&&{tested}),
+    ...(expertPoolV1===true&&experts==='int8'&&backend!=='metal'&&{expertPoolV1:true})};
 }
 
 const testedWords={known:'known card',here:'self-tested here'};

@@ -9,6 +9,7 @@ import {parseArgs} from 'node:util';
 import {maxGpuDraft} from '../runtime/wan/context.mjs';
 import {reportedFormats,wireSize} from '../runtime/wan/link-format.mjs';
 import {linkName,reasonText} from '../runtime/wan/link-class.mjs';
+import {finishExperts,saveExperts,shareExpertCounts} from './expert-report.mjs';
 import {RunRecorder,aheadStates,checkParts,checkPart,maxReportBytes,maxSites,p99,readParts,reportKind,reportWorkerSlots,round,spread} from '../runtime/wan/run-report.mjs';
 
 const sum=values=>values.reduce((s,x)=>s+x,0);
@@ -25,15 +26,22 @@ function records(table) {
   return Array.from({length},(_,i)=>Object.fromEntries(names.map(n=>[n,table.columns[n][i]])));
 }
 
-// The eight slots of every report, and more where a Flash site filled them.
-const slotted=part=>part.gpus.filter((_,k)=>k<reportWorkerSlots||part.batches?.columns['service'+k+'Ms']!==undefined);
+// Preserve original column positions when a late worker omits all of
+// its samples. Filtering a middle slot would attribute the next card's
+// timings to the wrong device. Older reports can omit all extra slots.
+function slotted(part) {
+  const columns=part.batches?.columns;
+  let end=part.gpus.length;
+  while(end>reportWorkerSlots&&!['service','gpu','idle','queue'].some(k=>columns?.[k+(end-1)+'Ms'])) end--;
+  return part.gpus.slice(0,end);
+}
 
 // A Flash worker never learns the length of the prompt. The coordinator's part has it.
 function batchesOf(part,promptTokens=part.options?.promptTokens) {
-  const rows=records(part.batches);
+  const rows=records(part.batches),workers=slotted(part);
   return rows.map((b,i)=>({...b,output:promptTokens!==null&&promptTokens!==undefined&&b.pos>=promptTokens,
     changed:i>0?b.rows!==rows[i-1].rows:null,
-    workers:slotted(part).map((g,k)=>({index:g.index,idle:b['idle'+k+'Ms']??null,queue:b['queue'+k+'Ms']??null,
+    workers:workers.map((g,k)=>({index:g.index,idle:b['idle'+k+'Ms']??null,queue:b['queue'+k+'Ms']??null,
       service:b['service'+k+'Ms']??null,gpu:b['gpu'+k+'Ms']??null}))}));
 }
 
@@ -226,7 +234,7 @@ export function summarize(parts,missing=[]) {
   const prompt=batches.filter(b=>!b.output),a=prompt[Math.floor(prompt.length*.1)],z=prompt[Math.floor(prompt.length*.9)];
   const speed=r?{promptTokensPerSecond:rate(r.promptTokens,r.firstTokenMs),
     promptSteadyTokensPerSecond:a&&z&&z.pos>a.pos?rate(z.pos-a.pos,z.startMs-a.startMs):null,
-    outputTokensPerSecond:rate(r.outputTokens-1,r.wallMs-r.firstTokenMs),firstTokenMs:round(r.firstTokenMs)}:null;
+    outputTokensPerSecond:Number.isFinite(r.firstTokenMs)?rate(r.outputTokens-1,r.wallMs-r.firstTokenMs):null,firstTokenMs:round(r.firstTokenMs)}:null;
   const steps=records(main.rounds);
   let rounds=null;
   const bySequence=new Map();
@@ -337,6 +345,9 @@ export function promptLayerSample(report) {
 // ends, and the combined report over it when the other parts arrive.
 export class RunReporter extends RunRecorder {
   #pids=new Set();
+  #sources=new Map();
+  #localExperts;
+  #received=[];
   #file;
   #part;
   constructor({dir,log=console.error,sites=2,peer=false,print=false,...options}) {
@@ -351,7 +362,13 @@ export class RunReporter extends RunRecorder {
     if(this.open) sampler.begin();
   }
   process(pid) {if(Number.isSafeInteger(pid)) this.#pids.add(pid);}
+  expertSource(index,source) {
+    if(this.open&&this.gpus.has(index)) this.#sources.set(index,source);
+  }
   begin(phase) {
+    this.#sources.clear();
+    this.#localExperts=undefined;
+    this.#received=[];
     this.promptSample=undefined;
     if(this.role==='coordinator') this.id=randomBytes(8).toString('hex');
     super.begin(phase);
@@ -381,6 +398,13 @@ export class RunReporter extends RunRecorder {
       this.#part=this.finish(status,{at});
     }
     for(const d of this.#part.dropped) this.log('Run report without '+leftOut(d));
+    if(this.#sources.size) {
+      try {
+        this.#localExperts=await finishExperts(this.#sources,this.#part,details.finalPosition,shareExpertCounts());
+        if(this.role==='worker'&&this.#localExperts) this.#part.expertTotals=this.#localExperts;
+      } catch {this.log('Expert totals unavailable for this request.');}
+      this.#sources.clear();
+    }
     this.#file=undefined;
     await this.lacking(this.peer?'pending':'not-offered');
     return this.#part;
@@ -393,7 +417,7 @@ export class RunReporter extends RunRecorder {
     this.waiting=reason==='pending';
     await this.#write(combineParts([this.part()],missing));
   }
-  async combine(body) {
+  async combine(body,received=[]) {
     // Contents only: the frame itself was complete.
     let read;
     try {
@@ -405,7 +429,10 @@ export class RunReporter extends RunRecorder {
     } catch {return this.lacking('invalid');}
     this.waiting=false;
     const report=combineParts(read.parts,read.missing);
-    if(this.role==='coordinator') this.promptSample=promptLayerSample(report);
+    if(this.role==='coordinator') {
+      this.promptSample=promptLayerSample(report);
+      this.#received=received;
+    }
     await this.#write(report);
   }
   // A full disk or a removed folder must not end a run.
@@ -427,6 +454,11 @@ export class RunReporter extends RunRecorder {
       } finally {await publishFile(()=>fs.unlink(temp)).catch(()=>{});}
       if(this.#file&&this.#file!==path) await publishFile(()=>fs.unlink(this.#file)).catch(()=>{});
       this.#file=path;
+      if(this.role==='coordinator'&&!report.missing.some(m=>m.reason==='pending')&&
+          (this.#localExperts||this.#received.some(p=>p.expertTotals))) {
+        try {await saveExperts(path,report,this.#localExperts,this.#received);}
+        catch {this.log('Coordinator expert totals could not be saved.');}
+      }
       if(!report.missing.some(m=>m.reason==='pending'))
         this.log((this.print?render(report)+'\n':'')+'Run report '+(report.complete?'complete':'without '+report.missing.map(m=>'site '+m.site+' ('+m.reason+')').join(', '))+'. '+path);
     } catch(e) {
@@ -444,6 +476,7 @@ export class RunReporter extends RunRecorder {
 const f=(n,digits=1)=>Number.isFinite(n)?n.toFixed(digits):'-';
 const pair=(s,digits=1)=>s?f(s.p50,digits)+' / '+f(s.p95,digits):'-';
 const gib=n=>Number.isFinite(n)?(n/2**30).toFixed(1):'-';
+const seconds=ms=>Number.isFinite(ms)?ms/1000:null;
 function columns(rows) {
   const width=rows[0].map((_,i)=>Math.max(...rows.map(r=>String(r[i]??'').length)));
   return rows.map(r=>'  '+r.map((c,i)=>i?String(c??'').padStart(width[i]):String(c??'').padEnd(width[i])).join('  ').trimEnd());
@@ -469,7 +502,7 @@ export function render(report) {
   out.push('  '+[o.profile,o.rows+' rows','pipeline '+o.pipeline,'draft '+drafting(o),'return '+(o.returnMode??'full'),
     'layers '+(o.layerCounts?.length?o.layerCounts:sites.flatMap(p=>p.gpus.map(g=>g.layers))).join('/'),'request '+(o.request??'-')].join(', '));
   if(r) out.push('Speed','  Prompt '+r.promptTokens+' tokens, '+f(s.speed.promptTokensPerSecond)+' tok/s (steady '+f(s.speed.promptSteadyTokensPerSecond)+')',
-    '  First token after '+f(s.speed.firstTokenMs/1000,2)+' s',
+    '  First token after '+f(seconds(s.speed.firstTokenMs),2)+' s',
     '  Output '+r.outputTokens+' tokens, '+f(s.speed.outputTokensPerSecond)+' tok/s'+(r.stop?', stop '+r.stop:''),
     ...(r.hashMs>0&&r.outputTokens?['  Output hashes '+f(r.hashMs/r.outputTokens,2)+' ms per token, on a side thread']:[]));
   const n=s.rounds;
@@ -513,6 +546,10 @@ export function render(report) {
   const allocated=cards.filter(({g})=>Number.isFinite(g.scratchBytes));
   if(allocated.length) out.push('Allocated by the native workers, GiB',...columns([['','weights','state','scratch','of'],
     ...allocated.map(({g})=>['W'+g.index,gib(g.weightBytes),gib(g.stateBytes),gib(g.scratchBytes),gib(g.totalBytes)])]));
+  const tested=links.filter(l=>l.startup);
+  if(tested.length) out.push('Flash startup probes before the first activation',...columns([
+    ['','probe bytes','up Mb/s','down Mb/s','round trip ms'],
+    ...tested.map(l=>[l.from+' to '+l.to,l.startup.batchBytes,f(l.startup.upMbps,1),f(l.startup.downMbps,1),pair(l.rttMs?.start)])]));
   if(links.length) out.push('Links',...columns([['','round trip start','end','up Mb/s','down Mb/s','TCP RTT ms','TCP min ms','retransmits','data segments','out of order'],
     ...links.map(l=>[l.from+' to '+l.to,pair(l.rttMs?.start),pair(l.rttMs?.end),f(l.upMbps,0),f(l.downMbps,0),
       f(l.tcp?.rttMs),f(l.tcp?.minRttMs),l.tcp?.retransmits??'-',l.tcp?.segments??'-',l.tcp?.outOfOrder??'-'])]));
@@ -558,6 +595,14 @@ export function workloadDifferences(a,b) {
 }
 
 export function compare(a,b) {
+  const chain=[a,b].some(r=>r.sites.length+(r.missing?.length??0)>2);
+  const worker=(site,index)=>(chain?'site '+site+' ':'')+'W'+index;
+  // Compare matching observations even if a card or path was added or
+  // removed. A missing observation is never a zero-time measurement.
+  function* matched(left,right,key) {
+    const [p,q]=[left,right].map(items=>new Map(items.map(v=>[key(v),v])));
+    for(const k of new Set([...p.keys(),...q.keys()])) yield [k,p.get(k),q.get(k)];
+  }
   const change=(x,y)=>Number.isFinite(x)&&Number.isFinite(y)&&x?(y>=x?'+':'')+(100*(y-x)/x).toFixed(1)+'%':'';
   // No percentage between two values that are printed as zero.
   const row=(name,x,y,digits=1)=>[name,f(x,digits),f(y,digits),Number(f(x,digits))||Number(f(y,digits))?change(x,y):''];
@@ -565,8 +610,9 @@ export function compare(a,b) {
     const main=r.sites.find(p=>p.role==='coordinator')??r.sites[0],{draftMode,policy,maxDraft,request,...o}=main.options??{};
     return {status:r.status,complete:r.complete,'draft policy':policy??draftMode,'most guesses':guessLimit({policy,maxDraft}),'rollback window':maxDraft,
       ...Object.fromEntries(Object.entries(o).map(([k,v])=>[k,Array.isArray(v)?v.join('/'):v])),
+      ...(chain&&Object.fromEntries(r.links.map(l=>['link '+l.from+' to '+l.to+' path',l.standby?'standby':l.path]))),
       ...Object.fromEntries(r.sites.flatMap(p=>[['site '+p.site+' version',p.software?.version],['site '+p.site+' decoder',p.software?.decoderSha256?.slice(0,12)],
-        ...p.gpus.map(g=>['W'+g.index,[g.name??g.device,g.backend,g.path,g.experts,g.layers+' layers',g.librarySha256?.slice(0,8)].filter(Boolean).join(' ')])]))};
+        ...p.gpus.map(g=>[worker(p.site,g.index),[g.name??g.device,g.backend,g.path,g.experts,g.layers+' layers',g.librarySha256?.slice(0,8)].filter(Boolean).join(' ')])]))};
   };
   const x=a.summary,y=b.summary;
   rows.push(row('prompt tok/s',x.speed?.promptTokensPerSecond,y.speed?.promptTokensPerSecond),
@@ -574,7 +620,7 @@ export function compare(a,b) {
     row('output tok/s',x.speed?.outputTokensPerSecond,y.speed?.outputTokensPerSecond),
     row('tokens per round',x.rounds?.tokensPerRound,y.rounds?.tokensPerRound,2),
     row('ms per round, mean',x.rounds?.meanMs,y.rounds?.meanMs),row('ms per round, p95',x.rounds?.ms?.p95,y.rounds?.ms?.p95),
-    row('first token, s',x.speed?.firstTokenMs/1000,y.speed?.firstTokenMs/1000,2),
+    row('first token, s',seconds(x.speed?.firstTokenMs),seconds(y.speed?.firstTokenMs),2),
     row('pauses of 1 s or more',x.pauses.length,y.pauses.length,0));
   for(const name of new Set([x,y].flatMap(s=>Object.keys(s.rounds?.partsMs??{}))))
     rows.push(row('  '+name,x.rounds?.partsMs?.[name],y.rounds?.partsMs?.[name]));
@@ -584,20 +630,27 @@ export function compare(a,b) {
     const [p,q]=[x,y].map(s=>s.rounds?.acceptance[position-1]),show=v=>v?f(100*v.rate,0)+'% of '+v.offered:'-';
     rows.push(['guess '+position+' accepted',show(p),show(q),p&&q?(q.rate>=p.rate?'+':'')+(100*(q.rate-p.rate)).toFixed(0)+' points':'']);
   }
-  for(const index of new Set([x,y].flatMap(s=>s.workers.map(w=>w.index)))) {
-    const [p,q]=[x,y].map(s=>s.workers.find(w=>w.index===index));
+  for(const [name,p,q] of matched(x.workers,y.workers,w=>worker(w.site,w.index))) {
     for(const phase of ['prompt','output']) {
-      rows.push(row('W'+index+' GPU ms, '+phase,p?.[phase]?.gpuMs?.p50,q?.[phase]?.gpuMs?.p50));
-      rows.push(row('W'+index+' idle ms, '+phase,p?.[phase]?.idleMs?.p50,q?.[phase]?.idleMs?.p50));
+      rows.push(row(name+' GPU ms, '+phase,p?.[phase]?.gpuMs?.p50,q?.[phase]?.gpuMs?.p50));
+      rows.push(row(name+' idle ms, '+phase,p?.[phase]?.idleMs?.p50,q?.[phase]?.idleMs?.p50));
+      if(chain) rows.push(row(name+' queue ms, '+phase,p?.[phase]?.queueMs?.p50,q?.[phase]?.queueMs?.p50,2));
     }
     for(const rows_ of new Set([p,q].flatMap(w=>w?.output?.byRows.map(z=>z.rows)??[]))) {
       const [m,n]=[p,q].map(w=>w?.output?.byRows.find(z=>z.rows===rows_)?.gpuMs?.p50);
-      if(m!==undefined&&n!==undefined) rows.push(row('  W'+index+' GPU ms, output, '+rows_+' rows',m,n));
+      if(m!==undefined&&n!==undefined) rows.push(row('  '+name+' GPU ms, output, '+rows_+' rows',m,n));
     }
   }
-  for(const l of a.links) {
-    const other=b.links.find(z=>z.from===l.from&&z.to===l.to);
-    rows.push(row('link '+l.from+' to '+l.to+' round trip ms',l.rttMs?.start?.p50,other?.rttMs?.start?.p50));
+  for(const [name,p,q] of matched(a.links,b.links,l=>'link '+l.from+' to '+l.to)) {
+    rows.push(row(name+' round trip ms',p?.rttMs?.start?.p50,q?.rttMs?.start?.p50));
+    if(!chain) continue;
+    rows.push(row(name+' final round trip ms',p?.rttMs?.end?.p50,q?.rttMs?.end?.p50));
+    for(const dir of ['up','down']) {
+      const key=dir+'Mbps';
+      rows.push(row(name+' startup '+dir+' Mb/s',p?.startup?.[key],q?.startup?.[key]),
+        row(name+' '+dir+' Mb/s',p?.[key],q?.[key]));
+    }
+    rows.push(row(name+' sent bytes',p?.sentBytes,q?.sentBytes,0),row(name+' received bytes',p?.receivedBytes,q?.receivedBytes,0));
   }
   const [p,q]=[facts(a),facts(b)];
   const different=[...new Set([...Object.keys(p),...Object.keys(q)])].filter(k=>p[k]!==q[k]);
