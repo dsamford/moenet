@@ -109,9 +109,9 @@ struct metal_engine : mmt::engine {
         @try {
             made = [device newLibraryWithSource:[NSString stringWithUTF8String:source.c_str()] options:options error:&error];
         } @catch (NSException *e) {
-            throw std::runtime_error("Metal refused the shader options: " + text([e reason]));
+            throw std::runtime_error("Metal refused the shader options: " + mmt::first_error(text([e reason])));
         }
-        if (!made) throw std::runtime_error("Metal could not compile the shaders: " + text(error));
+        if (!made) throw std::runtime_error("Metal could not compile the shaders: " + mmt::first_error(text(error)));
         return made;
     }
 
@@ -119,7 +119,7 @@ struct metal_engine : mmt::engine {
         @autoreleasepool {
             try {
                 tensor_library = compile(std::string(text_params) + text_common + text_tensor, fewest);
-                for (const char *old : {"product_tensor_4", "product_tensor_8", "product_tensor_16"}) pipelines.erase(old);
+                for (const char *old : {"product_tensor_8", "product_tensor_16"}) pipelines.erase(old);
                 return true;
             } catch (const std::exception &e) { why = e.what(); }
             return false;
@@ -135,7 +135,7 @@ struct metal_engine : mmt::engine {
         if (!f) throw std::runtime_error(std::string("no kernel ") + name);
         NSError *error = nil;
         id<MTLComputePipelineState> p = [device newComputePipelineStateWithFunction:f error:&error];
-        if (!p) throw std::runtime_error(std::string("Metal could not build the kernel ") + name + ": " + text(error));
+        if (!p) throw std::runtime_error(std::string("Metal could not build the kernel ") + name + ": " + mmt::first_error(text(error)));
         if ([p threadExecutionWidth] != 32) throw std::runtime_error(std::string("the kernel ") + name + " does not run with 32 threads per simdgroup");
         pipelines[name] = p;
         return p;
@@ -212,7 +212,7 @@ struct metal_engine : mmt::engine {
             std::string wrong;
             for (id<MTLCommandBuffer> c : sent) {
                 if ([c status] != MTLCommandBufferStatusCompleted) [c waitUntilCompleted];
-                if (wrong.empty() && ([c status] == MTLCommandBufferStatusError || [c error])) wrong = "the GPU reported an error: " + text([c error]);
+                if (wrong.empty() && ([c status] == MTLCommandBufferStatusError || [c error])) wrong = "the GPU reported an error: " + mmt::first_error(text([c error]));
             }
             sent.clear();
             if (!wrong.empty()) throw std::runtime_error(wrong);

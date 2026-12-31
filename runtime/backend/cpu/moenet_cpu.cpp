@@ -214,6 +214,10 @@ struct mnb_segment {
     uint32_t end=0,base=0,floor=0; // held, first real row, lowest rollback target
     bool ready=false,failed=false;
     uint32_t slots=0,columns=0;
+    // Private expert counts, like the devices': the choices of the last decode, block by block.
+    std::vector<int32_t> chosen;
+    uint32_t chosen_rows=0;
+    bool listing=false,in_decode=false;
 
     Layer &layer(int32_t block) {
         for(auto &l: L) if(l.l.block==block) return l;
@@ -223,6 +227,9 @@ struct mnb_segment {
     // Rows below `pos` count as zero. Cached rows are always written before
     // they are read, so a plain reset need not clear the attention caches.
     void clear(uint32_t pos) {
+        chosen.clear();
+        chosen_rows=0;
+        in_decode=false;
         for(auto &l: L) {
             if(l.l.mixer==MNB_MIXER_ATTENTION) {
                 std::fill_n(l.key.begin(),size_t(pos)*d.head_dim,uint16_t(0));
@@ -421,6 +428,7 @@ struct mnb_segment {
     Row routed(Layer &l,const float *f,const float *q,uint32_t rows) {
         const uint64_t U=d.experts_used,Z=d.latent,F=d.expert_width;
         const Row pick=router(l,q,rows),latent=linear(l.w["ffn_latent_down.weight"],q,rows);
+        if(listing && in_decode) for(uint64_t j=0;j<rows*U;j++) chosen.push_back(int32_t(pick[j/U*2*U+j%U]));
         const Weight &up=l.w["ffn_up_exps.weight"],&down=l.w["ffn_down_exps.weight"];
         Row part(rows*U*Z);
         MNB_EACH_DYNAMIC(j,rows*U) {
@@ -761,7 +769,13 @@ int mnb_segment_decode(mnb_segment *s,uint32_t pos,uint32_t rows,const float *in
         need(in && out && rows>=1 && rows<=s->d.max_rows,"invalid batch");
         need(pos==s->end && rows<=s->d.capacity-pos,"invalid position");
         s->failed=true;
-        s->decode(rows,in,out);
+        s->chosen.clear();
+        s->chosen_rows=0;
+        s->in_decode=true;
+        try {s->decode(rows,in,out);}
+        catch(...) {s->in_decode=false;throw;}
+        s->in_decode=false;
+        if(s->listing) s->chosen_rows=rows;
         s->end=pos+rows;
         // Older states have been overwritten.
         if(s->end>s->d.max_rollback) s->floor=std::max(s->floor,s->end-s->d.max_rollback);
@@ -769,6 +783,23 @@ int mnb_segment_decode(mnb_segment *s,uint32_t pos,uint32_t rows,const float *in
     });
 }
 int mnb_segment_warm(mnb_segment *s) {return mnb_segment_reset(s);}
+MNB_EXPORT int mnb_expert_read_v2(mnb_segment *s,mnb_expert_sink_v2_fn sink,void *context) {
+    return on(s,[&]{
+        if(!sink) {
+            need(!s->listing,"the expert list is on already");
+            s->listing=true;
+            return;
+        }
+        need(s->chosen_rows,"no expert list to read");
+        const uint32_t rows=s->chosen_rows;
+        s->chosen_rows=0;
+        const int32_t *at=s->chosen.data();
+        for(const auto &l: s->L) if(l.l.ffn==MNB_FFN_ROUTED) {
+            need(!sink(context,l.l.block,rows,s->d.experts_used,at,-1,-1,-1),"expert list refused");
+            at+=size_t(rows)*s->d.experts_used;
+        }
+    });
+}
 int mnb_segment_memory(mnb_segment *s,mnb_memory *m) {
     return on(s,[&]{
         need(m && m->struct_size>=sizeof(*m),"invalid memory query");

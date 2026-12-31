@@ -44,7 +44,8 @@ else
     cat "$log/devices.txt"
     # The CPU reference against itself shows that the host programs work here.
     # Without --path the checker tests every path this device offers.
-    # Forcing matrix produces a false failure on Macs without Metal 4.
+    # Forcing matrix produces a false failure on Macs without Metal 4. A missing path is printed with its reason.
+    # The full test ends with a table of times for all paths.
     for backend in cpu metal; do
         for size in small full; do
             if [ $size = full ] && { [ -n "$quick" ] || [ "$backend" = cpu ]; }; then continue; fi
@@ -58,6 +59,7 @@ else
             clean < "$file.raw" > "$file"
             rm -f "$file.raw"
             echo "exit code $code" >> "$file"
+            grep "NOT offered" "$file" || true
             tail -2 "$file"
             if [ $code != 0 ]; then failed=1; break; fi  # the full test would only repeat it
         done
