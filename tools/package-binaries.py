@@ -40,10 +40,10 @@ PINNED = {
     CACHE / "linux-bundle-return/moenet-decode": "9105e1c45702eb4a2b758ca6d1b7aaf749e653067e3761fd11852f735f913a75",
     CACHE / "linux-bundle-return/moenet-vulkan-info": "6ebde4b9fd2357a011477928851447e0e0181d119211ac860036d3ee604408d0",
     # Any machine can reproduce these with runtime/backend/build-linux.sh.
-    LINUX_NATIVE / "moenet-segment-native": "fbcf961fe694a2b72e5b83bf52b177d25a3d94906d8dc168eee0d05465e24afb",
-    LINUX_NATIVE / "moenet-native-check": "74d74cabd884987cbeb6bef0bc306b79ab8b0b2ba714159351a3e398e2e8ab27",
+    LINUX_NATIVE / "moenet-segment-native": "00020d10418bff68d729719f60d57f1bfca0dd4de40f1b1512d9ca762ab527c9",
+    LINUX_NATIVE / "moenet-native-check": "a33b037b41bbeb3fc3d2f8df3ec7ca3dab660fdd8d6be1140cfd39c943831aea",
     LINUX_NATIVE / "libmoenet_cpu.so": "729f9219c01663eb5930112d8c3f8c8aa06fe7d474d7c924e72b5e2cc5559738",
-    LINUX_NATIVE / "libmoenet_hip.so": "9989bfd2c14ad54737ccf159f52d2e3fe00a2efbe8b942a58aab34b59a2f9e23",
+    LINUX_NATIVE / "libmoenet_hip.so": "88dec03f91bfb08826088a84b2f82bda9bc3bd9e9dee2cb029ca643fe704bd8e",
     LINUX_SYCL / "libmoenet_sycl.so": "31264d033401ae88cff1d90744918b8fb912c2aaee426b8da06616a3785418b9",
     LINUX_CUDA / "libmoenet_cuda.so": "1fe5573227367bc23d42c838de4427997c893aca41adb74bc4a65af3c9fe46c6",
     LINUX_NATIVE / "LICENSE-hip": "b185aaa652b0bf066c37a0d6314ce4bf4521e4a3c9bf46edd2f6a777ac522223",

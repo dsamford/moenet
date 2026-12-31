@@ -1204,6 +1204,10 @@ struct Check {
     }
 
     int main() {
+        // Bound the signed inputs before casting or doubling a capacity.
+        // In particular, --rows -1 must fail before opening a GPU.
+        require(o.rows>=8 && o.rows<=MNB_MAX_PROMPT_ROWS,"--rows must be 8 to 4096");
+        if(!o.gguf.empty()) require(o.total<=(1<<20)-64,"--total is too large");
         if(o.check_pool) require(o.full && !o.layer_time && !o.check_stats && !o.segment_only && o.gguf.empty() &&
             o.input.empty() && o.dump.empty() && o.options.empty() && mnb::pool_path(o.backend,o.path),
             "--check-expert-pool needs one native int8 backend/path and generated full-sized tensors");
@@ -1277,7 +1281,7 @@ struct Check {
             std::printf("%s: %zu of %zu checks failed\n",failures?"FAILED":"PASSED",failures,checks);
             return failures?2:0;
         }
-        require(o.rows>int(d.max_rollback) && o.rows<=MNB_MAX_PROMPT_ROWS,"--rows must be 8 to 4096");
+        require(o.rows>int(d.max_rollback),"--rows must exceed the rollback window");
         if(!o.input.empty()) {
             require(!views.empty(),"--input needs --gguf");
             FILE *f=std::fopen(o.input.c_str(),"rb");
