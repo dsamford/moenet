@@ -12,6 +12,11 @@
 #include <memory>
 #include <thread>
 
+// Work memory for one attention step. Only the CPU stand-in uses less, to split the attention of small models too.
+#ifndef MNB_ATTENTION_BYTES
+#define MNB_ATTENTION_BYTES (64u<<20)
+#endif
+
 namespace {
 thread_local std::string global_error;
 void need(bool ok,const char *why) {if(!ok) throw std::runtime_error(why);}
@@ -343,9 +348,9 @@ struct mnb_segment {
             const uint64_t most=std::min(d.index_top_k,d.capacity),A=uint64_t(d.heads)*d.head_dim;
             keys=Memory(T*d.head_dim*4); values=Memory(T*d.head_dim*4); index_keys=Memory(T*d.index_dim*4);
             iq=Memory(T*d.index_heads*d.index_dim*4); iw=Memory(T*d.index_heads*4);
-            // About 64 MB each for the scores and the shares, but never less than 16 rows.
+            // MNB_ATTENTION_BYTES each for the scores and the shares, but never less than 16 rows.
             const uint64_t wide_heads=(d.heads+7)/8*8;
-            piece=uint32_t(std::min(T,std::max<uint64_t>(16,(64u<<20)/4/std::max<uint64_t>(d.capacity,wide_heads*most))));
+            piece=uint32_t(std::min(T,std::max<uint64_t>(16,MNB_ATTENTION_BYTES/4/std::max<uint64_t>(d.capacity,wide_heads*most))));
             attention_steps(piece);
             if(o.bytes<T*A*4) o=Memory(T*A*4);
         }
