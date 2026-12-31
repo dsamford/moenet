@@ -10,6 +10,7 @@ import {maxBoxes,maxCards} from '../runtime/wan/layer-files.mjs';
 import {wireSize} from '../runtime/wan/link-format.mjs';
 import {estimatePipeline} from '../runtime/wan/site-cost.mjs';
 import {gpuModel,nativeExperts} from '../runtime/wan/gpu-model.mjs';
+import {ResidentMemory} from '../runtime/wan/resident-memory.mjs';
 import {runtimeReserve} from '../runtime/wan/gpu-cards.mjs';
 import {selectMachines,cardBudget as budget} from '../runtime/wan/elastic-placement.mjs';
 import {routed} from '../runtime/wan/network.mjs';
@@ -243,15 +244,13 @@ export function chooseChain({tokens,profile,outputCap=stageCap,rows,draftMode,po
 
 // Between two requests of a loaded session: does another cut help? The free
 // memory then excludes what this session itself uses.
-export function reviewChain(options,placement) {
+export function reviewChain(options,placement,memory=new ResidentMemory()) {
   const seen=[options.coordinator,...options.machines].flatMap(m=>m.cards);
   if(seen.length!==placement.devices.length||seen.some((c,i)=>c.id!==placement.devices[i].id)) throw Error('GPU count changed while resident');
+  if(seen.some(c=>!Number.isSafeInteger(c.freeBytes)||c.freeBytes<0)) throw Error('Invalid resident GPU probe');
+  const available=memory.unloaded(placement,seen,placement.devices);
   let i=0;
-  const unloaded=m=>({...m,cards:m.cards.map(c=>{
-    const old=placement.devices[i++];
-    if(!Number.isSafeInteger(c.freeBytes)||c.freeBytes<0) throw Error('Invalid resident GPU probe');
-    return {...c,freeBytes:Math.min(c.totalBytes??Number.MAX_SAFE_INTEGER,c.freeBytes+old.estimatedVramBytes)};
-  })});
+  const unloaded=m=>({...m,cards:m.cards.map(c=>({...c,freeBytes:available[i++]}))});
   const plan=chooseChain({...options,coordinator:unloaded(options.coordinator),machines:options.machines.map(unloaded),order:placement.ids,hops:placement.hops,spare:true});
   const from=placement.layerCounts,to=plan.layerCounts;
   const capsChanged=seen.some((c,i)=>c.vramLimitBytes!==placement.devices[i].vramLimitBytes),pressured=seen.some(c=>c.freeBytes<cushion);
