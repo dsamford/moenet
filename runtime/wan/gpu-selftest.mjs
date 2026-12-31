@@ -8,6 +8,7 @@ import {isDeepStrictEqual} from 'node:util';
 import {hasPassed,knownCard} from './gpu-cards.mjs';
 import {checkProgram,isNative,runCheck,testFiles} from './gpu-native.mjs';
 import {blockFiles,blockLimit,blockTest,testBlock} from './gpu-blocktest.mjs';
+import {coordinatorEnvironment} from './gpu-env.mjs';
 
 export const testLimitMs=1800000;
 export const testAdvice='Stop the worker and start it again to test the card before it connects, which can take several minutes';
@@ -52,10 +53,12 @@ export async function selfTest({id,name,backend,path,index},{platform=process.pl
   return checks;
 }
 
-// One entry for each slot and path. An older one no longer applies.
+// One entry per slot, path and mapping policy. A card can alternate between
+// coordinator and worker without the two qualification passes evicting each other.
 async function keepPass(file,passes,entry) {
-  const {pci,path}=entry.identity;
-  const kept=[...passes.filter(p=>p?.identity&&(p.identity.pci!==pci||p.identity.path!==path)),{...entry,at:new Date().toISOString()}];
+  const {pci,path,disableHostVisibleVidmem}=entry.identity;
+  const kept=[...passes.filter(p=>p?.identity&&(p.identity.pci!==pci||p.identity.path!==path||
+    p.identity.disableHostVisibleVidmem!==disableHostVisibleVidmem)),{...entry,at:new Date().toISOString()}];
   const temp=file+'.'+randomBytes(8).toString('hex')+'.tmp';
   await writeFile(temp,JSON.stringify({passed:kept},null,2)+'\n',{mode:0o600,flag:'wx'});
   await rename(temp,file);
@@ -104,7 +107,7 @@ export function vulkanBinding({id,name,deviceId,pciId,driverVersion,vulkanDriver
 // The same rule for cards that run llama.cpp's Vulkan backend, as a worker or for
 // the decoder. This test needs a verified model file, so it comes after the transfer.
 // Returns 'known' or 'here' for each device ID.
-export async function testVulkan(cards,{dir,profile,file,part,layered,verify},{test=blockTest,files=blockFiles,find=testBlock,driver=systemDriver,log=console.log}={}) {
+export async function testVulkan(cards,{dir,profile,file,part,layered,verify,coordinator},{test=blockTest,files=blockFiles,find=testBlock,driver=systemDriver,log=console.log,platform=process.platform,source=process.env}={}) {
   const result={};
   if(!cards.length) return result;
   const block=await find(dir,profile,{part,layered}),hashes=block&&await files();
@@ -120,6 +123,8 @@ export async function testVulkan(cards,{dir,profile,file,part,layered,verify},{t
       continue;
     }
     const identity={...vulkanBinding(card),path:'vulkan',system:await driver(card),profile,...hashes};
+    const policy=id===coordinator?coordinatorEnvironment(card,source,platform):{};
+    if(policy.GGML_VK_DISABLE_HOST_VISIBLE_VIDMEM) identity.disableHostVisibleVidmem=true;
     passes??=await readPasses(file);
     if(!passes.some(p=>isDeepStrictEqual(p?.identity,identity)&&Number.isFinite(p.error)&&p.error>=0&&p.error<=blockLimit)) {
       if(!verified) {
@@ -129,7 +134,7 @@ export async function testVulkan(cards,{dir,profile,file,part,layered,verify},{t
       log('Testing '+id+' ('+name+', Vulkan) with one model block against the CPU reference. This runs once for each card, driver and program, '+
         'and usually takes less than a minute.');
       let error;
-      try {error=await test(card,block);}
+      try {error=await test(card,block,{disableHostVisibleVidmem:identity.disableHostVisibleVidmem});}
       catch(e) {throw Error('Self-test failed on '+id+' ('+name+', Vulkan), so this card is not used. '+clean(e.message));}
       log('Self-test passed on '+id+'. Largest difference '+(100*error).toFixed(2)+'%');
       passes=await keepPass(file,passes,{identity,error});
