@@ -1,6 +1,7 @@
 // One route format for local files and enrolled workers. No network I/O,
 // model access or device allocation belongs in this module.
 import {isDeepStrictEqual} from 'node:util';
+import {orderFlashSites} from '../runtime/wan/placement-topology.mjs';
 import {planFlashDistributed} from '../runtime/wan/flash-placement.mjs';
 import {flashRoute} from '../runtime/wan/flash-runtime.mjs';
 import {assignmentBytes} from '../runtime/wan/flash-assignment.mjs';
@@ -12,7 +13,7 @@ import {batchRows,contextSize} from '../runtime/wan/context.mjs';
 import {pipelineDepth} from '../runtime/wan/lanes.mjs';
 import {validateExpertPlan,residentStages} from '../runtime/wan/resident-experts.mjs';
 import {poolWorker} from '../runtime/wan/expert-pool.mjs';
-import {orderFlashSites} from '../runtime/wan/placement-topology.mjs';
+
 
 const siteId=id=>typeof id==='string'&&/^[A-Za-z0-9][A-Za-z0-9._-]{0,62}$/.test(id);
 const digest=x=>typeof x==='string'&&/^[a-f0-9]{64}$/.test(x);

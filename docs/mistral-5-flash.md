@@ -4,7 +4,7 @@
 
 ## Outbound-only Flash relay
 
-Follow the [package instructions and example settings](flash-packages.md#automatic-placement). Each Linux worker runs `flash connect` once. Windows checks `flashOffers` with `list`, then starts `flash auto local.json --settings policy.json --out report.json --wait`. Only Windows needs a forwarded port. A fresh placement uses live PCI-bound inventory, available VRAM and operator caps. The planner supports up to eight remote hosts and twelve remote GPUs total. Each host owns a contiguous range, with same-host expert sharing where needed.
+Follow the [package instructions and example settings](flash-packages.md#automatic-placement). Each Linux worker runs `flash connect` once. Windows checks `flashOffers` with `list`, then starts `flash auto local.json --settings policy.json --out report.json --wait`. Only Windows needs a forwarded port. A fresh placement uses live PCI-bound inventory, available VRAM and operator caps. The [planner](hierarchical-placement.md) considers up to 128 remote GPUs across 35 hosts and assigns at most 35 remote GPUs to a request. Each host owns a contiguous range, with same-host expert sharing where needed.
 
 For an [MI50](mi50.md#first-flash-trial-on-a-shared-linux-host) between Windows and the lab, use `"include":["middle","lab"]` with the agreed site aliases to require both workers in order. Keep the tail at the lab. Only an intermediate worker may opt into [public layer downloads](flash-packages.md#download-permissions). Enable [direct links](#direct-worker-links) on all three hosts to try sending activations straight to the lab.
 

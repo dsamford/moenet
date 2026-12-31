@@ -12,9 +12,12 @@ import {cleanExpertSite} from '../../tools/expert-report.mjs';
 
 export const partKind='moenet-run-part-v1',reportKind='moenet-run-report-v1';
 export const maxSites=maxBoxes+1,maxBatches=12288,maxRounds=8192;
-// Older reports had eight guaranteed timing slots. Additional indexed
-// columns are optional and ignored by readers that don't know them.
+// Older Nano readers accept eight timing slots. All report readers
+// must agree to wider timing tables before a chain sends them.
 export const reportWorkerSlots=8,maxWorkerSlots=Math.max(maxCards,maxBoxes);
+export function nanoReportSlots(peers) {
+  return peers.every(p=>!p.shareReports||p.reportSlots===maxWorkerSlots)?maxWorkerSlots:reportWorkerSlots;
+}
 const maxPart=4*2**20,maxAll=16*2**20;
 // Allow room for derived summaries in saved, uncompressed reports.
 export const maxReportBytes=maxAll*4+8*2**20;
@@ -384,7 +387,7 @@ export async function sendFrame(socket,kind,body,value,ms) {
 // Collects one site's side of a request where the timing lines are printed.
 // Every method is cheap: it stores numbers and does no input or output.
 export class RunRecorder {
-  constructor({id=null,site=0,role='coordinator',version=null,sampler,slots=maxWorkerSlots,now=()=>new Date()}={}) {
+  constructor({id=null,site=0,role='coordinator',version=null,sampler,slots=reportWorkerSlots,now=()=>new Date()}={}) {
     Object.assign(this,{id,site,role,version,sampler,slots,now,gpus:new Map(),options:{},software:{},links:new Map(),open:false,phase:'setup',timing:true});
     this.#reset();
   }

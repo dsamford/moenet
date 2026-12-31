@@ -6,17 +6,25 @@ import {join} from 'node:path';
 import {setTimeout as delay} from 'node:timers/promises';
 import {maxCards} from '../runtime/wan/layer-files.mjs';
 import {RunSampler} from '../runtime/wan/run-sampler.mjs';
-import {RunRecorder,maxBatches,maxSites,maxWorkerSlots,packPart,packParts,readPart,readParts} from '../runtime/wan/run-report.mjs';
+import {RunRecorder,maxBatches,maxSites,maxWorkerSlots,nanoReportSlots,packPart,packParts,readPart,readParts} from '../runtime/wan/run-report.mjs';
 import {combineParts,readReport,render,summarize,timingLines} from '../tools/gpu-report.mjs';
 import {gpuTelemetry} from '../tools/gpu-telemetry.mjs';
+
+test('Nano uses a wide table only if every participating reader supports it',()=>{
+  const newer={shareReports:true,reportSlots:maxWorkerSlots},older={shareReports:true};
+  assert.equal(nanoReportSlots([older]),8);
+  assert.equal(nanoReportSlots([newer,newer,older]),8);
+  assert.equal(nanoReportSlots([newer,{...newer,reportSlots:1e6}]),8);
+  assert.equal(nanoReportSlots([newer,{shareReports:false},newer]),maxWorkerSlots);
+});
 
 const indexes=(n,start=1)=>Array.from({length:n},(_,i)=>i+start);
 const id='fedcba9876543210',promptTokens=16;
 const measured=index=>({index,queueMs:.25,serviceMs:index+.5,idleMs:index+.5});
 function simulated(count,{ahead=false,skew=0,windowsCount=1}={}) {
   const ids=indexes(count,windowsCount),localIds=indexes(windowsCount,0);
-  const local=new RunRecorder({id});
-  const peer=new RunRecorder({id,role:'worker',site:1});
+  const local=new RunRecorder({id,slots:maxWorkerSlots});
+  const peer=new RunRecorder({id,role:'worker',site:1,slots:maxWorkerSlots});
   const format='int8';
   for(const recorder of [local,peer]) {
     recorder.set({promptTokens,rows:16,maxDraft:7,returnMode:'head',pipeline:12});
@@ -100,7 +108,7 @@ test('all workers count rejected chains and abandoned batches without treating t
 });
 
 test('native timing retention obeys the batch bound on long prompts, even for late stderr',()=>{
-  const remote=new RunRecorder({id,role:'worker',site:1}),workers=indexes(maxCards).map(measured);
+  const remote=new RunRecorder({id,role:'worker',site:1,slots:maxWorkerSlots}),workers=indexes(maxCards).map(measured);
   remote.begin();
   for(const {index} of workers) remote.gpu(index,{device:'Vulkan'+(index-1)});
   for(let seq=1;seq<=maxBatches+1;seq++) {
@@ -161,7 +169,7 @@ test('missing timing slots after the eighth worker do not shift another card’s
 
 test('large Flash reports cover every active site and GPU, preserving site and slot checks',()=>{
   const sitePart=(site,n)=>{
-    const r=new RunRecorder({id,role:site?'worker':'coordinator',site});
+    const r=new RunRecorder({id,role:site?'worker':'coordinator',site,slots:maxWorkerSlots});
     r.begin();
     const workers=indexes(n,site).map(measured);
     for(const {index} of workers) r.gpu(index,{device:'Vulkan'+index});

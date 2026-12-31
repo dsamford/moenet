@@ -42,6 +42,7 @@ export async function runChain({members,first,settings,options,relayed,coordinat
   const onward=(request,i)=>direct?{onward:way(i)?request.hopFormats[i]:request.linkFormat[i]}:{};
   await all((c,i)=>put(c.socket,{tokens:task.tokens,capacity,warmPrefix,draftMode,rows,pipeline,
     ...(c.expertFrames&&{expertWarmup:!!warmup}),
+    ...(c.shareReports&&{reportSlots:base.report?.slots}),
     chain:{box:i+1,boxes,...(direct&&{hops}),...(way(i-1)&&{before:ids[i-1]}),...(way(i)&&{after:ids[i+1]}),...(relayed?.[i]&&{relayed:relayed[i]})}}));
 
   const plan=async()=>{

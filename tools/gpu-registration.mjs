@@ -43,7 +43,7 @@ import {gpuModel,gpuProfiles,nativeExperts} from '../runtime/wan/gpu-model.mjs';
 import {installRoot} from '../runtime/wan/gpu-bin.mjs';
 import {agree,describeLink,ownView,peerLists,readView,siteBindings} from '../runtime/wan/link-class.mjs';
 import {phaseFormats,packedFormats,peerFormats,negotiatedFormat} from '../runtime/wan/link-format.mjs';
-import {frames,maxWorkerSlots,reportFrame,spread} from '../runtime/wan/run-report.mjs';
+import {frames,maxWorkerSlots,nanoReportSlots,reportFrame,spread} from '../runtime/wan/run-report.mjs';
 import {RunReporter} from './gpu-report.mjs';
 import {heartbeat} from '../runtime/wan/heartbeat.mjs';
 import {lockWorker} from '../runtime/wan/worker-lock.mjs';
@@ -68,8 +68,8 @@ const pipeName=()=>join(windows?'\\\\.\\pipe':tmpdir(),'moenet-admin-'+fresh());
 const tlsSettings={minVersion:'TLSv1.3',maxVersion:'TLSv1.3'};
 const ttl=300000,residentIdleMs=300000;
 // Both sites must offer it. Reports stay in the private state directory.
-const runReports=(opts,state,peer,join=false)=>opts['no-report']?undefined:
-  {dir:resolve(state,'reports'),peer,join,version:pkg.version};
+const runReports=(opts,state,peer,join=false,slots)=>opts['no-report']?undefined:
+  {dir:resolve(state,'reports'),peer,join,version:pkg.version,slots:peer?slots:maxWorkerSlots};
 
 async function privateDir(dir) {
   if(!existsSync(dir)) {
@@ -748,7 +748,7 @@ export async function startServer(opts,{modelRoot=join(home,'models','phase0'),s
       for(const {current} of chosen) {current.session=settings;current.start({joined:joined.promise});}
       const done=runChain({members:chosen,settings,options:{...options,outputCap:settings.capacity,links:peers?.links,hops:plan.hops},relayed:plan.relayed,coordinator,measure,deliver,
         run:(task,channel)=>{chain.plan={...chain.plan,layerCounts:channel.layerCounts};return run({...task,config:file,execute:true},channel);},
-        beating,base:{choice,verifyLocal,...(windowsWorkers.length&&{windowsWorkers}),workers,report:runReports(opts,state,chosen.some(m=>m.current.shareReports))},
+        beating,base:{choice,verifyLocal,...(windowsWorkers.length&&{windowsWorkers}),workers,report:runReports(opts,state,chosen.some(m=>m.current.shareReports),false,nanoReportSlots(chosen.map(m=>m.current)))},
         first:{...asked.task,linkFormat:chosen.map(m=>m.format),hopFormats:hopFormats?.(asked.linkFormatOf)},io:{put},log,idleMs:residentIdleMs,
         finished(ids,out) {for(const id of ids) last.set(id,'Report written to '+out);log('Finished '+ids.join(', ')+' report '+out);}});
       done.then(()=>{release();joined.resolve();},e=>{
@@ -1118,6 +1118,7 @@ export async function startServer(opts,{modelRoot=join(home,'models','phase0'),s
     if(cacheOnly&&(!automatic||syncOnly||allowInference!==true)) throw Error('Invalid cache-only session');
     if(resident&&(!extended||!cacheOnly)) throw Error('Resident worker needs a verified cache-only session');
     const shareReports=offers===1&&!opts['no-report'];
+    const reportSlots=nanoReportSlots([{shareReports,reportSlots:batch?.reportSlots}]);
     const gone=Promise.withResolvers();
     // Reading the folder took a moment. Only this check, right before the entry, counts.
     if(live.has(id)) throw Error('Unregistered or already connected worker');
@@ -1129,7 +1130,7 @@ export async function startServer(opts,{modelRoot=join(home,'models','phase0'),s
       return;
     }
     const current={elastic,gone:gone.promise,socket,limits,formats,workers:remoteWorkers,cacheOnly,extended,resident,tail,requests:0,status:cacheOnly?'verifying':'syncing',allowInference:allowInference===true&&!syncOnly,start,...(layers&&{layers}),
-      id,read,enrolled:member.request.linuxDevices,shareReports,expertFrames:shareReports&&expertOffer===1,syncOnly:syncOnly===true,held:[],...(theirMarks&&allowInference===true&&{marks:theirMarks}),
+      id,read,enrolled:member.request.linuxDevices,shareReports,reportSlots,expertFrames:shareReports&&expertOffer===1,syncOnly:syncOnly===true,held:[],...(theirMarks&&allowInference===true&&{marks:theirMarks}),
       nanoSplit:Boolean(layers&&!exactPricing&&splitPricing&&allowInference&&!syncOnly&&splitOffer===1),
       nanoExact:Boolean(layers&&exactPricing&&allowInference&&!syncOnly&&exactOffer===1),
       // It understands a session with other machines, probes and late layers.
@@ -1228,7 +1229,7 @@ export async function startServer(opts,{modelRoot=join(home,'models','phase0'),s
       const {capacity,context,warmup,rows,pipeline,draftMode}=current.session;
       const warmReserve=gpuWarmReserve(draftMode==='fixed'?mtp.width:maxGpuDraft);
       const warmPrefix=extended&&warmup&&task.tokens>2048?Math.min(task.tokens,context-warmReserve):0;
-      await put(socket,{tokens:task.tokens,...(extended&&{capacity,warmPrefix}),
+      await put(socket,{tokens:task.tokens,...(extended&&{capacity,warmPrefix}),...(shareReports&&{reportSlots}),
         ...(current.expertFrames&&{expertWarmup:!!warmup}),
         ...(draftMode!=='fixed'&&{draftMode}),
         ...((rows!==defaultRows||pipeline>legacyPipeline)&&{rows,pipeline})});
@@ -1306,7 +1307,7 @@ export async function startServer(opts,{modelRoot=join(home,'models','phase0'),s
           ...(elastic&&{linuxDevices:current.activeDevices}),...(layers&&{layerFiles:true,windowsWorkers}),workers,peerWorkers:remoteWorkers,returnMode:activeReturn,layerCounts:placement?.layerCounts,
           transfer:current.requests?null:current.transfer,requestedAt,placementMs:performance.now()-requestedAt,
           capacity,warmPrefix,rows,pipeline,draftMode,resident,completed:current.requests,review:current.review,
-          report:runReports(opts,state,shareReports),expertFrames:current.expertFrames,link:current.link,linkFormat:task.linkFormat,
+          report:runReports(opts,state,shareReports,false,reportSlots),expertFrames:current.expertFrames,link:current.link,linkFormat:task.linkFormat,
           nextRequest:resident?nextRequest:undefined};
         if(reviewEnabled) channel.rebalance=async()=>{
           const start=performance.now();
@@ -1636,7 +1637,7 @@ async function joinWorker(opts,{receiveFiles=receiveLayers,receiveLayer=receiveL
       ...(offered&&{layerFiles:1}),...(!opts['no-report']&&{report:1,...(process.env.MOENET_EXPERT_PROFILE&&{expertFrames:1})}),...(allowInference&&{link:1,formats:packedFormats}),
       // A session of three or more plans with fixed GPUs per machine.
       ...(offered&&!elastic&&{chain:1}),...(peers&&{peerLinks:1}),...(ownMarks&&{marks:ownMarks}),
-      batch:{rows:maxRows,depth:maxPipeline,drafts:maxGpuDraft,ahead:1}});
+      batch:{rows:maxRows,depth:maxPipeline,drafts:maxGpuDraft,ahead:1,reportSlots:maxWorkerSlots}});
     const accepted=await get(read);
     if((accepted.profile??'iq2')!==profile)
       throw Error('Profile mismatch. Start both server and worker with the same --profile');
@@ -1817,7 +1818,8 @@ async function joinWorker(opts,{receiveFiles=receiveLayers,receiveLayer=receiveL
           ...(nanoSplit!==undefined&&{nanoSplit}),
           ...(elastic&&{linuxDevices:active,localPci:selection.pci}),...(layers&&{layerFiles:true,windowsWorkers}),...(chain&&{chain:{boxes:chain.boxes,box:chain.box,...(hops&&{hops})},beat:true,beating,started:waiting.stop,relayed}),...(neighbours&&{neighbours,onward}),layerCounts,returnMode,capacity,warmPrefix,rows,pipeline,draftMode,resident,rebalance:reviewEnabled?rebalance:undefined,
           ...(typeof task.expertWarmup==='boolean'&&{warmup:task.expertWarmup}),
-          report:runReports(opts,state,accepted.report===1,true),link,legacyLinkReport:accepted.report===1&&accepted.link!==1};
+          report:runReports(opts,state,accepted.report===1,true,
+            nanoReportSlots([{shareReports:true,reportSlots:task.reportSlots}])),link,legacyLinkReport:accepted.report===1&&accepted.link!==1};
       let result;
       try {result=await run({config:file,execute:true,tokens:task.tokens},channel);}
       finally {waiting?.stop();}

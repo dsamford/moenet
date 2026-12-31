@@ -53,7 +53,7 @@ The format is not limited to two sites. `sites` lists them in chain order and `l
 
 A Flash request over the [registration port](flash-packages.md#automatic-placement) leaves the same report in the same folder on every reporting site. Read it with `moenet report` or `moenet report --compare`. These details apply to Flash.
 
-* A site can have more than eight GPUs, and all of them have their times. A Nano report keeps its eight slots per site.
+* A site can have more than eight GPUs, and all of them have their times. Nano uses eight timing slots per site with older readers. A matched chain can report more when all readers advertise wider tables.
 * The worker never learns the length of the prompt during a request. The combined report gets it from the coordinator. A worker's lone report shows prompt and output together.
 * When experts of a layer sit on another card, a line says which card keeps them and how much memory they take. Their computing time is part of the card that owns the layer. The native worker doesn't time them separately.
 * `Allocated by the native workers` lists weights, state and scratch memory of each card, also for cards without sensor readings. The decoder with its draft model is listed beside the coordinator's card.
