@@ -4,7 +4,7 @@
 import {gpuModel,nativeExperts} from './gpu-model.mjs';
 import {pciAddress} from './gpu-memory.mjs';
 import {routed} from './network.mjs';
-import {poolMove,poolPair,poolWorker} from './expert-pool.mjs';
+import {mixedKernel,poolAllowed,poolMove,poolPair,poolWorker} from './expert-pool.mjs';
 import {exactPoolEnv,parsePoolMemory} from './flash-pools.mjs';
 export {poolSource as nanoWorkerSource} from './expert-pool.mjs';
 
@@ -16,10 +16,10 @@ const eligible=w=>w?.backend==='hip'&&w.experts==='int8'&&typeof w.arch==='strin
   ['matrix','dot','dot-wave','baseline'].includes(w.path);
 
 const directHip=(a,b)=>eligible(a)&&eligible(b)&&a.arch===b.arch&&a.path===b.path;
-export function compatibleNanoPair(a,b) {
+export function compatibleNanoPair(a,b,inexact) {
   return a.nanoSplit===true&&b.nanoSplit===true&&typeof a.site==='string'&&a.site.length>0&&a.site===b.site&&
     validId(a.id)&&validId(b.id)&&a.id!==b.id&&
-    (directHip(a.worker,b.worker)||poolPair(a.worker,b.worker));
+    (directHip(a.worker,b.worker)||poolPair(a.worker,b.worker)&&poolAllowed(a.worker,b.worker,inexact));
 }
 
 // Only advertise the concurrent path we actually priced. A host without
@@ -47,9 +47,9 @@ export function nanoAssignment(placement,site,profile) {
   if(!local?.length) return {};
   if(!nativeExperts(profile)) throw Error('Nano splits need MXFP4');
   const exact=Array.isArray(local[0].ids);
-  const moves=local.map(({from,to,layer,firstExpert,ids})=>{
+  const moves=local.map(({from,to,layer,firstExpert,ids,inexact})=>{
     requireSplit(Array.isArray(ids)===exact);
-    return {from,to,layer,...(exact?{ids}:{firstExpert})};
+    return {from,to,layer,...(exact?{ids}:{firstExpert}),...(inexact===true&&{inexact:true})};
   });
   return {nanoSplit:{version:exact?2:1,modelSha256:gpuModel(profile).sha256,moves}};
 }
@@ -60,6 +60,10 @@ function requireSplit(ok) {
 function only(value,names) {
   return value&&typeof value==='object'&&!Array.isArray(value)&&
     Object.keys(value).length===names.length&&names.every(n=>Object.hasOwn(value,n));
+}
+
+function validMove(m,last) {
+  return only(m,['from','to','layer',last,...(m?.inexact===true?['inexact']:[])]);
 }
 
 // Version 2 names logical expert IDs only. Build the admission and the
@@ -81,9 +85,10 @@ function bindExact(plan,site,role,moves,resolve,source) {
   const localId=id=>role+'/'+id;
   const assigned=new Map(),expertMoves=[];
   for(const m of moves) {
-    requireSplit(only(m,['from','to','layer','ids']));
+    requireSplit(validMove(m,'ids'));
     const {from,to,layer,ids}=m,a=target(from),b=target(to);
-    requireSplit(from!==to&&poolPair(a.worker,b.worker)&&Number.isInteger(layer)&&layer>=1&&layer<=routed.length&&
+    requireSplit(from!==to&&poolPair(a.worker,b.worker)&&mixedKernel(a.worker,b.worker)===(m.inexact===true)&&
+      Number.isInteger(layer)&&layer>=1&&layer<=routed.length&&
       a.owner.blocks.includes(routed[layer-1])&&a.budget.routedBlocks.includes(routed[layer-1])&&
       Array.isArray(ids)&&ids.length>0&&ids.length<=480);
     if(!assigned.has(layer)) assigned.set(layer,{helpers:new Set(),seen:new Set()});
@@ -99,7 +104,7 @@ function bindExact(plan,site,role,moves,resolve,source) {
     b.delta+=bytes;
     a.peers.add('to/'+to);
     b.peers.add('from/'+from);
-    expertMoves.push({site:role,from:localId(from),to:localId(to),layer,ids,experts:ids.length,bytes});
+    expertMoves.push({site:role,from:localId(from),to:localId(to),layer,ids,experts:ids.length,bytes,...(m.inexact&&{inexact:true})});
   }
   const session={manifestSha256:plan.modelSha256,context:plan.context,rows:plan.prefillRows};
   const bindings=new Map();
@@ -148,10 +153,11 @@ export function bindNanoSplits(plan,site,role,assignment,source=process.env) {
   }
   if(assignment.version===2) return bindExact(plan,site,role,assignment.moves,resolve,source);
   for(const m of assignment.moves) {
-    requireSplit(only(m,['from','to','layer','firstExpert']));
+    requireSplit(validMove(m,'firstExpert'));
     const a=resolve(m.from),b=resolve(m.to);
     const {layer,firstExpert}=m;
-    requireSplit(compatibleNanoPair(a,b)&&Number.isInteger(layer)&&layer>=1&&layer<=routed.length&&
+    requireSplit(compatibleNanoPair(a,b,m.inexact)&&mixedKernel(a.worker,b.worker)===(m.inexact===true)&&
+      Number.isInteger(layer)&&layer>=1&&layer<=routed.length&&
       Number.isInteger(firstExpert)&&firstExpert>=32&&firstExpert<=480&&firstExpert%32===0);
     const block=routed[layer-1],bytes=(512-firstExpert)*nanoExpertBytes;
     requireSplit(a.owner.blocks.at(-1)===block&&a.budget.routedBlocks.at(-1)===block&&a.budget.weightFileBytes>=bytes);
@@ -167,7 +173,7 @@ export function bindNanoSplits(plan,site,role,assignment,source=process.env) {
     const direct=directHip(a.worker,b.worker)&&a.worker.nanoExpertSplit&&b.worker.nanoExpertSplit;
     bindings.set(a.id,{index:a.owner.index,to:b.owner.index,layer,block,firstExpert,bytes,
       ...(direct?{move:[block,firstExpert,b.worker.index,b.worker.pci].join(',')}:
-        {pool:true,move:poolMove(block,firstExpert,b.worker,a.worker)})});
+        {pool:true,move:poolMove(block,firstExpert,b.worker,a.worker,m.inexact)})});
     bindings.set(b.id,{index:b.owner.index});
   }
   return bindings;

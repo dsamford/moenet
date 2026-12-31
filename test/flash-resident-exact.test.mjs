@@ -45,10 +45,19 @@ function setup(assignments=fixed) {
         rowMaxCounts,batchMinCounts,batchMaxCounts,helperRows:0,helperSelections:0,helperBatches:0};
     })};
   const exact=compileExact('flash',settings,[profile]);
-  const expertPlan={model:'flash',modelSha256:manifestSha256,cards,splits:[],links:[],exact};
+  const expertPlan={inexact:true,model:'flash',modelSha256:manifestSha256,cards,splits:[],links:[],exact};
   const route=assembleFlash({...trial,expertPlan},sites);
   return {sites,workers,expertPlan,route};
 }
+
+test('Flash fixed ID lists need explicit mixed-kernel permission even when placements fit',()=>{
+  const {sites,expertPlan}=setup();
+  for(const flag of [false,undefined]) {
+    const policy={...expertPlan,inexact:flag};
+    const route=assembleFlash({...trial,expertPlan:policy},sites);
+    assert.throws(()=>validateFlashAssignment(config,sites[1],route),/inexact:true/);
+  }
+});
 
 test('Flash exact maps replay interleaved helpers on two layers and account for shared recipients',async()=>{
   const {route,sites}=setup();

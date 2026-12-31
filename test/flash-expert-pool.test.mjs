@@ -32,7 +32,7 @@ function lab(kinds,sizes=kinds.map(()=>100)) {
     pci:'0000:01:00.0',worker:{backend:'cuda',arch:'sm_120',expertIpc:false}}]};
   const sites=[owner,{...snapshot,manifestSha256}];
   const cards=sites.flatMap(s=>s.devices.map(d=>({site:s.id,id:d.id,us:Array(36).fill(1000)})));
-  const expertPlan={model:'flash',modelSha256:manifestSha256,cards,links:[],splits:[]};
+  const expertPlan={inexact:true,model:'flash',modelSha256:manifestSha256,cards,links:[],splits:[]};
   return {sites,expertPlan,workers,gpus,inventory:{backends}};
 }
 const edge=(i,j,layer,us=-100)=>({site:'lab',from:'Vulkan'+i,to:'Vulkan'+j,layer,
@@ -74,6 +74,24 @@ test('Flash binds all nine HIP/CUDA/SYCL pair directions to local device indices
     assert.deepEqual(flashMoveEnv(plan,helper.id,workers),{});
     assert.deepEqual(expertRanges(plan,layer).map(r=>r.experts),[384,128]);
     assert.equal(plan.expertCostMs[1],whole.expertCostMs[1]-.1);
+  }
+});
+
+test('Flash prices alone cannot enable mixed arithmetic and matching workers still split',()=>{
+  for(const kinds of [['cuda','sycl'],['cuda','cuda'],['hip','hip']]) {
+    const {sites,expertPlan,plan,workers}=mixed(kinds);
+    delete expertPlan.inexact;
+    const current=planFlashDistributed({sites,expertPlan});
+    if(kinds[0]===kinds[1]) {
+      assert.equal(current.expertMoves.length,1);
+      assert.equal(current.expertMoves[0].inexact,undefined);
+    } else {
+      assert.deepEqual(current.expertMoves,[]);
+      const [m]=plan.expertMoves;
+      assert.equal(m.inexact,true);
+      delete m.inexact;
+      assert.throws(()=>flashMoveEnv(plan,m.from,workers),/Invalid same-host/);
+    }
   }
 });
 

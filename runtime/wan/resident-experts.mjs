@@ -24,7 +24,8 @@ function requireCost(ok) {
 // Explicit whitelist at the worker boundary. Never accept filenames, free memory,
 // ordinals to launch, profiling records, or replacement device IDs here.
 export function validateExpertPlan(plan,model,digest) {
-  requireCost(hasOnly(plan,['model','modelSha256','cards','splits','links','exact'])&&
+  requireCost(hasOnly(plan,['model','modelSha256','cards','splits','links','exact','inexact'])&&
+    (plan.inexact===undefined||typeof plan.inexact==='boolean')&&
     (model==='flash'||model==='nano')&&plan.model===model&&
     typeof plan.modelSha256==='string'&&/^[a-f0-9]{64}$/.test(plan.modelSha256)&&
     (digest===undefined||digest===plan.modelSha256));
@@ -78,7 +79,7 @@ export function residentStages(plan,cards,model) {
   // Nano prices stay on the coordinator and can cover several machines.
   // Index only on demand so whole-layer searches never scan the split table.
   let splits;
-  return {cost,...(plan.exact&&{plan}),
+  return {cost,inexact:plan.inexact===true,...(plan.exact&&{plan}),
     costs(counts) {
       let start=0;
       return counts.map((n,i)=>{const v=cost(i,start,n);start+=n;return v;});

@@ -3,6 +3,7 @@
 import {routed} from './network.mjs';
 import {isDeepStrictEqual} from 'node:util';
 import {exactLayout} from './resident-exact.mjs';
+import {kernelPolicy} from './expert-pool.mjs';
 import {compatibleNanoPair,nanoExpertBytes,nanoIpcBytes,nanoMargin} from './nano-split.mjs';
 
 const tile=32,experts=512,maxTiles=experts/tile-1,unit=nanoExpertBytes*tile;
@@ -59,7 +60,7 @@ function exactCuts(cards,stages,cut,vram,reserved) {
   const plan=stages.plan,{blocks,maxExperts,edges}=plan.exact;
   const index=cards.map(c=>plan.cards.findIndex(d=>c.site===d.site&&c.id===d.id));
   const enabled=cards.map((c,i)=>edges.some(([a,b])=>a===index[i]&&cards.some((d,j)=>
-    b===index[j]&&compatibleNanoPair(c,d))));
+    b===index[j]&&compatibleNanoPair(c,d,stages.inexact))));
   if(!enabled.some(Boolean)) return;
   const cap=Math.floor(maxExperts/tile)*unit;
   const n=routed.length,relief=Array(n+1).fill(0);
@@ -113,7 +114,7 @@ function match(slots,stages,previous,retain) {
   const edges=slots.map(()=>[]);
   const better=(a,b)=>!b||a.us<b.us||(a.us===b.us&&(a.kept>b.kept||a.kept===b.kept&&a.units<b.units));
   for(const [i,a] of slots.entries()) for(const [j,b] of slots.entries()) {
-    if(i===j||a.min>b.max||!compatibleNanoPair(a.card,b.card)) continue;
+    if(i===j||a.min>b.max||!compatibleNanoPair(a.card,b.card,stages.inexact)) continue;
     const {site,id:from}=a.card,to=b.card.id,layer=a.end;
     const before=old.find(m=>m?.site===site&&m.from===from&&m.to===to&&m.layer===layer);
     if(retain&&!before) continue;
@@ -172,7 +173,8 @@ export function nanoSplits({devices,layerCounts,stages,previous,retain=false,res
     if(!result) return;
     for(const {a,b,us,units} of result.pairs) {
       const bytes=units*unit,n=units*tile;
-      expertMoves.push({site:a.card.site,from:a.card.id,to:b.card.id,layer:a.end,firstExpert:experts-n,experts:n,bytes});
+      expertMoves.push({site:a.card.site,from:a.card.id,to:b.card.id,layer:a.end,firstExpert:experts-n,experts:n,bytes,
+        ...kernelPolicy(a.card.worker,b.card.worker,stages.inexact)});
       expertCostMs[a.i]=(Math.round(expertCostMs[a.i]*1000)+us)/1000;
       for(const [i,delta] of [[a.i,-bytes],[b.i,bytes]]) {
         const d=adjusted[i];
@@ -195,7 +197,7 @@ export function nanoSplits({devices,layerCounts,stages,previous,retain=false,res
 export function nanoSplitCuts({cards,stages,cut,vram,previous,reserved=0}) {
   if(stages.plan?.exact) return exactCuts(cards,stages,cut,vram,reserved);
   const n=routed.length,options=cards.map(()=>Array.from({length:n},()=>[]));
-  const peers=cards.map(a=>cards.map((b,j)=>compatibleNanoPair(a,b)?j:-1).filter(j=>j>=0));
+  const peers=cards.map(a=>cards.map((b,j)=>compatibleNanoPair(a,b,stages.inexact)?j:-1).filter(j=>j>=0));
   if(!peers.some(p=>p.length)) return;
   for(let i=cards.length-1;i>=0;i--) for(let start=i;start<n;start++) {
     if(!cut(i,start)) continue;

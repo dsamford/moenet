@@ -8,7 +8,7 @@ import {exactExpertBytes,exactLayout} from '../runtime/wan/resident-exact.mjs';
 
 const sha='c'.repeat(64),MiB=2**20;
 const edge=(to,latencyUs=5)=>({site:'lab',from:'Vulkan0',to:'Vulkan'+to,bandwidthGBps:35,latencyUs,split:true});
-const cfg={modelSha256:sha,cards:[0,1,2].map(i=>({site:'lab',id:'Vulkan'+i,memoryGBps:600,computeTops:50})),
+const cfg={inexact:true,modelSha256:sha,cards:[0,1,2].map(i=>({site:'lab',id:'Vulkan'+i,memoryGBps:600,computeTops:50})),
   links:[edge(1),edge(2)],exact:{maxExperts:256,maxHelpers:2}};
 function devices() {
   return cfg.cards.map(({site,id},i)=>({site,id,nanoSplit:true,firstLayer:i?i+2:1,lastLayer:i+2,spareBytes:4*2**30,
@@ -36,6 +36,22 @@ function profile(model,uniform=false) {
 
 for(const model of ['nano','flash']) {
   const bytes=exactExpertBytes(model);
+  test(model+' only accepts an explicit boolean for inexact and filters automatic mixed helpers',()=>{
+    const p=profile(model),cards=devices();
+    cards[0].spareBytes=-1;
+    const compile=inexact=>compileResidentPlan(model,{...cfg,inexact},[p]);
+    for(const v of [null,1,'true',{}]) {
+      assert.throws(()=>compile(v),/settings/);
+      assert.throws(()=>validateExpertPlan({...compile(false),inexact:v},model,sha),/costs/);
+    }
+    for(const v of [false,undefined]) {
+      const plan=compile(v);
+      assert.equal(Object.hasOwn(plan,'inexact'),false);
+      assert.equal(exactLayout({model,cards,plan}).fits,false);
+    }
+    const result=exactLayout({model,cards,plan:compile(true)});
+    assert.ok(result.fits&&result.moves.length>0&&result.moves.every(m=>m.inexact===true));
+  });
   test(model+' frees space on a helper through a second local placement only when necessary',()=>{
     const cards=devices(),count=224,links=[edge(1),{...edge(2),from:'Vulkan1'}];
     cards[0].lastLayer=1;

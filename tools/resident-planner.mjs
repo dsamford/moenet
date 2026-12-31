@@ -64,7 +64,8 @@ function workload(demand,minimum) {
 }
 
 export function compileResidentPlan(model,settings,profiles,reference=[],poolSplits) {
-  check(['flash','nano'].includes(model)&&keys(settings,['modelSha256','profiles','cards','links','minBatches','exact']),'settings');
+  check(['flash','nano'].includes(model)&&keys(settings,['modelSha256','profiles','cards','links','minBatches','exact','inexact'])&&
+    (settings.inexact===undefined||typeof settings.inexact==='boolean'),'settings');
   const {cards,links=[],modelSha256,minBatches=20}=settings;
   check(Number.isSafeInteger(minBatches)&&minBatches>=1,'minBatches');
   check(Array.isArray(cards)&&cards.length>=2&&cards.length<=72&&Array.isArray(links)&&links.length<=512,'hardware inventory');
@@ -92,7 +93,7 @@ export function compileResidentPlan(model,settings,profiles,reference=[],poolSpl
     reference.push(widths);
     return {site,id,us:loads.map(xs=>micros(baseMs+mean(xs,b=>execution(card,b.distinct,b.jobs))))};
   });
-  const plan={model,modelSha256,cards:prices,links:[],splits:[]};
+  const plan={model,modelSha256,cards:prices,links:[],splits:[],...(settings.inexact&&{inexact:true})};
   for(const link of links) {
     check(keys(link,['site','from','to','latencyUs','bandwidthGBps','split'])&&
       named(link.site)&&named(link.from)&&named(link.to)&&link.from!==link.to&&positive(link.bandwidthGBps)&&
@@ -113,7 +114,11 @@ export function compileResidentPlan(model,settings,profiles,reference=[],poolSpl
           const part=x.cuts[k];
           const local=execution(a,x.distinct-part.distinct,x.jobs-part.jobs);
           const helper=execution(b,part.distinct,part.jobs);
-          return Math.max(local,helper)+copy(staging(x.rows,pool?part.jobs:undefined))+part.touch*latencyUs/1000;
+          // Pool v1 submits both queues regardless of mixer overlap. Nano
+          // offers legacy HIP only with overlap on. Flash does not confirm
+          // that switch on the owner, so allow for a fence after each side.
+          const compute=pool||model==='nano'?Math.max(local,helper):local+helper;
+          return compute+copy(staging(x.rows,pool?part.jobs:undefined))+part.touch*latencyUs/1000;
         });
         return micros(combined)-before;
       });
@@ -137,10 +142,13 @@ export function priceRoster(source,modelSha256,sites,{single,log=()=>{},rows}={}
   for(const {id,devices} of sites) for(const d of devices) {
     const site=single&&id===single&&!namedWorker?'remote':id;
     const i=bindings.findIndex(c=>c.site===site&&c.id===d.id),binding=bindings[i];
-    if(!binding||binding.pci!==undefined&&binding.pci!==(d.pci??d.worker?.pci)||
-       binding.arch!==undefined&&binding.arch!==d.worker?.arch) {
-      check(!plan.exact?.fixed.length,'fixed map roster or binding');
-      log('Resident expert placement unavailable for this roster. Using standard automatic placement.');
+    const pci=d.pci??d.worker?.pci;
+    const reason=!binding?'device missing from calibration':binding.pci!==undefined&&binding.pci!==pci?
+      (pci===undefined?'PCI identity absent from probe':'PCI identity changed'):
+      binding.arch!==undefined&&binding.arch!==d.worker?.arch?'architecture mismatch':undefined;
+    if(reason) {
+      check(!plan.exact?.fixed.length,'fixed map roster or binding ('+reason+')');
+      log('Resident expert placement unavailable for this roster ('+reason+'). Using standard automatic placement.');
       return;
     }
     // A full-layer measurement already includes its expert work. Use only

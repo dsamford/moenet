@@ -335,7 +335,8 @@ export function reviewChain(options,placement) {
   const slowest=(counts,priced)=>Math.max(...(priced??(stages?chainPrices(stages,coordinator,machines,counts):
     seen.map((c,i)=>(c.layerMs??defaultLayerMs)*counts[i]))));
   const changed=to.some((n,i)=>n!==from[i])||!isDeepStrictEqual(plan.expertMoves,placement.expertMoves);
-  const invalid=placement.expertMoves?.length&&(!stages||placement.devices.some((d,i)=>d.ipcBytes&&
+  const invalid=placement.expertMoves?.length&&(!stages||
+    (options.expertPlan?.inexact!==true&&placement.expertMoves.some(m=>m.inexact))||placement.devices.some((d,i)=>d.ipcBytes&&
     (!seen[i].nanoSplit||budget(plan.devices[i])-d.estimatedVramBytes<nanoMargin)));
   // Pricing is frozen for the lifetime of this chain. The original stage
   // costs already include any resident suffix and its transfer overhead.

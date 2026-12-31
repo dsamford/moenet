@@ -52,7 +52,7 @@ export function expertRouteRevision(plan,session,site,workers) {
   const cards=plan.devices.map(d=>[d.id,d.worker?.backend??null,d.worker?.arch??null,d.firstLayer,d.lastLayer,
     d.site===site?pciAddress(workers.find(w=>w.id===d.deviceId)?.pci)??null:null]);
   const moves=(plan.expertMoves??[]).map(m=>[m.site,m.from,m.to,m.layer,m.firstExpert,m.experts,m.bytes,
-    ...(m.ids?[m.ids]:[])]);
+    ...(m.ids?[m.ids]:[]),...(m.inexact?[true]:[])]);
   return sha(JSON.stringify(['moenet-expert-route-v1',plan.model,session.manifestSha256,session.context,session.rows,site,cards,moves]));
 }
 
@@ -122,7 +122,7 @@ export function exactPoolEnv({model='flash',plan,session,device,workers}) {
       m.ids.length===m.experts&&m.bytes===bytes*m.experts,'invalid assigned block or weight budget');
     // Reuse the same two-endpoint identity checks as suffix launches.
     const to=resolveCard(plan.devices.find(d=>d.id===m.to));
-    checkPoolDevices(from,to);
+    checkPoolDevices(from,to,m.inexact);
     if(!used.has(block)) used.set(block,new Set());
     const seen=used.get(block);
     for(const [k,id] of m.ids.entries()) {

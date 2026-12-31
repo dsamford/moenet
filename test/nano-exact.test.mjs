@@ -30,7 +30,7 @@ function price(sites,links,exact) {
   const hits=Array.from({length:512},(_,i)=>i%50===0&&i<500?32:0);
   const profiles=[{blocks:batches.map(b=>({...b,batchPresence:hits,activationCounts:hits}))}];
   const config={cards,links:links.map(l=>({...l,latencyUs:1000,bandwidthGBps:24,split:true})),exact};
-  return {model:'nano',modelSha256,cards:cards.map(({site,id,us})=>({site,id,us})),splits:[],
+  return {inexact:true,model:'nano',modelSha256,cards:cards.map(({site,id,us})=>({site,id,us})),splits:[],
     exact:compileExact('nano',config,profiles,new Map([[1,batches]]))};
 }
 function setup(exact={fixed:fixed()}) {
@@ -41,7 +41,7 @@ function setup(exact={fixed:fixed()}) {
 test('Nano fixed IDs constrain whole cuts and active roster even when an unsplit alternative would fit',()=>{
   const opts=setup(),result=chooseGpuLayout(opts);
   assert.deepEqual(result.layerCounts,[10,13,5]);
-  assert.deepEqual(result.expertMoves.map(({bytes,experts,...m})=>m),fixed());
+  assert.deepEqual(result.expertMoves.map(({bytes,experts,...m})=>m),fixed().map(m=>({...m,inexact:true})));
   assert.equal(result.expertMoves[0].bytes,4*nanoExpertBytes);
   assert.ok(result.expertCostMs[1]>13);
   assert.equal(publicNanoPlacement(result).expertMoves[0].ids,undefined);
@@ -104,13 +104,25 @@ function fixture() {
   const plan=gpuPlan(16384,3,profile,[7,7,7,7],4096,16,'fixed',false,[true,true,true,true],undefined,{localCards:1});
   const workers=plan.sites.linux.gpus.map((g,i)=>({device:id(i),index:g.index,blocks:g.routedBlocks}));
   const site={profile,workers,natives:Object.fromEntries(workers.map((w,i)=>[w.device,device(i).worker]))};
-  const placement={expertMoves:records.map(m=>({...m,site:'lab'}))};
+  const placement={expertMoves:records.map(m=>({...m,site:'lab',inexact:true}))};
   return {site,plan,assignment:structuredClone(nanoAssignment(placement,'lab',profile).nanoSplit)};
 }
 
+test('Nano exact IDs cannot silently opt into a different kernel',()=>{
+  const opts=setup();
+  delete opts.expertPlan.inexact;
+  assert.throws(()=>chooseGpuLayout(opts),/inexact:true/);
+  for(const bad of [undefined,false,'true',1]) {
+    const {plan,site,assignment}=fixture();
+    if(bad===undefined) delete assignment.moves[1].inexact;
+    else assignment.moves[1].inexact=bad;
+    assert.throws(()=>bindNanoSplits(plan,site,'linux',assignment,enabled),/Nano expert placement/);
+  }
+});
+
 test('Nano exact v2 binds many owners and helpers to local hardware and checks each physical allocation once',async()=>{
   const {plan,site,assignment}=fixture();
-  assert.deepEqual(assignment,{version:2,modelSha256,moves:records});
+  assert.deepEqual(assignment,{version:2,modelSha256,moves:records.map(m=>({...m,inexact:true}))});
   const initial=plan.sites.linux.estimatedVramBytes;
   site.nanoSplits=bindNanoSplits(plan,site,'linux',assignment,enabled);
   assert.equal(plan.sites.linux.estimatedVramBytes,initial+6*nanoIpcBytes);

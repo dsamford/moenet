@@ -5,7 +5,7 @@ import {chooseAfterUnload} from '../../tools/gpu-benchmark.mjs';
 import {rankGpuSubsets,selectMachines,cardBudget} from './elastic-placement.mjs';
 import {residentStages,validateExpertPlan} from './resident-experts.mjs';
 import {exactLayout} from './resident-exact.mjs';
-import {poolWorker} from './expert-pool.mjs';
+import {kernelPolicy,poolWorker} from './expert-pool.mjs';
 import {flashPair} from './flash-experts.mjs';
 import {estimatePipeline} from './site-cost.mjs';
 import {flashCodec} from './flash-codec.mjs';
@@ -337,7 +337,7 @@ function match(slots,balance=false) {
 function pairedLayout(cards,pools,price,required,stages) {
   const rates=gpuStageCosts(cards,cards.map(()=>1),true);
   const directional=stages&&cards.some(d=>poolWorker(d.worker));
-  const eligible=(i,j)=>i!==j&&flashPair(cards[i],cards[j]);
+  const eligible=(i,j)=>i!==j&&flashPair(cards[i],cards[j],stages?.inexact);
   // Price an overloaded endpoint against its best possible local partner.
   // The prefix search still compresses equivalent capacity states. Actual
   // partners, contention and budgets are resolved on the chosen roster.
@@ -450,7 +450,7 @@ function pricedPairs(slots,stages,previous) {
   for(const [i,source] of slots.entries()) for(const [j,target] of slots.entries()) {
     if(i===j||target.units<=0) continue;
     const a=source.device,b=target.device;
-    if(!flashPair(a,b)) continue;
+    if(!flashPair(a,b,stages.inexact)) continue;
     const before=old.find(m=>m?.from===a.id&&m.to===b.id&&m.layer===a.lastLayer);
     let best;
     const minimum=Math.max(1,Math.ceil((peerReserve-a.spareBytes)/unitBytes));
@@ -519,7 +519,7 @@ function redistribute(cards,pools,base,balance,required,expertPlan,previous) {
       }
       const experts=units*expertUnit,bytes=experts*expertBytes;
       expertMoves.push({site:a.site,from:a.id,to:b.id,layer:a.lastLayer,firstExpert:g.experts-experts,experts,bytes,
-        ...(stages&&flashPair(a,b)==='pool'&&{pool:1})});
+        ...(stages&&flashPair(a,b,stages.inexact)==='pool'&&{pool:1,...kernelPolicy(a.worker,b.worker,stages.inexact)})});
       for(const [device,delta] of [[a,-bytes],[b,bytes]]) {
         device.weightBytes+=delta;
         device.ipcBytes=ipcBytes;
@@ -599,7 +599,7 @@ function constrainedLayout(inventory,base,plan,required,estimateCost) {
   const place=({devices})=>{
     const price=costs(base,devices),limits=devices.map(d=>constraints.get(d.id));
     const canSend=devices.map(d=>poolWorker(d.worker)&&pairs.some(([a,b])=>a===d.id&&
-      devices.some(o=>o.id===b&&poolWorker(o.worker)&&flashPair(d,o))));
+      devices.some(o=>o.id===b&&poolWorker(o.worker)&&flashPair(d,o,plan.inexact))));
     const need=(i,start,count)=>{
       const bound=limits[i],original=price(i,start,count);
       if(!fixed.length&&original>devices[i].budgetBytes) {

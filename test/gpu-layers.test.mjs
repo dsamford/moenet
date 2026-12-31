@@ -551,7 +551,7 @@ for(const exact of [false,true]) test(exact?'Nano registration negotiates an exa
   const card=(site,id)=>({site,id,memoryGBps:100,computeTops:50});
   const from='Vulkan0',to='Vulkan1';
   const forced={from,to,layer:14,ids:[3,8,42,511]};
-  await writeFile(file,JSON.stringify({nano:{modelSha256,profiles:['sample.json'],
+  await writeFile(file,JSON.stringify({nano:{inexact:true,modelSha256,profiles:['sample.json'],
     ...(exact&&{exact:{fixed:[{site:'remote',...forced}]}}),
     cards:[card('coordinator',from),card('remote',from),card('remote',to)],
     links:[{site:'remote',from,to,bandwidthGBps:32,latencyUs:5,split:true}]}}));
@@ -582,8 +582,8 @@ for(const exact of [false,true]) test(exact?'Nano registration negotiates an exa
     await limit(job,deadline);
     assert.equal(sum(received.layerCounts),28);
     const layer=received.layerCounts[0]+received.layerCounts[1];
-    assert.deepEqual(received.nanoSplit,exact?{version:2,modelSha256,moves:[forced]}:capable&&overlap?
-      {version:1,modelSha256,moves:[{from,to,layer,firstExpert:256}]}:undefined);
+    assert.deepEqual(received.nanoSplit,exact?{version:2,modelSha256,moves:[{...forced,inexact:true}]}:capable&&overlap?
+      {version:1,modelSha256,moves:[{from,to,layer,firstExpert:256,...(mixed&&{inexact:true})}]}:undefined);
     for(let i=0;(await l.status())[0].status!=='offline';i++) {assert.ok(i<300);await pause(20);}
   }
   assert.equal(l.sent.length,1,'reconnecting should reuse the cached files');

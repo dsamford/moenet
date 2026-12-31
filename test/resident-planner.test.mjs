@@ -21,6 +21,21 @@ const lab={id:'lab',manifestSha256:sha,devices:[device(0),device(1)]};
 const link={site:'lab',from:'Vulkan0',to:'Vulkan1',latencyUs:20,bandwidthGBps:32,split:true};
 const settings={cards:[rate('coordinator'),rate('lab'),rate('lab',1)],modelSha256:sha,links:[link]};
 
+test('fixed Nano enrollment reports missing PCI information without exposing device addresses',()=>{
+  const plan=compileResidentPlan('nano',{...settings,modelSha256:nano},[snapshot('nano',routed)]);
+  const bindings=structuredClone(settings.cards),worker=structuredClone(lab),logs=[];
+  bindings[1].pci=worker.devices[0].pci;
+  const run=()=>priceRoster({plan,bindings},nano,[owner,worker],{single:'lab',log:s=>logs.push(s)});
+  assert.ok(run());
+  delete worker.devices[0].pci;
+  assert.equal(run(),undefined);
+  assert.match(logs[0],/PCI identity absent from probe/);
+  worker.devices[0].pci='0000:ca:00.0';
+  assert.equal(run(),undefined);
+  assert.match(logs[1],/PCI identity changed/);
+  assert.doesNotMatch(logs.join(' '),/0000:/);
+});
+
 // Each batch repeatedly selects five IDs on each half of a bank. Compare
 // workloads with identical job counts but different reuse across rows.
 function snapshot(model,blocks,reuse=true) {
@@ -46,16 +61,16 @@ function snapshot(model,blocks,reuse=true) {
       return b;
     })};
 }
-function flash() {
+function flash(config=settings) {
   const reference=[];
-  return {plan:compileResidentPlan('flash',settings,[snapshot('flash',flashRouted)],reference),bindings:settings.cards,reference};
+  return {plan:compileResidentPlan('flash',config,[snapshot('flash',flashRouted)],reference),bindings:config.cards,reference};
 }
 
 test('the compiler distinguishes repeated expert weights, GPU throughput and directional transfer latency',()=>{
   const source=flash(),p=source.plan;
   assert.equal(p.splits.length,36);
   const price=(plan,n)=>residentStages(plan,[{site:'lab',...device(0)},{site:'lab',...device(1)}],'flash').split(0,1,1,n);
-  assert.ok(price(p,256)<0);
+  assert.ok(price(p,256)>0); // serial, equal-speed HIP halves still pay for staging
   assert.ok(price(p,32)>0); // even an unused suffix incurs host staging
   const slower=compileResidentPlan('flash',{...settings,links:[{...link,latencyUs:1000}]},[snapshot('flash',flashRouted)]);
   assert.ok(Math.abs(price(slower,256)-price(p,256)-.98)<1e-8);
@@ -91,6 +106,22 @@ test('both HIP geometries account for exact host traffic on misses and dispatch 
   }
 });
 
+test('only legacy Flash assumes serial work when the owner overlap setting is unknown',()=>{
+  // Five distinct experts per GPU. At 500 GB/s these batches are memory
+  // bound. The recording's mixer setting says nothing about a live owner.
+  for(const [model,digest,bytes] of [['flash',sha,11698176],['nano',nano,3342336]]) {
+    const halfUs=5*bytes/500000;
+    for(const overlap of [false,true]) {
+      const pool=[],p={...snapshot(model,[3]),overlap};
+      const plan=compileResidentPlan(model,{...settings,modelSha256:digest,
+        links:[{...link,bandwidthGBps:1000000,latencyUs:0}]},[p],[],pool);
+      const parallel=Math.round(halfUs)-Math.round(2*halfUs);
+      assert.equal(pool[0][7],parallel);
+      assert.equal(plan.splits[0].deltaUs[7],model==='flash'?0:parallel);
+    }
+  }
+});
+
 test('live roster prices helper-only pool copies without changing legacy HIP traffic or the plan schema',()=>{
   for(const [model,block,digest,latent] of [['nano',routed[0],nano,768],['flash',flashRouted[0],sha,1536]]) {
     const config={...settings,modelSha256:digest,links:[{...link,bandwidthGBps:.004}]};
@@ -105,7 +136,8 @@ test('live roster prices helper-only pool copies without changing legacy HIP tra
       const priced=live();
       assert.equal(priced.splits.length,1);
       assert.equal(priced.splits[0].deltaUs[0],4*(latent+10));
-      assert.equal(plan.splits[0].deltaUs[7]-priced.splits[0].deltaUs[7],4*(5*(2+3*latent)-10));
+      const extraCompute=model==='flash'?117:0; // 5 extra serial expert reads at 500 GB/s
+      assert.equal(plan.splits[0].deltaUs[7]-priced.splits[0].deltaUs[7],4*(5*(2+3*latent)-10)+extraCompute);
       assert.ok(!('poolSplits' in priced));
     }
     a.expertPoolV1=false;
@@ -212,7 +244,10 @@ for(const mode of ['priced','old','baseline']) test('Flash admission and indepen
     else queues.get(other).push(data);
   };
   const io={put,get,beat:Buffer.alloc(16),log(){}};
-  const server=flashDiscovery({...io,busy:()=>false,pricing:mode==='baseline'?undefined:flash()});
+  // A genuinely faster helper still earns a split with serial HIP execution.
+  const configRates=structuredClone(settings);
+  configRates.cards[2].memoryGBps*=2;
+  const server=flashDiscovery({...io,busy:()=>false,pricing:mode==='baseline'?undefined:flash(configRates)});
   const config={site:'lab',coordinator:false,manifestSha256:sha,modelDir:'unused'};
   const worker=receiveFlashAssignment({...io,config,id:'worker',socket:b,read:b,inventory:lab,
     probe:async()=>({snapshot:lab}),state:tmpdir()});

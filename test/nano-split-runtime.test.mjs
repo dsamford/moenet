@@ -66,10 +66,17 @@ for(const owner of Object.keys(architectures)) for(const helper of Object.keys(a
       assert.doesNotMatch(JSON.stringify(card.worker),/pci|index|slots|deviceId/);
       card.nanoSplit=offersNanoSplit(w,enabled);
     }
+    if(owner!==helper) {
+      assert.equal(chooseChain(opts).expertMoves,undefined);
+      assert.throws(()=>bindNanoSplits(plan,site,'linux',request(),enabled),/Nano expert placement/);
+      opts.expertPlan.inexact=true;
+    }
     const placement=chooseChain(opts);
-    assert.deepEqual(placement.expertMoves,[move]);
+    assert.deepEqual(placement.expertMoves,[{...move,...(owner!==helper&&{inexact:true})}]);
     const assignment=nanoAssignment(placement,'lab',profile).nanoSplit;
-    assert.deepEqual(assignment,request());
+    const expected=request();
+    if(owner!==helper) expected.moves[0].inexact=true;
+    assert.deepEqual(assignment,expected);
     const bindings=bindNanoSplits(plan,site,'linux',assignment,enabled);
     const binding=bindings.get(id(0));
     assert.equal(binding.pool,true);
@@ -87,7 +94,9 @@ test('Nano pool bindings reject mismatched ABI, invalid PCI identity and unsuppo
   ]) {
     const {site,plan}=poolFixture('cuda','sycl');
     Object.assign(site.natives[id(side)],change);
-    assert.throws(()=>bindNanoSplits(plan,site,'linux',request(),enabled),/Nano expert placement|native expert pool binding/);
+    const approved=request();
+    approved.moves[0].inexact=true;
+    assert.throws(()=>bindNanoSplits(plan,site,'linux',approved,enabled),/Nano expert placement|native expert pool binding/);
   }
   const {site,plan}=poolFixture('cuda','cuda');
   site.natives.Vulkan1.index=0;
@@ -194,6 +203,24 @@ function chain() {
   return {tokens:16384,outputCap:4096,profile,rows:16,depth:12,coordinator,machines,include:['lab','third'],
     expertPlan:{model:'nano',modelSha256:digest,cards,splits}};
 }
+
+test('a kernel path or architecture change needs opt-in, and revocation beats resident hysteresis',()=>{
+  for(const different of [{path:'baseline'},{arch:'gfx906'}]) {
+    const opts=chain();
+    const [a,b]=opts.machines[0].cards;
+    a.worker.expertPoolV1=b.worker.expertPoolV1=true;
+    Object.assign(b.worker,different);
+    assert.equal(chooseChain(opts).expertMoves,undefined);
+    opts.expertPlan.inexact=true;
+    const before=chooseChain(opts);
+    assert.equal(before.expertMoves[0].inexact,true);
+    for(const [i,d] of [opts.coordinator,...opts.machines].flatMap(m=>m.cards).entries())
+      d.freeBytes-=before.devices[i].estimatedVramBytes;
+    assert.equal(reviewChain(opts,before).reload,false);
+    delete opts.expertPlan.inexact;
+    assert.equal(reviewChain(opts,before).reload,true);
+  }
+});
 
 test('multi-host planning keeps a remote split on one site and preserves every layer file',()=>{
   const opts=chain(),whole=chooseChain({...opts,expertPlan:undefined});

@@ -1,6 +1,6 @@
 // Fixed expert sets for the lifetime of a resident assignment. Prices are
 // microseconds per observed batch. This module never opens a file or a GPU.
-import {poolPair} from './expert-pool.mjs';
+import {kernelPolicy,poolAllowed,poolPair} from './expert-pool.mjs';
 
 const MiB=2**20,margin=512*MiB,ipcBytes=16*MiB;
 const integer=(v,lo,hi)=>Number.isSafeInteger(v)&&v>=lo&&v<=hi;
@@ -99,7 +99,8 @@ export function exactLayout({model,cards,plan,partial=false}) {
     const i=available.get(a),j=available.get(b);
     if(i===undefined||j===undefined) continue;
     const from=cards[i],to=cards[j];
-    if(from.site!==to.site||!poolPair(from.worker,to.worker)||from.expertIpc===false||to.expertIpc===false||
+    if(from.site!==to.site||!poolPair(from.worker,to.worker)||!poolAllowed(from.worker,to.worker,plan.inexact)||
+      from.expertIpc===false||to.expertIpc===false||
       from.worker.expertIpc===false||to.worker.expertIpc===false||
       model==='nano'&&(!from.nanoSplit||!to.nanoSplit)) continue;
     links[i].set(j,{latency,bandwidth});
@@ -146,6 +147,8 @@ export function exactLayout({model,cards,plan,partial=false}) {
     for(const m of x.fixed) {
       if(partial&&!cards.some(c=>c.site===m.site)) continue;
       const i=cards.findIndex(c=>c.site===m.site&&c.id===m.from),j=cards.findIndex(c=>c.site===m.site&&c.id===m.to);
+      if(i>=0&&j>=0&&poolPair(cards[i].worker,cards[j].worker)&&!poolAllowed(cards[i].worker,cards[j].worker,plan.inexact))
+        throw Error('Fixed mixed expert kernels require inexact:true in resident pricing');
       if(i<0||!links[i].has(j)||cards[i].firstLayer>m.layer||cards[i].lastLayer<m.layer||!add(i,j,m.layer,m)) return failed;
     }
   } else {
@@ -231,6 +234,7 @@ export function exactLayout({model,cards,plan,partial=false}) {
     if(!Number.isSafeInteger(us)||Math.abs(us)>600000000) return failed;
     costUs[i]+=Math.max(us,1-plan.cards[idx[i]].us[layer-1]);
     for(const [j,p] of groups) moves.push({site:cards[i].site,from:cards[i].id,to:cards[j].id,layer,
+      ...kernelPolicy(cards[i].worker,cards[j].worker,plan.inexact),
       ids:p.ids.sort((a,b)=>a-b),experts:p.ids.length,bytes:bytes*p.ids.length});
   }
   return {fits:true,moves,deltas,ipc,costUs};

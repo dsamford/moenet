@@ -2,7 +2,7 @@
 // router, normalized output projection, shared FFN, KV and state on the owner.
 // These helpers do not enable a model or select a fallback execution backend.
 import {pciAddress} from './gpu-memory.mjs';
-import {poolMove,poolPair,poolWorker} from './expert-pool.mjs';
+import {poolAllowed,poolMove,poolPair,poolWorker} from './expert-pool.mjs';
 import {createHash} from 'node:crypto';
 import {open} from 'node:fs/promises';
 import {join} from 'node:path';
@@ -22,7 +22,7 @@ function pin(layer) {
 // Keep the legacy HIP kernel when a pair can use it. Other pairs must
 // advertise the pool ABI and an explicit path on both physical devices.
 // A compatible price for the exact direction is checked by the planner.
-export function flashPair(a,b) {
+export function flashPair(a,b,inexact) {
   const x=a.worker,y=b.worker;
   if(a===b||a.site!==b.site||a.expertIpc===false||b.expertIpc===false||
      !x||!y||x.expertIpc===false||y.expertIpc===false) return;
@@ -30,7 +30,7 @@ export function flashPair(a,b) {
      (x.path===undefined||['matrix','dot','baseline'].includes(x.path))&&
      [x,y].every(w=>w.experts===undefined||w.experts==='int8')) return 'hip';
   const from=pciAddress(a.pci),to=pciAddress(b.pci);
-  if(from&&to&&from!==to&&!from.startsWith('metal:')&&!to.startsWith('metal:')&&poolPair(x,y)) return 'pool';
+  if(from&&to&&from!==to&&!from.startsWith('metal:')&&!to.startsWith('metal:')&&poolPair(x,y)&&poolAllowed(x,y,inexact)) return 'pool';
 }
 
 // Exact plans partition by logical expert ID. Keep the owner first, then
@@ -41,7 +41,7 @@ function exactRanges(plan,cards,owner,layer) {
     const a=cards.get(m.from),b=cards.get(m.to);
     if(!a||!b||a===b||a.site!==m.site||b.site!==m.site||
        !inRange(m.layer,a.firstLayer,a.lastLayer)||m.pool!==1||!plan.expertCostMs||
-       !poolPair(a.worker,b.worker)||!flashPair(a,b)||!pciAddress(a.pci)||!pciAddress(b.pci)||
+       !poolPair(a.worker,b.worker)||!flashPair(a,b,m.inexact)||!pciAddress(a.pci)||!pciAddress(b.pci)||
        pciAddress(a.pci)===pciAddress(b.pci)||m.firstExpert!==undefined||
        !Array.isArray(m.ids)||m.ids.length!==m.experts||!inRange(m.experts,1,N-1)||
        m.bytes!==m.experts*2*expertMatrixBytes)
@@ -103,7 +103,7 @@ export function expertRanges(plan,layer) {
        donor.site!==m.site||receiver.site!==m.site||donor.lastLayer!==m.layer||
        !available(donor)||!available(receiver)||
        (m.pool===undefined?donor.worker.backend!==receiver.worker.backend||donor.worker.arch!==receiver.worker.arch:
-         m.pool!==1||!plan.expertCostMs||flashPair(donor,receiver)!=='pool')||
+         m.pool!==1||!plan.expertCostMs||flashPair(donor,receiver,m.inexact)!=='pool')||
        !inRange(m.firstExpert,1,N-1)||m.firstExpert%32||m.experts!==N-m.firstExpert||
        m.bytes!==m.experts*2*expertMatrixBytes)
       throw Error('Invalid same-host Flash expert move');
@@ -154,7 +154,7 @@ export function flashMoveEnv(plan,device,workers) {
   }
   const from=resolve(move.from),to=resolve(move.to);
   if(pool) {
-    const value=poolMove(pin(move.layer).routed,move.firstExpert,to,from);
+    const value=poolMove(pin(move.layer).routed,move.firstExpert,to,from,move.inexact);
     return device===move.from?{MNB_EXPERT_POOL_MOVE:value}:{};
   }
   if(from.path!==to.path) throw Error('Native Flash HIP expert paths differ');

@@ -4,7 +4,7 @@
 
 This is an opt-in extension of the resident planner. Keep default whole-layer and existing suffix sessions unchanged by omitting `exact`. Use a single integrated revision for the coordinator, workers and native host executable. Check that `moenet-segment-native --devices` shows both `expertPoolV1` and `expertAdmissionV2` on participating cards. Keep `MOENET_EXPERT_PLACEMENT` unset when the optimizer supplies the selection. On Nano enable `MOENET_EXPERT_OVERLAP=1` on each host offering splits. Flash can use the independent helper queues without enabling mixer overlap.
 
-Use the existing [resident settings](resident-experts.md) with measured rates on all cards. In the `nano` or `flash` object, set `split: true` on each measured local direction. A reverse direction requires its own measurement. Add an `exact` field like this one.
+Use the existing [resident settings](resident-experts.md#numerical-policy) with measured rates on all cards. Leave `inexact` off for matching kernels. A split across backends, architectures or kernel paths requires `"inexact": true` in that model's settings and may change output tokens. In the `nano` or `flash` object, set `split: true` on each measured local direction. A reverse direction requires its own measurement. Add an `exact` field like this one.
 
 ```json
 {
