@@ -66,9 +66,15 @@ export function expertEnvironment({backend},source=process.env,fixedPrompt,model
 // A profiled worker flushes a bounded queue and publishes its last snapshot
 // on EOF. Only allow extra time after successful startup. Otherwise a stale
 // binary could delay cancellation while the next site waits to acquire a GPU.
+// A native worker answers the first signal after its batch, because a card can
+// need an engine reset when its process dies in the middle of one. Only a worker
+// that hangs gets the second signal.
 export async function closeSegment(child,exited,timeoutMs,profiled) {
   child.stdin.end();
-  const timer=setTimeout(()=>child.kill(),profiled?30000:timeoutMs);
+  let timer=setTimeout(()=>{
+    child.kill();
+    timer=setTimeout(()=>child.kill('SIGKILL'),5000);
+  },profiled?30000:timeoutMs);
   try {
     const code=await exited;
     // Nano closes workers with allSettled(), so a thrown error alone would
