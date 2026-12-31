@@ -5,11 +5,11 @@ import {spawn} from 'node:child_process';
 import {createHash} from 'node:crypto';
 import {readFile,stat} from 'node:fs/promises';
 import {join} from 'node:path';
-import {gpuBin} from './gpu-bin.mjs';
+import {decoderDirectory,decoderProgram} from './cuda-coordinator.mjs';
 import {nativeEnvironment} from './gpu-env.mjs';
 import {maxContext} from './network.mjs';
 
-export const rebuildForPrompts='This moenet-decode cannot take your own prompts. Rebuild it with runtime/wan/build.ps1';
+export const rebuildForPrompts='This moenet-decode cannot take your own prompts. Rebuild it with runtime/wan/build.ps1 or build-wsl.sh';
 const maxText=16*2**20,maxIdFile=32*2**20;
 const sha=data=>createHash('sha256').update(data).digest('hex');
 
@@ -54,7 +54,7 @@ export function chatPieces(text,reasoning='high') {
 }
 
 // The decoder program reads only the vocabulary for this, on the CPU.
-export async function tokenize(model,pieces,{exe=join(gpuBin('win32'),'moenet-decode.exe'),timeoutMs=30000}={}) {
+export async function tokenize(model,pieces,{exe=join(decoderDirectory(),decoderProgram()),timeoutMs=30000}={}) {
   const child=spawn(exe,['--tokenize',model],{env:nativeEnvironment(),stdio:'pipe',windowsHide:true,timeout:timeoutMs});
   const out=[];
   let diag='';

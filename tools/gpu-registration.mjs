@@ -45,7 +45,7 @@ import {defaultRows,maxRows,maxGpuDraft,gpuWarmReserve} from '../runtime/wan/con
 import {send,limit} from '../runtime/wan/peer.mjs';
 import {decoderPipelineLimit,mtp} from '../runtime/wan/decoder.mjs';
 import {sendLayers,receiveLayers,prepareCache,sendLayerFiles,receiveLayerFiles,prepareLayerCache,heldLayers} from '../runtime/wan/gpu-transfer.mjs';
-import {heldRange,layerFile,maxBoxes,maxCards,maxOffers,parseLayers} from '../runtime/wan/layer-files.mjs';
+import {heldRange,layerFile,layerIndex,maxBoxes,maxCards,maxOffers,parseLayers} from '../runtime/wan/layer-files.mjs';
 import {gpuModel,gpuProfiles,nativeExperts} from '../runtime/wan/gpu-model.mjs';
 import {installRoot} from '../runtime/wan/gpu-bin.mjs';
 import {agree,describeLink,ownView,peerLists,readView,siteBindings} from '../runtime/wan/link-class.mjs';
@@ -1102,7 +1102,7 @@ export async function startServer(opts,{offerWindow=prefillOffer,pipelineLimit=d
         throw Error('--reference, --replay-prefix and --extended-handover need the built-in prompt');
       for(const path of [answer,message.out]) if(path!==undefined&&existsSync(path)) throw Error('Choose new names for --out and --answer');
       if(answer!==undefined&&answer===message.out) throw Error('--out and --answer need different files');
-      const {spine}=await json(join(dir,'manifest.json'));
+      const {spine}=segmentSet(dir)?await json(join(dir,'manifest.json')):layerIndex(profile);
       prompt=await readPrompt({idsFile:promptIds,textFile:promptFile,reasoning},join(dir,spine));
     } else if(reasoning!==undefined||answer!==undefined) throw Error('--reasoning and --answer need --prompt-file or --prompt-ids');
     const current=live.get(id);

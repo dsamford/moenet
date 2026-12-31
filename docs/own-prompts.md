@@ -1,6 +1,6 @@
 # Your own prompts
 
-`moenet run` normally sends the built-in handover text at a fixed length. It can also send a text or a list of token ids of your own. This needs a coordinator built from this version, including `moenet-decode.exe`. The worker does not have to be upgraded.
+`moenet run` normally sends the built-in handover text at a fixed length. It can also send a text or a list of token ids of your own. This needs a coordinator built from this version, including `moenet-decode`. The worker does not have to be upgraded.
 
 > The worker's operator is not shown your text, but this is **not private**. Read [what the other site can learn](#what-the-other-site-can-learn) first.
 
