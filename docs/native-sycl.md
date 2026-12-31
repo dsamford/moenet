@@ -110,7 +110,8 @@ g++ -std=c++17 -O2 runtime/backend/sycl/tools/replay.cpp -ldl -o .cache/intel/re
 ~~~
 
 Block numbers are inclusive, 0–39. The benchmark needs at least three batches. Gap values are nonnegative milliseconds.
-Both tools accept 1–64 rows per batch within a maximum of 1,048,576 positions. Replay reads the first `TOTAL` rows from
+Both tools accept as many rows per batch as the backend does (64, or up to 4,096 for a backend that offers more) within a
+maximum of 1,048,576 positions. `--total N` decodes the same `N` rows with every batch size and compares the results. Replay reads the first `TOTAL` rows from
 each recording. Every file must have at least that many complete rows, with no trailing partial row. Each Nano row is
 9,216 little-endian binary32 values. Comparison files are optional. Nonfinite values and undefined cosine comparisons
 fail the run. Choose a fresh output path for every replay and disregard partial results if the process exits with an error.

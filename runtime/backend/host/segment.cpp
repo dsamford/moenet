@@ -10,11 +10,18 @@
 #include "../../wan/handoff.hpp"
 #include <algorithm>
 #include <cerrno>
+#include <atomic>
 #include <chrono>
 #include <cmath>
+#include <condition_variable>
 #include <cstdio>
+#include <deque>
+#include <exception>
 #include <limits>
 #include <memory>
+#include <mutex>
+#include <thread>
+#include <vector>
 #ifdef _WIN32
 #include <fcntl.h>
 #include <io.h>
@@ -28,6 +35,7 @@
 
 namespace {
 using namespace moenet_native;
+std::atomic<bool> ending{false}; // this worker gives up reading after an error, which is no stop
 void require(bool ok,const char *why) {if(!ok) throw std::runtime_error(why);}
 std::string env(const char *name) {const char *v=std::getenv(name); return v?v:"";}
 
@@ -41,9 +49,9 @@ constexpr bool stopping=false; // the launcher's workers have no console of thei
 long long stopped_for() {return -1;}
 void finish_batches() {}
 #else
-volatile std::sig_atomic_t stopping=0;
+std::atomic<bool> stopping{false}; // read by the thread that reads ahead, too
 std::atomic<long long> stop_time{0}; // of the first request, in ms
-static_assert(std::atomic<long long>::is_always_lock_free); // for the signal handler
+static_assert(std::atomic<bool>::is_always_lock_free && std::atomic<long long>::is_always_lock_free); // for the signal handler
 long long clock_ms() {
     timespec t{};
     clock_gettime(CLOCK_MONOTONIC,&t);
@@ -57,8 +65,10 @@ int no_input=-1;
 pthread_t reading;
 void stop(int) {
     const int error=errno;
+    // A read-ahead thread inside a partial hand-off notice needs the same
+    // deadline on decode failure. Keep the original failure exit status.
     if(!stop_time.load()) stop_time.store(clock_ms());
-    stopping=1;
+    if(!ending) stopping=true;
     dup2(no_input,0); // also ends a read that starts after this
     if(!pthread_equal(pthread_self(),reading)) pthread_kill(reading,SIGTERM); // interrupts a read in progress
     errno=error;
@@ -116,7 +126,8 @@ int run_vulkan(char **argv) {
 }
 
 void send_all(const void *data,size_t bytes) {require(std::fwrite(data,1,bytes,stdout)==bytes,"closed coordinator");}
-bool finite(const std::vector<float> &v,size_t n) {
+constexpr uint32_t stream_mark=0x31535845u; // EXS1
+bool finite(const float *v,size_t n) {
     for(size_t i=0;i<n;i++) if(!std::isfinite(v[i])) return false;
     return true;
 }
@@ -199,18 +210,168 @@ struct Final {
     }
 };
 
-// Local-only callback. No backend-owned memory may escape a completed decode.
-struct ProfileBatch {
-    mnb::ExpertStats *stats;
+// Local-only copy of what the experts of a batch did. No backend-owned memory may escape a completed decode.
+struct Profile {
+    struct Route {int block,k; std::vector<int32_t> ids; double ms,main_ms,overlap_ms;};
     int rows;
-    const char *phase;
+    std::vector<Route> routes;
     static int record(void *context,int32_t block,uint32_t n,uint32_t k,const int32_t *ids,float ms,float main_ms,float overlap_ms) noexcept {
-        auto &b=*static_cast<ProfileBatch *>(context);
-        if(n!=uint32_t(b.rows)) return -1;
-        try {b.stats->record(block,b.rows,int(k),ids,ms,b.phase,main_ms,overlap_ms);}
+        auto &p=*static_cast<Profile *>(context);
+        if(n!=uint32_t(p.rows)) return -1;
+        try {p.routes.push_back({block,int(k),{ids,ids+size_t(n)*k},ms,main_ms,overlap_ms});}
         catch(...) {return -1;}
         return 0;
     }
+};
+
+// One frame of the parent, or of the worker before through shared memory.
+struct Frame {
+    uint32_t h[4];
+    bool mark;
+    int pos=0,rows=0;
+    float *in=nullptr;
+    size_t slot=0;
+    long long at[2]={};
+};
+
+// Reads frames in order. For a card that computes several prompt frames as one batch a thread
+// reads ahead, up to `slots` frames, so frames that arrive meanwhile are ready together.
+class Input {
+public:
+    Input(Handoff &h,int block,int context,int rows,size_t values,bool with_marks,size_t frames,bool times):
+        handoff(h),first(block),capacity(context),tile(rows),width(values),marks(with_marks),trace(times),
+        slots(frames),data(frames*size_t(rows)*values) {
+        if(slots>1) thread=std::thread([this] {ahead();});
+    }
+    Input(const Input &)=delete;
+    Input &operator=(const Input &)=delete;
+    ~Input() {
+        if(!thread.joinable()) return;
+        std::unique_lock<std::mutex> hold(lock);
+        quit=true;
+        change.notify_all();
+        // After an error the parent may keep the pipe open. Only this thread is waiting for it.
+#ifdef _WIN32
+        while(!change.wait_for(hold,std::chrono::milliseconds(20),[&] {return over;})) CancelSynchronousIo(thread.native_handle());
+        hold.unlock();
+        thread.join();
+#else
+        const bool blocked=!over;
+        hold.unlock();
+        if(blocked) {ending=true; stop(SIGTERM);}
+        thread.join();
+        reading=pthread_self();
+#endif
+    }
+    // The next frame, and with it all waiting frames that continue it, up to `most` rows. Only
+    // full tiles of a prompt are joined. Nothing waits for more. Empty at the end of the input.
+    std::vector<Frame> next(int most) {
+        std::vector<Frame> run;
+        if(slots==1) {
+            Frame f;
+            if(!stopping && read(f,0)) run.push_back(f);
+            return run;
+        }
+        std::unique_lock<std::mutex> hold(lock);
+        change.wait(hold,[&] {return !queue.empty() || over;});
+        if(queue.empty() && error) std::rethrow_exception(error); // an error counts, stop or not
+        if(queue.empty() || stopping) return run;
+        do {
+            run.push_back(queue.front());
+            queue.pop_front();
+        } while(!queue.empty() && int(run.size()+1)*tile<=most && continues(run.back(),queue.front()));
+        return run;
+    }
+    // The values of these frames are no longer needed.
+    void release(const std::vector<Frame> &run) {
+        if(slots==1 || run[0].mark) return;
+        const std::lock_guard<std::mutex> hold(lock);
+        used-=run.size();
+        change.notify_all();
+    }
+
+private:
+    bool continues(const Frame &a,const Frame &b) const {
+        return !a.mark && !b.mark && a.rows==tile && b.rows==tile && b.pos==a.pos+tile && b.h[1]>a.h[1] && b.slot==a.slot+1;
+    }
+    void stamp(Frame &f,int i) const {
+        if(trace) f.at[i]=std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch()).count();
+    }
+    // False at the end of the input, or if a stop cut the frame short.
+    bool read(Frame &f,size_t slot) {
+        for(;;) {
+            size_t n=sizeof(f.h);
+            if(stopping || ending) return false;
+            if(handoff.receives()) {
+                if(!handoff.header(f.h,[] {return bool(stopping || ending);})) return false;
+            } else {
+                n=std::fread(f.h,1,sizeof(f.h),stdin);
+                if(stopping || ending || (!n && std::feof(stdin) && !std::ferror(stdin))) return false;
+            }
+            f.mark=n==sizeof(f.h) && f.h[0]==stream_mark && (marks || handoff.receives());
+            if(f.mark) return true;
+            if(n==sizeof(f.h) && !begun && handoff.start(f.h)) continue;
+            stamp(f,0);
+            require(n==sizeof(f.h) && f.h[2]==uint32_t(first) && decode_window(f.h[0],f.h[3],capacity,f.pos,f.rows),
+                    "invalid segment header, sequence, position or batch size");
+            require(f.rows<=tile,"strict GPU tile exceeded");
+            begun=true;
+            f.slot=slot;
+            f.in=data.data()+slot*size_t(tile)*width;
+            const size_t count=size_t(f.rows)*width;
+            if(handoff.receives()) handoff.take(f.in,count); // checks every value while it copies
+            else {
+                if(std::fread(f.in,sizeof(float),count,stdin)!=count) {
+                    // SIGTERM can close the input between the header and the last row.
+                    // No work has started for this batch. Drain earlier work as on EOF.
+                    require(stopping || ending,"truncated segment payload");
+                    return false;
+                }
+                require(finite(f.in,count),"nonfinite segment input");
+            }
+            stamp(f,1);
+            return true;
+        }
+    }
+    void ahead() {
+#ifndef _WIN32
+        reading=pthread_self();
+#endif
+        size_t slot=0;
+        try {
+            for(;;) {
+                {
+                    std::unique_lock<std::mutex> hold(lock);
+                    change.wait(hold,[&] {return used<slots || quit;});
+                    if(quit) break;
+                }
+                Frame f;
+                if(!read(f,slot)) break;
+                const std::lock_guard<std::mutex> hold(lock);
+                queue.push_back(f);
+                if(!f.mark) {used++; slot=(slot+1)%slots;}
+                change.notify_all();
+            }
+        } catch(...) {error=std::current_exception();}
+        const std::lock_guard<std::mutex> hold(lock);
+        over=true;
+        change.notify_all();
+    }
+    Handoff &handoff;
+    const int first,capacity,tile;
+    const size_t width;
+    const bool marks,trace;
+    const size_t slots;
+    std::vector<float> data;
+    bool begun=false;
+    // Shared with the reading thread, under the lock.
+    std::mutex lock;
+    std::condition_variable change;
+    std::deque<Frame> queue;
+    size_t used=0;
+    bool over=false,quit=false;
+    std::exception_ptr error;
+    std::thread thread; // last: starts when everything else is ready
 };
 
 // One line per placed block. OWN: device times of the owner. HOST: from the first look at the
@@ -224,8 +385,12 @@ void print_exchange(const mnb::Session &s,mnb::Helpers &h,uint32_t sequence,std:
 }
 
 void serve(const mnb::Session &s,const mnb_segment_desc &d,int first,int next,int layer_count,bool cpu,const Final *tail,
-           mnb::ExpertStats *stats,mnb::Helpers *helpers,mnb::border::First *border_next=nullptr,mnb::border::Second *border_here=nullptr) {
-    const int rows_limit=int(d.max_rows),drafts=int(d.max_rollback),capacity=int(d.capacity);
+           mnb::ExpertStats *stats,mnb::Helpers *helpers,mnb::border::First *border_next=nullptr,mnb::border::Second *border_here=nullptr,int tile=0) {
+    // The parent sends frames of up to `tile` rows. A larger d.max_rows lets prompt frames be joined.
+    const int rows_limit=tile?tile:int(d.max_rows),most=int(d.max_rows),drafts=int(d.max_rollback),capacity=int(d.capacity);
+    // Exchanges with helpers and border messages carry one frame, and the messages arrive between
+    // the frames, where a thread that reads ahead would take them for frames.
+    require(most==rows_limit || (!helpers && !border_next && !border_here),"joined frames with experts elsewhere");
     // The backend times every placed block. A received border registers one
     // too, even when only the other blocks have helpers on this machine.
     std::vector<mnb_place_times> exchange;
@@ -241,11 +406,10 @@ void serve(const mnb::Session &s,const mnb_segment_desc &d,int first,int next,in
     require(prefill<=capacity,"expert prompt length exceeds capacity");
     // With marks, everything outside a marked stream is warm-up. Older launchers send none.
     const bool marks=stats && env("MNB_EXPERT_FRAMES")=="1";
-    constexpr uint32_t mark=0x31535845u; // EXS1
     mnb::ExpertPhases phases(prefix!=0,prefill,marks);
     int prompt_length=prefill;
     const size_t width=size_t(d.width)*d.streams;
-    std::vector<float> in(rows_limit*width),out(rows_limit*width);
+    std::vector<float> out(most*width);
     const uint64_t bytes=s.memory().state;
     Handoff handoff;
     handoff.stops_when(stopped_for);
@@ -263,9 +427,8 @@ void serve(const mnb::Session &s,const mnb_segment_desc &d,int first,int next,in
     // For measurements only: when each step of a batch ended, in ns of the monotonic
     // clock, which the parent reads as well.
     const bool trace=env("MOENET_HOP_TRACE")=="1";
-    long long at[6]={};
-    const auto stamp=[&](int i) {
-        if(trace) at[i]=std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch()).count();
+    const auto now=[&] {
+        return trace || timing?static_cast<long long>(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch()).count()):0;
     };
     // A stop of the whole site can end the next worker first. Nobody waits for the batch then.
     // Any other error ends this worker as an error, stop or not.
@@ -279,19 +442,16 @@ void serve(const mnb::Session &s,const mnb_segment_desc &d,int first,int next,in
     };
     uint32_t last=0;
     int end=0,previous=0;
-    for(;;) {
-        uint32_t h[4];
-        size_t n=sizeof(h);
-        bool over=false;
-        if(stopping) over=true;
-        else if(handoff.receives()) over=!handoff.header(h,[] {return stopping!=0;});
-        else {
-            n=std::fread(h,1,sizeof(h),stdin);
-            over=stopping || (!n && std::feof(stdin) && !std::ferror(stdin));
-        }
-        if(over) break;
-        if(n==sizeof(h) && h[0]==mark && (marks || handoff.receives())) {
+    long long finished=0; // the batch before
+    // Room for the batch being computed and the next one.
+    Input input(handoff,first,capacity,rows_limit,width,marks,most>rows_limit?2*size_t(most/rows_limit):1,trace || timing);
+    for(bool open=true;open;) {
+        const auto run=input.next(most);
+        if(run.empty()) break;
+        const auto &head=run[0];
+        if(head.mark) {
             // [EXS1, 1 = start, prompt tokens or 0] or [EXS1, 2 = end, final position or 0], then 0. No reply.
+            const uint32_t *h=head.h;
             require((h[1]==1 || h[1]==2) && h[2]<=uint32_t(capacity) && !h[3],"invalid expert stream mark");
             // Only the first worker of a row reads marks from its parent. The others get them
             // here, between the same two batches. A worker that counts nothing passes them on.
@@ -311,38 +471,25 @@ void serve(const mnb::Session &s,const mnb_segment_desc &d,int first,int next,in
             }
             continue;
         }
-        if(n==sizeof(h) && !last && handoff.start(h)) continue;
-        stamp(0);
-        int pos=0,rows=0;
-        require(n==sizeof(h) && h[1]>last && h[2]==uint32_t(first) && decode_window(h[0],h[3],capacity,pos,rows),
-                "invalid segment header, sequence, position or batch size");
-        require(rows<=rows_limit,"strict GPU tile exceeded");
-        const bool seed=warm_seed(prefix,last,h[1],end,previous,pos,rows,rows_limit);
+        const int pos=head.pos,rows=int(run.size()-1)*rows_limit+run.back().rows;
+        const double frames=double(run.size());
+        require(head.h[1]>last,"invalid segment header, sequence, position or batch size");
+        const bool seed=warm_seed(prefix,last,head.h[1],end,previous,pos,head.rows,rows_limit);
         const int back=end-pos;
         require(pos==0 || seed || (previous>0 && back>=0 && back<=drafts && (ahead || back<previous)),
                 "segment position skips or exceeds retained history");
         const size_t count=size_t(rows)*width;
-        if(handoff.receives()) {
-            handoff.take(in.data(),count);
-            if(handoff.echoes()) {send_all(h,sizeof(h)); send_all(in.data(),count*sizeof(float));}
-        } else if(std::fread(in.data(),sizeof(float),count,stdin)!=count) {
-            // SIGTERM can close the input between the header and the last row.
-            // No work has started for this batch. Drain earlier work as on EOF.
-            require(stopping,"truncated segment payload");
-            break;
-        }
-        stamp(1);
         // The neighbours of a border layer are other machines.
         require(!(border_here && handoff.receives()) && !(border_next && handoff.sends()),"border layer beside a hand-off");
-        if(border_here) border_here->expect(h[1],uint32_t(pos),uint32_t(rows));
+        if(border_here) border_here->expect(head.h[1],uint32_t(pos),uint32_t(rows));
         const auto start=std::chrono::steady_clock::now();
-        require(handoff.receives() || finite(in,count),"nonfinite segment input");
-        stamp(2);
+        const long long started=now();
         if(pos==0) s.ok(s.lib.segment_reset(s.seg));
         else if(seed) s.ok(s.lib.segment_seek(s.seg,uint32_t(pos)));
         else if(back) s.ok(s.lib.segment_rollback(s.seg,uint32_t(pos)));
         const auto decode_start=stats?std::chrono::steady_clock::now():start;
-        try {s.decode(uint32_t(pos),uint32_t(rows),in.data(),out.data());}
+        const long long called=now();
+        try {s.decode(uint32_t(pos),uint32_t(rows),head.in,out.data());}
         catch(const std::exception &) {
             // SIGTERM can also close the input inside the message. The batch has no reply then.
             if(stopping && border_here && border_here->ended()) break;
@@ -350,53 +497,95 @@ void serve(const mnb::Session &s,const mnb_segment_desc &d,int first,int next,in
             throw;
         }
         if(border_here) border_here->done();
-        stamp(3);
+        const long long decoded=now();
         const double decode_ms=stats?std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-decode_start).count():0;
         // A hand-off checks every value while it copies.
-        require(handoff.sends() || finite(out,count),"invalid segment output");
-        size_t produced=count;
+        require(handoff.sends() || finite(out.data(),count),"invalid segment output");
+        size_t row_values=width;
         if(tail) {
             tail->apply(out.data(),size_t(rows));
-            produced=size_t(rows)*d.width;
-            require(finite(out,produced),"invalid segment output");
+            row_values=d.width;
+            require(finite(out.data(),size_t(rows)*row_values),"invalid segment output");
         }
-        if(timing) std::fprintf(stderr,"MOENET_GPU_SEGMENT %u %d %d %.3f\n",h[1],pos,rows,
-            std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-start).count());
-        if(handoff.sends() && !passed([&] {handoff.give(h,out.data(),produced);})) break;
-        stamp(4);
-        send_all(h,sizeof(h));
-        if(!handoff.sends() || handoff.echoes()) send_all(out.data(),produced*sizeof(float));
-        require(!std::fflush(stdout),"reply failed");
-        if(border_next) {
-            // The frame is on its way already. The next machine starts the block's mixer with it.
-            const auto message=border_next->message(h[1],uint32_t(pos),uint32_t(rows));
-            send_all(message.data(),message.size());
+        const double ms=std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-start).count();
+        // One line per run of the card, before those of its frames: ID (the first frame's sequence number), frames, rows,
+        // ms as in the frames' lines, ms of the backend's decode call, ms from when the first frame could have started
+        // until it did, and ms since that frame arrived. The worker takes only frames that are here, so the wait is about 0.
+        if(timing && most>rows_limit) std::fprintf(stderr,"MOENET_GPU_BATCH %u %zu %d %.3f %.3f %.3f %.3f\n",
+            head.h[1],run.size(),rows,ms,double(decoded-called)*1e-6,double(std::max(0ll,started-std::max(head.at[1],finished)))*1e-6,double(std::max(0ll,started-head.at[1]))*1e-6);
+        // One reply per frame, in order, as if each had been computed alone.
+        for(size_t i=0;i<run.size() && open;i++) {
+            const auto &f=run[i];
+            const float *result=out.data()+i*size_t(rows_limit)*row_values;
+            const size_t produced=size_t(f.rows)*row_values;
+            if(timing) std::fprintf(stderr,"MOENET_GPU_SEGMENT %u %d %d %.3f\n",f.h[1],f.pos,f.rows,ms/frames);
+            if(handoff.receives() && handoff.echoes()) {send_all(f.h,sizeof(f.h)); send_all(f.in,size_t(f.rows)*width*sizeof(float));}
+            if(handoff.sends() && !passed([&] {handoff.give(f.h,result,produced);})) {open=false; break;}
+            const long long given=now();
+            send_all(f.h,sizeof(f.h));
+            if(!handoff.sends() || handoff.echoes()) send_all(result,produced*sizeof(float));
             require(!std::fflush(stdout),"reply failed");
+            if(border_next) { // a batch of one frame
+                // The frame is on its way already. The next machine starts the block's mixer with it.
+                const auto message=border_next->message(f.h[1],uint32_t(f.pos),uint32_t(f.rows));
+                send_all(message.data(),message.size());
+                require(!std::fflush(stdout),"reply failed");
+            }
+            if(timing && (border_next || border_here)) std::fprintf(stderr,"MOENET_GPU_BORDER %u ROUTE %.3f EXPERTS %.3f WAIT %.3f\n",f.h[1],
+                border_next?border_next->route_ms:0,border_next?border_next->experts_ms:0,border_here?border_here->wait_ms:0);
+            if(trace) std::fprintf(stderr,"MOENET_GPU_HOP %u %d %lld %lld %lld %lld %lld %lld\n",f.h[1],f.rows,f.at[0],f.at[1],started,decoded,given,now());
         }
-        if(timing && (border_next || border_here)) std::fprintf(stderr,"MOENET_GPU_BORDER %u ROUTE %.3f EXPERTS %.3f WAIT %.3f\n",h[1],
-            border_next?border_next->route_ms:0,border_next?border_next->experts_ms:0,border_here?border_here->wait_ms:0);
-        stamp(5);
-        if(trace) std::fprintf(stderr,"MOENET_GPU_HOP %u %d %lld %lld %lld %lld %lld %lld\n",h[1],rows,at[0],at[1],at[2],at[3],at[4],at[5]);
-        if(helpers) print_exchange(s,*helpers,h[1],exchange);
+        input.release(run);
+        finished=now();
+        if(!open) break;
+        if(helpers) print_exchange(s,*helpers,head.h[1],exchange);
         if(stats) {
-            // Only classify a batch when the prompt boundary is known.
-            const char *phase=phases.next(!last,pos,rows);
-            ProfileBatch b{stats,rows,phase};
-            // The reply is out already. Counting may stop here, the session may not.
+            // The replies are out already. Counting may stop here, the session may not.
             try {
-                require(!s.lib.expert_read_v2(s.seg,ProfileBatch::record,&b),"no expert windows");
-                stats->batch(rows,decode_ms,pos>0 && !seed?back:0,phase,pos,prompt_length);
+                Profile p{rows,{}};
+                require(!s.lib.expert_read_v2(s.seg,Profile::record,&p),"no expert windows");
+                const auto share=[&](double t) {return t>0?t/frames:t;};
+                for(size_t i=0;i<run.size();i++) {
+                    const auto &f=run[i];
+                    // Only classify a batch when the prompt boundary is known.
+                    const char *phase=phases.next(!last && !i,f.pos,f.rows);
+                    for(const auto &r: p.routes)
+                        stats->record(r.block,f.rows,r.k,r.ids.data()+i*size_t(rows_limit)*size_t(r.k),share(r.ms),phase,share(r.main_ms),share(r.overlap_ms));
+                    stats->batch(f.rows,share(decode_ms),!i && pos>0 && !seed?back:0,phase,f.pos,prompt_length);
+                }
             } catch(const std::exception &) {
                 stats->abandon();
                 stats=nullptr;
             }
         }
         end=pos+rows;
-        previous=rows;
-        last=h[1];
+        previous=run.back().rows;
+        last=run.back().h[1];
     }
     handoff.finish();
     if(stats) stats->flush();
+}
+
+constexpr uint32_t frame_rows=16; // of the prompt frames that can be joined
+// How many rows of waiting prompt frames this worker computes as one batch. The launcher asks with
+// MOENET_GPU_JOIN_ROWS, the most it wants. The backend and the memory left on the card may allow less.
+uint32_t joined_rows(const mnb::Session &s,const mnb_segment_desc &d,const std::vector<const mnb::Gguf *> &views,uint64_t free) {
+    const auto wish=env("MOENET_GPU_JOIN_ROWS");
+    if(wish.empty()) return d.max_rows;
+    const int want=natural(wish,"invalid MOENET_GPU_JOIN_ROWS");
+    require(want>=int(frame_rows) && want<=MNB_MAX_PROMPT_ROWS && !(want&(want-1)),"invalid MOENET_GPU_JOIN_ROWS");
+    if(d.max_rows!=frame_rows) return d.max_rows;
+    // Before anything is loaded, so with margins: 1 GiB for the driver and other programs, 16 MiB of
+    // state per recurrent layer, 256 MiB for scores and tables. Then half of the rest at most, at 28 times
+    // the size of a row for each further row.
+    uint64_t needed=(1ull<<30)+(256ull<<20);
+    mnb::each_tensor(views,d,[&](const mnb_tensor &t) {needed+=t.bytes+t.bytes/32;});
+    for(uint32_t i=0;i<d.n_layers;i++)
+        needed+=d.layers[i].mixer==MNB_MIXER_ATTENTION?uint64_t(2*d.head_dim+d.index_dim)*4*d.capacity:16ull<<20;
+    const uint64_t spare=free>needed?(free-needed)/2/(28ull*d.width*d.streams*4):0;
+    uint32_t rows=std::min(uint32_t(want),mnb::most_rows(s.lib,s.dev,d).max_rows);
+    while(rows>frame_rows && (rows>spare || rows&(rows-1))) rows=rows&(rows-1)?rows&(rows-1):rows/2;
+    return std::max<uint32_t>(rows,frame_rows);
 }
 
 // Libraries and devices of the helper cards, for as long as their pools.
@@ -622,6 +811,10 @@ int run(int argc,char **argv) {
     mnb::Session s(*lib,index,path.c_str(),cpu?0:threads,cpu?"":env("MNB_OPTIONS"));
     if(!list.empty()) require(path==lib->path(s.dev),"expert owner path mismatch");
     std::fprintf(stderr,"MOENET_GPU_DEVICE %s %s (native %s %d, path %s)\n",argv[2],info.name,lib->backend_name(),index,lib->path(s.dev));
+    const int tile=int(d.max_rows);
+    // An exchange with a helper card carries at most MNB_MAX_ROWS rows.
+    if(move.empty() && pool.empty() && placed.empty() && !bordered) d.max_rows=joined_rows(s,d,views,info.memory_free);
+    if(!env("MOENET_GPU_JOIN_ROWS").empty()) std::fprintf(stderr,"MOENET_GPU_JOIN_ROWS %u\n",d.max_rows);
     s.create(d);
     if(!move.empty()) {
         require(lib->bind_experts_v1 && lib->expert_memory_v1 && lib->device_location,"HIP expert partition unavailable");
@@ -713,7 +906,7 @@ int run(int argc,char **argv) {
     std::fprintf(stderr,"MOENET_GPU_MEMORY WEIGHTS %llu STATE %llu SCRATCH %llu HOST %llu\n",static_cast<unsigned long long>(m.weights),
         static_cast<unsigned long long>(m.state),static_cast<unsigned long long>(m.scratch),static_cast<unsigned long long>(m.host));
     const int next=part.end>=(flash?mnb::flash_count:route_count)?0:flash?mnb::flash_blocks[part.end]:routed[part.end];
-    serve(s,d,first,next,part.end-part.begin,cpu,final_step.get(),stats.get(),helpers.at.measure?&helpers.at:nullptr,border_next.get(),border_here.get());
+    serve(s,d,first,next,part.end-part.begin,cpu,final_step.get(),stats.get(),helpers.at.measure?&helpers.at:nullptr,border_next.get(),border_here.get(),tile);
     return 0;
 }
 }

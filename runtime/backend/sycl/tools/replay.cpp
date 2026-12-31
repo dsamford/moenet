@@ -45,7 +45,7 @@ int main(int argc, char **argv) try {
     const auto dash = blocks.find('-');
     if (dash == std::string::npos) throw std::runtime_error("expected block range A-B");
     const auto first = number(blocks.substr(0, dash), 0, 39), last = number(blocks.substr(dash + 1), first, 39);
-    const auto total = number(argv[6], 1, 1u << 20), batch = number(argv[7], 1, MNB_MAX_ROWS);
+    const auto total = number(argv[6], 1, 1u << 20), batch = number(argv[7], 1, MNB_MAX_PROMPT_ROWS);
     if (std::filesystem::exists(argv[8])) throw std::runtime_error("choose a new output file");
     const mnb::Library lib(argv[1]);
     if (!lib) throw std::runtime_error(lib.why);
@@ -55,7 +55,7 @@ int main(int argc, char **argv) try {
     d.max_rows = std::min(batch, total);
     d.max_rollback = 7;
     d.capacity = total;
-    mnb::check_desc(&d);
+    mnb::check_desc(&d, MNB_MAX_PROMPT_ROWS);
     if (d.width > 3072 || d.streams > 4) throw std::runtime_error("unsupported residual shape");
     const size_t width = (size_t) d.width * d.streams;
     check_length(argv[5], width, total);
