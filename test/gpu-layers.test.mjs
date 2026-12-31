@@ -105,14 +105,14 @@ test('every split over 1 to 4 cards per box is accepted by layout, planner, prot
   assert.equal(seen,27+351*2+2925*3+17550);
 });
 
-test('any number of cards up to eight per box works, more or none is refused',()=>{
-  for(let local=1;local<=8;local++) for(let remote=1;remote<=8;remote++) {
+test('one through 27 cards per box work when every active GPU has at least one layer',()=>{
+  for(let local=1;local<routed.length;local++) for(let remote=1;local+remote<=routed.length;remote++) {
     const counts=evenCounts(local+remote),{owners}=site('linux',local,remote,counts);
     validateGroups(owners,'mxfp4-q8');
     assert.equal(sum(counts),28);
     assert.equal(boxOwners(owners,1).length,remote);
   }
-  for(const [local,remote] of [[9,1],[1,9],[1,0]]) assert.throws(()=>site('linux',local,remote,evenCounts(local+remote)));
+  for(const [local,remote] of [[28,1],[1,28],[1,0]]) assert.throws(()=>site('linux',local,remote,evenCounts(local+remote)));
   for(const bad of [[28],[0,28],[14,13],[14,15],[13.5,14.5],['14',14],[14,,14]]) assert.throws(()=>layerLayout(bad));
   // The older sessions keep their own limits.
   assert.throws(()=>siteConfig({...linux,profile:'mxfp4',linuxDevices:ids(3)},16384),/one or two/);
@@ -408,7 +408,8 @@ test('worker launch refuses swapped, repeated, missing or foreign layer files an
   assert.throws(()=>args(long,deep(1300)),/too long/);
 });
 
-for(const [local,counts] of [[1,[12,16]],[1,[5,9,6,8]],[2,[3,4,10,11]],[1,[1,1,1,1,1,1,1,1,20]],[8,[1,1,1,1,1,1,1,1,20]]])
+for(const [local,counts] of [[1,[12,16]],[1,[5,9,6,8]],[2,[3,4,10,11]],[1,[1,1,1,1,1,1,1,1,20]],[8,[1,1,1,1,1,1,1,1,20]],
+  [1,Array(28).fill(1)],[14,Array(28).fill(1)]])
   test('a session with '+local+' + '+(counts.length-local)+' cards and layers '+counts.join('/')+' visits every layer in order',async t=>{
   const dir=await folder(t),index=layerIndex('mxfp4-q8'),remote=counts.length-local;
   for(const {file,bytes} of index.layers) await placeholder(join(dir,file),bytes);

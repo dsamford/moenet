@@ -1,7 +1,10 @@
 import {validateExact} from './resident-exact.mjs';
+import {maxOffers,maxCards} from './layer-files.mjs';
+import {flashMaxOffers} from './flash-model.mjs';
 // A cost record cannot change a budget, native binding or file range.
 // Integer microseconds keep independent Flash assignments reproducible.
 export const residentKeepRatio=1.03;
+export const priceCardLimit=model=>model==='flash'?flashMaxOffers+1:(maxOffers+1)*maxCards;
 const size={flash:36,nano:28};
 // Both profiles have 512 routed experts. Leave at least one 32-expert
 // tile on each device. Each price vector is indexed by the number moved.
@@ -29,7 +32,7 @@ export function validateExpertPlan(plan,model,digest) {
     (model==='flash'||model==='nano')&&plan.model===model&&
     typeof plan.modelSha256==='string'&&/^[a-f0-9]{64}$/.test(plan.modelSha256)&&
     (digest===undefined||digest===plan.modelSha256));
-  requireCost(Array.isArray(plan.cards)&&plan.cards.length>0&&plan.cards.length<=(model==='flash'?13:72)&&
+  requireCost(Array.isArray(plan.cards)&&plan.cards.length>0&&plan.cards.length<=priceCardLimit(model)&&
     Array.isArray(plan.splits)&&plan.splits.length<=(model==='flash'?1024:maxLinks*size.nano)&&
     (plan.links===undefined||Array.isArray(plan.links)&&plan.links.length<=maxLinks));
   const cards=new Map(),seen=new Set();

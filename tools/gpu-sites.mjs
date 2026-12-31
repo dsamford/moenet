@@ -412,7 +412,7 @@ export async function runSite(values,channel,replaced) {
   const coordinator=!channel.report.join;
   const {chain}=channel;
   const recorder=channel.recorder=new RunReporter({...(chain&&{sites:chain.boxes.length+1}),dir:channel.report.dir,version:channel.report.version,peer:channel.report.peer,
-    site:coordinator?0:chain?.box??1,role:coordinator?'coordinator':'worker'});
+    slots:channel.report.slots,site:coordinator?0:chain?.box??1,role:coordinator?'coordinator':'worker'});
   recorder.timing=gpuTimingEnabled();
   recorder.begin('setup');
   try {return await siteRun(values,channel,recorder,use);}

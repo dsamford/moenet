@@ -276,7 +276,7 @@ test('each worker sees its own HIP card and all its HIP helpers, also helpers wi
 
 // Only the compact price and policy may cross enrollment. Exercise the
 // initial capability, the fresh acknowledgement, and an older peer.
-for(const mode of ['exact','old-offer','prior-planner','lost-ack','strict-old','strict-v1-native','mixed-native','v1-native'])
+for(const mode of ['exact','old-offer','prior-planner','v2-offer','v2-refresh','lost-ack','strict-old','strict-v2','strict-v1-native','mixed-native','v1-native'])
 test('Flash expert maps negotiate '+mode,{timeout:15000},async t=>{
   const strict=mode.startsWith('strict-');
   const assignments=mode==='mixed-native'?[move(0,2,12,[1,5])]:mode==='exact'||strict?fixed:[];
@@ -295,7 +295,12 @@ test('Flash expert maps negotiate '+mode,{timeout:15000},async t=>{
   const get=socket=>queues.get(socket).length?queues.get(socket).shift():new Promise(resolve=>waiting.set(socket,resolve));
   const put=async(socket,message)=>{
     const to=socket===a?b:a,data=JSON.parse(JSON.stringify(message));
+    if(data.offer) assert.equal(data.exact,3);
     if(data.offer&&mode==='prior-planner') data.exact=1;
+    if(data.offer&&['v2-offer','strict-v2'].includes(mode)) data.exact=2;
+    if(data.op==='refresh'&&mode==='v2-refresh') data.exact=2;
+    if(data.op==='refresh'&&mode==='v2-offer'||data.inventory&&data.prices&&mode==='v2-refresh')
+      assert.equal(data.exact,undefined);
     if(data.offer&&['strict-old','old-offer'].includes(mode)||data.inventory&&data.prices&&mode==='lost-ack')
       delete data.exact;
     const next=waiting.get(to);
@@ -308,7 +313,7 @@ test('Flash expert maps negotiate '+mode,{timeout:15000},async t=>{
     probe:async()=>({snapshot:inventory,workers}),state:tmpdir()});
   const offer=server.offer(a,a,await get(a));
   if(strict) {
-    await assert.rejects(server.assign(trial,{},coordinator,{}),mode==='strict-old'?/support fixed/:/qualified local pool/);
+    await assert.rejects(server.assign(trial,{},coordinator,{}),mode==='strict-v1-native'?/qualified local pool/:/support fixed/);
     await put(a,{op:'cancel'});
     await assert.rejects(worker,/Expected Flash placement/);
     a.destroy();
@@ -316,7 +321,7 @@ test('Flash expert maps negotiate '+mode,{timeout:15000},async t=>{
     const {session}=await server.assign(trial,{},coordinator,{});
     const accepted=await worker;
     assert.equal(accepted.fingerprint,session.fingerprint);
-    assert.equal(Boolean(accepted.snapshot.expertPlan.exact),!['old-offer','prior-planner','lost-ack'].includes(mode));
+    assert.equal(Boolean(accepted.snapshot.expertPlan.exact),!['old-offer','prior-planner','v2-offer','v2-refresh','lost-ack'].includes(mode));
     if(mode==='prior-planner') assert.doesNotMatch(JSON.stringify(accepted.snapshot.expertPlan),/prefillUs/);
     assert.doesNotMatch(JSON.stringify(accepted),/"index"|"slots"|"activationCounts"|"batchPresence"|"expertAdmissionV2"/);
     if(mode==='mixed-native'||mode==='v1-native') {

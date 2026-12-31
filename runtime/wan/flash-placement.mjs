@@ -1,5 +1,6 @@
 // Offline Flash admission planning. Native dispatch stays gated on an
 // independently validated ABI, weights, device kernels and peer capability.
+import {largePoolPairs} from './hierarchical-placement.mjs';
 import {chooseLayers,gpuStageCosts} from '../../tools/gpu-plan.mjs';
 import {chooseAfterUnload} from '../../tools/gpu-benchmark.mjs';
 import {rankGpuSubsets,selectMachines,cardBudget,layoutScore} from './elastic-placement.mjs';
@@ -14,7 +15,7 @@ import {pipelineDepth} from './lanes.mjs';
 import {maxRows} from './context.mjs';
 import {runtimeReserve} from './gpu-cards.mjs';
 import {pciAddress} from './gpu-memory.mjs';
-import {flashMaxRemote,flashId,flashFiles,flashGeometry as g,flashRouted,flashSparse,flashBlocks,
+import {flashMaxOffers,flashMaxRemote,flashId,flashFiles,flashGeometry as g,flashRouted,flashSparse,flashBlocks,
   flashLayerBytes,flashSpineBytes,flashTailBytes} from './flash-model.mjs';
 
 const n=flashRouted.length,GiB=2**30;
@@ -100,18 +101,46 @@ function reprice(plan,options) {
   catch(e) {if(!e.closest) throw e;}
 }
 
+// Large inventories use a sizing witness that preserves host order. For
+// each possible layer prefix, record whether the extra card has already
+// been used and the smallest allocation it needed. A card may be omitted.
+// This is an upper bound on what a different ordering might achieve.
+function orderedExtra(cards,size,budget) {
+  const added=cards.length-1,states=()=>Array(n+1);
+  let without=states(),withExtra=states();
+  for(let end=1;end<n&&size(0,0,end)<=budget[0];end++)
+    without[end]={freeBytes:0,deviceIndex:0,count:end};
+  function advance(input,output,i) {
+    for(const [start,prior] of input.entries()) if(prior) {
+      for(let end=start+1;end<=n;end++) {
+        const count=end-start,bytes=size(i,start,count);
+        if(i!==added&&bytes>budget[i]) break;
+        const freeBytes=i===added?bytes:prior.freeBytes;
+        if(freeBytes<(output[end]?.freeBytes??Infinity))
+          output[end]={freeBytes,deviceIndex:i,count,prior};
+      }
+    }
+  }
+  for(let i=1;i<=added;i++) {
+    advance(without,withExtra,added);
+    if(i===added) break;
+    const next=without.slice(),used=withExtra.slice();
+    advance(without,next,i);
+    advance(withExtra,used,i);
+    without=next;withExtra=used;
+  }
+  return withExtra[n];
+}
+
 // Sizing diagnostic only. Each state is a subset of Linux cards and a
 // prefix of whole layers. Keep the least free memory a single new card
 // would need to serve that prefix. A suffix costs the same regardless of
 // how the prefix was reached. Preserve Windows first and the Linux card
 // limit. The witness may require a different Linux order on enrollment.
 // This never silently reorders a live route or admits a new device.
-function extraCard(options) {
-  const added=options.devices.length,cards=[...options.devices,{}];
-  const size=costs(options,cards),extraBit=1<<(added-1);
-  if(added>flashMaxRemote) return;
+function anyOrderExtra(cards,size,budget) {
+  const added=cards.length-1,extraBit=1<<(added-1);
   const states=Array.from({length:1<<added},()=>new Map());
-  const budget=cards.map(cardBudget);
   for(let end=1;end<n;end++) {
     if(size(0,0,end)>budget[0]) break;
     states[0].set(end,{freeBytes:0,deviceIndex:0,count:end});
@@ -133,13 +162,22 @@ function extraCard(options) {
       }
     }
   }
+  return best;
+}
+
+function extraCard(options) {
+  const added=options.devices.length,cards=[...options.devices,{}];
+  const size=costs(options,cards),budget=cards.map(cardBudget);
+  const exact=added<=12;
+  const best=(exact?anyOrderExtra:orderedExtra)(cards,size,budget);
   if(!best) return;
   const deviceIndices=[],layerCounts=[];
   for(let step=best;step;step=step.prior) {
     deviceIndices.unshift(step.deviceIndex);
     layerCounts.unshift(step.count);
   }
-  return {freeBytes:best.freeBytes,runtimeBytes:768*2**20,addedIndex:added,deviceIndices,layerCounts};
+  return {freeBytes:best.freeBytes,runtimeBytes:768*2**20,addedIndex:added,deviceIndices,layerCounts,
+    ...(!exact&&{preservesOrder:true})};
 }
 
 // The GPU limit applies to each host. Identical Vulkan ordinals across
@@ -231,7 +269,7 @@ export function planFlash({devices,sites,include=[],context=32768,rollback=7,mtp
   const selection=multi&&selectMachines(sites.slice(1),include);
   const eligible=selection.required?.size?cards=>selection.admits(cards.slice(1).map(d=>d.site)):undefined;
   const estimateCost=trial.relay?relayCosts(sites,trial):undefined;
-  const limit=flashMaxRemote;
+  const limit=flashMaxOffers;
   if(!Array.isArray(devices)||devices.length<2||devices.length>limit+1)
     throw Error('Expected one coordinator and 1 to '+limit+' remote GPUs');
   const ids=new Set();
@@ -261,7 +299,7 @@ export function planFlash({devices,sites,include=[],context=32768,rollback=7,mtp
         if(e.closest&&(!closest||e.closest.shortageBytes<closest.shortageBytes)) closest=e.closest;
         throw e;
       }
-    },reprice,limit,{eligible,estimateCost});
+    },reprice,limit,{eligible,estimateCost,requiredSites:selection.required});
     return {...base,fits:true,...plan,...(multi&&{siteRanges:siteRanges(plan.devices)})};
   } catch(e) {
     if(!e.closest||!closest) throw e;
@@ -432,17 +470,30 @@ function pairedLayout(cards,pools,price,required,stages) {
         if(current&&(stages?current.work<work||current.work===work&&current.moved<=moved:
           current.moved<moved||current.moved===moved&&current.work<=work)) continue;
         const parts=count?[...prior.parts,{i,first,count}]:prior.parts;
-        next.set(key,{end,slots,parts,moved,work});
+        next.set(key,{end,slots,parts,moved,work,missing});
       }
     }
-    frontier=next.values();
+    // A large site has a combinatorial number of possible helper states.
+    // Preserve progress at every prefix, including coverage of a requested
+    // site in progress. Discarding a state can miss a fit, never admit an
+    // invalid one. Final matching, pricing and memory checks still apply.
+    if(cards.length>13||next.size>12000) {
+      const byEnd=new Map();
+      for(const state of next.values()) {
+        const key=state.end*2+Number(state.missing);
+        if(!byEnd.has(key)) byEnd.set(key,[]);
+        byEnd.get(key).push(state);
+      }
+      const compare=stages?(a,b)=>a.work-b.work||a.moved-b.moved:(a,b)=>a.moved-b.moved||a.work-b.work;
+      frontier=Array.from(byEnd.values()).flatMap(group=>group.sort(compare).slice(0,16));
+    } else frontier=next.values();
   }
   for(const state of frontier) if(state.end===n) return state.parts;
 }
 
 // One disjoint matching per same-host pool. Fixing the layers also fixes
-// the suffix eligible at every owner. Cache its best tile for each helper,
-// then solve over at most 2^12 masks instead of enumerating assignments.
+// the suffix eligible at every owner. Cache its best tile for each helper.
+// Only small pools use the exact subset search of at most 2^12 masks.
 // A deficit *must* be paired. A fully resident layer can stay unsplit for
 // zero extra cost. Ties retain resident ranges, then prefer fewer tiles.
 function pricedPairs(slots,stages,previous) {
@@ -463,10 +514,11 @@ function pricedPairs(slots,stages,previous) {
       if(better(choice,best)) best=choice;
     }
     if(!best) continue;
-    const edge={...best,source,target,mask:(1<<i)|(1<<j)};
+    const edge={...best,source,target,mask:slots.length<=12?(1<<i)|(1<<j):0};
     edges[i].push(edge);
     edges[j].push(edge);
   }
+  if(slots.length>12) return largePoolPairs(slots,edges);
   const empty={us:0,units:0,kept:0,pairs:[]},memo=new Map([[0,empty]]);
   function solve(mask) {
     if(memo.has(mask)) return memo.get(mask);
@@ -634,7 +686,8 @@ function constrainedLayout(inventory,base,plan,required,estimateCost,incumbent) 
       if(safe(candidate)!==safe(incumbent)) return safe(candidate)?candidate:incumbent;
       return score(candidate)<score(incumbent)-1e-10?candidate:incumbent;
     }
-    return rankGpuSubsets({devices:inventory,expertPlan:plan},n,place,undefined,flashMaxRemote,{eligible,estimateCost});
+    return rankGpuSubsets({devices:inventory,expertPlan:plan},n,place,undefined,flashMaxOffers,
+      {eligible,estimateCost,requiredSites:required,requiredIds:new Set(constraints.keys())});
   } catch(error) {
     if(!error.message.startsWith('Insufficient GPU memory')) throw error;
   }

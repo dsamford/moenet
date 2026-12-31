@@ -78,7 +78,7 @@ export async function finishExperts(sources,part,finalPosition,share,timeout=240
 // Only the per-worker part can contain this extension. Reject the extension
 // as a unit on malformed input. The rest of the timing report stays valid.
 export function cleanExpertSite(value,part) {
-  if(!Array.isArray(value)||!value.length||value.length>16||value.length!==part.gpus.length) return;
+  if(!Array.isArray(value)||!value.length||value.length>flashRouted.length||value.length!==part.gpus.length) return;
   try {
     if(value.reduce((n,t)=>n+(t?.blocks?.length??0),0)>36*3) return;
     const model=modelOf(part),ids=model==='flash'?flashRouted:routed;
@@ -104,7 +104,7 @@ export async function saveExperts(reportPath,report,local,received) {
   for(const part of report.sites) {
     const values=part.site===0?local:received.find(p=>p.site===part.site)?.expertTotals;
     const clean=modelOf(part)===model&&cleanExpertSite(values,part);
-    if(!clean) {workers.push(...Array(Math.min(16,Math.max(1,part.gpus.length))).fill(null));continue;}
+    if(!clean) {workers.push(...Array(Math.min(flashRouted.length,Math.max(1,part.gpus.length))).fill(null));continue;}
     workers.push(...clean);
   }
   if(!workers.some(Boolean)) return;

@@ -97,7 +97,10 @@ export async function waitFlashPeers(path,session,index,settings,log) {
   const canProbe=site.mesh&&path.shared&&path.startupProbe===true;
   let candidate;
   try {
-    for(let i=0;i<24;i++) {
+    // Large meshes introduce neighbours in bounded waves. Preserve the
+    // absolute handshake deadline even when more waves are necessary.
+    const steps=Math.max(24,8+6*(session.sites.length-2));
+    for(let i=0;i<steps;i++) {
       const left=until-performance.now();
       if(left<=0) throw Error('Flash peer setup expired');
       const msg=await limit(readControl(path),left);
@@ -161,7 +164,7 @@ async function talk(entry,session,body) {
   } finally {delete entry.observed;}
 }
 
-export async function primeFlash(group,session,log) {
+export async function primeFlash(group,session,log,recordLinks) {
   const ids=group.map(m=>m.id);
   if(group.length>maxBoxes||new Set(ids).size!==ids.length||group.length!==session.sites.length-1||
      group.some((m,i)=>m.site!==session.sites[i+1].id||m.fingerprint!==session.fingerprint))
@@ -176,6 +179,7 @@ export async function primeFlash(group,session,log) {
   const edges=group.slice(1).map((b,i)=>broker.links.find(l=>l.ids.includes(ids[i])&&l.ids.includes(b.id)));
   const hops=edges.map(e=>e?'direct':'relay');
   const kept=await broker.keep({ids,hops,standby:true});
+  recordLinks?.(kept?broker.links:[]);
   // No model traffic or bulk measurement on idle links. Only activate a
   // confirmed contiguous boundary once a request has been admitted.
   return ()=>activateFlash({group,session,log,ids,broker,edges,hops,kept});
