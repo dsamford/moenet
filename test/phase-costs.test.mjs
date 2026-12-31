@@ -138,6 +138,21 @@ test('volatile or split-contaminated measurements never calibrate a whole layer'
   }
 });
 
+for(const draftMode of ['adaptive','fixed','ahead']) {
+  test('Nano learns '+draftMode+' with the null policy from a completed report',()=>{
+    const h=phaseHistory(),sites=sitesFor('nano',5);
+    const start=()=>nanoCalibration(h,sites,{...scope('nano'),tokens:16384,draftMode});
+    const {onPhaseSample}=start();
+    for(const observation of archived.slice(0,2)) {
+      const run={...sample('nano',observation),draftMode,policy:null};
+      // Fixed mode verifies three proposals and the current row.
+      if(draftMode==='fixed') for(const d of run.devices) d.generation[0].rows=4;
+      onPhaseSample(run);
+    }
+    assert.ok(start().expertPlan);
+  });
+}
+
 test('resident Nano can change policy without cross-training another policy or swapped GPUs',()=>{
   const h=phaseHistory(),sites=sitesFor('nano',5);
   for(const d of sites[1].devices) delete d.pci;

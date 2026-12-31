@@ -5,7 +5,7 @@ import {tmpdir} from 'node:os';
 import {join} from 'node:path';
 import {RunRecorder,packParts} from '../runtime/wan/run-report.mjs';
 import {phaseSamples} from '../runtime/wan/phase-samples.mjs';
-import {RunReporter,combineParts,render} from '../tools/gpu-report.mjs';
+import {RunReporter,combineParts,readReport,render} from '../tools/gpu-report.mjs';
 
 // Use the real recorder and column positions, including restarted decoder
 // batch numbers and nonzero sequence offsets in a resident request.
@@ -78,8 +78,8 @@ test('the coordinator supplies the current Nano policy for each completed reques
   Object.assign(report.sites[0].options,{draftMode:'adaptive',policy:'fixed-4'});
   assert.equal(phaseSamples(report).draftMode,'adaptive');
   assert.equal(phaseSamples(report).policy,'fixed-4');
-  delete report.sites[0].options.policy;
-  assert.equal(phaseSamples(report).policy,undefined);
+  report.sites[0].options.policy=null;
+  assert.equal(phaseSamples(readReport(JSON.stringify(report))).policy,null);
 });
 
 test('owners and shared helpers are both exposed, without private lists or stable set IDs',()=>{

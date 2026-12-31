@@ -178,7 +178,8 @@ export function gpuDraftSelection(requested,{policy,resident,supported=true,ahea
 // policy can change between requests, even for the same loaded route.
 export function nanoCalibration(history,sites,{profile,digest,rows,tokens,draftMode,policy},options) {
   const scope=p=>{
-    const choice=decoderChoice(draftMode,p);
+    // The report schema represents an unspecified CLI policy as null.
+    const choice=decoderChoice(draftMode,p??undefined);
     return {model:'nano',digest,profile,rows,verifyRows:typeof choice==='number'?choice+1:0,
       draftMode,draft:p??draftMode,context:Math.ceil(Math.log2(Math.max(1,tokens)))};
   };
