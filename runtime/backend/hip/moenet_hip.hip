@@ -2,6 +2,8 @@
 // ../moenet_backend.h, the kernels are in kernels.h.
 #include "expert-split.hpp"
 #include "kernels.h"
+#define MNB_OBSERVE_HIP 1
+#include "../expert-observer.hpp"
 #include <algorithm>
 #include <cmath>
 #include <map>
@@ -129,6 +131,7 @@ struct mnb_segment {
     std::unique_ptr<mnb_segment> peer;
     int32_t moved_block=-1;
     uint32_t first_moved=0;
+    mutable mnb::ExpertObserver observer;
 
     ~mnb_segment() {
         if(peer) {
@@ -431,7 +434,11 @@ struct mnb_segment {
         const auto &up=l.at("ffn_up_exps.weight"),&down=l.at("ffn_down_exps.weight"),&wide=l.at("ffn_latent_up.weight"),&both=l.at("ffn_up_shexp.weight");
         const auto *g=groups.as<mk::Groups>();
         const auto *rank=order.as<int32_t>();
+        // Only decode supplies the precomputed latent. Capture the original
+        // IDs on the owner before a split can reuse the ID buffer.
+        if(ready) observer.begin(l.l.block,dev->stream);
         router(l,x,rows);
+        if(ready) observer.routes(l.l.block,ids.as<int32_t>(),rows,dev->stream);
         if(peer && l.l.block==moved_block) {
             if(!ready) linear(rows,{latent_down(l,x,xc)});
             split_routed(l,rows);
@@ -441,6 +448,7 @@ struct mnb_segment {
             product({{&up,jobs_h.f(),up.n,nullptr,quantize(low.f(),rows,d.latent)}},g,jobs,rank,N);
             product({{&down,part.f(),down.n,nullptr,quantize(jobs_h.f(),jobs,d.expert_width,true)}},g,jobs,rank,1);
         }
+        if(ready) observer.end(l.l.block,dev->stream);
         launch(mk::row_kernel<true>,dim3(rows),256,part.f(),weights.f(),l.f("ffn_routed_norm.weight"),low.f(),codes.as<int8_t>(),scales.f(),d.latent,N,d.rms_eps);
         const Out first{&wide,a.f(),wide.n,low.f(),own()},second{&both,h.f(),both.n,shared,sc};
         if(sc.a) linear(rows,{first,second}); // one launch
@@ -774,6 +782,7 @@ int mnb_segment_finish(mnb_segment *s) {
             scope.restore();
         }
         s->allocate();
+        s->observer.setup(s->d,false);
         s->ready=true;
         s->clear(0);
     });
@@ -829,7 +838,7 @@ int mnb_segment_memory(mnb_segment *s,mnb_memory *m) {
             m->state+=l.key.bytes+l.value.bytes+l.index.bytes+l.state.bytes+l.ring.bytes;
         }
         for(const auto *b: s->scratch()) m->scratch+=b->bytes;
-        m->host=s->host?s->host->bytes:0;
+        m->host=(s->host?s->host->bytes:0)+s->observer.host_bytes();
     });
 }
 int mnb_segment_check(mnb_segment *s,const mnb_check_args *a) {
@@ -1038,3 +1047,5 @@ int mnb_segment_check(mnb_segment *s,const mnb_check_args *a) {
     });
 }
 }
+
+MNB_EXPERT_OBSERVER_EXPORT()

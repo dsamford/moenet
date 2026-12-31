@@ -93,6 +93,7 @@ async function localWorkers(manifest,site,dir,box,open,recorder) {
         started.push({ms:performance.now(),freeBytes:freemem()});
         // No await between two launches, or close() could miss a worker.
         try {workers.push(open(owner,model,2,{...more,demand:local.length>1,...(site.natives?.[owner.device]&&{native:site.natives[owner.device]}),...(site.cards?.[owner.device]&&{card:site.cards[owner.device]}),...(tailPath&&owner===local.at(-1)&&{tailPath}),
+          ...(process.env.MOENET_EXPERT_PROFILE&&{modelSha256:manifest.modelSha256}),
           ...(recorder&&{observe:line=>recorder.line(owner.index,line)})}));}
         catch(e) {throw blame(e,owner.index);}
         recorder?.process(workers.at(-1).pid);

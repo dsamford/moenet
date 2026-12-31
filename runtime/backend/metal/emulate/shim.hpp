@@ -10,7 +10,7 @@
 #include <limits>
 
 #define MNB_EMULATE 1
-#define MNB_FEWEST_ROWS 4
+#define MNB_FEWEST_ROWS 8
 
 namespace emu {
 // Called by every thread of a group at the same places; see engine.cpp.
@@ -115,14 +115,16 @@ template <class T, int N> struct dextents { T v[N]; dextents(T a, T b) : v{a, b}
 struct tensor_inline {};
 struct execution_simdgroup {};
 template <class P, class X, class D> struct tensor;
-template <class X> struct tensor<device char, X, tensor_inline> {
-    device char *p;
+template <class X> struct tensor<device int8_t, X, tensor_inline> {  // no `char`, as in Apple's header
+    device int8_t *p;
     X size;
     array<int, 2> stride;
-    tensor(device char *q, X x, array<int, 2> s) : p(q), size(x), stride(s) {}
-    int at(int column, int row) const { return (int8_t) p[(size_t) row * stride[1] + (size_t) column * stride[0]]; }
+    tensor(device int8_t *q, X x, array<int, 2> s) : p(q), size(x), stride(s) {}
+    int at(int column, int row) const { return p[(size_t) row * stride[1] + (size_t) column * stride[0]]; }
 };
 extern thread_local uint tensor_lane;  // the running thread's number in its simdgroup
+extern uint tensor_slots;               // least capacity of a cooperative tensor per thread: 32 as on an M5, or another for tests
+[[noreturn]] void invalid_element();
 
 }  // namespace msl
 
@@ -132,20 +134,28 @@ struct matmul2d_descriptor {
     bool ta, tb, relaxed;
     constexpr matmul2d_descriptor(int m_, int n_, int k_ = 0, bool ta_ = false, bool tb_ = false, bool r = false) : m(m_), n(n_), k(k_), ta(ta_), tb(tb_), relaxed(r) {}
 };
-// Row-major elements, dealt to the threads in turn. The real distribution is up to the system.
+// Row-major elements, dealt to the threads in turn. The real distribution is up to the system. A thread may have more slots
+// than elements: then the first ones are invalid, and any use of them ends the test.
 template <class T, int M, int N> struct result {
-    T v[M * N / 32];
-    static uint32_t get_capacity() { return M * N / 32; }
-    bool is_valid_element(uint32_t) const { return true; }
-    msl::array<int, 2> get_multidimensional_index(uint32_t i) const { const int e = (int) (i * 32 + msl::tensor_lane); return {{e % N, e / N}}; }
-    T operator[](uint32_t i) const { return v[i]; }
-    T &operator[](uint32_t i) { return v[i]; }
+    static constexpr uint32_t share = M * N / 32;
+    T v[128];
+    static uint32_t get_capacity() { return msl::tensor_slots > share ? msl::tensor_slots : share; }
+    static bool is_valid_element(uint32_t i) { return i < get_capacity() && i >= get_capacity() - share; }
+    static uint32_t valid(uint32_t i) { if (!is_valid_element(i)) msl::invalid_element(); return i; }
+    msl::array<int, 2> get_multidimensional_index(uint32_t i) const {
+        const int e = (int) ((valid(i) - (get_capacity() - share)) * 32 + msl::tensor_lane);
+        return {{e % N, e / N}};
+    }
+    T operator[](uint32_t i) const { return v[valid(i)]; }
+    T &operator[](uint32_t i) { return v[valid(i)]; }
 };
 template <matmul2d_descriptor D, class S> struct matmul2d {  // C++20
     static_assert(D.tb && !D.ta && D.k > 0, "only the form used here");
+    static_assert(D.m % 8 == 0 && D.n % 16 == 0 && D.k % 16 == 0, "as in Apple's header");
     template <class A, class B, class T> result<T, D.m, D.n> get_destination_cooperative_tensor() const { return {}; }
     template <class A, class B, class C> void run(A &a, B &b, C &c) const {
         for (uint32_t i = 0; i < c.get_capacity(); ++i) {
+            if (!c.is_valid_element(i)) continue;
             const auto at = c.get_multidimensional_index(i);
             int s = 0;
             for (int k = 0; k < D.k; ++k) s += a.at(k, at[1]) * b.at(k, at[0]);
