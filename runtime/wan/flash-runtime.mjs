@@ -10,8 +10,9 @@ import {createInterface} from 'node:readline';
 import {join} from 'node:path';
 import {flashId,flashRouted,flashMaxRemote} from './flash-model.mjs';
 import {checkFlashManifest,flashMoveEnv} from './flash-experts.mjs';
+import {expertMatrixBytes} from './flash-expert-pins.mjs';
 import {admitExpertList,exactPoolEnv,expertRouteRevision,parsePoolMemory,readExpertList} from './flash-pools.mjs';
-import {localMoves} from './private-experts.mjs';
+import {localBorders,localMoves} from './private-experts.mjs';
 import {flashCodec} from './flash-codec.mjs';
 import {flashSession,flashLinkSession,flashHandshake,serveFlashHop,flashPipeReader} from './flash-chain.mjs';
 import {flashWaitMs} from './flash-enrolled.mjs';
@@ -36,6 +37,7 @@ import {coordinatorFor} from './cuda-coordinator.mjs';
 import {gpuWarmReserve} from './context.mjs';
 import {flashReservationKey} from './flash-resident.mjs';
 import {limit,send} from './peer.mjs';
+import {borderFlags,borderLine,borderMemory,borderTiming,cardBorders,checkBorderLinks,isBorderLine,siteBorders,takeFromWorker,toWorker} from './border.mjs';
 import {listenChain,dialChain} from './chain-tls.mjs';
 import {blame} from './run-report.mjs';
 import {answerFlash,beginReport,describeDecoder,describeFlash,failedAlone,incomingFlashMemory,probeFlashPaths,reportFailure,shareFailure,shareReport} from './flash-report.mjs';
@@ -78,8 +80,9 @@ export async function auditFlashSplit(dir,threads) {
 }
 
 export function flashFilesForSite(m,session,index) {
-  const {cards}=session.sites[index];
-  return [m.license,...m.layers.slice(cards[0].first-1,cards.at(-1).last),
+  const {cards}=session.sites[index],{first}=siteBorders(session,index);
+  // The first machine of a border layer runs experts of the next machine's first layer.
+  return [m.license,...m.layers.slice(cards[0].first-1,cards.at(-1).last+(first?1:0)),
     ...(!index?[m.spine,m.mtp]:[]),...(index===session.sites.length-1?[m.tail]:[])];
 }
 
@@ -184,13 +187,14 @@ export function flashStageSpec(plan,session,d,workers,manifest,dir,threads=2,ava
   const exact=exactPoolEnv({plan:localMoves(plan,d.site,'flash',session.manifestSha256),session,device:d.id,workers});
   // Admission re-probes free memory and local caps after hashing. Keep the
   // planned state, decoder, runtime and IPC margin intact even on a cold GPU.
+  const sides=cardBorders(session,d.id);
   const slackBytes=Number.isSafeInteger(available)&&Number.isSafeInteger(d.estimatedVramBytes)&&d.estimatedVramBytes>0?
     Math.min(available,d.budgetBytes)-d.estimatedVramBytes-splitReserve(d):0;
   const env={...nativeEnvironment(w.id),...nativeVariables(w),...expertEnvironment(w,poolSource(w,mixed),undefined,session.manifestSha256),
     MNB_MODEL:flashId,MOENET_CONTEXT:String(session.context),
     MOENET_LAYER_FILES:'1',MOENET_CHAIN:'1',MOENET_COMPACT:'1',MOENET_GPU_ROWS:String(session.rows),
     ...nativeWindow({rows:session.rows,depth:session.pipeline,prefill:session.prefill,slackBytes,
-      worker:w,split:!!(d.ipcBytes||process.env.MOENET_EXPERT_PLACEMENT||
+      worker:w,split:!!(sides.first||sides.second||d.ipcBytes||process.env.MOENET_EXPERT_PLACEMENT||
         plan.expertMoves?.some(m=>m.from===d.id||m.to===d.id)),rowBytes:flashCodec.wireSize(1,false,'float32')-16}),
     ...(exact?.env??flashMoveEnv(plan,d.id,workers))};
   // Experiment: a list may choose which experts this machine's approved moves carry.
@@ -214,6 +218,14 @@ export function flashStageSpec(plan,session,d,workers,manifest,dir,threads=2,ava
       if(process.env.MOENET_EXPERT_TIMES==='1') env.MOENET_EXPERT_TIMES='1';
     }
   }
+  if(sides.first||sides.second) {
+    delete env.MOENET_GPU_JOIN_ROWS;
+    if(w.borderV1!==true||!w.path) throw Error(d.id+' cannot share a border layer. Update its native worker or leave the border out');
+    const ids=localBorders(plan,d.site,'flash',session.manifestSha256);
+    env.MNB_MODEL_SHA256=session.manifestSha256;
+    for(const [side,b] of Object.entries(sides)) env['MNB_BORDER_'+side.toUpperCase()]=borderLine(session,b,flashRouted[b.layer-1],ids.get(b.layer));
+    if(sides.first) env.MNB_BORDER_GGUF=join(dir,manifest.layers[sides.first.layer-1].file);
+  }
   // One line per batch, for the run report.
   if(gpuTimingEnabled()) env.MOENET_GPU_TIMING='1';
   if(hopTracing()) env.MOENET_HOP_TRACE='1';
@@ -230,7 +242,7 @@ export async function confineStage(spec,options) {
 
 // `offered` are the hand-offs that the worker may accept. Returns the ones it does.
 export function checkFlashStage(buffer,session,d,offered=0) {
-  const flags=(session.rows===16?4096:0)|(session.rollback===7?7<<16:0)|(d.tail?2:0);
+  const flags=(session.rows===16?4096:0)|(session.rollback===7?7<<16:0)|(d.tail?2:0)|borderFlags(session.borders?cardBorders(session,d.id):{});
   if(buffer.length!==24||buffer.toString('latin1',0,4)!=='RDG4'||
      buffer.readUInt32LE(4)!==d.lastLayer-d.firstLayer+1||buffer.readUInt32LE(8)!==session.context||
      (buffer.readUInt32LE(12)&~offered)!==flags||buffer.readBigUInt64LE(16)<=0n||
@@ -289,7 +301,8 @@ export function flashAllocations(cards,stages,budgets,decoder) {
   return cards.map((d,i)=>{
     const {memory}=stages[i];
     const incoming=incomingFlashMemory(stages,d.id);
-    const native=memory.weights+memory.cache+memory.scratch+incoming.weights+incoming.scratch;
+    const native=memory.weights+memory.cache+memory.scratch+incoming.weights+incoming.scratch+
+      (memory.border?memory.border.weights+memory.border.scratch:0);
     let coordinator=0;
     if(d.coordinator&&decoder) {
       const entries=[decoder.weightBytes,decoder.headBytes,decoder.cacheBytes,decoder.headCacheBytes,decoder.computeBytes];
@@ -320,11 +333,12 @@ export async function openStage(bin,spec,session,d,move,signal,onExit,handoff) {
   const exited=new Promise(resolve=>child.once('close',resolve));
   child.on('error',e=>{diag+=e.message;});
   child.stdin.on('error',()=>{});
+  const sides=session.borders?cardBorders(session,d.id):{},confirmed=[];
   const evidence=[],allocated=Promise.withResolvers();
   let diag='',memory,can=0,joining=false;
   // Every session counts its frames from 1, but the native worker wants numbers that
   // rise as long as it runs. It resets its state at position 0, where each one starts.
-  let base=0,last=0,observe,source,hops;
+  let base=0,last=0,observe,source,hops,timing;
   // With a hand-off the worker before starts this one, so its replies are read in order
   // from the moment that the first worker of the row gets a batch.
   // That goes on after a lost session, so the next one never gets an old reply.
@@ -332,6 +346,13 @@ export async function openStage(bin,spec,session,d,move,signal,onExit,handoff) {
   const due=new Map();
   const full=rows=>flashCodec.wireSize(rows,d.tail,'float32');
   const replySize=rows=>next&&!check?16:full(rows);
+  // The message of a border layer follows the reply. The frame doesn't wait for it, the next batch does.
+  const answer=async(number,info)=>{
+    const out=await read(replySize(info.rows));
+    const message=sides.first&&takeFromWorker(read,sides.first,'flash',number,info);
+    message?.catch(()=>{});
+    return {out,message};
+  };
   createInterface({input:child.stderr,crlfDelay:Infinity}).on('line',line=>{
     expert?.observe(line);
     const timed=/^(MOENET_GPU_(?:SEGMENT|BATCH|JOIN)) (\d+)( .*)$/.exec(line);
@@ -340,9 +361,11 @@ export async function openStage(bin,spec,session,d,move,signal,onExit,handoff) {
       if(Number(timed[2])>base) observe?.(timed[1]+' '+(Number(timed[2])-base)+timed[3]);
       return;
     }
-    if(env.MOENET_GPU_JOIN_ROWS&&/^MOENET_GPU_JOIN_ROWS (32|64|128|256|512|1024)$/.test(line))
+    if(!sides.first&&!sides.second&&env.MOENET_GPU_JOIN_ROWS&&/^MOENET_GPU_JOIN_ROWS (32|64|128|256|512|1024)$/.test(line))
       joining=Number(line.split(' ')[1])<=Number(env.MOENET_GPU_JOIN_ROWS);
     if(line.startsWith('MOENET_GPU_HOP ')) {hops?.line(d.id,line);return;}
+    if(line.startsWith('MOENET_GPU_BORDER ')) {timing?.line(line,last);return;}
+    if(isBorderLine(line)) confirmed.push(line);
     if(/^MOENET_GPU_(SHADERS|GRAPH) /.test(line)) observe?.(line);
     if(line.startsWith('MOENET_GPU_DEVICE ')) opened.resolve(line);
     if(/^MOENET_(GPU_(EXPERT_WARNING|KERNELS)|EXPERT_PLACED|EXPERT_HELPER|EXPERT_HELPER_MEMORY|EXPERT_EXCHANGE) /.test(line)) console.error(w.id,line);
@@ -371,6 +394,8 @@ export async function openStage(bin,spec,session,d,move,signal,onExit,handoff) {
     await limit(allocated.promise,10000);
     if(expert) await expert.check(limit);
     memory=flashMemory(evidence,header.readBigUInt64LE(16),move,spec.placed);
+    const border=borderMemory(confirmed,sides,2*expertMatrixBytes,layer=>flashRouted[layer-1]);
+    if(border) memory.border=border;
     if(child.exitCode!==null||child.signalCode!==null) throw Error('Native worker exited while loading');
     if(onExit) child.once('exit',onExit);
   } catch(e) {
@@ -394,7 +419,11 @@ export async function openStage(bin,spec,session,d,move,signal,onExit,handoff) {
       if(flags) await limit(send(child.stdin,startFrame(flags|(check?echo:0))),10000);
     },
     // Workers that hand on share one number for a batch: they count the same ones.
-    begin(report,profile) {base=last;observe=report;source=profile;due.clear();},
+    begin(report,profile) {
+      base=last;observe=report;source=profile;due.clear();
+      if(sides.first||sides.second) timing=borderTiming(base);
+    },
+    borderTiming:side=>timing?.shared(side),
     // The first batch of a request follows. A worker that gets its batches from the one
     // before gets the mark of the stream from there as well, so only the first writes it.
     stream(passed) {
@@ -403,21 +432,24 @@ export async function openStage(bin,spec,session,d,move,signal,onExit,handoff) {
       if(passed||marked) next?.stream(true);
     },
     // The worker before got batch `number`.
-    expect(number,rows) {
+    expect(number,info) {
       last=number;
-      const job=line=line.then(async()=>({got:check?await read(flashCodec.wireSize(rows,false,'float32')):undefined,
-        out:await read(replySize(rows))}));
+      const {rows}=info,job=line.then(async()=>({got:check?await read(flashCodec.wireSize(rows,false,'float32')):undefined,
+        ...await answer(number,info)}));
+      line=job.then(r=>r.message);
+      line.catch(()=>{});
       job.catch(()=>{});
       due.set(number,job);
-      next?.expect(number,rows);
+      next?.expect(number,info);
     },
-    async forward(frame,{seq,rows,trace}) {
+    async forward(frame,info) {
+      const {seq,rows,trace}=info;
       const times=trace&&{id:d.id,start:clock(),shared:taking};
       if(times) hops=trace.hops;
       const head=Buffer.from(frame.subarray(0,16)),number=base+seq;
       head.writeUInt32LE(number,4);
       head.writeUInt32LE(blocks[0],8);
-      let out;
+      let out,message;
       // begin() can be called for load-only or while the links are still
       // opening. Only a real first frame belongs to a started report.
       if(seq===1&&!taking) stage.stream(false);
@@ -426,18 +458,24 @@ export async function openStage(bin,spec,session,d,move,signal,onExit,handoff) {
         due.delete(number);
         if(!job) throw Error('Flash batch without a hand-off');
         const reply=await job;
-        out=reply.out;
+        ({out,message}=reply);
         if(check&&!(reply.got.subarray(0,16).equals(head)&&reply.got.subarray(16).equals(frame.subarray(16))))
           throw Error('Hand-off changed a Flash batch');
       } else {
         last=number;
-        next?.expect(number,rows);
+        next?.expect(number,info);
+        await line; // the message of the batch before
         // The body goes out as it is. Only the header differs for this worker.
         child.stdin.cork();
         const sent=Promise.all([send(child.stdin,head),send(child.stdin,frame.subarray(16))]);
         child.stdin.uncork();
         if(joining) out=await queued(sent,replySize(rows));
-        else {await sent;out=await read(replySize(rows));}
+        else {
+          await sent;
+          if(sides.second) await send(child.stdin,toWorker((await info.border).message,number));
+          ({out,message}=await answer(number,info));
+          line=Promise.resolve(message);
+        }
       }
       if(times) {
         Object.assign(times,{seq:number,reply:clock()});
@@ -446,6 +484,7 @@ export async function openStage(bin,spec,session,d,move,signal,onExit,handoff) {
       // serveFlashHop checks every value of the reply before anything uses it.
       if(!out.subarray(0,16).equals(head)) throw Error('Wrong Flash reply or sequence');
       frame.copy(out,0,0,16);
+      if(message) info.borderOut=message;
       return out;
     }
   };
@@ -836,6 +875,7 @@ async function runSite(config,snapshot,options,{path,paths,preparePeers,qualific
           // switching any enrolled stream to the binary Flash handshake.
           peerHops=preparePeers?await preparePeers(session):session.sites.slice(2).map((s,i)=>({
             from:session.sites[i+1].id,to:s.id,mode:'relay',reason:'not-enabled'}));
+          checkBorderLinks(session,peerHops);
           await probeFlashPaths(paths,session,peerHops,p=>flashLinkSession(session,p.kind).format,promptTokens);
           const relays=await Promise.all(paths.map(async(p,i)=>{
             await flashHandshake(session,0,null,p.socket,deadline,()=>p.read,i+1);
@@ -855,6 +895,10 @@ async function runSite(config,snapshot,options,{path,paths,preparePeers,qualific
       } else if(config.next) down=await dialChain(config.next);
       const links=await flashHandshake(session,index,up,down,...(path?[index?path.waitMs??flashWaitMs:undefined,()=>path.read,index]:[]));
       if(path?.peers) Object.assign(links,path.peers);
+      if(index&&session.borders) {
+        Object.defineProperty(links,'promptTokens',{get:()=>path?.expertTokens});
+        links.borderTiming=side=>stages.at(side==='first'?-1:0).borderTiming?.(side);
+      }
       if(path) path.begun=true;
       // Nobody measures a private link, so both ends keep the exact values there.
       active=path?flashLinkSession(session,path.kind):typeof session.format==='string'?session:{...session,format:'float32'};

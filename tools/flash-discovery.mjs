@@ -20,6 +20,7 @@ import {localPricer} from './private-prices.mjs';
 import {logHelperPressure} from '../runtime/wan/phase-costs.mjs';
 import {automaticCosts,automaticHistory} from '../runtime/wan/automatic-costs.mjs';
 import {flashGeometry} from '../runtime/wan/flash-model.mjs';
+import {requiresDirectBorder} from '../runtime/wan/border.mjs';
 
 const waitMs=3600000;
 
@@ -165,6 +166,9 @@ export function flashDiscovery({offerWindow=prefillOffer,pipelineLimit=decoderPi
     const closed=Boolean(fixed||auto),pricing=closed?undefined:prices,selected=select(trial,config);
     const old=closed&&selected.find(e=>!e.privateExperts);
     if(old) throw Error('Flash site '+old.site+' is too old for private expert sets. Update it');
+    // Layers between two machines. Only such a route asks the sites for it, so nothing else changes
+    // on the wire. An older site answers without it.
+    const shared=(fixed?.moves??[]).filter(m=>m.toSite!==undefined).flatMap(m=>[[m.site,m.from],[m.toSite,m.to]]);
     const exact=pricing?.plan?.exact;
     // No new format in an old assignment. Reuse only measurements bound
     // to this enrolment, local PCI inventory, manifest and serving widths.
@@ -176,8 +180,10 @@ export function flashDiscovery({offerWindow=prefillOffer,pipelineLimit=decoderPi
     const negotiate=pools&&Boolean(closed||exact)&&selected.every(e=>e.exact);
     let supported=true,poolReady=pools,exactReady=negotiate,stageReady=automatic,splitReady=automatic;
     const remote=await Promise.all(selected.map(async e=>{
-      const {inventory,prices,pools:confirmed,exact:ack,stageCosts,splitCosts,prefill}=await ask(e,{op:'refresh',prefill:1,...((pricing||closed)&&{prices:1}),
-        ...(pools&&{pools:1}),...(negotiate&&{exact:exactPlanner}),...(automatic&&{stageCosts:1,splitCosts:1})});
+      const {inventory,prices,pools:confirmed,exact:ack,borders,stageCosts,splitCosts,prefill}=await ask(e,{op:'refresh',prefill:1,...((pricing||closed)&&{prices:1}),
+        ...(pools&&{pools:1}),...(negotiate&&{exact:exactPlanner}),...(shared.length&&{borders:1}),...(automatic&&{stageCosts:1,splitCosts:1})});
+      for(const [site,card] of shared) if(site===e.site&&!(Array.isArray(borders)&&borders.includes(card)))
+        throw Error(site+'/'+card+' cannot share a layer with another machine. Check --peer-links and the worker version or choose another card');
       // Every participant replays the planner, including peers without fixed costs of their own.
       e.prefill=readOffer(prefill);
       if(stageCosts!==1) stageReady=false;
@@ -198,7 +204,7 @@ export function flashDiscovery({offerWindow=prefillOffer,pipelineLimit=decoderPi
     for(let i=selected.length-1;i>=0;--i) {
       const {site,prefill}=selected[i];
       if(!prefill||prefill.rows>=2*scope.rows) continue;
-      if(trial.include?.includes(site)||exact?.fixed?.some(m=>m.site===site))
+      if(trial.include?.includes(site)||exact?.fixed?.some(m=>m.site===site)||fixed?.layers?.some(([id])=>id.startsWith(site+'/')))
         throw Error('Insufficient prefill queue memory at required Flash site '+site);
       omitted.add(site);
       selected.splice(i,1);
@@ -295,7 +301,10 @@ export function flashDiscovery({offerWindow=prefillOffer,pipelineLimit=decoderPi
     // A site may offer more GPUs than the session uses. Report indices
     // follow the chosen stages, including any omitted interior card.
     const active=session.sites.map(({id})=>bind({id,devices:plan.devices.filter(d=>d.site===id)}));
-    return {route,ids,session,...(capture&&{onPhaseSample:sample=>phases.record(scope,active,sample)})};
+    // A fixed border never takes prices from the automatic planner. Keep
+    // eligible interior observations for later requests on this connection.
+    const watchBorder=shared.length>0&&exactReady&&sites.every(s=>s.devices.every(d=>!d.flashLayerMs));
+    return {route,ids,session,...((capture||watchBorder)&&{onPhaseSample:sample=>phases.record(scope,active,sample)})};
   }
   return {offer,assign,has:id=>offers.has(id),drop(id){offers.get(id)?.socket.destroy();},
     status:()=>Array.from(offers.values(),e=>({id:e.id,site:e.site,devices:e.probe.devices.length}))};
@@ -322,7 +331,12 @@ export async function receiveFlashAssignment({offerWindow=prefillOffer,config,st
         const pools=msg.prices===1&&msg.pools===1;
         exact=pools&&msg.exact===exactPlanner;
         splitCosts=msg.stageCosts===1&&msg.splitCosts===1;
-        const next=await automaticProbe(config,state,probe,until,undefined,exact);
+        let workers;
+        const next=await automaticProbe(config,state,async(...args)=>{
+          const found=await probe(...args);
+          workers=found.workers;
+          return found;
+        },until,undefined,exact);
         // A re-enumeration must not switch to a GPU the operator had excluded
         // or substitute an unqualified device between offer and assignment.
         if(next.devices.some(d=>!inventory.devices.some(old=>old.id===d.id&&old.pci===d.pci&&
@@ -331,6 +345,8 @@ export async function receiveFlashAssignment({offerWindow=prefillOffer,config,st
         inventory=pools?next:legacyProbe(next);
         offer=msg.prefill===1?offerWindow('flash',{cards:inventory.devices.length}):undefined;
         await put(socket,{inventory,...(offer&&{prefill:offer}),...(msg.prices===1&&{prices:1}),...(pools&&{pools:1}),...(exact&&{exact:exactPlanner}),
+          ...(exact&&msg.borders===1&&{borders:config.peerLinks===true?
+            next.devices.filter(d=>d.worker.expertPoolV1&&workers?.find(w=>w.id===d.id)?.borderV1===true).map(d=>d.id):[]}),
           ...(msg.stageCosts===1&&{stageCosts:1}),...(splitCosts&&{splitCosts:1})});continue;
       }
       if(msg.op==='pricePing'&&Number.isInteger(msg.ping)&&msg.ping>=1&&msg.ping<=3) {
@@ -356,6 +372,7 @@ export async function receiveFlashAssignment({offerWindow=prefillOffer,config,st
         {fingerprint:msg.fingerprint,saveSets});
       checkWindow(session.rows,session.pipeline,session.prefill,offer);
       const index=session.sites.findIndex(s=>s.id===config.site);
+      requiresDirectBorder(session,index,config.peerLinks);
       const cards=session.sites[index].cards;
       log('Local assignment '+config.site+' groups '+cards[0].first+'-'+cards.at(-1).last);
       if(config.fetchLayers===true) await ensureFlashLayers({dir:config.modelDir,session,index,signal:until,log});

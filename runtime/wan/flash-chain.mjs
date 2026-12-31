@@ -14,6 +14,7 @@ import {flashAlpn} from './flash-enrolled.mjs';
 import {clock,hopTrace,hopTracing} from './flash-hops.mjs';
 import {flashGeometry,flashId,flashRevision,flashMaxRemote} from './flash-model.mjs';
 import {expertRanges} from './flash-experts.mjs';
+import {borderMeter,receive as receiveBorder,seal,sendMessage,sessionBorders,siteBorders} from './border.mjs';
 
 const hash=value=>createHash('sha256').update(value).digest();
 const digest=/^[a-f0-9]{64}$/;
@@ -44,7 +45,8 @@ export function flashSession(plan,{manifestSha256,rows=8,pipeline=5,prefill,form
       sites.push({id:d.site,cards:[]});
     }
     const cards=sites.at(-1).cards;
-    const pooled=plan.expertMoves?.some(m=>m.pool===1&&(m.from===d.id||m.to===d.id));
+    const pooled=plan.expertMoves?.some(m=>m.pool===1&&(m.from===d.id||m.to===d.id))||
+      plan.borders?.some(b=>b.from===d.id||b.to===d.id);
     cards.push({id:d.id,first:d.firstLayer,last:d.lastLayer,backend:d.worker?.backend??null,
       arch:d.worker?.arch??null,pci:d.pci??null,...(pooled&&{expertPoolV1:true,path:d.worker.path})});
   }
@@ -56,8 +58,10 @@ export function flashSession(plan,{manifestSha256,rows=8,pipeline=5,prefill,form
   // does not distinguish two different fixed sets of equally many experts.
   const ranges=Array.from({length:count},(_,i)=>expertRanges(plan,i+1).map(r=>
     [r.device,r.set!==undefined?r.set:r.ids??r.firstExpert,r.experts]));
+  const borders=sessionBorders(plan.borders,sites,format);
+  if(borders&&!relay) throw Error('A border layer requires enrolled workers');
   const route={version:1,model:flashId,revision:flashRevision,manifestSha256,epoch,context,
-    rows,pipeline,...(prefill===1&&{prefill}),format,rollback,mtpDepth:flashGeometry.mtpDepth,sites,ranges,...(relay&&{relay:true})};
+    rows,pipeline,...(prefill===1&&{prefill}),format,rollback,mtpDepth:flashGeometry.mtpDepth,sites,ranges,...(relay&&{relay:true}),...(borders&&{borders})};
   return {...route,fingerprint:hash(JSON.stringify(route)).toString('hex')};
 }
 
@@ -158,6 +162,14 @@ export async function serveFlashHop(session,index,links,stages,{pipe,timeout=600
   const direct={};
   if(before) direct.before=meter(index-1,before.format);
   if(after) direct.after=meter(index+1,after.format);
+  // The layer that this site shares with the one before, and with the one after it. Its message
+  // follows the frame on their direct link and is counted apart, here only.
+  const shared=siteBorders(session,index),model='flash',request=1;
+  const borders={...(shared.second&&{second:borderMeter(shared.second,'second',index-1)}),
+    ...(shared.first&&{first:borderMeter(shared.first,'first',index+1)})};
+  // A raw text prompt may only be tokenized after the handshake. In that
+  // case there is no reliable boundary, even with expert profiling on.
+  const phase=info=>links.promptTokens>0?(info.pos>=links.promptTokens?'decode':'prefill'):'unknown';
   const hops=links.hops??(hopTracing()?hopTrace():undefined);
   linkFormat(session.format);
   let frames=0,sent=0,received=0;
@@ -179,6 +191,8 @@ export async function serveFlashHop(session,index,links,stages,{pipe,timeout=600
   const meters=links.traffic=(up?[upstream]:counters).map(counts=>({counts,packMs:0,unpackMs:0}));
   if(before) meters.before={counts:direct.before,packMs:0,unpackMs:0};
   if(after) meters.after={counts:direct.after,packMs:0,unpackMs:0};
+  if(before&&borders.second) meters.before.border=borders.second;
+  if(after&&borders.first) meters.after.border=borders.first;
   let previous;
   const packed=(key,format,meter,job)=>{
     const start=now(),out=job();
@@ -288,6 +302,7 @@ export async function serveFlashHop(session,index,links,stages,{pipe,timeout=600
     if((before&&(!session.relay||index<2))||(after&&(!session.relay||!index||last))||
        peers.some((p,i)=>p.direct&&(!session.relay||i===peers.length-1)))
       throw Error('Incorrect direct Flash endpoints');
+    if((shared.second&&!before)||(shared.first&&!after)) throw Error('A border layer has no direct link. Nothing was sent');
     for(const peer of [before,after]) if(peer&&(!peer.format||!peer.socket||typeof peer.read!=='function'))
       throw Error('Incomplete direct Flash link');
     if(before) linkFormat(before.format);
@@ -323,6 +338,10 @@ export async function serveFlashHop(session,index,links,stages,{pipe,timeout=600
       received+=bytes;
       if(up) receivedFrom.receivedBytes+=bytes;
       frames++;
+      // The first stage starts with the frame and takes the message when it is here.
+      const message=shared.second&&receiveBorder(before.read,shared.second,model,session,request,info);
+      message?.catch(()=>{});
+      info.border=message;
       const output=local.reduce((p,stage)=>stage(p,info,trace),Promise.resolve(frame));
       const returning=relay&&exchange(output,head,info,trace);
       const done=reply(async()=>{
@@ -343,11 +362,19 @@ export async function serveFlashHop(session,index,links,stages,{pipe,timeout=600
           if(info.trace.send) info.trace.send.push(clock());
           hops.batch({rows:info.rows,stages:info.trace.stages,send:info.trace.send});
         }
+        if(shared.first) {
+          const r=await wait(info.borderOut);
+          seal(r.message,session,request,info);
+          await wait(sendMessage(after.socket,r.message));
+          borders.first.add(phase(info),r);
+        }
         sent+=result.length;
         if(up) sentTo.sentBytes+=result.length;
       });
       pending.add(done);
       done.then(()=>pending.delete(done),abort);
+      // Nothing of the next batch before this one is complete.
+      if(message) borders.second.add(phase(info),await wait(message));
     }
     await Promise.all(pending);
     if(!frames) throw Object.assign(Error('Empty Flash session'),{part:'decoder'});
@@ -366,7 +393,9 @@ export async function serveFlashHop(session,index,links,stages,{pipe,timeout=600
     }
     if(up) await wait(send(up,end));
     if(hops&&hops!==links.hops) console.error('MOENET_FLASH_HOPS',JSON.stringify(hops.summary()));
-    return {frames,sent,received,wire:{
+    const traffic=Object.values(borders).flatMap(b=>b.shared());
+    if(traffic.length) console.error('MOENET_FLASH_BORDER',JSON.stringify(traffic));
+    return {frames,sent,received,...(traffic.length&&{borders:traffic}),wire:{
       sentBytes:sentTo.sentBytes+downstream.sentBytes,
       receivedBytes:receivedFrom.receivedBytes+downstream.receivedBytes,
       upstream,downstream,...(relays&&{peers:counters}),...((before||after)&&{direct})
