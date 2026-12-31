@@ -19,8 +19,10 @@
 #include <fcntl.h>
 #include <io.h>
 #else
+#include <atomic>
 #include <csignal>
 #include <pthread.h>
+#include <time.h>
 #include <unistd.h>
 #endif
 
@@ -36,13 +38,26 @@ std::string env(const char *name) {const char *v=std::getenv(name); return v?v:"
 //   so a worker behind a pipe ignores them.
 #ifdef _WIN32
 constexpr bool stopping=false; // the launcher's workers have no console of their own to interrupt
+long long stopped_for() {return -1;}
 void finish_batches() {}
 #else
 volatile std::sig_atomic_t stopping=0;
+std::atomic<long long> stop_time{0}; // of the first request, in ms
+static_assert(std::atomic<long long>::is_always_lock_free); // for the signal handler
+long long clock_ms() {
+    timespec t{};
+    clock_gettime(CLOCK_MONOTONIC,&t);
+    return t.tv_sec*1000ll+t.tv_nsec/1000000;
+}
+long long stopped_for() {
+    const long long at=stop_time.load();
+    return at?clock_ms()-at:-1;
+}
 int no_input=-1;
 pthread_t reading;
 void stop(int) {
     const int error=errno;
+    if(!stop_time.load()) stop_time.store(clock_ms());
     stopping=1;
     dup2(no_input,0); // also ends a read that starts after this
     if(!pthread_equal(pthread_self(),reading)) pthread_kill(reading,SIGTERM); // interrupts a read in progress
@@ -233,6 +248,7 @@ void serve(const mnb::Session &s,const mnb_segment_desc &d,int first,int next,in
     std::vector<float> in(rows_limit*width),out(rows_limit*width);
     const uint64_t bytes=s.memory().state;
     Handoff handoff;
+    handoff.stops_when(stopped_for);
     const bool ahead=send_ahead(); // the backend's rollback window spans batches by itself
     const uint32_t flags=uint32_t(cpu)|(ahead?cross_batch:0)|(tail?normalized_reply:0)|(rows_limit!=8?uint32_t(rows_limit)<<8:0)|(drafts!=3?uint32_t(drafts)<<16:0)|
         (border_next?mnb::border::sends_border:0)|(border_here?mnb::border::expects_border:0)|

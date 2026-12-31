@@ -58,6 +58,12 @@ public:
     bool sends() const {return sending;}
     bool echoes() const {return echoing;}
 
+    // `since` returns the milliseconds since this process was asked to stop, or -1. Without a stop
+    // it waits for its neighbours as long as they live. The launcher kills a worker 5 seconds
+    // after asking it to stop. So 3 seconds after that request, a neighbour that lives but no
+    // longer reads or writes ends every wait with an error, and the counts can still be stored.
+    void stops_when(long long (*since)()) {stopped_for=since;}
+
     // All stdin pipes close together. Forward EOF after the last note and
     // before flushing local counters, so the next worker can flush in parallel.
     void finish() {
@@ -75,7 +81,9 @@ public:
         for(bool gone=false;;) {
             if((gone && parent_closed) || stopped()) return false;
             pollfd wait[2]={{gone?-1:in.bell,POLLIN,0},{parent_closed?-1:0,POLLIN,0}};
-            if(poll(wait,2,-1)<0) {
+            // A signal just before poll() closes our stdin, which wakes it. Look again now and then
+            // if stdin was closed already.
+            if(poll(wait,2,parent_closed?100:-1)<0) {
                 if(errno==EINTR) continue;
                 fail("cannot wait for the worker before");
             }
@@ -125,11 +133,11 @@ public:
         // Reuse a slot only after the next worker finished reading it.
         while(slot.taken.load(std::memory_order_acquire)!=before) {
             pollfd bell{out.bell,0,0};
-            const bool closed=poll(&bell,1,1)>0;
+            const bool late=overdue(),closed=poll(&bell,1,1)>0;
             const uint32_t taken=slot.taken.load(std::memory_order_acquire);
             if(taken!=before && taken!=earlier) fail("hand-off slot changed owner");
             untouched();
-            if(!closed) continue;
+            if(!closed && !late) continue;
             // Wrong data counts more than the end of the next worker.
             for(size_t i=0;i<count;i++) {
                 uint32_t bits;
@@ -137,7 +145,7 @@ public:
                 if((bits&0x7f800000u)==0x7f800000u) fail("invalid segment output");
             }
             if(bell.revents&POLLHUP) throw PeerEnded("the next worker ended");
-            fail("cannot wait for the next worker");
+            fail(closed?"cannot wait for the next worker":"the next worker stopped reading");
         }
         untouched();
         Ring next{{h[0],h[1],out.to,h[3]},ticket,0};
@@ -190,10 +198,15 @@ private:
 
     void notify(const Ring &next) {
         for(size_t sent=0;sent<sizeof(next);) {
-            const ssize_t n=::send(out.bell,reinterpret_cast<const char *>(&next)+sent,sizeof(next)-sent,MSG_NOSIGNAL);
+            const ssize_t n=::send(out.bell,reinterpret_cast<const char *>(&next)+sent,sizeof(next)-sent,MSG_NOSIGNAL|MSG_DONTWAIT);
             if(n>0) {sent+=size_t(n); continue;}
             if(n<0 && errno==EINTR) continue;
-            if(n<0 && (errno==EAGAIN || errno==EWOULDBLOCK)) {pollfd bell{out.bell,POLLOUT,0}; poll(&bell,1,-1); continue;}
+            if(n<0 && (errno==EAGAIN || errno==EWOULDBLOCK)) {
+                if(overdue()) fail("the next worker stopped reading");
+                pollfd bell{out.bell,POLLOUT,0};
+                poll(&bell,1,100);
+                continue;
+            }
             if(n<0 && (errno==EPIPE || errno==ECONNRESET)) throw PeerEnded("the next worker ended");
             fail("cannot ring the next worker");
         }
@@ -224,17 +237,23 @@ private:
         }
         return result;
     }
-    static size_t receive(int fd,void *to,size_t bytes) {
+    size_t receive(int fd,void *to,size_t bytes) {
         size_t got=0;
         while(got<bytes) {
-            const ssize_t n=::recv(fd,static_cast<char *>(to)+got,bytes-got,0);
+            const ssize_t n=::recv(fd,static_cast<char *>(to)+got,bytes-got,MSG_DONTWAIT);
             if(n>0) {got+=size_t(n); continue;}
             if(n<0 && errno==EINTR) continue;
-            if(n<0 && (errno==EAGAIN || errno==EWOULDBLOCK)) {pollfd bell{fd,POLLIN,0}; poll(&bell,1,-1); continue;}
+            if(n<0 && (errno==EAGAIN || errno==EWOULDBLOCK)) {
+                if(overdue()) fail("the worker before stopped inside a notice");
+                pollfd bell{fd,POLLIN,0};
+                poll(&bell,1,100);
+                continue;
+            }
             break; // the other end closed
         }
         return got;
     }
+    bool overdue() const {return stopped_for && stopped_for()>=3000;}
     static bool wanted(const char *name) {
         const char *value=std::getenv(name);
         if(!value) return false;
@@ -251,6 +270,7 @@ private:
 private:
 #endif
     [[noreturn]] static void fail(const char *why) {throw std::runtime_error(why);}
+    long long (*stopped_for)()=nullptr;
     uint32_t offered=0;
     bool started=false,receiving=false,sending=false,echoing=false;
 };
