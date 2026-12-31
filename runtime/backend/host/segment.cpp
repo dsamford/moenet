@@ -516,14 +516,15 @@ void serve(const mnb::Session &s,const mnb_segment_desc &d,int first,int next,in
     if(stats) stats->flush();
 }
 
+constexpr uint32_t frame_rows=16; // of the prompt frames that can be joined
 // How many rows of waiting prompt frames this worker computes as one batch. The launcher asks with
 // MOENET_GPU_JOIN_ROWS, the most it wants. The backend and the memory left on the card may allow less.
 uint32_t joined_rows(const mnb::Session &s,const mnb_segment_desc &d,const std::vector<const mnb::Gguf *> &views,uint64_t free) {
     const auto wish=env("MOENET_GPU_JOIN_ROWS");
     if(wish.empty()) return d.max_rows;
     const int want=natural(wish,"invalid MOENET_GPU_JOIN_ROWS");
-    require(want>=MNB_MAX_ROWS && want<=MNB_MAX_PROMPT_ROWS && !(want&(want-1)),"invalid MOENET_GPU_JOIN_ROWS");
-    if(d.max_rows!=MNB_MAX_ROWS) return d.max_rows;
+    require(want>=int(frame_rows) && want<=MNB_MAX_PROMPT_ROWS && !(want&(want-1)),"invalid MOENET_GPU_JOIN_ROWS");
+    if(d.max_rows!=frame_rows) return d.max_rows;
     // Before anything is loaded, so with margins: 1 GiB for the driver and other programs, 16 MiB of
     // state per recurrent layer, 256 MiB for scores and tables. Then half of the rest at most, at 28 times
     // the size of a row for each further row.
@@ -533,8 +534,8 @@ uint32_t joined_rows(const mnb::Session &s,const mnb_segment_desc &d,const std::
         needed+=d.layers[i].mixer==MNB_MIXER_ATTENTION?uint64_t(2*d.head_dim+d.index_dim)*4*d.capacity:16ull<<20;
     const uint64_t spare=free>needed?(free-needed)/2/(28ull*d.width*d.streams*4):0;
     uint32_t rows=std::min(uint32_t(want),mnb::most_rows(s.lib,s.dev,d).max_rows);
-    while(rows>MNB_MAX_ROWS && (rows>spare || rows&(rows-1))) rows=rows&(rows-1)?rows&(rows-1):rows/2;
-    return std::max<uint32_t>(rows,MNB_MAX_ROWS);
+    while(rows>frame_rows && (rows>spare || rows&(rows-1))) rows=rows&(rows-1)?rows&(rows-1):rows/2;
+    return std::max<uint32_t>(rows,frame_rows);
 }
 
 // Libraries and devices of the helper cards, for as long as their pools.
