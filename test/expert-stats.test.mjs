@@ -504,7 +504,7 @@ int main() {
 #endif
     const mnb::ExpertIdentity known{std::string(64,'a'),{}};
     const std::vector<mnb::ExpertPlace> placed={{3,"hip",{5,500}},{3,"sycl",{7}},{4,"sycl",{0,1}}};
-    const auto open=[&](const std::string &name) {return std::make_unique<ExpertStats>(name,"mistral-5-flash-mxfp4","hip","gfx1201","matrix",0,true,-1,0,-1,7,true,true,known,{},placed);};
+    const auto open=[&](const std::string &name) {return std::make_unique<ExpertStats>(name,"mistral-5-flash-mxfp4","hip","gfx1201","matrix",0,true,-1,0,-1,7,true,true,known,std::string(),placed);};
     int32_t rows[20]={0,1,2,3,4,5,6,7,8,9, 500,20,21,22,23,24,25,26,27,28};
     {
         auto s=open("whole.json");
