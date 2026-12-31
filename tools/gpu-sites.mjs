@@ -58,6 +58,8 @@ function inspectDevices(inventory,config,plan,workers) {
     const gpu=matches[0];
     if(matches.length!==1) throw Error('Expected the correct discrete GPU at '+device);
     const {card}=admitCard(gpu,device);
+    if(gpu.noVulkan&&win&&device===config.windowsDevice) throw Error(device+' ('+gpu.name+') cannot be the coordinator\'s card: Vulkan does not list it. It can be a worker');
+    if(gpu.noVulkan&&choice[i].backend!=='native') throw Error(device+' ('+gpu.name+') is visible to CUDA but not to Vulkan. Start its worker with --backend native');
     if(devices.length>1) {
       const id=gpu.deviceId?.trim().toLowerCase();
       if(!id||physical.has(id)) throw Error('Two Linux GPUs require distinct physical device IDs');

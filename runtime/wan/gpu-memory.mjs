@@ -35,7 +35,7 @@ export function pciAddress(value) {
 // NVIDIA's own names of older Tesla cards leave out the maker: "Tesla P40".
 export const nvidiaName=name=>/NVIDIA|^Tesla /i.test(name);
 
-async function nvidia() {
+export async function nvidia() {
   const bin=process.platform==='win32'?join(process.env.SystemRoot,'System32','nvidia-smi.exe'):'/usr/bin/nvidia-smi';
   const {stdout}=await promisify(execFile)(bin,['--query-gpu=pci.bus_id,memory.free,pci.device_id,driver_version','--format=csv,noheader,nounits'],
     {windowsHide:true,timeout:5000});
@@ -77,7 +77,8 @@ export async function deviceMemory(info,{smi=nvidia,read=sysfs,pciId=identity,pl
     } catch { /* A container can hide it. A card that needs it is then refused. */ }
     else if(ids.has(bus)) g.pciId=ids.get(bus);
     if(versions.has(bus)) g.driverVersion=versions.get(bus);
-    let driverFreeBytes,source='vulkan';
+    const lister=g.noVulkan?'cuda':'vulkan';
+    let driverFreeBytes,source=lister;
     if(bus&&nvidiaName(g.name)) {
       driverFreeBytes=counters.get(bus);
       source='nvidia-smi';
@@ -96,8 +97,8 @@ export async function deviceMemory(info,{smi=nvidia,read=sysfs,pciId=identity,pl
     const vulkanFreeBytes=g.freeBytes;
     if(!Number.isSafeInteger(driverFreeBytes)||driverFreeBytes<0||
        !Number.isSafeInteger(vulkanFreeBytes)||vulkanFreeBytes<0||vulkanFreeBytes>g.totalBytes)
-      return {...g,memorySource:'vulkan'};
-    return {...g,vulkanFreeBytes,driverFreeBytes,memorySource:'vulkan+'+source,
+      return {...g,memorySource:lister};
+    return {...g,vulkanFreeBytes,driverFreeBytes,memorySource:lister+'+'+source,
       freeBytes:Math.min(vulkanFreeBytes,driverFreeBytes)};
   }))};
 }
