@@ -173,12 +173,14 @@ export function flashDiscovery({put,get,beat,beating,log,busy,pricing:prices,pri
     const bind=site=>({...site,binding:selected.find(e=>e.site===site.id)?.id});
     const pools=Boolean(closed||exact||pricing?.plan?.splits?.length)&&selected.every(e=>e.pools);
     const negotiate=pools&&Boolean(closed||exact)&&selected.every(e=>e.exact);
-    let supported=true,poolReady=pools,exactReady=negotiate;
+    let supported=true,poolReady=pools,exactReady=negotiate,stageReady=automatic;
     const remote=await Promise.all(selected.map(async e=>{
-      const {inventory,prices,pools:confirmed,exact:ack,borders}=await ask(e,{op:'refresh',...((pricing||closed)&&{prices:1}),
-        ...(pools&&{pools:1}),...(negotiate&&{exact:exactPlanner}),...(shared.length&&{borders:1})});
+      const {inventory,prices,pools:confirmed,exact:ack,borders,stageCosts}=await ask(e,{op:'refresh',...((pricing||closed)&&{prices:1}),
+        ...(pools&&{pools:1}),...(negotiate&&{exact:exactPlanner}),...(shared.length&&{borders:1}),...(automatic&&{stageCosts:1})});
       for(const [site,card] of shared) if(site===e.site&&!(Array.isArray(borders)&&borders.includes(card)))
         throw Error(site+'/'+card+' cannot share a layer with another machine. Update the site or choose another card');
+      // Every participant replays the planner, including peers without fixed costs of their own.
+      if(stageCosts!==1) stageReady=false;
       if(prices!==1) supported=false;
       if(prices!==1||confirmed!==1) poolReady=false;
       if(ack!==exactPlanner) exactReady=false;
@@ -205,7 +207,7 @@ export function flashDiscovery({put,get,beat,beating,log,busy,pricing:prices,pri
       }
     }
     const capture=automatic&&sites.every(s=>s.devices.every(d=>!d.flashLayerMs));
-    const measured=capture&&phases.prices(scope,sites.map(bind));
+    const measured=capture&&phases.prices(scope,sites.map(bind),{fixed:stageReady});
     const expertPlan=measured||priceRoster(source,coordinator.manifestSha256,sites,{log,rows:trial.rows??8});
     if(measured) log('Flash Automatic using confirmed prefill and generation measurements.');
     if(exact?.fixed?.length&&!expertPlan?.exact) throw Error('Missing fixed Flash expert prices for this roster');
@@ -298,7 +300,8 @@ export async function receiveFlashAssignment({config,state,id,socket,read,probe,
           throw Error('Local Flash device identity changed. Reconnect with the new inventory.');
         inventory=pools?next:legacyProbe(next);
         await put(socket,{inventory,...(msg.prices===1&&{prices:1}),...(pools&&{pools:1}),...(exact&&{exact:exactPlanner}),
-          ...(exact&&msg.borders===1&&{borders:next.devices.filter(d=>d.worker.expertPoolV1&&workers?.find(w=>w.id===d.id)?.borderV1===true).map(d=>d.id)})});continue;
+          ...(exact&&msg.borders===1&&{borders:next.devices.filter(d=>d.worker.expertPoolV1&&workers?.find(w=>w.id===d.id)?.borderV1===true).map(d=>d.id)}),
+          ...(msg.stageCosts===1&&{stageCosts:1})});continue;
       }
       if(msg.op==='pricePing'&&Number.isInteger(msg.ping)&&msg.ping>=1&&msg.ping<=3) {
         await put(socket,{pong:msg.ping});continue;

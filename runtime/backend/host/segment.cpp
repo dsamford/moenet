@@ -209,7 +209,7 @@ void print_exchange(const mnb::Session &s,mnb::Helpers &h,uint32_t sequence) {
 }
 
 void serve(const mnb::Session &s,const mnb_segment_desc &d,int first,int next,int layer_count,bool cpu,const Final *tail,
-           mnb::ExpertStats *stats,mnb::Helpers *helpers,mnb::border::First *border_next,mnb::border::Second *border_here) {
+           mnb::ExpertStats *stats,mnb::Helpers *helpers,mnb::border::First *border_next=nullptr,mnb::border::Second *border_here=nullptr) {
     const int rows_limit=int(d.max_rows),drafts=int(d.max_rollback),capacity=int(d.capacity);
     const int prefix=warm_prefix(capacity);
     const auto prompt=env("MNB_EXPERT_PROMPT_TOKENS");
@@ -242,6 +242,16 @@ void serve(const mnb::Session &s,const mnb_segment_desc &d,int first,int next,in
     const auto stamp=[&](int i) {
         if(trace) at[i]=std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch()).count();
     };
+    // A stop of the whole site can end the next worker first. Nobody waits for the batch then.
+    // Any other error ends this worker as an error, stop or not.
+    const auto passed=[](auto send) {
+        try {send();}
+        catch(const PeerEnded &) {
+            if(!stopping) throw;
+            return false;
+        }
+        return true;
+    };
     uint32_t last=0;
     int end=0,previous=0;
     for(;;) {
@@ -260,7 +270,7 @@ void serve(const mnb::Session &s,const mnb_segment_desc &d,int first,int next,in
             require((h[1]==1 || h[1]==2) && h[2]<=uint32_t(capacity) && !h[3],"invalid expert stream mark");
             // Only the first worker of a row reads marks from its parent. The others get them
             // here, between the same two batches. A worker that counts nothing passes them on.
-            if(handoff.sends()) handoff.note(h);
+            if(handoff.sends() && !passed([&] {handoff.note(h);})) break;
             if(!marks) continue;
             if(h[1]==1) {prompt_length=int(h[2]); phases.start(prompt_length);}
             else phases.end();
@@ -327,7 +337,7 @@ void serve(const mnb::Session &s,const mnb_segment_desc &d,int first,int next,in
         }
         if(timing) std::fprintf(stderr,"MOENET_GPU_SEGMENT %u %d %d %.3f\n",h[1],pos,rows,
             std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-start).count());
-        if(handoff.sends()) handoff.give(h,out.data(),produced);
+        if(handoff.sends() && !passed([&] {handoff.give(h,out.data(),produced);})) break;
         stamp(4);
         send_all(h,sizeof(h));
         if(!handoff.sends() || handoff.echoes()) send_all(out.data(),produced*sizeof(float));
