@@ -48,7 +48,7 @@ export function phaseRates(sample,prior=()=>undefined,group=peerKey) {
   return results;
 }
 
-function identity(scope,site,d) {
+export function phaseIdentity(scope,site,d) {
   const w=d.worker??{};
   return JSON.stringify([scope,site,d.deviceId??d.id,d.pci??w.pci,w.backend,w.arch,w.path,w.experts,w.driver,w.sha256]);
 }
@@ -80,7 +80,9 @@ const stable=(a,b)=>close(a.bodyUs+a.fixedUs,b.bodyUs+b.fixedUs)&&close(a.layerU
 // worker's fixed work and the final blocks. Never fit across roles.
 function marginal(points) {
   const slopes=[];
-  for(const a of points) for(const b of points) if(a.tail===b.tail&&a.layers>b.layers)
+  // A one-layer change, or a small relative change on a large stage,
+  // amplifies normal timing noise into a large apparent fixed cost.
+  for(const a of points) for(const b of points) if(a.tail===b.tail&&a.layers-b.layers>=2&&a.layers>=1.5*b.layers)
     slopes.push((a.bodyUs-b.bodyUs)/(a.layers-b.layers));
   if(!slopes.length) return;
   const layerUs=Math.round(median(slopes));
@@ -108,31 +110,75 @@ function confirm(old,row,prev,peerFixed) {
   const points=[...keep,point],fit=marginal(points);
   let {layerUs,fixedUs}=point;
   let tailUs=point.tail?point.tailUs:old.confirmed?.tailUs;
-  if(!point.tail&&old.confirmed?.bundled) {
+  if(!point.tail&&(!old.confirmed||old.confirmed.bundled||old.confirmed.headOnly)) {
     // A previous solitary head stage was never a measurement of zero
     // tail work. Match the plain cut or wait for a separable fit.
-    const match=prior.find(p=>p.tail&&p.layers===point.layers);
+    const match=keep.find(p=>p.tail&&p.layers===point.layers);
     tailUs=match?Math.max(0,match.bodyUs-point.bodyUs):undefined;
   }
+  const headOnly=!point.isolated&&fit?.terminal!==undefined&&fit.plain===undefined;
   if(fit) {
     layerUs=fit.layerUs;
-    // With neither a plain cut nor a comparable peer, keep the
-    // terminal intercept together for this head-only route.
-    const base=fit.plain??Math.min(peerFixed??fit.terminal,fit.terminal);
+    // Two supported terminal cuts distinguish the marginal rate from
+    // the combined final-block intercept, even on a unique architecture.
+    // Carry that intercept once at the last layer. Only the directly
+    // observed dispatch is known to apply outside this role.
+    const base=headOnly?0:fit.plain??Math.min(peerFixed??fit.terminal,fit.terminal);
     fixedUs+=base;
     if(fit.terminal!==undefined) tailUs=fit.terminal-base;
   }
   return {points,confirmed:{layerUs,fixedUs,tailUs,layers:point.layers,
-    bodyFixedUs:fixedUs-point.fixedUs,bundled:!point.isolated}};
+    bodyFixedUs:fixedUs-point.fixedUs,bundled:!point.isolated&&!fit,...(headOnly&&{headOnly:true})}};
+}
+
+// The startup benchmark is per layer at the serving prompt width. Convert
+// it separately for each phase using observed service on this site only.
+// An estimate never becomes training evidence for another GPU.
+function estimateStandby(scope,card,measured) {
+  const local=measured.filter(r=>r.site===card.site&&!r.gen.bundled&&!r.prompt.bundled);
+  const worker=card.d.worker;
+  if(!local.length||!worker?.backend||!worker.arch) return;
+  const comparable=local.filter(r=>peerKey(r.d.worker)===peerKey(worker)&&r.d.worker.driver===worker.driver);
+  const valid=ms=>ms===undefined||positive(ms)&&validResidentUs(micros(ms));
+  const ms=card.d.layerMs,pairs=local.filter(r=>r.d.layerMs!==undefined);
+  if(!valid(ms)||!pairs.every(r=>valid(r.d.layerMs))) return;
+  const scale=ms!==undefined&&pairs.length>0;
+  const provisional=!scale&&!comparable.length;
+  if(provisional&&(scope.model!=='flash'||card.exposed)) return;
+  const controls=comparable.length?comparable:pairs;
+  for(const phase of ['gen','prompt']) {
+    // Flash does not run a synthetic benchmark at admission. An unseen
+    // architecture gets the largest observed charges at this site until
+    // selected. Neither these charges nor its identity enter the history.
+    if(provisional) {
+      card[phase]={layerUs:Math.max(...local.map(r=>r[phase].layerUs)),
+        fixedUs:Math.max(...local.map(r=>r[phase].fixedUs))};
+      continue;
+    }
+    const layerUs=scale?Math.round(ms*median(pairs.map(r=>r[phase].layerUs/r.d.layerMs))):
+      Math.ceil(comparable.reduce((sum,r)=>sum+r[phase].layerUs,0)/comparable.length);
+    if(!validResidentUs(layerUs)) return;
+    card[phase]={layerUs,fixedUs:Math.round(median(controls.map(r=>r[phase].fixedUs)))};
+  }
+  return true;
 }
 
 // Two independent completed requests must agree before they influence a
 // cold placement. Keep a rolling pair so a sustained change can replace a
 // stale measurement. Short last batches don't count as full-width work.
-export function phaseHistory() {
-  const recent=new Map();
+export function phaseHistory({observe}={}) {
+  const recent=new Map(),observed=new Map();
+  const slot=(scope,site,d)=>JSON.stringify([scope,site,d.deviceId??d.id]);
   function key(scope,site,d,phase,rows) {
-    return identity(scope,site,d)+'/'+widthKey(phase,rows);
+    return phaseIdentity(scope,site,d)+'/'+widthKey(phase,rows);
+  }
+  // Give split pricing a detached view of confirmed measurements only.
+  function lookup(scope,siteBinding,d) {
+    const at=(phase,rows)=>{
+      const point=recent.get(key(scope,siteBinding,d,phase,rows))?.confirmed;
+      return point&&{...point};
+    };
+    return {gen:at('generation',scope.verifyRows),prompt:at('prefill',scope.rows)};
   }
   function record(scope,sites,sample) {
     const roster=sites.flatMap(({id,binding,devices},site)=>devices.map(d=>({id,binding,d,site})));
@@ -145,10 +191,24 @@ export function phaseHistory() {
          (v.experts&&w.experts&&v.experts!==w.experts)||
          (v.librarySha256&&w.sha256?.library&&v.librarySha256!==w.sha256.library)) return;
     }
-    const lookup=(i,phase,rows)=>key(scope,roster[i].binding??roster[i].id,roster[i].d,phase,rows);
+    // Split-specific measurements use the same validated device binding.
+    observe?.(scope,sites,sample);
+    // A selected card with noisy, short or split-contaminated evidence
+    // is not an idle spare. A replacement needs fresh samples as well.
+    for(const [i,{id,binding,d}] of roster.entries()) {
+      const k=slot(scope,binding??id,d);
+      // Retain only the identity of a consistently split-exposed slot,
+      // never any of its timings as a whole-layer estimate.
+      const exposed=clean(sample.devices[i])?false:phaseIdentity(scope,binding??id,d);
+      const eligible=!observed.has(k)||observed.get(k)===exposed;
+      observed.delete(k);
+      observed.set(k,eligible&&exposed);
+      if(observed.size>4096) observed.delete(observed.keys().next().value);
+    }
+    const rowKey=(i,phase,rows)=>key(scope,roster[i].binding??roster[i].id,roster[i].d,phase,rows);
     const group=d=>peerKey(d,roster[d.index].d.worker);
     const rates=phaseRates(sample,(d,phase,rows)=>{
-      const own=recent.get(lookup(d.index,phase,rows))?.plain;
+      const own=recent.get(rowKey(d.index,phase,rows))?.plain;
       if(own) return (own.layerUs+own.bodyFixedUs/d.layers)/1000;
     },group);
     if(scope.verifyRows===0) rates.push(...variableRates(rates));
@@ -156,13 +216,16 @@ export function phaseHistory() {
     // controls from this request to separate a fitted terminal intercept.
     const bases=new Map();
     for(const row of rates) {
-      if(row.batches<8||!row.isolated&&roster.length!==2) continue;
-      const k=lookup(row.index,row.phase,row.rows),old=recent.get(k),prev=old?.last;
+      if(row.batches<8) continue;
+      const k=rowKey(row.index,row.phase,row.rows),old=recent.get(k),prev=old?.last;
       const next={...old,last:row};
       if(prev&&sameCut(prev,row)&&prev.isolated===row.isolated&&stable(prev,row)) {
         const device=sample.devices[row.index],control=group(device)+'/'+widthKey(row.phase,row.rows);
         const peers=bases.get(control);
         Object.assign(next,confirm(old,row,prev,peers?.length?Math.round(median(peers)):undefined));
+        // Remember this cut for a future fit, without letting a solitary
+        // observation on a mixed roster price a movable terminal stage.
+        if(next.confirmed.bundled&&roster.length!==2) delete next.confirmed;
         if(!row.tail) {
           next.plain=next.confirmed;
           if(!device.coordinator&&device.arch&&device.backend) {
@@ -176,20 +239,41 @@ export function phaseHistory() {
       if(recent.size>4096) recent.delete(recent.keys().next().value);
     }
   }
-  function prices(scope,sites,{single,head=true,fixed=true}={}) {
-    const cards=[],n=scope.model==='nano'?28:36,roster=[];
+  function prices(scope,sites,{single,head=true,fixed=true,partial=false,allowExposed=false,extras}={}) {
+    const cards=[],n=scope.model==='nano'?28:36,roster=[],measured=[],standby=[];
     for(const {id:site,devices,tail=true,binding} of sites) for(const d of devices) {
-      const at=(phase,rows)=>recent.get(key(scope,binding??site,d,phase,rows))?.confirmed;
-      const gen=at('generation',scope.verifyRows),prompt=at('prefill',scope.rows);
-      // Never mix uncorrected prompt rates into a calibrated generation
-      // comparison. Keep the ordinary automatic plan on a partial roster.
-      if(!gen||!prompt) return;
-      roster.push({d,site,tail,gen,prompt});
+      const card={d,site,tail,...lookup(scope,binding??site,d)};
+      if(card.gen&&card.prompt) measured.push(card);
+      else {
+        // Legacy workers need a measured layer count to amortize dispatch.
+        if(partial!==true||!fixed||card.gen||card.prompt) return;
+        const seen=observed.get(slot(scope,binding??site,d));
+        if(seen!==undefined) {
+          if(allowExposed!==true||seen!==phaseIdentity(scope,binding??site,d)) return;
+          card.exposed=true;
+          card.binding=binding??site;
+        }
+        standby.push(card);
+      }
+      roster.push(card);
     }
-    // A solitary worker has no independent control. Its combined
-    // estimate can only be replayed as the same two-GPU head route.
-    if(roster.some((r,i)=>(r.gen.bundled||r.prompt.bundled)&&
-        (!head||!r.tail||i!==1||roster.length!==2))) return;
+    for(const card of standby) {
+      if(!estimateStandby(scope,card,measured)) return;
+      if(card.exposed&&extras) for(const phase of ['gen','prompt']) {
+        const extra=extras(card.binding,card.d,phase);
+        for(const key of ['tailUs','fixedUs']) {
+          const us=extra?.[key];
+          if(us===undefined) continue;
+          if(us!==0&&!validResidentUs(us)) return;
+          card[phase][key]=us;
+        }
+      }
+    }
+    // A single terminal cut is only replayable in the two-GPU head
+    // role. A well-supported terminal fit generalizes to larger head
+    // routes, but needs a plain control before pricing full return.
+    if(roster.some((r,i)=>[r.gen,r.prompt].some(p=>p.bundled?
+      !head||!r.tail||i!==1||roster.length!==2:p.headOnly&&(!head||!r.tail)))) return;
     // In full-return sessions the decoder ran the final blocks. Keep
     // ordinary pricing for head return until both widths have observed
     // those blocks on a worker. A measured zero is still evidence.
@@ -227,7 +311,7 @@ export function phaseHistory() {
     const plan={model:scope.model,modelSha256:scope.digest,cards,splits:[],links:[]};
     if(cards.length&&fitsResidentFrame(plan)) return validateExpertPlan(plan,scope.model,scope.digest);
   }
-  return {record,prices};
+  return {record,prices,lookup};
 }
 
 export function logHelperPressure(plan,log) {

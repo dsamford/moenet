@@ -4,7 +4,7 @@ import {largePoolPairs} from './hierarchical-placement.mjs';
 import {chooseLayers,gpuStageCosts} from '../../tools/gpu-plan.mjs';
 import {chooseAfterUnload} from '../../tools/gpu-benchmark.mjs';
 import {rankGpuSubsets,selectMachines,cardBudget,layoutScore} from './elastic-placement.mjs';
-import {residentPeak,residentPrices,residentStages,validateExpertPlan} from './resident-experts.mjs';
+import {applyResidentSplit,residentPeak,residentPrices,residentStages,validateExpertPlan} from './resident-experts.mjs';
 import {exactLayout} from './resident-exact.mjs';
 import {kernelPolicy,poolWorker} from './expert-pool.mjs';
 import {flashPair} from './flash-experts.mjs';
@@ -377,7 +377,8 @@ function match(slots,balance=false) {
 // Close each local pool as soon as its last GPU has been priced.
 function pairedLayout(cards,pools,price,required,stages) {
   const rates=gpuStageCosts(cards,cards.map(()=>1),true);
-  const directional=stages&&cards.some(d=>poolWorker(d.worker));
+  const priced=stages?.pricedSplits,phased=stages?.wholePhases;
+  const directional=priced&&cards.some(d=>poolWorker(d.worker));
   const eligible=(i,j)=>i!==j&&flashPair(cards[i],cards[j],stages?.inexact);
   // Price an overloaded endpoint against its best possible local partner.
   // The prefix search still compresses equivalent capacity states. Actual
@@ -388,7 +389,7 @@ function pairedLayout(cards,pools,price,required,stages) {
     if(!floors.has(key)) {
       let best=Infinity;
       for(const j of pools[i].indices) if(eligible(i,j)) for(let k=minimum;k<=maxUnits;k++) {
-        const ms=stages.split(i,j,end,k*expertUnit);
+        const ms=stages.split(i,j,end,k*expertUnit,phased?'prefill':undefined);
         if(ms!==undefined&&ms<best) best=ms;
       }
       floors.set(key,best);
@@ -429,7 +430,11 @@ function pairedLayout(cards,pools,price,required,stages) {
       }
     }
   }
-  let frontier=[{end:0,slots:[],parts:[],moved:0,work:0}];
+  // Capacity-only splits still minimize transferred weights. Measured stage
+  // costs break ties without making a new device or helper pair eligible.
+  const compare=priced?(a,b)=>a.work-b.work||a.serial-b.serial||a.moved-b.moved:
+    (a,b)=>a.moved-b.moved||a.work-b.work||a.serial-b.serial;
+  let frontier=[{end:0,slots:[],parts:[],moved:0,work:0,serial:0}];
   for(const [i,card] of cards.entries()) {
     const next=new Map(),pool=pools[i],last=pool?.indices.at(-1)===i;
     const mustUse=required.has(card.site),lastAtSite=cards[i+1]?.site!==card.site;
@@ -461,17 +466,15 @@ function pairedLayout(cards,pools,price,required,stages) {
         }
         const key=end+'|'+JSON.stringify(slots)+(missing?'|pending':'');
         const moved=prior.moved+Math.max(0,-units);
-        const delta=stages&&units<0?floor(i,end,-units):0;
+        const delta=priced&&units<0?floor(i,end,-units):0;
         if(!Number.isFinite(delta)) continue;
-        const ms=count&&stages?stages.cost(i,first,count):count*rates[i];
+        const ms=count&&stages?residentPeak(stages,i,first,count):count*rates[i];
         const work=prior.work+(ms+delta)**2;
-        // With a priced roster favor balanced stage times, then fewer tiles.
-        // Legacy plans minimize transferred weights before comparing work.
+        const serial=prior.serial+(phased?Math.round(1000*stages.cost(i,first,count)):0);
         const current=next.get(key);
-        if(current&&(stages?current.work<work||current.work===work&&current.moved<=moved:
-          current.moved<moved||current.moved===moved&&current.work<=work)) continue;
+        if(current&&compare(current,{work,moved,serial})<=0) continue;
         const parts=count?[...prior.parts,{i,first,count}]:prior.parts;
-        next.set(key,{end,slots,parts,moved,work,missing});
+        next.set(key,{end,slots,parts,moved,work,serial,missing});
       }
     }
     // A large site has a combinatorial number of possible helper states.
@@ -485,7 +488,6 @@ function pairedLayout(cards,pools,price,required,stages) {
         if(!byEnd.has(key)) byEnd.set(key,[]);
         byEnd.get(key).push(state);
       }
-      const compare=stages?(a,b)=>a.work-b.work||a.moved-b.moved:(a,b)=>a.moved-b.moved||a.work-b.work;
       frontier=Array.from(byEnd.values()).flatMap(group=>group.sort(compare).slice(0,16));
     } else frontier=next.values();
   }
@@ -551,7 +553,9 @@ function redistribute(cards,pools,base,balance,required,expertPlan,previous) {
   // Rebind local hand-off costs after pruning inactive GPUs. The original
   // inventory indices still address the directed suffix-cost records.
   const layerCounts=parts.map(p=>p.count);
-  const expertCostMs=stages&&residentStages(expertPlan,devices,'flash').costs(layerCounts);
+  const active=stages&&residentStages(expertPlan,devices,'flash');
+  const prices=residentPrices(active,layerCounts);
+  const pricedPairsOnly=stages?.pricedSplits;
   const expertMoves=[];
   for(const pool of new Set(pools)) {
     if(!pool) continue;
@@ -560,21 +564,21 @@ function redistribute(cards,pools,base,balance,required,expertPlan,previous) {
       const device=devices[j];
       return [{device,i,j,units:capacity(device.spareBytes)}];
     });
-    const pairs=stages?pricedPairs(slots,stages,previous):match(slots,balance)?.map(([source,target])=>({source,target}));
+    const pairs=pricedPairsOnly?pricedPairs(slots,stages,previous):match(slots,balance)?.map(([source,target])=>({source,target}));
     if(!pairs) return;
-    for(const {source,target,units:priced,us} of pairs) {
+    for(const {source,target,units:priced} of pairs) {
       const a=source.device,b=target.device;
       // Without directional prices the automatic policy maximizes the
       // smaller margin of the pair and keeps the smaller move on ties.
       let units=priced??-source.units;
-      if(stages) expertCostMs[source.j]+=us/1000;
-      else if(balance) {
+      if(!pricedPairsOnly&&balance) {
         const margin=n=>Math.min(a.spareBytes+n*unitBytes,b.spareBytes-n*unitBytes);
         while(units<target.units&&margin(units+1)>margin(units)) units++;
       }
       const experts=units*expertUnit,bytes=experts*expertBytes;
+      if(pricedPairsOnly) applyResidentSplit(prices,active,source.j,target.j,a.lastLayer,experts);
       expertMoves.push({site:a.site,from:a.id,to:b.id,layer:a.lastLayer,firstExpert:g.experts-experts,experts,bytes,
-        ...(stages&&flashPair(a,b,stages.inexact)==='pool'&&{pool:1,...kernelPolicy(a.worker,b.worker,stages.inexact)})});
+        ...(pricedPairsOnly&&flashPair(a,b,stages.inexact)==='pool'&&{pool:1,...kernelPolicy(a.worker,b.worker,stages.inexact)})});
       for(const [device,delta] of [[a,-bytes],[b,bytes]]) {
         device.weightBytes+=delta;
         device.ipcBytes=ipcBytes;
@@ -589,7 +593,7 @@ function redistribute(cards,pools,base,balance,required,expertPlan,previous) {
     throw Error('Invalid Flash redistribution');
   const omitted=base.omitted??cards.filter(c=>!devices.some(d=>d.id===c.id)).map(c=>({id:c.id,reason:'redistribution'}));
   return {devices,layerCounts,expertMoves,omitted,siteRanges:siteRanges(devices),
-    ...(stages&&{expertCostMs}),
+    ...prices,
     policy:'same-host-experts',bottleneckMs:null,linuxBottleneckMs:null};
 }
 
@@ -736,7 +740,7 @@ export function planFlashDistributed(input={},trial={}) {
   }
   const inventory=fromSites(input.sites).map(d=>({...d,budgetBytes:cardBudget(d)}));
   const priced=residentStages(input.expertPlan,inventory,'flash');
-  const legacy=peerPools(inventory,!!priced&&!priced.wholePhases); // phase timings never change split eligibility
+  const legacy=peerPools(inventory,!!priced&&(!priced.wholePhases||priced.pricedSplits)); // phase timings never change split eligibility
   const required=new Set(input.include);
   if(input.expertPlan?.exact) {
     if(!priced) throw Error('Missing Flash exact placement prices');
@@ -749,12 +753,17 @@ export function planFlashDistributed(input={},trial={}) {
     const pools=peerPools(cards,true,cards.some(d=>poolWorker(d.worker)));
     if(pools.some(p=>p?.indices.length>1))
       allocated=redistribute(cards,pools,whole,false,required,input.expertPlan,input.previous);
-    if(allocated&&trial.relay)
-      allocated.networkEstimate=relayCosts(input.sites,trial)(allocated.devices,allocated.expertCostMs);
   }
-  if(!allocated&&!whole.fits&&legacy.some(p=>p?.indices.length>1))
-    allocated=redistribute(inventory,legacy,whole,input.balancePeers===true,required);
+  if(!allocated&&!whole.fits&&legacy.some(p=>p?.indices.length>1)) {
+    // A mixed-version chain must reproduce the original capacity search.
+    // With complete measured phases, retain fixed and terminal costs even
+    // if no suffix price is known for the pair that actually fits.
+    const fallback=input.expertPlan?.splitCosts===1?{...input.expertPlan,splits:[]}:undefined;
+    allocated=redistribute(inventory,legacy,whole,input.balancePeers===true,required,fallback);
+  }
   if(!allocated) return {...whole,expertMoves:[]};
+  if(allocated.expertCostMs&&trial.relay)
+    allocated.networkEstimate=relayCosts(input.sites,trial)(allocated.devices,allocated.expertCostMs,allocated);
   const {closest,...base}=whole;
   return {...base,...allocated,fits:true,...(closest&&{wholeLayerShortageBytes:closest.shortageBytes})};
 }

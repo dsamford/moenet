@@ -50,7 +50,7 @@ for(const model of ['nano','flash']) {
   test(model+' two distinct stable cuts separate fixed, marginal and final work for planning',()=>{
     const {n,scope,run,record,prices,stages,sites,cards}=rig(model);
     record(run([n-20,10,10]));
-    record(run([n-16,8,8]));
+    record(run([n-12,6,6]));
     const plan=prices(),p=stages(plan);
     for(const [i,c] of plan.cards.entries()) {
       assert.equal(c.fixedUs,600);
@@ -84,11 +84,11 @@ for(const model of ['nano','flash']) {
     record(run([n-10,10]));
     assert.equal(stages(prices()).cost(1,n-10,10),12.6);
     assert.equal(prices({head:false}),undefined);
-    record(run([n-8,8]));
+    record(run([n-5,5]));
     assert.equal(stages(prices()).cost(1,n-6,6),8.6);
     // Until a plain observation, a fitted head intercept includes both fixed costs.
     assert.equal(prices({head:false}),undefined);
-    record(run([n-8,8],false));
+    record(run([n-5,5],false));
     assert.equal(stages(prices({head:false})).cost(1,n-6,6),6.6);
     assert.equal(stages(prices()).cost(1,n-6,6),8.6);
   });
@@ -147,7 +147,7 @@ for(const model of ['nano','flash']) {
   test(model+' impossible marginal rates fall back independently for each phase',()=>{
     for(const ms of [6,10.55,11]) {
       const {n,run,record,prices}=rig(model);
-      record(run([n-20,10,10]));
+      record(run([n-24,12,12]));
       const next=run([n-16,8,8]);
       next.devices[1].prefill[0].serviceMs=2*ms;
       record(next);
@@ -180,7 +180,7 @@ test('elastic Nano records the active GPU order without crediting an omitted car
   assert.equal(plan.cards[2].us[27],3060);
 });
 
-test('resident stage intercepts are bounded nonnegative integers on complete whole-layer plans only',()=>{
+test('resident stage intercepts are bounded nonnegative integers on complete phase tables only',()=>{
   const {n,run,record,prices}=rig('flash');
   record(run([n-20,10,10]));
   const plan=prices();
@@ -188,7 +188,7 @@ test('resident stage intercepts are bounded nonnegative integers on complete who
   for(const edit of [
     c=>c.cards[0].fixedUs=-1,c=>c.cards[1].prefillFixedUs=.1,c=>c.cards[0].fixedUs=600000001,
     c=>delete c.cards[1].prefillFixedUs,c=>delete c.cards[0].fixedUs,
-    c=>c.links.push({site:'lab',from:'Vulkan0',to:'Vulkan1',us:10})
+    c=>delete c.cards[0].prefillUs
   ]) {
     const changed=structuredClone(plan);
     edit(changed);
