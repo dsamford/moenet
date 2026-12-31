@@ -73,6 +73,43 @@ test('Nano and Flash separate verified widths, partial prompts, worker service a
   assert.deepEqual(phaseSamples(fixture({ahead:true})),phaseSamples(fixture()));
 });
 
+test('frames computed as one batch count once, with both widths, and never as a time of their own width',()=>{
+  const plain=fixture(),parts=[0,1,2].map(site=>{
+    const indices=[0,1,4],rec=new RunRecorder({site,role:site?'worker':'coordinator',id:'0123456789abcdef'}),end=record(rec);
+    // The second card of site 1 computed the first two prompt frames together, the
+    // last one all three.
+    if(site===1) rec.line(2,'MOENET_GPU_BATCH 41 2 32 9.5 8.25 0.75 3');
+    if(site===2) rec.line(4,'MOENET_GPU_BATCH 41 3 48 12 11 0.000 0.5');
+    for(const bad of ['41 1 16 5 5 0 0','41 65 1040 5 5 0 0','41 2 32 5','x 2 32 5 5 0 0']) rec.line(indices[site],'MOENET_GPU_BATCH '+bad);
+    return rec.finish('ok',end);
+  });
+  const c=parts[1].batches.columns;
+  assert.deepEqual(c.execution1.slice(0,4),[41,41,null,null]);
+  assert.deepEqual(c.frames1.slice(0,3),[2,2,null]);
+  assert.deepEqual(c.computeRows1.slice(0,3),[32,32,null]);
+  assert.deepEqual(['execution','decode','gather','backlog'].map(k=>c[k+'1Ms'].slice(0,3)),[9.5,8.25,.75,3].map(x=>[x,null,null]));
+  assert.equal(c.execution0,undefined);
+  const report=readReport(JSON.stringify(combineParts(parts))),{devices}=phaseSamples(report,{minBatches:1});
+  const old=phaseSamples(plain,{minBatches:1}).devices;
+  for(const i of [0,1,3]) assert.deepEqual(devices[i],old[i]);
+  const run={phase:'prefill',rows:16,executions:1};
+  assert.deepEqual(devices[2].executions,[{...run,computeRows:32,frames:2,runMs:9.5,decodeMs:8.25,gatherMs:.75,backlogMs:3}]);
+  assert.deepEqual(devices[4].executions,[{...run,computeRows:48,frames:3,runMs:12,decodeMs:11,gatherMs:0,backlogMs:.5}]);
+  // One prompt frame was left on its own, and none on the last card.
+  assert.deepEqual([devices[2].prefill.map(p=>[p.rows,p.batches,p.serviceMs]),devices[4].prefill],[[[16,1,8]],[]]);
+  assert.deepEqual([devices[2].generation,devices[4].generation],[old[2].generation,old[4].generation]);
+  assert.deepEqual(phaseSamples(report).devices[2].prefill,[]);
+  const view=render(report);
+  assert.match(view,/computed together[^]*W2\s+32\s+1\s+9\.5 \/ 9\.5\s+8\.3 \/ 8\.3\s+0\.8 \/ 0\.8\s+3\.0 \/ 3\.0/);
+  assert.doesNotMatch(render(plain),/computed together/);
+  // A part of a joined batch, or one with a wrong width, gives no observation.
+  const cut=structuredClone(report);
+  cut.sites[1].batches.columns.computeRows1[0]=16;
+  cut.sites[2].batches.columns.execution0[2]=null;
+  const wrong=phaseSamples(cut,{minBatches:1}).devices;
+  assert.deepEqual([wrong[2].executions,wrong[4].executions],[[],[]]);
+});
+
 test('the coordinator supplies the current Nano policy for each completed request',()=>{
   const report=fixture();
   Object.assign(report.sites[0].options,{draftMode:'adaptive',policy:'fixed-4'});

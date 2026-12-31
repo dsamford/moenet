@@ -233,11 +233,11 @@ Each worker keeps its own ordered queue. The chain verifies the manifest, epoch,
 
 ## Hand-over between local cards
 
-Neighbouring workers on a Linux machine pass batches through shared memory. The first worker copies its result into one of four slots and wakes the next one directly. The site process gets only a 16-byte notice from it, in order, for the timings and errors. No card reads another card's memory, so CUDA, HIP and SYCL workers can be neighbours in any combination. Cards that hold experts for a neighbour aren't affected.
+Neighbouring native workers on a Linux machine pass batches through shared memory, for Nano as well as Flash. The first worker copies its result into one of four slots and wakes the next one directly. The site process gets only a 16-byte notice from it, in order, for the timings and errors. No card reads another card's memory, so CUDA, HIP and SYCL workers can be neighbours in any combination. Cards that hold experts for a neighbour aren't affected.
 
 * **Checks.** The sender checks every value for infinities and NaN. The receiver copies the batch, checks every value again and compares a sum over the whole batch, the slot number, sequence, position, row count and first block. A stale, repeated, damaged or misdirected batch ends the session with an error, as does the death of either worker. The site process still checks everything that leaves the machine.
-* **Memory.** Each pair of neighbours needs 4.1 MiB in `/dev/shm` with 16 rows and 2.1 MiB with 8. A container has 64 MiB there by default. The area belongs to the worker account only. Its name is removed before a worker starts, so nothing stays behind after a crash.
-* **Fallback.** A pair keeps the pipes through the site process if there is no room or if one of its workers is older. The log and the run report then say so. Windows always uses the pipes.
+* **Memory.** Each pair of neighbours needs 4.1 MiB in `/dev/shm` with 16 rows and 2.1 MiB with 8. Nano needs about 2.3 MiB with 16 rows. A container has 64 MiB there by default. The area belongs to the worker account only. Its name is removed before a worker starts, so nothing stays behind after a crash.
+* **Fallback.** A pair keeps the pipes through the site process if there is no room or if one of its workers is older or uses Vulkan. The log and the run report then say so. Windows always uses the pipes.
 * **Comparison.** Set `MOENET_HANDOFF=0` for the site process to use the pipes everywhere. `MOENET_HANDOFF=check` also sends both ends of every hand-over to the site process, which compares them byte by byte. That is slower than the pipes.
 
 ## Coordinate a trial after PR #19

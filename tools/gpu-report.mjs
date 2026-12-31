@@ -44,11 +44,16 @@ function batchesOf(part,promptTokens=part.options?.promptTokens) {
   return rows.map((b,i)=>({...b,output:promptTokens!==null&&promptTokens!==undefined&&b.pos>=promptTokens,
     changed:i>0?b.rows!==rows[i-1].rows:null,
     workers:workers.map((g,k)=>({index:g.index,idle:b['idle'+k+'Ms']??null,queue:b['queue'+k+'Ms']??null,
-      service:b['service'+k+'Ms']??null,gpu:b['gpu'+k+'Ms']??null}))}));
+      service:b['service'+k+'Ms']??null,gpu:b['gpu'+k+'Ms']??null,
+      // Set if the worker computed this frame together with others.
+      execution:b['execution'+k]??null,computeRows:b['computeRows'+k]??null,executionMs:b['execution'+k+'Ms']??null,decodeMs:b['decode'+k+'Ms']??null,gatherMs:b['gather'+k+'Ms']??null,backlogMs:b['backlog'+k+'Ms']??null}))}));
 }
 
 function workerTimes(batches,k) {
-  const of=(items,key)=>spread(items.map(b=>b.workers[k][key]??NaN));
+  // A share of a larger batch is not a time of this batch width.
+  const of=(items,key)=>spread(items.map(b=>(key==='gpu'&&b.workers[k].execution!==null?null:b.workers[k][key])??NaN));
+  const joined=items=>[...group(items.filter(b=>b.workers[k].executionMs!==null),b=>b.workers[k].computeRows)].sort(([a],[b])=>a-b)
+    .map(([rows,list])=>({rows,executions:list.length,runMs:of(list,'executionMs'),decodeMs:of(list,'decodeMs'),gatherMs:of(list,'gatherMs'),backlogMs:of(list,'backlogMs')}));
   const phase=items=>{
     if(!items.length) return null;
     const first=items[0],last=items.at(-1),busy=sum(items.map(b=>b.workers[k].service??0));
@@ -58,8 +63,9 @@ function workerTimes(batches,k) {
       (!i||b.seq===items[i-1].seq+1&&Number.isFinite(b.workers[k].idle)));
     const elapsed=contiguous?busy+sum(items.slice(1).map(b=>b.workers[k].idle)):
       last.startMs-first.startMs+(last.workers[k].service??0);
-    return {batches:items.length,gpuMs:of(items,'gpu'),
-      pipeMs:spread(items.map(b=>b.workers[k].gpu===null||b.workers[k].service===null?NaN:b.workers[k].service-b.workers[k].gpu)),
+    const together=joined(items);
+    return {batches:items.length,...(together.length&&{joined:together}),gpuMs:of(items,'gpu'),
+      pipeMs:spread(items.map(b=>b.workers[k].gpu===null||b.workers[k].service===null||b.workers[k].execution!==null?NaN:b.workers[k].service-b.workers[k].gpu)),
       queueMs:of(items,'queue'),idleMs:of(items,'idle'),busyPercent:elapsed>0?round(Math.min(100,100*busy/elapsed),1):null,
       byRows:[...group(items,b=>b.rows)].sort(([a],[b])=>a-b).map(([rows,list])=>({rows,gpuMs:of(list,'gpu'),
         // A row count that differs from the batch before can cost extra time.
@@ -561,6 +567,8 @@ export function render(report) {
     if(!w.length) continue;
     out.push('GPU workers, '+(length===null?'prompt and output':phase)+', ms per batch (median / p95)',...columns([['','GPU','pipe','queue','idle before','busy'],
       ...w.map(x=>['W'+x.index,pair(x[phase].gpuMs),pair(x[phase].pipeMs,2),pair(x[phase].queueMs,2),pair(x[phase].idleMs),f(x[phase].busyPercent,0)+'%'])]));
+    const together=w.flatMap(x=>(x[phase].joined??[]).map(j=>['W'+x.index,j.rows,j.executions,pair(j.runMs),pair(j.decodeMs),pair(j.gatherMs),pair(j.backlogMs)]));
+    if(together.length) out.push('Batches computed together, ms on the host\'s clock (median / p95). Not part of the GPU and pipe times above',...columns([['','rows at once','runs','whole run','decode call','collecting','card was busy'],...together]));
     if(phase==='output') out.push('GPU ms by row count (same as before | changed)',...columns([['rows',...w.map(x=>'W'+x.index)],
       ...[...new Set(w.flatMap(x=>x.output.byRows.map(b=>b.rows)))].sort((a,b)=>a-b).map(rows=>[rows,...w.map(x=>{
         const b=x.output.byRows.find(y=>y.rows===rows);

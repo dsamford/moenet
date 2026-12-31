@@ -49,6 +49,25 @@ Each site writes its own part as soon as a request ends, for whatever reason, an
 
 The format is not limited to two sites. `sites` lists them in chain order and `links` has one entry per measured connection with `from` and `to`.
 
+### Batches computed together
+
+A native worker may compute several waiting prompt frames as one larger batch. The width on the network and the width on the GPU then differ, and the report keeps both. For worker slot `k` the batch columns have these extra entries:
+
+| Column | Meaning |
+| --- | --- |
+| `execution`k | Which run of the GPU the frame belonged to, named after its first frame |
+| `frames`k | Number of frames in that run |
+| `computeRows`k | Rows computed at once. `rows` is the width of the frame |
+| `execution`k`Ms` | Time of the whole run in the worker, with its checks |
+| `decode`k`Ms` | The backend's decode call alone, with copies to and from the card |
+| `gather`k`Ms` | Wait for more frames while the card was free |
+| `backlog`k`Ms` | Wait of the first frame while the card was busy |
+
+* The four times are only in the row of the first frame, so that each run counts once. They are read on the host's clock and aren't GPU timestamps.
+* A frame computed on its own has none of these entries, and neither has a report from an older release. Its GPU width is its frame width.
+* `moenet report` lists these runs in a table of their own. They're left out of the GPU and pipe times per batch.
+* The placement observations list them under `executions` with both widths. They never count as observations of the frame width.
+
 ### Flash requests
 
 A Flash request over the [registration port](flash-packages.md#automatic-placement) leaves the same report in the same folder on every reporting site. Read it with `moenet report` or `moenet report --compare`. These details apply to Flash.

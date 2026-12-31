@@ -1,6 +1,6 @@
 # Mixed Linux GPU host trial
 
-Use a single Windows coordinator and a single Linux supervisor with one native worker process per selected card. Each process owns consecutive layers. The sites share one authenticated WAN connection. Worker handoffs inside the Linux host use local pipes. No extra inbound worker port is required.
+Use a single Windows coordinator and a single Linux supervisor with one native worker process per selected card. Each process owns consecutive layers. The sites share one authenticated WAN connection. Worker handoffs inside the Linux host use [shared memory](mistral-5-flash.md#hand-over-between-local-cards) between native workers and local pipes otherwise. No extra inbound worker port is required.
 
 ## Choose a trial
 

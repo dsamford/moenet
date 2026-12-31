@@ -40,11 +40,37 @@ function windows(main,rows,promptTokens,minBatches) {
   return groups.filter(([,,indices])=>indices.length>=minBatches);
 }
 
-function measure(device,columns,slot,groups,shared) {
+// Frames that a worker computed as one batch. One execution is one observation,
+// with the width of its frames and the width that the GPU computed.
+function executions(columns,slot,phase,rows,indices) {
+  const get=name=>columns[name.replace('#',slot)]??[],middle=a=>a.length?spread(a).p50:null,found=new Map(),inside=new Set(indices);
+  for(const i of indices) {
+    const frames=get('frames#')[i],computeRows=get('computeRows#')[i],ms=get('execution#Ms')[i];
+    if(get('execution#')[i]!==columns.seq[i]||!positive(frames)||computeRows!==frames*rows||!timed(ms)) continue;
+    // A partly recorded execution, or one with other batches in it, says nothing here.
+    if(!Array.from({length:frames},(_,k)=>i+k).every(k=>inside.has(k)&&get('execution#')[k]===columns.seq[i])) continue;
+    if(!found.has(computeRows)) found.set(computeRows,{frames,ms:[],decode:[],gather:[],backlog:[]});
+    const group=found.get(computeRows);
+    group.ms.push(ms);
+    for(const key of ['decode','gather','backlog']) if(Number.isFinite(get(key+'#Ms')[i])) group[key].push(get(key+'#Ms')[i]);
+  }
+  return [...found].sort(([a],[b])=>a-b).map(([computeRows,{frames,ms,decode,gather,backlog}])=>({phase,rows,computeRows,frames,executions:ms.length,
+    runMs:middle(ms),decodeMs:middle(decode),gatherMs:middle(gather),backlogMs:middle(backlog)}));
+}
+
+function measure(device,columns,slot,groups,shared,minBatches) {
   const service=columns['service'+slot+'Ms'],gpu=columns['gpu'+slot+'Ms'];
   if(!Array.isArray(service)||service.length!==columns.seq.length||
      (gpu&&(!Array.isArray(gpu)||gpu.length!==service.length))) return false;
-  for(const [phase,rows,indices] of groups) {
+  const joined=columns['execution'+slot];
+  for(const [phase,rows,all] of groups) {
+    // The time of a frame inside a larger batch is not the time of its own width.
+    // Keep both apart, so that a planner never takes one for the other.
+    const indices=joined?all.filter(i=>joined[i]===null):all;
+    if(indices.length<all.length) {
+      (device.executions??=[]).push(...executions(columns,slot,phase,rows,all));
+      if(indices.length<minBatches) continue;
+    }
     const native=indices.map(i=>gpu?.[i]);
     const allNative=native.every(timed);
     // A GPU can start on a batch that is already waiting before JS has read
@@ -114,7 +140,7 @@ export function phaseSamples(report,{minBatches=3}={}) {
       // every worker's service interval. Only head return adds a tail here.
       const device={index,site,id,arch,path,backend,experts,librarySha256,layers,firstLayer,lastLayer,coordinator:index===0,
         tail:returnMode==='head'&&lastLayer===count,helperOwners:[],splits,prefill:[],generation:[]};
-      if(!measure(device,c,slot,groups,g.handoff==='shared')) return;
+      if(!measure(device,c,slot,groups,g.handoff==='shared',minBatches)) return;
       devices.push(device);
       firstLayer=lastLayer+1;
     }

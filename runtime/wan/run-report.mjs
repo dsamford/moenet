@@ -49,6 +49,17 @@ const count={
   committed:positive(maxGpuDraft+1),trimmed:need(int(maxGpuDraft)),ahead:need(int(2)),discarded:need(int(maxBatches))
 };
 const timing=num();
+// A worker can compute several waiting frames as one batch. Every frame names the
+// first of them, how many they were and the rows computed at once. Only the first
+// one carries the times, so that one execution is never counted twice. A frame
+// computed on its own has none of these, and neither has an older worker. The times
+// are the whole run in the worker, its decode call alone, the wait for more frames
+// while the card was free, and how long the first frame waited for the busy card. All of them
+// are read on the host's clock, not on the GPU.
+const executionTimes=['execution','decode','gather','backlog'];
+const executionColumns=k=>['execution'+k,'frames'+k,'computeRows'+k,...executionTimes.map(t=>t+k+'Ms')];
+for(let k=0;k<maxWorkerSlots;k++) Object.assign(count,{['execution'+k]:int(0xffffffff),['frames'+k]:int(64),['computeRows'+k]:int(4096),
+  ...Object.fromEntries(executionTimes.map(t=>[t+k+'Ms',num(0)]))});
 const table=(names,max)=>(v,at)=>{
   if(v===null||v===undefined) return null;
   if(typeof v!=='object'||Array.isArray(v)||!v.columns||typeof v.columns!=='object'||Array.isArray(v.columns)) fail(at);
@@ -136,7 +147,8 @@ const commonBatchColumns=['seq','pos','rows','startMs',
   'heldMs','replyQueueMs'];
 export const batchColumns=[...commonBatchColumns,
   // serviceMs includes the pipe to the worker.
-  ...Array.from({length:maxWorkerSlots},(_,i)=>['idle','queue','service','gpu'].map(k=>k+i+'Ms')).flat()];
+  ...Array.from({length:maxWorkerSlots},(_,i)=>['idle','queue','service','gpu'].map(k=>k+i+'Ms')).flat(),
+  ...Array.from({length:maxWorkerSlots},(_,i)=>executionColumns(i)).flat()];
 export const roundColumns=['batch','draft','accepted','committed','trimmed','ms','draftMs','targetMs','commitMs',
   'headMs','submitMs','waitMs','tailMs','syncMs','hashMs',
   // Sending the next draft before the reply: 0 none, 1 used, 2 discarded. Steps
@@ -394,7 +406,7 @@ export class RunRecorder {
     this.#reset();
   }
   #reset() {
-    this.batches=[];this.gpuMs=new Map();this.origin=performance.now();this.started=this.now();
+    this.batches=[];this.gpuMs=new Map();this.joined=new Map();this.origin=performance.now();this.started=this.now();
     this.shaders=[];this.graphs=new Map();this.omitted=0;this.omittedFrom=null;this.omittedThrough=0;
   }
   set(fields) {Object.assign(this.options,fields);}
@@ -438,6 +450,16 @@ export class RunRecorder {
       this.gpuMs.set(index+'/'+seq,Number(m[4]));
       return;
     }
+    // One line per run of the backend: first frame, frames, rows, then its times.
+    const joined=/^MOENET_GPU_BATCH (\d+) (\d+) (\d+)((?: \d+(?:\.\d+)?){4})$/.exec(line);
+    if(joined) {
+      const [first,frames,rows]=joined.slice(1,4).map(Number),times=joined[4].trim().split(' ').map(n=>round(Number(n)));
+      if(frames<2||frames>64) return;
+      if(!this.joined.has(index)) this.joined.set(index,new Map());
+      const execution={first,frames,rows,times};
+      for(let seq=first;seq<first+frames;seq++) this.joined.get(index).set(seq,execution);
+      return;
+    }
     const slice=/ WEIGHT_BYTES (\d+) CACHE_BYTES (\d+)$/.exec(line);
     if(slice&&this.gpus.has(index)) this.gpu(index,{weightBytes:Number(slice[1]),stateBytes:Number(slice[2])});
     const native=/^MOENET_GPU_MEMORY WEIGHTS (\d+) STATE (\d+) SCRATCH (\d+) /.exec(line);
@@ -469,6 +491,14 @@ export class RunRecorder {
       for(const [key,name] of [['idleMs','idle'],['queueMs','queue'],['serviceMs','service']])
         columns[name+i+'Ms']=samples.map(sample=>round(sample?.[key]));
       columns['gpu'+i+'Ms']=this.batches.map(b=>this.gpuMs.get(index+'/'+b.seq)??null);
+      const joined=this.joined.get(index);
+      if(joined) {
+        const names=executionColumns(i),values=this.batches.map(({seq})=>{
+          const x=joined.get(seq);
+          return x?[x.first,x.frames,x.rows,...(seq===x.first?x.times:x.times.map(()=>null))]:Array(names.length).fill(null);
+        });
+        names.forEach((name,n)=>{columns[name]=values.map(v=>v[n]);});
+      }
     });
     for(const name of Object.keys(columns)) if(columns[name].every(x=>x===null)&&!['seq','pos','rows'].includes(name)) delete columns[name];
     const logged=process.env.MOENET_GPU_SHADERS==='1';

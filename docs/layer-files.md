@@ -90,6 +90,23 @@ One worker site can use AMD, NVIDIA and Intel cards together. Select native work
 
 The coordinator's site always runs the first layers. The last ones run on the worker's site, or on the last of [several machines](more-machines.md).
 
+## All layers on one computer
+
+`run --alone` keeps a Nano session on the GPUs of the computer that runs the server. No other machine takes part, not even a connected one, and the session itself opens no network connection. It needs at least two GPUs and all 28 layer files with their spine in the server's model folder. The first card also holds the decoder and the draft model.
+
+```sh
+./moenet --server --bind 127.0.0.1 --port 18442 --profile mxfp4 --model-dir MODELS \
+  --backend native --coordinator-device Vulkan0,Vulkan1,Vulkan2
+./moenet run --alone --tokens 16384 --output-tokens 1024 --out report.json
+./moenet release alone
+```
+
+* The planner places whole layers by the same measured times and memory as for two sites. The layers stay loaded between requests, until `release alone` or five idle minutes. Rows, drafting, pipeline depth and `--return` work as usual.
+* On Linux, neighbouring native workers use [shared memory](mistral-5-flash.md#hand-over-between-local-cards) as in every other session. Elsewhere they use pipes.
+* You have to ask for it. Without `--alone` the server chooses among the connected machines as before.
+* The placement isn't changed between requests, and layers with [experts on a second card](resident-experts.md) aren't supported yet. The command refuses to start on a server with `--resident-experts` or a private placement.
+* The run report has one site and no links.
+
 ## Optional download
 
 `layers fetch` gets files from an HTTPS address that you choose. It is never used on its own. The names and hashes come from the release, so a file with other contents is refused wherever it came from.
