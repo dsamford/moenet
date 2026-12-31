@@ -64,6 +64,17 @@ Use matching native host and backend builds on the same machine. Owners and help
 
 For Flash, opt into resident pricing and set `split:true` on each measured direction. Keep local expert IPC enabled. The Flash site and coordinator negotiate pool support during cold placement. Unpriced automatic Flash retains its existing HIP capacity policy. On a mixed pool host, `MOENET_EXPERT_OVERLAP=1` enables mixer overlap only on supported CUDA and HIP workers. SYCL runs its own queue without that setting. Pool placement and mixer overlap are separate features. Compare runs with identical overlap settings.
 
+For a fresh Linux test directory, run the following commands from one checkout. The first build produces the host tools, CPU reference and HIP library. The others add the CUDA and SYCL libraries. Use the resulting directory for the isolated checks. Preserve the existing deployment and record the revision with each run. The Windows build supplies native CUDA. Linux is the mixed-vendor qualification target.
+
+```sh
+git rev-parse HEAD
+out=$(mktemp -d) &&
+bash runtime/backend/build-linux.sh "$out" &&
+bash runtime/backend/cuda/build-linux.sh "$out" &&
+bash runtime/backend/sycl/build-linux.sh "$out" &&
+"$out/moenet-segment-native" --devices
+```
+
 ## Enable a local Nano split
 
 1. Use `mxfp4` or `mxfp4-q8` with one file per layer. Build the native segment and all required libraries from this branch. Put the matching libraries alongside the segment. Other workers can keep their own whole layers.
