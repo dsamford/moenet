@@ -385,9 +385,9 @@ export function chooseNanoLayers(cards,cut,unit,vram,stages,previous,reserved) {
     const peak=(i,s,n)=>residentPeak(stages,i,s,n,terms[i]);
     return chooseLayers(cards,cut,unit,need,routed.length,peak,serial);
   }
-  const exact=stages?.plan?.exact;
-  const peak=exact?(i,s,n)=>residentPeak(stages,i,s,n):stages?.cost;
-  const result=chooseLayers(cards,cut,unit,vram,routed.length,peak,exact&&stages.cost);
+  const phased=stages?.plan?.exact||stages?.wholePhases;
+  const peak=phased?(i,s,n)=>residentPeak(stages,i,s,n):stages?.cost;
+  const result=chooseLayers(cards,cut,unit,vram,routed.length,peak,phased&&stages.cost);
   if(!result.counts&&stages?.split)
     result.counts=nanoSplitCuts({cards,stages,cut,vram,previous,reserved});
   return result;

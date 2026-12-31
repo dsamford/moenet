@@ -2,6 +2,7 @@
 // parts, their checks and the frames are Nano's. This is only the Flash session's
 // side of it: what to record, and how to exchange it after success or failure.
 import {performance} from 'node:perf_hooks';
+import {publicMoves} from './private-experts.mjs';
 import {askReport,frames,maxEcho,measureLink,packPart,publicError,readBody,readReportHeader,reportFrame,reportRounds,round} from './run-report.mjs';
 import {answerReport,ended,gatherReports,linkFields,reasonFor,reportMs,takePart} from './gpu-site.mjs';
 import {RunSampler,sampledCards,tcpCounters,tcpSince} from './run-sampler.mjs';
@@ -43,6 +44,7 @@ export function describeFlash(recorder,{config,plan,session,manifest,local,worke
       handoff:handovers[i],
       weightBytes:memory.weights+incoming.weights,stateBytes:memory.cache,
       scratchBytes:memory.scratch+incoming.scratch,loadMs:loadMs[i],
+      splits:publicMoves(plan.expertMoves.filter(m=>m.from===d.id)).map(m=>({...m,to:cardIndex(plan,m.to)})),
       ...(peer&&{moved:{to:cardIndex(plan,peer.device),layer:move.layer,firstExpert:move.firstExpert,weightBytes:peer.weights,scratchBytes:peer.scratch}})});
     recorder.process(pid);
     return {index,deviceId:g.deviceId,name:g.name};

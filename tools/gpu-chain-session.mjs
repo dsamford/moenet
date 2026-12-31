@@ -24,7 +24,7 @@ export function chainParts({layerCounts,boxes,devices}) {
 export const machineOf=(id,current,devices,format)=>({id,cards:devices.map((d,i)=>({...d,worker:current.workers[i]})),
   held:current.held,download:!current.cacheOnly&&!current.fixedLayers,rttMs:current.link?.rttMs,...current.speed,link:current.link?.class,format,tail:current.tail});
 
-export async function runChain({members,first,settings,options,relayed,coordinator,measure,deliver,run,beating,base,io:{put},log,idleMs,finished}) {
+export async function runChain({members,first,settings,options,privatePlacement,relayed,coordinator,measure,deliver,run,beating,base,io:{put},log,idleMs,finished}) {
   // `members` are {id, current} in chain order. Everything that one machine
   // decides in a two-machine session is decided once for all of them here.
   const ids=members.map(m=>m.id),boxes=members.map(m=>m.current.devices.map(d=>d.id));
@@ -53,7 +53,8 @@ export async function runChain({members,first,settings,options,relayed,coordinat
       machines:members.map(({id,current,format},i)=>machineOf(id,current,devices[i],format))};
   };
   async function place(reload) {
-    placement=chooseChain({...await plan(),spare:resident,previous:placement});
+    const snapshot={...await plan(),spare:resident};
+    placement=privatePlacement?await privatePlacement.chain(snapshot):chooseChain({...snapshot,previous:placement});
     if(reload) review={...review,to:placement.layerCounts};
     activeReturn=placement.returnMode;
     log('Placement '+ids.join(', ')+' '+JSON.stringify(publicNanoPlacement(placement)));
@@ -96,7 +97,8 @@ export async function runChain({members,first,settings,options,relayed,coordinat
     if(resident) channel.rebalance=async()=>{
       const start=performance.now();
       await cache.recheck?.();
-      review=reviewChain(await plan(),placement,memory);
+      const snapshot=await plan();
+      review=privatePlacement?{from:placement.layerCounts,to:placement.layerCounts,reload:false,reason:'keep'}:reviewChain(snapshot,placement,memory);
       if(activeReturn!==settings.returnMode&&settings.returnMode) Object.assign(review,{reload:true,reason:'return-mode'});
       await all((c,i)=>put(c.socket,{reload:review.reload,...onward(task,i)}));
       review.probeMs=performance.now()-start;

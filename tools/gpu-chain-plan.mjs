@@ -201,7 +201,7 @@ function largeOrders(coordinator,pool,{include,current,most,wantsHead,returnMode
             if(!machine.held.includes(end-1)) fetch++;
             if(fixed&&!fixed[i].fits(start,count)) continue;
             const elapsed=price?price.cost(i,start,count)+(fixed?.[i].ms??0):count*ms;
-            const load=price?.plan?.exact?residentPeak(price,i,start,count,fixed?.[i]):elapsed;
+            const load=price?.plan?.exact||price?.wholePhases?residentPeak(price,i,start,count,fixed?.[i]):elapsed;
             const cost=prefix.cost+elapsed,peak=Math.max(prefix.peak,load);
             const next={order:prefix.order,short:prefix.short+Math.max(0,need+(fixed?.[i].bytes??0)-room),cost,peak,
               first:balance?peak:cost,second:balance?cost:peak,fetch};
@@ -328,6 +328,10 @@ export function chooseChain({tokens,profile,outputCap=stageCap,rows,draftMode,po
 
   const found=[];
   let closest;
+  // Only the private price adapter can retry whole-layer near misses with
+  // same-host expert quotes. Preserve bounded, file-compatible orders from
+  // this search, including the selection, tail and GPU count constraints.
+  const retries=stages?.get(coordinator)?.wholePhases?[]:undefined;
   // With `spare`, keep a half-GiB cushion on every card if a split allows it.
   const results=new Map();
   function place(c) {
@@ -362,6 +366,11 @@ export function chooseChain({tokens,profile,outputCap=stageCap,rows,draftMode,po
     if(!counts&&less) return;
     if(!counts) {
       const short=devices.filter(d=>d.spareBytes<0),missing=total(short.map(d=>-d.spareBytes));
+      if(retries&&Number.isFinite(missing)) {
+        retries.push({missing,ids:chain.map(m=>m.id)});
+        retries.sort((a,b)=>a.missing-b.missing);
+        if(retries.length>8) retries.pop();
+      }
       if(!closest||missing<closest.missing) closest={missing,layerCounts:list,text:short.map(d=>(d.box?'machine '+d.machine:'coordinator')+' '+d.id+' short by '+(-d.spareBytes)+' bytes').join(', ')};
       return;
     }
@@ -393,9 +402,13 @@ export function chooseChain({tokens,profile,outputCap=stageCap,rows,draftMode,po
     best=Math.min(best,plan.roundMs);
   }
   if(!found.length&&pinned?.length) throw Error('Insufficient GPU memory, eligible workers or cached layers for fixed Nano expert placement');
-  if(!found.length) throw Error(closest?
-    'Insufficient GPU memory for '+tokens+' prompt and '+outputCap+' output tokens on '+(include.length?'any chain with the requested machines':'all ready machines')+'. Closest split '+closest.layerCounts.join('/')+': '+closest.text:
-    'No layer split fits the layer files of these machines. Let one of them download layers, without --cache-only');
+  if(!found.length) {
+    const error=Error(closest?
+      'Insufficient GPU memory for '+tokens+' prompt and '+outputCap+' output tokens on '+(include.length?'any chain with the requested machines':'all ready machines')+'. Closest split '+closest.layerCounts.join('/')+': '+closest.text:
+      'No layer split fits the layer files of these machines. Let one of them download layers, without --cache-only');
+    if(retries?.length) Object.defineProperty(error,'shortOrders',{value:retries.map(r=>r.ids)});
+    throw error;
+  }
   // First the output speed. Among chains that are nearly as fast, the prompt.
   const close=found.filter(p=>p.roundMs<=best*(1+worthwhile));
   let chosen=close.reduce((a,b)=>b.promptTokensPerSecond>a.promptTokensPerSecond*1.001||(Math.abs(b.promptTokensPerSecond/a.promptTokensPerSecond-1)<=.001&&b.roundMs<a.roundMs)?b:a);
