@@ -39,10 +39,10 @@ try {
   if ($writing) {
     [Console]::OpenStandardInput().CopyTo($stream)
     $stream.Flush($true)
-  } else {
-    if ($stream.Length -gt ${maxBytes}) { throw 'size' }
-    $stream.CopyTo([Console]::OpenStandardOutput())
+    $stream.Position=0
   }
+  if ($stream.Length -gt ${maxBytes}) { throw 'size' }
+  $stream.CopyTo([Console]::OpenStandardOutput())
   $ok=$true
 } finally {
   $stream.Dispose()
@@ -85,8 +85,11 @@ export function writeListFile(file,text) {
   let created=false;
   try {
     if(process.platform==='win32') {
-      windows(temp,data);
+      // Verify the bytes returned from the same protected handle before
+      // replacing a list that may contain the owner's only copy of the key.
+      const stored=windows(temp,data);
       created=true;
+      if(!stored.equals(data)) throw winAccess();
     } else {
       const fd=openSync(temp,'wx',0o600);
       created=true;
