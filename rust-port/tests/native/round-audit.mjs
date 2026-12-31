@@ -63,13 +63,24 @@ export function audit(plan, result, log) {
   const routes=[3,4,5,7,8,9,10,12,13,14,15,17,18,19,20,22,23,24,25,27,28,29,30,32,33,34,36,37];
   const offloaded=new Set();
   let endOfLast=0;
-  for(const [i,{first,end}] of planned.entries()){
+  for(const [i,{first,end,residual_only=false,network="lan",link_format,feature_format}] of planned.entries()){
     const r=replies[i];
+    assert.equal(typeof residual_only,'boolean');
+    assert(['lan','wan'].includes(network));
+    const wan=network==='wan';
+    const link=link_format===undefined?(wan?'int8':'float32'):link_format;
+    const features=feature_format===undefined?(wan&&!residual_only?'int8':'float32'):feature_format;
+    assert([link,features].every(f=>f==='int8'||f==='float32'));
+    assert(!(residual_only && features==='int8'));
+    assert.equal(r.link_format===undefined?'float32':r.link_format,link,'wrong link format');
+    assert.equal(r.feature_format===undefined?'float32':r.feature_format,features,'wrong feature format');
+    assert.equal(r.residual_only===undefined?false:r.residual_only,residual_only,'wrong remote readout mode');
+    assert(!residual_only || s?.drafter!=='dflash2','DFlash2 requires all trained readouts');
     assert(family==='nano' && tile===16 && routes.includes(first) && (end===38||routes.includes(end)));
     assert(first>=endOfLast && first<end && stages.some(s=>s.first<=first && end<=s.end));
     endOfLast=end;
     assert(r.first===first && r.end===end && r.retained===result.last_input_exclusive);
-    const taps=[3,12,22,32].map(b=>first<=b && b<end);
+    const taps=[3,12,22,32].map(b=>!residual_only && first<=b && b<end);
     const mask=taps.reduce((m,live,k)=>live ? m|(1<<k) : m,0);
     assert.equal(r.tap_mask,mask);
     assert(integer(r.depth) && r.depth<=128 && r.depth<=(result.pipeline??1));
@@ -78,7 +89,9 @@ export function audit(plan, result, log) {
     assert(Number.isSafeInteger(r.discarded)&&r.discarded>=0&&r.discarded<=7);
     assert.equal(r.rewound+r.discarded,result.speculation?.rewound??0);
     assert.equal(r.rows,r.retained+r.rewound+r.discarded);
-    assert.equal(r.feature_bytes,r.rows*3072*4*taps.filter(Boolean).length);
+    assert.equal(r.feature_bytes,r.rows*(features==='int8'?3456:12288)*taps.filter(Boolean).length);
+    if(link==='int8'||features==='int8'||r.residual_bytes_each_way!==undefined)
+      assert.equal(r.residual_bytes_each_way,r.rows*(link==='int8'?10368:36864));
     for(let b=first;b<end;b++)offloaded.add(b);
   }
   const records=log.trim().split(/\r?\n/);

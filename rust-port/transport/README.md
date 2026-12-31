@@ -66,7 +66,8 @@ Replace the example values with actual credentials, pins and absolute local path
   "ca": "/private/ca.pem",
   "cert": "/private/worker.pem",
   "key": "/private/worker.key",
-  "timeout_ms": 180000,
+  "timeout_ms": 30000,
+  "establishment_timeout_ms": 180000,
   "handshake_ms": 3000,
   "shutdown_ms": 30000,
   "heartbeat_ms": 5000,
@@ -94,12 +95,15 @@ For two Rust transports wrapping a controller stream, set `"protocol":"moenet-ch
 
 | Field | Bounds and default | Meaning |
 |---|---|---|
-| `timeout_ms` | Required, 1–600000 | Overall establishment deadline and subsequent idle budget. Version 2 needs at least 3 ms. |
+| `timeout_ms` | Required, 1–600000 | Idle and delivery budget after admission. Version 2 needs at least 3 ms. |
+| `establishment_timeout_ms` | Optional, 1–600000, defaults to `timeout_ms` | Overall time to establish an authorized session. Covers waiting for a peer or connecting, TLS and admission. |
 | `handshake_ms` | 1–10000, default 3000 | Per-candidate TLS and admission deadline inside the overall budget. |
 | `shutdown_ms` | 1–60000, default 30000 | Grace for child completion and cleanup. |
 | `heartbeat_ms` | Version 2 only, 1 through floor(`timeout_ms` / 3) | Defaults to the smaller of 5000 ms and floor(`timeout_ms` / 3). |
 
 The listener processes up to eight pending candidates concurrently. A failed, incomplete or unauthorized connection does not take the session slot. The overall establishment deadline is fixed. Only one authorized connection can launch the worker.
+
+For a coordinator that loads weights before dialing, give the listener enough time to cover that startup. The example allows three minutes for establishment and 30 seconds of inactivity after admission. The dialer has its own establishment budget. Neither budget changes the heartbeat cadence or extends the per-candidate TLS handshake. Once admitted, worker loading is covered by the coordinator's separate readiness timeout. Omitting `establishment_timeout_ms` retains the previous behavior on both ends. The field is local to the updated transport and does not change the wire format.
 
 The supervisor monitors worker exit while forwarding data. It reports a crash and withholds a clean end-of-stream until the worker exits successfully. On link failure it closes the worker input and drains its output while allowing a pending batch to finish. On Unix, when at least 25 seconds of grace remain after a link error, it allows five seconds for ordinary EOF before requesting shutdown with SIGTERM. This leaves at least 20 seconds to drain active GPU work. With a shorter allowance or on Windows, it waits for the applicable deadline after EOF. Only an unresponsive worker exceeding its grace is forcibly terminated and reaped.
 

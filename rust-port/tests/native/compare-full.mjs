@@ -23,10 +23,11 @@ export function firstLoader(spec,i){
 }
 // One complete CUDA allocation, segment and native path record per block.
 // A requested policy and a matching digest alone cannot attest dispatch.
-export function dispatched(log,spec,count,checkOrder=false){
+export function dispatched(log,spec,count,checkOrder=false,launches){
   const {arch,path,index,product}=spec.reference;
   const blocks=log.trim().split(/^loading_block,/m);
   assert.equal(blocks.length,count+1,'Missing block diagnostics');
+  if(launches)assert.equal(launches.blockTotals.length,count);
   let total=0;
   for(let i=0;i<count;i++){
     const lines=blocks[i+1].split(/\r?\n/);
@@ -49,6 +50,7 @@ export function dispatched(log,spec,count,checkOrder=false){
     const fields=seg[0].split(',');
     assert.deepEqual(fields.slice(1,4),[String(i),String(i),'dispatches']);
     assert.match(fields[4],/^[1-9]\d*$/);
+    if(launches)assert.equal(Number(fields[4]),launches.blockTotals[i],'Rust launch accounting disagrees with device log');
     if(auto&&matrix){
       const tiles=records('cuda_tiles');
       assert.equal(tiles.length,1);
@@ -75,6 +77,71 @@ const median=v=>{
   const sorted=v.slice().sort((a,b)=>a-b);
   return (sorted[Math.floor(v.length/2)]+sorted[Math.floor((v.length-1)/2)])/2;
 };
+
+function compareTile(spec){
+  const tile=spec.tile===undefined?16:spec.tile;
+  assert([1,4,8,16].includes(tile),'Expected comparison tile 1, 4, 8 or 16');
+  return tile;
+}
+
+// The native fork has no dispatch counter. Keep the Rust pass deltas
+// separate from initial packing and the additional verification replay.
+export function launchStats(blocks,spec,preflight){
+  const tile=compareTile(spec);
+  if(preflight.tile===undefined){
+    assert(spec.tile===undefined&&blocks.every(b=>b.setup_dispatches===undefined&&
+      b.decode_dispatches===undefined&&b.replay_dispatches===undefined),
+      'Missing comparison tile or incomplete launch trace');
+    return undefined; // archived 16-row traces predate per-pass instrumentation
+  }
+  assert.equal(preflight.tile,tile,'Unexpected comparison tile');
+  const rows=preflight.tokens.length, steps=Math.ceil(rows/tile);
+  const passes=spec.repeats+1, decode=Array(passes).fill(0);
+  const sweep=spec.fusion_sweep===true;
+  const arms=[1,4,8,16].map(tile=>({tile,steps:Math.ceil(rows/tile),
+    ns:Array.from({length:7},()=>[0,0,0]),dispatches:[0,0]}));
+  let setup=0,replay=0;
+  const blockTotals=blocks.map(b=>{
+    const {setup_dispatches:a,decode_dispatches:d,replay_dispatches:r}=b;
+    assert(Number.isSafeInteger(a)&&a>=0&&Number.isSafeInteger(r)&&r>=steps);
+    assert(Array.isArray(d)&&d.length===passes);
+    setup+=a;replay+=r;
+    for(const [i,n] of d.entries()){
+      assert(Number.isSafeInteger(n)&&n>=steps);
+      decode[i]+=n;
+    }
+    const extra=b.fusion_sweep??[];
+    assert(Array.isArray(extra)&&extra.length===(sweep?4:0),'missing or extra fusion sweep');
+    let checked=0;
+    for(const [k,{tile,ns,dispatches}] of extra.entries()){
+      const arm=arms[k];
+      assert.equal(tile,arm.tile);
+      assert.equal(ns.length,7);
+      assert.equal(dispatches.length,7);
+      for(const [round,pair] of dispatches.entries()){
+        assert(Array.isArray(pair)&&pair.length===2&&pair.every(n=>Number.isSafeInteger(n)&&n>=arm.steps));
+        assert.deepEqual(pair,dispatches[0],'unstable launch schedule');
+        assert(pair[0]<=pair[1],'more fused launches than standalone');
+        const clock=ns[round];
+        assert(Array.isArray(clock)&&clock.length===3&&clock.every(n=>Number.isSafeInteger(n)&&n>0));
+        for(const [index,t] of clock.entries())arm.ns[round][index]+=t;
+        checked+=pair[0]+pair[1];
+      }
+      for(const [index,n] of dispatches[0].entries())arm.dispatches[index]+=n;
+    }
+    return d.reduce((sum,n)=>sum+n,a+r+checked);
+  });
+  const total=blockTotals.reduce((a,b)=>a+b,0);
+  assert(Number.isSafeInteger(total)&&total>0);
+  return {tile,rows,stepsPerPass:steps,passes,warmPasses:spec.repeats,
+    setup,decode,replay,total,blockTotals,
+    warmMedianPerStep:median(decode.slice(1))/steps,
+    ...(sweep?{fusion:arms.map(({tile,steps,dispatches,ns})=>({
+      tile,steps,order:['fused','standalone','fork'],launchesPerStep:dispatches.map(n=>n/steps),
+      warmMedianMsPerStep:[0,1,2].map(i=>median(ns.slice(1).map(pair=>pair[i]))/1e6/steps),
+      warmMsPerStep:ns.slice(1).map(pair=>pair.map(t=>t/1e6/steps)),
+    }))}:{})};
+}
 
 // Each column is one engine's time through all blocks. Sum matching
 // rounds before computing medians. Loading, rollback and readout are
@@ -136,7 +203,8 @@ export function summarize(trace,spec,logits){
   const ns=Array.from({length:spec.repeats+1},(_,i)=>[0,1].map(j=>
     blocks.reduce((s,b)=>s+b.decode_ns[i][j],0)));
   const pairedMs=ns.map(pair=>pair.map(t=>t/1e6));
-  return {end,pairedMs,warmMedianMs:[0,1].map(j=>median(ns.slice(1).map(r=>r[j]))/1e6),
+  const launches=launchStats(blocks,spec,preflight);
+  return {end,pairedMs,launches,warmMedianMs:[0,1].map(j=>median(ns.slice(1).map(r=>r[j]))/1e6),
     meanNll:n>1?nll/(n-1):null,perplexity:n>1?Math.exp(nll/(n-1)):null};
 }
 function snapshot(){
@@ -169,6 +237,7 @@ if(process.argv[1]&&resolve(process.argv[1])===fileURLToPath(import.meta.url)){
   mkdirSync(resolve(dir,'..'),{recursive:true});mkdirSync(dir,{mode:0o700});
   const path=name=>join(dir,name);
   const spec=JSON.parse(readFileSync(plan,'utf8').replace(/^\uFEFF/,''));
+  compareTile(spec);
   const flash=spec.family==='flash';
   assert(flash||spec.family==='nano');
   assert.deepEqual(spec.shards.map(x=>x.sha256),(flash?flashFiles.slice(0,3):[gpuModel('mxfp4')]).map(x=>x.sha256));
@@ -221,8 +290,8 @@ if(process.argv[1]&&resolve(process.argv[1])===fileURLToPath(import.meta.url)){
   assert.equal(report.library,hash(readFileSync(spec.reference.library)));
   assert.deepEqual(report.gpu.identity,report.gpuAfter.identity);
   Object.assign(report,summarize(trace,spec,readFileSync(path('logits.f32'))));
-  report.dispatches=dispatched(readFileSync(path('worker.log'),'utf8'),spec,report.end.verified_blocks,true);
+  report.dispatches=dispatched(readFileSync(path('worker.log'),'utf8'),spec,report.end.verified_blocks,true,report.launches);
   report.complete=true;save();
-  console.log(JSON.stringify({end:report.end,quiet:report.quiet,decodeMs:report.pairedMs}));
+  console.log(JSON.stringify({end:report.end,quiet:report.quiet,decodeMs:report.pairedMs,launches:report.launches}));
   if(!report.quiet.qualified&&!options.includes('--allow-loaded'))process.exitCode=2;
 }

@@ -95,12 +95,12 @@ fn replies(
         r.read_exact(&mut h[1..])
             .map_err(|_| "short remote frame")?;
         let [magic, seq, first, packed] = fields(&h);
-        let (pos, rows) = match magic {
+        let (pos, rows) = match c.canonical_magic(magic)? {
             0x3147534d => (packed >> 16, packed & 65535),
             0x3247534d => (packed >> 6, (packed & 63) + 1),
             _ => return Err("unexpected remote response".into()),
         };
-        if first != c.first || wire::msg(seq, first, pos, rows)? != h {
+        if first != c.first || c.header(seq, pos, rows)? != h {
             return Err("wrong remote stream".into());
         }
         let mut b = vec![0; c.reply_size(rows)?];
@@ -115,7 +115,10 @@ pub(super) fn fields<const N: usize>(b: &[u8]) -> [u32; N] {
 }
 impl Pipe {
     fn start(child: Child, c: Contract, timeout: Duration) -> Result<Self> {
-        let (tx, rx) = sync_channel::<Vec<u8>>(1);
+        // One coordinator call can emit at most 16 frames. Permit a
+        // replacement after each reply even while the first write drains.
+        // Session limits outstanding frames to the negotiated depth.
+        let (tx, rx) = sync_channel::<Vec<u8>>(16);
         let (send, replies_rx) = sync_channel(2);
         let mut pipe = Self {
             child,

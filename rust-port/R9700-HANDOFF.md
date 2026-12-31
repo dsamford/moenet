@@ -4,10 +4,30 @@
 
 Use a clean worktree at the published Rust commit. Follow [the end-to-end qualification plan](NATIVE-ROUND.md) for column-parallel projections, drafting and sampling. Use the existing fork only as a separate process. The Rust tree before the patch is identical at `ae7f8fd`, `da5ac22` and `03ee533` (tree `2eebd3049ecf6e7261129f73049c135bdcd01ec4`). Preserve the clean integrated worker for a separate comparison. Record the source commit and any patch hash, HIP compiler, driver, device PCI identity, power limit, model digests and load with each result. Keep the Windows registration service and active workers unchanged.
 
+## Next R9700 runs
+
+The lab reports that at `2ea5783` staged, unset and auto used zero direct bytes, with matching Nano tokens, logits, reset and rollback in both layouts. Those runs did not cover Flash or a remote drafter. Keep the separate vocabulary fixture allocation fix and mapped-host work in the lab branch. The [fusion patch](KERNEL-FUSION.md) touches only a test constructor in `split.rs`. Its HIP kernels are opt-in.
+
+1. On a free card, in a fresh ROCm 10.1.0 build, run the native differential first. Set `MOENET_TEST_BACKEND=hip` and `MOENET_TEST_DEVICE=0`. Use `cargo +1.97.1 test --locked --release --manifest-path rust-port/device/Cargo.toml --features hip,qualification --bin moenet-gpu -- --ignored --exact stage::graph::fusion_tests::native_fusion_exact --nocapture`. Confirm one selected test. Run the vocabulary test after incorporating the allocation fix.
+2. Start a fresh process with `MOENET_FUSION=off`, then `residual`, then `all`. Hold `MOENET_GFX1201`, weights, clocks, cache and transfer mode fixed. Check all stage output bits, reset, rewind, prefix and decode hashes, and actual dispatch counts. Test 1, 4, 8 and 16 rows on Nano and Flash. Repeat at 128 and 512 before broadening use. Keep the same fusion profile on both sides of every split comparison.
+3. For [distributed Nano](DISTRIBUTED-DFLASH2.md), compare the pinned float32 control, features-only INT8, then both INT8 on loopback before a simulated 42 ms link. Record traffic in both directions, acceptance, rejected rows, timing and the quality check separately. Use one contiguous interval per site. Leave direct HIP access disabled.
+
+### Three exchanges per routed block
+
+Proceed through the single-block and seven-block experiments only, on a separate opt-in HIP branch. The lab owns the layout and mapped transfers. Keep the existing exact staged path. At 29–30 µs per bidirectional exchange, 100 exchanges would cost about 2.9–3.0 ms before overlap. The projected 65–74 tokens/s also assumes a split head and launch improvements. The seven-block test cannot establish that output rate.
+
+Use recorded routed inputs and split channels within every expert. Compare the mixer, latent sum before the norm, FFN contribution and final residual on each card. Fix the accumulation order. Require identical repeat bytes and agreement between cards on all replicated residuals, router IDs and weights. Record errors versus the single-card control separately. Run the existing cancellation and missing-copy checks before real hardware. Time the complete queue through the final wait, including all exchanges. Recheck the 5.6 ms one-card control under matched load. Rotate order and report individual runs and medians for blocks 3–9 with four rows.
+
+* At or below 4.0 ms, present the evidence for a whole-model decision.
+* Above 4.5 ms, stop and keep whole layers.
+* In between, profile both queues and exchanges before deciding.
+
+Do not promote changed FP32 addition order without a Rust-specific paired 840-question run with a 95% lower confidence bound strictly above −2 percentage points. Keep the original exact mode selectable. CUDA requires separate exchange measurements and thresholds.
+
 ## Test order for this revision
 
 1. Use the exact published SHA and ROCm 10.1.0. Keep ordinary sessions staged. Before a card run, follow [HIP fault and cancellation checks](HIP-SAFETY.md) and the [pinned TLS and DFlash2 loopback](DISTRIBUTED-DFLASH2.md#before-reserving-cards). Update the CPU simulator for the private peer verifier. Require a healthy 500 ms job to complete before cancellation and reject each of the six intentionally dropped peer transfers. Use only the simulator for destructive failure tests.
-2. On a reserved card run the five kernel tests below. Separate the 1–8-row Q8_0 vocabulary results from larger batches. Run the exact prefix and rollback audits on Nano and Flash before any performance decision. Keep the new kernel flags opt-in. Do not promote an all-kernel profile from block-only evidence.
+2. On a reserved card run the four baseline kernel tests below. Run the short vocabulary test separately on the lab's labeled fixture fix. Separate the 1–8-row Q8_0 vocabulary results from larger batches. Run the exact prefix and rollback audits on Nano and Flash before any performance decision. Keep the new kernel flags opt-in. Do not promote an all-kernel profile from block-only evidence.
 3. Reserve a pair separately for the isolated transfer check. Model runs stay staged. Compare whole layers and column splits, then [distributed DFlash2](DISTRIBUTED-DFLASH2.md) on pinned loopback before the simulated link. Include different layer cuts, a prompt with rejections, greedy and seeded generation, and a no-draft baseline. Use the existing Flash MTP control.
 4. The two-card lab owns the proposed [mapped-host exchange benchmark and bit-exact copy PR](R9700-EXCHANGE.md). There is no competing mapped implementation in this revision. Keep the three-exchange arithmetic experiment separate.
 
@@ -61,10 +81,18 @@ cargo +1.97.1 test --release --locked --manifest-path rust-port/accelerator/Carg
 worker="$CARGO_TARGET_DIR/release/moenet-gpu"
 "$worker" probe hip 0
 MOENET_TEST_DEVICE=0 cargo +1.97.1 test --release --locked --manifest-path "$d" \
-  --features hip,qualification --bin moenet-gpu -- gfx1201 --ignored --test-threads=1 --nocapture
+  --features hip,qualification --bin moenet-gpu -- gfx1201 --ignored --skip gfx1201_short_vocabulary --test-threads=1 --nocapture
 ```
 
-Five physical tests compare packed bytes, guards, matrix results, stable picks including one million ties, routing, causal tails, recurrent states and readout. Always require exact same-card results. Reserve at least 4 GiB of free VRAM for the tests. The new `gfx1201_short_vocabulary` test uses two complete synthetic heads at a time, one original and one packed. For both K=3072 and K=5632 it compares all 262,144 logits for every width from 1 through 8 against `quant_project`, checks inactive rows and alternates the two packed projections over six timed trials. Each `gfx1201_vocab` line reports mean microseconds per launch for four warm launches with a final queue drain. The head alone reads 816 MiB for Nano or 1,496 MiB for Flash per pass.
+After applying the lab's separate allocation fix to its own branch, record both SHAs and use a fresh target directory for the fifth test. Keep the clean control unchanged.
+
+```sh
+MOENET_TEST_DEVICE=0 cargo +1.97.1 test --release --locked --manifest-path "$d" \
+  --features hip,qualification --bin moenet-gpu -- --ignored --exact \
+  driver::r9700_dense_tests::gfx1201_short_vocabulary --nocapture
+```
+
+Together the five physical tests compare packed bytes, guards, matrix results, stable picks including one million ties, routing, causal tails, recurrent states and readout. Always require exact same-card results. Reserve at least 4 GiB of free VRAM for the tests. The new `gfx1201_short_vocabulary` test uses two complete synthetic heads at a time, one original and one packed. For both K=3072 and K=5632 it compares all 262,144 logits for every width from 1 through 8 against `quant_project`, checks inactive rows and alternates the two packed projections over six timed trials. Each `gfx1201_vocab` line reports mean microseconds per launch for four warm launches with a final queue drain. The head alone reads 816 MiB for Nano or 1,496 MiB for Flash per pass.
 
 Follow with full-model GPU generation using the same pinned inputs, draft, seed and sampling options. Compare `vocab` against `vocab,short`, then `all` against `all,short`. Require identical audited logits, tokens, accepted guesses and rollback results. Keep this path opt-in until the full-model checks and quiet timings pass. The local segment runner uses a CPU head and cannot measure this change.
 

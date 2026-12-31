@@ -220,6 +220,7 @@ fn native_resident_experts() -> Result<()> {
         taps: None,
         ggml: false,
         dispatches: 0,
+        fusion: Default::default(),
         matrix: false,
     };
     for kind in [8, 39, 1] {
