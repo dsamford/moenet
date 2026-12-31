@@ -4,7 +4,7 @@ import {routed} from '../runtime/wan/network.mjs';
 import {flashRouted} from '../runtime/wan/flash-model.mjs';
 import {compileResidentPlan} from '../tools/resident-planner.mjs';
 import {exactExpertBytes,exactLayout} from '../runtime/wan/resident-exact.mjs';
-import {residentStages} from '../runtime/wan/resident-experts.mjs';
+import {residentPrices,residentStages,validateExpertPlan} from '../runtime/wan/resident-experts.mjs';
 import {nanoSplits} from '../runtime/wan/nano-split-layout.mjs';
 import {planFlashDistributed} from '../runtime/wan/flash-placement.mjs';
 import {flashSession} from '../runtime/wan/flash-chain.mjs';
@@ -35,7 +35,7 @@ function profile(model,rotate,layers) {
     batches:[{phase,rows,count,rolledBackRows:0}],blocks};
 }
 
-function layout(model,baseByDevice,edges,{fixed,shortOwner,backend='hip',spare={},diagnostics}={}) {
+function layout(model,baseByDevice,edges,{fixed,shortOwner,backend='hip',spare={},diagnostics,prepare}={}) {
   // Memory-bound at 20 us per distinct expert. Eight jobs per active
   // expert transfer in 1 us. The common outgoing tensor adds < 0.5 us.
   const memoryGBps=exactExpertBytes(model)/(20*1000),latent=model==='nano'?768:1536;
@@ -49,6 +49,7 @@ function layout(model,baseByDevice,edges,{fixed,shortOwner,backend='hip',spare={
   const layers=Math.max(2,...edges.map(([from])=>from+1));
   const plan=compileResidentPlan(model,{modelSha256,cards:prices,links,
     exact:{maxExperts:256,maxHelpers:1,fixed}},[profile(model,!fixed,layers)]);
+  prepare?.(plan,cards);
   const result=exactLayout({model,cards,plan,diagnostics});
   assert.equal(result.fits,true);
   return result;
@@ -217,6 +218,28 @@ for(const model of ['nano','flash']) {
     const r=layout(model,[0,0],[[1,0]]);
     assert.equal(r.moves.length,0);
     assert.deepEqual(r.serviceDeltaUs,[0,0]);
+  });
+
+  test(model+' charges fixed prefill service before sharing an exact helper, with the copy separate',()=>{
+    let stages;
+    const run=overhead=>layout(model,[0,0],[[1,0]],{prepare(plan,cards) {
+      for(const [i,c] of plan.cards.entries()) {
+        c.us.fill(200);
+        c.prefillUs=[...c.us];
+        c.fixedUs=i?15:25;
+        c.prefillFixedUs=i?130:overhead;
+      }
+      plan.links=[{site,from:id(0),to:id(1),us:40,prefillUs:20}];
+      stages=residentStages(validateExpertPlan(plan,model),cards,model);
+    }});
+    assert.equal(run(0).moves.length,1);
+    // The second card takes 330 us plus a 20 us handoff. At 350 us
+    // of its own work, the first card has no room left to help.
+    const full=run(150);
+    assert.deepEqual(full.moves,[]);
+    assert.deepEqual(residentPrices(stages,[1,1],full),{
+      expertCostMs:[.225,.255],expertPrefillMs:[.35,.35],expertServiceMs:[.35,.33]
+    });
   });
 
   test(model+' still permits a busy helper when the layer cannot otherwise fit',()=>{

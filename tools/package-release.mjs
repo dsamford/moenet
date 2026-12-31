@@ -22,7 +22,7 @@ for(const name of ['tools/brief-renderer.mjs','tools/compliant-handover.mjs','to
   'runtime/wan/wan-cost.hpp','runtime/wan/wan-cost.mjs',
   'tools/expert-report.mjs','tools/expert-totals.mjs','docs/expert-coordinator.md',
   'runtime/wan/resident-experts.mjs','tools/resident-planner.mjs','tools/resident-demand.mjs',
-  'runtime/wan/phase-costs.mjs','runtime/wan/phase-samples.mjs',
+  'runtime/wan/phase-costs.mjs','runtime/wan/phase-samples.mjs','runtime/wan/automatic-costs.mjs',
   'runtime/wan/nano-split.mjs','runtime/wan/nano-split-layout.mjs','runtime/wan/expert-pool.mjs',
   'runtime/wan/flash-pools.mjs', 'runtime/wan/resident-exact.mjs', 'tools/resident-exact.mjs',
   'runtime/wan/hierarchical-placement.mjs',
@@ -40,7 +40,7 @@ for(const name of ['tools/brief-renderer.mjs','tools/compliant-handover.mjs','to
   'tools/cuda-lab/verify.mjs','tools/cuda-lab/compare.mjs',
   'runtime/wan/gpu-discovery.mjs','runtime/wan/elastic-placement.mjs','runtime/wan/elastic-pool.mjs','runtime/wan/resident-memory.mjs','runtime/wan/gpu-native.mjs','runtime/wan/gpu-cards.mjs','runtime/wan/gpu-selftest.mjs','runtime/backend/moenet_backend.h','runtime/backend/build-linux.sh','runtime/backend/linux.Dockerfile','runtime/backend/sycl/build-linux.sh','runtime/backend/sycl/linux.Dockerfile','docs/native-sycl.md','runtime/backend/cuda/build.ps1','runtime/backend/cuda/build.sh','runtime/backend/cuda/build-linux.sh','docs/native-backends.md','docs/native-windows.md','docs/macos-worker.md','tools/package-macos.mjs','runtime/backend/build-macos.sh','runtime/wan/gpu-list.mjs','docs/mi50.md','runtime/wan/gpu-cards.mjs',
   'tools/gpu-replay.mjs','tools/gpu-replay-compare.mjs','tools/gpu-telemetry.mjs','tools/gpu-report.mjs','runtime/wan/run-report.mjs','runtime/wan/link-class.mjs','runtime/wan/link-format.mjs','runtime/wan/run-sampler.mjs','tools/gpu-draft-opportunities.mjs','docs/gpu-depth-experiments.md','docs/gpu-telemetry.md',
-  'runtime/wan/wan-depth.hpp','runtime/wan/wan-depth.mjs','runtime/wan/gpu-model.mjs','runtime/wan/lanes.mjs','docs/mixed-gpu-placement.md','docs/elastic-host.md','docs/layer-files.md','tools/gpu-cli.mjs','runtime/wan/gpu-transfer.mjs','tools/gpu-sites.mjs','tools/gpu-plan.mjs','tools/gpu-chain-plan.mjs','tools/gpu-chain-session.mjs','tools/gpu-peer-links.mjs','tools/gpu-layers.mjs','runtime/wan/heartbeat.mjs','runtime/wan/peer-link.mjs','docs/more-machines.md','tools/link-check.mjs','runtime/wan/layer-files.mjs','runtime/wan/layer-hashes.mjs',
+  'runtime/wan/wan-depth.hpp','runtime/wan/wan-depth.mjs','runtime/wan/gpu-model.mjs','runtime/wan/lanes.mjs','docs/mixed-gpu-placement.md','docs/elastic-host.md','docs/layer-files.md','tools/gpu-cli.mjs','runtime/wan/gpu-transfer.mjs','tools/gpu-sites.mjs','tools/gpu-plan.mjs','tools/gpu-chain-plan.mjs','tools/gpu-chain-session.mjs','tools/gpu-peer-links.mjs','tools/gpu-layers.mjs','runtime/wan/heartbeat.mjs','runtime/wan/peer-link.mjs','docs/more-machines.md','docs/fetch-models.md','tools/gpu-share.mjs','runtime/wan/model-share.mjs','tools/link-check.mjs','runtime/wan/layer-files.mjs','runtime/wan/layer-hashes.mjs',
   'examples/gpu-linux.json','examples/gpu-windows.json','examples/gpu-linux-2gpu.json','examples/gpu-windows-2gpu.json']) {
   if(!paths.includes(name)) throw Error('Missing release file '+name);
 }
