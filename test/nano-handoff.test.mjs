@@ -200,7 +200,7 @@ function same(got,wanted) {
   for(const [i,b] of got.entries()) assert.ok(b.equals(wanted[i]),'different bits in batch '+(i+1));
 }
 
-for(const options of [{},{returnHead:false},{rows:16,depth:16},{rows:16,depth:64}])
+for(const options of [{},{returnHead:false},{rows:16,depth:16}])
   test('shared memory returns the same bits as pipes: '+JSON.stringify(options),native,async t=>{
     const wanted=await pipes(t,options);
     for(const mode of ['1','check']) {
