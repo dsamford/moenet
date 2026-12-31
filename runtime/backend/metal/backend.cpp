@@ -103,7 +103,7 @@ struct mnb_device {
     uint32_t batches = 0;
     uint32_t fewest = 8;  // rows of the smallest tensor operation in use: 8 or 16
     bool profile = false;
-    bool awake = true;  // keep the GPU busy in short pauses
+    mmt::engine::awake awake = mmt::engine::awake::mains;  // keep the GPU busy in short pauses
     int threads = 1;
     uint64_t max_alloc = 0;
     std::map<std::string, std::pair<double, uint64_t>> times;
@@ -1292,7 +1292,7 @@ int mnb_open(const mnb_open_options *options, mnb_device **device) {
         for (const auto &kv : parse_options(o.options)) {
             if (kv.first == "max_alloc") dev->max_alloc = std::min<uint64_t>(dev->max_alloc, std::stoull(kv.second));
             else if (kv.first == "profile") dev->profile = kv.second != "0";
-            else if (kv.first == "awake") dev->awake = kv.second != "0";
+            else if (kv.first == "awake") dev->awake = kv.second == "0" ? mmt::engine::awake::never : mmt::engine::awake::always;
             else if (kv.first == "kernels" && (kv.second == "measure" || kv.second == "change")) {
                 if (list.same && list.paths.size() > 1) dev->kernels = kv.second == "change" ? mnb_device::change : mnb_device::measure;
                 else std::fprintf(stderr, "MOENET_GPU_KERNELS fixed %s: %s\n", dev->path.c_str(),

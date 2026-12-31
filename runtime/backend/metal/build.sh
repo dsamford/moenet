@@ -22,5 +22,5 @@ if [ -d "$headers" ]; then set -- "$@" -nostdinc++ -isystem "$headers"; fi
 "$cxx" "$@" -c "$here/backend.cpp" -o "$tmp/backend.o"
 "$cxx" "$@" -fobjc-arc -I"$tmp" -c "$here/engine_metal.mm" -o "$tmp/engine.o"
 "$cxx" -dynamiclib -mmacosx-version-min=14.0 -install_name @rpath/libmoenet_metal.dylib "$tmp/backend.o" "$tmp/engine.o" \
-    -framework Metal -framework Foundation -o "$out/libmoenet_metal.dylib"
+    -framework Metal -framework Foundation -framework IOKit -o "$out/libmoenet_metal.dylib"
 echo "built $out/libmoenet_metal.dylib"

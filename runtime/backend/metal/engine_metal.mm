@@ -1,6 +1,7 @@
 // The engine of engine.hpp with Metal. Automatic reference counting; the shaders are compiled by macOS when the device is
 // opened, so building needs only the Command Line Tools. SPDX-License-Identifier: MIT
 #import <Foundation/Foundation.h>
+#import <IOKit/ps/IOPowerSources.h>
 #import <Metal/Metal.h>
 
 #include "engine.hpp"
@@ -8,6 +9,7 @@
 #include <algorithm>
 #include <chrono>
 #include <condition_variable>
+#include <cstdio>
 #include <cstring>
 #include <iterator>
 #include <map>
@@ -52,11 +54,12 @@ struct buffer { id<MTLBuffer> metal; size_t bytes; };
 // more. In longer pauses, of 2 seconds for example, it also takes back the residency of the buffers, and the next batch
 // waits for that. In an output that travels between machines every round has a pause. Apple documents no way to ask for a
 // higher clock, and work with gaps of 1 ms between it did not help. So this thread keeps one simdgroup counting, without gaps, from the end of a
-// batch to the next one, for at most `hold`. Not in Low Power Mode or when the Mac is hot. It repeats the request for
+// batch to the next one, for at most `hold`. Not in Low Power Mode, when the Mac is hot or, unless it was asked for, on
+// battery. It looks at the power source at most once per second, also in the middle of a request. It repeats the request for
 // residency for as long as `resident`. It has its own queue and buffer, so it cannot change a result.
 class keep_awake {
     using clock = std::chrono::steady_clock;
-    static constexpr std::chrono::milliseconds hold{900}, request{500};
+    static constexpr std::chrono::milliseconds hold{900}, request{500}, look{1000};
     static constexpr std::chrono::minutes resident{3};
     id<MTLComputePipelineState> count;  // nil: only residency
     id<MTLCommandQueue> queue;
@@ -66,11 +69,31 @@ class keep_awake {
     std::condition_variable changed;
     clock::time_point batch{};
     bool busy = false, armed = false, stop = false;
+    const bool on_battery_too;
+    // Only for the thread.
+    bool battery = false;
+    clock::time_point looked{};
+    const char *said = "on";
     std::thread thread;
 
-    static bool allowed() {
+    // A Mac without a battery never reports this source.
+    void look_at_power() {
+        const auto now = clock::now();
+        if (on_battery_too || (looked != clock::time_point{} && now < looked + look)) return;
+        looked = now;
+        const CFTypeRef sources = IOPSCopyPowerSourcesInfo();
+        const CFStringRef source = sources ? IOPSGetProvidingPowerSourceType(sources) : nullptr;  // not ours to release
+        battery = source && CFEqual(source, CFSTR(kIOPMBatteryPowerKey));
+        if (sources) CFRelease(sources);
+    }
+    // One line whenever the answer changes.
+    bool allowed() {
         NSProcessInfo *info = [NSProcessInfo processInfo];
-        return ![info isLowPowerModeEnabled] && [info thermalState] < NSProcessInfoThermalStateSerious;
+        const char *now = battery ? "off, battery" : [info isLowPowerModeEnabled] ? "off, Low Power Mode" :
+                          [info thermalState] >= NSProcessInfoThermalStateSerious ? "off, hot" : "on";
+        if (std::strcmp(now, said)) std::fprintf(stderr, "MOENET_GPU_KEEP_AWAKE %s\n", now);
+        said = now;
+        return !std::strcmp(now, "on");
     }
     id<MTLCommandBuffer> start() {
         id<MTLCommandBuffer> c = [queue commandBuffer];
@@ -94,11 +117,13 @@ class keep_awake {
             lock.unlock();
             @autoreleasepool {
                 if (now >= std::max(asked, end) + request) { ask(); asked = clock::now(); }
+                if (battery || looked == clock::time_point{}) look_at_power();
                 if (count && now < end + hold && allowed()) {
                     // Two at a time: the next one waits on the GPU when one ends.
                     id<MTLCommandBuffer> first = start(), second = start();
+                    look_at_power();  // may take a moment, so not before the GPU is busy
                     lock.lock();
-                    while (!stop && !busy && first && second && clock::now() < end + hold && clock::now() < std::max(asked, end) + request) {
+                    while (!stop && !busy && !battery && first && second && clock::now() < end + hold && clock::now() < std::max(asked, end) + request) {
                         lock.unlock();
                         [first waitUntilCompleted];
                         first = [first status] == MTLCommandBufferStatusCompleted ? second : nil;
@@ -115,8 +140,8 @@ class keep_awake {
     }
 
 public:
-    keep_awake(id<MTLComputePipelineState> p, id<MTLCommandQueue> q, id<MTLBuffer> b, void (^residency)(void))
-        : count(p), queue(q), word(b), ask(residency), thread([this] { run(); }) {}
+    keep_awake(id<MTLComputePipelineState> p, id<MTLCommandQueue> q, id<MTLBuffer> b, bool always, void (^residency)(void))
+        : count(p), queue(q), word(b), ask(residency), on_battery_too(always), thread([this] { run(); }) {}
     ~keep_awake() {
         { std::lock_guard<std::mutex> lock(mutex); stop = true; }
         changed.notify_all();
@@ -327,7 +352,7 @@ struct metal_engine : mmt::engine {
 #endif
     }
 
-    void keep(bool busy) override {
+    void keep(enum engine::awake when) override {
         @autoreleasepool {
 #if MNB_METAL_RESIDENCY
             if (@available(macOS 15.0, *)) {
@@ -340,7 +365,7 @@ struct metal_engine : mmt::engine {
             id<MTLComputePipelineState> count = nil;
             id<MTLCommandQueue> other = nil;
             id<MTLBuffer> word = nil;
-            if (busy) {
+            if (when != engine::awake::never) {
                 NSError *error = nil;
                 id<MTLFunction> f = [compile(text_count, 0) newFunctionWithName:@"moenet_count"];
                 if (f) count = [device newComputePipelineStateWithFunction:f error:&error];
@@ -349,7 +374,7 @@ struct metal_engine : mmt::engine {
                 if (!other || !word) count = nil;
                 if (count) std::memset([word contents], 0, 128);
             }
-            awake = std::make_unique<keep_awake>(count, other, word, ^{ stay(); });
+            awake = std::make_unique<keep_awake>(count, other, word, when == engine::awake::always, ^{ stay(); });
         }
     }
 };

@@ -820,14 +820,21 @@ struct Check {
     void pauses(const mnb::Session &s) const {
         const Row x=residuals(0,4);
         Row y(x.size());
-        std::vector<double> ms;
+        std::vector<double> ms,part;
         s.ok(s.lib.segment_reset(s.seg));
+        const auto begin=std::chrono::steady_clock::now();
         const auto end=std::chrono::steady_clock::now()+std::chrono::seconds(o.pauses);
         for(uint32_t p=0;std::chrono::steady_clock::now()<end && p+4<=d.capacity;p+=4) {
             std::this_thread::sleep_for(std::chrono::milliseconds(300));
             const auto t=std::chrono::steady_clock::now();
             s.decode(p,4,x.data(),y.data());
             ms.push_back(std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-t).count());
+            part.push_back(ms.back());
+            if(part.size()<10) continue;
+            const double at=std::chrono::duration<double>(std::chrono::steady_clock::now()-begin).count();
+            std::printf("  %5.0f s  median of the last 10 batches %6.2f ms\n",at,quantile(part,0.5));
+            std::fflush(stdout);
+            part.clear();
         }
         std::printf("4 rows after 300 ms idle, %zu batches: median %.2f ms, 90%% within %.2f ms\n",ms.size(),quantile(ms,0.5),quantile(ms,0.9));
     }
@@ -1270,7 +1277,7 @@ int main(int argc,char **argv) {
                           "  --check-expert-stats checks generated layers with one native int8 --path, --no-speed and MNB_EXPERT_FILE\n"
                           "  --check-expert-pool compares whole and split 512-expert synthetic layers on one GPU with one int8 --path\n"
                           "  --layer-time only measures the time per routed layer, for the launcher\n"
-                          "  --pauses SECONDS only runs 4 rows every 300 ms and prints the times, which never counts as a pass\n"
+                          "  --pauses SECONDS only runs 4 rows every 300 ms, prints the time every 3 seconds and at the end, which never counts as a pass\n"
                           "  --options KEY=VALUE[;KEY=VALUE] goes to the backend, such as kernels=measure on a Mac");
                 return a=="--help"?0:1;
             }
