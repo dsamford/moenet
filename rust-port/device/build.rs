@@ -236,6 +236,10 @@ fn main() {
         "ggml_project",
         "group",
         "draft_kernels",
+        "dflash_ops",
+        "dflash_mix",
+        "dflash_project",
+        "dflash_selector",
     ]
     .map(|name| {
         let file = format!("src/{name}.rs");
@@ -282,6 +286,20 @@ fn main() {
         if enabled {
             source.push('\n');
             source.push_str(&fs::read_to_string(shader).expect("native matrix shader"));
+            if target == "hip" {
+                for kernel in [
+                    "amd_pack.cl",
+                    "amd_dense.cl",
+                    "amd_attention.cl",
+                    "amd_index.cl",
+                    "amd_recurrent.cl",
+                    "amd_router.cl",
+                ] {
+                    println!("cargo:rerun-if-changed={kernel}");
+                    source.push('\n');
+                    source.push_str(&fs::read_to_string(kernel).expect("native AMD shader"));
+                }
+            }
         }
         fs::write(out.join(filename), source).unwrap();
     }

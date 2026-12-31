@@ -2,6 +2,8 @@
 use moenet_reference::Result;
 #[path = "../../isa_bounds.rs"]
 mod isa_bounds;
+#[path = "r9700.rs"]
+pub(crate) mod r9700;
 #[cfg(not(any(
     feature = "cuda",
     feature = "hip",
@@ -57,6 +59,10 @@ impl Gpu {
         }
     }
     pub fn open(backend: &str, ordinal: usize) -> Result<Self> {
+        #[cfg(feature = "hip")]
+        if backend == "hip" {
+            r9700::initialize()?;
+        }
         match backend {
             #[cfg(feature = "cuda")]
             "cuda" => Ok(Self::Cuda(crate::cuda::Device::open(
@@ -215,3 +221,10 @@ fn valid_tile(label: &str, columns: u32, threads: u32) -> bool {
     };
     native_tile(kind, columns, threads)
 }
+
+#[cfg(all(test, feature = "hip"))]
+#[path = "r9700_dense_tests.rs"]
+mod r9700_dense_tests;
+#[cfg(all(test, feature = "hip"))]
+#[path = "r9700_mixer_tests.rs"]
+mod r9700_mixer_tests;

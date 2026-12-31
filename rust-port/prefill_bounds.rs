@@ -280,4 +280,57 @@ pub proof fn distinct_slots(a:int,b:int,d:int,w:int)
         assert((j+1)*w==j*w+w) by(nonlinear_arith);
     }
 }
+
+/// Width is resident local computation only. Zero request means omitted.
+/// Even a trusted launcher cannot overrun the negotiated frame window.
+#[allow(clippy::manual_range_contains)]
+pub fn coordinator(nano:bool, frame:u32, depth:u32, request:u32) -> (result:Option<u32>)
+    ensures
+        result.is_some() == (1<=depth<=128 && (frame==8 || frame==16) &&
+            (request==0 || (nano && frame==16 && (request==64 || request==128 || request==256) && request<=depth*16))),
+        result.is_some() ==> result.unwrap()==(if request==0 {frame} else {request}),
+        result.is_some() ==> result.unwrap()<=frame*depth,
+{
+    if depth==0 || depth>128 || (frame!=8 && frame!=16) {return None;}
+    if request==0 {return Some(frame);}
+    if !nano || frame!=16 || (request!=64 && request!=128 && request!=256) || request>16*depth {return None;}
+    Some(request)
+}
+
+/// The next network interval starts at the current cursor. Every nonfinal
+/// frame is exactly the advertised width. The final one ends at the batch
+/// boundary and the whole interval fits in MSG2's supported context.
+#[allow(clippy::manual_range_contains)]
+pub fn frame_step(pos:u32,end:u32,frame:u32) -> (out:Option<(u32,u32)>)
+    ensures
+        out.is_some() == ((frame==8 || frame==16) && pos<end<=1048576 && end<=pos+256),
+        out.is_some() ==> ({
+            let (n,next)=out.unwrap();
+            &&& 1<=n<=frame
+            &&& pos<next==pos+n<=end
+            &&& n<frame ==> next==end
+            &&& next<end ==> n==frame
+            &&& end-pos<=frame ==> next==end
+        }),
+{
+    if (frame!=16 && frame!=8) || pos>=end || end>1048576 || end-pos>256 {return None;}
+    let n=if end-pos<frame {end-pos} else {frame};
+    Some((n,pos+n))
+}
+
+/// Frame indices partition the local batch, including a partial final frame.
+pub proof fn frame_partition(rows:int,word:int)
+    requires 1<=rows<=256, 0<=word<rows,
+    ensures ({
+        let count=(rows+15)/16;
+        let part=word/16;
+        let start=part*16;
+        let end=if start+16<=rows {start+16} else {rows};
+        &&& 1<=count<=16
+        &&& 0<=part<count
+        &&& start<=word<end<=rows
+        &&& part==count-1 ==> end==rows
+        &&& part<count-1 ==> end==start+16
+    }),
+{}
 }

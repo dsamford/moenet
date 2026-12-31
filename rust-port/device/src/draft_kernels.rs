@@ -17,7 +17,7 @@ fn peer_scatter() {
     }
 }
 
-// Two groups per row. The token embedding stays in its original Q8_0
+// Two groups per row. The token embedding stays in its original Q8_0 or BF16
 // representation. Avoid a 4-byte read across the final code in the file.
 fn draft_pair() {
     let width: u32 = param(5);
@@ -33,10 +33,18 @@ fn draft_pair() {
             v = get(param(1) + row * width + k);
         } else {
             if token < 262144 {
-                let block: u32 = (token * (width / 32) + k / 32) * 34;
-                let off: u32 = block + 2 + (k & 31);
-                let code: u32 = (weight(off >> 2) >> ((off & 3) * 8)) & 255;
-                v = float(proj_word(block) & 65535) * (((code ^ 128) as f32) - 128.0);
+                if param(6) == 1 {
+                    // Use a word index throughout. Byte offsets can exceed
+                    // signed 32 bits for a 5632-wide embedding.
+                    let elem: u32 = token * width + k;
+                    let pair: u32 = weight(elem >> 1);
+                    v = as_f(((pair >> ((elem & 1) * 16)) & 65535) << 16);
+                } else {
+                    let block: u32 = (token * (width / 32) + k / 32) * 34;
+                    let off: u32 = block + 2 + (k & 31);
+                    let code: u32 = (weight(off >> 2) >> ((off & 3) * 8)) & 255;
+                    v = float(proj_word(block) & 65535) * (((code ^ 128) as f32) - 128.0);
+                }
             } else {
                 v = as_f(2143289344);
             }
@@ -175,5 +183,16 @@ fn draft_pick() {
         if param(2) == 1 {
             store(param(3) + group(), token);
         }
+    }
+}
+
+// Two contiguous column shards. Preserve every output bit, including -0.
+fn tensor_join() {
+    let i: u32 = group() * 256 + id();
+    let n: u32 = param(2);
+    if i < param(3) {
+        let dst: u32 = param(1) + (i / n) * (2 * n) + i % n;
+        store(dst, bits(param(0) + i));
+        store(dst + n, bits(param(0) + param(3) + i));
     }
 }

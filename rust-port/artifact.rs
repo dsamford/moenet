@@ -4,6 +4,31 @@ struct Artifact {
     file: PathBuf,
     sha256: String,
 }
+fn open_shards(shards: &[Artifact]) -> Result<Vec<Gguf>> {
+    let mut files = Vec::new();
+    for shard in shards {
+        // Hold a read lease from before hashing through guarded mapping
+        // creation. Both qualification runs borrow these exact views.
+        #[cfg(windows)]
+        let _guard = {
+            use std::os::windows::fs::OpenOptionsExt;
+            const FILE_SHARE_READ: u32 = 1;
+            File::options()
+                .read(true)
+                .share_mode(FILE_SHARE_READ)
+                .open(&shard.file)
+                .map_err(|_| "cannot guard pinned checkpoint")?
+        };
+        verify(&shard.file, &shard.sha256)?;
+        #[cfg(windows)]
+        let file = Gguf::open_mapped(&shard.file)?;
+        #[cfg(not(windows))]
+        let file = Gguf::open(&shard.file)?;
+        files.push(file);
+    }
+    Ok(files)
+}
+
 fn verify(path: &Path, hash: &str) -> Result<()> {
     if !path.is_absolute()
         || !path.is_file()

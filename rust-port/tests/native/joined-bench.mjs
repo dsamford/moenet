@@ -210,6 +210,7 @@ async function trial(config,side,base,planFile,plan,packed,index){
     report.reused=true;
     write(base+'.log',log);
   }else{
+    const joinedControl=fork&&!!config['joined-control'];
     const args=fork?[flash?config.layer:shards[0].file,'Vulkan0','4',flash?'3':'3,4',...(!flash&&plan.layer_files?[shards[1].file]:[])]:['prefill',planFile];
     const env=Object.fromEntries(Object.entries(process.env).filter(([k])=>!/^(MOENET_|MNB_)/i.test(k)));
     env.MOENET_GPU_TIMING='1';
@@ -218,7 +219,8 @@ async function trial(config,side,base,planFile,plan,packed,index){
       MNB_BACKEND:'cuda',MNB_DEVICE:String(device.index),MNB_PATH:'matrix',
       MOENET_STRICT_GPU:'Vulkan0',MOENET_CONTEXT:'4096',MOENET_GPU_ROWS:'16',MOENET_GPU_DRAFTS:'7',
     });
-    else env.MOENET_GPU_JOIN_ROWS=side==='single'?'16':String(config.limit);
+    if(joinedControl)env.MOENET_GPU_JOIN_ROWS=String(Math.min(config.limit,config.depth*8));
+    else if(!fork)env.MOENET_GPU_JOIN_ROWS=side==='single'?'16':String(config.limit);
     const before=await quiet(device,config,base),start={cpu:cpu(),at:performance.now()};
     const child=spawn(exe,args,{cwd:config.out,env,windowsHide:true,timeout:1800000});
     const closed=new Promise(done=>child.on('close',done));
@@ -228,7 +230,7 @@ async function trial(config,side,base,planFile,plan,packed,index){
     log='';
     child.stderr.setEncoding('utf8').on('data',s=>{log+=s;});
     const confirm=async()=>{
-      if(side!=='joined'&&side!=='slots')return 1;
+      if(side!=='joined'&&side!=='slots'&&!joinedControl)return 1;
       const deadline=Date.now()+5000;
       for(;;){
         const m=/^MOENET_GPU_JOIN_ROWS (\d+)\r?\n/m.exec(log);
@@ -268,7 +270,7 @@ async function trial(config,side,base,planFile,plan,packed,index){
     report.window={depth:+depth,bytes:+bytes};
     assert.match(log,new RegExp('^native_rust_segment,3,'+(plan.stage.end-1)+',dispatches,[1-9]\\d*,device_bytes,'+bytes+'\\r?$','m'));
   }
-  report.telemetry=timings(log,config,side);
+  report.telemetry=timings(log,config,fork&&config['joined-control']?'joined':side);
   assert.deepEqual(report.transport,{fullFrameDepth:report.telemetry.cap>16?config.depth:1,tailDepth:1});
   report.contested=contention(config,report);
   write(base+'.json',report);
@@ -280,7 +282,7 @@ export function options(args){
   const string={type:'string'},flag={type:'boolean',default:false};
   const {values:v}=parseArgs({args,options:{worker:string,fork:string,plans:string,out:string,layer:string,
     family:string,rows:string,depth:string,limit:string,starts:string,warm:string,wait:string,
-    single:flag,'local-slots':flag,'nano-layers':string,diagnostic:flag,reuse:string,'layer-files':flag}});
+    single:flag,'joined-control':string,'local-slots':flag,'nano-layers':string,diagnostic:flag,reuse:string,'layer-files':flag}});
   for(const [key,n,min,max] of [['rows',512,32,4096],['depth',128,4,128],['limit',1024,32,1024],
     ['starts',1,1,20],['warm',1,0,50],['wait',60,0,3600]]){
     v[key]=Number(v[key]??n);
@@ -290,6 +292,7 @@ export function options(args){
   v.family??='both';
   assert(['nano','flash','both'].includes(v.family));
   for(const k of ['worker','fork','plans','out',...(v.family==='nano'?[]:['layer'])])assert(v[k],'Missing --'+k);
+  assert(!v['joined-control']||(!v.reuse&&!(v.depth&(v.depth-1))),'Joined fork needs a fresh run and power-of-two depth');
   assert(!v.reuse||(!v.single&&!v['local-slots']),'Reuse requires the two-way comparison');
   return v;
 }
@@ -305,10 +308,16 @@ export function hostDepth(width,available,requested){
 async function main(){
   const c=options(process.argv.slice(2));
   for(const key of ['worker','fork','plans','layer','reuse','nano-layers'])if(c[key])c[key]=realpathSync(c[key]);
-  const control={revision:'e6b5e0e78fbadefd2c0c0663e3e8bea7d0288e88',worker:hash(readFileSync(c.fork)),
+  const pin=c['joined-control']?read(c['joined-control']):null;
+  if(c['joined-control'])assert(['9397cfe923c1d0143fec4ec37766e7cfc48bf80d','03ee533955bb55d32d9f379b634e161b61318377'].includes(pin?.revision),'Unreviewed joined control');
+  const control={revision:pin?.revision??'e6b5e0e78fbadefd2c0c0663e3e8bea7d0288e88',worker:hash(readFileSync(c.fork)),
     library:hash(readFileSync(join(dirname(c.fork),'moenet_cuda.dll')))};
-  assert.equal(control.worker,'09e9c95f9a7c5354a38f5938f86e2ece37d4fd97f126f5dd044c817e00213bf2');
-  assert.equal(control.library,'e7c459237c48379b071909650d988eeffd028fa35d2966530d21f4c39b3d2db5');
+  if(c['joined-control']){
+    assert.deepEqual(control,pin,'Changed large-batches executable, library or revision');
+  }else{
+    assert.equal(control.worker,'09e9c95f9a7c5354a38f5938f86e2ece37d4fd97f126f5dd044c817e00213bf2');
+    assert.equal(control.library,'e7c459237c48379b071909650d988eeffd028fa35d2966530d21f4c39b3d2db5');
+  }
   c.out=resolve(c.out);
   mkdirSync(c.out,{mode:0o700});
   write(join(c.out,'settings.json'),{config:c,control});

@@ -3,8 +3,42 @@
 //! writable arena, but bytes in the read-only quantized weight banks.
 use vstd::prelude::*;
 
-
 verus! {
+
+/// RDNA4 projects four 16-column panels per group. Invert each
+/// accumulator coordinate across both 16-row sets. Adjacent columns
+/// and the two K16 fragments need no reduction in a different wave.
+pub proof fn rdna4_output(row:int, col:int)
+    requires 0<=row<32, 0<=col<64,
+    ensures ({
+        let tid=(col/16)*32+(row%16)/8*16+col%16;
+        let reg=row%8;
+        let set=row/16;
+        &&& 0<=tid<128 && 0<=reg<8 && 0<=set<2
+        &&& (tid/32)*16+tid%16==col
+        &&& set*16+(tid%32)/16*8+reg==row
+        &&& (tid%32)/16*8+reg<16
+    }),
+{
+    if row%16<8 {} else {}
+}
+
+/// In the paired FP32 recurrence each column is written by one
+/// lane of one wave. No state row can straddle a head boundary.
+pub proof fn paired_state(heads:int, unit:int, col:int)
+    requires heads==24 || heads==40, 0<=unit<heads*64, 0<=col<128,
+    ensures ({
+        let group=unit/16;
+        let tid=(unit%16)/2*32+col%32;
+        &&& 0<=group<heads*4 && 0<=tid<256
+        &&& group/4==unit/64
+        &&& group*16+2*(tid/32)+unit%2==unit
+        &&& (col/32)*32+tid%32==col
+        &&& 0<=unit*128+col<heads*64*128
+    }),
+{
+    if heads==24 {} else {}
+}
 
 /// Independent limits for context length and the live attention tile.
 /// No launch holds more than 256 rows of index scores. The host still

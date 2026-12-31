@@ -49,7 +49,7 @@ mod packed;
 mod paging;
 #[path = "../pipeline.rs"]
 mod pipeline;
-pub use pipeline::{verified_rows, Window};
+pub use pipeline::{verified_block, verified_rows, Window};
 pub mod placement;
 #[path = "../prefill_bounds.rs"]
 mod prefill_bounds;

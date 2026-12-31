@@ -5,6 +5,21 @@ use vstd::prelude::*;
 
 verus! {
 
+/// A token ID and coordinate always select an in-bounds packed BF16
+/// halfword. Do not multiply the element index by two in a signed int.
+pub proof fn embedding_word(token:int,width:int,k:int)
+    requires 0<=token<262144, width==3072 || width==5632, 0<=k<width,
+    ensures ({
+        let elem=token*width+k;
+        &&& 0<=elem<=u32::MAX
+        &&& 0<=elem/2<262144*width/2
+        &&& elem%2==k%2
+        &&& 2*(elem/2)+elem%2==elem
+    }),
+{
+    if width==3072 {} else {}
+}
+
 /// Width counts binary32 values per job. Return byte lengths, never datum
 /// counts. Up to 4096 rows times 10 experts fit in the full allocation.
 #[inline]
@@ -160,10 +175,126 @@ pub fn draft_window(pos:u32, rows:u32, depth:u32, capacity:u32) -> (out:Option<u
         out.is_some() == (4096 <= capacity <= 1048576 && 1 <= rows <= 16 && depth <= 7 && pos + rows + depth <= capacity),
         out.is_some() ==> pos < out.unwrap() == pos + rows <= capacity - depth,
 {
-    if capacity < 4096 || capacity > 1048576 || rows == 0 || rows > 16 || depth > 7 || pos > capacity || rows + depth > capacity - pos {
+    draft_commit(pos,rows,depth,capacity,16)
+}
+
+/// Confirmed prompt commits may have a wider graph. Never use that
+/// allocation as speculative depth or commit a proposed position.
+#[inline]
+#[allow(clippy::manual_range_contains)]
+pub fn draft_commit(pos:u32, rows:u32, depth:u32, capacity:u32, limit:u32) -> (out:Option<u32>)
+    ensures
+        out.is_some() == ((limit==16 || limit==64 || limit==128 || limit==256) &&
+            4096 <= capacity <= 1048576 && 1 <= rows <= limit && depth <= 7 && pos + rows + depth <= capacity),
+        out.is_some() ==> pos < out.unwrap() == pos + rows <= capacity - depth,
+{
+    if limit!=16 && limit!=64 && limit!=128 && limit!=256 {return None;}
+    if capacity < 4096 || capacity > 1048576 || rows == 0 || rows > limit || depth > 7 || pos > capacity || rows + depth > capacity - pos {
         return None;
     }
     Some(pos + rows)
+}
+
+/// Equal column shards keep each K dot intact. Check the three scratch
+/// ranges in words before either GPU starts work.
+#[allow(clippy::manual_is_multiple_of)]
+pub fn column_pair(rows:u32, k:u32, half:u32, local:u32, input:u32, output:u32) -> (ok:bool)
+    ensures
+        ok ==> 1 <= rows <= 4096 && 0 < k <= 22528 && 0 < half <= 11264,
+        ok ==> rows*k <= input && rows*half <= output && rows*2*half <= local,
+        ok ==> rows*2*half <= u32::MAX && rows*k*4 <= u32::MAX,
+{
+    if rows==0 || rows>4096 || k==0 || k>22528 || half==0 || half>11264 || half%64!=0 {return false;}
+    assert(rows*k*4<=u32::MAX && rows*k<=u32::MAX) by(nonlinear_arith)
+        requires 1<=rows<=4096, 1<=k<=22528;
+    assert(rows*2*half<=u32::MAX && rows*half<=u32::MAX) by(nonlinear_arith)
+        requires 1<=rows<=4096, 1<=half<=11264;
+    rows*k<=input && rows*half<=output && rows*2*half<=local
+}
+
+pub proof fn column_coverage(row:int,col:int,rows:int,half:int)
+    requires 0<=row<rows<=4096, 0<half<=11264, 0<=col<half,
+    ensures
+        0<=row*half+col<rows*half,
+        rows*half<=rows*half+row*half+col<2*rows*half,
+        0<=row*(2*half)+col<row*(2*half)+half+col<2*rows*half,
+{
+    assert((row+1)*half<=rows*half) by(nonlinear_arith)
+        requires 0<=row<rows, half>0;
+    assert((row+1)*half==row*half+half) by(nonlinear_arith);
+    assert(0<=row*half) by(nonlinear_arith) requires row>=0,half>0;
+    assert(row*(2*half)==2*(row*half)) by(nonlinear_arith);
+    assert(2*rows*half==2*(rows*half)) by(nonlinear_arith);
+}
+
+/// Each retained output consumes exactly the draw for its absolute
+/// position, independent of how many rejected suffix rows were evaluated.
+pub proof fn sampling_rewind(start:int, kept:int, proposed:int, row:int)
+    requires
+        0 <= start, 1 <= kept <= proposed+1 <= 8, kept <= row < proposed+1,
+        start + proposed + 1 <= 1048576,
+    ensures
+        start + 1 + row == (start + kept) + 1 + (row - kept),
+        0 <= row-kept < 8,
+        5 <= 5 + row < 13,
+        start + 1 + row <= 1048576,
+{}
+
+pub proof fn sampler_scratch(row:int, group:int, lane:int)
+    requires 0 <= row < 8, 0 <= group < 256, 0 <= lane < 64,
+    ensures
+        0 <= (row*256+group)*64+lane < (row+1)*24*704,
+        0 <= row*64+lane < (row+1)*3072,
+        0 <= row*262144 + group*1024 < (row+1)*262144,
+{}
+
+pub proof fn column_copy<T>(a:Seq<T>, b:Seq<T>, i:int)
+    requires a.len()==b.len(), 0<=i<a.len(),
+    ensures (a+b)[i]==a[i], (a+b)[a.len()+i]==b[i],
+{}
+
+/// The DFlash2 anchor plus all masks must fit one verification frame.
+/// Only confirmed readouts can advance the sliding-window cursor.
+#[allow(clippy::manual_range_contains)]
+pub fn dflash_commit(pos:u32, rows:u32, depth:u32, capacity:u32, limit:u32) -> (out:Option<u32>)
+    ensures
+        out.is_some() == ((limit==16 || limit==64 || limit==128 || limit==256) &&
+            4096 <= capacity <= 1048576 && 1 <= rows <= limit && depth <= 15 &&
+            pos + rows + depth + (if depth>0 {1int} else {0int}) <= capacity),
+        out.is_some() ==> pos < out.unwrap() == pos + rows <= capacity,
+        out.is_some() && depth>0 ==> out.unwrap()+depth < capacity && depth+1 <= 16,
+{
+    let end = draft_commit(pos,rows,0,capacity,limit)?;
+    if depth>15 || (depth>0 && depth >= capacity-end) {return None;}
+    Some(end)
+}
+
+/// K and V each have a 2048-slot confirmed ring and a disjoint 16-row
+/// speculative tile. A rejected suffix cannot evict a confirmed key.
+pub proof fn dflash_slots(pos:int, offset:int, earlier:int, lane:int)
+    requires 0 <= earlier < pos, pos-earlier <= 2048, 0 <= offset < 16, 0 <= lane < 256,
+    ensures
+        0 <= (earlier % 2048)*256+lane < 2048*256,
+        2048*256 <= (2048+offset)*256+lane < 2064*256,
+        pos-earlier < 2048 ==> (earlier%2048) != (pos%2048),
+{
+    if earlier%2048 == pos%2048 {
+        assert((pos-earlier)%2048 == 0) by (nonlinear_arith)
+            requires earlier%2048 == pos%2048;
+    }
+}
+
+/// Preserve the fork's small-matrix reduction for a partial final frame.
+/// The first range contains exactly all complete frames, and each lane in
+/// the second range reads the target carry corresponding to its position.
+pub fn commit_cut(rows:u32) -> (full:u32)
+    ensures
+        full<=rows<full+16,
+        full%16==0,
+        rows-full==rows%16,
+        rows<=256 ==> full<=256,
+{
+    rows/16*16
 }
 
 /// Positions index target hidden states. Seed is the initial carry at
@@ -171,7 +302,7 @@ pub fn draft_window(pos:u32, rows:u32, depth:u32, capacity:u32) -> (out:Option<u
 /// every later input consumes the preceding target state in the same batch.
 pub proof fn carry<T>(history:Seq<T>, target:Seq<T>, seed:T, row:int)
     requires
-        0 <= row < target.len() <= 16, history.len() + target.len() <= 1048576,
+        0 <= row < target.len() <= 256, history.len() + target.len() <= 1048576,
     ensures ({
         let pos = history.len() as int;
         let all = history + target;

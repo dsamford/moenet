@@ -61,8 +61,8 @@ pub fn compile(input: &Path, output: &Path, target: &str) {
     let count = src
         .lines()
         .filter(|line| line.trim_start().starts_with("MN_ENTRY void "))
-        // gfx906 and gfx10 have packed dot but no matrix instruction.
-        // The preprocessor drops only this entry from its code object.
+        // Count only entries that survive the architecture guards.
+        .filter(|line| target == "gfx1201" || !line.trim_start().starts_with("MN_ENTRY void amd_"))
         .filter(|line| {
             arch.has_matrix()
                 || !line
@@ -118,6 +118,8 @@ pub fn compile(input: &Path, output: &Path, target: &str) {
     // some other kernel in the bundle is insufficient.
     let symbols = if !arch.has_matrix() {
         "--disassemble-symbols=quant_project"
+    } else if target == "gfx1201" {
+        "--disassemble-symbols=quant_project,matrix_project,amd_dense"
     } else {
         "--disassemble-symbols=quant_project,matrix_project"
     };
@@ -154,6 +156,16 @@ pub fn compile(input: &Path, output: &Path, target: &str) {
         Isa::Mfma32 => ("v_mfma_i32_16x16x32_i8", 1),
         Isa::Wmma3 | Isa::Wmma4 => ("v_wmma_i32_16x16x16_iu8", 2),
     };
+    if target == "gfx1201" {
+        let mut dense = body("amd_dense")
+            .lines()
+            .map(str::trim_start)
+            .filter(|l| l.starts_with(opcode));
+        assert!(
+            dense.clone().count() >= 4 && dense.all(signed),
+            "missing paired signed WMMA operations in {target} amd_dense"
+        );
+    }
     let mut ops = body("matrix_project")
         .lines()
         .map(str::trim_start)

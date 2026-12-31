@@ -86,7 +86,15 @@ fn kind(shape: &Shape) -> DType {
     }
 }
 
-fn validate(g: &Gguf, family: Family) -> Result<()> {
+// 03ee533 keeps the calibrated Nano embedding in BF16. The payload
+// grows by exactly 262144 * 3072 * (64-34)/32 bytes. Keep the converted
+// public test fixture on a separate, qualification-only digest.
+const BF16_BYTES: u64 = 4_285_437_152;
+const CALIBRATED: &str = "839d3fdb0ddebfb1094908ea9d03aaaddeb1e7343b9027da227b0b0b423211e2";
+#[cfg(feature = "qualification")]
+const CONVERTED: &str = "5d03089539489b228a717a253cf2f63b3f58eaa8ef3de13abbfab2bab4d283b1";
+
+fn validate(g: &Gguf, family: Family, bf16: bool) -> Result<()> {
     let d = family.config();
     let id = family.blocks();
     let space = if family == Family::Nano {
@@ -138,14 +146,20 @@ fn validate(g: &Gguf, family: Family) -> Result<()> {
     let mut bytes = 0u64;
     for shape in shapes(family)? {
         let full = name(family, shape.name);
-        if g.tensor_shape(&full)? != (kind(&shape), shape.k, shape.n, shape.m) {
+        let dtype = if bf16 && shape.name == "token_embd.weight" {
+            DType::BF16
+        } else {
+            kind(&shape)
+        };
+        if g.tensor_shape(&full)? != (dtype, shape.k, shape.n, shape.m) {
             return Err(format!("wrong MTP shape or type for {full}"));
         }
         // Pinned model dimensions are bounded independently of the file.
-        bytes += row_bytes(kind(&shape), shape.k)? as u64 * shape.n as u64 * shape.m as u64;
+        bytes += row_bytes(dtype, shape.k)? as u64 * shape.n as u64 * shape.m as u64;
     }
     let p = pin(family);
-    if bytes != p.bytes - p.header {
+    let size = if bf16 { BF16_BYTES } else { p.bytes };
+    if bytes != size - p.header {
         return Err("incomplete MTP tensor layout".into());
     }
     Ok(())
@@ -155,15 +169,25 @@ fn validate(g: &Gguf, family: Family) -> Result<()> {
 /// Keep the checkpoint immutable until the last tensor has been uploaded.
 pub fn open(family: Family, path: &Path) -> Result<Gguf> {
     let p = pin(family);
-    if !path.is_absolute() || path.metadata().map_err(|_| "missing MTP file")?.len() != p.bytes {
+    let len = path.metadata().map_err(|_| "missing MTP file")?.len();
+    let bf16 = family == Family::Nano && len == BF16_BYTES;
+    if !path.is_absolute() || (!bf16 && len != p.bytes) {
         return Err("expected an absolute path to the pinned MTP file".into());
     }
-    crate::verify(path, p.sha256)?;
+    let digest = if bf16 { CALIBRATED } else { p.sha256 };
+    #[cfg(feature = "qualification")]
+    let digest = if bf16 && std::env::var("MOENET_BF16_FIXTURE").as_deref() == Ok("1") {
+        eprintln!("draft_embedding,converted-public-bf16-fixture");
+        CONVERTED
+    } else {
+        digest
+    };
+    crate::verify(path, digest)?;
     #[cfg(windows)]
     let gguf = Gguf::open_mapped(path)?;
     #[cfg(not(windows))]
     let gguf = Gguf::open(path)?;
-    validate(&gguf, family)?;
+    validate(&gguf, family, bf16)?;
     Ok(gguf)
 }
 
@@ -182,6 +206,11 @@ mod tests {
                 assert!(names.insert(name(family, s.name)));
                 assert!(!s.name.starts_with("hc_"));
                 bytes += row_bytes(kind(s), s.k)? as u64 * s.n as u64 * s.m as u64;
+            }
+            if family == Family::Nano {
+                let extra =
+                    (row_bytes(DType::BF16, width)? - row_bytes(DType::Q8_0, width)?) * VOCAB;
+                assert_eq!(pin(family).bytes + extra as u64, BF16_BYTES);
             }
             assert_eq!(names.len(), count);
             assert_eq!(pin(family).bytes, bytes + pin(family).header);
@@ -225,7 +254,7 @@ mod tests {
             } else {
                 Family::Nano
             };
-            assert!(validate(&file, other).is_err());
+            assert!(validate(&file, other, false).is_err());
         }
         Ok(())
     }
