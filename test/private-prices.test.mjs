@@ -1,6 +1,7 @@
 // Prices for private expert sets. Made-up profiles, no card.
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import {existsSync} from 'node:fs';
 import {mkdtemp,readFile,rm,stat,writeFile} from 'node:fs/promises';
 import {tmpdir} from 'node:os';
 import {join} from 'node:path';
@@ -10,6 +11,7 @@ import {routed} from '../runtime/wan/network.mjs';
 import {exactLayout} from '../runtime/wan/resident-exact.mjs';
 import {privateSet,readPrivateList} from '../runtime/wan/private-experts.mjs';
 import {maxSessionSplits,phaseUs,priceCounts,validatePriceAnswer,validatePriceRequest} from '../runtime/wan/private-prices.mjs';
+import {privateQuotes} from '../runtime/wan/private-quotes.mjs';
 import {planPrivateFlash} from '../runtime/wan/flash-private-plan.mjs';
 import {choosePrivateFlash} from '../runtime/wan/private-search.mjs';
 import {sanitizeFlashProbe,validateFlashAssignment} from '../tools/flash-auto.mjs';
@@ -52,6 +54,31 @@ const cut=(layer,a,...helpers)=>({layer,from:'Vulkan'+a,helpers:helpers.map(([b,
 
 for(const model of ['nano','flash']) {
   const data=[profile(model)],pricer=privatePricer(model,settings,data,{key});
+  // The hierarchical planner is a sibling PR. Exercise its independent
+  // pricing adapter as soon as both are present in the same checkout.
+  const adapter=new URL('../runtime/wan/private-price-cost.mjs',import.meta.url);
+  test(model+': hierarchical planner agrees with cached owner quotes for a shared helper',
+    {skip:!existsSync(adapter)&&'Requires the hierarchical placement branch'},async()=>{
+      const {privatePriceCosts}=await import(adapter);
+      const cards=settings.cards.map(c=>c.id);
+      const request=ask([cut(1,0,[1,128],[2,64]),cut(2,2,[1,256])],cards);
+      const seen=[],answer=await privateQuotes({site,model,...request,ask:async(id,q)=>{
+        assert.equal(id,site);
+        seen.push([q.cards.length,q.splits.length]);
+        return pricer.answer(q);
+      }});
+      assert.deepEqual(seen,[[3,0],[0,2]]);
+      for(const rows of [8,16]) {
+        const terms=privatePriceCosts({model,modelSha256:sha,cards,request,answer,selected:[0,1],rows});
+        const {shapes,whole,splits}=answer;
+        const cost=(i,col,phase='prefill')=>phaseUs(shapes,splits[i].us.map(s=>s[col]),phase,rows);
+        const base=(i,phase='prefill')=>phaseUs(shapes,whole[i*2].us[i],phase,rows);
+        const delta=(i,phase)=>Math.round(cost(i,0,phase)-base(i,phase))||0;
+        assert.deepEqual(terms.costUs,[delta(0,'verify'),0,delta(1,'verify')]);
+        assert.deepEqual(terms.prefillUs,[delta(0),0,delta(1)]);
+        assert.deepEqual(terms.serviceDeltaUs,[cost(0,1)-base(0),cost(0,2)+cost(1,2),cost(0,3)+cost(1,1)-base(1)].map(x=>Math.round(x)||0));
+      }
+    });
   test(model+': only enrolled cards and quoted combinations can be persisted',async t=>{
     const root=await mkdtemp(join(tmpdir(),'moenet-quotes-'));
     t.after(()=>rm(root,{recursive:true,force:true}));
@@ -104,6 +131,12 @@ for(const model of ['nano','flash']) {
       assert.throws(()=>validatePriceAnswer(wrong,request,model),/Private expert prices/);
   });
 }
+
+test('unmarked widths retain their shares when prefill has no tagged measurement',()=>{
+  const unmarked=[{phase:'inference',rows:8,share:.25},{phase:'inference',rows:16,share:.75}];
+  assert.equal(phaseUs(unmarked,[100,300],'prefill',8),250);
+  assert.equal(phaseUs(unmarked,[100,300],'verify',16),250);
+});
 
 test('a request may only name known cards, the fixed counts and one model',()=>{
   const pricer=privatePricer('flash',settings,[profile('flash')],{key});

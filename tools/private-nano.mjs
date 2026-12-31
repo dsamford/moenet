@@ -2,7 +2,7 @@
 // files. The coordinator never receives profile data or expert indices.
 import {localPricer} from './private-prices.mjs';
 import {choosePrivateNano,choosePrivateNanoChain,privateNanoRoster} from '../runtime/wan/nano-private-search.mjs';
-import {chooseChain} from './gpu-chain-plan.mjs';
+import {chooseChain,estimateChain} from './gpu-chain-plan.mjs';
 import {gpuModel,nativeExperts} from '../runtime/wan/gpu-model.mjs';
 
 export function privateMode(value,profile,fixed,publicPrices) {
@@ -80,7 +80,10 @@ export function nanoAdmission({mode,profile,local,live,put,get,log,owner=nanoOwn
       // The ordinary hierarchy chooses machines and hops. If no whole
       // layout fits, try the requested chain with real private splits.
       const rank=o=>chooseChain({...o,expertPlan:roster.expertPlan});
-      try {rank(options);return rank;}
+      try {
+        const first=rank(options);
+        return o=>o.links||o.order?rank(o):first;
+      }
       catch(e) {
         if(!/^Insufficient GPU memory/.test(e.message)) throw e;
         const order=options.machines.map(m=>m.id);
@@ -90,9 +93,14 @@ export function nanoAdmission({mode,profile,local,live,put,get,log,owner=nanoOwn
           order.push(...order.splice(order.indexOf(last.id),1));
         }
         const r=await finish(()=>choosePrivateNanoChain({...hooks,options:{...options,order}}));
-        // Keep the relay control until the planner can reprice measured
-        // direct links for this split-only order at final admission.
-        return ()=>r.placement;
+        // Keep the same GPU and file constraints while trying the measured
+        // direct links. Never reuse a historical link as an execution hop.
+        const chain=order.map(id=>options.machines.find(m=>m.id===id));
+        return ({links,hops})=>{
+          const estimate=estimateChain(chain,r.placement.devices,r.placement.layerCounts,
+            {...r.network,...r.costs,links,hops});
+          return {...r.placement,...estimate};
+        };
       }
     },
     single:args=>finish(async()=>approve(await choosePrivateNano({...hooks,...args,previous}))),

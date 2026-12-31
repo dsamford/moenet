@@ -103,7 +103,7 @@ function largeOrders(coordinator,pool,{include,current,most,wantsHead,returnMode
             if(!machine.held.includes(end-1)) fetch++;
             if(fixed&&!fixed[i].fits(start,count)) continue;
             const elapsed=price?price.cost(i,start,count)+(fixed?.[i].ms??0):count*ms;
-            const load=price?.plan?.exact?residentPeak(price,i,start,count,fixed?.[i]):elapsed;
+            const load=price?.plan?.exact||price?.wholePhases?residentPeak(price,i,start,count,fixed?.[i]):elapsed;
             const cost=prefix.cost+elapsed,peak=Math.max(prefix.peak,load);
             const next={order:prefix.order,short:prefix.short+Math.max(0,need+(fixed?.[i].bytes??0)-room),cost,peak,
               first:balance?peak:cost,second:balance?cost:peak,fetch};

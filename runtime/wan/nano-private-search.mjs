@@ -62,14 +62,15 @@ async function quotes({options,ask,priced,cache},machines) {
     questions:Object.fromEntries([...caches].map(([id,c])=>[id,c.splits.size]))})};
 }
 
-// A coarse whole-layer price for chooseChain's machine selection. Never send
-// this table to a peer. The final admission uses separate phases below.
+// Select machines using the same verification and prefill widths that will
+// price the final layout. This whole-layer table stays at the coordinator.
 export async function privateNanoRoster(input) {
   const {options}=input,{machines,include,exclude}=options;
   const {pool}=selectMachines(machines,include,exclude);
   const {modelSha256,sites,whole}=await quotes(input,pool);
   const cards=sites.flatMap(({id:site,cards})=>cards.map(({id})=>({site,id,
-    us:whole.get(site+'/'+id).map(l=>Math.max(1,Math.round(l.gen*1000)))})));
+    us:whole.get(site+'/'+id).map(l=>Math.max(1,Math.round(l.gen*1000))),
+    prefillUs:whole.get(site+'/'+id).map(l=>Math.max(1,Math.round(l.prompt*1000)))})));
   const expertPlan=validateExpertPlan({model:'nano',modelSha256,cards,splits:[],links:[]},'nano',modelSha256);
   return {...options,expertPlan};
 }
@@ -347,5 +348,6 @@ export async function choosePrivateNanoChain(input) {
   const costs={expertCostMs,expertPrefillMs,expertServiceMs};
   const placement={ids:order,boxes,layerCounts,devices,expertMoves,fetch:layout.fetch,returnMode:head?'head':'full',
     ...estimates,unused:[],rough:true,policy:'private-experts'};
-  return {route,placement,costs,roundMs:timing.roundMs,batchMs:timing.batchMs,wholeRoundMs,kept,...counts()};
+  return {route,placement,costs,network:{rows,k,tile:net.tile,depth,head},
+    roundMs:timing.roundMs,batchMs:timing.batchMs,wholeRoundMs,kept,...counts()};
 }

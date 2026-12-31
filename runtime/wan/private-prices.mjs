@@ -73,7 +73,7 @@ export function phaseUs(shapes,values,phase,rows) {
   const tag=[phase,'inference'].find(t=>shapes.some(s=>s.phase===t));
   // A prompt has a configured batch width. Verification instead uses the
   // observed distribution of accepted and rejected proposals.
-  if(phase==='prefill'&&rows&&tag) {
+  if(phase==='prefill'&&tag==='prefill'&&(rows===8||rows===16)) {
     const match=shapes.findIndex(s=>s.phase===tag&&s.rows===rows&&s.share>0);
     if(match>=0) return values[match];
   }

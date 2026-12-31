@@ -1,7 +1,8 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {chooseChain} from '../tools/gpu-chain-plan.mjs';
-import {nanoAssignment} from '../runtime/wan/nano-split.mjs';
+import {nanoAdmission,nextNanoMessage,privateMode} from '../tools/private-nano.mjs';
+import {nanoAssignment,publicNanoPlacement} from '../runtime/wan/nano-split.mjs';
 import {choosePrivateNano,choosePrivateNanoChain,privateNanoRoster} from '../runtime/wan/nano-private-search.mjs';
 import {gpuPlan} from '../tools/gpu-plan.mjs';
 import {runtimeReserve} from '../runtime/wan/gpu-cards.mjs';
@@ -157,6 +158,10 @@ test('private Nano reprices an ordered four-site chain with direct and relay lin
   assert.equal(f.calls.length,1);
   assert.equal(f.calls[0].q.splits.length,0);
   const coarse=chooseChain(options);
+  assert.deepEqual(coarse.expertCostMs,[8,5,5,5,5]);
+  assert.deepEqual(coarse.expertPrefillMs,[8,12.5,12.5,5,5]);
+  const narrow=await privateNanoRoster({options:{...chain(),rows:8},...f});
+  assert.deepEqual(chooseChain(narrow).expertPrefillMs,[8,7.5,7.5,5,5]);
   const {route,placement,costs}=await choosePrivateNanoChain({options:{...options,order:coarse.ids},...f});
   assert.deepEqual(placement.ids,['lab','mac','dale']);
   assert.deepEqual(placement.layerCounts,[8,5,5,5,5]);
@@ -165,12 +170,49 @@ test('private Nano reprices an ordered four-site chain with direct and relay lin
   assert.equal(placement.fetch,0);
   assert.ok(route.moves.length&&route.moves.every(m=>m.site==='lab'&&m.layer>=9&&m.layer<=18));
   assert.deepEqual(nanoAssignment(placement,'mac',base.profile),{});
+  assert.ok(publicNanoPlacement(placement).expertMoves.every(m=>!m.set&&!m.ids));
+  assert.ok(nanoAssignment(placement,'lab',base.profile).nanoSplit.moves.every(m=>m.set));
   close(costs.expertServiceMs[2],5*2.59);
   assert.ok(f.calls.every(c=>c.site==='lab'));
   assert.equal(f.calls.filter(c=>c.q.cards.length).length,1);
   await assert.rejects(choosePrivateNanoChain({options:{...options,order:['lab','away','dale']},...f}),/approved ordered chain/);
   options.machines[1].held.pop();
   await assert.rejects(choosePrivateNanoChain({options,...f}),/files and memory/);
+});
+
+test('Nano private placement refuses conflicting modes and unnegotiated price requests',async()=>{
+  assert.equal(privateMode(undefined,'iq2'),undefined);
+  for(const a of [['auto','mxfp4'],['exact','iq2'],['exact','mxfp4',{}],['exact','mxfp4',undefined,{}]])
+    assert.throws(()=>privateMode(...a),/private-placement/);
+  assert.deepEqual(privateMode('inexact','mxfp4'),{inexact:true});
+  const get=async()=>({op:'price',request:{}});
+  await assert.rejects(nextNanoMessage({get},500),/Unexpected private/);
+});
+
+test('a private split can admit a tight Nano chain and reprice direct links without another owner request',async()=>{
+  const c=chain(),site=c.machines[0];
+  c.machines=c.machines.slice(0,3);
+  c.exclude=[];
+  c.include=c.machines.map(m=>m.id);
+  delete c.order;
+  delete c.links;
+  const weights=gpuPlan(c.tokens,4,c.profile,[8,5,5,5,5],c.outputCap,c.rows,c.draftMode,true,
+    [c.coordinator,...c.machines].flatMap(m=>m.cards.map(d=>runtimeReserve(d.worker))),undefined,
+    {localCards:1,boxes:[2,1,1]}).sites.linux.gpus;
+  site.cards[0].vramLimitBytes=weights[0].estimatedVramBytes-100*MiB;
+  site.cards[1].vramLimitBytes=weights[1].estimatedVramBytes+1490*MiB;
+  assert.throws(()=>chooseChain(c),/Insufficient GPU memory/);
+  const f=fixture({split:(id,{from,helpers:[[,n]]})=>from==='Vulkan0'&&n===256?costly:null});
+  const live=new Map(c.machines.map(m=>[m.id,{privatePrices:m===site,priceCache:f.cache(m.id)}]));
+  let request;
+  const admission=nanoAdmission({mode:{inexact:false},profile:c.profile,live,local:c.coordinator.cards,
+    put:async(_,msg)=>{request=msg.request;},get:async()=>({price:f.ask(site.id,request)}),log(){}});
+  const rank=await admission.rank(c),questions=f.calls.length;
+  const direct=rank({...c,links:chain().links});
+  assert.deepEqual(direct.hops,['direct','relay']);
+  assert.deepEqual(rank(c).hops,['relay','relay']);
+  assert.equal(direct.expertMoves.length,1);
+  assert.equal(f.calls.length,questions);
 });
 
 test('private Nano rejects unknown price fields and impossible layer bounds without admitting a plan',async()=>{

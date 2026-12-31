@@ -37,8 +37,8 @@ export function offersNanoExact(worker,source=process.env) {
 // Keep workload-derived ID sets out of reports and ordinary coordinator
 // logs. The exact assignment is only for that host's control channel.
 export function publicNanoPlacement(plan) {
-  if(!plan?.expertMoves?.some(m=>m.ids)) return plan;
-  return {...plan,expertMoves:plan.expertMoves.map(({ids,...m})=>m)};
+  if(!plan?.expertMoves?.some(m=>m.ids||m.set)) return plan;
+  return {...plan,expertMoves:plan.expertMoves.map(({ids,set,...m})=>m)};
 }
 
 // One scoped envelope for one host, even when several hosts have Vulkan0.
