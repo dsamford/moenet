@@ -1,4 +1,7 @@
-import {chooseGpuLayout,gpuStageCosts} from './gpu-plan.mjs';
+import {isDeepStrictEqual} from 'node:util';
+import {chooseGpuLayout,gpuStageCosts,nanoResidentStages,repriceNanoLayout} from './gpu-plan.mjs';
+import {residentKeepRatio,residentPeaks,residentPrices} from '../runtime/wan/resident-experts.mjs';
+import {matchesResidentSlot,ResidentMemory} from '../runtime/wan/resident-memory.mjs';
 
 // Native durations exclude process startup. Prefill produces the first output.
 // Count whole verification sweeps only so the reported tail never splits a batch.
@@ -44,30 +47,32 @@ export function checkReuse(settings,tokens,outputCap,pipeline,warmup,rows=settin
 }
 
 // Between requests the free counter excludes this session's own allocations.
-// Use estimates only to decide whether a reload is worth attempting. A move
+// Use what it holds only to decide whether a reload is worth attempting. A move
 // always requires a second, unadjusted measurement after unloading both sites.
 const margin=512*2**20;
 
-export function reviewResident(options,placement) {
+export function reviewResident(options,placement,memory=new ResidentMemory()) {
   if(options.devices.length!==placement.devices.length) throw Error('GPU count changed while resident');
-  const cards=options.devices.map((d,i)=>{
-    const old=placement.devices[i];
-    if(d.id!==old.id||!Number.isSafeInteger(d.freeBytes)||d.freeBytes<0||
+  for(const [i,d] of options.devices.entries())
+    if(d.id!==placement.devices[i].id||!matchesResidentSlot(placement,i,d)||!Number.isSafeInteger(d.freeBytes)||d.freeBytes<0||
        (d.totalBytes!==undefined&&(!Number.isSafeInteger(d.totalBytes)||d.totalBytes<d.freeBytes)))
       throw Error('Invalid resident GPU probe');
-    const available=Math.min(d.totalBytes??Number.MAX_SAFE_INTEGER,d.freeBytes+old.estimatedVramBytes);
-    return {...d,freeBytes:available};
-  });
+  const available=memory.unloaded(placement,options.devices,placement.devices);
+  const cards=options.devices.map((d,i)=>({...d,freeBytes:available[i]}));
   const capsChanged=cards.some((d,i)=>d.vramLimitBytes!==placement.devices[i].vramLimitBytes);
   const pressured=options.devices.some(d=>d.freeBytes<margin);
-  const candidate=chooseAfterUnload({...options,devices:cards});
+  const candidate=chooseAfterUnload({...options,devices:cards,previous:placement});
   const from=placement.layerCounts,to=candidate.layerCounts;
-  const different=to.some((n,i)=>n!==from[i]);
+  const different=to.some((n,i)=>n!==from[i])||!isDeepStrictEqual(candidate.expertMoves,placement.expertMoves);
   // Spread and spare bytes break cold-placement ties. They cannot justify
   // paying for a reload and another full long-context warm-up.
-  const worst=layout=>Math.max(...gpuStageCosts(cards,layout,Boolean(candidate.windowsRange),options.layers?.localCards));
-  const better=worst(to)<worst(from);
-  const reload=different&&(pressured||capsChanged||better);
+  const stages=candidate.expertCostMs&&nanoResidentStages(options,cards);
+  const incumbent=placement.expertMoves&&repriceNanoLayout({...options,devices:cards},candidate,placement);
+  const invalid=Boolean(placement.expertMoves&&!incumbent);
+  const worst=(layout,plan)=>Math.max(...(stages?residentPeaks(plan??residentPrices(stages,layout)).slice(candidate.windowsRange?0:1):
+    gpuStageCosts(cards,layout,Boolean(candidate.windowsRange),options.layers?.localCards)));
+  const better=worst(to,candidate)*(stages?residentKeepRatio:1)<worst(from,incumbent);
+  const reload=different&&(invalid||pressured||capsChanged||better);
   return {from,to:reload?to:from,reload,reason:!reload?'keep':capsChanged?'limits':pressured?'memory-pressure':'balance',
     freeBytes:options.devices.map(d=>d.freeBytes),marginBytes:margin};
 }
@@ -76,8 +81,12 @@ export function reviewResident(options,placement) {
 // Never relax the operator's cap or the actual free-memory limit.
 export function chooseAfterUnload(options,place=chooseGpuLayout) {
   const devices=options.devices.map(d=>({...d,freeBytes:Math.max(0,d.freeBytes-margin)}));
+  const budget=d=>Math.min(d.freeBytes,d.vramLimitBytes??d.freeBytes);
+  // A tighter configured cap can absorb some or all of the physical
+  // cushion. Never double-charge it or assume it was fully withheld.
+  const reserved=devices.map((d,i)=>budget(options.devices[i])-budget(d));
   let plan;
-  try {plan=place({...options,devices});}
+  try {plan=place({...options,devices,reserved});}
   catch(error) {
     if(!error.message.startsWith('Insufficient GPU memory')) throw error;
     return place(options);
