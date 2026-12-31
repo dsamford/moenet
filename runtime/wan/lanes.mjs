@@ -45,6 +45,14 @@ export function stageLane(flow,joining) {
   };
 }
 
+// Hands over one frame at a time. A stream joins the writes that wait into one and
+// completes them together, so 128 queued frames would only complete once the worker has
+// read them all. It can't while nobody takes its replies, and orderedReader would wait too.
+export function orderedWriter(write) {
+  let prior=Promise.resolve();
+  return frame=>prior=prior.then(()=>write(frame));
+}
+
 // Writes are issued in order and may complete before earlier replies.
 export function orderedReader(read) {
   let prior;
