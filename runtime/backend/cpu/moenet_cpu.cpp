@@ -185,9 +185,57 @@ void layer_norm(float *x,uint64_t n,const float *w,const float *b,double eps) {
     for(uint64_t i=0;i<n;i++) x[i]=float((x[i]-mean)*s*w[i]+b[i]);
 }
 void need(bool ok,const char *why) {if(!ok) throw std::runtime_error(why);}
+void clamp_square(Row &x,float clamp) {
+    for(float &v: x) {
+        const float y=float(std::max(0.,clamp*std::tanh(double(v)/clamp)));
+        v=y*y;
+    }
+}
 }
 
-struct mnb_device {std::string error; int threads=1; bool fp4=false;};
+struct mnb_device {
+    std::string error;
+    int threads=1;
+    bool fp4=false;
+    // Whether products of this matrix take 4-bit inputs
+    bool four(const Weight &w,uint64_t matrix) const {return fp4 && w.type==MNB_MXFP4 && fits_nvfp4(w,matrix);}
+    // The product of one expert, matrix `m` of both projections
+    void expert(const Weight &up,const Weight &down,uint64_t m,const float *x,float clamp,float *to) const {
+        const auto product=[&](const Weight &w,const float *in,float *y) {
+            const bool f=four(w,m);
+            const Codes c(in,w.codes() && !f?w.k:0);
+            const Rounded r(in,f?w.k:0);
+            for(uint64_t n=0;n<w.n;n++) y[n]=f?dot_row(w,m,n,r):dot_row(w,m,n,in,&c);
+        };
+        Row h(up.n);
+        product(up,x,h.data());
+        clamp_square(h,clamp);
+        product(down,h.data(),to);
+    }
+};
+
+// Copies the matrices of the experts `ids`, in this order, out of a tensor with all of them.
+namespace {
+Weight take(const mnb_tensor &t,const uint32_t *ids,uint64_t count) {
+    Weight w;
+    w.type=t.type; w.k=t.k; w.n=t.n; w.m=count;
+    w.row=mnb::row_bytes(t.type,t.k);
+    const uint64_t one=w.row*w.n;
+    w.data.reset(new uint8_t[std::max<uint64_t>(one*count,1)]);
+    for(uint64_t i=0;i<count;i++) std::memcpy(w.data.get()+i*one,static_cast<const uint8_t *>(t.data)+ids[i]*one,one);
+    return w;
+}
+}
+
+// Experts of other segments, on this device. The reference computes them in start().
+struct mnb_pool {
+    mnb_device *dev;
+    mnb_pool_desc d;
+    struct Bank {std::vector<uint32_t> ids; Weight up,down;};
+    std::map<int32_t,Bank> banks;
+    Row products;
+    bool started=false;
+};
 
 struct mnb_segment {
     struct Layer {
@@ -206,6 +254,16 @@ struct mnb_segment {
         std::vector<uint16_t> key,value,index; // attention caches, binary16
         std::vector<Row> state;                // recurrent state after e rows is in slot e % slots
         Row inputs;                            // convolution inputs of row p are in column p % columns
+        // Experts on a helper have slot -1. Without helpers there are no slots.
+        std::vector<int32_t> slots;
+        mnb_helpers helpers{};
+        mnb_choice_fn choice=nullptr; // the second machine of a border layer asks for the router's choice
+        void *choice_context=nullptr;
+        uint64_t slot(uint64_t expert) const {
+            if(slots.empty()) return expert;
+            if(expert>=slots.size() || slots[expert]<0) throw std::runtime_error("this expert is on a helper");
+            return uint64_t(slots[expert]);
+        }
     };
     mnb_device *dev=nullptr;
     mnb_segment_desc d{};
@@ -218,6 +276,10 @@ struct mnb_segment {
     std::vector<int32_t> chosen;
     uint32_t chosen_rows=0;
     bool listing=false,in_decode=false;
+    // The first machine of a border layer: router and input projection of the block behind the last one
+    std::unique_ptr<Layer> border;
+    Row last;             // the last decode's result
+    uint32_t last_rows=0; // 0: nothing to route
 
     Layer &layer(int32_t block) {
         for(auto &l: L) if(l.l.block==block) return l;
@@ -230,6 +292,7 @@ struct mnb_segment {
         chosen.clear();
         chosen_rows=0;
         in_decode=false;
+        last_rows=0;
         for(auto &l: L) {
             if(l.l.mixer==MNB_MIXER_ATTENTION) {
                 std::fill_n(l.key.begin(),size_t(pos)*d.head_dim,uint16_t(0));
@@ -388,12 +451,7 @@ struct mnb_segment {
         return out;
     }
 
-    void clamp_square(Row &x) const {
-        for(float &v: x) {
-            const float y=float(std::max(0.,d.relu_clamp*std::tanh(double(v)/d.relu_clamp)));
-            v=y*y;
-        }
-    }
+    void clamp_square(Row &x) const {::clamp_square(x,d.relu_clamp);}
 
     // [ids ascending | weights] per row
     Row router(Layer &l,const float *x,uint32_t rows) {
@@ -425,28 +483,63 @@ struct mnb_segment {
         return out;
     }
 
+    // The router's choice of the first machine, in the form router() returns
+    Row given(const Layer &l,uint32_t rows) const {
+        const uint64_t U=d.experts_used;
+        std::vector<int32_t> ids(rows*U,-1);
+        Row w(rows*U,NAN),out(rows*2*U);
+        need(!l.choice(l.choice_context,l.l.block,rows,ids.data(),w.data()),"no router choice from the machine before this one");
+        for(uint64_t j=0;j<rows*U;j++) {
+            need(ids[j]>=0 && uint32_t(ids[j])<d.experts && (j%U==0 || ids[j]>ids[j-1]) && std::isfinite(w[j]) && w[j]>=0,"invalid router choice");
+            out[j/U*2*U+j%U]=float(ids[j]);
+            out[j/U*2*U+U+j%U]=w[j];
+        }
+        return out;
+    }
+
+    // What the first machine of a border layer computes from the residuals X behind its last block
+    void route(uint32_t rows,const Row &X,int32_t *ids,float *weights,float *latent) {
+        const uint64_t U=d.experts_used;
+        const Row q=read(X,border->f["hc_moe_read.weight"],border->f["ffn_pre_exp_norm.weight"],rows);
+        const Row pick=router(*border,q.data(),rows),l=linear(border->w["ffn_latent_down.weight"],q.data(),rows);
+        for(uint64_t j=0;j<rows*U;j++) {
+            ids[j]=int32_t(pick[j/U*2*U+j%U]);
+            weights[j]=pick[j/U*2*U+U+j%U];
+        }
+        std::copy(l.begin(),l.end(),latent);
+    }
+
     Row routed(Layer &l,const float *f,const float *q,uint32_t rows) {
-        const uint64_t U=d.experts_used,Z=d.latent,F=d.expert_width;
-        const Row pick=router(l,q,rows),latent=linear(l.w["ffn_latent_down.weight"],q,rows);
+        const uint64_t U=d.experts_used,Z=d.latent;
+        const Row pick=l.choice?given(l,rows):router(l,q,rows),latent=linear(l.w["ffn_latent_down.weight"],q,rows);
         if(listing && in_decode) for(uint64_t j=0;j<rows*U;j++) chosen.push_back(int32_t(pick[j/U*2*U+j%U]));
         const Weight &up=l.w["ffn_up_exps.weight"],&down=l.w["ffn_down_exps.weight"];
         Row part(rows*U*Z);
+        const auto expert=[&](uint64_t j) {return uint64_t(pick[j/U*2*U+j%U]);};
+        const auto here=[&](uint64_t j) {return l.slots.empty() || l.slots[expert(j)]>=0;};
+        std::vector<int32_t> ids(l.slots.empty()?0:rows*U);
+        for(uint64_t j=0;j<ids.size();j++) ids[j]=int32_t(expert(j));
+        int away=0;
+        if(!l.slots.empty()) {
+            away=l.helpers.start(l.helpers.context,l.l.block,rows,ids.data(),latent.data());
+            need(away>=0,"an expert helper failed");
+        }
         MNB_EACH_DYNAMIC(j,rows*U) {
-            const uint64_t t=j/U,e=uint64_t(pick[t*2*U+j%U]);
-            if(dev->fp4) {
-                Row h=expert(up,e,&latent[t*Z]);
-                clamp_square(h);
-                const Row y=expert(down,e,h.data());
-                std::copy(y.begin(),y.end(),&part[j*Z]);
-                MNB_NEXT;
-            }
-            const Codes c(&latent[t*Z],up.codes()?Z:0);
-            Row h(F);
-            for(uint64_t n=0;n<F;n++) h[n]=dot_row(up,e,n,&latent[t*Z],&c);
-            clamp_square(h);
-            const Codes g(h.data(),down.codes()?F:0);
-            for(uint64_t n=0;n<Z;n++) part[j*Z+n]=dot_row(down,e,n,h.data(),&g);
+            if(!here(uint64_t(j))) MNB_NEXT;
+            dev->expert(up,down,l.slot(expert(uint64_t(j))),&latent[uint64_t(j)/U*Z],d.relu_clamp,&part[uint64_t(j)*Z]);
         };
+        if(!l.slots.empty()) {
+            std::vector<int32_t> jobs(rows*U,-1);
+            Row to(rows*U*Z);
+            need(l.helpers.finish(l.helpers.context,jobs.data(),to.data())==away,"an expert helper failed");
+            std::vector<char> there(rows*U);
+            for(int i=0;i<away;i++) {
+                need(jobs[i]>=0 && uint64_t(jobs[i])<rows*U && !here(uint64_t(jobs[i])) && !there[size_t(jobs[i])],"unexpected expert product");
+                there[size_t(jobs[i])]=1;
+                std::copy_n(&to[size_t(i)*Z],Z,&part[size_t(jobs[i])*Z]);
+            }
+            for(uint64_t j=0;j<rows*U;j++) need(here(j) || there[j],"missing expert product");
+        }
         Row z(rows*Z);
         for(uint32_t t=0;t<rows;t++) {
             for(uint64_t n=0;n<Z;n++) {
@@ -465,9 +558,7 @@ struct mnb_segment {
     }
 
     // Whether products of this matrix take 4-bit inputs
-    bool fp4(const Weight &w,uint64_t matrix) const {
-        return dev->fp4 && w.type==MNB_MXFP4 && fits_nvfp4(w,matrix);
-    }
+    bool fp4(const Weight &w,uint64_t matrix) const {return dev->four(w,matrix);}
     Row expert(const Weight &w,uint64_t matrix,const float *x) const {
         Row y(w.n);
         const bool four=fp4(w,matrix);
@@ -535,7 +626,8 @@ struct mnb_segment {
                 y.insert(y.end(),c.d.begin(),c.d.end());
             }
         } else if(a.op==MNB_CHECK_LINEAR_CODES) {
-            need(l.w.count(name) && l.w[name].codes() && a.index<l.w[name].m,"unknown tensor");
+            const bool experts=name.find("_exps")!=std::string::npos;
+            need(l.w.count(name) && l.w[name].codes() && a.index<(experts?d.experts:l.w[name].m),"unknown tensor");
             const Weight &w=l.w[name];
             const uint64_t n=size(w.k+w.k/32);
             std::vector<Codes> c;
@@ -548,7 +640,7 @@ struct mnb_segment {
                 std::copy_n(in+t*n+w.k,w.k/32,c[t].d.begin());
             }
             y.resize(rows*w.n);
-            products(w,nullptr,rows,a.index,c,y);
+            products(w,nullptr,rows,experts?l.slot(a.index):a.index,c,y);
         } else if(a.op==MNB_CHECK_ACT) {
             y.assign(in,in+rows*size(a.index));
             clamp_square(y);
@@ -643,6 +735,7 @@ struct mnb_segment {
             write(X,l.f["hc_ffn_mix.weight"],l.f["hc_ffn_write.weight"],feed_forward(l,f.data(),q.data(),rows));
         }
         std::copy(X.begin(),X.end(),out);
+        if(border) {last=std::move(X); last_rows=rows;}
     }
 };
 
@@ -718,14 +811,13 @@ int mnb_segment_create(mnb_device *dev,const mnb_segment_desc *desc,mnb_segment 
 int mnb_segment_tensor(mnb_segment *s,const mnb_tensor *t) {
     return on(s,[&]{
         need(!s->ready,"segment already finished");
-        const auto shape=mnb::check_tensor(s->d,t);
-        auto &l=s->layer(t->block);
+        const bool border=s->border && t->block==s->border->l.block;
+        const auto shape=mnb::check_tensor(s->d,t,s->border?s->border->l.block:-1);
+        auto &l=border?*s->border:s->layer(t->block);
         need(!l.w.count(t->name),"tensor loaded twice");
-        Weight w;
-        w.type=t->type; w.k=t->k; w.n=t->n; w.m=t->m;
-        w.row=mnb::row_bytes(t->type,t->k);
-        w.data.reset(new uint8_t[t->bytes]);
-        std::memcpy(w.data.get(),t->data,t->bytes);
+        std::vector<uint32_t> stay;
+        for(uint32_t i=0;i<t->m;i++) if(t->m==1 || l.slots.empty() || l.slots[i]>=0) stay.push_back(i);
+        Weight w=take(*t,stay.data(),stay.size());
         if(!shape.quantized) l.f[t->name]=w.floats();
         l.w[t->name]=std::move(w);
     });
@@ -747,6 +839,8 @@ int mnb_segment_finish(mnb_segment *s) {
                 l.inputs.resize(s->columns*H*(d.rnn_key+d.rnn_steps*(d.rnn_key+d.rnn_value)));
             }
         }
+        if(s->border) for(const auto &t: mnb::border_tensors(d))
+            if(!s->border->w.count(t.name)) throw std::runtime_error("missing blk."+std::to_string(s->border->l.block)+"."+t.name);
         s->ready=true;
         s->clear(0);
     });
@@ -761,6 +855,7 @@ int mnb_segment_rollback(mnb_segment *s,uint32_t pos) {
         need(s->ready && !s->failed,"segment must be reset");
         need(pos<=s->end && s->end-pos<=s->d.max_rollback && pos>=s->floor,"rollback exceeds retained history");
         s->end=pos;
+        s->last_rows=0;
     });
 }
 int mnb_segment_decode(mnb_segment *s,uint32_t pos,uint32_t rows,const float *in,float *out) {
@@ -769,6 +864,7 @@ int mnb_segment_decode(mnb_segment *s,uint32_t pos,uint32_t rows,const float *in
         need(in && out && rows>=1 && rows<=s->d.max_rows,"invalid batch");
         need(pos==s->end && rows<=s->d.capacity-pos,"invalid position");
         s->failed=true;
+        s->last_rows=0;
         s->chosen.clear();
         s->chosen_rows=0;
         s->in_decode=true;
@@ -800,6 +896,100 @@ MNB_EXPORT int mnb_expert_read_v2(mnb_segment *s,mnb_expert_sink_v2_fn sink,void
         }
     });
 }
+// Helpers, pools and border layers. Only the self-test uses them here: they show what the devices have to do.
+MNB_EXPORT int mnb_place_experts_v1(mnb_segment *s,int32_t block,const int32_t *slots,const mnb_helpers *helpers) {
+    return on(s,[&]{
+        auto &l=s->layer(block);
+        need(!s->ready && l.w.empty() && l.slots.empty() && l.l.ffn==MNB_FFN_ROUTED && slots && helpers && helpers->start && helpers->finish,"invalid expert placement");
+        int32_t next=0;
+        for(uint32_t i=0;i<s->d.experts;i++) if(slots[i]!=-1) need(slots[i]==next++,"invalid expert slots");
+        l.slots.assign(slots,slots+s->d.experts);
+        l.helpers=*helpers;
+    });
+}
+MNB_EXPORT int mnb_border_choice_v1(mnb_segment *s,int32_t block,mnb_choice_fn choice,void *context) {
+    return on(s,[&]{
+        need(s && !s->ready && choice,"invalid border layer");
+        auto &l=s->L.front();
+        need(l.l.block==block && l.l.ffn==MNB_FFN_ROUTED && l.w.empty() && !l.choice,"only a segment's first block can take another router's choice");
+        l.choice=choice;
+        l.choice_context=context;
+    });
+}
+MNB_EXPORT int mnb_border_bind_v1(mnb_segment *s,int32_t block) {
+    return on(s,[&]{
+        const auto &d=s->d;
+        need(!s->ready && !s->border && block==s->layers.back().block+1,"a border layer has to follow the last block");
+        need(d.experts_used && d.experts_used<=d.experts && d.latent,"invalid expert sizes");
+        s->border=std::make_unique<mnb_segment::Layer>();
+        s->border->l={block,0,MNB_FFN_ROUTED,0};
+    });
+}
+MNB_EXPORT int mnb_border_route_v1(mnb_segment *s,uint32_t rows,const float *frame,int32_t *ids,float *weights,float *latent) {
+    return on(s,[&]{
+        need(s->ready && !s->failed && s->border,"no border layer");
+        need(rows && rows==s->last_rows && ids && weights && latent,"the border layer needs the rows of the last decode");
+        s->route(rows,frame?Row(frame,frame+size_t(rows)*s->d.width*s->d.streams):s->last,ids,weights,latent);
+    });
+}
+MNB_EXPORT int mnb_pool_create_v1(mnb_device *dev,const mnb_pool_desc *d,mnb_pool **pool) {
+    return guard(dev,[&]{
+        need(dev && pool && d && d->struct_size>=sizeof(*d) && d->latent && d->latent%32==0 && d->expert_width && d->expert_width%32==0 && d->max_jobs,"invalid expert pool");
+        *pool=new mnb_pool{dev,*d,{},{},false};
+    });
+}
+MNB_EXPORT void mnb_pool_destroy_v1(mnb_pool *p) {delete p;}
+MNB_EXPORT int mnb_pool_tensor_v1(mnb_pool *p,const mnb_tensor *t,const uint32_t *ids,uint32_t count) {
+    return guard(p?p->dev:nullptr,[&]{
+        need(p && t && t->struct_size>=sizeof(*t) && t->name && t->data && ids && count,"invalid expert tensor");
+        const bool up=!std::strcmp(t->name,"ffn_up_exps.weight");
+        need(up || !std::strcmp(t->name,"ffn_down_exps.weight"),"unknown expert tensor");
+        need(t->type==MNB_MXFP4 && t->k==(up?p->d.latent:p->d.expert_width) && t->n==(up?p->d.expert_width:p->d.latent) &&
+             t->bytes==mnb::row_bytes(t->type,t->k)*t->n*t->m,"wrong expert tensor");
+        for(uint32_t i=0;i<count;i++) need(ids[i]<t->m && (!i || ids[i]>ids[i-1]),"invalid expert numbers");
+        auto &b=p->banks[t->block];
+        const std::vector<uint32_t> list(ids,ids+count);
+        need(b.ids.empty() || b.ids==list,"both projections need the same experts");
+        auto &w=up?b.up:b.down;
+        need(!w.data,"tensor loaded twice");
+        b.ids=list;
+        w=take(*t,ids,count);
+    });
+}
+MNB_EXPORT int mnb_pool_start_v1(mnb_pool *p,int32_t block,const mnb_pool_job *jobs,uint32_t count,const float *latent) {
+    return guard(p?p->dev:nullptr,[&]{
+        need(p && !p->started && jobs && latent && count && count<=p->d.max_jobs,"invalid expert jobs");
+        const auto b=p->banks.find(block);
+        need(b!=p->banks.end() && b->second.up.data && b->second.down.data,"no experts of this block");
+        for(uint32_t i=0;i<count;i++) need(jobs[i].slot<b->second.ids.size(),"invalid expert slot");
+#ifdef _OPENMP
+        omp_set_num_threads(p->dev->threads);
+#else
+        mnb::Pool::get().threads=p->dev->threads;
+#endif
+        p->products.resize(size_t(count)*p->d.latent);
+        MNB_EACH_DYNAMIC(j,count) {
+            p->dev->expert(b->second.up,b->second.down,jobs[j].slot,latent+size_t(jobs[j].row)*p->d.latent,p->d.relu_clamp,&p->products[size_t(j)*p->d.latent]);
+        };
+        p->started=true;
+    });
+}
+MNB_EXPORT int mnb_pool_finish_v1(mnb_pool *p,const float **products,mnb_pool_times *times) {
+    return guard(p?p->dev:nullptr,[&]{
+        need(p && p->started && products,"no expert jobs were started");
+        p->started=false;
+        *products=p->products.data();
+        if(times) *times={};
+    });
+}
+MNB_EXPORT int mnb_pool_memory_v1(mnb_pool *p,mnb_memory *m) {
+    return guard(p?p->dev:nullptr,[&]{
+        need(p && m && m->struct_size>=sizeof(*m),"invalid memory query");
+        m->weights=m->state=m->scratch=0;
+        for(const auto &b: p->banks) for(const auto *w: {&b.second.up,&b.second.down}) m->weights+=w->row*w->n*w->m;
+        m->host=4*p->products.size();
+    });
+}
 int mnb_segment_memory(mnb_segment *s,mnb_memory *m) {
     return on(s,[&]{
         need(m && m->struct_size>=sizeof(*m),"invalid memory query");
@@ -809,6 +999,7 @@ int mnb_segment_memory(mnb_segment *s,mnb_memory *m) {
             m->state+=2*(l.key.size()+l.value.size()+l.index.size())+4*l.inputs.size();
             for(const auto &r: l.state) m->state+=4*r.size();
         }
+        if(s->border) for(const auto &w: s->border->w) m->weights+=w.second.row*w.second.n*w.second.m;
     });
 }
 int mnb_segment_check(mnb_segment *s,const mnb_check_args *a) {
@@ -821,12 +1012,14 @@ int mnb_segment_check(mnb_segment *s,const mnb_check_args *a) {
         if(a->op==MNB_CHECK_LINEAR) {
             need(a->name && l.w.count(a->name),"unknown tensor");
             const Weight &w=l.w[a->name];
-            need(a->index<w.m,"invalid matrix index");
+            const bool experts=std::string(a->name).find("_exps")!=std::string::npos;
+            need(a->index<(experts?s->d.experts:w.m),"invalid matrix index");
+            const uint64_t matrix=experts?l.slot(a->index):a->index;
             need(a->in_count==rows*w.k && a->out_count==rows*w.n,"wrong buffer size");
-            if(s->fp4(w,a->index)) for(uint64_t t=0;t<rows;t++) {
-                const Row z=s->expert(w,a->index,a->in+t*w.k);
+            if(s->fp4(w,matrix)) for(uint64_t t=0;t<rows;t++) {
+                const Row z=s->expert(w,matrix,a->in+t*w.k);
                 y.insert(y.end(),z.begin(),z.end());
-            } else y=linear(w,a->in,rows,a->index);
+            } else y=linear(w,a->in,rows,matrix);
         } else if(a->op==MNB_CHECK_MIXER) {
             need(a->in_count==rows*E && a->out_count==rows*E && rows<=s->d.capacity-s->end,"wrong buffer size");
             y=s->mixer(l,Row(a->in,a->in+rows*E),s->end,a->rows);
