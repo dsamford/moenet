@@ -44,7 +44,7 @@ PINNED = {
     LINUX_NATIVE / "moenet-native-check": "74d74cabd884987cbeb6bef0bc306b79ab8b0b2ba714159351a3e398e2e8ab27",
     LINUX_NATIVE / "libmoenet_cpu.so": "729f9219c01663eb5930112d8c3f8c8aa06fe7d474d7c924e72b5e2cc5559738",
     LINUX_NATIVE / "libmoenet_hip.so": "9989bfd2c14ad54737ccf159f52d2e3fe00a2efbe8b942a58aab34b59a2f9e23",
-    LINUX_SYCL / "libmoenet_sycl.so": "31264d033401ae88cff1d90744918b8fb912c2aaee426b8da06616a3785418b9",
+    LINUX_SYCL / "libmoenet_sycl.so": "75fe2d73e844d710f5ce68434f3e9f56e8ec0b3e48a23061a0f98e6499f7c859",
     LINUX_CUDA / "libmoenet_cuda.so": "1fe5573227367bc23d42c838de4427997c893aca41adb74bc4a65af3c9fe46c6",
     LINUX_NATIVE / "LICENSE-hip": "b185aaa652b0bf066c37a0d6314ce4bf4521e4a3c9bf46edd2f6a777ac522223",
     LLAMA / "LICENSE": "94f29bbed6a22c35b992c5c6ebf0e7c92f13b836b90f36f461c9cf2f0f1d010d",
