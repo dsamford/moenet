@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import {setTimeout as delay} from 'node:timers/promises';
 import {duplexPair,PassThrough} from 'node:stream';
 import {readFile} from 'node:fs/promises';
-import {flashRequestReader,flashCoordinatorOptions,runFlashSite} from '../runtime/wan/flash-runtime.mjs';
+import {flashRequestReader,automaticWarmPrefix,flashCoordinatorOptions,runFlashSite} from '../runtime/wan/flash-runtime.mjs';
 import {flashReservationKey,flashResident} from '../runtime/wan/flash-resident.mjs';
 import {flashPins} from '../runtime/wan/flash-expert-pins.mjs';
 import {flashHandshake,flashPipeReader} from '../runtime/wan/flash-chain.mjs';
@@ -112,4 +112,17 @@ test('resident lease expires while idle, never in a request',async()=>{
   await delay(40);
   assert.equal(closed,true);
   assert.equal(pool.occupied,false);
+});
+
+test('an automatic Flash session warms up past 2,048 tokens unless the settings decide',()=>{
+  const session={context:32768,rollback:7},local={site:'coordinator'};
+  assert.equal(automaticWarmPrefix(local,session).warmPrefix,2056);
+  assert.equal(local.warmPrefix,undefined);
+  for(const own of [{warmPrefix:0},{warmPrefix:16384},{warmup:false},{fillContextFromPrefix:true}])
+    assert.deepEqual(automaticWarmPrefix(own,session),own);
+  assert.deepEqual(automaticWarmPrefix(local,{context:2048,rollback:3}),local);
+  assert.equal(automaticWarmPrefix(local,{context:2071,rollback:3}).warmPrefix,undefined);
+  assert.equal(automaticWarmPrefix(local,{context:2072,rollback:3}).warmPrefix,2056);
+  const ready=automaticWarmPrefix(local,{context:2096,rollback:7});
+  assert.equal(flashCoordinatorOptions(ready,{context:2096,rollback:7},{strictDevice:d.id},[worker],[gpu]).warmPrefix,2056);
 });

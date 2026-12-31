@@ -347,6 +347,15 @@ export function forwardFlashDecoder(session,links,stages,{socket,readUp}) {
   return serveFlashHop(session,0,links,stages,{pipe:socket});
 }
 
+// The draft model uses other shaders past 2,048 positions. Without this prefix
+// their first use stops a request, on some drivers for more than half a minute.
+export const longWarmPrefix=2056;
+export function automaticWarmPrefix(config,{context,rollback}) {
+  if(config.warmPrefix!==undefined||config.warmup===false||config.fillContextFromPrefix||
+     context-gpuWarmReserve(rollback)<longWarmPrefix) return config;
+  return {...config,warmPrefix:longWarmPrefix};
+}
+
 export function flashCoordinatorOptions(config,session,binding,workers,gpus) {
   const {warmup=true,warmPrefix=0,coordinatorBackend='vulkan',draftKernels='ggml'}=config;
   if(typeof warmup!=='boolean'||!Number.isSafeInteger(warmPrefix)||warmPrefix<0||
