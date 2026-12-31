@@ -68,6 +68,8 @@ Both sites need one file per layer. The machine that owns a set also needs `MOEN
 
 The digest is HMAC-SHA256 over the model, the layer and the numbers. Without the key, guesses can't be tested. The same set under the same key gives the same digest, so others can see that a set was used again. Make a new file for a new key.
 
+Owner and helper are two cards of one machine today, so one file is enough. If a helper in another machine of the same local network becomes possible, only those two machines would exchange the numbers and a key of their own, over their direct encrypted link. Everyone else would still see just the digest.
+
 Two things remain visible. The number of experts is part of the route, because the memory check needs it. And the coordinator sees how long each machine takes for a batch, as in any session.
 
 While `MOENET_EXPERT_PRIVATE` is set, `MOENET_EXPERT_SHARE=1` alone does not send counts per expert. That needs `MOENET_EXPERT_SHARE_PRIVATE=1` as well, and gives away much of what the digest hides.

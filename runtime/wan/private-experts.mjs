@@ -55,6 +55,9 @@ export function readPrivateList(file,model,modelSha256,{platform=process.platfor
 // The part of a route that every site may see:
 // {version:1,modelSha256,inexact?,layers:[["site/Vulkan0",routed layers],...],
 //  moves:[{site,from,to,layer,experts,set},...]}
+// `to` is a card of `site`. A helper in another machine would need a new version that names
+// its site. The digest covers neither machine nor card, so it would stay the same, and the
+// two machines could share one key for their pair.
 export function validatePrivateRoute(route,model,modelSha256) {
   need(only(route,['version','modelSha256','inexact','layers','moves'])&&route.version===1&&
     (route.inexact===undefined||typeof route.inexact==='boolean'),'unknown route format');

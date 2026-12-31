@@ -729,7 +729,8 @@ async function runSite(config,snapshot,options,{path,paths,preparePeers,qualific
     budgets=checkFlashBudget(local,workers,gpus,inventory,caps);
     await checkFlashQualification({config,workers,gpus,signal,qualification});
     if(index===0) binding=flashCoordinatorOptions(config,session,flashDecoderBinding(local[0],gpus),workers,gpus);
-    if(plan.expertMoves.some(m=>m.site===config.site))
+    // For MOENET_EXPERT_PLACEMENT, which a private route does not take.
+    if(plan.expertMoves.some(m=>m.site===config.site&&m.set===undefined))
       console.error('Expert route on '+config.site+' '+expertRouteRevision(plan,session,config.site,workers));
     specs=local.map(d=>flashStageSpec(plan,session,d,workers,manifest,config.modelDir,config.threads));
   }

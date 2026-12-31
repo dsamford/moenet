@@ -167,8 +167,7 @@ const gpu=object({index:need(int(64)),device:match(/^(Vulkan\d{1,3}|CPU)$/),name
   // `handoff` is how batches reach this worker: from its parent, or from the worker before.
   handoff:oneOf('pipe','shared'),decoderBytes:int(),moved:object({to:int(64),layer:int(64),firstExpert:int(4096),weightBytes:int(),scratchBytes:int()}),
   // Every fixed split of this owner. Never the expert numbers, whatever chose them.
-  splits:list(object({to:need(int(64)),layer:need(positive(64)),experts:need(positive(511)),bytes:need(int()),
-    kind:need(oneOf('suffix','list','private')),set:hash,sameKernel:need(flag)}),256)});
+  splits:list(object({to:int(64),layer:int(64),experts:int(511),bytes:int(),kind:word,set:hash,sameKernel:flag}),256)});
 // The large tables. One bad value costs its own table, never the whole part.
 const tables={
   batches:{names:batchColumns,read:table(batchColumns,maxBatches),check(b) {
