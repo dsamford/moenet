@@ -2,7 +2,7 @@
 // samples by enrolled worker ID. Never carry sockets, addresses, credentials,
 // per-batch observations, or approval decisions across sessions.
 import {estimatePipeline} from './site-cost.mjs';
-import {flashCodec} from './flash-codec.mjs';
+import {flashCodec,flashFormats} from './flash-codec.mjs';
 import {flashGeometry} from './flash-model.mjs';
 import {pipelineDepth} from './lanes.mjs';
 
@@ -40,7 +40,10 @@ export function orderFlashSites(sites,{relay,include,privateExperts,expertPlan,l
     return sites;
   const names=new Set(sites.slice(1).map(s=>s.id));
   if(!Array.isArray(peerCosts)||peerCosts.length>names.size*(names.size-1)) throw Error('Invalid Flash peer cost count');
-  const formatOf=kind=>formats?.[kind==='local'?'lan':'wan']??format??(kind==='local'?'float32':'int8');
+  const formatOf=link=>{
+    const kind=link==='local'?'lan':'wan';
+    return formats?.[kind]??format??flashFormats[kind];
+  };
   const directions=new Map();
   for(const m of peerCosts) {
     if(!Array.isArray(m?.ids)||m.ids.length!==2||m.ids[0]===m.ids[1]||!m.ids.every(id=>names.has(id))||

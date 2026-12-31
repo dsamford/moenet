@@ -13,9 +13,9 @@ const inventory=id=>({id,manifestSha256,devices:[gpu(0)]});
 const io={beat:Buffer.alloc(16),log:()=>{},busy:()=>false};
 const links=Object.fromEntries(['a','b','tail'].map(id=>[id,{class:'internet',rttMs:50}]));
 
-async function discover(t,options={},cache=false) {
+async function discover(t,options={},cache=false,log=io.log) {
   const last=new Map(),pending=[];
-  const server=flashDiscovery({...io,pricer:()=>undefined,
+  const server=flashDiscovery({...io,log,pricer:()=>undefined,
     put:async(socket,msg)=>last.set(socket,msg),
     get:async socket=>{
       const m=last.get(socket);
@@ -45,6 +45,20 @@ test('automatic private Flash selects a measured peer path but keeps the tail an
   assert.deepEqual(await discover(t,{},true),['home','a','b','tail']);
   assert.deepEqual(await discover(t,{include:['a','b','tail']}),['home','a','b','tail']);
   await assert.rejects(discover(t,{include:['a','b','tail'],peerCosts:[{ids:['a','stale'],link:'internet',rttMs:1}]}),/Invalid Flash peer cost/);
+});
+
+test('automatic private Flash prices internet links as float32 unless the policy names a format',async t=>{
+  const slow=Object.fromEntries(Object.entries(links).map(([id,l])=>[id,{...l,upMbps:35,downMbps:100}]));
+  const estimate=async extra=>{
+    const lines=[];
+    await discover(t,{links:slow,peerCosts:undefined,...extra},false,l=>lines.push(l));
+    return Number(lines.map(l=>/placement estimate ([\d.]+) ms per prompt/.exec(l)?.[1]).find(Boolean));
+  };
+  const usual=await estimate();
+  assert.ok(usual>0);
+  assert.equal(usual,await estimate({formats:{wan:'float32'}}));
+  assert.equal(usual,await estimate({format:'float32'}));
+  assert.ok(await estimate({formats:{wan:'int8'}})<usual);
 });
 
 test('only validated automatic Flash assignments may save price answers',async t=>{

@@ -25,6 +25,16 @@ test('six-site Flash order follows directional peer costs and retains the coordi
   }
 });
 
+test('an order of Flash sites without a chosen format is priced as float32',()=>{
+  const four=['win','a','b','tail'].map(id=>({id})),links=Object.fromEntries(['a','b','tail'].map(id=>[id,{class:'internet',rttMs:40,upMbps:1000,downMbps:1000}]));
+  // Straight from b to the tail is quicker, but narrow. From a it is wide and slower.
+  const peers=[sample('b','tail',200),{...sample('a','tail'),rttMs:45}];
+  const order=extra=>ids(orderFlashSites(four,{relay:true,rows:8,pipeline:12,links,peerCosts:peers,...extra}));
+  assert.deepEqual(order({}),order({formats:{wan:'float32',lan:'float32'}}));
+  assert.deepEqual(order({}),order({format:'float32'}));
+  assert.notDeepEqual(order({}),order({formats:{wan:'int8'}}));
+});
+
 test('Flash never trades a feasible cache-only placement for a faster unavailable order',()=>{
   const fixed=structuredClone(sites);
   fixed[4].devices[0].fetchBudget={groups:0,cached:[24,25,26,27,28,29,30]};

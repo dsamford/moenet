@@ -1,6 +1,10 @@
 import {activationCodec,linkFormat} from './link-format.mjs';
 import {flashGeometry} from './flash-model.mjs';
 
+// Where nobody chose a format. Nano has its own rule in link-format.mjs.
+// Plans, prices and routes all read this one, so they count the bytes sent.
+export const flashFormats=Object.freeze({wan:'float32',lan:'float32'});
+
 // Payload primitives for a negotiated Flash session. Never reinterpret an
 // untyped Nano socket. Callers must bind the model and verify expected rows.
 const codec=activationCodec(flashGeometry.width);

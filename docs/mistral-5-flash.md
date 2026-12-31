@@ -124,7 +124,7 @@ The `settings.json` file specifies a positive `epoch`, total context and the SHA
 }
 ~~~
 
-Link formats work as for Nano. Without `"format"` in the settings, `assemble` takes `--wan-format` (default `int8`) and `--lan-format` (default `float32`). Both are part of the fingerprint, and each measured link picks one of them. Add `--wan-format float32` for a first correctness run. A `"format"` in the settings applies to every link. Private links with their own TLS endpoints use `float32` unless `"format"` is set. For three or more sites without `--relay`, assembly preserves the original private-chain behavior with a single fixed format.
+Links use `float32` unless you choose otherwise, see [link formats](#link-formats). Private links with their own TLS endpoints use `float32` unless `"format"` is set. For three or more sites without `--relay`, assembly preserves the original private-chain behavior with a single fixed format.
 
 Share the immutable `route.json` privately. The plan lists the participating sites, shard filenames, estimated allocations, expert ranges and fingerprint. Only those sites participate. On a membership or memory change, collect fresh probes, increment the epoch and recompute. A changed route requires new approvals. There is no in-flight migration. A disconnection ends the request. Start subsequent sessions with fresh state.
 Newly assembled routes prefer whole groups. When a local expert split is necessary, the planner balances free memory between its two cards in 32-expert increments. Previously assembled routes keep their original cuts. Reassemble if the roster or available memory changes and approve the new fingerprint.
@@ -213,6 +213,16 @@ Keep `bin` pointed at the main package bin directory for the native worker. The 
 Warm-up runs once per load. It exercises the local pipeline, verification widths and MTP commits using synthetic return vectors without sending them to Linux. The optional warm prefix primes the sparse path using cache metadata. It must fit the context with room for rollback. Automatic Flash sessions warm a full batch starting at position 2,048 when the context has room. The default prefix is 2,056 with eight rows and 2,064 with sixteen. The first load may take longer while the driver compiles the kernels. Explicit values, fixed routes and capacity-fill requests retain their existing behavior. Set `"warmPrefix": 0` to disable the long prefix while keeping ordinary warm-up. Warm-up clears the contexts before the first prompt. Set `"warmup": false` and omit `warmPrefix` for a cold control.
 
 Check `coordinator.backend`, `draftKernels`, `overlap` and `warmupMs`, then compare `residency.id`, `request` and `reused` across reports. Use `report.firstTokenMs` for prefill through the first output and divide the remaining generated token count by the remaining wall time for generation. Report process loading and warm-up separately.
+
+### Link formats
+
+Flash sends `float32` on every link by default, which is exact. This differs from Nano, where compatible internet links default to INT8. A choice always wins over the default:
+
+* `assemble` accepts `--wan-format` for internet links and `--lan-format` for local ones.
+* `flash auto` reads the same two choices from its policy file, for example `"formats":{"wan":"int8"}`.
+* A `"format"` in either file applies to every link. Combining it with a choice per class is an error.
+
+Both formats are part of the fingerprint, and each measured link picks one of them. INT8 sends 28% of the bytes. It rounds values, so later tokens can differ. Consider it if a slow upload limits long prompts. Routes that are already saved name their formats and keep them.
 
 ### Check the activation format
 

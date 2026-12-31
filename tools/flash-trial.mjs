@@ -12,8 +12,9 @@ import {assembleFlash,flashTimes} from './flash-auto.mjs';
 import {flashPins} from '../runtime/wan/flash-expert-pins.mjs';
 import {publicMoves} from '../runtime/wan/private-experts.mjs';
 
-const usage='node tools/flash-trial.mjs probe LOCAL.json --out SNAPSHOT.json [--state DIR] | layout SPLIT_DIRECTORY | audit SPLIT_DIRECTORY [--hash-threads N] | assemble SETTINGS.json COORDINATOR.json WORKER.json ... --out ROUTE.json [--relay] [--with SITE[,SITE...]] [--wan-format int8] [--lan-format float32] | plan ROUTE.json | verify ROUTE.json LOCAL.json | load ROUTE.json LOCAL.json --out NEW_REPORT.json | run ROUTE.json LOCAL.json --out NEW_REPORT.json [--state DIR] [--wait | --once] [--no-report]\n'+
+const usage='node tools/flash-trial.mjs probe LOCAL.json --out SNAPSHOT.json [--state DIR] | layout SPLIT_DIRECTORY | audit SPLIT_DIRECTORY [--hash-threads N] | assemble SETTINGS.json COORDINATOR.json WORKER.json ... --out ROUTE.json [--relay] [--with SITE[,SITE...]] [--wan-format float32|bf16|int8] [--lan-format float32|bf16|int8] | plan ROUTE.json | verify ROUTE.json LOCAL.json | load ROUTE.json LOCAL.json --out NEW_REPORT.json | run ROUTE.json LOCAL.json --out NEW_REPORT.json [--state DIR] [--wait | --once] [--no-report]\n'+
   'node tools/flash-trial.mjs qualify LOCAL.json --state DIR --pci PCI_ADDRESS (offline, Linux gfx906 or a Mac with metal:0)\n'+
+  'Values travel as float32 unless --wan-format, --lan-format or "format" in the settings says otherwise.\n'+
   'Assemble in route order. --relay uses outbound worker connections. Sites are chosen automatically. --with requires the named sites to own layers.\n'+
   'For a direct hop enable --peer-links on --server and on both adjacent flash run workers. Workers may also set --peer-address HOST:PORT [--peer-listen IP:PORT]. Setup failure keeps the relay.\n'+
   'The coordinator matches ready workers by site. To disambiguate, set "workers": {"p620":"ENROLLMENT_ID","lab":"ENROLLMENT_ID"} in its private LOCAL.json.';

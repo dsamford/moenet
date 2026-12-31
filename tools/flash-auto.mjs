@@ -9,6 +9,7 @@ import {flashMaxOffers,flashMaxRemote,flashGeometry,flashRouted} from '../runtim
 import {maxBoxes} from '../runtime/wan/layer-files.mjs';
 import {parseVramLimit,pciAddress} from '../runtime/wan/gpu-memory.mjs';
 import {linkFormat} from '../runtime/wan/link-format.mjs';
+import {flashFormats} from '../runtime/wan/flash-codec.mjs';
 import {batchRows,contextSize} from '../runtime/wan/context.mjs';
 import {pipelineDepth} from '../runtime/wan/lanes.mjs';
 import {validateExpertPlan,residentStages} from '../runtime/wan/resident-experts.mjs';
@@ -155,7 +156,7 @@ export function assembleFlash(trial,probes) {
   if(formats!==undefined&&!known(formats,['wan','lan'])) throw Error('Invalid Flash link formats');
   const options={epoch,manifestSha256,rows,pipeline,...(relay&&{relay:true}),...(links!==undefined&&{links:structuredClone(links)}),
     ...(format!==undefined||directChain?{format:linkFormat(format)}:
-      {formats:{wan:linkFormat(formats?.wan??'int8'),lan:linkFormat(formats?.lan??'float32')}})};
+      {formats:{wan:linkFormat(formats?.wan??flashFormats.wan),lan:linkFormat(formats?.lan??flashFormats.lan)}})};
   // Peer costs rank orders. A faster path may put a cache-only GPU at
   // the wrong layer. Keep the original feasible order in that case.
   const ordered=orderFlashSites(sites,trial);
