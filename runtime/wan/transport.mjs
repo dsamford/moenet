@@ -225,7 +225,8 @@ function openWorker(owner,model,threads,options) {
       ...(native&&{native:workerSummary(native)})}));
   let joining=false;
   const opened=Promise.withResolvers();
-  const expert=expertConfirmation(env,child.stdin);
+  const submit=orderedWriter(frame=>write(child.stdin,frame));
+  const expert=expertConfirmation(env,child.stdin,frame=>joining&&submit(frame));
   if(strictGpu) createInterface({input:child.stderr}).on('close',()=>opened.resolve()).on('line',line=>{
     expert?.observe(line);
     allocation?.observe(line);
@@ -242,7 +243,6 @@ function openWorker(owner,model,threads,options) {
   child.stderr.on('data',b=>{diag=(diag+b).slice(-1024);if(trace)traceLog=(traceLog+b).slice(-512*1024);});
   child.stdin.on('error',e=>{diag+=' '+e.message;});
   const read=reader(child.stdout,segment),queued=orderedReader(read);
-  const submit=orderedWriter(frame=>write(child.stdin,frame));
   return {
     pid:child.pid,
     get joining() {return joining;},
@@ -284,7 +284,7 @@ function openWorker(owner,model,threads,options) {
     },
     async close() {
       expert?.finish();
-      await closeSegment(child,closed,2000,profiled);
+      await closeSegment(child,closed,2000,profiled,expert?.lastMarker);
     }
   };
 }
