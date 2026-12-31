@@ -461,7 +461,7 @@ export async function connectFlash({state=defaultState,config,signal,keep=true,r
   return joinFlash({state,config:assigned,snapshot,options,keep,signal,onResult,reports},hooks);
 }
 
-export async function startServer(opts,{modelRoot=join(home,'models','phase0'),sendFiles=sendLayers,sendLayer=sendLayerFiles,run=runSite,probe=placementDevices,prepare=prepareCache,prepareLayers=prepareLayerCache,resolveLocal=localWorkers,marks=cardMarks,testLocal=testCards,beating,runFlash=runFlashSite,flashProbe:probeFlash=flashProbe,time=layerTime,log=console.log}={}) {
+export async function startServer(opts,{modelRoot=join(home,'models','phase0'),sendFiles=sendLayers,sendLayer=sendLayerFiles,run=runSite,probe:probeHook,prepare=prepareCache,prepareLayers=prepareLayerCache,resolveLocal=localWorkers,marks=cardMarks,testLocal=testCards,beating,runFlash=runFlashSite,flashProbe:probeFlash=flashProbe,time=layerTime,log=console.log}={}) {
   const model=gpuModel(opts.profile),{id:profile}=model;
   const pricing=await loadResidentPricing(opts['resident-experts']);
   const splitPricing=!!pricing.nano?.plan.splits.length;
@@ -514,6 +514,7 @@ export async function startServer(opts,{modelRoot=join(home,'models','phase0'),s
   const defaultFormats={wan:opts['wan-format'],lan:opts['lan-format']};
   for(const f of Object.values(defaultFormats)) phaseFormats(f);
   const resolved=await testLocal(await resolveLocal(local),join(state,'self-test.local.json'),{log}),workers=resolved.map(workerSummary);
+  const probe=probeHook??(config=>placementDevices(config,resolved));
   const cuda=process.env.MOENET_COORDINATOR==='cuda';
   if(cuda) {
     if(profile!=='mxfp4'||workers[0]?.backend!=='cuda') throw Error('CUDA coordinator requires a native CUDA worker and MXFP4');
@@ -1499,7 +1500,7 @@ export async function joinServer(opts,hooks={}) {
   finally {await unlock();}
 }
 
-async function joinWorker(opts,{receiveFiles=receiveLayers,receiveLayer=receiveLayerFiles,run=runSite,probe=placementDevices,prepare=prepareCache,prepareLayers=prepareLayerCache,resolveLocal=localWorkers,marks=cardMarks,testLocal=testCards,beating,time=layerTime,peerOptions,discover=discoverLinuxGpus,log=console.log}={}) {
+async function joinWorker(opts,{receiveFiles=receiveLayers,receiveLayer=receiveLayerFiles,run=runSite,probe:probeHook,prepare=prepareCache,prepareLayers=prepareLayerCache,resolveLocal=localWorkers,marks=cardMarks,testLocal=testCards,beating,time=layerTime,peerOptions,discover=discoverLinuxGpus,log=console.log}={}) {
   const model=gpuModel(opts.profile),{id:profile}=model;
   const enrollOnly=opts['enroll-only']===true;
   if(enrollOnly&&(!opts.join||opts['allow-inference']||opts['sync-only']||opts.layers!==undefined||opts['peer-links']))
@@ -1564,6 +1565,7 @@ async function joinWorker(opts,{receiveFiles=receiveLayers,receiveLayer=receiveL
   const local={site:'linux',profile,linuxDevices:request.linuxDevices,...choice};
   siteChoice(local);
   const resolved=opts['allow-inference']&&!elastic?await testLocal(await resolveLocal(local),join(state,'self-test.local.json'),{log}):undefined,workers=resolved?.map(workerSummary);
+  const probe=probeHook??(config=>placementDevices(config,resolved));
   const verifyLocal=nativeLaunchGuard(resolved,join(state,'self-test.local.json'),resolveLocal,testLocal);
   const layerMs=await siteTimes(state,resolved,opts['layer-ms'],time,log);
   const capFile=join(state,'vram.local.json'),timesFile=join(state,'layer-ms.local.json');
