@@ -58,7 +58,7 @@ Without them, a result travels from one worker to the coordinator and from there
 
 For a resident session with all required files already cached, add `--cache-only --resident` on each worker. Every direct link negotiates a format supported by both ends. Compatible internet links default to INT8. Local links, IQ2 and peers without INT8 support default to float32. Use `--lan-format float32 --wan-format float32` for a comparison without transport rounding.
 
-The planner first chooses the machines and their order using the relay costs. Only adjacent workers in that order receive introductions. Before any layers load, they try the following paths and compare the measured direct connection with the relay. A failed warm-up falls back to the relay.
+The planner first chooses the machines and their order using the relay costs. Only adjacent workers in that order receive introductions. Before any layers load, they try the following paths and compare the measured direct connection with the relay. A failed warm-up falls back to the relay. If a named address can't be reached in either direction, each direction gets one more try, because a busy computer can miss the few seconds.
 
 1. **IPv6**, if both have a public address.
 2. **IPv4 through home routers.** Each worker opens a fresh port. The coordinator verifies the reported endpoint against a connection it observed from the enrolled worker for this attempt. Both workers then dial at the same moment. This can work without router changes. Workers seen behind the same public IP, or both beside the coordinator on private addresses, may use their private addresses.

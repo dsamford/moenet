@@ -252,26 +252,31 @@ export async function introduceMachines(machines,{formatOf,sessionId=newPeerSess
     rest=rest.filter(([a,b])=>!done.has(both(a.id,b.id)));
   }
   // Then the addresses that owners named. First one direction for every pair,
-  // then the other for those that failed.
-  let open=rest.map(([a,b])=>known.get(b.id).address?[a,b]:[b,a]);
-  for(let round=0;round<2&&open.length;round++) {
-    const tries=open.filter(([,to])=>known.get(to.id).address),entries=[];
-    for(const [from,to] of open) if(!known.get(to.id).address&&!reasons.has(both(from.id,to.id))) reasons.set(both(from.id,to.id),'no-address');
-    for(const [from,to] of tries) {
-      entries.push([from,{id:to.id,certificate:known.get(to.id).certificate,address:known.get(to.id).address,near:sameNetwork(plainAddress(from.host),plainAddress(to.host))}],[to,{id:from.id,certificate:known.get(from.id).certificate}]);
-    }
-    if(!tries.length) break;
-    const said=(await spread('introduce',entries))('links');
-    const next=[];
-    for(const [from,to] of tries) {
-      const a=said(from,to),b=said(to,from),key=both(from.id,to.id);
-      if(good(a,b)) joined(from,to,a,b);
-      else {
-        reasons.set(key,[a,b].some(x=>x?.reason==='refused')?'refused':'unreachable');
-        next.push([to,from]);
+  // then the other for those that failed. A busy machine can miss its few
+  // seconds, so both directions get a second try. A wrong certificate doesn't.
+  for(const again of [false,true]) {
+    let open=rest.filter(([a,b])=>!again||reasons.get(both(a.id,b.id))==='unreachable')
+      .map(([a,b])=>known.get(b.id).address?[a,b]:[b,a]);
+    for(let round=0;round<2&&open.length;round++) {
+      const tries=open.filter(([,to])=>known.get(to.id).address),entries=[];
+      for(const [from,to] of open) if(!known.get(to.id).address&&!reasons.has(both(from.id,to.id))) reasons.set(both(from.id,to.id),'no-address');
+      for(const [from,to] of tries) {
+        entries.push([from,{id:to.id,certificate:known.get(to.id).certificate,address:known.get(to.id).address,near:sameNetwork(plainAddress(from.host),plainAddress(to.host))}],[to,{id:from.id,certificate:known.get(from.id).certificate}]);
       }
+      if(!tries.length) break;
+      const said=(await spread('introduce',entries))('links');
+      const next=[];
+      for(const [from,to] of tries) {
+        const a=said(from,to),b=said(to,from),key=both(from.id,to.id);
+        if(good(a,b)) joined(from,to,a,b);
+        else {
+          reasons.set(key,[a,b].some(x=>x?.reason==='refused')?'refused':'unreachable');
+          next.push([to,from]);
+        }
+      }
+      open=next;
     }
-    open=next;
+    rest=rest.filter(([a,b])=>reasons.has(both(a.id,b.id)));
   }
   const spares=new Map();
   return {
