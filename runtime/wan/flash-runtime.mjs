@@ -7,7 +7,7 @@ import {readFile} from 'node:fs/promises';
 import {createServer} from 'node:net';
 import {once} from 'node:events';
 import {createInterface} from 'node:readline';
-import {join} from 'node:path';
+import {join,resolve} from 'node:path';
 import {flashId,flashRouted,flashMaxRemote} from './flash-model.mjs';
 import {checkFlashManifest,flashMoveEnv} from './flash-experts.mjs';
 import {flashCodec} from './flash-codec.mjs';
@@ -165,11 +165,20 @@ export function flashStageSpec(plan,session,d,workers,manifest,dir,threads=2) {
     MNB_MODEL:flashId,MOENET_CONTEXT:String(session.context),
     MOENET_LAYER_FILES:'1',MOENET_CHAIN:'1',MOENET_COMPACT:'1',MOENET_GPU_ROWS:String(session.rows),
     ...flashMoveEnv(plan,d.id,workers)};
+  // Experiment: the same list for every owner. Each keeps the lines of its own blocks.
+  // The route still says how much every owner moves and to which card, so that the
+  // approved memory plan holds. Only the choice of experts comes from the list.
+  let placed;
+  if(w.backend==='hip'&&process.env.MOENET_EXPERT_PLACEMENT) {
+    env.MOENET_EXPERT_PLACEMENT=resolve(process.env.MOENET_EXPERT_PLACEMENT);
+    placed={pci:env.MNB_HIP_EXPERT_MOVE?.split(',')[3]};
+    delete env.MNB_HIP_EXPERT_MOVE;
+  }
   // One line per batch, for the run report.
   if(gpuTimingEnabled()) env.MOENET_GPU_TIMING='1';
   if(session.rollback===7) env.MOENET_GPU_DRAFTS='7';
   if(d.tail) Object.assign(env,{MOENET_TAIL_GGUF:join(dir,manifest.tail.file),MOENET_RETURN_HEAD:'1'});
-  return {w,env,blocks,args:[paths[0],w.id,String(threads),blocks.join(','),...paths.slice(1)]};
+  return {w,env,blocks,placed,args:[paths[0],w.id,String(threads),blocks.join(','),...paths.slice(1)]};
 }
 
 export function checkFlashStage(buffer,session,d) {
@@ -183,7 +192,7 @@ export function checkFlashStage(buffer,session,d) {
 
 // Validate actual allocations before accepting any frames. Account for
 // peer buffers on the receiving card even though the owner allocated them.
-export function flashMemory(lines,state,move) {
+export function flashMemory(lines,state,move,placed) {
   const memory=/^MOENET_GPU_MEMORY WEIGHTS (\d+) STATE (\d+) SCRATCH (\d+) HOST (\d+)$/;
   const peer=/^MOENET_GPU_EXPERT_MOVE BLOCK (\d+) FIRST (\d+) WEIGHTS (\d+) SCRATCH (\d+) HOST (\d+)$/;
   function fields(re,line) {
@@ -191,11 +200,18 @@ export function flashMemory(lines,state,move) {
     if(!values||!values.every(Number.isSafeInteger)) throw Error('Bad Flash allocation report');
     return values;
   }
+  const pooled=/^MOENET_EXPERT_HELPER_MEMORY (\S+) WEIGHTS (\d+) SCRATCH (\d+) HOST (\d+)$/;
   if(lines.length!==(move?2:1)) throw Error('Unexpected Flash allocation count');
   const [weights,cache,scratch,host]=fields(memory,lines.at(-1));
   if(!weights||!cache||BigInt(cache)!==state) throw Error('Incorrect Flash worker allocation');
   const result={weights,cache,scratch,host};
-  if(move) {
+  if(move&&placed) {
+    const [,pci,...rest]=pooled.exec(lines[0])??[];
+    const [bytes,work,pinned]=rest.map(Number);
+    if(!pci||![bytes,work,pinned].every(Number.isSafeInteger)||pciAddress(pci)!==pciAddress(placed.pci)||bytes!==move.bytes)
+      throw Error('The expert list does not match the planned move: '+lines[0]);
+    result.peer={device:move.to,weights:bytes,scratch:work,host:pinned};
+  } else if(move) {
     const [block,first,bytes,work,pinned]=fields(peer,lines[0]);
     if(block!==flashRouted[move.layer-1]||first!==move.firstExpert||bytes!==move.bytes)
       throw Error('Wrong Flash expert allocation');
@@ -251,8 +267,8 @@ export async function openStage(bin,spec,session,d,move,signal,onExit) {
     }
     if(/^MOENET_GPU_(SHADERS|GRAPH) /.test(line)) observe?.(line);
     if(line.startsWith('MOENET_GPU_DEVICE ')) opened.resolve(line);
-    if(/^MOENET_GPU_(EXPERT_WARNING|KERNELS) /.test(line)) console.error(w.id,line);
-    if(/^MOENET_GPU_(EXPERT_MOVE|MEMORY) /.test(line)) {
+    if(/^MOENET_(GPU_(EXPERT_WARNING|KERNELS)|EXPERT_PLACED|EXPERT_HELPER_MEMORY) /.test(line)) console.error(w.id,line);
+    if(/^MOENET_(GPU_(EXPERT_MOVE|MEMORY)|EXPERT_HELPER_MEMORY) /.test(line)) {
       evidence.push(line);
       if(line.startsWith('MOENET_GPU_MEMORY ')) allocated.resolve();
     }
@@ -273,7 +289,7 @@ export async function openStage(bin,spec,session,d,move,signal,onExit) {
     confirmNative(await limit(opened.promise,10000),w.id,w);
     await limit(allocated.promise,10000);
     if(expert) await expert.check(limit);
-    memory=flashMemory(evidence,header.readBigUInt64LE(16),move);
+    memory=flashMemory(evidence,header.readBigUInt64LE(16),move,spec.placed);
     if(child.exitCode!==null||child.signalCode!==null) throw Error('Native worker exited while loading');
     if(onExit) child.once('exit',onExit);
   } catch(e) {

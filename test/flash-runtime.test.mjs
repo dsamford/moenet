@@ -65,6 +65,11 @@ test('Flash accounts for native state and expert buffers on the correct physical
   assert.throws(()=>flashMemory([line],400n,m),/count/);
   assert.throws(()=>flashMemory([header.replace('384','320'),line],400n,m),/expert/);
   assert.throws(()=>flashMemory([line],300n),/allocation/);
+  // An expert list may choose others, but never more, or on another card.
+  const pool='MOENET_EXPERT_HELPER_MEMORY 0000:01:00.0 WEIGHTS '+m.bytes+' SCRATCH 300 HOST 400',at={pci:'0000:01:00.0'};
+  assert.deepEqual(flashMemory([pool,line],400n,m,at),starter);
+  for(const [lines,move,where] of [[[pool,line],m,{pci:'0000:02:00.0'}],[[pool.replace(m.bytes,m.bytes+1),line],m,at],
+    [[header,line],m,at],[[line],m,at],[[pool,line],undefined,at]]) assert.throws(()=>flashMemory(lines,400n,move,where));
   const local=lab.slice(0,2);
   const stages=local.map(({id},i)=>({id,memory:i?other:starter}));
   const budgets=new Map(local.map(d=>[d.id,d.budgetBytes]));
@@ -95,6 +100,18 @@ test('launch binds Flash layers and the moved suffix to the correct HIP peer',()
   assert.equal(tail.env.MOENET_TAIL_GGUF,join('local','flash-tail.gguf'));
   assert.equal(tail.env.MOENET_RETURN_HEAD,'1');
   assert.deepEqual(tail.blocks,[46,48,49]);
+});
+
+test('an expert list replaces the planned range but keeps its card',t=>{
+  const before=process.env.MOENET_EXPERT_PLACEMENT;
+  t.after(()=>{if(before===undefined) delete process.env.MOENET_EXPERT_PLACEMENT;else process.env.MOENET_EXPERT_PLACEMENT=before;});
+  assert.equal(flashStageSpec(plan,session,lab[0],workers,flashPins,'local').placed,undefined);
+  process.env.MOENET_EXPERT_PLACEMENT='/lists/a';
+  const owner=flashStageSpec(plan,session,lab[0],workers,flashPins,'local');
+  assert.equal(owner.env.MNB_HIP_EXPERT_MOVE,undefined);
+  assert.match(owner.env.MOENET_EXPERT_PLACEMENT,/a$/);
+  assert.deepEqual(owner.placed,{pci:'0000:01:00.0'});
+  assert.deepEqual(flashStageSpec(plan,session,lab[1],workers,flashPins,'local').placed,{pci:undefined});
 });
 
 test('Flash startup refuses stale workers, insufficient memory, wrong card and rollback state',()=>{
