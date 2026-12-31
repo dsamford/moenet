@@ -30,21 +30,20 @@ kernel void quantize(constant quantize_args &p [[buffer(0)]], device const float
 // ---- products ----
 
 // One output and R rows per thread.
-template <int R, bool F>
+template <int R>
 inline void product_body(constant product_args &p, device const uint *code, device const ushort *scale, device const uint *in, device const float *d,
                          device float *y, uint2 gid) {
-    typedef typename sum_of<F>::type T;
     const uint o = gid.x, r0 = gid.y * R, tile = o / MNB_TILE, at = o % MNB_TILE, blocks = p.k / MNB_BLOCK;
     code += ulong(tile) * blocks * (MNB_TILE * 8) + at * 8;
     scale += ulong(tile) * blocks * MNB_TILE + at;
     float sum[R];
     for (int r = 0; r < R; ++r) sum[r] = 0.0f;
     for (uint b = 0; b < blocks; ++b) {
-        T s[R];
+        int s[R];
         for (int r = 0; r < R; ++r) s[r] = 0;
         for (uint j = 0; j < 8; ++j) {
             const uint c = code[b * (MNB_TILE * 8) + j];
-            for (int r = 0; r < R; ++r) s[r] += sum_of<F>::dot4(c, in[ulong(b) * p.sb + ulong(r0 + r) * p.sr + j]);
+            for (int r = 0; r < R; ++r) s[r] += dot_int(c, in[ulong(b) * p.sb + ulong(r0 + r) * p.sr + j]);
         }
         const float f = half_to_float(scale[b * MNB_TILE]);
         for (int r = 0; r < R; ++r) sum[r] = fma(float(s[r]), f * d[ulong(b) * p.db + ulong(r0 + r) * p.dr], sum[r]);
@@ -52,25 +51,19 @@ inline void product_body(constant product_args &p, device const uint *code, devi
     for (int r = 0; r < R; ++r) y[ulong(r0 + r) * p.stride + o] = sum[r];
 }
 
-#define PRODUCT(name, R, F)                                                                                                             \
+#define PRODUCT(name, R)                                                                                                             \
     kernel void name(constant product_args &p [[buffer(0)]], device const uint *code [[buffer(1)]], device const ushort *scale [[buffer(2)]], \
                      device const uint *in [[buffer(3)]], device const float *d [[buffer(4)]], device float *y [[buffer(5)]], AT) {     \
-        product_body<R, F>(p, code, scale, in, d, y, gid);                                                                              \
+        product_body<R>(p, code, scale, in, d, y, gid);                                                                              \
     }
-PRODUCT(product_int_1, 1, false)
-PRODUCT(product_int_2, 2, false)
-PRODUCT(product_int_4, 4, false)
-PRODUCT(product_int_8, 8, false)
-PRODUCT(product_float_1, 1, true)
-PRODUCT(product_float_2, 2, true)
-PRODUCT(product_float_4, 4, true)
-PRODUCT(product_float_8, 8, true)
+PRODUCT(product_int_1, 1)
+PRODUCT(product_int_2, 2)
+PRODUCT(product_int_4, 4)
+PRODUCT(product_int_8, 8)
 
 // Pair gid.y multiplies expert ids[gid.y] with input row gid.y / share.
-template <bool F>
-inline void expert_body(constant expert_args &p, device const uchar *experts, device const uint *ids, device const uint *in, device const float *d,
-                        device float *y, uint2 gid) {
-    typedef typename sum_of<F>::type T;
+kernel void expert_int(constant expert_args &p [[buffer(0)]], device const uchar *experts [[buffer(1)]], device const uint *ids [[buffer(2)]],
+                       device const uint *in [[buffer(3)]], device const float *d [[buffer(4)]], device float *y [[buffer(5)]], AT) {
     const uint n = gid.x, i = gid.y, row = i / p.share, tile = n / MNB_TILE, at = n % MNB_TILE, blocks = p.k / MNB_BLOCK;
     device const uchar *blob = experts + ulong(ids[i]) * p.blob;
     device const uint *code = (device const uint *) blob + (ulong(tile) * blocks * (MNB_TILE * 4) + at * 4);
@@ -78,23 +71,15 @@ inline void expert_body(constant expert_args &p, device const uchar *experts, de
     float sum = 0.0f;
     for (uint b = 0; b < blocks; ++b) {
         device const uint *a = in + (ulong(b) * p.sb + ulong(row) * p.sr);
-        T s = 0;
+        int s = 0;
         for (uint j = 0; j < 4; ++j) {
             const uint c = code[b * (MNB_TILE * 4) + j];
-            s += sum_of<F>::dot4(widen(c & 0x0f0f0f0fu), a[j]) + sum_of<F>::dot4(widen((c >> 4) & 0x0f0f0f0fu), a[4 + j]);
+            s += dot_int(widen(c & 0x0f0f0f0fu), a[j]) + dot_int(widen((c >> 4) & 0x0f0f0f0fu), a[4 + j]);
         }
         sum = fma(float(s), expert_scale(exps[b * MNB_TILE]) * d[ulong(b) * p.db + ulong(row) * p.dr], sum);
     }
     y[ulong(i) * p.n + n] = sum;
 }
-
-#define EXPERT(name, F)                                                                                                                      \
-    kernel void name(constant expert_args &p [[buffer(0)]], device const uchar *experts [[buffer(1)]], device const uint *ids [[buffer(2)]], \
-                     device const uint *in [[buffer(3)]], device const float *d [[buffer(4)]], device float *y [[buffer(5)]], AT) {          \
-        expert_body<F>(p, experts, ids, in, d, y, gid);                                                                                      \
-    }
-EXPERT(expert_int, false)
-EXPERT(expert_float, true)
 
 // y = W x for binary32 weights stored as [K][n], in pieces of 128 inputs. part: [pieces][rows][n].
 template <int R>

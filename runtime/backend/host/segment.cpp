@@ -82,8 +82,10 @@ int list_devices() {
                 const bool known=lib.device_location && !lib.device_location(i,at,sizeof(at));
                 std::string paths;
                 for(const char c: std::string(d.paths)) paths+=c==','?std::string("\",\""):std::string(1,c);
+                std::string absent;
+                for(const auto &m: mnb::missing(lib,i,d.paths)) absent+=(absent.empty()?"":",")+std::string("{\"path\":")+json_quoted(m.path)+",\"reason\":"+json_quoted(m.why)+"}";
                 devices+=(i?",":"")+std::string("{\"index\":")+std::to_string(i)+",\"name\":"+json_quoted(d.name)+",\"arch\":"+json_quoted(d.arch)+
-                    ",\"driver\":"+json_quoted(d.driver)+",\"paths\":[\""+paths+"\"],\"deviceId\":"+(known?json_quoted(at):"null")+
+                    ",\"driver\":"+json_quoted(d.driver)+",\"paths\":[\""+paths+"\"]"+(absent.empty()?"":",\"missingPaths\":["+absent+"]")+",\"deviceId\":"+(known?json_quoted(at):"null")+
                     ",\"freeBytes\":"+std::to_string(d.memory_free)+",\"totalBytes\":"+std::to_string(d.memory_total)+"}";
             }
         } catch(const std::exception &e) {error=e.what(); devices.clear();}
@@ -322,7 +324,7 @@ int run(int argc,char **argv) {
     const std::string path=env("MNB_PATH");
     // The owner's segment drops its peer allocations before either device closes.
     std::unique_ptr<mnb::Session> peer;
-    mnb::Session s(*lib,index,path.c_str(),cpu?0:threads);
+    mnb::Session s(*lib,index,path.c_str(),cpu?0:threads,cpu?"":env("MNB_OPTIONS"));
     std::fprintf(stderr,"MOENET_GPU_DEVICE %s %s (native %s %d, path %s)\n",argv[2],info.name,lib->backend_name(),index,lib->path(s.dev));
     s.create(d);
     mnb::FlashMove split{};

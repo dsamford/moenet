@@ -125,4 +125,14 @@ test('an automatic Flash session warms up past 2,048 tokens unless the settings 
   assert.equal(automaticWarmPrefix(local,{context:2072,rollback:3}).warmPrefix,2056);
   const ready=automaticWarmPrefix(local,{context:2096,rollback:7});
   assert.equal(flashCoordinatorOptions(ready,{context:2096,rollback:7},{strictDevice:d.id},[worker],[gpu]).warmPrefix,2056);
+  for(const [rows,context] of [[8,4096],[16,4096],[8,1048576]]) {
+    const shape={rows,context,rollback:7};
+    const cuda=automaticWarmPrefix({...local,coordinatorBackend:'cuda',draftKernels:'native-q8'},shape);
+    const binding=flashCoordinatorOptions(cuda,shape,{strictDevice:d.id},[worker],[gpu]);
+    assert.equal(binding.warmPrefix-rows,2048);
+    assert.equal(binding.cuda.draftKernels,'native-q8');
+    assert.equal(automaticWarmPrefix({warmPrefix:0},shape).warmPrefix,0);
+    assert.equal(automaticWarmPrefix({warmPrefix:2056},shape).warmPrefix,2056);
+    assert.equal(automaticWarmPrefix(local,{...shape,context:2048+rows+39}).warmPrefix,undefined);
+  }
 });

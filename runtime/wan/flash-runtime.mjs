@@ -251,7 +251,7 @@ export async function openStage(bin,spec,session,d,move,signal,onExit) {
     }
     if(/^MOENET_GPU_(SHADERS|GRAPH) /.test(line)) observe?.(line);
     if(line.startsWith('MOENET_GPU_DEVICE ')) opened.resolve(line);
-    if(line.startsWith('MOENET_GPU_EXPERT_WARNING ')) console.error(w.id,line);
+    if(/^MOENET_GPU_(EXPERT_WARNING|KERNELS) /.test(line)) console.error(w.id,line);
     if(/^MOENET_GPU_(EXPERT_MOVE|MEMORY) /.test(line)) {
       evidence.push(line);
       if(line.startsWith('MOENET_GPU_MEMORY ')) allocated.resolve();
@@ -349,8 +349,10 @@ export function forwardFlashDecoder(session,links,stages,{socket,readUp}) {
 
 // The draft model uses other shaders past 2,048 positions. Without this prefix
 // their first use stops a request, on some drivers for more than half a minute.
-export const longWarmPrefix=2056;
-export function automaticWarmPrefix(config,{context,rollback}) {
+export function automaticWarmPrefix(config,{context,rollback,rows=8}) {
+  // The native prefill starts at prefix - rows. Put the entire tile on
+  // the long-context side, including the 16-row configuration.
+  const longWarmPrefix=2048+rows;
   if(config.warmPrefix!==undefined||config.warmup===false||config.fillContextFromPrefix||
      context-gpuWarmReserve(rollback)<longWarmPrefix) return config;
   return {...config,warmPrefix:longWarmPrefix};

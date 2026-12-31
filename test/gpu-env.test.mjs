@@ -55,6 +55,10 @@ test('a llama.cpp program is told which card was checked',()=>{
 test('a Linux coordinator on an NVIDIA card does not map card memory directly',()=>{
   const nvidia={name:'NVIDIA GeForce RTX 4090'},key='GGML_VK_DISABLE_HOST_VISIBLE_VIDMEM';
   assert.deepEqual(coordinatorEnvironment(nvidia,{},'linux'),{[key]:'1'});
+  assert.deepEqual(coordinatorEnvironment({name:'RTX 4090',pciId:'10DE:2684'},{},'linux'),{[key]:'1'});
+  assert.deepEqual(coordinatorEnvironment({...nvidia,pciId:'1002:7551'},{},'linux'),{});
+  const explicit={[key]:'0'};
+  assert.equal({...nativeEnvironment('Vulkan0',explicit,'linux'),...coordinatorEnvironment(nvidia,explicit,'linux')}[key],'0');
   assert.deepEqual(coordinatorEnvironment(nvidia,{MOENET_GPU_VRAM:'0'},'linux'),{});
   assert.deepEqual(coordinatorEnvironment(nvidia,{[key]:'1'},'linux'),{});
   assert.deepEqual(coordinatorEnvironment(nvidia,{},'win32'),{});
