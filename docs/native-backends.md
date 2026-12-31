@@ -533,23 +533,25 @@ part of the library as text, and macOS compiles them when the device is opened. 
 because its shaders used `char` where Apple's header accepts only `int8_t`. The tester's own correction of the same two places
 passed 0 of 143 full-size checks. The version here has not run on an M5 yet.
 
-On an M4 MacBook Air with macOS 26.6.2, SDK 15.2 and Apple clang 16, all three paths pass the full self-test: 0 of 429 checks failed.
-Fewer than 8 rows are filled up to 8 on the `matrix` path, because Apple's header allows no smaller operations. Median ms per batch, 4 Nano blocks, back to
-back, one run:
+On an M4 MacBook Air with macOS 26.6.2, SDK 15.2 and Apple clang 16, all three paths pass the full self-test. Median ms per batch,
+4 Nano blocks, back to back:
 
 | Rows | 1 | 2 | 4 | 8 | 16 |
 |---|---|---|---|---|---|
-| matrix | 8.1 | 9.3 | 12.3 | 16.9 | 29.2 |
-| simd | 7.0 | 8.9 | 14.7 | 36.1 | 63.9 |
-| baseline | 6.9 | 8.5 | 14.3 | 25.6 | 47.3 |
+| matrix | 7.7 | 8.6 | 10.8 | 14.0 | 23.6 |
+| simd | 6.6 | 7.5 | 10.1 | 16.3 | 29.5 |
+| baseline | 6.9 | 8.4 | 14.1 | 25.4 | 47.0 |
+
+After 40 ms without work, batches of 1 to 8 rows take up to twice as long.
 
 | Path | Products | Needs |
 |---|---|---|
 | `matrix` | One Metal 4 tensor operation (int8 x int8 -> int32) per block of 32 inputs, 8 or 16 rows by 64 outputs. Runs on the matrix units of an M5's GPU cores, by shaders on older chips | macOS 26 |
-| `simd` | 8 x 8 simdgroup matrices in binary32 from 5 rows on, below that dot products in binary32. A block's sum is an integer of at most 2^19, so binary32 is exact | M1 |
+| `simd` | Dot products in binary32, with the inputs loaded once per simdgroup and passed on by broadcast. A block's sum is an integer of at most 2^19, so binary32 is exact | M1 |
 | `baseline` | 32-bit integers | M1 |
 
-Experts use dot products in binary32 on both faster paths. All three paths share one layout: tiles of 64 outputs, the 34 or
+Both faster paths use the kernel of `simd` for the experts. `matrix` fills fewer than 8 rows up to 8, because Apple's header allows no
+smaller operations. All three paths share one layout: tiles of 64 outputs, the 34 or
 17 bytes of every file block split into codes and scale, no value changed.
 
 - **Measured on an M5 Max** (40 cores, macOS 27.0.1, 2026-12-30) with a separate probe, not with this library: the tensor operation of
@@ -561,7 +563,13 @@ Experts use dot products in binary32 on both faster paths. All three paths share
 - **Tensor operations.** How the elements of a result are dealt to the 32 threads is up to macOS. A thread can have more slots than
   elements: 32 slots with 16 valid ones for 8 rows on an M5. The shaders have room for 64 and skip the invalid ones. If
   operations of 8 rows don't work, the path uses 16 rows for everything, and the self-test says so.
-- **Order.** `matrix` comes first only on GPUs of family 10 or later. We don't know yet which path is fastest on which chip.
+- **Choice.** All paths add the same integers and scale them in the same order, so they give the same bits. The launcher therefore
+  lets the worker time all paths after loading, on its own layers, and take the fastest for 1, 2, 4, 8 and 16 rows. This takes a
+  few seconds at most. The line `MOENET_GPU_KERNELS` in the worker's log shows the times and the choice. A path must be 5% faster to
+  replace one before it in the list, so a near tie always ends the same way. The self-test takes another path in every batch, with
+  rollbacks, and compares all bits. If the proof when opening finds any different bit, the worker keeps one path.
+  `MOENET_GPU_FIXED_PATH=1` also keeps one path, the first in the list. Without the launcher, `MNB_PATH` alone fixes a path, and
+  `MNB_OPTIONS=kernels=measure` allows the choice.
 - **Safe math.** Metal compiles with fast math by default, whose division is not correctly rounded, so the codes would be wrong.
 - **Subnormal numbers.** Apple GPUs before family 11 may read them as zero. That affects only MXFP4 scales of 2^-127 and 2^-128.
 - **Identity.** Apple GPUs have no PCI address, so the library has no `mnb_device_location`.
