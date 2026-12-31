@@ -1884,9 +1884,14 @@ const flashReports=async(l,name,wanted=1)=>{
 };
 const coordinatorState=()=>'server';
 
+// Token ids 7000 to 7005 as whole numbers: their digits also occur in memory sizes and times.
+const privateParts=/private words|(?<![\d.])700[0-5](?![\d.])|Hello|127\.0\.0\.1/;
+
 test('after a Flash request both sites save and print the same report, without text or token ids',async t=>{
   const l=await flashLab(t,{stage:async(name,d,seq)=>{if(name==='lab'&&d.firstLayer>6&&seq===3) await delay(d.lastLayer===36?1100:1);}});
   const stop=new AbortController(),job=l.worker({},'one',{keep:true,signal:stop.signal,onResult:async()=>{}});
+  // Otherwise a failure here would leave the worker running, and the file would never end.
+  t.after(()=>{stop.abort();return limit(job,15000).catch(()=>{});});
   for(const n of [1,2]) {
     await l.ready();
     const done=await l.runFlash();
@@ -1895,7 +1900,7 @@ test('after a Flash request both sites save and print the same report, without t
     assert.equal(ours.text,theirs.text);
     assert.equal(ours.status,'ok');
     assert.equal(ours.complete,true);
-    assert.doesNotMatch(ours.text,/private words|700\d|Hello|127\.0\.0\.1/);
+    assert.doesNotMatch(ours.text,privateParts);
     // The local result of the coordinator keeps its tokens.
     assert.match(JSON.stringify(await done()),/7005/);
     const {speed,rounds,workers,pauses}=ours.summary;
@@ -2038,7 +2043,7 @@ test('with a Flash relay every site saves the same report, with the times and th
   const all=async n=>{
     const found=await Promise.all(['server',...names].map(async name=>(await flashReports(l,name,n)).at(-1)));
     for(const r of found) assert.equal(r.text,found[0].text);
-    assert.doesNotMatch(found[0].text,/private words|700\d|Hello|127\.0\.0\.1/);
+    assert.doesNotMatch(found[0].text,privateParts);
     return found[0];
   };
   let jobs=start();

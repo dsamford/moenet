@@ -324,7 +324,7 @@ int run(int argc,char **argv) {
     const std::string path=env("MNB_PATH");
     // The owner's segment drops its peer allocations before either device closes.
     std::unique_ptr<mnb::Session> peer;
-    mnb::Session s(*lib,index,path.c_str(),cpu?0:threads);
+    mnb::Session s(*lib,index,path.c_str(),cpu?0:threads,cpu?"":env("MNB_OPTIONS"));
     std::fprintf(stderr,"MOENET_GPU_DEVICE %s %s (native %s %d, path %s)\n",argv[2],info.name,lib->backend_name(),index,lib->path(s.dev));
     s.create(d);
     mnb::FlashMove split{};
