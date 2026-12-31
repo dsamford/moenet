@@ -2,7 +2,7 @@
 
 A Mac with Apple Silicon can run routed layers on its GPU with Metal. It is a **worker only**: it dials out to the coordinator, so it needs no open port. The decoder and the draft model need another machine.
 
-> **Experimental.** The self-test passes on an M5 Max with the paths `simd` and `baseline`, and on an M4 with all three. The path `matrix` was corrected after the M5 test and has not run on an M5 since. One Flash session with an M5 Max as one of four homes has run. Stop at the first error. Review the log for private details before sharing it.
+> **Experimental.** The self-test passes on an M5 Max and an M4 with all three paths. One Flash session with an M5 Max as one of four homes has run. Stop at the first error. Review the log for private details before sharing it.
 
 ## What you need
 
@@ -97,6 +97,13 @@ GPU and processor share one memory. The free memory that the Mac announces is th
 3. your own limit, for example `--vram-limit Vulkan0=40GiB`.
 
 It is read again before each session. Close large programs first, and set a limit if you want to keep working on the Mac.
+
+## Speed and power
+
+After loading, the worker times its kernels for a few seconds and takes the fastest for each batch size. While a request runs it also keeps the GPU
+busy with a tiny task between batches, until 0.9 seconds after the last one. Otherwise macOS lowers the GPU's clock and every short batch takes up to three times as long.
+That costs some power: about 3 W on an M4 MacBook Air and 20 to 23 W on an M5 Max. The worker leaves it out on battery power, in Low Power Mode and when the Mac is hot,
+also if you unplug the Mac during a request. `MOENET_GPU_KEEP_AWAKE=0` turns it off everywhere, `1` keeps it on with battery power too, and `MOENET_GPU_FIXED_PATH=1` skips the timing. Set them before `moenet` starts. See [Metal backend](native-backends.md#metal-backend).
 
 ## A package from someone else
 

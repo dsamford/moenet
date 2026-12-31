@@ -41,7 +41,7 @@ PINNED = {
     CACHE / "linux-bundle-return/moenet-vulkan-info": "6ebde4b9fd2357a011477928851447e0e0181d119211ac860036d3ee604408d0",
     # Any machine can reproduce these with runtime/backend/build-linux.sh.
     LINUX_NATIVE / "moenet-segment-native": "8267994dd47f8ea8a360532fa268fe5b4589dad61e505ff3b1ef2d827430a812",
-    LINUX_NATIVE / "moenet-native-check": "e5a2f8986d86282ccaeec1b81819fb4a13f70b7810c29a810154d187d502cf58",
+    LINUX_NATIVE / "moenet-native-check": "06607bcaaeec68453e333fc4f79f4f6008048cf20d07ecbab54d5efb621f8287",
     LINUX_NATIVE / "libmoenet_cpu.so": "9ec5db69fb5412b5df4448a28b0d38d3a2250012b1fa412419ce679e27a718b2",
     LINUX_NATIVE / "libmoenet_hip.so": "1fcf9fbb08851f31d3c1707769b81bba6d18c11c29ffbf736c98289ca90ba70d",
     LINUX_SYCL / "libmoenet_sycl.so": "31264d033401ae88cff1d90744918b8fb912c2aaee426b8da06616a3785418b9",

@@ -44,7 +44,10 @@ struct engine {
     virtual void run(const char *kernel, const void *params, size_t bytes, std::initializer_list<const void *> buffers, uint32_t x, uint32_t y, uint32_t group) = 0;
     virtual void flush() = 0;  // start what was recorded
     virtual void wait() = 0;   // until everything is done; throws if anything failed. Only then may the host touch buffers in use.
-    virtual void keep() = 0;   // ask the system to keep all buffers resident
+    // Ask the system to keep all buffers resident, again and again for a while after every wait(). Also keep the
+    // GPU's clock up in short pauses: never, unless the Mac runs on its battery, or on battery too.
+    enum class awake { never, mains, always };
+    virtual void keep(awake when) = 0;
     // Compiles the kernels that use tensor operations, for `fewest` (8 or 16) to 16 rows. False, with the reason, if
     // this system cannot.
     virtual bool tensors(uint32_t fewest, std::string &why) = 0;

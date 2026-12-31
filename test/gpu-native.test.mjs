@@ -63,6 +63,9 @@ test('native devices are joined by PCI address, also for identical cards in anot
   const mac={backend:'metal',path:'simd',slots:'0'},fixed={MNB_BACKEND:'metal',MNB_PATH:'simd',MNB_DEVICE:'0'};
   assert.deepEqual(nativeVariables(mac,{}),{...fixed,MNB_OPTIONS:'kernels=measure'});
   assert.deepEqual(nativeVariables(mac,{MOENET_GPU_FIXED_PATH:'1'}),fixed);
+  assert.deepEqual(nativeVariables(mac,{MOENET_GPU_KEEP_AWAKE:'0'}),{...fixed,MNB_OPTIONS:'kernels=measure;awake=0'});
+  assert.deepEqual(nativeVariables(mac,{MOENET_GPU_KEEP_AWAKE:'1'}),{...fixed,MNB_OPTIONS:'kernels=measure;awake=1'});
+  assert.deepEqual(nativeVariables(mac,{MOENET_GPU_KEEP_AWAKE:'yes'}),{...fixed,MNB_OPTIONS:'kernels=measure'});
   // A card may be missing from the native runtime, or its library may not load.
   const match=info=>()=>matchNative(choice,vulkan,info);
   assert.throws(match(inventory(hip(hipCard(0,'0000:03:00.0')))),/Vulkan1 .*visible to Vulkan but not to a native backend/);

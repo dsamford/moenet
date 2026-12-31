@@ -344,7 +344,7 @@ States: **tested** on that card, **path tested** (the same path ran correctly on
 | SYCL Xe2 Battlemage bmg_g31 (Arc Pro B70) | XMX | `dp4a` expected, not looked at | oneAPI | matrix, baseline | tested, also in a session as the only worker card, see [`native-sycl.md`](native-sycl.md) |
 | SYCL Xe2 Lunar Lake (lnl_m) | XMX | `dp4a` expected, not looked at | oneAPI | matrix, baseline | compiled only. The same two paths ran on bmg_g21 and bmg_g31 |
 | SYCL Xe-LP (tgl, dg1, rkl, adl) | none | yes (`dp4a`) | - | baseline | compiled only. The same path ran on bmg_g21 |
-| Metal, Apple family 10 (M5) | Metal 4 tensor operations | none | macOS | matrix, simd, baseline | simd and baseline **tested** on an M5 Max with synthetic blocks. matrix there not yet in this version, see [below](#metal-backend) |
+| Metal, Apple family 10 (M5) | Metal 4 tensor operations | none | macOS | matrix, simd, baseline | **tested** on an M5 Max with synthetic blocks, see [below](#metal-backend) |
 | Metal, Apple family 7-9 (M1-M4) | none; simdgroup matrices in binary32 | none | macOS | simd, matrix, baseline | **tested** on an M4 with synthetic blocks |
 
 HIP self-test on an R9700, 2026-12-29, **passed on all three paths**: 438 checks with the small generated model, 342 with public
@@ -530,20 +530,29 @@ The Windows RTX 5090 passed the generated small and full cases on all three int8
 part of the library as text, and macOS compiles them when the device is opened. To test a Mac, run
 `sh runtime/backend/metal/check-mac.sh` and send us the archive that it names.
 
-**State on 2026-12-30**, on an M5 Max with macOS 27.0.1: `simd` and `baseline` pass the full self-test. `matrix` was missing there,
-because its shaders used `char` where Apple's header accepts only `int8_t`. The tester's own correction of the same two places
-passed 0 of 143 full-size checks. The version here has not run on an M5 yet.
-
-On an M4 MacBook Air with macOS 26.6.2, SDK 15.2 and Apple clang 16, all three paths pass the full self-test. Median ms per batch,
-4 Nano blocks, back to back:
+**State on 2026-12-30.** All three paths pass the full self-test with generated Nano and Flash blocks on an M5 Max (40 GPU cores, macOS 27.0.1,
+SDK 27.2, Apple clang 21) and on an M4 MacBook Air (macOS 26.6.2, SDK 15.2, Apple clang 16). Median ms per batch, 4 Nano blocks, back to back:
 
 | Rows | 1 | 2 | 4 | 8 | 16 |
 |---|---|---|---|---|---|
-| matrix | 7.7 | 8.6 | 10.8 | 14.0 | 23.6 |
-| simd | 6.6 | 7.5 | 10.1 | 16.3 | 29.5 |
-| baseline | 6.9 | 8.4 | 14.1 | 25.4 | 47.0 |
+| M5 Max, matrix | 3.18 | 3.35 | 3.88 | 4.51 | 6.42 |
+| M5 Max, simd | 2.87 | 3.10 | 4.12 | 6.26 | 8.67 |
+| M5 Max, baseline | 3.19 | 3.37 | 4.98 | 7.37 | 10.12 |
+| M4, matrix | 7.7 | 8.6 | 10.8 | 14.0 | 23.6 |
+| M4, simd | 6.6 | 7.5 | 10.1 | 16.3 | 29.5 |
+| M4, baseline | 6.9 | 8.4 | 14.1 | 25.4 | 47.0 |
 
-After 40 ms without work, batches of 1 to 8 rows take up to twice as long.
+After a pause the same batches take longer, because macOS lowers the GPU's clock. In an output that travels between
+machines, every round has a pause of about 300 ms. On the M5 Max, batches of 1 to 8 rows took up to about 2.5 times as long after 40 ms.
+Median ms per batch on the M4 with the measured choice of paths:
+
+| Rows | 1 | 2 | 4 | 8 | 16 |
+|---|---|---|---|---|---|
+| back to back | 6.7 | 7.6 | 10.3 | 14.4 | 24.1 |
+| after 40 ms, GPU not kept busy | 9.9 | 12.5 | 15.9 | 19.9 | 24.5 |
+| after 300 ms, GPU not kept busy | 11.8 | 16.4 | 24.2 | 28.7 | 38.2 |
+| after 40 ms, GPU kept busy | 6.7 | 7.6 | 10.3 | 14.2 | 23.9 |
+| after 300 ms, GPU kept busy | 6.7 | 7.6 | 10.3 | 14.1 | 23.7 |
 
 | Path | Products | Needs |
 |---|---|---|
@@ -571,6 +580,22 @@ smaller operations. All three paths share one layout: tiles of 64 outputs, the 3
   rollbacks, and compares all bits. If the proof when opening finds any different bit, the worker keeps one path.
   `MOENET_GPU_FIXED_PATH=1` also keeps one path, the first in the list. Without the launcher, `MNB_PATH` alone fixes a path, and
   `MNB_OPTIONS=kernels=measure` allows the choice.
+- **Short pauses.** Apple documents no way to ask for a higher GPU clock. So between two batches a thread keeps one simdgroup counting,
+  for at most 0.9 seconds after a batch. It has its own queue and buffer. Work with gaps of 1 ms or more in between made batches slower instead,
+  and a higher thread priority changed nothing. The thread does not do this in Low Power Mode or when macOS reports a serious thermal state.
+  On battery power it is off as well. The thread asks macOS for the power source at most once per second while batches run, so unplugging
+  and plugging in work in the middle of a request. A Mac without a battery, or one behind a UPS, counts as on mains power.
+  The worker's log says `MOENET_GPU_KEEP_AWAKE off, battery` and `on` when that changes.
+  With batches of 4 rows every 300 ms, the whole MacBook Air drew about 4 to 5 W instead of 1.5 W by its own slow sensor (one reading above 20 W in
+  each of the two runs without the thread is left out, cause unknown). On the M5 Max the same batches took 4.0 ms
+  with it and 12.0 without, and 5.9 instead of 14.8 ms at 16 rows. The whole Mac then drew about 60 to 64 W instead of 37 to 41 W, with other programs running.
+  `MOENET_GPU_KEEP_AWAKE=0` before `moenet` starts turns it off everywhere, `1` keeps it on with battery power too, but never in Low Power
+  Mode or on a hot Mac. `awake=0` and `awake=1` in `MNB_OPTIONS` do the same for the library.
+  `sh runtime/backend/metal/check-power.sh` shows the change from mains to battery and back in about 4 minutes.
+  `sh runtime/backend/metal/check-idle.sh` measures times and power with and without it in about 12 minutes.
+- **Long pauses.** With 10 GiB of extra buffers on the M4, a batch after 2 seconds of idle waited about 230 ms before the GPU started, but
+  not after 300 ms. With `requestResidency` repeated in the background it waited 4 ms. So the thread repeats the request every 0.5
+  seconds for 3 minutes after the last batch.
 - **Safe math.** Metal compiles with fast math by default, whose division is not correctly rounded, so the codes would be wrong.
 - **Subnormal numbers.** Apple GPUs before family 11 may read them as zero. That affects only MXFP4 scales of 2^-127 and 2^-128.
 - **Identity.** Apple GPUs have no PCI address, so the library has no `mnb_device_location`.

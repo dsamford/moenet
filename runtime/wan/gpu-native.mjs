@@ -273,12 +273,11 @@ export function peerWorkers(value,devices,profile) {
 }
 
 // The launcher sets every variable, so the worker never chooses on its own. The one exception: on Macs it times the paths
-// after loading if they passed the bitwise agreement check.
-// MOENET_GPU_FIXED_PATH=1 keeps the named path for every batch.
+// after loading if they passed the bitwise agreement check. MOENET_GPU_FIXED_PATH=1 keeps the named path for every batch.
+// On Macs MOENET_GPU_KEEP_AWAKE=0 lets the GPU slow down in short pauses, 1 keeps it awake on battery too. Unset: only on mains power.
 export function nativeVariables({backend,path,slots},source=process.env) {
-  const kernels=kernelOptions(backend,source);
-  return {MNB_BACKEND:backend,MNB_PATH:path,MNB_DEVICE:slots,
-    ...(kernels&&{MNB_OPTIONS:kernels})};
+  const options=[kernelOptions(backend,source),backend==='metal'&&['0','1'].includes(source.MOENET_GPU_KEEP_AWAKE)&&'awake='+source.MOENET_GPU_KEEP_AWAKE].filter(Boolean).join(';');
+  return {MNB_BACKEND:backend,MNB_PATH:path,MNB_DEVICE:slots,...(options&&{MNB_OPTIONS:options})};
 }
 
 // The worker names what it opened before it loads weights.
