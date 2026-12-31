@@ -7,7 +7,7 @@ import {readFile} from 'node:fs/promises';
 import {join,resolve} from 'node:path';
 import {setTimeout as delay} from 'node:timers/promises';
 import {deviceMemory} from '../runtime/wan/gpu-memory.mjs';
-import {gpuInventory} from '../runtime/wan/gpu-list.mjs';
+import {addCudaCards,gpuInventory} from '../runtime/wan/gpu-list.mjs';
 import {stayAwake} from '../runtime/wan/awake.mjs';
 import {nativeInventory,nativeWorker} from '../runtime/wan/gpu-native.mjs';
 import {gpuBin,installRoot,bundleFile} from '../runtime/wan/gpu-bin.mjs';
@@ -107,7 +107,10 @@ async function main([command,...args]) {
     const result=spawnSync(bin,[],{windowsHide:true,stdio:['ignore','pipe','inherit'],encoding:'utf8',timeout:60000});
     if(result.error) throw result.error;
     if(result.stdout?.trim()) {
-      const info=await deviceMemory(JSON.parse(result.stdout));
+      let table=JSON.parse(result.stdout);
+      if(process.platform==='win32') table=await addCudaCards(table,{});
+      if(result.status===2&&table.devices.some(d=>d.type==='GPU')) result.status=0;
+      const info=await deviceMemory(table);
       if(existsSync(join(gpuBin(),nativeWorker()))) info.native=await nativeInventory().catch(e=>({error:e.message}));
       console.log(JSON.stringify(info));
     }

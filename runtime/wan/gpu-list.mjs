@@ -7,7 +7,7 @@ import {join} from 'node:path';
 import {promisify} from 'node:util';
 import {gpuBin} from './gpu-bin.mjs';
 import {nativeEnvironment} from './gpu-env.mjs';
-import {deviceMemory} from './gpu-memory.mjs';
+import {deviceMemory,nvidia,pciAddress} from './gpu-memory.mjs';
 import {nativeInventory} from './gpu-native.mjs';
 
 const run=promisify(execFile);
@@ -46,17 +46,42 @@ export async function metalDevices(native,{stat=vmStat,total=totalmem()}={}) {
   })};
 }
 
+// Windows can run a Tesla card in a mode for computing only (TCC or MCDM), where
+// Vulkan does not see it. CUDA does, and a native worker needs no more. So add the
+// cards that nvidia-smi names and Vulkan lacks, under the next free slot names in
+// PCI order. `noVulkan` keeps them from Vulkan workers and the decoder. Without such
+// a card this starts no native program.
+export async function addCudaCards(table,{bin,signal},{native=nativeInventory,smi=nvidia}={}) {
+  try {
+    const listed=new Set(table.devices.map(d=>pciAddress(d.deviceId)));
+    const missing=(await smi()).split(/\r?\n/).map(l=>pciAddress(l.split(',')[0].trim())).filter(bus=>bus&&!listed.has(bus));
+    if(!missing.length) return table;
+    const cuda=(await native(bin,signal)).backends.find(b=>b?.backend==='cuda'&&!b.error)?.devices??[];
+    const next=Math.max(-1,...table.devices.map(d=>Number(/^Vulkan(\d+)$/.exec(d.id)?.[1]??-1)))+1;
+    const found=[...new Set(missing)].sort().map(bus=>cuda.filter(d=>pciAddress(d.deviceId)===bus)).filter(m=>m.length===1);
+    return {...table,devices:[...table.devices,...found.map(([{name,deviceId,freeBytes,totalBytes}],i)=>
+      ({id:'Vulkan'+(next+i),name,deviceId,type:'GPU',freeBytes,totalBytes,noVulkan:true}))]};
+  } catch {
+    signal?.throwIfAborted();
+    return table; // No NVIDIA driver or no native worker, so no such card either.
+  }
+}
+
 // Without the driver's own memory counters, as the program lists them.
 export async function listGpus({bin=gpuBin(),platform=process.platform,signal,integrated=false}={},{native=nativeInventory,...memory}={}) {
-  if(platform==='darwin') return metalDevices(await native(bin,signal),memory);
+  const {smi,...metal}=memory;
+  if(platform==='darwin') return metalDevices(await native(bin,signal),metal);
   const file=join(bin,'moenet-vulkan-info'+(platform==='win32'?'.exe':''));
-  let table;
+  let table,none;
   try {table=JSON.parse((await run(file,[],{windowsHide:true,timeout:60000,env:nativeEnvironment(),signal})).stdout);}
   catch(error) {
     // The inventory tool deliberately exits 2 if only integrated GPUs exist.
-    if(!integrated||error.code!==2||!error.stdout) throw error;
+    if((!integrated&&platform!=='win32')||error.code!==2||!error.stdout) throw error;
     table=JSON.parse(error.stdout);
+    if(!integrated) none=error;
   }
+  if(platform==='win32') table=await addCudaCards(table,{bin,signal},{native,smi});
+  if(none&&!table.devices.some(d=>d.type==='GPU')) throw none;
   return table;
 }
 
