@@ -224,10 +224,14 @@ export async function introduceMachines(machines,{formatOf,sessionId=newPeerSess
     return field=>(m,other)=>Array.isArray(answers.get(m)?.[field])?answers.get(m)[field].find(l=>l?.id===other.id):undefined;
   };
   // Two machines dial each other at the same moment. First over IPv6, where only
-  // firewalls are in the way, then over IPv4.
+  // firewalls are in the way, then over IPv4. A meeting has only seconds, so one busy
+  // machine would leave the pair on the relay for the whole session: IPv4 gets a second
+  // try. A wrong certificate doesn't.
   let rest=pairs;
-  for(const family of [6,4]) {
-    const able=rest.filter(p=>p.every(m=>known.get(m.id).broker&&(family===4||known.get(m.id).ipv6)));
+  const met=new Set();
+  for(const [family,again] of [[6],[4],[4,true]]) {
+    const able=rest.filter(p=>p.every(m=>known.get(m.id).broker&&(family===4||known.get(m.id).ipv6))&&
+      (!again||met.has(both(...p.map(m=>m.id)))&&reasons.get(both(...p.map(m=>m.id)))!=='refused'));
     if(!able.length) continue;
     const said=(await spread('prepare',able.flatMap(([a,b])=>[[a,{id:b.id,family}],[b,{id:a.id,family}]])))('ports');
     const entries=[],tried=[];
@@ -239,6 +243,7 @@ export async function introduceMachines(machines,{formatOf,sessionId=newPeerSess
       if(!near&&[x,y].some(z=>isPrivate(z.seen.host))) continue;
       const slow=Math.max(a.rttMs||0,b.rttMs||0),wait=m=>Math.min(2000,(slow-(m.rttMs||0))/2),at=z=>near?z.own:z.seen;
       tried.push([a,b]);
+      if(family===4) met.add(both(a.id,b.id));
       entries.push([a,{id:b.id,certificate:known.get(b.id).certificate,address:at(y),client:true,delayMs:wait(a),near}],
         [b,{id:a.id,certificate:known.get(a.id).certificate,address:at(x),client:false,delayMs:wait(b),near}]);
     }

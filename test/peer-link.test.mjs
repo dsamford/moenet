@@ -182,7 +182,8 @@ function homes(session,list) {
 }
 test('both dial the seen address at the same moment, and private addresses stay at home',async()=>{
   const {told,peers}=await homes(newPeerSession(),[{id:a,seen:'203.0.113.5',own:'192.168.1.2',rttMs:40},{id:b,seen:'198.51.100.6',own:'192.168.1.2',rttMs:10}]);
-  assert.equal(told.length,2);
+  // A pair that misses each other gets one second try, from new ports.
+  assert.equal(told.length,4);
   const [x,y]=[a,b].map(id=>told.find(z=>z.id===id));
   // Each dials from its new port to the port that the coordinator saw.
   assert.deepEqual([x.address.host,y.address.host],['198.51.100.6','203.0.113.5']);
@@ -195,7 +196,7 @@ test('both dial the seen address at the same moment, and private addresses stay 
 
 test('IPv6 comes first, then IPv4, and one private address beside the coordinator is not dialed',async()=>{
   const both=await homes(newPeerSession(),[{id:a,seen:'203.0.113.5',own:'192.168.1.2',six:'2001:db8::1'},{id:b,seen:'198.51.100.6',own:'192.168.1.3',six:'2001:db8::2'}]);
-  assert.deepEqual(both.told.map(x=>x.address.host.includes(':')),[true,true,false,false]);
+  assert.deepEqual(both.told.map(x=>x.address.host.includes(':')),[true,true,false,false,false,false]);
   assert.equal(both.told[0].localAddress,both.told[0].id===a?'2001:db8::1':'2001:db8::2');
   const beside=await homes(newPeerSession(),[{id:a,seen:'192.168.1.2',own:'192.168.1.2'},{id:b,seen:'198.51.100.6',own:'192.168.1.3'}]);
   assert.deepEqual(beside.told,[]);
@@ -214,7 +215,8 @@ test('only consecutive opted-in sites can exchange endpoints',async()=>{
     }};
   });
   await introduceMachines(machines,{formatOf:()=>'float32'});
-  assert.deepEqual(calls,[[a,[b]],[b,[a,c]],[c,[b]]]);
+  const round=[[a,[b]],[b,[a,c]],[c,[b]]];
+  assert.deepEqual(calls,[...round,...round]);
   calls.length=0;
   machines[1].enabled=false;
   const peers=await introduceMachines(machines,{formatOf:()=>'float32'});

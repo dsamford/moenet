@@ -13,14 +13,14 @@ const pairs=broker=>broker.links.map(l=>l.ids);
 
 // Exercise the actual identity, certificate, IPv4 preparation and retention
 // protocol. Only the sockets to these simulated residential addresses are fake.
-async function homes(t,{n=4,off=[],old=[],legacy=[],mesh=true}={}) {
+async function homes(t,{n=4,off=[],old=[],legacy=[],mesh=true,miss=()=>undefined}={}) {
   const ids=roster.slice(0,n),sites=new Map(),warmed=[],calls=[];
   const machines=ids.map((id,i)=>{
     const host='203.0.113.'+(i+1);
     const site=new PeerSite({id,mesh:!old.includes(id),address6:()=>undefined,
       site:{peers:{local:id===a?[c]:[],internet:[]}},
       observe:async port=>({seen:{host,port},own:'192.168.1.2'}),
-      meet:async({address})=>({
+      meet:async({address})=>miss(id,address)??({
         socket:{localAddress:host,remoteAddress:address.host},rttMs:20,
         async warm(){warmed.push(id);},close(){this.lost=true;}
       })});
@@ -62,6 +62,30 @@ test('mesh keeps all confirmed links without bulk warm-up and activates only the
     assert.deepEqual(broker.standby(id),[]);
     assert.equal(site.links.size,0);
   }
+});
+
+test('a pair that misses each other once meets on the second try, one that never does stays on the relay',async t=>{
+  const pair=(id,address)=>id===a&&address.host.endsWith('.2')||id===b&&address.host.endsWith('.1');
+  const run=async(fails,error)=>{
+    let left=fails*2;
+    const home=await homes(t,{n:3,miss:(id,address)=>{if(pair(id,address)&&left-->0) throw error();}});
+    const asked=id=>home.calls.filter(r=>r.id===id&&r.msg.prepare).map(r=>r.msg.prepare.map(p=>p.id));
+    return {...home,asked,hops:home.broker.relayed({ids:home.ids,hops:['relay','relay']})};
+  };
+  const late=()=>Error('No direct connection');
+  const once=await run(1,late);
+  assert.deepEqual(pairs(once.broker).sort(),[[a,b],[a,c],[b,c]]);
+  // Only the pair that failed prepares again.
+  assert.deepEqual([a,b,c].map(once.asked),[[[b,c],[b]],[[a,c],[a]],[[a,b]]]);
+  assert.deepEqual(once.hops,['shorter','shorter']);
+  const never=await run(9,late);
+  assert.deepEqual(pairs(never.broker),[[a,c],[b,c]]);
+  assert.equal(never.asked(a).length,2);
+  assert.equal(never.hops[0],'routers');
+  // A wrong certificate is no reason to try again.
+  const wrong=await run(9,()=>Object.assign(Error('Another certificate than introduced'),{refused:true}));
+  assert.equal(wrong.asked(a).length,1);
+  assert.equal(wrong.hops[0],'refused');
 });
 
 test('a dead standby is omitted on both ends without losing the chain, a dead active link forces relay',async t=>{
