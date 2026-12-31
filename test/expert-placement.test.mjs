@@ -76,7 +76,7 @@ int main() {
         for(const auto &p: list) pools[p.pci==b.substr(5)].ids[p.block]=p.ids;
         h.used=4; h.latent=2;
         h.add(list,64);
-        const auto calls=h.interface();
+        const auto calls=h.callbacks();
         for(const auto &k: h.blocks) {
             const uint32_t rows=1+random()%16;
             std::vector<int32_t> ids;

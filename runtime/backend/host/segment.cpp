@@ -338,7 +338,7 @@ void open_helpers(OpenHelpers &h,const std::vector<mnb::Placed> &list,const mnb:
     h.at.used=d.experts_used; h.at.latent=d.latent;
     h.at.measure=!env("MOENET_EXPERT_TIMES").empty();
     h.at.add(list,d.experts);
-    const auto calls=h.at.interface();
+    const auto calls=h.at.callbacks();
     for(const auto &b: h.at.blocks) s.ok(own.place_experts_v1(s.seg,b.first,mnb::local_slots(list,b.first,d.experts).data(),&calls));
 }
 

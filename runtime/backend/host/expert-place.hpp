@@ -162,7 +162,7 @@ struct Helpers {
         catch(...) {}
         return -1;
     }
-    mnb_helpers interface() {
+    mnb_helpers callbacks() {
         return {this,
             [](void *p,int32_t block,uint32_t n,const int32_t *ids,const float *x) {auto &h=*static_cast<Helpers *>(p); return h.guarded([&]{return h.start(block,n,ids,x);});},
             [](void *p,int32_t *numbers,float *to) {auto &h=*static_cast<Helpers *>(p); return h.guarded([&]{return h.finish(numbers,to);});}};
