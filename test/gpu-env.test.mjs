@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import {cardEnvironment,nativeEnvironment} from '../runtime/wan/gpu-env.mjs';
+import {cardEnvironment,coordinatorEnvironment,nativeEnvironment} from '../runtime/wan/gpu-env.mjs';
 
 const inherited=Object.freeze({
   Path:'tools',MOENET_KEY:'private',LLAMA_ARG_THREADS:'2',GGML_RPC_PORT:'1000',
@@ -50,4 +50,17 @@ test('a llama.cpp program is told which card was checked',()=>{
   assert.deepEqual(cardEnvironment({name:'Card',deviceId:'0000:01:00.0'}),{MOENET_GPU_NAME:'Card',MOENET_GPU_PCI:'0000:01:00.0'});
   assert.deepEqual(cardEnvironment({name:'Card',deviceId:null}),{MOENET_GPU_NAME:'Card'});
   assert.throws(()=>cardEnvironment({}),/Missing GPU name/);
+});
+
+test('a Linux coordinator on an NVIDIA card does not map card memory directly',()=>{
+  const nvidia={name:'NVIDIA GeForce RTX 4090'},key='GGML_VK_DISABLE_HOST_VISIBLE_VIDMEM';
+  assert.deepEqual(coordinatorEnvironment(nvidia,{},'linux'),{[key]:'1'});
+  assert.deepEqual(coordinatorEnvironment({name:'RTX 4090',pciId:'10DE:2684'},{},'linux'),{[key]:'1'});
+  assert.deepEqual(coordinatorEnvironment({...nvidia,pciId:'1002:7551'},{},'linux'),{});
+  const explicit={[key]:'0'};
+  assert.equal({...nativeEnvironment('Vulkan0',explicit,'linux'),...coordinatorEnvironment(nvidia,explicit,'linux')}[key],'0');
+  assert.deepEqual(coordinatorEnvironment(nvidia,{MOENET_GPU_VRAM:'0'},'linux'),{});
+  assert.deepEqual(coordinatorEnvironment(nvidia,{[key]:'1'},'linux'),{});
+  assert.deepEqual(coordinatorEnvironment(nvidia,{},'win32'),{});
+  assert.deepEqual(coordinatorEnvironment({name:'AMD Radeon AI PRO R9700'},{},'linux'),{});
 });

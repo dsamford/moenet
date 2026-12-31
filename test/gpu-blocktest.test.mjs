@@ -51,6 +51,9 @@ test('the same block runs on the named card and on the CPU reference',async()=>{
   assert.deepEqual([gpu.exe,gpu.args],[join('/b','moenet-segment'),['/m/layer-01.gguf','Vulkan1','2','3']]);
   assert.deepEqual([gpu.env.MOENET_STRICT_GPU,gpu.env.MOENET_GPU_NAME,gpu.env.MOENET_GPU_PCI,gpu.env.MOENET_LAYER_FILES],['Vulkan1','Some card','0000:02:00.0','1']);
   assert.deepEqual([cpu.exe,cpu.env.MNB_BACKEND,cpu.env.MOENET_GPU_NAME],[join('/b','moenet-segment-native'),'cpu',undefined]);
+  await blockTest(card,block,{bin:'/b',platform:'linux',run:run(x=>x*.501),disableHostVisibleVidmem:true});
+  assert.equal(runs[2].env.GGML_VK_DISABLE_HOST_VISIBLE_VIDMEM,'1');
+  assert.equal(runs[3].env.GGML_VK_DISABLE_HOST_VISIBLE_VIDMEM,cpu.env.GGML_VK_DISABLE_HOST_VISIBLE_VIDMEM);
   await assert.rejects(blockTest(card,block,{bin:'/b',run:run(()=>NaN)}),/block 3 differs from the CPU reference by NaN%/);
 });
 
