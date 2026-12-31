@@ -46,17 +46,21 @@ export function stageLane(flow,joining) {
 }
 
 // Hands over one frame at a time. A stream joins the writes that wait into one and
-// completes them together, so 128 queued frames would only complete once the worker has
-// read them all. It can't while nobody takes its replies, and orderedReader would wait too.
+// reports them together, so a frame's success or failure would arrive with the last one's.
 export function orderedWriter(write) {
   let prior=Promise.resolve();
   return frame=>prior=prior.then(()=>write(frame));
 }
 
-// Writes are issued in order and may complete before earlier replies.
+// Replies come in order. Each read waits for the one before, never for a write to be
+// reported complete: a worker can answer first, and it takes no more frames while its
+// replies wait. A failure in either direction ends every request that still waits.
 export function orderedReader(read) {
-  let prior;
-  return (sent,size)=>prior=Promise.all([prior,sent]).then(()=>read(size));
+  const flow=lanes(),line=flow.lane();
+  return (sent,size)=>{
+    sent.catch(flow.fail);
+    return line(()=>read(size));
+  };
 }
 
 export function lanes() {
