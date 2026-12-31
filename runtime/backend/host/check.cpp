@@ -159,8 +159,8 @@ struct Check {
         checks++;
         failures+=bad;
         std::printf("  %-34s error %.2e  limit %.1e  %s\n",what.c_str(),worst,limit,bad?"FAIL":"ok");
-        if(small.rows) std::printf("    %zu small rows counted as a tenth of the typical row, worst error against their own size %.2e\n",small.rows,small.error);
-        small={};
+        if(tiny.rows) std::printf("    %zu small rows counted as a tenth of the typical row, worst error against their own size %.2e\n",tiny.rows,tiny.error);
+        tiny={};
     }
     // Composite results. Correct code can exceed 1e-3: a last-bit difference may flip an
     // 8-bit input code of a later product, and one flip costs nearly 1e-3 of a row. Above
@@ -247,7 +247,7 @@ struct Check {
     static constexpr double least_row=0.1;
     static constexpr uint32_t round_rows=16; // up to this many rows every row counts as it is
     struct Small {size_t rows=0; double error=0;};
-    mutable Small small;
+    mutable Small tiny;
     double rows_error(const Row &a,const Row &b,uint32_t rows) const {
         double worst=0;
         const size_t n=a.size()/rows;
@@ -261,8 +261,8 @@ struct Check {
         for(uint32_t t=0;t<rows;t++) {
             double e=error(&a[t*n],&b[t*n],n);
             if(e && !size.empty() && size[t]<least && std::isfinite(e)) {
-                small.rows++;
-                small.error=std::max(small.error,e);
+                tiny.rows++;
+                tiny.error=std::max(tiny.error,e);
                 e*=size[t]/least;
             }
             worst=std::max(worst,e);
@@ -750,34 +750,34 @@ struct Check {
 
     void rollback(const mnb::Session &dev) {
         std::printf("state and rollback\n");
-        const uint32_t small=std::min(d.max_rows,16u),base=std::min<uint32_t>(48,d.capacity/2),R=d.max_rollback,stop=base+16;
-        const Row plain=run(dev,0,stop,small);
-        same("repeated run",run(dev,0,stop,small),plain);
+        const uint32_t batch=std::min(d.max_rows,16u),base=std::min<uint32_t>(48,d.capacity/2),R=d.max_rollback,stop=base+16;
+        const Row plain=run(dev,0,stop,batch);
+        same("repeated run",run(dev,0,stop,batch),plain);
         same("one row at a time",run(dev,0,stop,1),plain);
         // Decode wrong rows after `kept` right ones, roll them back and continue.
         Row got,want;
         for(uint32_t back=1;back<=R;back++) for(const uint32_t kept: {0u,R+1-back}) {
-            run(dev,0,base,small);
+            run(dev,0,base,batch);
             Row x=kept?residuals(base,kept):Row();
             const Row wrong=residuals(base+40,back);
             x.insert(x.end(),wrong.begin(),wrong.end());
             Row y(x.size());
             dev.decode(base,kept+back,x.data(),y.data());
             dev.ok(dev.lib.segment_rollback(dev.seg,base+kept));
-            const Row next=run(dev,base+kept,stop,small);
+            const Row next=run(dev,base+kept,stop,batch);
             got.insert(got.end(),next.begin(),next.end());
             want.insert(want.end(),plain.begin()+ptrdiff_t((base+kept)*width()),plain.end());
         }
         same("rollback by 1 to "+std::to_string(R)+" rows",got,want);
         // Repeated rollbacks share one window. Beyond it they must be refused.
-        run(dev,0,stop,small);
+        run(dev,0,stop,batch);
         dev.ok(dev.lib.segment_rollback(dev.seg,stop-R+2));
         const bool refused=dev.lib.segment_rollback(dev.seg,stop-R-1)!=0;
         const bool kept=dev.lib.segment_rollback(dev.seg,stop-R)==0;
         checks++;
         failures+=!(refused && kept);
         std::printf("  %-34s %s\n","rollback beyond the window",refused&&kept?"refused":"FAIL");
-        if(kept) same("continue after two rollbacks",run(dev,stop-R,stop,small),slice(plain,(stop-R)*width(),R*width()));
+        if(kept) same("continue after two rollbacks",run(dev,stop-R,stop,batch),slice(plain,(stop-R)*width(),R*width()));
     }
 
     // Batches of more than 16 rows: any size, an odd rest, and rollbacks after and into one.
