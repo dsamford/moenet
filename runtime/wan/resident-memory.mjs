@@ -8,20 +8,33 @@
 // meanwhile. Believe it only if the same layout showed it on two loads in a row.
 // One value per session. It never replaces a measurement or an operator's limit.
 export class ResidentMemory {
-  #plan; #held; #last;
+  #plan; #held; #last; #before;
 
-  // `cards` are the GPUs now, `loaded` the same ones as they were placed, in the
-  // same order: {id,freeBytes,estimatedVramBytes}. Undefined for a GPU without
-  // work of this session. Returns the free bytes to expect after unloading.
-  unloaded(plan,cards,loaded) {
+  // `cards` are the GPUs now: {id,freeBytes,totalBytes}. `loaded` has for each of
+  // them the entry of `placed` that is loaded there, or undefined for a GPU without
+  // work of this session. `placed` are the GPUs of the placement in its own order,
+  // with their free bytes before loading. The list of cards can change between two
+  // reviews, a placement can't. So keep every value by the place in the placement.
+  // Returns the free bytes to expect after unloading.
+  unloaded(plan,cards,loaded,placed=loaded) {
     if(this.#plan!==plan) {
-      const layout=JSON.stringify([plan.layerCounts,loaded.map(d=>d?.id)]);
-      const before=this.#last?.layout===layout?this.#last.used:[];
-      const used=loaded.map((d,i)=>!d?0:d.freeBytes===undefined?d.estimatedVramBytes:Math.max(0,d.freeBytes-cards[i].freeBytes));
-      this.#held=used.map((n,i)=>loaded[i]?Math.min(n,Math.max(loaded[i].estimatedVramBytes,before[i]??0)):0);
+      // Two loads are comparable only with the same layers on the same physical GPUs.
+      // Every machine counts its Vulkan devices from 0.
+      const layout=JSON.stringify([plan.layerCounts,placed.map(d=>[d?.machine,d?.box,d?.pci??d?.deviceId,d?.id])]);
+      this.#before=this.#last?.layout===layout?this.#last.used:[];
       this.#plan=plan;
-      this.#last={layout,used};
+      this.#held=[];
+      this.#last={layout,used:[]};
     }
-    return cards.map((c,i)=>Math.min(c.totalBytes??Number.MAX_SAFE_INTEGER,c.freeBytes+this.#held[i]));
+    return cards.map((c,i)=>{
+      const d=loaded[i],at=placed.indexOf(d);
+      if(!d||at<0) return c.freeBytes;
+      if(this.#held[at]===undefined) {
+        const used=d.freeBytes===undefined?d.estimatedVramBytes:Math.max(0,d.freeBytes-c.freeBytes);
+        this.#held[at]=Math.min(used,Math.max(d.estimatedVramBytes,this.#before[at]??0));
+        this.#last.used[at]=used;
+      }
+      return Math.min(c.totalBytes??Number.MAX_SAFE_INTEGER,c.freeBytes+this.#held[at]);
+    });
   }
 }
