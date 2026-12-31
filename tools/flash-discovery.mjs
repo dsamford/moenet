@@ -14,6 +14,8 @@ import {validatePrivateRoute} from '../runtime/wan/private-experts.mjs';
 import {choosePrivateFlash} from '../runtime/wan/private-search.mjs';
 import {orderFlashSites} from '../runtime/wan/placement-topology.mjs';
 import {localPricer} from './private-prices.mjs';
+import {phaseHistory,logHelperPressure} from '../runtime/wan/phase-costs.mjs';
+import {flashGeometry} from '../runtime/wan/flash-model.mjs';
 
 const waitMs=3600000;
 
@@ -58,6 +60,7 @@ export async function automaticProbe(config,state,probe,signal,limits,exact=fals
 }
 
 export function flashDiscovery({put,get,beat,beating,log,busy,pricing:prices,pricer=localPricer}) {
+  const phases=phaseHistory();
   const offers=new Map();
   let lastPrivate; // the route of the last private choice, which wins against a small gain
   async function offer(socket,read,{id,inventory,intermediate=false,pools,exact,privateExperts,privatePrices}) {
@@ -121,7 +124,7 @@ export function flashDiscovery({put,get,beat,beating,log,busy,pricing:prices,pri
         const {class:link='internet',...sample}=links[id]??{};
         return {id,link,...sample,format:formatOf(link)};
       });
-      return choosePrivateFlash({sites:order,include:trial.include,modelSha256:sites[0].manifestSha256,inexact,context,rows,pipeline,machines,peerCosts,previous:lastPrivate,
+      return choosePrivateFlash({sites:order,include:trial.include,modelSha256:sites[0].manifestSha256,inexact,context,rows,pipeline,machines,peerCosts,previous:lastPrivate,log,
         priced:id=>id===home?!!own:byName.get(id).privatePrices,cache:id=>id===home?mine:byName.get(id).priceCache,
         ask:async(site,request)=>site===home?own.answer(request):(await ask(byName.get(site),{op:'price',request})).price});
     };
@@ -132,7 +135,11 @@ export function flashDiscovery({put,get,beat,beating,log,busy,pricing:prices,pri
     catch(error) {
       if(order===sites||error.code!=='PRIVATE_FLASH_NO_FIT') throw error;
       order=sites;
-      r=await choose(order);
+      try {r=await choose(order);}
+      catch(fallback) {
+        if(error.quoteBudget&&fallback.code==='PRIVATE_FLASH_NO_FIT'&&!fallback.quoteBudget) throw error;
+        throw fallback;
+      }
     }
     log('Private Flash placement estimate '+r.batchMs+' ms per prompt batch, '+r.roundMs+' ms per round'+
       (r.wholeRoundMs===null?'':' ('+r.wholeRoundMs+' with whole layers)')+', '+r.route.moves.length+' private sets'+(r.kept?', unchanged':''));
@@ -155,6 +162,12 @@ export function flashDiscovery({put,get,beat,beating,log,busy,pricing:prices,pri
     const old=closed&&selected.find(e=>!e.privateExperts);
     if(old) throw Error('Flash site '+old.site+' is too old for private expert sets. Update it');
     const exact=pricing?.plan?.exact;
+    // No new format in an old assignment. Reuse only measurements bound
+    // to this enrolment, local PCI inventory, manifest and serving widths.
+    const scope={model:'flash',profile:'flash-mxfp4',digest:coordinator.manifestSha256,
+      rows:trial.rows??8,verifyRows:flashGeometry.mtpDepth+1,context:trial.context};
+    const automatic=!closed&&!pricing&&selected.every(e=>e.exact);
+    const bind=site=>({...site,binding:selected.find(e=>e.site===site.id)?.id});
     const pools=Boolean(closed||exact||pricing?.plan?.splits?.length)&&selected.every(e=>e.pools);
     const negotiate=pools&&Boolean(closed||exact)&&selected.every(e=>e.exact);
     let supported=true,poolReady=pools,exactReady=negotiate;
@@ -186,7 +199,10 @@ export function flashDiscovery({put,get,beat,beating,log,busy,pricing:prices,pri
         source={...source,plan:{...plan,cards:cards.map(legacy),links:links?.map(legacy)}};
       }
     }
-    const expertPlan=priceRoster(source,coordinator.manifestSha256,sites,{log,rows:trial.rows??8});
+    const capture=automatic&&sites.every(s=>s.devices.every(d=>!d.flashLayerMs));
+    const measured=capture&&phases.prices(scope,sites.map(bind));
+    const expertPlan=measured||priceRoster(source,coordinator.manifestSha256,sites,{log,rows:trial.rows??8});
+    if(measured) log('Flash Automatic using confirmed prefill and generation measurements.');
     if(exact?.fixed?.length&&!expertPlan?.exact) throw Error('Missing fixed Flash expert prices for this roster');
     // Probe before admission on the already authenticated control sockets.
     // The later bandwidth probes still belong to the actual execution links.
@@ -208,6 +224,7 @@ export function flashDiscovery({put,get,beat,beating,log,busy,pricing:prices,pri
     const route=assembleFlash({...trial,links,expertPlan,epoch:trial.epoch??Date.now(),relay:true,
       manifestSha256:coordinator.manifestSha256},chosen?.order??sites);
     const {session,plan}=flashRoute(route.snapshot,route.options);
+    logHelperPressure(plan,log);
     if(plan.expertCostMs) log('Flash resident expert estimates (ms) '+plan.expertCostMs.join(', ')+' local splits '+plan.expertMoves.length);
     if(plan.expertPrefillMs) log('Flash estimated prefill stages (ms) '+plan.expertPrefillMs.join(', ')+
       ' GPU service (ms) '+plan.expertServiceMs.join(', '));
@@ -234,7 +251,10 @@ export function flashDiscovery({put,get,beat,beating,log,busy,pricing:prices,pri
       throw e;
     }
     if(auto) lastPrivate=trial.privateExperts;
-    return {route,ids,session};
+    // A site may offer more GPUs than the session uses. Report indices
+    // follow the chosen stages, including any omitted interior card.
+    const active=session.sites.map(({id})=>bind({id,devices:plan.devices.filter(d=>d.site===id)}));
+    return {route,ids,session,...(capture&&{onPhaseSample:sample=>phases.record(scope,active,sample)})};
   }
   return {offer,assign,has:id=>offers.has(id),drop(id){offers.get(id)?.socket.destroy();},
     status:()=>Array.from(offers.values(),e=>({id:e.id,site:e.site,devices:e.probe.devices.length}))};

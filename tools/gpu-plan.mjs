@@ -507,12 +507,14 @@ export function chooseGpuLayout({tokens=full,profile='iq2',devices,outputCap=sta
     const score=[slowest,total];
     if(shared) score.push(Math.max(...costs)-Math.min(...costs),
       -Math.min(...placement.map(d=>d.spareBytes)));
-    if(better(score,best?.score)) best={score,linuxBottleneckMs,layerCounts,devices:placement,prices,expertMoves:paired?.expertMoves};
+    if(better(score,best?.score)) best={score,linuxBottleneckMs,layerCounts,devices:placement,prices,
+      expertMoves:paired?.expertMoves,hipDiagnostics:paired?.hipDiagnostics};
   }
   if(!best) throw Error('Insufficient GPU memory for any cached layer split. Closest split: '+shortage);
   return bindResidentLayout({layerCounts:best.layerCounts,devices:best.devices,linuxBottleneckMs:best.linuxBottleneckMs,
     ...(resident&&best.prices),
     ...(best.expertMoves&&{expertMoves:best.expertMoves}),
+    ...(best.hipDiagnostics&&{hipDiagnostics:best.hipDiagnostics}),
     policy:resident?'resident-experts':shared?(allTimed?'all-layer-ms':timed?'linux-layer-ms-windows-midpoint':'equal-stage-speed'):
       (timed?'linux-layer-ms':'equal-linux-speed'),
     ...(shared&&{windowsRange:[first,last],bottleneckMs:allTimed?Math.max(...best.devices.map(c=>c.stageMs)):null})},devices);

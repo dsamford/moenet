@@ -16,12 +16,13 @@ import {planPrivateFlash} from '../runtime/wan/flash-private-plan.mjs';
 import {choosePrivateFlash} from '../runtime/wan/private-search.mjs';
 import {sanitizeFlashProbe,validateFlashAssignment} from '../tools/flash-auto.mjs';
 import {flashDiscovery,receiveFlashAssignment} from '../tools/flash-discovery.mjs';
-import {compileResidentPlan} from '../tools/resident-planner.mjs';
+import {compileResidentPlan,priceRoster} from '../tools/resident-planner.mjs';
 import {keepSets,localPricer,privatePricer} from '../tools/private-prices.mjs';
 
 const sha='a'.repeat(64),key='5c'.repeat(32),site='lab',shapes=[['prefill',8,400],['verify',1,60],['verify',4,240]];
 // Some experts are far more popular than others, and different ones in every layer.
-function profile(model) {
+function profile(model,shapesOverride=shapes) {
+  const shapes=shapesOverride;
   const native=model==='nano'?routed:flashRouted;
   const blocks=native.flatMap((block,l)=>shapes.map(([phase,rows,count])=>{
     const zero=()=>Array(512).fill(0),activationCounts=zero(),batchPresence=zero(),batchMinCounts=zero(),batchMaxCounts=zero(),rowMaxCounts=zero();
@@ -51,6 +52,46 @@ const machine=(n=3,links=[[0,1],[0,2],[2,1]])=>({modelSha256:sha,
 const settings=machine();
 const ask=(splits=[],cards=[])=>({version:1,modelSha256:sha,cards,splits});
 const cut=(layer,a,...helpers)=>({layer,from:'Vulkan'+a,helpers:helpers.map(([b,n])=>['Vulkan'+b,n])});
+
+test('a private ten-width Flash table stays local, even when too large to send',()=>{
+  const settings=machine(10,every(10));
+  const data=[profile('flash',[['prefill',8,47],['prefill',16,43],
+    ...Array.from({length:8},(_,i)=>['verify',i+1,41+i*2])])];
+  assert.throws(()=>compileResidentPlan('flash',{...settings,exact:true},data),/48000/);
+  const p=privatePricer('flash',settings,data,{key});
+  const request=ask([cut(1,0,[1,128])],['Vulkan0']);
+  const answer=p.answer(request);
+  assert.equal(answer.shapes.length,10);
+  assert.equal(answer.whole[0].us.length,36);
+  assert.equal(answer.splits[0].us.length,10);
+  assert.ok(!JSON.stringify(answer).includes('"tiles"'));
+  assert.throws(()=>privatePricer('flash',{...settings,cards:settings.cards.map(c=>({...c,computeTops:-1}))},data),/rates/);
+});
+
+for(const model of ['nano','flash']) test(model+' private prices carry non-expert work to verification and every split once',()=>{
+  const cfg=machine(2,[[0,1]]);
+  for(const c of cfg.cards) {delete c.baseMs;c.memoryGBps=2000;}
+  const data=[profile(model)],reference=[];
+  const plan=compileResidentPlan(model,{...cfg,exact:true},data,reference);
+  const measured=reference[0].get(8)+.47;
+  const [card]=priceRoster({plan,bindings:cfg.cards,reference},sha,
+    [{id:site,devices:cfg.cards.map(c=>({...c,layerMs:measured}))}],{rows:8}).cards;
+  const request=ask([cut(1,0,[1,128])],['Vulkan0']);
+  const answer=layerMs=>privatePricer(model,cfg,data,{key,layerMs:{Vulkan0:layerMs}}).answer(request);
+  const observed=answer({8:measured}),unmeasured=answer({});
+  const v=observed.whole[0].us[0];
+  assert.ok(Math.abs(phaseUs(observed.shapes,v,'verify',8)-card.us[0])<=1);
+  assert.ok(Math.abs(phaseUs(observed.shapes,v,'prefill',8)-card.prefillUs[0])<=1);
+  for(const [i,a] of observed.splits[0].us.entries()) {
+    assert.deepEqual(a.map((x,j)=>x-unmeasured.splits[0].us[i][j]),[470,470,0]);
+  }
+  const at4=answer({4:reference[0].get(4)+.2,8:measured});
+  const i=at4.shapes.findIndex(s=>s.rows===4);
+  assert.equal(at4.whole[0].us[0][i]-unmeasured.whole[0].us[0][i],200);
+  const one=privatePricer(model,cfg,[profile(model,[['prefill',8,40]])],{key,layerMs:{Vulkan0:{8:1}}}).answer(request);
+  assert.equal(one.shapes[0].rows,0);
+  assert.ok(Math.abs(one.whole[0].us[0][0]-1000)<80);
+});
 
 for(const model of ['nano','flash']) {
   const data=[profile(model)],pricer=privatePricer(model,settings,data,{key});
@@ -254,6 +295,14 @@ test('a machine without prices takes whole layers at its measured time, or none'
   for(const d of net.sites[1].devices) d.flashLayerMs={8:.9};
   const r=await net.choose({priced});
   assert.deepEqual(r.route.moves,[]);
+  // The lab can supply only 8-row measurements. Pricing the home at
+  // 1-4 rows would make its layer count appear artificially cheap.
+  const common=await choosePrivateFlash({sites:net.sites,modelSha256:sha,priced,
+    ask:async(site,q)=>{
+      const prior=net.sent.find(a=>a.whole?.length);
+      return {...prior,whole:prior.whole.map(w=>({...w,us:w.us.map(l=>l.map(()=>l[0]))}))};
+    }});
+  assert.equal(r.roundMs,common.roundMs);
   assert.ok(net.sent.every(m=>m.splits.length===0));
 });
 

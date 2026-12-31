@@ -4,7 +4,7 @@ A machine can keep chosen experts of its layers on a second card without telling
 
 This is the form to use as soon as not every machine belongs to people you trust. The [shared lists](expert-pools.md) of `exact` send the numbers to the coordinator and, with Flash, to every site. The two forms can't be combined in one route. A private route never falls back to shared numbers: if something is missing, the session does not start.
 
-There are two ways to use it. With a **fixed route** you choose the sets and the layers yourself. This works for Flash, and for Nano with one worker machine and a fixed GPU list. With **automatic placement** the coordinator chooses them from prices that each machine calculates for itself. This works for Flash only.
+With a **fixed route** you choose the sets and layers yourself. This works for Flash, and for Nano with one worker machine and a fixed GPU list. With **automatic placement** the coordinator chooses them from prices that each machine calculates for itself. Both Flash and Nano support automatic placement.
 
 ## On the machine that owns the cards
 
@@ -91,7 +91,11 @@ The first one is your consent to give prices. The second names the private list.
 
 Prices are only asked before a session loads, many in one message, and are kept while the machine is connected. The layout doesn't change during a request. If a price or a layout is missing, the session doesn't start.
 
-Flash searches for at most one helper per layer. Multiple owners can share one helper. Both model searches are bounded and may miss a feasible layout. They use the measured prefill width when available and the observed mix of verification widths. Elapsed verification time already includes waits. Prompt service on a helper accumulates across owners. A shared AMD helper is a capacity fallback. Use real measurements to check the estimates, especially Flash's default 1 ms local handoff allowance.
+Flash searches for at most one helper per layer. Multiple owners can share one helper. Both model searches are bounded and may miss a feasible layout. They use the measured prefill width when available and the observed mix of verification widths. A site offering only a whole-layer time has no separate verification measurement. In a mixed comparison, the coordinator logs that it uses the serving width for all candidates. Treat generation time in that comparison as a proxy.
+
+Set `baseMs` if you have measured the non-expert work directly. Otherwise the owner subtracts estimated expert work from the measured whole-layer time and carries the residual to nearby widths without a matching measurement. A card with neither a measurement nor `baseMs` can supply only a lower bound. Elapsed verification time already includes waits. Prompt service on a helper accumulates across owners. A shared AMD helper is a capacity fallback. Check the estimates against real measurements, especially Flash's default 1 ms local handoff allowance.
+
+The owner's combined table stays local. Public Flash prices still have a 48,000-byte limit. Private requests and answers keep their own limits. The coordinator reports when a connection exhausts its allowance. A failed search with skipped questions does not establish that a fitting layout is impossible.
 
 Both models limit requests to the current offer, split large inventories across bounded messages and cache raw measurements only for this connection. A worker checks that the approved layers, owner, helper group, counts and digests match a quote before adding sets to its list. The coordinator receives the quoted costs. The two variables name one calibration and list per process, so use separate settings when switching models.
 
@@ -108,15 +112,17 @@ Both models limit requests to the current offer, split large inventories across 
 | --- | --- | --- | --- |
 | Expert numbers and key | yes | no | no |
 | Which cards share a layer, how many experts, bytes | yes | yes | yes, in shared reports |
-| Digest of the selected set | yes | yes | Flash only |
+| Digest of the selected set | yes | yes | Flash assignment only |
 | Counts per expert | yes | no | no |
 | Times per layer and split (automatic placement only) | yes | yes | no |
 
-The digest is HMAC-SHA256 over the model, the layer and the numbers. Without the key, guesses can't be tested. The same set under the same key gives the same digest, so others can see that a set was used again. Make a new file for a new key.
+The digest is HMAC-SHA256 over the model, layer and expert numbers. The digest alone does not let another site verify a guess without the key. It is stable under that key, so a site that sees two assignments can recognize a repeated set. Shared reports and printed plans omit individual set digests. The route fingerprint remains part of approval.
 
 Owner and helper are two cards of one machine today, so one file is enough. If a helper in another machine of the same local network becomes possible, only those two machines would exchange the numbers and a key of their own, over their direct encrypted link. Everyone else would still see just the digest.
 
-Some things remain visible. The number of experts is part of the route, because the memory check needs it. The coordinator sees how long each machine takes for a batch, as in any session. With automatic placement, the prices also show roughly how unevenly the experts of a layer are used. That's why only four sizes can be asked, and at most 2,400 different splits per connection.
+The route includes set sizes for memory checks. Timings and prices can reveal information about use. Multiple helper groups can reveal cumulative prices in steps of 64 experts even with only four allowed individual sizes. The coordinator can request up to 2,400 different splits per connection.
+
+Keep private profiles and settings in an account-only directory as well. The list-file checks do not cover these inputs. On macOS also check inherited access rules. A saved list currently does not distinguish sets retained by automatic placement from ones entered by the operator. A later fixed route can reuse saved sets on other compatible helpers. Use separate files for automatic and fixed sessions, and limit participation to coordinators you trust with that choice.
 
 While `MOENET_EXPERT_PRIVATE` is set, `MOENET_EXPERT_SHARE=1` alone does not send counts per expert. That needs `MOENET_EXPERT_SHARE_PRIVATE=1` as well, and gives away much of what the digest hides.
 

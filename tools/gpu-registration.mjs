@@ -49,6 +49,7 @@ import {agree,describeLink,ownView,peerLists,readView,siteBindings} from '../run
 import {phaseFormats,packedFormats,peerFormats,negotiatedFormat} from '../runtime/wan/link-format.mjs';
 import {frames,maxWorkerSlots,nanoReportSlots,reportFrame,spread} from '../runtime/wan/run-report.mjs';
 import {RunReporter} from './gpu-report.mjs';
+import {phaseHistory,logHelperPressure} from '../runtime/wan/phase-costs.mjs';
 import {heartbeat} from '../runtime/wan/heartbeat.mjs';
 import {lockWorker} from '../runtime/wan/worker-lock.mjs';
 import {flashAlpn,flashDesk,flashWaitMs,enrolledLink} from '../runtime/wan/flash-enrolled.mjs';
@@ -72,8 +73,8 @@ const pipeName=()=>join(windows?'\\\\.\\pipe':tmpdir(),'moenet-admin-'+fresh());
 const tlsSettings={minVersion:'TLSv1.3',maxVersion:'TLSv1.3'};
 const ttl=300000,residentIdleMs=300000;
 // Both sites must offer it. Reports stay in the private state directory.
-const runReports=(opts,state,peer,join=false,slots)=>opts['no-report']?undefined:
-  {dir:resolve(state,'reports'),peer,join,version:pkg.version,slots:peer?slots:maxWorkerSlots};
+const runReports=(opts,state,peer,join=false,slots,onPhaseSample)=>opts['no-report']?undefined:
+  {dir:resolve(state,'reports'),peer,join,version:pkg.version,slots:peer?slots:maxWorkerSlots,onPhaseSample};
 
 async function privateDir(dir) {
   if(!existsSync(dir)) {
@@ -479,6 +480,7 @@ export async function startServer(opts,{modelRoot=join(home,'models','phase0'),s
   const model=gpuModel(opts.profile),{id:profile}=model;
   const pricing=await loadResidentPricing(opts['resident-experts']);
   const nanoHistory=placementHistory(),flashHistory=placementHistory();
+  const nanoPhases=phaseHistory();
   const splitPricing=!!pricing.nano?.plan.splits.length;
   // A finished layout with digests replaces the planner for Nano. There is no fallback.
   const privateNano=loadPrivateNano(opts['private-experts'],model);
@@ -488,6 +490,15 @@ export async function startServer(opts,{modelRoot=join(home,'models','phase0'),s
   const exactPricing=pricing.nano?.plan.exact??privateNano??autoPrivate;
   if(pricing.nano&&(!model.tail||pricing.nano.plan.modelSha256!==model.sha256))
     throw Error('Resident Nano calibration requires the same MXFP4 model digest as --profile');
+  function calibratedNano(sites,{rows,draftMode,policy,tokens},options) {
+    if(pricing.nano||exactPricing||!nativeExperts(profile)||opts['layer-ms']!==undefined||opts['no-report']) return {};
+    const {proposalLimit}=gpuDraftSelection(draftMode,{policy});
+    const fixed=draftMode==='fixed'||/^fixed-\d+$/.test(policy);
+    const scope={model:'nano',digest:model.sha256,profile,rows,verifyRows:fixed?proposalLimit+1:0,draft:policy??draftMode,
+      context:Math.ceil(Math.log2(Math.max(1,tokens)))};
+    const expertPlan=nanoPhases.prices(scope,sites,options);
+    return {expertPlan,onPhaseSample:sample=>nanoPhases.record(scope,sites,sample)};
+  }
   function chainPricing(local,machines,rows) {
     if(!pricing.nano) return {};
     const sites=[local,...machines].map(m=>({id:m.id,devices:m.cards}));
@@ -618,7 +629,8 @@ export async function startServer(opts,{modelRoot=join(home,'models','phase0'),s
   // Free memory of a waiting or loaded machine, and of this one.
   async function measure(current) {
     if(current.status==='ready') await put(current.socket,{probe:true,rows:current.askedRows??defaultRows});
-    const {devices}=await get(current.read,60000);
+    const {devices,timingSource}=await get(current.read,60000);
+    current.timingSource=timingSource;
     if(!Array.isArray(devices)||devices.length!==current.enrolled.length||devices.some((d,i)=>d?.id!==current.enrolled[i]))
       throw Error('Wrong enrolled GPU order');
     return current.devices=splitCards(devices,current);
@@ -732,6 +744,14 @@ export async function startServer(opts,{modelRoot=join(home,'models','phase0'),s
       const options={tokens,profile,outputCap:outputTokens,rows:asked.rows,draftMode:asked.draftMode,policy:asked.policy,depth:asked.depth,returnMode};
       const local=await coordinator(asked.rows);
       Object.assign(options,chainPricing(local,machines,asked.rows));
+      const capture=ms=>ms.every(m=>live.get(m.id)?.timingSource==='auto')?
+        calibratedNano([local,...ms].map(m=>({id:m.id,devices:m.cards,tail:m.tail===true})),
+          options,{head:asked.depth>1&&returnMode!=='full'}):{};
+      const measured=capture(machines).expertPlan;
+      if(measured) {
+        options.expertPlan=measured;
+        log('Nano Automatic using confirmed prefill and generation measurements.');
+      }
       const privatePlacement=admission();
       const chooseChain=privatePlacement?await privatePlacement.rank({...options,coordinator:local,machines,include,spare:true}):rankChain;
       // Decide which machines will handle the request before exchanging any
@@ -764,6 +784,7 @@ export async function startServer(opts,{modelRoot=join(home,'models','phase0'),s
         ...chooseChain({...placement,order:ranked.ids,links}),unused:ranked.unused}));
       nanoHistory.record(peers?.links??[]);
       const text=[...describeChain(plan),...notes].join('\n');
+      logHelperPressure(plan,log);
       for(const line of text.split('\n')) log(line);
       if(plan.ids.length===1) {
         release();
@@ -790,7 +811,9 @@ export async function startServer(opts,{modelRoot=join(home,'models','phase0'),s
       for(const {current} of chosen) {current.session=settings;current.start({joined:joined.promise});}
       const done=runChain({members:chosen,settings,privatePlacement,options:{...options,outputCap:settings.capacity,links:peers?.links,hops:plan.hops},relayed:plan.relayed,coordinator,measure,deliver,
         run:(task,channel)=>{chain.plan={...chain.plan,layerCounts:channel.layerCounts};return run({...task,config:file,execute:true},channel);},
-        beating,base:{choice,verifyLocal,...(windowsWorkers.length&&{windowsWorkers}),workers,report:runReports(opts,state,chosen.some(m=>m.current.shareReports),false,nanoReportSlots(chosen.map(m=>m.current)))},
+        beating,base:{choice,verifyLocal,...(windowsWorkers.length&&{windowsWorkers}),workers,report:runReports(opts,state,
+          chosen.some(m=>m.current.shareReports),false,nanoReportSlots(chosen.map(m=>m.current)),
+          capture(plan.ids.map(id=>machines.find(m=>m.id===id))).onPhaseSample)},
         first:{...asked.task,linkFormat:chosen.map(m=>m.format),hopFormats:hopFormats?.(asked.linkFormatOf)},io:{put},log,idleMs:residentIdleMs,
         finished(ids,out) {for(const id of ids) last.set(id,'Report written to '+out);log('Finished '+ids.join(', ')+' report '+out);}});
       done.then(()=>{release();joined.resolve();},e=>{
@@ -880,6 +903,7 @@ export async function startServer(opts,{modelRoot=join(home,'models','phase0'),s
         await pause(100);
       }
       const entry=flash.pick(session,config);
+      entry.onPhaseSample=assignment.onPhaseSample;
       config.worker=run.worker=entry.id;
       run.phase='inference';
       const result=await flash.start(entry,config,snapshot,options);
@@ -1296,7 +1320,7 @@ export async function startServer(opts,{modelRoot=join(home,'models','phase0'),s
         ...(current.expertFrames&&{expertWarmup:!!warmup}),
         ...(draftMode!=='fixed'&&{draftMode}),
         ...((rows!==defaultRows||pipeline>legacyPipeline)&&{rows,pipeline})});
-      let placement,activeReturn,pool,learned,pendingCosts,automaticPeer=false;
+      let placement,activeReturn,pool,learned,pendingCosts,automaticPeer=false,onPhaseSample;
       const privatePlacement=admission();
       const memory=new ResidentMemory();
       async function resources(residentProbe=false,sample) {
@@ -1338,7 +1362,15 @@ export async function startServer(opts,{modelRoot=join(home,'models','phase0'),s
         if(!auto||!automaticPeer||!sameReturn||!residentProbe) pendingCosts=undefined;
         automaticPeer=auto;
         if(learned) devices.forEach((d,i)=>{d.layerMs=learned[i];});
-        return singlePricing({tokens:task.tokens,profile,devices,outputCap:capacity,rows,draftMode,flexible:extended,fullCache,...(layers&&{layers}),returnHead:current.session.returnMode==='head'},id);
+        const options=singlePricing({tokens:task.tokens,profile,devices,outputCap:capacity,rows,draftMode,flexible:extended,fullCache,...(layers&&{layers}),returnHead:current.session.returnMode==='head'},id);
+        const phase=auto&&layers?calibratedNano([{id:'coordinator',devices:devices.slice(0,local.length)},
+          {id,devices:devices.slice(local.length)}],{...options,policy:task.policy},{single:id,head:options.returnHead}):{};
+        onPhaseSample=phase.onPhaseSample;
+        if(phase.expertPlan) {
+          options.expertPlan=phase.expertPlan;
+          log('Nano Automatic using confirmed prefill and generation measurements.');
+        }
+        return options;
       }
       async function place(reload) {
         const options=await resources();
@@ -1356,6 +1388,7 @@ export async function startServer(opts,{modelRoot=join(home,'models','phase0'),s
         current.layerCounts=placement.layerCounts;
         if(reload) current.review={...current.review,to:placement.layerCounts};
         log('Placement '+id+' '+JSON.stringify(publicNanoPlacement(placement)));
+        logHelperPressure(placement,log);
         activeReturn=current.session.returnMode;
         await deliver(current,{layerCounts:placement.layerCounts,...nanoAssignment(placement,'remote',profile),
           ...(elastic&&{active:current.activeDevices}),...(tail&&{returnMode:activeReturn})},everyLayer.slice(placement.layerCounts.slice(0,cards.length).reduce((a,b)=>a+b,0)));
@@ -1389,7 +1422,7 @@ export async function startServer(opts,{modelRoot=join(home,'models','phase0'),s
           ...(elastic&&{linuxDevices:current.activeDevices}),...(layers&&{layerFiles:true,windowsWorkers}),workers,peerWorkers:remoteWorkers,returnMode:activeReturn,layerCounts:placement?.layerCounts,
           transfer:current.requests?null:current.transfer,requestedAt,placementMs:performance.now()-requestedAt,
           capacity,warmPrefix,rows,pipeline,draftMode,resident,completed:current.requests,review:current.review,
-          report:runReports(opts,state,shareReports,false,reportSlots),expertFrames:current.expertFrames,link:current.link,linkFormat:task.linkFormat,
+          report:runReports(opts,state,shareReports,false,reportSlots,sample=>onPhaseSample?.(sample)),expertFrames:current.expertFrames,link:current.link,linkFormat:task.linkFormat,
           nextRequest:resident?nextRequest:undefined};
         if(reviewEnabled) channel.rebalance=async()=>{
           const start=performance.now();
@@ -1820,7 +1853,8 @@ async function joinWorker(opts,{receiveFiles=receiveLayers,receiveLayer=receiveL
         continue;
       }
       const costs=layerCosts(layerMs,request.linuxDevices,task.rows);
-      await put(socket,{devices:announce(await probe({...cfg,...choice})).map(d=>({...d,layerMs:costs[d.id]}))});
+      await put(socket,{devices:announce(await probe({...cfg,...choice})).map(d=>({...d,layerMs:costs[d.id]})),
+        ...(layerMs!==undefined&&{timingSource:opts['layer-ms']===undefined?'auto':'override'})});
     }
     if(!allowInference) throw Error('Inference requires local --allow-inference');
     const extended=accepted.sessionVersion===2;

@@ -388,6 +388,7 @@ export function chooseChain({tokens,profile,outputCap=stageCap,rows,draftMode,po
     const prices=expertCostMs?{expertCostMs,...(expertPrefillMs&&{expertPrefillMs,expertServiceMs})}:{};
     return {ids:chain.map(m=>m.id),boxes:chain.map(m=>m.cards.map(c=>c.id)),layerCounts:counts,devices,fetch,returnMode:head?'head':'full',
       ...(expertMoves&&{expertMoves}),
+      ...(placed?.hipDiagnostics&&{hipDiagnostics:placed.hipDiagnostics}),
       ...prices,...estimateChain(chain,cards,counts,{...options(),head,...prices})};
   }
   let best=Infinity;

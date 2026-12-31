@@ -1,0 +1,27 @@
+[
+  {
+    "promptTokens": 16384, "outputTokens": 256, "layerCounts": [5,5,6,6,6],
+    "prefill": {"rows":16,"batches":1024,"serviceMs":[4.941,8.139,8.503,8.557,9.566]},
+    "generation": {"rows":5,"batches":80,"serviceMs":[3.372,5.017,5.766,5.521,6.691]}
+  },
+  {
+    "promptTokens": 16384, "outputTokens": 4096, "layerCounts": [5,5,6,6,6],
+    "prefill": {"rows":16,"batches":1024,"serviceMs":[4.776,7.633,8.485,8.601,8.925]},
+    "generation": {"rows":5,"batches":1144,"serviceMs":[3.557,4.894,5.951,5.76,6.66]}
+  },
+  {
+    "promptTokens": 16384, "outputTokens": 256, "layerCounts": [5,5,6,6,6],
+    "prefill": {"rows":16,"batches":1024,"serviceMs":[5.513,7.543,8.479,8.696,9.413]},
+    "generation": {"rows":5,"batches":80,"serviceMs":[3.522,5.072,5.785,5.634,6.617]}
+  },
+  {
+    "promptTokens": 16384, "outputTokens": 256, "layerCounts": [7,5,6,5,5],
+    "prefill": {"rows":16,"batches":1024,"serviceMs":[7.255,7.745,8.851,8.575,8.139]},
+    "generation": {"rows":5,"batches":84,"serviceMs":[4.369,4.922,5.346,5.185,5.681]}
+  },
+  {
+    "promptTokens": 16384, "outputTokens": 4096, "layerCounts": [7,5,6,5,5],
+    "prefill": {"rows":16,"batches":1024,"serviceMs":[7.564,7.389,8.465,8.494,7.976]},
+    "generation": {"rows":5,"batches":1152,"serviceMs":[4.728,4.947,5.458,5.265,5.735]}
+  }
+]

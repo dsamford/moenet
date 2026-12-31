@@ -27,6 +27,14 @@ function requireCost(ok) {
 // Explicit whitelist at the worker boundary. Never accept filenames, free memory,
 // ordinals to launch, profiling records, or replacement device IDs here.
 export function validateExpertPlan(plan,model,digest) {
+  validateLocalPrices(plan,model,digest);
+  if(!fitsResidentFrame(plan)) throw Error('Invalid resident expert placement costs: Flash exceeds 48000 bytes. Supply fewer split links.');
+  return plan;
+}
+
+// Owner-local compilation only. The public admission path above always
+// enforces the assignment frame limit, even for an already compiled plan.
+export function validateLocalPrices(plan,model,digest) {
   requireCost(hasOnly(plan,['model','modelSha256','cards','splits','links','exact','inexact'])&&
     (plan.inexact===undefined||typeof plan.inexact==='boolean')&&
     (model==='flash'||model==='nano')&&plan.model===model&&
@@ -36,9 +44,8 @@ export function validateExpertPlan(plan,model,digest) {
     Array.isArray(plan.splits)&&plan.splits.length<=(model==='flash'?1024:maxLinks*size.nano)&&
     (plan.links===undefined||Array.isArray(plan.links)&&plan.links.length<=maxLinks));
   const cards=new Map(),seen=new Set();
-  // Private Nano admission supplies a complete whole-layer table without
-  // exporting the profile needed for a public exact expert plan.
-  const wholePhases=model==='nano'&&!plan.splits.length&&!plan.links?.length&&
+  // Phase-only tables carry complete whole-layer costs for both models.
+  const wholePhases=!plan.splits.length&&!plan.links?.length&&
     plan.cards.every(c=>c?.prefillUs!==undefined);
   for(const c of plan.cards) {
     requireCost(hasOnly(c,['site','id','us','prefillUs'])&&name(c.site)&&name(c.id)&&
@@ -63,7 +70,6 @@ export function validateExpertPlan(plan,model,digest) {
     requireCost(!plan.splits.length);
     validateExact(plan.exact,model,plan.cards);
   }
-  if(!fitsResidentFrame(plan)) throw Error('Invalid resident expert placement costs: Flash exceeds 48000 bytes. Supply fewer split links.');
   return plan;
 }
 
@@ -102,7 +108,7 @@ export function residentStages(plan,cards,model) {
   // Index only on demand so whole-layer searches never scan the split table.
   let splits;
   return {cost,inexact:plan.inexact===true,...(plan.exact&&{plan}),
-    ...(model==='nano'&&!plan.exact&&data.every(c=>c.prefillUs)&&{wholePhases:true}),
+    ...(!plan.exact&&data.every(c=>c.prefillUs)&&{wholePhases:true}),
     costs:byCut(cost),prefillCost,prefillCosts:byCut(prefillCost),serviceCost,serviceCosts:byCut(serviceCost),
     split(i,j,layer,experts) {
       const a=data[i],b=data[j];

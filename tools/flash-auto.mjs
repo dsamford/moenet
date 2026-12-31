@@ -25,9 +25,9 @@ const architectures={
   cuda:['sm_120','sm_89'],hip:['gfx906','gfx1201'],sycl:['intel_gpu_bmg_g21','intel_gpu_bmg_g31']
 };
 
-// Exact layouts are recomputed on every participating site. Version 3
-// includes the preference for one distinct owner per HIP helper.
-export const exactPlanner=3;
+// Every site replays the search. Version 4 prices shared helper load
+// against the current pipeline peak and accepts phase-only tables.
+export const exactPlanner=4;
 
 // Never interpret a Nano sample or a measurement at another batch size
 // as a Flash layer time.

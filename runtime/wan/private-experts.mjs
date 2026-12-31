@@ -133,8 +133,9 @@ export function sharesCounts(source=process.env) {
   return source.MOENET_EXPERT_SHARE==='1'&&(!source.MOENET_EXPERT_PRIVATE||source.MOENET_EXPERT_SHARE_PRIVATE==='1');
 }
 
-// For reports, logs and saved results, whatever kind of split it is.
-export const publicMoves=moves=>(moves??[]).map(({site,from,to,layer,experts,bytes,ids,firstExpert,set,inexact})=>({
+// A private set identifies the same choice across runs. Keep it on the
+// approved route only, never in reports or a printed plan.
+export const publicMoves=moves=>(moves??[]).map(({site,from,to,layer,experts,bytes,ids,set,inexact})=>({
   ...(site!==undefined&&{site}),from,to,layer,experts,bytes,
-  kind:set!==undefined?'private':ids!==undefined?'list':'suffix',...(set!==undefined&&{set}),
+  kind:set!==undefined?'private':ids!==undefined?'list':'suffix',
   sameKernel:inexact!==true}));
