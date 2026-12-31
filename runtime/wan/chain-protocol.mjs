@@ -99,7 +99,7 @@ export function validateGroups(owners,profile) {
   const {sendAhead}=owners[0];
   if(sendAhead!==undefined&&(sendAhead!==true||maxDraft===3)) throw Error('Invalid GPU send-ahead mode');
   batchRows(owners[0].rows,context);
-  pipelineDepth(owners[0].depth);
+  pipelineDepth(owners[0].depth,owners[0].rows??defaultRows);
   const same=(given,wanted)=>Array.isArray(given)&&given.length===wanted.length&&wanted.every((x,j)=>given[j]===x);
   for(const [i,{segments,blocks}] of layout.entries()) {
     const owner=owners[i];

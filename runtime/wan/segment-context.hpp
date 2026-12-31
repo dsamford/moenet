@@ -67,6 +67,43 @@ constexpr int min_context = 4096;
 constexpr int max_context = 1 << 20;
 constexpr int max_prompt_bytes = 16 << 20;
 
+// Only 16-row frames can be joined by a native worker. A 1024-row join
+// needs room for another 1024 rows in transit. Keep 8-row and CPU windows
+// at their original 128 and 16 frames, respectively.
+constexpr int pipeline_limit(int rows) {
+    return rows==8 || rows==16 ? 128 : rows==64 ? 16 : 0;
+}
+inline int pipeline_depth(const char *value,int rows) {
+    if(!value) return 1;
+    const std::string_view digits(value);
+    const char *end=value+digits.size();
+    int depth=0;
+    const auto parsed=std::from_chars(value,end,depth);
+    if(parsed.ec!=std::errc{} || parsed.ptr!=end || value[0]=='0' ||
+       depth<1 || depth>pipeline_limit(rows))
+        // Also identifies a capable decoder executable before model load.
+        throw std::runtime_error("Invalid MOENET_PIPELINE (MOENET_PREFILL_WINDOW_2048)");
+    return depth;
+}
+
+// Prompt rows that the coordinator's own blocks, last blocks and draft model compute together.
+// The chain still carries frames of `frame` rows, and later batches are not affected.
+constexpr int max_coordinator_rows=256;
+inline int coordinator_rows(int frame,int depth) {
+    const char *value=std::getenv("MOENET_COORDINATOR_ROWS");
+    if(!value) return frame;
+    const std::string_view digits(value);
+    const int rows=digits=="64" ? 64 : digits=="128" ? 128 : digits=="256" ? 256 : 0;
+    if(!rows || frame!=16) throw std::runtime_error("MOENET_COORDINATOR_ROWS must be 64, 128 or 256 with 16-row frames");
+#ifdef MOENET_FLASH
+    const char *device=std::getenv("MOENET_STRICT_GPU");
+    if(!device || std::string_view(device).substr(0,4)!="CUDA")
+        throw std::runtime_error("wide Flash prefill requires a CUDA coordinator");
+#endif
+    if(depth<rows/frame) throw std::runtime_error("MOENET_COORDINATOR_ROWS is larger than the prefill window");
+    return rows;
+}
+
 // The prefix counts positions including the long prefill tile. Reserve space
 // for all verification shapes and rollback, independent of the requested cap.
 constexpr int warm_threshold=2048;

@@ -1,0 +1,44 @@
+[package]
+name = "moenet-reference"
+version = "0.1.0"
+edition = "2021"
+publish = false
+license = "MIT"
+
+[features]
+# Used only by the standalone Rust GPU worker's checkpoint planner.
+device-rows = []
+cuda = ["dep:moenet-cuda-driver"]
+parallel = ["dep:rayon"]
+simd = ["dep:wide", "dep:safe_arch"]
+mapped = ["dep:moenet-checkpoint-map"]
+
+[dependencies]
+moenet-cuda-driver = { path = "cuda-driver", optional = true }
+moenet-private-file = { path = "private-file" }
+hmac = "=0.12.1"
+sha2 = "=0.10.9"
+serde = { version = "=1.0.228", features = ["derive"] }
+serde_json = "=1.0.149"
+moenet-checkpoint-map = { path = "checkpoint-map", optional = true }
+rayon = { version = "=1.12.0", optional = true }
+wide = { version = "=1.8.0", optional = true }
+# Same macros for proof erasure and the pinned verifier.
+vstd = "=0.0.0-2026-08-30-0159"
+
+[target.'cfg(any(target_arch = "x86", target_arch = "x86_64"))'.dependencies]
+safe_arch = { version = "=0.7.4", optional = true }
+
+[lints.rust]
+unsafe_code = "forbid"
+
+[[example]]
+name = "cuda_trace"
+required-features = ["cuda","parallel","mapped"]
+
+[[example]]
+name = "cuda_experts"
+required-features = ["cuda"]
+
+[profile.release]
+overflow-checks = true

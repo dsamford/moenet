@@ -2,18 +2,53 @@
 // at a time and in admission order. The first failure is final: nothing queued
 // behind it may start or complete, so a stage never sees a gap.
 export const maxPipeline=16;
+// The old depth is a frame count. A negotiated window is a row budget.
+export const maxJoinedRows=1024;
+export const maxPrefillRows=2*maxJoinedRows;
+export function frameLimit(rows) {
+  if(rows!==8&&rows!==16) throw Error('Expected 8 or 16 rows per frame');
+  return maxPrefillRows/16; // Up to 128 frames. Native joining requires 16-row tiles.
+}
 // Peers that do not state their own limits accept this depth and 8 rows.
 export const legacyPipeline=8;
 // Both direct and registered GPU trials use this prompt policy.
 export const defaultGpuPipeline=5;
-export function gpuPipeline(value=defaultGpuPipeline,most=maxPipeline) {
-  const depth=pipelineDepth(value==='auto'?most:typeof value==='string'?Number(value):value);
+export function gpuPipeline(value=defaultGpuPipeline,most=maxPipeline,rows) {
+  const depth=pipelineDepth(value==='auto'?most:typeof value==='string'?Number(value):value,rows);
   return Math.min(depth,most);
 }
-export function pipelineDepth(value=1) {
-  if(!Number.isInteger(value)||value<1||value>maxPipeline)
-    throw Error('Pipeline depth must be an integer from 1 to '+maxPipeline);
+export function pipelineDepth(value=1,rows) {
+  const max=rows===undefined?maxPipeline:frameLimit(rows);
+  if(!Number.isInteger(value)||value<1||value>max)
+    throw Error('Pipeline depth must be an integer from 1 to '+max);
   return value;
+}
+
+// A worker must confirm native joining before we can queue full prompt
+// tiles ahead of replies. Both orders are fixed. Small verification frames
+// and request boundaries wait for earlier replies in both directions.
+export function stageLane(flow,joining) {
+  const drain=flow.lane();
+  if(!joining) return drain;
+  const submit=flow.lane();
+  let barrier;
+  return (job,prompt)=>{
+    if(!prompt) return barrier=drain(job);
+    const before=barrier;
+    const sent=submit(async()=>{
+      if(before) await before;
+      const result=job();
+      result.catch(flow.fail);
+      return {result};
+    });
+    return drain(async()=>(await sent).result);
+  };
+}
+
+// Writes are issued in order and may complete before earlier replies.
+export function orderedReader(read) {
+  let prior;
+  return (sent,size)=>prior=Promise.all([prior,sent]).then(()=>read(size));
 }
 
 export function lanes() {

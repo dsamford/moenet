@@ -103,7 +103,7 @@ export async function choosePrivateNanoChain(input) {
   const {admits,byId}=selectMachines(machines,include,exclude);
   requirePlan(Array.isArray(order)&&order.length&&order.length<=Math.min(options.most??maxBoxes,maxBoxes)&&new Set(order).size===order.length&&
     admits(order)&&typeof inexact==='boolean','expected an approved ordered chain');
-  const chain=order.map(id=>byId.get(id)),head=pipelineDepth(depth)>1&&returnMode!=='full'&&chain.at(-1).tail===true;
+  const chain=order.map(id=>byId.get(id)),head=pipelineDepth(depth,options.rows)>1&&returnMode!=='full'&&chain.at(-1).tail===true;
   requirePlan(returnMode!=='head'||head,'the last worker lacks the output head');
   const boxes=chain.map(m=>m.cards.map(c=>c.id)),layers={localCards:coordinator.cards.length,boxes:boxes.map(b=>b.length)};
   const native=[coordinator,...chain].flatMap(m=>m.cards.map(c=>runtimeReserve(c.worker)));

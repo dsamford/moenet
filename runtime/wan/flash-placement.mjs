@@ -238,7 +238,7 @@ function expertMove(devices) {
 function relayCosts(sites,{links={},rows=8,pipeline=5,format='float32',formats}) {
   if(!sites||sites.length>maxBoxes+1||!links||typeof links!=='object'||Array.isArray(links)||
      Object.keys(links).some(id=>!sites.slice(1).some(s=>s.id===id))) throw Error('Invalid Flash relay machines or link estimates');
-  const depth=pipelineDepth(pipeline);
+  const depth=pipelineDepth(pipeline,rows);
   const machines=sites.slice(1).map(({id})=>{
     const sample=Object.hasOwn(links,id)?links[id]:{};
     if(!sample||typeof sample!=='object'||Array.isArray(sample)||

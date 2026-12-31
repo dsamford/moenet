@@ -50,8 +50,8 @@ test('the first GPU checkpoint has no leading comma even after multiple prefill 
   // At position 64 the first checkpoint starts with i=56 on the GPU, i=0 on
   // the CPU. Only an already written entry should trigger a separator.
   const decoder=source('decode.cpp');
-  assert.match(decoder,/if\(stage && \(completed%64==0 \|\| completed==n\)\)/);
-  assert.match(decoder,/if\(prefixes\.tellp\(\)>0\) prefixes<<',';\s+prefixes<<'\['<<completed<<',';/);
+  assert.match(decoder,/if\(stage\) for\(int at=i\+1;at<=completed;at\+\+\) if\(at%64==0 \|\| at==n\)/);
+  assert.match(decoder,/if\(prefixes\.tellp\(\)>0\) prefixes<<',';\s+prefixes<<'\['<<at<<',';/);
 });
 
 test('each row and output count keeps its own graph in one shared compute buffer',()=>{
@@ -73,6 +73,14 @@ test('each row and output count keeps its own graph in one shared compute buffer
   assert.equal(env('0'),'0');
   assert.equal(env('1'),undefined);
   assert.equal(nativeEnvironment(undefined,{MOENET_ROW_GRAPHS:'0'},'linux').MOENET_ROW_GRAPHS,undefined);
+});
+
+test('only the off switch of the Intel keep-awake thread reaches a GPU worker',()=>{
+  const env=(value,device='Vulkan0',platform='linux')=>nativeEnvironment(device,{MOENET_GPU_KEEP_AWAKE:value},platform).MOENET_GPU_KEEP_AWAKE;
+  assert.equal(env('0'),'0');
+  assert.equal(env('0','Vulkan0','win32'),'0');
+  assert.equal(env('70'),undefined);
+  assert.equal(nativeEnvironment(undefined,{MOENET_GPU_KEEP_AWAKE:'0'},'linux').MOENET_GPU_KEEP_AWAKE,undefined);
 });
 
 test('the scheduler guard inspects every graph before dispatch and binds both patches to the bridge',()=>{

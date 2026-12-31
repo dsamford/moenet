@@ -1,0 +1,680 @@
+//! AMDGPU code-object loader with a private stream and by-value arguments.
+//! The HIP library outlives every submitted kernel and allocation.
+#[path = "../../amd_targets.rs"]
+mod targets;
+use super::{Driver, Launch, PeerCopy, Result, RESERVE, WORDS};
+use libloading::Library;
+use std::{
+    collections::BTreeMap,
+    ffi::{c_char, c_void, CStr, CString},
+    ops::Range,
+    ptr::{from_mut, null_mut},
+};
+use targets::{Isa, Target, TARGETS};
+
+type Ptr = *mut c_void;
+
+// HSA v5 kernargs. The build validates offsets, sizes, argument kinds and
+// total payload against each kernel in every embedded code object.
+#[repr(C)]
+struct Arguments {
+    arena: Ptr,
+    weights: Ptr,
+    params: [u32; WORDS],
+}
+#[cfg(target_pointer_width = "64")]
+const _: () = {
+    assert!(size_of::<Arguments>() == 144);
+    assert!(std::mem::offset_of!(Arguments, params) == 16);
+};
+
+// hipDeviceProp_tR0600, the versioned ABI used by HIP 6 and 7. On x86-64
+// sizeof = 1472, alignof = 8, offsetof(gcnArchName) = 1160. Keep every
+// other field opaque. Never resolve an unversioned symbol into this buffer.
+#[repr(C, align(8))]
+struct Properties {
+    before: [u8; 1160],
+    arch: [u8; 256],
+    after: [u8; 56],
+}
+const _: () = assert!(size_of::<Properties>() == 1472);
+
+#[cfg(all(target_arch = "x86_64", target_os = "linux"))]
+fn library() -> Result<Library> {
+    // SAFETY: rely on the operator's trusted ROCm installation. The older
+    // Linux stack is useful for legacy Instinct cards such as MI50.
+    unsafe { Library::new("libamdhip64.so.7").or_else(|_| Library::new("libamdhip64.so.6")) }
+        .map_err(|e| format!("HIP 7/6 unavailable: {e}"))
+}
+#[cfg(all(target_arch = "x86_64", windows))]
+fn library() -> Result<Library> {
+    use libloading::os::windows::{Library as WinLibrary, LOAD_LIBRARY_SEARCH_SYSTEM32};
+    // SAFETY: restrict the HIP DLL search to the system directory.
+    unsafe { WinLibrary::load_with_flags("amdhip64_7.dll", LOAD_LIBRARY_SEARCH_SYSTEM32) }
+        .map(Into::into)
+        .map_err(|e| format!("HIP 7 unavailable: {e}"))
+}
+#[cfg(not(all(target_arch = "x86_64", any(target_os = "linux", windows))))]
+fn library() -> Result<Library> {
+    Err("HIP operator needs x86-64 Linux or Windows".into())
+}
+
+macro_rules! hip_api {
+    ($($name:ident:$symbol:ident($($ty:ty),*) -> $out:ty),* $(,)?)=>{
+        struct Api{
+            $($name:unsafe extern "C" fn($($ty),*)->$out,)*
+            _module:Library,
+        }
+        impl Api {
+            fn new()->Result<Self>{
+                let lib=library()?;
+                // SAFETY: signatures from hip_runtime_api.h. Keep the library
+                // alive until all the handles in Runtime have been released.
+                unsafe {Ok(Self{
+                    $($name:*lib.get::<unsafe extern "C" fn($($ty),*)->$out>(stringify!($symbol).as_bytes())
+                        .map_err(|_|concat!("missing HIP symbol ",stringify!($symbol)))?,)*
+                    _module:lib,
+                })}
+            }
+        }
+    };
+}
+hip_api! {
+    init:hipInit(u32)->i32,
+    set:hipSetDevice(i32)->i32,
+    name:hipDeviceGetName(*mut c_char,i32,i32)->i32,
+    properties:hipGetDevicePropertiesR0600(*mut Properties,i32)->i32,
+    version:hipRuntimeGetVersion(*mut i32)->i32,
+    error:hipGetErrorName(i32)->*const c_char,
+    memory:hipMemGetInfo(*mut usize,*mut usize)->i32,
+    load:hipModuleLoadData(*mut Ptr,*const c_void)->i32,
+    function:hipModuleGetFunction(*mut Ptr,Ptr,*const c_char)->i32,
+    unload:hipModuleUnload(Ptr)->i32,
+    alloc:hipMalloc(*mut Ptr,usize)->i32,
+    free:hipFree(Ptr)->i32,
+    copy:hipMemcpy(Ptr,*const c_void,usize,i32)->i32,
+    can_peer:hipDeviceCanAccessPeer(*mut i32,i32,i32)->i32,
+    enable_peer:hipDeviceEnablePeerAccess(i32,u32)->i32,
+    copy_peer:hipMemcpyPeerAsync(Ptr,i32,*const c_void,i32,usize,Ptr)->i32,
+    create_event:hipEventCreateWithFlags(*mut Ptr,u32)->i32,
+    record_event:hipEventRecord(Ptr,Ptr)->i32,
+    wait_event:hipStreamWaitEvent(Ptr,Ptr,u32)->i32,
+    destroy_event:hipEventDestroy(Ptr)->i32,
+    launch:hipModuleLaunchKernel(Ptr,u32,u32,u32,u32,u32,u32,u32,Ptr,*mut Ptr,*mut Ptr)->i32,
+    create:hipStreamCreateWithFlags(*mut Ptr,u32)->i32,
+    sync:hipStreamSynchronize(Ptr)->i32,
+    destroy:hipStreamDestroy(Ptr)->i32,
+    attribute:hipDeviceGetAttribute(*mut i32,i32,i32)->i32,
+    location:hipDeviceGetPCIBusId(*mut c_char,i32,i32)->i32,
+    clear:hipMemsetAsync(Ptr,i32,usize,Ptr)->i32,
+}
+
+impl Api {
+    fn check(&self, what: &str, status: i32) -> Result<()> {
+        if status == 0 {
+            return Ok(());
+        }
+        // SAFETY: HIP error names have static lifetime when non-null.
+        let name = unsafe {
+            let p = (self.error)(status);
+            if p.is_null() {
+                "unknown"
+            } else {
+                CStr::from_ptr(p).to_str().unwrap_or("unknown")
+            }
+        };
+        Err(format!("HIP {what}: {name} ({status})"))
+    }
+}
+
+fn target(image: &[u8]) -> Result<Target> {
+    // A linked little-endian ELF64 EM_AMDGPU HSA code object v5. The subset
+    // check rejects a truncated header, bundles or an unsupported target.
+    if image.len() < 64
+        || &image[..9] != b"\x7fELF\x02\x01\x01\x40\x03"
+        || image[16..20] != [3, 0, 0xe0, 0]
+    {
+        return Err("expected linked AMDGPU HSA code object".into());
+    }
+    for (start, width) in [(32, 54), (40, 58)] {
+        let at = u64::from_le_bytes(image[start..start + 8].try_into().unwrap());
+        let size = u16::from_le_bytes(image[width..width + 2].try_into().unwrap()) as u64;
+        let count = u16::from_le_bytes(image[width + 2..width + 4].try_into().unwrap()) as u64;
+        if size == 0 || count == 0 || at.saturating_add(size * count) > image.len() as u64 {
+            return Err("truncated AMDGPU code object".into());
+        }
+    }
+    TARGETS
+        .iter()
+        .copied()
+        .find(|t| t.machine == image[48])
+        .ok_or_else(|| "unsupported AMDGPU machine".into())
+}
+
+fn find_image<'a>(images: &[&'a [u8]], property: &[u8]) -> Result<(Target, &'a [u8])> {
+    let text = CStr::from_bytes_until_nul(property)
+        .map_err(|_| "unterminated HIP architecture")?
+        .to_str()
+        .map_err(|_| "invalid HIP architecture")?;
+    let mut fields = text.split(':');
+    let name = fields.next().unwrap_or_default();
+    // ROCm can qualify an ISA name, e.g. gfx90a:sramecc+:xnack-.
+    // We build feature-neutral images. HIP checks their feature flags.
+    let mut seen = 0;
+    for feature in fields {
+        let bit = match feature {
+            "sramecc+" | "sramecc-" => 1,
+            "xnack+" | "xnack-" => 2,
+            _ => return Err("unknown HIP architecture feature".into()),
+        };
+        if seen & bit != 0 {
+            return Err("duplicate HIP architecture feature".into());
+        }
+        seen |= bit;
+    }
+    let mut found = None;
+    for &image in images {
+        let arch = target(image)?;
+        if arch.name == name && found.replace((arch, image)).is_some() {
+            return Err(format!("duplicate HIP code object for {name}"));
+        }
+    }
+    found.ok_or_else(|| format!("no matching HIP code object for {name}"))
+}
+
+// Four physical waves per CTA. The matrix ISA and launch width are
+// determined by the loaded code object, not the marketing name.
+fn matrix_geometry(arch: Target) -> Option<(&'static str, u32, u32)> {
+    match arch.isa {
+        Isa::Dot32 | Isa::Dot64 => None,
+        Isa::Wmma3 | Isa::Wmma4 => Some(("amd-wmma-s8", 64, 128)),
+        Isa::Mfma16 | Isa::Mfma32 => Some(("amd-mfma-s8", 64, 256)),
+    }
+}
+
+pub(super) struct Host {
+    api: Api,
+    ordinal: i32,
+    arch: Target,
+    name: String,
+    module: Ptr,
+    stream: Ptr,
+    threads: u32,
+    groups: u32,
+    limit: usize,
+    kernels: BTreeMap<String, Ptr>,
+    allocations: Vec<Ptr>,
+    peer_access: BTreeMap<i32, bool>,
+    // Keep an aligned backing image alive for lazy module initialization.
+    image: Vec<u64>,
+}
+
+fn enable_access(access: i32, enable: impl FnOnce() -> i32) -> Result<bool> {
+    match access {
+        0 => Ok(false),
+        1 => match enable() {
+            0 | 704 => Ok(true), // hipSuccess / hipErrorPeerAccessAlreadyEnabled
+            217 => Ok(false),    // hipErrorPeerAccessUnsupported
+            code => Err(format!("HIP peer enable failed ({code})")),
+        },
+        _ => Err("invalid HIP peer capability".into()),
+    }
+}
+
+#[test]
+fn peer_enable_is_conditional_and_rejects_driver_errors() {
+    assert!(!enable_access(0, || unreachable!()).unwrap());
+    assert!(enable_access(2, || unreachable!()).is_err());
+    assert!(enable_access(1, || 0).unwrap());
+    assert!(enable_access(1, || 704).unwrap());
+    assert!(!enable_access(1, || 217).unwrap());
+    assert!(enable_access(1, || 1).is_err());
+}
+
+impl Drop for Host {
+    fn drop(&mut self) {
+        // SAFETY: private device and resources. The stream is drained before
+        // releasing any referenced memory.
+        unsafe {
+            if (self.api.set)(self.ordinal) != 0 {
+                return;
+            }
+            if !self.stream.is_null() {
+                (self.api.sync)(self.stream);
+            }
+            for ptr in self.allocations.drain(..) {
+                (self.api.free)(ptr);
+            }
+            if !self.module.is_null() {
+                (self.api.unload)(self.module);
+            }
+            if !self.stream.is_null() {
+                (self.api.destroy)(self.stream);
+            }
+        }
+    }
+}
+
+impl Host {
+    pub(super) fn open(index: usize, source: &[u8]) -> Result<Self> {
+        Self::open_images(index, &[source])
+    }
+    pub(super) fn open_images(index: usize, images: &[&[u8]]) -> Result<Self> {
+        let ordinal = i32::try_from(index).map_err(|_| "invalid HIP device index")?;
+        if std::env::vars_os().any(|(key, _)| {
+            let key = key.to_string_lossy();
+            key == "HSA_OVERRIDE_GFX_VERSION" || key.starts_with("HSA_OVERRIDE_GFX_VERSION_")
+        }) {
+            return Err("HIP architecture overrides are incompatible with native execution".into());
+        }
+        let api = Api::new()?;
+        let mut props = Properties {
+            before: [0; 1160],
+            arch: [0; 256],
+            after: [0; 56],
+        };
+        // SAFETY: R0600 has a fixed-size, aligned, versioned output buffer.
+        unsafe {
+            api.check("initialize", (api.init)(0))?;
+            api.check("select", (api.set)(ordinal))?;
+            api.check("device properties", (api.properties)(&mut props, ordinal))?;
+        }
+        let (target, source) = find_image(images, &props.arch)?;
+        let (arch, wave) = (target.name, i32::from(target.wave()));
+        let major = match target.isa {
+            Isa::Wmma3 => 11,
+            Isa::Wmma4 => 12,
+            Isa::Dot32 => 10,
+            Isa::Dot64 | Isa::Mfma16 | Isa::Mfma32 => 9,
+        };
+        let (mut total, mut free, mut version) = (0, 0, 0);
+        let mut product = [0u8; 256];
+        let mut host = Self {
+            api,
+            ordinal,
+            arch: target,
+            name: String::new(),
+            module: null_mut(),
+            stream: null_mut(),
+            threads: 0,
+            groups: 0,
+            limit: 0,
+            allocations: vec![],
+            peer_access: BTreeMap::new(),
+            kernels: BTreeMap::new(),
+            image: vec![0u64; source.len().div_ceil(8)],
+        };
+        let a = &host.api;
+        // SAFETY: all ABI signatures correspond to HIP 7.1. The source is
+        // trusted generated code. Its aligned copy outlives the module.
+        unsafe {
+            a.check(
+                "device",
+                (a.name)(product.as_mut_ptr().cast(), 256, ordinal),
+            )?;
+            a.check("runtime", (a.version)(&mut version))?;
+            a.check("memory", (a.memory)(&mut free, &mut total))?;
+            if free <= RESERVE {
+                return Err("insufficient HIP free memory".into());
+            }
+            host.limit = total.saturating_sub(RESERVE);
+            let query = |which: i32| -> Result<i32> {
+                let mut val = 0;
+                a.check("device attribute", (a.attribute)(&mut val, which, ordinal))?;
+                Ok(val)
+            };
+            // hipDeviceAttributeComputeCapabilityMajor, WarpSize,
+            // MaxBlockDimX, MaxThreadsPerBlock and MaxGridDimX.
+            if query(23)? != major || query(87)? != wave {
+                return Err(format!("HIP device does not match {arch} wave{wave}"));
+            }
+            // OpenCL code objects are built for flat workgroups up to 256.
+            host.threads = query(26)?.min(query(56)?).clamp(0, 256) as u32;
+            host.groups = query(29)?.max(0) as u32;
+            host.name = CStr::from_bytes_until_nul(&product)
+                .map_err(|_| "invalid HIP GPU name")?
+                .to_string_lossy()
+                .into_owned();
+            source
+                .as_ptr()
+                .copy_to_nonoverlapping(host.image.as_mut_ptr().cast(), source.len());
+            a.check(
+                "load code object",
+                (a.load)(&mut host.module, host.image.as_ptr().cast()),
+            )?;
+            a.check("open nonblocking stream", (a.create)(&mut host.stream, 1))?;
+        }
+        // Fail before weight allocation for stale images, even if HIP
+        // deferred symbol resolution until the first function lookup.
+        host.entry("quant_project")?;
+        if target.has_matrix() {
+            host.entry("matrix_group")?;
+            host.entry("matrix_project")?;
+        }
+        eprintln!(
+            "HIP {version} device={ordinal} {} target={arch} wave={wave} available_bytes={free}",
+            host.name
+        );
+        Ok(host)
+    }
+    fn select(&self) -> Result<()> {
+        // SAFETY: HIP device selection is per thread. The caller may have
+        // issued commands to another owner since the previous submission.
+        self.api
+            .check("select", unsafe { (self.api.set)(self.ordinal) })
+    }
+    // Access is directional. The copy runs on this device's stream, so
+    // this device must be able to read the producer's hipMalloc memory.
+    fn allow_peer(&mut self, source: i32) -> Result<bool> {
+        if self.ordinal == source {
+            return Ok(false);
+        }
+        if let Some(&enabled) = self.peer_access.get(&source) {
+            return Ok(enabled);
+        }
+        self.select()?;
+        let mut access = 0;
+        let api = &self.api;
+        // SAFETY: both ordinals identify open devices from this HIP runtime.
+        api.check("peer query", unsafe {
+            (api.can_peer)(&mut access, self.ordinal, source)
+        })?;
+        // SAFETY: this thread selected the accessing device above. HIP
+        // enables access for the entire primary context. Never revoke an
+        // existing mapping owned by another queue.
+        let enabled = enable_access(access, || unsafe { (api.enable_peer)(source, 0) })?;
+        self.peer_access.insert(source, enabled);
+        Ok(enabled)
+    }
+    fn wait_for(&self, producer: &Self) -> Result<()> {
+        // hipEventReleaseToSystem | hipEventDisableTiming. A device-only
+        // fence is insufficient for visibility on the other GPU.
+        const FLAGS: u32 = 0x8000_0002;
+        producer.select()?;
+        let api = &producer.api;
+        let mut event = null_mut();
+        // SAFETY: a new event per dependency avoids re-recording a pending
+        // event. HIP defers destruction of in-flight events. Once enqueued,
+        // the stream wait retains its dependency independently of the handle.
+        unsafe {
+            api.check("create peer event", (api.create_event)(&mut event, FLAGS))?;
+            let queued = (|| {
+                api.check(
+                    "record peer event",
+                    (api.record_event)(event, producer.stream),
+                )?;
+                self.select()?;
+                self.api.check(
+                    "wait peer event",
+                    (self.api.wait_event)(self.stream, event, 0),
+                )
+            })();
+            let released = api.check("destroy peer event", (api.destroy_event)(event));
+            queued.and(released)
+        }
+    }
+    fn entry(&mut self, name: &str) -> Result<Ptr> {
+        if let Some(&f) = self.kernels.get(name) {
+            return Ok(f);
+        }
+        let symbol = CString::new(name).map_err(|_| "invalid HIP entry")?;
+        let mut ptr = null_mut();
+        // SAFETY: live loaded module and NUL-terminated symbol.
+        self.api.check("resolve", unsafe {
+            (self.api.function)(&mut ptr, self.module, symbol.as_ptr())
+        })?;
+        if ptr.is_null() {
+            return Err("missing HIP kernel".into());
+        }
+        self.kernels.insert(name.to_string(), ptr);
+        Ok(ptr)
+    }
+}
+
+impl Driver for Host {
+    fn peer_copy(&mut self, src: &mut dyn Driver, copy: PeerCopy) -> Result<bool> {
+        let Some(src) = (src as &mut dyn std::any::Any).downcast_mut::<Self>() else {
+            return Ok(false);
+        };
+        if !self.allow_peer(src.ordinal)? {
+            return Ok(false);
+        }
+        self.wait_for(src)?;
+        // SAFETY: wait_for selected this device, ordered the producer and
+        // left both streams live. Device validated both complete ranges.
+        // The reverse wait protects reuse and release of the source, even
+        // when the caller drops it immediately after successful submission.
+        self.api.check("peer copy", unsafe {
+            (self.api.copy_peer)(
+                self.allocations[copy.dst].wrapping_byte_add(copy.dst_at.start),
+                self.ordinal,
+                src.allocations[copy.src].wrapping_byte_add(copy.src_at.start),
+                src.ordinal,
+                copy.src_at.len(),
+                self.stream,
+            )
+        })?;
+        if let Err(e) = src.wait_for(self) {
+            // The copy is already in flight but no reverse wait is assured.
+            // Drain just its queue before returning and poisoning both owners.
+            self.finish()?;
+            return Err(e);
+        }
+        Ok(true)
+    }
+    fn architecture(&self) -> Option<&'static str> {
+        Some(self.arch.name)
+    }
+    fn matrix_info(&self) -> Option<(&'static str, u32, u32)> {
+        matrix_geometry(self.arch).filter(|&(_, _, threads)| threads <= self.threads)
+    }
+    fn name(&self) -> &str {
+        &self.name
+    }
+    fn pci(&self) -> Option<String> {
+        let mut name = [0u8; 32];
+        // SAFETY: the output buffer has room for a terminated PCI domain,
+        // bus, device and function. The ordinal is the selected HIP GPU.
+        self.api
+            .check("PCI location", unsafe {
+                (self.api.location)(name.as_mut_ptr().cast(), name.len() as i32, self.ordinal)
+            })
+            .ok()?;
+        let value = CStr::from_bytes_until_nul(&name).ok()?.to_str().ok()?;
+        (!value.is_empty()).then(|| value.to_ascii_lowercase())
+    }
+    fn max_allocation(&self) -> usize {
+        self.limit
+    }
+    fn free_bytes(&self) -> Option<u64> {
+        self.select().ok()?;
+        let (mut free, mut total) = (0, 0);
+        // SAFETY: both output pointers address size_t values.
+        self.api
+            .check("memory", unsafe {
+                (self.api.memory)(&mut free, &mut total)
+            })
+            .ok()?;
+        Some(free as u64)
+    }
+    fn allocate(&mut self, bytes: usize, clear: bool) -> Result<()> {
+        self.select()?;
+        let free = self.free_bytes().ok_or("no HIP memory report")?;
+        if bytes.saturating_add(RESERVE) > free as usize || bytes > self.limit {
+            return Err("HIP allocation exceeds free memory with reserve".into());
+        }
+        let mut ptr = null_mut();
+        // SAFETY: track each successful allocation before enqueueing
+        // initialization on the same stream used by subsequent kernels.
+        unsafe {
+            self.api
+                .check("allocate", (self.api.alloc)(&mut ptr, bytes))?;
+            self.allocations.push(ptr);
+            if !clear {
+                return Ok(());
+            }
+            self.api
+                .check("clear", (self.api.clear)(ptr, 0, bytes, self.stream))
+        }
+    }
+    fn write(&mut self, id: usize, region: Range<usize>, data: &[u8]) -> Result<()> {
+        self.finish()?;
+        // SAFETY: checked device region, blocking copy from a live slice.
+        self.api.check("upload", unsafe {
+            (self.api.copy)(
+                self.allocations[id].wrapping_byte_add(region.start),
+                data.as_ptr().cast(),
+                data.len(),
+                1,
+            )
+        })
+    }
+    fn read(&mut self, id: usize, region: Range<usize>, dst: &mut [u8]) -> Result<()> {
+        self.finish()?;
+        // SAFETY: checked device region, blocking copy into a live slice.
+        self.api.check("readback", unsafe {
+            (self.api.copy)(
+                dst.as_mut_ptr().cast(),
+                self.allocations[id].wrapping_byte_add(region.start),
+                dst.len(),
+                2,
+            )
+        })
+    }
+    fn enqueue(&mut self, call: Launch<'_>) -> Result<()> {
+        self.select()?;
+        if (call.name == "matrix_project" && self.matrix_info().is_none_or(|m| call.threads != m.2))
+            || (call.name == "matrix_group" && self.matrix_info().is_none())
+        {
+            return Err("wrong native AMD matrix geometry".into());
+        }
+        if call.threads > self.threads || call.groups > self.groups {
+            return Err("HIP launch exceeds native geometry".into());
+        }
+        if call.params[WORDS - 1] != 0 {
+            return Err("AMD parameter word 31 is reserved for launch width".into());
+        }
+        let f = self.entry(call.name)?;
+        let mut args = Arguments {
+            arena: self.allocations[call.arena],
+            weights: self.allocations[call.weights],
+            params: *call.params,
+        };
+        args.params[WORDS - 1] = call.threads;
+        let mut bytes = size_of_val(&args);
+        let mut extra = [
+            1usize as Ptr,
+            from_mut(&mut args).cast(),
+            2usize as Ptr,
+            from_mut(&mut bytes).cast(),
+            3usize as Ptr,
+        ];
+        // SAFETY: HIP snapshots the repr(C) argument buffer before returning.
+        // Its two device pointers remain allocated through stream completion.
+        // 1, 2, 3 are HIP's documented
+        // BUFFER_POINTER, BUFFER_SIZE, END sentinels.
+        unsafe {
+            self.api.check(
+                "launch",
+                (self.api.launch)(
+                    f,
+                    call.groups,
+                    1,
+                    1,
+                    call.threads,
+                    1,
+                    1,
+                    0,
+                    self.stream,
+                    null_mut(),
+                    extra.as_mut_ptr(),
+                ),
+            )
+        }
+    }
+    fn finish(&mut self) -> Result<()> {
+        self.select()?;
+        // SAFETY: only drain this owner's stream. No other device is reset.
+        self.api
+            .check("complete", unsafe { (self.api.sync)(self.stream) })?;
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+fn test_image(machine: u8) -> [u8; 128] {
+    let mut image = [0u8; 128];
+    image[..9].copy_from_slice(b"\x7fELF\x02\x01\x01\x40\x03");
+    image[16..20].copy_from_slice(&[3, 0, 0xe0, 0]);
+    image[32] = 64;
+    image[40] = 64;
+    image[54..62].copy_from_slice(&[56, 0, 1, 0, 64, 0, 1, 0]);
+    image[48] = machine;
+    image
+}
+
+#[test]
+fn exact_images_and_four_wave_matrix_geometry() {
+    let images = TARGETS
+        .iter()
+        .map(|t| test_image(t.machine))
+        .collect::<Vec<_>>();
+    let images = images.iter().map(|i| i.as_slice()).collect::<Vec<_>>();
+    for &t in TARGETS {
+        let property = format!("{}:sramecc+:xnack-\0", t.name);
+        let (arch, image) = find_image(&images, property.as_bytes()).unwrap();
+        assert_eq!(arch, t);
+        assert_eq!(image[48], t.machine);
+        if t.name == "gfx906" || t.name.starts_with("gfx10") {
+            assert_eq!(matrix_geometry(t), None);
+            assert_eq!(t.wave(), if t.name == "gfx906" { 64 } else { 32 });
+        } else {
+            let (isa, columns, threads) = matrix_geometry(t).unwrap();
+            assert_eq!(columns, 64);
+            assert_eq!(threads, 4 * u32::from(t.wave()));
+            assert_eq!(
+                isa,
+                if t.name.starts_with("gfx9") {
+                    "amd-mfma-s8"
+                } else {
+                    "amd-wmma-s8"
+                }
+            );
+        }
+    }
+}
+
+#[test]
+fn image_selection_rejects_ambiguous_or_incompatible_targets() {
+    let rdna = test_image(0x4e);
+    let cdna = test_image(0x4f);
+    assert_eq!(find_image(&[&cdna, &rdna], b"gfx1201\0").unwrap().1, rdna);
+    assert!(find_image(&[&rdna, &rdna], b"gfx1201\0").is_err());
+    for input in [
+        "gfx1201",
+        "gfx1200\0",
+        "gfx1201:xnack\0",
+        "gfx1201:xnack+:xnack-\0",
+        "gfx942\0",
+        "gfx9500\0",
+        "gfx950 \0",
+    ] {
+        assert!(find_image(&[&rdna, &cdna], input.as_bytes()).is_err());
+    }
+}
+
+#[test]
+fn target_image_rejects_truncation_or_another_machine() {
+    let mut image = test_image(0);
+    assert!(target(&image).is_err());
+    image[48] = 0x4e;
+    assert_eq!(target(&image).unwrap().name, "gfx1201");
+    image[48] = 0x4f;
+    assert_eq!(target(&image).unwrap().name, "gfx950");
+    assert!(target(&image[..127]).is_err());
+    image[8] = 2;
+    assert!(target(&image).is_err());
+    image[8] = 3;
+    image[32..40].fill(0xff);
+    assert!(target(&image).is_err());
+}

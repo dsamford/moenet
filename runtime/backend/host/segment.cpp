@@ -65,10 +65,10 @@ int no_input=-1;
 pthread_t reading;
 void stop(int) {
     const int error=errno;
-    if(!ending) {
-        if(!stop_time.load()) stop_time.store(clock_ms());
-        stopping=true;
-    }
+    // A read-ahead thread inside a partial hand-off notice needs the same
+    // deadline on decode failure. Keep the original failure exit status.
+    if(!stop_time.load()) stop_time.store(clock_ms());
+    if(!ending) stopping=true;
     dup2(no_input,0); // also ends a read that starts after this
     if(!pthread_equal(pthread_self(),reading)) pthread_kill(reading,SIGTERM); // interrupts a read in progress
     errno=error;

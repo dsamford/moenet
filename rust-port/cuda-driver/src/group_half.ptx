@@ -1,0 +1,308 @@
+// FP16 weight reuse for one expert with 1..8 jobs. A warp owns one
+// output column across the group. The 80-byte descriptor holds a matrix
+// address, count, reserved word, eight input rows and eight output rows.
+// Both directions use widths divisible by 128. Activation runs separately.
+.visible .entry group_half(
+    .param .u64 groups, .param .u64 input, .param .u64 unused,
+    .param .u64 output, .param .u32 cols, .param .u32 rows, .param .u32 mode
+)
+.reqntid 128, 1, 1
+{
+    .reg .b32 t, lane, row, k, n, i, jobs, count, slot<8>;
+    .reg .b64 record, data, src, dst, off, xptr<8>;
+    .reg .b16 bits<4>;
+    .reg .f32 w<4>, x<32>, acc<8>, partial<8>;
+    .reg .pred live<8>, more, writer;
+
+    ld.param.u64 record, [groups];
+    ld.param.u64 src, [input];
+    ld.param.u64 dst, [output];
+    ld.param.u32 k, [cols];
+    ld.param.u32 n, [rows];
+    mov.u32 t, %tid.x;
+    mov.u32 row, %ctaid.x;
+    shr.u32 i, t, 5;
+    mad.lo.u32 row, row, 4, i;
+    and.b32 lane, t, 31;
+    mov.u32 i, %ctaid.y;
+    mul.wide.u32 off, i, 80;
+    add.u64 record, record, off;
+    ld.global.u64 data, [record];
+    ld.global.u32 jobs, [record+8];
+    ld.global.v4.u32 {slot0,slot1,slot2,slot3}, [record+16];
+    ld.global.v4.u32 {slot4,slot5,slot6,slot7}, [record+32];
+
+    mad.lo.u32 i, row, k, lane;
+    mul.wide.u32 off, i, 2;
+    add.u64 data, data, off;
+    shr.u32 count, k, 7;
+    setp.gt.u32 live1, jobs, 1;
+    setp.gt.u32 live2, jobs, 2;
+    setp.gt.u32 live3, jobs, 3;
+    setp.gt.u32 live4, jobs, 4;
+    setp.gt.u32 live5, jobs, 5;
+    setp.gt.u32 live6, jobs, 6;
+    setp.gt.u32 live7, jobs, 7;
+
+    mad.lo.u32 i, slot0, k, lane;
+    mul.wide.u32 off, i, 4;
+    add.u64 xptr0, src, off;
+    mov.f32 acc0, 0f00000000;
+    selp.u32 slot1, slot1, slot0, live1;
+    mad.lo.u32 i, slot1, k, lane;
+    mul.wide.u32 off, i, 4;
+    add.u64 xptr1, src, off;
+    mov.f32 acc1, 0f00000000;
+    selp.u32 slot2, slot2, slot0, live2;
+    mad.lo.u32 i, slot2, k, lane;
+    mul.wide.u32 off, i, 4;
+    add.u64 xptr2, src, off;
+    mov.f32 acc2, 0f00000000;
+    selp.u32 slot3, slot3, slot0, live3;
+    mad.lo.u32 i, slot3, k, lane;
+    mul.wide.u32 off, i, 4;
+    add.u64 xptr3, src, off;
+    mov.f32 acc3, 0f00000000;
+    selp.u32 slot4, slot4, slot0, live4;
+    mad.lo.u32 i, slot4, k, lane;
+    mul.wide.u32 off, i, 4;
+    add.u64 xptr4, src, off;
+    mov.f32 acc4, 0f00000000;
+    selp.u32 slot5, slot5, slot0, live5;
+    mad.lo.u32 i, slot5, k, lane;
+    mul.wide.u32 off, i, 4;
+    add.u64 xptr5, src, off;
+    mov.f32 acc5, 0f00000000;
+    selp.u32 slot6, slot6, slot0, live6;
+    mad.lo.u32 i, slot6, k, lane;
+    mul.wide.u32 off, i, 4;
+    add.u64 xptr6, src, off;
+    mov.f32 acc6, 0f00000000;
+    selp.u32 slot7, slot7, slot0, live7;
+    mad.lo.u32 i, slot7, k, lane;
+    mul.wide.u32 off, i, 4;
+    add.u64 xptr7, src, off;
+    mov.f32 acc7, 0f00000000;
+
+    // Padding uses the first valid input row to keep a uniform loop.
+    // Reuse each weight across jobs. Every accumulator sees the same
+    // column order as half_project (lane, lane+32, lane+64, ...).
+gh_loop:
+    ld.global.b16 bits0, [data];
+    ld.global.b16 bits1, [data+64];
+    ld.global.b16 bits2, [data+128];
+    ld.global.b16 bits3, [data+192];
+    ld.global.f32 x0, [xptr0];
+    ld.global.f32 x1, [xptr0+128];
+    ld.global.f32 x2, [xptr0+256];
+    ld.global.f32 x3, [xptr0+384];
+    ld.global.f32 x4, [xptr1];
+    ld.global.f32 x5, [xptr1+128];
+    ld.global.f32 x6, [xptr1+256];
+    ld.global.f32 x7, [xptr1+384];
+
+    ld.global.f32 x8, [xptr2];
+    ld.global.f32 x9, [xptr2+128];
+    ld.global.f32 x10, [xptr2+256];
+    ld.global.f32 x11, [xptr2+384];
+    ld.global.f32 x12, [xptr3];
+    ld.global.f32 x13, [xptr3+128];
+    ld.global.f32 x14, [xptr3+256];
+    ld.global.f32 x15, [xptr3+384];
+
+    ld.global.f32 x16, [xptr4];
+    ld.global.f32 x17, [xptr4+128];
+    ld.global.f32 x18, [xptr4+256];
+    ld.global.f32 x19, [xptr4+384];
+    ld.global.f32 x20, [xptr5];
+    ld.global.f32 x21, [xptr5+128];
+    ld.global.f32 x22, [xptr5+256];
+    ld.global.f32 x23, [xptr5+384];
+
+    ld.global.f32 x24, [xptr6];
+    ld.global.f32 x25, [xptr6+128];
+    ld.global.f32 x26, [xptr6+256];
+    ld.global.f32 x27, [xptr6+384];
+    ld.global.f32 x28, [xptr7];
+    ld.global.f32 x29, [xptr7+128];
+    ld.global.f32 x30, [xptr7+256];
+    ld.global.f32 x31, [xptr7+384];
+
+    cvt.f32.f16 w0, bits0;
+    cvt.f32.f16 w1, bits1;
+    cvt.f32.f16 w2, bits2;
+    cvt.f32.f16 w3, bits3;
+    fma.rn.f32 acc0, w0, x0, acc0;
+    fma.rn.f32 acc1, w0, x4, acc1;
+    fma.rn.f32 acc2, w0, x8, acc2;
+    fma.rn.f32 acc3, w0, x12, acc3;
+    fma.rn.f32 acc4, w0, x16, acc4;
+    fma.rn.f32 acc5, w0, x20, acc5;
+    fma.rn.f32 acc6, w0, x24, acc6;
+    fma.rn.f32 acc7, w0, x28, acc7;
+
+    fma.rn.f32 acc0, w1, x1, acc0;
+    fma.rn.f32 acc1, w1, x5, acc1;
+    fma.rn.f32 acc2, w1, x9, acc2;
+    fma.rn.f32 acc3, w1, x13, acc3;
+    fma.rn.f32 acc4, w1, x17, acc4;
+    fma.rn.f32 acc5, w1, x21, acc5;
+    fma.rn.f32 acc6, w1, x25, acc6;
+    fma.rn.f32 acc7, w1, x29, acc7;
+
+    fma.rn.f32 acc0, w2, x2, acc0;
+    fma.rn.f32 acc1, w2, x6, acc1;
+    fma.rn.f32 acc2, w2, x10, acc2;
+    fma.rn.f32 acc3, w2, x14, acc3;
+    fma.rn.f32 acc4, w2, x18, acc4;
+    fma.rn.f32 acc5, w2, x22, acc5;
+    fma.rn.f32 acc6, w2, x26, acc6;
+    fma.rn.f32 acc7, w2, x30, acc7;
+
+    fma.rn.f32 acc0, w3, x3, acc0;
+    fma.rn.f32 acc1, w3, x7, acc1;
+    fma.rn.f32 acc2, w3, x11, acc2;
+    fma.rn.f32 acc3, w3, x15, acc3;
+    fma.rn.f32 acc4, w3, x19, acc4;
+    fma.rn.f32 acc5, w3, x23, acc5;
+    fma.rn.f32 acc6, w3, x27, acc6;
+    fma.rn.f32 acc7, w3, x31, acc7;
+
+    add.u64 data, data, 256;
+    add.u64 xptr0, xptr0, 512;
+    add.u64 xptr1, xptr1, 512;
+    add.u64 xptr2, xptr2, 512;
+    add.u64 xptr3, xptr3, 512;
+    add.u64 xptr4, xptr4, 512;
+    add.u64 xptr5, xptr5, 512;
+    add.u64 xptr6, xptr6, 512;
+    add.u64 xptr7, xptr7, 512;
+    sub.u32 count, count, 1;
+    setp.ne.u32 more, count, 0;
+    @more bra.uni gh_loop;
+
+    // All 32 lanes participate in ascending XOR order. Lane zero
+    // scatters only the original jobs. No padding writes are permitted.
+    ld.global.v4.u32 {slot0,slot1,slot2,slot3}, [record+48];
+    ld.global.v4.u32 {slot4,slot5,slot6,slot7}, [record+64];
+    shfl.sync.bfly.b32 partial0, acc0, 1, 31, 0xffffffff;
+    shfl.sync.bfly.b32 partial1, acc1, 1, 31, 0xffffffff;
+    shfl.sync.bfly.b32 partial2, acc2, 1, 31, 0xffffffff;
+    shfl.sync.bfly.b32 partial3, acc3, 1, 31, 0xffffffff;
+    shfl.sync.bfly.b32 partial4, acc4, 1, 31, 0xffffffff;
+    shfl.sync.bfly.b32 partial5, acc5, 1, 31, 0xffffffff;
+    shfl.sync.bfly.b32 partial6, acc6, 1, 31, 0xffffffff;
+    shfl.sync.bfly.b32 partial7, acc7, 1, 31, 0xffffffff;
+    add.rn.f32 acc0, acc0, partial0;
+    add.rn.f32 acc1, acc1, partial1;
+    add.rn.f32 acc2, acc2, partial2;
+    add.rn.f32 acc3, acc3, partial3;
+    add.rn.f32 acc4, acc4, partial4;
+    add.rn.f32 acc5, acc5, partial5;
+    add.rn.f32 acc6, acc6, partial6;
+    add.rn.f32 acc7, acc7, partial7;
+
+    shfl.sync.bfly.b32 partial0, acc0, 2, 31, 0xffffffff;
+    shfl.sync.bfly.b32 partial1, acc1, 2, 31, 0xffffffff;
+    shfl.sync.bfly.b32 partial2, acc2, 2, 31, 0xffffffff;
+    shfl.sync.bfly.b32 partial3, acc3, 2, 31, 0xffffffff;
+    shfl.sync.bfly.b32 partial4, acc4, 2, 31, 0xffffffff;
+    shfl.sync.bfly.b32 partial5, acc5, 2, 31, 0xffffffff;
+    shfl.sync.bfly.b32 partial6, acc6, 2, 31, 0xffffffff;
+    shfl.sync.bfly.b32 partial7, acc7, 2, 31, 0xffffffff;
+    add.rn.f32 acc0, acc0, partial0;
+    add.rn.f32 acc1, acc1, partial1;
+    add.rn.f32 acc2, acc2, partial2;
+    add.rn.f32 acc3, acc3, partial3;
+    add.rn.f32 acc4, acc4, partial4;
+    add.rn.f32 acc5, acc5, partial5;
+    add.rn.f32 acc6, acc6, partial6;
+    add.rn.f32 acc7, acc7, partial7;
+
+    shfl.sync.bfly.b32 partial0, acc0, 4, 31, 0xffffffff;
+    shfl.sync.bfly.b32 partial1, acc1, 4, 31, 0xffffffff;
+    shfl.sync.bfly.b32 partial2, acc2, 4, 31, 0xffffffff;
+    shfl.sync.bfly.b32 partial3, acc3, 4, 31, 0xffffffff;
+    shfl.sync.bfly.b32 partial4, acc4, 4, 31, 0xffffffff;
+    shfl.sync.bfly.b32 partial5, acc5, 4, 31, 0xffffffff;
+    shfl.sync.bfly.b32 partial6, acc6, 4, 31, 0xffffffff;
+    shfl.sync.bfly.b32 partial7, acc7, 4, 31, 0xffffffff;
+    add.rn.f32 acc0, acc0, partial0;
+    add.rn.f32 acc1, acc1, partial1;
+    add.rn.f32 acc2, acc2, partial2;
+    add.rn.f32 acc3, acc3, partial3;
+    add.rn.f32 acc4, acc4, partial4;
+    add.rn.f32 acc5, acc5, partial5;
+    add.rn.f32 acc6, acc6, partial6;
+    add.rn.f32 acc7, acc7, partial7;
+
+    shfl.sync.bfly.b32 partial0, acc0, 8, 31, 0xffffffff;
+    shfl.sync.bfly.b32 partial1, acc1, 8, 31, 0xffffffff;
+    shfl.sync.bfly.b32 partial2, acc2, 8, 31, 0xffffffff;
+    shfl.sync.bfly.b32 partial3, acc3, 8, 31, 0xffffffff;
+    shfl.sync.bfly.b32 partial4, acc4, 8, 31, 0xffffffff;
+    shfl.sync.bfly.b32 partial5, acc5, 8, 31, 0xffffffff;
+    shfl.sync.bfly.b32 partial6, acc6, 8, 31, 0xffffffff;
+    shfl.sync.bfly.b32 partial7, acc7, 8, 31, 0xffffffff;
+    add.rn.f32 acc0, acc0, partial0;
+    add.rn.f32 acc1, acc1, partial1;
+    add.rn.f32 acc2, acc2, partial2;
+    add.rn.f32 acc3, acc3, partial3;
+    add.rn.f32 acc4, acc4, partial4;
+    add.rn.f32 acc5, acc5, partial5;
+    add.rn.f32 acc6, acc6, partial6;
+    add.rn.f32 acc7, acc7, partial7;
+
+    shfl.sync.bfly.b32 partial0, acc0, 16, 31, 0xffffffff;
+    shfl.sync.bfly.b32 partial1, acc1, 16, 31, 0xffffffff;
+    shfl.sync.bfly.b32 partial2, acc2, 16, 31, 0xffffffff;
+    shfl.sync.bfly.b32 partial3, acc3, 16, 31, 0xffffffff;
+    shfl.sync.bfly.b32 partial4, acc4, 16, 31, 0xffffffff;
+    shfl.sync.bfly.b32 partial5, acc5, 16, 31, 0xffffffff;
+    shfl.sync.bfly.b32 partial6, acc6, 16, 31, 0xffffffff;
+    shfl.sync.bfly.b32 partial7, acc7, 16, 31, 0xffffffff;
+    add.rn.f32 acc0, acc0, partial0;
+    add.rn.f32 acc1, acc1, partial1;
+    add.rn.f32 acc2, acc2, partial2;
+    add.rn.f32 acc3, acc3, partial3;
+    add.rn.f32 acc4, acc4, partial4;
+    add.rn.f32 acc5, acc5, partial5;
+    add.rn.f32 acc6, acc6, partial6;
+    add.rn.f32 acc7, acc7, partial7;
+
+    setp.eq.u32 writer, lane, 0;
+    @!writer ret;
+    mad.lo.u32 i, slot0, n, row;
+    mul.wide.u32 off, i, 4;
+    add.u64 off, dst, off;
+    st.global.f32 [off], acc0;
+    mad.lo.u32 i, slot1, n, row;
+    mul.wide.u32 off, i, 4;
+    add.u64 off, dst, off;
+    @live1 st.global.f32 [off], acc1;
+    mad.lo.u32 i, slot2, n, row;
+    mul.wide.u32 off, i, 4;
+    add.u64 off, dst, off;
+    @live2 st.global.f32 [off], acc2;
+    mad.lo.u32 i, slot3, n, row;
+    mul.wide.u32 off, i, 4;
+    add.u64 off, dst, off;
+    @live3 st.global.f32 [off], acc3;
+    mad.lo.u32 i, slot4, n, row;
+    mul.wide.u32 off, i, 4;
+    add.u64 off, dst, off;
+    @live4 st.global.f32 [off], acc4;
+    mad.lo.u32 i, slot5, n, row;
+    mul.wide.u32 off, i, 4;
+    add.u64 off, dst, off;
+    @live5 st.global.f32 [off], acc5;
+    mad.lo.u32 i, slot6, n, row;
+    mul.wide.u32 off, i, 4;
+    add.u64 off, dst, off;
+    @live6 st.global.f32 [off], acc6;
+    mad.lo.u32 i, slot7, n, row;
+    mul.wide.u32 off, i, 4;
+    add.u64 off, dst, off;
+    @live7 st.global.f32 [off], acc7;
+    ret;
+}

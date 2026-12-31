@@ -50,8 +50,9 @@ sudo usermod -a -G render,video "$LOGNAME"   # then log in again
 
 ## In moenet
 
-`--backend native` selects this backend for an Arc Pro B50 or an Arc Pro B70, which are recognised by their PCI IDs (8086:e212 and
-8086:e223). Vulkan workers are not offered for them, and other Intel cards are refused until someone has tested them.
+`--backend native` selects this backend for any discrete Intel card for which the library reports kernels. moenet knows the Arc Pro B50 and
+the Arc Pro B70 by their PCI IDs (8086:e212 and 8086:e223). Other cards run the
+[self-test](gpu-quickstart.md#which-gpus-work) on the machine before their first session.
 
 - **A B70 can be the only worker card.** It then holds 14 of the 28 routed layers and the tail, for which the driver counted
   24.6 GiB with 16,384 prompt tokens. Mesa may list the card as "Intel(R) Graphics (BMG G31)".
@@ -171,6 +172,7 @@ and bmg_g21.
 |---|---|
 | Arc Pro B50 (bmg_g21), Linux, Level Zero driver 1.18.40196 | Both paths tested on the card. The matrix path also ran in a session beside an R9700 |
 | Arc Pro B70 (bmg_g31), Linux, the same driver | Both paths tested on the card. The matrix path also ran in a session as the only worker card |
+| Arc Pro B60 (bmg_g21), Linux, the same driver | Both paths tested on the card, see [below](#results-on-the-b60-2026-12-30). The matrix path also ran in a session beside a B70 and a B50 |
 | Lunar Lake | Compiled only. The same two paths ran on the B50 and B70 |
 | Alchemist (dg2) | Compiled only. The baseline ran on the B50; the 8-wide matrix kernels have never run |
 | Xe-LP (tgl, rkl, adl, dg1) | Compiled only. The baseline ran on the B50 |
@@ -255,7 +257,125 @@ for the Windows site, without network delay.
 - A batch took 31 to 32 ms for 16 rows and 18.8 ms for 5 (medians for the 14 layers and the tail).
 - moenet's own timing before the session gave 1.60 ms per routed layer for 8 rows and 2.59 for 16.
 
-Not tested on the B70: a network delay, sending ahead, a lost connection, outputs above 256 tokens, and two Intel cards in one machine.
+### Sessions over a simulated link
+
+More lab sessions that day ran with layer files, `--tail` and a simulated connection of 42 ms there and back at 265 Mbit/s. The coordinator again
+ran on an R9700. Every output matches the session on R9700s only at all 256 checkpoints and in its first 256 tokens. Repeats are bit-identical per
+link format. `--draft ahead` and `--draft fixed-4` gave bit-identical logits.
+
+| Worker cards | Routed layers | Draft | Link | Prompt, tokens/s | Output, tokens/s |
+|---|---|---|---|---|---|
+| B70 | 14 | `ahead` | `float32`, `int8` | 485 to 493 | 31.4 to 32.2 |
+| B70 | 14 | `fixed-4` | `int8` | 484 | 29.0 |
+| B70 + B50 | 11 + 6 | `ahead` | `float32`, `int8` | 508 to 512 | 30.1 to 31.2 |
+| B70 + B50 | 11 + 6 | `fixed-4` | `float32`, `int8` | 508 to 510 | 23.4 to 24.8 |
+
+- Sending ahead discarded about 205 batches per 256 tokens, so the rollback over several batches was in constant use.
+- Two outputs through both cards, one per link format, ended by themselves after 2,631 tokens. They are identical and all 48 expected
+  facts are right.
+- The coordinator was killed during the warm-up, at position 6,016 of the prompt and at 16,451 in the output. Each time the B70's worker site
+  ended within 0.3 seconds with exit code 1, no program was left and the card's free memory was the same as before.
+
+These sessions ran before the change in [Keeping the card awake](#keeping-the-card-awake), which `fixed-4` needs most.
+
+Not tested on the B70: a session over the internet, and positions above 32,767.
+
+### Speed on the B70
+
+Blocks 20 to 28 (7 routed layers), public files, median ms per batch of 30, with recorded rows from position 0 on. Pauses are the idle time
+before each batch. The machine was also running other work. Vulkan is the worker of v0.1.0-alpha.10 with Mesa, in a private copy that accepts this card.
+
+| From position | Pause, ms | Rows | Vulkan | baseline | matrix |
+|---|---|---|---|---|---|
+| 112 | 0 | 1 | 10.4 | 6.4 | 5.3 |
+| 112 | 0 | 4 | 20.2 | 11.0 | 6.8 |
+| 112 | 0 | 5 | 24.1 | 14.0 | 7.6 |
+| 112 | 0 | 8 | 33.6 | 15.8 | 9.5 |
+| 112 | 0 | 16 | 60.7 | 26.0 | 14.6 |
+| 1,192 | 60 | 1 | 19.1 | 7.6 | 6.5 |
+| 1,192 | 60 | 5 | 46.3 | 14.5 | 9.0 |
+| 1,192 | 60 | 16 | 56.2 | 23.3 | 15.2 |
+| 30,000 | 0 | 1 | 12.3 | 8.6 | 7.3 |
+| 30,000 | 0 | 4 | 25.8 | 12.6 | 8.4 |
+| 30,000 | 0 | 5 | 30.2 | 15.8 | 9.3 |
+| 30,000 | 0 | 8 | 40.9 | 17.7 | 10.6 |
+| 30,000 | 0 | 16 | 65.1 | 27.5 | 15.5 |
+
+The matrix path with 14 routed layers and the tail on the B70, and with 7 on the B70 followed by 7 and the tail on the B50:
+
+| From position | Pause, ms | Rows | B70 alone | B70 + B50 |
+|---|---|---|---|---|
+| 112 | 0 | 1 | 10.6 | 16.6 |
+| 112 | 0 | 5 | 15.9 | 25.6 |
+| 112 | 0 | 16 | 30.2 | 48.0 |
+| 1,192 | 60 | 5 | 17.9 | 28.4 |
+| 8,192 | 0 | 5 | 18.2 | 28.2 |
+| 8,192 | 0 | 16 | 31.3 | 48.7 |
+| 30,000 | 0 | 5 | 19.4 | 29.5 |
+| 30,000 | 0 | 16 | 32.0 | 49.4 |
+
+### Keeping the card awake
+
+Both cards lower their clock after a short pause. Without work for up to 85 ms, a batch of 5 rows on the B70 (7 routed layers)
+took 9 to 10 ms. From 90 ms on it took 17 ms, and one of 16 rows 26 instead of 15 ms. The B50 changed at the same point, from 17 to 23 ms at 5 rows. In the B70's timeline the requested clock
+fell from 2,800 to 1,200 MHz in that state. In an output that travels between machines, every round has such a pause: in the `fixed-4` session above,
+the B70's 14 layers took 27.8 ms at 5 rows, against 18.8 in the session without a link.
+
+So the library writes one number on the card whenever it has been idle for 50 ms, from a thread with its own queue and memory. It stops 0.9
+seconds after the last batch, so a resident worker without a request leaves the card alone. It changes no driver, power or clock setting. Median ms per batch of 5 rows, 7 routed layers:
+
+| Pause, ms | 0 | 60 | 100 | 200 | 330 | 800 |
+|---|---|---|---|---|---|---|
+| B70, off | 8.3 | 9.2 | 16.6 | 16.6 | 16.6 | 16.6 |
+| B70, on | 8.6 | 8.9 | 9.3 | 9.5 | 9.6 | 9.4 |
+| B50, off | 15.8 | 17.0 | 23.5 | 23.3 | 28.9 | 24.4 |
+| B50, on | 15.8 | 16.6 | 17.0 | 17.5 | 17.3 | 17.6 |
+
+- Outputs are bit-identical with and without it, on both cards.
+- An interval of 60 ms was no longer enough with pauses of 800 ms, nor 70 ms with 200, although a batch keeps the clock up for 85 ms.
+  Neither the reason for the limit of 85 to 90 ms nor why one small write counts for less is known.
+- With pauses of 120 ms between batches, the B70 drew 40 W instead of 15 W on average and the B50 22 W instead of 12 W. The B70's chip was at 39 to
+  40 C instead of 36 to 37 C, the B50's at 30 C both times.
+- In four sessions with the B70 as the only worker card and `fixed-4` over the simulated 42 ms link (1,024 output tokens each, in the order off, on, on, off), the median 5-row batch of
+  all 14 layers and the tail took 27.5, 18.9, 18.9 and 27.4 ms, and the output ran at 30.8, 32.7, 33.0 and 31.1 tokens per second. All four outputs
+  and their logits are identical.
+- With the B70, B60 and B50 in one worker machine, the same setup gained 17%, see [below](#results-on-the-b60-2026-12-30).
+- In pauses of 30 to 40 seconds a loaded worker's card gets no work from the thread: where the driver's counters were compared, on all three cards, they stood still. Mean power in
+  these pauses with and without the thread: B70 5 and 9 W (2 runs each), B60 10.6 and 9.4 W (6), B50 9.5 and 7.8 W (5). Single runs scatter between 4 and 14 W.
+- With the new library the self-test had no failures. Both paths each: B70 generated weights, calibrated blocks 3 to 37, block 22 with 2,304 rows and public blocks 20 to 28 (4,014 checks); B50 generated weights and calibrated blocks 12 to 28 (1,884); B60 the same as the B70 (4,014).
+- `MOENET_GPU_KEEP_AWAKE=0` before `moenet` starts turns it off on that site. Integrated graphics never use it.
+
+## Results on the B60, 2026-12-30
+
+The B60 has the B50's chip with more memory. The library with the keep-awake thread, both paths, 128 rows unless noted:
+
+| Weights | Blocks | Rows | Checks failed |
+|---|---|---|---|
+| generated, full size | 4 blocks | generated, attention also at position 32,767 | 0 of 286 |
+| generated, `--small` | 4 blocks | generated | 0 of 292 |
+| calibrated | 3-11 | generated | 0 of 672 |
+| calibrated | 20-28 | recorded | 0 of 672 |
+| calibrated | 22 | recorded, 2,304 rows | 0 of 114 |
+| calibrated | 12-19 | recorded | 0 of 634 |
+| calibrated | 29-37 | generated | 0 of 672 |
+| public | 20-28 | recorded | 0 of 672 |
+
+That is 4,014 checks without a failure. moenet's timing gave 2.26 ms per routed layer for 8 rows and 3.68 for 16. With nothing else on the card, 21.09 of 22.45 GB were free.
+
+With the new library, three Arc cards ran in one worker machine over the simulated 42 ms link: 9 routed layers on the coordinator's R9700, 9 on the B70,
+6 on the B60 and 4 with the tail on the B50. `fixed-4`, `int8`, 16,384-token prompt, 1,024 output tokens:
+
+| Order | Keep-awake | 5-row batch in the output, median ms, B70 / B60 / B50 | Prompt, tokens/s | Output, tokens/s | Average W, whole run, B70 / B60 / B50 |
+|---|---|---|---|---|---|
+| 1 | off | 19.7 / 17.5 / 16.9 | 712 | 25.3 | 43 / 31 / 23 |
+| 2 | on | 10.7 / 11.0 / 12.4 | 716 | 29.7 | 54 / 37 / 28 |
+| 3 | on | 10.7 / 11.0 / 12.4 | 719 | 29.6 | 55 / 37 / 27 |
+| 4 | off | 19.7 / 17.5 / 16.9 | 718 | 25.4 | 43 / 32 / 23 |
+
+The thread gains 17% output speed here, against 6% with the B70 alone. Tokens and logits are identical in all four runs. The
+tokens equal those of the B70-only sessions, and all 256 checkpoints equal the session on R9700s only.
+
+Not tested on the B60: a session with it as the only worker card.
 
 ### Speed on the B50
 
