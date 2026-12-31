@@ -54,12 +54,22 @@ public:
     bool sends() const {return sending;}
     bool echoes() const {return echoing;}
 
+    // All stdin pipes close together. Forward EOF after the last note and
+    // before flushing local counters, so the next worker can flush in parallel.
+    void finish() {
 #ifdef __linux__
-    // Waits for the next batch or note. False at the end of the session.
+        if(sending && ::shutdown(out.bell,SHUT_WR)<0 && errno!=ENOTCONN)
+            fail("cannot close the hand-off to the next worker");
+#endif
+    }
+
+#ifdef __linux__
+    // Closing stdin can race the final stream mark arriving from the worker
+    // before. Drain the notices in order and require EOF from both sources.
     bool header(uint32_t *h) {
         for(bool gone=false;;) {
-            pollfd wait[2]={{in.bell,POLLIN,0},{0,POLLIN,0}};
-            if(gone) wait[0].fd=-1;
+            if(gone && parent_closed) return false;
+            pollfd wait[2]={{gone?-1:in.bell,POLLIN,0},{parent_closed?-1:0,POLLIN,0}};
             if(poll(wait,2,-1)<0) {
                 if(errno==EINTR) continue;
                 fail("cannot wait for the worker before");
@@ -75,7 +85,8 @@ public:
             if(wait[1].revents) {
                 char extra;
                 if(std::fread(&extra,1,1,stdin)) fail("unexpected data beside the hand-off");
-                return false;
+                if(std::ferror(stdin)) fail("cannot read the hand-off control pipe");
+                parent_closed=true;
             }
         }
     }
@@ -153,6 +164,7 @@ private:
         float *data(uint32_t ticket) const {return reinterpret_cast<float *>(base+4096+(ticket%handoff_slots)*bytes);}
     } in,out;
     Ring ring{};
+    bool parent_closed=false;
 
     void notify(const Ring &next) {
         for(size_t sent=0;sent<sizeof(next);) {

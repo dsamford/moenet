@@ -94,7 +94,14 @@ struct mnb_device {
     std::unique_ptr<engine> gpu;
     std::string path, error;
     way products = way::baseline;
-    uint32_t fewest = 4;  // rows of the smallest tensor operation in use: 4, 8 or 16
+    // With the option kernels=measure, warm() times every path and `best` names the fastest for 1, 2, 4, 8 and 16 rows. With
+    // kernels=change, for tests, every batch takes the next path. Both need paths that agree in every bit.
+    enum { fixed, measure, change } kernels = fixed;
+    std::vector<way> ways;
+    way best[5] = {};
+    bool measured = false;
+    uint32_t batches = 0;
+    uint32_t fewest = 8;  // rows of the smallest tensor operation in use: 8 or 16
     bool profile = false;
     int threads = 1;
     uint64_t max_alloc = 0;
@@ -116,20 +123,18 @@ struct mnb_device {
     void product(way by, const mat &w, const acts &a, uint32_t rows, float *y, uint32_t stride) {
         const product_args p{w.k, a.sb, a.sr, a.db, a.dr, stride};
         const std::initializer_list<const void *> buffers = {w.code, w.scale, a.code, a.d, y};
-        if (by == way::tensor || (by == way::simd && rows % 8 == 0)) {  // one simdgroup per tile of 64 outputs
-            const uint32_t each = rows % 16 == 0 ? 16 : rows % 8 == 0 ? 8 : 4;
-            const char *name = by == way::simd ? each == 16 ? "product_simd_16" : "product_simd_8"
-                                               : each == 16 ? "product_tensor_16" : each == 8 ? "product_tensor_8" : "product_tensor_4";
-            run(name, p, buffers, w.n / T * 32, rows / each, 32);
+        if (by == way::tensor) {  // one simdgroup per tile of 64 outputs
+            const uint32_t each = rows % 16 ? 8 : 16;
+            run(each == 16 ? "product_tensor_16" : "product_tensor_8", p, buffers, w.n / T * 32, rows / each, 32);
             return;
         }
         const uint32_t each = rows % 8 == 0 ? 8 : rows % 4 == 0 ? 4 : rows % 2 == 0 ? 2 : 1;
-        const std::string name = std::string(by == way::baseline ? "product_int_" : "product_float_") + std::to_string(each);
+        const std::string name = std::string(by == way::baseline ? "product_int_" : "product_simd_") + std::to_string(each);
         items(name.c_str(), p, buffers, w.n, rows / each);
     }
     // Pair i multiplies expert ids[i] with input row i / share.
     void expert_product(way by, const experts &w, const uint32_t *ids, uint32_t pairs, uint32_t share, const acts &a, float *y) {
-        items(by == way::baseline ? "expert_int" : "expert_float",
+        items(by == way::baseline ? "expert_int" : "expert_simd",
               expert_args{w.k, w.n, share, (uint32_t) w.blob_bytes(), (uint32_t) w.code_bytes(), a.sb, a.sr, a.db, a.dr}, {w.data, ids, a.code, a.d, y}, w.n, pairs);
     }
     void dense_product(const float *w, uint32_t k, uint32_t n, const float *x, uint32_t rows, float *part, float *y, uint32_t stride) {
@@ -258,6 +263,7 @@ struct mnb_segment {
     std::vector<layer> layers;
     arena weights, state, scratch;
     bool finished = false, broken = false;
+    bool measuring = false;
     uint32_t end = 0, floor = 0, rows_cap = 0, top = 0, snaps = 0;
     uint32_t rec_width = 0;
 
@@ -588,7 +594,7 @@ struct mnb_segment {
     // ---- computing ----
 
     uint32_t padded(uint32_t rows) const {
-        if (dev->products == way::tensor) return rows <= 4 && dev->fewest <= 4 ? 4 : rows <= 8 && dev->fewest <= 8 ? 8 : up(rows, 16);
+        if (dev->products == way::tensor) return rows <= 8 && dev->fewest <= 8 ? 8 : up(rows, 16);
         return rows <= 2 ? rows : rows <= 4 ? 4 : up(rows, 8);
     }
 
@@ -759,6 +765,8 @@ struct mnb_segment {
         broken = true;
         chosen_rows = 0;
         if (chosen) ids = chosen;
+        if (dev->kernels == mnb_device::change) dev->products = dev->ways[dev->batches++ % dev->ways.size()];
+        else if (dev->kernels == mnb_device::measure && !measuring) dev->products = dev->best[row_class(rows)];
         const size_t n = (size_t) rows * d.width * d.streams;
         timed(nullptr);
         send(in, x, n);
@@ -789,7 +797,51 @@ struct mnb_segment {
             run(0, n);
             if (d.capacity > top && n < d.capacity) run(std::min(top, d.capacity - n), n);
         }
+        if (dev->kernels == mnb_device::measure) measure(v);
         reset(0);
+    }
+
+    static uint32_t row_class(uint32_t rows) { return rows <= 1 ? 0 : rows <= 2 ? 1 : rows <= 4 ? 2 : rows <= 8 ? 3 : 4; }
+
+    // Times whole batches of this segment on every path and keeps the fastest for each row count. Which one that is depends
+    // on the chip, its number of cores and macOS, so no list of names could tell. A path has to be 5% faster to replace one
+    // that comes before it, so a near tie always ends the same way.
+    void measure(std::vector<float> &v) {
+        measuring = true;
+        std::vector<double> ms[5][3];
+        // A width limit such as 5 or 12 still uses the next row class.
+        const uint32_t last = row_class(d.max_rows);
+        const auto width = [&](uint32_t c) { return std::min(1u << c, d.max_rows); };
+        const double begin = now_ms();
+        for (int turn = 0; turn < 5; ++turn) {
+            if (turn && now_ms() - begin > (turn < 3 ? 3000 : 1500)) break;
+            for (uint32_t c = 0; c <= last; ++c)
+                for (size_t w = 0; w < dev->ways.size(); ++w) {
+                    dev->products = dev->ways[w];
+                    std::fill(v.begin(), v.end(), 0.5f);
+                    reset(0);
+                    const double t = now_ms();
+                    decode(0, width(c), v.data(), v.data());
+                    ms[c][w].push_back(now_ms() - t);
+                }
+        }
+        measuring = false;
+        std::string text;
+        for (uint32_t c = 0; c <= last; ++c) {
+            double least = 0;
+            text += (c ? "; " : "") + std::to_string(width(c)) + (c ? " rows" : " row");
+            for (size_t w = 0; w < dev->ways.size(); ++w) {
+                std::sort(ms[c][w].begin(), ms[c][w].end());
+                const double t = ms[c][w][ms[c][w].size() / 2];
+                if (!w || t < 0.95 * least) { least = t; dev->best[c] = dev->ways[w]; }
+                char figure[64];
+                std::snprintf(figure, sizeof figure, " %s %.2f", path_name(dev->ways[w]), t);
+                text += figure;
+            }
+            text += std::string(" -> ") + path_name(dev->best[c]);
+        }
+        dev->measured = true;
+        std::fprintf(stderr, "MOENET_GPU_KERNELS median ms per batch: %s\n", text.c_str());
     }
 
     // ---- checks ----
@@ -1050,15 +1102,17 @@ struct mnb_segment {
 // Runs the faster product kernels on made-up codes and compares them with the baseline kernels. With scales of 1 every sum is
 // an exact integer, so the results must be equal; with other scales only the last bits may differ. This catches a wrong
 // compiler, chip or system before any model is loaded.
-static void prove(mnb_device &dev, way by) {
+// True if all bits agree, as they should: every path adds the same integers, scaled in the same order.
+static bool prove(mnb_device &dev, way by) {
     constexpr uint32_t K = 96, N = 128, R = 16;
     arena m(&dev);
     mat w{K, N, m.get<uint32_t>(K * N / 4, "test"), m.get<uint16_t>(K / B * N, "test")};
     experts e{K, N, 2, nullptr};
     e.data = m.get<uint8_t>(e.count * e.blob_bytes(), "test");
     uint32_t *code = m.get<uint32_t>(R * K / 4, "test"), *ids = m.get<uint32_t>(R, "test"), seed = 1;
-    float *d = m.get<float>(R * K / B, "test"), *got = m.get<float>(R * N, "test"), *want = m.get<float>(R * N, "test");
+    float *d = m.get<float>(R * K / B, "test"), *got = m.get<float>(2 * R * N, "test"), *want = m.get<float>(R * N, "test");
     auto next = [&] { seed = seed * 1664525u + 1013904223u; return seed ^ seed >> 15; };
+    bool same = true;
     for (const bool ones : {true, false}) {
         dev.wait();
         for (uint32_t i = 0; i < K * N / 4; ++i) w.code[i] = i / 8 % 5 ? next() : i / 8 % 2 ? 0x80808080u : 0x7f7f7f7fu;  // some rows of -128 and 127
@@ -1075,7 +1129,7 @@ static void prove(mnb_device &dev, way by) {
             if (by == way::tensor && rows < dev.fewest) continue;
             for (const bool expert : {false, true}) {
                 dev.wait();
-                std::fill_n(got, R * N, -1.0f);
+                std::fill_n(got, 2 * R * N, -1.0f);
                 std::fill_n(want, R * N, -2.0f);
                 const acts a = expert ? row_major(code, d, K / B) : block_major(code, d, rows);
                 if (expert) {
@@ -1093,14 +1147,24 @@ static void prove(mnb_device &dev, way by) {
                     if (!std::isfinite(x)) fail("the path \"%s\" produced a nonfinite test result", path_name(by));
                     off = std::max(off, x);
                 }
+                same &= std::memcmp(got, want, size_t(rows) * N * sizeof(float)) == 0;
+                for (uint32_t i = rows * N; i < 2 * R * N; ++i)
+                    if (got[i] != -1.0f) fail("the path \"%s\" writes beyond its result on this device (%u rows%s)", path_name(by), rows, expert ? ", experts" : "");
                 if (!(most > 0.0f) || !(off <= (ones ? 0.0f : 1e-6f * most))) fail("the path \"%s\" gives wrong results on this device (%u rows%s)", path_name(by), rows, expert ? ", experts" : "");
             }
         }
     }
+    return same;
 }
 
 // The paths that work on this device, best first. Each faster path is proved once per process.
-struct choice { std::vector<way> paths; std::string refused; uint32_t fewest = 4; };
+struct choice {
+    std::vector<way> paths;
+    std::map<std::string, std::string> refused;  // why a path is missing
+    uint32_t fewest = 8;
+    std::string note;  // why the matrix path does without its smallest tensor operations
+    bool same = true;  // the paths agree in every bit
+};
 static const choice &usable(int index) {
     static std::map<int, choice> known;
     const auto it = known.find(index);
@@ -1113,16 +1177,22 @@ static const choice &usable(int index) {
         try {
             std::string why;
             if (w == way::tensor && !dev.gpu->tensors(dev.fewest, why)) throw failure{why};
-            prove(dev, w);
+            c.same &= prove(dev, w);
             return true;
-        } catch (const failure &e) { c.refused += std::string(path_name(w)) + ": " + e.text + "\n"; }
-        catch (const std::exception &e) { c.refused += std::string(path_name(w)) + ": " + e.what() + "\n"; }
+        } catch (const failure &e) { c.refused[path_name(w)] = e.text; }
+        catch (const std::exception &e) { c.refused[path_name(w)] = e.what(); }
         return false;
     };
     bool tensor = false;
-    for (const uint32_t rows : {4u, 8u, 16u}) {
+    for (const uint32_t rows : {8u, 16u}) {
         c.fewest = dev.fewest = rows;
         if ((tensor = works(way::tensor))) break;
+        if (c.note.empty()) c.note = c.refused[path_name(way::tensor)];
+    }
+    if (!tensor) c.note.clear();
+    else {
+        c.refused.erase(path_name(way::tensor));
+        if (!c.note.empty()) c.note = "no tensor operations below " + std::to_string(c.fewest) + " rows: " + c.note;
     }
     const bool simd = works(way::simd), first = query(index).matrix_unit;
     if (tensor && first) list.push_back(way::tensor);
@@ -1211,20 +1281,31 @@ int mnb_open(const mnb_open_options *options, mnb_device **device) {
         bool found = false;
         for (const way w : list.paths)
             if (!found && (path.empty() || path == path_name(w))) { dev->products = w; found = true; }
-        if (!found) fail("this device cannot run the path \"%.40s\"%s%.300s", path.c_str(), list.refused.empty() ? "" : ". ", list.refused.c_str());
+        if (!found) {
+            const auto why = list.refused.find(path);
+            fail("this device cannot run the path \"%.40s\"%s%.300s", path.c_str(), why == list.refused.end() ? "" : ": ", why == list.refused.end() ? "" : why->second.c_str());
+        }
         dev->path = path_name(dev->products);
         dev->max_alloc = query(o.index).max_allocation;
         dev->threads = o.threads > 0 ? std::min(o.threads, 64) : (int) std::min(8u, std::max(1u, std::thread::hardware_concurrency()));
         for (const auto &kv : parse_options(o.options)) {
             if (kv.first == "max_alloc") dev->max_alloc = std::min<uint64_t>(dev->max_alloc, std::stoull(kv.second));
             else if (kv.first == "profile") dev->profile = kv.second != "0";
-            else fail("unknown option %.40s", kv.first.c_str());
+            else if (kv.first == "kernels" && (kv.second == "measure" || kv.second == "change")) {
+                if (list.same && list.paths.size() > 1) dev->kernels = kv.second == "change" ? mnb_device::change : mnb_device::measure;
+                else std::fprintf(stderr, "MOENET_GPU_KERNELS fixed %s: %s\n", dev->path.c_str(),
+                                  list.same ? "only one usable path" : "paths differ in the opening check");
+            } else fail("unknown option %.40s", kv.first.c_str());
         }
         dev->gpu = open(o.index);
         std::string why;
         dev->fewest = list.fewest;
-        if (dev->products == way::tensor && !dev->gpu->tensors(dev->fewest, why)) fail("%.300s", why.c_str());
+        dev->ways = list.paths;
+        for (auto &w : dev->best) w = dev->products; // before the first measured warm-up
+        const bool tensors = std::find(list.paths.begin(), list.paths.end(), way::tensor) != list.paths.end();
+        if (tensors && (dev->products == way::tensor || dev->kernels) && !dev->gpu->tensors(dev->fewest, why)) fail("%.300s", why.c_str());
         if (dev->products != way::baseline) prove(*dev, dev->products);
+        if (dev->products == way::tensor) dev->error = list.note;  // no failure: a remark for the self-test
         *device = dev.release();
     });
 }
@@ -1235,7 +1316,14 @@ void mnb_close(mnb_device *device) {
         for (const auto &t : device->times) std::fprintf(stderr, "moenet_metal profile: %-16s %10.3f ms %8llu calls\n", t.first.c_str(), t.second.first, (unsigned long long) t.second.second);
     try { delete device; } catch (...) {}
 }
-const char *mnb_path(mnb_device *device) { return device ? device->path.c_str() : ""; }
+// Opening handshakes use the requested path. Profiles taken after warm-up
+// describe the actual selection policy, including fallback to a fixed path.
+const char *mnb_path(mnb_device *device) {
+    if (!device) return "";
+    if (device->measured) return "auto";
+    if (device->kernels == mnb_device::change && device->batches) return "change";
+    return device->path.c_str();
+}
 const char *mnb_last_error(mnb_device *device) { return device ? device->error.c_str() : g_error.c_str(); }
 
 int mnb_segment_create(mnb_device *device, const mnb_segment_desc *desc, mnb_segment **segment) {
