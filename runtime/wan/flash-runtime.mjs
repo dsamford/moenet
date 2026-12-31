@@ -724,8 +724,9 @@ async function runSite(config,snapshot,options,{path,paths,preparePeers,qualific
   } catch(e) {problem=e;throw e;} finally {
     up?.destroy();
     // Before its handshake a worker keeps waiting, so it needs no reason.
-    const left=down&&path&&problem?path.leave(problem.part,problem):down?.destroy();
-    if(paths) await Promise.all(paths.filter(p=>p.used).map(p=>problem?p.leave(problem.part,problem):p.socket.destroy()));
+    const closePath=p=>problem?p.leave(problem.part,problem):p.shared&&recorder?p.finish():p.socket.destroy();
+    const left=down&&path?closePath(path):down?.destroy();
+    if(paths) await Promise.all(paths.filter(p=>p.used).map(closePath));
     await listener?.close();
     const exits=resident?[]:await Promise.all(stages.map(s=>s.close()));
     await left;
