@@ -91,6 +91,16 @@ test('launch binds Flash layers and the moved suffix to the correct HIP peer',()
   assert.equal(spec.env.MOENET_RETURN_HEAD,undefined);
   const receiver=flashStageSpec(plan,session,lab[1],workers,flashPins,'local');
   assert.equal(receiver.env.MNB_HIP_EXPERT_MOVE,undefined);
+  // On Linux the owner sees itself and its helper. The helper's own worker sees one card.
+  if(process.platform==='linux') {
+    const seen=s=>[s.env.HIP_VISIBLE_DEVICES,s.env.MNB_DEVICE.split(',').at(-1),s.index];
+    assert.deepEqual([seen(spec),seen(receiver)],[['0,1','0',0],['1','0',0]]);
+    // HIP often counts the cards in another order than Vulkan.
+    const other=workers.map((w,i)=>({...w,index:9-i,slots:String(9-i)}));
+    const from=flashStageSpec(plan,session,lab[0],other,flashPins,'local'),to=flashStageSpec(plan,session,lab[1],other,flashPins,'local');
+    assert.deepEqual([seen(from),seen(to)],[['8,9','1',1],['8','0',0]]);
+    assert.equal(from.env.MNB_HIP_EXPERT_MOVE,'9,384,0,0000:01:00.0');
+  }
   const tail=flashStageSpec(plan,session,plan.devices.at(-1),[{id:'Vulkan0',backend:'cuda',slots:'0',path:'matrix'}],flashPins,'local');
   assert.equal(tail.env.MOENET_TAIL_GGUF,join('local','flash-tail.gguf'));
   assert.equal(tail.env.MOENET_RETURN_HEAD,'1');

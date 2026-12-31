@@ -41,6 +41,7 @@ calculation to 3e-8.
 | `MNB_BACKEND` | `hip`, `cuda`, `sycl`, `cpu` or `vulkan`. Default: the first native backend that supports the card, else Vulkan |
 | `MNB_PATH` | `baseline` or another path name. An unusable path is an error, never a silent change |
 | `MNB_DEVICE` | Native device index for each Vulkan number, for example `1,0`. Required when the backend sees more than one card |
+| `HIP_VISIBLE_DEVICES` | Linux launcher, HIP only: the worker's own card and the helper of its split. The numbers in `MNB_DEVICE` and in the worker's report then count only these cards. Not set if you set it, `CUDA_VISIBLE_DEVICES` or `GPU_DEVICE_ORDINAL` yourself |
 
 Vulkan and native device numbers can differ, and the JavaScript side starts every worker with the same environment, so
 `MNB_DEVICE` lists all cards. The mapping must be checked on each machine before live use. `moenet-segment-native
