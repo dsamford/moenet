@@ -13,6 +13,12 @@ export function gpuTimingEnabled(source=process.env) {
   return source.MOENET_GPU_TIMING!=='0';
 }
 
+// The Linux kernel moves pages when it compacts memory, whoever caused that. If a page
+// belongs to a buffer that AMD's runtime maps for the GPU, the driver first stops all
+// queues of that process, and a stop that fails can take the card down until a reboot.
+// With these settings the driver owns such buffers and its pages stay in place.
+const steadyQueues={HSA_USE_SVM:'0',HSA_USERPTR_FOR_PAGED_MEM:'0'};
+
 // Local policy on the process launching a segment. Never take paths from a
 // route or a peer, or pass the profile to qualification, MTP or the decoder.
 export function expertEnvironment({backend},source=process.env,fixedPrompt,modelSha256) {
@@ -60,9 +66,15 @@ export function expertEnvironment({backend},source=process.env,fixedPrompt,model
 // A profiled worker flushes a bounded queue and publishes its last snapshot
 // on EOF. Only allow extra time after successful startup. Otherwise a stale
 // binary could delay cancellation while the next site waits to acquire a GPU.
+// A native worker answers the first signal after its batch, because a card can
+// need an engine reset when its process dies in the middle of one. Only a worker
+// that hangs gets the second signal.
 export async function closeSegment(child,exited,timeoutMs,profiled) {
   child.stdin.end();
-  const timer=setTimeout(()=>child.kill(),profiled?30000:timeoutMs);
+  let timer=setTimeout(()=>{
+    child.kill();
+    timer=setTimeout(()=>child.kill('SIGKILL'),5000);
+  },profiled?30000:timeoutMs);
   try {
     const code=await exited;
     // Nano closes workers with allSettled(), so a thrown error alone would
@@ -149,7 +161,8 @@ export function coordinatorEnvironment({name,pciId},source=process.env,platform=
 }
 
 export function nativeEnvironment(strictDevice,source=process.env,platform=process.platform) {
-  const env={...source};
+  // Whoever sets one of these decides about both.
+  const env={...(platform==='linux'&&!Object.keys(steadyQueues).some(k=>source[k]!==undefined)&&steadyQueues),...source};
   const windowsGpu=strictDevice!==undefined&&platform==='win32';
   const preferVram=windowsGpu&&source.MOENET_GPU_VRAM!=='0';
   for(const key of Object.keys(env)) {

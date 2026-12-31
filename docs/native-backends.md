@@ -70,6 +70,28 @@ the worker used up to 516 MiB beyond its own buffers on an RTX 4090 under Linux 
 14,600 or 15,800 MiB of the card free (7 and 8 layers). On Windows and on an RTX 50 card this is unmeasured. With SYCL on an Arc Pro B50 the driver counted up to 255 MiB more than the estimate (7 layers, with and
 without the tail, 32,768 positions, 16 rows), and 209 MiB more on an Arc Pro B70 (14 layers with the tail). The planner adds 512 MiB for these two chips and 768 MiB for every other one. `gpu-cards.mjs` holds the figures.
 
+**Host buffers of AMD workers on Linux.** ROCm by default places the buffers that a worker shares with the GPU, and the
+save areas of its queues, in ordinary process memory. When the Linux kernel compacts memory it may move those pages, also
+because another program asked for memory. The driver then stops all queues of the worker and starts them again. If such a
+stop fails, the driver may reset the card, and a failed reset can need a reboot. moenet therefore starts its GPU programs
+with `HSA_USE_SVM=0` and `HSA_USERPTR_FOR_PAGED_MEM=0`, which put this memory under the driver's control. If you set either
+variable yourself, moenet leaves both alone. To turn this off, set `HSA_USE_SVM=1`, and ROCm uses its own defaults.
+
+Measured on two R9700s with ROCm 10.1.0, one session with three requests per run, 16,384 prompt and 512 output tokens each:
+
+| Setting | Runs | Stops per run | Prompt tok/s | Output tok/s |
+|---|---:|---:|---:|---:|
+| ROCm's default | 3 | 144, 12, 5 | 726 to 743 | 77.2 to 79.4 |
+| Both variables 0 | 3 | 0, 0, 0 | 734 to 739 | 76.1 to 79.9 |
+| Only `HSA_USE_SVM=0` | 1 | 4 | 726 to 738 | 77.4 to 78.4 |
+| Both 0 and `HSA_ENABLE_SDMA=0` | 3 | 0, 0, 0 | 487 to 497 | 50.3 to 50.9 |
+
+All tokens and logit hashes were equal. This removes one reason for stopping the queues, not the fault in the driver when a
+stop fails. Flash, other AMD chips such as the MI50, and other ROCm versions were not tested. ROCm's source reads
+`HSA_USERPTR_FOR_PAGED_MEM` in every release we looked at from 3.5 to 10.1. `HSA_USE_SVM` is there in the
+releases we looked at from 5.6 on, but not in 5.5 and earlier. There it has no effect, and at least 5.5 can keep the queues'
+save areas in process memory.
+
 ## Release files
 
 `runtime/backend/build-linux.sh` builds the Linux worker, `libmoenet_hip.so`, the CPU reference and the self-test into
