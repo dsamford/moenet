@@ -11,11 +11,13 @@ import {join} from 'node:path';
 import {flashId,flashRouted,flashMaxRemote} from './flash-model.mjs';
 import {checkFlashManifest,flashMoveEnv} from './flash-experts.mjs';
 import {admitExpertList,exactPoolEnv,expertRouteRevision,parsePoolMemory,readExpertList} from './flash-pools.mjs';
+import {localMoves} from './private-experts.mjs';
 import {flashCodec} from './flash-codec.mjs';
 import {flashSession,flashLinkSession,flashHandshake,serveFlashHop,flashPipeReader} from './flash-chain.mjs';
 import {flashWaitMs} from './flash-enrolled.mjs';
 import {checkFlashQualification} from './flash-qualification.mjs';
 import {planFlashDistributed} from './flash-placement.mjs';
+import {planPrivateFlash} from './flash-private-plan.mjs';
 import {checkFiles,hashThreads} from './flash-hash.mjs';
 import {clock,hopTracing} from './flash-hops.mjs';
 import {echo,handoffMode,handoffStdio,Neighbours,receives,sends,startFrame} from './handoff.mjs';
@@ -48,7 +50,7 @@ function relayCompletion(frames) {
 }
 
 export function flashRoute(snapshot,options) {
-  const plan=planFlashDistributed(snapshot,options);
+  const plan=(snapshot.privateExperts===undefined?planFlashDistributed:planPrivateFlash)(snapshot,options);
   if(!plan.fits) throw Error('No Flash route within budget. Check per-device shortages with flash-plan.');
   const session=flashSession(plan,options);
   return {plan,session};
@@ -174,7 +176,8 @@ export function flashStageSpec(plan,session,d,workers,manifest,dir,threads=2) {
   // SYCL executes pool jobs independently, without the mixer switch.
   const mixed=plan.expertMoves?.some(m=>m.site===d.site)||
     workers.some(v=>poolWorker(v)&&['cuda','hip'].includes(v.backend));
-  const exact=exactPoolEnv({plan,session,device:d.id,workers});
+  // Only this copy holds the numbers of a private set. It ends in this machine's worker.
+  const exact=exactPoolEnv({plan:localMoves(plan,d.site,'flash',session.manifestSha256),session,device:d.id,workers});
   const env={...nativeEnvironment(w.id),...nativeVariables(w),...expertEnvironment(w,poolSource(w,mixed),undefined,session.manifestSha256),
     MNB_MODEL:flashId,MOENET_CONTEXT:String(session.context),
     MOENET_LAYER_FILES:'1',MOENET_CHAIN:'1',MOENET_COMPACT:'1',MOENET_GPU_ROWS:String(session.rows),
@@ -183,7 +186,7 @@ export function flashStageSpec(plan,session,d,workers,manifest,dir,threads=2) {
   // It changes neither the block, their number nor the card.
   let placed;
   if(process.env.MOENET_EXPERT_PLACEMENT) {
-    if(plan.expertMoves?.some(m=>m.ids&&m.site===d.site))
+    if(plan.expertMoves?.some(m=>(m.ids||m.set!==undefined)&&m.site===d.site))
       throw Error('Choose either a resident Flash expert map or a local expert list');
     const {path,text}=readExpertList(process.env.MOENET_EXPERT_PLACEMENT);
     placed=admitExpertList(text,{plan,session,device:d.id,workers});

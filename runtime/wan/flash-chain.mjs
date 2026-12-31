@@ -53,7 +53,7 @@ export function flashSession(plan,{manifestSha256,rows=8,pipeline=5,format='floa
   // Bind the actual logical IDs in exact mode. A helper's cardinality alone
   // does not distinguish two different fixed sets of equally many experts.
   const ranges=Array.from({length:count},(_,i)=>expertRanges(plan,i+1).map(r=>
-    [r.device,r.ids??r.firstExpert,r.experts]));
+    [r.device,r.set!==undefined?r.set:r.ids??r.firstExpert,r.experts]));
   const route={version:1,model:flashId,revision:flashRevision,manifestSha256,epoch,context,
     rows,pipeline,format,rollback,mtpDepth:flashGeometry.mtpDepth,sites,ranges,...(relay&&{relay:true})};
   return {...route,fingerprint:hash(JSON.stringify(route)).toString('hex')};

@@ -10,6 +10,7 @@ import {flashFetchBudget,flashFetchLayoutSha256,ensureFlashLayers} from '../runt
 import {maxBoxes} from '../runtime/wan/layer-files.mjs';
 import {priceRoster} from './resident-planner.mjs';
 import {poolWorker} from '../runtime/wan/expert-pool.mjs';
+import {validatePrivateRoute} from '../runtime/wan/private-experts.mjs';
 
 const waitMs=3600000;
 
@@ -53,14 +54,14 @@ export async function automaticProbe(config,state,probe,signal,limits,exact=fals
   })};
 }
 
-export function flashDiscovery({put,get,beat,beating,log,busy,pricing}) {
+export function flashDiscovery({put,get,beat,beating,log,busy,pricing:prices}) {
   const offers=new Map();
-  async function offer(socket,read,{id,inventory,intermediate=false,pools,exact}) {
+  async function offer(socket,read,{id,inventory,intermediate=false,pools,exact,privateExperts}) {
     const probe=sanitizeFlashProbe(inventory);
     if(typeof intermediate!=='boolean') throw Error('Invalid Flash site role');
     if(busy(id)||offers.has(id)) throw Error('Flash enrollment already in use');
     if(offers.size>=maxBoxes) throw Error('Flash capacity offers full');
-    const done=Promise.withResolvers(),entry={id,site:probe.id,probe,socket,read,done,intermediate,pools:pools===1,exact:exact===1};
+    const done=Promise.withResolvers(),entry={id,site:probe.id,probe,socket,read,done,intermediate,pools:pools===1,exact:exact===1,privateExperts:privateExperts===1};
     offers.set(id,entry);
     const closed=()=>done.resolve();
     socket.once('close',closed);socket.once('end',closed);
@@ -102,13 +103,24 @@ export function flashDiscovery({put,get,beat,beating,log,busy,pricing}) {
     return selected;
   }
   async function assign(trial,config,coordinator,run) {
-    const selected=select(trial,config);
+    // A private route names its sites itself, in order. All of them have to take part, and
+    // each has to understand it. It is never replaced by shared numbers or another split.
+    const fixed=trial.privateExperts&&validatePrivateRoute(trial.privateExperts,'flash',coordinator.manifestSha256);
+    if(fixed) {
+      const named=[...new Set(fixed.layers.map(([id])=>id.split('/')[0]))];
+      if(named[0]!==coordinator.id) throw Error('The private expert route has to start with '+coordinator.id);
+      for(const id of trial.include??[]) if(!named.includes(id)) throw Error('The private expert route does not include '+id);
+      trial={...trial,include:named.slice(1)};
+    }
+    const pricing=fixed?undefined:prices,selected=select(trial,config);
+    const old=fixed&&selected.find(e=>!e.privateExperts);
+    if(old) throw Error('Flash site '+old.site+' is too old for private expert sets. Update it');
     const exact=pricing?.plan?.exact;
-    const pools=Boolean(exact||pricing?.plan?.splits?.length)&&selected.every(e=>e.pools);
-    const negotiate=pools&&!!exact&&selected.every(e=>e.exact);
+    const pools=Boolean(fixed||exact||pricing?.plan?.splits?.length)&&selected.every(e=>e.pools);
+    const negotiate=pools&&Boolean(fixed||exact)&&selected.every(e=>e.exact);
     let supported=true,poolReady=pools,exactReady=negotiate;
     const remote=await Promise.all(selected.map(async e=>{
-      const {inventory,prices,pools:confirmed,exact:ack}=await ask(e,{op:'refresh',...(pricing&&{prices:1}),
+      const {inventory,prices,pools:confirmed,exact:ack}=await ask(e,{op:'refresh',...((pricing||fixed)&&{prices:1}),
         ...(pools&&{pools:1}),...(negotiate&&{exact:1})});
       if(prices!==1) supported=false;
       if(prices!==1||confirmed!==1) poolReady=false;
@@ -125,6 +137,7 @@ export function flashDiscovery({put,get,beat,beating,log,busy,pricing}) {
     // Even a site without helpers independently verifies all other sites'
     // assignments. Never send it an exact map unless it confirmed support.
     let source=supported?pricing:undefined;
+    if(fixed&&(!exactReady||!poolReady)) throw Error('Every Flash site must confirm the private expert route');
     if(exact&&(!exactReady||!poolReady)) {
       if(exact.fixed?.length) throw Error('Every Flash site must support fixed expert maps');
       log('An older Flash site cannot replay exact expert maps. Using compatible placement.');
@@ -163,7 +176,7 @@ export function flashDiscovery({put,get,beat,beating,log,busy,pricing}) {
     try {
       await Promise.all(group.map(async e=>{
         const ack=await ask(e,{op:'assign',route,fingerprint:session.fingerprint,...(poolReady&&{pools:1}),
-          ...(expertPlan?.exact&&{exact:1})},waitMs);
+          ...((fixed||expertPlan?.exact)&&{exact:1})},waitMs);
         if(ack.accepted!==session.fingerprint) throw Error('Assignment refused by '+e.site);
       }));
       // Release the offer reservation before the ordinary worker redials.
@@ -192,7 +205,7 @@ export async function receiveFlashAssignment({config,state,id,socket,read,probe,
   const until=signal?AbortSignal.any([signal,gone.signal]):gone.signal;
   try {
     inventory=legacyProbe(inventory);
-    await put(socket,{offer:1,id,inventory,intermediate:config.fetchLayers===true,startupProbe:1,pools:1,exact:1});
+    await put(socket,{offer:1,id,inventory,intermediate:config.fetchLayers===true,startupProbe:1,pools:1,exact:1,privateExperts:1});
     if((await get(read)).offered!==true) throw Error('The coordinator refused Flash discovery');
     log('Connected as '+inventory.id+'. Waiting for automatic placement.');
     let exact=false;
@@ -216,6 +229,8 @@ export async function receiveFlashAssignment({config,state,id,socket,read,probe,
       if(msg.op!=='assign') throw Error('Expected Flash placement');
       if(msg.route?.snapshot?.expertPlan?.exact&&(!exact||msg.pools!==1||msg.exact!==1))
         throw Error('Unnegotiated Flash exact expert map');
+      if(msg.route?.snapshot?.privateExperts&&(!exact||msg.pools!==1||msg.exact!==1))
+        throw Error('Unnegotiated private expert route');
       const {session}=validateFlashAssignment(config,msg.pools===1?inventory:legacyProbe(inventory),msg.route);
       if(msg.fingerprint!==session.fingerprint) throw Error('Flash assignment fingerprint mismatch');
       const index=session.sites.findIndex(s=>s.id===config.site);

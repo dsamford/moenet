@@ -533,8 +533,12 @@ export function render(report) {
   if(paths.length) out.push('Hand-over from the card before: '+paths.map(({g})=>'W'+g.index+' '+(g.handoff==='shared'?'shared memory':'pipes')).join(', '));
   for(const {g} of cards) {
     if(Number.isFinite(g.decoderBytes)) out.push('  W'+g.index+' also holds the decoder with its draft model, '+gib(g.decoderBytes)+' GiB');
-    if(g.moved) out.push('  W'+g.index+' keeps '+gib(g.moved.weightBytes)+' GiB of its experts of layer '+g.moved.layer+' on W'+g.moved.to+'. Their time is part of W'+g.index);
+    if(g.moved&&!g.splits?.length) out.push('  W'+g.index+' keeps '+gib(g.moved.weightBytes)+' GiB of its experts of layer '+g.moved.layer+' on W'+g.moved.to+'. Their time is part of W'+g.index);
   }
+  const splits=cards.flatMap(({g})=>(g.splits??[]).map(m=>['W'+g.index,'W'+m.to,m.layer,m.experts,gib(m.bytes),
+    {suffix:'highest numbers',list:'list',private:'private list'}[m.kind],m.sameKernel?'yes':'no, may differ slightly']));
+  if(splits.length) out.push('Experts on a second card, fixed at the start. Their time is part of the owner\'s',
+    ...columns([['','on','layer','experts','GiB','chosen by','same arithmetic'],...splits]));
   const allocated=cards.filter(({g})=>Number.isFinite(g.scratchBytes));
   if(allocated.length) out.push('Allocated by the native workers, GiB',...columns([['','weights','state','scratch','of'],
     ...allocated.map(({g})=>['W'+g.index,gib(g.weightBytes),gib(g.stateBytes),gib(g.scratchBytes),gib(g.totalBytes)])]));

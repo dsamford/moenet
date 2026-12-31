@@ -32,6 +32,7 @@ const common=['LICENSE','THIRD_PARTY_NOTICES.md','package.json','docs/mistral-5-
   'runtime/wan/nano-split.mjs','runtime/wan/nano-split-layout.mjs','runtime/wan/expert-pool.mjs',
   'runtime/wan/flash-pools.mjs', 'runtime/wan/resident-exact.mjs', 'tools/resident-exact.mjs',
   'tools/expert-place.mjs', 'docs/expert-pools.md',
+  'runtime/wan/private-experts.mjs','runtime/wan/flash-private-plan.mjs','tools/private-experts.mjs','docs/private-experts.md',
   'examples/flash-mi50.json','docs/mi50.md','docs/gpu-telemetry.md','tools/flash-qualify.mjs',
   'tools/gpu-cli.mjs','examples/flash-lab.json','tools/flash-plan.mjs','tools/flash-trial.mjs','tools/flash-split.mjs',
   'tools/watch-flash.mjs','tools/verify-flash.mjs','notices/LICENSE-llama.cpp','notices/LICENSE-jsonhpp',

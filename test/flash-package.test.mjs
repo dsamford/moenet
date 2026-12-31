@@ -18,7 +18,8 @@ const llama='moenet_flash_width moenet_flash_end_request';
 const nativeQ8='moenet_flash_draft_width moenet_draft_open moenet_draft_counts moenet_draft_take moenet_draft_close';
 const nanoSplitFiles=['runtime/wan/nano-split.mjs','runtime/wan/nano-split-layout.mjs','runtime/wan/expert-pool.mjs',
   'runtime/wan/flash-pools.mjs', 'runtime/wan/resident-exact.mjs', 'tools/resident-exact.mjs',
-  'tools/expert-place.mjs', 'docs/expert-pools.md'];
+  'tools/expert-place.mjs', 'docs/expert-pools.md',
+  'runtime/wan/private-experts.mjs','runtime/wan/flash-private-plan.mjs','tools/private-experts.mjs','docs/private-experts.md'];
 const residentFiles=['docs/resident-experts.md','tools/nano-profile.json','tools/resident-planner.mjs',
   'tools/resident-demand.mjs','runtime/wan/resident-experts.mjs',...nanoSplitFiles];
 const residentImports=['tools/expert-inspect.mjs','tools/expert-profile.mjs','tools/expert-pairs.mjs','tools/expert-stability.mjs'];
