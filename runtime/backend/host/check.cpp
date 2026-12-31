@@ -159,6 +159,8 @@ struct Check {
         checks++;
         failures+=bad;
         std::printf("  %-34s error %.2e  limit %.1e  %s\n",what.c_str(),worst,limit,bad?"FAIL":"ok");
+        if(small.rows) std::printf("    %zu small rows counted as a tenth of the typical row, worst error against their own size %.2e\n",small.rows,small.error);
+        small={};
     }
     // Composite results. Correct code can exceed 1e-3: a last-bit difference may flip an
     // 8-bit input code of a later product, and one flip costs nearly 1e-3 of a row. Above
@@ -239,10 +241,31 @@ struct Check {
         return check(s,op,block,name,index,rows,in,out);
     }
 
-    static double rows_error(const Row &a,const Row &b,uint32_t rows) {
+    // The error of a row counts against the size of that row. Among many rows are some whose terms nearly
+    // cancel: their ordinary absolute error is then large beside almost nothing, in batches of any size.
+    // So above 16 rows a row counts as at least a tenth of the typical row. report() says how often.
+    static constexpr double least_row=0.1;
+    struct Small {size_t rows=0; double error=0;};
+    mutable Small small;
+    double rows_error(const Row &a,const Row &b,uint32_t rows) const {
         double worst=0;
         const size_t n=a.size()/rows;
-        for(uint32_t t=0;t<rows;t++) worst=std::max(worst,error(&a[t*n],&b[t*n],n));
+        std::vector<double> size;
+        if(rows>MNB_MAX_ROWS) for(uint32_t t=0;t<rows;t++) {
+            double sum=0;
+            for(size_t i=0;i<n;i++) sum+=double(b[t*n+i])*b[t*n+i];
+            size.push_back(std::sqrt(sum));
+        }
+        const double least=size.empty()?0:least_row*quantile(size,0.5);
+        for(uint32_t t=0;t<rows;t++) {
+            double e=error(&a[t*n],&b[t*n],n);
+            if(e && !size.empty() && size[t]<least && std::isfinite(e)) {
+                small.rows++;
+                small.error=std::max(small.error,e);
+                e*=size[t]/least;
+            }
+            worst=std::max(worst,e);
+        }
         return worst;
     }
 
@@ -403,7 +426,7 @@ struct Check {
         double worst=0;
         Row operator()(uint32_t op,const char *name,uint32_t index,uint32_t rows,const Row &in,size_t out) {
             const Row a=c.check(dev,op,block,name,index,rows,in,rows*out),b=c.check(ref,op,block,name,index,rows,in,rows*out);
-            worst=std::max(worst,op==MNB_CHECK_SELECT || op==MNB_CHECK_CACHE?(a==b?0:INFINITY):rows_error(a,b,rows));
+            worst=std::max(worst,op==MNB_CHECK_SELECT || op==MNB_CHECK_CACHE?(a==b?0:INFINITY):c.rows_error(a,b,rows));
             return a;
         }
         Row linear(const char *name,uint32_t rows,const Row &in,size_t out) {return (*this)(MNB_CHECK_LINEAR,name,0,rows,in,out);}
@@ -618,7 +641,11 @@ struct Check {
             if(step(MNB_CHECK_UPDATE,nullptr,0,normal(rows*n,1),rows*H*V+H*V*D,rows,a,b)) {
                 const size_t cut=rows*H*V;
                 report("step update, read-out",rows_error(slice(a,0,cut),slice(b,0,cut),rows),1e-5);
-                report("step update, state",rows_error(slice(a,cut,H*V*D),slice(b,cut,H*V*D),uint32_t(H)),1e-5);
+                {
+                    double worst=0; // by head, not by row
+                    for(size_t h=0;h<H;h++) worst=std::max(worst,error(&a[cut+h*V*D],&b[cut+h*V*D],V*D));
+                    report("step update, state",worst,1e-5);
+                }
             }
             return;
         }

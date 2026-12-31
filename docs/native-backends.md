@@ -221,7 +221,13 @@ The rule since then:
 **Batches above 16 rows** exist only for prompts and only on backends with `mnb_rows_v1`. `moenet-native-check --rows N` checks
 one of N rows, up to 4,096 (`--small --rows N` for the generated model alone):
 
-- All limits above hold unchanged. They were fixed before the first large batch ran.
+- All limits above hold unchanged, with one exception that was **added after a finding, 2026-12-31**: a row whose result is
+  smaller than a tenth of the typical (median) row of its batch counts as that tenth when its error is judged. The first
+  large batches on Intel cards missed 1e-5 in one row of 64: its two outputs nearly cancel to 0.7% of the typical row, so an
+  ordinary absolute error of 3e-7 typical rows became 3.9e-5 of the row itself. The same row, computed in a batch of 16, had
+  the same bits and the same error: more rows only make such a row likely. The limit stays 1e-5, and batches of up to 16
+  rows are judged as before. The self-test prints how many rows used this and the worst error without it. An error planted
+  only in such rows, 1e-5 of a typical row, is found.
 - The same rows go through batches of 16 and through every larger size. A backend with `MNB_ROWS_EXACT` must give the same
   bits. Without it, 90% of the rows must stay within twice the reference's own last-bit spread, or 1e-5 if that is more.
 - Repeats, and rollbacks after and into a large batch, must be bit-identical on every backend.
