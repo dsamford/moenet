@@ -38,7 +38,8 @@ export function inspectPairs(p,block,top=10) {
     for(let i=0;i<counts.length;i++) counts[i]+=b.activationCounts[i];
   }
   check(n===rows&&counts.every(x=>valid(x)&&x<=rows));
-  const owner=e=>p.helper?.block===id&&e>=p.helper.firstExpert?p.helper.device:p.device;
+  const lists=(p.placed??[]).filter(x=>x.block===id);
+  const owner=e=>lists.length?lists.map((x,i)=>x.experts.includes(e)?x.backend+' helper '+(i+1):undefined).find(Boolean)??p.device:p.helper?.block===id&&e>=p.helper.firstExpert?p.helper.device:p.device;
   const exported=new Map(source.top.map(([a,b,count])=>[a*512+b,count]));
   let sameDeviceEvents=0,crossDeviceEvents=0;
   const ranked=co.top.map(({experts:[a,b],devices,count:observed,jaccard})=>{

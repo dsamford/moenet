@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import {parseExpertList} from '../runtime/wan/flash-pools.mjs';
-import {cheapest,judge,listFile,measured,place,price,readBatches,usage,wholeBlocks} from '../tools/expert-place.mjs';
+import {expertSetDigest,parseExpertList} from '../runtime/wan/flash-pools.mjs';
+import {cheapest,checkSamples,exactly,judge,listFile,mappings,measured,place,price,readSample,usage,wholeBlocks} from '../tools/expert-place.mjs';
 
 const E=16,card=(where,level,experts,speed,exchangeMs)=>({where,level,freeBytes:experts*100+50,speed,exchangeMs});
 const cards=(own,...list)=>({expertBytes:100,owner:{freeBytes:own*100,speed:500},cards:list});
@@ -18,15 +18,44 @@ function sample() {
   return batches;
 }
 
-test('the sample reader follows the layout and rejects damaged files',()=>{
-  const b=Buffer.alloc(16+16+4+12);
-  b.writeInt32LE(1,0);b.writeInt32LE(100,4);
-  b.writeInt32LE(0,16);b.writeInt32LE(7,20);b.writeInt32LE(2,24);b.writeInt32LE(1,28);
-  b.writeInt16LE(3,32);b.writeInt16LE(3,34);
-  [1,5,9,2,5,511].forEach((v,i)=>b.writeInt16LE(v,36+2*i));
-  assert.deepEqual(readBatches(b),[{block:3,rows:[[1,5,9],[2,5,511]]}]);
-  assert.throws(()=>readBatches(b.subarray(0,46)),/ends inside/);
-  assert.throws(()=>readBatches(Buffer.alloc(16,255)),/Invalid/);
+// A sample as the worker writes it. Records: [kind,value] or [0,position,phase,{block:[[ids]]}].
+function file(records,{runId='1'.repeat(32),modelSha256='a'.repeat(64),marked=true,layers=[]}={}) {
+  const i32=(...v)=>{const b=Buffer.alloc(4*v.length);v.forEach((x,i)=>b.writeInt32LE(x,4*i));return b;};
+  const i16=v=>{const b=Buffer.alloc(2*v.length);v.forEach((x,i)=>b.writeInt16LE(x,2*i));return b;};
+  const meta=Buffer.from(JSON.stringify({kind:'moenet-expert-rows-v2',model:'m',runId,modelSha256,marked,layers}));
+  return Buffer.concat([Buffer.from('MOEROWS2'),i32(meta.length),meta,...records.flatMap(([kind,value,phase=0,blocks={}])=>{
+    const list=Object.entries(blocks),rows=list[0]?.[1].length??0;
+    return [i32(kind,value,rows,list.length,phase),...list.map(([b,r])=>i16([Number(b),r[0].length,...r.flat()]))];
+  })]);
+}
+// In small pieces, as a pipe or a slow disk would deliver them.
+const parse=(b,blocks,piece=7)=>{
+  let at=0;
+  return readSample(to=>{const n=Math.min(piece,to.length,b.length-at);b.copy(to,0,at,at+n);at+=n;return n;},blocks);
+};
+
+test('the sample reader keeps streams and phases apart and refuses anything incomplete',()=>{
+  const body=[[1,2],[0,0,0,{3:[[1,5,9],[2,5,511]],4:[[1],[2]]}],[2,0],[1,0],[0,2,1,{3:[[7,8,9]],4:[[3]]}],[2,3]],good=[...body,[4,2]];
+  const all=parse(file(good));
+  assert.deepEqual([all.streams,all.meta.model,all.batches.length],[2,'m',4]);
+  assert.deepEqual(parse(file(good),[3]).batches,[{block:3,phase:'prefill',stream:1,rows:[[1,5,9],[2,5,511]]},{block:3,phase:'verify',stream:2,rows:[[7,8,9]]}]);
+  assert.deepEqual(parse(file(good),[3],1<<20),parse(file(good),[3],1));
+  // Without marks a stream starts at position 0.
+  assert.equal(parse(file([[0,0,0,{3:[[1]]}],[0,1,1,{3:[[1]]}],[0,0,0,{3:[[2]]}],[4,3]],{marked:false})).streams,2);
+  const bytes=file(good);
+  for(const [damaged,why] of [[file(body),/no last record/],[bytes.subarray(0,-3),/ends inside/],[file([...body.slice(0,2),[3,0],...good.slice(2)]),/missing/],
+    [file([...body,[4,3]]),/missing/],[file([...good,[1,0]]),/after the end/],[file([[0,0,0,{3:[[1]]}],[4,1]]),/outside/],[file([[1,0],[0,0,3,{3:[[1]]}],[4,1]]),/Invalid/],
+    [file([[1,0],[0,0,0,{3:[[512]]}],[4,1]]),/Invalid/],[file([[1,0],[0,0,0,{3:[[1,1]]}],[4,1]]),/Invalid/],[file([[5,0],[4,0]]),/Invalid/],
+    [Buffer.alloc(64),/older version/],[Buffer.alloc(3),/ends inside/]]) assert.throws(()=>parse(damaged),why);
+  const other=o=>parse(file(good,{runId:'2'.repeat(32),...o})),same=all.meta.modelSha256;
+  checkSamples([all],[other()],same);
+  assert.throws(()=>checkSamples([all],[parse(file(good))]),/another run/);
+  assert.throws(()=>checkSamples([all,other({modelSha256:'b'.repeat(64)})]),/different models/);
+  assert.throws(()=>checkSamples([all],[],'b'.repeat(64)),/--model/);
+  // Workers started by hand don't know the hash. Then the loaded tensors tell the models apart.
+  const loose=(n,fingerprint)=>parse(file(good,{runId:n.repeat(32),modelSha256:null,layers:[{block:3,fingerprint}]}));
+  checkSamples([loose('3','x')],[loose('4','x')]);
+  assert.throws(()=>checkSamples([loose('3','x')],[loose('4','y')]),/different models/);
 });
 
 test('rare experts go to the slowest card, companions of busy ones stay, the rest stays near',()=>{
@@ -96,13 +125,13 @@ test('the cheap goal matches trying every choice, keeps to the measured range an
     const table=[3,4,5].map(block=>[0,1].map(k=>Array.from({length:[12,16][k]+1},(_,n)=>price(block,k,n))));
     let low=Infinity;
     const walk=(i,left,ra,rb,ms)=>{
-      if(i===3) {if(left<=0) low=Math.min(low,ms);return;}
-      for(const [k,r] of [[0,ra],[1,rb]]) for(let n=0;n<=Math.min(r,table[i][k].length-1);n++) walk(i+1,left-n,ra-(k?0:n),rb-(k?n:0),ms+table[i][k][n]);
+      if(i===3) {if(!left) low=Math.min(low,ms);return;}
+      for(const [k,r] of [[0,ra],[1,rb]]) for(let n=0;n<=Math.min(r,left,table[i][k].length-1);n++) walk(i+1,left-n,ra-(k?0:n),rb-(k?n:0),ms+table[i][k][n]);
     };
     walk(0,lack,a,b,0);
     assert(Math.abs(got.ms-low)<1e-12,got.ms+' '+low);
     const total=k=>[3,4,5].reduce((n,z)=>n+on(got.where,k,z).length,0);
-    assert(total(0)<=a&&total(1)<=b&&total(0)+total(1)>=lack);
+    assert(total(0)<=a&&total(1)<=b&&total(0)+total(1)===lack);
   }
   assert.throws(()=>cheapest(batches,use,cards(38,card('hip/a','box',16,500,.1))),/measured "cost"/);
   assert.throws(()=>cheapest(batches,use,cards(2,priced(card('hip/a','box',99,500,.1),[[2,.1,.2],[12,.1,.2]]))),/do not fit/);
@@ -133,4 +162,47 @@ test('the default takes the rarest of few blocks, fast helpers first, slow ones 
   assert.equal(price(batches,crowd,cards(9,card('hip/x','box',N,500,.1))).unknown.length,1);
   assert.deepEqual([wholeBlocks(use,c),wholeBlocks(use,cards(N-5,is('hip/a','R9700',N))),wholeBlocks(use,cards(N-5,is('hip/a','R9700',N-1)))],[0,1,0]);
   for(const m of Object.values(measured)) assert(m.points.every(([,idle,trip])=>idle>=0&&trip>=idle)&&m.most<=m.points.at(-1)[0]);
+});
+
+// The cases of torrefaction's review of the first version.
+test('a split moves exactly what the owner lacks, with the remainder in one block, or nothing at all',()=>{
+  const batches=[3,4].map(block=>({block,rows:Array.from({length:4},()=>Array.from({length:10},(_,i)=>i))})),use=usage(batches);
+  const c=(lack,...rooms)=>cards(1024-lack,...rooms.map((n,i)=>({...card('hip/0000:0'+(i+1)+':00.0','box',n,500,.1),card:'R9700'})));
+  const sizes=p=>p.picks.map(x=>x.n).sort((a,b)=>b-a);
+  for(const step of [8,1]) {
+    assert.deepEqual(sizes(cheapest(batches,use,c(32,256),{step})),[32]);
+    const p=cheapest(batches,use,c(257,257),{step});
+    assert.equal(sizes(p).reduce((a,b)=>a+b,0),257);
+    assert.equal(p.picks.length,2);
+  }
+  // Nothing is lacking: no helper and no measured cost is needed.
+  assert.deepEqual([...cheapest(batches,use,cards(1024,card('x','box',0,1,0))).where.values()].map(w=>w.some(k=>k>=0)),[false,false]);
+  // More helpers make the steps larger, not the search endless.
+  const many=[...Array(12).keys()].map(block=>({block,rows:batches[0].rows})),big=usage(many),began=performance.now();
+  const wide=cheapest(many,big,{...c(0,512,512,512),owner:{freeBytes:(12*512-1000)*100,speed:500}},{work:1e6});
+  assert(wide.step>8&&wide.picks.reduce((n,x)=>n+x.n,0)===1000&&performance.now()-began<20000);
+  assert.throws(()=>cheapest(many,big,{...c(0,...Array(8).fill(512)),owner:{freeBytes:(12*512-1000)*100,speed:500}},{work:1e6}),/Too many helpers/);
+});
+
+test('fixed moves take the rarest, exactly as many as approved, and name them by a digest',()=>{
+  const u=usage(sample(),E),c=cards(0,card('hip/0000:01:00.0','box',E,500,.1),card('sycl/0000:02:00.0','box',E,175,.2),card('hip/net','lan',E,500,1));
+  const p=exactly(u,c,[{block:3,where:'hip/0000:01:00.0',experts:3},{block:3,where:'sycl/0000:02:00.0',experts:2}]);
+  const rarest=[...u.get(3).count.keys()].sort((a,b)=>u.get(3).count[a]-u.get(3).count[b]||b-a);
+  assert.deepEqual(on(p.where,1),rarest.slice(0,2).sort((a,b)=>a-b));
+  assert.deepEqual(on(p.where,0),rarest.slice(2,5).sort((a,b)=>a-b));
+  const [a,b]=mappings(p.where,c);
+  assert.match(a.digest,/^[a-f0-9]{64}$/);
+  assert.notEqual(a.digest,b.digest);
+  assert.equal(a.digest,expertSetDigest(3,a.helper,on(p.where,0)));
+  const move=(o={})=>[{block:3,where:'hip/0000:01:00.0',experts:3,...o}];
+  for(const bad of [move({block:9}),move({where:'hip/0000:09:00.0'}),move({where:'hip/net'}),move({experts:0}),move({experts:E+1}),move({experts:E}),[...move(),...move()]])
+    assert.throws(()=>exactly(u,c,bad));
+});
+
+test('a round costs the sum of the means of its blocks, whatever the number of samples',()=>{
+  const batches=[3,4].map(block=>({block,rows:[[0,1]]})),many=[...Array(100).fill(batches[0]),batches[1]];
+  const where=new Map([[3,new Int16Array(4).fill(0)],[4,new Int16Array(4).fill(-1)]]),c=cards(1,card('hip/a','box',4,500,1));
+  assert.equal(judge(many,where,c)[0].exchangeMsPerRound,1);
+  const phases=judge([{...batches[0],phase:'verify'},{...batches[1],phase:'prefill'}],where,c);
+  assert.deepEqual(phases.map(r=>[r.phase,r.rows,r.exchangeMsPerRound]),[['prefill',1,0],['verify',1,1]]);
 });

@@ -5,6 +5,8 @@ import {join} from 'node:path';
 import {tmpdir} from 'node:os';
 import {spawnSync} from 'node:child_process';
 import {fileURLToPath} from 'node:url';
+import {readSampleFile} from '../tools/expert-place.mjs';
+import {summarizeProfile} from '../tools/expert-profile.mjs';
 
 const win=process.platform==='win32';
 // Compiles a program against the recorder. Skips the test without a compiler.
@@ -485,4 +487,78 @@ int main() {
   const gap=JSON.parse(read('gap.json'));
   assert.ok(gap.droppedBatches>0);
   assert.deepEqual(gap.streams.map(s=>s.complete),[false,true]);
+});
+
+test('experts on a list count for the helper that holds them, and the sample tells when it is not whole',t=>{
+  const {run,cwd,read}=probe(t,String.raw`
+#include "expert-stats.hpp"
+#include <cassert>
+#include <cstdlib>
+using mnb::ExpertStats;
+template<class F> void fails(F f) {try {f();} catch(const std::runtime_error &) {return;} assert(false);}
+int main() {
+#ifdef _WIN32
+    _putenv_s("MNB_EXPERT_ROWS","1");
+#else
+    setenv("MNB_EXPERT_ROWS","1",1);
+#endif
+    const mnb::ExpertIdentity known{std::string(64,'a'),{}};
+    const std::vector<mnb::ExpertPlace> placed={{3,"hip",{5,500}},{3,"sycl",{7}},{4,"sycl",{0,1}}};
+    const auto open=[&](const std::string &name) {return std::make_unique<ExpertStats>(name,"mistral-5-flash-mxfp4","hip","gfx1201","matrix",0,true,-1,0,-1,7,true,true,known,placed);};
+    int32_t rows[20]={0,1,2,3,4,5,6,7,8,9, 500,20,21,22,23,24,25,26,27,28};
+    {
+        auto s=open("whole.json");
+        s->record(3,2,10,rows,-1,"warmup"); s->batch(2,1,0,"warmup",0);
+        s->stream_start(2);
+        s->record(3,2,10,rows,-1,"prefill"); s->record(5,2,10,rows,-1,"prefill"); s->batch(2,1,0,"prefill",0,2);
+        s->record(3,1,10,rows+10,-1,"verify"); s->record(5,1,10,rows,-1,"verify"); s->batch(1,1,0,"verify",2,2);
+        s->stream_end(3);
+        fails([&]{open("whole.json");}); // never writes into another run's files
+    }
+    {
+        std::fclose(std::fopen("taken.json.rows","wb"));
+        fails([&]{open("taken.json");});
+    }
+    {
+        auto s=open("stopped.json");
+        s->stream_start(0);
+        s->record(3,1,10,rows,-1,"inference"); s->batch(1,1,0,"inference",0);
+        s->flush();
+        s->abandon();
+    }
+    {
+        // More than the queue holds: whatever was left out, the sample says so.
+        auto s=open("dropped.json");
+        s->stream_start(0);
+        for(int i=0;i<20000;i++) {s->record(3,1,10,rows,-1,"inference"); s->batch(1,1,0,"inference",i);}
+    }
+    fails([&]{ExpertStats("x.json","m","hip","a","p",0,true,-1,0,-1,7,true,true,known,{{3,"hip",{5}},{3,"sycl",{5}}});});
+    fails([&]{ExpertStats("x.json","m","hip","a","p",0,true,-1,0,-1,7,true,true,known,{{3,"hip",{512}}});});
+    fails([&]{ExpertStats("x.json","m","hip","a","p",0,true,3,320,1,7,true,true,known,placed);});
+}
+`);
+  if(!run) return;
+  const {stderr}=run(),sample=name=>readSampleFile(join(cwd,name+'.rows')),p=JSON.parse(read('whole.json'));
+  const {placed,blocks}=summarizeProfile(p);
+  assert.deepEqual(placed.map(x=>[x.block,x.backend,x.experts]),[[3,'hip',[5,500]],[3,'sycl',[7]],[4,'sycl',[0,1]]]);
+  const block=(id,phase)=>p.blocks.find(b=>b.block===id&&b.phase===phase);
+  assert.deepEqual(block(3,'prefill').placed,[{selections:2,batches:1,rows:2},{selections:1,batches:1,rows:1}]);
+  assert.deepEqual([block(3,'prefill').helperSelections,block(3,'prefill').helperBatches,block(3,'prefill').helperRows],[3,1,2]);
+  assert.deepEqual(block(3,'verify').placed,[{selections:1,batches:1,rows:1},{selections:0,batches:0,rows:0}]);
+  assert.deepEqual([block(5,'prefill').helperSelections,block(5,'prefill').placed],[0,undefined]);
+  assert.deepEqual(blocks.find(b=>b.block===3&&b.phase==='prefill').devices.map(d=>[d.device,d.experts,d.selections]),[[0,509,17],['hip helper 1',2,2],['sycl helper 2',1,1]]);
+  for(const change of [b=>b.placed[0].selections++,b=>b.placed.pop(),b=>delete b.placed]) {
+    const wrong=structuredClone(p);
+    change(wrong.blocks.find(b=>b.block===3));
+    assert.throws(()=>summarizeProfile(wrong));
+  }
+  const s=sample('whole.json');
+  assert.deepEqual([s.meta.runId,s.meta.modelSha256,s.streams],[p.runId,'a'.repeat(64),1]);
+  assert.deepEqual(s.batches.map(b=>[b.block,b.phase,b.rows.length]),[[3,'prefill',2],[5,'prefill',2],[3,'verify',1],[5,'verify',1]]);
+  assert.deepEqual(s.batches[2].rows,[[500,20,21,22,23,24,25,26,27,28]]);
+  assert.throws(()=>sample('stopped.json'),/last record/);
+  if(JSON.parse(read('dropped.json')).droppedBatches) assert.throws(()=>sample('dropped.json'),/missing|last record/);
+  else assert.equal(sample('dropped.json').batches.length,20000);
+  assert.match(stderr,/ROWS_INCOMPLETE/);
+  if(!win) assert.equal(statSync(join(cwd,'whole.json.rows')).mode&0o777,0o600);
 });

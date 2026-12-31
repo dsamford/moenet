@@ -16,13 +16,13 @@ route SHA256
 ```
 
 * Set `MOENET_EXPERT_OVERLAP=1` as well. Owner and helper then compute at the same time.
-* `MOENET_EXPERT_TIMES=1` prints the parts of every exchange of a worker that you start yourself.
+* `MOENET_EXPERT_TIMES=1` prints the parts of every exchange. The launcher passes it on to the owner of an approved list only.
 
 ### With the launcher
 
 The route decides which card gives up experts of which block, how many, and to which card. The list only says which ones. `model` is the SHA-256 of the Flash manifest. `route` is the number that the launcher prints for this machine, as `Expert route on SITE SHA256`. It covers the model, the context, the layers of every card, the moves and the PCI addresses of this machine's cards, but no free memory or times.
 
-The launcher compares the whole list with the approved moves before it starts any worker: one line per move and nothing else. It passes the owner's line on in `MOENET_EXPERT_ADMISSION`. The worker compares that with the file and with its own card before it opens any device. After a change of cards, layers or context the list needs a new `route`, and should be chosen again.
+The launcher compares the whole list with the approved moves before it starts any worker: one line per move and nothing else. It passes the owner's line on in `MOENET_EXPERT_ADMISSION`. The worker compares that with the file and with its own card before it opens any device. The worker then reports the bytes of the experts that it handed over, and separately everything the helper card allocated. The first must equal the approved move. The second counts against the card's budget: address tables, work buffers and all. After a change of cards, layers or context the list needs a new `route`, and should be chosen again.
 
 A route can move experts only between two HIP cards of the same architecture, to one helper per card, and only from the owner's last routed block. **Arc helpers, several helpers and several split blocks per owner therefore work standalone only.**
 
@@ -32,11 +32,22 @@ Start `moenet-segment-native` yourself with `MOENET_EXPERT_STANDALONE=1`. It ign
 
 ## Choose the experts
 
-Record which experts your prompts use. Set `MOENET_EXPERT_PROFILE` and `MOENET_EXPERT_ROWS=1`. The worker then writes every selection in order to a `.rows` file beside its profile. The file stays on this machine. It says something about the prompts, so treat it like them.
+Record which experts your prompts use. Set `MOENET_EXPERT_PROFILE` and `MOENET_EXPERT_ROWS=1`. The worker then writes every selection in order to a `.rows` file beside its profile, without the warm-up. The file names the model and the run, and nobody else can read it. It stays on this machine. It says something about the prompts, so treat it like them.
+
+For a route that the launcher approved, give one `--move` for each of its moves. The tool then takes exactly that many experts, the rarest, and prints a digest of every set:
 
 ```sh
-node tools/expert-place.mjs SAMPLE.rows --cards CARDS.json --holdout OTHER.rows --blocks 29,30 --out LIST --model SHA256 --route SHA256
+node tools/expert-place.mjs SAMPLE.rows --holdout OTHER.rows --cards CARDS.json --blocks 9 \
+  --move 9:hip/0000:03:00.0:128 --model SHA256 --route SHA256 --out LIST
 ```
+
+Without `--move` the tool chooses blocks, helpers and numbers itself, for standalone workers or to prepare a route:
+
+```sh
+node tools/expert-place.mjs SAMPLE.rows --holdout OTHER.rows --cards CARDS.json --blocks 29,30 --out LIST
+```
+
+`--holdout` judges the choice by another run of the same model. The tool refuses the same run twice, samples of different models, and samples with gaps or without their end. `--phase` limits everything to prompts (`prefill`) or answers (`verify`).
 
 `CARDS.json` holds the memory each card has for experts of these blocks. `card` selects a built-in measured cost. `cost` replaces it with your own.
 
@@ -47,7 +58,7 @@ node tools/expert-place.mjs SAMPLE.rows --cards CARDS.json --holdout OTHER.rows 
 
 | Goal | Rule |
 | --- | --- |
-| `cheap` (default) | Whole blocks first: the tool says so while a helper has room for one. For the rest the rarest experts of as few blocks as possible. An R9700 or B70 takes up to 256 experts of a block, a B60 or B50 up to 128. |
+| `cheap` (default) | Nothing moves if the owner has room. Whole blocks come first: while a helper has room for one, the tool says so and stops, unless you add `--split-anyway`. For the rest exactly as many as are lacking, the rarest experts of as few blocks as possible. An R9700 or B70 takes up to 256 experts of a block, a B60 or B50 up to 128. |
 | `near` | The rarest experts go to the slowest card, except those often used with frequent ones. The rest stays as near as possible. |
 | `balance` | Experts that are used together go to different cards. |
 

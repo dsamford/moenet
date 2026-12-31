@@ -52,7 +52,7 @@ function demand(used,slots,mean,top) {
 
 export function summarizeProfile(p,top=5) {
   check(nat(top)&&top>=1&&top<=64&&p?.kind==='moenet-expert-stats-v1');
-  const {model,backend,arch,path,device,overlap,helper}=p;
+  const {model,backend,arch,path,device,overlap,helper,placed}=p;
   check([model,backend,arch,path].every(label)&&nat(device)&&typeof overlap==='boolean');
   const header={model,backend,arch,path,device,overlap,...status(p)};
   // Recording can stop before even one batch, or midway through a group.
@@ -73,6 +73,18 @@ export function summarizeProfile(p,top=5) {
   const experts=synthetic?(topK===4?96:24):512,pairsPerRow=topK*(topK-1)/2;
   if(helper!==undefined) check(nat(helper?.block)&&helper.block<64&&nat(helper.device)&&helper.device!==device&&
     nat(helper.firstExpert)&&helper.firstExpert>0&&helper.firstExpert<experts);
+  // An expert list instead of a suffix: which experts each helper of a block holds.
+  const lists=new Map();
+  if(placed!==undefined) {
+    check(helper===undefined&&Array.isArray(placed)&&placed.length>0);
+    for(const x of placed) {
+      check(nat(x?.block)&&x.block<64&&label(x.backend)&&Array.isArray(x.experts)&&x.experts.length>0&&
+        x.experts.every((e,i)=>nat(e)&&e<experts&&(!i||e>x.experts[i-1])));
+      if(!lists.has(x.block)) lists.set(x.block,[]);
+      check(!lists.get(x.block).some(o=>o.experts.some(e=>x.experts.includes(e))));
+      lists.get(x.block).push(x);
+    }
+  }
   const shapes=new Map(),groups=new Map();
   for(const {phase,rows,count,rolledBackRows,decodeMs} of p.batches) {
     const key=phase+'/'+rows;
@@ -87,17 +99,20 @@ export function summarizeProfile(p,top=5) {
       distinctExpertSum<=Math.min(selections,count*experts));
     check(Array.isArray(activationCounts)&&activationCounts.length===512&&activationCounts.every((n,i)=>nat(n)&&n<=(i<experts?rows*count:0))&&
       activationCounts.reduce((a,n)=>a+n,0)===selections);
-    const start=helper?.block===block?helper.firstExpert:experts;
-    check(activationCounts.slice(start).reduce((a,n)=>a+n,0)===helperSelections&&nat(helperRows)&&
-      helperBatches<=helperRows&&helperRows<=helperBatches*rows&&helperRows<=helperSelections&&
-      helperSelections<=helperRows*Math.min(topK,experts-start));
+    const start=helper?.block===block?helper.firstExpert:experts,list=lists.get(block);
+    const delegated=(n,batches,rowCount,ids)=>check(ids.reduce((a,e)=>a+activationCounts[e],0)===n&&nat(rowCount)&&nat(batches)&&
+      batches<=rowCount&&rowCount<=batches*rows&&rowCount<=n&&n<=rowCount*Math.min(topK,ids.length));
+    delegated(helperSelections,helperBatches,helperRows,list?list.flatMap(x=>x.experts):Array.from({length:experts-start},(_,i)=>start+i));
+    check(list?Array.isArray(b.placed)&&b.placed.length===list.length:b.placed===undefined);
+    if(list) for(const [i,x] of list.entries()) delegated(b.placed[i]?.selections,b.placed[i]?.batches,b.placed[i]?.rows,x.experts);
     const key=block+'/'+phase;
     if(!groups.has(key)) groups.set(key,{block,phase,counts:new Float64Array(512),selections:0,widths:[]});
     const g=groups.get(key);
     check(!g.widths.some(x=>x.rows===rows));
     g.selections+=selections;
     for(let i=0;i<512;i++) g.counts[i]+=activationCounts[i];
-    g.widths.push({rows,count,...intervals(b,overlap),meanDistinct:distinctExpertSum/count,helperBatches,helperSelections,helperRows});
+    g.widths.push({rows,count,...intervals(b,overlap),meanDistinct:distinctExpertSum/count,helperBatches,helperSelections,helperRows,
+      ...(list&&{placed:b.placed.map(({selections,batches,rows})=>({selections,batches,rows}))})});
   }
   for(const {block,phase,pairs,distinctPairs,top:list} of coactivations) {
     const g=groups.get(block+'/'+phase);
@@ -130,11 +145,16 @@ export function summarizeProfile(p,top=5) {
     check((!coactivations.length||strongest)&&nat(selections));
     const used=Array.from(counts,(n,id)=>[id,n]).filter(([,n])=>n>0).sort((a,b)=>b[1]-a[1]||a[0]-b[0]);
     const mean=selections/experts,first=helper?.block===block?helper.firstExpert:experts;
-    const owner=id=>id<first?device:helper.device;
+    const list=lists.get(block)??[],where=new Map(list.flatMap((x,i)=>x.experts.map(e=>[e,x.backend+' helper '+(i+1)])));
+    const owner=id=>where.get(id)??(id<first?device:helper.device);
     const range=(lo,hi)=>({device:owner(lo),firstExpert:lo,lastExpert:hi-1,
       ...demand(used.filter(([id])=>id>=lo&&id<hi),hi-lo,mean,top)});
-    const devices=[range(0,first)];
-    if(first<experts) devices.push(range(first,experts));
+    // Listed experts are no range. Then every device gives their number instead.
+    const devices=list.length?[device,...list.map((x,i)=>x.backend+' helper '+(i+1))].map((at,i)=>{
+      const n=i?list[i-1].experts.length:experts-where.size;
+      return {device:at,experts:n,...demand(used.filter(([id])=>owner(id)===at),n,mean,top)};
+    }):[range(0,first)];
+    if(!list.length&&first<experts) devices.push(range(first,experts));
     if(coactivation) coactivation.top=strongest.map(([a,b,count])=>({experts:[a,b],devices:[owner(a),owner(b)],count,
       // Jaccard similarity across observed rows, including speculative rows.
       jaccard:count/(counts[a]+counts[b]-count)}));
@@ -142,6 +162,7 @@ export function summarizeProfile(p,top=5) {
       widths:widths.sort((a,b)=>a.rows-b.rows)};
   });
   return {...header,experts,topK,...(helper&&{helper:{device:helper.device,block:helper.block,firstExpert:helper.firstExpert}}),
+    ...(placed&&{placed:placed.map(({block,backend,experts})=>({block,backend,experts}))}),
     batches:[...shapes.values()],blocks};
 }
 
@@ -159,7 +180,7 @@ export function renderProfile(p) {
       '  mean/expert '+b.meanSelections.toFixed(3)+'  hot (>=2x mean) '+b.hot+'  cold (>0 to half mean) '+b.cold+'  unused '+b.unused,
       '  Most used  '+ranking(b.mostUsed),'  Coldest observed  '+ranking(b.coldest));
     if(b.meanSelections<2) lines.push('  Too few observations to classify any selected expert as cold.');
-    if(b.devices.length>1) for(const d of b.devices) lines.push('  GPU '+d.device+'  experts '+d.firstExpert+'-'+d.lastExpert+
+    if(b.devices.length>1) for(const d of b.devices) lines.push('  GPU '+d.device+'  experts '+(d.experts??d.firstExpert+'-'+d.lastExpert)+
       '  selections '+d.selections+'  hot '+d.hot+'  cold '+d.cold+'  unused '+d.unused+
       '  most used '+ranking(d.mostUsed)+'  coldest '+ranking(d.coldest));
     if(!co) lines.push('  Same-row pairs unavailable');
@@ -169,7 +190,8 @@ export function renderProfile(p) {
     for(const w of b.widths) lines.push('  '+w.rows+' rows  routed ms (mean/p50/p95) '+times(w.routedMs)+
       (w.mainMs?'  main ms '+times(w.mainMs)+'  overlap ms '+times(w.overlapMs):'')+
       '  distinct/batch '+w.meanDistinct.toFixed(2)+(p.helper?.block===b.block?'  helper GPU '+p.helper.device+
-        '  calls '+w.helperBatches+'/'+w.count+'  rows '+w.helperRows+'  products '+w.helperSelections:''));
+        '  calls '+w.helperBatches+'/'+w.count+'  rows '+w.helperRows+'  products '+w.helperSelections:'')+
+      (w.placed??[]).map((x,i)=>'  helper '+(i+1)+' calls '+x.batches+'/'+w.count+'  rows '+x.rows+'  products '+x.selections).join(''));
   }
   return lines.join('\n');
 }
