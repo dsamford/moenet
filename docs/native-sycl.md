@@ -155,7 +155,8 @@ The backend takes up to 2,048 rows per batch, for prompts. A row's result and st
   for the update. *Staged* keeps the state in registers for the whole batch and reads its inputs through local memory, 16 rows at a
   time. It needs a key width of 128, 3 update steps, a multiple of 32 values, sub-groups of 16 and about 39 KB of local memory. Every
   other shape or device gets *plain*. The two agree within rounding, not bit for bit. `profile=1` names the one that ran, and
-  `recurrent=staged` fails where that kernel doesn't fit. No card has run *staged* yet.
+  `recurrent=staged` fails where that kernel doesn't fit. On an Arc Pro B60, two routed blocks with recurrent layers took 8% less time
+  with *staged* at 5 rows, 11% at 16 and 41% at 1,024.
 
 A block with experts on a second card still takes at most 16 rows.
 
