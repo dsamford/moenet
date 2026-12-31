@@ -670,6 +670,11 @@ struct mnb_segment {
         codes = scratch.get<uint32_t>(code_bytes / 4, "codes");
         scales = floats(code_bytes / B, "scales");
         if (any_moe) {
+            // A short final expert run can read a full tile past the active
+            // rows. The scratch stride varies with the batch, so initialize
+            // both buffers once at load time. Only active results are stored.
+            q().fill(codes, 0u, code_bytes / 4);
+            q().fill(scales, 0.0f, code_bytes / B);
             logits = floats(R * up(d.experts, B), "scratch");
             pick = scratch.get<uint32_t>(R * d.experts, "scratch");
             gate_p = floats(R * d.experts, "scratch");

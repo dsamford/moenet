@@ -156,7 +156,8 @@ template <int N> ESIMD_INLINE es::simd<float, N> expert_scales(const uint8_t *p)
     es::simd<uint8_t, N> e8 = packed.template bit_cast_view<uint8_t>();
     es::simd<uint32_t, N> e = es::convert<uint32_t>(e8);
     es::simd<uint32_t, N> bits = (e - 1u) << 23;
-    bits.merge(es::simd<uint32_t, N>(0x200000u) << e, e < 2u);  // subnormal scales
+    // Every lane shifts before the merge, including normal exponents above 31.
+    bits.merge(es::simd<uint32_t, N>(0x200000u) << (e & 1u), e < 2u);  // subnormal scales
     es::simd<float, N> f = bits.template bit_cast_view<float>();
     return f;
 }
