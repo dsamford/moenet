@@ -396,7 +396,7 @@ void serve(const mnb::Session &s,const mnb_segment_desc &d,int first,int next,in
     // clock, which the parent reads as well.
     const bool trace=env("MOENET_HOP_TRACE")=="1";
     const auto now=[&] {
-        return trace?static_cast<long long>(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch()).count()):0;
+        return trace || timing?static_cast<long long>(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch()).count()):0;
     };
     // A stop of the whole site can end the next worker first. Nobody waits for the batch then.
     // Any other error ends this worker as an error, stop or not.
@@ -411,7 +411,7 @@ void serve(const mnb::Session &s,const mnb_segment_desc &d,int first,int next,in
     uint32_t last=0;
     int end=0,previous=0;
     // Room for the batch being computed and the next one.
-    Input input(handoff,first,capacity,rows_limit,width,marks,most>rows_limit?2*size_t(most/rows_limit):1,trace);
+    Input input(handoff,first,capacity,rows_limit,width,marks,most>rows_limit?2*size_t(most/rows_limit):1,trace || timing);
     for(bool open=true;open;) {
         const auto run=input.next(most);
         if(run.empty()) break;
@@ -452,6 +452,7 @@ void serve(const mnb::Session &s,const mnb_segment_desc &d,int first,int next,in
         else if(seed) s.ok(s.lib.segment_seek(s.seg,uint32_t(pos)));
         else if(back) s.ok(s.lib.segment_rollback(s.seg,uint32_t(pos)));
         const auto decode_start=stats?std::chrono::steady_clock::now():start;
+        const long long called=now();
         s.decode(uint32_t(pos),uint32_t(rows),head.in,out.data());
         const long long decoded=now();
         const double decode_ms=stats?std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-decode_start).count():0;
@@ -464,7 +465,11 @@ void serve(const mnb::Session &s,const mnb_segment_desc &d,int first,int next,in
             require(finite(out.data(),size_t(rows)*row_values),"invalid segment output");
         }
         const double ms=std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-start).count();
-        if(timing && run.size()>1) std::fprintf(stderr,"MOENET_GPU_JOINED %u %zu %d %.3f\n",head.h[1],run.size(),rows,ms);
+        // One line per run of the card, before those of its frames: ID (the first frame's sequence number), frames, rows,
+        // ms as in the frames' lines, ms of the backend's decode call, ms spent waiting for more frames, and ms the
+        // first frame had been here, because the card was busy. Nothing waits for more frames today.
+        if(timing && most>rows_limit) std::fprintf(stderr,"MOENET_GPU_BATCH %u %zu %d %.3f %.3f %.3f %.3f\n",
+            head.h[1],run.size(),rows,ms,double(decoded-called)*1e-6,0.0,double(std::max(0ll,started-head.at[1]))*1e-6);
         // One reply per frame, in order, as if each had been computed alone.
         for(size_t i=0;i<run.size() && open;i++) {
             const auto &f=run[i];

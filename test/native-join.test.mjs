@@ -115,9 +115,16 @@ test('A native worker joins waiting prompt frames and answers every frame separa
     assert.equal(Math.max(...sizes.map(x=>x[1])),most);
     assert.deepEqual(sizes.at(-1),[992,8]); // the last odd frame runs alone
     assert.equal([...r.text.matchAll(/^MOENET_GPU_SEGMENT /gm)].length,63);
-    const joined=[...r.text.matchAll(/^MOENET_GPU_JOINED \d+ (\d+) (\d+) /gm)];
-    assert.equal(joined.length>0,most>16);
-    for(const m of joined) assert.equal(Number(m[2]),16*Number(m[1]));
+    // One line per run of the card: its frames and rows, and no deliberate wait
+    const runs=[...r.text.matchAll(/^MOENET_GPU_BATCH (\d+) (\d+) (\d+) ([\d.]+) ([\d.]+) 0\.000 ([\d.]+)$/gm)].map(m=>m.slice(1).map(Number));
+    assert.equal(runs.length,most>16?sizes.length:0);
+    let frame=1;
+    for(const [i,[id,count,rows,ms,decode]] of runs.entries()) {
+      assert.deepEqual([id,rows],[frame,sizes[i][1]]);
+      assert.equal(count,Math.ceil(rows/16));
+      assert.ok(decode<=ms);
+      frame+=count;
+    }
   }
 });
 
