@@ -309,6 +309,8 @@ void serve(const mnb::Session &s,const mnb_segment_desc &d,int first,int next,in
         const auto decode_start=stats?std::chrono::steady_clock::now():start;
         try {s.decode(uint32_t(pos),uint32_t(rows),in.data(),out.data());}
         catch(const std::exception &) {
+            // SIGTERM can also close the input inside the message. The batch has no reply then.
+            if(stopping && border_here && border_here->ended()) break;
             if(border_here && !border_here->error().empty()) throw std::runtime_error(border_here->error());
             throw;
         }
@@ -594,7 +596,7 @@ int run(int argc,char **argv) {
     if(bordered) require(path==lib->path(s.dev),"border layer path mismatch");
     if(!border_first.empty()) border_next=std::make_unique<mnb::border::First>(s,d,last,next_part);
     if(!border_second.empty()) border_here=std::make_unique<mnb::border::Second>(s,d,first,here_part,placed,helpers.at,[](void *to,size_t bytes) {
-        require(std::fread(to,1,bytes,stdin)==bytes,"border message missing");
+        return std::fread(to,1,bytes,stdin)==bytes;
     });
     mnb::ExpertIdentity identity;
     if(!stats_file.empty()) {

@@ -131,17 +131,17 @@ public:
     }
 };
 
-// The segment begins with the block. `read` fills exactly the bytes asked for, or throws.
+// The segment begins with the block. `read` fills exactly the bytes asked for, or returns false.
 class Second {
     const mnb_segment_desc d;
     const Share part;
     const Shape form;
-    std::function<void(void *,size_t)> read;
+    std::function<bool(void *,size_t)> read;
     Receiver in;
     Joined joined;
     std::vector<uint8_t> bytes;
     uint32_t warm=0;
-    bool warming=true;
+    bool warming=true,cut=false;
 
     // The kernels start up without a message, so they get a valid one from here.
     void make_up(uint32_t rows) {
@@ -157,15 +157,19 @@ class Second {
         const auto m=pack(form,b,ALL,ids.data(),weights.data(),places,products.data());
         in.accept(m.data(),m.size());
     }
+    void fill(void *to,size_t n) {
+        cut=!read(to,n);
+        need(!cut,"border message missing");
+    }
     void take() {
         if(in.has_products()) return;
         const auto t=std::chrono::steady_clock::now();
         bytes.resize(header);
-        read(bytes.data(),header);
+        fill(bytes.data(),header);
         const size_t more=get<uint32_t>(bytes.data(),4);
         need(!std::memcmp(bytes.data(),"MBL1",4) && more<=largest(form)-header,"not a border message");
         bytes.resize(header+more);
-        read(bytes.data()+header,more);
+        fill(bytes.data()+header,more);
         in.accept(bytes.data(),bytes.size());
         wait_ms=since(t);
     }
@@ -178,7 +182,7 @@ public:
     double wait_ms=0; // reading and checking the message, with the wait for it
 
     // Before any upload. `near` are helpers of this machine for the same block, already open.
-    Second(const Session &s,const mnb_segment_desc &desc,int first,const Share &share,const std::vector<Placed> &placed,Helpers &near,std::function<void(void *,size_t)> source):
+    Second(const Session &s,const mnb_segment_desc &desc,int first,const Share &share,const std::vector<Placed> &placed,Helpers &near,std::function<bool(void *,size_t)> source):
         d(desc),part(share),form(shape(share,desc)),read(std::move(source)),in(form,part.ids) {
         need(s.lib.has_border(),"this backend cannot be the second machine");
         need(part.block==first && d.n_layers && d.layers[0].block==first && d.layers[0].ffn==MNB_FFN_ROUTED,"the segment does not begin with the block");
@@ -211,6 +215,7 @@ public:
     }
     void done() const {need(in.has_products(),"the block did not take its message");}
     const std::string &error() const {return joined.error;}
+    bool ended() const {return cut;} // the input ended before the message was complete
 };
 } // namespace border
 } // namespace mnb
