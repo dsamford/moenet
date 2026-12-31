@@ -1016,6 +1016,7 @@ struct Check {
             const auto f=mnb::query(*lib,i);
             std::printf("%s device %d%s: %s, %s, driver %s, %.1f GB, paths %s\n",o.backend.c_str(),i,i==o.device?" (used)":"",
                 f.name,f.arch,*f.driver?f.driver:"unknown",double(f.memory_total)/1e9,f.paths);
+            for(const auto &m: mnb::missing(*lib,i,f.paths)) std::printf("  path %s is NOT offered: %s\n",m.path.c_str(),m.why.c_str());
         }
         const auto info=mnb::query(*lib,o.device);
         if(o.flash) {
@@ -1101,9 +1102,9 @@ struct Check {
         const bool emulated=fp4 && path.size()>decoded.size() && !path.compare(path.size()-decoded.size(),decoded.size(),decoded);
         const std::string reference=!fp4?"":emulated?path:path+decoded;
         mnb::Session dev(*lib,o.device,path.c_str(),0);
+        const std::string note=fp4 || o.backend=="metal"?lib->last_error(dev.dev):"";
+        if(!note.empty()) std::printf("  %s\n",note.c_str());
         if(fp4) {
-            const std::string note=lib->last_error(dev.dev);
-            if(!note.empty()) std::printf("  %s\n",note.c_str());
             if(emulated) std::printf("  FP4 IS EMULATED HERE, FOR CHECKING ONLY. The speed means nothing.\n");
             std::printf("  reference: 4-bit expert inputs decoded on the CPU (%s), NOT the int8 reference\n",reference.c_str());
         }
