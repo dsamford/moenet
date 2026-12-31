@@ -172,7 +172,7 @@ export function matchNative(choice,vulkan,inventory) {
     return {id,backend,path,experts,arch,driver,index,pci,slots:slots.join(','),
       ...(backend==='hip'&&native[0].nanoExpertSplit===true&&{nanoExpertSplit:true}),
       ...(backend!=='metal'&&experts==='int8'&&native[0].expertPoolV1===true&&
-        {expertPoolV1:true,expertAdmissionV2:native[0].expertAdmissionV2===true})};
+        {expertPoolV1:true,expertAdmissionV2:native[0].expertAdmissionV2===true,...(native[0].borderV1===true&&{borderV1:true})})};
   });
 }
 

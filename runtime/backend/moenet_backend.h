@@ -291,6 +291,41 @@ typedef int (*mnb_place_experts_v1_fn)(mnb_segment *,int32_t block,const int32_t
 typedef struct mnb_place_times {int32_t block; uint32_t rows; double send_ms, experts_ms, wait_ms;} mnb_place_times;
 typedef int (*mnb_place_times_v1_fn)(mnb_segment *,mnb_place_times *,uint32_t count);
 
+/* Optional: a border layer, one routed block shared by two machines. The second
+ * one owns it: mixer, state, rollback, shared expert, sum, and the experts it
+ * keeps. The first one holds other experts of the block. It sends the usual
+ * residuals of its last block, the router's choice and its experts' products.
+ *
+ * The router and the experts read the residuals BEFORE the block's mixer
+ * changes them, so the first machine needs no state for the block.
+ *
+ * First machine:
+ *  bind    before upload. `block` follows the segment's last one. The segment
+ *          then also takes these tensors of it: hc_moe_read.weight,
+ *          ffn_pre_exp_norm.weight, ffn_gate_inp.weight, exp_probs_b.bias and
+ *          ffn_latent_down.weight. The experts go into pools (mnb_pool_*).
+ *  route   after a decode, with its rows. frame NULL: from that decode's exact
+ *          result. Otherwise from these residuals [rows, E*S], for a frame that
+ *          the second machine gets in a compressed form. Returns ids and weights
+ *          [rows][used], ids ascending in every row, and the experts' inputs
+ *          [rows][latent]. Changes no state. Not allowed after a rollback, reset
+ *          or seek until the next decode.
+ * Second machine:
+ *  choice  before upload. The block does not run its router. Once per decode it
+ *          calls the host, which fills ids and weights as route returns them. The
+ *          backend refuses ids that are out of range or not ascending, and
+ *          weights that are negative or not finite. A nonzero return fails the
+ *          decode. The mixer may already have started, so the state is lost.
+ *          mnb_segment_warm may run decodes of its own and then calls the host as
+ *          well: any valid choice will do.
+ *  The products of the first machine arrive through mnb_place_experts_v1.
+ * One segment can be the second machine at its first block and the first one
+ * behind its last block. */
+typedef int (*mnb_border_bind_v1_fn)(mnb_segment *,int32_t block);
+typedef int (*mnb_border_route_v1_fn)(mnb_segment *,uint32_t rows,const float *frame,int32_t *ids,float *weights,float *latent);
+typedef int (*mnb_choice_fn)(void *context,int32_t block,uint32_t rows,int32_t *ids,float *weights);
+typedef int (*mnb_border_choice_v1_fn)(mnb_segment *,int32_t block,mnb_choice_fn,void *context);
+
 /* Optional mnb_expert_read_v2. A NULL sink enables collection after
  * backend warm-up. Otherwise call once after a synchronous decode. IDs
  * remain owned by the backend and are valid only within the callback.

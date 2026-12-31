@@ -63,11 +63,12 @@ export function writePrivateDocument(file,model,value) {
 // The part of a route that every site may see:
 // {version:1,modelSha256,inexact?,layers:[["site/Vulkan0",routed layers],...],
 //  moves:[{site,from,to,layer,experts,set},...]}
-// `to` is a card of `site`. A helper in another machine would need a new version that names
-// its site. The digest covers neither machine nor card, so it would stay the same, and the
-// two machines could share one key for their pair.
+// `to` is a card of `site`. Version 2, for Flash, also has moves with `toSite`: `to` is then the last card of
+// the machine right before, and `layer` the first of `from`, the two halves of a border layer.
+// `padding` belongs to such a move only: 'bucket16', also without it, or 'none'.
+// The digest covers neither machine nor card, so both machines keep the set with the same key.
 export function validatePrivateRoute(route,model,modelSha256) {
-  need(only(route,['version','modelSha256','inexact','layers','moves'])&&route.version===1&&
+  need(only(route,['version','modelSha256','inexact','layers','moves'])&&(route.version===1||(route.version===2&&model==='flash'))&&
     (route.inexact===undefined||typeof route.inexact==='boolean'),'unknown route format');
   need(text(hex,route.modelSha256)&&(modelSha256===undefined||route.modelSha256===modelSha256),'the route was made for another model');
   const {layers,moves}=route,last=layersOf[model],range=new Map(),bank=new Map(),used=new Set();
@@ -80,22 +81,33 @@ export function validatePrivateRoute(route,model,modelSha256) {
     range.set(l[0],[end+1,end+=l[1]]);
   }
   need(end===last,'the layers of the route add up to '+end+', not '+last);
+  let borders=0;
   // No sets at all is a valid choice too: whole layers, still checked and fixed by this route.
   need(Array.isArray(moves)&&moves.length<=maxMoves,'the route needs at most '+maxMoves+' sets');
   for(const m of moves) {
     // Nothing else may travel. In particular this refuses `ids`.
-    need(only(m,['site','from','to','layer','experts','set'])&&text(name,m.site)&&text(device,m.from)&&text(device,m.to)&&m.from!==m.to&&
+    const far=route.version===2&&m?.toSite!==undefined,helper=far?m.toSite+'/'+m.to:m?.to;
+    need(only(m,['site','from','to','layer','experts','set',...(far?['toSite','padding']:[])])&&text(name,m.site)&&text(device,m.from)&&text(device,m.to)&&
+      (far?text(name,m.toSite)&&m.toSite!==m.site&&(m.padding===undefined||m.padding==='bucket16'||m.padding==='none'):m.from!==m.to)&&
       count(m.layer,last)&&count(m.experts,most)&&text(hex,m.set),'the route holds an invalid set');
     const own=range.get(m.site+'/'+m.from);
-    need(own&&range.has(m.site+'/'+m.to),'a set names a card outside the route');
+    need(own&&range.has(far?helper:m.site+'/'+m.to),'a set names a card outside the route');
     need(m.layer>=own[0]&&m.layer<=own[1],m.site+'/'+m.from+' does not own layer '+m.layer);
+    if(far) {
+      const other=range.get(helper);
+      need(m.layer===own[0]&&other[1]===m.layer-1,'layer '+m.layer+' does not lie between '+helper+' and '+m.site+'/'+m.from);
+      need(other[0]>1,'the coordinator cannot share a layer with the next machine yet');
+      borders++;
+    }
     const b=bank.get(m.layer)??{experts:0,helpers:new Set()};
-    need(!b.helpers.has(m.to),'layer '+m.layer+' names a helper twice');
+    need(!b.helpers.has(helper),'layer '+m.layer+' names a helper twice');
     need(!used.has(m.set),'a set is named twice');
-    b.helpers.add(m.to);used.add(m.set);
+    b.helpers.add(helper);used.add(m.set);
     need((b.experts+=m.experts)<=most,'the owner of layer '+m.layer+' keeps too few experts');
     bank.set(m.layer,b);
   }
+  // One format per meaning, so an ordinary route keeps its version and its fingerprint.
+  need(route.version===1||borders,'version 2 needs a layer between two machines');
   need(Buffer.byteLength(JSON.stringify(route))<=maxRecord,'the route is longer than '+maxRecord+' bytes');
   return route;
 }
@@ -126,6 +138,21 @@ export function localMoves(plan,site,model,modelSha256,{source=process.env}={}) 
   if(!hasPrivate(plan,site)) return plan;
   need(!source.MOENET_EXPERT_PLACEMENT,'MOENET_EXPERT_PLACEMENT cannot be combined with a private route');
   return fillPrivate(plan,site,readPrivateList(source.MOENET_EXPERT_PRIVATE,model,modelSha256));
+}
+
+// Border layers of this site, on either side: routed layer -> numbers. Both machines hold the set.
+export function localBorders(plan,site,model,modelSha256,{source=process.env}={}) {
+  const own=(plan.borders??[]).filter(b=>b.site===site||b.toSite===site);
+  if(!own.length) return new Map();
+  need(!source.MOENET_EXPERT_PLACEMENT,'MOENET_EXPERT_PLACEMENT cannot be combined with a private route');
+  const sets=readPrivateList(source.MOENET_EXPERT_PRIVATE,model,modelSha256);
+  const near=fillPrivate({...plan,expertMoves:plan.expertMoves??[]},site,sets).expertMoves.filter(m=>m.site===site);
+  return new Map(own.map(b=>{
+    // The same rules as for a set inside one machine, with the same words.
+    const [{ids}]=fillPrivate({expertMoves:[{site,layer:b.layer,experts:b.experts,set:b.set}]},site,sets).expertMoves;
+    need(!near.some(m=>m.layer===b.layer&&m.ids.some(id=>ids.includes(id))),'two sets of layer '+b.layer+' share an expert');
+    return [b.layer,ids];
+  }));
 }
 
 // Counts per expert would tell the coordinator what the digest hides.

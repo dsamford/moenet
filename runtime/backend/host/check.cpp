@@ -6,6 +6,7 @@
 #include "library.hpp"
 #include "expert-stats.hpp"
 #include "expert-pool.hpp"
+#include "border-check.hpp"
 #include <chrono>
 #include <cmath>
 #include <cstdio>
@@ -134,7 +135,7 @@ struct Options {
     std::string backend="cpu",path,input,dump,options;
     std::vector<std::string> gguf;
     int device=0,first=-1,last=-1,rows=16,total=256,threads=0;
-    bool full=true,speed=true,segment_only=false,layer_time=false,flash=false,check_stats=false,check_pool=false;
+    bool full=true,speed=true,segment_only=false,layer_time=false,flash=false,check_stats=false,check_pool=false,check_border=false;
 };
 
 struct Check {
@@ -203,13 +204,7 @@ struct Check {
         return x;
     }
 
-    void load(mnb::Session &s,const mnb_segment_desc &part,mnb::ResidentPool *pool=nullptr) {
-        s.create(part);
-        if(pool) pool->install(s,part,part.layers[0].block,256,"synthetic");
-        const auto add=[&](const mnb_tensor &t) {
-            if(pool) pool->upload(t);
-            s.ok(s.lib.segment_tensor(s.seg,&t));
-        };
+    template<class F> void tensors(const mnb_segment_desc &part,F add) const {
         if(!views.empty()) mnb::each_tensor(views,part,add);
         else for(uint32_t i=0;i<part.n_layers;i++) {
             const int32_t block=part.layers[i].block;
@@ -220,6 +215,14 @@ struct Check {
                 add(mnb::upload(t.name,block,{type,t.k,t.n,t.m,bytes.data(),bytes.size()}));
             }
         }
+    }
+    void load(mnb::Session &s,const mnb_segment_desc &part,mnb::ResidentPool *pool=nullptr) {
+        s.create(part);
+        if(pool) pool->install(s,part,part.layers[0].block,256,"synthetic");
+        tensors(part,[&](const mnb_tensor &t) {
+            if(pool) pool->upload(t);
+            s.ok(s.lib.segment_tensor(s.seg,&t));
+        });
         s.ok(s.lib.segment_finish(s.seg));
     }
 
@@ -1245,6 +1248,12 @@ struct Check {
             std::printf("%s: %zu of %zu checks failed\n",failures?"FAILED":"PASSED",failures,checks);
             return failures?2:0;
         }
+        if(o.check_border) {
+            require(!o.path.empty() && o.gguf.empty() && o.path.rfind("fp4",0),"--check-border needs one int8 --path and generated layers");
+            mnb::border::run_check(*this);
+            std::printf("%s: %zu of %zu checks failed\n",failures?"FAILED":"PASSED",failures,checks);
+            return failures?2:0;
+        }
         require(o.rows>int(d.max_rollback) && o.rows<=MNB_MAX_PROMPT_ROWS,"--rows must be 8 to 4096");
         if(!o.input.empty()) {
             require(!views.empty(),"--input needs --gguf");
@@ -1351,6 +1360,7 @@ int main(int argc,char **argv) {
             else if(a=="--no-speed") o.speed=false;
             else if(a=="--check-expert-stats") o.check_stats=true;
             else if(a=="--check-expert-pool") o.check_pool=true;
+            else if(a=="--check-border") o.check_border=true;
             else if(a=="--segment-only") o.segment_only=true;
             else if(a=="--layer-time") o.layer_time=true;
             else if(a=="--gguf") o.gguf.push_back(next());
@@ -1373,6 +1383,7 @@ int main(int argc,char **argv) {
                           "  --segment-only repeats just the last check, which never counts as a pass\n"
                           "  --check-expert-stats checks generated layers with one native int8 --path, --no-speed and MNB_EXPERT_FILE\n"
                           "  --check-expert-pool compares whole and split 512-expert synthetic layers on one GPU with one int8 --path\n"
+                          "  --check-border shares routed layers between machines, all on one device with one --path, against uncut ones\n"
                           "  --layer-time only measures the time per routed layer, for the launcher\n"
                           "  --options KEY=VALUE[;KEY=VALUE] goes to the backend, such as kernels=measure on a Mac");
                 return a=="--help"?0:1;

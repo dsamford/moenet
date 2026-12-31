@@ -80,11 +80,21 @@ inline void check_desc(const mnb_segment_desc *d,uint32_t most=MNB_MAX_ROWS) {
     }
 }
 
-// Validates one upload. Returns its shape entry.
-inline Shape check_tensor(const mnb_segment_desc &d, const mnb_tensor *t) {
+// What the first machine of a border layer loads of that block, besides its experts.
+inline std::vector<Shape> border_tensors(const mnb_segment_desc &d) {
+    const uint64_t E=d.width;
+    return {{"hc_moe_read.weight",d.streams,1,1,false},{"ffn_pre_exp_norm.weight",E,1,1,false},
+        {"ffn_gate_inp.weight",E,d.experts,1,true},{"exp_probs_b.bias",d.experts,1,1,false},{"ffn_latent_down.weight",E,d.latent,1,true}};
+}
+
+// Validates one upload. Returns its shape entry. `border`: the block of border_tensors(), or -1.
+inline Shape check_tensor(const mnb_segment_desc &d, const mnb_tensor *t, int32_t border=-1) {
     if(!t || t->struct_size<sizeof(mnb_tensor) || !t->name || !t->data) throw std::runtime_error("invalid tensor");
-    for(uint32_t i=0;i<d.n_layers;i++) if(d.layers[i].block==t->block) {
-        for(const Shape &s: block_tensors(d,d.layers[i])) if(!std::strcmp(s.name,t->name)) {
+    std::vector<Shape> known;
+    for(uint32_t i=0;i<d.n_layers;i++) if(d.layers[i].block==t->block) known=block_tensors(d,d.layers[i]);
+    if(border>=0 && t->block==border) known=border_tensors(d);
+    if(!known.empty()) {
+        for(const Shape &s: known) if(!std::strcmp(s.name,t->name)) {
             const std::string id="blk."+std::to_string(t->block)+"."+t->name;
             if(s.k!=t->k || s.n!=t->n || s.m!=t->m) throw std::runtime_error("wrong shape: "+id);
             const bool codes=t->type==MNB_Q8_0 || t->type==MNB_MXFP4;
