@@ -239,6 +239,16 @@ void serve(const mnb::Session &s,const mnb_segment_desc &d,int first,int next,in
     const auto stamp=[&](int i) {
         if(trace) at[i]=std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch()).count();
     };
+    // A stop of the whole site can end the next worker first. Nobody waits for the batch then.
+    // Any other error ends this worker as an error, stop or not.
+    const auto passed=[](auto send) {
+        try {send();}
+        catch(const PeerEnded &) {
+            if(!stopping) throw;
+            return false;
+        }
+        return true;
+    };
     uint32_t last=0;
     int end=0,previous=0;
     for(;;) {
@@ -257,7 +267,7 @@ void serve(const mnb::Session &s,const mnb_segment_desc &d,int first,int next,in
             require((h[1]==1 || h[1]==2) && h[2]<=uint32_t(capacity) && !h[3],"invalid expert stream mark");
             // Only the first worker of a row reads marks from its parent. The others get them
             // here, between the same two batches. A worker that counts nothing passes them on.
-            if(handoff.sends()) handoff.note(h);
+            if(handoff.sends() && !passed([&] {handoff.note(h);})) break;
             if(!marks) continue;
             if(h[1]==1) {prompt_length=int(h[2]); phases.start(prompt_length);}
             else phases.end();
@@ -314,14 +324,7 @@ void serve(const mnb::Session &s,const mnb_segment_desc &d,int first,int next,in
         }
         if(timing) std::fprintf(stderr,"MOENET_GPU_SEGMENT %u %d %d %.3f\n",h[1],pos,rows,
             std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-start).count());
-        if(handoff.sends()) {
-            try {handoff.give(h,out.data(),produced);}
-            catch(const std::exception &) {
-                // A stop of the whole site can end the next worker first. Nobody waits for this batch then.
-                if(!stopping) throw;
-                break;
-            }
-        }
+        if(handoff.sends() && !passed([&] {handoff.give(h,out.data(),produced);})) break;
         stamp(4);
         send_all(h,sizeof(h));
         if(!handoff.sends() || handoff.echoes()) send_all(out.data(),produced*sizeof(float));
