@@ -87,9 +87,12 @@ function calibratedRoster(history,scope,sites,{expertPlan,head=true,single},norm
     const row={site,index,tail:head&&tail,kind:JSON.stringify(hardware(d.worker))};
     for(const [phase,vector,fixed] of [['gen','us','fixedUs'],['prompt','prefillUs','prefillFixedUs']]) {
       const point=observed[phase];
-      if(point?.headOnly&&!row.tail) return;
+      // A solitary head measurement spreads the final work across all
+      // layers. Subtracting the first price from the last would produce
+      // a false zero once the configured layer curve replaces that rate.
+      if(point?.bundled||point?.headOnly&&!row.tail) return;
       const measured=known?{fixedUs:known[fixed],tailUs:known[vector].at(-1)-known[vector][0]}:
-        (point&&!point.bundled?point:history.extras?.(scope,binding,d,phase));
+        point??history.extras?.(scope,binding,d,phase);
       if(!measured||!valid(measured.fixedUs)) return;
       row[phase]={...measured,rate:median(expertPlan.cards[index][vector])};
     }

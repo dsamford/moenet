@@ -1,6 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {phaseHistory} from '../runtime/wan/phase-costs.mjs';
+import {automaticCosts} from '../runtime/wan/automatic-costs.mjs';
 import {residentStages,residentPrices,validateExpertPlan} from '../runtime/wan/resident-experts.mjs';
 import {gpuModel} from '../runtime/wan/gpu-model.mjs';
 import {assembleFlash,validateFlashAssignment} from '../tools/flash-auto.mjs';
@@ -28,7 +29,7 @@ function rig(model,workers=2) {
   const record=(request,k=2)=>{for(let i=0;i<k;i++) history.record(scope,sites,structuredClone(request));};
   const prices=options=>history.prices(scope,sites,options);
   const stages=plan=>residentStages(plan,cards,model);
-  return {n,scope,sites,cards,run,record,prices,stages};
+  return {n,scope,sites,cards,run,record,prices,stages,history};
 }
 
 for(const model of ['nano','flash']) {
@@ -77,6 +78,20 @@ for(const model of ['nano','flash']) {
       assert.equal(worker.session.fingerprint,session.fingerprint);
       assert.equal(layout.expertCostMs.at(-1),layout.layerCounts.at(-1)+2.6);
     }
+  });
+
+  test(model+' configured layer prices wait for a separable terminal charge on a two-GPU route',()=>{
+    const {n,scope,sites,cards,run,record,history,stages}=rig(model,1);
+    const configured={model,modelSha256:scope.digest,splits:[],links:[],
+      cards:cards.map(({site,id})=>({site,id,us:Array(n).fill(1000),prefillUs:Array(n).fill(2000)}))};
+    const price=()=>automaticCosts(history,scope,sites,{partial:true,expertPlan:configured});
+    record(run([n-10,10]));
+    assert.equal(price(),configured,'a bundled head cost cannot establish zero final work');
+    record(run([n-5,5]));
+    const measured=stages(price());
+    assert.equal(measured.measuredService,true);
+    assert.equal(measured.cost(1,n-6,6),8.6);
+    assert.equal(measured.prefillCost(1,n-6,6),17.2);
   });
 
   test(model+' coordinator and one worker keep terminal overhead bundled until a control is available',()=>{
