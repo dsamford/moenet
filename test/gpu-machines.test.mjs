@@ -63,7 +63,8 @@ test('a machine that only slows the output stays unused, with a reason, and can 
   assert.throws(()=>choose({coordinator:main(),machines,include:['bbbb'],exclude:['bbbb']}),/both/);
   assert.throws(()=>choose({coordinator:main(),machines,include:['dddd']}),/not ready/);
   assert.equal(choose({coordinator:main(),machines,depth:1}).returnMode,'full');
-  assert.throws(()=>choose({coordinator:main(),machines:Array.from({length:9},(_,i)=>machine(String(i),[31]))}),/at most 8/);
+  const larger=choose({coordinator:main(),machines:Array.from({length:9},(_,i)=>machine(String(i),[31]))});
+  assert.equal(larger.ids.length+larger.unused.length,9);
   // Not even a forced machine may exceed its memory.
   assert.throws(()=>choose({coordinator:main(),machines:[machine('aaaa',[31,31]),machine('bbbb',[1])],include:['bbbb']}),/Insufficient.*requested machines.*machine bbbb Vulkan0 short by \d+ bytes/);
 });
@@ -1144,9 +1145,12 @@ test('Flash automatic four-host TLS mesh prepares standby links before warm infe
       if(idle) assert.equal(link.lost,false);
       if(idle||Math.abs(from-to)>1) assert.deepEqual(writes,[],from+' to '+to);
       else {
-        const drained=tags.indexOf('FLE1'),probe=tags.findIndex(t=>t==='FEP1'||t==='FEA1');
-        assert.ok(drained>=0&&probe>drained,'expected probes only after drain on '+from+' to '+to);
-        assert.ok(writes.slice(probe).some(n=>n>1000),'missing active probe on '+from+' to '+to);
+        const drained=tags.indexOf('FLE1'),isProbe=t=>t==='FEP1'||t==='FEA1';
+        const first=tags.findIndex(t=>t==='MSG1'||t==='MSG2'||t==='FLE1');
+        assert.ok(first>0&&drained>=first);
+        assert.ok(tags.some((t,i)=>isProbe(t)&&i<first&&writes[i]>1000),'missing startup probe');
+        assert.ok(!tags.slice(first,drained).some(isProbe),'unexpected probe during inference');
+        assert.ok(tags.some((t,i)=>isProbe(t)&&i>drained&&writes[i]>1000),'missing closing probe');
       }
     }
   };
@@ -1189,7 +1193,11 @@ test('Flash automatic four-host TLS mesh prepares standby links before warm infe
         assert.deepEqual([e.rttMs.start.n,e.rttMs.end.n],[5,3]);
         if(e.to===2) {
           assert.deepEqual([e.sentBytes,e.receivedBytes,e.batchBytes,e.upMbps,e.downMbps],[0,0,null,null,null]);
-        } else assert.ok(e.upMbps>0&&e.downMbps>0);
+          assert.equal(e.startup,null);
+        } else {
+          assert.ok(e.upMbps>0&&e.downMbps>0);
+          assert.ok(e.startup.upMbps>0&&e.startup.downMbps>0);
+        }
       }
       const edges=r.links.filter(e=>e.from&&e.to);
       assert.deepEqual(edges.map(e=>''+e.from+e.to).sort(),pairs);
@@ -1198,6 +1206,7 @@ test('Flash automatic four-host TLS mesh prepares standby links before warm infe
         assert.ok(Number.isFinite(e.rttMs.start.p50));
         if(Math.abs(e.from-e.to)>1) {
           assert.deepEqual([e.standby,e.sentBytes,e.receivedBytes,e.rttMs.start.n],[true,0,0,1]);
+          assert.equal(e.startup,null);
           assert.deepEqual([e.rttMs.end,e.batchBytes,e.upMbps,e.downMbps],[null,null,null,null]);
         } else {
           assert.ok(!e.standby);
@@ -1207,6 +1216,9 @@ test('Flash automatic four-host TLS mesh prepares standby links before warm infe
           const full=flashBytes(false,'float32');
           assert.deepEqual([e.sentBytes,e.receivedBytes],e.from<e.to?[full,0]:[0,full]);
           const back=edges.find(other=>other.from===e.to&&other.to===e.from);
+          assert.ok(e.startup.upMbps>0&&e.startup.downMbps>0);
+          assert.deepEqual([e.startup.upMbps,e.startup.downMbps,e.startup.batchBytes],
+            [back.startup.downMbps,back.startup.upMbps,e.batchBytes]);
           assert.deepEqual([e.rttMs,e.upMbps,e.downMbps],[back.rttMs,back.downMbps,back.upMbps]);
         }
       }
@@ -1859,9 +1871,17 @@ const flashReports=async(l,name,wanted=1)=>{
   assert.fail('Missing Flash reports\n'+l.logs.slice(-8).join('\n')+(l.said??[]).slice(-8).join('\n'));
 };
 const coordinatorState=()=>'server';
+// Match the fixture's token IDs as values. Free-memory counters, timestamps
+// and random run IDs can legitimately contain the same sequence of digits.
+const flashPrivate=/private words|Hello|127\.0\.0\.1|"(?:tokens|proposals)"\s*:|[:,\[]\s*"?700[0-5]"?(?=\s*[,}\]])/;
+
+test('Flash privacy checks distinguish fixture token IDs from digits inside telemetry',()=>{
+  assert.doesNotMatch(JSON.stringify({freeMemoryBytes:65139970048,time:1.7003,id:'a70052f'}),flashPrivate);
+  for(const leak of [{a:[7001]},{a:[0,7004]},{b:'7003'},{tokens:[1]},{proposals:[2]}])
+    assert.match(JSON.stringify(leak),flashPrivate);
+});
 
 // Token ids 7000 to 7005 as whole numbers: their digits also occur in memory sizes and times.
-const privateParts=/private words|(?<![\d.])700[0-5](?![\d.])|Hello|127\.0\.0\.1/;
 
 test('after a Flash request both sites save and print the same report, without text or token ids',async t=>{
   const l=await flashLab(t,{stage:async(name,d,seq)=>{if(name==='lab'&&d.firstLayer>6&&seq===3) await delay(d.lastLayer===36?1100:1);}});
@@ -1876,7 +1896,7 @@ test('after a Flash request both sites save and print the same report, without t
     assert.equal(ours.text,theirs.text);
     assert.equal(ours.status,'ok');
     assert.equal(ours.complete,true);
-    assert.doesNotMatch(ours.text,privateParts);
+    assert.doesNotMatch(ours.text,flashPrivate);
     // The local result of the coordinator keeps its tokens.
     assert.match(JSON.stringify(await done()),/7005/);
     const {speed,rounds,workers,pauses}=ours.summary;
@@ -2019,7 +2039,7 @@ test('with a Flash relay every site saves the same report, with the times and th
   const all=async n=>{
     const found=await Promise.all(['server',...names].map(async name=>(await flashReports(l,name,n)).at(-1)));
     for(const r of found) assert.equal(r.text,found[0].text);
-    assert.doesNotMatch(found[0].text,privateParts);
+    assert.doesNotMatch(found[0].text,flashPrivate);
     return found[0];
   };
   let jobs=start();

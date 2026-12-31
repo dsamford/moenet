@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import {discoverLinuxGpus} from '../runtime/wan/gpu-discovery.mjs';
+import {discoverLinuxGpus,maxLinuxDevices} from '../runtime/wan/gpu-discovery.mjs';
 import {measuredLayers,resolveWorkers} from '../runtime/wan/gpu-native.mjs';
 import {parseVramLimit} from '../runtime/wan/gpu-memory.mjs';
 
@@ -134,13 +134,15 @@ test('no integrated, invalid or duplicate Vulkan devices are launched',async()=>
 });
 
 test('device cap is applied to eligible cards only and invalid profiles fail before probing',async()=>{
-  const cards=Array.from({length:9},(_,i)=>amd(i,'0'+i));
+  const cards=Array.from({length:maxLinuxDevices+2},(_,i)=>amd(i,i.toString(16).padStart(2,'0')));
   cards[0].freeBytes=0;
   const listing=probe(cards,[group('hip',...cards.map((g,i)=>device(g,'hip',i)))]);
   const r=await discoverLinuxGpus({},listing);
-  assert.deepEqual(r.linuxDevices,cards.slice(1,9).map(g=>g.id));
+  assert.ok(maxLinuxDevices>8);
+  assert.deepEqual(r.linuxDevices,cards.slice(1,maxLinuxDevices+1).map(g=>g.id));
+  assert.ok(r.skipped.some(s=>s.id===cards.at(-1).id&&s.reason==='Site device limit'));
   assert.deepEqual((await discoverLinuxGpus({maxDevices:2},listing)).linuxDevices,cards.slice(1,3).map(g=>g.id));
-  for(const invalid of [{maxDevices:9},{maxDevices:0},{minFreeBytes:-1},{profile:'iq2'},
+  for(const invalid of [{maxDevices:maxLinuxDevices+1},{maxDevices:0},{minFreeBytes:-1},{profile:'iq2'},
     {vramLimitBytes:{Vulkan0:0}},{vramLimit:'auto',vramLimitBytes:{}},{experts:'bad'}])
     await assert.rejects(discoverLinuxGpus(invalid,{vulkan:async()=>assert.fail('unexpected probe')}),/discovery|VRAM/);
 });
