@@ -22,12 +22,22 @@ const cards=[
   // https://download.nvidia.com/XFree86/Linux-x86_64/610.57.04/README/supportedchips.html
   {card:'RTX 5080',pci:/^10de:2c02$/,backend:'cuda',arch:'sm_120'},
   {card:'RTX 4090',pci:/^10de:2684$/,backend:'cuda',arch:'sm_89',passed:[['CUDA 13',linux.cuda]]},
+  // Pascal. Compiled, never run on this card: the self-test at first use decides.
+  {card:'Tesla P40',pci:/^10de:1b38$/,backend:'cuda',arch:'sm_61'},
   {card:'Arc Pro B50',pci:/^8086:e212$/,backend:'sycl',arch:'intel_gpu_bmg_g21',passed:[['1.18',linux.sycl]]},
   {card:'Arc Pro B70',pci:/^8086:e223$/,backend:'sycl',arch:'intel_gpu_bmg_g31',passed:[['1.18',linux.sycl]]}
 ];
 // Memory that a native worker needs beside its own buffers, in MiB, by chip. The
 // other site knows a worker's chip but not its card, and must reserve the same.
 const reserves={intel_gpu_bmg_g21:512,intel_gpu_bmg_g31:512},defaultReserve=768;
+
+// Said at every start on a card of the second CUDA library. Remove the Linux line
+// after a real card's result, the Windows line only after one on Windows.
+export function supportNote({library},platform=process.platform) {
+  if(library!=='cuda_legacy') return;
+  return platform==='win32'?'NVIDIA cards before Ampere are theoretically supported on Windows, but untested: no such card has run this there. See docs/tesla-p40.md':
+    'The code for NVIDIA cards before Ampere was compiled, but never run on a real one. See docs/tesla-p40.md';
+}
 
 export function knownCard(gpu) {
   return cards.find(c=>c.pci?c.pci.test(gpu?.pciId):c.name.test(gpu?.name));

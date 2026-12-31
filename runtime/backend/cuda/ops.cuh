@@ -3,6 +3,10 @@
 // so a rollback leaves exactly the state that shorter batches would have left.
 #pragma once
 #include "linear.cuh"
+#ifdef MNB_CUDA_CHECK_WARPS
+#undef MNB_WARP_FILE
+#define MNB_WARP_FILE 1
+#endif
 
 namespace mnc {
 __device__ __forceinline__ float sigmoid(float x) { return 1.0f / (1.0f + expf(-x)); }

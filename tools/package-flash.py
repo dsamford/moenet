@@ -24,6 +24,8 @@ PINS = {p.relative_to(ROOT / ".cache").as_posix(): h for p, h in release["PINNED
 HOST = ("moenet-native-check", "moenet-segment-native", "moenet-vulkan-info")
 # Keep the alternate decoder and its complete DLL set together. Never copy
 # the build directory wholesale (it can contain vendor runtimes or symbols).
+# The library for NVIDIA cards before Ampere. Included when its folder has it.
+LEGACY = {"win32": "moenet_cuda_legacy.dll", "linux": "libmoenet_cuda_legacy.so"}
 CUDA_COORDINATOR = ("moenet-decode.exe", "llama.dll", "ggml.dll", "ggml-base.dll",
                     "ggml-cpu.dll", "ggml-cuda.dll")
 BIN = {
@@ -123,6 +125,8 @@ def binary(path, platform):
                           b"moenet_draft_take", b"moenet_draft_close"],
         "moenet_cuda.dll": [b"sm_120"],
         "libmoenet_cuda.so": [b"sm_86", b"sm_89"],
+        "libmoenet_cuda_legacy.so": [b"sm_61"],
+        "moenet_cuda_legacy.dll": [b"sm_61"],
         "libmoenet_hip.so": [b"gfx906", b"gfx1201"],
     }
     if any(m not in data for m in markers.get(path.name.removesuffix(".exe"), [])):
@@ -154,7 +158,7 @@ def main():
     if git("status", "--porcelain", "--untracked-files=normal").strip():
         p.error("Commit the trial source before recording or packaging")
     oid = git("rev-parse", "HEAD").decode().strip()
-    inputs = {os: {"bin/"+n: binary(folder/n, os) for n in BIN[os]}
+    inputs = {os: {"bin/"+n: binary(folder/n, os) for n in BIN[os]+[LEGACY[os]]*(folder/LEGACY[os]).exists()}
               for os, folder in [("win32", args.windows), ("linux", args.linux)]}
     if args.coordinator is not None:
         inputs["win32"].update({"bin/cuda/"+n: binary(args.coordinator/n, "win32")

@@ -3,6 +3,7 @@
 #include "../moenet_backend.h"
 #include <cstdlib>
 #include <cstring>
+#include <memory>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -106,6 +107,41 @@ struct Library {
         else if(name!=backend_name()) why="wrong library";
     }
     explicit operator bool() const {return why.empty();}
+};
+
+// The libraries of one backend, whose devices are counted through. NVIDIA cards before Ampere need a library built with an
+// older toolkit. Its cards follow those of the main library, so everything outside this program knows only "cuda".
+// Each library leaves out the cards of the other.
+class Backend {
+    std::vector<std::unique_ptr<Library>> libs;
+public:
+    std::string why; // the reason when no library can be used
+    explicit Backend(const std::string &name) {
+        libs.push_back(std::make_unique<Library>(name));
+        why=libs[0]->why;
+        if(name!="cuda") return;
+        auto old=std::make_unique<Library>("cuda_legacy");
+        // Alone and without a card it still counts, so that the reason is the card or driver and not a missing library.
+        if(!*old || (*libs[0] && old->device_count()<1)) return;
+        if(!*libs[0]) libs.clear();
+        libs.push_back(std::move(old));
+        why.clear();
+    }
+    explicit operator bool() const {return why.empty();}
+    int device_count() const {
+        int n=0;
+        for(const auto &l: libs) n+=l->device_count();
+        return n;
+    }
+    // The library of a device. `index` becomes the number in that library.
+    Library &pick(int &index) const {
+        for(const auto &l: libs) {
+            const int n=l->device_count();
+            if(index<n || l==libs.back()) return *l;
+            index-=n;
+        }
+        throw std::runtime_error("no such device");
+    }
 };
 
 inline mnb_device_info query(const Library &lib,int index) {

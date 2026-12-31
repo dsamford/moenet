@@ -2,6 +2,10 @@
 // pointers. Each library owns its stream, device allocations and pinned memory.
 #pragma once
 #include "linear.cuh"
+#ifdef MNB_CUDA_CHECK_WARPS
+#undef MNB_WARP_FILE
+#define MNB_WARP_FILE 3
+#endif
 #include <cstdlib>
 #include <cstring>
 #include <stdexcept>

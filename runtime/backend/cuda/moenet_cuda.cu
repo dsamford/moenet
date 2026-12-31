@@ -7,6 +7,10 @@
 //   matrix    int8 tensor cores (mma.sync.aligned.m16n8k32)
 //   dot       dp4a, four int8 products in one instruction
 //   baseline  plain integer multiplication
+//
+// With MNB_CUDA_LEGACY the same source gives libmoenet_cuda_legacy, for compute capability 6.1 (Pascal, such as the
+// Tesla P40) to 7.5, built with toolkit 12.9, the last one for Pascal. It has only the paths dot and baseline. The two
+// libraries share no card: each one leaves out the cards of the other.
 #include "../tensors.hpp"
 #include "ops.cuh"
 #include "fp4.cuh"
@@ -26,6 +30,17 @@ void need(bool ok, const char *why) { if (!ok) throw std::runtime_error(why); }
 void cu(cudaError_t e, const char *what) {
     if (e != cudaSuccess) throw std::runtime_error(std::string(what) + ": " + cudaGetErrorString(e));
 }
+// What differs between the two libraries. Without MNB_CUDA_LEGACY the compiler sees exactly the code from before there was a
+// second library, so that the first one keeps its hash.
+#ifdef MNB_CUDA_LEGACY
+#define MNB_BACKEND_NAME "cuda_legacy"
+#define MNB_DEFAULT_PATH DOT
+#define MNB_DEFAULT_NAME "dot"
+#else
+#define MNB_BACKEND_NAME "cuda"
+#define MNB_DEFAULT_PATH MATRIX
+#define MNB_DEFAULT_NAME "matrix"
+#endif
 const char *const path_names[] = {"baseline", "dot", "matrix"}; // by SCALAR, DOT, MATRIX
 // NVFP4 products for the experts; everything else runs as in "matrix". Never the default. With "-decoded" a replica of
 // the FP4 instruction computes: slow, for checking only, on every card.
@@ -37,7 +52,17 @@ std::vector<int> usable_devices() {
     if (cudaGetDeviceCount(&n) != cudaSuccess) return list;
     for (int i = 0; i < n; i++) {
         int major = 0;
+#ifdef MNB_CUDA_LEGACY
+        int minor = 0;
+        if (cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, i) != cudaSuccess ||
+            cudaDeviceGetAttribute(&minor, cudaDevAttrComputeCapabilityMinor, i) != cudaSuccess || major * 10 + minor < 61) continue;
+#ifndef MNB_CUDA_TEST_NEWER // only to run this library's PTX on a newer card. Never in a package
+        if (major >= 8) continue;
+#endif
+        list.push_back(i);
+#else
         if (cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, i) == cudaSuccess && major >= 8) list.push_back(i);
+#endif
     }
     return list;
 }
@@ -118,11 +143,11 @@ struct exchange_buffers {
 
 struct mnb_device {
     std::string error;
-    int index = 0, path = MATRIX;
+    int index = 0, path = MNB_DEFAULT_PATH;
     bool fp4 = false;       // the experts take 4-bit inputs
     int swap = 0;           // which lanes supply a scale row
     bool decoded = false;   // by the replica of the FP4 instruction
-    std::string name = "matrix";
+    std::string name = MNB_DEFAULT_NAME;
     bool display = false;
     cudaStream_t stream = nullptr;
 };
@@ -442,6 +467,10 @@ struct mnb_segment {
 
     // ---- Products ----
     template <int FMT, int MODE> void coded_launch(const lin_args &a, int count) {
+#ifdef MNB_CUDA_LEGACY
+        if constexpr (MODE == MATRIX) need(false, "no matrix units"); // mnb_open refuses the path. The kernel is not built
+        else
+#endif
         if (a.map == MAP_DENSE && a.rows > 8) coded_kernel<FMT, MODE, 16><<<a.tiles * ((a.rows + 15) / 16), TILE_WARPS * 32, 0, q_()>>>(a);
         else coded_kernel<FMT, MODE, 8><<<a.tiles * count, TILE_WARPS * 32, 0, q_()>>>(a);
     }
@@ -1144,6 +1173,19 @@ void text(char *to, size_t size, const std::string &s) { std::snprintf(to, size,
 }
 
 namespace {
+#ifdef MNB_CUDA_CHECK_WARPS
+void whole_warps(mnb_device *d) {
+    const std::string broken = warp_report(false, d->stream);
+    if (!broken.empty()) throw std::runtime_error("shuffles without a whole warp at " + broken);
+}
+void test_warps(mnb_device &d) {
+    uint64_t counter = 0;
+    const memory result(128, counter);
+    warp_mistake<<<1, 32, 0, d.stream>>>(result.as<int>());
+    cu(cudaGetLastError(), "warp check");
+    if (warp_report(false, d.stream) != "linear.cuh:1 (16)") throw std::runtime_error("the warp check misses a planted mistake");
+}
+#endif
 // Tests the FP4 instruction before anything uses it and sets d.swap. Returns the result as a line of text.
 std::string test_fp4(mnb_device &d) {
     uint64_t counter = 0;
@@ -1169,10 +1211,15 @@ std::string test_fp4(mnb_device &d) {
     return "FP4 test: " + what + " of every pair of codes and scales exact, sums within 1e-6, scale rows " + (d.swap ? "exchanged" : "in order") + (d.decoded ? ", EMULATED, for checking only" : "");
 }
 }
+#ifdef MNB_CUDA_CHECK_WARPS
+#define WHOLE_WARPS(s) whole_warps((s)->dev);
+#else
+#define WHOLE_WARPS(s)
+#endif
 
 extern "C" {
 MNB_EXPORT uint32_t mnb_abi_version(void) { return MNB_ABI_VERSION; }
-MNB_EXPORT const char *mnb_backend_name(void) { return "cuda"; }
+MNB_EXPORT const char *mnb_backend_name(void) { return MNB_BACKEND_NAME; }
 MNB_EXPORT int mnb_device_count(void) {
     try { return int(usable_devices().size()); } catch (...) { return 0; }
 }
@@ -1188,6 +1235,9 @@ MNB_EXPORT int mnb_device_query(int index, mnb_device_info *info) {
         const int cc = p.major * 10 + p.minor;
         // NVIDIA's CUDA Programming Guide, "Input Data Types Supported by Tensor Core Acceleration", and PTX ISA.
         i.flags = MNB_HAS_LOGIT_ROUTER_V1 | MNB_HAS_FP16 | MNB_HAS_DOT_I8 | MNB_HAS_MATRIX_I8 | MNB_HAS_MATRIX_BF16 | MNB_HAS_MATRIX_FP16 | MNB_HAS_ATOMIC_I64 | MNB_HAS_FP64;
+#ifdef MNB_CUDA_LEGACY
+        i.flags &= ~(MNB_HAS_MATRIX_I8 | MNB_HAS_MATRIX_BF16 | MNB_HAS_MATRIX_FP16);
+#endif
         if (cc >= 90) i.flags |= MNB_HAS_BF16;
         if (cc >= 89) i.flags |= MNB_HAS_MATRIX_FP8;
         if (cc >= 100) i.flags |= MNB_HAS_MATRIX_FP4;
@@ -1200,12 +1250,18 @@ MNB_EXPORT int mnb_device_query(int index, mnb_device_info *info) {
         size_t free = 0, total = 0;
         if (cudaSetDevice(list[index]) == cudaSuccess && cudaMemGetInfo(&free, &total) == cudaSuccess) i.memory_free = free;
         i.subgroup_sizes = 1u << 5;
+#ifndef MNB_CUDA_LEGACY
         i.matrix_rows = 16; i.matrix_cols = 8; i.matrix_depth = 32;
+#endif
         text(i.name, sizeof(i.name), p.name);
         text(i.arch, sizeof(i.arch), "sm_" + std::to_string(cc));
         int driver = 0;
         if (cudaDriverGetVersion(&driver) == cudaSuccess) text(i.driver, sizeof(i.driver), "CUDA " + std::to_string(driver / 1000) + "." + std::to_string(driver / 10 % 100));
+#ifdef MNB_CUDA_LEGACY
+        text(i.paths, sizeof(i.paths), "dot,baseline");
+#else
         text(i.paths, sizeof(i.paths), cc == 120 ? "matrix,dot,baseline,fp4" : "matrix,dot,baseline");
+#endif
         *info = i;
     });
 }
@@ -1240,6 +1296,9 @@ MNB_EXPORT int mnb_open(const mnb_open_options *o, mnb_device **device) {
                 d->fp4 = true; d->decoded = d->name == FP4_DECODED;
             }
             need(path >= 0, "unknown path: use matrix, dot, baseline, or fp4 on a Blackwell card");
+#ifdef MNB_CUDA_LEGACY
+            need(path != MATRIX, "this card has no int8 or FP4 matrix units: use dot or baseline");
+#endif
             d->path = path;
         }
         int timeout = 0;
@@ -1247,6 +1306,9 @@ MNB_EXPORT int mnb_open(const mnb_open_options *o, mnb_device **device) {
         d->display = timeout != 0;
         cu(cudaSetDevice(d->index), "device");
         cu(cudaStreamCreateWithFlags(&d->stream, cudaStreamNonBlocking), "stream");
+#ifdef MNB_CUDA_CHECK_WARPS
+        test_warps(*d);
+#endif
         if (d->fp4) try { d->error = test_fp4(*d); } catch (...) { cudaStreamDestroy(d->stream); throw; }
         *device = d.release();
     });
@@ -1254,6 +1316,9 @@ MNB_EXPORT int mnb_open(const mnb_open_options *o, mnb_device **device) {
 MNB_EXPORT void mnb_close(mnb_device *device) {
     if (!device) return;
     cudaSetDevice(device->index);
+#ifdef MNB_CUDA_CHECK_WARPS
+    std::printf("warp check: a planted mistake was found. These shuffles always had their whole warp: %s\n", warp_report(true, device->stream).c_str());
+#endif
     cudaStreamDestroy(device->stream);
     delete device;
 }
@@ -1293,7 +1358,7 @@ MNB_EXPORT int mnb_segment_rollback(mnb_segment *s, uint32_t pos) {
     });
 }
 MNB_EXPORT int mnb_segment_decode(mnb_segment *s, uint32_t pos, uint32_t rows, const float *in, float *out) {
-    return on(s, [&] { s->step(pos, rows, in, out); });
+    return on(s, [&] { s->step(pos, rows, in, out); WHOLE_WARPS(s) });
 }
 MNB_EXPORT int mnb_segment_warm(mnb_segment *s) { return on(s, [&] { s->warm(); }); }
 MNB_EXPORT int mnb_segment_memory(mnb_segment *s, mnb_memory *m) {
@@ -1303,7 +1368,7 @@ MNB_EXPORT int mnb_segment_memory(mnb_segment *s, mnb_memory *m) {
     });
 }
 MNB_EXPORT int mnb_segment_check(mnb_segment *s, const mnb_check_args *a) {
-    return on(s, [&] { need(a, "invalid check"); s->check(*a); });
+    return on(s, [&] { need(a, "invalid check"); s->check(*a); WHOLE_WARPS(s) });
 }
 }
 

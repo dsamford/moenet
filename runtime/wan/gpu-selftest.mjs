@@ -5,7 +5,8 @@ import {readFile,rename,writeFile} from 'node:fs/promises';
 import {randomBytes} from 'node:crypto';
 import {release} from 'node:os';
 import {isDeepStrictEqual} from 'node:util';
-import {hasPassed,knownCard} from './gpu-cards.mjs';
+import {hasPassed,knownCard,supportNote} from './gpu-cards.mjs';
+import {nvidiaName} from './gpu-memory.mjs';
 import {checkProgram,isNative,runCheck,testFiles} from './gpu-native.mjs';
 import {blockFiles,blockLimit,blockTest,testBlock} from './gpu-blocktest.mjs';
 import {coordinatorEnvironment} from './gpu-env.mjs';
@@ -16,7 +17,7 @@ const clean=s=>s.replace(/[^\x20-\x7e]/g,' ').trim().slice(0,300);
 
 // Linux names the version of NVIDIA's module. Other drivers come with the kernel.
 export async function systemDriver({name,driverVersion},{platform=process.platform,read=path=>readFile(path,'utf8'),system=release}={}) {
-  if(/NVIDIA/i.test(name)) {
+  if(nvidiaName(name)) {
     if(driverVersion) return driverVersion;
     if(platform==='linux') try {return 'module '+(await read('/sys/module/nvidia/version')).trim();} catch { /* hidden */ }
   }
@@ -75,11 +76,13 @@ async function readPasses(file) {
 // Returns the workers with `tested`: 'known' for a combination that the release
 // itself was tested with, 'here' for one that passed on this machine. With
 // `mayTest` false, as during a connection, an untested card is only named.
-export async function testCards(workers,file,{test=selfTest,files=testFiles,driver=systemDriver,mayTest=true,trustKnown=true,limitMs=testLimitMs,log=console.log}={}) {
+export async function testCards(workers,file,{platform=process.platform,test=selfTest,files=testFiles,driver=systemDriver,mayTest=true,trustKnown=true,limitMs=testLimitMs,log=console.log}={}) {
   const result=[];
   let passes,hashes;
   for(const w of workers) {
     if(!isNative(w)) {result.push(w);continue;}
+    const note=supportNote(w,platform);
+    if(note) log(w.id+' ('+w.name+'): '+note);
     if(trustKnown&&hasPassed(w,w)) {result.push({...w,tested:'known'});continue;}
     hashes??=await files();
     const identity={pci:w.pci,pciId:w.pciId??null,backend:w.backend,arch:w.arch,path:w.path,driver:w.driver,system:await driver(w),

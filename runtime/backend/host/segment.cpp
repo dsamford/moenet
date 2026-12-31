@@ -75,10 +75,13 @@ std::string json_quoted(const std::string &s) {
 int list_devices() {
     std::string out="{\"kind\":\"moenet-native-info-v1\",\"backends\":[",comma;
     for(const char *name: {MNB_GPU_BACKENDS}) {
-        const mnb::Library lib(name);
-        std::string error=lib.why,devices;
-        if(lib) try {
-            for(int i=0;i<lib.device_count();i++) {
+        const mnb::Backend all(name);
+        std::string error=all.why,devices;
+        if(all) try {
+            const int count=all.device_count();
+            for(int n=0;n<count;n++) {
+                int i=n;
+                const mnb::Library &lib=all.pick(i);
                 const auto d=mnb::query(lib,i);
                 char at[32]={};
                 const bool known=lib.device_location && !lib.device_location(i,at,sizeof(at));
@@ -88,7 +91,7 @@ int list_devices() {
                 for(const char c: std::string(d.paths)) paths+=c==','?std::string("\",\""):std::string(1,c);
                 std::string absent;
                 for(const auto &m: mnb::missing(lib,i,d.paths)) absent+=(absent.empty()?"":",")+std::string("{\"path\":")+json_quoted(m.path)+",\"reason\":"+json_quoted(m.why)+"}";
-                devices+=(i?",":"")+std::string("{\"index\":")+std::to_string(i)+",\"name\":"+json_quoted(d.name)+",\"arch\":"+json_quoted(d.arch)+
+                devices+=(n?",":"")+std::string("{\"index\":")+std::to_string(n)+(std::string(lib.backend_name())==name?"":",\"library\":"+json_quoted(lib.backend_name()))+",\"name\":"+json_quoted(d.name)+",\"arch\":"+json_quoted(d.arch)+
                     ",\"driver\":"+json_quoted(d.driver)+",\"paths\":[\""+paths+"\"]"+(absent.empty()?"":",\"missingPaths\":["+absent+"]")+",\"deviceId\":"+(known?json_quoted(at):"null")+
                     (nano_split?",\"nanoExpertSplit\":true":"")+
                     (known && at[0] && mnb::pool_capable(lib)?",\"expertPoolV1\":true,\"expertAdmissionV2\":true":"")+
@@ -402,15 +405,18 @@ int run(int argc,char **argv) {
     require(normalized?part.end==(flash?mnb::flash_count:route_count) && tail && *tail:!tail,"return head requires a strict final worker and tail GGUF");
     if(tail) for(int i=0;i<inputs;i++) require(std::string_view(tail)!=argv[i==0?1:4+i],"tail requires a separate GGUF");
 
-    std::unique_ptr<mnb::Library> lib;
+    std::unique_ptr<mnb::Backend> all;
+    std::string backend;
     for(const std::string &name: want.empty()?std::vector<std::string>{MNB_GPU_BACKENDS}:std::vector<std::string>{want}) {
-        auto candidate=std::make_unique<mnb::Library>(name);
-        if(*candidate && candidate->device_count()>0) {lib=std::move(candidate); break;}
+        auto candidate=std::make_unique<mnb::Backend>(name);
+        if(*candidate && candidate->device_count()>0) {all=std::move(candidate); backend=name; break;}
         if(!want.empty()) throw std::runtime_error(name+" backend: "+(*candidate?"no supported device":candidate->why));
     }
-    if(!lib) return run_vulkan(argv);
+    if(!all) return run_vulkan(argv);
     const bool cpu=want=="cpu";
-    const int index=cpu?0:native_device(vulkan,lib->device_count());
+    const int number=cpu?0:native_device(vulkan,all->device_count()); // as the launcher counts them
+    int index=number;
+    mnb::Library *const lib=&all->pick(index);
     const auto info=mnb::query(*lib,index);
     const std::string stats_file=env("MNB_EXPERT_FILE");
     const bool overlap=env("MOENET_EXPERT_OVERLAP")=="1";
@@ -486,7 +492,7 @@ int run(int argc,char **argv) {
     OpenHelpers helpers; // outlives the segment that calls it
     mnb::Session s(*lib,index,path.c_str(),cpu?0:threads,cpu?"":env("MNB_OPTIONS"));
     if(!list.empty()) require(path==lib->path(s.dev),"expert owner path mismatch");
-    std::fprintf(stderr,"MOENET_GPU_DEVICE %s %s (native %s %d, path %s)\n",argv[2],info.name,lib->backend_name(),index,lib->path(s.dev));
+    std::fprintf(stderr,"MOENET_GPU_DEVICE %s %s (native %s %d, path %s)\n",argv[2],info.name,backend.c_str(),number,lib->path(s.dev));
     s.create(d);
     mnb::ExpertMove split{};
     if(!move.empty()) {
@@ -558,7 +564,7 @@ int run(int argc,char **argv) {
         std::vector<mnb::ExpertPlace> away;
         for(const auto &p: placed) away.push_back({p.block,p.backend,p.ids});
         stats=std::make_unique<mnb::ExpertStats>(stats_file,flash?model:"mistral-5-nano-mxfp4",
-            lib->backend_name(),info.arch,lib->path(s.dev),index,overlap,
+            backend,info.arch,lib->path(s.dev),number,overlap,
             peer||helper?split.block:-1,peer||helper?split.first:0,peer||helper?split.target:-1,
             int(d.max_rollback),env("MNB_EXPERT_FRAMES")=="1",env("MNB_EXPERT_PAIRS")!="0",identity,away,choice.backend);
     }

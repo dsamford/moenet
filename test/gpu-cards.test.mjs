@@ -60,6 +60,10 @@ test('NVIDIA cards are told apart by PCI ID',()=>{
     assert.equal(admitCard(gpu,'Vulkan0').card,card);
   for(const gpu of [nvidia('RTX 4090 D','10de:2685'),nvidia('RTX 5080',undefined)]) assert.equal(knownCard(gpu),undefined);
   assert.throws(()=>checkNative(rtx5080,{backend:'cuda',arch:'sm_89'}),/Expected cuda sm_120/);
+  const p40=nvidia('Tesla P40','10de:1b38');
+  assert.equal(admitCard(p40,'Vulkan0').card,'Tesla P40');
+  assert.equal(admitCard(p40,'Vulkan0').passed,undefined); // no result from a real card yet
+  assert.throws(()=>checkNative(p40,{backend:'cuda',arch:'sm_89'}),/Expected cuda sm_61/);
   assert.equal(runtimeReserve({backend:'cuda',arch:'sm_120'}),768*2**20);
 });
 
@@ -222,4 +226,12 @@ test('a missing Intel runtime is named, and never affects another card',async()=
   await assert.rejects(resolveWorkers(site(['Vulkan0']),async()=>[b50],{inventory,files}),e=>
     /sycl: library missing.*intel-oneapi-compiler-dpcpp-cpp-runtime-2026\.2/.test(e.message)&&!/cuda/.test(e.message));
   assert.equal((await resolveWorkers(site(['Vulkan1']),async()=>[r9700],{inventory,files}))[0].backend,'hip');
+});
+
+test('a Tesla P40, whose name leaves out NVIDIA, gets the driver\'s free memory, PCI ID and driver version',async()=>{
+  const listed={id:'Vulkan0',name:'Tesla P40',type:'GPU',deviceId:'0000:03:00.0',freeBytes:24*2**30,totalBytes:24*2**30};
+  const smi=async()=>'00000000:03:00.0, 22000, 0x1B3810DE, 582.70\n';
+  const {devices:[g]}=await deviceMemory({devices:[listed]},{smi,platform:'win32'});
+  assert.deepEqual([g.freeBytes,g.pciId,g.driverVersion,g.memorySource],[22000*2**20,'10de:1b38','582.70','vulkan+nvidia-smi']);
+  assert.equal(knownCard(g).card,'Tesla P40');
 });
