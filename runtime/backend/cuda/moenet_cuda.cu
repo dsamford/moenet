@@ -158,7 +158,7 @@ struct mnb_segment {
     vec_memory x, q, f, nx, latent, hidden, mixed, expert, z;
     memory rm, ro;                         // recurrent: convolved inputs, read-out
     memory iq, iw, found, pick, aw, part;  // attention
-    memory router, ids, idw, order, groups, n_groups, epart;
+    memory router, ids, idw, order, groups, n_groups, epart, marks, starts;
     mutable mnb::ExpertObserver observer;
     cudaStream_t expert_stream = nullptr, submission = nullptr;
     cudaEvent_t input_ready = nullptr, experts_done = nullptr;
@@ -255,12 +255,13 @@ struct mnb_segment {
             }
             const uint64_t N = d.experts, J = R * d.experts_used;
             jobs = int(J);
-            need(N <= 4096 && J <= 4096, "too many experts");
+            need(N <= 4096, "too many experts");
             latent = vectors(R, d.latent); z = vectors(R, d.latent);
             expert = vectors(J, d.expert_width);
             epart = device(J * d.latent * 4);
             router = device(R * N * 4); ids = device(J * 4); idw = device(J * 4); order = device(J * 4);
             groups = device(J * sizeof(expert_group)); n_groups = device(4);
+            if (R > MNB_MAX_ROWS) { marks = device(N * ((R + 31) / 32) * 4); starts = device(N * 4); }
         }
         observer.setup(d,expert_stream!=nullptr);
         host += observer.host_bytes();
@@ -441,13 +442,15 @@ struct mnb_segment {
     }
 
     // ---- Products ----
+    // The most groups of up to 8 jobs there can be: every expert has at most one that is not full.
+    int most_groups(int rows) const { return std::min(rows * int(d.experts_used), rows * int(d.experts_used) / 8 + int(d.experts)); }
     template <int FMT, int MODE> void coded_launch(const lin_args &a, int count) {
         if (a.map == MAP_DENSE && a.rows > 8) coded_kernel<FMT, MODE, 16><<<a.tiles * ((a.rows + 15) / 16), TILE_WARPS * 32, 0, q_()>>>(a);
         else coded_kernel<FMT, MODE, 8><<<a.tiles * count, TILE_WARPS * 32, 0, q_()>>>(a);
     }
     void run_fp4(const product &p, int rows, int map) {
         const weight &w = *p.w;
-        const int in_rows = map == MAP_JOB ? rows * int(d.experts_used) : rows, out_rows = map == MAP_DENSE ? rows : rows * int(d.experts_used);
+        const int in_rows = map == MAP_JOB ? rows * int(d.experts_used) : rows;
         product rest = p; // for the matrices that take the int8 product
         rest.w = w.other.get(); rest.slot = map == MAP_DENSE ? nullptr : w.slot.as<int>();
         if (map == MAP_DENSE && !w.where.empty() && w.where[p.matrix] >= 0) {
@@ -467,7 +470,7 @@ struct mnb_segment {
         a.a = p.in.a; a.d = p.in.d; a.y = p.next ? p.out.x : p.y; a.ld = p.next ? w.n : p.ld;
         a.k = w.k; a.n = w.n; a.tiles = (w.n + TILE_ROWS - 1) / TILE_ROWS; a.rows = rows; a.map = map; a.used = int(d.experts_used);
         a.post = p.next ? POST_ACT : POST_NONE; a.swap = dev->swap; a.clamp = d.relu_clamp;
-        const unsigned grid = unsigned(a.tiles * (map == MAP_DENSE ? (rows + 7) / 8 : out_rows));
+        const unsigned grid = unsigned(a.tiles * (map == MAP_DENSE ? (rows + 7) / 8 : most_groups(rows)));
         if (dev->decoded) fp4_kernel<true><<<grid, TILE_WARPS * 32, 0, q_()>>>(a);
         else fp4_kernel<false><<<grid, TILE_WARPS * 32, 0, q_()>>>(a);
         cu(cudaGetLastError(), "fp4 product");
@@ -484,10 +487,10 @@ struct mnb_segment {
                 if (!a.pieces) return;
                 a.rows = rows; a.map = map; a.used = int(d.experts_used); a.clamp = d.relu_clamp;
                 if (map != MAP_DENSE) { a.groups = groups.as<expert_group>(); a.order = order.as<int>(); a.n_groups = n_groups.as<int>(); }
-                const int count = map == MAP_DENSE ? 1 : out_rows; // most groups there can be; the rest return at once
+                const int count = map == MAP_DENSE ? 1 : most_groups(rows); // those that are not there return at once
                 if (kind == 2) {
                     const int type = a.p[0].s ? 0 : float_type;
-                    float_kernel<8><<<a.tiles * (map == MAP_DENSE ? (rows + 7) / 8 : out_rows), 256, 0, q_()>>>(a, type);
+                    float_kernel<8><<<a.tiles * (map == MAP_DENSE ? (rows + 7) / 8 : count), 256, 0, q_()>>>(a, type);
                 } else if (kind == 0) {
                     if (dev->path == MATRIX) coded_launch<Q8, MATRIX>(a, count);
                     else if (dev->path == DOT) coded_launch<Q8, DOT>(a, count);
@@ -656,7 +659,16 @@ struct mnb_segment {
         if (observe) observer.begin(l.l.block, q_());
         const route_args a = route(l, rows);
         if (observe) observer.routes(l.l.block, ids.as<int32_t>(), rows, q_());
-        group_kernel<<<1, 512, unsigned(rows * a.used) * 8, q_()>>>(a);
+        if (rows <= MNB_MAX_ROWS) group_kernel<<<1, 512, unsigned(rows * a.used) * 8, q_()>>>(a);
+        else {
+            const int words = (rows + 31) / 32;
+            const unsigned grid = unsigned((rows * a.used + 255) / 256);
+            unsigned *bits = marks.as<unsigned>();
+            cu(cudaMemsetAsync(bits, 0, size_t(a.N) * words * 4, q_()), "router");
+            mark_kernel<<<grid, 256, 0, q_()>>>(a, bits, words);
+            plan_kernel<<<1, 256, unsigned(a.N) * 8, q_()>>>(a, bits, starts.as<int>(), words);
+            place_jobs_kernel<<<grid, 256, 0, q_()>>>(a, bits, starts.as<int>(), words);
+        }
         cu(cudaGetLastError(), "router");
         return a;
     }
@@ -864,7 +876,7 @@ struct mnb_segment {
         std::vector<float> v(size_t(d.max_rows) * d.width * d.streams, 0.01f), o(v.size());
         for (const uint32_t at : {0u, uint32_t(top)}) {
             if (at && (at > d.capacity - d.max_rows || !found)) continue;
-            for (uint32_t rows = 1; rows <= d.max_rows; rows++) {
+            for (uint32_t rows = 1; rows <= d.max_rows; rows = rows < 16 ? rows + 1 : rows * 2) {
                 clear(at);
                 step(at, rows, v.data(), o.data());
             }
@@ -1260,11 +1272,19 @@ MNB_EXPORT void mnb_close(mnb_device *device) {
 MNB_EXPORT const char *mnb_path(mnb_device *device) { return device ? device->name.c_str() : ""; }
 MNB_EXPORT const char *mnb_last_error(mnb_device *device) { return (device ? device->error : global_error).c_str(); }
 
+MNB_EXPORT int mnb_rows_v1(mnb_device *dev, const mnb_segment_desc *desc, mnb_rows *rows) {
+    return guard(dev, [&] {
+        need(dev && desc && rows && rows->struct_size >= sizeof(*rows), "invalid row query");
+        rows->max_rows = MNB_MAX_PROMPT_ROWS;
+        rows->best_rows = 0;
+        rows->flags = MNB_ROWS_EXACT;
+    });
+}
 MNB_EXPORT int mnb_segment_create(mnb_device *dev, const mnb_segment_desc *desc, mnb_segment **segment) {
     return guard(dev, [&] {
         need(dev && segment, "invalid segment");
         *segment = nullptr;
-        mnb::check_desc(desc);
+        mnb::check_desc(desc, MNB_MAX_PROMPT_ROWS);
         cu(cudaSetDevice(dev->index), "device");
         auto s = std::make_unique<mnb_segment>();
         s->dev = dev;

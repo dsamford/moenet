@@ -522,6 +522,46 @@ __global__ void group_kernel(const route_args p) {
     }
     *p.n_groups = n;
 }
+// Large batches: the same order and groups for any number of rows, in time proportional to the jobs. An expert occurs at most
+// once per row, so one bit per expert and row holds a batch, and the bits before a job's row give its place among its expert's.
+__global__ void mark_kernel(const route_args p, unsigned *bits, int words) {
+    const int j = blockIdx.x * blockDim.x + threadIdx.x;
+    if (j < p.rows * p.used) atomicOr(&bits[p.ids[j] * words + j / p.used / 32], 1u << (j / p.used % 32));
+}
+__global__ void plan_kernel(const route_args p, const unsigned *bits, int *start, int words) {
+    extern __shared__ int job[];     // [N] jobs before each expert's, then [N] groups before
+    int *group = job + p.N;
+    for (int e = threadIdx.x; e < p.N; e += blockDim.x) {
+        int c = 0;
+        for (int w = 0; w < words; w++) c += __popc(bits[e * words + w]);
+        start[e] = c;
+    }
+    __syncthreads();
+    if (threadIdx.x == 0) {
+        int j = 0, g = 0;
+        for (int e = 0; e < p.N; e++) {
+            const int c = start[e];
+            job[e] = j; group[e] = g;
+            j += c; g += (c + p.width - 1) / p.width;
+        }
+        *p.n_groups = g;
+    }
+    __syncthreads();
+    for (int e = threadIdx.x; e < p.N; e += blockDim.x) {
+        const int c = start[e];
+        for (int k = 0, g = group[e]; k < c; k += p.width) p.groups[g++] = expert_group{e, job[e] + k, min(c - k, p.width)};
+        start[e] = job[e];
+    }
+}
+__global__ void place_jobs_kernel(const route_args p, const unsigned *bits, const int *start, int words) {
+    const int j = blockIdx.x * blockDim.x + threadIdx.x;
+    if (j >= p.rows * p.used) return;
+    const int e = p.ids[j], row = j / p.used;
+    const unsigned *b = bits + e * words;
+    int rank = __popc(b[row / 32] & ((1u << (row % 32)) - 1));
+    for (int w = 0; w < row / 32; w++) rank += __popc(b[w]);
+    p.order[start[e] + rank] = j;
+}
 // z = sum_i w[i] part[i], then rms(z, norm). A block a row.
 __global__ void combine_kernel(const route_args p) {
     __shared__ float sum[32];
