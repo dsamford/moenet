@@ -188,12 +188,12 @@ struct mnb_segment {
     // Experts of some blocks on other cards, see mnb_place_experts_v1.
     struct Place {
         std::vector<int32_t> slots;
+        mnb_helpers helpers{}; // of this block: a border layer has others than the rest
         Memory table;
         Marks marks; // start, sent, own experts done, all products there
         uint32_t rows=0;
     };
     mutable std::map<int32_t,Place> places;
-    mnb_helpers helpers{};
     struct Exchange {
         Pinned ids,latent,numbers,products;
         hipEvent_t sent=nullptr,back=nullptr;
@@ -641,11 +641,11 @@ struct mnb_segment {
             delegated[i]=p.slots[selected[i]]<0;
             expected+=int(delegated[i]);
         }
-        const int n=helpers.start(helpers.context,l.l.block,rows,selected,static_cast<const float *>(x.latent.p));
+        const int n=p.helpers.start(p.helpers.context,l.l.block,rows,selected,static_cast<const float *>(x.latent.p));
         need(n==expected,"unexpected number of expert helper jobs");
         if(n) {
             auto *numbers=static_cast<int32_t *>(x.numbers.p);
-            need(helpers.finish(helpers.context,numbers,static_cast<float *>(x.products.p))==n,"an expert helper failed");
+            need(p.helpers.finish(p.helpers.context,numbers,static_cast<float *>(x.products.p))==n,"an expert helper failed");
             for(int i=0;i<n;i++) {
                 const auto index=uint32_t(numbers[i]);
                 need(index<jobs && delegated[index],"unexpected expert helper product");
@@ -1042,8 +1042,9 @@ MNB_EXPORT int mnb_place_experts_v1(mnb_segment *s,int32_t block,const int32_t *
         need(l.l.ffn==MNB_FFN_ROUTED && l.w.empty() && !s->places.count(block),"place experts of a routed block once, before uploading");
         int32_t next=0;
         for(uint32_t i=0;i<s->d.experts;i++) if(slots[i]!=-1) need(slots[i]==next++,"slots must ascend without gaps");
-        s->places[block].slots.assign(slots,slots+s->d.experts);
-        s->helpers=*h;
+        auto &p=s->places[block];
+        p.slots.assign(slots,slots+s->d.experts);
+        p.helpers=*h;
     });
 }
 MNB_EXPORT int mnb_border_choice_v1(mnb_segment *s,int32_t block,mnb_choice_fn ask,void *context) {

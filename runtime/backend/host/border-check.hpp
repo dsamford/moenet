@@ -55,6 +55,8 @@ struct Machine {
     size_t taken=0;
     std::unique_ptr<Session> beside; // a second card for the same layer
     std::unique_ptr<Helpers> near;
+    int32_t split=-1;                // another block of this machine with experts on the second card
+    std::unique_ptr<Helpers> own;
     // towards the machine behind
     bool first=false;
     int32_t block=-1;
@@ -64,7 +66,7 @@ struct Machine {
 
     ~Machine() {
         if(card) card->drop(); // before its helpers
-        near.reset(); held.reset();
+        near.reset(); own.reset(); held.reset();
     }
     void take(Part part) {
         const auto there=[&]{return part==CHOICE?in.has_choice():in.has_products();};
@@ -126,7 +128,7 @@ template<class C> struct Chain {
     uint32_t batch=0,request=1,end=0;
     std::function<void(std::vector<Bytes> &)> tamper; // changes the messages of the first border
 
-    Chain(C &check,const mnb_segment_desc &all,const std::vector<uint32_t> &at,const std::vector<Cut> &cuts,Padding padding=Padding::none):c(check) {
+    Chain(C &check,const mnb_segment_desc &all,const std::vector<uint32_t> &at,const std::vector<Cut> &cuts,Padding padding=Padding::none,const std::vector<uint32_t> &own={}):c(check) {
         const auto session=[&]{return std::make_unique<Session>(*c.lib,c.o.device,c.o.path.c_str(),c.o.threads);};
         uint32_t from=0;
         for(size_t i=0;i<=at.size();i++) {
@@ -160,6 +162,22 @@ template<class C> struct Chain {
                 x.card->ok(lib.border_choice_v1(x.card->seg,block,Joined::choice,&x.joined));
                 x.card->ok(lib.place_experts_v1(x.card->seg,block,slots.data(),&calls));
             }
+            if(!own.empty()) { // the machine's last routed block shares its experts too
+                uint32_t k=x.d.n_layers;
+                while(k && x.d.layers[k-1].ffn!=MNB_FFN_ROUTED) k--;
+                if(k>(i?1u:0u)) {
+                    x.split=x.d.layers[k-1].block;
+                    if(!x.beside) x.beside=session();
+                    x.own=std::make_unique<Helpers>();
+                    hold(*x.own,*x.beside,all,x.split,own);
+                    std::vector<int32_t> slots(all.experts,0);
+                    for(uint32_t id: own) slots[id]=-1;
+                    int32_t next=0;
+                    for(auto &s: slots) if(s>=0) s=next++;
+                    const auto calls=x.own->callbacks();
+                    x.card->ok(lib.place_experts_v1(x.card->seg,x.split,slots.data(),&calls));
+                }
+            }
             if(i<at.size()) {
                 x.first=true;
                 x.block=all.layers[to].block;
@@ -175,6 +193,7 @@ template<class C> struct Chain {
             }
             c.tensors(x.d,[&](const mnb_tensor &t) {
                 if(x.near && projection(t.name) && t.block==x.d.layers[0].block) upload(*x.near,t,cuts[i-1].near);
+                if(x.own && projection(t.name) && t.block==x.split) upload(*x.own,t,own);
                 x.card->ok(lib.segment_tensor(x.card->seg,&t));
             });
             if(x.first) {
@@ -290,6 +309,12 @@ template<class C> void run_check(C &c) {
         Chain<C> two(c,d,{2},{cut(H)},p);
         two.split=split;
         c.same(std::string(p==Padding::full?"padded in full":"padded in steps")+(split?", two parts":""),two.run(rows,mixed),want);
+    }
+    // A machine can also share experts of an ordinary block with a second card. Each block has its own helpers.
+    for(uint32_t n: {1u,N/4,H}) {
+        Chain<C> two(c,d,{2},{cut(H)},Padding::none,spread_set(N,n));
+        c.same(text("and an ordinary block on two cards, experts on the second",n),two.run(rows,mixed),want);
+        c.verdict("  both machines have such a block",two.m[0]->split==1 && two.m[1]->split==4,"yes");
     }
     // 2. Several borders at once. The machine in the middle has one block and both roles.
     std::vector<uint32_t> near;
