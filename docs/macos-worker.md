@@ -2,14 +2,14 @@
 
 A Mac with Apple Silicon can run routed layers on its GPU with Metal. It is a **worker only**: it dials out to the coordinator, so it needs no open port. The decoder and the draft model need another machine.
 
-> **Experimental.** The launcher has been tested with stand-ins and the Metal kernels with portable emulation. Apple compilation and real GPU execution still need validation. Stop at the first error. Review the log for private details before sharing it.
+> **Experimental.** The self-test passes on an M5 Max with the paths `simd` and `baseline`, and on an M4 with all three. The path `matrix` was corrected after the M5 test and has not run on an M5 since. One Flash session with an M5 Max as one of four homes has run. Stop at the first error. Review the log for private details before sharing it.
 
 ## What you need
 
 | | |
 |---|---|
-| Mac | Apple Silicon, macOS 14 or newer. Not an Intel Mac |
-| Tools | The Command Line Tools (`xcode-select --install`). Xcode is not needed |
+| Mac | Apple Silicon, macOS 14 or newer. Not an Intel Mac. Tested on macOS 26.6 and 27.0 |
+| Tools | The Command Line Tools (`xcode-select --install`). Xcode is not needed. The oldest SDK tested is 15.2 |
 | Node.js | 22 or newer for arm64. The build script can fetch the official one into the source folder, without sudo |
 | Disk | A few GB for source and build, then about 1.8 to 1.9 GB for each Nano layer and 0.3 GB for the tail. A Flash layer has about 6 GB |
 | Memory | Shared with everything else on the Mac, see [below](#how-much-memory-moenet-uses) |
@@ -32,13 +32,15 @@ node tools/gpu-cli.mjs inventory
 * The programs go to `.cache/macos-native`. Metal compiles the kernels when a program opens the GPU, which can take a moment the first time.
 * The script ends with a small self-test against the CPU reference. It must print `PASSED: 0 of ... checks failed`.
 
+The worker reports its opening path when connecting. During warm-up it times the paths that passed the bitwise check on its own layers. The local `MOENET_GPU_KERNELS` line shows the selection for each batch width or the reason for a fixed fallback. Placement measures generated layers under the same policy and keeps separate cached timings for fixed and automatic mode. To keep one path throughout, set `MOENET_GPU_FIXED_PATH=1` before starting the worker.
+
 Then test every advertised kernel path on small and full-size synthetic Nano layers. This needs no model files and can take several minutes.
 
 ~~~sh
 sh runtime/backend/metal/check-mac.sh "$PWD/.cache/macos-check"
 ~~~
 
-The script builds in a separate directory. Check the individual path results in `metal-small.txt` and `metal-full.txt` inside `metal-check.tar.gz`. Inspect the archive and inventory for private details before sharing. Flash requires the separate check below.
+The script builds in a separate directory. If a path is missing, the script prints the reason. Check the individual path results in `metal-small.txt` and `metal-full.txt` inside `metal-check.tar.gz`. Inspect the archive and inventory for private details before sharing. Flash requires the separate check below.
 
 ## 2. Join with a few layers
 

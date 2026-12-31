@@ -7,7 +7,7 @@ import {duplexPair,PassThrough} from 'node:stream';
 import {setTimeout as delay} from 'node:timers/promises';
 import {enrolledLink,flashDesk} from '../runtime/wan/flash-enrolled.mjs';
 import {flashPins} from '../runtime/wan/flash-expert-pins.mjs';
-import {openStage,runFlashSite} from '../runtime/wan/flash-runtime.mjs';
+import {openStage,runFlashSite,turn} from '../runtime/wan/flash-runtime.mjs';
 import {serveFlashHop} from '../runtime/wan/flash-chain.mjs';
 import {createHash} from 'node:crypto';
 import {checkFiles} from '../runtime/wan/flash-hash.mjs';
@@ -161,6 +161,42 @@ test('a loaded Flash stage serves one session after another with numbers that ke
   }
   assert.deepEqual(seen,[1,2,3,4,5,6]);
   assert.equal(await stage.close(),0);
+});
+
+for(const interrupted of [false,true]) test('a nonfinite reply retires the resident Flash worker'+
+  (interrupted?' even after an interrupted request':''),{timeout:5000},async t=>{
+  const [decoder,pipe]=duplexPair();
+  t.after(()=>{decoder.destroy();pipe.destroy();});
+  decoder.on('error',()=>{});
+  pipe.on('error',()=>{});
+  const frame=Buffer.alloc(flashCodec.wireSize(1,false,'float32'));
+  frame.write('MSG1');frame.writeUInt32LE(1,4);frame.writeUInt32LE(3,8);frame.writeUInt32LE(1,12);
+  const entered=Promise.withResolvers(),release=Promise.withResolvers(),broken=new AbortController();
+  const cards=[{id:'first',async forward(input) {return input;}},{id:'last',async forward(input) {
+    entered.resolve();
+    if(interrupted) await release.promise;
+    const reply=input.subarray(0,flashCodec.wireSize(1,true,'float32'));
+    reply.writeFloatLE(NaN,16);
+    return reply;
+  }}];
+  const session={context:4096,rows:8,rollback:7,pipeline:2,format:'float32',sites:[{id:'lab',cards}]};
+  const {stages,settle}=turn(cards,broken);
+  const run=serveFlashHop(session,0,{},stages,{pipe,timeout:3000});
+  decoder.write(frame);
+  await entered.promise;
+  if(interrupted) {
+    // A repeated input sequence ends the request before the worker replies.
+    decoder.end(frame);
+    await assert.rejects(run,/Invalid Flash sequence/);
+    assert.equal(broken.signal.aborted,false);
+    release.resolve();
+  } else await assert.rejects(run,/Nonfinite/);
+  await settle();
+  assert.equal(broken.signal.aborted,true);
+  assert.match(broken.signal.reason.message,/Nonfinite/);
+  assert.equal(broken.signal.reason.part,'stage');
+  assert.equal(broken.signal.reason.gpuWorker,1);
+  await assert.rejects(turn(cards,broken).stages[0].forward(frame,{}),/Nonfinite/);
 });
 
 // Two real stages with stand-in workers. The one named by FAULTY damages its second

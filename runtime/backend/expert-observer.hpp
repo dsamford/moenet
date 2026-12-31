@@ -7,6 +7,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdlib>
+#include <cstring>
 #include <stdexcept>
 #include <vector>
 
@@ -33,7 +34,7 @@ class ExpertObserver {
     size_t cursor=0,main_cursor=0;
     uint32_t width=0,limit=0;
     int32_t *slots=nullptr;
-    bool active=false;
+    bool active=false,timing=true;
 
     static void check(bool ok) {
         if(!ok) throw std::runtime_error("invalid or unavailable expert observation");
@@ -85,11 +86,15 @@ public:
     void setup(const mnb_segment_desc &d,bool concurrent) {
         const char *file=std::getenv("MNB_EXPERT_FILE");
         if(!file || !*file) return;
+        // Counting needs the ids only. Events are extra work for the GPU.
+        const char *timed=std::getenv("MNB_EXPERT_TIMING");
+        timing=!timed || std::strcmp(timed,"0");
         width=d.experts_used;
         limit=d.max_rows;
         for(uint32_t i=0;i<d.n_layers;++i) {
             if(d.layers[i].ffn!=MNB_FFN_ROUTED) continue;
             windows.push_back(Window{d.layers[i].block});
+            if(!timing) continue;
             auto &w=windows.back();
             check(MNB_EVENT(EventCreate)(&w.start)==MNB_EVENT(Success));
             check(MNB_EVENT(EventCreate)(&w.stop)==MNB_EVENT(Success));
@@ -112,6 +117,7 @@ public:
     // common, earlier origin on the same GPU even with a HIP split helper.
     void fork(int32_t block,Queue stream) {
         guarded([&]{
+            if(!timing) return;
             restart(block);
             auto &w=main_window(block);
             check(w.origin && MNB_EVENT(EventRecord)(w.origin,stream)==MNB_EVENT(Success));
@@ -119,12 +125,14 @@ public:
     }
     void begin_main(int32_t block,Queue stream) {
         guarded([&]{
+            if(!timing) return;
             auto &w=main_window(block);
             check(w.main_start && MNB_EVENT(EventRecord)(w.main_start,stream)==MNB_EVENT(Success));
         });
     }
     void end_main(int32_t block,Queue stream) {
         guarded([&]{
+            if(!timing) return;
             auto &w=main_window(block);
             check(w.main_stop && MNB_EVENT(EventRecord)(w.main_stop,stream)==MNB_EVENT(Success));
             ++main_cursor;
@@ -132,11 +140,11 @@ public:
     }
     void begin(int32_t block,Queue stream) {
         guarded([&]{
-            // With two streams fork() came first and has done this.
+            // With two timed streams fork() came first and has done this.
             if(!windows.empty() && !windows[0].origin) restart(block);
             auto &w=current(block);
             check(!w.rows && !w.closed);
-            check(MNB_EVENT(EventRecord)(w.start,stream)==MNB_EVENT(Success));
+            check(!timing || MNB_EVENT(EventRecord)(w.start,stream)==MNB_EVENT(Success));
         });
     }
     void routes(int32_t block,const int32_t *ids,uint32_t rows,Queue stream) {
@@ -153,7 +161,7 @@ public:
     void end(int32_t block,Queue stream) {
         guarded([&]{
             auto &w=current(block);
-            check(w.rows && MNB_EVENT(EventRecord)(w.stop,stream)==MNB_EVENT(Success));
+            check(w.rows && (!timing || MNB_EVENT(EventRecord)(w.stop,stream)==MNB_EVENT(Success)));
             w.closed=true;
             ++cursor;
         });
@@ -168,7 +176,7 @@ public:
         for(size_t i=0;i<cursor;++i) {
             auto &w=windows[i];
             if(!w.closed || (w.origin && main_cursor!=cursor)) return -1;
-            const float ms=elapsed(w.start,w.stop);
+            const float ms=timing?elapsed(w.start,w.stop):-1;
             float main_ms=-1,overlap_ms=-1;
             if(w.origin) {
                 main_ms=elapsed(w.main_start,w.main_stop);

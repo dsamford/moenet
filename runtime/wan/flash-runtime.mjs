@@ -161,7 +161,8 @@ export function flashStageSpec(plan,session,d,workers,manifest,dir,threads=2) {
   if(!blocks.length||!blocks.every((b,i)=>b===flashRouted[d.firstLayer-1+i]))
     throw Error('Missing Flash layer files');
   const paths=layers.map(l=>join(dir,l.file));
-  const env={...nativeEnvironment(w.id),...nativeVariables(w),...expertEnvironment(w),MNB_MODEL:flashId,MOENET_CONTEXT:String(session.context),
+  const env={...nativeEnvironment(w.id),...nativeVariables(w),...expertEnvironment(w,process.env,undefined,session.manifestSha256),
+    MNB_MODEL:flashId,MOENET_CONTEXT:String(session.context),
     MOENET_LAYER_FILES:'1',MOENET_CHAIN:'1',MOENET_COMPACT:'1',MOENET_GPU_ROWS:String(session.rows),
     ...flashMoveEnv(plan,d.id,workers)};
   // One line per batch, for the run report.
@@ -250,7 +251,7 @@ export async function openStage(bin,spec,session,d,move,signal,onExit) {
     }
     if(/^MOENET_GPU_(SHADERS|GRAPH) /.test(line)) observe?.(line);
     if(line.startsWith('MOENET_GPU_DEVICE ')) opened.resolve(line);
-    if(line.startsWith('MOENET_GPU_EXPERT_WARNING ')) console.error(w.id,line);
+    if(/^MOENET_GPU_(EXPERT_WARNING|KERNELS) /.test(line)) console.error(w.id,line);
     if(/^MOENET_GPU_(EXPERT_MOVE|MEMORY) /.test(line)) {
       evidence.push(line);
       if(line.startsWith('MOENET_GPU_MEMORY ')) allocated.resolve();
@@ -348,6 +349,17 @@ export function flashRequestReader(read) {
 export function forwardFlashDecoder(session,links,stages,{socket,readUp}) {
   links.readUp=readUp;
   return serveFlashHop(session,0,links,stages,{pipe:socket});
+}
+
+// The draft model uses other shaders past 2,048 positions. Without this prefix
+// their first use stops a request, on some drivers for more than half a minute.
+export function automaticWarmPrefix(config,{context,rollback,rows=8}) {
+  // The native prefill starts at prefix - rows. Put the entire tile on
+  // the long-context side, including the 16-row configuration.
+  const longWarmPrefix=2048+rows;
+  if(config.warmPrefix!==undefined||config.warmup===false||config.fillContextFromPrefix||
+     context-gpuWarmReserve(rollback)<longWarmPrefix) return config;
+  return {...config,warmPrefix:longWarmPrefix};
 }
 
 export function flashCoordinatorOptions(config,session,binding,workers,gpus) {
@@ -473,7 +485,7 @@ function observeStages(stages,observed) {
 // The stages of one session. They can outlive it: a frame that is still being computed
 // finishes first, because the native worker can't drop one. A stage that failed once
 // is never used again.
-function turn(stages,broken,observed) {
+export function turn(stages,broken,observed) {
   const busy=new Set();
   let over=false;
   observeStages(stages,observed);
@@ -484,7 +496,7 @@ function turn(stages,broken,observed) {
       const job=s.forward(frame,info);
       busy.add(job);
       try {return await job;} catch(e) {broken.abort(e);throw e;} finally {busy.delete(job);}
-    }})),
+    },invalidate(error) {broken.abort(error);}})),
     async settle() {
       over=true;
       await limit(Promise.all(busy),deadline).catch(e=>broken.abort(e));

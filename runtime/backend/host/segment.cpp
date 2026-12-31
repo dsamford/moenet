@@ -82,8 +82,10 @@ int list_devices() {
                 const bool known=lib.device_location && !lib.device_location(i,at,sizeof(at));
                 std::string paths;
                 for(const char c: std::string(d.paths)) paths+=c==','?std::string("\",\""):std::string(1,c);
+                std::string absent;
+                for(const auto &m: mnb::missing(lib,i,d.paths)) absent+=(absent.empty()?"":",")+std::string("{\"path\":")+json_quoted(m.path)+",\"reason\":"+json_quoted(m.why)+"}";
                 devices+=(i?",":"")+std::string("{\"index\":")+std::to_string(i)+",\"name\":"+json_quoted(d.name)+",\"arch\":"+json_quoted(d.arch)+
-                    ",\"driver\":"+json_quoted(d.driver)+",\"paths\":[\""+paths+"\"],\"deviceId\":"+(known?json_quoted(at):"null")+
+                    ",\"driver\":"+json_quoted(d.driver)+",\"paths\":[\""+paths+"\"]"+(absent.empty()?"":",\"missingPaths\":["+absent+"]")+",\"deviceId\":"+(known?json_quoted(at):"null")+
                     ",\"freeBytes\":"+std::to_string(d.memory_free)+",\"totalBytes\":"+std::to_string(d.memory_total)+"}";
             }
         } catch(const std::exception &e) {error=e.what(); devices.clear();}
@@ -182,7 +184,7 @@ void serve(const mnb::Session &s,const mnb_segment_desc &d,int first,int layer_c
             return;
         }
         if(marks && n==sizeof(h) && h[0]==mark) {
-            // [EXS1, 1 = start, prompt tokens or 0] or [EXS1, 2 = end, final position], then 0. No reply.
+            // [EXS1, 1 = start, prompt tokens or 0] or [EXS1, 2 = end, final position or 0], then 0. No reply.
             require((h[1]==1 || h[1]==2) && h[2]<=uint32_t(capacity) && !h[3],"invalid expert stream mark");
             if(h[1]==1) {prompt_length=int(h[2]); phases.start(prompt_length);}
             else phases.end();
@@ -322,7 +324,7 @@ int run(int argc,char **argv) {
     const std::string path=env("MNB_PATH");
     // The owner's segment drops its peer allocations before either device closes.
     std::unique_ptr<mnb::Session> peer;
-    mnb::Session s(*lib,index,path.c_str(),cpu?0:threads);
+    mnb::Session s(*lib,index,path.c_str(),cpu?0:threads,cpu?"":env("MNB_OPTIONS"));
     std::fprintf(stderr,"MOENET_GPU_DEVICE %s %s (native %s %d, path %s)\n",argv[2],info.name,lib->backend_name(),index,lib->path(s.dev));
     s.create(d);
     mnb::FlashMove split{};
@@ -338,7 +340,16 @@ int run(int argc,char **argv) {
         peer=std::make_unique<mnb::Session>(*lib,split.target,lib->path(s.dev),threads);
         s.ok(lib->bind_experts_v1(s.seg,peer->dev,split.block,uint32_t(split.first)));
     }
+    mnb::ExpertIdentity identity;
+    if(!stats_file.empty()) {
+        identity.model_sha256=env("MNB_MODEL_SHA256");
+        for(uint32_t i=0;i<d.n_layers;i++) {
+            const bool routed=d.layers[i].ffn==MNB_FFN_ROUTED;
+            identity.layers.push_back({d.layers[i].block,routed?d.experts:0,routed?d.experts_used:0});
+        }
+    }
     mnb::each_tensor(views,d,[&](const mnb_tensor &t) {
+        for(auto &l:identity.layers) if(l.block==t.block) l.add(t.name,t.type,t.data,t.bytes);
         if(flash && t.m>1) require(t.type==MNB_MXFP4,"Flash requires MXFP4 routed experts");
         s.ok(lib->segment_tensor(s.seg,&t));
     });
@@ -359,7 +370,7 @@ int run(int argc,char **argv) {
         stats=std::make_unique<mnb::ExpertStats>(stats_file,flash?model:"mistral-5-nano-mxfp4",
             lib->backend_name(),info.arch,lib->path(s.dev),index,false,
             peer?split.block:-1,peer?split.first:0,peer?split.target:-1,
-            int(d.max_rollback),env("MNB_EXPERT_FRAMES")=="1");
+            int(d.max_rollback),env("MNB_EXPERT_FRAMES")=="1",env("MNB_EXPERT_PAIRS")!="0",identity);
     }
     if(stats) std::fprintf(stderr,"MOENET_GPU_EXPERT_OPTIONS PROFILE 1 OVERLAP 0\n");
     if(stats && env("MNB_EXPERT_FRAMES")=="1") std::fprintf(stderr,"MOENET_GPU_EXPERT_FRAMES 1\n");

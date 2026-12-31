@@ -113,12 +113,13 @@ export function blockError(outputs,reference) {
   return worst;
 }
 
-export async function blockTest(card,{file,block,layered},{bin=gpuBin(),platform=process.platform,limitMs=300000,run=runBlock}={}) {
+export async function blockTest(card,{file,block,layered},{bin=gpuBin(),platform=process.platform,limitMs=300000,run=runBlock,disableHostVisibleVidmem=false}={}) {
   const args=device=>[file,device,'2',String(block)];
   const common={...(layered&&{MOENET_LAYER_FILES:'1'}),MOENET_CONTEXT:'4096',MOENET_COMPACT:'1',MOENET_CHAIN:'1'};
   const segment=join(bin,segmentName(platform));
   const outputs=await run({exe:segment,args:args(card.id),block,limitMs,
-    env:{...nativeEnvironment(card.id),...cardEnvironment(card),...common}});
+    env:{...nativeEnvironment(card.id),...cardEnvironment(card),...common,
+      ...(disableHostVisibleVidmem&&{GGML_VK_DISABLE_HOST_VISIBLE_VIDMEM:'1'})}});
   const reference=await run({exe:join(bin,nativeWorker(platform)),args:args('Vulkan0'),block,limitMs,
     env:{...nativeEnvironment('Vulkan0'),...nativeVariables({backend:'cpu',path:'',slots:'0'}),...common}});
   const error=blockError(outputs,reference);
