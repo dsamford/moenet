@@ -36,6 +36,9 @@ SOURCES = {
     "LICENSE", "THIRD_PARTY_NOTICES.md", "package.json", "docs/mistral-5-flash.md", "docs/flash-packages.md",
     "docs/gpu-telemetry.md", "docs/flash-compression.md", "tools/flash-compression.mjs",
     "docs/expert-coordinator.md",
+    # Only the public model geometry belongs here. Hardware and activation profiles stay local.
+    "docs/resident-experts.md", "tools/nano-profile.json", "tools/resident-planner.mjs",
+    "tools/resident-demand.mjs", "runtime/wan/resident-experts.mjs",
     "tools/gpu-cli.mjs", "packaging/moenet", "packaging/moenet.cmd",
     "examples/flash-lab.json", "examples/flash-mi50.json", "docs/mi50.md",
     "tools/flash-qualify.mjs", "tools/flash-plan.mjs", "tools/flash-trial.mjs",

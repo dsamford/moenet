@@ -4,12 +4,12 @@
 import {nativeExperts} from './gpu-model.mjs';
 import {maxCards} from './layer-files.mjs';
 import {runtimeReserve} from './gpu-cards.mjs';
-import {gpuPlan} from '../../tools/gpu-plan.mjs';
+import {gpuPlan,nanoResidentStages} from '../../tools/gpu-plan.mjs';
+import {residentKeepRatio} from './resident-experts.mjs';
 import {routed} from './network.mjs';
 import {chooseAfterUnload} from '../../tools/gpu-benchmark.mjs';
 
 const margin=512*2**20; // same physical free-memory cushion as chooseAfterUnload
-const keepRatio=1.03;
 
 // Model-independent admission. A requested machine must actually own layers.
 // Device ordinals are local to a machine, never usable as machine identities.
@@ -71,7 +71,7 @@ function prefer(a,b) {
 // A roster can stay constant while the optimizer swaps two cuts for a
 // single byte of extra slack. Reprice the actual previous split against
 // this probe, including current caps, worker reserves, KV and output head.
-function priorSplit(plan,{previous,tokens,profile,outputCap,rows,draftMode,returnHead,layers}) {
+function priorSplit(plan,{previous,tokens,profile,outputCap,rows,draftMode,returnHead,layers,expertPlan}) {
   const counts=previous.layerCounts;
   const [first,last]=plan.windowsRange??[plan.layerCounts[0],plan.layerCounts[0]];
   if(!Array.isArray(counts)||counts.length!==plan.devices.length||counts[0]<first||counts[0]>last||
@@ -88,7 +88,8 @@ function priorSplit(plan,{previous,tokens,profile,outputCap,rows,draftMode,retur
   });
   if(devices.some(d=>d.spareBytes<0)) return;
   const times=devices.map(d=>d.stageMs);
-  return {...plan,layerCounts,devices,
+  const pricing=plan.expertCostMs&&nanoResidentStages({profile,layers,expertPlan},devices);
+  return {...plan,layerCounts,devices,...(pricing&&{expertCostMs:pricing.costs(layerCounts)}),
     ...(plan.linuxBottleneckMs!==null&&{linuxBottleneckMs:Math.max(...times.slice(1))}),
     ...(plan.bottleneckMs!=null&&{bottleneckMs:Math.max(...times)})};
 }
@@ -103,7 +104,9 @@ export function chooseElastic(options) {
      (layers.remoteFrom!==undefined&&layers.remoteFrom!==0)||
      (layers.localTo!==undefined&&layers.localTo!==routed.length))
     throw Error('Elastic placement requires one local GPU and all 28 MXFP4 layer files on both sites');
-  return rankGpuSubsets(options,routed.length,chooseAfterUnload,priorSplit);
+  const priced=options.expertPlan&&nanoResidentStages(options,options.devices);
+  return rankGpuSubsets(options.expertPlan&&!priced?{...options,expertPlan:undefined}:options,
+    routed.length,chooseAfterUnload,priorSplit);
 }
 
 // Reuse the subset search, lower bound and stability policy for offline
@@ -133,7 +136,9 @@ export function rankGpuSubsets(options,layerCount,place,reprice,limit=maxCards,{
     if(mask!==all&&cards.some(c=>c.freeBytes===0)) continue;
     // A card is labelled memory-constrained only after all its possible
     // rosters have failed admission. Do not prune away that evidence.
-    if(!same&&best?.safe&&(possible&mask)===mask&&lowerBound(rates,layerCount)>best.score+1e-10) continue;
+    // A block-dependent cost can be lower than the nominal per-layer rate.
+    // That rate is no longer a sound lower bound for pruning a whole subset.
+    if(!options.expertPlan&&!same&&best?.safe&&(possible&mask)===mask&&lowerBound(rates,layerCount)>best.score+1e-10) continue;
     let plan;
     try {plan=place({...options,devices:cards});}
     catch(error) {
@@ -143,7 +148,7 @@ export function rankGpuSubsets(options,layerCount,place,reprice,limit=maxCards,{
     }
     possible|=mask;
     const evaluate=plan=>{
-      const costs=plan.layerCounts.map((n,i)=>n*rates[i]);
+      const costs=plan.expertCostMs??plan.layerCounts.map((n,i)=>n*rates[i]);
       const work=costs.reduce((n,v)=>n+v,0);
       const safe=plan.devices.every(d=>d.freeBytes-d.estimatedVramBytes>=margin);
       const spare=Math.min(...plan.devices.map(d=>d.spareBytes));
@@ -163,11 +168,12 @@ export function rankGpuSubsets(options,layerCount,place,reprice,limit=maxCards,{
     if(prefer(candidate,best)) best=candidate;
   }
   if(!best) throw capacityError;
-  const keep=[existing,incumbent].find(c=>c&&c.safe===best.safe&&c.score<=best.score+Math.log(keepRatio));
+  const keep=[existing,incumbent].find(c=>c&&c.safe===best.safe&&c.score<=best.score+Math.log(residentKeepRatio));
   const {indices,mask,plan,estimate:timing}=keep??best;
   if(timing) plan.networkEstimate=timing;
+  if(plan.expertCostMs) plan.policy='resident-experts';
   if(fallback!==undefined&&indices.some(i=>devices[i].layerMs===undefined)) {
-    plan.policy='estimated-layer-ms';
+    if(!plan.expertCostMs) plan.policy='estimated-layer-ms';
     if(plan.windowsRange) plan.bottleneckMs=null;
     if(indices.slice(1).some(i=>devices[i].layerMs===undefined)) plan.linuxBottleneckMs=null;
     plan.devices=plan.devices.map((d,j)=>devices[indices[j]].layerMs===undefined?

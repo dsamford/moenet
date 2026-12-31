@@ -1,0 +1,186 @@
+// Private, coordinator-only compilation. Freeze a representative workload at
+// server start. Probe live memory independently at every cold admission.
+import {readFile} from 'node:fs/promises';
+import {dirname,resolve} from 'node:path';
+import {pathToFileURL} from 'node:url';
+import nano from './nano-profile.json' with {type:'json'};
+import {flashGeometry,flashRouted} from '../runtime/wan/flash-model.mjs';
+import {flashCodec} from '../runtime/wan/flash-codec.mjs';
+import {wireSize} from '../runtime/wan/link-format.mjs';
+import {routed} from '../runtime/wan/network.mjs';
+import {residentDemand} from './resident-demand.mjs';
+import {fitsResidentFrame,validResidentUs,validateExpertPlan} from '../runtime/wan/resident-experts.mjs';
+
+function check(ok,what) {
+  if(!ok) throw Error('Invalid resident expert '+what);
+}
+const named=v=>typeof v==='string'&&/^[A-Za-z0-9_.:-]{1,96}$/.test(v);
+const positive=v=>Number.isFinite(v)&&v>0&&v<=1e6;
+const keys=(v,allowed)=>v&&typeof v==='object'&&!Array.isArray(v)&&Object.keys(v).every(k=>allowed.includes(k));
+const sum=xs=>xs.reduce((s,n)=>s+n,0);
+const micros=ms=>Math.max(1,Math.round(ms*1000));
+const mean=(xs,cost)=>sum(xs.map(b=>b.count*cost(b)))/sum(xs.map(b=>b.count));
+
+// Use measured effective rates, never marketing peak throughput. One weight
+// read per distinct expert per batch is an estimate. A compute-bound kernel
+// still processes every selected row, including later rejected drafts.
+function geometry(model) {
+  const flash=model==='flash';
+  const matrix=flash?flashGeometry.latent*flashGeometry.expertWidth:nano.latent*nano.expertHidden;
+  const bytes=2*matrix*17/32,ops=4*matrix;
+  return {
+    blocks:flash?flashRouted:routed,
+    transfer:rows=>(flash?flashCodec.wireSize:wireSize)(rows,false,'float32'),
+    execution:(card,distinct,jobs)=>Math.max(bytes*distinct/(card.memoryGBps*1e6),ops*jobs/(card.computeTops*1e9))
+  };
+}
+
+// Build the same workload mix for all blocks. A partial set of snapshots
+// must not make an unobserved block free or invent its split dispatch rate.
+function workload(demand,minimum) {
+  const byShape=new Map();
+  for(const samples of demand.values()) for(const b of samples) {
+    if(b.count<minimum) continue;
+    const key=b.phase+'/'+b.rows;
+    if(!byShape.has(key)) byShape.set(key,[]);
+    byShape.get(key).push(b);
+  }
+  check(byShape.size,'profiles (no non-warm-up batch shape has enough samples)');
+  const reference=Array.from(byShape.values(),xs=>({
+    phase:xs[0].phase,rows:xs[0].rows,count:sum(xs.map(x=>x.count)),
+    distinct:mean(xs,x=>x.distinct),jobs:xs[0].jobs,cuts:null
+  }));
+  return block=>reference.map(base=>{
+    const b=demand.get(block)?.find(s=>s.phase===base.phase&&s.rows===base.rows&&s.count>=minimum);
+    return b?{...b,count:base.count}:base;
+  });
+}
+
+export function compileResidentPlan(model,settings,profiles,reference=[]) {
+  check(['flash','nano'].includes(model)&&keys(settings,['modelSha256','profiles','cards','links','minBatches']),'settings');
+  const {cards,links=[],modelSha256,minBatches=20}=settings;
+  check(Number.isSafeInteger(minBatches)&&minBatches>=1,'minBatches');
+  check(Array.isArray(cards)&&cards.length>=2&&cards.length<=72&&Array.isArray(links)&&links.length<=512,'hardware inventory');
+  const demand=residentDemand(model,modelSha256,profiles);
+  const {blocks,execution,transfer}=geometry(model);
+  const shapes=workload(demand,minBatches),loads=blocks.map(shapes);
+  const devices=new Map();
+  const prices=cards.map(card=>{
+    check(keys(card,['site','id','memoryGBps','computeTops','baseMs','pci','arch'])&&
+      named(card.site)&&named(card.id)&&positive(card.memoryGBps)&&positive(card.computeTops)&&
+      (card.baseMs===undefined||card.baseMs===0||positive(card.baseMs))&&
+      (card.pci===undefined||named(card.pci))&&(card.arch===undefined||typeof card.arch==='string'&&card.arch.trim().length>0),
+      'GPU rates or binding');
+    const {site,id,baseMs=0}=card,key=site+'/'+id;
+    check(!devices.has(key),'duplicate GPU');
+    devices.set(key,card);
+    // Layer benchmarks are indexed by width. Keep these subtotals local to
+    // the compiler so mixed decode/prefill demand cannot inflate the residual.
+    const widths=new Map();
+    for(const x of loads[0]) {
+      if(widths.has(x.rows)) continue;
+      const atWidth=loads.map(xs=>mean(xs.filter(b=>b.rows===x.rows),b=>execution(card,b.distinct,b.jobs)));
+      widths.set(x.rows,sum(atWidth)/blocks.length);
+    }
+    reference.push(widths);
+    return {site,id,us:loads.map(xs=>micros(baseMs+mean(xs,b=>execution(card,b.distinct,b.jobs))))};
+  });
+  const plan={model,modelSha256,cards:prices,links:[],splits:[]};
+  for(const link of links) {
+    check(keys(link,['site','from','to','latencyUs','bandwidthGBps','split'])&&
+      named(link.site)&&named(link.from)&&named(link.to)&&link.from!==link.to&&positive(link.bandwidthGBps)&&
+      (link.latencyUs===0||positive(link.latencyUs))&&(link.split===undefined||typeof link.split==='boolean'),'local link');
+    const {site,from,to,latencyUs,bandwidthGBps}=link;
+    const a=devices.get(site+'/'+from),b=devices.get(site+'/'+to);
+    check(a&&b,'link endpoint');
+    const copy=bytes=>bytes/(bandwidthGBps*1e6);
+    plan.links.push({site,from,to,us:micros(latencyUs/1000+mean(loads[0],x=>copy(transfer(x.rows))))});
+    if(!link.split) continue;
+    check(model==='flash','split (requires Flash HIP)');
+    for(const [i,xs] of loads.entries()) {
+      if(xs.some(x=>!x.cuts)) continue;
+      // HIP stages both branches through the host, even on batches with no
+      // delegated jobs. Price the fixed traffic separately from dispatch.
+      const deltaUs=Array.from({length:15},(_,k)=>{
+        const combined=mean(xs,x=>{
+          const part=x.cuts[k];
+          const local=execution(a,x.distinct-part.distinct,x.jobs-part.jobs);
+          const helper=execution(b,part.distinct,part.jobs);
+          return Math.max(local,helper)+copy(x.rows*190544)+part.touch*latencyUs/1000;
+        });
+        const before=mean(xs,x=>execution(a,x.distinct,x.jobs));
+        return micros(combined)-micros(before);
+      });
+      plan.splits.push({site,from,to,layer:i+1,deltaUs});
+    }
+  }
+  return validateExpertPlan(plan,model,modelSha256);
+}
+
+// Hardware identity and private paths never come from the network. Never
+// apply a two-site alias to a different named machine in a multi-host plan.
+export function priceRoster(source,modelSha256,sites,{single,log=()=>{},rows}={}) {
+  if(!source) return;
+  const {plan,bindings}=source;
+  check(plan.modelSha256===modelSha256,'calibration for the active model digest');
+  const selected=[],ids=new Set();
+  const siteName=site=>single&&site===single?'remote':site;
+  const namedWorker=single&&bindings.some(c=>c.site===single);
+  for(const {id,devices} of sites) for(const d of devices) {
+    const site=single&&id===single&&!namedWorker?'remote':id;
+    const i=bindings.findIndex(c=>c.site===site&&c.id===d.id),binding=bindings[i];
+    if(!binding||binding.pci!==undefined&&binding.pci!==(d.pci??d.worker?.pci)||
+       binding.arch!==undefined&&binding.arch!==d.worker?.arch) {
+      log('Resident expert placement unavailable for this roster. Using standard automatic placement.');
+      return;
+    }
+    // A full-layer measurement already includes its expert work. Use only
+    // the residual as a fixed cost, and never scale down the physical floor.
+    const {us}=plan.cards[i],observed=d.layerMs??d.flashLayerMs?.[rows];
+    const reference=source.reference?.[i]?.get(rows);
+    const base=binding.baseMs===undefined&&positive(observed)&&reference!==undefined?
+      Math.max(0,Math.round((observed-reference)*1000)):0;
+    selected.push({...plan.cards[i],site:siteName(site),us:us.map(v=>v+base)});
+    ids.add(site+'/'+d.id);
+  }
+  const subset=xs=>xs.filter(x=>ids.has(x.site+'/'+x.from)&&ids.has(x.site+'/'+x.to))
+    .map(x=>({...x,site:siteName(x.site)}));
+  const priced={...plan,cards:selected,splits:subset(plan.splits),links:subset(plan.links)};
+  // The source passed validation at compile time. A live residual may push
+  // either a price or the control frame past its limit. Do not partly price it.
+  const byId=new Map(selected.map(c=>[c.site+'/'+c.id,c.us]));
+  if(!fitsResidentFrame(priced)||selected.some(c=>!c.us.every(validResidentUs))||
+    priced.splits.some(s=>s.deltaUs.some(delta=>!validResidentUs(byId.get(s.site+'/'+s.from)[s.layer-1]+delta)))) {
+    log('Live expert prices exceeded the supported range. Using standard automatic placement.');
+    return;
+  }
+  return validateExpertPlan(priced,plan.model,modelSha256);
+}
+
+async function json(file) {
+  return JSON.parse((await readFile(file,'utf8')).replace(/^\uFEFF/,''));
+}
+export async function loadResidentPricing(file) {
+  if(file===undefined) return {};
+  const settings=await json(file),out={};
+  check(keys(settings,['nano','flash'])&&Object.keys(settings).length,'configuration');
+  for(const [model,config] of Object.entries(settings)) {
+    check(Array.isArray(config?.profiles)&&config.profiles.length>0&&
+      config.profiles.every(s=>typeof s==='string'&&s.trim()),'profile paths');
+    const profiles=[];
+    for(const path of config.profiles) profiles.push(await json(resolve(dirname(file),path)));
+    const reference=[];
+    const plan=compileResidentPlan(model,config,profiles,reference);
+    out[model]={plan,bindings:config.cards,reference};
+  }
+  return out;
+}
+
+// Offline preflight shows coverage only. No profile or placement costs on stdout.
+if(process.argv[1]&&import.meta.url===pathToFileURL(process.argv[1]).href) {
+  if(process.argv.length!==3) throw Error('Usage: node tools/resident-planner.mjs SETTINGS.json');
+  for(const {plan} of Object.values(await loadResidentPricing(process.argv[2]))) {
+    console.log(plan.model+' '+plan.cards.length+' GPU profiles, '+plan.links.length+' local links, '+
+      plan.splits.length+' directional layer split estimates');
+  }
+}

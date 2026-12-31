@@ -15,6 +15,7 @@ import {siteConfig,gpuPlan,gpuRows,gpuDraftMode,gpuDraftSelection,localVramLimit
 import {qualitySuiteVersion,validateQualityCase} from './quality-cases.mjs';
 import {runSite,placementDevices,localWorkers,cardMarks,nativeLaunchGuard} from './gpu-sites.mjs';
 import {chooseChain,describeChain} from './gpu-chain-plan.mjs';
+import {loadResidentPricing,priceRoster} from './resident-planner.mjs';
 import {chainParts,machineOf,runChain} from './gpu-chain-session.mjs';
 import {PeerSite,introduceMachines} from './gpu-peer-links.mjs';
 import {introduceFlash,primeFlash,waitFlashPeers} from './flash-peer-links.mjs';
@@ -460,6 +461,26 @@ export async function connectFlash({state=defaultState,config,signal,keep=true,r
 
 export async function startServer(opts,{modelRoot=join(home,'models','phase0'),sendFiles=sendLayers,sendLayer=sendLayerFiles,run=runSite,probe=placementDevices,prepare=prepareCache,prepareLayers=prepareLayerCache,resolveLocal=localWorkers,marks=cardMarks,testLocal=testCards,beating,runFlash=runFlashSite,flashProbe:probeFlash=flashProbe,time=layerTime,log=console.log}={}) {
   const model=gpuModel(opts.profile),{id:profile}=model;
+  const pricing=await loadResidentPricing(opts['resident-experts']);
+  if(pricing.nano&&(!model.tail||pricing.nano.plan.modelSha256!==model.sha256))
+    throw Error('Resident Nano calibration requires the same MXFP4 model digest as --profile');
+  function chainPricing(local,machines,rows) {
+    if(!pricing.nano) return {};
+    const sites=[local,...machines].map(m=>({id:m.id,devices:m.cards}));
+    return {expertPlan:priceRoster(pricing.nano,model.sha256,sites,{log,rows})};
+  }
+  function singlePricing(options,id) {
+    if(!pricing.nano) return options;
+    if(!pricing.nano.bindings.some(c=>c.site===id)&&[...live.keys()].some(other=>other!==id)) {
+      log('Use a named Nano pricing entry when several workers are connected. Using standard placement.');
+      return options;
+    }
+    const boundary=options.layers?.localCards??1;
+    const sites=[{id:'coordinator',devices:options.devices.slice(0,boundary)},
+      {id,devices:options.devices.slice(boundary)}];
+    options.expertPlan=priceRoster(pricing.nano,model.sha256,sites,{single:id,log,rows:options.rows});
+    return options;
+  }
   const state=resolve(opts.state??defaultState);
   await privateDir(state);
   const bindings=siteBindings(opts),named=Object.values(bindings);
@@ -664,6 +685,7 @@ export async function startServer(opts,{modelRoot=join(home,'models','phase0'),s
         notes.push('Planned with a general layer time for '+untimed.map(m=>m.id).join(', ')+'. --layer-ms on that worker makes the plan more exact');
       const options={tokens,profile,outputCap:outputTokens,rows:asked.rows,draftMode:asked.draftMode,policy:asked.policy,depth:asked.depth,returnMode};
       const local=await coordinator(asked.rows);
+      Object.assign(options,chainPricing(local,machines,asked.rows));
       // Decide which machines will handle the request before exchanging any
       // addresses. Only neighbours of that chain need to meet each other.
       const placement={...options,coordinator:local,machines,include,spare:true};
@@ -753,7 +775,7 @@ export async function startServer(opts,{modelRoot=join(home,'models','phase0'),s
 
   // Flash uses this port and the enrollment of the workers. Its cards must be free,
   // so a loaded Nano session has to be released first, and Nano waits for Flash.
-  const discovery=flashDiscovery({put,get,beat,beating,log,busy:id=>stopped||live.has(id)||flash.has(id)});
+  const discovery=flashDiscovery({put,get,beat,beating,log,pricing:pricing.flash,busy:id=>stopped||live.has(id)||flash.has(id)});
   const flash=flashDesk({put,get,beat,beating,log,offer:discovery.offer,introduce:opts['peer-links']?introduceFlash:undefined,
     requireStartupProbe:process.env.MOENET_FLASH_REQUIRE_PROBES==='1',
     prime:opts['peer-links']?primeFlash:undefined,
@@ -966,14 +988,15 @@ export async function startServer(opts,{modelRoot=join(home,'models','phase0'),s
       current.devices=devices;
       const machines=[...others,[current.id,current]].map(([id,c])=>machineOf(id,c,c.devices));
       try {
-        const plan=chooseChain({...assignmentRun,profile,coordinator:await coordinator(assignmentRun.rows),machines,include:current.syncOnly?[current.id]:[],spare:true});
+        const me=await coordinator(assignmentRun.rows);
+        const plan=chooseChain({...assignmentRun,profile,coordinator:me,machines,...chainPricing(me,machines,assignmentRun.rows),include:current.syncOnly?[current.id]:[],spare:true});
         for(const line of describeChain(plan)) log(line);
         return chainParts(plan)[plan.ids.indexOf(current.id)]??[];
       } catch(e) {log('No layers for '+current.id+' yet. '+format(e));return [];}
     }
     const local=await probe({...cfg,...choice});
-    const choose=()=>chooseAfterUnload({...assignmentRun,profile,layers,returnHead:false,
-      devices:[...local,...devices].map((d,i)=>({...d,worker:[...workers,...remoteWorkers][i]}))});
+    const choose=()=>chooseAfterUnload(singlePricing({...assignmentRun,profile,layers,returnHead:false,
+      devices:[...local,...devices].map((d,i)=>({...d,worker:[...workers,...remoteWorkers][i]}))},current.id));
     let layerCounts;
     try {({layerCounts}=choose());}
     catch(e) {
@@ -1206,9 +1229,9 @@ export async function startServer(opts,{modelRoot=join(home,'models','phase0'),s
             current.marks=residentProbe?[...new Set([...(current.marks??[]),...remote.marks])]:remote.marks;
           }
           current.available=host.map(d=>d.id);
-          return {tokens:task.tokens,profile,layers,devices:[{...local[0],worker:workers[0],
+          return singlePricing({tokens:task.tokens,profile,layers,devices:[{...local[0],worker:workers[0],
               layerMs:layerCosts(layerMs,cards,rows)[local[0].id]??local[0].layerMs},...host],
-            outputCap:capacity,rows,draftMode,flexible:true,fullCache:true,returnHead:current.session.returnMode==='head'};
+            outputCap:capacity,rows,draftMode,flexible:true,fullCache:true,returnHead:current.session.returnMode==='head'},id);
         }
         if(!Array.isArray(remote.devices)||remote.devices.length!==cfg.linuxDevices.length||
            remote.devices.some((d,i)=>d?.id!==cfg.linuxDevices[i])) throw Error('Wrong enrolled GPU order');
@@ -1219,7 +1242,7 @@ export async function startServer(opts,{modelRoot=join(home,'models','phase0'),s
         // that justified the move. It is scoped to this fixed connection.
         if(remote.devices.some(d=>d.layerMs!==undefined)) learned=undefined;
         if(learned) devices.forEach((d,i)=>{d.layerMs=learned[i];});
-        return {tokens:task.tokens,profile,devices,outputCap:capacity,rows,draftMode,flexible:extended,fullCache,...(layers&&{layers}),returnHead:current.session.returnMode==='head'};
+        return singlePricing({tokens:task.tokens,profile,devices,outputCap:capacity,rows,draftMode,flexible:extended,fullCache,...(layers&&{layers}),returnHead:current.session.returnMode==='head'},id);
       }
       async function place(reload) {
         const options=await resources();

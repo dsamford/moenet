@@ -4,6 +4,8 @@ The current router remains authoritative. The immediate goal is to measure how o
 
 ## Placement before inference
 
+See the [resident optimizer guide](resident-experts.md) for the opt-in implementation, deployment limits and configuration.
+
 The design target is a stable, preloaded map from each logical expert to one or more physical GPU locations. Separate the two decisions.
 
 * **When admitting a model**, choose where the weights live. Reserve memory and load or verify all assigned weights before the first activation. Reuse a compatible resident plan across requests. Track the model digest, device identities, kernel support and memory reservations with the plan.
@@ -21,7 +23,7 @@ There is no periodic expert migration. A change in demand can inform the next pl
 
 The current Flash implementation can place a contiguous suffix of experts on a compatible local HIP helper at load time. `--move` below evaluates a hypothetical split offline. General multi-layer pools, arbitrary expert sets, replica selection and a bandwidth-aware placement optimizer are design targets. The Linux shared-memory path in #47 passes batches between consecutive local workers. It does not relocate expert weights.
 
-For the first implementation, reuse the existing [placement search](../tools/placement-search.mjs) and [expert balance simulator](../tools/expert-balance.mjs) for offline comparisons. Bridge validated native counts to their inputs and treat simulated rankings as proposals. Score only layouts that the live allocator can represent. Start with a fixed owner/helper cut per pair, evaluated across both prefill and generation on held-out workloads. Keep the prior feasible assignment on missing evidence or a tie. Record a separate reason for a forced capacity change.
+The opt-in allocator uses native counts to score supported ranges and hardware-compatible Flash splits. The existing [placement search](../tools/placement-search.mjs) and [expert balance simulator](../tools/expert-balance.mjs) can compare alternative ownership rules offline. Treat simulated rankings as proposals. Score only layouts that the live allocator can represent. Use a fixed owner/helper cut per pair across prefill and generation and evaluate it on held-out workloads. Keep the prior feasible assignment on a tie.
 
 ## Counter interface for collaborators
 

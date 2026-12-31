@@ -8,6 +8,7 @@ import {flashLayout,flashRoute} from '../runtime/wan/flash-runtime.mjs';
 import {assembleFlash,sanitizeFlashProbe,validateFlashAssignment} from './flash-auto.mjs';
 import {flashFetchBudget,flashFetchLayoutSha256,ensureFlashLayers} from '../runtime/wan/flash-fetch.mjs';
 import {maxBoxes} from '../runtime/wan/layer-files.mjs';
+import {priceRoster} from './resident-planner.mjs';
 
 const waitMs=3600000;
 export async function automaticProbe(config,state,probe,signal,limits) {
@@ -29,7 +30,7 @@ export async function automaticProbe(config,state,probe,signal,limits) {
   return sanitizeFlashProbe(JSON.parse(JSON.stringify({id:config.site,devices,manifestSha256})),{coordinator:config.coordinator});
 }
 
-export function flashDiscovery({put,get,beat,beating,log,busy}) {
+export function flashDiscovery({put,get,beat,beating,log,busy,pricing}) {
   const offers=new Map();
   async function offer(socket,read,{id,inventory,intermediate=false}) {
     const probe=sanitizeFlashProbe(inventory);
@@ -79,16 +80,37 @@ export function flashDiscovery({put,get,beat,beating,log,busy}) {
   }
   async function assign(trial,config,coordinator,run) {
     const selected=select(trial,config);
+    let supported=true;
     const remote=await Promise.all(selected.map(async e=>{
-      const {inventory}=await ask(e,{op:'refresh'});
+      const {inventory,prices}=await ask(e,{op:'refresh',...(pricing&&{prices:1})});
+      if(prices!==1) supported=false;
       const p=sanitizeFlashProbe(inventory);
       if(p.id!==e.site||p.manifestSha256!==coordinator.manifestSha256) throw Error('Wrong Flash site or split at '+e.site);
       return e.probe=p;
     }));
     if(trial.manifestSha256&&trial.manifestSha256!==coordinator.manifestSha256) throw Error('Wrong coordinator model');
-    const route=assembleFlash({...trial,epoch:trial.epoch??Date.now(),relay:true,
-      manifestSha256:coordinator.manifestSha256},[coordinator,...remote]);
-    const {session}=flashRoute(route.snapshot,route.options);
+    const sites=[coordinator,...remote];
+    if(pricing&&!supported) log('An older Flash site needs standard automatic placement.');
+    const expertPlan=priceRoster(supported?pricing:undefined,coordinator.manifestSha256,sites,{log,rows:trial.rows??8});
+    // Probe before admission on the already authenticated control sockets.
+    // The later bandwidth probes still belong to the actual execution links.
+    const links=expertPlan?{...trial.links}:trial.links;
+    if(expertPlan) await Promise.all(selected.map(async e=>{
+      if(Object.hasOwn(links,e.site)&&links[e.site].rttMs!==undefined) return;
+      const samples=[];
+      for(let ping=1;ping<=3;ping++) {
+        const before=performance.now();
+        const reply=await ask(e,{op:'pricePing',ping},10000);
+        if(reply?.pong!==ping) throw Error('Unexpected Flash pricing reply');
+        samples.push(performance.now()-before);
+      }
+      const rttMs=Math.round(samples.sort((a,b)=>a-b)[1]*1000)/1000;
+      links[e.site]={...links[e.site],rttMs};
+    }));
+    const route=assembleFlash({...trial,links,expertPlan,epoch:trial.epoch??Date.now(),relay:true,
+      manifestSha256:coordinator.manifestSha256},sites);
+    const {session,plan}=flashRoute(route.snapshot,route.options);
+    if(plan.expertCostMs) log('Flash resident expert estimates (ms) '+plan.expertCostMs.join(', ')+' local splits '+plan.expertMoves.length);
     const group=session.sites.slice(1).map(s=>selected.find(e=>e.site===s.id));
     if(group.at(-1).intermediate) throw Error('The last Flash site requires a local split with the tail');
     const ids=Object.fromEntries(group.map(e=>[e.site,e.id]));
@@ -139,7 +161,10 @@ export async function receiveFlashAssignment({config,state,id,socket,read,probe,
           old.worker.backend===d.worker.backend&&old.worker.arch===d.worker.arch)))
           throw Error('Local Flash device identity changed. Reconnect with the new inventory.');
         inventory=next;
-        await put(socket,{inventory});continue;
+        await put(socket,{inventory,...(msg.prices===1&&{prices:1})});continue;
+      }
+      if(msg.op==='pricePing'&&Number.isInteger(msg.ping)&&msg.ping>=1&&msg.ping<=3) {
+        await put(socket,{pong:msg.ping});continue;
       }
       if(msg.op!=='assign') throw Error('Expected Flash placement');
       const {session}=validateFlashAssignment(config,inventory,msg.route);
