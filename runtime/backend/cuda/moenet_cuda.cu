@@ -9,6 +9,7 @@
 //   baseline  plain integer multiplication
 #include "../tensors.hpp"
 #include "ops.cuh"
+#include "mixer.cuh"
 #include "fp4.cuh"
 #define MNB_OBSERVE_CUDA 1
 #include "../expert-observer.hpp"
@@ -160,6 +161,7 @@ struct mnb_segment {
     memory iq, iw, found, pick, aw, part;  // attention
     memory router, ids, idw, order, groups, n_groups, epart, marks, starts;
     mutable mnb::ExpertObserver observer;
+    int wide_recurrence_from = 17, tile_search_from = 17; // rows from which the kernels of mixer.cuh are used
     cudaStream_t expert_stream = nullptr, submission = nullptr;
     cudaEvent_t input_ready = nullptr, experts_done = nullptr;
     bool report_overlap = false;
@@ -269,6 +271,11 @@ struct mnb_segment {
             if (R > MNB_MAX_ROWS) { marks = device(N * ((R + 31) / 32) * 4); starts = device(N * 4); }
         }
         observer.setup(d,expert_stream!=nullptr);
+        // For tests: the fewest rows for which the kernels of mixer.cuh are used (1 = always, 100000 = never). Same bits either way.
+        const auto fewest = [](const char *name, int &rows) { const char *v = std::getenv(name); if (v && std::atoi(v) > 0) rows = std::atoi(v); };
+        fewest("MNB_CUDA_RECUR", wide_recurrence_from); fewest("MNB_CUDA_FIND", tile_search_from);
+        if (attention && d.index_dim <= SEARCH_I) // more than 48 KiB must be asked for
+            cu(cudaFuncSetAttribute(find_tile_kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, int(tile_bytes(int(d.index_heads)))), "index search");
         host += observer.host_bytes();
         for (auto &l : L) {
             if (l.l.mixer == MNB_MIXER_ATTENTION) {
@@ -560,6 +567,13 @@ struct mnb_segment {
             const int kept = std::min(a.rows, int(d.max_rollback + d.rnn_conv));
             ring_kernel<<<unsigned((int64_t(kept) * U + 255) / 256), 256, 0, q_()>>>(a, kept);
         }
+        if (a.rows >= wide_recurrence_from && wide_recurrence(a.D, a.V, a.R)) {
+            unit_kernel<<<unsigned((int64_t(a.rows) * a.H * (1 + a.R) + 7) / 8), 256, 0, q_()>>>(a);
+            factor_kernel<<<unsigned((int64_t(a.rows) * a.H * (a.V + 1 + a.R) + 255) / 256), 256, 0, q_()>>>(a);
+            recur_wide_kernel<3><<<unsigned(HV / WIDE_ROWS), 32 * WIDE_WARPS, 0, q_()>>>(a);
+            head_norm(a);
+            return;
+        }
         const unsigned grid = unsigned((HV + 7) / 8);
         const int lanes = (a.D + 31) / 32;
         if (lanes <= 1) recur_kernel<1><<<grid, 256, 0, q_()>>>(a);
@@ -597,7 +611,12 @@ struct mnb_segment {
     }
     void search(const attn_args &a, bool choose) {
         const int64_t held = int64_t(a.pos) + a.row0 + a.rows;
-        if (a.G <= FIND_HEADS && a.I <= 128)
+        if (a.rows >= tile_search_from && a.I <= SEARCH_I) {
+            const int sets = (a.rows + SEARCH_ROWS - 1) / SEARCH_ROWS;
+            int stretch = 512; // shorter while there are few blocks for the card
+            while (stretch > SEARCH_KEYS && (held + stretch - 1) / stretch * sets < 256) stretch /= 2;
+            find_tile_kernel<<<unsigned((held + stretch - 1) / stretch * sets), 256, tile_bytes(a.G), q_()>>>(a, stretch);
+        } else if (a.G <= FIND_HEADS && a.I <= 128)
             find8_kernel<<<unsigned(((held + FIND_KEYS - 1) / FIND_KEYS * ((a.rows + FIND_ROWS - 1) / FIND_ROWS) + 7) / 8), 256, 0, q_()>>>(a);
         else find_kernel<<<unsigned((held * a.rows + 7) / 8), 256, 0, q_()>>>(a);
         if (choose) pick_kernel<<<a.rows, 1024, 0, q_()>>>(a);

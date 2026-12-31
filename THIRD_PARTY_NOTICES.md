@@ -36,6 +36,10 @@ SOFTWARE.
 
 The 8-bit products in `runtime/backend/metal/tensor.metal` follow the structure of [MLX](https://github.com/ml-explore/mlx)'s `quantized_nax.h` (one tensor operation per group of 32 inputs, then the scales of the group), written anew for Moenet's storage. MLX is copyright © 2023 Apple Inc. and licensed under the [MIT License](https://github.com/ml-explore/mlx/blob/main/LICENSE), whose text is the same as the MIT text above.
 
+## Basalt and Strata
+
+The large-batch recurrence in `runtime/backend/cuda/mixer.cuh` uses the register layout of the prompt scan in [Basalt](https://github.com/jesdga95/basalt), and the index scores beside it use the idea of reading a stretch of keys once for many rows from [Strata](https://github.com/Niko1221/Strata). Both were written anew for Moenet, with Moenet's order of additions. Basalt is copyright © 2026 Jesús Gulfo and Strata is copyright © 2026 Niko1221 and the Strata contributors. Both are under the MIT License, whose text is the same as the MIT text above.
+
 ## Prebuilt runtime packages
 
 The Windows and Linux downloads contain modified llama.cpp and GGML binaries built for this trial, the [Node.js v22.23.2 distribution](https://nodejs.org/dist/v22.23.2/) and a copy of each upstream notice. The Windows download uses the GGML Vulkan backend from [llama.cpp b13735](https://github.com/ggml-org/llama.cpp/releases/tag/b13735) and includes the [MSYS2 UCRT64 OpenSSL package](https://repo.msys2.org/mingw/ucrt64/), version 4.1.1-3. The Linux server uses the host OpenSSL CLI to issue certificates.
