@@ -69,13 +69,15 @@ export function expertEnvironment({backend},source=process.env,fixedPrompt,model
 // A native worker answers the first signal after its batch, because a card can
 // need an engine reset when its process dies in the middle of one. Only a worker
 // that hangs gets the second signal.
-export async function closeSegment(child,exited,timeoutMs,profiled) {
-  child.stdin.end();
+export async function closeSegment(child,exited,timeoutMs,profiled,lastMarker) {
   let timer=setTimeout(()=>{
     child.kill();
     timer=setTimeout(()=>child.kill('SIGKILL'),5000);
   },profiled?30000:timeoutMs);
   try {
+    // Keep the stop deadline active while the final stream mark drains.
+    if(lastMarker) await Promise.race([lastMarker,exited]);
+    if(!child.stdin.destroyed) child.stdin.end();
     const code=await exited;
     // Nano closes workers with allSettled(), so a thrown error alone would
     // leave the operator unaware of an incomplete profile. Keep it local.
@@ -87,7 +89,7 @@ export async function closeSegment(child,exited,timeoutMs,profiled) {
 
 // stderr can arrive behind the binary ready frame. Older segments emit
 // MEMORY without confirming their switches. Fail the experiment explicitly.
-export function expertConfirmation(env,stdin) {
+export function expertConfirmation(env,stdin,queueMarker) {
   if(!env.MNB_EXPERT_FILE&&!env.MOENET_EXPERT_OVERLAP) return;
   const expected='MOENET_GPU_EXPERT_OPTIONS PROFILE '+Number(!!env.MNB_EXPERT_FILE)+
     ' OVERLAP '+Number(env.MOENET_EXPERT_OVERLAP==='1');
@@ -96,7 +98,12 @@ export function expertConfirmation(env,stdin) {
   // EXS1 is local to an opted-in segment. Writes use the same ordered
   // stdin as model batches and have no reply or effect on batch numbers.
   const valid=n=>Number.isSafeInteger(n)&&n>0&&n<=Math.min(Number(env.MOENET_CONTEXT??1048576),1048576);
-  let frames=false,stream=0,end;
+  let frames=false,stream=0,end,lastMarker;
+  function disable() {
+    if(frames) console.error('Could not write the local expert stream marker. Further markers disabled.');
+    frames=false;
+    return false;
+  }
   function send(kind,value,passed) {
     if(!frames||stdin.destroyed||stdin.writableEnded) return false;
     if(passed) return true;
@@ -104,14 +111,17 @@ export function expertConfirmation(env,stdin) {
     frame.write('EXS1');
     frame.writeUInt32LE(kind,4);
     frame.writeUInt32LE(value,8);
-    try {stdin.write(frame);return true;}
-    catch {
-      frames=false;
-      console.error('Could not write the local expert stream marker. Further markers disabled.');
-      return false;
-    }
+    try {
+      // A failed request can close its report before queued prompt frames
+      // have reached the worker. EXS1 must never pass those frames.
+      const queued=queueMarker?.(frame);
+      if(queued) lastMarker=queued.catch(disable);
+      else stdin.write(frame);
+      return true;
+    } catch {return disable();}
   }
   return {
+    get lastMarker() {return lastMarker;},
     get framesEnabled() {return frames;},
     observe(line) {
       if(line==='MOENET_GPU_EXPERT_FRAMES 1'&&env.MNB_EXPERT_FILE) frames=true;

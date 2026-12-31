@@ -350,6 +350,7 @@ export async function openStage(bin,spec,session,d,move,signal,onExit,handoff) {
   bell?.on('error',()=>{});
   const read=reader(child.stdout,true),queued=orderedReader(read);
   const deliver=([head,body])=>{
+    if(body===undefined) return send(child.stdin,head); // EXS1 has no body or reply.
     child.stdin.cork();
     const sent=Promise.all([send(child.stdin,head),send(child.stdin,body)]);
     child.stdin.uncork();
@@ -357,7 +358,7 @@ export async function openStage(bin,spec,session,d,move,signal,onExit,handoff) {
   };
   const submit=orderedWriter(deliver);
   const opened=Promise.withResolvers();
-  const expert=expertConfirmation(env,child.stdin);
+  const expert=expertConfirmation(env,child.stdin,frame=>joining&&submit([frame]));
   const exited=new Promise(resolve=>child.once('close',resolve));
   child.on('error',e=>{diag+=e.message;});
   child.stdin.on('error',()=>{});
@@ -409,7 +410,7 @@ export async function openStage(bin,spec,session,d,move,signal,onExit,handoff) {
     // After a failure a neighbour can still finish batches that nobody reads.
     // Unread output would keep the process from closing.
     if(taking||next) child.stdout.destroy();
-    return closeSegment(child,exited,4000,Boolean(memory&&env.MNB_EXPERT_FILE));
+    return closeSegment(child,exited,4000,Boolean(memory&&env.MNB_EXPERT_FILE),expert?.lastMarker);
   }
   // Kill only a child that is still starting. Once loaded it must finish
   // the normal drain before its stdin closes, even if the peer leaves first.
@@ -492,7 +493,9 @@ export async function openStage(bin,spec,session,d,move,signal,onExit,handoff) {
       } else {
         last=number;
         next?.expect(number,info);
-        await line; // the message of the batch before
+        // Joining excludes border messages. Enqueue before yielding so an
+        // immediate stream end cannot overtake this batch.
+        if(!joining) await line;
         // The body goes out as it is. Only the header differs for this worker.
         const sent=(joining?submit:deliver)([head,frame.subarray(16)]);
         if(joining) out=await queued(sent,replySize(rows));

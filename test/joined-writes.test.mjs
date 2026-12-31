@@ -13,9 +13,10 @@ import {launch} from '../runtime/wan/transport.mjs';
 
 const rows=16,count=128,spareBytes=4*2**30;
 // It takes 32 rows, answers them and only then reads on, like a native worker with little
-// memory. At frame STOP it exits, or with DEAF stops reading and answering but stays alive.
+// memory. At frame STOP it exits, or with DEAF closes its input but stays alive.
 const program=`const {closeSync,readSync,writeSync}=require('node:fs');
 const {READY,SIZE,STOP,DEAF}=process.env,size=Number(SIZE);
+const input=DEAF?3:0;
 console.error('MOENET_GPU_DEVICE Vulkan0 test (native hip 0, path matrix)');
 console.error('MOENET_GPU_JOIN_ROWS 32');
 console.error('MOENET_GPU_MEMORY WEIGHTS 1 STATE 8 SCRATCH 1 HOST 1');
@@ -24,10 +25,10 @@ for(let n=1;;) {
   const batch=[];
   for(let i=0;i<2;i++,n++) {
     const frame=Buffer.alloc(size);
-    for(let at=0;at<size;) {const k=readSync(0,frame,at,size-at);if(!k) process.exit(at||i?1:0);at+=k;}
+    for(let at=0;at<size;) {const k=readSync(input,frame,at,size-at);if(!k) process.exit(at||i?1:0);at+=k;}
     if(n===Number(STOP)) {
       if(!DEAF) process.exit(3);
-      closeSync(0);
+      closeSync(input);
       Atomics.wait(new Int32Array(new SharedArrayBuffer(4)),0,0,60000);
     }
     batch.push(frame);
@@ -44,8 +45,15 @@ async function open(t,kind,{depth=count,stop=0,deaf='',flow=lanes()}={}) {
   t.mock.method(console,'error',()=>{});
   const spawn=childProcess.spawn;
   let child;
-  const mock=t.mock.method(childProcess,'spawn',(_exe,_args,{env})=>child=spawn(process.execPath,['-e',program],
-    {env:{...env,READY:ready.toString('hex'),SIZE:String(size),STOP:String(stop),DEAF:deaf},stdio:'pipe'}));
+  const mock=t.mock.method(childProcess,'spawn',(_exe,_args,{env})=>{
+    // Windows Node can keep fd 0 open after closeSync(0). Use an ordinary
+    // pipe for the half-close test so the writer sees the broken pipe.
+    const stdio=deaf?['ignore','pipe','pipe','pipe']:'pipe';
+    child=spawn(process.execPath,['-e',program],
+      {env:{...env,READY:ready.toString('hex'),SIZE:String(size),STOP:String(stop),DEAF:deaf},stdio});
+    if(deaf) child.stdin=child.stdio[3];
+    return child;
+  });
   t.after(()=>{child.kill('SIGKILL');child.stdout.destroy();});
   // Flash imports the named spawn export, Nano uses the default export.
   syncBuiltinESMExports();
@@ -74,7 +82,7 @@ async function open(t,kind,{depth=count,stop=0,deaf='',flow=lanes()}={}) {
     b.writeFloatLE(i,16);
     return (await compute(b,i+1)).readFloatLE(16);
   },true)));
-  return {worker,replies};
+  return {worker,replies,child};
 }
 
 const all=Array.from({length:count},(_,i)=>i);
@@ -82,9 +90,11 @@ for(const kind of ['Nano','Flash']) {
   for(const depth of [16,128]) test(kind+': '+depth+' frames in flight reach a worker that takes 32 rows',{timeout:10000},async t=>{
     assert.deepEqual(await Promise.all((await open(t,kind,{depth})).replies),all);
   });
-  for(const deaf of ['','1']) test(kind+': a worker that '+(deaf?'stops reading':'dies')+' fails every waiting frame at once',{timeout:10000},async t=>{
-    const replies=await Promise.allSettled((await open(t,kind,{stop:5,deaf})).replies);
+  for(const deaf of ['','1']) test(kind+': a worker that '+(deaf?'closes its input':'dies')+' fails every waiting frame at once',{timeout:10000},async t=>{
+    const {replies:pending,child}=await open(t,kind,{stop:5,deaf});
+    const replies=await Promise.allSettled(pending);
     assert.deepEqual(replies.map(r=>r.status),all.map(i=>i<4?'fulfilled':'rejected'));
+    if(deaf) assert.deepEqual([child.exitCode,child.signalCode],[null,null]);
   });
   test(kind+': a worker with unread replies still closes after a failure elsewhere',{timeout:10000},async t=>{
     const flow=lanes(),{worker,replies}=await open(t,kind,{flow});
