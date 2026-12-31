@@ -2,6 +2,10 @@
 
 ## Choose exact expert sets on Nano and Flash
 
+This draft uses a single placement ledger, `expertMoves`. A suffix has `firstExpert` and an exact move has `ids`. They cannot be combined in one placement. An empty list means the model uses whole layers. A nonempty list describes weights loaded once, with no migration during inference.
+
+For the separate `expert-pools-route` experiment, `trial.expertPools` refers to site-local lists by digest. Those routes and its native approval records are incompatible with this build. Use matching builds on all sites. To reproduce an assignment here, supply the actual IDs through `exact.fixed` on the trusted coordinator. The participating Flash sites receive the selected IDs. Keep a digest-only experiment on its original branch if this disclosure is unsuitable.
+
 This is an opt-in extension of the resident planner. Keep default whole-layer and existing suffix sessions unchanged by omitting `exact`. Use a single integrated revision for the coordinator, workers and native host executable. Check that `moenet-segment-native --devices` shows both `expertPoolV1` and `expertAdmissionV2` on participating cards. Keep `MOENET_EXPERT_PLACEMENT` unset when the optimizer supplies the selection. On Nano enable `MOENET_EXPERT_OVERLAP=1` on each host offering splits. Flash can use the independent helper queues without enabling mixer overlap.
 
 Use the existing [resident settings](resident-experts.md#numerical-policy) with measured rates on all cards. Leave `inexact` off for matching kernels. A split across backends, architectures or kernel paths requires `"inexact": true` in that model's settings and may change output tokens. In the `nano` or `flash` object, set `split: true` on each measured local direction. A reverse direction requires its own measurement. Add an `exact` field like this one.

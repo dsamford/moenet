@@ -188,9 +188,15 @@ export function flashStageSpec(plan,session,d,workers,manifest,dir,threads=2) {
     const {path,text}=readExpertList(process.env.MOENET_EXPERT_PLACEMENT);
     placed=admitExpertList(text,{plan,session,device:d.id,workers});
     if(placed) {
-      if(w.backend!=='hip'||!env.MNB_HIP_EXPERT_MOVE) throw Error('Expert list: '+d.id+' cannot leave experts to another card');
+      // v1 file overrides select IDs for a homogeneous HIP suffix only.
+      // Preserve them when a priced pair upgrades to pool staging. Mixed
+      // pairs must use the path-bound approval produced by exact.fixed.
+      const move=plan.expertMoves.find(m=>m.from===d.id);
+      if(w.backend!=='hip'||move?.inexact||!(env.MNB_HIP_EXPERT_MOVE||env.MNB_EXPERT_POOL_MOVE))
+        throw Error('Expert list: '+d.id+' requires compatible HIP kernels. Use exact.fixed for other pairs.');
       Object.assign(env,{MOENET_EXPERT_PLACEMENT:path,MOENET_EXPERT_ADMISSION:placed.admission});
       delete env.MNB_HIP_EXPERT_MOVE;
+      delete env.MNB_EXPERT_POOL_MOVE;
       if(process.env.MOENET_EXPERT_TIMES==='1') env.MOENET_EXPERT_TIMES='1';
     }
   }

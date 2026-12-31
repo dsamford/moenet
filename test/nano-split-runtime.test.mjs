@@ -86,6 +86,17 @@ for(const owner of Object.keys(architectures)) for(const helper of Object.keys(a
     assert.deepEqual(plan.sites.linux.gpus.map(g=>g.expertWeightDelta),[-width,width]);
   });
 
+test('Nano prefers pool staging on equal HIP GPUs with both ABIs and preserves the one-sided control',()=>{
+  for(const both of [false,true]) {
+    const {site,plan}=fixture();
+    site.natives.Vulkan0.expertPoolV1=true;
+    site.natives.Vulkan1.expertPoolV1=both;
+    const bound=bindNanoSplits(plan,site,'linux',request(),enabled).get(id(0));
+    assert.equal(Boolean(bound.pool),both);
+    assert.equal(bound.move.split(',').length,both?7:4);
+  }
+});
+
 test('Nano pool bindings reject mismatched ABI, invalid PCI identity and unsupported input paths on either side',()=>{
   for(const side of [0,1]) for(const change of [
     {expertPoolV1:undefined},{expertPoolV1:1},{expertPoolV1:false},{index:65535},{index:-1},

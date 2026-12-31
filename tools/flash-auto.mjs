@@ -90,6 +90,8 @@ export function sanitizeFlashProbe(probe,{coordinator=false}={}) {
 }
 
 export function assembleFlash(trial,probes) {
+  if(trial.expertPools!==undefined)
+    throw Error('Unsupported expertPools route. Supply exact.fixed in the resident expert settings.');
   const {context,epoch,manifestSha256,rows=8,pipeline=5,format,formats,include=[],relay=false,links}=trial;
   if(!Array.isArray(include)||typeof relay!=='boolean') throw Error('Expected include as a list of site IDs and relay as a boolean');
   if(!include.every(siteId)) throw Error('Expected a list of machine IDs');

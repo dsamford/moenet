@@ -1,6 +1,9 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {tmpdir} from 'node:os';
+import {mkdtemp,rm,writeFile} from 'node:fs/promises';
+import {join} from 'node:path';
+import {expertRouteRevision} from '../runtime/wan/flash-pools.mjs';
 import {duplexPair} from 'node:stream';
 import {flashDiscovery,receiveFlashAssignment} from '../tools/flash-discovery.mjs';
 import {assembleFlash,sanitizeFlashProbe,validateFlashAssignment} from '../tools/flash-auto.mjs';
@@ -93,6 +96,34 @@ test('Flash prices alone cannot enable mixed arithmetic and matching workers sti
   }
 });
 
+test('a priced homogeneous HIP pool still accepts the original local ID override',async t=>{
+  const root=await mkdtemp(join(tmpdir(),'moenet-local-ids-'));
+  const before=process.env.MOENET_EXPERT_PLACEMENT;
+  t.after(async()=>{
+    if(before===undefined) delete process.env.MOENET_EXPERT_PLACEMENT;
+    else process.env.MOENET_EXPERT_PLACEMENT=before;
+    await rm(root,{recursive:true,force:true});
+  });
+  const file=join(root,'ids.list');
+  process.env.MOENET_EXPERT_PLACEMENT=file;
+  for(const helper of ['hip','sycl']) {
+    const {plan,workers,session,layer}=mixed(['hip',helper]),[move]=plan.expertMoves;
+    const revision=expertRouteRevision(plan,session,'lab',workers);
+    const ids=Array.from({length:move.experts},(_,i)=>i*2);
+    await writeFile(file,['model '+manifestSha256,'route '+revision,
+      [flashRouted[layer-1],helper+'/'+workers[1].pci,ids.join(',')].join(' ')].join('\n'));
+    const run=()=>flashStageSpec(plan,session,plan.devices[1],workers,flashPins,'local');
+    if(helper!=='hip') {
+      assert.throws(run,/exact.fixed/);
+      continue;
+    }
+    const {env}=run();
+    assert.equal(env.MNB_EXPERT_POOL_MOVE,undefined);
+    assert.equal(env.MOENET_EXPERT_PLACEMENT,file);
+    assert.match(env.MOENET_EXPERT_ADMISSION,/^moenet-expert-admission-v1 /);
+  }
+});
+
 test('Flash keeps the older HIP kernel for equal cards when one of them lacks the pool',()=>{
   const {sites,expertPlan,workers,layer}=mixed(['hip','hip']);
   delete sites[1].devices[1].worker.expertPoolV1;
@@ -166,6 +197,20 @@ test('Flash uses separate host-wide overlap and helper queues, and checks IPC ev
   ],400n,move);
   assert.equal(claim(16*2**20).peer.weights,move.bytes);
   for(const n of [0,16*2**20+1]) assert.throws(()=>claim(n),/allocation/);
+});
+
+test('unpriced Flash keeps the legacy HIP capacity control even with two pool-capable workers',()=>{
+  const {sites,workers}=lab(['hip','hip'],[101,106]);
+  sites[0].devices[0].freeBytes=23*GiB;
+  sites.push({id:'extra',devices:[{id:'Vulkan0',freeBytes:26*GiB}]});
+  const plan=planFlashDistributed({sites,context:1048576});
+  assert.equal(plan.fits,true);
+  assert.equal(plan.expertMoves.length,1);
+  const [move]=plan.expertMoves;
+  assert.equal(move.pool,undefined);
+  const env=flashMoveEnv(plan,move.from,workers);
+  assert.ok(env.MNB_HIP_EXPERT_MOVE);
+  assert.equal(env.MNB_EXPERT_POOL_MOVE,undefined);
 });
 
 test('Flash mandatory capacity relief respects the authorized direction and helper budget',()=>{

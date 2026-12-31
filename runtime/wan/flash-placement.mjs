@@ -658,6 +658,8 @@ function exactPlacement(input,trial,whole,inventory,required) {
 // pairs can improve it. When capacity requires a split, retain the original
 // allocator as a fallback if a complete priced matching is unavailable.
 export function planFlashDistributed(input={},trial={}) {
+  if(input.expertPools!==undefined||trial.expertPools!==undefined)
+    throw Error('Unsupported expertPools route. Supply exact.fixed in the resident expert settings.');
   const whole=planFlash(input,trial);
   if(input.sites===undefined) {
     if(input.expertPlan?.exact?.fixed?.length) throw Error('Fixed Flash expert maps require named sites');

@@ -50,6 +50,13 @@ function setup(assignments=fixed) {
   return {sites,workers,expertPlan,route};
 }
 
+test('a separate expertPools route never falls through to an unrelated automatic plan',()=>{
+  const {sites,route}=setup(),expertPools={version:1,layers:[],moves:[]};
+  assert.throws(()=>assembleFlash({...trial,expertPools},sites),/expertPools.*exact.fixed/);
+  assert.throws(()=>flashRoute({...route.snapshot,expertPools},route.options),/expertPools.*exact.fixed/);
+  assert.throws(()=>flashRoute(route.snapshot,{...route.options,expertPools}),/expertPools.*exact.fixed/);
+});
+
 test('Flash fixed ID lists need explicit mixed-kernel permission even when placements fit',()=>{
   const {sites,expertPlan}=setup();
   for(const flag of [false,undefined]) {
