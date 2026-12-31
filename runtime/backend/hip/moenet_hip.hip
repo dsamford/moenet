@@ -1573,7 +1573,17 @@ int mnb_segment_check(mnb_segment *s,const mnb_check_args *a) {
             const uint64_t held=end+rows;
             sizes(G*(I+1),held);
             split({{&s->iq,G*I},{&s->iw,G}});
-            whole_batch([&]{s->scores(l,end,rows); s->get(s->score.p,a->out,R*held);});
+            // Decode has no score buffer when the index covers the whole
+            // context. The diagnostic still needs every score in these rows.
+            Memory scratch(R*held*4);
+            std::swap(scratch,s->score);
+            try {s->scores(l,end,rows); s->get(s->score.p,a->out,R*held);}
+            catch(...) {
+                (void)hipStreamSynchronize(s->dev->stream);
+                std::swap(scratch,s->score);
+                throw;
+            }
+            std::swap(scratch,s->score);
         } else if(a->op==MNB_CHECK_SELECT) {
             kind(MNB_MIXER_ATTENTION);
             const uint64_t most=std::min(end+rows,d.index_top_k);

@@ -1,11 +1,11 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {spawn,spawnSync} from 'node:child_process';
-import {mkdtempSync,readFileSync,rmSync,writeFileSync} from 'node:fs';
+import {closeSync,mkdtempSync,readFileSync,rmSync,writeFileSync} from 'node:fs';
 import {tmpdir} from 'node:os';
 import {join} from 'node:path';
 import {fileURLToPath} from 'node:url';
-import {handoffStdio,Neighbours,receives,sends,startFrame} from '../runtime/wan/handoff.mjs';
+import {handoffStdio,Neighbours,openArea,receives,sends,startFrame} from '../runtime/wan/handoff.mjs';
 
 // The real segment loop with a stand-in for the card. Every decode takes 30 ms and is logged. A
 // row's result depends on its values and position, so a reply with another frame's rows shows up.
@@ -20,6 +20,21 @@ int main(int argc,char **argv) try {
     const int most=std::atoi(argv[1]);
     const char *profile=argc>2 && *argv[2]?argv[2]:nullptr;
     if(argc>3) fail_at=std::atoi(argv[3]);
+    if(std::getenv("STALLED")) {
+        // Play the preceding worker too. Ring once, then leave the next notice unfinished.
+        int bell[2];
+        require(!socketpair(AF_UNIX,SOCK_STREAM,0,bell) && dup2(bell[0],4)==4 &&
+                dup2(bell[1],6)==6 && dup2(3,5)==5,"no bell");
+        Handoff before;
+        setenv("MOENET_HANDOFF_OUT","1",1);
+        require(before.offer(2,3,16*48*4)==handoff_sends,"no area");
+        unsetenv("MOENET_HANDOFF_OUT");
+        setenv("MOENET_HANDOFF_IN","1",1);
+        const uint32_t h[]={0x3147534d,1,2,16};
+        const float x[16*48]={};
+        before.give(h,x,16*48);
+        require(send(6,"x",1,0)==1,"no partial notice");
+    }
     finish_batches();
     mnb::Library lib("");
     lib.open=[](const mnb_open_options *,mnb_device **){return 0;};
@@ -32,6 +47,12 @@ int main(int argc,char **argv) try {
     lib.segment_rollback=[](mnb_segment *,uint32_t pos){held=int(pos); std::fprintf(stderr,"rollback %u\\n",pos); return 0;};
     static int rows=0;
     lib.segment_decode=[](mnb_segment *,uint32_t pos,uint32_t n,const float *x,float *y) {
+        if(std::getenv("STALLED")) {
+            // Wait until read-ahead has consumed the partial notice before failing the card.
+            char c;
+            while(recv(4,&c,1,MSG_PEEK|MSG_DONTWAIT)>0) usleep(1000);
+            std::fprintf(stderr,"reader inside notice\\n");
+        }
         if(int(pos)!=held || (fail_at>=0 && int(pos)<=fail_at && fail_at<int(pos+n))) return 1;
         std::fprintf(stderr,"decode %u %u\\n",pos,n);
         std::this_thread::sleep_for(std::chrono::milliseconds(30));
@@ -206,6 +227,21 @@ test('Errors and stops with joined frames in flight',async t=>{
   const idle=await open([64],frames.slice(0,3),child=>setTimeout(()=>child.kill('SIGTERM'),400));
   assert.equal(idle.code,0,idle.text);
   assert.equal(idle.replies.length,3*(16+16*width*4));
+});
+
+test('A failed joined decode stops read-ahead inside a partial hand-off notice',t=>{
+  const exe=build(t);
+  if(!exe) return;
+  const fd=openArea(16*width*4,2,3);
+  assert.notEqual(fd,null);
+  t.after(()=>closeSync(fd));
+  const r=spawnSync(exe,['64','','0'],{input:startFrame(receives),stdio:['pipe','pipe','pipe',fd],
+    env:{STALLED:'1'},timeout:7000,killSignal:'SIGKILL'});
+  const text=r.stderr.toString();
+  assert.match(text,/reader inside notice/);
+  assert.equal(r.status,1,text+' '+r.error);
+  assert.match(text,/test: broken card/);
+  assert.equal(r.stdout.length,24);
 });
 
 test('Joining works through shared memory between three workers, with fewer slots than frames in flight',async t=>{

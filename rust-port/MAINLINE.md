@@ -1,0 +1,47 @@
+# Mainline and expert planning audit
+
+The baseline checkout remained at `b29265ecdd7b9a0e8cfca670478910af71622c87` on `experiment/converge-cards`. The initial main snapshot was `69345d18391bcd6898f3f4522d4e97df56bccff1`. The audit also covers the subsequent merges through `5301a24514d253768b85091cf24d1364d3e3e22e`. Their common ancestor was `0a03df3d67f081daba0cfdbcb0322b998be3e660`. The initial snapshot had 326 commits unique to main and the latest one had 356. Five commits were unique to the checkout, including separate Flash partitioning, fixed-session drift detection and CUDA synchronization work. A result on this checkout cannot establish parity with a mainline build.
+
+## Placement changes
+
+| Reviewed work | Rust coverage |
+| --- | --- |
+| #56, #62 resident exact and hierarchical placement, `cb80372` | [Exact placement](src/exact.rs) first avoids shared HIP helpers. If capacity stalls it prefers unused helpers, including one indirect move, then retries unrestricted capacity to avoid stranding a later owner. Fixed maps remain binding. [Subset enumeration](src/hierarchy.rs) preserves descending mask order through 12 remote Flash cards and eight Nano cards. Larger inventories still use a bounded search. |
+| #58, #60 resident memory and worker visibility, `b0453a9`, `989deb9` | [ResidentMemory::unloaded_bound](src/roster.rs) matches the original ordered placement to site, device and physical identity across probe reorder, disappearance and replacement. Use `confirmed_cards` with the native worker's inventory callback for HIP admission. It tries unique IDs then ordinals, puts the owner last and checks the filtered PCI list even under operator filters. The older `own_cards` ordinal estimate is for offline use. |
+| #59 private prices, `1615b5c`, `a61b96b`, `cb80372` | [Quote validation](src/private_price.rs) enforces per-phase totals, positive explicit widths, weighted inference fallback and the same rounding order for whole and split prices. [Connection cache](src/private_quotes.rs) applies earlier whole prices to split-only responses. Null offers cannot be selected. Opaque sets stay in the private route. |
+| #62 `f7c78f1` | [Fixed Nano calibration](src/roster/calibration.rs) checks at least 32 aligned full prompt batches across two sites. An untimed peer can learn once. Automatic rates change once after two consistent observations of the same load and cut. Override and expert-priced routes are excluded. |
+| #40 `3e7f9c8` | [Linux queue defaults](src/roster.rs) propose `HSA_USE_SVM=0` and `HSA_USERPTR_FOR_PAGED_MEM=0` together. Setting either key suppresses both defaults. The [file-based native worker](native-worker/src/lifetime.rs) applies them at startup before it opens the runtime. The planner never changes its own environment or disables SDMA. |
+| #55, #57 `a28aefe`, `dc3c2ea` | [Peer introduction scheduling](src/hierarchy/introductions.rs) preserves opt-outs and limits each round to 28 pairs and seven peers per endpoint. It retries only missed pairs after all first rounds. A refusal from either endpoint ends all paths, including named fallback. The caller supplies validated reports and manages ports and sockets. |
+| #64 `e6b5e0e` | The Rust [native file worker](native-worker/src/lifetime.rs) installs a Unix stop flag and checks it at [safe boundaries](native-worker/src/main.rs). It reports an interrupted run as incomplete. The original worker also handles blocking input and shared handoff. |
+
+## Automatic phase costs merged in #65
+
+Mainline `5301a24` merged the two planning commits below plus three follow-ups. No native backend, C++ worker or WAN header changed from the tested library pin `e6b5e0e78fbadefd2c0c0663e3e8bea7d0288e88`.
+
+* `ef0f507` requires independent evidence of terminal work for both generation and prefill before pricing head return. The [estimator](src/roster/phase.rs) now keeps each measurement optional. A full-return sample can update the per-layer rate and preserve a prior measured tail. It cannot establish a zero tail. A measured zero is valid, including when transferring a same-site median to another final stage. Missing evidence in either phase prevents a head quote. The regression covers ordinary full return, generation-only evidence, a zero prompt tail and retention through subsequent full returns.
+* `4d0482e` handles a null draft policy. Rust `Draft::new` uses the mode when policy is absent. Tests cover adaptive, fixed and send-ahead inputs. The JSON report translator remains the caller's responsibility.
+* `7a0ef22` changes a test's simulated admission failure point. No runtime change is needed.
+
+The [Verus admission module](admission.rs) proves that confirmed terminal means use rounded wide addition, preserve absence or prior observations on ordinary updates, and can produce a new zero only from two zero measurements. The combined check passed with 133 verified and zero errors. This extends the earlier 132-item run below.
+
+`feature/automatic-phase-costs` at `f2ebbebc53301747d8459c30f00801b9dda001ef` added two commits to the initial main snapshot. The Rust changes include the following selected behavior from `93f0dea` and `f2ebbeb`.
+
+* Exact placement recomputes the prefill ceiling after each move and breaks equal generation costs and tile counts by helper service time. Optional diagnostics reprice skipped HIP shares on the final layout and report the largest single feasible saving.
+* [Nano](src/nano_search.rs) and [Flash](src/private_search.rs) compare mixed private and whole-only prices at the same prompt width. Flash can spend the full 2,400-query site allowance on capacity. The planners distinguish quote exhaustion from a complete search and expose aggregate skipped attempts without card identities.
+* [PhaseHistory](src/roster/phase.rs) estimates independent service rates for generation and prefill, separates terminal work using same-site controls, weights adaptive verification by observed batches and requires two stable requests. It returns [topology costs](src/hierarchy.rs) only for a fully calibrated roster. History is scoped to the model, profile, width, draft policy, context bucket, card binding, worker, binary and driver. The caller keeps a separate tracker per connection and scope.
+
+Other branch heads inspected include `expert-pools-route` (`a421253`), `expert-identity` (`de1e367`) and `expert-cpu-metal` (`f14eb6a`). Their worker-side pool assignment, profiling and capture work needs independent execution tests. The earlier [planning inventory](PLANNING.md) records the original sources of the existing port.
+
+## Evidence and boundaries
+
+The Windows CPU-only release build used Rust 1.97.1, the locked dependencies, default features and two build jobs. All 92 selected planner, admission and worker policy tests passed with 71 unrelated tests filtered out. Clippy passed with warnings denied for the library and tests. The pinned Verus build reported 132 verified and zero errors for [check.rs](check.rs) with `--no-cheating`. The compiled harness passed. Raw logs are local under `results/local/rust-pt10/planner/`.
+
+**Worker shutdown remains protocol-specific.** The file worker has no input pipe or shared handoff queue. The original Linux segment can interrupt a blocked read, discard a partial payload on a requested stop, drain handoff notices and flush the final profiling snapshot. Its launcher can escalate after a grace period. The Rust [expert stream](src/expert_wire.rs) accepts clean EOF between frames and treats partial frames as errors. It has no equivalent stop-aware handoff drain or launcher escalation. File-worker signal tests cannot validate those paths.
+
+The [phase replay tests](src/roster/phase.rs) fit the first two archived Nano requests in `93f0dea:test/fixtures/nano-phase-replay.json` and score the next three. Each used 16,384 prompt tokens across five stages. Mean absolute generation error was **0.1991 ms per stage**, compared with 2.4747 ms using the prompt rate. Prefill error was 0.4528 ms. Terminal generation error was 0.0377 ms with the fixed term and 0.8377 ms without it. This small sample measures prediction error. It does not measure a throughput gain or output quality.
+
+The Flash test uses six stage medians from `93f0dea:test/fixtures/automatic-lab.json` behind a synthetic first stage. It recovers terminal overheads of 862 µs for prefill and 1,634 µs for generation. Repeating a fixture exercises the confirmation rule only. Independent observations on native cards are still required.
+
+The Rust changes are host planning logic. The HIP tests use supplied inventories. Phase tests replay archived stage medians from the experiment and synthetic cases. The caller must still validate joined reports, discard incomplete batches, and use native timings for shared handoffs. Live inventory discovery, worker launch, enrollment and report transport, Flash v3 negotiation, automatic retries across file-compatible private Nano chains, and the JavaScript event-loop scheduling behavior are outside these changes. The Rust APIs do not install the new phase estimator into a running service.
+
+[Verus](admission.rs) checks the HIP queue priority rule, ordinal acceptance predicate, peer retry eligibility and bounded integer comparisons of phase and stage costs. Its scope excludes the search algorithm, the provenance of supplied device reports and hardware arithmetic. See the [hardware audit](HARDWARE-PARITY.md) for execution gaps.

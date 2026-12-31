@@ -1,0 +1,12 @@
+[package]
+name = "moenet-metal-experts"
+edition = "2021"
+version = "0.1.0"
+publish = false
+license = "MIT"
+
+[profile.release]
+overflow-checks = true
+
+[lints.rust]
+unsafe_op_in_unsafe_fn = "deny"

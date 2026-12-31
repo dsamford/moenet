@@ -1,0 +1,85 @@
+.version 8.0
+.target sm_80
+.address_size 64
+
+// Test only. One thread computes one complete row in increasing column
+// order. Grid (n/128, 2, 1), block (128, 1, 1), no tail or padding.
+// W[n, k] and X[2, k] are row major. Y[2, n] stores the exact result bits.
+.visible .entry test_i8(
+    .param .u64 weights, .param .u64 inputs, .param .u64 results,
+    .param .u32 columns, .param .u32 rows
+) {
+    .reg .b64 w, x, y, off;
+    .reg .b32 r, i, t, k, n, a, b, acc;
+    .reg .pred more;
+    ld.param.u64 w, [weights];
+    ld.param.u64 x, [inputs];
+    ld.param.u64 y, [results];
+    ld.param.u32 k, [columns];
+    ld.param.u32 n, [rows];
+    mov.u32 r, %ctaid.x;
+    mov.u32 t, %tid.x;
+    mad.lo.u32 r, r, 128, t;
+    mov.u32 i, %ctaid.y;
+    mul.wide.u32 off, r, k;
+    add.u64 w, w, off;
+    mul.wide.u32 off, i, k;
+    add.u64 x, x, off;
+    mad.lo.u32 t, i, n, r;
+    mul.wide.u32 off, t, 4;
+    add.u64 y, y, off;
+    mov.s32 acc, 0;
+i8_loop:
+    ld.global.u32 a, [w];
+    ld.global.u32 b, [x];
+    dp4a.s32.s32 acc, a, b, acc;
+    add.u64 w, w, 4;
+    add.u64 x, x, 4;
+    sub.u32 k, k, 4;
+    setp.ne.u32 more, k, 0;
+    @more bra i8_loop;
+    st.global.s32 [y], acc;
+    ret;
+}
+
+.visible .entry test_f16(
+    .param .u64 weights, .param .u64 inputs, .param .u64 results,
+    .param .u32 columns, .param .u32 rows
+) {
+    .reg .b64 w, x, y, off;
+    .reg .b32 r, i, t, k, n, stride;
+    .reg .b16 u, v;
+    .reg .f32 a, b, acc;
+    .reg .pred more;
+    ld.param.u64 w, [weights];
+    ld.param.u64 x, [inputs];
+    ld.param.u64 y, [results];
+    ld.param.u32 k, [columns];
+    ld.param.u32 n, [rows];
+    mov.u32 r, %ctaid.x;
+    mov.u32 t, %tid.x;
+    mad.lo.u32 r, r, 128, t;
+    mov.u32 i, %ctaid.y;
+    shl.b32 stride, k, 1;
+    mul.wide.u32 off, r, stride;
+    add.u64 w, w, off;
+    mul.wide.u32 off, i, stride;
+    add.u64 x, x, off;
+    mad.lo.u32 t, i, n, r;
+    mul.wide.u32 off, t, 4;
+    add.u64 y, y, off;
+    mov.f32 acc, 0f00000000;
+f16_loop:
+    ld.global.b16 u, [w];
+    ld.global.b16 v, [x];
+    cvt.f32.f16 a, u;
+    cvt.f32.f16 b, v;
+    fma.rn.f32 acc, a, b, acc;
+    add.u64 w, w, 2;
+    add.u64 x, x, 2;
+    sub.u32 k, k, 1;
+    setp.ne.u32 more, k, 0;
+    @more bra f16_loop;
+    st.global.f32 [y], acc;
+    ret;
+}

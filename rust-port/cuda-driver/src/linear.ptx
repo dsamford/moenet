@@ -1,0 +1,137 @@
+// Both entries share mx_project's argument layout and (weight, row)
+// records. Only the fork CUDA profile uses these two arithmetic paths.
+// Q8_0 stores an f16 scale and 32 signed bytes every 34 bytes. Load the
+// quartet in two halves since its alignment alternates between 2 and 4.
+.visible .entry q8_project(
+    .param .u64 weights, .param .u64 codes, .param .u64 scales,
+    .param .u64 output, .param .u32 cols, .param .u32 rows, .param .u32 mode
+) {
+    .reg .b32 t, lane, row, job, k, n, source, i, count, a, q, dot, tmp;
+    .reg .b64 tablep, data, inptr, steps, outptr, off, quartet;
+    .reg .b16 halfscale, lo, hi;
+    .reg .pred more, owner;
+    .reg .f32 acc, d, scale, x;
+    ld.param.u64 tablep, [weights];
+    ld.param.u64 inptr, [codes];
+    ld.param.u64 steps, [scales];
+    ld.param.u64 outptr, [output];
+    ld.param.u32 k, [cols];
+    ld.param.u32 n, [rows];
+    mov.u32 t, %tid.x;
+    mov.u32 job, %ctaid.y;
+    mov.u32 row, %ctaid.x;
+    shr.u32 i, t, 3;
+    mad.lo.u32 row, row, 16, i;
+    and.b32 lane, t, 7;
+    setp.eq.u32 owner, lane, 0;
+    shr.u32 count, k, 5;
+    mul.wide.u32 off, job, 16;
+    add.u64 tablep, tablep, off;
+    ld.global.u64 data, [tablep];
+    ld.global.u32 source, [tablep+8];
+    mul.lo.u32 i, row, count;
+    mul.wide.u32 off, i, 34;
+    add.u64 data, data, off;
+    mul.wide.u32 off, lane, 4;
+    add.u64 quartet, data, off;
+    mul.lo.u32 i, source, count;
+    mul.wide.u32 off, i, 4;
+    add.u64 steps, steps, off;
+    shl.b32 i, lane, 2;
+    mad.lo.u32 i, source, k, i;
+    cvt.u64.u32 off, i;
+    add.u64 inptr, inptr, off;
+    mad.lo.u32 i, job, n, row;
+    mul.wide.u32 off, i, 4;
+    add.u64 outptr, outptr, off;
+    mov.f32 acc, 0f00000000;
+q8loop:
+    ld.global.b16 halfscale, [data];
+    ld.global.b16 lo, [quartet+2];
+    ld.global.b16 hi, [quartet+4];
+    ld.global.b32 a, [inptr];
+    ld.global.f32 d, [steps];
+    mov.b32 q, {lo, hi};
+    dp4a.s32.s32 dot, q, a, 0;
+    shfl.sync.bfly.b32 tmp, dot, 4, 31, 0xffffffff;
+    add.s32 dot, tmp, dot;
+    shfl.sync.bfly.b32 tmp, dot, 2, 31, 0xffffffff;
+    add.s32 dot, tmp, dot;
+    shfl.sync.bfly.b32 tmp, dot, 1, 31, 0xffffffff;
+    add.s32 dot, tmp, dot;
+    cvt.f32.f16 scale, halfscale;
+    mul.rn.f32 scale, scale, d;
+    cvt.rn.f32.s32 x, dot;
+    fma.rn.f32 acc, x, scale, acc;
+    add.u64 data, data, 34;
+    add.u64 quartet, quartet, 34;
+    add.u64 inptr, inptr, 32;
+    add.u64 steps, steps, 4;
+    sub.u32 count, count, 1;
+    setp.ne.u32 more, count, 0;
+    @more bra q8loop;
+    @owner st.global.f32 [outptr], acc;
+    ret;
+}
+
+// Fork float_kernel: FP16 weights, binary32 input, one output per warp.
+// Preserve the lane-local sequence of FMAs and ascending XOR reduction.
+.visible .entry half_project(
+    .param .u64 weights, .param .u64 inputs, .param .u64 unused,
+    .param .u64 output, .param .u32 cols, .param .u32 rows, .param .u32 mode
+) {
+    .reg .b32 t, lane, row, job, k, n, source, i, count;
+    .reg .b64 tablep, data, inptr, outptr, off;
+    .reg .b16 bits;
+    .reg .pred more, owner;
+    .reg .f32 acc, x, w, other;
+    ld.param.u64 tablep, [weights];
+    ld.param.u64 inptr, [inputs];
+    ld.param.u64 outptr, [output];
+    ld.param.u32 k, [cols];
+    ld.param.u32 n, [rows];
+    mov.u32 t, %tid.x;
+    mov.u32 job, %ctaid.y;
+    mov.u32 row, %ctaid.x;
+    shr.u32 i, t, 5;
+    mad.lo.u32 row, row, 4, i;
+    and.b32 lane, t, 31;
+    setp.eq.u32 owner, lane, 0;
+    shr.u32 count, k, 5;
+    mul.wide.u32 off, job, 16;
+    add.u64 tablep, tablep, off;
+    ld.global.u64 data, [tablep];
+    ld.global.u32 source, [tablep+8];
+    mad.lo.u32 i, row, k, lane;
+    mul.wide.u32 off, i, 2;
+    add.u64 data, data, off;
+    mad.lo.u32 i, source, k, lane;
+    mul.wide.u32 off, i, 4;
+    add.u64 inptr, inptr, off;
+    mad.lo.u32 i, job, n, row;
+    mul.wide.u32 off, i, 4;
+    add.u64 outptr, outptr, off;
+    mov.f32 acc, 0f00000000;
+f16loop:
+    ld.global.b16 bits, [data];
+    ld.global.f32 x, [inptr];
+    cvt.f32.f16 w, bits;
+    fma.rn.f32 acc, w, x, acc;
+    add.u64 data, data, 64;
+    add.u64 inptr, inptr, 128;
+    sub.u32 count, count, 1;
+    setp.ne.u32 more, count, 0;
+    @more bra f16loop;
+    shfl.sync.bfly.b32 other, acc, 1, 31, 0xffffffff;
+    add.rn.f32 acc, acc, other;
+    shfl.sync.bfly.b32 other, acc, 2, 31, 0xffffffff;
+    add.rn.f32 acc, acc, other;
+    shfl.sync.bfly.b32 other, acc, 4, 31, 0xffffffff;
+    add.rn.f32 acc, acc, other;
+    shfl.sync.bfly.b32 other, acc, 8, 31, 0xffffffff;
+    add.rn.f32 acc, acc, other;
+    shfl.sync.bfly.b32 other, acc, 16, 31, 0xffffffff;
+    add.rn.f32 acc, acc, other;
+    @owner st.global.f32 [outptr], acc;
+    ret;
+}

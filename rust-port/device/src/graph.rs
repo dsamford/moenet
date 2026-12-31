@@ -1,0 +1,725 @@
+//! All attention, convolution, state, routing and reductions stay on device.
+use super::*;
+
+// One immutable input over consecutive projections on the same queue.
+// pack_codes depends only on the contiguous 32-value blocks, not on the
+// weight format. Float projections neither read nor change codes/scales.
+// Keep this local to a batch: the next tile can overwrite the same offsets.
+struct ProjectionInput {
+    base: u32,
+    rows: u32,
+    packed: Option<(u32, u32)>,
+}
+
+impl ProjectionInput {
+    fn new(base: u32, rows: u32) -> Self {
+        Self {
+            base,
+            rows,
+            packed: None,
+        }
+    }
+
+    fn needs_pack(&mut self, rows: u32, k: u32) -> bool {
+        self.packed.replace((rows, k)) != Some((rows, k))
+    }
+}
+
+impl Engine {
+    // Optional qualification-only observer. The computation never consumes a
+    // captured tensor. Output is private to a new, caller-provided directory.
+    #[cfg(feature = "qualification")]
+    fn capture(&mut self, name: &str, groups: u32, p: &[u32; 32]) -> Result<()> {
+        let Some(path) = std::env::var_os("MOENET_DRAFT_TRACE") else {
+            return Ok(());
+        };
+        let mut dump = |tag: &str, off: u32, n: u32| -> Result<()> {
+            let mut buf = vec![0u8; n as usize * 4];
+            self.gpu.read(self.arena, off as usize * 4, &mut buf)?;
+            let file =
+                std::path::Path::new(&path).join(format!("{:05}-{tag}.bin", self.dispatches));
+            std::fs::File::create_new(file)
+                .and_then(|mut f| std::io::Write::write_all(&mut f, &buf))
+                .map_err(|e| e.to_string())
+        };
+        match name {
+            "draft_pair" => dump("pair", p[4], groups * p[5]),
+            "draft_norm" => dump("norm", p[4], groups * p[5]),
+            "ggml_project" | "ggml_gate" | "ggml_mx120_project" => dump("proj", p[1], p[5] * p[13]),
+            "layernorm" => dump("idx", p[3], groups * p[4]),
+            "ggml_attention" if p[21] == 1 => dump("value", p[13], p[14] * p[17] * 256),
+            "attn_softmax" => dump("prob", p[11], groups * p[19]),
+            "route" => {
+                dump("ids", p[2], groups * 10)?;
+                dump("weights", p[3], groups * 10)
+            }
+            "combine" => dump("combine", p[3], groups * p[4]),
+            _ => Ok(()),
+        }
+    }
+    pub(super) fn launch(&mut self, name: &str, g: u32, t: u32, w: u32, p: &[u32]) -> Result<()> {
+        let mut args = [0; 32];
+        args[..p.len()].copy_from_slice(p);
+        if self.ggml {
+            args[31] = 1;
+            #[cfg(feature = "cuda")]
+            if name == "ggml_project" {
+                args[16] = self
+                    .gpu
+                    .cuda_mut()
+                    .ok_or("GGML CUDA device required")?
+                    .multiprocessors();
+            }
+        }
+        self.gpu.launch(name, g, t, self.arena, w, &args)?;
+        self.dispatches += 1;
+        #[cfg(feature = "qualification")]
+        if self.ggml {
+            self.capture(name, g, &args)?;
+        }
+        Ok(())
+    }
+    pub(super) fn op(&mut self, name: &str, g: u32, p: &[u32]) -> Result<()> {
+        // These two kernels walk exactly 1024 logical threads in the read
+        // reduction, or independent columns on write. CUDA can launch all
+        // 32 logical warps at once, preserving each sum and its order.
+        #[cfg(feature = "cuda")]
+        if matches!(name, "resid_read" | "resid_write") && matches!(&self.gpu, Gpu::Cuda(_)) {
+            return self.launch(name, g, 1024, self.dummy, p);
+        }
+        self.launch(name, g, 256, self.dummy, p)
+    }
+    pub(super) fn group(&mut self, rows: u32) -> Result<()> {
+        if self.matrix {
+            let mut p = [0; 19];
+            p[9] = self.s.ids;
+            p[13] = rows * 10;
+            p[14] = self.s.groups;
+            if rows <= 16 {
+                self.op("matrix_group", 1, &p)?;
+            } else {
+                let (hist, _, records) = crate::matrix_bounds::grouped_layout(p[13])
+                    .ok_or("invalid histogram geometry")?;
+                p[16] = p[14] + records;
+                p[17] = p[16] + hist;
+                p[18] = records / 10;
+                self.op("group_histogram", hist / 256, &p)?;
+                self.op("group_prefix", 1, &p)?;
+                self.op("group_scatter", p[13].div_ceil(256), &p)?;
+            }
+        }
+        Ok(())
+    }
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn project(
+        &mut self,
+        m: &Matrix,
+        input: u32,
+        output: u32,
+        ld: u32,
+        rows: u32,
+        mode: u32,
+        activate: bool,
+    ) -> Result<()> {
+        self.project_input(
+            m,
+            &mut ProjectionInput::new(input, rows),
+            output,
+            ld,
+            mode,
+            activate,
+        )
+    }
+
+    fn project_input(
+        &mut self,
+        m: &Matrix,
+        src: &mut ProjectionInput,
+        output: u32,
+        ld: u32,
+        mode: u32,
+        activate: bool,
+    ) -> Result<()> {
+        let s = self.s;
+        let input = src.base;
+        let rows = src.rows;
+        let coded = matches!(m.kind, 8 | 39);
+        let jobs = if mode == 0 { rows } else { rows * 10 };
+        let input_rows = if mode == 2 { jobs } else { rows };
+        let wide_expert = self.ggml && m.kind == 39 && jobs > 80;
+        let mx120 = wide_expert && mode == 1 && m.k == 768;
+        if mx120 && self.gpu.architecture().as_deref() != Some("sm_120") {
+            return Err("This wide GGML MXFP4 profile requires SM120".into());
+        }
+        let mmq = (wide_expert && !mx120)
+            || (self.ggml
+                && mode == 0
+                && m.kind == 8
+                && (rows > 8 || (rows >= 5 && m.k >= 2048 && m.k.is_multiple_of(512))));
+        if coded && src.needs_pack(input_rows, m.k | (u32::from(mmq) << 31)) {
+            let blocks = input_rows * (m.k / 32);
+            self.op(
+                if mx120 {
+                    "ggml_mx120_pack"
+                } else if self.ggml {
+                    "ggml_pack"
+                } else {
+                    "pack_codes"
+                },
+                blocks.div_ceil(8),
+                &[input, s.codes, s.scales, blocks, u32::from(mmq)],
+            )?;
+        }
+        let (name, g) = if self.ggml && (coded || m.kind == 0) {
+            ("ggml_project", m.n)
+        } else if coded {
+            ("quant_project", m.n.div_ceil(64))
+        } else {
+            ("float_project", m.n.div_ceil(8))
+        };
+        for bank in &m.banks {
+            let mut p = [
+                input,
+                output,
+                s.codes,
+                s.scales,
+                m.k,
+                m.n,
+                ld,
+                m.kind,
+                mode,
+                s.ids,
+                bank.first,
+                bank.end,
+                u32::from(activate),
+                jobs,
+                s.groups,
+                0,
+            ];
+            if mx120 {
+                self.launch("ggml_mx120_project", jobs * (m.n / 16), 32, bank.buffer, &p)?;
+                continue;
+            }
+            #[cfg(feature = "cuda")]
+            if self.ggml
+                && m.kind == 0
+                && m.n == 512
+                && jobs > 3
+                && (jobs > 8
+                    || jobs * 512 * 256
+                        > self
+                            .gpu
+                            .cuda_mut()
+                            .ok_or("CUDA gate required")?
+                            .multiprocessors()
+                            * m.k)
+            {
+                self.launch(
+                    "ggml_gate",
+                    m.n / 16 * jobs.div_ceil(8),
+                    256,
+                    bank.buffer,
+                    &p,
+                )?;
+                continue;
+            }
+            #[cfg(feature = "cuda")]
+            if !self.ggml
+                && m.kind == 0
+                && mode == 0
+                && !activate
+                && jobs >= 4
+                && m.n == 512
+                && ld == 512
+                && matches!(m.k, 3072 | 5632)
+                && bank.first == 0
+                && bank.end == 1
+                && matches!(&self.gpu, Gpu::Cuda(_))
+            {
+                self.launch(
+                    "router_project",
+                    jobs.div_ceil(4) * 128,
+                    128,
+                    bank.buffer,
+                    &p,
+                )?;
+                continue;
+            }
+            if self.matrix && coded {
+                #[cfg(feature = "cuda")]
+                if rows == 16 && mode == 0 && m.n == 262144 && matches!(&self.gpu, Gpu::Cuda(_)) {
+                    if let Some((groups, threads)) = crate::cuda::vocab_bounds::grid(&p) {
+                        self.launch("matrix_vocab16", groups, threads, bank.buffer, &p)?;
+                        continue;
+                    }
+                }
+                let compact = mode != 0 && rows > 16;
+                let batches = if compact {
+                    crate::matrix_bounds::grouped_limit(jobs, 512)
+                        .ok_or("invalid expert job count")?
+                } else {
+                    jobs
+                };
+                let (columns, threads) = self
+                    .gpu
+                    .project_tile(m.n, batches, mode)
+                    .ok_or("native matrix path unavailable")?;
+                let groups = if compact {
+                    crate::matrix_bounds::grouped_grid(m.n, jobs, 512, columns, threads)
+                } else {
+                    crate::matrix_bounds::matrix_grid(m.n, jobs, mode, columns, threads)
+                }
+                .ok_or("invalid native matrix dispatch")?;
+                self.launch("matrix_project", groups, threads, bank.buffer, &p)?;
+            } else {
+                // Keep even large FP16 expert grids within a 32-bit global ID.
+                let per_launch = (u32::MAX / 256) / g;
+                while p[15] < jobs {
+                    let chunk = (jobs - p[15]).min(per_launch);
+                    self.launch(name, g * chunk, 256, bank.buffer, &p)?;
+                    p[15] += chunk;
+                }
+            }
+        }
+        Ok(())
+    }
+    pub(super) fn linear(
+        &mut self,
+        l: &Layer,
+        name: &str,
+        input: u32,
+        output: u32,
+        rows: u32,
+    ) -> Result<()> {
+        let m = &l.matrices[name];
+        self.project(m, input, output, m.n, rows, 0, false)
+    }
+    fn mixer(&mut self, pieces: &[(&Matrix, u32)], rows: u32, stride: u32) -> Result<()> {
+        let s = self.s;
+        #[cfg(feature = "cuda")]
+        if self.matrix && matches!(self.gpu, Gpu::Cuda(_)) && (1..=6).contains(&pieces.len()) {
+            let k = pieces[0].0.k;
+            if k > 0
+                && k.is_multiple_of(32)
+                && pieces.iter().all(|(m, _)| {
+                    m.k == k
+                        && m.kind == 8
+                        && m.n.is_multiple_of(8)
+                        && m.banks.len() == 1
+                        && m.banks[0].first == 0
+                        && m.banks[0].end == 1
+                })
+            {
+                let mut p = [0u32; 32];
+                let mut handles = [0; 6];
+                p[1..6].copy_from_slice(&[stride, s.codes, s.scales, k, rows]);
+                let mut groups = 0;
+                for (i, &(m, dst)) in pieces.iter().enumerate() {
+                    groups += crate::matrix_bounds::matrix_grid(m.n, rows, 0, 64, 128)
+                        .ok_or("invalid dense projection bundle")?;
+                    p[0] += m.n.div_ceil(64);
+                    p[8 + i * 4] = m.n;
+                    p[9 + i * 4] = dst;
+                    handles[i] = m.banks[0].buffer;
+                }
+                let blocks = rows * (k / 32);
+                self.op(
+                    "pack_codes",
+                    blocks.div_ceil(8),
+                    &[s.x, s.codes, s.scales, blocks],
+                )?;
+                self.gpu.cuda_mut().ok_or("mixer device changed")?.mixer(
+                    self.arena,
+                    &handles[..pieces.len()],
+                    groups,
+                    p,
+                )?;
+                self.dispatches += 1;
+                return Ok(());
+            }
+        }
+        let mut x = ProjectionInput::new(s.x, rows);
+        for &(m, dst) in pieces {
+            self.project_input(
+                m,
+                &mut x,
+                dst,
+                if stride == 0 { m.n } else { stride },
+                0,
+                false,
+            )?;
+        }
+        Ok(())
+    }
+    fn recurrent(&mut self, l: &Layer, d: &Config, pos: u32, rows: u32) -> Result<()> {
+        let s = self.s;
+        let v = &l.vectors;
+        let h = d.rnn_heads as u32;
+        let stride = h * 772;
+        let mut off = 0;
+        let pieces = [
+            "attn_q.weight",
+            "attn_k.weight",
+            "attn_v.weight",
+            "attn_gate.weight",
+            "ssm_alpha.weight",
+            "ssm_beta.weight",
+        ]
+        .map(|name| {
+            let m = &l.matrices[name];
+            let dst = s.mix + off;
+            off += m.n;
+            (m, dst)
+        });
+        if off != stride {
+            return Err("recurrent projection layout mismatch".into());
+        }
+        self.mixer(&pieces, rows, stride)?;
+        let p = [
+            s.mix,
+            l.persistent[0],
+            l.persistent[1],
+            s.mid,
+            s.out,
+            s.norm,
+            v["ssm_conv1d.weight"],
+            v["ssm_a.weight"],
+            v["ssm_dt.bias"],
+            v["ssm_norm.weight"],
+            h,
+            rows,
+            pos,
+            s.columns,
+            s.slots,
+            stride,
+            0,
+        ];
+        self.op("rnn_conv", (rows * h * 704).div_ceil(256), &p)?;
+        if rows > 16 {
+            self.op("rnn_prepare", rows * h / 2, &p)?;
+        }
+        self.op("rnn_update", h * 8, &p)?;
+        self.op("rnn_norm", rows * h / 8, &p)?;
+        self.linear(l, "attn_output.weight", s.norm, s.out, rows)
+    }
+    pub(super) fn attention(&mut self, l: &Layer, d: &Config, pos: u32, rows: u32) -> Result<()> {
+        let s = self.s;
+        let v = &l.vectors;
+        let h = d.heads as u32;
+        let g = d.index_heads as u32;
+        let e = d.width as u32;
+        let [q, k, value, ik, iq, iw] = s.attn;
+        let [kc, vc, ic] = l.persistent;
+        let pieces = [
+            ("attn_q.weight", q),
+            ("attn_k.weight", k),
+            ("attn_v.weight", value),
+            ("indexer.attn_k.weight", ik),
+        ]
+        .map(|(name, dst)| (&l.matrices[name], dst));
+        self.mixer(&pieces, rows, 0)?;
+        let held = pos + rows;
+        let top = 2048;
+        let chunks = held.min(top).div_ceil(64);
+        let p = [
+            q, k, value, ik, iq, iw, kc, vc, ic, s.found, s.picks, s.scores, s.partials, s.mid, h,
+            g, pos, rows, s.capacity, top, chunks,
+        ];
+        self.launch(
+            "layernorm",
+            rows,
+            128,
+            self.dummy,
+            &[
+                ik,
+                v["indexer.k_norm.weight"],
+                v["indexer.k_norm.bias"],
+                ik,
+                128,
+                128,
+            ],
+        )?;
+        self.op("attn_cache", rows, &p)?;
+        if held > top {
+            self.op(
+                "layernorm",
+                rows,
+                &[
+                    s.x,
+                    v["indexer.q_norm.weight"],
+                    v["indexer.q_norm.bias"],
+                    s.norm,
+                    e,
+                    e,
+                ],
+            )?;
+            self.linear(l, "indexer.attn_q_b.weight", s.norm, iq, rows)?;
+            self.linear(l, "indexer.proj.weight", s.x, iw, rows)?;
+        }
+        // Cache the whole prompt once. Only the live query window needs
+        // score, pick and value scratch. Absolute causal limits stay intact.
+        for start in (0..rows).step_by(256) {
+            let (count, end, parts) = attention_bounds::attention_window(pos, rows, start, h)
+                .ok_or("invalid attention window")?;
+            let mut tile = p;
+            tile[0] += start * h * 256;
+            tile[4] += start * g * 128;
+            tile[5] += start * g;
+            tile[13] += start * h * 256;
+            tile[16] += start;
+            tile[17] = count;
+            tile[20] = parts;
+            if end > top {
+                #[cfg(feature = "cuda")]
+                let wide = matches!(&self.gpu, Gpu::Cuda(_))
+                    && self.gpu.matrix_info().is_some()
+                    && end >= 4096;
+                #[cfg(not(feature = "cuda"))]
+                let wide = false;
+                if wide && count >= 8 {
+                    self.op(
+                        "attn_find_eight",
+                        count.div_ceil(8) * end.div_ceil(8),
+                        &tile,
+                    )?;
+                } else {
+                    self.op("attn_find", count * end.div_ceil(8), &tile)?;
+                }
+                self.op(
+                    if wide { "attn_pick_radix" } else { "attn_pick" },
+                    count,
+                    &tile,
+                )?;
+            }
+            if self.ggml {
+                if end > top {
+                    return Err("GGML qualification does not cover sparse draft attention".into());
+                }
+                let mut a = [0u32; 22];
+                a[..21].copy_from_slice(&tile);
+                let groups = |n: u32| {
+                    if rows == 1 {
+                        h * n
+                    } else {
+                        h * rows.div_ceil(8) * n.div_ceil(16)
+                    }
+                };
+                self.launch("ggml_attention", groups(end), 128, self.dummy, &a)?;
+                self.op("attn_softmax", count * h, &tile)?;
+                a[21] = 1;
+                let padded = end.div_ceil(256);
+                let units = if rows == 1 { padded * 4 } else { padded * 2 };
+                let threads = (32 * units.div_ceil(units.div_ceil(8))).clamp(128, 256);
+                self.launch("ggml_attention", groups(256), threads, self.dummy, &a)?;
+                continue;
+            }
+            let (score, value, units) = if rows > 16 {
+                ("attn_score_four", "attn_value_four", count * h / 4)
+            } else {
+                ("attn_score", "attn_value", count * h)
+            };
+            self.op(score, units * end.min(top).div_ceil(8), &tile)?;
+            self.op("attn_softmax", count * h, &tile)?;
+            self.op(value, units * parts, &tile)?;
+            if parts > 1 {
+                self.op("attn_gather", count * h, &tile)?;
+            }
+        }
+        self.linear(l, "attn_output.weight", s.mid, s.out, rows)
+    }
+    pub(super) fn experts(&mut self, up: &Matrix, down: &Matrix, rows: u32) -> Result<()> {
+        let s = self.s;
+        self.group(rows)?;
+        self.project(up, s.latent, s.hidden, up.n, rows, 1, true)?;
+        self.project(down, s.hidden, s.products, down.n, rows, 2, false)
+    }
+    pub(super) fn route_experts(&mut self, l: &Layer, d: &Config, rows: u32) -> Result<()> {
+        let s = self.s;
+        let v = &l.vectors;
+        let mut q = ProjectionInput::new(s.q, rows);
+        let gate = &l.matrices["ffn_gate_inp.weight"];
+        self.project_input(gate, &mut q, s.logits, gate.n, 0, false)?;
+        // Routing writes only ids/probs and does not invalidate q or its pack.
+        self.op(
+            "route",
+            rows,
+            &[
+                s.logits,
+                v["exp_probs_b.bias"],
+                s.ids,
+                s.probs,
+                u32::from(d.decay_min < 0.),
+            ],
+        )?;
+        let latent = &l.matrices["ffn_latent_down.weight"];
+        self.project_input(latent, &mut q, s.latent, latent.n, 0, false)?;
+        Ok(())
+    }
+    pub(super) fn moe_read(&mut self, l: &Layer, width: u32, rows: u32) -> Result<()> {
+        self.op(
+            "resid_read",
+            rows,
+            &[
+                self.s.residual,
+                l.vectors["hc_moe_read.weight"],
+                l.vectors["ffn_pre_exp_norm.weight"],
+                self.s.q,
+                width,
+            ],
+        )
+    }
+    pub(super) fn feed_forward(
+        &mut self,
+        l: &Layer,
+        d: &Config,
+        rows: u32,
+        helpers: &mut [Engine],
+        pending: Option<split::Pending>,
+    ) -> Result<()> {
+        let s = self.s;
+        let v = &l.vectors;
+        let routed = l.block.ffn == Ffn::Routed;
+        let (up, down) = if routed {
+            ("ffn_up_shexp.weight", "ffn_down_shexp.weight")
+        } else {
+            ("ffn_up.weight", "ffn_down.weight")
+        };
+        let m = &l.matrices[up];
+        self.project(m, s.f, s.hidden, m.n, rows, 0, true)?;
+        self.linear(l, down, s.hidden, s.y, rows)?;
+        if routed {
+            if let Some(split) = &l.split {
+                split.collect(self, helpers, pending.ok_or("missing split submission")?)?;
+            } else {
+                self.route_experts(l, d, rows)?;
+                if let Some(pager) = &l.resident {
+                    pager.run(self, rows)?;
+                } else {
+                    self.experts(
+                        &l.matrices["ffn_up_exps.weight"],
+                        &l.matrices["ffn_down_exps.weight"],
+                        rows,
+                    )?;
+                }
+            }
+            self.op(
+                "combine",
+                rows,
+                &[
+                    s.products,
+                    s.probs,
+                    v["ffn_routed_norm.weight"],
+                    s.combined,
+                    d.latent as u32,
+                ],
+            )?;
+            self.linear(l, "ffn_latent_up.weight", s.combined, s.more, rows)?;
+        }
+        Ok(())
+    }
+    pub(super) fn block(
+        &mut self,
+        l: &Layer,
+        d: &Config,
+        pos: u32,
+        rows: u32,
+        helpers: &mut [Engine],
+        incoming: Option<&Message>,
+    ) -> Result<()> {
+        let s = self.s;
+        let e = d.width as u32;
+        let v = &l.vectors;
+        let routed = l.block.ffn == Ffn::Routed;
+        self.op(
+            "resid_read",
+            rows,
+            &[
+                s.residual,
+                v["hc_attn_read.weight"],
+                v["attn_norm.weight"],
+                s.x,
+                e,
+            ],
+        )?;
+        if routed {
+            self.moe_read(l, e, rows)?;
+        }
+        let pending = if let Some(message) = incoming {
+            Some(self.receive_border(l, d, rows, helpers, message)?)
+        } else if let Some(split) = &l.split {
+            self.route_experts(l, d, rows)?;
+            Some(split.submit(self, helpers, rows, d.latent as u32)?)
+        } else {
+            None
+        };
+        match l.block.mixer {
+            MixerKind::Recurrent => self.recurrent(l, d, pos, rows)?,
+            MixerKind::Attention => self.attention(l, d, pos, rows)?,
+        }
+        self.op(
+            "resid_write",
+            rows,
+            &[
+                s.residual,
+                v["hc_attn_mix.weight"],
+                v["hc_attn_write.weight"],
+                s.out,
+                0,
+                e,
+                0,
+            ],
+        )?;
+        if l.block.ffn == Ffn::None {
+            return Ok(());
+        }
+        self.op(
+            "resid_read",
+            rows,
+            &[
+                s.residual,
+                v["hc_ffn_read.weight"],
+                v["ffn_norm.weight"],
+                s.f,
+                e,
+            ],
+        )?;
+        self.feed_forward(l, d, rows, helpers, pending)?;
+        self.op(
+            "resid_write",
+            rows,
+            &[
+                s.residual,
+                v["hc_ffn_mix.weight"],
+                v["hc_ffn_write.weight"],
+                s.y,
+                s.more,
+                e,
+                u32::from(routed),
+            ],
+        )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::ProjectionInput;
+
+    #[test]
+    fn packed_input_is_local_to_one_shape_and_tile() {
+        for rows in [1, 7, 11, 16] {
+            for width in [3072, 5632] {
+                let mut x = ProjectionInput::new(64, rows);
+                assert!(x.needs_pack(rows, width));
+                for _ in 1..6 {
+                    assert!(!x.needs_pack(rows, width));
+                }
+                assert!(x.needs_pack(rows * 10, width));
+                assert!(x.needs_pack(rows, width));
+                assert!(x.needs_pack(rows, width / 2));
+                assert!(x.needs_pack(rows, width));
+                let mut next = ProjectionInput::new(64, rows);
+                assert!(next.needs_pack(rows, width));
+            }
+        }
+    }
+}

@@ -1,0 +1,9 @@
+[package]
+name = "moenet-checkpoint-map"
+version = "0.1.0"
+edition = "2021"
+publish = false
+license = "MIT"
+
+[target.'cfg(all(windows, target_pointer_width = "64"))'.dependencies]
+memmap2 = "=0.9.12"
