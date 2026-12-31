@@ -79,7 +79,7 @@ The first one is your consent to give prices. The second names the private list.
 
 Prices are only asked before a session loads, many in one message, and are kept while the machine is connected. The layout doesn't change during a request. If a price or a layout is missing, the session doesn't start.
 
-The search gives each layer one helper at most, and it doesn't try every layout. The times are estimates from your profile and the speeds in the settings, so compare them with a real run.
+The search gives each layer one helper at most, and it doesn't try every layout. It counts 1 ms per card for handing a batch on, whatever the real figure is, so don't compare its totals with those of the shared planner. The times are estimates from your profile and the speeds in the settings, so compare them with a real run.
 
 ## What each machine checks
 
