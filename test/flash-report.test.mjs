@@ -85,6 +85,16 @@ test('moved expert memory is charged exactly once to the receiving GPU',()=>{
     workers:localCards,gpus:localCards,stages:stages.map(s=>({...s,memory:{...s.memory,peer:undefined}})),loadMs:[]});
   const clean=again.finish('ok');
   assert.deepEqual(clean.gpus[0].splits,[{to:2,layer:2,experts:2,bytes:9,kind:'list',sameKernel:true},{to:2,layer:2,experts:2,bytes:9,kind:'private',sameKernel:false}]);
+  // A border layer is one more split, with a card of another machine. Its
+  // experts are on this machine's card, in addition to the layers here.
+  const shared=recorder(),other='other-site/HIP0';
+  describeFlash(shared,{config:{},plan:{devices:[...plan.devices,{id:other}],expertMoves:[],borders:[{from:local[1].id,to:other,site:'private-site',toSite:'other-site',layer:4,experts:32,bytes:7,set,padding:'none'}]},
+    session:{},manifest:{},local,workers:localCards,gpus:localCards,loadMs:[],
+    stages:stages.map((s,i)=>({...s,memory:{...s.memory,peer:undefined,...(i&&{border:{weights:7,scratch:3,host:1}})}}))});
+  const border=shared.finish('ok');
+  assert.deepEqual(border.gpus.map(g=>[g.weightBytes,g.scratchBytes]),[[100,30],[107,33]]);
+  assert.deepEqual(border.gpus[1].splits,[{to:3,layer:4,experts:32,bytes:7,kind:'private',sameKernel:true}]);
+  assert.doesNotMatch(JSON.stringify(border),/private-site|other-site|dddd/);
   // A legacy part or saved report can contain the digest. Accept its
   // measurements but strip the identifier before sharing or saving again.
   const legacy=structuredClone(clean);

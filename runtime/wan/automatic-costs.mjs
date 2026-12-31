@@ -25,7 +25,9 @@ export function automaticHistory() {
   const key=(scope,binding,d,phase)=>phaseIdentity(scope,binding,d)+'/'+phase;
   function observe(scope,sites,{devices}) {
     const roster=sites.flatMap(({id,binding,devices})=>devices.map(d=>({d,binding:binding??id})));
-    const exposed=devices.filter(d=>d.splits.length||d.helperOwners.length);
+    // Waiting for a neighbour's products and preparing a remote router
+    // are not local dispatch or tail costs, even on identical hardware.
+    const exposed=devices.filter(d=>!d.border&&(d.splits.length||d.helperOwners.length));
     if(!exposed.length) return;
     for(const [phase,field,width] of [['gen','generation',scope.verifyRows],['prompt','prefill',scope.rows]]) {
       const controls=new Map(),rows=[];

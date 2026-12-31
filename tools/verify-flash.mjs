@@ -32,7 +32,7 @@ const common=['LICENSE','THIRD_PARTY_NOTICES.md','package.json','docs/mistral-5-
   'runtime/wan/nano-split.mjs','runtime/wan/nano-split-layout.mjs','runtime/wan/expert-pool.mjs',
   'runtime/wan/flash-pools.mjs', 'runtime/wan/resident-exact.mjs', 'tools/resident-exact.mjs',
   'tools/expert-place.mjs', 'docs/expert-pools.md',
-  'runtime/wan/private-experts.mjs','runtime/wan/flash-private-plan.mjs','runtime/wan/nano-private-plan.mjs','tools/private-experts.mjs',
+  'runtime/wan/border.mjs','runtime/wan/border-cost.mjs','runtime/wan/private-experts.mjs','runtime/wan/flash-private-plan.mjs','runtime/wan/nano-private-plan.mjs','tools/private-experts.mjs',
   'runtime/wan/private-prices.mjs','runtime/wan/private-search.mjs','tools/private-prices.mjs','docs/private-experts.md',
   'runtime/wan/private-list-file.mjs','runtime/wan/private-quotes.mjs','runtime/wan/nano-private-search.mjs',
   'tools/private-nano.mjs','runtime/wan/placement-topology.mjs',

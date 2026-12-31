@@ -37,7 +37,8 @@ extern "C" {
 #endif
 
 #define MNB_ABI_VERSION 1u
-#define MNB_MAX_ROWS 64      /* protocol limit; tune for 1 to 16 */
+#define MNB_MAX_ROWS 64      /* without mnb_rows_v1; tune for 1 to 16 */
+#define MNB_MAX_PROMPT_ROWS 4096 /* no backend may offer more in mnb_rows_v1 */
 #define MNB_MAX_ROLLBACK 63
 
 typedef struct mnb_device mnb_device;
@@ -154,7 +155,7 @@ typedef struct mnb_segment_desc {
     const mnb_layer *layers;    /* consecutive, any count from 1 */
     uint32_t n_layers;
     uint32_t capacity;          /* positions */
-    uint32_t max_rows;          /* rows per decode, 1..MNB_MAX_ROWS */
+    uint32_t max_rows;          /* rows per decode, 1..MNB_MAX_ROWS, or up to mnb_rows_v1 */
     uint32_t max_rollback;      /* 0..MNB_MAX_ROLLBACK */
     /* Model sizes. The self-test uses small ones, so do not hard-code them. */
     uint32_t width;             /* E = 3072 */
@@ -223,6 +224,29 @@ typedef struct mnb_memory {
 } mnb_memory;
 MNB_EXPORT int mnb_segment_memory(mnb_segment *segment, mnb_memory *memory);
 
+/* Optional mnb_rows_v1: batches of more than MNB_MAX_ROWS rows, for prompts. The
+ * answer is for this device, its path and this model; desc->max_rows is ignored.
+ * Without this symbol a backend takes up to MNB_MAX_ROWS. It is a limit of the
+ * kernels: whether the memory for so many rows is there shows in segment_finish.
+ * A chain uses the smallest maximum of its devices, or a worker cuts the batches.
+ *
+ * Batches of at most 16 rows keep the rule under "Decoding": a row's result and
+ * state don't depend on how many rows are decoded together, in any bit. Above 16
+ * the last bits may differ from small batches, because chunked or fused products
+ * round differently. What still holds for every size, bit for bit: the same calls
+ * give the same results, and rows decoded after a batch and rolled back leave no
+ * trace. Rows of a large batch itself may be rolled back too (max_rollback).
+ * A backend whose rows don't depend on the batch size at any size sets
+ * MNB_ROWS_EXACT, and the self-test then demands it. */
+#define MNB_ROWS_EXACT 1u
+typedef struct mnb_rows {
+    uint32_t struct_size;
+    uint32_t max_rows;          /* MNB_MAX_ROWS..MNB_MAX_PROMPT_ROWS */
+    uint32_t best_rows;         /* prompt rows per batch worth using, by measurement; 0: unknown */
+    uint32_t flags;             /* MNB_ROWS_* */
+} mnb_rows;
+typedef int (*mnb_rows_v1_fn)(mnb_device *,const mnb_segment_desc *,mnb_rows *);
+
 /* Optional symbols mnb_bind_experts_v1 and mnb_expert_memory_v1. Bind
  * before upload. The peer device must outlive the segment. Only the suffix
  * [first, experts) of the two MXFP4 projections in the given block resides
@@ -266,6 +290,41 @@ typedef int (*mnb_place_experts_v1_fn)(mnb_segment *,int32_t block,const int32_t
 /* Device time of the last decode per placed block, in ms, when MOENET_EXPERT_TIMES is set. */
 typedef struct mnb_place_times {int32_t block; uint32_t rows; double send_ms, experts_ms, wait_ms;} mnb_place_times;
 typedef int (*mnb_place_times_v1_fn)(mnb_segment *,mnb_place_times *,uint32_t count);
+
+/* Optional: a border layer, one routed block shared by two machines. The second
+ * one owns it: mixer, state, rollback, shared expert, sum, and the experts it
+ * keeps. The first one holds other experts of the block. It sends the usual
+ * residuals of its last block, the router's choice and its experts' products.
+ *
+ * The router and the experts read the residuals BEFORE the block's mixer
+ * changes them, so the first machine needs no state for the block.
+ *
+ * First machine:
+ *  bind    before upload. `block` follows the segment's last one. The segment
+ *          then also takes these tensors of it: hc_moe_read.weight,
+ *          ffn_pre_exp_norm.weight, ffn_gate_inp.weight, exp_probs_b.bias and
+ *          ffn_latent_down.weight. The experts go into pools (mnb_pool_*).
+ *  route   after a decode, with its rows. frame NULL: from that decode's exact
+ *          result. Otherwise from these residuals [rows, E*S], for a frame that
+ *          the second machine gets in a compressed form. Returns ids and weights
+ *          [rows][used], ids ascending in every row, and the experts' inputs
+ *          [rows][latent]. Changes no state. Not allowed after a rollback, reset
+ *          or seek until the next decode.
+ * Second machine:
+ *  choice  before upload. The block does not run its router. Once per decode it
+ *          calls the host, which fills ids and weights as route returns them. The
+ *          backend refuses ids that are out of range or not ascending, and
+ *          weights that are negative or not finite. A nonzero return fails the
+ *          decode. The mixer may already have started, so the state is lost.
+ *          mnb_segment_warm may run decodes of its own and then calls the host as
+ *          well: any valid choice will do.
+ *  The products of the first machine arrive through mnb_place_experts_v1.
+ * One segment can be the second machine at its first block and the first one
+ * behind its last block. */
+typedef int (*mnb_border_bind_v1_fn)(mnb_segment *,int32_t block);
+typedef int (*mnb_border_route_v1_fn)(mnb_segment *,uint32_t rows,const float *frame,int32_t *ids,float *weights,float *latent);
+typedef int (*mnb_choice_fn)(void *context,int32_t block,uint32_t rows,int32_t *ids,float *weights);
+typedef int (*mnb_border_choice_v1_fn)(mnb_segment *,int32_t block,mnb_choice_fn,void *context);
 
 /* Optional mnb_expert_read_v2. A NULL sink enables collection after
  * backend warm-up. Otherwise call once after a synchronous decode. IDs

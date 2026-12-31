@@ -51,6 +51,7 @@ struct Library {
     MNB_FUNCTIONS(MNB_POINTER)
 #undef MNB_POINTER
     decltype(&mnb_device_location) device_location=nullptr; // optional
+    mnb_rows_v1_fn rows_v1=nullptr;
     mnb_bind_experts_v1_fn bind_experts_v1=nullptr;
     mnb_expert_memory_v1_fn expert_memory_v1=nullptr;
     mnb_expert_read_v2_fn expert_read_v2=nullptr;
@@ -62,6 +63,11 @@ struct Library {
     mnb_pool_memory_v1_fn pool_memory_v1=nullptr;
     mnb_place_experts_v1_fn place_experts_v1=nullptr;
     mnb_place_times_v1_fn place_times_v1=nullptr;
+    mnb_border_bind_v1_fn border_bind_v1=nullptr;
+    mnb_border_route_v1_fn border_route_v1=nullptr;
+    mnb_border_choice_v1_fn border_choice_v1=nullptr;
+    bool has_border() const {return border_bind_v1 && border_route_v1 && border_choice_v1 && place_experts_v1 &&
+        pool_create_v1 && pool_destroy_v1 && pool_tensor_v1 && pool_start_v1 && pool_finish_v1 && pool_memory_v1;}
     bool has_pool() const {return pool_create_v1 && pool_destroy_v1 && pool_tensor_v1 && pool_start_v1 && pool_finish_v1 && pool_memory_v1 && device_location;}
     std::string why; // the reason when it did not load
 
@@ -91,6 +97,7 @@ struct Library {
         MNB_FUNCTIONS(MNB_FIND)
 #undef MNB_FIND
         device_location=reinterpret_cast<decltype(device_location)>(find("mnb_device_location"));
+        rows_v1=reinterpret_cast<mnb_rows_v1_fn>(find("mnb_rows_v1"));
         bind_experts_v1=reinterpret_cast<mnb_bind_experts_v1_fn>(find("mnb_bind_experts_v1"));
         expert_memory_v1=reinterpret_cast<mnb_expert_memory_v1_fn>(find("mnb_expert_memory_v1"));
         expert_read_v2=reinterpret_cast<mnb_expert_read_v2_fn>(find("mnb_expert_read_v2"));
@@ -102,6 +109,9 @@ struct Library {
         pool_memory_v1=reinterpret_cast<mnb_pool_memory_v1_fn>(find("mnb_pool_memory_v1"));
         place_experts_v1=reinterpret_cast<mnb_place_experts_v1_fn>(find("mnb_place_experts_v1"));
         place_times_v1=reinterpret_cast<mnb_place_times_v1_fn>(find("mnb_place_times_v1"));
+        border_bind_v1=reinterpret_cast<mnb_border_bind_v1_fn>(find("mnb_border_bind_v1"));
+        border_route_v1=reinterpret_cast<mnb_border_route_v1_fn>(find("mnb_border_route_v1"));
+        border_choice_v1=reinterpret_cast<mnb_border_choice_v1_fn>(find("mnb_border_choice_v1"));
         if(abi_version()!=MNB_ABI_VERSION) why="wrong interface version";
         else if(name!=backend_name()) why="wrong library";
     }
@@ -113,6 +123,16 @@ inline mnb_device_info query(const Library &lib,int index) {
     i.struct_size=sizeof(i);
     if(lib.device_query(index,&i)) throw std::runtime_error(lib.last_error(nullptr));
     return i;
+}
+
+// The largest batch for this device and model. An answer outside the header's range is a fault of the library.
+inline mnb_rows most_rows(const Library &lib,mnb_device *dev,const mnb_segment_desc &d) {
+    mnb_rows r{};
+    r.struct_size=sizeof(r);
+    if(!lib.rows_v1) {r.max_rows=MNB_MAX_ROWS; r.flags=MNB_ROWS_EXACT; return r;} // the rule for ABI v1
+    if(lib.rows_v1(dev,&d,&r)) throw std::runtime_error(lib.last_error(dev));
+    if(r.max_rows<MNB_MAX_ROWS || r.max_rows>MNB_MAX_PROMPT_ROWS || r.best_rows>r.max_rows) throw std::runtime_error("invalid answer to the row query");
+    return r;
 }
 
 // Faster paths that a backend knows but this device doesn't offer, with the reason. Without this, a path that broke, say
