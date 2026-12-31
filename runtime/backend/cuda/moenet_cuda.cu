@@ -150,7 +150,7 @@ struct mnb_segment {
     int turn = 0;
     bool ready = false, failed = false;
     uint32_t end = 0, base = 0, floor = 0;
-    int slots = 0, columns = 0, top = 0, chunks = 0, find_rows = 1;
+    int slots = 0, columns = 0, top = 0, chunks = 0, step_rows = 0, find_rows = 1;
     int U = 0, HV = 0, mix_ld = 0, jobs = 0;
 
     memory in, out;                        // pinned
@@ -188,6 +188,10 @@ struct mnb_segment {
         return v;
     }
 
+    void attention_steps(uint64_t rows) {
+        aw = device(rows * d.heads * top * 4);
+        part = device(rows * chunks * uint64_t(d.heads) * d.head_dim * 4);
+    }
     void create(const mnb_segment_desc &desc) {
         submission = dev->stream;
         d = desc;
@@ -204,7 +208,7 @@ struct mnb_segment {
         }
         need(d.streams <= 8, "more than 8 residual streams");
         slots = int(d.max_rollback) + 1;
-        columns = int(d.max_rollback + d.max_rows + (recurrent ? d.rnn_conv : 0));
+        columns = int(d.max_rollback + std::min(d.max_rows, uint32_t(MNB_MAX_ROWS)) + (recurrent ? d.rnn_conv : 0));
         in = memory(R * E * d.streams * 4, host, true);
         out = memory(R * E * d.streams * 4, host, true);
         X = device(R * E * d.streams * 4);
@@ -229,8 +233,9 @@ struct mnb_segment {
             chunks = (top + CHUNK - 1) / CHUNK;
             nx = vectors(R, E);
             iq = device(R * d.index_heads * d.index_dim * 4); iw = device(R * d.index_heads * 4);
-            aw = device(R * d.heads * top * 4);
-            part = device(R * chunks * A * 4);
+            // About 64 MB for the largest buffer of the attention steps, but never less than 16 rows.
+            step_rows = int(std::min(R, std::max<uint64_t>(16, (64ull << 20) / 4 / std::max(uint64_t(d.heads) * top, chunks * A))));
+            attention_steps(step_rows);
             if (d.capacity > d.index_top_k) {
                 find_rows = int(std::max<uint64_t>(1, std::min<uint64_t>(R, (64ull << 20) / 4 / d.capacity)));
                 found = device(uint64_t(find_rows) * d.capacity * 4);
@@ -551,6 +556,10 @@ struct mnb_segment {
     }
     void update(const rnn_args &a) { // from the products in `mix` to `mixed`
         conv_kernel<<<unsigned((int64_t(a.rows) * U + 255) / 256), 256, 0, q_()>>>(a);
+        if (a.rows > MNB_MAX_ROWS) { // the ring is shorter than the batch: only now can its rows be replaced
+            const int kept = std::min(a.rows, int(d.max_rollback + d.rnn_conv));
+            ring_kernel<<<unsigned((int64_t(kept) * U + 255) / 256), 256, 0, q_()>>>(a, kept);
+        }
         const unsigned grid = unsigned((HV + 7) / 8);
         const int lanes = (a.D + 31) / 32;
         if (lanes <= 1) recur_kernel<1><<<grid, 256, 0, q_()>>>(a);
@@ -627,12 +636,19 @@ struct mnb_segment {
         n.w = l.vec("indexer.k_norm.weight"); n.b = l.vec("indexer.k_norm.bias");
         layernorm_kernel<<<rows, 128, 0, q_()>>>(n);
         store(a);
-        if (indexed) for (int r = 0; r < rows; r += find_rows) {
-            attn_args s = a;
-            s.row0 = r; s.rows = std::min(find_rows, rows - r);
-            if (int64_t(pos) + r + s.rows > top) search(s, true);
+        // A piece sees the rows before it in the cache, as if they were an earlier batch.
+        for (int from = 0; from < rows; from += step_rows) {
+            attn_args b = a;
+            b.pos = pos + from; b.rows = std::min(step_rows, rows - from);
+            b.y += int64_t(from) * a.ld; b.out += int64_t(from) * a.H * a.D;
+            b.iq += int64_t(from) * a.G * a.I; b.iw += int64_t(from) * a.G;
+            if (indexed) for (int r = 0; r < b.rows; r += find_rows) {
+                attn_args s = b;
+                s.row0 = r; s.rows = std::min(find_rows, b.rows - r);
+                if (int64_t(b.pos) + r + s.rows > top) search(s, true);
+            }
+            attend(b);
         }
-        attend(a);
         const weight &o = l.w.at("attn_output.weight");
         if (o.coded()) quantize(mixed, rows, a.H * a.D);
         run({{&o, mixed, y, int64_t(E)}}, rows);
@@ -1121,6 +1137,9 @@ struct mnb_segment {
             columns_to(mix, n, 0, A, mix_ld);
             attn_args c = attention_args(l, end, rows);
             c.pick = chosen.as<int>(); c.counts = counts.as<int>();
+            const uint64_t steps = std::max<uint64_t>(rows, step_rows); // decoding goes in pieces, this check doesn't
+            const memory w = device(steps * d.heads * top * 4), sums = device(steps * chunks * A * 4);
+            c.w = w.as<float>(); c.part = sums.as<float>();
             attend(c);
             y = fetch(mixed.x.as(), uint64_t(rows) * A);
         } else if (a.op == MNB_CHECK_UPDATE) {

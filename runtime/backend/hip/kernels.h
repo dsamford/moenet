@@ -856,8 +856,8 @@ __global__ __launch_bounds__(256) void sums_kernel(const float *__restrict__ sha
 
 // ---- recurrent ------------------------------------------------------------
 struct Rnn {uint32_t H,D,V,R,C,U,rows,pos,base,columns,slots,keep;}; // U = H*(D+R*(D+V))
-// m[t][c]: convolution and silu. Then keeps u in the ring of earlier inputs, whose
-// entries for these rows nobody reads here.
+// m[t][c]: convolution and silu. A batch of up to MNB_MAX_ROWS rows then keeps u in the
+// ring of earlier inputs, whose entries for these rows nobody reads here.
 __global__ __launch_bounds__(256) void conv_kernel(const float *__restrict__ u,float *ring,const float *__restrict__ w,float *__restrict__ m,Rnn r) {
     for(uint64_t i=blockIdx.x*256ull+threadIdx.x;i<uint64_t(r.rows)*r.U;i+=gridDim.x*256ull) {
         const uint32_t t=uint32_t(i/r.U),c=uint32_t(i%r.U);
@@ -869,7 +869,15 @@ __global__ __launch_bounds__(256) void conv_kernel(const float *__restrict__ u,f
             s=fmaf(w[uint64_t(c)*r.C+k],v,s);
         }
         m[i]=silu(s);
-        ring[uint64_t((r.pos+t)%r.columns)*r.U+c]=u[i];
+        if(r.rows<=MNB_MAX_ROWS) ring[uint64_t((r.pos+t)%r.columns)*r.U+c]=u[i];
+    }
+}
+// Keeps the last `kept` rows of a larger batch in the ring. Runs after conv_kernel, because
+// the ring is shorter than the batch and these rows replace some that it reads.
+__global__ __launch_bounds__(256) void ring_kernel(const float *__restrict__ u,float *__restrict__ ring,Rnn r,uint32_t kept) {
+    for(uint64_t i=blockIdx.x*256ull+threadIdx.x;i<uint64_t(kept)*r.U;i+=gridDim.x*256ull) {
+        const uint32_t t=r.rows-kept+uint32_t(i/r.U),c=uint32_t(i%r.U);
+        ring[uint64_t((r.pos+t)%r.columns)*r.U+c]=u[uint64_t(t)*r.U+c];
     }
 }
 // Scales q and the keys (the first H*(1+R) vectors of D) to unit length. One thread per vector.

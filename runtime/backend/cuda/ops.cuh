@@ -120,8 +120,16 @@ __global__ void conv_kernel(const rnn_args p) {
         const float u = from >= (int64_t)p.pos ? p.y[(from - p.pos) * p.ld + c] : p.ring[(from % p.columns) * p.U + c];
         s = __fmaf_rn(p.conv[(int64_t)c * p.C + j], u, s);
     }
-    p.ring[(at % p.columns) * p.U + c] = p.y[t * p.ld + c];
+    if (p.rows <= MNB_MAX_ROWS) p.ring[(at % p.columns) * p.U + c] = p.y[t * p.ld + c];
     p.m[i] = silu(s);
+}
+// Keeps the last `kept` rows of a larger batch. Runs after conv_kernel, because the ring is shorter than the batch and these
+// rows replace some that it reads.
+__global__ void ring_kernel(const rnn_args p, int kept) {
+    const int64_t i = (int64_t)blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= (int64_t)kept * p.U) return;
+    const int64_t t = p.rows - kept + i / p.U, c = i % p.U;
+    p.ring[((int64_t)p.pos + t) % p.columns * p.U + c] = p.y[t * p.ld + c];
 }
 
 // A warp carries one of the V rows of one head's state in registers, L values
