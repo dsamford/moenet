@@ -11,7 +11,7 @@ import {setTimeout as pause} from 'node:timers/promises';
 import {homedir,hostname,tmpdir} from 'node:os';
 import {join,relative,resolve} from 'node:path';
 import {createAuthority,createWorkerRequest,verifyWorkerRequest,approveWorker,installWorker} from './gpu-setup.mjs';
-import {siteConfig,gpuPlan,gpuRows,gpuDraftMode,gpuDraftSelection,localVramLimits,chooseGpuLayout} from './gpu-plan.mjs';
+import {siteConfig,gpuPlan,gpuRows,gpuDraftMode,gpuDraftSelection,nanoCalibration,localVramLimits,chooseGpuLayout} from './gpu-plan.mjs';
 import {qualitySuiteVersion,validateQualityCase} from './quality-cases.mjs';
 import {runSite,placementDevices,localWorkers,cardMarks,nativeLaunchGuard} from './gpu-sites.mjs';
 import {chooseChain as rankChain,describeChain} from './gpu-chain-plan.mjs';
@@ -492,12 +492,15 @@ export async function startServer(opts,{modelRoot=join(home,'models','phase0'),s
     throw Error('Resident Nano calibration requires the same MXFP4 model digest as --profile');
   function calibratedNano(sites,{rows,draftMode,policy,tokens},options) {
     if(pricing.nano||exactPricing||!nativeExperts(profile)||opts['layer-ms']!==undefined||opts['no-report']) return {};
-    const {proposalLimit}=gpuDraftSelection(draftMode,{policy});
-    const fixed=draftMode==='fixed'||/^fixed-\d+$/.test(policy);
-    const scope={model:'nano',digest:model.sha256,profile,rows,verifyRows:fixed?proposalLimit+1:0,draft:policy??draftMode,
-      context:Math.ceil(Math.log2(Math.max(1,tokens)))};
-    const expertPlan=nanoPhases.prices(scope,sites,options);
-    return {expertPlan,onPhaseSample:sample=>nanoPhases.record(scope,sites,sample)};
+    // Remote summaries omit PCI. Use the existing ordered card marks
+    // locally, or restrict observations to this connection without them.
+    const bound=sites.map(s=>{
+      if(s.id==='coordinator') return {...s,binding:[s.id,resolved.map(d=>d.pci)]};
+      const current=live.get(s.id);
+      const marks=current.marks?.length===s.devices.length?current.marks:(current.phaseBinding??=fresh());
+      return {...s,binding:[s.id,marks]};
+    });
+    return nanoCalibration(nanoPhases,bound,{profile,digest:model.sha256,rows,tokens,draftMode,policy},options);
   }
   function chainPricing(local,machines,rows) {
     if(!pricing.nano) return {};
@@ -1320,7 +1323,7 @@ export async function startServer(opts,{modelRoot=join(home,'models','phase0'),s
         ...(current.expertFrames&&{expertWarmup:!!warmup}),
         ...(draftMode!=='fixed'&&{draftMode}),
         ...((rows!==defaultRows||pipeline>legacyPipeline)&&{rows,pipeline})});
-      let placement,activeReturn,pool,learned,pendingCosts,automaticPeer=false,onPhaseSample;
+      let placement,activeReturn,pool,learned,pendingCosts,automaticPeer=false,onPhaseSample,nextPolicy=task.policy;
       const privatePlacement=admission();
       const memory=new ResidentMemory();
       async function resources(residentProbe=false,sample) {
@@ -1364,7 +1367,7 @@ export async function startServer(opts,{modelRoot=join(home,'models','phase0'),s
         if(learned) devices.forEach((d,i)=>{d.layerMs=learned[i];});
         const options=singlePricing({tokens:task.tokens,profile,devices,outputCap:capacity,rows,draftMode,flexible:extended,fullCache,...(layers&&{layers}),returnHead:current.session.returnMode==='head'},id);
         const phase=auto&&layers?calibratedNano([{id:'coordinator',devices:devices.slice(0,local.length)},
-          {id,devices:devices.slice(local.length)}],{...options,policy:task.policy},{single:id,head:options.returnHead}):{};
+          {id,devices:devices.slice(local.length)}],{...options,policy:nextPolicy},{single:id,head:options.returnHead}):{};
         onPhaseSample=phase.onPhaseSample;
         if(phase.expertPlan) {
           options.expertPlan=phase.expertPlan;
@@ -1413,6 +1416,7 @@ export async function startServer(opts,{modelRoot=join(home,'models','phase0'),s
         try {next=await wait.promise;}
         finally {clearTimeout(timer);delete current.idleUntil;}
         if(!next||current.disconnected||socket.destroyed) return null;
+        nextPolicy=next.policy;
         current.status='running';
         return {...next,requestedAt:performance.now()};
       }

@@ -126,4 +126,4 @@ Keep private profiles and settings in an account-only directory as well. The lis
 
 While `MOENET_EXPERT_PRIVATE` is set, `MOENET_EXPERT_SHARE=1` alone does not send counts per expert. That needs `MOENET_EXPERT_SHARE_PRIVATE=1` as well, and gives away much of what the digest hides.
 
-The run report lists every fixed split with its layer, both cards, the number of experts, the bytes, how the experts were chosen, and whether both cards use the same arithmetic. It holds no expert numbers, for shared lists either.
+The shared run report lists every fixed split with its layer, both cards, the number of experts, the bytes, how the experts were chosen, and whether both cards use the same arithmetic. It holds no expert numbers, for shared lists either. Keep the separate coordinator output from `flash auto --out` private. Its `automaticRoute` preserves the approved assignment, including the set digests needed to reproduce it.

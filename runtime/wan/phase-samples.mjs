@@ -118,5 +118,6 @@ export function phaseSamples(report,{minBatches=3}={}) {
   const layers=devices.map(d=>d.layers);
   if(firstLayer!==count+1||!exposure(devices)||
      report.sites.some(({options:o})=>o.layerCounts?.length&&!same(o.layerCounts,layers))) return;
-  return {model,profile,modelSha256,rows,returnMode,devices};
+  const {draftMode,policy}=main.options;
+  return {model,profile,modelSha256,rows,returnMode,devices,...(model==='nano'&&{draftMode,policy})};
 }

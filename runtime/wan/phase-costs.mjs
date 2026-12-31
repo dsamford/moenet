@@ -46,7 +46,7 @@ export function phaseRates(sample,prior=()=>undefined) {
 
 function identity(scope,site,d) {
   const w=d.worker??{};
-  return JSON.stringify([scope,site,d.deviceId??d.id,d.pci??w.pci,w.backend,w.arch,w.path,w.experts,w.sha256]);
+  return JSON.stringify([scope,site,d.deviceId??d.id,d.pci??w.pci,w.backend,w.arch,w.path,w.experts,w.driver,w.sha256]);
 }
 
 // Adaptive drafting has no single verification width. Estimate one

@@ -174,6 +174,22 @@ export function gpuDraftSelection(requested,{policy,resident,supported=true,ahea
   return {draftMode,policy,proposalLimit:typeof k==='number'?k:maxGpuDraft};
 }
 
+// The rollback window stays fixed in a resident session. The draft
+// policy can change between requests, even for the same loaded route.
+export function nanoCalibration(history,sites,{profile,digest,rows,tokens,draftMode,policy},options) {
+  const scope=p=>{
+    const choice=decoderChoice(draftMode,p);
+    return {model:'nano',digest,profile,rows,verifyRows:typeof choice==='number'?choice+1:0,
+      draftMode,draft:p??draftMode,context:Math.ceil(Math.log2(Math.max(1,tokens)))};
+  };
+  return {
+    expertPlan:history.prices(scope(policy),sites,options),
+    onPhaseSample:sample=>{
+      if(sample.draftMode===draftMode) history.record(scope(sample.policy),sites,sample);
+    }
+  };
+}
+
 export function gpuPlan(tokens=full,linuxCount=1,profile='iq2',counts,outputCap=stageCap,rows,requested,returnHead=false,native=[],policy,layers) {
   if(typeof returnHead!=='boolean'||(returnHead&&!nativeExperts(profile))) throw Error('Head return requires MXFP4');
   const model=gpuModel(profile);

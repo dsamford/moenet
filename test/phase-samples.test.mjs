@@ -73,6 +73,15 @@ test('Nano and Flash separate verified widths, partial prompts, worker service a
   assert.deepEqual(phaseSamples(fixture({ahead:true})),phaseSamples(fixture()));
 });
 
+test('the coordinator supplies the current Nano policy for each completed request',()=>{
+  const report=fixture();
+  Object.assign(report.sites[0].options,{draftMode:'adaptive',policy:'fixed-4'});
+  assert.equal(phaseSamples(report).draftMode,'adaptive');
+  assert.equal(phaseSamples(report).policy,'fixed-4');
+  delete report.sites[0].options.policy;
+  assert.equal(phaseSamples(report).policy,undefined);
+});
+
 test('owners and shared helpers are both exposed, without private lists or stable set IDs',()=>{
   for(const flash of [false,true]) {
     const r=fixture({flash}),[a,b,h]=r.sites[1].gpus;

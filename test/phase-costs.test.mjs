@@ -5,7 +5,7 @@ import {exactPlanner,flashDiscovery} from '../tools/flash-discovery.mjs';
 import {phaseHistory,phaseRates} from '../runtime/wan/phase-costs.mjs';
 import {residentStages,residentPrices} from '../runtime/wan/resident-experts.mjs';
 import {gpuModel} from '../runtime/wan/gpu-model.mjs';
-import {chooseGpuLayout} from '../tools/gpu-plan.mjs';
+import {chooseGpuLayout,nanoCalibration} from '../tools/gpu-plan.mjs';
 import {assembleFlash,validateFlashAssignment} from '../tools/flash-auto.mjs';
 import {flashRoute} from '../runtime/wan/flash-runtime.mjs';
 import lab from './fixtures/automatic-lab.json' with {type:'json'};
@@ -136,6 +136,26 @@ test('volatile or split-contaminated measurements never calibrate a whole layer'
     h.record(s,sites,a);alter(a);h.record(s,sites,a);
     assert.equal(h.prices(s,sites),undefined);
   }
+});
+
+test('resident Nano can change policy without cross-training another policy or swapped GPUs',()=>{
+  const h=phaseHistory(),sites=sitesFor('nano',5);
+  for(const d of sites[1].devices) delete d.pci;
+  sites[1].binding=['lab',['a','b','c','d']];
+  const start=policy=>nanoCalibration(h,sites,{...scope('nano'),tokens:16384,draftMode:'adaptive',policy});
+  const {onPhaseSample}=start('cost');
+  const run={...sample('nano',archived[0]),draftMode:'adaptive',policy:'fixed-4'};
+  onPhaseSample(run);
+  onPhaseSample({...run,policy:'cost'});
+  assert.equal(start('fixed-4').expertPlan,undefined);
+  onPhaseSample(structuredClone(run));
+  assert.equal(start('cost').expertPlan,undefined);
+  assert.ok(start('fixed-4').expertPlan);
+  sites[1].devices[0].worker.driver='other';
+  assert.equal(start('fixed-4').expertPlan,undefined);
+  delete sites[1].devices[0].worker.driver;
+  sites[1].binding[1].reverse();
+  assert.equal(start('fixed-4').expertPlan,undefined);
 });
 
 test('variable verification weights each measured width by batches and applies the matching tail once',()=>{
