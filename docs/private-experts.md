@@ -4,7 +4,7 @@ A machine can keep chosen experts of its layers on a second card without telling
 
 This is the form to use as soon as not every machine belongs to people you trust. The [shared lists](expert-pools.md) of `exact` send the numbers to the coordinator and, with Flash, to every site. The two forms can't be combined in one route. A private route never falls back to shared numbers: if something is missing, the session does not start.
 
-Today this works for Flash, with sets that you choose yourself. The placement of layers is part of the route. Nothing is optimized, and no price is estimated.
+Today this works for Flash, and for Nano with one worker machine and a fixed GPU list, with sets that you choose yourself. The placement of layers is part of the route. Nothing is optimized, and no price is estimated.
 
 ## On the machine that owns the cards
 
@@ -23,7 +23,7 @@ node tools/private-experts.mjs owner0.list --model flash --site lab --owner Vulk
 
 Start the worker with `MOENET_EXPERT_PRIVATE=private/experts.json`. Leave `MOENET_EXPERT_PLACEMENT` unset.
 
-## On the coordinator
+## On the coordinator, for Flash
 
 Put the finished layout into the trial settings of `flash auto`. `layers` names every card that takes part, in order, with its number of routed layers. They add up to 36, and the coordinator's card comes first.
 
@@ -42,6 +42,14 @@ Put the finished layout into the trial settings of `flash auto`. `layers` names 
 ```
 
 (The numbers only show the form.) Leave `inexact` out if owner and helper use the same kernels. Remove Flash prices from the resident settings, or leave them: a private route doesn't use them. Every site named in `layers` has to be connected, and all sites need a version that knows private sets. An older one is refused.
+
+## On the coordinator, for Nano
+
+Write the same record into a file of its own, and start the coordinator with `--private-experts FILE`. `layers` adds up to 28. The coordinator's cards are called `coordinator/Vulkan0` and so on, those of the worker `CODE/Vulkan0`, with its 16-character code. The model digest is that of the profile, `mxfp4` or `mxfp4-q8`.
+
+Both sites need one file per layer. The machine that owns a set also needs `MOENET_EXPERT_OVERLAP=1`. For the list, use `--model nano` and the site name `coordinator` or the worker's code.
+
+`--auto-gpus`, sessions with three or more machines, and Nano prices in `--resident-experts` can't be combined with it. A worker that can't take its part of the route is refused with the reason. It never gets another placement instead. Between requests the layout stays as it is.
 
 ## What each machine checks
 

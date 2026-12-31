@@ -17,6 +17,7 @@ import {runSite,placementDevices,localWorkers,cardMarks,nativeLaunchGuard} from 
 import {chooseChain,describeChain} from './gpu-chain-plan.mjs';
 import {loadResidentPricing,priceRoster} from './resident-planner.mjs';
 import {nanoAssignment,offersNanoExact,offersNanoSplit,publicNanoPlacement} from '../runtime/wan/nano-split.mjs';
+import {loadPrivateNano,planPrivateNano} from '../runtime/wan/nano-private-plan.mjs';
 import {chainParts,machineOf,runChain} from './gpu-chain-session.mjs';
 import {PeerSite,introduceMachines} from './gpu-peer-links.mjs';
 import {introduceFlash,primeFlash,waitFlashPeers} from './flash-peer-links.mjs';
@@ -464,7 +465,11 @@ export async function startServer(opts,{modelRoot=join(home,'models','phase0'),s
   const model=gpuModel(opts.profile),{id:profile}=model;
   const pricing=await loadResidentPricing(opts['resident-experts']);
   const splitPricing=!!pricing.nano?.plan.splits.length;
-  const exactPricing=pricing.nano?.plan.exact;
+  // A finished layout with digests replaces the planner for Nano. There is no fallback.
+  const privateNano=loadPrivateNano(opts['private-experts'],model);
+  if(privateNano&&pricing.nano) throw Error('Use --private-experts or the Nano part of --resident-experts, not both');
+  if(privateNano&&!nativeExperts(profile)) throw Error('--private-experts requires --profile mxfp4 or mxfp4-q8');
+  const exactPricing=pricing.nano?.plan.exact??privateNano;
   if(pricing.nano&&(!model.tail||pricing.nano.plan.modelSha256!==model.sha256))
     throw Error('Resident Nano calibration requires the same MXFP4 model digest as --profile');
   function chainPricing(local,machines,rows) {
@@ -475,7 +480,7 @@ export async function startServer(opts,{modelRoot=join(home,'models','phase0'),s
   function singlePricing(options,id) {
     if(!pricing.nano) return options;
     if(!pricing.nano.bindings.some(c=>c.site===id)&&[...live.keys()].some(other=>other!==id)) {
-      if(exactPricing?.fixed.length) throw Error('Fixed Nano placement requires the named worker when several hosts are connected');
+      if(exactPricing?.fixed?.length) throw Error('Fixed Nano placement requires the named worker when several hosts are connected');
       log('Use a named Nano pricing entry when several workers are connected. Using standard placement.');
       return options;
     }
@@ -633,6 +638,12 @@ export async function startServer(opts,{modelRoot=join(home,'models','phase0'),s
     for(const list of [include,exclude]) if(!Array.isArray(list)||list.some(id=>!/^[a-f0-9]{16}$/.test(id))) throw Error('Use the complete 16-character worker code');
     if(include.some(id=>exclude.includes(id))) throw Error('A machine cannot be both included and excluded');
     if(returnMode!==undefined&&!['full','head'].includes(returnMode)) throw Error('Choose --return full or head');
+    if(privateNano&&!running) {
+      // One machine is named in the route. The planner must not choose another.
+      const {worker}=privateNano;
+      if(include.some(id=>id!==worker)||exclude.includes(worker)) throw Error('The private expert route is for machine '+worker);
+      return command({...message,command:'run',id:worker,with:undefined,without:undefined});
+    }
     if(running==='chain') {
       // Without a chain, another command is still planning.
       if(!chain) throw Error('Need an idle coordinator');
@@ -996,7 +1007,7 @@ export async function startServer(opts,{modelRoot=join(home,'models','phase0'),s
       throw Error('The worker could not measure its GPUs. Start it with --layers FIRST-28');
     // Other machines are waiting too: this one gets the layers of its place among
     // them, or none yet if a session would leave it out. A run sends the rest.
-    const others=current.chain?[...live].filter(([id,c])=>id!==current.id&&c.chain&&c.devices&&c.status==='ready'):[];
+    const others=current.chain&&!privateNano?[...live].filter(([id,c])=>id!==current.id&&c.chain&&c.devices&&c.status==='ready'):[];
     if(others.length) {
       current.devices=devices;
       const machines=[...others,[current.id,current]].map(([id,c])=>machineOf(id,c,c.devices));
@@ -1011,7 +1022,7 @@ export async function startServer(opts,{modelRoot=join(home,'models','phase0'),s
     const choose=()=>chooseAfterUnload(singlePricing({...assignmentRun,profile,layers,returnHead:false,
       devices:[...local,...devices].map((d,i)=>({...d,worker:[...workers,...remoteWorkers][i]}))},current.id));
     let layerCounts;
-    try {({layerCounts}=choose());}
+    try {({layerCounts}=privateNano?.worker===current.id?{layerCounts:privateNano.route.layers.map(l=>l[1])}:choose());}
     catch(e) {
       if(!current.chain||!/^Insufficient GPU memory/.test(e.message)) throw e;
       log('Machine '+current.id+' cannot hold all remaining layers. It gets its part when another machine joins. '+format(e));
@@ -1065,7 +1076,7 @@ export async function startServer(opts,{modelRoot=join(home,'models','phase0'),s
     if(!peer?.checkHost(clientName,{subject:'never',wildcards:false})) throw Error('Wrong worker role');
     const proof=sha(peer.raw);
     // Older peers omit the profile. That only authorizes the original IQ2 model.
-    const {id,allowInference,syncOnly,profile:requested='iq2',routing,sessionVersion,resident:keep,rebalance:canReview,fullSync=false,tail=false,batch,workers:announced,layerFiles,report:offers,expertFrames:expertOffer,link:linked,formats:offeredFormats,chain:canChain,elastic:poolVersion,peerLinks:canPeer,marks:theirMarks,nanoSplit:splitOffer,nanoExact:exactOffer}=await get(read);
+    const {id,allowInference,syncOnly,profile:requested='iq2',routing,sessionVersion,resident:keep,rebalance:canReview,fullSync=false,tail=false,batch,workers:announced,layerFiles,report:offers,expertFrames:expertOffer,link:linked,formats:offeredFormats,chain:canChain,elastic:poolVersion,peerLinks:canPeer,marks:theirMarks,nanoSplit:splitOffer,nanoExact:exactOffer,nanoPrivate:privateOffer}=await get(read);
     const limits=peerLimits(batch),formats=peerFormats(offeredFormats);
     const cacheOnly=socket.alpnProtocol===cachedWork,automatic=routing===1;
     const extended=automatic&&sessionVersion===2,resident=keep===true;
@@ -1084,7 +1095,7 @@ export async function startServer(opts,{modelRoot=join(home,'models','phase0'),s
     // nothing else. Otherwise the four-file session of older releases, unchanged.
     const held=layerFiles===1&&extended?await heldLayers(dir,profile):[];
     const layers=held.length===everyLayer.length||(held.length>0&&!segmentSet(dir))?{localCards:cards.length}:undefined;
-    if(exactPricing?.fixed.length&&allowInference&&!syncOnly&&!layers)
+    if((privateNano||exactPricing?.fixed?.length)&&allowInference&&!syncOnly&&!layers)
       throw Error('Fixed Nano placement requires automatic layer files on both hosts');
     const reason=layers?undefined:windowsWorkers.length||member.request.linuxDevices.length>2?
       'More than one coordinator GPU or two worker GPUs need one file per layer on both sites. Run layers split':
@@ -1116,6 +1127,19 @@ export async function startServer(opts,{modelRoot=join(home,'models','phase0'),s
     const elastic=poolVersion===1;
     if(poolVersion!==undefined&&(!elastic||!layers||layers.localCards!==1||!reviewEnabled||!cacheOnly||!tail||!nativeExperts(profile)||
       allowInference!==true||syncOnly||announced!==undefined)) throw Error('Invalid automatic GPU pool request');
+    // Its layout needs these exact cards, and this worker's own list if it owns a set.
+    // Without them the session would quietly run another placement, so end it here.
+    if(privateNano?.worker===id&&allowInference&&!syncOnly) {
+      const owns=privateNano.route.moves.some(m=>m.site===id);
+      if(elastic||!automatic||(owns&&(exactOffer!==1||privateOffer!==1))) {
+        const reason=elastic?'A private expert route needs a fixed GPU list. Start the worker without --auto-gpus':
+          'The private expert route needs a worker that knows private sets, with MOENET_EXPERT_OVERLAP=1 and native INT8 pools on two cards';
+        last.set(id,reason);
+        log('Refused '+id+'. '+reason);
+        await put(socket,{accepted:false,profile,reason});
+        return;
+      }
+    }
     let remoteWorkers=elastic?[]:peerWorkers(announced,member.request.linuxDevices,profile);
     const {promise,resolve:start}=Promise.withResolvers();
     if(cacheOnly&&(!automatic||syncOnly||allowInference!==true)) throw Error('Invalid cache-only session');
@@ -1134,7 +1158,7 @@ export async function startServer(opts,{modelRoot=join(home,'models','phase0'),s
     const current={elastic,gone:gone.promise,socket,limits,formats,workers:remoteWorkers,cacheOnly,extended,resident,tail,requests:0,status:cacheOnly?'verifying':'syncing',allowInference:allowInference===true&&!syncOnly,start,...(layers&&{layers}),
       id,read,enrolled:member.request.linuxDevices,shareReports,expertFrames:shareReports&&expertOffer===1,syncOnly:syncOnly===true,held:[],...(theirMarks&&allowInference===true&&{marks:theirMarks}),
       nanoSplit:Boolean(layers&&!exactPricing&&splitPricing&&allowInference&&!syncOnly&&splitOffer===1),
-      nanoExact:Boolean(layers&&exactPricing&&allowInference&&!syncOnly&&exactOffer===1),
+      nanoExact:Boolean(layers&&exactPricing&&allowInference&&!syncOnly&&exactOffer===1&&(!privateNano||privateOffer===1)),
       // It understands a session with other machines, probes and late layers.
       ...(canChain===1&&layers&&!elastic&&{chain:true}),...(canPeer===1&&canChain===1&&layers&&!elastic&&opts['peer-links']&&{peerLinks:true})};
     live.set(id,current);
@@ -1147,7 +1171,7 @@ export async function startServer(opts,{modelRoot=join(home,'models','phase0'),s
       const file=join(store,id+'.local.json');
       await save(file,cfg);
       await put(socket,{accepted:true,windowsDevice,profile,cacheOnly,routing:automatic?1:0,sessionVersion:extended?2:1,resident,rebalance:reviewEnabled?1:0,fullSync,tail,
-        ...(layers&&{layerFiles:1,windowsWorkers}),...(current.nanoSplit&&{nanoSplit:1}),...(current.nanoExact&&{nanoExact:1}),
+        ...(layers&&{layerFiles:1,windowsWorkers}),...(current.nanoSplit&&{nanoSplit:1}),...(current.nanoExact&&{nanoExact:1,...(privateNano&&{nanoPrivate:1})}),
         ...(elastic&&{elastic:1}),...(shareReports&&{report:1}),...(linked===1&&{link:1}),...(current.chain&&{chain:1}),...(current.peerLinks&&{peerLinks:1})});
       if(!syncOnly) {
         // An older worker has no say. Only a setting made here counts then.
@@ -1271,7 +1295,8 @@ export async function startServer(opts,{modelRoot=join(home,'models','phase0'),s
           current.activeDevices=pool.active.slice(1).map(d=>d.id);
           current.omitted=placement.omitted;
           current.workers=remoteWorkers=pool.active.slice(1).map(d=>d.worker);
-        } else placement=reviewEnabled?chooseAfterUnload({...options,previous:placement}):chooseGpuLayout(options);
+        } else if(privateNano) placement=planPrivateNano(privateNano,id,options);
+        else placement=reviewEnabled?chooseAfterUnload({...options,previous:placement}):chooseGpuLayout(options);
         if(learned&&!elastic) placement.timingSource='resident-prompt';
         current.layerCounts=placement.layerCounts;
         if(reload) current.review={...current.review,to:placement.layerCounts};
@@ -1328,7 +1353,8 @@ export async function startServer(opts,{modelRoot=join(home,'models','phase0'),s
             review={from:placement.layerCounts,to:trial.plan.layerCounts,reload:trial.moved,
               reason:trial.changed?'membership':trial.moved?'balance':'keep',
               freeBytes:snapshot.devices.map(d=>d.freeBytes)};
-          } else review=reviewResident(snapshot,placement);
+          } else if(privateNano) review={from:placement.layerCounts,to:placement.layerCounts,reload:false,reason:'keep',freeBytes:snapshot.devices.map(d=>d.freeBytes)};
+          else review=reviewResident(snapshot,placement);
           if(activeReturn!==current.session.returnMode) {
             review.reload=true;
             review.reason='return-mode';
@@ -1634,7 +1660,7 @@ async function joinWorker(opts,{receiveFiles=receiveLayers,receiveLayer=receiveL
       (elastic||resolved.filter(w=>offersNanoSplit(w)).length>=2);
     const exactOffer=splitOffer&&(elastic||resolved.filter(w=>offersNanoExact(w)).length>=2);
     await put(socket,{id,allowInference,syncOnly:Boolean(opts['sync-only']),profile,routing:1,sessionVersion:2,resident,rebalance:resident?1:0,fullSync:fullSync&&linuxCount===2,tail,...(elastic&&{elastic:1}),...(workers&&{workers}),
-      ...(splitOffer&&{nanoSplit:1}),...(exactOffer&&{nanoExact:1}),
+      ...(splitOffer&&{nanoSplit:1}),...(exactOffer&&{nanoExact:1,nanoPrivate:1}),
       ...(offered&&{layerFiles:1}),...(!opts['no-report']&&{report:1,...(process.env.MOENET_EXPERT_PROFILE&&{expertFrames:1})}),...(allowInference&&{link:1,formats:packedFormats}),
       // A session of three or more plans with fixed GPUs per machine.
       ...(offered&&!elastic&&{chain:1}),...(peers&&{peerLinks:1}),...(ownMarks&&{marks:ownMarks}),
@@ -1790,7 +1816,7 @@ async function joinWorker(opts,{receiveFiles=receiveLayers,receiveLayer=receiveL
       if(accepted.routing===1) {
         await reportDevices();
         ({layerCounts,returnMode,fetch=[],onward,active,nanoSplit}=await get(read,120000));
-        if(nanoSplit!==undefined&&!(nanoSplit?.version===2?exactEnabled:splitEnabled)) throw Error('Unnegotiated Nano expert placement');
+        if(nanoSplit!==undefined&&!(nanoSplit?.version===3?exactEnabled&&accepted.nanoPrivate===1:nanoSplit?.version===2?exactEnabled:splitEnabled)) throw Error('Unnegotiated Nano expert placement');
         if(elastic) selection=selectInventory(cards,active);
         else if(active!==undefined) throw Error('Unexpected GPU selection');
         // Every machine of a chain learns the mode. Only the last one needs the tail.
