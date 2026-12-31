@@ -381,7 +381,8 @@ struct mnb_segment {
         }
     }
 
-    void load_experts(experts &w, const uint8_t *data, const char *name) {
+    // ids: only these matrices of data, in this order.
+    void load_experts(experts &w, const uint8_t *data, const char *name, const uint32_t *ids_of = nullptr) {
         const size_t blob = w.blob_bytes(), limit = dev->max_alloc ? dev->max_alloc : SIZE_MAX;
         const uint32_t each = (uint32_t) std::min<size_t>(w.count, limit / blob);
         if (!each) fail("%s: one expert is larger than the device's allocation limit", name);
@@ -394,6 +395,11 @@ struct mnb_segment {
         w.table = weights.get<uint64_t>(w.count, name);
         dev->copy(w.table, table.data(), table.size() * 8);
         const size_t row = (size_t) w.k / B * 17;
+        if (ids_of) {
+            for (uint32_t e = 0; e < w.count; ++e)
+                stream(data + (size_t) ids_of[e] * w.n * row, row, w.n, [&](uint64_t at, uint64_t count) { base::repack_mxfp4(q(), raw, w, e, (uint32_t) at, (uint32_t) count); });
+            return;
+        }
         stream(data, row, (uint64_t) w.count * w.n, [&](uint64_t at, uint64_t count) {
             for (uint64_t i = 0; i < count;) {  // split at expert borders
                 const uint32_t e = (uint32_t) ((at + i) / w.n), n0 = (uint32_t) ((at + i) % w.n);
@@ -1209,7 +1215,7 @@ int mnb_open(const mnb_open_options *options, mnb_device **device) {
         dev->q = std::make_unique<sycl::queue>(dev->dev, [errors = dev->errors](sycl::exception_list list) {
             std::lock_guard<std::mutex> lock(errors->mutex);
             for (const auto &e : list) if (!errors->pending) errors->pending = e;
-        }, sycl::property::queue::in_order());
+        }, std::getenv("MOENET_EXPERT_TIMES") ? sycl::property_list{sycl::property::queue::in_order(), sycl::property::queue::enable_profiling()} : sycl::property_list{sycl::property::queue::in_order()});
         if (dev->matrix) prove_matrix(dev.get());
         *device = dev.release();
     });
@@ -1267,6 +1273,105 @@ int mnb_segment_memory(mnb_segment *s, mnb_memory *memory) {
         write_struct(memory, m);
     });
 }
+// Experts of other cards' blocks. Uses the kernels and memory of a segment, nothing else of it.
+struct mnb_pool {
+    mnb_segment s;
+    struct pair { experts up, down; };
+    std::map<int32_t, pair> blocks;
+    uint32_t *host_slots = nullptr;
+    float *host_in = nullptr, *host_out = nullptr;
+    sycl::event begun, sent, done;
+    bool busy = false, timed = false;
+};
+MNB_EXPORT int mnb_pool_create_v1(mnb_device *device, const mnb_pool_desc *desc, mnb_pool **pool) {
+    return guard(device, [&] {
+        if (!device || !desc || desc->struct_size < sizeof(*desc) || !pool) fail("invalid expert pool");
+        *pool = nullptr;
+        const size_t J = desc->max_jobs, D = desc->latent, F = desc->expert_width;
+        if (!J || !D || !F || D % B || F % B) fail("unsupported expert pool");
+        auto p = std::make_unique<mnb_pool>();
+        mnb_segment &s = p->s;
+        s.dev = device;
+        for (arena *m : {&s.weights, &s.state, &s.scratch, &s.loading}) { m->q = device->q.get(); m->limit = device->max_alloc; }
+        s.d.latent = desc->latent;
+        s.d.expert_width = desc->expert_width;
+        s.d.relu_clamp = desc->relu_clamp;
+        s.d.max_rows = desc->max_jobs;
+        s.ids = s.scratch.get<uint32_t>(J, "experts");
+        s.codes = s.scratch.get<uint32_t>(J * std::max(D, F) / 4, "experts");
+        s.scales = s.scratch.get<float>(J * std::max(D, F) / B, "experts");
+        s.latent = s.scratch.get<float>(J * D, "experts");
+        s.mid = s.scratch.get<float>(J * F, "experts");
+        s.low = s.scratch.get<float>(J * D, "experts");
+        p->host_slots = s.scratch.host<uint32_t>(J);
+        p->host_in = s.scratch.host<float>(J * D);
+        p->host_out = s.scratch.host<float>(J * D);
+        p->timed = device->q->has_property<sycl::property::queue::enable_profiling>();
+        *pool = p.release();
+    });
+}
+MNB_EXPORT void mnb_pool_destroy_v1(mnb_pool *p) {
+    if (!p) return;
+    try { p->s.q().wait(); } catch (...) {}
+    try { delete p; } catch (...) {}
+}
+MNB_EXPORT int mnb_pool_tensor_v1(mnb_pool *p, const mnb_tensor *tensor, const uint32_t *ids, uint32_t count) {
+    return p ? guard(p->s.dev, [&] {
+        const mnb_tensor t = read_struct(tensor);
+        const mnb_segment_desc &d = p->s.d;
+        const std::string name = t.name ? t.name : "";
+        const bool up = name == "ffn_up_exps.weight";
+        const uint32_t k = up ? d.latent : d.expert_width, n = up ? d.expert_width : d.latent;
+        if ((!up && name != "ffn_down_exps.weight") || !t.data || t.type != MNB_MXFP4 || t.k != k || t.n != n || t.bytes != t.m * n * (k / B) * 17 || !ids || !count || p->busy)
+            fail("unsupported expert tensor");
+        for (uint32_t i = 0; i < count; ++i) if (ids[i] >= t.m) fail("no such expert");
+        experts &w = up ? p->blocks[t.block].up : p->blocks[t.block].down;
+        if (w.count) fail("block %d: %s was given twice", t.block, name.c_str());
+        w = {k, n, p->s.dev->tile, count, nullptr};
+        p->s.load_experts(w, (const uint8_t *) t.data, "experts", ids);
+    }) : -1;
+}
+MNB_EXPORT int mnb_pool_start_v1(mnb_pool *p, int32_t block, const mnb_pool_job *jobs, uint32_t count, const float *latent) {
+    return p ? guard(p->s.dev, [&] {
+        mnb_segment &s = p->s;
+        const uint32_t D = s.d.latent, F = s.d.expert_width;
+        const auto b = p->blocks.find(block);
+        if (p->busy || !jobs || !latent || !count || count > s.d.max_rows || b == p->blocks.end() || b->second.up.count != b->second.down.count) fail("invalid expert jobs");
+        const experts &up = b->second.up, &down = b->second.down;
+        for (uint32_t i = 0; i < count; ++i) {
+            if (jobs[i].slot >= up.count) fail("no such expert here");
+            p->host_slots[i] = jobs[i].slot;
+            std::copy_n(latent + (size_t) jobs[i].row * D, D, p->host_in + (size_t) i * D);
+        }
+        p->begun = s.q().memcpy(s.ids, p->host_slots, (size_t) count * 4);
+        p->sent = s.q().memcpy(s.latent, p->host_in, (size_t) count * D * 4);
+        acts c = row_major(s.codes, s.scales, D / B);
+        base::quantize(s.q(), s.latent, count, count, D, D, c);
+        s.expert_product(up, count, 1, c, s.mid);
+        c = row_major(s.codes, s.scales, F / B);
+        base::quantize(s.q(), s.mid, count, count, F, F, c, s.d.relu_clamp);
+        s.expert_product(down, count, 1, c, s.low);
+        p->done = s.q().memcpy(p->host_out, s.low, (size_t) count * D * 4);
+        p->busy = true;
+    }) : -1;
+}
+MNB_EXPORT int mnb_pool_finish_v1(mnb_pool *p, const float **products, mnb_pool_times *t) {
+    return p ? guard(p->s.dev, [&] {
+        if (!p->busy || !products) fail("no expert jobs");
+        p->busy = false;
+        while (p->done.get_info<sycl::info::event::command_execution_status>() != sycl::info::event_command_status::complete) {}
+        p->s.dev->wait();
+        *products = p->host_out;
+        if (t) *t = {};
+        if (t && p->timed) {
+            namespace ep = sycl::info::event_profiling;
+            const auto from = [](const sycl::event &e) { return e.get_profiling_info<ep::command_start>(); };
+            const auto to = [](const sycl::event &e) { return e.get_profiling_info<ep::command_end>(); };
+            *t = {(double) (to(p->sent) - from(p->begun)) / 1e6, (double) (from(p->done) - to(p->sent)) / 1e6, (double) (to(p->done) - from(p->done)) / 1e6};
+        }
+    }) : -1;
+}
+MNB_EXPORT int mnb_pool_memory_v1(mnb_pool *p, mnb_memory *memory) { return p ? mnb_segment_memory(&p->s, memory) : -1; }
 int mnb_segment_check(mnb_segment *s, const mnb_check_args *args) {
     return s ? guard(s->dev, [&] { s->check(read_struct(args)); }) : -1;
 }
