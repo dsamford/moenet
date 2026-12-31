@@ -2,12 +2,33 @@
 
 The current router remains authoritative. The immediate goal is to measure how often a different placement would need another card, how much memory it would free, and how much traffic it would add. The coordinator still places whole layers and, where supported, a suffix of Flash experts on another local HIP device. The experiment leaves model decisions and weight placement unchanged. [Coordinator totals](expert-coordinator.md) require local operator opt-in. Detailed profiles stay on the host.
 
+## Placement before inference
+
+The design target is a stable, preloaded map from each logical expert to one or more physical GPU locations. Separate the two decisions.
+
+* **When admitting a model**, choose where the weights live. Reserve memory and load or verify all assigned weights before the first activation. Reuse a compatible resident plan across requests. Track the model digest, device identities, kernel support and memory reservations with the plan.
+* **During inference**, the model chooses its top-k as usual. Group the selected work by resident destination, dispatch the required rows and combine the results in the original logical order. A replica can serve an assignment if it already holds the identical weights. Count each logical selection once. Warming links does not require sending unselected experts any activation data.
+
+There is no periodic expert migration. A change in demand can inform the next placement. It does not trigger a weight transfer during a prompt. Replan at an admission boundary when the operator requests it, a device joins or leaves, a memory reservation changes, or sustained measurements justify a different layout. Retain the existing layout when it still fits and a change has no demonstrated benefit. A lost device with live state requires explicit request recovery. Never silently skip a selected expert.
+
+### Choosing a resident layout
+
+1. Start with the existing automatic layer plan. Keep attention, recurrent state and KV with their owners. For each GPU, subtract decoder, draft, context, workspace, transfer buffers and headroom from the usable free memory, subject to any operator limit. Charge every physical copy. Check the resulting peak at the requested context and row widths.
+2. Profile the actual device and path. Measure expert service time by batch shape for prefill and verification, effective weight-read bandwidth, concurrent compute and queue delay. Measure each candidate link in both directions for small-batch latency, usable bandwidth and contention. Use observed service time when available. For an unmeasured shape, the larger of weight bytes divided by memory bandwidth and operations divided by compute rate is only a lower bound. Do not add that bound to measured kernel time.
+3. Estimate demand from representative independent prompts. Preserve batch boundaries, phase, speculative work and co-activation. Keep frequently co-selected groups close when this removes a transfer. A slower card can hold rare experts from several layers if their combined working set fits and the time spent waiting for them stays within budget. Evaluate the **fraction of batches that touch the card** as well as its share of products.
+4. Compare feasible plans on the critical path. Include gather, transfer, queue, service, return and ordered reduction. Account for overlap using the slowest required parallel branch and add serialized dependencies, including contention on a shared bus. Prefer local placement. Price any proposed inter-site dependency with the measured round trip and payload sizes for the chosen format. A peer link by itself does not make remote per-layer dispatch economical.
+5. Compare whole layers against a small number of larger splits at equal memory relief. Include a 256-expert half-layer as a candidate where supported. Keep replicas only when a measured benefit or explicit availability requirement justifies their memory. Validate on held-out prompts with p50 and p95 latency, prefill throughput, output quality, rollback, peak memory and traffic. A periodic popularity reshuffle is an offline comparison only.
+
+The current Flash implementation can place a contiguous suffix of experts on a compatible local HIP helper at load time. `--move` below evaluates a hypothetical split offline. General multi-layer pools, arbitrary expert sets, replica selection and a bandwidth-aware placement optimizer are design targets. The Linux shared-memory path in #47 passes batches between consecutive local workers. It does not relocate expert weights.
+
+For the first implementation, reuse the existing [placement search](../tools/placement-search.mjs) and [expert balance simulator](../tools/expert-balance.mjs) for offline comparisons. Bridge validated native counts to their inputs and treat simulated rankings as proposals. Score only layouts that the live allocator can represent. Start with a fixed owner/helper cut per pair, evaluated across both prefill and generation on held-out workloads. Keep the prior feasible assignment on missing evidence or a tie. Record a separate reason for a forced capacity change.
+
 ## Counter interface for collaborators
 
 Use the [native profile format](expert-stats-format.md) and [execution guide](expert-execution.md). There are two existing data sources.
 
 1. The ordinary shared report carries worker processing, service and queue times by site, GPU and batch. Use `tools/expert-service.mjs` for all backends.
-2. The optional native observer captures top-k IDs on CUDA and HIP, including speculative rows. The host writer aggregates them per local worker. Use `tools/expert-profile.mjs` for Nano and Flash. Only an opted-in worker with stream support may send aggregate counts to the coordinator. Do not put IDs, pair lists, per-token traces, usernames, paths or addresses into shared reports.
+2. The optional native observer captures top-k IDs on supported native backends, including speculative rows. The host writer aggregates them per local worker. Use `tools/expert-profile.mjs` for Nano and Flash. Only an opted-in worker with stream support may send aggregate counts to the coordinator. Do not put IDs, pair lists, per-token traces, usernames, paths or addresses into shared reports.
 
 When adding counters, extend the existing recorder if it already sees the event. Use one callback per routed block after the existing decode synchronization. Do not add a blocking read to each kernel or a second recording of the same selections on the helper. The unit of identity is model revision, native block number and logical expert ID. Native block numbers can differ from routed group numbers. Keep physical device assignments separate from logical counts.
 

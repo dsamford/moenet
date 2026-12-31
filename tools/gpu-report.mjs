@@ -529,6 +529,8 @@ export function render(report) {
     ...cards.map(({p,g})=>['W'+g.index+' '+(g.name??g.device),p.site,g.backend?g.backend+(g.path?' '+g.path:''):'-',{known:'known card',here:'self-tested here'}[g.tested]??'-',g.layers??'-',
       [g.usedBytes?.start,g.usedBytes?.peak,g.usedBytes?.end].map(gib).join(' / '),f(g.coreMHz?.p50,0),f(g.celsius?.p50,0),f(g.watts?.p50,0),
       g.busyPercent?f(g.busyPercent.p50,0)+'%':'-',g.lateShaders??'-'])]));
+  const paths=cards.filter(({g})=>g.handoff);
+  if(paths.length) out.push('Hand-over from the card before: '+paths.map(({g})=>'W'+g.index+' '+(g.handoff==='shared'?'shared memory':'pipes')).join(', '));
   for(const {g} of cards) {
     if(Number.isFinite(g.decoderBytes)) out.push('  W'+g.index+' also holds the decoder with its draft model, '+gib(g.decoderBytes)+' GiB');
     if(g.moved) out.push('  W'+g.index+' keeps '+gib(g.moved.weightBytes)+' GiB of its experts of layer '+g.moved.layer+' on W'+g.moved.to+'. Their time is part of W'+g.index);

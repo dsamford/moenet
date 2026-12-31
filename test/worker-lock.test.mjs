@@ -49,7 +49,9 @@ test('a running worker in another process keeps the folder, a killed one does no
   assert.ok(performance.now()-start>700);
   await free();
   await writeFile(file,JSON.stringify({...owner,host:'elsewhere'}));
-  const touch=setInterval(()=>writeFile(file,JSON.stringify({...owner,host:'elsewhere'})),60);
+  // Match the worker heartbeat. Rewriting the file can expose a transient empty
+  // owner record and make the test assert the wrong diagnostic under load.
+  const touch=setInterval(()=>utimes(file,new Date(),new Date()).catch(()=>{}),60);
   try {await assert.rejects(lockWorker(dir,'Flash',quick),/already runs a Nano worker/);}
   finally {clearInterval(touch);await delay(50);}
   // A worker killed while it wrote its file leaves it empty.

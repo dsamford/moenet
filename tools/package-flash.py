@@ -103,7 +103,8 @@ def binary(path, platform):
     release["check_native"](path.name, data)
     markers = {
         "moenet-native-check": [b"--flash"],
-        "moenet-segment-native": [b"MNB_MODEL", b"RDG4", b"mistral-5-flash-mxfp4"],
+        "moenet-segment-native": [b"MNB_MODEL", b"RDG4", b"mistral-5-flash-mxfp4"]+(
+            [b"MOENET_HANDOFF_IN", b"MOENET_HANDOFF_OUT"] if platform == "linux" else []),
         "moenet-decode": [b"flashProtocol", b"MOENET_FLASH_FILL", b"mtpRows",
                           b"MOENET_FLASH_RESIDENT", b"flashLocalWarmupVersion"],
         "llama.dll": [b"moenet_flash_width", b"MOENET_PIPE", b"MOENET_MTP_REF",

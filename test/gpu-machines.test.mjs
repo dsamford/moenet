@@ -1020,8 +1020,10 @@ test('Flash auto assigns both enrolled sites in the requested order and runs wit
     assert.deepEqual(session.sites.map(s=>s.id),['coordinator','p620','lab']);
     assert.equal(session.manifestSha256,pin);
     if(config.coordinator) {
+      assert.equal(config.warmPrefix,2048+session.rows);
       if(routes.at(-1)?.fingerprint!==session.fingerprint) routes.push(session);
     } else {
+      assert.equal(config.warmPrefix,undefined);
       assert.ok(!JSON.stringify({config,input,options}).includes(prompt));
       assert.equal(config.modelDir,join(l.root,config.site));
     }
