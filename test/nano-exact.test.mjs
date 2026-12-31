@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import {mkdtemp,rm,writeFile} from 'node:fs/promises';
 import {tmpdir} from 'node:os';
 import {join} from 'node:path';
-import {privateListKind,privateSet} from '../runtime/wan/private-experts.mjs';
+import {privateListKind,privateSet,writePrivateDocument} from '../runtime/wan/private-experts.mjs';
 import {loadPrivateNano,planPrivateNano} from '../runtime/wan/nano-private-plan.mjs';
 import {gpuModel} from '../runtime/wan/gpu-model.mjs';
 import {routed} from '../runtime/wan/network.mjs';
@@ -206,7 +206,7 @@ test('a private Nano route has the memory and layers of the same shared list',()
 test('version 3 binds the numbers of this machine exactly like version 2',async t=>{
   const dir=await mkdtemp(join(tmpdir(),'moenet-nano-private-')),file=join(dir,'list.json');
   t.after(()=>rm(dir,{recursive:true,force:true}));
-  const list=(change={})=>writeFile(file,JSON.stringify({kind:privateListKind,modelSha256,key,sets:records.map(({layer,ids})=>({layer,ids})),...change}),{mode:0o600});
+  const list=(change={})=>writePrivateDocument(file,'nano',{kind:privateListKind,modelSha256,key,sets:records.map(({layer,ids})=>({layer,ids})),...change});
   await list();
   const open=fixture(),env={...enabled,MOENET_EXPERT_PRIVATE:file};
   const assignment=nanoAssignment({expertMoves:records.map(m=>({...hide(m),site:'lab',inexact:true}))},'lab',profile).nanoSplit;

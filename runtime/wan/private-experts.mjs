@@ -3,7 +3,7 @@
 // memory from it. Only the owning machine holds the key and the numbers, and fills them
 // in just before it starts its workers. Nothing here falls back to sending numbers.
 import {createHmac,randomBytes} from 'node:crypto';
-import {readFileSync,statSync} from 'node:fs';
+import {readListFile,writeListFile} from './private-list-file.mjs';
 import {flashRouted} from './flash-model.mjs';
 import {routed} from './network.mjs';
 
@@ -42,14 +42,22 @@ export function parsePrivateList(value,model,modelSha256) {
 }
 
 // The file belongs to one machine and one account. A message must not quote its content.
-export function readPrivateList(file,model,modelSha256,{platform=process.platform}={}) {
+export function readPrivateDocument(file,model,modelSha256) {
   need(file,'this machine has no list. Set MOENET_EXPERT_PRIVATE to its file');
+  const text=readListFile(file);
   let value;
-  const info=statSync(file,{throwIfNoEntry:false});
-  need(info?.isFile()&&info.size<=2**24,'the list file is missing or too large');
-  need(platform==='win32'||!(info.mode&0o077),'other accounts can open the list file. Run chmod 600 on it');
-  try {value=JSON.parse(readFileSync(file,'utf8'));} catch {need(false,'the list file is not valid JSON');}
-  return parsePrivateList(value,model,modelSha256);
+  try {value=JSON.parse(text);} catch {need(false,'the list file is not valid JSON');}
+  const sets=parsePrivateList(value,model,modelSha256);
+  return {value,sets};
+}
+
+export function readPrivateList(file,model,modelSha256) {
+  return readPrivateDocument(file,model,modelSha256).sets;
+}
+
+export function writePrivateDocument(file,model,value) {
+  parsePrivateList(value,model,value.modelSha256);
+  writeListFile(file,JSON.stringify(value)+'\n');
 }
 
 // The part of a route that every site may see:

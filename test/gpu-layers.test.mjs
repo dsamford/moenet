@@ -625,6 +625,53 @@ test('Nano registration passes digests of private sets on, and never runs withou
   assert.deepEqual(received.nanoSplit,{version:3,modelSha256,moves:[{...move,inexact:true}]});
 });
 
+for(const count of [1,2]) test('automatic private Nano placement over '+(count+1)+' registered sites',async t=>{
+  const before=process.env.MOENET_EXPERT_OVERLAP;
+  t.after(()=>{if(before===undefined) delete process.env.MOENET_EXPERT_OVERLAP;else process.env.MOENET_EXPERT_OVERLAP=before;});
+  process.env.MOENET_EXPERT_OVERLAP='1';
+  const l=await lab(t,{devices:'Vulkan0,Vulkan1'}),peers=[];
+  for(let i=0;i<count;i++) peers.push({id:await l.enroll('box'+i,{layers:'1-28'}),name:'box'+i});
+  await l.restart({'private-placement':'exact','layer-ms':'Vulkan0=1:1'});
+  const jobs=peers.map(p=>l.join(p.name,{'allow-inference':true,'cache-only':true,backend:'native'},{
+    resolveLocal:async cfg=>cfg.linuxDevices.map((id,index)=>({id,path:'matrix',experts:'int8',driver:'test',pci:'0000:0'+(index+1)+':00.0',
+      sha256:{worker:'b'.repeat(64),library:'c'.repeat(64)},index,backend:'hip',arch:'gfx1201',expertPoolV1:true,expertAdmissionV2:true})),
+    testLocal:async workers=>workers,time:async()=>({ms8:1,ms16:1}),marks:async()=>undefined,
+    privateSource:{MOENET_EXPERT_PRIVATE_PRICES:'local',MOENET_EXPERT_PRIVATE:'only-here'},
+    privatePricer({id,manifestSha256},{model}) {
+      assert.equal(id,p.id);
+      assert.equal(model,'nano');
+      p.asks=0;
+      return {answer(q) {
+        p.asks++;
+        assert.equal(q.modelSha256,manifestSha256);
+        assert.ok(!p.started);
+        return {version:1,modelSha256:manifestSha256,shapes:[{phase:'verify',rows:5,share:1},{phase:'prefill',rows:16,share:1}],
+          whole:q.cards.map(card=>({card,us:Array.from({length:28},()=>[1000,1000])})),
+          splits:q.splits.map(s=>s.from==='Vulkan0'&&s.helpers.length===1&&s.helpers[0][1]===64?
+            {sets:[s.layer.toString(16).padStart(64,'0')],us:[[100,80,50],[150,100,90]]}:null)};
+      },keep(moves,file) {assert.equal(file,'only-here');p.kept=moves;}};
+    },
+    async run(_args,channel) {p.started=true;p.received=channel.nanoSplit;}
+  }));
+  for(const j of jobs) j.catch(()=>{});
+  for(let i=0;!(await l.status()).every(p=>p.status==='ready');i++) {
+    assert.ok(i<300,'worker failed to reach ready');
+    await Promise.race([pause(20),...jobs]);
+  }
+  const ids=peers.map(p=>p.id);
+  await control(l.state,{command:'run',...(count===1?{id:ids[0]}:{with:ids}),tokens:16384,out:join(l.root,'run.json')});
+  await limit(Promise.all(jobs),deadline);
+  assert.ok(peers.some(p=>p.received));
+  for(const p of peers) {
+    assert.ok(p.started&&p.asks>0);
+    if(p.received) {
+      assert.equal(p.received.version,3);
+      assert.deepEqual(p.kept,p.received.moves.map(m=>({...m,site:p.id})));
+      assert.ok(p.kept.every(m=>m.set&&m.experts===64&&!m.ids));
+    }
+  }
+});
+
 test('a box with seven worker cards registers, is placed and starts without a transfer',async t=>{
   const seven=[3,6,2,1,0,4,5].map(n=>'Vulkan'+n),l=await lab(t,{devices:seven.join()});
   const dir=join(l.root,'own');

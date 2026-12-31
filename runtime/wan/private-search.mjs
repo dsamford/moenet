@@ -5,14 +5,17 @@ import {estimatePipeline} from './site-cost.mjs';
 import {cardBudget,layoutScore} from './elastic-placement.mjs';
 import {flashCodec} from './flash-codec.mjs';
 import {flashPair} from './flash-experts.mjs';
-import {flashGeometry,flashRouted} from './flash-model.mjs';
+import * as geometry from './flash-model.mjs';
+import {planFlash} from './flash-placement.mjs';
+import {privateQuotes} from './private-quotes.mjs';
 import {kernelPolicy,poolWorker} from './expert-pool.mjs';
 import {budget,expertBytes,inventory,pairBytes} from './flash-private-plan.mjs';
 import {pipelineDepth} from './lanes.mjs';
 import {residentKeepRatio} from './resident-experts.mjs';
-import {maxPriceSplits,maxSessionSplits,phaseUs,priceCounts,splitKey,validatePriceAnswer} from './private-prices.mjs';
+import {maxSessionSplits,phaseUs,priceCounts,splitKey} from './private-prices.mjs';
 import {validatePrivateRoute} from './private-experts.mjs';
 
+const {flashGeometry,flashRouted,flashMaxOffers=geometry.flashMaxRemote}=geometry;
 const n=flashRouted.length,margin=512*2**20,GiB=2**30;
 const keep=Math.log(residentKeepRatio); // what a change has to gain before it is worth it
 const forNeed=1600; // questions per machine for layouts that need a split. The rest looks for speed.
@@ -20,20 +23,40 @@ const forNeed=1600; // questions per machine for layouts that need a split. The 
 // `ask(site, request)` returns the answer of one machine. `machines` are the links to the
 // workers as estimatePipeline() takes them. `handoffMs` is one step from card to card.
 export async function choosePrivateFlash({sites,include=[],modelSha256,inexact=false,priced=()=>true,cache=()=>({whole:new Map(),splits:new Map()}),context=32768,rollback=7,mtp=true,returnHead=true,
-  scratchBytes=GiB,rows=8,pipeline=5,machines=sites.slice(1).map(s=>({id:s.id})),handoffMs=1,previous,ask}) {
+  scratchBytes=GiB,rows=8,pipeline=5,machines=sites.slice(1).map(s=>({id:s.id})),handoffMs=1,previous,ask,peerCosts=[]}) {
   const cards=inventory(sites).map(d=>({...d,room:cardBudget(d)})),settings={context,rollback,mtp,returnHead,scratchBytes};
   const at=new Map(cards.map((c,i)=>[c.id,i])),depth=pipelineDepth(pipeline);
+  if(cards.length>flashMaxOffers+1) throw Error('Too many remote GPU offers for private Flash');
   if(include.some(s=>!sites.some(v=>v.id===s))) throw Error('An included Flash site has no offer');
+  if(!Array.isArray(machines)||machines.length!==sites.length-1||machines.some((m,i)=>m.id!==sites[i+1].id))
+    throw Error('Private Flash link estimates must match the offered site order');
+  const probes=new Map(sites.map(s=>[s.id,s.devices]));
+  const direct=new Map(),workers=new Set(machines.map(m=>m.id));
+  if(!Array.isArray(peerCosts)||peerCosts.length>workers.size*(workers.size-1)) throw Error('Invalid Flash peer cost count');
+  for(const link of peerCosts) {
+    if(!Array.isArray(link?.ids)||link.ids.length!==2||link.ids[0]===link.ids[1]||!link.ids.every(id=>workers.has(id))||
+      !Number.isFinite(link.rttMs)||link.rttMs<0||link.rttMs>60000||!['internet','local'].includes(link.link)||
+      link.mbps!==undefined&&(!Number.isFinite(link.mbps)||link.mbps<.001||link.mbps>1e6)||
+      link.directed!==undefined&&typeof link.directed!=='boolean') throw Error('Invalid Flash peer cost');
+    const [a,b]=link.ids;
+    if(direct.has(a+'/'+b)||!link.directed&&direct.has(b+'/'+a)) throw Error('Duplicate Flash peer cost');
+    direct.set(a+'/'+b,link);
+    if(!link.directed) direct.set(b+'/'+a,link);
+  }
 
-  // Prices, asked once each and kept as one number per phase. `cache` belongs to one machine
-  // and one connection: {whole,splits}. The next choice then asks only what is new.
-  const caches=new Map(sites.map(s=>[s.id,cache(s.id)])),of=i=>caches.get(cards[i].site);
-  const trips={};
+  // Raw vectors survive for this connection only. Derived prices and
+  // unpriced cards' fallback measurements belong to this admission.
+  const caches=new Map(sites.map(s=>[s.id,cache(s.id)]));
+  const local=new Map(sites.map(s=>[s.id,{whole:new Map(),splits:new Map()}])),of=i=>local.get(cards[i].site);
+  const trips=Object.fromEntries(sites.map(s=>[s.id,0]));
   async function question(site,request) {
-    const c=caches.get(site),a=validatePriceAnswer(await ask(site,{version:1,modelSha256,...request}),{modelSha256,...request},'flash');
-    trips[site]=(trips[site]??0)+1;
-    const us=(values,phase)=>phaseUs(a.shapes,values,phase);
-    c.shapes=a.shapes.length;
+    const c=local.get(site);
+    const a=await privateQuotes({model:'flash',modelSha256,site,...request,probe:probes.get(site),
+      cache:id=>caches.get(id),ask:(id,q)=>{
+        trips[site]++;
+        return ask(id,q);
+      }});
+    const us=(values,phase)=>phaseUs(a.shapes,values,phase,rows);
     for(const w of a.whole) c.whole.set(w.card,w.us.map(l=>({gen:us(l,'verify'),prompt:us(l,'prefill')})));
     a.splits.forEach((o,i)=>{
       const part=k=>o.us.map(t=>t[k]);
@@ -42,19 +65,14 @@ export async function choosePrivateFlash({sites,include=[],modelSha256,inexact=f
     });
   }
   // A machine that gives no prices can still take whole layers, at its measured time.
-  for(const s of sites) {
-    const c=caches.get(s.id),unknown=s.devices.map(d=>d.id).filter(id=>!c.whole.has(id));
-    if(!unknown.length) continue;
-    if(priced(s.id)) {
-      for(let i=0;i<unknown.length;i+=8) await question(s.id,{cards:unknown.slice(i,i+8),splits:[]});
-      continue;
-    }
+  await Promise.all(sites.map(async s=>{
+    if(priced(s.id)) return question(s.id,{cards:s.devices.map(d=>d.id),splits:[]});
     for(const d of s.devices) {
       const ms=d.flashLayerMs?.[rows]??d.layerMs;
-      if(!(ms>0)) throw Error(s.id+' gives no prices, and '+d.id+' has no measured layer time');
-      c.whole.set(d.id,Array(n).fill({gen:ms*1000,prompt:ms*1000}));
+      if(!Number.isFinite(ms)||ms<=0||ms>600000) throw Error(s.id+' gives no prices, and '+d.id+' has no measured layer time');
+      local.get(s.id).whole.set(d.id,Array(n).fill({gen:ms*1000,prompt:ms*1000}));
     }
-  }
+  }));
   const allowed=(a,b)=>{
     const [x,y]=[cards[a],cards[b]];
     if(a===b||x.site!==y.site||!priced(x.site)||!poolWorker(x.worker)||!poolWorker(y.worker)) return false;
@@ -68,16 +86,18 @@ export async function choosePrivateFlash({sites,include=[],modelSha256,inexact=f
     const bySite=new Map();
     for(const w of wanted) for(const q of requests(w)) {
       const {site}=cards[w[0]],c=caches.get(site),id=splitKey(q);
-      if(c.splits.has(id)||c.splits.size>=limit) continue;
-      c.splits.set(id,null);
-      if(!bySite.has(site)) bySite.set(site,[]);
-      bySite.get(site).push(q);
+      if(local.get(site).splits.has(id)) continue;
+      if(!bySite.has(site)) bySite.set(site,{batch:new Map(),fresh:0});
+      const todo=bySite.get(site);
+      if(todo.batch.has(id)) continue;
+      if(!c.splits.has(id)) {
+        if(c.splits.size+todo.fresh>=limit) continue;
+        todo.fresh++;
+      }
+      todo.batch.set(id,q);
     }
-    await Promise.all([...bySite].map(async([site,all])=>{
-      const step=Math.min(maxPriceSplits,Math.floor(50000/(100+36*caches.get(site).shapes)));
-      let i=0;
-      try {for(;i<all.length;i+=step) await question(site,{cards:[],splits:all.slice(i,i+step)});}
-      catch(e) {for(const q of all.slice(i)) caches.get(site).splits.delete(splitKey(q));throw e;}
+    await Promise.all([...bySite].map(async([site,{batch}])=>{
+      if(batch.size) await question(site,{cards:[],splits:[...batch.values()]});
     }));
   }
   const prices=wanted=>wanted.flatMap(w=>requests(w).flatMap(q=>{
@@ -85,17 +105,33 @@ export async function choosePrivateFlash({sites,include=[],modelSha256,inexact=f
     return o?[{layer:w[2],from:w[0],to:w[1],experts:q.helpers[0][1],set:o.sets[0],gen:o.gen,prompt:o.prompt,own:o.own,help:o.help[0]}]:[];
   }));
 
+  // The shape and current budget of a cut are constant for this admission.
+  // Memoize at most n*(n+1)/2 intervals per card across the search.
+  const cuts=cards.map(()=>new Map());
+  function cut(i,start,end) {
+    const key=start*(n+1)+end;
+    if(!cuts[i].has(key)) {
+      let size;
+      try {size=budget(cards[i],start,end,settings,i===0).estimatedVramBytes;}
+      catch(error) {
+        if(!error.message.includes('has no room to download')) throw error;
+        size=Infinity;
+      }
+      cuts[i].set(key,size);
+    }
+    return cuts[i].get(key);
+  }
   // A state is the number of layers per card, 0 for a card that takes no part.
   function build(counts) {
     let end=0;
     const own=[];
     for(const [i,count] of counts.entries()) {
       if(!count) {own.push(undefined);continue;}
-      let b;
-      try {b=budget(cards[i],end,end+count,settings,i===0);} catch {return;}
-      own.push({first:end+1,last:end+=count,spare:cards[i].room-b.estimatedVramBytes});
+      const size=cut(i,end,end+count);
+      if(!Number.isFinite(size)) return;
+      own.push({first:end+1,last:end+=count,spare:cards[i].room-size});
     }
-    if(end!==n||!counts[0]||sites.slice(1).some(s=>include.includes(s.id)&&!cards.some((c,i)=>c.site===s.id&&counts[i]))) return;
+    if(end!==n||!counts[0]||counts[0]===n||sites.slice(1).some(s=>include.includes(s.id)&&!cards.some((c,i)=>c.site===s.id&&counts[i]))) return;
     return {counts,own,splits:new Map()};
   }
   // Free bytes per card, with the buffers of each pair and what stays free beside them.
@@ -122,7 +158,9 @@ export async function choosePrivateFlash({sites,include=[],modelSha256,inexact=f
       gen.push(g/1000);prompt.push(p/1000);
     }
     const active=new Set(cards.filter((_,i)=>state.own[i]).map(c=>c.site)),busy=service.filter((_,i)=>state.own[i]).map(v=>v/1000);
-    const estimate=estimatePipeline(machines.filter(m=>active.has(m.id)),gen,{rows,tile:flashGeometry.mtpDepth+1,depth,head:true,
+    const chain=machines.filter(m=>active.has(m.id));
+    const links=chain.slice(1).map((m,i)=>direct.get(chain[i].id+'/'+m.id)).filter(Boolean);
+    const estimate=estimatePipeline(chain,gen,{rows,tile:mtp?flashGeometry.mtpDepth+1:1,depth,head:returnHead,links,
       wireSize:flashCodec.wireSize,cardMs:handoffMs,expertPrefillMs:prompt,expertServiceMs:busy});
     return {score:layoutScore({},estimate,gen),estimate,gen,prompt,busy};
   }
@@ -130,20 +168,23 @@ export async function choosePrivateFlash({sites,include=[],modelSha256,inexact=f
   const helpers=(state,i)=>cards.map((_,j)=>j).filter(j=>state.own[j]&&can(i,j));
   const triples=(state,i)=>layersOf(state.own[i]).filter(l=>!state.splits.has(l)).flatMap(l=>helpers(state,i).map(j=>[i,j,l]));
   const withSplit=(state,s)=>new Map(state.splits).set(s.layer,s);
-  // Few large sets cost less than many small ones, because each split layer waits for its
-  // helper once per batch. So one set that is large enough goes before several.
-  function fit(state) {
+  // Each new owner of a HIP helper can add another process's queues.
+  // Keep one owner when possible. Reusing it for several layers is fine.
+  const sharedHip=(state,s)=>cards[s.to].worker.backend==='hip'&&
+    [...state.splits.values()].some(p=>p.to===s.to&&p.from!==s.from);
+  function fit(state,share=false) {
     for(;;) {
       const now=spare(state),i=now.reduce((worst,v,k)=>v!==undefined&&v<0&&(worst<0||v<now[worst])?k:worst,-1);
       if(i<0) return {...state,...score(state)};
       let best;
       for(const s of prices(triples(state,i))) {
+        if(!share&&sharedHip(state,s)) continue;
         const splits=withSplit(state,s),left=spare(state,splits);
         if(left[s.to]<0||left[i]<=now[i]) continue;
         const c={s,enough:left[i]>=0,left:left[i],score:score(state,splits).score};
         if(!best||(c.enough!==best.enough?c.enough:c.enough?c.score<best.score:c.left>best.left)) best=c;
       }
-      if(!best) return;
+      if(!best) return share?undefined:fit({...state,splits:new Map()},true);
       state.splits=withSplit(state,best.s);
     }
   }
@@ -153,6 +194,7 @@ export async function choosePrivateFlash({sites,include=[],modelSha256,inexact=f
     for(;;) {
       let best;
       for(const s of prices(state.counts.flatMap((c,i)=>c?triples(state,i):[]))) {
+        if(sharedHip(state,s)) continue;
         const splits=withSplit(state,s);
         if(spare(state,splits).some(v=>v<0)) continue;
         const now=score(state,splits);
@@ -163,25 +205,48 @@ export async function choosePrivateFlash({sites,include=[],modelSha256,inexact=f
     }
   }
 
-  // Start: give each layer to the card that would finish it first, among those with room.
-  // Once nobody has room, take the card that lacks least.
+  // Reuse the ordinary hierarchical GPU search as a seed. Only the
+  // coordinator uses the per-card times, never the private expert IDs.
+  const means=cards.map((d,i)=>of(i).whole.get(d.deviceId).reduce((s,l)=>s+l.prompt,0)/n);
+  function seed() {
+    const offers=sites.map(s=>({id:s.id,devices:s.devices.map(d=>({...d,layerMs:means[at.get(s.id+'/'+d.id)]/1000}))}));
+    const links=Object.fromEntries(machines.map(({id,link='internet',rttMs,upMbps,downMbps})=>
+      [id,{class:link,...(rttMs!==undefined&&{rttMs}),...(upMbps!==undefined&&{upMbps}),...(downMbps!==undefined&&{downMbps})}]));
+    let initial;
+    try {
+      initial=planFlash({sites:offers,include,...settings},{relay:true,rows,pipeline,links});
+    } catch(e) {
+      if(e.message.startsWith('Insufficient GPU memory')) return;
+      throw e;
+    }
+    const active=initial.fits?initial.devices:initial.closest?.devices;
+    if(!active) return;
+    const counts=cards.map(()=>0);
+    for(const d of active) counts[at.get(d.id)]=d.lastLayer-d.firstLayer+1;
+    return counts;
+  }
+  const baseline=seed();
+  // Independent second seed: allow a deficit that a private helper could
+  // cover, and pin at least one GPU from every required remote site.
   function start(split) {
-    const counts=cards.map((_,i)=>i===0?1:0),time=i=>of(i).whole.get(cards[i].deviceId).reduce((s,l)=>s+l.prompt,0)/n;
-    const lack=i=>{
-      try {return Math.max(0,budget(cards[i],i?1:0,(i?1:0)+counts[i]+1,settings,i===0).estimatedVramBytes-cards[i].room);} catch {return Infinity;}
-    };
+    const counts=cards.map((_,i)=>i===0?1:0);
+    const pending=new Set(include);
+    pending.delete(sites[0].id);
+    const lack=i=>Math.max(0,cut(i,i?1:0,(i?1:0)+counts[i]+1)-cards[i].room);
     for(let k=1;k<n;k++) {
-      const pick=cards.map((_,i)=>({i,lack:lack(i),ms:(counts[i]+1)*time(i)})).filter(c=>c.lack<(split?Infinity:1))
+      const pick=cards.map((_,i)=>({i,lack:lack(i),ms:(counts[i]+1)*means[i]}))
+        .filter(c=>c.lack<(split?Infinity:1)&&(n-k>pending.size||pending.has(cards[c.i].site)))
         .sort((a,b)=>a.lack-b.lack||a.ms-b.ms||a.i-b.i)[0];
       if(!pick) return;
       counts[pick.i]++;
+      pending.delete(cards[pick.i].site);
     }
     return counts;
   }
   // One layer from any card to any other, as long as the estimate gets better.
   async function climb(split) {
-    const first=start(split);
-    if(!first) return;
+    const seeds=[baseline,start(split)].filter(Boolean);
+    if(!seeds.length) return;
     const seen=new Set();
     let best;
     // One round: all layouts that are worth a look, with one exchange for all their prices.
@@ -194,7 +259,13 @@ export async function choosePrivateFlash({sites,include=[],modelSha256,inexact=f
         state.tight=spare(state).some(v=>v<0);
         if(!state.tight||split&&(!best||score(state).score<=best.score+keep)) states.push(state);
       }
-      await load(states.filter(s=>s.tight).flatMap(s=>spare(s).flatMap((v,i)=>v<0?triples(s,i):[])),forNeed);
+      // Many neighbouring cuts ask about the same owner/helper/layer.
+      // Deduplicate before expanding each one into all its split sizes.
+      const wanted=new Map();
+      for(const s of states) if(s.tight)
+        for(const [i,v] of spare(s).entries()) if(v<0)
+          for(const t of triples(s,i)) wanted.set(t.join(),t);
+      if(wanted.size) await load(wanted.values(),forNeed);
       let found;
       for(const s of states) {
         const r=s.tight?fit(s):{...s,...score(s)};
@@ -202,27 +273,42 @@ export async function choosePrivateFlash({sites,include=[],modelSha256,inexact=f
       }
       return found;
     };
-    const step=counts=>counts.flatMap((c,i)=>c>(i?0:1)?counts.map((_,j)=>j).filter(j=>j!==i).map(j=>counts.map((v,k)=>v-(k===i)+(k===j))):[]);
-    best=await round([first]);
-    // The first guess counts whole layers only. A near neighbour may fit where it does not.
-    for(let ring=[first],i=0;!best&&i<2;i++) best=await round(ring=ring.flatMap(step).slice(0,4000));
+    // Cap neighbour generation itself. Materializing a second ring
+    // before truncating can exhaust memory for 128 offered GPUs.
+    function step(list) {
+      const out=[];
+      for(const counts of list) for(const [i,c] of counts.entries()) if(c>(i?0:1))
+        for(let j=0;j<counts.length;j++) if(j!==i) {
+          const next=counts.slice();
+          next[i]--;next[j]++;
+          out.push(next);
+          if(out.length===4000) return out;
+        }
+      return out;
+    }
+    best=await round(seeds);
+    for(let ring=seeds,i=0;!best&&i<2;i++) best=await round(ring=step(ring));
     while(best) {
-      const next=await round(step(best.counts));
+      const next=await round(step([best.counts]));
       if(!next||next.score>=best.score-1e-6) return best;
       best=next;
     }
   }
 
   // Whole layers always take part, and stay unless a split is needed or clearly pays.
-  const plain=await climb(false),split=await climb(true),better=split&&await faster(split);
+  const plain=await climb(false),split=allow.some(row=>row.includes(true))&&await climb(true),better=split&&await faster(split);
   let chosen=!better?plain:!plain||better.score<plain.score-keep?better:plain;
-  if(!chosen) throw Error('No private Flash layout fits these cards');
   const old=previous&&await again(previous);
-  if(old&&old.score<=chosen.score+keep) chosen=old;
+  if(old&&(!chosen||old.score<=chosen.score+keep)) chosen=old;
+  if(!chosen) throw Object.assign(Error('No private Flash layout fits these cards'),{code:'PRIVATE_FLASH_NO_FIT'});
 
   // The layout of the last session, if it still fits and its sets are still offered.
   async function again(route) {
-    if(route.modelSha256!==modelSha256||route.layers.some(([id])=>!at.has(id))) return;
+    try {validatePrivateRoute(route,'flash',modelSha256);} catch {return;}
+    // Layer boundaries depend on roster order. Reapplying counts by ID
+    // after a reorder can silently change the owners of the priced sets.
+    if(Boolean(route.inexact)!==inexact||route.layers.some(([id],i)=>!at.has(id)||
+      (i===0?at.get(id)!==0:at.get(id)<=at.get(route.layers[i-1][0])))) return;
     const counts=cards.map(c=>route.layers.find(([id])=>id===c.id)?.[1]??0),state=build(counts);
     if(!state) return;
     for(const m of route.moves) {

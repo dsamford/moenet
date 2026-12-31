@@ -15,7 +15,7 @@ import {choosePrivateFlash} from '../runtime/wan/private-search.mjs';
 import {sanitizeFlashProbe,validateFlashAssignment} from '../tools/flash-auto.mjs';
 import {flashDiscovery,receiveFlashAssignment} from '../tools/flash-discovery.mjs';
 import {compileResidentPlan} from '../tools/resident-planner.mjs';
-import {keepSets,privatePricer} from '../tools/private-prices.mjs';
+import {keepSets,localPricer,privatePricer} from '../tools/private-prices.mjs';
 
 const sha='a'.repeat(64),key='5c'.repeat(32),site='lab',shapes=[['prefill',8,400],['verify',1,60],['verify',4,240]];
 // Some experts are far more popular than others, and different ones in every layer.
@@ -52,6 +52,24 @@ const cut=(layer,a,...helpers)=>({layer,from:'Vulkan'+a,helpers:helpers.map(([b,
 
 for(const model of ['nano','flash']) {
   const data=[profile(model)],pricer=privatePricer(model,settings,data,{key});
+  test(model+': only enrolled cards and quoted combinations can be persisted',async t=>{
+    const root=await mkdtemp(join(tmpdir(),'moenet-quotes-'));
+    t.after(()=>rm(root,{recursive:true,force:true}));
+    const file=join(root,'list.json'),config=join(root,'prices.json');
+    await writeFile(config,JSON.stringify({[model]:{...settings,profiles:['profile.json']}}));
+    await writeFile(join(root,'profile.json'),JSON.stringify(data[0]));
+    const source={MOENET_EXPERT_PRIVATE_PRICES:config,MOENET_EXPERT_PRIVATE:file};
+    const own=localPricer({id:site,manifestSha256:sha,devices:settings.cards.slice(0,2)},{source,model});
+    assert.throws(()=>own.answer(ask([cut(1,0,[2,64])])),/outside this offer/);
+    const q=ask([cut(1,0,[1,64])]);
+    const [set]=own.answer(q).splits[0].sets;
+    const m={site,layer:1,from:'Vulkan0',to:'Vulkan1',experts:64,set};
+    for(const change of [{to:'Vulkan2'},{from:'Vulkan1'},{layer:2},{experts:128},{set:'e'.repeat(64)}])
+      assert.throws(()=>own.keep([{...m,...change}],file),/not offered/);
+    await assert.rejects(stat(file),{code:'ENOENT'});
+    own.keep([m],file);
+    assert.ok(readPrivateList(file,model,sha).has(set));
+  });
   test(model+': the three times agree with the planner for shared numbers',()=>{
     const request=ask([cut(1,0,[1,64]),cut(1,0,[1,256]),cut(2,0,[2,384]),cut(3,0,[1,128],[2,256]),cut(4,2,[1,128])],['Vulkan0','Vulkan1','Vulkan2']);
     const a=validatePriceAnswer(pricer.answer(request),request,model);
@@ -113,7 +131,22 @@ test('chosen sets go into the private list, with one key',async t=>{
   keepSets(file,'flash',sha,key,[one]);
   keepSets(file,'flash',sha,key,[one,two]);
   assert.deepEqual([...readPrivateList(file,'flash',sha).values()],[one,two]);
-  assert.equal((await stat(file)).mode&0o777,0o600);
+  if(process.platform==='win32') {
+    const {execFileSync}=await import('node:child_process');
+    const script=`
+      $ErrorActionPreference='Stop'
+      $acl=[IO.File]::GetAccessControl($env:LIST_FILE)
+      $user=[Security.Principal.WindowsIdentity]::GetCurrent().User
+      $sid=[Security.Principal.SecurityIdentifier]
+      $rules=$acl.GetAccessRules($true,$true,$sid)
+      if (!$acl.AreAccessRulesProtected -or !$acl.GetOwner($sid).Equals($user) -or
+          $rules.Count -ne 1 -or !$rules[0].IdentityReference.Equals($user) -or
+          $rules[0].IsInherited -or $rules[0].AccessControlType -ne 'Allow' -or
+          $rules[0].FileSystemRights -ne 'FullControl') { exit 1 }
+    `;
+    execFileSync(join(process.env.SystemRoot,'System32/WindowsPowerShell/v1.0/powershell.exe'),
+      ['-NoProfile','-NonInteractive','-Command',script],{windowsHide:true,env:{SystemRoot:process.env.SystemRoot,LIST_FILE:file}});
+  } else assert.equal((await stat(file)).mode&0o777,0o600);
   assert.equal(JSON.parse(await readFile(file,'utf8')).sets.length,2);
   assert.throws(()=>keepSets(file,'flash',sha,'d'.repeat(64),[two]),/another key/);
 });

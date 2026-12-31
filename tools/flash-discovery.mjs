@@ -12,6 +12,7 @@ import {priceRoster} from './resident-planner.mjs';
 import {poolWorker} from '../runtime/wan/expert-pool.mjs';
 import {validatePrivateRoute} from '../runtime/wan/private-experts.mjs';
 import {choosePrivateFlash} from '../runtime/wan/private-search.mjs';
+import {orderFlashSites} from '../runtime/wan/placement-topology.mjs';
 import {localPricer} from './private-prices.mjs';
 
 // Even a single-width map can produce a different cut once shared GPU
@@ -116,16 +117,30 @@ export function flashDiscovery({put,get,beat,beating,log,busy,pricing:prices,pri
   async function choosePrivate(trial,{inexact},sites,selected,links) {
     const byName=new Map(selected.map(e=>[e.site,e])),home=sites[0].id,own=pricer(sites[0]),mine={whole:new Map(),splits:new Map()};
     const {formats,format,context,rows,pipeline}=trial;
-    const machines=selected.map(({site})=>{
-      const {class:link='internet',...sample}=links[site]??{};
-      return {id:site,link,...sample,format:format??formats?.[link==='local'?'lan':'wan']??(link==='local'?'float32':'int8')};
-    });
-    const r=await choosePrivateFlash({sites,include:trial.include,modelSha256:sites[0].manifestSha256,inexact,context,rows,pipeline,machines,previous:lastPrivate,
-      priced:id=>id===home?!!own:byName.get(id).privatePrices,cache:id=>id===home?mine:byName.get(id).priceCache,
-      ask:async(site,request)=>site===home?own.answer(request):(await ask(byName.get(site),{op:'price',request})).price});
+    if(trial.peerCosts!==undefined&&!Array.isArray(trial.peerCosts)) throw Error('Invalid Flash peer cost count');
+    const formatOf=link=>format??formats?.[link==='local'?'lan':'wan']??(link==='local'?'float32':'int8');
+    const peerCosts=trial.peerCosts?.map(p=>({...p,format:formatOf(p?.link)}));
+    const choose=order=>{
+      const machines=order.slice(1).map(({id})=>{
+        const {class:link='internet',...sample}=links[id]??{};
+        return {id,link,...sample,format:formatOf(link)};
+      });
+      return choosePrivateFlash({sites:order,include:trial.include,modelSha256:sites[0].manifestSha256,inexact,context,rows,pipeline,machines,peerCosts,previous:lastPrivate,
+        priced:id=>id===home?!!own:byName.get(id).privatePrices,cache:id=>id===home?mine:byName.get(id).priceCache,
+        ask:async(site,request)=>site===home?own.answer(request):(await ask(byName.get(site),{op:'price',request})).price});
+    };
+    // Select the order before binding digests to layer owners. Keep the
+    // original order available for cache-only or memory-constrained sites.
+    let order=orderFlashSites(sites,{...trial,links,relay:true}),r;
+    try {r=await choose(order);}
+    catch(error) {
+      if(order===sites||error.code!=='PRIVATE_FLASH_NO_FIT') throw error;
+      order=sites;
+      r=await choose(order);
+    }
     log('Private Flash placement estimate '+r.batchMs+' ms per prompt batch, '+r.roundMs+' ms per round'+
       (r.wholeRoundMs===null?'':' ('+r.wholeRoundMs+' with whole layers)')+', '+r.route.moves.length+' private sets'+(r.kept?', unchanged':''));
-    return r.route;
+    return {order,privateExperts:r.route};
   }
   async function assign(trial,config,coordinator,run) {
     // A private route names its sites itself, in order. All of them have to take part, and
@@ -192,9 +207,10 @@ export function flashDiscovery({put,get,beat,beating,log,busy,pricing:prices,pri
       const rttMs=Math.round(samples.sort((a,b)=>a-b)[1]*1000)/1000;
       links[e.site]={...links[e.site],rttMs};
     }));
-    if(auto) trial={...trial,privateExperts:await choosePrivate(trial,auto,sites,selected,links)};
+    const chosen=auto&&await choosePrivate(trial,auto,sites,selected,links);
+    if(chosen) trial={...trial,privateExperts:chosen.privateExperts};
     const route=assembleFlash({...trial,links,expertPlan,epoch:trial.epoch??Date.now(),relay:true,
-      manifestSha256:coordinator.manifestSha256},sites);
+      manifestSha256:coordinator.manifestSha256},chosen?.order??sites);
     const {session,plan}=flashRoute(route.snapshot,route.options);
     if(plan.expertCostMs) log('Flash resident expert estimates (ms) '+plan.expertCostMs.join(', ')+' local splits '+plan.expertMoves.length);
     if(plan.expertPrefillMs) log('Flash estimated prefill stages (ms) '+plan.expertPrefillMs.join(', ')+
@@ -207,7 +223,7 @@ export function flashDiscovery({put,get,beat,beating,log,busy,pricing:prices,pri
     log('Flash automatic placement '+run.sites.map(s=>s.site+' '+s.groups.join('-')).join(', '));
     try {
       await Promise.all(group.map(async e=>{
-        const ack=await ask(e,{op:'assign',route,fingerprint:session.fingerprint,...(poolReady&&{pools:1}),
+        const ack=await ask(e,{op:'assign',route,fingerprint:session.fingerprint,...(auto&&{privatePlacement:1}),...(poolReady&&{pools:1}),
           ...((closed||expertPlan?.exact)&&{exact:exactPlanner})},waitMs);
         if(ack.accepted!==session.fingerprint) throw Error('Assignment refused by '+e.site);
       }));
@@ -260,7 +276,7 @@ export async function receiveFlashAssignment({config,state,id,socket,read,probe,
       if(msg.op==='pricePing'&&Number.isInteger(msg.ping)&&msg.ping>=1&&msg.ping<=3) {
         await put(socket,{pong:msg.ping});continue;
       }
-      if(msg.op==='price'&&own) {
+      if(msg.op==='price'&&own&&exact) {
         await put(socket,{price:own.answer(msg.request)});continue;
       }
       if(msg.op!=='assign') throw Error('Expected Flash placement');
@@ -268,11 +284,10 @@ export async function receiveFlashAssignment({config,state,id,socket,read,probe,
         throw Error('Unnegotiated Flash exact expert map');
       if(msg.route?.snapshot?.privateExperts&&(!exact||msg.pools!==1||msg.exact!==exactPlanner))
         throw Error('Unnegotiated private expert route');
-      // Sets that this machine priced go into its private list first. The check below reads it.
-      if(own&&msg.route?.snapshot?.privateExperts)
-        own.keep(validatePrivateRoute(msg.route.snapshot.privateExperts,'flash',inventory.manifestSha256).moves,process.env.MOENET_EXPERT_PRIVATE);
-      const {session}=validateFlashAssignment(config,msg.pools===1?inventory:legacyProbe(inventory),msg.route);
-      if(msg.fingerprint!==session.fingerprint) throw Error('Flash assignment fingerprint mismatch');
+      if(typeof msg.fingerprint!=='string') throw Error('Flash assignment fingerprint mismatch');
+      const saveSets=own&&msg.privatePlacement===1?moves=>own.keep(moves,process.env.MOENET_EXPERT_PRIVATE):undefined;
+      const {session}=validateFlashAssignment(config,msg.pools===1?inventory:legacyProbe(inventory),msg.route,
+        {fingerprint:msg.fingerprint,saveSets});
       const index=session.sites.findIndex(s=>s.id===config.site);
       const cards=session.sites[index].cards;
       log('Local assignment '+config.site+' groups '+cards[0].first+'-'+cards.at(-1).last);

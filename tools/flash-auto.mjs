@@ -154,7 +154,7 @@ export function assembleFlash(trial,probes) {
 // with our own probe in its original slot, then require an exact match before
 // replanning. In particular, no scratch-memory override or TLS endpoint can
 // come from a coordinator's JSON. Live PCI and VRAM are rechecked at launch.
-export function validateFlashAssignment(config,probe,route,{source=process.env}={}) {
+export function validateFlashAssignment(config,probe,route,{source=process.env,fingerprint,saveSets}={}) {
   const local=sanitizeFlashProbe(probe);
   if(config?.coordinator!==false||config.site!==local.id||config.listen!==undefined||config.next!==undefined)
     throw Error('Expected the enrolled Flash worker site without private endpoints');
@@ -178,10 +178,8 @@ export function validateFlashAssignment(config,probe,route,{source=process.env}=
   const expected=assembleFlash({...options,context:snapshot.context,include:snapshot.include,expertPlan:snapshot.expertPlan,privateExperts:snapshot.privateExperts},probes);
   if(!isDeepStrictEqual(expected,{snapshot,options})) throw Error('Flash assignment differs from advertised inventory or includes unexpected fields');
   const {session,plan}=flashRoute(snapshot,options);
-  for(const fingerprint of [route.fingerprint,config.approvedFingerprint])
-    if(fingerprint!==undefined&&fingerprint!==session.fingerprint) throw Error('Flash assignment fingerprint mismatch');
-  // Refuse a private route here, before anything loads, if this machine lacks a set.
-  localMoves(plan,local.id,'flash',local.manifestSha256,{source});
+  for(const expectedHash of [fingerprint,route.fingerprint,config.approvedFingerprint])
+    if(expectedHash!==undefined&&expectedHash!==session.fingerprint) throw Error('Flash assignment fingerprint mismatch');
   const assigned=plan.devices.filter(d=>d.site===local.id);
   if(!assigned.length) throw Error('No active Flash assignment for this worker');
   const caps=parseVramLimit(config.vramLimit??'auto');
@@ -192,5 +190,9 @@ export function validateFlashAssignment(config,probe,route,{source=process.env}=
     const need=d.estimatedVramBytes+(d.ipcBytes?512*2**20:0);
     if(need>Math.min(d.budgetBytes,caps[d.deviceId]??Infinity)) throw Error('Flash assignment exceeds the local VRAM limit');
   }
+  // Only a checked automatic assignment may commit a price answer.
+  // Fixed lists and ordinary replays are strictly read-only.
+  if(snapshot.privateExperts) saveSets?.(snapshot.privateExperts.moves);
+  localMoves(plan,local.id,'flash',local.manifestSha256,{source});
   return {session,plan};
 }

@@ -51,7 +51,19 @@ Both sites need one file per layer. The machine that owns a set also needs `MOEN
 
 `--auto-gpus`, sessions with three or more machines, and Nano prices in `--resident-experts` can't be combined with it. A worker that can't take its part of the route is refused with the reason. It never gets another placement instead. Between requests the layout stays as it is.
 
-## Automatic placement, for Flash
+## Where to store a private list
+
+Keep a separate list for each model and machine in a directory owned by the worker account. Linux and macOS require an owner-only regular file. New lists use mode `0600`. On Windows, use an ACL-capable local volume and Windows PowerShell 5.1. The launcher creates a protected access list for the current account and checks it before reading or writing. It refuses inherited or shared access, links and oversized files. Recreate an old broadly accessible list privately with a fresh key and regenerate its route. The launcher does not loosen permissions to make a test pass.
+
+## Automatic placement for Nano
+
+Start the coordinator with `--profile mxfp4 --private-placement exact` or use the `mxfp4-q8` profile. Only `--private-placement inexact` allows a pair with different kernels. Leave out `--private-experts` and public Nano prices. Use one file per layer and fixed GPU rosters on each connection. An elastic `--auto-gpus` worker must reconnect with an explicit list. All participants need this version. Use the normal `run` command with a worker code for one remote host, or without a code to plan a chain.
+
+Use the two variables below for a participating owner. Use the `nano` section of the price file, site `coordinator` locally or the worker's 16-character registration code remotely, and the matching model digest. For splits enable `MOENET_EXPERT_OVERLAP=1` on the owner with compatible native INT8 pools. Whole-only cards need a measured layer time for the selected width. The launcher can measure this at startup. A connection with no price offer receives no price requests.
+
+The planner uses whole-layer prices for site selection, then prices same-host helpers in the selected order with current memory and link estimates. When whole layers exceed memory it also tries the offered chain with splits. Nano can combine up to four helpers for a capacity shortfall. During a resident session the chosen assignment stays loaded. Release and start another session to change the roster. The older finished-route mode remains limited to two sites.
+
+## Automatic placement for Flash
 
 The coordinator picks the layers of every card and the number of experts on a second card. It never learns which experts these are. Put this into the trial settings of `flash auto`, instead of `privateExperts`:
 
@@ -79,7 +91,9 @@ The first one is your consent to give prices. The second names the private list.
 
 Prices are only asked before a session loads, many in one message, and are kept while the machine is connected. The layout doesn't change during a request. If a price or a layout is missing, the session doesn't start.
 
-The search gives each layer one helper at most, and it doesn't try every layout. It counts 1 ms per card for handing a batch on, whatever the real figure is, so don't compare its totals with those of the shared planner. The times are estimates from your profile and the speeds in the settings, so compare them with a real run.
+Flash searches for at most one helper per layer. Multiple owners can share one helper. Both model searches are bounded and may miss a feasible layout. They use the measured prefill width when available and the observed mix of verification widths. Elapsed verification time already includes waits. Prompt service on a helper accumulates across owners. A shared AMD helper is a capacity fallback. Use real measurements to check the estimates, especially Flash's default 1 ms local handoff allowance.
+
+Both models limit requests to the current offer, split large inventories across bounded messages and cache raw measurements only for this connection. A worker checks that the approved layers, owner, helper group, counts and digests match a quote before adding sets to its list. The coordinator receives the quoted costs. The two variables name one calibration and list per process, so use separate settings when switching models.
 
 ## What each machine checks
 
