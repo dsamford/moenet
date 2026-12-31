@@ -171,7 +171,7 @@ last reset is refused. Part of a batch can be rolled back, so a row's result may
 
 A border layer is one routed layer shared by two neighbouring machines. **So far the CPU reference and HIP have it, and Flash
 routes can name such a layer.** Complete Flash sessions with one shared layer gave the same tokens and logits as without it, on R9700s and with a simulated 42 ms link.
-Two shared layers in one session have run with the CPU reference and stand-in ends only. The second machine owns the layer: attention or recurrent part, state, rollback, shared expert and the final sum.
+The Linux lab also reported matching tokens, hashes and rollbacks with a middle worker sharing two layers at `18c9f23`. That run used a separate coordinator patch and a simulated link. The second machine owns the attention or recurrent part, state, rollback, shared expert and final sum.
 The first machine holds some of the experts. Behind its last layer it runs the layer's router and its own chosen experts, and
 sends the choice and these products after the ordinary frame. That is one trip, as before.
 

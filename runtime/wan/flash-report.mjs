@@ -133,7 +133,11 @@ export async function beginReport(paths,recorder,links,{index,sites,rows,formats
     direct.push(async()=>{
       const meter=links.traffic?.[direction],counts=meter?.counts;
       const tcp=start?tcpSince(await sockets(peer.socket),start):null;
+      // Activation byte counts retain their original meaning. Share only
+      // rounded border totals, never per-batch sizes, products or set IDs.
+      const border=meter?.border,phases=border?.shared().map(({phase,batches,bytes})=>({phase,batches,bytes}));
       recorder.link(index,to,{sentBytes:counts?.sentBytes,receivedBytes:counts?.receivedBytes,
+        ...(phases?.length&&{border:{layer:border.border.layer,side:border.side,phases,timing:links.borderTiming?.(border.side)}}),
         packMs:round(meter?.packMs??0),unpackMs:round(meter?.unpackMs??0),...(tcp&&{tcp})});
     });
   }));

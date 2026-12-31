@@ -110,14 +110,14 @@ Use `"version": 2` and add `toSite` to the move. `site` and `from` are the owner
 ```
 
 - Both machines need the same set with the same key in their private list. Hand it over yourself, over a channel that you trust. The two then know the numbers, nobody else does.
-- The first machine also needs the file of the shared layer.
-- The coordinator and both machines start with `--peer-links`, and every link uses `float32`. If the direct link fails, the session stops before the first batch. Nothing goes through the coordinator instead.
+- The first machine also needs the shared layer file. The planner charges an uncached file against its download budget and reserves space for its router and input buffers in addition to the expert pool and the 512 MiB safety margin.
+- The coordinator and both machines start with `--peer-links`, and every link uses `float32`. If the direct link fails, the session stops before the first batch. The shared products stay on the direct link. If the link breaks mid-request, the request fails. A new request negotiates the direct link again, without replaying a partially applied batch.
 - The coordinator's own card can't share a layer this way yet, and neither can Nano.
 - Messages are padded to a multiple of 16 products (`bucket16`). `"padding": "none"` in the move turns that off for comparisons. It saves some traffic, but then the size of every message tells an observer of the link how many of the shared experts a batch used.
 - A machine in the middle can share its first layer with the machine before and hold experts for the machine after it.
 - A layer can have experts on the machine before and on other cards of its owner at the same time, 480 in all.
 
-The first machine sees which of its experts a batch uses, and the second machine gets the whole choice of the layer, as it does anyway. The run writes only rounded totals of these messages to the log. With exact sizes and the prompt, others could work out which experts the first machine holds.
+The first machine sees which of its experts a batch uses, and the second machine gets the whole choice of the layer, as it does anyway. The shared report separates ordinary activation bytes from rounded border bytes by phase and direction. When the prompt boundary is unavailable the phase is `unknown`. Timing totals cover routing and expert work at the sender and waiting at the receiver. They can overlap with other work. Both participants are excluded from ordinary layer-price calibration. With exact sizes and the prompt, others could work out which experts the first machine holds.
 
 ## What each machine checks
 

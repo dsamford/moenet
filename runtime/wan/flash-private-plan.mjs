@@ -15,6 +15,12 @@ import {flashMaxRemote,flashId,flashFiles,flashGeometry as g,flashRouted,flashSp
 const GiB=2**30,n=flashRouted.length,sum=a=>a.reduce((s,v)=>s+v,0);
 export const expertBytes=2*g.latent*g.expertWidth*17/32;
 export const pairBytes=16*2**20,margin=512*2**20; // buffers per pair at both ends, and what stays free
+// In addition to its expert pool, the sender loads border_tensors() into
+// its own segment and keeps a copy of X. A route has no tensor type table,
+// so reserve up to float32 for the router, input projection and vectors.
+// The owner retains its original router and all attention state.
+export const borderExtraBytes=4*(g.streams+g.width+g.width*g.experts+g.experts+g.width*g.latent+
+  maxRows*g.width*g.streams);
 const whole=v=>Number.isSafeInteger(v)&&v>=0;
 
 export function inventory(sites) {
@@ -39,10 +45,13 @@ export function inventory(sites) {
 }
 
 // Bytes for the layers `first`+1 to `last` on one card.
-export function budget(card,first,last,{context,rollback,mtp,returnHead,scratchBytes},coordinator) {
+export function budget(card,first,last,{context,rollback,mtp,returnHead,scratchBytes},coordinator,sendsBorder=false) {
   const files=card.fetchBudget,tail=returnHead?last===n:coordinator,own=flashRouted.slice(first,last).map((_,i)=>flashBlocks(first+i));
   // A card that still has to download its layers never takes the first or the last one.
-  if(files&&(!first||last===n||own.filter((_,i)=>!files.cached.includes(first+i+1)).length>files.groups))
+  // A sender also needs the next site's first file, even for one expert.
+  // This can include layer 36, which is never advertised among cached layers.
+  if(files&&(!first||last===n||own.filter((_,i)=>!files.cached.includes(first+i+1)).length+
+      Number(sendsBorder&&!files.cached.includes(last+1))>files.groups))
     throw Error(card.id+' has no room to download these Flash layers');
   const blocks=own.flat(),attention=blocks.filter(b=>flashSparse.includes(b)).length;
   const attentionLayers=attention+(coordinator&&mtp?1:0),recurrentLayers=blocks.length-attention+(coordinator?3:0)+(tail?2:0);
@@ -65,9 +74,10 @@ export function planPrivateFlash({privateExperts,expertPlan,sites,include=[],con
   if(at[0]!==0||at.some((v,i)=>i&&v<=at[i-1])) throw Error('A private expert route starts with the coordinator and names offered cards in route order');
   for(const site of new Set(include)) if(!at.some(i=>all[i].site===site)) throw Error('The private expert route leaves out '+site);
   const settings={context,rollback,mtp,returnHead,scratchBytes},layerCounts=privateExperts.layers.map(l=>l[1]);
+  const senders=new Set(privateExperts.moves.filter(m=>m.toSite!==undefined).map(m=>m.toSite+'/'+m.to));
   let cursor=0;
   const devices=at.map((v,i)=>{
-    const d=all[v],first=cursor,budgetBytes=cardBudget(d),b=budget(d,first,cursor+=layerCounts[i],settings,i===0);
+    const d=all[v],first=cursor,budgetBytes=cardBudget(d),b=budget(d,first,cursor+=layerCounts[i],settings,i===0,senders.has(d.id));
     return {...d,budgetBytes,...b,spareBytes:budgetBytes-b.estimatedVramBytes,stageMs:null};
   });
   const cards=new Map(devices.map(d=>[d.id,d])),pairs=new Set();
@@ -75,11 +85,13 @@ export function planPrivateFlash({privateExperts,expertPlan,sites,include=[],con
     const a=cards.get(site+'/'+from),b=cards.get((toSite??site)+'/'+to),bytes=experts*expertBytes,pair=a.id+' '+b.id;
     if(!poolWorker(a.worker)||!poolWorker(b.worker)) throw Error('A private expert set needs a native INT8 pool on '+a.id+' and '+b.id);
     const mixed=kernelPolicy(a.worker,b.worker,privateExperts.inexact);
-    // The two machines of a border layer never open each other's cards. The first one holds the
-    // experts in a pool on its own last card, with the layer's router and buffers in `pairBytes`.
+    // Border support is negotiated separately from the stable probe format.
+    // A live launch requires a positive confirmation from both endpoints.
+    if(toSite!==undefined&&(a.worker.borderV1===false||b.worker.borderV1===false))
+      throw Error(a.id+' and '+b.id+' cannot share a border layer');
     if(toSite===undefined&&flashPair(a,b,mixed.inexact)!=='pool') throw Error(a.id+' and '+b.id+' cannot share experts');
     for(const [d,delta] of [[a,-bytes],[b,bytes]]) {
-      const ipc=pairs.has(pair)?0:pairBytes;
+      const ipc=pairs.has(pair)?0:pairBytes+(toSite!==undefined&&d===b?borderExtraBytes:0);
       d.weightBytes+=delta;
       d.ipcBytes=(d.ipcBytes??0)+ipc;
       d.estimatedVramBytes+=delta+ipc;

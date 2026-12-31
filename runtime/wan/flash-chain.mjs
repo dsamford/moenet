@@ -165,7 +165,9 @@ export async function serveFlashHop(session,index,links,stages,{pipe,timeout=600
   const shared=siteBorders(session,index),model='flash',request=1;
   const borders={...(shared.second&&{second:borderMeter(shared.second,'second',index-1)}),
     ...(shared.first&&{first:borderMeter(shared.first,'first',index+1)})};
-  const phase=info=>links.promptTokens>0&&info.pos>=links.promptTokens?'decode':'prefill';
+  // A raw text prompt may only be tokenized after the handshake. In that
+  // case there is no reliable boundary, even with expert profiling on.
+  const phase=info=>links.promptTokens>0?(info.pos>=links.promptTokens?'decode':'prefill'):'unknown';
   const hops=links.hops??(hopTracing()?hopTrace():undefined);
   linkFormat(session.format);
   let frames=0,sent=0,received=0;
@@ -187,6 +189,8 @@ export async function serveFlashHop(session,index,links,stages,{pipe,timeout=600
   const meters=links.traffic=(up?[upstream]:counters).map(counts=>({counts,packMs:0,unpackMs:0}));
   if(before) meters.before={counts:direct.before,packMs:0,unpackMs:0};
   if(after) meters.after={counts:direct.after,packMs:0,unpackMs:0};
+  if(before&&borders.second) meters.before.border=borders.second;
+  if(after&&borders.first) meters.after.border=borders.first;
   let previous;
   const packed=(key,format,meter,job)=>{
     const start=now(),out=job();
