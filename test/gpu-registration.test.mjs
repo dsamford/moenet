@@ -425,7 +425,9 @@ test('cache-only mTLS sessions negotiate per-card budgets without model transfer
   });
 });
 
-for(const {name,rows,depth,options,counts} of [
+for(const {name,rows,depth,options,counts,extended=false} of [
+  {name:'resident Nano negotiates a 1024-row window with a capable decoder and keeps it across requests',
+    rows:16,depth:64,options:{pipeline:'auto'},counts:[9,13,6],extended:true},
   {name:'resident worker reuses one authenticated route for 256 and 1024 and releases it explicitly',
     rows:8,depth:8,options:{rows:'8',pipeline:8,draftMode:'fixed'},counts:[9,9,10]},
   {name:'resident MXFP4 defaults to fixed-4, reuses seven slots across policies and places by 16-row timings',
@@ -444,7 +446,10 @@ for(const {name,rows,depth,options,counts} of [
   };
   const transfer=async()=>({transferredBytes:0,reusedBytes:0});
   const server=await startServer({state,bind:host,port,profile,'model-dir':join(root,'source')},{log,prepare,probe,sendFiles:transfer,
+    pipelineLimit:async rows=>extended?1024/rows:16,offerWindow:()=>({v:1,rows:1024}),
     async run(args,c){
+      assert.equal(c.prefill,extended?1:undefined);
+      assert.equal(c.report.joinedBatches,extended?true:undefined);
       opens.push('windows');
       assert.equal(c.warmPrefix,16384);
       assert.deepEqual(c.layerCounts,counts);
@@ -466,8 +471,10 @@ for(const {name,rows,depth,options,counts} of [
       }
     }});
   t.after(async()=>{await server.close();await rm(root,{recursive:true,maxRetries:3});});
-  const hooks={log,prepare,probe,receiveFiles:transfer,async run(args,c){
+  const hooks={log,prepare,probe,receiveFiles:transfer,offerWindow:()=>({v:1,rows:1024}),async run(args,c){
     opens.push('linux');
+    assert.equal(c.prefill,extended?1:undefined);
+    assert.equal(c.report.joinedBatches,extended?true:undefined);
     assert.equal(c.warmPrefix,16384);
     assert.deepEqual([c.rows,c.pipeline,c.draftMode],[rows,depth,mode]);
     assert.deepEqual(c.layerCounts,counts);

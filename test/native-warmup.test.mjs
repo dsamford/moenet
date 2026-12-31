@@ -162,7 +162,7 @@ struct Link {
                 const char expected[16]={'F','L','E','1'};
                 assert(!std::memcmp(data,expected,16));
                 ++ends;
-            } else if(n==16) assert(static_cast<uint32_t*>(data)[1]==1);
+            } else if(n==16) assert(static_cast<uint32_t*>(data)[1]==seq);
         } else if(n==16) std::memcpy(data,sent.front().header,16);
         else std::fill_n(static_cast<float*>(data),n/4,2.f);
     }
@@ -261,6 +261,44 @@ int main() {
         }
     }
     assert(pipe_link.ends==14); // two drained requests for each of seven supported shapes
+    // The split stores only headers and positions. Fill the whole prompt
+    // window before consuming the first reply, then drain in order.
+    for(int tile:{8,16}) {
+        Split split;
+        split.depth=pipeline_depth(tile==8?"128":"64",tile);
+        tokens xs(tile,1);
+        for(int i=0;i<1024;i+=tile) split.submit(xs,i);
+        assert(split.pending.size()==size_t(split.depth) && sent.size()==split.pending.size());
+        try {split.submit(xs,1024); assert(false);} catch(const std::runtime_error&) {}
+        for(int i=0;i<1024;i+=tile) {
+            split.collect(i,tile);
+            assert(moenet_captured());
+        }
+        assert(sent.empty() && split.pending.empty() && split.batches==split.depth);
+        moenet_flash_end_request();
+    }
+}
+`);
+});
+
+test('native prefill depth uses logical GPU rows and retains the CPU tile limit',t=>{
+  compileAndRun(t,`
+#include "segment-context.hpp"
+#include <cassert>
+#include <string>
+using namespace moenet_native;
+int main() {
+    for(int tile:{8,16,64}) {
+        const int limit=1024/tile;
+        assert(pipeline_depth(nullptr,tile)==1);
+        for(int n=1;n<=limit;++n)
+            assert(pipeline_depth(std::to_string(n).c_str(),tile)==n);
+        for(const char *bad:{"","0","01","-1","1 "," 2","1e2","9999999999999999"}) {
+            try {pipeline_depth(bad,tile); assert(false);} catch(const std::runtime_error&) {}
+        }
+        try {pipeline_depth(std::to_string(limit+1).c_str(),tile); assert(false);}
+        catch(const std::runtime_error&) {}
+    }
 }
 `);
 });

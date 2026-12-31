@@ -22,6 +22,7 @@ import {checkFiles,hashThreads} from './flash-hash.mjs';
 import {clock,hopTracing} from './flash-hops.mjs';
 import {echo,handoffMode,handoffStdio,Neighbours,receives,sends,startFrame} from './handoff.mjs';
 import {reader} from './transport.mjs';
+import {nativeWindow} from './prefill-capacity.mjs';
 import {closeSegment,expertConfirmation,expertEnvironment,gpuTimingEnabled,nativeEnvironment} from './gpu-env.mjs';
 import {hipHelpers,hipView,ownCards} from './hip-view.mjs';
 import {poolSource,poolWorker} from './expert-pool.mjs';
@@ -39,6 +40,7 @@ import {blame} from './run-report.mjs';
 import {answerFlash,beginReport,describeDecoder,describeFlash,failedAlone,incomingFlashMemory,probeFlashPaths,reportFailure,shareFailure,shareReport} from './flash-report.mjs';
 
 const deadline=600000;
+const splitReserve=d=>d.ipcBytes?512*2**20:0;
 const hash=b=>createHash('sha256').update(b).digest('hex');
 
 // FLE1 acknowledges only the local frame count. An enrolled relay worker
@@ -109,7 +111,7 @@ export function checkFlashBudget(cards,workers,gpus,inventory,caps={}) {
     const available=Math.min(gpu.freeBytes,gpu.totalBytes,d.budgetBytes,caps[d.deviceId]??Infinity,
       free===0&&w.backend==='sycl'?Infinity:free);
     if(!Number.isSafeInteger(available)||!Number.isSafeInteger(d.estimatedVramBytes)||
-       d.estimatedVramBytes<1||available<d.estimatedVramBytes+(d.ipcBytes?512*2**20:0))
+       d.estimatedVramBytes<1||available<d.estimatedVramBytes+splitReserve(d))
       throw Error('Replan Flash for changed memory on '+d.id);
     budgets.set(d.id,available);
   }
@@ -165,7 +167,7 @@ export function flashInventory({site,vramLimit,devices,excludeDevices=[]},coordi
   return {snapshot:{id:site,devices:cards},gpus,inventory,workers,caps};
 }
 
-export function flashStageSpec(plan,session,d,workers,manifest,dir,threads=2) {
+export function flashStageSpec(plan,session,d,workers,manifest,dir,threads=2,available) {
   const w=workers.find(w=>w.id===d.deviceId);
   if(!w||!Number.isSafeInteger(threads)||threads<1||threads>64) throw Error('Bad native Flash stage configuration');
   const layers=manifest.layers.slice(d.firstLayer-1,d.lastLayer);
@@ -179,9 +181,14 @@ export function flashStageSpec(plan,session,d,workers,manifest,dir,threads=2) {
     workers.some(v=>poolWorker(v)&&['cuda','hip'].includes(v.backend));
   // Only this copy holds the numbers of a private set. It ends in this machine's worker.
   const exact=exactPoolEnv({plan:localMoves(plan,d.site,'flash',session.manifestSha256),session,device:d.id,workers});
+  // Admission re-probes free memory and local caps after hashing. Keep the
+  // planned state, decoder, runtime and IPC margin intact even on a cold GPU.
+  const slackBytes=Number.isSafeInteger(available)&&Number.isSafeInteger(d.estimatedVramBytes)&&d.estimatedVramBytes>0?
+    Math.min(available,d.budgetBytes)-d.estimatedVramBytes-splitReserve(d):0;
   const env={...nativeEnvironment(w.id),...nativeVariables(w),...expertEnvironment(w,poolSource(w,mixed),undefined,session.manifestSha256),
     MNB_MODEL:flashId,MOENET_CONTEXT:String(session.context),
     MOENET_LAYER_FILES:'1',MOENET_CHAIN:'1',MOENET_COMPACT:'1',MOENET_GPU_ROWS:String(session.rows),
+    ...nativeWindow({rows:session.rows,depth:session.pipeline,prefill:session.prefill,slackBytes}),
     ...(exact?.env??flashMoveEnv(plan,d.id,workers))};
   // Experiment: a list may choose which experts this machine's approved moves carry.
   // It changes neither the block, their number nor the card.
@@ -288,7 +295,7 @@ export function flashAllocations(cards,stages,budgets,decoder) {
     }
     const allocated=native+coordinator;
     const limit=budgets.get(d.id);
-    const reserve=d.runtimeBytes+(d.ipcBytes?512*2**20:0);
+    const reserve=d.runtimeBytes+splitReserve(d);
     if(!Number.isSafeInteger(allocated)||!Number.isSafeInteger(limit)||allocated+reserve>limit)
       throw Error('Reported Flash allocations exceed available memory on '+d.id);
     return {id:d.id,allocated,coordinator,limit,reserve,...memory};
@@ -324,10 +331,10 @@ export async function openStage(bin,spec,session,d,move,signal,onExit,handoff) {
   const replySize=rows=>next&&!check?16:full(rows);
   createInterface({input:child.stderr,crlfDelay:Infinity}).on('line',line=>{
     expert?.observe(line);
-    const timed=/^MOENET_GPU_SEGMENT (\d+)( .*)$/.exec(line);
+    const timed=/^(MOENET_GPU_(?:SEGMENT|JOIN)) (\d+)( .*)$/.exec(line);
     if(timed) {
       // A line can arrive after the session it belongs to.
-      if(Number(timed[1])>base) observe?.('MOENET_GPU_SEGMENT '+(Number(timed[1])-base)+timed[2]);
+      if(Number(timed[2])>base) observe?.(timed[1]+' '+(Number(timed[2])-base)+timed[3]);
       return;
     }
     if(line.startsWith('MOENET_GPU_HOP ')) {hops?.line(d.id,line);return;}
@@ -709,6 +716,7 @@ async function runSite(config,snapshot,options,{path,paths,preparePeers,qualific
   }
   const signal=paths?AbortSignal.any(paths.map(p=>p.signal)):path?.signal,recorder=path?.recorder;
   const times={preflightMs:performance.now()};
+  if(recorder) recorder.joinedBatches=session.prefill===1;
   if(index===0) recorder?.begin('setup');
   const checkLink=()=>{
     for(const p of paths??(path?[path]:[])) {
@@ -739,7 +747,7 @@ async function runSite(config,snapshot,options,{path,paths,preparePeers,qualific
     // For MOENET_EXPERT_PLACEMENT, which a private route does not take.
     if(plan.expertMoves.some(m=>m.site===config.site&&m.set===undefined))
       console.error('Expert route on '+config.site+' '+expertRouteRevision(plan,session,config.site,workers));
-    specs=local.map(d=>flashStageSpec(plan,session,d,workers,manifest,config.modelDir,config.threads));
+    specs=local.map(d=>flashStageSpec(plan,session,d,workers,manifest,config.modelDir,config.threads,budgets.get(d.id)));
     specs=await Promise.all(specs.map(s=>confine(s,{bin:config.bin,signal})));
   }
   const mode=handoffMode();

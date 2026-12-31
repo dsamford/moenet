@@ -17,7 +17,7 @@ import {createHash} from 'node:crypto';
 import {once} from 'node:events';
 import {extend,validateCost} from './net-cost.mjs';
 import {replayPrice,responsiveExtend} from './online-cost.mjs';
-import {pipelineDepth} from './lanes.mjs';
+import {frameLimit,maxPipeline,maxPrefillRows,pipelineDepth} from './lanes.mjs';
 
 export const prompts={
   copy:'Copy the following record exactly. Record: north south east west frost mist rain sleet sun moon stars silver gold bronze red green blue black white. Copy: north south east',
@@ -243,9 +243,27 @@ export function validateRecovery(ref,row) {
     throw Error('Forced recovery did not reproduce local greedy decisions');
 }
 
+const decoderPath=(bin,replayLab)=>join(bin,replayLab?'moenet-replay.exe':decoderProgram());
+const decoderLimit=(rows,program)=>program.includes('MOENET_PREFILL_WINDOW_'+maxPrefillRows)?frameLimit(rows):maxPipeline;
+
+// Inspect the same binary openDecoder will launch, without opening any GPU
+// or loading weights. Missing binaries retain the usual launch-time error.
+export async function decoderPipelineLimit(rows,{cuda,flashBin,replayLab=false}={}) {
+  frameLimit(rows);
+  try {
+    return decoderLimit(rows,await readFile(decoderPath(flashBin??decoderDirectory(cuda),replayLab)));
+  } catch(error) {
+    if(error.code==='ENOENT') return maxPipeline;
+    throw error;
+  }
+}
+
 export function checkPrefill(ready,pipeline,warmup,rows) {
+  pipelineDepth(pipeline,rows);
   if(rows!==undefined&&(ready.batchRows??defaultRows)!==rows) throw Error('Rebuild the native decoder for '+rows+' prompt rows per batch');
   if((ready.pipeline??1)!==pipeline) throw Error('Rebuild the native decoder for pipelined prefill');
+  if(pipeline>maxPipeline&&ready.prefillWindowRows!==maxPrefillRows)
+    throw Error('Native decoder did not confirm the extended prefill window');
   if((ready.warmup??false)!==warmup) throw Error('Native decoder did not confirm the requested warm-up setting');
 }
 
@@ -265,7 +283,7 @@ export async function openDecoder(file,threads,cluster,head,inputs=prompts,conte
   if(gpuDraftWindow(maxDraft)!==mtp.width&&!strict) throw Error('Deep speculation needs strict GPU workers');
   if(batchRows(rows,context)!==defaultRows&&!strict) throw Error('Only the strict GPU decoder accepts 16 prompt rows');
   if(warmup&&(!head||!cluster)) throw Error('Warm-up needs MTP and a segment route');
-  if(pipelineDepth(pipeline)>1&&(!head||!cluster?.bridge.chain||cluster.depth!==pipeline))
+  if(pipelineDepth(pipeline,strict?rows:undefined)>1&&(!head||!cluster?.bridge.chain||cluster.depth!==pipeline))
     throw Error('Pipelining needs MTP and a chain route of the same depth');
   if(strict) {
     const bridge=cluster?.bridge;
@@ -281,11 +299,13 @@ export async function openDecoder(file,threads,cluster,head,inputs=prompts,conte
   if(flashResident&&!flashBin) throw Error('Flash residency requires a Flash decoder');
   if(flashBin!==undefined&&(!strict||!returnHead||!head||!flashBin||sendAhead||replayLab))
     throw Error('Flash requires a strict head-return MTP chain');
-  const bin=flashBin??decoderDirectory(cuda),exe=join(bin,replayLab?'moenet-replay.exe':decoderProgram());
+  const bin=flashBin??decoderDirectory(cuda),exe=decoderPath(bin,replayLab);
   // Names the build in reports: the program, then the engine it loads.
   const build=createHash('sha256');
   if(head) {
     const program=await readFile(exe);
+    if(pipeline>maxPipeline&&pipeline>decoderLimit(rows,program))
+      throw Error('Rebuild the native decoder for the extended prefill window');
     if(flashBin&&(warmup||flashResident)&&!program.includes('MOENET_FLASH_RESIDENT'))
       throw Error('Rebuild Flash for local warm-up and resident requests');
     if(flashBin&&prefixCheck!==undefined&&!program.includes('MOENET_FLASH_FILL'))

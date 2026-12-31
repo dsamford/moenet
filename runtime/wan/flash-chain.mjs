@@ -2,7 +2,7 @@
 // are local policy. No commands, paths or model data arrive in the handshake.
 import {createHash,randomBytes} from 'node:crypto';
 import {batchRows,contextSize,gpuDraftWindow} from './context.mjs';
-import {lanes,pipelineDepth} from './lanes.mjs';
+import {lanes,pipelineDepth,maxPipeline} from './lanes.mjs';
 import {siteRelay} from './site-relay.mjs';
 import {maxBoxes} from './layer-files.mjs';
 import {linkFormat,openHeader} from './link-format.mjs';
@@ -21,13 +21,15 @@ const count=36;
 
 // `formats` names one format per class of link, {wan,lan}. The class is measured
 // when the sites connect, so the fingerprint covers both.
-export function flashSession(plan,{manifestSha256,rows=8,pipeline=5,format='float32',formats,epoch,relay=false}={}) {
+export function flashSession(plan,{manifestSha256,rows=8,pipeline=5,prefill,format='float32',formats,epoch,relay=false}={}) {
   if(plan?.model!==flashId||!plan.fits||!plan.returnHead||!plan.mtp||
      !digest.test(manifestSha256)||typeof manifestSha256!=='string'||
-     !Number.isSafeInteger(epoch)||epoch<1||pipelineDepth(pipeline)<2)
+     !Number.isSafeInteger(epoch)||epoch<1||pipelineDepth(pipeline,rows)<2)
     throw Error('Expected a feasible Flash MTP plan, manifest, pipeline and route epoch');
   const context=contextSize(plan.context),rollback=gpuDraftWindow(plan.rollback);
   batchRows(rows,context);
+  if((pipeline>maxPipeline&&prefill!==1)||(prefill!==undefined&&prefill!==1))
+    throw Error('Unnegotiated Flash prefill window');
   if(formats!==undefined) format={wan:linkFormat(formats?.wan),lan:linkFormat(formats?.lan)};
   else linkFormat(format);
   if(plan.devices.length>flashMaxRemote+1) throw Error('Too many remote Flash GPUs');
@@ -55,7 +57,7 @@ export function flashSession(plan,{manifestSha256,rows=8,pipeline=5,format='floa
   const ranges=Array.from({length:count},(_,i)=>expertRanges(plan,i+1).map(r=>
     [r.device,r.set!==undefined?r.set:r.ids??r.firstExpert,r.experts]));
   const route={version:1,model:flashId,revision:flashRevision,manifestSha256,epoch,context,
-    rows,pipeline,format,rollback,mtpDepth:flashGeometry.mtpDepth,sites,ranges,...(relay&&{relay:true})};
+    rows,pipeline,...(prefill===1&&{prefill}),format,rollback,mtpDepth:flashGeometry.mtpDepth,sites,ranges,...(relay&&{relay:true})};
   return {...route,fingerprint:hash(JSON.stringify(route)).toString('hex')};
 }
 

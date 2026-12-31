@@ -7,6 +7,7 @@ import {batchRows,defaultRows,largestRows,maxRows,maxGpuDraft} from '../runtime/
 import {legacyPipeline,pipelineDepth} from '../runtime/wan/lanes.mjs';
 import {helloBytes} from '../runtime/wan/chain-protocol.mjs';
 import {evenCounts,layerFile,layerLayout,maxBoxes,maxCards} from '../runtime/wan/layer-files.mjs';
+import {joinScope} from '../runtime/wan/prefill-capacity.mjs';
 import {mtp} from '../runtime/wan/decoder.mjs';
 import {decoderChoice} from '../runtime/wan/gpu-experiment.mjs';
 import {automaticCosts} from '../runtime/wan/automatic-costs.mjs';
@@ -183,9 +184,9 @@ export function nanoVerifyRows(draftMode,policy) {
 
 // The rollback window stays fixed in a resident session. The draft
 // policy can change between requests, even for the same loaded route.
-export function nanoCalibration(history,sites,{profile,digest,rows,tokens,draftMode,policy},options) {
+export function nanoCalibration(history,sites,{profile,digest,rows,tokens,draftMode,policy,prefill,depth},options) {
   const scope=p=>{
-    return {model:'nano',digest,profile,rows,verifyRows:nanoVerifyRows(draftMode,p),
+    return {model:'nano',digest,profile,rows,...joinScope(rows,depth,prefill),verifyRows:nanoVerifyRows(draftMode,p),
       draftMode,draft:p??draftMode,context:Math.ceil(Math.log2(Math.max(1,tokens)))};
   };
   return {
@@ -630,7 +631,7 @@ export function siteConfig(config,tokens=full,outputCap=stageCap,{rows,depth=leg
   const context=stageContext(tokens,outputCap);
   const prefillRows=plannedRows(rows,context);
   const deep=gpuDraftSelection(draftMode).draftMode!=='fixed';
-  pipelineDepth(depth);
+  pipelineDepth(depth,prefillRows);
   if(!config||!['windows','linux'].includes(config.site)) throw Error('Expected a windows or linux site');
   const {site,tls,windowsDevice,linuxDevices,network}=config;
   const windows=site==='windows';

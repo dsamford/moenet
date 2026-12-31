@@ -129,7 +129,7 @@ export function describeSite(config,tokens,outputCap=stageCap,limits={}) {
       ...(limit!==undefined?{vramLimitBytes:limit,remainingUnderLimitBytes:limit-budget.estimatedVramBytes}:{})};
   });
   return {site:config.site,profile:plan.profile,promptTokens:tokens,context,
-    prefillRows:plan.prefillRows,prefillBatches:plan.prefillBatches,pipeline:gpuPipeline(limits.depth),
+    prefillRows:plan.prefillRows,prefillBatches:plan.prefillBatches,pipeline:gpuPipeline(limits.depth,limits.depth,plan.prefillRows),
     draftMode:plan.draftPolicy?.startsWith('fixed-')?'fixed':plan.draftMode,maxDraft:plan.proposalLimit,
     draftPolicy:plan.draftPolicy??(plan.draftMode==='adaptive'?'wan-v1':plan.draftMode),rollbackWindow:plan.maxDraft,roles,network:config.network};
 }
@@ -412,7 +412,7 @@ export async function runSite(values,channel,replaced) {
   const coordinator=!channel.report.join;
   const {chain}=channel;
   const recorder=channel.recorder=new RunReporter({...(chain&&{sites:chain.boxes.length+1}),dir:channel.report.dir,version:channel.report.version,peer:channel.report.peer,
-    onPhaseSample:coordinator?channel.report.onPhaseSample:undefined,
+    joinedBatches:channel.report.joinedBatches===true,onPhaseSample:coordinator?channel.report.onPhaseSample:undefined,
     slots:channel.report.slots,site:coordinator?0:chain?.box??1,role:coordinator?'coordinator':'worker'});
   recorder.timing=gpuTimingEnabled();
   recorder.begin('setup');
@@ -441,7 +441,7 @@ async function siteRun(values,channel,recorder,use) {
   if(execute&&Boolean(config.network?.server)!==Boolean(channel)) throw Error('Registered trials execute through the server run command');
   const tokens=Number(values.tokens);
   const windows=config.site==='windows';
-  const pipeline=gpuPipeline(channel?.pipeline??values.pipeline);
+  const pipeline=channel?.pipeline!==undefined?gpuPipeline(channel.pipeline,channel.pipeline,channel.rows):gpuPipeline(values.pipeline);
   const outputCap=Number(values['output-tokens']??channel?.capacity??stageCap);
   const capacity=channel?.capacity??outputCap;
   if((values['warm-up']||(values['no-warm-up']&&outputCap<=stageCap))&&(!execute||!windows))
@@ -498,6 +498,7 @@ async function siteRun(values,channel,recorder,use) {
     for(const g of localGpuAtLaunch) recorder?.gpu(g.worker,{freeAtLaunchBytes:g.freeBytes,
       ...(site.nanoSplits?.has(g.id)&&{splits:nanoReportSplits(channel.nanoSplit,site.nanoSplits,g.id)})});
     console.error(JSON.stringify({site:config.site,gpu:localGpuAtLaunch,preLaunch:'passed'}));
+    return localGpuAtLaunch;
   };
   let listener,route,hub,decoder,ending;
   // Write this site's part at once, then exchange parts if the link allows it.

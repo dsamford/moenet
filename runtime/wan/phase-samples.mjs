@@ -40,11 +40,82 @@ function windows(main,rows,promptTokens,minBatches) {
   return groups.filter(([,,indices])=>indices.length>=minBatches);
 }
 
-function measure(device,columns,slot,groups,shared) {
+// Joined timings repeat on every wire frame of one native invocation.
+// Check the entire sequence (including discarded drafts) before sampling.
+// A join may end on the short last prompt frame but never in generation.
+function joins(c,slot,prompt) {
+  const fields=['Seq','Rows','Ms','ServiceMs','WaitMs'].map(k=>c['join'+slot+k]);
+  if(fields.every(a=>a===undefined)) return [];
+  if(fields.some(a=>!Array.isArray(a)||a.length!==c.seq.length)) return;
+  const [seq,rows,gpu,service,wait]=fields,groups=[];
+  for(let i=0;i<seq.length;) {
+    if(seq[i]===null) {
+      if(fields.some(a=>a[i]!==null)) return;
+      i++;
+      continue;
+    }
+    if(seq[i]!==c.seq[i]||!positive(rows[i])||rows[i]>1024||!timed(gpu[i])||
+       service[i]!==null&&!timed(service[i])||wait[i]!==null&&wait[i]!==0&&!timed(wait[i])) return;
+    let end=i+1,n=c.rows[i];
+    while(end<seq.length&&seq[end]===seq[i]) {
+      if(fields.some(a=>a[i]!==a[end])) return;
+      n+=c.rows[end++];
+    }
+    if(end>prompt||end-i<2||end-i>128||n!==rows[i]) return;
+    groups.push({i,end,rows:n,native:gpu[i],service:service[i]});
+    i=end;
+  }
+  return groups;
+}
+
+function joinedPrefill(device,joined,indices,service,gpu,shared,minBatches) {
+  const byWidth=new Map();
+  const add=(rows,frames,native,ms)=>{
+    if(!byWidth.has(rows)) byWidth.set(rows,[]);
+    byWidth.get(rows).push({frames,native,ms});
+  };
+  // Include unjoined full frames at their own GPU width. Ignore ordinary
+  // per-frame times inside a join, which may include a queue or a wait.
+  let j=0;
+  for(const i of indices) {
+    if(i<joined[j-1]?.end) continue;
+    if(i===joined[j]?.i) {
+      const g=joined[j++];
+      add(g.rows,g.end-i,g.native,g.service);
+    } else {
+      if(!timed(service[i])||shared&&!timed(gpu?.[i])) return false;
+      add(device.frameRows,1,gpu?.[i],service[i]);
+    }
+  }
+  if(j!==joined.length) return false;
+  // A rare remainder still consumes service. Keep its measured cost in
+  // the mix, but count independent launches, never the duplicated frames.
+  const widths=[...byWidth].sort(([a],[b])=>a-b);
+  if(widths.reduce((n,[,a])=>n+a.length,0)<minBatches) return true;
+  for(const [rows,a] of widths) {
+    const native=a.every(p=>timed(p.native));
+    const paired=native&&a.every(p=>p.ms!==null);
+    const elapsed=a.map(p=>p.ms===null?p.native:
+      (shared||p.frames>1)?Math.max(p.ms,p.native):p.ms);
+    device.prefill.push({rows,batches:a.length,frames:a.reduce((n,p)=>n+p.frames,0),
+      serviceMs:spread(elapsed).p50,
+      dispatchMs:paired?spread(elapsed.map((ms,i)=>Math.max(0,ms-a[i].native))).p50:null,
+      gpuMs:native?spread(a.map(p=>p.native)).p50:null});
+  }
+  return true;
+}
+
+function measure(device,columns,slot,groups,shared,prompt,minBatches) {
   const service=columns['service'+slot+'Ms'],gpu=columns['gpu'+slot+'Ms'];
-  if(!Array.isArray(service)||service.length!==columns.seq.length||
+  const joined=joins(columns,slot,prompt);
+  if(!joined||!Array.isArray(service)||service.length!==columns.seq.length||
      (gpu&&(!Array.isArray(gpu)||gpu.length!==service.length))) return false;
   for(const [phase,rows,indices] of groups) {
+    if(phase==='prefill'&&joined.length) {
+      device.frameRows=rows;
+      if(!joinedPrefill(device,joined,indices,service,gpu,shared,minBatches)) return false;
+      continue;
+    }
     const native=indices.map(i=>gpu?.[i]);
     const allNative=native.every(timed);
     // With a shared handoff the previous worker can start this GPU before
@@ -113,7 +184,7 @@ export function phaseSamples(report,{minBatches=3}={}) {
       // every worker's service interval. Only head return adds a tail here.
       const device={index,site,id,arch,path,backend,experts,librarySha256,layers,firstLayer,lastLayer,coordinator:index===0,
         tail:returnMode==='head'&&lastLayer===count,helperOwners:[],splits,prefill:[],generation:[]};
-      if(!measure(device,c,slot,groups,g.handoff==='shared')) return;
+      if(!measure(device,c,slot,groups,g.handoff==='shared',Math.ceil(promptTokens/rows),minBatches)) return;
       devices.push(device);
       firstLayer=lastLayer+1;
     }

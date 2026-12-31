@@ -37,7 +37,9 @@ import {draftKernels,decoderDirectory} from '../runtime/wan/cuda-coordinator.mjs
 import {reader} from '../runtime/wan/transport.mjs';
 import {residentSettings,checkReuse,reviewResident,chooseAfterUnload,BalanceCooldown,reviewInventory} from './gpu-benchmark.mjs';
 import {stageCap,stageContext} from './native-long.mjs';
-import {gpuPipeline,legacyPipeline,maxPipeline,pipelineDepth} from '../runtime/wan/lanes.mjs';
+import {gpuPipeline,legacyPipeline,maxPipeline} from '../runtime/wan/lanes.mjs';
+import {checkWindow,prefillOffer,prefillWindow,readOffer} from '../runtime/wan/prefill-capacity.mjs';
+import {decoderPipelineLimit} from '../runtime/wan/decoder.mjs';
 import {defaultRows,maxRows,maxGpuDraft,gpuWarmReserve} from '../runtime/wan/context.mjs';
 import {send,limit} from '../runtime/wan/peer.mjs';
 import {mtp} from '../runtime/wan/decoder.mjs';
@@ -76,8 +78,8 @@ const pipeName=()=>join(windows?'\\\\.\\pipe':tmpdir(),'moenet-admin-'+fresh());
 const tlsSettings={minVersion:'TLSv1.3',maxVersion:'TLSv1.3'};
 const ttl=300000,residentIdleMs=300000;
 // Both sites must offer it. Reports stay in the private state directory.
-const runReports=(opts,state,peer,join=false,slots,onPhaseSample)=>opts['no-report']?undefined:
-  {dir:resolve(state,'reports'),peer,join,version:pkg.version,slots:peer?slots:maxWorkerSlots,onPhaseSample};
+const runReports=(opts,state,peer,join=false,slots,onPhaseSample,prefill)=>opts['no-report']?undefined:
+  {dir:resolve(state,'reports'),peer,join,version:pkg.version,...(prefill===1&&{joinedBatches:true}),slots:peer?slots:maxWorkerSlots,onPhaseSample};
 
 async function privateDir(dir) {
   if(!existsSync(dir)) {
@@ -479,7 +481,7 @@ export async function connectFlash({state=defaultState,config,signal,keep=true,r
   return joinFlash({state,config:assigned,snapshot,options,keep,signal,onResult,reports},hooks);
 }
 
-export async function startServer(opts,{modelRoot=join(home,'models','phase0'),sendFiles=sendLayers,sendLayer=sendLayerFiles,run=runSite,probe:probeHook,prepare=prepareCache,prepareLayers=prepareLayerCache,resolveLocal=localWorkers,marks=cardMarks,testLocal=testCards,beating,runFlash=runFlashSite,flashProbe:probeFlash=flashProbe,time=layerTime,log=console.log}={}) {
+export async function startServer(opts,{offerWindow=prefillOffer,pipelineLimit=decoderPipelineLimit,modelRoot=join(home,'models','phase0'),sendFiles=sendLayers,sendLayer=sendLayerFiles,run=runSite,probe:probeHook,prepare=prepareCache,prepareLayers=prepareLayerCache,resolveLocal=localWorkers,marks=cardMarks,testLocal=testCards,beating,runFlash=runFlashSite,flashProbe:probeFlash=flashProbe,time=layerTime,log=console.log}={}) {
   const model=gpuModel(opts.profile),{id:profile}=model;
   const pricing=await loadResidentPricing(opts['resident-experts']);
   const nanoHistory=placementHistory(),flashHistory=placementHistory();
@@ -493,7 +495,7 @@ export async function startServer(opts,{modelRoot=join(home,'models','phase0'),s
   const exactPricing=pricing.nano?.plan.exact??privateNano??autoPrivate;
   if(pricing.nano&&(!model.tail||pricing.nano.plan.modelSha256!==model.sha256))
     throw Error('Resident Nano calibration requires the same MXFP4 model digest as --profile');
-  function calibratedNano(sites,{rows,draftMode,policy,tokens},options) {
+  function calibratedNano(sites,{rows,draftMode,policy,tokens,prefill,depth},options) {
     if(privateNano||autoPrivate||pricing.nano&&!options.expertPlan||
        !nativeExperts(profile)||opts['layer-ms']!==undefined||opts['no-report']) return {};
     // Remote summaries omit PCI. Use the existing ordered card marks
@@ -504,7 +506,7 @@ export async function startServer(opts,{modelRoot=join(home,'models','phase0'),s
       const marks=current.marks?.length===s.devices.length?current.marks:(current.phaseBinding??=fresh());
       return {...s,binding:[s.id,marks]};
     });
-    return nanoCalibration(nanoPhases,bound,{profile,digest:model.sha256,rows,tokens,draftMode,policy},{...options,partial:true});
+    return nanoCalibration(nanoPhases,bound,{profile,digest:model.sha256,rows,tokens,draftMode,policy,prefill,depth},{...options,partial:true});
   }
   function chainPricing(local,machines,rows,draftMode,policy) {
     if(!pricing.nano) return {};
@@ -625,7 +627,12 @@ export async function startServer(opts,{modelRoot=join(home,'models','phase0'),s
       resident:session?.draftMode,supported:least('drafts')===maxGpuDraft,ahead:connected.every(c=>c.limits.ahead)});
     if(policy==='prefix-replay'?(typeof replay!=='string'||!existsSync(replay)||reference||outputTokens>4096):replay!==undefined)
       throw Error('Invalid replay input');
-    const depth=gpuPipeline(pipeline??session?.pipeline,least('depth'));
+    const offers=connected.map(c=>c.prefillOffer);
+    const {depth,prefill}=session?{depth:pipeline===undefined||pipeline==='auto'?session.pipeline:
+      gpuPipeline(pipeline,session.prefill?Math.max(session.pipeline,least('depth')):least('depth'),rows),prefill:session.prefill}:
+      prefillWindow({model:'nano',rows,requested:pipeline,offers,legacy:least('depth'),
+        local:offerWindow('nano',{cards:workers.length||1,relays:connected.length-1}),
+        decoder:offers.every(Boolean)?await pipelineLimit(rows,{cuda,replayLab:!!replay}):maxPipeline});
     if(draftMode==='ahead'&&depth<=1) throw Error('Sending ahead needs --pipeline 2 or more');
     [wanFormat,lanFormat].forEach(f=>phaseFormats(f));
     const linkFormatOf=(network,ends)=>{
@@ -637,8 +644,8 @@ export async function startServer(opts,{modelRoot=join(home,'models','phase0'),s
     const prime=warmup??session?.warmup??true;
     if(typeof prime!=='boolean') throw Error('Invalid warm-up setting');
     if(!out||existsSync(out)) throw Error('Specify a new report path with --out');
-    return {rows,draftMode,policy,depth,formats,linkFormatOf,prime,
-      task:{tokens,out,reference,...(qualityCase&&{qualityCase}),...(policy&&{policy,replay}),extendedHandover,pipeline:depth,rows,draftMode,'output-tokens':outputTokens,
+    return {rows,draftMode,policy,depth,prefill,formats,linkFormatOf,prime,
+      task:{tokens,out,reference,...(prefill&&{prefill}),...(qualityCase&&{qualityCase}),...(policy&&{policy,replay}),extendedHandover,pipeline:depth,rows,draftMode,'output-tokens':outputTokens,
         ...(prime?{'warm-up':true}:{'no-warm-up':true})}};
   }
   const overLink=(current,format)=>format+' over the '+(current.link?.class==='local'?'local network':'internet');
@@ -758,7 +765,7 @@ export async function startServer(opts,{modelRoot=join(home,'models','phase0'),s
       const untimed=machines.filter(m=>m.cards.some(c=>c.layerMs===undefined));
       if(untimed.length&&new Set(machines.flatMap(m=>m.cards.map(c=>c.card))).size>1)
         notes.push('Planned with a general layer time for '+untimed.map(m=>m.id).join(', ')+'. --layer-ms on that worker makes the plan more exact');
-      const options={tokens,profile,outputCap:outputTokens,rows:asked.rows,draftMode:asked.draftMode,policy:asked.policy,depth:asked.depth,returnMode};
+      const options={tokens,profile,outputCap:outputTokens,rows:asked.rows,draftMode:asked.draftMode,policy:asked.policy,depth:asked.depth,prefill:asked.prefill,returnMode};
       const local=await coordinator(asked.rows);
       const {expertPlan}=chainPricing(local,machines,asked.rows,asked.draftMode,asked.policy);
       const capture=ms=>ms.every(m=>live.get(m.id)?.timingSource==='auto'||expertPlan&&live.get(m.id)?.timingSource!=='override')?
@@ -813,6 +820,7 @@ export async function startServer(opts,{modelRoot=join(home,'models','phase0'),s
       const resident=chosen.every(m=>m.current.resident);
       const memory=gpuPlan(tokens,plan.boxes.flat().length,profile,plan.layerCounts,outputTokens,asked.rows,asked.draftMode,false,[],undefined,{localCards:cards.length,boxes:plan.boxes.map(b=>b.length)});
       const settings=residentSettings(memory,asked.depth,asked.prime,resident);
+      if(asked.prefill) settings.prefill=asked.prefill;
       settings.draftPolicy=asked.policy??(asked.draftMode==='adaptive'?'wan-v1':asked.draftMode);
       settings.returnMode=returnMode;
       const file=join(store,'chain.local.json');
@@ -830,7 +838,7 @@ export async function startServer(opts,{modelRoot=join(home,'models','phase0'),s
         run:(task,channel)=>{chain.plan={...chain.plan,layerCounts:channel.layerCounts};return run({...task,config:file,execute:true},channel);},
         beating,base:{choice,verifyLocal,...(windowsWorkers.length&&{windowsWorkers}),workers,report:runReports(opts,state,
           chosen.some(m=>m.current.shareReports),false,nanoReportSlots(chosen.map(m=>m.current)),
-          capture(plan.ids.map(id=>machines.find(m=>m.id===id))).onPhaseSample)},
+          capture(plan.ids.map(id=>machines.find(m=>m.id===id))).onPhaseSample,asked.prefill)},
         first:{...asked.task,linkFormat:chosen.map(m=>m.format),hopFormats:hopFormats?.(asked.linkFormatOf)},io:{put},log,idleMs:residentIdleMs,
         finished(ids,out) {for(const id of ids) last.set(id,'Report written to '+out);log('Finished '+ids.join(', ')+' report '+out);}});
       done.then(()=>{release();joined.resolve();},e=>{
@@ -1063,6 +1071,7 @@ export async function startServer(opts,{modelRoot=join(home,'models','phase0'),s
     if(reuse) checkReuse(current.session,tokens,outputTokens,depth,prime,rows,draftMode);
     running=id;
     current.session??=residentSettings(plan,depth,prime,current.resident);
+    if(task.prefill) current.session.prefill=task.prefill;
     current.session.draftPolicy=policy??(draftMode==='adaptive'?'wan-v1':draftMode);
     // A return-mode change forces a complete route reload at the next
     // request boundary, before any native frames use the new width.
@@ -1250,7 +1259,7 @@ export async function startServer(opts,{modelRoot=join(home,'models','phase0'),s
       await put(socket,{accepted:false,profile,reason});
       return;
     }
-    const current={elastic,gone:gone.promise,socket,limits,formats,workers:remoteWorkers,cacheOnly,extended,resident,tail,requests:0,status:cacheOnly?'verifying':'syncing',allowInference:allowInference===true&&!syncOnly,start,...(layers&&{layers}),
+    const current={elastic,gone:gone.promise,socket,limits,prefillOffer:readOffer(batch?.prefill),formats,workers:remoteWorkers,cacheOnly,extended,resident,tail,requests:0,status:cacheOnly?'verifying':'syncing',allowInference:allowInference===true&&!syncOnly,start,...(layers&&{layers}),
       id,read,enrolled:member.request.linuxDevices,shareReports,reportSlots,expertFrames:shareReports&&expertOffer===1,syncOnly:syncOnly===true,held:[],...(theirMarks&&allowInference===true&&{marks:theirMarks}),
       nanoSplit:Boolean(layers&&!exactPricing&&splitPricing&&allowInference&&!syncOnly&&splitOffer===1),
       nanoExact:Boolean(layers&&exactPricing&&allowInference&&!syncOnly&&exactOffer===1&&(!(privateNano||autoPrivate)||privateOffer===1)),
@@ -1353,7 +1362,7 @@ export async function startServer(opts,{modelRoot=join(home,'models','phase0'),s
       const warmReserve=gpuWarmReserve(draftMode==='fixed'?mtp.width:maxGpuDraft);
       const warmPrefix=extended&&warmup&&task.tokens>2048?Math.min(task.tokens,context-warmReserve):0;
       await put(socket,{tokens:task.tokens,...(extended&&{capacity,warmPrefix}),...(shareReports&&{reportSlots}),
-        ...(current.expertFrames&&{expertWarmup:!!warmup}),
+        ...(current.expertFrames&&{expertWarmup:!!warmup}),...(task.prefill&&{prefill:task.prefill}),
         ...(draftMode!=='fixed'&&{draftMode}),
         ...((rows!==defaultRows||pipeline>legacyPipeline)&&{rows,pipeline})});
       let placement,activeReturn,pool,learned,pendingCosts,automaticPeer=false,onPhaseSample,nextPolicy=task.policy;
@@ -1362,7 +1371,7 @@ export async function startServer(opts,{modelRoot=join(home,'models','phase0'),s
       function calibrate(options,localCount,automatic) {
         const {devices}=options;
         const phase=automatic&&layers?calibratedNano([{id:'coordinator',devices:devices.slice(0,localCount)},
-          {id,devices:devices.slice(localCount)}],{...options,policy:nextPolicy},
+          {id,devices:devices.slice(localCount)}],{...options,policy:nextPolicy,prefill:task.prefill,depth:pipeline},
           {single:id,head:options.returnHead,expertPlan:options.expertPlan}):{};
         onPhaseSample=phase.onPhaseSample;
         if(phase.expertPlan&&phase.expertPlan!==options.expertPlan) {
@@ -1466,7 +1475,7 @@ export async function startServer(opts,{modelRoot=join(home,'models','phase0'),s
           ...(elastic&&{linuxDevices:current.activeDevices}),...(layers&&{layerFiles:true,windowsWorkers}),workers,peerWorkers:remoteWorkers,returnMode:activeReturn,layerCounts:placement?.layerCounts,
           transfer:current.requests?null:current.transfer,requestedAt,placementMs:performance.now()-requestedAt,
           capacity,warmPrefix,rows,pipeline,draftMode,resident,completed:current.requests,review:current.review,
-          report:runReports(opts,state,shareReports,false,reportSlots,sample=>onPhaseSample?.(sample,pool?.active)),expertFrames:current.expertFrames,link:current.link,linkFormat:task.linkFormat,
+          report:runReports(opts,state,shareReports,false,reportSlots,sample=>onPhaseSample?.(sample,pool?.active),task.prefill),prefill:task.prefill,expertFrames:current.expertFrames,link:current.link,linkFormat:task.linkFormat,
           nextRequest:resident?nextRequest:undefined};
         if(reviewEnabled) channel.rebalance=async()=>{
           const start=performance.now();
@@ -1663,7 +1672,7 @@ export async function joinServer(opts,hooks={}) {
   finally {await unlock();}
 }
 
-async function joinWorker(opts,{receiveFiles=receiveLayers,receiveLayer=receiveLayerFiles,run=runSite,probe:probeHook,prepare=prepareCache,prepareLayers=prepareLayerCache,resolveLocal=localWorkers,marks=cardMarks,testLocal=testCards,beating,time=layerTime,peerOptions,privateSource=process.env,privatePricer,discover=discoverLinuxGpus,log=console.log}={}) {
+async function joinWorker(opts,{offerWindow=prefillOffer,receiveFiles=receiveLayers,receiveLayer=receiveLayerFiles,run=runSite,probe:probeHook,prepare=prepareCache,prepareLayers=prepareLayerCache,resolveLocal=localWorkers,marks=cardMarks,testLocal=testCards,beating,time=layerTime,peerOptions,privateSource=process.env,privatePricer,discover=discoverLinuxGpus,log=console.log}={}) {
   const model=gpuModel(opts.profile),{id:profile}=model;
   const enrollOnly=opts['enroll-only']===true;
   if(enrollOnly&&(!opts.join||opts['allow-inference']||opts['sync-only']||opts.layers!==undefined||opts['peer-links']))
@@ -1802,13 +1811,14 @@ async function joinWorker(opts,{receiveFiles=receiveLayers,receiveLayer=receiveL
     const exactOffer=splitOffer&&(elastic||resolved.filter(w=>offersNanoExact(w)).length>=2);
     const privateReady=allowInference&&!opts['sync-only']&&offered&&!elastic&&nativeExperts(profile);
     const quotes=privateReady&&!!privateSource.MOENET_EXPERT_PRIVATE_PRICES;
+    const windowOffer=allowInference?offerWindow('nano',{cards:elastic?marked.boundCards.length:linuxCount}):undefined;
     await put(socket,{id,allowInference,syncOnly:Boolean(opts['sync-only']),profile,routing:1,sessionVersion:2,resident,rebalance:resident?1:0,fullSync:fullSync&&linuxCount===2,tail,...(elastic&&{elastic:1}),...(workers&&{workers}),
       ...(splitOffer&&{nanoSplit:1}),...(exactOffer&&{nanoExact:1,nanoPrivate:1}),
       ...(privateReady&&{privatePlacement:1}),...(quotes&&{privatePrices:1}),
       ...(offered&&{layerFiles:1}),...(!opts['no-report']&&{report:1,...(process.env.MOENET_EXPERT_PROFILE&&{expertFrames:1})}),...(allowInference&&{link:1,formats:packedFormats}),
       // A session of three or more plans with fixed GPUs per machine.
       ...(offered&&!elastic&&{chain:1}),...(peers&&{peerLinks:1}),...(ownMarks&&{marks:ownMarks}),
-      batch:{rows:maxRows,depth:maxPipeline,drafts:maxGpuDraft,ahead:1,reportSlots:maxWorkerSlots}});
+      batch:{rows:maxRows,depth:maxPipeline,...(windowOffer&&{prefill:windowOffer}),drafts:maxGpuDraft,ahead:1,reportSlots:maxWorkerSlots}});
     const accepted=await get(read);
     if((accepted.profile??'iq2')!==profile)
       throw Error('Profile mismatch. Start both server and worker with the same --profile');
@@ -1919,7 +1929,7 @@ async function joinWorker(opts,{receiveFiles=receiveLayers,receiveLayer=receiveL
     // Coordinators through alpha.9 never sent draftMode.
     const {rows=defaultRows,pipeline=legacyPipeline,draftMode='fixed'}=task;
     gpuDraftMode(draftMode,extended);
-    pipelineDepth(pipeline);
+    checkWindow(rows,pipeline,task.prefill,windowOffer);
     const {chain}=task;
     if(chain) {
       const {boxes,box}=chain;
@@ -1999,7 +2009,7 @@ async function joinWorker(opts,{receiveFiles=receiveLayers,receiveLayer=receiveL
           ...(elastic&&{linuxDevices:active,localPci:selection.pci}),...(layers&&{layerFiles:true,windowsWorkers}),...(chain&&{chain:{boxes:chain.boxes,box:chain.box,...(hops&&{hops})},beat:true,beating,started:waiting.stop,relayed}),...(neighbours&&{neighbours,onward}),layerCounts,returnMode,capacity,warmPrefix,rows,pipeline,draftMode,resident,rebalance:reviewEnabled?rebalance:undefined,
           ...(typeof task.expertWarmup==='boolean'&&{warmup:task.expertWarmup}),
           report:runReports(opts,state,accepted.report===1,true,
-            nanoReportSlots([{shareReports:true,reportSlots:task.reportSlots}])),link,legacyLinkReport:accepted.report===1&&accepted.link!==1};
+            nanoReportSlots([{shareReports:true,reportSlots:task.reportSlots}]),undefined,task.prefill),prefill:task.prefill,link,legacyLinkReport:accepted.report===1&&accepted.link!==1};
       let result;
       try {result=await run({config:file,execute:true,tokens:task.tokens},channel);}
       finally {waiting?.stop();}

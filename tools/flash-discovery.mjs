@@ -2,6 +2,9 @@
 // inventories, sends a canonical placement and waits for worker-side validation.
 // Only enrollment sockets carry this exchange. No paths or prompts cross it.
 import {limit} from '../runtime/wan/peer.mjs';
+import {checkWindow,joinScope,prefillOffer,prefillWindow,readOffer} from '../runtime/wan/prefill-capacity.mjs';
+import {decoderPipelineLimit} from '../runtime/wan/decoder.mjs';
+import {maxPipeline} from '../runtime/wan/lanes.mjs';
 import {heartbeat} from '../runtime/wan/heartbeat.mjs';
 import {savedFlashLimits} from '../runtime/wan/flash-budget.mjs';
 import {flashLayout,flashRoute} from '../runtime/wan/flash-runtime.mjs';
@@ -60,7 +63,7 @@ export async function automaticProbe(config,state,probe,signal,limits,exact=fals
   })};
 }
 
-export function flashDiscovery({put,get,beat,beating,log,busy,pricing:prices,pricer=localPricer}) {
+export function flashDiscovery({offerWindow=prefillOffer,pipelineLimit=decoderPipelineLimit,put,get,beat,beating,log,busy,pricing:prices,pricer=localPricer}) {
   const phases=automaticHistory();
   const offers=new Map();
   let lastPrivate; // the route of the last private choice, which wins against a small gain
@@ -173,9 +176,10 @@ export function flashDiscovery({put,get,beat,beating,log,busy,pricing:prices,pri
     const negotiate=pools&&Boolean(closed||exact)&&selected.every(e=>e.exact);
     let supported=true,poolReady=pools,exactReady=negotiate,stageReady=automatic,splitReady=automatic;
     const remote=await Promise.all(selected.map(async e=>{
-      const {inventory,prices,pools:confirmed,exact:ack,stageCosts,splitCosts}=await ask(e,{op:'refresh',...((pricing||closed)&&{prices:1}),
+      const {inventory,prices,pools:confirmed,exact:ack,stageCosts,splitCosts,prefill}=await ask(e,{op:'refresh',prefill:1,...((pricing||closed)&&{prices:1}),
         ...(pools&&{pools:1}),...(negotiate&&{exact:exactPlanner}),...(automatic&&{stageCosts:1,splitCosts:1})});
       // Every participant replays the planner, including peers without fixed costs of their own.
+      e.prefill=readOffer(prefill);
       if(stageCosts!==1) stageReady=false;
       if(stageCosts!==1||splitCosts!==1) splitReady=false;
       if(prices!==1) supported=false;
@@ -187,6 +191,13 @@ export function flashDiscovery({put,get,beat,beating,log,busy,pricing:prices,pri
       if(p.id!==e.site||p.manifestSha256!==coordinator.manifestSha256) throw Error('Wrong Flash site or split at '+e.site);
       return e.probe=p;
     }));
+    const windows=selected.map(e=>e.prefill);
+    const window=prefillWindow({model:'flash',rows:scope.rows,requested:trial.pipeline,offers:windows,
+      local:offerWindow('flash',{cards:coordinator.devices.length,relays:selected.length-1}),
+      decoder:windows.every(Boolean)&&config.decoderBin?await pipelineLimit(scope.rows,{flashBin:config.decoderBin}):maxPipeline});
+    // This field belongs to negotiation, never to a user-provided trial.
+    trial={...trial,pipeline:window.depth,prefill:window.prefill};
+    Object.assign(scope,joinScope(scope.rows,window.depth,window.prefill));
     if(trial.manifestSha256&&trial.manifestSha256!==coordinator.manifestSha256) throw Error('Wrong coordinator model');
     const sites=[coordinator,...(poolReady?remote:remote.map(legacyProbe))];
     if(pricing&&!supported) log('An older Flash site needs standard automatic placement.');
@@ -269,7 +280,7 @@ export function flashDiscovery({put,get,beat,beating,log,busy,pricing:prices,pri
 // The worker trusts only its pinned coordinator, local model identity,
 // device envelope and operator-set permissions. A server can't enable
 // outbound downloads or direct links through its placement message.
-export async function receiveFlashAssignment({config,state,id,socket,read,probe,signal,log,put,get,beat,beating,inventory,pricer=localPricer}) {
+export async function receiveFlashAssignment({offerWindow=prefillOffer,config,state,id,socket,read,probe,signal,log,put,get,beat,beating,inventory,pricer=localPricer}) {
   const life=heartbeat(socket,beat,beating),gone=new AbortController();
   const closed=()=>gone.abort(Error('Flash offer ended'));
   socket.once('end',closed);socket.once('close',closed);
@@ -280,7 +291,7 @@ export async function receiveFlashAssignment({config,state,id,socket,read,probe,
     await put(socket,{offer:1,id,inventory,intermediate:config.fetchLayers===true,startupProbe:1,pools:1,exact:exactPlanner,privateExperts:1,...(own&&{privatePrices:1})});
     if((await get(read)).offered!==true) throw Error('The coordinator refused Flash discovery');
     log('Connected as '+inventory.id+'. Waiting for automatic placement.');
-    let exact=false,splitCosts=false;
+    let exact=false,splitCosts=false,offer;
     for(;;) {
       const msg=await get(read,waitMs);
       if(msg.op==='refresh') {
@@ -294,7 +305,8 @@ export async function receiveFlashAssignment({config,state,id,socket,read,probe,
           old.worker.backend===d.worker.backend&&old.worker.arch===d.worker.arch)))
           throw Error('Local Flash device identity changed. Reconnect with the new inventory.');
         inventory=pools?next:legacyProbe(next);
-        await put(socket,{inventory,...(msg.prices===1&&{prices:1}),...(pools&&{pools:1}),...(exact&&{exact:exactPlanner}),
+        offer=msg.prefill===1?offerWindow('flash',{cards:inventory.devices.length}):undefined;
+        await put(socket,{inventory,...(offer&&{prefill:offer}),...(msg.prices===1&&{prices:1}),...(pools&&{pools:1}),...(exact&&{exact:exactPlanner}),
           ...(msg.stageCosts===1&&{stageCosts:1}),...(splitCosts&&{splitCosts:1})});continue;
       }
       if(msg.op==='pricePing'&&Number.isInteger(msg.ping)&&msg.ping>=1&&msg.ping<=3) {
@@ -318,6 +330,7 @@ export async function receiveFlashAssignment({config,state,id,socket,read,probe,
       const saveSets=own&&msg.privatePlacement===1?moves=>own.keep(moves,process.env.MOENET_EXPERT_PRIVATE):undefined;
       const {session}=validateFlashAssignment(config,msg.pools===1?inventory:legacyProbe(inventory),msg.route,
         {fingerprint:msg.fingerprint,saveSets});
+      checkWindow(session.rows,session.pipeline,session.prefill,offer);
       const index=session.sites.findIndex(s=>s.id===config.site);
       const cards=session.sites[index].cards;
       log('Local assignment '+config.site+' groups '+cards[0].first+'-'+cards.at(-1).last);

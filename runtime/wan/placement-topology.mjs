@@ -53,7 +53,7 @@ export function orderFlashSites(sites,{relay,include,privateExperts,expertPlan,l
       directions.set(k,entry);
     }
   }
-  const tail=sites.at(-1),candidates=sites.slice(1,-1),depth=pipelineDepth(pipeline);
+  const tail=sites.at(-1),candidates=sites.slice(1,-1),depth=pipelineDepth(pipeline,rows);
   const prices=new Map(sites.slice(1).map(s=>{
     const sample=Object.hasOwn(links,s.id)?links[s.id]:{};
     const link=sample.class??'internet';

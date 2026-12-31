@@ -67,6 +67,22 @@ constexpr int min_context = 4096;
 constexpr int max_context = 1 << 20;
 constexpr int max_prompt_bytes = 16 << 20;
 
+// Bound the total prompt window, not the number of decoder contexts.
+// The non-GPU coordinator uses 64-row tiles and retains its 16-frame limit.
+constexpr int prefill_window_rows=1024;
+inline int pipeline_depth(const char *value,int rows) {
+    if(!value) return 1;
+    const std::string_view digits(value);
+    const char *end=value+digits.size();
+    int depth=0;
+    const auto parsed=std::from_chars(value,end,depth);
+    if((rows!=8 && rows!=16 && rows!=64) || parsed.ec!=std::errc{} ||
+       parsed.ptr!=end || value[0]=='0' || depth<1 || depth>prefill_window_rows/rows)
+        // Also identifies a capable decoder executable before model load.
+        throw std::runtime_error("Invalid MOENET_PIPELINE (MOENET_PREFILL_WINDOW_1024)");
+    return depth;
+}
+
 // The prefix counts positions including the long prefill tile. Reserve space
 // for all verification shapes and rollback, independent of the requested cap.
 constexpr int warm_threshold=2048;

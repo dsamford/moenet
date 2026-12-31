@@ -26,7 +26,7 @@ const sliceMs=50;
 export async function choosePrivateFlash({sites,include=[],modelSha256,inexact=false,priced=()=>true,cache=()=>({whole:new Map(),splits:new Map()}),context=32768,rollback=7,mtp=true,returnHead=true,
   scratchBytes=GiB,rows=8,pipeline=5,machines=sites.slice(1).map(s=>({id:s.id})),handoffMs=1,previous,ask,peerCosts=[],log}) {
   const cards=inventory(sites).map(d=>({...d,room:cardBudget(d)})),settings={context,rollback,mtp,returnHead,scratchBytes};
-  const at=new Map(cards.map((c,i)=>[c.id,i])),depth=pipelineDepth(pipeline);
+  const at=new Map(cards.map((c,i)=>[c.id,i])),depth=pipelineDepth(pipeline,rows);
   if(cards.length>flashMaxOffers+1) throw Error('Too many remote GPU offers for private Flash');
   if(include.some(s=>!sites.some(v=>v.id===s))) throw Error('An included Flash site has no offer');
   if(!Array.isArray(machines)||machines.length!==sites.length-1||machines.some((m,i)=>m.id!==sites[i+1].id))

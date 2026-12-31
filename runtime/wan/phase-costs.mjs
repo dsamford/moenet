@@ -29,51 +29,60 @@ export function phaseRates(sample,prior=()=>undefined,group=peerKey) {
       const fixedUs=positive(dispatchMs)&&micros(dispatchMs)<micros(serviceMs)?micros(dispatchMs):0;
       const bodyUs=micros(serviceMs)-fixedUs;
       const key=group(d)+'/'+widthKey(phase,rows),rate=bodyUs/d.layers;
-      observations.push({d,phase,rows,batches,fixedUs,bodyUs,key});
+      observations.push({d,phase,rows,batches,fixedUs,bodyUs,key,frames:point.frames,
+        nativeOnly:point.frames>point.batches&&dispatchMs==null});
       if(!d.tail&&!d.coordinator&&d.backend&&d.arch) {
         if(!peers.has(key)) peers.set(key,[]);
         peers.get(key).push(rate);
       }
     }
   }
-  for(const {d,phase,rows,batches,fixedUs,bodyUs,key} of observations) {
+  for(const {d,phase,rows,batches,fixedUs,bodyUs,key,frames,nativeOnly} of observations) {
     const controls=peers.get(key);
     const control=d.tail&&(prior(d,phase,rows)??(controls?.length?median(controls)/1000:undefined));
     const tailUs=positive(control)?Math.max(0,Math.round(bodyUs-1000*control*d.layers)):0;
     const layerUs=Math.round((bodyUs-tailUs)/d.layers);
     if(validResidentUs(layerUs)&&validResidentUs(layerUs+tailUs))
       results.push({index:d.index,phase,rows,batches,layerUs,tailUs,fixedUs,bodyUs,
-        layers:d.layers,tail:d.tail,isolated:!d.tail||positive(control)});
+        layers:d.layers,tail:d.tail,isolated:!d.tail||positive(control),
+        ...(frames&&{frames}),...(nativeOnly&&{nativeOnly:true})});
   }
   return results;
 }
 
-export function phaseIdentity(scope,site,d) {
+export function phaseIdentity(scope,site,d,phase) {
   const w=d.worker??{};
-  return JSON.stringify([scope,site,d.deviceId??d.id,d.pci??w.pci,w.backend,w.arch,w.path,w.experts,w.driver,w.sha256]);
+  // Prompt coalescing changes the cost of a wire frame, never a draft.
+  const {joinRows,joinWaitUs,joinPolicy,...base}=scope;
+  const policy=phase==='generation'||phase==='gen'?base:scope;
+  return JSON.stringify([policy,site,d.deviceId??d.id,d.pci??w.pci,w.backend,w.arch,w.path,w.experts,w.driver,w.sha256]);
 }
 
-// Adaptive drafting has no single verification width. Estimate one
-// request's mix from verified batches after fitting each width's tail.
-// The proposed tokens that were rejected still consumed GPU service.
-function variableRates(rates) {
+// Fit the tail at matched GPU widths first. A verified draft is one
+// frame, even after rejection. A joined prompt invocation serves several
+// frames, so amortize its whole service once across the frames served.
+function variableRates(rates,phase) {
   const byDevice=new Map();
-  for(const r of rates) if(r.phase==='generation') {
+  for(const r of rates) if(r.phase===phase) {
     if(!byDevice.has(r.index)) byDevice.set(r.index,[]);
     byDevice.get(r.index).push(r);
   }
   const combined=[];
   for(const widths of byDevice.values()) {
     const batches=widths.reduce((n,v)=>n+v.batches,0);
-    const mean=k=>Math.round(widths.reduce((n,v)=>n+v.batches*v[k],0)/batches);
+    const frames=widths.reduce((n,v)=>n+(v.frames??v.batches),0);
+    const mean=k=>Math.round(widths.reduce((n,v)=>n+v.batches*v[k],0)/frames);
+    if(!validResidentUs(mean('layerUs'))) continue;
     combined.push({...widths[0],rows:0,batches,isolated:widths.every(w=>w.isolated),
+      ...(phase==='prefill'&&{frames,gpuRows:widths.length===1?widths[0].rows:0}),
+      ...(widths.some(w=>w.nativeOnly)&&{nativeOnly:true}),
       bodyUs:mean('bodyUs'),fixedUs:mean('fixedUs'),layerUs:mean('layerUs'),tailUs:mean('tailUs')});
   }
   return combined;
 }
 
 const close=(a,b)=>Math.abs(a-b)<=0.10*Math.max(a,b);
-const sameCut=(a,b)=>a.layers===b.layers&&a.tail===b.tail;
+const sameCut=(a,b)=>a.layers===b.layers&&a.tail===b.tail&&a.gpuRows===b.gpuRows&&a.nativeOnly===b.nativeOnly;
 const stable=(a,b)=>close(a.bodyUs+a.fixedUs,b.bodyUs+b.fixedUs)&&close(a.layerUs,b.layerUs);
 
 // Differences between cuts with the same terminal role cancel the
@@ -105,11 +114,12 @@ function confirm(old,row,prev,peerFixed) {
   const point={...row,bodyUs:avg('bodyUs'),layerUs:avg('layerUs'),fixedUs:avg('fixedUs'),tailUs:avg('tailUs')};
   const prior=old.points??[];
   const changed=prior.some(p=>sameCut(p,point)&&!stable(p,point));
-  // Different mixes of draft widths cannot establish a reliable slope.
-  const keep=changed||!point.rows?[]:prior.filter(p=>!sameCut(p,point)).slice(-5);
+  // Different mixes of draft or prefill widths cannot establish a slope.
+  const keep=changed||(!point.rows&&!point.gpuRows)?[]:prior.filter(p=>
+    p.gpuRows===point.gpuRows&&p.nativeOnly===point.nativeOnly&&!sameCut(p,point)).slice(-5);
   const points=[...keep,point],fit=marginal(points);
   let {layerUs,fixedUs}=point;
-  let tailUs=point.tail?point.tailUs:old.confirmed?.tailUs;
+  let tailUs=point.tail?point.tailUs:old.confirmed?.gpuRows===point.gpuRows?old.confirmed?.tailUs:undefined;
   if(!point.tail&&(!old.confirmed||old.confirmed.bundled||old.confirmed.headOnly)) {
     // A previous solitary head stage was never a measurement of zero
     // tail work. Match the plain cut or wait for a separable fit.
@@ -128,6 +138,7 @@ function confirm(old,row,prev,peerFixed) {
     if(fit.terminal!==undefined) tailUs=fit.terminal-base;
   }
   return {points,confirmed:{layerUs,fixedUs,tailUs,layers:point.layers,
+    ...(point.gpuRows!==undefined&&{gpuRows:point.gpuRows}),...(point.nativeOnly&&{nativeOnly:true}),
     bodyFixedUs:fixedUs-point.fixedUs,bundled:!point.isolated&&!fit,...(headOnly&&{headOnly:true})}};
 }
 
@@ -170,7 +181,7 @@ export function phaseHistory({observe}={}) {
   const recent=new Map(),observed=new Map();
   const slot=(scope,site,d)=>JSON.stringify([scope,site,d.deviceId??d.id]);
   function key(scope,site,d,phase,rows) {
-    return phaseIdentity(scope,site,d)+'/'+widthKey(phase,rows);
+    return phaseIdentity(scope,site,d,phase)+'/'+widthKey(phase,rows);
   }
   // Give split pricing a detached view of confirmed measurements only.
   function lookup(scope,siteBinding,d) {
@@ -178,18 +189,26 @@ export function phaseHistory({observe}={}) {
       const point=recent.get(key(scope,siteBinding,d,phase,rows))?.confirmed;
       return point&&{...point};
     };
-    return {gen:at('generation',scope.verifyRows),prompt:at('prefill',scope.rows)};
+    return {gen:at('generation',scope.verifyRows),prompt:at('prefill',scope.joinRows?0:scope.rows)};
   }
   function record(scope,sites,sample) {
     const roster=sites.flatMap(({id,binding,devices},site)=>devices.map(d=>({id,binding,d,site})));
     if(!sample||roster.length!==sample.devices.length||sample.model!==scope.model||
        sample.profile!==scope.profile||sample.rows!==scope.rows||sample.modelSha256!==scope.digest) return;
+    if(scope.joinRows!==undefined&&(!Number.isSafeInteger(scope.joinRows)||scope.joinRows<=scope.rows||
+       scope.joinRows>1024||!Number.isSafeInteger(scope.joinWaitUs??0)||(scope.joinWaitUs??0)<0||
+       scope.joinPolicy!==undefined&&typeof scope.joinPolicy!=='string')) return;
     for(const [i,{d,site}] of roster.entries()) {
       const v=sample.devices[i],w=d.worker;
       if(v.index!==i||v.site!==site||v.id!==(d.deviceId??d.id)||!w||
          ['backend','arch','path'].some(k=>w[k]&&w[k]!==v[k])||
          (v.experts&&w.experts&&v.experts!==w.experts)||
          (v.librarySha256&&w.sha256?.library&&v.librarySha256!==w.sha256.library)) return;
+      if(v.frameRows!==undefined&&(!scope.joinRows||v.frameRows!==scope.rows)) return;
+      for(const p of v.prefill) if(p.frames!==undefined||p.rows>scope.rows) {
+        if(!scope.joinRows||!Number.isSafeInteger(p.rows)||p.rows<scope.rows||p.rows>scope.joinRows||
+           !Number.isSafeInteger(p.batches)||p.batches<1||p.frames!==p.batches*Math.ceil(p.rows/scope.rows)) return;
+      }
     }
     // Split-specific measurements use the same validated device binding.
     observe?.(scope,sites,sample);
@@ -211,7 +230,8 @@ export function phaseHistory({observe}={}) {
       const own=recent.get(rowKey(d.index,phase,rows))?.plain;
       if(own) return (own.layerUs+own.bodyFixedUs/d.layers)/1000;
     },group);
-    if(scope.verifyRows===0) rates.push(...variableRates(rates));
+    if(scope.verifyRows===0) rates.push(...variableRates(rates,'generation'));
+    if(scope.joinRows) rates.push(...variableRates(rates,'prefill'));
     // Plain cards precede the terminal card. Use only matching, confirmed
     // controls from this request to separate a fitted terminal intercept.
     const bases=new Map();
@@ -220,7 +240,7 @@ export function phaseHistory({observe}={}) {
       const k=rowKey(row.index,row.phase,row.rows),old=recent.get(k),prev=old?.last;
       const next={...old,last:row};
       if(prev&&sameCut(prev,row)&&prev.isolated===row.isolated&&stable(prev,row)) {
-        const device=sample.devices[row.index],control=group(device)+'/'+widthKey(row.phase,row.rows);
+        const device=sample.devices[row.index],control=group(device)+'/'+widthKey(row.phase,row.rows)+'/'+row.gpuRows;
         const peers=bases.get(control);
         Object.assign(next,confirm(old,row,prev,peers?.length?Math.round(median(peers)):undefined));
         // Remember this cut for a future fit, without letting a solitary
@@ -289,7 +309,8 @@ export function phaseHistory({observe}={}) {
       if(point.tailUs!==undefined) return point.tailUs;
       const sources=roster.filter(r=>!r[phase].bundled&&r[phase].tailUs!==undefined);
       const group=peerKey(card.d.worker);
-      const peers=sources.filter(r=>r.site===card.site&&peerKey(r.d.worker)===group);
+      const peers=sources.filter(r=>r.site===card.site&&peerKey(r.d.worker)===group&&
+        point.gpuRows!==0&&point.gpuRows===r[phase].gpuRows);
       if(peers.length) return Math.round(median(peers.map(r=>r[phase].tailUs)));
       return sources.length?Math.round(point.layerUs*median(sources.map(r=>r[phase].tailUs/r[phase].layerUs))):0;
     };

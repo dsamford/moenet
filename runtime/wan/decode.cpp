@@ -130,8 +130,11 @@ struct Split {
         moenet_native::shader_log.batch("head",pos,rows,true);
     }
     void submit(tokens &xs,int pos) {
-        while(int(pending.size())>=depth && pending.front().stale) drop_reply();
-        require(int(pending.size())<depth,"pipeline depth exceeded");
+        // A deeper prompt queue must not let discarded send-ahead replies
+        // accumulate beyond the original verification window.
+        const int limit=ahead?std::min(depth,16):depth;
+        while(int(pending.size())>=limit && pending.front().stale) drop_reply();
+        require(int(pending.size())<limit,"pipeline depth exceeded");
         prepare_head(xs,pos);
         const int rows=int(xs.size());
         const auto start=Clock::now();
@@ -764,6 +767,10 @@ int main(int argc,char **argv) {
         require(moenet_os::set_env("MOENET_MTP_REF",argc==4?"1":""),"cannot configure CPU reference mode");
         const char *strict=std::getenv("MOENET_STRICT_GPU");
         require(!strict || (argc==4 && std::getenv("MOENET_CHAIN")),"strict GPU requires the MTP chain");
+        const int tile=strict?moenet_native::gpu_rows():64;
+        const int depth=moenet_native::pipeline_depth(std::getenv("MOENET_PIPELINE"),tile);
+        require(depth==1 || (argc==4 && std::getenv("MOENET_SEGMENTS") && std::getenv("MOENET_CHAIN")),
+                "pipelining requires the MTP chain");
         const auto profile=moenet_native::init_backend(argc==4 && !strict);
         auto mp=llama_model_default_params();
         ggml_backend_dev_t devices[]={strict?moenet_native::strict_device(strict):nullptr,nullptr};
@@ -778,7 +785,7 @@ int main(int argc,char **argv) {
         require(llama_model_n_layer(model.get())==moenet_native::trunk_blocks && llama_model_n_embd(model.get())==moenet_native::hidden_width,"unexpected model geometry");
         auto cp=llama_context_default_params();
         cp.n_ctx=context;
-        cp.n_batch=cp.n_ubatch=strict?moenet_native::gpu_rows():64;
+        cp.n_batch=cp.n_ubatch=tile;
         cp.n_threads=cp.n_threads_batch=threads;
         cp.offload_kqv=cp.op_offload=strict!=nullptr;
         const int drafts=strict?moenet_native::gpu_drafts():3;
@@ -788,15 +795,6 @@ int main(int argc,char **argv) {
             // computation path instead of switching fused CPU kernels.
             cp.flash_attn_type=LLAMA_FLASH_ATTN_TYPE_DISABLED;
         }
-        int depth=1;
-        if(const char *value=std::getenv("MOENET_PIPELINE")) {
-            const auto end=value+std::strlen(value);
-            const auto parsed=std::from_chars(value,end,depth);
-            require(parsed.ec==std::errc{} && parsed.ptr==end && value[0]!='0' &&
-                    depth>=1 && depth<=16,"MOENET_PIPELINE must be 1 to 16");
-        }
-        require(depth==1 || (argc==4 && std::getenv("MOENET_SEGMENTS") && std::getenv("MOENET_CHAIN")),
-                "pipelining requires the MTP chain");
         const bool return_head=moenet_returns_head();
         require(return_head==bool(std::getenv("MOENET_RETURN_HEAD")) && (!return_head || (strict && depth>1)),
                 "head return requires a pipelined strict GPU decoder");
@@ -867,6 +865,7 @@ int main(int argc,char **argv) {
                  <<",\"returnHead\":"<<(return_head?"true":"false")
                  <<",\"gpuGuard\":"<<(strict?1:0)
                  <<",\"pipeline\":"<<depth
+                 <<",\"prefillWindowRows\":"<<moenet_native::prefill_window_rows
                  <<",\"batchRows\":"<<cp.n_batch
                  <<",\"warmup\":"<<(warmup?"true":"false")
                  <<",\"warmupMs\":"<<warm_ms

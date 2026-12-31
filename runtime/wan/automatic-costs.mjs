@@ -22,12 +22,12 @@ function exposure(d,devices) {
 
 export function automaticHistory() {
   const recent=new Map();
-  const key=(scope,binding,d,phase)=>phaseIdentity(scope,binding,d)+'/'+phase;
+  const key=(scope,binding,d,phase)=>phaseIdentity(scope,binding,d,phase)+'/'+phase;
   function observe(scope,sites,{devices}) {
     const roster=sites.flatMap(({id,binding,devices})=>devices.map(d=>({d,binding:binding??id})));
     const exposed=devices.filter(d=>d.splits.length||d.helperOwners.length);
     if(!exposed.length) return;
-    for(const [phase,field,width] of [['gen','generation',scope.verifyRows],['prompt','prefill',scope.rows]]) {
+    for(const [phase,field,width] of [['gen','generation',scope.verifyRows],['prompt','prefill',scope.joinRows?0:scope.rows]]) {
       const controls=new Map(),rows=[];
       for(const d of exposed) {
         const card=roster[d.index],w=card.d.worker;
@@ -46,7 +46,10 @@ export function automaticHistory() {
       }
       for(const {d,card,points,batches,shape,keys,body} of rows) {
         const k=key(scope,card.binding,card.d,phase),old=recent.get(k);
-        const mean=fn=>Math.round(points.reduce((s,p,i)=>s+p.batches*fn(p,i),0)/batches);
+        // Match the physical GPU width before amortizing a single dispatch
+        // and the observed tail over the original wire frames.
+        const frames=points.reduce((s,p)=>s+(p.frames??p.batches),0);
+        const mean=fn=>Math.round(points.reduce((s,p,i)=>s+p.batches*fn(p,i),0)/frames);
         const fixedUs=mean(p=>1000*p.dispatchMs);
         const tailUs=d.tail&&keys.every(k=>controls.has(k))?
           mean((p,i)=>Math.max(0,body[i]-median(controls.get(keys[i])))):undefined;
@@ -90,7 +93,7 @@ function calibratedRoster(history,scope,sites,{expertPlan,head=true,single},norm
       // A solitary head measurement spreads the final work across all
       // layers. Subtracting the first price from the last would produce
       // a false zero once the configured layer curve replaces that rate.
-      if(point?.bundled||point?.headOnly&&!row.tail) return;
+      if(point?.bundled||point?.nativeOnly||point?.headOnly&&!row.tail) return;
       const measured=known?{fixedUs:known[fixed],tailUs:known[vector].at(-1)-known[vector][0]}:
         point??history.extras?.(scope,binding,d,phase);
       if(!measured||!valid(measured.fixedUs)) return;

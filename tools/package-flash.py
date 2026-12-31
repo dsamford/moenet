@@ -39,7 +39,7 @@ SOURCES = {
     # Only the public model geometry belongs here. Hardware and activation profiles stay local.
     "docs/resident-experts.md", "tools/nano-profile.json", "tools/resident-planner.mjs",
     "tools/resident-demand.mjs", "runtime/wan/resident-experts.mjs",
-    "runtime/wan/phase-costs.mjs", "runtime/wan/phase-samples.mjs", "runtime/wan/automatic-costs.mjs",
+    "runtime/wan/prefill-capacity.mjs", "runtime/wan/phase-costs.mjs", "runtime/wan/phase-samples.mjs", "runtime/wan/automatic-costs.mjs",
     "runtime/wan/nano-split.mjs", "runtime/wan/nano-split-layout.mjs", "runtime/wan/expert-pool.mjs",
   "runtime/wan/flash-pools.mjs", "runtime/wan/resident-exact.mjs", "tools/resident-exact.mjs",
   "tools/expert-place.mjs", "docs/expert-pools.md",

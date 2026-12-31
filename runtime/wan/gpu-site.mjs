@@ -37,7 +37,7 @@ async function blamed(worker,job) {
   catch(e) {throw blame(e,worker);}
 }
 
-async function localWorkers(manifest,site,dir,box,open,recorder,expertWarmup) {
+async function localWorkers(manifest,site,dir,box,open,recorder,expertWarmup,channel) {
   validateGroups(site.owners,site.profile);
   const local=boxOwners(site.owners,box);
   if(!local.length||!isDeepStrictEqual(local,site.workers)) throw Error('Wrong GPU workers for this site');
@@ -84,7 +84,7 @@ async function localWorkers(manifest,site,dir,box,open,recorder,expertWarmup) {
     async start() {
       // Shard verification and the peer handshake may take long enough for
       // local VRAM availability to change. Check before loading any worker.
-      await site.beforeLaunch?.();
+      const admitted=await site.beforeLaunch?.();
       // A worker sees only its own HIP cards. Prove which ones these are before it loads.
       const views=await Promise.all(local.map(async o=>{
         const native=site.natives?.[o.device],split=site.nanoSplits?.get(o.device);
@@ -98,6 +98,15 @@ async function localWorkers(manifest,site,dir,box,open,recorder,expertWarmup) {
       for(const [i,owner] of local.entries()) {
         const [model,secondModel,thirdModel]=paths[i];
         const more=layers?{layerFiles:paths[i]}:{secondModel,thirdModel};
+        if(channel?.prefill===1&&site.natives?.[owner.device]) {
+          // Use only this host's latest inventory. Its slack already excludes
+          // the runtime, decoder and split IPC reserves. Never trust a spare
+          // figure from the route, or infer one from a different local GPU.
+          const match=Array.isArray(admitted)?admitted.filter(g=>g.id===owner.device&&g.worker===owner.index):[];
+          more.prefill=1;
+          more.depth=channel.pipeline??owner.depth??1;
+          more.slackBytes=match.length===1?match[0].slackBytes:0;
+        }
         started.push({ms:performance.now(),freeBytes:freemem()});
         // No await between two launches, or close() could miss a worker.
         try {workers.push(open(owner,model,2,{...more,demand:local.length>1,...(site.natives?.[owner.device]&&{native:site.natives[owner.device],view:views[i]}),...(site.cards?.[owner.device]&&{card:site.cards[owner.device]}),...(tailPath&&owner===local.at(-1)&&{tailPath}),
@@ -203,7 +212,7 @@ export async function startGpuListener(manifest,site,dir,open=launch,channel) {
   // This machine's place in the chain. Only the last one owns the final layers
   // and the short reply.
   const box=site.box??1,last=box===lastBox(site.owners);
-  const pool=await localWorkers(manifest,site,dir,box,open,recorder,channel?.warmup);
+  const pool=await localWorkers(manifest,site,dir,box,open,recorder,channel?.warmup,channel);
   const {endpoint,owners}=site;
   const timeout=endpoint.timeoutMs,tail=last&&owners[0].returnHead===true;
   const mine=boxOwners(owners,box)[0];
@@ -580,7 +589,7 @@ function record(owners,profile) {
 // overlaps the local GPU, both directions of the link and the remote site. The
 // legacy hello covers depths up to 8. Deeper queues require an exact match.
 export async function connectGpuSite(manifest,site,dir,open=launch,channel,depth=1) {
-  pipelineDepth(depth);
+  pipelineDepth(depth,site.owners?.[0]?.rows??defaultRows);
   if(site.owners?.[0]?.returnHead&&depth<=1) throw Error('Head return requires pipelined GPU execution');
   const advertised=site.owners?.[0]?.depth??legacyPipeline;
   if((depth>legacyPipeline||advertised>legacyPipeline)&&depth!==advertised)
@@ -590,7 +599,7 @@ export async function connectGpuSite(manifest,site,dir,open=launch,channel,depth
   // One machine shares its fields with the channel, as it always did.
   const conns=channel?.peers??[{...channel,report:channel?.report?.peer===true}];
   if(conns.length!==boxes) throw Error('Expected one connection per GPU machine');
-  const pool=await localWorkers(manifest,site,dir,0,open,recorder,recorder?.options?.warmup);
+  const pool=await localWorkers(manifest,site,dir,0,open,recorder,recorder?.options?.warmup,channel);
   const timeout=endpoint.timeoutMs;
   const hello=gpuHello(manifest,owners);
   const direct=i=>owners[0].hops?.[i]==='direct';

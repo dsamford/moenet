@@ -1,0 +1,37 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import {mkdtemp,rm,writeFile} from 'node:fs/promises';
+import {tmpdir} from 'node:os';
+import {join} from 'node:path';
+import {decoderProgram} from '../runtime/wan/cuda-coordinator.mjs';
+import {checkPrefill,decoderPipelineLimit,openDecoder} from '../runtime/wan/decoder.mjs';
+
+test('decoder admission reads the selected executable and launch rechecks legacy builds',async t=>{
+  const flashBin=await mkdtemp(join(tmpdir(),'moenet-window-'));
+  t.after(()=>rm(flashBin,{recursive:true,force:true}));
+  const file=join(flashBin,decoderProgram());
+  assert.equal(await decoderPipelineLimit(8,{flashBin}),16);
+  await writeFile(file,'MOENET_PREFILL_WINDOW_1024');
+  for(const rows of [8,16])
+    assert.equal(await decoderPipelineLimit(rows,{flashBin}),1024/rows);
+  await assert.rejects(decoderPipelineLimit(32,{flashBin}),/rows/);
+  // The selected program was replaced after planning. Reject before spawning it.
+  await writeFile(file,'MOENET_PIPELINE');
+  assert.equal(await decoderPipelineLimit(16,{flashBin}),16);
+  const pipe=(process.platform==='win32'?'\\\\.\\pipe\\':'/tmp/')+'moenet-'+'a'.repeat(32);
+  const cluster={depth:64,bridge:{chain:true,pipe,key:'b'.repeat(32)}};
+  await assert.rejects(openDecoder('model',1,cluster,'mtp',{},4096,{
+    pipeline:64,rows:16,strictDevice:'Vulkan0',flashBin,returnHead:true
+  }),/extended prefill window/);
+});
+
+test('extended prefill requires native confirmation, leaving legacy windows usable',()=>{
+  for(const rows of [8,16]) {
+    const pipeline=1024/rows,ready={batchRows:rows,pipeline,warmup:true};
+    checkPrefill({...ready,pipeline:16},16,true,rows);
+    for(const prefillWindowRows of [undefined,512])
+      assert.throws(()=>checkPrefill({...ready,prefillWindowRows},pipeline,true,rows),/extended prefill window/);
+    checkPrefill({...ready,prefillWindowRows:1024},pipeline,true,rows);
+    assert.throws(()=>checkPrefill({...ready,pipeline:pipeline+1,prefillWindowRows:1024},pipeline+1,true,rows),/Pipeline depth/);
+  }
+});
