@@ -793,7 +793,7 @@ int main(int argc,char **argv) {
             const auto end=value+std::strlen(value);
             const auto parsed=std::from_chars(value,end,depth);
             require(parsed.ec==std::errc{} && parsed.ptr==end && value[0]!='0' &&
-                    depth>=1 && depth<=64,"MOENET_PIPELINE must be 1 to 64");
+                    depth>=1 && depth<=16,"MOENET_PIPELINE must be 1 to 16");
         }
         require(depth==1 || (argc==4 && std::getenv("MOENET_SEGMENTS") && std::getenv("MOENET_CHAIN")),
                 "pipelining requires the MTP chain");
