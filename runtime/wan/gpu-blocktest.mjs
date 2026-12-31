@@ -6,7 +6,7 @@ import {spawn} from 'node:child_process';
 import {existsSync} from 'node:fs';
 import {join} from 'node:path';
 import {gpuBin} from './gpu-bin.mjs';
-import {cardEnvironment,nativeEnvironment} from './gpu-env.mjs';
+import {cardEnvironment,closeSegment,nativeEnvironment} from './gpu-env.mjs';
 import {gpuModel,nativeExperts} from './gpu-model.mjs';
 import {fileHashes,libraryName,nativeVariables,nativeWorker} from './gpu-native.mjs';
 import {layerIndex} from './layer-files.mjs';
@@ -64,6 +64,7 @@ function frame(seq,block,pos,rows,data) {
 // Runs the steps in one worker process and returns its outputs.
 export async function runBlock({exe,args,env,block,limitMs,start=spawn}) {
   const child=start(exe,args,{env,stdio:'pipe',windowsHide:true});
+  const exited=new Promise(resolve=>{child.once('close',resolve);child.once('error',resolve);});
   let diag='',timer;
   child.stderr.on('data',b=>{diag=(diag+b).slice(-1000);});
   child.stdin.on('error',()=>{});
@@ -88,7 +89,11 @@ export async function runBlock({exe,args,env,block,limitMs,start=spawn}) {
     return outputs;
   } finally {
     clearTimeout(timer);
-    child.kill('SIGKILL');
+    // The end of its input lets the worker finish and free the card first. A driver that
+    // hangs can also keep a killed process from ending, so the wait has a limit.
+    await Promise.race([closeSegment(child,exited,2000,false),
+      new Promise(resolve=>{timer=setTimeout(resolve,8000);})]);
+    clearTimeout(timer);
   }
 }
 

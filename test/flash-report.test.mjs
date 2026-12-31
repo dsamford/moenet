@@ -1,12 +1,14 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {readFile} from 'node:fs/promises';
+import {gunzipSync} from 'node:zlib';
 import {flashCodec} from '../runtime/wan/flash-codec.mjs';
 import {flashPins} from '../runtime/wan/flash-expert-pins.mjs';
 import {flashAlpn} from '../runtime/wan/flash-enrolled.mjs';
 import {describeFlash} from '../runtime/wan/flash-report.mjs';
 import {flashAllocations,forwardFlashDecoder,runFlashSite} from '../runtime/wan/flash-runtime.mjs';
-import {RunRecorder} from '../runtime/wan/run-report.mjs';
+import {packParts,readParts,RunRecorder} from '../runtime/wan/run-report.mjs';
+import {combineParts,readReport} from '../tools/gpu-report.mjs';
 
 // Use the production report schema without sampling hardware or writing files.
 function recorder() {
@@ -76,4 +78,20 @@ test('moved expert memory is charged exactly once to the receiving GPU',()=>{
   assert.equal(part.gpus[0].moved.to,2);
   assert.deepEqual(part.gpus.map(g=>g.weightBytes+g.scratchBytes+g.stateBytes),allocated.map(d=>d.allocated));
   assert.doesNotMatch(JSON.stringify(part),/private-site/);
+  // Every split is listed, whatever chose the experts, and none with their numbers.
+  const set='d'.repeat(64),fixed={from:move.from,to:move.to,layer:2,experts:2,bytes:9};
+  const again=recorder();
+  describeFlash(again,{config:{},plan:{...plan,expertMoves:[{...fixed,ids:[4,457]},{...fixed,set,inexact:true}]},session:{},manifest:{},local,
+    workers:localCards,gpus:localCards,stages:stages.map(s=>({...s,memory:{...s.memory,peer:undefined}})),loadMs:[]});
+  const clean=again.finish('ok');
+  assert.deepEqual(clean.gpus[0].splits,[{to:2,layer:2,experts:2,bytes:9,kind:'list',sameKernel:true},{to:2,layer:2,experts:2,bytes:9,kind:'private',sameKernel:false}]);
+  // A legacy part or saved report can contain the digest. Accept its
+  // measurements but strip the identifier before sharing or saving again.
+  const legacy=structuredClone(clean);
+  legacy.gpus[0].splits[1].set=set;
+  const wire=packParts([legacy]);
+  assert.ok(!gunzipSync(wire).includes(set));
+  assert.deepEqual(readParts(wire,legacy).parts,[clean]);
+  const saved=combineParts([legacy]);
+  assert.deepEqual(readReport(JSON.stringify(saved)).sites[0].gpus[0].splits,clean.gpus[0].splits);
 });

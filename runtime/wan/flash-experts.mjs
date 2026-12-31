@@ -41,15 +41,18 @@ function exactRanges(plan,cards,owner,layer) {
   for(const m of plan.expertMoves) {
     const a=cards.get(m.from),b=cards.get(m.to);
     if(!a||!b||a===b||a.site!==m.site||b.site!==m.site||
-       !inRange(m.layer,a.firstLayer,a.lastLayer)||m.pool!==1||!plan.expertCostMs||
+       !inRange(m.layer,a.firstLayer,a.lastLayer)||m.pool!==1||(!plan.expertCostMs&&m.set===undefined)||
        !poolPair(a.worker,b.worker)||!flashPair(a,b,m.inexact)||!pciAddress(a.pci)||!pciAddress(b.pci)||
        pciAddress(a.pci)===pciAddress(b.pci)||m.firstExpert!==undefined||
-       !Array.isArray(m.ids)||m.ids.length!==m.experts||!inRange(m.experts,1,N-1)||
+       (m.set===undefined?!Array.isArray(m.ids)||m.ids.length!==m.experts:m.ids!==undefined||!/^[a-f0-9]{64}$/.test(m.set))||
+       !inRange(m.experts,1,N-1)||
        m.bytes!==m.experts*2*expertMatrixBytes)
       throw Error('Invalid exact Flash expert move');
-    if(!groups.has(m.layer)) groups.set(m.layer,{helpers:new Map(),taken:new Set()});
-    const {helpers,taken}=groups.get(m.layer);
-    if(helpers.has(m.to)) throw Error('Duplicate Flash expert helper');
+    if(!groups.has(m.layer)) groups.set(m.layer,{helpers:new Map(),taken:new Set(),sets:new Map()});
+    const {helpers,taken,sets}=groups.get(m.layer);
+    if(helpers.has(m.to)||sets.has(m.to)) throw Error('Duplicate Flash expert helper');
+    // A private set: everyone knows how many, only its machine knows which.
+    if(m.set!==undefined) {sets.set(m.to,m);continue;}
     let prev=-1;
     for(const id of m.ids) {
       if(!inRange(id,prev+1,N-1)||taken.has(id)) throw Error('Invalid or repeated Flash expert ID');
@@ -61,13 +64,20 @@ function exactRanges(plan,cards,owner,layer) {
   }
   const assigned=groups.get(layer);
   if(!assigned) return;
-  const {helpers,taken}=assigned;
+  const {helpers,taken,sets}=assigned;
+  if(sets.size) {
+    const away=[...sets.values()].reduce((n,m)=>n+m.experts,0);
+    if(helpers.size||away>=N) throw Error('Invalid private Flash expert sets');
+    return [[owner.id,null,N-away],...Array.from(sets.values(),m=>[m.to,m.set,m.experts])].map(([device,set,experts])=>
+      ({device,layer,set,experts,matrixBytes:expertMatrixBytes*experts}));
+  }
   const kept=Array.from({length:N},(_,i)=>i).filter(id=>!taken.has(id));
   return [[owner.id,kept],...helpers].map(([device,ids])=>({device,layer,ids:Object.freeze([...ids]),
     experts:ids.length,matrixBytes:expertMatrixBytes*ids.length}));
 }
 
 function includesExpert(range,id) {
+  if(range.set!==undefined) throw Error('The expert numbers of a private set are missing');
   return range.ids?range.ids.includes(id):inRange(id,range.firstExpert,range.firstExpert+range.experts-1);
 }
 
@@ -89,7 +99,7 @@ export function expertRanges(plan,layer) {
   }
   if(start!==flashPins.layers.length+1) throw Error('Incomplete Flash layer coverage');
   const owner=plan.devices.find(d=>d.lastLayer>=layer);
-  const exact=plan.expertMoves?.some(m=>m.ids!==undefined);
+  const exact=plan.expertMoves?.some(m=>m.ids!==undefined||m.set!==undefined);
   if(exact) {
     const ranges=exactRanges(plan,cards,owner,layer);
     if(ranges) return ranges;
@@ -131,7 +141,7 @@ export function flashMoveEnv(plan,device,workers) {
   expertRanges(plan,card.firstLayer); // validate all moves, not just this pair
   const move=plan.expertMoves?.find(m=>m.from===device||m.to===device);
   if(!move) return {};
-  if(move.ids) {
+  if(move.ids||move.set!==undefined) {
     if(plan.expertMoves.some(m=>m.from===device)) throw Error('Exact Flash moves require native pool admission');
     return {}; // Only the owner opens this card's incoming pool.
   }
@@ -194,6 +204,7 @@ export async function openFlashExperts({dir,manifest,plan,layer,device,signal}) 
   const expected=checkFlashManifest(manifest).layers[layer-1].sha256;
   const range=expertRanges(plan,layer).find(r=>r.device===device);
   if(!range) throw Error('No Flash experts assigned to this device');
+  if(range.set!==undefined) throw Error('This loader cannot read a private Flash expert set');
   const fd=await open(join(dir,p.file),'r');
   try {
     const info=await fd.stat();

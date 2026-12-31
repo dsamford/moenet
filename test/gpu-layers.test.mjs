@@ -23,6 +23,7 @@ import {reader,workerArguments} from '../runtime/wan/transport.mjs';
 import {fetchLayers,layersMain,splitLayers,verifyLayers} from '../tools/gpu-layers.mjs';
 import {chooseGpuLayout,gpuPlan,gpuStageCosts,siteConfig} from '../tools/gpu-plan.mjs';
 import {control,joinServer,startServer} from '../tools/gpu-registration.mjs';
+import {privateSet} from '../runtime/wan/private-experts.mjs';
 
 process.env.MOENET_GPU_TIMING='0';
 const sha=x=>createHash('sha256').update(x).digest('hex');
@@ -473,11 +474,13 @@ async function lab(t,{devices='Vulkan0,Vulkan1,Vulkan2',held=all,server:options=
   await files(source,profile,held);
   if(segmentSet) await writeFile(join(source,'manifest.json'),'{}');
   const cache=async cfg=>({held:await heldLayers(cfg.dir,cfg.profile),verifyMs:1,reusedBytes:0,fullCache:false,async recheck(){}});
-  const server=await startServer({state,bind:host,port,profile,'model-dir':source,...options},{log(){},probe:measure(32*2**30),prepareLayers:cache,prepare:deny('prepare'),
+  const start=more=>startServer({state,bind:host,port,profile,'model-dir':source,...options,...more},{log(){},probe:measure(32*2**30),prepareLayers:cache,prepare:deny('prepare'),
     sendFiles:async(_s,_r,_d,_v,_p,o)=>{sent.push(['segments',o]);return {transferredBytes:0,reusedBytes:0};},
     async sendLayer(socket,read,dir,o) {sent.push(['layers',o.parts,o.tail]);await send(socket,Buffer.from([o.parts.length,...o.parts]));return {transferredBytes:o.parts.length,reusedBytes:0};},
     async run(args,c) {runs.push(['coordinator',c.layerFiles,c.windowsWorkers,c.layerCounts]);}});
+  let server=await start();
   t.after(()=>server.close());
+  const restart=async more=>{await server.close();server=await start(more);};
   const hooks={log(){},probe:measure(32*2**30),prepareLayers:cache,prepare:deny('prepare'),
     receiveFiles:async()=>({transferredBytes:0,reusedBytes:0}),
     async receiveLayer(socket,read,dir) {
@@ -498,7 +501,7 @@ async function lab(t,{devices='Vulkan0,Vulkan1,Vulkan2',held=all,server:options=
     }
     await job;
   }
-  return {root,state,sent,runs,source,enroll,join:join1,status};
+  return {root,state,sent,runs,source,enroll,join:join1,status,restart};
 }
 
 test('a new worker with three cards gets exactly its assigned layers, then only what it lacks',async t=>{
@@ -588,6 +591,86 @@ for(const exact of [false,true]) test(exact?'Nano registration negotiates an exa
     for(let i=0;(await l.status())[0].status!=='offline';i++) {assert.ok(i<300);await pause(20);}
   }
   assert.equal(l.sent.length,1,'reconnecting should reuse the cached files');
+});
+
+// The route names the worker by its code, so the coordinator starts again after enrollment.
+test('Nano registration passes digests of private sets on, and never runs without them',async t=>{
+  const before=['MOENET_EXPERT_OVERLAP'].map(k=>[k,process.env[k]]);
+  t.after(()=>before.forEach(([k,v])=>{if(v===undefined) delete process.env[k];else process.env[k]=v;}));
+  const l=await lab(t,{devices:'Vulkan0,Vulkan1'}),id=await l.enroll('pair',{layers:'1-28'}),file=join(l.root,'route.json');
+  const modelSha256=gpuModel(profile).sha256,ids=[3,8,42,511],set=privateSet('5c'.repeat(32),modelSha256,14,ids);
+  const move={from:'Vulkan0',to:'Vulkan1',layer:14,experts:4,set};
+  await writeFile(file,JSON.stringify({version:1,modelSha256,inexact:true,layers:[['coordinator/Vulkan0',10],[id+'/Vulkan0',9],[id+'/Vulkan1',9]],moves:[{site:id,...move}]}));
+  await assert.rejects(startServer({state:join(l.root,'x'),bind:host,port:await freePort(),profile,'model-dir':l.source,'private-experts':join(l.root,'none')},{log(){}}),/Cannot read --private-experts/);
+  await l.restart({'private-experts':file});
+  let received;
+  const worker=(change={})=>l.join('pair',{'allow-inference':true,'cache-only':true,backend:'native'},{
+    resolveLocal:async cfg=>cfg.linuxDevices.map((id,index)=>({id,path:'matrix',experts:'int8',driver:'test',pci:'0000:0'+(index+1)+':00.0',
+      sha256:{worker:'b'.repeat(64),library:'c'.repeat(64)},index:0,backend:index?'sycl':'cuda',arch:index?'B60':'sm_120',expertPoolV1:true,expertAdmissionV2:true,...change})),
+    testLocal:async workers=>workers,time:async()=>({ms8:1,ms16:1.5}),marks:async()=>undefined,async run(_args,channel) {received=channel;}});
+  // Without the pools it could only run some other placement.
+  process.env.MOENET_EXPERT_OVERLAP='0';
+  await assert.rejects(limit(worker(),deadline),/needs a worker that knows private sets/);
+  process.env.MOENET_EXPERT_OVERLAP='1';
+  await assert.rejects(limit(worker({expertAdmissionV2:false}),deadline),/needs a worker that knows private sets/);
+  const job=worker();
+  job.catch(()=>{});
+  for(let i=0;(await l.status())[0].status!=='ready';i++) {
+    assert.ok(i<300,'worker failed to reach ready');
+    await Promise.race([pause(20),job.then(()=>assert.fail('worker ended before placement'))]);
+  }
+  await assert.rejects(control(l.state,{command:'run',without:[id],tokens:16384,out:join(l.root,'n.json')}),/route is for machine/);
+  await control(l.state,{command:'run',id,tokens:16384,out:join(l.root,'run.json')});
+  await limit(job,deadline);
+  assert.deepEqual(received.layerCounts,[10,9,9]);
+  assert.deepEqual(received.nanoSplit,{version:3,modelSha256,moves:[{...move,inexact:true}]});
+});
+
+for(const count of [1,2]) test('automatic private Nano placement over '+(count+1)+' registered sites',async t=>{
+  const before=process.env.MOENET_EXPERT_OVERLAP;
+  t.after(()=>{if(before===undefined) delete process.env.MOENET_EXPERT_OVERLAP;else process.env.MOENET_EXPERT_OVERLAP=before;});
+  process.env.MOENET_EXPERT_OVERLAP='1';
+  const l=await lab(t,{devices:'Vulkan0,Vulkan1'}),peers=[];
+  for(let i=0;i<count;i++) peers.push({id:await l.enroll('box'+i,{layers:'1-28'}),name:'box'+i});
+  await l.restart({'private-placement':'exact','layer-ms':'Vulkan0=1:1'});
+  const jobs=peers.map(p=>l.join(p.name,{'allow-inference':true,'cache-only':true,backend:'native'},{
+    resolveLocal:async cfg=>cfg.linuxDevices.map((id,index)=>({id,path:'matrix',experts:'int8',driver:'test',pci:'0000:0'+(index+1)+':00.0',
+      sha256:{worker:'b'.repeat(64),library:'c'.repeat(64)},index,backend:'hip',arch:'gfx1201',expertPoolV1:true,expertAdmissionV2:true})),
+    testLocal:async workers=>workers,time:async()=>({ms8:1,ms16:1}),marks:async()=>undefined,
+    privateSource:{MOENET_EXPERT_PRIVATE_PRICES:'local',MOENET_EXPERT_PRIVATE:'only-here'},
+    privatePricer({id,manifestSha256},{model}) {
+      assert.equal(id,p.id);
+      assert.equal(model,'nano');
+      p.asks=0;
+      return {answer(q) {
+        p.asks++;
+        assert.equal(q.modelSha256,manifestSha256);
+        assert.ok(!p.started);
+        return {version:1,modelSha256:manifestSha256,shapes:[{phase:'verify',rows:5,share:1},{phase:'prefill',rows:16,share:1}],
+          whole:q.cards.map(card=>({card,us:Array.from({length:28},()=>[1000,1000])})),
+          splits:q.splits.map(s=>s.from==='Vulkan0'&&s.helpers.length===1&&s.helpers[0][1]===64?
+            {sets:[s.layer.toString(16).padStart(64,'0')],us:[[100,80,50],[150,100,90]]}:null)};
+      },keep(moves,file) {assert.equal(file,'only-here');p.kept=moves;}};
+    },
+    async run(_args,channel) {p.started=true;p.received=channel.nanoSplit;}
+  }));
+  for(const j of jobs) j.catch(()=>{});
+  for(let i=0;!(await l.status()).every(p=>p.status==='ready');i++) {
+    assert.ok(i<300,'worker failed to reach ready');
+    await Promise.race([pause(20),...jobs]);
+  }
+  const ids=peers.map(p=>p.id);
+  await control(l.state,{command:'run',...(count===1?{id:ids[0]}:{with:ids}),tokens:16384,out:join(l.root,'run.json')});
+  await limit(Promise.all(jobs),deadline);
+  assert.ok(peers.some(p=>p.received));
+  for(const p of peers) {
+    assert.ok(p.started&&p.asks>0);
+    if(p.received) {
+      assert.equal(p.received.version,3);
+      assert.deepEqual(p.kept,p.received.moves.map(m=>({...m,site:p.id})));
+      assert.ok(p.kept.every(m=>m.set&&m.experts===64&&!m.ids));
+    }
+  }
 });
 
 test('a box with seven worker cards registers, is placed and starts without a transfer',async t=>{

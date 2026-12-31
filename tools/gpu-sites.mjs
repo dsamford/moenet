@@ -36,7 +36,7 @@ import {RunReporter} from './gpu-report.mjs';
 import {RunSampler,sampledCards} from '../runtime/wan/run-sampler.mjs';
 import {reportRounds} from '../runtime/wan/run-report.mjs';
 import {gpuTimingEnabled} from '../runtime/wan/gpu-env.mjs';
-import {bindNanoSplits,nanoMargin,publicNanoPlacement} from '../runtime/wan/nano-split.mjs';
+import {bindNanoSplits,nanoMargin,nanoReportSplits,publicNanoPlacement} from '../runtime/wan/nano-split.mjs';
 import {pciAddress} from '../runtime/wan/gpu-memory.mjs';
 import {routed} from '../runtime/wan/network.mjs';
 
@@ -412,6 +412,7 @@ export async function runSite(values,channel,replaced) {
   const coordinator=!channel.report.join;
   const {chain}=channel;
   const recorder=channel.recorder=new RunReporter({...(chain&&{sites:chain.boxes.length+1}),dir:channel.report.dir,version:channel.report.version,peer:channel.report.peer,
+    onPhaseSample:coordinator?channel.report.onPhaseSample:undefined,
     slots:channel.report.slots,site:coordinator?0:chain?.box??1,role:coordinator?'coordinator':'worker'});
   recorder.timing=gpuTimingEnabled();
   recorder.begin('setup');
@@ -494,7 +495,8 @@ async function siteRun(values,channel,recorder,use) {
       const budget=plan.sites[config.site].gpus.find(b=>b.index===g.worker);
       return [g.worker,nanoSegmentLimit(plan,budget,site.natives[g.id],returnHead,g.budgetBytes)];
     }));
-    for(const g of localGpuAtLaunch) recorder?.gpu(g.worker,{freeAtLaunchBytes:g.freeBytes});
+    for(const g of localGpuAtLaunch) recorder?.gpu(g.worker,{freeAtLaunchBytes:g.freeBytes,
+      ...(site.nanoSplits?.has(g.id)&&{splits:nanoReportSplits(channel.nanoSplit,site.nanoSplits,g.id)})});
     console.error(JSON.stringify({site:config.site,gpu:localGpuAtLaunch,preLaunch:'passed'}));
   };
   let listener,route,hub,decoder,ending;

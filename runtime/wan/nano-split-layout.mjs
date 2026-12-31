@@ -36,7 +36,7 @@ export function nanoFixedCosts(cards,plan,reserved=0,partial=false) {
 // Build exactly the card table being launched. Re-credit only margins
 // already held back by the outer planner. The allocator charges the full
 // physical margin on every participant, regardless of its partner count.
-function exactPlacement(devices,layerCounts,plan,reserved) {
+function exactPlacement(devices,layerCounts,plan,reserved,diagnostics=false) {
   let start=0;
   const cards=devices.map((d,i)=>{
     const firstLayer=start+1;
@@ -44,7 +44,7 @@ function exactPlacement(devices,layerCounts,plan,reserved) {
     const held=nanoMargin+nanoIpcBytes-reserve(reserved,i);
     return {...d,firstLayer,lastLayer:start,spareBytes:d.budgetBytes-d.estimatedVramBytes+held};
   });
-  const result=exactLayout({model:'nano',plan,cards});
+  const result=exactLayout({model:'nano',plan,cards,diagnostics});
   if(!result?.fits) return;
   const adjusted=devices.map((d,i)=>{
     const ipcBytes=result.ipc[i],estimatedVramBytes=d.estimatedVramBytes+result.deltas[i]+ipcBytes;
@@ -173,9 +173,11 @@ function match(slots,stages,previous,retain) {
 // adjusted plan. retain revalidates the exact incumbent for hysteresis.
 export function nanoSplits({devices,layerCounts,stages,previous,retain=false,reserved=0}) {
   if(stages.plan?.exact) {
-    const result=exactPlacement(devices,layerCounts,stages.plan,reserved);
+    const result=exactPlacement(devices,layerCounts,stages.plan,reserved,!stages.plan.exact.fixed.length);
     if(!result||retain&&!isDeepStrictEqual(previous?.expertMoves??[],result.moves)) return;
+    const {hipDiagnostics}=result.charge;
     return {devices:result.devices,...residentPrices(stages,layerCounts,result.charge),
+      ...(hipDiagnostics?.blockedOwners&&{hipDiagnostics}),
       ...(result.moves.length&&{expertMoves:result.moves})};
   }
   const groups=new Map(),expertCostMs=stages.costs(layerCounts),expertMoves=[];

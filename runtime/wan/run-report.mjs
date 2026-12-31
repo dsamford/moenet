@@ -168,7 +168,9 @@ const gpu=object({index:need(int(64)),device:match(/^(Vulkan\d{1,3}|CPU)$/),name
   // Flash decoder with its draft model. A moved suffix on either model is
   // described on its owner, and charged to the card that holds it.
   // `handoff` is how batches reach this worker: from its parent, or from the worker before.
-  handoff:oneOf('pipe','shared'),decoderBytes:int(),moved:object({to:int(64),layer:int(64),firstExpert:int(4096),weightBytes:int(),scratchBytes:int()})});
+  handoff:oneOf('pipe','shared'),decoderBytes:int(),moved:object({to:int(64),layer:int(64),firstExpert:int(4096),weightBytes:int(),scratchBytes:int()}),
+  // Drop private set digests too, including those from older peers or files.
+  splits:list(object({to:int(64),layer:int(64),experts:int(511),bytes:int(),kind:word,sameKernel:flag}),256)});
 // The large tables. One bad value costs its own table, never the whole part.
 const tables={
   batches:{names:batchColumns,read:table(batchColumns,maxBatches),check(b) {

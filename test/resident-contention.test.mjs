@@ -4,6 +4,11 @@ import {routed} from '../runtime/wan/network.mjs';
 import {flashRouted} from '../runtime/wan/flash-model.mjs';
 import {compileResidentPlan} from '../tools/resident-planner.mjs';
 import {exactExpertBytes,exactLayout} from '../runtime/wan/resident-exact.mjs';
+import {residentStages} from '../runtime/wan/resident-experts.mjs';
+import {nanoSplits} from '../runtime/wan/nano-split-layout.mjs';
+import {planFlashDistributed} from '../runtime/wan/flash-placement.mjs';
+import {flashSession} from '../runtime/wan/flash-chain.mjs';
+import lab from './fixtures/automatic-lab.json' with {type:'json'};
 
 const modelSha256='a'.repeat(64),site='lab',rows=8,count=512,phase='prefill';
 const id=i=>'Vulkan'+i;
@@ -50,6 +55,17 @@ function layout(model,baseByDevice,edges,{fixed,shortOwner,backend='hip',spare={
 }
 
 for(const model of ['nano','flash']) {
+  test(model+' limits distinct HIP owners where the paused helper measurement shows contention',t=>{
+    const {rows,withLibraryChange:[,one,twoLayers,twoOwners]}=lab.amd.pausedHelper[model];
+    const penaltyUs=Math.round((twoOwners-one)*1000);
+    t.diagnostic(rows+' rows, second owner adds '+penaltyUs+' us to the helper’s own layer');
+    assert.ok(penaltyUs>0 && twoOwners>twoLayers);
+    // Even a helper with room to spare should avoid the second owner
+    // when another GPU can accept its work. The times are evidence for
+    // the policy, never a correction applied to a different GPU.
+    const r=layout(model,[twoOwners,twoOwners,one,one],[[0,2],[1,2],[1,3,5]]);
+    assert.deepEqual(r.moves.map(m=>m.to),[id(2),id(3)]);
+  });
   test(model+' avoids a second HIP owner even with idle service capacity and preserves other backends',()=>{
     const edges=[[0,2],[1,2]];
     const r=layout(model,[.5,.5,0],edges);
@@ -102,6 +118,55 @@ for(const model of ['nano','flash']) {
       {blockedOwners:0,bestSingleSavingUs:0});
   });
 
+  test(model+' reports a skipped HIP share only if it still fits the final prefill headroom',()=>{
+    // Owner 1 could save time at the original 400 us peak, but the cut
+    // tested last (3 -> 4) lowers that to 306 us. GPU 2 already serves
+    // 300 us and even the smallest additional share would exceed 306.
+    const r=layout(model,[.1,.1,0,.2,0],[[0,2],[1,2],[3,4]],{diagnostics:true});
+    assert.deepEqual(r.moves.map(m=>[m.from,m.to]),[[id(0),id(2)],[id(3),id(4)]]);
+    assert.deepEqual(r.hipDiagnostics,{blockedOwners:0,bestSingleSavingUs:0});
+  });
+
+  test(model+' exposes a blocked HIP share on the selected layout only, outside the route',()=>{
+    // Two independent owners each have one 100 us saving available.
+    // Both fit the same helper, but the device queue policy allows one.
+    const width=model==='nano'?7:9,layerCounts=Array(4).fill(width);
+    const devices=[0,0,1,2].map((index,i)=>({site:i?site:'win',id:id(index),nanoSplit:true,
+      freeBytes:128*2**30,budgetBytes:128*2**30,estimatedVramBytes:64*2**30,pci:'0000:0'+(index+1)+':00.0',
+      worker:{backend:'hip',arch:'gfx1201',path:'matrix',experts:'int8',expertIpc:true,expertPoolV1:true}}));
+    const cards=devices.map(({site,id},i)=>({site,id,baseMs:i===3?.7:.8,
+      memoryGBps:exactExpertBytes(model)/20000,computeTops:50}));
+    const links=[0,1].map(i=>({site,from:id(i),to:id(2),latencyUs:0,bandwidthGBps:1e6,split:true}));
+    const exact={maxExperts:256,layers:[width+1,2*width+1]};
+    const expertPlan=compileResidentPlan(model,{modelSha256,cards,links,exact},[profile(model,true,2*width+1)]);
+    const sites=[{id:'win',devices:devices.slice(0,1)},{id:site,devices:devices.slice(1)}];
+    const place=()=>model==='nano'?nanoSplits({devices,layerCounts,stages:residentStages(expertPlan,devices,model)}):
+      planFlashDistributed({sites,expertPlan});
+    const plan=place();
+    assert.deepEqual(plan.hipDiagnostics,{blockedOwners:1,bestSingleSavingUs:100});
+    assert.equal(plan.expertMoves.length,1);
+    assert.deepEqual(plan.expertCostMs.slice(0,3),[width,width-.1,width]);
+    assert.deepEqual(plan.expertServiceMs.slice(0,3),[width,width-.1,width]);
+    assert.ok(!('hipDiagnostics' in expertPlan));
+    assert.ok(!('hipDiagnostics' in plan.expertMoves[0]));
+    if(model==='flash') {
+      const options={manifestSha256:modelSha256,epoch:1};
+      const {hipDiagnostics,...plain}=plan;
+      assert.deepEqual(flashSession(plan,options),flashSession(plain,options));
+    }
+    // Accounting for tail work at prefill width alone fills the helper.
+    // A split that still looks profitable at verification width no
+    // longer fits, and the HIP owner limit is not what blocked it.
+    const last=expertPlan.cards.at(-1);
+    last.prefillUs=[...last.us];
+    last.prefillUs[last.us.length-1]+=100*width-1; // leave 1 us for the handoff
+    const busy=place();
+    assert.equal(busy.expertMoves?.length??0,0);
+    assert.equal(busy.hipDiagnostics,undefined);
+    assert.equal(busy.expertCostMs[1],width);
+    assert.equal(busy.expertPrefillMs.at(-1),width);
+  });
+
   test(model+' combines incoming and retained work when a helper itself delegates',()=>{
     const r=layout(model,[0,0,0],[[0,1],[1,2]],{fixed:[move(0,1,128,4),move(1,2,256,6)]});
     // GPU 1 takes four experts from GPU 0, delegates six of its own and
@@ -124,6 +189,26 @@ for(const model of ['nano','flash']) {
     const r=layout(model,[.1,.1,0,0],[[0,2],[1,2],[1,3,2]]);
     assert.deepEqual(r.moves.map(m=>[m.from,m.to,m.experts]),[[id(0),id(2),256],[id(1),id(3),256]]);
     assert.deepEqual(r.serviceDeltaUs,[-100,-100,100,100]);
+  });
+
+  test(model+' protects prefill gains from a later owner competing for the same helper',()=>{
+    // The first split brings the peak down from 400 to 306 us. Charging
+    // both owners to GPU 2 would bring it back to 400. GPU 3 saves the
+    // bottleneck for only one extra microsecond of generation work.
+    const r=layout(model,[.2,.1,0,0],[[0,2],[1,2],[1,3,2]],{backend:'cuda'});
+    assert.deepEqual(r.moves.map(m=>[m.from,m.to,m.experts]),[[id(0),id(2),256],[id(1),id(3),256]]);
+    assert.deepEqual(r.serviceDeltaUs,[-100,-100,100,100]);
+    assert.deepEqual(r.costUs,[-94,-93,0,0]);
+  });
+
+  test(model+' breaks equal generation prices by remaining prefill capacity',()=>{
+    // A different card keeps the global peak high enough for either
+    // helper. Prefer the helper with no competing owner in either order.
+    for(const edges of [[[1,2],[1,3]],[[1,3],[1,2]]]) {
+      const r=layout(model,[.1,.1,0,0,.3],[[0,2],...edges],{backend:'cuda'});
+      assert.deepEqual(r.moves.map(m=>m.to),[id(2),id(3)]);
+      assert.deepEqual(r.serviceDeltaUs,[-100,-100,100,100,0]);
+    }
   });
 
   test(model+' skips an optional split that would overload a full helper',()=>{

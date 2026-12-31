@@ -12,7 +12,7 @@ import {residentDemand} from './resident-demand.mjs';
 import {compileExact,selectExact} from './resident-exact.mjs';
 import {phaseWeights} from '../runtime/wan/resident-exact.mjs';
 import {poolPair} from '../runtime/wan/expert-pool.mjs';
-import {fitsResidentFrame,priceCardLimit,validResidentUs,validateExpertPlan} from '../runtime/wan/resident-experts.mjs';
+import {fitsResidentFrame,priceCardLimit,validResidentUs,validateExpertPlan,validateLocalPrices} from '../runtime/wan/resident-experts.mjs';
 
 function check(ok,what) {
   if(!ok) throw Error('Invalid resident expert '+what);
@@ -65,6 +65,15 @@ function workload(demand,minimum) {
 }
 
 export function compileResidentPlan(model,settings,profiles,reference=[],poolSplits,byRows) {
+  return compile(model,settings,profiles,reference,poolSplits,byRows,validateExpertPlan);
+}
+
+// A private pricer answers bounded questions, never sends this table.
+export function compileOwnerPrices(model,settings,profiles,reference) {
+  return compile(model,settings,profiles,reference,undefined,undefined,validateLocalPrices);
+}
+
+function compile(model,settings,profiles,reference,poolSplits,byRows,validate) {
   check(['flash','nano'].includes(model)&&keys(settings,['modelSha256','profiles','cards','links','minBatches','exact','inexact'])&&
     (settings.inexact===undefined||typeof settings.inexact==='boolean'),'settings');
   const {cards,links=[],modelSha256,minBatches=20}=settings;
@@ -91,7 +100,7 @@ export function compileResidentPlan(model,settings,profiles,reference=[],poolSpl
     reference.splice(0,reference.length,...primary.reference);
     return primary.plan;
   }
-  return validateExpertPlan(plan,model,modelSha256);
+  return validate(plan,model,modelSha256);
 }
 
 function compilePrices(model,settings,profiles,demand,reference,poolSplits) {

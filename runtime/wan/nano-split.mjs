@@ -6,6 +6,8 @@ import {pciAddress} from './gpu-memory.mjs';
 import {routed} from './network.mjs';
 import {mixedKernel,poolAllowed,poolMove,poolPair,poolWorker} from './expert-pool.mjs';
 import {exactPoolEnv,parsePoolMemory} from './flash-pools.mjs';
+import {localMoves} from './private-experts.mjs';
+
 // The variable that tells the owner's worker about its helper.
 export const nanoMove=split=>split?.move?{[split.pool?'MNB_EXPERT_POOL_MOVE':'MNB_HIP_EXPERT_MOVE']:split.move}:{};
 
@@ -39,8 +41,8 @@ export function offersNanoExact(worker,source=process.env) {
 // Keep workload-derived ID sets out of reports and ordinary coordinator
 // logs. The exact assignment is only for that host's control channel.
 export function publicNanoPlacement(plan) {
-  if(!plan?.expertMoves?.some(m=>m.ids)) return plan;
-  return {...plan,expertMoves:plan.expertMoves.map(({ids,...m})=>m)};
+  if(!plan?.expertMoves?.some(m=>m.ids||m.set)) return plan;
+  return {...plan,expertMoves:plan.expertMoves.map(({ids,set,...m})=>m)};
 }
 
 // One scoped envelope for one host, even when several hosts have Vulkan0.
@@ -49,12 +51,12 @@ export function nanoAssignment(placement,site,profile) {
   const local=placement.expertMoves?.filter(m=>m.site===site);
   if(!local?.length) return {};
   if(!nativeExperts(profile)) throw Error('Nano splits need MXFP4');
-  const exact=Array.isArray(local[0].ids);
-  const moves=local.map(({from,to,layer,firstExpert,ids,inexact})=>{
-    requireSplit(Array.isArray(ids)===exact);
-    return {from,to,layer,...(exact?{ids}:{firstExpert}),...(inexact===true&&{inexact:true})};
+  const exact=Array.isArray(local[0].ids),hidden=local[0].set!==undefined;
+  const moves=local.map(({from,to,layer,firstExpert,ids,inexact,experts,set})=>{
+    requireSplit(Array.isArray(ids)===exact&&(set!==undefined)===hidden&&!(exact&&hidden));
+    return {from,to,layer,...(hidden?{experts,set}:exact?{ids}:{firstExpert}),...(inexact===true&&{inexact:true})};
   });
-  return {nanoSplit:{version:exact?2:1,modelSha256:gpuModel(profile).sha256,moves}};
+  return {nanoSplit:{version:hidden?3:exact?2:1,modelSha256:gpuModel(profile).sha256,moves}};
 }
 
 function requireSplit(ok) {
@@ -65,8 +67,8 @@ function only(value,names) {
     Object.keys(value).length===names.length&&names.every(n=>Object.hasOwn(value,n));
 }
 
-function validMove(m,last) {
-  return only(m,['from','to','layer',last,...(m?.inexact===true?['inexact']:[])]);
+function validMove(m,...last) {
+  return only(m,['from','to','layer',...last,...(m?.inexact===true?['inexact']:[])]);
 }
 
 // Version 2 names logical expert IDs only. Build the admission and the
@@ -138,10 +140,10 @@ export function bindNanoSplits(plan,site,role,assignment,source=process.env) {
   if(assignment===undefined) return;
   const local=plan.sites[role],byDevice=new Map(site.workers.map(w=>[w.device,w]));
   requireSplit(plan.layout==='layer-files'&&nativeExperts(plan.profile)&&
-    only(assignment,['version','modelSha256','moves'])&&[1,2].includes(assignment.version)&&
+    only(assignment,['version','modelSha256','moves'])&&[1,2,3].includes(assignment.version)&&
     assignment.modelSha256===plan.modelSha256&&assignment.modelSha256===gpuModel(site.profile).sha256&&
     Array.isArray(assignment.moves)&&assignment.moves.length>0&&
-    (assignment.version===2?assignment.moves.length<=routed.length*(byDevice.size-1):assignment.moves.length*2<=byDevice.size));
+    (assignment.version!==1?assignment.moves.length<=routed.length*(byDevice.size-1):assignment.moves.length*2<=byDevice.size));
   const seen=new Set(),bindings=new Map();
   function resolve(id) {
     const owner=byDevice.get(id),worker=site.natives?.[id];
@@ -155,6 +157,14 @@ export function bindNanoSplits(plan,site,role,assignment,source=process.env) {
     return {id,site:role,nanoSplit:true,owner,worker,budget};
   }
   if(assignment.version===2) return bindExact(plan,site,role,assignment.moves,resolve,source);
+  // Version 3 names digests. The numbers come from this machine's own list, and from
+  // here on it is the same as version 2, with every check of it.
+  if(assignment.version===3) {
+    requireSplit(assignment.moves.every(m=>validMove(m,'experts','set')));
+    const own=assignment.moves.map(({experts,...m})=>({...m,experts,site:role}));
+    const {expertMoves}=localMoves({expertMoves:own},role,'nano',plan.modelSha256,{source});
+    return bindExact(plan,site,role,expertMoves.map(({site:_s,experts:_n,...m})=>m),resolve,source);
+  }
   for(const m of assignment.moves) {
     requireSplit(validMove(m,'firstExpert'));
     const a=resolve(m.from),b=resolve(m.to);
@@ -183,6 +193,17 @@ export function bindNanoSplits(plan,site,role,assignment,source=process.env) {
     bindings.set(b.id,{index:b.owner.index});
   }
   return bindings;
+}
+
+// Every split of one owner for the run report, whatever chose the experts.
+export function nanoReportSplits(assignment,bindings,device) {
+  return assignment.moves.filter(m=>m.from===device).map(({to,layer,ids,experts,firstExpert,set,inexact})=>{
+    const n=ids?.length??experts??512-firstExpert;
+    // The whole chain receives this report. Only the private assignment
+    // needs the stable digest that identifies this set across requests.
+    return {to:bindings.get(to).index,layer,experts:n,bytes:n*nanoExpertBytes,kind:set!==undefined?'private':ids?'list':'suffix',
+      sameKernel:inexact!==true};
+  });
 }
 
 // MOENET_GPU_MEMORY is emitted last on stderr. Wait for it even when stdout

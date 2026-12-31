@@ -295,8 +295,8 @@ test('Flash expert maps negotiate '+mode,{timeout:15000},async t=>{
   const get=socket=>queues.get(socket).length?queues.get(socket).shift():new Promise(resolve=>waiting.set(socket,resolve));
   const put=async(socket,message)=>{
     const to=socket===a?b:a,data=JSON.parse(JSON.stringify(message));
-    if(data.offer) assert.equal(data.exact,3);
-    if(data.offer&&mode==='prior-planner') data.exact=1;
+    if(data.offer) assert.equal(data.exact,4);
+    if(data.offer&&mode==='prior-planner') data.exact=3;
     if(data.offer&&['v2-offer','strict-v2'].includes(mode)) data.exact=2;
     if(data.op==='refresh'&&mode==='v2-refresh') data.exact=2;
     if(data.op==='refresh'&&mode==='v2-offer'||data.inventory&&data.prices&&mode==='v2-refresh')
