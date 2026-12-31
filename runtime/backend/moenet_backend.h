@@ -37,7 +37,8 @@ extern "C" {
 #endif
 
 #define MNB_ABI_VERSION 1u
-#define MNB_MAX_ROWS 64      /* protocol limit; tune for 1 to 16 */
+#define MNB_MAX_ROWS 64      /* without mnb_rows_v1; tune for 1 to 16 */
+#define MNB_MAX_PROMPT_ROWS 4096 /* no backend may offer more in mnb_rows_v1 */
 #define MNB_MAX_ROLLBACK 63
 
 typedef struct mnb_device mnb_device;
@@ -154,7 +155,7 @@ typedef struct mnb_segment_desc {
     const mnb_layer *layers;    /* consecutive, any count from 1 */
     uint32_t n_layers;
     uint32_t capacity;          /* positions */
-    uint32_t max_rows;          /* rows per decode, 1..MNB_MAX_ROWS */
+    uint32_t max_rows;          /* rows per decode, 1..MNB_MAX_ROWS, or up to mnb_rows_v1 */
     uint32_t max_rollback;      /* 0..MNB_MAX_ROLLBACK */
     /* Model sizes. The self-test uses small ones, so do not hard-code them. */
     uint32_t width;             /* E = 3072 */
@@ -222,6 +223,26 @@ typedef struct mnb_memory {
     uint64_t host;                    /* pinned or shared host bytes */
 } mnb_memory;
 MNB_EXPORT int mnb_segment_memory(mnb_segment *segment, mnb_memory *memory);
+
+/* Optional mnb_rows_v1: batches of more than MNB_MAX_ROWS rows, for prompts. The
+ * answer is for this device, its path and this model; desc->max_rows is ignored.
+ * Without this symbol a backend takes up to MNB_MAX_ROWS. It is a limit of the
+ * kernels: whether the memory for so many rows is there shows in segment_finish.
+ * A chain uses the smallest maximum of its devices, or a worker cuts the batches.
+ *
+ * Batches of at most 16 rows keep the rule under "Decoding": a row's result and
+ * state don't depend on how many rows are decoded together, in any bit. Above 16
+ * the last bits may differ from small batches, because chunked or fused products
+ * round differently. What still holds for every size, bit for bit: the same calls
+ * give the same results, and rows decoded after a batch and rolled back leave no
+ * trace. Rows of a large batch itself may be rolled back too (max_rollback). */
+typedef struct mnb_rows {
+    uint32_t struct_size;
+    uint32_t max_rows;          /* MNB_MAX_ROWS..MNB_MAX_PROMPT_ROWS */
+    uint32_t best_rows;         /* prompt rows per batch worth using, by measurement; 0: unknown */
+    uint32_t reserved;
+} mnb_rows;
+typedef int (*mnb_rows_v1_fn)(mnb_device *,const mnb_segment_desc *,mnb_rows *);
 
 /* Optional symbols mnb_bind_experts_v1 and mnb_expert_memory_v1. Bind
  * before upload. The peer device must outlive the segment. Only the suffix
