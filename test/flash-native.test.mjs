@@ -23,6 +23,33 @@ using namespace mnb;
 
 template<class F> void fails(F f) {try {f();assert(false);} catch(const std::runtime_error &) {}}
 
+// Logged submissions, no device required. Test both orders and recovery
+// from a failed submission at every stage, including a failed join.
+void check_overlap() {
+    for(bool split: {false,true}) for(char fail: {'-', 'm', 'e', 'j'}) {
+        bool issuing=false;
+        std::string calls;
+        const auto record=[&](char part) {
+            assert(issuing==(part=='e'));
+            calls+=part;
+            if(part==fail) throw std::runtime_error("mock submission failed");
+        };
+        const auto submit=[&] {
+            enqueue_experts(split,issuing,[&]{record('m');},[&]{record('e');},
+                            [&]{record('j');},[&]{record('d');});
+        };
+        const std::string order=split?"mej":"emj";
+        if(fail=='-') {
+            submit();
+            assert(calls==order);
+        } else {
+            fails(submit);
+            assert(calls==order.substr(0,order.find(fail)+1)+"d");
+        }
+        assert(!issuing);
+    }
+}
+
 void check_router(mnb_device *dev,bool flash) {
     mnb_layer layer{3,MNB_MIXER_ATTENTION,MNB_FFN_ROUTED,0};
     mnb_segment_desc d{};
@@ -63,6 +90,7 @@ void check_router(mnb_device *dev,bool flash) {
     mnb_segment_destroy(s);
 }
 int main() {
+    check_overlap();
     mnb_device_info info{}; info.struct_size=sizeof(info);
     assert(mnb_abi_version()==1 && !mnb_device_query(0,&info) && (info.flags&MNB_HAS_LOGIT_ROUTER_V1));
     mnb_open_options o{}; o.struct_size=sizeof(o); o.threads=1;
@@ -109,7 +137,25 @@ int main() {
                                           std::vector<int32_t>{320,321,322,509,510,511}}) {
         const auto out=split_products(latent,ids,2,3,512,320,run);
         for(size_t i=0;i<out.size();i++) assert(out[i]==latent[(i/6)*2+i%2]+ids[i/2]);
+        // Defer writes until finish, preserving original slot order even
+        // across repeated IDs in adjacent rows. No call for an unused GPU.
+        std::string calls;
+        std::vector<int32_t> staged[2];
+        const auto submit=[&](bool peer,const auto &matrix,auto &batch) {
+            assert(!matrix.empty() && !batch.empty());
+            calls+=peer?'p':'o';
+            staged[peer]=matrix;
+        };
+        const auto finish=[&](bool peer,auto &batch) {
+            calls+=peer?'P':'O';
+            run(peer,staged[peer],batch);
+        };
+        assert(split_products(latent,ids,2,3,512,320,submit,finish)==out);
+        const bool owner=std::any_of(ids.begin(),ids.end(),[](int i){return i<320;});
+        const bool helper=std::any_of(ids.begin(),ids.end(),[](int i){return i>=320;});
+        assert(calls==(owner&&helper?"opOP":owner?"oO":"pP"));
     }
+    fails([&]{split_products(latent,{0,320},2,1,512,320,run,[](bool,auto &out){out.clear();});});
     fails([&]{split_products(latent,{0,512},2,1,512,320,run);});
     fails([&]{split_products(latent,{0,0,3,4},2,2,512,320,run);});
 }`);

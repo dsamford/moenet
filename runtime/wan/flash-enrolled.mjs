@@ -76,6 +76,12 @@ function framing(path,read) {
         if(isFarewell(head)) throw farewell(head);
         if(path.shared&&isReportFrame(head)) {
           const frame=readReportHeader(head);
+          if(frame.kind===frames.expertPrompt) {
+            if(size!==53||!path.expertContext||path.expertTokens!==undefined||frame.value>=path.expertContext)
+              throw Error('Unexpected Flash expert prompt length');
+            path.expertTokens=frame.value;
+            continue;
+          }
           if(frame.kind===frames.ping) {
             await pong(frame);
             continue;
@@ -120,10 +126,11 @@ function framing(path,read) {
 }
 
 // `link` is what both ends agreed on. Its class picks the format of the route.
-// `shared` says that both sites offered a run report.
+// `shared` says that both sites offered a run report. Pre-activation
+// bandwidth samples require a separate agreement on this connection.
 // A session sets `abort`, and the coordinator's also `before`, which
 // shares the report of a failed request before the connection closes.
-export function enrolledLink({socket,read,link,beat,beating,ready,shared=false}) {
+export function enrolledLink({socket,read,link,beat,beating,ready,shared=false,startupProbe=false}) {
   const life=heartbeat(socket,beat,beating);
   const lost=new AbortController();
   const closed=()=>{life.stop();lost.abort(Error('Flash site connection closed'));};
@@ -135,7 +142,7 @@ export function enrolledLink({socket,read,link,beat,beating,ready,shared=false})
     life.stop();
     await limit((async()=>{while(await next(16,true));})(),ms).catch(()=>{});
   }
-  const path={socket,raw:read,shared,receivesTail:false,link,kind:link.class==='local'?'lan':'wan',ready,signal:lost.signal,
+  const path={socket,raw:read,shared,startupProbe:shared&&startupProbe===true,receivesTail:false,link,kind:link.class==='local'?'lan':'wan',ready,signal:lost.signal,
     // A local write callback does not mean the worker has read the combined
     // report. Half-close and consume trailing heartbeats until its EOF. The
     // model reader is frozen during reporting, so use the underlying reader.
@@ -177,7 +184,7 @@ export function enrolledLink({socket,read,link,beat,beating,ready,shared=false})
 const site=/^[A-Za-z0-9][A-Za-z0-9._-]{0,62}$/,digest=/^[a-f0-9]{64}$/;
 
 // The coordinator's side: which enrolled machines wait with a loaded Flash route.
-export function flashDesk({put,get,prove,classify,busy,beat,beating,run,log,introduce,prime,offer,reports=()=>undefined,loadTimeoutMs=loadMs}) {
+export function flashDesk({put,get,prove,classify,busy,beat,beating,run,log,introduce,prime,offer,reports=()=>undefined,loadTimeoutMs=loadMs,requireStartupProbe=false}) {
   const waiting=new Map();
   let expected;
   // Start the introductions as soon as the assigned sites are resident. This
@@ -202,6 +209,13 @@ export function flashDesk({put,get,prove,classify,busy,beat,beating,run,log,intr
     const message=await get(read);
     const {id,site:name,fingerprint,version,marks,peerLinks,report}=message;
     prove(socket,id);
+    // Reject incompatible offers before placement, then recheck the actual
+    // inference connection, which can have different reporting permissions.
+    if(requireStartupProbe&&(message.startupProbe!==1||reports()===undefined||(message.offer!==1&&report!==1))) {
+      const reason='Flash startup bandwidth probes require updated workers with run reports enabled';
+      log(reason);
+      return put(socket,{offered:false,accepted:false,reason});
+    }
     if(message.offer===1&&offer) return offer(socket,read,message);
     if(![1,2].includes(version)||typeof name!=='string'||!site.test(name)||typeof fingerprint!=='string'||!digest.test(fingerprint))
       throw Error('Invalid Flash request');
@@ -215,16 +229,19 @@ export function flashDesk({put,get,prove,classify,busy,beat,beating,run,log,intr
       log('Refused Flash worker '+id+'. '+reason);
       return put(socket,{accepted:false,reason});
     }
-    const direct=Boolean(introduce&&version===2&&peerLinks===1);
+    // The pre-mesh direct protocol never exchanges link measurements.
+    const direct=Boolean(introduce&&version===2&&peerLinks===1&&(!requireStartupProbe||message.mesh===1));
     const done=Promise.withResolvers(),entry={id,site:name,version,fingerprint,socket,status:'loading',done,marks,peerLinks:direct,mesh:direct&&message.mesh===1};
     waiting.set(id,entry);
     socket.once('close',()=>done.resolve());
     socket.once('end',()=>done.resolve());
     try {
       // A worker of an older version offers no report and ignores the field.
-      const shared=report===1&&reports()!==undefined;
-      await put(socket,{accepted:true,version,...(direct&&{peerLinks:1}),...(shared&&{report:1})});
-      entry.path=enrolledLink({socket,read,link:await classify(socket,read,id),beat,beating,shared});
+      const shared=report===1&&reports()!==undefined,startupProbe=shared&&message.startupProbe===1;
+      await put(socket,{accepted:true,version,...(direct&&{peerLinks:1}),...(shared&&{report:1}),...(startupProbe&&{startupProbe:1})});
+      entry.path=enrolledLink({socket,read,link:await classify(socket,read,id),beat,beating,shared,startupProbe});
+      entry.path.expertFrames=shared&&message.expertFrames===1;
+      entry.path.expertPrompt=entry.path.expertFrames&&message.expertPrompt===1;
       log('Flash worker '+id+' is loading route '+fingerprint);
       // get() skips heartbeats and restarts its per-read timeout at each one.
       // Apply a single deadline to the whole confirmation, even on a busy link.

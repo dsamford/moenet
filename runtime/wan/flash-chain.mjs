@@ -42,14 +42,18 @@ export function flashSession(plan,{manifestSha256,rows=8,pipeline=5,format='floa
       sites.push({id:d.site,cards:[]});
     }
     const cards=sites.at(-1).cards;
+    const pooled=plan.expertMoves?.some(m=>m.pool===1&&(m.from===d.id||m.to===d.id));
     cards.push({id:d.id,first:d.firstLayer,last:d.lastLayer,backend:d.worker?.backend??null,
-      arch:d.worker?.arch??null,pci:d.pci??null});
+      arch:d.worker?.arch??null,pci:d.pci??null,...(pooled&&{expertPoolV1:true,path:d.worker.path})});
   }
   if(sites.length<2||sites[0].cards.length!==1) throw Error('Expected coordinator and worker sites');
   if(typeof relay!=='boolean'||(relay&&sites.length>maxBoxes+1)) throw Error('Invalid Flash relay or too many machines');
   if(!relay&&formats!==undefined&&sites.length>2) throw Error('Only a route of two sites can measure its link. Set one "format" for a longer chain');
   // Validate every split, coverage and site-qualified device before committing.
-  const ranges=Array.from({length:count},(_,i)=>expertRanges(plan,i+1).map(r=>[r.device,r.firstExpert,r.experts]));
+  // Bind the actual logical IDs in exact mode. A helper's cardinality alone
+  // does not distinguish two different fixed sets of equally many experts.
+  const ranges=Array.from({length:count},(_,i)=>expertRanges(plan,i+1).map(r=>
+    [r.device,r.set!==undefined?r.set:r.ids??r.firstExpert,r.experts]));
   const route={version:1,model:flashId,revision:flashRevision,manifestSha256,epoch,context,
     rows,pipeline,format,rollback,mtpDepth:flashGeometry.mtpDepth,sites,ranges,...(relay&&{relay:true})};
   return {...route,fingerprint:hash(JSON.stringify(route)).toString('hex')};

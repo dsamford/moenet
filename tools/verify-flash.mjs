@@ -26,6 +26,16 @@ const native={
   linux:[...host,'libmoenet_cpu.so','libmoenet_cuda.so','libmoenet_hip.so','libmoenet_sycl.so']
 };
 const common=['LICENSE','THIRD_PARTY_NOTICES.md','package.json','docs/mistral-5-flash.md','docs/flash-packages.md',
+  'docs/flash-compression.md','tools/flash-compression.mjs','docs/expert-coordinator.md',
+  'docs/resident-experts.md','tools/nano-profile.json','tools/resident-planner.mjs',
+  'tools/resident-demand.mjs','runtime/wan/resident-experts.mjs',
+  'runtime/wan/nano-split.mjs','runtime/wan/nano-split-layout.mjs','runtime/wan/expert-pool.mjs',
+  'runtime/wan/flash-pools.mjs', 'runtime/wan/resident-exact.mjs', 'tools/resident-exact.mjs',
+  'tools/expert-place.mjs', 'docs/expert-pools.md',
+  'runtime/wan/private-experts.mjs','runtime/wan/flash-private-plan.mjs','runtime/wan/nano-private-plan.mjs','tools/private-experts.mjs',
+  'runtime/wan/private-prices.mjs','runtime/wan/private-search.mjs','tools/private-prices.mjs','docs/private-experts.md',
+  'runtime/wan/private-list-file.mjs','runtime/wan/private-quotes.mjs','runtime/wan/nano-private-search.mjs',
+  'tools/private-nano.mjs','runtime/wan/placement-topology.mjs',
   'examples/flash-mi50.json','docs/mi50.md','docs/gpu-telemetry.md','tools/flash-qualify.mjs',
   'tools/gpu-cli.mjs','examples/flash-lab.json','tools/flash-plan.mjs','tools/flash-trial.mjs','tools/flash-split.mjs',
   'tools/watch-flash.mjs','tools/verify-flash.mjs','notices/LICENSE-llama.cpp','notices/LICENSE-jsonhpp',
