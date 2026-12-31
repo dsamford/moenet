@@ -16,7 +16,9 @@ import {flashWaitMs} from './flash-enrolled.mjs';
 import {checkFlashQualification} from './flash-qualification.mjs';
 import {planFlashDistributed} from './flash-placement.mjs';
 import {checkFiles,hashThreads} from './flash-hash.mjs';
-import {reader,validateReply} from './transport.mjs';
+import {clock,hopTracing} from './flash-hops.mjs';
+import {echo,handoffMode,handoffStdio,Neighbours,receives,sends,startFrame} from './handoff.mjs';
+import {reader} from './transport.mjs';
 import {closeSegment,expertConfirmation,expertEnvironment,gpuTimingEnabled,nativeEnvironment} from './gpu-env.mjs';
 import {gpuInventory,gpuMemory} from './gpu-list.mjs';
 import {parseVramLimit,pciAddress} from './gpu-memory.mjs';
@@ -167,18 +169,21 @@ export function flashStageSpec(plan,session,d,workers,manifest,dir,threads=2) {
     ...flashMoveEnv(plan,d.id,workers)};
   // One line per batch, for the run report.
   if(gpuTimingEnabled()) env.MOENET_GPU_TIMING='1';
+  if(hopTracing()) env.MOENET_HOP_TRACE='1';
   if(session.rollback===7) env.MOENET_GPU_DRAFTS='7';
   if(d.tail) Object.assign(env,{MOENET_TAIL_GGUF:join(dir,manifest.tail.file),MOENET_RETURN_HEAD:'1'});
   return {w,env,blocks,args:[paths[0],w.id,String(threads),blocks.join(','),...paths.slice(1)]};
 }
 
-export function checkFlashStage(buffer,session,d) {
+// `offered` are the hand-offs that the worker may accept. Returns the ones it does.
+export function checkFlashStage(buffer,session,d,offered=0) {
   const flags=(session.rows===16?4096:0)|(session.rollback===7?7<<16:0)|(d.tail?2:0);
   if(buffer.length!==24||buffer.toString('latin1',0,4)!=='RDG4'||
      buffer.readUInt32LE(4)!==d.lastLayer-d.firstLayer+1||buffer.readUInt32LE(8)!==session.context||
-     buffer.readUInt32LE(12)!==flags||buffer.readBigUInt64LE(16)<=0n||
+     (buffer.readUInt32LE(12)&~offered)!==flags||buffer.readBigUInt64LE(16)<=0n||
      buffer.readBigUInt64LE(16)>BigInt(d.budgetBytes))
     throw Error('Unconfirmed Flash native worker, layer count, context, state or rollback');
+  return buffer.readUInt32LE(12)&offered;
 }
 
 // Validate actual allocations before accepting any frames. Account for
@@ -226,10 +231,15 @@ export function flashAllocations(cards,stages,budgets,decoder) {
   });
 }
 
-export async function openStage(bin,spec,session,d,move,signal,onExit) {
+// `handoff` holds the descriptors that the worker shares with its neighbours.
+export async function openStage(bin,spec,session,d,move,signal,onExit,handoff) {
   const {args,env,w,blocks}=spec;
   signal?.throwIfAborted();
-  const child=spawn(join(bin,nativeWorker()),args,{env,windowsHide:true,stdio:'pipe'});
+  const child=spawn(join(bin,nativeWorker()),args,{env:{...env,...(handoff?.receive&&{MOENET_HANDOFF_IN:'1'}),
+    ...(handoff?.send&&{MOENET_HANDOFF_OUT:'1'})},windowsHide:true,stdio:handoffStdio(handoff)});
+  // This side's copy of the bell. It belongs to the next worker.
+  const bell=handoff?.send?child.stdio[6]:undefined;
+  bell?.on('error',()=>{});
   const read=reader(child.stdout,true);
   const opened=Promise.withResolvers();
   const expert=expertConfirmation(env);
@@ -237,10 +247,17 @@ export async function openStage(bin,spec,session,d,move,signal,onExit) {
   child.on('error',e=>{diag+=e.message;});
   child.stdin.on('error',()=>{});
   const evidence=[],allocated=Promise.withResolvers();
-  let diag='',memory;
+  let diag='',memory,can=0;
   // Every session counts its frames from 1, but the native worker wants numbers that
   // rise as long as it runs. It resets its state at position 0, where each one starts.
-  let base=0,last=0,observe;
+  let base=0,last=0,observe,hops;
+  // With a hand-off the worker before starts this one, so its replies are read in order
+  // from the moment that the first worker of the row gets a batch.
+  // That goes on after a lost session, so the next one never gets an old reply.
+  let taking=false,next,check=false,line=Promise.resolve();
+  const due=new Map();
+  const full=rows=>flashCodec.wireSize(rows,d.tail,'float32');
+  const replySize=rows=>next&&!check?16:full(rows);
   createInterface({input:child.stderr,crlfDelay:Infinity}).on('line',line=>{
     expert?.observe(line);
     const timed=/^MOENET_GPU_SEGMENT (\d+)( .*)$/.exec(line);
@@ -249,6 +266,7 @@ export async function openStage(bin,spec,session,d,move,signal,onExit) {
       if(Number(timed[1])>base) observe?.('MOENET_GPU_SEGMENT '+(Number(timed[1])-base)+timed[2]);
       return;
     }
+    if(line.startsWith('MOENET_GPU_HOP ')) {hops?.line(d.id,line);return;}
     if(/^MOENET_GPU_(SHADERS|GRAPH) /.test(line)) observe?.(line);
     if(line.startsWith('MOENET_GPU_DEVICE ')) opened.resolve(line);
     if(/^MOENET_GPU_(EXPERT_WARNING|KERNELS) /.test(line)) console.error(w.id,line);
@@ -260,6 +278,9 @@ export async function openStage(bin,spec,session,d,move,signal,onExit) {
   });
   async function close(){
     if(onExit) child.off('exit',onExit);
+    // After a failure a neighbour can still finish batches that nobody reads.
+    // Unread output would keep the process from closing.
+    if(taking||next) child.stdout.destroy();
     return closeSegment(child,exited,4000,Boolean(memory&&env.MNB_EXPERT_FILE));
   }
   // Kill only a child that is still starting. Once loaded it must finish
@@ -268,7 +289,7 @@ export async function openStage(bin,spec,session,d,move,signal,onExit) {
   signal?.addEventListener('abort',cancel,{once:true});
   try {
     const header=await limit(read(24),deadline);
-    checkFlashStage(header,session,d);
+    can=checkFlashStage(header,session,d,(handoff?.receive?receives:0)|(handoff?.send?sends:0));
     confirmNative(await limit(opened.promise,10000),w.id,w);
     await limit(allocated.promise,10000);
     if(expert) await expert.check(limit);
@@ -282,18 +303,75 @@ export async function openStage(bin,spec,session,d,move,signal,onExit) {
     throw Error('Flash startup failed on '+d.id+' '+e.message+' '+diag);
   }
   finally {signal?.removeEventListener('abort',cancel);}
-  return {id:d.id,pid:child.pid,memory,close,begin(report) {base=last;observe=report;},async forward(frame,{seq,rows}) {
-    const input=Buffer.from(frame);
-    last=base+seq;
-    input.writeUInt32LE(last,4);
-    input.writeUInt32LE(blocks[0],8);
-    const bytes=flashCodec.wireSize(rows,d.tail,'float32');
-    await send(child.stdin,input);
-    const out=await read(bytes);
-    validateReply(input.subarray(0,16),out,bytes);
-    frame.copy(out,0,0,16);
-    return out;
-  }};
+  const stage={id:d.id,pid:child.pid,memory,bell,close,
+    diagnostics:()=>diag,
+    canReceive:Boolean(can&receives),canSend:Boolean(can&sends),
+    // The reply is only a header: the batch itself went to the next worker.
+    get handsOn() {return next!==undefined&&!check;},
+    // Once, before the first batch.
+    async join(receive,to,compare) {
+      taking=receive;next=to;check=compare;
+      const flags=(taking?receives:0)|(next?sends:0);
+      if(flags) await limit(send(child.stdin,startFrame(flags|(check?echo:0))),10000);
+    },
+    // Workers that hand on share one number for a batch: they count the same ones.
+    begin(report) {base=last;observe=report;due.clear();},
+    // The worker before got batch `number`.
+    expect(number,rows) {
+      last=number;
+      const job=line=line.then(async()=>({got:check?await read(flashCodec.wireSize(rows,false,'float32')):undefined,
+        out:await read(replySize(rows))}));
+      job.catch(()=>{});
+      due.set(number,job);
+      next?.expect(number,rows);
+    },
+    async forward(frame,{seq,rows,trace}) {
+      const times=trace&&{id:d.id,start:clock(),shared:taking};
+      if(times) hops=trace.hops;
+      const head=Buffer.from(frame.subarray(0,16)),number=base+seq;
+      head.writeUInt32LE(number,4);
+      head.writeUInt32LE(blocks[0],8);
+      let out;
+      if(taking) {
+        const job=due.get(number);
+        due.delete(number);
+        if(!job) throw Error('Flash batch without a hand-off');
+        const reply=await job;
+        out=reply.out;
+        if(check&&!(reply.got.subarray(0,16).equals(head)&&reply.got.subarray(16).equals(frame.subarray(16))))
+          throw Error('Hand-off changed a Flash batch');
+      } else {
+        last=number;
+        next?.expect(number,rows);
+        // The body goes out as it is. Only the header differs for this worker.
+        child.stdin.cork();
+        const sent=Promise.all([send(child.stdin,head),send(child.stdin,frame.subarray(16))]);
+        child.stdin.uncork();
+        await sent;
+        out=await read(replySize(rows));
+      }
+      if(times) {
+        Object.assign(times,{seq:number,reply:clock()});
+        trace.stages.push(times);
+      }
+      // serveFlashHop checks every value of the reply before anything uses it.
+      if(!out.subarray(0,16).equals(head)) throw Error('Wrong Flash reply or sequence');
+      frame.copy(out,0,0,16);
+      return out;
+    }
+  };
+  return stage;
+}
+
+// Neighbours that both opened their shared memory use it. Every other pair stays on the
+// pipes, and the log and the report say so.
+export async function joinStages(stages,mode) {
+  const shared=stages.map((s,i)=>i>0&&stages[i-1].canSend===true&&s.canReceive===true);
+  for(const [i,s] of stages.entries()) if(shared[i]||shared[i+1])
+    await s.join(shared[i],shared[i+1]?stages[i+1]:undefined,mode==='check');
+  if(mode!=='pipe') for(const [i,s] of stages.entries()) if(i&&!shared[i])
+    console.error('No shared memory between '+stages[i-1].id+' and '+s.id+'. Their batches go through the pipes');
+  return shared.map((v,i)=>i?v?'shared':'pipe':undefined);
 }
 
 // Use the local probe that matched the native worker. A route snapshot
@@ -345,6 +423,17 @@ export function flashRequestReader(read) {
 export function forwardFlashDecoder(session,links,stages,{socket,readUp}) {
   links.readUp=readUp;
   return serveFlashHop(session,0,links,stages,{pipe:socket});
+}
+
+// The draft model uses other shaders past 2,048 positions. Without this prefix
+// their first use stops a request, on some drivers for more than half a minute.
+export function automaticWarmPrefix(config,{context,rollback,rows=8}) {
+  // The native prefill starts at prefix - rows. Put the entire tile on
+  // the long-context side, including the 16-row configuration.
+  const longWarmPrefix=2048+rows;
+  if(config.warmPrefix!==undefined||config.warmup===false||config.fillContextFromPrefix||
+     context-gpuWarmReserve(rollback)<longWarmPrefix) return config;
+  return {...config,warmPrefix:longWarmPrefix};
 }
 
 export function flashCoordinatorOptions(config,session,binding,workers,gpus) {
@@ -470,18 +559,18 @@ function observeStages(stages,observed) {
 // The stages of one session. They can outlive it: a frame that is still being computed
 // finishes first, because the native worker can't drop one. A stage that failed once
 // is never used again.
-function turn(stages,broken,observed) {
+export function turn(stages,broken,observed) {
   const busy=new Set();
   let over=false;
   observeStages(stages,observed);
   return {
-    stages:stages.map(s=>({id:s.id,async forward(frame,info) {
+    stages:stages.map(s=>({id:s.id,handsOn:s.handsOn,async forward(frame,info) {
       if(over) throw Error('The Flash session is over');
       broken.signal.throwIfAborted();
       const job=s.forward(frame,info);
       busy.add(job);
       try {return await job;} catch(e) {broken.abort(e);throw e;} finally {busy.delete(job);}
-    }})),
+    },invalidate(error) {broken.abort(error);}})),
     async settle() {
       over=true;
       await limit(Promise.all(busy),deadline).catch(e=>broken.abort(e));
@@ -561,6 +650,8 @@ async function runSite(config,snapshot,options,{path,paths,preparePeers,qualific
     if(index===0) binding=flashCoordinatorOptions(config,session,flashDecoderBinding(local[0],gpus),workers,gpus);
     specs=local.map(d=>flashStageSpec(plan,session,d,workers,manifest,config.modelDir,config.threads));
   }
+  const mode=handoffMode();
+  const neighbours=new Neighbours(mode,flashCodec.wireSize(session.rows,false,'float32')-16,specs.map(s=>s.blocks[0]));
   let listener,up,down,active,result,problem,peerHops;
   times.routeStartupMs=performance.now();
   times.preflightMs=times.routeStartupMs-times.preflightMs;
@@ -581,16 +672,18 @@ async function runSite(config,snapshot,options,{path,paths,preparePeers,qualific
         else if(!path.reporting) path.socket.destroy();
       }:resident?.fail;
       const start=performance.now();
-      const stage=await open(config.bin,spec,session,local[i],move,signal,onExit);
+      const stage=await neighbours.open(i,handoff=>open(config.bin,spec,session,local[i],move,signal,onExit,handoff));
       stages.push(stage);
       resident?.cleanup.push(async()=>{
         if(await stage.close()!==0) throw Error('Flash stage exit failed');
       });
       loadMs.push(Math.round(performance.now()-start));
     }
+    // A reused site is a coordinator with its one card, so it has no neighbours here.
+    const handovers=await joinStages(stages,mode);
     times.routeStartupMs=performance.now()-times.routeStartupMs;
     if(recorder&&resident) recorder.set({resident:true,request:resident.requests+1,reused});
-    if(recorder) describeFlash(recorder,{config,plan,session,manifest,local,workers,gpus,stages,loadMs});
+    if(recorder) describeFlash(recorder,{config,plan,session,manifest,local,workers,gpus,stages,loadMs,handovers});
     checkLink();
     const allocations=flashAllocations(local,stages,budgets);
     if(resident) {
@@ -707,10 +800,12 @@ async function runSite(config,snapshot,options,{path,paths,preparePeers,qualific
       if(broken.signal.aborted) throw broken.signal.reason;
     } while(path);
   } catch(e) {problem=e;throw e;} finally {
+    neighbours.close();
     up?.destroy();
     // Before its handshake a worker keeps waiting, so it needs no reason.
-    const left=down&&path&&problem?path.leave(problem.part,problem):down?.destroy();
-    if(paths) await Promise.all(paths.filter(p=>p.used).map(p=>problem?p.leave(problem.part,problem):p.socket.destroy()));
+    const closePath=p=>problem?p.leave(problem.part,problem):p.shared&&recorder?p.finish():p.socket.destroy();
+    const left=down&&path?closePath(path):down?.destroy();
+    if(paths) await Promise.all(paths.filter(p=>p.used).map(closePath));
     await listener?.close();
     const exits=resident?[]:await Promise.all(stages.map(s=>s.close()));
     await left;
