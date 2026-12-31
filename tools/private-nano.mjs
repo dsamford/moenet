@@ -44,7 +44,7 @@ export async function nextNanoMessage({get,put,socket,read,owner},timeout) {
 
 export function nanoAdmission({mode,profile,local,live,put,get,log,owner=nanoOwner('coordinator',profile,local)}) {
   const home=empty(),pending=new Set();
-  const hooks={...mode,priced:id=>id==='coordinator'?!!owner:live.get(id)?.privatePrices===true,
+  const hooks={...mode,log,priced:id=>id==='coordinator'?!!owner:live.get(id)?.privatePrices===true,
     cache:id=>id==='coordinator'?home:live.get(id).priceCache,
     async ask(id,request) {
       if(id==='coordinator') return owner.answer(request);
@@ -86,7 +86,7 @@ export function nanoAdmission({mode,profile,local,live,put,get,log,owner=nanoOwn
       }
       catch(e) {
         if(!e.shortOrders) throw e;
-        let r;
+        let r,limited;
         for(const order of e.shortOrders) {
           try {
             r=await finish(()=>choosePrivateNanoChain({...hooks,options:{...options,order}}));
@@ -95,9 +95,10 @@ export function nanoAdmission({mode,profile,local,live,put,get,log,owner=nanoOwn
             // Only a capacity miss is retryable. Propagate e.g. a bad
             // price packet, model change or disconnected owner.
             if(error.code!=='NANO_PRIVATE_CAPACITY') throw error;
+            if(error.quoteBudget) limited=error;
           }
         }
-        if(!r) throw e;
+        if(!r) throw limited??e;
         // Keep the same GPU and file constraints while trying the measured
         // direct links. Never reuse a historical link as an execution hop.
         const chain=r.placement.ids.map(id=>options.machines.find(m=>m.id===id));

@@ -296,6 +296,7 @@ export function flashDesk({put,get,prove,classify,busy,beat,beating,run,log,intr
     }
     // One report for the request, however many workers take part.
     const recorder=entry.path.recorder=reports(group.some(m=>m.path.shared),group.length+1);
+    if(recorder&&entry.onPhaseSample) recorder.onPhaseSample=entry.onPhaseSample;
     try {
       const prepared=group[0].prepared;
       const preparePeers=entry.entries&&introduce&&group.some(m=>m.peerLinks)?async session=>{
