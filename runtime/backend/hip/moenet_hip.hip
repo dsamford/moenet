@@ -1083,7 +1083,7 @@ MNB_EXPORT int mnb_pool_start_v1(mnb_pool *p,int32_t block,const mnb_pool_job *j
         auto *slot=static_cast<int32_t *>(p->slots->p);
         auto *in=static_cast<float *>(p->in->p);
         for(uint32_t i=0;i<count;i++) {
-            need(jobs[i].slot<up.m && jobs[i].row<d.max_rows,"invalid expert slot or row");
+            need(jobs[i].slot<up.m && jobs[i].row<16,"invalid expert slot or row");
             slot[i]=int32_t(jobs[i].slot);
             std::copy_n(latent+uint64_t(jobs[i].row)*d.latent,d.latent,in+uint64_t(i)*d.latent);
         }
