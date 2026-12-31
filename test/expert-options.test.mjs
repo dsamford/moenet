@@ -123,18 +123,23 @@ test('only an active profile extends clean shutdown and flags a lost snapshot',a
     return timer;
   });
   t.mock.method(globalThis,'clearTimeout',timer=>timers.delete(timer));
-  for(const normal of [2000,4000]) for(const profiled of [false,true]) {
+  for(const normal of [2000,4000]) for(const profiled of [false,true]) for(const hangs of [false,true]) {
     const exited=Promise.withResolvers();
-    let ends=0,kills=0;
-    const child={stdin:{end(){ends++;}},kill(){kills++;exited.resolve(null);}};
+    const signals=[];
+    let ends=0;
+    const child={stdin:{end(){ends++;}},kill(signal){signals.push(signal);if(signal||!hangs) exited.resolve(null);}};
     const closed=closeSegment(child,exited.promise,normal,profiled);
     assert.equal(ends,1);
     assert.equal(timers.size,1);
     const [timer]=timers;
     assert.equal(timer.ms,profiled?30000:normal);
+    timers.delete(timer);
     timer.fn();
+    const [last]=timers;
+    assert.equal(last.ms,5000);
+    if(hangs) {timers.delete(last); last.fn();}
     assert.equal(await closed,null);
-    assert.equal(kills,1);
+    assert.deepEqual(signals,hangs?[undefined,'SIGKILL']:[undefined]);
     assert.equal(timers.size,0);
     assert.equal(warnings.length,Number(profiled));
     if(profiled) assert.match(warnings.pop(),/profile may be incomplete/);
