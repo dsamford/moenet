@@ -513,10 +513,11 @@ function placementRows(report) {
   const sample=phaseSamples(report,{minBatches:1});
   if(!sample) return [];
   const rates=new Map(phaseRates(sample).map(r=>[[r.index,r.phase,r.rows].join('/'),r]));
-  const rows=[['','phase','rows','batches','stage','per layer','final extra','split owner','owners helped']];
+  const rows=[['','phase','rows','batches','stage','dispatch','per layer','final extra','split owner','owners helped']];
   for(const d of sample.devices) for(const phase of ['prefill','generation']) for(const p of d[phase]) {
     const r=rates.get([d.index,phase,p.rows].join('/'));
     rows.push(['W'+d.index,phase,p.rows,p.batches,f(p.serviceMs,3),
+      p.dispatchMs===null?'-':f(p.dispatchMs,3),
       r?.isolated?f(r.layerUs/1000,3):'-',r?.isolated&&d.tail?f(r.tailUs/1000,3):'-',
       d.splits.length?'yes':'no',d.helperOwners.length]);
   }

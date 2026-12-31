@@ -170,11 +170,11 @@ struct mnb_segment {
     std::vector<Layer> L;
     uint32_t end=0,base=0,floor=0;
     bool ready=false,failed=false;
-    uint32_t slots=0,columns=0;
+    uint32_t slots=0,columns=0,piece=0; // piece: rows of an attention step at once
     uint64_t U=0; // values of one recurrent row before the convolution
 
     // Scratch. Named by what they hold in a decode.
-    Memory X,a,q,f,y,h,z,low,part,jobs_h,codes,scales,ids,weights,groups,order,given; // see allocate()
+    Memory X,a,q,f,y,h,z,low,part,jobs_h,codes,scales,ids,weights,groups,order,bits,starts,given; // see allocate()
     Memory a_codes,a_scales,q_codes,q_scales,f_codes,f_scales;
     Memory u,m,gate,alpha,beta,o,keys,values,index_keys,iq,iw,score,chosen,counts,logit,share;
     std::unique_ptr<Pinned> host;
@@ -227,7 +227,7 @@ struct mnb_segment {
 
     void bind_peer(mnb_device *other,int32_t block,uint32_t first) {
         need(!ready && !peer && other && other->index!=dev->index && dev->path==other->path,"invalid HIP peer");
-        need(mnb::split_geometry(d,first),"unsupported HIP split geometry");
+        need(mnb::split_geometry(d,first) && uint64_t(d.experts_used)*d.max_rows<=mk::MAX_JOBS,"unsupported HIP split geometry");
         for(const auto &l: L) need(l.w.empty(),"bind the HIP peer before uploading");
         const auto &desc=layer(block).l;
         need(desc.ffn==MNB_FFN_ROUTED,"cannot split a dense layer");
@@ -254,7 +254,7 @@ struct mnb_segment {
         throw std::runtime_error("unknown block");
     }
     std::vector<Memory *> scratch() {
-        return {&X,&a,&q,&f,&y,&h,&z,&low,&a_codes,&a_scales,&q_codes,&q_scales,&f_codes,&f_scales,&part,&jobs_h,&codes,&scales,&ids,&weights,&groups,&order,&given,
+        return {&X,&a,&q,&f,&y,&h,&z,&low,&a_codes,&a_scales,&q_codes,&q_scales,&f_codes,&f_scales,&part,&jobs_h,&codes,&scales,&ids,&weights,&groups,&order,&bits,&starts,&given,
                 &u,&m,&gate,&alpha,&beta,&o,&keys,&values,&index_keys,&iq,&iw,&score,&chosen,&counts,&logit,&share};
     }
 
@@ -305,6 +305,7 @@ struct mnb_segment {
             // In parallel mode reuse the dead router logits for latent_up.
             z=Memory(T*std::max({d.latent,d.experts,lane?d.width:0u})*4); part=Memory(J*d.latent*4); jobs_h=Memory(J*d.expert_width*4);
             ids=Memory(J*4); weights=Memory(J*4); order=Memory(J*4); groups=Memory(groups_bytes(J));
+            if(J>mk::MAX_JOBS) {bits=Memory(uint64_t(d.experts)*((T+31)/32)*4); starts=Memory(uint64_t(d.experts)*4);}
         }
         if(recurrent) {
             const uint64_t H=d.rnn_heads,V=d.rnn_value;
@@ -314,8 +315,10 @@ struct mnb_segment {
             const uint64_t most=std::min(d.index_top_k,d.capacity),A=uint64_t(d.heads)*d.head_dim;
             keys=Memory(T*d.head_dim*4); values=Memory(T*d.head_dim*4); index_keys=Memory(T*d.index_dim*4);
             iq=Memory(T*d.index_heads*d.index_dim*4); iw=Memory(T*d.index_heads*4);
-            if(d.capacity>d.index_top_k) score=Memory(T*d.capacity*4+16);
-            chosen=Memory(T*most*4); counts=Memory(T*4); logit=Memory(T*d.heads*most*4); share=Memory(T*most*((d.heads+7)/8*8)*4);
+            // About 64 MB each for the scores and the shares, but never less than 16 rows.
+            const uint64_t wide_heads=(d.heads+7)/8*8;
+            piece=uint32_t(std::min(T,std::max<uint64_t>(16,(64u<<20)/4/std::max<uint64_t>(d.capacity,wide_heads*most))));
+            attention_steps(piece);
             if(o.bytes<T*A*4) o=Memory(T*A*4);
         }
         host=std::make_unique<Pinned>(T*E*d.streams*4);
@@ -328,6 +331,12 @@ struct mnb_segment {
                 if(timed) p.second.marks.open(4);
             }
         }
+    }
+
+    void attention_steps(uint64_t rows) {
+        const uint64_t most=std::min(d.index_top_k,d.capacity);
+        if(d.capacity>d.index_top_k) score=Memory(rows*d.capacity*4+16);
+        chosen=Memory(rows*most*4); counts=Memory(rows*4); logit=Memory(rows*d.heads*most*4); share=Memory(rows*most*((d.heads+7)/8*8)*4);
     }
 
     // ---- launching ----
@@ -426,16 +435,18 @@ struct mnb_segment {
         };
         put(keys,l.key,d.head_dim); put(values,l.value,d.head_dim); put(index_keys,l.index,d.index_dim);
     }
-    void scores(const Layer &l,uint32_t pos,uint32_t rows) const {
+    // Steps for `rows` rows from the batch's row `from` on, which is at position `pos`.
+    void scores(const Layer &l,uint32_t pos,uint32_t rows,uint32_t from=0) const {
+        const float *q=iq.f()+uint64_t(from)*d.index_heads*d.index_dim,*w=iw.f()+uint64_t(from)*d.index_heads;
         const uint32_t tile=d.index_heads>4?2:4;
-        if(d.index_heads>4) launch(mk::score_kernel<8>,dim3((pos+rows+255)/256,(rows+tile-1)/tile),256,l.index.as<uint16_t>(),iq.f(),iw.f(),score.f(),pos,rows,d.index_heads,d.index_dim);
-        else launch(mk::score_kernel<4>,dim3((pos+rows+255)/256,(rows+tile-1)/tile),256,l.index.as<uint16_t>(),iq.f(),iw.f(),score.f(),pos,rows,d.index_heads,d.index_dim);
+        if(d.index_heads>4) launch(mk::score_kernel<8>,dim3((pos+rows+255)/256,(rows+tile-1)/tile),256,l.index.as<uint16_t>(),q,w,score.f(),pos,rows,d.index_heads,d.index_dim);
+        else launch(mk::score_kernel<4>,dim3((pos+rows+255)/256,(rows+tile-1)/tile),256,l.index.as<uint16_t>(),q,w,score.f(),pos,rows,d.index_heads,d.index_dim);
     }
-    void select(const Layer &l,uint32_t pos,uint32_t rows) const {
-        if(pos+rows>d.index_top_k) scores(l,pos,rows);
+    void select(const Layer &l,uint32_t pos,uint32_t rows,uint32_t from=0) const {
+        if(pos+rows>d.index_top_k) scores(l,pos,rows,from);
         launch(mk::select_kernel,dim3(rows),256,score.f(),chosen.as<int32_t>(),counts.as<int32_t>(),pos,rows,d.index_top_k);
     }
-    // a holds Q; the value sums go to `to`
+    // Q holds the queries of these rows; their value sums go to `to`
     void attend(const Layer &l,const float *Q,float *to,uint32_t pos,uint32_t rows) const {
         const uint32_t most=std::min(pos+rows,d.index_top_k);
         launch(mk::logit_kernel,dim3((most+255)/256,rows,(d.heads+mk::DOTS-1)/mk::DOTS),256,Q,l.key.as<uint16_t>(),chosen.as<int32_t>(),counts.as<int32_t>(),logit.f(),d.heads,d.head_dim,most);
@@ -455,8 +466,13 @@ struct mnb_segment {
             norm(x,l.f("indexer.q_norm.weight"),l.f("indexer.q_norm.bias"),f.f(),rows,d.width);
             linear(rows,{{&P,iq.f(),P.n,f.f(),{}}});
         }
-        select(l,pos,rows);
-        attend(l,h.f(),o.f(),pos,rows);
+        // A piece sees the rows before it in the cache, as if they were an earlier batch.
+        const uint64_t A=uint64_t(d.heads)*d.head_dim;
+        for(uint32_t from=0;from<rows;from+=piece) {
+            const uint32_t n=std::min(piece,rows-from);
+            select(l,pos+from,n,from);
+            attend(l,h.f()+from*A,o.f()+from*A,pos+from,n);
+        }
         const auto &O=l.at("attn_output.weight");
         linear(rows,{{&O,to,O.n,o.f(),{}}});
     }
@@ -465,6 +481,10 @@ struct mnb_segment {
         const mk::Rnn r{d.rnn_heads,d.rnn_key,d.rnn_value,d.rnn_steps,d.rnn_conv,uint32_t(U),rows,pos,base,columns,slots,d.max_rollback};
         const uint64_t n=uint64_t(rows)*U;
         launch(mk::conv_kernel,blocks(n),256,u.f(),l.ring.f(),l.f("ssm_conv1d.weight"),m.f(),r);
+        if(rows>MNB_MAX_ROWS) { // the ring is shorter than the batch: only now can its rows be replaced
+            const uint32_t kept=std::min(rows,d.max_rollback+d.rnn_conv);
+            launch(mk::ring_kernel,blocks(uint64_t(kept)*U),256,u.f(),l.ring.f(),r,kept);
+        }
         launch(mk::unit_kernel,blocks(uint64_t(rows)*r.H*(1+r.R)),256,m.f(),r);
         launch(mk::state_kernel,dim3((r.H*r.V*(r.D/mk::PART)+mk::STATE_THREADS-1)/mk::STATE_THREADS),mk::STATE_THREADS,m.f(),gate.f(),alpha.f(),beta.f(),
                l.f("ssm_a.weight"),l.f("ssm_dt.bias"),l.state.f(),o.f(),r,d.decay_min);
@@ -487,6 +507,18 @@ struct mnb_segment {
         const auto &w=l.at("ffn_gate_inp.weight");
         linear(rows,{{&w,z.f(),w.n,x,{}}});
         launch(mk::router_kernel,dim3(rows),256,z.f(),l.f("exp_probs_b.bias"),ids.as<int32_t>(),weights.f(),d.experts,d.experts_used,d.expert_scale,(d.parts & MNB_PART_LOGIT_ROUTER_V1)!=0);
+    }
+    // Jobs sorted by expert, for products that read each expert's weights once per group.
+    void group(uint32_t jobs,uint32_t N) const {
+        if(jobs<=mk::MAX_JOBS) {
+            launch(mk::group_kernel,dim3(1),256,ids.as<int32_t>(),groups.as<mk::Groups>(),order.as<int32_t>(),jobs);
+            return;
+        }
+        const uint32_t words=(jobs/N+31)/32;
+        hip(hipMemsetAsync(bits.p,0,uint64_t(d.experts)*words*4,queue()),"cannot clear expert marks");
+        launch(mk::mark_kernel,blocks(jobs),256,ids.as<int32_t>(),bits.as<uint32_t>(),jobs,N,words);
+        launch(mk::plan_kernel,dim3(1),256,bits.as<uint32_t>(),starts.as<int32_t>(),groups.as<mk::Groups>(),d.experts,words);
+        launch(mk::place_jobs_kernel,blocks(jobs),256,ids.as<int32_t>(),bits.as<uint32_t>(),starts.as<int32_t>(),order.as<int32_t>(),jobs,N,words);
     }
     // to = down act(h)
     void act_down(const Weight &down,float *to,uint32_t rows) const {
@@ -614,7 +646,7 @@ struct mnb_segment {
             if(!ready) linear(rows,{latent_down(l,x,xc)});
             placed_products(l,place->second,rows);
         } else {
-            launch(mk::group_kernel,dim3(1),256,ids.as<int32_t>(),groups.as<mk::Groups>(),order.as<int32_t>(),jobs);
+            group(jobs,N);
             if(!ready) linear(rows,{latent_down(l,x,xc)});
             product({{&up,jobs_h.f(),up.n,nullptr,quantize(low.f(),rows,d.latent)}},g,jobs,rank,N);
             product({{&down,part.f(),down.n,nullptr,quantize(jobs_h.f(),jobs,d.expert_width,true)}},g,jobs,rank,1);
@@ -922,11 +954,19 @@ void mnb_close(mnb_device *device) {delete device;}
 const char *mnb_path(mnb_device *device) {return device?path_name[device->path]:"";}
 const char *mnb_last_error(mnb_device *device) {return (device?device->error:global_error).c_str();}
 
+MNB_EXPORT int mnb_rows_v1(mnb_device *dev,const mnb_segment_desc *desc,mnb_rows *rows) {
+    return guard(dev,[&]{
+        need(dev && desc && rows && rows->struct_size>=sizeof(*rows),"invalid row query");
+        rows->max_rows=MNB_MAX_PROMPT_ROWS;
+        rows->best_rows=0;
+        rows->flags=MNB_ROWS_EXACT;
+    });
+}
 int mnb_segment_create(mnb_device *dev,const mnb_segment_desc *desc,mnb_segment **segment) {
     return guard(dev,[&]{
         need(dev && segment,"invalid segment");
         *segment=nullptr;
-        mnb::check_desc(desc);
+        mnb::check_desc(desc,MNB_MAX_PROMPT_ROWS);
         const auto &d=*desc;
         need(d.streams<=mk::MAX_STREAMS,"too many residual streams");
         need(d.width<=mk::FLASH_ROW,"residual rows are too wide");
@@ -936,7 +976,7 @@ int mnb_segment_create(mnb_device *dev,const mnb_segment_desc *desc,mnb_segment 
             if(d.layers[i].mixer==MNB_MIXER_ATTENTION)
                 need(d.head_dim%32==0 && d.head_dim<=mk::KEY && d.index_dim%32==0 && d.index_dim<=mk::KEY && d.index_heads<=8,"unsupported attention sizes");
             if(d.layers[i].ffn==MNB_FFN_ROUTED) {
-                need(d.experts<=mk::MAX_EXPERTS && uint64_t(d.experts_used)*d.max_rows<=mk::MAX_JOBS,"too many experts or rows");
+                need(d.experts<=mk::MAX_EXPERTS,"too many experts");
                 need(d.latent%32==0 && d.latent<=mk::MAX_ROW,"unsupported latent width");
             }
         }
@@ -947,7 +987,7 @@ int mnb_segment_create(mnb_device *dev,const mnb_segment_desc *desc,mnb_segment 
         s->layers.assign(d.layers,d.layers+d.n_layers);
         s->d.layers=s->layers.data();
         s->slots=d.max_rollback+2;
-        s->columns=d.max_rollback+d.max_rows+d.rnn_conv;
+        s->columns=d.max_rollback+std::min(d.max_rows,uint32_t(MNB_MAX_ROWS))+d.rnn_conv;
         s->U=uint64_t(d.rnn_heads)*(d.rnn_key+uint64_t(d.rnn_steps)*(d.rnn_key+d.rnn_value));
         for(const auto &l: s->layers) {s->L.emplace_back(); s->L.back().l=l;}
         *segment=s.release();
@@ -974,6 +1014,7 @@ MNB_EXPORT int mnb_expert_memory_v1(mnb_segment *s,mnb_memory *m) {
 MNB_EXPORT int mnb_place_experts_v1(mnb_segment *s,int32_t block,const int32_t *slots,const mnb_helpers *h) {
     return on(s,[&]{
         need(!s->ready && !s->peer && slots && h && h->start && h->finish,"invalid expert placement");
+        need(uint64_t(s->d.experts_used)*s->d.max_rows<=mk::MAX_JOBS,"too many rows for experts on another card");
         const auto &l=s->layer(block);
         need(l.l.ffn==MNB_FFN_ROUTED && l.w.empty() && !s->places.count(block),"place experts of a routed block once, before uploading");
         int32_t next=0;
@@ -1215,8 +1256,8 @@ int mnb_segment_warm(mnb_segment *s) {
     return on(s,[&]{
         need(s->ready,"segment not finished");
         std::vector<float> x(size_t(s->d.max_rows)*s->d.width*s->d.streams,1.f);
-        for(const uint32_t at: {0u,s->d.index_top_k}) for(uint32_t rows=1;rows<=s->d.max_rows;rows++) {
-            if(at+rows>s->d.capacity) continue;
+        for(const uint32_t at: {0u,s->d.index_top_k}) for(uint32_t rows=1;rows<=s->d.max_rows;rows=rows<16?rows+1:rows*2) {
+            if(uint64_t(at)+rows>s->d.capacity) continue;
             s->clear(at);
             s->decode(rows,x.data(),x.data());
             std::fill(x.begin(),x.end(),1.f);
@@ -1269,6 +1310,19 @@ int mnb_segment_check(mnb_segment *s,const mnb_check_args *a) {
         const auto bytes=[&](const Memory &from,uint64_t n,void *to) {
             s->dev->wait();
             hip(hipMemcpy(to,from.p,n,hipMemcpyDeviceToHost),"cannot read from the device");
+        };
+        // Decoding runs large batches through the attention steps in pieces. A check of one step needs room for all its rows.
+        const auto whole_batch=[&](auto step) {
+            if(rows>s->piece) s->attention_steps(rows);
+            try {
+                step();
+                s->dev->wait();
+            } catch(...) {
+                (void)hipStreamSynchronize(s->dev->stream);
+                if(rows>s->piece) s->attention_steps(s->piece);
+                throw;
+            }
+            if(rows>s->piece) s->attention_steps(s->piece);
         };
         const auto rows_out=[&](const Memory &from,uint64_t n) {s->get(from.p,a->out,R*n);};
 
@@ -1409,18 +1463,14 @@ int mnb_segment_check(mnb_segment *s,const mnb_check_args *a) {
             const uint64_t held=end+rows;
             sizes(G*(I+1),held);
             split({{&s->iq,G*I},{&s->iw,G}});
-            Memory b(R*held*4);
-            std::swap(b,s->score);
-            try {s->scores(l,end,rows); s->get(s->score.p,a->out,R*held);} catch(...) {std::swap(b,s->score); throw;}
-            std::swap(b,s->score);
+            whole_batch([&]{s->scores(l,end,rows); s->get(s->score.p,a->out,R*held);});
         } else if(a->op==MNB_CHECK_SELECT) {
             kind(MNB_MIXER_ATTENTION);
             const uint64_t most=std::min(end+rows,d.index_top_k);
             sizes(G*(I+1),most);
             split({{&s->iq,G*I},{&s->iw,G}});
-            s->select(l,end,rows);
             std::vector<int32_t> c(R*most);
-            bytes(s->chosen,c.size()*4,c.data());
+            whole_batch([&]{s->select(l,end,rows); bytes(s->chosen,c.size()*4,c.data());});
             for(size_t i=0;i<c.size();i++) a->out[i]=float(c[i]);
         } else if(a->op==MNB_CHECK_ATTEND) {
             kind(MNB_MIXER_ATTENTION);
@@ -1438,10 +1488,12 @@ int mnb_segment_check(mnb_segment *s,const mnb_check_args *a) {
             }
             Memory both(R*most*4);
             split({{&s->h,A},{&both,most}});
-            hip(hipMemcpy(s->chosen.p,c.data(),c.size()*4,hipMemcpyHostToDevice),"cannot write to the device");
-            hip(hipMemcpy(s->counts.p,n.data(),n.size()*4,hipMemcpyHostToDevice),"cannot write to the device");
-            s->attend(l,s->h.f(),s->o.f(),end,rows);
-            rows_out(s->o,A);
+            whole_batch([&]{
+                hip(hipMemcpy(s->chosen.p,c.data(),c.size()*4,hipMemcpyHostToDevice),"cannot write to the device");
+                hip(hipMemcpy(s->counts.p,n.data(),n.size()*4,hipMemcpyHostToDevice),"cannot write to the device");
+                s->attend(l,s->h.f(),s->o.f(),end,rows);
+                rows_out(s->o,A);
+            });
         } else if(a->op==MNB_CHECK_UPDATE) {
             kind(MNB_MIXER_RECURRENT);
             const uint64_t H=d.rnn_heads,V=d.rnn_value,size=H*V*d.rnn_key,n=s->U+H*V+H+H*d.rnn_steps;

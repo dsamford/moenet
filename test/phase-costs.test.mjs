@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {duplexPair} from 'node:stream';
-import {exactPlanner,flashDiscovery} from '../tools/flash-discovery.mjs';
+import {exactPlanner,flashDiscovery,receiveFlashAssignment} from '../tools/flash-discovery.mjs';
 import {phaseHistory,phaseRates} from '../runtime/wan/phase-costs.mjs';
 import {residentStages,residentPrices} from '../runtime/wan/resident-experts.mjs';
 import {gpuModel} from '../runtime/wan/gpu-model.mjs';
@@ -10,6 +10,7 @@ import {assembleFlash,validateFlashAssignment} from '../tools/flash-auto.mjs';
 import {flashRoute} from '../runtime/wan/flash-runtime.mjs';
 import lab from './fixtures/automatic-lab.json' with {type:'json'};
 import archived from './fixtures/nano-phase-replay.json' with {type:'json'};
+import pair from './fixtures/nano-two-worker-replay.json' with {type:'json'};
 
 const scope=model=>model==='flash'?
   {model,digest:'f'.repeat(64),profile:'flash-mxfp4',rows:8,verifyRows:4}:
@@ -27,7 +28,7 @@ function sample(model,{layerCounts,prefill,generation}) {
   return {model,profile,modelSha256:digest,rows,returnMode:'head',devices:devices.map(({site,id,worker},index)=>{
     const layers=layerCounts[index],firstLayer=offset+1;
     offset+=layers;
-    const point=({rows,batches,serviceMs})=>[{rows,batches,serviceMs:serviceMs[index]}];
+    const point=({rows,batches,serviceMs,dispatchMs})=>[{rows,batches,serviceMs:serviceMs[index],dispatchMs:dispatchMs?.[index]}];
     return {site,id,index,layers,firstLayer,lastLayer:offset,tail:index===devices.length-1,coordinator:!index,
       ...worker,splits:[],helperOwners:[],generation:point(generation),prefill:point(prefill)};
   })};
@@ -52,6 +53,33 @@ test('independent Nano terminal residual passes the lab generation range check, 
     t.diagnostic(row.layout+' estimated terminal ms '+JSON.stringify({generation:predicted,prefill,shortfall}));
     if(row.layout==='W') assert.ok(shortfall>0,'the final blocks alone do not explain the prompt error');
   }
+});
+
+test('Nano 16K fixed-4 learns two R9700s with head return before each of five later requests',t=>{
+  const s=scope('nano'),sites=sitesFor('nano',3),history=phaseHistory();
+  const cards=sites.flatMap(({id,devices})=>devices.map(d=>({...d,site:id})));
+  const errors=[];
+  let frozen;
+  for(const [i,run] of pair.entries()) {
+    // First score the next request. Only then is it eligible for training.
+    const plan=history.prices(s,sites);
+    if(i<2) assert.equal(plan,undefined);
+    else {
+      const stages=residentStages(plan,cards,'nano');
+      assert.ok(plan.cards.every(c=>c.fixedUs>0&&c.prefillFixedUs>0));
+      const {expertCostMs,expertPrefillMs}=residentPrices(stages,run.layerCounts);
+      frozen??=stages;
+      const baseline=residentPrices(frozen,run.layerCounts);
+      errors.push([mae(expertPrefillMs,run.prefill.serviceMs),mae(expertCostMs,run.generation.serviceMs),
+        mae(baseline.expertPrefillMs,run.prefill.serviceMs),mae(baseline.expertCostMs,run.generation.serviceMs)]);
+    }
+    history.record(s,sites,sample('nano',run));
+  }
+  const mean=i=>total(errors.map(row=>row[i]))/errors.length;
+  assert.equal(errors.length,5);
+  t.diagnostic('Two-worker MAE in ms per stage '+JSON.stringify({prefill:mean(0),generation:mean(1),
+    frozenPrefill:mean(2),frozenGeneration:mean(3)}));
+  assert.ok(mean(0)<mean(2)&&mean(1)<mean(3),'compare against keeping the first confirmed calibration');
 });
 
 test('Nano fixed-4 WAN replay trains on two earlier runs and scores three held-out cuts',t=>{
@@ -216,22 +244,33 @@ test('variable verification weights each measured width by batches and applies t
 
 test('Flash discovery reapplies local phase history on a fresh offer only for a compatible bound roster',async t=>{
   const [home,remote]=sitesFor('flash',5);
-  const messages=new Map();
+  const aux={...remote,id:'aux',devices:[remote.devices.pop()]};
+  const messages=new Map(),workers=new Map();
+  let upgradedLab=false,splitReady=false,expectStage;
   const server=flashDiscovery({beat:Buffer.alloc(16),log(){},busy:()=>false,
     put:async(socket,msg)=>messages.set(socket,msg),
     get:async socket=>{
-      const msg=messages.get(socket);
-      if(msg.op==='refresh') return {inventory:remote};
+      const msg=messages.get(socket),inventory=workers.get(socket);
+      if(msg.op==='refresh') {
+        assert.equal(msg.stageCosts,expectStage);
+        assert.equal(msg.splitCosts,expectStage);
+        return {inventory,...((inventory===aux||upgradedLab)&&msg.stageCosts===1&&{stageCosts:1}),
+          ...(splitReady&&msg.splitCosts===1&&{splitCosts:1})};
+      }
       assert.equal(msg.op,'assign');
-      const {session}=validateFlashAssignment({site:'lab',coordinator:false},remote,msg.route);
+      const {session}=validateFlashAssignment({site:inventory.id,coordinator:false},inventory,msg.route);
       return {accepted:session.fingerprint};
     }});
   async function assign(exact=exactPlanner,id='site1') {
-    const [a,b]=duplexPair();
-    t.after(()=>{a.destroy();b.destroy();});
-    const offer=server.offer(a,a,{id,inventory:remote,exact,pools:1});
-    const binding=await server.assign({context:32768,epoch:1,links:{lab:{rttMs:20}}},{},home,{});
-    await offer;
+    expectStage=exact===exactPlanner?1:undefined;
+    const offers=[aux,remote].map(inventory=>{
+      const [a,b]=duplexPair();
+      t.after(()=>{a.destroy();b.destroy();});
+      workers.set(a,inventory);
+      return server.offer(a,a,{id:inventory===aux?'site2':id,inventory,exact,pools:1});
+    });
+    const binding=await server.assign({context:32768,epoch:1,include:['aux','lab'],links:{lab:{rttMs:20},aux:{rttMs:20}}},{},home,{});
+    await Promise.all(offers);
     return binding;
   }
   const first=await assign();
@@ -241,14 +280,47 @@ test('Flash discovery reapplies local phase history on a fresh offer only for a 
   assert.equal(layerCounts.length,4);
   const point=(rows,cost,extra)=>({rows,batches:80,serviceMs:layerCounts.map((k,i)=>k*cost+(i===layerCounts.length-1?extra:0))});
   const request=sample('flash',{layerCounts,prefill:point(8,2,4),generation:point(4,1,3)});
-  for(const d of request.devices) d.id=plan.devices[d.index].deviceId;
+  for(const d of request.devices) {
+    const card=plan.devices[d.index];
+    d.id=card.deviceId;
+    d.site=first.session.sites.findIndex(s=>s.id===card.site);
+  }
   first.onPhaseSample(request);
   first.onPhaseSample(structuredClone(request));
   assert.equal((await assign()).route.snapshot.expertPlan,undefined);
+  upgradedLab=true;
+  assert.equal((await assign()).route.snapshot.expertPlan,undefined);
+  splitReady=true;
+  const partial=(await assign()).route.snapshot.expertPlan;
+  assert.equal(partial.splitCosts,1);
+  assert.equal(partial.cards.length,5);
+  assert.ok(partial.cards.every(c=>c.us[0]===1000&&c.prefillUs[0]===2000));
+  splitReady=false;
+  upgradedLab=false;
   // Reoffer the measured cards alone. An unmeasured fifth GPU must
   // neither inherit a neighbour's observations nor shift sample indices.
-  remote.devices=remote.devices.filter(d=>request.devices.some(v=>v.site===1&&v.id===d.id));
-  assert.equal((await assign()).route.snapshot.expertPlan.cards[3].us[35],4000);
+  remote.devices=remote.devices.filter(d=>plan.devices.some(v=>v.site===remote.id&&v.deviceId===d.id));
+  const legacy=(await assign()).route.snapshot.expertPlan;
+  assert.equal(legacy.cards[3].us[35],4000);
+  assert.ok(legacy.cards.every(c=>!('fixedUs' in c)&&!('prefillFixedUs' in c)));
+  upgradedLab=true;
+  const upgraded=(await assign()).route.snapshot.expertPlan;
+  assert.ok(upgraded.cards.every(c=>Number.isSafeInteger(c.fixedUs)&&Number.isSafeInteger(c.prefillFixedUs)));
   assert.equal((await assign(exactPlanner-1)).route.snapshot.expertPlan,undefined);
   assert.equal((await assign(exactPlanner,'other')).route.snapshot.expertPlan,undefined);
+});
+
+test('Flash workers acknowledge stage costs only on explicit refresh requests',async t=>{
+  const [home,lab]=sitesFor('flash',5);
+  const {manifestSha256}=home;
+  const route=assembleFlash({manifestSha256,epoch:1,context:32768,relay:true},[home,lab]);
+  const {session:{fingerprint}}=flashRoute(route.snapshot,route.options);
+  const [socket,b]=duplexPair();
+  t.after(()=>{socket.destroy();b.destroy();});
+  const sent=[],queue=[{offered:true},{op:'refresh'},{op:'refresh',stageCosts:1},{op:'refresh',stageCosts:true},
+    {op:'assign',route,fingerprint},{op:'load',fingerprint}];
+  await receiveFlashAssignment({config:{site:'lab',coordinator:false,manifestSha256},id:'worker',
+    inventory:lab,probe:async()=>({snapshot:lab}),state:import.meta.filename+'.unused',socket,read:socket,
+    beat:Buffer.alloc(16),log(){},pricer:()=>undefined,put:async(_,msg)=>sent.push(msg),get:async()=>queue.shift()});
+  assert.deepEqual(sent.filter(m=>m.inventory).map(m=>m.stageCosts),[undefined,undefined,1,undefined]);
 });
