@@ -1129,7 +1129,8 @@ test('Flash automatic four-host TLS mesh prepares standby links before warm infe
   const settings=join(l.root,'local.json'),trial=join(l.root,'trial.json');
   await writeFile(settings,JSON.stringify({site:'coordinator',coordinator:true,modelDir:l.root,bin:l.root,
     prompt:'Hello',outputTokens:16,manifestSha256:pin}));
-  await writeFile(trial,JSON.stringify({epoch:1,context:32768,rows:8,pipeline:12,format:'float32',include:names}));
+  const policy={epoch:1,context:32768,rows:8,format:'float32',include:names};
+  await writeFile(trial,JSON.stringify(policy));
   let failure;
   const waitFor=async fn=>{
     for(let i=0;i<2500;i++) {
@@ -1168,6 +1169,8 @@ test('Flash automatic four-host TLS mesh prepares standby links before warm infe
     await waitFor(s=>s.flashOffers?.length===3);
     const seen=new Set();
     for(const n of [1,2]) {
+      // Switching between omission and explicit auto must reuse the live route.
+      if(n===2) await writeFile(trial,JSON.stringify({pipeline:'auto',...policy}));
       const out=join(l.root,'mesh-'+n+'.json');
       const ticket=await control(l.state,{command:'flash-auto',settings,trial,out,track:true});
       await waitFor(s=>s.flashRun?.id===ticket.id&&s.flashRun.status!=='running');

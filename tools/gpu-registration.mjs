@@ -927,7 +927,11 @@ export async function startServer(opts,{offerWindow=prefillOffer,pipelineLimit=d
     if(!local?.site||local.coordinator!==true||local.listen||local.next||local.worker||local.approvedFingerprint)
       throw Error('Automatic Flash requires coordinator settings without a fixed route');
     if(cwd) for(const key of ['bin','decoderBin','modelDir']) if(local[key]) local[key]=resolve(cwd,local[key]);
-    const key=JSON.stringify([policy,local.site,local.workers,local.devices,local.modelDir,local.vramLimit,local.manifestSha256,
+    // The default and an explicit auto request share the same resident window.
+    // Keep numeric overrides distinct even if the first negotiation hit that depth.
+    const keyPolicy={...policy};
+    if(keyPolicy.pipeline==='auto') delete keyPolicy.pipeline;
+    const key=JSON.stringify([keyPolicy,local.site,local.workers,local.devices,local.modelDir,local.vramLimit,local.manifestSha256,
       local.coordinatorBackend,cudaPrefillRows()]);
     const run={id:fresh(),status:'running',phase:'planning'};
     await trackFlash(run,out,async()=>{

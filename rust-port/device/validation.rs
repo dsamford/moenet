@@ -313,6 +313,11 @@ fn run(case: Case, out: &Path) -> Result<()> {
 }
 fn main() -> Result<()> {
     lifetime::start()?;
+    #[cfg(feature = "hip")]
+    {
+        moenet_accelerator::set_hip_cancel_check(lifetime::cancelled);
+        moenet_accelerator::enable_hip_worker_watchdog();
+    }
     let args = std::env::args_os().skip(1).collect::<Vec<_>>();
     let [plan, path] = args.as_slice() else {
         return Err("expected CASE.json NEW_LOGITS.f32".into());

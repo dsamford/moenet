@@ -42,6 +42,8 @@ fn round_trip(backend: &str) -> Result<()> {
 #[test]
 #[ignore = "requires two available HIP GPUs with bidirectional peer access"]
 fn hip_peer() -> Result<()> {
+    // This ignored test runs in its own process, outside moenet-gpu.
+    moenet_accelerator::enable_hip_worker_watchdog();
     round_trip("hip")
 }
 

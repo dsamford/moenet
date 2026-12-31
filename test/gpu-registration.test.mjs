@@ -258,13 +258,13 @@ test('an approved registration transfers just the two shards then hands the same
   let upstream,downstream;
   const end=Promise.withResolvers();
   const options={state,bind:host,port,'model-dir':source};
-  const serverHooks={log,probe,async sendFiles(socket,read,dir){
+  const serverHooks={log,probe,pipelineLimit:async()=>16,async sendFiles(socket,read,dir){
     upstream=socket;
     return sendLayers(socket,read,dir,check);
   },async run(args,{socket,read}){
     assert.equal(socket,upstream);
     assert.equal(args.tokens,16384);
-    assert.equal(args.pipeline,5);
+    assert.equal(args.pipeline,16);
     assert.equal(args['warm-up'],true);
     assert.equal(args.out,join(root,'out.json'));
     const config=siteConfig(JSON.parse(await readFile(args.config)),args.tokens);
@@ -405,7 +405,7 @@ test('cache-only mTLS sessions negotiate per-card budgets without model transfer
     await put({cached:true,reusedBytes:38292870976,verifyMs:15});
     assert.equal((await get()).ready,true);
     assert.equal((await waitFor('ready')).limits.drafts,3);
-    const task={id,command:'run',tokens:16384,pipeline:'auto',out:join(root,'legacy.json')};
+    const task={id,command:'run',tokens:16384,out:join(root,'legacy.json')};
     await assert.rejects(control(state,{...task,draftMode:'adaptive'}),/upgraded worker/);
     await assert.rejects(control(state,{...task,draftMode:'ahead'}),/upgraded worker/);
     // An older worker reads float32 only. Asking for more never falls back.
@@ -429,7 +429,7 @@ for(const {name,rows,depth,options,counts,extended=false,offeredRows=1024} of [
   {name:'resident Nano sends a small negotiated eight-row window explicitly and reuses the capped depth',
     rows:8,depth:4,options:{rows:'8',pipeline:12,draftMode:'fixed'},counts:[9,9,10],extended:true,offeredRows:32},
   {name:'resident Nano negotiates 2048 pending rows with a capable decoder and keeps it across requests',
-    rows:16,depth:128,options:{pipeline:'auto'},counts:[9,13,6],extended:true,offeredRows:2048},
+    rows:16,depth:128,options:{},counts:[9,13,6],extended:true,offeredRows:2048},
   {name:'resident worker reuses one authenticated route for 256 and 1024 and releases it explicitly',
     rows:8,depth:8,options:{rows:'8',pipeline:8,draftMode:'fixed'},counts:[9,9,10]},
   {name:'resident MXFP4 defaults to fixed-4, reuses seven slots across policies and places by 16-row timings',

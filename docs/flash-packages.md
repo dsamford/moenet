@@ -97,8 +97,10 @@ By default workers offer all supported visible cards and free dedicated VRAM sub
 Save the following as `policy.json`. Here `include` requires both workers in order, leaving GPU choice and layer counts automatic. Use `["lab"]` for only the lab. Omit `include` to consider all available offers and allow unused sites to sit out. The final site needs a local split with the tail. Removing `format` selects INT8 on internet links and float32 locally.
 
 ~~~json
-{"context":32768,"rows":8,"pipeline":12,"format":"float32","include":["middle","lab"]}
+{"context":32768,"rows":8,"format":"float32","include":["middle","lab"]}
 ~~~
+
+Automatic placement defaults to the [negotiated prompt window](joined-prefill-telemetry.md). Omitting `pipeline` is equivalent to `"pipeline":"auto"`. To cap the window, use a number such as `"pipeline":12`. Flash requires at least two frames. Release a resident route before changing its depth.
 
 Check `flashOffers` for the intended aliases, enrollment codes and GPU counts before running. The coordinator refreshes inventory, plans, provisions and waits for the GPUs to load. Each site independently checks the assignment and fingerprint. No probe or route files need to be exchanged.
 

@@ -7,6 +7,7 @@
 use std::ops::Range;
 
 mod hip;
+pub use hip::watch::{enable_hip_worker_watchdog, set_hip_cancel_check};
 mod intel;
 #[cfg(target_os = "macos")]
 mod metal;
@@ -137,6 +138,10 @@ impl Device {
         })
     }
 
+    /// Backend identity for peer admission, independent of product names.
+    pub fn is_hip(&self) -> bool {
+        (self.driver.as_ref() as &dyn std::any::Any).is::<hip::Host>()
+    }
     pub fn architecture(&self) -> Option<&'static str> {
         self.driver.architecture()
     }
