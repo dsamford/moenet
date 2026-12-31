@@ -54,7 +54,23 @@ for(const profile of ['mxfp4','flash-mxfp4']) test(profile+' retains joins per l
   const {prompt,output}=report.summary.workers.find(w=>w.index===3);
   assert.deepEqual(prompt.joined.map(j=>[j.rows,j.groups,j.gpuMs.p50,j.serviceMs.p50,j.waitMs.p50]),
     [[12,1,2.4,2.7,0],[16,1,2.6,3.1,.5]]);
+  // W3 joined all four frames. W5 joined three and ran its short
+  // last frame alone. Both keep the raw timeline and output timings.
+  assert.equal(prompt.batches,4);
+  assert.equal(prompt.singleFrames,0);
+  assert.equal(prompt.gpuMs,null);
+  assert.equal(prompt.pipeMs,null);
+  assert.equal(prompt.busyPercent,null);
+  assert.deepEqual(prompt.byRows,[]);
+  const otherGpu=report.summary.workers.find(w=>w.index===5).prompt;
+  assert.equal(otherGpu.singleFrames,1);
+  assert.equal(otherGpu.gpuMs.n,1);
+  assert.equal(otherGpu.pipeMs.n,1);
+  assert.deepEqual(otherGpu.byRows.map(a=>a.rows),[4]);
+  assert.equal(output.gpuMs.n,1);
+  assert.equal(output.pipeMs.n,1);
   assert.equal(output.joined,undefined);
+  assert.match(render(report),/only single-frame executions/);
   assert.match(render(report),/Joined prompt batches/);
   const changed=structuredClone(other);
   changed.batches.columns.join0WaitMs.fill(1,0,2);
