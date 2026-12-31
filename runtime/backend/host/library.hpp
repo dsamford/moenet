@@ -51,6 +51,7 @@ struct Library {
     MNB_FUNCTIONS(MNB_POINTER)
 #undef MNB_POINTER
     decltype(&mnb_device_location) device_location=nullptr; // optional
+    mnb_rows_v1_fn rows_v1=nullptr;
     mnb_bind_experts_v1_fn bind_experts_v1=nullptr;
     mnb_expert_memory_v1_fn expert_memory_v1=nullptr;
     mnb_expert_read_v2_fn expert_read_v2=nullptr;
@@ -96,6 +97,7 @@ struct Library {
         MNB_FUNCTIONS(MNB_FIND)
 #undef MNB_FIND
         device_location=reinterpret_cast<decltype(device_location)>(find("mnb_device_location"));
+        rows_v1=reinterpret_cast<mnb_rows_v1_fn>(find("mnb_rows_v1"));
         bind_experts_v1=reinterpret_cast<mnb_bind_experts_v1_fn>(find("mnb_bind_experts_v1"));
         expert_memory_v1=reinterpret_cast<mnb_expert_memory_v1_fn>(find("mnb_expert_memory_v1"));
         expert_read_v2=reinterpret_cast<mnb_expert_read_v2_fn>(find("mnb_expert_read_v2"));
@@ -121,6 +123,16 @@ inline mnb_device_info query(const Library &lib,int index) {
     i.struct_size=sizeof(i);
     if(lib.device_query(index,&i)) throw std::runtime_error(lib.last_error(nullptr));
     return i;
+}
+
+// The largest batch for this device and model. An answer outside the header's range is a fault of the library.
+inline mnb_rows most_rows(const Library &lib,mnb_device *dev,const mnb_segment_desc &d) {
+    mnb_rows r{};
+    r.struct_size=sizeof(r);
+    if(!lib.rows_v1) {r.max_rows=MNB_MAX_ROWS; r.flags=MNB_ROWS_EXACT; return r;} // the rule for ABI v1
+    if(lib.rows_v1(dev,&d,&r)) throw std::runtime_error(lib.last_error(dev));
+    if(r.max_rows<MNB_MAX_ROWS || r.max_rows>MNB_MAX_PROMPT_ROWS || r.best_rows>r.max_rows) throw std::runtime_error("invalid answer to the row query");
+    return r;
 }
 
 // Faster paths that a backend knows but this device doesn't offer, with the reason. Without this, a path that broke, say

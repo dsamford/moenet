@@ -1,0 +1,241 @@
+.version 8.0
+.target sm_80
+.address_size 64
+
+// One CTA handles 16 output rows of one job. Each group of eight
+// threads owns a row, lane i computes the signed dot of quartet i.
+// A job's matrix is resident in original GGUF order (17 bytes / 32).
+.visible .entry mx_project(
+    .param .u64 weights, .param .u64 codes, .param .u64 scales,
+    .param .u64 output, .param .u32 cols, .param .u32 rows, .param .u32 mode
+) {
+    .reg .b32 t, lane, row, job, k, n, b, num, i, q, a, s, e, z, u, v, w, shift;
+    .reg .b32 sel, neg, sign, pos, dot, tmp, profile, source;
+    .reg .b64 bank, data, inptr, steps, outptr, off;
+    .reg .pred ggml, cpu, high, small, odd, more, owner;
+    .reg .f32 x, d, sc, y, evenAcc, oddAcc, partial;
+    .reg .f64 wide, wd, ws, wx;
+
+    ld.param.u64 bank, [weights];
+    ld.param.u64 inptr, [codes];
+    ld.param.u64 steps, [scales];
+    ld.param.u64 outptr, [output];
+    ld.param.u32 k, [cols];
+    ld.param.u32 n, [rows];
+    ld.param.u32 profile, [mode];
+    setp.eq.u32 ggml, profile, 1;
+    setp.eq.u32 cpu, profile, 0;
+    mov.u32 t, %tid.x;
+    mov.u32 job, %ctaid.y;
+    mov.u32 row, %ctaid.x;
+    shr.u32 i, t, 3;
+    mad.lo.u32 row, row, 16, i;
+    and.b32 lane, t, 7;
+    setp.eq.u32 owner, lane, 0;
+    shr.u32 num, k, 5;
+    // Each record contains a matrix pointer and an input row index.
+    // Quantized latent rows are shared. Output and hidden rows are per job.
+    mul.wide.u32 off, job, 16;
+    add.u64 bank, bank, off;
+    ld.global.u64 data, [bank];
+    ld.global.u32 source, [bank+8];
+    mul.lo.u32 i, row, num;
+    mul.wide.u32 off, i, 17;
+    add.u64 data, data, off;
+    mul.lo.u32 i, source, num;
+    mul.wide.u32 off, i, 4;
+    add.u64 steps, steps, off;
+    shl.b32 i, lane, 2;
+    mad.lo.u32 i, source, k, i;
+    cvt.u64.u32 off, i;
+    add.u64 inptr, inptr, off;
+    mad.lo.u32 i, job, n, row;
+    mul.wide.u32 off, i, 4;
+    add.u64 outptr, outptr, off;
+    and.b32 i, lane, 3;
+    shl.b32 i, i, 2;
+    cvt.u64.u32 off, i;
+    add.u64 bank, data, off;
+    and.b32 shift, lane, 4;
+    mov.f32 evenAcc, 0f00000000;
+    mov.f32 oddAcc, 0f00000000;
+    mov.f64 wide, 0d0000000000000000;
+    mov.u32 b, 0;
+loop:
+    ld.global.u8 e, [data];
+    ld.global.u8 q, [bank+1];
+    ld.global.u8 u, [bank+2];
+    ld.global.u8 v, [bank+3];
+    ld.global.u8 w, [bank+4];
+    ld.global.u32 a, [inptr];
+    ld.global.f32 d, [steps];
+    // Scale equals 2^(e-128), including the two subnormal cases.
+    setp.lt.u32 small, e, 2;
+    sub.u32 z, e, 1;
+    shl.b32 z, z, 23;
+    mov.u32 tmp, 0x00200000;
+    shl.b32 tmp, tmp, e;
+    selp.b32 s, tmp, z, small;
+    mov.b32 sc, s;
+    // Low and high nibbles are separated by 16 logical columns.
+    shl.b32 u, u, 8;
+    shl.b32 v, v, 16;
+    shl.b32 w, w, 24;
+    or.b32 q, q, u;
+    or.b32 v, v, w;
+    or.b32 q, q, v;
+    shr.u32 q, q, shift;
+    and.b32 sign, q, 0x08080808;
+    shr.u32 sign, sign, 3;
+    mul.lo.u32 sign, sign, 255;
+    and.b32 q, q, 0x07070707;
+    shr.u32 tmp, q, 4;
+    or.b32 tmp, q, tmp;
+    and.b32 tmp, tmp, 0x00ff00ff;
+    shr.u32 sel, tmp, 8;
+    or.b32 sel, sel, tmp;
+    prmt.b32 pos, 0x03020100, 0x0c080604, sel;
+    prmt.b32 neg, 0xfdfeff00, 0xf4f8fafc, sel;
+    // For each signed byte select sign ? neg : pos.
+    lop3.b32 q, sign, neg, pos, 0xca;
+    dp4a.s32.s32 dot, q, a, 0;
+    @ggml bra gg;
+    // Native products reduce the 32 integer products before scaling.
+    shfl.sync.bfly.b32 tmp, dot, 4, 31, 0xffffffff;
+    add.s32 dot, tmp, dot;
+    shfl.sync.bfly.b32 tmp, dot, 2, 31, 0xffffffff;
+    add.s32 dot, tmp, dot;
+    shfl.sync.bfly.b32 tmp, dot, 1, 31, 0xffffffff;
+    add.s32 dot, tmp, dot;
+    @cpu bra fp64;
+    cvt.rn.f32.s32 x, dot;
+    mul.rn.f32 y, d, sc;
+    fma.rn.f32 evenAcc, x, y, evenAcc;
+    bra next;
+fp64:
+    cvt.f64.f32 wd, d;
+    cvt.f64.f32 ws, sc;
+    cvt.rn.f64.s32 wx, dot;
+    mul.rn.f64 wd, ws, wd;
+    mul.rn.f64 wx, wx, wd;
+    add.rn.f64 wide, wide, wx;
+    bra next;
+gg:
+    // Preserve both AVX2 FMA chains and the final reduction tree.
+    and.b32 tmp, b, 1;
+    setp.ne.u32 odd, tmp, 0;
+    cvt.rn.f32.s32 x, dot;
+    mul.rn.f32 y, d, sc;
+    @odd fma.rn.f32 oddAcc, y, x, oddAcc;
+    @!odd fma.rn.f32 evenAcc, y, x, evenAcc;
+next:
+    add.u64 data, data, 17;
+    add.u64 bank, bank, 17;
+    add.u64 inptr, inptr, 32;
+    add.u64 steps, steps, 4;
+    add.u32 b, b, 1;
+    setp.lt.u32 more, b, num;
+    @more bra loop;
+    @cpu cvt.rn.f32.f64 evenAcc, wide;
+    @!ggml bra store;
+    add.rn.f32 evenAcc, evenAcc, oddAcc;
+    shfl.sync.bfly.b32 partial, evenAcc, 4, 31, 0xffffffff;
+    add.rn.f32 evenAcc, partial, evenAcc;
+    shfl.sync.bfly.b32 partial, evenAcc, 2, 31, 0xffffffff;
+    add.rn.f32 evenAcc, evenAcc, partial;
+    shfl.sync.bfly.b32 partial, evenAcc, 1, 31, 0xffffffff;
+    add.rn.f32 evenAcc, evenAcc, partial;
+store:
+    @owner st.global.f32 [outptr], evenAcc;
+    ret;
+}
+
+// Fork-only numerical profile. Match CUDA 13.2's precise FP32 tanhf
+// expansion for positive x/16, then square the capped ReLU. In the two
+// CPU parity profiles Rust instead applies its original activation.
+.visible .entry mx_activate(.param .u64 array, .param .u32 count) {
+    .reg .b32 i, t, n;
+    .reg .b64 p, off;
+    .reg .pred end, large, sat;
+    .reg .f32 x, a, b, c, d, z;
+    ld.param.u64 p, [array];
+    ld.param.u32 n, [count];
+    mov.u32 t, %tid.x;
+    mov.u32 i, %ctaid.x;
+    mad.lo.u32 i, i, 128, t;
+    setp.ge.u32 end, i, n;
+    @end ret;
+    mul.wide.u32 off, i, 4;
+    add.u64 p, p, off;
+    ld.global.f32 x, [p];
+    max.f32 x, x, 0f00000000;
+    mul.rn.f32 x, x, 0f3d800000;
+    mul.rn.f32 a, x, 0f4038aa3b;
+    ex2.approx.ftz.f32 a, a;
+    add.rn.f32 a, a, 0f3f800000;
+    rcp.approx.ftz.f32 a, a;
+    fma.rn.f32 a, a, 0fc0000000, 0f3f800000;
+    setp.ge.f32 sat, x, 0f41102cb4;
+    selp.f32 a, 0f3f800000, a, sat;
+    mul.rn.f32 b, x, x;
+    fma.rn.f32 c, b, 0f3c80f082, 0fbd563cae;
+    fma.rn.f32 c, c, b, 0f3e085941;
+    fma.rn.f32 c, c, b, 0fbeaaa9ed;
+    mul.rn.f32 c, c, b;
+    fma.rn.f32 d, c, x, x;
+    setp.ge.f32 large, x, 0f3f19999a;
+    selp.f32 z, a, d, large;
+    mul.rn.f32 z, z, 0f41800000;
+    mul.rn.f32 z, z, z;
+    st.global.f32 [p], z;
+    ret;
+}
+
+// One warp per quantization block. Preserve both div.rn operations and
+// the native zero/subnormal rule. Each column count is divisible by 128.
+.visible .entry mx_pack(.param .u64 input, .param .u64 codes, .param .u64 steps, .param .u32 count) {
+    .reg .b32 i, t, n, lane, q;
+    .reg .b64 xptr, cptr, dptr, off;
+    .reg .pred tiny, head, stop;
+    .reg .f32 x, m, a, d, r;
+    ld.param.u64 xptr, [input];
+    ld.param.u64 cptr, [codes];
+    ld.param.u64 dptr, [steps];
+    ld.param.u32 n, [count];
+    mov.u32 i, %ctaid.x;
+    mov.u32 t, %tid.x;
+    mad.lo.u32 i, i, 128, t;
+    setp.ge.u32 stop, i, n;
+    @stop ret;
+    mul.wide.u32 off, i, 4;
+    add.u64 xptr, xptr, off;
+    ld.global.f32 x, [xptr];
+    cvt.u64.u32 off, i;
+    add.u64 cptr, cptr, off;
+    and.b32 lane, i, 31;
+    setp.eq.u32 head, lane, 0;
+    shr.u32 t, i, 5;
+    mul.wide.u32 off, t, 4;
+    add.u64 dptr, dptr, off;
+    abs.f32 m, x;
+    shfl.sync.bfly.b32 a, m, 1, 31, 0xffffffff;
+    max.f32 m, a, m;
+    shfl.sync.bfly.b32 a, m, 2, 31, 0xffffffff;
+    max.f32 m, a, m;
+    shfl.sync.bfly.b32 a, m, 4, 31, 0xffffffff;
+    max.f32 m, a, m;
+    shfl.sync.bfly.b32 a, m, 8, 31, 0xffffffff;
+    max.f32 m, a, m;
+    shfl.sync.bfly.b32 a, m, 16, 31, 0xffffffff;
+    max.f32 m, a, m;
+    div.rn.f32 d, m, 0f42fe0000;
+    setp.lt.f32 tiny, d, 0f00800000;
+    selp.f32 d, 0f00000000, d, tiny;
+    @head st.global.f32 [dptr], d;
+    div.rn.f32 r, 0f3f800000, d;
+    selp.f32 r, 0f00000000, r, tiny;
+    mul.rn.f32 x, x, r;
+    cvt.rni.s32.f32 q, x;
+    st.global.u8 [cptr], q;
+    ret;
+}

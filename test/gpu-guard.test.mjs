@@ -75,6 +75,14 @@ test('each row and output count keeps its own graph in one shared compute buffer
   assert.equal(nativeEnvironment(undefined,{MOENET_ROW_GRAPHS:'0'},'linux').MOENET_ROW_GRAPHS,undefined);
 });
 
+test('only the off switch of the Intel keep-awake thread reaches a GPU worker',()=>{
+  const env=(value,device='Vulkan0',platform='linux')=>nativeEnvironment(device,{MOENET_GPU_KEEP_AWAKE:value},platform).MOENET_GPU_KEEP_AWAKE;
+  assert.equal(env('0'),'0');
+  assert.equal(env('0','Vulkan0','win32'),'0');
+  assert.equal(env('70'),undefined);
+  assert.equal(nativeEnvironment(undefined,{MOENET_GPU_KEEP_AWAKE:'0'},'linux').MOENET_GPU_KEEP_AWAKE,undefined);
+});
+
 test('the scheduler guard inspects every graph before dispatch and binds both patches to the bridge',()=>{
   const patched=gpuContext(scheduler.join('\n'));
   assert.match(patched,/moenet_gpu::check_graph\(sched\.get\(\), gf\);\s+auto status = ggml_backend_sched_graph_compute_async/);

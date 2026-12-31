@@ -1,0 +1,172 @@
+{
+  "source": "b29265ecdd7b9a0e8cfca670478910af71622c87",
+  "producer": {
+    "rust": "9eb4c3bf8982b3293e30c1de5233cfc7f0f71a9794f11dbc2da41e2b23ca6a70",
+    "oracle": "30ff3c730189e88267abbb291620c4225f89d8b7bc9b63d618a4d60a8ba586c7"
+  },
+  "device": "RTX 5090",
+  "vectors": [
+    {
+      "family": "nano",
+      "dtype": "mxfp4",
+      "rows": 8,
+      "used": 8,
+      "experts": 15,
+      "fixture": "859204d5b59eac6799475d1443a8f2c43c4dc426ef027b998f4d52524161eeb6",
+      "result": "36792c56213417b4886da852585a328f60e33be6f3f12a8d4bdafcaa32a8781a"
+    },
+    {
+      "family": "nano",
+      "dtype": "mxfp4",
+      "rows": 16,
+      "used": 10,
+      "experts": 10,
+      "fixture": "58559bfbebc968e309360ea39a8510e7ef40fd87336381be02533ab6cbe63dd5",
+      "result": "d080dbd1598bc99680c31efc5351458cf2f96f659338b0884417e6d15adfbe07"
+    },
+    {
+      "family": "nano",
+      "dtype": "mxfp4",
+      "rows": 16,
+      "used": 1,
+      "experts": 1,
+      "fixture": "70e1e572fe2af1c975c12e997371bd9ad2845d02efe11373e285e0d55638d44d",
+      "result": "7f9e0e8bea3ad2604f553c6cbd0af139b3d032f20aeb4a25b8114ea1b0475862"
+    },
+    {
+      "family": "flash",
+      "dtype": "mxfp4",
+      "rows": 8,
+      "used": 8,
+      "experts": 15,
+      "fixture": "b0d2051c12f65e55422c9b1ed1b2f0291c1d5ef13559a2d033a9fc5c76de9d63",
+      "result": "174eab338a1f1cde3f0599e504a39be9ea415978bf5a6a1256f027385a916c4e"
+    },
+    {
+      "family": "flash",
+      "dtype": "mxfp4",
+      "rows": 16,
+      "used": 10,
+      "experts": 10,
+      "fixture": "daa4fdfc913ba5bc87ae4089ecda3a87f20b684559d3e226bf35052a601b9e9d",
+      "result": "093b2338265f6a60355391b72474c8fdc2cfefc3809ea850122c0395b88db9c7"
+    },
+    {
+      "family": "flash",
+      "dtype": "mxfp4",
+      "rows": 16,
+      "used": 1,
+      "experts": 1,
+      "fixture": "36185a6cc3ce884400ce12ebd3c1ddfe9eda2650d5165d426299e35586daee6c",
+      "result": "e4a96b10a494bcd22109adcf282bd151f97037b99e0ec4629d23db0e99c2b446"
+    },
+    {
+      "family": "nano",
+      "dtype": "q8_0",
+      "rows": 8,
+      "used": 8,
+      "experts": 15,
+      "fixture": "8085ebdcbb3edc53b9ca1a069d94bbe0dc670d2a655296184bfbd0dceccdd3b0",
+      "result": "1c68bbfd4b42696ae1812a70bab2eb8da22034179e62d840ef46955ab28d81ac"
+    },
+    {
+      "family": "nano",
+      "dtype": "q8_0",
+      "rows": 16,
+      "used": 10,
+      "experts": 10,
+      "fixture": "1199c56dfee857565ca4ea0ad2d4677b038a77ea35c94925169b2753e3b4a7df",
+      "result": "95c9c48df972708a59df290907597d40591c26a3a53ab4e0410287b81ffcec53"
+    },
+    {
+      "family": "nano",
+      "dtype": "q8_0",
+      "rows": 16,
+      "used": 1,
+      "experts": 1,
+      "fixture": "b3a0f361a7da8d483954b3de0bc98160ac2286644338f38eea7c63fb2d06efc4",
+      "result": "bb698e48d9032e9b58654fed36733a0bb51d79984f2087dbf93c0c83fb7636f9"
+    },
+    {
+      "family": "flash",
+      "dtype": "q8_0",
+      "rows": 8,
+      "used": 8,
+      "experts": 15,
+      "fixture": "ff7e9ab298ae5a47728e477f7dc1a346865e46631b56c3fc0a3c87497ab61c4f",
+      "result": "a402e70574a859f436defb3192496417e687e595c1e01120f8a85ca211241c83"
+    },
+    {
+      "family": "flash",
+      "dtype": "q8_0",
+      "rows": 16,
+      "used": 10,
+      "experts": 10,
+      "fixture": "dba999002f434bcf94e0f1ab164a38b1ecc02692845fd020774f7a067a01889c",
+      "result": "637e159435bb3016eff83932203eb0112465be4b4e007548e5c7322a0b5a103e"
+    },
+    {
+      "family": "flash",
+      "dtype": "q8_0",
+      "rows": 16,
+      "used": 1,
+      "experts": 1,
+      "fixture": "c704c125639f47ff8f1a300b8b5fba6ba922f9aff656f1ab26e9f2c1252ddaca",
+      "result": "9436c16e572947aa096bb220041f159861e74dd58389219db62471e19bc9f8d6"
+    },
+    {
+      "family": "nano",
+      "dtype": "f16",
+      "rows": 8,
+      "used": 8,
+      "experts": 15,
+      "fixture": "64e46a260fa1065ed46ada3722ac40b5f9ac84b5fa1434d66f6ca560175a2635",
+      "result": "72556df83623623bc35fb0ea5d8c2d3b69738636ef6987b413662663a3abfb47"
+    },
+    {
+      "family": "nano",
+      "dtype": "f16",
+      "rows": 16,
+      "used": 10,
+      "experts": 10,
+      "fixture": "66b1dc9d7cf423b50e99feb1c87f2cbb25011425a3b62f290b8b5b40f2aacbac",
+      "result": "dfb622f061a0daf956b02d15a1f18529ad8ff3a660356373fb2d8a9528762319"
+    },
+    {
+      "family": "nano",
+      "dtype": "f16",
+      "rows": 16,
+      "used": 1,
+      "experts": 1,
+      "fixture": "f6c290ee0cec45ec753bb85d379088d4623ef77a48da1928c09d87d8d4fa30be",
+      "result": "8501baec8774814ec96c4ffbae61cc0efb2b66bda5c597ca08108db08e35714f"
+    },
+    {
+      "family": "flash",
+      "dtype": "f16",
+      "rows": 8,
+      "used": 8,
+      "experts": 15,
+      "fixture": "d6d07a775805fd8a22e29bda59f6801a0c2df9799d6f02da5d292cd06ef987c3",
+      "result": "ea939f283877dd9d1dae53b9463ccd2295fc3d4a95ed120e49cf6de6d2fc4ff1"
+    },
+    {
+      "family": "flash",
+      "dtype": "f16",
+      "rows": 16,
+      "used": 10,
+      "experts": 10,
+      "fixture": "7f4e4f977ef0f6e48bd499ecec1c705be7d6a2abc4c936b5c8915dbbe1020f05",
+      "result": "8d87a083ae3132cdbf6e621e1589fa13ceea2c2a90eb047be9496b8a9d06687f"
+    },
+    {
+      "family": "flash",
+      "dtype": "f16",
+      "rows": 16,
+      "used": 1,
+      "experts": 1,
+      "fixture": "b07564a24513ebeffec69333b7a3f3e2adfc4a701cbc34f5ffcfc757c33264b6",
+      "result": "48019a0a5a383787f707433b9ed3b3bc68849f319028496edf2c475ebbc9afa4"
+    }
+  ]
+}
