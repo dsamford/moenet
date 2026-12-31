@@ -1,0 +1,369 @@
+// Warp-tiled MXFP4 and Q8_0 projections on signed integer tensor cores.
+// Four warps per CTA. Each warp reuses 16 weight rows across up to eight
+// source vectors with arbitrary output slots. One MMA per 32-value block.
+// Mode 6 is native MXFP4, 7 is native Q8_0. GGML uses group_ggml.
+.visible .entry group_mma(
+    .param .u64 records, .param .u64 codes, .param .u64 steps,
+    .param .u64 output, .param .u32 cols, .param .u32 rows, .param .u32 mode
+) {
+    .reg .b32 thr, lane, warp, g, t, row, tile, col, group, jobs, k, n, blocks;
+    .reg .b32 i, j, src, src0, src1, dst0, dst1, m, qb, sb, ix, z;
+    .reg .b32 w<16>, b<8>, c<4>, e<8>, neg, pos, alt, tmp;
+    .reg .b64 rec, weight, data, scales, input, d0, d1, y0, y1, off, p, base;
+    .reg .b16 h<8>;
+    .reg .f32 a<4>, ws<8>, lo<4>, hi<4>, s, x;
+    .reg .pred q8, more, valid0, valid1;
+
+    ld.param.u64 rec, [records];
+    ld.param.u64 input, [codes];
+    ld.param.u64 d0, [steps];
+    ld.param.u64 base, [output];
+    ld.param.u32 k, [cols];
+    ld.param.u32 n, [rows];
+    ld.param.u32 m, [mode];
+    setp.eq.u32 q8, m, 7;
+    mov.u32 thr, %tid.x;
+    and.b32 lane, thr, 31;
+    shr.u32 warp, thr, 5;
+    shr.u32 g, lane, 2;
+    and.b32 t, lane, 3;
+    shl.b32 col, t, 1;
+    mov.u32 tile, %ctaid.x;
+    mad.lo.u32 tile, tile, 4, warp;
+    mad.lo.u32 row, tile, 16, g;
+    mov.u32 group, %ctaid.y;
+    mul.wide.u32 off, group, 80;
+    add.u64 rec, rec, off;
+    ld.global.u64 weight, [rec];
+    ld.global.u32 jobs, [rec+8];
+    // Padded records repeat a real input and output. Stores are predicated.
+    mul.wide.u32 off, g, 4;
+    add.u64 p, rec, off;
+    ld.global.u32 src, [p+16];
+    mul.wide.u32 off, col, 4;
+    add.u64 p, rec, off;
+    ld.global.u32 src0, [p+16];
+    ld.global.u32 src1, [p+20];
+    ld.global.u32 dst0, [p+48];
+    ld.global.u32 dst1, [p+52];
+    shr.u32 blocks, k, 5;
+
+    // A: the first k*n*(1 or 1/2) bytes are codes. Scales follow.
+    mul.lo.u32 i, k, n;
+    shr.u32 j, i, 1;
+    selp.u32 i, i, j, q8;
+    cvt.u64.u32 off, i;
+    add.u64 scales, weight, off;
+    mul.lo.u32 tile, tile, blocks;
+    mad.lo.u32 i, tile, 32, lane;
+    shl.b32 i, i, 3;
+    @q8 shl.b32 i, i, 1;
+    cvt.u64.u32 off, i;
+    add.u64 data, weight, off;
+    mad.lo.u32 i, tile, 16, g;
+    @q8 shl.b32 i, i, 1;
+    cvt.u64.u32 off, i;
+    add.u64 scales, scales, off;
+    selp.u32 qb, 2048, 1024, q8;
+    selp.u32 sb, 128, 64, q8;
+
+    // B: each four-lane group supplies one vector of 32 signed bytes.
+    shl.b32 i, t, 2;
+    mad.lo.u32 i, src, k, i;
+    cvt.u64.u32 off, i;
+    add.u64 input, input, off;
+    mul.lo.u32 i, src1, blocks;
+    mul.wide.u32 off, i, 4;
+    add.u64 d1, d0, off;
+    mul.lo.u32 i, src0, blocks;
+    mul.wide.u32 off, i, 4;
+    add.u64 d0, d0, off;
+    mov.u32 z, 0;
+    mov.u32 ix, 0;
+    mov.f32 a0, 0f00000000;
+    mov.f32 a1, 0f00000000;
+    mov.f32 a2, 0f00000000;
+    mov.f32 a3, 0f00000000;
+    // All supported widths are multiples of 128. Load 4 K blocks at a
+    // time, including aligned activation scale vectors. The IMMA results
+    // are scaled and accumulated in the original increasing K order.
+mma_k:
+    ld.global.v4.f32 {lo0,lo1,lo2,lo3}, [d0];
+    ld.global.v4.f32 {hi0,hi1,hi2,hi3}, [d1];
+    ld.global.b32 b0, [input];
+    ld.global.b32 b1, [input+16];
+    ld.global.b32 b2, [input+32];
+    ld.global.b32 b3, [input+48];
+    ld.global.b32 b4, [input+64];
+    ld.global.b32 b5, [input+80];
+    ld.global.b32 b6, [input+96];
+    ld.global.b32 b7, [input+112];
+    @q8 bra.uni mma_q8;
+    ld.global.v2.u32 {w0,w1}, [data];
+    ld.global.v2.u32 {w4,w5}, [data+256];
+    ld.global.v2.u32 {w8,w9}, [data+512];
+    ld.global.v2.u32 {w12,w13}, [data+768];
+    ld.global.u8 e0, [scales];
+    ld.global.u8 e1, [scales+8];
+    ld.global.u8 e2, [scales+16];
+    ld.global.u8 e3, [scales+24];
+    ld.global.u8 e4, [scales+32];
+    ld.global.u8 e5, [scales+40];
+    ld.global.u8 e6, [scales+48];
+    ld.global.u8 e7, [scales+56];
+
+    // MXFP4 fragment 0.
+    shr.u32 w2, w0, 16;
+    shr.u32 w3, w1, 16;
+    // Signed MX nibbles index the same positive magnitude table twice.
+    // prmt replicates a zero sign bit on selectors with bit 3 set.
+    xor.b32 alt, w0, 0x8888;
+    prmt.b32 pos, 0x03020100, 0x0c080604, w0;
+    prmt.b32 neg, 0x03020100, 0x0c080604, alt;
+    or.b32 pos, pos, 0x80808080;
+    sub.u32 tmp, pos, neg;
+    xor.b32 w0, tmp, 0x80808080;
+    xor.b32 alt, w1, 0x8888;
+    prmt.b32 pos, 0x03020100, 0x0c080604, w1;
+    prmt.b32 neg, 0x03020100, 0x0c080604, alt;
+    or.b32 pos, pos, 0x80808080;
+    sub.u32 tmp, pos, neg;
+    xor.b32 w1, tmp, 0x80808080;
+    xor.b32 alt, w2, 0x8888;
+    prmt.b32 pos, 0x03020100, 0x0c080604, w2;
+    prmt.b32 neg, 0x03020100, 0x0c080604, alt;
+    or.b32 pos, pos, 0x80808080;
+    sub.u32 tmp, pos, neg;
+    xor.b32 w2, tmp, 0x80808080;
+    xor.b32 alt, w3, 0x8888;
+    prmt.b32 pos, 0x03020100, 0x0c080604, w3;
+    prmt.b32 neg, 0x03020100, 0x0c080604, alt;
+    or.b32 pos, pos, 0x80808080;
+    sub.u32 tmp, pos, neg;
+    xor.b32 w3, tmp, 0x80808080;
+    // Exact E8M0 half-scale bits. For e=0,1 the subnormal (e+1)<<21
+    // wins the signed max. For 2..255 the normal (e-1)<<23 wins.
+    mad.lo.s32 tmp, e0, 0x00800000, -8388608;
+    mad.lo.s32 alt, e0, 0x00200000, 0x00200000;
+    max.s32 tmp, tmp, alt;
+    mov.b32 ws0, tmp;
+    mad.lo.s32 tmp, e1, 0x00800000, -8388608;
+    mad.lo.s32 alt, e1, 0x00200000, 0x00200000;
+    max.s32 tmp, tmp, alt;
+    mov.b32 ws1, tmp;
+
+    // MXFP4 fragment 1.
+    shr.u32 w6, w4, 16;
+    shr.u32 w7, w5, 16;
+    xor.b32 alt, w4, 0x8888;
+    prmt.b32 pos, 0x03020100, 0x0c080604, w4;
+    prmt.b32 neg, 0x03020100, 0x0c080604, alt;
+    or.b32 pos, pos, 0x80808080;
+    sub.u32 tmp, pos, neg;
+    xor.b32 w4, tmp, 0x80808080;
+    xor.b32 alt, w5, 0x8888;
+    prmt.b32 pos, 0x03020100, 0x0c080604, w5;
+    prmt.b32 neg, 0x03020100, 0x0c080604, alt;
+    or.b32 pos, pos, 0x80808080;
+    sub.u32 tmp, pos, neg;
+    xor.b32 w5, tmp, 0x80808080;
+    xor.b32 alt, w6, 0x8888;
+    prmt.b32 pos, 0x03020100, 0x0c080604, w6;
+    prmt.b32 neg, 0x03020100, 0x0c080604, alt;
+    or.b32 pos, pos, 0x80808080;
+    sub.u32 tmp, pos, neg;
+    xor.b32 w6, tmp, 0x80808080;
+    xor.b32 alt, w7, 0x8888;
+    prmt.b32 pos, 0x03020100, 0x0c080604, w7;
+    prmt.b32 neg, 0x03020100, 0x0c080604, alt;
+    or.b32 pos, pos, 0x80808080;
+    sub.u32 tmp, pos, neg;
+    xor.b32 w7, tmp, 0x80808080;
+    mad.lo.s32 tmp, e2, 0x00800000, -8388608;
+    mad.lo.s32 alt, e2, 0x00200000, 0x00200000;
+    max.s32 tmp, tmp, alt;
+    mov.b32 ws2, tmp;
+    mad.lo.s32 tmp, e3, 0x00800000, -8388608;
+    mad.lo.s32 alt, e3, 0x00200000, 0x00200000;
+    max.s32 tmp, tmp, alt;
+    mov.b32 ws3, tmp;
+
+    // MXFP4 fragment 2.
+    shr.u32 w10, w8, 16;
+    shr.u32 w11, w9, 16;
+    xor.b32 alt, w8, 0x8888;
+    prmt.b32 pos, 0x03020100, 0x0c080604, w8;
+    prmt.b32 neg, 0x03020100, 0x0c080604, alt;
+    or.b32 pos, pos, 0x80808080;
+    sub.u32 tmp, pos, neg;
+    xor.b32 w8, tmp, 0x80808080;
+    xor.b32 alt, w9, 0x8888;
+    prmt.b32 pos, 0x03020100, 0x0c080604, w9;
+    prmt.b32 neg, 0x03020100, 0x0c080604, alt;
+    or.b32 pos, pos, 0x80808080;
+    sub.u32 tmp, pos, neg;
+    xor.b32 w9, tmp, 0x80808080;
+    xor.b32 alt, w10, 0x8888;
+    prmt.b32 pos, 0x03020100, 0x0c080604, w10;
+    prmt.b32 neg, 0x03020100, 0x0c080604, alt;
+    or.b32 pos, pos, 0x80808080;
+    sub.u32 tmp, pos, neg;
+    xor.b32 w10, tmp, 0x80808080;
+    xor.b32 alt, w11, 0x8888;
+    prmt.b32 pos, 0x03020100, 0x0c080604, w11;
+    prmt.b32 neg, 0x03020100, 0x0c080604, alt;
+    or.b32 pos, pos, 0x80808080;
+    sub.u32 tmp, pos, neg;
+    xor.b32 w11, tmp, 0x80808080;
+    mad.lo.s32 tmp, e4, 0x00800000, -8388608;
+    mad.lo.s32 alt, e4, 0x00200000, 0x00200000;
+    max.s32 tmp, tmp, alt;
+    mov.b32 ws4, tmp;
+    mad.lo.s32 tmp, e5, 0x00800000, -8388608;
+    mad.lo.s32 alt, e5, 0x00200000, 0x00200000;
+    max.s32 tmp, tmp, alt;
+    mov.b32 ws5, tmp;
+
+    // MXFP4 fragment 3.
+    shr.u32 w14, w12, 16;
+    shr.u32 w15, w13, 16;
+    xor.b32 alt, w12, 0x8888;
+    prmt.b32 pos, 0x03020100, 0x0c080604, w12;
+    prmt.b32 neg, 0x03020100, 0x0c080604, alt;
+    or.b32 pos, pos, 0x80808080;
+    sub.u32 tmp, pos, neg;
+    xor.b32 w12, tmp, 0x80808080;
+    xor.b32 alt, w13, 0x8888;
+    prmt.b32 pos, 0x03020100, 0x0c080604, w13;
+    prmt.b32 neg, 0x03020100, 0x0c080604, alt;
+    or.b32 pos, pos, 0x80808080;
+    sub.u32 tmp, pos, neg;
+    xor.b32 w13, tmp, 0x80808080;
+    xor.b32 alt, w14, 0x8888;
+    prmt.b32 pos, 0x03020100, 0x0c080604, w14;
+    prmt.b32 neg, 0x03020100, 0x0c080604, alt;
+    or.b32 pos, pos, 0x80808080;
+    sub.u32 tmp, pos, neg;
+    xor.b32 w14, tmp, 0x80808080;
+    xor.b32 alt, w15, 0x8888;
+    prmt.b32 pos, 0x03020100, 0x0c080604, w15;
+    prmt.b32 neg, 0x03020100, 0x0c080604, alt;
+    or.b32 pos, pos, 0x80808080;
+    sub.u32 tmp, pos, neg;
+    xor.b32 w15, tmp, 0x80808080;
+    mad.lo.s32 tmp, e6, 0x00800000, -8388608;
+    mad.lo.s32 alt, e6, 0x00200000, 0x00200000;
+    max.s32 tmp, tmp, alt;
+    mov.b32 ws6, tmp;
+    mad.lo.s32 tmp, e7, 0x00800000, -8388608;
+    mad.lo.s32 alt, e7, 0x00200000, 0x00200000;
+    max.s32 tmp, tmp, alt;
+    mov.b32 ws7, tmp;
+    bra.uni mma_issue;
+mma_q8:
+    ld.global.v4.u32 {w0,w1,w2,w3}, [data];
+    ld.global.v4.u32 {w4,w5,w6,w7}, [data+512];
+    ld.global.v4.u32 {w8,w9,w10,w11}, [data+1024];
+    ld.global.v4.u32 {w12,w13,w14,w15}, [data+1536];
+    ld.global.b16 h0, [scales];
+    ld.global.b16 h1, [scales+16];
+    ld.global.b16 h2, [scales+32];
+    ld.global.b16 h3, [scales+48];
+    ld.global.b16 h4, [scales+64];
+    ld.global.b16 h5, [scales+80];
+    ld.global.b16 h6, [scales+96];
+    ld.global.b16 h7, [scales+112];
+    cvt.f32.f16 ws0, h0;
+    cvt.f32.f16 ws1, h1;
+    cvt.f32.f16 ws2, h2;
+    cvt.f32.f16 ws3, h3;
+    cvt.f32.f16 ws4, h4;
+    cvt.f32.f16 ws5, h5;
+    cvt.f32.f16 ws6, h6;
+    cvt.f32.f16 ws7, h7;
+mma_issue:
+    mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32
+        {c0,c1,c2,c3}, {w0,w1,w2,w3}, {b0,b1}, {z,z,z,z};
+    mul.rn.f32 s, ws0, lo0;
+    cvt.rn.f32.s32 x, c0;
+    fma.rn.f32 a0, s, x, a0;
+    mul.rn.f32 s, ws0, hi0;
+    cvt.rn.f32.s32 x, c1;
+    fma.rn.f32 a1, s, x, a1;
+    mul.rn.f32 s, ws1, lo0;
+    cvt.rn.f32.s32 x, c2;
+    fma.rn.f32 a2, s, x, a2;
+    mul.rn.f32 s, ws1, hi0;
+    cvt.rn.f32.s32 x, c3;
+    fma.rn.f32 a3, s, x, a3;
+
+    mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32
+        {c0,c1,c2,c3}, {w4,w5,w6,w7}, {b2,b3}, {z,z,z,z};
+    mul.rn.f32 s, ws2, lo1;
+    cvt.rn.f32.s32 x, c0;
+    fma.rn.f32 a0, s, x, a0;
+    mul.rn.f32 s, ws2, hi1;
+    cvt.rn.f32.s32 x, c1;
+    fma.rn.f32 a1, s, x, a1;
+    mul.rn.f32 s, ws3, lo1;
+    cvt.rn.f32.s32 x, c2;
+    fma.rn.f32 a2, s, x, a2;
+    mul.rn.f32 s, ws3, hi1;
+    cvt.rn.f32.s32 x, c3;
+    fma.rn.f32 a3, s, x, a3;
+
+    mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32
+        {c0,c1,c2,c3}, {w8,w9,w10,w11}, {b4,b5}, {z,z,z,z};
+    mul.rn.f32 s, ws4, lo2;
+    cvt.rn.f32.s32 x, c0;
+    fma.rn.f32 a0, s, x, a0;
+    mul.rn.f32 s, ws4, hi2;
+    cvt.rn.f32.s32 x, c1;
+    fma.rn.f32 a1, s, x, a1;
+    mul.rn.f32 s, ws5, lo2;
+    cvt.rn.f32.s32 x, c2;
+    fma.rn.f32 a2, s, x, a2;
+    mul.rn.f32 s, ws5, hi2;
+    cvt.rn.f32.s32 x, c3;
+    fma.rn.f32 a3, s, x, a3;
+
+    mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32
+        {c0,c1,c2,c3}, {w12,w13,w14,w15}, {b6,b7}, {z,z,z,z};
+    mul.rn.f32 s, ws6, lo3;
+    cvt.rn.f32.s32 x, c0;
+    fma.rn.f32 a0, s, x, a0;
+    mul.rn.f32 s, ws6, hi3;
+    cvt.rn.f32.s32 x, c1;
+    fma.rn.f32 a1, s, x, a1;
+    mul.rn.f32 s, ws7, lo3;
+    cvt.rn.f32.s32 x, c2;
+    fma.rn.f32 a2, s, x, a2;
+    mul.rn.f32 s, ws7, hi3;
+    cvt.rn.f32.s32 x, c3;
+    fma.rn.f32 a3, s, x, a3;
+    cvt.u64.u32 off, qb;
+    add.u64 data, data, off;
+    cvt.u64.u32 off, sb;
+    add.u64 scales, scales, off;
+    add.u64 input, input, 128;
+    add.u64 d0, d0, 16;
+    add.u64 d1, d1, 16;
+    add.u32 ix, ix, 4;
+    setp.lt.u32 more, ix, blocks;
+    @more bra.uni mma_k;
+
+    mad.lo.u32 i, dst0, n, row;
+    mul.wide.u32 off, i, 4;
+    add.u64 y0, base, off;
+    mad.lo.u32 i, dst1, n, row;
+    mul.wide.u32 off, i, 4;
+    add.u64 y1, base, off;
+    add.u32 j, col, 1;
+    setp.lt.u32 valid0, col, jobs;
+    setp.lt.u32 valid1, j, jobs;
+    @valid0 st.global.f32 [y0], a0;
+    @valid0 st.global.f32 [y0+32], a2;
+    @valid1 st.global.f32 [y1], a1;
+    @valid1 st.global.f32 [y1+32], a3;
+    ret;
+}

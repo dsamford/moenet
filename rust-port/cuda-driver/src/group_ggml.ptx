@@ -1,0 +1,261 @@
+// Two GGML jobs per MXFP4 matrix. Every warp covers the same 16 rows
+// in one or two output slots. Each job has its own eight MMA columns,
+// one per AVX2 four-byte partial sum, and two independent FMA chains.
+// The 80-byte descriptor is shared with group_mma. The host enforces
+// 1..2 jobs and supplies a valid duplicate row for the unused slot.
+.visible .entry group_ggml(
+    .param .u64 records, .param .u64 codes, .param .u64 steps,
+    .param .u64 output, .param .u32 cols, .param .u32 rows, .param .u32 mode
+)
+.reqntid 128, 1, 1
+{
+    .reg .b32 thr, lane, warp, g, t, row, tile, jobs, k, n, blocks;
+    .reg .b32 i, j, src0, src1, dst0, dst1, z, ix, parity;
+    .reg .b32 w<4>, b<4>, c<8>, e<2>, neg, pos, alt, tmp;
+    .reg .b64 rec, weight, data, scales, input, x0, x1, d0, d1, base, outptr, off;
+    .reg .f32 a<8>, odd<8>, ws0, ws1, d0f, d1f, s0, s1, x, other;
+    .reg .pred both, owner, keep0, keep1, keep2, keep3, even, small, more;
+
+    ld.param.u64 rec, [records];
+    ld.param.u64 input, [codes];
+    ld.param.u64 d0, [steps];
+    ld.param.u64 base, [output];
+    ld.param.u32 k, [cols];
+    ld.param.u32 n, [rows];
+    mov.u32 i, %ctaid.y;
+    mul.wide.u32 off, i, 80;
+    add.u64 rec, rec, off;
+    ld.global.u64 weight, [rec];
+    ld.global.u32 jobs, [rec+8];
+    ld.global.v2.u32 {src0,src1}, [rec+16];
+    ld.global.v2.u32 {dst0,dst1}, [rec+48];
+    setp.eq.u32 both, jobs, 2;
+    mov.u32 thr, %tid.x;
+    and.b32 lane, thr, 31;
+    shr.u32 warp, thr, 5;
+    shr.u32 g, lane, 2;
+    and.b32 t, lane, 3;
+    setp.eq.u32 owner, t, 0;
+    mov.u32 tile, %ctaid.x;
+    mad.lo.u32 tile, tile, 4, warp;
+    mad.lo.u32 row, tile, 16, g;
+    shr.u32 blocks, k, 5;
+
+    // The first k*n/2 bytes hold the warp fragments. Each scale tile
+    // contains sixteen exponent bytes corresponding to the same rows.
+    mul.lo.u32 i, k, n;
+    shr.u32 i, i, 1;
+    mul.lo.u32 tile, tile, blocks;
+    mad.lo.u32 i, tile, 16, i;
+    add.u32 i, i, g;
+    cvt.u64.u32 off, i;
+    add.u64 scales, weight, off;
+    mad.lo.u32 i, tile, 32, lane;
+    mul.wide.u32 off, i, 8;
+    add.u64 data, weight, off;
+
+    // Only g=t contributes to B's first quartet and only g=t+4 to
+    // its second. These predicates stay fixed for the entire dot.
+    add.u32 j, t, 4;
+    setp.eq.u32 keep0, g, t;
+    setp.eq.u32 keep1, g, j;
+    and.pred keep2, both, keep0;
+    and.pred keep3, both, keep1;
+    shl.b32 j, t, 2;
+    mad.lo.u32 i, src0, k, j;
+    cvt.u64.u32 off, i;
+    add.u64 x0, input, off;
+    mad.lo.u32 i, src1, k, j;
+    cvt.u64.u32 off, i;
+    add.u64 x1, input, off;
+    mul.lo.u32 i, src1, blocks;
+    mul.wide.u32 off, i, 4;
+    add.u64 d1, d0, off;
+    mul.lo.u32 i, src0, blocks;
+    mul.wide.u32 off, i, 4;
+    add.u64 d0, d0, off;
+    mov.u32 z, 0;
+    mov.u32 ix, 0;
+    mov.u32 b0, 0;
+    mov.u32 b1, 0;
+    mov.u32 b2, 0;
+    mov.u32 b3, 0;
+    mov.f32 a0, 0f00000000;
+    mov.f32 odd0, 0f00000000;
+    mov.f32 a1, 0f00000000;
+    mov.f32 odd1, 0f00000000;
+    mov.f32 a2, 0f00000000;
+    mov.f32 odd2, 0f00000000;
+    mov.f32 a3, 0f00000000;
+    mov.f32 odd3, 0f00000000;
+    mov.f32 a4, 0f00000000;
+    mov.f32 odd4, 0f00000000;
+    mov.f32 a5, 0f00000000;
+    mov.f32 odd5, 0f00000000;
+    mov.f32 a6, 0f00000000;
+    mov.f32 odd6, 0f00000000;
+    mov.f32 a7, 0f00000000;
+    mov.f32 odd7, 0f00000000;
+
+ggml_k:
+    ld.global.v2.u32 {w0,w1}, [data];
+    ld.global.u8 e0, [scales];
+    ld.global.u8 e1, [scales+8];
+    ld.global.f32 d0f, [d0];
+    @both ld.global.f32 d1f, [d1];
+    @keep0 ld.global.b32 b0, [x0];
+    @keep1 ld.global.b32 b1, [x0+16];
+    @keep2 ld.global.b32 b2, [x1];
+    @keep3 ld.global.b32 b3, [x1+16];
+    and.b32 parity, ix, 1;
+    setp.eq.u32 even, parity, 0;
+
+    // Decode each signed nibble only once for both products.
+    shr.u32 w2, w0, 16;
+    shr.u32 w3, w1, 16;
+    xor.b32 alt, w0, 0x8888;
+    prmt.b32 pos, 0x03020100, 0x0c080604, w0;
+    prmt.b32 neg, 0x03020100, 0x0c080604, alt;
+    or.b32 pos, pos, 0x80808080;
+    sub.u32 tmp, pos, neg;
+    xor.b32 w0, tmp, 0x80808080;
+    xor.b32 alt, w1, 0x8888;
+    prmt.b32 pos, 0x03020100, 0x0c080604, w1;
+    prmt.b32 neg, 0x03020100, 0x0c080604, alt;
+    or.b32 pos, pos, 0x80808080;
+    sub.u32 tmp, pos, neg;
+    xor.b32 w1, tmp, 0x80808080;
+    xor.b32 alt, w2, 0x8888;
+    prmt.b32 pos, 0x03020100, 0x0c080604, w2;
+    prmt.b32 neg, 0x03020100, 0x0c080604, alt;
+    or.b32 pos, pos, 0x80808080;
+    sub.u32 tmp, pos, neg;
+    xor.b32 w2, tmp, 0x80808080;
+    xor.b32 alt, w3, 0x8888;
+    prmt.b32 pos, 0x03020100, 0x0c080604, w3;
+    prmt.b32 neg, 0x03020100, 0x0c080604, alt;
+    or.b32 pos, pos, 0x80808080;
+    sub.u32 tmp, pos, neg;
+    xor.b32 w3, tmp, 0x80808080;
+    // The count is identical across the warp. All lanes participate
+    // together in either one or two zero-initialized MMA operations.
+    mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32
+        {c0,c1,c2,c3}, {w0,w1,w2,w3}, {b0,b1}, {z,z,z,z};
+    @both mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32
+        {c4,c5,c6,c7}, {w0,w1,w2,w3}, {b2,b3}, {z,z,z,z};
+
+    // Raw exponent bytes 0 and 1 represent binary32 subnormals.
+    setp.lt.u32 small, e0, 2;
+    sub.u32 tmp, e0, 1;
+    shl.b32 tmp, tmp, 23;
+    mov.u32 alt, 0x00200000;
+    shl.b32 alt, alt, e0;
+    selp.b32 tmp, alt, tmp, small;
+    mov.b32 ws0, tmp;
+    setp.lt.u32 small, e1, 2;
+    sub.u32 tmp, e1, 1;
+    shl.b32 tmp, tmp, 23;
+    mov.u32 alt, 0x00200000;
+    shl.b32 alt, alt, e1;
+    selp.b32 tmp, alt, tmp, small;
+    mov.b32 ws1, tmp;
+    mul.rn.f32 s0, ws0, d0f;
+    mul.rn.f32 s1, ws1, d0f;
+    cvt.rn.f32.s32 x, c0;
+    @even fma.rn.f32 a0, s0, x, a0;
+    @!even fma.rn.f32 odd0, s0, x, odd0;
+    cvt.rn.f32.s32 x, c1;
+    @even fma.rn.f32 a1, s0, x, a1;
+    @!even fma.rn.f32 odd1, s0, x, odd1;
+    cvt.rn.f32.s32 x, c2;
+    @even fma.rn.f32 a2, s1, x, a2;
+    @!even fma.rn.f32 odd2, s1, x, odd2;
+    cvt.rn.f32.s32 x, c3;
+    @even fma.rn.f32 a3, s1, x, a3;
+    @!even fma.rn.f32 odd3, s1, x, odd3;
+    @!both bra.uni ggml_next;
+    mul.rn.f32 s0, ws0, d1f;
+    mul.rn.f32 s1, ws1, d1f;
+    cvt.rn.f32.s32 x, c4;
+    @even fma.rn.f32 a4, s0, x, a4;
+    @!even fma.rn.f32 odd4, s0, x, odd4;
+    cvt.rn.f32.s32 x, c5;
+    @even fma.rn.f32 a5, s0, x, a5;
+    @!even fma.rn.f32 odd5, s0, x, odd5;
+    cvt.rn.f32.s32 x, c6;
+    @even fma.rn.f32 a6, s1, x, a6;
+    @!even fma.rn.f32 odd6, s1, x, odd6;
+    cvt.rn.f32.s32 x, c7;
+    @even fma.rn.f32 a7, s1, x, a7;
+    @!even fma.rn.f32 odd7, s1, x, odd7;
+    add.u64 x1, x1, 32;
+    add.u64 d1, d1, 4;
+ggml_next:
+    add.u64 data, data, 256;
+    add.u64 scales, scales, 16;
+    add.u64 x0, x0, 32;
+    add.u64 d0, d0, 4;
+    add.u32 ix, ix, 1;
+    setp.lt.u32 more, ix, blocks;
+    @more bra.uni ggml_k;
+
+    // Fold the FMA chains, then XOR 2, XOR 1, then adjacent columns.
+    // Only lane 4*g writes the two results for rows g and g+8.
+    add.rn.f32 a0, a0, odd0;
+    add.rn.f32 a1, a1, odd1;
+    add.rn.f32 a2, a2, odd2;
+    add.rn.f32 a3, a3, odd3;
+    shfl.sync.bfly.b32 other, a0, 2, 31, 0xffffffff;
+    add.rn.f32 a0, a0, other;
+    shfl.sync.bfly.b32 other, a1, 2, 31, 0xffffffff;
+    add.rn.f32 a1, a1, other;
+    shfl.sync.bfly.b32 other, a2, 2, 31, 0xffffffff;
+    add.rn.f32 a2, a2, other;
+    shfl.sync.bfly.b32 other, a3, 2, 31, 0xffffffff;
+    add.rn.f32 a3, a3, other;
+    shfl.sync.bfly.b32 other, a0, 1, 31, 0xffffffff;
+    add.rn.f32 a0, a0, other;
+    shfl.sync.bfly.b32 other, a1, 1, 31, 0xffffffff;
+    add.rn.f32 a1, a1, other;
+    shfl.sync.bfly.b32 other, a2, 1, 31, 0xffffffff;
+    add.rn.f32 a2, a2, other;
+    shfl.sync.bfly.b32 other, a3, 1, 31, 0xffffffff;
+    add.rn.f32 a3, a3, other;
+    add.rn.f32 a0, a0, a1;
+    add.rn.f32 a2, a2, a3;
+    mad.lo.u32 i, dst0, n, row;
+    mul.wide.u32 off, i, 4;
+    add.u64 outptr, base, off;
+    @owner st.global.f32 [outptr], a0;
+    @owner st.global.f32 [outptr+32], a2;
+    @!both bra.uni ggml_done;
+    add.rn.f32 a4, a4, odd4;
+    add.rn.f32 a5, a5, odd5;
+    add.rn.f32 a6, a6, odd6;
+    add.rn.f32 a7, a7, odd7;
+    shfl.sync.bfly.b32 other, a4, 2, 31, 0xffffffff;
+    add.rn.f32 a4, a4, other;
+    shfl.sync.bfly.b32 other, a5, 2, 31, 0xffffffff;
+    add.rn.f32 a5, a5, other;
+    shfl.sync.bfly.b32 other, a6, 2, 31, 0xffffffff;
+    add.rn.f32 a6, a6, other;
+    shfl.sync.bfly.b32 other, a7, 2, 31, 0xffffffff;
+    add.rn.f32 a7, a7, other;
+    shfl.sync.bfly.b32 other, a4, 1, 31, 0xffffffff;
+    add.rn.f32 a4, a4, other;
+    shfl.sync.bfly.b32 other, a5, 1, 31, 0xffffffff;
+    add.rn.f32 a5, a5, other;
+    shfl.sync.bfly.b32 other, a6, 1, 31, 0xffffffff;
+    add.rn.f32 a6, a6, other;
+    shfl.sync.bfly.b32 other, a7, 1, 31, 0xffffffff;
+    add.rn.f32 a7, a7, other;
+    add.rn.f32 a4, a4, a5;
+    add.rn.f32 a6, a6, a7;
+    mad.lo.u32 i, dst1, n, row;
+    mul.wide.u32 off, i, 4;
+    add.u64 outptr, base, off;
+    @owner st.global.f32 [outptr], a4;
+    @owner st.global.f32 [outptr+32], a6;
+ggml_done:
+    ret;
+}

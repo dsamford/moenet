@@ -1,0 +1,699 @@
+//! Direct CUDA driver host for the trusted segment cubin and PTX images.
+//! One context per device. A method borrows the calling thread's context
+//! stack only for the duration of its driver calls, even on errors.
+
+// The Verus proof uses explicit Option branches for the range check.
+#[allow(clippy::question_mark)]
+#[path = "../../dma_bounds.rs"]
+mod dma_bounds;
+#[path = "cuda/peer.rs"]
+mod peer;
+#[path = "pinned.rs"]
+mod pinned;
+#[path = "../../cuda-driver/src/sys.rs"]
+mod sys;
+#[path = "../../vocab_bounds.rs"]
+pub(crate) mod vocab_bounds;
+
+use libloading::Library;
+use std::{
+    collections::BTreeMap,
+    ffi::CString,
+    ptr::{from_mut, null_mut},
+};
+use sys::{Driver, Handle};
+
+type Result<T> = std::result::Result<T, String>;
+type Clear = unsafe extern "system" fn(u64, u8, usize) -> i32;
+type Location = unsafe extern "system" fn(*mut std::ffi::c_char, i32, i32) -> i32;
+
+fn canonical_bus_id(label: &str) -> Option<String> {
+    let (domain, rest) = label.split_once(':')?;
+    let (bus, rest) = rest.split_once(':')?;
+    let (dev, function) = rest.split_once('.')?;
+    if !matches!(domain.len(), 4 | 8)
+        || bus.len() != 2
+        || dev.len() != 2
+        || function.len() != 1
+        || ![domain, bus, dev, function]
+            .iter()
+            .all(|x| x.bytes().all(|c| c.is_ascii_hexdigit()))
+    {
+        return None;
+    }
+    let domain = u16::from_str_radix(domain, 16).ok()?;
+    let bus = u8::from_str_radix(bus, 16).ok()?;
+    let dev = u8::from_str_radix(dev, 16).ok()?;
+    let function = u8::from_str_radix(function, 16).ok()?;
+    if dev >= 32 || function >= 8 {
+        return None;
+    }
+    Some(format!("{domain:04x}:{bus:02x}:{dev:02x}.{function:x}"))
+}
+
+fn location(library: &Library, gpu: i32) -> Option<String> {
+    let mut buf = [0u8; 32];
+    // SAFETY: cuDeviceGetPCIBusId(char *, int, CUdevice) is invoked
+    // while the system driver is held and with the actual buffer length.
+    unsafe {
+        let query = library.get::<Location>(b"cuDeviceGetPCIBusId\0").ok()?;
+        if query(buf.as_mut_ptr().cast(), buf.len() as i32, gpu) != 0 {
+            return None;
+        }
+    }
+    let label = std::ffi::CStr::from_bytes_until_nul(&buf)
+        .ok()?
+        .to_str()
+        .ok()?;
+    canonical_bus_id(label)
+}
+
+// The shared expert driver does not need a memset. Resolve this additional
+// symbol here to zero large resident allocations without host staging.
+fn zero_api() -> Result<(Library, Clear)> {
+    #[cfg(windows)]
+    let library: Library = {
+        use libloading::os::windows::{Library as WinLibrary, LOAD_LIBRARY_SEARCH_SYSTEM32};
+        // SAFETY: use the system CUDA driver, never the current directory.
+        unsafe { WinLibrary::load_with_flags("nvcuda.dll", LOAD_LIBRARY_SEARCH_SYSTEM32) }
+            .map_err(|e| e.to_string())?
+            .into()
+    };
+    #[cfg(not(windows))]
+    // SAFETY: the system loader and the driver's library path are trusted.
+    let library = unsafe { Library::new("libcuda.so.1") }.map_err(|e| e.to_string())?;
+    // SAFETY: the signature matches cuMemsetD8_v2(CUdeviceptr, u8, size_t).
+    // The Device holds the library for every use of the copied symbol.
+    let clear = unsafe {
+        *library
+            .get::<Clear>(b"cuMemsetD8_v2\0")
+            .map_err(|e| e.to_string())?
+    };
+    Ok((library, clear))
+}
+
+struct Context {
+    api: &'static Driver,
+    raw: Handle,
+}
+
+impl Drop for Context {
+    fn drop(&mut self) {
+        // SAFETY: no context entry or device allocation outlives this
+        // private context. Destruction releases its buffers and module.
+        unsafe {
+            (self.api.destroy)(self.raw);
+        }
+    }
+}
+
+struct Current<'a>(Option<&'a Context>);
+
+impl Current<'_> {
+    fn pop(mut self) -> Result<()> {
+        let ctx = self.0.take().expect("unbalanced CUDA stack");
+        let mut old = null_mut();
+        // SAFETY: paired with successful creation or push on this thread.
+        ctx.api
+            .check("pop context", unsafe { (ctx.api.pop)(&mut old) })?;
+        if ctx.raw != old {
+            return Err("CUDA context stack changed".into());
+        }
+        Ok(())
+    }
+}
+
+impl Drop for Current<'_> {
+    fn drop(&mut self) {
+        if let Some(ctx) = self.0 {
+            let mut old = null_mut();
+            // SAFETY: a normal pop clears the guard, even if it fails.
+            unsafe {
+                (ctx.api.pop)(&mut old);
+            }
+        }
+    }
+}
+
+impl Context {
+    fn run<T>(&self, op: impl FnOnce(&Driver) -> Result<T>) -> Result<T> {
+        // SAFETY: the borrowed context remains alive for this scope.
+        self.api
+            .check("push context", unsafe { (self.api.push)(self.raw) })?;
+        let guard = Current(Some(self));
+        let result = op(self.api);
+        guard.pop()?;
+        result
+    }
+}
+
+fn memory(api: &Driver) -> Result<(usize, usize)> {
+    let (mut free, mut total) = (0, 0);
+    // SAFETY: two writable size_t slots in the current context.
+    api.check("memory query", unsafe { (api.info)(&mut free, &mut total) })?;
+    if free > total || total == 0 {
+        return Err("invalid CUDA memory report".into());
+    }
+    Ok((free, total))
+}
+
+struct Buffer {
+    ptr: u64,
+    bytes: usize,
+}
+
+impl Buffer {
+    fn at(&self, offset: usize, count: usize) -> Result<u64> {
+        dma_bounds::dma_range(self.ptr, self.bytes, offset, count)
+            .ok_or_else(|| "CUDA transfer exceeds allocation or address range".into())
+    }
+}
+
+pub struct Device {
+    ctx: Context,
+    name: String,
+    pci: Option<String>,
+    capability: (i32, i32),
+    total: usize,
+    module: Handle,
+    kernels: BTreeMap<String, Handle>,
+    buffers: Vec<Buffer>,
+    clear: Clear,
+    library: Library,
+    uploads: pinned::Uploads,
+    multiprocessors: i32,
+    tuning: Option<Box<Occupancy>>,
+    peer: Box<peer::Endpoint>,
+}
+
+fn arguments(groups: [u32; 3], threads: u32, params: &[u32]) -> Result<[u32; 32]> {
+    if groups.contains(&0)
+        || groups[0] > i32::MAX as u32
+        || groups[1] > 65535
+        || groups[2] > 65535
+        || !(1..=1024).contains(&threads)
+        || params.len() > 32
+    {
+        return Err("invalid CUDA launch dimensions or parameter count".into());
+    }
+    let mut packed = [0; 32];
+    packed[..params.len()].copy_from_slice(params);
+    Ok(packed)
+}
+
+type Cubin = ((i32, i32), &'static [u8]);
+const IMAGES: &[Cubin] = include!(concat!(env!("OUT_DIR"), "/cuda_images.rs"));
+
+fn cubin(arch: (i32, i32)) -> Option<&'static [u8]> {
+    IMAGES
+        .iter()
+        .find(|(sm, _)| *sm == arch)
+        .map(|&(_, image)| image)
+}
+
+fn load_image(api: &Driver, arch: (i32, i32), direct: &[u8], grouped: &[u8]) -> Result<Handle> {
+    let (major, minor) = arch;
+    if let Some(image) = cubin(arch) {
+        let mut module = null_mut();
+        // SAFETY: the SDK produced this complete binary image from the same
+        // PTX as below. The image has static lifetime and may contain NULs.
+        let status = unsafe { (api.load_module)(&mut module, image.as_ptr().cast()) };
+        if status == 0 {
+            eprintln!("cuda_image,sm_{major}{minor},cubin");
+            return Ok(module);
+        }
+        // Only retry image incompatibility (INVALID_IMAGE, NO_BINARY_FOR_GPU).
+        // Propagate resource, context and other driver errors unchanged.
+        if !matches!(status, 200 | 209) {
+            api.check("load segment cubin", status)?;
+        }
+        eprintln!("cuda_cubin_rejected,sm_{major}{minor},{status}");
+    }
+    // Only exact SM120 devices accept this architecture-specific variant.
+    // Keep the forward-compatible SM80 image for every other matrix target.
+    let source = if arch == (12, 0) {
+        include_bytes!(concat!(env!("OUT_DIR"), "/matrix120a.ptx")).as_slice()
+    } else if major >= 8 {
+        grouped
+    } else {
+        direct
+    };
+    let source = CString::new(source.strip_suffix(&[0]).unwrap_or(source))
+        .map_err(|_| "embedded NUL in CUDA PTX")?;
+    let mut module = null_mut();
+    // SAFETY: the NUL-terminated PTX image outlives the load.
+    api.check("load segment PTX", unsafe {
+        (api.load_module)(&mut module, source.as_ptr().cast())
+    })?;
+    eprintln!("cuda_image,sm_{major}{minor},ptx");
+    Ok(module)
+}
+
+impl Device {
+    pub fn open(ordinal: usize, direct: &[u8], grouped: &[u8]) -> Result<Self> {
+        let ordinal = i32::try_from(ordinal).map_err(|_| "invalid CUDA ordinal")?;
+
+        let api = Driver::get()?;
+        let (library, clear) = zero_api()?;
+        let mut gpu = 0;
+        let (mut major, mut minor) = (0, 0);
+        let mut sms = 0;
+        let mut label = [0u8; 256];
+        let mut raw = null_mut();
+        // SAFETY: the driver writes to sized local variables. Attributes
+        // 75 and 76 are CUDA's compute capability major and minor fields.
+        unsafe {
+            api.check("init", (api.init)(0))?;
+            api.check("device", (api.device)(&mut gpu, ordinal))?;
+            api.check(
+                "name",
+                (api.name)(label.as_mut_ptr().cast(), label.len() as i32, gpu),
+            )?;
+            api.check("major", (api.attribute)(&mut major, 75, gpu))?;
+            api.check("minor", (api.attribute)(&mut minor, 76, gpu))?;
+            api.check("SM count", (api.attribute)(&mut sms, 16, gpu))?;
+            if sms <= 0 {
+                return Err("invalid CUDA multiprocessor count".into());
+            }
+            if (major, minor) < (6, 1) {
+                return Err("CUDA segment kernels need SM61 or newer".into());
+            }
+            api.check("create context", (api.create)(&mut raw, 0, gpu))?;
+        }
+        let ctx = Context { api, raw };
+        let guard = Current(Some(&ctx));
+        let module = load_image(api, (major, minor), direct, grouped)?;
+        let (_, total) = memory(api)?;
+        guard.pop()?;
+        let end = label.iter().position(|&v| v == 0).unwrap_or(label.len());
+        let name = String::from_utf8_lossy(&label[..end]).into_owned();
+        eprintln!("cuda_device,{ordinal},sm_{major}{minor},{name}");
+        Ok(Self {
+            ctx,
+            name,
+            pci: location(&library, gpu),
+            capability: (major, minor),
+            total,
+            module,
+            kernels: BTreeMap::new(),
+            buffers: vec![],
+            clear,
+            library,
+            uploads: pinned::Uploads::New,
+            multiprocessors: sms,
+            tuning: None,
+            peer: Box::new(peer::Endpoint::new(gpu)),
+        })
+    }
+
+    pub fn name(&self) -> &str {
+        &self.name
+    }
+    pub fn pci(&self) -> Option<String> {
+        self.pci.clone()
+    }
+    pub fn multiprocessors(&self) -> u32 {
+        self.multiprocessors as u32
+    }
+    pub fn capability(&self) -> (i32, i32) {
+        self.capability
+    }
+
+    pub fn tune(&mut self) -> Result<()> {
+        if self.tuning.is_some() || self.capability.0 < 8 {
+            return Ok(());
+        }
+        type Query = unsafe extern "system" fn(*mut i32, Handle, i32, usize) -> i32;
+        let mut kernel = null_mut();
+        let mut capacity = [0; 3];
+        self.ctx.run(|api| {
+            // SAFETY: cuda.h driver ABI. Query the actual loaded matrix
+            // entry, with the same zero dynamic shared bytes as its launch.
+            unsafe {
+                let query = self
+                    .library
+                    .get::<Query>(b"cuOccupancyMaxActiveBlocksPerMultiprocessor\0")
+                    .map_err(|e| e.to_string())?;
+                api.check(
+                    "matrix entry",
+                    (api.function)(&mut kernel, self.module, c"matrix_project".as_ptr()),
+                )?;
+                for (i, slot) in capacity.iter_mut().enumerate() {
+                    let mut blocks = 0;
+                    api.check("CUDA occupancy", query(&mut blocks, kernel, 64 << i, 0))?;
+                    if !(1..=32).contains(&blocks) {
+                        return Err("unsupported CUDA resident block count".into());
+                    }
+                    *slot = (blocks as u32) * (2 << i);
+                }
+            }
+            Ok(())
+        })?;
+        self.kernels.insert("matrix_project".into(), kernel);
+        eprintln!(
+            "cuda_occupancy,{},{},{},{}",
+            self.multiprocessors, capacity[0], capacity[1], capacity[2]
+        );
+        self.tuning = Some(Box::new(Occupancy {
+            sms: self.multiprocessors as u32,
+            warps: capacity,
+            launches: [0; 3],
+        }));
+        Ok(())
+    }
+
+    pub fn matrix_columns(&self, n: u32, jobs: u32, mode: u32) -> u32 {
+        self.tuning
+            .as_ref()
+            .map_or(64, |t| t.columns(n, jobs, mode))
+    }
+
+    pub fn tile_counts(&self) -> Option<[u64; 3]> {
+        self.tuning.as_ref().map(|t| t.launches)
+    }
+    pub fn free_bytes(&self) -> Option<u64> {
+        self.ctx.run(memory).ok().map(|(free, _)| free as u64)
+    }
+    pub fn max_allocation(&self) -> usize {
+        self.total
+    }
+
+    pub fn alloc(&mut self, bytes: usize) -> Result<u32> {
+        self.allocate(bytes, true)
+    }
+
+    /// Only for a full-bank upload. Caller must initialize every byte
+    /// before publishing the bank to the graph. Never use for scratch.
+    pub fn alloc_weight(&mut self, bytes: usize) -> Result<u32> {
+        self.allocate(bytes, false)
+    }
+
+    fn allocate(&mut self, bytes: usize, clear: bool) -> Result<u32> {
+        if bytes == 0 || bytes > self.total {
+            return Err("invalid CUDA allocation size".into());
+        }
+        let index = u32::try_from(self.buffers.len()).map_err(|_| "too many CUDA buffers")?;
+        let ptr = self.ctx.run(|api| {
+            let mut ptr = 0;
+            // SAFETY: the driver supplies the device address. Zero arenas
+            // on the same stream used for subsequent work. Weight banks
+            // are overwritten by copies or the tile packer on that stream.
+            unsafe {
+                api.check("alloc", (api.alloc)(&mut ptr, bytes))?;
+                if clear {
+                    if let Err(err) = api.check("zero", (self.clear)(ptr, 0, bytes)) {
+                        (api.free)(ptr);
+                        return Err(err);
+                    }
+                }
+            }
+            Ok(ptr)
+        })?;
+        self.buffers.push(Buffer { ptr, bytes });
+        Ok(index)
+    }
+
+    fn buffer(&self, buf: u32) -> Result<&Buffer> {
+        self.buffers
+            .get(buf as usize)
+            .ok_or_else(|| "unknown CUDA buffer".into())
+    }
+
+    pub fn write(&mut self, buf: u32, offset: usize, data: &[u8]) -> Result<()> {
+        let ptr = self.buffer(buf)?.at(offset, data.len())?;
+        if data.is_empty() {
+            return Ok(());
+        }
+        self.ctx.run(|api| {
+            self.uploads
+                .write(api, &self.library, ptr, data, self.peer.active())
+        })
+    }
+
+    pub fn read(&mut self, buf: u32, offset: usize, data: &mut [u8]) -> Result<()> {
+        let ptr = self.buffer(buf)?.at(offset, data.len())?;
+        if data.is_empty() {
+            return Ok(());
+        }
+        self.ctx.run(|api| {
+            // SAFETY: checked device range and synchronous host download.
+            api.check("read", unsafe {
+                (api.download)(data.as_mut_ptr().cast(), ptr, data.len())
+            })
+        })
+    }
+
+    // Patch only the device addresses, using this context's live buffers.
+    // These are kernel parameters, never integers accepted from a caller's plan.
+    pub fn mixer(
+        &mut self,
+        arena: u32,
+        buffers: &[u32],
+        groups: u32,
+        mut p: [u32; 32],
+    ) -> Result<()> {
+        if buffers.is_empty() || buffers.len() > 6 {
+            return Err("invalid mixer bundle length".into());
+        }
+        for (i, &b) in buffers.iter().enumerate() {
+            let base = 8 + i * 4;
+            let bytes = p[base] as u64 * (p[4] / 32) as u64 * 34;
+            let buffer = self.buffer(b)?;
+            if bytes != buffer.bytes as u64 {
+                return Err("mixer weight size mismatch".into());
+            }
+            p[base + 2] = buffer.ptr as u32;
+            p[base + 3] = (buffer.ptr >> 32) as u32;
+        }
+        self.launch(
+            "matrix_bundle",
+            [groups, 1, 1],
+            128,
+            &[arena, buffers[0]],
+            &p,
+        )
+    }
+
+    pub fn launch(
+        &mut self,
+        name: &str,
+        groups: [u32; 3],
+        threads: u32,
+        buffers: &[u32],
+        params: &[u32],
+    ) -> Result<()> {
+        let [a, b] = buffers else {
+            return Err("expected CUDA arena and weights".into());
+        };
+        let mut arena = self.buffer(*a)?.ptr;
+        let mut weights = self.buffer(*b)?.ptr;
+        let mut packed = arguments(groups, threads, params)?;
+        if matches!(name, "matrix_project" | "matrix_vocab16") {
+            let index = match threads {
+                64 => 0,
+                128 => 1,
+                256 => 2,
+                _ => return Err("unsupported CUDA projection width".into()),
+            };
+            if let Some(t) = &mut self.tuning {
+                t.launches[index] += 1;
+            }
+        }
+        let kernels = &mut self.kernels;
+        let module = self.module;
+        self.ctx.run(|api| {
+            let kernel = if let Some(&k) = kernels.get(name) {
+                k
+            } else {
+                let mut k = null_mut();
+                let symbol = CString::new(name).map_err(|_| "invalid CUDA symbol")?;
+                // SAFETY: live module and NUL-terminated kernel name.
+                api.check(name, unsafe {
+                    (api.function)(&mut k, module, symbol.as_ptr())
+                })?;
+                kernels.insert(name.into(), k);
+                if name == "matrix_vocab16" {
+                    eprintln!(
+                        "cuda_vocab16,blocks,{},groups,{},threads,{threads}",
+                        packed[4] / 32,
+                        groups[0]
+                    );
+                }
+                k
+            };
+            let mut args = [
+                from_mut(&mut arena).cast(),
+                from_mut(&mut weights).cast(),
+                from_mut(&mut packed).cast(),
+            ];
+            // SAFETY: every entry in this device image has the same ABI,
+            // two CUdeviceptr values and a by-value 128-byte record. The
+            // driver copies their bytes during dispatch. Buffers remain
+            // live through completion on the context's default stream.
+            api.check(name, unsafe {
+                (api.launch)(
+                    kernel,
+                    groups[0],
+                    groups[1],
+                    groups[2],
+                    threads,
+                    1,
+                    1,
+                    if matches!(
+                        name,
+                        "matrix_project" | "matrix_pack" | "matrix_bundle" | "matrix_vocab16"
+                    ) {
+                        0
+                    } else {
+                        4096
+                    },
+                    null_mut(),
+                    args.as_mut_ptr(),
+                    null_mut(),
+                )
+            })
+        })
+    }
+
+    pub fn report_uploads(&self) {
+        self.uploads.report();
+    }
+
+    pub fn finish(&mut self) -> Result<()> {
+        self.ctx.run(|api| {
+            // SAFETY: synchronizes only the current private context.
+            api.check("finish", unsafe { (api.sync)() })
+        })
+    }
+}
+
+// A warp owns an independent sixteen-column output. Spread a small
+// projection across SMs, then trade block count for fewer groups only
+// where there is enough parallel work and no resident-warp loss. Routed
+// jobs are an upper bound because non-leaders leave immediately.
+struct Occupancy {
+    sms: u32,
+    warps: [u32; 3],
+    launches: [u64; 3],
+}
+impl Occupancy {
+    fn columns(&self, n: u32, jobs: u32, mode: u32) -> u32 {
+        let batches = if mode == 0 { jobs.div_ceil(8) } else { jobs };
+        let groups = u64::from(n.div_ceil(64)) * u64::from(batches);
+        let sms = u64::from(self.sms);
+        if groups < sms && self.warps[0] >= self.warps[1] {
+            32
+        } else if n.is_multiple_of(128) && groups >= 8 * sms && self.warps[2] >= self.warps[1] {
+            128
+        } else {
+            64
+        }
+    }
+}
+
+impl Drop for Device {
+    fn drop(&mut self) {
+        let _ = self.ctx.run(|api| {
+            self.peer.drain(api)?;
+            self.uploads.shutdown(api)
+        });
+    }
+}
+
+#[cfg(test)]
+#[path = "cuda/index_tests.rs"]
+mod index_tests;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn adaptive_grid_uses_physical_sms_and_measured_occupancy() {
+        let mut t = Occupancy {
+            sms: 82,
+            warps: [32; 3],
+            launches: [0; 3],
+        };
+        assert_eq!(t.columns(5632, 8, 0), 64);
+        for sms in [128, 170] {
+            t.sms = sms;
+            assert_eq!(t.columns(5632, 8, 0), 32);
+            assert_eq!(t.columns(7168, 160, 1), 128);
+            assert_eq!(t.columns(7200, 160, 1), 64);
+        }
+        t.warps = [30, 32, 24];
+        assert_eq!(t.columns(5632, 8, 0), 64);
+        assert_eq!(t.columns(7168, 160, 1), 64);
+    }
+
+    #[test]
+    fn cubins_are_exact_target_only() {
+        for arch in [(6, 1), (7, 0), (8, 7), (12, 1), (13, 0)] {
+            assert!(cubin(arch).is_none());
+        }
+        let enabled = cubin((12, 0)).is_some();
+        assert_eq!(IMAGES.len(), if enabled { 6 } else { 0 });
+        for arch in [(7, 5), (8, 0), (8, 6), (8, 9), (9, 0), (12, 0)] {
+            if !enabled {
+                assert!(cubin(arch).is_none());
+            } else {
+                let image = cubin(arch).unwrap();
+                assert!(image.starts_with(b"\x7fELF"));
+                let has_matrix = image.windows(14).any(|w| w == b"matrix_project");
+                assert_eq!(has_matrix, arch.0 >= 8);
+            }
+        }
+    }
+
+    #[test]
+    fn canonical_cuda_location() {
+        assert_eq!(
+            canonical_bus_id("0000:0A:1F.7").as_deref(),
+            Some("0000:0a:1f.7")
+        );
+        assert_eq!(
+            canonical_bus_id("00000003:02:00.1").as_deref(),
+            Some("0003:02:00.1")
+        );
+        for bad in [
+            "0:0a:00.0",
+            "0000:00:20.0",
+            "0000:00:00.8",
+            "FFFF0001:00:00.0",
+            "0000:0+:00.0",
+        ] {
+            assert!(canonical_bus_id(bad).is_none());
+        }
+    }
+
+    #[test]
+    fn byte_ranges_cannot_wrap_or_cross_buffers() {
+        let buf = Buffer {
+            ptr: 123,
+            bytes: 64,
+        };
+        assert_eq!(buf.at(32, 32).unwrap(), 155);
+        assert_eq!(buf.at(64, 0).unwrap(), 187);
+        assert!(buf.at(65, 0).is_err());
+        assert!(buf.at(0, usize::MAX).is_err());
+        assert!(buf.at(32, 33).is_err());
+        let invalid = Buffer {
+            ptr: u64::MAX,
+            bytes: 128,
+        };
+        assert!(invalid.at(2, 1).is_err());
+        assert!(invalid.at(0, 2).is_err());
+        assert_eq!(invalid.at(0, 1).unwrap(), u64::MAX);
+    }
+
+    #[test]
+    fn packed_arguments_reject_overflow_and_zero_tail() {
+        let mut expected = [0; 32];
+        expected[..2].copy_from_slice(&[7, 11]);
+        assert_eq!(arguments([1, 2, 3], 256, &[7, 11]).unwrap(), expected);
+        assert!(arguments([0, 1, 1], 256, &[]).is_err());
+        assert!(arguments([1, 1, 65536], 256, &[]).is_err());
+        assert!(arguments([1, 1, 1], 1025, &[]).is_err());
+        assert!(arguments([1, 1, 1], 256, &[1; 33]).is_err());
+    }
+}
