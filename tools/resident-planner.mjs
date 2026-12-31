@@ -25,12 +25,17 @@ const mean=(xs,cost)=>sum(xs.map(b=>b.count*cost(b)))/sum(xs.map(b=>b.count));
 // read per distinct expert per batch is an estimate. A compute-bound kernel
 // still processes every selected row, including later rejected drafts.
 function geometry(model) {
-  const flash=model==='flash';
-  const matrix=flash?flashGeometry.latent*flashGeometry.expertWidth:nano.latent*nano.expertHidden;
+  const flash=model==='flash',{latent,topK}=flash?flashGeometry:nano;
+  const matrix=latent*(flash?flashGeometry.expertWidth:nano.expertHidden);
   const bytes=2*matrix*17/32,ops=4*matrix;
   return {
     blocks:flash?flashRouted:routed,
     transfer:rows=>(flash?flashCodec.wireSize:wireSize)(rows,false,'float32'),
+    // HIP split_routed reads a latent row and topK IDs. Each job on
+    // either device then sends an ID and an expanded latent, reads a
+    // product and uploads that product again as part of the merged row.
+    // Both float and ID are 4 bytes. This includes traffic on a miss.
+    staging:rows=>4*rows*(latent+topK*(2+3*latent)),
     execution:(card,distinct,jobs)=>Math.max(bytes*distinct/(card.memoryGBps*1e6),ops*jobs/(card.computeTops*1e9))
   };
 }
@@ -62,7 +67,7 @@ export function compileResidentPlan(model,settings,profiles,reference=[]) {
   check(Number.isSafeInteger(minBatches)&&minBatches>=1,'minBatches');
   check(Array.isArray(cards)&&cards.length>=2&&cards.length<=72&&Array.isArray(links)&&links.length<=512,'hardware inventory');
   const demand=residentDemand(model,modelSha256,profiles);
-  const {blocks,execution,transfer}=geometry(model);
+  const {blocks,execution,transfer,staging}=geometry(model);
   const shapes=workload(demand,minBatches),loads=blocks.map(shapes);
   const devices=new Map();
   const prices=cards.map(card=>{
@@ -96,20 +101,19 @@ export function compileResidentPlan(model,settings,profiles,reference=[]) {
     const copy=bytes=>bytes/(bandwidthGBps*1e6);
     plan.links.push({site,from,to,us:micros(latencyUs/1000+mean(loads[0],x=>copy(transfer(x.rows))))});
     if(!link.split) continue;
-    check(model==='flash','split (requires Flash HIP)');
     for(const [i,xs] of loads.entries()) {
       if(xs.some(x=>!x.cuts)) continue;
-      // HIP stages both branches through the host, even on batches with no
-      // delegated jobs. Price the fixed traffic separately from dispatch.
-      const deltaUs=Array.from({length:15},(_,k)=>{
+      // The parallel HIP path submits owner and helper work before joining
+      // either result. This overlap estimate is not a serial execution time.
+      const before=micros(mean(xs,x=>execution(a,x.distinct,x.jobs)));
+      const deltaUs=xs[0].cuts.map((_,k)=>{
         const combined=mean(xs,x=>{
           const part=x.cuts[k];
           const local=execution(a,x.distinct-part.distinct,x.jobs-part.jobs);
           const helper=execution(b,part.distinct,part.jobs);
-          return Math.max(local,helper)+copy(x.rows*190544)+part.touch*latencyUs/1000;
+          return Math.max(local,helper)+copy(staging(x.rows))+part.touch*latencyUs/1000;
         });
-        const before=mean(xs,x=>execution(a,x.distinct,x.jobs));
-        return micros(combined)-micros(before);
+        return micros(combined)-before;
       });
       plan.splits.push({site,from,to,layer:i+1,deltaUs});
     }

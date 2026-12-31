@@ -16,6 +16,7 @@ import {qualitySuiteVersion,validateQualityCase} from './quality-cases.mjs';
 import {runSite,placementDevices,localWorkers,cardMarks,nativeLaunchGuard} from './gpu-sites.mjs';
 import {chooseChain,describeChain} from './gpu-chain-plan.mjs';
 import {loadResidentPricing,priceRoster} from './resident-planner.mjs';
+import {nanoAssignment,offersNanoSplit} from '../runtime/wan/nano-split.mjs';
 import {chainParts,machineOf,runChain} from './gpu-chain-session.mjs';
 import {PeerSite,introduceMachines} from './gpu-peer-links.mjs';
 import {introduceFlash,primeFlash,waitFlashPeers} from './flash-peer-links.mjs';
@@ -462,6 +463,7 @@ export async function connectFlash({state=defaultState,config,signal,keep=true,r
 export async function startServer(opts,{modelRoot=join(home,'models','phase0'),sendFiles=sendLayers,sendLayer=sendLayerFiles,run=runSite,probe=placementDevices,prepare=prepareCache,prepareLayers=prepareLayerCache,resolveLocal=localWorkers,marks=cardMarks,testLocal=testCards,beating,runFlash=runFlashSite,flashProbe:probeFlash=flashProbe,time=layerTime,log=console.log}={}) {
   const model=gpuModel(opts.profile),{id:profile}=model;
   const pricing=await loadResidentPricing(opts['resident-experts']);
+  const splitPricing=!!pricing.nano?.plan.splits.length;
   if(pricing.nano&&(!model.tail||pricing.nano.plan.modelSha256!==model.sha256))
     throw Error('Resident Nano calibration requires the same MXFP4 model digest as --profile');
   function chainPricing(local,machines,rows) {
@@ -590,13 +592,19 @@ export async function startServer(opts,{modelRoot=join(home,'models','phase0'),s
     const {devices}=await get(current.read,60000);
     if(!Array.isArray(devices)||devices.length!==current.enrolled.length||devices.some((d,i)=>d?.id!==current.enrolled[i]))
       throw Error('Wrong enrolled GPU order');
-    return current.devices=devices;
+    return current.devices=splitCards(devices,current);
   }
+  // The split capability is separate from the ordinary worker summary.
+  // Do not let a legacy probe opt a machine into the new placement message.
+  function splitCards(devices,current) {
+    return devices.map(({nanoSplit,...d})=>current.nanoSplit&&nanoSplit===true?{...d,nanoSplit:true}:d);
+  }
+  const localSplit=i=>splitPricing&&offersNanoSplit(resolved[i])?{nanoSplit:true}:{};
   const base=()=>config({linuxDevices:['Vulkan0'],linux:{advertise:bind}},true);
   const coordinator=async rows=>{
     const costs=layerCosts(layerMs,cards,rows);
     return {id:'coordinator',held:await heldLayers(dir,profile),
-      cards:(await probe({...base(),...choice})).map((d,i)=>({...d,layerMs:costs[d.id],worker:workers[i]}))};
+      cards:(await probe({...base(),...choice})).map((d,i)=>({...d,layerMs:costs[d.id],worker:workers[i],...localSplit(i)}))};
   };
   // The placement, then the files that this machine still needs for it.
   async function deliver(current,placed,parts) {
@@ -994,7 +1002,7 @@ export async function startServer(opts,{modelRoot=join(home,'models','phase0'),s
         return chainParts(plan)[plan.ids.indexOf(current.id)]??[];
       } catch(e) {log('No layers for '+current.id+' yet. '+format(e));return [];}
     }
-    const local=await probe({...cfg,...choice});
+    const local=(await probe({...cfg,...choice})).map((d,i)=>({...d,...localSplit(i)}));
     const choose=()=>chooseAfterUnload(singlePricing({...assignmentRun,profile,layers,returnHead:false,
       devices:[...local,...devices].map((d,i)=>({...d,worker:[...workers,...remoteWorkers][i]}))},current.id));
     let layerCounts;
@@ -1052,7 +1060,7 @@ export async function startServer(opts,{modelRoot=join(home,'models','phase0'),s
     if(!peer?.checkHost(clientName,{subject:'never',wildcards:false})) throw Error('Wrong worker role');
     const proof=sha(peer.raw);
     // Older peers omit the profile. That only authorizes the original IQ2 model.
-    const {id,allowInference,syncOnly,profile:requested='iq2',routing,sessionVersion,resident:keep,rebalance:canReview,fullSync=false,tail=false,batch,workers:announced,layerFiles,report:offers,expertFrames:expertOffer,link:linked,formats:offeredFormats,chain:canChain,elastic:poolVersion,peerLinks:canPeer,marks:theirMarks}=await get(read);
+    const {id,allowInference,syncOnly,profile:requested='iq2',routing,sessionVersion,resident:keep,rebalance:canReview,fullSync=false,tail=false,batch,workers:announced,layerFiles,report:offers,expertFrames:expertOffer,link:linked,formats:offeredFormats,chain:canChain,elastic:poolVersion,peerLinks:canPeer,marks:theirMarks,nanoSplit:splitOffer}=await get(read);
     const limits=peerLimits(batch),formats=peerFormats(offeredFormats);
     const cacheOnly=socket.alpnProtocol===cachedWork,automatic=routing===1;
     const extended=automatic&&sessionVersion===2,resident=keep===true;
@@ -1118,6 +1126,7 @@ export async function startServer(opts,{modelRoot=join(home,'models','phase0'),s
     }
     const current={elastic,gone:gone.promise,socket,limits,formats,workers:remoteWorkers,cacheOnly,extended,resident,tail,requests:0,status:cacheOnly?'verifying':'syncing',allowInference:allowInference===true&&!syncOnly,start,...(layers&&{layers}),
       id,read,enrolled:member.request.linuxDevices,shareReports,expertFrames:shareReports&&expertOffer===1,syncOnly:syncOnly===true,held:[],...(theirMarks&&allowInference===true&&{marks:theirMarks}),
+      nanoSplit:Boolean(layers&&splitPricing&&allowInference&&!syncOnly&&splitOffer===1),
       // It understands a session with other machines, probes and late layers.
       ...(canChain===1&&layers&&!elastic&&{chain:true}),...(canPeer===1&&canChain===1&&layers&&!elastic&&opts['peer-links']&&{peerLinks:true})};
     live.set(id,current);
@@ -1130,7 +1139,7 @@ export async function startServer(opts,{modelRoot=join(home,'models','phase0'),s
       const file=join(store,id+'.local.json');
       await save(file,cfg);
       await put(socket,{accepted:true,windowsDevice,profile,cacheOnly,routing:automatic?1:0,sessionVersion:extended?2:1,resident,rebalance:reviewEnabled?1:0,fullSync,tail,
-        ...(layers&&{layerFiles:1,windowsWorkers}),...(elastic&&{elastic:1}),...(shareReports&&{report:1}),...(linked===1&&{link:1}),...(current.chain&&{chain:1}),...(current.peerLinks&&{peerLinks:1})});
+        ...(layers&&{layerFiles:1,windowsWorkers}),...(current.nanoSplit&&{nanoSplit:1}),...(elastic&&{elastic:1}),...(shareReports&&{report:1}),...(linked===1&&{link:1}),...(current.chain&&{chain:1}),...(current.peerLinks&&{peerLinks:1})});
       if(!syncOnly) {
         // An older worker has no say. Only a setting made here counts then.
         const code=[id,member.fingerprint];
@@ -1153,7 +1162,8 @@ export async function startServer(opts,{modelRoot=join(home,'models','phase0'),s
           current.cache=cache=local;
           current.transfer={mode:'cache-only',transferredBytes:0,windowsVerifyMs:local.verifyMs,linuxVerifyMs:remote.verifyMs};
         } else {
-          const {held:theirs,want,devices,late}=await get(read,600000);
+          const {held:theirs,want,devices:probeDevices,late}=await get(read,600000);
+          const devices=probeDevices&&splitCards(probeDevices,current);
           // A worker offering late transfer can wait for its actual cut. Older
           // workers and explicit sync requests keep the initial file exchange.
           const defer=late===1&&current.chain&&current.allowInference&&want===undefined;
@@ -1220,7 +1230,7 @@ export async function startServer(opts,{modelRoot=join(home,'models','phase0'),s
       async function resources(residentProbe=false) {
         const [local,remote]=await Promise.all([probe({...cfg,...choice}),get(read,elastic?600000:120000)]);
         if(elastic){
-          const host=validateInventory(remote.devices,remote.workers,profile);
+          const host=splitCards(validateInventory(remote.devices,remote.workers,profile),current);
           if(remote.marks!==undefined) {
             if(!Array.isArray(remote.marks)||remote.marks.length!==host.length) throw Error('Wrong GPU mark count');
             const conflict=gpuConflict(remote.marks,id);
@@ -1229,14 +1239,14 @@ export async function startServer(opts,{modelRoot=join(home,'models','phase0'),s
             current.marks=residentProbe?[...new Set([...(current.marks??[]),...remote.marks])]:remote.marks;
           }
           current.available=host.map(d=>d.id);
-          return singlePricing({tokens:task.tokens,profile,layers,devices:[{...local[0],worker:workers[0],
+          return singlePricing({tokens:task.tokens,profile,layers,devices:[{...local[0],worker:workers[0],...localSplit(0),
               layerMs:layerCosts(layerMs,cards,rows)[local[0].id]??local[0].layerMs},...host],
             outputCap:capacity,rows,draftMode,flexible:true,fullCache:true,returnHead:current.session.returnMode==='head'},id);
         }
         if(!Array.isArray(remote.devices)||remote.devices.length!==cfg.linuxDevices.length||
            remote.devices.some((d,i)=>d?.id!==cfg.linuxDevices[i])) throw Error('Wrong enrolled GPU order');
         const costs=layerCosts(layerMs,cards,rows);
-        const devices=[...local.map(d=>({...d,layerMs:costs[d.id]})),...remote.devices]
+        const devices=[...local.map((d,i)=>({...d,layerMs:costs[d.id],...localSplit(i)})),...splitCards(remote.devices,current)]
           .map((d,i)=>({...d,worker:[...workers,...remoteWorkers][i]}));
         // A fresh memory probe after unloading must use the same calibration
         // that justified the move. It is scoped to this fixed connection.
@@ -1252,13 +1262,14 @@ export async function startServer(opts,{modelRoot=join(home,'models','phase0'),s
           current.activeDevices=pool.active.slice(1).map(d=>d.id);
           current.omitted=placement.omitted;
           current.workers=remoteWorkers=pool.active.slice(1).map(d=>d.worker);
-        } else placement=reviewEnabled?chooseAfterUnload(options):chooseGpuLayout(options);
+        } else placement=reviewEnabled?chooseAfterUnload({...options,previous:placement}):chooseGpuLayout(options);
         if(learned&&!elastic) placement.timingSource='resident-prompt';
         current.layerCounts=placement.layerCounts;
         if(reload) current.review={...current.review,to:placement.layerCounts};
         log('Placement '+id+' '+JSON.stringify(placement));
         activeReturn=current.session.returnMode;
-        await deliver(current,{layerCounts:placement.layerCounts,...(elastic&&{active:current.activeDevices}),...(tail&&{returnMode:activeReturn})},everyLayer.slice(placement.layerCounts.slice(0,cards.length).reduce((a,b)=>a+b,0)));
+        await deliver(current,{layerCounts:placement.layerCounts,...nanoAssignment(placement,'remote',profile),
+          ...(elastic&&{active:current.activeDevices}),...(tail&&{returnMode:activeReturn})},everyLayer.slice(placement.layerCounts.slice(0,cards.length).reduce((a,b)=>a+b,0)));
       }
       if(automatic) await place(false);
       // The native stream stays open across requests. Only the local admin
@@ -1285,6 +1296,7 @@ export async function startServer(opts,{modelRoot=join(home,'models','phase0'),s
       }
       for(;;) {
         const channel={socket,read,cache,verifyLocal,placement,choice:elastic?{...choice,linuxDevices:current.activeDevices}:choice,
+          ...(placement&&nanoAssignment(placement,'coordinator',profile)),
           ...(elastic&&{linuxDevices:current.activeDevices}),...(layers&&{layerFiles:true,windowsWorkers}),workers,peerWorkers:remoteWorkers,returnMode:activeReturn,layerCounts:placement?.layerCounts,
           transfer:current.requests?null:current.transfer,requestedAt,placementMs:performance.now()-requestedAt,
           capacity,warmPrefix,rows,pipeline,draftMode,resident,completed:current.requests,review:current.review,
@@ -1609,7 +1621,10 @@ async function joinWorker(opts,{receiveFiles=receiveLayers,receiveLayer=receiveL
   const {socket,read}=await dial(target,pin,await credentials(tls,'linux'),cacheOnly,source);
   try {
     const allowInference=Boolean(opts['allow-inference']);
+    const splitOffer=allowInference&&offered&&nativeExperts(profile)&&process.env.MOENET_EXPERT_OVERLAP==='1'&&
+      (elastic||resolved.filter(w=>offersNanoSplit(w)).length>=2);
     await put(socket,{id,allowInference,syncOnly:Boolean(opts['sync-only']),profile,routing:1,sessionVersion:2,resident,rebalance:resident?1:0,fullSync:fullSync&&linuxCount===2,tail,...(elastic&&{elastic:1}),...(workers&&{workers}),
+      ...(splitOffer&&{nanoSplit:1}),
       ...(offered&&{layerFiles:1}),...(!opts['no-report']&&{report:1,...(process.env.MOENET_EXPERT_PROFILE&&{expertFrames:1})}),...(allowInference&&{link:1,formats:packedFormats}),
       // A session of three or more plans with fixed GPUs per machine.
       ...(offered&&!elastic&&{chain:1}),...(peers&&{peerLinks:1}),...(ownMarks&&{marks:ownMarks}),
@@ -1624,6 +1639,8 @@ async function joinWorker(opts,{receiveFiles=receiveLayers,receiveLayer=receiveL
       if(cacheOnly&&held.length&&!segmentSet(dir)) throw Error('The coordinator uses the four segment files and '+dir+' has only layer files. Upgrade the coordinator or run layers split there');
     }
     const windowsWorkers=layers?accepted.windowsWorkers:[],canChain=layers&&accepted.chain===1;
+    const splitEnabled=splitOffer&&layers&&accepted.nanoSplit===1;
+    const announce=devices=>splitEnabled&&!elastic?devices.map((d,i)=>({...d,...(offersNanoSplit(resolved[i])&&{nanoSplit:true})})):devices;
     if(want&&want.at(-1)!==27&&!canChain) throw Error('The coordinator accepts only --layers FIRST-28');
     if(!Array.isArray(windowsWorkers)) throw Error('Unexpected coordinator GPUs');
     if((accepted.elastic??0)!==Number(elastic)) throw Error('Automatic GPU pools need matching software on both sites');
@@ -1665,7 +1682,7 @@ async function joinWorker(opts,{receiveFiles=receiveLayers,receiveLayer=receiveL
       await put(socket,{cached:true,held:cache.held,verifyMs:cache.verifyMs,tail});
       log('Found layer files '+layerRange(cache.held)+'. Files are hashed when a split first uses them.');
     } else if(layers) {
-      const devices=want||tailSync?undefined:await probe({...cfg,...choice}).catch(e=>{log('GPU probe failed. '+format(e));});
+      const devices=want||tailSync?undefined:await probe({...cfg,...choice}).then(announce).catch(e=>{log('GPU probe failed. '+format(e));});
       await put(socket,{held,want,devices,...(canChain&&{late:1})});
       const {assigned,skip=false}=await get(read,600000);
       heldRange(assigned,true);
@@ -1705,7 +1722,7 @@ async function joinWorker(opts,{receiveFiles=receiveLayers,receiveLayer=receiveL
         continue;
       }
       const costs=layerCosts(layerMs,request.linuxDevices,task.rows);
-      await put(socket,{devices:(await probe({...cfg,...choice})).map(d=>({...d,layerMs:costs[d.id]}))});
+      await put(socket,{devices:announce(await probe({...cfg,...choice})).map(d=>({...d,layerMs:costs[d.id]}))});
     }
     if(!allowInference) throw Error('Inference requires local --allow-inference');
     const extended=accepted.sessionVersion===2;
@@ -1739,7 +1756,7 @@ async function joinWorker(opts,{receiveFiles=receiveLayers,receiveLayer=receiveL
         const currentMarks=await marks({boundCards:cards},pin).catch(()=>undefined);
         return put(socket,{devices:cards.map(({worker,...d})=>d),workers:cards.map(d=>d.worker),marks:currentMarks});
       }
-      const devices=(await probe({...cfg,...choice})).map(d=>({...d,layerMs:costs[d.id]}));
+      const devices=announce(await probe({...cfg,...choice})).map(d=>({...d,layerMs:costs[d.id]}));
       requireTimings(devices,rows);
       await put(socket,{devices});
     }
@@ -1756,10 +1773,11 @@ async function joinWorker(opts,{receiveFiles=receiveLayers,receiveLayer=receiveL
     const neighbours=hops?.includes('direct')?peers.neighbours(chain):undefined;
     let channel;
     for(;;) {
-      let layerCounts,returnMode,fetch,onward,active,selection;
+      let layerCounts,returnMode,fetch,onward,active,selection,nanoSplit;
       if(accepted.routing===1) {
         await reportDevices();
-        ({layerCounts,returnMode,fetch=[],onward,active}=await get(read,120000));
+        ({layerCounts,returnMode,fetch=[],onward,active,nanoSplit}=await get(read,120000));
+        if(nanoSplit!==undefined&&!splitEnabled) throw Error('Unnegotiated Nano expert placement');
         if(elastic) selection=selectInventory(cards,active);
         else if(active!==undefined) throw Error('Unexpected GPU selection');
         // Every machine of a chain learns the mode. Only the last one needs the tail.
@@ -1785,6 +1803,7 @@ async function joinWorker(opts,{receiveFiles=receiveLayers,receiveLayer=receiveL
       // up a machine that stays silent. This side waits as long as the others need.
       const waiting=chain?heartbeat(socket,beat,{...beating,silentMs:Infinity}):undefined;
       channel={socket,read,cache,verifyLocal,choice:selection?.choice??choice,workers:selection?.workers??workers,
+          ...(nanoSplit!==undefined&&{nanoSplit}),
           ...(elastic&&{linuxDevices:active,localPci:selection.pci}),...(layers&&{layerFiles:true,windowsWorkers}),...(chain&&{chain:{boxes:chain.boxes,box:chain.box,...(hops&&{hops})},beat:true,beating,started:waiting.stop,relayed}),...(neighbours&&{neighbours,onward}),layerCounts,returnMode,capacity,warmPrefix,rows,pipeline,draftMode,resident,rebalance:reviewEnabled?rebalance:undefined,
           ...(typeof task.expertWarmup==='boolean'&&{warmup:task.expertWarmup}),
           report:runReports(opts,state,accepted.report===1,true),link,legacyLinkReport:accepted.report===1&&accepted.link!==1};

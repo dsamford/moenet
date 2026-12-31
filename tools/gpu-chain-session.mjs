@@ -4,6 +4,7 @@
 import {gpuWarmReserve,maxGpuDraft} from '../runtime/wan/context.mjs';
 import {mtp} from '../runtime/wan/decoder.mjs';
 import {chooseChain,reviewChain} from './gpu-chain-plan.mjs';
+import {nanoAssignment} from '../runtime/wan/nano-split.mjs';
 
 const everyPart=Array.from({length:28},(_,i)=>i);
 
@@ -49,7 +50,7 @@ export async function runChain({members,first,settings,options,relayed,coordinat
       machines:members.map(({id,current,format},i)=>machineOf(id,current,devices[i],format))};
   };
   async function place(reload) {
-    placement=chooseChain({...await plan(),spare:resident});
+    placement=chooseChain({...await plan(),spare:resident,previous:placement});
     if(reload) review={...review,to:placement.layerCounts};
     activeReturn=placement.returnMode;
     log('Placement '+ids.join(', ')+' '+JSON.stringify(placement));
@@ -57,7 +58,8 @@ export async function runChain({members,first,settings,options,relayed,coordinat
     // Each machine fetches only what it needs and does not have.
     await all((c,i)=>{
       c.layerCounts=placement.layerCounts;
-      return deliver(c,{layerCounts:placement.layerCounts,returnMode:activeReturn,...onward(task,i)},parts[i]);
+      return deliver(c,{layerCounts:placement.layerCounts,returnMode:activeReturn,
+        ...nanoAssignment(placement,ids[i],options.profile),...onward(task,i)},parts[i]);
     });
   }
   async function nextRequest(out) {
@@ -82,6 +84,7 @@ export async function runChain({members,first,settings,options,relayed,coordinat
   await place(false);
   for(;;) {
     const channel={...base,cache,placement,layerFiles:true,chain:{boxes,...(direct&&{hops})},returnMode:activeReturn,layerCounts:placement.layerCounts,
+      ...nanoAssignment(placement,'coordinator',options.profile),
       socket:{destroy() {for(const {current} of members) current.socket.destroy();}},
       peers:members.map(({current},i)=>({socket:current.socket,linkFormat:task.linkFormat[i],read:current.read,link:current.link,report:current.shareReports,expertFrames:current.expertFrames,beat:true,beating})),
       peerWorkers:members.flatMap(({current})=>current.workers),

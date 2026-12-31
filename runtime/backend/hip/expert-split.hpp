@@ -8,6 +8,17 @@
 #include <vector>
 
 namespace mnb {
+// The router stays on the owner. Only the two projections use shared
+// staging, so accept the exact score-space Nano and logit-space Flash
+// geometries independently. Older callers may use unaligned Flash cuts.
+inline bool split_geometry(const mnb_segment_desc &d,uint32_t first) {
+    if(!first || first>=d.experts || d.experts!=512 || d.experts_used!=10 || !d.max_rows || d.max_rows>16) return false;
+    if(d.parts==(MNB_PART_LAYERS|MNB_PART_LOGIT_ROUTER_V1))
+        return d.latent==1536 && d.expert_width==7168;
+    return d.parts==MNB_PART_LAYERS && d.width==3072 && d.streams==3 &&
+           d.latent==768 && d.expert_width==4096 && first%32==0;
+}
+
 inline bool projection(const char *name) {
     return !std::strcmp(name,"ffn_up_exps.weight") || !std::strcmp(name,"ffn_down_exps.weight");
 }

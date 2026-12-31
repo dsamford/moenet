@@ -19,6 +19,7 @@ import {limit,send} from './peer.mjs';
 import {gpuModel} from './gpu-model.mjs';
 import {launch,reader,validateReply} from './transport.mjs';
 import {gpuTimingEnabled} from './gpu-env.mjs';
+import {confirmNanoAllocations,offersNanoSplit} from './nano-split.mjs';
 import {askReport,blame,frames,isBeat,isReportFrame,measureLink,packPart,packParts,readBody,readPart,readReportHeader,reportFrame} from './run-report.mjs';
 import {phaseFormats,linkMeter,openHeader,wireSize} from './link-format.mjs';
 import {tcpCounters,tcpSince} from './run-sampler.mjs';
@@ -85,6 +86,7 @@ async function localWorkers(manifest,site,dir,box,open,recorder,expertWarmup) {
       await site.beforeLaunch?.();
       if(closing) throw Error('GPU site stopped');
       const timing=gpuTimingEnabled(),started=[];
+      const nanoSplitHost=layers&&local.filter(w=>offersNanoSplit(site.natives?.[w.device])).length>=2;
       // Start in pipeline order, but let the two GPUs load concurrently.
       // Demand mapping avoids two simultaneous whole-file prefetches.
       for(const [i,owner] of local.entries()) {
@@ -93,6 +95,8 @@ async function localWorkers(manifest,site,dir,box,open,recorder,expertWarmup) {
         started.push({ms:performance.now(),freeBytes:freemem()});
         // No await between two launches, or close() could miss a worker.
         try {workers.push(open(owner,model,2,{...more,demand:local.length>1,...(site.natives?.[owner.device]&&{native:site.natives[owner.device]}),...(site.cards?.[owner.device]&&{card:site.cards[owner.device]}),...(tailPath&&owner===local.at(-1)&&{tailPath}),
+          ...(nanoSplitHost&&{nanoSplitHost:true}),
+          ...(site.nanoSplits?.has(owner.device)&&{nanoSplit:site.nanoSplits.get(owner.device)}),
           ...(recorder&&{observe:line=>recorder.line(owner.index,line)}),
           ...(process.env.MOENET_EXPERT_PROFILE&&{recorder,expertWarmup,modelSha256:manifest.modelSha256})}));}
         catch(e) {throw blame(e,owner.index);}
@@ -108,6 +112,7 @@ async function localWorkers(manifest,site,dir,box,open,recorder,expertWarmup) {
           hostFreeBytesBefore:started[i].freeBytes,hostFreeBytesAfter:freemem()
         }));
       }));
+      confirmNanoAllocations(site,local,workers,recorder);
       // Long loads can race a cache replacement. Recheck before acknowledging.
       await site.afterLaunch?.();
       if(closing) throw Error('GPU site stopped');

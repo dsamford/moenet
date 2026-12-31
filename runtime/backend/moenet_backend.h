@@ -60,6 +60,7 @@ MNB_EXPORT const char *mnb_backend_name(void); /* "cpu", "hip", "cuda", "sycl", 
 #define MNB_HAS_ATOMIC_I64    (1ull<<8)
 #define MNB_HAS_FP64          (1ull<<9)
 #define MNB_HAS_LOGIT_ROUTER_V1 (1ull<<10) /* accepts MNB_PART_LOGIT_ROUTER_V1 */
+#define MNB_HAS_NANO_EXPERT_SPLIT_V1 (1ull<<11) /* bind_experts_v1 also accepts Nano MXFP4 */
 #define MNB_IS_DISPLAY        (1ull<<16) /* may drive a display: keep submissions short */
 #define MNB_IS_INTEGRATED     (1ull<<17) /* shares system memory */
 #define MNB_IS_REFERENCE      (1ull<<18) /* the CPU reference */

@@ -16,8 +16,9 @@ const sha=data=>createHash('sha256').update(data).digest('hex');
 const decoder='MOENET_FLASH_RESIDENT flashLocalWarmupVersion';
 const llama='moenet_flash_width moenet_flash_end_request';
 const nativeQ8='moenet_flash_draft_width moenet_draft_open moenet_draft_counts moenet_draft_take moenet_draft_close';
+const nanoSplitFiles=['runtime/wan/nano-split.mjs','runtime/wan/nano-split-layout.mjs'];
 const residentFiles=['docs/resident-experts.md','tools/nano-profile.json','tools/resident-planner.mjs',
-  'tools/resident-demand.mjs','runtime/wan/resident-experts.mjs'];
+  'tools/resident-demand.mjs','runtime/wan/resident-experts.mjs',...nanoSplitFiles];
 const residentImports=['tools/expert-inspect.mjs','tools/expert-profile.mjs','tools/expert-pairs.mjs','tools/expert-stability.mjs'];
 
 async function fixture(t) {
@@ -173,6 +174,17 @@ test('resident placement modules and public geometry ship in source, binary and 
     assert.ok(required.includes('"'+file+'"'),file);
     assert.ok(source.includes("'"+file+"'"),file);
     assert.ok(macIncludes(file),file);
+  }
+});
+
+test('Flash requires the shared Nano assignment and layout modules even without a split in use',options,async t=>{
+  const {bundle,save,verify}=await fixture(t);
+  for(const file of nanoSplitFiles) {
+    const hash=bundle.sha256[file];
+    delete bundle.sha256[file];
+    await save();
+    await assert.rejects(verify(),e=>e.message.endsWith('invalid SHA-256 for '+file));
+    bundle.sha256[file]=hash;
   }
 });
 

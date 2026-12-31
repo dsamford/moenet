@@ -61,7 +61,7 @@ test('all 15 legal high-ID cuts reproduce exact per-row and batch dispatch count
   }
 });
 
-test('current Flash HIP staging charges all rows, even when no helper ID is selected',()=>{
+test('Nano and Flash HIP staging charges all rows, even when no helper ID is selected',()=>{
   const p=fixture(),r=inspectDemand(p,{move:32,copyGbps:100,holdout:fixture()});
   const cut=r.blocks[0].cuts[0],io=cut.byWidth[0].hipStaging;
   assert.equal(r.stability.blocks[0].jsBits,0);
@@ -80,9 +80,11 @@ test('current Flash HIP staging charges all rows, even when no helper ID is sele
   p.model='mistral-5-nano-mxfp4';
   const n=inspectDemand(p,{move:32});
   assert.equal(n.weightBytes,3342336);
-  assert.equal(n.blocks[0].cuts[0].byWidth[0].hipStaging,null);
-  assert.equal(n.blocks[0].cuts[0].helperInput,null);
-  assert.match(renderDemand(n),/hypothetical/);
+  const nc=n.blocks[0].cuts[0],nio=nc.byWidth[0].hipStaging;
+  assert.equal(nio.totalBytes,8*95312);
+  assert.equal(nio.helperH2D+nio.helperD2H,6148*nc.jobs);
+  assert.equal(nc.helperInput.expandedBytes,(768*4+4)*nc.jobs);
+  assert.match(renderDemand(n),/same-host Nano HIP/);
 });
 
 test('legacy helper counts remain exact for the recorded cut alone',()=>{
