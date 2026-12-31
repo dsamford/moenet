@@ -17,7 +17,7 @@ const only=(v,keys)=>v!==null&&typeof v==='object'&&!Array.isArray(v)&&Object.ke
 const card=v=>typeof v==='string'&&/^Vulkan(0|[1-9]\d{0,4})$/.test(v)&&Number(v.slice(6))<65535;
 const hex=v=>typeof v==='string'&&/^[a-f0-9]{64}$/.test(v);
 const whole=(v,lo,hi)=>Number.isSafeInteger(v)&&v>=lo&&v<=hi;
-const list=(v,lo,hi)=>Array.isArray(v)&&v.length>=lo&&v.length<=hi;
+const list=(v,lo,hi)=>Array.isArray(v)&&v.length>=lo&&v.length<=hi&&Object.keys(v).length===v.length;
 
 export const splitKey=q=>[q.layer,q.from,...q.helpers.flat()].join(' ');
 
@@ -50,7 +50,7 @@ export function validatePriceAnswer(a,request,model) {
   need(list(a.shapes,1,maxShapes),'invalid batch shapes');
   const shares=new Map(),named=new Set();
   for(const s of a.shapes) {
-    need(only(s,['phase','rows','share'])&&['verify','prefill','inference'].includes(s.phase)&&whole(s.rows,0,16)&&
+    need(only(s,['phase','rows','share'])&&['verify','prefill','inference'].includes(s.phase)&&whole(s.rows,s.phase==='inference'?0:1,16)&&
       Number.isFinite(s.share)&&s.share>=0&&s.share<=1&&!named.has(s.phase+s.rows),'invalid batch shapes');
     named.add(s.phase+s.rows);
     shares.set(s.phase,(shares.get(s.phase)??0)+s.share);

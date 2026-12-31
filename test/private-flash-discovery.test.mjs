@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {duplexPair} from 'node:stream';
-import {flashDiscovery,receiveFlashAssignment} from '../tools/flash-discovery.mjs';
+import {exactPlanner,flashDiscovery,receiveFlashAssignment} from '../tools/flash-discovery.mjs';
 import {assembleFlash} from '../tools/flash-auto.mjs';
 import {flashRoute} from '../runtime/wan/flash-runtime.mjs';
 
@@ -31,7 +31,7 @@ async function discover(t,options={},cache=false) {
     a.inventory=inventory(id);
     const intermediate=cache&&id!=='tail';
     if(intermediate) a.inventory.devices[0].fetchBudget={groups:0,cached:Array.from({length:13},(_,i)=>(id==='a'?2:15)+i)};
-    pending.push(server.offer(a,a,{id,intermediate,inventory:a.inventory,pools:1,exact:2,privateExperts:1}));
+    pending.push(server.offer(a,a,{id,intermediate,inventory:a.inventory,pools:1,exact:exactPlanner,privateExperts:1}));
   }
   const peerCosts=[{ids:['a','tail'],directed:true,rttMs:1,link:'internet',mbps:5000}];
   const {session}=await server.assign({context:32768,epoch:1,links,peerCosts,privatePlacement:{},...options},{},home,{});
@@ -59,8 +59,8 @@ test('only validated automatic Flash assignments may save price answers',async t
   const start=async(config={},override={})=>{
     const [socket,b]=duplexPair();
     t.after(()=>{socket.destroy();b.destroy();});
-    const queue=[{offered:true},{op:'refresh',prices:1,pools:1,exact:2},
-      {op:'assign',privatePlacement:1,route,fingerprint,pools:1,exact:2,...override}];
+    const queue=[{offered:true},{op:'refresh',prices:1,pools:1,exact:exactPlanner},
+      {op:'assign',privatePlacement:1,route,fingerprint,pools:1,exact:exactPlanner,...override}];
     return receiveFlashAssignment({...io,config:{site:'lab',coordinator:false,manifestSha256,...config},id:'worker',
       inventory:lab,probe:async()=>({snapshot:lab,workers}),state:import.meta.filename+'.unused',socket,read:socket,
       pricer:()=>({keep:()=>{saves++;throw Error('reached local save');}}),

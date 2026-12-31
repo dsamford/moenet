@@ -77,25 +77,30 @@ export function nanoAdmission({mode,profile,local,live,put,get,log,owner=nanoOwn
   return {
     async rank(options) {
       const roster=await finish(()=>privateNanoRoster({...hooks,options}));
-      // The ordinary hierarchy chooses machines and hops. If no whole
-      // layout fits, try the requested chain with real private splits.
+      // The ordinary hierarchy chooses machines and hops. Its near misses
+      // retain cache ranges and explicit selections, unlike arrival order.
       const rank=o=>chooseChain({...o,expertPlan:roster.expertPlan});
       try {
         const first=rank(options);
         return o=>o.links||o.order?rank(o):first;
       }
       catch(e) {
-        if(!/^Insufficient GPU memory/.test(e.message)) throw e;
-        const order=options.machines.map(m=>m.id);
-        if(options.returnMode==='head') {
-          const last=options.machines.findLast(m=>m.tail);
-          if(!last) throw e;
-          order.push(...order.splice(order.indexOf(last.id),1));
+        if(!e.shortOrders) throw e;
+        let r;
+        for(const order of e.shortOrders) {
+          try {
+            r=await finish(()=>choosePrivateNanoChain({...hooks,options:{...options,order}}));
+            break;
+          } catch(error) {
+            // Only a capacity miss is retryable. Propagate e.g. a bad
+            // price packet, model change or disconnected owner.
+            if(error.code!=='NANO_PRIVATE_CAPACITY') throw error;
+          }
         }
-        const r=await finish(()=>choosePrivateNanoChain({...hooks,options:{...options,order}}));
+        if(!r) throw e;
         // Keep the same GPU and file constraints while trying the measured
         // direct links. Never reuse a historical link as an execution hop.
-        const chain=order.map(id=>options.machines.find(m=>m.id===id));
+        const chain=r.placement.ids.map(id=>options.machines.find(m=>m.id===id));
         return ({links,hops})=>{
           const estimate=estimateChain(chain,r.placement.devices,r.placement.layerCounts,
             {...r.network,...r.costs,links,hops});

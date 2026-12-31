@@ -21,6 +21,9 @@ import {priceCounts,phaseUs,maxHelpers,maxSessionSplits,splitKey} from './privat
 const n=routed.length,all=routed.map((_,i)=>i),keep=Math.log(residentKeepRatio);
 const sum=a=>a.reduce((x,y)=>x+y,0);
 const requirePlan=(ok,why)=>{if(!ok) throw Error('Private Nano prices: '+why);};
+const requireCapacity=(ok,why)=>{
+  if(!ok) throw Object.assign(Error('Private Nano prices: '+why),{code:'NANO_PRIVATE_CAPACITY'});
+};
 const canShare=(a,b,inexact)=>a.site===b.site&&a.nanoSplit===true&&b.nanoSplit===true&&
   poolPair(a.worker,b.worker)&&poolAllowed(a.worker,b.worker,inexact);
 
@@ -181,7 +184,7 @@ export async function choosePrivateNanoChain(input) {
     if(cuts.every(Boolean)) incumbent={cuts,fetch:sum(cuts.map(c=>c.fetch))};
   }
 
-  requirePlan(incumbent||candidates.length,'no layer cut fits the files and memory of this chain');
+  requireCapacity(incumbent||candidates.length,'no layer cut fits the files and memory of this chain');
 
   // Ask for each shape at most once per connection. Reserve scarce quote
   // slots for short cards first, then for speed-only improvements. A group
@@ -332,7 +335,7 @@ export async function choosePrivateNanoChain(input) {
   }
   let result=select();
   if(!result&&options.spare) {cushion=false;result=select();}
-  requirePlan(result,'no private layout fits the approved budgets');
+  requireCapacity(result,'no private layout fits the approved budgets');
   const {chosen:{layout,parts,layerCounts,ipc,spare,timing},kept,wholeRoundMs}=result;
   const moves=[...parts.values()].sort((a,b)=>a.layer-b.layer).flatMap(({i,layer,helpers})=>
     helpers.map(({j,experts,set})=>({site:cards[i].site,from:cards[i].id,to:cards[j].id,layer,experts,set})));

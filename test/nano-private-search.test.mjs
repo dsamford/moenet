@@ -2,7 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import {chooseChain} from '../tools/gpu-chain-plan.mjs';
 import {nanoAdmission,nextNanoMessage,privateMode} from '../tools/private-nano.mjs';
-import {nanoAssignment,publicNanoPlacement} from '../runtime/wan/nano-split.mjs';
+import {nanoAssignment,nanoReportSplits,publicNanoPlacement} from '../runtime/wan/nano-split.mjs';
 import {choosePrivateNano,choosePrivateNanoChain,privateNanoRoster} from '../runtime/wan/nano-private-search.mjs';
 import {gpuPlan} from '../tools/gpu-plan.mjs';
 import {runtimeReserve} from '../runtime/wan/gpu-cards.mjs';
@@ -171,7 +171,11 @@ test('private Nano reprices an ordered four-site chain with direct and relay lin
   assert.ok(route.moves.length&&route.moves.every(m=>m.site==='lab'&&m.layer>=9&&m.layer<=18));
   assert.deepEqual(nanoAssignment(placement,'mac',base.profile),{});
   assert.ok(publicNanoPlacement(placement).expertMoves.every(m=>!m.set&&!m.ids));
-  assert.ok(nanoAssignment(placement,'lab',base.profile).nanoSplit.moves.every(m=>m.set));
+  const assignment=nanoAssignment(placement,'lab',base.profile).nanoSplit;
+  assert.ok(assignment.moves.every(m=>m.set));
+  const reports=nanoReportSplits(assignment,new Map([['Vulkan1',{index:2}]]),'Vulkan0');
+  assert.equal(reports.length,assignment.moves.length);
+  assert.ok(reports.every(m=>m.kind==='private'&&m.experts===64&&m.to===2&&!('set' in m)&&!('ids' in m)));
   close(costs.expertServiceMs[2],5*2.59);
   assert.ok(f.calls.every(c=>c.site==='lab'));
   assert.equal(f.calls.filter(c=>c.q.cards.length).length,1);
@@ -189,30 +193,71 @@ test('Nano private placement refuses conflicting modes and unnegotiated price re
   await assert.rejects(nextNanoMessage({get},500),/Unexpected private/);
 });
 
-test('a private split can admit a tight Nano chain and reprice direct links without another owner request',async()=>{
+function splitOnly() {
   const c=chain(),site=c.machines[0];
-  c.machines=c.machines.slice(0,3);
-  c.exclude=[];
-  c.include=c.machines.map(m=>m.id);
-  delete c.order;
   delete c.links;
   const weights=gpuPlan(c.tokens,4,c.profile,[8,5,5,5,5],c.outputCap,c.rows,c.draftMode,true,
     [c.coordinator,...c.machines].flatMap(m=>m.cards.map(d=>runtimeReserve(d.worker))),undefined,
     {localCards:1,boxes:[2,1,1]}).sites.linux.gpus;
   site.cards[0].vramLimitBytes=weights[0].estimatedVramBytes-100*MiB;
   site.cards[1].vramLimitBytes=weights[1].estimatedVramBytes+1490*MiB;
-  assert.throws(()=>chooseChain(c),/Insufficient GPU memory/);
   const f=fixture({split:(id,{from,helpers:[[,n]]})=>from==='Vulkan0'&&n===256?costly:null});
   const live=new Map(c.machines.map(m=>[m.id,{privatePrices:m===site,priceCache:f.cache(m.id)}]));
   let request;
   const admission=nanoAdmission({mode:{inexact:false},profile:c.profile,live,local:c.coordinator.cards,
     put:async(_,msg)=>{request=msg.request;},get:async()=>({price:f.ask(site.id,request)}),log(){}});
+  return {c,admission,f,live};
+}
+
+test('a private split can admit a tight Nano chain and reprice direct links without another owner request',async()=>{
+  const {c,admission,f}=splitOnly();
+  c.machines=c.machines.slice(0,3);
+  c.exclude=[];
+  c.include=c.machines.map(m=>m.id);
+  delete c.order;
+  assert.throws(()=>chooseChain(c),/Insufficient GPU memory/);
   const rank=await admission.rank(c),questions=f.calls.length;
   const direct=rank({...c,links:chain().links});
   assert.deepEqual(direct.hops,['direct','relay']);
   assert.deepEqual(rank(c).hops,['relay','relay']);
   assert.equal(direct.expertMoves.length,1);
   assert.equal(f.calls.length,questions);
+});
+
+test('Nano split-only admission respects partial caches in reverse join order and excludes optional offers',async()=>{
+  const {c,admission,live}=splitOnly();
+  delete c.order;
+  c.machines.reverse();
+  live.get('away').privatePrices=true;
+  const rank=await admission.rank(c),placement=rank(c);
+  assert.deepEqual(placement.ids,['lab','mac','dale']);
+  assert.equal(placement.fetch,0);
+  assert.equal(placement.expertMoves.length,1);
+  assert.equal(live.get('away').priceCache.whole.size,0);
+  const ready=await admission.chain({...c,order:placement.ids});
+  assert.deepEqual(ready.layerCounts,placement.layerCounts);
+});
+
+test('Nano split-only admission preserves an explicit order and never rescues an impossible one by rerouting',async()=>{
+  const {c,admission}=splitOnly();
+  c.exclude=[];
+  c.machines.reverse();
+  const rank=await admission.rank(c);
+  assert.deepEqual(rank(c).ids,c.order);
+  await assert.rejects(admission.rank({...c,order:['mac','lab','dale']}),/No layer split fits/);
+});
+
+test('Nano retries another eligible order if the smallest shortfall is on a whole-only site',async()=>{
+  const {c,admission}=splitOnly();
+  const other=structuredClone(c.machines[0]);
+  other.id='whole-only';
+  other.cards[0].vramLimitBytes+=50*MiB;
+  c.machines.unshift(other);
+  c.include=['mac','dale'];
+  c.most=3;
+  delete c.order;
+  const rank=await admission.rank(c);
+  assert.deepEqual(rank(c).ids,['lab','mac','dale']);
 });
 
 test('private Nano rejects unknown price fields and impossible layer bounds without admitting a plan',async()=>{

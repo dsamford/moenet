@@ -61,7 +61,7 @@ Start the coordinator with `--profile mxfp4 --private-placement exact` or use th
 
 Use the two variables below for a participating owner. Use the `nano` section of the price file, site `coordinator` locally or the worker's 16-character registration code remotely, and the matching model digest. For splits enable `MOENET_EXPERT_OVERLAP=1` on the owner with compatible native INT8 pools. Whole-only cards need a measured layer time for the selected width. The launcher can measure this at startup. A connection with no price offer receives no price requests.
 
-The planner uses whole-layer prices for site selection, then prices same-host helpers in the selected order with current memory and link estimates. When whole layers exceed memory it also tries the offered chain with splits. Nano can combine up to four helpers for a capacity shortfall. During a resident session the chosen assignment stays loaded. Release and start another session to change the roster. The older finished-route mode remains limited to two sites.
+The planner uses whole-layer prices for site selection, then prices same-host helpers in the selected order with current memory and link estimates. When whole layers exceed memory, it tries private splits on up to eight eligible orders, starting with the smallest shortfall. Each order respects the available files, requested machines, exclusions and any fixed order. Nano can combine up to four helpers for a capacity shortfall. During a resident session the chosen assignment stays loaded. Release and start another session to change the roster. The older finished-route mode remains limited to two sites.
 
 ## Automatic placement for Flash
 
@@ -107,7 +107,8 @@ Both models limit requests to the current offer, split large inventories across 
 | | owning machine | coordinator | other sites |
 | --- | --- | --- | --- |
 | Expert numbers and key | yes | no | no |
-| Which cards share a layer, how many experts, bytes, digest | yes | yes | yes (Flash) |
+| Which cards share a layer, how many experts, bytes | yes | yes | yes, in shared reports |
+| Digest of the selected set | yes | yes | Flash only |
 | Counts per expert | yes | no | no |
 | Times per layer and split (automatic placement only) | yes | yes | no |
 

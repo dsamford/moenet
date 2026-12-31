@@ -195,8 +195,10 @@ export function bindNanoSplits(plan,site,role,assignment,source=process.env) {
 export function nanoReportSplits(assignment,bindings,device) {
   return assignment.moves.filter(m=>m.from===device).map(({to,layer,ids,experts,firstExpert,set,inexact})=>{
     const n=ids?.length??experts??512-firstExpert;
+    // The whole chain receives this report. Only the private assignment
+    // needs the stable digest that identifies this set across requests.
     return {to:bindings.get(to).index,layer,experts:n,bytes:n*nanoExpertBytes,kind:set!==undefined?'private':ids?'list':'suffix',
-      ...(set!==undefined&&{set}),sameKernel:inexact!==true};
+      sameKernel:inexact!==true};
   });
 }
 

@@ -303,3 +303,5 @@ export async function receiveFlashAssignment({config,state,id,socket,read,probe,
     throw e;
   } finally {life.stop();socket.destroy();}
 }
+
+export {exactPlanner};
