@@ -16,6 +16,7 @@ namespace emu {
 // Called by every thread of a group at the same places; see engine.cpp.
 void barrier();
 float simd_reduce(float v, bool largest);
+void simd_share(void *v, size_t bytes, uint32_t from);
 }  // namespace emu
 
 namespace msl {
@@ -30,6 +31,7 @@ struct ulong2 { ulong x, y; ulong2(ulong a, ulong b) : x(a), y(b) {} };
 struct char4 { int8_t v[4]; };
 struct float4 {
     float v[4];
+    float4() : v{NAN, NAN, NAN, NAN} {}
     explicit float4(char4 c) { for (int i = 0; i < 4; ++i) v[i] = c.v[i]; }
     float operator[](uint i) const { return v[i]; }
 };
@@ -64,6 +66,7 @@ inline void threadgroup_barrier(mem_flags) { emu::barrier(); }
 inline void simdgroup_barrier(mem_flags) { emu::barrier(); }
 inline float simd_sum(float v) { return emu::simd_reduce(v, false); }
 inline float simd_max(float v) { return emu::simd_reduce(v, true); }
+inline float4 simd_broadcast(float4 v, uint from) { emu::simd_share(&v, sizeof v, from); return v; }
 
 #ifdef MNB_SPACES
 #define device __attribute__((address_space(1)))
@@ -82,31 +85,6 @@ enum atomic_uint : uint {};
 inline void atomic_store_explicit(threadgroup atomic_uint *a, uint v, memory_order) { *a = (atomic_uint) v; }
 inline uint atomic_load_explicit(const threadgroup atomic_uint *a, memory_order) { return *a; }
 inline uint atomic_fetch_add_explicit(threadgroup atomic_uint *a, uint v, memory_order) { const uint old = *a; *a = (atomic_uint) (old + v); return old; }
-
-// Every thread keeps the whole matrix: all of them execute the same operations.
-struct simdgroup_float8x8 {
-    float v[8][8];
-    simdgroup_float8x8() { for (auto &r : v) for (float &x : r) x = std::numeric_limits<float>::quiet_NaN(); }
-};
-inline void simdgroup_load(simdgroup_float8x8 &m, const threadgroup float *p, ulong row = 8, ulong2 at = ulong2(0, 0), bool transpose = false) {
-    p += at.y * row + at.x;
-    for (int i = 0; i < 8; ++i) for (int j = 0; j < 8; ++j) (transpose ? m.v[j][i] : m.v[i][j]) = p[i * row + j];
-}
-inline void simdgroup_store(simdgroup_float8x8 m, threadgroup float *p, ulong row = 8) {
-    for (int i = 0; i < 8; ++i) for (int j = 0; j < 8; ++j) p[i * row + j] = m.v[i][j];
-}
-inline void simdgroup_multiply_accumulate(simdgroup_float8x8 &r, simdgroup_float8x8 a, simdgroup_float8x8 b, simdgroup_float8x8 c) {
-    for (int i = 0; i < 8; ++i) for (int j = 0; j < 8; ++j) {
-        float s = c.v[i][j];
-        for (int k = 0; k < 8; ++k) s += a.v[i][k] * b.v[k][j];
-        r.v[i][j] = s;
-    }
-}
-inline void simdgroup_multiply(simdgroup_float8x8 &r, simdgroup_float8x8 a, simdgroup_float8x8 b) {
-    simdgroup_float8x8 zero;
-    for (auto &q : zero.v) for (float &x : q) x = 0;
-    simdgroup_multiply_accumulate(r, a, b, zero);
-}
 
 // ---- tensor operations ----
 
