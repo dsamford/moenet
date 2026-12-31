@@ -20,6 +20,7 @@ import {loadResidentPricing,priceRoster} from './resident-planner.mjs';
 import {nanoAssignment,offersNanoExact,offersNanoSplit,publicNanoPlacement} from '../runtime/wan/nano-split.mjs';
 import {loadPrivateNano,planPrivateNano} from '../runtime/wan/nano-private-plan.mjs';
 import {chainParts,machineOf,runChain} from './gpu-chain-session.mjs';
+import {aloneDesk} from './gpu-alone.mjs';
 import {PeerSite,introduceMachines} from './gpu-peer-links.mjs';
 import {introduceFlash,primeFlash,waitFlashPeers} from './flash-peer-links.mjs';
 import {placementHistory} from '../runtime/wan/placement-topology.mjs';
@@ -586,6 +587,7 @@ export async function startServer(opts,{modelRoot=join(home,'models','phase0'),s
   // A session that computes or loads has the link to itself. An idle loaded one doesn't need it.
   const computing=()=>{
     if(!running) return false;
+    if(running==='alone') return !alone.idle;
     const current=running==='chain'?chain?.members[0].current:live.get(running);
     return current?.status!=='resident';
   };
@@ -604,6 +606,7 @@ export async function startServer(opts,{modelRoot=join(home,'models','phase0'),s
       ...(flashRun&&{flashRun:{...flashRun}}),
       ...(pool.status()&&{flashResident:pool.status()}),
       ...(desk.shares().length&&{shares:desk.shares()}),...(desk.describe()&&{fetch:desk.describe()}),
+      ...(alone.status()&&{alone:alone.status()}),
       ...(chain&&{chain:{machines:chain.ids,layerCounts:chain.plan.layerCounts,unused:chain.plan.unused}})};
   }
 
@@ -845,6 +848,22 @@ export async function startServer(opts,{modelRoot=join(home,'models','phase0'),s
     }
   }
 
+  // A session on this computer only. The operator asks for it. A planner that finds
+  // every card here could start the same one.
+  const alone=aloneDesk({profile,cards,idleMs:residentIdleMs,log,settle,coordinator,run,
+    claim() {
+      if(running) throw Error('Need an idle coordinator. Release the loaded session first');
+      running='alone';
+      return ()=>{if(running==='alone') running=undefined;};
+    },
+    async open() {
+      if(pricing.nano||exactPricing) throw Error('A session on this computer holds whole layers. Start the server without expert placement');
+      const {network:_,...own}=config({linuxDevices:[],linux:{}},true),file=join(store,'alone.local.json');
+      await save(file,{...own,alone:true});
+      return {file,cache:await prepareLayers(own),
+        channel:{choice,verifyLocal,windowsWorkers,workers,report:runReports(opts,state,false)}};
+    }});
+
   // Different enrollments and containers may share a physical GPU. Check both
   // rosters synchronously before either side can acknowledge the worker.
   function gpuConflict(list,self) {
@@ -987,6 +1006,8 @@ export async function startServer(opts,{modelRoot=join(home,'models','phase0'),s
     if(command==='run') {
       if(running==='flash') throw Error('A Flash session uses the cards');
       if(pool.occupied) throw Error('Release the resident Flash coordinator before starting Nano');
+      if(message.alone) return alone.run(message);
+      if(running==='alone') throw Error('A session on this computer is loaded. Use run --alone, or release alone');
       const waits=[id,...[message.with??[]].flat()].find(w=>flash.has(w));
       if(waits) throw Error('Worker '+waits+' waits with a Flash route. End that first');
     }
@@ -994,6 +1015,7 @@ export async function startServer(opts,{modelRoot=join(home,'models','phase0'),s
       if(id) throw Error('Name one worker code, or choose machines with --with and --without');
       return runMachines(message);
     }
+    if(command==='release'&&id==='alone') return alone.release();
     if(!/^[a-f0-9]{16}$/.test(id)) throw Error('Use the complete 16-character worker code');
     const file=join(store,id+'.json');
     if(command==='approve'||command==='deny') {
@@ -1558,6 +1580,7 @@ export async function startServer(opts,{modelRoot=join(home,'models','phase0'),s
     const busy=[...live.values()].filter(c=>c.channel?.stop);
     for(const c of busy) c.channel.stop();
     if(busy.length) await limit(Promise.all(busy.map(c=>c.gone)),8000).catch(()=>{});
+    await alone.close();
     await flash.leave('stopping');
     for(const s of clients) s.destroy();
     // Keep the control endpoint reserved until the decoder and stages exit.

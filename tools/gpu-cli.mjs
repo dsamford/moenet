@@ -129,13 +129,13 @@ async function main([command,...args]) {
     '--server':['resident-experts','private-experts','private-placement','peer-links','layer-ms','wan-format','lan-format','bind-internal','bind-external','local-peer','internet-peer','no-report','backend','experts','bind','port','profile','vram-limit','model-dir','head','windows-device','state'],
     '--join':['enroll-only','peer-links','peer-address','peer-listen','bind-internal','bind-external','local-peer','internet-peer','no-report','backend','experts','port','hostname','pin','linux-devices','profile','vram-limit','model-dir','state','layers','sync-only','allow-inference'],
     '--worker':['share-model','max-mbps','layout-sha256','peer-links','peer-address','peer-listen','auto-gpus','layers','bind-internal','bind-external','local-peer','internet-peer','no-report','backend','experts','tail','full-cache','resident','cache-only','layer-ms','profile','vram-limit','model-dir','state','sync-only','allow-inference'],
-    run:['wan-format','lan-format','return','tokens','output-tokens','extended-handover','replay-prefix','out','reference','pipeline','rows','draft','warm-up','no-warm-up','with','without','state'],watch:['state'],list:['state'],stop:['state'],
+    run:['alone','wan-format','lan-format','return','tokens','output-tokens','extended-handover','replay-prefix','out','reference','pipeline','rows','draft','warm-up','no-warm-up','with','without','state'],watch:['state'],list:['state'],stop:['state'],
     fetch:['model','parts','model-dir','max-mbps','layout-sha256','cancel','state'],release:['state'],approve:['state'],deny:['state'],revoke:['state'],
     check:['config','tokens','output-tokens','pipeline','rows','draft'],describe:['config','tokens','output-tokens','pipeline','rows','draft'],execute:['config','tokens','output-tokens','out','reference','pipeline','rows','draft','warm-up','no-warm-up']
   };
   if(!Object.hasOwn(commands,command)) throw Error('Unknown command. Run --help');
   const files=command==='report',positional=files||['experts','--join','fetch','release','approve','deny','revoke','run'].includes(command);
-  const options=Object.fromEntries(commands[command].map(k=>[k,{type:['enroll-only','auto-gpus','peer-links','extended-handover','tail','full-cache','sync-only','allow-inference','warm-up','no-warm-up','cache-only','resident','no-report','compare','json','cancel'].includes(k)?'boolean':'string',multiple:['local-peer','internet-peer','with','without'].includes(k)}]));
+  const options=Object.fromEntries(commands[command].map(k=>[k,{type:['alone','enroll-only','auto-gpus','peer-links','extended-handover','tail','full-cache','sync-only','allow-inference','warm-up','no-warm-up','cache-only','resident','no-report','compare','json','cancel'].includes(k)?'boolean':'string',multiple:['local-peer','internet-peer','with','without'].includes(k)}]));
   // The older names stand for the two roles, not for an operating system.
   for(const [alias,key] of Object.entries(roleNames)) if(options[key]) options[alias]=options[key];
   const {values:v,positionals}=parseArgs({args,options,allowPositionals:positional});
@@ -186,7 +186,7 @@ async function main([command,...args]) {
     if(!v.cancel) await followFetch(()=>control(state,{command:'list'}));
     return;
   }
-  const result=await control(state,{command,id,with:v.with?.map(x=>x.toLowerCase()),without:v.without?.map(x=>x.toLowerCase()),tokens:v.tokens&&Number(v.tokens),pipeline:v.pipeline,rows:v.rows,warmup:v['no-warm-up']?false:v['warm-up'],
+  const result=await control(state,{command,id,alone:v.alone,with:v.with?.map(x=>x.toLowerCase()),without:v.without?.map(x=>x.toLowerCase()),tokens:v.tokens&&Number(v.tokens),pipeline:v.pipeline,rows:v.rows,warmup:v['no-warm-up']?false:v['warm-up'],
     returnMode:v.return,wanFormat:v['wan-format'],lanFormat:v['lan-format'],...experiment(v.draft,v['replay-prefix']&&resolve(v['replay-prefix'])),extendedHandover:v['extended-handover'],outputTokens:v['output-tokens']===undefined?undefined:Number(v['output-tokens']),
     out:v.out&&resolve(v.out),reference:v.reference&&resolve(v.reference)});
   console.log(typeof result==='string'?result:JSON.stringify(result,null,2));

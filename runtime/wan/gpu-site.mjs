@@ -609,9 +609,10 @@ export async function connectGpuSite(manifest,site,dir,open=launch,channel,depth
   if((depth>legacyPipeline||advertised>legacyPipeline)&&depth!==advertised)
     throw Error('GPU pipeline depth does not match the site handshake');
   const recorder=channel?.recorder;
-  const {endpoint,owners}=site,boxes=lastBox(owners),chain=boxes>1;
+  // Without another machine the last local worker answers the decoder.
+  const {endpoint,owners}=site,boxes=lastBox(owners),chain=boxes>1,alone=boxes===0;
   // One machine shares its fields with the channel, as it always did.
-  const conns=channel?.peers??[{...channel,report:channel?.report?.peer===true}];
+  const conns=channel?.peers??(alone?[]:[{...channel,report:channel?.report?.peer===true}]);
   if(conns.length!==boxes) throw Error('Expected one connection per GPU machine');
   const pool=await localWorkers(manifest,site,dir,0,open,recorder,recorder?.options?.warmup);
   const timeout=endpoint.timeoutMs;
@@ -629,7 +630,7 @@ export async function connectGpuSite(manifest,site,dir,open=launch,channel,depth
     await pool.close();
   }
   try {
-    if(!conns[0].socket) {
+    if(!alone&&!conns[0].socket) {
       const socket=await dialChain(endpoint);
       conns[0]={...conns[0],socket,read:reader(socket,true)};
     }
@@ -656,7 +657,13 @@ export async function connectGpuSite(manifest,site,dir,open=launch,channel,depth
     throw e;
   }
   const local=pool.pipeline(flow);
-  const relay=siteRelay(flow,peers);
+  const relay=alone?finished:siteRelay(flow,peers);
+  // The reply carries the header of its last worker. The decoder expects its own.
+  async function finished(computed,{raw}) {
+    const reply=await computed;
+    raw.copy(reply);
+    return {reply,received:timed?performance.now():0,maxGap:0,bytes:0};
+  }
 
   // Local application timestamps. A TLS write callback does not mean the
   // peer received a packet, and a chunk can contain multiple TLS records.
@@ -678,7 +685,10 @@ export async function connectGpuSite(manifest,site,dir,open=launch,channel,depth
     let begun=started,dispatched=0,flushed=0,sentBytes=0,receivedBytes=0;
     const trace=recorder?{ready:started,workers:[]}:undefined;
     const computed=local(Buffer.from(frame),timed?at=>{begun=at;}:undefined,trace);
-    if(timed) computed.then(()=>{dispatched=performance.now();},()=>{});
+    if(timed) computed.then(()=>{
+      dispatched=performance.now();
+      if(alone) flushed=dispatched;
+    },()=>{});
     // Sends a whole batch to one machine.
     const submit=(peer,batch)=>peer.uplink(async()=>{
       const request=await batch;
@@ -734,7 +744,7 @@ export async function connectGpuSite(manifest,site,dir,open=launch,channel,depth
       validateReply(wanted,reply,replySize(info.rows,tail));
       return {reply,received,first,maxGap,bytes:answer.length};
     });
-    const {reply,received,first,maxGap,bytes:replyBytes}=await relay(computed,{submit,collect,direct,
+    const {reply,received,first,maxGap,bytes:replyBytes}=await relay(computed,{raw,submit,collect,direct,
       passthrough:(peer,next)=>next.format[phase]===peer.format[phase]&&!channel?.wholeFrames});
     ledger.reply({...info,upBytes:sentBytes,downBytes:receivedBytes});
     if(timed) {
@@ -750,7 +760,7 @@ export async function connectGpuSite(manifest,site,dir,open=launch,channel,depth
           cycleMs:previous===undefined?null:ms(end-previous)}:{})
       };
       if(timing) console.error('MOENET_GPU_EXCHANGE',JSON.stringify({
-        seq:number,pos:info.position,rows:info.rows,bytes:wireSize(info.rows,false,peers[0].format[phase]),replyBytes,...times}));
+        seq:number,pos:info.position,rows:info.rows,bytes:alone?0:wireSize(info.rows,false,peers[0].format[phase]),replyBytes,...times}));
       recorder?.batch({seq:number,pos:info.position,rows:info.rows,at:started,workers:trace.workers,
         ...times,localMs:times.workerMs,inFlight});
       previous=end;

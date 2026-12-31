@@ -201,7 +201,7 @@ async function lab(t,{free={},fault={},server:serverOptions={},segments=false,pe
   await files(dir,all);
   if(segments) await writeFile(join(dir,'manifest.json'),'{}');
   const logs=[],sent=[],seen=[];
-  const names=cfg=>cfg.site==='windows'?[cfg.windowsDevice]:cfg.linuxDevices;
+  const names=cfg=>cfg.site==='windows'?[cfg.windowsDevice,...cfg.windowsWorkers??[]]:cfg.linuxDevices;
   const cardsOf=(cfg,name)=>names(cfg).map((id,i)=>({id,name:'AMD Radeon AI PRO R9700',freeBytes:Math.round((free[name]??31)*GiB),totalBytes:32*GiB}));
   const fakes=name=>({
     async check(config,n,_check,cache,cap,limits) {
@@ -323,6 +323,82 @@ test('three machines give the tokens and hashes of two, keep their weights loade
   assert.deepEqual([two.tokens,two.logitHashes,two.prefixes],[first.tokens,first.logitHashes,first.prefixes]);
   await control(l.state,{command:'release',id:ids[0]});
   await limit(again,15000);
+});
+
+// The status of a session on the server's own cards.
+async function reached(l,wanted) {
+  for(let i=0;i<1500&&l.server.status().alone?.status!==wanted;i++) await delay(10);
+  assert.equal(l.server.status().alone?.status,wanted,l.logs.slice(-8).join('\n'));
+}
+
+test('one computer runs every layer without another site, with the same tokens and one report',async t=>{
+  const l=await lab(t,{server:{'windows-device':'Vulkan0,Vulkan1','lan-format':'float32','wan-format':'float32'}});
+  await assert.rejects(l.run(0,{alone:true,with:['0123456789abcdef']}),/no other machine/);
+  await assert.rejects(l.run(0,{alone:true,wanFormat:'int8'}),/no link format/);
+  assert.match(await l.run(1,{alone:true}),/^Starting on this computer with layers \d+\/\d+ on Vulkan0, Vulkan1/);
+  await reached(l,'resident');
+  const first=await l.result(1),opened=l.seen.length;
+  assert.equal(sum(l.server.status().alone.layerCounts),28);
+  assert.deepEqual(first.workers.map(w=>[w.site,w.device]),[['windows','Vulkan0'],['windows','Vulkan1']]);
+  assert.deepEqual([first.returnMode,first.linkFormat,first.transfer],['full','float32',null]);
+  // The same weights serve the next request, and nothing else gets the cards.
+  await assert.rejects(l.run(2),/release alone/);
+  await assert.rejects(l.run(2,{alone:true,returnMode:'head'}),/Release the loaded session/);
+  await assert.rejects(l.run(2,{alone:true,rows:8}),/Resident session requires/);
+  assert.match(await l.run(2,{alone:true}),/loaded session on this computer/);
+  await assert.rejects(l.run(3,{alone:true}),/idle coordinator/);
+  await reached(l,'resident');
+  const second=await l.result(2);
+  assert.equal(second.residency.reused,true);
+  assert.equal(l.seen.length,opened);
+  await control(l.state,{command:'release',id:'alone'});
+  await reached(l,'offline');
+  await l.run(3,{alone:true,returnMode:'head'});
+  await reached(l,'resident');
+  const short=await l.result(3);
+  assert.equal(short.returnMode,'head');
+  assert.ok(l.seen.some(s=>s[1]==='tail'));
+  await control(l.state,{command:'release',id:'alone'});
+  await reached(l,'offline');
+  const reports=await l.reports('server');
+  assert.equal(reports.length,3);
+  for(const r of reports) {
+    assert.deepEqual([r.complete,r.status,r.sites.length,r.links.length],[true,'ok',1,0]);
+    assert.equal(r.sites[0].gpus.length,2);
+    assert.match(render(r),/W1/);
+  }
+  // The reference: the same request with another machine behind these cards.
+  const id=await l.enroll('one');
+  await files(l.place('one'),all);
+  const job=l.start('one');
+  await l.until(id,'ready');
+  for(const [n,returnMode,same] of [[4,'full',[first,second]],[5,'head',[short]]]) {
+    await l.run(n,{id,returnMode});
+    await l.until(id,'running');
+    await l.until(id,'resident');
+    const two=await l.result(n);
+    for(const other of same) assert.deepEqual([two.tokens,two.logitHashes,two.prefixes],[other.tokens,other.logitHashes,other.prefixes]);
+  }
+  await assert.rejects(l.run(6,{alone:true}),/Release the loaded session first/);
+  await control(l.state,{command:'release',id});
+  await limit(job,15000);
+});
+
+test('a session on one computer reports a failure and a stop, and frees the cards',async t=>{
+  const fault={},l=await lab(t,{server:{'windows-device':'Vulkan0,Vulkan1,Vulkan2'},fault});
+  fault.frame=(_name,f)=>{if(f.owner.index===2&&f.pos>=2048) throw Error('Card lost');};
+  await l.run(1,{alone:true});
+  await reached(l,'offline');
+  assert.match(l.server.status().alone.last,/Card lost/);
+  const [failed]=await l.reports('server');
+  assert.deepEqual([failed.status,failed.sites.length,failed.sites[0].error.worker],['failed',1,2]);
+  // Stopping the server during a request ends it with a report too.
+  const {promise,resolve}=Promise.withResolvers();
+  fault.frame=async(_name,f)=>{if(f.pos>=tokens) {resolve();await delay(30);}};
+  await l.run(2,{alone:true,outputTokens:1000});
+  await limit(promise,15000);
+  await l.server.close();
+  assert.equal((await l.reports('server')).filter(r=>r.status==='stopped').length,1);
 });
 
 test('a small machine is sized to its memory and receives its own layers when a run needs it',async t=>{

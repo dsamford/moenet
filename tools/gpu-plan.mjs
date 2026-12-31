@@ -203,7 +203,7 @@ export function gpuPlan(tokens=full,linuxCount=1,profile='iq2',counts,outputCap=
   const maxDraft=draftMode==='fixed'?mtp.width:maxGpuDraft;
   // One file per layer: any split over any number of cards in each box.
   const local=layers?.localCards??1;
-  if(layers) checkCards(local,linuxCount,layers.boxes);
+  if(layers) checkCards(local,linuxCount,layers.boxes,layers.alone);
   const weights=layerWeights(model,Boolean(layers));
   const layout=layers?layerLayout(counts??evenCounts(local+linuxCount)):gpuLayout(linuxCount,profile,counts);
   if(layout.length!==local+linuxCount) throw Error('Expected one layer count per GPU');
@@ -239,7 +239,13 @@ export function gpuPlan(tokens=full,linuxCount=1,profile='iq2',counts,outputCap=
   };
 }
 
-function checkCards(local,remote,boxes=[remote]) {
+// Only a session that says so has every card in one computer.
+function checkCards(local,remote,boxes=[remote],alone=false) {
+  if(alone) {
+    if(remote!==0||boxes.length!==1) throw Error('A session on one computer has no other GPUs');
+    if(!Number.isInteger(local)||local<2||local>maxCards) throw Error('A session on one computer needs 2 to '+maxCards+' GPUs');
+    return;
+  }
   if(boxes.reduce((a,b)=>a+b,0)!==remote) throw Error('Expected the GPU count of every machine');
   for(const n of [local,...boxes]) if(!Number.isInteger(n)||n<1||n>maxCards) throw Error('Expected 1 to '+maxCards+' GPUs per box');
 }
@@ -545,7 +551,7 @@ export function chooseGpuLayout({tokens=full,profile='iq2',devices,outputCap=sta
 // decoder. They need one file per layer.
 // A session with several other machines lists the cards of each in chain order.
 // `box` is this machine's own place in it, from 1. The coordinator has none.
-export const siteLayers=config=>config.layerFiles?{localCards:coordinatorDevices(config).length,
+export const siteLayers=config=>config.layerFiles?{localCards:coordinatorDevices(config).length,...(config.alone&&{alone:true}),
   ...(config.chain&&{boxes:config.chain.boxes.map(b=>b.length),box:config.chain.box})}:undefined;
 export const remoteCards=({chain,linuxDevices})=>chain?chain.boxes.flat().length:linuxDevices.length;
 function checkChain({site,layerFiles,linuxDevices,chain}) {
@@ -631,7 +637,7 @@ export function siteConfig(config,tokens=full,outputCap=stageCap,{rows,depth=leg
   const windows=site==='windows';
   const paths=windows?['dir','tls','head']:['dir','tls'];
   if('linuxHost' in config||'linuxDevice' in config) throw Error('Replace linuxHost and linuxDevice with network and linuxDevices');
-  checkKeys(config,['site','profile','network','windowsDevice','linuxDevices','vramLimitBytes','layerCounts','backend','experts','layerFiles','windowsWorkers','chain',...paths],'GPU site');
+  checkKeys(config,['site','profile','network','windowsDevice','linuxDevices','vramLimitBytes','layerCounts','backend','experts','layerFiles','windowsWorkers','chain','alone',...paths],'GPU site');
   for(const name of paths) {
     const value=config[name];
     if(typeof value!=='string'||!value.trim()||/[\x00-\x1f]/.test(value)) throw Error('Missing or invalid '+name+' path');
@@ -640,6 +646,9 @@ export function siteConfig(config,tokens=full,outputCap=stageCap,{rows,depth=leg
   if(config.layerFiles!==undefined&&typeof config.layerFiles!=='boolean') throw Error('Expected layerFiles to be true or false');
   if(config.windowsWorkers!==undefined&&(!config.layerFiles||!Array.isArray(config.windowsWorkers))) throw Error('Several coordinator GPUs require one file per layer (layerFiles)');
   if(config.chain!==undefined) checkChain(config);
+  const {alone}=config;
+  if(alone!==undefined&&(alone!==true||!windows||!config.layerFiles||config.chain||linuxDevices.length||network!==undefined))
+    throw Error('A session on one computer needs layer files and has no other GPUs and no network');
   const layers=siteLayers(config),boxes=config.chain?.boxes??[linuxDevices];
   const layout=layers?gpuPlan(tokens,remoteCards(config),config.profile,config.layerCounts,outputCap,prefillRows,draftMode,returnHead,[],undefined,layers):undefined;
   const parts=layers?layerLayout(layout.layerCounts):gpuLayout(linuxDevices.length,config.profile,config.layerCounts);
@@ -653,7 +662,7 @@ export function siteConfig(config,tokens=full,outputCap=stageCap,{rows,depth=leg
   if(new Set(coordinator).size!==coordinator.length) throw Error('Coordinator workers require distinct GPUs');
   localVramLimits(config);
   siteChoice(config);
-  checkNetwork(network);
+  if(!alone) checkNetwork(network);
   const layerCounts=layers?layout.layerCounts:config.layerCounts;
   const owners=parts.map(({segments,blocks},index)=>({
     index,segments,blocks,device:devices[index],...(returnHead&&{returnHead:true}),
@@ -669,8 +678,8 @@ export function siteConfig(config,tokens=full,outputCap=stageCap,{rows,depth=leg
 
   const box=windows?0:config.chain?.box??1,workers=owners.filter((_,i)=>boxOf[i]===box);
   const role=windows?'coordinator':'linux';
-  const source=network.windows?.bind;
-  const endpoint={
+  const source=network?.windows?.bind;
+  const endpoint=alone?{timeoutMs}:{
     ca:join(tls,'ca.crt'),cert:join(tls,role+'.crt'),key:join(tls,role+'.key'),timeoutMs,
     ...(network.server?(windows?{...network.server.bind,clientName:'linux.moenet.test'}:
       {...network.server.advertise,servername:'coordinator.moenet.test'}):

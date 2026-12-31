@@ -77,7 +77,8 @@ function validateBoxes(owners) {
     if(seen.length===maxCards) throw Error('Expected at most '+maxCards+' GPUs per box');
     devices.set(box,[...seen,o.device]);
   }
-  if(box<1) throw Error('Expected GPU workers on two boxes');
+  // One computer can hold every layer, but then on several cards.
+  if(box<1&&owners.length<2) throw Error('Expected GPU workers on two boxes, or several on one');
 }
 
 export function validateGroups(owners,profile) {

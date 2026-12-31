@@ -224,12 +224,12 @@ export async function preflight(config,tokens,checkingOnly,cache,outputCap=stage
   const manifest=config.layerFiles?layerIndex(plan.profile):await json(join(config.dir,'manifest.json'));
   if(!config.layerFiles) checkLayout(manifest,undefined,plan.profile);
   // A registered site tested its cards before it connected.
-  const local=await localWorkers(config),workers=config.network.server?local:await testCards(local,join(config.tls,'self-test.local.json'),{log:console.error});
+  const local=await localWorkers(config),registered=Boolean(config.network?.server||config.alone),workers=registered?local:await testCards(local,join(config.tls,'self-test.local.json'),{log:console.error});
   if(workers.some(w=>!isNative(w))) await stat(join(bin,'moenet-segment'+ext));
   site.natives=Object.fromEntries(workers.filter(isNative).map(w=>[w.id,w]));
   if(limits.nanoSplit!==undefined)
     site.nanoSplits=bindNanoSplits(plan,site,config.site,limits.nanoSplit);
-  await checkCert(site.endpoint,windows?'coordinator':'linux');
+  if(!config.alone) await checkCert(site.endpoint,windows?'coordinator':'linux');
   if(cache) site.verifyShard=(_part,path,bank)=>cache.verify(path,bank.bytes,bank.sha256);
   // The live supervisor verifies all local shards before opening the session.
   if(checkingOnly) for(const part of new Set(site.workers.flatMap(w=>w.segments))) {
@@ -257,7 +257,7 @@ export async function preflight(config,tokens,checkingOnly,cache,outputCap=stage
   const coordinator=windows&&!cuda&&site.natives[config.windowsDevice]?config.windowsDevice:undefined;
   const tested=await testVulkan(cards,{dir:config.dir,profile:plan.profile,coordinator,
     part:site.workers[0].segments[0],layered:isLayerIndex(manifest),verify:cache?.verify??checkFile,
-    file:join(config.network.server?dirname(config.tls):config.tls,'self-test.local.json')},{log:console.error});
+    file:join(registered?dirname(config.tls):config.tls,'self-test.local.json')},{log:console.error});
   for(const w of workers) if(!isNative(w)) w.tested=tested[w.id];
   return {plan,site,gpu,manifest,workers:workers.map(workerSummary),cuda};
 }
@@ -411,7 +411,7 @@ export async function runSite(values,channel,replaced) {
   if(!values.execute||!channel?.report) return siteRun(values,channel,undefined,use);
   const coordinator=!channel.report.join;
   const {chain}=channel;
-  const recorder=channel.recorder=new RunReporter({...(chain&&{sites:chain.boxes.length+1}),dir:channel.report.dir,version:channel.report.version,peer:channel.report.peer,
+  const recorder=channel.recorder=new RunReporter({...(chain&&{sites:chain.boxes.length+1}),...(channel.alone&&{sites:1}),dir:channel.report.dir,version:channel.report.version,peer:channel.report.peer,
     onPhaseSample:coordinator?channel.report.onPhaseSample:undefined,
     slots:channel.report.slots,site:coordinator?0:chain?.box??1,role:coordinator?'coordinator':'worker'});
   recorder.timing=gpuTimingEnabled();
@@ -435,10 +435,11 @@ async function siteRun(values,channel,recorder,use) {
     config.layerFiles=true;
     if(channel.windowsWorkers) config.windowsWorkers=channel.windowsWorkers;
     if(channel.chain) config.chain=channel.chain;
+    if(Boolean(channel.alone)!==Boolean(config.alone)) throw Error('Wrong session for this computer');
   }
   // A registered site chooses its workers at every start. They are not saved.
   Object.assign(config,channel?.choice);
-  if(execute&&Boolean(config.network?.server)!==Boolean(channel)) throw Error('Registered trials execute through the server run command');
+  if(execute&&Boolean(config.network?.server||config.alone)!==Boolean(channel)) throw Error('Registered trials execute through the server run command');
   const tokens=Number(values.tokens);
   const windows=config.site==='windows';
   const pipeline=gpuPipeline(channel?.pipeline??values.pipeline);
@@ -509,7 +510,7 @@ async function siteRun(values,channel,recorder,use) {
   const wrapUp=(status,error)=>ending??=share(status,{error},5000);
   const halt=()=>{
     const cut=()=>{
-      channel?.socket.destroy();
+      channel?.socket?.destroy();
       void listener?.close();
       void route?.close();
     };
