@@ -134,7 +134,7 @@ struct Options {
     std::string backend="cpu",path,input,dump,options;
     std::vector<std::string> gguf;
     int device=0,first=-1,last=-1,rows=16,total=256,threads=0;
-    bool full=true,speed=true,segment_only=false,layer_time=false,flash=false,check_stats=false,check_pool=false;
+    bool full=true,speed=true,long_attention=true,segment_only=false,layer_time=false,flash=false,check_stats=false,check_pool=false;
 };
 
 struct Check {
@@ -457,7 +457,7 @@ struct Check {
                 for(const auto *q: {&ref,&dev}) {
                     q->ok(q->lib.segment_reset(q->seg));
                     Row y(rows*width());
-                    if(q==&dev) for(uint32_t b=0;b<at;b+=rows) q->decode(b,rows,&in[b*width()],y.data());
+                    if(q==&dev) for(uint32_t b=0;b<at;b+=rows) q->decode(b,std::min(rows,at-b),&in[b*width()],y.data());
                 }
             };
             const auto read=[&](const char *w,const char *norm,const Row &x) {
@@ -1349,7 +1349,7 @@ struct Check {
         if(!o.segment_only && o.backend=="metal" && views.empty()) changing(dev);
         segment(ref,dev);
         if(!o.segment_only && d.max_rows>16) large_batches(dev,(most.flags & MNB_ROWS_EXACT)!=0);
-        if(!o.segment_only && d.max_rows>16 && views.empty() && !o.flash && o.backend!="cpu" && most.max_rows>=1024)
+        if(o.long_attention && !o.segment_only && d.max_rows>16 && views.empty() && !o.flash && o.backend!="cpu" && most.max_rows>=1024)
             split_attention(path,(most.flags & MNB_ROWS_EXACT)!=0);
         if(o.speed) {dev.ok(lib->segment_warm(dev.seg)); speed(dev);}
         const auto m=dev.memory();
@@ -1374,6 +1374,7 @@ int main(int argc,char **argv) {
             else if(a=="--small") o.full=false;
             else if(a=="--flash") o.flash=true;
             else if(a=="--no-speed") o.speed=false;
+            else if(a=="--no-long") o.long_attention=false; // for the CPU stand-ins, which split small models too
             else if(a=="--check-expert-stats") o.check_stats=true;
             else if(a=="--check-expert-pool") o.check_pool=true;
             else if(a=="--segment-only") o.segment_only=true;

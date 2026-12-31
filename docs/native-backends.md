@@ -242,6 +242,11 @@ experts per row, so its smaller batches never reach HIP's grouping for large bat
 large batch do so only with a long context, so one more check decodes 4,096 rows through a full-size attention block, in
 batches of 1,024 and of 16.
 
+**Before a changed HIP kernel runs on a card**, run `runtime/backend/hip/check-stand-in.sh FOLDER`. It compiles the kernels for the
+CPU, puts an unreadable page next to every buffer, and stops when a kernel leaves its memory or a lane misses a barrier. On a
+card, such an error is a page fault or a hang. It doesn't replace the test on the card: it can't see errors of the GPU compiler
+or of queues.
+
 - All limits above hold unchanged, with one exception that was **added after a finding, 2026-12-31**: a row whose result is
   smaller than a tenth of the typical (median) row of its batch counts as that tenth when its error is judged. The first
   large batches on Intel cards missed 1e-5 in one row of 64: its two outputs nearly cancel to 0.7% of the typical row, so an
