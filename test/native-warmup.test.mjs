@@ -47,9 +47,9 @@ function compileAndRun(t,cpp) {
 // Run the decoder's actual context setup with a minimal llama.cpp stand-in.
 // b13735 clamps n_ubatch to n_batch before checking the recurrent tail.
 test('Flash reserves rollback capacity on both targets without widening wire or MTP rows',t=>{
-  const mtp=source('mtp.hpp');
+  const models=source('coordinator-llama.hpp');
   const setup=decode.slice(decode.indexOf('auto target_cp=cp;'),decode.indexOf('Engine engine{ctx.get()'));
-  const draft=mtp.slice(mtp.indexOf('cp.ctx_type=LLAMA_CONTEXT_TYPE_MTP;'),mtp.indexOf('cp.ctx_other=target;'));
+  const draft=models.slice(models.indexOf('cp.ctx_type=LLAMA_CONTEXT_TYPE_MTP;'),models.indexOf('cp.ctx_other=target;'));
   compileAndRun(t,`
 #define MOENET_FLASH 1
 #include "segment-context.hpp"
@@ -73,17 +73,25 @@ uint32_t llama_n_ubatch(llama_context *c) {return c->p.n_ubatch;}
 uint32_t llama_n_ctx(llama_context *c) {return c->p.n_ctx;}
 int llama_model_get_vocab(int*) {return 0;}
 void require(bool ok,const char *msg) {if(!ok) throw std::runtime_error(msg);}
-struct Split {
+struct LlamaFirst {
     llama_context target;
-    Split(int*,Params cp,int):target(cp) {}
+    LlamaFirst(int*,Params cp):target(cp) {}
 };
-struct Mtp {
-    bool overlap=false;
+struct Split {
+    std::unique_ptr<LlamaFirst> first;
+    Split(std::unique_ptr<LlamaFirst> blocks,int):first(std::move(blocks)) {}
+};
+struct LlamaDraft {
     Params params;
-    Mtp(const char*,llama_context*,int,Params cp) {
+    LlamaDraft(const char*,llama_context*,int,Params cp) {
         ${draft}
         params=cp;
     }
+};
+struct Mtp {
+    bool overlap=false;
+    std::unique_ptr<LlamaDraft> model;
+    Mtp(std::unique_ptr<LlamaDraft> draft,int):model(std::move(draft)) {}
 };
 int main() {
     const char *strict="Vulkan0",*argv[4]={};
@@ -103,10 +111,10 @@ int main() {
         check(ctx->p);
         if(!rollback) {assert(!split && !head); continue;}
         assert(split && head);
-        check(split->target.p);
+        check(split->first->target.p);
         assert(flash_seed_tile(context,tile,rollback,ctx->p.n_ubatch));
         assert(!flash_seed_tile(context,tile,rollback,ctx->p.n_ubatch-1));
-        const auto &p=head->params;
+        const auto &p=head->model->params;
         const uint32_t expected=std::min(tile,(1u<<21)/context); // 256 MiB / 32 heads / FP32
         assert(p.n_ubatch==expected && p.n_batch==tile && p.n_rs_seq==0);
         assert(flash_seed_tile(context,tile,0,p.n_ubatch));
@@ -119,7 +127,9 @@ int main() {
 // Run the real split, warm-up, submit/collect and end-marker code with a
 // loopback pipe and tiny stand-ins for llama contexts. No GPU or model.
 test('Flash warms locally and each drained resident request starts again at sequence 1',t=>{
-  const split=decode.slice(decode.indexOf('    llama_memory_t memory() const'),decode.indexOf('struct Engine {'));
+  const split=decode.slice(decode.indexOf('    Split(std::unique_ptr<moenet_native::FirstBlocks>'),decode.indexOf('struct Engine {'));
+  const models=source('coordinator-llama.hpp'),begin=models.indexOf('    llama_memory_t memory() const');
+  const first=models.slice(begin,models.indexOf('\n};\n',begin)+4);
   const engine=decode.slice(decode.indexOf('    void decode(tokens &'),decode.indexOf('    llama_token best('));
   const frames=bridge.slice(bridge.indexOf('extern "C" MOENET_EXPORT void moenet_submit'),bridge.indexOf('bool moenet_worker()'));
   // Use C++ linkage for the error test. MSVC /EHsc treats extern C as
@@ -129,6 +139,7 @@ test('Flash warms locally and each drained resident request starts again at sequ
 #define MOENET_FLASH 1
 #define MOENET_EXPORT
 #include "segment-context.hpp"
+#include "coordinator.hpp"
 #include <algorithm>
 #include <cassert>
 #include <chrono>
@@ -204,8 +215,16 @@ int llama_decode(Context *c,llama_batch batch) {
     }
     return 0;
 }
+size_t moenet_cache_bytes(Context*) {return 0;}
+size_t moenet_compute_bytes(Context*) {return 0;}
+struct Draft {
+    Context *ctx;
+    int end() const {return ctx->end;}
+    bool seed(int at,int tile) {return moenet_seed_prefix_rows(ctx,at,tile);}
+};
 struct Head {
     std::unique_ptr<Context> ctx=std::make_unique<Context>();
+    std::unique_ptr<Draft> model=std::make_unique<Draft>(Draft{ctx.get()});
     std::vector<int> commits;
     std::vector<float> carry=std::vector<float>(1);
     void reset() {ctx->end=0; carry[0]=0;}
@@ -215,15 +234,19 @@ struct Head {
     }
     void predict(int,int pos,int,bool,void*,int) {assert(ctx->end==pos);}
 };
+struct LlamaFirst final : FirstBlocks {
+    std::unique_ptr<Context> ctx=std::make_unique<Context>();
+    bool ahead=false;
+    struct {void prepare(Context*,int) {assert(false);} void decoded(int,int) {assert(false);} void restart(int,int) {assert(false);}} ring;
+${first}
 struct Split {
     struct Pending {int pos,rows; bool stale=false;};
-    std::unique_ptr<Context> ctx=std::make_unique<Context>();
-    int depth=2,batches=0;
+    std::unique_ptr<FirstBlocks> first;
+    int depth,batches=0;
     std::deque<Pending> pending;
     std::vector<float> streams=std::vector<float>(16*stream_width);
     double head_ms=0,submit_ms=0,wait_ms=0,tail_ms=0;
     bool ahead=false;
-    struct {void prepare(Context*,int) {assert(false);} void decoded(int,int) {assert(false);}} ring;
 ${split}
 struct Engine {
     Context *ctx;
@@ -234,7 +257,9 @@ ${engine}
 int main() {
     for(int tile:{8,16}) for(int prefix:{0,2048+tile,16384,1000000}) {
         if(tile==16 && prefix==1000000) continue;
-        Head head; Split split; Context target;
+        auto blocks=std::make_unique<LlamaFirst>();
+        Context *before=blocks->ctx.get();
+        Head head; Split split(std::move(blocks),2); Context target;
         Engine e{&target,&head,&split};
         widths.clear();
         const int writes=pipe_link.writes;
@@ -242,8 +267,8 @@ int main() {
         std::vector<int> rows={tile,4,4,3,2,1},commits={tile,1,4,3,2,1};
         if(prefix) { rows.insert(rows.begin(),tile); commits.insert(commits.begin(),tile); }
         assert(widths==rows && head.commits==commits);
-        assert(target.rollback==1 && split.ctx->rollback==1);
-        for(auto *c:{&target,head.ctx.get(),split.ctx.get()}) assert(!c->end && c->seeds==int(prefix!=0));
+        assert(target.rollback==1 && before->rollback==1);
+        for(auto *c:{&target,head.ctx.get(),before}) assert(!c->end && c->seeds==int(prefix!=0));
         assert(head.carry[0]==0 && split.pending.empty() && !split.batches);
         assert(pipe_link.writes==writes && pipe_link.seq==0);
         for(int i=0;i<2;++i) {
@@ -264,8 +289,7 @@ int main() {
     // The split stores only headers and positions. Fill the whole prompt
     // window before consuming the first reply, then drain in order.
     for(int tile:{8,16}) {
-        Split split;
-        split.depth=pipeline_depth("128",tile);
+        Split split(std::make_unique<LlamaFirst>(),pipeline_depth("128",tile));
         const int window=tile*128;
         tokens xs(tile,1);
         for(int i=0;i<window;i+=tile) split.submit(xs,i);
@@ -340,8 +364,15 @@ bool llama_memory_seq_rm(Context *c,int,int pos,int) {
     c->end=pos;
     return true;
 }
+struct Model {
+    Context *ctx;
+    int end() const {return ctx->end;}
+    bool seed(int at,int tile) {return moenet_seed_prefix_rows(ctx,at,tile);}
+    bool trim(int pos) {return llama_memory_seq_rm(ctx,0,pos,-1) && end()==pos;}
+};
 struct Head {
     std::unique_ptr<Context> ctx=std::make_unique<Context>();
+    std::unique_ptr<Model> model=std::make_unique<Model>(Model{ctx.get()});
     std::vector<int> commits,drafts;
     std::vector<float> carry=std::vector<float>(2);
     void reset() {ctx->end=0;commits.clear();drafts.clear();}
@@ -358,9 +389,9 @@ struct Head {
 };
 struct Split {
     std::unique_ptr<Context> ctx=std::make_unique<Context>();
+    std::unique_ptr<Model> first=std::make_unique<Model>(Model{ctx.get()});
     std::vector<int> pending;
     void reset() {ctx->end=0;}
-    Context *memory() {return ctx.get();}
 };
 struct Engine {
     Context *ctx;

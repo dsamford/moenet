@@ -64,8 +64,8 @@ test('the final worker normalizes once and the split coordinator consumes all hi
 });
 
 test('native readiness totals both target caches and confirms warm-up after it finishes',()=>{
-  assert.match(decoder,/target_cache=moenet_cache_bytes\(ctx.get\(\)\)\+\(split\?moenet_cache_bytes\(split->ctx.get\(\)\):0\);/);
+  assert.match(decoder,/target_cache=moenet_cache_bytes\(ctx.get\(\)\)\+\(split\?split->first->cache_bytes\(\):0\);/);
   assert.ok(decoder.includes(String.raw`\"cacheBytes\":"<<target_cache`));
-  assert.ok(decoder.includes(String.raw`\"headCacheBytes\":"<<(head?moenet_cache_bytes(head->ctx.get()):0)`));
+  assert.ok(decoder.includes(String.raw`\"headCacheBytes\":"<<(head?head->model->cache_bytes():0)`));
   assert.match(decoder,/if\(warmup\) engine.warm\([\s\S]*?\\"warmup\\":"<<\(warmup\?"true":"false"\)/);
 });

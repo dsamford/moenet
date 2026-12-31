@@ -36,7 +36,7 @@ fi
 # on repeat builds so editing only the harness does not recompile GGML.
 for file in patch.mjs compact-loader.mjs segment-graph.mjs local-state.mjs cpu-source.mjs cpu-math.h \
     gpu-guard.mjs gpu-guard.hpp native-backend.hpp platform.hpp segment.cpp segment-bridge.inc segment-context.hpp state-ring.hpp shader-log.hpp \
-    build-wsl.cpp vulkan-info.cpp decode.cpp bridge.cpp mtp.hpp digest.hpp best-score.hpp wan-cost.hpp wan-depth.hpp wan-history.hpp \
+    build-wsl.cpp vulkan-info.cpp decode.cpp bridge.cpp coordinator.hpp coordinator-llama.hpp mtp.hpp digest.hpp best-score.hpp wan-cost.hpp wan-depth.hpp wan-history.hpp \
     wan-marginal.hpp; do
     cmp -s "$src/$file" "runtime/wan/$file" || cp "$src/$file" "runtime/wan/$file"
 done
