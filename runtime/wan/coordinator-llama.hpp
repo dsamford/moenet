@@ -20,9 +20,7 @@ struct LlamaFirst final : moenet_native::FirstBlocks {
     bool trim(int pos) override {return llama_memory_seq_rm(memory(),0,pos,-1) && end()==pos;}
     bool seed(int count,int tile) override {return moenet_seed_prefix_rows(ctx.get(),count,tile);}
     size_t cache_bytes() const override {return moenet_cache_bytes(ctx.get());}
-#ifdef MOENET_FLASH
     size_t compute_bytes() const override {return moenet_compute_bytes(ctx.get());}
-#endif
     void begin_ahead(int first,int last) override {ahead=true; ring.restart(first,last);}
     void end_ahead() override {ahead=false;}
     void run(const int32_t *xs,int pos,int rows,float *streams) override {
@@ -46,6 +44,7 @@ struct LlamaFirst final : moenet_native::FirstBlocks {
 // backend owns all buffers referenced by its captured MTP graphs.
 struct NativeDraft {
     using Open=bool (*)(int,const char *);
+    using OpenWide=bool (*)(int,const char *,int);
     using Take=bool (*)(int *,int *);
     using Counts=bool (*)(unsigned *);
     using Close=void (*)();
@@ -53,7 +52,7 @@ struct NativeDraft {
     Counts counts=nullptr;
     Close close=nullptr;
     unsigned proposals=0;
-    explicit NativeDraft(const char *file) {
+    explicit NativeDraft(const char *file,int rows) {
         const char *mode=std::getenv("MOENET_CUDA_DRAFT");
         if(!mode) return;
 #ifdef _WIN32
@@ -67,7 +66,11 @@ struct NativeDraft {
         counts=reinterpret_cast<Counts>(GetProcAddress(lib,"moenet_draft_counts"));
         close=reinterpret_cast<Close>(GetProcAddress(lib,"moenet_draft_close"));
         require(open && take && counts && close,"CUDA backend lacks native draft nodes");
-        require(open(std::stoi(device+4),file),"native draft load failed");
+        const int index=std::stoi(device+4);
+        if(rows>16) {
+            const auto wide=reinterpret_cast<OpenWide>(GetProcAddress(lib,"moenet_draft_open_v2"));
+            require(wide && wide(index,file,rows),"wide native draft unavailable or failed to load");
+        } else require(open(index,file),"native draft load failed");
 #else
         throw std::runtime_error("native CUDA draft requires the Windows coordinator");
 #endif
@@ -98,7 +101,7 @@ struct LlamaDraft final : moenet_native::DraftModel {
     size_t width=0;
     int n_vocab=0;
 
-    LlamaDraft(const char *file, llama_context *target, llama_model_params mp, llama_context_params cp) : native(file) {
+    LlamaDraft(const char *file, llama_context *target, llama_model_params mp, llama_context_params cp) : native(file,int(cp.n_batch)) {
         mp.load_mtp=true;
         model.reset(llama_model_load_from_file(file,mp));
         require(model && llama_model_n_layer_nextn(model.get())==1,"expected a single Nano MTP block");
@@ -136,9 +139,7 @@ struct LlamaDraft final : moenet_native::DraftModel {
     bool trim(int pos) override {return llama_memory_seq_rm(memory(),0,pos,-1) && end()==pos;}
     bool seed(int count,int tile) override {return moenet_seed_prefix_rows(ctx.get(),count,tile);}
     size_t cache_bytes() const override {return moenet_cache_bytes(ctx.get());}
-#ifdef MOENET_FLASH
     size_t compute_bytes() const override {return moenet_compute_bytes(ctx.get());}
-#endif
     size_t weight_bytes() const override {return llama_model_size(model.get());}
     int most_rows() const override {return int(llama_n_ubatch(ctx.get()));}
     const char *kernels() const override {return native.take?"native-q8":"ggml";}

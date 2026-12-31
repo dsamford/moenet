@@ -55,6 +55,6 @@ export function coordinatorRows(rows,pipeline,env=process.env) {
   if(value===undefined) return undefined;
   if(!['64','128','256'].includes(value)) throw Error('Choose MOENET_COORDINATOR_ROWS=64, 128 or 256');
   if(rows!==16) throw Error('MOENET_COORDINATOR_ROWS needs --rows 16');
-  if(pipeline<=1||pipeline*rows<Number(value)) throw Error('MOENET_COORDINATOR_ROWS='+value+' needs --pipeline '+Number(value)/rows+' or more');
+  if(!Number.isSafeInteger(pipeline)||pipeline<=1||pipeline*rows<Number(value)) throw Error('MOENET_COORDINATOR_ROWS='+value+' needs --pipeline '+Number(value)/rows+' or more');
   return Number(value);
 }

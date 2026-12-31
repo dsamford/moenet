@@ -96,9 +96,11 @@ inline int coordinator_rows(int frame,int depth) {
     const int rows=digits=="64" ? 64 : digits=="128" ? 128 : digits=="256" ? 256 : 0;
     if(!rows || frame!=16) throw std::runtime_error("MOENET_COORDINATOR_ROWS must be 64, 128 or 256 with 16-row frames");
 #ifdef MOENET_FLASH
-    throw std::runtime_error("MOENET_COORDINATOR_ROWS exists only for Nano");
+    const char *device=std::getenv("MOENET_STRICT_GPU");
+    if(!device || std::string_view(device).substr(0,4)!="CUDA")
+        throw std::runtime_error("wide Flash prefill requires a CUDA coordinator");
 #endif
-    if(depth*frame<rows) throw std::runtime_error("MOENET_COORDINATOR_ROWS is larger than the prefill window");
+    if(depth<rows/frame) throw std::runtime_error("MOENET_COORDINATOR_ROWS is larger than the prefill window");
     return rows;
 }
 

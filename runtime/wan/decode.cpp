@@ -8,8 +8,8 @@
 #include "native-backend.hpp"
 #include "shader-log.hpp"
 extern "C" MOENET_IMPORT size_t moenet_cache_bytes(const llama_context *);
-#ifdef MOENET_FLASH
 extern "C" MOENET_IMPORT size_t moenet_compute_bytes(const llama_context *);
+#ifdef MOENET_FLASH
 extern "C" MOENET_IMPORT void moenet_flash_end_request();
 #endif
 #include <algorithm>
@@ -98,7 +98,7 @@ struct Split {
         frames-=parts(rows);
     }
     void reset() {
-        require(pending.empty(),"pipelined batches left from a previous request");
+        require(pending.empty() && !frames,"pipelined batches left from a previous request");
         first->clear();
         head_ms=submit_ms=wait_ms=tail_ms=0;
         batches=0;
@@ -176,6 +176,13 @@ struct Engine {
     void project(tokens &xs,bool all,int position) {
         std::vector<int8_t> logits(xs.size(),all?1:0);
         logits.back()=1;
+        // A normalized return has only the output projection on the GPU.
+        // Preserve its last-row projection on every target microbatch. With
+        // no logits ggml would prune all math and leave just a host callback.
+        if(!all && split && moenet_returns_head()) {
+            const size_t micro=llama_n_ubatch(ctx);
+            for(size_t end=micro;end<xs.size();end+=micro) logits[end-1]=1;
+        }
         // Checkpoints inside a longer prompt batch need their scores too.
         if(audit && !all && xs.size()>64) for(size_t i=0;i<xs.size();i++) if((position+int(i)+1)%64==0) logits[i]=1;
         llama_batch batch{};
@@ -492,11 +499,17 @@ struct Engine {
         // The first batches enter the chain ahead of their predecessors' replies.
         // The tail, prediction head and checkpoints still run strictly in order.
         int submitted=0;
-        const auto tokens_at=[&](int i){return tokens(history.begin()+i,history.begin()+std::min(i+tile,n));};
-        for(int i=0;i<n;i+=tile) {
+        // Keep a short final frame separate. Otherwise b13735 can
+        // rebalance the preceding microbatch to fill its rollback tail.
+        const auto take=[&](int i) {
+            const int count=std::min(tile,n-i);
+            return split && tile>split->frame && count>split->frame ? count-count%split->frame : count;
+        };
+        const auto tokens_at=[&](int i){return tokens(history.begin()+i,history.begin()+i+take(i));};
+        for(int i=0;i<n;i+=take(i)) {
             tokens p=tokens_at(i);
             if(split) {
-                while(submitted<n && split->frames+split->parts(std::min(tile,n-submitted))<=split->depth) {
+                while(submitted<n && split->frames+split->parts(take(submitted))<=split->depth) {
                     tokens q=tokens_at(submitted);
                     split->submit(q,submitted);
                     submitted+=int(q.size());
@@ -540,7 +553,7 @@ struct Engine {
         int step=0;
         int abandoned=0;
         if(ahead) {
-            generate_ahead(pattern,cap,out,history,submitted,n,tile,emit,done,steps,abandoned);
+            generate_ahead(pattern,cap,out,history,submitted,n,split->frame,emit,done,steps,abandoned);
         } else
         while(!done()) {
             auto begin=Clock::now();
@@ -824,10 +837,14 @@ int main(int argc,char **argv) {
         require(return_head==bool(std::getenv("MOENET_RETURN_HEAD")) && (!return_head || (strict && depth>1)),
                 "head return requires a pipelined strict GPU decoder");
         if(depth>1) moenet_phase(2);
+        const bool cuda=strict && std::strncmp(strict,"CUDA",4)==0;
         auto target_cp=cp;
 #ifdef MOENET_FLASH
         target_cp.n_batch=target_cp.n_ubatch=moenet_native::flash_target_capacity(cp.n_batch,cp.n_rs_seq);
 #endif
+        // The target sees one logical batch but uses the original CUDA
+        // reduction shapes. Only the draft may change its arithmetic.
+        if(cuda && wide>tile) target_cp.n_ubatch=tile;
         std::unique_ptr<llama_context,decltype(&llama_free)> ctx(llama_init_from_model(model.get(),target_cp),llama_free);
         require(ctx!=nullptr,"cannot initialize context");
 #ifdef MOENET_FLASH
@@ -837,7 +854,6 @@ int main(int argc,char **argv) {
         auto vocab=llama_model_get_vocab(model.get());
         std::unique_ptr<Mtp> head;
         if(argc==4) head=std::make_unique<Mtp>(std::make_unique<LlamaDraft>(argv[3],ctx.get(),mp,cp),vocab);
-        const bool cuda=strict && std::strncmp(strict,"CUDA",4)==0;
         if(head) head->overlap=cuda && depth>1 && std::getenv("MOENET_CUDA_OVERLAP");
         std::unique_ptr<Split> split;
         if(depth>1) split=std::make_unique<Split>(std::make_unique<LlamaFirst>(model.get(),target_cp),depth,tile,std::max(64,wide));
@@ -865,12 +881,14 @@ int main(int argc,char **argv) {
         // Both coordinator contexts own target state. The MTP sidecar is separate.
         const auto target_cache=moenet_cache_bytes(ctx.get())+(split?split->first->cache_bytes():0);
         std::cout<<"{";
-#ifdef MOENET_FLASH
         const auto scratch=moenet_compute_bytes(ctx.get())+(split?split->first->compute_bytes():0)
                            +(head?head->model->compute_bytes():0);
+#ifdef MOENET_FLASH
         if(engine.resident) std::cout<<"\"flashResidentVersion\":1,";
         std::cout<<"\"flashProtocol\":1,\"flashLocalWarmupVersion\":1,\"computeBytes\":"<<scratch
                  <<",\"mtpRows\":"<<(head?head->model->most_rows():0)<<",";
+#else
+        if(cuda) std::cout<<"\"computeBytes\":"<<scratch<<",\"mtpRows\":"<<head->model->most_rows()<<",";
 #endif
         if(cuda) std::cout<<"\"cudaDevice\":\""<<strict<<"\",\"cudaPci\":\""
             <<std::getenv("MOENET_COORDINATOR_PCI")<<"\",\"cudaOverlap\":"<<(head->overlap?"true":"false")<<",";
@@ -895,6 +913,7 @@ int main(int argc,char **argv) {
                  <<",\"prefillWindowRows\":"<<tile*moenet_native::pipeline_limit(tile)
                  <<",\"batchRows\":"<<tile
                  <<",\"coordinatorRows\":"<<wide
+                 <<",\"targetMicroRows\":"<<llama_n_ubatch(ctx.get())
                  <<",\"warmup\":"<<(warmup?"true":"false")
                  <<",\"warmupMs\":"<<warm_ms
                  <<",\"warmupPrefix\":"<<warm_prefix

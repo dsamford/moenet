@@ -7,11 +7,11 @@ import {dirname,join} from 'node:path';
 import {gpuMemory,listGpus} from '../runtime/wan/gpu-list.mjs';
 import {gpuBin} from '../runtime/wan/gpu-bin.mjs';
 import {admitCard,runtimeReserve} from '../runtime/wan/gpu-cards.mjs';
-import {coordinatorFor,decoderDirectory,decoderProgram} from '../runtime/wan/cuda-coordinator.mjs';
+import {coordinatorFor,coordinatorRows,decoderDirectory,decoderProgram,extraProjectionBytes} from '../runtime/wan/cuda-coordinator.mjs';
 import {checkLayout} from '../runtime/wan/gpu-transfer.mjs';
 export {checkLayout};
 import {pathToFileURL} from 'node:url';
-import {gpuPlan,gpuRows,gpuDraftSelection,localNatives,localVramLimits,nanoSegmentLimit,remoteCards,siteConfig,siteLayers} from './gpu-plan.mjs';
+import {gpuPlan,gpuRows,gpuDraftSelection,localNatives,localVramLimits,nanoDecoderReserve,nanoSegmentLimit,remoteCards,siteConfig,siteLayers} from './gpu-plan.mjs';
 import {isLayerIndex,layerIndex,partFiles} from '../runtime/wan/layer-files.mjs';
 import {decoderChoice,checkReplay} from '../runtime/wan/gpu-experiment.mjs';
 import {phaseFormats} from '../runtime/wan/link-format.mjs';
@@ -46,6 +46,7 @@ const json=async path=>JSON.parse(await readFile(path,'utf8'));
 // a Vulkan tape played from a CUDA server with the replay lab enabled.
 export async function nanoDecoderTarget(cuda,replay,lab=process.env.MOENET_REPLAY_LAB) {
   const backend=cuda&&lab==='1'&&replay?(await json(replay)).labBackend:undefined;
+  if(backend==='vulkan'&&cuda?.prefillRows>16) throw Error('A Vulkan replay cannot use wide CUDA prefill');
   return {cuda:!!cuda&&backend!=='vulkan',replayLab:backend!==undefined};
 }
 const sha=text=>createHash('sha256').update(text).digest('hex');
@@ -254,7 +255,10 @@ export async function preflight(config,tokens,checkingOnly,cache,outputCap=stage
   site.cards=Object.fromEntries(gpu.map(g=>[g.id,{...g,pciId:inventory.devices.find(d=>d.id===g.id)?.pciId}]));
   // Only the private, locally resolved worker objects carry the physical CUDA index.
   const cuda=config.site==='windows'?coordinatorFor(config.windowsDevice,workers,gpu):undefined;
-  if(cuda) decoderDirectory(cuda);
+  if(cuda) {
+    coordinatorRows(cuda,plan.prefillRows,limits.depth);
+    decoderDirectory(cuda);
+  }
   // The first coordinator card also runs the Vulkan decoder, whatever its worker is.
   const llama=workers.filter(w=>!isNative(w)||(windows&&!cuda&&w.id===config.windowsDevice)).map(w=>w.id);
   const cards=inventory.devices.filter(g=>llama.includes(g.id));
@@ -267,6 +271,30 @@ export async function preflight(config,tokens,checkingOnly,cache,outputCap=stage
     file:join(config.network.server?dirname(config.tls):config.tls,'self-test.local.json')},{log:console.error});
   for(const w of workers) if(!isNative(w)) w.tested=tested[w.id];
   return {plan,site,gpu,manifest,workers:workers.map(workerSummary),cuda};
+}
+
+// Only the wider decoder must provide compute allocation evidence. A native
+// MTP projection can be absent from llama_model_size when TENSOR_SKIP moves
+// it into CUDA. Charge the pinned file once, including BF16 embeddings.
+export function nanoDecoderAllocation(decoder,plan,returnHead,launch,worker,segment) {
+  const g=plan.sites.windows.gpus[0],model=gpuModel(plan.profile);
+  const entries=[decoder.weightBytes,decoder.headBytes,decoder.cacheBytes,decoder.headCacheBytes,decoder.computeBytes];
+  if(!entries.every(n=>Number.isSafeInteger(n)&&n>0)||!g.wideScratchBytes||!Number.isSafeInteger(launch?.budgetBytes))
+    throw Error('Missing wide CUDA decoder memory evidence');
+  if(decoder.nativeDraft) entries[1]=Math.max(entries[1],model.head.bytes);
+  const allocated=entries.reduce((s,n)=>s+n,0);
+  // Keep the original CUDA graph reserve and additional native projection
+  // storage outside llama.cpp's compute buffers. Never spend potential
+  // worker slack when its physical allocation isn't available.
+  const projection=decoder.nativeDraft?extraProjectionBytes(3072,decoder.coordinatorRows):0;
+  const measured=[segment?.weightBytes,segment?.stateBytes,segment?.scratchBytes];
+  const limit=measured.every(n=>Number.isSafeInteger(n)&&n>=0)&&measured[0]>0?
+    launch.budgetBytes-runtimeReserve(worker)-(g.draftScratchBytes-g.wideScratchBytes)-
+      measured.reduce((s,n)=>s+n,0)-(g.expertIpcBytes?nanoMargin:0):
+    nanoDecoderReserve(plan,g,returnHead)+g.wideScratchBytes;
+  if(!Number.isSafeInteger(allocated+projection)||!Number.isSafeInteger(limit)||allocated+projection>limit)
+    throw Error('Reported Nano CUDA decoder allocations exceed available memory');
+  return allocated+projection;
 }
 
 export function referenceFor(report,fixture,profile) {
@@ -577,6 +605,11 @@ async function siteRun(values,channel,recorder,use) {
             ...(lab&&{replayLab:true}),
             ...(recorder&&{observe:line=>{if(/^MOENET_GPU_(SHADERS|GRAPH) /.test(line)) recorder.line(0,line);}})});
         recorder?.process(decoder.pid);
+        if(activeCuda?.prefillRows>16) {
+          const decoderBytes=nanoDecoderAllocation(decoder,plan,returnHead,localGpuAtLaunch?.find(g=>g.worker===0),
+            site.natives[config.windowsDevice],recorder?.gpus?.get(0));
+          recorder?.gpu(0,{decoderBytes});
+        }
         ready=performance.now();
         if(decoder.warmupBatches!==undefined&&decoder.warmupBatches!==hub.startupCalls)
           throw Error('Incomplete native GPU warm-up');
@@ -592,7 +625,7 @@ async function siteRun(values,channel,recorder,use) {
         requestMs:performance.now()-task.requestedAt};
       const report={...evidence(row,stage,effective,owners,task.ref,task.policy,task.linkFormat),localGpuAtLaunch,workers:sessionWorkers(workers,channel?.peerWorkers??peerWorkers(undefined,config.linuxDevices)),
         coordinator:{...(activeCuda?{backend:'cuda',...activeCuda,overlap:activeCuda.overlap&&pipeline>1}:{backend:'vulkan',device:config.windowsDevice}),
-          ...(decoder.coordinatorRows&&{rows:decoder.coordinatorRows})},
+          ...(decoder.coordinatorRows>16&&{rows:decoder.coordinatorRows,targetMicroRows:decoder.targetMicroRows,mtpRows:decoder.mtpRows})},
         ...(lab&&{replayDecoderSha256:decoder.sha256}),
         pipeline:decoder.pipeline,warmup:decoder.warmup,warmupPrefix:decoder.warmupPrefix,
         residency:{enabled:Boolean(channel?.resident),request:(channel?.completed??0)+(++number),reused,decoderPid:decoder.pid,capacity,

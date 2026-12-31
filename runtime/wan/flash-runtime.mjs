@@ -8,7 +8,7 @@ import {createServer} from 'node:net';
 import {once} from 'node:events';
 import {createInterface} from 'node:readline';
 import {join} from 'node:path';
-import {flashId,flashRouted,flashMaxRemote} from './flash-model.mjs';
+import {flashId,flashRouted,flashMaxRemote,flashFiles} from './flash-model.mjs';
 import {checkFlashManifest,flashMoveEnv} from './flash-experts.mjs';
 import {expertMatrixBytes} from './flash-expert-pins.mjs';
 import {admitExpertList,exactPoolEnv,expertRouteRevision,parsePoolMemory,readExpertList} from './flash-pools.mjs';
@@ -33,7 +33,7 @@ import {parseVramLimit,pciAddress} from './gpu-memory.mjs';
 import {knownCard} from './gpu-cards.mjs';
 import {backends,nativeVariables,nativeWorker,matchNative,confirmNative} from './gpu-native.mjs';
 import {openDecoder,validatePrefixes} from './decoder.mjs';
-import {coordinatorFor} from './cuda-coordinator.mjs';
+import {coordinatorFor,coordinatorScratchBytes,extraProjectionBytes,localCoordinatorRows} from './cuda-coordinator.mjs';
 import {gpuWarmReserve} from './context.mjs';
 import {flashReservationKey} from './flash-resident.mjs';
 import {limit,send} from './peer.mjs';
@@ -95,7 +95,20 @@ export async function verifyFlashSite(dir,session,index,signal,threads) {
   return m;
 }
 
-export function checkFlashBudget(cards,workers,gpus,inventory,caps={}) {
+// Reserve only the local coordinator's extra workspace before the search.
+// Encode the remaining room as ordinary free memory, so all workers replay
+// the same layout without learning or enabling the CUDA launch setting.
+export function flashCoordinatorProbe(probe,config,{rows,pipeline,context},env=process.env) {
+  const tile=localCoordinatorRows(config.coordinatorBackend,rows,pipeline,env);
+  if(!(tile>16)) return probe;
+  const d=probe.devices[0];
+  if(d?.worker?.backend!=='cuda') throw Error('Wide CUDA prefill requires a CUDA worker on the coordinator');
+  const freeBytes=Math.min(d.freeBytes,d.vramLimitBytes??Infinity)-coordinatorScratchBytes('flash',context,tile);
+  if(!Number.isSafeInteger(freeBytes)||freeBytes<=0) throw Error('Insufficient Flash memory for CUDA coordinator prefill');
+  return {...probe,devices:[{...d,freeBytes},...probe.devices.slice(1)]};
+}
+
+export function checkFlashBudget(cards,workers,gpus,inventory,caps={},workspace=0,planned=false) {
   const seen=new Set(),budgets=new Map();
   for(const d of cards) {
     const w=workers.find(w=>w.id===d.deviceId);
@@ -112,10 +125,14 @@ export function checkFlashBudget(cards,workers,gpus,inventory,caps={}) {
        native[0].expertPoolV1!==true||!native[0].paths?.includes(w.path)))
       throw Error('Changed Flash expert pool capability on '+d.id);
     const free=native[0].freeBytes;
-    const available=Math.min(gpu.freeBytes,gpu.totalBytes,d.budgetBytes,caps[d.deviceId]??Infinity,
+    // For an automatic route only, undo the earlier subtraction once.
+    // Neither the newly measured memory nor either operator cap can grow.
+    const extra=d.coordinator?workspace:0;
+    const available=Math.min(gpu.freeBytes,gpu.totalBytes,d.budgetBytes+(planned?extra:0),
+      d.vramLimitBytes??Infinity,caps[d.deviceId]??Infinity,
       free===0&&w.backend==='sycl'?Infinity:free);
     if(!Number.isSafeInteger(available)||!Number.isSafeInteger(d.estimatedVramBytes)||
-       d.estimatedVramBytes<1||available<d.estimatedVramBytes+splitReserve(d))
+       d.estimatedVramBytes<1||available<d.estimatedVramBytes+splitReserve(d)+extra)
       throw Error('Replan Flash for changed memory on '+d.id);
     budgets.set(d.id,available);
   }
@@ -307,7 +324,11 @@ export function flashAllocations(cards,stages,budgets,decoder) {
     if(d.coordinator&&decoder) {
       const entries=[decoder.weightBytes,decoder.headBytes,decoder.cacheBytes,decoder.headCacheBytes,decoder.computeBytes];
       if(!entries.every(n=>Number.isSafeInteger(n)&&n>0)) throw Error('Missing Flash decoder memory evidence');
+      // TENSOR_SKIP moves projections out of llama.cpp's model counter.
+      // The CUDA kernels still own them. Count the full MTP payload once.
+      if(decoder.nativeDraft) entries[1]=Math.max(entries[1],flashFiles[3].bytes-flashFiles[3].headerBytes);
       coordinator=entries.reduce((sum,n)=>sum+n,0);
+      if(decoder.nativeDraft) coordinator+=extraProjectionBytes(5632,decoder.coordinatorRows);
     }
     const allocated=native+coordinator;
     const limit=budgets.get(d.id);
@@ -579,6 +600,7 @@ export function flashCoordinatorOptions(config,session,binding,workers,gpus) {
     throw Error('Native draft kernels require a CUDA coordinator');
   const cuda=coordinatorFor(binding.strictDevice,workers,gpus,{...process.env,
     MOENET_COORDINATOR:coordinatorBackend,MOENET_CUDA_DRAFT:draftKernels});
+  localCoordinatorRows(coordinatorBackend,session.rows,session.pipeline);
   return {...binding,cuda,warmup,warmPrefix};
 }
 
@@ -671,6 +693,7 @@ async function decode(config,session,manifest,connect,stages,local,budgets,bindi
     if(recorder) describeDecoder(recorder,decoder,allocations[0]);
     const decoderReadyMs=Math.round(performance.now()-loading);
     const coordinator={backend:binding.cuda?'cuda':'vulkan',device:binding.cuda?.device??binding.strictDevice,
+      ...(decoder.coordinatorRows>16&&{coordinatorRows:decoder.coordinatorRows,targetMicroRows:decoder.targetMicroRows,mtpRows:decoder.mtpRows}),
       draftKernels:binding.cuda?.draftKernels??'ggml',overlap:!!binding.cuda?.overlap,sha256:decoder.sha256,
       warmup:decoder.warmup,warmupBatches:decoder.warmupBatches,warmPrefix:decoder.warmupPrefix,
       warmupMs:resident?.requests?0:decoder.warmupMs};
@@ -733,7 +756,8 @@ async function admitted(config,snapshot,options,dependencies) {
     throw Error('Invalid Flash coordinator reservation');
   // Route identity binds layer ownership, but two snapshots with the same
   // ownership can impose different local memory ceilings.
-  const key=flashReservationKey(owner,session,config,snapshot.sites[0]);
+  const tile=localCoordinatorRows(config.coordinatorBackend,session.rows,session.pipeline);
+  const key=flashReservationKey(owner,session,tile>16?{...config,coordinatorRows:tile}:config,snapshot.sites[0]);
   return pool.use(owner,key,resident,
     slot=>runSite(config,snapshot,options,dependencies,resident?slot:undefined),
     session.relay?Object.values(config.workers):undefined);
@@ -743,6 +767,8 @@ async function runSite(config,snapshot,options,{path,paths,preparePeers,qualific
   const {plan,session}=flashRoute(snapshot,options);
   const index=session.sites.findIndex(s=>s.id===config.site);
   if(index<0) throw Error('This site has no assigned Flash stages');
+  const tile=index===0?localCoordinatorRows(config.coordinatorBackend,session.rows,session.pipeline):session.rows;
+  const workspace=coordinatorScratchBytes('flash',session.context,tile);
   const promptTokens=!loadOnly&&index===0?flashPrefix(config,session.context):undefined;
   const local=plan.devices.filter(d=>d.site===config.site);
   hashThreads(config.hashThreads);
@@ -786,13 +812,14 @@ async function runSite(config,snapshot,options,{path,paths,preparePeers,qualific
     checkLink();
     let inventory,caps;
     ({workers,gpus,inventory,caps}=await probe({...config,devices:local.map(d=>d.deviceId)},index===0,signal));
-    budgets=checkFlashBudget(local,workers,gpus,inventory,caps);
+    budgets=checkFlashBudget(local,workers,gpus,inventory,caps,workspace,config.plannedCudaRows===tile);
     await checkFlashQualification({config,workers,gpus,signal,qualification});
     if(index===0) binding=flashCoordinatorOptions(config,session,flashDecoderBinding(local[0],gpus),workers,gpus);
     // For MOENET_EXPERT_PLACEMENT, which a private route does not take.
     if(plan.expertMoves.some(m=>m.site===config.site&&m.set===undefined))
       console.error('Expert route on '+config.site+' '+expertRouteRevision(plan,session,config.site,workers));
-    specs=local.map(d=>flashStageSpec(plan,session,d,workers,manifest,config.modelDir,config.threads,budgets.get(d.id)));
+    specs=local.map(d=>flashStageSpec(plan,session,d,workers,manifest,config.modelDir,config.threads,
+      budgets.get(d.id)-(d.coordinator?workspace:0)));
     specs=await Promise.all(specs.map(s=>confine(s,{bin:config.bin,signal})));
   }
   const mode=handoffMode();

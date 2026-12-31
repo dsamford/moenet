@@ -49,7 +49,7 @@ function compileAndRun(t,cpp) {
 // b13735 clamps n_ubatch to n_batch before checking the recurrent tail.
 test('Flash reserves rollback capacity on both targets without widening wire or MTP rows',t=>{
   const models=source('coordinator-llama.hpp');
-  const setup=decode.slice(decode.indexOf('auto target_cp=cp;'),decode.indexOf('Engine engine{ctx.get()'));
+  const setup=decode.slice(decode.indexOf('const bool cuda=strict &&'),decode.indexOf('Engine engine{ctx.get()'));
   const draft=models.slice(models.indexOf('cp.ctx_type=LLAMA_CONTEXT_TYPE_MTP;'),models.indexOf('cp.ctx_other=target;'));
   compileAndRun(t,`
 #define MOENET_FLASH 1
@@ -95,19 +95,23 @@ struct Mtp {
     Mtp(std::unique_ptr<LlamaDraft> draft,int):model(std::move(draft)) {}
 };
 int main() {
-    const char *strict="Vulkan0",*argv[4]={};
+    const char *argv[4]={};
     std::unique_ptr<int> model;
     const int mp=0;
     for(uint32_t context=min_context;context<=max_context;context*=2)
     for(uint32_t tile:{8u,16u}) for(uint32_t rollback:{0u,3u,7u}) {
         if(tile==16 && context>max_context/2) continue;
-        Params cp{context,tile,tile,rollback};
-        const int argc=rollback?4:3,depth=rollback?5:1,wide=tile;
+        for(uint32_t local:{tile,64u,128u,256u}) {
+        const int wide=int(local);
+        if(wide!=tile && (tile!=16 || !rollback)) continue;
+        const char *strict=wide==tile?"Vulkan0":"CUDA0";
+        Params cp{context,local,local,rollback};
+        const int argc=rollback?4:3,depth=rollback?16:1;
         ${setup}
-        assert(cp.n_batch==tile && cp.n_ubatch==tile && cp.n_rs_seq==rollback);
+        assert(cp.n_batch==wide && cp.n_ubatch==wide && cp.n_rs_seq==rollback);
         const auto check=[&](const Params &p) {
             const uint32_t expected=tile==8 && rollback==7?9:tile;
-            assert(p.n_batch==expected && p.n_ubatch==expected && p.n_rs_seq==rollback);
+            assert(p.n_batch==std::max(local,expected) && p.n_ubatch==expected && p.n_rs_seq==rollback);
         };
         check(ctx->p);
         if(!rollback) {assert(!split && !head); continue;}
@@ -116,10 +120,13 @@ int main() {
         assert(flash_seed_tile(context,tile,rollback,ctx->p.n_ubatch));
         assert(!flash_seed_tile(context,tile,rollback,ctx->p.n_ubatch-1));
         const auto &p=head->model->params;
-        const uint32_t expected=std::min(tile,(1u<<21)/context); // 256 MiB / 32 heads / FP32
-        assert(p.n_ubatch==expected && p.n_batch==tile && p.n_rs_seq==0);
-        assert(flash_seed_tile(context,tile,0,p.n_ubatch));
-        assert(!flash_seed_tile(context,tile,0,p.n_ubatch+1));
+        const uint32_t expected=std::min(local,(1u<<21)/context); // 256 MiB / 32 heads / FP32
+        assert(p.n_ubatch==expected && p.n_batch==wide && p.n_rs_seq==0);
+        if(wide==tile) {
+            assert(flash_seed_tile(context,tile,0,p.n_ubatch));
+            assert(!flash_seed_tile(context,tile,0,p.n_ubatch+1));
+        }
+        }
     }
 }
 `);
@@ -188,6 +195,7 @@ struct Context {int end=0,rollback=0,seeds=0;};
 using llama_memory_t=Context*;
 struct llama_batch {int n_tokens; int *token; int8_t *logits;};
 bool moenet_returns_head() {return true;}
+uint32_t llama_n_ubatch(Context*) {return 16;}
 void moenet_phase(int p) {phase=p;}
 void moenet_batch(int pos,int,float *src,float *dst) {position=pos; source_rows=src; result_rows=dst;}
 bool moenet_captured() {source_rows=result_rows=nullptr; return true;}
@@ -211,6 +219,9 @@ int llama_decode(Context *c,llama_batch batch) {
         std::fill_n(result_rows,batch.n_tokens*stream_width,3.f);
     } else {
         assert(phase==2 && source_rows && !result_rows);
+        // A normalized reply has no other GPU arithmetic in its microbatch.
+        for(int i=15;i<batch.n_tokens;i+=16) assert(batch.logits[i]);
+        assert(batch.logits[batch.n_tokens-1]);
         for(int i=0;i<batch.n_tokens*hidden_width;++i) assert(source_rows[i]==(pipe_link.seq?2.f:1.f));
         widths.push_back(batch.n_tokens);
     }

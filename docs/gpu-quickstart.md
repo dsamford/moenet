@@ -236,7 +236,7 @@ For shader diagnostics on Linux, prefix the worker command with `MOENET_GPU_SHAD
 
 On newer source builds, `MOENET_ROW_GRAPHS=0` turns off [prepared graphs per row count](late-shaders.md#prepared-graphs-per-row-count) for a comparison. The alpha.12 binaries predate this option.
 
-`MOENET_COORDINATOR_ROWS=64`, `128` or `256` is an experiment on newer source builds for Nano. The coordinator then computes that many prompt rows together in its first and last blocks and in the draft model. The workers still get frames of 16 rows. It needs `--rows 16` and a pipeline depth that covers one such batch, such as `--pipeline 16` for 256 rows. Output tokens and hashes can differ slightly from 16 rows. The larger work buffers need more VRAM on the coordinator's card, which the planner does not count yet.
+`MOENET_COORDINATOR_ROWS=64`, `128` or `256` is an experiment on newer source builds for Nano. The coordinator then computes that many prompt rows together in its first and last blocks and in the draft model. The workers still get frames of 16 rows. It needs `--rows 16` and a pipeline depth that covers one such batch, such as `--pipeline 16` for 256 rows. Output tokens and hashes can differ slightly from 16 rows. The Windows CUDA path reserves extra workspace for prompt batching and retains 16-row target arithmetic. Flash accepts the option only on a source-built Windows CUDA coordinator. See [local prompt batches](cuda-coordinator.md#local-prompt-batches).
 
 Run the following commands from Windows. Wait for `ready` before the first request. Check `list` after each submission and wait for `resident` with an incremented `requests` counter before issuing the next command.
 

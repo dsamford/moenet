@@ -7,7 +7,7 @@ import {decoderPipelineLimit} from '../runtime/wan/decoder.mjs';
 import {maxPipeline} from '../runtime/wan/lanes.mjs';
 import {heartbeat} from '../runtime/wan/heartbeat.mjs';
 import {savedFlashLimits} from '../runtime/wan/flash-budget.mjs';
-import {flashLayout,flashRoute} from '../runtime/wan/flash-runtime.mjs';
+import {flashCoordinatorProbe,flashLayout,flashRoute} from '../runtime/wan/flash-runtime.mjs';
 import {assembleFlash,exactPlanner,sanitizeFlashProbe,validateFlashAssignment} from './flash-auto.mjs';
 import {flashFetchBudget,flashFetchLayoutSha256,ensureFlashLayers} from '../runtime/wan/flash-fetch.mjs';
 import {maxBoxes} from '../runtime/wan/layer-files.mjs';
@@ -228,6 +228,7 @@ export function flashDiscovery({offerWindow=prefillOffer,pipelineLimit=decoderPi
     // This field belongs to negotiation, never to a user-provided trial.
     trial={...trial,pipeline:window.depth,prefill:window.prefill};
     Object.assign(scope,joinScope(scope.rows,window.depth,window.prefill));
+    coordinator=flashCoordinatorProbe(coordinator,config,{rows:scope.rows,pipeline:window.depth,context:trial.context});
     if(trial.manifestSha256&&trial.manifestSha256!==coordinator.manifestSha256) throw Error('Wrong coordinator model');
     const sites=[coordinator,...(poolReady?remote:remote.map(legacyProbe))];
     if(pricing&&!supported) log('An older Flash site needs standard automatic placement.');

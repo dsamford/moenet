@@ -26,14 +26,12 @@ extern "C" MOENET_EXPORT size_t moenet_cache_bytes(const llama_context *ctx) {
     for(const auto &item: llama_get_memory_breakdown(ctx)) bytes+=item.second.context;
     return bytes;
 }
-#ifdef MOENET_FLASH
 extern "C" MOENET_EXPORT size_t moenet_compute_bytes(const llama_context *ctx) {
     // b13735 attributes shared scheduler buffers to the parent only.
     size_t bytes=0;
     for(const auto &item: llama_get_memory_breakdown(ctx)) bytes+=item.second.compute;
     return bytes;
 }
-#endif
 // b13735's hybrid memory reserves attention, indexer and recurrent slots
 // together. Apply just the metadata in bounded chunks over cleared buffers.
 // No synthetic history is evaluated, sampled or used by a real request.
@@ -44,12 +42,25 @@ extern "C" MOENET_EXPORT bool moenet_seed_prefix_rows(llama_context *ctx,int cou
     auto *mem=llama_get_memory(ctx);
     const auto *vocab=llama_model_get_vocab(llama_get_model(ctx));
     if(!mem || !vocab || count<=0 || count>=int(llama_n_ctx(ctx))) return false;
+    // A wide coordinator first warms the entire local graph, then the
+    // usual wire tile. Workers without the option retain the original checks.
+    const int capacity=int(llama_n_batch(ctx));
+    if(std::getenv("MOENET_COORDINATOR_ROWS") && (capacity==64 || capacity==128 || capacity==256)) {
+        if(tile!=16 && tile!=capacity) return false;
+        const auto *device=std::getenv("MOENET_STRICT_GPU");
+        const bool cuda=device && std::string_view(device).substr(0,4)=="CUDA";
+        int expected=cuda && llama_n_rs_seq(ctx)?16:capacity;
 #ifdef MOENET_FLASH
-    if(!moenet_native::flash_seed_tile(llama_n_ctx(ctx),tile,llama_n_rs_seq(ctx),llama_n_ubatch(ctx))) return false;
-#else
-    // A coordinator with larger prompt batches also warms the usual tile.
-    if(tile<1 || tile>int(llama_n_ubatch(ctx))) return false;
+        if(!llama_n_rs_seq(ctx)) expected=moenet_native::flash_mtp_rows(llama_n_ctx(ctx),capacity);
 #endif
+        if(int(llama_n_ubatch(ctx))!=expected) return false;
+    } else {
+#ifdef MOENET_FLASH
+        if(!moenet_native::flash_seed_tile(llama_n_ctx(ctx),tile,llama_n_rs_seq(ctx),llama_n_ubatch(ctx))) return false;
+#else
+        if(tile!=int(llama_n_ubatch(ctx))) return false;
+#endif
+    }
     if(mem->seq_pos_max(0)!=tile-1) return false;
     llama_synchronize(ctx);
     mem->clear(true);
@@ -159,6 +170,7 @@ bool coordinator=false,chain=false,normalized=false;
 int position=0,batch_rows=0,segment_capacity=0;
 float *source_rows=nullptr,*result_rows=nullptr;
 int feeds=0,captures=0;
+bool wide_target=false;
 // 0 is the complete coordinator graph with the blocking remote call. A split
 // coordinator runs blocks 0-2 (1) and 38-39 with the output head (2) in two
 // contexts, so later batches can enter the chain before a reply arrives.
@@ -179,22 +191,31 @@ int span_end(int first) {
     }
 #endif
 }
-size_t stream_bytes(ggml_tensor *t,bool hidden=false) {
+size_t stream_bytes(ggml_tensor *t,bool hidden=false,int rows=0) {
+    if(!rows) rows=batch_rows;
     const int width=hidden?moenet_native::hidden_width:moenet_native::stream_width;
     if(!ggml_is_contiguous(t)||t->type!=GGML_TYPE_F32||t->ne[0]!=(hidden?width:3)||
-       t->ne[1]!=(hidden?batch_rows:moenet_native::hidden_width*batch_rows)||
-       ggml_nbytes(t)!=sizeof(float)*width*batch_rows||!t->data) fail("invalid Nano stream shape");
+       t->ne[1]!=(hidden?rows:moenet_native::hidden_width*rows)||
+       ggml_nbytes(t)!=sizeof(float)*width*rows||!t->data) fail("invalid Nano stream shape");
     return ggml_nbytes(t);
 }
 void feed_streams(ggml_tensor *dst,int ith,int,void *) {
     if(ith) return;
-    if(!source_rows||feeds++) fail("invalid segment entry");
-    std::memcpy(dst->data,source_rows,stream_bytes(dst,normalized && phase==2));
+    if(!source_rows||feeds>=batch_rows) fail("invalid segment entry");
+    const bool hidden=normalized && phase==2;
+    const int rows=phase==2 && wide_target?16:batch_rows;
+    if(rows>batch_rows-feeds) fail("invalid segment input span");
+    std::memcpy(dst->data,source_rows+size_t(feeds)*(hidden?moenet_native::hidden_width:moenet_native::stream_width),
+                stream_bytes(dst,hidden,rows));
+    feeds+=rows;
 }
 void capture_streams(ggml_tensor *dst,int ith,int,void *) {
     if(ith) return;
-    if(!result_rows||captures++||feeds!=(phase==1?0:1)) fail("invalid segment exit");
-    std::memcpy(result_rows,dst->src[0]->data,stream_bytes(dst->src[0],worker_first==moenet_native::tail_first));
+    const int rows=phase==1 && wide_target?16:batch_rows;
+    if(!result_rows||rows>batch_rows-captures||feeds!=(phase==1?0:batch_rows)) fail("invalid segment exit");
+    std::memcpy(result_rows+size_t(captures)*moenet_native::stream_width,dst->src[0]->data,
+                stream_bytes(dst->src[0],worker_first==moenet_native::tail_first,rows));
+    captures+=rows;
     static_cast<float *>(dst->data)[0]=0.f;
 }
 Link &coordinator_link() {
@@ -330,16 +351,21 @@ bool moenet_skip_tensor(const char *name) {
     return layer<worker_first || layer>worker_last;
 }
 extern "C" MOENET_EXPORT void moenet_batch(int pos,int rows,float *input,float *output) {
-    if(rows<1 || rows>moenet_native::max_coordinator_rows || pos<0 || pos>segment_capacity-rows) fail("invalid segment position");
+    const bool local=coordinator && chain && ((phase==1 && !input && output) || (phase==2 && input && !output));
+    if(!moenet_native::valid_window(pos,rows,segment_capacity) &&
+       !(local && rows>64 && rows<=moenet_native::max_coordinator_rows && pos>=0 && pos<=segment_capacity-rows)) fail("invalid segment position");
     position=pos;
     batch_rows=rows;
+    const auto *device=std::getenv("MOENET_STRICT_GPU");
+    wide_target=local && rows>16 && device && std::string_view(device).substr(0,4)=="CUDA";
+    if(wide_target && rows%16) fail("unaligned coordinator microbatch");
     source_rows=input;
     result_rows=output;
     feeds=captures=0;
 }
 extern "C" MOENET_EXPORT bool moenet_captured() {
     source_rows=result_rows=nullptr;
-    return feeds==(phase==1?0:1)&&captures==(phase==2?0:1);
+    return feeds==(phase==1?0:batch_rows)&&captures==(phase==2?0:batch_rows);
 }
 // Select the graph that the next context build or decode uses. The selector is
 // process-global, so finish one context before switching to the other.

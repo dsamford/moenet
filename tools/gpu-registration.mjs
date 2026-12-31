@@ -33,7 +33,8 @@ import {parseVramLimit} from '../runtime/wan/gpu-memory.mjs';
 import {discoverLinuxGpus} from '../runtime/wan/gpu-discovery.mjs';
 import {inventory,validateInventory,selectInventory,planInventory} from '../runtime/wan/elastic-pool.mjs';
 import {ResidentMemory} from '../runtime/wan/resident-memory.mjs';
-import {draftKernels,decoderDirectory} from '../runtime/wan/cuda-coordinator.mjs';
+import {coordinatorRows as configuredRows} from '../runtime/wan/context.mjs';
+import {draftKernels,decoderDirectory,cudaPrefillRows,localCoordinatorRows} from '../runtime/wan/cuda-coordinator.mjs';
 import {reader} from '../runtime/wan/transport.mjs';
 import {residentSettings,checkReuse,reviewResident,chooseAfterUnload,BalanceCooldown,reviewInventory} from './gpu-benchmark.mjs';
 import {stageCap,stageContext} from './native-long.mjs';
@@ -572,8 +573,9 @@ export async function startServer(opts,{offerWindow=prefillOffer,pipelineLimit=d
   const resolved=await testLocal(await resolveLocal(local),join(state,'self-test.local.json'),{log}),workers=resolved.map(workerSummary);
   const probe=probeHook??(config=>placementDevices(config,resolved));
   const cuda=process.env.MOENET_COORDINATOR==='cuda';
+  const prefillRows=cudaPrefillRows();
   if(cuda) {
-    if(profile!=='mxfp4'||workers[0]?.backend!=='cuda') throw Error('CUDA coordinator requires a native CUDA worker and MXFP4');
+    if(!nativeExperts(profile)||workers[0]?.backend!=='cuda') throw Error('CUDA coordinator requires a native CUDA worker and mxfp4 or mxfp4-q8');
     decoderDirectory(true);
     draftKernels();
   }
@@ -611,7 +613,7 @@ export async function startServer(opts,{offerWindow=prefillOffer,pipelineLimit=d
   };
   const desk=await fetchDesk({state,save,put,get,busy:computing,enrolled:id=>members.has(id),log});
   function status() {
-    return {bind,elasticPool:1,historyTrial:2,qualitySuite:qualitySuiteVersion,...(named.length&&{bindings}),localPeers:links.peers.local,internetPeers:links.peers.internet,pin,dir,profile,...budget,...(cuda&&{coordinator:'cuda',draftKernels:draftKernels()}),
+    return {bind,elasticPool:1,historyTrial:2,qualitySuite:qualitySuiteVersion,...(named.length&&{bindings}),localPeers:links.peers.local,internetPeers:links.peers.internet,pin,dir,profile,...budget,...(cuda&&{coordinator:'cuda',draftKernels:draftKernels(),...(prefillRows>16&&{coordinatorRows:prefillRows})}),
       gpuWorkers:workers,...(layerMs!==undefined&&{layerTiming:{source:opts['layer-ms']===undefined?'auto':'override',value:layerMs}}),pending:Array.from(pending.values(),p=>({...describe(p.request),ip:p.ip,expires:p.expires})),
       workers:Array.from(members,([id,m])=>({...describe(m.request),
         ...(live.get(id)?.elastic&&{elastic:true,activeDevices:live.get(id).activeDevices,available:live.get(id).available,omitted:live.get(id).omitted}),status:live.get(id)?.status??'offline',
@@ -649,6 +651,7 @@ export async function startServer(opts,{offerWindow=prefillOffer,pipelineLimit=d
       prefillWindow({model:'nano',rows,requested:pipeline,offers,legacy:least('depth'),
         local:offerWindow('nano',{cards:workers.length||1,relays:connected.length-1}),
         decoder:offers.every(Boolean)?await pipelineLimit(rows,await nanoDecoderTarget(cuda,replay)):maxPipeline});
+    if(prefillRows>16) configuredRows(rows,depth);
     if(draftMode==='ahead'&&depth<=1) throw Error('Sending ahead needs --pipeline 2 or more');
     [wanFormat,lanFormat].forEach(f=>phaseFormats(f));
     const linkFormatOf=(network,ends)=>{
@@ -923,7 +926,8 @@ export async function startServer(opts,{offerWindow=prefillOffer,pipelineLimit=d
     if(!local?.site||local.coordinator!==true||local.listen||local.next||local.worker||local.approvedFingerprint)
       throw Error('Automatic Flash requires coordinator settings without a fixed route');
     if(cwd) for(const key of ['bin','decoderBin','modelDir']) if(local[key]) local[key]=resolve(cwd,local[key]);
-    const key=JSON.stringify([policy,local.site,local.workers,local.devices,local.modelDir,local.vramLimit,local.manifestSha256]);
+    const key=JSON.stringify([policy,local.site,local.workers,local.devices,local.modelDir,local.vramLimit,local.manifestSha256,
+      local.coordinatorBackend,cudaPrefillRows()]);
     const run={id:fresh(),status:'running',phase:'planning'};
     await trackFlash(run,out,async()=>{
       let assignment=residentRoute?.key===key?residentRoute.assignment:undefined;
@@ -941,6 +945,7 @@ export async function startServer(opts,{offerWindow=prefillOffer,pipelineLimit=d
       const {route:{snapshot,options},ids,session}=assignment;
       const {plan}=flashRoute(snapshot,options);
       const config=enrolledFlashConfig({...automaticWarmPrefix(local,session),workers:ids,approvedFingerprint:session.fingerprint},plan,budget.vramLimitBytes,resolved);
+      if(prefillRows>16) config.plannedCudaRows=prefillRows;
       run.fingerprint=session.fingerprint;
       run.workers=Object.values(ids);
       run.phase='loading';
@@ -968,6 +973,7 @@ export async function startServer(opts,{offerWindow=prefillOffer,pipelineLimit=d
     const [{snapshot,options},local]=await Promise.all([route,settings].map(localJson));
     const {session,plan}=flashRoute(snapshot,options);
     approveFlash(session,local,true);
+    localCoordinatorRows(local.coordinatorBackend,session.rows,session.pipeline);
     if(session.borders?.length&&!opts['peer-links']) throw Error('A border layer requires --peer-links on the Flash coordinator');
     if(stopped) throw Error('The registration server is stopping');
     // The control client and server may have different working directories.
