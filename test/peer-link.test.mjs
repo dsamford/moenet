@@ -233,3 +233,55 @@ test('a remote named address may not resolve to a private destination',async()=>
   await assert.rejects(site.handle({session,keep:[b,c,a]}),/Invalid introduction/);
   site.close();
 });
+
+test('a named address gets a second try when a machine was too busy for the first, a wrong certificate does not',async t=>{
+  const limitMs=1000;
+  for(const wrong of [false,true]) {
+    const [open,listen,closed]=[await freePort(),await freePort(),await freePort()];
+    const sites=[[a,open,open],[b,closed,listen]].map(([id,port,own])=>
+      new PeerSite({id,address:host+':'+port,listen:host+':'+own,limitMs,address6:()=>undefined}));
+    t.after(()=>sites.forEach(s=>s.close()));
+    // Only `b` can reach `a`. It is busy for longer than `a` waits the first time.
+    let calls=0;
+    const machines=sites.map(site=>({id:site.id,enabled:true,host,talk:async m=>{
+      if(site.id===b&&m.introduce&&++calls===2) {
+        if(wrong) return {links:[{id:a,ok:false,reason:'refused'}]};
+        await pause(1.5*limitMs);
+      }
+      return site.handle(m);
+    }}));
+    const peers=await introduceMachines(machines,{formatOf:()=>'float32'});
+    assert.equal(calls,wrong?2:4);
+    assert.equal(peers.links.length,wrong?0:1);
+    if(wrong) assert.deepEqual(peers.relayed({ids:[a,b],hops:['relay']}),['refused']);
+  }
+});
+
+// Exercise the coordinator with one endpoint reporting a refusal and
+// the other reporting a timeout. No sockets are opened for these cases.
+for(const [where,steps] of [
+  ['first named direction',['named']],
+  ['first named direction on retry',['named','named','named']],
+  ['IPv6 before IPv4 and named addresses',[6]],
+  ['IPv4 before named addresses',[6,4]]
+]) test('either endpoint can stop introductions on refusal at '+where,async()=>{
+  const attempts=[[],[]];
+  const machines=[a,b].map((id,i)=>({id,enabled:true,host,talk:async m=>{
+    const other=i?a:b;
+    if(m.prepare) {
+      const ip=m.prepare[0].family===6?'2001:db8::'+(i+1):'203.0.113.'+(i+1);
+      return {ports:[{id:other,seen:{host:ip,port:5600+i}}]};
+    }
+    if(m.introduce||m.meet) {
+      const step=m.introduce?'named':m.meet[0].address.host.includes(':')?6:4;
+      const stop=attempts[i].push(step)===steps.length&&i===steps.length%2;
+      return {links:[{id:other,ok:false,reason:stop?'refused':'unreachable'}]};
+    }
+    return {certificate:temporaryIdentity(m.session,id).cert,address:{host,port:5700+i},
+      ...(steps[0]===6&&{broker:1,ipv6:true})};
+  }}));
+  const peers=await introduceMachines(machines,{formatOf:()=>'float32'});
+  assert.deepEqual(attempts,[steps,steps]);
+  assert.deepEqual(peers.links,[]);
+  assert.deepEqual(peers.relayed({ids:[a,b],hops:['relay']}),['refused']);
+});
