@@ -245,13 +245,14 @@ struct Check {
     // cancel: their ordinary absolute error is then large beside almost nothing, in batches of any size.
     // So above 16 rows a row counts as at least a tenth of the typical row. report() says how often.
     static constexpr double least_row=0.1;
+    static constexpr uint32_t round_rows=16; // up to this many rows every row counts as it is
     struct Small {size_t rows=0; double error=0;};
     mutable Small small;
     double rows_error(const Row &a,const Row &b,uint32_t rows) const {
         double worst=0;
         const size_t n=a.size()/rows;
         std::vector<double> size;
-        if(rows>MNB_MAX_ROWS) for(uint32_t t=0;t<rows;t++) {
+        if(rows>round_rows) for(uint32_t t=0;t<rows;t++) {
             double sum=0;
             for(size_t i=0;i<n;i++) sum+=double(b[t*n+i])*b[t*n+i];
             size.push_back(std::sqrt(sum));
