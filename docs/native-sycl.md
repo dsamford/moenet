@@ -154,6 +154,22 @@ The backend takes up to 2,048 rows per batch, for prompts. A row's result and st
 
 A block with experts on a second card still takes at most 16 rows.
 
+Prompt rows per second for blocks 3 to 5 (3 routed layers, public file, generated inputs, 8,192 rows per figure), 2026-12-31:
+
+| Rows per batch | B50 | B60 | B70 |
+|---|---|---|---|
+| 16 | 1,309 | 1,867 | 2,464 |
+| 32 | 1,721 | 2,574 | 3,453 |
+| 64 | 2,215 | 3,428 | 4,711 |
+| 128 | 2,899 | 4,494 | 6,384 |
+| 256 | 3,705 | 5,446 | 8,182 |
+| 512 | 4,356 | 6,182 | 9,479 |
+| 1,024 | 4,682 | 6,552 | 9,884 |
+| 2,048 | 4,646 | 6,353 | 9,873 |
+
+Outputs are bit-identical over all sizes and on all three cards. Real text chooses other experts, so its speed can differ. Sorting
+starts at 16 rows (`sort_from`): below 12 rows it takes longer than it saves, 3 to 7% at 5 rows, and at 16 rows it saves 4 to 7%.
+
 ## Storage
 
 Experts stay at 4 bits per weight, with one exponent byte per 32. The codes are only reordered: 16 outputs side by side on
