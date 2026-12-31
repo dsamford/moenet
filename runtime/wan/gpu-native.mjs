@@ -170,7 +170,8 @@ export function matchNative(choice,vulkan,inventory) {
     const ordinal=Number(id.slice(6)),slots=Array(ordinal+1).fill(65535);
     slots[ordinal]=index;
     return {id,backend,path,experts,arch,driver,index,pci,slots:slots.join(','),
-      ...(backend==='hip'&&native[0].nanoExpertSplit===true&&{nanoExpertSplit:true})};
+      ...(backend==='hip'&&native[0].nanoExpertSplit===true&&{nanoExpertSplit:true}),
+      ...(backend!=='metal'&&experts==='int8'&&native[0].expertPoolV1===true&&{expertPoolV1:true})};
   });
 }
 
@@ -240,8 +241,9 @@ export async function measuredLayers(workers,saved={},time=layerTime) {
 export const isNative=worker=>worker?.backend==='native'||backends.includes(worker?.backend);
 
 // The public part, sent to the coordinator and written into reports.
-export function workerSummary({id,backend,path,experts,arch,driver,sha256,tested}) {
-  return backend==='vulkan'?{id,backend,...(tested&&{tested})}:{id,backend,path,experts,arch,driver,sha256,...(tested&&{tested})};
+export function workerSummary({id,backend,path,experts,arch,driver,sha256,tested,expertPoolV1}) {
+  return backend==='vulkan'?{id,backend,...(tested&&{tested})}:{id,backend,path,experts,arch,driver,sha256,...(tested&&{tested}),
+    ...(expertPoolV1===true&&experts==='int8'&&backend!=='metal'&&{expertPoolV1:true})};
 }
 
 const testedWords={known:'known card',here:'self-tested here'};

@@ -527,7 +527,7 @@ test('a new worker with three cards gets exactly its assigned layers, then only 
   assert.equal(sum(l.runs[0][3]),28);
 });
 
-test('Nano registration sends the approved local split only to an eligible HIP pair',async t=>{
+test('Nano registration negotiates local splits for legacy HIP and mixed CUDA to SYCL pairs',async t=>{
   const prior=process.env.MOENET_EXPERT_OVERLAP;
   t.after(()=>{
     if(prior===undefined) delete process.env.MOENET_EXPERT_OVERLAP;
@@ -554,13 +554,19 @@ test('Nano registration sends the approved local split only to an eligible HIP p
     links:[{site:'remote',from,to,bandwidthGBps:32,latencyUs:5,split:true}]}}));
   const l=await lab(t,{devices:from+','+to,server:{'resident-experts':file}});
   const id=await l.enroll('pair',{layers:'1-28'});
-  for(const [capable,overlap] of [[true,true],[false,true],[true,false]]) {
+  for(const [capable,overlap,mixed] of [
+    [true,true,false],[false,true,false],[true,false,false],
+    [true,true,true],[false,true,true],[true,false,true]
+  ]) {
     process.env.MOENET_EXPERT_OVERLAP=overlap?'1':'0';
     let received;
     const job=l.join('pair',{'allow-inference':true,'cache-only':true,backend:'native'},{
-      resolveLocal:async cfg=>cfg.linuxDevices.map((id,index)=>({id,index,backend:'hip',path:'matrix',
-        experts:'int8',arch:'gfx1201',driver:'test',pci:'0000:0'+(index+1)+':00.0',
-        sha256:{worker:'b'.repeat(64),library:'c'.repeat(64)},...(capable&&{nanoExpertSplit:true})})),
+      resolveLocal:async cfg=>cfg.linuxDevices.map((id,index)=>({id,path:'matrix',
+        experts:'int8',driver:'test',pci:'0000:0'+(index+1)+':00.0',
+        sha256:{worker:'b'.repeat(64),library:'c'.repeat(64)},
+        ...(mixed?{index:0,backend:index?'sycl':'cuda',arch:index?'B60':'sm_120',
+          ...((capable||!index)&&{expertPoolV1:true})}:
+          {index,backend:'hip',arch:'gfx1201',...(capable&&{nanoExpertSplit:true})})})),
       testLocal:async workers=>workers,time:async()=>({ms8:1,ms16:1.5}),marks:async()=>undefined,
       async run(_args,channel) {received=channel;}
     });

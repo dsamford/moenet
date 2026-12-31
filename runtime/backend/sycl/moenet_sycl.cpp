@@ -4,6 +4,7 @@
 #include "../tensors.hpp"
 #include "baseline.hpp"
 #include "matrix.hpp"
+#include "pool-protocol.hpp"
 
 #include <algorithm>
 #include <chrono>
@@ -140,14 +141,18 @@ struct mnb_device {
     size_t max_alloc = 0, staging = 64u << 20;
     std::map<std::string, std::pair<double, uint64_t>> times;
 
-    void wait() {
-        q->wait_and_throw();
+    void check_async() {
         std::exception_ptr err;
         {
             std::lock_guard<std::mutex> lock(errors->mutex);
             std::swap(err, errors->pending);
         }
         if (err) std::rethrow_exception(err);
+    }
+
+    void wait() {
+        q->wait_and_throw();
+        check_async();
     }
 
     // Keep temporary host buffers alive until their copy completes.
@@ -208,6 +213,23 @@ struct bundle {
 
 struct tensor_slot { bool loaded = false; uint64_t k, n, m; };
 
+struct placed_block : split::placement {
+    using split::placement::placement;
+    mnb_helpers helpers{};
+    uint32_t rows = 0;
+    sycl::event began, sent, computed, joined;
+};
+
+// Shared by every placed block in one segment, on its in-order queue.
+struct exchange_buffers {
+    int32_t *ids = nullptr, *positions = nullptr, *device_positions = nullptr;
+    float *latent = nullptr, *products = nullptr, *device_products = nullptr;
+};
+
+double elapsed_ms(uint64_t start, uint64_t end) {
+    return end >= start ? double(end - start) / 1e6 : 0.0;
+}
+
 struct layer {
     mnb_layer desc{};
     std::map<std::string, tensor_slot> slots;
@@ -216,6 +238,7 @@ struct layer {
     bundle mixer, output, index_query, index_weight; // mixers
     bundle gate, latent_down, latent_up, shared_up, shared_down;
     experts up, down;
+    std::unique_ptr<placed_block> placement;
     uint16_t *keys = nullptr, *values = nullptr, *index = nullptr;
     base::recurrent rec{};
 };
@@ -238,6 +261,9 @@ struct mnb_segment {
     arena weights, state, scratch, loading;
     uint8_t *raw_host = nullptr, *raw = nullptr;
     size_t raw_size = 0;
+    size_t staging_limit = SIZE_MAX;
+    uint32_t placed = 0;
+    exchange_buffers exchange;
     bool finished = false, broken = false;
     uint32_t end = 0, floor = 0, rows_cap = 0, top = 0, snaps = 0;
     uint32_t rec_width = 0;
@@ -361,14 +387,13 @@ struct mnb_segment {
     // ---- loading ----
 
     void begin_loading(size_t row) {
-        const size_t size = std::max<size_t>(dev->staging, row);
+        const size_t size = std::max<size_t>(std::min(dev->staging, staging_limit), row);
         if (size <= raw_size) return;
         raw_host = loading.host<uint8_t>(size);
         raw = loading.get<uint8_t>(size, "loading");
         raw_size = size;
     }
 
-    // The staging copies are not needed any more. Waits for the queue.
     void end_loading() {
         loading.~arena();
         new (&loading) arena{dev->q.get(), dev->max_alloc};
@@ -389,23 +414,33 @@ struct mnb_segment {
         }
     }
 
-    // ids: only these matrices of data, in this order.
-    void load_experts(experts &w, const uint8_t *data, const char *name, const uint32_t *ids_of = nullptr) {
+    // Upload only the selected matrices. The owner indexes by original ID,
+    // leaving zero pointers for absent weights. Helpers use compact slots.
+    void load_experts(experts &w, const uint8_t *data, const char *name,
+                      const std::vector<uint32_t> *ids_of = nullptr, bool owner = false) {
+        const uint32_t selected = ids_of ? uint32_t(ids_of->size()) : w.count;
+        if (!selected) return;
+        const auto destination = [&](uint32_t i) { return owner ? (*ids_of)[i] : i; };
         const size_t blob = w.blob_bytes(), limit = dev->max_alloc ? dev->max_alloc : SIZE_MAX;
-        const uint32_t each = (uint32_t) std::min<size_t>(w.count, limit / blob);
+        const uint32_t each = (uint32_t) std::min<size_t>(selected, limit / blob);
         if (!each) fail("%s: one expert is larger than the device's allocation limit", name);
         std::vector<uint64_t> table(w.count);
-        for (uint32_t e = 0; e < w.count; e += each) {
-            const uint32_t count = std::min(each, w.count - e);
+        for (uint32_t e = 0; e < selected; e += each) {
+            const uint32_t count = std::min(each, selected - e);
             uint8_t *p = weights.get<uint8_t>(count * blob, name);
-            for (uint32_t i = 0; i < count; ++i) table[e + i] = (uint64_t) (p + i * blob);
+            for (uint32_t i = 0; i < count; ++i) table[destination(e + i)] = (uint64_t) (p + i * blob);
         }
-        w.table = weights.get<uint64_t>(w.count, name);
+        // The owner keeps the same full pointer table as an unsplit block.
+        // The helper charges its extra compact table to scratch so only
+        // actual packed projection bytes move between weight budgets.
+        w.table = (ids_of && !owner ? scratch : weights).get<uint64_t>(w.count, name);
         dev->copy(w.table, table.data(), table.size() * 8);
         const size_t row = (size_t) w.k / B * 17;
         if (ids_of) {
-            for (uint32_t e = 0; e < w.count; ++e)
-                stream(data + (size_t) ids_of[e] * w.n * row, row, w.n, [&](uint64_t at, uint64_t count) { base::repack_mxfp4(q(), raw, w, e, (uint32_t) at, (uint32_t) count); });
+            for (uint32_t e = 0; e < selected; ++e)
+                stream(data + (size_t) (*ids_of)[e] * w.n * row, row, w.n, [&](uint64_t at, uint64_t count) {
+                    base::repack_mxfp4(q(), raw, w, destination(e), (uint32_t) at, (uint32_t) count);
+                });
             return;
         }
         stream(data, row, (uint64_t) w.count * w.n, [&](uint64_t at, uint64_t count) {
@@ -449,7 +484,8 @@ struct mnb_segment {
 
         if (s.m > 1 || name == "ffn_up_exps.weight" || name == "ffn_down_exps.weight") {
             if (t.type != MNB_MXFP4) fail("block %d: %s must be MXFP4", t.block, name.c_str());
-            load_experts(name == "ffn_up_exps.weight" ? l->up : l->down, data, "experts");
+            load_experts(name == "ffn_up_exps.weight" ? l->up : l->down, data, "experts",
+                         l->placement ? &l->placement->kept : nullptr, bool(l->placement));
             s.loaded = true;
             return;
         }
@@ -542,6 +578,14 @@ struct mnb_segment {
             shared = floats(R * E, "scratch");
             const char *profile = std::getenv("MNB_EXPERT_FILE");
             if (profile && *profile) chosen = scratch.host<int32_t>(pairs * routed_blocks());
+            if (placed) {
+                exchange.ids = scratch.host<int32_t>(pairs);
+                exchange.latent = scratch.host<float>(R * d.latent);
+                exchange.positions = scratch.host<int32_t>(pairs);
+                exchange.products = scratch.host<float>(pairs * d.latent);
+                exchange.device_positions = scratch.get<int32_t>(pairs, "helper positions");
+                exchange.device_products = floats(pairs * d.latent, "helper products");
+            }
         }
         if (any_att) {
             iq_in = floats(R * E, "scratch");
@@ -667,9 +711,57 @@ struct mnb_segment {
         timed("router");
     }
 
+    template <bool sparse = false>
     void expert_product(const experts &w, uint32_t pairs, uint32_t share, const acts &in, float *out) {
-        if (dev->matrix) mx::expert_product(q(), w, ids, pairs, share, in, out);
-        else base::expert_product(q(), w, ids, pairs, share, in, out);
+        if (dev->matrix) mx::expert_product<sparse>(q(), w, ids, pairs, share, in, out);
+        else base::expert_product<sparse>(q(), w, ids, pairs, share, in, out);
+    }
+
+    template <bool sparse>
+    void products(layer &l, uint32_t rows) {
+        const uint32_t pairs = rows * d.experts_used;
+        acts c = row_major(codes, scales, d.latent / B);
+        base::quantize(q(), latent, rows, rows, l.latent_down.w.n, d.latent, c);
+        expert_product<sparse>(l.up, pairs, d.experts_used, c, mid);
+        if constexpr (!sparse) timed("experts up");
+        c = row_major(codes, scales, d.expert_width / B);
+        base::quantize(q(), mid, pairs, pairs, d.expert_width, d.expert_width, c, d.relu_clamp);
+        expert_product<sparse>(l.down, pairs, 1, c, low);
+        if constexpr (!sparse) timed("experts down");
+    }
+
+    void placed_products(layer &l, uint32_t rows) {
+        auto &p = *l.placement;
+        const uint32_t jobs = rows * d.experts_used, width = d.latent;
+        auto &e = exchange;
+        const bool timing = q().has_property<sycl::property::queue::enable_profiling>();
+        // Queue the local products before waiting for the inputs of the
+        // helper. Waiting only on sent lets both devices work concurrently.
+        p.began = q().memcpy(e.ids, ids, size_t(jobs) * 4);
+        p.sent = q().memcpy(e.latent, latent, size_t(rows) * width * 4);
+        if (!p.kept.empty()) products<true>(l, rows);
+        if (timing) p.computed = q().ext_oneapi_submit_barrier();
+        p.sent.wait_and_throw();
+        dev->check_async();
+        const auto &h = p.helpers;
+        const int n = h.start(h.context, l.desc.block, rows, e.ids, e.latent);
+        if (n < 0 || uint32_t(n) > jobs) fail("invalid helper submission for block %d", l.desc.block);
+        if (n && h.finish(h.context, e.positions, e.products) != n) fail("helper failed for block %d", l.desc.block);
+        p.check_results(e.ids, jobs, e.positions, uint32_t(n));
+        if (n) {
+            // Keep the original top-k order, including the weights and
+            // observer's IDs. Subsequent blocks share the same in-order
+            // queue, so their sent event protects reuse of these host buffers.
+            auto *to = low, *from = e.device_products;
+            auto *positions = e.device_positions;
+            q().memcpy(positions, e.positions, size_t(n) * 4);
+            q().memcpy(from, e.products, size_t(n) * width * 4);
+            q().parallel_for(sycl::range<2>(size_t(n), width), [=](sycl::id<2> i) {
+                to[size_t(positions[i[0]]) * width + i[1]] = from[i[0] * width + i[1]];
+            });
+        }
+        if (timing) p.joined = q().ext_oneapi_submit_barrier();
+        p.rows = rows;
     }
 
     void feed_forward(layer &l, uint32_t rows, bool capture) {  // f (and r) -> ffn
@@ -683,14 +775,8 @@ struct mnb_segment {
             }
             linear(l.latent_down, r, d.width, rows, latent);
             timed("latent");
-            acts c = row_major(codes, scales, d.latent / B);
-            base::quantize(q(), latent, rows, rows, l.latent_down.w.n, d.latent, c);
-            expert_product(l.up, pairs, d.experts_used, c, mid);
-            timed("experts up");
-            c = row_major(codes, scales, d.expert_width / B);
-            base::quantize(q(), mid, pairs, pairs, d.expert_width, d.expert_width, c, d.relu_clamp);
-            expert_product(l.down, pairs, 1, c, low);
-            timed("experts down");
+            if (l.placement) placed_products(l, rows);
+            else products<false>(l, rows);
             base::mix_experts(q(), low, expert_w, rows, d.experts_used, d.latent, z);
             base::rms(q(), z, 1, sycl::float4(1.0f), l.vectors.at("ffn_routed_norm.weight"), rows, d.latent, d.rms_eps, z, dev->local);
             linear(l.latent_up, z, d.latent, rows, shared);
@@ -819,7 +905,8 @@ struct mnb_segment {
         if (c.op == MNB_CHECK_LINEAR) {
             const std::string name = c.name ? c.name : "";
             if (name == "ffn_up_exps.weight" || name == "ffn_down_exps.weight") {
-                if (l->desc.ffn != MNB_FFN_ROUTED || c.index >= d.experts) fail("no such expert");
+                if (l->desc.ffn != MNB_FFN_ROUTED || c.index >= d.experts ||
+                    (l->placement && l->placement->slots[c.index] < 0)) fail("no such local expert");
                 const bool is_up = name == "ffn_up_exps.weight";
                 const experts &w = is_up ? l->up : l->down;
                 sizes(w.k, w.n);
@@ -920,6 +1007,7 @@ struct mnb_segment {
                 for (bundle *x : {&l.mixer, &l.output, &l.index_query, &l.index_weight, &l.gate, &l.latent_down, &l.latent_up, &l.shared_up, &l.shared_down})
                     for (const part &y : x->parts) if (y.name == name && !y.dense) { b = x; p = &y; }
                 if (!b && !((is_up || is_down) && l.desc.ffn == MNB_FFN_ROUTED && c.index < d.experts)) fail("unknown tensor %.80s", name.c_str());
+                if (!b && l.placement && l.placement->slots[c.index] < 0) fail("no such local expert");
                 const uint32_t k = b ? b->w.k : is_up ? l.up.k : l.down.k, n = b ? p->n : is_up ? l.up.n : l.down.n, blocks = k / B, pad = b ? padded(rows) : rows;
                 sizes((size_t) k + blocks, n);
                 std::vector<int8_t> code((size_t) pad * k, 0);
@@ -1278,25 +1366,63 @@ int mnb_segment_memory(mnb_segment *s, mnb_memory *memory) {
         write_struct(memory, m);
     });
 }
+
+MNB_EXPORT int mnb_place_experts_v1(mnb_segment *s, int32_t block, const int32_t *slots, const mnb_helpers *h) {
+    return s ? guard(s->dev, [&] {
+        if (s->finished || !slots || !h || !h->start || !h->finish) fail("invalid expert placement");
+        const auto &d = s->d;
+        if (!d.experts_used || d.experts_used > split::max_used || d.max_rows > split::max_rows)
+            fail("unsupported placed expert shape");
+        split::check_shape(d.latent, d.expert_width, d.max_rows * d.experts_used, d.relu_clamp);
+        for (auto &l : s->layers) if (l.desc.block == block) {
+            if (l.desc.ffn != MNB_FFN_ROUTED || l.placement) fail("place a routed block only once");
+            for (const auto &t : l.slots) if (t.second.loaded) fail("place experts before loading");
+            l.placement = std::make_unique<placed_block>(slots, d.experts);
+            l.placement->helpers = *h;
+            ++s->placed;
+            return;
+        }
+        fail("unknown expert block");
+    }) : -1;
+}
+
+MNB_EXPORT int mnb_place_times_v1(mnb_segment *s, mnb_place_times *t, uint32_t count) {
+    return s ? guard(s->dev, [&] {
+        if (!s->finished || !t || s->placed != count || !s->q().has_property<sycl::property::queue::enable_profiling>())
+            fail("expert times unavailable");
+        namespace ep = sycl::info::event_profiling;
+        for (const auto &l : s->layers) if (l.placement) {
+            const auto &p = *l.placement;
+            if (!p.rows) fail("no expert times");
+            const auto a = p.began.get_profiling_info<ep::command_start>(), b = p.sent.get_profiling_info<ep::command_end>();
+            const auto c = p.computed.get_profiling_info<ep::command_end>(), e = p.joined.get_profiling_info<ep::command_end>();
+            *t++ = {l.desc.block, p.rows, elapsed_ms(a, b), elapsed_ms(b, c), elapsed_ms(c, e)};
+        }
+    }) : -1;
+}
+
 // Experts of other cards' blocks. Uses the kernels and memory of a segment, nothing else of it.
 struct mnb_pool {
     mnb_segment s;
-    struct pair { experts up, down; };
+    struct pair { experts up, down; std::vector<uint32_t> selection; };
     std::map<int32_t, pair> blocks;
     uint32_t *host_slots = nullptr;
     float *host_in = nullptr, *host_out = nullptr;
     sycl::event begun, sent, done;
-    bool busy = false, timed = false;
+    bool busy = false, timed = false, failed = false;
 };
 MNB_EXPORT int mnb_pool_create_v1(mnb_device *device, const mnb_pool_desc *desc, mnb_pool **pool) {
     return guard(device, [&] {
         if (!device || !desc || desc->struct_size < sizeof(*desc) || !pool) fail("invalid expert pool");
         *pool = nullptr;
         const size_t J = desc->max_jobs, D = desc->latent, F = desc->expert_width;
-        if (!J || !D || !F || D % B || F % B) fail("unsupported expert pool");
+        split::check_shape(desc->latent, desc->expert_width, desc->max_jobs, desc->relu_clamp);
         auto p = std::make_unique<mnb_pool>();
         mnb_segment &s = p->s;
         s.dev = device;
+        // Never count the ordinary 64 MiB loading buffer against a 16 MiB
+        // helper allowance. Even during upload the split stays within budget.
+        s.staging_limit = 4u << 20;
         for (arena *m : {&s.weights, &s.state, &s.scratch, &s.loading}) { m->q = device->q.get(); m->limit = device->max_alloc; }
         s.d.latent = desc->latent;
         s.d.expert_width = desc->expert_width;
@@ -1327,14 +1453,21 @@ MNB_EXPORT int mnb_pool_tensor_v1(mnb_pool *p, const mnb_tensor *tensor, const u
         const std::string name = t.name ? t.name : "";
         const bool up = name == "ffn_up_exps.weight";
         const uint32_t k = up ? d.latent : d.expert_width, n = up ? d.expert_width : d.latent;
-        if ((!up && name != "ffn_down_exps.weight") || !t.data || t.type != MNB_MXFP4 || t.k != k || t.n != n || t.bytes != t.m * n * (k / B) * 17 || !ids || !count || p->busy)
+        split::check_selection(ids, count, t.m);
+        if ((!up && name != "ffn_down_exps.weight") || !t.data || t.type != MNB_MXFP4 || t.k != k || t.n != n ||
+            t.bytes != uint64_t(t.m) * n * (k / B) * 17 || p->busy || p->failed)
             fail("unsupported expert tensor");
-        for (uint32_t i = 0; i < count; ++i) if (ids[i] >= t.m) fail("no such expert");
-        experts &w = up ? p->blocks[t.block].up : p->blocks[t.block].down;
+        auto &block = p->blocks[t.block];
+        if (block.selection.empty()) block.selection.assign(ids, ids + count);
+        else if (!std::equal(block.selection.begin(), block.selection.end(), ids, ids + count))
+            fail("expert projections must use the same selection");
+        experts &w = up ? block.up : block.down;
         if (w.count) fail("block %d: %s was given twice", t.block, name.c_str());
+        p->failed = true;
         w = {k, n, p->s.dev->tile, count, nullptr};
-        p->s.load_experts(w, (const uint8_t *) t.data, "experts", ids);
-        p->s.end_loading();  // a pool has no last tensor to wait for
+        p->s.load_experts(w, (const uint8_t *) t.data, "experts", &block.selection);
+        p->s.end_loading();
+        p->failed = false;
     }) : -1;
 }
 MNB_EXPORT int mnb_pool_start_v1(mnb_pool *p, int32_t block, const mnb_pool_job *jobs, uint32_t count, const float *latent) {
@@ -1342,13 +1475,17 @@ MNB_EXPORT int mnb_pool_start_v1(mnb_pool *p, int32_t block, const mnb_pool_job 
         mnb_segment &s = p->s;
         const uint32_t D = s.d.latent, F = s.d.expert_width;
         const auto b = p->blocks.find(block);
-        if (p->busy || !jobs || !latent || !count || count > s.d.max_rows || b == p->blocks.end() || b->second.up.count != b->second.down.count) fail("invalid expert jobs");
+        if (p->busy || p->failed || !jobs || !latent || !count || count > s.d.max_rows ||
+            b == p->blocks.end() || !b->second.up.count || b->second.up.count != b->second.down.count) fail("invalid expert jobs");
         const experts &up = b->second.up, &down = b->second.down;
         for (uint32_t i = 0; i < count; ++i) {
-            if (jobs[i].slot >= up.count) fail("no such expert here");
+            if (jobs[i].slot >= up.count || jobs[i].row >= std::min(split::max_rows, s.d.max_rows)) fail("invalid helper row or slot");
             p->host_slots[i] = jobs[i].slot;
             std::copy_n(latent + (size_t) jobs[i].row * D, D, p->host_in + (size_t) i * D);
         }
+        // Submission can fail with earlier transfers still in flight. A
+        // failed pool is drained by destruction and never reuses its buffers.
+        p->failed = true;
         p->begun = s.q().memcpy(s.ids, p->host_slots, (size_t) count * 4);
         p->sent = s.q().memcpy(s.latent, p->host_in, (size_t) count * D * 4);
         acts c = row_major(s.codes, s.scales, D / B);
@@ -1359,13 +1496,14 @@ MNB_EXPORT int mnb_pool_start_v1(mnb_pool *p, int32_t block, const mnb_pool_job 
         s.expert_product(down, count, 1, c, s.low);
         p->done = s.q().memcpy(p->host_out, s.low, (size_t) count * D * 4);
         p->busy = true;
+        p->failed = false;
     }) : -1;
 }
 MNB_EXPORT int mnb_pool_finish_v1(mnb_pool *p, const float **products, mnb_pool_times *t) {
     return p ? guard(p->s.dev, [&] {
-        if (!p->busy || !products) fail("no expert jobs");
+        if (!p->busy || p->failed || !products) fail("no expert jobs");
+        p->failed = true;
         p->busy = false;
-        while (p->done.get_info<sycl::info::event::command_execution_status>() != sycl::info::event_command_status::complete) {}
         p->s.dev->wait();
         *products = p->host_out;
         if (t) *t = {};
@@ -1373,8 +1511,9 @@ MNB_EXPORT int mnb_pool_finish_v1(mnb_pool *p, const float **products, mnb_pool_
             namespace ep = sycl::info::event_profiling;
             const auto from = [](const sycl::event &e) { return e.get_profiling_info<ep::command_start>(); };
             const auto to = [](const sycl::event &e) { return e.get_profiling_info<ep::command_end>(); };
-            *t = {(double) (to(p->sent) - from(p->begun)) / 1e6, (double) (from(p->done) - to(p->sent)) / 1e6, (double) (to(p->done) - from(p->done)) / 1e6};
+            *t = {elapsed_ms(from(p->begun), to(p->sent)), elapsed_ms(to(p->sent), from(p->done)), elapsed_ms(from(p->done), to(p->done))};
         }
+        p->failed = false;
     }) : -1;
 }
 MNB_EXPORT int mnb_pool_memory_v1(mnb_pool *p, mnb_memory *memory) { return p ? mnb_segment_memory(&p->s, memory) : -1; }

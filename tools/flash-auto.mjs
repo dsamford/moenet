@@ -9,6 +9,7 @@ import {linkFormat} from '../runtime/wan/link-format.mjs';
 import {batchRows,contextSize} from '../runtime/wan/context.mjs';
 import {pipelineDepth} from '../runtime/wan/lanes.mjs';
 import {validateExpertPlan,residentStages} from '../runtime/wan/resident-experts.mjs';
+import {poolWorker} from '../runtime/wan/expert-pool.mjs';
 
 const siteId=id=>typeof id==='string'&&/^[A-Za-z0-9][A-Za-z0-9._-]{0,62}$/.test(id);
 const digest=x=>typeof x==='string'&&/^[a-f0-9]{64}$/.test(x);
@@ -42,7 +43,7 @@ function projectProbe(probe,coordinator,strict) {
       throw Error('Invalid or duplicate Flash GPU ID');
     ids.add(d.id);
     if(strict&&(!known(d,['id','pci','freeBytes','totalBytes','vramLimitBytes','worker','flashLayerMs','fetchBudget'])||
-       !known(d.worker,['backend','arch','expertIpc']))) throw Error('Unexpected Flash probe fields');
+       !known(d.worker,['backend','arch','expertIpc','expertPoolV1','path','experts']))) throw Error('Unexpected Flash probe fields');
     const {freeBytes,totalBytes,vramLimitBytes,flashLayerMs}=d;
     const pci=typeof d.pci==='string'?pciAddress(d.pci):undefined;
     if(!pci||(!pci.startsWith('metal:')&&parseInt(pci.slice(8,10),16)>31)||slots.has(pci)) throw Error('Missing or duplicate Flash PCI binding');
@@ -57,6 +58,10 @@ function projectProbe(probe,coordinator,strict) {
         architectures[backend].includes(arch)&&(!coordinator||arch==='sm_120');
     if(!valid||(expertIpc!==undefined&&typeof expertIpc!=='boolean'))
       throw Error('Invalid Flash GPU backend or architecture');
+    const pool=d.worker.expertPoolV1===true;
+    if(pool?(coordinator||!poolWorker(d.worker)||expertIpc!==true):
+       d.worker.expertPoolV1!==undefined||strict&&(d.worker.path!==undefined||d.worker.experts!==undefined))
+      throw Error('Invalid Flash worker expert pool capability');
     // One filesystem allowance belongs to one cache, never to each GPU
     // independently. Only single-card intermediate offers carry this hint.
     let fetchBudget;
@@ -72,7 +77,8 @@ function projectProbe(probe,coordinator,strict) {
     return {id:d.id,pci,freeBytes,...(totalBytes!==undefined&&{totalBytes}),
       ...(fetchBudget&&{fetchBudget}),
       ...(vramLimitBytes!==undefined&&{vramLimitBytes}),
-      worker:{backend,arch,...(expertIpc!==undefined&&{expertIpc})},
+      worker:{backend,arch,...(expertIpc!==undefined&&{expertIpc}),
+        ...(pool&&{expertPoolV1:true,path:d.worker.path,experts:d.worker.experts})},
       ...(flashLayerMs!==undefined&&{flashLayerMs:flashTimes(flashLayerMs)})};
   });
   return {id,devices,...(manifestSha256!==undefined&&{manifestSha256})};

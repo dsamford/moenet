@@ -2,6 +2,7 @@
 // router, normalized output projection, shared FFN, KV and state on the owner.
 // These helpers do not enable a model or select a fallback execution backend.
 import {pciAddress} from './gpu-memory.mjs';
+import {poolMove,poolPair,poolWorker} from './expert-pool.mjs';
 import {createHash} from 'node:crypto';
 import {open} from 'node:fs/promises';
 import {join} from 'node:path';
@@ -16,6 +17,20 @@ const inRange=(v,lo,hi)=>Number.isSafeInteger(v)&&v>=lo&&v<=hi;
 function pin(layer) {
   if(!inRange(layer,1,flashPins.layers.length)) throw Error('Invalid Flash routed layer');
   return flashPins.layers[layer-1];
+}
+
+// Keep the legacy HIP kernel when a pair can use it. Other pairs must
+// advertise the pool ABI and an explicit path on both physical devices.
+// A compatible price for the exact direction is checked by the planner.
+export function flashPair(a,b) {
+  const x=a.worker,y=b.worker;
+  if(a===b||a.site!==b.site||a.expertIpc===false||b.expertIpc===false||
+     !x||!y||x.expertIpc===false||y.expertIpc===false) return;
+  if(x.backend==='hip'&&y.backend==='hip'&&x.arch&&x.arch===y.arch&&x.path===y.path&&
+     (x.path===undefined||['matrix','dot','baseline'].includes(x.path))&&
+     [x,y].every(w=>w.experts===undefined||w.experts==='int8')) return 'hip';
+  const from=pciAddress(a.pci),to=pciAddress(b.pci);
+  if(from&&to&&from!==to&&!from.startsWith('metal:')&&!to.startsWith('metal:')&&poolPair(x,y)) return 'pool';
 }
 
 // A move changes only a suffix of one routed group. A GPU may take part
@@ -44,8 +59,9 @@ export function expertRanges(plan,layer) {
     const donor=cards.get(m.from),receiver=cards.get(m.to);
     if(!donor||!receiver||receiver===donor||paired.has(m.from)||paired.has(m.to)||
        donor.site!==m.site||receiver.site!==m.site||donor.lastLayer!==m.layer||
-       !available(donor)||!available(receiver)||donor.worker.backend!==receiver.worker.backend||
-       donor.worker.arch!==receiver.worker.arch||
+       !available(donor)||!available(receiver)||
+       (m.pool===undefined?donor.worker.backend!==receiver.worker.backend||donor.worker.arch!==receiver.worker.arch:
+         m.pool!==1||!plan.expertCostMs||flashPair(donor,receiver)!=='pool')||
        !inRange(m.firstExpert,1,N-1)||m.firstExpert%32||m.experts!==N-m.firstExpert||
        m.bytes!==m.experts*2*expertMatrixBytes)
       throw Error('Invalid same-host Flash expert move');
@@ -63,9 +79,9 @@ export function expertRanges(plan,layer) {
   return ranges;
 }
 
-// Translate a site-qualified logical suffix into the native host's HIP
+// Translate a site-qualified logical suffix into the native host's
 // binding. Indices and PCI addresses are resolved exclusively from the
-// local matchNative inventory. A Vulkan ordinal is never a HIP index.
+// local matchNative inventory. Native ordinals are scoped to a backend.
 export function flashMoveEnv(plan,device,workers) {
   const card=plan?.devices?.find(d=>d.id===device);
   if(!card) throw Error('Unknown Flash move device');
@@ -73,22 +89,28 @@ export function flashMoveEnv(plan,device,workers) {
   const move=plan.expertMoves?.find(m=>m.from===device||m.to===device);
   if(!move) return {};
   if(!Array.isArray(workers)) throw Error('Missing native Flash inventory');
+  const pool=move.pool===1;
   function resolve(id) {
     const d=plan.devices.find(v=>v.id===id);
     const local=workers.filter(w=>w?.id===d.deviceId);
     const w=local[0],pci=pciAddress(w?.pci);
     if(local.length!==1||!/^Vulkan(0|[1-9]\d*)$/.test(d.deviceId)||Number(d.deviceId.slice(6))>=65535||
-       w.backend!=='hip'||d.worker.backend!=='hip'||w.arch!==d.worker.arch||
-       !['matrix','dot','baseline'].includes(w.path)||(d.worker.path!==undefined&&w.path!==d.worker.path)||
+       w.backend!==d.worker.backend||w.arch!==d.worker.arch||
+       (pool?!poolWorker(w):w.backend!=='hip'||!['matrix','dot','baseline'].includes(w.path))||
+       (d.worker.path!==undefined&&w.path!==d.worker.path)||
        (w.experts!==undefined&&w.experts!=='int8')||(d.worker.experts!==undefined&&d.worker.experts!=='int8')||
        (w.site!==undefined&&w.site!==d.site)||w.expertIpc===false||!inRange(w.index,0,65534)||
        typeof w.pci!=='string'||!pci||[d.pci,d.worker.pci].some(p=>p!==undefined&&pciAddress(p)!==pci)||
        workers.some(other=>other!==w&&(pciAddress(other?.pci)===pci||
-         (other?.backend==='hip'&&other.index===w.index))))
-      throw Error('Incompatible native Flash HIP expert device '+id);
+         (other?.backend===w.backend&&other.index===w.index))))
+      throw Error('Incompatible native Flash '+(pool?'pool':'HIP')+' expert device '+id);
     return {...w,pci};
   }
   const from=resolve(move.from),to=resolve(move.to);
+  if(pool) {
+    const value=poolMove(pin(move.layer).routed,move.firstExpert,to,from);
+    return device===move.from?{MNB_EXPERT_POOL_MOVE:value}:{};
+  }
   if(from.path!==to.path) throw Error('Native Flash HIP expert paths differ');
   if(device!==move.from) return {}; // the owning process opens the peer GPU
   return {MNB_HIP_EXPERT_MOVE:[pin(move.layer).routed,move.firstExpert,to.index,to.pci].join(',')};

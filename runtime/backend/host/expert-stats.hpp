@@ -738,15 +738,17 @@ public:
     ExpertStats(const std::string &file,const std::string &model,const std::string &backend,
                 const std::string &arch,const std::string &path,int device,bool overlap,
                 int moved_block=-1,int first_moved=0,int peer_device=-1,int rollback=7,bool marks=false,
-                bool pair_counts=true,const ExpertIdentity &identity={},const std::vector<ExpertPlace> &placed={}):
+                bool pair_counts=true,const ExpertIdentity &identity={},const std::string &peer_backend={},const std::vector<ExpertPlace> &placed={}):
         target(std::filesystem::u8path(file)),
         metadata("\"model\":"+quote(model)+",\"backend\":"+quote(backend)+",\"arch\":"+quote(arch)+
                  ",\"path\":"+quote(path)+",\"device\":"+std::to_string(device)+",\"overlap\":"+(overlap?"true":"false")+",\"pairs\":"+(pair_counts?"true":"false")+
                  (moved_block<0?"":",\"helper\":{\"block\":"+std::to_string(moved_block)+
-                  ",\"firstExpert\":"+std::to_string(first_moved)+",\"device\":"+std::to_string(peer_device)+"}")+describe(placed)+describe(identity)),
+                  ",\"firstExpert\":"+std::to_string(first_moved)+",\"device\":"+std::to_string(peer_device)+
+                  (peer_backend.empty() || peer_backend==backend?"":",\"backend\":"+quote(peer_backend))+"}")+describe(placed)+describe(identity)),
         window(rollback),marked(marks),pairing(pair_counts) {
         check(rollback>=0 && rollback<64);
-        check(!file.empty() && device>=0 && (moved_block<0 || (placed.empty() && moved_block<64 && first_moved>0 && first_moved<experts && peer_device>=0 && peer_device!=device)));
+        const bool mixed=peer_backend!=backend && (peer_backend=="hip" || peer_backend=="cuda" || peer_backend=="sycl");
+        check(!file.empty() && device>=0 && (moved_block<0 || (placed.empty() && moved_block<64 && first_moved>0 && first_moved<experts && peer_device>=0 && (mixed || peer_device!=device))));
         if(moved_block>=0) {
             auto &at=away[moved_block];
             for(int e=0;e<experts;e++) at[size_t(e)]=int8_t(e<first_moved?-1:0);

@@ -1,4 +1,4 @@
-// Local HIP suffix binding shared by the Nano and Flash segment launchers.
+// Local suffix binding shared by the Nano and Flash segment launchers.
 #pragma once
 #include "gguf.hpp"
 #include "../hip/expert-split.hpp"
@@ -10,6 +10,16 @@ struct ExpertMove {
     int block,first,target;
     std::string pci;
 };
+
+inline bool expert_pci(std::string_view pci) {
+    if(pci.size()!=12) return false;
+    for(size_t i=0;i<pci.size();i++) {
+        const char c=pci[i];
+        if(i==4 || i==7 ? c!=':' : i==10 ? c!='.' : i==11 ? c<'0' || c>'7' :
+           !((c>='0'&&c<='9') || (c>='a'&&c<='f'))) return false;
+    }
+    return true;
+}
 
 // Both model maps end with an exclusive sentinel. A block in the slice
 // may still be dense, or belong to the tail, so check the routed IDs too.
@@ -25,14 +35,8 @@ inline ExpertMove expert_move(std::string_view encoded,int begin,int end,const i
     };
     const int block=field(),first=field(),target=field();
     if(block<begin || block>end || !std::binary_search(blocks,blocks+N-1,block) ||
-       first<=0 || first>=512 || first%32!=0 || target>=65535 || encoded.size()!=12)
+       first<=0 || first>=512 || first%32!=0 || target>=65535 || !expert_pci(encoded))
         throw std::runtime_error("invalid HIP expert move");
-    for(size_t i=0;i<encoded.size();i++) {
-        const char c=encoded[i];
-        if(i==4 || i==7 ? c!=':' : i==10 ? c!='.' : i==11 ? c<'0' || c>'7' :
-           !((c>='0'&&c<='9') || (c>='a'&&c<='f')))
-            throw std::runtime_error("invalid HIP move device identity");
-    }
     return {block,first,target,std::string(encoded)};
 }
 

@@ -125,7 +125,7 @@ template <int L> ESIMD_INLINE es::simd<uint32_t, L> widen_codes(es::simd<uint32_
 }
 
 // One pair and NB tiles per thread. Inputs are row-major (in.sb == 8).
-template <int N, int NB> struct expert_kernel {
+template <int N, int NB, bool placed> struct expert_kernel {
     experts w;
     const uint32_t *ids;
     uint32_t share;
@@ -136,6 +136,11 @@ template <int N, int NB> struct expert_kernel {
         if constexpr (compiled<N>) {
             const uint32_t i = (uint32_t) it.get_global_id(0), t0 = (uint32_t) it.get_global_id(1) * NB, blocks = w.k / B, row = i / share;
             const uint8_t *blob = (const uint8_t *) w.table[ids[i]];
+            if constexpr (placed) if (!blob) {
+                es::simd<float, N> zero = 0.0f;
+                for (int j = 0; j < NB; ++j) zero.copy_to(y + (size_t) i * w.n + (size_t) (t0 + j) * N);
+                return;
+            }
             const uint32_t *code = (const uint32_t *) blob + (size_t) t0 * blocks * 4 * N;
             const uint8_t *exps = blob + w.code_bytes() + (size_t) t0 * blocks * N;
             const uint32_t *a = in.code + (size_t) row * in.sr;
@@ -178,9 +183,10 @@ template <int N, int NB> struct expert_kernel {
     }
 };
 
+template <bool placed = false>
 inline void expert_product(queue &q, const experts &w, const uint32_t *ids, uint32_t pairs, uint32_t share, const acts &in, float *y) {
-    if (w.nt == 16) q.parallel_for(sycl::nd_range<2>({pairs, w.n / 16}, {1, 1}), expert_kernel<16, 1>{w, ids, share, in, y});
-    else q.parallel_for(sycl::nd_range<2>({pairs, w.n / 8}, {1, 1}), expert_kernel<8, 1>{w, ids, share, in, y});
+    if (w.nt == 16) q.parallel_for(sycl::nd_range<2>({pairs, w.n / 16}, {1, 1}), expert_kernel<16, 1, placed>{w, ids, share, in, y});
+    else q.parallel_for(sycl::nd_range<2>({pairs, w.n / 8}, {1, 1}), expert_kernel<8, 1, placed>{w, ids, share, in, y});
 }
 
 }  // namespace msy::mx

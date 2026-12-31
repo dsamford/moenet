@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import {summarizeProfile} from '../tools/expert-profile.mjs';
+import {renderProfile,summarizeProfile} from '../tools/expert-profile.mjs';
 import {inspectPairs} from '../tools/expert-pairs.mjs';
 
 // Reproduce the native top-64 export from known row selections. One batch
@@ -67,6 +67,33 @@ test('pair diagnostics pool only like phases, measure both directions and preser
     assert.ok(result.cautions.some(c=>c.includes('fewer')));
     assert.doesNotMatch(JSON.stringify(result),/private-sentinel|activationCounts/);
     assert.deepEqual({p,block},prior);
+  }
+});
+
+test('mixed expert profiles distinguish equal ordinals by backend in either direction',()=>{
+  const vendors=['hip','cuda','sycl'];
+  for(const backend of vendors) for(const helper of vendors) if(backend!==helper) {
+    const p=fixture([['verify',[[0,1,48,49]]]]);
+    p.backend=backend;
+    p.helper={...p.helper,device:0,backend:helper};
+    const summary=summarizeProfile(p,64),block=summary.blocks[0];
+    assert.deepEqual(summary.helper,p.helper);
+    assert.deepEqual(block.devices.map(d=>[d.backend,d.device,d.selections]),[[backend,0,2],[helper,0,2]]);
+    assert.deepEqual(block.coactivation.top.find(x=>x.experts.join()==='0,48').backends,[backend,helper]);
+    const {pairs,coverage}=inspectPairs(p,block,64);
+    assert.equal(coverage.crossDeviceEvents,4);
+    assert.equal(coverage.sameDeviceEvents,2);
+    for(const pair of pairs) {
+      const expected=pair.experts.map(id=>id<48?backend:helper);
+      assert.deepEqual(pair.devices,[0,0]);
+      assert.deepEqual(pair.backends,expected);
+      assert.equal(pair.coLocated,expected[0]===expected[1]);
+    }
+    assert.match(renderProfile(summary),/0\+48 .*?, split\)/);
+    for(const bad of [undefined,backend,'metal','unknown']) {
+      p.helper.backend=bad;
+      assert.throws(()=>summarizeProfile(p),/Invalid native expert profile/);
+    }
   }
 });
 

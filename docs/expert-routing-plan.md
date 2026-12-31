@@ -1,6 +1,6 @@
 # Nano and Flash expert routing experiment
 
-The model's router remains authoritative. Counting alone leaves weight placement unchanged. An optional coordinator policy uses the measured workload to place whole layers and, where supported, a suffix of Flash experts on another local HIP device. [Coordinator totals](expert-coordinator.md) require local operator opt-in. Detailed profiles stay on the host unless an operator supplies them privately to the planner.
+The model's router remains authoritative. Counting alone leaves weight placement unchanged. An optional coordinator policy uses the measured workload to place whole layers and, where supported, a suffix of Nano or Flash experts on another local HIP, CUDA or Intel SYCL device. [Coordinator totals](expert-coordinator.md) require local operator opt-in. Detailed profiles stay on the host unless an operator supplies them privately to the planner.
 
 ## Placement before inference
 
@@ -21,9 +21,9 @@ There is no periodic expert migration. A change in demand can inform the next pl
 4. Compare feasible plans on the critical path. Include gather, transfer, queue, service, return and ordered reduction. Account for overlap using the slowest required parallel branch and add serialized dependencies, including contention on a shared bus. Prefer local placement. Price any proposed inter-site dependency with the measured round trip and payload sizes for the chosen format. A peer link by itself does not make remote per-layer dispatch economical.
 5. Compare whole layers against a small number of larger splits at equal memory relief. Include a 256-expert half-layer as a candidate where supported. Keep replicas only when a measured benefit or explicit availability requirement justifies their memory. Validate on held-out prompts with p50 and p95 latency, prefill throughput, output quality, rollback, peak memory and traffic. A periodic popularity reshuffle is an offline comparison only.
 
-The current Flash implementation can place a contiguous suffix of experts on a compatible local HIP helper at load time. `--move` below evaluates a hypothetical split offline. General multi-layer pools, arbitrary expert sets and replica selection are separate extensions. The Linux shared-memory path in #47 passes batches between consecutive local workers. It does not relocate expert weights.
+Nano and Flash can place a contiguous suffix of experts on a compatible local HIP, CUDA or SYCL helper at load time. `--move` below evaluates a hypothetical split offline. General multi-layer pools, arbitrary expert sets and replica selection are separate extensions. The Linux shared-memory path in #47 passes batches between consecutive local workers. It does not relocate expert weights.
 
-The opt-in allocator uses native counts to score supported ranges and hardware-compatible Flash splits. The existing [placement search](../tools/placement-search.mjs) and [expert balance simulator](../tools/expert-balance.mjs) can compare alternative ownership rules offline. Treat simulated rankings as proposals. Score only layouts that the live allocator can represent. Use a fixed owner/helper cut per pair across prefill and generation and evaluate it on held-out workloads. Keep the prior feasible assignment on a tie.
+The opt-in allocator uses native counts to score supported ranges and hardware-compatible Nano and Flash splits. The existing [placement search](../tools/placement-search.mjs) and [expert balance simulator](../tools/expert-balance.mjs) can compare alternative ownership rules offline. Treat simulated rankings as proposals. Score only layouts that the live allocator can represent. Use a fixed owner/helper cut per pair across prefill and generation and evaluate it on held-out workloads. Keep the prior feasible assignment on a tie.
 
 ### Integrating explicit expert sets
 

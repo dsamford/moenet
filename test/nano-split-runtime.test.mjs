@@ -26,7 +26,7 @@ function fixture() {
   return {site,plan};
 }
 
-test('only the native HIP library advertises support and PCI ordinals stay private',()=>{
+test('legacy suffix support is HIP only and PCI ordinals stay private',()=>{
   const devices=[{deviceId:pci(0),paths:['matrix'],arch:'gfx1201',index:3,nanoExpertSplit:true}];
   const [w]=matchNative([{id:id(0),backend:'native',experts:'int8'}],[{id:id(0),deviceId:pci(0)}],
     {backends:[{backend:'hip',devices}]});
@@ -35,6 +35,63 @@ test('only the native HIP library advertises support and PCI ordinals stay priva
   assert.equal(offersNanoSplit({...w,nanoExpertSplit:undefined},enabled),false);
   assert.equal(offersNanoSplit({...w,backend:'cuda'},enabled),false);
   assert.doesNotMatch(JSON.stringify(workerSummary(w)),/pci|index|slots|nanoExpertSplit/);
+});
+
+const architectures={hip:'gfx1201',cuda:'sm_120',sycl:'B60'};
+function poolFixture(owner,helper) {
+  const {site,plan}=fixture();
+  const cards=[owner,helper],inventory={backends:[]};
+  for(const backend of new Set(cards)) {
+    const devices=[];
+    for(const [i,name] of cards.entries()) if(name===backend)
+      devices.push({index:devices.length,deviceId:pci(i),arch:architectures[name],paths:['matrix'],expertPoolV1:true});
+    inventory.backends.push({backend,devices});
+  }
+  const matched=matchNative(cards.map((_,i)=>({id:id(i),backend:'native',experts:'int8'})),
+    cards.map((_,i)=>({id:id(i),deviceId:pci(i)})),inventory);
+  site.natives=Object.fromEntries(matched.map(w=>[w.id,w]));
+  return {site,plan};
+}
+
+for(const owner of Object.keys(architectures)) for(const helper of Object.keys(architectures))
+  test('Nano pool v1 resolves '+owner+' to '+helper+' using each backend’s own ordinals',()=>{
+    const {site,plan}=poolFixture(owner,helper);
+    const ordinal=owner===helper?1:0;
+    const opts=chain();
+    for(const [i,card] of opts.machines[0].cards.entries()) {
+      const w=site.natives[card.id];
+      assert.equal(w.index,i?ordinal:0);
+      card.worker=workerSummary(w);
+      assert.equal(card.worker.expertPoolV1,true);
+      assert.doesNotMatch(JSON.stringify(card.worker),/pci|index|slots|deviceId/);
+      card.nanoSplit=offersNanoSplit(w,enabled);
+    }
+    const placement=chooseChain(opts);
+    assert.deepEqual(placement.expertMoves,[move]);
+    const assignment=nanoAssignment(placement,'lab',profile).nanoSplit;
+    assert.deepEqual(assignment,request());
+    const bindings=bindNanoSplits(plan,site,'linux',assignment,enabled);
+    const binding=bindings.get(id(0));
+    assert.equal(binding.pool,true);
+    assert.equal(binding.move,[routed[13],256,ordinal,pci(1),helper,'matrix',pci(0)].join(','));
+    assert.equal(binding.to,3);
+    assert.deepEqual(bindings.get(id(1)),{index:3});
+    assert.deepEqual(plan.sites.linux.gpus.map(g=>g.expertWeightDelta),[-width,width]);
+  });
+
+test('Nano pool bindings reject mismatched ABI, invalid PCI identity and unsupported input paths on either side',()=>{
+  for(const side of [0,1]) for(const change of [
+    {expertPoolV1:undefined},{expertPoolV1:1},{expertPoolV1:false},{index:65535},{index:-1},
+    {pci:pci(1-side)},{pci:'metal:0'},{pci:'missing'},{pci:'0000:01:00.8'},
+    {path:'fp4'},{path:'dot-wave'},{experts:'nvfp4'},{backend:'metal'},{arch:''}
+  ]) {
+    const {site,plan}=poolFixture('cuda','sycl');
+    Object.assign(site.natives[id(side)],change);
+    assert.throws(()=>bindNanoSplits(plan,site,'linux',request(),enabled),/Nano expert placement|native expert pool binding/);
+  }
+  const {site,plan}=poolFixture('cuda','cuda');
+  site.natives.Vulkan1.index=0;
+  assert.throws(()=>bindNanoSplits(plan,site,'linux',request(),enabled),/Nano expert placement/);
 });
 
 test('Nano mixed hosts keep overlap on supporting devices and preserve unsupported-only checks',()=>{

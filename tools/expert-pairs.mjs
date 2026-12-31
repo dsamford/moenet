@@ -46,12 +46,14 @@ export function inspectPairs(p,block,top=10) {
     const A=counts[a],B=counts[b];
     check(valid(a)&&valid(b)&&a<b&&b<512&&valid(observed)&&observed>0&&observed<=Math.min(A,B)&&
       A-observed<=rows-B&&exported.get(a*512+b)===observed&&exported.delete(a*512+b));
-    const left=owner(a),right=owner(b),coLocated=left===right;
+    const left=owner(a),right=owner(b);
+    const coLocated=p.helper?.block!==id||(a<p.helper.firstExpert)===(b<p.helper.firstExpert);
     check(devices[0]===left&&devices[1]===right&&jaccard===observed/(A+B-observed));
     if(coLocated) sameDeviceEvents+=observed;
     else crossDeviceEvents+=observed;
     const expected=A*B/rows,excess=observed-expected;
     return {experts:[a,b],devices:[left,right],coLocated,marginals:[A,B],
+      ...(p.helper?.backend&&{backends:[a,b].map(e=>p.helper.block===id&&e>=p.helper.firstExpert?p.helper.backend:p.backend)}),
       observed,expected,excess,lift:observed/expected,jaccard,bGivenA:observed/A,aGivenB:observed/B,
       score:Math.max(0,excess)*observed/(observed+5)};
   });

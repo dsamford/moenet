@@ -21,6 +21,7 @@ import {clock,hopTracing} from './flash-hops.mjs';
 import {echo,handoffMode,handoffStdio,Neighbours,receives,sends,startFrame} from './handoff.mjs';
 import {reader} from './transport.mjs';
 import {closeSegment,expertConfirmation,expertEnvironment,gpuTimingEnabled,nativeEnvironment} from './gpu-env.mjs';
+import {poolSource,poolWorker} from './expert-pool.mjs';
 import {gpuInventory,gpuMemory} from './gpu-list.mjs';
 import {parseVramLimit,pciAddress} from './gpu-memory.mjs';
 import {knownCard} from './gpu-cards.mjs';
@@ -98,6 +99,9 @@ export function checkFlashBudget(cards,workers,gpus,inventory,caps={}) {
     const native=inventory.backends.filter(b=>b.backend===w.backend&&!b.error)
       .flatMap(b=>b.devices).filter(x=>x.index===w.index&&pciAddress(x.deviceId)===bus);
     if(native.length!==1) throw Error('Ambiguous native Flash GPU');
+    if(d.ipcBytes&&d.worker.expertPoolV1&&(!poolWorker(w)||w.path!==d.worker.path||
+       native[0].expertPoolV1!==true||!native[0].paths?.includes(w.path)))
+      throw Error('Changed Flash expert pool capability on '+d.id);
     const free=native[0].freeBytes;
     const available=Math.min(gpu.freeBytes,gpu.totalBytes,d.budgetBytes,caps[d.deviceId]??Infinity,
       free===0&&w.backend==='sycl'?Infinity:free);
@@ -150,8 +154,10 @@ export function flashInventory({site,vramLimit,devices,excludeDevices=[]},coordi
     const dev=inventory.backends.find(b=>b.backend===w.backend&&!b.error).devices.find(d=>d.index===w.index);
     const freeBytes=Math.min(g.freeBytes,dev.freeBytes===0&&w.backend==='sycl'?Infinity:dev.freeBytes);
     if(!Number.isSafeInteger(freeBytes)||freeBytes<=0) throw Error('Missing native VRAM on '+w.id);
+    const pool=!coordinator&&poolWorker(w);
     return {id:w.id,pci:w.pci,freeBytes,totalBytes:g.totalBytes,vramLimitBytes:caps[w.id],
-      worker:{backend:w.backend,arch:w.arch,expertIpc:w.backend==='hip'}};
+      worker:{backend:w.backend,arch:w.arch,expertIpc:w.backend==='hip'||pool,
+        ...(pool&&{expertPoolV1:true,path:w.path,experts:w.experts})}};
   });
   return {snapshot:{id:site,devices:cards},gpus,inventory,workers,caps};
 }
@@ -164,7 +170,11 @@ export function flashStageSpec(plan,session,d,workers,manifest,dir,threads=2) {
   if(!blocks.length||!blocks.every((b,i)=>b===flashRouted[d.firstLayer-1+i]))
     throw Error('Missing Flash layer files');
   const paths=layers.map(l=>join(dir,l.file));
-  const env={...nativeEnvironment(w.id),...nativeVariables(w),...expertEnvironment(w,process.env,undefined,session.manifestSha256),
+  // A site-wide overlap setting applies only to its HIP/CUDA mixers.
+  // SYCL executes pool jobs independently, without the mixer switch.
+  const mixed=plan.expertMoves?.some(m=>m.site===d.site)||
+    workers.some(v=>poolWorker(v)&&['cuda','hip'].includes(v.backend));
+  const env={...nativeEnvironment(w.id),...nativeVariables(w),...expertEnvironment(w,poolSource(w,mixed),undefined,session.manifestSha256),
     MNB_MODEL:flashId,MOENET_CONTEXT:String(session.context),
     MOENET_LAYER_FILES:'1',MOENET_CHAIN:'1',MOENET_COMPACT:'1',MOENET_GPU_ROWS:String(session.rows),
     ...flashMoveEnv(plan,d.id,workers)};
@@ -231,7 +241,8 @@ export function flashMemory(lines,state,move,placed) {
     result.peer={device:move.to,weights:bytes,scratch:work,host:pinned};
   } else if(move) {
     const [block,first,bytes,work,pinned]=fields(peer,lines[0]);
-    if(block!==flashRouted[move.layer-1]||first!==move.firstExpert||bytes!==move.bytes)
+    if(block!==flashRouted[move.layer-1]||first!==move.firstExpert||bytes!==move.bytes||
+       (move.pool===1&&(!work||work>16*2**20)))
       throw Error('Wrong Flash expert allocation');
     result.peer={device:move.to,weights:bytes,scratch:work,host:pinned};
   }

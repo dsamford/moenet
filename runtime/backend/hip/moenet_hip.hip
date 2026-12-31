@@ -199,7 +199,9 @@ struct mnb_segment {
         hipEvent_t sent=nullptr,back=nullptr;
         bool pending=false; // `products` may still be read
         Exchange(uint64_t J,uint64_t T,uint64_t D):ids(J*4,coherent),latent(T*D*4,coherent),numbers(J*4,coherent),products(J*D*4,coherent) {
-            for(auto *e: {&sent,&back}) hip(hipEventCreateWithFlags(e,to_host),"cannot create an event");
+            hip(hipEventCreateWithFlags(&sent,to_host),"cannot create an event");
+            try {hip(hipEventCreateWithFlags(&back,to_host),"cannot create an event");}
+            catch(...) {(void)hipEventDestroy(sent); throw;}
         }
         ~Exchange() {for(auto e: {sent,back}) if(e) (void)hipEventDestroy(e);}
     };
@@ -568,10 +570,24 @@ struct mnb_segment {
         p.marks.set(2,q);
         spin(x.sent);
         if(x.pending) {spin(x.back); x.pending=false;} // of the block before; `sent` comes after it
-        const int n=helpers.start(helpers.context,l.l.block,rows,static_cast<const int32_t *>(x.ids.p),static_cast<const float *>(x.latent.p));
-        need(n>=0,"an expert helper did not start");
+        const auto *selected=static_cast<const int32_t *>(x.ids.p);
+        bool delegated[mk::MAX_JOBS]{};
+        int expected=0;
+        for(uint32_t i=0;i<jobs;i++) {
+            need(uint32_t(selected[i])<d.experts,"invalid placed expert");
+            delegated[i]=p.slots[selected[i]]<0;
+            expected+=int(delegated[i]);
+        }
+        const int n=helpers.start(helpers.context,l.l.block,rows,selected,static_cast<const float *>(x.latent.p));
+        need(n==expected,"unexpected number of expert helper jobs");
         if(n) {
-            need(helpers.finish(helpers.context,static_cast<int32_t *>(x.numbers.p),static_cast<float *>(x.products.p))==n,"an expert helper failed");
+            auto *numbers=static_cast<int32_t *>(x.numbers.p);
+            need(helpers.finish(helpers.context,numbers,static_cast<float *>(x.products.p))==n,"an expert helper failed");
+            for(int i=0;i<n;i++) {
+                const auto index=uint32_t(numbers[i]);
+                need(index<jobs && delegated[index],"unexpected expert helper product");
+                delegated[index]=false;
+            }
             const uint64_t v=uint64_t(n)*d.latent;
             launch(mk::place_kernel,blocks(v),256,static_cast<const float *>(x.products.p),static_cast<const int32_t *>(x.numbers.p),part.f(),uint32_t(n),d.latent);
             hip(hipEventRecord(x.back,q),"cannot record an event");
@@ -961,7 +977,7 @@ MNB_EXPORT int mnb_place_experts_v1(mnb_segment *s,int32_t block,const int32_t *
         const auto &l=s->layer(block);
         need(l.l.ffn==MNB_FFN_ROUTED && l.w.empty() && !s->places.count(block),"place experts of a routed block once, before uploading");
         int32_t next=0;
-        for(uint32_t i=0;i<s->d.experts;i++) if(slots[i]>=0) need(slots[i]==next++,"slots must ascend without gaps");
+        for(uint32_t i=0;i<s->d.experts;i++) if(slots[i]!=-1) need(slots[i]==next++,"slots must ascend without gaps");
         s->places[block].slots.assign(slots,slots+s->d.experts);
         s->helpers=*h;
     });
@@ -983,8 +999,8 @@ struct mnb_pool {
     std::unique_ptr<Pinned> in,slots,out;
     Marks marks; // start, rows there, products done, copied
     hipEvent_t done=nullptr;
-    uint32_t count=0;
-    bool busy=false;
+    std::map<int32_t,std::vector<uint32_t>> selected;
+    bool busy=false,failed=false;
     ~mnb_pool() {
         (void)hipSetDevice(s.dev->index);
         (void)hipStreamSynchronize(s.dev->stream);
@@ -1011,7 +1027,8 @@ MNB_EXPORT int mnb_pool_create_v1(mnb_device *dev,const mnb_pool_desc *desc,mnb_
         need(desc && pool && desc->struct_size>=sizeof(*desc),"invalid expert pool");
         *pool=nullptr;
         need(desc->latent && desc->latent%32==0 && desc->latent<=mk::MAX_ROW && desc->expert_width && desc->expert_width%32==0 &&
-             desc->max_jobs && desc->max_jobs<=mk::MAX_JOBS,"unsupported expert pool");
+             desc->expert_width<=7168 && desc->max_jobs && desc->max_jobs<=mk::MAX_JOBS &&
+             std::isfinite(desc->relu_clamp) && desc->relu_clamp>=0,"unsupported expert pool");
         auto p=std::make_unique<mnb_pool>();
         p->s.dev=dev;
         auto &d=p->s.d;
@@ -1034,33 +1051,45 @@ MNB_EXPORT void mnb_pool_destroy_v1(mnb_pool *p) {
 }
 MNB_EXPORT int mnb_pool_tensor_v1(mnb_pool *p,const mnb_tensor *t,const uint32_t *ids,uint32_t count) {
     return on_pool(p,[&](mnb_segment &s) {
-        need(t && t->struct_size>=sizeof(*t) && t->name && t->data && ids && count && !p->busy,"invalid expert tensor");
+        need(t && t->struct_size>=sizeof(*t) && t->name && t->data && ids && count && count<=t->m &&
+             t->m<=mk::MAX_EXPERTS && !p->busy && !p->failed,"invalid expert tensor");
         const bool up=!std::strcmp(t->name,"ffn_up_exps.weight");
         need((up || !std::strcmp(t->name,"ffn_down_exps.weight")) && t->type==MNB_MXFP4 && t->k==(up?s.d.latent:s.d.expert_width) &&
              t->n==(up?s.d.expert_width:s.d.latent) && t->bytes==mnb::row_bytes(t->type,t->k)*t->n*t->m,"unsupported expert tensor");
-        for(uint32_t i=0;i<count;i++) need(ids[i]<t->m,"no such expert");
+        bool seen[mk::MAX_EXPERTS]{};
+        for(uint32_t i=0;i<count;i++) {
+            need(ids[i]<t->m && !seen[ids[i]],"invalid expert list");
+            seen[ids[i]]=true;
+        }
         mnb_segment::Layer *l=nullptr;
         for(auto &k: s.L) if(k.l.block==t->block) l=&k;
         if(!l) {s.L.emplace_back(); l=&s.L.back(); l->l.block=t->block;}
         need(!l->w.count(t->name),"tensor loaded twice");
-        const std::vector<uint32_t> list(ids,ids+count);
+        auto &list=p->selected[t->block];
+        if(list.empty()) list.assign(ids,ids+count);
+        else need(list.size()==count && std::equal(list.begin(),list.end(),ids),"helper projections differ");
+        p->failed=true;
         l->w.emplace(t->name,s.load(*t,true,&list));
+        p->failed=false;
     });
 }
 MNB_EXPORT int mnb_pool_start_v1(mnb_pool *p,int32_t block,const mnb_pool_job *jobs,uint32_t count,const float *latent) {
     return on_pool(p,[&](mnb_segment &s) {
         const auto &d=s.d;
-        need(jobs && latent && count && count<=d.max_rows && !p->busy,"invalid expert jobs");
+        need(jobs && latent && count && count<=d.max_rows && !p->busy && !p->failed,"invalid expert jobs");
         const auto &l=s.layer(block);
         const auto &up=l.at("ffn_up_exps.weight"),&down=l.at("ffn_down_exps.weight");
         need(up.m==down.m,"expert projections differ");
         auto *slot=static_cast<int32_t *>(p->slots->p);
         auto *in=static_cast<float *>(p->in->p);
         for(uint32_t i=0;i<count;i++) {
-            need(jobs[i].slot<up.m,"no such expert here");
+            need(jobs[i].slot<up.m && jobs[i].row<d.max_rows,"invalid expert slot or row");
             slot[i]=int32_t(jobs[i].slot);
             std::copy_n(latent+uint64_t(jobs[i].row)*d.latent,d.latent,in+uint64_t(i)*d.latent);
         }
+        // A partially submitted operation may still reference the pinned buffers.
+        // Only allow another batch after successful submission and completion.
+        p->failed=true;
         const auto q=s.dev->stream;
         p->marks.set(0,q);
         s.launch(mk::exchange_kernel,s.blocks(uint64_t(count)*d.latent),256,static_cast<const int32_t *>(slot),s.ids.as<int32_t>(),count,
@@ -1075,18 +1104,20 @@ MNB_EXPORT int mnb_pool_start_v1(mnb_pool *p,int32_t block,const mnb_pool_job *j
         s.launch(mk::exchange_kernel,s.blocks(uint64_t(count)*d.latent),256,s.ids.as<int32_t>(),s.ids.as<int32_t>(),0u,s.part.f(),static_cast<float *>(p->out->p),count*d.latent);
         p->marks.set(3,q);
         hip(hipEventRecord(p->done,q),"cannot record an event");
-        p->count=count;
         p->busy=true;
+        p->failed=false;
     });
 }
 MNB_EXPORT int mnb_pool_finish_v1(mnb_pool *p,const float **products,mnb_pool_times *t) {
     return on_pool(p,[&](mnb_segment &) {
-        need(p->busy && products,"no expert jobs");
+        need(p->busy && products && !p->failed,"no expert jobs");
+        p->failed=true;
         spin(p->done);
         p->busy=false;
         *products=static_cast<const float *>(p->out->p);
         if(t) *t={};
         if(t && !p->marks.e.empty()) *t={p->marks.between(0,1),p->marks.between(1,2),p->marks.between(2,3)};
+        p->failed=false;
     });
 }
 MNB_EXPORT int mnb_pool_memory_v1(mnb_pool *p,mnb_memory *m) {
@@ -1205,7 +1236,10 @@ int mnb_segment_memory(mnb_segment *s,mnb_memory *m) {
         for(const auto &p: s->places) m->scratch+=p.second.table.bytes;
         if(s->lane) m->scratch+=s->lane->codes.bytes+s->lane->scales.bytes;
         m->host=(s->host?s->host->bytes:0)+(s->split_ids?s->split_ids->bytes:0)+s->observer.host_bytes();
-        if(const auto *e=s->exchange.get()) m->host+=e->ids.bytes+e->latent.bytes+e->numbers.bytes+e->products.bytes;
+        if(s->exchange) {
+            const auto &x=*s->exchange;
+            m->host+=x.ids.bytes+x.latent.bytes+x.numbers.bytes+x.products.bytes;
+        }
     });
 }
 int mnb_segment_check(mnb_segment *s,const mnb_check_args *a) {

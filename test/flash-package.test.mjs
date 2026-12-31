@@ -16,7 +16,7 @@ const sha=data=>createHash('sha256').update(data).digest('hex');
 const decoder='MOENET_FLASH_RESIDENT flashLocalWarmupVersion';
 const llama='moenet_flash_width moenet_flash_end_request';
 const nativeQ8='moenet_flash_draft_width moenet_draft_open moenet_draft_counts moenet_draft_take moenet_draft_close';
-const nanoSplitFiles=['runtime/wan/nano-split.mjs','runtime/wan/nano-split-layout.mjs'];
+const nanoSplitFiles=['runtime/wan/nano-split.mjs','runtime/wan/nano-split-layout.mjs','runtime/wan/expert-pool.mjs'];
 const residentFiles=['docs/resident-experts.md','tools/nano-profile.json','tools/resident-planner.mjs',
   'tools/resident-demand.mjs','runtime/wan/resident-experts.mjs',...nanoSplitFiles];
 const residentImports=['tools/expert-inspect.mjs','tools/expert-profile.mjs','tools/expert-pairs.mjs','tools/expert-stability.mjs'];

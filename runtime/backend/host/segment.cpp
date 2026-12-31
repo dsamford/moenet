@@ -3,7 +3,7 @@
 // backend library instead of llama.cpp.
 #include "flash.hpp"
 #include "library.hpp"
-#include "expert-place.hpp"
+#include "expert-pool.hpp"
 #include "expert-stats.hpp"
 #include "../../wan/segment-context.hpp"
 #include "../../wan/handoff.hpp"
@@ -91,6 +91,7 @@ int list_devices() {
                 devices+=(i?",":"")+std::string("{\"index\":")+std::to_string(i)+",\"name\":"+json_quoted(d.name)+",\"arch\":"+json_quoted(d.arch)+
                     ",\"driver\":"+json_quoted(d.driver)+",\"paths\":[\""+paths+"\"]"+(absent.empty()?"":",\"missingPaths\":["+absent+"]")+",\"deviceId\":"+(known?json_quoted(at):"null")+
                     (nano_split?",\"nanoExpertSplit\":true":"")+
+                    (known && at[0] && mnb::pool_capable(lib)?",\"expertPoolV1\":true":"")+
                     ",\"freeBytes\":"+std::to_string(d.memory_free)+",\"totalBytes\":"+std::to_string(d.memory_total)+"}";
             }
         } catch(const std::exception &e) {error=e.what(); devices.clear();}
@@ -352,6 +353,10 @@ int run(int argc,char **argv) {
     const std::string_view device(argv[2]);
     const std::string want=env("MNB_BACKEND");
     const std::string model=env("MNB_MODEL"),move=env("MNB_HIP_EXPERT_MOVE");
+    const std::string pool=env("MNB_EXPERT_POOL_MOVE");
+    if(!pool.empty())
+        require(move.empty() && !env("MOENET_STRICT_GPU").empty() && mnb::pool_path(want,env("MNB_PATH")) &&
+                layer_files() && env("MOENET_EXPERT_PLACEMENT").empty(),"invalid native expert pool launch");
     const bool flash=model=="mistral-5-flash-mxfp4";
     require(model.empty() || flash,"unknown MNB_MODEL");
     require(move.empty() || (want=="hip" && !env("MOENET_STRICT_GPU").empty()),"expert moves require strict native HIP");
@@ -445,6 +450,14 @@ int run(int argc,char **argv) {
         for(const auto &p: placed) std::fprintf(stderr,"MOENET_EXPERT_PLACED BLOCK %d TO %s %s EXPERTS %zu\n",p.block,p.backend.c_str(),p.pci.c_str(),p.ids.size());
     }
     OpenHelpers helpers; // outlives the segment that calls it
+    std::unique_ptr<mnb::ResidentPool> helper;
+    mnb::PoolMove choice{};
+    if(!pool.empty()) {
+        choice=flash?mnb::pool_move(pool,first,last,mnb::flash_blocks):mnb::pool_move(pool,first,last,routed);
+        require(choice.move.block==(flash?mnb::flash_blocks[part.end-1]:routed[part.end-1]),
+                "expert pool requires the final routed block of the segment");
+        mnb::check_move_weights(choice.move,d,views);
+    }
     mnb::Session s(*lib,index,path.c_str(),cpu?0:threads,cpu?"":env("MNB_OPTIONS"));
     std::fprintf(stderr,"MOENET_GPU_DEVICE %s %s (native %s %d, path %s)\n",argv[2],info.name,lib->backend_name(),index,lib->path(s.dev));
     s.create(d);
@@ -461,6 +474,12 @@ int run(int argc,char **argv) {
         mnb::check_move_devices(split,flash,info,candidate,lib->path(s.dev),owner,pci);
         peer=std::make_unique<mnb::Session>(*lib,split.target,lib->path(s.dev),threads);
         s.ok(lib->bind_experts_v1(s.seg,peer->dev,split.block,uint32_t(split.first)));
+    } else if(!pool.empty()) {
+        split=choice.move;
+        helper=std::make_unique<mnb::ResidentPool>();
+        helper->bind(s,index,choice,d,threads);
+        std::fprintf(stderr,"MOENET_GPU_EXPERT_POOL OWNER %s HELPER %s PATH %s\n",
+                     want.c_str(),choice.backend.c_str(),choice.path.c_str());
     }
     if(!placed.empty()) open_helpers(helpers,placed,*lib,s,index,info,d,threads);
     mnb::ExpertIdentity identity;
@@ -479,12 +498,14 @@ int run(int argc,char **argv) {
                 c.ok(c.lib->pool_tensor_v1(c.pool,&t,p.ids.data(),uint32_t(p.ids.size())));
                 c.payload+=t.bytes/t.m*p.ids.size();
             }
+        if(helper) helper->upload(t);
         s.ok(lib->segment_tensor(s.seg,&t));
     });
     s.ok(lib->segment_finish(s.seg));
-    if(peer) {
+    if(peer || helper) {
         mnb_memory moved{}; moved.struct_size=sizeof(moved);
-        s.ok(lib->expert_memory_v1(s.seg,&moved));
+        if(helper) helper->memory(moved);
+        else s.ok(lib->expert_memory_v1(s.seg,&moved));
         const uint64_t bytes=2ull*(d.experts-split.first)*d.latent*d.expert_width/32*17;
         require(moved.weights==bytes && !moved.state,"incorrect expert partition allocation");
         std::fprintf(stderr,"MOENET_GPU_EXPERT_MOVE BLOCK %d FIRST %d WEIGHTS %llu SCRATCH %llu HOST %llu\n",
@@ -507,8 +528,8 @@ int run(int argc,char **argv) {
         for(const auto &p: placed) away.push_back({p.block,p.backend,p.ids});
         stats=std::make_unique<mnb::ExpertStats>(stats_file,flash?model:"mistral-5-nano-mxfp4",
             lib->backend_name(),info.arch,lib->path(s.dev),index,overlap,
-            peer?split.block:-1,peer?split.first:0,peer?split.target:-1,
-            int(d.max_rollback),env("MNB_EXPERT_FRAMES")=="1",env("MNB_EXPERT_PAIRS")!="0",identity,away);
+            peer||helper?split.block:-1,peer||helper?split.first:0,peer||helper?split.target:-1,
+            int(d.max_rollback),env("MNB_EXPERT_FRAMES")=="1",env("MNB_EXPERT_PAIRS")!="0",identity,choice.backend,away);
     }
     if(stats || overlap) std::fprintf(stderr,"MOENET_GPU_EXPERT_OPTIONS PROFILE %d OVERLAP %d\n",int(bool(stats)),int(overlap));
     if(stats && env("MNB_EXPERT_FRAMES")=="1") std::fprintf(stderr,"MOENET_GPU_EXPERT_FRAMES 1\n");
