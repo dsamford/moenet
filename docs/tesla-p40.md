@@ -81,7 +81,11 @@ admits the card only after a pass.
 - The launcher finds cards through Vulkan. In **TCC mode** on Windows we expect no Vulkan device, so the self-test would run and a moenet
   session would not. Not tried.
 - `sm_61` code cannot run on newer cards. We ran the driver's translation of the same intermediate code (PTX) on an RTX 4090.
-  That tests the source and the compiler's first stage, and not the P40's real instructions, its memory limits, its handling of
-  warps, or its speed.
+  It passed the self-test at small and full size, with the layer shapes of Nano and Flash, on both paths. At full size every printed
+  result equals that of the CUDA 13 library. The warp test found no violation, and errors planted in the source were found. One
+  complete Nano session (10 layers on that card, two Radeon AI PRO R9700s for the rest) gave the same 256 tokens as an earlier
+  session with the CUDA 13 library. For these runs a test build let the library accept a newer card. The released one refuses it.
+- That tests the source and the compiler's first stage. It does not test the P40's real instructions, its memory limits, its
+  handling of warps, or its speed.
 - Volta and Turing cards take the same PTX. That is compiled only. No such card has run it.
 - The card cannot be the coordinator of a Mistral 5 Flash run, only a worker.
