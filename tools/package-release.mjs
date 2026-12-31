@@ -22,7 +22,7 @@ for(const name of ['tools/brief-renderer.mjs','tools/compliant-handover.mjs','to
   'runtime/wan/wan-cost.hpp','runtime/wan/wan-cost.mjs',
   'tools/expert-report.mjs','tools/expert-totals.mjs','docs/expert-coordinator.md',
   'runtime/wan/resident-experts.mjs','tools/resident-planner.mjs','tools/resident-demand.mjs',
-  'runtime/wan/prefill-capacity.mjs','runtime/wan/phase-costs.mjs','runtime/wan/phase-samples.mjs','runtime/wan/automatic-costs.mjs',
+  'runtime/wan/joined-rows.mjs','runtime/wan/prefill-capacity.mjs','runtime/wan/phase-costs.mjs','runtime/wan/phase-samples.mjs','runtime/wan/automatic-costs.mjs',
   'runtime/wan/nano-split.mjs','runtime/wan/nano-split-layout.mjs','runtime/wan/expert-pool.mjs',
   'runtime/wan/flash-pools.mjs', 'runtime/wan/resident-exact.mjs', 'tools/resident-exact.mjs',
   'runtime/wan/hierarchical-placement.mjs',

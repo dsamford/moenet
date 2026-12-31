@@ -53,7 +53,7 @@ const help=[
   '  run without CODE plans over all ready machines: which take part, in which order, and the layers of each. --with CODE forces one in, --without CODE leaves one out, both repeatable.',
   '  --peer-links on --server and on two workers lets those two exchange data directly. A worker that can be reached names --peer-address HOST:PORT, and --peer-listen IP:PORT if it differs. Off by default.',
   '  Every machine beside the coordinator needs layer files and this release for a session of three or more. A machine that would only slow the output stays unused, and the reason is shown.',
-  '  Registered run uses memory-aware prefill with upgraded sites (up to 1024 rows, 64 x 16 or 128 x 8).',
+  '  Registered run uses memory-aware prefill with upgraded sites (up to 128 frames, 1024 joined rows).',
   '  Direct execute and older registered runs default to --pipeline '+defaultGpuPipeline+'. Both default to warm-up and --rows auto.',
   '  Drafting defaults to --draft '+defaultGpuPolicy+' in a seven-slot session, or fixed (3) with older registered workers. Release to change the rollback window.',
   '  Registered runs accept --draft fixed-3 through fixed-7, cost, marginal, history or extend on a seven-slot session.',

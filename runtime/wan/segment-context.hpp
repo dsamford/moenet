@@ -67,19 +67,22 @@ constexpr int min_context = 4096;
 constexpr int max_context = 1 << 20;
 constexpr int max_prompt_bytes = 16 << 20;
 
-// Bound the total prompt window, not the number of decoder contexts.
-// The non-GPU coordinator uses 64-row tiles and retains its 16-frame limit.
-constexpr int prefill_window_rows=1024;
+// Only 16-row frames can be joined by a native worker. A 1024-row join
+// needs room for another 1024 rows in transit. Keep 8-row and CPU windows
+// at their original 128 and 16 frames, respectively.
+constexpr int pipeline_limit(int rows) {
+    return rows==8 || rows==16 ? 128 : rows==64 ? 16 : 0;
+}
 inline int pipeline_depth(const char *value,int rows) {
     if(!value) return 1;
     const std::string_view digits(value);
     const char *end=value+digits.size();
     int depth=0;
     const auto parsed=std::from_chars(value,end,depth);
-    if((rows!=8 && rows!=16 && rows!=64) || parsed.ec!=std::errc{} ||
-       parsed.ptr!=end || value[0]=='0' || depth<1 || depth>prefill_window_rows/rows)
+    if(parsed.ec!=std::errc{} || parsed.ptr!=end || value[0]=='0' ||
+       depth<1 || depth>pipeline_limit(rows))
         // Also identifies a capable decoder executable before model load.
-        throw std::runtime_error("Invalid MOENET_PIPELINE (MOENET_PREFILL_WINDOW_1024)");
+        throw std::runtime_error("Invalid MOENET_PIPELINE (MOENET_PREFILL_WINDOW_2048)");
     return depth;
 }
 

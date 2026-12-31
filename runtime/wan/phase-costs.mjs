@@ -2,6 +2,7 @@
 // reports on disk. Only public whole-layer microsecond vectors can go on
 // the wire, through the normal version and frame checks.
 import {fitsResidentFrame,validResidentUs,validateExpertPlan} from './resident-experts.mjs';
+import {maxJoinedRows} from './lanes.mjs';
 
 const median=xs=>{
   const a=[...xs].sort((a,b)=>a-b),mid=a.length>>1;
@@ -14,6 +15,20 @@ const peerKey=(d,worker=d)=>JSON.stringify([d.site,d.backend,d.arch,d.path,
 const clean=d=>!d.splits.length&&!d.helperOwners.length;
 const positive=x=>Number.isFinite(x)&&x>0;
 
+// Keep wire-frame observations and native execution summaries separate
+// until a consumer needs physical launch timings. 'frames' in the native
+// list is per launch, whereas a pricing point carries total frames served.
+export function phasePoints(d,phase) {
+  if(phase!=='prefill'||!d.executions?.length) return d[phase];
+  return [...d.prefill,...d.executions.map(p=>({
+    rows:p.computeRows,batches:p.executions,frames:p.executions*p.frames,
+    serviceMs:p.runMs,dispatchMs:p.dispatchMs??null,
+    // MOENET_GPU_BATCH includes checks and terminal blocks in runMs.
+    // Never subtract decodeMs or include gathering or queue intervals.
+    workerRun:!Object.hasOwn(p,'dispatchMs')
+  }))];
+}
+
 // Estimate the cost of the final two blocks independently at each width.
 // The strongest control is the same card without the tail. Otherwise use
 // the median of comparable, unsplit workers at this site. Estimate the
@@ -23,14 +38,14 @@ export function phaseRates(sample,prior=()=>undefined,group=peerKey) {
   const observations=[];
   for(const d of sample.devices) {
     if(!clean(d)) continue;
-    for(const phase of ['prefill','generation']) for(const point of d[phase]) {
+    for(const phase of ['prefill','generation']) for(const point of phasePoints(d,phase)) {
       const {rows,serviceMs,batches,dispatchMs}=point;
       if(!positive(serviceMs)||!validResidentUs(micros(serviceMs))) continue;
       const fixedUs=positive(dispatchMs)&&micros(dispatchMs)<micros(serviceMs)?micros(dispatchMs):0;
       const bodyUs=micros(serviceMs)-fixedUs;
       const key=group(d)+'/'+widthKey(phase,rows),rate=bodyUs/d.layers;
       observations.push({d,phase,rows,batches,fixedUs,bodyUs,key,frames:point.frames,
-        nativeOnly:point.frames>point.batches&&dispatchMs==null});
+        nativeOnly:point.frames>point.batches&&dispatchMs==null&&!point.workerRun});
       if(!d.tail&&!d.coordinator&&d.backend&&d.arch) {
         if(!peers.has(key)) peers.set(key,[]);
         peers.get(key).push(rate);
@@ -191,12 +206,27 @@ export function phaseHistory({observe}={}) {
     };
     return {gen:at('generation',scope.verifyRows),prompt:at('prefill',scope.joinRows?0:scope.rows)};
   }
+  // A split can leave the owner or helper processing single frames while
+  // a comparable clean card joins them. Replay only that clean card's
+  // confirmed physical widths, weighted by the exposed card's own launches.
+  // Never transfer the measured throughput of a different mix unchanged.
+  function atWidths(scope,card,widths) {
+    const points=widths.map(({rows})=>recent.get(key(scope,card.binding,card.d,'prefill',rows))?.confirmed);
+    if(!points.length||points.some(p=>!p||p.bundled)) return;
+    const frames=widths.reduce((n,w)=>n+w.frames,0);
+    const mean=k=>Math.round(widths.reduce((n,w,i)=>n+w.batches*points[i][k],0)/frames);
+    const layerUs=mean('layerUs');
+    if(!validResidentUs(layerUs)) return;
+    return {layerUs,fixedUs:mean('fixedUs'),gpuRows:widths.length===1?widths[0].rows:0,
+      ...(points.every(p=>p.tailUs!==undefined)&&{tailUs:mean('tailUs')}),
+      ...(points.some(p=>p.headOnly)&&{headOnly:true})};
+  }
   function record(scope,sites,sample) {
     const roster=sites.flatMap(({id,binding,devices},site)=>devices.map(d=>({id,binding,d,site})));
     if(!sample||roster.length!==sample.devices.length||sample.model!==scope.model||
        sample.profile!==scope.profile||sample.rows!==scope.rows||sample.modelSha256!==scope.digest) return;
     if(scope.joinRows!==undefined&&(!Number.isSafeInteger(scope.joinRows)||scope.joinRows<=scope.rows||
-       scope.joinRows>1024||!Number.isSafeInteger(scope.joinWaitUs??0)||(scope.joinWaitUs??0)<0||
+       scope.joinRows>maxJoinedRows||!Number.isSafeInteger(scope.joinWaitUs??0)||(scope.joinWaitUs??0)<0||
        scope.joinPolicy!==undefined&&typeof scope.joinPolicy!=='string')) return;
     for(const [i,{d,site}] of roster.entries()) {
       const v=sample.devices[i],w=d.worker;
@@ -204,10 +234,14 @@ export function phaseHistory({observe}={}) {
          ['backend','arch','path'].some(k=>w[k]&&w[k]!==v[k])||
          (v.experts&&w.experts&&v.experts!==w.experts)||
          (v.librarySha256&&w.sha256?.library&&v.librarySha256!==w.sha256.library)) return;
-      if(v.frameRows!==undefined&&(!scope.joinRows||v.frameRows!==scope.rows)) return;
-      for(const p of v.prefill) if(p.frames!==undefined||p.rows>scope.rows) {
-        if(!scope.joinRows||!Number.isSafeInteger(p.rows)||p.rows<scope.rows||p.rows>scope.joinRows||
-           !Number.isSafeInteger(p.batches)||p.batches<1||p.frames!==p.batches*Math.ceil(p.rows/scope.rows)) return;
+      if(v.prefill.some(p=>p.rows!==scope.rows||p.frames!==undefined)) return;
+      const widths=new Set();
+      for(const p of v.executions??[]) {
+        if(!scope.joinRows||p.phase!=='prefill'||p.rows!==scope.rows||widths.has(p.computeRows)||
+           !Number.isSafeInteger(p.computeRows)||p.computeRows<=scope.rows||p.computeRows>scope.joinRows||
+           !Number.isSafeInteger(p.executions)||p.executions<1||p.frames!==Math.ceil(p.computeRows/scope.rows)||
+           !positive(p.runMs)||!validResidentUs(micros(p.runMs))) return;
+        widths.add(p.computeRows);
       }
     }
     // Split-specific measurements use the same validated device binding.
@@ -219,9 +253,14 @@ export function phaseHistory({observe}={}) {
       // Retain only the identity of a consistently split-exposed slot,
       // never any of its timings as a whole-layer estimate.
       const exposed=clean(sample.devices[i])?false:phaseIdentity(scope,binding??id,d);
-      const eligible=!observed.has(k)||observed.get(k)===exposed;
+      const eligible=!observed.has(k)||observed.get(k).eligible===exposed;
+      // Counts only, no timings or expert identities from a split. A
+      // missing or short mix cannot qualify for an unobserved estimate.
+      const points=scope.joinRows&&exposed&&phasePoints(sample.devices[i],'prefill');
+      const widths=points&&(points.reduce((s,p)=>s+p.batches,0)<8?[]:
+        points.map(p=>({rows:p.rows,batches:p.batches,frames:p.frames??p.batches})));
       observed.delete(k);
-      observed.set(k,eligible&&exposed);
+      observed.set(k,{eligible:eligible&&exposed,widths});
       if(observed.size>4096) observed.delete(observed.keys().next().value);
     }
     const rowKey=(i,phase,rows)=>key(scope,roster[i].binding??roster[i].id,roster[i].d,phase,rows);
@@ -262,23 +301,27 @@ export function phaseHistory({observe}={}) {
   function prices(scope,sites,{single,head=true,fixed=true,partial=false,allowExposed=false,extras}={}) {
     const cards=[],n=scope.model==='nano'?28:36,roster=[],measured=[],standby=[];
     for(const {id:site,devices,tail=true,binding} of sites) for(const d of devices) {
-      const card={d,site,tail,...lookup(scope,binding??site,d)};
+      const card={d,site,tail,binding:binding??site,...lookup(scope,binding??site,d)};
+      const seen=observed.get(slot(scope,card.binding,d));
+      if(seen?.widths&&card.prompt) card.prompt=atWidths(scope,card,seen.widths);
       if(card.gen&&card.prompt) measured.push(card);
       else {
         // Legacy workers need a measured layer count to amortize dispatch.
         if(partial!==true||!fixed||card.gen||card.prompt) return;
-        const seen=observed.get(slot(scope,binding??site,d));
         if(seen!==undefined) {
-          if(allowExposed!==true||seen!==phaseIdentity(scope,binding??site,d)) return;
+          if(allowExposed!==true||seen.eligible!==phaseIdentity(scope,card.binding,d)) return;
           card.exposed=true;
-          card.binding=binding??site;
+          card.widths=seen.widths;
         }
         standby.push(card);
       }
       roster.push(card);
     }
     for(const card of standby) {
-      if(!estimateStandby(scope,card,measured)) return;
+      const controls=card.widths?measured.filter(r=>r.site===card.site)
+        .map(r=>({...r,prompt:atWidths(scope,r,card.widths)})).filter(r=>r.prompt):measured;
+      if(!estimateStandby(scope,card,controls)) return;
+      if(card.widths) card.prompt.gpuRows=card.widths.length===1?card.widths[0].rows:0;
       if(card.exposed&&extras) for(const phase of ['gen','prompt']) {
         const extra=extras(card.binding,card.d,phase);
         for(const key of ['tailUs','fixedUs']) {

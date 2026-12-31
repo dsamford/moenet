@@ -865,7 +865,7 @@ int main(int argc,char **argv) {
                  <<",\"returnHead\":"<<(return_head?"true":"false")
                  <<",\"gpuGuard\":"<<(strict?1:0)
                  <<",\"pipeline\":"<<depth
-                 <<",\"prefillWindowRows\":"<<moenet_native::prefill_window_rows
+                 <<",\"prefillWindowRows\":"<<tile*moenet_native::pipeline_limit(tile)
                  <<",\"batchRows\":"<<cp.n_batch
                  <<",\"warmup\":"<<(warmup?"true":"false")
                  <<",\"warmupMs\":"<<warm_ms

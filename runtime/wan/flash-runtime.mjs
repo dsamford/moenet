@@ -22,6 +22,7 @@ import {checkFiles,hashThreads} from './flash-hash.mjs';
 import {clock,hopTracing} from './flash-hops.mjs';
 import {echo,handoffMode,handoffStdio,Neighbours,receives,sends,startFrame} from './handoff.mjs';
 import {reader} from './transport.mjs';
+import {orderedReader} from './lanes.mjs';
 import {nativeWindow} from './prefill-capacity.mjs';
 import {closeSegment,expertConfirmation,expertEnvironment,gpuTimingEnabled,nativeEnvironment} from './gpu-env.mjs';
 import {hipHelpers,hipView,ownCards} from './hip-view.mjs';
@@ -188,7 +189,9 @@ export function flashStageSpec(plan,session,d,workers,manifest,dir,threads=2,ava
   const env={...nativeEnvironment(w.id),...nativeVariables(w),...expertEnvironment(w,poolSource(w,mixed),undefined,session.manifestSha256),
     MNB_MODEL:flashId,MOENET_CONTEXT:String(session.context),
     MOENET_LAYER_FILES:'1',MOENET_CHAIN:'1',MOENET_COMPACT:'1',MOENET_GPU_ROWS:String(session.rows),
-    ...nativeWindow({rows:session.rows,depth:session.pipeline,prefill:session.prefill,slackBytes}),
+    ...nativeWindow({rows:session.rows,depth:session.pipeline,prefill:session.prefill,slackBytes,
+      worker:w,split:!!(d.ipcBytes||process.env.MOENET_EXPERT_PLACEMENT||
+        plan.expertMoves?.some(m=>m.from===d.id||m.to===d.id)),rowBytes:flashCodec.wireSize(1,false,'float32')-16}),
     ...(exact?.env??flashMoveEnv(plan,d.id,workers))};
   // Experiment: a list may choose which experts this machine's approved moves carry.
   // It changes neither the block, their number nor the card.
@@ -311,14 +314,14 @@ export async function openStage(bin,spec,session,d,move,signal,onExit,handoff) {
   // This side's copy of the bell. It belongs to the next worker.
   const bell=handoff?.send?child.stdio[6]:undefined;
   bell?.on('error',()=>{});
-  const read=reader(child.stdout,true);
+  const read=reader(child.stdout,true),queued=orderedReader(read);
   const opened=Promise.withResolvers();
   const expert=expertConfirmation(env,child.stdin);
   const exited=new Promise(resolve=>child.once('close',resolve));
   child.on('error',e=>{diag+=e.message;});
   child.stdin.on('error',()=>{});
   const evidence=[],allocated=Promise.withResolvers();
-  let diag='',memory,can=0;
+  let diag='',memory,can=0,joining=false;
   // Every session counts its frames from 1, but the native worker wants numbers that
   // rise as long as it runs. It resets its state at position 0, where each one starts.
   let base=0,last=0,observe,source,hops;
@@ -331,12 +334,14 @@ export async function openStage(bin,spec,session,d,move,signal,onExit,handoff) {
   const replySize=rows=>next&&!check?16:full(rows);
   createInterface({input:child.stderr,crlfDelay:Infinity}).on('line',line=>{
     expert?.observe(line);
-    const timed=/^(MOENET_GPU_(?:SEGMENT|JOIN)) (\d+)( .*)$/.exec(line);
+    const timed=/^(MOENET_GPU_(?:SEGMENT|BATCH|JOIN)) (\d+)( .*)$/.exec(line);
     if(timed) {
       // A line can arrive after the session it belongs to.
       if(Number(timed[2])>base) observe?.(timed[1]+' '+(Number(timed[2])-base)+timed[3]);
       return;
     }
+    if(env.MOENET_GPU_JOIN_ROWS&&/^MOENET_GPU_JOIN_ROWS (32|64|128|256|512|1024)$/.test(line))
+      joining=Number(line.split(' ')[1])<=Number(env.MOENET_GPU_JOIN_ROWS);
     if(line.startsWith('MOENET_GPU_HOP ')) {hops?.line(d.id,line);return;}
     if(/^MOENET_GPU_(SHADERS|GRAPH) /.test(line)) observe?.(line);
     if(line.startsWith('MOENET_GPU_DEVICE ')) opened.resolve(line);
@@ -380,6 +385,7 @@ export async function openStage(bin,spec,session,d,move,signal,onExit,handoff) {
     canMark:expert?.framesEnabled===true,
     canReceive:Boolean(can&receives),canSend:Boolean(can&sends),
     // The reply is only a header: the batch itself went to the next worker.
+    get joining() {return joining&&!taking;},
     get handsOn() {return next!==undefined&&!check;},
     // Once, before the first batch.
     async join(receive,to,compare) {
@@ -430,8 +436,8 @@ export async function openStage(bin,spec,session,d,move,signal,onExit,handoff) {
         child.stdin.cork();
         const sent=Promise.all([send(child.stdin,head),send(child.stdin,frame.subarray(16))]);
         child.stdin.uncork();
-        await sent;
-        out=await read(replySize(rows));
+        if(joining) out=await queued(sent,replySize(rows));
+        else {await sent;out=await read(replySize(rows));}
       }
       if(times) {
         Object.assign(times,{seq:number,reply:clock()});
@@ -654,7 +660,7 @@ export function turn(stages,broken,observed) {
   let over=false;
   observeStages(stages,observed);
   return {
-    stages:stages.map(s=>({id:s.id,handsOn:s.handsOn,async forward(frame,info) {
+    stages:stages.map(s=>({id:s.id,handsOn:s.handsOn,joining:s.joining,async forward(frame,info) {
       if(over) throw Error('The Flash session is over');
       broken.signal.throwIfAborted();
       const job=s.forward(frame,info);

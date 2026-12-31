@@ -12,7 +12,7 @@ import {listenChain,dialChain} from './chain-tls.mjs';
 import {digest,validateLayout} from './layout.mjs';
 import {heartbeat} from './heartbeat.mjs';
 import {header,finishLedger,replySize,segmentRowBytes} from './network.mjs';
-import {lanes,legacyPipeline,pipelineDepth} from './lanes.mjs';
+import {lanes,legacyPipeline,pipelineDepth,stageLane} from './lanes.mjs';
 import {siteRelay} from './site-relay.mjs';
 import {defaultRows,gpuDraftWindow} from './context.mjs';
 import {limit,send} from './peer.mjs';
@@ -104,6 +104,7 @@ async function localWorkers(manifest,site,dir,box,open,recorder,expertWarmup,cha
           // figure from the route, or infer one from a different local GPU.
           const match=Array.isArray(admitted)?admitted.filter(g=>g.id===owner.device&&g.worker===owner.index):[];
           more.prefill=1;
+          more.splitActive=!!site.nanoSplits?.size;
           more.depth=channel.pipeline??owner.depth??1;
           more.slackBytes=match.length===1?match[0].slackBytes:0;
         }
@@ -135,7 +136,7 @@ async function localWorkers(manifest,site,dir,box,open,recorder,expertWarmup,cha
     // One queue per GPU, so a second local GPU can serve the previous frame
     // while the first computes the next one. Order is the same on each.
     pipeline(flow) {
-      const queues=workers.map(()=>flow.lane());
+      const queues=workers.map(w=>stageLane(flow,w.joining===true));
       return (frame,onStart,trace)=>{
         let result=Promise.resolve(frame);
         for(const [i,worker] of workers.entries()) {
@@ -160,7 +161,7 @@ async function localWorkers(manifest,site,dir,box,open,recorder,expertWarmup,cha
             ended[i]=end;
             trace.ready=end;
             return output;
-          });
+          },frame.length===16+16*segmentRowBytes);
         }
         return result;
       };

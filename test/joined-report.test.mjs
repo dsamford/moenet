@@ -33,6 +33,8 @@ for(const profile of ['mxfp4','flash-mxfp4']) test(profile+' retains joins per l
   const other=readPart(packPart(source),1);
   assert.deepEqual(other,source);
   const c=other.batches.columns;
+  assert.equal(c.join0QueuedMs,undefined);
+  assert.equal(c.join0Invalid,undefined);
   assert.deepEqual(c.join0Seq,[21,21,23,23,null]);
   assert.deepEqual(c.join0Rows,[16,16,12,12,null]);
   assert.deepEqual(c.join0Ms,[2.6,2.6,2.4,2.4,null]);
@@ -62,6 +64,7 @@ for(const profile of ['mxfp4','flash-mxfp4']) test(profile+' retains joins per l
 test('legacy sessions emit no join columns, and cannot carry old joins into a later request',()=>{
   const rec=recorder('flash-mxfp4',1,false);
   rec.line(3,'MOENET_GPU_JOIN 21 2 16 2.6 3.1 0.5');
+  rec.line(3,'MOENET_GPU_BATCH 23 2 12 3.1 2.6 0.5 1.5');
   frames(rec);
   assert.doesNotMatch(JSON.stringify(rec.finish('ok')),/join\d/);
   rec.joinedBatches=true;
@@ -113,6 +116,8 @@ test('bad markers are ignored and unknown service and wait stay absent measureme
   const c=rec.finish('ok').batches.columns;
   assert.equal(c.join0Seq,undefined);
   assert.deepEqual(c.join1ServiceMs,Array(5).fill(null));
+  assert.deepEqual(c.join0Invalid,[1,null,null,null,null]);
+  assert.equal(c.join1Invalid,undefined);
   assert.deepEqual(c.join1WaitMs,Array(5).fill(null));
   assert.deepEqual(c.join1Ms,[3.4,3.4,3.4,null,null]);
 });
@@ -126,10 +131,93 @@ test('wire frames, pipeline depth and joined rows have separate bounds',()=>{
   for(let seq=1;seq<=128;seq++) rec.batch({seq,pos:(seq-1)*8,rows:8,inFlight:128,at:seq});
   const part=rec.finish('ok');
   assert.deepEqual(part.batches.columns.join0Rows,Array(128).fill(1024));
-  for(const options of [{pipeline:129,rows:8},{pipeline:65,rows:16}])
+  for(const options of [{pipeline:129,rows:8},{pipeline:129,rows:16}])
     assert.throws(()=>checkPart({...part,options}),/Invalid run report/);
   part.batches.columns.inFlight[0]=129;
   assert.deepEqual(checkPart(part).dropped,[{table:'batches',column:'inFlight'}]);
+});
+
+test('the 2048-row queue accommodates two 1024-row GPU executions and rejects a join beyond GPU capacity',()=>{
+  const rec=new RunRecorder({joinedBatches:true});
+  rec.gpu(0,{device:'Vulkan0',layers:1});
+  rec.set({pipeline:128,rows:16,promptTokens:2048});
+  rec.begin();
+  for(const first of [1,65]) rec.line(0,'MOENET_GPU_BATCH '+first+' 64 1024 80.5 70 0.1 9');
+  for(let seq=1;seq<=128;seq++) rec.batch({seq,pos:(seq-1)*16,rows:16,inFlight:128,at:seq});
+  const part=rec.finish('ok');
+  const c=part.batches.columns;
+  assert.deepEqual(c.join0Rows,Array(128).fill(1024));
+  assert.deepEqual(c.join0Seq,Array(128).fill(1).fill(65,64));
+  const summary=combineParts([part]).summary.workers[0].prompt.joined;
+  assert.deepEqual(summary.map(g=>[g.rows,g.groups,g.serviceMs.p50,g.gpuMs.p50,g.waitMs.p50,g.queuedMs.p50]),
+    [[1024,2,80.5,70,.1,9]]);
+  c.join0Rows.fill(2048);
+  c.join0Seq.fill(1);
+  assert.equal(checkPart(part).batches.columns.join0Seq,undefined);
+});
+
+for(const profile of ['mxfp4','flash-mxfp4']) test(profile+' BATCH uses service and decode in the emitted order, outside of queue time',()=>{
+  const rec=recorder(profile);
+  rec.set({rows:16,...(profile==='mxfp4'&&{promptTokens:48})});
+  rec.line(3,'MOENET_GPU_BATCH 41 2 32 9.5 8.25 0.75 3');
+  rec.line(3,'MOENET_GPU_BATCH 43 1 16 5.000 4.000 0.000 0.500');
+  rec.line(3,'MOENET_GPU_BATCH 44 1 4 2.000 1.900 0.000 0.000');
+  for(const [seq,pos,rows,ms] of [[41,0,16,4.75],[42,16,16,4.75],[43,32,16,5],[44,48,4,2]]) {
+    rec.line(3,'MOENET_GPU_SEGMENT '+[seq,pos,rows,ms].join(' '));
+    rec.batch({seq,pos,rows,at:seq,workers:[{index:3,serviceMs:80}]});
+  }
+  const source=rec.finish('ok');
+  const part=readPart(packPart(source),1);
+  assert.deepEqual(part,source);
+  const c=part.batches.columns;
+  assert.deepEqual(c.gpu0Ms,[4.75,4.75,5,2]);
+  assert.deepEqual(c.service0Ms,[80,80,80,80]);
+  assert.deepEqual(c.join0Seq,[41,41,43,null]);
+  assert.deepEqual(c.join0Rows,[32,32,16,null]);
+  assert.deepEqual(c.join0Ms,[8.25,8.25,4,null]);
+  assert.deepEqual(c.join0ServiceMs,[9.5,9.5,5,null]);
+  assert.deepEqual(c.join0WaitMs,[.75,.75,0,null]);
+  assert.deepEqual(c.join0QueuedMs,[3,3,.5,null]);
+  assert.equal(c.join0Invalid,undefined);
+  const report=readReport(JSON.stringify(combineParts([part],[{site:0,reason:'pending'}])));
+  assert.deepEqual(report.summary.workers[0].prompt.joined.map(j=>[j.rows,j.groups,j.queuedMs.p50]),
+    [[16,1,.5],[32,1,3]]);
+  assert.match(render(report),/W3\s+32\s+1\s+9\.5 \/ 9\.5\s+8\.3 \/ 8\.3\s+0\.8 \/ 0\.8\s+3\.0 \/ 3\.0/);
+  const bad=structuredClone(part);
+  bad.batches.columns.join0QueuedMs[0]=.1;
+  const invalid=readPart(packPart(bad),1).batches.columns;
+  assert.deepEqual(invalid.join0Seq,[null,null,43,null]);
+  assert.deepEqual(invalid.join0Invalid,[1,null,null,null]);
+  assert.deepEqual(invalid.service0Ms,c.service0Ms);
+});
+
+test('lab execution columns with times on the first frame survive echo and disk import',()=>{
+  const rec=recorder('mxfp4');
+  rec.set({rows:16,promptTokens:48});
+  for(const [seq,pos] of [[41,0],[42,16],[43,32]]) rec.batch({seq,pos,rows:16,at:seq});
+  const other=rec.finish('ok');
+  const lab={execution0:[41,41,null],frames0:[2,2,null],computeRows0:[32,32,null],
+    execution0Ms:[9.5,null,null],decode0Ms:[8.25,null,null],gather0Ms:[.75,null,null],backlog0Ms:[3,null,null]};
+  Object.assign(other.batches.columns,lab);
+  const main=recorder('mxfp4',0).finish('ok');
+  const {parts}=readParts(packParts([main,readPart(packPart(other),1)]),other);
+  const saved=combineParts([main,other]);
+  for(const p of [parts[1],readReport(JSON.stringify(saved)).sites[1]]) {
+    const c=p.batches.columns;
+    for(const [key,array] of Object.entries(lab)) assert.deepEqual(c[key],array);
+    assert.deepEqual(c.join0Ms,[8.25,8.25,null]);
+    assert.deepEqual(c.join0ServiceMs,[9.5,9.5,null]);
+    assert.deepEqual(c.join0QueuedMs,[3,3,null]);
+  }
+  for(const change of [{frames0:[3,3,null]},{decode0Ms:[8.25,8.25,null]},{execution0Ms:['bad',null,null]}]) {
+    const bad=structuredClone(other);
+    Object.assign(bad.batches.columns,change);
+    const c=checkPart(bad).batches.columns;
+    assert.equal(c.join0Seq,undefined);
+    assert.equal(c.execution0,undefined);
+    assert.deepEqual(c.join0Invalid,[1,null,null]);
+    assert.deepEqual(c.seq,[41,42,43]);
+  }
 });
 
 test('a long prompt drops joins across omitted frames and keeps later joins',()=>{

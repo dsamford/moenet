@@ -66,13 +66,14 @@ function workerTimes(batches,k) {
         unchangedMs:of(list.filter(b=>b.changed===false),'gpu'),changedMs:of(list.filter(b=>b.changed),'gpu')}))};
   };
   const promptFrames=batches.filter(b=>!b.output),prompt=phase(promptFrames);
-  // A join spans multiple wire frames. Count it once, at its first frame.
+  // Count a native execution once, even when it spans several wire frames.
   // A remote Flash report may learn the prompt boundary only at this point.
   const key='join'+k,last=promptFrames.at(-1);
   const heads=promptFrames.filter(b=>b[key+'Seq']===b.seq&&b.pos+b[key+'Rows']<=last.pos+last.rows);
   if(heads.length) prompt.joined=[...group(heads,b=>b[key+'Rows'])].sort(([a],[b])=>a-b)
     .map(([rows,list])=>({rows,groups:list.length,gpuMs:spread(list.map(b=>b[key+'Ms'])),
-      serviceMs:spread(list.map(b=>b[key+'ServiceMs'])),waitMs:spread(list.map(b=>b[key+'WaitMs']))}));
+      serviceMs:spread(list.map(b=>b[key+'ServiceMs'])),waitMs:spread(list.map(b=>b[key+'WaitMs'])),
+      queuedMs:spread(list.map(b=>b[key+'QueuedMs']))}));
   return {prompt,output:phase(batches.filter(b=>b.output))};
 }
 
@@ -343,7 +344,7 @@ export function promptLayerSample(report) {
     }
     for(const [k,g] of part.gpus.entries()) {
       // Only the phase-aware observer knows how to price combined batches.
-      if(c['join'+k+'Seq']) return;
+      if(c['join'+k+'Seq']||c['join'+k+'Invalid']) return;
       const values=c['service'+k+'Ms']?.slice(0,count);
       if(g.index!==devices.length||!Number.isSafeInteger(g.layers)||g.layers<1||values?.length!==count||
          !values.every(x=>Number.isFinite(x)&&x>0&&x<600000)) return;
@@ -572,8 +573,10 @@ export function render(report) {
     out.push('GPU workers, '+(length===null?'prompt and output':phase)+', ms per batch (median / p95)',...columns([['','GPU','pipe','queue','idle before','busy'],
       ...w.map(x=>['W'+x.index,pair(x[phase].gpuMs),pair(x[phase].pipeMs,2),pair(x[phase].queueMs,2),pair(x[phase].idleMs),f(x[phase].busyPercent,0)+'%'])]));
     if(phase==='prompt'&&w.some(x=>x.prompt.joined))
-      out.push('Joined prompt batches, ms per group (median / p95)',...columns([['','rows','groups','GPU','service','join wait'],
-        ...w.flatMap(x=>(x.prompt.joined??[]).map(j=>['W'+x.index,j.rows,j.groups,pair(j.gpuMs),pair(j.serviceMs),pair(j.waitMs)]))]));
+      out.push('Joined prompt batches and single-frame runs, ms per execution (median / p95)',
+        ...columns([['','rows','runs','service','decode','wait','queued incl. wait'],
+          ...w.flatMap(x=>(x.prompt.joined??[]).map(j=>['W'+x.index,j.rows,j.groups,pair(j.serviceMs),
+            pair(j.gpuMs),pair(j.waitMs),pair(j.queuedMs)]))]));
     if(phase==='output') out.push('GPU ms by row count (same as before | changed)',...columns([['rows',...w.map(x=>'W'+x.index)],
       ...[...new Set(w.flatMap(x=>x.output.byRows.map(b=>b.rows)))].sort((a,b)=>a-b).map(rows=>[rows,...w.map(x=>{
         const b=x.output.byRows.find(y=>y.rows===rows);

@@ -2,7 +2,7 @@
 // are local policy. No commands, paths or model data arrive in the handshake.
 import {createHash,randomBytes} from 'node:crypto';
 import {batchRows,contextSize,gpuDraftWindow} from './context.mjs';
-import {lanes,pipelineDepth,maxPipeline} from './lanes.mjs';
+import {lanes,pipelineDepth,maxPipeline,stageLane} from './lanes.mjs';
 import {siteRelay} from './site-relay.mjs';
 import {maxBoxes} from './layer-files.mjs';
 import {linkFormat,openHeader} from './link-format.mjs';
@@ -253,7 +253,7 @@ export async function serveFlashHop(session,index,links,stages,{pipe,timeout=600
     return relay(output,{submit,collect,direct:i=>peers[i].direct});
   }
   const local=stages.map((stage,i)=>{
-    const run=queues.lane();
+    const run=stageLane(queues,session.prefill===1&&stage.joining===true);
     return (previous,info,trace)=>run(async()=>{
       const frame=await previous;
       const expected=Buffer.from(frame.subarray(0,16));
@@ -280,7 +280,7 @@ export async function serveFlashHop(session,index,links,stages,{pipe,timeout=600
       if(!i) trace.begun=start;
       trace.ready=stageEnd[i]=end;
       return result;
-    });
+    },info.rows===16);
   });
   try {
     if(session.relay&&(index===0?(up||down||peers.length!==session.sites.length-1):(!up||peers.length)))

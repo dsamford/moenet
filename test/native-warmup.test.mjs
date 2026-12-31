@@ -265,12 +265,13 @@ int main() {
     // window before consuming the first reply, then drain in order.
     for(int tile:{8,16}) {
         Split split;
-        split.depth=pipeline_depth(tile==8?"128":"64",tile);
+        split.depth=pipeline_depth("128",tile);
+        const int window=tile*128;
         tokens xs(tile,1);
-        for(int i=0;i<1024;i+=tile) split.submit(xs,i);
+        for(int i=0;i<window;i+=tile) split.submit(xs,i);
         assert(split.pending.size()==size_t(split.depth) && sent.size()==split.pending.size());
-        try {split.submit(xs,1024); assert(false);} catch(const std::runtime_error&) {}
-        for(int i=0;i<1024;i+=tile) {
+        try {split.submit(xs,window); assert(false);} catch(const std::runtime_error&) {}
+        for(int i=0;i<window;i+=tile) {
             split.collect(i,tile);
             assert(moenet_captured());
         }
@@ -289,7 +290,8 @@ test('native prefill depth uses logical GPU rows and retains the CPU tile limit'
 using namespace moenet_native;
 int main() {
     for(int tile:{8,16,64}) {
-        const int limit=1024/tile;
+        const int limit=tile==64?16:128;
+        assert(pipeline_limit(tile)==limit);
         assert(pipeline_depth(nullptr,tile)==1);
         for(int n=1;n<=limit;++n)
             assert(pipeline_depth(std::to_string(n).c_str(),tile)==n);

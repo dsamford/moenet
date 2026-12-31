@@ -4,6 +4,7 @@
 import {flashRouted} from './flash-model.mjs';
 import {routed} from './network.mjs';
 import {spread} from './run-report.mjs';
+import {maxJoinedRows} from './lanes.mjs';
 
 const positive=n=>Number.isSafeInteger(n)&&n>0;
 const timed=n=>Number.isFinite(n)&&n>0&&n<600000;
@@ -42,9 +43,12 @@ function windows(main,rows,promptTokens,minBatches) {
 
 // Joined timings repeat on every wire frame of one native invocation.
 // Check the entire sequence (including discarded drafts) before sampling.
-// A join may end on the short last prompt frame but never in generation.
+// Native BATCH lines also cover invocations that consumed just one
+// frame. Only the decoder knows where the prompt ends on a Flash route.
 function joins(c,slot,prompt) {
   const fields=['Seq','Rows','Ms','ServiceMs','WaitMs'].map(k=>c['join'+slot+k]);
+  const queued=c['join'+slot+'QueuedMs'];
+  if(queued!==undefined) fields.push(queued);
   if(fields.every(a=>a===undefined)) return [];
   if(fields.some(a=>!Array.isArray(a)||a.length!==c.seq.length)) return;
   const [seq,rows,gpu,service,wait]=fields,groups=[];
@@ -54,37 +58,48 @@ function joins(c,slot,prompt) {
       i++;
       continue;
     }
-    if(seq[i]!==c.seq[i]||!positive(rows[i])||rows[i]>1024||!timed(gpu[i])||
-       service[i]!==null&&!timed(service[i])||wait[i]!==null&&wait[i]!==0&&!timed(wait[i])) return;
+    const batch=queued?.[i]!=null;
+    if(seq[i]!==c.seq[i]||!positive(rows[i])||rows[i]>maxJoinedRows||!timed(gpu[i])||
+       service[i]!==null&&!timed(service[i])||wait[i]!==null&&wait[i]!==0&&!timed(wait[i])||
+       batch&&(!timed(service[i])||wait[i]===null||queued[i]<wait[i]||queued[i]!==0&&!timed(queued[i]))) return;
     let end=i+1,n=c.rows[i];
     while(end<seq.length&&seq[end]===seq[i]) {
       if(fields.some(a=>a[i]!==a[end])) return;
       n+=c.rows[end++];
     }
-    if(end>prompt||end-i<2||end-i>128||n!==rows[i]) return;
-    groups.push({i,end,rows:n,native:gpu[i],service:service[i]});
+    if(n!==rows[i]||end-i>128||end-i===1&&!batch||end-i>1&&end>prompt) return;
+    if(i<prompt&&(end-i>1||c.rows[i]===c.rows[0]))
+      groups.push({i,end,rows:n,native:gpu[i],service:service[i],wait:wait[i],queued:queued?.[i]});
     i=end;
   }
   return groups;
 }
 
-function joinedPrefill(device,joined,indices,service,gpu,shared,minBatches) {
+function joinedPrefill(device,joined,indices,service,gpu,shared,minBatches,frameRows) {
   const byWidth=new Map();
-  const add=(rows,frames,native,ms)=>{
+  const add=(rows,frames,native,ms,marker)=>{
     if(!byWidth.has(rows)) byWidth.set(rows,[]);
-    byWidth.get(rows).push({frames,native,ms});
+    byWidth.get(rows).push({frames,native,ms,marker});
   };
   // Include unjoined full frames at their own GPU width. Ignore ordinary
   // per-frame times inside a join, which may include a queue or a wait.
   let j=0;
   for(const i of indices) {
-    if(i<joined[j-1]?.end) continue;
+    if(j&&i<joined[j-1].end) continue;
     if(i===joined[j]?.i) {
       const g=joined[j++];
-      add(g.rows,g.end-i,g.native,g.service);
+      if(g.end-i>1) {
+        add(g.rows,g.end-i,g.native,g.service,g);
+        continue;
+      }
+      // BATCH run time includes the checks and the final output blocks.
+      // The backend's decode interval alone excludes this extra work.
+      // The JS request may already have been waiting in this worker's
+      // pipe. Its elapsed time is not an independent dispatch sample.
+      add(frameRows,1,g.service,null,g);
     } else {
       if(!timed(service[i])||shared&&!timed(gpu?.[i])) return false;
-      add(device.frameRows,1,gpu?.[i],service[i]);
+      add(frameRows,1,gpu?.[i],service[i]);
     }
   }
   if(j!==joined.length) return false;
@@ -95,25 +110,38 @@ function joinedPrefill(device,joined,indices,service,gpu,shared,minBatches) {
   for(const [rows,a] of widths) {
     const native=a.every(p=>timed(p.native));
     const paired=native&&a.every(p=>p.ms!==null);
-    const elapsed=a.map(p=>p.ms===null?p.native:
-      (shared||p.frames>1)?Math.max(p.ms,p.native):p.ms);
-    device.prefill.push({rows,batches:a.length,frames:a.reduce((n,p)=>n+p.frames,0),
-      serviceMs:spread(elapsed).p50,
-      dispatchMs:paired?spread(elapsed.map((ms,i)=>Math.max(0,ms-a[i].native))).p50:null,
-      gpuMs:native?spread(a.map(p=>p.native)).p50:null});
+    const elapsed=a.map(p=>p.ms===null?p.native:timed(p.native)?Math.max(p.ms,p.native):p.ms);
+    const dispatchMs=paired?spread(elapsed.map((ms,i)=>Math.max(0,ms-a[i].native))).p50:null;
+    const serviceMs=spread(elapsed).p50,gpuMs=native?spread(a.map(p=>p.native)).p50:null;
+    if(rows===frameRows) {
+      device.prefill.push({rows,batches:a.length,serviceMs,dispatchMs,gpuMs,
+        ...(a.some(p=>p.marker)&&{workerRun:true})});
+      continue;
+    }
+    // Keep actual invocations separate from timings at the frame width.
+    // BATCH's run minus decode includes tail work. Only the older JOIN
+    // format measured an enclosing pipe service and paired dispatch.
+    const middle=field=>a.every(p=>Number.isFinite(p.marker[field]))?spread(a.map(p=>p.marker[field])).p50:null;
+    (device.executions??=[]).push({phase:'prefill',rows:frameRows,computeRows:rows,
+      frames:a[0].frames,executions:a.length,runMs:serviceMs,decodeMs:gpuMs,
+      gatherMs:middle('wait'),backlogMs:middle('queued'),
+      ...(a.every(p=>p.marker.queued==null)&&{dispatchMs})});
   }
   return true;
 }
 
 function measure(device,columns,slot,groups,shared,prompt,minBatches) {
   const service=columns['service'+slot+'Ms'],gpu=columns['gpu'+slot+'Ms'];
-  const joined=joins(columns,slot,prompt);
+  // Malformed optional markers can leave plausible SEGMENT times, which
+  // are only fractions of a larger execution. Do not learn those frames.
+  const invalid=columns['join'+slot+'Invalid']!==undefined;
+  const joined=invalid?[]:joins(columns,slot,prompt);
   if(!joined||!Array.isArray(service)||service.length!==columns.seq.length||
      (gpu&&(!Array.isArray(gpu)||gpu.length!==service.length))) return false;
   for(const [phase,rows,indices] of groups) {
+    if(phase==='prefill'&&invalid) continue;
     if(phase==='prefill'&&joined.length) {
-      device.frameRows=rows;
-      if(!joinedPrefill(device,joined,indices,service,gpu,shared,minBatches)) return false;
+      if(!joinedPrefill(device,joined,indices,service,gpu,shared,minBatches,rows)) return false;
       continue;
     }
     const native=indices.map(i=>gpu?.[i]);
@@ -123,7 +151,7 @@ function measure(device,columns,slot,groups,shared,prompt,minBatches) {
     // the cost of the work. No idle, queue or network columns enter either
     // median. Keep the native observation distinct from worker service.
     if(!indices.every(i=>timed(service[i]))||shared&&!allNative) return false;
-    const elapsed=indices.map((i,k)=>shared?Math.max(service[i],native[k]):service[i]);
+    const elapsed=indices.map((i,k)=>allNative?Math.max(service[i],native[k]):service[i]);
     device[phase].push({rows,batches:indices.length,serviceMs:spread(elapsed).p50,
       // Pair by sequence before taking the median. Service and native
       // time can have different outliers in the same request.

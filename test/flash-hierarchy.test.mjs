@@ -77,7 +77,7 @@ for(const extended of [false,true]) test('four enrolled Flash workers check a la
   // synthetic hardware, and a stand-in for credential verification.
   const beat=Buffer.from('HB01............'),verified=new Set();
   const {put,get,flashWorker,flashServer}=registrationFrames(beat),service=flashServer();
-  const discovery=flashDiscovery({offerWindow:()=>({v:1,rows:1024}),pipelineLimit:async rows=>1024/rows,put:service.put,get,beat,log(){},busy:()=>false,pricing:{plan:expertPlan,bindings:cards}});
+  const discovery=flashDiscovery({offerWindow:()=>({v:1,rows:1024}),pipelineLimit:async()=>128,put:service.put,get,beat,log(){},busy:()=>false,pricing:{plan:expertPlan,bindings:cards}});
   const desk=flashDesk({put,get,beat,offer:service.offer(discovery.offer),prove(_,id){verified.add(id);}});
   const offers=[],assignments=[],ready=[];
   for(const inventory of sites.slice(1)) {

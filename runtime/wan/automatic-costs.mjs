@@ -1,7 +1,7 @@
 // Only the coordinator keeps this history. Split observations cannot
 // identify an ordinary layer rate. They can still measure dispatch and,
 // with a matched control, the extra work at the end of the chain.
-import {phaseHistory,phaseIdentity} from './phase-costs.mjs';
+import {phaseHistory,phaseIdentity,phasePoints} from './phase-costs.mjs';
 import {fitsResidentFrame,validResidentUs,validateExpertPlan} from './resident-experts.mjs';
 
 function median(a) {
@@ -31,12 +31,12 @@ export function automaticHistory() {
       const controls=new Map(),rows=[];
       for(const d of exposed) {
         const card=roster[d.index],w=card.d.worker;
-        const points=d[field].filter(p=>!width||p.rows===width);
+        const points=phasePoints(d,field).filter(p=>!width||p.rows===width);
         const batches=points.reduce((n,p)=>n+p.batches,0);
-        if(batches<8||points.some(p=>p.dispatchMs==null||p.dispatchMs<0||!(p.serviceMs>p.dispatchMs))) continue;
+        if(batches<8||points.some(p=>!p.workerRun&&(p.dispatchMs==null||p.dispatchMs<0||!(p.serviceMs>p.dispatchMs)))) continue;
         const shape=exposure(d,devices);
         const keys=points.map(p=>JSON.stringify([d.site,hardware(w),shape,p.rows]));
-        const body=points.map(p=>Math.round(1000*(p.serviceMs-p.dispatchMs)));
+        const body=points.map(p=>Math.round(1000*(p.serviceMs-(p.dispatchMs??0))));
         if(!body.every(validResidentUs)) continue;
         if(!d.tail&&!d.coordinator&&w.arch&&w.backend) keys.forEach((k,i)=>{
           if(!controls.has(k)) controls.set(k,[]);
@@ -50,7 +50,7 @@ export function automaticHistory() {
         // and the observed tail over the original wire frames.
         const frames=points.reduce((s,p)=>s+(p.frames??p.batches),0);
         const mean=fn=>Math.round(points.reduce((s,p,i)=>s+p.batches*fn(p,i),0)/frames);
-        const fixedUs=mean(p=>1000*p.dispatchMs);
+        const fixedUs=mean(p=>1000*(p.dispatchMs??0));
         const tailUs=d.tail&&keys.every(k=>controls.has(k))?
           mean((p,i)=>Math.max(0,body[i]-median(controls.get(keys[i])))):undefined;
         if(!valid(fixedUs)||tailUs!==undefined&&!valid(tailUs)) continue;

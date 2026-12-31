@@ -244,7 +244,13 @@ export function validateRecovery(ref,row) {
 }
 
 const decoderPath=(bin,replayLab)=>join(bin,replayLab?'moenet-replay.exe':decoderProgram());
-const decoderLimit=(rows,program)=>program.includes('MOENET_PREFILL_WINDOW_'+maxPrefillRows)?frameLimit(rows):maxPipeline;
+// The first extended decoder supports 1,024 rows, enough for 128 frames
+// at eight rows but only 64 at sixteen. Never enlarge an older binary's cap.
+const decoderWindows=[maxPrefillRows,1024];
+function decoderLimit(rows,program) {
+  const capacity=decoderWindows.find(n=>program.includes('MOENET_PREFILL_WINDOW_'+n));
+  return capacity?Math.min(frameLimit(rows),capacity/rows):maxPipeline;
+}
 
 // Inspect the same binary openDecoder will launch, without opening any GPU
 // or loading weights. Missing binaries retain the usual launch-time error.
@@ -262,7 +268,7 @@ export function checkPrefill(ready,pipeline,warmup,rows) {
   pipelineDepth(pipeline,rows);
   if(rows!==undefined&&(ready.batchRows??defaultRows)!==rows) throw Error('Rebuild the native decoder for '+rows+' prompt rows per batch');
   if((ready.pipeline??1)!==pipeline) throw Error('Rebuild the native decoder for pipelined prefill');
-  if(pipeline>maxPipeline&&ready.prefillWindowRows!==maxPrefillRows)
+  if(pipeline>maxPipeline&&(!decoderWindows.includes(ready.prefillWindowRows)||pipeline*rows>ready.prefillWindowRows))
     throw Error('Native decoder did not confirm the extended prefill window');
   if((ready.warmup??false)!==warmup) throw Error('Native decoder did not confirm the requested warm-up setting');
 }

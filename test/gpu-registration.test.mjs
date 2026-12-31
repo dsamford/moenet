@@ -428,8 +428,8 @@ test('cache-only mTLS sessions negotiate per-card budgets without model transfer
 for(const {name,rows,depth,options,counts,extended=false,offeredRows=1024} of [
   {name:'resident Nano sends a small negotiated eight-row window explicitly and reuses the capped depth',
     rows:8,depth:4,options:{rows:'8',pipeline:12,draftMode:'fixed'},counts:[9,9,10],extended:true,offeredRows:32},
-  {name:'resident Nano negotiates a 1024-row window with a capable decoder and keeps it across requests',
-    rows:16,depth:64,options:{pipeline:'auto'},counts:[9,13,6],extended:true},
+  {name:'resident Nano negotiates 2048 pending rows with a capable decoder and keeps it across requests',
+    rows:16,depth:128,options:{pipeline:'auto'},counts:[9,13,6],extended:true,offeredRows:2048},
   {name:'resident worker reuses one authenticated route for 256 and 1024 and releases it explicitly',
     rows:8,depth:8,options:{rows:'8',pipeline:8,draftMode:'fixed'},counts:[9,9,10]},
   {name:'resident MXFP4 defaults to fixed-4, reuses seven slots across policies and places by 16-row timings',
@@ -448,7 +448,7 @@ for(const {name,rows,depth,options,counts,extended=false,offeredRows=1024} of [
   };
   const transfer=async()=>({transferredBytes:0,reusedBytes:0});
   const server=await startServer({state,bind:host,port,profile,'model-dir':join(root,'source')},{log,prepare,probe,sendFiles:transfer,
-    pipelineLimit:async rows=>extended?1024/rows:16,offerWindow:()=>({v:1,rows:1024}),
+    pipelineLimit:async()=>extended?128:16,offerWindow:()=>({v:1,rows:2048}),
     async run(args,c){
       assert.equal(c.prefill,extended?1:undefined);
       assert.equal(c.report.joinedBatches,extended?true:undefined);
