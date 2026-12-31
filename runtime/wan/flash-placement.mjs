@@ -378,6 +378,7 @@ function match(slots,balance=false) {
 function pairedLayout(cards,pools,price,required,stages) {
   const rates=gpuStageCosts(cards,cards.map(()=>1),true);
   const priced=stages?.pricedSplits,phased=stages?.wholePhases;
+  const bindLinks=phased&&stages.after;
   const directional=priced&&cards.some(d=>poolWorker(d.worker));
   const eligible=(i,j)=>i!==j&&flashPair(cards[i],cards[j],stages?.inexact);
   // Price an overloaded endpoint against its best possible local partner.
@@ -464,13 +465,18 @@ function pairedLayout(cards,pools,price,required,stages) {
           }
           slots[pool.index]=last?null:group;
         }
-        const key=end+'|'+JSON.stringify(slots)+(missing?'|pending':'');
+        const prev=prior.parts.at(-1)?.i;
+        const endpoint=bindLinks&&!lastAtSite?'|'+(count?i:prev):'';
+        const key=end+'|'+JSON.stringify(slots)+(missing?'|pending':'')+endpoint;
         const moved=prior.moved+Math.max(0,-units);
         const delta=priced&&units<0?floor(i,end,-units):0;
         if(!Number.isFinite(delta)) continue;
-        const ms=count&&stages?residentPeak(stages,i,first,count):count*rates[i];
+        const via=bindLinks&&count&&prev!==undefined?bindLinks(i,prev):undefined;
+        const ms=via?stages.serviceCost(i,first,count)+via.prefillUs/1000:
+          count&&stages?residentPeak(stages,i,first,count):count*rates[i];
         const work=prior.work+(ms+delta)**2;
-        const serial=prior.serial+(phased?Math.round(1000*stages.cost(i,first,count)):0);
+        const serial=prior.serial+(via?stages.computeUs(i,first,count)+via.us:
+          phased?Math.round(1000*stages.cost(i,first,count)):0);
         const current=next.get(key);
         if(current&&compare(current,{work,moved,serial})<=0) continue;
         const parts=count?[...prior.parts,{i,first,count}]:prior.parts;

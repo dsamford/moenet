@@ -92,9 +92,12 @@ export function residentStages(plan,cards,model) {
     for(const n of us) p.push(p.at(-1)+n);
     return p;
   }
+  function incoming(i,j) {
+    const c=data[i],prior=data[j];
+    return prior?.site===c.site?plan.links?.find(l=>l.site===c.site&&l.from===prior.id&&l.to===c.id):undefined;
+  }
   const prefix=data.map((c,i)=>{
-    const prior=data[i-1];
-    const handoff=prior?.site===c.site?plan.links?.find(l=>l.site===c.site&&l.from===prior.id&&l.to===c.id):undefined;
+    const handoff=incoming(i,i-1);
     const p=accumulate(c.us);
     return {p,extra:(c.fixedUs??0)+(handoff?.us??0),batch:c.prefillUs?accumulate(c.prefillUs):p,
       fixed:c.prefillFixedUs??0,
@@ -109,6 +112,17 @@ export function residentStages(plan,cards,model) {
     return n?(batch[start+n]-batch[start]+fixed)/1000:0;
   };
   const prefillCost=(i,start,n)=>serviceCost(i,start,n)+(n?prefix[i].copy/1000:0);
+  // A search over subsets does not know the final roster yet. A skipped
+  // GPU cannot be the source of a transfer to the next active stage.
+  const previous=new Map();
+  function after(i,j) {
+    const k=i*data.length+j;
+    if(!previous.has(k)) {
+      const link=incoming(i,j);
+      previous.set(k,{us:link?.us??0,prefillUs:link?.prefillUs??link?.us??0});
+    }
+    return previous.get(k);
+  }
   const byCut=fn=>counts=>{
     let start=0;
     return counts.map((n,i)=>{const v=fn(i,start,n);start+=n;return v;});
@@ -117,6 +131,10 @@ export function residentStages(plan,cards,model) {
   // Index only on demand so whole-layer searches never scan the split table.
   let splits;
   return {cost,inexact:plan.inexact===true,...(plan.exact&&{plan}),
+    ...(plan.links?.length&&{after,computeUs:(i,start,n)=>{
+      const p=prefix[i].p;
+      return p[start+n]-p[start]+(data[i].fixedUs??0);
+    }}),
     ...(plan.splits?.length&&{pricedSplits:true}),
     ...(data.length&&data.every(c=>c.fixedUs!==undefined)&&{measuredService:true}),
     ...(!plan.exact&&data.every(c=>c.prefillUs)&&{wholePhases:true}),

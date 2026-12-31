@@ -62,6 +62,26 @@ test('Flash capacity-only cuts keep measured costs only with negotiated support'
   assert.deepEqual(legacy.expertMoves,planFlashDistributed({sites,context:1048576},options).expertMoves);
 });
 
+test('Flash capacity search prices links from the previous active GPU only',()=>{
+  const {sites,expertPlan}=rig([[23],[75,1,69,67],[26]]);
+  for(const card of expertPlan.cards) {
+    card.us.fill(1000);
+    card.prefillUs.fill(2000);
+  }
+  const run=()=>planFlashDistributed({sites,expertPlan,context:1048576},trial);
+  const plain=run();
+  assert.deepEqual(plain.layerCounts,[1,11,11,10,3]);
+  assert.ok(plain.expertMoves.length);
+  expertPlan.links=[{site:'lab',from:'Vulkan1',to:'Vulkan2',us:15000,prefillUs:15000}];
+  const skipped=run();
+  assert.deepEqual(skipped.layerCounts,plain.layerCounts);
+  assert.deepEqual(skipped.expertPrefillMs,plain.expertPrefillMs);
+  expertPlan.links[0].from='Vulkan0';
+  const used=run();
+  assert.notDeepEqual(used.layerCounts,plain.layerCounts);
+  assert.equal(used.expertPrefillMs[2],used.expertServiceMs[2]+15);
+});
+
 test('exact Flash lists keep the dispatch and terminal costs on the final placement',()=>{
   const {sites,expertPlan}=rig();
   for(const d of sites[1].devices) Object.assign(d.worker,{expertPoolV1:true,path:'matrix',experts:'int8'});
