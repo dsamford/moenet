@@ -527,7 +527,8 @@ test('a new worker with three cards gets exactly its assigned layers, then only 
   assert.equal(sum(l.runs[0][3]),28);
 });
 
-test('Nano registration negotiates local splits for legacy HIP and mixed CUDA to SYCL pairs',async t=>{
+for(const exact of [false,true]) test(exact?'Nano registration negotiates an exact ID list on a mixed host':
+  'Nano registration negotiates local splits for legacy HIP and mixed CUDA to SYCL pairs',async t=>{
   const prior=process.env.MOENET_EXPERT_OVERLAP;
   t.after(()=>{
     if(prior===undefined) delete process.env.MOENET_EXPERT_OVERLAP;
@@ -549,12 +550,14 @@ test('Nano registration negotiates local splits for legacy HIP and mixed CUDA to
   }));
   const card=(site,id)=>({site,id,memoryGBps:100,computeTops:50});
   const from='Vulkan0',to='Vulkan1';
+  const forced={from,to,layer:14,ids:[3,8,42,511]};
   await writeFile(file,JSON.stringify({nano:{modelSha256,profiles:['sample.json'],
+    ...(exact&&{exact:{fixed:[{site:'remote',...forced}]}}),
     cards:[card('coordinator',from),card('remote',from),card('remote',to)],
     links:[{site:'remote',from,to,bandwidthGBps:32,latencyUs:5,split:true}]}}));
   const l=await lab(t,{devices:from+','+to,server:{'resident-experts':file}});
   const id=await l.enroll('pair',{layers:'1-28'});
-  for(const [capable,overlap,mixed] of [
+  for(const [capable,overlap,mixed] of exact?[[true,true,true]]:[
     [true,true,false],[false,true,false],[true,false,false],
     [true,true,true],[false,true,true],[true,false,true]
   ]) {
@@ -565,7 +568,7 @@ test('Nano registration negotiates local splits for legacy HIP and mixed CUDA to
         experts:'int8',driver:'test',pci:'0000:0'+(index+1)+':00.0',
         sha256:{worker:'b'.repeat(64),library:'c'.repeat(64)},
         ...(mixed?{index:0,backend:index?'sycl':'cuda',arch:index?'B60':'sm_120',
-          ...((capable||!index)&&{expertPoolV1:true})}:
+          ...((capable||!index)&&{expertPoolV1:true}),...(exact&&{expertAdmissionV2:true})}:
           {index,backend:'hip',arch:'gfx1201',...(capable&&{nanoExpertSplit:true})})})),
       testLocal:async workers=>workers,time:async()=>({ms8:1,ms16:1.5}),marks:async()=>undefined,
       async run(_args,channel) {received=channel;}
@@ -579,7 +582,7 @@ test('Nano registration negotiates local splits for legacy HIP and mixed CUDA to
     await limit(job,deadline);
     assert.equal(sum(received.layerCounts),28);
     const layer=received.layerCounts[0]+received.layerCounts[1];
-    assert.deepEqual(received.nanoSplit,capable&&overlap?
+    assert.deepEqual(received.nanoSplit,exact?{version:2,modelSha256,moves:[forced]}:capable&&overlap?
       {version:1,modelSha256,moves:[{from,to,layer,firstExpert:256}]}:undefined);
     for(let i=0;(await l.status())[0].status!=='offline';i++) {assert.ok(i<300);await pause(20);}
   }

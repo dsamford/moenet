@@ -5,6 +5,7 @@ import {gpuModel,nativeExperts} from './gpu-model.mjs';
 import {pciAddress} from './gpu-memory.mjs';
 import {routed} from './network.mjs';
 import {poolMove,poolPair,poolWorker} from './expert-pool.mjs';
+import {exactPoolEnv,parsePoolMemory} from './flash-pools.mjs';
 export {poolSource as nanoWorkerSource} from './expert-pool.mjs';
 
 export const nanoExpertBytes=2*768*4096*17/32;
@@ -28,13 +29,29 @@ export function offersNanoSplit(worker,source=process.env) {
     ((worker?.nanoExpertSplit===true&&!!eligible(worker))||poolWorker(worker));
 }
 
+export function offersNanoExact(worker,source=process.env) {
+  return source.MOENET_EXPERT_OVERLAP==='1'&&worker?.expertAdmissionV2===true&&poolWorker(worker);
+}
+
+// Keep workload-derived ID sets out of reports and ordinary coordinator
+// logs. The exact assignment is only for that host's control channel.
+export function publicNanoPlacement(plan) {
+  if(!plan?.expertMoves?.some(m=>m.ids)) return plan;
+  return {...plan,expertMoves:plan.expertMoves.map(({ids,...m})=>m)};
+}
+
 // One scoped envelope for one host, even when several hosts have Vulkan0.
 // Layer numbers are positions in the 28 routed layers, not native block IDs.
 export function nanoAssignment(placement,site,profile) {
-  const moves=placement.expertMoves?.filter(m=>m.site===site).map(({from,to,layer,firstExpert})=>({from,to,layer,firstExpert}));
-  if(!moves?.length) return {};
+  const local=placement.expertMoves?.filter(m=>m.site===site);
+  if(!local?.length) return {};
   if(!nativeExperts(profile)) throw Error('Nano splits need MXFP4');
-  return {nanoSplit:{version:1,modelSha256:gpuModel(profile).sha256,moves}};
+  const exact=Array.isArray(local[0].ids);
+  const moves=local.map(({from,to,layer,firstExpert,ids})=>{
+    requireSplit(Array.isArray(ids)===exact);
+    return {from,to,layer,...(exact?{ids}:{firstExpert})};
+  });
+  return {nanoSplit:{version:exact?2:1,modelSha256:gpuModel(profile).sha256,moves}};
 }
 
 function requireSplit(ok) {
@@ -45,15 +62,78 @@ function only(value,names) {
     Object.keys(value).length===names.length&&names.every(n=>Object.hasOwn(value,n));
 }
 
+// Version 2 names logical expert IDs only. Build the admission and the
+// physical budget from this host's verified workers before starting any.
+function bindExact(plan,site,role,moves,resolve,source) {
+  const local=plan.sites[role],workers=Object.values(site.natives??{}),active=new Map();
+  function target(id) {
+    if(!active.has(id)) {
+      const card=resolve(id);
+      requireSplit(offersNanoExact(card.worker,source));
+      active.set(id,{...card,peers:new Set(),delta:0});
+    }
+    return active.get(id);
+  }
+  const devices=site.workers.map(({device:id,blocks})=>({
+    id:role+'/'+id,deviceId:id,site:role,worker:site.natives?.[id],
+    firstLayer:routed.indexOf(blocks[0])+1,lastLayer:routed.indexOf(blocks.at(-1))+1
+  }));
+  const localId=id=>role+'/'+id;
+  const assigned=new Map(),expertMoves=[];
+  for(const m of moves) {
+    requireSplit(only(m,['from','to','layer','ids']));
+    const {from,to,layer,ids}=m,a=target(from),b=target(to);
+    requireSplit(from!==to&&poolPair(a.worker,b.worker)&&Number.isInteger(layer)&&layer>=1&&layer<=routed.length&&
+      a.owner.blocks.includes(routed[layer-1])&&a.budget.routedBlocks.includes(routed[layer-1])&&
+      Array.isArray(ids)&&ids.length>0&&ids.length<=480);
+    if(!assigned.has(layer)) assigned.set(layer,{helpers:new Set(),seen:new Set()});
+    const {helpers,seen}=assigned.get(layer);
+    requireSplit(!helpers.has(to)&&seen.size+ids.length<=480);
+    helpers.add(to);
+    for(const [i,id] of ids.entries()) {
+      requireSplit(Number.isInteger(id)&&id>=0&&id<512&&(!i||id>ids[i-1])&&!seen.has(id));
+      seen.add(id);
+    }
+    const bytes=ids.length*nanoExpertBytes;
+    a.delta-=bytes;
+    b.delta+=bytes;
+    a.peers.add('to/'+to);
+    b.peers.add('from/'+from);
+    expertMoves.push({site:role,from:localId(from),to:localId(to),layer,ids,experts:ids.length,bytes});
+  }
+  const session={manifestSha256:plan.modelSha256,context:plan.context,rows:plan.prefillRows};
+  const bindings=new Map();
+  for(const [id,card] of active) {
+    const launch=exactPoolEnv({plan:{devices,expertMoves,model:plan.profile},session,
+      device:localId(id),workers,model:'nano'});
+    const expected=expertMoves.filter(m=>m.from===localId(id));
+    requireSplit((launch?.placements.length??0)===expected.length);
+    const targets=new Map(expected.map(m=>[m.to,active.get(m.to.slice(role.length+1)).owner.index]));
+    bindings.set(id,{index:card.owner.index,exact:true,targets,placements:launch?.placements??[],env:launch?.env});
+  }
+  for(const {budget:g,delta,peers} of active.values()) {
+    requireSplit(g.weightFileBytes+delta>0);
+    const ipc=peers.size*nanoIpcBytes;
+    g.estimatedWeightAndStateBytes+=delta;
+    g.remainingBeforeScratchBytes-=delta;
+    g.expertWeightDelta=delta;
+    g.expertIpcBytes=ipc;
+    g.estimatedVramBytes+=delta+ipc;
+    local.estimatedVramBytes+=ipc;
+  }
+  return bindings;
+}
+
 // Called on a fresh preflight plan after resolving and qualifying local
 // workers. The same amended budgets are probed again just before launch.
 export function bindNanoSplits(plan,site,role,assignment,source=process.env) {
   if(assignment===undefined) return;
   const local=plan.sites[role],byDevice=new Map(site.workers.map(w=>[w.device,w]));
   requireSplit(plan.layout==='layer-files'&&nativeExperts(plan.profile)&&
-    only(assignment,['version','modelSha256','moves'])&&assignment.version===1&&
+    only(assignment,['version','modelSha256','moves'])&&[1,2].includes(assignment.version)&&
     assignment.modelSha256===plan.modelSha256&&assignment.modelSha256===gpuModel(site.profile).sha256&&
-    Array.isArray(assignment.moves)&&assignment.moves.length>0&&assignment.moves.length*2<=byDevice.size);
+    Array.isArray(assignment.moves)&&assignment.moves.length>0&&
+    (assignment.version===2?assignment.moves.length<=routed.length*(byDevice.size-1):assignment.moves.length*2<=byDevice.size));
   const seen=new Set(),bindings=new Map();
   function resolve(id) {
     const owner=byDevice.get(id),worker=site.natives?.[id];
@@ -66,6 +146,7 @@ export function bindNanoSplits(plan,site,role,assignment,source=process.env) {
         (pciAddress(w.pci)===worker.pci||w.backend===worker.backend&&w.index===worker.index)));
     return {id,site:role,nanoSplit:true,owner,worker,budget};
   }
+  if(assignment.version===2) return bindExact(plan,site,role,assignment.moves,resolve,source);
   for(const m of assignment.moves) {
     requireSplit(only(m,['from','to','layer','firstExpert']));
     const a=resolve(m.from),b=resolve(m.to);
@@ -95,10 +176,14 @@ export function bindNanoSplits(plan,site,role,assignment,source=process.env) {
 // MOENET_GPU_MEMORY is emitted last on stderr. Wait for it even when stdout
 // has already announced readiness, and reject missing or duplicate evidence.
 export function nanoAllocation(binding) {
-  const ready=Promise.withResolvers(),lines=[];
+  const ready=Promise.withResolvers(),lines=[],poolLines=[];
   let reports=0,outOfOrder=false;
   return {
     observe(line) {
+      if(line.startsWith('MOENET_EXPERT_PLACED ')||line.startsWith('MOENET_EXPERT_HELPER_MEMORY ')) {
+        if(reports) outOfOrder=true;
+        poolLines.push(line);
+      }
       if(line.startsWith('MOENET_GPU_EXPERT_MOVE ')) {
         if(reports) outOfOrder=true;
         lines.push(line);
@@ -121,6 +206,15 @@ export function nanoAllocation(binding) {
       const [weightBytes,stateBytes,scratchBytes]=values(/^MOENET_GPU_MEMORY WEIGHTS (\d+) STATE (\d+) SCRATCH (\d+) HOST (\d+)$/,native);
       const result={weightBytes,stateBytes,scratchBytes};
       requireSplit(weightBytes>0&&stateBytes>0&&lines.length===(binding.move?1:0));
+      if(binding.exact&&binding.placements.length) {
+        const pools=parsePoolMemory(poolLines,binding.placements);
+        requireSplit(pools.length===binding.targets.size);
+        result.pools=pools.map(({device,weights,scratch})=>{
+          const to=binding.targets.get(device);
+          requireSplit(to!==undefined&&scratch<=nanoIpcBytes);
+          return {to,weightBytes:weights,scratchBytes:scratch};
+        });
+      } else requireSplit(!poolLines.length);
       if(binding.move) {
         const [block,first,weights,scratch]=values(/^MOENET_GPU_EXPERT_MOVE BLOCK (\d+) FIRST (\d+) WEIGHTS (\d+) SCRATCH (\d+) HOST (\d+)$/,lines[0]);
         requireSplit(block===binding.block&&first===binding.firstExpert&&weights===binding.bytes&&scratch>0&&scratch<=nanoIpcBytes);
@@ -138,8 +232,21 @@ export function confirmNanoAllocations(site,local,workers,recorder) {
   const physical=new Map();
   for(const [i,owner] of local.entries()) if(site.nanoSplits.has(owner.device)) {
     const memory=workers[i].nanoMemory;
-    requireSplit(memory&&Boolean(memory.moved)===Boolean(site.nanoSplits.get(owner.device).move));
+    const binding=site.nanoSplits.get(owner.device);
+    requireSplit(memory&&Boolean(memory.moved)===Boolean(binding.move)&&
+      (memory.pools?.length??0)===(binding.targets?.size??0));
     physical.set(owner.index,{...memory});
+  }
+  // An owner can use several helpers; one helper can carry several owners.
+  // Each native pool reports its own physical allocation exactly once.
+  for(const memory of physical.values()) {
+    for(const pool of memory.pools??[]) {
+      const receiver=physical.get(pool.to);
+      requireSplit(receiver&&receiver!==memory);
+      receiver.weightBytes+=pool.weightBytes;
+      receiver.scratchBytes+=pool.scratchBytes;
+    }
+    delete memory.pools;
   }
   for(const {moved} of physical.values()) if(moved) {
     const receiver=physical.get(moved.to);

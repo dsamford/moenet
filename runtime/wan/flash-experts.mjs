@@ -33,8 +33,45 @@ export function flashPair(a,b) {
   if(from&&to&&from!==to&&!from.startsWith('metal:')&&!to.startsWith('metal:')&&poolPair(x,y)) return 'pool';
 }
 
-// A move changes only a suffix of one routed group. A GPU may take part
-// in at most one pair. Device IDs are site-qualified, e.g. lab/Vulkan0.
+// Exact plans partition by logical expert ID. Keep the owner first, then
+// each helper once, even when their IDs interleave in the model file.
+function exactRanges(plan,cards,owner,layer) {
+  const groups=new Map();
+  for(const m of plan.expertMoves) {
+    const a=cards.get(m.from),b=cards.get(m.to);
+    if(!a||!b||a===b||a.site!==m.site||b.site!==m.site||
+       !inRange(m.layer,a.firstLayer,a.lastLayer)||m.pool!==1||!plan.expertCostMs||
+       !poolPair(a.worker,b.worker)||!flashPair(a,b)||!pciAddress(a.pci)||!pciAddress(b.pci)||
+       pciAddress(a.pci)===pciAddress(b.pci)||m.firstExpert!==undefined||
+       !Array.isArray(m.ids)||m.ids.length!==m.experts||!inRange(m.experts,1,N-1)||
+       m.bytes!==m.experts*2*expertMatrixBytes)
+      throw Error('Invalid exact Flash expert move');
+    if(!groups.has(m.layer)) groups.set(m.layer,{helpers:new Map(),taken:new Set()});
+    const {helpers,taken}=groups.get(m.layer);
+    if(helpers.has(m.to)) throw Error('Duplicate Flash expert helper');
+    let prev=-1;
+    for(const id of m.ids) {
+      if(!inRange(id,prev+1,N-1)||taken.has(id)) throw Error('Invalid or repeated Flash expert ID');
+      taken.add(id);
+      prev=id;
+    }
+    if(taken.size===N) throw Error('Flash owner must retain experts');
+    helpers.set(m.to,m.ids);
+  }
+  const assigned=groups.get(layer);
+  if(!assigned) return;
+  const {helpers,taken}=assigned;
+  const kept=Array.from({length:N},(_,i)=>i).filter(id=>!taken.has(id));
+  return [[owner.id,kept],...helpers].map(([device,ids])=>({device,layer,ids:Object.freeze([...ids]),
+    experts:ids.length,matrixBytes:expertMatrixBytes*ids.length}));
+}
+
+function includesExpert(range,id) {
+  return range.ids?range.ids.includes(id):inRange(id,range.firstExpert,range.firstExpert+range.experts-1);
+}
+
+// The original suffix mode still permits just one pair per GPU. Device
+// IDs are site-qualified, e.g. lab/Vulkan0.
 export function expertRanges(plan,layer) {
   const {upOffset,downOffset}=pin(layer);
   if(plan?.model!==flashId||plan.fits!==true||!Array.isArray(plan.devices)||!Array.isArray(plan.expertMoves??[]))
@@ -51,11 +88,16 @@ export function expertRanges(plan,layer) {
   }
   if(start!==flashPins.layers.length+1) throw Error('Incomplete Flash layer coverage');
   const owner=plan.devices.find(d=>d.lastLayer>=layer);
+  const exact=plan.expertMoves?.some(m=>m.ids!==undefined);
+  if(exact) {
+    const ranges=exactRanges(plan,cards,owner,layer);
+    if(ranges) return ranges;
+  }
   let move;
   const paired=new Set();
   const available=d=>d.expertIpc!==false&&d.worker?.expertIpc!==false&&
     ['hip','cuda','sycl'].includes(d.worker?.backend)&&typeof d.worker.arch==='string'&&d.worker.arch.trim();
-  for(const m of plan.expertMoves??[]) {
+  for(const m of exact?[]:plan.expertMoves??[]) {
     const donor=cards.get(m.from),receiver=cards.get(m.to);
     if(!donor||!receiver||receiver===donor||paired.has(m.from)||paired.has(m.to)||
        donor.site!==m.site||receiver.site!==m.site||donor.lastLayer!==m.layer||
@@ -88,6 +130,10 @@ export function flashMoveEnv(plan,device,workers) {
   expertRanges(plan,card.firstLayer); // validate all moves, not just this pair
   const move=plan.expertMoves?.find(m=>m.from===device||m.to===device);
   if(!move) return {};
+  if(move.ids) {
+    if(plan.expertMoves.some(m=>m.from===device)) throw Error('Exact Flash moves require native pool admission');
+    return {}; // Only the owner opens this card's incoming pool.
+  }
   if(!Array.isArray(workers)) throw Error('Missing native Flash inventory');
   const pool=move.pool===1;
   function resolve(id) {
@@ -167,7 +213,7 @@ export async function openFlashExperts({dir,manifest,plan,layer,device,signal}) 
     return {
       ranges:[Object.freeze(range)],
       async read(id,abort) {
-        if(!inRange(id,range.firstExpert,range.firstExpert+range.experts-1)) throw Error('Unassigned Flash expert');
+        if(!includesExpert(range,id)) throw Error('Unassigned Flash expert');
         return readFlashExpert(fd,layer,id,abort);
       },
       close:()=>fd.close()
@@ -223,7 +269,7 @@ export function flashRoutes(logits,bias) {
 function pack(range,ids,latent) {
   const slots=[],source=[],row=[];
   for(let i=0;i<ids.length;i++) {
-    if(!inRange(ids[i],range.firstExpert,range.firstExpert+range.experts-1)) continue;
+    if(!includesExpert(range,ids[i])) continue;
     const t=Math.floor(i/K);
     if(source.at(-1)!==t) source.push(t);
     row.push(source.length-1);
@@ -250,7 +296,7 @@ function validateJob(job,device,range) {
     const id=job.ids[i],r=job.row[i];
     if(r===row+1) {row=r;seen.clear();}
     if(r!==row||r>=rows||seen.has(id)||seen.size>=K||id>=N||
-       (range&&!inRange(id,range.firstExpert,range.firstExpert+range.experts-1)))
+       (range&&!includesExpert(range,id)))
       throw Error('Invalid Flash expert IPC assignment');
     seen.add(id);
   }

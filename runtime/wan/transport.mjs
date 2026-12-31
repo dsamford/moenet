@@ -12,7 +12,7 @@ import {encodeResidual,decodeResidual} from './residual.mjs';
 import {gpuBin} from './gpu-bin.mjs';
 import {cardEnvironment,closeSegment,expertConfirmation,expertEnvironment,gpuTimingEnabled,nativeEnvironment} from './gpu-env.mjs';
 import {confirmNative,nativeVariables,nativeWorker,workerSummary} from './gpu-native.mjs';
-import {nanoAllocation,nanoWorkerSource,offersNanoSplit} from './nano-split.mjs';
+import {nanoAllocation,nanoWorkerSource,offersNanoExact,offersNanoSplit} from './nano-split.mjs';
 import {lanes} from './lanes.mjs';
 // Also the Windows program that a WSL worker can start.
 const segmentBinary=join(gpuBin('win32'),'moenet-segment.exe');
@@ -154,6 +154,7 @@ function openWorker(owner,model,threads,options) {
   const env=nativeEnvironment(strictGpu?device:undefined);
   const binding=options.nanoSplit;
   if(binding&&(!strictGpu||!options.layerFiles||!offersNanoSplit(native)||index!==binding.index||
+     (binding.exact&&(!offersNanoExact(native)||binding.move||binding.placements.some(p=>!blocks.includes(p.block))))||
      (binding.move&&blocks.at(-1)!==binding.block))) throw Error('Invalid Nano split launch');
   const allocation=binding&&nanoAllocation(binding);
   const maxDraft=gpuDraftWindow(owner.maxDraft);
@@ -204,6 +205,7 @@ function openWorker(owner,model,threads,options) {
     if(!strictGpu||interop||lab) throw Error('A native backend requires a strict GPU worker');
     const source=nanoWorkerSource(native,options.nanoSplitHost);
     Object.assign(env,nativeVariables(native),expertEnvironment(native,source,owner.promptTokens,options.modelSha256));
+    if(binding?.exact&&binding.env) Object.assign(env,binding.env);
     if(binding?.move) env[binding.pool?'MNB_EXPERT_POOL_MOVE':'MNB_HIP_EXPERT_MOVE']=binding.move;
     // A standalone or legacy launch cannot reliably distinguish its first
     // position-zero batch from a short warm-up. Preserve local counters

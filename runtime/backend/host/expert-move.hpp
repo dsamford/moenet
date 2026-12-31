@@ -42,14 +42,17 @@ inline ExpertMove expert_move(std::string_view encoded,int begin,int end,const i
 
 // Check the actual mapped matrices before opening a helper. Ordinary Nano
 // segments may still use quantizations that cannot be partitioned here.
-inline void check_move_weights(const ExpertMove &move,const mnb_segment_desc &d,const std::vector<const Gguf *> &files) {
-    if(!split_geometry(d,uint32_t(move.first))) throw std::runtime_error("unsupported HIP split geometry");
+inline void check_expert_projections(int block,const mnb_segment_desc &d,const std::vector<const Gguf *> &files) {
     for(const char *name: {"ffn_up_exps.weight","ffn_down_exps.weight"}) {
-        const auto key="blk."+std::to_string(move.block)+"."+name;
-        const auto t=upload(name,move.block,tensor_source(files,key).tensors.at(key));
-        if(t.type!=MNB_MXFP4) throw std::runtime_error("HIP expert moves require MXFP4 projections");
+        const auto key="blk."+std::to_string(block)+"."+name;
+        const auto t=upload(name,block,tensor_source(files,key).tensors.at(key));
+        if(t.type!=MNB_MXFP4) throw std::runtime_error("expert moves require MXFP4 projections");
         check_tensor(d,&t);
     }
+}
+inline void check_move_weights(const ExpertMove &move,const mnb_segment_desc &d,const std::vector<const Gguf *> &files) {
+    if(!split_geometry(d,uint32_t(move.first))) throw std::runtime_error("unsupported HIP split geometry");
+    check_expert_projections(move.block,d,files);
 }
 
 inline void check_move_devices(const ExpertMove &move,bool flash,const mnb_device_info &owner,

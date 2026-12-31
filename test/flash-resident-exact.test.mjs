@@ -1,0 +1,195 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import {duplexPair} from 'node:stream';
+import {tmpdir} from 'node:os';
+import {compileExact} from '../tools/resident-exact.mjs';
+import {assembleFlash,validateFlashAssignment} from '../tools/flash-auto.mjs';
+import {flashDiscovery,receiveFlashAssignment} from '../tools/flash-discovery.mjs';
+import {flashId,flashGeometry,flashRouted} from '../runtime/wan/flash-model.mjs';
+import {flashPins,expertMatrixBytes} from '../runtime/wan/flash-expert-pins.mjs';
+import {flashAllocations,flashMemory,flashRoute,flashStageSpec} from '../runtime/wan/flash-runtime.mjs';
+import {flashSession} from '../runtime/wan/flash-chain.mjs';
+import {expertRanges,runFlashExperts} from '../runtime/wan/flash-experts.mjs';
+
+const GiB=2**30,ipc=16*2**20,manifestSha256='9'.repeat(64);
+const trial={context:32768,epoch:10,manifestSha256,relay:true,pipeline:12,links:{lab:{rttMs:32,upMbps:5000,downMbps:5000}}};
+const config={site:'lab',coordinator:false,manifestSha256};
+const move=(i,j,layer,ids)=>({site:'lab',from:'Vulkan'+i,to:'Vulkan'+j,layer,ids});
+const fixed=[move(0,1,12,[1,5]),move(0,2,12,[2,4]),move(0,1,16,[0,9]),move(1,2,23,[0,6])];
+const logical=i=>'lab/Vulkan'+i;
+
+function setup(assignments=fixed) {
+  const devices=[['cuda','sm_89'],['hip','gfx1201'],['sycl','intel_gpu_bmg_g21']].map(([backend,arch],i)=>({
+    id:'Vulkan'+i,pci:'0000:0'+(i+1)+':00.0',freeBytes:128*GiB,
+    worker:{backend,arch,expertIpc:true,expertPoolV1:true,path:'matrix',experts:'int8'}
+  }));
+  const workers=devices.map(({worker,id,pci})=>({...worker,id,pci,index:0,expertAdmissionV2:true}));
+  const sites=[{id:'win',manifestSha256,devices:[{id:'Vulkan0',pci:'0000:01:00.0',freeBytes:128*GiB,
+    worker:{backend:'cuda',arch:'sm_120',expertIpc:false}}]},{id:'lab',manifestSha256,devices}];
+  const cards=sites.flatMap(s=>s.devices.map(d=>({site:s.id,id:d.id,us:Array(36).fill(1000)})));
+  const layers=[...new Set((assignments.length?assignments:fixed).map(m=>m.layer))];
+  const settings={modelSha256:manifestSha256,exact:{maxHelpers:2,layers,fixed:assignments},
+    cards:cards.map(({site,id})=>({site,id,memoryGBps:500,computeTops:80})),
+    links:[[0,1],[0,2],[1,2]].map(([a,b])=>({site:'lab',from:'Vulkan'+a,to:'Vulkan'+b,
+      latencyUs:10,bandwidthGBps:32,split:true}))};
+  // Every row selects 0..9. The two helpers hold interleaved selections.
+  const bin=()=>Array(512).fill(0),batch={phase:'verify',count:40,rows:4};
+  const profile={kind:'moenet-expert-stats-v1',model:flashId,modelSha256:manifestSha256,runId:'a'.repeat(32),
+    backend:'hip',device:0,arch:'gfx1201',path:'matrix',overlap:false,complete:true,droppedBatches:0,pairs:false,
+    batches:[{...batch,rolledBackRows:0}],blocks:layers.map(layer=>{
+      const rowMaxCounts=bin(),batchMaxCounts=bin(),batchMinCounts=bin();
+      batchMinCounts[0]=batchMaxCounts[9]=40;
+      rowMaxCounts[9]=160;
+      return {...batch,block:flashRouted[layer-1],selections:1600,distinctExpertSum:400,
+        activationCounts:bin().fill(160,0,10),batchPresence:bin().fill(40,0,10),
+        rowMaxCounts,batchMinCounts,batchMaxCounts,helperRows:0,helperSelections:0,helperBatches:0};
+    })};
+  const exact=compileExact('flash',settings,[profile]);
+  const expertPlan={model:'flash',modelSha256:manifestSha256,cards,splits:[],links:[],exact};
+  const route=assembleFlash({...trial,expertPlan},sites);
+  return {sites,workers,expertPlan,route};
+}
+
+test('Flash exact maps replay interleaved helpers on two layers and account for shared recipients',async()=>{
+  const {route,sites}=setup();
+  const {plan,session}=flashRoute(route.snapshot,route.options);
+  const {plan:again,session:replayed}=validateFlashAssignment(config,sites[1],route);
+  assert.deepEqual(again,plan);
+  assert.equal(replayed.fingerprint,session.fingerprint);
+  const plain=structuredClone(route);
+  delete plain.snapshot.expertPlan.exact;
+  const {plan:whole}=flashRoute(plain.snapshot,plain.options);
+  assert.deepEqual(plan.layerCounts,whole.layerCounts);
+  assert.equal(plan.expertMoves.length,4);
+  for(const [i,d] of plan.devices.entries()) {
+    const delta=[0,-6,2,4][i]*2*expertMatrixBytes;
+    assert.equal(d.weightBytes,whole.devices[i].weightBytes+delta);
+    assert.equal(d.ipcBytes,i?2*ipc:0);
+    assert.equal(d.spareBytes,whole.devices[i].spareBytes-delta-d.ipcBytes);
+  }
+  const ranges=expertRanges(plan,12);
+  assert.equal(new Set(ranges.flatMap(r=>r.ids)).size,512);
+  assert.deepEqual(ranges.map(r=>r.experts),[508,2,2]);
+  const changed=structuredClone(plan);
+  const swap=changed.expertMoves.find(m=>m.layer===12&&m.to===logical(1));
+  swap.ids=[3,5];
+  assert.notEqual(flashSession(changed,route.options).fingerprint,session.fingerprint);
+  swap.ids=[2,5];
+  assert.throws(()=>expertRanges(changed,12),/repeated/);
+  const {latent,experts}=flashGeometry,seen=new Map();
+  const evaluators=new Map(ranges.map(r=>[r.device,async job=>{
+    seen.set(job.device,[...job.ids]);
+    return Float32Array.from({length:job.ids.length*latent},(_,k)=>job.ids[Math.floor(k/latent)]);
+  }]));
+  const args={layer:12,latent:new Float32Array(latent),logits:new Float32Array(experts),bias:new Float32Array(experts),evaluators};
+  const expected=await runFlashExperts({...args,plan:whole});
+  assert.deepEqual(await runFlashExperts({...args,plan}),expected);
+  assert.deepEqual(seen.get(logical(1)),[1,5]);
+  assert.deepEqual(seen.get(logical(2)),[2,4]);
+  assert.deepEqual(seen.get(logical(0)),[0,3,6,7,8,9]);
+});
+
+test('fixed Flash layouts recut on demand, reject unavailable helpers and cannot weaken a VRAM cap',()=>{
+  const {route}=setup([move(0,1,8,[1,5])]);
+  const {plan}=flashRoute(route.snapshot,route.options);
+  const owner=plan.devices.find(d=>d.id===logical(0));
+  assert.ok(owner.firstLayer<=8&&owner.lastLayer>=8);
+  const lab=route.snapshot.sites[1];
+  lab.devices[1].vramLimitBytes=GiB;
+  assert.throws(()=>flashRoute(route.snapshot,route.options),/fixed Flash/);
+  delete lab.devices[1].vramLimitBytes;
+  lab.devices[1].worker.expertPoolV1=false;
+  assert.throws(()=>flashRoute(route.snapshot,route.options),/fixed Flash/);
+});
+
+test('automatic Flash capacity relief can require two directed helpers on one layer',()=>{
+  const {route}=setup([]);
+  const {snapshot,options}=route;
+  const {exact}=snapshot.expertPlan;
+  exact.blocks=exact.blocks.filter(b=>b.layer===12);
+  exact.edges=exact.edges.filter(([a])=>a===1); // CUDA to HIP and CUDA to SYCL only
+  const {plan:base}=flashRoute(snapshot,options);
+  assert.deepEqual(base.layerCounts,[9,9,9,9]);
+  // A whole layer does not fit on either recipient. Giving one of them
+  // ten layers yields a smaller deficit, but that card has no outgoing
+  // edge. The feasible cut must move IDs from the CUDA owner to both.
+  const devices=snapshot.sites.flatMap(s=>s.devices);
+  const room=Math.floor(3.2*GiB);
+  for(const [i,d] of devices.entries())
+    d.freeBytes=base.devices[i].estimatedVramBytes+[0,-4*GiB,room,room][i];
+  assert.throws(()=>flashRoute({...snapshot,expertPlan:undefined},options),/No Flash route/);
+  const {plan}=flashRoute(snapshot,options);
+  assert.deepEqual(plan.layerCounts,[9,9,9,9]);
+  assert.deepEqual(plan.expertMoves.map(m=>m.to).sort(),[logical(1),logical(2)]);
+  assert.ok(plan.expertMoves.every(m=>m.from===logical(0)&&m.layer===12&&m.ids.every(id=>id>=10)));
+  assert.ok(plan.devices.slice(1).every(d=>d.spareBytes>=GiB/2));
+  assert.deepEqual(plan.devices.slice(1).map(d=>d.ipcBytes),[2*ipc,ipc,ipc]);
+  exact.maxHelpers=1;
+  assert.throws(()=>flashRoute(snapshot,options),/No Flash route/);
+});
+
+test('exact native launch checks each block and accounts for independent processes on one physical helper',()=>{
+  const {route,workers}=setup();
+  const {plan,session}=flashRoute(route.snapshot,route.options);
+  const local=plan.devices.slice(1);
+  const stages=local.map(d=>{
+    const spec=flashStageSpec(plan,session,d,workers,flashPins,'local');
+    assert.equal(spec.env.MNB_HIP_EXPERT_MOVE,undefined);
+    assert.equal(spec.env.MNB_EXPERT_POOL_MOVE,undefined);
+    const placed=spec.placed??[],lines=[],helpers=new Map();
+    for(const p of placed) {
+      lines.push('MOENET_EXPERT_PLACED BLOCK '+p.block+' TO '+p.backend+' '+p.pci+' EXPERTS '+p.experts);
+      const key=p.backend+' '+p.pci;
+      helpers.set(key,(helpers.get(key)??0)+p.bytes);
+    }
+    for(const [key,bytes] of helpers)
+      lines.push('MOENET_EXPERT_HELPER_MEMORY '+key+' PAYLOAD '+bytes+' WEIGHTS '+(bytes+32)+' SCRATCH 64 HOST 16');
+    lines.push('MOENET_GPU_MEMORY WEIGHTS 1024 STATE 256 SCRATCH 128 HOST 64');
+    const read=lines=>flashMemory(lines,256n,plan.expertMoves.find(m=>m.from===d.id),spec.placed);
+    if(helpers.size) assert.throws(()=>read(lines.slice(1)));
+    return {id:d.id,memory:read(lines)};
+  });
+  const budgets=new Map(local.map(d=>[d.id,128*GiB]));
+  const [,,helper]=flashAllocations(local,stages,budgets);
+  assert.equal(helper.allocated,1024+256+128+4*2*expertMatrixBytes+2*(32+64));
+  budgets.set(helper.id,helper.allocated+helper.reserve);
+  assert.equal(flashAllocations(local,stages,budgets)[2].limit,budgets.get(helper.id));
+  budgets.set(helper.id,budgets.get(helper.id)-1);
+  assert.throws(()=>flashAllocations(local,stages,budgets),/exceed/);
+});
+
+// Only the compact price and policy may cross enrollment. Exercise the
+// initial capability, the fresh acknowledgement, and an older peer.
+for(const mode of ['exact','old-offer','lost-ack','strict-old']) test('Flash expert maps negotiate '+mode,{timeout:15000},async t=>{
+  const {sites:[coordinator,inventory],expertPlan}=setup(mode==='exact'||mode==='strict-old'?fixed:[]);
+  const [a,b]=duplexPair();
+  t.after(()=>{a.destroy();b.destroy();});
+  const queues=new Map([[a,[]],[b,[]]]),waiting=new Map();
+  const get=socket=>queues.get(socket).length?queues.get(socket).shift():new Promise(resolve=>waiting.set(socket,resolve));
+  const put=async(socket,message)=>{
+    const to=socket===a?b:a,data=JSON.parse(JSON.stringify(message));
+    if(data.offer&&['strict-old','old-offer'].includes(mode)||data.inventory&&data.prices&&mode==='lost-ack')
+      delete data.exact;
+    const next=waiting.get(to);
+    if(next) {waiting.delete(to);next(data);}
+    else queues.get(to).push(data);
+  };
+  const io={put,get,beat:Buffer.alloc(16),log(){}};
+  const server=flashDiscovery({...io,busy:()=>false,pricing:{plan:expertPlan,bindings:expertPlan.cards}});
+  const worker=receiveFlashAssignment({...io,config,id:'w',socket:b,read:b,inventory,
+    probe:async()=>({snapshot:inventory}),state:tmpdir()});
+  const offer=server.offer(a,a,await get(a));
+  if(mode==='strict-old') {
+    await assert.rejects(server.assign(trial,{},coordinator,{}),/support fixed/);
+    await put(a,{op:'cancel'});
+    await assert.rejects(worker,/Expected Flash placement/);
+    a.destroy();
+  } else {
+    const {session}=await server.assign(trial,{},coordinator,{});
+    const accepted=await worker;
+    assert.equal(accepted.fingerprint,session.fingerprint);
+    assert.equal(Boolean(accepted.snapshot.expertPlan.exact),mode==='exact');
+    assert.doesNotMatch(JSON.stringify(accepted),/"index"|"slots"|"activationCounts"|"batchPresence"/);
+  }
+  await offer;
+});

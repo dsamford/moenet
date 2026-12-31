@@ -40,6 +40,7 @@ SOURCES = {
     "docs/resident-experts.md", "tools/nano-profile.json", "tools/resident-planner.mjs",
     "tools/resident-demand.mjs", "runtime/wan/resident-experts.mjs",
     "runtime/wan/nano-split.mjs", "runtime/wan/nano-split-layout.mjs", "runtime/wan/expert-pool.mjs",
+  "runtime/wan/flash-pools.mjs", "runtime/wan/resident-exact.mjs", "tools/resident-exact.mjs",
     "tools/gpu-cli.mjs", "packaging/moenet", "packaging/moenet.cmd",
     "examples/flash-lab.json", "examples/flash-mi50.json", "docs/mi50.md",
     "tools/flash-qualify.mjs", "tools/flash-plan.mjs", "tools/flash-trial.mjs",

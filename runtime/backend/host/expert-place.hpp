@@ -17,13 +17,20 @@
 #include <vector>
 
 namespace mnb {
-struct Placed {int32_t block; std::string backend,pci; std::vector<uint32_t> ids;};
+struct Placed {
+    int32_t block;
+    std::string backend,pci;
+    std::vector<uint32_t> ids;
+    std::string path{}; // pinned by the launcher for inline lists
+};
 
 struct MadeFor {std::string model,route;};
 
 inline std::vector<Placed> placement(std::istream &in,uint32_t experts,MadeFor *made=nullptr) {
     const auto check=[](bool ok,const char *why) {if(!ok) throw std::runtime_error(std::string("expert placement: ")+why);};
     std::vector<Placed> list;
+    MadeFor ignored;
+    if(!made) made=&ignored;
     std::string line;
     while(std::getline(in,line)) {
         if(line.empty() || line[0]=='#') continue;
@@ -31,8 +38,7 @@ inline std::vector<Placed> placement(std::istream &in,uint32_t experts,MadeFor *
         std::string block,where,ids,more;
         if(line.rfind("model ",0)==0 || line.rfind("route ",0)==0) {
             check(bool(words>>block>>where) && !(words>>more) && where.size()==64 && where.find_first_not_of("0123456789abcdef")==std::string::npos,"invalid SHA256");
-            MadeFor ignored;
-            auto &to=block=="model"?(made?made->model:ignored.model):(made?made->route:ignored.route);
+            auto &to=block=="model"?made->model:made->route;
             check(to.empty(),"named twice");
             to=where;
             continue;
@@ -114,11 +120,12 @@ struct Helpers {
         mnb_device *dev=nullptr;
         mnb_pool *pool=nullptr;
         bool started=false;
+        uint64_t payload=0; // packed experts handed over, without anything the helper adds
         std::string backend,pci;
         std::vector<mnb_pool_job> jobs;
         std::vector<int32_t> numbers;
         Card()=default;
-        Card(Card &&o) noexcept:lib(o.lib),dev(o.dev),pool(o.pool),backend(std::move(o.backend)),pci(std::move(o.pci)) {o.pool=nullptr;}
+        Card(Card &&o) noexcept:lib(o.lib),dev(o.dev),pool(o.pool),payload(o.payload),backend(std::move(o.backend)),pci(std::move(o.pci)) {o.pool=nullptr;}
         ~Card() {if(pool) lib->pool_destroy_v1(pool);}
         void ok(int status) const {if(status) throw std::runtime_error("expert helper "+backend+": "+lib->last_error(dev));}
     };
@@ -128,8 +135,7 @@ struct Helpers {
     std::vector<std::pair<int32_t,std::vector<Where>>> blocks;
     std::vector<Batch> batches; // since the last clear()
     uint32_t used=0,latent=0;
-    int32_t current=0;
-    uint32_t rows=0;
+    uint32_t max_rows=16;
     bool measure=false;
     std::string error;
     using Clock=std::chrono::steady_clock;
@@ -143,19 +149,24 @@ struct Helpers {
             if(c==cards.end()) throw std::runtime_error("expert helper is not open");
             auto b=std::find_if(blocks.begin(),blocks.end(),[&](const auto &k) {return k.first==p.block;});
             if(b==blocks.end()) b=blocks.insert(b,{p.block,std::vector<Where>(experts)});
-            for(size_t i=0;i<p.ids.size();i++) b->second[p.ids[i]]={int32_t(c-cards.begin()),uint32_t(i)};
+            for(size_t i=0;i<p.ids.size();i++) {
+                if(p.ids[i]>=b->second.size() || b->second[p.ids[i]].card>=0)
+                    throw std::runtime_error("invalid or repeated helper expert");
+                b->second[p.ids[i]]={int32_t(c-cards.begin()),uint32_t(i)};
+            }
         }
     }
     int start(int32_t block,uint32_t n,const int32_t *ids,const float *rows_in) {
         const auto t0=Clock::now();
         const auto b=std::find_if(blocks.begin(),blocks.end(),[&](const auto &k) {return k.first==block;});
         if(b==blocks.end()) throw std::runtime_error("block without helpers");
-        current=block; rows=n;
+        if(!ids || !rows_in || !n || n>max_rows || !used || used>b->second.size() || !latent)
+            throw std::runtime_error("invalid helper batch");
         for(auto &c: cards) {
             if(c.started) { // a batch that failed on the way
                 const float *lost=nullptr;
                 c.started=false;
-                (void)c.lib->pool_finish_v1(c.pool,&lost,nullptr);
+                c.ok(c.lib->pool_finish_v1(c.pool,&lost,nullptr));
             }
             c.jobs.clear(); c.numbers.clear();
         }
@@ -177,13 +188,16 @@ struct Helpers {
         return int(total);
     }
     int finish(int32_t *numbers,float *to) {
+        if(!numbers || !to) throw std::runtime_error("missing helper output");
         uint32_t at=0;
         const auto t0=Clock::now();
         for(auto &c: cards) if(!c.jobs.empty()) {
+            if(!c.started) throw std::runtime_error("expert helper was not started");
             const float *p=nullptr;
             mnb_pool_times t{};
             c.started=false;
             c.ok(c.lib->pool_finish_v1(c.pool,&p,measure?&t:nullptr));
+            if(!p) throw std::runtime_error("missing helper products");
             std::copy(c.numbers.begin(),c.numbers.end(),numbers+at);
             std::copy_n(p,c.jobs.size()*latent,to+size_t(at)*latent);
             at+=uint32_t(c.jobs.size());

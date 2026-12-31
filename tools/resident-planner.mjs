@@ -9,6 +9,7 @@ import {flashCodec} from '../runtime/wan/flash-codec.mjs';
 import {wireSize} from '../runtime/wan/link-format.mjs';
 import {routed} from '../runtime/wan/network.mjs';
 import {residentDemand} from './resident-demand.mjs';
+import {compileExact,selectExact} from './resident-exact.mjs';
 import {poolPair} from '../runtime/wan/expert-pool.mjs';
 import {fitsResidentFrame,validResidentUs,validateExpertPlan} from '../runtime/wan/resident-experts.mjs';
 
@@ -63,7 +64,7 @@ function workload(demand,minimum) {
 }
 
 export function compileResidentPlan(model,settings,profiles,reference=[],poolSplits) {
-  check(['flash','nano'].includes(model)&&keys(settings,['modelSha256','profiles','cards','links','minBatches']),'settings');
+  check(['flash','nano'].includes(model)&&keys(settings,['modelSha256','profiles','cards','links','minBatches','exact']),'settings');
   const {cards,links=[],modelSha256,minBatches=20}=settings;
   check(Number.isSafeInteger(minBatches)&&minBatches>=1,'minBatches');
   check(Array.isArray(cards)&&cards.length>=2&&cards.length<=72&&Array.isArray(links)&&links.length<=512,'hardware inventory');
@@ -101,7 +102,7 @@ export function compileResidentPlan(model,settings,profiles,reference=[],poolSpl
     check(a&&b,'link endpoint');
     const copy=bytes=>bytes/(bandwidthGBps*1e6);
     plan.links.push({site,from,to,us:micros(latencyUs/1000+mean(loads[0],x=>copy(transfer(x.rows))))});
-    if(!link.split) continue;
+    if(!link.split||settings.exact) continue;
     for(const [i,xs] of loads.entries()) {
       if(xs.some(x=>!x.cuts)) continue;
       // Keep both sets of prices private until the roster is known. Send
@@ -120,6 +121,7 @@ export function compileResidentPlan(model,settings,profiles,reference=[],poolSpl
       poolSplits?.push(deltas(true));
     }
   }
+  if(settings.exact!==undefined&&settings.exact!==false) plan.exact=compileExact(model,settings,profiles,demand);
   return validateExpertPlan(plan,model,modelSha256);
 }
 
@@ -129,7 +131,7 @@ export function priceRoster(source,modelSha256,sites,{single,log=()=>{},rows}={}
   if(!source) return;
   const {plan,bindings}=source;
   check(plan.modelSha256===modelSha256,'calibration for the active model digest');
-  const selected=[],ids=new Map();
+  const selected=[],ids=new Map(),bindingIndices=[];
   const siteName=site=>single&&site===single?'remote':site;
   const namedWorker=single&&bindings.some(c=>c.site===single);
   for(const {id,devices} of sites) for(const d of devices) {
@@ -137,6 +139,7 @@ export function priceRoster(source,modelSha256,sites,{single,log=()=>{},rows}={}
     const i=bindings.findIndex(c=>c.site===site&&c.id===d.id),binding=bindings[i];
     if(!binding||binding.pci!==undefined&&binding.pci!==(d.pci??d.worker?.pci)||
        binding.arch!==undefined&&binding.arch!==d.worker?.arch) {
+      check(!plan.exact?.fixed.length,'fixed map roster or binding');
       log('Resident expert placement unavailable for this roster. Using standard automatic placement.');
       return;
     }
@@ -148,6 +151,7 @@ export function priceRoster(source,modelSha256,sites,{single,log=()=>{},rows}={}
       Math.max(0,Math.round((observed-reference)*1000)):0;
     selected.push({...plan.cards[i],site:siteName(site),us:us.map(v=>v+base)});
     ids.set(site+'/'+d.id,d.worker);
+    bindingIndices.push(i);
   }
   const subset=xs=>xs.filter(x=>ids.has(x.site+'/'+x.from)&&ids.has(x.site+'/'+x.to))
     .map(x=>({...x,site:siteName(x.site)}));
@@ -159,11 +163,13 @@ export function priceRoster(source,modelSha256,sites,{single,log=()=>{},rows}={}
     return {...s,deltaUs:source.poolSplits[i]};
   });
   const priced={...plan,cards:selected,splits:subset(splits),links:subset(plan.links)};
+  if(plan.exact) priced.exact=selectExact(plan,selected,siteName,bindingIndices);
   // The source passed validation at compile time. A live residual may push
   // either a price or the control frame past its limit. Do not partly price it.
   const byId=new Map(selected.map(c=>[c.site+'/'+c.id,c.us]));
   if(!fitsResidentFrame(priced)||selected.some(c=>!c.us.every(validResidentUs))||
     priced.splits.some(s=>s.deltaUs.some(delta=>!validResidentUs(byId.get(s.site+'/'+s.from)[s.layer-1]+delta)))) {
+    check(!plan.exact?.fixed.length,'fixed map exceeds price or control frame range');
     log('Live expert prices exceeded the supported range. Using standard automatic placement.');
     return;
   }
@@ -194,6 +200,7 @@ if(process.argv[1]&&import.meta.url===pathToFileURL(process.argv[1]).href) {
   if(process.argv.length!==3) throw Error('Usage: node tools/resident-planner.mjs SETTINGS.json');
   for(const {plan} of Object.values(await loadResidentPricing(process.argv[2]))) {
     console.log(plan.model+' '+plan.cards.length+' GPU profiles, '+plan.links.length+' local links, '+
-      plan.splits.length+' directional layer split estimates');
+      (plan.exact?plan.exact.blocks.length+' exact layers, '+plan.exact.edges.length+' directed links':
+        plan.splits.length+' directional layer split estimates'));
   }
 }

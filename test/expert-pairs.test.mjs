@@ -97,6 +97,18 @@ test('mixed expert profiles distinguish equal ordinals by backend in either dire
   }
 });
 
+test('arbitrary sets distinguish two helpers of the same backend from their owner',()=>{
+  const p=fixture([['verify',[[0,1,49,50],[0,1,49,50]]]]);
+  delete p.helper;
+  p.placed=[49,50].map(e=>({block:3,backend:'hip',experts:[e]}));
+  p.blocks[0].placed=p.placed.map(()=>({selections:2,batches:1,rows:2}));
+  const block=summarizeProfile(p,64).blocks[0];
+  const {coverage,pairs}=inspectPairs(p,block,64);
+  assert.equal(coverage.sameDeviceEvents,2);
+  assert.equal(coverage.crossDeviceEvents,10);
+  assert.equal(pairs.find(x=>x.experts.join()==='49,50').coLocated,false);
+});
+
 test('positive excess with support beats large singleton lift and ubiquitous pairs',()=>{
   const p=fixture([['verify',Array(12).fill([0,1,8,9])],['verify',[...Array(10).fill([2,3,8,9]),[4,5,8,9]]]]);
   const block=summarizeProfile(p,64).blocks[0],result=inspectPairs(p,block,64);

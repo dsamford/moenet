@@ -1,4 +1,5 @@
-// Pricing only. A cost record cannot change a budget, native binding or file range.
+import {validateExact} from './resident-exact.mjs';
+// A cost record cannot change a budget, native binding or file range.
 // Integer microseconds keep independent Flash assignments reproducible.
 export const residentKeepRatio=1.03;
 const size={flash:36,nano:28};
@@ -23,7 +24,7 @@ function requireCost(ok) {
 // Explicit whitelist at the worker boundary. Never accept filenames, free memory,
 // ordinals to launch, profiling records, or replacement device IDs here.
 export function validateExpertPlan(plan,model,digest) {
-  requireCost(hasOnly(plan,['model','modelSha256','cards','splits','links'])&&
+  requireCost(hasOnly(plan,['model','modelSha256','cards','splits','links','exact'])&&
     (model==='flash'||model==='nano')&&plan.model===model&&
     typeof plan.modelSha256==='string'&&/^[a-f0-9]{64}$/.test(plan.modelSha256)&&
     (digest===undefined||digest===plan.modelSha256));
@@ -49,6 +50,10 @@ export function validateExpertPlan(plan,model,digest) {
       requireCost(vector(c.deltaUs,cuts,x=>Number.isSafeInteger(x)&&validResidentUs(base+x)));
     } else requireCost(validResidentUs(c.us));
   }
+  if(plan.exact!==undefined) {
+    requireCost(!plan.splits.length);
+    validateExact(plan.exact,model,plan.cards);
+  }
   if(!fitsResidentFrame(plan)) throw Error('Invalid resident expert placement costs: Flash exceeds 48000 bytes. Supply fewer split links.');
   return plan;
 }
@@ -73,7 +78,7 @@ export function residentStages(plan,cards,model) {
   // Nano prices stay on the coordinator and can cover several machines.
   // Index only on demand so whole-layer searches never scan the split table.
   let splits;
-  return {cost,
+  return {cost,...(plan.exact&&{plan}),
     costs(counts) {
       let start=0;
       return counts.map((n,i)=>{const v=cost(i,start,n);start+=n;return v;});

@@ -5,7 +5,7 @@ import {maxCards as maxLinuxGpus} from './layer-files.mjs';
 import {pciAddress} from './gpu-memory.mjs';
 import {isNative,peerWorkers,workerSummary,measuredLayers} from './gpu-native.mjs';
 import {chooseElastic} from './elastic-placement.mjs';
-import {offersNanoSplit} from './nano-split.mjs';
+import {offersNanoExact,offersNanoSplit} from './nano-split.mjs';
 
 export function validateInventory(devices,summaries,profile) {
   if(!Array.isArray(devices)||devices.length<1||devices.length>maxLinuxGpus||!Array.isArray(summaries))
@@ -22,6 +22,7 @@ export function validateInventory(devices,summaries,profile) {
     ids.add(id); addresses.add(pci);
     return {id,pci,freeBytes:d.freeBytes,totalBytes:d.totalBytes,layerMs:d.layerMs,
       ...(d.nanoSplit===true&&{nanoSplit:true}),
+      ...(d.nanoExact===true&&{nanoExact:true}),
       ...(d.vramLimitBytes!==undefined&&{vramLimitBytes:d.vramLimitBytes})};
   });
   const workers=peerWorkers(summaries,[...ids],profile);
@@ -74,7 +75,8 @@ export async function inventory({discover,profile,limits,test,time,saved,refused
       const {ms8,ms16}=Object.values(result.times)[0];
       if(![ms8,ms16].every(x=>Number.isFinite(x)&&x>0)) throw Error('Bad device timing');
       Object.assign(saved,result.times);
-      devices.push({...d,pci,layerMs:rows===16?ms16:ms8,...(offersNanoSplit(checked)&&{nanoSplit:true})});
+      devices.push({...d,pci,layerMs:rows===16?ms16:ms8,...(offersNanoSplit(checked)&&{nanoSplit:true}),
+        ...(offersNanoExact(checked)&&{nanoExact:true})});
       workers.push(workerSummary(checked));
     } catch(error) {
       if(running) refused.set(key,error.message);

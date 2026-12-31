@@ -26,9 +26,14 @@ function localDevice(d) {
     typeof d.pci==='string'&&/^[0-9a-f]{4}:[0-9a-f]{2}:[0-9a-f]{2}\.[0-7]$/.test(d.pci)&&pciAddress(d.pci)===d.pci;
 }
 
+export function checkPoolDevices(from,to) {
+  if(!poolPair(from,to)||!localDevice(from)||!localDevice(to))
+    throw Error('Invalid local native expert pool binding');
+}
 export function poolMove(block,firstExpert,to,from) {
+  checkPoolDevices(from,to);
   if(!Number.isInteger(block)||block<0||block>51||!Number.isInteger(firstExpert)||
-    firstExpert<32||firstExpert>480||firstExpert%32||!poolPair(from,to)||!localDevice(from)||!localDevice(to))
+    firstExpert<32||firstExpert>480||firstExpert%32)
     throw Error('Invalid local native expert pool binding');
   return [block,firstExpert,to.index,to.pci,to.backend,to.path,from.pci].join(',');
 }

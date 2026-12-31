@@ -4,7 +4,7 @@
 import {gpuWarmReserve,maxGpuDraft} from '../runtime/wan/context.mjs';
 import {mtp} from '../runtime/wan/decoder.mjs';
 import {chooseChain,reviewChain} from './gpu-chain-plan.mjs';
-import {nanoAssignment} from '../runtime/wan/nano-split.mjs';
+import {nanoAssignment,publicNanoPlacement} from '../runtime/wan/nano-split.mjs';
 
 const everyPart=Array.from({length:28},(_,i)=>i);
 
@@ -53,7 +53,7 @@ export async function runChain({members,first,settings,options,relayed,coordinat
     placement=chooseChain({...await plan(),spare:resident,previous:placement});
     if(reload) review={...review,to:placement.layerCounts};
     activeReturn=placement.returnMode;
-    log('Placement '+ids.join(', ')+' '+JSON.stringify(placement));
+    log('Placement '+ids.join(', ')+' '+JSON.stringify(publicNanoPlacement(placement)));
     const parts=chainParts(placement);
     // Each machine fetches only what it needs and does not have.
     await all((c,i)=>{

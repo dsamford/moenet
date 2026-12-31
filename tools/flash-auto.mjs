@@ -124,6 +124,10 @@ export function assembleFlash(trial,probes) {
     const cards=sites.flatMap(s=>s.devices.map(c=>({...c,site:s.id})));
     if(cards.length!==plan.cards.length||!residentStages(plan,cards,'flash'))
       throw Error('Resident expert costs disagree with the Flash inventory');
+    for(const {site,from,to} of plan.exact?.fixed??[]) {
+      for(const id of [from,to]) if(!poolWorker(cards.find(c=>c.site===site&&c.id===id)?.worker))
+        throw Error('Fixed Flash expert placement requires a qualified local pool at both endpoints');
+    }
     snapshot.expertPlan=structuredClone(plan);
   }
   if(format!==undefined&&formats!==undefined) throw Error('Remove "format" from the settings to choose one for each class of link');

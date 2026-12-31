@@ -10,6 +10,7 @@ import {createInterface} from 'node:readline';
 import {join} from 'node:path';
 import {flashId,flashRouted,flashMaxRemote} from './flash-model.mjs';
 import {checkFlashManifest,flashMoveEnv} from './flash-experts.mjs';
+import {admitExpertList,exactPoolEnv,expertRouteRevision,parsePoolMemory,readExpertList} from './flash-pools.mjs';
 import {flashCodec} from './flash-codec.mjs';
 import {flashSession,flashLinkSession,flashHandshake,serveFlashHop,flashPipeReader} from './flash-chain.mjs';
 import {flashWaitMs} from './flash-enrolled.mjs';
@@ -32,7 +33,7 @@ import {flashReservationKey} from './flash-resident.mjs';
 import {limit,send} from './peer.mjs';
 import {listenChain,dialChain} from './chain-tls.mjs';
 import {blame} from './run-report.mjs';
-import {answerFlash,beginReport,describeDecoder,describeFlash,failedAlone,probeFlashPaths,reportFailure,shareFailure,shareReport} from './flash-report.mjs';
+import {answerFlash,beginReport,describeDecoder,describeFlash,failedAlone,incomingFlashMemory,probeFlashPaths,reportFailure,shareFailure,shareReport} from './flash-report.mjs';
 
 const deadline=600000;
 const hash=b=>createHash('sha256').update(b).digest('hex');
@@ -173,16 +174,32 @@ export function flashStageSpec(plan,session,d,workers,manifest,dir,threads=2) {
   // SYCL executes pool jobs independently, without the mixer switch.
   const mixed=plan.expertMoves?.some(m=>m.site===d.site)||
     workers.some(v=>poolWorker(v)&&['cuda','hip'].includes(v.backend));
+  const exact=exactPoolEnv({plan,session,device:d.id,workers});
   const env={...nativeEnvironment(w.id),...nativeVariables(w),...expertEnvironment(w,poolSource(w,mixed),undefined,session.manifestSha256),
     MNB_MODEL:flashId,MOENET_CONTEXT:String(session.context),
     MOENET_LAYER_FILES:'1',MOENET_CHAIN:'1',MOENET_COMPACT:'1',MOENET_GPU_ROWS:String(session.rows),
-    ...flashMoveEnv(plan,d.id,workers)};
+    ...(exact?.env??flashMoveEnv(plan,d.id,workers))};
+  // Experiment: a list may choose which experts this machine's approved moves carry.
+  // It changes neither the block, their number nor the card.
+  let placed;
+  if(process.env.MOENET_EXPERT_PLACEMENT) {
+    if(plan.expertMoves?.some(m=>m.ids&&m.site===d.site))
+      throw Error('Choose either a resident Flash expert map or a local expert list');
+    const {path,text}=readExpertList(process.env.MOENET_EXPERT_PLACEMENT);
+    placed=admitExpertList(text,{plan,session,device:d.id,workers});
+    if(placed) {
+      if(w.backend!=='hip'||!env.MNB_HIP_EXPERT_MOVE) throw Error('Expert list: '+d.id+' cannot leave experts to another card');
+      Object.assign(env,{MOENET_EXPERT_PLACEMENT:path,MOENET_EXPERT_ADMISSION:placed.admission});
+      delete env.MNB_HIP_EXPERT_MOVE;
+      if(process.env.MOENET_EXPERT_TIMES==='1') env.MOENET_EXPERT_TIMES='1';
+    }
+  }
   // One line per batch, for the run report.
   if(gpuTimingEnabled()) env.MOENET_GPU_TIMING='1';
   if(hopTracing()) env.MOENET_HOP_TRACE='1';
   if(session.rollback===7) env.MOENET_GPU_DRAFTS='7';
   if(d.tail) Object.assign(env,{MOENET_TAIL_GGUF:join(dir,manifest.tail.file),MOENET_RETURN_HEAD:'1'});
-  return {w,env,blocks,args:[paths[0],w.id,String(threads),blocks.join(','),...paths.slice(1)]};
+  return {w,env,blocks,placed:exact?.placements??placed,args:[paths[0],w.id,String(threads),blocks.join(','),...paths.slice(1)]};
 }
 
 // `offered` are the hand-offs that the worker may accept. Returns the ones it does.
@@ -198,7 +215,7 @@ export function checkFlashStage(buffer,session,d,offered=0) {
 
 // Validate actual allocations before accepting any frames. Account for
 // peer buffers on the receiving card even though the owner allocated them.
-export function flashMemory(lines,state,move) {
+export function flashMemory(lines,state,move,placed) {
   const memory=/^MOENET_GPU_MEMORY WEIGHTS (\d+) STATE (\d+) SCRATCH (\d+) HOST (\d+)$/;
   const peer=/^MOENET_GPU_EXPERT_MOVE BLOCK (\d+) FIRST (\d+) WEIGHTS (\d+) SCRATCH (\d+) HOST (\d+)$/;
   function fields(re,line) {
@@ -206,11 +223,29 @@ export function flashMemory(lines,state,move) {
     if(!values||!values.every(Number.isSafeInteger)) throw Error('Bad Flash allocation report');
     return values;
   }
-  if(lines.length!==(move?2:1)) throw Error('Unexpected Flash allocation count');
+  const chosen=/^MOENET_EXPERT_PLACED BLOCK (\d+) TO (hip|cuda|sycl) (\S+) EXPERTS (\d+)$/;
+  const pooled=/^MOENET_EXPERT_HELPER_MEMORY (hip|cuda|sycl) (\S+) PAYLOAD (\d+) WEIGHTS (\d+) SCRATCH (\d+) HOST (\d+)$/;
+  if(!Array.isArray(placed)&&lines.length!==(move?placed?3:2:1)) throw Error('Unexpected Flash allocation count');
   const [weights,cache,scratch,host]=fields(memory,lines.at(-1));
   if(!weights||!cache||BigInt(cache)!==state) throw Error('Incorrect Flash worker allocation');
   const result={weights,cache,scratch,host};
-  if(move) {
+  if(Array.isArray(placed)) {
+    if(Boolean(move)!==Boolean(placed.length)) throw Error('Missing exact Flash expert allocation');
+    result.peers=parsePoolMemory(lines.slice(0,-1),placed);
+  } else if(move&&placed) {
+    // The worker checked the list itself before it opened the helper. Its own account of
+    // what it did must still name the approved block, card and number.
+    const [,block,backend,pci,experts]=chosen.exec(lines[0])??[];
+    const [,kind,at,...rest]=pooled.exec(lines[1])??[];
+    const [payload,bytes,work,pinned]=rest.map(Number);
+    // The experts must be exactly those approved. What the helper adds to them, such as the
+    // address tables of an Arc card, counts against its budget in flashAllocations.
+    if(Number(block)!==flashRouted[move.layer-1]||placed.block!==Number(block)||Number(experts)!==move.experts||
+       [backend,kind].some(b=>b!==placed.backend)||[pci,at].some(p=>!placed.pci||p!==placed.pci)||
+       ![payload,bytes,work,pinned].every(Number.isSafeInteger)||payload!==move.bytes||bytes<payload)
+      throw Error('The worker placed other experts than approved: '+lines[0]+' '+lines[1]);
+    result.peer={device:move.to,weights:bytes,scratch:work,host:pinned};
+  } else if(move) {
     const [block,first,bytes,work,pinned]=fields(peer,lines[0]);
     if(block!==flashRouted[move.layer-1]||first!==move.firstExpert||bytes!==move.bytes||
        (move.pool===1&&(!work||work>16*2**20)))
@@ -223,10 +258,12 @@ export function flashMemory(lines,state,move) {
 export function flashAllocations(cards,stages,budgets,decoder) {
   if(cards.length!==stages.length||cards.some((d,i)=>stages[i].id!==d.id||!stages[i].memory))
     throw Error('Incomplete Flash memory evidence');
+  for(const {memory} of stages) for(const peer of memory.peers??[])
+    if(!cards.some(d=>d.id===peer.device)) throw Error('Missing Flash expert helper');
   return cards.map((d,i)=>{
     const {memory}=stages[i];
-    const peer=stages.find(s=>s.memory.peer?.device===d.id)?.memory.peer;
-    const native=memory.weights+memory.cache+memory.scratch+(peer?peer.weights+peer.scratch:0);
+    const incoming=incomingFlashMemory(stages,d.id);
+    const native=memory.weights+memory.cache+memory.scratch+incoming.weights+incoming.scratch;
     let coordinator=0;
     if(d.coordinator&&decoder) {
       const entries=[decoder.weightBytes,decoder.headBytes,decoder.cacheBytes,decoder.headCacheBytes,decoder.computeBytes];
@@ -280,8 +317,8 @@ export async function openStage(bin,spec,session,d,move,signal,onExit,handoff) {
     if(line.startsWith('MOENET_GPU_HOP ')) {hops?.line(d.id,line);return;}
     if(/^MOENET_GPU_(SHADERS|GRAPH) /.test(line)) observe?.(line);
     if(line.startsWith('MOENET_GPU_DEVICE ')) opened.resolve(line);
-    if(/^MOENET_GPU_(EXPERT_WARNING|KERNELS) /.test(line)) console.error(w.id,line);
-    if(/^MOENET_GPU_(EXPERT_MOVE|MEMORY) /.test(line)) {
+    if(/^MOENET_(GPU_(EXPERT_WARNING|KERNELS)|EXPERT_PLACED|EXPERT_HELPER|EXPERT_HELPER_MEMORY|EXPERT_EXCHANGE) /.test(line)) console.error(w.id,line);
+    if(/^MOENET_(GPU_(EXPERT_MOVE|MEMORY)|EXPERT_PLACED|EXPERT_HELPER_MEMORY) /.test(line)) {
       evidence.push(line);
       if(line.startsWith('MOENET_GPU_MEMORY ')) allocated.resolve();
     }
@@ -305,7 +342,7 @@ export async function openStage(bin,spec,session,d,move,signal,onExit,handoff) {
     confirmNative(await limit(opened.promise,10000),w.id,w);
     await limit(allocated.promise,10000);
     if(expert) await expert.check(limit);
-    memory=flashMemory(evidence,header.readBigUInt64LE(16),move);
+    memory=flashMemory(evidence,header.readBigUInt64LE(16),move,spec.placed);
     if(child.exitCode!==null||child.signalCode!==null) throw Error('Native worker exited while loading');
     if(onExit) child.once('exit',onExit);
   } catch(e) {
@@ -683,6 +720,8 @@ async function runSite(config,snapshot,options,{path,paths,preparePeers,qualific
     budgets=checkFlashBudget(local,workers,gpus,inventory,caps);
     await checkFlashQualification({config,workers,gpus,signal,qualification});
     if(index===0) binding=flashCoordinatorOptions(config,session,flashDecoderBinding(local[0],gpus),workers,gpus);
+    if(plan.expertMoves.some(m=>m.site===config.site))
+      console.error('Expert route on '+config.site+' '+expertRouteRevision(plan,session,config.site,workers));
     specs=local.map(d=>flashStageSpec(plan,session,d,workers,manifest,config.modelDir,config.threads));
   }
   const mode=handoffMode();

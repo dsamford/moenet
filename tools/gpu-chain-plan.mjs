@@ -5,7 +5,7 @@
 // Planning only: no sockets.
 import {isDeepStrictEqual} from 'node:util';
 import {maxGpuDraft} from '../runtime/wan/context.mjs';
-import {nanoSplits,nanoSplitCuts} from '../runtime/wan/nano-split-layout.mjs';
+import {nanoFixedCosts,nanoSplits} from '../runtime/wan/nano-split-layout.mjs';
 import {nanoMargin} from '../runtime/wan/nano-split.mjs';
 import {defaultGpuPipeline} from '../runtime/wan/lanes.mjs';
 import {mtp} from '../runtime/wan/decoder.mjs';
@@ -17,7 +17,7 @@ import {runtimeReserve} from '../runtime/wan/gpu-cards.mjs';
 import {residentKeepRatio,residentStages,validateExpertPlan} from '../runtime/wan/resident-experts.mjs';
 import {selectMachines,cardBudget as budget} from '../runtime/wan/elastic-placement.mjs';
 import {routed} from '../runtime/wan/network.mjs';
-import {chooseLayers,gpuBudget,gpuDraftSelection,layerWeights,plannedRows} from './gpu-plan.mjs';
+import {chooseNanoLayers,gpuBudget,gpuDraftSelection,layerWeights,plannedRows} from './gpu-plan.mjs';
 import {stageCap,stageContext} from './native-long.mjs';
 import {relayText} from './gpu-report.mjs';
 
@@ -79,7 +79,7 @@ function chainPrices(stages,coordinator,chain,counts) {
 // Relay cost for a subset depends on its final machine, so retain each
 // possible ending separately. The shortlist is exact for whole-layer fit.
 // Helper-only alternatives are evaluated on the shortlisted orders.
-function largeOrders(coordinator,pool,{include,current,most,wantsHead,returnMode,spare,demand,stages}) {
+function largeOrders(coordinator,pool,{include,current,most,wantsHead,returnMode,spare,demand,stages,forced}) {
   const n=routed.length,required=pool.reduce((mask,m,i)=>include.includes(m.id)?mask|1<<i:mask,0);
   const endsShort=m=>wantsHead&&m.tail===true;
   const modes=new Set(pool.map(endsShort));
@@ -96,6 +96,7 @@ function largeOrders(coordinator,pool,{include,current,most,wantsHead,returnMode
       (a.first<b.first||(a.first===b.first&&(a.second<b.second||(a.second===b.second&&a.fetch<b.fetch)))));
     // Advance through all the cards of one machine, in their fixed order.
     function advance(machine,from) {
+      const fixed=forced?.(machine,less);
       for(const [i,card] of machine.cards.entries()) {
         const grid=demand(machine,card,machine===coordinator&&i===0,head);
         const room=Math.max(0,budget(card)-less),ms=card.layerMs??defaultLayerMs;
@@ -109,9 +110,10 @@ function largeOrders(coordinator,pool,{include,current,most,wantsHead,returnMode
             const count=end-start,need=grid[start][count];
             if(need===Infinity) break; // every longer cut also lacks this file
             if(!machine.held.includes(end-1)) fetch++;
-            const elapsed=price?price(start,count):count*ms;
+            if(fixed&&!fixed[i].fits(start,count)) continue;
+            const elapsed=(price?price(start,count):count*ms)+(fixed?.[i].ms??0);
             const cost=prefix.cost+elapsed,peak=Math.max(prefix.peak,elapsed);
-            const next={order:prefix.order,short:prefix.short+Math.max(0,need-room),cost,peak,
+            const next={order:prefix.order,short:prefix.short+Math.max(0,need+(fixed?.[i].bytes??0)-room),cost,peak,
               first:balance?peak:cost,second:balance?cost:peak,fetch};
             if(better(next,to[end])) to[end]=next;
           }
@@ -159,6 +161,8 @@ export function chooseChain({tokens,profile,outputCap=stageCap,rows,draftMode,po
   // Batches sent ahead carry about as many rows per round trip as fixed-3.
   const draft=gpuDraftSelection(draftMode,{policy}),k=draft.draftMode==='ahead'?3:draft.proposalLimit;
   const maxDraft=draft.draftMode==='fixed'?mtp.width:maxGpuDraft,weights=layerWeights(model,true);
+  const pinned=expertPlan?.exact?.fixed;
+  if(pinned?.length) include=[...new Set([...include,...pinned.map(m=>m.site).filter(id=>id!=='coordinator')])];
   const {byId,pool,admits}=selectMachines(machines,include,exclude);
   if(order&&(!Array.isArray(order)||!order.length||new Set(order).size!==order.length||!admits(order)))
     throw Error('The loaded route does not match the selected machines');
@@ -194,8 +198,19 @@ export function chooseChain({tokens,profile,outputCap=stageCap,rows,draftMode,po
   // A loaded session keeps its machines and their order.
   const fixed=order?.map(id=>byId.get(id));
   const stages=chainStages(expertPlan,profile,coordinator,fixed??pool);
+  if(pinned?.length&&!stages) throw Error('Fixed Nano expert placement needs matching card prices');
+  const pinnedCosts=new Map();
+  const forced=pinned?.length?(machine,less)=>{
+    const site=machine===coordinator?'coordinator':machine.id,key=site+'/'+less;
+    if(!pinnedCosts.has(key)) {
+      const costs=nanoFixedCosts(machine.cards.map(c=>({...c,site})),expertPlan,less,true);
+      if(!costs) throw Error('Invalid fixed Nano expert placement for '+site);
+      pinnedCosts.set(key,costs);
+    }
+    return pinnedCosts.get(key);
+  }:undefined;
   const candidates=fixed?[fixed]:pool.length<6?[...chains(pool,include.map(id=>byId.get(id)),most)]:
-    largeOrders(coordinator,pool,{include,current,most,wantsHead,returnMode,spare,demand,stages});
+    largeOrders(coordinator,pool,{include,current,most,wantsHead,returnMode,spare,demand,stages,forced});
   const prepared=candidates.map(chain=>{
     const cards=[coordinator,...chain].flatMap((m,box)=>m.cards.map(c=>({...c,machine:m,box,budgetBytes:budget(c)})));
     const head=wantsHead&&chain.at(-1).tail===true;
@@ -222,14 +237,15 @@ export function chooseChain({tokens,profile,outputCap=stageCap,rows,draftMode,po
     const need=(i,start,count)=>grids[i][start][count];
     const absent=(i,start,count)=>Array.from({length:count},(_,j)=>start+j).filter(p=>!cards[i].machine.held.includes(p)).length;
     const prices=stages&&[coordinator,...chain].flatMap(m=>stages.get(m));
-    let {counts,closest:near}=chooseLayers(cards,()=>true,i=>cards[i].layerMs??defaultLayerMs,need,
-      routed.length,prices&&((i,start,count)=>prices[i](start,count)));
     // Scope both ordinals and directional prices to the actual machine.
     // A HIP helper needs no files from the other end of a WAN link.
-    const scoped=stages&&expertPlan.splits.length&&cards.some(c=>c.nanoSplit===true)?
+    const scoped=stages&&(expertPlan.splits.length||expertPlan.exact)&&cards.some(c=>c.nanoSplit===true)?
       cards.map(c=>({...c,site:c.box?c.machine.id:'coordinator'})):undefined;
     const pricing=scoped&&residentStages(expertPlan,scoped,'nano');
-    if(!counts&&pricing) counts=nanoSplitCuts({cards:scoped,stages:pricing,cut:()=>true,vram:need,reserved:less,previous});
+    if(pinned?.length&&!pricing) return;
+    const {counts,closest:near}=chooseNanoLayers(scoped??cards,()=>true,i=>cards[i].layerMs??defaultLayerMs,
+      need,pricing??(prices&&{cost:(i,start,count)=>prices[i](start,count)}),previous,less);
+    if(!counts&&pinned?.length) return;
     const list=counts??near;
     if(!list) return;
     let start=0,fetch=0;
@@ -272,6 +288,7 @@ export function chooseChain({tokens,profile,outputCap=stageCap,rows,draftMode,po
     found.push(plan);
     best=Math.min(best,plan.roundMs);
   }
+  if(!found.length&&pinned?.length) throw Error('Insufficient GPU memory, eligible workers or cached layers for fixed Nano expert placement');
   if(!found.length) throw Error(closest?
     'Insufficient GPU memory for '+tokens+' prompt and '+outputCap+' output tokens on '+(include.length?'any chain with the requested machines':'all ready machines')+'. Closest split '+closest.layerCounts.join('/')+': '+closest.text:
     'No layer split fits the layer files of these machines. Let one of them download layers, without --cache-only');

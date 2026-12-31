@@ -1,6 +1,8 @@
 // One owner keeps its router, state and a prefix of the last routed layer.
 // The helper always owns whole layers as well. No peer opens another file.
 import {routed} from './network.mjs';
+import {isDeepStrictEqual} from 'node:util';
+import {exactLayout} from './resident-exact.mjs';
 import {compatibleNanoPair,nanoExpertBytes,nanoIpcBytes,nanoMargin} from './nano-split.mjs';
 
 const tile=32,experts=512,maxTiles=experts/tile-1,unit=nanoExpertBytes*tile;
@@ -8,6 +10,92 @@ const tile=32,experts=512,maxTiles=experts/tile-1,unit=nanoExpertBytes*tile;
 function reserve(reserved,i) {
   const held=Array.isArray(reserved)?reserved[i]:reserved;
   return nanoIpcBytes+nanoMargin-Math.min(nanoMargin,Math.max(0,held??0));
+}
+
+// A fixed set constrains layer ownership, not just the final split. Its
+// accounting is independent of the cut, so include it in the interval DP.
+// The full range here only prices the requested sets; the resulting
+// ownership constraint and actual memory are checked on every candidate.
+export function nanoFixedCosts(cards,plan,reserved=0,partial=false) {
+  if(!plan?.exact?.fixed.length) return;
+  const priced=exactLayout({model:'nano',plan,partial,cards:cards.map(c=>({...c,
+    firstLayer:1,lastLayer:routed.length,spareBytes:2**40}))});
+  if(!priced?.fits) return;
+  return cards.map(({site,id},i)=>{
+    const layers=priced.moves.filter(m=>m.site===site&&m.from===id).map(m=>m.layer);
+    const first=Math.min(...layers),last=Math.max(...layers);
+    return {fits:(start,count)=>start<first&&start+count>=last,
+      bytes:priced.deltas[i]+priced.ipc[i]+(priced.ipc[i]?reserve(reserved,i)-nanoIpcBytes:0),
+      ms:priced.costUs[i]/1000};
+  });
+}
+
+// Build exactly the card table being launched. Re-credit only margins
+// already held back by the outer planner. The allocator charges the full
+// physical margin on every participant, regardless of its partner count.
+function exactPlacement(devices,layerCounts,plan,reserved) {
+  let start=0;
+  const cards=devices.map((d,i)=>{
+    const firstLayer=start+1;
+    start+=layerCounts[i];
+    const held=nanoMargin+nanoIpcBytes-reserve(reserved,i);
+    return {...d,firstLayer,lastLayer:start,spareBytes:d.budgetBytes-d.estimatedVramBytes+held};
+  });
+  const result=exactLayout({model:'nano',plan,cards});
+  if(!result?.fits) return;
+  const adjusted=devices.map((d,i)=>{
+    const ipcBytes=result.ipc[i],estimatedVramBytes=d.estimatedVramBytes+result.deltas[i]+ipcBytes;
+    return {...d,estimatedVramBytes,spareBytes:d.budgetBytes-estimatedVramBytes,...(ipcBytes&&{ipcBytes})};
+  });
+  if(adjusted.some((d,i)=>d.spareBytes<(d.ipcBytes?reserve(reserved,i)-nanoIpcBytes:0))) return;
+  return {devices:adjusted,delta:result.costUs,moves:result.moves};
+}
+
+// Auto only. Several cards can share the same helper, so the disjoint
+// suffix matching below is inapplicable. Bound the shortlist per endpoint.
+// Give a deficit credit only for priced blocks in that interval, and
+// require the actual grouped allocation to pass before admitting any cut.
+function exactCuts(cards,stages,cut,vram,reserved) {
+  const plan=stages.plan,{blocks,maxExperts,edges}=plan.exact;
+  const index=cards.map(c=>plan.cards.findIndex(d=>c.site===d.site&&c.id===d.id));
+  const enabled=cards.map((c,i)=>edges.some(([a,b])=>a===index[i]&&cards.some((d,j)=>
+    b===index[j]&&compatibleNanoPair(c,d))));
+  if(!enabled.some(Boolean)) return;
+  const cap=Math.floor(maxExperts/tile)*unit;
+  const n=routed.length,relief=Array(n+1).fill(0);
+  for(const b of blocks) relief[b.layer]=cap;
+  for(let k=1;k<=n;k++) relief[k]+=relief[k-1];
+  const choices=cards.map(()=>Array.from({length:n},()=>[]));
+  for(let i=cards.length-1;i>=0;i--) for(let s=i;s<n;s++) {
+    if(!cut(i,s)) continue;
+    for(let end=s+1;end<=n;end++) {
+      if(i===cards.length-1?end!==n:!choices[i+1][end]?.length) continue;
+      const count=end-s,bytes=vram(i,s,count),spare=cards[i].budgetBytes-bytes;
+      if(!Number.isFinite(bytes)||spare<0&&(!enabled[i]||spare+relief[end]-relief[s]<reserve(reserved,i))) continue;
+      choices[i][s].push({count,end,bytes,spare,cost:stages.cost(i,s,count)**2});
+    }
+  }
+  // Within a machine the sum of the released bytes is zero. No amount
+  // of splitting can repair an aggregate shortfall in this address space.
+  const rank=(a,b)=>a.cost-b.cost||a.short-b.short;
+  let paths=[[{counts:[],needs:[],cost:0,short:0,room:0}]];
+  for(const [i,card] of cards.entries()) {
+    const next=[],last=card.site!==cards[i+1]?.site;
+    for(const [s,from] of paths.entries()) if(from) for(const choice of choices[i][s]) {
+      for(const p of from) {
+        const room=p.room+choice.spare;
+        if(last&&room<0) continue;
+        (next[choice.end]??=[]).push({counts:[...p.counts,choice.count],needs:[...p.needs,choice.bytes],
+          cost:p.cost+choice.cost,short:p.short+Math.max(0,-choice.spare),room:last?0:room});
+      }
+    }
+    paths=next.map(group=>group.sort(rank).slice(0,96));
+    if(!paths.length) return;
+  }
+  for(const {counts,needs} of paths[n]??[]) {
+    const devices=cards.map((d,i)=>({...d,estimatedVramBytes:needs[i]}));
+    if(exactPlacement(devices,counts,plan,reserved)) return counts;
+  }
 }
 
 function slot(card,i,end,need,reserved) {
@@ -66,6 +154,12 @@ function match(slots,stages,previous,retain) {
 // adjusted plan. retain revalidates the exact incumbent for hysteresis.
 export function nanoSplits({devices,layerCounts,stages,previous,retain=false,reserved=0}) {
   const groups=new Map(),expertCostMs=stages.costs(layerCounts),expertMoves=[];
+  if(stages.plan?.exact) {
+    const result=exactPlacement(devices,layerCounts,stages.plan,reserved);
+    if(!result||retain&&!isDeepStrictEqual(previous?.expertMoves??[],result.moves)) return;
+    return {devices:result.devices,expertCostMs:expertCostMs.map((ms,i)=>(Math.round(ms*1000)+result.delta[i])/1000),
+      ...(result.moves.length&&{expertMoves:result.moves})};
+  }
   let end=0;
   const adjusted=devices.map((d,i)=>{
     if(!groups.has(d.site)) groups.set(d.site,[]);
@@ -99,6 +193,7 @@ export function nanoSplits({devices,layerCounts,stages,previous,retain=false,res
 // Within a site keep each deficit's exact layer and counterpart capacities
 // in device order. Different directional links need not be interchangeable.
 export function nanoSplitCuts({cards,stages,cut,vram,previous,reserved=0}) {
+  if(stages.plan?.exact) return exactCuts(cards,stages,cut,vram,reserved);
   const n=routed.length,options=cards.map(()=>Array.from({length:n},()=>[]));
   const peers=cards.map(a=>cards.map((b,j)=>compatibleNanoPair(a,b)?j:-1).filter(j=>j>=0));
   if(!peers.some(p=>p.length)) return;

@@ -14,6 +14,43 @@ inline bool pool_path(std::string_view backend,std::string_view path) {
 inline bool pool_capable(const Library &lib) {
     return lib.has_pool() && lib.place_experts_v1 && pool_path(lib.backend_name(),"baseline");
 }
+
+// Inline lists belong to one owner. Unlike a shared v1 file, extra records
+// for blocks outside this segment are an error. Recheck every selected ID,
+// in order, before opening any device. A helper has one kernel path across
+// all its blocks, even when several runtimes each call their card index 0.
+// moenet-expert-admission-v2 MODEL ROUTE OWNER BLOCK BACKEND/PCI COUNT IDS PATH;BLOCK ...
+inline std::vector<Placed> admitted_list(std::istream &list,const std::string &admission,const std::string &owner,
+                                        const std::vector<int32_t> &loaded,uint32_t experts,const std::string &model_sha) {
+    const auto check=[](bool ok,const char *why) {if(!ok) throw std::runtime_error(std::string("expert placement refused: ")+why);};
+    std::istringstream words(admission);
+    std::string kind,model,route,from;
+    check(bool(words>>kind>>model>>route>>from) && kind=="moenet-expert-admission-v2","no approved move");
+    MadeFor made;
+    auto placed=placement(list,experts,&made);
+    check(made.model==model && model.size()==64 && (model_sha.empty() || model_sha==model),"made for another model");
+    check(made.route==route && route.size()==64,"made for another route");
+    check(from==owner,"approved for another card");
+    const auto owner_pci=owner.substr(owner.find('/')+1);
+    for(size_t i=0;i<placed.size();i++) {
+        auto &p=placed[i];
+        std::string record,block,to,count,ids,more;
+        check(bool(std::getline(words,record,';')) && words.eof()==(i+1==placed.size()),"another number of moves");
+        std::istringstream row(record);
+        check(bool(row>>block>>to>>count>>ids>>p.path) && !(row>>more),"invalid approved move");
+        check(std::to_string(p.block)==block && std::find(loaded.begin(),loaded.end(),p.block)!=loaded.end(),"another block than approved");
+        check(p.backend+"/"+p.pci==to && expert_pci(p.pci) && p.pci!=owner_pci,"another helper than approved");
+        check(pool_path(p.backend,p.path),"unsupported helper path");
+        check(std::to_string(p.ids.size())==count,"another number of experts than approved");
+        std::string text;
+        for(uint32_t id:p.ids) text+=(text.empty()?"":",")+std::to_string(id);
+        check(text==ids,"other experts than approved");
+        for(size_t j=0;j<i;j++) if(placed[j].pci==p.pci)
+            check(placed[j].backend==p.backend && placed[j].path==p.path,"conflicting paths for one helper");
+    }
+    return placed;
+}
+
 struct PoolMove {
     ExpertMove move;
     std::string backend,path,owner;
@@ -77,7 +114,7 @@ struct ResidentPool {
         const mnb_pool_desc spec{sizeof(spec),d.latent,d.expert_width,d.max_rows*d.experts_used,d.relu_clamp};
         card.ok(lib.pool_create_v1(card.dev,&spec,&card.pool));
         helpers.cards.push_back(std::move(card));
-        helpers.latent=d.latent; helpers.used=d.experts_used;
+        helpers.latent=d.latent; helpers.used=d.experts_used; helpers.max_rows=d.max_rows;
         list.push_back({block,lib.backend_name(),pci,{}});
         for(uint32_t id=first;id<d.experts;id++) list.back().ids.push_back(id);
         helpers.add(list,d.experts);

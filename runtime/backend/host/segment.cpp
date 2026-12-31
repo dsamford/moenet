@@ -91,7 +91,7 @@ int list_devices() {
                 devices+=(i?",":"")+std::string("{\"index\":")+std::to_string(i)+",\"name\":"+json_quoted(d.name)+",\"arch\":"+json_quoted(d.arch)+
                     ",\"driver\":"+json_quoted(d.driver)+",\"paths\":[\""+paths+"\"]"+(absent.empty()?"":",\"missingPaths\":["+absent+"]")+",\"deviceId\":"+(known?json_quoted(at):"null")+
                     (nano_split?",\"nanoExpertSplit\":true":"")+
-                    (known && at[0] && mnb::pool_capable(lib)?",\"expertPoolV1\":true":"")+
+                    (known && at[0] && mnb::pool_capable(lib)?",\"expertPoolV1\":true,\"expertAdmissionV2\":true":"")+
                     ",\"freeBytes\":"+std::to_string(d.memory_free)+",\"totalBytes\":"+std::to_string(d.memory_total)+"}";
             }
         } catch(const std::exception &e) {error=e.what(); devices.clear();}
@@ -156,8 +156,19 @@ struct ProfileBatch {
     }
 };
 
+// One line per placed block. OWN: device times of the owner. HOST: from the first look at the
+// numbers to the start of the helpers, then the owner's wait for them. HELPER: its device times.
+void print_exchange(const mnb::Session &s,mnb::Helpers &h,uint32_t sequence) {
+    std::vector<mnb_place_times> own(h.blocks.size());
+    s.ok(s.lib.place_times_v1(s.seg,own.data(),uint32_t(own.size())));
+    for(const auto &b: h.batches) for(const auto &o: own) if(o.block==b.block)
+        std::fprintf(stderr,"MOENET_EXPERT_EXCHANGE %u BLOCK %d ROWS %u JOBS %u OWN SEND %.4f EXPERTS %.4f WAIT %.4f HOST %.4f %.4f HELPER %.4f %.4f %.4f\n",
+            sequence,b.block,b.rows,b.jobs,o.send_ms,o.experts_ms,o.wait_ms,b.send_ms,b.waited_ms,b.helper.in_ms,b.helper.work_ms,b.helper.out_ms);
+    h.batches.clear();
+}
+
 void serve(const mnb::Session &s,const mnb_segment_desc &d,int first,int next,int layer_count,bool cpu,const Final *tail,
-           mnb::ExpertStats *stats) {
+           mnb::ExpertStats *stats,mnb::Helpers *helpers) {
     const int rows_limit=int(d.max_rows),drafts=int(d.max_rollback),capacity=int(d.capacity);
     const int prefix=warm_prefix(capacity);
     const auto prompt=env("MNB_EXPERT_PROMPT_TOKENS");
@@ -269,6 +280,7 @@ void serve(const mnb::Session &s,const mnb_segment_desc &d,int first,int next,in
         require(!std::fflush(stdout),"reply failed");
         stamp(5);
         if(trace) std::fprintf(stderr,"MOENET_GPU_HOP %u %d %lld %lld %lld %lld %lld %lld\n",h[1],rows,at[0],at[1],at[2],at[3],at[4],at[5]);
+        if(helpers) print_exchange(s,*helpers,h[1]);
         if(stats) {
             // Only classify a batch when the prompt boundary is known.
             const char *phase=phases.next(!last,pos,rows);
@@ -288,16 +300,81 @@ void serve(const mnb::Session &s,const mnb_segment_desc &d,int first,int next,in
     }
 }
 
+// Libraries and devices of the helper cards, for as long as their pools.
+struct OpenHelpers {
+    std::vector<std::unique_ptr<mnb::Library>> libraries;
+    std::vector<std::unique_ptr<mnb::Session>> sessions;
+    mnb::Helpers at; // first to go
+};
+void open_helpers(OpenHelpers &h,const std::vector<mnb::Placed> &list,const mnb::Library &own,mnb::Session &s,int index,
+                  const mnb_device_info &info,const mnb_segment_desc &d,int threads) {
+    char owner[32]={};
+    require(!own.device_location(index,owner,sizeof(owner)) && owner[0],"unknown location of the owner's card");
+    for(const auto &p: list) {
+        const auto &c=h.at.cards;
+        const auto prior=std::find_if(c.begin(),c.end(),[&](const auto &k) {return k.pci==p.pci;});
+        if(prior!=c.end()) {
+            require(prior->backend==p.backend && (p.path.empty() || p.path==prior->lib->path(prior->dev)),
+                    "conflicting paths for one helper");
+            continue;
+        }
+        require(mnb::expert_pci(p.pci) && p.pci!=owner,"an expert helper must be another card");
+        const mnb::Library *lib=&own;
+        if(p.backend!=own.backend_name()) {
+            h.libraries.push_back(std::make_unique<mnb::Library>(p.backend));
+            lib=h.libraries.back().get();
+            if(!*lib) throw std::runtime_error(p.backend+" helper: "+lib->why);
+        }
+        require(lib->has_pool() && (p.path.empty() || mnb::pool_capable(*lib)),"this backend cannot help with experts");
+        int found=-1;
+        for(int i=0;i<lib->device_count();i++) {
+            char at[32]={};
+            if(!lib->device_location(i,at,sizeof(at)) && p.pci==at) {
+                require(found<0,"ambiguous expert helper PCI address");
+                found=i;
+            }
+        }
+        require(found>=0,"expert helper not found");
+        const auto other=mnb::query(*lib,found);
+        // The same library on the same kind of card gives the same bits. Between makers the last bits differ.
+        const bool same=lib==&own && info.arch[0] && std::string(info.arch)==other.arch;
+        if(!p.path.empty()) require((","+std::string(other.paths)+",").find(","+p.path+",")!=std::string::npos,
+                                    "expert helper path unavailable");
+        const char *path=p.path.empty()?(same?own.path(s.dev):""):p.path.c_str();
+        h.sessions.push_back(std::make_unique<mnb::Session>(*lib,found,path,threads));
+        auto *dev=h.sessions.back()->dev;
+        require(p.path.empty() || p.path==lib->path(dev),"expert helper path mismatch");
+        mnb_pool_desc o{sizeof(o),d.latent,d.expert_width,d.max_rows*d.experts_used,d.relu_clamp};
+        mnb::Helpers::Card card;
+        card.lib=lib; card.dev=dev; card.backend=p.backend; card.pci=p.pci;
+        card.ok(lib->pool_create_v1(dev,&o,&card.pool));
+        h.at.cards.push_back(std::move(card));
+        std::fprintf(stderr,"MOENET_EXPERT_HELPER %s %s path %s%s\n",p.backend.c_str(),p.pci.c_str(),lib->path(dev),same?"":" NOT BIT-IDENTICAL");
+    }
+    h.at.used=d.experts_used; h.at.latent=d.latent; h.at.max_rows=d.max_rows;
+    h.at.measure=!env("MOENET_EXPERT_TIMES").empty() && own.place_times_v1;
+    if(!env("MOENET_EXPERT_TIMES").empty() && !h.at.measure) std::fprintf(stderr,"MOENET_GPU_EXPERT_WARNING EXCHANGE_TIMES this library cannot measure them\n");
+    h.at.add(list,d.experts);
+    const auto calls=h.at.callbacks();
+    for(const auto &b: h.at.blocks) s.ok(own.place_experts_v1(s.seg,b.first,mnb::local_slots(list,b.first,d.experts).data(),&calls));
+}
+
 int run(int argc,char **argv) {
     if(argc==2 && std::string_view(argv[1])=="--devices") return list_devices();
     require(argc>=5,"usage: moenet-segment GGUF Vulkan<N> threads blockList [moreGGUF ...]");
     const std::string_view device(argv[2]);
     const std::string want=env("MNB_BACKEND");
     const std::string model=env("MNB_MODEL"),move=env("MNB_HIP_EXPERT_MOVE");
-    const std::string pool=env("MNB_EXPERT_POOL_MOVE");
-    if(!pool.empty())
-        require(move.empty() && !env("MOENET_STRICT_GPU").empty() && mnb::pool_path(want,env("MNB_PATH")) &&
-                layer_files() && env("MOENET_EXPERT_PLACEMENT").empty(),"invalid native expert pool launch");
+    const std::string pool=env("MNB_EXPERT_POOL_MOVE"),place=env("MOENET_EXPERT_PLACEMENT");
+    const std::string list=env("MNB_EXPERT_LIST"),approval=env("MOENET_EXPERT_ADMISSION");
+    const bool standalone=env("MOENET_EXPERT_STANDALONE")=="1";
+    require(!move.empty()+!pool.empty()+!place.empty()+!list.empty()<=1,"conflicting expert placement directives");
+    require(!standalone || (!place.empty() && approval.empty()),"standalone requires an unadmitted placement file");
+    require(approval.empty() || !place.empty() || !list.empty(),"expert admission without a placement");
+    if(!pool.empty() || !list.empty())
+        require(!env("MOENET_STRICT_GPU").empty() && mnb::pool_path(want,env("MNB_PATH")) &&
+                layer_files(),"invalid native expert pool launch");
+    if(!place.empty()) require(!env("MOENET_STRICT_GPU").empty() && want!="vulkan","expert placement requires a native worker");
     const bool flash=model=="mistral-5-flash-mxfp4";
     require(model.empty() || flash,"unknown MNB_MODEL");
     require(move.empty() || (want=="hip" && !env("MOENET_STRICT_GPU").empty()),"expert moves require strict native HIP");
@@ -378,7 +455,37 @@ int run(int argc,char **argv) {
                 "expert pool requires the final routed block of the segment");
         mnb::check_move_weights(choice.move,d,views);
     }
+    std::vector<mnb::Placed> placed;
+    if(!place.empty() || !list.empty()) {
+        // Before any card is opened. Without a launcher the user must say so.
+        require(lib->place_experts_v1 && lib->device_location,"expert placement unavailable");
+        std::vector<int32_t> loaded;
+        for(uint32_t i=0;i<d.n_layers;i++) if(d.layers[i].ffn==MNB_FFN_ROUTED) loaded.push_back(d.layers[i].block);
+        char at[32]={};
+        require(!lib->device_location(index,at,sizeof(at)) && at[0],"unknown location of the owner's card");
+        const auto owner=std::string(lib->backend_name())+"/"+at;
+        if(!list.empty()) {
+            require(mnb::pool_capable(*lib) && mnb::expert_pci(at) &&
+                    (","+std::string(info.paths)+",").find(","+path+",")!=std::string::npos,"expert owner path unavailable");
+            std::istringstream in(list);
+            placed=mnb::admitted_list(in,approval,owner,loaded,d.experts,env("MNB_MODEL_SHA256"));
+        } else {
+            std::ifstream in(place);
+            require(bool(in),"cannot read MOENET_EXPERT_PLACEMENT");
+            if(standalone) {
+                // One list can serve all owners of a machine: keep the lines of the blocks loaded here.
+                placed=mnb::placement(in,d.experts);
+                placed.erase(std::remove_if(placed.begin(),placed.end(),[&](const auto &p) {
+                    return std::find(loaded.begin(),loaded.end(),p.block)==loaded.end();
+                }),placed.end());
+            } else placed=mnb::admitted(in,approval,owner,loaded,d.experts);
+        }
+        for(const auto &p: placed) std::fprintf(stderr,"MOENET_EXPERT_PLACED BLOCK %d TO %s %s EXPERTS %zu\n",p.block,p.backend.c_str(),p.pci.c_str(),p.ids.size());
+        if(!list.empty()) for(const auto &p:placed) mnb::check_expert_projections(p.block,d,views);
+    }
+    OpenHelpers helpers; // outlives the segment that calls it
     mnb::Session s(*lib,index,path.c_str(),cpu?0:threads,cpu?"":env("MNB_OPTIONS"));
+    if(!list.empty()) require(path==lib->path(s.dev),"expert owner path mismatch");
     std::fprintf(stderr,"MOENET_GPU_DEVICE %s %s (native %s %d, path %s)\n",argv[2],info.name,lib->backend_name(),index,lib->path(s.dev));
     s.create(d);
     mnb::ExpertMove split{};
@@ -401,6 +508,7 @@ int run(int argc,char **argv) {
         std::fprintf(stderr,"MOENET_GPU_EXPERT_POOL OWNER %s HELPER %s PATH %s\n",
                      want.c_str(),choice.backend.c_str(),choice.path.c_str());
     }
+    if(!placed.empty()) open_helpers(helpers,placed,*lib,s,index,info,d,threads);
     mnb::ExpertIdentity identity;
     if(!stats_file.empty()) {
         identity.model_sha256=env("MNB_MODEL_SHA256");
@@ -413,6 +521,11 @@ int run(int argc,char **argv) {
         for(auto &l:identity.layers) if(l.block==t.block) l.add(t.name,t.type,t.data,t.bytes);
         if(flash && t.m>1) require(t.type==MNB_MXFP4,"Flash requires MXFP4 routed experts");
         if(helper) helper->upload(t);
+        if(mnb::projection(t.name)) for(const auto &p: placed) if(p.block==t.block) for(auto &c: helpers.at.cards)
+            if(c.backend==p.backend && c.pci==p.pci) {
+                c.ok(c.lib->pool_tensor_v1(c.pool,&t,p.ids.data(),uint32_t(p.ids.size())));
+                c.payload+=t.bytes/t.m*p.ids.size();
+            }
         s.ok(lib->segment_tensor(s.seg,&t));
     });
     s.ok(lib->segment_finish(s.seg));
@@ -427,13 +540,24 @@ int run(int argc,char **argv) {
             static_cast<unsigned long long>(moved.scratch),static_cast<unsigned long long>(moved.host));
     }
     s.ok(lib->segment_warm(s.seg));
+    for(const auto &c: helpers.at.cards) {
+        mnb_memory m{}; m.struct_size=sizeof(m);
+        c.ok(c.lib->pool_memory_v1(c.pool,&m));
+        require(m.weights>=c.payload && !m.state,"incorrect expert pool allocation");
+        if(!list.empty()) require(m.weights==c.payload && m.scratch && m.scratch<=(16ull<<20),"expert pool exceeds approved allocation");
+        std::fprintf(stderr,"MOENET_EXPERT_HELPER_MEMORY %s %s PAYLOAD %llu WEIGHTS %llu SCRATCH %llu HOST %llu\n",c.backend.c_str(),c.pci.c_str(),static_cast<unsigned long long>(c.payload),static_cast<unsigned long long>(m.weights),
+            static_cast<unsigned long long>(m.scratch),static_cast<unsigned long long>(m.host));
+    }
+    helpers.at.batches.clear();
     std::unique_ptr<mnb::ExpertStats> stats;
     if(!stats_file.empty()) {
         require(!lib->expert_read_v2(s.seg,nullptr,nullptr),"failed to arm native expert profiling");
+        std::vector<mnb::ExpertPlace> away;
+        for(const auto &p: placed) away.push_back({p.block,p.backend,p.ids});
         stats=std::make_unique<mnb::ExpertStats>(stats_file,flash?model:"mistral-5-nano-mxfp4",
             lib->backend_name(),info.arch,lib->path(s.dev),index,overlap,
             peer||helper?split.block:-1,peer||helper?split.first:0,peer||helper?split.target:-1,
-            int(d.max_rollback),env("MNB_EXPERT_FRAMES")=="1",env("MNB_EXPERT_PAIRS")!="0",identity,choice.backend);
+            int(d.max_rollback),env("MNB_EXPERT_FRAMES")=="1",env("MNB_EXPERT_PAIRS")!="0",identity,away,choice.backend);
     }
     if(stats || overlap) std::fprintf(stderr,"MOENET_GPU_EXPERT_OPTIONS PROFILE %d OVERLAP %d\n",int(bool(stats)),int(overlap));
     if(stats && env("MNB_EXPERT_FRAMES")=="1") std::fprintf(stderr,"MOENET_GPU_EXPERT_FRAMES 1\n");
@@ -443,7 +567,7 @@ int run(int argc,char **argv) {
     std::fprintf(stderr,"MOENET_GPU_MEMORY WEIGHTS %llu STATE %llu SCRATCH %llu HOST %llu\n",static_cast<unsigned long long>(m.weights),
         static_cast<unsigned long long>(m.state),static_cast<unsigned long long>(m.scratch),static_cast<unsigned long long>(m.host));
     const int next=part.end>=(flash?mnb::flash_count:route_count)?0:flash?mnb::flash_blocks[part.end]:routed[part.end];
-    serve(s,d,first,next,part.end-part.begin,cpu,final_step.get(),stats.get());
+    serve(s,d,first,next,part.end-part.begin,cpu,final_step.get(),stats.get(),helpers.at.measure?&helpers.at:nullptr);
     return 0;
 }
 }

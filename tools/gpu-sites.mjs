@@ -36,7 +36,7 @@ import {RunReporter} from './gpu-report.mjs';
 import {RunSampler,sampledCards} from '../runtime/wan/run-sampler.mjs';
 import {reportRounds} from '../runtime/wan/run-report.mjs';
 import {gpuTimingEnabled} from '../runtime/wan/gpu-env.mjs';
-import {bindNanoSplits,nanoMargin} from '../runtime/wan/nano-split.mjs';
+import {bindNanoSplits,nanoMargin,publicNanoPlacement} from '../runtime/wan/nano-split.mjs';
 import {pciAddress} from '../runtime/wan/gpu-memory.mjs';
 import {routed} from '../runtime/wan/network.mjs';
 
@@ -586,7 +586,7 @@ async function siteRun(values,channel,recorder,use) {
         residency:{enabled:Boolean(channel?.resident),request:(channel?.completed??0)+(++number),reused,decoderPid:decoder.pid,capacity,
           ...(lab&&{decoderReused:false})},
         ...(review&&{rebalance:review}),
-        placement:channel?.placement??null,transfer:reused?null:channel?.transfer??null,timings,rates:tape?null:gpuRates(row),
+        placement:publicNanoPlacement(channel?.placement)??null,transfer:reused?null:channel?.transfer??null,timings,rates:tape?null:gpuRates(row),
         quality:stage.qualityCase?scoreQualityCase(stage,row):!tape&&stage.cap>stageCap?scoreHandover(stage,row):null};
       await writeFile(task.out,JSON.stringify(report)+'\n',{flag:'wx'});
       console.log({timings,workers:report.workers,residency:report.residency,rates:report.rates,placement:report.placement?.layerCounts,

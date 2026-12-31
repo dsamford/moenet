@@ -98,6 +98,7 @@ export function chooseElastic(options) {
      (layers.localTo!==undefined&&layers.localTo!==routed.length))
     throw Error('Elastic placement requires one local GPU and all 28 MXFP4 layer files on both sites');
   const priced=options.expertPlan&&nanoResidentStages(options,options.devices);
+  if(options.expertPlan?.exact?.fixed.length&&!priced) throw Error('Fixed Nano expert placement needs matching card prices');
   return rankGpuSubsets(options.expertPlan&&!priced?{...options,expertPlan:undefined}:options,
     routed.length,chooseAfterUnload,priorSplit);
 }

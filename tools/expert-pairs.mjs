@@ -38,7 +38,8 @@ export function inspectPairs(p,block,top=10) {
     for(let i=0;i<counts.length;i++) counts[i]+=b.activationCounts[i];
   }
   check(n===rows&&counts.every(x=>valid(x)&&x<=rows));
-  const owner=e=>p.helper?.block===id&&e>=p.helper.firstExpert?p.helper.device:p.device;
+  const lists=(p.placed??[]).filter(x=>x.block===id);
+  const owner=e=>lists.length?lists.map((x,i)=>x.experts.includes(e)?x.backend+' helper '+(i+1):undefined).find(Boolean)??p.device:p.helper?.block===id&&e>=p.helper.firstExpert?p.helper.device:p.device;
   const exported=new Map(source.top.map(([a,b,count])=>[a*512+b,count]));
   let sameDeviceEvents=0,crossDeviceEvents=0;
   const ranked=co.top.map(({experts:[a,b],devices,count:observed,jaccard})=>{
@@ -46,7 +47,7 @@ export function inspectPairs(p,block,top=10) {
     check(valid(a)&&valid(b)&&a<b&&b<512&&valid(observed)&&observed>0&&observed<=Math.min(A,B)&&
       A-observed<=rows-B&&exported.get(a*512+b)===observed&&exported.delete(a*512+b));
     const left=owner(a),right=owner(b);
-    const coLocated=p.helper?.block!==id||(a<p.helper.firstExpert)===(b<p.helper.firstExpert);
+    const coLocated=lists.length?left===right:p.helper?.block!==id||(a<p.helper.firstExpert)===(b<p.helper.firstExpert);
     check(devices[0]===left&&devices[1]===right&&jaccard===observed/(A+B-observed));
     if(coLocated) sameDeviceEvents+=observed;
     else crossDeviceEvents+=observed;

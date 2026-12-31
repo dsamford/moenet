@@ -14,6 +14,18 @@ import {measureFlashEdge} from './flash-edge-report.mjs';
 const failedMs=5000,closingMs=60000;
 const cardIndex=(plan,id)=>plan.devices.findIndex(d=>d.id===id);
 
+// A physical helper can serve several independent owners. Each process
+// reports a single allocation per recipient, even across multiple layers.
+export function incomingFlashMemory(stages,id) {
+  let weights=0,scratch=0;
+  for(const {memory} of stages) for(const peer of memory.peers??(memory.peer?[memory.peer]:[])) {
+    if(peer.device!==id) continue;
+    weights+=peer.weights;
+    scratch+=peer.scratch;
+  }
+  return {weights,scratch};
+}
+
 // Everything about this site that doesn't change between requests.
 export function describeFlash(recorder,{config,plan,session,manifest,local,workers,gpus,stages,loadMs,handovers=[]}) {
   recorder.set({profile:'flash-mxfp4',context:session.context,rows:session.rows,pipeline:session.pipeline,draftMode:'fixed',
@@ -25,12 +37,12 @@ export function describeFlash(recorder,{config,plan,session,manifest,local,worke
     const {memory,pid}=stages[i],{peer}=memory,move=plan.expertMoves.find(m=>m.from===d.id);
     // The sender reports the move. As in flashAllocations, charge its
     // separate expert buffers to the card that physically holds them.
-    const incoming=stages.find(s=>s.memory.peer?.device===d.id)?.memory.peer;
+    const incoming=incomingFlashMemory(stages,d.id);
     recorder.gpu(index,{device:d.deviceId,name:g.name,backend:w.backend,path:w.path,experts:w.experts,arch:w.arch,driver:w.driver,
       firstLayer:d.firstLayer,lastLayer:d.lastLayer,layers:d.lastLayer-d.firstLayer+1,totalBytes:g.totalBytes,freeAtLaunchBytes:g.freeBytes,
       handoff:handovers[i],
-      weightBytes:memory.weights+(incoming?.weights??0),stateBytes:memory.cache,
-      scratchBytes:memory.scratch+(incoming?.scratch??0),loadMs:loadMs[i],
+      weightBytes:memory.weights+incoming.weights,stateBytes:memory.cache,
+      scratchBytes:memory.scratch+incoming.scratch,loadMs:loadMs[i],
       ...(peer&&{moved:{to:cardIndex(plan,peer.device),layer:move.layer,firstExpert:move.firstExpert,weightBytes:peer.weights,scratchBytes:peer.scratch}})});
     recorder.process(pid);
     return {index,deviceId:g.deviceId,name:g.name};

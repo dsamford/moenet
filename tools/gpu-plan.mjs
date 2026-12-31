@@ -11,7 +11,7 @@ import {mtp} from '../runtime/wan/decoder.mjs';
 import {decoderChoice} from '../runtime/wan/gpu-experiment.mjs';
 import {runtimeReserve} from '../runtime/wan/gpu-cards.mjs';
 import {residentStages,validateExpertPlan} from '../runtime/wan/resident-experts.mjs';
-import {nanoSplitCuts,nanoSplits} from '../runtime/wan/nano-split-layout.mjs';
+import {nanoFixedCosts,nanoSplitCuts,nanoSplits} from '../runtime/wan/nano-split-layout.mjs';
 import {coordinatorDevices,isNative,siteChoice} from '../runtime/wan/gpu-native.mjs';
 import {maxContext,routed,segmentRowBytes,headRowBytes} from '../runtime/wan/network.mjs';
 import {stageCap,stageContext} from './native-long.mjs';
@@ -364,6 +364,23 @@ export function nanoResidentStages({profile,expertPlan,layers},devices) {
 
 const nanoCards=(cards,source,local)=>cards.map((c,i)=>({...c,site:i<local?'coordinator':'remote',nanoSplit:source[i].nanoSplit===true}));
 
+// A fixed expert map can force a different owner even if all whole layers
+// already fit. Price it while making cuts, before the final local binding.
+export function chooseNanoLayers(cards,cut,unit,vram,stages,previous,reserved) {
+  const fixed=stages?.plan?.exact?.fixed.length;
+  if(fixed) {
+    const terms=nanoFixedCosts(cards,stages.plan,reserved);
+    if(!terms) return {};
+    const need=(i,s,n)=>terms[i].fits(s,n)?vram(i,s,n)+terms[i].bytes:Infinity;
+    const ms=(i,s,n)=>stages.cost(i,s,n)+terms[i].ms;
+    return chooseLayers(cards,cut,unit,need,routed.length,ms);
+  }
+  const result=chooseLayers(cards,cut,unit,vram,routed.length,stages?.cost);
+  if(!result.counts&&stages?.split)
+    result.counts=nanoSplitCuts({cards,stages,cut,vram,previous,reserved});
+  return result;
+}
+
 // Do not put capability flags, profiles or guessed native ordinals in a plan.
 function assignNano(devices,source,local,options) {
   const result=nanoSplits({...options,devices:nanoCards(devices,source,local)});
@@ -387,10 +404,10 @@ export function repriceNanoLayout(options,plan,previous) {
   });
   const stages=plan.expertCostMs&&nanoResidentStages(options,devices);
   if(previous.expertMoves?.length) {
-    if(!layers||!stages||!options.expertPlan.splits.length) return;
+    if(!layers||!stages||!(options.expertPlan.splits.length||stages.plan?.exact)) return;
     return assignNano(devices,source,local,{stages,layerCounts,previous,retain:true});
   }
-  if(devices.some(d=>d.spareBytes<0)) return;
+  if(stages?.plan?.exact?.fixed.length||devices.some(d=>d.spareBytes<0)) return;
   return {devices,...(stages&&{expertCostMs:stages.costs(layerCounts)})};
 }
 
@@ -422,7 +439,9 @@ export function chooseGpuLayout({tokens=full,profile='iq2',devices,outputCap=sta
   const timed=cards.slice(local).every(c=>c.layerMs!==undefined);
   const allTimed=timed&&cards.slice(0,local).every(c=>c.layerMs!==undefined);
   const resident=nanoResidentStages({profile,expertPlan,layers},devices);
-  const split=resident&&layers&&expertPlan.splits.length&&devices.some(d=>d.nanoSplit===true);
+  const fixed=expertPlan?.exact?.fixed.length;
+  const split=resident&&layers&&(expertPlan.splits.length||expertPlan.exact)&&devices.some(d=>d.nanoSplit===true);
+  if(fixed&&!split) throw Error('Insufficient GPU memory or eligible layer-file workers for fixed Nano expert placement');
   let best,shortfall=Infinity,shortage;
   const natives=cards.map(c=>runtimeReserve(c.worker));
   let candidates;
@@ -435,11 +454,13 @@ export function chooseGpuLayout({tokens=full,profile='iq2',devices,outputCap=sta
       const segments=Array.from({length:count},(_,k)=>start+k);
       return gpuBudget(i,{segments,blocks:segments.map(k=>routed[k])},context,model,weights,prefillRows,maxDraft,returnHead,natives[i],mode==='ahead',true).estimatedVramBytes;
     };
-    const {counts,closest}=chooseLayers(cards,cut,i=>unit[i],vram,routed.length,resident?.cost);
+    const roster=split?nanoCards(cards,devices,local):cards;
+    const pricing=split?resident:resident&&{cost:resident.cost};
+    const {counts,closest}=chooseNanoLayers(roster,cut,i=>unit[i],vram,pricing,previous,reserved);
     // Keep viable whole cuts. If no such cut exists, search the allowed
     // cache ranges again with directed, disjoint expert capacity included.
-    const relief=!counts&&split&&nanoSplitCuts({cards:nanoCards(cards,devices,local),stages:resident,cut,vram,previous,reserved});
-    candidates=[counts??(relief||closest)];
+    if(!counts&&fixed) throw Error('Insufficient GPU memory, eligible workers or cached layers for fixed Nano expert placement');
+    candidates=[counts??closest];
   } else candidates=candidateSplits(linuxCount,first,last);
   for(const layerCounts of candidates) {
     const {sites}=gpuPlan(tokens,linuxCount,profile,layerCounts,outputCap,rows,draftMode,returnHead,natives,undefined,layers);
@@ -450,6 +471,7 @@ export function chooseGpuLayout({tokens=full,profile='iq2',devices,outputCap=sta
       return {...card,estimatedVramBytes,spareBytes:card.budgetBytes-estimatedVramBytes,stageMs};
     });
     const paired=split&&assignNano(whole,devices,local,{layerCounts,stages:resident,previous,reserved});
+    if(fixed&&!paired) throw Error('Insufficient GPU memory or incompatible fixed Nano expert placement');
     const placement=paired?.devices??whole;
     const missing=placement.reduce((n,c)=>n+Math.max(0,-c.spareBytes),0);
     if(missing>0) {

@@ -4,6 +4,7 @@ import {chooseLayers,gpuStageCosts} from '../../tools/gpu-plan.mjs';
 import {chooseAfterUnload} from '../../tools/gpu-benchmark.mjs';
 import {rankGpuSubsets,selectMachines,cardBudget} from './elastic-placement.mjs';
 import {residentStages,validateExpertPlan} from './resident-experts.mjs';
+import {exactLayout} from './resident-exact.mjs';
 import {poolWorker} from './expert-pool.mjs';
 import {flashPair} from './flash-experts.mjs';
 import {estimatePipeline} from './site-cost.mjs';
@@ -537,16 +538,139 @@ function redistribute(cards,pools,base,balance,required,expertPlan,previous) {
     policy:'same-host-experts',bottleneckMs:null,linuxBottleneckMs:null};
 }
 
+// Reuse the ordinary cut and its complete memory ledger. An exact plan can
+// move IDs from several layers, and several owners may share a recipient.
+// Charge the net weights once and IPC per distinct owner/helper channel.
+function applyExact(devices,base,plan) {
+  const stages=residentStages(plan,devices,'flash');
+  if(!stages) return;
+  const cards=devices.map(d=>({...d,id:d.deviceId}));
+  const result=exactLayout({model:'flash',cards,plan});
+  if(!result?.fits) return;
+  const {deltas,ipc,costUs,moves}=result;
+  const layerCounts=devices.map(d=>d.lastLayer-d.firstLayer+1);
+  const expertCostMs=stages.costs(layerCounts).map((ms,i)=>ms+costUs[i]/1000);
+  const expertMoves=moves.map(m=>({...m,from:m.site+'/'+m.from,to:m.site+'/'+m.to,pool:1}));
+  devices=devices.map((d,i)=>{
+    const weightBytes=d.weightBytes+deltas[i],estimatedVramBytes=d.estimatedVramBytes+deltas[i]+ipc[i];
+    return {...d,weightBytes,estimatedVramBytes,ipcBytes:ipc[i],stageMs:null,
+      spareBytes:d.budgetBytes-estimatedVramBytes};
+  });
+  if(sum(devices.map(d=>d.weightBytes))!==base.weightBytes||devices.some(d=>
+     !Number.isSafeInteger(d.spareBytes)||d.spareBytes<(d.ipcBytes?peerReserve-ipcBytes:0)))
+    throw Error('Invalid exact Flash expert budget');
+  return {devices,layerCounts,expertCostMs,expertMoves,siteRanges:siteRanges(devices),
+    policy:'same-host-experts',bottleneckMs:null,linuxBottleneckMs:null};
+}
+
+// Constrain the ordinary ordered subset / contiguous layer solver. A fixed
+// list binds both endpoints and the owner's interval. In automatic mode a
+// smaller deficit on a GPU without an outgoing link cannot beat a larger
+// one that an owner can cover using several recipients.
+function constrainedLayout(inventory,base,plan,required,estimateCost) {
+  const {fixed,blocks,maxExperts,edges}=plan.exact;
+  const constraints=new Map();
+  const endpoint=id=>{
+    if(!constraints.has(id)) constraints.set(id,{delta:0,ipc:0,first:n+1,last:0,to:new Set()});
+    return constraints.get(id);
+  };
+  for(const {site,from,to,layer,ids} of fixed) {
+    const a=endpoint(site+'/'+from),b=endpoint(site+'/'+to);
+    a.first=Math.min(a.first,layer);
+    a.last=Math.max(a.last,layer);
+    a.delta-=ids.length*expertBytes;
+    b.delta+=ids.length*expertBytes;
+    if(!a.to.has(to)) {
+      a.to.add(to);
+      a.ipc+=ipcBytes;
+      b.ipc+=ipcBytes;
+    }
+  }
+  const keys=plan.cards.map(c=>c.site+'/'+c.id);
+  const pairs=edges.map(([i,j])=>[keys[i],keys[j]]);
+  const eligible=cards=>Array.from(constraints.keys()).every(id=>cards.some(d=>d.id===id))&&
+    Array.from(required).every(site=>cards.some(d=>d.site===site))&&
+    pairs.some(([a,b])=>cards.some(d=>d.id===a)&&cards.some(d=>d.id===b));
+  if(!eligible(inventory)) return;
+  const tiles=Math.floor(maxExperts/expertUnit);
+  const capacityByLayer=Array(n+1).fill(0);
+  for(const {layer} of blocks) capacityByLayer[layer]=tiles*unitBytes;
+  for(let k=1;k<=n;k++) capacityByLayer[k]+=capacityByLayer[k-1];
+  const place=({devices})=>{
+    const price=costs(base,devices),limits=devices.map(d=>constraints.get(d.id));
+    const canSend=devices.map(d=>poolWorker(d.worker)&&pairs.some(([a,b])=>a===d.id&&
+      devices.some(o=>o.id===b&&poolWorker(o.worker)&&flashPair(d,o))));
+    const need=(i,start,count)=>{
+      const bound=limits[i],original=price(i,start,count);
+      if(!fixed.length&&original>devices[i].budgetBytes) {
+        const relief=capacityByLayer[start+count]-capacityByLayer[start];
+        if(!canSend[i]||original+peerReserve-relief>devices[i].budgetBytes) return Infinity;
+      }
+      if(!bound) return original;
+      if(start>=bound.first||start+count<bound.last) return Infinity;
+      return original+bound.delta+bound.ipc+(peerReserve-ipcBytes);
+    };
+    const cut=chooseLayers(devices,()=>true,()=>1,need,n,residentStages(plan,devices,'flash').cost);
+    const counts=cut.counts??(!fixed.length&&cut.closest);
+    let first=0;
+    const candidate=counts&&applyExact(devices.map((d,i)=>{
+      const raw=price(i,first,counts[i],true);
+      first+=counts[i];
+      return {...d,...raw,spareBytes:d.budgetBytes-raw.estimatedVramBytes};
+    }),base,plan);
+    if(!candidate) throw Error('Insufficient GPU memory for exact Flash expert placement');
+    return candidate;
+  };
+  try {
+    return rankGpuSubsets({devices:inventory,expertPlan:plan},n,place,undefined,flashMaxRemote,{eligible,estimateCost});
+  } catch(error) {
+    if(!error.message.startsWith('Insufficient GPU memory')) throw error;
+  }
+}
+
+function exactPlacement(input,trial,whole,inventory,required) {
+  const plan=input.expertPlan;
+  const estimate=trial.relay?relayCosts(input.sites,trial):undefined;
+  const first=whole.fits?whole.devices:whole.closest.devices;
+  let placed=applyExact(first,whole,plan);
+  if(!placed) placed=constrainedLayout(inventory,whole,plan,required,estimate);
+  if(!placed&&plan.exact.fixed.length) throw Error('No feasible fixed Flash expert placement for this roster');
+  if(!placed&&!whole.fits) {
+    // A different cut may send the deficit to a GPU with spare local
+    // helpers. Use the existing capacity search only to propose cuts.
+    // Never substitute its unpriced suffix for the requested expert IDs.
+    const price=costs(whole,inventory),pools=peerPools(inventory,true,true);
+    const parts=pairedLayout(inventory,pools,price,required);
+    if(parts) placed=applyExact(parts.map(({i,first,count})=>{
+      const d=inventory[i],raw=price(i,first,count,true);
+      return {...d,...raw,spareBytes:d.budgetBytes-raw.estimatedVramBytes};
+    }),whole,plan);
+  }
+  if(!placed?.expertMoves.length) return {...whole,expertMoves:[]};
+  const {closest,...base}=whole;
+  const omitted=placed.omitted??whole.omitted??inventory.filter(c=>!placed.devices.some(d=>d.id===c.id))
+    .map(c=>({id:c.id,reason:'redistribution'}));
+  if(estimate) placed.networkEstimate=estimate(placed.devices,placed.expertCostMs);
+  return {...base,...placed,omitted,fits:true,...(closest&&{wholeLayerShortageBytes:closest.shortageBytes})};
+}
+
 // A viable whole-layer route keeps its roster and cuts. Only priced local
 // pairs can improve it. When capacity requires a split, retain the original
 // allocator as a fallback if a complete priced matching is unavailable.
 export function planFlashDistributed(input={},trial={}) {
   const whole=planFlash(input,trial);
-  if(input.sites===undefined) return {...whole,expertMoves:[]};
+  if(input.sites===undefined) {
+    if(input.expertPlan?.exact?.fixed?.length) throw Error('Fixed Flash expert maps require named sites');
+    return {...whole,expertMoves:[]};
+  }
   const inventory=fromSites(input.sites).map(d=>({...d,budgetBytes:cardBudget(d)}));
   const priced=residentStages(input.expertPlan,inventory,'flash');
   const legacy=peerPools(inventory,!!priced); // also validates the entire PCI inventory
   const required=new Set(input.include);
+  if(input.expertPlan?.exact) {
+    if(!priced) throw Error('Missing Flash exact placement prices');
+    return exactPlacement(input,trial,whole,inventory,required);
+  }
   let allocated;
   if(priced&&input.expertPlan.splits?.length) {
     const cards=whole.fits?whole.devices:inventory;
