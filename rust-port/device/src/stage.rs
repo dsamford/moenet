@@ -885,12 +885,13 @@ impl Segment {
         probe: impl FnOnce() -> Result<bool>,
     ) -> Result<split::Transfer> {
         use split::Transfer::*;
-        match policy {
-            Staged => Ok(Staged),
-            _ if probe()? => Ok(Peer),
-            Peer => Err("required stage peer transfer unavailable".into()),
-            Auto => Ok(Staged),
-        }
+        Ok(
+            if policy.direct(probe, "required stage peer transfer unavailable")? {
+                Peer
+            } else {
+                Staged
+            },
+        )
     }
 
     pub fn connect(stages: &mut [Self]) -> Result<()> {
@@ -900,7 +901,8 @@ impl Segment {
             if src.family != dst.family || src.max_rows != dst.max_rows {
                 return Err("incompatible residual geometry".into());
             }
-            dst.incoming = Self::resolve(dst.incoming, || dst.probe(src))?;
+            let policy = dst.incoming.between(&src.ctx.gpu, &dst.ctx.gpu);
+            dst.incoming = Self::resolve(policy, || dst.probe(src))?;
             src = dst;
         }
         Ok(())

@@ -18,6 +18,36 @@ pub(super) enum Transfer {
     Staged,
 }
 
+impl Transfer {
+    // Decide before probing. Even a small marker copy can block a second
+    // card on the same fabric. Only an explicit peer request opts HIP in.
+    fn policy(self, a_hip: bool, b_hip: bool) -> Self {
+        match self {
+            Self::Auto if a_hip || b_hip => Self::Staged,
+            other => other,
+        }
+    }
+
+    pub(super) fn between(self, a: &Gpu, b: &Gpu) -> Self {
+        self.policy(a.is_hip(), b.is_hip())
+    }
+
+    // Only a clean unsupported result can fall back to staging. An error
+    // may indicate a partially submitted copy, and must abort the request.
+    pub(super) fn direct(
+        self,
+        attempt: impl FnOnce() -> Result<bool>,
+        unavailable: &'static str,
+    ) -> Result<bool> {
+        match self {
+            Self::Staged => Ok(false),
+            _ if attempt()? => Ok(true),
+            Self::Peer => Err(unavailable.into()),
+            Self::Auto => Ok(false),
+        }
+    }
+}
+
 #[derive(Default, Clone, Copy)]
 struct Traffic {
     direct: u64,
@@ -348,7 +378,8 @@ impl Engine {
             return Err("wrong helper count".into());
         }
         for (h, plan) in rest.iter_mut().zip(helpers) {
-            if plan.transfer == Transfer::Staged {
+            let policy = plan.transfer.between(&owner.gpu, &h.gpu);
+            if policy == Transfer::Staged {
                 continue;
             }
             for forward in [true, false] {
@@ -364,13 +395,13 @@ impl Engine {
                 src.gpu.write(src.arena, 0, &mark)?;
                 let mut got = [0; 16];
                 dst.gpu.write(dst.arena, 0, &got)?;
-                if !dst
-                    .gpu
-                    .try_peer_copy((dst.arena, 0), &mut src.gpu, (src.arena, 0), 16)?
-                {
-                    if plan.transfer == Transfer::Peer {
-                        return Err("required expert peer link unavailable".into());
-                    }
+                if !policy.direct(
+                    || {
+                        dst.gpu
+                            .try_peer_copy((dst.arena, 0), &mut src.gpu, (src.arena, 0), 16)
+                    },
+                    "required expert peer link unavailable",
+                )? {
                     continue;
                 }
                 dst.gpu.read(dst.arena, 0, &mut got)?;
@@ -404,14 +435,12 @@ impl Part {
         let mut traffic = self.traffic.get();
         let out = (dst.arena, to as usize * 4);
         let input = (src.arena, from as usize * 4);
-        if self.transfer != Transfer::Staged
-            && dst.gpu.try_peer_copy(out, &mut src.gpu, input, bytes)?
-        {
+        if self.transfer.between(&dst.gpu, &src.gpu).direct(
+            || dst.gpu.try_peer_copy(out, &mut src.gpu, input, bytes),
+            "required GPU peer transfer unavailable",
+        )? {
             traffic.direct += bytes as u64;
         } else {
-            if self.transfer == Transfer::Peer {
-                return Err("required GPU peer transfer unavailable".into());
-            }
             // Fan-out reads the immutable source only once per tile. Each
             // helper return has a distinct host buffer. Never retry errors.
             if host.is_empty() {
@@ -429,6 +458,58 @@ impl Part {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn hip_auto_skips_the_probe_and_dma_in_either_direction() -> Result<()> {
+        for transfer in [None, Some("auto"), Some("staged"), Some("peer")] {
+            let mut stage = serde_json::json!({
+                "first": 3, "end": 4,
+                "device":{"backend":"hip","index":0,"product":"gpu","budget_mib":4000},
+                "helpers":[{"tensor_parallel":true,"blocks":{"3":[1,2]},
+                    "device":{"backend":"hip","index":1,"product":"gpu","budget_mib":4000}}]
+            });
+            if let Some(t) = transfer {
+                stage["transfer"] = t.into();
+                stage["helpers"][0]["transfer"] = t.into();
+            }
+            let stage: Stage = serde_json::from_value(stage).unwrap();
+            let split = Split::prepare(&stage, Family::Nano, &Borders::default())?;
+            let draft = Split::draft(&stage.helpers, 3)?.unwrap();
+            for requested in [
+                stage.transfer,
+                stage.helpers[0].transfer,
+                split[&3].parts[1].transfer,
+                draft.parts[1].transfer,
+            ] {
+                for (a, b) in [(true, true), (true, false), (false, true)] {
+                    let link = requested.policy(a, b);
+                    if transfer == Some("peer") {
+                        assert_eq!(link, Transfer::Peer);
+                        assert!(link.direct(|| Ok(true), "missing")?);
+                        assert!(link.direct(|| Ok(false), "missing").is_err());
+                    } else {
+                        assert_eq!(link, Transfer::Staged);
+                        assert!(!link.direct(|| panic!("unexpected HIP peer access"), "missing")?);
+                        assert_eq!(Segment::resolve(link, || panic!())?, Transfer::Staged);
+                    }
+                }
+                assert_eq!(requested.policy(false, false), requested);
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn peer_failure_is_never_retried_through_staging() {
+        for policy in [Transfer::Auto, Transfer::Peer] {
+            assert_eq!(
+                policy.direct(|| Err("DMA failed".into()), "missing"),
+                Err("DMA failed".into())
+            );
+        }
+        assert_eq!(Transfer::Auto.direct(|| Ok(false), "missing"), Ok(false));
+        assert_eq!(Transfer::Auto.direct(|| Ok(true), "missing"), Ok(true));
+    }
 
     #[test]
     fn border_slots_cover_each_expert_on_exactly_one_card() -> Result<()> {

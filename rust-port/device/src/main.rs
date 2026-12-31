@@ -23,6 +23,11 @@ mod context_tests;
 
 fn main() -> Result<()> {
     lifetime::start()?;
+    #[cfg(feature = "hip")]
+    {
+        moenet_accelerator::set_hip_cancel_check(lifetime::cancelled);
+        moenet_accelerator::enable_hip_worker_watchdog();
+    }
     let args = std::env::args().skip(1).collect::<Vec<_>>();
     match args.as_slice() {
         [cmd, plan] if cmd=="prefill" => prefill::serve(Path::new(plan)),

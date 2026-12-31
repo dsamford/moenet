@@ -10,11 +10,11 @@ For an initial two-card test, insert the following array as `plan.stages[0].help
 
 ```json
 [{"device":{"backend":"hip","index":1,"product":"REPLACE","pci":"0000:02:00.0","path":"matrix","budget_mib":16384},
-  "transfer":"peer","tensor_parallel":true,"blocks":{}}]
+  "transfer":"staged","tensor_parallel":true,"blocks":{}}]
 ```
 
 * Start with `blocks: {}` and paged experts on the owner. Next, add existing ordered expert assignments by block for expert and tensor work together. Expert-assigned blocks have static owner/helper shares, except for the existing border-owner paging mode. Check budgets before adding assignments.
-* Use `"transfer":"peer"` to require peer DMA. The worker probes both directions before loading. `"staged"` is an explicit control. `"auto"` allows staging on links that cannot do peer transfers. Require positive peer bytes and zero staged bytes for every `column_parallel` entry on a peer run. Check `expert_exchange` independently when expert IDs are assigned.
+* Keep HIP sessions staged. Omitted transfer and `"auto"` skip direct probes and DMA when either endpoint uses HIP. Require zero peer bytes in those cases. Only `"transfer":"peer"` requests strict HIP DMA for an isolated [qualification run](HIP-SAFETY.md). Helpers require both directions. On other backends `"auto"` may stage an unavailable link. Require positive peer bytes and zero staged bytes for every `column_parallel` entry on a peer run. Check `expert_exchange` independently when expert IDs are assigned.
 * Keep the CPU/GPU load logs. One hardware run is insufficient to promote this layout. Its extra transfers can outweigh the arithmetic savings on a slow link.
 
 ## Verify the complete round

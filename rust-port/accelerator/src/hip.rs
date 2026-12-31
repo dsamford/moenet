@@ -1,9 +1,15 @@
 //! AMDGPU code-object loader with a private stream and by-value arguments.
 //! The HIP library outlives every submitted kernel and allocation.
+#[cfg(test)]
+mod faults;
+mod fence;
 #[path = "../../amd_targets.rs"]
 mod targets;
+pub(crate) mod watch;
 use super::{Driver, Launch, PeerCopy, Result, RESERVE, WORDS};
+use fence::Queue;
 use libloading::Library;
+use std::rc::Rc;
 use std::{
     collections::BTreeMap,
     ffi::{c_char, c_void, CStr, CString},
@@ -11,6 +17,7 @@ use std::{
     ptr::{from_mut, null_mut},
 };
 use targets::{Isa, Target, TARGETS};
+use watch::Watch;
 
 type Ptr = *mut c_void;
 
@@ -63,9 +70,16 @@ macro_rules! hip_api {
     ($($name:ident:$symbol:ident($($ty:ty),*) -> $out:ty),* $(,)?)=>{
         struct Api{
             $($name:unsafe extern "C" fn($($ty),*)->$out,)*
-            _module:Library,
+            _module:Option<Library>,
         }
         impl Api {
+            // Host fault injection uses the exact function signatures, with
+            // no installed HIP runtime or driver calls.
+            #[cfg(test)]
+            fn stub() -> Self {
+                $(unsafe extern "C" fn $name($(_: $ty),*) -> $out { Default::default() })*
+                Self { $($name,)* _module: None }
+            }
             fn new()->Result<Self>{
                 let lib=library()?;
                 // SAFETY: signatures from hip_runtime_api.h. Keep the library
@@ -73,7 +87,7 @@ macro_rules! hip_api {
                 unsafe {Ok(Self{
                     $($name:*lib.get::<unsafe extern "C" fn($($ty),*)->$out>(stringify!($symbol).as_bytes())
                         .map_err(|_|concat!("missing HIP symbol ",stringify!($symbol)))?,)*
-                    _module:lib,
+                    _module:Some(lib),
                 })}
             }
         }
@@ -102,7 +116,7 @@ hip_api! {
     destroy_event:hipEventDestroy(Ptr)->i32,
     launch:hipModuleLaunchKernel(Ptr,u32,u32,u32,u32,u32,u32,u32,Ptr,*mut Ptr,*mut Ptr)->i32,
     create:hipStreamCreateWithFlags(*mut Ptr,u32)->i32,
-    sync:hipStreamSynchronize(Ptr)->i32,
+    query:hipStreamQuery(Ptr)->i32,
     destroy:hipStreamDestroy(Ptr)->i32,
     attribute:hipDeviceGetAttribute(*mut i32,i32,i32)->i32,
     location:hipDeviceGetPCIBusId(*mut c_char,i32,i32)->i32,
@@ -198,7 +212,8 @@ pub(super) struct Host {
     arch: Target,
     name: String,
     module: Ptr,
-    stream: Ptr,
+    queue: Rc<Queue>,
+    watch: Watch,
     threads: u32,
     groups: u32,
     limit: usize,
@@ -233,24 +248,21 @@ fn peer_enable_is_conditional_and_rejects_driver_errors() {
 
 impl Drop for Host {
     fn drop(&mut self) {
-        // SAFETY: private device and resources. The stream is drained before
-        // releasing any referenced memory.
-        unsafe {
-            if (self.api.set)(self.ordinal) != 0 {
-                return;
-            }
-            if !self.stream.is_null() {
-                (self.api.sync)(self.stream);
-            }
-            for ptr in self.allocations.drain(..) {
-                (self.api.free)(ptr);
-            }
-            if !self.module.is_null() {
-                (self.api.unload)(self.module);
-            }
-            if !self.stream.is_null() {
-                (self.api.destroy)(self.stream);
-            }
+        let _guard = self.watch.arm();
+        // No other host thread can enqueue while this graph is checked.
+        // Even a partially submitted DMA or a missing reverse fence means
+        // *both* streams must be idle before either allocation is released.
+        if let Err(error) = self.release() {
+            // Quarantine until process exit. Keep the code and backing ELF
+            // resident too. In particular, do not call hipFree on a timeout.
+            std::mem::forget(self.api._module.take());
+            std::mem::forget(std::mem::take(&mut self.image));
+            use std::io::Write;
+            let _ = writeln!(
+                std::io::stderr().lock(),
+                "HIP device {} cleanup quarantined: {error}",
+                self.ordinal
+            );
         }
     }
 }
@@ -266,6 +278,11 @@ impl Host {
             key == "HSA_OVERRIDE_GFX_VERSION" || key.starts_with("HSA_OVERRIDE_GFX_VERSION_")
         }) {
             return Err("HIP architecture overrides are incompatible with native execution".into());
+        }
+        let watch = Watch::new()?;
+        let _guard = watch.arm();
+        if watch::cancelled() {
+            return Err("HIP open cancelled".into());
         }
         let api = Api::new()?;
         let mut props = Properties {
@@ -295,7 +312,8 @@ impl Host {
             arch: target,
             name: String::new(),
             module: null_mut(),
-            stream: null_mut(),
+            queue: Queue::new(ordinal, null_mut()),
+            watch,
             threads: 0,
             groups: 0,
             limit: 0,
@@ -342,7 +360,12 @@ impl Host {
                 "load code object",
                 (a.load)(&mut host.module, host.image.as_ptr().cast()),
             )?;
-            a.check("open nonblocking stream", (a.create)(&mut host.stream, 1))?;
+            let mut stream = null_mut();
+            a.check("open nonblocking stream", (a.create)(&mut stream, 1))?;
+            if stream.is_null() {
+                return Err("HIP returned the default stream".into());
+            }
+            host.queue = Queue::new(ordinal, stream);
         }
         // Fail before weight allocation for stale images, even if HIP
         // deferred symbol resolution until the first function lookup.
@@ -357,7 +380,59 @@ impl Host {
         );
         Ok(host)
     }
+    fn drain(&self) -> Result<()> {
+        let api = &self.api;
+        let mut current = None;
+        self.queue.drain(
+            self.watch.timeout,
+            |q| {
+                // SAFETY: all handles belong to live HIP hosts on this thread.
+                // The poll is nonblocking. Only hipErrorNotReady is retryable.
+                unsafe {
+                    if current != Some(q.ordinal) {
+                        api.check("select for drain", (api.set)(q.ordinal))?;
+                        current = Some(q.ordinal);
+                    }
+                    fence::query_status(q.ordinal, (api.query)(q.stream))
+                }
+            },
+            watch::cancelled,
+        )?;
+        // Synchronous host copies and frees require this owner's device.
+        if current != Some(self.ordinal) {
+            api.check("restore after peer drain", unsafe {
+                (api.set)(self.ordinal)
+            })?;
+        }
+        Ok(())
+    }
+
+    fn release(&mut self) -> Result<()> {
+        if self.queue.stream.is_null() {
+            self.api
+                .check("cleanup select", unsafe { (self.api.set)(self.ordinal) })?;
+        } else {
+            self.drain()?;
+        }
+        // SAFETY: all outstanding stream uses of these allocations are
+        // confirmed complete. Errors stop cleanup, never trigger a retry.
+        unsafe {
+            for ptr in self.allocations.drain(..) {
+                self.api.check("free", (self.api.free)(ptr))?;
+            }
+            if !self.module.is_null() {
+                self.api.check("unload", (self.api.unload)(self.module))?;
+            }
+            if !self.queue.stream.is_null() {
+                self.api
+                    .check("destroy stream", (self.api.destroy)(self.queue.stream))?;
+            }
+        }
+        Ok(())
+    }
+
     fn select(&self) -> Result<()> {
+        self.queue.ready()?;
         // SAFETY: HIP device selection is per thread. The caller may have
         // issued commands to another owner since the previous submission.
         self.api
@@ -401,12 +476,12 @@ impl Host {
             let queued = (|| {
                 api.check(
                     "record peer event",
-                    (api.record_event)(event, producer.stream),
+                    (api.record_event)(event, producer.queue.stream),
                 )?;
                 self.select()?;
                 self.api.check(
                     "wait peer event",
-                    (self.api.wait_event)(self.stream, event, 0),
+                    (self.api.wait_event)(self.queue.stream, event, 0),
                 )
             })();
             let released = api.check("destroy peer event", (api.destroy_event)(event));
@@ -436,29 +511,35 @@ impl Driver for Host {
         let Some(src) = (src as &mut dyn std::any::Any).downcast_mut::<Self>() else {
             return Ok(false);
         };
+        let _guard = self.watch.arm();
+        self.queue.ready()?;
+        src.queue.ready()?;
         if !self.allow_peer(src.ordinal)? {
             return Ok(false);
         }
-        self.wait_for(src)?;
-        // SAFETY: wait_for selected this device, ordered the producer and
-        // left both streams live. Device validated both complete ranges.
-        // The reverse wait protects reuse and release of the source, even
-        // when the caller drops it immediately after successful submission.
-        self.api.check("peer copy", unsafe {
-            (self.api.copy_peer)(
-                self.allocations[copy.dst].wrapping_byte_add(copy.dst_at.start),
-                self.ordinal,
-                src.allocations[copy.src].wrapping_byte_add(copy.src_at.start),
-                src.ordinal,
-                copy.src_at.len(),
-                self.stream,
-            )
-        })?;
-        if let Err(e) = src.wait_for(self) {
-            // The copy is already in flight but no reverse wait is assured.
-            // Drain just its queue before returning and poisoning both owners.
-            self.finish()?;
-            return Err(e);
+        self.queue.link(&src.queue);
+        let submitted = (|| {
+            self.wait_for(src)?;
+            // SAFETY: the source fence selected this device. The checked
+            // regions are retained by the group through both completions.
+            self.api.check("peer copy", unsafe {
+                (self.api.copy_peer)(
+                    self.allocations[copy.dst].wrapping_byte_add(copy.dst_at.start),
+                    self.ordinal,
+                    src.allocations[copy.src].wrapping_byte_add(copy.src_at.start),
+                    src.ordinal,
+                    copy.src_at.len(),
+                    self.queue.stream,
+                )
+            })?;
+            src.wait_for(self)
+        })();
+        if let Err(error) = submitted {
+            self.queue.reject();
+            return match self.drain() {
+                Ok(()) => Err(error),
+                Err(cleanup) => Err(format!("{error}; peer drain failed: {cleanup}")),
+            };
         }
         Ok(true)
     }
@@ -472,6 +553,8 @@ impl Driver for Host {
         &self.name
     }
     fn pci(&self) -> Option<String> {
+        let _guard = self.watch.arm();
+        self.queue.ready().ok()?;
         let mut name = [0u8; 32];
         // SAFETY: the output buffer has room for a terminated PCI domain,
         // bus, device and function. The ordinal is the selected HIP GPU.
@@ -487,6 +570,7 @@ impl Driver for Host {
         self.limit
     }
     fn free_bytes(&self) -> Option<u64> {
+        let _guard = self.watch.arm();
         self.select().ok()?;
         let (mut free, mut total) = (0, 0);
         // SAFETY: both output pointers address size_t values.
@@ -498,6 +582,7 @@ impl Driver for Host {
         Some(free as u64)
     }
     fn allocate(&mut self, bytes: usize, clear: bool) -> Result<()> {
+        let _guard = self.watch.arm();
         self.select()?;
         let free = self.free_bytes().ok_or("no HIP memory report")?;
         if bytes.saturating_add(RESERVE) > free as usize || bytes > self.limit {
@@ -514,10 +599,11 @@ impl Driver for Host {
                 return Ok(());
             }
             self.api
-                .check("clear", (self.api.clear)(ptr, 0, bytes, self.stream))
+                .check("clear", (self.api.clear)(ptr, 0, bytes, self.queue.stream))
         }
     }
     fn write(&mut self, id: usize, region: Range<usize>, data: &[u8]) -> Result<()> {
+        let _guard = self.watch.arm();
         self.finish()?;
         // SAFETY: checked device region, blocking copy from a live slice.
         self.api.check("upload", unsafe {
@@ -530,6 +616,7 @@ impl Driver for Host {
         })
     }
     fn read(&mut self, id: usize, region: Range<usize>, dst: &mut [u8]) -> Result<()> {
+        let _guard = self.watch.arm();
         self.finish()?;
         // SAFETY: checked device region, blocking copy into a live slice.
         self.api.check("readback", unsafe {
@@ -542,6 +629,7 @@ impl Driver for Host {
         })
     }
     fn enqueue(&mut self, call: Launch<'_>) -> Result<()> {
+        let _guard = self.watch.arm();
         self.select()?;
         if (call.name == "matrix_project" && self.matrix_info().is_none_or(|m| call.threads != m.2))
             || (call.name == "matrix_group" && self.matrix_info().is_none())
@@ -585,19 +673,21 @@ impl Driver for Host {
                     1,
                     1,
                     0,
-                    self.stream,
+                    self.queue.stream,
                     null_mut(),
                     extra.as_mut_ptr(),
                 ),
             )
         }
     }
+    fn flush(&mut self) -> Result<()> {
+        self.queue.ready()
+    }
+
     fn finish(&mut self) -> Result<()> {
-        self.select()?;
-        // SAFETY: only drain this owner's stream. No other device is reset.
-        self.api
-            .check("complete", unsafe { (self.api.sync)(self.stream) })?;
-        Ok(())
+        let _guard = self.watch.arm();
+        self.queue.ready()?;
+        self.drain()
     }
 }
 

@@ -12,6 +12,9 @@ use std::{
 
 #[path = "dflash.rs"]
 mod dflash;
+#[cfg(unix)]
+#[path = "draft_pipe.rs"]
+mod draft_pipe;
 #[cfg(feature = "qualification")]
 #[path = "speculate.rs"]
 pub(crate) mod speculate;
@@ -735,6 +738,7 @@ impl Active {
         Ok(active)
     }
     fn round(&mut self, r: &Round) -> Result<Value> {
+        lifetime::boundary()?;
         match self {
             Self::Mtp(s) => s.round(r),
             Self::Dflash(s) => s.round(r),
@@ -776,9 +780,12 @@ pub(crate) fn serve(path: &Path) -> Result<()> {
         return Err("streamed plan cannot include rounds".into());
     }
     let mut session = Active::open(family, &p)?;
-    let mut input = std::io::stdin().lock();
-    let mut out = std::io::stdout().lock();
+    #[cfg(unix)]
+    let (mut input, mut out) = draft_pipe::open().map_err(|_| "cannot open draft pipes")?;
+    #[cfg(not(unix))]
+    let (mut input, mut out) = (std::io::stdin().lock(), std::io::stdout().lock());
     loop {
+        lifetime::boundary()?;
         let mut line = Vec::new();
         let (position, limit, proposal) = session.cursor();
         let limit = request_limit(limit, p.width(family));
@@ -807,6 +814,7 @@ pub(crate) fn serve(path: &Path) -> Result<()> {
                 result
             }
         };
+        lifetime::boundary()?;
         writeln!(out, "{result}")
             .and_then(|()| out.flush())
             .map_err(|_| "draft stream closed")?;
@@ -863,6 +871,7 @@ pub(crate) fn check(path: &Path, input: &Path, out: &Path, repeats: &str) -> Res
     s.write(s.hidden, hidden)?;
     for name in ["input", "head"] {
         let launch = |s: &mut Session| {
+            lifetime::boundary()?;
             if name == "input" {
                 s.pair(rows, s.carry)
             } else {
