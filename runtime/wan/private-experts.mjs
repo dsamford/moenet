@@ -72,7 +72,8 @@ export function validatePrivateRoute(route,model,modelSha256) {
     range.set(l[0],[end+1,end+=l[1]]);
   }
   need(end===last,'the layers of the route add up to '+end+', not '+last);
-  need(Array.isArray(moves)&&moves.length>0&&moves.length<=maxMoves,'the route needs 1 to '+maxMoves+' sets');
+  // No sets at all is a valid choice too: whole layers, still checked and fixed by this route.
+  need(Array.isArray(moves)&&moves.length<=maxMoves,'the route needs at most '+maxMoves+' sets');
   for(const m of moves) {
     // Nothing else may travel. In particular this refuses `ids`.
     need(only(m,['site','from','to','layer','experts','set'])&&text(name,m.site)&&text(device,m.from)&&text(device,m.to)&&m.from!==m.to&&

@@ -13,11 +13,11 @@ import {flashMaxRemote,flashId,flashFiles,flashGeometry as g,flashRouted,flashSp
   flashLayerBytes,flashSpineBytes,flashTailBytes} from './flash-model.mjs';
 
 const GiB=2**30,n=flashRouted.length,sum=a=>a.reduce((s,v)=>s+v,0);
-const expertBytes=2*g.latent*g.expertWidth*17/32;
-const pairBytes=16*2**20,margin=512*2**20; // buffers per pair at both ends, and what stays free
+export const expertBytes=2*g.latent*g.expertWidth*17/32;
+export const pairBytes=16*2**20,margin=512*2**20; // buffers per pair at both ends, and what stays free
 const whole=v=>Number.isSafeInteger(v)&&v>=0;
 
-function inventory(sites) {
+export function inventory(sites) {
   if(!Array.isArray(sites)||sites.length<2||sites.length>flashMaxRemote+1) throw Error('Expected a coordinator followed by worker sites');
   const names=new Set();
   return sites.flatMap(({id:site,devices},i)=>{
@@ -39,7 +39,7 @@ function inventory(sites) {
 }
 
 // Bytes for the layers `first`+1 to `last` on one card.
-function budget(card,first,last,{context,rollback,mtp,returnHead,scratchBytes},coordinator) {
+export function budget(card,first,last,{context,rollback,mtp,returnHead,scratchBytes},coordinator) {
   const files=card.fetchBudget,tail=returnHead?last===n:coordinator,own=flashRouted.slice(first,last).map((_,i)=>flashBlocks(first+i));
   // A card that still has to download its layers never takes the first or the last one.
   if(files&&(!first||last===n||own.filter((_,i)=>!files.cached.includes(first+i+1)).length>files.groups))
