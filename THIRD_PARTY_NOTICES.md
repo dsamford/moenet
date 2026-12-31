@@ -36,6 +36,12 @@ SOFTWARE.
 
 The 8-bit products in `runtime/backend/metal/tensor.metal` follow the structure of [MLX](https://github.com/ml-explore/mlx)'s `quantized_nax.h` (one tensor operation per group of 32 inputs, then the scales of the group), written anew for Moenet's storage. MLX is copyright © 2023 Apple Inc. and licensed under the [MIT License](https://github.com/ml-explore/mlx/blob/main/LICENSE), whose text is the same as the MIT text above.
 
+## Strata and Basalt
+
+`recur_staged` in `runtime/backend/sycl/baseline.hpp` was written for Moenet and copies no code from other projects. Two ideas come from
+MIT-licensed kernels: [Strata](https://github.com/Niko1221/Strata) keeps the recurrent state in registers and reads the inputs through local memory, and
+[Basalt](https://github.com/jesdga95/basalt) takes all products of a row from the state before it.
+
 ## Prebuilt runtime packages
 
 The Windows and Linux downloads contain modified llama.cpp and GGML binaries built for this trial, the [Node.js v22.23.2 distribution](https://nodejs.org/dist/v22.23.2/) and a copy of each upstream notice. The Windows download uses the GGML Vulkan backend from [llama.cpp b13735](https://github.com/ggml-org/llama.cpp/releases/tag/b13735) and includes the [MSYS2 UCRT64 OpenSSL package](https://repo.msys2.org/mingw/ucrt64/), version 4.1.1-3. The Linux server uses the host OpenSSL CLI to issue certificates.

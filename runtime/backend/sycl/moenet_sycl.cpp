@@ -139,6 +139,7 @@ struct mnb_device {
     bool matrix = false, profile = false;
     uint32_t tile = 16, local = 256;
     uint32_t sort_from = 16;    // rows from which sorting the jobs by expert pays; it never changes a bit
+    enum { REC_AUTO, REC_PLAIN, REC_STAGED } recurrent = REC_AUTO;  // both give the same result within rounding
     size_t max_alloc = 0, staging = 64u << 20, scores = 64u << 20;
     std::map<std::string, std::pair<double, uint64_t>> times;
 
@@ -270,6 +271,7 @@ struct mnb_segment {
     bool finished = false, broken = false;
     uint32_t end = 0, floor = 0, rows_cap = 0, top = 0, snaps = 0;
     uint32_t rec_width = 0;
+    bool staged = false;  // which of the two recurrent kernels runs
 
     // scratch
     float *x = nullptr, *a = nullptr, *f = nullptr, *r = nullptr, *y = nullptr, *mix = nullptr, *ffn = nullptr, *dense_part = nullptr, *dense_in = nullptr;
@@ -288,7 +290,7 @@ struct mnb_segment {
     bool listing = false;       // on from the first read, so warm-up is never listed
     float *iq_in = nullptr, *iq = nullptr, *iw = nullptr, *ik = nullptr, *score = nullptr, *prob = nullptr, *att = nullptr;
     uint32_t *picked = nullptr;
-    float *t = nullptr, *lens = nullptr, *o = nullptr, *gated = nullptr;
+    float *t = nullptr, *rates = nullptr, *o = nullptr, *gated = nullptr;
     float *ones = nullptr;
     float *host_io = nullptr;
 
@@ -356,6 +358,8 @@ struct mnb_segment {
                 want(l, "ssm_a.weight", H);
                 want(l, "ssm_dt.bias", H);
                 want(l, "ssm_norm.weight", H * V);
+                staged = dev->recurrent != mnb_device::REC_PLAIN && base::can_stage(dev->dev, D, V, R);
+                if (dev->recurrent == mnb_device::REC_STAGED && !staged) fail("recurrent=staged does not fit this model or device");
                 base::recurrent &c = l.rec;
                 c = {H, D, V, R, d.rnn_conv, rec_width, d.rnn_conv + d.max_rollback, snaps, d.decay_min};
                 c.u = state.get<float>((size_t) c.slots * rec_width, "convolution state");
@@ -617,7 +621,7 @@ struct mnb_segment {
         }
         if (any_rec) {
             t = floats(R * rec_width, "scratch");
-            lens = floats(R * d.rnn_heads * (1 + d.rnn_steps), "scratch");
+            rates = floats(R * d.rnn_heads * std::max(base::rec_rates, 1 + d.rnn_steps), "scratch");
             o = floats(R * d.rnn_heads * d.rnn_value, "scratch");
             gated = floats(R * d.rnn_heads * d.rnn_value, "scratch");
         }
@@ -692,6 +696,11 @@ struct mnb_segment {
         for (const part &p : b.parts) if (p.dense) base::dense_product(q(), p.dense, b.w.k, p.n, in, rows, dense_part, out + p.at, b.w.n);
     }
 
+    void recurrence(layer &l, const float *in, uint32_t ys, uint32_t pos, uint32_t rows, uint32_t kept) {  // -> gated
+        (staged ? base::recur_staged : base::recur)(q(), l.rec, in, ys, l.mixer.parts[3].at, l.mixer.parts[4].at, l.mixer.parts[5].at, pos, rows, kept,
+                                                    d.rms_eps, t, rates, o, gated);
+    }
+
     void mixer(layer &l, uint32_t pos, uint32_t rows) {  // a -> mix, state stored for pos .. pos+rows
         linear(l.mixer, a, d.width, rows, y);
         timed("mixer in");
@@ -721,8 +730,8 @@ struct mnb_segment {
             linear(l.output, att, hd, rows, mix);
         } else {
             const uint32_t kept = rows > d.max_rollback ? rows - d.max_rollback : 1;
-            base::recur(q(), l.rec, y, ys, l.mixer.parts[3].at, l.mixer.parts[4].at, l.mixer.parts[5].at, pos, rows, kept, d.rms_eps, t, lens, o, gated);
-            timed("recurrent");
+            recurrence(l, y, ys, pos, rows, kept);
+            timed(staged ? "recurrent, staged" : "recurrent, plain");
             linear(l.output, gated, d.rnn_heads * d.rnn_value, rows, mix);
         }
         timed("mixer out");
@@ -1183,8 +1192,7 @@ struct mnb_segment {
                 if (rows > d.capacity - end) fail("invalid position");
                 const size_t hv = (size_t) d.rnn_heads * d.rnn_value, n = rec_width + hv + d.rnn_heads * (1 + d.rnn_steps), state_n = hv * d.rnn_key;
                 if (c.in_count != R * n || c.out_count != R * hv + state_n) fail("wrong check sizes, expected %zu and %zu", R * n, R * hv + state_n);
-                base::recur(q(), l.rec, put(tmp, c.in, R * n), (uint32_t) n, l.mixer.parts[3].at, l.mixer.parts[4].at, l.mixer.parts[5].at, end, rows,
-                            rows > d.max_rollback ? rows - d.max_rollback : 1, d.rms_eps, t, lens, o, gated);
+                recurrence(l, put(tmp, c.in, R * n), (uint32_t) n, end, rows, rows > d.max_rollback ? rows - d.max_rollback : 1);
                 get(gated, c.out, R * hv);
                 return get(l.rec.m + (size_t) ((end + rows) % snaps) * state_n, c.out + R * hv, state_n);
             }
@@ -1385,6 +1393,11 @@ int mnb_open(const mnb_open_options *options, mnb_device **device) {
             else if (kv.first == "staging") dev->staging = std::stoull(kv.second);
             else if (kv.first == "scores") dev->scores = std::stoull(kv.second);
             else if (kv.first == "sort_from") dev->sort_from = (uint32_t) std::stoul(kv.second);
+            else if (kv.first == "recurrent") {
+                if (kv.second == "plain") dev->recurrent = mnb_device::REC_PLAIN;
+                else if (kv.second == "staged") dev->recurrent = mnb_device::REC_STAGED;
+                else if (kv.second != "auto") fail("recurrent is auto, plain or staged");
+            }
             else if (kv.first == "profile") dev->profile = kv.second != "0";
             else fail("unknown option %.40s", kv.first.c_str());
         }

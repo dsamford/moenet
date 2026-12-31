@@ -131,7 +131,8 @@ card, or a driver that computes something else, gives an error that names the ba
 `MNB_PATH` or `mnb_open_options.path` chooses a path. Options (`key=value;key=value`): `max_alloc` (bytes, to test the splitting
 of experts), `staging` (bytes copied per loading step), `profile=1` (times per step on stderr; it waits after every step, so
 the total is slower than normal), `sort_from` (rows from which the jobs are sorted by expert) and `scores` (bytes of attention scores
-per piece). The last two never change a result.
+per piece). The last two never change a result. `recurrent=plain` or `recurrent=staged` forces one of the two recurrent kernels, see
+[Large batches](#large-batches).
 
 ## Large batches
 
@@ -140,7 +141,11 @@ The backend takes up to 2,048 rows per batch, for prompts. A row's result and st
 - **Experts:** the jobs of a batch are sorted by expert. One kernel then multiplies up to 32 rows of an expert and reads its weights
   once for all of them. The matrix instruction takes 8 rows at a time.
 - **Attention:** scores and probabilities are computed in pieces of at most 64 MB, but at least 16 rows.
-- **Recurrent blocks:** the convolution state keeps only the rows that a rollback or the next batch can need.
+- **Recurrent blocks:** the convolution state keeps only the rows that a rollback or the next batch can need. There are two kernels
+  for the update. *Staged* keeps the state in registers for the whole batch and reads its inputs through local memory, 16 rows at a
+  time. It needs a key width of 128, 3 update steps, a multiple of 32 values, sub-groups of 16 and about 39 KB of local memory. Every
+  other shape or device gets *plain*. The two agree within rounding, not bit for bit. `profile=1` names the one that ran, and
+  `recurrent=staged` fails where that kernel doesn't fit. No card has run *staged* yet.
 
 A block with experts on a second card still takes at most 16 rows.
 
