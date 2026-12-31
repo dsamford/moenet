@@ -344,7 +344,7 @@ States: **tested** on that card, **path tested** (the same path ran correctly on
 | SYCL Xe2 Battlemage bmg_g31 (Arc Pro B70) | XMX | `dp4a` expected, not looked at | oneAPI | matrix, baseline | tested, also in a session as the only worker card, see [`native-sycl.md`](native-sycl.md) |
 | SYCL Xe2 Lunar Lake (lnl_m) | XMX | `dp4a` expected, not looked at | oneAPI | matrix, baseline | compiled only. The same two paths ran on bmg_g21 and bmg_g31 |
 | SYCL Xe-LP (tgl, dg1, rkl, adl) | none | yes (`dp4a`) | - | baseline | compiled only. The same path ran on bmg_g21 |
-| Metal, Apple family 10 (M5) | Metal 4 tensor operations | none | macOS | matrix, simd, baseline | simd and baseline **tested** on an M5 Max with synthetic blocks. matrix there not yet in this version, see [below](#metal-backend) |
+| Metal, Apple family 10 (M5) | Metal 4 tensor operations | none | macOS | matrix, simd, baseline | **tested** on an M5 Max with synthetic blocks, see [below](#metal-backend) |
 | Metal, Apple family 7-9 (M1-M4) | none; simdgroup matrices in binary32 | none | macOS | simd, matrix, baseline | **tested** on an M4 with synthetic blocks |
 
 HIP self-test on an R9700, 2026-12-29, **passed on all three paths**: 438 checks with the small generated model, 342 with public
