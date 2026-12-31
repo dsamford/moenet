@@ -642,8 +642,11 @@ inline void recur(queue &q, const recurrent &s, const float *y, uint32_t ys, uin
 inline constexpr uint32_t rec_lanes = 16, rec_key = 128, rec_each = rec_key / rec_lanes;
 // Values per row and head: decay, 3 betas, products k0 k1, k0 k2, k1 k2, q k0, q k1, q k2.
 inline constexpr uint32_t rec_rates = 10;
-// Rows of inputs in local memory at a time, and rows of M per group.
-inline constexpr uint32_t rec_stage = 16, rec_group = 32, rec_items = rec_group / 2 * rec_lanes;
+// Rows of inputs in local memory at a time, and rows of M per group. The first never changes a bit.
+#ifndef MSY_REC_STAGE
+#define MSY_REC_STAGE 16
+#endif
+inline constexpr uint32_t rec_stage = MSY_REC_STAGE, rec_group = 32, rec_items = rec_group / 2 * rec_lanes;
 inline constexpr size_t rec_local = (size_t) rec_stage * (4 * rec_key + 3 * rec_group + rec_rates) * sizeof(float);
 
 inline bool can_stage(const sycl::device &dev, uint32_t key, uint32_t value, uint32_t steps) {
@@ -653,9 +656,10 @@ inline bool can_stage(const sycl::device &dev, uint32_t key, uint32_t value, uin
     return false;
 }
 
-// y: [rows][ys] holds u, then gate, alpha and beta at the given offsets. rates: [rows][heads][rec_rates].
-inline void recur_staged(queue &q, const recurrent &s, const float *y, uint32_t ys, uint32_t at_gate, uint32_t at_alpha, uint32_t at_beta, uint32_t pos,
-                         uint32_t rows, uint32_t first_kept, float eps, float *t, float *rates, float *o, float *out) {
+// Everything the scan needs that does not depend on M. y: [rows][ys] holds u, then gate, alpha and beta at the given offsets.
+// t: [rows][width] unit vectors q and k, then the values. rates: [rows][heads][rec_rates].
+inline void recur_prepare(queue &q, const recurrent &s, const float *y, uint32_t ys, uint32_t at_alpha, uint32_t at_beta, uint32_t pos, uint32_t rows,
+                          float *t, float *rates) {
     const recurrent c = s;
     const uint32_t vecs = c.heads * 4;  // q, then k of every step
     const auto mixed = [=](uint32_t r, uint32_t at) {  // silu of the convolution, channel `at` of row r
@@ -671,7 +675,7 @@ inline void recur_staged(queue &q, const recurrent &s, const float *y, uint32_t 
     };
     // q and k as unit vectors, then the values.
     q.parallel_for(nd_range<2>({rows, (size_t) vecs * rec_lanes}, {1, rec_lanes}), [=](nd_item<2> it) [[sycl::reqd_sub_group_size(rec_lanes)]] {
-        const uint32_t r = (uint32_t) it.get_global_id(0), first = (uint32_t) it.get_group(1) * rec_key + (uint32_t) it.get_local_id(1);
+        const uint32_t r = (uint32_t) it.get_global_id(0), first = (uint32_t) it.get_group(1) * rec_key + (uint32_t) it.get_sub_group().get_local_linear_id();
         float v[rec_each], sum = 0.0f;
         for (uint32_t e = 0; e < rec_each; ++e) {
             v[e] = mixed(r, first + e * rec_lanes);
@@ -694,7 +698,7 @@ inline void recur_staged(queue &q, const recurrent &s, const float *y, uint32_t 
     q.parallel_for(nd_range<2>({rows, (size_t) c.heads * rec_lanes}, {1, rec_lanes}), [=](nd_item<2> it) [[sycl::reqd_sub_group_size(rec_lanes)]] {
         const auto sg = it.get_sub_group();
         const size_t r = it.get_global_id(0);
-        const uint32_t h = (uint32_t) it.get_group(1), lane = (uint32_t) it.get_local_id(1);
+        const uint32_t h = (uint32_t) it.get_group(1), lane = (uint32_t) it.get_sub_group().get_local_linear_id();
         const float *in = t + r * c.width + (size_t) h * rec_key + lane, *own = y + r * ys;
         const size_t step = (size_t) c.heads * rec_key;
         float sum[6] = {};
@@ -716,13 +720,21 @@ inline void recur_staged(queue &q, const recurrent &s, const float *y, uint32_t 
         for (uint32_t i = 0; i < 3; ++i) to[1 + i] = sigmoid(own[at_beta + i * c.heads + h]);
         for (uint32_t i = 0; i < 6; ++i) to[4 + i] = sum[i];
     });
+}
+
+// M after rows from first_kept on goes into the snapshots. out: [rows][heads * value], normalized per head.
+inline void recur_scan(queue &q, const recurrent &s, const float *y, uint32_t ys, uint32_t at_gate, uint32_t pos, uint32_t rows, uint32_t first_kept,
+                       float eps, const float *t, const float *rates, float *o, float *out) {
+    const recurrent c = s;
+    const uint32_t vecs = c.heads * 4;
     // One group for 32 rows of M of one head. A sub-group holds two of them from the first row to the last.
     q.submit([&](sycl::handler &g) {
         sycl::local_accessor<float, 1> vec(range<1>(rec_stage * 4 * rec_key), g), val(range<1>(rec_stage * 3 * rec_group), g), rate(range<1>(rec_stage * rec_rates), g);
         g.parallel_for(nd_range<1>((size_t) c.heads * (c.value / rec_group) * rec_items, rec_items), [=](nd_item<1> it) [[sycl::reqd_sub_group_size(rec_lanes)]] {
             const auto sg = it.get_sub_group();
             const uint32_t group = (uint32_t) it.get_group(0), parts = c.value / rec_group, h = group / parts, v0 = group % parts * rec_group;
-            const uint32_t me = (uint32_t) it.get_local_id(0), lane = me % rec_lanes, own = me / rec_lanes * 2;
+            // SYCL doesn't say which items of a group form a sub-group, so ask the sub-group.
+            const uint32_t lane = (uint32_t) sg.get_local_linear_id(), part = (uint32_t) sg.get_group_linear_id(), own = part * 2, me = part * rec_lanes + lane;
             const size_t snap = (size_t) c.heads * c.value * rec_key, cell = ((size_t) h * c.value + v0 + own) * rec_key + lane;
             const float scale = 1.0f / sycl::sqrt((float) rec_key);
             float m[2][rec_each];
@@ -780,7 +792,7 @@ inline void recur_staged(queue &q, const recurrent &s, const float *y, uint32_t 
     const uint32_t n = c.value;
     q.parallel_for(nd_range<2>({rows, (size_t) c.heads * rec_lanes}, {1, rec_lanes}), [=](nd_item<2> it) [[sycl::reqd_sub_group_size(rec_lanes)]] {
         const size_t r = it.get_global_id(0), h = it.get_group(1), at = (r * c.heads + h) * n;
-        const uint32_t lane = (uint32_t) it.get_local_id(1);
+        const uint32_t lane = (uint32_t) it.get_sub_group().get_local_linear_id();
         float sum = 0.0f;
         for (uint32_t v = lane; v < n; v += rec_lanes) {
             const float x = o[at + v] * silu(gate[r * ys + h * n + v]);

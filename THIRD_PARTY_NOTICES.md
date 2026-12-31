@@ -38,7 +38,7 @@ The 8-bit products in `runtime/backend/metal/tensor.metal` follow the structure 
 
 ## Strata and Basalt
 
-`recur_staged` in `runtime/backend/sycl/baseline.hpp` was written for Moenet and copies no code from other projects. Two ideas come from
+`recur_prepare` and `recur_scan` in `runtime/backend/sycl/baseline.hpp` were written for Moenet and copy no code from other projects. Two ideas come from
 MIT-licensed kernels: [Strata](https://github.com/Niko1221/Strata) keeps the recurrent state in registers and reads the inputs through local memory, and
 [Basalt](https://github.com/jesdga95/basalt) takes all products of a row from the state before it.
 

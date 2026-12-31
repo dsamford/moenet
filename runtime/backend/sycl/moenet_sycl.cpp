@@ -720,8 +720,16 @@ struct mnb_segment {
     }
 
     void recurrence(layer &l, const float *in, uint32_t ys, uint32_t pos, uint32_t rows, uint32_t kept) {  // -> gated
-        (staged ? base::recur_staged : base::recur)(q(), l.rec, in, ys, l.mixer.parts[3].at, l.mixer.parts[4].at, l.mixer.parts[5].at, pos, rows, kept,
-                                                    d.rms_eps, t, rates, o, gated);
+        const uint32_t gate = l.mixer.parts[3].at, alpha = l.mixer.parts[4].at, beta = l.mixer.parts[5].at;
+        if (staged) {
+            base::recur_prepare(q(), l.rec, in, ys, alpha, beta, pos, rows, t, rates);
+            timed("recurrent, staged: prepare");
+            base::recur_scan(q(), l.rec, in, ys, gate, pos, rows, kept, d.rms_eps, t, rates, o, gated);
+            timed("recurrent, staged: scan");
+        } else {
+            base::recur(q(), l.rec, in, ys, gate, alpha, beta, pos, rows, kept, d.rms_eps, t, rates, o, gated);
+            timed("recurrent, plain");
+        }
     }
 
     void mixer(layer &l, uint32_t pos, uint32_t rows) {  // a -> mix, state stored for pos .. pos+rows
@@ -754,7 +762,6 @@ struct mnb_segment {
         } else {
             const uint32_t kept = rows > d.max_rollback ? rows - d.max_rollback : 1;
             recurrence(l, y, ys, pos, rows, kept);
-            timed(staged ? "recurrent, staged" : "recurrent, plain");
             linear(l.output, gated, d.rnn_heads * d.rnn_value, rows, mix);
         }
         timed("mixer out");
