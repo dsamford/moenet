@@ -44,8 +44,8 @@ PINNED = {
     CACHE / "linux-bundle-return/moenet-decode": "9105e1c45702eb4a2b758ca6d1b7aaf749e653067e3761fd11852f735f913a75",
     CACHE / "linux-bundle-return/moenet-vulkan-info": "6ebde4b9fd2357a011477928851447e0e0181d119211ac860036d3ee604408d0",
     # Any machine can reproduce these with runtime/backend/build-linux.sh.
-    LINUX_NATIVE / "moenet-segment-native": "f4f5190dcb86e070926e0ef4a3b318f6b4c081f2d1292b90560878800a9f638b",
-    LINUX_NATIVE / "moenet-native-check": "b338cff0bcf49aa605fe9a73576033abeb443c3157e8896f06a330bdca83d328",
+    LINUX_NATIVE / "moenet-segment-native": "3cc1e3951189dbd0915f095b24744e5da5b3b189ca087b49d465381f34ff30e4",
+    LINUX_NATIVE / "moenet-native-check": "200a7de95dc1af1355aec3895c8329b0e579ecdb3fdb49e44e680138bcd693f3",
     LINUX_NATIVE / "libmoenet_cpu.so": "9ec5db69fb5412b5df4448a28b0d38d3a2250012b1fa412419ce679e27a718b2",
     LINUX_NATIVE / "libmoenet_hip.so": "773e58324aa1d5ae4cdd418a509bf66d6576fc2a67e0f242097073892b7769a2",
     LINUX_SYCL / "libmoenet_sycl.so": "724c44b61b4b503e53c1785665103fef67cc63a0deb1f47c952ef93277cfd169",
