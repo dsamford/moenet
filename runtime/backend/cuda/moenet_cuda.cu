@@ -12,8 +12,10 @@
 #include "fp4.cuh"
 #define MNB_OBSERVE_CUDA 1
 #include "../expert-observer.hpp"
+#include "expert-pool.cuh"
 #include <algorithm>
 #include <cstdio>
+#include <cstdlib>
 #include <map>
 #include <memory>
 
@@ -94,6 +96,24 @@ struct product { // y = W in, or act(W in) for the weight `next`
     uint64_t matrix = 0;
     const int *slot = nullptr;
 };
+
+struct placed_experts {
+    mnb_helpers calls{};
+    std::vector<int32_t> slots;
+    std::vector<uint32_t> local;
+    memory table;
+    mnc::pool_marks marks;
+    uint32_t rows = 0;
+};
+
+// Shared by every placed layer, including warm-up. The dependencies between
+// successive residuals order all uses of the same exchange buffers.
+struct exchange_buffers {
+    memory ids, latent, numbers, products; // pinned
+    memory indices, incoming;              // device
+    cudaEvent_t sent = nullptr;
+    ~exchange_buffers() { if (sent) cudaEventDestroy(sent); }
+};
 }
 
 struct mnb_device {
@@ -110,6 +130,7 @@ struct mnb_device {
 struct mnb_segment {
     struct layer {
         mnb_layer l{};
+        std::unique_ptr<placed_experts> placement;
         std::map<std::string, weight> w;
         std::map<std::string, memory> f; // small tensors as binary32
         memory key, value, index;        // attention caches, binary16
@@ -124,6 +145,7 @@ struct mnb_segment {
     uint64_t weights = 0, state_bytes = 0, scratch = 0, host = 0; // before the memories that count into them
     std::vector<mnb_layer> layers;
     std::vector<layer> L;
+    std::unique_ptr<exchange_buffers> exchange;
     stage stages[2];
     int turn = 0;
     bool ready = false, failed = false;
@@ -138,16 +160,25 @@ struct mnb_segment {
     memory iq, iw, found, pick, aw, part;  // attention
     memory router, ids, idw, order, groups, n_groups, epart;
     mutable mnb::ExpertObserver observer;
+    cudaStream_t expert_stream = nullptr, submission = nullptr;
+    cudaEvent_t input_ready = nullptr, experts_done = nullptr;
+    bool report_overlap = false;
 
     ~mnb_segment() {
         if (dev) cudaStreamSynchronize(dev->stream);
+        if (expert_stream) {
+            cudaStreamSynchronize(expert_stream); // also drain failed submissions without a join
+            cudaStreamDestroy(expert_stream);
+        }
+        if (input_ready) cudaEventDestroy(input_ready);
+        if (experts_done) cudaEventDestroy(experts_done);
         for (auto &s : stages) if (s.done) cudaEventDestroy(s.done);
     }
     layer &at(int32_t block) {
         for (auto &l : L) if (l.l.block == block) return l;
         throw std::runtime_error("unknown block");
     }
-    cudaStream_t q_() const { return dev->stream; }
+    cudaStream_t q_() const { return submission; }
 
     memory device(uint64_t bytes) { return memory(bytes, scratch); }
     vec_memory vectors(uint64_t rows, uint64_t k) {
@@ -158,6 +189,7 @@ struct mnb_segment {
     }
 
     void create(const mnb_segment_desc &desc) {
+        submission = dev->stream;
         d = desc;
         layers.assign(desc.layers, desc.layers + desc.n_layers);
         d.layers = layers.data();
@@ -210,6 +242,17 @@ struct mnb_segment {
         const uint64_t hidden_width = std::max<uint64_t>(dense ? d.dense_width : 0, routed ? d.expert_width : 0);
         if (hidden_width) hidden = vectors(R, hidden_width);
         if (routed) {
+            const char *overlap = std::getenv("MOENET_EXPERT_OVERLAP");
+            if (overlap && *overlap) {
+                need((overlap[0] == '0' || overlap[0] == '1') && !overlap[1], "MOENET_EXPERT_OVERLAP must be 0 or 1");
+                if (overlap[0] == '1') {
+                    cu(cudaStreamCreateWithFlags(&expert_stream, cudaStreamNonBlocking), "expert stream");
+                    cu(cudaEventCreateWithFlags(&input_ready, cudaEventDisableTiming), "expert input event");
+                    cu(cudaEventCreateWithFlags(&experts_done, cudaEventDisableTiming), "expert output event");
+                    const char *proof = std::getenv("MNB_CHECK_CUDA_OVERLAP");
+                    report_overlap = proof && std::strcmp(proof, "1") == 0;
+                }
+            }
             const uint64_t N = d.experts, J = R * d.experts_used;
             jobs = int(J);
             need(N <= 4096 && J <= 4096, "too many experts");
@@ -219,7 +262,7 @@ struct mnb_segment {
             router = device(R * N * 4); ids = device(J * 4); idw = device(J * 4); order = device(J * 4);
             groups = device(J * sizeof(expert_group)); n_groups = device(4);
         }
-        observer.setup(d, false);
+        observer.setup(d,expert_stream!=nullptr);
         host += observer.host_bytes();
         for (auto &l : L) {
             if (l.l.mixer == MNB_MIXER_ATTENTION) {
@@ -245,11 +288,11 @@ struct mnb_segment {
     }
 
     // ---- Loading ----
-    stage &next_stage() {
+    stage &next_stage(uint64_t capacity) {
         stage &s = stages[turn ^= 1];
         if (!s.host) {
-            s.host = memory(STAGE, host, true);
-            s.device = device(STAGE);
+            s.host = memory(capacity, host, true);
+            s.device = device(capacity);
             cu(cudaEventCreateWithFlags(&s.done, cudaEventDisableTiming), "event");
         }
         cu(cudaEventSynchronize(s.done), "upload");
@@ -274,12 +317,25 @@ struct mnb_segment {
             l.f[t.name] = std::move(m);
             return;
         }
+        const auto *selected = l.placement && mnc::expert_projection(t.name) ? &l.placement->local : nullptr;
+        load_matrix(l, t, selected, STAGE);
+    }
+    // Repack directly from the selected ranges of the full mapped tensor.
+    // Never materialize a complete bank on the owner or the helper first.
+    void load_matrix(layer &l, const mnb_tensor &full, const std::vector<uint32_t> *selected, uint64_t capacity) {
+        mnb_tensor t = full;
+        const auto *data = static_cast<const uint8_t *>(t.data);
+        if (selected) {
+            need(t.type == MNB_MXFP4 && !dev->fp4, "placed experts require MXFP4 and INT8");
+            t.m = selected->size();
+            if (!t.m) { l.w.emplace(t.name,weight{}); return; }
+        }
         weight w;
         w.type = t.type; w.k = int(t.k); w.n = int(t.n); w.m = t.m;
         w.fp4 = dev->fp4 && t.type == MNB_MXFP4;
         need(!w.fp4 || t.k % 64 == 0, "an fp4 path needs expert widths that are multiples of 64");
         const uint64_t row = mnb::row_bytes(t.type, t.k), rows = t.n * t.m, blocks = t.k / 32;
-        need(row <= STAGE, "row too long");
+        need(row <= capacity, "row too long");
         if (w.coded()) {
             const uint64_t tiles = (t.n + 15) / 16 * blocks;
             w.wm = int64_t(tiles * (t.type == MNB_Q8_0 ? 512 : 256));
@@ -294,10 +350,18 @@ struct mnb_segment {
             w.wm = int64_t(row * t.n);
             w.w = memory(row * rows, weights);
         }
-        for (uint64_t first = 0, step = STAGE / row; first < rows; first += step) {
+        for (uint64_t first = 0, step = capacity / row; first < rows; first += step) {
             const uint64_t n = std::min(step, rows - first), bytes = n * row;
-            stage &s = next_stage();
-            std::memcpy(s.host.as(), data + first * row, bytes);
+            stage &s = next_stage(capacity);
+            if (selected) {
+                for (uint64_t done = 0; done < n;) {
+                    const uint64_t index = first + done, offset = index % t.n;
+                    const uint64_t take = std::min(n - done, uint64_t(t.n) - offset);
+                    const uint64_t source = uint64_t((*selected)[index / t.n]) * t.n + offset;
+                    std::memcpy(s.host.as() + done * row, data + source * row, take * row);
+                    done += take;
+                }
+            } else std::memcpy(s.host.as(), data + first * row, bytes);
             cu(cudaMemcpyAsync(w.coded() ? s.device.as() : w.w.as() + first * row, s.host.as(), bytes, cudaMemcpyHostToDevice, q_()), "upload");
             const unsigned grid = unsigned((n * blocks + 255) / 256);
             if (t.type == MNB_Q8_0) repack_kernel<Q8><<<grid, 256, 0, q_()>>>(s.device.as(), w.w.as(), w.s.as(), int64_t(first), int64_t(n), int(blocks), w.n);
@@ -359,6 +423,7 @@ struct mnb_segment {
     // Rows below `pos` count as zero. Cached rows are written before they are read.
     void clear(uint32_t pos) {
         need(ready, "segment not finished");
+        if (failed && expert_stream) cu(cudaStreamSynchronize(expert_stream), "drain expert stream before reset");
         for (auto &l : L) {
             if (l.l.mixer == MNB_MIXER_ATTENTION) {
                 if (!pos) continue;
@@ -587,8 +652,123 @@ struct mnb_segment {
         cu(cudaGetLastError(), "router");
         return a;
     }
-    // Returns the second part of the output, or null.
-    float *feed_forward(layer &l, int rows, float *y, float *more, bool latent_ready) {
+    route_args select_experts(layer &l, int rows, bool observe) {
+        if (observe) observer.begin(l.l.block, q_());
+        const route_args a = route(l, rows);
+        if (observe) observer.routes(l.l.block, ids.as<int32_t>(), rows, q_());
+        group_kernel<<<1, 512, unsigned(rows * a.used) * 8, q_()>>>(a);
+        cu(cudaGetLastError(), "router");
+        return a;
+    }
+    void bind_experts(int32_t block, const int32_t *slots_by_id, const mnb_helpers *h) {
+        need(!ready && !dev->fp4 && h && h->start && h->finish && slots_by_id, "invalid CUDA expert placement");
+        need(pool_geometry(d.latent, d.expert_width) && d.experts == 512 && d.experts_used == 10 &&
+             d.max_rows <= pool_rows, "unsupported CUDA split geometry");
+        layer &l = at(block);
+        need(l.l.ffn == MNB_FFN_ROUTED && !l.placement && l.w.empty() && l.f.empty(), "place experts before upload");
+        auto placed = std::make_unique<placed_experts>();
+        placed->calls = *h;
+        placed->slots.assign(slots_by_id, slots_by_id + d.experts);
+        for (uint32_t i = 0; i < d.experts; ++i) if (slots_by_id[i] != -1) {
+            need(slots_by_id[i] == int32_t(placed->local.size()), "invalid CUDA expert slot");
+            placed->local.push_back(i);
+        }
+        placed->table = device(d.experts * sizeof(int32_t));
+        upload(placed->table.as(), slots_by_id, placed->table.bytes());
+        placed->marks.enable();
+        if (!exchange) {
+            const uint64_t entries = uint64_t(d.max_rows) * d.experts_used;
+            auto xchg = std::make_unique<exchange_buffers>();
+            xchg->ids = memory(entries * 4, host, true);
+            xchg->latent = memory(uint64_t(d.max_rows) * d.latent * 4, host, true);
+            xchg->numbers = memory(entries * 4, host, true);
+            xchg->products = memory(entries * d.latent * 4, host, true);
+            xchg->indices = device(entries * 4);
+            xchg->incoming = device(entries * d.latent * 4);
+            cu(cudaEventCreateWithFlags(&xchg->sent, cudaEventDisableTiming), "CUDA expert dispatch event");
+            exchange = std::move(xchg);
+        }
+        l.placement = std::move(placed);
+    }
+    void local_products(layer &l, int rows, int width) {
+        const weight &up = l.w.at("ffn_up_exps.weight"), &down = l.w.at("ffn_down_exps.weight");
+        if (up.int8()) quantize(latent, rows, width);
+        run({{&up, latent, nullptr, 0, &down, expert}}, rows, MAP_ROW);
+        run({{&down, expert, epart.as<float>(), width}}, rows, MAP_JOB);
+    }
+    void placed_products(layer &l, int rows) {
+        auto &p = *l.placement;
+        auto &tx = *exchange;
+        const int count = rows * int(d.experts_used), width = int(d.latent);
+        const auto stream = q_();
+        p.marks.record(0, stream);
+        cu(cudaMemcpyAsync(tx.ids.as(), ids.as(), size_t(count) * 4, cudaMemcpyDeviceToHost, stream), "CUDA expert IDs");
+        cu(cudaMemcpyAsync(tx.latent.as(), latent.x.as(), size_t(rows) * width * 4, cudaMemcpyDeviceToHost, stream), "CUDA expert rows");
+        cu(cudaEventRecord(tx.sent, stream), "CUDA expert dispatch");
+        p.marks.record(1, stream);
+        if (!p.local.empty()) {
+            local_groups_kernel<<<1, 256, 0, stream>>>(groups.as<expert_group>(), n_groups.as<int>(), p.table.as<int32_t>());
+            cu(cudaGetLastError(), "CUDA local expert groups");
+            local_products(l, rows, width);
+        }
+        p.marks.record(2, stream);
+        // Only wait for IDs and latents. Local products run while the helper
+        // works. The sent marker is also after the last use of the return buffers.
+        cu(cudaEventSynchronize(tx.sent), "CUDA expert input");
+        const auto *selected = tx.ids.as<int32_t>();
+        bool remote[pool_jobs]{};
+        int expected = 0;
+        for (int i = 0; i < count; ++i) {
+            need(uint32_t(selected[i]) < d.experts, "bad CUDA expert ID");
+            remote[i] = p.slots[selected[i]] < 0;
+            expected += int(remote[i]);
+        }
+        const auto &calls = p.calls;
+        const int n = calls.start(calls.context, l.l.block, uint32_t(rows), selected, tx.latent.as<float>());
+        need(n == expected, "CUDA expert dispatch failed");
+        if (n) {
+            auto *numbers = tx.numbers.as<int32_t>();
+            need(calls.finish(calls.context, numbers, tx.products.as<float>()) == n, "CUDA expert collection failed");
+            for (int i = 0; i < n; ++i) {
+                const auto j = uint32_t(numbers[i]);
+                need(j < uint32_t(count) && remote[j], "unexpected CUDA helper job");
+                remote[j] = false;
+            }
+            cu(cudaMemcpyAsync(tx.indices.as(), numbers, size_t(n) * 4, cudaMemcpyHostToDevice, stream), "CUDA job indices");
+            cu(cudaMemcpyAsync(tx.incoming.as(), tx.products.as(), size_t(n) * width * 4, cudaMemcpyHostToDevice, stream), "CUDA helper products");
+            scatter_products_kernel<<<n, 256, 0, stream>>>(tx.indices.as<int32_t>(), tx.incoming.as<float>(), epart.as<float>(), width);
+            cu(cudaGetLastError(), "CUDA helper scatter");
+        }
+        p.marks.record(3, stream);
+        p.rows = uint32_t(rows);
+    }
+    void expert_products(layer &l, int rows, const route_args &a, bool observe) {
+        if (l.placement) placed_products(l, rows);
+        else local_products(l, rows, a.L);
+        if (observe) observer.end(l.l.block, q_());
+        combine_kernel<<<rows, 256, 0, q_()>>>(a);
+        cu(cudaGetLastError(), "experts");
+    }
+    // X was read into x and q in the same residual kernel. The expert path
+    // needs only q and owns latent, router/slots, expert, epart, z and y2.
+    // The main stream keeps x, mixer state, f, hidden, y0 and y1. No extra
+    // tensor scratch or copies. Only the host submission queue is switched.
+    void begin_experts(layer &l, int rows) {
+        struct restore_queue {
+            cudaStream_t &active;
+            cudaStream_t saved;
+            ~restore_queue() { active = saved; }
+        } restore{submission, submission};
+        submission = expert_stream;
+        const auto a = select_experts(l, rows, true);
+        run({{&l.w.at("ffn_latent_down.weight"), q, latent.x.as<float>(), a.L}}, rows);
+        expert_products(l, rows, a, true);
+        run({{&l.w.at("ffn_latent_up.weight"), z, y2.as<float>(), int64_t(d.width)}}, rows);
+        cu(cudaEventRecord(experts_done, q_()), "record expert output");
+    }
+    // Returns the second part of the output, or null. Standalone FFN checks
+    // have no precomputed latent and always use the serial reference path.
+    float *feed_forward(layer &l, int rows, float *y, float *more, bool decoding) {
         const int64_t E = d.width;
         const vec h = hidden;
         if (l.l.ffn == MNB_FFN_DENSE) {
@@ -597,22 +777,28 @@ struct mnb_segment {
             run({{&down, h, y, E}}, rows);
             return nullptr;
         }
-        const weight &up = l.w.at("ffn_up_exps.weight"), &down = l.w.at("ffn_down_exps.weight"), &shared = l.w.at("ffn_down_shexp.weight");
-        // Only decode supplies the precomputed latent, never isolated FFN checks.
-        if (latent_ready) observer.begin(l.l.block, q_());
-        const route_args a = route(l, rows);
-        if (latent_ready) observer.routes(l.l.block, ids.as<int32_t>(), rows, q_());
-        group_kernel<<<1, 512, unsigned(rows * a.used) * 8, q_()>>>(a);
-        cu(cudaGetLastError(), "router");
+        const weight &shared = l.w.at("ffn_down_shexp.weight");
+        if (decoding && expert_stream) {
+            run({{&l.w.at("ffn_up_shexp.weight"), f, nullptr, 0, &shared, h}}, rows);
+            run({{&shared, h, y, E}}, rows);
+            // The next residual reads y2. The next block can then reuse q
+            // and expert scratch without a CPU fence or a per-block allocation.
+            observer.end_main(l.l.block, q_());
+            // A placed layer has a host callback. Queue independent work
+            // first so dispatch cannot hold up the mixer or shared expert.
+            if (l.placement) begin_experts(l, rows);
+            cu(cudaStreamWaitEvent(q_(), experts_done, 0), "wait for expert output");
+            if (report_overlap) {
+                std::fprintf(stderr, "MNB_CHECK_CUDA_OVERLAP joined %s\n", (d.parts & MNB_PART_LOGIT_ROUTER_V1) ? "flash" : "nano");
+                report_overlap = false;
+            }
+            return more;
+        }
+        const auto a = select_experts(l, rows, decoding);
         std::vector<product> p = {{&l.w.at("ffn_up_shexp.weight"), f, nullptr, 0, &shared, h}};
-        if (!latent_ready) p.push_back({&l.w.at("ffn_latent_down.weight"), q, latent.x.as<float>(), a.L});
+        if (!decoding) p.push_back({&l.w.at("ffn_latent_down.weight"), q, latent.x.as<float>(), a.L});
         run(p, rows);
-        if (up.int8()) quantize(latent, rows, a.L);
-        run({{&up, latent, nullptr, 0, &down, expert}}, rows, MAP_ROW);
-        run({{&down, expert, epart.as<float>(), a.L}}, rows, MAP_JOB);
-        if (latent_ready) observer.end(l.l.block, q_());
-        combine_kernel<<<rows, 256, 0, q_()>>>(a);
-        cu(cudaGetLastError(), "experts");
+        expert_products(l, rows, a, decoding);
         run({{&shared, h, y, E}, {&l.w.at("ffn_latent_up.weight"), z, more, E}}, rows);
         return more;
     }
@@ -637,7 +823,14 @@ struct mnb_segment {
             const bool routed = l.l.ffn == MNB_FFN_ROUTED;
             if (routed) add_read(a, l, "hc_moe_read.weight", "ffn_pre_exp_norm.weight", q);
             residual(a, rows);
-            mixer(l, end, rows, y0.as<float>(), routed);
+            if (routed && expert_stream) {
+                observer.fork(l.l.block, q_());
+                cu(cudaEventRecord(input_ready, q_()), "record expert input");
+                cu(cudaStreamWaitEvent(expert_stream, input_ready, 0), "wait for expert input");
+                if (!l.placement) begin_experts(l, rows);
+                observer.begin_main(l.l.block, q_());
+            }
+            mixer(l, end, rows, y0.as<float>(), routed && !expert_stream);
             a.reads = 0; a.y = y0.as<float>(); a.y2 = nullptr;
             a.mix = l.vec("hc_attn_mix.weight"); a.write = l.vec("hc_attn_write.weight");
             if (l.l.ffn != MNB_FFN_NONE) {
@@ -694,13 +887,18 @@ struct mnb_segment {
         if (a.op == MNB_CHECK_LINEAR) {
             need(a.name && l.w.count(a.name), "unknown tensor");
             const weight &w = l.w.at(a.name);
-            need(a.index < w.m, "invalid matrix index");
+            uint64_t index = a.index;
+            if (l.placement && expert_projection(a.name)) {
+                need(index < d.experts && l.placement->slots[index] >= 0, "expert belongs to a helper");
+                index = uint64_t(l.placement->slots[index]);
+            }
+            need(index < w.m, "invalid matrix index");
             need(a.in_count == n * w.k && a.out_count == n * w.n, "wrong buffer size");
             const vec_memory v = vectors(n, w.k);
             const memory y = device(a.out_count * 4);
             put(v, a.in, rows, w.k, w.coded());
             product p{&w, v, y.as<float>(), w.n};
-            p.matrix = a.index;
+            p.matrix = index;
             run({p}, rows);
             get(y.as<float>(), a.out_count);
         } else if (a.op == MNB_CHECK_MIXER) {
@@ -1110,3 +1308,5 @@ MNB_EXPORT int mnb_segment_check(mnb_segment *s, const mnb_check_args *a) {
 }
 
 MNB_EXPERT_OBSERVER_EXPORT()
+
+#include "expert-pool.inc"

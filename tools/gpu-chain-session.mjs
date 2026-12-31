@@ -4,6 +4,8 @@
 import {gpuWarmReserve,maxGpuDraft} from '../runtime/wan/context.mjs';
 import {mtp} from '../runtime/wan/decoder.mjs';
 import {chooseChain,reviewChain} from './gpu-chain-plan.mjs';
+import {nanoAssignment,publicNanoPlacement} from '../runtime/wan/nano-split.mjs';
+import {ResidentMemory} from '../runtime/wan/resident-memory.mjs';
 
 const everyPart=Array.from({length:28},(_,i)=>i);
 
@@ -22,13 +24,14 @@ export function chainParts({layerCounts,boxes,devices}) {
 export const machineOf=(id,current,devices,format)=>({id,cards:devices.map((d,i)=>({...d,worker:current.workers[i]})),
   held:current.held,download:!current.cacheOnly&&!current.fixedLayers,rttMs:current.link?.rttMs,...current.speed,link:current.link?.class,format,tail:current.tail});
 
-export async function runChain({members,first,settings,options,relayed,coordinator,measure,deliver,run,beating,base,io:{put},log,idleMs,finished}) {
+export async function runChain({members,first,settings,options,privatePlacement,relayed,coordinator,measure,deliver,run,beating,base,io:{put},log,idleMs,finished}) {
   // `members` are {id, current} in chain order. Everything that one machine
   // decides in a two-machine session is decided once for all of them here.
   const ids=members.map(m=>m.id),boxes=members.map(m=>m.current.devices.map(d=>d.id));
   const {capacity,context,warmup,rows,pipeline,draftMode}=settings;
   const resident=members.every(m=>m.current.resident);
   const state=status=>{for(const {current} of members) current.status=status;};
+  const memory=new ResidentMemory();
   let task=first,requestedAt=performance.now(),placement,activeReturn,completed=0,review,wake=()=>{};
   const lost=()=>members.some(({current})=>current.disconnected||current.socket.destroyed);
   for(const {current} of members) current.start=next=>wake(next);
@@ -40,6 +43,8 @@ export async function runChain({members,first,settings,options,relayed,coordinat
   const direct=options.hops?.includes('direct'),{hops}=options,way=i=>direct&&hops[i]==='direct';
   const onward=(request,i)=>direct?{onward:way(i)?request.hopFormats[i]:request.linkFormat[i]}:{};
   await all((c,i)=>put(c.socket,{tokens:task.tokens,capacity,warmPrefix,draftMode,rows,pipeline,
+    ...(c.expertFrames&&{expertWarmup:!!warmup}),
+    ...(c.shareReports&&{reportSlots:base.report?.slots}),
     chain:{box:i+1,boxes,...(direct&&{hops}),...(way(i-1)&&{before:ids[i-1]}),...(way(i)&&{after:ids[i+1]}),...(relayed?.[i]&&{relayed:relayed[i]})}}));
 
   const plan=async()=>{
@@ -48,15 +53,17 @@ export async function runChain({members,first,settings,options,relayed,coordinat
       machines:members.map(({id,current,format},i)=>machineOf(id,current,devices[i],format))};
   };
   async function place(reload) {
-    placement=chooseChain({...await plan(),spare:resident});
+    const snapshot={...await plan(),spare:resident};
+    placement=privatePlacement?await privatePlacement.chain(snapshot):chooseChain({...snapshot,previous:placement});
     if(reload) review={...review,to:placement.layerCounts};
     activeReturn=placement.returnMode;
-    log('Placement '+ids.join(', ')+' '+JSON.stringify(placement));
+    log('Placement '+ids.join(', ')+' '+JSON.stringify(publicNanoPlacement(placement)));
     const parts=chainParts(placement);
     // Each machine fetches only what it needs and does not have.
     await all((c,i)=>{
       c.layerCounts=placement.layerCounts;
-      return deliver(c,{layerCounts:placement.layerCounts,returnMode:activeReturn,...onward(task,i)},parts[i]);
+      return deliver(c,{layerCounts:placement.layerCounts,returnMode:activeReturn,
+        ...nanoAssignment(placement,ids[i],options.profile),...onward(task,i)},parts[i]);
     });
   }
   async function nextRequest(out) {
@@ -81,15 +88,17 @@ export async function runChain({members,first,settings,options,relayed,coordinat
   await place(false);
   for(;;) {
     const channel={...base,cache,placement,layerFiles:true,chain:{boxes,...(direct&&{hops})},returnMode:activeReturn,layerCounts:placement.layerCounts,
+      ...nanoAssignment(placement,'coordinator',options.profile),
       socket:{destroy() {for(const {current} of members) current.socket.destroy();}},
-      peers:members.map(({current},i)=>({socket:current.socket,linkFormat:task.linkFormat[i],read:current.read,link:current.link,report:current.shareReports,beat:true,beating})),
+      peers:members.map(({current},i)=>({socket:current.socket,linkFormat:task.linkFormat[i],read:current.read,link:current.link,report:current.shareReports,expertFrames:current.expertFrames,beat:true,beating})),
       peerWorkers:members.flatMap(({current})=>current.workers),
       transfer:completed?null:members.map(({id,current})=>({machine:id,...current.transfer})),requestedAt,placementMs:performance.now()-requestedAt,
       capacity,warmPrefix,rows,pipeline,draftMode,resident,completed,review,nextRequest:resident?nextRequest:undefined};
     if(resident) channel.rebalance=async()=>{
       const start=performance.now();
       await cache.recheck?.();
-      review=reviewChain(await plan(),placement);
+      const snapshot=await plan();
+      review=privatePlacement?{from:placement.layerCounts,to:placement.layerCounts,reload:false,reason:'keep'}:reviewChain(snapshot,placement,memory);
       if(activeReturn!==settings.returnMode&&settings.returnMode) Object.assign(review,{reload:true,reason:'return-mode'});
       await all((c,i)=>put(c.socket,{reload:review.reload,...onward(task,i)}));
       review.probeMs=performance.now()-start;

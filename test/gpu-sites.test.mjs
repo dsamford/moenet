@@ -23,7 +23,7 @@ import {readFile} from 'node:fs/promises';
 import {createHash} from 'node:crypto';
 import {gpuPlan,gpuRows,siteConfig} from '../tools/gpu-plan.mjs';
 import {gpuModel} from '../runtime/wan/gpu-model.mjs';
-import {describeSite,checkInventory,checkLayout,evidence,referenceFor} from '../tools/gpu-sites.mjs';
+import {describeSite,checkInventory,checkLayout,evidence,referenceFor,placementDevices} from '../tools/gpu-sites.mjs';
 import {stageFixture} from '../tools/native-long.mjs';
 import {chainHello,verifyHello,gpuHello,verifyGpuHello} from '../runtime/wan/chain-protocol.mjs';
 import {segmentReady} from '../runtime/wan/native-profile.mjs';
@@ -89,6 +89,22 @@ test('preflight rejects device substitutions and insufficient available memory',
       assert.throws(()=>check({...tested,...change},vulkan),/Vulkan GPU binding changed/);
     for(const patch of [{type:'CPU'},{type:'IGPU'},{freeBytes:1024},{id:'Vulkan3'}])
       assert.throws(()=>check(patch));
+  }
+});
+
+test('fixed roster budget probes check the local binding without disclosing it',async()=>{
+  const plan=gpuPlan();
+  for(const site of ['windows','linux']) {
+    const config={site,windowsDevice:'Vulkan0',linuxDevices:['Vulkan0']};
+    const gpu={id:'Vulkan0',name:plan.sites[site].gpu,type:'GPU',freeBytes:30*2**30,totalBytes:32*2**30,deviceId:'0000:05:00.0'};
+    const read=async()=>({kind:'moenet-vulkan-info-v1',devices:[gpu]});
+    for(const binding of [{pci:gpu.deviceId},{expectedVulkan:vulkanBinding(gpu)}]) {
+      const probe=()=>placementDevices(config,[{id:gpu.id,...binding}],read);
+      assert.doesNotMatch(JSON.stringify(await probe()),/0000:|deviceId|pci/);
+      gpu.deviceId='0000:06:00.0';
+      await assert.rejects(probe(),/binding changed/);
+      gpu.deviceId='0000:05:00.0';
+    }
   }
 });
 

@@ -192,19 +192,25 @@ inline mnb_tensor upload(const char *name,int32_t block,const Gguf::Tensor &t) {
     return u;
 }
 
+// The move preflight and the upload must identify the same unique file.
+inline const Gguf &tensor_source(const std::vector<const Gguf *> &files,const std::string &id) {
+    const Gguf *from=nullptr;
+    for(const Gguf *g: files) if(g->tensors.count(id)) {
+        if(from) throw std::runtime_error("tensor in two files: "+id);
+        from=g;
+    }
+    if(!from) throw std::runtime_error("missing tensor "+id);
+    return *from;
+}
+
 // Calls add(mnb_tensor) for every tensor of the blocks, each from the file that has it.
 template<class F> void each_tensor(const std::vector<const Gguf *> &files,const mnb_segment_desc &d,F add) {
     for(uint32_t i=0;i<d.n_layers;i++) for(const Shape &s: block_tensors(d,d.layers[i])) {
         const std::string id="blk."+std::to_string(d.layers[i].block)+"."+s.name;
-        const Gguf *from=nullptr;
-        for(const Gguf *g: files) if(g->tensors.count(id)) {
-            if(from) throw std::runtime_error("tensor in two files: "+id);
-            from=g;
-        }
-        if(!from) throw std::runtime_error("missing tensor "+id);
-        const auto &t=from->tensors.at(id);
+        const auto &from=tensor_source(files,id);
+        const auto &t=from.tensors.at(id);
         add(upload(s.name,d.layers[i].block,t));
-        from->release(t);
+        from.release(t);
     }
 }
 } // namespace mnb

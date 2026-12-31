@@ -76,4 +76,11 @@ test('moved expert memory is charged exactly once to the receiving GPU',()=>{
   assert.equal(part.gpus[0].moved.to,2);
   assert.deepEqual(part.gpus.map(g=>g.weightBytes+g.scratchBytes+g.stateBytes),allocated.map(d=>d.allocated));
   assert.doesNotMatch(JSON.stringify(part),/private-site/);
+  // Every split is listed, whatever chose the experts, and none with their numbers.
+  const set='d'.repeat(64),fixed={from:move.from,to:move.to,layer:2,experts:2,bytes:9};
+  const again=recorder();
+  describeFlash(again,{config:{},plan:{...plan,expertMoves:[{...fixed,ids:[4,457]},{...fixed,set,inexact:true}]},session:{},manifest:{},local,
+    workers:localCards,gpus:localCards,stages:stages.map(s=>({...s,memory:{...s.memory,peer:undefined}})),loadMs:[]});
+  assert.deepEqual(again.finish('ok').gpus[0].splits,[{to:2,layer:2,experts:2,bytes:9,kind:'list',set:null,sameKernel:true},{to:2,layer:2,experts:2,bytes:9,kind:'private',set,sameKernel:false}]);
+  assert.doesNotMatch(JSON.stringify(again.finish('ok')),/457/);
 });
