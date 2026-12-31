@@ -63,9 +63,9 @@ test('Nano and Flash separate verified widths, partial prompts, worker service a
     for(const [i,d] of s.devices.entries()) {
       assert.equal(d.tail,i===4);
       assert.equal(d.coordinator,i===0);
-      assert.deepEqual(d.prefill,[{rows:flash?8:16,batches:3,serviceMs:6+i,gpuMs:5.75+i}]);
-      assert.deepEqual(d.generation,[{rows:width-1,batches:3,serviceMs:3+i,gpuMs:2.75+i},
-        {rows:width,batches:3,serviceMs:7+i,gpuMs:6.75+i}]);
+      assert.deepEqual(d.prefill,[{rows:flash?8:16,batches:3,serviceMs:6+i,dispatchMs:.25,gpuMs:5.75+i}]);
+      assert.deepEqual(d.generation,[{rows:width-1,batches:3,serviceMs:3+i,dispatchMs:.25,gpuMs:2.75+i},
+        {rows:width,batches:3,serviceMs:7+i,dispatchMs:.25,gpuMs:6.75+i}]);
     }
     assert.equal(phaseSamples(r,{minBatches:4}),undefined);
   }
@@ -88,7 +88,7 @@ test('owners and shared helpers are both exposed, without private lists or stabl
     a.splits=[a.firstLayer,a.lastLayer].map(layer=>({layer,to:h.index,experts:64,set:'a'.repeat(64),ids:[418,497]}));
     b.moved={to:h.index,layer:b.firstLayer,firstExpert:384};
     const view=render(r);
-    assert.match(view,/W3\s+generation\s+\d+\s+3\s+[\d.]+\s+-\s+-\s+no\s+2/);
+    assert.match(view,/W3\s+generation\s+\d+\s+3\s+[\d.]+\s+0\.250\s+-\s+-\s+no\s+2/);
     assert.doesNotMatch(view,/a{64}/);
     const s=phaseSamples(r);
     assert.deepEqual(s.devices[h.index].helperOwners,[a.index,b.index]);
@@ -98,6 +98,26 @@ test('owners and shared helpers are both exposed, without private lists or stabl
   }
 });
 
+test('a same-architecture worker running a different expert kernel is not a tail control',()=>{
+  const report=fixture(),worker=report.sites[1];
+  worker.gpus[2].lastLayer=28;
+  worker.gpus[2].layers+=5;
+  worker.gpus[2].experts='int8';
+  for(const g of worker.gpus.slice(0,2)) g.experts='nvfp4';
+  report.sites.pop();
+  for(const s of report.sites) s.options.layerCounts=[8,5,5,10];
+  assert.match(render(report),/W3\s+generation\s+\d+\s+3\s+[\d.]+\s+0\.250\s+-\s+-/);
+});
+
+test('worker dispatch uses paired samples even when the service and native medians come from different batches',()=>{
+  const report=fixture(),c=report.sites[1].batches.columns;
+  c.service0Ms.splice(0,3,10,14,17);
+  c.gpu0Ms.splice(0,3,9,3,15);
+  const p=phaseSamples(report).devices[1].prefill[0];
+  assert.equal(p.dispatchMs,2);
+  assert.equal(p.serviceMs-p.gpuMs,5);
+});
+
 test('shared-memory receiver service cannot undercut native work and missing GPU times stay unknown',()=>{
   const r=fixture({flash:true}),worker=r.sites[1],c=worker.batches.columns;
   worker.gpus[1].handoff='shared';
@@ -105,6 +125,8 @@ test('shared-memory receiver service cannot undercut native work and missing GPU
   delete c.gpu0Ms;
   const {devices}=phaseSamples(r);
   assert.equal(devices[2].prefill[0].serviceMs,7.75);
+  assert.equal(devices[2].prefill[0].dispatchMs,0);
+  assert.equal(devices[1].prefill[0].dispatchMs,null);
   assert.equal(devices[1].prefill[0].gpuMs,null);
   delete c.gpu1Ms;
   assert.equal(phaseSamples(r),undefined);
