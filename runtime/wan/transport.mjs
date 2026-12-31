@@ -14,7 +14,7 @@ import {cardEnvironment,closeSegment,expertConfirmation,expertEnvironment,gpuTim
 import {confirmNative,nativeVariables,nativeWorker,workerSummary} from './gpu-native.mjs';
 import {nanoAllocation,nanoMove,nanoWorkerSource,offersNanoExact,offersNanoSplit} from './nano-split.mjs';
 import {ownCards} from './hip-view.mjs';
-import {lanes,orderedReader} from './lanes.mjs';
+import {lanes,orderedReader,orderedWriter} from './lanes.mjs';
 import {nativeWindow} from './prefill-capacity.mjs';
 // Also the Windows program that a WSL worker can start.
 const segmentBinary=join(gpuBin('win32'),'moenet-segment.exe');
@@ -225,7 +225,8 @@ function openWorker(owner,model,threads,options) {
       ...(native&&{native:workerSummary(native)})}));
   let joining=false;
   const opened=Promise.withResolvers();
-  const expert=expertConfirmation(env,child.stdin);
+  const submit=orderedWriter(frame=>write(child.stdin,frame));
+  const expert=expertConfirmation(env,child.stdin,frame=>joining&&submit(frame));
   if(strictGpu) createInterface({input:child.stderr}).on('close',()=>opened.resolve()).on('line',line=>{
     expert?.observe(line);
     allocation?.observe(line);
@@ -275,7 +276,7 @@ function openWorker(owner,model,threads,options) {
         if(profiled&&frame.readUInt32LE()===0x3147534d&&(frame.readUInt32LE(12)>>>16)===0&&
            (frame.readUInt32LE(4)>1||(!owner.warmPrefix&&options.expertWarmup===false)))
           expert.begin(options.recorder,index,owner.promptTokens);
-        const sent=write(child.stdin,frame);
+        const sent=joining?submit(frame):write(child.stdin,frame);
         const reply=await limited(joining?queued(sent,n):sent.then(()=>read(n)),strictGpu?600000:longCheck?300000:60000);
         validateReply(frame.subarray(0,16),reply,n);
         return reply;
@@ -283,7 +284,7 @@ function openWorker(owner,model,threads,options) {
     },
     async close() {
       expert?.finish();
-      await closeSegment(child,closed,2000,profiled);
+      await closeSegment(child,closed,2000,profiled,expert?.lastMarker);
     }
   };
 }
