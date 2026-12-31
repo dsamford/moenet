@@ -29,7 +29,7 @@ export async function runChain({members,first,settings,options,privatePlacement,
   // `members` are {id, current} in chain order. Everything that one machine
   // decides in a two-machine session is decided once for all of them here.
   const ids=members.map(m=>m.id),boxes=members.map(m=>m.current.devices.map(d=>d.id));
-  const {capacity,context,warmup,rows,pipeline,draftMode}=settings;
+  const {capacity,context,warmup,rows,pipeline,draftMode,prefill}=settings;
   const resident=members.every(m=>m.current.resident);
   const state=status=>{for(const {current} of members) current.status=status;};
   const memory=new ResidentMemory(),cooldown=new BalanceCooldown();
@@ -43,7 +43,7 @@ export async function runChain({members,first,settings,options,privatePlacement,
   // format of what it sends on. The ways stay as they are for the whole session.
   const direct=options.hops?.includes('direct'),{hops}=options,way=i=>direct&&hops[i]==='direct';
   const onward=(request,i)=>direct?{onward:way(i)?request.hopFormats[i]:request.linkFormat[i]}:{};
-  await all((c,i)=>put(c.socket,{tokens:task.tokens,capacity,warmPrefix,draftMode,rows,pipeline,
+  await all((c,i)=>put(c.socket,{tokens:task.tokens,capacity,warmPrefix,draftMode,rows,pipeline,...(prefill&&{prefill}),
     ...(c.expertFrames&&{expertWarmup:!!warmup}),
     ...(c.shareReports&&{reportSlots:base.report?.slots}),
     chain:{box:i+1,boxes,...(direct&&{hops}),...(way(i-1)&&{before:ids[i-1]}),...(way(i)&&{after:ids[i+1]}),...(relayed?.[i]&&{relayed:relayed[i]})}}));
@@ -94,7 +94,7 @@ export async function runChain({members,first,settings,options,privatePlacement,
       peers:members.map(({current},i)=>({socket:current.socket,linkFormat:task.linkFormat[i],read:current.read,link:current.link,report:current.shareReports,expertFrames:current.expertFrames,beat:true,beating})),
       peerWorkers:members.flatMap(({current})=>current.workers),
       transfer:completed?null:members.map(({id,current})=>({machine:id,...current.transfer})),requestedAt,placementMs:performance.now()-requestedAt,
-      capacity,warmPrefix,rows,pipeline,draftMode,resident,completed,review,nextRequest:resident?nextRequest:undefined};
+      capacity,warmPrefix,rows,pipeline,prefill,draftMode,resident,completed,review,nextRequest:resident?nextRequest:undefined};
     if(resident) channel.rebalance=async()=>{
       const start=performance.now();
       await cache.recheck?.();

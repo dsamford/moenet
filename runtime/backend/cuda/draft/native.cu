@@ -13,7 +13,7 @@ struct Draft {
     Head head;
     detail::Device<unsigned> counts{2};
     Choice *host = nullptr;
-    Draft(int id, const mnb::Gguf &g) : device(id), input(g), head(g,1) {
+    Draft(int id, const mnb::Gguf &g, int max_rows) : device(id), input(g,max_rows), head(g,1) {
         check(cudaMallocHost(&host,sizeof(Choice)), "allocate MTP decision");
         *host = {-1,-1};
     }
@@ -32,17 +32,22 @@ int moenet_draft_width() noexcept { return mnc::draft::hidden_width; }
 extern "C" __declspec(dllexport) int moenet_flash_draft_width() noexcept { return moenet_draft_width(); }
 #endif
 
-extern "C" __declspec(dllexport) bool moenet_draft_open(int device, const char *path) noexcept {
+extern "C" __declspec(dllexport) bool moenet_draft_open_v2(int device, const char *path, int max_rows) noexcept {
     try {
-        if (draft || device < 0 || !path) return false;
+        if (draft || device < 0 || !path || max_rows < 1 || max_rows > detail::max_input_rows) return false;
         check(cudaSetDevice(device), "bind MTP CUDA device");
         mnb::Gguf g(path);
-        draft = new Draft(device,g);
+        draft = new Draft(device,g,max_rows);
         return true;
     } catch (const std::exception &error) {
         std::fprintf(stderr,"CUDA MTP setup: %s\n",error.what());
         return false;
     }
+}
+
+// Keep the original two-argument ABI and its narrow scratch allocation.
+extern "C" __declspec(dllexport) bool moenet_draft_open(int device, const char *path) noexcept {
+    return moenet_draft_open_v2(device,path,16);
 }
 
 extern "C" __declspec(dllexport) void moenet_draft_close() noexcept {

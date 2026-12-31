@@ -39,8 +39,9 @@ template<typename T> struct Device {
 constexpr int groups = hidden_width / 32;
 constexpr int threads = 256, chunks = 256;
 static_assert(vocabulary % (threads * chunks) == 0 && groups % (threads / 32) == 0);
-inline int limit(int rows) {
-    if (rows < 1 || rows > 16) throw std::runtime_error("expected 1 to 16 MTP rows");
+constexpr int max_input_rows = 256;
+inline int limit(int rows, int maximum = 16) {
+    if (rows < 1 || rows > maximum) throw std::runtime_error("invalid MTP row capacity");
     return rows;
 }
 
@@ -147,15 +148,15 @@ public:
 namespace detail {
 // The two fixed Q8_0 projections of MTP. Same INT8 matrix products
 // as the native workers. Weights are packed during construction only.
-template<int K, int N> class Projection {
+template<int K, int N, int MaxRows = 16> class Projection {
     static constexpr size_t elements = size_t(N) * K;
     const int capacity;
     detail::Device<uint8_t> codes, scales;
     detail::Device<int8_t> inputs;
     detail::Device<float> factors, scores;
     Projection(const mnb::Gguf::Tensor &w, int rows)
-        : capacity(limit(rows)), codes(elements), scales(elements / 16),
-          inputs(rows * K), factors(rows * (K / 32)), scores(rows * N) {
+        : capacity(limit(rows, MaxRows)), codes(elements), scales(elements / 16),
+          inputs(capacity * K), factors(capacity * (K / 32)), scores(capacity * N) {
         // Flash's 5632 output rows do not divide evenly into 1024-row
         // transfers. Preserve Nano's step and never read a partial tile.
         constexpr int step = std::gcd(N, 2048 * hidden_width / K), blocks = K / 32;
@@ -189,7 +190,9 @@ public:
         p.w = codes.p; p.s = scales.p; p.a = inputs.p; p.d = factors.p;
         p.y = destination ? destination : scores.p; p.k = K; p.n = p.ld = N;
         if (rows <= 8) coded_kernel<Q8, MATRIX, 8><<<a.tiles, TILE_WARPS * 32, 0, stream>>>(a);
-        else coded_kernel<Q8, MATRIX, 16><<<a.tiles, TILE_WARPS * 32, 0, stream>>>(a);
+        // One grid covers every dense token group. find_tokens uses a.tiles
+        // as the per-group stride and masks the last group's unused rows.
+        else coded_kernel<Q8, MATRIX, 16><<<a.tiles * ((rows + 15) / 16), TILE_WARPS * 32, 0, stream>>>(a);
         detail::check(cudaGetLastError(), "Nano Q8 projection");
     }
 };

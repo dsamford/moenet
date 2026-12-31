@@ -6,6 +6,22 @@ The decoder runs the target model on the pinned llama.cpp CUDA backend. The MTP 
 
 The draft loader skips five tensors now owned by the native path so the embeddings and output weights are loaded once for that sidecar. The planner allows an extra 96 MiB on the coordinator for temporary allocations and CUDA graphs. It considers every supported layer split under the available VRAM on each card. During pipelined prefill the decoder queues a draft-model commit, lets the next head and ordered pipe work proceed, and drains pending GPU work before reusing the backing data. Decode and rollback remain ordered.
 
+## Local prompt batches
+
+The opt-in coordinator setting groups prompt frames for one local decode and one MTP commit. The default keeps the original frame width. Generation still verifies the selected number of guesses. Only a local launcher can set this option.
+
+| Local prompt rows | Network rows | Minimum pipeline depth |
+| ---: | ---: | ---: |
+| 64 | 16 | 4 |
+| 128 | 16 | 8 |
+| 256 | 16 | 16 |
+
+Set `$env:MOENET_COORDINATOR_ROWS = '128'` in the coordinator's launch environment. For Nano keep `MOENET_COORDINATOR=cuda`. For Flash set `"coordinatorBackend": "cuda"` in the local file. Select 16-row frames explicitly and use a sufficient pipeline window. Use `Remove-Item Env:MOENET_COORDINATOR_ROWS` to restore the original behavior. Incompatible frames, a short window or a stale decoder fail at admission or readiness.
+
+The decoder reports `batchRows` for the wire, `coordinatorRows` for logical prompt calls, `targetMicroRows` for target arithmetic, and `mtpRows` for draft computation. Keep the llama.cpp target at 16 physical rows per microbatch. A trial with full-width target arithmetic changed next-token choices on the 5090. The MTP input projection runs wide. Flash may further reduce MTP microbatches to bound the attention score tensor at 256 MiB. A final incomplete frame runs separately so the target never rearranges its rollback tail. Workers continue to negotiate their own joined widths independently.
+
+The native draft path reads Q8_0 or BF16 token embeddings directly from the sidecar. Projection matrices remain Q8_0. The calibrated Nano files use `--profile mxfp4-q8` at both sites. Their separate pins and larger model sizes still apply.
+
 ## Build the Flash coordinator on an RTX 5090
 
 Use x64 PowerShell 7, VS 2022 C++, Ninja, CMake and a full CUDA toolkit with cuBLAS. The source build targets SM 120 and has been compiled with CUDA 12.9.41. The worker-only CUDA redistributable lacks cuBLAS. Keep the pinned b13735 source archive in `.cache/llama-src-b13735.tar.gz`. The build checks its SHA-256, stages a clean source tree and prints its six-file decoder directory. No GPU or model is needed to compile.
@@ -36,6 +52,31 @@ node tools/gpu-cli.mjs report --compare --state results/local/alpha12/native-mtp
 ```
 
 The check uses one real routed block plus the spine and MTP weights. It feeds a synthetic 2,112-token prompt in 16-row batches at pipeline depth 12, repeats fixed-4, exercises the cost policy and replays a prefix with rejection. It compares token IDs, checkpoint choices, logit digests and replay results with overlap off and on. It contacts no remote peer. Do not use this partial model to estimate answer quality or WAN speed. The CLI reads the last two local reports by default, which may have different warm-up or reuse status.
+
+### Compare local widths
+
+After checking GPU availability, use the layer-file layout with a matching spine, layer 1 and sidecar. These commands keep raw test output local.
+
+```powershell
+$models = Join-Path $env:LOCALAPPDATA 'Moenet/models'
+node tools/cuda-lab/verify.mjs --wide --strict-hashes --root $models
+node tools/cuda-lab/verify.mjs --wide --strict-hashes --root $models --profile mxfp4-q8
+```
+
+If the calibrated model is unavailable, exercise its embedding type with a separate fixture. The converter checks the public spine and MTP pins, expands only the token embeddings, and writes to a new directory under `.cache` requiring about 7.5 GB. That fixture cannot establish calibrated-model quality.
+
+```powershell
+node tools/cuda-lab/bf16-fixture.mjs --root $models --out .cache/nano-bf16
+node tools/cuda-lab/verify.mjs --wide --strict-hashes --root $models --fixture-dir .cache/nano-bf16
+```
+
+The Nano check uses one actual routed block and 2,112 synthetic prompt tokens, fixed-4, a forced rejection sequence and a repeat after recovery. It checks each 16-row frame, checkpoint decisions, output IDs and optionally full score digests for matching verification schedules. The forced schedule deliberately differs from free generation. Its token choices must still agree, and strict mode also checks that its hash agreement counts and first mismatches stay the same as in the 16-row control. The Flash check below uses the actual Flash spine and draft, checks the local pipe and supplies synthetic normalized replies in place of remote workers.
+
+```powershell
+node tools/cuda-lab/flash-prefill.mjs $decoderBin $flashSplitDirectory
+```
+
+See the [Windows to Linux validation plan](coordinator-wan-validation.md) for a matched full-model comparison.
 
 For a source-built server, select `--backend native` and set the environment in the process that launches the coordinator.
 

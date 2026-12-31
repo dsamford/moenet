@@ -7,6 +7,7 @@ import {limit,send} from './peer.mjs';
 import {maxContext} from './network.mjs';
 import {maxBoxes,maxCards} from './layer-files.mjs';
 import {maxGpuDraft} from './context.mjs';
+import {frameLimit,maxJoinedRows,maxPrefillRows} from './lanes.mjs';
 import {linkClasses,linkDeciders,linkReasons} from './link-class.mjs';
 import {cleanExpertSite} from '../../tools/expert-report.mjs';
 
@@ -43,8 +44,9 @@ const object=fields=>(v,at)=>v===null||v===undefined?null:
 // Equal-length arrays of numbers. Timings may be absent or signed. Counts
 // are bounded integers even when a future peer adds more columns.
 const positive=max=>(v,at)=>Number.isSafeInteger(v)&&v>=1&&v<=max?v:fail(at);
+const maxJoinedFrames=frameLimit(8);
 const count={
-  seq:positive(0xffffffff),pos:need(int(maxContext-1)),rows:positive(64),inFlight:positive(64),
+  seq:positive(0xffffffff),pos:need(int(maxContext-1)),rows:positive(64),inFlight:positive(maxJoinedFrames),
   batch:positive(0xffffffff),draft:need(int(maxGpuDraft)),accepted:need(int(maxGpuDraft)),
   committed:positive(maxGpuDraft+1),trimmed:need(int(maxGpuDraft)),ahead:need(int(2)),discarded:need(int(maxBatches))
 };
@@ -134,9 +136,71 @@ const commonBatchColumns=['seq','pos','rows','startMs',
   'gapMs','localMs','writeMs','replyMs','tailMs','maxGapMs','checkMs','queueMs','cycleMs','inFlight',
   // Other sites: from the complete header to just before the reply is written.
   'heldMs','replyQueueMs'];
-export const batchColumns=[...commonBatchColumns,
+const frameColumns=[...commonBatchColumns,
   // serviceMs includes the pipe to the worker.
   ...Array.from({length:maxWorkerSlots},(_,i)=>['idle','queue','service','gpu'].map(k=>k+i+'Ms')).flat()];
+const joinFields=['Seq','Rows','Ms','ServiceMs','WaitMs','QueuedMs'];
+const joinColumns=Array.from({length:maxWorkerSlots},(_,i)=>joinFields.map(field=>'join'+i+field));
+// The lab's original reports repeat the ID, width and frame count, but
+// store the four times only on the first frame. Order them like joinFields
+// for conversion. Keep these columns on the echo of a lab worker's part.
+const executionColumns=joinColumns.map((_,i)=>['execution'+i,'computeRows'+i,'decode'+i+'Ms',
+  'execution'+i+'Ms','gather'+i+'Ms','backlog'+i+'Ms','frames'+i]);
+const joinInvalid=joinColumns.map((_,i)=>'join'+i+'Invalid');
+export const batchColumns=[...frameColumns,...joinColumns.flat(),...executionColumns.flat(),...joinInvalid];
+
+// Frame positions are the common clock across workers. Each worker may combine
+// a different set of consecutive prompt frames. Retain a group only if every
+// member is present and agrees, including across a truncated prompt table.
+// Bad optional data must never cost the frame timings or another card's joins.
+function readJoined(source,{batches,gpus,options}) {
+  const c=batches.columns,n=c.seq.length;
+  if(!n) return;
+  const timed=x=>Number.isFinite(x)&&x>0&&x<600000;
+  for(const [slot,names] of joinColumns.slice(0,gpus.length).entries()) {
+    // If a group is damaged, keep the diagnostics but never train on
+    // run_ms / frames as though it were an independent GPU measurement.
+    const old=executionColumns[slot],lab=old.some(key=>Object.hasOwn(source,key));
+    const flag=joinInvalid[slot];
+    const reject=()=>{(c[flag]??=Array(n).fill(null))[0]=1;};
+    if(Object.hasOwn(source,flag)) reject();
+    const values=(lab?old:names).map(key=>Object.hasOwn(source,key)?source[key]:undefined);
+    if(values.every(v=>v===undefined)) continue;
+    if(values.some((v,j)=>(lab||j<3||v!==undefined)&&(!Array.isArray(v)||v.length!==n))) {reject();continue;}
+    const [seq,rows,ms,service,wait,queued,frames]=values;
+    for(let i=0,end;i<n;i=end) {
+      end=i+1;
+      if(seq[i]!==c.seq[i]) {
+        if(values.some(v=>v?.[i]!=null)) reject();
+        continue;
+      }
+      while(end<n&&seq[end]===seq[i]) end++;
+      // BATCH also describes standalone executions. An unmarked Flash
+      // worker knows no prompt boundary, but verification never has 16 rows.
+      if(end-i===1&&queued?.[i]!=null&&rows[i]===c.rows[i]&&
+         (options?.promptTokens==null?c.rows[i]!==16:c.pos[i]>=options.promptTokens)) continue;
+      if((end-i===1&&queued?.[i]==null)||end-i>(options?.pipeline??maxJoinedFrames)||
+         !Number.isSafeInteger(rows[i])||rows[i]<1||rows[i]>maxJoinedRows||
+         (options?.promptTokens!=null&&c.pos[i]+rows[i]>options.promptTokens)||
+         !timed(ms[i])||(service?.[i]!=null&&!timed(service[i]))||
+         [wait?.[i],queued?.[i]].some(t=>t!=null&&t!==0&&!timed(t))||
+         (lab&&queued[i]==null)||(queued?.[i]!=null&&(wait?.[i]==null||service?.[i]==null||
+          service[i]<ms[i]||queued[i]<wait[i]))) {reject();continue;}
+      let total=0;
+      for(let j=i;j<end;j++) {
+        if(c.seq[j]!==seq[i]+j-i||c.pos[j]!==c.pos[i]+total||(lab&&frames[j]!==end-i)||
+           values.some((v,k)=>lab&&k>=2&&k<6&&j>i?v[j]!==null:v?.[j]!==v?.[i])) {total=-1;break;}
+        total+=c.rows[j];
+      }
+      if(total!==rows[i]) {reject();continue;}
+      names.forEach((name,k)=>{
+        if(values[k]) (c[name]??=Array(n).fill(null)).fill(values[k][i]??null,i,end);
+        else if(k<5) c[name]??=Array(n).fill(null);
+      });
+      if(lab) old.forEach((name,k)=>(c[name]??=Array(n).fill(null)).fill(values[k][i],i,k>=2&&k<6?i+1:end));
+    }
+  }
+}
 export const roundColumns=['batch','draft','accepted','committed','trimmed','ms','draftMs','targetMs','commitMs',
   'headMs','submitMs','waitMs','tailMs','syncMs','hashMs',
   // Sending the next draft before the reply: 0 none, 1 used, 2 discarded. Steps
@@ -195,10 +259,11 @@ const gpu=object({index:need(int(64)),device:match(/^(Vulkan\d{1,3}|CPU)$/),name
   splits:list(object({to:int(64),layer:int(64),experts:int(511),bytes:int(),kind:word,sameKernel:flag}),256)});
 // The large tables. One bad value costs its own table, never the whole part.
 const tables={
-  batches:{names:batchColumns,read:table(batchColumns,maxBatches),check(b) {
+  batches:{names:batchColumns,read:table(frameColumns,maxBatches),check(b,options) {
     for(const name of ['seq','pos','rows']) if(!b[name]) fail('batches.'+name);
     if(b.seq.some((seq,i)=>i&&seq<=b.seq[i-1])) fail('batches.seq');
     if(b.pos.some((pos,i)=>pos+b.rows[i]>maxContext)) fail('batches.pos');
+    if(b.inFlight?.some((depth,i)=>depth*(options?.rows??b.rows[i])>maxPrefillRows)) fail('batches.inFlight');
   }},
   rounds:{names:roundColumns,read:table(roundColumns,maxRounds),check(r,options) {
     if(!Object.keys(r).length) return;
@@ -242,7 +307,7 @@ const partFields=object({
   error:failure,
   started:time,ended:time,
   software:object({version:word,node:word,modelSha256:hash,headSha256:hash,decoderSha256:hash}),
-  options:object({profile:word,context:int(maxContext),promptTokens:int(maxContext),outputCap:int(maxContext),capacity:int(maxContext),rows:int(64),pipeline:int(64),
+  options:object({profile:word,context:int(maxContext),promptTokens:int(maxContext),outputCap:int(maxContext),capacity:int(maxContext),rows:int(64),pipeline:int(maxJoinedFrames),
     draftMode:word,policy:word,maxDraft:int(maxGpuDraft),returnMode:oneOf('full','head'),warmup:flag,warmPrefix:int(),resident:flag,
     request:int(),reused:flag,layerCounts:list(int(64),64)}),
   result:object({promptTokens:int(),outputTokens:int(),stop:oneOf('cap','eog'),firstTokenMs:num(0),wallMs:num(0),hashMs:num(0),requestMs:num(0),
@@ -262,10 +327,11 @@ const partFields=object({
 export function checkPart(value) {
   const part=partFields(value,'part')??fail('part');
   if((part.site===0)!==(part.role==='coordinator')) fail('site role');
-  if(part.options?.rows===0||part.options?.pipeline===0) fail('options');
+  if(part.options?.rows===0||part.options?.pipeline===0||part.options?.rows*part.options?.pipeline>maxPrefillRows) fail('options');
   if(part.links.some(l=>l.from!==part.site||l.to===part.site)||new Set(part.links.map(l=>l.to)).size!==part.links.length) fail('links');
   readTables(value,part);
   if(new Set(part.gpus.map(g=>g.index)).size!==part.gpus.length) fail('gpus');
+  if(part.batches) readJoined(value.batches.columns,part);
   return part;
 }
 
@@ -408,15 +474,38 @@ export async function sendFrame(socket,kind,body,value,ms) {
   await limit(send(socket,reportFrame(kind,body,value)),ms);
 }
 
+// One marker per *native* execution. Unlike the usual segment lines this is
+// not a per-frame timing, so never silently substitute it for a segment.
+const joinMarker=/^MOENET_GPU_JOIN (\d+) (\d+) (\d+) (\d+(?:\.\d+)?) (\d+(?:\.\d+)?) (\d+(?:\.\d+)?)$/;
+const batchMarker=/^MOENET_GPU_BATCH (\d+) (\d+) (\d+) (\d+(?:\.\d+)?) (\d+(?:\.\d+)?) (\d+(?:\.\d+)?) (\d+(?:\.\d+)?)$/;
+function writeJoined(columns,index,slot,samples,markers) {
+  if(!markers.size&&!samples.some(w=>w?.joined)) return;
+  let current;
+  const joined=samples.map((w,i)=>{
+    const seq=columns.seq[i],marker=markers.get(index+'/'+seq);
+    if(marker) {
+      if(columns.seq[i+marker.frames-1]===seq+marker.frames-1) current=marker;
+      else (columns[joinInvalid[slot]]??=Array(samples.length).fill(null))[0]=1;
+    }
+    if(current&&seq>=current.seq+current.frames) current=undefined;
+    return w?.joined??current;
+  });
+  if(!joined.some(Boolean)) return;
+  const names=joinColumns[slot];
+  for(const [i,key] of ['seq','rows','ms','serviceMs','waitMs','queuedMs'].entries())
+    columns[names[i]]=joined.map(g=>i<2?g?.[key]??null:round(g?.[key]));
+}
+
 // Collects one site's side of a request where the timing lines are printed.
 // Every method is cheap: it stores numbers and does no input or output.
 export class RunRecorder {
-  constructor({id=null,site=0,role='coordinator',version=null,sampler,slots=reportWorkerSlots,now=()=>new Date()}={}) {
-    Object.assign(this,{id,site,role,version,sampler,slots,now,gpus:new Map(),options:{},software:{},links:new Map(),open:false,phase:'setup',timing:true});
+  constructor({id=null,site=0,role='coordinator',version=null,sampler,slots=reportWorkerSlots,joinedBatches=false,now=()=>new Date()}={}) {
+    Object.assign(this,{id,site,role,version,sampler,slots,joinedBatches,now,gpus:new Map(),options:{},software:{},links:new Map(),open:false,phase:'setup',timing:true});
     this.#reset();
   }
   #reset() {
-    this.batches=[];this.gpuMs=new Map();this.origin=performance.now();this.started=this.now();
+    this.batches=[];this.gpuMs=new Map();this.joins=new Map();this.invalidJoins=new Set();
+    this.origin=performance.now();this.started=this.now();
     this.shaders=[];this.graphs=new Map();this.omitted=0;this.omittedFrom=null;this.omittedThrough=0;
   }
   set(fields) {Object.assign(this.options,fields);}
@@ -446,13 +535,31 @@ export class RunRecorder {
       // Evict them with the corresponding rows on every local worker.
       this.omittedFrom??=removed[0].seq;
       this.omittedThrough=removed.at(-1).seq;
-      for(const index of this.gpus.keys()) for(const {seq} of removed) this.gpuMs.delete(index+'/'+seq);
+      for(const index of this.gpus.keys()) for(const {seq} of removed) {
+        this.gpuMs.delete(index+'/'+seq);
+        this.joins.delete(index+'/'+seq);
+      }
       this.omitted+=1024;
     }
     this.batches.push({...record,startMs:record.at-this.origin});
   }
   // The worker prints these lines whether or not a report is made.
   line(index,line) {
+    const batch=line.startsWith('MOENET_GPU_BATCH ');
+    if(batch||line.startsWith('MOENET_GPU_JOIN ')) {
+      if(this.joinedBatches!==true) return;
+      const match=line.length<=256&&(batch?batchMarker:joinMarker).exec(line);
+      if(!match||this.joins.size>=maxBatches*maxWorkerSlots) {this.invalidJoins.add(index);return;}
+      const [,seq,frames,rows,a,b,waitMs,queuedMs]=match.map(Number);
+      // BATCH prints total worker service before the backend decode time.
+      // Neither interval includes time spent waiting or queued before start.
+      const [ms,serviceMs]=batch?[b,a]:[a,b];
+      if(this.omitted&&seq>=this.omittedFrom&&seq<=this.omittedThrough) return;
+      if(seq<1||seq+frames-1>0xffffffff||frames<(batch?1:2)||frames>maxJoinedFrames||rows<frames||rows>maxJoinedRows||
+         ![ms,serviceMs,waitMs,queuedMs??0].every(Number.isFinite)) {this.invalidJoins.add(index);return;}
+      this.joins.set(index+'/'+seq,{seq,frames,rows,ms,serviceMs,waitMs,queuedMs});
+      return;
+    }
     const m=/^MOENET_GPU_SEGMENT (\d+) (\d+) (\d+) (\d+(?:\.\d+)?)$/.exec(line);
     if(m) {
       const seq=Number(m[1]);
@@ -491,6 +598,12 @@ export class RunRecorder {
       for(const [key,name] of [['idleMs','idle'],['queueMs','queue'],['serviceMs','service']])
         columns[name+i+'Ms']=samples.map(sample=>round(sample?.[key]));
       columns['gpu'+i+'Ms']=this.batches.map(b=>this.gpuMs.get(index+'/'+b.seq)??null);
+      // Old coordinators discard unknown columns, breaking the own-part
+      // echo check. Only emit on an explicitly negotiated session.
+      if(this.joinedBatches===true&&i<maxWorkerSlots) {
+        writeJoined(columns,index,i,samples,this.joins);
+        if(this.invalidJoins.has(index)&&samples.length) (columns[joinInvalid[i]]??=Array(samples.length).fill(null))[0]=1;
+      }
     });
     for(const name of Object.keys(columns)) if(columns[name].every(x=>x===null)&&!['seq','pos','rows'].includes(name)) delete columns[name];
     const logged=process.env.MOENET_GPU_SHADERS==='1';

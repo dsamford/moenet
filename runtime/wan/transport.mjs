@@ -14,7 +14,8 @@ import {cardEnvironment,closeSegment,expertConfirmation,expertEnvironment,gpuTim
 import {confirmNative,nativeVariables,nativeWorker,workerSummary} from './gpu-native.mjs';
 import {nanoAllocation,nanoMove,nanoWorkerSource,offersNanoExact,offersNanoSplit} from './nano-split.mjs';
 import {ownCards} from './hip-view.mjs';
-import {lanes} from './lanes.mjs';
+import {lanes,orderedReader} from './lanes.mjs';
+import {nativeWindow} from './prefill-capacity.mjs';
 // Also the Windows program that a WSL worker can start.
 const segmentBinary=join(gpuBin('win32'),'moenet-segment.exe');
 
@@ -205,7 +206,9 @@ function openWorker(owner,model,threads,options) {
   if(native) {
     if(!strictGpu||interop||lab) throw Error('A native backend requires a strict GPU worker');
     const source=nanoWorkerSource(native,options.nanoSplitHost);
-    Object.assign(env,nativeVariables(native),expertEnvironment(native,source,owner.promptTokens,options.modelSha256));
+    Object.assign(env,nativeVariables(native),expertEnvironment(native,source,owner.promptTokens,options.modelSha256),
+      nativeWindow({rows:rows??defaultRows,depth:options.depth,prefill:options.prefill,slackBytes:options.slackBytes,
+        worker:native,split:!!(binding||options.splitActive),rowBytes:segmentRowBytes}));
     if(binding?.exact&&binding.env) Object.assign(env,binding.env);
     Object.assign(env,nanoMove(binding));
     // A standalone or legacy launch cannot reliably distinguish its first
@@ -220,11 +223,14 @@ function openWorker(owner,model,threads,options) {
   if(strictGpu&&env.MOENET_GPU_TIMING)
     console.error('MOENET_GPU_WORKER',JSON.stringify({index,device,blocks,segments:owner.segments,pid:child.pid,
       ...(native&&{native:workerSummary(native)})}));
+  let joining=false;
   const opened=Promise.withResolvers();
   const expert=expertConfirmation(env,child.stdin);
   if(strictGpu) createInterface({input:child.stderr}).on('close',()=>opened.resolve()).on('line',line=>{
     expert?.observe(line);
     allocation?.observe(line);
+    if(env.MOENET_GPU_JOIN_ROWS&&/^MOENET_GPU_JOIN_ROWS (32|64|128|256|512|1024)$/.test(line))
+      joining=Number(line.split(' ')[1])<=Number(env.MOENET_GPU_JOIN_ROWS);
     if(line.startsWith('MOENET_GPU_DEVICE ')) opened.resolve(line);
     if(!/^MOENET_GPU_/.test(line)) return;
     observe?.(line);
@@ -235,9 +241,10 @@ function openWorker(owner,model,threads,options) {
   child.on('error',e=>{diag=e.message;});
   child.stderr.on('data',b=>{diag=(diag+b).slice(-1024);if(trace)traceLog=(traceLog+b).slice(-512*1024);});
   child.stdin.on('error',e=>{diag+=' '+e.message;});
-  const read=reader(child.stdout,segment);
+  const read=reader(child.stdout,segment),queued=orderedReader(read);
   return {
     pid:child.pid,
+    get joining() {return joining;},
     get cacheBytes() {return metadata?.cacheBytes;},
     get nanoMemory() {return nanoMemory;},
     get cpuProfile() {return metadata?.cpuProfile;},
@@ -268,7 +275,8 @@ function openWorker(owner,model,threads,options) {
         if(profiled&&frame.readUInt32LE()===0x3147534d&&(frame.readUInt32LE(12)>>>16)===0&&
            (frame.readUInt32LE(4)>1||(!owner.warmPrefix&&options.expertWarmup===false)))
           expert.begin(options.recorder,index,owner.promptTokens);
-        const reply=await limited(write(child.stdin,frame).then(()=>read(n)),strictGpu?600000:longCheck?300000:60000);
+        const sent=write(child.stdin,frame);
+        const reply=await limited(joining?queued(sent,n):sent.then(()=>read(n)),strictGpu?600000:longCheck?300000:60000);
         validateReply(frame.subarray(0,16),reply,n);
         return reply;
       } catch(cause) {throw workerFailure(owner,cause,diag);}

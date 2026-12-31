@@ -1,6 +1,6 @@
 import {gpuModel} from './gpu-model.mjs';
 import {spawn} from 'node:child_process';
-import {batchRows,contextSize,defaultRows,requestDeadline,gpuDraftWindow,gpuWarmReserve,maxGpuDraft,aheadPattern} from './context.mjs';
+import {batchRows,contextSize,coordinatorRows as configuredRows,defaultRows,requestDeadline,gpuDraftWindow,gpuWarmReserve,maxGpuDraft,aheadPattern} from './context.mjs';
 import {wanMarginal} from './wan-marginal.mjs';
 import {aheadSuffix,lookupProposal} from './wan-history.mjs';
 import {validateTape,replaySummary} from './gpu-experiment.mjs';
@@ -10,14 +10,14 @@ export {maxGpuDraft};
 import {cpuProfile} from './native-profile.mjs';
 import {createInterface} from 'node:readline';
 import {join} from 'node:path';
-import {decoderDirectory,decoderProgram,checkCoordinator,checkDraftStats} from './cuda-coordinator.mjs';
+import {decoderDirectory,decoderProgram,checkCoordinator,checkDraftStats,coordinatorRows,cudaDecoderEnvironment,flashMtpRows} from './cuda-coordinator.mjs';
 import {cardEnvironment,coordinatorEnvironment,nativeEnvironment} from './gpu-env.mjs';
 import {readFile} from 'node:fs/promises';
 import {createHash} from 'node:crypto';
 import {once} from 'node:events';
 import {extend,validateCost} from './net-cost.mjs';
 import {replayPrice,responsiveExtend} from './online-cost.mjs';
-import {pipelineDepth} from './lanes.mjs';
+import {frameLimit,maxPipeline,maxPrefillRows,pipelineDepth} from './lanes.mjs';
 
 export const prompts={
   copy:'Copy the following record exactly. Record: north south east west frost mist rain sleet sun moon stars silver gold bronze red green blue black white. Copy: north south east',
@@ -243,10 +243,41 @@ export function validateRecovery(ref,row) {
     throw Error('Forced recovery did not reproduce local greedy decisions');
 }
 
+const decoderPath=(bin,replayLab)=>join(bin,replayLab?'moenet-replay.exe':decoderProgram());
+// The first extended decoder supports 1,024 rows, enough for 128 frames
+// at eight rows but only 64 at sixteen. Never enlarge an older binary's cap.
+const decoderWindows=[maxPrefillRows,1024];
+function decoderLimit(rows,program) {
+  const capacity=decoderWindows.find(n=>program.includes('MOENET_PREFILL_WINDOW_'+n));
+  return capacity?Math.min(frameLimit(rows),capacity/rows):maxPipeline;
+}
+
+// Inspect the same binary openDecoder will launch, without opening any GPU
+// or loading weights. Missing binaries retain the usual launch-time error.
+export async function decoderPipelineLimit(rows,{cuda,flashBin,replayLab=false}={}) {
+  frameLimit(rows);
+  try {
+    return decoderLimit(rows,await readFile(decoderPath(flashBin??decoderDirectory(cuda),replayLab)));
+  } catch(error) {
+    if(error.code==='ENOENT') return maxPipeline;
+    throw error;
+  }
+}
+
 export function checkPrefill(ready,pipeline,warmup,rows) {
+  pipelineDepth(pipeline,rows);
   if(rows!==undefined&&(ready.batchRows??defaultRows)!==rows) throw Error('Rebuild the native decoder for '+rows+' prompt rows per batch');
   if((ready.pipeline??1)!==pipeline) throw Error('Rebuild the native decoder for pipelined prefill');
+  if(pipeline>maxPipeline&&(!decoderWindows.includes(ready.prefillWindowRows)||pipeline*rows>ready.prefillWindowRows))
+    throw Error('Native decoder did not confirm the extended prefill window');
   if((ready.warmup??false)!==warmup) throw Error('Native decoder did not confirm the requested warm-up setting');
+}
+
+export function checkCoordinatorMemory(ready,flash,context,tile) {
+  if(!flash&&tile<=16) return;
+  const expected=flash?flashMtpRows(context,tile):tile;
+  if(ready.mtpRows!==expected||!Number.isSafeInteger(ready.computeBytes)||ready.computeBytes<=0)
+    throw Error('Missing '+(flash?'Flash':'Nano')+' MTP tile or compute memory evidence');
 }
 
 // The registration server keeps the first 300 characters of a failure.
@@ -265,7 +296,7 @@ export async function openDecoder(file,threads,cluster,head,inputs=prompts,conte
   if(gpuDraftWindow(maxDraft)!==mtp.width&&!strict) throw Error('Deep speculation needs strict GPU workers');
   if(batchRows(rows,context)!==defaultRows&&!strict) throw Error('Only the strict GPU decoder accepts 16 prompt rows');
   if(warmup&&(!head||!cluster)) throw Error('Warm-up needs MTP and a segment route');
-  if(pipelineDepth(pipeline)>1&&(!head||!cluster?.bridge.chain||cluster.depth!==pipeline))
+  if(pipelineDepth(pipeline,strict?rows:undefined)>1&&(!head||!cluster?.bridge.chain||cluster.depth!==pipeline))
     throw Error('Pipelining needs MTP and a chain route of the same depth');
   if(strict) {
     const bridge=cluster?.bridge;
@@ -278,14 +309,19 @@ export async function openDecoder(file,threads,cluster,head,inputs=prompts,conte
   if(cuda&&(!strict||!/^CUDA(0|[1-9]\d*)$/.test(cuda.device)||
     !/^[a-f0-9]{4}:[a-f0-9]{2}:[a-f0-9]{2}\.[0-7]$/.test(cuda.pci)||typeof cuda.overlap!=='boolean'))
     throw Error('Invalid CUDA coordinator binding');
+  const tile=cuda?coordinatorRows(cuda,rows,pipeline):strict?configuredRows(rows,pipeline)??rows:rows;
+  if(flashBin && tile>16 && !cuda) throw Error('Wide Flash prefill requires a CUDA coordinator');
   if(flashResident&&!flashBin) throw Error('Flash residency requires a Flash decoder');
   if(flashBin!==undefined&&(!strict||!returnHead||!head||!flashBin||sendAhead||replayLab))
     throw Error('Flash requires a strict head-return MTP chain');
-  const bin=flashBin??decoderDirectory(cuda),exe=join(bin,replayLab?'moenet-replay.exe':decoderProgram());
+  const bin=flashBin??decoderDirectory(cuda),exe=decoderPath(bin,replayLab);
   // Names the build in reports: the program, then the engine it loads.
   const build=createHash('sha256');
   if(head) {
     const program=await readFile(exe);
+    if(pipeline>maxPipeline&&pipeline>decoderLimit(rows,program))
+      throw Error('Rebuild the native decoder for the extended prefill window');
+    if(strict&&tile>16&&!program.includes('MOENET_COORDINATOR_ROWS')) throw Error('Rebuild the decoder for MOENET_COORDINATOR_ROWS');
     if(flashBin&&(warmup||flashResident)&&!program.includes('MOENET_FLASH_RESIDENT'))
       throw Error('Rebuild Flash for local warm-up and resident requests');
     if(flashBin&&prefixCheck!==undefined&&!program.includes('MOENET_FLASH_FILL'))
@@ -304,11 +340,7 @@ export async function openDecoder(file,threads,cluster,head,inputs=prompts,conte
   }
   const env=nativeEnvironment(cuda?.device??strictDevice);
   if(strict&&!cuda&&card) Object.assign(env,cardEnvironment(card),coordinatorEnvironment(card));
-  if(cuda) {
-    env.MOENET_COORDINATOR_PCI=cuda.pci;
-    if(cuda.draftKernels==='native-q8') env.MOENET_CUDA_DRAFT='native-q8';
-    if(cuda.overlap&&pipeline>1) env.MOENET_CUDA_OVERLAP='1';
-  }
+  Object.assign(env,cudaDecoderEnvironment(cuda,rows,pipeline));
   if(returnHead) {
     if(!strict||pipeline<=1||!cluster?.bridge?.chain) throw Error('Head return requires pipelined GPU inference');
     env.MOENET_RETURN_HEAD='1';
@@ -345,6 +377,7 @@ export async function openDecoder(file,threads,cluster,head,inputs=prompts,conte
   }
   if(pipeline>1) env.MOENET_PIPELINE=String(pipeline);
   if(rows!==defaultRows) env.MOENET_GPU_ROWS=String(rows);
+  if(strict&&tile>16) env.MOENET_COORDINATOR_ROWS=String(tile);
   signal?.throwIfAborted();
   const child=spawn(exe,[file,String(threads),...(head?[head]:[])],{env,stdio:'pipe',windowsHide:true,signal});
   let diag='',busy=false;
@@ -406,13 +439,11 @@ export async function openDecoder(file,threads,cluster,head,inputs=prompts,conte
       if(flashResident&&ready.flashResidentVersion!==1) throw Error('Rebuild Flash for resident decoder requests');
       if(warmup&&(ready.flashLocalWarmupVersion!==1||ready.warmupBatches!==(warmPrefix?7:6)))
         throw Error('Rebuild Flash for local decoder and MTP warm-up');
-      let tile=rows;
-      while(tile>1&&context*32*tile*4>256*2**20) tile/=2;
-      if(ready.mtpRows!==tile||!Number.isSafeInteger(ready.computeBytes)||ready.computeBytes<=0)
-        throw Error('Missing Flash MTP tile or compute memory evidence');
     }
     if((ready.sendAhead??false)!==sendAhead||(sendAhead&&ready.trueAheadVersion!==1)) throw Error('Rebuild the native decoder to send batches ahead');
-    checkCoordinator(ready,cuda,pipeline);
+    checkCoordinator(ready,cuda,pipeline,strict?rows:undefined);
+    if(strict&&tile>16&&ready.coordinatorRows!==tile) throw Error('Native decoder did not confirm its coordinator rows');
+    if(flashBin||cuda) checkCoordinatorMemory(ready,!!flashBin,context,tile);
     if((ready.returnHead??false)!==returnHead) throw Error('Native decoder return mode mismatch');
     if(ready.context!==context) throw Error('Rebuild the decoder for the requested context');
     checkPrefill(ready,pipeline,warmup,strict?rows:undefined);
@@ -424,7 +455,9 @@ export async function openDecoder(file,threads,cluster,head,inputs=prompts,conte
     if(!Number.isSafeInteger(ready.weightBytes)||ready.weightBytes<=0) throw Error('Bad model evidence');
     if(head && (!Number.isSafeInteger(ready.headBytes)||ready.headBytes<=0||ready.headBytes>headLimit||
         ready.rollbackWindow!==maxDraft||ready.reference!==(!strictDevice))) throw Error('Missing MTP sidecar or rollback support');
-    return {pid:child.pid,...(flashBin&&{computeBytes:ready.computeBytes,mtpRows:ready.mtpRows,closed}),
+    return {pid:child.pid,...(flashBin&&{closed}),...(cuda?.draftKernels==='native-q8'&&{nativeDraft:true}),
+      ...(strict&&{coordinatorRows:tile,targetMicroRows:ready.targetMicroRows}),...(ready.computeBytes!==undefined&&{computeBytes:ready.computeBytes}),
+      ...(ready.mtpRows!==undefined&&{mtpRows:ready.mtpRows}),
       sha256:head?build.digest('hex'):undefined,warmupBatches:ready.warmupBatches,warmupPrefix:ready.warmupPrefix??0,
       pipeline:ready.pipeline??1,warmup:ready.warmup??false,warmupMs:ready.warmupMs??null,weightBytes:ready.weightBytes,headBytes:ready.headBytes,cacheBytes:ready.cacheBytes,
       headCacheBytes:ready.headCacheBytes,cpuProfile:ready.cpuProfile,close,
