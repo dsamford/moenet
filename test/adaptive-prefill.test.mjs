@@ -14,7 +14,12 @@ for(const model of ['nano','flash']) for(const rows of [8,16]) {
     const plan=opts=>prefillWindow({model,rows,offers:[local],local,decoder,...opts});
     assert.deepEqual(plan({}),{prefill:1,depth:decoder,maxDepth:decoder});
     assert.equal(plan({requested:12}).depth,12);
-    assert.deepEqual(plan({decoder:16}),{depth:5});
+    assert.deepEqual(plan({decoder:16}),{depth:16});
+    for(const config of [{},{decoder:16},{offers:[local,undefined]},{offers:[undefined],legacy:8},
+      {offers:[{v:1,rows:rows*3},undefined]},{local:{v:1,rows:rows*6}}])
+      assert.deepEqual(plan(config),plan({...config,requested:'auto'}));
+    assert.deepEqual(plan({offers:[{v:1,rows:rows*3},undefined]}),{depth:3});
+    assert.deepEqual(plan({requested:5,decoder:16}),{depth:5});
     assert.deepEqual(plan({requested:'auto',offers:[local,undefined]}),{depth:16});
     assert.deepEqual(plan({requested:'auto',offers:[undefined],legacy:8}),{depth:8});
     assert.equal(plan({offers:[local,{v:1,rows:344}]}).depth,Math.floor(344/rows));

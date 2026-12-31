@@ -14,16 +14,16 @@ For each helper set `transfer` to one of the following values. A noninitial stag
 
 | Policy | Behavior |
 | --- | --- |
-| `auto` (default) | Try direct access on supported links. An unavailable direction can use host staging. |
+| `auto` (default) | If either endpoint uses HIP, skip direct probes and always stage. Other backends try direct access where supported. |
 | `peer` | Require native device peer access. A helper must pass both directions. A stage needs its incoming direction. |
-| `staged` | Skip peer access for a control run. |
+| `staged` | Skip peer access. Use this explicitly for AMD sessions. |
 
-Every multi-device plan requires distinct PCI addresses and exact product bindings. Never use the same card twice in a production plan. Probe each device with `moenet-gpu probe BACKEND ORDINAL`. Admission checks raw transfer markers before the first tile. A corrupted marker, failed driver operation or missing required link aborts execution. An intermediate stage checks the residual for nonfinite entries on its GPU and reads back one status word per row. No stage window advances until all outputs pass. Inspect `expert_exchange` and `stage_exchange` counters for actual staged and peer bytes. Probe traffic, route lists, slot lists, and local device copies are excluded.
+Every multi-device plan requires distinct PCI addresses and exact product bindings. Never use the same card twice in a production plan. Probe each device with `moenet-gpu probe BACKEND ORDINAL`. Direct admission checks raw transfer markers before the first tile. See [HIP failure handling](HIP-SAFETY.md) before requesting explicit peer DMA. A corrupted marker, failed driver operation or missing required link aborts execution. An intermediate stage checks the residual for nonfinite entries on its GPU and reads back one status word per row. No stage window advances until all outputs pass. Inspect `expert_exchange` and `stage_exchange` counters for actual staged and peer bytes. Probe traffic, route lists, slot lists, and local device copies are excluded.
 
 | Backend | Implementation and limits |
 | --- | --- |
 | [CUDA](device/src/cuda/peer.rs) | Directed access for live context pairs, a nonblocking copy stream and cross-context events order both producers, both consumers and source reuse. DMAs sharing an endpoint can serialize. A product name alone does not establish connectivity. |
-| [HIP](accelerator/src/hip.rs) | Directed enablement, system-scope producer and completion events and asynchronous peer DMA. Each GPU can retain its own ISA and projection policy. |
+| [HIP](accelerator/src/hip.rs) | Explicit opt-in only. Directed enablement, system-scope events, asynchronous DMA and bounded group completion. Each GPU can retain its own ISA and projection policy. |
 | [Intel](accelerator/src/intel/peer.rs) | Independent OpenCL contexts exchange via a pair of Level Zero device buffers and external memory imports. Requires the same ZE driver, unambiguous PCI identities, device peer support and the corresponding DMA-BUF or Win32 extension. A 4 MiB chunk uses two local GPU copies and a synchronous ZE peer copy. Allow room outside the tensor budget for each directed link. |
 | Mixed vendors | Host staging preserves original bytes. A forced peer-only request across backends fails. |
 

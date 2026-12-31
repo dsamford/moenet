@@ -7,7 +7,7 @@ import {isDeepStrictEqual} from 'node:util';
 import {maxGpuDraft} from '../runtime/wan/context.mjs';
 import {nanoFixedCosts,nanoSplits} from '../runtime/wan/nano-split-layout.mjs';
 import {nanoMargin} from '../runtime/wan/nano-split.mjs';
-import {defaultGpuPipeline} from '../runtime/wan/lanes.mjs';
+import {gpuPipeline} from '../runtime/wan/lanes.mjs';
 import {mtp} from '../runtime/wan/decoder.mjs';
 import {maxBoxes,maxCards} from '../runtime/wan/layer-files.mjs';
 import {wireSize} from '../runtime/wan/link-format.mjs';
@@ -254,7 +254,7 @@ function largeOrders(coordinator,pool,{include,current,most,wantsHead,returnMode
 // `coordinator` and every machine: {id, cards: [{id,freeBytes,vramLimitBytes,
 // layerMs,worker}], held: [layers], download: may it fetch others}. A machine
 // also has {rttMs,upMbps,downMbps,link,format,tail}, seen from the coordinator.
-export function chooseChain({tokens,profile,outputCap=stageCap,rows,draftMode,policy,depth=defaultGpuPipeline,returnMode,
+export function chooseChain({tokens,profile,outputCap=stageCap,rows,draftMode,policy,depth=gpuPipeline(),returnMode,
   coordinator,machines,include=[],exclude=[],current,order,links,hops,spare=false,most=maxBoxes,expertPlan,previous}) {
   const model=gpuModel(profile),context=stageContext(tokens,outputCap),prefillRows=plannedRows(rows,context);
   // Batches sent ahead carry about as many rows per round trip as fixed-3.

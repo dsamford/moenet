@@ -8,7 +8,7 @@ import {routed} from './network.mjs';
 import {gpuModel,nativeExperts} from './gpu-model.mjs';
 import {runtimeReserve} from './gpu-cards.mjs';
 import {maxBoxes,maxCards} from './layer-files.mjs';
-import {defaultGpuPipeline,pipelineDepth} from './lanes.mjs';
+import {gpuPipeline,pipelineDepth} from './lanes.mjs';
 import {cardBudget,layoutScore,selectMachines} from './elastic-placement.mjs';
 import {residentKeepRatio,validateExpertPlan} from './resident-experts.mjs';
 import {poolPair,poolAllowed,kernelPolicy} from './expert-pool.mjs';
@@ -83,7 +83,7 @@ export async function privateNanoRoster(input) {
 
 // Two enrolled sites use the same solver, then the original private-route
 // checker independently reapplies all file, pool, IPC and device budgets.
-export async function choosePrivateNano({worker,options,machine={},pipeline=defaultGpuPipeline,...hooks}) {
+export async function choosePrivateNano({worker,options,machine={},pipeline=gpuPipeline(),...hooks}) {
   const {layers,devices,returnHead=false}=options,local=layers?.localCards;
   requirePlan(Number.isInteger(local)&&local>0&&local<devices.length&&!layers.boxes,'expected one fixed GPU roster per site');
   const start=layers.remoteFrom??0,end=layers.localTo??n;
@@ -98,7 +98,7 @@ export async function choosePrivateNano({worker,options,machine={},pipeline=defa
 
 export async function choosePrivateNanoChain(input) {
   const {options,previous,inexact=false}=input;
-  const {tokens,profile,outputCap=stageCap,coordinator,machines,include=[],exclude=[],order,depth=defaultGpuPipeline,
+  const {tokens,profile,outputCap=stageCap,coordinator,machines,include=[],exclude=[],order,depth=gpuPipeline(),
     draftMode,returnMode,policy,links,hops}=options;
   const {admits,byId}=selectMachines(machines,include,exclude);
   requirePlan(Array.isArray(order)&&order.length&&order.length<=Math.min(options.most??maxBoxes,maxBoxes)&&new Set(order).size===order.length&&

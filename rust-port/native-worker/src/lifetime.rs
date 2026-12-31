@@ -27,7 +27,8 @@ pub fn start() -> Result<()> {
     #[cfg(unix)]
     unsafe {
         // No driver calls, heap operations, IO or unwinding in a signal handler.
-        // Restart interrupted syscalls. The owner checks STOP between batches.
+        // Restart interrupted syscalls. The owner checks STOP at boundaries
+        // and the HIP worker also polls it while waiting on device streams.
         let mut action: libc::sigaction = std::mem::zeroed();
         action.sa_sigaction = finish_batch as *const () as usize;
         action.sa_flags = libc::SA_RESTART;
@@ -40,9 +41,20 @@ pub fn start() -> Result<()> {
     }
     Ok(())
 }
-pub fn boundary() -> Result<()> {
+/// Read from ordinary worker code only. The signal handler just sets STOP.
+pub fn cancelled() -> bool {
     #[cfg(unix)]
-    if STOP.load(Ordering::Relaxed) {
+    {
+        STOP.load(Ordering::Relaxed)
+    }
+    #[cfg(not(unix))]
+    {
+        false
+    }
+}
+
+pub fn boundary() -> Result<()> {
+    if cancelled() {
         return Err("stopped at safe boundary, incomplete run".into());
     }
     Ok(())

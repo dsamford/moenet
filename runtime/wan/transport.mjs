@@ -14,7 +14,7 @@ import {cardEnvironment,closeSegment,expertConfirmation,expertEnvironment,gpuTim
 import {confirmNative,nativeVariables,nativeWorker,workerSummary} from './gpu-native.mjs';
 import {nanoAllocation,nanoMove,nanoWorkerSource,offersNanoExact,offersNanoSplit} from './nano-split.mjs';
 import {ownCards} from './hip-view.mjs';
-import {lanes,orderedReader} from './lanes.mjs';
+import {lanes,orderedReader,orderedWriter} from './lanes.mjs';
 import {nativeWindow} from './prefill-capacity.mjs';
 // Also the Windows program that a WSL worker can start.
 const segmentBinary=join(gpuBin('win32'),'moenet-segment.exe');
@@ -242,6 +242,7 @@ function openWorker(owner,model,threads,options) {
   child.stderr.on('data',b=>{diag=(diag+b).slice(-1024);if(trace)traceLog=(traceLog+b).slice(-512*1024);});
   child.stdin.on('error',e=>{diag+=' '+e.message;});
   const read=reader(child.stdout,segment),queued=orderedReader(read);
+  const submit=orderedWriter(frame=>write(child.stdin,frame));
   return {
     pid:child.pid,
     get joining() {return joining;},
@@ -275,7 +276,7 @@ function openWorker(owner,model,threads,options) {
         if(profiled&&frame.readUInt32LE()===0x3147534d&&(frame.readUInt32LE(12)>>>16)===0&&
            (frame.readUInt32LE(4)>1||(!owner.warmPrefix&&options.expertWarmup===false)))
           expert.begin(options.recorder,index,owner.promptTokens);
-        const sent=write(child.stdin,frame);
+        const sent=joining?submit(frame):write(child.stdin,frame);
         const reply=await limited(joining?queued(sent,n):sent.then(()=>read(n)),strictGpu?600000:longCheck?300000:60000);
         validateReply(frame.subarray(0,16),reply,n);
         return reply;

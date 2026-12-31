@@ -12,7 +12,7 @@ export function frameLimit(rows) {
 // Peers that do not state their own limits accept this depth and 8 rows.
 export const legacyPipeline=8;
 // Both direct and registered GPU trials use this prompt policy.
-export const defaultGpuPipeline=5;
+export const defaultGpuPipeline='auto';
 export function gpuPipeline(value=defaultGpuPipeline,most=maxPipeline,rows) {
   const depth=pipelineDepth(value==='auto'?most:typeof value==='string'?Number(value):value,rows);
   return Math.min(depth,most);
@@ -43,6 +43,14 @@ export function stageLane(flow,joining) {
     });
     return drain(async()=>(await sent).result);
   };
+}
+
+// Hands over one frame at a time. A stream joins the writes that wait into one and
+// completes them together, so 128 queued frames would only complete once the worker has
+// read them all. It can't while nobody takes its replies, and orderedReader would wait too.
+export function orderedWriter(write) {
+  let prior=Promise.resolve();
+  return frame=>prior=prior.then(()=>write(frame));
 }
 
 // Writes are issued in order and may complete before earlier replies.

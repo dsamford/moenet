@@ -9,6 +9,7 @@ import {checkFile} from '../../../runtime/wan/split.mjs';
 import {flashFiles,flashId} from '../../../runtime/wan/flash-model.mjs';
 import {gpuModel} from '../../../runtime/wan/gpu-model.mjs';
 import assert from 'node:assert/strict';
+import {auditTransfer} from './transfer-audit.mjs';
 import {spawnSync} from 'node:child_process';
 import {createHash} from 'node:crypto';
 import {mkdirSync,readFileSync,realpathSync,statSync,writeFileSync} from 'node:fs';
@@ -196,8 +197,7 @@ export function exchangeAudit(log,stage,rows,tile){
     assert.equal(block,stage.first+i,'Wrong routed block');
     assert(tiles>0&&tiles<=3*Math.ceil(rows/tile),'Missing or excessive helper work');
     assert([peer,staged,saved].every(n=>n%unit===0),'Misaligned expert traffic');
-    if(transfer==='peer')assert.equal(staged,0,'Unexpected host staging');
-    if(transfer==='staged'||device.backend!==stage.device.backend)assert.equal(peer,0,'Unexpected direct traffic');
+    auditTransfer(stage.device.backend,device.backend,transfer,peer,staged);
     const activeRows=(peer+staged+saved)/(11*unit);
     const jobs=(peer+staged)/unit-activeRows;
     assert(Number.isInteger(activeRows)&&possibleRows(rows,tile,activeRows,tiles),
