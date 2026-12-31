@@ -53,11 +53,15 @@ int main(int argc,char **argv) try {
         uint32_t h[4];
         size_t n=sizeof(h);
         if(!handoff.receives()) n=std::fread(h,1,sizeof(h),stdin);
-        else if(!handoff.header(h)) return 0;
-        if(!n) return 0;
+        else if(!handoff.header(h)) {handoff.finish(); return 0;}
+        if(!n) {handoff.finish(); return 0;}
         if(n==sizeof(h) && h[0]==0x31535845u) {
             std::fprintf(stderr,"MARK %u %u AFTER %u\\n",h[1],h[2],last);
-            if(handoff.sends()) handoff.note(h);
+            // Let downstream stdin reach EOF before the final end mark.
+            if(handoff.sends()) {
+                if(h[1]==2 && h[2]==245) usleep(40000);
+                handoff.note(h);
+            }
             continue;
         }
         if(n==sizeof(h) && !last && handoff.start(h)) continue;

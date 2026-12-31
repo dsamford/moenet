@@ -196,6 +196,7 @@ void serve(const mnb::Session &s,const mnb_segment_desc &d,int first,int next,in
             over=!n && std::feof(stdin) && !std::ferror(stdin);
         }
         if(over) {
+            handoff.finish();
             if(stats) stats->flush();
             return;
         }
