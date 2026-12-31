@@ -1,0 +1,457 @@
+//! One persistent residual worker. The caller owns network negotiation and
+//! supplies the authenticated local plan. Never infer a prompt from its width.
+use crate::{open_shards, stage, Artifact, Segment, Stage};
+use moenet_reference::{
+    load::Limits,
+    prefill::{self, Offer, Pipeline, Window},
+    Family, Result,
+};
+use serde::Deserialize;
+use std::{
+    collections::BTreeSet,
+    env,
+    fs::File,
+    io::{self, Write},
+    path::Path,
+};
+
+mod edge;
+mod queue;
+mod slots;
+#[cfg(test)]
+mod tests;
+mod wire;
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Admission {
+    #[cfg(feature = "qualification")]
+    dflash2_target_sha256: Option<String>,
+    family: String,
+    shards: Vec<Artifact>,
+    #[serde(default)]
+    layer_files: bool,
+    #[serde(default)]
+    local_slots: bool,
+    border: Option<edge::Approvals>,
+    host_cards: Option<u32>,
+    stage: Stage,
+    capacity: u32,
+    rows: u32,
+    rollback: u32,
+    #[serde(default)]
+    prompt_tokens: u32,
+    #[serde(default, rename = "prefillWindowRows")]
+    decoder: u32,
+    #[serde(default)]
+    depth: Pipeline,
+    peers: Vec<Offer>,
+    available_bytes: u64,
+    legacy: Option<u32>,
+    #[serde(default)]
+    relays: u32,
+    #[serde(default)]
+    stream_marks: bool,
+    #[serde(default)]
+    cross_batch: bool,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct Settings {
+    block: u32,
+    capacity: u32,
+    tile: u32,
+    rollback: u32,
+    cross_batch: bool,
+    prompt: u32,
+    marks: bool,
+    stride: u32,
+    cap: u32,
+    timing: bool,
+    flags: u32,
+}
+
+fn setting<T: std::str::FromStr>(key: &str) -> Result<Option<T>> {
+    env::var_os(key)
+        .map(|v| {
+            v.to_str()
+                .and_then(|s| s.parse().ok())
+                .ok_or_else(|| format!("invalid {key}"))
+        })
+        .transpose()
+}
+
+impl Admission {
+    fn negotiate(&self, queue_mib: u32) -> Result<(Family, Window, Settings, u32)> {
+        let f = match self.family.as_str() {
+            "nano" if self.layer_files || self.shards.len() == 1 => Family::Nano,
+            "flash" if self.layer_files || self.shards.len() == 3 => Family::Flash,
+            _ => return Err("invalid prefill family or shard count".into()),
+        };
+        let stage = &self.stage;
+        let routes = f.routed();
+        if !routes.contains(&stage.first)
+            || stage.end <= stage.first
+            || !(routes.contains(&stage.end) || stage.end == f.blocks() - 2)
+            || !matches!(self.rollback, 3 | 7)
+            || (self.cross_batch && f == Family::Flash)
+            || self.prompt_tokens > self.capacity
+            || !(4096..=1048576).contains(&self.capacity)
+            || !self.capacity.is_power_of_two()
+            || self.stream_marks && self.prompt_tokens != 0
+        {
+            return Err("invalid prefill stage, rollback, stream or context".into());
+        }
+        stage.validate_incoming(None)?;
+        let count = routes
+            .iter()
+            .filter(|&&b| (stage.first..stage.end).contains(&b))
+            .count() as u32;
+        let required = 1 + stage.helpers.len() as u32;
+        let cards = self.host_cards.unwrap_or(required);
+        if cards < required
+            || self.layer_files && self.shards.len() != count as usize + usize::from(self.sends())
+        {
+            return Err("invalid host card count or layer file count".into());
+        }
+        #[cfg(feature = "qualification")]
+        let taps = self.readout_contract(f)?.map_or(0, |c| c.mask.count_ones());
+        #[cfg(not(feature = "qualification"))]
+        let taps = 0;
+        let local = prefill::offer_with_readouts(
+            f,
+            cards,
+            self.relays,
+            self.available_bytes,
+            queue_mib,
+            taps,
+        )?;
+        let window = prefill::negotiate(
+            f,
+            self.rows,
+            self.depth,
+            &self.peers,
+            local,
+            self.decoder,
+            self.legacy.unwrap_or(16),
+        )?;
+        window.check_offer(local)?;
+        let d = f.config();
+        let settings = Settings {
+            block: stage.first as u32,
+            capacity: self.capacity,
+            tile: self.rows,
+            rollback: self.rollback,
+            cross_batch: self.cross_batch,
+            prompt: self.prompt_tokens,
+            marks: self.stream_marks,
+            stride: (d.width * d.streams) as u32,
+            cap: self.rows,
+            timing: false,
+            flags: 0,
+        };
+        Ok((f, window, settings, count))
+    }
+}
+
+impl Settings {
+    fn limits(self, width: u32) -> Limits {
+        Limits {
+            capacity: self.capacity as usize,
+            max_rows: width as usize,
+            max_rollback: self.rollback as usize,
+            max_bytes: u64::MAX,
+        }
+    }
+    fn ready(self, family: Family, layers: u32, state: u64) -> [u8; 24] {
+        let magic = if family == Family::Nano {
+            0x33474452
+        } else {
+            0x34474452
+        };
+        let flags = self.flags
+            | if self.tile == 8 { 0 } else { self.tile << 8 }
+            | if self.rollback == 3 {
+                0
+            } else {
+                self.rollback << 16
+            }
+            | if self.cross_batch { 4 } else { 0 };
+        let mut out = [0; 24];
+        for (dst, v) in out.chunks_exact_mut(4).zip([
+            magic,
+            layers,
+            self.capacity,
+            flags,
+            state as u32,
+            (state >> 32) as u32,
+        ]) {
+            dst.copy_from_slice(&v.to_le_bytes());
+        }
+        out
+    }
+}
+
+// A wide arena or its bank offsets can overflow before the model runs
+// out of VRAM. Only reconsider optional widths. A baseline error is fatal.
+fn fit(mut width: u32, tile: u32, mut check: impl FnMut(u32) -> Result<u64>) -> Result<(u32, u64)> {
+    loop {
+        match check(width) {
+            Ok(bytes) => return Ok((width, bytes)),
+            Err(_) if width > tile => width /= 2,
+            Err(e) => return Err(e),
+        }
+    }
+}
+
+fn reject_unsupported() -> Result<()> {
+    for key in [
+        "MOENET_HANDOFF_IN",
+        "MOENET_HANDOFF_OUT",
+        "MOENET_RETURN_HEAD",
+        "MNB_EXPERT_FILE",
+    ] {
+        if env::var_os(key).is_some() {
+            return Err(format!("{key} requires a different worker protocol"));
+        }
+    }
+    if setting::<u32>("MOENET_WARM_PREFIX")?.unwrap_or(0) != 0 {
+        return Err("sparse synthetic warm-up seek is unsupported".into());
+    }
+    Ok(())
+}
+
+pub(super) fn serve(path: &Path) -> Result<()> {
+    reject_unsupported()?;
+    let file = File::open(path).map_err(|_| "missing local prefill plan")?;
+    if file
+        .metadata()
+        .map_err(|_| "cannot stat prefill plan")?
+        .len()
+        > 1 << 20
+    {
+        return Err("prefill plan too large".into());
+    }
+    let plan: Admission = serde_json::from_reader(io::BufReader::new(file))
+        .map_err(|e| format!("invalid prefill plan: {e}"))?;
+    let (family, window, mut settings, layers) =
+        plan.negotiate(setting("MOENET_PREFILL_QUEUE_MIB")?.unwrap_or(2048))?;
+    #[cfg(feature = "qualification")]
+    let remote = plan.readout_contract(family)?;
+    let cap = setting::<u32>("MOENET_GPU_JOIN_ROWS")?;
+    let spare = setting::<u64>("MOENET_PREFILL_SPARE_BYTES")?;
+    for (key, expected) in [
+        ("MOENET_PREFILL_WINDOW_ROWS", window.depth * settings.tile),
+        ("MOENET_GPU_ROWS", settings.tile),
+        ("MOENET_GPU_DRAFTS", settings.rollback),
+        ("MOENET_CONTEXT", settings.capacity),
+        ("MOENET_SEND_AHEAD", u32::from(settings.cross_batch)),
+        ("MNB_EXPERT_FRAMES", u32::from(settings.marks)),
+    ] {
+        if setting::<u32>(key)?.is_some_and(|n| n != expected) {
+            return Err(format!("mismatched {key}"));
+        }
+    }
+    settings.timing = env::var_os("MOENET_GPU_TIMING").is_some_and(|s| !s.is_empty());
+    let start = std::time::Instant::now();
+    let borders = plan.borders(family)?;
+    let bordered = plan.border.is_some();
+    settings.flags = (u32::from(borders.incoming.is_some()) * 64)
+        | (u32::from(plan.sends()) * 32)
+        | (u32::from(plan.local_slots) * 128);
+    let mut files = open_shards(&plan.shards)?;
+    eprintln!("authenticated_files_ns,{}", start.elapsed().as_nanos());
+    let stage = &plan.stage;
+    if plan.layer_files {
+        let mut cursor = stage.first;
+        for (index, file) in files.iter().enumerate() {
+            if index == layers as usize && cursor != stage.end {
+                return Err("nonadjacent border layer".into());
+            }
+            let end = family
+                .routed()
+                .iter()
+                .copied()
+                .find(|&id| id > cursor)
+                .unwrap_or(family.blocks() - 2);
+            let ids = file.blocks().collect::<BTreeSet<_>>();
+            if ids != (cursor..end).collect() {
+                return Err("unexpected standalone layer span".into());
+            }
+            cursor = end;
+        }
+        if !plan.sends() && cursor != stage.end {
+            return Err("incomplete standalone layers".into());
+        }
+    }
+    let split = !stage.helpers.is_empty();
+    let probe = window.upgraded
+        && settings.tile == 16
+        && !split
+        && !bordered
+        && cap.is_some_and(|n| n > 16)
+        && spare.is_none();
+    let (backend, budget, live) = stage.prefill_probe(probe)?;
+    eprintln!("through_probe_ns,{}", start.elapsed().as_nanos());
+    let spare = spare.unwrap_or(u64::MAX);
+    let baseline = stage::border_preflight(
+        stage,
+        family,
+        &files,
+        settings.limits(settings.tile),
+        &borders,
+    )?;
+    let allowed = window.join_rows(
+        backend,
+        split,
+        bordered,
+        u64::from(settings.stride) * 4,
+        spare.min(budget.saturating_sub(baseline)),
+        cap.unwrap_or(16),
+    )?;
+    let wanted = if settings.prompt == 0 && !settings.marks {
+        settings.tile
+    } else {
+        allowed
+    };
+    let (width, bytes) = fit(wanted, settings.tile, |w| {
+        if w == settings.tile {
+            return Ok(baseline);
+        }
+        let bytes = stage::preflight(stage, family, &files, settings.limits(w))?;
+        if bytes.saturating_sub(baseline) > spare {
+            return Err("exceeds negotiated spare".into());
+        }
+        Ok(bytes)
+    })?;
+    settings.cap = window.accept_worker(allowed, Some(width))?;
+    let incoming = borders
+        .incoming
+        .clone()
+        .map(moenet_reference::border::Receiver::new);
+    let outgoing = borders.outgoing.clone();
+    let mut gpu = Segment::new_probed(
+        stage,
+        family,
+        &mut files,
+        settings.limits(width),
+        split,
+        &mut BTreeSet::new(),
+        borders,
+        live,
+    )?;
+    drop(files);
+    eprintln!("admission_and_load_ns,{}", start.elapsed().as_nanos());
+    eprintln!(
+        "prefill_window,rows,{},depth,{},upgraded,{},device_bytes,{bytes}",
+        settings.tile, window.depth, window.upgraded
+    );
+    if cap.is_some() {
+        eprintln!("MOENET_GPU_JOIN_ROWS {width}");
+    }
+    let slots = if plan.local_slots {
+        Some(std::sync::Arc::new(slots::Slots::create(
+            path,
+            window.depth,
+            settings.tile * settings.stride * 4,
+        )?))
+    } else {
+        None
+    };
+    #[cfg(feature = "qualification")]
+    if remote.is_some() {
+        settings.flags |= stage::remote_wire::FLAG;
+        gpu.enable_readouts();
+    }
+    let mut stdout = io::stdout();
+    stdout
+        .write_all(&settings.ready(family, layers, gpu.state_bytes()))
+        .and_then(|_| stdout.flush())
+        .map_err(|_| "cannot write worker readiness")?;
+    #[cfg(feature = "qualification")]
+    if let Some(contract) = remote {
+        stdout
+            .write_all(&contract.hello(settings.prompt, window.depth))
+            .and_then(|_| stdout.flush())
+            .map_err(|_| "cannot write readout handshake")?;
+    }
+    let depth = if width > settings.tile {
+        window.depth.min(2 * width / settings.tile)
+    } else {
+        1
+    };
+    queue::serve(
+        settings,
+        depth,
+        io::stdin(),
+        stdout,
+        queue::Links {
+            slots,
+            border: incoming,
+        },
+        |frame, x| {
+            let pos = frame.pos;
+            match frame.action {
+                wire::Action::Reset => gpu.reset()?,
+                wire::Action::Rewind => gpu.rollback(pos as usize)?,
+                wire::Action::Append => (),
+            }
+            let (data, products) = Segment::border_pipeline(
+                std::slice::from_mut(&mut gpu),
+                pos as usize,
+                x,
+                frame.incoming.as_ref(),
+            )?;
+            let extra = match (&outgoing, products) {
+                (Some(session), Some(m)) => {
+                    session.validate(frame.rows as usize, &m)?;
+                    Some(queue::Extra::Border(session.pack(
+                        frame.batch(),
+                        &m.ids,
+                        &m.weights,
+                        &m.products,
+                    )?))
+                }
+                (None, None) => None,
+                _ => return Err("missing or unexpected border products".into()),
+            };
+            #[cfg(feature = "qualification")]
+            if let Some(c) = remote {
+                let batch = stage::remote_wire::Batch::capture(
+                    c,
+                    pos,
+                    (x.len() / settings.stride as usize) as u32,
+                    gpu.take_readouts()?,
+                )?;
+                return Ok((data, Some(queue::Extra::Taps(batch))));
+            }
+            Ok((data, extra))
+        },
+    )?;
+    gpu.audit()
+}
+
+#[cfg(feature = "qualification")]
+impl Admission {
+    fn readout_contract(&self, family: Family) -> Result<Option<stage::remote_wire::Contract>> {
+        let Some(sha) = &self.dflash2_target_sha256 else {
+            return Ok(None);
+        };
+        if family != Family::Nano
+            || self.rows != 16
+            || self.rollback != 7
+            || self.local_slots
+            || self.border.is_some()
+            || self.stream_marks
+            || self.cross_batch
+            || (!self.layer_files && !self.shards[0].sha256.eq_ignore_ascii_case(sha))
+        {
+            return Err("incompatible DFlash2 worker or target pin".into());
+        }
+        Ok(Some(stage::remote_wire::Contract::new(
+            self.stage.first,
+            self.stage.end,
+            sha,
+        )?))
+    }
+}

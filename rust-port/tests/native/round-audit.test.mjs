@@ -1,0 +1,89 @@
+import assert from 'node:assert/strict';
+import test from 'node:test';
+import {audit} from './round-audit.mjs';
+
+function example() {
+  const hash = 'f'.repeat(64);
+  const request = {prompt:'test',cap:4,plan:{family:'nano',tile:16,shards:[{sha256:hash}],
+    stages:[{first:0,end:1,device:{backend:'hip'},helpers:[{
+      device:{backend:'hip'},tensor_parallel:true,transfer:'peer'}]}]},
+    draft:{depth:3,dflash2:'/draft'}};
+  const result = {family:'nano',capacity:4096,prompt_tokens:64,batchRows:16,generated:4,cap:4,eog:false,
+    last_input_exclusive:67,token_sha256:hash,decode_logits_sha256:hash,prefixes:[[64,11,hash]],
+    speculation:{drafter:'dflash2',depth:3,accepted:1,guesses:2,rewound:1,rounds:2}};
+  const log='column_parallel,block,0,helper,0,matrices,3,calls,9,peer_bytes,10240,staged_bytes,0';
+  return {request,result,log};
+}
+test('decoded prefix and column-parallel proof must cover every block',()=>{
+  const {request,result,log}=example();
+  assert.equal(audit(request,result,log).generated,4);
+  for (const bad of ['',log+'\n'+log, log.replace('staged_bytes,0','staged_bytes,32'),log.replace('calls,9','calls,0')]){
+    assert.throws(()=>audit(request,result,bad));
+  }
+  result.speculation.rewound=0;
+  assert.throws(()=>audit(request,result,log));
+});
+test('HIP requires opt-in on each separate stage, expert and column link',()=>{
+  const {request,result,log}=example();
+  const helper=request.plan.stages[0].helpers[0];
+  const inbound={first:1,end:3,device:{backend:'hip'}};
+  request.plan.stages.push(inbound);
+  helper.blocks={0:[1,2]};
+  const relay='stage_exchange,first,1,peer_bytes,1024,staged_bytes,0';
+  const expert='expert_exchange,block,0,helper,0,tiles,1,peer_bytes,1024,staged_bytes,0,product_bytes_saved,0';
+  const peer=[log,expert,relay];
+  const staged=peer.map(s=>s.replace(/peer_bytes,(\d+),staged_bytes,0/,'peer_bytes,0,staged_bytes,$1'));
+  const check=lines=>audit(request,result,lines.join('\n'));
+  for(const mode of [undefined,'auto','staged']){
+    helper.transfer=inbound.transfer=mode;
+    check(staged);
+    for(const i of [0,1,2]){
+      assert.throws(()=>check(staged.with(i,peer[i])),/unexpected direct/);
+      assert.throws(()=>check(staged.toSpliced(i,1)));
+    }
+  }
+  helper.transfer='peer';
+  check(peer.with(2,staged[2]));
+  assert.throws(()=>check(peer),/unexpected direct/);
+  inbound.transfer='peer';
+  check(peer);
+  assert.throws(()=>check(staged),/unexpected host staging/);
+});
+test('accept the matching EOG only on a genuine target stop',()=>{
+  const {request,result,log}=example();
+  result.speculation.accepted++;
+  assert.throws(()=>audit(request,result,log));
+  result.eog=true;
+  audit(request,result,log);
+  result.decode_logits_sha256=undefined;
+  assert.throws(()=>audit(request,result,log));
+});
+test('private completions must be requested and match the emitted token hash',()=>{
+  const {request,result,log}=example();
+  result.completion={ids:[1,2,3,4],text:'private answer',valid_utf8:true};
+  result.token_sha256='cf97adeedb59e05bfd73a2b4c2a8885708c4f4f70c84c64b27120e72ab733b72';
+  assert.throws(()=>audit(request,result,log));
+  request.return_completion=true;
+  const publicReport=JSON.stringify(audit(request,result,log));
+  assert(!publicReport.includes('private answer'));
+  result.completion.ids[2]=4;
+  assert.throws(()=>audit(request,result,log),/generated stream/);
+  delete result.completion;
+  assert.throws(()=>audit(request,result,log));
+});
+
+test('remote taps, rollback and local matrix evidence must partition the target',()=>{
+  const {request,result,log}=example();
+  request.plan.stages[0].end=5;
+  request.remote=[{first:3,end:5}];
+  const lines=[0,1,2].map(n=>log.replace('block,0','block,'+n)).join('\n');
+  const r={first:3,end:5,tap_mask:1,frames:6,rows:68,retained:67,rewound:1,discarded:0,
+           feature_bytes:68*3072*4,depth:1};
+  assert.throws(()=>audit(request,result,lines));
+  result.remote=[r];
+  audit(request,result,lines);
+  assert.throws(()=>audit(request,result,lines+'\n'+log.replace('block,0','block,3')));
+  for(const bad of [{tap_mask:5},{frames:1},{depth:8},{feature_bytes:0},{retained:68},{discarded:1},{end:7}]){
+    assert.throws(()=>audit(request,{...result,remote:[{...r,...bad}]},lines));
+  }
+});

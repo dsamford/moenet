@@ -1,0 +1,524 @@
+//! Hardware qualification. Direct entry names keep these tests independent
+//! of the production profile and allow A/B comparisons in one HIP context.
+use super::Gpu;
+use moenet_reference::Result;
+
+const GUARD: u32 = 16;
+
+fn device() -> Result<Gpu> {
+    let ordinal = std::env::var("MOENET_TEST_DEVICE")
+        .unwrap_or_else(|_| "0".to_owned())
+        .parse()
+        .map_err(|_| "invalid HIP device ordinal")?;
+    let gpu = Gpu::open("hip", ordinal)?;
+    if gpu.architecture().as_deref() != Some("gfx1201")
+        || gpu.matrix_info() != Some(("amd-wmma-s8", 64, 128))
+    {
+        return Err("this hardware test requires a gfx1201 wave32 matrix device".into());
+    }
+    eprintln!(
+        "gfx1201 HIP device {ordinal} {} {:?}",
+        gpu.name(),
+        gpu.pci()
+    );
+    Ok(gpu)
+}
+
+fn floats(count: u32, mut seed: u32, factor: f32) -> Vec<u8> {
+    let mut bytes = Vec::with_capacity(count as usize * 4);
+    for _ in 0..count {
+        seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+        let x = (seed as i32 as f32) * factor;
+        bytes.extend_from_slice(&x.to_le_bytes());
+    }
+    bytes
+}
+
+fn exact(expected: &[u8], actual: &[u8], label: &str) {
+    assert_eq!(expected.len(), actual.len(), "{label} length");
+    if let Some(i) = expected.iter().zip(actual).position(|(a, b)| a != b) {
+        panic!(
+            "{label} byte {i} expected {:02x} got {:02x}",
+            expected[i], actual[i]
+        );
+    }
+}
+
+// Clear the entire destination, including inactive rows and row padding.
+// The sentinel is a NaN as FP32 and an invalid expert ID as u32.
+fn capture(
+    gpu: &mut Gpu,
+    name: &str,
+    grid: (u32, u32),
+    buffers: (u32, u32),
+    p: &[u32; 32],
+    output: (u32, u32),
+) -> Result<Vec<u8>> {
+    let mut bytes = vec![0xff; (output.1 + 2 * GUARD) as usize * 4];
+    let offset = (output.0 - GUARD) as usize * 4;
+    gpu.write(buffers.0, offset, &bytes)?;
+    gpu.launch(name, grid.0, grid.1, buffers.0, buffers.1, p)?;
+    gpu.read_output(buffers.0, offset, &mut bytes)?;
+    let guard = GUARD as usize * 4;
+    assert!(bytes[..guard].iter().all(|&v| v == 0xff), "{name} underrun");
+    assert!(
+        bytes[bytes.len() - guard..].iter().all(|&v| v == 0xff),
+        "{name} overrun"
+    );
+    Ok(bytes)
+}
+
+fn check_rows(bytes: &[u8], rows: u32, n: u32, stride: u32) {
+    let mut nonzero = false;
+    for (i, b) in bytes[GUARD as usize * 4..].chunks_exact(4).enumerate() {
+        let i = i as u32;
+        if i / stride < rows && i % stride < n {
+            let value = f32::from_le_bytes(b.try_into().unwrap());
+            assert!(value.is_finite(), "unwritten or nonfinite word {i}");
+            nonzero |= value != 0.;
+        } else {
+            assert_eq!(b, [0xff; 4], "overwritten padding word {i}");
+        }
+    }
+    assert!(nonzero, "degenerate direct projection");
+}
+
+// Independent byte oracle. Enumerate columns in each eight-code slice,
+// then append the sixteen original half scales. No float conversion.
+fn pack_q8(gpu: &mut Gpu, raw: &[u8], blocks: u32) -> Result<u32> {
+    let chunk = blocks as usize * 16 * 34;
+    let mut expected = Vec::with_capacity(raw.len());
+    for panel in raw.chunks_exact(chunk) {
+        for b in 0..blocks as usize {
+            for j in [2, 10, 18, 26] {
+                for column in panel.chunks_exact(blocks as usize * 34) {
+                    let start = b * 34 + j;
+                    expected.extend_from_slice(&column[start..start + 8]);
+                }
+            }
+            for column in panel.chunks_exact(blocks as usize * 34) {
+                expected.extend_from_slice(&column[b * 34..b * 34 + 2]);
+            }
+        }
+    }
+    assert_eq!(expected.len(), raw.len());
+    expected.extend_from_slice(&[0xff; 544]);
+    let packed = gpu.alloc(expected.len())?;
+    let mut got = vec![0xff; expected.len()];
+    gpu.write(packed, 0, &got)?;
+    let staging = gpu.alloc(raw.len())?;
+    // Include both a nonzero target offset and a multi-panel launch.
+    let mut p = [0; 32];
+    p[1] = blocks;
+    for input in [&raw[..chunk], &raw[chunk..]] {
+        if input.is_empty() {
+            continue;
+        }
+        let panels = (input.len() / 544) as u32;
+        gpu.write(staging, 0, input)?;
+        gpu.launch("amd_pack_q8", panels / 16, 256, packed, staging, &p)?;
+        p[2] += panels;
+    }
+    gpu.read_output(packed, 0, &mut got)?;
+    exact(&expected, &got, "packed Q8_0");
+    Ok(packed)
+}
+
+#[test]
+#[ignore = "requires an idle gfx1201 GPU with the HIP test image"]
+fn gfx1201_packed_q8_dense() -> Result<()> {
+    let mut gpu = device()?;
+    for (k, n, maximum) in [(512u32, 16u32, 4096u32), (3072, 80, 65), (5632, 112, 65)] {
+        let blocks = k / 32;
+        let stride = n + 13;
+        let mut raw = vec![0; (n * blocks * 34) as usize];
+        for (i, b) in raw.chunks_exact_mut(34).enumerate() {
+            let scale = match i % 23 {
+                0 => 0x8000u16,
+                1 => 1,
+                2 => 0x83ff,
+                _ => 0x1c00 + ((i * 137) % 2048) as u16,
+            };
+            b[..2].copy_from_slice(&scale.to_le_bytes());
+            for (j, c) in b[2..].iter_mut().enumerate() {
+                *c = (i * 173 + j * 47 + i / 11 + j * i) as u8;
+            }
+        }
+        let original = gpu.alloc_weight(raw.len())?;
+        gpu.write(original, 0, &raw)?;
+        let packed = pack_q8(&mut gpu, &raw, blocks)?;
+        let mut p = [0; 32];
+        p[0] = GUARD;
+        p[2] = p[0] + maximum * k;
+        p[3] = p[2] + maximum * blocks * 8;
+        p[1] = p[3] + maximum * blocks + GUARD;
+        p[4..8].copy_from_slice(&[k, n, stride, 8]);
+        p[11] = 1;
+        let out = (p[1], (maximum + 32) * stride);
+        let arena = gpu.alloc((out.0 + out.1 + GUARD) as usize * 4)?;
+        gpu.write(arena, p[0] as usize * 4, &floats(maximum * k, 42, 4.1e-10))?;
+        let mut pack = [0; 32];
+        pack[..4].copy_from_slice(&[p[0], p[2], p[3], maximum * blocks]);
+        gpu.launch(
+            "pack_codes",
+            maximum * blocks / 8,
+            256,
+            arena,
+            original,
+            &pack,
+        )?;
+        for rows in [
+            1, 2, 3, 4, 5, 6, 7, 8, 9, 15, 16, 17, 31, 32, 33, 47, 48, 49, 63, 64, 65, 4095, 4096,
+        ] {
+            if rows > maximum {
+                continue;
+            }
+            for activate in [0, 1] {
+                p[12] = activate;
+                p[13] = rows;
+                p[19] = 0;
+                let cols = n.div_ceil(64);
+                let reference = capture(
+                    &mut gpu,
+                    "quant_project",
+                    (cols * rows, 256),
+                    (arena, original),
+                    &p,
+                    out,
+                )?;
+                check_rows(&reference, rows, n, stride);
+                for (name, weights, live) in [
+                    ("matrix_project", original, 8),
+                    ("matrix_project", original, 16),
+                    ("amd_dense", packed, 16),
+                    ("amd_dense", packed, 32),
+                ] {
+                    p[19] = if live == 8 { 0 } else { live };
+                    let actual = capture(
+                        &mut gpu,
+                        name,
+                        (cols * rows.div_ceil(live), 128),
+                        (arena, weights),
+                        &p,
+                        out,
+                    )?;
+                    exact(
+                        &reference,
+                        &actual,
+                        &format!("{name} K={k} N={n} rows={rows} live={live} act={activate}"),
+                    );
+                }
+            }
+        }
+    }
+    gpu.finish()
+}
+
+// Stream 4096 distinct columns at a time. The full-size qualification
+// keeps two complete heads on one idle GPU, without a third host copy.
+fn short_head(k: u32) -> Result<()> {
+    let mut gpu = device()?;
+    let n = 262144;
+    let blocks = k / 32;
+    let bytes = (n * blocks * 34) as usize;
+    let original = gpu.alloc_weight(bytes)?;
+    let packed = gpu.alloc_weight(bytes)?;
+    let mut chunk = vec![0u8; (4096 * blocks * 34) as usize];
+    let stage = gpu.alloc(chunk.len())?;
+    let mut pack = [0; 32];
+    pack[1] = blocks;
+    for first in (0..n).step_by(4096) {
+        for (i, block) in chunk.chunks_exact_mut(34).enumerate() {
+            let id = first * blocks + i as u32;
+            let scale: u16 = match id % 23 {
+                0 => 0x8000,
+                1 => 1,
+                2 => 0x83ff,
+                _ => 0x1c00 + (id.wrapping_mul(137) % 2048) as u16,
+            };
+            block[..2].copy_from_slice(&scale.to_le_bytes());
+            let mut seed = id;
+            for word in block[2..].chunks_exact_mut(4) {
+                seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+                word.copy_from_slice(&seed.to_le_bytes());
+            }
+        }
+        gpu.write(original, (first * blocks * 34) as usize, &chunk)?;
+        gpu.write(stage, 0, &chunk)?;
+        pack[2] = first / 16 * blocks;
+        gpu.launch(
+            "amd_pack_q8",
+            4096 / 16 * blocks / 16,
+            256,
+            packed,
+            stage,
+            &pack,
+        )?;
+    }
+    let mut p = [0; 32];
+    p[0] = GUARD;
+    p[2] = p[0] + 8 * k;
+    p[3] = p[2] + 8 * blocks * 8;
+    p[1] = p[3] + 8 * blocks + GUARD;
+    p[4..8].copy_from_slice(&[k, n, n, 8]);
+    p[11] = 1;
+    let out = (p[1], 9 * n);
+    let arena = gpu.alloc((out.0 + out.1 + GUARD) as usize * 4)?;
+    gpu.write(arena, GUARD as usize * 4, &floats(8 * k, 42, 4.1e-10))?;
+    pack.fill(0);
+    pack[..4].copy_from_slice(&[p[0], p[2], p[3], 8 * blocks]);
+    gpu.launch("pack_codes", blocks, 256, arena, original, &pack)?;
+    for rows in 1..=8 {
+        p[13] = rows;
+        let grid = super::r9700::vocab_bounds::grid(&p[..16]).unwrap();
+        let reference = capture(
+            &mut gpu,
+            "quant_project",
+            (grid.0 * rows, 256),
+            (arena, original),
+            &p,
+            out,
+        )?;
+        check_rows(&reference, rows, n, n);
+        for (name, weights, live) in [
+            ("matrix_project", original, 0),
+            ("amd_dense", packed, 16),
+            ("amd_vocab_short", packed, 0),
+        ] {
+            p[19] = live;
+            let actual = capture(&mut gpu, name, grid, (arena, weights), &p, out)?;
+            exact(&reference, &actual, &format!("{name} K={k} rows={rows}"));
+        }
+        // Warm, synchronized A/B then B/A. Exclude upload, readback and
+        // validation. These are full head timings, not generation rates.
+        for trial in 0..6 {
+            for which in 0..2 {
+                let (name, live) = if (trial + which) % 2 == 0 {
+                    ("amd_dense", 16)
+                } else {
+                    ("amd_vocab_short", 0)
+                };
+                p[19] = live;
+                let start = std::time::Instant::now();
+                for _ in 0..4 {
+                    gpu.launch(name, grid.0, grid.1, arena, packed, &p)?;
+                }
+                gpu.finish()?;
+                let us = start.elapsed().as_secs_f64() * 250_000.;
+                eprintln!("gfx1201_vocab,k,{k},rows,{rows},trial,{trial},kernel,{name},us,{us:.3}");
+            }
+        }
+    }
+    gpu.finish()
+}
+
+#[test]
+#[ignore = "requires an idle gfx1201 with over 3 GiB free and the HIP test image"]
+fn gfx1201_short_vocabulary() -> Result<()> {
+    short_head(3072)?;
+    short_head(5632)
+}
+
+#[test]
+#[ignore = "requires an idle gfx1201 GPU with the HIP test image"]
+fn gfx1201_gate_and_routing() -> Result<()> {
+    let mut gpu = device()?;
+    let max = 33u32;
+    for k in [3072u32, 5632] {
+        let weights = floats(512 * k, 17, 6.3e-12);
+        let gate = gpu.alloc_weight(weights.len())?;
+        gpu.write(gate, 0, &weights)?;
+        let mut p = [0; 32];
+        p[0] = GUARD;
+        p[1] = p[0] + max * k + GUARD;
+        p[4..7].copy_from_slice(&[k, 512, 512]);
+        p[11] = 1;
+        let out = (p[1], (max + 4) * 512);
+        let arena = gpu.alloc((out.0 + out.1 + GUARD) as usize * 4)?;
+        gpu.write(arena, p[0] as usize * 4, &floats(max * k, 123, 4.4e-10))?;
+        for rows in [1, 3, 4, 5, 15, 16, 17, 31, 32, 33] {
+            p[13] = rows;
+            let reference = capture(
+                &mut gpu,
+                "float_project",
+                (64 * rows, 256),
+                (arena, gate),
+                &p,
+                out,
+            )?;
+            check_rows(&reference, rows, 512, 512);
+            let actual = capture(
+                &mut gpu,
+                "amd_router_project",
+                (128 * rows.div_ceil(4), 128),
+                (arena, gate),
+                &p,
+                out,
+            )?;
+            exact(&reference, &actual, &format!("FP32 gate K={k} rows={rows}"));
+        }
+    }
+
+    let mut logits = floats(max * 512, 7, 2.1e-9);
+    for (i, b) in logits.chunks_exact_mut(4).take(5 * 512).enumerate() {
+        let expert = i % 512;
+        let value: f32 = match i / 512 {
+            0 => 0.,
+            1 if expert % 32 == 31 => 5.,
+            2 if expert >= 503 => 5.,
+            3 => -1000.,
+            4 if expert.is_multiple_of(2) => -0.,
+            4 => 0.,
+            _ => -1.,
+        };
+        b.copy_from_slice(&value.to_le_bytes());
+    }
+    let mut p = [0; 32];
+    p[0] = GUARD;
+    p[1] = p[0] + max * 512;
+    p[2] = p[1] + 512 + GUARD;
+    p[3] = p[2] + max * 10 + GUARD;
+    let out = (p[2], max * 20 + GUARD);
+    let arena = gpu.alloc((out.0 + out.1 + GUARD) as usize * 4)?;
+    let dummy = gpu.alloc(4)?;
+    gpu.write(arena, p[0] as usize * 4, &logits)?;
+    for bias in [false, true] {
+        let offsets = if bias {
+            floats(512, 29, 2.0e-10)
+        } else {
+            vec![0; 512 * 4]
+        };
+        gpu.write(arena, p[1] as usize * 4, &offsets)?;
+        for flash in [0, 1] {
+            p[4] = flash;
+            let reference = capture(&mut gpu, "route", (max, 256), (arena, dummy), &p, out)?;
+            let actual = capture(&mut gpu, "amd_route", (max, 32), (arena, dummy), &p, out)?;
+            exact(
+                &reference,
+                &actual,
+                &format!("top-k bias={bias} flash={flash}"),
+            );
+            let words = |i: u32| {
+                let start = i as usize * 4;
+                u32::from_le_bytes(actual[start..start + 4].try_into().unwrap())
+            };
+            for i in 0..GUARD {
+                assert_eq!(words(GUARD + max * 10 + i), u32::MAX);
+            }
+            for row in 0..max {
+                let ids = (0..10)
+                    .map(|j| words(GUARD + row * 10 + j))
+                    .collect::<Vec<_>>();
+                assert!(ids[9] < 512 && ids.windows(2).all(|w| w[0] < w[1]));
+                for j in 0..10 {
+                    let probability = f32::from_bits(words(2 * GUARD + max * 10 + row * 10 + j));
+                    assert!(probability.is_finite() && probability >= 0.);
+                }
+                if !bias {
+                    match row {
+                        0 | 3 | 4 => assert_eq!(ids, [0, 1, 2, 3, 4, 5, 6, 7, 8, 9]),
+                        1 => assert_eq!(ids, [31, 63, 95, 127, 159, 191, 223, 255, 287, 319]),
+                        2 => assert_eq!(ids, [0, 503, 504, 505, 506, 507, 508, 509, 510, 511]),
+                        _ => (),
+                    }
+                }
+            }
+        }
+    }
+    gpu.finish()
+}
+
+#[test]
+#[ignore = "requires an idle gfx1201 HIP GPU"]
+fn gfx1201_mx_expert_layout() -> Result<()> {
+    let mut gpu = device()?;
+    // Partial jobs, odd group starts, and an odd number of 8-row records
+    // per expert. Slot zero and the final row are never padding.
+    let (n, k, experts, rows) = (48u32, 768u32, 10u32, 33u32);
+    let jobs = rows * 10;
+    let blocks = k / 32;
+    let mut raw = vec![0u8; (n * experts * blocks * 17) as usize];
+    for (i, b) in raw.chunks_exact_mut(17).enumerate() {
+        b[0] = 118 + (i % 9) as u8;
+        for (j, c) in b[1..].iter_mut().enumerate() {
+            *c = (17 * i + 129 * j + i * j) as u8;
+        }
+    }
+    let original = gpu.alloc_weight(raw.len())?;
+    gpu.write(original, 0, &raw)?;
+    let packed = gpu.alloc(raw.len())?;
+    let staging = gpu.alloc(raw.len() + 64)?;
+    gpu.write(staging, 64, &raw)?;
+    let panels = (raw.len() / 272) as u32;
+    let mut params = [0; 32];
+    params[..6].copy_from_slice(&[panels, blocks, 0, 39, 16, 16]);
+    gpu.launch("amd_pack_mx", panels / 8, 256, packed, staging, &params)?;
+    let mut actual = vec![0; raw.len()];
+    gpu.read_output(packed, 0, &mut actual)?;
+    for (tile, bytes) in actual.chunks_exact(272).enumerate() {
+        let b = blocks as usize;
+        for col in 0..16 {
+            let src = ((tile / b * 16 + col) * b + tile % b) * 17;
+            assert_eq!(bytes[256 + col], raw[src]);
+            for j in 0..16 {
+                assert_eq!(bytes[(j / 8) * 128 + col * 8 + j % 8], raw[src + 1 + j]);
+            }
+        }
+    }
+    let (hist, _, records) = crate::matrix_bounds::grouped_layout(jobs).unwrap();
+    let mut p = [0; 32];
+    p[2] = jobs * k;
+    p[3] = p[2] + jobs * blocks * 8;
+    p[4..8].copy_from_slice(&[k, n, n, 39]);
+    p[9] = p[3] + jobs * blocks;
+    p[11] = experts;
+    p[13] = jobs;
+    p[14] = p[9] + jobs;
+    p[16] = p[14] + records;
+    p[17] = p[16] + hist;
+    p[18] = records / 10;
+    p[1] = p[17] + 1024 + GUARD;
+    let arena = gpu.alloc(((p[1] + jobs * n + GUARD) * 4) as usize)?;
+    let ids: Vec<_> = (0..jobs)
+        .flat_map(|i| if i % 13 == 5 { u32::MAX } else { i % experts }.to_le_bytes())
+        .collect();
+    gpu.write(arena, (p[9] * 4) as usize, &ids)?;
+    gpu.write(arena, 0, &floats(jobs * k, 23, 4.1e-10))?;
+    let mut pack = [0; 32];
+    pack[..4].copy_from_slice(&[0, p[2], p[3], jobs * blocks]);
+    gpu.launch("pack_codes", jobs * blocks / 8, 256, arena, original, &pack)?;
+    for (name, groups) in [
+        ("group_histogram", hist / 256),
+        ("group_prefix", 1),
+        ("group_scatter", jobs.div_ceil(256)),
+    ] {
+        gpu.launch(name, groups, 256, arena, original, &p)?;
+    }
+    let out = (p[1], jobs * n);
+    for mode in [1, 2] {
+        p[8] = mode;
+        p[12] = u32::from(mode == 1);
+        let reference = capture(
+            &mut gpu,
+            "quant_project",
+            (jobs, 256),
+            (arena, original),
+            &p,
+            out,
+        )?;
+        for live in [8, 16] {
+            p[16] = 1;
+            p[19] = if live == 16 { 16 } else { 0 };
+            let got = capture(
+                &mut gpu,
+                "matrix_project",
+                (records / 10, 128),
+                (arena, packed),
+                &p,
+                out,
+            )?;
+            exact(&reference, &got, "MXFP4 expert projection");
+        }
+    }
+    Ok(())
+}

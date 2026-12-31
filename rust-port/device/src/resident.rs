@@ -1,0 +1,443 @@
+//! Optional per-layer expert paging. Compute and probability reduction stay
+//! on the original GPU path. Only route IDs and missing encoded matrices
+//! cross the host link. Helper-sharded layers retain static placement.
+use super::*;
+use moenet_reference::gguf::DeviceBank;
+use std::cell::RefCell;
+
+const UP: &str = "ffn_up_exps.weight";
+const DOWN: &str = "ffn_down_exps.weight";
+const ABSENT: u32 = u32::MAX;
+
+#[cfg(test)]
+#[path = "resident_tests.rs"]
+mod tests;
+
+/// Both the eager loader and the runtime pager use this exact packer.
+/// Source and destination are byte offsets except for the GPU arena base.
+pub(super) struct Upload {
+    group: usize,
+    available: usize,
+    pack: Option<[u32; 32]>,
+    tile_bytes: usize,
+}
+
+impl Upload {
+    pub(super) fn new(
+        engine: &Engine,
+        t: &Shape,
+        kind: u32,
+        size: usize,
+        paging: bool,
+    ) -> Result<Self> {
+        #[cfg(feature = "cuda")]
+        let packed = engine.matrix
+            && matches!(&engine.gpu, Gpu::Cuda(_))
+            && matches!(kind, 8 | 39)
+            && t.n.is_multiple_of(8);
+        #[cfg(not(feature = "cuda"))]
+        let packed = false;
+        // Dense and vocabulary Q8_0 share the exact checked CUDA upload
+        // extents. Only the byte permutation and group width differ.
+        let profile = if t.name == "output.weight" {
+            crate::driver::r9700::VOCAB
+        } else {
+            crate::driver::r9700::DENSE
+        };
+        let amd_q8 = engine.matrix
+            && engine.gpu.gfx1201(profile)
+            && kind == 8
+            && !paging
+            && t.m == 1
+            && t.k > 0
+            && t.k.is_multiple_of(512)
+            && t.n > 0
+            && t.n.is_multiple_of(16);
+        let amd_mx = engine.matrix
+            && engine.gpu.gfx1201(crate::driver::r9700::EXPERTS)
+            && matches!(t.name, UP | DOWN)
+            && kind == 39
+            && t.k > 0
+            && t.k.is_multiple_of(256)
+            && t.n > 0
+            && t.n.is_multiple_of(16);
+        let amd = amd_q8 || amd_mx;
+        if !packed && !amd {
+            return Ok(Self {
+                group: 1,
+                available: 32 << 20,
+                pack: None,
+                tile_bytes: 0,
+            });
+        }
+        let s = engine.s;
+        // The loader can borrow the arena prefix before the first input.
+        // During execution only the expired attention partials are dead.
+        // Later kernels use the same ordered stream, including across waves.
+        let (base, available) = if paging {
+            (
+                s.partials,
+                upload_bounds::paging_room(s.partials, s.partial_words, s.products)
+                    .ok_or("invalid expert repack region")?,
+            )
+        } else {
+            (0, (s.partials as usize * 4).min(32 << 20))
+        };
+        let tile_rows = if t.n.is_multiple_of(16) { 16 } else { 8 };
+        let tile_bytes = tile_rows * if kind == 39 { 17 } else { 34 };
+        let group = (t.k / 32) * tile_bytes;
+        if group == 0
+            || group > available
+            || !t.k.is_multiple_of(32)
+            || group.checked_mul(t.n / tile_rows) != Some(size)
+        {
+            return Err("invalid matrix upload geometry".into());
+        }
+        let mut p = [0; 32];
+        p[1] = (t.k / 32) as u32;
+        p[3] = kind;
+        p[4] = tile_rows as u32;
+        p[5] = base;
+        p[6] = u32::from(amd);
+        Ok(Self {
+            group,
+            available,
+            pack: Some(p),
+            tile_bytes,
+        })
+    }
+
+    pub(super) fn amd_packed(&self) -> bool {
+        self.pack.as_ref().is_some_and(|p| p[6] == 1)
+    }
+
+    pub(super) fn write(
+        &self,
+        engine: &mut Engine,
+        buffer: u32,
+        bytes: usize,
+        offset: usize,
+        source: &[u8],
+    ) -> Result<usize> {
+        let end = upload_bounds::bank_advance(bytes, offset, offset, source.len())
+            .ok_or("invalid weight upload interval")?;
+        let mut pos = 0;
+        while pos < source.len() {
+            lifetime::boundary()?;
+            let len = upload_bounds::pack_chunk(self.group, self.available, source.len(), pos)
+                .ok_or("invalid weight bank chunk")?;
+            let chunk = &source[pos..pos + len];
+            if let Some(mut p) = self.pack {
+                let (base, tiles) =
+                    upload_bounds::pack_tiles(self.tile_bytes, offset + pos, len, bytes)
+                        .ok_or("invalid packed weight bank range")?;
+                p[0] = tiles;
+                p[2] = base;
+                engine.gpu.write(engine.arena, p[5] as usize * 4, chunk)?;
+                let (name, groups) = if self.amd_packed() && p[3] == 39 {
+                    if !tiles.is_multiple_of(8) || !base.is_multiple_of(8) {
+                        return Err("misaligned packed MXFP4 upload".into());
+                    }
+                    ("amd_pack_mx", tiles / 8)
+                } else if self.amd_packed() {
+                    if !tiles.is_multiple_of(16) || !base.is_multiple_of(16) || p[5] != 0 {
+                        return Err("misaligned packed Q8 upload".into());
+                    }
+                    ("amd_pack_q8", tiles / 16)
+                } else {
+                    ("matrix_pack", tiles.div_ceil(8))
+                };
+                engine
+                    .gpu
+                    .launch(name, groups, 256, buffer, engine.arena, &p)?;
+            } else {
+                engine.gpu.write(buffer, offset + pos, chunk)?;
+            }
+            pos += len;
+        }
+        Ok(end)
+    }
+}
+
+struct Source {
+    file: DeviceBank,
+    size: usize,
+    matrix: Matrix,
+    upload: Upload,
+}
+
+impl Source {
+    fn fill(&self, engine: &mut Engine, id: usize, slot: u32, scratch: &mut Vec<u8>) -> Result<()> {
+        let bank = self
+            .matrix
+            .banks
+            .iter()
+            .find(|b| b.first <= slot && slot < b.end)
+            .ok_or("missing physical expert slot")?;
+        let data = self.file.encoded(id, scratch)?;
+        if data.len() != self.size {
+            return Err("wrong encoded expert extent".into());
+        }
+        let bytes = (bank.end - bank.first) as usize * self.size;
+        let offset = (slot - bank.first) as usize * self.size;
+        self.upload
+            .write(engine, bank.buffer, bytes, offset, data)?;
+        Ok(())
+    }
+}
+
+struct Cache {
+    tags: Vec<u32>,
+    last: Vec<u64>,
+    clock: u64,
+    waves: u64,
+    hits: u64,
+    misses: u64,
+}
+
+impl Cache {
+    fn new(slots: usize) -> Result<Self> {
+        if !(1..=512).contains(&slots) {
+            return Err("invalid expert cache slot count".into());
+        }
+        Ok(Self {
+            tags: vec![ABSENT; slots],
+            last: vec![0; slots],
+            clock: 0,
+            waves: 0,
+            hits: 0,
+            misses: 0,
+        })
+    }
+
+    /// First consume all active hits, even if a late job references them.
+    /// Then process misses in order of last use. Only a slot not required
+    /// by the current wave can be replaced. A failed callback may have
+    /// partially overwritten a pair, so invalidate all tags on error.
+    fn submit(
+        &mut self,
+        ids: &[u32],
+        mut launch: impl FnMut(&[(usize, u32)], &[u8]) -> Result<()>,
+    ) -> Result<()> {
+        let mut touched = [0usize; 512];
+        let mut unique = Vec::new();
+        for (j, &id) in ids.iter().enumerate() {
+            let entry = touched.get_mut(id as usize).ok_or("invalid GPU route")?;
+            if *entry == 0 {
+                unique.push(id as usize);
+            }
+            *entry = j + 1;
+        }
+        if unique.is_empty() {
+            return Err("empty expert route".into());
+        }
+        let mut physical = [ABSENT; 512];
+        for (slot, &id) in self.tags.iter().enumerate() {
+            if id != ABSENT {
+                physical[id as usize] = slot as u32;
+            }
+        }
+        unique.sort_unstable_by_key(|&id| (physical[id] == ABSENT, touched[id]));
+        let prev = self.clock;
+        self.clock = prev
+            .checked_add(ids.len() as u64)
+            .ok_or("expert cache clock overflow")?;
+        let mut mapped = Vec::with_capacity(ids.len() * 4);
+        for wave in unique.chunks(self.tags.len()) {
+            let mut route = [ABSENT; 512];
+            for &id in wave {
+                let slot = physical[id];
+                if slot != ABSENT {
+                    route[id] = slot;
+                    self.last[slot as usize] = prev + touched[id] as u64;
+                }
+            }
+            let mut fills = Vec::new();
+            if wave.iter().any(|&id| route[id] == ABSENT) {
+                let mut available: Vec<_> = (0..self.tags.len())
+                    .filter(|&s| {
+                        let id = self.tags[s];
+                        id == ABSENT || route[id as usize] == ABSENT
+                    })
+                    .collect();
+                available.sort_unstable_by_key(|&s| (self.last[s], s));
+                let mut free = available.into_iter();
+                for &id in wave {
+                    if route[id] == ABSENT {
+                        let slot = free.next().ok_or("insufficient unpinned slots")?;
+                        self.tags[slot] = id as u32;
+                        self.last[slot] = prev + touched[id] as u64;
+                        route[id] = slot as u32;
+                        fills.push((id, slot as u32));
+                    }
+                }
+            }
+            mapped.clear();
+            let result = (|| {
+                for &id in ids {
+                    let slot = upload_bounds::wave_slot(id, route[id as usize], &self.tags)
+                        .ok_or("stale physical expert mapping")?;
+                    mapped.extend_from_slice(&slot.to_le_bytes());
+                }
+                launch(&fills, &mapped)
+            })();
+            if let Err(e) = result {
+                self.tags.fill(ABSENT);
+                self.last.fill(0);
+                return Err(e);
+            }
+            self.waves += 1;
+            self.hits += (wave.len() - fills.len()) as u64;
+            self.misses += fills.len() as u64;
+        }
+        Ok(())
+    }
+}
+
+pub(super) struct Resident {
+    sources: BTreeMap<&'static str, Source>,
+    cache: RefCell<Cache>,
+}
+
+impl Resident {
+    pub(super) fn slots(&self) -> usize {
+        self.cache.borrow().tags.len()
+    }
+
+    pub(super) fn new(slots: usize) -> Result<Self> {
+        Ok(Self {
+            sources: BTreeMap::new(),
+            cache: RefCell::new(Cache::new(slots)?),
+        })
+    }
+
+    pub(super) fn add(
+        &mut self,
+        engine: &mut Engine,
+        file: &Gguf,
+        name: &str,
+        t: &Shape,
+    ) -> Result<()> {
+        let (kind, k, n, m) = file.tensor_shape(name)?;
+        let bytes = file.tensor_bytes(name)?;
+        if !matches!(t.name, UP | DOWN)
+            || (k, n, m) != (t.k, t.n, 512)
+            || !bytes.is_multiple_of(512)
+        {
+            return Err("invalid paged expert shape".into());
+        }
+        let size = usize::try_from(bytes / 512).map_err(|_| "oversized expert")?;
+        let kind = dtype(kind)?;
+        let upload = Upload::new(engine, t, kind, size, true)?;
+        let mut matrix = Matrix {
+            k: k as u32,
+            n: n as u32,
+            amd_packed: upload.amd_packed(),
+            kind,
+            banks: vec![],
+        };
+        let slots = self.cache.get_mut().tags.len() as u32;
+        let mut first = 0;
+        while first < slots {
+            let (count, bytes) = bank_chunk(
+                size as u64,
+                slots - first,
+                engine.gpu.max_allocation() as u64,
+            )
+            .ok_or("unsupported expert slot allocation")?;
+            let end = first + count;
+            // Mutable banks must accept out-of-order writes, including on
+            // backends that enforce full contiguous static weight uploads.
+            let buffer = engine.gpu.alloc(bytes as usize)?;
+            matrix.banks.push(Bank { buffer, first, end });
+            first = end;
+        }
+        self.sources.insert(
+            t.name,
+            Source {
+                file: file.device_bank(name)?,
+                size,
+                matrix,
+                upload,
+            },
+        );
+        Ok(())
+    }
+
+    pub(super) fn run(&self, engine: &mut Engine, rows: u32) -> Result<()> {
+        let offset = engine.s.ids as usize * 4;
+        let mut input = vec![0; rows as usize * 10 * 4];
+        engine.gpu.read_output(engine.arena, offset, &mut input)?;
+        let ids: Vec<_> = input
+            .chunks_exact(4)
+            .map(|v| u32::from_le_bytes(v.try_into().unwrap()))
+            .collect();
+        self.run_ids(engine, rows, &ids, None)
+    }
+
+    // Compact ONLY the cache lookup. Restore each original job index before
+    // dispatch so the device reads the right row and never overwrites a
+    // product supplied by a border peer or another local card.
+    pub(super) fn run_masked(&self, engine: &mut Engine, rows: u32, input: &[u8]) -> Result<()> {
+        if input.len() != rows as usize * 10 * 4 {
+            return Err("invalid paged border route length".into());
+        }
+        let mut ids = Vec::new();
+        let mut jobs = Vec::new();
+        for (j, bytes) in input.chunks_exact(4).enumerate() {
+            let id = u32::from_le_bytes(bytes.try_into().unwrap());
+            if id != ABSENT {
+                ids.push(id);
+                jobs.push(j);
+            }
+        }
+        self.run_ids(engine, rows, &ids, Some(&jobs))
+    }
+
+    fn run_ids(
+        &self,
+        engine: &mut Engine,
+        rows: u32,
+        ids: &[u32],
+        jobs: Option<&[usize]>,
+    ) -> Result<()> {
+        let up = self.sources.get(UP).ok_or("missing paged expert up")?;
+        let down = self.sources.get(DOWN).ok_or("missing paged expert down")?;
+        let offset = engine.s.ids as usize * 4;
+        let mut scratch = Vec::new();
+        let mut masked = Vec::new();
+        self.cache.borrow_mut().submit(ids, |fills, mapped| {
+            for source in [up, down] {
+                for &(id, slot) in fills {
+                    source.fill(engine, id, slot, &mut scratch)?;
+                }
+            }
+            // Keep the original job ordinal. Every wave writes only its
+            // selected products, followed by a single ordered combine.
+            let route = if let Some(indices) = jobs {
+                masked.resize(rows as usize * 10 * 4, 0xff);
+                for (&j, slot) in indices.iter().zip(mapped.chunks_exact(4)) {
+                    masked[4 * j..4 * j + 4].copy_from_slice(slot);
+                }
+                masked.as_slice()
+            } else {
+                mapped
+            };
+            engine.gpu.write(engine.arena, offset, route)?;
+            engine.experts(&up.matrix, &down.matrix, rows)
+        })
+    }
+
+    pub(super) fn audit(&self, block: usize) {
+        let x = self.cache.borrow();
+        let bytes: u64 = self.sources.values().map(|s| s.size as u64).sum();
+        eprintln!(
+            "expert_residency,block,{block},slots,{},waves,{},hits,{},misses,{},upload_bytes,{}",
+            x.tags.len(),
+            x.waves,
+            x.hits,
+            x.misses,
+            x.misses.saturating_mul(bytes)
+        );
+    }
+}

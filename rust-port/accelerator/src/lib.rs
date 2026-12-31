@@ -1,0 +1,442 @@
+//! Single-threaded native GPU queue for the Moenet Rust kernel ABI.
+//!
+//! Device code is part of this worker's trusted implementation. Supply only
+//! the compiled port image or the corresponding generated shader source.
+//! This module checks host ranges and dispatch geometry. The caller plans
+//! the device offsets and kernel-specific aliasing and lifetime contracts.
+use std::ops::Range;
+
+mod hip;
+pub use hip::watch::{enable_hip_worker_watchdog, set_hip_cancel_check};
+mod intel;
+#[cfg(target_os = "macos")]
+mod metal;
+
+type Result<T> = std::result::Result<T, String>;
+const WORDS: usize = 32;
+const BYTES: usize = WORDS * size_of::<u32>();
+const QUEUE: usize = 1024;
+const RESERVE: usize = 2 << 30;
+
+/// Device-local buffer handles are opaque zero-based indices. Buffers
+/// persist until the queue is closed. Host transfers use byte offsets.
+pub struct Device {
+    driver: Box<dyn Driver>,
+    sizes: Vec<usize>,
+    // A partially initialized weight bank has no entry in sizes and
+    // therefore cannot pass validation for a read or kernel launch.
+    pending: Option<(usize, usize)>,
+    failed: bool,
+}
+
+struct Launch<'a> {
+    name: &'a str,
+    groups: u32,
+    threads: u32,
+    arena: usize,
+    weights: usize,
+    params: &'a [u32; WORDS],
+}
+
+#[derive(Debug, PartialEq)]
+struct PeerCopy {
+    dst: usize,
+    dst_at: Range<usize>,
+    src: usize,
+    src_at: Range<usize>,
+}
+
+trait Driver: std::any::Any {
+    fn architecture(&self) -> Option<&'static str> {
+        None
+    }
+    // Native instruction family, output columns per group and work items.
+    fn matrix_info(&self) -> Option<(&'static str, u32, u32)> {
+        None
+    }
+    fn name(&self) -> &str;
+    fn pci(&self) -> Option<String> {
+        None
+    }
+    fn free_bytes(&self) -> Option<u64> {
+        None
+    }
+    fn max_allocation(&self) -> usize;
+    fn allocate(&mut self, bytes: usize, clear: bool) -> Result<()>;
+    fn write(&mut self, id: usize, region: Range<usize>, data: &[u8]) -> Result<()>;
+    fn read(&mut self, id: usize, region: Range<usize>, dst: &mut [u8]) -> Result<()>;
+    fn enqueue(&mut self, call: Launch<'_>) -> Result<()>;
+    fn peer_copy(&mut self, _src: &mut dyn Driver, _copy: PeerCopy) -> Result<bool> {
+        Ok(false)
+    }
+    fn flush(&mut self) -> Result<()> {
+        Ok(())
+    }
+    fn finish(&mut self) -> Result<()>;
+}
+
+fn region(sizes: &[usize], id: u32, offset: usize, len: usize) -> Result<Range<usize>> {
+    let bytes = *sizes.get(id as usize).ok_or("unknown device buffer")?;
+    if len == 0 || offset > bytes || len > bytes - offset {
+        return Err("device transfer outside allocation".into());
+    }
+    Ok(offset..offset + len)
+}
+
+fn validate<'a>(
+    count: usize,
+    name: &'a str,
+    groups: [u32; 3],
+    threads: u32,
+    buffers: &[u32],
+    params: &'a [u32],
+) -> Result<Launch<'a>> {
+    if !(1..=128).contains(&name.len())
+        || !name.bytes().all(|v| v.is_ascii_alphanumeric() || v == b'_')
+        || groups[0] == 0
+        || groups[1..] != [1, 1]
+        || !(32..=1024).contains(&threads)
+        || !threads.is_multiple_of(32)
+        || groups[0].checked_mul(threads).is_none()
+    {
+        return Err("invalid GPU dispatch geometry or entry".into());
+    }
+    let [arena, weights] = *buffers else {
+        return Err("expected arena and weight buffers".into());
+    };
+    if arena as usize >= count || weights as usize >= count {
+        return Err("GPU dispatch refers to an unallocated buffer".into());
+    }
+    Ok(Launch {
+        name,
+        groups: groups[0],
+        threads,
+        arena: arena as usize,
+        weights: weights as usize,
+        params: params
+            .try_into()
+            .map_err(|_| "expected 32 parameter words")?,
+    })
+}
+
+impl Device {
+    /// Pick by the actual HIP target. Images are embedded by the trusted
+    /// builder, never provided through a remote plan or a driver override.
+    pub fn open_hip(ordinal: usize, images: &[&[u8]]) -> Result<Self> {
+        if images.is_empty()
+            || images
+                .iter()
+                .any(|img| img.is_empty() || img.len() > 64 << 20)
+        {
+            return Err("missing or oversized HIP code object".into());
+        }
+        Ok(Self {
+            driver: Box::new(hip::Host::open_images(ordinal, images)?),
+            sizes: Vec::new(),
+            pending: None,
+            failed: false,
+        })
+    }
+
+    /// Backend identity for peer admission, independent of product names.
+    pub fn is_hip(&self) -> bool {
+        (self.driver.as_ref() as &dyn std::any::Any).is::<hip::Host>()
+    }
+    pub fn architecture(&self) -> Option<&'static str> {
+        self.driver.architecture()
+    }
+
+    /// Compile trusted UTF-8 device source for Metal or OpenCL, or load
+    /// the selected target's embedded AMDGPU code object. No fallback.
+    pub fn open(backend: &str, ordinal: usize, source: &[u8]) -> Result<Self> {
+        if source.is_empty() || source.len() > 64 << 20 {
+            return Err("missing or oversized native GPU program".into());
+        }
+        let driver: Box<dyn Driver> = match backend {
+            "hip" => Box::new(hip::Host::open(ordinal, source)?),
+            "intel" => Box::new(intel::Host::open(ordinal, source)?),
+            #[cfg(target_os = "macos")]
+            "metal" => Box::new(metal::Host::open(ordinal, source)?),
+            #[cfg(not(target_os = "macos"))]
+            "metal" => return Err("requires a real Apple GPU on macOS".into()),
+            _ => return Err("expected hip, intel or metal".into()),
+        };
+        Ok(Self {
+            driver,
+            sizes: vec![],
+            pending: None,
+            failed: false,
+        })
+    }
+    pub fn matrix_info(&self) -> Option<(&'static str, u32, u32)> {
+        self.driver.matrix_info()
+    }
+    pub fn name(&self) -> &str {
+        self.driver.name()
+    }
+    /// None means the runtime has no reliable current physical free count.
+    pub fn free_bytes(&self) -> Option<u64> {
+        self.driver.free_bytes()
+    }
+    /// Native domain:bus:device.function identity. None means the platform
+    /// did not expose the location and cannot accept a pinned PCI request.
+    pub fn pci(&self) -> Option<String> {
+        self.driver.pci()
+    }
+    pub fn max_allocation(&self) -> usize {
+        self.driver.max_allocation()
+    }
+    fn execute<T>(&mut self, action: impl FnOnce(&mut dyn Driver) -> Result<T>) -> Result<T> {
+        if self.failed {
+            return Err("GPU queue failed, recreate device".into());
+        }
+        let result = action(self.driver.as_mut());
+        self.failed = result.is_err();
+        result
+    }
+    pub fn alloc(&mut self, bytes: usize) -> Result<u32> {
+        self.reserve(bytes, true)
+    }
+    /// Write the whole bank in order before allocating another buffer.
+    /// The driver may skip its initial zero fill for this upload.
+    pub fn alloc_weight(&mut self, bytes: usize) -> Result<u32> {
+        self.reserve(bytes, false)
+    }
+    fn reserve(&mut self, bytes: usize, clear: bool) -> Result<u32> {
+        if self.pending.is_some() {
+            return Err("incomplete device weight bank".into());
+        }
+        if bytes == 0 || bytes > isize::MAX as usize {
+            return Err("invalid allocation size".into());
+        }
+        let id = u32::try_from(self.sizes.len()).map_err(|_| "too many GPU allocations")?;
+        self.execute(|d| d.allocate(bytes, clear))?;
+        if clear {
+            self.sizes.push(bytes);
+        } else {
+            self.pending = Some((bytes, 0));
+        }
+        Ok(id)
+    }
+    pub fn write(&mut self, buf: u32, offset: usize, data: &[u8]) -> Result<()> {
+        if let Some((bytes, written)) = self.pending {
+            if buf as usize != self.sizes.len() || offset != written {
+                return Err("out-of-order weight upload".into());
+            }
+            let at = region(&[bytes], 0, offset, data.len())?;
+            let end = at.end;
+            self.execute(|d| d.write(buf as usize, at, data))?;
+            if end == bytes {
+                self.sizes.push(bytes);
+                self.pending = None;
+            } else {
+                self.pending = Some((bytes, end));
+            }
+            return Ok(());
+        }
+        let at = region(&self.sizes, buf, offset, data.len())?;
+        self.execute(|d| d.write(buf as usize, at, data))
+    }
+    pub fn read(&mut self, buf: u32, offset: usize, data: &mut [u8]) -> Result<()> {
+        let at = region(&self.sizes, buf, offset, data.len())?;
+        self.execute(|d| d.read(buf as usize, at, data))
+    }
+    /// Try to copy exact bytes from a peer without a host staging buffer.
+    /// Success orders prior source writes before the copy, and the copy
+    /// before later uses on either queue. False leaves both buffers alone.
+    /// A submission error can affect both queues and must not be retried.
+    pub fn try_peer_copy(
+        &mut self,
+        dst: u32,
+        dst_offset: usize,
+        src: &mut Self,
+        src_buf: u32,
+        src_offset: usize,
+        len: usize,
+    ) -> Result<bool> {
+        let copy = PeerCopy {
+            dst: dst as usize,
+            dst_at: region(&self.sizes, dst, dst_offset, len)?,
+            src: src_buf as usize,
+            src_at: region(&src.sizes, src_buf, src_offset, len)?,
+        };
+        if self.failed || src.failed {
+            return Err("GPU queue failed, recreate device".into());
+        }
+        let result = self.driver.peer_copy(src.driver.as_mut(), copy);
+        if result.is_err() {
+            self.failed = true;
+            src.failed = true;
+        }
+        result
+    }
+    /// Enqueue a one-dimensional work grid. Each launch snapshots its
+    /// parameters. The arena and weights may be the same allocation when
+    /// the entry does not access one of those arguments.
+    pub fn launch(
+        &mut self,
+        name: &str,
+        groups: [u32; 3],
+        threads: u32,
+        buffers: &[u32],
+        params: &[u32],
+    ) -> Result<()> {
+        let call = validate(self.sizes.len(), name, groups, threads, buffers, params)?;
+        self.execute(|d| d.enqueue(call))
+    }
+    /// Submit queued work to this device without waiting for completion.
+    pub fn flush(&mut self) -> Result<()> {
+        self.execute(|d| d.flush())
+    }
+    pub fn finish(&mut self) -> Result<()> {
+        self.execute(|d| d.finish())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    struct Recorder(Option<fn(PeerCopy) -> Result<bool>>);
+    impl Driver for Recorder {
+        fn name(&self) -> &str {
+            "test"
+        }
+        fn max_allocation(&self) -> usize {
+            16
+        }
+        fn allocate(&mut self, _: usize, clear: bool) -> Result<()> {
+            assert!(!clear);
+            Ok(())
+        }
+        fn write(&mut self, id: usize, at: Range<usize>, data: &[u8]) -> Result<()> {
+            assert_eq!(id, 0);
+            assert_eq!(at.len(), data.len());
+            if data[0] == 255 {
+                return Err("interrupted transfer".into());
+            }
+            Ok(())
+        }
+        fn read(&mut self, _: usize, _: Range<usize>, _: &mut [u8]) -> Result<()> {
+            Ok(())
+        }
+        fn enqueue(&mut self, _: Launch<'_>) -> Result<()> {
+            Ok(())
+        }
+        fn peer_copy(&mut self, _: &mut dyn Driver, copy: PeerCopy) -> Result<bool> {
+            self.0.map_or(Ok(false), |call| call(copy))
+        }
+        fn finish(&mut self) -> Result<()> {
+            Ok(())
+        }
+    }
+    fn recorder(call: Option<fn(PeerCopy) -> Result<bool>>) -> Device {
+        Device {
+            driver: Box::new(Recorder(call)),
+            sizes: vec![],
+            pending: None,
+            failed: false,
+        }
+    }
+    #[test]
+    fn peer_copy_requires_both_published_byte_ranges() {
+        let mut dst = recorder(Some(|copy| {
+            assert_eq!(
+                copy,
+                PeerCopy {
+                    dst: 0,
+                    dst_at: 3..10,
+                    src: 1,
+                    src_at: 5..12
+                }
+            );
+            Ok(true)
+        }));
+        dst.sizes.push(10);
+        let mut src = recorder(None);
+        src.sizes.extend([1, 12]);
+        let weight = src.alloc_weight(16).unwrap();
+        assert!(dst.try_peer_copy(0, 3, &mut src, weight, 0, 7).is_err());
+        assert!(src.try_peer_copy(weight, 0, &mut dst, 0, 3, 7).is_err());
+        for (at, from, len) in [
+            (4, 5, 7),
+            (3, 6, 7),
+            (3, 5, 0),
+            (0, 0, usize::MAX),
+            (usize::MAX, 5, 7),
+        ] {
+            assert!(dst.try_peer_copy(0, at, &mut src, 1, from, len).is_err());
+        }
+        assert!(dst.try_peer_copy(0, 3, &mut src, 1, 5, 7).unwrap());
+        assert!(!src.try_peer_copy(1, 5, &mut dst, 0, 3, 7).unwrap());
+        dst.flush().unwrap();
+        src.finish().unwrap();
+    }
+    #[test]
+    fn peer_submission_failure_poisoning_is_bidirectional() {
+        let mut dst = recorder(Some(|_| Err("copy submitted but wait failed".into())));
+        let mut src = recorder(None);
+        dst.sizes.push(8);
+        src.sizes.push(8);
+        assert!(dst.try_peer_copy(0, 1, &mut src, 0, 2, 6).is_err());
+        assert!(dst.finish().is_err());
+        assert!(src.flush().is_err());
+        let mut other = recorder(None);
+        other.sizes.push(8);
+        assert!(other.try_peer_copy(0, 0, &mut src, 0, 0, 8).is_err());
+        other.finish().unwrap();
+    }
+    #[test]
+    fn publish_only_after_complete_sequential_upload() {
+        for last in [0, 255] {
+            let mut d = recorder(None);
+            let id = d.alloc_weight(4).unwrap();
+            assert!(d.alloc(4).is_err());
+            assert!(d.write(id, 1, &[1]).is_err());
+            d.write(id, 0, &[1, 2, 3]).unwrap();
+            assert!(d.write(id, 2, &[1]).is_err());
+            assert!(d.write(id, 3, &[1, 2]).is_err());
+            assert!(d.read(id, 0, &mut [0]).is_err());
+            let launch =
+                |dev: &mut Device| dev.launch("test", [1, 1, 1], 64, &[id, id], &[0; WORDS]);
+            assert!(launch(&mut d).is_err());
+            assert_eq!(d.write(id, 3, &[last]).is_ok(), last == 0);
+            assert_eq!(d.read(id, 0, &mut [0]).is_ok(), last == 0);
+            assert_eq!(launch(&mut d).is_ok(), last == 0);
+            assert_eq!(d.sizes.len(), usize::from(last == 0));
+        }
+    }
+    #[test]
+    fn no_accidental_software_or_empty_program() {
+        for backend in ["cpu", "vulkan", "", "metal", "hip", "intel"] {
+            assert!(Device::open(backend, 0, &[]).is_err());
+        }
+        assert!(Device::open("cpu", 0, b"ignored").is_err());
+    }
+    #[test]
+    fn ranges_do_not_wrap_or_cross_buffers() {
+        let sizes = [4, 6 << 30];
+        assert_eq!(region(&sizes, 0, 0, 4).unwrap(), 0..4);
+        assert!(region(&sizes, 0, 1, 4).is_err());
+        assert!(region(&sizes, 1, (6 << 30) - 1, 1).is_ok());
+        assert!(region(&sizes, 0, usize::MAX, 2).is_err());
+        assert!(region(&sizes, 1, 1, usize::MAX).is_err());
+        assert!(region(&sizes, 2, 0, 1).is_err());
+        assert!(region(&sizes, 0, 0, 0).is_err());
+    }
+    #[test]
+    fn dispatch_requires_a_valid_native_geometry_and_abi() {
+        let ready = |name, grid, threads, b, p| validate(2, name, grid, threads, b, p).is_ok();
+        let params = [0; WORDS];
+        for t in [32, 64, 128, 256, 512, 1024] {
+            assert!(ready("step_1", [41, 1, 1], t, &[0, 1], &params));
+        }
+        assert!(!ready("step", [1, 1, 1], 16, &[0, 1], &params));
+        assert!(!ready("step", [u32::MAX, 1, 1], 32, &[0, 1], &params));
+        assert!(!ready("step", [1, 1, 1], 32, &[0, 1], &params[..31]));
+        assert!(!ready("step", [1, 1, 1], 32, &[0, 2], &params));
+        assert!(!ready("step", [1, 1, 1], 32, &[0], &params));
+        assert!(!ready("step\0", [1, 1, 1], 32, &[0, 1], &params));
+        assert!(!ready("step", [1, 2, 1], 32, &[0, 1], &params));
+        assert!(!ready("step", [1, 1, 1], 1056, &[0, 1], &params));
+    }
+}

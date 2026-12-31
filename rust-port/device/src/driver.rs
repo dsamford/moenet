@@ -1,0 +1,240 @@
+//! Private dispatch surface. Never accept a library or shader path in a plan.
+use moenet_reference::Result;
+#[path = "../../isa_bounds.rs"]
+mod isa_bounds;
+#[path = "r9700.rs"]
+pub(crate) mod r9700;
+#[cfg(not(any(
+    feature = "cuda",
+    feature = "hip",
+    feature = "intel",
+    feature = "metal"
+)))]
+compile_error!("Enable at least one native GPU target: cuda, hip, intel, metal");
+
+pub enum Gpu {
+    #[cfg(feature = "cuda")]
+    Cuda(crate::cuda::Device),
+    #[cfg(any(feature = "hip", feature = "intel", feature = "metal"))]
+    Other(moenet_accelerator::Device),
+}
+macro_rules! call {
+    ($self:ident,$func:ident($($args:expr),*))=>{
+        match $self {
+            #[cfg(feature="cuda")]
+            Self::Cuda(g)=>g.$func($($args),*),
+            #[cfg(any(feature="hip",feature="intel",feature="metal"))]
+            Self::Other(g)=>g.$func($($args),*),
+        }
+    }
+}
+impl Gpu {
+    pub(crate) fn is_hip(&self) -> bool {
+        match self {
+            #[cfg(feature = "cuda")]
+            Self::Cuda(_) => false,
+            #[cfg(feature = "hip")]
+            Self::Other(g) => g.is_hip(),
+            #[cfg(all(not(feature = "hip"), any(feature = "intel", feature = "metal")))]
+            Self::Other(_) => false,
+        }
+    }
+    pub fn flush(&mut self) -> Result<()> {
+        match self {
+            #[cfg(feature = "cuda")]
+            Self::Cuda(_) => Ok(()),
+            #[cfg(any(feature = "hip", feature = "intel", feature = "metal"))]
+            Self::Other(g) => g.flush(),
+        }
+    }
+    pub fn try_peer_copy(
+        &mut self,
+        dst: (u32, usize),
+        src: &mut Self,
+        from: (u32, usize),
+        len: usize,
+    ) -> Result<bool> {
+        match (self, src) {
+            #[cfg(feature = "cuda")]
+            (Self::Cuda(a), Self::Cuda(b)) => a.try_peer_copy(dst.0, dst.1, b, from.0, from.1, len),
+            #[cfg(any(feature = "hip", feature = "intel", feature = "metal"))]
+            (Self::Other(a), Self::Other(b)) => {
+                a.try_peer_copy(dst.0, dst.1, b, from.0, from.1, len)
+            }
+            #[cfg(all(
+                feature = "cuda",
+                any(feature = "hip", feature = "intel", feature = "metal")
+            ))]
+            _ => Ok(false),
+        }
+    }
+    pub fn open(backend: &str, ordinal: usize) -> Result<Self> {
+        #[cfg(feature = "hip")]
+        if backend == "hip" {
+            r9700::initialize()?;
+        }
+        match backend {
+            #[cfg(feature = "cuda")]
+            "cuda" => Ok(Self::Cuda(crate::cuda::Device::open(
+                ordinal,
+                include_bytes!(concat!(env!("OUT_DIR"), "/segment.ptx")),
+                include_bytes!(concat!(env!("OUT_DIR"), "/matrix.ptx")),
+            )?)),
+            #[cfg(feature = "hip")]
+            "hip" => Ok(Self::Other(moenet_accelerator::Device::open_hip(
+                ordinal,
+                include!(concat!(env!("OUT_DIR"), "/hip_images.rs")),
+            )?)),
+            #[cfg(feature = "intel")]
+            "intel" => Ok(Self::Other(moenet_accelerator::Device::open(
+                backend,
+                ordinal,
+                include_bytes!(concat!(env!("OUT_DIR"), "/intel.cl")),
+            )?)),
+            #[cfg(feature = "metal")]
+            "metal" => Ok(Self::Other(moenet_accelerator::Device::open(
+                backend,
+                ordinal,
+                include_bytes!(concat!(env!("OUT_DIR"), "/segment.metal")),
+            )?)),
+            _ => Err(format!("backend {backend} was not built")),
+        }
+    }
+    #[cfg(feature = "cuda")]
+    pub fn cuda_mut(&mut self) -> Option<&mut crate::cuda::Device> {
+        match self {
+            Self::Cuda(g) => Some(g),
+            #[cfg(any(feature = "hip", feature = "intel", feature = "metal"))]
+            Self::Other(_) => None,
+        }
+    }
+    pub fn select_path(&mut self, path: &str) -> Result<bool> {
+        let has_matrix = self.matrix_info().is_some();
+        match path {
+            "direct" => Ok(false),
+            "matrix" if has_matrix => Ok(true),
+            "auto" => {
+                #[cfg(feature = "cuda")]
+                if let Some(g) = self.cuda_mut() {
+                    g.tune()?;
+                }
+                eprintln!(
+                    "native_policy,auto,{},{}",
+                    self.architecture().as_deref().unwrap_or("unspecified"),
+                    if has_matrix { "matrix" } else { "direct" }
+                );
+                Ok(has_matrix)
+            }
+            _ => Err("unsupported projection path".into()),
+        }
+    }
+    pub fn project_tile(&self, _n: u32, _jobs: u32, _mode: u32) -> Option<(u32, u32)> {
+        let (_label, _cols, _threads) = self.matrix_info()?;
+        match self {
+            #[cfg(feature = "cuda")]
+            Self::Cuda(g) => {
+                let c = g.matrix_columns(_n, _jobs, _mode);
+                valid_tile(_label, c, c * 2).then_some((c, c * 2))
+            }
+            #[cfg(any(feature = "hip", feature = "intel", feature = "metal"))]
+            Self::Other(_) => Some((_cols, _threads)),
+        }
+    }
+    pub fn tile_counts(&self) -> Option<[u64; 3]> {
+        match self {
+            #[cfg(feature = "cuda")]
+            Self::Cuda(g) => g.tile_counts(),
+            #[cfg(any(feature = "hip", feature = "intel", feature = "metal"))]
+            Self::Other(_) => None,
+        }
+    }
+    pub fn matrix_info(&self) -> Option<(&'static str, u32, u32)> {
+        let info = match self {
+            #[cfg(feature = "cuda")]
+            Self::Cuda(g) => (g.capability().0 >= 8).then_some(("cuda-imma-s8", 64, 128)),
+            #[cfg(any(feature = "hip", feature = "intel", feature = "metal"))]
+            Self::Other(g) => g.matrix_info(),
+        };
+        info.filter(|&(label, columns, threads)| valid_tile(label, columns, threads))
+    }
+    pub fn architecture(&self) -> Option<String> {
+        match self {
+            #[cfg(feature = "cuda")]
+            Self::Cuda(g) => {
+                let (major, minor) = g.capability();
+                Some(format!("sm_{major}{minor}"))
+            }
+            #[cfg(any(feature = "hip", feature = "intel", feature = "metal"))]
+            Self::Other(g) => g.architecture().map(str::to_owned),
+        }
+    }
+    pub fn name(&self) -> &str {
+        call!(self, name())
+    }
+    pub fn pci(&self) -> Option<String> {
+        call!(self, pci())
+    }
+    pub fn free_bytes(&self) -> Option<u64> {
+        call!(self, free_bytes())
+    }
+    pub fn max_allocation(&self) -> usize {
+        call!(self, max_allocation())
+    }
+    pub fn alloc(&mut self, n: usize) -> Result<u32> {
+        call!(self, alloc(n))
+    }
+    pub fn alloc_weight(&mut self, n: usize) -> Result<u32> {
+        match self {
+            #[cfg(feature = "cuda")]
+            Self::Cuda(g) => g.alloc_weight(n),
+            #[cfg(any(feature = "hip", feature = "intel", feature = "metal"))]
+            Self::Other(g) => g.alloc_weight(n),
+        }
+    }
+    pub fn write(&mut self, b: u32, off: usize, bytes: &[u8]) -> Result<()> {
+        call!(self, write(b, off, bytes))
+    }
+    pub fn read(&mut self, b: u32, off: usize, bytes: &mut [u8]) -> Result<()> {
+        call!(self, read(b, off, bytes))
+    }
+    pub fn read_output(&mut self, b: u32, off: usize, bytes: &mut [u8]) -> Result<()> {
+        match self {
+            // Synchronous cuMemcpyDtoH_v2 completes the prior work on
+            // this context's default stream before returning.
+            #[cfg(feature = "cuda")]
+            Self::Cuda(g) => g.read(b, off, bytes),
+            #[cfg(any(feature = "hip", feature = "intel", feature = "metal"))]
+            Self::Other(g) => {
+                g.read(b, off, bytes)?;
+                g.finish()
+            }
+        }
+    }
+    pub fn launch(&mut self, k: &str, g: u32, t: u32, a: u32, w: u32, p: &[u32]) -> Result<()> {
+        call!(self, launch(k, [g, 1, 1], t, &[a, w], p))
+    }
+    pub fn finish(&mut self) -> Result<()> {
+        call!(self, finish())
+    }
+}
+
+fn valid_tile(label: &str, columns: u32, threads: u32) -> bool {
+    use isa_bounds::*;
+    let kind = match label {
+        "cuda-imma-s8" => CUDA_IMMA,
+        "amd-wmma-s8" => AMD_WMMA,
+        "amd-mfma-s8" => AMD_MFMA,
+        "xmx-dpas" => INTEL_DPAS,
+        "simdgroup-f32" => APPLE_SIMD,
+        "tensor-int8" => APPLE_TENSOR,
+        _ => return false,
+    };
+    native_tile(kind, columns, threads)
+}
+
+#[cfg(all(test, feature = "hip"))]
+#[path = "r9700_dense_tests.rs"]
+mod r9700_dense_tests;
+#[cfg(all(test, feature = "hip"))]
+#[path = "r9700_mixer_tests.rs"]
+mod r9700_mixer_tests;

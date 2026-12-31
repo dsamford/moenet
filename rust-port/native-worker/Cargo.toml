@@ -1,0 +1,22 @@
+[package]
+name = "moenet-native"
+version = "0.1.0"
+edition = "2021"
+publish = false
+license = "MIT"
+
+[dependencies]
+moenet-reference = { path = "..", features = ["mapped", "parallel", "simd"] }
+libloading = "=0.8.9"
+serde = {version="=1.0.228", features=["derive"]}
+serde_json = "=1.0.149"
+sha2 = "=0.10.9"
+
+[target.'cfg(unix)'.dependencies]
+libc = "=0.2.192"
+
+[lints.rust]
+unsafe_op_in_unsafe_fn = "deny"
+
+[profile.release]
+overflow-checks = true

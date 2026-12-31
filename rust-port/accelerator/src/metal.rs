@@ -1,0 +1,482 @@
+//! Apple Silicon GPU command encoding. The system Objective-C runtime and
+//! Metal framework are the only native interfaces. All Objective-C return
+//! types here are for 64-bit Darwin. No CPU or discrete GPU substitution.
+use super::{Driver, Launch, BYTES, QUEUE, WORDS};
+use std::{
+    collections::BTreeMap,
+    ffi::{c_char, c_void, CStr, CString},
+    ops::Range,
+    ptr::null_mut,
+};
+
+type Id = *mut c_void;
+type Result<T> = std::result::Result<T, String>;
+#[cfg(target_arch = "aarch64")]
+type ObjcBool = bool;
+#[cfg(not(target_arch = "aarch64"))]
+type ObjcBool = i8;
+
+#[link(name = "Metal", kind = "framework")]
+extern "C" {
+    fn MTLCopyAllDevices() -> Id;
+}
+#[link(name = "Foundation", kind = "framework")]
+extern "C" {}
+#[link(name = "objc")]
+extern "C" {
+    fn objc_getClass(s: *const c_char) -> Id;
+    fn sel_registerName(s: *const c_char) -> Id;
+    fn objc_msgSend();
+}
+
+#[derive(Clone, Copy)]
+#[repr(C)]
+struct Size(usize, usize, usize); // MTLSize
+
+#[repr(C)]
+struct Version(isize, isize, isize); // NSOperatingSystemVersion
+
+const MATRIX_PROJECT: &str = "matrix_project";
+type Matrix = (&'static str, u32, u32);
+
+// objc_msgSend must be called with the *exact* fixed method signature,
+// especially for the two MTLSize structs on arm64. All selectors are
+// static. Each invocation below requires an unsafe block at the call site.
+macro_rules! msg {
+    ($object:expr, $selector:literal $(, $arg:expr => $ty:ty)* ; $ret:ty) => {{
+        let method:unsafe extern "C" fn(Id,Id $(,$ty)*)->$ret=
+            std::mem::transmute(objc_msgSend as unsafe extern "C" fn());
+        method($object, sel_registerName(concat!($selector,"\0").as_ptr().cast()), $($arg,)*)
+    }}
+}
+
+fn require(id: Id, what: &str) -> Result<Id> {
+    if id.is_null() {
+        Err(format!("Metal returned no {what}"))
+    } else {
+        Ok(id)
+    }
+}
+
+struct Pool(Id);
+impl Pool {
+    fn new() -> Result<Self> {
+        // SAFETY: Foundation is linked. This pool is drained on its creator thread.
+        let obj = unsafe { msg!(objc_getClass(c"NSAutoreleasePool".as_ptr()),"new";Id) };
+        Ok(Self(require(obj, "autorelease pool")?))
+    }
+}
+impl Drop for Pool {
+    fn drop(&mut self) {
+        // SAFETY: matching new. Draining also releases the pool.
+        unsafe { msg!(self.0,"drain";()) }
+    }
+}
+
+// Only copy/new method results enter this type. Other references (command
+// buffer, encoder, NSString) remain local to the active autorelease pool.
+struct Owned(Id);
+impl Owned {
+    fn take(id: Id, name: &str) -> Result<Self> {
+        Ok(Self(require(id, name)?))
+    }
+}
+impl Drop for Owned {
+    fn drop(&mut self) {
+        // SAFETY: the object is still owned and is released exactly once.
+        unsafe { msg!(self.0,"release";()) }
+    }
+}
+
+fn string(value: &str) -> Result<Id> {
+    let bytes = CString::new(value).map_err(|_| "embedded NUL")?;
+    // SAFETY: NSString copies the UTF-8 bytes before returning.
+    let s = unsafe {
+        msg!(objc_getClass(c"NSString".as_ptr()),"stringWithUTF8String:",bytes.as_ptr()=>*const c_char;Id)
+    };
+    require(s, "NSString")
+}
+
+unsafe fn text(s: Id) -> String {
+    // SAFETY: caller supplies an NSString (possibly nil) in a live pool.
+    let bytes = unsafe { msg!(s,"UTF8String";*const c_char) };
+    if bytes.is_null() {
+        String::new()
+    } else {
+        unsafe { CStr::from_ptr(bytes) }
+            .to_string_lossy()
+            .into_owned()
+    }
+}
+
+unsafe fn failure(error: Id, what: &str) -> String {
+    // SAFETY: the out parameter or command error is an NSError or nil.
+    let detail = unsafe { text(msg!(error,"localizedDescription";Id)) };
+    format!("{what} failed. {detail}")
+}
+
+struct Device {
+    _devices: Owned,
+    raw: Id,
+    queue: Owned,
+    library: Owned,
+    apple10: bool,
+    name: String,
+    limit: usize,
+}
+
+impl Device {
+    fn open(index: usize, source: &str) -> Result<Self> {
+        // SAFETY: Metal returns a retained NSArray. It keeps the device alive
+        // for the lifetime of this object. Device index 0 is the first unified
+        // Apple9+ device in enumeration order, following the native fork.
+        unsafe {
+            let devices = Owned::take(MTLCopyAllDevices(), "device list")?;
+            let mut found = null_mut();
+            let mut ordinal = 0;
+            for i in 0..msg!(devices.0,"count";usize) {
+                let d = msg!(devices.0,"objectAtIndex:",i=>usize;Id);
+                if msg!(d,"hasUnifiedMemory";ObjcBool) != ObjcBool::default()
+                    && msg!(d,"supportsFamily:",1009=>usize;ObjcBool) != ObjcBool::default()
+                {
+                    if ordinal != index {
+                        ordinal += 1;
+                        continue;
+                    }
+                    found = d;
+                    break;
+                }
+            }
+            let raw = require(found, "requested unified Apple9+ device")?;
+            let name = text(msg!(raw,"name";Id));
+            let apple10 = msg!(raw,"supportsFamily:",1010=>usize;ObjcBool) != ObjcBool::default();
+            eprintln!("GPU {name}, Apple10+={apple10}, SIMD-group width 32 required");
+            let queue = Owned::take(msg!(raw,"newCommandQueue";Id), "command queue")?;
+            let library = Self::compile(raw, source, false)?;
+            Ok(Self {
+                _devices: devices,
+                raw,
+                queue,
+                library,
+                apple10,
+                name,
+                limit: msg!(raw,"maxBufferLength";usize).saturating_sub(2 * FENCE),
+            })
+        }
+    }
+
+    unsafe fn compile(raw: Id, source: &str, metal4: bool) -> Result<Owned> {
+        // SAFETY: caller provides the retained Metal device in a live pool.
+        // macOS 26 introduced MTLLanguageVersion4_0. INT8 TensorOps support
+        // arrived in 26.4 (developer.apple.com/videos/play/tech-talks/111432).
+        unsafe {
+            let options = Owned::take(
+                msg!(objc_getClass(c"MTLCompileOptions".as_ptr()),"new";Id),
+                "compile options",
+            )?;
+            // Compatibility API also selects safe math and precise library
+            // functions on systems with the newer mathMode properties.
+            msg!(options.0,"setFastMathEnabled:",ObjcBool::default()=>ObjcBool;());
+            if metal4 {
+                let info = msg!(objc_getClass(c"NSProcessInfo".as_ptr()),"processInfo";Id);
+                if msg!(info,"isOperatingSystemAtLeastVersion:",Version(26,4,0)=>Version;ObjcBool)
+                    == ObjcBool::default()
+                {
+                    return Err("Apple10 INT8 tensor operations require macOS 26.4".into());
+                }
+                msg!(options.0,"setLanguageVersion:",4usize<<16=>usize;());
+            }
+            let src = string(source)?;
+            let mut error = null_mut();
+            let lib = msg!(raw,"newLibraryWithSource:options:error:",src=>Id,options.0=>Id,&mut error=>*mut Id;Id);
+            if lib.is_null() {
+                return Err(failure(error, "MSL compilation"));
+            }
+            Ok(Owned(lib))
+        }
+    }
+
+    fn pipeline(&self, library: &Owned, name: &str) -> Result<(Owned, usize)> {
+        // SAFETY: source is the embedded library, compiled for this device.
+        unsafe {
+            let function = Owned::take(
+                msg!(library.0,"newFunctionWithName:",string(name)?=>Id;Id),
+                name,
+            )?;
+            let mut error = null_mut();
+            let ptr = msg!(self.raw,"newComputePipelineStateWithFunction:error:",function.0=>Id,&mut error=>*mut Id;Id);
+            if ptr.is_null() {
+                return Err(failure(error, name));
+            }
+            let p = Owned(ptr);
+            if msg!(ptr,"threadExecutionWidth";usize) != 32
+                || msg!(ptr,"maxTotalThreadsPerThreadgroup";usize) < 32
+            {
+                return Err(format!("unsupported SIMD-group geometry for {name}"));
+            }
+            Ok((p, msg!(ptr,"maxTotalThreadsPerThreadgroup";usize)))
+        }
+    }
+
+    fn matrix_pipeline(&self, source: &str) -> Result<(Matrix, (Owned, usize))> {
+        // Preserve the fork's second native tile when MPP rejects height 8.
+        // A failed tensor request never silently runs the direct kernels.
+        match self.matrix_tile(source, 8) {
+            Err(reason) if self.apple10 => {
+                eprintln!("Metal MPP 8-row pipeline unavailable: {reason}");
+                self.matrix_tile(source, 16)
+            }
+            result => result,
+        }
+    }
+
+    fn matrix_tile(&self, source: &str, rows: u32) -> Result<(Matrix, (Owned, usize))> {
+        let (family, info) = if self.apple10 {
+            (10, ("tensor-int8", 64, 32))
+        } else {
+            (9, ("simdgroup-f32", 64, 128))
+        };
+        // Compile the optional path separately to keep the direct kernels
+        // available if a host lacks MPP headers or rejects a tile geometry.
+        // The returned pipeline owns its executable after compilation.
+        let source = format!(
+            "#define MOENET_APPLE_MATRIX {family}\n#define MOENET_MPP_ROWS {rows}\n{source}"
+        );
+        // SAFETY: the retained raw device is valid in Host::open's pool.
+        let library = unsafe { Self::compile(self.raw, &source, self.apple10)? };
+        let pipeline = self.pipeline(&library, MATRIX_PROJECT)?;
+        if pipeline.1 < info.2 as usize {
+            return Err(format!("Metal {} needs {} threads", info.0, info.2));
+        }
+        if self.apple10 {
+            eprintln!("Metal MPP tile={rows}x64x32 active_rows=8");
+        }
+        Ok((info, pipeline))
+    }
+
+    fn admit(&self, bytes: usize) -> Result<()> {
+        // SAFETY: NSUInteger and uint64_t use the same ABI on Apple Silicon.
+        let (used, cap) = unsafe {
+            (
+                msg!(self.raw,"currentAllocatedSize";usize),
+                msg!(self.raw,"recommendedMaxWorkingSetSize";usize),
+            )
+        };
+        if bytes > self.limit || bytes.saturating_add(2 * FENCE) > cap.saturating_sub(used) {
+            return Err(
+                "Metal allocation exceeds the buffer limit or recommended working set".into(),
+            );
+        }
+        Ok(())
+    }
+}
+const FENCE: usize = 256;
+const CANARY: u8 = 0xa5;
+struct Buffer {
+    raw: Owned,
+    bytes: usize,
+    ptr: *mut u8,
+}
+impl Buffer {
+    fn new(d: &Device, bytes: usize) -> Result<Self> {
+        let len = bytes + 2 * FENCE;
+        // SAFETY: all shapes are bounded at input. Storage mode 0 is shared
+        // and tracked. Initialize host-readable bytes before creating slices.
+        unsafe {
+            let raw = Owned::take(
+                msg!(d.raw,"newBufferWithLength:options:",len=>usize,0=>usize;Id),
+                "shared buffer",
+            )?;
+            let ptr = require(msg!(raw.0,"contents";Id), "buffer contents")?.cast::<u8>();
+            ptr.write_bytes(CANARY, FENCE);
+            ptr.add(FENCE).write_bytes(0, bytes);
+            ptr.add(bytes + FENCE).write_bytes(CANARY, FENCE);
+            Ok(Self { raw, bytes, ptr })
+        }
+    }
+    fn data(&mut self) -> &mut [u8] {
+        // SAFETY: Buffer::new initializes the allocation. This borrow
+        // cannot outlive it, and CPU access happens only between commands.
+        unsafe { std::slice::from_raw_parts_mut(self.ptr.add(FENCE), self.bytes) }
+    }
+    fn check(&self) -> Result<()> {
+        for at in [0, FENCE + self.bytes] {
+            // SAFETY: both initialized guards are inside the allocation.
+            let guard = unsafe { std::slice::from_raw_parts(self.ptr.add(at), FENCE) };
+            if !guard.iter().all(|&b| b == CANARY) {
+                return Err("Metal buffer guard changed".into());
+            }
+        }
+        Ok(())
+    }
+}
+
+struct Dispatch {
+    entry: usize,
+    arena: usize,
+    weights: usize,
+    groups: usize,
+    threads: usize,
+    params: [u32; WORDS],
+}
+
+pub(super) struct Host {
+    device: Device,
+    matrix: Option<Matrix>,
+    index: BTreeMap<String, usize>,
+    entries: Vec<(Owned, usize)>,
+    buffers: Vec<Buffer>,
+    pending: Vec<Dispatch>,
+}
+
+impl Host {
+    pub(super) fn open(index: usize, source: &[u8]) -> Result<Self> {
+        let _pool = Pool::new()?;
+        let source = std::str::from_utf8(source).map_err(|_| "invalid MSL text")?;
+        let mut host = Self {
+            device: Device::open(index, source)?,
+            matrix: None,
+            index: BTreeMap::new(),
+            entries: vec![],
+            buffers: vec![],
+            pending: Vec::with_capacity(QUEUE),
+        };
+        match host.device.matrix_pipeline(source) {
+            Ok((info, pipeline)) => {
+                host.matrix = Some(info);
+                host.index.insert(MATRIX_PROJECT.into(), 0);
+                host.entries.push(pipeline);
+                eprintln!(
+                    "Metal matrix available: {} columns={} threads={}",
+                    info.0, info.1, info.2
+                );
+            }
+            Err(reason) => eprintln!("Metal matrix unavailable: {reason}"),
+        }
+        Ok(host)
+    }
+
+    fn entry(&mut self, name: &str) -> Result<usize> {
+        if let Some(&i) = self.index.get(name) {
+            return Ok(i);
+        }
+        let _pool = Pool::new()?;
+        let i = self.entries.len();
+        self.entries
+            .push(self.device.pipeline(&self.device.library, name)?);
+        self.index.insert(name.to_string(), i);
+        Ok(i)
+    }
+}
+
+impl Driver for Host {
+    fn name(&self) -> &str {
+        &self.device.name
+    }
+    fn matrix_info(&self) -> Option<Matrix> {
+        self.matrix
+    }
+    fn max_allocation(&self) -> usize {
+        self.device.limit
+    }
+    fn allocate(&mut self, bytes: usize, _clear: bool) -> Result<()> {
+        let _pool = Pool::new()?;
+        self.device.admit(bytes)?;
+        self.buffers.push(Buffer::new(&self.device, bytes)?);
+        Ok(())
+    }
+    fn write(&mut self, id: usize, region: Range<usize>, data: &[u8]) -> Result<()> {
+        self.finish()?;
+        self.buffers[id].data()[region].copy_from_slice(data);
+        Ok(())
+    }
+    fn read(&mut self, id: usize, region: Range<usize>, dst: &mut [u8]) -> Result<()> {
+        self.finish()?;
+        dst.copy_from_slice(&self.buffers[id].data()[region]);
+        Ok(())
+    }
+    fn enqueue(&mut self, call: Launch<'_>) -> Result<()> {
+        if call.name == MATRIX_PROJECT {
+            let (_, columns, threads) = self.matrix.ok_or("Metal matrix unavailable")?;
+            let p = call.params;
+            let batches = if p[8] == 0 { p[13].div_ceil(8) } else { p[13] };
+            if call.threads != threads
+                || !matches!(p[7], 8 | 39)
+                || p[4] == 0
+                || !p[4].is_multiple_of(32)
+                || p[5] == 0
+                || p[6] < p[5]
+                || p[8] > 2
+                || p[10] >= p[11]
+                || !(1..=160).contains(&p[13])
+                || p[5].div_ceil(columns).checked_mul(batches) != Some(call.groups)
+            {
+                return Err("invalid native Metal matrix geometry".into());
+            }
+        }
+        if self.pending.len() == QUEUE {
+            self.finish()?
+        }
+        let i = self.entry(call.name)?;
+        let threads = call.threads as usize;
+        let limit = self.entries[i].1;
+        if limit < threads {
+            return Err(format!(
+                "Metal {} needs {threads} threads, compiled limit {limit}",
+                call.name
+            ));
+        }
+        self.pending.push(Dispatch {
+            entry: i,
+            arena: call.arena,
+            weights: call.weights,
+            threads,
+            groups: call.groups as usize,
+            params: *call.params,
+        });
+        Ok(())
+    }
+    fn finish(&mut self) -> Result<()> {
+        if self.pending.is_empty() {
+            return Ok(());
+        }
+        let _pool = Pool::new()?;
+        // SAFETY: all referenced buffers, pipeline states and 128-byte
+        // argument records stay live through completion. One serial encoder
+        // preserves data dependencies, including writes within the arena.
+        // No command is left running when control returns to Rust.
+        unsafe {
+            let cmd = require(
+                msg!(self.device.queue.0,"commandBuffer";Id),
+                "command buffer",
+            )?;
+            let enc = require(msg!(cmd,"computeCommandEncoder";Id), "compute encoder")?;
+            let mut previous = None;
+            for item in &self.pending {
+                if previous != Some(item.entry) {
+                    let pipeline = self.entries[item.entry].0 .0;
+                    msg!(enc,"setComputePipelineState:",pipeline=>Id;());
+                    previous = Some(item.entry);
+                }
+                for (i, id) in [item.arena, item.weights].into_iter().enumerate() {
+                    let buf = self.buffers[id].raw.0;
+                    msg!(enc,"setBuffer:offset:atIndex:",buf=>Id,FENCE=>usize,i=>usize;());
+                }
+                msg!(enc,"setBytes:length:atIndex:",item.params.as_ptr()=>*const u32,BYTES=>usize,2=>usize;());
+                msg!(enc,"dispatchThreadgroups:threadsPerThreadgroup:",Size(item.groups,1,1)=>Size,Size(item.threads,1,1)=>Size;());
+            }
+            msg!(enc,"endEncoding";());
+            msg!(cmd,"commit";());
+            msg!(cmd,"waitUntilCompleted";());
+            let error = msg!(cmd,"error";Id);
+            if msg!(cmd,"status";usize) != 4 || !error.is_null() {
+                return Err(failure(error, "Metal command"));
+            }
+        }
+        self.pending.clear();
+        for b in &self.buffers {
+            b.check()?
+        }
+        Ok(())
+    }
+}
