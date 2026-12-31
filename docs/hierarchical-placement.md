@@ -45,6 +45,8 @@ An ordinary Nano session can apply new costs between requests. An elastic Nano p
 
 Nano applies the first worthwhile balance change immediately. Repeated changes solely for balance wait 2, 4, 8 and then 16 request boundaries. A review marked `balance-cooldown` keeps the loaded layout. Probes and validation continue during the wait. Memory pressure, revised limits, invalid placements, return-mode changes and membership changes bypass the wait. A mandatory reload, 16 quiet reviews or a new session reset the backoff.
 
+For elastic Nano, selecting a different subset of the same physical offer for speed also counts as a balance change. The previous placement must still pass the current memory and cost checks before it can stay loaded. The worker list and omitted-card report continue to describe the loaded subset during a wait.
+
 ### HIP helper queues
 
 Flash exact placement uses planner version 4. Every worker must confirm the same version on refresh. If any worker uses an older planner, the coordinator falls back to compatible automatic placement. A fixed expert map requires all workers to agree before assignment.

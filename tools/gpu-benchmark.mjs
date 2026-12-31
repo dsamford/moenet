@@ -84,12 +84,13 @@ export function reviewInventory(options,pool,trial) {
   const {devices}=options;
   const from=pool.plan.layerCounts,to=trial.plan.layerCounts;
   let reason='keep';
-  if(trial.changed) reason='membership';
+  if(trial.changed&&!trial.sameOffer) reason='membership';
   else if(trial.moved) {
     const live=pool.active.map((d,i)=>i?devices.find((c,j)=>j&&c.id===d.id):devices[0]);
-    if(live.some((c,i)=>c.vramLimitBytes!==pool.active[i].vramLimitBytes)) reason='limits';
+    if(live.some((c,i)=>c.vramLimitBytes!==pool.active[i].vramLimitBytes)||
+       trial.sameOffer&&devices.some((c,i)=>c.vramLimitBytes!==pool.inventory[i].vramLimitBytes)) reason='limits';
     else if(live.some(c=>c.freeBytes<margin)) reason='memory-pressure';
-    else if(!repriceNanoLayout({...options,devices:trial.active},trial.plan,pool.plan)) reason='invalid-placement';
+    else if(!trial.retainable) reason='invalid-placement';
     else reason='balance';
   }
   return {from,to,reload:trial.moved,reason,freeBytes:devices.map(d=>d.freeBytes)};

@@ -82,6 +82,40 @@ test('only a balance reload is delayed, and the wait belongs to one session',()=
   assert.equal(gate.review(balance).cooldownRequests,2);
 });
 
+test('the same elastic inventory cannot bypass cooldown by alternately selecting or omitting a slow card',()=>{
+  const expensive=[1,1,1,20],useful=[1,1,1,1],gate=new BalanceCooldown();
+  let pool=planInventory(snapshot(expensive));
+  const reloads=[];
+  for(let i=0;i<40;i++) {
+    const rates=i%2?expensive:useful;
+    const probe=snapshot(rates);
+    for(const d of probe.devices)
+      d.freeBytes-=pool.active.find(c=>c.pci===d.pci)?.estimatedVramBytes??0;
+    const trial=planInventory(probe,pool,true);
+    assert.equal(trial.active.length,i%2?3:4);
+    const decision=gate.review(reviewInventory(probe,pool,trial));
+    if(!decision.reload) continue;
+    assert.equal(decision.reason,'balance');
+    pool=planInventory(snapshot(rates),pool);
+    reloads.push(i);
+  }
+  assert.deepEqual(reloads,[0,3,8,17,34]);
+});
+
+test('a physical addition and a change to the limit on an omitted card bypass the wait',()=>{
+  const pool=planInventory(snapshot([1,1,1,20]));
+  assert.equal(pool.active.length,3);
+  for(const [reason,rates] of [['membership',[1,1,1,1,1]],['limits',[1,1,1,1]]]) {
+    const probe=snapshot(rates);
+    if(reason==='limits') probe.devices.at(-1).vramLimitBytes=40*GiB;
+    const gate=new BalanceCooldown();
+    gate.review(balance);
+    const decision=gate.review(reviewInventory(probe,pool,planInventory(probe,pool,true)));
+    assert.equal(decision.reload,true);
+    assert.equal(decision.reason,reason);
+  }
+});
+
 test('live pool probes distinguish pressure, a revised limit and a physical replacement from timing changes',()=>{
   for(const [reason,patch] of [
     ['memory-pressure',{freeBytes:1}],

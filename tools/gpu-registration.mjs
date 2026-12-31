@@ -1452,6 +1452,7 @@ export async function startServer(opts,{modelRoot=join(home,'models','phase0'),s
             review.reason='return-mode';
           }
           review=cooldown.review(review);
+          if(elastic&&review.reason==='balance-cooldown') current.omitted=pool.plan.omitted;
           await put(socket,{reload:review.reload});
           review.probeMs=performance.now()-start;
           current.review=channel.review=review;
