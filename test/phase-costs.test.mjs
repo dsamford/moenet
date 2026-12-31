@@ -123,6 +123,32 @@ test('Flash phase-only assignments replay on the worker and price the final bloc
   assert.equal(plan.expertServiceMs.at(-1),plan.expertPrefillMs.at(-1));
 });
 
+test('Nano full-return measurements cannot price unmeasured head work as free',()=>{
+  const h=phaseHistory(),sites=sitesFor('nano',5),s=scope('nano');
+  const run=sample('nano',archived[0]);
+  const last=run.devices.at(-1);
+  run.returnMode='full';
+  last.tail=false;
+  // Exact millisecond rates avoid any rounding of the per-layer control.
+  last.generation[0].serviceMs=last.layers;
+  last.prefill[0].serviceMs=2*last.layers;
+  for(let i=0;i<2;i++) h.record(s,sites,run);
+  assert.ok(h.prices(s,sites,{head:false}));
+  assert.equal(h.prices(s,sites,{head:true}),undefined);
+  run.returnMode='head';
+  last.tail=true;
+  // A measured zero residual is valid. Both phases need evidence.
+  last.generation[0].serviceMs+=1;
+  last.prefill[0].batches=2;
+  for(let i=0;i<2;i++) h.record(s,sites,run);
+  assert.equal(h.prices(s,sites,{head:true}),undefined);
+  last.prefill[0].batches=32;
+  for(let i=0;i<2;i++) h.record(s,sites,run);
+  const card=h.prices(s,sites,{head:true}).cards.at(-1);
+  assert.equal(card.us.at(-1)-card.us[0],1000);
+  assert.equal(card.prefillUs.at(-1),card.prefillUs[0]);
+});
+
 test('volatile or split-contaminated measurements never calibrate a whole layer',()=>{
   const s=scope('nano'),sites=sitesFor('nano',5);
   for(const alter of [

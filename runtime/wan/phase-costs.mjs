@@ -100,7 +100,7 @@ export function phaseHistory() {
       if(stable) {
         const layerUs=Math.round((prev.layerUs+row.layerUs)/2);
         if(!row.tail) next.plain=layerUs/1000;
-        next.confirmed={layerUs,tailUs:row.tail?Math.round((prev.tailUs+row.tailUs)/2):old?.confirmed?.tailUs??0};
+        next.confirmed={layerUs,tailUs:row.tail?Math.round((prev.tailUs+row.tailUs)/2):old?.confirmed?.tailUs};
       }
       recent.delete(k);
       recent.set(k,next);
@@ -117,6 +117,11 @@ export function phaseHistory() {
       if(!gen||!prompt) return;
       roster.push({d,site,tail,gen,prompt});
     }
+    // In full-return sessions the decoder ran the final blocks. Keep
+    // ordinary pricing for head return until both widths have observed
+    // those blocks on a worker. A measured zero is still evidence.
+    if(head&&roster.some(c=>c.tail)&&['gen','prompt'].some(phase=>
+      !roster.some(r=>r[phase].tailUs!==undefined))) return;
     // The cut can make another GPU the terminal stage. Don't reward
     // an unobserved terminal just because it didn't run the final blocks
     // in the calibration requests. Transfer only the fixed term, scaling
@@ -124,8 +129,8 @@ export function phaseHistory() {
     const carry=(card,phase)=>{
       const point=card[phase];
       if(!head||!card.tail) return 0;
-      if(point.tailUs) return point.tailUs;
-      const sources=roster.filter(r=>r[phase].tailUs>0);
+      if(point.tailUs!==undefined) return point.tailUs;
+      const sources=roster.filter(r=>r[phase].tailUs!==undefined);
       const peers=sources.filter(r=>r.site===card.site&&r.d.worker.backend===card.d.worker.backend&&
         r.d.worker.arch===card.d.worker.arch&&r.d.worker.path===card.d.worker.path);
       if(peers.length) return Math.round(median(peers.map(r=>r[phase].tailUs)));
