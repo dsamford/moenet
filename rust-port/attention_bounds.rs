@@ -377,4 +377,18 @@ pub proof fn rnn_value_suffix(rows:int,heads:int,row:int,step:int,unit:int)
     flatten(row,rows,4*(heads*128)+step*(heads*64)+unit,heads*704);
 }
 
+/// rnn_update_eight runs heads*4 groups of two warps. Every state row and
+/// element has one owner: eight rows a warp, 32 lanes by four registers.
+pub proof fn rnn_eight_owner(heads:int,head:int,value:int,d:int)
+    requires heads==24 || heads==40, 0<=head<heads, 0<=value<64, 0<=d<128,
+    ensures ({
+        let unit=head*64+value;
+        let warp=unit/8;
+        let word=warp*1024+(unit%8)*128+(d/32)*32+d%32;
+        &&& 0<=warp/2<heads*4 && warp/8==head && warp*8+unit%8==unit
+        &&& 0<=d/32<4 && word==unit*128+d && word<heads*64*128
+    }),
+{
+}
+
 }

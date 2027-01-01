@@ -5,8 +5,9 @@
 use std::sync::OnceLock;
 
 pub(crate) const ATTENTION: u8 = 1;
-const ALL: u8 = ATTENTION;
-const NAMES: [(&str, u8); 1] = [("attention", ATTENTION)];
+pub(crate) const RECURRENT: u8 = 2;
+const ALL: u8 = ATTENTION | RECURRENT;
+const NAMES: [(&str, u8); 2] = [("attention", ATTENTION), ("recurrent", RECURRENT)];
 
 fn parse(value: &str) -> Option<u8> {
     match value {

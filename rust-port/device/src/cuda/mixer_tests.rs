@@ -105,6 +105,40 @@ fn attention(q: &mut Queue, heads: u32, pos: u32, rows: u32) -> Result<()> {
     })
 }
 
+fn recurrent(q: &mut Queue, h: u32, rows: u32, pos: u32, slots: u32) -> Result<()> {
+    let cols = rows + slots + 3;
+    let mut p = [0u32; 17];
+    p[1] = rows * h * 772;
+    p[2] = p[1] + cols * h * 704;
+    p[3] = p[2] + slots * h * 64 * 128;
+    p[4] = p[3] + rows * h * 704;
+    p[5] = p[4] + rows * h * 64;
+    p[6] = p[5] + rows * h * 64;
+    p[7] = p[6] + h * 704 * 4;
+    p[8] = p[7] + h;
+    p[9] = p[8] + h;
+    p[10..].copy_from_slice(&[h, rows, pos, cols, slots, h * 772, 0]);
+    let words = p[9] + h * 64;
+    let input = inputs(words, words);
+    compare(&format!("recurrence {h} {rows}"), |wide| {
+        q.write(0, &input)?;
+        q.launch("rnn_conv", (rows * h * 704).div_ceil(256), &p)?;
+        if wide || rows > 16 {
+            q.launch("rnn_prepare", rows * h / 2, &p)?;
+        }
+        if wide {
+            q.gpu
+                .launch("rnn_update_eight", [h * 4, 1, 1], 64, &q.buffers, &p)?;
+        } else {
+            q.launch("rnn_update", h * 8, &p)?;
+        }
+        // Every state slot, then the gated readout.
+        let mut bits = q.read(p[2], p[3] - p[2])?;
+        bits.extend(q.read(p[4], p[5] - p[4])?);
+        Ok(bits)
+    })
+}
+
 #[test]
 #[ignore = "requires an available CUDA GPU"]
 fn cuda_wide_mixer_kernels() -> Result<()> {
@@ -128,6 +162,14 @@ fn cuda_wide_mixer_kernels() -> Result<()> {
         (32, 4088, 9),
     ] {
         attention(&mut q, heads, pos, rows)?;
+    }
+    for (heads, rows, pos, slots) in [
+        (24, 1, 7, 1),
+        (24, 16, 7, 8),
+        (40, 17, 31, 8),
+        (24, 130, 3, 8),
+    ] {
+        recurrent(&mut q, heads, rows, pos, slots)?;
     }
     q.gpu.finish()
 }

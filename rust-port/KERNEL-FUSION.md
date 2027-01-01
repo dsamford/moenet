@@ -54,6 +54,7 @@ Independent of fusion, `MOENET_CUDA_KERNELS` selects the mixer kernels of an NVI
 | Name | Kernels | What one 32-lane warp holds |
 |---|---|---|
 | `attention` | [attn_score_eight, attn_value_sixteen, attn_gather_eight](device/src/attention_wide.rs) | Eight query heads for 64 keys. Values: 16 heads per thread. |
+| `recurrent` | [rnn_update_eight](device/src/recurrent_wide.rs), after `rnn_prepare` at every width | Eight state rows of one head. Sums take nine lane exchanges for eight rows instead of 40. |
 
 On a reserved card, `cuda::mixer_tests::cuda_wide_mixer_kernels` compares both sets, including every untouched word around the live scores and partial values.
 

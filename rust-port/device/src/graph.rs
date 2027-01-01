@@ -548,11 +548,19 @@ impl Engine {
         ];
         self.op("rnn_conv", (rows * h * 704).div_ceil(256), &p)?;
         let paired = self.gpu.gfx1201(r9700::RECURRENT);
-        if paired || rows > 16 {
+        #[cfg(feature = "cuda")]
+        let eight = matches!(&self.gpu, Gpu::Cuda(_))
+            && crate::cuda::kernels::selected(crate::cuda::kernels::RECURRENT);
+        #[cfg(not(feature = "cuda"))]
+        let eight = false;
+        if paired || eight || rows > 16 {
             self.op("rnn_prepare", rows * h / 2, &p)?;
         }
         if paired {
             self.op("amd_rnn_update", h * 4, &p)?;
+        } else if eight {
+            // Two warps a group, so that even 24 heads spread over the card.
+            self.launch("rnn_update_eight", h * 4, 64, self.dummy, &p)?;
         } else {
             self.op("rnn_update", h * 8, &p)?;
         }
