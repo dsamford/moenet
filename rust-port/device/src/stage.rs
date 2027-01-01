@@ -287,8 +287,8 @@ struct Layer {
     joined: Option<(Matrix, usize)>,
     /// All later mixer products, if their weights are BF16, as one matrix.
     joined_rest: Option<Matrix>,
-    /// The largest column norm of a router with BF16 weights, as bits.
-    gate: Option<u32>,
+    /// A router with BF16 weights, followed by the norms of its columns.
+    gate: bool,
 }
 /// Recurrent mixer products in the order of their columns in a mixed row.
 const RECURRENT_MIXER: [&str; 6] = [
@@ -475,7 +475,7 @@ fn layout_sized(
             matrices: BTreeMap::new(),
             joined: None,
             joined_rest: None,
-            gate: None,
+            gate: false,
         });
     }
     Ok(Layout {
@@ -694,8 +694,8 @@ fn gather(
 }
 
 #[cfg(test)]
-pub(crate) fn router_norm(short: &[u8], k: usize) -> u32 {
-    gate::narrow(30, short, k).unwrap().1
+pub(crate) fn router_weights(short: &[u8], k: usize) -> Vec<u8> {
+    gate::narrow(30, short, k).unwrap()
 }
 
 /// Encoded rows as the kernels read them. Only the repeated scale is new, no
@@ -1077,9 +1077,9 @@ impl Segment {
                 }
                 let (mut kind, mut data) = device_rows(&weight)?;
                 if t.name == "ffn_gate_inp.weight" && engines[0].selects(&t) {
-                    if let Some((narrow, norm)) = gate::narrow(kind, &data, t.k) {
-                        layer.gate = Some(norm);
-                        (kind, data) = (30, std::borrow::Cow::Owned(narrow.into_owned()));
+                    if let Some(narrow) = gate::narrow(kind, &data, t.k) {
+                        layer.gate = true;
+                        (kind, data) = (30, Cow::Owned(narrow));
                     }
                 }
                 let data = &data[..];

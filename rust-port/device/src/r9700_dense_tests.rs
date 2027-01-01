@@ -584,8 +584,20 @@ fn gfx1201_gate_choice() -> Result<()> {
         for (from, to) in [(3usize, 400usize), (77, 78), (500, 1)] {
             short.copy_within(from * size..(from + 1) * size, to * size);
         }
-        let norm = crate::stage::router_norm(&short, k as usize);
         drop(wide);
+        // Row 6 is the worst case of expert 9: every rounding loss has the
+        // sign of its weight. The first launch gives 0, the sum is about 1.5.
+        let odd = |j: usize| j % 3 == 1 || j % 6 == 5;
+        for (j, v) in short[9 * size..10 * size]
+            .as_chunks_mut::<2>()
+            .0
+            .iter_mut()
+            .enumerate()
+        {
+            let m: f32 = if odd(j) { -0.1875 } else { 0.1875 };
+            v.copy_from_slice(&m.to_le_bytes()[2..]);
+        }
+        let short = crate::stage::router_weights(&short, k as usize);
         let gate = gpu.alloc_weight(short.len())?;
         gpu.write(gate, 0, &short)?;
         let (input, bias) = (GUARD, GUARD + max * k + GUARD);
@@ -604,6 +616,15 @@ fn gfx1201_gate_choice() -> Result<()> {
             .enumerate()
         {
             let y = f32::from_le_bytes(*v) * if i < k as usize { 1e-20 } else { 1e6 };
+            *v = y.to_le_bytes();
+        }
+        for (j, v) in x[size * 12..size * 14]
+            .as_chunks_mut::<4>()
+            .0
+            .iter_mut()
+            .enumerate()
+        {
+            let y: f32 = if odd(j) { 1. - 0.0017 } else { 1.0035 };
             *v = y.to_le_bytes();
         }
         gpu.write(arena, input as usize * 4, &x)?;
@@ -628,17 +649,19 @@ fn gfx1201_gate_choice() -> Result<()> {
                     let clear = vec![0xff; max as usize * 2048];
                     gpu.write(arena, logits as usize * 4, &clear)?;
                     p[2] = ids;
-                    gpu.launch(
-                        "amd_gate_near",
-                        rows.div_ceil(64) * 8 + 1,
-                        256,
-                        arena,
-                        gate,
-                        &p,
-                    )?;
+                    let grid = (rows.div_ceil(64) * 8 + 1, 256);
+                    let mut actual = capture(&mut gpu, "amd_gate_near", grid, buffers, &p, out)?;
+                    // Without these two sums every expert would be computed.
+                    for row in 0..rows as usize {
+                        let at = (GUARD as usize + row * 10) * 4;
+                        for v in actual[at..at + 8].as_chunks::<4>().0 {
+                            assert!(f32::from_le_bytes(*v).is_finite(), "no bound in row {row}");
+                        }
+                    }
                     let mut q = [0; 32];
-                    q[..8].copy_from_slice(&[input, logits, ids, probs, k, bias, flash, norm]);
-                    let actual = capture(&mut gpu, "amd_gate_pick", (rows, 128), buffers, &q, out)?;
+                    q[..7].copy_from_slice(&[input, logits, ids, probs, k, bias, flash]);
+                    gpu.launch("amd_gate_pick", rows, 128, arena, gate, &q)?;
+                    gpu.read_output(arena, (ids - GUARD) as usize * 4, &mut actual)?;
                     let what = format!("K={k} bias={with_bias} flash={flash} rows={rows}");
                     exact(&reference, &actual, &what);
                 }
@@ -654,7 +677,7 @@ fn gfx1201_gate_timing() -> Result<()> {
     let mut gpu = device()?;
     let (k, max) = (3072u32, 2048u32);
     let (wide, short) = short_floats(512 * k, 17, 6.3e-12);
-    let norm = crate::stage::router_norm(&short, k as usize);
+    let short = crate::stage::router_weights(&short, k as usize);
     let old = gpu.alloc_weight(wide.len())?;
     gpu.write(old, 0, &wide)?;
     let new = gpu.alloc_weight(short.len())?;
@@ -676,7 +699,7 @@ fn gfx1201_gate_timing() -> Result<()> {
     let mut choice = [0; 32];
     choice[..4].copy_from_slice(&[logits, bias, ids, probs]);
     let mut pick = [0; 32];
-    pick[..8].copy_from_slice(&[0, logits, ids, probs, k, bias, 0, norm]);
+    pick[..6].copy_from_slice(&[0, logits, ids, probs, k, bias]);
     let full = super::r9700::unfilled;
     let quick = std::env::var_os("MOENET_TEST_QUICK").is_some();
     let sizes = [1u32, 4, 5, 16, 32, 64, 128, 256, 512, 1024, 2048];

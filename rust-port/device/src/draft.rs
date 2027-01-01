@@ -388,7 +388,7 @@ impl Session {
             matrices: BTreeMap::new(),
             joined: None,
             joined_rest: None,
-            gate: None,
+            gate: false,
         };
         let shapes = draft_weights::shapes(f)?;
         let mut sizes = vec![4 + 4 * scratch.words as u64; 1 + p.helpers.len()];

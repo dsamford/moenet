@@ -37,8 +37,9 @@ pub(crate) const MANY_ROWS: u32 = 64;
 // Products with BF16 weights in tiles, and the choice of the experts from
 // rounded sums with an error bound. Same bits, opt-in until qualified.
 pub(crate) const GATE: u32 = 1 << 21;
-/// The router takes that choice from this many rows.
-pub(crate) const GATE_ROWS: u32 = 1;
+/// The router takes that choice from this many rows. Two launches need
+/// longer than the earlier kernels below about 128 rows.
+pub(crate) const GATE_ROWS: u32 = 256;
 const ALL: u32 = EXPERTS | MATRIX | ATTENTION | INDEX | RECURRENT | ROUTER | DENSE | VOCAB | REUSE;
 
 #[cfg(any(feature = "hip", test))]

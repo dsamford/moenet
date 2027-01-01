@@ -243,7 +243,8 @@ static inline __attribute__((always_inline)) float4 gate_exact(
     return (float4)(mn_sum(acc.s0, tid, s), mn_sum(acc.s1, tid, s), mn_sum(acc.s2, tid, s), mn_sum(acc.s3, tid, s));
 }
 
-// [input, logits, ids, probabilities, K, bias, flash, largest column norm].
+// [input, logits, ids, probabilities, K, bias, flash]. The norms of the 512
+// columns follow their weights.
 // Four waves per row. The first one chooses, and there a lane holds experts
 // lane + 32 * i. All four compute the exact sums.
 MN_ENTRY void amd_gate_pick(__global uint *a, __global const uint *w, mn_parameters params) {
@@ -267,13 +268,13 @@ MN_ENTRY void amd_gate_pick(__global uint *a, __global const uint *w, mn_paramet
         // |w * dx| <= |w| * |dx| for the rounded input. The second part allows
         // every addition of both sums an error of 2^-23 of the largest sum.
         float lost = as_float(a[ids]), size = as_float(a[ids + 1u]);
-        float error = as_float(p[7]) * 1.001f * (MN_SQRT(lost) + ((float)(k) * 0x1p-23f + 0x1p-17f) * MN_SQRT(size));
+        float error = 1.001f * (MN_SQRT(lost) + ((float)(k) * 0x1p-23f + 0x1p-17f) * MN_SQRT(size));
 
         // Ten experts score at least `limit`, so the ten best do as well.
         float low[16], high[16];
 #pragma unroll
         for (uint i = 0u; i < 16u; ++i) {
-            float y = as_float(a[logits + tid + i * 32u]), lo = y - error, hi = y + error;
+            float y = as_float(a[logits + tid + i * 32u]), e = error * as_float(w[256u * k + tid + i * 32u]), lo = y - e, hi = y + e;
             float add = as_float(a[q[1] + tid + i * 32u]);
             if (q[4] == 0u) {
                 lo = resid_sigmoid(a, w, q, ordered, tid, gid, dim, lo) - 0x1p-20f;

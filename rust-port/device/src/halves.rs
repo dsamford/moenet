@@ -162,7 +162,7 @@ impl Twin {
                 vectors: layer.vectors.clone(),
                 matrices: BTreeMap::new(),
                 joined: None,
-                gate: None,
+                gate: false,
                 joined_rest: None,
             };
             let all = shapes(f, layer.block)?;

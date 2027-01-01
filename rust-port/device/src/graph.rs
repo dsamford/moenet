@@ -1283,8 +1283,7 @@ impl Engine {
         let v = &l.vectors;
         let mut q = ProjectionInput::new(s.q, rows);
         let gate = &l.matrices["ffn_gate_inp.weight"];
-        let norm = l.gate.filter(|_| rows >= r9700::GATE_ROWS);
-        if let (Some(norm), [bank]) = (norm, &gate.banks[..]) {
+        if let (true, [bank]) = (l.gate && rows >= r9700::GATE_ROWS, &gate.banks[..]) {
             let mut p = [0; 16];
             p[..3].copy_from_slice(&[s.q, s.logits, s.ids]);
             (p[4], p[13]) = (gate.k, rows);
@@ -1292,7 +1291,7 @@ impl Engine {
             self.launch("amd_gate_near", groups, 256, bank.buffer, &p)?;
             let bias = v["exp_probs_b.bias"];
             let flash = u32::from(d.decay_min < 0.);
-            let p = [s.q, s.logits, s.ids, s.probs, gate.k, bias, flash, norm];
+            let p = [s.q, s.logits, s.ids, s.probs, gate.k, bias, flash];
             self.launch("amd_gate_pick", rows, 128, bank.buffer, &p)?;
         } else {
             self.project_input(gate, &mut q, s.logits, gate.n, 0, false)?;

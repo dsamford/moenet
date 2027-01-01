@@ -242,10 +242,20 @@ fn native_grouped_blocks() -> Result<()> {
         max_rollback: 7,
         max_bytes: u64::MAX,
     };
+    let widths: Vec<usize> = match std::env::var("MOENET_BLOCK_WIDTHS") {
+        Ok(list) => list
+            .split(',')
+            .map(|n| {
+                n.parse()
+                    .map_err(|_| "invalid MOENET_BLOCK_WIDTHS".to_string())
+            })
+            .collect::<Result<_>>()?,
+        Err(_) => vec![512, 40, 16, 4, 1],
+    };
     let pool = moenet_reference::CpuPool::new(6)?;
     for id in 0..5 {
         let path = cache.join(format!("{id}.f32"));
-        let reference = match std::fs::read(&path) {
+        let mut reference: Vec<f32> = match std::fs::read(&path) {
             Ok(data) => data
                 .as_chunks()
                 .0
@@ -263,6 +273,8 @@ fn native_grouped_blocks() -> Result<()> {
                 out
             }
         };
+        // Rows never depend on later ones, so a longer text serves as well.
+        reference.truncate(x.len());
         if reference.len() != x.len() {
             return Err("reference outputs of another text".into());
         }
@@ -287,7 +299,7 @@ fn native_grouped_blocks() -> Result<()> {
             false,
             &mut BTreeSet::new(),
         )?;
-        for width in [512, 40, 16, 4, 1] {
+        for &width in &widths {
             let rows = if width == 1 { total.min(64) } else { total };
             if width > 2 * total {
                 continue;
