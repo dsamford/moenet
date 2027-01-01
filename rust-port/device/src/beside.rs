@@ -28,7 +28,13 @@ fn cost(name: &str, groups: u32, k: u32) -> u64 {
         "amd_router_wide" => 200 + g * 7 / 2,
         "amd_router_project" | "float_project" => 170 + g / 3,
         "amd_route" => 90,
-        "resid_read" | "resid_write" | "resid_pair" | "resid_ffn" | "resid_ffn_pack" => 90,
+        // Estimates, not measured.
+        "amd_gate_near" => 100 + g * 2,
+        "amd_gate_pick" => 150 + g / 8,
+        "amd_float_rows" => 150 + g / 3,
+        "amd_float_wide" => 150 + g * 3,
+        "resid_read" | "resid_write" | "resid_pair" | "resid_ffn" | "resid_ffn_pack"
+        | "resid_peek" => 90,
         _ => 30 + g / 20,
     }
 }

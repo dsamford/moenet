@@ -54,6 +54,19 @@ impl Fusion {
 // weight format. Float projections neither read nor change codes/scales.
 // Keep this local to a batch: the next tile can overwrite the same offsets.
 // The codes of a rotated matrix share the buffers and differ in `form`.
+/// What one pass over the residual already did for a later launch.
+#[derive(Default)]
+pub(super) struct Carry {
+    /// The mixer's write, still to be committed: mix, write and its input.
+    write: Option<[u32; 3]>,
+    /// The block whose inputs are ready.
+    fed: Option<usize>,
+    /// The codes of the mixer's input.
+    x: bool,
+    /// The codes of the routed branch's input.
+    q: bool,
+}
+
 struct ProjectionInput {
     base: u32,
     rows: u32,
@@ -327,7 +340,12 @@ impl Engine {
             self.pack_input(m, input, input_rows)?;
         } else if pack {
             let blocks = input_rows * (m.k / 32);
-            if self.matrix && !self.ggml && self.gpu.intel(crate::driver::intel::DENSE) {
+            // Its launch takes longer and only pays off for larger inputs.
+            if self.matrix
+                && !self.ggml
+                && blocks >= 2048
+                && self.gpu.intel(crate::driver::intel::DENSE)
+            {
                 let threads = crate::driver::intel::THREADS;
                 let p = [input, s.codes, s.scales, blocks];
                 self.launch(
@@ -381,7 +399,7 @@ impl Engine {
                 s.groups,
                 0,
             ];
-            if m.intel_packed && m.kind == 8 {
+            if m.intel_packed && int8 {
                 if !self.matrix || self.ggml || mode != 0 || (bank.first, bank.end) != (0, 1) {
                     return Err("invalid packed Intel projection".into());
                 }
@@ -392,7 +410,7 @@ impl Engine {
                 continue;
             }
             if self.matrix
-                && m.kind == 8
+                && int8
                 && mode == 0
                 && !self.ggml
                 && !m.amd_packed
@@ -544,6 +562,12 @@ impl Engine {
                             ("router_project", 4)
                         };
                     self.launch(name, jobs.div_ceil(tile) * 128, 128, bank.buffer, &p)?;
+                    continue;
+                }
+            }
+            if m.kind == 30 && mode == 0 && !activate && (bank.first, bank.end) == (0, 1) {
+                if let Some((name, groups, threads)) = self.float_tile(m, rows) {
+                    self.launch(name, groups, threads, bank.buffer, &p)?;
                     continue;
                 }
             }
@@ -727,6 +751,9 @@ impl Engine {
         stride: u32,
     ) -> Result<()> {
         let mut x = ProjectionInput::new(input, rows);
+        if self.carry.x && input == self.s.x {
+            x.packed = Some((rows, pieces[0].0.k, 0));
+        }
         for &(m, dst) in pieces {
             self.project_input(
                 m,
@@ -771,7 +798,9 @@ impl Engine {
         let reuse = rows > 16 && self.gpu.gfx1201(r9700::REUSE);
         let groups = crate::matrix_bounds::packed_grid(m.n, rows, reuse)
             .ok_or("invalid packed Q8 extent")?;
-        self.pack_input(m, s.x, rows)?;
+        if !self.carry.x {
+            self.pack_input(m, s.x, rows)?;
+        }
         let mut p = [0; 28];
         p[..8].copy_from_slice(&[s.x, 0, s.codes, s.scales, m.k, m.n, 0, m.kind]);
         p[13] = rows;
@@ -814,6 +843,10 @@ impl Engine {
         if let Some((m, count)) = &l.joined {
             (off, joined) = (m.n, *count);
         }
+        let rest = l.joined_rest.as_ref().map(|m| (m, s.mix + off));
+        if let Some((m, _)) = rest {
+            (off, joined) = (off + m.n, RECURRENT_MIXER.len());
+        }
         let pieces: Vec<_> = RECURRENT_MIXER[joined..]
             .iter()
             .map(|name| {
@@ -827,7 +860,14 @@ impl Engine {
             return Err("recurrent projection layout mismatch".into());
         }
         if let Some((m, _)) = &l.joined {
-            self.project(m, s.x, s.mix, stride, rows, 0, false)?;
+            let mut x = ProjectionInput::new(s.x, rows);
+            if self.carry.x {
+                x.packed = Some((rows, m.k, 0));
+            }
+            self.project_input(m, &mut x, s.mix, stride, 0, false)?;
+        }
+        if let Some((m, output)) = rest {
+            self.project(m, s.x, output, stride, rows, 0, false)?;
         }
         if !pieces.is_empty() {
             self.mixer(&pieces, rows, stride)?;
@@ -851,22 +891,23 @@ impl Engine {
             stride,
             0,
         ];
-        self.op("rnn_conv", (rows * h * 704).div_ceil(256), &p)?;
         let paired = self.gpu.gfx1201(r9700::RECURRENT);
+        let scan = paired && rows >= r9700::SCAN_ROWS && self.gpu.gfx1201(r9700::SCAN);
+        if !scan {
+            self.op("rnn_conv", (rows * h * 704).div_ceil(256), &p)?;
+        }
         #[cfg(feature = "cuda")]
         let eight = self.wide(crate::cuda::kernels::RECURRENT, rows);
         #[cfg(not(feature = "cuda"))]
         let eight = false;
-        if paired || eight || rows > 16 {
+        if !scan && (paired || eight || rows > 16) {
             self.op("rnn_prepare", rows * h / 2, &p)?;
         }
-        if paired {
-            let name = if self.gpu.gfx1201(r9700::SCAN) {
-                "amd_rnn_ahead"
-            } else {
-                "amd_rnn_update"
-            };
-            self.op(name, h * 4, &p)?;
+        if scan {
+            // One group a head, which also does the convolution.
+            self.op("amd_rnn_scan", h, &p)?;
+        } else if paired {
+            self.op("amd_rnn_update", h * 4, &p)?;
         } else if eight {
             // Two warps a group, so that even 24 heads spread over the card.
             self.launch("rnn_update_eight", h * 4, 64, self.dummy, &p)?;
@@ -1026,7 +1067,19 @@ impl Engine {
             tile[16] += start;
             tile[17] = count;
             tile[20] = parts;
-            if end > top {
+            // Measured on an R9700: no gain below four rows.
+            if end > top && count >= 4 && self.gpu.gfx1201(r9700::NEAR) && matches!(g, 4 | 8) {
+                let mut p = [0u32; 23];
+                p[..21].copy_from_slice(&tile);
+                p[21] = v["indexer.k_norm.weight"];
+                p[22] = v["indexer.k_norm.bias"];
+                self.op(
+                    "amd_idx_near",
+                    r9700::unfilled(count.div_ceil(128 / g) * end.div_ceil(512)),
+                    &p,
+                )?;
+                self.op("amd_idx_take", count, &p)?;
+            } else if end > top {
                 #[cfg(feature = "cuda")]
                 let wide = matches!(&self.gpu, Gpu::Cuda(_))
                     && self.gpu.matrix_info().is_some()
@@ -1279,8 +1332,31 @@ impl Engine {
         let v = &l.vectors;
         let mut q = ProjectionInput::new(s.q, rows);
         let gate = &l.matrices["ffn_gate_inp.weight"];
-        self.project_input(gate, &mut q, s.logits, gate.n, 0, false)?;
+        if std::mem::take(&mut self.carry.q) {
+            q.packed = Some((rows, d.width as u32, 0));
+        }
+        if let (true, [bank]) = (l.gate && rows >= r9700::GATE_ROWS, &gate.banks[..]) {
+            let mut p = [0; 16];
+            p[..3].copy_from_slice(&[s.q, s.logits, s.ids]);
+            (p[4], p[13]) = (gate.k, rows);
+            let groups = r9700::unfilled(rows.div_ceil(64) * 8);
+            self.launch("amd_gate_near", groups, 256, bank.buffer, &p)?;
+            let bias = v["exp_probs_b.bias"];
+            let flash = u32::from(d.decay_min < 0.);
+            let p = [s.q, s.logits, s.ids, s.probs, gate.k, bias, flash];
+            self.launch("amd_gate_pick", rows, 128, bank.buffer, &p)?;
+        } else {
+            self.project_input(gate, &mut q, s.logits, gate.n, 0, false)?;
+            self.route(l, d, rows)?;
+        }
         // Routing writes only ids/probs and does not invalidate q or its pack.
+        let latent = &l.matrices["ffn_latent_down.weight"];
+        self.project_input(latent, &mut q, s.latent, latent.n, 0, false)?;
+        Ok(())
+    }
+    /// The ten best experts of every row from all 512 sums.
+    fn route(&mut self, l: &Layer, d: &Config, rows: u32) -> Result<()> {
+        let s = self.s;
         let fast = self.gpu.gfx1201(r9700::ROUTER);
         self.launch(
             if fast { "amd_route" } else { "route" },
@@ -1289,15 +1365,36 @@ impl Engine {
             self.dummy,
             &[
                 s.logits,
-                v["exp_probs_b.bias"],
+                l.vectors["exp_probs_b.bias"],
                 s.ids,
                 s.probs,
                 u32::from(d.decay_min < 0.),
             ],
-        )?;
-        let latent = &l.matrices["ffn_latent_down.weight"];
-        self.project_input(latent, &mut q, s.latent, latent.n, 0, false)?;
-        Ok(())
+        )
+    }
+    /// Kernel and grid for a product with BF16 weights on an R9700.
+    fn float_tile(&self, m: &Matrix, rows: u32) -> Option<(&'static str, u32, u32)> {
+        if !self.matrix || self.ggml || !self.gpu.gfx1201(r9700::GATE) {
+            return None;
+        }
+        if rows == 0 || m.k == 0 || !m.k.is_multiple_of(128) {
+            return None;
+        }
+        if rows > r9700::WIDE_ROUTER_ROWS && rows * m.n > 96 * 128 && m.n.is_multiple_of(16) {
+            let groups = rows.div_ceil(32).checked_mul(m.n / 16)?;
+            return Some(("amd_float_wide", r9700::unfilled(groups), 256));
+        }
+        let groups = rows.div_ceil(4).checked_mul(m.n / 4)?;
+        m.n.is_multiple_of(4)
+            .then_some(("amd_float_rows", groups, 128))
+    }
+    /// Whether a router runs as amd_gate_near and amd_gate_pick.
+    pub(super) fn selects(&self, t: &Shape) -> bool {
+        self.matrix
+            && !self.ggml
+            && self.gpu.gfx1201(r9700::GATE)
+            && (t.n, t.m) == (512, 1)
+            && t.k.is_multiple_of(128)
     }
     pub(super) fn moe_read(&mut self, l: &Layer, width: u32, rows: u32) -> Result<()> {
         self.op(
@@ -1457,9 +1554,11 @@ impl Engine {
         }
         Ok(paired)
     }
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn block(
         &mut self,
         l: &Layer,
+        next: Option<&Layer>,
         d: &Config,
         pos: u32,
         rows: u32,
@@ -1470,7 +1569,12 @@ impl Engine {
         let e = d.width as u32;
         let v = &l.vectors;
         let routed = l.block.ffn == Ffn::Routed;
-        let paired = self.read_mixer(l, e, rows)?;
+        let paired = if self.carry.fed.take() == Some(l.block.id) {
+            true
+        } else {
+            self.carry = Carry::default();
+            self.read_mixer(l, e, rows)?
+        };
         #[cfg(feature = "qualification")]
         if self.taps.is_some() && draft::speculate::BLOCKS.contains(&l.block.id) {
             let x = self.read_floats(s.x, (rows * e) as usize)?;
@@ -1493,26 +1597,18 @@ impl Engine {
             self.mix(l, d, pos, rows, helpers)?;
             #[cfg(feature = "qualification")]
             self.trace_mixer(l, pos, rows, e)?;
-            return self.op(
-                "resid_write",
-                rows,
-                &[
-                    s.residual,
-                    v["hc_attn_mix.weight"],
-                    v["hc_attn_write.weight"],
-                    s.out,
-                    0,
-                    e,
-                    0,
-                ],
-            );
+            let write = [
+                s.residual,
+                v["hc_attn_mix.weight"],
+                v["hc_attn_write.weight"],
+                s.out,
+                0,
+                e,
+                0,
+            ];
+            return self.end_block(next, rows, write, helpers.is_empty());
         }
-        let alone = incoming.is_none()
-            && helpers.is_empty()
-            && l.split.is_none()
-            && l.parallel.is_none()
-            && l.resident.is_none()
-            && !self.ggml;
+        let alone = incoming.is_none() && helpers.is_empty() && self.alone(l);
         match self.beside() {
             Some(own) if routed && alone => {
                 self.both_chains(
@@ -1531,19 +1627,84 @@ impl Engine {
         }
         #[cfg(feature = "qualification")]
         self.trace_forward(l, d, pos, rows)?;
-        self.op(
-            "resid_write",
-            rows,
-            &[
-                s.residual,
-                v["hc_ffn_mix.weight"],
-                v["hc_ffn_write.weight"],
-                s.y,
-                s.more,
-                e,
-                u32::from(routed),
-            ],
-        )
+        let write = [
+            s.residual,
+            v["hc_ffn_mix.weight"],
+            v["hc_ffn_write.weight"],
+            s.y,
+            s.more,
+            e,
+            u32::from(routed),
+        ];
+        self.end_block(next, rows, write, helpers.is_empty())
+    }
+
+    // Whether this block needs nothing from another card or from the host.
+    fn alone(&self, l: &Layer) -> bool {
+        l.split.is_none() && l.parallel.is_none() && l.resident.is_none() && !self.ggml
+    }
+
+    // Whether a pass over the residual may serve two neighboring launches.
+    fn turns(&self, rows: u32) -> bool {
+        #[cfg(feature = "qualification")]
+        if super::halves::traced() {
+            return false;
+        }
+        !self.ggml && self.fusion.for_rows(rows) == Fusion::All && self.gpu.gfx1201(r9700::TURN)
+    }
+
+    // The last write of a block and, in the same pass, a mixer write that is
+    // still open and the first reads of the next block.
+    fn end_block(
+        &mut self,
+        next: Option<&Layer>,
+        rows: u32,
+        write: [u32; 7],
+        local: bool,
+    ) -> Result<()> {
+        self.carry.x = false;
+        let open = self.carry.write.take();
+        if !self.turns(rows) || (open.is_none() && next.is_none()) {
+            if open.is_some() {
+                return Err("open residual write".into());
+            }
+            return self.op("resid_write", rows, &write);
+        }
+        let (s, e) = (self.s, write[5]);
+        let mut p = [0; 23];
+        p[..7].copy_from_slice(&write);
+        if let Some(l) = next {
+            let v = &l.vectors;
+            let routed = l.block.ffn == Ffn::Routed;
+            p[7..10].copy_from_slice(&[v["hc_attn_read.weight"], v["attn_norm.weight"], s.x]);
+            if routed {
+                let (read, norm) = (v["hc_moe_read.weight"], v["ffn_pre_exp_norm.weight"]);
+                p[10..13].copy_from_slice(&[read, norm, s.q]);
+            }
+            p[13] = 1 + u32::from(routed);
+            // The two chains of a block keep their codes in two places.
+            let own = self.beside().filter(|_| routed && local && self.alone(l));
+            let codes = own.map_or([s.codes, s.scales], |[_, codes, scales]| [codes, scales]);
+            let first = match (&l.joined, l.block.mixer) {
+                (Some((m, _)), _) => m,
+                (None, MixerKind::Recurrent) => &l.matrices[RECURRENT_MIXER[0]],
+                (None, MixerKind::Attention) => &l.matrices[ATTENTION_MIXER[0]],
+            };
+            let fits = |m: &Matrix| matches!(m.kind, 8 | 39) && m.k == e;
+            // Without chains, the routed branch runs after the mixer or on
+            // another card, and would find the mixer's codes.
+            self.carry.x = fits(first) && (!routed || own.is_some());
+            self.carry.q = own.is_some() && fits(&l.matrices["ffn_latent_down.weight"]);
+            p[18] = u32::from(self.carry.x) | u32::from(self.carry.q) << 1;
+            p[19..21].copy_from_slice(&codes);
+            p[21..].copy_from_slice(&[s.codes, s.scales]);
+            self.carry.fed = Some(l.block.id);
+        }
+        if let Some(open) = open {
+            p[14] = 1;
+            p[15..18].copy_from_slice(&open);
+        }
+        self.op("resid_turn", rows, &p)
     }
 
     /// The mixer's own scratch, if both chains may run at the same time.
@@ -1645,6 +1806,25 @@ impl Engine {
                 "ffn_up.weight"
             };
             let pack = self.pack_for(l, up, rows, e).is_some();
+            if self.turns(rows) {
+                let p = [
+                    s.residual,
+                    write[1],
+                    write[2],
+                    s.out,
+                    0,
+                    e,
+                    u32::from(pack),
+                    read[0],
+                    read[1],
+                    s.f,
+                    s.codes,
+                    s.scales,
+                ];
+                self.op("resid_peek", rows, &p)?;
+                self.carry.write = Some([write[1], write[2], s.out]);
+                return Ok(pack);
+            }
             let mut p = [0; 12];
             p[..7].copy_from_slice(&write);
             p[7..10].copy_from_slice(&read);

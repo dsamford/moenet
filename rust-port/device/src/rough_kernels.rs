@@ -196,10 +196,15 @@ fn rough_exact() {
         if b < blocks {
             let mut a: u32 = 0;
             if param(5) != 0 {
-                // Layout of amd_pack_q8.
+                // Panels of 16 columns, amd_pack_q8 (1) or intel_pack_q8 (2).
                 let col: u32 = column & 15;
                 let at: u32 = ((column >> 4) * blocks + b) * 136;
-                a = weight(at + (word >> 2) * 64 + (col + ((word >> 1) & 1) * 16) * 2 + (word & 1));
+                let mut code: u32 =
+                    (word >> 2) * 64 + (col + ((word >> 1) & 1) * 16) * 2 + (word & 1);
+                if param(5) == 2 {
+                    code = word * 16 + col;
+                }
+                a = weight(at + code);
                 d = proj_scale(weight(at + 128 + (col >> 1)) >> ((col & 1) * 16));
             } else {
                 let at: u32 = (column * blocks + b) * 34;

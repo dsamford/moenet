@@ -519,6 +519,281 @@ fn gfx1201_gate_and_routing() -> Result<()> {
     gpu.finish()
 }
 
+// BF16 values next to those of `floats`, as binary32 and as halves.
+fn short_floats(n: u32, seed: u32, scale: f32) -> (Vec<u8>, Vec<u8>) {
+    let mut wide = floats(n, seed, scale);
+    wide.as_chunks_mut::<4>().0.iter_mut().for_each(|v| {
+        v[0] = 0;
+        v[1] = 0;
+    });
+    let short = wide
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .flat_map(|v| [v[2], v[3]])
+        .collect();
+    (wide, short)
+}
+
+#[test]
+#[ignore = "requires an idle gfx1201 GPU with the HIP test image"]
+fn gfx1201_bf16_products() -> Result<()> {
+    let mut gpu = device()?;
+    let max = 65u32;
+    for (k, n) in [(3072u32, 96u32), (3072, 20), (5632, 160), (3072, 512)] {
+        let (_, short) = short_floats(n * k, 17, 6.3e-12);
+        let gate = gpu.alloc_weight(short.len())?;
+        gpu.write(gate, 0, &short)?;
+        let mut p = [0; 32];
+        let ld = n + 40;
+        p[0] = GUARD;
+        p[1] = p[0] + max * k + GUARD;
+        p[4..8].copy_from_slice(&[k, n, ld, 30]);
+        p[11] = 1;
+        let out = (p[1], (max + 4) * ld);
+        let arena = gpu.alloc((out.0 + out.1 + GUARD) as usize * 4)?;
+        gpu.write(arena, p[0] as usize * 4, &floats(max * k, 123, 4.4e-10))?;
+        for rows in [1, 3, 4, 5, 16, 17, 31, 32, 33, 64, 65] {
+            p[13] = rows;
+            let grid = (n.div_ceil(8) * rows, 256);
+            let buffers = (arena, gate);
+            let reference = capture(&mut gpu, "float_project", grid, buffers, &p, out)?;
+            check_rows(&reference, rows, n, ld);
+            let grid = (n / 4 * rows.div_ceil(4) + 1, 128);
+            let actual = capture(&mut gpu, "amd_float_rows", grid, buffers, &p, out)?;
+            exact(&reference, &actual, &format!("BF16 {k}x{n} rows={rows}"));
+            if n.is_multiple_of(16) {
+                let grid = (n / 16 * rows.div_ceil(32) + 2, 256);
+                let actual = capture(&mut gpu, "amd_float_wide", grid, buffers, &p, out)?;
+                exact(&reference, &actual, &format!("wide {k}x{n} rows={rows}"));
+            }
+        }
+    }
+    gpu.finish()
+}
+
+#[test]
+#[ignore = "requires an idle gfx1201 GPU with the HIP test image"]
+fn gfx1201_gate_choice() -> Result<()> {
+    let mut gpu = device()?;
+    let max = 130u32;
+    for k in [3072u32, 5632] {
+        let (wide, mut short) = short_floats(512 * k, 17, 6.3e-12);
+        let size = 2 * k as usize;
+        // Equal columns tie in every row. The lower ID has to win.
+        for (from, to) in [(3usize, 400usize), (77, 78), (500, 1)] {
+            short.copy_within(from * size..(from + 1) * size, to * size);
+        }
+        drop(wide);
+        // Row 6 is the worst case of expert 9: every rounding loss has the
+        // sign of its weight. The first launch gives 0, the sum is about 1.5.
+        let odd = |j: usize| j % 3 == 1 || j % 6 == 5;
+        for (j, v) in short[9 * size..10 * size]
+            .as_chunks_mut::<2>()
+            .0
+            .iter_mut()
+            .enumerate()
+        {
+            let m: f32 = if odd(j) { -0.1875 } else { 0.1875 };
+            v.copy_from_slice(&m.to_le_bytes()[2..]);
+        }
+        let short = crate::stage::router_weights(&short, k as usize);
+        let gate = gpu.alloc_weight(short.len())?;
+        gpu.write(gate, 0, &short)?;
+        let (input, bias) = (GUARD, GUARD + max * k + GUARD);
+        let logits = bias + 512 + GUARD;
+        let ids = logits + max * 512 + GUARD;
+        let probs = ids + max * 10 + GUARD;
+        let out = (ids, max * 20 + GUARD);
+        let arena = gpu.alloc((probs + max * 10 + GUARD) as usize * 4)?;
+        let mut x = floats(max * k, 123, 4.4e-10);
+        // All sums are zero, then all are far below and far above zero.
+        x[..size * 2].fill(0);
+        for (i, v) in x[size * 2..size * 6]
+            .as_chunks_mut::<4>()
+            .0
+            .iter_mut()
+            .enumerate()
+        {
+            let y = f32::from_le_bytes(*v) * if i < k as usize { 1e-20 } else { 1e6 };
+            *v = y.to_le_bytes();
+        }
+        for (j, v) in x[size * 12..size * 14]
+            .as_chunks_mut::<4>()
+            .0
+            .iter_mut()
+            .enumerate()
+        {
+            let y: f32 = if odd(j) { 1. - 0.0017 } else { 1.0035 };
+            *v = y.to_le_bytes();
+        }
+        gpu.write(arena, input as usize * 4, &x)?;
+        for with_bias in [false, true] {
+            let offsets = if with_bias {
+                floats(512, 29, 2.0e-10)
+            } else {
+                vec![0; 2048]
+            };
+            gpu.write(arena, bias as usize * 4, &offsets)?;
+            for flash in [0, 1] {
+                for rows in [1, 4, 63, 64, 65, max] {
+                    let mut p = [0; 32];
+                    (p[0], p[1]) = (input, logits);
+                    p[4..8].copy_from_slice(&[k, 512, 512, 30]);
+                    (p[11], p[13]) = (1, rows);
+                    let buffers = (arena, gate);
+                    gpu.launch("float_project", rows * 64, 256, arena, gate, &p)?;
+                    let mut q = [0; 32];
+                    q[..5].copy_from_slice(&[logits, bias, ids, probs, flash]);
+                    let reference = capture(&mut gpu, "route", (rows, 256), buffers, &q, out)?;
+                    let clear = vec![0xff; max as usize * 2048];
+                    gpu.write(arena, logits as usize * 4, &clear)?;
+                    p[2] = ids;
+                    let grid = (rows.div_ceil(64) * 8 + 1, 256);
+                    let mut actual = capture(&mut gpu, "amd_gate_near", grid, buffers, &p, out)?;
+                    // Without these two sums every expert would be computed.
+                    for row in 0..rows as usize {
+                        let at = (GUARD as usize + row * 10) * 4;
+                        for v in actual[at..at + 8].as_chunks::<4>().0 {
+                            assert!(f32::from_le_bytes(*v).is_finite(), "no bound in row {row}");
+                        }
+                    }
+                    let mut q = [0; 32];
+                    q[..7].copy_from_slice(&[input, logits, ids, probs, k, bias, flash]);
+                    gpu.launch("amd_gate_pick", rows, 128, arena, gate, &q)?;
+                    gpu.read_output(arena, (ids - GUARD) as usize * 4, &mut actual)?;
+                    let what = format!("K={k} bias={with_bias} flash={flash} rows={rows}");
+                    exact(&reference, &actual, &what);
+                }
+            }
+        }
+    }
+    gpu.finish()
+}
+
+#[test]
+#[ignore = "timing on an idle gfx1201 HIP GPU"]
+fn gfx1201_gate_timing() -> Result<()> {
+    let mut gpu = device()?;
+    let (k, max) = (3072u32, 2048u32);
+    let (wide, short) = short_floats(512 * k, 17, 6.3e-12);
+    let short = crate::stage::router_weights(&short, k as usize);
+    let old = gpu.alloc_weight(wide.len())?;
+    gpu.write(old, 0, &wide)?;
+    let new = gpu.alloc_weight(short.len())?;
+    gpu.write(new, 0, &short)?;
+    let logits = max * k;
+    let (bias, ids) = (logits + max * 512, logits + max * 512 + 512);
+    let probs = ids + max * 10;
+    let arena = gpu.alloc((probs + max * 10) as usize * 4)?;
+    gpu.write(arena, 0, &floats(max * k, 42, 4.1e-10))?;
+    gpu.write(arena, bias as usize * 4, &floats(512, 29, 2.0e-10))?;
+    let gate = |rows: u32, kind: u32, n: u32| {
+        let mut p = [0; 32];
+        p[1] = logits;
+        p[2] = ids;
+        p[4..8].copy_from_slice(&[k, n, n, kind]);
+        (p[11], p[13]) = (1, rows);
+        p
+    };
+    let mut choice = [0; 32];
+    choice[..4].copy_from_slice(&[logits, bias, ids, probs]);
+    let mut pick = [0; 32];
+    pick[..6].copy_from_slice(&[0, logits, ids, probs, k, bias]);
+    let full = super::r9700::unfilled;
+    let quick = std::env::var_os("MOENET_TEST_QUICK").is_some();
+    let sizes = [1u32, 4, 5, 16, 32, 64, 128, 256, 512, 1024, 2048];
+    let (sizes, trials, repeats) = if quick {
+        (&sizes[2..6], 2, 1)
+    } else {
+        (&sizes[..], 9, 16)
+    };
+    for &rows in sizes {
+        let (few, many) = (rows.div_ceil(4), rows.div_ceil(32));
+        let product = if rows > 32 {
+            ("amd_router_wide", full(many * 32), 256)
+        } else {
+            ("amd_router_project", few * 128, 128)
+        };
+        type Call = (&'static str, u32, u32, u32, [u32; 32]);
+        let mut cases: Vec<(&str, Vec<Call>)> = vec![
+            (
+                "router now",
+                vec![
+                    (product.0, product.1, product.2, old, gate(rows, 0, 512)),
+                    ("amd_route", rows, 32, old, choice),
+                ],
+            ),
+            (
+                "router new",
+                vec![
+                    (
+                        "amd_gate_near",
+                        full(rows.div_ceil(64) * 8),
+                        256,
+                        new,
+                        gate(rows, 30, 512),
+                    ),
+                    ("amd_gate_pick", rows, 128, new, pick),
+                ],
+            ),
+            (
+                "96 now",
+                vec![("float_project", rows * 12, 256, new, gate(rows, 30, 96))],
+            ),
+            (
+                "96 rows",
+                vec![("amd_float_rows", few * 24, 128, new, gate(rows, 30, 96))],
+            ),
+            (
+                "96 wide",
+                vec![(
+                    "amd_float_wide",
+                    full(many * 6),
+                    256,
+                    new,
+                    gate(rows, 30, 96),
+                )],
+            ),
+        ];
+        for i in 0..2 {
+            let one = cases[1].1[i];
+            cases.push((one.0, vec![one]));
+        }
+        let mut us = vec![vec![]; cases.len()];
+        for trial in 0..trials {
+            for which in 0..cases.len() {
+                let i = (trial + which) % cases.len();
+                // The choice alone starts from sums that are there.
+                for (name, groups, threads, weights, p) in &cases[1].1 {
+                    gpu.launch(name, *groups, *threads, arena, *weights, p)?;
+                }
+                gpu.finish()?;
+                let start = std::time::Instant::now();
+                for _ in 0..repeats {
+                    for (name, groups, threads, weights, p) in &cases[i].1 {
+                        gpu.launch(name, *groups, *threads, arena, *weights, p)?;
+                    }
+                }
+                gpu.finish()?;
+                if trial > 0 {
+                    us[i].push(start.elapsed().as_secs_f64() * 1e6 / f64::from(repeats));
+                }
+            }
+        }
+        for (case, mut us) in cases.iter().zip(us) {
+            us.sort_by(f64::total_cmp);
+            eprintln!(
+                "gate,{},rows,{rows},us,{:.1},{:.1}",
+                case.0,
+                us[0],
+                us[us.len() / 2]
+            );
+        }
+    }
+    gpu.finish()
+}
+
 #[test]
 #[ignore = "requires an idle gfx1201 HIP GPU"]
 fn gfx1201_mx_expert_layout() -> Result<()> {
@@ -998,4 +1273,106 @@ fn gfx1201_expert_sum() -> Result<()> {
         }
     }
     gpu.finish()
+}
+
+/// Separates arithmetic from memory: the same number of jobs for few experts
+/// (full tiles, weights from the cache) and for all 512.
+#[test]
+#[ignore = "requires an idle gfx1201 HIP GPU"]
+fn gfx1201_expert_many_timing() -> Result<()> {
+    // One short pass over every address for the CPU stand-in.
+    let quick = std::env::var_os("MOENET_TEST_QUICK").is_some();
+    let sizes: &[(u32, u32)] = if quick {
+        &[(768, 128), (4096, 768)]
+    } else {
+        &[(768, 4096), (4096, 768), (768, 2048), (2048, 768)]
+    };
+    for &(k, n) in sizes {
+        let mut gpu = device()?;
+        let size = 512 * (n / 16) * (k / 32) * 272;
+        let weights = gpu.alloc_weight(size as usize)?;
+        let chunk = vec![0x77u8; 1 << 24];
+        for at in (0..size as usize).step_by(chunk.len()) {
+            gpu.write(weights, at, &chunk[..chunk.len().min(size as usize - at)])?;
+        }
+        let mut arena = None;
+        let widths: &[u32] = if quick { &[64] } else { &[2048, 1024, 512] };
+        for &rows in widths {
+            let jobs = rows * 10;
+            let inputs = if k > 768 && n == 768 { jobs } else { rows };
+            let blocks = inputs * (k / 32);
+            let (hist, meta, records) = crate::matrix_bounds::grouped_layout(jobs).unwrap();
+            let mut p = [0; 32];
+            p[3] = blocks * 8;
+            p[4..9].copy_from_slice(&[k, n, n, 39, if inputs == rows { 1 } else { 2 }]);
+            p[9] = p[3] + blocks;
+            p[10..14].copy_from_slice(&[0, 512, u32::from(inputs == rows), jobs]);
+            p[14] = p[9] + jobs;
+            p[16] = p[14] + records;
+            p[17] = p[16] + hist;
+            p[18] = records / 10;
+            p[1] = p[16] + meta;
+            if inputs == rows {
+                p[20] = p[1];
+                p[22] = jobs * n / 32;
+                p[21] = p[20] + p[22] * 8;
+            }
+            let end = p[1] + jobs * n;
+            let arena = match arena {
+                Some(arena) => arena,
+                None => *arena.insert(gpu.alloc(end as usize * 4)?),
+            };
+            gpu.write(arena, 0, &vec![1u8; (blocks * 32) as usize])?;
+            gpu.write(arena, p[3] as usize * 4, &vec![0x3c; (blocks * 4) as usize])?;
+            let counts: &[u32] = if quick {
+                &[16, 512]
+            } else {
+                &[16, 64, 128, 256, 512]
+            };
+            for &experts in counts {
+                let ids: Vec<_> = (0..jobs)
+                    .flat_map(|i| ((i * 7 + i / 512) % experts).to_le_bytes())
+                    .collect();
+                gpu.write(arena, p[9] as usize * 4, &ids)?;
+                let mut q = p;
+                for (name, groups) in [
+                    ("group_histogram", hist / 256),
+                    ("group_prefix", 1),
+                    ("group_scatter", jobs.div_ceil(256)),
+                ] {
+                    gpu.launch(name, groups, 256, arena, weights, &q)?;
+                }
+                q[16] = p[17] - hist;
+                let tiles = jobs / 64 + 512;
+                q[18] = tiles;
+                gpu.launch("amd_expert_list", 1, 256, arena, weights, &q)?;
+                gpu.finish()?;
+                let mut us = [0f64; 7];
+                for trial in 0..8usize {
+                    let start = std::time::Instant::now();
+                    for _ in 0..if quick { usize::from(trial == 1) } else { 8 } {
+                        gpu.launch(
+                            "amd_expert_many",
+                            tiles * (n / 128),
+                            256,
+                            arena,
+                            weights,
+                            &q,
+                        )?;
+                    }
+                    gpu.finish()?;
+                    if trial > 0 {
+                        us[trial - 1] = start.elapsed().as_secs_f64() * 125_000.;
+                    }
+                }
+                us.sort_by(f64::total_cmp);
+                eprintln!(
+                    "expert {k}x{n} rows {rows} experts {experts} us {:.0}",
+                    us[3]
+                );
+            }
+        }
+        gpu.finish()?;
+    }
+    Ok(())
 }

@@ -52,6 +52,47 @@ impl Gpu {
             Self::Other(g) => g.flush(),
         }
     }
+    /// Whether transfers can run beside launches, see `moenet_accelerator`.
+    pub(crate) fn transfers_beside(&self) -> bool {
+        match self {
+            #[cfg(feature = "cuda")]
+            Self::Cuda(_) => false,
+            #[cfg(any(feature = "hip", feature = "intel", feature = "metal"))]
+            Self::Other(g) => g.transfers_beside(),
+        }
+    }
+    pub(crate) fn mark(&mut self) -> Result<u64> {
+        match self {
+            #[cfg(feature = "cuda")]
+            Self::Cuda(_) => Err("no marks on this device".into()),
+            #[cfg(any(feature = "hip", feature = "intel", feature = "metal"))]
+            Self::Other(g) => g.mark(),
+        }
+    }
+    pub(crate) fn reach(&mut self, _mark: u64) -> Result<()> {
+        match self {
+            #[cfg(feature = "cuda")]
+            Self::Cuda(_) => Err("no marks on this device".into()),
+            #[cfg(any(feature = "hip", feature = "intel", feature = "metal"))]
+            Self::Other(g) => g.reach(_mark),
+        }
+    }
+    pub(crate) fn write_beside(&mut self, _b: u32, _at: usize, _bytes: &[u8]) -> Result<()> {
+        match self {
+            #[cfg(feature = "cuda")]
+            Self::Cuda(_) => Err("no independent transfers on this device".into()),
+            #[cfg(any(feature = "hip", feature = "intel", feature = "metal"))]
+            Self::Other(g) => g.write_beside(_b, _at, _bytes),
+        }
+    }
+    pub(crate) fn read_beside(&mut self, _b: u32, _at: usize, _bytes: &mut [u8]) -> Result<()> {
+        match self {
+            #[cfg(feature = "cuda")]
+            Self::Cuda(_) => Err("no independent transfers on this device".into()),
+            #[cfg(any(feature = "hip", feature = "intel", feature = "metal"))]
+            Self::Other(g) => g.read_beside(_b, _at, _bytes),
+        }
+    }
     pub fn try_peer_copy(
         &mut self,
         dst: (u32, usize),

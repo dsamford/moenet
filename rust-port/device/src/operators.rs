@@ -290,6 +290,7 @@ pub(crate) fn run(backend: &str, args: &[String]) -> Result<()> {
     let mut ctx = Engine {
         fusion: super::graph::Fusion::select(&gpu, matrix)?,
         chain: None,
+        carry: Default::default(),
         gpu,
         arena,
         dummy,

@@ -100,6 +100,20 @@ fn ggml_rms(src: u32, width: u32) -> f32 {
     return fast_sqrt_inv(fast_div(total, width as f32) + 1.0e-5);
 }
 
+// [from, to, words]. Copy 4096 words per group. The ranges do not overlap.
+fn resid_move() {
+    let first: u32 = group() * 4096;
+    let mut end: u32 = param(2);
+    if first + 4096 < end {
+        end = first + 4096;
+    }
+    let mut i: u32 = first + id();
+    while i < end {
+        store(param(1) + i, bits(param(0) + i));
+        i += threads();
+    }
+}
+
 // [residual, row_status, stride]. One group per row. Check the exponent
 // bits exactly as the host does, even for signaling NaNs. The logits
 // scratch is dead once the final layer has written its residual.
@@ -235,6 +249,173 @@ fn resid_ffn() {
 fn resid_ffn_pack() {
     resid_commit();
     resid_row(group(), param(7), param(8), param(9), param(5), 1);
+}
+
+// resid_stream for three values that are still in registers.
+fn resid_after(w: u32, a: f32, b: f32, c: f32) -> f32 {
+    let mut v: f32 = fma(a, get(w), 0.0);
+    v = fma(b, get(w + 1), v);
+    return fma(c, get(w + 2), v);
+}
+
+fn resid_step(mix: u32, write: u32, y: f32, x0: f32, x1: f32, x2: f32) -> f32 {
+    let mut v: f32 = get(write) * y;
+    v = fma(get(mix), x0, v);
+    v = fma(get(mix + 1), x1, v);
+    return fma(get(mix + 2), x2, v);
+}
+
+// 32 logical warps of 32 lanes, summed in their original order.
+fn resid_inverse(at: u32, width: u32) -> f32 {
+    let mut v: f32 = 0.0;
+    let mut w: u32 = 0;
+    while w < 32 {
+        v += shared(at + w);
+        w += 1;
+    }
+    return 1.0 / sqrt(v / (width as f32) + 1.0e-5);
+}
+
+// [X, mix, write, y, y2, width, has_y2, read, norm, out, read2, norm2,
+// out2, reads, first, mix1, write1, y1, packs, codes, scales, codes2, scales2].
+// The end of one block and the start of the next in one pass: commit up to
+// two writes in place, then normalize up to two reads of the new streams.
+// Every sum keeps the order of resid_write followed by resid_read.
+fn resid_turn() {
+    let width: u32 = param(5);
+    let base: u32 = group() * width;
+    let reads: u32 = param(13);
+    let mut tid: u32 = id();
+    while tid < 1024 {
+        let mut sq: f32 = 0.0;
+        let mut sq2: f32 = 0.0;
+        let mut col: u32 = tid;
+        while col < width {
+            let idx: u32 = base + col;
+            let src: u32 = param(0) + idx * 3;
+            let mut x0: f32 = get(src);
+            let mut x1: f32 = get(src + 1);
+            let mut x2: f32 = get(src + 2);
+            if param(14) != 0 {
+                let y: f32 = get(param(17) + idx);
+                let a: f32 = resid_step(param(15), param(16), y, x0, x1, x2);
+                let b: f32 = resid_step(param(15) + 3, param(16) + 1, y, x0, x1, x2);
+                let c: f32 = resid_step(param(15) + 6, param(16) + 2, y, x0, x1, x2);
+                x0 = a;
+                x1 = b;
+                x2 = c;
+            }
+            let mut y: f32 = get(param(3) + idx);
+            if param(6) != 0 {
+                y += get(param(4) + idx);
+            }
+            let a: f32 = resid_step(param(1), param(2), y, x0, x1, x2);
+            let b: f32 = resid_step(param(1) + 3, param(2) + 1, y, x0, x1, x2);
+            let c: f32 = resid_step(param(1) + 6, param(2) + 2, y, x0, x1, x2);
+            put(src, a);
+            put(src + 1, b);
+            put(src + 2, c);
+            if reads > 0 {
+                let x: f32 = resid_after(param(7), a, b, c);
+                put(param(9) + idx, x);
+                sq = fma(x, x, sq);
+            }
+            if reads > 1 {
+                let x: f32 = resid_after(param(10), a, b, c);
+                put(param(12) + idx, x);
+                sq2 = fma(x, x, sq2);
+            }
+            col += 1024;
+        }
+        let reduced: f32 = sum(sq);
+        let reduced2: f32 = sum(sq2);
+        if id() % 32 == 0 {
+            share(512 + tid / 32, reduced);
+            share(544 + tid / 32, reduced2);
+        }
+        tid += threads();
+    }
+    barrier();
+    let inv: f32 = resid_inverse(512, width);
+    let inv2: f32 = resid_inverse(544, width);
+    let mut step: u32 = 0;
+    while step < width && reads > 0 {
+        let col: u32 = step + id();
+        let mut x: f32 = 0.0;
+        let mut q: f32 = 0.0;
+        if col < width {
+            x = get(param(9) + base + col) * inv * get(param(8) + col);
+            put(param(9) + base + col, x);
+            if reads > 1 {
+                q = get(param(12) + base + col) * inv2 * get(param(11) + col);
+                put(param(12) + base + col, q);
+            }
+        }
+        let block: u32 = (base + col) / 32;
+        let limit: u32 = (base + width) / 32;
+        if (param(18) & 1) != 0 {
+            pack_epilogue(x, block, param(19), param(20), limit);
+        }
+        if (param(18) & 2) != 0 {
+            pack_epilogue(q, block, param(21), param(22), limit);
+        }
+        step += threads();
+    }
+}
+
+// [X, mix, write, y, _, width, pack, read, norm, out, codes, scales]. The
+// read of the dense part after a write that resid_turn commits later.
+fn resid_peek() {
+    let width: u32 = param(5);
+    let base: u32 = group() * width;
+    let mut tid: u32 = id();
+    while tid < 1024 {
+        let mut sq: f32 = 0.0;
+        let mut col: u32 = tid;
+        while col < width {
+            let idx: u32 = base + col;
+            let src: u32 = param(0) + idx * 3;
+            let x0: f32 = get(src);
+            let x1: f32 = get(src + 1);
+            let x2: f32 = get(src + 2);
+            let y: f32 = get(param(3) + idx);
+            let a: f32 = resid_step(param(1), param(2), y, x0, x1, x2);
+            let b: f32 = resid_step(param(1) + 3, param(2) + 1, y, x0, x1, x2);
+            let c: f32 = resid_step(param(1) + 6, param(2) + 2, y, x0, x1, x2);
+            let x: f32 = resid_after(param(7), a, b, c);
+            put(param(9) + idx, x);
+            sq = fma(x, x, sq);
+            col += 1024;
+        }
+        let reduced: f32 = sum(sq);
+        if id() % 32 == 0 {
+            share(512 + tid / 32, reduced);
+        }
+        tid += threads();
+    }
+    barrier();
+    let inv: f32 = resid_inverse(512, width);
+    let mut step: u32 = 0;
+    while step < width {
+        let col: u32 = step + id();
+        let mut x: f32 = 0.0;
+        if col < width {
+            x = get(param(9) + base + col) * inv * get(param(8) + col);
+            if param(6) == 0 {
+                put(param(9) + base + col, x);
+            }
+        }
+        if param(6) != 0 {
+            pack_epilogue(
+                x,
+                (base + col) / 32,
+                param(10),
+                param(11),
+                (base + width) / 32,
+            );
+        }
+        step += threads();
+    }
 }
 
 // [input, w, b, out, n, input_stride]. Launch 128 threads for index

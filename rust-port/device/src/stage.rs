@@ -29,6 +29,8 @@ pub(crate) mod draft;
 mod draft_weights;
 #[path = "../../exchange_bounds.rs"]
 mod exchange_bounds;
+#[path = "gate.rs"]
+mod gate;
 #[cfg(feature = "qualification")]
 #[path = "generate.rs"]
 pub(crate) mod generate;
@@ -258,6 +260,8 @@ struct Scratch {
     /// Hidden values, codes and scales of the mixer's chain while the
     /// experts use the ordinary ones.
     beside: Option<[u32; 3]>,
+    /// Residual rows on their way in and out while the card computes.
+    boxes: Option<[u32; 2]>,
 }
 struct Bank {
     buffer: u32,
@@ -283,6 +287,10 @@ struct Layer {
     /// The first mixer products of one input as one matrix, in output
     /// order, and their number.
     joined: Option<(Matrix, usize)>,
+    /// All later mixer products, if their weights are BF16, as one matrix.
+    joined_rest: Option<Matrix>,
+    /// A router with BF16 weights, followed by the norms of its columns.
+    gate: bool,
 }
 /// Recurrent mixer products in the order of their columns in a mixed row.
 const RECURRENT_MIXER: [&str; 6] = [
@@ -316,6 +324,11 @@ fn layout_for(
     edges: &Borders,
 ) -> Result<Layout> {
     layout_except(span, family, limits, edges, &[])
+}
+
+/// Whether overlapped prompts keep the next tile queued on every card.
+pub(crate) fn run_ahead() -> bool {
+    std::env::var("MOENET_LOCAL_OVERLAP").as_deref() == Ok("2")
 }
 
 fn layout_except(
@@ -407,6 +420,11 @@ fn layout_sized(
         } else {
             None
         },
+        boxes: if run_ahead() {
+            Some([alloc(r * e * 3)?, alloc(r * e * 3)?])
+        } else {
+            None
+        },
         // Only the opt-in packed path reserves private input/output codes.
         // These follow the products, outside both the mixer's scratch and
         // the prefix borrowed for one-time weight transformation.
@@ -468,6 +486,8 @@ fn layout_sized(
             vectors,
             matrices: BTreeMap::new(),
             joined: None,
+            joined_rest: None,
+            gate: false,
         });
     }
     Ok(Layout {
@@ -640,6 +660,56 @@ fn device_bytes(t: DType, bytes: u64) -> u64 {
     }
 }
 
+/// Encoded columns of the first products in `names` with the same encoding,
+/// placed after each other, and their number. None for fewer than two.
+type Gathered = Option<(Shape, u32, usize, Vec<u8>)>;
+fn gather(
+    block: usize,
+    names: &[&str],
+    shapes: &[Shape],
+    files: &mut [Gguf],
+    limits: Limits,
+    wanted: fn(u32) -> bool,
+) -> Result<Gathered> {
+    let mut data = Vec::new();
+    let (mut k, mut n, mut kind, mut count) = (0, 0, 0, 0);
+    for &name in names {
+        lifetime::boundary()?;
+        // A border sender has no mixer.
+        let Some(t) = shapes.iter().find(|t| t.name == name) else {
+            return Ok(None);
+        };
+        let name = format!("blk.{block}.{name}");
+        let file = files
+            .iter_mut()
+            .find(|file| file.tensor_bytes(&name).is_ok())
+            .ok_or("missing planned tensor")?;
+        let next = dtype(file.tensor_shape(&name)?.0)?;
+        if !wanted(next) || (count > 0 && next != kind) {
+            break;
+        }
+        let weight = file.load_tensor(&name, limits.max_bytes)?;
+        if weight.shape() != (t.k, t.n, 1) || (n > 0 && t.k != k) {
+            return Err(format!("invalid shape for {name}"));
+        }
+        data.extend_from_slice(&device_rows(&weight)?.1);
+        (k, n, kind, count) = (t.k, n + t.n, next, count + 1);
+    }
+    let shape = Shape {
+        name: "mixer.weight",
+        k,
+        n,
+        m: 1,
+        linear: true,
+    };
+    Ok((count > 1).then_some((shape, kind, count, data)))
+}
+
+#[cfg(test)]
+pub(crate) fn router_weights(short: &[u8], k: usize) -> Vec<u8> {
+    gate::narrow(30, short, k).unwrap()
+}
+
 /// Encoded rows as the kernels read them. Only the repeated scale is new, no
 /// code and no scale changes.
 fn device_rows(w: &Weight) -> Result<(u32, Cow<'_, [u8]>)> {
@@ -691,6 +761,7 @@ struct Engine {
     matrix: bool,
     /// Launches go here instead of to the device while a block is planned.
     chain: Option<Vec<beside::Call>>,
+    carry: graph::Carry,
 }
 impl Engine {
     fn open(card: &Card, plan: &Layout, multi: bool, pci: &mut BTreeSet<Pci>) -> Result<Self> {
@@ -733,6 +804,7 @@ impl Engine {
             fusion,
             matrix,
             chain: None,
+            carry: Default::default(),
         })
     }
     /// One packed matrix instead of the mixer products that share an input,
@@ -750,34 +822,28 @@ impl Engine {
         if !self.matrix || self.ggml || !self.gpu.gfx1201(crate::driver::r9700::JOINED) {
             return Ok(None);
         }
-        let mut data = Vec::new();
-        let (mut k, mut n, mut kind, mut count) = (0, 0, 0, 0);
-        for &name in names {
-            lifetime::boundary()?;
-            // A border sender has no mixer.
-            let Some(t) = shapes.iter().find(|t| t.name == name) else {
-                return Ok(None);
-            };
-            let name = format!("blk.{block}.{name}");
-            let file = files
-                .iter_mut()
-                .find(|file| file.tensor_bytes(&name).is_ok())
-                .ok_or("missing planned tensor")?;
-            let next = dtype(file.tensor_shape(&name)?.0)?;
-            if !is_int8(next) || (count > 0 && next != kind) {
-                break;
-            }
-            let weight = file.load_tensor(&name, limits.max_bytes)?;
-            if weight.shape() != (t.k, t.n, 1) || (n > 0 && t.k != k) {
-                return Err(format!("invalid shape for {name}"));
-            }
-            data.extend_from_slice(&device_rows(&weight)?.1);
-            (k, n, kind, count) = (t.k, n + t.n, next, count + 1);
-        }
-        if count < 2 {
+        let gathered = gather(block, names, shapes, files, limits, is_int8)?;
+        let Some((t, kind, count, data)) = gathered else {
             return Ok(None);
+        };
+        Ok(Some((self.join_columns(t.k, t.n, kind, &data)?, count)))
+    }
+    /// The same for BF16 products after the joined ones. Their kernel treats
+    /// every column alone, so the values stay the same.
+    fn join_floats(
+        &mut self,
+        block: usize,
+        names: &[&str],
+        shapes: &[Shape],
+        files: &mut [Gguf],
+        limits: Limits,
+    ) -> Result<Option<Matrix>> {
+        match gather(block, names, shapes, files, limits, |kind| kind == 30)? {
+            Some((t, kind, count, data)) if count == names.len() => {
+                Ok(Some(self.upload(&t, kind, &data, None)?))
+            }
+            _ => Ok(None),
         }
-        Ok(Some((self.join_columns(k, n, kind, &data)?, count)))
     }
     /// Encoded int8 columns with the same input as one packed matrix.
     fn join_columns(&mut self, k: usize, n: usize, kind: u32, data: &[u8]) -> Result<Matrix> {
@@ -978,10 +1044,18 @@ impl Segment {
                 MixerKind::Recurrent => &RECURRENT_MIXER,
                 MixerKind::Attention => &ATTENTION_MIXER,
             };
-            layer.joined = engines[0].join(layer.block.id, mixer, &shapes, files, limits)?;
+            let (id, owner) = (layer.block.id, &mut engines[0]);
+            layer.joined = owner.join(id, mixer, &shapes, files, limits)?;
+            let mut joined = layer.joined.as_ref().map_or(0, |j| j.1);
+            if joined > 0 && layer.block.mixer == MixerKind::Recurrent {
+                let rest = &mixer[joined..];
+                layer.joined_rest = owner.join_floats(id, rest, &shapes, files, limits)?;
+                if layer.joined_rest.is_some() {
+                    joined = mixer.len();
+                }
+            }
             for t in shapes {
                 lifetime::boundary()?;
-                let joined = layer.joined.as_ref().map_or(0, |j| j.1);
                 if mixer[..joined].contains(&t.name) {
                     continue;
                 }
@@ -1015,7 +1089,13 @@ impl Segment {
                     )?;
                     continue;
                 }
-                let (kind, data) = device_rows(&weight)?;
+                let (mut kind, mut data) = device_rows(&weight)?;
+                if t.name == "ffn_gate_inp.weight" && engines[0].selects(&t) {
+                    if let Some(narrow) = gate::narrow(kind, &data, t.k) {
+                        layer.gate = true;
+                        (kind, data) = (30, Cow::Owned(narrow));
+                    }
+                }
                 let data = &data[..];
                 if t.m == 512 {
                     if let Some(split) = &mut layer.split {
@@ -1306,10 +1386,11 @@ impl Segment {
             return generate::remote::run(self, pos, rows, None);
         }
         let d = self.family.config();
-        for layer in &self.layers {
+        for (i, layer) in self.layers.iter().enumerate() {
             lifetime::boundary()?;
             self.ctx.block(
                 layer,
+                self.layers.get(i + 1),
                 &d,
                 pos as u32,
                 rows as u32,
@@ -1326,6 +1407,12 @@ impl Segment {
 }
 
 impl Engine {
+    #[cfg(feature = "qualification")]
+    fn shift(&mut self, from: u32, to: u32, words: usize) -> Result<()> {
+        let words = u32::try_from(words).map_err(|_| "tile too large")?;
+        self.op("resid_move", words.div_ceil(4096), &[from, to, words])
+    }
+
     fn read_floats(&mut self, base: u32, words: usize) -> Result<Vec<f32>> {
         self.read_floats_into(base, words, Vec::new())
     }
@@ -1448,8 +1535,163 @@ impl Segment {
         Ok(())
     }
 
+    /// Like `overlap`, but a card does not stand still between two tiles.
+    /// The input goes to a box on the card while the tile before it still
+    /// runs, and that tile's output waits in a second box. Copies inside the
+    /// queue take both to and from the residual, so launches, their order
+    /// and all results stay the same. At most two tiles per stage are queued.
+    ///
+    /// `still`: `done` uses the last stage's card, which then has to finish
+    /// every tile first.
     #[cfg(feature = "qualification")]
-    fn start(&mut self, pos: usize, input: &[f32], stride: usize) -> Result<()> {
+    pub(crate) fn overlap_ahead(
+        stages: &mut [Self],
+        still: bool,
+        mut next: impl FnMut(Vec<f32>) -> Result<Option<(usize, Vec<f32>)>>,
+        mut done: impl FnMut(&mut Self, usize, Vec<f32>) -> Result<Vec<f32>>,
+    ) -> Result<()> {
+        let family = stages.first().ok_or("missing stage")?.family;
+        let d = family.config();
+        let stride = d.width * d.streams;
+        let count = stages.len();
+        if stages.iter().enumerate().any(|(i, s)| {
+            s.family != family
+                || s.borders.active()
+                || !s.remote.is_empty()
+                || s.ctx.taps.is_some()
+                || s.ctx.s.boxes.is_none()
+                || !s.ctx.gpu.transfers_beside()
+                || i > 0 && s.incoming != split::Transfer::Staged
+        }) {
+            return Err("prompts that run ahead need plain staged links between HIP cards".into());
+        }
+        // (position, rows, mark behind the copy to the box)
+        let mut flight: Vec<Option<(usize, usize, u64)>> = vec![None; count];
+        // The mark behind the last use of the input box.
+        let mut taken = vec![0; count];
+        let begin = std::time::Instant::now();
+        let mut waited = vec![std::time::Duration::ZERO; count];
+        let mut spare: Vec<Vec<f32>> = Vec::new();
+        let mut open = true;
+        while open || flight.iter().any(Option::is_some) {
+            let mut carry = if open {
+                next(spare.pop().unwrap_or_default())?
+            } else {
+                None
+            };
+            open = carry.is_some();
+            for (i, stage) in stages.iter_mut().enumerate() {
+                let last = i + 1 == count;
+                let mut queued = None;
+                if !(last && still) {
+                    queued = stage.queue_ahead(carry.take(), &mut taken[i], &mut spare, i > 0)?;
+                }
+                let mut out = None;
+                if let Some((pos, rows, mark)) = flight[i].take() {
+                    let wait = std::time::Instant::now();
+                    stage.ctx.gpu.reach(mark)?;
+                    waited[i] += wait.elapsed();
+                    out = Some((pos, stage.fetch(rows * stride, spare.pop())?));
+                }
+                // The output box is free again.
+                if let Some((pos, rows)) = queued {
+                    flight[i] = Some((pos, rows, stage.post(rows * stride)?));
+                }
+                if last {
+                    if let Some((pos, host)) = out.take() {
+                        if still {
+                            stage.ctx.gpu.finish()?;
+                        }
+                        spare.push(done(stage, pos, host)?);
+                    }
+                    if still {
+                        queued =
+                            stage.queue_ahead(carry.take(), &mut taken[i], &mut spare, i > 0)?;
+                        if let Some((pos, rows)) = queued {
+                            flight[i] = Some((pos, rows, stage.post(rows * stride)?));
+                        }
+                    }
+                }
+                carry = out;
+            }
+        }
+        for stage in stages.iter_mut() {
+            stage.ctx.gpu.finish()?;
+        }
+        let waited: Vec<_> = waited.iter().map(|d| d.as_millis()).collect();
+        eprintln!(
+            "overlap_ahead_ms,total,{},waited_per_stage,{waited:?}",
+            begin.elapsed().as_millis()
+        );
+        Ok(())
+    }
+
+    /// Put a tile behind the work already queued on this card.
+    #[cfg(feature = "qualification")]
+    fn queue_ahead(
+        &mut self,
+        tile: Option<(usize, Vec<f32>)>,
+        taken: &mut u64,
+        spare: &mut Vec<Vec<f32>>,
+        relayed: bool,
+    ) -> Result<Option<(usize, usize)>> {
+        let Some((pos, input)) = tile else {
+            return Ok(None);
+        };
+        let d = self.family.config();
+        let rows = self.accepts(pos, &input, d.width * d.streams)?;
+        let [inbox, _] = self.ctx.s.boxes.ok_or("missing transfer box")?;
+        lifetime::boundary()?;
+        if *taken > 0 {
+            self.ctx.gpu.reach(*taken)?;
+        }
+        self.ctx
+            .gpu
+            .write_beside(self.ctx.arena, inbox as usize * 4, raw(&input))?;
+        self.ctx.shift(inbox, self.ctx.s.residual, input.len())?;
+        *taken = self.ctx.gpu.mark()?;
+        self.run_layers(pos, rows, None)?;
+        if !self.window.append(pos as u32, rows as u32) {
+            return Err("inconsistent stage cursor".into());
+        }
+        if relayed {
+            self.relay_bytes += std::mem::size_of_val(&input[..]) as u64;
+        }
+        spare.push(input);
+        Ok(Some((pos, rows)))
+    }
+
+    /// Queue the copy of a finished residual to the output box.
+    #[cfg(feature = "qualification")]
+    fn post(&mut self, words: usize) -> Result<u64> {
+        let [_, outbox] = self.ctx.s.boxes.ok_or("missing transfer box")?;
+        self.ctx.shift(self.ctx.s.residual, outbox, words)?;
+        self.ctx.gpu.mark()
+    }
+
+    /// Read the output box. Its mark must have been reached.
+    #[cfg(feature = "qualification")]
+    fn fetch(&mut self, words: usize, spare: Option<Vec<f32>>) -> Result<Vec<f32>> {
+        let [_, outbox] = self.ctx.s.boxes.ok_or("missing transfer box")?;
+        let mut out = spare.unwrap_or_default();
+        out.resize(words, f32::NAN);
+        // SAFETY: as in `read_floats_into`.
+        let dst = unsafe { std::slice::from_raw_parts_mut(out.as_mut_ptr().cast(), words * 4) };
+        self.ctx
+            .gpu
+            .read_beside(self.ctx.arena, outbox as usize * 4, dst)?;
+        #[cfg(target_endian = "big")]
+        for v in &mut out {
+            *v = f32::from_bits(v.to_bits().swap_bytes());
+        }
+        if !all_finite(&out) {
+            return Err("nonfinite GPU output".into());
+        }
+        Ok(out)
+    }
+
+    #[cfg(feature = "qualification")]
+    fn accepts(&self, pos: usize, input: &[f32], stride: usize) -> Result<usize> {
         let rows = input.len() / stride;
         if rows == 0
             || !input.len().is_multiple_of(stride)
@@ -1460,6 +1702,12 @@ impl Segment {
         {
             return Err("invalid device input or cursor".into());
         }
+        Ok(rows)
+    }
+
+    #[cfg(feature = "qualification")]
+    fn start(&mut self, pos: usize, input: &[f32], stride: usize) -> Result<()> {
+        let rows = self.accepts(pos, input, stride)?;
         lifetime::boundary()?;
         let (arena, offset) = self.residual();
         self.ctx.gpu.write(arena, offset, raw(input))?;
@@ -1627,6 +1875,7 @@ mod tests {
             dispatches: 0,
             fusion: super::graph::Fusion::All,
             chain: None,
+            carry: Default::default(),
             matrix: false,
         };
         let x: Vec<_> = (0..16 * 128)

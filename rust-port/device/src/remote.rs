@@ -224,7 +224,7 @@ pub(crate) fn run(
                 s.ctx.s.residual = base + (at - pos as u32) * STRIDE as u32;
                 for layer in &s.layers[start + range.start..start + range.end] {
                     lifetime::boundary()?;
-                    s.ctx.block(layer, &d, at, n, &mut s.helpers, None)?;
+                    s.ctx.block(layer, None, &d, at, n, &mut s.helpers, None)?;
                 }
                 Ok(())
             };

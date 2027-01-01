@@ -38,6 +38,10 @@ impl Queue {
         Ok(())
     }
 
+    pub fn alone(&self) -> bool {
+        self.peers.borrow().is_empty()
+    }
+
     // Link BEFORE the first event. Even a failing driver call may already
     // have submitted work. Index by stream identity, never by PCI ordinal.
     pub fn link(self: &Rc<Self>, peer: &Rc<Self>) {

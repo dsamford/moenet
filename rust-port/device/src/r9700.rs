@@ -29,11 +29,23 @@ pub(crate) const BESIDE: u32 = 2048;
 pub(crate) const AHEAD: u32 = 65536;
 // Read the recurrent vectors eight rows ahead into shared memory. Same bits, opt-in until qualified.
 pub(crate) const SCAN: u32 = 4096;
+// No clear gain on an R9700 at 128 rows, 4% at 1024.
+pub(crate) const SCAN_ROWS: u32 = 128;
 // Pack activated MXFP4 expert outputs directly into down-projection inputs.
 pub(crate) const PACK: u32 = 131072;
 // Experts in tiles of 64 jobs for wide batches. Same bits, opt-in until qualified.
 pub(crate) const MANY: u32 = 1 << 18;
 pub(crate) const MANY_ROWS: u32 = 64;
+// One pass over the residual from the end of a block to the start of the next. Same bits.
+pub(crate) const TURN: u32 = 1 << 20;
+// Index scores from binary16 queries, exact ones only near the cutoff. Same picks, opt-in until qualified.
+pub(crate) const NEAR: u32 = 1 << 19;
+// Products with BF16 weights in tiles, and the choice of the experts from
+// rounded sums with an error bound. Same bits, opt-in until qualified.
+pub(crate) const GATE: u32 = 1 << 21;
+/// The router takes that choice from this many rows. Two launches need
+/// longer than the earlier kernels below about 128 rows.
+pub(crate) const GATE_ROWS: u32 = 256;
 const ALL: u32 = EXPERTS | MATRIX | ATTENTION | INDEX | RECURRENT | ROUTER | DENSE | VOCAB | REUSE;
 
 #[cfg(any(feature = "hip", test))]
@@ -59,6 +71,9 @@ fn items(value: &str) -> Option<u32> {
             "scan" => SCAN,
             "pack" => PACK,
             "many" => MANY,
+            "turn" => TURN,
+            "near" => NEAR,
+            "gate" => GATE,
             _ => return None,
         };
         (flags & bit == 0).then_some(flags | bit)
@@ -74,7 +89,19 @@ pub(crate) fn parse_profile(value: &str) -> Option<u32> {
         _ if value.starts_with("all,") => {
             let extra = items(&value[4..])?;
             (extra
-                & !(SHORT | JOINED | ONLINE | PRECISE | WIDE | BESIDE | AHEAD | SCAN | PACK | MANY)
+                & !(SHORT
+                    | JOINED
+                    | ONLINE
+                    | PRECISE
+                    | WIDE
+                    | BESIDE
+                    | AHEAD
+                    | SCAN
+                    | PACK
+                    | MANY
+                    | TURN
+                    | NEAR
+                    | GATE)
                 == 0)
                 .then_some(ALL | extra)
                 .filter(|bits| bits & PRECISE == 0 || bits & ONLINE != 0)
@@ -88,7 +115,9 @@ pub(crate) fn parse_profile(value: &str) -> Option<u32> {
             .filter(|bits| bits & WIDE == 0 || bits & (DENSE | ROUTER) != 0)
             .filter(|bits| bits & AHEAD == 0 || bits & (DENSE | EXPERTS) != 0)
             .filter(|bits| bits & (PACK | MANY) == 0 || bits & EXPERTS != 0)
-            .filter(|bits| bits & SCAN == 0 || bits & RECURRENT != 0),
+            .filter(|bits| bits & NEAR == 0 || bits & INDEX != 0)
+            .filter(|bits| bits & SCAN == 0 || bits & RECURRENT != 0)
+            .filter(|bits| bits & GATE == 0 || bits & ROUTER != 0),
     }
 }
 
@@ -182,7 +211,7 @@ mod tests {
     #[test]
     fn the_gfx1201_default_keeps_the_bits() {
         let flags = parse_profile(crate::driver::selection::GFX1201).unwrap();
-        assert_eq!(flags & (ONLINE | PRECISE | SHORT | PACK | SCAN | MANY), 0);
+        assert_eq!(flags & (ONLINE | PRECISE | SHORT | PACK | TURN), 0);
         assert_ne!(flags & BESIDE, 0);
     }
 
@@ -234,11 +263,29 @@ mod tests {
         assert_eq!(parse_profile("all,pack,pack"), None);
         assert_eq!(parse_profile("pack"), None);
         assert_eq!(parse_profile("all,many"), Some(ALL | MANY));
+        assert_eq!(parse_profile("all,near"), Some(ALL | NEAR));
+        assert_eq!(parse_profile("index,near"), Some(INDEX | NEAR));
+        assert_eq!(parse_profile("near"), None);
+        assert_eq!(parse_profile("all,turn"), Some(ALL | TURN));
         assert_eq!(parse_profile("all,pack,many"), Some(ALL | PACK | MANY));
         assert_eq!(parse_profile("many"), None);
+        assert_eq!(parse_profile("all,gate"), Some(ALL | GATE));
+        assert_eq!(parse_profile("gate"), None);
         assert_eq!(parse_profile("dense,pack"), None);
         assert_eq!(
-            ALL & (SHORT | JOINED | ONLINE | PRECISE | WIDE | BESIDE | AHEAD | SCAN | PACK | MANY),
+            ALL & (SHORT
+                | JOINED
+                | ONLINE
+                | PRECISE
+                | WIDE
+                | BESIDE
+                | AHEAD
+                | SCAN
+                | PACK
+                | MANY
+                | NEAR
+                | TURN
+                | GATE),
             0
         );
         for invalid in [
