@@ -190,6 +190,31 @@ fn router(q: &mut Queue, rows: u32, k: u32) -> Result<()> {
     })
 }
 
+fn pack(q: &mut Queue, blocks: u32) -> Result<()> {
+    let p = [0, blocks * 32, blocks * 40, blocks];
+    let mut x = inputs(blocks * 32, blocks * 32);
+    // Signed zeros, a tiny block and values halfway between two codes.
+    x[..128].fill(0);
+    x[3] = 0x80;
+    x[128..256].fill(0);
+    x[128] = 1; // the smallest subnormal
+    for (i, v) in x[256..384].chunks_exact_mut(4).enumerate() {
+        let value = if i == 0 { 127.0 } else { i as f32 - 16.5 };
+        v.copy_from_slice(&value.to_le_bytes());
+    }
+    q.write(0, &x)?;
+    compare(&format!("pack {blocks}"), |wide| {
+        q.write(p[1], &vec![0xa5; (blocks * 36) as usize])?;
+        let name = if wide {
+            "pack_codes_wide"
+        } else {
+            "pack_codes"
+        };
+        q.launch(name, blocks.div_ceil(8), &p)?;
+        q.read(p[1], blocks * 9)
+    })
+}
+
 #[test]
 #[ignore = "requires an available CUDA GPU"]
 fn cuda_wide_mixer_kernels() -> Result<()> {
@@ -232,6 +257,9 @@ fn cuda_wide_mixer_kernels() -> Result<()> {
     }
     for (rows, k) in [(5, 3072), (16, 3072), (43, 5632)] {
         router(&mut q, rows, k)?;
+    }
+    for blocks in [13, 24, 4096] {
+        pack(&mut q, blocks)?;
     }
     q.gpu.finish()
 }

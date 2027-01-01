@@ -8,12 +8,14 @@ pub(crate) const ATTENTION: u8 = 1;
 pub(crate) const RECURRENT: u8 = 2;
 pub(crate) const DENSE: u8 = 4;
 pub(crate) const ROUTER: u8 = 8;
-const ALL: u8 = ATTENTION | RECURRENT | DENSE | ROUTER;
-const NAMES: [(&str, u8); 4] = [
+pub(crate) const PACK: u8 = 16;
+const ALL: u8 = ATTENTION | RECURRENT | DENSE | ROUTER | PACK;
+const NAMES: [(&str, u8); 5] = [
     ("attention", ATTENTION),
     ("recurrent", RECURRENT),
     ("dense", DENSE),
     ("router", ROUTER),
+    ("pack", PACK),
 ];
 
 fn parse(value: &str) -> Option<u8> {

@@ -79,6 +79,10 @@ impl Thread {
         self.float(x as u32)
     }
     #[inline(always)]
+    fn store_byte(&self, base: u32, index: u32, x: u32) {
+        unsafe { *self.arena.add(base as usize).cast::<u8>().add(index as usize) = x as u8 }
+    }
+    #[inline(always)]
     fn as_u(&self, x: f32) -> u32 {
         x.to_bits()
     }

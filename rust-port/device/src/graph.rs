@@ -143,6 +143,13 @@ impl Engine {
     fn wide(&self, bit: u8) -> bool {
         matches!(&self.gpu, Gpu::Cuda(_)) && crate::cuda::kernels::selected(bit)
     }
+    fn pack_name(&self) -> &'static str {
+        #[cfg(feature = "cuda")]
+        if self.wide(crate::cuda::kernels::PACK) {
+            return "pack_codes_wide";
+        }
+        "pack_codes"
+    }
     pub(super) fn group(&mut self, rows: u32) -> Result<()> {
         if self.matrix {
             let mut p = [0; 19];
@@ -257,7 +264,7 @@ impl Engine {
                 } else if self.ggml {
                     "ggml_pack"
                 } else {
-                    "pack_codes"
+                    self.pack_name()
                 },
                 blocks.div_ceil(8),
                 &[input, s.codes, s.scales, blocks, u32::from(mmq)],
@@ -488,7 +495,7 @@ impl Engine {
                 }
                 let blocks = rows * (k / 32);
                 self.op(
-                    "pack_codes",
+                    self.pack_name(),
                     blocks.div_ceil(8),
                     &[s.x, s.codes, s.scales, blocks],
                 )?;
