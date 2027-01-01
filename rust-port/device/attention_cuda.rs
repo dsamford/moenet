@@ -164,7 +164,6 @@ pub unsafe extern "ptx-kernel" fn attn_pick_radix(
     }
     let src = t.param(9) + row * t.param(18);
     let lane = t.id() & 31;
-    let warp = t.id() >> 5;
     let earlier = (1u32 << lane) - 1;
     let replica = (t.id() >> 6) * 256;
     let ordered = |i: u32| t.attn_ordered(t.get(src + i));
@@ -197,6 +196,16 @@ pub unsafe extern "ptx-kernel" fn attn_pick_radix(
         needed = rank;
     }
 
+    index_rank(&t, src, t.param(10) + row * top, cutoff, needed, held);
+}
+
+/// The picks in ascending order: every key above the cutoff and the first
+/// `needed` equal ones.
+#[inline(always)]
+unsafe fn index_rank(t: &Thread, src: u32, dst: u32, cutoff: u32, needed: u32, held: u32) {
+    let (lane, warp) = (t.id() & 31, t.id() >> 5);
+    let earlier = (1u32 << lane) - 1;
+    let ordered = |i: u32| t.attn_ordered(t.get(src + i));
     let span = (held + 255) / 256 * 32;
     let start = warp * span;
     let end = (start + span).min(held);
@@ -222,7 +231,6 @@ pub unsafe extern "ptx-kernel" fn attn_pick_radix(
         greater += t.shared(w) as u32;
         equal += t.shared(w + 8) as u32;
     }
-    let dst = t.param(10) + row * top;
     i = start + lane;
     while i - lane < end {
         let key = ordered(i.min(end - 1));

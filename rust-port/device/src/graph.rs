@@ -184,6 +184,21 @@ impl Engine {
         matches!(&self.gpu, Gpu::Cuda(d)
             if crate::cuda::kernels::selected(bit, rows, d.capability()))
     }
+    /// Whether CUDA scores the index in FP16 first, see attention_near.rs.
+    /// Shorter searches were slower that way on an RTX 4090.
+    fn near(&self, rows: u32, end: u32, heads: u32, keys: u32) -> bool {
+        #[cfg(feature = "cuda")]
+        return (end >= 65_536 || rows >= 32 && end * rows >= 1 << 19)
+            && matches!(heads, 4 | 8)
+            && keys.is_multiple_of(4)
+            && self.gpu.matrix_info().is_some()
+            && self.wide(crate::cuda::kernels::INDEX, rows);
+        #[cfg(not(feature = "cuda"))]
+        {
+            let _ = (rows, end, heads, keys);
+            false
+        }
+    }
     fn pack_name(&self, rows: u32) -> &'static str {
         #[cfg(feature = "cuda")]
         if self.wide(crate::cuda::kernels::PACK, rows) {
@@ -1105,6 +1120,17 @@ impl Engine {
                     &p,
                 )?;
                 self.op("amd_idx_take", count, &p)?;
+            } else if end > top && self.near(count, end, g, tile[8]) {
+                // Warps of a group share keys once the rows fill them.
+                let warps = count.div_ceil(32 / g).next_power_of_two().min(8);
+                let mut p = [0u32; 25];
+                p[..21].copy_from_slice(&tile);
+                p[21] = v["indexer.k_norm.weight"];
+                p[22] = v["indexer.k_norm.bias"];
+                p[24] = warps;
+                let groups = count.div_ceil(warps * 32 / g) * end.div_ceil(4096 / warps);
+                self.op("attn_near", groups, &p)?;
+                self.op("attn_take", count, &p)?;
             } else if end > top {
                 #[cfg(feature = "cuda")]
                 let wide = matches!(&self.gpu, Gpu::Cuda(_))

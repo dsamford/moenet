@@ -189,6 +189,7 @@ fn main() {
         "nvidia.rs",
         "float_cuda.rs",
         "matrix.rs",
+        "attention_near.rs",
         "attention_cuda.rs",
         "recurrent_cuda.rs",
         "ggml_attention.rs",

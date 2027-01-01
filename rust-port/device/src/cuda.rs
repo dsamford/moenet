@@ -628,6 +628,8 @@ impl Device {
                 | "matrix_vocab16_bf16"
         ) {
             0
+        } else if name == "attn_take" {
+            20_868
         } else {
             4096
         };
@@ -729,6 +731,9 @@ pub(crate) mod kernels;
 #[cfg(test)]
 #[path = "cuda/mixer_tests.rs"]
 mod mixer_tests;
+#[cfg(test)]
+#[path = "cuda/near_tests.rs"]
+mod near_tests;
 
 #[cfg(test)]
 #[path = "cuda/ar_tests.rs"]

@@ -14,7 +14,7 @@ use std::{
 
 pub const WARP: u32 = 32;
 const STACK: usize = 128 << 10;
-const SHARED: usize = 1024;
+const SHARED: usize = 5248;
 const LANES: usize = 1024;
 
 #[derive(Clone, Copy, PartialEq)]
@@ -145,7 +145,7 @@ impl Block {
             self.stack[lane] = top - 64;
             self.state[lane] = State::Ready;
         }
-        self.shared = [0x7fc0_a55a; SHARED];
+        self.shared[..self.shared_bytes as usize / 4].fill(0x7fc0_a55a);
         loop {
             for first in (0..n).step_by(WARP as usize) {
                 let warp = first..(first + WARP as usize).min(n);
