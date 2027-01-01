@@ -52,10 +52,11 @@ struct Module {
     /// What the card's table holds: version of the buffers, whole arenas.
     holds: Option<(u64, bool)>,
 }
+type Live = (u64, Vec<(u64, u64)>, usize);
 #[derive(Default)]
 struct State {
-    /// Start to bytes and the parts inside.
-    live: BTreeMap<u64, (u64, Vec<(u64, u64)>, usize)>,
+    /// Start to bytes, the parts inside, and the context.
+    live: BTreeMap<u64, Live>,
     version: u64,
     modules: BTreeMap<usize, Module>,
     functions: BTreeMap<usize, (usize, String)>,
@@ -87,6 +88,20 @@ fn state() -> Locked {
 #[allow(dead_code)]
 pub fn violation() -> Option<String> {
     state().violation.take()
+}
+/// Launches with checks so far.
+#[allow(dead_code)]
+pub fn launches() -> u64 {
+    state().launches
+}
+/// Allows only the first half of each buffer, as a planted error.
+#[allow(dead_code)]
+pub fn halve() {
+    let mut s = state();
+    for (bytes, parts, _) in s.live.values_mut() {
+        *parts = vec![(0, *bytes / 32 * 16)];
+    }
+    s.version += 1;
 }
 /// Checks count only these bytes from `start` as live, for planted faults.
 #[allow(dead_code)]
